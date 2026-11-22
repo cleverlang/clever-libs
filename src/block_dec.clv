@@ -1,0 +1,348 @@
+package lz4
+
+// The LZ4 block decoder (doc/lz4_Block_format.md of github.com/lz4/lz4).
+//
+// A block is a run of sequences: a token (literal length in the high 4 bits, match length
+// minus 4 in the low 4 bits; 15 in either is continued by bytes added while they are
+// 255), the literals, a 16-bit little-endian offset, the match length's extra bytes. The
+// last sequence is literals only.
+//
+// Which blocks are accepted is liblz4's (1.10, 1.11) `LZ4_decompress_safe`, exactly,
+// except for offset 0, which the block format calls invalid and liblz4 decodes as zero
+// bytes: Clever rejects it (ERR_OFFSET_ZERO). liblz4's end-of-block checks depend on the
+// output capacity `cend`; they are, for a sequence whose literal length is ll at input
+// position ip (after the token) and output position op:
+//
+//   - the sequence is "short" when ll < 15, ip + 17 <= iend and op + 32 <= cend;
+//   - a sequence that is not short, and whose literals end less than 12 bytes before
+//     cend or less than 8 bytes before iend, is the last: its literals must end exactly
+//     at iend and fit before cend;
+//   - a match must start at most `op` bytes back (within the output so far, or the
+//     history before it), and end at least 5 bytes before cend, unless its sequence is
+//     short, its length code is below 15 and its offset is at least 8;
+//   - the length bytes after a 15 must end at least 15 bytes (literals) or 4 bytes
+//     (match) before iend.
+//
+// Decoding runs in two loops. decFast takes whole sequences while it is far from both
+// ends (16- and 32-byte copies that may write past the sequence, no end-of-block rule can
+// apply there), and leaves the first sequence it cannot take that way to decSafe, which
+// applies the rules above to every sequence and copies exactly. Both loops agree on every
+// block (the fast one only takes sequences the rules accept), so the verdict never
+// depends on where the hand-over happens.
+
+const MINMATCH: U64 = 4u64
+const LASTLITERALS: U64 = 5u64
+const MFLIMIT: U64 = 12u64
+
+// decFast runs while FAST_IN bytes of input and FAST_OUT bytes of output room remain
+const FAST_IN: U64 = 32u64
+const FAST_OUT: U64 = 64u64
+
+// lookup16 indices: row d (1 <= d < 16) holds i mod d in lane i, the first 16 bytes of a
+// match at offset d from its first d bytes
+private const PERIOD_IDX: Array<U8, 256> = [
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+  0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0,
+  0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3,
+  0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0,
+  0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3,
+  0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1,
+  0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 1, 2, 3, 4,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0, 1,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0]
+
+// for an offset d < 16: SPREAD16[d] + d is the smallest multiple of d that is at least
+// 16. After a match's first 16 bytes, the bytes that many back are the same (the match
+// repeats with period d) and lie entirely before the 16 bytes being written: for the
+// match at `to`, they start at to - d + 16 - SPREAD16[d] (at most 15, so no wrap).
+private const SPREAD16: Array<U8, 16> = [0, 15, 14, 15, 12, 15, 12, 14, 8, 9, 10, 11, 12, 13, 14, 15]
+
+// ---------------------------------------------------------------- copies
+
+// dst[to, to + n) = src[from, from + n), 32 bytes at a time, writing up to 31 bytes past
+// to + n and reading up to 31 past from + n (callers leave that room in both).
+fun wildLits(dst: &mut Bytes, src: &Bytes, to: U64, from: U64, n: U64) {
+  if (to > dst.len || n > dst.len - to || dst.len - to - n < 32u64 ||
+      from > src.len || n > src.len - from || src.len - from - n < 32u64) { return }
+  var k = 0u64
+  while (k < n) decreases (n - k) {
+    Vec<U8, 16>.loadLe(src, from + k).storeLe(dst, to + k)
+    Vec<U8, 16>.loadLe(src, from + k + 16u64).storeLe(dst, to + k + 16u64)
+    k = k + 32u64
+  }
+}
+
+// The match dst[to, to + n) of the bytes `off` back (1 <= off <= to), writing up to 31
+// bytes past to + n (the caller leaves that room). Every read is of bytes already final:
+// an offset of 32 or more copies 32 bytes a step, both halves read before either is
+// written; 16 to 31, 16 bytes a step; below 16, the first 16 bytes come from the first
+// `off` through a table lookup and the rest from SPREAD16 further back, 16 a step.
+fun wildMatch(dst: &mut Bytes, to: U64, off: U64, n: U64) {
+  if (off == 0u64 || off > to || to > dst.len || n > dst.len - to || dst.len - to - n < 32u64) { return }
+  val from = to - off
+  if (off >= 32u64) {
+    var k = 0u64
+    while (k < n) decreases (n - k) {
+      val a = Vec<U8, 16>.loadLe(dst, from + k)
+      val b = Vec<U8, 16>.loadLe(dst, from + k + 16u64)
+      a.storeLe(dst, to + k)
+      b.storeLe(dst, to + k + 16u64)
+      k = k + 32u64
+    }
+  } else if (off >= 16u64) {
+    var k = 0u64
+    while (k < n) decreases (n - k) {
+      Vec<U8, 16>.loadLe(dst, from + k).storeLe(dst, to + k)
+      k = k + 16u64
+    }
+  } else {
+    lookup16(Vec<U8, 16>.loadLe(dst, from), Vec<U8, 16>.loadLe(PERIOD_IDX, off * 16u64)).storeLe(dst, to)
+    val back = from + 16u64 - (SPREAD16[off].toU64() & 15u64)
+    var k = 16u64
+    while (k < n) decreases (n - k) {
+      Vec<U8, 16>.loadLe(dst, back + k - 16u64).storeLe(dst, to + k)
+      k = k + 16u64
+    }
+  }
+}
+
+// dst[to, to + n) = src[from, from + n) (exact).
+fun copyLits(dst: &mut Bytes, src: &Bytes, to: U64, from: U64, n: U64) {
+  if (to > dst.len || n > dst.len - to || from > src.len || n > src.len - from) { return }
+  dst.sub(to, n).copyFrom(src.sub(from, n))
+}
+
+// The match dst[to, to + n) of the bytes `off` back, one byte at a time (exact).
+fun copyMatchExact(dst: &mut Bytes, to: U64, off: U64, n: U64) {
+  if (off == 0u64 || off > to || to > dst.len || n > dst.len - to) { return }
+  val from = to - off
+  for (i in 0u64 until n) { dst[to + i] = dst[from + i] }
+}
+
+// ---------------------------------------------------------------- lengths
+
+// A length field's sum when liblz4 rejects its bytes (any sum this large is rejected
+// later anyway: it would need 2^54 bytes of input)
+const LEN_FAIL: U64 = 0x4000000000000000u64
+
+// The bytes that continue a length of 15 at src[p0..]: (their sum, the position after
+// them); the sum is LEN_FAIL when liblz4 rejects them (read_variable_length): they must
+// start more than `first` bytes and end at least `margin` bytes before iend. Literal
+// lengths have first = margin = 15, match lengths first = 0, margin = 4.
+fun lengthBytes(src: &Bytes, p0: U64, iend: U64, first: U64, margin: U64): (U64, U64) {
+  var p = p0
+  var len = 0u64
+  var more = p0 <= iend && iend - p0 > first
+  while (more && p < iend && iend <= src.len && len < LEN_FAIL) decreases (iend - p) {
+    val s = src[p].toU64()
+    p = p + 1u64
+    len = len + s
+    if (iend - p < margin) { more = false; len = LEN_FAIL }
+    else if (s != 255u64) { more = false }
+  }
+  if (more || p0 > iend || iend - p0 <= first) { len = LEN_FAIL }
+  (len, p)
+}
+
+// lengthBytes, with the common case of one byte below 255 first
+inline fun extLength(src: &Bytes, p: U64, iend: U64, first: U64, margin: U64): (U64, U64) =
+  if (p < iend && iend <= src.len && iend - p > first && iend - p - 1u64 >= margin && src[p] != 255u8) {
+    (src[p].toU64(), p + 1u64)
+  } else {
+    lengthBytes(src, p, iend, first, margin)
+  }
+
+// A literal length's continuation bytes (liblz4: more than 15 bytes before iend first,
+// at least 15 after) and a match length's (at least 4 after)
+inline fun litLength(src: &Bytes, p: U64, iend: U64): (U64, U64) = extLength(src, p, iend, 15u64, 15u64)
+inline fun matchLength(src: &Bytes, p: U64, iend: U64): (U64, U64) = extLength(src, p, iend, 0u64, 4u64)
+
+// ---------------------------------------------------------------- the two loops
+
+// A sequence with a literal length code of 15 at src[ip] (its token), in decFast's
+// conditions: (the input and output positions after it), or (ip, op) when it is left to
+// decSafe (it might be the last, it reaches near an end, or it breaks a rule).
+fun seqLongLits(dst: &mut Bytes, src: &Bytes, ip: U64, iend: U64, op: U64, hist: U64, oend: U64): (U64, U64) {
+  var np = ip
+  var nop = op
+  if (ip < iend && iend <= src.len && op <= oend && oend <= dst.len && hist <= op) {
+    val token = src[ip].toU64()
+    val (add, q) = litLength(src, ip + 1u64, iend)
+    // taken only far from both ends, where it cannot be the last sequence
+    if (add < LEN_FAIL && q > ip && q <= iend && iend - q >= FAST_IN && add <= iend - q - FAST_IN &&
+        add <= oend - op && oend - op - add >= FAST_OUT) {
+      val ll = 15u64 + add
+      wildLits(dst, src, op, q, ll)
+      val o = op + ll
+      val off = src.loadLe16(q + ll).toU64()
+      var p = q + ll + 2u64
+      var ml = token & 15u64
+      var ok = true
+      if (ml == 15u64) {
+        val (madd, mq) = matchLength(src, p, iend)
+        if (madd >= LEN_FAIL || mq < p) { ok = false }
+        else {
+          ml = 15u64 + madd
+          p = mq
+        }
+      }
+      ml = ml + MINMATCH
+      if (ok && p <= iend && off != 0u64 && o >= hist && off <= o - hist && o <= oend && ml <= oend - o && oend - o - ml >= 32u64) {
+        wildMatch(dst, o, off, ml)
+        np = p
+        nop = o + ml
+      }
+    }
+  }
+  (np, nop)
+}
+
+// Whole sequences of src[ip0, iend) into dst from op0 while FAST_IN bytes of input and
+// FAST_OUT bytes of room before oend (at most dst.len and the capacity) remain; matches
+// reach back at most to dst[hist]. Returns (ip, op) at the first sequence left to decSafe.
+//
+// A literal length code below 15 is one 16-byte copy (it is then the short case of the
+// rules: no end-of-block rule applies). A match length code below 15 (18 bytes at most)
+// is two 16-byte copies: from `off` back, or for an offset below 16 from its first `off`
+// bytes through a table lookup. Longer matches go to wildMatch, long literals to
+// seqLongLits.
+fun decFast(dst: &mut Bytes, src: &Bytes, ip0: U64, iend: U64, op0: U64, hist: U64, oend: U64): (U64, U64) {
+  var ip = ip0
+  var op = op0
+  val fits = iend >= FAST_IN && oend >= FAST_OUT && iend <= src.len && oend <= dst.len
+  val ilim = if (fits) { iend - FAST_IN } else { 0u64 }
+  val olim = if (fits) { oend - FAST_OUT } else { 0u64 }
+  while (fits && ip <= ilim && op <= olim && hist <= op) decreases (iend - ip) {
+    // loop-invariant (hoisted): the limits' relation to the ends, for the fact engine
+    if (ilim > iend || iend - ilim < FAST_IN || olim > oend || oend - olim < FAST_OUT) { return (ip, op) }
+    val token = src[ip].toU64()
+    val ll = token >> 4
+    val mc = token & 15u64
+    var np = ip
+    var nop = op
+    if (ll < 15u64) {
+      Vec<U8, 16>.loadLe(src, ip + 1u64).storeLe(dst, op)
+      val p = ip + 1u64 + ll
+      val o = op + ll
+      val off = src.loadLe16(p).toU64()
+      if (mc < 15u64) {
+        if (off >= 18u64 && off <= o - hist) {
+          // the match's (at most 18) bytes come from before o: load both halves first
+          val m = o - off
+          val a = Vec<U8, 16>.loadLe(dst, m)
+          val b = Vec<U8, 16>.loadLe(dst, m + 16u64)
+          a.storeLe(dst, o)
+          b.storeLe(dst, o + 16u64)
+        } else if (off != 0u64 && off <= o - hist) {
+          val m = o - off
+          if (off >= 16u64) {
+            Vec<U8, 16>.loadLe(dst, m).storeLe(dst, o)
+            Vec<U8, 16>.loadLe(dst, m + 16u64).storeLe(dst, o + 16u64)
+          } else {
+            lookup16(Vec<U8, 16>.loadLe(dst, m), Vec<U8, 16>.loadLe(PERIOD_IDX, off * 16u64)).storeLe(dst, o)
+            Vec<U8, 16>.loadLe(dst, m + 16u64 - (SPREAD16[off].toU64() & 15u64)).storeLe(dst, o + 16u64)
+          }
+        } else {
+          return (ip, op)
+        }
+        np = p + 2u64
+        nop = o + mc + MINMATCH
+      } else {
+        val (add, q) = matchLength(src, p + 2u64, iend)
+        if (add >= LEN_FAIL || q <= p || q > iend || off == 0u64 || off > o - hist || add > oend - o ||
+            oend - o - add < 32u64 + 15u64 + MINMATCH) { return (ip, op) }
+        val ml = 15u64 + MINMATCH + add
+        wildMatch(dst, o, off, ml)
+        np = q
+        nop = o + ml
+      }
+    } else {
+      val (a, b) = seqLongLits(dst, src, ip, iend, op, hist, oend)
+      np = a
+      nop = b
+    }
+    if (np <= ip || np > iend) { return (ip, op) }
+    ip = np
+    op = nop
+  }
+  (ip, op)
+}
+
+// The sequences of src[ip0, iend) into dst from op0, every rule of liblz4 applied (the
+// header comment), copies exact. cend is the capacity the rules are checked against;
+// dst.len bounds what is written (it may be smaller: a frame's last block). Returns the
+// end of the output, or an error.
+fun decSafe(dst: &mut Bytes, src: &Bytes, ip0: U64, iend: U64, op0: U64, hist: U64, cend: U64): U64 {
+  var ip = ip0
+  var op = op0
+  while (ip < iend && iend <= src.len && op <= cend && op <= dst.len && hist <= op) decreases (iend - ip) {
+    val start = ip
+    val token = src[ip].toU64()
+    ip = ip + 1u64
+    var ll = token >> 4
+    val short = ll < 15u64 && iend - ip >= 17u64 && cend - op >= 32u64
+    if (!short) {
+      if (ll == 15u64) {
+        val (add, q) = litLength(src, ip, iend)
+        if (add >= LEN_FAIL || q < ip || q > iend) { return lzErr(ERR_DECOMPRESSION_FAILED) }
+        ll = 15u64 + add
+        ip = q
+      }
+      if (ll > iend - ip || ll > cend - op) { return lzErr(ERR_DECOMPRESSION_FAILED) }
+      if (cend - op - ll < MFLIMIT || iend - ip - ll < 8u64) {
+        // the last sequence: its literals end the input exactly
+        if (iend - ip != ll) { return lzErr(ERR_DECOMPRESSION_FAILED) }
+        if (ll > dst.len - op) { return lzErr(ERR_DST_TOO_SMALL) }
+        dst.sub(op, ll).copyFrom(src.sub(ip, ll))
+        return op + ll
+      }
+    }
+    if (ll > iend - ip || iend - ip - ll < 2u64 || ll > cend - op) { return lzErr(ERR_DECOMPRESSION_FAILED) }
+    if (ll > dst.len - op) { return lzErr(ERR_DST_TOO_SMALL) }
+    copyLits(dst, src, op, ip, ll)
+    ip = ip + ll
+    op = op + ll
+    val off = src.loadLe16(ip).toU64()
+    ip = ip + 2u64
+    var ml = token & 15u64
+    val quick = short && ml < 15u64 && off >= 8u64 && off <= op - hist
+    if (!quick && ml == 15u64) {
+      val (add, q) = matchLength(src, ip, iend)
+      if (add >= LEN_FAIL || q < ip || q > iend) { return lzErr(ERR_DECOMPRESSION_FAILED) }
+      ml = 15u64 + add
+      ip = q
+    }
+    ml = ml + MINMATCH
+    if (!quick) {
+      if (off == 0u64) { return lzErr(ERR_OFFSET_ZERO) }
+      if (off > op - hist || ml > cend - op || cend - op - ml < LASTLITERALS) { return lzErr(ERR_DECOMPRESSION_FAILED) }
+    }
+    if (ip <= start || ip > iend) { return lzErr(ERR_DECOMPRESSION_FAILED) }
+    if (ml > dst.len - op) { return lzErr(ERR_DST_TOO_SMALL) }
+    copyMatchExact(dst, op, off, ml)
+    op = op + ml
+  }
+  // the input ended without a last sequence
+  lzErr(ERR_DECOMPRESSION_FAILED)
+}
+
+// The block src[ib, ie) into dst from op0; matches reach back at most to dst[hist]; cend
+// is the capacity the end-of-block rules are checked against (LZ4_decompress_safe's
+// dstCapacity, or a frame's block size), dst.len bounds what is written. Returns the end
+// of the output, or an error.
+fun decodeBlock(dst: &mut Bytes, src: &Bytes, ib: U64, ie: U64, op0: U64, hist: U64, cend: U64): U64 {
+  if (ie > src.len || ib > ie || hist > op0 || op0 > cend || op0 > dst.len) { return lzErr(ERR_GENERIC) }
+  // no capacity: only the empty block (a single 0 token) decodes
+  if (cend == op0) { return if (ie - ib == 1u64 && src[ib] == 0u8) { op0 } else { lzErr(ERR_DECOMPRESSION_FAILED) } }
+  if (ie == ib) { return lzErr(ERR_DECOMPRESSION_FAILED) }
+  val oend = if (cend < dst.len) { cend } else { dst.len }
+  val (ip, op) = decFast(dst, src, ib, ie, op0, hist, oend)
+  decSafe(dst, src, ip, ie, op, hist, cend)
+}

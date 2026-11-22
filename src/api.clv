@@ -1,0 +1,13 @@
+package lz4
+
+// The public API: LZ4 as C functions (`clever header`), shaped like liblz4's.
+
+@noabort(strict)
+export fun clever_lz4_decompress_safe(src: &Bytes, dst: &mut Bytes): U64 =
+  publicResult(decodeBlock(dst, src, 0u64, src.len, 0u64, 0u64, dst.len))
+
+@noabort(strict)
+export fun clever_lz4_is_error(r: U64): Bool = isError(r)
+
+@noabort(strict)
+export fun clever_lz4_error_code(r: U64): U64 = errorCode(r)
