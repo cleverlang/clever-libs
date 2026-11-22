@@ -3,7 +3,7 @@
 
 `clever checks F` reports lines of the package's concatenated source (`clever expand F`);
 this maps each back to `file:line` and prints one line per site (deduplicated across the
-functions it was inlined into), grouped by file:
+functions it was inlined into), grouped by file. Exit 2 when the package does not compile:
 
     tools/sites.py zstd/zstd.clv [--target c|wasm]
 """
@@ -20,11 +20,18 @@ def main(argv):
     src = argv[1]
     target = argv[argv.index("--target") + 1] if "--target" in argv else "c"
     env = dict(os.environ, CLEVER_TV=os.environ.get("CLEVER_TV", "strict"))
-    expand = subprocess.run(CLEVER + ["expand", src], capture_output=True, text=True, env=env).stdout
+    ex = subprocess.run(CLEVER + ["expand", src], capture_output=True, text=True, env=env)
+    if ex.returncode != 0:
+        sys.stderr.write(ex.stdout + ex.stderr)
+        sys.exit(2)
+    expand = ex.stdout
     marks = [(i + 1, m.group(1)) for i, line in enumerate(expand.split("\n"))
              if (m := re.match(r"// ---- clever (?:file|entry) .* path=(\S+) ----", line))]
     out = subprocess.run(CLEVER + ["checks", src, "--target", target], capture_output=True, text=True, env=env)
     text = out.stdout + out.stderr
+    if out.returncode != 0 and not re.search(r"\S+:\d+:\d+\s+\S+\s+.*?\s+in \S+", text):
+        sys.stderr.write(text)
+        sys.exit(2)
     seen = {}
     lines = text.split("\n")
     for i, line in enumerate(lines):

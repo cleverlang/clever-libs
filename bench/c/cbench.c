@@ -1,12 +1,12 @@
 /* In-process compression benchmark: Clever (clever_zstd_compress_ws, one workspace reused)
  * against libzstd (ZSTD_compressCCtx, one CCtx reused) at the same levels, on the same
  * input and output buffer. Ratio beside speed: the comparison that matters for an encoder
- * is speed at an equal ratio, so each line also names the libzstd level whose ratio is
- * nearest to Clever's (from the levels measured).
+ * is speed at an equal ratio, so each line also times libzstd at the lowest of its levels
+ * 1..19 whose ratio on this input is at least Clever's ("at >= ratio"), when one exists.
  *
  *   cbench ROUNDS MS LEVELS FILE...       LEVELS comma-separated, e.g. 1,3,9,19
  *
- * Implementations alternate within a round, the order reversed every other round; a
+ * The three alternate within a round, the order rotated every round; a
  * round runs one for about MS milliseconds; the reported speed is the median of the
  * per-round MB/s (input bytes). Every Clever frame is checked to decode back with libzstd.
  */
@@ -17,7 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <math.h>
 #include <zstd.h>
 #include "zstd_clever.h"
 
@@ -49,11 +48,8 @@ int main(int argc, char **argv) {
     fclose(f);
     size_t bound = (size_t)clever_zstd_compress_bound(n);
     uint8_t *dst = malloc(bound), *back = malloc(n + 1);
-    double refRatio[32];
-    for (int li = 0; li < nl; li++) {
-      size_t r = ZSTD_compressCCtx(cctx, dst, bound, src, n, levels[li]);
-      refRatio[li] = (double)n / (double)r;
-    }
+    double refRatio[20];
+    for (int k = 1; k <= 19; k++) refRatio[k] = (double)n / (double)ZSTD_compressCCtx(cctx, dst, bound, src, n, k);
     for (int li = 0; li < nl; li++) {
       int lv = levels[li];
       size_t wsz = (size_t)clever_zstd_cctx_size(lv, n);
@@ -62,16 +58,20 @@ int main(int argc, char **argv) {
       size_t d = ZSTD_decompress(back, n, dst, (size_t)c);
       if (clever_zstd_is_error(c) || ZSTD_isError(d) || d != n || memcmp(back, src, n)) { printf("%s level %d: bad frame\n", argv[a], lv); return 1; }
       size_t rsize = ZSTD_compressCCtx(cctx, dst, bound, src, n, lv);
-      double tc[64], tr[64], ratio[64];
+      double cr = (double)n / (double)c;
+      int eq = 0;  /* libzstd's lowest level reaching Clever's ratio, 0 if none */
+      for (int k = 19; k >= 1; k--) if (refRatio[k] >= cr) eq = k;
+      int impls = eq ? 3 : 2;
+      double tc[64], tr[64], te[64], ratio[64], ratioEq[64];
       for (int rd = 0; rd < rounds && rd < 64; rd++) {
-        double per[2];
-        for (int k = 0; k < 2; k++) {
-          int i = rd % 2 ? 1 - k : k;
+        double per[3];
+        for (int k = 0; k < impls; k++) {
+          int i = (k + rd) % impls;
           long calls = 0;
           double t0 = now(), t1;
           do {
             if (i == 0) clever_zstd_compress_ws(dst, bound, src, n, lv, 0, ws, wsz);
-            else ZSTD_compressCCtx(cctx, dst, bound, src, n, lv);
+            else ZSTD_compressCCtx(cctx, dst, bound, src, n, i == 1 ? lv : eq);
             calls++;
             t1 = now();
           } while ((t1 - t0) * 1e3 < ms);
@@ -80,13 +80,12 @@ int main(int argc, char **argv) {
         tc[rd] = (double)n / per[0] / 1e6;
         tr[rd] = (double)n / per[1] / 1e6;
         ratio[rd] = per[1] / per[0];
+        if (eq) { te[rd] = (double)n / per[2] / 1e6; ratioEq[rd] = per[2] / per[0]; }
       }
-      double cr = (double)n / (double)c;
-      int near = 0;
-      for (int j = 1; j < nl; j++) if (fabs(refRatio[j] - cr) < fabs(refRatio[near] - cr)) near = j;
-      printf("%-36s L%-2d clever %7.1f MB/s ratio %.3f | libzstd %7.1f MB/s ratio %.3f | clever/libzstd %.3f | nearest libzstd ratio: L%d (%.3f)\n",
-             argv[a], lv, median(tc, rounds), cr, median(tr, rounds), (double)n / (double)rsize, median(ratio, rounds),
-             levels[near], refRatio[near]);
+      printf("%-36s L%-2d clever %7.1f MB/s ratio %.3f | libzstd %7.1f MB/s ratio %.3f | clever/libzstd %.3f | ",
+             argv[a], lv, median(tc, rounds), cr, median(tr, rounds), (double)n / (double)rsize, median(ratio, rounds));
+      if (eq) printf("libzstd at >= ratio: L%d (%.3f) %.1f MB/s | clever/that %.3f\n", eq, refRatio[eq], median(te, rounds), median(ratioEq, rounds));
+      else printf("libzstd at >= ratio: none (its best %.3f)\n", refRatio[19]);
       free(ws);
     }
     free(src); free(dst); free(back);
