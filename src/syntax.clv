@@ -1090,3 +1090,12 @@ fun parse(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   if (slot(p, SL_DEPTH) > NEST_LIMIT) { return rxErr(E_NEST) }
   root
 }
+
+// ---------------------------------------------------------------- laws
+
+// ASCII case swapping is an involution on letters, and litNode's pair (c | 32, its upper
+// case (c | 32) - 32) is exactly a letter and its swap.
+law case_swap_involution(c: U64): !isAsciiLetter(c) ||
+  (isAsciiLetter(c ^ 32u64) && ((c ^ 32u64) ^ 32u64) == c && ((c | 32u64) == c || (c | 32u64) == (c ^ 32u64)) &&
+   (c | 32u64) - 32u64 == (c & ~32u64))
+  proof by bv

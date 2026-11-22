@@ -163,7 +163,7 @@ runs about 20,000 corrupted programs through every search under ASan/UBSan.
 ## Proven, tested
 
 Proven by the Clever kernel (`proof by bv`: bit-blasting with an LRAT certificate checked
-in the kernel), 12 laws:
+in the kernel), 13 laws:
 
 | law | file | states |
 |---|---|---|
@@ -177,6 +177,7 @@ in the kernel), 12 laws:
 | `fold_word_extends` | hir.clv | folding only adds letters |
 | `refine_key_in_map` | nfa.clv | byte-class refinement keys stay in their table |
 | `bt_fits_no_wrap` | backtrack.clv | the backtracker's state × position product does not wrap |
+| `case_swap_involution` | syntax.clv | ASCII case swapping is an involution on letters; a folded literal's class is the letter and its swap |
 | `err_roundtrip`, `values_are_not_errors` | hir.clv | the error encoding |
 
 Tested, against Rust regex 1.13.2 as the reference (`tests/oracle`): the parser's

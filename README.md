@@ -18,7 +18,7 @@ LLVM or Clever's verified direct emitter.
   hand-written edge cases and 240,000 generated patterns with haystacks: 0 differences
   outside the documented ones (Unicode and CRLF modes are rejected, group names are ASCII,
   the NFA size limit differs: docs/DESIGN.md, `tests/known.txt`).
-- **Proven laws.** 12 laws are proven by the Clever kernel, among them that the lazy DFA's
+- **Proven laws.** 13 laws are proven by the Clever kernel, among them that the lazy DFA's
   one-load-per-byte loop can never index outside its table, and that the SIMD
   case-insensitive compare accepts exactly a letter's two cases (docs/DESIGN.md).
 - **Speed.** SIMD prefilters (`Vec<U8, 16>`: NEON CMEQ/TBL) for literals, literal sets
