@@ -398,8 +398,9 @@ fun parseGreedy(dst: &mut Bytes, src: &Bytes, ew: &mut Bytes, level: U64) {
 }
 
 // The lazy parser (levels 4..9, zlib's deflate_slow): a match is taken only if the next
-// position does not have a longer one.
-fun parseLazy(dst: &mut Bytes, src: &Bytes, ew: &mut Bytes, level: U64) {
+// position does not have a longer one. With `filtered`, matches of at most 5 bytes are
+// dropped (zlib's Z_FILTERED strategy, which libpng uses for filtered image data).
+fun parseLazy(dst: &mut Bytes, src: &Bytes, ew: &mut Bytes, level: U64, filtered: Bool) {
   val n = src.len
   val lv = level % 10u64
   val good = CFG_GOOD[lv].toU64()
@@ -428,7 +429,7 @@ fun parseLazy(dst: &mut Bytes, src: &Bytes, ew: &mut Bytes, level: U64) {
       if (d != 0u64) {
         ml = l
         md = d
-        if (ml == MIN_MATCH && md > TOO_FAR) { ml = MIN_MATCH - 1u64 }
+        if (ml <= 5u64 && (filtered || (ml == MIN_MATCH && md > TOO_FAR))) { ml = MIN_MATCH - 1u64 }
       }
     }
     if (pl >= MIN_MATCH && ml <= pl && pd >= 1u64 && pd <= WSIZE && s >= 1u64 && pl - 1u64 <= look) {
@@ -482,8 +483,9 @@ fun zlibBound(n: U64): U64 =
   if (n > SIZE_LIMIT) { SIZE_LIMIT + 1u64 } else { n + 6u64 * (n / SYM_CAP + n / 65535u64 + 2u64) + 22u64 }
 
 // src as a raw DEFLATE stream into dst at level 0..9, from dst[at..]: the end position, or
-// an error. The chain heads are cleared (the workspace's contents never matter).
-fun deflateInto(dst: &mut Bytes, at: U64, src: &Bytes, level: U64, ew: &mut Bytes): U64 {
+// an error. `filtered` selects zlib's Z_FILTERED strategy. The chain heads are cleared (the
+// workspace's contents never matter).
+fun deflateIntoS(dst: &mut Bytes, at: U64, src: &Bytes, level: U64, filtered: Bool, ew: &mut Bytes): U64 {
   if (ew.len < E_WS) { return perr(ERR_WS_TOO_SMALL) }
   if (level > 9u64) { return perr(ERR_ARGUMENT) }
   ew.sub(E_HEAD, 131072u64).fill(0u8)
@@ -493,25 +495,31 @@ fun deflateInto(dst: &mut Bytes, at: U64, src: &Bytes, level: U64, ew: &mut Byte
   wSet(ew, W_OVF, 0u64)
   if (level == 0u64) { writeStored(dst, src, ew, 0u64, src.len, true) }
   else if (level <= 3u64) { parseGreedy(dst, src, ew, level) }
-  else { parseLazy(dst, src, ew, level) }
+  else { parseLazy(dst, src, ew, level, filtered) }
   wAlign(dst, ew)
   if (wGet(ew, W_OVF) != 0u64 || wGet(ew, W_OP) > dst.len) { return perr(ERR_DST_TOO_SMALL) }
   wGet(ew, W_OP)
 }
 
+fun deflateInto(dst: &mut Bytes, at: U64, src: &Bytes, level: U64, ew: &mut Bytes): U64 =
+  deflateIntoS(dst, at, src, level, false, ew)
+
 // src as a zlib stream into dst[at..]: the end position, or an error. CINFO 7 (32 KiB
 // window), FLEVEL as zlib sets it.
-fun zlibInto(dst: &mut Bytes, at: U64, src: &Bytes, level: U64, ew: &mut Bytes): U64 {
+fun zlibIntoS(dst: &mut Bytes, at: U64, src: &Bytes, level: U64, filtered: Bool, ew: &mut Bytes): U64 {
   if (at > dst.len || dst.len - at < 6u64) { return perr(ERR_DST_TOO_SMALL) }
   val flevel = if (level <= 1u64) { 0u64 } else if (level <= 5u64) { 1u64 } else if (level == 6u64) { 2u64 } else { 3u64 }
-  val cmf = 0x78u64
+  // CMF 0x78; FLG: FLEVEL, then FCHECK making CMF * 256 + FLG a multiple of 31 (as zlib)
   var flg = flevel << 6
-  flg = flg + (31u64 - (cmf * 256u64 + flg) % 31u64)
-  dst[at] = cmf.truncU8()
+  flg = flg +% (31u64 - (30720u64 +% flg) % 31u64)
+  dst[at] = 0x78u8
   dst[at + 1u64] = flg.truncU8()
-  val e = deflateInto(dst, at + 2u64, src, level, ew)
+  val e = deflateIntoS(dst, at + 2u64, src, level, filtered, ew)
   if (isError(e)) { return e }
   if (e > dst.len || dst.len - e < 4u64) { return perr(ERR_DST_TOO_SMALL) }
   dst.storeBe32(e, adler32Update(1u32, src, 0u64, src.len))
   e + 4u64
 }
+
+fun zlibInto(dst: &mut Bytes, at: U64, src: &Bytes, level: U64, ew: &mut Bytes): U64 =
+  zlibIntoS(dst, at, src, level, false, ew)

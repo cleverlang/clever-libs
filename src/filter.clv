@@ -266,3 +266,108 @@ fun unfilterRow(b: &mut Bytes, cur: U64, prev: U64, n: U64, bpp: U64, ft: U64, f
   else if (ft == 3u64) { avgRow(b, cur, prev, n, bpp, first) }
   else if (ft == 4u64) { paethRow(b, cur, prev, n, bpp) }
 }
+
+// ---------------------------------------------------------------- filtering (the encoder)
+//
+// The encoder knows every pixel, so all five filters are lanewise: 16 bytes a step, with
+// a = the row 16 bytes on shifted by bpp, b = the previous row, c = the previous row
+// shifted. Paeth runs in 8-bit lanes (paeth8, law paeth8_spec): pa = |b - c| and
+// pb = |a - c| are max - min, and pc = |(a - c) + (b - c)| is pa + pb (saturating: a
+// predictor compares pa and pb, both at most 255, with it, so 255 decides like any larger
+// value) when the two differences have the same sign, else |pa - pb|.
+
+// The 8-bit Paeth predictor in scalar form: what each vector lane computes.
+inline fun minU8(x: U32, y: U32): U32 = if (x < y) { x } else { y }
+inline fun maxU8(x: U32, y: U32): U32 = if (x < y) { y } else { x }
+fun paeth8(a: U32, b: U32, c: U32): U32 {
+  val pa = maxU8(b, c) - minU8(b, c)
+  val pb = maxU8(a, c) - minU8(a, c)
+  val same = (b < c) == (a < c)
+  val sum = pa + pb
+  val pc = if (same) { if (sum > 255u32) { 255u32 } else { sum } } else { maxU8(pa, pb) - minU8(pa, pb) }
+  if (pb >= pa && pc >= pa) { a } else if (pc >= pb) { b } else { c }
+}
+
+law paeth8_spec(a: U8, b: U8, c: U8): paeth8(a.toU32(), b.toU32(), c.toU32()) == paethRef(a, b, c).toU32()
+  proof by bv
+
+// The predictor of filter ft (1..4) for 16 bytes: x the bytes, a their left neighbours, b
+// the bytes above, c above-left.
+inline fun predict16(ft: U64, a: Vec<U8, 16>, b: Vec<U8, 16>, c: Vec<U8, 16>): Vec<U8, 16> {
+  if (ft == 1u64) { a }
+  else if (ft == 2u64) { b }
+  else if (ft == 3u64) { (a & b) +% ((a ^ b) >> 1) }
+  else {
+    val pa = max(b, c) -% min(b, c)
+    val pb = max(a, c) -% min(a, c)
+    val same = ~(b.lt(c) ^ a.lt(c))
+    val pc = blend(same, addSat(pa, pb), max(pa, pb) -% min(pa, pb))
+    val takeA = ~pb.lt(pa) & ~pc.lt(pa)
+    val takeB = ~pc.lt(pb)
+    blend(takeA, a, blend(takeB, b, c))
+  }
+}
+
+// The predictor of filter ft for byte i of the row px[cur, cur + n) (prev the row above,
+// none when first), scalar.
+inline fun predict1(px: &Bytes, cur: U64, prev: U64, i: U64, bpp: U64, ft: U64, first: Bool): U32 {
+  val ia = cur +% i -% bpp
+  val ib = prev +% i
+  val ic = prev +% i -% bpp
+  val a = if (i >= bpp && ia < px.len) { px[ia].toU32() } else { 0u32 }
+  val b = if (!first && ib < px.len) { px[ib].toU32() } else { 0u32 }
+  val c = if (!first && i >= bpp && ic < px.len) { px[ic].toU32() } else { 0u32 }
+  if (ft == 1u64) { a } else if (ft == 2u64) { b } else if (ft == 3u64) { (a + b) >> 1 } else if (ft == 4u64) { paeth(a, b, c) } else { 0u32 }
+}
+
+// Filters the row px[cur, cur + n) with ft (0..4) into out[at, at + n); prev is the row
+// above (ignored when first: zeros). Returns the sum of the filtered bytes read as signed
+// (libpng's heuristic), and writes them only when `write`.
+fun filterRow(out: &mut Bytes, at: U64, px: &Bytes, cur: U64, prev: U64, n: U64, bpp: U64, ft: U64, first: Bool,
+    write: Bool): U64 {
+  if (cur > px.len || n > px.len - cur || prev > px.len || n > px.len - prev || at > out.len || n > out.len - at ||
+      bpp == 0u64 || bpp > 8u64 || ft > 4u64) {
+    return 0xFFFFFFFFFFFFFFFFu64
+  }
+  var sum = 0u64
+  val head = if (n < 16u64) { n } else { 16u64 }
+  for (i in 0u64 until head) {
+    val d = (px[cur + i].toU32() -% predict1(px, cur, prev, i, bpp, ft, first)) & 255u32
+    if (write && at +% i < out.len) { out[at +% i] = d.truncU8() }
+    sum = sum +% (if (d < 128u32) { d } else { 256u32 - d }).toU64()
+  }
+  var i = head
+  val z = Vec<U8, 16>.splat(0u8)
+  val lo = Vec<U16, 8>.splat(255u16)
+  val lo32 = Vec<U32, 4>.splat(65535u32)
+  var acc = Vec<U32, 4>.splat(0u32)
+  var steps = 0u64
+  while (i >= 16u64 && i <= n && n - i >= 16u64 && cur <= px.len && n <= px.len - cur && prev <= px.len &&
+         n <= px.len - prev && at <= out.len && n <= out.len - at)
+    decreases (n - i) {
+    val x = Vec<U8, 16>.loadLe(px, cur + i)
+    val a = Vec<U8, 16>.loadLe(px, cur + i - bpp)
+    val b = if (first) { z } else { Vec<U8, 16>.loadLe(px, prev + i) }
+    val c = if (first) { z } else { Vec<U8, 16>.loadLe(px, prev + i - bpp) }
+    val d = if (ft == 0u64) { x } else { x -% predict16(ft, a, b, c) }
+    if (write) { d.storeLe(out, at + i) }
+    // |d| as a signed byte is min(d, -d); summed in U32 lanes, flushed every 2^16 steps
+    val w = Vec<U16, 8>.from(min(d, z -% d))
+    val q = Vec<U32, 4>.from((w & lo) +% (w >> 8))
+    acc = acc +% (q & lo32) +% (q >> 16)
+    steps = steps +% 1u64
+    if (steps >= 65536u64) {
+      sum = sum +% acc.lane(0).toU64() +% acc.lane(1).toU64() +% acc.lane(2).toU64() +% acc.lane(3).toU64()
+      acc = Vec<U32, 4>.splat(0u32)
+      steps = 0u64
+    }
+    i = i + 16u64
+  }
+  sum = sum +% acc.lane(0).toU64() +% acc.lane(1).toU64() +% acc.lane(2).toU64() +% acc.lane(3).toU64()
+  for (j in i until n) {
+    val d = (px[cur + j].toU32() -% predict1(px, cur, prev, j, bpp, ft, first)) & 255u32
+    if (write) { out[at + j] = d.truncU8() }
+    sum = sum +% (if (d < 128u32) { d } else { 256u32 - d }).toU64()
+  }
+  sum
+}

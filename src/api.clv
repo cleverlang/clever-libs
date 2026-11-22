@@ -66,3 +66,24 @@ export fun clever_zlib_compress(dst: &mut Bytes, src: &Bytes, level: U32, ws: &m
 @noabort(strict)
 export fun clever_deflate_compress(dst: &mut Bytes, src: &Bytes, level: U32, ws: &mut Bytes): U64 =
   deflateInto(dst, 0u64, src, level.toU64(), ws)
+
+// ---------------------------------------------------------------- PNG encoding
+//
+//   clever_png_encode_ws_size(w, h, ct, d)          workspace bytes
+//   clever_png_encode_bound(w, h, ct, d, n)         the most a PNG of the image takes (n
+//                                                   palette entries)
+//   clever_png_encode(dst, px, w, h, ct, d, pal, level, ws)
+//                                                   the PNG's size, or an error
+// px: the image in the FMT_RAW layout; pal: n RGBA entries for color type 3, empty
+// otherwise; level 0..9 (zlib's; 6 is libpng's default).
+
+export fun clever_png_encode_ws_size(width: U32, height: U32, color_type: U32, bit_depth: U32): U64 =
+  encodeWsSize(width.toU64(), height.toU64(), color_type.toU64(), bit_depth.toU64())
+
+export fun clever_png_encode_bound(width: U32, height: U32, color_type: U32, bit_depth: U32, palette_entries: U32): U64 =
+  encodeBound(width.toU64(), height.toU64(), color_type.toU64(), bit_depth.toU64(), palette_entries.toU64())
+
+@noabort(strict)
+export fun clever_png_encode(dst: &mut Bytes, pixels: &Bytes, width: U32, height: U32, color_type: U32, bit_depth: U32,
+    palette: &Bytes, level: U32, ws: &mut Bytes): U64 =
+  encodePng(dst, pixels, width.toU64(), height.toU64(), color_type.toU64(), bit_depth.toU64(), palette, level.toU64(), ws)
