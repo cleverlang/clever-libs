@@ -1,0 +1,517 @@
+package png
+
+// DEFLATE (RFC 1951) and zlib (RFC 1950) compression, one shot, levels 0..9 with zlib's
+// parameters and parsers (deflate.c):
+//
+//   level  good lazy nice chain  parser
+//   1      4    4    8     4     greedy (deflate_fast)
+//   2      4    5    16    8     greedy
+//   3      4    6    32    32    greedy
+//   4      4    4    16    16    lazy (deflate_slow)
+//   5      8    16   32    32    lazy
+//   6      8    16   128   128   lazy (zlib's default)
+//   7      8    32   128   256   lazy
+//   8      32   128  258   1024  lazy
+//   9      32   258  258   4096  lazy
+//   0      stored blocks only
+//
+// A block ends every SYM_CAP symbols (zlib's at memLevel 8) and at the end of the input.
+// Each is written in the smallest of its three forms: stored (split in 65,535-byte
+// pieces), fixed codes, or its own codes (the comparison is exact, in bits). The output
+// is written through a 64-bit bit buffer; a write that would pass the end of the
+// destination sets an overflow flag instead, and the result is then ERR_DST_TOO_SMALL.
+
+const CFG_GOOD: Array<U16, 10> = [0, 4, 4, 4, 4, 8, 8, 8, 32, 32]
+const CFG_LAZY: Array<U16, 10> = [0, 4, 5, 6, 4, 16, 16, 32, 128, 258]
+const CFG_NICE: Array<U16, 10> = [0, 8, 16, 32, 16, 32, 128, 128, 258, 258]
+const CFG_CHAIN: Array<U16, 10> = [0, 4, 8, 32, 16, 32, 128, 256, 1024, 4096]
+
+// writer state slots (U64 at E_STATE)
+const W_BITS: U64 = 0u64
+const W_NB: U64 = 8u64
+const W_OP: U64 = 16u64
+const W_OVF: U64 = 24u64
+
+inline fun wGet(ew: &Bytes, slot: U64): U64 =
+  if (ew.len >= E_WS) { ew.loadLe64(E_STATE + (slot & 120u64)) } else { 0u64 }
+
+inline fun wSet(ew: &mut Bytes, slot: U64, v: U64) {
+  if (ew.len >= E_WS) { ew.storeLe64(E_STATE + (slot & 120u64), v) }
+}
+
+// Appends the n <= 32 low bits of v.
+fun wPut(dst: &mut Bytes, ew: &mut Bytes, v: U64, n: U64) {
+  val k = n & 63u64
+  var bits = wGet(ew, W_BITS) | ((v & ((1u64 << k) -% 1u64)) << (wGet(ew, W_NB) & 31u64))
+  var nb = (wGet(ew, W_NB) & 31u64) + k
+  var op = wGet(ew, W_OP)
+  if (nb >= 32u64) {
+    if (op <= dst.len && dst.len - op >= 4u64) { dst.storeLe32(op, bits.truncU32()) } else { wSet(ew, W_OVF, 1u64) }
+    op = op +% 4u64
+    bits = bits >> 32
+    nb = nb - 32u64
+  }
+  wSet(ew, W_BITS, bits)
+  wSet(ew, W_NB, nb)
+  wSet(ew, W_OP, op)
+}
+
+// Writes out the bits still buffered, the last byte padded with zeros.
+fun wAlign(dst: &mut Bytes, ew: &mut Bytes) {
+  var bits = wGet(ew, W_BITS)
+  val nb = wGet(ew, W_NB) & 63u64
+  var op = wGet(ew, W_OP)
+  for (k in 0u64 until 8u64) {
+    if (k * 8u64 < nb) {
+      if (op < dst.len) { dst[op] = bits.truncU8() } else { wSet(ew, W_OVF, 1u64) }
+      op = op +% 1u64
+      bits = bits >> 8
+    }
+  }
+  wSet(ew, W_BITS, 0u64)
+  wSet(ew, W_NB, 0u64)
+  wSet(ew, W_OP, op)
+}
+
+// src[from, from + n) as stored blocks of at most 65,535 bytes (the last of them final if
+// `last`): each a 3-bit header, padding to the byte, LEN, NLEN and the bytes.
+fun writeStored(dst: &mut Bytes, src: &Bytes, ew: &mut Bytes, from: U64, n: U64, last: Bool) {
+  if (from > src.len || n > src.len - from) { return }
+  var p = from
+  val end = from + n
+  for (it in 0u64 until n / 65535u64 + 1u64) {
+    if (p > end || end > src.len) { break }
+    val k = if (end - p > 65535u64) { 65535u64 } else { end - p }
+    if (k > end - p) { break }
+    val fin = last && p + k == end
+    wPut(dst, ew, if (fin) { 1u64 } else { 0u64 }, 3u64)
+    wAlign(dst, ew)
+    val op = wGet(ew, W_OP)
+    if (op <= dst.len && dst.len - op >= 4u64 && k <= dst.len - op - 4u64) {
+      dst.storeLe16(op, k.truncU16())
+      dst.storeLe16(op + 2u64, (k ^ 0xFFFFu64).truncU16())
+      dst.sub(op + 4u64, k).copyFrom(src.sub(p, k))
+    } else { wSet(ew, W_OVF, 1u64) }
+    wSet(ew, W_OP, op +% 4u64 +% k)
+    p = p + k
+    if (p >= end) { break }
+  }
+}
+
+// The fixed codes' lengths (RFC 1951 §3.2.6) to E_LLEN and E_DLEN.
+fun fixedLengths(ew: &mut Bytes) {
+  if (ew.len < E_WS) { return }
+  for (s in 0u64 until 288u64) {
+    ew[E_LLEN + s] = if (s < 144u64) { 8u8 } else if (s < 256u64) { 9u8 } else if (s < 280u64) { 7u8 } else { 8u8 }
+  }
+  for (s in 0u64 until 32u64) { ew[E_DLEN + s] = 5u8 }
+}
+
+// Code length i of the sequence a dynamic header sends: the hlit literal/length lengths,
+// then the distance ones.
+inline fun seqLen(ew: &Bytes, i: U64, hlit: U64): U64 =
+  if (ew.len < E_WS) { 0u64 }
+  else if (i < hlit) { ew[E_LLEN + (i % 288u64)].toU64() } else { ew[E_DLEN + ((i - hlit) & 31u64)].toU64() }
+
+// The code length code symbols of the n lengths (RFC 1951 §3.2.7, zlib's scan_tree
+// rules: runs of 3..6 repeats as 16, of 3..10 zeros as 17, of 11..138 zeros as 18) to
+// E_RLE (symbol | extra << 5), their frequencies to E_PFREQ: the number of symbols.
+fun rleLengths(ew: &mut Bytes, hlit: U64, n: U64): U64 {
+  if (ew.len < E_WS || n > 316u64) { return 0u64 }
+  for (s in 0u64 until 19u64) { ew.storeLe32(E_PFREQ + s * 4u64, 0u32) }
+  var out = 0u64
+  var i = 0u64
+  for (it in 0u64 until 316u64) {
+    if (i >= n || out >= 316u64) { break }
+    val l = seqLen(ew, i, hlit)
+    var run = 1u64
+    for (k in 0u64 until 138u64) {
+      if (i + run >= n || run >= 138u64 || seqLen(ew, i + run, hlit) != l) { break }
+      run = run + 1u64
+    }
+    var sym = l
+    var extra = 0u64
+    var used = 1u64
+    if (l == 0u64 && run >= 11u64) { sym = 18u64; extra = run - 11u64; used = run }
+    else if (l == 0u64 && run >= 3u64) { sym = 17u64; extra = run - 3u64; used = run }
+    else if (l != 0u64 && run >= 4u64) {
+      // the length once, then repeats of it (16: 3..6 times)
+      ew.storeLe16(E_RLE + out * 2u64, l.truncU16())
+      ew.storeLe32(E_PFREQ + (l & 15u64) * 4u64, ew.loadLe32(E_PFREQ + (l & 15u64) * 4u64) +% 1u32)
+      out = out + 1u64
+      val rep = if (run - 1u64 > 6u64) { 6u64 } else { run - 1u64 }
+      sym = 16u64
+      extra = rep - 3u64
+      used = rep + 1u64
+    }
+    if (out < 316u64) {
+      ew.storeLe16(E_RLE + out * 2u64, (sym | (extra << 5)).truncU16())
+      ew.storeLe32(E_PFREQ + (sym % 19u64) * 4u64, ew.loadLe32(E_PFREQ + (sym % 19u64) * 4u64) +% 1u32)
+      out = out + 1u64
+    }
+    i = i +% used
+  }
+  out
+}
+
+// Writes the block's symbols E_SYM[0, nsym) with the codes in E_LCODE/E_LLEN and
+// E_DCODE/E_DLEN, then the end-of-block code: the writer's state in registers.
+fun writeSymbols(dst: &mut Bytes, ew: &mut Bytes, nsym: U64) {
+  if (ew.len < E_WS || nsym > SYM_CAP) { return }
+  var bits = wGet(ew, W_BITS)
+  var nb = wGet(ew, W_NB) & 31u64
+  var op = wGet(ew, W_OP)
+  var ovf = wGet(ew, W_OVF)
+  // nb < 32 at each step's start (each step flushes 32 bits once it has them), so the
+  // wrapping additions below never wrap and every shift is below 64
+  for (i in 0u64 until nsym) {
+    if (ew.len < E_WS) { break }
+    val s = ew.loadLe32(E_SYM + i * 4u64)
+    if ((s & SYM_MATCH) == 0u32) {
+      val lit = (s & 255u32).toU64()
+      bits = bits | (ew.loadLe16(E_LCODE + lit * 2u64).toU64() << (nb & 63u64))
+      nb = nb +% (ew[E_LLEN + lit].toU64() & 15u64)
+    } else {
+      val len = ((s & 255u32).toU64()) + 3u64
+      val dist = ((s >> 8) & 0x7FFFu32).toU64() + 1u64
+      val ls = lenSym(len)
+      val lc = (ls - 257u64) % 29u64
+      bits = bits | (ew.loadLe16(E_LCODE + (ls % 288u64) * 2u64).toU64() << (nb & 63u64))
+      nb = nb +% (ew[E_LLEN + (ls % 288u64)].toU64() & 15u64)
+      bits = bits | (((len -% LEN_BASE[lc].toU64()) & 31u64) << (nb & 63u64))
+      nb = nb +% (LEN_EXTRA[lc].toU64() & 7u64)
+      if (nb >= 32u64) {
+        if (op <= dst.len && dst.len - op >= 4u64) { dst.storeLe32(op, bits.truncU32()) } else { ovf = 1u64 }
+        op = op +% 4u64
+        bits = bits >> 32
+        nb = nb - 32u64
+      }
+      val ds = distSym(dist) % 30u64
+      bits = bits | (ew.loadLe16(E_DCODE + ds * 2u64).toU64() << (nb & 63u64))
+      nb = nb +% (ew[E_DLEN + ds].toU64() & 15u64)
+      bits = bits | (((dist -% DIST_BASE[ds].toU64()) & 8191u64) << (nb & 63u64))
+      nb = nb +% (DIST_EXTRA[ds].toU64() & 15u64)
+    }
+    if (nb >= 32u64) {
+      if (op <= dst.len && dst.len - op >= 4u64) { dst.storeLe32(op, bits.truncU32()) } else { ovf = 1u64 }
+      op = op +% 4u64
+      bits = bits >> 32
+      nb = (nb - 32u64) & 31u64
+    }
+  }
+  wSet(ew, W_BITS, bits)
+  wSet(ew, W_NB, nb & 31u64)
+  wSet(ew, W_OP, op)
+  wSet(ew, W_OVF, ovf)
+  if (ew.len >= E_WS) { wPut(dst, ew, ew.loadLe16(E_LCODE + 512u64).toU64(), ew[E_LLEN + 256u64].toU64() & 15u64) }
+}
+
+// The bits of the block's symbols with the lengths now in E_LLEN and E_DLEN (extra bits
+// included, the end-of-block code too).
+fun symbolBits(ew: &Bytes): U64 {
+  if (ew.len < E_WS) { return 0u64 }
+  var bits = 0u64
+  for (s in 0u64 until 286u64) {
+    val f = ew.loadLe32(E_LFREQ + s * 4u64).toU64()
+    val x = if (s >= 257u64) { LEN_EXTRA[(s - 257u64) % 29u64].toU64() } else { 0u64 }
+    bits = bits +% f *% (ew[E_LLEN + s].toU64() + x)
+  }
+  for (s in 0u64 until 30u64) {
+    bits = bits +% ew.loadLe32(E_DFREQ + s * 4u64).toU64() *% (ew[E_DLEN + s].toU64() + DIST_EXTRA[s].toU64())
+  }
+  bits
+}
+
+// The same with the fixed codes' lengths (RFC 1951 §3.2.6), from the frequencies alone.
+fun fixedBits(ew: &Bytes): U64 {
+  if (ew.len < E_WS) { return 0u64 }
+  var bits = 0u64
+  for (s in 0u64 until 286u64) {
+    val f = ew.loadLe32(E_LFREQ + s * 4u64).toU64()
+    val l = if (s < 144u64) { 8u64 } else if (s < 256u64) { 9u64 } else if (s < 280u64) { 7u64 } else { 8u64 }
+    val x = if (s >= 257u64) { LEN_EXTRA[(s - 257u64) % 29u64].toU64() } else { 0u64 }
+    bits = bits +% f *% (l + x)
+  }
+  for (s in 0u64 until 30u64) {
+    bits = bits +% ew.loadLe32(E_DFREQ + s * 4u64).toU64() *% (5u64 + DIST_EXTRA[s].toU64())
+  }
+  bits
+}
+
+// The block's symbol frequencies to E_LFREQ and E_DFREQ (the end-of-block symbol once).
+fun countFreqs(ew: &mut Bytes, nsym: U64) {
+  if (ew.len < E_WS || nsym > SYM_CAP) { return }
+  for (s in 0u64 until 288u64) { ew.storeLe32(E_LFREQ + s * 4u64, 0u32) }
+  for (s in 0u64 until 32u64) { ew.storeLe32(E_DFREQ + s * 4u64, 0u32) }
+  for (i in 0u64 until nsym) {
+    if (ew.len < E_WS) { break }
+    val sy = ew.loadLe32(E_SYM + i * 4u64)
+    if ((sy & SYM_MATCH) == 0u32) {
+      val at = E_LFREQ + (sy & 255u32).toU64() * 4u64
+      ew.storeLe32(at, ew.loadLe32(at) +% 1u32)
+    } else {
+      val la = E_LFREQ + (lenSym(((sy & 255u32).toU64()) + 3u64) % 288u64) * 4u64
+      wsSet32(ew, la, wsGet32(ew, la) +% 1u64)
+      val da = E_DFREQ + (distSym(((sy >> 8) & 0x7FFFu32).toU64() + 1u64) % 32u64) * 4u64
+      wsSet32(ew, da, wsGet32(ew, da) +% 1u64)
+    }
+  }
+  if (ew.len >= E_WS) { ew.storeLe32(E_LFREQ + 1024u64, 1u32) }
+}
+
+// One more than the last nonzero of the n lengths at ew[at..], at least lo.
+fun lastUsed(ew: &Bytes, at: U64, n: U64, lo: U64): U64 {
+  if (at > ew.len || n > ew.len - at || lo > n) { return n }
+  var k = n
+  for (j in 0u64 until n) {
+    if (k <= lo || ew[at + k - 1u64] != 0u8) { break }
+    k = k - 1u64
+  }
+  k
+}
+
+// The bits a dynamic block takes (header, code length code, lengths, symbols).
+fun dynamicBits(ew: &Bytes, hclen: U64, nrle: U64): U64 {
+  if (ew.len < E_WS || hclen > 19u64 || nrle > 316u64) { return 0xFFFFFFFFFFFFu64 }
+  // bit counts: a block holds at most SYM_CAP symbols of at most 48 bits, so these
+  // wrapping sums never wrap
+  var dyn = 17u64 +% 3u64 *% hclen +% symbolBits(ew)
+  for (i in 0u64 until nrle) {
+    val sy = ew.loadLe16(E_RLE + i * 2u64).toU64() & 31u64
+    val xb = if (sy == 16u64) { 2u64 } else if (sy == 17u64) { 3u64 } else if (sy == 18u64) { 7u64 } else { 0u64 }
+    dyn = dyn +% ew[E_PLEN + (sy % 19u64)].toU64() +% xb
+  }
+  dyn
+}
+
+// A dynamic block's header after its 3 bits: HLIT, HDIST, HCLEN, the code length code's
+// lengths, then the lengths' code length code symbols.
+fun writeDynamicHeader(dst: &mut Bytes, ew: &mut Bytes, hlit: U64, hdist: U64, hclen: U64, nrle: U64) {
+  if (ew.len < E_WS || hlit < 257u64 || hdist < 1u64 || hclen < 4u64 || hclen > 19u64 || nrle > 316u64) { return }
+  wPut(dst, ew, hlit - 257u64, 5u64)
+  wPut(dst, ew, hdist - 1u64, 5u64)
+  wPut(dst, ew, hclen - 4u64, 4u64)
+  for (k in 0u64 until hclen) {
+    if (ew.len >= E_WS) { wPut(dst, ew, ew[E_PLEN + PRE_ORDER[k].toU64()].toU64(), 3u64) }
+  }
+  for (i in 0u64 until nrle) {
+    if (ew.len >= E_WS) {
+      val r = ew.loadLe16(E_RLE + i * 2u64).toU64()
+      val sy = (r & 31u64) % 19u64
+      wPut(dst, ew, ew.loadLe16(E_PCODE + sy * 2u64).toU64(), ew[E_PLEN + sy].toU64())
+      if (sy == 16u64) { wPut(dst, ew, r >> 5, 2u64) }
+      else if (sy == 17u64) { wPut(dst, ew, r >> 5, 3u64) }
+      else if (sy == 18u64) { wPut(dst, ew, r >> 5, 7u64) }
+    }
+  }
+}
+
+// Ends a block: E_SYM[0, nsym) covering src[from, to), in its smallest form.
+fun flushBlock(dst: &mut Bytes, src: &Bytes, ew: &mut Bytes, nsym: U64, from: U64, to: U64, last: Bool) {
+  if (ew.len < E_WS || nsym > SYM_CAP || from > to || to > src.len) { return }
+  countFreqs(ew, nsym)
+  // the block's own codes
+  buildLengths(ew, E_LFREQ, 286u64, E_LLEN, 15u64, E_SC)
+  ew[E_LLEN + 286u64] = 0u8
+  ew[E_LLEN + 287u64] = 0u8
+  buildLengths(ew, E_DFREQ, 30u64, E_DLEN, 15u64, E_SC)
+  ew[E_DLEN + 30u64] = 0u8
+  ew[E_DLEN + 31u64] = 0u8
+  val hlit = lastUsed(ew, E_LLEN, 286u64, 257u64)
+  val hdist = lastUsed(ew, E_DLEN, 30u64, 1u64)
+  val nrle = rleLengths(ew, hlit, hlit +% hdist)
+  buildLengths(ew, E_PFREQ, 19u64, E_PLEN, 7u64, E_SC)
+  var hclen = 19u64
+  for (k in 0u64 until 15u64) { if (hclen > 4u64 && ew[E_PLEN + PRE_ORDER[(hclen -% 1u64) % 19u64].toU64()] == 0u8) { hclen = hclen - 1u64 } }
+  val dyn = dynamicBits(ew, hclen, nrle)
+  // stored: per piece 3 header bits, padding (at most 7), LEN and NLEN, the bytes (a
+  // block covers at most SYM_CAP * 258 bytes: no wrap)
+  val n = to - from
+  val stored = (n / 65535u64 + 1u64) *% 42u64 +% n *% 8u64
+  val fixed = 3u64 +% fixedBits(ew)
+  if (stored <= dyn && stored <= fixed) {
+    writeStored(dst, src, ew, from, n, last)
+  } else if (fixed <= dyn) {
+    fixedLengths(ew)
+    wPut(dst, ew, (if (last) { 1u64 } else { 0u64 }) | 2u64, 3u64)
+    buildCodes(ew, E_LLEN, 288u64, E_LCODE)
+    buildCodes(ew, E_DLEN, 32u64, E_DCODE)
+    writeSymbols(dst, ew, nsym)
+  } else {
+    buildCodes(ew, E_LLEN, 288u64, E_LCODE)
+    buildCodes(ew, E_DLEN, 32u64, E_DCODE)
+    buildCodes(ew, E_PLEN, 19u64, E_PCODE)
+    wPut(dst, ew, (if (last) { 1u64 } else { 0u64 }) | 4u64, 3u64)
+    writeDynamicHeader(dst, ew, hlit, hdist, hclen, nrle)
+    writeSymbols(dst, ew, nsym)
+  }
+}
+
+inline fun symPut(ew: &mut Bytes, i: U64, v: U32) {
+  if (i < SYM_CAP && ew.len >= E_WS) { ew.storeLe32(E_SYM + i * 4u64, v) }
+}
+
+// The greedy parser (levels 1..3, zlib's deflate_fast): src[0, n) as blocks.
+fun parseGreedy(dst: &mut Bytes, src: &Bytes, ew: &mut Bytes, level: U64) {
+  val n = src.len
+  val lv = level % 10u64
+  val good = CFG_GOOD[lv].toU64()
+  val maxInsert = CFG_LAZY[lv].toU64()
+  val nice = CFG_NICE[lv].toU64()
+  val chain = CFG_CHAIN[lv].toU64()
+  var s = 0u64
+  var nsym = 0u64
+  var blockStart = 0u64
+  for (it in 0u64 until n) {
+    if (s >= n) { break }
+    val look = n - s
+    var head = 0u64
+    if (look >= MIN_MATCH) { head = insertPos(ew, src, s) }
+    var ml = 0u64
+    var md = 0u64
+    if (head != 0u64 && head <= s && s - (head - 1u64) <= WSIZE) {
+      val maxLen = if (look > MAX_MATCH) { MAX_MATCH } else { look }
+      val (l, d) = longestMatch(ew, src, s, head, MIN_MATCH - 1u64, chain, good, nice, maxLen)
+      ml = l
+      md = d
+    }
+    if (ml >= MIN_MATCH && md >= 1u64 && md <= WSIZE && ml <= look) {
+      symPut(ew, nsym, SYM_MATCH | ((ml - 3u64) & 255u64).truncU32() | (((md - 1u64) & 0x7FFFu64).truncU32() << 8))
+      nsym = nsym +% 1u64
+      if (ml <= maxInsert && look - ml >= MIN_MATCH) {
+        // insert the match's other positions too (short matches only)
+        for (k in 1u64 until ml) { val _h = insertPos(ew, src, s + k) }
+      }
+      s = s + ml
+    } else {
+      symPut(ew, nsym, src[s].toU32())
+      nsym = nsym +% 1u64
+      s = s + 1u64
+    }
+    if (nsym >= SYM_CAP) {
+      flushBlock(dst, src, ew, nsym, blockStart, s, false)
+      nsym = 0u64
+      blockStart = s
+    }
+  }
+  flushBlock(dst, src, ew, nsym, blockStart, n, true)
+}
+
+// The lazy parser (levels 4..9, zlib's deflate_slow): a match is taken only if the next
+// position does not have a longer one.
+fun parseLazy(dst: &mut Bytes, src: &Bytes, ew: &mut Bytes, level: U64) {
+  val n = src.len
+  val lv = level % 10u64
+  val good = CFG_GOOD[lv].toU64()
+  val maxLazy = CFG_LAZY[lv].toU64()
+  val nice = CFG_NICE[lv].toU64()
+  val chain = CFG_CHAIN[lv].toU64()
+  var s = 0u64
+  var nsym = 0u64
+  var blockStart = 0u64
+  var avail = false        // a literal is pending at s - 1
+  var ml = MIN_MATCH - 1u64
+  var md = 0u64
+  // each step moves s on by at least one
+  for (it in 0u64 until n) {
+    if (s >= n) { break }
+    val look = n - s
+    var head = 0u64
+    if (look >= MIN_MATCH) { head = insertPos(ew, src, s) }
+    val pl = ml
+    val pd = md
+    ml = MIN_MATCH - 1u64
+    md = 0u64
+    if (head != 0u64 && head <= s && pl < maxLazy && s - (head - 1u64) <= WSIZE) {
+      val maxLen = if (look > MAX_MATCH) { MAX_MATCH } else { look }
+      val (l, d) = longestMatch(ew, src, s, head, pl, chain, good, nice, maxLen)
+      if (d != 0u64) {
+        ml = l
+        md = d
+        if (ml == MIN_MATCH && md > TOO_FAR) { ml = MIN_MATCH - 1u64 }
+      }
+    }
+    if (pl >= MIN_MATCH && ml <= pl && pd >= 1u64 && pd <= WSIZE && s >= 1u64 && pl - 1u64 <= look) {
+      // the previous position's match: it covers src[s - 1, s - 1 + pl)
+      symPut(ew, nsym, SYM_MATCH | ((pl - 3u64) & 255u64).truncU32() | (((pd - 1u64) & 0x7FFFu64).truncU32() << 8))
+      nsym = nsym +% 1u64
+      val maxIns = s + look - MIN_MATCH
+      for (k in 1u64 until pl - 1u64) {
+        if (s + k <= maxIns) { val _h = insertPos(ew, src, s + k) }
+      }
+      s = s +% pl -% 1u64
+      avail = false
+      ml = MIN_MATCH - 1u64
+      md = 0u64
+      if (nsym >= SYM_CAP) {
+        flushBlock(dst, src, ew, nsym, blockStart, s, false)
+        nsym = 0u64
+        blockStart = s
+      }
+    } else if (avail && s >= 1u64) {
+      symPut(ew, nsym, src[s - 1u64].toU32())
+      nsym = nsym +% 1u64
+      if (nsym >= SYM_CAP) {
+        flushBlock(dst, src, ew, nsym, blockStart, s, false)
+        nsym = 0u64
+        blockStart = s
+      }
+      s = s + 1u64
+    } else {
+      avail = true
+      s = s + 1u64
+    }
+  }
+  if (avail && s >= 1u64 && s <= n) {
+    symPut(ew, nsym, src[s - 1u64].toU32())
+    nsym = nsym +% 1u64
+  }
+  flushBlock(dst, src, ew, nsym, blockStart, n, true)
+}
+
+// The most a deflate stream of n bytes takes at any level. A block ends every SYM_CAP
+// symbols (each covering at least a byte), so there are at most n / SYM_CAP + 1 blocks, and
+// a block is written stored only if no form is smaller; stored, it is pieces of at most
+// 65,535 bytes, each with at most 6 bytes more (3 header bits and padding: 2 bytes; LEN
+// and NLEN): at most n / SYM_CAP + n / 65535 + 2 pieces. Then the bit buffer's last word.
+fun deflateBound(n: U64): U64 =
+  if (n > SIZE_LIMIT) { SIZE_LIMIT + 1u64 } else { n + 6u64 * (n / SYM_CAP + n / 65535u64 + 2u64) + 16u64 }
+
+// The same for a zlib stream: 2 bytes of header and 4 of Adler-32 more.
+fun zlibBound(n: U64): U64 =
+  if (n > SIZE_LIMIT) { SIZE_LIMIT + 1u64 } else { n + 6u64 * (n / SYM_CAP + n / 65535u64 + 2u64) + 22u64 }
+
+// src as a raw DEFLATE stream into dst at level 0..9, from dst[at..]: the end position, or
+// an error. The chain heads are cleared (the workspace's contents never matter).
+fun deflateInto(dst: &mut Bytes, at: U64, src: &Bytes, level: U64, ew: &mut Bytes): U64 {
+  if (ew.len < E_WS) { return perr(ERR_WS_TOO_SMALL) }
+  if (level > 9u64) { return perr(ERR_ARGUMENT) }
+  ew.sub(E_HEAD, 131072u64).fill(0u8)
+  wSet(ew, W_BITS, 0u64)
+  wSet(ew, W_NB, 0u64)
+  wSet(ew, W_OP, at)
+  wSet(ew, W_OVF, 0u64)
+  if (level == 0u64) { writeStored(dst, src, ew, 0u64, src.len, true) }
+  else if (level <= 3u64) { parseGreedy(dst, src, ew, level) }
+  else { parseLazy(dst, src, ew, level) }
+  wAlign(dst, ew)
+  if (wGet(ew, W_OVF) != 0u64 || wGet(ew, W_OP) > dst.len) { return perr(ERR_DST_TOO_SMALL) }
+  wGet(ew, W_OP)
+}
+
+// src as a zlib stream into dst[at..]: the end position, or an error. CINFO 7 (32 KiB
+// window), FLEVEL as zlib sets it.
+fun zlibInto(dst: &mut Bytes, at: U64, src: &Bytes, level: U64, ew: &mut Bytes): U64 {
+  if (at > dst.len || dst.len - at < 6u64) { return perr(ERR_DST_TOO_SMALL) }
+  val flevel = if (level <= 1u64) { 0u64 } else if (level <= 5u64) { 1u64 } else if (level == 6u64) { 2u64 } else { 3u64 }
+  val cmf = 0x78u64
+  var flg = flevel << 6
+  flg = flg + (31u64 - (cmf * 256u64 + flg) % 31u64)
+  dst[at] = cmf.truncU8()
+  dst[at + 1u64] = flg.truncU8()
+  val e = deflateInto(dst, at + 2u64, src, level, ew)
+  if (isError(e)) { return e }
+  if (e > dst.len || dst.len - e < 4u64) { return perr(ERR_DST_TOO_SMALL) }
+  dst.storeBe32(e, adler32Update(1u32, src, 0u64, src.len))
+  e + 4u64
+}

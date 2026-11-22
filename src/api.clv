@@ -46,3 +46,23 @@ export fun clever_png_decode_ws_size(src: &Bytes, fmt: U32): U64 = decodeWsSize(
 @noabort(strict)
 export fun clever_png_decode(dst: &mut Bytes, src: &Bytes, fmt: U32, ws: &mut Bytes): U64 =
   decodePng(dst, src, fmt.toU64(), ws)
+
+// ---------------------------------------------------------------- DEFLATE / zlib compression
+//
+//   clever_deflate_ws_size()                       workspace bytes (fixed: E_WS)
+//   clever_deflate_bound(n)                        the most a stream of n bytes takes
+//   clever_zlib_compress(dst, src, level, ws)      zlib stream (RFC 1950): bytes, or an error
+//   clever_deflate_compress(dst, src, level, ws)   raw DEFLATE stream (RFC 1951)
+// Levels 0..9 as zlib's (0 stored, 1..3 greedy, 4..9 lazy; 6 its default).
+
+export fun clever_deflate_ws_size(): U64 = E_WS
+
+export fun clever_deflate_bound(n: U64): U64 = zlibBound(n)
+
+@noabort(strict)
+export fun clever_zlib_compress(dst: &mut Bytes, src: &Bytes, level: U32, ws: &mut Bytes): U64 =
+  zlibInto(dst, 0u64, src, level.toU64(), ws)
+
+@noabort(strict)
+export fun clever_deflate_compress(dst: &mut Bytes, src: &Bytes, level: U32, ws: &mut Bytes): U64 =
+  deflateInto(dst, 0u64, src, level.toU64(), ws)
