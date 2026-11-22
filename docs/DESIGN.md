@@ -62,6 +62,9 @@ the input length. It is never derived from the frame being decoded. They are pla
     tree leaves unused. libzstd's fast decoder does the same at log 11.
   - The fast loops keep the bit window pre-shifted, so a symbol costs a shift, a table
     load and a shift (`w >> 52`, `w << len`).
+  - Their loop conditions also keep 8 bytes of stream ahead of each pointer, and the window
+    holds at most 63 consumed bits, so a reload is `BIT_reloadDStream`'s common case alone,
+    with no branch.
   - The four streams are decoded together, four lookups per refill from each, so their
     latencies overlap. Each stream is then finished alone, one symbol at a time, and must
     be consumed exactly.
@@ -143,6 +146,11 @@ and the reader zero-fills nothing. A stream shorter than 8 bytes is read byte by
     ahead, and positions are skipped faster the longer no match is found.
   - Every candidate is compared 8 bytes at once against the word already loaded. A length
     below 8 comes from `ctz`, and `matchLen` is called only past 8 equal bytes.
+  - At the usual table logs (level 1: 2^14 and 6 bytes; level 3: 2^17, 2^16 and 5 bytes),
+    `writeBlock` takes instances of the two parsers with the logs as constants.
+    `tools/gen_parsers.py` generates them into `parsers_fixed.clv`, and the gate checks
+    that file is current. A constant-argument call to an `inline fun` does not specialize:
+    Clever keeps one out-of-line body.
   - Levels 3–4 use two hash tables (libzstd's double-fast): an 8-byte hash finds long
     matches and a 5-byte hash short ones, and a short match gives way to a long one at
     the next position.
