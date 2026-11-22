@@ -88,7 +88,9 @@ fuzz iterations):
    a header walker).
 3. **Decoder, C.** Every frame of the corpus decodes to its input into an exact-size buffer,
    and fails one byte short. This runs at -O2 and under ASan/UBSan, against libzstd's
-   verdict.
+   verdict. `tests/c/edges.c` covers the C ABI's boundary cases: empty and NULL buffers,
+   capacity 0 and the bound, short workspaces, every truncation of a frame, and levels
+   out of range.
 4. **Differential fuzzing.** Under ASan/UBSan, against libzstd. Wrong verdicts fail the
    gate. Inputs only Clever rejects must fail one of the RFC rules in docs/DESIGN.md
    (`tests/triage.py`).
@@ -100,6 +102,8 @@ fuzz iterations):
    - `zstd -t` checks the frames, and the run repeats under ASan/UBSan.
 6. **Wasm.** The corpus decodes on both routes. The encoder there gives byte-identical frames
    to native C, and the allocating entries run there too.
+7. **Pins.** `dist/` regenerates byte for byte from the sources, and `tests/unit/clever.lock`
+   (the trust surface of `zstd` that the test package uses) is current.
 
 Expected outputs never come from the code under test: they are the corpus inputs, the
 `zstd` CLI, libzstd, and models in `tests/`.

@@ -11,7 +11,9 @@
 #     codes against a model; the corpus exercises every RFC feature (tests/walk.py)
 #  3. C: the corpus (tests/corpus.py, frames from /opt/homebrew/bin/zstd and hand-built
 #     ones) decoded exactly by libzstd and by Clever, at -O2 and under ASan/UBSan, into
-#     exact-size buffers, and failing one byte short
+#     exact-size buffers, and failing one byte short; the C ABI's boundary cases
+#     (tests/c/edges.c: empty and NULL buffers, capacity 0 and the bound, short workspaces,
+#     truncated frames, levels out of range)
 #  4. differential fuzzing against libzstd under ASan/UBSan
 #  5. the encoder: every corpus input at levels 1..19 decodes exactly through Clever's decoder,
 #     ZSTD_decompress (exact and large capacity) and ZSTD_decompressStream; output
@@ -19,6 +21,8 @@
 #     `zstd -t` on the frames; ASan/UBSan
 #  6. wasm: the corpus through `clever wasm` (LLVM) and `clever wasm --direct`; the encoder
 #     there gives byte-identical frames to native C; the allocating entries run there too
+#  7. the drop-in files in dist/ are what tools/dist.sh makes of the sources now, and
+#     clever.lock (tests/unit's pin of the zstd package's trust surface) is current
 #
 # Needs clang, node, python3; libzstd and the zstd CLI (Homebrew): without them the
 # sections that need them are skipped with a note. Heavy steps take the host lock
@@ -82,6 +86,8 @@ clang -O2 -w tests/c/dcheck.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/dcheck"
 "$OUT/dcheck" -q -e "$CORPUS/expect" "$CORPUS"/zst/*.zst | tail -1
 clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/c/dcheck.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/dcheck_asan"
 "$OUT/dcheck_asan" -q -e "$CORPUS/expect" "$CORPUS"/zst/*.zst | tail -1
+clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all tests/c/edges.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/edges_asan"
+"$OUT/edges_asan" | tail -1
 
 step "differential fuzzing against libzstd (ASan/UBSan)"
 clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/c/dfuzz.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/dfuzz"
@@ -108,4 +114,12 @@ command -v wasm-validate > /dev/null && wasm-validate "$OUT/zstd.direct.wasm"
 node tests/wasm/dcheck.mjs "$CORPUS/expect" "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm" "$CORPUS"/zst/*.zst
 # the encoder on wasm: the same bytes as native C (the frames of the encoder section)
 node tests/wasm/ccheck.mjs "$CORPUS/raw" "$edir" 1,3,19 "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm"
+
+step "dist/ and clever.lock are current"
+tools/dist.sh "$OUT/dist" > /dev/null
+for f in clever_zstd.c clever_zstd.h clever_zstd.wasm; do
+  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from the sources: run tools/dist.sh"
+done
+$C lock tests/unit > "$OUT/lock.log" 2>&1 || { cat "$OUT/lock.log"; fail "clever.lock differs from the zstd package: review, then clever lock tests/unit --accept"; }
+echo "   dist/ regenerates byte for byte; tests/unit/clever.lock matches"
 echo "== all passed"

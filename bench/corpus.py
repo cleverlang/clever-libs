@@ -6,7 +6,7 @@
   json   every tests/vectors/**/*.json of cleverlang at that commit, concatenated
          (Project Wycheproof, NIST ACVP and RFC test vectors)
   bin    libleanshared.dylib of the Lean toolchain LEAN_VERSION (a Mach-O shared library)
-  mixed  256 KiB pieces of the three, in turn (a Silesia-like mix)
+  mixed  16 KiB pieces of the three, in turn (a Silesia-like mix, mixed at every size)
 
 Each is cut to 64 KiB, 1 MiB and 4 MiB (json has about 3 MiB in all; its 4 MiB file is
 all of it). Writes OUT/NAME-SIZE and prints the SHA-256 of each.
@@ -36,7 +36,7 @@ def main():
                   for n in sorted(names) if n.endswith(".json"))
     lean = os.path.expanduser(f"~/.elan/toolchains/{LEAN_VERSION}/lib/lean/libleanshared.dylib")
     binary = open(lean, "rb").read()
-    piece = 256 << 10
+    piece = 16 << 10
     mixed = bytearray()
     k = 0
     while len(mixed) < (4 << 20):
