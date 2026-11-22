@@ -410,8 +410,23 @@ fun dfaFwdRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: B
   while (fuel > 0u64) decreases (fuel) {
     fuel = fuel - 1u64
     if (at >= end) { break }
-    // the hot loop: untagged states, one masked table load per byte
+    // the hot loop: untagged states, one table load per byte, no mask
     if (sid < SID_LIMIT) {
+      // four bytes a step while no state is tagged (not while a prefilter is off: start
+      // states are tagged then)
+      val unroll = usePf || kind == PF_NONE
+      while (unroll && at < end && end - at >= 4u64) decreases (end - at) {
+        val n0 = ws.loadLe32(W_FWD + (sid + ws[W_CLS + hay[at].toU64()].toU64()) * 4u64).toU64()
+        if (n0 >= SID_LIMIT) { break }
+        val n1 = ws.loadLe32(W_FWD + (n0 + ws[W_CLS + hay[at + 1u64].toU64()].toU64()) * 4u64).toU64()
+        if (n1 >= SID_LIMIT) { break }
+        val n2 = ws.loadLe32(W_FWD + (n1 + ws[W_CLS + hay[at + 2u64].toU64()].toU64()) * 4u64).toU64()
+        if (n2 >= SID_LIMIT) { break }
+        val n3 = ws.loadLe32(W_FWD + (n2 + ws[W_CLS + hay[at + 3u64].toU64()].toU64()) * 4u64).toU64()
+        if (n3 >= SID_LIMIT) { break }
+        sid = n3
+        at = at + 4u64
+      }
       // a state tagged only TAG_MATCH (or TAG_START once the prefilter is off) stays in
       // the loop: a match is recorded there
       val strip = if (usePf) { ~TAG_MATCH } else { ~(TAG_MATCH | TAG_START) }
@@ -478,19 +493,15 @@ fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, 
   val eoiCls = ph(prog, H_NCLS)
   val kind = pfKind(prog)
   if (kind == PF_NEVER) { return (0u64, hay.len, false) }
-  var usePf = kind != PF_NONE
-  var pfCalls = 0u64
-  var pfSkipped = 0u64
+  val usePf = kind != PF_NONE
   val end = hay.len
   var count = 0u64
   var pos = start
   var searches = (end - start) +% 1u64
   while (searches > 0u64) decreases (searches) {
     searches = searches - 1u64
-    // one search, from pos (the prefilter re-armed: candidates cluster, as digits do)
-    usePf = kind != PF_NONE
-    pfCalls = 0u64
-    pfSkipped = 0u64
+    // one search, from pos (the prefilter is used at every return to a start state, as
+    // regex-automata does: candidates cluster, so a switch-off misjudges)
     var at = pos
     if (usePf) {
       val p = pfFind(prog, hay, at)
@@ -506,6 +517,22 @@ fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, 
       fuel = fuel - 1u64
       if (at >= end) { break }
       if (sid < SID_LIMIT) {
+        // four bytes a step while no state is tagged (regex-automata unrolls the same way);
+        // at a tag the step is abandoned and the byte loop below redoes it. Not while a
+        // prefilter is paused: start states are tagged then, and the byte loop passes them
+        val unroll = usePf || kind == PF_NONE
+        while (unroll && at < end && end - at >= 4u64) decreases (end - at) {
+          val n0 = ws.loadLe32(W_FWD + (sid + ws[W_CLS + hay[at].toU64()].toU64()) * 4u64).toU64()
+          if (n0 >= SID_LIMIT) { break }
+          val n1 = ws.loadLe32(W_FWD + (n0 + ws[W_CLS + hay[at + 1u64].toU64()].toU64()) * 4u64).toU64()
+          if (n1 >= SID_LIMIT) { break }
+          val n2 = ws.loadLe32(W_FWD + (n1 + ws[W_CLS + hay[at + 2u64].toU64()].toU64()) * 4u64).toU64()
+          if (n2 >= SID_LIMIT) { break }
+          val n3 = ws.loadLe32(W_FWD + (n2 + ws[W_CLS + hay[at + 3u64].toU64()].toU64()) * 4u64).toU64()
+          if (n3 >= SID_LIMIT) { break }
+          sid = n3
+          at = at + 4u64
+        }
         val strip = if (usePf) { ~TAG_MATCH } else { ~(TAG_MATCH | TAG_START) }
         while (at < end) decreases (end - at) {
           val nx = ws.loadLe32(W_FWD + (sid + ws[W_CLS + hay[at].toU64()].toU64()) * 4u64).toU64()
@@ -534,14 +561,11 @@ fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, 
         if ((nx & TAG_START) != 0u64 && usePf && mat == NO_MATCH && at < end) {
           val p = pfFind(prog, hay, at)
           if (p == NO_MATCH) { return (count, end, false) }
-          pfCalls = pfCalls +% 1u64
           if (p > at) {
-            pfSkipped = pfSkipped +% (p - at)
             at = p
             sid = dStart(ws, prog, W_FWD, false, startKindFwd(hay, at), true)
             if (sid == GIVE_UP) { return (count, pos, true) }
           }
-          if (pfCalls >= 32u64 && pfSkipped < pfCalls *% 8u64) { usePf = false }
         }
       }
     }
