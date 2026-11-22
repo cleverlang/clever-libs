@@ -23,9 +23,9 @@ const CW_WGT: U64 = 937856u64             // Huffman weights to describe: 256 by
 const CW_PREV: U64 = 938112u64            // the previous block's sequence tables: 3 x (log, mode)
 const CW_FIXED: U64 = 938176u64           // end of the fixed part: the match tables follow
 
-// Workspace bytes for match tables of 2^hashLog and 2^chainLog U32 entries.
-inline fun cwSize(hashLog: U64, chainLog: U64): U64 =
-  CW_FIXED + (4u64 << (hashLog & 31u64)) + (4u64 << (chainLog & 31u64))
+// Bytes of the match tables: 2^hashLog U32 heads and, when chained, 2^chainLog U32 links.
+inline fun cwTables(hashLog: U64, chainLog: U64, chained: Bool): U64 =
+  (4u64 << (hashLog & 31u64)) + (if (chained) { 4u64 << (chainLog & 31u64) } else { 0u64 })
 
 // Workspace reads and writes for the encoder, each checked where it happens (an access
 // outside the workspace reads 0 and writes nothing; none is, every offset is a region's

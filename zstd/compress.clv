@@ -29,15 +29,16 @@ fun levelTable(level: I32): (U64, U64, U64, U64, U64, U64, U64) {
   else if (lv == 7i32) { (1u64, 21u64, 18u64, 19u64, 16u64, 5u64, 2u64) }
   else if (lv == 8i32) { (1u64, 21u64, 18u64, 20u64, 32u64, 5u64, 2u64) }
   else if (lv == 9i32) { (1u64, 22u64, 19u64, 20u64, 48u64, 5u64, 2u64) }
-  else if (lv <= 12i32) { (1u64, 22u64, 19u64, 21u64, 64u64, 4u64, 2u64) }
-  else if (lv <= 15i32) { (1u64, 22u64, 20u64, 22u64, 128u64, 4u64, 2u64) }
-  else { (1u64, 22u64, 20u64, 22u64, 512u64, 4u64, 2u64) }
+  else if (lv <= 12i32) { (1u64, 22u64, 19u64, 21u64, 64u64, 5u64, 2u64) }
+  else if (lv <= 15i32) { (1u64, 22u64, 20u64, 22u64, 128u64, 5u64, 2u64) }
+  else { (1u64, 22u64, 20u64, 22u64, 512u64, 5u64, 2u64) }
 }
 
 // Workspace bytes for compressing srcLen bytes at `level` (ZSTD_estimateCCtxSize).
 fun cctxSize(level: I32, srcLen: U64): U64 {
   val (s, w, h, c, d, m, l) = levelParams(level, srcLen)
-  cwSize(h, c)
+  val t = cwTables(h, c, s != 0u64)
+  if (t > 0xFFFFFFFFFFu64) { 0u64 } else { CW_FIXED + t }
 }
 
 // The hash of the `mml` (4..8) bytes at src[p..] in `hl` bits.
@@ -414,10 +415,10 @@ fun compressWs(dst: &mut Bytes, src: &Bytes, level: I32, checksum: Bool, cw: &mu
   val (strategy, wl, h, c, depth, mml, lazy) = levelParams(level, src.len)
   val hl = h & 31u64
   val cl = c & 31u64
-  if (hl > 22u64 || cl > 22u64 || wl > 30u64 || cw.len < CW_FIXED) { return zerr(ERR_GENERIC) }
+  if (hl > 22u64 || cl > 22u64 || wl > 30u64) { return zerr(ERR_GENERIC) }
   // empty match tables
-  val tables = (4u64 << hl) + (if (strategy == 0u64) { 0u64 } else { 4u64 << cl })
-  if (tables > cw.len - CW_FIXED) { return zerr(ERR_WORKSPACE_TOO_SMALL) }
+  val tables = cwTables(hl, cl, strategy != 0u64)
+  if (cw.len < CW_FIXED || tables > cw.len - CW_FIXED) { return zerr(ERR_WORKSPACE_TOO_SMALL) }
   cw.sub(CW_FIXED, tables).fill(0u8)
   val hs = writeFrameHeader(dst, src.len, wl, checksum)
   if (isError(hs)) { return hs }
@@ -432,7 +433,9 @@ fun compressWs(dst: &mut Bytes, src: &Bytes, level: I32, checksum: Bool, cw: &mu
     val bs = k * LIT_CAP
     if (bs > src.len) { return zerr(ERR_GENERIC) }
     val bl = if (src.len - bs < LIT_CAP) { src.len - bs } else { LIT_CAP }
-    val lo = if (bs > window) { bs - window } else { 0u64 }
+    // history back to the window from the block's end, so that no offset exceeds the
+    // window (frames with a window descriptor: decoders keep only that much)
+    val lo = if (bs + bl > window) { bs + bl - window } else { 0u64 }
     val (r, a, b, cc) = writeBlock(dst, src, cw, bs, bs + bl, k + 1u64 == nBlocks, lo, strategy, hl, cl, depth, mml,
       lazy, op, r0, r1, r2)
     if (isError(r)) { return r }
