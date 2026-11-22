@@ -15,10 +15,11 @@ const WS_RANK: U64 = 28416u64     // Huffman ranks: 16 U32
 const WS_STATE: U64 = 28480u64    // per-frame state: 16 U64 (the ST_ slots below)
 const WS_SEQ: U64 = 28608u64      // a batch of decoded sequences: SEQ_BATCH of 16 bytes
 const SEQ_BATCH: U64 = 128u64
-const WS_LIT: U64 = 30656u64      // literals of one block
+const WS_HUF2: U64 = 30656u64     // the two-symbol Huffman table: 4096 U32 entries
+const WS_LIT: U64 = 47040u64      // literals of one block
 const LIT_CAP: U64 = 131072u64    // ZSTD_BLOCKSIZE_MAX: the most literals a block has
 const WS_SLACK: U64 = 64u64       // after the literals: room for 16-byte wild copies
-const WS_SIZE: U64 = 161792u64    // WS_LIT + LIT_CAP + WS_SLACK
+const WS_SIZE: U64 = 178176u64    // WS_LIT + LIT_CAP + WS_SLACK
 
 // The per-frame state slots at WS_STATE (one U64 each), kept between the blocks of a frame.
 const ST_REP0: U64 = 0u64         // the three repeat offsets (RFC 8878 §3.1.2.5)
@@ -35,6 +36,9 @@ const ST_PTR: U64 = 80u64
 const ST_LLS: U64 = 88u64         // the three FSE states between batches
 const ST_OFS: U64 = 96u64
 const ST_MLS: U64 = 104u64
+const ST_HUF2: U64 = 112u64       // 1 when WS_HUF2 holds the two-symbol form of WS_HUF's table
+const X2_MIN: U64 = 16384u64      // literals from which a 4-stream section may use WS_HUF2
+const X2_BITS: U64 = 7u64         // ... when they average fewer bits than this
 
 inline fun stGet(ws: &Bytes, slot: U64): U64 =
   if (ws.len >= WS_SIZE) { ws.loadLe64(WS_STATE + (slot & 127u64)) } else { 0u64 }

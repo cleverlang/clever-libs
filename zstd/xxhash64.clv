@@ -5,7 +5,9 @@ package zstd
 // the frame's decompressed content.
 //
 // Input is consumed as 32-byte stripes into four lanes (no bounds check per stripe: a
-// chunk loop), then 8-, 4- and 1-byte steps, then the avalanche finalizer.
+// chunk loop), then 8-, 4- and 1-byte steps, then the avalanche finalizer. The stripes and
+// the end are separate (xxhStripes, xxhFinish), so a decoder can hash each block's output
+// while it is in cache.
 
 const XXH_P1: U64 = 0x9E3779B185EBCA87u64
 const XXH_P2: U64 = 0xC2B2AE3D27D4EB4Fu64
@@ -24,22 +26,27 @@ fun xxhMix32(h: U64): U64 = h ^ (h >> 32)
 
 fun xxhAvalanche(h: U64): U64 = xxhMix32(xxhMix29(xxhMix33(h) *% XXH_P2) *% XXH_P3)
 
-// XXH64 of `b` with `seed`.
-fun xxh64(b: &Bytes, seed: U64): U64 {
-  val n = b.len
-  val bulk = n - (n & 31u64)
+// The four lanes after the whole 32-byte stripes of b, from (v1i, .., v4i) (bytes past
+// the last whole stripe are left for xxhFinish).
+fun xxhStripes(b: &Bytes, v1i: U64, v2i: U64, v3i: U64, v4i: U64): (U64, U64, U64, U64) {
+  var v1 = v1i
+  var v2 = v2i
+  var v3 = v3i
+  var v4 = v4i
+  for (k, s in b.chunksExact(32)) {
+    v1 = xxhRound(v1, s.loadLe64(0u64))
+    v2 = xxhRound(v2, s.loadLe64(8u64))
+    v3 = xxhRound(v3, s.loadLe64(16u64))
+    v4 = xxhRound(v4, s.loadLe64(24u64))
+  }
+  (v1, v2, v3, v4)
+}
+
+// XXH64's end for a message of n bytes: its lanes merged (when it has a stripe; else the
+// seed's start value), then its bytes t after the last whole stripe, then the avalanche.
+fun xxhFinish(v1: U64, v2: U64, v3: U64, v4: U64, n: U64, t: &Bytes, seed: U64): U64 {
   var h = seed +% XXH_P5
   if (n >= 32u64) {
-    var v1 = seed +% XXH_P1 +% XXH_P2
-    var v2 = seed +% XXH_P2
-    var v3 = seed
-    var v4 = seed -% XXH_P1
-    for (k, s in b.chunksExact(32)) {
-      v1 = xxhRound(v1, s.loadLe64(0u64))
-      v2 = xxhRound(v2, s.loadLe64(8u64))
-      v3 = xxhRound(v3, s.loadLe64(16u64))
-      v4 = xxhRound(v4, s.loadLe64(24u64))
-    }
     h = rotl(v1, 1) +% rotl(v2, 7) +% rotl(v3, 12) +% rotl(v4, 18)
     h = xxhMerge(h, v1)
     h = xxhMerge(h, v2)
@@ -47,20 +54,33 @@ fun xxh64(b: &Bytes, seed: U64): U64 {
     h = xxhMerge(h, v4)
   }
   h = h +% n
-  var i = bulk
-  while (i <= n && n - i >= 8u64) decreases (n - i) {
-    h = rotl(h ^ xxhRound(0u64, b.loadLe64(i)), 27) *% XXH_P1 +% XXH_P4
+  val m = t.len
+  var i = 0u64
+  while (i <= m && m - i >= 8u64) decreases (m - i) {
+    h = rotl(h ^ xxhRound(0u64, t.loadLe64(i)), 27) *% XXH_P1 +% XXH_P4
     i = i + 8u64
   }
-  if (i <= n && n - i >= 4u64) {
-    h = rotl(h ^ (b.loadLe32(i).toU64() *% XXH_P1), 23) *% XXH_P2 +% XXH_P3
+  if (i <= m && m - i >= 4u64) {
+    h = rotl(h ^ (t.loadLe32(i).toU64() *% XXH_P1), 23) *% XXH_P2 +% XXH_P3
     i = i + 4u64
   }
-  while (i < n) decreases (n - i) {
-    h = rotl(h ^ (b[i].toU64() *% XXH_P5), 11) *% XXH_P1
+  while (i < m) decreases (m - i) {
+    h = rotl(h ^ (t[i].toU64() *% XXH_P5), 11) *% XXH_P1
     i = i + 1u64
   }
   xxhAvalanche(h)
+}
+
+// The lanes' start values for `seed`.
+inline fun xxhStart(seed: U64): (U64, U64, U64, U64) = (seed +% XXH_P1 +% XXH_P2, seed +% XXH_P2, seed, seed -% XXH_P1)
+
+// XXH64 of `b` with `seed`.
+fun xxh64(b: &Bytes, seed: U64): U64 {
+  val n = b.len
+  val bulk = n - (n & 31u64)
+  val (s1, s2, s3, s4) = xxhStart(seed)
+  val (v1, v2, v3, v4) = xxhStripes(b.sub(0u64, bulk), s1, s2, s3, s4)
+  xxhFinish(v1, v2, v3, v4, n, b.sub(bulk, n - bulk), seed)
 }
 
 // ---------------------------------------------------------------- Laws

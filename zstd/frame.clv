@@ -92,10 +92,18 @@ fun decodeFrame(dst: &mut Bytes, op0: U64, ws: &mut Bytes, src: &Bytes, at: U64)
   stSet(ws, ST_REP1, 4u64)
   stSet(ws, ST_REP2, 8u64)
   stSet(ws, ST_HUFLOG, 0u64)
+  stSet(ws, ST_HUF2, 0u64)
   stSet(ws, ST_FSEOK, 0u64)
   var ip = at + hs
   var op = op0
   var done = false
+  // the checksum's lanes, fed each block's whole stripes while they are in cache
+  val (xs1, xs2, xs3, xs4) = xxhStart(0u64)
+  var x1 = xs1
+  var x2 = xs2
+  var x3 = xs3
+  var x4 = xs4
+  var hp = op0
   while (!done && ip < src.len) decreases (src.len - ip) {
     if (src.len - ip < 3u64) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
     val bh = src.loadLe16(ip).toU64() | (src[ip + 2u64].toU64() << 16)
@@ -131,13 +139,19 @@ fun decodeFrame(dst: &mut Bytes, op0: U64, ws: &mut Bytes, src: &Bytes, at: U64)
     op = op + n
     ip = ip + csize
     done = last
+    val upto = if (op >= op0) { op - ((op - op0) & 31u64) } else { op0 }
+    if (checksum && upto > hp && hp >= op0 && upto <= dst.len) {
+      val (a, b, c, d) = xxhStripes(dst.sub(hp, upto - hp), x1, x2, x3, x4)
+      x1 = a; x2 = b; x3 = c; x4 = d
+      hp = upto
+    }
   }
   if (!done) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
   if (op < op0 || op > dst.len || ip < at || ip > src.len) { return (zerr(ERR_GENERIC), 0u64) }
   if (fcs != CONTENTSIZE_UNKNOWN && op - op0 != fcs) { return (zerr(ERR_CORRUPTION), 0u64) }
   if (checksum) {
-    if (ip > src.len || src.len - ip < 4u64) { return (zerr(ERR_CHECKSUM), 0u64) }
-    val h = xxh64(dst.sub(op0, op - op0), 0u64) & 0xFFFFFFFFu64
+    if (ip > src.len || src.len - ip < 4u64 || hp < op0 || hp > op) { return (zerr(ERR_CHECKSUM), 0u64) }
+    val h = xxhFinish(x1, x2, x3, x4, op - op0, dst.sub(hp, op - hp), 0u64) & 0xFFFFFFFFu64
     if (src.loadLe32(ip).toU64() != h) { return (zerr(ERR_CHECKSUM), 0u64) }
     ip = ip + 4u64
   }

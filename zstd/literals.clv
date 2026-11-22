@@ -69,8 +69,17 @@ fun decodeLiterals(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, dstCap: U6
     if (isError(used) || used >= cn) { return (zerr(ERR_CORRUPTION), 0u64) }
     hs = hs + used
     tl = t
+    stSet(ws, ST_HUF2, 0u64)
   }
-  val r = if (single) { decodeHufStream(ws, src, hs, he, WS_LIT, n, tl) } else { decodeHuf4(ws, src, hs, he, n, tl) }
+  // many literals at under X2_BITS bits each: the two-symbol table pays for its building
+  val x2 = !single && n >= X2_MIN && cn < n * X2_BITS / 8u64
+  if (x2 && stGet(ws, ST_HUF2) != 1u64) {
+    buildHufX2(ws, tl)
+    stSet(ws, ST_HUF2, 1u64)
+  }
+  val r = if (single) { decodeHufStream(ws, src, hs, he, WS_LIT, n, tl) }
+          else if (x2) { decodeHuf4X2(ws, src, hs, he, n, tl) }
+          else { decodeHuf4(ws, src, hs, he, n, tl) }
   if (isError(r)) { return (zerr(ERR_CORRUPTION), 0u64) }
   stSet(ws, ST_HUFLOG, tl)
   (lh + cn, n)
