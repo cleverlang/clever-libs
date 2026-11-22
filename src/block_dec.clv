@@ -234,55 +234,41 @@ fun decFast(dst: &mut Bytes, src: &Bytes, ip0: U64, iend: U64, op0: U64, hist: U
   var ip = ip0
   var op = op0
   while (ip <= ilim && op <= olim && hist <= op) decreases (iend - ip) {
+    // the run of short sequences, then the one that ended it
+    val (sip, sop) = decShort(dst, src, ip, iend, op, hist, oend)
+    if (sip < ip || sip > ilim || sop < op || sop > olim) { return (sip, sop) }
+    ip = sip
+    op = sop
     val token = src[ip].toU64()
     val ll = token >> 4
     val mc = token & 15u64
     var np = ip
     var nop = op
-    if (ll < 15u64) {
-      Vec<U8, 16>.loadLe(src, ip + 1u64).storeLe(dst, op)
+    if (ll < 15u64 && mc == 15u64) {
+      // a short literal and a match length with one length byte
       val p = ip + 1u64 + ll
       val o = op + ll
       val off = src.loadLe16(p).toU64()
-      if (off != 0u64 && off <= o - hist) {
+      val e = src[p + 2u64].toU64()
+      if (off != 0u64 && off <= o - hist && e < 255u64 && e + 32u64 + 15u64 + MINMATCH <= oend - o) {
+        Vec<U8, 16>.loadLe(src, ip + 1u64).storeLe(dst, op)
+        val ml = 15u64 + MINMATCH + e
         val m = o - off
-        if (mc < 15u64) {
-          if (off >= 18u64) {
-            // the match's (at most 18) bytes come from before o: load both halves first
-            val a = Vec<U8, 16>.loadLe(dst, m)
-            val b = Vec<U8, 16>.loadLe(dst, m + 16u64)
-            a.storeLe(dst, o)
-            b.storeLe(dst, o + 16u64)
-          } else if (off >= 16u64) {
-            Vec<U8, 16>.loadLe(dst, m).storeLe(dst, o)
-            Vec<U8, 16>.loadLe(dst, m + 16u64).storeLe(dst, o + 16u64)
-          } else {
-            lookup16(Vec<U8, 16>.loadLe(dst, m), Vec<U8, 16>.loadLe(PERIOD_IDX, off * 16u64)).storeLe(dst, o)
-            Vec<U8, 16>.loadLe(dst, m + 16u64 - (SPREAD16[off].toU64() & 15u64)).storeLe(dst, o + 16u64)
+        if (off >= 32u64) {
+          // 32 bytes a step, both halves read before either is written
+          var k = 0u64
+          while (k < ml) decreases (ml - k) {
+            val a = Vec<U8, 16>.loadLe(dst, m + k)
+            val b = Vec<U8, 16>.loadLe(dst, m + k + 16u64)
+            a.storeLe(dst, o + k)
+            b.storeLe(dst, o + k + 16u64)
+            k = k + 32u64
           }
-          np = ip + 3u64 + ll
-          nop = o + mc + MINMATCH
         } else {
-          val e = src[p + 2u64].toU64()
-          if (e < 255u64 && e + 32u64 + 15u64 + MINMATCH <= oend - o) {
-            val ml = 15u64 + MINMATCH + e
-            if (off >= 32u64) {
-              // 32 bytes a step, both halves read before either is written
-              var k = 0u64
-              while (k < ml) decreases (ml - k) {
-                val a = Vec<U8, 16>.loadLe(dst, m + k)
-                val b = Vec<U8, 16>.loadLe(dst, m + k + 16u64)
-                a.storeLe(dst, o + k)
-                b.storeLe(dst, o + k + 16u64)
-                k = k + 32u64
-              }
-            } else {
-              wildMatch(dst, o, off, ml)
-            }
-            np = p + 3u64
-            nop = o + ml
-          }
+          wildMatch(dst, o, off, ml)
         }
+        np = p + 3u64
+        nop = o + ml
       }
     }
     if (np == ip) {
@@ -293,6 +279,48 @@ fun decFast(dst: &mut Bytes, src: &Bytes, ip0: U64, iend: U64, op0: U64, hist: U
     if (np <= ip || np > iend) { return (ip, op) }
     ip = np
     op = nop
+  }
+  (ip, op)
+}
+
+// The short sequences from src[ip0] (both length codes below 15: 14 literals and 18 match
+// bytes at most, the short case of the rules) while FAST_IN bytes of input and FAST_OUT
+// of room before oend remain: (ip, op) at the first other one. Its literals are one
+// 16-byte copy and its match two (from `off` back when off >= 16, from the first `off`
+// bytes through a table lookup otherwise). One path goes round the loop, so its few
+// registers stay in place.
+fun decShort(dst: &mut Bytes, src: &Bytes, ip0: U64, iend: U64, op0: U64, hist: U64, oend: U64): (U64, U64) {
+  if (iend < FAST_IN || oend < FAST_OUT || iend > src.len || oend > dst.len || hist > op0) { return (ip0, op0) }
+  val ilim = iend - FAST_IN
+  val olim = oend - FAST_OUT
+  var ip = ip0
+  var op = op0
+  while (ip <= ilim && op <= olim && hist <= op) decreases (iend - ip) {
+    val token = src[ip].toU64()
+    val ll = token >> 4
+    val mc = token & 15u64
+    if (ll == 15u64 || mc == 15u64) { break }
+    val p = ip + 1u64 + ll
+    val o = op + ll
+    val off = src.loadLe16(p).toU64()
+    if (off == 0u64 || off > o - hist) { break }
+    Vec<U8, 16>.loadLe(src, ip + 1u64).storeLe(dst, op)
+    val m = o - off
+    if (off >= 18u64) {
+      // the match's (at most 18) bytes come from before o: load both halves first
+      val a = Vec<U8, 16>.loadLe(dst, m)
+      val b = Vec<U8, 16>.loadLe(dst, m + 16u64)
+      a.storeLe(dst, o)
+      b.storeLe(dst, o + 16u64)
+    } else if (off >= 16u64) {
+      Vec<U8, 16>.loadLe(dst, m).storeLe(dst, o)
+      Vec<U8, 16>.loadLe(dst, m + 16u64).storeLe(dst, o + 16u64)
+    } else {
+      lookup16(Vec<U8, 16>.loadLe(dst, m), Vec<U8, 16>.loadLe(PERIOD_IDX, off * 16u64)).storeLe(dst, o)
+      Vec<U8, 16>.loadLe(dst, m + 16u64 - (SPREAD16[off].toU64() & 15u64)).storeLe(dst, o + 16u64)
+    }
+    ip = ip + 3u64 + ll
+    op = o + mc + MINMATCH
   }
   (ip, op)
 }
