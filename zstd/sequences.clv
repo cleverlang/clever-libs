@@ -173,7 +173,10 @@ inline fun execSeq(dst: &mut Bytes, ws: &Bytes, fStart: U64, op: U64, lp: U64, l
   }
   if (off >= 16u64) {
     Vec<U8, 16>.loadLe(dst, m).storeLe(dst, opl)
-    if (ml > 16u64) { wildMatch16(dst, opl + 16u64, off, ml - 16u64) }
+    if (ml > 16u64) {
+      Vec<U8, 16>.loadLe(dst, m + 16u64).storeLe(dst, opl + 16u64)
+      if (ml > 32u64) { wildMatch16(dst, opl + 32u64, off, ml - 32u64) }
+    }
   } else if (off >= 8u64) {
     dst.storeLe64(opl, dst.loadLe64(m))
     dst.storeLe64(opl + 8u64, dst.loadLe64(m + 8u64))

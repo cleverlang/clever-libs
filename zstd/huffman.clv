@@ -240,7 +240,9 @@ fun decodeHuf4(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, n: U64, tl: U6
   while (o1 <= e1 && e1 - o1 >= 4u64 && o2 <= e2 && e2 - o2 >= 4u64 && o3 <= e3 && e3 - o3 >= 4u64 &&
          o4 <= e4 && e4 - o4 >= 4u64 &&
          p1 >= s1 && p1 - s1 >= 8u64 && p2 >= s2 && p2 - s2 >= 8u64 && p3 >= s3 && p3 - s3 >= 8u64 &&
-         p4 >= s4 && p4 - s4 >= 8u64 && c1 < 16u64 && c2 < 16u64 && c3 < 16u64 && c4 < 16u64)
+         p4 >= s4 && p4 - s4 >= 8u64 && c1 < 16u64 && c2 < 16u64 && c3 < 16u64 && c4 < 16u64 &&
+         p1 <= src.len && src.len - p1 >= 8u64 && p2 <= src.len && src.len - p2 >= 8u64 &&
+         p3 <= src.len && src.len - p3 >= 8u64 && p4 <= src.len && src.len - p4 >= 8u64)
     decreases (e1 - o1) {
     val (w1, d1) = huf4(ws, b1 << (c1 & 63u64), tl)
     val (w2, d2) = huf4(ws, b2 << (c2 & 63u64), tl)
@@ -254,14 +256,25 @@ fun decodeHuf4(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, n: U64, tl: U6
     o2 = o2 + 4u64
     o3 = o3 + 4u64
     o4 = o4 + 4u64
-    val (x1, y1, z1) = bitReload(src, s1, b1, c1 + (d1 & 63u64), p1)
-    b1 = x1; c1 = y1; p1 = z1
-    val (x2, y2, z2) = bitReload(src, s2, b2, c2 + (d2 & 63u64), p2)
-    b2 = x2; c2 = y2; p2 = z2
-    val (x3, y3, z3) = bitReload(src, s3, b3, c3 + (d3 & 63u64), p3)
-    b3 = x3; c3 = y3; p3 = z3
-    val (x4, y4, z4) = bitReload(src, s4, b4, c4 + (d4 & 63u64), p4)
-    b4 = x4; c4 = y4; p4 = z4
+    // the reloads: the loop condition keeps 8 bytes of stream behind each pointer and the
+    // window holds at most 63 consumed bits (4 codes of at most 12 after fewer than 16),
+    // so BIT_reloadDStream's common case is all there is: no branch
+    val n1 = c1 + (d1 & 63u64)
+    p1 = p1 - ((n1 & 63u64) >> 3)
+    b1 = src.loadLe64(p1)
+    c1 = n1 & 7u64
+    val n2 = c2 + (d2 & 63u64)
+    p2 = p2 - ((n2 & 63u64) >> 3)
+    b2 = src.loadLe64(p2)
+    c2 = n2 & 7u64
+    val n3 = c3 + (d3 & 63u64)
+    p3 = p3 - ((n3 & 63u64) >> 3)
+    b3 = src.loadLe64(p3)
+    c3 = n3 & 7u64
+    val n4 = c4 + (d4 & 63u64)
+    p4 = p4 - ((n4 & 63u64) >> 3)
+    b4 = src.loadLe64(p4)
+    c4 = n4 & 7u64
   }
   val r1 = hufTail(ws, src, s1, b1, c1, p1, o1, e1, tl)
   if (isError(r1)) { return r1 }
@@ -314,7 +327,9 @@ fun decodeHuf4X2(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, n: U64, tl: 
   while (it < n && o1 <= e1 && e1 - o1 >= 16u64 && o2 <= e2 && e2 - o2 >= 16u64 && o3 <= e3 && e3 - o3 >= 16u64 &&
          o4 <= e4 && e4 - o4 >= 16u64 &&
          p1 >= s1 && p1 - s1 >= 8u64 && p2 >= s2 && p2 - s2 >= 8u64 && p3 >= s3 && p3 - s3 >= 8u64 &&
-         p4 >= s4 && p4 - s4 >= 8u64 && c1 < 16u64 && c2 < 16u64 && c3 < 16u64 && c4 < 16u64)
+         p4 >= s4 && p4 - s4 >= 8u64 && c1 < 16u64 && c2 < 16u64 && c3 < 16u64 && c4 < 16u64 &&
+         p1 <= src.len && src.len - p1 >= 8u64 && p2 <= src.len && src.len - p2 >= 8u64 &&
+         p3 <= src.len && src.len - p3 >= 8u64 && p4 <= src.len && src.len - p4 >= 8u64)
     decreases (n - it) {
     it = it + 1u64
     // four steps per stream, interleaved (at most 4 * 12 bits: the window holds them)
@@ -339,14 +354,18 @@ fun decodeHuf4X2(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, n: U64, tl: 
     c2 = c2 + (d2a & 15u64) + (d2b & 15u64) + (d2c & 15u64) + (d2d & 15u64)
     c3 = c3 + (d3a & 15u64) + (d3b & 15u64) + (d3c & 15u64) + (d3d & 15u64)
     c4 = c4 + (d4a & 15u64) + (d4b & 15u64) + (d4c & 15u64) + (d4d & 15u64)
-    val (x1, y1, z1) = bitReload(src, s1, b1, c1, p1)
-    b1 = x1; c1 = y1; p1 = z1
-    val (x2, y2, z2) = bitReload(src, s2, b2, c2, p2)
-    b2 = x2; c2 = y2; p2 = z2
-    val (x3, y3, z3) = bitReload(src, s3, b3, c3, p3)
-    b3 = x3; c3 = y3; p3 = z3
-    val (x4, y4, z4) = bitReload(src, s4, b4, c4, p4)
-    b4 = x4; c4 = y4; p4 = z4
+    p1 = p1 - ((c1 & 63u64) >> 3)
+    b1 = src.loadLe64(p1)
+    c1 = c1 & 7u64
+    p2 = p2 - ((c2 & 63u64) >> 3)
+    b2 = src.loadLe64(p2)
+    c2 = c2 & 7u64
+    p3 = p3 - ((c3 & 63u64) >> 3)
+    b3 = src.loadLe64(p3)
+    c3 = c3 & 7u64
+    p4 = p4 - ((c4 & 63u64) >> 3)
+    b4 = src.loadLe64(p4)
+    c4 = c4 & 7u64
   }
   val r1 = hufTail(ws, src, s1, b1, c1, p1, o1, e1, tl)
   if (isError(r1)) { return r1 }
