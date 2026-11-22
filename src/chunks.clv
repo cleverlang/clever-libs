@@ -6,7 +6,7 @@ package png
 //
 // parsePng fills an info array (the I_ slots below). It enforces, strictly:
 // - the signature; chunk lengths at most 2^31 - 1 and inside the data; chunk type bytes
-//   that are ASCII letters; every chunk's CRC (critical and ancillary);
+//   that are ASCII letters, the third uppercase; every chunk's CRC (critical and ancillary);
 // - IHDR first and once, with valid fields; IEND last, empty, with nothing after it;
 // - PLTE at most once, before IDAT, 1..256 entries and at most 2^depth for indexed color,
 //   absent for grayscale, required for indexed color;
@@ -157,8 +157,10 @@ fun parsePng(src: &Bytes, info: &mut Array<U64, 32>, crc: Bool): U64 {
     if (len > 0x7FFFFFFFu64) { return ERR_CHUNK_LENGTH }
     if (len > src.len - pos - 12u64) { return ERR_CHUNK_TRUNCATED }
     val typ = src.loadBe32(pos + 4u64)
+    // four ASCII letters, the third uppercase (the reserved bit, §5.4: libpng 1.6.59
+    // rejects it set, as a conforming datastream never has it)
     if (!isLetter(typ >> 24) || !isLetter((typ >> 16) & 255u32) || !isLetter((typ >> 8) & 255u32) ||
-        !isLetter(typ & 255u32)) {
+        !isLetter(typ & 255u32) || ((typ >> 13) & 1u32) != 0u32) {
       return ERR_CHUNK_TYPE
     }
     if (crc && crc32Update(0u32, src, pos + 4u64, len + 4u64) != src.loadBe32(pos + 8u64 + len)) { return ERR_CRC }

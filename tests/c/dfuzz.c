@@ -16,13 +16,15 @@
  *   - both decode: the bytes must be identical;
  *   - only libpng decodes: Clever's rejection must be one of its strict rules
  *     (docs/DESIGN.md), checked here: every CRC (an ancillary chunk's: libpng warns), chunk
- *     order and PLTE/tRNS validity (libpng ignores the chunk), IEND last with nothing after
- *     it, palette indices inside PLTE, distances inside the CINFO window, and the zlib
+ *     order and PLTE/tRNS validity (libpng ignores the chunk), IHDR first (libpng lets an
+ *     unknown ancillary chunk come before it), IEND empty and last with nothing after it,
+ *     unknown critical chunks rejected wherever they are, palette indices inside PLTE, distances inside the CINFO window, and the zlib
  *     stream valid to its end, Adler-32 included, and exactly as long as the image (libpng
  *     stops reading once it has the rows: an error past that point is only a warning);
  *   - only Clever decodes, or a crash: a failure.
- * zlib: both inflate with ample output; both succeed with the same bytes, or both fail, or
- * only Clever fails because of trailing bytes (zlib's uncompress ignores them).
+ * zlib: both inflate with ample output, half the runs the zlib stream (uncompress), half
+ * the raw DEFLATE stream inside it (inflate, windowBits -15); both succeed with the same
+ * bytes, or both fail, or only Clever fails because of trailing bytes (zlib ignores them).
  * Disagreements are written to OUTDIR (at most 2,000 files). Exit 1 on any failure.
  */
 #include <png.h>
@@ -144,6 +146,8 @@ static int strict_ok(uint64_t c, const uint8_t *buf, size_t n, size_t fsize_hint
   (void)fsize_hint;
   switch (c) {
     case E_CRC: case E_ORDER: case E_PLTE: case E_TRNS: case E_NO_IEND: case E_PALETTE: case E_CHUNK_TYPE:
+    case E_IHDR:       /* IHDR first: libpng lets unknown ancillary chunks precede it */
+    case E_CHUNK_LEN:  /* a chunk's length right for its type: libpng only warns on a non-empty IEND */
       return 1;
     case E_WINDOW: case E_ADLER: case E_TRAILING: case E_IMAGE_SIZE:
       return 1;
@@ -366,9 +370,34 @@ static int fuzz_zlib(long iters, const char *outdir, blob *fs, int nf) {
       else if (op == 4 && n > 1) n = 1 + (size_t)(rnd() % (n - 1));
       else if (op == 5 && n + 8 < cap) { size_t k2 = 1 + (size_t)(rnd() % 8); memmove(m + at + k2, m + at, n - at); for (size_t j = 0; j < k2; j++) m[at + j] = (uint8_t)rnd(); n += k2; }
     }
+    /* half the runs: the raw DEFLATE stream inside (no header, no Adler-32), against zlib's
+     * raw inflate; a stream that ends before the input does is Clever's trailing-bytes rule */
+    int raw = (int)(rnd() % 2);
     uLongf an = ocap;
-    int zr = uncompress(a, &an, m, (uLong)n);
-    uint64_t cr = clever_zlib_decompress(b, ocap, m, n, iw, iwsz);
+    int zr;
+    uint64_t cr;
+    if (raw && n > 6) {
+      /* without the 2-byte header and (usually) the 4-byte Adler-32 */
+      size_t rn = rnd() % 4 ? n - 6 : n - 2;
+      z_stream s; memset(&s, 0, sizeof s);
+      inflateInit2(&s, -15);
+      s.next_in = m + 2; s.avail_in = (uInt)rn; s.next_out = a; s.avail_out = (uInt)ocap;
+      int q = inflate(&s, Z_FINISH);
+      an = s.total_out;
+      zr = q == Z_STREAM_END ? (s.avail_in == 0 ? Z_OK : 99) : Z_DATA_ERROR;
+      inflateEnd(&s);
+      cr = clever_deflate_decompress(b, ocap, m + 2, rn, iw, iwsz);
+      if (zr == 99) {
+        /* zlib ended early: Clever must reject the bytes after the end, having decoded the
+         * same stream up to there */
+        if (clever_png_is_error(cr) && clever_png_error_code(cr) == E_TRAILING) { trailing++; free(m); continue; }
+        printf("FAIL raw: zlib ends before the input, clever %llu\n", (unsigned long long)(clever_png_is_error(cr) ? clever_png_error_code(cr) : cr));
+        bad++; save(outdir, "RWRONG-trailing", m, n); free(m); continue;
+      }
+    } else {
+      zr = uncompress(a, &an, m, (uLong)n);
+      cr = clever_zlib_decompress(b, ocap, m, n, iw, iwsz);
+    }
     int c_ok = !clever_png_is_error(cr);
     if (zr == Z_OK && c_ok) {
       if (cr != an || memcmp(a, b, an)) { printf("FAIL zlib: bytes differ\n"); bad++; save(outdir, "ZWRONG-bytes", m, n); } else both_ok++;

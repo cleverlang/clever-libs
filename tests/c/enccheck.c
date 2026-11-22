@@ -3,7 +3,9 @@
  * decode the result to the same pixels, palette and alphas, and so must Clever. The
  * output must fit clever_png_encode_bound, and one byte less of destination must fail.
  * Prints the total size against libpng's own encoder (default filters and level 6).
- *   enccheck FILE.png... */
+ * With -w DIR it also writes DIR/NAME.png6 (the level-6 output) and, for indexed images,
+ * DIR/NAME.pal (the RGBA palette): what the wasm builds must reproduce byte for byte.
+ *   enccheck [-w DIR] FILE.png... */
 #include <png.h>
 #include <setjmp.h>
 #include <stdint.h>
@@ -103,12 +105,23 @@ static uint8_t *slurp(const char *path, size_t *n) {
   return b;
 }
 
+static void dump(const char *dir, const char *png, const char *ext, const uint8_t *b, size_t n) {
+  char path[4096];
+  const char *base = strrchr(png, '/');
+  snprintf(path, sizeof path, "%s/%s.%s", dir, base ? base + 1 : png, ext);
+  FILE *f = fopen(path, "wb");
+  if (f) { fwrite(b, 1, n, f); fclose(f); }
+}
+
 int main(int argc, char **argv) {
   long ok = 0, bad = 0;
+  const char *wdir = NULL;
+  int first = 1;
+  if (argc > 2 && strcmp(argv[1], "-w") == 0) { wdir = argv[2]; first = 3; }
   double sizes[4] = {0}, lib = 0;
   int levels[4] = {0, 1, 6, 9};
   writer w = {malloc(1 << 20), 0, 1 << 20};
-  for (int a = 1; a < argc; a++) {
+  for (int a = first; a < argc; a++) {
     size_t n;
     uint8_t *src = slurp(argv[a], &n);
     image im;
@@ -122,6 +135,10 @@ int main(int argc, char **argv) {
       uint64_t r = clever_png_encode(out, cap, im.px, im.rb * im.h, im.w, im.h, (uint32_t)im.ct, (uint32_t)im.d, im.pal, (uint64_t)im.npal * 4, (uint32_t)levels[li], ws, wsz);
       if (clever_png_is_error(r)) { printf("FAIL %s level %d: error %llu\n", argv[a], levels[li], (unsigned long long)clever_png_error_code(r)); fail = 1; continue; }
       sizes[li] += (double)r;
+      if (wdir && levels[li] == 6) {
+        dump(wdir, argv[a], "png6", out, r);
+        if (im.npal) dump(wdir, argv[a], "pal", im.pal, (size_t)im.npal * 4);
+      }
       image back;
       if (decode(out, r, &back) || back.w != im.w || back.h != im.h || back.ct != im.ct || back.d != im.d ||
           memcmp(back.px, im.px, im.rb * im.h) || back.npal != im.npal || memcmp(back.pal, im.pal, (size_t)im.npal * 4)) {
