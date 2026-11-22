@@ -32,3 +32,16 @@ export fun clever_lz4_compress_fast(src: &Bytes, dst: &mut Bytes, accel: U64): U
   var ws = Bytes.zeros(ENC_WS_SIZE)
   compressFast(dst, src, ws, accel)
 }
+
+// ---------------------------------------------------------------- frames
+//
+//   clever_lz4f_decompress(dst, src)        every frame of src (skippable ones skipped),
+//                                           decoded as LZ4F_decompress decodes them; no
+//                                           workspace, no allocation
+//   clever_lz4f_content_size(src)           the first frame's recorded content size (0: none)
+
+@noabort(strict)
+export fun clever_lz4f_decompress(dst: &mut Bytes, src: &Bytes): U64 = publicResult(decompressFrames(dst, src))
+
+@noabort(strict)
+export fun clever_lz4f_content_size(src: &Bytes): U64 = frameContentSize(src)

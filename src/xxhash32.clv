@@ -1,0 +1,118 @@
+package lz4
+
+// XXH32, the 32-bit xxHash (Y. Collet, doc/xxhash_spec.md of github.com/Cyan4973/xxHash).
+// The LZ4 frame format uses it with seed 0 for the header checksum (its second byte),
+// the block checksums (of the compressed bytes) and the content checksum (of the
+// decoded content).
+//
+// Input is consumed as 16-byte stripes into four lanes, then 4- and 1-byte steps, then
+// the avalanche finalizer. The stripes and the end are separate (xxh32Stripes,
+// xxh32Finish), so a decoder can hash each block's output while it is in cache.
+
+const XXH32_P1: U32 = 0x9E3779B1u32
+const XXH32_P2: U32 = 0x85EBCA77u32
+const XXH32_P3: U32 = 0xC2B2AE3Du32
+const XXH32_P4: U32 = 0x27D4EB2Fu32
+const XXH32_P5: U32 = 0x165667B1u32
+
+inline fun xxh32Round(acc: U32, lane: U32): U32 = rotl(acc +% lane *% XXH32_P2, 13) *% XXH32_P1
+
+// The three steps of the finalizer, each a bijection of U32 (laws below).
+fun xxh32Mix15(h: U32): U32 = h ^ (h >> 15)
+fun xxh32Mix13(h: U32): U32 = h ^ (h >> 13)
+fun xxh32Mix16(h: U32): U32 = h ^ (h >> 16)
+
+fun xxh32Avalanche(h: U32): U32 = xxh32Mix16(xxh32Mix13(xxh32Mix15(h) *% XXH32_P2) *% XXH32_P3)
+
+// The lanes' start values for `seed`.
+inline fun xxh32Start(seed: U32): (U32, U32, U32, U32) =
+  (seed +% XXH32_P1 +% XXH32_P2, seed +% XXH32_P2, seed, seed -% XXH32_P1)
+
+// The four lanes after the whole 16-byte stripes of b, from (v1i, .., v4i) (bytes past
+// the last whole stripe are left for xxh32Finish).
+fun xxh32Stripes(b: &Bytes, v1i: U32, v2i: U32, v3i: U32, v4i: U32): (U32, U32, U32, U32) {
+  var v1 = v1i
+  var v2 = v2i
+  var v3 = v3i
+  var v4 = v4i
+  for (k, s in b.chunksExact(16)) {
+    v1 = xxh32Round(v1, s.loadLe32(0u64))
+    v2 = xxh32Round(v2, s.loadLe32(4u64))
+    v3 = xxh32Round(v3, s.loadLe32(8u64))
+    v4 = xxh32Round(v4, s.loadLe32(12u64))
+  }
+  (v1, v2, v3, v4)
+}
+
+// XXH32's end for a message of n bytes: its lanes merged (when it has a stripe; else the
+// seed's start value), then its bytes t after the last whole stripe, then the avalanche.
+fun xxh32Finish(v1: U32, v2: U32, v3: U32, v4: U32, n: U64, t: &Bytes, seed: U32): U32 {
+  var h = seed +% XXH32_P5
+  if (n >= 16u64) { h = rotl(v1, 1) +% rotl(v2, 7) +% rotl(v3, 12) +% rotl(v4, 18) }
+  h = h +% (n & 0xFFFFFFFFu64).truncU32()
+  val m = t.len
+  var i = 0u64
+  while (i <= m && m - i >= 4u64) decreases (m - i) {
+    h = rotl(h +% t.loadLe32(i) *% XXH32_P3, 17) *% XXH32_P4
+    i = i + 4u64
+  }
+  while (i < m) decreases (m - i) {
+    h = rotl(h +% t[i].toU32() *% XXH32_P5, 11) *% XXH32_P1
+    i = i + 1u64
+  }
+  xxh32Avalanche(h)
+}
+
+// XXH32 of b[at, at + n) with `seed` (0 when the range is not within b).
+fun xxh32Range(b: &Bytes, at: U64, n: U64, seed: U32): U32 {
+  if (at > b.len || n > b.len - at) { return 0u32 }
+  val bulk = n - (n & 15u64)
+  val (s1, s2, s3, s4) = xxh32Start(seed)
+  val (v1, v2, v3, v4) = xxh32Stripes(b.sub(at, bulk), s1, s2, s3, s4)
+  xxh32Finish(v1, v2, v3, v4, n, b.sub(at + bulk, n - bulk), seed)
+}
+
+fun xxh32(b: &Bytes, seed: U32): U32 = xxh32Range(b, 0u64, b.len, seed)
+
+// ---------------------------------------------------------------- Laws
+
+// The finalizer loses no information: each step has an inverse, so XXH32's last step is a
+// bijection of the 32-bit state (the multipliers are odd, so invertible modulo 2^32).
+fun xxh32UnMix15(h: U32): U32 = h ^ (h >> 15) ^ (h >> 30)
+fun xxh32UnMix13(h: U32): U32 = h ^ (h >> 13) ^ (h >> 26)
+fun xxh32UnMix16(h: U32): U32 = h ^ (h >> 16)
+const XXH32_P2_INV: U32 = 0xB6C92F47u32
+const XXH32_P3_INV: U32 = 0xA89ED915u32
+
+fun xxh32UnAvalanche(h: U32): U32 =
+  xxh32UnMix15(xxh32UnMix13(xxh32UnMix16(h) *% XXH32_P3_INV) *% XXH32_P2_INV)
+
+law xxh32_mix15_inv(h: U32): xxh32UnMix15(xxh32Mix15(h)) == h
+  proof by bv
+law xxh32_mix13_inv(h: U32): xxh32UnMix13(xxh32Mix13(h)) == h
+  proof by bv
+law xxh32_mix16_inv(h: U32): xxh32UnMix16(xxh32Mix16(h)) == h
+  proof by bv
+law xxh32_p2_inv(h: U32): (h *% XXH32_P2) *% XXH32_P2_INV == h
+  proof by ring
+law xxh32_p3_inv(h: U32): (h *% XXH32_P3) *% XXH32_P3_INV == h
+  proof by ring
+
+law xxh32_avalanche_bijective(h: U32): xxh32UnAvalanche(xxh32Avalanche(h)) == h
+  proof by
+    rewrite xxh32_mix16_inv, xxh32_p3_inv, xxh32_mix13_inv, xxh32_p2_inv, xxh32_mix15_inv
+    rfl
+
+// The round is a rotation of a bijective affine step: a lane can be recovered from the
+// round's output and the accumulator it started from.
+fun xxh32UnRound(acc: U32, out: U32): U32 = (rotr(out *% 0x0E8B2F51u32, 13) -% acc) *% XXH32_P2_INV
+law xxh32_p1_inv(h: U32): (h *% XXH32_P1) *% 0x0E8B2F51u32 == h
+  proof by ring
+law xxh32_rot13_inv(x: U32): rotr(rotl(x, 13), 13) == x
+  proof by bv
+law xxh32_add_sub(a: U32, b: U32): (a +% b) -% a == b
+  proof by ring
+law xxh32_round_invertible(acc: U32, lane: U32): xxh32UnRound(acc, xxh32Round(acc, lane)) == lane
+  proof by
+    rewrite xxh32_p1_inv, xxh32_rot13_inv, xxh32_add_sub, xxh32_p2_inv
+    rfl
