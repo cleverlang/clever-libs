@@ -62,8 +62,9 @@ inline fun distEntry(tw: &Bytes, i: U64): U32 =
 inline fun preEntry(tw: &Bytes, i: U64): U32 =
   if (tw.len >= INF_WS) { tw.loadLe32(INF_PRE + (i & 127u64) * 4u64) } else { 0u32 }
 
-// The bits an entry consumes (at most 28: a codeword of 15 and 13 extra bits).
-inline fun eUse(e: U32): U64 = (e & 31u32).toU64()
+// The bits an entry consumes (at most 28: a codeword of 15 and 13 extra bits). The mask is
+// 63, not 31, so that a shift by it is one instruction (the hardware's own mask).
+inline fun eUse(e: U32): U64 = (e & 63u32).toU64()
 
 // The same, at most `cap`: the bound the bit accounting uses (a length entry consumes at
 // most 15 + 5 bits, a distance entry after its table's 8 at most 8 + 13). The tables never
@@ -157,22 +158,26 @@ fun fastBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes): U64 {
     nb = (nb | 56u64) & 63u64
     val e = litEntry(tw, bb & 2047u64)
     if ((e & E_LIT) != 0u32) {
-      out[op] = (e >> 16).truncU8()
+      // up to three entries of one or two literals: two bytes stored each time, the
+      // output advancing by one or two
+      out.storeLe16(op, (e >> 8).truncU16())
       bb = bb >> eUse(e)
       nb = (nb -% eUse(e)) & 63u64
+      op = op + 1u64 + ((e >> 30) & 1u32).toU64()
       val e2 = litEntry(tw, bb & 2047u64)
       if ((e2 & E_LIT) != 0u32) {
-        out[op + 1u64] = (e2 >> 16).truncU8()
+        out.storeLe16(op, (e2 >> 8).truncU16())
         bb = bb >> eUse(e2)
         nb = (nb -% eUse(e2)) & 63u64
+        op = op + 1u64 + ((e2 >> 30) & 1u32).toU64()
         val e3 = litEntry(tw, bb & 2047u64)
         if ((e3 & E_LIT) != 0u32) {
-          out[op + 2u64] = (e3 >> 16).truncU8()
+          out.storeLe16(op, (e3 >> 8).truncU16())
           bb = bb >> eUse(e3)
           nb = (nb -% eUse(e3)) & 63u64
-          op = op + 3u64
-        } else { op = op + 2u64 }
-      } else { op = op + 1u64 }
+          op = op + 1u64 + ((e3 >> 30) & 1u32).toU64()
+        }
+      }
     } else {
       var f = e
       if ((f & E_SUB) != 0u32) {
@@ -182,7 +187,7 @@ fun fastBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes): U64 {
       }
       if ((f & E_LIT) != 0u32) {
         // a literal from a subtable
-        out[op] = (f >> 16).truncU8()
+        out[op] = (f >> 8).truncU8()
         bb = bb >> eUse(f)
         nb = (nb -% eUse(f)) & 63u64
         op = op + 1u64
@@ -271,16 +276,18 @@ fun slowBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes): U64 {
   for (it in 0u64 until out.len - op + 1u64) {
     val r = slowRefill(src, end, tw)
     if (r != 0u64) { status = r; break }
+    // (a literal's byte overlaps the flag bits: E_LIT is tested first)
     var e = litEntry(tw, stGet(tw, S_BB) & 2047u64)
-    if ((e & E_SUB) != 0u32) {
+    if ((e & E_LIT) == 0u32 && (e & E_SUB) != 0u32) {
       val _a = takeBits(tw, LIT_BITS)
       e = litEntry(tw, eSub(stGet(tw, S_BB), e))
     }
     if ((e & E_LIT) != 0u32) {
+      // one literal at a time: the first of a pair, by its own codeword length
       if (op >= out.len) { status = ERR_DST_TOO_SMALL; break }
-      out[op] = (e >> 16).truncU8()
+      out[op] = (e >> 8).truncU8()
       op = op + 1u64
-      val _b = takeBits(tw, eUse(e))
+      val _b = takeBits(tw, ((e >> 24) & 31u32).toU64())
     } else if ((e & E_EXC) != 0u32) {
       if ((e & E_EOB) != 0u32) {
         val _c = takeBits(tw, eUse(e))
@@ -326,6 +333,7 @@ fun buildFixed(tw: &mut Bytes): U64 {
   }
   val r = buildTable(tw, INF_LENS, 288u64, INF_LITLEN, LIT_BITS, 4096u64, INF_SORT, K_LITLEN)
   if (r != 0u64) { return r }
+  addPairs(tw, INF_LITLEN)
   buildTable(tw, INF_LENS + 288u64, 32u64, INF_DIST, DIST_BITS, 512u64, INF_SORT, K_DIST)
 }
 
@@ -382,6 +390,7 @@ fun readDynamic(src: &Bytes, end: U64, tw: &mut Bytes): U64 {
   if (tw[INF_LENS + 32u64 + 256u64] == 0u8) { return ERR_NO_EOB }
   val rl = buildTable(tw, INF_LENS + 32u64, hlit, INF_LITLEN, LIT_BITS, 4096u64, INF_SORT, K_LITLEN)
   if (rl != 0u64) { return rl }
+  addPairs(tw, INF_LITLEN)
   buildTable(tw, INF_LENS + 32u64 + hlit, hdist, INF_DIST, DIST_BITS, 512u64, INF_SORT, K_DIST)
 }
 
