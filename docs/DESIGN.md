@@ -76,9 +76,9 @@ the input length. It is never derived from the frame being decoded. They are pla
   - The first 32 bytes of literals, and the first 16 of a match at an offset of 8 or more,
     are copied inline. Only longer runs go to the small copy loops (`wildLits`,
     `wildMatch16`, `wildMatch8`), which most sequences never reach.
-  - Decoding and execution stay separate loops, 128 sequences at a time. A fused loop was
-    measured: it was slower on source code, since copy-branch mispredicts stall the
-    FSE-state chain.
+  - Decoding and execution stay separate loops, 128 sequences at a time. A fused loop
+    (which kept `execSeq`'s per-sequence checks) measured slower on source code. Why was
+    not established.
   - Offsets below 8 copy their first 8 bytes one at a time. After that they copy 8 bytes at
     a time from a multiple of the period at least 8 back.
   - A copy may write past the match: later sequences overwrite it, and only bytes within

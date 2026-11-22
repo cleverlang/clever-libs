@@ -18,8 +18,9 @@ round 2, commit `7ac9911`. The raw log is `bench/results/2026-11-23-7ac9911.txt`
     no optimal parser, so that is not a like-for-like comparison.
 - **WebAssembly:** Clever's verified direct emitter trails the LLVM route on all 16
   workloads. It is within 3% on source-code decompression and 10–53% slower elsewhere.
-  - In round 1 it was 1–4% ahead on source-code decompression. Round 2's out-of-line copy
-    helpers cost the direct route more than the LLVM one.
+  - In round 1 it was 1–4% ahead on source-code decompression. Since then the direct route
+    went from 972 and 1,004 MB/s to 950 and 973, and LLVM from 959 and 971 to 974 and 993.
+    That is a 2–3% swing each way, close to the noise, and its cause was not established.
 
 ## Round 2 against round 1
 
@@ -30,26 +31,32 @@ round 2, commit `7ac9911`. The raw log is `bench/results/2026-11-23-7ac9911.txt`
 | decompression, best frame | 0.96 | 1.02 (a tie) |
 | compression level 1, same level | 0.43–0.52 | 0.45–0.56 |
 | compression level 3, same level | 0.34–0.63 | 0.35–0.66 |
+| compression level 9, same level (only `putSeq`'s literal copy changed: about the noise floor) | 0.36–1.09 | 0.34–1.05 |
 
 **What changed.**
 - **Decoder:** the first 32 bytes of literals and the first 16 of a match (offset 8 or more)
   are copied inline. Only longer runs reach a copy loop.
+  - Read the gains against the level-9 compression row. Its only change is `putSeq`'s
+    literal copy, a few percent of its time, and its range still moved by about 0.02–0.04.
 - **Encoder:** every candidate is compared 8 bytes at once against the word already loaded,
   and `matchLen` is called only past 8 equal bytes. Short literal runs are copied as
-  vectors instead of `memcpy`. The frames are byte-identical to round 1's.
+  vectors instead of `memcpy`. The frames are byte-identical to round 1's: 292 frames, 73
+  inputs at levels 1–4, compared with `cmp`.
 
 **Tried and rejected.**
 - **A fused decode-and-execute sequence loop** (libzstd's shape) was slower on source code:
   0.82 → 0.64 of libzstd, in the same process. It was slightly faster on JSON (0.71 →
   0.74).
-  - The batched design decodes 128 sequences, then executes them, so the FSE-state chain
-    runs ahead uninterrupted.
-  - In one loop, every mispredicted copy branch also stalls the next sequence's states,
-    and the loop's 20-odd live values spill.
-- **Unchecked hash-table access in the parsers** (`htab[h]` proven from the entry check
-  instead of `tabGet`/`tabSet`'s own checks) is beyond the fact engine. It cannot bound
-  `x & (2^hl - 1)` against `4 << hl` once the workspace is written in the loop, so the
-  self-checked accesses stay.
+  - That version kept `execSeq`'s per-sequence checks. Its generated loop spills the FSE
+    states and table bases to the stack.
+  - Why it lost was not established. One plausible cause: a mispredicted copy branch also
+    stalls the next sequence's FSE states, which the batched loop computes ahead.
+- **Unchecked hash-table access in the parsers** (`htab[h]` instead of `tabGet`/`tabSet`'s
+  own checks) did not prove, so the self-checked accesses stay. Two attempts:
+  - Proving it from the entry check `cw.len - CW_FIXED >= 4 * 2^hl`: the fact engine
+    cannot bound `x & (2^hl - 1)` against that.
+  - An index helper with `ensures result < 2^hl`: the kernel proved it, but even built with
+    `--use-proofs` the table accesses kept their bounds sites.
 
 ## Summary tables
 
@@ -124,7 +131,7 @@ At equal or better ratio, Clever is faster on: json-64k L9 (11.78), json-64k L19
 ## Where the time goes
 
 `sample` (3 s at 1 kHz) on round 1's code (`c4f20eb`), as shares of the samples. Round 2
-moves a few percent within these rows, not between them.
+was not re-profiled.
 `execSequences` includes the sequence decoding and execution inlined into it, and
 `writeBlock` includes the parser inlined into it.
 
