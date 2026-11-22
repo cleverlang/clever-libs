@@ -12,11 +12,13 @@ const WS_NEXT: U64 = 27136u64     // next states while building a table: 256 U16
 const WS_WFSE: U64 = 27648u64     // FSE table of Huffman weights: 64 entries of 8 bytes
 const WS_WGT: U64 = 28160u64      // Huffman weights: 256 bytes
 const WS_RANK: U64 = 28416u64     // Huffman ranks: 16 U32
-const WS_STATE: U64 = 28480u64    // per-frame state: 8 U64 (the ST_ slots below)
-const WS_LIT: U64 = 28544u64      // literals of one block
+const WS_STATE: U64 = 28480u64    // per-frame state: 16 U64 (the ST_ slots below)
+const WS_SEQ: U64 = 28608u64      // a batch of decoded sequences: SEQ_BATCH of 16 bytes
+const SEQ_BATCH: U64 = 128u64
+const WS_LIT: U64 = 30656u64      // literals of one block
 const LIT_CAP: U64 = 131072u64    // ZSTD_BLOCKSIZE_MAX: the most literals a block has
 const WS_SLACK: U64 = 64u64       // after the literals: room for 16-byte wild copies
-const WS_SIZE: U64 = 159680u64    // WS_LIT + LIT_CAP + WS_SLACK
+const WS_SIZE: U64 = 161792u64    // WS_LIT + LIT_CAP + WS_SLACK
 
 // The per-frame state slots at WS_STATE (one U64 each), kept between the blocks of a frame.
 const ST_REP0: U64 = 0u64         // the three repeat offsets (RFC 8878 §3.1.2.5)
@@ -27,12 +29,18 @@ const ST_OFLOG: U64 = 32u64
 const ST_MLLOG: U64 = 40u64
 const ST_HUFLOG: U64 = 48u64      // tableLog of the Huffman table, 0 when there is none yet
 const ST_FSEOK: U64 = 56u64       // 1 once a block decoded sequences (tables may repeat)
+const ST_BITS: U64 = 64u64        // the sequence bitstream's reader between batches
+const ST_CONS: U64 = 72u64
+const ST_PTR: U64 = 80u64
+const ST_LLS: U64 = 88u64         // the three FSE states between batches
+const ST_OFS: U64 = 96u64
+const ST_MLS: U64 = 104u64
 
 inline fun stGet(ws: &Bytes, slot: U64): U64 =
-  if (ws.len >= WS_SIZE) { ws.loadLe64(WS_STATE + (slot & 63u64)) } else { 0u64 }
+  if (ws.len >= WS_SIZE) { ws.loadLe64(WS_STATE + (slot & 127u64)) } else { 0u64 }
 
 inline fun stSet(ws: &mut Bytes, slot: U64, v: U64) {
-  if (ws.len >= WS_SIZE) { ws.storeLe64(WS_STATE + (slot & 63u64), v) }
+  if (ws.len >= WS_SIZE) { ws.storeLe64(WS_STATE + (slot & 127u64), v) }
 }
 
 // The 8 bytes at ws[at..] (a table entry); 0 if they are outside the workspace, which no

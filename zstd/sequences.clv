@@ -110,13 +110,6 @@ fun copyMatchShort(dst: &mut Bytes, at: U64, off: U64, n: U64): U64 {
   at + n
 }
 
-// Copies 16 bytes dst[op..] = ws[lp..] (literals), the caller having checked the room.
-inline fun copyLit16(dst: &mut Bytes, op: U64, ws: &Bytes, lp: U64) {
-  if (lp <= ws.len && ws.len - lp >= 16u64 && op <= dst.len && dst.len - op >= 16u64) {
-    Vec<U8, 16>.loadLe(ws, lp).storeLe(dst, op)
-  }
-}
-
 // Executes one sequence (§3.1.1.4, ZSTD_execSequence): ll literals from ws[lp..], then ml
 // bytes from `off` back, at dst[op..]; matches reach back at most to dst[fStart]. Returns
 // the new output position or an error; the checks and their order are libzstd's. With 32
@@ -138,10 +131,10 @@ inline fun execSeq(dst: &mut Bytes, ws: &Bytes, fStart: U64, op: U64, lp: U64, l
   }
   // literals: 16 bytes, more when there are more (the slack after WS_LIT + LIT_CAP covers
   // the reads past the literals' end)
-  copyLit16(dst, op, ws, lp)
+  Vec<U8, 16>.loadLe(ws, lp).storeLe(dst, op)
   var k = 16u64
   while (k < ll) decreases (ll - k) {
-    copyLit16(dst, op + k, ws, lp + k)
+    Vec<U8, 16>.loadLe(ws, lp + k).storeLe(dst, op + k)
     k = k + 16u64
   }
   if (off >= 16u64) {
@@ -162,56 +155,41 @@ inline fun execSeq(dst: &mut Bytes, ws: &Bytes, fStart: U64, op: U64, lp: U64, l
   opl + ml
 }
 
-// Decodes and executes the nbSeq sequences of the bitstream src[start, end), the block's
-// literals being ws[WS_LIT, WS_LIT + nLit); writes from dst[op0], matches reaching back at
-// most to dst[fStart] (the frame's first byte). Returns the new output position or an
-// error. ZSTD_decompressSequences: the checks are libzstd's; the bitstream must be entirely
-// consumed (§3.1.1.3.2.1.2), and reading past its start is an error at once.
-fun execSequences(dst: &mut Bytes, fStart: U64, op0: U64, ws: &mut Bytes, src: &Bytes,
-    start: U64, end: U64, nbSeq: U64, nLit: U64): U64 {
-  if (ws.len < WS_SIZE || nLit > LIT_CAP || fStart > op0 || op0 > dst.len) { return zerr(ERR_CORRUPTION) }
-  if (start >= end || end > src.len || src[end - 1u64] == 0u8) { return zerr(ERR_CORRUPTION) }
-  val (bi, ci, pi) = bitInit(src, start, end)
-  var bits = bi
-  var cons = ci
-  var ptr = pi
-  // the initial states, LL, OF, ML, each read and reloaded (ZSTD_initFseState)
-  val llLog = stGet(ws, ST_LLLOG) & 15u64
-  val ofLog = stGet(ws, ST_OFLOG) & 15u64
-  val mlLog = stGet(ws, ST_MLLOG) & 15u64
-  if (cons > 64u64) { return zerr(ERR_CORRUPTION) }
-  var llS = bitLook(bits, cons, llLog)
-  val (b0, c0, p0) = bitReload(src, start, bits, cons + llLog, ptr)
-  bits = b0; cons = c0; ptr = p0
-  if (cons > 64u64) { return zerr(ERR_CORRUPTION) }
-  var ofS = bitLook(bits, cons, ofLog)
-  val (b1, c1, p1) = bitReload(src, start, bits, cons + ofLog, ptr)
-  bits = b1; cons = c1; ptr = p1
-  if (cons > 64u64) { return zerr(ERR_CORRUPTION) }
-  var mlS = bitLook(bits, cons, mlLog)
-  val (b2, c2, p2) = bitReload(src, start, bits, cons + mlLog, ptr)
-  bits = b2; cons = c2; ptr = p2
+// Decodes `count` (at most SEQ_BATCH) sequences of the bitstream src[start, end) into
+// ws[WS_SEQ..] as (literal length U32, match length U32, offset U64), reading on from
+// the reader, states and repeat offsets kept in the ST_ slots. After the block's last
+// sequence (`last`) the states are not updated (§3.1.1.3.2.1.2). 0 or an error.
+fun decodeSeqBatch(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, count: U64, last: Bool): U64 {
+  if (ws.len < WS_SIZE || count > SEQ_BATCH || start >= end || end > src.len) { return zerr(ERR_CORRUPTION) }
+  var bits = stGet(ws, ST_BITS)
+  var cons = stGet(ws, ST_CONS)
+  var ptr = stGet(ws, ST_PTR)
+  var llS = stGet(ws, ST_LLS)
+  var ofS = stGet(ws, ST_OFS)
+  var mlS = stGet(ws, ST_MLS)
   var r0 = stGet(ws, ST_REP0)
   var r1 = stGet(ws, ST_REP1)
   var r2 = stGet(ws, ST_REP2)
-  var op = op0
-  var lp = WS_LIT
-  val litEnd = WS_LIT + nLit
-  for (n in 0u64 until nbSeq) {
-    if (cons > 64u64 || ws.len < WS_SIZE || lp > litEnd) { return zerr(ERR_CORRUPTION) }
+  for (n in 0u64 until count) {
+    if (cons > 64u64 || ws.len < WS_SIZE) { return zerr(ERR_CORRUPTION) }
     val le = wsLoad64(ws, WS_LLT + (llS & 511u64) * 8u64)
     val oe = wsLoad64(ws, WS_OFT + (ofS & 255u64) * 8u64)
     val me = wsLoad64(ws, WS_MLT + (mlS & 511u64) * 8u64)
-    // the extra bits: offset, match length, (reload), literal length; a read of nb <= 31
-    // bits is below 2^31 (law bit_look_bounded), so the masks change nothing
+    // the extra bits: offset, match length, (refill), literal length; a read of nb <= 31
+    // bits is below 2^31 (law bit_top_bounded), so the masks change nothing
     val ofBits = (oe >> 24) & 31u64
     val ofv = (oe >> 32) + (bitLook(bits, cons, ofBits) & 0x7FFFFFFFu64)
     val mlBits = (me >> 24) & 31u64
     val ml = (me >> 32) + (bitLook(bits, cons + ofBits, mlBits) & 0x7FFFFFFFu64)
-    val (b3, c3, p3) = bitReload(src, start, bits, cons + ofBits + mlBits, ptr)
-    bits = b3; cons = c3; ptr = p3
-    if (cons > 64u64) { return zerr(ERR_CORRUPTION) }
     val llBits = (le >> 24) & 31u64
+    cons = cons + ofBits + mlBits
+    // the window holds 57 bits after a refill: refill before the literal length and the
+    // states when this sequence's extra bits are many (ZSTD_decodeSequence's rule)
+    if (ofBits + mlBits + llBits >= 31u64) {
+      val (b3, c3, p3) = bitReload(src, start, bits, cons, ptr)
+      bits = b3; cons = c3; ptr = p3
+    }
+    if (cons > 64u64) { return zerr(ERR_CORRUPTION) }
     val ll = (le >> 32) + (bitLook(bits, cons, llBits) & 0x7FFFFFFFu64)
     cons = cons + llBits
     // the offset (§3.1.1.5): a code above 1 is a new offset; else repeat offset i, where
@@ -225,7 +203,7 @@ fun execSequences(dst: &mut Bytes, fStart: U64, op0: U64, ws: &mut Bytes, src: &
     r1 = if (fresh || i >= 1u64) { r0 } else { r1 }
     r0 = off
     // the next states, except after the last sequence
-    if (n + 1u64 < nbSeq) {
+    if (!last || n + 1u64 < count) {
       val llNb = (le >> 16) & 15u64
       llS = (le & 0xFFFFu64) + (bitLook(bits, cons, llNb) & 0xFFFFu64)
       val mlNb = (me >> 16) & 15u64
@@ -235,17 +213,93 @@ fun execSequences(dst: &mut Bytes, fStart: U64, op0: U64, ws: &mut Bytes, src: &
       val (b4, c4, p4) = bitReload(src, start, bits, cons + llNb + mlNb + ofNb, ptr)
       bits = b4; cons = c4; ptr = p4
     }
-    val r = execSeq(dst, ws, fStart, op, lp, litEnd, ll, ml, off)
-    if (isError(r)) { return r }
-    if (ll > litEnd - lp) { return zerr(ERR_CORRUPTION) }
-    op = r
-    lp = lp + ll
+    val at = WS_SEQ + n * 16u64
+    ws.storeLe32(at, (ll & 0xFFFFFFFFu64).truncU32())
+    ws.storeLe32(at + 4u64, (ml & 0xFFFFFFFFu64).truncU32())
+    ws.storeLe64(at + 8u64, off)
   }
-  val (b5, c5, p5) = bitReload(src, start, bits, cons, ptr)
-  if (!bitDone(start, c5, p5)) { return zerr(ERR_CORRUPTION) }
+  stSet(ws, ST_BITS, bits)
+  stSet(ws, ST_CONS, cons)
+  stSet(ws, ST_PTR, ptr)
+  stSet(ws, ST_LLS, llS)
+  stSet(ws, ST_OFS, ofS)
+  stSet(ws, ST_MLS, mlS)
   stSet(ws, ST_REP0, r0)
   stSet(ws, ST_REP1, r1)
   stSet(ws, ST_REP2, r2)
+  0u64
+}
+
+// Executes the `count` decoded sequences of ws[WS_SEQ..], the next literals at ws[lp..],
+// writing from dst[op0]: (the new output position or an error, the new literal position).
+fun execSeqBatch(dst: &mut Bytes, ws: &Bytes, fStart: U64, op0: U64, lp0: U64, litEnd: U64, count: U64): (U64, U64) {
+  if (ws.len < WS_SIZE || count > SEQ_BATCH) { return (zerr(ERR_CORRUPTION), 0u64) }
+  var op = op0
+  var lp = lp0
+  for (n in 0u64 until count) {
+    if (ws.len < WS_SIZE || lp > litEnd) { return (zerr(ERR_CORRUPTION), 0u64) }
+    val at = WS_SEQ + n * 16u64
+    val ll = ws.loadLe32(at).toU64()
+    val r = execSeq(dst, ws, fStart, op, lp, litEnd, ll, ws.loadLe32(at + 4u64).toU64(), ws.loadLe64(at + 8u64))
+    if (isError(r)) { return (r, 0u64) }
+    if (ll > litEnd - lp) { return (zerr(ERR_CORRUPTION), 0u64) }
+    op = r
+    lp = lp + ll
+  }
+  (op, lp)
+}
+
+// Decodes and executes the nbSeq sequences of the bitstream src[start, end), the block's
+// literals being ws[WS_LIT, WS_LIT + nLit); writes from dst[op0], matches reaching back at
+// most to dst[fStart] (the frame's first byte). Returns the new output position or an
+// error. ZSTD_decompressSequences: the checks are libzstd's; the bitstream must be entirely
+// consumed (§3.1.1.3.2.1.2), and reading past its start is an error at once. The sequences are decoded SEQ_BATCH at
+// a time, then executed (each loop keeps its own state in registers).
+fun execSequences(dst: &mut Bytes, fStart: U64, op0: U64, ws: &mut Bytes, src: &Bytes,
+    start: U64, end: U64, nbSeq: U64, nLit: U64): U64 {
+  if (ws.len < WS_SIZE || nLit > LIT_CAP || fStart > op0 || op0 > dst.len) { return zerr(ERR_CORRUPTION) }
+  if (start >= end || end > src.len || src[end - 1u64] == 0u8) { return zerr(ERR_CORRUPTION) }
+  val (bi, ci, pi) = bitInit(src, start, end)
+  var bits = bi
+  var cons = ci
+  var ptr = pi
+  // the initial states, LL, OF, ML, each read and reloaded (ZSTD_initFseState)
+  val llLog = stGet(ws, ST_LLLOG) & 15u64
+  val ofLog = stGet(ws, ST_OFLOG) & 15u64
+  val mlLog = stGet(ws, ST_MLLOG) & 15u64
+  if (cons > 64u64) { return zerr(ERR_CORRUPTION) }
+  stSet(ws, ST_LLS, bitLook(bits, cons, llLog))
+  val (b0, c0, p0) = bitReload(src, start, bits, cons + llLog, ptr)
+  bits = b0; cons = c0; ptr = p0
+  if (cons > 64u64) { return zerr(ERR_CORRUPTION) }
+  stSet(ws, ST_OFS, bitLook(bits, cons, ofLog))
+  val (b1, c1, p1) = bitReload(src, start, bits, cons + ofLog, ptr)
+  bits = b1; cons = c1; ptr = p1
+  if (cons > 64u64) { return zerr(ERR_CORRUPTION) }
+  stSet(ws, ST_MLS, bitLook(bits, cons, mlLog))
+  val (b2, c2, p2) = bitReload(src, start, bits, cons + mlLog, ptr)
+  stSet(ws, ST_BITS, b2)
+  stSet(ws, ST_CONS, c2)
+  stSet(ws, ST_PTR, p2)
+  var op = op0
+  var lp = WS_LIT
+  val litEnd = WS_LIT + nLit
+  var left = nbSeq
+  while (left > 0u64) decreases (left) {
+    val k = if (left < SEQ_BATCH) { left } else { SEQ_BATCH }
+    val d = decodeSeqBatch(ws, src, start, end, k, k == left)
+    if (isError(d)) { return d }
+    val (r, l) = execSeqBatch(dst, ws, fStart, op, lp, litEnd, k)
+    if (isError(r)) { return r }
+    op = r
+    lp = l
+    left = left - k
+  }
+  if (!bitDone(start, stGet(ws, ST_CONS), stGet(ws, ST_PTR))) {
+    // the reader as libzstd's final BIT_endOfDStream sees it: one more refill first
+    val (b5, c5, p5) = bitReload(src, start, stGet(ws, ST_BITS), stGet(ws, ST_CONS), stGet(ws, ST_PTR))
+    if (!bitDone(start, c5, p5)) { return zerr(ERR_CORRUPTION) }
+  }
   // the last literals
   if (lp > litEnd || op > dst.len || litEnd > WS_LIT + LIT_CAP || ws.len < WS_SIZE) { return zerr(ERR_CORRUPTION) }
   val rest = litEnd - lp
