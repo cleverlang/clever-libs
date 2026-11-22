@@ -7,7 +7,7 @@ package lz4
 // 255), the literals, a 16-bit little-endian offset, the match length's extra bytes. The
 // last sequence is literals only.
 //
-// Which blocks are accepted is liblz4's (1.10, 1.11) `LZ4_decompress_safe`, exactly,
+// Which blocks are accepted is liblz4's (1.11.1) `LZ4_decompress_safe`, exactly,
 // except for offset 0, which the block format calls invalid and liblz4 decodes as zero
 // bytes: Clever rejects it (ERR_OFFSET_ZERO). liblz4's end-of-block checks depend on the
 // output capacity `cend`; they are, for a sequence whose literal length is ll at input
@@ -20,7 +20,7 @@ package lz4
 //   - a match must start at most `op` bytes back (within the output so far, or the
 //     history before it), and end at least 5 bytes before cend, unless its sequence is
 //     short, its length code is below 15 and its offset is at least 8;
-//   - the length bytes after a 15 must end at least 15 bytes (literals) or 4 bytes
+//   - each length byte after a 15 must start more than 15 bytes (literals) or 6 bytes
 //     (match) before iend.
 //
 // Decoding runs in two loops. decFast takes whole sequences while it is far from both
@@ -133,36 +133,34 @@ fun copyMatchExact(dst: &mut Bytes, to: U64, off: U64, n: U64) {
 const LEN_FAIL: U64 = 0x4000000000000000u64
 
 // The bytes that continue a length of 15 at src[p0..]: (their sum, the position after
-// them); the sum is LEN_FAIL when liblz4 rejects them (read_variable_length): they must
-// start more than `first` bytes and end at least `margin` bytes before iend. Literal
-// lengths have first = margin = 15, match lengths first = 0, margin = 4.
-fun lengthBytes(src: &Bytes, p0: U64, iend: U64, first: U64, margin: U64): (U64, U64) {
+// them); the sum is LEN_FAIL when liblz4 rejects them (read_variable_length): each must
+// start more than `margin` bytes before iend (literal lengths: 15, the literals that
+// follow; match lengths: 6, a token and the 5 last literals).
+fun lengthBytes(src: &Bytes, p0: U64, iend: U64, margin: U64): (U64, U64) {
   var p = p0
   var len = 0u64
-  var more = p0 <= iend && iend - p0 > first
-  while (more && p < iend && iend <= src.len && len < LEN_FAIL) decreases (iend - p) {
+  var more = true
+  while (more && p <= iend && iend - p > margin && iend <= src.len && len < LEN_FAIL) decreases (iend - p) {
     val s = src[p].toU64()
     p = p + 1u64
     len = len + s
-    if (iend - p < margin) { more = false; len = LEN_FAIL }
-    else if (s != 255u64) { more = false }
+    if (s != 255u64) { more = false }
   }
-  if (more || p0 > iend || iend - p0 <= first) { len = LEN_FAIL }
+  if (more) { len = LEN_FAIL }
   (len, p)
 }
 
 // lengthBytes, with the common case of one byte below 255 first
-inline fun extLength(src: &Bytes, p: U64, iend: U64, first: U64, margin: U64): (U64, U64) =
-  if (p < iend && iend <= src.len && iend - p > first && iend - p - 1u64 >= margin && src[p] != 255u8) {
+inline fun extLength(src: &Bytes, p: U64, iend: U64, margin: U64): (U64, U64) =
+  if (p <= iend && iend <= src.len && iend - p > margin && src[p] != 255u8) {
     (src[p].toU64(), p + 1u64)
   } else {
-    lengthBytes(src, p, iend, first, margin)
+    lengthBytes(src, p, iend, margin)
   }
 
-// A literal length's continuation bytes (liblz4: more than 15 bytes before iend first,
-// at least 15 after) and a match length's (at least 4 after)
-inline fun litLength(src: &Bytes, p: U64, iend: U64): (U64, U64) = extLength(src, p, iend, 15u64, 15u64)
-inline fun matchLength(src: &Bytes, p: U64, iend: U64): (U64, U64) = extLength(src, p, iend, 0u64, 4u64)
+// A literal length's continuation bytes and a match length's
+inline fun litLength(src: &Bytes, p: U64, iend: U64): (U64, U64) = extLength(src, p, iend, 15u64)
+inline fun matchLength(src: &Bytes, p: U64, iend: U64): (U64, U64) = extLength(src, p, iend, 6u64)
 
 // ---------------------------------------------------------------- the two loops
 

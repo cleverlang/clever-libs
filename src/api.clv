@@ -11,3 +11,24 @@ export fun clever_lz4_is_error(r: U64): Bool = isError(r)
 
 @noabort(strict)
 export fun clever_lz4_error_code(r: U64): U64 = errorCode(r)
+
+// ---------------------------------------------------------------- block compression
+//
+//   clever_lz4_compress_bound(n)                      LZ4_compressBound
+//   clever_lz4_compress_fast_ws(src, dst, accel, ws)  LZ4_compress_fast_extState: the same
+//                                                     bytes; ws holds clever_lz4_ws_size_fast()
+//   clever_lz4_compress_fast(src, dst, accel)         LZ4_compress_fast
+
+export fun clever_lz4_compress_bound(n: U64): U64 = compressBound(n)
+
+export fun clever_lz4_ws_size_fast(): U64 = ENC_WS_SIZE
+
+@noabort(strict)
+export fun clever_lz4_compress_fast_ws(src: &Bytes, dst: &mut Bytes, accel: U64, ws: &mut Bytes): U64 =
+  compressFast(dst, src, ws, accel)
+
+@noabort
+export fun clever_lz4_compress_fast(src: &Bytes, dst: &mut Bytes, accel: U64): U64 {
+  var ws = Bytes.zeros(ENC_WS_SIZE)
+  compressFast(dst, src, ws, accel)
+}
