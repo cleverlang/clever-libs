@@ -150,9 +150,13 @@ fun fastBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes): U64 {
   var op = stGet(tw, S_OP)
   val wmax = stGet(tw, S_WMAX)
   var status = 0u64
+  if (end < FAST_IN || out.len < FAST_OUT) { return 0u64 }
+  // the last input and output positions with room for a step
+  val ipMax = end - FAST_IN
+  val opMax = out.len - FAST_OUT
   // each step writes at least one byte or ends the loop
   for (it in 0u64 until out.len) {
-    if (ip > end || end - ip < FAST_IN || op > out.len || out.len - op < FAST_OUT || end > src.len || tw.len < INF_WS) { break }
+    if (ip > ipMax || op > opMax) { break }
     bb = bb | (src.loadLe64(ip) << (nb & 63u64))
     ip = ip + 7u64 - ((nb >> 3) & 7u64)
     nb = (nb | 56u64) & 63u64
@@ -333,7 +337,7 @@ fun buildFixed(tw: &mut Bytes): U64 {
   }
   val r = buildTable(tw, INF_LENS, 288u64, INF_LITLEN, LIT_BITS, 4096u64, INF_SORT, K_LITLEN)
   if (r != 0u64) { return r }
-  addPairs(tw, INF_LITLEN)
+  addPairs(tw, INF_LITLEN, 8u64)
   buildTable(tw, INF_LENS + 288u64, 32u64, INF_DIST, DIST_BITS, 512u64, INF_SORT, K_DIST)
 }
 
@@ -390,7 +394,7 @@ fun readDynamic(src: &Bytes, end: U64, tw: &mut Bytes): U64 {
   if (tw[INF_LENS + 32u64 + 256u64] == 0u8) { return ERR_NO_EOB }
   val rl = buildTable(tw, INF_LENS + 32u64, hlit, INF_LITLEN, LIT_BITS, 4096u64, INF_SORT, K_LITLEN)
   if (rl != 0u64) { return rl }
-  addPairs(tw, INF_LITLEN)
+  addPairs(tw, INF_LITLEN, minLength(tw, INF_LENS + 32u64, 256u64))
   buildTable(tw, INF_LENS + 32u64 + hlit, hdist, INF_DIST, DIST_BITS, 512u64, INF_SORT, K_DIST)
 }
 

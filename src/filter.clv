@@ -168,17 +168,14 @@ fun avgRow(b: &mut Bytes, cur: U64, prev: U64, n: U64, bpp: U64, first: Bool) {
   for (i in 0u64 until m) { b[cur + i] = b[cur + i] +% (b[prev + i] >> 1) }
   var i = m
   if (bpp == 4u64 && n >= 4u64) {
-    var a0 = b[cur].toU32()
-    var a1 = b[cur + 1u64].toU32()
-    var a2 = b[cur + 2u64].toU32()
-    var a3 = b[cur + 3u64].toU32()
+    // one pixel per step in the low 4 lanes of a vector: the floor average of a and b is
+    // (a & b) + ((a ^ b) >> 1)
+    var a = Vec<U8, 16>.from(Vec<U32, 4>(b.loadLe32(cur), 0u32, 0u32, 0u32))
     while (i <= n && n - i >= 4u64 && cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev) decreases (n - i) {
-      // a byte plus a byte: the wrapping sums never wrap
-      a0 = (b[cur + i].toU32() +% ((a0 +% b[prev + i].toU32()) >> 1)) & 255u32
-      a1 = (b[cur + i + 1u64].toU32() +% ((a1 +% b[prev + i + 1u64].toU32()) >> 1)) & 255u32
-      a2 = (b[cur + i + 2u64].toU32() +% ((a2 +% b[prev + i + 2u64].toU32()) >> 1)) & 255u32
-      a3 = (b[cur + i + 3u64].toU32() +% ((a3 +% b[prev + i + 3u64].toU32()) >> 1)) & 255u32
-      b.storeLe32(cur + i, a0 | (a1 << 8) | (a2 << 16) | (a3 << 24))
+      val up = Vec<U8, 16>.from(Vec<U32, 4>(b.loadLe32(prev + i), 0u32, 0u32, 0u32))
+      val x = Vec<U8, 16>.from(Vec<U32, 4>(b.loadLe32(cur + i), 0u32, 0u32, 0u32))
+      a = x +% ((a & up) +% ((a ^ up) >> 1))
+      b.storeLe32(cur + i, Vec<U32, 4>.from(a).lane(0))
       i = i + 4u64
     }
   } else if (bpp == 3u64 && n >= 3u64) {
@@ -186,9 +183,9 @@ fun avgRow(b: &mut Bytes, cur: U64, prev: U64, n: U64, bpp: U64, first: Bool) {
     var a1 = b[cur + 1u64].toU32()
     var a2 = b[cur + 2u64].toU32()
     while (i <= n && n - i >= 3u64 && cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev) decreases (n - i) {
-      a0 = (b[cur + i].toU32() +% ((a0 +% b[prev + i].toU32()) >> 1)) & 255u32
-      a1 = (b[cur + i + 1u64].toU32() +% ((a1 +% b[prev + i + 1u64].toU32()) >> 1)) & 255u32
-      a2 = (b[cur + i + 2u64].toU32() +% ((a2 +% b[prev + i + 2u64].toU32()) >> 1)) & 255u32
+      a0 = b[cur + i].toU32() +% (((a0 & 255u32) +% b[prev + i].toU32()) >> 1)
+      a1 = b[cur + i + 1u64].toU32() +% (((a1 & 255u32) +% b[prev + i + 1u64].toU32()) >> 1)
+      a2 = b[cur + i + 2u64].toU32() +% (((a2 & 255u32) +% b[prev + i + 2u64].toU32()) >> 1)
       b[cur + i] = a0.truncU8()
       b[cur + i + 1u64] = a1.truncU8()
       b[cur + i + 2u64] = a2.truncU8()

@@ -261,14 +261,17 @@ fun buildTable(tw: &mut Bytes, lensAt: U64, n: U64, tabAt: U64, tableBits: U64, 
 // bits, if the entry of the bits that follow it holds a literal whose code fits in the
 // remaining 11 - l1 bits, the entry becomes both (the zstd decoder's X2 table idea, in
 // the table itself). Entries are visited from the top down: the second entry, at index
-// i >> l1 < i, is still a single literal when it is read.
-fun addPairs(tw: &mut Bytes, tabAt: U64) {
-  if (tabAt > tw.len || 8192u64 > tw.len - tabAt) { return }
+// i >> l1 < i, is still a single literal when it is read. minLit is the shortest literal
+// code: no pair exists when two of them do not fit, and no first literal is longer than
+// 11 - minLit.
+fun addPairs(tw: &mut Bytes, tabAt: U64, minLit: U64) {
+  if (tabAt > tw.len || 8192u64 > tw.len - tabAt || minLit > 5u64 || minLit == 0u64) { return }
+  val maxL1 = (11u64 - minLit).truncU32()
   for (j in 0u64 until 2048u64) {
     val i = 2047u64 - j
     val e1 = tw.loadLe32(tabAt + i * 4u64)
     val l1 = e1 & 31u32
-    if ((e1 & (E_LIT | E_DBL)) == E_LIT && l1 < 11u32) {
+    if ((e1 & (E_LIT | E_DBL)) == E_LIT && l1 <= maxL1) {
       val at2 = tabAt +% ((i >> l1.toU64()) & 2047u64) *% 4u64
       val e2 = if (at2 <= tw.len && tw.len - at2 >= 4u64) { tw.loadLe32(at2) } else { 0u32 }
       val l2 = e2 & 31u32
@@ -277,6 +280,18 @@ fun addPairs(tw: &mut Bytes, tabAt: U64) {
       }
     }
   }
+}
+
+// The shortest nonzero code length among the n lengths at tw[lensAt..] (literals: n = 256),
+// 0 when all are 0.
+fun minLength(tw: &Bytes, lensAt: U64, n: U64): U64 {
+  if (lensAt > tw.len || n > tw.len - lensAt) { return 0u64 }
+  var m = 0u64
+  for (i in 0u64 until n) {
+    val l = tw[lensAt + i].toU64()
+    if (l != 0u64 && (m == 0u64 || l < m)) { m = l }
+  }
+  m
 }
 
 // ---------------------------------------------------------------- Laws
