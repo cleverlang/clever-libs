@@ -1,0 +1,197 @@
+package regex
+
+// The PikeVM: an NFA simulation that tracks capture slots per thread, exactly as
+// regex-automata's pikevm::PikeVM (search_imp, nexts, epsilon_closure): threads in
+// priority order, the start state added after the threads already running (so earlier
+// starts win), and on a match the lower-priority threads dropped (leftmost-first). Its
+// cost is O(haystack * states), whatever the pattern: no backtracking.
+//
+// It runs in the workspace region W_PIKE (sized by the program, pikeSize):
+//   two thread sets (dense and sparse U32 arrays of nf entries, regex-automata's
+//   SparseSet), their slot tables (nf * ns U64), the current slots (ns U64), the result
+//   slots (ns U64) and the closure stack (frames of 16 bytes).
+// ns slots: 2 for a match span only, 2 * groups for captures. A slot holds an offset, or
+// NONE64 when unset.
+
+const NONE64: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+// (nf <= MAX_NFA and ns <= 2 * MAX_GROUPS, so no product wraps; clamped for other inputs)
+fun pikeSize(nf0: U64, ns0: U64): U64 {
+  val nf = if (nf0 > MAX_NFA) { MAX_NFA } else { nf0 }
+  val ns = if (ns0 > 2u64 * MAX_GROUPS) { 2u64 * MAX_GROUPS } else { ns0 }
+  nf *% 16u64 +% nf *% ns *% 16u64 +% ns *% 16u64 +% (nf *% 2u64 +% 8u64) *% 16u64 +% 64u64
+}
+
+// The regions, relative to W_PIKE
+inline fun pkSetA(nf: U64): U64 = W_PIKE
+inline fun pkSetB(nf: U64): U64 = W_PIKE +% nf *% 8u64
+inline fun pkSlotsA(nf: U64): U64 = W_PIKE +% nf *% 16u64
+inline fun pkSlotsB(nf: U64, ns: U64): U64 = pkSlotsA(nf) +% nf *% ns *% 8u64
+inline fun pkCurr(nf: U64, ns: U64): U64 = pkSlotsB(nf, ns) +% nf *% ns *% 8u64
+inline fun pkResult(nf: U64, ns: U64): U64 = pkCurr(nf, ns) +% ns *% 8u64
+inline fun pkStack(nf: U64, ns: U64): U64 = pkResult(nf, ns) +% ns *% 8u64
+
+// Sparse sets: dense ids at d, positions at d + nf * 4
+fun ssHas(ws: &Bytes, d: U64, nf: U64, len: U64, id: U64): Bool {
+  val i = rd32(ws, d +% nf *% 4u64 +% id *% 4u64)
+  i < len && rd32(ws, d +% i *% 4u64) == id
+}
+
+// Does look-around `k` hold at `at` in hay (regex-automata's LookMatcher::matches)?
+fun lookHolds(hay: &Bytes, at: U64, k: U64): Bool {
+  val before = at > 0u64 && at <= hay.len && isWordByte(hay[at - 1u64].toU64())
+  val after = at < hay.len && isWordByte(hay[at].toU64())
+  if (k == LK_START) { at == 0u64 }
+  else if (k == LK_END) { at == hay.len }
+  else if (k == LK_START_LF) { at == 0u64 || (at <= hay.len && hay[at - 1u64].toU64() == CH_NL) }
+  else if (k == LK_END_LF) { at == hay.len || (at < hay.len && hay[at].toU64() == CH_NL) }
+  else if (k == LK_WORD) { before != after }
+  else if (k == LK_NWORD) { before == after }
+  else if (k == LK_WSTART) { !before && after }
+  else if (k == LK_WEND) { before && !after }
+  else if (k == LK_WSTART_HALF) { !before }
+  else if (k == LK_WEND_HALF) { !after }
+  else { false }
+}
+
+// Does NFA state `at` (a K_RANGE or K_CLASS) accept byte b?
+fun nfaAccepts(prog: &Bytes, at: U64, boff: U64, b: U64): Bool {
+  val k = rd8(prog, at)
+  if (k == K_RANGE) { b >= rd8(prog, at +% 1u64) && b <= rd8(prog, at +% 2u64) }
+  else if (k == K_CLASS) { bmHas(prog, boff +% rd32(prog, at +% 8u64) *% BMP_SIZE, b) }
+  else { false }
+}
+
+// epsilon_closure: adds the closure of `sid` at position `at` to the set at d (its length
+// is returned), each non-epsilon state receiving a copy of the current slots (cur), which
+// captures update on the way and restore when the path is abandoned.
+fun pikeClosure(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, at: U64, sid0: U64, d: U64, len0: U64,
+    slots: U64, cur: U64, ns: U64, stk: U64, nf: U64, foff: U64): U64 {
+  var len = len0
+  var sp = 1u64
+  wr64(ws, stk, sid0)
+  wr64(ws, stk +% 8u64, NONE64)
+  var fuel = nf *% 4u64 +% 16u64
+  while (sp > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    sp = sp - 1u64
+    val fa = stk +% sp *% 16u64
+    val w0 = rd64(ws, fa)
+    val w1 = rd64(ws, fa +% 8u64)
+    if (w1 != NONE64) {
+      // RestoreCapture: slot w0 back to w1 (NONE64 - 1 stands for an unset slot)
+      wr64(ws, cur +% (w0 & 0xFFFFFFFFu64) *% 8u64, if (w1 == NONE64 - 1u64) { NONE64 } else { w1 })
+    } else {
+      var sid = w0
+      var inner = nf +% 1u64
+      while (inner > 0u64) decreases (inner) {
+        inner = inner - 1u64
+        if (sid >= nf || ssHas(ws, d, nf, len, sid)) { break }
+        wr32(ws, d +% len *% 4u64, sid)
+        wr32(ws, d +% nf *% 4u64 +% sid *% 4u64, len)
+        len = len +% 1u64
+        val sa = foff +% sid *% NFA_STATE
+        val k = rd8(prog, sa)
+        val next = rd32(prog, sa +% 4u64)
+        if (k == K_RANGE || k == K_CLASS || k == K_MATCH || k == K_FAIL) {
+          val row = slots +% sid *% ns *% 8u64
+          for (i in 0u64 until ns) { wr64(ws, row +% i *% 8u64, rd64(ws, cur +% i *% 8u64)) }
+          break
+        }
+        if (k == K_LOOK) {
+          if (!lookHolds(hay, at, rd8(prog, sa +% 1u64))) { break }
+          sid = next
+        } else if (k == K_UNION) {
+          if (sp < nf *% 2u64 +% 6u64) {
+            wr64(ws, stk +% sp *% 16u64, rd32(prog, sa +% 8u64))
+            wr64(ws, stk +% sp *% 16u64 +% 8u64, NONE64)
+            sp = sp + 1u64
+          }
+          sid = next
+        } else if (k == K_CAP) {
+          val s = rd32(prog, sa +% 8u64)
+          if (s < ns) {
+            if (sp < nf *% 2u64 +% 6u64) {
+              val old = rd64(ws, cur +% s *% 8u64)
+              wr64(ws, stk +% sp *% 16u64, s)
+              wr64(ws, stk +% sp *% 16u64 +% 8u64, if (old == NONE64) { NONE64 - 1u64 } else { old })
+              sp = sp + 1u64
+            }
+            wr64(ws, cur +% s *% 8u64, at)
+          }
+          sid = next
+        } else if (k == K_EMPTY) { sid = next }
+        else { break }
+      }
+    }
+  }
+  len
+}
+
+// Leftmost-first search of hay[start, end) (look-arounds see all of hay) with ns slots;
+// anchored: only matches starting at `start`; earliest: stop at the first match found.
+// true when a match was found: its slots are at pkResult(nf, ns).
+fun pikeSearch(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64, anchored0: Bool,
+    ns: U64, earliest: Bool): Bool {
+  val nf = ph(prog, H_NF)
+  val foff = ph(prog, H_FOFF)
+  val boff = ph(prog, H_BOFF)
+  if (end > hay.len || start > end || ns == 0u64 || ns > 2u64 * MAX_GROUPS || nf > MAX_NFA) { return false }
+  if (ws.len < W_PIKE || ws.len - W_PIKE < pikeSize(nf, ns)) { return false }
+  val anchored = anchored0 || (ph(prog, H_PROPS) & PR_ANCHOR_START) != 0u64
+  val startId = ph(prog, H_FSTART_A)
+  val cur = pkCurr(nf, ns)
+  val res = pkResult(nf, ns)
+  val stk = pkStack(nf, ns)
+  var setC = pkSetA(nf)
+  var setN = pkSetB(nf)
+  var slC = pkSlotsA(nf)
+  var slN = pkSlotsB(nf, ns)
+  var lenC = 0u64
+  var lenN = 0u64
+  var found = false
+  var at = start
+  var steps = (end - start) +% 1u64
+  while (steps > 0u64) decreases (steps) {
+    steps = steps - 1u64
+    if (lenC == 0u64) {
+      if (found) { break }
+      if (anchored && at > start) { break }
+    }
+    if (!found && (!anchored || at == start)) {
+      for (i in 0u64 until ns) { wr64(ws, cur +% i *% 8u64, NONE64) }
+      lenC = pikeClosure(ws, prog, hay, at, startId, setC, lenC, slC, cur, ns, stk, nf, foff)
+    }
+    // nexts: step every thread over hay[at], in priority order, until a match
+    var i = 0u64
+    while (i < lenC) decreases (lenC - i) {
+      val sid = rd32(ws, setC +% i *% 4u64)
+      i = i + 1u64
+      val sa = foff +% sid *% NFA_STATE
+      val k = rd8(prog, sa)
+      if (k == K_MATCH) {
+        val row = slC +% sid *% ns *% 8u64
+        for (j in 0u64 until ns) { wr64(ws, res +% j *% 8u64, rd64(ws, row +% j *% 8u64)) }
+        found = true
+        i = lenC
+      } else if ((k == K_RANGE || k == K_CLASS) && at < hay.len && nfaAccepts(prog, sa, boff, hay[at].toU64())) {
+        // the thread's own slots become the current slots of its successor's closure
+        val row = slC +% sid *% ns *% 8u64
+        for (j in 0u64 until ns) { wr64(ws, cur +% j *% 8u64, rd64(ws, row +% j *% 8u64)) }
+        lenN = pikeClosure(ws, prog, hay, at +% 1u64, rd32(prog, sa +% 4u64), setN, lenN, slN, cur, ns, stk, nf, foff)
+      }
+    }
+    if (earliest && found) { break }
+    val ts = setC
+    setC = setN
+    setN = ts
+    val tl = slC
+    slC = slN
+    slN = tl
+    lenC = lenN
+    lenN = 0u64
+    if (at >= end) { break }
+    at = at + 1u64
+  }
+  found
+}

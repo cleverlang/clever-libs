@@ -1,0 +1,5 @@
+package regex
+
+// Prefilters (stub): no prefilter section yet.
+fun buildPrefilter(p: &mut Bytes, root: U64, off: U64): U64 = 0u64
+fun prefilterProps(p: &Bytes, root: U64, off: U64, len: U64): U64 = 0u64

@@ -1,0 +1,73 @@
+package regex
+
+// Guarded reads and writes of a byte buffer. Every access outside the buffer reads 0 and
+// writes nothing, so code built on these never traps, whatever the offsets (a corrupted
+// program or workspace gives wrong answers, never a crash). The hot loops of dfa.clv do
+// not use them: they mask their indices into regions the entry checks prove present.
+
+inline fun rd8(b: &Bytes, at: U64): U64 = if (at < b.len) { b[at].toU64() } else { 0u64 }
+
+inline fun wr8(b: &mut Bytes, at: U64, v: U64) {
+  if (at < b.len) { b[at] = v.truncU8() }
+}
+
+inline fun rd16(b: &Bytes, at: U64): U64 =
+  if (at <= b.len && b.len - at >= 2u64) { b.loadLe16(at).toU64() } else { 0u64 }
+
+inline fun wr16(b: &mut Bytes, at: U64, v: U64) {
+  if (at <= b.len && b.len - at >= 2u64) { b.storeLe16(at, v.truncU16()) }
+}
+
+inline fun rd32(b: &Bytes, at: U64): U64 =
+  if (at <= b.len && b.len - at >= 4u64) { b.loadLe32(at).toU64() } else { 0u64 }
+
+inline fun wr32(b: &mut Bytes, at: U64, v: U64) {
+  if (at <= b.len && b.len - at >= 4u64) { b.storeLe32(at, v.truncU32()) }
+}
+
+inline fun rd64(b: &Bytes, at: U64): U64 =
+  if (at <= b.len && b.len - at >= 8u64) { b.loadLe64(at) } else { 0u64 }
+
+inline fun wr64(b: &mut Bytes, at: U64, v: U64) {
+  if (at <= b.len && b.len - at >= 8u64) { b.storeLe64(at, v) }
+}
+
+// Compiler state slots (layout.clv, SL_*)
+inline fun slot(p: &Bytes, k: U64): U64 = rd64(p, S_SLOTS +% (k & 63u64) *% 8u64)
+inline fun setSlot(p: &mut Bytes, k: U64, v: U64) { wr64(p, S_SLOTS +% (k & 63u64) *% 8u64, v) }
+
+// Copies n bytes from src[from..] to dst[to..], as far as both buffers reach.
+fun copyBytes(dst: &mut Bytes, to: U64, src: &Bytes, from: U64, n: U64) {
+  if (to > dst.len || from > src.len) { return }
+  var k = n
+  if (k > dst.len - to) { k = dst.len - to }
+  if (k > src.len - from) { k = src.len - from }
+  var i = 0u64
+  while (i < k) decreases (k - i) {
+    dst[to + i] = src[from + i]
+    i = i + 1u64
+  }
+}
+
+// Copies n bytes within one buffer, from `from` to `to` (to <= from: forward order).
+fun moveDown(b: &mut Bytes, to: U64, from: U64, n: U64) {
+  if (to > from || from > b.len || n > b.len - from) { return }
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    b[to + i] = b[from + i]
+    i = i + 1u64
+  }
+}
+
+fun fillBytes(b: &mut Bytes, at: U64, n: U64, v: U8) {
+  if (at > b.len || n > b.len - at) { return }
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    b[at + i] = v
+    i = i + 1u64
+  }
+}
+
+// ASCII word bytes: [0-9A-Za-z_] (regex-syntax's is_word_byte)
+inline fun isWordByte(c: U64): Bool =
+  (c >= 48u64 && c <= 57u64) || (c >= 65u64 && c <= 90u64) || (c >= 97u64 && c <= 122u64) || c == 95u64

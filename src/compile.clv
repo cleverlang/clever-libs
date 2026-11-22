@@ -1,0 +1,106 @@
+package regex
+
+// Compilation: pattern -> program (layout.clv). Parse, NFAs in both directions, byte
+// classes, prefilter, header, fingerprint.
+
+// FNV-1a over the program, the id field read as zero: the workspace remembers the id of
+// the program its caches were built for.
+fun progHash(p: &Bytes, used: U64): U64 {
+  var h = 0xcbf29ce484222325u64
+  val n = if (used > p.len) { p.len } else { used }
+  for (i in 0u64 until n) {
+    val b = if (i >= H_ID && i < H_ID + 8u64) { 0u64 } else { p[i].toU64() }
+    h = (h ^ b) *% 0x100000001b3u64
+  }
+  if (h == 0u64) { 1u64 } else { h }
+}
+
+// Compiles `pat` with the initial flags into p (at least COMPILE_SIZE bytes): the bytes of
+// the program (its prefix of p), or an error.
+fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
+  if (p.len < COMPILE_SIZE) { return rxErr(E_BUFFER) }
+  val root = parse(p, pat, flags0)
+  if (isErr(root)) { return root }
+  val nbmp = slot(p, SL_NBMP)
+  if (nbmp > MAX_BMP) { return rxErr(E_TOO_BIG) }
+  val boff = P_DYN
+  moveDown(p, boff, S_BMP, nbmp * BMP_SIZE)
+  val foff = boff + nbmp * BMP_SIZE
+  val (nf, fa, fu, flooks) = buildNfa(p, root, foff, false)
+  if (isErr(nf)) { return nf }
+  if (nf > MAX_NFA) { return rxErr(E_TOO_BIG) }
+  // regex-automata's GroupInfo: groups up to the highest index the NFA has (a group under
+  // {0} is gone from the tree; a gap before a later group is still counted)
+  val ngroups = slot(p, SL_MAXCAP) +% 1u64
+  if (ngroups > MAX_GROUPS) { return rxErr(E_TOO_BIG) }
+  val roff = foff + nf * NFA_STATE
+  val (nr, rs, ru, rlooks) = buildNfa(p, root, roff, true)
+  if (isErr(nr)) { return nr }
+  if (nr > MAX_NFA || ru != rs) { return rxErr(E_TOO_BIG) }
+  val ncls = byteClasses(p, foff, nf, boff, flooks)
+  var stride2 = 0u64
+  while (stride2 < 9u64 && (1u64 << stride2) < ncls +% 1u64) decreases (9u64 - stride2) { stride2 = stride2 + 1u64 }
+  val pfoff = roff + nr * NFA_STATE
+  val pflen = buildPrefilter(p, root, pfoff)
+  if (isErr(pflen)) { return pflen }
+  if (pflen > PF_MAX) { return rxErr(E_TOO_BIG) }
+  val used = pfoff + pflen
+  var props = 0u64
+  if ((hAnch(p, root) & 1u64) != 0u64) { props = props | PR_ANCHOR_START }
+  if ((hAnch(p, root) & 2u64) != 0u64) { props = props | PR_ANCHOR_END }
+  if (ngroups > 1u64) { props = props | PR_HAS_CAPS }
+  props = props | prefilterProps(p, root, pfoff, pflen)
+  wr64(p, H_MAGIC, PROG_MAGIC)
+  wr64(p, H_USED, used)
+  wr64(p, H_ID, 0u64)
+  wr32(p, H_NGROUPS, ngroups)
+  wr32(p, H_NCLS, ncls)
+  wr32(p, H_STRIDE2, stride2)
+  wr32(p, H_NBMP, nbmp)
+  wr32(p, H_NF, nf)
+  wr32(p, H_NR, nr)
+  wr32(p, H_BOFF, boff)
+  wr32(p, H_FOFF, foff)
+  wr32(p, H_ROFF, roff)
+  wr32(p, H_PFOFF, pfoff)
+  wr32(p, H_FSTART_A, fa)
+  wr32(p, H_FSTART_U, fu)
+  wr32(p, H_RSTART, rs)
+  wr32(p, H_FLOOKS, flooks)
+  wr32(p, H_RLOOKS, rlooks)
+  wr32(p, H_PROPS, props)
+  wr32(p, H_MINLEN, hMin(p, root))
+  wr32(p, H_MAXLEN, hMax(p, root))
+  wr32(p, H_PFLEN, pflen)
+  wr32(p, H_SLOTS, ngroups * 2u64)
+  for (k in 104u64 until HDR_SIZE) { wr8(p, k, 0u64) }
+  wr64(p, H_ID, progHash(p, used))
+  used
+}
+
+// Header fields of a program, 0 when it is not one (callers check progOk first).
+inline fun ph(prog: &Bytes, f: U64): U64 = rd32(prog, f) & 0xFFFFFFFFu64
+
+// Is `prog` a program this code can run: magic, sizes and sections inside its bytes?
+fun progOk(prog: &Bytes): Bool {
+  if (prog.len < P_DYN || rd64(prog, H_MAGIC) != PROG_MAGIC) { return false }
+  val used = rd64(prog, H_USED)
+  if (used > prog.len || used < P_DYN) { return false }
+  val nf = ph(prog, H_NF)
+  val nr = ph(prog, H_NR)
+  val ncls = ph(prog, H_NCLS)
+  if (nf == 0u64 || nf > MAX_NFA || nr == 0u64 || nr > MAX_NFA || ncls == 0u64 || ncls > 256u64) { return false }
+  val s2 = ph(prog, H_STRIDE2)
+  if (s2 > 9u64 || (1u64 << s2) < ncls + 1u64) { return false }
+  val foff = ph(prog, H_FOFF)
+  val roff = ph(prog, H_ROFF)
+  val boff = ph(prog, H_BOFF)
+  val nbmp = ph(prog, H_NBMP)
+  val pfoff = ph(prog, H_PFOFF)
+  val pflen = ph(prog, H_PFLEN)
+  if (foff > used || roff > used || boff > used || pfoff > used || nbmp > MAX_BMP || pflen > PF_MAX) { return false }
+  if (nf * NFA_STATE > used - foff || nr * NFA_STATE > used - roff) { return false }
+  if (nbmp * BMP_SIZE > used - boff || pflen > used - pfoff) { return false }
+  if (ph(prog, H_NGROUPS) == 0u64 || ph(prog, H_NGROUPS) > MAX_GROUPS) { return false }
+  ph(prog, H_FSTART_A) < nf && ph(prog, H_FSTART_U) < nf && ph(prog, H_RSTART) < nr
+}

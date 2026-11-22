@@ -1,0 +1,223 @@
+# Hand-written cases: pattern \t haystack [\t flags] (tests/oracle `expect`).
+# Haystack escapes: \n \t \r \\ \xHH. Patterns are verbatim.
+# literals and escapes
+abc	xxabcxxabc
+a\.b	a.b axb
+\x41\x{42}C	ABC
+\xff	\xff\xfe
+\x{e9}	\xc3\xa9 \xe9
+é+	\xc3\xa9\xc3\xa9\xa9
+\n\t\r\f\v\a	\n\t\r\x0c\x0b\x07
+\%\ \#\!	% #!
+\e	x
+\0	x
+\8	x
+\Z	x
+\x	x
+\x{}	x
+\x{110000}	x
+\x{D800}	x
+\u{41}	A
+\U00000041	A
+\xZZ	x
+# anchors and boundaries
+^	abc
+$	abc
+^$	
+^abc$	abc
+^abc$	abc\n
+(?m)^abc$	x\nabc\ny
+(?m)^	a\nb\n
+(?m)$	a\nb\n
+(?m)^$	\n\n
+\Aa	aa
+a\z	aa
+\bfoo\b	foo foobar barfoo foo
+\Bo\B	foo boo o
+\<foo\>	foo foox xfoo
+\b{start}\w+\b{end}	ab cd_e
+\b{start-half}a	a ba _a
+a\b{end-half}	ab a a_
+\b	
+\B	
+\b	ab cd
+\B	ab cd
+^*	aa
+$*a	a
+(?:^)*	aa
+(^)*	aa
+\b{5}	ab
+\b{start	x
+\b{foo}	x
+# empty matches and iteration
+x*	axxb
+a*?	aa
+a??	aa
+(|a)	aa
+(a|)	aa
+()	ab
+(?:)	ab
+|	ab
+a|	ab
+|a	ab
+(a*)*	b
+(a*)+	b
+(a*|b)*	ab
+(a|b)*?c	abc
+(?:a*)*b	aab
+(a?)*	aa
+(a?){2,3}	a
+(a*?)*	aa
+((a)|b)+	ab
+(a)|b	b
+(?:(a)|(b))+	ab
+# greedy, lazy, swap greed
+a+	aaa
+a+?	aaa
+a{2,3}	aaaaaaa
+a{2,3}?	aaaaaaa
+a{2}	aaaaa
+a{2,}	aaaaa
+a{2,}?	aaaaa
+a{0}	aaa
+(a){0}	aaa
+(a){0}(b)	ab
+a{,3}	aaa
+a{1,0}	a
+a{ 1 , 2 }	aaa
+a{1, }	a
+a{1	a
+a{x}	a
+a{	a
+{1}	a
+a**	aa
+a*+	aa
+a*??	aa
+(?U)a+	aaa
+(?U)a+?	aaa
+a+	aaa	8
+# leftmost-first
+(a|ab)(c|bcd)(d*)	abcd
+foo|foobar	foobar
+foobar|foo	foobar
+a|ab|abc	abc
+(?:ab|a)(?:bc|c)	abc
+samwise|sam	samwise
+(a+)(b+)?	aaab
+(a+?)(a*)	aaa
+# classes
+[abc]+	xabcx
+[^abc]+	abcxyzabc
+[a-c]	b
+[c-a]	b
+[]]	]
+[]a]	a]
+[^]]	a]
+[-a]	-a
+[a-]	-a
+[a-\d]	1
+[\d-z]	1
+[a-z--b]+	abc
+[a-z&&b-y]+	abcz
+[a-z~~b-y]+	abcz
+[[a-c]&&[b-d]]+	abcd
+[[:alpha:]]+	ab12
+[[:^alpha:]]+	ab12
+[:alpha:]+	alpha:
+[[:foo:]]	f
+[[:alpha:]-z]	-
+[\w&&\D]+	a1_b
+[\x00-\x7f]+	ab\xff
+[\xff]	\xff
+[é]	\xc3\xa9
+[\x{e9}]	\xc3\xa9
+[\b]	x
+[\A]	x
+[a	a
+[	x
+[]	x
+[^]	x
+[[]	x
+[[]]	[]
+[a[bc]]+	abc
+[a&&]	a
+[&&a]	a
+[a-z&&]	a
+[--a]	-a
+[a--]	-a
+[~]	~
+[~~]	~
+[&]	&
+\d+	ab123cd
+\D+	ab123cd
+\w+	a_1-b
+\W+	a_1-b
+\s+	a \t\nb
+\S+	a \t\nb
+\pL	x
+\p{L}	x
+\PL	x
+# case insensitive
+(?i)abc	xABCx
+(?i)[a-c]+	xABCx
+(?i)[^a]	A
+(?i)[[:lower:]]+	ABC
+(?i)[[:^lower:]]+	ABC12
+(?i)\x61	A
+(?i)é	\xc3\x89
+(?i:a)b	AB Ab
+a(?i)b|c	aB C
+(?i)a(?-i)b	AB Ab
+(?i)[a-z&&[^b]]	B
+# dot and flags
+.	\n
+(?s).	\n
+.+	ab\ncd
+(?s:.+)	ab\ncd
+(?x) a b c	abc
+(?x) a\ b	a b
+(?x) a # comment\n b	ab
+(?x)[a b]	 
+(?x)a{ 2 }	aa
+(?i)(?i)a	a
+(?ii)a	a
+(?i-i)a	a
+(?-)a	a
+(?i-)a	a
+(?)a	a
+(?u)a	a
+(?-u)a	a
+(?R)a	a
+(?-R)a	a
+(?z)a	a
+(?	a
+(?i	a
+# groups
+(a)(b)(c)	abc
+(?P<x>a)(?P<y>b)	ab
+(?<x>a)	a
+(?P<x>a)(?P<x>b)	ab
+(?P<>a)	a
+(?P<1a>a)	a
+(?P<a1_.[]>a)	a
+(?P<a	a
+(?=a)	a
+(?!a)	a
+(?<=a)	a
+(?<!a)	a
+(a	a
+a)	a
+((a)	a
+(a))	a
+# ReDoS torture: linear time
+(a+)+b	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+(a|aa)+b	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+(a|a)+b	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+(.*)*b	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+(x+x+)+y	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+(\w+\s?)*$	an apparently harmless sentence that ends badly!
+^(([a-z])+.)+[A-Z]([a-z])+$	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!
+# nesting
+((((((((((a))))))))))	a
+(?:(?:(?:(?:(?:a)))))+	aa

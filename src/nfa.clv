@@ -1,0 +1,414 @@
+package regex
+
+// Thompson NFA compiler: the syntax tree to the NFA states of a program, with the shapes
+// of regex-automata's thompson::Compiler (they fix the priorities of leftmost-first
+// matching, so captures agree with Rust's), and the byte classes of the program.
+//
+// A state is 16 bytes:
+//   +0 kind (K_*)  +1 K_RANGE: lo; K_LOOK: kind; K_UNION: bit 0 lazy, bits 1..2 patches
+//   +2 K_RANGE: hi
+//   +4 next (K_UNION: the first alternative)
+//   +8 K_CLASS: bitmap index; K_UNION: the second alternative; K_CAP: slot
+// A target never patched is NONE32 (the searches treat it as failing).
+//
+// The compiler is a loop over an explicit stack of frames (S_CFRM) and of compiled
+// pieces (S_CRES: start and end state of each), so pattern nesting never grows the call
+// stack. Each state costs one check of MAX_NFA.
+
+const K_RANGE: U64 = 1u64
+const K_CLASS: U64 = 2u64
+const K_UNION: U64 = 3u64
+const K_EMPTY: U64 = 4u64
+const K_CAP: U64 = 5u64
+const K_LOOK: U64 = 6u64
+const K_MATCH: U64 = 7u64
+const K_FAIL: U64 = 8u64
+
+const FR_NODE: U64 = 1u64
+const FR_CAP_END: U64 = 2u64
+const FR_CAT: U64 = 3u64
+const FR_ALT: U64 = 4u64
+const FR_REP: U64 = 5u64
+
+// ---------------------------------------------------------------- states
+
+inline fun nAt(p: &Bytes, id: U64): U64 = slot(p, SL_NBASE) +% (id & 0xFFFFFFFFu64) *% NFA_STATE
+
+fun failCompile(p: &mut Bytes, code: U64) {
+  if (slot(p, SL_ERR) == 0u64) { setSlot(p, SL_ERR, code) }
+}
+
+fun emit(p: &mut Bytes, kind: U64, aux: U64, aux2: U64, next: U64, arg: U64): U64 {
+  val n = slot(p, SL_NSTATES)
+  if (n >= MAX_NFA) {
+    failCompile(p, E_TOO_BIG)
+    return 0u64
+  }
+  setSlot(p, SL_NSTATES, n +% 1u64)
+  val at = nAt(p, n)
+  wr8(p, at, kind)
+  wr8(p, at +% 1u64, aux)
+  wr8(p, at +% 2u64, aux2)
+  wr8(p, at +% 3u64, 0u64)
+  wr32(p, at +% 4u64, next)
+  wr32(p, at +% 8u64, arg)
+  wr32(p, at +% 12u64, 0u64)
+  n
+}
+
+fun emitEmpty(p: &mut Bytes): U64 = emit(p, K_EMPTY, 0u64, 0u64, NONE32, 0u64)
+// a union to be patched twice: greedy unions prefer the first target, lazy ones the second
+fun emitUnion(p: &mut Bytes, greedy: Bool): U64 =
+  emit(p, K_UNION, if (greedy) { 0u64 } else { 1u64 }, 0u64, NONE32, NONE32)
+fun emitUnion2(p: &mut Bytes, a1: U64, a2: U64): U64 = emit(p, K_UNION, 4u64, 0u64, a1, a2)
+
+// Points `from` at `to` (regex-automata's Builder::patch).
+fun patch(p: &mut Bytes, from: U64, to: U64) {
+  val at = nAt(p, from)
+  val k = rd8(p, at)
+  if (k == K_UNION) {
+    val aux = rd8(p, at +% 1u64)
+    val count = (aux >> 1) & 3u64
+    val lazy = (aux & 1u64) != 0u64
+    if (count >= 2u64) { return }
+    val first = (count == 0u64) != lazy
+    wr32(p, if (first) { at +% 4u64 } else { at +% 8u64 }, to)
+    wr8(p, at +% 1u64, (aux & 1u64) | ((count + 1u64) << 1))
+  } else if (k == K_RANGE || k == K_CLASS || k == K_EMPTY || k == K_CAP || k == K_LOOK) {
+    wr32(p, at +% 4u64, to)
+  }
+}
+
+// ---------------------------------------------------------------- work stacks
+
+fun pushFrame(p: &mut Bytes, sp: U64, kind: U64, node: U64, x: U64, y: U64): U64 {
+  if (sp >= MAX_FRAMES) {
+    failCompile(p, E_TOO_BIG)
+    return sp
+  }
+  val at = S_CFRM +% sp *% 16u64
+  wr32(p, at, kind)
+  wr32(p, at +% 4u64, node)
+  wr32(p, at +% 8u64, x)
+  wr32(p, at +% 12u64, y)
+  sp + 1u64
+}
+
+fun pushRes(p: &mut Bytes, rp: U64, start: U64, end: U64): U64 {
+  if (rp >= MAX_NFA) {
+    failCompile(p, E_TOO_BIG)
+    return rp
+  }
+  wr32(p, S_CRES +% rp *% 8u64, start)
+  wr32(p, S_CRES +% rp *% 8u64 +% 4u64, end)
+  rp + 1u64
+}
+
+inline fun resStart(p: &Bytes, i: U64): U64 = rd32(p, S_CRES +% i *% 8u64)
+inline fun resEnd(p: &Bytes, i: U64): U64 = rd32(p, S_CRES +% i *% 8u64 +% 4u64)
+
+// Chains pieces [from, to) of the result stack: (start of the first, end of the last).
+fun chain(p: &mut Bytes, from: U64, to: U64): (U64, U64) {
+  if (from >= to) {
+    val e = emitEmpty(p)
+    return (e, e)
+  }
+  var i = from + 1u64
+  while (i < to) decreases (to - i) {
+    patch(p, resEnd(p, i - 1u64), resStart(p, i))
+    i = i + 1u64
+  }
+  (resStart(p, from), resEnd(p, to - 1u64))
+}
+
+// How many copies of its child a repetition compiles (c_repetition's cases).
+fun repCopies(mn: U64, mx: U64): U64 =
+  if (mx == NONE32) { if (mn <= 1u64) { 1u64 } else { mn } } else { mx }
+
+// Wires the k compiled copies of a repetition's child at [base, base + k): its piece.
+fun finishRep(p: &mut Bytes, node: U64, base: U64, k: U64): (U64, U64) {
+  val greedy = hGreedy(p, node)
+  val mn = hA(p, node)
+  val mx = hB(p, node)
+  if (k == 0u64) {
+    val e = emitEmpty(p)
+    return (e, e)
+  }
+  val s0 = resStart(p, base)
+  val e0 = resEnd(p, base)
+  if (mn == 0u64 && mx == 1u64) {
+    // c_zero_or_one
+    val u = emitUnion(p, greedy)
+    val e = emitEmpty(p)
+    patch(p, u, s0)
+    patch(p, u, e)
+    patch(p, e0, e)
+    return (u, e)
+  }
+  if (mx == NONE32) {
+    if (mn == 0u64) {
+      val cmin = hMin(p, hC(p, node))
+      if (cmin != NONE32 && cmin > 0u64) {
+        val u = emitUnion(p, greedy)
+        patch(p, u, s0)
+        patch(p, e0, u)
+        return (u, u)
+      }
+      // x* as (x+)? when x can match the empty string (rust-lang/regex#779)
+      val plus = emitUnion(p, greedy)
+      patch(p, e0, plus)
+      patch(p, plus, s0)
+      val q = emitUnion(p, greedy)
+      val e = emitEmpty(p)
+      patch(p, q, s0)
+      patch(p, q, e)
+      patch(p, plus, e)
+      return (q, e)
+    }
+    if (mn == 1u64) {
+      val u = emitUnion(p, greedy)
+      patch(p, e0, u)
+      patch(p, u, s0)
+      return (s0, u)
+    }
+    val (ps, pe) = chain(p, base, base +% k -% 1u64)
+    val ls = resStart(p, base +% k -% 1u64)
+    val le = resEnd(p, base +% k -% 1u64)
+    val u = emitUnion(p, greedy)
+    patch(p, pe, ls)
+    patch(p, le, u)
+    patch(p, u, ls)
+    return (ps, u)
+  }
+  if (mn == mx) { return chain(p, base, base +% k) }
+  // c_bounded: the prefix of mn copies, then mx - mn optional ones, all exits at one empty
+  val (ps, pe) = chain(p, base, base +% mn)
+  val e = emitEmpty(p)
+  var prev = pe
+  var j = mn
+  while (j < mx && j < k) decreases (k - j) {
+    val u = emitUnion(p, greedy)
+    patch(p, prev, u)
+    patch(p, u, resStart(p, base +% j))
+    patch(p, u, e)
+    prev = resEnd(p, base +% j)
+    j = j + 1u64
+  }
+  patch(p, prev, e)
+  (ps, e)
+}
+
+// ---------------------------------------------------------------- the compiler
+
+// Compiles the tree at `root` into the NFA being built (SL_NBASE, SL_NSTATES): the piece
+// as start << 32 | end. Reverse: children of concatenations in reverse order, look-arounds
+// reversed, no capture states.
+fun compileTree(p: &mut Bytes, root: U64, reverse: Bool): U64 {
+  var sp = pushFrame(p, 0u64, FR_NODE, root, 0u64, 0u64)
+  var rp = 0u64
+  var fuel = MAX_FRAMES * 64u64 + MAX_NFA * 8u64
+  while (sp > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (slot(p, SL_ERR) != 0u64) { return rxErr(slot(p, SL_ERR)) }
+    sp = sp - 1u64
+    val fa = S_CFRM +% sp *% 16u64
+    val fk = rd32(p, fa)
+    val node = rd32(p, fa +% 4u64)
+    val x = rd32(p, fa +% 8u64)
+    val y = rd32(p, fa +% 12u64)
+    if (fk == FR_NODE) {
+      val kind = hKind(p, node)
+      if (kind == H_EMPTY) {
+        val e = emitEmpty(p)
+        rp = pushRes(p, rp, e, e)
+      } else if (kind == H_LIT) {
+        val b = hA(p, node)
+        val s = emit(p, K_RANGE, b, b, NONE32, 0u64)
+        rp = pushRes(p, rp, s, s)
+      } else if (kind == H_CLASS) {
+        val s = emit(p, K_CLASS, 0u64, 0u64, NONE32, hA(p, node))
+        rp = pushRes(p, rp, s, s)
+      } else if (kind == H_LOOK) {
+        val k = if (reverse) { lookReversed(hA(p, node)) } else { hA(p, node) }
+        setSlot(p, SL_LOOKS, slot(p, SL_LOOKS) | (1u64 << (k & 15u64)))
+        val s = emit(p, K_LOOK, k, 0u64, NONE32, 0u64)
+        rp = pushRes(p, rp, s, s)
+      } else if (kind == H_CAP) {
+        if (reverse) { sp = pushFrame(p, sp, FR_NODE, hC(p, node), 0u64, 0u64) }
+        else {
+          val s = emit(p, K_CAP, 0u64, 0u64, NONE32, hA(p, node) *% 2u64)
+          if (hA(p, node) > slot(p, SL_MAXCAP)) { setSlot(p, SL_MAXCAP, hA(p, node)) }
+          sp = pushFrame(p, sp, FR_CAP_END, node, s, 0u64)
+          sp = pushFrame(p, sp, FR_NODE, hC(p, node), 0u64, 0u64)
+        }
+      } else if (kind == H_CAT) {
+        sp = pushFrame(p, sp, FR_CAT, node, 0u64, rp)
+      } else if (kind == H_ALT) {
+        sp = pushFrame(p, sp, FR_ALT, node, 0u64, rp)
+      } else if (kind == H_REP) {
+        val k = repCopies(hA(p, node), hB(p, node))
+        if (k > MAX_NFA) { return rxErr(E_TOO_BIG) }
+        sp = pushFrame(p, sp, FR_REP, node, 0u64, rp)
+      } else {
+        // H_FAIL (and anything else): never matches
+        val f = emit(p, K_FAIL, 0u64, 0u64, NONE32, 0u64)
+        rp = pushRes(p, rp, f, f)
+      }
+    } else if (fk == FR_CAP_END) {
+      if (rp == 0u64) { return rxErr(E_PROGRAM) }
+      val cs = resStart(p, rp - 1u64)
+      val ce = resEnd(p, rp - 1u64)
+      rp = rp - 1u64
+      val e = emit(p, K_CAP, 0u64, 0u64, NONE32, hA(p, node) *% 2u64 +% 1u64)
+      patch(p, x, cs)
+      patch(p, ce, e)
+      rp = pushRes(p, rp, x, e)
+    } else if (fk == FR_CAT || fk == FR_ALT) {
+      // x: children compiled so far; y: the result stack height before the first
+      val n = hB(p, node)
+      if (x < n) {
+        val i = if (reverse && fk == FR_CAT) { n - 1u64 - x } else { x }
+        sp = pushFrame(p, sp, fk, node, x + 1u64, y)
+        sp = pushFrame(p, sp, FR_NODE, hChild(p, node, i), 0u64, 0u64)
+      } else {
+        if (y > rp || rp - y != n) { return rxErr(E_PROGRAM) }
+        if (fk == FR_CAT) {
+          val (s, e) = chain(p, y, rp)
+          rp = pushRes(p, y, s, e)
+        } else if (n == 0u64) {
+          val f = emit(p, K_FAIL, 0u64, 0u64, NONE32, 0u64)
+          rp = pushRes(p, y, f, f)
+        } else if (n == 1u64) {
+          rp = y + 1u64
+        } else {
+          val e = emitEmpty(p)
+          for (j in y until rp) { patch(p, resEnd(p, j), e) }
+          var tail = resStart(p, rp - 1u64)
+          var j = rp - 1u64
+          while (j > y) decreases (j) {
+            j = j - 1u64
+            tail = emitUnion2(p, resStart(p, j), tail)
+          }
+          rp = pushRes(p, y, tail, e)
+        }
+      }
+    } else if (fk == FR_REP) {
+      val k = repCopies(hA(p, node), hB(p, node))
+      if (x < k) {
+        sp = pushFrame(p, sp, FR_REP, node, x + 1u64, y)
+        sp = pushFrame(p, sp, FR_NODE, hC(p, node), 0u64, 0u64)
+      } else {
+        if (y > rp || rp - y != k) { return rxErr(E_PROGRAM) }
+        val (s, e) = finishRep(p, node, y, k)
+        rp = pushRes(p, y, s, e)
+      }
+    } else { return rxErr(E_PROGRAM) }
+  }
+  if (slot(p, SL_ERR) != 0u64) { return rxErr(slot(p, SL_ERR)) }
+  if (sp != 0u64 || rp != 1u64) { return rxErr(E_TOO_BIG) }
+  (resStart(p, 0u64) << 32) | resEnd(p, 0u64)
+}
+
+// Builds one NFA at offset `base`: forward (the pattern as capture group 0, then the
+// match state; the unanchored start is `(?s-u:.)*?` before it) or reverse (no captures).
+// Returns (states, anchored start, unanchored start, looks) or an error in the first.
+fun buildNfa(p: &mut Bytes, root: U64, base: U64, reverse: Bool): (U64, U64, U64, U64) {
+  setSlot(p, SL_NBASE, base)
+  setSlot(p, SL_NSTATES, 0u64)
+  setSlot(p, SL_LOOKS, 0u64)
+  setSlot(p, SL_ERR, 0u64)
+  setSlot(p, SL_MAXCAP, 0u64)
+  if (reverse) {
+    val r = compileTree(p, root, true)
+    if (isErr(r)) { return (r, 0u64, 0u64, 0u64) }
+    val m = emit(p, K_MATCH, 0u64, 0u64, NONE32, 0u64)
+    patch(p, r & 0xFFFFFFFFu64, m)
+    if (slot(p, SL_ERR) != 0u64) { return (rxErr(slot(p, SL_ERR)), 0u64, 0u64, 0u64) }
+    val s = r >> 32
+    return (slot(p, SL_NSTATES), s, s, slot(p, SL_LOOKS))
+  }
+  val c0 = emit(p, K_CAP, 0u64, 0u64, NONE32, 0u64)
+  val r = compileTree(p, root, false)
+  if (isErr(r)) { return (r, 0u64, 0u64, 0u64) }
+  val c1 = emit(p, K_CAP, 0u64, 0u64, NONE32, 1u64)
+  val m = emit(p, K_MATCH, 0u64, 0u64, NONE32, 0u64)
+  patch(p, c0, r >> 32)
+  patch(p, r & 0xFFFFFFFFu64, c1)
+  patch(p, c1, m)
+  val u = emitUnion(p, false)
+  val any = emit(p, K_RANGE, 0u64, 255u64, NONE32, 0u64)
+  patch(p, u, any)
+  patch(p, any, u)
+  patch(p, u, c0)
+  if (slot(p, SL_ERR) != 0u64) { return (rxErr(slot(p, SL_ERR)), 0u64, 0u64, 0u64) }
+  (slot(p, SL_NSTATES), c0, u, slot(p, SL_LOOKS))
+}
+
+// ---------------------------------------------------------------- byte classes
+
+// Splits every class of cls by membership in a set, given as a bitmap at `bm` in p or as
+// the range [lo, hi] (bm == NONE32): classes are numbered by their first byte.
+fun refine(p: &Bytes, cls: &mut Array<U64, 256>, bm: U64, lo: U64, hi: U64): U64 {
+  var map = [NONE32; 512]
+  var next = 0u64
+  for (b in 0u64 until 256u64) {
+    val inSet = if (bm == NONE32) { b >= lo && b <= hi } else { bmHas(p, bm, b) }
+    val key = (cls[b] & 255u64) *% 2u64 +% (if (inSet) { 1u64 } else { 0u64 })
+    val k = key & 511u64
+    if (map[k] == NONE32) {
+      map[k] = next
+      next = next + 1u64
+    }
+    cls[b] = map[k] & 255u64
+  }
+  next
+}
+
+// The byte classes of the forward NFA at `base` (nf states; bitmaps at `boff`): bytes in
+// one class are interchangeable for every transition and look-around. Writes P_CLS and
+// P_REP; returns the number of classes.
+fun byteClasses(p: &mut Bytes, base: U64, nf: U64, boff: U64, looks: U64): U64 {
+  var cls = [0u64; 256]
+  var ncls = 1u64
+  var singles = [0u64, 0u64, 0u64, 0u64]
+  if ((looks & LOOK_WORD_BITS) != 0u64) {
+    // word bytes: [0-9A-Za-z_]
+    ncls = refine(p, cls, NONE32, 48u64, 57u64)
+    ncls = refine(p, cls, NONE32, 65u64, 90u64)
+    ncls = refine(p, cls, NONE32, 95u64, 95u64)
+    ncls = refine(p, cls, NONE32, 97u64, 122u64)
+  }
+  if ((looks & LOOK_LINE_BITS) != 0u64) { ncls = refine(p, cls, NONE32, 10u64, 10u64) }
+  for (id in 0u64 until nf) {
+    if (ncls < 256u64) {
+      val at = base +% id *% NFA_STATE
+      val k = rd8(p, at)
+      if (k == K_RANGE) {
+        val lo = rd8(p, at +% 1u64)
+        val hi = rd8(p, at +% 2u64)
+        if (lo == hi) {
+          val w = (lo >> 6) & 3u64
+          val bit = 1u64 << (lo & 63u64)
+          if ((singles[w] & bit) == 0u64) {
+            singles[w] = singles[w] | bit
+            ncls = refine(p, cls, NONE32, lo, hi)
+          }
+        } else if (!(lo == 0u64 && hi == 255u64)) { ncls = refine(p, cls, NONE32, lo, hi) }
+      } else if (k == K_CLASS) {
+        ncls = refine(p, cls, boff +% rd32(p, at +% 8u64) *% BMP_SIZE, 0u64, 0u64)
+      }
+    }
+  }
+  var seen = [0u64, 0u64, 0u64, 0u64]
+  for (b in 0u64 until 256u64) {
+    val c = cls[b] & 255u64
+    wr8(p, P_CLS + b, c)
+    val w = (c >> 6) & 3u64
+    val bit = 1u64 << (c & 63u64)
+    if ((seen[w] & bit) == 0u64) {
+      seen[w] = seen[w] | bit
+      wr8(p, P_REP + c, b)
+    }
+  }
+  ncls
+}

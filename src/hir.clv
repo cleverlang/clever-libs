@@ -1,0 +1,314 @@
+package regex
+
+// The syntax tree the parser builds (regex-syntax's HIR, byte-oriented: Unicode mode is
+// off, so every class is a set of bytes). Nodes live in the compile scratch (S_HIR), 32
+// bytes each:
+//
+//   +0  kind (H_*)      +1  bit 0: greedy (H_REP)
+//   +4  a               H_LIT: the byte; H_CLASS: bitmap; H_LOOK: LK_*; H_REP: min;
+//                       H_CAP: group index; H_CAT / H_ALT: first child in S_LIST
+//   +8  b               H_REP: max (NONE32: unbounded); H_CAT / H_ALT: child count
+//   +12 c               H_REP / H_CAP: the child
+//   +16 minimum length  (NONE32 when the node never matches), regex-syntax's rules
+//   +20 maximum length  (NONE32 when unbounded or never matching)
+//   +24 nesting depth   of the regex-syntax AST this node stands for (its nest limit)
+//   +28 anchoring       bit 0: `\A` in its look-around prefix (every match of it starts
+//                       where the haystack does), bit 1: `\z` in its suffix (regex-syntax's
+//                       look_set_prefix / look_set_suffix, for these two looks)
+//
+// Bitmaps (S_BMP while parsing, P_DYN once compiled) are 256 bits, 4 little-endian U64.
+
+const H_EMPTY: U64 = 1u64
+const H_LIT: U64 = 2u64
+const H_CLASS: U64 = 3u64
+const H_FAIL: U64 = 4u64
+const H_LOOK: U64 = 5u64
+const H_REP: U64 = 6u64
+const H_CAP: U64 = 7u64
+const H_CAT: U64 = 8u64
+const H_ALT: U64 = 9u64
+const H_FLAGS: U64 = 10u64      // a `(?flags)` item of a concatenation (not a node of the tree)
+
+// Look-around kinds (regex-automata's Look, ASCII word boundaries, no CRLF mode)
+const LK_START: U64 = 0u64           // \A, ^
+const LK_END: U64 = 1u64             // \z, $
+const LK_START_LF: U64 = 2u64        // (?m)^
+const LK_END_LF: U64 = 3u64          // (?m)$
+const LK_WORD: U64 = 4u64            // \b
+const LK_NWORD: U64 = 5u64           // \B
+const LK_WSTART: U64 = 6u64          // \b{start}, \<
+const LK_WEND: U64 = 7u64            // \b{end}, \>
+const LK_WSTART_HALF: U64 = 8u64     // \b{start-half}
+const LK_WEND_HALF: U64 = 9u64       // \b{end-half}
+const LOOK_WORD_BITS: U64 = 0x3F0u64 // the word-boundary kinds
+const LOOK_LINE_BITS: U64 = 0xCu64   // (?m)^ and (?m)$
+
+// The kind of a look-around seen from the other direction (the reverse NFA)
+fun lookReversed(k: U64): U64 =
+  if (k == LK_START) { LK_END } else if (k == LK_END) { LK_START }
+  else if (k == LK_START_LF) { LK_END_LF } else if (k == LK_END_LF) { LK_START_LF }
+  else if (k == LK_WSTART) { LK_WEND } else if (k == LK_WEND) { LK_WSTART }
+  else if (k == LK_WSTART_HALF) { LK_WEND_HALF } else if (k == LK_WEND_HALF) { LK_WSTART_HALF }
+  else { k }
+
+// ---------------------------------------------------------------- errors
+
+// A result is a value or an error `0 - code` (codes below 256), as in clever-zstd.
+const E_UNCLOSED_GROUP: U64 = 1u64
+const E_UNOPENED_GROUP: U64 = 2u64
+const E_UNCLOSED_CLASS: U64 = 3u64
+const E_BAD_ESCAPE: U64 = 4u64
+const E_REPEAT_MISSING: U64 = 5u64
+const E_REPEAT_UNCLOSED: U64 = 6u64
+const E_REPEAT_DECIMAL: U64 = 7u64
+const E_REPEAT_RANGE: U64 = 8u64
+const E_CLASS_RANGE: U64 = 9u64
+const E_CLASS_ESCAPE: U64 = 10u64
+const E_FLAG: U64 = 11u64
+const E_GROUP_NAME: U64 = 12u64
+const E_LOOKAROUND: U64 = 13u64
+const E_BACKREF: U64 = 14u64
+const E_HEX: U64 = 15u64
+const E_UNICODE: U64 = 16u64
+const E_UNSUPPORTED: U64 = 17u64
+const E_NEST: U64 = 18u64
+const E_TOO_BIG: U64 = 19u64
+const E_PATTERN_LONG: U64 = 20u64
+const E_UTF8: U64 = 21u64
+const E_BUFFER: U64 = 22u64
+const E_WORKSPACE: U64 = 23u64
+const E_PROGRAM: U64 = 24u64
+const E_GROUPS: U64 = 25u64
+const E_WORD_BOUNDARY: U64 = 26u64
+const E_MAX: U64 = 256u64
+
+inline fun rxErr(code: U64): U64 = 0u64 -% code
+inline fun isErr(r: U64): Bool = r > 0u64 -% E_MAX
+fun errCode(r: U64): U64 = if (isErr(r)) { 0u64 -% r } else { 0u64 }
+
+// ---------------------------------------------------------------- nodes
+
+inline fun hAt(n: U64): U64 = S_HIR +% (n & 0xFFFFFFFFu64) *% HIR_NODE
+fun hKind(p: &Bytes, n: U64): U64 = rd8(p, hAt(n))
+fun hGreedy(p: &Bytes, n: U64): Bool = (rd8(p, hAt(n) +% 1u64) & 1u64) != 0u64
+fun hA(p: &Bytes, n: U64): U64 = rd32(p, hAt(n) +% 4u64)
+fun hB(p: &Bytes, n: U64): U64 = rd32(p, hAt(n) +% 8u64)
+fun hC(p: &Bytes, n: U64): U64 = rd32(p, hAt(n) +% 12u64)
+fun hMin(p: &Bytes, n: U64): U64 = rd32(p, hAt(n) +% 16u64)
+fun hMax(p: &Bytes, n: U64): U64 = rd32(p, hAt(n) +% 20u64)
+fun hDepth(p: &Bytes, n: U64): U64 = rd32(p, hAt(n) +% 24u64)
+fun hAnch(p: &Bytes, n: U64): U64 = rd32(p, hAt(n) +% 28u64) & 3u64
+fun hSetAnch(p: &mut Bytes, n: U64, a: U64) { wr32(p, hAt(n) +% 28u64, a & 3u64) }
+fun hSetDepth(p: &mut Bytes, n: U64, d: U64) {
+  wr32(p, hAt(n) +% 24u64, d)
+  if (d > slot(p, SL_DEPTH)) { setSlot(p, SL_DEPTH, d) }
+}
+// the i-th child of a concatenation or alternation
+fun hChild(p: &Bytes, n: U64, i: U64): U64 = rd32(p, S_LIST +% ((hA(p, n) +% i) & 0xFFFFFFFFu64) *% 4u64)
+
+// A new node (an error when the tree is full).
+fun newNode(p: &mut Bytes, kind: U64, greedy: Bool, a: U64, b: U64, c: U64, mn: U64, mx: U64, depth: U64): U64 {
+  val n = slot(p, SL_NHIR)
+  if (n >= MAX_HIR) { return rxErr(E_TOO_BIG) }
+  setSlot(p, SL_NHIR, n + 1u64)
+  val at = hAt(n)
+  wr8(p, at, kind)
+  wr8(p, at +% 1u64, if (greedy) { 1u64 } else { 0u64 })
+  wr16(p, at +% 2u64, 0u64)
+  wr32(p, at +% 4u64, a)
+  wr32(p, at +% 8u64, b)
+  wr32(p, at +% 12u64, c)
+  wr32(p, at +% 16u64, mn)
+  wr32(p, at +% 20u64, mx)
+  wr32(p, at +% 24u64, 0u64)
+  wr32(p, at +% 28u64, 0u64)
+  hSetDepth(p, n, depth)
+  n
+}
+
+// Lengths: NONE32 is None. Sums and products saturate below NONE32 for minimums and give
+// None on overflow for maximums (regex-syntax: saturating_add / checked_add).
+fun lenAddMin(a: U64, b: U64): U64 {
+  if (a == NONE32 || b == NONE32) { return NONE32 }
+  val s = (a & NONE32) + (b & NONE32)
+  if (s >= NONE32) { NONE32 - 1u64 } else { s }
+}
+fun lenAddMax(a: U64, b: U64): U64 {
+  if (a == NONE32 || b == NONE32) { return NONE32 }
+  val s = (a & NONE32) + (b & NONE32)
+  if (s >= NONE32) { NONE32 } else { s }
+}
+fun lenMulMin(a: U64, k: U64): U64 =
+  if (a == NONE32) { NONE32 } else if (a == 0u64 || k == 0u64) { 0u64 }
+  else if (a >= NONE32 / k) { NONE32 - 1u64 } else { a *% k }
+fun lenMulMax(a: U64, k: U64): U64 =
+  if (a == NONE32 || k == NONE32) { NONE32 } else if (a == 0u64 || k == 0u64) { 0u64 }
+  else if (a >= NONE32 / k) { NONE32 } else { a *% k }
+
+fun newLit(p: &mut Bytes, b: U64): U64 = newNode(p, H_LIT, false, b & 255u64, 0u64, 0u64, 1u64, 1u64, 0u64)
+fun newEmpty(p: &mut Bytes, depth: U64): U64 = newNode(p, H_EMPTY, false, 0u64, 0u64, 0u64, 0u64, 0u64, depth)
+fun newLook(p: &mut Bytes, k: U64): U64 {
+  val n = newNode(p, H_LOOK, false, k, 0u64, 0u64, 0u64, 0u64, 0u64)
+  if (!isErr(n)) { hSetAnch(p, n, if (k == LK_START) { 1u64 } else if (k == LK_END) { 2u64 } else { 0u64 }) }
+  n
+}
+
+// A class node for bitmap `bm` (scratch index): an empty class never matches (Hir::fail).
+fun newClass(p: &mut Bytes, bm: U64, depth: U64): U64 =
+  if (bmIsEmpty(p, bmAt(bm))) { newNode(p, H_FAIL, false, 0u64, 0u64, 0u64, NONE32, NONE32, depth) }
+  else { newNode(p, H_CLASS, false, bm, 0u64, 0u64, 1u64, 1u64, depth) }
+
+fun newCap(p: &mut Bytes, index: U64, child: U64): U64 {
+  val n = newNode(p, H_CAP, false, index, 0u64, child, hMin(p, child), hMax(p, child), hDepth(p, child) +% 1u64)
+  if (!isErr(n)) { hSetAnch(p, n, hAnch(p, child)) }
+  n
+}
+
+// Hir::repetition: a child that only matches the empty string repeats at most once;
+// {0} is the empty regex and {1} the child itself. `depth` is the AST's.
+fun newRep(p: &mut Bytes, child: U64, min0: U64, max0: U64, greedy: Bool, depth: U64): U64 {
+  var mn = min0
+  var mx = max0
+  if (hMax(p, child) == 0u64) {
+    if (mn > 1u64) { mn = 1u64 }
+    if (mx == NONE32 || mx > 1u64) { mx = 1u64 }
+  }
+  if (mn == 0u64 && mx == 0u64) { return newEmpty(p, depth) }
+  if (mn == 1u64 && mx == 1u64) {
+    hSetDepth(p, child, depth)
+    return child
+  }
+  val cmin = hMin(p, child)
+  val cmax = hMax(p, child)
+  val lmin = lenMulMin(cmin, mn)
+  val lmax = if (mx == NONE32) { NONE32 } else { lenMulMax(cmax, mx) }
+  val n = newNode(p, H_REP, greedy, mn, mx, child, lmin, lmax, depth)
+  if (!isErr(n) && mn > 0u64) { hSetAnch(p, n, hAnch(p, child)) }
+  n
+}
+
+// Appends a child id to the list area; false when it is full.
+fun listPush(p: &mut Bytes, id: U64): Bool {
+  val k = slot(p, SL_NLIST)
+  if (k >= MAX_HIR) { return false }
+  wr32(p, S_LIST +% k *% 4u64, id)
+  setSlot(p, SL_NLIST, k + 1u64)
+  true
+}
+
+// ---------------------------------------------------------------- bitmaps
+
+inline fun bmAt(bm: U64): U64 = S_BMP +% (bm & 0xFFFFFFFFu64) *% BMP_SIZE
+
+// A new all-zero bitmap in the scratch table.
+fun newBitmap(p: &mut Bytes): U64 {
+  val k = slot(p, SL_NBMP)
+  if (k >= MAX_BMP) { return rxErr(E_TOO_BIG) }
+  setSlot(p, SL_NBMP, k + 1u64)
+  bmClear(p, bmAt(k))
+  k
+}
+
+fun bmClear(p: &mut Bytes, at: U64) {
+  wr64(p, at, 0u64); wr64(p, at +% 8u64, 0u64); wr64(p, at +% 16u64, 0u64); wr64(p, at +% 24u64, 0u64)
+}
+
+fun bmCopy(p: &mut Bytes, dst: U64, src: U64) {
+  for (w in 0u64 until 4u64) { wr64(p, dst +% w *% 8u64, rd64(p, src +% w *% 8u64)) }
+}
+
+fun bmHas(p: &Bytes, at: U64, b: U64): Bool =
+  ((rd64(p, at +% ((b >> 6) & 3u64) *% 8u64) >> (b & 63u64)) & 1u64) != 0u64
+
+fun bmAdd(p: &mut Bytes, at: U64, b: U64) {
+  val w = at +% ((b >> 6) & 3u64) *% 8u64
+  wr64(p, w, rd64(p, w) | (1u64 << (b & 63u64)))
+}
+
+fun bmAddRange(p: &mut Bytes, at: U64, lo: U64, hi: U64) {
+  if (lo > hi || hi > 255u64) { return }
+  var b = lo
+  while (b <= hi) decreases (256u64 - b) {
+    bmAdd(p, at, b)
+    b = b + 1u64
+  }
+}
+
+fun bmIsEmpty(p: &Bytes, at: U64): Bool =
+  (rd64(p, at) | rd64(p, at +% 8u64) | rd64(p, at +% 16u64) | rd64(p, at +% 24u64)) == 0u64
+
+// op: 0 union, 1 intersection, 2 difference, 3 symmetric difference: dst = dst op src
+fun bmApply(p: &mut Bytes, dst: U64, src: U64, op: U64) {
+  for (w in 0u64 until 4u64) {
+    val x = rd64(p, dst +% w *% 8u64)
+    val y = rd64(p, src +% w *% 8u64)
+    val r = if (op == 1u64) { x & y } else if (op == 2u64) { x & ~y } else if (op == 3u64) { x ^ y } else { x | y }
+    wr64(p, dst +% w *% 8u64, r)
+  }
+}
+
+fun bmNegate(p: &mut Bytes, at: U64) {
+  for (w in 0u64 until 4u64) { wr64(p, at +% w *% 8u64, ~rd64(p, at +% w *% 8u64)) }
+}
+
+// ASCII simple case folding of a set (ClassBytes::case_fold_simple): bytes 64..127 are
+// word 1; A-Z are its bits 1..26, a-z its bits 33..58.
+inline fun foldWord1(w: U64): U64 {
+  val letters = ((w >> 1) | (w >> 33)) & 0x3FFFFFFu64
+  w | (letters << 1) | (letters << 33)
+}
+
+fun bmFold(p: &mut Bytes, at: U64) { wr64(p, at +% 8u64, foldWord1(rd64(p, at +% 8u64))) }
+
+fun bmEqual(p: &Bytes, a: U64, b: U64): Bool =
+  rd64(p, a) == rd64(p, b) && rd64(p, a +% 8u64) == rd64(p, b +% 8u64) &&
+  rd64(p, a +% 16u64) == rd64(p, b +% 16u64) && rd64(p, a +% 24u64) == rd64(p, b +% 24u64)
+
+// The ASCII classes of regex-syntax ([[:name:]] and the Perl classes), as bitmaps.
+// kind: 0 alnum 1 alpha 2 ascii 3 blank 4 cntrl 5 digit 6 graph 7 lower 8 print 9 punct
+//       10 space 11 upper 12 word 13 xdigit
+fun bmAddAscii(p: &mut Bytes, at: U64, kind: U64) {
+  if (kind == 0u64) { bmAddRange(p, at, 48u64, 57u64); bmAddRange(p, at, 65u64, 90u64); bmAddRange(p, at, 97u64, 122u64) }
+  else if (kind == 1u64) { bmAddRange(p, at, 65u64, 90u64); bmAddRange(p, at, 97u64, 122u64) }
+  else if (kind == 2u64) { bmAddRange(p, at, 0u64, 127u64) }
+  else if (kind == 3u64) { bmAdd(p, at, 9u64); bmAdd(p, at, 32u64) }
+  else if (kind == 4u64) { bmAddRange(p, at, 0u64, 31u64); bmAdd(p, at, 127u64) }
+  else if (kind == 5u64) { bmAddRange(p, at, 48u64, 57u64) }
+  else if (kind == 6u64) { bmAddRange(p, at, 33u64, 126u64) }
+  else if (kind == 7u64) { bmAddRange(p, at, 97u64, 122u64) }
+  else if (kind == 8u64) { bmAddRange(p, at, 32u64, 126u64) }
+  else if (kind == 9u64) {
+    bmAddRange(p, at, 33u64, 47u64); bmAddRange(p, at, 58u64, 64u64)
+    bmAddRange(p, at, 91u64, 96u64); bmAddRange(p, at, 123u64, 126u64)
+  }
+  else if (kind == 10u64) { bmAddRange(p, at, 9u64, 13u64); bmAdd(p, at, 32u64) }
+  else if (kind == 11u64) { bmAddRange(p, at, 65u64, 90u64) }
+  else if (kind == 12u64) {
+    bmAddRange(p, at, 48u64, 57u64); bmAddRange(p, at, 65u64, 90u64)
+    bmAdd(p, at, 95u64); bmAddRange(p, at, 97u64, 122u64)
+  }
+  else if (kind == 13u64) { bmAddRange(p, at, 48u64, 57u64); bmAddRange(p, at, 65u64, 70u64); bmAddRange(p, at, 97u64, 102u64) }
+}
+
+// \d \D \s \S \w \W (perl: 0..5) into the set at `at`
+fun bmAddPerl(p: &mut Bytes, at: U64, perl: U64) {
+  val kind = if (perl < 2u64) { 5u64 } else if (perl < 4u64) { 10u64 } else { 12u64 }
+  if ((perl & 1u64) == 0u64) { bmAddAscii(p, at, kind) }
+  else {
+    // the complement, or-ed in: build it in place over a cleared copy
+    var w = [0u64, 0u64, 0u64, 0u64]
+    for (i in 0u64 until 4u64) { w[i] = rd64(p, at +% i *% 8u64) }
+    bmClear(p, at)
+    bmAddAscii(p, at, kind)
+    for (i in 0u64 until 4u64) { wr64(p, at +% i *% 8u64, w[i] | ~rd64(p, at +% i *% 8u64)) }
+  }
+}
+
+// ---------------------------------------------------------------- laws
+
+law fold_word_idempotent(w: U64): foldWord1(foldWord1(w)) == foldWord1(w)
+  proof by bv
+
+// folding only adds letters: every byte in the set stays, and nothing but letters is added
+law fold_word_extends(w: U64): (foldWord1(w) & w) == w && ((foldWord1(w) ^ w) & ~0x07FFFFFE07FFFFFEu64) == 0u64
+  proof by bv

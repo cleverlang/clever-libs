@@ -1,0 +1,161 @@
+package regex
+
+// Memory layout. The engine never allocates: a compiled program lives in a caller buffer
+// (`prog`), a search uses a caller workspace (`ws`). Offsets are bytes.
+//
+// Compile buffer (COMPILE_SIZE bytes): the program is assembled at its start and is
+// position independent, so the caller may keep only its first `used` bytes (the result of
+// compile); the scratch the compiler needs lies above FINAL_MAX.
+//
+//   P_HDR   header: the P_* slots below (U32 each unless noted)
+//   P_CLS   the byte class of each of the 256 bytes
+//   P_REP   a representative byte of each class
+//   P_DYN   class bitmaps (32 bytes each), forward NFA, reverse NFA, prefilter data
+
+// ---------------------------------------------------------------- limits
+
+const MAX_PATTERN: U64 = 32768u64     // bytes of pattern
+const MAX_HIR: U64 = 40960u64         // syntax tree nodes
+const MAX_BMP: U64 = 12288u64         // distinct byte-set bitmaps
+const MAX_GROUPS: U64 = 4096u64       // capture groups, group 0 included
+const MAX_NFA: U64 = 32768u64         // NFA states per direction
+const MAX_FRAMES: U64 = 8192u64       // compiler work stack
+const NEST_LIMIT: U64 = 250u64        // regex-syntax's default nest limit
+const PF_MAX: U64 = 32768u64          // prefilter section of a program
+
+// ---------------------------------------------------------------- program
+
+const PROG_MAGIC: U64 = 0x3158524c56454c43u64   // "CLEVLRX1" little-endian
+
+const P_HDR: U64 = 0u64
+const H_MAGIC: U64 = 0u64             // U64
+const H_USED: U64 = 8u64              // U64: bytes of the program
+const H_ID: U64 = 16u64               // U64: fingerprint of the program bytes
+const H_NGROUPS: U64 = 24u64          // capture groups, group 0 included
+const H_NCLS: U64 = 28u64             // byte classes (the EOI class is H_NCLS)
+const H_STRIDE2: U64 = 32u64          // log2 of the DFA stride (>= classes + 1)
+const H_NBMP: U64 = 36u64
+const H_NF: U64 = 40u64               // forward NFA states
+const H_NR: U64 = 44u64               // reverse NFA states
+const H_BOFF: U64 = 48u64             // offsets of the sections
+const H_FOFF: U64 = 52u64
+const H_ROFF: U64 = 56u64
+const H_PFOFF: U64 = 60u64
+const H_FSTART_A: U64 = 64u64         // forward anchored start (the pattern)
+const H_FSTART_U: U64 = 68u64         // forward unanchored start (`(?s-u:.)*?` first)
+const H_RSTART: U64 = 72u64           // reverse start
+const H_FLOOKS: U64 = 76u64           // look-around kinds in the forward NFA (bit per LK_*)
+const H_RLOOKS: U64 = 80u64           // ... in the reverse NFA
+const H_PROPS: U64 = 84u64            // PR_* bits
+const H_MINLEN: U64 = 88u64           // shortest match (NONE32 when it never matches)
+const H_MAXLEN: U64 = 92u64           // longest match (NONE32 when unbounded)
+const H_PFLEN: U64 = 96u64            // bytes of the prefilter section
+const H_SLOTS: U64 = 100u64           // capture slots: 2 * groups
+const HDR_SIZE: U64 = 128u64
+
+const P_CLS: U64 = 128u64
+const P_REP: U64 = 384u64
+const P_DYN: U64 = 640u64
+
+const PR_ANCHOR_START: U64 = 1u64     // every match starts at 0 (`\A` on every path)
+const PR_LITERAL: U64 = 2u64          // the pattern is exactly one literal (prefilter = match)
+const PR_HAS_CAPS: U64 = 4u64         // explicit capture groups exist
+const PR_ANCHOR_END: U64 = 8u64       // every match ends at the end (`\z` on every path)
+
+const NONE32: U64 = 0xFFFFFFFFu64
+
+const NFA_STATE: U64 = 16u64
+const BMP_SIZE: U64 = 32u64
+const FINAL_MAX: U64 = P_DYN + MAX_BMP * BMP_SIZE + 2u64 * MAX_NFA * NFA_STATE + PF_MAX
+
+// ---------------------------------------------------------------- compile scratch
+
+const S_BASE: U64 = 1572864u64        // 1.5 MiB, above FINAL_MAX
+const S_SLOTS: U64 = S_BASE           // the compiler's state slots (SL_*), 64 U64s
+const S_HIR: U64 = S_BASE + 512u64
+const HIR_NODE: U64 = 32u64
+const S_LIST: U64 = S_HIR + MAX_HIR * HIR_NODE      // children of concatenations, alternations
+const S_BMP: U64 = S_LIST + MAX_HIR * 4u64           // bitmaps while parsing
+const S_ISTK: U64 = S_BMP + MAX_BMP * BMP_SIZE       // concatenation items being parsed
+const S_BSTK: U64 = S_ISTK + MAX_HIR * 4u64          // alternation branches being parsed
+const S_GSTK: U64 = S_BSTK + MAX_HIR * 4u64          // open groups: 32 bytes each
+const S_CSTK: U64 = S_GSTK + 256u64 * 32u64          // open classes: 96 bytes each
+const S_NAMES: U64 = S_CSTK + 256u64 * 96u64         // group names: (offset, length) U32 pairs
+const S_CFRM: U64 = S_NAMES + MAX_GROUPS * 8u64      // compiler frames: 16 bytes each
+const S_CRES: U64 = S_CFRM + MAX_FRAMES * 16u64      // compiler results: (start, end) U32 pairs
+const S_MISC: U64 = S_CRES + MAX_NFA * 8u64          // folded-letter bitmaps: 256 U32 (index + 1)
+const S_LIT: U64 = S_MISC + 4096u64                  // literal extraction (prefilter.clv)
+const S_LIT_SIZE: U64 = 262144u64
+const COMPILE_SIZE: U64 = S_LIT + S_LIT_SIZE
+
+// Compiler state slots (U64 each, at S_SLOTS + 8 * slot)
+const SL_POS: U64 = 0u64              // parser position in the pattern
+const SL_FLAGS: U64 = 1u64            // translator flags (FL_*) and the parser's x flag
+const SL_NCAP: U64 = 2u64             // capture groups opened (group 0 not counted)
+const SL_NHIR: U64 = 3u64
+const SL_NBMP: U64 = 4u64
+const SL_NLIST: U64 = 5u64
+const SL_ITOP: U64 = 6u64
+const SL_BTOP: U64 = 7u64
+const SL_GTOP: U64 = 8u64
+const SL_CTOP: U64 = 9u64
+const SL_DEPTH: U64 = 10u64           // deepest syntax nesting seen
+const SL_NNAMES: U64 = 11u64
+const SL_NSTATES: U64 = 12u64         // NFA being built: states so far
+const SL_NBASE: U64 = 13u64           // ... and its offset in the buffer
+const SL_REVERSE: U64 = 14u64         // ... 1 when it is the reverse NFA
+const SL_LOOKS: U64 = 15u64           // ... look-around kinds it uses
+const SL_ERR: U64 = 16u64             // first error of the NFA compiler (0: none)
+const SL_FOLD0: U64 = 17u64           // unused
+const SL_DOT: U64 = 18u64             // `.` without and with (?s): SL_DOT, SL_DOT + 1
+const SL_PERL: U64 = 20u64            // \d \D \s \S \w \W: SL_PERL .. SL_PERL + 5
+const SL_CSTART: U64 = 26u64          // first item of the concatenation being parsed
+const SL_BSTART: U64 = 27u64          // first branch of the alternation being parsed
+const SL_MAXCAP: U64 = 28u64          // highest capture index the forward NFA got
+
+// Translator flags
+const FL_I: U64 = 1u64
+const FL_M: U64 = 2u64
+const FL_S: U64 = 4u64
+const FL_U: U64 = 8u64                // swap greed
+const FL_X: U64 = 16u64               // ignore whitespace (the parser's flag)
+const FL_ALL: U64 = 31u64
+
+// ---------------------------------------------------------------- search workspace
+
+const WS_MAGIC: U64 = 0x3157524c56454c43u64     // "CLEVLRW1"
+const W_HDR: U64 = 0u64
+const W_MAGIC: U64 = 0u64
+const W_ID: U64 = 8u64                // the program id the caches were built for
+const W_GIVEUP: U64 = 16u64           // set when a lazy DFA gave up in the last search
+const W_START: U64 = 64u64            // cached start states: 16 U32 (forward 2 x 4, reverse 4)
+const W_HDR_SIZE: U64 = 256u64
+
+// One lazy DFA cache
+const TRANS_CAP: U64 = 262144u64      // transitions (U32), a power of two
+const TRANS_MASK: U64 = 262143u64
+const MAX_DS: U64 = 16384u64          // DFA states
+const INFO_SIZE: U64 = 16u64
+const SET_CAP: U64 = 262144u64        // NFA ids stored for all DFA states (U32)
+const HASH_CAP: U64 = 32768u64        // state hash table (U32 entries: state index + 1)
+const HASH_MASK: U64 = 32767u64
+const C_TRANS: U64 = 0u64
+const C_INFO: U64 = TRANS_CAP * 4u64
+const C_SETS: U64 = C_INFO + MAX_DS * INFO_SIZE
+const C_HASH: U64 = C_SETS + SET_CAP * 4u64
+const C_META: U64 = C_HASH + HASH_CAP * 4u64     // counters: 64 bytes
+const CACHE_SIZE: U64 = C_META + 64u64
+// cache counters (U64 at C_META + 8 * k)
+const CM_NSTATES: U64 = 0u64
+const CM_NSETS: U64 = 1u64
+const CM_CLEARS: U64 = 2u64
+const CM_BYTES: U64 = 3u64            // bytes searched since the last clear
+const CM_STRIDE2: U64 = 4u64
+
+const W_FWD: U64 = W_HDR_SIZE
+const W_REV: U64 = W_FWD + CACHE_SIZE
+const W_SS1: U64 = W_REV + CACHE_SIZE         // sparse set 1: dense then sparse, MAX_NFA U32 each
+const W_SS2: U64 = W_SS1 + MAX_NFA * 8u64
+const W_STK: U64 = W_SS2 + MAX_NFA * 8u64     // closure stack: 2 * MAX_NFA U32 (+ slot restores)
+const W_PIKE: U64 = W_STK + MAX_NFA * 16u64   // PikeVM (pikevm.clv): sized by the program
+const WS_FIXED: U64 = W_PIKE
