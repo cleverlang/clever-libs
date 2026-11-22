@@ -210,7 +210,9 @@ its own code. The gate fails unless that check is one of the three rules above.
 
 Not checked by the decoder: that offsets stay within Window_Size (§3.1.1.1.2). A one-shot
 decoder holds the whole output, so an offset may reach back to the frame's first byte. The
-encoder never emits an offset beyond the frame's window.
+encoder never emits an offset beyond the frame's window. `tests/window.py` checks every
+large test frame with an instrumented decoder that rejects one; it fails on the encoder
+as it was before this was fixed.
 
 ## What the compiler taught us
 

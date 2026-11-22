@@ -19,7 +19,7 @@ REQUIRED = [
     "frame: checksum", "frame: no checksum", "frame: skippable", "frame: several in one input",
     "block: raw", "block: rle", "block: compressed",
     "literals: raw", "literals: rle", "literals: huffman 1 stream", "literals: huffman 4 streams",
-    "literals: treeless", "weights: fse", "weights: direct",
+    "literals: treeless", "literals: two-symbol table", "weights: fse", "weights: direct",
     "sequences: none", "sequences: predefined", "sequences: rle", "sequences: fse", "sequences: repeat",
 ]
 
@@ -79,12 +79,15 @@ def block(b, tally):
     else:
         lhc = int.from_bytes(b[:5].ljust(5, b"\0"), "little")
         if sf <= 1:
-            lh, cn = 3, (lhc >> 14) & 0x3FF
+            lh, n, cn = 3, (lhc >> 4) & 0x3FF, (lhc >> 14) & 0x3FF
         elif sf == 2:
-            lh, cn = 4, (lhc >> 18) & 0x3FFF
+            lh, n, cn = 4, (lhc >> 4) & 0x3FFF, (lhc >> 18) & 0x3FFF
         else:
-            lh, cn = 5, (lhc >> 22) & 0x3FFFF
+            lh, n, cn = 5, (lhc >> 4) & 0x3FFFF, (lhc >> 22) & 0x3FFFF
         tally["literals: huffman 1 stream" if sf == 0 else "literals: huffman 4 streams"] += 1
+        # the sections zstd/literals.clv decodes with the two-symbol table (X2_MIN, X2_BITS)
+        if sf != 0 and n >= 16384 and cn < n * 7 // 8:
+            tally["literals: two-symbol table"] += 1
         if t == 3:
             tally["literals: treeless"] += 1
         elif lh < len(b):

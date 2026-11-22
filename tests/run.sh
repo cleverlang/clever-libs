@@ -18,7 +18,9 @@
 #  5. the encoder: every corpus input at levels 1..19 decodes exactly through Clever's decoder,
 #     ZSTD_decompress (exact and large capacity) and ZSTD_decompressStream; output
 #     independent of the workspace's contents, within the bound, failing one byte short;
-#     `zstd -t` on the frames; ASan/UBSan
+#     `zstd -t` on the frames; ASan/UBSan; no offset beyond the frame's window
+#     (tests/window.py). --full: the two-symbol Huffman path forced on every section gives
+#     the same outputs and verdicts as the normal build
 #  6. wasm: the corpus through `clever wasm` (LLVM) and `clever wasm --direct`; the encoder
 #     there gives byte-identical frames to native C; the allocating entries run there too
 #  7. the drop-in files in dist/ are what tools/dist.sh makes of the sources now, and
@@ -106,6 +108,23 @@ levels=1,2,3,5,7,9,12,16,19; [[ $full == 1 ]] && levels=1,2,3,4,5,6,7,8,9,10,11,
 edir="$OUT/enc-$(date +%s)"; mkdir -p "$edir"
 "$OUT/ccheck_asan" -o "$edir" 1,3,19 "$CORPUS"/raw/* | tail -1
 ${ZSTD:-/opt/homebrew/bin/zstd} -t -q "$edir"/*.zst && echo "zstd -t: $(ls "$edir" | wc -l | tr -d ' ') frames"
+python3 -I tests/window.py "$CORPUS/raw"
+if [[ $full == 1 ]]; then
+  # the two-symbol path on every 4-stream section: the same outputs and verdicts
+  X2="out/x2-forced-$(date +%s)"; mkdir -p "$X2"; cp -R zstd "$X2/"
+  sed -i '' -e 's/^const X2_MIN: U64 = [0-9]*u64/const X2_MIN: U64 = 0u64/' -e 's/^const X2_BITS: U64 = [0-9]*u64/const X2_BITS: U64 = 64u64/' "$X2/zstd/workspace.clv"
+  grep -q '^const X2_MIN: U64 = 0u64' "$X2/zstd/workspace.clv" || fail "cannot force the two-symbol path"
+  $C c "$X2/zstd/zstd.clv" -o "$X2/zstd.c" > /dev/null
+  $C header "$X2/zstd/zstd.clv" -o "$X2/zstd_clever.h"
+  clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined -I "$X2" tests/c/dcheck.c "$X2/zstd.c" "${CC_ZSTD[@]}" -o "$X2/dcheck"
+  clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined -I "$X2" tests/c/dfuzz.c "$X2/zstd.c" "${CC_ZSTD[@]}" -o "$X2/dfuzz"
+  "$X2/dcheck" -q -e "$CORPUS/expect" "$CORPUS"/zst/*.zst | tail -1
+  mkdir -p "$X2/f1" "$X2/f2"
+  a=$(tools/heavy.sh "$OUT/dfuzz" 1 40000 "$X2/f1" $(cat "$OUT/fuzz-seeds.txt") | tail -1)
+  b=$(tools/heavy.sh "$X2/dfuzz" 1 40000 "$X2/f2" $(cat "$OUT/fuzz-seeds.txt") | tail -1)
+  [[ "$a" == "$b" && "$(ls "$X2/f1")" == "$(ls "$X2/f2")" ]] || fail "the two-symbol path changes a verdict: $a / $b"
+  echo "two-symbol path forced: $b"
+fi
 
 step "wasm: LLVM route and clever wasm --direct"
 $C wasm zstd/zstd.clv -o "$OUT/zstd.llvm.wasm"

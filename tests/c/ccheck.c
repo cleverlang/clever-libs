@@ -2,8 +2,8 @@
  * given (with and without the checksum, the workspace filled with 0x00 and then 0xFF: the
  * output must not depend on it) and by clever_zstd_compress; each frame must decode to the
  * input under four decoders: Clever's (exact capacity), ZSTD_decompress at the exact
- * capacity and at a large one, and ZSTD_decompressStream (which enforces the window, as
- * every streaming decoder does). The frame must not exceed clever_zstd_compress_bound, and
+ * capacity and at a large one, and ZSTD_decompressStream (streaming). Offsets within the
+ * window are tests/window.py's. The frame must not exceed clever_zstd_compress_bound, and
  * compressing into one byte less than the frame must fail cleanly. With -o DIR the frames
  * are written to DIR/NAME.LEVEL.zst (for `zstd -t`). Prints per level the total size and
  * libzstd's at the same level; exit 1 on any failure.

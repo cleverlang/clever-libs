@@ -95,8 +95,9 @@ fuzz iterations):
    gate. Inputs only Clever rejects must fail one of the RFC rules in docs/DESIGN.md
    (`tests/triage.py`).
 5. **Encoder.** Every input at levels 1–19 must decode through four decoders: Clever's,
-   `ZSTD_decompress` at exact and at large capacity, and `ZSTD_decompressStream`, which
-   checks the window.
+   `ZSTD_decompress` at exact and at large capacity, and `ZSTD_decompressStream`.
+   - No offset may exceed the frame's window (`tests/window.py`, an instrumented decoder
+     that rejects one).
    - The output must not depend on the workspace's contents.
    - It must stay within the bound and fail one byte short.
    - `zstd -t` checks the frames, and the run repeats under ASan/UBSan.
