@@ -1,0 +1,27 @@
+package png
+
+@noabort(strict)
+export fun clever_png_crc32(crc: U32, src: &Bytes): U32 = crc32Update(crc, src, 0u64, src.len)
+
+@noabort(strict)
+export fun clever_png_adler32(adler: U32, src: &Bytes): U32 = adler32Update(adler, src, 0u64, src.len)
+
+export fun clever_inflate_ws_size(): U64 = INF_WS
+
+@noabort(strict)
+export fun clever_zlib_decompress(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 {
+  if (ws.len < INF_WS) { return perr(ERR_WS_TOO_SMALL) }
+  inflateZlib(dst, src, 0u64, src.len, ws, false)
+}
+
+@noabort(strict)
+export fun clever_deflate_decompress(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 {
+  if (ws.len < INF_WS) { return perr(ERR_WS_TOO_SMALL) }
+  inflateRaw(dst, src, 0u64, src.len, ws)
+}
+
+@noabort(strict)
+export fun clever_png_is_error(r: U64): Bool = isError(r)
+
+@noabort(strict)
+export fun clever_png_error_code(r: U64): U64 = errorCode(r)
