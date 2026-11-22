@@ -11,15 +11,18 @@ fun wsSize(prog: &Bytes): U64 {
 // Checks a program and its workspace; resets the workspace's caches when it was last used
 // with another program. 0 or an error.
 // The full check of the program runs when the workspace meets a program id for the first
-// time; after that the id, the program's length and the workspace's length suffice. (No
+// time; the workspace keeps the id (a fingerprint of the program's bytes) only after that
+// check, so later the id, the program's length and the workspace's length suffice. (No
 // access depends on these checks for its safety: every one is bounds-checked or masked.)
 fun prepare(prog: &Bytes, ws: &mut Bytes): U64 {
-  val id = rd64(prog, H_ID)
-  if (id != 0u64 && rd64(ws, W_ID) == id && rd64(ws, W_MAGIC) == WS_MAGIC &&
-      ws.len >= rd64(ws, W_STATS) && prog.len >= rd64(prog, H_USED) && rd64(prog, H_MAGIC) == PROG_MAGIC) {
-    return 0u64
+  if (prog.len >= P_DYN && ws.len >= W_HDR_SIZE) {
+    val id = prog.loadLe64(H_ID)
+    if (id != 0u64 && ws.loadLe64(W_ID) == id && ws.len >= ws.loadLe64(W_STATS) && prog.len >= prog.loadLe64(H_USED)) {
+      return 0u64
+    }
   }
   if (!progOk(prog)) { return rxErr(E_PROGRAM) }
+  val id = rd64(prog, H_ID)
   val need = W_PIKE +% pikeSize(ph(prog, H_NF), ph(prog, H_SLOTS))
   if (ws.len < W_PIKE || ws.len - W_PIKE < pikeSize(ph(prog, H_NF), ph(prog, H_SLOTS))) { return rxErr(E_WORKSPACE) }
   if (rd64(ws, W_MAGIC) != WS_MAGIC || rd64(ws, W_ID) != id) {
@@ -84,6 +87,8 @@ fun findAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U
   val e = dfaFwd(ws, prog, hay, start, anch, false)
   if (e == GIVE_UP) { return pikeFind(prog, hay, start, ws) }
   if (e == NO_MATCH) { return (false, 0u64, 0u64) }
+  // anchored (start = 0): the match starts there, no reverse search (as regex-automata)
+  if (anch) { return (true, start, e) }
   val s = dfaRev(ws, prog, hay, start, e)
   if (s == GIVE_UP || s == NO_MATCH) { return pikeFind(prog, hay, start, ws) }
   (true, s, e)
@@ -169,6 +174,7 @@ fun findEndAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64
 // The number of matches find_iter reports. Without empty matches the iteration needs only
 // match ends: each search starts where the last match ended.
 fun countMatches(prog: &Bytes, hay: &Bytes, ws: &mut Bytes): U64 {
+  if (prog.len < P_DYN) { return 0u64 }
   val minLen = ph(prog, H_MINLEN)
   // (NONE32: regex-syntax's None, which an alternation branch that never matches gives
   // even when other branches match the empty string)
@@ -176,6 +182,11 @@ fun countMatches(prog: &Bytes, hay: &Bytes, ws: &mut Bytes): U64 {
     var c = 0u64
     var at = 0u64
     val props = ph(prog, H_PROPS)
+    if ((props & PR_ANCHOR_START) != 0u64) {
+      // every match starts at 0: one match at most
+      val (f, e) = findEndAt(prog, hay, 0u64, ws)
+      return if (f) { 1u64 } else { 0u64 }
+    }
     if ((props & PR_CLASSRUN) != 0u64) { return runCount(ws, prog, hay, 0u64) }
     if ((props & PR_WORDRUN) != 0u64) { return wordRunCount(ws, prog, hay, 0u64) }
     if ((props & PR_LITSET) != 0u64) {

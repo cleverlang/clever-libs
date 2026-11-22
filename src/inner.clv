@@ -248,7 +248,8 @@ fun buildReverseInner(p: &mut Bytes, root: U64, off: U64): U64 {
   val (ni, istart, iu, ilooks) = buildNfa(p, prefix, off, true)
   if (isErr(ni) || ni > MAX_NFA) { return 0u64 }
   val pfoff = off +% ni *% NFA_STATE
-  val pflen = buildLitPrefilter(p, lit, pfoff)
+  val pflen0 = buildLitPrefilter(p, lit, pfoff)
+  val pflen = padPrefilter(p, pfoff, pflen0)
   if (!pfFast(p, pfoff) || pflen > PF_MAX) { return 0u64 }
   wr32(p, H_IOFF, off)
   wr32(p, H_NI, ni)
@@ -266,7 +267,7 @@ fun buildReverseInner(p: &mut Bytes, root: U64, off: U64): U64 {
 // (limited.rs's hybrid_try_search_half_rev): the leftmost start, NO_MATCH, GIVE_UP or
 // QUADRATIC.
 fun riReverse(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64, minStart: U64): U64 {
-  if (ws.len < WS_FIXED || end > hay.len || start > end) { return GIVE_UP }
+  if (ws.len < WS_FIXED || prog.len < P_DYN || end > hay.len || start > end) { return GIVE_UP }
   val s2 = ph(prog, H_STRIDE2)
   val eoiCls = ph(prog, H_NCLS)
   var sid = dStart(ws, prog, W_RI, true, startKindRev(hay, end), false)
@@ -302,6 +303,7 @@ fun riReverse(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64, m
 // strategy.rs's ReverseInner::try_search_full: (status, s, e), status 1 found, 0 none,
 // 2 the ordinary search must answer instead.
 fun riFind(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (U64, U64, U64) {
+  if (prog.len < P_DYN) { return (2u64, 0u64, 0u64) }
   val pfoff = ph(prog, H_IPFOFF)
   var from = start
   var minMatchStart = 0u64

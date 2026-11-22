@@ -49,8 +49,9 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   var stride2 = 0u64
   while (stride2 < 9u64 && (1u64 << stride2) < ncls +% 1u64) decreases (9u64 - stride2) { stride2 = stride2 + 1u64 }
   val pfoff = roff + nr * NFA_STATE
-  val pflen = buildPrefilter(p, root, pfoff)
-  if (isErr(pflen)) { return pflen }
+  val pflen0 = buildPrefilter(p, root, pfoff)
+  if (isErr(pflen0)) { return pflen0 }
+  val pflen = padPrefilter(p, pfoff, pflen0)
   if (pflen > PF_MAX) { return rxErr(E_TOO_BIG) }
   var used = pfoff + pflen
   var props = 0u64

@@ -387,7 +387,7 @@ fun dfaFwd(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: Bool
 }
 
 fun dfaFwdRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: Bool, earliest: Bool): (U64, U64) {
-  if (ws.len < WS_FIXED || start > hay.len) { return (GIVE_UP, start) }
+  if (ws.len < WS_FIXED || prog.len < P_DYN || start > hay.len) { return (GIVE_UP, start) }
   val s2 = ph(prog, H_STRIDE2)
   val eoiCls = ph(prog, H_NCLS)
   val kind = pfKind(prog)
@@ -488,7 +488,7 @@ fun dfaFwdRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: B
 // (count, position, gave up): when a cache gives up, the count of the matches before
 // `position`, where the caller's ordinary loop continues.
 fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, Bool) {
-  if (ws.len < WS_FIXED || start > hay.len) { return (0u64, start, true) }
+  if (ws.len < WS_FIXED || prog.len < P_DYN || start > hay.len) { return (0u64, start, true) }
   val s2 = ph(prog, H_STRIDE2)
   val eoiCls = ph(prog, H_NCLS)
   val kind = pfKind(prog)
@@ -615,7 +615,7 @@ fun dfaRev(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): U64
 }
 
 fun dfaRevRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): (U64, U64) {
-  if (ws.len < WS_FIXED || end > hay.len || start > end) { return (GIVE_UP, end) }
+  if (ws.len < WS_FIXED || prog.len < P_DYN || end > hay.len || start > end) { return (GIVE_UP, end) }
   val s2 = ph(prog, H_STRIDE2)
   val eoiCls = ph(prog, H_NCLS)
   var sid = dStart(ws, prog, W_REV, true, startKindRev(hay, end), false)
