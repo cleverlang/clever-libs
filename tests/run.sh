@@ -137,8 +137,13 @@ node tests/wasm/ccheck.mjs "$CORPUS/raw" "$edir" 1,3,19 "$OUT/zstd.llvm.wasm,$OU
 step "dist/ and clever.lock are current"
 tools/dist.sh "$OUT/dist" > /dev/null
 for f in clever_zstd.c clever_zstd.h clever_zstd.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from the sources: run tools/dist.sh"
+  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
 done
-$C lock tests/unit > "$OUT/lock.log" 2>&1 || { cat "$OUT/lock.log"; fail "clever.lock differs from the zstd package: review, then clever lock tests/unit --accept"; }
-echo "   dist/ regenerates byte for byte; tests/unit/clever.lock matches"
+# a rebuilt compiler changes only the toolchain line: a note, not a failure (the zstd
+# package's surface itself must match)
+if ! $C lock tests/unit > "$OUT/lock.log" 2>&1; then
+  grep -qv '^toolchain:' "$OUT/lock.log" && { cat "$OUT/lock.log"; fail "clever.lock differs from the zstd package: review, then clever lock tests/unit --accept"; }
+  echo "   note: the compiler differs from the one clever.lock was accepted with ($(cut -c1-80 "$OUT/lock.log")...)"
+fi
+echo "   dist/ regenerates byte for byte; tests/unit/clever.lock's zstd surface matches"
 echo "== all passed"
