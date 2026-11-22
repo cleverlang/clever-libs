@@ -101,8 +101,44 @@ fun findNext(prog: &Bytes, hay: &Bytes, at: U64, lastEnd: U64, ws: &mut Bytes): 
   (true, s, e)
 }
 
-// The number of matches find_iter reports.
+// The end of the leftmost-first match at or after `start` when no match can be empty
+// (H_MINLEN > 0): the forward search alone. (found, end).
+fun findEndAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64) {
+  val props = ph(prog, H_PROPS)
+  if ((props & PR_LITERAL) != 0u64) {
+    val (f, s, e) = findAt(prog, hay, start, ws)
+    return (f, e)
+  }
+  val anch = (props & PR_ANCHOR_START) != 0u64
+  if (start > hay.len || (anch && start > 0u64)) { return (false, 0u64) }
+  val e = dfaFwd(ws, prog, hay, start, anch, false)
+  if (e == GIVE_UP) {
+    val (f, s, e2) = pikeFind(prog, hay, start, ws)
+    return (f, e2)
+  }
+  (e != NO_MATCH, e)
+}
+
+// The number of matches find_iter reports. Without empty matches the iteration needs only
+// match ends: each search starts where the last match ended.
 fun countMatches(prog: &Bytes, hay: &Bytes, ws: &mut Bytes): U64 {
+  val minLen = ph(prog, H_MINLEN)
+  // (NONE32: regex-syntax's None, which an alternation branch that never matches gives
+  // even when other branches match the empty string)
+  if (minLen > 0u64 && minLen != NONE32) {
+    var c = 0u64
+    var at = 0u64
+    var steps = hay.len +% 2u64
+    while (steps > 0u64) decreases (steps) {
+      steps = steps - 1u64
+      val (f, e) = findEndAt(prog, hay, at, ws)
+      // (a match is never empty here, so e > at; the test only guards the loop)
+      if (!f || e <= at) { break }
+      c = c +% 1u64
+      at = e
+    }
+    return c
+  }
   var n = 0u64
   var at = 0u64
   var last = NONE64

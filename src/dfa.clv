@@ -406,10 +406,16 @@ fun dfaFwdRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: B
     if (at >= end) { break }
     // the hot loop: untagged states, one masked table load per byte
     if (sid < SID_LIMIT) {
+      // a state whose only tag is TAG_MATCH stays in the loop: the match is recorded
       while (at < end) decreases (end - at) {
         val nx = ws.loadLe32(W_FWD + (sid + ws[W_CLS + hay[at].toU64()].toU64()) * 4u64).toU64()
-        if (nx >= SID_LIMIT) { break }
-        sid = nx
+        if (nx < SID_LIMIT) { sid = nx }
+        else {
+          val plain = nx & ~TAG_MATCH
+          if (plain >= SID_LIMIT || earliest) { break }
+          mat = at
+          sid = plain
+        }
         at = at + 1u64
       }
       if (at >= end) { break }
@@ -474,6 +480,10 @@ fun dfaRevRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): 
     var nx = TAG_UNKNOWN
     if (sid < SID_LIMIT) {
       nx = ws.loadLe32(W_REV + (sid + ws[W_CLS + hay[at].toU64()].toU64()) * 4u64).toU64()
+      if (nx >= SID_LIMIT && (nx & ~TAG_MATCH) < SID_LIMIT) {
+        mat = at +% 1u64
+        nx = nx & ~TAG_MATCH
+      }
     }
     if (nx >= SID_LIMIT) {
       val c = rd8(ws, W_CLS +% rd8(hay, at))
