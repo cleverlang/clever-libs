@@ -368,6 +368,24 @@ fun findRanges(hay: &Bytes, from: U64, n: U64, lo0: U8, l0: U8, lo1: U8, l1: U8,
   NO_MATCH
 }
 
+// The last position in [from, to) holding byte b, or NO_MATCH (memrchr: 16 bytes a step
+// back from `to`).
+fun findLastByte(hay: &Bytes, from: U64, to: U64, b: U8): U64 {
+  if (to > hay.len || from > to) { return NO_MATCH }
+  val v = Vec<U8, 16>.splat(b)
+  var e = to
+  while (e - from >= 16u64) decreases (e) {
+    val m = laneMask(Vec<U8, 16>.loadLe(hay, e - 16u64).eq(v))
+    if (m != 0u64) { return (e - 16u64) +% (63u64 -% clz(m).toU64()) }
+    e = e - 16u64
+  }
+  while (e > from) decreases (e) {
+    e = e - 1u64
+    if (hay[e] == b) { return e }
+  }
+  NO_MATCH
+}
+
 // The lanes of x holding word bytes ([0-9A-Za-z_]), as bits.
 inline fun wordLanes(x: Vec<U8, 16>): U64 =
   laneMask((x -% Vec<U8, 16>.splat(48u8)).lt(Vec<U8, 16>.splat(10u8)) |

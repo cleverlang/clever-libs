@@ -76,6 +76,7 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
       wordRunHeader(p, looks, first, rest)
     }
   }
+  if (lineLed(p, root)) { props = props | PR_LINE_LED }
   props = props | prefilterProps(p, root, pfoff, pflen)
   wr64(p, H_MAGIC, PROG_MAGIC)
   wr64(p, H_USED, used)
@@ -115,6 +116,16 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
 }
 
 // Header fields of a program, 0 when it is not one (callers check progOk first).
+// Does every match start at a line start ((?m)^ first in the top concatenation) and never
+// contain \n (no byte set of the tree has it)? Then a match's start is just after the last
+// \n before its end (or the search's start): search.clv needs no reverse DFA for it.
+fun lineLed(p: &Bytes, root: U64): Bool {
+  val top = uncapture(p, root)
+  if (hKind(p, top) != H_CAT || hB(p, top) == 0u64) { return false }
+  val first = hChild(p, top, 0u64)
+  hKind(p, first) == H_LOOK && hA(p, first) == LK_START_LF && !canConsume(p, root, CH_NL)
+}
+
 inline fun ph(prog: &Bytes, f: U64): U64 = rd32(prog, f) & 0xFFFFFFFFu64
 
 // Is `prog` a program this code can run: magic, sizes and sections inside its bytes?

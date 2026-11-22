@@ -89,6 +89,13 @@ fun findAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U
   if (e == NO_MATCH) { return (false, 0u64, 0u64) }
   // anchored (start = 0): the match starts there, no reverse search (as regex-automata)
   if (anch) { return (true, start, e) }
+  if ((props & PR_LINE_LED) != 0u64) {
+    // the match is one line's part from its start: just after the last \n before e, or
+    // `start` itself when it is a line start (lineLed)
+    val k = findLastByte(hay, start, e, CH_NL.truncU8())
+    if (k != NO_MATCH) { return (true, k +% 1u64, e) }
+    if (start == 0u64 || rd8(hay, start -% 1u64) == CH_NL) { return (true, start, e) }
+  }
   val s = dfaRev(ws, prog, hay, start, e)
   if (s == GIVE_UP || s == NO_MATCH) { return pikeFind(prog, hay, start, ws) }
   (true, s, e)

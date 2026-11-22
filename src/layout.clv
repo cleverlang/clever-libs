@@ -78,6 +78,7 @@ const PR_REV_INNER: U64 = 16u64       // the reverse inner strategy applies (inn
 const PR_LITSET: U64 = 32u64          // an alternation of literals: the prefilter's matches are the matches
 const PR_CLASSRUN: U64 = 64u64        // one byte class repeated greedily: matches are runs (runs.clv)
 const PR_WORDRUN: U64 = 128u64        // looks, a first byte, a greedy run (runs.clv)
+const PR_LINE_LED: U64 = 256u64       // every match starts at a line start ((?m)^ first) and has no \n
 
 const NONE32: U64 = 0xFFFFFFFFu64
 
