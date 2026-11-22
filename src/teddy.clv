@@ -79,7 +79,10 @@ fun teddyBuild(p: &mut Bytes, off: U64): U64 {
     if (l < minLen) { minLen = l }
     total = total +% l
   }
-  val m = if (minLen > 4u64) { 4u64 } else { minLen }
+  // up to 8 literals have a bucket each, so 3 bytes of fingerprint are selective enough
+  // and the fourth costs a load and two lookups per 16 bytes; more share buckets: 4
+  val mcap = if (n <= 8u64) { 3u64 } else { 4u64 }
+  val m = if (minLen > mcap) { mcap } else { minLen }
   var ci = false
   for (i in 0u64 until n) { if (stageCi(p, i)) { ci = true } }
   val fold = if (ci) { 32u64 } else { 0u64 }
@@ -199,23 +202,46 @@ fun teddyMatchLen(hay: &Bytes, p: U64, prog: &Bytes, sec: U64, bits: U64): U64 {
 
 // The first position >= from where one of the literals starts, and that literal's length
 // (the first in priority order): (position, length), or (NO_MATCH, 0).
-fun teddyFind(hay: &Bytes, from: U64, prog: &Bytes, sec: U64): (U64, U64) {
-  if (from > hay.len || sec > prog.len || prog.len - sec < TD_ENTRIES) { return (NO_MATCH, 0u64) }
+fun teddyFind(hay: &Bytes, from: U64, prog: &Bytes, sec: U64): (U64, U64) = teddyScan(hay, from, prog, sec, false)
+
+// The number of non-overlapping leftmost-first matches from `from` (each next search where
+// the last match ended), in one scan.
+fun teddyCount(hay: &Bytes, from: U64, prog: &Bytes, sec: U64): U64 {
+  val (c, z) = teddyScan(hay, from, prog, sec, true)
+  c
+}
+
+// The table vector k (0..7: lo0 hi0 .. lo3 hi3) of a Teddy section (zeros if absent)
+fun teddyTable(prog: &Bytes, sec: U64, k: U64): Vec<U8, 16> {
+  val at = sec +% TD_TABLES +% (k & 7u64) *% 16u64
+  if (at <= prog.len && prog.len - at >= 16u64) { Vec<U8, 16>.loadLe(prog, at) } else { Vec<U8, 16>.splat(0u8) }
+}
+
+// teddyFind, or with counting: (matches, 0), the scan continuing after each match.
+fun teddyScan(hay: &Bytes, from: U64, prog: &Bytes, sec: U64, counting: Bool): (U64, U64) =
+  teddyScanV(hay, from, prog, sec, counting, teddyTable(prog, sec, 0u64), teddyTable(prog, sec, 1u64),
+    teddyTable(prog, sec, 2u64), teddyTable(prog, sec, 3u64), teddyTable(prog, sec, 4u64), teddyTable(prog, sec, 5u64),
+    teddyTable(prog, sec, 6u64), teddyTable(prog, sec, 7u64))
+
+// The program's prefilter with Teddy's tables already loaded when it is Teddy (td).
+fun pfFindLoaded(prog: &Bytes, hay: &Bytes, from: U64, td: Bool, sec: U64, t0: Vec<U8, 16>, t1: Vec<U8, 16>,
+    t2: Vec<U8, 16>, t3: Vec<U8, 16>, t4: Vec<U8, 16>, t5: Vec<U8, 16>, t6: Vec<U8, 16>, t7: Vec<U8, 16>): U64 {
+  if (!td) { return pfFind(prog, hay, from) }
+  val (q, l) = teddyScanV(hay, from, prog, sec, false, t0, t1, t2, t3, t4, t5, t6, t7)
+  q
+}
+
+// teddyScan with its tables already loaded (the DFA loops load them once per search).
+fun teddyScanV(hay: &Bytes, from: U64, prog: &Bytes, sec: U64, counting: Bool, lo0: Vec<U8, 16>, hi0: Vec<U8, 16>,
+    lo1: Vec<U8, 16>, hi1: Vec<U8, 16>, lo2: Vec<U8, 16>, hi2: Vec<U8, 16>, lo3: Vec<U8, 16>, hi3: Vec<U8, 16>): (U64, U64) {
+  if (from > hay.len || sec > prog.len || prog.len - sec < TD_ENTRIES) { return (if (counting) { 0u64 } else { NO_MATCH }, 0u64) }
   val m = rd32(prog, sec +% 16u64)
-  val t = sec + TD_TABLES
-  val lo0 = Vec<U8, 16>.loadLe(prog, t)
-  val hi0 = Vec<U8, 16>.loadLe(prog, t + 16u64)
-  val lo1 = Vec<U8, 16>.loadLe(prog, t + 32u64)
-  val hi1 = Vec<U8, 16>.loadLe(prog, t + 48u64)
-  val lo2 = Vec<U8, 16>.loadLe(prog, t + 64u64)
-  val hi2 = Vec<U8, 16>.loadLe(prog, t + 80u64)
-  val lo3 = Vec<U8, 16>.loadLe(prog, t + 96u64)
-  val hi3 = Vec<U8, 16>.loadLe(prog, t + 112u64)
   val low4 = Vec<U8, 16>.splat(15u8)
   val fold = Vec<U8, 16>.splat(if (rd32(prog, sec +% 20u64) != 0u64) { 32u8 } else { 0u8 })
   var lanes = [0u8; 16]
+  var count = 0u64
   var i = from
-  while (hay.len - i >= 19u64) decreases (hay.len - i) {
+  while (i <= hay.len && hay.len - i >= 19u64) decreases (hay.len - i) {
     val x0 = Vec<U8, 16>.loadLe(hay, i) | fold
     var c = lookup16(lo0, x0 & low4) & lookup16(hi0, x0 >> 4)
     if (m >= 2u64) {
@@ -230,22 +256,35 @@ fun teddyFind(hay: &Bytes, from: U64, prog: &Bytes, sec: U64): (U64, U64) {
       val x3 = Vec<U8, 16>.loadLe(hay, i + 3u64) | fold
       c = c & lookup16(lo3, x3 & low4) & lookup16(hi3, x3 >> 4)
     }
+    var next = i + 16u64
     if (maxLane(c) != 0u8) {
       c.store(lanes, 0u64)
-      for (j in 0u64 until 16u64) {
+      var j = 0u64
+      var hit = false
+      while (j < 16u64 && !hit) decreases (16u64 - j) {
         val bits = lanes[j].toU64()
         if (bits != 0u64) {
           val l = teddyMatchLen(hay, i + j, prog, sec, bits)
-          if (l > 0u64) { return (i + j, l) }
+          if (l > 0u64) {
+            if (!counting) { return (i + j, l) }
+            count = count +% 1u64
+            next = (i + j) +% l
+            hit = true
+          }
         }
+        j = j + 1u64
       }
     }
-    i = i + 16u64
+    if (next <= i) { return (count, 0u64) }
+    i = next
   }
   while (i < hay.len) decreases (hay.len - i) {
     val l = teddyMatchLen(hay, i, prog, sec, teddyBits(hay, i, prog, sec, m))
-    if (l > 0u64) { return (i, l) }
-    i = i + 1u64
+    if (l > 0u64) {
+      if (!counting) { return (i, l) }
+      count = count +% 1u64
+      i = if (l > hay.len - i) { hay.len } else { i + l }
+    } else { i = i + 1u64 }
   }
-  (NO_MATCH, 0u64)
+  if (counting) { (count, 0u64) } else { (NO_MATCH, 0u64) }
 }

@@ -496,6 +496,17 @@ fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, 
   val usePf = kind != PF_NONE
   val end = hay.len
   var count = 0u64
+  // a Teddy prefilter's tables, loaded once for the whole count
+  val pfo = ph(prog, H_PFOFF)
+  val td = kind == PF_TEDDY
+  val t0 = teddyTable(prog, pfo, 0u64)
+  val t1 = teddyTable(prog, pfo, 1u64)
+  val t2 = teddyTable(prog, pfo, 2u64)
+  val t3 = teddyTable(prog, pfo, 3u64)
+  val t4 = teddyTable(prog, pfo, 4u64)
+  val t5 = teddyTable(prog, pfo, 5u64)
+  val t6 = teddyTable(prog, pfo, 6u64)
+  val t7 = teddyTable(prog, pfo, 7u64)
   var pos = start
   var searches = (end - start) +% 1u64
   while (searches > 0u64) decreases (searches) {
@@ -504,7 +515,7 @@ fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, 
     // regex-automata does: candidates cluster, so a switch-off misjudges)
     var at = pos
     if (usePf) {
-      val p = pfFind(prog, hay, at)
+      val p = pfFindLoaded(prog, hay, at, td, pfo, t0, t1, t2, t3, t4, t5, t6, t7)
       if (p == NO_MATCH) { return (count, end, false) }
       at = p
     }
@@ -559,7 +570,7 @@ fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, 
         sid = nx
         at = at +% 1u64
         if ((nx & TAG_START) != 0u64 && usePf && mat == NO_MATCH && at < end) {
-          val p = pfFind(prog, hay, at)
+          val p = pfFindLoaded(prog, hay, at, td, pfo, t0, t1, t2, t3, t4, t5, t6, t7)
           if (p == NO_MATCH) { return (count, end, false) }
           if (p > at) {
             at = p

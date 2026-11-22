@@ -173,6 +173,11 @@ fun countMatches(prog: &Bytes, hay: &Bytes, ws: &mut Bytes): U64 {
     var c = 0u64
     var at = 0u64
     val props = ph(prog, H_PROPS)
+    if ((props & PR_LITSET) != 0u64) {
+      // an alternation of literals counted by Teddy in one scan
+      val off = ph(prog, H_PFOFF)
+      if (rd32(prog, off) == PF_TEDDY) { return teddyCount(hay, 0u64, prog, off) }
+    }
     if ((props & (PR_LITERAL | PR_LITSET | PR_REV_INNER | PR_ANCHOR_START | PR_ANCHOR_END)) == 0u64) {
       // the forward DFA counts and restarts by itself; the loop below finishes after a
       // give-up
