@@ -79,6 +79,7 @@ const PR_LITSET: U64 = 32u64          // an alternation of literals: the prefilt
 const PR_CLASSRUN: U64 = 64u64        // one byte class repeated greedily: matches are runs (runs.clv)
 const PR_WORDRUN: U64 = 128u64        // looks, a first byte, a greedy run (runs.clv)
 const PR_LINE_LED: U64 = 256u64       // every match starts at a line start ((?m)^ first) and has no \n
+const PR_RI_RUN: U64 = 512u64         // reverse inner whose prefix is one class repeated (inner.clv)
 
 const NONE32: U64 = 0xFFFFFFFFu64
 
@@ -130,6 +131,7 @@ const SL_PERL: U64 = 20u64            // \d \D \s \S \w \W: SL_PERL .. SL_PERL +
 const SL_CSTART: U64 = 26u64          // first item of the concatenation being parsed
 const SL_BSTART: U64 = 27u64          // first branch of the alternation being parsed
 const SL_MAXCAP: U64 = 28u64          // highest capture index the forward NFA got
+const SL_RIPREFIX: U64 = 29u64        // the reverse inner prefix (set when buildReverseInner succeeds)
 
 // Translator flags
 const FL_I: U64 = 1u64

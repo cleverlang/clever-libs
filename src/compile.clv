@@ -77,6 +77,14 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
     }
   }
   if (lineLed(p, root)) { props = props | PR_LINE_LED }
+  if ((props & PR_REV_INNER) != 0u64 && (props & (PR_CLASSRUN | PR_WORDRUN)) == 0u64) {
+    // a prefix that is one class repeated: its start is where the class's run ends
+    val pre = uncapture(p, slot(p, SL_RIPREFIX))
+    if (classRunNode(p, pre)) {
+      props = props | PR_RI_RUN
+      runHeader(p, pre)
+    }
+  }
   props = props | prefilterProps(p, root, pfoff, pflen)
   wr64(p, H_MAGIC, PROG_MAGIC)
   wr64(p, H_USED, used)

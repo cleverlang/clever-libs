@@ -30,7 +30,7 @@ fun prepare(prog: &Bytes, ws: &mut Bytes): U64 {
     wr64(ws, W_ID, id)
     copyBytes(ws, W_CLS, prog, P_CLS, 256u64)
     cachesInit(ws, ph(prog, H_STRIDE2))
-    if ((ph(prog, H_PROPS) & (PR_CLASSRUN | PR_WORDRUN)) != 0u64) { runFill(ws, prog) }
+    if ((ph(prog, H_PROPS) & (PR_CLASSRUN | PR_WORDRUN | PR_RI_RUN)) != 0u64) { runFill(ws, prog) }
   }
   wr64(ws, W_STATS, need)
   0u64
