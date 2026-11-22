@@ -467,6 +467,109 @@ fun dfaFwdRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: B
   (mat, end)
 }
 
+// Counting leftmost-first matches that cannot be empty, unanchored, from `start`: after
+// each match the search restarts at its end inside this loop, so a match costs no more
+// than its bytes and one restart (find_iter does the same searches one call at a time).
+// (count, position, gave up): when a cache gives up, the count of the matches before
+// `position`, where the caller's ordinary loop continues.
+fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, Bool) {
+  if (ws.len < WS_FIXED || start > hay.len) { return (0u64, start, true) }
+  val s2 = ph(prog, H_STRIDE2)
+  val eoiCls = ph(prog, H_NCLS)
+  val kind = pfKind(prog)
+  if (kind == PF_NEVER) { return (0u64, hay.len, false) }
+  var usePf = kind != PF_NONE
+  var pfCalls = 0u64
+  var pfSkipped = 0u64
+  val end = hay.len
+  var count = 0u64
+  var pos = start
+  var searches = (end - start) +% 1u64
+  while (searches > 0u64) decreases (searches) {
+    searches = searches - 1u64
+    // one search, from pos (the prefilter re-armed: candidates cluster, as digits do)
+    usePf = kind != PF_NONE
+    pfCalls = 0u64
+    pfSkipped = 0u64
+    var at = pos
+    if (usePf) {
+      val p = pfFind(prog, hay, at)
+      if (p == NO_MATCH) { return (count, end, false) }
+      at = p
+    }
+    var sid = dStart(ws, prog, W_FWD, false, startKindFwd(hay, at), usePf)
+    if (sid == GIVE_UP) { return (count, pos, true) }
+    var mat = NO_MATCH
+    var dead = false
+    var fuel = (end -% at) +% 1u64
+    while (fuel > 0u64 && !dead) decreases (fuel) {
+      fuel = fuel - 1u64
+      if (at >= end) { break }
+      if (sid < SID_LIMIT) {
+        val strip = if (usePf) { ~TAG_MATCH } else { ~(TAG_MATCH | TAG_START) }
+        while (at < end) decreases (end - at) {
+          val nx = ws.loadLe32(W_FWD + (sid + ws[W_CLS + hay[at].toU64()].toU64()) * 4u64).toU64()
+          if (nx < SID_LIMIT) { sid = nx }
+          else {
+            val plain = nx & strip
+            if (plain >= SID_LIMIT) { break }
+            if ((nx & TAG_MATCH) != 0u64) { mat = at }
+            sid = plain
+          }
+          at = at + 1u64
+        }
+        if (at >= end) { break }
+      }
+      val c = rd8(ws, W_CLS +% rd8(hay, at))
+      var nx = rd32(ws, transAt(W_FWD, (sid & ID_MASK) +% c))
+      if (nx == TAG_UNKNOWN) {
+        nx = dNext(ws, prog, W_FWD, (sid & ID_MASK) >> (s2 & 15u64), c, cm(ws, W_FWD, CM_BYTES) +% (at -% pos))
+        if (nx == GIVE_UP) { return (count, pos, true) }
+      }
+      if ((nx & TAG_MATCH) != 0u64) { mat = at }
+      if (nx == TAG_DEAD) { dead = true }
+      else {
+        sid = nx
+        at = at +% 1u64
+        if ((nx & TAG_START) != 0u64 && usePf && mat == NO_MATCH && at < end) {
+          val p = pfFind(prog, hay, at)
+          if (p == NO_MATCH) { return (count, end, false) }
+          pfCalls = pfCalls +% 1u64
+          if (p > at) {
+            pfSkipped = pfSkipped +% (p - at)
+            at = p
+            sid = dStart(ws, prog, W_FWD, false, startKindFwd(hay, at), true)
+            if (sid == GIVE_UP) { return (count, pos, true) }
+          }
+          if (pfCalls >= 32u64 && pfSkipped < pfCalls *% 8u64) { usePf = false }
+        }
+      }
+    }
+    if (!dead) {
+      // the end of input: a match there ends the count
+      var nx = rd32(ws, transAt(W_FWD, (sid & ID_MASK) +% eoiCls))
+      if (nx == TAG_UNKNOWN) {
+        nx = dNext(ws, prog, W_FWD, (sid & ID_MASK) >> (s2 & 15u64), eoiCls, cm(ws, W_FWD, CM_BYTES) +% (end -% pos))
+        if (nx == GIVE_UP) { return (count, pos, true) }
+      }
+      if ((nx & TAG_MATCH) != 0u64) { mat = end }
+      setCm(ws, W_FWD, CM_BYTES, cm(ws, W_FWD, CM_BYTES) +% (end -% pos))
+      if (mat == NO_MATCH) { return (count, end, false) }
+      if (mat >= end) { return (count +% 1u64, end, false) }
+      // a match that ended before the end: more may follow it
+      dead = true
+    } else {
+      setCm(ws, W_FWD, CM_BYTES, cm(ws, W_FWD, CM_BYTES) +% (at -% pos))
+    }
+    // no thread left (or the end reached): the match (non-empty, so mat > pos) is counted,
+    // and the next search starts where it ended
+    if (mat == NO_MATCH || mat <= pos) { return (count, end, false) }
+    count = count +% 1u64
+    pos = mat
+  }
+  (count, pos, true)
+}
+
 // The reverse search: anchored at `end`, towards `start`, all matches: the smallest
 // position p >= start such that hay[p, end) matches, NO_MATCH or GIVE_UP.
 fun dfaRev(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): U64 {

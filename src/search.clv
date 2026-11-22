@@ -63,6 +63,17 @@ fun findAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U
   }
   val anch = (props & PR_ANCHOR_START) != 0u64
   if (anch && start > 0u64) { return (false, 0u64, 0u64) }
+  if (!anch && (props & PR_ANCHOR_END) != 0u64) {
+    // every match ends at the end (regex-automata's ReverseAnchored): the reverse DFA from
+    // the end gives the leftmost start, the forward DFA from there the end
+    val s = dfaRev(ws, prog, hay, start, hay.len)
+    if (s == NO_MATCH) { return (false, 0u64, 0u64) }
+    if (s != GIVE_UP) {
+      val e = dfaFwd(ws, prog, hay, s, true, false)
+      if (e != GIVE_UP && e != NO_MATCH) { return (true, s, e) }
+    }
+    return pikeFind(prog, hay, start, ws)
+  }
   if ((props & PR_REV_INNER) != 0u64) {
     val (st, s, e) = riFind(prog, hay, start, ws)
     if (st != 2u64) { return (st == 1u64, s, e) }
@@ -83,6 +94,10 @@ fun isMatchAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): Bool {
   }
   val anch = (ph(prog, H_PROPS) & PR_ANCHOR_START) != 0u64
   if (anch && start > 0u64) { return false }
+  if (!anch && (ph(prog, H_PROPS) & PR_ANCHOR_END) != 0u64) {
+    val (f, s, e) = findAt(prog, hay, start, ws)
+    return f
+  }
   if ((ph(prog, H_PROPS) & PR_REV_INNER) != 0u64) {
     val (st, s, e) = riFind(prog, hay, start, ws)
     if (st != 2u64) { return st == 1u64 }
@@ -131,7 +146,7 @@ fun findNext(prog: &Bytes, hay: &Bytes, at: U64, lastEnd: U64, ws: &mut Bytes): 
 // (H_MINLEN > 0): the forward search alone. (found, end).
 fun findEndAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64) {
   val props = ph(prog, H_PROPS)
-  if ((props & (PR_LITERAL | PR_LITSET | PR_REV_INNER)) != 0u64) {
+  if ((props & (PR_LITERAL | PR_LITSET | PR_REV_INNER | PR_ANCHOR_END)) != 0u64) {
     val (f, s, e) = findAt(prog, hay, start, ws)
     return (f, e)
   }
@@ -154,6 +169,15 @@ fun countMatches(prog: &Bytes, hay: &Bytes, ws: &mut Bytes): U64 {
   if (minLen > 0u64 && minLen != NONE32) {
     var c = 0u64
     var at = 0u64
+    val props = ph(prog, H_PROPS)
+    if ((props & (PR_LITERAL | PR_LITSET | PR_REV_INNER | PR_ANCHOR_START | PR_ANCHOR_END)) == 0u64) {
+      // the forward DFA counts and restarts by itself; the loop below finishes after a
+      // give-up
+      val (n0, pos, gaveUp) = dfaCount(ws, prog, hay, 0u64)
+      if (!gaveUp) { return n0 }
+      c = n0
+      at = pos
+    }
     var steps = hay.len +% 2u64
     while (steps > 0u64) decreases (steps) {
       steps = steps - 1u64
