@@ -166,38 +166,54 @@ inline fun matchLength(src: &Bytes, p: U64, iend: U64): (U64, U64) = extLength(s
 
 // ---------------------------------------------------------------- the two loops
 
-// A sequence with a literal length code of 15 at src[ip] (its token), in decFast's
-// conditions: (the input and output positions after it), or (ip, op) when it is left to
-// decSafe (it might be the last, it reaches near an end, or it breaks a rule).
-fun seqLongLits(dst: &mut Bytes, src: &Bytes, ip: U64, iend: U64, op: U64, hist: U64, oend: U64): (U64, U64) {
+// Any sequence at src[ip] (its token), in decFast's conditions, by the general route:
+// (the input and output positions after it), or (ip, op) when it is left to decSafe (it
+// might be the last, it reaches near an end, or it breaks a rule).
+fun seqSlow(dst: &mut Bytes, src: &Bytes, ip: U64, iend: U64, op: U64, hist: U64, oend: U64): (U64, U64) {
   var np = ip
   var nop = op
   if (ip < iend && iend <= src.len && op <= oend && oend <= dst.len && hist <= op) {
     val token = src[ip].toU64()
-    val (add, q) = litLength(src, ip + 1u64, iend)
+    var ll = token >> 4
+    var q = ip + 1u64
+    var ok = true
+    if (ll == 15u64) {
+      val (add, lq) = litLength(src, q, iend)
+      if (add >= LEN_FAIL || lq <= q || lq > iend) { ok = false }
+      else {
+        ll = 15u64 + add
+        q = lq
+      }
+    }
     // taken only far from both ends, where it cannot be the last sequence
-    if (add < LEN_FAIL && q > ip && q <= iend && iend - q >= FAST_IN && add <= iend - q - FAST_IN &&
-        add <= oend - op && oend - op - add >= FAST_OUT) {
-      val ll = 15u64 + add
+    if (ok && q <= iend && iend - q >= FAST_IN && ll <= iend - q - FAST_IN && ll <= oend - op && oend - op - ll >= FAST_OUT) {
       wildLits(dst, src, op, q, ll)
       val o = op + ll
       val off = src.loadLe16(q + ll).toU64()
-      var p = q + ll + 2u64
-      var ml = token & 15u64
-      var ok = true
-      if (ml == 15u64) {
-        val (madd, mq) = matchLength(src, p, iend)
-        if (madd >= LEN_FAIL || mq < p) { ok = false }
-        else {
-          ml = 15u64 + madd
-          p = mq
+      val p = q + ll + 2u64
+      val mc = token & 15u64
+      if (o >= hist && off != 0u64 && off <= o - hist) {
+        if (mc < 15u64) {
+          if (off >= 18u64) {
+            val m = o - off
+            val a = Vec<U8, 16>.loadLe(dst, m)
+            val b = Vec<U8, 16>.loadLe(dst, m + 16u64)
+            a.storeLe(dst, o)
+            b.storeLe(dst, o + 16u64)
+          } else {
+            wildMatch(dst, o, off, mc + MINMATCH)
+          }
+          np = p
+          nop = o + mc + MINMATCH
+        } else {
+          val (madd, mq) = matchLength(src, p, iend)
+          if (madd < LEN_FAIL && mq > p && mq <= iend && madd <= oend - o && oend - o - madd >= 32u64 + 15u64 + MINMATCH) {
+            val ml = 15u64 + MINMATCH + madd
+            wildMatch(dst, o, off, ml)
+            np = mq
+            nop = o + ml
+          }
         }
-      }
-      ml = ml + MINMATCH
-      if (ok && p <= iend && off != 0u64 && o >= hist && off <= o - hist && o <= oend && ml <= oend - o && oend - o - ml >= 32u64) {
-        wildMatch(dst, o, off, ml)
-        np = p
-        nop = o + ml
       }
     }
   }
@@ -208,20 +224,18 @@ fun seqLongLits(dst: &mut Bytes, src: &Bytes, ip: U64, iend: U64, op: U64, hist:
 // FAST_OUT bytes of room before oend (at most dst.len and the capacity) remain; matches
 // reach back at most to dst[hist]. Returns (ip, op) at the first sequence left to decSafe.
 //
-// A literal length code below 15 is one 16-byte copy (it is then the short case of the
-// rules: no end-of-block rule applies). A match length code below 15 (18 bytes at most)
-// is two 16-byte copies: from `off` back, or for an offset below 16 from its first `off`
-// bytes through a table lookup. Longer matches go to wildMatch, long literals to
-// seqLongLits.
+// A literal length code below 15 is one 16-byte copy (the sequence is then the short case
+// of the rules: no end-of-block rule applies). Its match, for a length code below 15 (18
+// bytes at most), is two 16-byte copies: from `off` back, or for an offset below 16 from
+// its first `off` bytes through a table lookup; for a code of 15 with one length byte,
+// 32 bytes a step. Any other sequence is seqSlow's.
 fun decFast(dst: &mut Bytes, src: &Bytes, ip0: U64, iend: U64, op0: U64, hist: U64, oend: U64): (U64, U64) {
+  if (iend < FAST_IN || oend < FAST_OUT || iend > src.len || oend > dst.len || hist > op0) { return (ip0, op0) }
+  val ilim = iend - FAST_IN
+  val olim = oend - FAST_OUT
   var ip = ip0
   var op = op0
-  val fits = iend >= FAST_IN && oend >= FAST_OUT && iend <= src.len && oend <= dst.len
-  val ilim = if (fits) { iend - FAST_IN } else { 0u64 }
-  val olim = if (fits) { oend - FAST_OUT } else { 0u64 }
-  while (fits && ip <= ilim && op <= olim && hist <= op) decreases (iend - ip) {
-    // loop-invariant (hoisted): the limits' relation to the ends, for the fact engine
-    if (ilim > iend || iend - ilim < FAST_IN || olim > oend || oend - olim < FAST_OUT) { return (ip, op) }
+  while (ip <= ilim && op <= olim && hist <= op) decreases (iend - ip) {
     val token = src[ip].toU64()
     val ll = token >> 4
     val mc = token & 15u64
@@ -232,39 +246,49 @@ fun decFast(dst: &mut Bytes, src: &Bytes, ip0: U64, iend: U64, op0: U64, hist: U
       val p = ip + 1u64 + ll
       val o = op + ll
       val off = src.loadLe16(p).toU64()
-      if (mc < 15u64) {
-        if (off >= 18u64 && off <= o - hist) {
-          // the match's (at most 18) bytes come from before o: load both halves first
-          val m = o - off
-          val a = Vec<U8, 16>.loadLe(dst, m)
-          val b = Vec<U8, 16>.loadLe(dst, m + 16u64)
-          a.storeLe(dst, o)
-          b.storeLe(dst, o + 16u64)
-        } else if (off != 0u64 && off <= o - hist) {
-          val m = o - off
-          if (off >= 16u64) {
+      if (off != 0u64 && off <= o - hist) {
+        val m = o - off
+        if (mc < 15u64) {
+          if (off >= 18u64) {
+            // the match's (at most 18) bytes come from before o: load both halves first
+            val a = Vec<U8, 16>.loadLe(dst, m)
+            val b = Vec<U8, 16>.loadLe(dst, m + 16u64)
+            a.storeLe(dst, o)
+            b.storeLe(dst, o + 16u64)
+          } else if (off >= 16u64) {
             Vec<U8, 16>.loadLe(dst, m).storeLe(dst, o)
             Vec<U8, 16>.loadLe(dst, m + 16u64).storeLe(dst, o + 16u64)
           } else {
             lookup16(Vec<U8, 16>.loadLe(dst, m), Vec<U8, 16>.loadLe(PERIOD_IDX, off * 16u64)).storeLe(dst, o)
             Vec<U8, 16>.loadLe(dst, m + 16u64 - (SPREAD16[off].toU64() & 15u64)).storeLe(dst, o + 16u64)
           }
+          np = ip + 3u64 + ll
+          nop = o + mc + MINMATCH
         } else {
-          return (ip, op)
+          val e = src[p + 2u64].toU64()
+          if (e < 255u64 && e + 32u64 + 15u64 + MINMATCH <= oend - o) {
+            val ml = 15u64 + MINMATCH + e
+            if (off >= 32u64) {
+              // 32 bytes a step, both halves read before either is written
+              var k = 0u64
+              while (k < ml) decreases (ml - k) {
+                val a = Vec<U8, 16>.loadLe(dst, m + k)
+                val b = Vec<U8, 16>.loadLe(dst, m + k + 16u64)
+                a.storeLe(dst, o + k)
+                b.storeLe(dst, o + k + 16u64)
+                k = k + 32u64
+              }
+            } else {
+              wildMatch(dst, o, off, ml)
+            }
+            np = p + 3u64
+            nop = o + ml
+          }
         }
-        np = p + 2u64
-        nop = o + mc + MINMATCH
-      } else {
-        val (add, q) = matchLength(src, p + 2u64, iend)
-        if (add >= LEN_FAIL || q <= p || q > iend || off == 0u64 || off > o - hist || add > oend - o ||
-            oend - o - add < 32u64 + 15u64 + MINMATCH) { return (ip, op) }
-        val ml = 15u64 + MINMATCH + add
-        wildMatch(dst, o, off, ml)
-        np = q
-        nop = o + ml
       }
-    } else {
-      val (a, b) = seqLongLits(dst, src, ip, iend, op, hist, oend)
+    }
+    if (np == ip) {
+      val (a, b) = seqSlow(dst, src, ip, iend, op, hist, oend)
       np = a
       nop = b
     }
