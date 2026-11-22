@@ -45,3 +45,41 @@ export fun clever_lz4f_decompress(dst: &mut Bytes, src: &Bytes): U64 = publicRes
 
 @noabort(strict)
 export fun clever_lz4f_content_size(src: &Bytes): U64 = frameContentSize(src)
+
+// ---------------------------------------------------------------- LZ4-HC and frame encoding
+//
+//   clever_lz4_ws_size_hc()                         workspace bytes of the HC entries
+//   clever_lz4_compress_hc_ws(src, dst, level, ws)  LZ4_compress_HC_extStateHC (levels 3..12)
+//   clever_lz4_compress_hc(src, dst, level)         LZ4_compress_HC
+//   clever_lz4f_compress_bound(n, block_size_id, opts)
+//   clever_lz4f_ws_size(level)
+//   clever_lz4f_compress_ws(dst, src, level, block_size_id, opts, ws)   LZ4F_compressFrame
+//   clever_lz4f_compress(dst, src, level, block_size_id, opts)
+//
+// opts: 1 independent blocks, 2 block checksums, 4 content checksum, 8 content size.
+
+export fun clever_lz4_ws_size_hc(): U64 = HC_WS_SIZE
+
+@noabort(strict)
+export fun clever_lz4_compress_hc_ws(src: &Bytes, dst: &mut Bytes, level: I32, ws: &mut Bytes): U64 =
+  compressHc(dst, src, level, ws)
+
+@noabort
+export fun clever_lz4_compress_hc(src: &Bytes, dst: &mut Bytes, level: I32): U64 {
+  var ws = Bytes.zeros(HC_WS_SIZE)
+  compressHc(dst, src, level, ws)
+}
+
+export fun clever_lz4f_compress_bound(n: U64, block_size_id: U64, opts: U64): U64 = frameBound(n, block_size_id, opts)
+
+export fun clever_lz4f_ws_size(level: I32): U64 = frameWsSize(level)
+
+@noabort(strict)
+export fun clever_lz4f_compress_ws(dst: &mut Bytes, src: &Bytes, level: I32, block_size_id: U64, opts: U64, ws: &mut Bytes): U64 =
+  compressFrame(dst, src, level, block_size_id, opts, ws)
+
+@noabort
+export fun clever_lz4f_compress(dst: &mut Bytes, src: &Bytes, level: I32, block_size_id: U64, opts: U64): U64 {
+  var ws = Bytes.zeros(frameWsSize(level))
+  compressFrame(dst, src, level, block_size_id, opts, ws)
+}

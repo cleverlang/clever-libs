@@ -20,7 +20,7 @@ const MIN_LENGTH: U64 = 13u64            // LZ4_minLength: shorter inputs are al
 const MAX_DISTANCE: U64 = 65535u64
 const SKIP_TRIGGER: U64 = 6u64
 const ACCEL_MAX: U64 = 65537u64
-const NB_CAP: U64 = 0x10000000000u64
+const MAX_END: U64 = 0x4000000000000000u64   // positions stay below 2^62
 
 // LZ4_compressBound (0: too large)
 fun compressBound(n: U64): U64 = if (n > MAX_INPUT) { 0u64 } else { n + n / 255u64 + 16u64 }
@@ -52,11 +52,12 @@ inline fun countEqual(src: &Bytes, a: U64, b: U64, limit: U64): U64 {
   r
 }
 
-// How far the match at src[at] from src[mi] (mi < at) extends backwards: the equal bytes
-// before both, at most down to `anchor` and to 0 (the catch-up of LZ4_compress_generic).
-fun extendBack(src: &Bytes, at: U64, mi: U64, anchor: U64): U64 {
-  if (mi >= at || anchor > at || at > src.len) { return 0u64 }
-  val most = if (mi < at - anchor) { mi } else { at - anchor }
+// How far the match at src[at] from src[mi] (low <= mi < at) extends backwards: the equal
+// bytes before both, at most down to `anchor` for at and to `low` for mi (the catch-up of
+// LZ4_compress_generic, whose lowLimit is low).
+fun extendBack(src: &Bytes, at: U64, mi: U64, anchor: U64, low: U64): U64 {
+  if (mi >= at || anchor > at || at > src.len || low > mi) { return 0u64 }
+  val most = if (mi - low < at - anchor) { mi - low } else { at - anchor }
   var back = most
   for (k in 0u64 until most) {
     if (src[at - k - 1u64] != src[mi - k - 1u64]) {
@@ -98,11 +99,11 @@ fun putLits(dst: &mut Bytes, src: &Bytes, op: U64, from: U64, n: U64): U64 {
   op + n
 }
 
-// The last literals src[anchor..] at dst[op..] (a token, the length bytes, the bytes):
+// The last literals src[anchor, end) at dst[op..] (a token, the length bytes, the bytes):
 // the size of the block, or ERR_DST_TOO_SMALL.
-fun putLastLits(dst: &mut Bytes, src: &Bytes, op: U64, anchor: U64): U64 {
-  if (anchor > src.len || op > dst.len || src.len > MAX_INPUT) { return lzErr(ERR_GENERIC) }
-  val run = src.len - anchor
+fun putLastLits(dst: &mut Bytes, src: &Bytes, op: U64, anchor: U64, end: U64): U64 {
+  if (anchor > end || end > src.len || op > dst.len || end - anchor > MAX_INPUT) { return lzErr(ERR_GENERIC) }
+  val run = end - anchor
   // liblz4's check: op + run + 1 + (run + 255 - 15) / 255 > olimit
   if (run + 1u64 + (run + 240u64) / 255u64 > dst.len - op) { return lzErr(ERR_DST_TOO_SMALL) }
   var o = op
@@ -145,20 +146,25 @@ module FastTable(SMALL: U64) {
   // (The U16 table needs no distance check: its inputs are shorter than 64 KiB + 11.)
   inline fun near(c: U64, p: U64): Bool = c < p && (SMALL == 1u64 || p - c <= MAX_DISTANCE)
 
-  // The block (compressFast's contract), src.len >= MIN_LENGTH, accel in 1..ACCEL_MAX,
-  // ws.len >= ENC_WS_SIZE with the table zeroed.
-  fun compress(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, accel: U64): U64 {
-    val n = src.len
-    if (n < MIN_LENGTH || n > MAX_INPUT || ws.len < ENC_WS_SIZE || accel == 0u64 || accel > ACCEL_MAX) { return lzErr(ERR_GENERIC) }
+  // The block src[start, end) into dst[0..] (compressFast's contract), end - start at
+  // least MIN_LENGTH, accel in 1..ACCEL_MAX, ws.len >= ENC_WS_SIZE. Table entries are
+  // positions minus `base` (base <= start): with a zeroed table and base = start, the
+  // block is liblz4's of src[start, end) alone; with base at the start of earlier input
+  // whose positions the table holds (the U32 table), matches reach into it (prefix mode,
+  // LZ4F's linked blocks).
+  fun compress(dst: &mut Bytes, src: &Bytes, start: U64, end: U64, base: U64, ws: &mut Bytes, accel: U64): U64 {
+    if (end > src.len || end > MAX_END || start > end || base > start || end - start < MIN_LENGTH || end - base > MAX_INPUT ||
+        ws.len < ENC_WS_SIZE || accel == 0u64 || accel > ACCEL_MAX) { return lzErr(ERR_GENERIC) }
+    val n = end
     val mflimit = n - MFLIMIT + 1u64          // mflimitPlusOne: a match starts before it
     val matchlimit = n - LASTLITERALS
     var op = 0u64
-    var anchor = 0u64
-    put(ws, hash(src.loadLe64(0u64)), 0u64)
-    var ip = 1u64
-    var fh = hash(src.loadLe64(1u64))
+    var anchor = start
+    put(ws, hash(src.loadLe64(start)), start - base)
+    var ip = start + 1u64
+    var fh = hash(src.loadLe64(ip))
     while (ip < mflimit && anchor <= ip) decreases (n - ip) {
-      val start = ip
+      val first = ip
       // the search, skipping faster the longer it finds nothing: the step after the
       // first is accel + k / 64 at the k-th (liblz4's searchMatchNb++ >> 6)
       var fip = ip
@@ -169,7 +175,7 @@ module FastTable(SMALL: U64) {
       var found = false
       while (fip <= mflimit && step >= 1u64 && step <= 0x7FFFFFFu64) decreases (n - fip) {
         val h = fh
-        mi = get(ws, h)
+        mi = get(ws, h) + base
         at = fip
         val nfip = fip + step
         // (the masks change nothing: a search takes fewer than 2^31 steps)
@@ -177,7 +183,7 @@ module FastTable(SMALL: U64) {
         cnt = cnt +% 1u64
         if (nfip > mflimit) { break }
         fh = hash(src.loadLe64(nfip))
-        put(ws, h, at)
+        put(ws, h, at -% base)
         if (near(mi, at) && src.loadLe32(mi) == src.loadLe32(at)) {
           found = true
           break
@@ -186,7 +192,7 @@ module FastTable(SMALL: U64) {
       }
       if (!found || at >= mflimit || !near(mi, at) || anchor >= at) { break }
       // extend backwards
-      val back = extendBack(src, at, mi, anchor)
+      val back = extendBack(src, at, mi, anchor, base)
       if (back > at - anchor || back > mi) { return lzErr(ERR_GENERIC) }
       ip = at - back
       var m = mi - back
@@ -229,10 +235,10 @@ module FastTable(SMALL: U64) {
         val w = src.loadLe64(mend)
         val h = hash(w)
         val hp = hash(src.loadLe64(mend - 1u64))
-        val ctx = get(ws, hp) + 1u64
-        put(ws, hp, mend - 1u64)
-        val cand = if (near(ctx, mend) && src.loadLe64(ctx) == w) { ctx } else { get(ws, h) }
-        put(ws, h, mend)
+        val ctx = get(ws, hp) + base + 1u64
+        put(ws, hp, mend -% 1u64 -% base)
+        val cand = if (near(ctx, mend) && src.loadLe64(ctx) == w) { ctx } else { get(ws, h) + base }
+        put(ws, h, mend -% base)
         if (!near(cand, mend) || src.loadLe32(cand) != (w & 0xFFFFFFFFu64).truncU32() || op >= dst.len) { break }
         token = op
         dst[op] = 0u8
@@ -242,9 +248,9 @@ module FastTable(SMALL: U64) {
       if (last || ip >= mflimit) { break }
       ip = ip + 1u64
       fh = hash(src.loadLe64(ip))
-      if (ip <= start) { return lzErr(ERR_GENERIC) }
+      if (ip <= first) { return lzErr(ERR_GENERIC) }
     }
-    putLastLits(dst, src, op, anchor)
+    putLastLits(dst, src, op, anchor, end)
   }
 }
 
@@ -266,7 +272,10 @@ fun compressFast(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, accel0: U64): U64
     return 1u64
   }
   ws.sub(0u64, ENC_WS_SIZE).fill(0u8)
-  if (n < MIN_LENGTH) { return putLastLits(dst, src, 0u64, 0u64) }
-  val accel = if (accel0 == 0u64) { 1u64 } else if (accel0 > ACCEL_MAX) { ACCEL_MAX } else { accel0 }
-  if (n < LIMIT_64K) { Fast16.compress(dst, src, ws, accel) } else { Fast32.compress(dst, src, ws, accel) }
+  if (n < MIN_LENGTH) { return putLastLits(dst, src, 0u64, 0u64, n) }
+  val accel = clampAccel(accel0)
+  if (n < LIMIT_64K) { Fast16.compress(dst, src, 0u64, n, 0u64, ws, accel) } else { Fast32.compress(dst, src, 0u64, n, 0u64, ws, accel) }
 }
+
+// 0 means 1, above ACCEL_MAX means ACCEL_MAX (LZ4_compress_fast's clamping)
+fun clampAccel(a: U64): U64 = if (a == 0u64) { 1u64 } else if (a > ACCEL_MAX) { ACCEL_MAX } else { a }
