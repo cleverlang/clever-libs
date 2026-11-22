@@ -57,11 +57,13 @@ const H_ISTART: U64 = 112u64          // literal's prefilter section
 const H_ILOOKS: U64 = 116u64
 const H_IPFOFF: U64 = 120u64
 const H_IPFLEN: U64 = 124u64
-const HDR_SIZE: U64 = 128u64
+const H_OPOFF: U64 = 128u64           // the one-pass DFA (onepass.clv): its offset and states
+const H_OPN: U64 = 132u64             // (0: the NFA is not one-pass)
+const HDR_SIZE: U64 = 192u64
 
-const P_CLS: U64 = 128u64
-const P_REP: U64 = 384u64
-const P_DYN: U64 = 640u64
+const P_CLS: U64 = 192u64
+const P_REP: U64 = 448u64
+const P_DYN: U64 = 704u64
 
 const PR_ANCHOR_START: U64 = 1u64     // every match starts at 0 (`\A` on every path)
 const PR_LITERAL: U64 = 2u64          // the pattern is exactly one literal (prefilter = match)
@@ -74,11 +76,11 @@ const NONE32: U64 = 0xFFFFFFFFu64
 
 const NFA_STATE: U64 = 16u64
 const BMP_SIZE: U64 = 32u64
-const FINAL_MAX: U64 = P_DYN + MAX_BMP * BMP_SIZE + 3u64 * MAX_NFA * NFA_STATE + 2u64 * PF_MAX
+const FINAL_MAX: U64 = P_DYN + MAX_BMP * BMP_SIZE + 3u64 * MAX_NFA * NFA_STATE + 2u64 * PF_MAX + 147456u64
 
 // ---------------------------------------------------------------- compile scratch
 
-const S_BASE: U64 = 2097152u64        // 2 MiB, above FINAL_MAX
+const S_BASE: U64 = 2359296u64        // 2.25 MiB, above FINAL_MAX
 const S_SLOTS: U64 = S_BASE           // the compiler's state slots (SL_*), 64 U64s
 const S_HIR: U64 = S_BASE + 512u64
 const HIR_NODE: U64 = 32u64

@@ -88,6 +88,16 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   wr32(p, H_MAXLEN, hMax(p, root))
   wr32(p, H_PFLEN, pflen)
   wr32(p, H_SLOTS, ngroups * 2u64)
+  // the one-pass DFA for captures, last (its own limits keep it below FINAL_MAX)
+  if (ngroups > 1u64) {
+    val opn = buildOnePass(p, used, foff, nf, boff, ncls, stride2, fa, ngroups * 2u64, flooks)
+    if (opn > 1u64) {
+      wr32(p, H_OPOFF, used)
+      wr32(p, H_OPN, opn)
+      used = used +% opn *% ((1u64 << (stride2 & 15u64)) +% 1u64) *% 8u64
+      wr64(p, H_USED, used)
+    }
+  }
   wr64(p, H_ID, progHash(p, used))
   used
 }
@@ -116,6 +126,11 @@ fun progOk(prog: &Bytes): Bool {
   if (nf * NFA_STATE > used - foff || nr * NFA_STATE > used - roff) { return false }
   if (nbmp * BMP_SIZE > used - boff || pflen > used - pfoff) { return false }
   if (ph(prog, H_NGROUPS) == 0u64 || ph(prog, H_NGROUPS) > MAX_GROUPS) { return false }
+  val opn = ph(prog, H_OPN)
+  if (opn > 0u64) {
+    val opoff = ph(prog, H_OPOFF)
+    if (opn > OP_MAX_STATES || opoff > used || opn *% ((1u64 << s2) +% 1u64) *% 8u64 > used - opoff) { return false }
+  }
   if ((ph(prog, H_PROPS) & PR_REV_INNER) != 0u64) {
     val ioff = ph(prog, H_IOFF)
     val ni = ph(prog, H_NI)

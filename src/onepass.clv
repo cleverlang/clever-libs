@@ -1,0 +1,232 @@
+package regex
+
+// The one-pass DFA (regex-automata's dfa::onepass), for captures: when, from every state
+// the forward NFA can be in, each byte leads along at most one path, a DFA whose
+// transitions also say which capture slots to set (and which look-arounds must hold)
+// reports the captures of an anchored match in one pass, a table lookup per byte. Built at
+// compile time when the NFA has this property (else captures use the bounded backtracker
+// or the PikeVM).
+//
+// Construction (onepass.rs's Builder::build): a DFA state per NFA state that a byte
+// transition leads to (and the anchored start); for each, a depth-first walk of its
+// epsilon closure in priority order, collecting the capture slots and look-arounds
+// crossed ("epsilons"); a byte transition met becomes the DFA transition of each byte
+// class it accepts. It is not one-pass when the walk reaches a state twice, when two
+// paths want different transitions for one class, or when it reaches the match state
+// twice. A transition met after the match state gets the "match wins" bit: leftmost-first
+// stops there.
+//
+// Section (H_OPOFF, present when H_OPN > 0): per state, stride (2^H_STRIDE2) transitions
+// of 8 bytes: bits 0..31 explicit slots (slot - 2), 32..41 looks, 42 match wins, 43..62
+// the next state (0: dead), 63 the next state is a match state; then per state 8 bytes:
+// bit 63 match state, bits 0..41 the epsilons of reaching the match.
+
+const OP_MAX_STATES: U64 = 2048u64
+const OP_MAX_BYTES: U64 = 131072u64
+const OP_MATCH: U64 = 0x8000000000000000u64
+const OP_WINS: U64 = 0x40000000000u64       // bit 42
+const OP_EPS_MASK: U64 = 0x3FFFFFFFFFFu64   // bits 0..41
+const OP_LOOK_SHIFT: U64 = 32u64
+// scratch while building: the DFA state of each NFA state (S_CRES, U32), the states still
+// to compile (S_CRES + MAX_NFA * 4), the walk's stack (S_CFRM, 16 bytes a frame), the
+// walk's visited marks (S_LIT, a byte per NFA state, holding the pass number), the match
+// epsilons of the states (OP_MTAB)
+const OP_MAP: U64 = S_CRES
+const OP_TODO: U64 = S_CRES + MAX_NFA * 4u64
+const OP_STACK: U64 = S_CFRM
+const OP_SEEN: U64 = S_LIT
+const OP_MTAB: U64 = S_LIT + MAX_NFA
+
+// The DFA state of NFA state `nid`, added (with all transitions dead) when new: its index,
+// or NONE64 when the limits are passed.
+fun opState(p: &mut Bytes, off: U64, nid: U64, nstates: &mut U64, ntodo: &mut U64, stride: U64): U64 {
+  val have = rd32(p, OP_MAP +% nid *% 4u64)
+  if (have != 0u64) { return have }
+  val id = nstates
+  if (id >= OP_MAX_STATES || stride > 512u64 || (id +% 1u64) *% stride *% 8u64 > OP_MAX_BYTES) { return NONE64 }
+  nstates = id + 1u64
+  fillBytes(p, off +% id *% stride *% 8u64, stride *% 8u64, 0u8)
+  wr32(p, OP_MAP +% nid *% 4u64, id)
+  wr32(p, OP_TODO +% ntodo *% 4u64, nid)
+  ntodo = ntodo +% 1u64
+  id
+}
+
+// Builds the one-pass DFA of the forward NFA at `off` (nf states at foff): the number of
+// states (0: the NFA is not one-pass or passes the limits). Writes the matches table
+// after the transitions: the caller moves nothing (it reserves OP_MAX_BYTES + 8 per state).
+fun buildOnePass(p: &mut Bytes, off: U64, foff: U64, nf: U64, boff: U64, ncls: U64, s2: U64, start: U64,
+    nslots: U64, looks: U64): U64 {
+  if (nslots > 34u64 || nf > MAX_NFA || (looks & 0x3C0u64) != 0u64 || s2 > 9u64) { return 0u64 }
+  val stride = 1u64 << s2
+  fillBytes(p, OP_MAP, nf * 4u64, 0u8)
+  fillBytes(p, OP_SEEN, nf, 0u8)
+  var nstates = 1u64           // state 0 is dead
+  var ntodo = 0u64
+  fillBytes(p, off, stride * 8u64, 0u8)
+  val s0 = opState(p, off, start, nstates, ntodo, stride)
+  if (s0 != 1u64) { return 0u64 }
+  // the match epsilons of each state, kept in a scratch area until the end
+  val mtab = OP_MTAB
+  fillBytes(p, mtab, OP_MAX_STATES * 8u64, 0u8)
+  var pass = 0u64
+  var fuel = MAX_NFA * 4u64
+  while (ntodo > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    ntodo = ntodo - 1u64
+    val nid = rd32(p, OP_TODO +% ntodo *% 4u64)
+    val did = rd32(p, OP_MAP +% nid *% 4u64)
+    pass = (pass % 255u64) + 1u64
+    if (pass == 1u64) { fillBytes(p, OP_SEEN, nf, 0u8) }
+    var matched = false
+    // the walk: frames (NFA state, epsilons)
+    var sp = 0u64
+    if (rd8(p, OP_SEEN +% nid) == pass) { return 0u64 }
+    wr8(p, OP_SEEN +% nid, pass)
+    wr64(p, OP_STACK, nid)
+    wr64(p, OP_STACK +% 8u64, 0u64)
+    sp = 1u64
+    var steps = nf *% 2u64 +% 4u64
+    while (sp > 0u64 && steps > 0u64) decreases (steps) {
+      steps = steps - 1u64
+      sp = sp - 1u64
+      val id = rd64(p, OP_STACK +% sp *% 16u64)
+      val eps = rd64(p, OP_STACK +% sp *% 16u64 +% 8u64)
+      val sa = foff +% id *% NFA_STATE
+      val k = rd8(p, sa)
+      val next = rd32(p, sa +% 4u64)
+      if (k == K_RANGE || k == K_CLASS) {
+        if (next >= nf) { return 0u64 }
+        val to = opState(p, off, next, nstates, ntodo, stride)
+        if (to == NONE64) { return 0u64 }
+        val t = (to << 43) | (if (matched) { OP_WINS } else { 0u64 }) | eps
+        for (c in 0u64 until 256u64) {
+          if (c < ncls && nfaAccepts(p, sa, boff, rd8(p, P_REP +% c))) {
+            val ta = off +% (did *% stride +% c) *% 8u64
+            val old = rd64(p, ta)
+            if ((old >> 43) == 0u64) { wr64(p, ta, t) } else if (old != t) { return 0u64 }
+          }
+        }
+      } else if (k == K_MATCH) {
+        if (matched) { return 0u64 }
+        matched = true
+        wr64(p, mtab +% did *% 8u64, OP_MATCH | eps)
+      } else if (k != K_FAIL) {
+        // the successors, alt1 explored first; each NFA state at most once per walk
+        var a1 = next
+        var a2 = NONE64
+        var e1 = eps
+        if (k == K_UNION) { a2 = rd32(p, sa +% 8u64) }
+        else if (k == K_LOOK) { e1 = eps | (1u64 << (OP_LOOK_SHIFT + (rd8(p, sa +% 1u64) & 15u64))) }
+        else if (k == K_CAP) {
+          val sl = rd32(p, sa +% 8u64)
+          if (sl >= 2u64) {
+            if (sl - 2u64 >= 32u64) { return 0u64 }
+            e1 = eps | (1u64 << (sl - 2u64))
+          }
+        }
+        if (a2 != NONE64) {
+          if (a2 >= nf || rd8(p, OP_SEEN +% a2) == pass || sp >= MAX_FRAMES) { return 0u64 }
+          wr8(p, OP_SEEN +% a2, pass)
+          wr64(p, OP_STACK +% sp *% 16u64, a2)
+          wr64(p, OP_STACK +% sp *% 16u64 +% 8u64, eps)
+          sp = sp + 1u64
+        }
+        if (a1 >= nf || rd8(p, OP_SEEN +% a1) == pass || sp >= MAX_FRAMES) { return 0u64 }
+        wr8(p, OP_SEEN +% a1, pass)
+        wr64(p, OP_STACK +% sp *% 16u64, a1)
+        wr64(p, OP_STACK +% sp *% 16u64 +% 8u64, e1)
+        sp = sp + 1u64
+      }
+    }
+    if (sp != 0u64) { return 0u64 }
+  }
+  if (ntodo != 0u64) { return 0u64 }
+  // the match table after the transitions, and each transition's "next is a match" bit
+  val mt = off +% nstates *% stride *% 8u64
+  for (i in 0u64 until OP_MAX_STATES) { if (i < nstates) { wr64(p, mt +% i *% 8u64, rd64(p, mtab +% i *% 8u64)) } }
+  for (i in 0u64 until OP_MAX_STATES) {
+    if (i < nstates) {
+      for (c in 0u64 until 512u64) {
+        if (c < stride) {
+          val ta = off +% (i *% stride +% c) *% 8u64
+          val t = rd64(p, ta)
+          val to = (t >> 43) & 0xFFFFFu64
+          if (to != 0u64 && (rd64(p, mtab +% to *% 8u64) & OP_MATCH) != 0u64) { wr64(p, ta, t | OP_MATCH) }
+        }
+      }
+    }
+  }
+  nstates
+}
+
+// Do the look-arounds of set `looks` (LK_* bits) all hold at `at`?
+fun looksHold(hay: &Bytes, at: U64, looks: U64): Bool {
+  for (k in 0u64 until 10u64) {
+    if (((looks >> k) & 1u64) != 0u64 && !lookHolds(hay, at, k)) { return false }
+  }
+  true
+}
+
+// The one-pass search anchored at `start` over hay[start, end) (onepass.rs's search_imp,
+// leftmost-first): its slots (ns of them) at pkResult. true when it matched.
+fun onePass(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64, ns: U64): Bool {
+  val nf = ph(prog, H_NF)
+  val n = ph(prog, H_OPN)
+  val off = ph(prog, H_OPOFF)
+  val s2 = ph(prog, H_STRIDE2)
+  if (n < 2u64 || end > hay.len || start > end || ns > 34u64 || ws.len < W_PIKE || ws.len - W_PIKE < pikeSize(nf, ns)) { return false }
+  val stride = 1u64 << (s2 & 15u64)
+  val mt = off +% n *% stride *% 8u64
+  val res = pkResult(nf, ns)
+  val cur = pkCurr(nf, ns)
+  for (i in 0u64 until ns) {
+    wr64(ws, res +% i *% 8u64, NONE64)
+    wr64(ws, cur +% i *% 8u64, NONE64)
+  }
+  wr64(ws, res, start)
+  var found = false
+  var next = 1u64
+  var nextIsMatch = (rd64(prog, mt +% 8u64) & OP_MATCH) != 0u64
+  var at = start
+  while (at < end) decreases (end - at) {
+    val sid = next
+    val isMatch = nextIsMatch
+    val t = rd64(prog, off +% (sid *% stride +% rd8(ws, W_CLS +% hay[at].toU64())) *% 8u64)
+    next = (t >> 43) & 0xFFFFFu64
+    nextIsMatch = (t & OP_MATCH) != 0u64
+    if (isMatch && opMatch(ws, hay, at, rd64(prog, mt +% sid *% 8u64), ns, res, cur)) {
+      found = true
+      if ((t & OP_WINS) != 0u64) { return true }
+    }
+    val lk = (t >> OP_LOOK_SHIFT) & 0x3FFu64
+    if (sid == 0u64 || (lk != 0u64 && !looksHold(hay, at, lk))) { return found }
+    // the slots the transition sets
+    var sl = t & 0xFFFFFFFFu64
+    while (sl != 0u64) decreases (sl) {
+      val i = ctz(sl).toU64() +% 2u64
+      if (i < ns) { wr64(ws, cur +% i *% 8u64, at) }
+      sl = sl & (sl - 1u64)
+    }
+    at = at + 1u64
+  }
+  if (nextIsMatch && next < n && opMatch(ws, hay, end, rd64(prog, mt +% next *% 8u64), ns, res, cur)) { found = true }
+  found
+}
+
+// find_match: the match state's look-arounds hold at `at`: the match ends there, the
+// explicit slots so far and those of reaching the match are its captures.
+fun opMatch(ws: &mut Bytes, hay: &Bytes, at: U64, me: U64, ns: U64, res: U64, cur: U64): Bool {
+  val lk = (me >> OP_LOOK_SHIFT) & 0x3FFu64
+  if (lk != 0u64 && !looksHold(hay, at, lk)) { return false }
+  if (ns > 1u64) { wr64(ws, res +% 8u64, at) }
+  val top = if (ns > 34u64) { 34u64 } else { ns }
+  for (i in 2u64 until top) { wr64(ws, res +% i *% 8u64, rd64(ws, cur +% i *% 8u64)) }
+  var sl = me & 0xFFFFFFFFu64
+  while (sl != 0u64) decreases (sl) {
+    val i = ctz(sl).toU64() +% 2u64
+    if (i < ns) { wr64(ws, res +% i *% 8u64, at) }
+    sl = sl & (sl - 1u64)
+  }
+  true
+}

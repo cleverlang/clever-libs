@@ -121,9 +121,12 @@ fun capturesAt(prog: &Bytes, hay: &Bytes, start: U64, slots: &mut Bytes, ws: &mu
     slots.storeLe64(8u64, e)
     return true
   }
-  // the bounded backtracker when its bits fit, the PikeVM otherwise
-  if (backtrack(ws, prog, hay, s, e, ns) != 1u64) {
-    if (!pikeSearch(ws, prog, hay, s, e, true, ns, false)) { return false }
+  // the one-pass DFA when the pattern has one, else the bounded backtracker when its bits
+  // fit, else the PikeVM
+  if (!onePass(ws, prog, hay, s, e, ns)) {
+    if (backtrack(ws, prog, hay, s, e, ns) != 1u64) {
+      if (!pikeSearch(ws, prog, hay, s, e, true, ns, false)) { return false }
+    }
   }
   val r = pkResult(nf, ns)
   for (i in 0u64 until ns) { wr64(slots, i *% 8u64, rd64(ws, r +% i *% 8u64)) }
