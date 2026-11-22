@@ -121,4 +121,13 @@ tools/dist.sh                                                  # dist/: all thre
 
 ## Benchmarks
 
-`bench/run.sh` (under the host lock, at low load); BENCHMARKS.md has every row.
+Against Rust `regex` 1.13.2 on an M5 Max (BENCHMARKS.md has every row, the method and the
+raw log): **39 wins, 7 ties, 9 losses** over 55 rows. Literal search runs at 0.82–0.86 of
+Rust's time (44–61 GB/s on uncommon literals), case-insensitive literals at 0.29, keyword sets
+at 0.77–1.02, dense matches at 0.79–0.83, extraction 8 of 9 rows faster, captures 2 wins
+and a tie, compilation 0.11–0.42. It loses on `find_next` over very many short matches
+(1.17), IPv4 extraction (1.07), and on 20–100-byte ReDoS haystacks by a few tens of
+nanoseconds. PCRE2's JIT is faster on dense matches, most extraction rows and two captures
+rows; it backtracks exponentially on `^(a?){n}a{n}$` and gives up at n = 25, where
+clever-regex takes 24 ns. `bench/run.sh` reproduces the run (under the host lock, at low
+load).
