@@ -2,8 +2,9 @@
 //   clever      clever-regex's C (clever_regex_*), one program and workspace per row
 //   pcre2       PCRE2's interpreter (pcre2_match), no UTF mode
 //   pcre2-jit   PCRE2's JIT (pcre2_jit_match)
-// For each row and engine: one untimed run, then timed runs until MS milliseconds have
-// passed (at least 3, at most 10000). Prints one line per row and engine:
+// For each row and engine: one untimed run, then timed samples until MS milliseconds have
+// passed (at least 3, at most 10000); a sample times enough runs to last 20 us, and counts
+// their mean. Prints one line per row and engine:
 //   row \t engine \t matches \t checksum \t best_ns \t median_ns \t bytes \t status
 // status: ok, error (the pattern does not compile) or limit (PCRE2's match limit hit).
 // The checksum sums the match spans (and group spans for captures rows) so engines can be
@@ -190,10 +191,19 @@ int main(int argc, char **argv) {
         if (!ok) { r.status = 1; }
         else {
           r = isc ? clever_run(&cr, kind, c->data, c->len) : pcre_run(&pr, kind, c->data, c->len);
+          // a sample is `batch` runs, enough for 20 us (the clock ticks every ~42 ns)
+          int batch = 1;
+          for (;;) {
+            uint64_t t0 = now_ns();
+            for (int b = 0; b < batch; b++) { if (isc) clever_run(&cr, kind, c->data, c->len); else pcre_run(&pr, kind, c->data, c->len); }
+            if (now_ns() - t0 >= 20000 || batch >= (1 << 20)) break;
+            batch *= 2;
+          }
           while (nt < 10000 && (nt < 3 || now_ns() < deadline)) {
             uint64_t t0 = now_ns();
-            result_t r2 = isc ? clever_run(&cr, kind, c->data, c->len) : pcre_run(&pr, kind, c->data, c->len);
-            times[nt++] = now_ns() - t0;
+            result_t r2 = r;
+            for (int b = 0; b < batch; b++) r2 = isc ? clever_run(&cr, kind, c->data, c->len) : pcre_run(&pr, kind, c->data, c->len);
+            times[nt++] = (now_ns() - t0) / (uint64_t)batch;
             if (r2.matches != r.matches) { fprintf(stderr, "%s %s: unstable count\n", name, e); return 1; }
           }
           if (isc) clever_free(&cr); else pcre_free_(&pr);

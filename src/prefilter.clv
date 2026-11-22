@@ -570,6 +570,18 @@ fun findNeedle(hay: &Bytes, from: U64, prog: &Bytes, at: U64, n: U64, r1: U64, r
   val v2 = Vec<U8, 16>.splat(b2)
   val g1 = Vec<U8, 16>.splat(f1)
   val g2 = Vec<U8, 16>.splat(f2)
+  // the needle's first 8 bytes as a word, the case-folding bits, and the mask of its length:
+  // a candidate with 8 bytes of room is checked by one compare (then the rest, if longer)
+  var head = 0u64
+  var fold = 0u64
+  for (j in 0u64 until 8u64) {
+    if (j < n) {
+      val c = rd8(prog, at +% j)
+      head = head | (c << (j * 8u64))
+      if (ci && isLower(c)) { fold = fold | (32u64 << (j * 8u64)) }
+    }
+  }
+  val mask = if (n >= 8u64) { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << ((n * 8u64) & 63u64)) -% 1u64 }
   val last = hay.len - n            // the last start position
   var i = from
   // block positions i .. i + 31 need hay[i + r + 31] for both rare offsets; the loop
@@ -582,7 +594,9 @@ fun findNeedle(hay: &Bytes, from: U64, prog: &Bytes, at: U64, n: U64, r1: U64, r
         var m = laneMask(a0) | (laneMask(a1) << 16)
         while (m != 0u64) decreases (m) {
           val p = i +% ctz(m).toU64()
-          if (needleAtFold(hay, p, prog, at, n, ci)) { return p }
+          if (p <= hay.len && hay.len - p >= 8u64) {
+            if (((hay.loadLe64(p) | fold) & mask) == head && (n <= 8u64 || needleAtFold(hay, p, prog, at, n, ci))) { return p }
+          } else if (needleAtFold(hay, p, prog, at, n, ci)) { return p }
           m = m & (m - 1u64)
         }
       }
@@ -596,7 +610,9 @@ fun findNeedle(hay: &Bytes, from: U64, prog: &Bytes, at: U64, n: U64, r1: U64, r
         var m = laneMask(a0) | (laneMask(a1) << 16)
         while (m != 0u64) decreases (m) {
           val p = i +% ctz(m).toU64()
-          if (needleAtFold(hay, p, prog, at, n, ci)) { return p }
+          if (p <= hay.len && hay.len - p >= 8u64) {
+            if (((hay.loadLe64(p) | fold) & mask) == head && (n <= 8u64 || needleAtFold(hay, p, prog, at, n, ci))) { return p }
+          } else if (needleAtFold(hay, p, prog, at, n, ci)) { return p }
           m = m & (m - 1u64)
         }
       }

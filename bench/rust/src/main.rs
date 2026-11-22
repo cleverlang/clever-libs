@@ -77,10 +77,25 @@ fn main() {
                 None => status = "error",
                 Some(re) => {
                     res = run(&re, kind, &h);
+                    // a sample is `batch` runs, enough for 20 us (bench.c's rule)
+                    let mut batch = 1u64;
+                    loop {
+                        let t = Instant::now();
+                        for _ in 0..batch {
+                            std::hint::black_box(run(&re, kind, &h));
+                        }
+                        if t.elapsed().as_nanos() >= 20_000 || batch >= 1 << 20 {
+                            break;
+                        }
+                        batch *= 2;
+                    }
                     while times.len() < 10000 && (times.len() < 3 || Instant::now() < deadline) {
                         let t = Instant::now();
-                        let r2 = run(&re, kind, &h);
-                        times.push(t.elapsed().as_nanos() as u64);
+                        let mut r2 = res;
+                        for _ in 0..batch {
+                            r2 = std::hint::black_box(run(&re, kind, &h));
+                        }
+                        times.push(t.elapsed().as_nanos() as u64 / batch);
                         assert_eq!(r2.0, res.0);
                     }
                 }

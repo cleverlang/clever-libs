@@ -10,17 +10,25 @@ fun wsSize(prog: &Bytes): U64 {
 
 // Checks a program and its workspace; resets the workspace's caches when it was last used
 // with another program. 0 or an error.
+// The full check of the program runs when the workspace meets a program id for the first
+// time; after that the id, the program's length and the workspace's length suffice. (No
+// access depends on these checks for its safety: every one is bounds-checked or masked.)
 fun prepare(prog: &Bytes, ws: &mut Bytes): U64 {
-  if (!progOk(prog)) { return rxErr(E_PROGRAM) }
-  if (ws.len < W_PIKE || ws.len - W_PIKE < pikeSize(ph(prog, H_NF), ph(prog, H_SLOTS))) { return rxErr(E_WORKSPACE) }
   val id = rd64(prog, H_ID)
+  if (id != 0u64 && rd64(ws, W_ID) == id && rd64(ws, W_MAGIC) == WS_MAGIC &&
+      ws.len >= rd64(ws, W_STATS) && prog.len >= rd64(prog, H_USED) && rd64(prog, H_MAGIC) == PROG_MAGIC) {
+    return 0u64
+  }
+  if (!progOk(prog)) { return rxErr(E_PROGRAM) }
+  val need = W_PIKE +% pikeSize(ph(prog, H_NF), ph(prog, H_SLOTS))
+  if (ws.len < W_PIKE || ws.len - W_PIKE < pikeSize(ph(prog, H_NF), ph(prog, H_SLOTS))) { return rxErr(E_WORKSPACE) }
   if (rd64(ws, W_MAGIC) != WS_MAGIC || rd64(ws, W_ID) != id) {
     wr64(ws, W_MAGIC, WS_MAGIC)
     wr64(ws, W_ID, id)
     copyBytes(ws, W_CLS, prog, P_CLS, 256u64)
     cachesInit(ws, ph(prog, H_STRIDE2))
-    for (k in 0u64 until 8u64) { wr64(ws, W_STATS +% k *% 8u64, 0u64) }
   }
+  wr64(ws, W_STATS, need)
   0u64
 }
 

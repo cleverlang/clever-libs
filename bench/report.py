@@ -109,7 +109,8 @@ for row, engs in rows.items():
         continue
     r, won, n = paired(d, l)
     c = engs.get("clever")
-    wout.append(f"| {row} | {fmt_time(summary(d))} | {fmt_time(summary(l))} | **{r:.2f}** ({won}/{n}) | {fmt_time(summary(c)) if c else ''} |")
+    rr = f"**{r:.2f}** ({won}/{n})" if r is not None else ""
+    wout.append(f"| {row} | {fmt_time(summary(d))} | {fmt_time(summary(l))} | {rr} | {fmt_time(summary(c)) if c else ''} |")
 if len(wout) > 2:
     print()
     print("\n".join(wout))

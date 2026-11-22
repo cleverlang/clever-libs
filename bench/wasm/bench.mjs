@@ -53,15 +53,23 @@ for (const path of mods.split(",")) {
       ? ex.clever_regex_count(base, used, hayAt, BigInt(hay.length), wsAt, BigInt(wsz))
       : ex.clever_regex_is_match(base, used, hayAt, BigInt(hay.length), wsAt, BigInt(wsz));
     const first = run();
+    let batch = 1;
+    for (;;) {
+      const t = process.hrtime.bigint();
+      for (let b = 0; b < batch; b++) run();
+      if (Number(process.hrtime.bigint() - t) >= 20000 || batch >= 1 << 20) break;
+      batch *= 2;
+    }
     const times = [];
     const deadline = performance.now() + ms;
     while (times.length < 10000 && (times.length < 3 || performance.now() < deadline)) {
       const t = process.hrtime.bigint();
-      const r = run();
-      times.push(Number(process.hrtime.bigint() - t));
+      let r = first;
+      for (let b = 0; b < batch; b++) r = run();
+      times.push(Number(process.hrtime.bigint() - t) / batch);
       if (r !== first) throw new Error(`${name}: unstable count`);
     }
     times.sort((a, b) => a - b);
-    console.log(`${name}\t${basename(path)}\t${first}\t0\t${times[0]}\t${times[times.length >> 1]}\t${hay.length}\tok`);
+    console.log(`${name}\t${basename(path)}\t${first}\t0\t${Math.round(times[0])}\t${Math.round(times[times.length >> 1])}\t${hay.length}\tok`);
   }
 }
