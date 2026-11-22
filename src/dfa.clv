@@ -622,7 +622,24 @@ fun dfaRevRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): 
   if (sid == GIVE_UP) { return (GIVE_UP, end) }
   var mat = NO_MATCH
   var at = end
-  while (at > start) decreases (at) {
+  var fuel = (end - start) +% 1u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (at <= start) { break }
+    // four bytes a step back while no state is tagged
+    while (sid < SID_LIMIT && at > start && at - start >= 4u64) decreases (at) {
+      val n0 = ws.loadLe32(W_REV + (sid + ws[W_CLS + hay[at - 1u64].toU64()].toU64()) * 4u64).toU64()
+      if (n0 >= SID_LIMIT) { break }
+      val n1 = ws.loadLe32(W_REV + (n0 + ws[W_CLS + hay[at - 2u64].toU64()].toU64()) * 4u64).toU64()
+      if (n1 >= SID_LIMIT) { break }
+      val n2 = ws.loadLe32(W_REV + (n1 + ws[W_CLS + hay[at - 3u64].toU64()].toU64()) * 4u64).toU64()
+      if (n2 >= SID_LIMIT) { break }
+      val n3 = ws.loadLe32(W_REV + (n2 + ws[W_CLS + hay[at - 4u64].toU64()].toU64()) * 4u64).toU64()
+      if (n3 >= SID_LIMIT) { break }
+      sid = n3
+      at = at - 4u64
+    }
+    if (at <= start) { break }
     at = at - 1u64
     var nx = TAG_UNKNOWN
     if (sid < SID_LIMIT) {
