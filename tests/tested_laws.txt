@@ -1,0 +1,3 @@
+# Laws that are tested, not proven (tests/run.sh runs `clever test` on each; README.md, "Proofs").
+# FILE LAW
+src/checksum.clv crc_seg_shift

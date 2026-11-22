@@ -447,14 +447,15 @@ fun adler32Update(adler: U32, src: &Bytes, at: U64, n: U64): U32 {
 
 // ---------------------------------------------------------------- Laws
 
-// CRC_X_SEG is x^(8 CRC_SEG) = x^(2^14) mod P: x (bit 30) squared 14 times.
+// CRC_X_SEG is x^(8 CRC_SEG) = x^(2^14) mod P: x (bit 30) squared 14 times. Tested, not
+// proven (tests/tested_laws.txt): the claim has no inputs, so the interpreter's run of it
+// is a complete check; both kernels exhaust memory on the 14 unrolled products.
 fun xSegOk(): Bool {
   var x = 0x40000000u32
   for (i in 0u64 until 14u64) { x = crcMulMod(x, x) }
   x == CRC_X_SEG && CRC_SEG * 8u64 == 16384u64
 }
 law crc_seg_shift(): xSegOk()
-  proof by decide
 
 // Every table entry is the register after its byte and k zero bytes, bit by bit.
 fun crcRowsOk(): Bool {
