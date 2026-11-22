@@ -8,9 +8,16 @@ package regex
 fun progHash(p: &Bytes, used: U64): U64 {
   var h = 0xcbf29ce484222325u64
   val n = if (used > p.len) { p.len } else { used }
-  for (i in 0u64 until n) {
-    val b = if (i >= H_ID && i < H_ID + 8u64) { 0u64 } else { p[i].toU64() }
-    h = (h ^ b) *% 0x100000001b3u64
+  var i = 0u64
+  while (i < n && n - i >= 8u64) decreases (n - i) {
+    val w = if (i == H_ID) { 0u64 } else { p.loadLe64(i) }
+    h = (h ^ w) *% 0x100000001b3u64
+    h = h ^ (h >> 29)
+    i = i + 8u64
+  }
+  while (i < n) decreases (n - i) {
+    h = (h ^ p[i].toU64()) *% 0x100000001b3u64
+    i = i + 1u64
   }
   if (h == 0u64) { 1u64 } else { h }
 }

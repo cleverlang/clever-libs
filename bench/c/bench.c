@@ -53,12 +53,20 @@ typedef struct { long matches; uint64_t sum; int status; } result_t;  // status 
 typedef struct { uint8_t *prog; uint64_t plen; uint8_t *ws; uint64_t wlen; uint64_t ng; } clever_t;
 static uint8_t *cbuf;
 
-static int clever_compile(clever_t *c, const char *pat) {
+// compile into the shared compile buffer, then keep the program's bytes (what a caller
+// does); the workspace is a separate step (Rust's Regex::new also makes its caches lazily)
+static int clever_compile_only(clever_t *c, const char *pat) {
   uint64_t cs = clever_regex_compile_size();
   if (!cbuf) cbuf = malloc(cs);
   uint64_t used = clever_regex_compile(cbuf, cs, (const uint8_t *)pat, strlen(pat), 0);
   if (clever_regex_is_error(used)) return 0;
   c->prog = malloc(used); memcpy(c->prog, cbuf, used); c->plen = used;
+  c->ws = NULL;
+  return 1;
+}
+
+static int clever_compile(clever_t *c, const char *pat) {
+  if (!clever_compile_only(c, pat)) return 0;
   c->wlen = clever_regex_ws_size(c->prog, c->plen);
   c->ws = calloc(1, c->wlen);
   c->ng = clever_regex_group_count(c->prog, c->plen);
@@ -170,7 +178,7 @@ int main(int argc, char **argv) {
       if (!strcmp(kind, "compile")) {
         while (nt < 10000 && (nt < 3 || now_ns() < deadline)) {
           uint64_t t0 = now_ns(); int ok;
-          if (isc) { clever_t cr; ok = clever_compile(&cr, pat); if (ok) clever_free(&cr); }
+          if (isc) { clever_t cr; ok = clever_compile_only(&cr, pat); if (ok) clever_free(&cr); }
           else { pcre_t pr; ok = pcre_compile_(&pr, pat, jit); if (ok) pcre_free_(&pr); }
           times[nt++] = now_ns() - t0;
           if (!ok) { r.status = 1; break; }

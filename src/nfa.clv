@@ -346,22 +346,48 @@ fun buildNfa(p: &mut Bytes, root: U64, base: U64, reverse: Bool): (U64, U64, U64
 
 // ---------------------------------------------------------------- byte classes
 
-// Splits every class of cls by membership in a set, given as a bitmap at `bm` in p or as
-// the range [lo, hi] (bm == NONE32): classes are numbered by their first byte.
-fun refine(p: &Bytes, cls: &mut Array<U64, 256>, bm: U64, lo: U64, hi: U64): U64 {
-  var map = [NONE32; 512]
-  var next = 0u64
+// Splits every class of cls (ncls of them, sizes in size) by membership in a set, given
+// as a bitmap at `bm` in p or as the range [lo, hi] (bm == NONE32): the members of a class
+// that also has non-members move to a new class. Returns the number of classes.
+fun refine(p: &Bytes, cls: &mut Array<U64, 256>, size: &mut Array<U64, 256>, ncls: U64, bm: U64, lo: U64, hi: U64): U64 {
+  // per class: how many of its bytes are in the set, then the class they move to
+  var inCount = [0u64; 256]
   for (b in 0u64 until 256u64) {
     val inSet = if (bm == NONE32) { b >= lo && b <= hi } else { bmHas(p, bm, b) }
-    val key = (cls[b] & 255u64) *% 2u64 +% (if (inSet) { 1u64 } else { 0u64 })
-    val k = key & 511u64
-    if (map[k] == NONE32) {
-      map[k] = next
-      next = next + 1u64
+    if (inSet) { inCount[cls[b] & 255u64] = inCount[cls[b] & 255u64] +% 1u64 }
+  }
+  // a class splits when some but not all of its bytes are in the set (decided before any
+  // byte moves)
+  var moveTo = [NONE32; 256]
+  var splits = [false; 256]
+  for (c in 0u64 until 256u64) { splits[c] = c < ncls && inCount[c] > 0u64 && inCount[c] < size[c] }
+  var next = ncls
+  for (b in 0u64 until 256u64) {
+    val inSet = if (bm == NONE32) { b >= lo && b <= hi } else { bmHas(p, bm, b) }
+    val c = cls[b] & 255u64
+    if (inSet && splits[c] && next < 256u64) {
+      if (moveTo[c] == NONE32) {
+        moveTo[c] = next
+        size[next & 255u64] = 0u64
+        next = next + 1u64
+      }
+      val d = moveTo[c] & 255u64
+      cls[b] = d
+      size[c] = size[c] -% 1u64
+      size[d] = size[d] +% 1u64
     }
-    cls[b] = map[k] & 255u64
   }
   next
+}
+
+// Splits byte b into a class of its own, in O(1).
+fun isolate(cls: &mut Array<U64, 256>, size: &mut Array<U64, 256>, ncls: U64, b: U64): U64 {
+  val c = cls[b & 255u64] & 255u64
+  if (size[c] <= 1u64 || ncls >= 256u64) { return ncls }
+  size[c] = size[c] -% 1u64
+  cls[b & 255u64] = ncls & 255u64
+  size[ncls & 255u64] = 1u64
+  ncls + 1u64
 }
 
 // The byte classes of the forward NFA at `base` (nf states; bitmaps at `boff`): bytes in
@@ -369,16 +395,17 @@ fun refine(p: &Bytes, cls: &mut Array<U64, 256>, bm: U64, lo: U64, hi: U64): U64
 // P_REP; returns the number of classes.
 fun byteClasses(p: &mut Bytes, base: U64, nf: U64, boff: U64, looks: U64): U64 {
   var cls = [0u64; 256]
+  var size = [0u64; 256]
+  size[0] = 256u64
   var ncls = 1u64
-  var singles = [0u64, 0u64, 0u64, 0u64]
   if ((looks & LOOK_WORD_BITS) != 0u64) {
     // word bytes: [0-9A-Za-z_]
-    ncls = refine(p, cls, NONE32, 48u64, 57u64)
-    ncls = refine(p, cls, NONE32, 65u64, 90u64)
-    ncls = refine(p, cls, NONE32, 95u64, 95u64)
-    ncls = refine(p, cls, NONE32, 97u64, 122u64)
+    ncls = refine(p, cls, size, ncls, NONE32, 48u64, 57u64)
+    ncls = refine(p, cls, size, ncls, NONE32, 65u64, 90u64)
+    ncls = isolate(cls, size, ncls, 95u64)
+    ncls = refine(p, cls, size, ncls, NONE32, 97u64, 122u64)
   }
-  if ((looks & LOOK_LINE_BITS) != 0u64) { ncls = refine(p, cls, NONE32, 10u64, 10u64) }
+  if ((looks & LOOK_LINE_BITS) != 0u64) { ncls = isolate(cls, size, ncls, 10u64) }
   for (id in 0u64 until nf) {
     if (ncls < 256u64) {
       val at = base +% id *% NFA_STATE
@@ -386,16 +413,10 @@ fun byteClasses(p: &mut Bytes, base: U64, nf: U64, boff: U64, looks: U64): U64 {
       if (k == K_RANGE) {
         val lo = rd8(p, at +% 1u64)
         val hi = rd8(p, at +% 2u64)
-        if (lo == hi) {
-          val w = (lo >> 6) & 3u64
-          val bit = 1u64 << (lo & 63u64)
-          if ((singles[w] & bit) == 0u64) {
-            singles[w] = singles[w] | bit
-            ncls = refine(p, cls, NONE32, lo, hi)
-          }
-        } else if (!(lo == 0u64 && hi == 255u64)) { ncls = refine(p, cls, NONE32, lo, hi) }
+        if (lo == hi) { ncls = isolate(cls, size, ncls, lo) }
+        else if (!(lo == 0u64 && hi == 255u64)) { ncls = refine(p, cls, size, ncls, NONE32, lo, hi) }
       } else if (k == K_CLASS) {
-        ncls = refine(p, cls, boff +% rd32(p, at +% 8u64) *% BMP_SIZE, 0u64, 0u64)
+        ncls = refine(p, cls, size, ncls, boff +% rd32(p, at +% 8u64) *% BMP_SIZE, 0u64, 0u64)
       }
     }
   }

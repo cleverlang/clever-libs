@@ -53,6 +53,13 @@ fun copyBytes(dst: &mut Bytes, to: U64, src: &Bytes, from: U64, n: U64) {
 fun moveDown(b: &mut Bytes, to: U64, from: U64, n: U64) {
   if (to > from || from > b.len || n > b.len - from) { return }
   var i = 0u64
+  // 8 bytes at a time while the source stays ahead of the destination by 8 or more
+  if (from - to >= 8u64) {
+    while (i < n && n - i >= 8u64) decreases (n - i) {
+      b.storeLe64(to + i, b.loadLe64(from + i))
+      i = i + 8u64
+    }
+  }
   while (i < n) decreases (n - i) {
     b[to + i] = b[from + i]
     i = i + 1u64
@@ -62,6 +69,11 @@ fun moveDown(b: &mut Bytes, to: U64, from: U64, n: U64) {
 fun fillBytes(b: &mut Bytes, at: U64, n: U64, v: U8) {
   if (at > b.len || n > b.len - at) { return }
   var i = 0u64
+  val w = v.toU64() *% 0x0101010101010101u64
+  while (i < n && n - i >= 8u64) decreases (n - i) {
+    b.storeLe64(at + i, w)
+    i = i + 8u64
+  }
   while (i < n) decreases (n - i) {
     b[at + i] = v
     i = i + 1u64
