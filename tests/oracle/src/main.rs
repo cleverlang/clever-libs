@@ -241,10 +241,40 @@ impl Gen {
         (p, 0, hay)
     }
 
+    // Alternations of short strings, case-insensitive ones, mixed ones (the literal-set
+    // and case-folding searches).
+    fn litset_case(&mut self) -> (String, u32, Vec<u8>) {
+        let words = ["ab", "abc", "b", "ba", "Ab", "aB", "xyz", "a", "abcabc", "c-a", "zz", "bc", "abd", "aaaaaaaaab"];
+        let n = 1 + self.below(4);
+        let mut parts = Vec::new();
+        for _ in 0..n {
+            let w = words[self.below(words.len() as u64) as usize].to_string();
+            parts.push(match self.below(6) {
+                0 => format!("(?i:{})", w),
+                1 => format!("(?i:{}){}", &w[..1], &w[1..]),
+                _ => w,
+            });
+        }
+        let mut p = parts.join("|");
+        if self.below(3) == 0 {
+            p = format!("(?i){}", p);
+        }
+        if self.below(5) == 0 {
+            p = format!("(?:{}){}", p, self.pick(&["x", "\\b", "[a-c]+", ""]));
+        }
+        let alphabet: &[u8] = b"aAbBcCxyzZ- ";
+        let len = self.below(40) as usize;
+        let hay: Vec<u8> = (0..len).map(|_| alphabet[self.below(alphabet.len() as u64) as usize]).collect();
+        (p, 0, hay)
+    }
+
     fn case(&mut self) -> (String, u32, Vec<u8>) {
         self.names = 0;
         if self.below(4) == 0 {
             return self.inner_case();
+        }
+        if self.below(6) == 0 {
+            return self.litset_case();
         }
         let mut p = self.alt(0);
         if self.below(7) == 0 {

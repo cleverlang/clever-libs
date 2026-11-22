@@ -68,6 +68,7 @@ const PR_LITERAL: U64 = 2u64          // the pattern is exactly one literal (pre
 const PR_HAS_CAPS: U64 = 4u64         // explicit capture groups exist
 const PR_ANCHOR_END: U64 = 8u64       // every match ends at the end (`\z` on every path)
 const PR_REV_INNER: U64 = 16u64       // the reverse inner strategy applies (inner.clv)
+const PR_LITSET: U64 = 32u64          // an alternation of literals: the prefilter's matches are the matches
 
 const NONE32: U64 = 0xFFFFFFFFu64
 
@@ -113,7 +114,7 @@ const SL_NBASE: U64 = 13u64           // ... and its offset in the buffer
 const SL_REVERSE: U64 = 14u64         // ... 1 when it is the reverse NFA
 const SL_LOOKS: U64 = 15u64           // ... look-around kinds it uses
 const SL_ERR: U64 = 16u64             // first error of the NFA compiler (0: none)
-const SL_FOLD0: U64 = 17u64           // unused
+const SL_PFPROPS: U64 = 17u64         // PR_LITSET when the prefilter is the whole search
 const SL_DOT: U64 = 18u64             // `.` without and with (?s): SL_DOT, SL_DOT + 1
 const SL_PERL: U64 = 20u64            // \d \D \s \S \w \W: SL_PERL .. SL_PERL + 5
 const SL_CSTART: U64 = 26u64          // first item of the concatenation being parsed
