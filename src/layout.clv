@@ -51,6 +51,12 @@ const H_MINLEN: U64 = 88u64           // shortest match (NONE32 when it never ma
 const H_MAXLEN: U64 = 92u64           // longest match (NONE32 when unbounded)
 const H_PFLEN: U64 = 96u64            // bytes of the prefilter section
 const H_SLOTS: U64 = 100u64           // capture slots: 2 * groups
+const H_IOFF: U64 = 104u64            // reverse inner: the reverse NFA of the prefix before the
+const H_NI: U64 = 108u64              // inner literal (states, start, looks), and the inner
+const H_ISTART: U64 = 112u64          // literal's prefilter section
+const H_ILOOKS: U64 = 116u64
+const H_IPFOFF: U64 = 120u64
+const H_IPFLEN: U64 = 124u64
 const HDR_SIZE: U64 = 128u64
 
 const P_CLS: U64 = 128u64
@@ -61,16 +67,17 @@ const PR_ANCHOR_START: U64 = 1u64     // every match starts at 0 (`\A` on every 
 const PR_LITERAL: U64 = 2u64          // the pattern is exactly one literal (prefilter = match)
 const PR_HAS_CAPS: U64 = 4u64         // explicit capture groups exist
 const PR_ANCHOR_END: U64 = 8u64       // every match ends at the end (`\z` on every path)
+const PR_REV_INNER: U64 = 16u64       // the reverse inner strategy applies (inner.clv)
 
 const NONE32: U64 = 0xFFFFFFFFu64
 
 const NFA_STATE: U64 = 16u64
 const BMP_SIZE: U64 = 32u64
-const FINAL_MAX: U64 = P_DYN + MAX_BMP * BMP_SIZE + 2u64 * MAX_NFA * NFA_STATE + PF_MAX
+const FINAL_MAX: U64 = P_DYN + MAX_BMP * BMP_SIZE + 3u64 * MAX_NFA * NFA_STATE + 2u64 * PF_MAX
 
 // ---------------------------------------------------------------- compile scratch
 
-const S_BASE: U64 = 1572864u64        // 1.5 MiB, above FINAL_MAX
+const S_BASE: U64 = 2097152u64        // 2 MiB, above FINAL_MAX
 const S_SLOTS: U64 = S_BASE           // the compiler's state slots (SL_*), 64 U64s
 const S_HIR: U64 = S_BASE + 512u64
 const HIR_NODE: U64 = 32u64
@@ -133,13 +140,13 @@ const W_CLS: U64 = 256u64             // the program's byte classes, copied: 256
 const W_HDR_SIZE: U64 = 512u64
 
 // One lazy DFA cache
-const TRANS_CAP: U64 = 262144u64      // transitions (U32), a power of two
-const TRANS_MASK: U64 = 262143u64
-const MAX_DS: U64 = 16384u64          // DFA states
+const TRANS_CAP: U64 = 131072u64      // transitions (U32), a power of two
+const TRANS_MASK: U64 = 131071u64
+const MAX_DS: U64 = 8192u64           // DFA states
 const INFO_SIZE: U64 = 16u64
-const SET_CAP: U64 = 262144u64        // NFA ids stored for all DFA states (U32)
-const HASH_CAP: U64 = 32768u64        // state hash table (U32 entries: state index + 1)
-const HASH_MASK: U64 = 32767u64
+const SET_CAP: U64 = 131072u64        // NFA ids stored for all DFA states (U32)
+const HASH_CAP: U64 = 16384u64        // state hash table (U32 entries: state index + 1)
+const HASH_MASK: U64 = 16383u64
 const C_TRANS: U64 = 0u64
 const C_INFO: U64 = TRANS_CAP * 4u64
 const C_SETS: U64 = C_INFO + MAX_DS * INFO_SIZE
@@ -153,9 +160,10 @@ const CM_CLEARS: U64 = 2u64
 const CM_BYTES: U64 = 3u64            // bytes searched since the last clear (wrapping base)
 const CM_STRIDE2: U64 = 4u64
 
-const W_FWD: U64 = W_HDR_SIZE
-const W_REV: U64 = W_FWD + CACHE_SIZE
-const W_SS1: U64 = W_REV + CACHE_SIZE         // sparse set 1: dense then sparse, MAX_NFA U32 each
+const W_FWD: U64 = W_HDR_SIZE                 // the forward DFA's cache
+const W_REV: U64 = W_FWD + CACHE_SIZE         // the reverse DFA's
+const W_RI: U64 = W_REV + CACHE_SIZE          // the reverse inner prefix DFA's
+const W_SS1: U64 = W_RI + CACHE_SIZE         // sparse set 1: dense then sparse, MAX_NFA U32 each
 const W_SS2: U64 = W_SS1 + MAX_NFA * 8u64
 const W_STK: U64 = W_SS2 + MAX_NFA * 8u64     // closure stack: 2 * MAX_NFA U32 (+ slot restores)
 const W_PIKE: U64 = W_STK + MAX_NFA * 16u64   // PikeVM (pikevm.clv): sized by the program

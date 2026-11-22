@@ -82,8 +82,10 @@ fun cacheClear(ws: &mut Bytes, base: U64, s2: U64) {
 fun cachesInit(ws: &mut Bytes, s2: U64) {
   cacheClear(ws, W_FWD, s2)
   cacheClear(ws, W_REV, s2)
+  cacheClear(ws, W_RI, s2)
   setCm(ws, W_FWD, CM_CLEARS, 0u64)
   setCm(ws, W_REV, CM_CLEARS, 0u64)
+  setCm(ws, W_RI, CM_CLEARS, 0u64)
 }
 
 // ---------------------------------------------------------------- sparse sets
@@ -208,18 +210,20 @@ fun dValue(ws: &Bytes, base: U64, s2: U64, idx: U64): U64 {
     (if ((f & SF_START) != 0u64) { TAG_START } else { 0u64 })
 }
 
-// Program parameters of one direction
-fun dirNfa(prog: &Bytes, rev: Bool): (U64, U64, U64) =
-  if (rev) { (ph(prog, H_ROFF), ph(prog, H_NR), ph(prog, H_RLOOKS)) }
-  else { (ph(prog, H_FOFF), ph(prog, H_NF), ph(prog, H_FLOOKS)) }
+// The NFA of a cache: offset, states, looks (W_FWD: forward, W_REV: reverse, W_RI: the
+// reverse NFA of the reverse inner prefix)
+fun dirNfa(prog: &Bytes, base: U64): (U64, U64, U64) =
+  if (base == W_FWD) { (ph(prog, H_FOFF), ph(prog, H_NF), ph(prog, H_FLOOKS)) }
+  else if (base == W_REV) { (ph(prog, H_ROFF), ph(prog, H_NR), ph(prog, H_RLOOKS)) }
+  else { (ph(prog, H_IOFF), ph(prog, H_NI), ph(prog, H_ILOOKS)) }
 
 // Interns SS2[0..len) with flags; when the cache is full, clears it (or gives up, as
 // regex-automata's default does, after 3 clears when fewer than 10 bytes were searched
 // per state since the last clear) and interns again. The state's value, or GIVE_UP.
 // delta: bytes the current search has covered (CM_BYTES + delta: since the last clear).
-fun dAdd(ws: &mut Bytes, prog: &Bytes, base: U64, rev: Bool, flags: U64, len: U64, delta: U64): U64 {
+fun dAdd(ws: &mut Bytes, prog: &Bytes, base: U64, flags: U64, len: U64, delta: U64): U64 {
   val s2 = ph(prog, H_STRIDE2)
-  val (noff, nn, looks) = dirNfa(prog, rev)
+  val (noff, nn, looks) = dirNfa(prog, base)
   var idx = dIntern(ws, prog, base, noff, s2, flags, len)
   if (idx == NONE64) {
     val clears = cm(ws, base, CM_CLEARS)
@@ -237,10 +241,11 @@ fun dAdd(ws: &mut Bytes, prog: &Bytes, base: U64, rev: Bool, flags: U64, len: U6
 
 // determinize::next: the state after state `idx` reads class `cls` (byte b; cls == ncls is
 // the end of input). Caches the transition; returns its value or GIVE_UP.
-fun dNext(ws: &mut Bytes, prog: &Bytes, base: U64, rev: Bool, idx: U64, cls: U64, delta: U64): U64 {
+fun dNext(ws: &mut Bytes, prog: &Bytes, base: U64, idx: U64, cls: U64, delta: U64): U64 {
+  val rev = base != W_FWD
   val s2 = ph(prog, H_STRIDE2)
   val ncls = ph(prog, H_NCLS)
-  val (noff, nn, looks) = dirNfa(prog, rev)
+  val (noff, nn, looks) = dirNfa(prog, base)
   val boff = ph(prog, H_BOFF)
   val eoi = cls >= ncls
   val b = if (eoi) { 256u64 } else { rd8(prog, P_REP +% (cls & 255u64)) }
@@ -306,7 +311,7 @@ fun dNext(ws: &mut Bytes, prog: &Bytes, base: U64, rev: Bool, idx: U64, cls: U64
   if (isMatch) { nf = nf | SF_MATCH }
   if (len2 > 0u64 && (looks & LOOK_WORD_BITS) != 0u64 && isw) { nf = nf | SF_WORD }
   val clears = cm(ws, base, CM_CLEARS)
-  val v = dAdd(ws, prog, base, rev, nf, len2, delta)
+  val v = dAdd(ws, prog, base, nf, len2, delta)
   if (v == GIVE_UP) { return v }
   // the transition, unless a clear just emptied the cache (idx is then another state)
   if (cm(ws, base, CM_CLEARS) == clears) {
@@ -317,11 +322,11 @@ fun dNext(ws: &mut Bytes, prog: &Bytes, base: U64, rev: Bool, idx: U64, cls: U64
 
 // The start state (a value) for a search in direction rev, anchored or not, whose
 // look-behind is kind (ST_*). tagStart: tag it TAG_START (the prefilter's cue).
-fun dStart(ws: &mut Bytes, prog: &Bytes, base: U64, rev: Bool, anchored: Bool, kind: U64, tagStart: Bool): U64 {
+fun dStart(ws: &mut Bytes, prog: &Bytes, base: U64, anchored: Bool, kind: U64, tagStart: Bool): U64 {
   val key = (if (anchored) { 4u64 } else { 0u64 }) + (kind & 3u64)
   val cached = rd32(ws, base +% C_STARTS +% key *% 4u64)
   if (cached != 0u64) { return cached }
-  val (noff, nn, looks) = dirNfa(prog, rev)
+  val (noff, nn, looks) = dirNfa(prog, base)
   var have = 0u64
   var fromWord = false
   val line = (looks & LOOK_LINE_BITS) != 0u64
@@ -336,11 +341,12 @@ fun dStart(ws: &mut Bytes, prog: &Bytes, base: U64, rev: Bool, anchored: Bool, k
   } else if (kind == ST_WORD) {
     if (word) { fromWord = true }
   } else if (word) { have = have | (1u64 << LK_WSTART_HALF) }
-  val start = if (rev) { ph(prog, H_RSTART) } else if (anchored) { ph(prog, H_FSTART_A) } else { ph(prog, H_FSTART_U) }
+  val start = if (base == W_REV) { ph(prog, H_RSTART) } else if (base == W_RI) { ph(prog, H_ISTART) }
+    else if (anchored) { ph(prog, H_FSTART_A) } else { ph(prog, H_FSTART_U) }
   val len = dClosure(ws, prog, noff, nn, W_SS2, 0u64, start, have)
   var flags = (have & 0x3FFu64) << SF_HAVE_SHIFT
   if (fromWord) { flags = flags | SF_WORD }
-  var v = dAdd(ws, prog, base, rev, flags, len, 0u64)
+  var v = dAdd(ws, prog, base, flags, len, 0u64)
   if (v == GIVE_UP || v == TAG_DEAD) { return v }
   if (tagStart) {
     val s2 = ph(prog, H_STRIDE2)
@@ -394,7 +400,7 @@ fun dfaFwdRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: B
     if (p == NO_MATCH) { return (NO_MATCH, hay.len) }
     at = p
   }
-  var sid = dStart(ws, prog, W_FWD, false, anchored, startKindFwd(hay, at), usePf)
+  var sid = dStart(ws, prog, W_FWD, anchored, startKindFwd(hay, at), usePf)
   if (sid == GIVE_UP) { return (GIVE_UP, start) }
   var mat = NO_MATCH
   val end = hay.len
@@ -406,14 +412,17 @@ fun dfaFwdRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: B
     if (at >= end) { break }
     // the hot loop: untagged states, one masked table load per byte
     if (sid < SID_LIMIT) {
-      // a state whose only tag is TAG_MATCH stays in the loop: the match is recorded
+      // a state tagged only TAG_MATCH (or TAG_START once the prefilter is off) stays in
+      // the loop: a match is recorded there
+      val strip = if (usePf) { ~TAG_MATCH } else { ~(TAG_MATCH | TAG_START) }
       while (at < end) decreases (end - at) {
         val nx = ws.loadLe32(W_FWD + (sid + ws[W_CLS + hay[at].toU64()].toU64()) * 4u64).toU64()
         if (nx < SID_LIMIT) { sid = nx }
         else {
-          val plain = nx & ~TAG_MATCH
-          if (plain >= SID_LIMIT || earliest) { break }
-          mat = at
+          val plain = nx & strip
+          val isMat = (nx & TAG_MATCH) != 0u64
+          if (plain >= SID_LIMIT || (earliest && isMat)) { break }
+          if (isMat) { mat = at }
           sid = plain
         }
         at = at + 1u64
@@ -423,7 +432,7 @@ fun dfaFwdRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: B
     val c = rd8(ws, W_CLS +% rd8(hay, at))
     var nx = rd32(ws, transAt(W_FWD, (sid & ID_MASK) +% c))
     if (nx == TAG_UNKNOWN) {
-      nx = dNext(ws, prog, W_FWD, false, (sid & ID_MASK) >> (s2 & 15u64), c, at -% start)
+      nx = dNext(ws, prog, W_FWD, (sid & ID_MASK) >> (s2 & 15u64), c, at -% start)
       if (nx == GIVE_UP) { return (GIVE_UP, at) }
     }
     if ((nx & TAG_MATCH) != 0u64) {
@@ -441,7 +450,7 @@ fun dfaFwdRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: B
       if (p > at) {
         pfSkipped = pfSkipped +% (p - at)
         at = p
-        sid = dStart(ws, prog, W_FWD, false, false, startKindFwd(hay, at), true)
+        sid = dStart(ws, prog, W_FWD, false, startKindFwd(hay, at), true)
         if (sid == GIVE_UP) { return (GIVE_UP, at) }
       }
       // candidates closer than 8 bytes apart on average: the DFA alone is faster
@@ -451,7 +460,7 @@ fun dfaFwdRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: B
   // end of input: the end-of-input transition reports a match at the end
   var nx = rd32(ws, transAt(W_FWD, (sid & ID_MASK) +% eoiCls))
   if (nx == TAG_UNKNOWN) {
-    nx = dNext(ws, prog, W_FWD, false, (sid & ID_MASK) >> (s2 & 15u64), eoiCls, end -% start)
+    nx = dNext(ws, prog, W_FWD, (sid & ID_MASK) >> (s2 & 15u64), eoiCls, end -% start)
     if (nx == GIVE_UP) { return (GIVE_UP, end) }
   }
   if ((nx & TAG_MATCH) != 0u64) { mat = end }
@@ -471,7 +480,7 @@ fun dfaRevRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): 
   if (ws.len < WS_FIXED || end > hay.len || start > end) { return (GIVE_UP, end) }
   val s2 = ph(prog, H_STRIDE2)
   val eoiCls = ph(prog, H_NCLS)
-  var sid = dStart(ws, prog, W_REV, true, true, startKindRev(hay, end), false)
+  var sid = dStart(ws, prog, W_REV, true, startKindRev(hay, end), false)
   if (sid == GIVE_UP) { return (GIVE_UP, end) }
   var mat = NO_MATCH
   var at = end
@@ -489,7 +498,7 @@ fun dfaRevRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): 
       val c = rd8(ws, W_CLS +% rd8(hay, at))
       nx = rd32(ws, transAt(W_REV, (sid & ID_MASK) +% c))
       if (nx == TAG_UNKNOWN) {
-        nx = dNext(ws, prog, W_REV, true, (sid & ID_MASK) >> (s2 & 15u64), c, end -% at)
+        nx = dNext(ws, prog, W_REV, (sid & ID_MASK) >> (s2 & 15u64), c, end -% at)
         if (nx == GIVE_UP) { return (GIVE_UP, at) }
       }
       if ((nx & TAG_MATCH) != 0u64) { mat = at +% 1u64 }
@@ -501,7 +510,7 @@ fun dfaRevRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): 
   val c = if (start > 0u64 && start <= hay.len) { rd8(ws, W_CLS +% rd8(hay, start - 1u64)) } else { eoiCls }
   var nx = rd32(ws, transAt(W_REV, (sid & ID_MASK) +% c))
   if (nx == TAG_UNKNOWN) {
-    nx = dNext(ws, prog, W_REV, true, (sid & ID_MASK) >> (s2 & 15u64), c, end -% start)
+    nx = dNext(ws, prog, W_REV, (sid & ID_MASK) >> (s2 & 15u64), c, end -% start)
     if (nx == GIVE_UP) { return (GIVE_UP, start) }
   }
   if ((nx & TAG_MATCH) != 0u64) { mat = start }

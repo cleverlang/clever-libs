@@ -207,8 +207,45 @@ impl Gen {
         h
     }
 
+    // A concatenation around an inner literal (the shapes reverse-inner searches handle):
+    // prefix pieces, the literal, suffix pieces; captures and alternations sometimes.
+    fn inner_piece(&mut self) -> String {
+        let atom = self.pick(&["[a-c]", "[ab]", "\\w", "\\d", "[^@ ]", "[a-c0-9.-]", "x", "[[:alpha:]]", "\\s", ".", "a", "[^-]", "(?i)b"]).to_string();
+        let q = self.pick(&["+", "*", "{2}", "{1,3}", "?", "", "+?", "{0,2}"]);
+        let p = format!("{}{}", atom, q);
+        match self.below(8) {
+            0 => format!("({})", p),
+            1 => format!("(?:{}|{})", p, self.pick(&["a", "b", "\\d", "c+"])),
+            _ => p,
+        }
+    }
+
+    fn inner_case(&mut self) -> (String, u32, Vec<u8>) {
+        let mut p = String::new();
+        if self.below(4) == 0 {
+            p.push_str(self.pick(&["\\b", "^", "(?m)^", "\\B"]));
+        }
+        for _ in 0..1 + self.below(3) {
+            p.push_str(&self.inner_piece());
+        }
+        p.push_str(self.pick(&["@", "-", "x", "ab", "\\.", ":", "@@", "-x-", "zz"]));
+        for _ in 0..self.below(3) {
+            p.push_str(&self.inner_piece());
+        }
+        if self.below(5) == 0 {
+            p.push_str(self.pick(&["$", "\\b", "\\z"]));
+        }
+        let alphabet: &[u8] = b"aabbc0011@@--x..: \nzzA";
+        let n = self.below(48) as usize;
+        let hay: Vec<u8> = (0..n).map(|_| alphabet[self.below(alphabet.len() as u64) as usize]).collect();
+        (p, 0, hay)
+    }
+
     fn case(&mut self) -> (String, u32, Vec<u8>) {
         self.names = 0;
+        if self.below(4) == 0 {
+            return self.inner_case();
+        }
         let mut p = self.alt(0);
         if self.below(7) == 0 {
             p = self.mutate(&p);

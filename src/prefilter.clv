@@ -88,6 +88,11 @@ fun buildPrefilter(p: &mut Bytes, root: U64, off: U64): U64 {
     pfSet(p, off, PF_MEMMEM, litn, r1, r2, 0u64)
     return PF_HDR + litn
   }
+  buildLitPrefilter(p, root, off)
+}
+
+// The prefilter section at `off` for the prefix literals of the node: its length.
+fun buildLitPrefilter(p: &mut Bytes, root: U64, off: U64): U64 {
   pfSet(p, off, PF_NONE, 0u64, 0u64, 0u64, 0u64)
   if (!prefixLiterals(p, root)) { return PF_HDR }
   if (seqInf(p, 0u64)) { return PF_HDR }
@@ -412,9 +417,18 @@ fun findTeddy(hay: &Bytes, from: U64, prog: &Bytes, t: U64, n: U64, m: U64): U64
   NO_MATCH
 }
 
-// The prefilter of the program: the first candidate position >= from, or NO_MATCH.
-fun pfFind(prog: &Bytes, hay: &Bytes, from: U64): U64 {
-  val off = ph(prog, H_PFOFF)
+// regex-automata's Prefilter::is_fast: memchr and memmem searches, Teddy over at least 3
+// bytes; a byte set is not (its candidates come too often).
+fun pfFast(p: &Bytes, off: U64): Bool {
+  val k = rd32(p, off)
+  k == PF_BYTES || k == PF_MEMMEM || (k == PF_TEDDY && rd32(p, off +% 16u64) >= 3u64)
+}
+
+// The program's prefilter: the first candidate position >= from, or NO_MATCH.
+fun pfFind(prog: &Bytes, hay: &Bytes, from: U64): U64 = pfFindAt(prog, ph(prog, H_PFOFF), hay, from)
+
+// The prefilter whose section is at `off`.
+fun pfFindAt(prog: &Bytes, off: U64, hay: &Bytes, from: U64): U64 {
   val kind = rd32(prog, off)
   val n = rd32(prog, off +% 4u64)
   if (kind == PF_BYTES) {

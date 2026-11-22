@@ -1,0 +1,94 @@
+package regex
+
+// The bounded backtracker (regex-automata's backtrack::BoundedBacktracker): a depth-first
+// search of the NFA in priority order, which makes its first match the leftmost-first one,
+// with a bit per (state, position) so no pair is explored twice: O(states * span) time,
+// like the PikeVM, but far less work per step. The captures of a match the DFAs found are
+// computed here when states * (span + 1) bits fit in BT_BITS; otherwise by the PikeVM.
+//
+// It runs in the workspace scratch of the lazy DFAs' determinization (not in use once the
+// DFAs have answered): the visited bits over W_SS1 and W_SS2, the stack over W_STK (frames
+// of 16 bytes: a step (state, position) or a capture slot to restore).
+
+const BT_BITS: U64 = MAX_NFA * 16u64 * 8u64
+const BT_FRAMES: U64 = MAX_NFA
+const BT_RESTORE: U64 = 0x8000000000000000u64
+
+// Can a search over `span` bytes run here?
+// (span < BT_BITS and nf <= MAX_NFA: the product cannot wrap)
+fun btFits(nf: U64, span: U64): Bool = span < BT_BITS && nf <= MAX_NFA && nf *% (span +% 1u64) <= BT_BITS
+
+inline fun btPush(ws: &mut Bytes, sp: U64, w0: U64, w1: U64): U64 {
+  if (sp >= BT_FRAMES) { return sp +% 1u64 }
+  wr64(ws, W_STK +% sp *% 16u64, w0)
+  wr64(ws, W_STK +% sp *% 16u64 +% 8u64, w1)
+  sp + 1u64
+}
+
+// The leftmost-first match anchored at `start` within hay[start, end), with ns slots (the
+// current slots at pkCurr, the result at pkResult): 1 found, 0 none, 2 out of stack.
+fun backtrack(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64, ns: U64): U64 {
+  val nf = ph(prog, H_NF)
+  val foff = ph(prog, H_FOFF)
+  val boff = ph(prog, H_BOFF)
+  if (end > hay.len || start > end || !btFits(nf, end - start) || ns > 2u64 * MAX_GROUPS) { return 2u64 }
+  if (ws.len < W_PIKE || ws.len - W_PIKE < pikeSize(nf, ns)) { return 2u64 }
+  val width = (end - start) +% 1u64
+  val bits = nf *% width
+  fillBytes(ws, W_SS1, (bits +% 7u64) >> 3, 0u8)
+  val cur = pkCurr(nf, ns)
+  val res = pkResult(nf, ns)
+  for (i in 0u64 until ns) { wr64(ws, cur +% i *% 8u64, NONE64) }
+  var sp = btPush(ws, 0u64, ph(prog, H_FSTART_A), start)
+  var fuel = bits *% 2u64 +% 16u64
+  while (sp > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (sp > BT_FRAMES) { return 2u64 }
+    sp = sp - 1u64
+    val w0 = rd64(ws, W_STK +% sp *% 16u64)
+    val w1 = rd64(ws, W_STK +% sp *% 16u64 +% 8u64)
+    if ((w0 & BT_RESTORE) != 0u64) {
+      wr64(ws, cur +% (w0 & 0xFFFFu64) *% 8u64, w1)
+    } else {
+      var sid = w0
+      var at = w1
+      var inner = bits +% 1u64
+      while (inner > 0u64) decreases (inner) {
+        inner = inner - 1u64
+        if (sid >= nf || at < start || at > end) { break }
+        val bit = sid *% width +% (at - start)
+        val ba = W_SS1 +% (bit >> 3)
+        val mask = 1u64 << (bit & 7u64)
+        val have = rd8(ws, ba)
+        if ((have & mask) != 0u64) { break }
+        wr8(ws, ba, have | mask)
+        val sa = foff +% sid *% NFA_STATE
+        val k = rd8(prog, sa)
+        val next = rd32(prog, sa +% 4u64)
+        if (k == K_RANGE || k == K_CLASS) {
+          if (at >= end || !nfaAccepts(prog, sa, boff, hay[at].toU64())) { break }
+          sid = next
+          at = at + 1u64
+        } else if (k == K_LOOK) {
+          if (!lookHolds(hay, at, rd8(prog, sa +% 1u64))) { break }
+          sid = next
+        } else if (k == K_UNION) {
+          sp = btPush(ws, sp, rd32(prog, sa +% 8u64), at)
+          sid = next
+        } else if (k == K_CAP) {
+          val s = rd32(prog, sa +% 8u64)
+          if (s < ns) {
+            sp = btPush(ws, sp, BT_RESTORE | s, rd64(ws, cur +% s *% 8u64))
+            wr64(ws, cur +% s *% 8u64, at)
+          }
+          sid = next
+        } else if (k == K_EMPTY) { sid = next }
+        else if (k == K_MATCH) {
+          for (i in 0u64 until ns) { wr64(ws, res +% i *% 8u64, rd64(ws, cur +% i *% 8u64)) }
+          return 1u64
+        } else { break }
+      }
+    }
+  }
+  if (sp > 0u64) { 2u64 } else { 0u64 }
+}

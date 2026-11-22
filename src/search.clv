@@ -48,6 +48,10 @@ fun findAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U
   }
   val anch = (props & PR_ANCHOR_START) != 0u64
   if (anch && start > 0u64) { return (false, 0u64, 0u64) }
+  if ((props & PR_REV_INNER) != 0u64) {
+    val (st, s, e) = riFind(prog, hay, start, ws)
+    if (st != 2u64) { return (st == 1u64, s, e) }
+  }
   val e = dfaFwd(ws, prog, hay, start, anch, false)
   if (e == GIVE_UP) { return pikeFind(prog, hay, start, ws) }
   if (e == NO_MATCH) { return (false, 0u64, 0u64) }
@@ -64,6 +68,10 @@ fun isMatchAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): Bool {
   }
   val anch = (ph(prog, H_PROPS) & PR_ANCHOR_START) != 0u64
   if (anch && start > 0u64) { return false }
+  if ((ph(prog, H_PROPS) & PR_REV_INNER) != 0u64) {
+    val (st, s, e) = riFind(prog, hay, start, ws)
+    if (st != 2u64) { return st == 1u64 }
+  }
   val e = dfaFwd(ws, prog, hay, start, anch, true)
   if (e == GIVE_UP) { return pikeSearch(ws, prog, hay, start, hay.len, false, 2u64, true) }
   e != NO_MATCH
@@ -83,7 +91,10 @@ fun capturesAt(prog: &Bytes, hay: &Bytes, start: U64, slots: &mut Bytes, ws: &mu
     slots.storeLe64(8u64, e)
     return true
   }
-  if (!pikeSearch(ws, prog, hay, s, e, true, ns, false)) { return false }
+  // the bounded backtracker when its bits fit, the PikeVM otherwise
+  if (backtrack(ws, prog, hay, s, e, ns) != 1u64) {
+    if (!pikeSearch(ws, prog, hay, s, e, true, ns, false)) { return false }
+  }
   val r = pkResult(nf, ns)
   for (i in 0u64 until ns) { wr64(slots, i *% 8u64, rd64(ws, r +% i *% 8u64)) }
   true
@@ -105,7 +116,7 @@ fun findNext(prog: &Bytes, hay: &Bytes, at: U64, lastEnd: U64, ws: &mut Bytes): 
 // (H_MINLEN > 0): the forward search alone. (found, end).
 fun findEndAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64) {
   val props = ph(prog, H_PROPS)
-  if ((props & PR_LITERAL) != 0u64) {
+  if ((props & (PR_LITERAL | PR_REV_INNER)) != 0u64) {
     val (f, s, e) = findAt(prog, hay, start, ws)
     return (f, e)
   }

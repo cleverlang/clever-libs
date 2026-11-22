@@ -1,0 +1,328 @@
+package regex
+
+// The reverse inner strategy (regex-automata's meta::ReverseInner), for patterns whose
+// prefix has no fast prefilter but which require a literal inside, such as
+// `[a-z0-9._%+-]+@[a-z0-9.-]+` (the `@`) or `\d{4}-\d{2}-\d{2}` (the `-`):
+//
+//   1. find the next occurrence q of the inner literal (a fast prefilter);
+//   2. run the reverse DFA of the prefix P (everything before the literal) anchored at q:
+//      the leftmost start s of a match of P ending at q;
+//   3. run the forward DFA of the whole pattern anchored at s: the match end e.
+//   [s, e) is then the leftmost-first match.
+//
+// This is only sound when an earlier candidate can never confirm a later match than the
+// leftmost one; as in Rust, the strategy is used only when one of regex-automata's
+// conservative proofs (has_no_earlier_match) holds: the literal is one string that P
+// cannot contain, or P has a fixed length, or P has a class separating it from the
+// literals. When a reverse scan would go back past the previous candidate, or a candidate
+// falls inside the last forward scan, the search gives up on the strategy and runs the
+// ordinary one (Rust's two quadratic-behavior guards).
+//
+// The top-level concatenation and the split are found on the syntax tree; the prefix gets
+// its own reverse NFA (H_IOFF) and lazy DFA cache (W_RI), the literal its own prefilter
+// section (H_IPFOFF).
+
+const RI_LIST: U64 = S_MISC + 1024u64       // the flattened concatenation: up to 768 U32
+const RI_MAX: U64 = 768u64
+const QUADRATIC: U64 = 0xFFFFFFFFFFFFFFFDu64
+
+// ---------------------------------------------------------------- compile time
+
+fun uncapture(p: &Bytes, n0: U64): U64 {
+  var n = n0
+  var fuel = 1024u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (hKind(p, n) != H_CAP) { break }
+    n = hC(p, n)
+  }
+  n
+}
+
+// The elements of the top-level concatenation (captures removed, nested concatenations
+// spliced) into RI_LIST: their number, 0 when the pattern is not a concatenation.
+fun flattenTop(p: &mut Bytes, root: U64): U64 {
+  val top = uncapture(p, root)
+  if (hKind(p, top) != H_CAT) { return 0u64 }
+  // a stack of (concatenation, next child)
+  var stkN = [0u64; 32]
+  var stkI = [0u64; 32]
+  var sp = 1u64
+  stkN[0] = top
+  var n = 0u64
+  var fuel = 1u64 << 16
+  while (sp > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val k = (sp - 1u64) & 31u64
+    val cat = stkN[k]
+    val i = stkI[k]
+    if (i >= hB(p, cat)) { sp = sp - 1u64 }
+    else {
+      stkI[k] = i + 1u64
+      val c = uncapture(p, hChild(p, cat, i))
+      if (hKind(p, c) == H_CAT) {
+        if (sp >= 32u64) { return 0u64 }
+        stkN[sp & 31u64] = c
+        stkI[sp & 31u64] = 0u64
+        sp = sp + 1u64
+      } else {
+        if (n >= RI_MAX) { return 0u64 }
+        wr32(p, RI_LIST +% n *% 4u64, c)
+        n = n + 1u64
+      }
+    }
+  }
+  if (sp != 0u64) { 0u64 } else { n }
+}
+
+// A concatenation node of RI_LIST[from, to) (the element itself when there is one).
+fun concatOf(p: &mut Bytes, from: U64, to: U64): U64 {
+  if (to <= from) { return newEmpty(p, 0u64) }
+  if (to - from == 1u64) { return rd32(p, RI_LIST +% from *% 4u64) }
+  val first = slot(p, SL_NLIST)
+  var mn = 0u64
+  var mx = 0u64
+  for (i in from until to) {
+    val c = rd32(p, RI_LIST +% i *% 4u64)
+    if (!listPush(p, c)) { return rxErr(E_TOO_BIG) }
+    mn = lenAddMin(mn, hMin(p, c))
+    mx = lenAddMax(mx, hMax(p, c))
+  }
+  newNode(p, H_CAT, false, first, to - from, 0u64, mn, mx, 0u64)
+}
+
+// Can the tree consume byte b somewhere (prefix.rs's hir_can_consume_byte)? true when the
+// walk runs out of room (the conservative answer).
+fun canConsume(p: &Bytes, root: U64, b: U64): Bool {
+  var stk = [0u64; 64]
+  var sp = 1u64
+  stk[0] = root
+  var fuel = 1u64 << 16
+  while (sp > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    sp = sp - 1u64
+    val n = stk[sp & 63u64]
+    val k = hKind(p, n)
+    if (k == H_LIT) { if (hA(p, n) == b) { return true } }
+    else if (k == H_CLASS) { if (bmHas(p, bmAt(hA(p, n)), b)) { return true } }
+    else if (k == H_REP || k == H_CAP) {
+      if (sp >= 64u64) { return true }
+      stk[sp & 63u64] = hC(p, n)
+      sp = sp + 1u64
+    } else if (k == H_CAT || k == H_ALT) {
+      val cnt = hB(p, n)
+      if (cnt > 64u64 || sp +% cnt > 64u64) { return true }
+      for (i in 0u64 until cnt) {
+        stk[sp & 63u64] = hChild(p, n, i)
+        sp = sp +% 1u64
+      }
+    }
+  }
+  fuel == 0u64
+}
+
+// Is every byte the tree can consume outside the bitmap at `bm` (hir_is_disjoint_from_class)?
+fun disjointFrom(p: &Bytes, root: U64, bm: U64): Bool {
+  var stk = [0u64; 64]
+  var sp = 1u64
+  stk[0] = root
+  var fuel = 1u64 << 16
+  while (sp > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    sp = sp - 1u64
+    val n = stk[sp & 63u64]
+    val k = hKind(p, n)
+    if (k == H_LIT) { if (bmHas(p, bm, hA(p, n))) { return false } }
+    else if (k == H_CLASS) {
+      val c = bmAt(hA(p, n))
+      for (w in 0u64 until 4u64) { if ((rd64(p, c +% w *% 8u64) & rd64(p, bm +% w *% 8u64)) != 0u64) { return false } }
+    } else if (k == H_REP || k == H_CAP) {
+      if (sp >= 64u64) { return false }
+      stk[sp & 63u64] = hC(p, n)
+      sp = sp + 1u64
+    } else if (k == H_CAT || k == H_ALT) {
+      val cnt = hB(p, n)
+      if (cnt > 64u64 || sp +% cnt > 64u64) { return false }
+      for (i in 0u64 until cnt) {
+        stk[sp & 63u64] = hChild(p, n, i)
+        sp = sp +% 1u64
+      }
+    }
+  }
+  fuel > 0u64
+}
+
+// The class every match of the element must use (a class, or a class repeated at least
+// once), as a bitmap offset; NONE64 when there is none (prefix.rs's required_class).
+fun requiredClass(p: &Bytes, n0: U64): U64 {
+  val n = uncapture(p, n0)
+  if (hKind(p, n) == H_CLASS) { return bmAt(hA(p, n)) }
+  if (hKind(p, n) == H_REP && hA(p, n) > 0u64) {
+    val c = uncapture(p, hC(p, n))
+    if (hKind(p, c) == H_CLASS) { return bmAt(hA(p, c)) }
+  }
+  NONE64
+}
+
+// Does no literal of set 0 (the inner literals) use a byte of the bitmap?
+fun litsDisjoint(p: &Bytes, bm: U64): Bool {
+  for (i in 0u64 until seqCount(p, 0u64)) {
+    for (j in 0u64 until 8u64) {
+      if (j < litLen(p, 0u64, i) && bmHas(p, bm, litByte(p, 0u64, i, j))) { return false }
+    }
+  }
+  true
+}
+
+// prefix.rs's has_disjoint_class_separator_at, for element k of the concatenation `cat`
+fun separatorAt(p: &Bytes, cat: U64, k: U64): Bool {
+  val bm = requiredClass(p, hChild(p, cat, k))
+  if (bm == NONE64 || !litsDisjoint(p, bm)) { return false }
+  for (i in 0u64 until hB(p, cat)) {
+    if (i != k && !disjointFrom(p, hChild(p, cat, i), bm)) { return false }
+  }
+  true
+}
+
+// regex-automata's has_no_earlier_match for prefix P and the literals of set 0.
+fun noEarlierMatch(p: &Bytes, prefix: U64): Bool {
+  val n = seqCount(p, 0u64)
+  if (n == 0u64 || seqInf(p, 0u64)) { return false }
+  for (i in 0u64 until n) { if (litLen(p, 0u64, i) == 0u64) { return false } }
+  if (n == 1u64) {
+    var contains = true
+    for (j in 0u64 until 8u64) {
+      if (j < litLen(p, 0u64, 0u64) && !canConsume(p, prefix, litByte(p, 0u64, 0u64, j))) { contains = false }
+    }
+    if (!contains) { return true }
+  }
+  val mn = hMin(p, prefix)
+  if (mn != NONE32 && mn == hMax(p, prefix)) { return true }
+  // a class separator: the first or last element of P that consumes bytes
+  val cat = uncapture(p, prefix)
+  if (hKind(p, cat) != H_CAT || hB(p, cat) < 2u64) { return false }
+  val cnt = hB(p, cat)
+  var first = NONE64
+  var last = NONE64
+  for (i in 0u64 until cnt) {
+    if (hMax(p, hChild(p, cat, i)) != 0u64) {
+      if (first == NONE64) { first = i }
+      last = i
+    }
+  }
+  if (first == NONE64) { return false }
+  separatorAt(p, cat, last) || (first != last && separatorAt(p, cat, first))
+}
+
+// Sets up the reverse inner strategy for the tree at `root`, writing the prefix's
+// reverse NFA at `off` and the inner prefilter after it (header fields H_I*): the bytes
+// used (0: the strategy does not apply).
+fun buildReverseInner(p: &mut Bytes, root: U64, off: U64): U64 {
+  val n = flattenTop(p, root)
+  if (n < 2u64) { return 0u64 }
+  // the first element after the first with a fast prefilter (built at `off` to test it)
+  var split = 0u64
+  var lit = 0u64
+  var i = 1u64
+  while (i < n && split == 0u64) decreases (n - i) {
+    val c = rd32(p, RI_LIST +% i *% 4u64)
+    buildLitPrefilter(p, c, off)
+    if (pfFast(p, off)) {
+      split = i
+      lit = c
+      // the literals of the whole suffix, when they make a fast prefilter too
+      val suffix = concatOf(p, i, n)
+      if (isErr(suffix)) { return 0u64 }
+      buildLitPrefilter(p, suffix, off)
+      if (pfFast(p, off)) { lit = suffix }
+    }
+    i = i + 1u64
+  }
+  if (split == 0u64) { return 0u64 }
+  val prefix = concatOf(p, 0u64, split)
+  if (isErr(prefix)) { return 0u64 }
+  // set 0: the inner literals, as the prefilter uses them
+  if (!prefixLiterals(p, lit)) { return 0u64 }
+  seqMinimize(p)
+  if (!noEarlierMatch(p, prefix)) { return 0u64 }
+  val (ni, istart, iu, ilooks) = buildNfa(p, prefix, off, true)
+  if (isErr(ni) || ni > MAX_NFA) { return 0u64 }
+  val pfoff = off +% ni *% NFA_STATE
+  val pflen = buildLitPrefilter(p, lit, pfoff)
+  if (!pfFast(p, pfoff) || pflen > PF_MAX) { return 0u64 }
+  wr32(p, H_IOFF, off)
+  wr32(p, H_NI, ni)
+  wr32(p, H_ISTART, istart)
+  wr32(p, H_ILOOKS, ilooks)
+  wr32(p, H_IPFOFF, pfoff)
+  wr32(p, H_IPFLEN, pflen)
+  ni * NFA_STATE + pflen
+}
+
+// ---------------------------------------------------------------- run time
+
+// The reverse search of the prefix's DFA, anchored at `end`, down to `start`, giving up
+// (QUADRATIC) below minStart or when it reaches `start` still alive with a later match
+// (limited.rs's hybrid_try_search_half_rev): the leftmost start, NO_MATCH, GIVE_UP or
+// QUADRATIC.
+fun riReverse(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64, minStart: U64): U64 {
+  if (ws.len < WS_FIXED || end > hay.len || start > end) { return GIVE_UP }
+  val s2 = ph(prog, H_STRIDE2)
+  val eoiCls = ph(prog, H_NCLS)
+  var sid = dStart(ws, prog, W_RI, true, startKindRev(hay, end), false)
+  if (sid == GIVE_UP) { return GIVE_UP }
+  var mat = NO_MATCH
+  var at = end
+  var first = true
+  while (at > start) decreases (at) {
+    at = at - 1u64
+    if (!first && at < minStart) { return QUADRATIC }
+    first = false
+    val c = rd8(ws, W_CLS +% rd8(hay, at))
+    var nx = rd32(ws, transAt(W_RI, (sid & ID_MASK) +% c))
+    if (nx == TAG_UNKNOWN) {
+      nx = dNext(ws, prog, W_RI, (sid & ID_MASK) >> (s2 & 15u64), c, end -% at)
+      if (nx == GIVE_UP) { return GIVE_UP }
+    }
+    if ((nx & TAG_MATCH) != 0u64) { mat = at +% 1u64 }
+    if (nx == TAG_DEAD) { return mat }
+    sid = nx
+  }
+  val c = if (start > 0u64 && start <= hay.len) { rd8(ws, W_CLS +% rd8(hay, start - 1u64)) } else { eoiCls }
+  var nx = rd32(ws, transAt(W_RI, (sid & ID_MASK) +% c))
+  if (nx == TAG_UNKNOWN) {
+    nx = dNext(ws, prog, W_RI, (sid & ID_MASK) >> (s2 & 15u64), c, end -% start)
+    if (nx == GIVE_UP) { return GIVE_UP }
+  }
+  if ((nx & TAG_MATCH) != 0u64) { mat = start }
+  if (mat != NO_MATCH && mat > start) { return QUADRATIC }
+  mat
+}
+
+// strategy.rs's ReverseInner::try_search_full: (status, s, e), status 1 found, 0 none,
+// 2 the ordinary search must answer instead.
+fun riFind(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (U64, U64, U64) {
+  val pfoff = ph(prog, H_IPFOFF)
+  var from = start
+  var minMatchStart = 0u64
+  var minPreStart = 0u64
+  var fuel = hay.len +% 2u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val q = pfFindAt(prog, pfoff, hay, from)
+    if (q == NO_MATCH || q > hay.len) { return (0u64, 0u64, 0u64) }
+    if (q < minPreStart) { return (2u64, 0u64, 0u64) }
+    val s = riReverse(ws, prog, hay, start, q, minMatchStart)
+    if (s == GIVE_UP || s == QUADRATIC) { return (2u64, 0u64, 0u64) }
+    if (s != NO_MATCH) {
+      val (e, stop) = dfaFwdRun(ws, prog, hay, s, true, false)
+      if (e == GIVE_UP) { return (2u64, 0u64, 0u64) }
+      if (e != NO_MATCH) { return (1u64, s, e) }
+      minPreStart = stop
+    }
+    if (q >= hay.len) { return (0u64, 0u64, 0u64) }
+    from = q + 1u64
+    minMatchStart = q + 1u64
+  }
+  (2u64, 0u64, 0u64)
+}

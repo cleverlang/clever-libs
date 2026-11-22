@@ -21,6 +21,7 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   if (p.len < COMPILE_SIZE) { return rxErr(E_BUFFER) }
   val root = parse(p, pat, flags0)
   if (isErr(root)) { return root }
+  for (k in H_IOFF until HDR_SIZE) { wr8(p, k, 0u64) }
   val nbmp = slot(p, SL_NBMP)
   if (nbmp > MAX_BMP) { return rxErr(E_TOO_BIG) }
   val boff = P_DYN
@@ -44,9 +45,16 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   val pflen = buildPrefilter(p, root, pfoff)
   if (isErr(pflen)) { return pflen }
   if (pflen > PF_MAX) { return rxErr(E_TOO_BIG) }
-  val used = pfoff + pflen
+  var used = pfoff + pflen
   var props = 0u64
   if ((hAnch(p, root) & 1u64) != 0u64) { props = props | PR_ANCHOR_START }
+  else if (!pfFast(p, pfoff) && literalOnly(p, root) == 0u64) {
+    val ri = buildReverseInner(p, root, used)
+    if (ri > 0u64) {
+      props = props | PR_REV_INNER
+      used = used +% ri
+    }
+  }
   if ((hAnch(p, root) & 2u64) != 0u64) { props = props | PR_ANCHOR_END }
   if (ngroups > 1u64) { props = props | PR_HAS_CAPS }
   props = props | prefilterProps(p, root, pfoff, pflen)
@@ -73,7 +81,6 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   wr32(p, H_MAXLEN, hMax(p, root))
   wr32(p, H_PFLEN, pflen)
   wr32(p, H_SLOTS, ngroups * 2u64)
-  for (k in 104u64 until HDR_SIZE) { wr8(p, k, 0u64) }
   wr64(p, H_ID, progHash(p, used))
   used
 }
@@ -102,5 +109,13 @@ fun progOk(prog: &Bytes): Bool {
   if (nf * NFA_STATE > used - foff || nr * NFA_STATE > used - roff) { return false }
   if (nbmp * BMP_SIZE > used - boff || pflen > used - pfoff) { return false }
   if (ph(prog, H_NGROUPS) == 0u64 || ph(prog, H_NGROUPS) > MAX_GROUPS) { return false }
+  if ((ph(prog, H_PROPS) & PR_REV_INNER) != 0u64) {
+    val ioff = ph(prog, H_IOFF)
+    val ni = ph(prog, H_NI)
+    val ipf = ph(prog, H_IPFOFF)
+    val ipl = ph(prog, H_IPFLEN)
+    if (ni == 0u64 || ni > MAX_NFA || ioff > used || ni * NFA_STATE > used - ioff || ph(prog, H_ISTART) >= ni) { return false }
+    if (ipf > used || ipl > PF_MAX || ipl > used - ipf) { return false }
+  }
   ph(prog, H_FSTART_A) < nf && ph(prog, H_FSTART_U) < nf && ph(prog, H_RSTART) < nr
 }
