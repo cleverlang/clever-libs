@@ -4,3 +4,5 @@
 283f752961
 # (?R)a: CRLF mode is not implemented
 283f522961
+# a{40000}: over 32,768 NFA states (Rust limits by memory: 10 MiB)
+617b34303030307d
