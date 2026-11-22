@@ -1,0 +1,437 @@
+package zstd
+
+// Compression (RFC 8878, the encoder's side): frames of one input, blocks of up to 128 KiB,
+// and two match finders. Every frame records the content size; single-segment when the
+// content fits the level's window. Matches reference the frame's earlier bytes within the
+// window; the match tables hold positions + 1 (0: empty) as U32s, so inputs are below 2^32.
+
+// The parameters of a level for srcLen bytes: (greedy hash parser: 0, lazy hash chains: 1;
+// window log, hash log, chain log, search depth, minimum match, lazy steps). The logs
+// shrink with small inputs.
+fun levelParams(level: I32, srcLen: U64): (U64, U64, U64, U64, U64, U64, U64) {
+  val (strategy, wl, hl, cl, depth, mml, lazy) = levelTable(level)
+  // small inputs: tables of about the input's size (ZSTD_adjustCParams)
+  val need = highbit(srcLen | 1u64) + 1u64
+  val w = if (need < wl) { if (need < 10u64) { 10u64 } else { need } } else { wl }
+  val h = if (hl > w + 1u64) { w + 1u64 } else { hl }
+  val c = if (strategy == 0u64) { 0u64 } else if (cl > w) { w } else { cl }
+  (strategy, w, h, c, depth, mml, lazy)
+}
+
+fun levelTable(level: I32): (U64, U64, U64, U64, U64, U64, U64) {
+  val lv = if (level == 0i32) { 3i32 } else if (level > 19i32) { 19i32 } else { level }
+  if (lv <= 1i32) { (0u64, 19u64, 14u64, 0u64, 0u64, 6u64, 0u64) }
+  else if (lv == 2i32) { (0u64, 20u64, 16u64, 0u64, 0u64, 5u64, 0u64) }
+  else if (lv == 3i32) { (1u64, 20u64, 16u64, 17u64, 2u64, 5u64, 0u64) }
+  else if (lv == 4i32) { (1u64, 20u64, 17u64, 18u64, 4u64, 5u64, 0u64) }
+  else if (lv == 5i32) { (1u64, 20u64, 17u64, 18u64, 4u64, 5u64, 1u64) }
+  else if (lv == 6i32) { (1u64, 21u64, 18u64, 19u64, 8u64, 5u64, 1u64) }
+  else if (lv == 7i32) { (1u64, 21u64, 18u64, 19u64, 16u64, 5u64, 2u64) }
+  else if (lv == 8i32) { (1u64, 21u64, 18u64, 20u64, 32u64, 5u64, 2u64) }
+  else if (lv == 9i32) { (1u64, 22u64, 19u64, 20u64, 48u64, 5u64, 2u64) }
+  else if (lv <= 12i32) { (1u64, 22u64, 19u64, 21u64, 64u64, 4u64, 2u64) }
+  else if (lv <= 15i32) { (1u64, 22u64, 20u64, 22u64, 128u64, 4u64, 2u64) }
+  else { (1u64, 22u64, 20u64, 22u64, 512u64, 4u64, 2u64) }
+}
+
+// Workspace bytes for compressing srcLen bytes at `level` (ZSTD_estimateCCtxSize).
+fun cctxSize(level: I32, srcLen: U64): U64 {
+  val (s, w, h, c, d, m, l) = levelParams(level, srcLen)
+  cwSize(h, c)
+}
+
+// The hash of the `mml` (4..8) bytes at src[p..] in `hl` bits.
+inline fun hashAt(src: &Bytes, p: U64, mml: U64, hl: U64): U64 {
+  if (p > src.len || src.len - p < 8u64) { 0u64 }
+  else {
+    val v = src.loadLe64(p) << ((64u64 - 8u64 * (mml & 7u64)) & 63u64)
+    (v *% 0xCF1BBCDCB7A56463u64) >> ((64u64 - (hl & 31u64)) & 63u64)
+  }
+}
+
+// The 4 bytes at src[p..] as a U32, 0 past the end (guarded reads for the parsers).
+inline fun srcGet32(src: &Bytes, p: U64): U32 =
+  if (p <= src.len && src.len - p >= 4u64) { src.loadLe32(p) } else { 0u32 }
+inline fun srcGet8(src: &Bytes, p: U64): U8 = if (p < src.len) { src[p] } else { 0u8 }
+
+// The length of the common run of src[a..] and src[b..] (a < b), at most `limit` bytes
+// from b and never past src's end.
+fun matchLen(src: &Bytes, a: U64, b: U64, limit: U64): U64 {
+  if (a >= b || b > src.len || limit > src.len - b) { return 0u64 }
+  var n = 0u64
+  while (n <= limit && limit - n >= 8u64) decreases (limit - n) {
+    val x = src.loadLe64(a + n) ^ src.loadLe64(b + n)
+    if (x != 0u64) { return n + (ctz(x).toU64() >> 3) }
+    n = n + 8u64
+  }
+  while (n < limit) decreases (limit - n) {
+    if (src[a + n] != src[b + n]) { return n }
+    n = n + 1u64
+  }
+  n
+}
+
+// The match tables: 2^hl heads at CW_FIXED, 2^cl chain links after them.
+inline fun tabGet(cw: &Bytes, at: U64): U64 =
+  if (at <= cw.len && cw.len - at >= 4u64) { cw.loadLe32(at).toU64() } else { 0u64 }
+inline fun tabSet(cw: &mut Bytes, at: U64, v: U64) {
+  if (at <= cw.len && cw.len - at >= 4u64) { cw.storeLe32(at, (v & 0xFFFFFFFFu64).truncU32()) }
+}
+
+// Records sequence k: ll literals src[lit, lit + ll), a match of ml >= 3 bytes at offset
+// `off`, with the repeat offsets (r0, r1, r2) updated as the decoder will (§3.1.2.5):
+// the new ones, or the old ones when the sequence does not fit (the caller stops then).
+inline fun putSeq(cw: &mut Bytes, src: &Bytes, k: U64, nl: U64, lit: U64, ll: U64, ml: U64, off: U64,
+    r0: U64, r1: U64, r2: U64): (U64, U64, U64) {
+  if (cw.len < CW_FIXED || k >= SEQ_CAP || nl > LIT_CAP || ll > LIT_CAP - nl || lit > src.len || ll > src.len - lit ||
+      ml < 3u64 || ml > 0x20000u64 || off == 0u64 || off > 0xFFFF0000u64) {
+    (r0, r1, r2)
+  } else {
+    cw.sub(CW_LIT + nl, ll).copyFrom(src.sub(lit, ll))
+    val at = CW_SEQ + k * 12u64
+    cw.storeLe32(at, ll.truncU32())
+    cw.storeLe32(at + 4u64, (ml - 3u64).truncU32())
+    // offBase: a repeat offset 1..3 (which one depends on ll == 0), else offset + 3
+    var ob = off + 3u64
+    var n0 = off
+    var n1 = r0
+    var n2 = r1
+    if (ll > 0u64) {
+      if (off == r0) { ob = 1u64; n0 = r0; n1 = r1; n2 = r2 }
+      else if (off == r1) { ob = 2u64; n2 = r2 }
+      else if (off == r2) { ob = 3u64 }
+    } else {
+      if (off == r1) { ob = 1u64; n2 = r2 }
+      else if (off == r2) { ob = 2u64 }
+      else if (off == r0 -% 1u64) { ob = 3u64 }
+    }
+    cw.storeLe32(at + 8u64, (ob & 0xFFFFFFFFu64).truncU32())
+    (n0, n1, n2)
+  }
+}
+
+// The block's last literals src[anchor, be) after the nLit already at CW_LIT: the new count.
+fun putLastLiterals(cw: &mut Bytes, src: &Bytes, anchor: U64, be: U64, nLit: U64): U64 {
+  if (anchor >= be || be > src.len || cw.len < CW_FIXED || nLit > LIT_CAP || be - anchor > LIT_CAP - nLit) { return nLit }
+  val n = be - anchor
+  cw.sub(CW_LIT + nLit, n).copyFrom(src.sub(anchor, n))
+  nLit + n
+}
+
+// The greedy parser (ZSTD_compressBlock_fast's shape) over the block src[bs, be): matches
+// of at least `mml` bytes found through one hash table, the most recent offset tried first
+// one byte ahead; history back to `lo` (the window's start). Leaves the literals at CW_LIT
+// and the sequences at CW_SEQ: (sequences, literals, r0, r1, r2).
+fun parseFast(cw: &mut Bytes, src: &Bytes, bs: U64, be: U64, lo: U64, hl: U64, mml: U64,
+    r0i: U64, r1i: U64, r2i: U64): (U64, U64, U64, U64, U64) {
+  if (cw.len < CW_FIXED || bs > be || be > src.len || lo > bs || be - bs > LIT_CAP || hl > 22u64 ||
+      cw.len - CW_FIXED < (4u64 << hl) || be - bs < 9u64) {
+    return (0u64, 0u64, r0i, r1i, r2i)
+  }
+  val hmask = (1u64 << hl) - 1u64
+  var r0 = r0i
+  var r1 = r1i
+  var r2 = r2i
+  var nSeq = 0u64
+  var nLit = 0u64
+  var anchor = bs
+  var ip = bs
+  // the last position whose 8 bytes can be read inside the block
+  val ilimit = be - 8u64
+  while (ip < ilimit) decreases (be - ip) {
+    if (nSeq >= SEQ_CAP - 1u64 || anchor > ip || anchor < bs || nLit > ip - bs) { break }
+    val h = hashAt(src, ip, mml, hl) & hmask
+    val cand = tabGet(cw, CW_FIXED + h * 4u64)
+    tabSet(cw, CW_FIXED + h * 4u64, ip + 1u64)
+    // the most recent offset, one byte ahead; else the table's candidate
+    var mstart = ip
+    var off = 0u64
+    var ml = 0u64
+    val ip1 = ip + 1u64
+    if (r0 >= 1u64 && ip1 >= lo && r0 <= ip1 - lo && srcGet32(src, ip1) == srcGet32(src, ip1 - r0)) {
+      mstart = ip1
+      off = r0
+      ml = matchLen(src, ip1 - r0, ip1, be - ip1)
+    } else if (cand > lo && cand <= ip && srcGet32(src, cand - 1u64) == srcGet32(src, ip)) {
+      val c = cand - 1u64
+      off = ip - c
+      ml = matchLen(src, c, ip, be - ip)
+      // extend backwards into the literals
+      var s = c
+      for (k in 0u64 until 64u64) {
+        if (mstart <= anchor || s <= lo || ml >= 0x20000u64 || srcGet8(src, mstart - 1u64) != srcGet8(src, s - 1u64)) { break }
+        mstart = mstart - 1u64
+        s = s - 1u64
+        ml = ml + 1u64
+      }
+    }
+    if (ml < mml || ml < 4u64 || off == 0u64 || mstart < anchor || mstart > be || ml > be - mstart) {
+      // no match: skip faster the longer there has been none
+      val step = 1u64 + (((ip - anchor) >> 6) & 0xFFFFu64)
+      ip = if (step < ilimit - ip) { ip + step } else { ilimit }
+    } else {
+      val ll = mstart - anchor
+      val (a, b, c) = putSeq(cw, src, nSeq, nLit, anchor, ll, ml, off, r0, r1, r2)
+      r0 = a; r1 = b; r2 = c
+      if (ll > LIT_CAP - nLit) { break }
+      nSeq = nSeq + 1u64
+      nLit = nLit + ll
+      val next = mstart + ml
+      if (next <= ip) { break }
+      ip = next
+      anchor = next
+      // a position inside the match, for later matches
+      if (next - bs >= 2u64 && next <= ilimit) {
+        tabSet(cw, CW_FIXED + (hashAt(src, next - 2u64, mml, hl) & hmask) * 4u64, next - 1u64)
+      }
+    }
+  }
+  (nSeq, putLastLiterals(cw, src, anchor, be, nLit), r0, r1, r2)
+}
+
+// The longest match for src[ip..] (at most `limit` bytes) through the hash chains, at most
+// `depth` candidates back to `lo`: (length, offset). Inserts ip into the chains first.
+fun chainSearch(cw: &mut Bytes, src: &Bytes, ip: U64, lo: U64, limit: U64, hl: U64, cl: U64, depth: U64, mml: U64): (U64, U64) {
+  if (cw.len < CW_FIXED || ip > src.len || src.len - ip < 8u64 || limit > src.len - ip || hl > 22u64 || cl > 22u64) {
+    return (0u64, 0u64)
+  }
+  val heads = CW_FIXED
+  val chain = CW_FIXED + (4u64 << hl)
+  val hmask = (1u64 << hl) - 1u64
+  val cmask = (1u64 << cl) - 1u64
+  val h = hashAt(src, ip, mml, hl) & hmask
+  var cand = tabGet(cw, heads + h * 4u64)
+  tabSet(cw, chain + (ip & cmask) * 4u64, cand)
+  tabSet(cw, heads + h * 4u64, ip + 1u64)
+  var best = 0u64
+  var bestOff = 0u64
+  for (n in 0u64 until depth) {
+    if (cand <= lo || cand > ip || best > limit) { break }
+    val c = cand - 1u64
+    if (ip - c > cmask) { break }
+    // a candidate can only win if it matches one byte past the best so far
+    if (best < limit && srcGet8(src, c + best) == srcGet8(src, ip + best)) {
+      val l = matchLen(src, c, ip, limit)
+      if (l > best) { best = l; bestOff = ip - c }
+    }
+    cand = tabGet(cw, chain + (c & cmask) * 4u64)
+  }
+  (best, bestOff)
+}
+
+// A match's worth (libzstd's lazy heuristic): 4 per byte less the bits of its offset,
+// plus 64 so that it is never negative; ml < 2^18 and off < 2^32 here.
+inline fun matchScore(ml: U64, off: U64): U64 =
+  (ml & 0x3FFFFu64) * 4u64 + (64u64 - (highbit((off & 0xFFFFFFFFu64) + 1u64) & 63u64))
+
+// Does score a beat score b by more than `margin`?
+inline fun beats(a: U64, b: U64, margin: U64): Bool = a > b && a - b > margin
+
+// Inserts positions [from, to) into the hash chains (the parser skipped them: a match).
+fun chainInsert(cw: &mut Bytes, src: &Bytes, from: U64, to: U64, hl: U64, cl: U64, mml: U64) {
+  if (cw.len < CW_FIXED || hl > 22u64 || cl > 22u64 || to > src.len) { return }
+  val heads = CW_FIXED
+  val chain = CW_FIXED + (4u64 << hl)
+  val hmask = (1u64 << hl) - 1u64
+  val cmask = (1u64 << cl) - 1u64
+  var p = from
+  while (p < to && src.len - p >= 8u64) decreases (to - p) {
+    val h = hashAt(src, p, mml, hl) & hmask
+    tabSet(cw, chain + (p & cmask) * 4u64, tabGet(cw, heads + h * 4u64))
+    tabSet(cw, heads + h * 4u64, p + 1u64)
+    p = p + 1u64
+  }
+}
+
+// The lazy parser (ZSTD_compressBlock_lazy's shape) over the block src[bs, be): the longest
+// match through the hash chains, or the most recent offset; before taking a match, up to
+// `lazy` positions ahead are tried for a better one (libzstd's gain: 4 per byte, less the
+// offset's bits). Output as parseFast.
+fun parseLazy(cw: &mut Bytes, src: &Bytes, bs: U64, be: U64, lo: U64, hl: U64, cl: U64, depth: U64, mml: U64,
+    lazy: U64, r0i: U64, r1i: U64, r2i: U64): (U64, U64, U64, U64, U64) {
+  if (cw.len < CW_FIXED || bs > be || be > src.len || lo > bs || be - bs > LIT_CAP || hl > 22u64 || cl > 22u64 ||
+      cw.len - CW_FIXED < (4u64 << hl) + (4u64 << cl) || be - bs < 9u64) {
+    return (0u64, 0u64, r0i, r1i, r2i)
+  }
+  var r0 = r0i
+  var r1 = r1i
+  var r2 = r2i
+  var nSeq = 0u64
+  var nLit = 0u64
+  var anchor = bs
+  var ip = bs
+  var next = bs
+  val ilimit = be - 8u64
+  while (ip < ilimit) decreases (be - ip) {
+    if (nSeq >= SEQ_CAP - 1u64 || anchor > ip || anchor < bs || ip < lo || nLit > ip - bs) { break }
+    // insert what the last match skipped
+    if (next < ip) { chainInsert(cw, src, next, ip, hl, cl, mml) }
+    // the most recent offset at ip, then the chains
+    var ml = 0u64
+    var off = 0u64
+    var at = ip
+    if (r0 >= 1u64 && r0 <= ip - lo && srcGet32(src, ip) == srcGet32(src, ip - r0)) {
+      ml = matchLen(src, ip - r0, ip, be - ip)
+      off = r0
+    }
+    val (cml, coff) = chainSearch(cw, src, ip, lo, be - ip, hl, cl, depth, mml)
+    next = ip + 1u64
+    if (cml > ml && cml >= mml) {
+      // a repeat offset is cheap: keep it unless the new match scores clearly better
+      if (ml < 4u64 || beats(matchScore(cml, coff), matchScore(ml, 1u64), 1u64)) { ml = cml; off = coff }
+    }
+    if (ml < mml || ml < 4u64 || off == 0u64 || off > ip - lo || ml > be - ip) {
+      val step = 1u64 + (((ip - anchor) >> 8) & 0xFFFFu64)
+      ip = if (step < ilimit - ip) { ip + step } else { ilimit }
+    } else {
+      // lazy steps: a better match one byte further on
+      for (stepN in 0u64 until lazy) {
+        if (at >= ilimit || at < lo) { break }
+        val p = at + 1u64
+        val (l2, o2) = chainSearch(cw, src, p, lo, be - p, hl, cl, depth, mml)
+        next = p + 1u64
+        var rl = 0u64
+        if (r0 >= 1u64 && r0 <= p - lo && srcGet32(src, p) == srcGet32(src, p - r0)) { rl = matchLen(src, p - r0, p, be - p) }
+        val gain = matchScore(ml, off)
+        if (rl >= 4u64 && beats(matchScore(rl, 1u64), gain, 1u64)) { ml = rl; off = r0; at = p }
+        else if (l2 >= mml && o2 >= 1u64 && o2 <= p - lo && beats(matchScore(l2, o2), gain, 4u64)) { ml = l2; off = o2; at = p }
+        else { break }
+      }
+      // extend backwards into the literals
+      if (off <= at && at - off >= lo) {
+        var s = at - off
+        for (k in 0u64 until 64u64) {
+          if (at <= anchor || s <= lo || ml >= 0x20000u64 || srcGet8(src, at - 1u64) != srcGet8(src, s - 1u64)) { break }
+          at = at - 1u64
+          s = s - 1u64
+          ml = ml + 1u64
+        }
+      }
+      if (at < anchor || ml > be - at) { break }
+      val ll = at - anchor
+      val (a, b, c) = putSeq(cw, src, nSeq, nLit, anchor, ll, ml, off, r0, r1, r2)
+      r0 = a; r1 = b; r2 = c
+      if (ll > LIT_CAP - nLit) { break }
+      nSeq = nSeq + 1u64
+      nLit = nLit + ll
+      val nx = at + ml
+      if (nx <= ip) { break }
+      ip = nx
+      anchor = nx
+    }
+  }
+  (nSeq, putLastLiterals(cw, src, anchor, be, nLit), r0, r1, r2)
+}
+
+// The frame header (§3.1.1.1) for srcLen bytes at dst[0..]: its size, or an error. A
+// single segment when the content fits the window; the content size in the smallest field.
+fun writeFrameHeader(dst: &mut Bytes, srcLen: U64, wlog: U64, checksum: Bool): U64 {
+  if (dst.len < 22u64 || wlog < 10u64 || wlog > 30u64) { return zerr(ERR_DST_TOO_SMALL) }
+  val single = srcLen <= (1u64 << wlog)
+  val fcsCode = if (single && srcLen < 256u64) { 0u64 } else if (srcLen >= 256u64 && srcLen < 65792u64) { 1u64 }
+    else if (srcLen <= 0xFFFFFFFFu64) { 2u64 } else { 3u64 }
+  dst.storeLe32(0u64, ZSTD_MAGIC.truncU32())
+  dst[4u64] = ((fcsCode << 6) | (if (single) { 32u64 } else { 0u64 }) | (if (checksum) { 4u64 } else { 0u64 })).truncU8()
+  if (!single) { dst[5u64] = ((wlog - 10u64) << 3).truncU8() }
+  val p = if (single) { 5u64 } else { 6u64 }
+  if (fcsCode == 0u64) { dst[p] = (srcLen & 255u64).truncU8(); return p + 1u64 }
+  if (fcsCode == 1u64) { dst.storeLe16(p, ((srcLen -% 256u64) & 0xFFFFu64).truncU16()); return p + 2u64 }
+  if (fcsCode == 2u64) { dst.storeLe32(p, (srcLen & 0xFFFFFFFFu64).truncU32()); return p + 4u64 }
+  dst.storeLe64(p, srcLen)
+  p + 8u64
+}
+
+// Is src[a, b) one byte repeated?
+fun isRun(src: &Bytes, a: U64, b: U64): Bool {
+  if (a >= b || b > src.len) { return false }
+  val c = src[a]
+  for (i in a until b) { if (src[i] != c) { return false } }
+  true
+}
+
+// One block src[bs, be) to dst[op..]: (the new output position or an error; the repeat
+// offsets after it). RLE when one byte repeated, compressed when that is smaller, else raw;
+// the repeat offsets move only with a compressed block (the decoder sees no sequences in
+// the others).
+fun writeBlock(dst: &mut Bytes, src: &Bytes, cw: &mut Bytes, bs: U64, be: U64, last: Bool, lo: U64,
+    strategy: U64, hl: U64, cl: U64, depth: U64, mml: U64, lazy: U64, op: U64,
+    r0: U64, r1: U64, r2: U64): (U64, U64, U64, U64) {
+  if (bs > be || be > src.len || be - bs > LIT_CAP || op > dst.len || cw.len < CW_FIXED) {
+    return (zerr(ERR_GENERIC), r0, r1, r2)
+  }
+  val bl = be - bs
+  val lastBit = if (last) { 1u64 } else { 0u64 }
+  if (bl > 1u64 && isRun(src, bs, be)) {
+    if (dst.len - op < 4u64) { return (zerr(ERR_DST_TOO_SMALL), r0, r1, r2) }
+    val bh = lastBit | (1u64 << 1) | (bl << 3)
+    dst.storeLe16(op, (bh & 0xFFFFu64).truncU16())
+    dst[op + 2u64] = ((bh >> 16) & 255u64).truncU8()
+    dst[op + 3u64] = src[bs]
+    return (op + 4u64, r0, r1, r2)
+  }
+  if (bl >= 16u64) {
+    val (ns, nl, a, b, c) = if (strategy == 0u64) { parseFast(cw, src, bs, be, lo, hl, mml, r0, r1, r2) }
+      else { parseLazy(cw, src, bs, be, lo, hl, cl, depth, mml, lazy, r0, r1, r2) }
+    val body = encodeBlockBody(cw, nl, ns, bl)
+    if (body != BW_FULL && body < bl && body <= OUT_CAP) {
+      if (dst.len - op < 3u64 || dst.len - op - 3u64 < body) { return (zerr(ERR_DST_TOO_SMALL), r0, r1, r2) }
+      val bh = lastBit | (2u64 << 1) | (body << 3)
+      dst.storeLe16(op, (bh & 0xFFFFu64).truncU16())
+      dst[op + 2u64] = ((bh >> 16) & 255u64).truncU8()
+      dst.sub(op + 3u64, body).copyFrom(cw.sub(CW_OUT, body))
+      return (op + 3u64 + body, a, b, c)
+    }
+  }
+  if (dst.len - op < 3u64 || dst.len - op - 3u64 < bl) { return (zerr(ERR_DST_TOO_SMALL), r0, r1, r2) }
+  val bh = lastBit | (bl << 3)
+  dst.storeLe16(op, (bh & 0xFFFFu64).truncU16())
+  dst[op + 2u64] = ((bh >> 16) & 255u64).truncU8()
+  dst.sub(op + 3u64, bl).copyFrom(src.sub(bs, bl))
+  (op + 3u64 + bl, r0, r1, r2)
+}
+
+// Compresses src into dst as one frame (ZSTD_compressCCtx): the frame's size, or an error.
+// cw: at least cctxSize(level, src.len) bytes, contents irrelevant.
+fun compressWs(dst: &mut Bytes, src: &Bytes, level: I32, checksum: Bool, cw: &mut Bytes): U64 {
+  if (src.len >= 0xFFFFFFF0u64) { return zerr(ERR_PARAMETER_OUT_OF_BOUND) }
+  val (strategy, wl, h, c, depth, mml, lazy) = levelParams(level, src.len)
+  val hl = h & 31u64
+  val cl = c & 31u64
+  if (hl > 22u64 || cl > 22u64 || wl > 30u64 || cw.len < CW_FIXED) { return zerr(ERR_GENERIC) }
+  // empty match tables
+  val tables = (4u64 << hl) + (if (strategy == 0u64) { 0u64 } else { 4u64 << cl })
+  if (tables > cw.len - CW_FIXED) { return zerr(ERR_WORKSPACE_TOO_SMALL) }
+  cw.sub(CW_FIXED, tables).fill(0u8)
+  val hs = writeFrameHeader(dst, src.len, wl, checksum)
+  if (isError(hs)) { return hs }
+  var op = hs
+  var r0 = 1u64
+  var r1 = 4u64
+  var r2 = 8u64
+  val window = 1u64 << wl
+  // the blocks (one, empty, for an empty input)
+  val nBlocks = if (src.len == 0u64) { 1u64 } else { (src.len + LIT_CAP - 1u64) / LIT_CAP }
+  for (k in 0u64 until nBlocks) {
+    val bs = k * LIT_CAP
+    if (bs > src.len) { return zerr(ERR_GENERIC) }
+    val bl = if (src.len - bs < LIT_CAP) { src.len - bs } else { LIT_CAP }
+    val lo = if (bs > window) { bs - window } else { 0u64 }
+    val (r, a, b, cc) = writeBlock(dst, src, cw, bs, bs + bl, k + 1u64 == nBlocks, lo, strategy, hl, cl, depth, mml,
+      lazy, op, r0, r1, r2)
+    if (isError(r)) { return r }
+    op = r
+    r0 = a; r1 = b; r2 = cc
+  }
+  if (checksum) {
+    if (op > dst.len || dst.len - op < 4u64) { return zerr(ERR_DST_TOO_SMALL) }
+    dst.storeLe32(op, (xxh64(src, 0u64) & 0xFFFFFFFFu64).truncU32())
+    op = op + 4u64
+  }
+  op
+}
+
+// ZSTD_COMPRESSBOUND: the most a frame of n bytes takes.
+fun compressBound(n: U64): U64 {
+  if (n >= 0xFF00FF00FF00FF00u64) { return 0u64 }
+  n + (n >> 8) + (if (n < 131072u64) { (131072u64 - n) >> 11 } else { 0u64 })
+}

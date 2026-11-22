@@ -36,3 +36,29 @@ export fun clever_zstd_is_error(r: U64): Bool = isError(r)
 
 @noabort(strict)
 export fun clever_zstd_error_code(r: U64): U64 = errorCode(r)
+
+// ---------------------------------------------------------------- compression
+//
+//   clever_zstd_compress_bound(n)                           ZSTD_compressBound
+//   clever_zstd_cctx_size(level, n)                         workspace bytes for n bytes at level
+//   clever_zstd_compress_ws(dst, .., src, .., level,        ZSTD_compressCCtx with a caller-owned
+//                           checksum, ws, ..)               workspace, no allocation
+//   clever_zstd_compress(dst, .., src, .., level)           ZSTD_compress (no checksum)
+//
+// Levels 1..19 (0 is 3, negative ones are 1, above 19 is 19); a frame of the whole input,
+// with its content size, an optional content checksum. Compression is `@noabort` as well:
+// the workspace entry strictly, the allocating one excluding its allocation.
+
+export fun clever_zstd_compress_bound(n: U64): U64 = compressBound(n)
+
+export fun clever_zstd_cctx_size(level: I32, n: U64): U64 = cctxSize(level, n)
+
+@noabort(strict)
+export fun clever_zstd_compress_ws(dst: &mut Bytes, src: &Bytes, level: I32, checksum: Bool, ws: &mut Bytes): U64 =
+  compressWs(dst, src, level, checksum, ws)
+
+@noabort
+export fun clever_zstd_compress(dst: &mut Bytes, src: &Bytes, level: I32): U64 {
+  var ws = Bytes.zeros(cctxSize(level, src.len))
+  compressWs(dst, src, level, false, ws)
+}

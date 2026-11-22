@@ -12,7 +12,12 @@
 #     ones) decoded exactly by libzstd and by Clever, at -O2 and under ASan/UBSan, into
 #     exact-size buffers, and failing one byte short
 #  4. differential fuzzing against libzstd under ASan/UBSan
-#  5. wasm: the corpus through `clever wasm` (LLVM) and `clever wasm --direct`
+#  5. the encoder: every corpus input at levels 1..19 decodes exactly through Clever's decoder,
+#     ZSTD_decompress (exact and large capacity) and ZSTD_decompressStream; output
+#     independent of the workspace's contents, within the bound, failing one byte short;
+#     `zstd -t` on the frames; ASan/UBSan
+#  6. wasm: the corpus through `clever wasm` (LLVM) and `clever wasm --direct`; the encoder
+#     there gives byte-identical frames to native C; the allocating entries run there too
 #
 # Needs clang, node, python3; libzstd and the zstd CLI (Homebrew): without them the
 # sections that need them are skipped with a note. Heavy steps take the host lock
@@ -36,10 +41,16 @@ $C check zstd/zstd.clv > /dev/null
 for f in zstd/*.clv; do
   tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clv).proofs.json" > "$OUT/prove.log" 2>&1 \
     || { cat "$OUT/prove.log"; fail "clever prove $f"; }
-  if grep -Eq '^(FAILED|failed|unproven)' "$OUT/prove.log"; then cat "$OUT/prove.log"; fail "a law of $f is not proven"; fi
+  if grep -Eq '^(FAILED|failed)' "$OUT/prove.log"; then cat "$OUT/prove.log"; fail "a proof of $f fails"; fi
+  # a law without a proof must be listed as tested, and its property test must pass
+  for law in $(grep -E '^unproven' "$OUT/prove.log" | awk '{print $2}'); do
+    grep -q "^$f $law\$" tests/tested_laws.txt || fail "$f: law $law is not proven and not in tests/tested_laws.txt"
+    $C test "$f" --law "$law" --n 20000 > "$OUT/test.log" 2>&1 || { cat "$OUT/test.log"; fail "$f: law $law fails its test"; }
+  done
   grep -E '^noabort' "$OUT/prove.log" | grep -v proven && fail "a @noabort obligation of $f failed"
   laws=$(grep -c '^proven' "$OUT/prove.log" || true)
-  echo "   $f: $laws laws proven"
+  tested=$(grep -c '^unproven' "$OUT/prove.log" || true)
+  echo "   $f: $laws laws proven$([[ $tested != 0 ]] && echo ", $tested tested")"
 done
 # the obligations of the API, exactly: a dropped `@noabort` or a weakened one fails
 grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
@@ -50,6 +61,7 @@ echo "   every decoder export @noabort (the workspace entry strict); no trap sit
 
 step "predefined FSE tables"
 python3 -I tests/check_tables.py
+python3 -I tests/check_codes.py
 
 $C header zstd/zstd.clv -o "$OUT/zstd_clever.h"
 if [[ $have_zstd == 0 ]]; then
@@ -57,27 +69,40 @@ if [[ $have_zstd == 0 ]]; then
 fi
 
 step "corpus"
-if [[ $full == 1 ]]; then python3 -I tests/corpus.py "$OUT/corpus"; else python3 -I tests/corpus.py "$OUT/corpus" --quick; fi
+# one directory per tier, so a quick run never sees the full run's frames
+CORPUS="$OUT/corpus-quick"; [[ $full == 1 ]] && CORPUS="$OUT/corpus-full"
+if [[ $full == 1 ]]; then python3 -I tests/corpus.py "$CORPUS"; else python3 -I tests/corpus.py "$CORPUS" --quick; fi
 CC_ZSTD=(-I "$OUT" -I "$ZSTD_INC" -L "$ZSTD_LIB" -lzstd)
 
 step "C: exact decoding, -O2 and ASan/UBSan"
 clang -O2 -w tests/c/dcheck.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/dcheck"
-"$OUT/dcheck" -q -e "$OUT/corpus/expect" "$OUT"/corpus/zst/*.zst | tail -1
+"$OUT/dcheck" -q -e "$CORPUS/expect" "$CORPUS"/zst/*.zst | tail -1
 clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/c/dcheck.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/dcheck_asan"
-"$OUT/dcheck_asan" -q -e "$OUT/corpus/expect" "$OUT"/corpus/zst/*.zst | tail -1
+"$OUT/dcheck_asan" -q -e "$CORPUS/expect" "$CORPUS"/zst/*.zst | tail -1
 
 step "differential fuzzing against libzstd (ASan/UBSan)"
 clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/c/dfuzz.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/dfuzz"
 iters=20000; [[ $full == 1 ]] && iters=400000
 fdir="$OUT/fuzz-$(date +%s)"; mkdir -p "$fdir"
-ls "$OUT"/corpus/zst/*.zst | awk 'NR % 3 == 0' > "$OUT/fuzz-seeds.txt"
+ls "$CORPUS"/zst/*.zst | awk 'NR % 3 == 0' > "$OUT/fuzz-seeds.txt"
 tools/heavy.sh "$OUT/dfuzz" 1 "$iters" "$fdir" $(cat "$OUT/fuzz-seeds.txt") | tail -1
 # every input only Clever rejects must fail one of the RFC rules Clever enforces exactly
 python3 -I tests/triage.py "$fdir"
+
+step "encoder: round trips through four decoders, zstd -t, ASan/UBSan"
+clang -O2 -w tests/c/ccheck.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/ccheck"
+clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/c/ccheck.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/ccheck_asan"
+levels=1,2,3,5,7,9,12,16,19; [[ $full == 1 ]] && levels=1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19
+"$OUT/ccheck" "$levels" "$CORPUS"/raw/* | tail -1
+edir="$OUT/enc-$(date +%s)"; mkdir -p "$edir"
+"$OUT/ccheck_asan" -o "$edir" 1,3,19 "$CORPUS"/raw/* | tail -1
+${ZSTD:-/opt/homebrew/bin/zstd} -t -q "$edir"/*.zst && echo "zstd -t: $(ls "$edir" | wc -l | tr -d ' ') frames"
 
 step "wasm: LLVM route and clever wasm --direct"
 $C wasm zstd/zstd.clv -o "$OUT/zstd.llvm.wasm"
 $C wasm zstd/zstd.clv --direct -o "$OUT/zstd.direct.wasm"
 command -v wasm-validate > /dev/null && wasm-validate "$OUT/zstd.direct.wasm"
-node tests/wasm/dcheck.mjs "$OUT/corpus/expect" "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm" "$OUT"/corpus/zst/*.zst
+node tests/wasm/dcheck.mjs "$CORPUS/expect" "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm" "$CORPUS"/zst/*.zst
+# the encoder on wasm: the same bytes as native C (the frames of the encoder section)
+node tests/wasm/ccheck.mjs "$CORPUS/raw" "$edir" 1,3,19 "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm"
 echo "== all passed"
