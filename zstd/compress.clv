@@ -508,7 +508,10 @@ fun writeBlock(dst: &mut Bytes, src: &Bytes, cw: &mut Bytes, bs: U64, be: U64, l
     return (op + 4u64, r0, r1, r2)
   }
   if (bl >= 16u64) {
-    val (ns, nl, a, b, c) = if (strategy == 0u64) { parseFast(cw, src, bs, be, lo, hl, mml, r0, r1, r2) }
+    // the usual table logs take the instances with them as constants (parsers_fixed.clv)
+    val (ns, nl, a, b, c) = if (strategy == 0u64 && hl == 14u64 && mml == 6u64) { parseFast14(cw, src, bs, be, lo, r0, r1, r2) }
+      else if (strategy == 0u64) { parseFast(cw, src, bs, be, lo, hl, mml, r0, r1, r2) }
+      else if (strategy == 2u64 && hl == 17u64 && cl == 16u64 && mml == 5u64) { parseDouble17(cw, src, bs, be, lo, r0, r1, r2) }
       else if (strategy == 2u64) { parseDouble(cw, src, bs, be, lo, hl, cl, mml, r0, r1, r2) }
       else { parseLazy(cw, src, bs, be, lo, hl, cl, depth, mml, lazy, r0, r1, r2) }
     val body = encodeBlockBody(cw, nl, ns, bl)

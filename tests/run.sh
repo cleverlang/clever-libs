@@ -4,7 +4,8 @@
 #   tests/run.sh            the fast tier: about a minute once proofs are cached
 #   tests/run.sh --full     a larger corpus (every level, MiB inputs) and longer fuzzing
 #
-#  1. obligations: `clever check`; `clever prove` of every module (laws proven, cached in
+#  1. obligations: `clever check`; zstd/parsers_fixed.clv is what tools/gen_parsers.py makes
+#     of compress.clv; `clever prove` of every module (laws proven, cached in
 #     out/prove-cache) and of the API (`@noabort` on every decoder export, strict where
 #     it says so); `clever c --require-noabort`; no trap site left (tools/sites.py)
 #  2. the predefined FSE tables against tests/vectors (interpreter); the encoder's sequence
@@ -45,6 +46,7 @@ have_zstd=1
 
 step "obligations"
 $C check zstd/zstd.clv > /dev/null
+python3 -I tools/gen_parsers.py --check > /dev/null || fail "zstd/parsers_fixed.clv is stale: run tools/gen_parsers.py"
 for f in zstd/*.clv; do
   tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clv).proofs.json" > "$OUT/prove.log" 2>&1 \
     || { cat "$OUT/prove.log"; fail "clever prove $f"; }
