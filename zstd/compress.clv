@@ -22,8 +22,8 @@ fun levelTable(level: I32): (U64, U64, U64, U64, U64, U64, U64) {
   val lv = if (level == 0i32) { 3i32 } else if (level > 19i32) { 19i32 } else { level }
   if (lv <= 1i32) { (0u64, 19u64, 14u64, 0u64, 0u64, 6u64, 0u64) }
   else if (lv == 2i32) { (0u64, 20u64, 16u64, 0u64, 0u64, 5u64, 0u64) }
-  else if (lv == 3i32) { (1u64, 20u64, 16u64, 17u64, 2u64, 5u64, 0u64) }
-  else if (lv == 4i32) { (1u64, 20u64, 17u64, 18u64, 4u64, 5u64, 0u64) }
+  else if (lv == 3i32) { (2u64, 21u64, 17u64, 16u64, 0u64, 5u64, 0u64) }
+  else if (lv == 4i32) { (2u64, 21u64, 18u64, 18u64, 0u64, 5u64, 0u64) }
   else if (lv == 5i32) { (1u64, 20u64, 17u64, 18u64, 4u64, 5u64, 1u64) }
   else if (lv == 6i32) { (1u64, 21u64, 18u64, 19u64, 8u64, 5u64, 1u64) }
   else if (lv == 7i32) { (1u64, 21u64, 18u64, 19u64, 16u64, 5u64, 2u64) }
@@ -54,6 +54,8 @@ inline fun hashAt(src: &Bytes, p: U64, mml: U64, hl: U64): U64 {
 inline fun srcGet32(src: &Bytes, p: U64): U32 =
   if (p <= src.len && src.len - p >= 4u64) { src.loadLe32(p) } else { 0u32 }
 inline fun srcGet8(src: &Bytes, p: U64): U8 = if (p < src.len) { src[p] } else { 0u8 }
+inline fun srcGet64(src: &Bytes, p: U64): U64 =
+  if (p <= src.len && src.len - p >= 8u64) { src.loadLe64(p) } else { 0u64 }
 
 // The length of the common run of src[a..] and src[b..] (a < b), at most `limit` bytes
 // from b and never past src's end.
@@ -203,6 +205,101 @@ fun parseFast(cw: &mut Bytes, src: &Bytes, bs: U64, be: U64, lo: U64, hl: U64, m
         tabSet(cw, CW_FIXED + (hashAt(src, next - 2u64, mml, hl) & hmask) * 4u64, next - 1u64)
       }
     }
+  }
+  (nSeq, putLastLiterals(cw, src, anchor, be, nLit), r0, r1, r2)
+}
+
+// The double-hash parser (ZSTD_compressBlock_doubleFast's shape) over src[bs, be): an
+// 8-byte hash (2^hl entries at CW_FIXED) finds long matches, an mml-byte hash (2^cl
+// entries after it) short ones, and a short match gives way to a long one at ip + 1.
+// The most recent offset is tried first, at ip + 1. Returns as parseFast.
+fun parseDouble(cw: &mut Bytes, src: &Bytes, bs: U64, be: U64, lo: U64, hl: U64, cl: U64, mml: U64,
+    r0i: U64, r1i: U64, r2i: U64): (U64, U64, U64, U64, U64) {
+  if (cw.len < CW_FIXED || bs > be || be > src.len || lo > bs || be - bs > LIT_CAP || hl > 22u64 || cl > 22u64 ||
+      cw.len - CW_FIXED < (4u64 << hl) + (4u64 << cl) || be - bs < 16u64) {
+    return (0u64, 0u64, r0i, r1i, r2i)
+  }
+  val lmask = (1u64 << hl) - 1u64
+  val smask = (1u64 << cl) - 1u64
+  val stab = CW_FIXED + (4u64 << hl)
+  var r0 = r0i
+  var r1 = r1i
+  var r2 = r2i
+  var nSeq = 0u64
+  var nLit = 0u64
+  var anchor = bs
+  var ip = bs
+  val ilimit = be - 9u64
+  while (ip < ilimit) decreases (be - ip) {
+    if (nSeq >= SEQ_CAP - 1u64 || anchor > ip || anchor < bs || nLit > ip - bs || ip < lo) { break }
+    val w = src.loadLe64(ip)
+    val ip1 = ip + 1u64
+    val w1 = src.loadLe64(ip1)
+    val hL = hashWord(w, 8u64, hl) & lmask
+    val hS = hashWord(w, mml, cl) & smask
+    val hL1 = hashWord(w1, 8u64, hl) & lmask
+    val cL = tabGet(cw, CW_FIXED + hL * 4u64)
+    val cS = tabGet(cw, stab + hS * 4u64)
+    val cL1 = tabGet(cw, CW_FIXED + hL1 * 4u64)
+    tabSet(cw, CW_FIXED + hL * 4u64, ip + 1u64)
+    tabSet(cw, stab + hS * 4u64, ip + 1u64)
+    var mstart = ip
+    var off = 0u64
+    var ml = 0u64
+    var nip = ip
+    if (r0 >= 1u64 && r0 <= ip1 - lo && srcGet32(src, ip1 - r0).toU64() == (w1 & 0xFFFFFFFFu64)) {
+      mstart = ip1
+      off = r0
+      ml = matchLen(src, ip1 - r0, ip1, be - ip1)
+    } else if (cL > lo && cL <= ip && srcGet64(src, cL - 1u64) == w) {
+      off = ip - (cL - 1u64)
+      ml = matchLen(src, cL - 1u64, ip, be - ip)
+    } else if (cS > lo && cS <= ip && srcGet32(src, cS - 1u64).toU64() == (w & 0xFFFFFFFFu64)) {
+      tabSet(cw, CW_FIXED + hL1 * 4u64, ip1 + 1u64)
+      if (cL1 > lo && cL1 <= ip1 && srcGet64(src, cL1 - 1u64) == w1) {
+        mstart = ip1
+        off = ip1 - (cL1 - 1u64)
+        ml = matchLen(src, cL1 - 1u64, ip1, be - ip1)
+      } else {
+        off = ip - (cS - 1u64)
+        ml = matchLen(src, cS - 1u64, ip, be - ip)
+      }
+    }
+    if (ml < mml || ml < 4u64 || off == 0u64 || mstart < lo || off > mstart - lo || mstart > be || ml > be - mstart) {
+      // no match: skip faster the longer there has been none
+      val step = 1u64 + (((ip - anchor) >> 8) & 0xFFFFu64)
+      nip = if (step < ilimit - ip) { ip + step } else { ilimit }
+    } else {
+      // extend backwards into the literals
+      var s = mstart - off
+      for (k in 0u64 until 64u64) {
+        if (mstart <= anchor || s <= lo || ml >= 0x20000u64 || srcGet8(src, mstart - 1u64) != srcGet8(src, s - 1u64)) { break }
+        mstart = mstart - 1u64
+        s = s - 1u64
+        ml = ml + 1u64
+      }
+      if (mstart < anchor || mstart > be || ml > be - mstart) { break }
+      val ll = mstart - anchor
+      val (a, b, c) = putSeq(cw, src, nSeq, nLit, anchor, ll, ml, off, r0, r1, r2)
+      r0 = a; r1 = b; r2 = c
+      if (ll > LIT_CAP - nLit) { break }
+      nSeq = nSeq + 1u64
+      nLit = nLit + ll
+      val next = mstart + ml
+      if (next <= ip) { break }
+      // positions inside the match, for later matches (libzstd's: start + 2, end - 2, end - 1)
+      if (next <= ilimit && next - bs >= 2u64 && mstart + 2u64 < next) {
+        val a2 = mstart + 2u64
+        tabSet(cw, CW_FIXED + (hashAt(src, a2, 8u64, hl) & lmask) * 4u64, a2 + 1u64)
+        tabSet(cw, stab + (hashAt(src, a2, mml, cl) & smask) * 4u64, a2 + 1u64)
+        tabSet(cw, CW_FIXED + (hashAt(src, next - 2u64, 8u64, hl) & lmask) * 4u64, next - 1u64)
+        tabSet(cw, stab + (hashAt(src, next - 1u64, mml, cl) & smask) * 4u64, next)
+      }
+      nip = next
+      anchor = next
+    }
+    if (nip <= ip || nip > be) { break }
+    ip = nip
   }
   (nSeq, putLastLiterals(cw, src, anchor, be, nLit), r0, r1, r2)
 }
@@ -389,6 +486,7 @@ fun writeBlock(dst: &mut Bytes, src: &Bytes, cw: &mut Bytes, bs: U64, be: U64, l
   }
   if (bl >= 16u64) {
     val (ns, nl, a, b, c) = if (strategy == 0u64) { parseFast(cw, src, bs, be, lo, hl, mml, r0, r1, r2) }
+      else if (strategy == 2u64) { parseDouble(cw, src, bs, be, lo, hl, cl, mml, r0, r1, r2) }
       else { parseLazy(cw, src, bs, be, lo, hl, cl, depth, mml, lazy, r0, r1, r2) }
     val body = encodeBlockBody(cw, nl, ns, bl)
     if (body != BW_FULL && body < bl && body <= OUT_CAP) {

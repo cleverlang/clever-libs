@@ -135,7 +135,10 @@ and the reader zero-fills nothing. A stream shorter than 8 bytes is read byte by
   - Levels 1–2 use a greedy parser over one hash table. Two positions are hashed and looked
     up per step (libzstd's pipelining). The most recent offset is tried first, one byte
     ahead, and positions are skipped faster the longer no match is found.
-  - Levels 3–19 use hash chains, with libzstd's gain heuristic for lazy steps.
+  - Levels 3–4 use two hash tables (libzstd's double-fast): an 8-byte hash finds long
+    matches and a 5-byte hash short ones, and a short match gives way to a long one at
+    the next position.
+  - Levels 5–19 use hash chains, with libzstd's gain heuristic for lazy steps.
   - Tables are sized from the input. There is no binary-tree or optimal parser, so levels
     16–19 compress worse than libzstd's (see BENCHMARKS.md).
 
