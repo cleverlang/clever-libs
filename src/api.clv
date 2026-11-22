@@ -25,3 +25,24 @@ export fun clever_png_is_error(r: U64): Bool = isError(r)
 
 @noabort(strict)
 export fun clever_png_error_code(r: U64): U64 = errorCode(r)
+
+// ---------------------------------------------------------------- PNG decoding
+//
+//   clever_png_info(src, info[64])          width, height, depth, color type, interlace,
+//                                           RAW size, RGBA8 size, workspace size (LE U64s)
+//   clever_png_decode_ws_size(src, fmt)     workspace bytes to decode src in format fmt
+//   clever_png_decode(dst, src, fmt, ws)    decode: bytes written, or an error
+//
+// fmt 0 (RAW): the image as stored, unfiltered and deinterlaced: rows of packed samples,
+// 16-bit samples big-endian, palette indices (libpng's default output). fmt 1 (RGBA8):
+// 8 bits per channel, RGBA (libpng's expand, strip_16, gray_to_rgb, add_alpha).
+
+@noabort(strict)
+export fun clever_png_info(src: &Bytes, info: &mut Bytes): U64 = pngInfo(src, info)
+
+@noabort(strict)
+export fun clever_png_decode_ws_size(src: &Bytes, fmt: U32): U64 = decodeWsSize(src, fmt.toU64())
+
+@noabort(strict)
+export fun clever_png_decode(dst: &mut Bytes, src: &Bytes, fmt: U32, ws: &mut Bytes): U64 =
+  decodePng(dst, src, fmt.toU64(), ws)

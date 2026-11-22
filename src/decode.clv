@@ -1,0 +1,246 @@
+package png
+
+// PNG decoding into a caller's buffer, with a caller's workspace (no allocation).
+//
+// 1. parsePng walks the chunks (every CRC checked) and fills the info array.
+// 2. The zlib stream of the IDAT chunks is inflated into the workspace: straight from the
+//    source when there is one IDAT, else from a copy of their data made contiguous. It must
+//    inflate to exactly the image's filtered size (ERR_IMAGE_SIZE), end exactly at the end
+//    of the last IDAT, and keep its distances inside the window CINFO declares.
+// 3. Each row is reconstructed in place in the inflated data (filter.clv), the row above
+//    being the previous row there, then copied to the destination (FMT_RAW), expanded
+//    (FMT_RGBA8), and for Adam7 scattered to its pixels' places.
+//
+// The workspace:
+//   [0, INF_WS)   the inflater's tables and state
+//   D_PAL         the palette as RGBA (1024 bytes)
+//   D_VAR..       an expanded pass row (FMT_RGBA8 with Adam7: 4 w + 32 bytes), then the
+//                 IDAT data made contiguous (more than one IDAT), then the inflated image
+//                 data plus INF_SLACK, so the inflater's fast loop runs to its end
+
+const D_PAL: U64 = 20032u64
+const D_VAR: U64 = 21056u64
+const INF_SLACK: U64 = 640u64
+
+// The workspace layout of an image (info) in a format: L = (rgba row, idat, filtered, end)
+// offsets. 0 or ERR_TOO_LARGE.
+fun decodeLayout(info: &Array<U64, 32>, fmt: U64, L: &mut Array<U64, 4>): U64 {
+  val w = info[I_W]
+  val fs = info[I_FSIZE]
+  val idat = info[I_IDAT_LEN]
+  // widths below 2^31, the other sizes below 2^62: the sum below cannot wrap
+  if (w > 0x7FFFFFFFu64 || fs > SIZE_LIMIT || idat > SIZE_LIMIT) { return ERR_TOO_LARGE }
+  val rgbaLen = if (fmt == FMT_RGBA8 && info[I_ILACE] == 1u64) { w * 4u64 + 32u64 } else { 0u64 }
+  val idatLen = if (info[I_IDAT_N] > 1u64) { idat + 8u64 } else { 0u64 }
+  val filtLen = fs + INF_SLACK
+  val a = D_VAR + rgbaLen
+  val f = a + idatLen
+  val end = f + filtLen
+  L[0] = D_VAR
+  L[1] = a
+  L[2] = f
+  L[3] = end
+  if (end > SIZE_LIMIT) { ERR_TOO_LARGE } else { 0u64 }
+}
+
+// The output size of an image in a format.
+inline fun outSize(info: &Array<U64, 32>, fmt: U64): U64 = if (fmt == FMT_RGBA8) { info[I_RGBA] } else { info[I_RAW] }
+
+// The workspace bytes decodePng needs for src in format fmt, or an error (CRCs not checked).
+fun decodeWsSize(src: &Bytes, fmt: U64): U64 {
+  if (fmt > FMT_RGBA8) { return perr(ERR_ARGUMENT) }
+  var info = [0u64; 32]
+  val r = parsePng(src, info, false)
+  if (r != 0u64) { return perr(r) }
+  var L = [0u64; 4]
+  val e = decodeLayout(info, fmt, L)
+  if (e != 0u64) { return perr(e) }
+  L[3]
+}
+
+// The IDAT chunks' data, from the first IDAT chunk at src[at..], copied to out (n chunks,
+// their data `total` bytes, which out holds). 0 or an error.
+fun gatherIdat(out: &mut Bytes, src: &Bytes, at: U64, n: U64, total: U64): U64 {
+  var pos = at
+  var o = 0u64
+  for (k in 0u64 until n) {
+    if (pos > src.len || src.len - pos < 12u64) { return ERR_CHUNK_TRUNCATED }
+    val len = src.loadBe32(pos).toU64()
+    if (len > src.len - pos - 12u64 || o > out.len || len > out.len - o) { return ERR_CHUNK_TRUNCATED }
+    out.sub(o, len).copyFrom(src.sub(pos + 8u64, len))
+    o = o + len
+    pos = pos + 12u64 + len
+  }
+  if (o != total) { ERR_CHUNK_TRUNCATED } else { 0u64 }
+}
+
+// The decoding parameters reconstruct needs, in one record.
+data Geo(val w: U64, val h: U64, val bits: U64, val bpp: U64, val ct: U64, val d: U64, val nPal: U64,
+         val rb: U64, val hasT: Bool, val t0: U64, val t1: U64, val t2: U64)
+
+// A non-interlaced image: rows reconstructed in place at ws[filt..], each written to dst.
+fun rowsPlain(dst: &mut Bytes, ws: &mut Bytes, g: Geo, filt: U64, fmt: U64): U64 {
+  val w = g.w
+  val rb = g.rb
+  if (w > 0x7FFFFFFFu64 || rb > 0x400000000u64 || g.bpp > 8u64 || filt < D_VAR) { return ERR_ARGUMENT }
+  val orb = if (fmt == FMT_RAW) { rb } else { w * 4u64 }
+  val checkIdx = g.ct == 3u64 && g.nPal < (1u64 << (g.d & 15u64))
+  val used = (w *% g.bits) & 7u64
+  val padMask = if (used == 0u64) { 255u8 } else { (0xFF00u64 >> used).truncU8() }
+  var at = filt
+  var o = 0u64
+  for (y in 0u64 until g.h) {
+    if (at > ws.len || rb + 1u64 > ws.len - at) { return ERR_IMAGE_SIZE }
+    if (o > dst.len || orb > dst.len - o) { return ERR_DST_TOO_SMALL }
+    val ft = ws[at].toU64()
+    if (ft > 4u64) { return ERR_FILTER_TYPE }
+    val prev = if (y == 0u64 || at < rb) { at + 1u64 } else { at - rb }
+    unfilterRow(ws, at + 1u64, prev, rb, g.bpp, ft, y == 0u64)
+    if (fmt == FMT_RAW) {
+      if (checkIdx && badIndex(ws.sub(at + 1u64, rb), w, g.d, g.nPal)) { return ERR_PALETTE_INDEX }
+      if (rb > dst.len - o) { return ERR_DST_TOO_SMALL }
+      dst.sub(o, rb).copyFrom(ws.sub(at + 1u64, rb))
+      // the bits after the last pixel of a row of small samples are 0
+      if (padMask != 255u8 && rb >= 1u64) { dst[o + rb - 1u64] = dst[o + rb - 1u64] & padMask }
+    } else {
+      val r = expandRow(dst.sub(o, orb), ws.sub(at + 1u64, rb), ws.sub(D_PAL, 1024u64), w, g.ct, g.d, g.nPal,
+                        g.hasT, g.t0, g.t1, g.t2)
+      if (r != 0u64) { return r }
+    }
+    o = o + orb
+    at = at + 1u64 + rb
+  }
+  0u64
+}
+
+// An Adam7 image: each pass's rows reconstructed in place at ws[filt..] and scattered.
+fun rowsAdam7(dst: &mut Bytes, ws: &mut Bytes, g: Geo, filt: U64, rgbaAt: U64, fmt: U64): U64 {
+  val w = g.w
+  val h = g.h
+  val bits = g.bits
+  if (w > 0x7FFFFFFFu64 || h > 0x7FFFFFFFu64 || g.rb > 0x400000000u64 || bits > 64u64 || g.bpp > 8u64 ||
+      filt < D_VAR || rgbaAt < D_VAR) {
+    return ERR_ARGUMENT
+  }
+  val orb = if (fmt == FMT_RAW) { g.rb } else { w * 4u64 }
+  val checkIdx = g.ct == 3u64 && g.nPal < (1u64 << (g.d & 15u64))
+  if (fmt == FMT_RAW && bits < 8u64) {
+    // sub-byte pixels are or-ed into place
+    val all = mulCapped(orb, h)
+    if (all > dst.len) { return ERR_DST_TOO_SMALL }
+    dst.sub(0u64, all).fill(0u8)
+  }
+  var at = filt
+  for (p in 0u64 until 7u64) {
+    val pw = passW(w, p)
+    val ph = passH(h, p)
+    if (pw != 0u64 && ph != 0u64) {
+      val prb = rowBytes(pw, bits)
+      if (prb > g.rb || pw > w) { return ERR_IMAGE_SIZE }
+      val x0 = A7_X0[p].toU64()
+      val dx = A7_DX[p].toU64()
+      val dy = A7_DY[p].toU64()
+      // the output rows y0, y0 + dy, ..: offsets below 2^31 * 2^34, exact in U64
+      var o = A7_Y0[p].toU64() *% orb
+      val ostep = dy *% orb
+      for (y in 0u64 until ph) {
+        if (at > ws.len || prb + 1u64 > ws.len - at) { return ERR_IMAGE_SIZE }
+        if (o > dst.len || orb > dst.len - o) { return ERR_DST_TOO_SMALL }
+        val ft = ws[at].toU64()
+        if (ft > 4u64) { return ERR_FILTER_TYPE }
+        val prev = if (y == 0u64 || at < prb) { at + 1u64 } else { at - prb }
+        unfilterRow(ws, at + 1u64, prev, prb, g.bpp, ft, y == 0u64)
+        if (fmt == FMT_RAW) {
+          if (checkIdx && badIndex(ws.sub(at + 1u64, prb), pw, g.d, g.nPal)) { return ERR_PALETTE_INDEX }
+          scatterRow(dst.sub(o, orb), ws.sub(at + 1u64, prb), pw, bits, x0, dx)
+        } else {
+          val n4 = pw * 4u64
+          if (rgbaAt > at || n4 > at - rgbaAt) { return ERR_WS_TOO_SMALL }
+          val r = expandRow(ws.sub(rgbaAt, n4), ws.sub(at + 1u64, prb), ws.sub(D_PAL, 1024u64), pw, g.ct, g.d,
+                            g.nPal, g.hasT, g.t0, g.t1, g.t2)
+          if (r != 0u64) { return r }
+          scatterRgba(dst.sub(o, orb), ws.sub(rgbaAt, n4), pw, x0, dx)
+        }
+        o = o +% ostep
+        at = at + 1u64 + prb
+      }
+    }
+  }
+  0u64
+}
+
+// Decodes the PNG src into dst in format fmt (FMT_RAW or FMT_RGBA8) with the workspace ws
+// (decodeWsSize bytes): the bytes written, or an error.
+fun decodePng(dst: &mut Bytes, src: &Bytes, fmt: U64, ws: &mut Bytes): U64 {
+  if (fmt > FMT_RGBA8) { return perr(ERR_ARGUMENT) }
+  var info = [0u64; 32]
+  val r = parsePng(src, info, true)
+  if (r != 0u64) { return perr(r) }
+  var L = [0u64; 4]
+  val e = decodeLayout(info, fmt, L)
+  if (e != 0u64) { return perr(e) }
+  val rgbaAt = L[0]
+  val idatAt = L[1]
+  val filt = L[2]
+  val end = L[3]
+  val fsize = info[I_FSIZE]
+  if (ws.len < end || ws.len < D_VAR || filt < INF_WS || filt > ws.len || fsize > SIZE_LIMIT || fsize + INF_SLACK > ws.len - filt) {
+    return perr(ERR_WS_TOO_SMALL)
+  }
+  val n = outSize(info, fmt)
+  if (dst.len < n) { return perr(ERR_DST_TOO_SMALL) }
+  // tRNS samples for gray and RGB images, the palette for indexed ones
+  val ct = info[I_CTYPE]
+  val ta = info[I_TRNS_AT]
+  val tn = info[I_TRNS_N]
+  val hasT = tn != 0u64 && ct != 3u64
+  val t0 = if (hasT && ta <= src.len && src.len - ta >= 2u64) { src.loadBe16(ta).toU64() } else { 0u64 }
+  val t1 = if (hasT && tn == 6u64 && ta <= src.len && src.len - ta >= 6u64) { src.loadBe16(ta + 2u64).toU64() } else { 0u64 }
+  val t2 = if (hasT && tn == 6u64 && ta <= src.len && src.len - ta >= 6u64) { src.loadBe16(ta + 4u64).toU64() } else { 0u64 }
+  if (ct == 3u64) { buildPalette(ws.sub(D_PAL, 1024u64), src, info[I_PLTE_AT], info[I_PLTE_N], ta, tn) }
+  // inflate the image data
+  var got = 0u64
+  if (info[I_IDAT_N] == 1u64) {
+    val at = info[I_IDAT_AT]
+    if (at > src.len || src.len - at < 8u64) { return perr(ERR_CHUNK_TRUNCATED) }
+    val len = src.loadBe32(at).toU64()
+    if (len > src.len - at - 8u64) { return perr(ERR_CHUNK_TRUNCATED) }
+    got = inflateZlib(ws.sub(filt, fsize + INF_SLACK), src, at + 8u64, at + 8u64 + len, ws.sub(0u64, INF_WS), true)
+  } else {
+    val total = info[I_IDAT_LEN]
+    if (idatAt < INF_WS || idatAt > filt || total > filt - idatAt) { return perr(ERR_WS_TOO_SMALL) }
+    val gr = gatherIdat(ws.sub(idatAt, total), src, info[I_IDAT_AT], info[I_IDAT_N], total)
+    if (gr != 0u64) { return perr(gr) }
+    got = inflateZlib(ws.sub(filt, fsize + INF_SLACK), ws.sub(idatAt, total), 0u64, total, ws.sub(0u64, INF_WS), true)
+  }
+  if (got == perr(ERR_DST_TOO_SMALL)) { return perr(ERR_IMAGE_SIZE) }
+  if (isError(got)) { return got }
+  if (got != fsize) { return perr(ERR_IMAGE_SIZE) }
+  val g = Geo(info[I_W], info[I_H], info[I_BITS], info[I_BPP], ct, info[I_DEPTH], info[I_PLTE_N], info[I_RB],
+              hasT, t0, t1, t2)
+  val rr = if (info[I_ILACE] == 0u64) { rowsPlain(dst, ws, g, filt, fmt) } else { rowsAdam7(dst, ws, g, filt, rgbaAt, fmt) }
+  if (rr != 0u64) { return perr(rr) }
+  n
+}
+
+// The image's properties for a C caller: out[0..64) = width, height, bit depth, color type,
+// interlace, RAW size, RGBA8 size, workspace size (for RGBA8, the larger), as little-endian
+// U64s. 0 or an error (CRCs not checked).
+fun pngInfo(src: &Bytes, out: &mut Bytes): U64 {
+  if (out.len < 64u64) { return perr(ERR_ARGUMENT) }
+  var info = [0u64; 32]
+  val r = parsePng(src, info, false)
+  if (r != 0u64) { return perr(r) }
+  var L = [0u64; 4]
+  val e = decodeLayout(info, FMT_RGBA8, L)
+  if (e != 0u64) { return perr(e) }
+  out.storeLe64(0u64, info[I_W])
+  out.storeLe64(8u64, info[I_H])
+  out.storeLe64(16u64, info[I_DEPTH])
+  out.storeLe64(24u64, info[I_CTYPE])
+  out.storeLe64(32u64, info[I_ILACE])
+  out.storeLe64(40u64, info[I_RAW])
+  out.storeLe64(48u64, info[I_RGBA])
+  out.storeLe64(56u64, L[3])
+  0u64
+}

@@ -1,0 +1,271 @@
+package png
+
+// Scanline filters (ISO/IEC 15948 §9): reconstruction for the decoder, the five filters for
+// the encoder. A row is reconstructed into `out` from its filtered bytes `raw` and the
+// reconstructed previous row `prev` (zeros above the first row); `bpp` is the filters'
+// bytes per pixel, max(1, bits per pixel / 8). With x the filtered byte, a the
+// reconstructed byte bpp to the left (0 before the row), b the one above and c the one
+// above a:
+//   0 None  x        1 Sub  x + a        2 Up  x + b
+//   3 Average  x + floor((a + b) / 2)    4 Paeth  x + paeth(a, b, c)
+// all modulo 256.
+//
+// - Up is a 16-byte vector add.
+// - Sub is a prefix sum: 16 bytes (15 for bpp 3, 12 for bpp 6) per step in a Vec<U8, 16>,
+//   shifted-and-added log2(pixels) times, plus the previous step's last pixel broadcast.
+// - Average and Paeth depend on the pixel just reconstructed. They run in scalar code, a
+//   pixel per step for bpp 3 and 4 with its channels as independent chains (the core
+//   overlaps them), and byte by byte otherwise (bpp apart, so also bpp chains).
+// - Paeth is the branch-free form of law paeth_spec: pa = |b - c|, pb = |a - c|,
+//   pc = |a + b - 2c|, compared without the signed p of the specification.
+
+// ---------------------------------------------------------------- Paeth
+
+// ISO/IEC 15948 §9.4, as written: p = a + b - c, then the nearest of a, b, c (ties in that
+// order). The specification of `paeth`. Every quantity is offset by 256 so that it stays
+// unsigned (the kernel's bit-blaster takes unsigned words): P = p + 256, and
+// |p - x| = |P - (x + 256)|.
+inline fun absDiff(x: U32, y: U32): U32 = if (x > y) { x - y } else { y - x }
+
+fun paethRef(a: U8, b: U8, c: U8): U8 {
+  val p = a.toU32() + b.toU32() + 256u32 - c.toU32()
+  val pa = absDiff(p, a.toU32() + 256u32)
+  val pb = absDiff(p, b.toU32() + 256u32)
+  val pc = absDiff(p, c.toU32() + 256u32)
+  if (pa <= pb && pa <= pc) { a } else if (pb <= pc) { b } else { c }
+}
+
+// The predictor on bytes held in U32s (a, b, c < 256): |p - a| = |b - c|, |p - b| = |a - c|,
+// |p - c| = |a + b - 2c|, each a difference of non-negative values.
+inline fun paeth(a: U32, b: U32, c: U32): U32 {
+  val pa = if (b > c) { b - c } else { c - b }
+  val pb = if (a > c) { a - c } else { c - a }
+  val s = a +% b      // inputs are bytes: no wrap (law paeth_spec)
+  val c2 = c +% c
+  val pc = if (s > c2) { s - c2 } else { c2 - s }
+  if (pa <= pb && pa <= pc) { a } else if (pb <= pc) { b } else { c }
+}
+
+law paeth_spec(a: U8, b: U8, c: U8): paeth(a.toU32(), b.toU32(), c.toU32()) == paethRef(a, b, c).toU32()
+  proof by bv
+
+// The predictor is one of its three inputs, so a reconstructed byte stays a byte.
+law paeth_is_input(a: U32, b: U32, c: U32): !(a < 256u32 && b < 256u32 && c < 256u32) ||
+    (paeth(a, b, c) == a || paeth(a, b, c) == b || paeth(a, b, c) == c)
+  proof by bv
+
+// ---------------------------------------------------------------- reconstruction
+//
+// Rows are reconstructed in place: b[cur, cur + n) holds the filtered bytes and receives
+// the reconstructed ones; b[prev, prev + n) is the reconstructed row above, unless `first`
+// (the first row of an image or pass, where b = c = 0: Up is None, Paeth is Sub, Average
+// adds a / 2). Every function checks its ranges against b and does nothing outside them.
+
+inline fun rowsOk(b: &Bytes, cur: U64, prev: U64, n: U64): Bool =
+  cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev
+
+// Sub for any bpp, from byte `from` on (the bytes before it already reconstructed).
+fun subTail(b: &mut Bytes, cur: U64, n: U64, from: U64, bpp: U64) {
+  if (cur > b.len || n > b.len - cur || bpp == 0u64) { return }
+  for (i in from until n) {
+    if (i >= bpp) { b[cur + i] = b[cur + i] +% b[cur + i - bpp] }
+  }
+}
+
+// Sub: a prefix sum per vector, 16 bytes a step for bpp 1, 2, 4 and 8, 15 for bpp 3 and 12
+// for bpp 6 (the lanes past them are stored back as they were loaded, unchanged).
+fun subRow(b: &mut Bytes, cur: U64, n: U64, bpp: U64) {
+  if (cur > b.len || n > b.len - cur) { return }
+  val z = Vec<U8, 16>.splat(0u8)
+  var carry = z
+  var i = 0u64
+  if (bpp == 4u64) {
+    while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur) decreases (n - i) {
+      var v = Vec<U8, 16>.loadLe(b, cur + i)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+      v = v +% carry
+      v.storeLe(b, cur + i)
+      carry = v.shuffle(12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15)
+      i = i + 16u64
+    }
+  } else if (bpp == 3u64) {
+    val keep = Vec<U8, 16>(255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0)
+    while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur) decreases (n - i) {
+      val x = Vec<U8, 16>.loadLe(b, cur + i)
+      var v = x +% shuffle2(x, z, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3)
+      v = blend(keep, v +% carry, x)
+      v.storeLe(b, cur + i)
+      carry = v.shuffle(12, 13, 14, 12, 13, 14, 12, 13, 14, 12, 13, 14, 12, 13, 14, 12)
+      i = i + 15u64
+    }
+  } else if (bpp == 1u64) {
+    while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur) decreases (n - i) {
+      var v = Vec<U8, 16>.loadLe(b, cur + i)
+      v = v +% shuffle2(v, z, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
+      v = v +% shuffle2(v, z, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+      v = v +% carry
+      v.storeLe(b, cur + i)
+      carry = v.shuffle(15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15)
+      i = i + 16u64
+    }
+  } else if (bpp == 2u64) {
+    while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur) decreases (n - i) {
+      var v = Vec<U8, 16>.loadLe(b, cur + i)
+      v = v +% shuffle2(v, z, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+      v = v +% carry
+      v.storeLe(b, cur + i)
+      carry = v.shuffle(14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15)
+      i = i + 16u64
+    }
+  } else if (bpp == 8u64) {
+    while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur) decreases (n - i) {
+      var v = Vec<U8, 16>.loadLe(b, cur + i)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+      v = v +% carry
+      v.storeLe(b, cur + i)
+      carry = v.shuffle(8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15)
+      i = i + 16u64
+    }
+  } else if (bpp == 6u64) {
+    val keep = Vec<U8, 16>(255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0)
+    while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur) decreases (n - i) {
+      val x = Vec<U8, 16>.loadLe(b, cur + i)
+      val v = blend(keep, x +% shuffle2(x, z, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9) +% carry, x)
+      v.storeLe(b, cur + i)
+      carry = v.shuffle(6, 7, 8, 9, 10, 11, 6, 7, 8, 9, 10, 11, 6, 7, 8, 9)
+      i = i + 12u64
+    }
+  }
+  subTail(b, cur, n, i, bpp)
+}
+
+// Up: 16 bytes a step, then the tail.
+fun upRow(b: &mut Bytes, cur: U64, prev: U64, n: U64) {
+  if (!rowsOk(b, cur, prev, n)) { return }
+  var i = 0u64
+  while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev) decreases (n - i) {
+    (Vec<U8, 16>.loadLe(b, cur + i) +% Vec<U8, 16>.loadLe(b, prev + i)).storeLe(b, cur + i)
+    i = i + 16u64
+  }
+  for (j in i until n) { b[cur + j] = b[cur + j] +% b[prev + j] }
+}
+
+// Average (first: the row above is zeros).
+fun avgRow(b: &mut Bytes, cur: U64, prev: U64, n: U64, bpp: U64, first: Bool) {
+  if (!rowsOk(b, cur, prev, n) || bpp == 0u64) { return }
+  if (first) {
+    for (i in bpp until n) { b[cur + i] = b[cur + i] +% (b[cur + i - bpp] >> 1) }
+    return
+  }
+  val m = if (bpp < n) { bpp } else { n }
+  for (i in 0u64 until m) { b[cur + i] = b[cur + i] +% (b[prev + i] >> 1) }
+  var i = m
+  if (bpp == 4u64 && n >= 4u64) {
+    var a0 = b[cur].toU32()
+    var a1 = b[cur + 1u64].toU32()
+    var a2 = b[cur + 2u64].toU32()
+    var a3 = b[cur + 3u64].toU32()
+    while (i <= n && n - i >= 4u64 && cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev) decreases (n - i) {
+      // a byte plus a byte: the wrapping sums never wrap
+      a0 = (b[cur + i].toU32() +% ((a0 +% b[prev + i].toU32()) >> 1)) & 255u32
+      a1 = (b[cur + i + 1u64].toU32() +% ((a1 +% b[prev + i + 1u64].toU32()) >> 1)) & 255u32
+      a2 = (b[cur + i + 2u64].toU32() +% ((a2 +% b[prev + i + 2u64].toU32()) >> 1)) & 255u32
+      a3 = (b[cur + i + 3u64].toU32() +% ((a3 +% b[prev + i + 3u64].toU32()) >> 1)) & 255u32
+      b.storeLe32(cur + i, a0 | (a1 << 8) | (a2 << 16) | (a3 << 24))
+      i = i + 4u64
+    }
+  } else if (bpp == 3u64 && n >= 3u64) {
+    var a0 = b[cur].toU32()
+    var a1 = b[cur + 1u64].toU32()
+    var a2 = b[cur + 2u64].toU32()
+    while (i <= n && n - i >= 3u64 && cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev) decreases (n - i) {
+      a0 = (b[cur + i].toU32() +% ((a0 +% b[prev + i].toU32()) >> 1)) & 255u32
+      a1 = (b[cur + i + 1u64].toU32() +% ((a1 +% b[prev + i + 1u64].toU32()) >> 1)) & 255u32
+      a2 = (b[cur + i + 2u64].toU32() +% ((a2 +% b[prev + i + 2u64].toU32()) >> 1)) & 255u32
+      b[cur + i] = a0.truncU8()
+      b[cur + i + 1u64] = a1.truncU8()
+      b[cur + i + 2u64] = a2.truncU8()
+      i = i + 3u64
+    }
+  }
+  for (j in i until n) {
+    if (j >= bpp) { b[cur + j] = b[cur + j] +% ((b[cur + j - bpp].toU32() +% b[prev + j].toU32()) >> 1).truncU8() }
+  }
+}
+
+// Paeth (never called for a first row: there it is Sub).
+fun paethRow(b: &mut Bytes, cur: U64, prev: U64, n: U64, bpp: U64) {
+  if (!rowsOk(b, cur, prev, n) || bpp == 0u64) { return }
+  // the first pixel: a = c = 0, so the predictor is b
+  val m = if (bpp < n) { bpp } else { n }
+  for (i in 0u64 until m) { b[cur + i] = b[cur + i] +% b[prev + i] }
+  var i = m
+  if (bpp == 4u64 && n >= 4u64) {
+    var a0 = b[cur].toU32()
+    var a1 = b[cur + 1u64].toU32()
+    var a2 = b[cur + 2u64].toU32()
+    var a3 = b[cur + 3u64].toU32()
+    var c0 = b[prev].toU32()
+    var c1 = b[prev + 1u64].toU32()
+    var c2 = b[prev + 2u64].toU32()
+    var c3 = b[prev + 3u64].toU32()
+    while (i <= n && n - i >= 4u64 && cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev) decreases (n - i) {
+      val b0 = b[prev + i].toU32()
+      val b1 = b[prev + i + 1u64].toU32()
+      val b2 = b[prev + i + 2u64].toU32()
+      val b3 = b[prev + i + 3u64].toU32()
+      a0 = (b[cur + i].toU32() +% paeth(a0, b0, c0)) & 255u32
+      a1 = (b[cur + i + 1u64].toU32() +% paeth(a1, b1, c1)) & 255u32
+      a2 = (b[cur + i + 2u64].toU32() +% paeth(a2, b2, c2)) & 255u32
+      a3 = (b[cur + i + 3u64].toU32() +% paeth(a3, b3, c3)) & 255u32
+      b.storeLe32(cur + i, a0 | (a1 << 8) | (a2 << 16) | (a3 << 24))
+      c0 = b0
+      c1 = b1
+      c2 = b2
+      c3 = b3
+      i = i + 4u64
+    }
+  } else if (bpp == 3u64 && n >= 3u64) {
+    var a0 = b[cur].toU32()
+    var a1 = b[cur + 1u64].toU32()
+    var a2 = b[cur + 2u64].toU32()
+    var c0 = b[prev].toU32()
+    var c1 = b[prev + 1u64].toU32()
+    var c2 = b[prev + 2u64].toU32()
+    while (i <= n && n - i >= 3u64 && cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev) decreases (n - i) {
+      val b0 = b[prev + i].toU32()
+      val b1 = b[prev + i + 1u64].toU32()
+      val b2 = b[prev + i + 2u64].toU32()
+      a0 = (b[cur + i].toU32() +% paeth(a0, b0, c0)) & 255u32
+      a1 = (b[cur + i + 1u64].toU32() +% paeth(a1, b1, c1)) & 255u32
+      a2 = (b[cur + i + 2u64].toU32() +% paeth(a2, b2, c2)) & 255u32
+      b[cur + i] = a0.truncU8()
+      b[cur + i + 1u64] = a1.truncU8()
+      b[cur + i + 2u64] = a2.truncU8()
+      c0 = b0
+      c1 = b1
+      c2 = b2
+      i = i + 3u64
+    }
+  }
+  for (j in i until n) {
+    if (j >= bpp) {
+      b[cur + j] = b[cur + j] +% paeth(b[cur + j - bpp].toU32(), b[prev + j].toU32(), b[prev + j - bpp].toU32()).truncU8()
+    }
+  }
+}
+
+// Reconstructs the row b[cur, cur + n) filtered with type ft (0..4) in place.
+fun unfilterRow(b: &mut Bytes, cur: U64, prev: U64, n: U64, bpp: U64, ft: U64, first: Bool) {
+  if (ft == 1u64 || (first && ft == 4u64)) { subRow(b, cur, n, bpp) }
+  else if (ft == 2u64) { if (!first) { upRow(b, cur, prev, n) } }
+  else if (ft == 3u64) { avgRow(b, cur, prev, n, bpp, first) }
+  else if (ft == 4u64) { paethRow(b, cur, prev, n, bpp) }
+}
