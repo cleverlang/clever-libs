@@ -7,7 +7,9 @@
  * a seed, mutates a copy (bit flips, byte overwrites, inserts, deletes, truncation,
  * splices of two seeds, and LZ4-aware ones: a token's length nibble set to 15 followed
  * by runs of 255, an offset set to 0, to 0xFFFF or past the output so far, a frame
- * header byte or block size changed), and decodes it with Clever and with liblz4
+ * header byte or block size changed; frame seeds also come without their checksums, and
+ * after a mutation the header checksum is sometimes recomputed, so that mutations reach
+ * the descriptor's checks and the blocks), and decodes it with Clever and with liblz4
  * (LZ4_decompress_safe; for frames LZ4F_decompress over the whole input) at the same
  * capacities: the seed's content size and four times that plus 1 KiB.
  *
@@ -87,6 +89,38 @@ static long lz4f_dec(const uint8_t *z, size_t zn, uint8_t *out, size_t cap) {
 
 typedef struct { uint8_t *b; size_t n; size_t content; } seed_t;
 
+static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+/* the frame at z[0..] (one, as the corpus frames are) rewritten without its block and
+ * content checksums (flags cleared, header checksum recomputed), so that mutations reach
+ * the blocks: its new size, or 0 when z is not a single plain frame */
+static size_t strip_checksums(const uint8_t *z, size_t zn, uint8_t *out) {
+  if (zn < 7 || le32(z) != 0x184D2204u) return 0;
+  uint8_t flg = z[4];
+  size_t hs = 7 + ((flg & 8) ? 8 : 0) + ((flg & 1) ? 4 : 0), crc = (flg & 16) ? 4 : 0;
+  if (hs > zn) return 0;
+  memcpy(out, z, hs);
+  out[4] = flg & (uint8_t)~0x14;
+  out[hs - 1] = (uint8_t)(clever_lz4_xxh32(out + 4, hs - 5, 0) >> 8);
+  size_t ip = hs, op = hs;
+  while (ip + 4 <= zn) {
+    uint32_t bh = le32(z + ip), size = bh & 0x7FFFFFFFu;
+    if (bh == 0) { memcpy(out + op, z + ip, 4); return op + 4; }
+    if (ip + 4 + size + crc > zn) return 0;
+    memcpy(out + op, z + ip, 4 + size);
+    op += 4 + size;
+    ip += 4 + size + crc;
+  }
+  return 0;
+}
+
+/* the header checksum of the frame at m[0..], recomputed after its header was mutated */
+static void fix_header_checksum(uint8_t *m, size_t n) {
+  if (n < 7 || le32(m) != 0x184D2204u) return;
+  size_t hs = 7 + ((m[4] & 8) ? 8 : 0) + ((m[4] & 1) ? 4 : 0);
+  if (hs <= n) m[hs - 1] = (uint8_t)(clever_lz4_xxh32(m + 4, hs - 5, 0) >> 8);
+}
+
 /* LZ4-aware mutations of a block: positions of tokens are guessed by walking the block */
 static void mutate_block_fields(uint8_t *m, size_t n) {
   size_t i = 0, k = 0, target = (size_t)(rnd() % 64);
@@ -126,7 +160,7 @@ int main(int argc, char **argv) {
   snprintf(crash_path, sizeof crash_path, "%s/reference-crash.bin", outdir);
   signal(SIGSEGV, on_crash); signal(SIGBUS, on_crash); signal(SIGABRT, on_crash); signal(SIGILL, on_crash);
   int nfiles = argc - 5, ns = 0;
-  seed_t *seeds = calloc((size_t)nfiles * 4 + 1, sizeof *seeds);
+  seed_t *seeds = calloc((size_t)nfiles * 4 + 1, sizeof *seeds);   /* 4 per file at most (blocks; frames: 2) */
   void *st = malloc((size_t)LZ4_sizeofState()), *sthc = malloc((size_t)LZ4_sizeofStateHC());
   for (int i = 0; i < nfiles; i++) {
     size_t n;
@@ -138,6 +172,9 @@ int main(int argc, char **argv) {
       free(tmp);
       seeds[ns].b = b; seeds[ns].n = n; seeds[ns].content = c >= 0 ? (size_t)c : (1 << 20);
       ns++;
+      uint8_t *st2 = malloc(n + 1);
+      size_t sn = strip_checksums(b, n, st2);
+      if (sn) { seeds[ns] = seeds[ns - 1]; seeds[ns].b = st2; seeds[ns].n = sn; ns++; } else free(st2);
     } else {
       int bound = LZ4_compressBound((int)n);
       for (int k = 0; k < 4; k++) {
@@ -179,12 +216,23 @@ int main(int argc, char **argv) {
         size_t tail = o->n - cut;
         if (keep + tail <= cap) { memcpy(m + keep, o->b + cut, tail); n = keep + tail; }
       } else if (op == 8 && !frame) mutate_block_fields(m, n);
+      else if (op == 8 && frame && n > 11 && le32(m) == 0x184D2204u) {
+        /* the token fields of the frame's k-th compressed block */
+        size_t at2 = 7 + ((m[4] & 8) ? 8 : 0) + ((m[4] & 1) ? 4 : 0), crc = (m[4] & 16) ? 4 : 0;
+        for (uint64_t k = rnd() % 4; at2 + 4 <= n; k--) {
+          uint32_t bh = le32(m + at2), size = bh & 0x7FFFFFFFu;
+          if (bh == 0 || at2 + 4 + size > n) break;
+          if (k == 0) { if (!(bh & 0x80000000u)) mutate_block_fields(m + at2 + 4, size); break; }
+          at2 += 4 + size + crc;
+        }
+      }
       else if (op == 9 && frame && n > 6) m[4 + rnd() % 3] = (uint8_t)rnd();   /* FLG, BD, a header byte */
       else if (op == 10 && frame && n > 11) {                                   /* a block size */
         size_t hs = 7 + ((m[4] & 8) ? 8 : 0) + ((m[4] & 1) ? 4 : 0);
         if (hs + 4 <= n) { uint32_t v = (uint32_t)rnd(); if (rnd() % 2) v &= 0x803FFFFF; memcpy(m + hs, &v, 4); }
       }
     }
+    if (frame && rnd() % 3 == 0) fix_header_checksum(m, n);
     for (int big = 0; big < 2; big++) {
       size_t room = big ? s->content * 4 + 1024 : s->content;
       if (frame && !big) room = s->content;   /* frames: LZ4F decodes in place only with room; see fcheck */
