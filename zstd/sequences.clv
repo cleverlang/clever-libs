@@ -110,6 +110,41 @@ fun copyMatchShort(dst: &mut Bytes, at: U64, off: U64, n: U64): U64 {
   at + n
 }
 
+// The rest of a sequence's literals, 16 bytes at a time: dst[to, to + n) =
+// ws[from, from + n), writing up to 15 bytes past (the caller leaves 32 bytes of room).
+fun wildLits(dst: &mut Bytes, ws: &Bytes, to: U64, from: U64, n: U64) {
+  if (to > dst.len || dst.len - to < n || dst.len - to - n < 16u64 || from > ws.len || ws.len - from < n ||
+      ws.len - from - n < 16u64) { return }
+  var k = 0u64
+  while (k < n) decreases (n - k) {
+    Vec<U8, 16>.loadLe(ws, from + k).storeLe(dst, to + k)
+    k = k + 16u64
+  }
+}
+
+// The rest of a match at offset off >= 16, 16 bytes at a time from dst[to - off]: each
+// 16-byte read is of bytes already final, writing up to 15 bytes past dst[to + n).
+fun wildMatch16(dst: &mut Bytes, to: U64, off: U64, n: U64) {
+  if (off < 16u64 || off > to || to > dst.len || dst.len - to < n || dst.len - to - n < 16u64) { return }
+  val from = to - off
+  var k = 0u64
+  while (k < n) decreases (n - k) {
+    Vec<U8, 16>.loadLe(dst, from + k).storeLe(dst, to + k)
+    k = k + 16u64
+  }
+}
+
+// A match at offset 8 <= off < 16, 8 bytes at a time, writing up to 7 bytes past.
+fun wildMatch8(dst: &mut Bytes, to: U64, off: U64, n: U64) {
+  if (off < 8u64 || off > to || to > dst.len || dst.len - to < n || dst.len - to - n < 8u64) { return }
+  val from = to - off
+  var k = 0u64
+  while (k < n) decreases (n - k) {
+    dst.storeLe64(to + k, dst.loadLe64(from + k))
+    k = k + 8u64
+  }
+}
+
 // Executes one sequence (§3.1.1.4, ZSTD_execSequence): ll literals from ws[lp..], then ml
 // bytes from `off` back, at dst[op..]; matches reach back at most to dst[fStart]. Returns
 // the new output position or an error; the checks and their order are libzstd's. With 32
@@ -129,26 +164,20 @@ inline fun execSeq(dst: &mut Bytes, ws: &Bytes, fStart: U64, op: U64, lp: U64, l
     dst.sub(op, ll).copyFrom(ws.sub(lp, ll))
     return copyMatchExact(dst, opl, off, ml)
   }
-  // literals: 16 bytes, more when there are more (the slack after WS_LIT + LIT_CAP covers
-  // the reads past the literals' end)
+  // literals: 16 bytes, then the rest 16 at a time (the slack after WS_LIT + LIT_CAP
+  // covers the reads past the literals' end; dst has 32 bytes of room after the match)
   Vec<U8, 16>.loadLe(ws, lp).storeLe(dst, op)
-  var k = 16u64
-  while (k < ll) decreases (ll - k) {
-    Vec<U8, 16>.loadLe(ws, lp + k).storeLe(dst, op + k)
-    k = k + 16u64
+  if (ll > 16u64) {
+    Vec<U8, 16>.loadLe(ws, lp + 16u64).storeLe(dst, op + 16u64)
+    if (ll > 32u64) { wildLits(dst, ws, op + 32u64, lp + 32u64, ll - 32u64) }
   }
   if (off >= 16u64) {
-    var j = 0u64
-    while (j < ml) decreases (ml - j) {
-      Vec<U8, 16>.loadLe(dst, m + j).storeLe(dst, opl + j)
-      j = j + 16u64
-    }
+    Vec<U8, 16>.loadLe(dst, m).storeLe(dst, opl)
+    if (ml > 16u64) { wildMatch16(dst, opl + 16u64, off, ml - 16u64) }
   } else if (off >= 8u64) {
-    var j = 0u64
-    while (j < ml) decreases (ml - j) {
-      dst.storeLe64(opl + j, dst.loadLe64(m + j))
-      j = j + 8u64
-    }
+    dst.storeLe64(opl, dst.loadLe64(m))
+    dst.storeLe64(opl + 8u64, dst.loadLe64(m + 8u64))
+    if (ml > 16u64) { wildMatch8(dst, opl + 16u64, off, ml - 16u64) }
   } else {
     return copyMatchShort(dst, opl, off, ml)
   }

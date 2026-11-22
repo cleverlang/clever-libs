@@ -1,7 +1,7 @@
 # clever.lock (SPEC-v3 §8.4): the trust surface of every dependency this package
 # uses. Written by `clever lock --accept`; `clever build` fails when it differs.
 version 1
-toolchain clever sha256:696d4c016cee04fbfbe33a6ddd277ee3df289806e755c24ef230335727d78d1f
+toolchain clever sha256:a05edc3340a1e68cee509397f27bf976da2ecb59c38d7bb4d2ac26c0adc75514
 dep zstd
   def zstd::KIND_LL const code=sha256:445db949fdd7ffab631864109db23d52386ce74eae69f03a08c9c68b2fbecf8a spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def zstd::KIND_ML const code=sha256:b0cd2d59c9bb5e8f138eb7250393e3b682500cb6c15fb1bedf9d993f077c5da1 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
