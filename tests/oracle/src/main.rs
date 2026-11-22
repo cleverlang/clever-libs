@@ -268,10 +268,43 @@ impl Gen {
         (p, 0, hay)
     }
 
+    // One class (or byte) repeated: the class-run strategy and its near misses (lazy,
+    // swapped greed, zero minimum, flags).
+    fn run_case(&mut self) -> (String, u32, Vec<u8>) {
+        let atom = self.pick(&["\\w", "\\d", "\\s", "[a-c]", "[^ab]", "a", "x", "[[:alpha:]]", "\\S", ".", "(?s:.)", "(?i)a", "[a-c&&b]", "[ab]", "\\x61", "[^\\n]", "\\W"]);
+        let q = self.pick(&["+", "{1,}", "{2,}", "{1,3}", "{2,5}", "{3}", "{2,2}", "+?", "*", "{0,2}", "{1,1}", "{3,}"]);
+        let p = format!("{}{}", atom, q);
+        let alphabet: &[u8] = b"aaabbbccc012  _\nAB.-x";
+        let n = self.below(48) as usize;
+        let hay: Vec<u8> = (0..n).map(|_| alphabet[self.below(alphabet.len() as u64) as usize]).collect();
+        let flags = if self.below(6) == 0 { [1u32, 4, 8, 9][self.below(4) as usize] } else { 0 };
+        (p, flags, hay)
+    }
+
+    // Looks, a first byte class, a greedy run, maybe a final boundary: the word-run
+    // strategy, and shapes just outside it (rest not exactly \\w, \\B at the end, ...).
+    fn word_run_case(&mut self) -> (String, u32, Vec<u8>) {
+        let pre = self.pick(&["\\b", "", "(?m)^", "\\B", "\\<", "\\b{start}", "\\b{start-half}", "^", "\\b\\b", "$"]);
+        let first = self.pick(&["[A-Za-z_]", "\\w", "[a-c]", "\\d", "a", "[^ ]", "_", "[[:alpha:]]", "\\W"]);
+        let rest = self.pick(&["[A-Za-z0-9_]*", "\\w*", "[a-c0-9]*", "\\d*", "", "+", "\\w+", "a*", "[^ ]*", "\\w*?"]);
+        let post = self.pick(&["\\b", "", "", "\\b{end}", "\\>", "\\b{end-half}", "\\B", "$", "\\b{start}"]);
+        let p = format!("{}{}{}{}", pre, first, rest, post);
+        let alphabet: &[u8] = b"aabbcc019__  .-\nABz";
+        let n = self.below(48) as usize;
+        let hay: Vec<u8> = (0..n).map(|_| alphabet[self.below(alphabet.len() as u64) as usize]).collect();
+        (p, if self.below(8) == 0 { 1 } else { 0 }, hay)
+    }
+
     fn case(&mut self) -> (String, u32, Vec<u8>) {
         self.names = 0;
         if self.below(4) == 0 {
             return self.inner_case();
+        }
+        if self.below(5) == 0 {
+            return self.word_run_case();
+        }
+        if self.below(5) == 0 {
+            return self.run_case();
         }
         if self.below(6) == 0 {
             return self.litset_case();

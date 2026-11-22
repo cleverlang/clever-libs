@@ -92,6 +92,26 @@ fun buildPrefilter(p: &mut Bytes, root: U64, off: U64): U64 {
     return PF_HDR + litn
   }
   setSlot(p, SL_PFPROPS, 0u64)
+  if (classRunNode(p, root)) {
+    // a class run: a search for the class's bytes (exactly where runs can start)
+    var set = [0u64, 0u64, 0u64, 0u64]
+    val cnt = runSet(p, root, set)
+    return byteSetPrefilter(p, off, set, cnt)
+  }
+  val (wr, looks, first, rest) = wordRunNode(p, root)
+  if (wr) {
+    // a word run: a search for its first bytes
+    var set = [0u64, 0u64, 0u64, 0u64]
+    var cnt = 0u64
+    for (b in 0u64 until 256u64) {
+      val inSet = if (hKind(p, first) == H_LIT) { b == hA(p, first) } else { bmHas(p, bmAt(hA(p, first)), b) }
+      if (inSet) {
+        set[(b >> 6) & 3u64] = set[(b >> 6) & 3u64] | (1u64 << (b & 63u64))
+        cnt = cnt + 1u64
+      }
+    }
+    return byteSetPrefilter(p, off, set, cnt)
+  }
   if (litAlternation(p, root)) {
     // an alternation of literals: the prefilter finds the matches themselves
     val len = litSetPrefilter(p, off)

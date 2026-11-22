@@ -27,6 +27,7 @@ fun prepare(prog: &Bytes, ws: &mut Bytes): U64 {
     wr64(ws, W_ID, id)
     copyBytes(ws, W_CLS, prog, P_CLS, 256u64)
     cachesInit(ws, ph(prog, H_STRIDE2))
+    if ((ph(prog, H_PROPS) & (PR_CLASSRUN | PR_WORDRUN)) != 0u64) { runFill(ws, prog) }
   }
   wr64(ws, W_STATS, need)
   0u64
@@ -46,6 +47,8 @@ fun pikeFind(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64,
 fun findAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) {
   if (start > hay.len) { return (false, 0u64, 0u64) }
   val props = ph(prog, H_PROPS)
+  if ((props & PR_CLASSRUN) != 0u64) { return runFind(ws, prog, hay, start) }
+  if ((props & PR_WORDRUN) != 0u64) { return wordRunFind(ws, prog, hay, start) }
   if ((props & PR_LITSET) != 0u64) {
     // an alternation of literals: the leftmost position where one occurs, the first of
     // them (in the pattern's order) that occurs there
@@ -88,7 +91,7 @@ fun findAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U
 
 fun isMatchAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): Bool {
   if (start > hay.len) { return false }
-  if ((ph(prog, H_PROPS) & (PR_LITERAL | PR_LITSET)) != 0u64) {
+  if ((ph(prog, H_PROPS) & (PR_LITERAL | PR_LITSET | PR_CLASSRUN | PR_WORDRUN)) != 0u64) {
     val (f, s, e) = findAt(prog, hay, start, ws)
     return f
   }
@@ -149,7 +152,7 @@ fun findNext(prog: &Bytes, hay: &Bytes, at: U64, lastEnd: U64, ws: &mut Bytes): 
 // (H_MINLEN > 0): the forward search alone. (found, end).
 fun findEndAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64) {
   val props = ph(prog, H_PROPS)
-  if ((props & (PR_LITERAL | PR_LITSET | PR_REV_INNER | PR_ANCHOR_END)) != 0u64) {
+  if ((props & (PR_LITERAL | PR_LITSET | PR_REV_INNER | PR_ANCHOR_END | PR_CLASSRUN | PR_WORDRUN)) != 0u64) {
     val (f, s, e) = findAt(prog, hay, start, ws)
     return (f, e)
   }
@@ -173,6 +176,8 @@ fun countMatches(prog: &Bytes, hay: &Bytes, ws: &mut Bytes): U64 {
     var c = 0u64
     var at = 0u64
     val props = ph(prog, H_PROPS)
+    if ((props & PR_CLASSRUN) != 0u64) { return runCount(ws, prog, hay, 0u64) }
+    if ((props & PR_WORDRUN) != 0u64) { return wordRunCount(ws, prog, hay, 0u64) }
     if ((props & PR_LITSET) != 0u64) {
       // an alternation of literals counted by Teddy in one scan
       val off = ph(prog, H_PFOFF)

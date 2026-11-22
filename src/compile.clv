@@ -64,6 +64,17 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   }
   if ((hAnch(p, root) & 2u64) != 0u64) { props = props | PR_ANCHOR_END }
   if (ngroups > 1u64) { props = props | PR_HAS_CAPS }
+  wr32(p, H_RUNREST, NONE32)
+  if (classRunNode(p, root)) {
+    props = props | PR_CLASSRUN
+    runHeader(p, root)
+  } else {
+    val (wr, looks, first, rest) = wordRunNode(p, root)
+    if (wr) {
+      props = props | PR_WORDRUN
+      wordRunHeader(p, looks, first, rest)
+    }
+  }
   props = props | prefilterProps(p, root, pfoff, pflen)
   wr64(p, H_MAGIC, PROG_MAGIC)
   wr64(p, H_USED, used)

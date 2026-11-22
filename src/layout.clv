@@ -59,6 +59,11 @@ const H_IPFOFF: U64 = 120u64
 const H_IPFLEN: U64 = 124u64
 const H_OPOFF: U64 = 128u64           // the one-pass DFA (onepass.clv): its offset and states
 const H_OPN: U64 = 132u64             // (0: the NFA is not one-pass)
+const H_RUNMIN: U64 = 136u64          // class runs (runs.clv): the repetition's bounds and its
+const H_RUNMAX: U64 = 140u64          // set (a bitmap index, or RUN_BYTE | the byte)
+const H_RUNSET: U64 = 144u64
+const H_RUNREST: U64 = 148u64         // word runs: the set of the bytes after the first (or NONE32)
+const H_RUNLOOKS: U64 = 152u64        // ... the look-arounds at the start (LK_* bits)
 const HDR_SIZE: U64 = 192u64
 
 const P_CLS: U64 = 192u64
@@ -71,6 +76,8 @@ const PR_HAS_CAPS: U64 = 4u64         // explicit capture groups exist
 const PR_ANCHOR_END: U64 = 8u64       // every match ends at the end (`\z` on every path)
 const PR_REV_INNER: U64 = 16u64       // the reverse inner strategy applies (inner.clv)
 const PR_LITSET: U64 = 32u64          // an alternation of literals: the prefilter's matches are the matches
+const PR_CLASSRUN: U64 = 64u64        // one byte class repeated greedily: matches are runs (runs.clv)
+const PR_WORDRUN: U64 = 128u64        // looks, a first byte, a greedy run (runs.clv)
 
 const NONE32: U64 = 0xFFFFFFFFu64
 
@@ -140,7 +147,9 @@ const W_ID: U64 = 8u64                // the program id the caches were built fo
 const W_GIVEUP: U64 = 16u64           // set when a lazy DFA gave up in the last search
 const W_STATS: U64 = 64u64            // the workspace size the program needs (U64), then unused
 const W_CLS: U64 = 256u64             // the program's byte classes, copied: 256 bytes
-const W_HDR_SIZE: U64 = 512u64
+const W_RUNSET: U64 = 512u64          // class runs: 1 for each byte of the class, else 0
+const W_RUNREST: U64 = 768u64         // word runs: the same for the bytes after the first
+const W_HDR_SIZE: U64 = 1024u64
 
 // One lazy DFA cache
 const TRANS_CAP: U64 = 131072u64      // transitions (U32), a power of two
