@@ -1,0 +1,5 @@
+noabort clever_zstd_decompress_ws: noabort: proven
+noabort clever_zstd_decompress: noabort (excluding resource, boundary and host traps): proven (allocates: yes, check points: 0, host calls: 0)
+noabort clever_zstd_get_frame_content_size: noabort: proven
+noabort clever_zstd_is_error: noabort: proven
+noabort clever_zstd_error_code: noabort: proven

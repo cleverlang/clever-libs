@@ -41,7 +41,8 @@ for f in zstd/*.clv; do
   laws=$(grep -c '^proven' "$OUT/prove.log" || true)
   echo "   $f: $laws laws proven"
 done
-grep -q 'clever_zstd_decompress_ws: noabort: proven' "$OUT/prove.log" || fail "clever_zstd_decompress_ws is not @noabort(strict)"
+# the obligations of the API, exactly: a dropped `@noabort` or a weakened one fails
+grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
 $C c zstd/zstd.clv --require-noabort -o "$OUT/zstd.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
 sites=$(python3 tools/sites.py zstd/zstd.clv 2>&1 | grep -v '^?:0:0  out' | grep -c '^zstd/' || true)
 [[ $sites == 0 ]] || { python3 tools/sites.py zstd/zstd.clv; fail "trap sites left in the decoder"; }
@@ -71,6 +72,8 @@ iters=20000; [[ $full == 1 ]] && iters=400000
 fdir="$OUT/fuzz-$(date +%s)"; mkdir -p "$fdir"
 ls "$OUT"/corpus/zst/*.zst | awk 'NR % 3 == 0' > "$OUT/fuzz-seeds.txt"
 tools/heavy.sh "$OUT/dfuzz" 1 "$iters" "$fdir" $(cat "$OUT/fuzz-seeds.txt") | tail -1
+# every input only Clever rejects must fail one of the RFC rules Clever enforces exactly
+python3 -I tests/triage.py "$fdir"
 
 step "wasm: LLVM route and clever wasm --direct"
 $C wasm zstd/zstd.clv -o "$OUT/zstd.llvm.wasm"

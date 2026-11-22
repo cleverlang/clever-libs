@@ -88,13 +88,14 @@ int main(int argc, char **argv) {
         else both_ok++;
       } else {
         if (!ea && eb) stricter++; else bad++;
-        if (saved < 200) {
+        if (saved < 5000) {
           char path[4096];
           snprintf(path, sizeof path, "%s/disagree-%ld-%s.zst", outdir, saved++, (!ea && eb) ? "stricter" : "WRONG");
           FILE *o = fopen(path, "wb");
           if (o) { fwrite(m, 1, n, o); fclose(o); }
-          printf("%s: libzstd %s (%zu), clever %s (%llu)\n", path, ea ? ZSTD_getErrorName(r) : "ok", ea ? 0 : r,
-                 eb ? ZSTD_getErrorName((size_t)c) : "ok", (unsigned long long)(eb ? 0 : c));
+          if (!(!ea && eb) || saved <= 20)
+            printf("%s: libzstd %s (%zu), clever %s (%llu)\n", path, ea ? ZSTD_getErrorName(r) : "ok", ea ? 0 : r,
+                   eb ? ZSTD_getErrorName((size_t)c) : "ok", (unsigned long long)(eb ? 0 : c));
         }
       }
       free(a); free(b);
