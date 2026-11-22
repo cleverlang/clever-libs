@@ -1,0 +1,38 @@
+package zstd
+
+// The public API: Zstandard (RFC 8878) as C functions (`clever header`), shaped like
+// libzstd's (zstd.h). Sizes are U64 (`size_t` on 64-bit hosts); a result is a size or an
+// error code, `(size_t)-code` with libzstd's codes, so `clever_zstd_is_error` is ZSTD_isError.
+//
+//   clever_zstd_decompress(dst, dst_len, src, src_len)        ZSTD_decompress
+//   clever_zstd_decompress_ws(dst, .., src, .., ws, ws_len)    ZSTD_decompressDCtx: a reusable
+//                                                           workspace of clever_zstd_dctx_size()
+//                                                           bytes, no allocation at all
+//   clever_zstd_dctx_size()                                    bytes of that workspace
+//   clever_zstd_get_frame_content_size(src, src_len)           ZSTD_getFrameContentSize
+//   clever_zstd_is_error(r), clever_zstd_error_code(r)            ZSTD_isError, ZSTD_getErrorCode
+//
+// Decoding is total on untrusted input: every export is `@noabort`, proven on each build
+// (`clever prove`, `clever c --require-noabort`); the workspace entry is `@noabort(strict)`
+// (no allocation, no stack check, no host call either).
+
+export fun clever_zstd_dctx_size(): U64 = WS_SIZE
+
+@noabort(strict)
+export fun clever_zstd_decompress_ws(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 =
+  decompressWs(dst, src, ws)
+
+@noabort
+export fun clever_zstd_decompress(dst: &mut Bytes, src: &Bytes): U64 {
+  var ws = Bytes.zeros(WS_SIZE)
+  decompressWs(dst, src, ws)
+}
+
+@noabort(strict)
+export fun clever_zstd_get_frame_content_size(src: &Bytes): U64 = frameContentSize(src)
+
+@noabort(strict)
+export fun clever_zstd_is_error(r: U64): Bool = isError(r)
+
+@noabort(strict)
+export fun clever_zstd_error_code(r: U64): U64 = errorCode(r)
