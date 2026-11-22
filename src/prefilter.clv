@@ -836,3 +836,9 @@ law fold_compare_exact(h: U64, l: U64): !(h < 256u64 && l < 256u64) ||
 law case_pair_bits(i: U64): !(i >= 1u64 && i <= 26u64) ||
   (isAsciiLetter(64u64 + i) && isLower(96u64 + i) && ((64u64 + i) | 32u64) == 96u64 + i)
   proof by bv
+
+// wordLanes' test of a lane (byte arithmetic wrapping at 8 bits: digits, letters through
+// the 0x20 bit, the underscore) is exactly isWordByte.
+law word_test_exact(x: U64): !(x < 256u64) ||
+  ((((x -% 48u64) & 255u64) < 10u64 || (((x | 32u64) -% 97u64) & 255u64) < 26u64 || x == 95u64) == isWordByte(x))
+  proof by bv

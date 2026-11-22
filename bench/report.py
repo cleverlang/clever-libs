@@ -1,29 +1,38 @@
 #!/usr/bin/env python3
 """BENCHMARKS.md's tables from a bench/run.sh log.
 
-    bench/report.py LOG [--md]
+    bench/report.py LOG [--vs EARLIER-LOG]
 
 For every row and engine: the median over rounds of each round's best time. Ratios are
 clever-regex's time over the other engine's, paired by round, their median (below 1:
 clever-regex faster), with the number of rounds clever-regex was faster. A ratio within
 5% of 1 is a tie. Rows where the engines' match counts or checksums disagree are flagged;
 PCRE2 rows that hit its match limit are marked `limit` (no time is comparable then).
+With --vs, a last table compares each row's time and ratio to Rust regex with an earlier
+log's (a round-to-round comparison).
 """
 import collections, statistics, sys
 
-log = sys.argv[1]
-rows = collections.OrderedDict()   # row -> engine -> [(round, best, median, count, sum, bytes, status)]
-header = []
-for line in open(log):
-    if line.startswith("#"):
-        header.append(line.rstrip())
-        continue
-    f = line.rstrip("\n").split("\t")
-    if len(f) != 9:
-        continue
-    rnd, row, eng, cnt, sm, best, med, nbytes, status = f
-    rows.setdefault(row, collections.OrderedDict()).setdefault(eng, []).append(
-        (int(rnd), int(best), int(med), int(cnt), int(sm), int(nbytes), status))
+
+def load(path):
+    """row -> engine -> [(round, best, median, count, sum, bytes, status)], header lines"""
+    rows = collections.OrderedDict()
+    header = []
+    for line in open(path):
+        if line.startswith("#"):
+            header.append(line.rstrip())
+            continue
+        f = line.rstrip("\n").split("\t")
+        if len(f) != 9:
+            continue
+        rnd, row, eng, cnt, sm, best, med, nbytes, status = f
+        rows.setdefault(row, collections.OrderedDict()).setdefault(eng, []).append(
+            (int(rnd), int(best), int(med), int(cnt), int(sm), int(nbytes), status))
+    return rows, header
+
+
+rows, header = load(sys.argv[1])
+earlier = load(sys.argv[sys.argv.index("--vs") + 1])[0] if "--vs" in sys.argv else None
 
 
 def fmt_time(ns):
@@ -114,3 +123,21 @@ for row, engs in rows.items():
 if len(wout) > 2:
     print()
     print("\n".join(wout))
+
+# round to round: clever-regex's time and its ratio to Rust regex, earlier log vs this one
+if earlier is not None:
+    cout = ["| row | clever-regex before | now | ratio to Rust before | now |", "|---|---:|---:|---|---|"]
+    moved = collections.Counter()
+    for row, engs in rows.items():
+        c, rust = engs.get("clever"), engs.get("rust-regex")
+        e = earlier.get(row, {})
+        c0, rust0 = e.get("clever"), e.get("rust-regex")
+        if not c or not rust or not c0 or not rust0:
+            continue
+        r0, r1 = paired(c0, rust0)[0], paired(c, rust)[0]
+        moved[(verdict(r0), verdict(r1))] += 1
+        cout.append(f"| {row} | {fmt_time(summary(c0))} | {fmt_time(summary(c))} | **{r0:.2f}** ({verdict(r0)}) | **{r1:.2f}** ({verdict(r1)}) |")
+    print()
+    print("\n".join(cout))
+    print()
+    print("Verdicts before -> now: " + ", ".join(f"{a} -> {b}: {n}" for (a, b), n in sorted(moved.items())) + ".")
