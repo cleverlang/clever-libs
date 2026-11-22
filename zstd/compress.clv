@@ -90,7 +90,12 @@ inline fun putSeq(cw: &mut Bytes, src: &Bytes, k: U64, nl: U64, lit: U64, ll: U6
       ml < 3u64 || ml > 0x20000u64 || off == 0u64 || off > 0xFFFF0000u64) {
     (r0, r1, r2)
   } else {
-    cw.sub(CW_LIT + nl, ll).copyFrom(src.sub(lit, ll))
+    // short runs 16 or 32 bytes at once (CW_LIT has 64 bytes of slack after LIT_CAP)
+    if (ll <= 16u64 && src.len - lit >= 16u64) { Vec<U8, 16>.loadLe(src, lit).storeLe(cw, CW_LIT + nl) }
+    else if (ll <= 32u64 && src.len - lit >= 32u64) {
+      Vec<U8, 16>.loadLe(src, lit).storeLe(cw, CW_LIT + nl)
+      Vec<U8, 16>.loadLe(src, lit + 16u64).storeLe(cw, CW_LIT + nl + 16u64)
+    } else { cw.sub(CW_LIT + nl, ll).copyFrom(src.sub(lit, ll)) }
     val at = CW_SEQ + k * 12u64
     cw.storeLe32(at, ll.truncU32())
     cw.storeLe32(at + 4u64, (ml - 3u64).truncU32())
@@ -133,11 +138,13 @@ inline fun hashWord(w: U64, mml: U64, hl: U64): U64 =
 // CW_SEQ: (sequences, literals, r0, r1, r2).
 fun parseFast(cw: &mut Bytes, src: &Bytes, bs: U64, be: U64, lo: U64, hl: U64, mml: U64,
     r0i: U64, r1i: U64, r2i: U64): (U64, U64, U64, U64, U64) {
+  val tsize = 1u64 << (hl & 31u64)
   if (cw.len < CW_FIXED || bs > be || be > src.len || lo > bs || be - bs > LIT_CAP || hl > 22u64 ||
-      cw.len - CW_FIXED < (4u64 << hl) || be - bs < 16u64) {
+      cw.len - CW_FIXED < tsize * 4u64 || be - bs < 16u64) {
     return (0u64, 0u64, r0i, r1i, r2i)
   }
-  val hmask = (1u64 << hl) - 1u64
+  // the table's entries are CW_FIXED + 4h for h <= hmask: inside cw (checked above)
+  val hmask = tsize - 1u64
   var r0 = r0i
   var r1 = r1i
   var r2 = r2i
@@ -158,28 +165,36 @@ fun parseFast(cw: &mut Bytes, src: &Bytes, bs: U64, be: U64, lo: U64, hl: U64, m
     val c1 = tabGet(cw, CW_FIXED + h1 * 4u64)
     tabSet(cw, CW_FIXED + h0 * 4u64, ip + 1u64)
     tabSet(cw, CW_FIXED + h1 * 4u64, ip1 + 1u64)
-    val cur0 = w & 0xFFFFFFFFu64
-    val cur1 = w1 & 0xFFFFFFFFu64
-    // the most recent offset at ip + 1; else ip's candidate, else ip + 1's
+    // the most recent offset at ip + 1; else ip's candidate, else ip + 1's: each compared
+    // 8 bytes at once against the word already loaded (the first differing byte is the
+    // length when it is below 8; else matchLen goes on)
     var mstart = ip
     var off = 0u64
     var ml = 0u64
-    if (r0 >= 1u64 && r0 <= ip1 - lo && srcGet32(src, ip1 - r0).toU64() == cur1) {
+    var nip = ip
+    // (a match is shorter than the block, so the masks after matchLen change nothing)
+    if (r0 >= 1u64 && r0 <= ip1 - lo && ((src.loadLe64(ip1 - r0) ^ w1) & 0xFFFFFFFFu64) == 0u64) {
+      val xr = src.loadLe64(ip1 - r0) ^ w1
       mstart = ip1
       off = r0
-      ml = matchLen(src, ip1 - r0, ip1, be - ip1)
-    } else if (c0 > lo && c0 <= ip && srcGet32(src, c0 - 1u64).toU64() == cur0) {
+      ml = if (xr != 0u64) { ctz(xr).toU64() >> 3 }
+           else { 8u64 + (matchLen(src, ip1 - r0 + 8u64, ip1 + 8u64, be - ip1 - 8u64) & 0xFFFFFu64) }
+    } else if (c0 > lo && c0 <= ip && ((src.loadLe64(c0 - 1u64) ^ w) & 0xFFFFFFFFu64) == 0u64) {
+      val x0 = src.loadLe64(c0 - 1u64) ^ w
       off = ip - (c0 - 1u64)
-      ml = matchLen(src, c0 - 1u64, ip, be - ip)
-    } else if (c1 > lo && c1 <= ip1 && srcGet32(src, c1 - 1u64).toU64() == cur1) {
+      ml = if (x0 != 0u64) { ctz(x0).toU64() >> 3 }
+           else { 8u64 + (matchLen(src, c0 + 7u64, ip + 8u64, be - ip - 8u64) & 0xFFFFFu64) }
+    } else if (c1 > lo && c1 <= ip1 && ((src.loadLe64(c1 - 1u64) ^ w1) & 0xFFFFFFFFu64) == 0u64) {
+      val x1 = src.loadLe64(c1 - 1u64) ^ w1
       mstart = ip1
       off = ip1 - (c1 - 1u64)
-      ml = matchLen(src, c1 - 1u64, ip1, be - ip1)
+      ml = if (x1 != 0u64) { ctz(x1).toU64() >> 3 }
+           else { 8u64 + (matchLen(src, c1 + 7u64, ip1 + 8u64, be - ip1 - 8u64) & 0xFFFFFu64) }
     }
     if (ml < mml || ml < 4u64 || off == 0u64 || mstart < lo || off > mstart - lo || mstart > be || ml > be - mstart) {
       // no match: skip faster the longer there has been none
       val step = 2u64 + (((ip - anchor) >> 6) & 0xFFFFu64)
-      ip = if (step < ilimit - ip) { ip + step } else { ilimit }
+      nip = if (step < ilimit - ip) { ip + step } else { ilimit }
     } else {
       // extend backwards into the literals
       var s = mstart - off
@@ -198,13 +213,15 @@ fun parseFast(cw: &mut Bytes, src: &Bytes, bs: U64, be: U64, lo: U64, hl: U64, m
       nLit = nLit + ll
       val next = mstart + ml
       if (next <= ip) { break }
-      ip = next
+      nip = next
       anchor = next
       // a position inside the match, for later matches
       if (next - bs >= 2u64 && next <= ilimit) {
         tabSet(cw, CW_FIXED + (hashAt(src, next - 2u64, mml, hl) & hmask) * 4u64, next - 1u64)
       }
     }
+    if (nip <= ip || nip > be) { break }
+    ip = nip
   }
   (nSeq, putLastLiterals(cw, src, anchor, be, nLit), r0, r1, r2)
 }
@@ -247,22 +264,28 @@ fun parseDouble(cw: &mut Bytes, src: &Bytes, bs: U64, be: U64, lo: U64, hl: U64,
     var off = 0u64
     var ml = 0u64
     var nip = ip
-    if (r0 >= 1u64 && r0 <= ip1 - lo && srcGet32(src, ip1 - r0).toU64() == (w1 & 0xFFFFFFFFu64)) {
+    // each candidate compared 8 bytes at once against the word already loaded; matchLen
+    // goes on past 8 equal bytes (a match is shorter than the block: the masks are no-ops)
+    if (r0 >= 1u64 && r0 <= ip1 - lo && ((src.loadLe64(ip1 - r0) ^ w1) & 0xFFFFFFFFu64) == 0u64) {
+      val xr = src.loadLe64(ip1 - r0) ^ w1
       mstart = ip1
       off = r0
-      ml = matchLen(src, ip1 - r0, ip1, be - ip1)
-    } else if (cL > lo && cL <= ip && srcGet64(src, cL - 1u64) == w) {
+      ml = if (xr != 0u64) { ctz(xr).toU64() >> 3 }
+           else { 8u64 + (matchLen(src, ip1 - r0 + 8u64, ip1 + 8u64, be - ip1 - 8u64) & 0xFFFFFu64) }
+    } else if (cL > lo && cL <= ip && src.loadLe64(cL - 1u64) == w) {
       off = ip - (cL - 1u64)
-      ml = matchLen(src, cL - 1u64, ip, be - ip)
-    } else if (cS > lo && cS <= ip && srcGet32(src, cS - 1u64).toU64() == (w & 0xFFFFFFFFu64)) {
+      ml = 8u64 + (matchLen(src, cL + 7u64, ip + 8u64, be - ip - 8u64) & 0xFFFFFu64)
+    } else if (cS > lo && cS <= ip && ((src.loadLe64(cS - 1u64) ^ w) & 0xFFFFFFFFu64) == 0u64) {
       tabSet(cw, CW_FIXED + hL1 * 4u64, ip1 + 1u64)
-      if (cL1 > lo && cL1 <= ip1 && srcGet64(src, cL1 - 1u64) == w1) {
+      if (cL1 > lo && cL1 <= ip1 && src.loadLe64(cL1 - 1u64) == w1) {
         mstart = ip1
         off = ip1 - (cL1 - 1u64)
-        ml = matchLen(src, cL1 - 1u64, ip1, be - ip1)
+        ml = 8u64 + (matchLen(src, cL1 + 7u64, ip1 + 8u64, be - ip1 - 8u64) & 0xFFFFFu64)
       } else {
+        val xs = src.loadLe64(cS - 1u64) ^ w
         off = ip - (cS - 1u64)
-        ml = matchLen(src, cS - 1u64, ip, be - ip)
+        ml = if (xs != 0u64) { ctz(xs).toU64() >> 3 }
+             else { 8u64 + (matchLen(src, cS + 7u64, ip + 8u64, be - ip - 8u64) & 0xFFFFFu64) }
       }
     }
     if (ml < mml || ml < 4u64 || off == 0u64 || mstart < lo || off > mstart - lo || mstart > be || ml > be - mstart) {

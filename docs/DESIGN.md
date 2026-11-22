@@ -73,6 +73,12 @@ the input length. It is never derived from the frame being decoded. They are pla
   engine stays within its per-function budget (below).
 - **Execution:** a sequence's literals and match are copied 16 or 8 bytes at a time when at
   least 32 bytes of output room remain after the match, and exactly otherwise.
+  - The first 32 bytes of literals, and the first 16 of a match at an offset of 8 or more,
+    are copied inline. Only longer runs go to the small copy loops (`wildLits`,
+    `wildMatch16`, `wildMatch8`), which most sequences never reach.
+  - Decoding and execution stay separate loops, 128 sequences at a time. A fused loop was
+    measured: it was slower on source code, since copy-branch mispredicts stall the
+    FSE-state chain.
   - Offsets below 8 copy their first 8 bytes one at a time. After that they copy 8 bytes at
     a time from a multiple of the period at least 8 back.
   - A copy may write past the match: later sequences overwrite it, and only bytes within
@@ -135,6 +141,8 @@ and the reader zero-fills nothing. A stream shorter than 8 bytes is read byte by
   - Levels 1–2 use a greedy parser over one hash table. Two positions are hashed and looked
     up per step (libzstd's pipelining). The most recent offset is tried first, one byte
     ahead, and positions are skipped faster the longer no match is found.
+  - Every candidate is compared 8 bytes at once against the word already loaded. A length
+    below 8 comes from `ctz`, and `matchLen` is called only past 8 equal bytes.
   - Levels 3–4 use two hash tables (libzstd's double-fast): an 8-byte hash finds long
     matches and a 5-byte hash short ones, and a short match gives way to a long one at
     the next position.
