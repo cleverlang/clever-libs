@@ -7,8 +7,8 @@
 // their mean. Prints one line per row and engine:
 //   row \t engine \t matches \t checksum \t best_ns \t median_ns \t bytes \t status
 // status: ok, error (the pattern does not compile) or limit (PCRE2's match limit hit).
-// The checksum sums the match spans (and group spans for captures rows) so engines can be
-// compared beyond the count.
+// The checksum sums group spans for captures rows and start + end of every match for spans
+// rows (every match's span computed), so engines can be compared beyond the count.
 //
 //   bench ROWS CORPUSDIR MS ENGINE[,ENGINE...] [ROW-PREFIX]
 #define PCRE2_CODE_UNIT_WIDTH 8
@@ -80,6 +80,12 @@ static result_t clever_run(clever_t *c, const char *kind, const uint8_t *h, size
     r.matches = (long)clever_regex_count(c->prog, c->plen, h, n, c->ws, c->wlen);
   } else if (!strcmp(kind, "ismatch")) {
     r.matches = (long)clever_regex_is_match(c->prog, c->plen, h, n, c->ws, c->wlen);
+  } else if (!strcmp(kind, "spans")) {
+    uint8_t iter[16] = {0}; uint64_t span[2];
+    while (clever_regex_find_next(c->prog, c->plen, h, n, iter, 16, (uint8_t *)span, 16, c->ws, c->wlen) == 1) {
+      r.matches++;
+      r.sum += span[0] + span[1];
+    }
   } else {
     uint64_t slots[64]; uint64_t at = 0, last = UINT64_MAX;
     for (;;) {
@@ -139,6 +145,7 @@ static result_t pcre_run(pcre_t *p, const char *kind, const uint8_t *h, size_t n
     if (rc < 0) { r.status = (rc == PCRE2_ERROR_MATCHLIMIT || rc == PCRE2_ERROR_DEPTHLIMIT || rc == PCRE2_ERROR_HEAPLIMIT) ? 2 : 1; break; }
     r.matches++;
     if (caps) { for (int g = 0; g < rc; g++) if (ov[2 * g] != PCRE2_UNSET) r.sum += ov[2 * g + 1] - ov[2 * g]; }
+    else if (!strcmp(kind, "spans")) r.sum += ov[0] + ov[1];
     opts = (ov[0] == ov[1]) ? (PCRE2_NOTEMPTY_ATSTART | PCRE2_ANCHORED) : 0;
     at = ov[1];
   }

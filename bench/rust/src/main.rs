@@ -15,6 +15,15 @@ fn run(re: &Regex, kind: &str, h: &[u8]) -> (u64, u64) {
     match kind {
         "count" => (re.find_iter(h).count() as u64, 0),
         "ismatch" => (re.is_match(h) as u64, 0),
+        "spans" => {
+            let mut n = 0u64;
+            let mut sum = 0u64;
+            for m in re.find_iter(h) {
+                n += 1;
+                sum += (m.start() + m.end()) as u64;
+            }
+            (n, sum)
+        }
         _ => {
             let mut n = 0u64;
             let mut sum = 0u64;

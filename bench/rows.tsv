@@ -1,5 +1,6 @@
 # The benchmark rows: name, kind, corpus, pattern (tab-separated; patterns verbatim).
-# kind: count (find_iter matches), captures (captures_iter, every group read), ismatch,
+# kind: count (find_iter matches), spans (find_iter, every span read), captures
+#       (captures_iter, every group read), ismatch,
 #       compile (the pattern only). corpus: a file of bench/corpus.py, or a*N (N bytes 'a').
 # Every engine runs the same rows; bench/report.py flags rows whose counts disagree.
 #
@@ -36,6 +37,15 @@ sparse/heading	count	prose	(?m)^#+ .*$
 none/digits	count	prose	\d{20}
 none/random	count	random	[a-z]{12}
 none/ismatch	ismatch	random	[a-z]{12}
+# every match with its span (find_iter / find_next): the same work in every engine (the
+# count rows let each engine skip what a count does not need: clever-regex skips match
+# starts when no match can be empty)
+spans/word	spans	prose	\w+
+spans/ident	spans	code	\b[A-Za-z_][A-Za-z0-9_]*\b
+spans/email	spans	logs	[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}
+spans/date	spans	logs	\d{4}-\d{2}-\d{2}
+spans/alt	spans	prose	Clever|Rust|Lean
+spans/heading	spans	prose	(?m)^#+ .*$
 # capture groups
 captures/date	captures	logs	(\d{4})-(\d{2})-(\d{2})
 captures/kv	captures	logs	(\w+)=(\w+)
