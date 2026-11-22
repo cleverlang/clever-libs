@@ -19,7 +19,7 @@ package regex
 //
 // Section (H_PFOFF, H_PFLEN bytes):
 //   +0 kind  +4 n (bytes / needle length / literals)  +8 rare offset 1  +12 rare offset 2
-//   +16 Teddy mask length
+//   +16 Teddy mask length  +28 PF_WSTART (range sets and Teddy)
 //   +32 data: the bytes; the shufti tables (lo, hi: 16 bytes each); the needle; Teddy's
 //       6 tables (lo0 hi0 lo1 hi1 lo2 hi2) then 16 bytes per literal (+0 length, +8 bytes)
 
@@ -32,6 +32,7 @@ const PF_NEVER: U64 = 5u64
 const PF_RANGES: U64 = 6u64
 const PF_HDR: U64 = 32u64
 const PF_MIN: U64 = PF_HDR + 32u64   // every section's length at least (padPrefilter)
+const PF_WSTART: U64 = 28u64          // (U32) 1: candidates after a word byte are skipped (wordStartLed)
 const POISON_RANK: U64 = 250u64      // regex-syntax: a single byte this common is useless
 
 // ---------------------------------------------------------------- compile time
@@ -123,7 +124,10 @@ fun buildPrefilter(p: &mut Bytes, root: U64, off: U64): U64 {
   }
   val ci = ciLeadPrefilter(p, root, off)
   if (ci > 0u64) { return ci }
-  buildLitPrefilter(p, root, off)
+  val len = buildLitPrefilter(p, root, off)
+  val k = rd32(p, off)
+  if ((k == PF_RANGES || k == PF_TEDDY) && wordStartLed(p, root)) { wr32(p, off +% PF_WSTART, 1u64) }
+  len
 }
 
 // A case-insensitive string leading every match (the first elements of the top
@@ -312,8 +316,11 @@ fun byteSetPrefilter(p: &mut Bytes, off: U64, set: &Array<U64, 4>, cnt: U64): U6
 }
 
 // The first position >= from whose byte is in one of n (1..3) runs [lo, lo + len), a run of
-// length 0 being empty (lengths up to 255; a run of all 256 bytes never reaches here).
-fun findRanges(hay: &Bytes, from: U64, n: U64, lo0: U8, l0: U8, lo1: U8, l1: U8, lo2: U8, l2: U8): U64 {
+// length 0 being empty (lengths up to 255; a run of all 256 bytes never reaches here). With
+// wst, only a position at 0 or after a non-word byte counts (a pattern led by `\b`, `\<`,
+// whose first bytes are word bytes, starts nowhere else): the word bytes of a block, one
+// lane later, clear its candidates.
+fun findRanges(hay: &Bytes, from: U64, n: U64, lo0: U8, l0: U8, lo1: U8, l1: U8, lo2: U8, l2: U8, wst: Bool): U64 {
   if (from > hay.len) { return NO_MATCH }
   val a0 = Vec<U8, 16>.splat(lo0)
   val a1 = Vec<U8, 16>.splat(lo1)
@@ -328,8 +335,9 @@ fun findRanges(hay: &Bytes, from: U64, n: U64, lo0: U8, l0: U8, lo1: U8, l1: U8,
     val m0 = (x0 -% a0).lt(n0) | (x0 -% a1).lt(n1) | (x0 -% a2).lt(n2)
     val m1 = (x1 -% a0).lt(n0) | (x1 -% a1).lt(n1) | (x1 -% a2).lt(n2)
     if (maxLane(m0 | m1) != 0u8) {
-      val m = laneMask(m0) | (laneMask(m1) << 16)
-      return i +% ctz(m).toU64()
+      var m = laneMask(m0) | (laneMask(m1) << 16)
+      if (wst) { m = m & ~(((wordLanes(x0) | (wordLanes(x1) << 16)) << 1) | wordBefore(hay, i)) }
+      if (m != 0u64) { return i +% ctz(m).toU64() }
     }
     i = i + 32u64
   }
@@ -337,23 +345,55 @@ fun findRanges(hay: &Bytes, from: U64, n: U64, lo0: U8, l0: U8, lo1: U8, l1: U8,
     // the last bytes: a vector, then one ending at the end, its lanes before i shifted out
     if (hay.len - i >= 16u64) {
       val x = Vec<U8, 16>.loadLe(hay, i)
-      val m = laneMask((x -% a0).lt(n0) | (x -% a1).lt(n1) | (x -% a2).lt(n2))
+      var m = laneMask((x -% a0).lt(n0) | (x -% a1).lt(n1) | (x -% a2).lt(n2))
+      if (wst) { m = m & ~((wordLanes(x) << 1) | wordBefore(hay, i)) }
       if (m != 0u64) { return i +% ctz(m).toU64() }
       i = i + 16u64
     }
     if (i >= hay.len) { return NO_MATCH }
     val b = hay.len - 16u64
     val x = Vec<U8, 16>.loadLe(hay, b)
-    val m = laneMask((x -% a0).lt(n0) | (x -% a1).lt(n1) | (x -% a2).lt(n2)) >> ((i -% b) & 15u64)
+    var m = laneMask((x -% a0).lt(n0) | (x -% a1).lt(n1) | (x -% a2).lt(n2))
+    if (wst) { m = m & ~((wordLanes(x) << 1) | wordBefore(hay, b)) }
+    m = m >> ((i -% b) & 15u64)
     if (m != 0u64) { return i +% ctz(m).toU64() }
     return NO_MATCH
   }
   while (i < hay.len) decreases (hay.len - i) {
     val x = hay[i]
-    if ((x -% lo0) < l0 || (n >= 2u64 && (x -% lo1) < l1) || (n >= 3u64 && (x -% lo2) < l2)) { return i }
+    if (((x -% lo0) < l0 || (n >= 2u64 && (x -% lo1) < l1) || (n >= 3u64 && (x -% lo2) < l2)) &&
+        (!wst || wordBefore(hay, i) == 0u64)) { return i }
     i = i + 1u64
   }
   NO_MATCH
+}
+
+// The lanes of x holding word bytes ([0-9A-Za-z_]), as bits.
+inline fun wordLanes(x: Vec<U8, 16>): U64 =
+  laneMask((x -% Vec<U8, 16>.splat(48u8)).lt(Vec<U8, 16>.splat(10u8)) |
+    ((x | Vec<U8, 16>.splat(32u8)) -% Vec<U8, 16>.splat(97u8)).lt(Vec<U8, 16>.splat(26u8)) |
+    x.eq(Vec<U8, 16>.splat(95u8)))
+
+// 1 when the byte before position i is a word byte (0 at the start, where i - 1 wraps
+// out of range and reads 0).
+inline fun wordBefore(hay: &Bytes, i: U64): U64 = if (isWordByte(rd8(hay, i -% 1u64))) { 1u64 } else { 0u64 }
+
+// Does every match start with a look that, before a word byte, needs a non-word byte or
+// the start before it (`\b`, `\<`, `\b{start}`, `\b{start-half}` first in the top
+// concatenation), and does every prefix literal (set 0) start with a word byte? Then a
+// prefilter candidate after a word byte is no match start.
+fun wordStartLed(p: &Bytes, root: U64): Bool {
+  val top = uncapture(p, root)
+  if (hKind(p, top) != H_CAT || hB(p, top) == 0u64) { return false }
+  val first = hChild(p, top, 0u64)
+  val k = hA(p, first)
+  if (hKind(p, first) != H_LOOK || (k != LK_WORD && k != LK_WSTART && k != LK_WSTART_HALF)) { return false }
+  val n = seqCount(p, 0u64)
+  if (n == 0u64 || seqInf(p, 0u64)) { return false }
+  for (i in 0u64 until n) {
+    if (litLen(p, 0u64, i) == 0u64 || !isWordByte(litByte(p, 0u64, i, 0u64))) { return false }
+  }
+  true
 }
 
 // A match of a literal-set program at or after `from`: (start, length) or (NO_MATCH, 0).
@@ -741,7 +781,8 @@ fun pfFindAt(prog: &Bytes, off: U64, hay: &Bytes, from: U64): U64 {
       prog.loadLe32(off + 20u64) != 0u32)
   }
   if (kind == PF_RANGES) {
-    return findRanges(hay, from, n, prog[d], prog[d + 1u64], prog[d + 2u64], prog[d + 3u64], prog[d + 4u64], prog[d + 5u64])
+    return findRanges(hay, from, n, prog[d], prog[d + 1u64], prog[d + 2u64], prog[d + 3u64], prog[d + 4u64], prog[d + 5u64],
+      prog.loadLe32(off + PF_WSTART) != 0u32)
   }
   if (kind == PF_SHUFTI) { return findShufti(hay, from, Vec<U8, 16>.loadLe(prog, d), Vec<U8, 16>.loadLe(prog, d + 16u64)) }
   if (kind == PF_TEDDY) {

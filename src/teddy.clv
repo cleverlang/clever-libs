@@ -14,7 +14,7 @@ package regex
 // verification folds exactly the literal's letters.
 //
 // Section (a prefilter section, prefilter.clv): +0 PF_TEDDY, +4 n, +16 m, +20 1 when a
-// literal is case-insensitive, +24 the length of the shortest literal; +32 the eight
+// literal is case-insensitive, +24 the length of the shortest literal, +28 PF_WSTART; +32 the eight
 // tables (lo0 hi0 .. lo3 hi3); +160 per bucket a U64 of its literals; +224 n entries of
 // 32 bytes (+0 length, +2 case-insensitive, +3 bucket, +4 offset of the bytes within the
 // section, +8 the first 8 bytes, zero-padded, +16 0x20 at the case-folded ones); then the
@@ -80,41 +80,60 @@ fun teddyBuild(p: &mut Bytes, off: U64): U64 {
     total = total +% l
   }
   // up to 8 literals have a bucket each, so 3 bytes of fingerprint are selective enough
-  // and the fourth costs a load and two lookups per 16 bytes; more share buckets: 4
-  val mcap = if (n <= 8u64) { 3u64 } else { 4u64 }
-  val m = if (minLen > mcap) { mcap } else { minLen }
+  // and the fourth costs a load and two lookups per 16 bytes; more share buckets: 4. A
+  // literal shorter than m takes any byte at the positions after it, in buckets of its own
+  // (the short literals share buckets in proportion to their number, at least one): a
+  // two-byte literal no longer cuts every fingerprint to two bytes.
+  val m = if (n <= 8u64) { 3u64 } else { 4u64 }
+  var nShort = 0u64
+  for (i in 0u64 until n) { if (stageLen(p, i) < m) { nShort = nShort + 1u64 } }
+  val share = (8u64 *% nShort +% n / 2u64) / n
+  val shortBuckets = if (nShort == 0u64) { 0u64 } else if (nShort == n) { 8u64 }
+    else if (share < 1u64) { 1u64 } else if (share > 7u64) { 7u64 } else { share }
   var ci = false
   for (i in 0u64 until n) { if (stageCi(p, i)) { ci = true } }
   val fold = if (ci) { 32u64 } else { 0u64 }
   val size = TD_ENTRIES +% n *% 32u64 +% total
   if (size > PF_MAX) { return 0u64 }
   fillBytes(p, off +% TD_TABLES, TD_ENTRIES - TD_TABLES, 0u8)
-  // buckets: literals with the same first m bytes share one; new prefixes round-robin
-  var nextBucket = 0u64
+  // buckets: literals of m bytes or more with the same first m bytes share one; new
+  // prefixes round-robin over the long buckets, short literals over the short ones
+  var nextShort = 0u64
+  var nextLong = 0u64
   var bytesAt = TD_ENTRIES +% n *% 32u64
   for (i in 0u64 until n) {
     var bucket = NONE64
+    val short = stageLen(p, i) < m
     var j = 0u64
-    while (j < i && bucket == NONE64) decreases (i - j) {
-      var same = true
+    while (j < i && bucket == NONE64 && !short) decreases (i - j) {
+      var same = stageLen(p, j) >= m
       for (k in 0u64 until 4u64) { if (k < m && stageByte(p, i, k) != stageByte(p, j, k)) { same = false } }
       if (same) { bucket = rd8(p, off +% TD_ENTRIES +% j *% 32u64 +% 3u64) }
       j = j + 1u64
     }
-    if (bucket == NONE64) {
-      bucket = nextBucket & 7u64
-      nextBucket = nextBucket +% 1u64
+    if (bucket == NONE64 && short) {
+      bucket = nextShort
+      nextShort = if (nextShort +% 1u64 >= shortBuckets) { 0u64 } else { nextShort +% 1u64 }
+    } else if (bucket == NONE64) {
+      bucket = shortBuckets +% nextLong
+      nextLong = if (shortBuckets +% nextLong +% 1u64 >= 8u64) { 0u64 } else { nextLong +% 1u64 }
     }
     val bit = 1u64 << (bucket & 7u64)
     val ma = off +% TD_MASKS +% (bucket & 7u64) *% 8u64
     wr64(p, ma, rd64(p, ma) | (1u64 << (i & 63u64)))
     for (k in 0u64 until 4u64) {
-      if (k < m) {
+      if (k < m && k < stageLen(p, i)) {
         val c = stageByte(p, i, k) | fold
         val lo = off +% TD_TABLES +% k *% 32u64 +% (c & 15u64)
         val hi = off +% TD_TABLES +% k *% 32u64 +% 16u64 +% (c >> 4)
         wr8(p, lo, rd8(p, lo) | bit)
         wr8(p, hi, rd8(p, hi) | bit)
+      } else if (k < m) {
+        // past the literal's end: every byte
+        for (x in 0u64 until 32u64) {
+          val t = off +% TD_TABLES +% k *% 32u64 +% x
+          wr8(p, t, rd8(p, t) | bit)
+        }
       }
     }
     val l = stageLen(p, i)
@@ -157,10 +176,12 @@ fun teddyBits(hay: &Bytes, p: U64, prog: &Bytes, sec: U64, m: U64): U64 {
   val fold = if (rd32(prog, sec +% 20u64) != 0u64) { 32u64 } else { 0u64 }
   for (k in 0u64 until 4u64) {
     if (k < m) {
-      if (p +% k >= hay.len) { return 0u64 }
-      val b = hay[p +% k].toU64() | fold
-      val t = sec +% TD_TABLES +% k *% 32u64
-      bits = bits & rd8(prog, t +% (b & 15u64)) & rd8(prog, t +% 16u64 +% (b >> 4))
+      // (past the end: any byte, as for a literal shorter than m; verification decides)
+      if (p +% k < hay.len) {
+        val b = hay[p +% k].toU64() | fold
+        val t = sec +% TD_TABLES +% k *% 32u64
+        bits = bits & rd8(prog, t +% (b & 15u64)) & rd8(prog, t +% 16u64 +% (b >> 4))
+      }
     }
   }
   bits
@@ -238,6 +259,7 @@ fun teddyScanV(hay: &Bytes, from: U64, prog: &Bytes, sec: U64, counting: Bool, l
   val m = rd32(prog, sec +% 16u64)
   val low4 = Vec<U8, 16>.splat(15u8)
   val fold = Vec<U8, 16>.splat(if (rd32(prog, sec +% 20u64) != 0u64) { 32u8 } else { 0u8 })
+  val wst = rd32(prog, sec +% PF_WSTART) != 0u64
   var lanes = [0u8; 16]
   var count = 0u64
   var i = from
@@ -258,11 +280,14 @@ fun teddyScanV(hay: &Bytes, from: U64, prog: &Bytes, sec: U64, counting: Bool, l
     }
     var next = i + 16u64
     if (maxLane(c) != 0u8) {
+      // the lanes in order (with wst, not one after a word byte); a match ends the block
+      // (counting: the scan goes on after it)
       c.store(lanes, 0u64)
       var j = 0u64
       var hit = false
       while (j < 16u64 && !hit) decreases (16u64 - j) {
-        val bits = lanes[j].toU64()
+        var bits = lanes[j].toU64()
+        if (wst && bits != 0u64) { if (wordBefore(hay, i + j) != 0u64) { bits = 0u64 } }
         if (bits != 0u64) {
           val l = teddyMatchLen(hay, i + j, prog, sec, bits)
           if (l > 0u64) {
@@ -279,7 +304,9 @@ fun teddyScanV(hay: &Bytes, from: U64, prog: &Bytes, sec: U64, counting: Bool, l
     i = next
   }
   while (i < hay.len) decreases (hay.len - i) {
-    val l = teddyMatchLen(hay, i, prog, sec, teddyBits(hay, i, prog, sec, m))
+    var bits = teddyBits(hay, i, prog, sec, m)
+    if (wst) { if (wordBefore(hay, i) != 0u64) { bits = 0u64 } }
+    val l = teddyMatchLen(hay, i, prog, sec, bits)
     if (l > 0u64) {
       if (!counting) { return (i, l) }
       count = count +% 1u64

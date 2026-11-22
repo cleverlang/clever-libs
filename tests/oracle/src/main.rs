@@ -295,8 +295,49 @@ impl Gen {
         (p, if self.below(8) == 0 { 1 } else { 0 }, hay)
     }
 
+    // A look, then digits or an alternation of words of mixed lengths (range-set and Teddy
+    // prefilters that skip candidates after a word byte, Teddy buckets with positions past
+    // a short literal's end), and shapes just outside (\\B, (?m)^, a first byte that is not
+    // a word byte, case folding); haystacks of words, numbers and punctuation, long enough
+    // for the vector loops.
+    fn led_case(&mut self) -> (String, u32, Vec<u8>) {
+        let pre = self.pick(&["\\b", "\\b", "\\<", "\\b{start}", "\\b{start-half}", "\\B", "(?m)^", "", "\\b\\B"]);
+        let body = match self.below(4) {
+            0 => {
+                let n = self.below(4);
+                let mut b = String::new();
+                for _ in 0..n {
+                    b.push_str(self.pick(&["(?:\\d{1,3}\\.)", "\\d{1,3}\\.", "[0-9]+-", "[1-3]x"]));
+                }
+                b.push_str(self.pick(&["\\d{1,3}", "\\d+", "[0-9a-f]{2,}", "[1-3]", "\\d"]));
+                b
+            }
+            1 | 2 => {
+                let words = ["if", "fun", "val", "var", "while", "return", "else", "for", "match", "let", "def", "theorem",
+                    "a", "ab", "x_", "_z", "9", "1a", "els", "re"];
+                let n = 2 + self.below(11);
+                let ws: Vec<&str> = (0..n).map(|_| words[self.below(words.len() as u64) as usize]).collect();
+                format!("(?:{})", ws.join("|"))
+            }
+            _ => self.pick(&["(?:\\.|ab)", "(?:-x|if)", "(?:\\.\\d|12)", "(?: |a)"]).to_string(),
+        };
+        let post = self.pick(&["\\b", "\\b", "", "\\B", "$", "\\b{end}"]);
+        let p = format!("{}{}{}", pre, body, post);
+        let tokens = ["if", "fun", "val", "while", "let", "x", "_", "9", "12", "3.4", "255.", "a1", "1a", " ", ".", "-",
+            "\n", "theorem", "ret", "return", "els", "else", "IF", "Val", "1.2.3.4", "abc"];
+        let want = self.below(120) as usize;
+        let mut hay = Vec::new();
+        while hay.len() < want {
+            hay.extend_from_slice(unescape(tokens[self.below(tokens.len() as u64) as usize]).as_slice());
+        }
+        (p, if self.below(6) == 0 { 1 } else { 0 }, hay)
+    }
+
     fn case(&mut self) -> (String, u32, Vec<u8>) {
         self.names = 0;
+        if self.below(6) == 0 {
+            return self.led_case();
+        }
         if self.below(4) == 0 {
             return self.inner_case();
         }
