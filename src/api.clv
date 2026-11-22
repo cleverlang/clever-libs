@@ -6,6 +6,7 @@ export fun clever_png_crc32(crc: U32, src: &Bytes): U32 = crc32Update(crc, src, 
 @noabort(strict)
 export fun clever_png_adler32(adler: U32, src: &Bytes): U32 = adler32Update(adler, src, 0u64, src.len)
 
+@noabort(strict)
 export fun clever_inflate_ws_size(): U64 = INF_WS
 
 @noabort(strict)
@@ -55,8 +56,10 @@ export fun clever_png_decode(dst: &mut Bytes, src: &Bytes, fmt: U32, ws: &mut By
 //   clever_deflate_compress(dst, src, level, ws)   raw DEFLATE stream (RFC 1951)
 // Levels 0..9 as zlib's (0 stored, 1..3 greedy, 4..9 lazy; 6 its default).
 
+@noabort(strict)
 export fun clever_deflate_ws_size(): U64 = E_WS
 
+@noabort(strict)
 export fun clever_deflate_bound(n: U64): U64 = zlibBound(n)
 
 @noabort(strict)
@@ -77,9 +80,11 @@ export fun clever_deflate_compress(dst: &mut Bytes, src: &Bytes, level: U32, ws:
 // px: the image in the FMT_RAW layout; pal: n RGBA entries for color type 3, empty
 // otherwise; level 0..9 (zlib's; 6 is libpng's default).
 
+@noabort(strict)
 export fun clever_png_encode_ws_size(width: U32, height: U32, color_type: U32, bit_depth: U32): U64 =
   encodeWsSize(width.toU64(), height.toU64(), color_type.toU64(), bit_depth.toU64())
 
+@noabort(strict)
 export fun clever_png_encode_bound(width: U32, height: U32, color_type: U32, bit_depth: U32, palette_entries: U32): U64 =
   encodeBound(width.toU64(), height.toU64(), color_type.toU64(), bit_depth.toU64(), palette_entries.toU64())
 

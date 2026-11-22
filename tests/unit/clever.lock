@@ -176,7 +176,7 @@ dep png
   def png::crcWord fun code=sha256:1bf183059120f80cac05a8f8bf17be0cc7dbbb50a2f5079bbcdbfc80e7afd511 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U32, U64): U32
   def png::decodeLayout fun code=sha256:3eb00e2cdd8718c74bfbcf1587ae6c1603ae0e4cc10a8c03b320719c6d69f717 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Array<U64, 32>, U64, &mut Array<U64, 4>): U64
   def png::decodePng fun code=sha256:f52d485873ac5679c772ef11cdd3b112a76c2c1d0e65a617c74e94f7c9e905cd spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, &Slice<U8>, U64, &mut Slice<U8>): U64
-  def png::deflateIntoS fun code=sha256:94f9551942444d7353d598601b7574fd5914c2dfa387d186a3dfff53ccd2a5ea spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&mut Slice<U8>, U64, &Slice<U8>, U64, Bool, &mut Slice<U8>): U64
+  def png::deflateIntoS fun code=sha256:0b7e825df99f7e11e9dd5edd7b77ad38bbffd90aa604ca083452086d06cdc4e8 spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&mut Slice<U8>, U64, &Slice<U8>, U64, Bool, &mut Slice<U8>): U64
   def png::distEntry fun code=sha256:31c91c3424956217d88bba42d0aa3cc6b303c3e45c71615f88418c9d098f7f75 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U32
   def png::distSym fun code=sha256:906b7aa37407a4555d9434067b27de0f80c0a5f3ac17331cf6997295eb4785cf spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
   def png::dynamicBits fun code=sha256:89420a82e2dd25815205efbd7af830ec6762b6f80154ea575f1437ff487c2b5f spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, U64): U64
@@ -184,7 +184,7 @@ dep png
   def png::eSub fun code=sha256:bb50af4dad702de4123209038f9ce54d312f9f78556249719c80a778783d5f77 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U32): U64
   def png::eUse fun code=sha256:64eaf13d19eef5ba5243caf19fff8c411704de8edf8ef0ee2213f9a763e49b36 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U32): U64
   def png::encFilteredSize fun code=sha256:f99c7828c6d1d1379d7ce3a2d260d14ee25a8c9ac2c0bb6083c16e9eceaac515 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(U64, U64, U64, U64): U64
-  def png::encodePng fun code=sha256:5aacb8092f26610262739b16c96acc9ccb02d8e0f350723fab63c0ce60c3cc87 spec=sha256:bc7f38b06957a2092bc07bb781f80373feb54c7439a48eeff4e4b77f9ad6ce0a sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, &Slice<U8>, U64, &mut Slice<U8>): U64
+  def png::encodePng fun code=sha256:1d8426f14f13f7fe2b26ec4359825ff11b85b977ecefd5ec02c78467fd1248ad spec=sha256:bc7f38b06957a2092bc07bb781f80373feb54c7439a48eeff4e4b77f9ad6ce0a sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, &Slice<U8>, U64, &mut Slice<U8>): U64
   def png::errorCode fun code=sha256:37bda31e57e9c3517018334ada029025259aacc5ed4bf7ad1e2f169845035c6f spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
   def png::expandRow fun code=sha256:cad2aea2a8ac3f8ae7682c423407f2db24d6b9e6cecca90daf94a2893fcf6a6d spec=sha256:d2af10df2ee2a7b512e8b7db7faf136bdd088082d7ef65bd28d2688c121d92fc sig=(&mut Slice<U8>, &Slice<U8>, &Slice<U8>, U64, U64, U64, U64, Bool, U64, U64, U64): U64
   def png::fastBlock fun code=sha256:c21cc12cb4ffa0c5aa0324d694c94ca43eed8dfd111f8fb4fdf6f2f4fd9a8918 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, &Slice<U8>, U64, &mut Slice<U8>): U64
@@ -216,7 +216,7 @@ dep png
   def png::lastUsed fun code=sha256:373c0f4ff98a8068cf6932f6af205219fe6381cee6a9172f00203d7420be203d spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&Slice<U8>, U64, U64, U64): U64
   def png::lenSym fun code=sha256:f4a97638084f914faedbeb7066c42530aa427cf29187cece8450449e3d9d65ae spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
   def png::litEntry fun code=sha256:fc072ee16831b32ff15a9a905a51b02241ee6c16432c13ec415ce7f408b142b3 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U32
-  def png::longestMatch fun code=sha256:712ceb27cba40fea3c6a9d214150551394a6e70c909dbf592e7474618bf344c9 spec=sha256:bc7f38b06957a2092bc07bb781f80373feb54c7439a48eeff4e4b77f9ad6ce0a sig=(&Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64, U64, U64): (U64, U64)
+  def png::longestMatch fun code=sha256:f963a605891ffb1149b14522025bb7a003669ccce47d93dc78f08e66dd5602e5 spec=sha256:bc7f38b06957a2092bc07bb781f80373feb54c7439a48eeff4e4b77f9ad6ce0a sig=(&Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64, U64, U64): (U64, U64)
   def png::matchLen fun code=sha256:650f69c1ba793d2539b56a79701172abbf199704d03ba3d9c347c99dd1e633c2 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&Slice<U8>, U64, U64, U64): U64
   def png::maxU8 fun code=sha256:3e16f128fe91be867a03f84b0b16cf2a9af5a9d437893bad399ffcf8476af1ff spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U32, U32): U32
   def png::minLength fun code=sha256:4a58569f8b9a9119085fc67832b938b49887cb56ea8c48acb7a99946a0e8e31b spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, U64): U64
@@ -230,9 +230,9 @@ dep png
   def png::paeth8 fun code=sha256:d62b054d285d916513c5341cf7befdc53575c361139461efc87901855846609c spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U32, U32, U32): U32
   def png::paethRef fun code=sha256:ef5b8d5928242835e2e564904171735c1377c7ca24a23debdb1dcf6e80a4b2c1 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U8, U8, U8): U8
   def png::paethRow fun code=sha256:88d5cd3e080b4e426cb1fef84e3c11ecddb78a2c71cc3685017c43d180a5eef3 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, U64, U64, U64, U64): Unit
-  def png::parseGreedy fun code=sha256:8ab332966a31845635089de1085750e84cc3f0794afcba6f968519306cc5fa88 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, &Slice<U8>, &mut Slice<U8>, U64): Unit
+  def png::parseGreedy fun code=sha256:8307e83a9e7e4c7630b5a384f67a6a6df9adbedec321cd9f01d4d6224478d1ca spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, &Slice<U8>, &mut Slice<U8>, U64): Unit
   def png::parseIhdr fun code=sha256:87e1b0b38de95f1fce07a001ab8c2cbadd55975c921b07f9a1f6508ad9c5fdd2 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, &mut Array<U64, 32>): U64
-  def png::parseLazy fun code=sha256:bf2d10c216369ae6f46454e343f4c30504087c207dd543e9a6da3bf180087835 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, &Slice<U8>, &mut Slice<U8>, U64, Bool): Unit
+  def png::parseLazy fun code=sha256:e3dd5c2f698f59a3935095ce66ff3fd5398465363534c31b2ae18f3940f366b1 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, &Slice<U8>, &mut Slice<U8>, U64, Bool): Unit
   def png::parsePng fun code=sha256:d8426f61525196cdb4f1d9f812541a673a891ec00ed05628b202a055c70e0a5e spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, &mut Array<U64, 32>, Bool): U64
   def png::passCount fun code=sha256:b3ff53b93b05341960a5eb5c57aad6044d3d15d216a815ce8c9f43257da25ffa spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U64, U64, U64): U64
   def png::passH fun code=sha256:5c4a4550c15a907c7f0329072382f010dadeb7745bffd6fd83653e34d6306f6f spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
@@ -258,6 +258,7 @@ dep png
   def png::seqLen fun code=sha256:9ab5f50217142af0af7aa347b47611aed7befb74f543e48df31c4b610ed4c1c4 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, U64): U64
   def png::slowBlock fun code=sha256:c6dd34dbc0e759516075cb32875cdb6652e0472b109b58651c6eb59ee049cd0d spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, &Slice<U8>, U64, &mut Slice<U8>): U64
   def png::slowRefill fun code=sha256:67295b4c92f368f702319b350281d6fdcbf72128a885a13ae57cbe16f6e2ae46 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, &mut Slice<U8>): U64
+  def png::src16 fun code=sha256:d7f915b732eb6fa2e767c2ed3ff665999bc0d7988d1f62222407c20dc7323335 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U32
   def png::stGet fun code=sha256:a464f7e716bccc27ded42e459c9f1098f123678e2bef91ce4c81fe3ed3b5db54 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
   def png::stSet fun code=sha256:a1e782831cc626b72ffbac53d087fc7be40d97adeaf68fa2839f513ef84b56b3 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut Slice<U8>, U64, U64): Unit
   def png::storedBlock fun code=sha256:3c7ba1e411d3769b1df364c65054dd1d0c3bfaea7ee140307d83975168843fce spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, &Slice<U8>, U64, &mut Slice<U8>): U64
@@ -279,8 +280,8 @@ dep png
   def png::writeSymbols fun code=sha256:d375b33accdde42e8ea81a1300352db298912c1af0ec6dbf86ade871d36b723e spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut Slice<U8>, &mut Slice<U8>, U64): Unit
   def png::wsGet32 fun code=sha256:c3d8dbad66e8555b984a2f7bdbdcf7334a69c44d42e37c4cf4a06e17afac22fa spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
   def png::wsSet32 fun code=sha256:819daabb885c1d8fcc267562c8b58f47d46660222637ca6f46060c41524db7f1 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut Slice<U8>, U64, U64): Unit
-  def png::zlibInto fun code=sha256:0c7060af3c826db8554bb0c313fe4c1f4df902e0cbe6dfa57e777aa02624f7d5 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, U64, &Slice<U8>, U64, &mut Slice<U8>): U64
-  def png::zlibIntoS fun code=sha256:f102af5e1b60433373aad365e2500dc87c27300b4fa5f615055b12ea23b5649b spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&mut Slice<U8>, U64, &Slice<U8>, U64, Bool, &mut Slice<U8>): U64
+  def png::zlibInto fun code=sha256:7c6fc65de6a6491273f77a728784754daf90dd662e6356eadf63fee1674a532b spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, U64, &Slice<U8>, U64, &mut Slice<U8>): U64
+  def png::zlibIntoS fun code=sha256:e3aab1b1ccc63c1a03798fcfada0da958a48dec66a76dcbbfd9d8331604d096b spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&mut Slice<U8>, U64, &Slice<U8>, U64, Bool, &mut Slice<U8>): U64
   intrinsic mulHi
   intrinsic prim.scalar
   intrinsic prim.vec

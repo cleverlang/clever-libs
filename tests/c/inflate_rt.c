@@ -2,7 +2,7 @@
  * levels 0..9 with each strategy (default, filtered, Huffman only, RLE, fixed), raw and
  * zlib-wrapped, and memLevel 1 (many small blocks); each must decode to the input into an
  * exact-size buffer and fail one byte short.
- *   inflate_rt [SIZES...] */
+ *   inflate_rt [--quick]     (--quick: inputs up to 100,000 bytes) */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +42,7 @@ static int check(const uint8_t *in, size_t n, const uint8_t *z, size_t zn, int r
 int main(int argc, char **argv) {
   size_t sizes[] = {0, 1, 2, 3, 7, 15, 16, 17, 100, 258, 259, 1000, 4096, 32768, 32769, 65536, 100000, 1 << 20, 3 << 20};
   int nsizes = sizeof sizes / sizeof sizes[0];
+  if (argc > 1 && strcmp(argv[1], "--quick") == 0) nsizes -= 2;
   size_t wsz = clever_inflate_ws_size();
   uint8_t *ws = malloc(wsz);
   int strategies[] = {Z_DEFAULT_STRATEGY, Z_FILTERED, Z_HUFFMAN_ONLY, Z_RLE, Z_FIXED};
