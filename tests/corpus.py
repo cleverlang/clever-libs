@@ -81,6 +81,9 @@ def inputs(quick):
     small = [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 100, 255, 256, 1000, 4095, 4096]
     big = [65535, 65536, 65537, 131071, 131072, 131073, 300000]
     huge = [] if quick else [1 << 20, 3 << 20]
+    # larger than the window of the fast levels (2^19): frames with a window descriptor,
+    # whose offsets streaming decoders check against the window
+    windowed = [1310720]
     out = {}
     for n in small:
         out[f"text{n}"] = words(rng, n)
@@ -90,7 +93,18 @@ def inputs(quick):
         out[f"rec{n}"] = records(rng, n)
         out[f"runs{n}"] = runs(rng, n)
         out[f"mixed{n}"] = mixed(rng, n)
+    for n in windowed:
+        out[f"mixed{n}"] = mixed(rng, n)
     out["random100000"] = bytes(rng.randint(0, 255) for _ in range(100000))
+    # four symbols, the smallest byte values: Huffman literals whose weights take the
+    # direct (4-bit) form, which libzstd prefers when the largest symbol is small
+    out["sym4_65536"] = bytes(rng.choice(b"\x00\x01\x02\x03") for _ in range(65536))
+    # a random block, then pieces of it separated by one byte: the second block's literals
+    # are all that byte (RLE literals in a compressed block)
+    r = bytes(rng.randint(0, 255) for _ in range(131072))
+    pieces = list(range(0, 131072 - 1000, 1000))
+    rng.shuffle(pieces)
+    out["rlelit"] = r + b"".join(r[i:i + 1000] + b"Z" for i in pieces)
     out["zeros200000"] = bytes(200000)
     out["ones1000"] = b"\x01" * 1000
     return out

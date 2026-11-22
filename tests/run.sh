@@ -7,7 +7,8 @@
 #  1. obligations: `clever check`; `clever prove` of every module (laws proven, cached in
 #     out/prove-cache) and of the API (`@noabort` on every decoder export, strict where
 #     it says so); `clever c --require-noabort`; no trap site left (tools/sites.py)
-#  2. the predefined FSE tables against tests/vectors (interpreter)
+#  2. the predefined FSE tables against tests/vectors (interpreter); the encoder's sequence
+#     codes against a model; the corpus exercises every RFC feature (tests/walk.py)
 #  3. C: the corpus (tests/corpus.py, frames from /opt/homebrew/bin/zstd and hand-built
 #     ones) decoded exactly by libzstd and by Clever, at -O2 and under ASan/UBSan, into
 #     exact-size buffers, and failing one byte short
@@ -72,6 +73,8 @@ step "corpus"
 # one directory per tier, so a quick run never sees the full run's frames
 CORPUS="$OUT/corpus-quick"; [[ $full == 1 ]] && CORPUS="$OUT/corpus-full"
 if [[ $full == 1 ]]; then python3 -I tests/corpus.py "$CORPUS"; else python3 -I tests/corpus.py "$CORPUS" --quick; fi
+# every feature the decoder must handle occurs in the frames (an independent header walker)
+python3 -I tests/walk.py "$CORPUS"/zst/*.zst | tail -1
 CC_ZSTD=(-I "$OUT" -I "$ZSTD_INC" -L "$ZSTD_LIB" -lzstd)
 
 step "C: exact decoding, -O2 and ASan/UBSan"
