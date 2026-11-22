@@ -17,22 +17,56 @@ fun prepare(prog: &Bytes, ws: &mut Bytes): U64 {
   if (rd64(ws, W_MAGIC) != WS_MAGIC || rd64(ws, W_ID) != id) {
     wr64(ws, W_MAGIC, WS_MAGIC)
     wr64(ws, W_ID, id)
+    copyBytes(ws, W_CLS, prog, P_CLS, 256u64)
+    cachesInit(ws, ph(prog, H_STRIDE2))
+    for (k in 0u64 until 8u64) { wr64(ws, W_STATS +% k *% 8u64, 0u64) }
   }
   0u64
 }
 
-// The leftmost-first match starting at or after `start`: (found, s, e).
-fun findAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) {
-  if (start > hay.len) { return (false, 0u64, 0u64) }
+// The leftmost-first match by the PikeVM: (found, s, e).
+fun pikeFind(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) {
   val nf = ph(prog, H_NF)
   if (!pikeSearch(ws, prog, hay, start, hay.len, false, 2u64, false)) { return (false, 0u64, 0u64) }
   val r = pkResult(nf, 2u64)
   (true, rd64(ws, r), rd64(ws, r +% 8u64))
 }
 
+// The leftmost-first match starting at or after `start`: (found, s, e). The forward lazy
+// DFA finds its end, the reverse one (anchored there) its start; the PikeVM answers when a
+// lazy DFA gives up.
+fun findAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) {
+  if (start > hay.len) { return (false, 0u64, 0u64) }
+  val props = ph(prog, H_PROPS)
+  if ((props & PR_LITERAL) != 0u64) {
+    // the pattern is one literal: its occurrences are the matches
+    val off = ph(prog, H_PFOFF)
+    val n = rd32(prog, off +% 4u64)
+    val p = findNeedle(hay, start, prog, off +% PF_HDR, n, rd32(prog, off +% 8u64), rd32(prog, off +% 12u64))
+    if (p == NO_MATCH) { return (false, 0u64, 0u64) }
+    return (true, p, p +% n)
+  }
+  val anch = (props & PR_ANCHOR_START) != 0u64
+  if (anch && start > 0u64) { return (false, 0u64, 0u64) }
+  val e = dfaFwd(ws, prog, hay, start, anch, false)
+  if (e == GIVE_UP) { return pikeFind(prog, hay, start, ws) }
+  if (e == NO_MATCH) { return (false, 0u64, 0u64) }
+  val s = dfaRev(ws, prog, hay, start, e)
+  if (s == GIVE_UP || s == NO_MATCH) { return pikeFind(prog, hay, start, ws) }
+  (true, s, e)
+}
+
 fun isMatchAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): Bool {
   if (start > hay.len) { return false }
-  pikeSearch(ws, prog, hay, start, hay.len, false, 2u64, true)
+  if ((ph(prog, H_PROPS) & PR_LITERAL) != 0u64) {
+    val (f, s, e) = findAt(prog, hay, start, ws)
+    return f
+  }
+  val anch = (ph(prog, H_PROPS) & PR_ANCHOR_START) != 0u64
+  if (anch && start > 0u64) { return false }
+  val e = dfaFwd(ws, prog, hay, start, anch, true)
+  if (e == GIVE_UP) { return pikeSearch(ws, prog, hay, start, hay.len, false, 2u64, true) }
+  e != NO_MATCH
 }
 
 // The captures of the leftmost-first match at or after `start` into slots (2 * groups
@@ -41,7 +75,15 @@ fun capturesAt(prog: &Bytes, hay: &Bytes, start: U64, slots: &mut Bytes, ws: &mu
   val ns = ph(prog, H_SLOTS)
   val nf = ph(prog, H_NF)
   if (start > hay.len || ns > 2u64 * MAX_GROUPS || slots.len < ns * 8u64) { return false }
-  if (!pikeSearch(ws, prog, hay, start, hay.len, false, ns, false)) { return false }
+  // the match by the DFAs, then the PikeVM anchored at its start, over its span only
+  val (f, s, e) = findAt(prog, hay, start, ws)
+  if (!f) { return false }
+  if (ns == 2u64) {
+    slots.storeLe64(0u64, s)
+    slots.storeLe64(8u64, e)
+    return true
+  }
+  if (!pikeSearch(ws, prog, hay, s, e, true, ns, false)) { return false }
   val r = pkResult(nf, ns)
   for (i in 0u64 until ns) { wr64(slots, i *% 8u64, rd64(ws, r +% i *% 8u64)) }
   true

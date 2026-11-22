@@ -1,0 +1,499 @@
+package regex
+
+// The hybrid lazy DFA (regex-automata's hybrid::dfa): DFA states are built on demand
+// during a search from ordered sets of NFA states, then cached, so a search costs one
+// table lookup per byte once the states it needs exist. Memory is bounded: when the cache
+// is full it is cleared, and after repeated clears that buy too little progress the search
+// gives up (the caller then runs the PikeVM). Either way the time is linear in the
+// haystack.
+//
+// Determinization follows regex-automata's determinize::next exactly (that is what makes
+// match positions agree with Rust's):
+//   - a DFA state is (is_match, from_word, look_have, look_need, the NFA states in
+//     priority order: byte states, look-arounds, unions, fails and the match state);
+//   - matches are delayed by one byte: a state is a match state when the state it came
+//     from held the NFA match state, so `^`, `$`, `\b` and friends see the next byte;
+//     an end-of-input transition (class ncls) reports matches at the end;
+//   - leftmost-first (forward): NFA states after the match state are dropped; all-matches
+//     (reverse, finding where a match starts): nothing is dropped.
+//
+// A cache (layout.clv, C_*) holds transitions (U32 per state and class, stride 2^stride2,
+// unknown ones UNKNOWN), per-state info (16 bytes: set offset and length, flags, hash), the
+// NFA state sets, a hash table of states, counters, and the start states. A transition
+// value is the target's index << stride2, with tags in the top bits: TAG_MATCH (the
+// target is a match state), TAG_START (a start state, where the prefilter may skip
+// ahead), TAG_DEAD, TAG_UNKNOWN. State 0 is the dead state.
+
+const TAG_MATCH: U64 = 0x80000000u64
+const TAG_START: U64 = 0x40000000u64
+const TAG_DEAD: U64 = 0x20000000u64
+const TAG_UNKNOWN: U64 = 0x10000000u64
+const TAG_MIN: U64 = 0x10000000u64     // a value at or above it is tagged
+const ID_MASK: U64 = 0x0FFFFFFFu64
+// Every untagged value (a state index << stride2) is below SID_LIMIT, so the hot loops'
+// one test `next < SID_LIMIT` both leaves on tagged states and keeps `sid + class` inside
+// the transition table without a mask (maxStates guarantees it).
+const SID_LIMIT: U64 = TRANS_CAP - 512u64
+
+// info flags: identity (bits 0..21) and the start tag
+const SF_MATCH: U64 = 1u64
+const SF_WORD: U64 = 2u64
+const SF_HAVE_SHIFT: U64 = 2u64
+const SF_NEED_SHIFT: U64 = 12u64
+const SF_ID_MASK: U64 = 0x3FFFFFu64
+const SF_START: U64 = 0x400000u64
+
+// start kinds (regex-automata's Start, without CRLF)
+const ST_TEXT: U64 = 0u64
+const ST_LINE: U64 = 1u64
+const ST_WORD: U64 = 2u64
+const ST_NONWORD: U64 = 3u64
+
+const C_STARTS: U64 = C_META + 32u64   // 8 cached start states (U32, 0: not built)
+const GIVE_UP: U64 = 0xFFFFFFFFFFFFFFFEu64
+
+// ---------------------------------------------------------------- cache
+
+inline fun cm(ws: &Bytes, base: U64, k: U64): U64 = rd64(ws, base +% C_META +% (k & 3u64) *% 8u64)
+inline fun setCm(ws: &mut Bytes, base: U64, k: U64, v: U64) { wr64(ws, base +% C_META +% (k & 3u64) *% 8u64, v) }
+inline fun infoAt(base: U64, idx: U64): U64 = base +% C_INFO +% (idx & 0xFFFFu64) *% INFO_SIZE
+inline fun transAt(base: U64, i: U64): U64 = base +% C_TRANS +% (i & TRANS_MASK) *% 4u64
+
+// The most states a cache with stride 2^s2 holds.
+fun maxStates(s2: U64): U64 {
+  val byTrans = SID_LIMIT >> (s2 & 15u64)
+  if (byTrans < MAX_DS) { byTrans } else { MAX_DS }
+}
+
+// Empties a cache: only the dead state remains; start states are forgotten.
+fun cacheClear(ws: &mut Bytes, base: U64, s2: U64) {
+  fillBytes(ws, base +% C_HASH, HASH_CAP * 4u64, 0u8)
+  val stride = 1u64 << (s2 & 15u64)
+  for (c in 0u64 until 512u64) { if (c < stride) { wr32(ws, transAt(base, c), TAG_DEAD) } }
+  wr32(ws, infoAt(base, 0u64), 0u64)
+  wr32(ws, infoAt(base, 0u64) +% 4u64, 0u64)
+  wr32(ws, infoAt(base, 0u64) +% 8u64, 0u64)
+  setCm(ws, base, CM_NSTATES, 1u64)
+  setCm(ws, base, CM_NSETS, 0u64)
+  for (k in 0u64 until 8u64) { wr32(ws, base +% C_STARTS +% k *% 4u64, 0u64) }
+}
+
+// A new search workspace or program: both caches empty, no clears counted.
+fun cachesInit(ws: &mut Bytes, s2: U64) {
+  cacheClear(ws, W_FWD, s2)
+  cacheClear(ws, W_REV, s2)
+  setCm(ws, W_FWD, CM_CLEARS, 0u64)
+  setCm(ws, W_REV, CM_CLEARS, 0u64)
+}
+
+// ---------------------------------------------------------------- sparse sets
+
+// SS1 and SS2 (W_SS1, W_SS2): dense ids at ss, positions at ss + MAX_NFA * 4
+inline fun ssHasD(ws: &Bytes, ss: U64, len: U64, id: U64): Bool {
+  val i = rd32(ws, ss +% MAX_NFA *% 4u64 +% (id & 0xFFFFu64) *% 4u64)
+  i < len && rd32(ws, ss +% i *% 4u64) == id
+}
+
+inline fun ssAdd(ws: &mut Bytes, ss: U64, len: U64, id: U64) {
+  wr32(ws, ss +% (len & 0xFFFFu64) *% 4u64, id)
+  wr32(ws, ss +% MAX_NFA *% 4u64 +% (id & 0xFFFFu64) *% 4u64, len)
+}
+
+// determinize::epsilon_closure: the states reachable from `start` without consuming a
+// byte, look-arounds allowed when in `have`, appended to the set at ss in priority
+// order (visited states are not revisited). Returns the new length.
+fun dClosure(ws: &mut Bytes, prog: &Bytes, noff: U64, nn: U64, ss: U64, len0: U64, start: U64, have: U64): U64 {
+  var len = len0
+  var sp = 1u64
+  wr32(ws, W_STK, start)
+  var fuel = nn *% 2u64 +% 8u64
+  while (sp > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    sp = sp - 1u64
+    var id = rd32(ws, W_STK +% sp *% 4u64)
+    var inner = nn +% 1u64
+    while (inner > 0u64) decreases (inner) {
+      inner = inner - 1u64
+      if (id >= nn || len >= nn || ssHasD(ws, ss, len, id)) { break }
+      ssAdd(ws, ss, len, id)
+      len = len + 1u64
+      val sa = noff +% id *% NFA_STATE
+      val k = rd8(prog, sa)
+      if (k == K_LOOK) {
+        if ((have & (1u64 << (rd8(prog, sa +% 1u64) & 15u64))) == 0u64) { break }
+        id = rd32(prog, sa +% 4u64)
+      } else if (k == K_UNION) {
+        if (sp < MAX_NFA *% 4u64) {
+          wr32(ws, W_STK +% sp *% 4u64, rd32(prog, sa +% 8u64))
+          sp = sp + 1u64
+        }
+        id = rd32(prog, sa +% 4u64)
+      } else if (k == K_EMPTY || k == K_CAP) { id = rd32(prog, sa +% 4u64) }
+      else { break }
+    }
+  }
+  len
+}
+
+// ---------------------------------------------------------------- states
+
+// Looks up the state (flags, the recorded NFA states of SS2[0..len)) in the cache, adding
+// it when new: its index, or NONE64 when the cache has no room.
+fun dIntern(ws: &mut Bytes, prog: &Bytes, base: U64, noff: U64, s2: U64, flags0: U64, len: U64): U64 {
+  // the recorded states (add_nfa_states): byte states, looks, unions, fails, match
+  val nsets = cm(ws, base, CM_NSETS)
+  var n = 0u64
+  var need = 0u64
+  var h = (flags0 & SF_ID_MASK) *% 0x9E3779B97F4A7C15u64
+  for (i in 0u64 until len) {
+    val id = rd32(ws, W_SS2 +% i *% 4u64)
+    val k = rd8(prog, noff +% id *% NFA_STATE)
+    if (k != K_EMPTY && k != K_CAP) {
+      if (nsets +% n >= SET_CAP) { return NONE64 }
+      wr32(ws, base +% C_SETS +% (nsets +% n) *% 4u64, id)
+      n = n + 1u64
+      h = (h ^ id) *% 0x100000001b3u64
+      if (k == K_LOOK) { need = need | (1u64 << (rd8(prog, noff +% id *% NFA_STATE +% 1u64) & 15u64)) }
+    }
+  }
+  // look_have is kept only when some look-around is needed
+  var flags = flags0 & (SF_MATCH | SF_WORD | (0x3FFu64 << SF_HAVE_SHIFT))
+  if (need == 0u64) { flags = flags & ~(0x3FFu64 << SF_HAVE_SHIFT) }
+  flags = flags | ((need & 0x3FFu64) << SF_NEED_SHIFT)
+  if (n == 0u64 && (flags & SF_MATCH) == 0u64) { return 0u64 }
+  h = (h ^ flags) *% 0x100000001b3u64
+  h = (h ^ (h >> 29)) & 0xFFFFFFFFu64
+  var slotI = h & HASH_MASK
+  var probes = HASH_CAP
+  while (probes > 0u64) decreases (probes) {
+    probes = probes - 1u64
+    val e = rd32(ws, base +% C_HASH +% slotI *% 4u64)
+    if (e == 0u64) { break }
+    else {
+      val idx = e - 1u64
+      val ia = infoAt(base, idx)
+      if (rd32(ws, ia +% 12u64) == h && (rd32(ws, ia +% 8u64) & SF_ID_MASK) == flags && rd32(ws, ia +% 4u64) == n) {
+        val off = rd32(ws, ia)
+        var same = true
+        for (j in 0u64 until n) {
+          if (same && rd32(ws, base +% C_SETS +% (off +% j) *% 4u64) != rd32(ws, base +% C_SETS +% (nsets +% j) *% 4u64)) { same = false }
+        }
+        if (same) { return idx }
+      }
+      slotI = (slotI +% 1u64) & HASH_MASK
+    }
+  }
+  val count = cm(ws, base, CM_NSTATES)
+  if (count >= maxStates(s2) || count *% 2u64 >= HASH_CAP) { return NONE64 }
+  // a new state: info, all transitions unknown, into the hash table
+  val ia = infoAt(base, count)
+  wr32(ws, ia, nsets)
+  wr32(ws, ia +% 4u64, n)
+  wr32(ws, ia +% 8u64, flags)
+  wr32(ws, ia +% 12u64, h)
+  setCm(ws, base, CM_NSETS, nsets +% n)
+  setCm(ws, base, CM_NSTATES, count + 1u64)
+  val stride = 1u64 << (s2 & 15u64)
+  val row = count << (s2 & 15u64)
+  for (c in 0u64 until 512u64) { if (c < stride) { wr32(ws, transAt(base, row +% c), TAG_UNKNOWN) } }
+  wr32(ws, base +% C_HASH +% slotI *% 4u64, count + 1u64)
+  count
+}
+
+// The transition value of state `idx` (its tags from its flags).
+fun dValue(ws: &Bytes, base: U64, s2: U64, idx: U64): U64 {
+  if (idx == 0u64) { return TAG_DEAD }
+  val f = rd32(ws, infoAt(base, idx) +% 8u64)
+  (idx << (s2 & 15u64)) | (if ((f & SF_MATCH) != 0u64) { TAG_MATCH } else { 0u64 }) |
+    (if ((f & SF_START) != 0u64) { TAG_START } else { 0u64 })
+}
+
+// Program parameters of one direction
+fun dirNfa(prog: &Bytes, rev: Bool): (U64, U64, U64) =
+  if (rev) { (ph(prog, H_ROFF), ph(prog, H_NR), ph(prog, H_RLOOKS)) }
+  else { (ph(prog, H_FOFF), ph(prog, H_NF), ph(prog, H_FLOOKS)) }
+
+// Interns SS2[0..len) with flags; when the cache is full, clears it (or gives up, as
+// regex-automata's default does, after 3 clears when fewer than 10 bytes were searched
+// per state since the last clear) and interns again. The state's value, or GIVE_UP.
+// delta: bytes the current search has covered (CM_BYTES + delta: since the last clear).
+fun dAdd(ws: &mut Bytes, prog: &Bytes, base: U64, rev: Bool, flags: U64, len: U64, delta: U64): U64 {
+  val s2 = ph(prog, H_STRIDE2)
+  val (noff, nn, looks) = dirNfa(prog, rev)
+  var idx = dIntern(ws, prog, base, noff, s2, flags, len)
+  if (idx == NONE64) {
+    val clears = cm(ws, base, CM_CLEARS)
+    val states = cm(ws, base, CM_NSTATES)
+    val searched = cm(ws, base, CM_BYTES) +% delta
+    if (clears >= 3u64 && searched < states *% 10u64) { return GIVE_UP }
+    cacheClear(ws, base, s2)
+    setCm(ws, base, CM_CLEARS, clears +% 1u64)
+    setCm(ws, base, CM_BYTES, 0u64 -% delta)
+    idx = dIntern(ws, prog, base, noff, s2, flags, len)
+    if (idx == NONE64) { return GIVE_UP }
+  }
+  dValue(ws, base, s2, idx)
+}
+
+// determinize::next: the state after state `idx` reads class `cls` (byte b; cls == ncls is
+// the end of input). Caches the transition; returns its value or GIVE_UP.
+fun dNext(ws: &mut Bytes, prog: &Bytes, base: U64, rev: Bool, idx: U64, cls: U64, delta: U64): U64 {
+  val s2 = ph(prog, H_STRIDE2)
+  val ncls = ph(prog, H_NCLS)
+  val (noff, nn, looks) = dirNfa(prog, rev)
+  val boff = ph(prog, H_BOFF)
+  val eoi = cls >= ncls
+  val b = if (eoi) { 256u64 } else { rd8(prog, P_REP +% (cls & 255u64)) }
+  val ia = infoAt(base, idx)
+  val off = rd32(ws, ia)
+  val n = rd32(ws, ia +% 4u64)
+  val flags = rd32(ws, ia +% 8u64)
+  val fromWord = (flags & SF_WORD) != 0u64
+  val have0 = (flags >> SF_HAVE_SHIFT) & 0x3FFu64
+  val need = (flags >> SF_NEED_SHIFT) & 0x3FFu64
+  val isw = !eoi && isWordByte(b)
+  // SS1: the state's NFA states
+  var len1 = 0u64
+  for (i in 0u64 until n) {
+    val id = rd32(ws, base +% C_SETS +% (off +% i) *% 4u64)
+    if (id < nn && !ssHasD(ws, W_SS1, len1, id)) {
+      ssAdd(ws, W_SS1, len1, id)
+      len1 = len1 + 1u64
+    }
+  }
+  // look-ahead: assertions this byte makes true; if needed ones are new, the closure again
+  if (need != 0u64) {
+    var have = have0
+    if (eoi) { have = have | (1u64 << LK_END) | (1u64 << LK_END_LF) }
+    else if (b == CH_NL) { have = have | (1u64 << LK_END_LF) }
+    if (fromWord == isw) { have = have | (1u64 << LK_NWORD) } else { have = have | (1u64 << LK_WORD) }
+    if (!isw) { have = have | (1u64 << LK_WEND_HALF) }
+    if (fromWord && !isw) { have = have | (1u64 << LK_WEND) }
+    else if (!fromWord && isw) { have = have | (1u64 << LK_WSTART) }
+    if ((have & ~have0 & need) != 0u64) {
+      var len2 = 0u64
+      for (i in 0u64 until len1) {
+        len2 = dClosure(ws, prog, noff, nn, W_SS2, len2, rd32(ws, W_SS1 +% i *% 4u64), have)
+      }
+      len1 = 0u64
+      for (i in 0u64 until len2) {
+        val id = rd32(ws, W_SS2 +% i *% 4u64)
+        ssAdd(ws, W_SS1, len1, id)
+        len1 = len1 + 1u64
+      }
+    }
+  }
+  // look-behind facts of the new position
+  var newHave = 0u64
+  if ((looks & LOOK_LINE_BITS) != 0u64 && b == CH_NL) { newHave = newHave | (1u64 << LK_START_LF) }
+  if ((looks & LOOK_WORD_BITS) != 0u64 && !isw) { newHave = newHave | (1u64 << LK_WSTART_HALF) }
+  var isMatch = false
+  var len2 = 0u64
+  var i = 0u64
+  while (i < len1) decreases (len1 - i) {
+    val id = rd32(ws, W_SS1 +% i *% 4u64)
+    i = i + 1u64
+    val sa = noff +% id *% NFA_STATE
+    val k = rd8(prog, sa)
+    if (k == K_MATCH) {
+      isMatch = true
+      if (!rev) { break }
+    } else if ((k == K_RANGE || k == K_CLASS) && !eoi && nfaAccepts(prog, sa, boff, b)) {
+      len2 = dClosure(ws, prog, noff, nn, W_SS2, len2, rd32(prog, sa +% 4u64), newHave)
+    }
+  }
+  var nf = (newHave & 0x3FFu64) << SF_HAVE_SHIFT
+  if (isMatch) { nf = nf | SF_MATCH }
+  if (len2 > 0u64 && (looks & LOOK_WORD_BITS) != 0u64 && isw) { nf = nf | SF_WORD }
+  val clears = cm(ws, base, CM_CLEARS)
+  val v = dAdd(ws, prog, base, rev, nf, len2, delta)
+  if (v == GIVE_UP) { return v }
+  // the transition, unless a clear just emptied the cache (idx is then another state)
+  if (cm(ws, base, CM_CLEARS) == clears) {
+    wr32(ws, transAt(base, (idx << (s2 & 15u64)) +% cls), v)
+  }
+  v
+}
+
+// The start state (a value) for a search in direction rev, anchored or not, whose
+// look-behind is kind (ST_*). tagStart: tag it TAG_START (the prefilter's cue).
+fun dStart(ws: &mut Bytes, prog: &Bytes, base: U64, rev: Bool, anchored: Bool, kind: U64, tagStart: Bool): U64 {
+  val key = (if (anchored) { 4u64 } else { 0u64 }) + (kind & 3u64)
+  val cached = rd32(ws, base +% C_STARTS +% key *% 4u64)
+  if (cached != 0u64) { return cached }
+  val (noff, nn, looks) = dirNfa(prog, rev)
+  var have = 0u64
+  var fromWord = false
+  val line = (looks & LOOK_LINE_BITS) != 0u64
+  val word = (looks & LOOK_WORD_BITS) != 0u64
+  if (kind == ST_TEXT) {
+    if ((looks & 3u64) != 0u64) { have = have | (1u64 << LK_START) }
+    if (line) { have = have | (1u64 << LK_START_LF) }
+    if (word) { have = have | (1u64 << LK_WSTART_HALF) }
+  } else if (kind == ST_LINE) {
+    if (line) { have = have | (1u64 << LK_START_LF) }
+    if (word) { have = have | (1u64 << LK_WSTART_HALF) }
+  } else if (kind == ST_WORD) {
+    if (word) { fromWord = true }
+  } else if (word) { have = have | (1u64 << LK_WSTART_HALF) }
+  val start = if (rev) { ph(prog, H_RSTART) } else if (anchored) { ph(prog, H_FSTART_A) } else { ph(prog, H_FSTART_U) }
+  val len = dClosure(ws, prog, noff, nn, W_SS2, 0u64, start, have)
+  var flags = (have & 0x3FFu64) << SF_HAVE_SHIFT
+  if (fromWord) { flags = flags | SF_WORD }
+  var v = dAdd(ws, prog, base, rev, flags, len, 0u64)
+  if (v == GIVE_UP || v == TAG_DEAD) { return v }
+  if (tagStart) {
+    val s2 = ph(prog, H_STRIDE2)
+    val ia = infoAt(base, (v & ID_MASK) >> (s2 & 15u64))
+    wr32(ws, ia +% 8u64, rd32(ws, ia +% 8u64) | SF_START)
+    v = v | TAG_START
+  }
+  wr32(ws, base +% C_STARTS +% key *% 4u64, v)
+  v
+}
+
+// The start kind of a forward search at `at` (the byte before it), and of a reverse
+// search ending at `end` (the byte at it).
+fun startKindFwd(hay: &Bytes, at: U64): U64 {
+  if (at == 0u64 || at > hay.len) { return ST_TEXT }
+  val b = hay[at - 1u64].toU64()
+  if (b == CH_NL) { ST_LINE } else if (isWordByte(b)) { ST_WORD } else { ST_NONWORD }
+}
+
+fun startKindRev(hay: &Bytes, end: U64): U64 {
+  if (end >= hay.len) { return ST_TEXT }
+  val b = hay[end].toU64()
+  if (b == CH_NL) { ST_LINE } else if (isWordByte(b)) { ST_WORD } else { ST_NONWORD }
+}
+
+// ---------------------------------------------------------------- searches
+
+// Results of the half searches: a position, NO_MATCH, or GIVE_UP
+const NO_MATCH: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+// The forward search from `start`: the end of the leftmost-first match (earliest: of the
+// first match seen), NO_MATCH or GIVE_UP. The byte classes are the workspace's copy (W_CLS).
+fun dfaFwd(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: Bool, earliest: Bool): U64 {
+  if (ws.len < WS_FIXED || start > hay.len) { return GIVE_UP }
+  val (r, last) = dfaFwdRun(ws, prog, hay, start, anchored, earliest)
+  setCm(ws, W_FWD, CM_BYTES, cm(ws, W_FWD, CM_BYTES) +% (last -% start))
+  r
+}
+
+fun dfaFwdRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: Bool, earliest: Bool): (U64, U64) {
+  if (ws.len < WS_FIXED || start > hay.len) { return (GIVE_UP, start) }
+  val s2 = ph(prog, H_STRIDE2)
+  val eoiCls = ph(prog, H_NCLS)
+  val kind = pfKind(prog)
+  if (kind == PF_NEVER) { return (NO_MATCH, start) }
+  // the prefilter: only for unanchored searches, while it keeps skipping enough
+  var usePf = !anchored && kind != PF_NONE
+  var at = start
+  if (usePf) {
+    val p = pfFind(prog, hay, at)
+    if (p == NO_MATCH) { return (NO_MATCH, hay.len) }
+    at = p
+  }
+  var sid = dStart(ws, prog, W_FWD, false, anchored, startKindFwd(hay, at), usePf)
+  if (sid == GIVE_UP) { return (GIVE_UP, start) }
+  var mat = NO_MATCH
+  val end = hay.len
+  var pfCalls = 0u64
+  var pfSkipped = 0u64
+  var fuel = (end -% at) +% 1u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (at >= end) { break }
+    // the hot loop: untagged states, one masked table load per byte
+    if (sid < SID_LIMIT) {
+      while (at < end) decreases (end - at) {
+        val nx = ws.loadLe32(W_FWD + (sid + ws[W_CLS + hay[at].toU64()].toU64()) * 4u64).toU64()
+        if (nx >= SID_LIMIT) { break }
+        sid = nx
+        at = at + 1u64
+      }
+      if (at >= end) { break }
+    }
+    val c = rd8(ws, W_CLS +% rd8(hay, at))
+    var nx = rd32(ws, transAt(W_FWD, (sid & ID_MASK) +% c))
+    if (nx == TAG_UNKNOWN) {
+      nx = dNext(ws, prog, W_FWD, false, (sid & ID_MASK) >> (s2 & 15u64), c, at -% start)
+      if (nx == GIVE_UP) { return (GIVE_UP, at) }
+    }
+    if ((nx & TAG_MATCH) != 0u64) {
+      mat = at
+      if (earliest) { return (mat, at) }
+    }
+    if (nx == TAG_DEAD) { return (mat, at) }
+    sid = nx
+    at = at +% 1u64
+    if ((nx & TAG_START) != 0u64 && usePf && mat == NO_MATCH && at < end) {
+      // back in a start state with no match pending: skip to the next candidate
+      val p = pfFind(prog, hay, at)
+      if (p == NO_MATCH) { return (NO_MATCH, end) }
+      pfCalls = pfCalls +% 1u64
+      if (p > at) {
+        pfSkipped = pfSkipped +% (p - at)
+        at = p
+        sid = dStart(ws, prog, W_FWD, false, false, startKindFwd(hay, at), true)
+        if (sid == GIVE_UP) { return (GIVE_UP, at) }
+      }
+      // candidates closer than 8 bytes apart on average: the DFA alone is faster
+      if (pfCalls >= 32u64 && pfSkipped < pfCalls *% 8u64) { usePf = false }
+    }
+  }
+  // end of input: the end-of-input transition reports a match at the end
+  var nx = rd32(ws, transAt(W_FWD, (sid & ID_MASK) +% eoiCls))
+  if (nx == TAG_UNKNOWN) {
+    nx = dNext(ws, prog, W_FWD, false, (sid & ID_MASK) >> (s2 & 15u64), eoiCls, end -% start)
+    if (nx == GIVE_UP) { return (GIVE_UP, end) }
+  }
+  if ((nx & TAG_MATCH) != 0u64) { mat = end }
+  (mat, end)
+}
+
+// The reverse search: anchored at `end`, towards `start`, all matches: the smallest
+// position p >= start such that hay[p, end) matches, NO_MATCH or GIVE_UP.
+fun dfaRev(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): U64 {
+  if (ws.len < WS_FIXED || end > hay.len || start > end) { return GIVE_UP }
+  val (r, last) = dfaRevRun(ws, prog, hay, start, end)
+  setCm(ws, W_REV, CM_BYTES, cm(ws, W_REV, CM_BYTES) +% (end -% last))
+  r
+}
+
+fun dfaRevRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): (U64, U64) {
+  if (ws.len < WS_FIXED || end > hay.len || start > end) { return (GIVE_UP, end) }
+  val s2 = ph(prog, H_STRIDE2)
+  val eoiCls = ph(prog, H_NCLS)
+  var sid = dStart(ws, prog, W_REV, true, true, startKindRev(hay, end), false)
+  if (sid == GIVE_UP) { return (GIVE_UP, end) }
+  var mat = NO_MATCH
+  var at = end
+  while (at > start) decreases (at) {
+    at = at - 1u64
+    var nx = TAG_UNKNOWN
+    if (sid < SID_LIMIT) {
+      nx = ws.loadLe32(W_REV + (sid + ws[W_CLS + hay[at].toU64()].toU64()) * 4u64).toU64()
+    }
+    if (nx >= SID_LIMIT) {
+      val c = rd8(ws, W_CLS +% rd8(hay, at))
+      nx = rd32(ws, transAt(W_REV, (sid & ID_MASK) +% c))
+      if (nx == TAG_UNKNOWN) {
+        nx = dNext(ws, prog, W_REV, true, (sid & ID_MASK) >> (s2 & 15u64), c, end -% at)
+        if (nx == GIVE_UP) { return (GIVE_UP, at) }
+      }
+      if ((nx & TAG_MATCH) != 0u64) { mat = at +% 1u64 }
+      if (nx == TAG_DEAD) { return (mat, at) }
+    }
+    sid = nx
+  }
+  // the byte before `start` (or the end of input) decides a match at `start`
+  val c = if (start > 0u64 && start <= hay.len) { rd8(ws, W_CLS +% rd8(hay, start - 1u64)) } else { eoiCls }
+  var nx = rd32(ws, transAt(W_REV, (sid & ID_MASK) +% c))
+  if (nx == TAG_UNKNOWN) {
+    nx = dNext(ws, prog, W_REV, true, (sid & ID_MASK) >> (s2 & 15u64), c, end -% start)
+    if (nx == GIVE_UP) { return (GIVE_UP, start) }
+  }
+  if ((nx & TAG_MATCH) != 0u64) { mat = start }
+  (mat, start)
+}

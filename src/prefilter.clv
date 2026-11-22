@@ -1,5 +1,436 @@
 package regex
 
-// Prefilters (stub): no prefilter section yet.
-fun buildPrefilter(p: &mut Bytes, root: U64, off: U64): U64 = 0u64
-fun prefilterProps(p: &Bytes, root: U64, off: U64, len: U64): U64 = 0u64
+// Prefilters: from the prefix literals (literals.clv), a fast search for the positions
+// where a match can start. The lazy DFA calls one whenever it is back in its start state,
+// and skips straight to the candidate it returns.
+//
+//   PF_BYTES   one to three distinct bytes: memchr / memchr2 / memchr3, 64 bytes a step
+//   PF_SHUFTI  a set of single bytes: two TBL lookups per 16 bytes (low and high nibble
+//              tables whose AND is non-zero for members)
+//   PF_MEMMEM  one literal: the two rarest of its bytes (BYTE_RANK) compared 32 positions
+//              at a time, then the literal verified
+//   PF_TEDDY   2 to 32 literals: Teddy's nibble tables over the first 1 to 3 bytes (8
+//              buckets), 16 positions a step, candidates verified
+//   PF_NEVER   no string can start a match
+// When the pattern is exactly one literal (PR_LITERAL) the PF_MEMMEM search is the whole
+// search.
+//
+// Section (H_PFOFF, H_PFLEN bytes):
+//   +0 kind  +4 n (bytes / needle length / literals)  +8 rare offset 1  +12 rare offset 2
+//   +16 Teddy mask length
+//   +32 data: the bytes; the shufti tables (lo, hi: 16 bytes each); the needle; Teddy's
+//       6 tables (lo0 hi0 lo1 hi1 lo2 hi2) then 16 bytes per literal (+0 length, +8 bytes)
+
+const PF_NONE: U64 = 0u64
+const PF_BYTES: U64 = 1u64
+const PF_SHUFTI: U64 = 2u64
+const PF_MEMMEM: U64 = 3u64
+const PF_TEDDY: U64 = 4u64
+const PF_NEVER: U64 = 5u64
+const PF_HDR: U64 = 32u64
+const POISON_RANK: U64 = 250u64      // regex-syntax: a single byte this common is useless
+
+// ---------------------------------------------------------------- compile time
+
+// Is the tree one literal string (a byte, or a concatenation of bytes)? Its length.
+fun literalOnly(p: &Bytes, root: U64): U64 {
+  val k = hKind(p, root)
+  if (k == H_LIT) { return 1u64 }
+  if (k != H_CAT) { return 0u64 }
+  val n = hB(p, root)
+  for (i in 0u64 until n) { if (hKind(p, hChild(p, root, i)) != H_LIT) { return 0u64 } }
+  n
+}
+
+fun pfSet(p: &mut Bytes, off: U64, kind: U64, n: U64, r1: U64, r2: U64, m: U64) {
+  wr32(p, off, kind)
+  wr32(p, off +% 4u64, n)
+  wr32(p, off +% 8u64, r1)
+  wr32(p, off +% 12u64, r2)
+  wr32(p, off +% 16u64, m)
+  for (k in 20u64 until 32u64) { wr8(p, off +% k, 0u64) }
+}
+
+// The two rarest offsets of a needle of n bytes at `at` in p (distinct offsets; the
+// second also of a different byte when possible).
+fun rarePair(p: &Bytes, at: U64, n: U64): (U64, U64) {
+  var r1 = 0u64
+  for (i in 1u64 until n) {
+    if (byteRank(rd8(p, at +% i)) < byteRank(rd8(p, at +% r1))) { r1 = i }
+  }
+  var r2 = NONE64
+  for (i in 0u64 until n) {
+    if (i != r1) {
+      if (r2 == NONE64) { r2 = i }
+      else {
+        val bi = rd8(p, at +% i)
+        val b2 = rd8(p, at +% r2)
+        val b1 = rd8(p, at +% r1)
+        // prefer a byte other than the first one's, then the rarer
+        val betterKind = (bi != b1) && (b2 == b1)
+        val sameKind = (bi != b1) == (b2 != b1)
+        if (betterKind || (sameKind && byteRank(bi) < byteRank(b2))) { r2 = i }
+      }
+    }
+  }
+  if (r2 == NONE64) { r2 = r1 }
+  (r1, r2)
+}
+
+// Writes the prefilter section at `off` for the tree at `root`: its length in bytes.
+fun buildPrefilter(p: &mut Bytes, root: U64, off: U64): U64 {
+  val litn = literalOnly(p, root)
+  if (litn > 0u64 && litn <= PF_MAX - PF_HDR) {
+    // the needle: the bytes of the literal
+    if (hKind(p, root) == H_LIT) { wr8(p, off +% PF_HDR, hA(p, root)) }
+    else { for (i in 0u64 until litn) { wr8(p, off +% PF_HDR +% i, hA(p, hChild(p, root, i))) } }
+    val (r1, r2) = rarePair(p, off +% PF_HDR, litn)
+    pfSet(p, off, PF_MEMMEM, litn, r1, r2, 0u64)
+    return PF_HDR + litn
+  }
+  pfSet(p, off, PF_NONE, 0u64, 0u64, 0u64, 0u64)
+  if (!prefixLiterals(p, root)) { return PF_HDR }
+  if (seqInf(p, 0u64)) { return PF_HDR }
+  val n0 = seqCount(p, 0u64)
+  if (n0 == 0u64) {
+    pfSet(p, off, PF_NEVER, 0u64, 0u64, 0u64, 0u64)
+    return PF_HDR
+  }
+  // a literal that is a prefix of another makes the other redundant (keep the shorter)
+  var minLen = LIT_LEN
+  var allOne = true
+  for (i in 0u64 until n0) {
+    val l = litLen(p, 0u64, i)
+    if (l == 0u64) { return PF_HDR }
+    if (l == 1u64 && byteRank(litByte(p, 0u64, i, 0u64)) >= POISON_RANK) { return PF_HDR }
+    if (l < minLen) { minLen = l }
+    if (l != 1u64) { allOne = false }
+  }
+  seqMinimize(p)
+  val n = seqCount(p, 0u64)
+  if (allOne || minLen == 1u64 && n > 8u64) {
+    // a byte set: the first bytes of the literals
+    var set = [0u64, 0u64, 0u64, 0u64]
+    var cnt = 0u64
+    for (i in 0u64 until n) {
+      val b = litByte(p, 0u64, i, 0u64)
+      val w = (b >> 6) & 3u64
+      if ((set[w] & (1u64 << (b & 63u64))) == 0u64) {
+        set[w] = set[w] | (1u64 << (b & 63u64))
+        cnt = cnt + 1u64
+      }
+    }
+    if (cnt <= 3u64) {
+      var k = 0u64
+      for (b in 0u64 until 256u64) {
+        if ((set[(b >> 6) & 3u64] & (1u64 << (b & 63u64))) != 0u64) {
+          wr8(p, off +% PF_HDR +% k, b)
+          k = k + 1u64
+        }
+      }
+      pfSet(p, off, PF_BYTES, cnt, 0u64, 0u64, 0u64)
+      return PF_HDR + 4u64
+    }
+    shuftiTables(p, off +% PF_HDR, set)
+    pfSet(p, off, PF_SHUFTI, cnt, 0u64, 0u64, 0u64)
+    return PF_HDR + 32u64
+  }
+  if (n == 1u64) {
+    val l = litLen(p, 0u64, 0u64)
+    for (j in 0u64 until 8u64) { if (j < l) { wr8(p, off +% PF_HDR +% j, litByte(p, 0u64, 0u64, j)) } }
+    val (r1, r2) = rarePair(p, off +% PF_HDR, l)
+    pfSet(p, off, PF_MEMMEM, l, r1, r2, 0u64)
+    return PF_HDR +% l
+  }
+  // Teddy over the first min(3, shortest) bytes
+  val m = if (minLen > 3u64) { 3u64 } else { minLen }
+  fillBytes(p, off +% PF_HDR, 96u64, 0u8)
+  for (i in 0u64 until n) {
+    val bucket = 1u64 << (i & 7u64)
+    for (k in 0u64 until 3u64) {
+      if (k < m) {
+        val c = litByte(p, 0u64, i, k)
+        val lo = off +% PF_HDR +% k *% 32u64 +% (c & 15u64)
+        val hi = off +% PF_HDR +% k *% 32u64 +% 16u64 +% (c >> 4)
+        wr8(p, lo, rd8(p, lo) | bucket)
+        wr8(p, hi, rd8(p, hi) | bucket)
+      }
+    }
+    val la = off +% PF_HDR +% 96u64 +% i *% 16u64
+    wr64(p, la, litLen(p, 0u64, i))
+    wr64(p, la +% 8u64, litWord(p, 0u64, i))
+  }
+  pfSet(p, off, PF_TEDDY, n, 0u64, 0u64, m)
+  PF_HDR +% 96u64 +% n *% 16u64
+}
+
+// Drops every literal that has another one as a proper prefix (it adds no candidate).
+fun seqMinimize(p: &mut Bytes) {
+  val n = seqCount(p, 0u64)
+  seqSet(p, 2u64, 0u64, false)
+  for (i in 0u64 until n) {
+    val li = litLen(p, 0u64, i)
+    val wi = litWord(p, 0u64, i)
+    var covered = false
+    for (j in 0u64 until n) {
+      val lj = litLen(p, 0u64, j)
+      if (j != i && lj <= li && (lj < li || j < i)) {
+        val mask = if (lj >= 8u64) { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << ((lj * 8u64) & 63u64)) -% 1u64 }
+        if ((wi & mask) == (litWord(p, 0u64, j) & mask)) { covered = true }
+      }
+    }
+    if (!covered) { seqPush(p, 2u64, wi, li, false) }
+  }
+  seqCopy(p, 0u64, 2u64)
+}
+
+// Shufti tables of a byte set (4 words of bits): lo[b & 15] & hi[b >> 4] is non-zero
+// exactly for members, with one bucket per distinct low-nibble pattern (the ninth and
+// later patterns share bucket 7: members still pass, as can a few others).
+fun shuftiTables(p: &mut Bytes, at: U64, set: &Array<U64, 4>) {
+  var pats = [0u64; 8]
+  var npat = 0u64
+  fillBytes(p, at, 32u64, 0u8)
+  for (h in 0u64 until 16u64) {
+    var lows = 0u64
+    for (l in 0u64 until 16u64) {
+      val b = h * 16u64 + l
+      if ((set[(b >> 6) & 3u64] & (1u64 << (b & 63u64))) != 0u64) { lows = lows | (1u64 << l) }
+    }
+    if (lows != 0u64) {
+      var bucket = 8u64
+      for (k in 0u64 until 8u64) { if (k < npat && pats[k] == lows) { bucket = k } }
+      if (bucket == 8u64) {
+        if (npat < 8u64) { bucket = npat; pats[npat] = lows; npat = npat + 1u64 }
+        else { bucket = 7u64; pats[7] = pats[7] | lows }
+      }
+      wr8(p, at +% 16u64 +% h, rd8(p, at +% 16u64 +% h) | (1u64 << (bucket & 7u64)))
+    }
+  }
+  for (k in 0u64 until 8u64) {
+    if (k < npat) {
+      for (l in 0u64 until 16u64) {
+        if ((pats[k] & (1u64 << l)) != 0u64) { wr8(p, at +% l, rd8(p, at +% l) | (1u64 << k)) }
+      }
+    }
+  }
+}
+
+fun prefilterProps(p: &Bytes, root: U64, off: U64, len: U64): U64 =
+  if (literalOnly(p, root) > 0u64) { PR_LITERAL } else { 0u64 }
+
+// ---------------------------------------------------------------- run time
+
+// The first position >= from where one of the bytes a, b, c is (n of them: 1 to 3).
+fun findBytes(hay: &Bytes, from: U64, n: U64, a: U8, b: U8, c: U8): U64 {
+  if (from > hay.len) { return NO_MATCH }
+  val va = Vec<U8, 16>.splat(a)
+  val vb = Vec<U8, 16>.splat(if (n >= 2u64) { b } else { a })
+  val vc = Vec<U8, 16>.splat(if (n >= 3u64) { c } else { a })
+  var i = from
+  while (hay.len - i >= 64u64) decreases (hay.len - i) {
+    val x0 = Vec<U8, 16>.loadLe(hay, i)
+    val x1 = Vec<U8, 16>.loadLe(hay, i + 16u64)
+    val x2 = Vec<U8, 16>.loadLe(hay, i + 32u64)
+    val x3 = Vec<U8, 16>.loadLe(hay, i + 48u64)
+    val m0 = x0.eq(va) | x0.eq(vb) | x0.eq(vc)
+    val m1 = x1.eq(va) | x1.eq(vb) | x1.eq(vc)
+    val m2 = x2.eq(va) | x2.eq(vb) | x2.eq(vc)
+    val m3 = x3.eq(va) | x3.eq(vb) | x3.eq(vc)
+    if (maxLane((m0 | m1) | (m2 | m3)) != 0u8) {
+      val m = laneMask(m0) | (laneMask(m1) << 16) | (laneMask(m2) << 32) | (laneMask(m3) << 48)
+      return i +% ctz(m).toU64()
+    }
+    i = i + 64u64
+  }
+  while (hay.len - i >= 16u64) decreases (hay.len - i) {
+    val x = Vec<U8, 16>.loadLe(hay, i)
+    val m = laneMask(x.eq(va) | x.eq(vb) | x.eq(vc))
+    if (m != 0u64) { return i +% ctz(m).toU64() }
+    i = i + 16u64
+  }
+  while (i < hay.len) decreases (hay.len - i) {
+    val x = hay[i]
+    if (x == a || (n >= 2u64 && x == b) || (n >= 3u64 && x == c)) { return i }
+    i = i + 1u64
+  }
+  NO_MATCH
+}
+
+// The first position >= from whose byte is in the shufti set (tables lo, hi).
+fun findShufti(hay: &Bytes, from: U64, lo: Vec<U8, 16>, hi: Vec<U8, 16>): U64 {
+  if (from > hay.len) { return NO_MATCH }
+  val low4 = Vec<U8, 16>.splat(15u8)
+  val zero = Vec<U8, 16>.splat(0u8)
+  var i = from
+  while (hay.len - i >= 32u64) decreases (hay.len - i) {
+    val x0 = Vec<U8, 16>.loadLe(hay, i)
+    val x1 = Vec<U8, 16>.loadLe(hay, i + 16u64)
+    val t0 = lookup16(lo, x0 & low4) & lookup16(hi, x0 >> 4)
+    val t1 = lookup16(lo, x1 & low4) & lookup16(hi, x1 >> 4)
+    if (maxLane(t0 | t1) != 0u8) {
+      val m = (laneMask(t0.eq(zero)) | (laneMask(t1.eq(zero)) << 16)) ^ 0xFFFFFFFFu64
+      return i +% ctz(m).toU64()
+    }
+    i = i + 32u64
+  }
+  while (i < hay.len) decreases (hay.len - i) {
+    val b = hay[i].toU64()
+    if ((shuftiLane(lo, b & 15u64) & shuftiLane(hi, b >> 4)) != 0u64) { return i }
+    i = i + 1u64
+  }
+  NO_MATCH
+}
+
+// lane k (0..15) of a table, without a run-time lane index
+fun shuftiLane(t: Vec<U8, 16>, k: U64): U64 {
+  val idx = Vec<U8, 16>.splat(k.truncU8())
+  lookup16(t, idx).lane(0).toU64()
+}
+
+// Is the needle (n bytes at prog[at..]) at hay[p..]?
+fun needleAt(hay: &Bytes, p: U64, prog: &Bytes, at: U64, n: U64): Bool {
+  if (p > hay.len || n > hay.len - p || at > prog.len || n > prog.len - at) { return false }
+  var i = 0u64
+  while (i < n && n - i >= 8u64) decreases (n - i) {
+    if (hay.loadLe64(p + i) != prog.loadLe64(at + i)) { return false }
+    i = i + 8u64
+  }
+  while (i < n) decreases (n - i) {
+    if (hay[p + i] != prog[at + i]) { return false }
+    i = i + 1u64
+  }
+  true
+}
+
+// The first occurrence at or after `from` of the needle (n bytes at prog[at..], with rare
+// offsets r1, r2): candidates where both rare bytes are in place, 32 positions a step.
+fun findNeedle(hay: &Bytes, from: U64, prog: &Bytes, at: U64, n: U64, r1: U64, r2: U64): U64 {
+  if (n == 0u64 || n > hay.len || from > hay.len - n || r1 >= n || r2 >= n) {
+    return if (n == 0u64 && from <= hay.len) { from } else { NO_MATCH }
+  }
+  if (n == 1u64) {
+    val b = rd8(prog, at).truncU8()
+    return findBytes(hay, from, 1u64, b, b, b)
+  }
+  val b1 = rd8(prog, at +% r1).truncU8()
+  val b2 = rd8(prog, at +% r2).truncU8()
+  val v1 = Vec<U8, 16>.splat(b1)
+  val v2 = Vec<U8, 16>.splat(b2)
+  val last = hay.len - n            // the last start position
+  var i = from
+  // block positions i .. i + 31 need hay[i + r + 31] for both rare offsets
+  while (last - i >= 32u64) decreases (last - i) {
+    val a0 = Vec<U8, 16>.loadLe(hay, i + r1).eq(v1) & Vec<U8, 16>.loadLe(hay, i + r2).eq(v2)
+    val a1 = Vec<U8, 16>.loadLe(hay, i + r1 + 16u64).eq(v1) & Vec<U8, 16>.loadLe(hay, i + r2 + 16u64).eq(v2)
+    if (maxLane(a0 | a1) != 0u8) {
+      var m = laneMask(a0) | (laneMask(a1) << 16)
+      while (m != 0u64) decreases (m) {
+        val p = i +% ctz(m).toU64()
+        if (needleAt(hay, p, prog, at, n)) { return p }
+        m = m & (m - 1u64)
+      }
+    }
+    i = i + 32u64
+  }
+  while (i <= last) decreases (last + 1u64 - i) {
+    if (hay[i + r1] == b1 && hay[i + r2] == b2 && needleAt(hay, i, prog, at, n)) { return i }
+    i = i + 1u64
+  }
+  NO_MATCH
+}
+
+// Does a Teddy literal (table at prog[lt..], n of them, of buckets `bits`) start at hay[p]?
+fun teddyVerify(hay: &Bytes, p: U64, prog: &Bytes, lt: U64, n: U64, bits: U64): Bool {
+  for (i in 0u64 until n) {
+    if (((bits >> (i & 7u64)) & 1u64) != 0u64) {
+      val la = lt +% i *% 16u64
+      val l = rd8(prog, la)
+      if (l > 0u64 && l <= 8u64 && p <= hay.len && hay.len - p >= l) {
+        var ok = true
+        for (j in 0u64 until 8u64) { if (j < l && hay[p + j].toU64() != rd8(prog, la +% 8u64 +% j)) { ok = false } }
+        if (ok) { return true }
+      }
+    }
+  }
+  false
+}
+
+// The buckets of position p by the scalar tables (m bytes)
+fun teddyBits(hay: &Bytes, p: U64, prog: &Bytes, t: U64, m: U64): U64 {
+  var bits = 255u64
+  for (k in 0u64 until 3u64) {
+    if (k < m) {
+      val b = rd8(hay, p +% k)
+      if (p +% k >= hay.len) { return 0u64 }
+      bits = bits & rd8(prog, t +% k *% 32u64 +% (b & 15u64)) & rd8(prog, t +% k *% 32u64 +% 16u64 +% (b >> 4))
+    }
+  }
+  bits
+}
+
+// Teddy: the first position >= from where one of the n literals starts.
+fun findTeddy(hay: &Bytes, from: U64, prog: &Bytes, t: U64, n: U64, m: U64): U64 {
+  if (from > hay.len || t > prog.len || prog.len - t < 96u64) { return NO_MATCH }
+  val lt = t + 96u64
+  val lo0 = Vec<U8, 16>.loadLe(prog, t)
+  val hi0 = Vec<U8, 16>.loadLe(prog, t + 16u64)
+  val lo1 = Vec<U8, 16>.loadLe(prog, t + 32u64)
+  val hi1 = Vec<U8, 16>.loadLe(prog, t + 48u64)
+  val lo2 = Vec<U8, 16>.loadLe(prog, t + 64u64)
+  val hi2 = Vec<U8, 16>.loadLe(prog, t + 80u64)
+  val low4 = Vec<U8, 16>.splat(15u8)
+  val zero = Vec<U8, 16>.splat(0u8)
+  val ones = Vec<U8, 16>.splat(255u8)
+  var i = from
+  while (hay.len - i >= 18u64) decreases (hay.len - i) {
+    val x0 = Vec<U8, 16>.loadLe(hay, i)
+    var c = lookup16(lo0, x0 & low4) & lookup16(hi0, x0 >> 4)
+    if (m >= 2u64) {
+      val x1 = Vec<U8, 16>.loadLe(hay, i + 1u64)
+      c = c & lookup16(lo1, x1 & low4) & lookup16(hi1, x1 >> 4)
+    }
+    if (m >= 3u64) {
+      val x2 = Vec<U8, 16>.loadLe(hay, i + 2u64)
+      c = c & lookup16(lo2, x2 & low4) & lookup16(hi2, x2 >> 4)
+    }
+    if (maxLane(c) != 0u8) {
+      var mm = laneMask(c.eq(zero) ^ ones)
+      while (mm != 0u64) decreases (mm) {
+        val p = i +% ctz(mm).toU64()
+        if (teddyVerify(hay, p, prog, lt, n, teddyBits(hay, p, prog, t, m))) { return p }
+        mm = mm & (mm - 1u64)
+      }
+    }
+    i = i + 16u64
+  }
+  while (i < hay.len) decreases (hay.len - i) {
+    val bits = teddyBits(hay, i, prog, t, m)
+    if (bits != 0u64 && teddyVerify(hay, i, prog, lt, n, bits)) { return i }
+    i = i + 1u64
+  }
+  NO_MATCH
+}
+
+// The prefilter of the program: the first candidate position >= from, or NO_MATCH.
+fun pfFind(prog: &Bytes, hay: &Bytes, from: U64): U64 {
+  val off = ph(prog, H_PFOFF)
+  val kind = rd32(prog, off)
+  val n = rd32(prog, off +% 4u64)
+  if (kind == PF_BYTES) {
+    val d = off +% PF_HDR
+    return findBytes(hay, from, n, rd8(prog, d).truncU8(), rd8(prog, d +% 1u64).truncU8(), rd8(prog, d +% 2u64).truncU8())
+  }
+  if (kind == PF_MEMMEM) {
+    return findNeedle(hay, from, prog, off +% PF_HDR, n, rd32(prog, off +% 8u64), rd32(prog, off +% 12u64))
+  }
+  if (kind == PF_SHUFTI) {
+    if (off > prog.len || prog.len - off < PF_HDR + 32u64) { return from }
+    return findShufti(hay, from, Vec<U8, 16>.loadLe(prog, off + PF_HDR), Vec<U8, 16>.loadLe(prog, off + PF_HDR + 16u64))
+  }
+  if (kind == PF_TEDDY) { return findTeddy(hay, from, prog, off +% PF_HDR, n, rd32(prog, off +% 16u64)) }
+  if (kind == PF_NEVER) { return NO_MATCH }
+  from
+}
+
+fun pfKind(prog: &Bytes): U64 = rd32(prog, ph(prog, H_PFOFF))
