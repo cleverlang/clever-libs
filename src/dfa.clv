@@ -516,3 +516,26 @@ fun dfaRevRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): 
   if ((nx & TAG_MATCH) != 0u64) { mat = start }
   (mat, start)
 }
+
+// ---------------------------------------------------------------- laws
+
+// Every state row fits below SID_LIMIT: a state index below maxStates(s2), shifted by the
+// stride, plus a whole row of transitions, stays inside the untagged range.
+law state_rows_fit(idx: U64, s2: U64): !(s2 <= 9u64 && idx < maxStates(s2)) || (idx << s2) + (1u64 << s2) <= SID_LIMIT
+  proof by bv
+
+// The hot loops' index: an untagged state plus any class stays inside the transition
+// table, so the one load per byte needs no mask.
+law hot_index_in_table(sid: U64, c: U64): !(sid < SID_LIMIT && c < 512u64) || W_FWD + (sid + c) * 4u64 + 4u64 <= W_FWD + C_TRANS + TRANS_CAP * 4u64
+  proof by bv
+
+// Tags never collide with untagged values, and stripping TAG_MATCH (and TAG_START) from a
+// tagged valid state gives back the state.
+law tags_above_states(v: U64): !(v < SID_LIMIT) ||
+  ((v | TAG_MATCH) >= SID_LIMIT && (v | TAG_START) >= SID_LIMIT && ((v | TAG_MATCH | TAG_START) & ~(TAG_MATCH | TAG_START)) == v &&
+   TAG_DEAD >= SID_LIMIT && TAG_UNKNOWN >= SID_LIMIT)
+  proof by bv
+
+// A transition value of a state is below TAG_MIN once its tags are removed.
+law value_untagged(idx: U64, s2: U64): !(s2 <= 9u64 && idx < maxStates(s2)) || (idx << s2) < SID_LIMIT
+  proof by bv

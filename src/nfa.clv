@@ -412,3 +412,10 @@ fun byteClasses(p: &mut Bytes, base: U64, nf: U64, boff: U64, looks: U64): U64 {
   }
   ncls
 }
+
+// ---------------------------------------------------------------- laws
+
+// refine's map key (a class below 256 and one membership bit) indexes its 512 entries, and
+// the class it stores back is a byte class (below 256).
+law refine_key_in_map(c: U64, bit: U64): !(bit <= 1u64) || (((c & 255u64) * 2u64 + bit) & 511u64) == (c & 255u64) * 2u64 + bit
+  proof by bv

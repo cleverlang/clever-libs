@@ -92,3 +92,7 @@ fun backtrack(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64, n
   }
   if (sp > 0u64) { 2u64 } else { 0u64 }
 }
+
+// btFits's product does not wrap: within its bounds the visited bits are exact.
+law bt_fits_no_wrap(nf: U64, span: U64): !(span < BT_BITS && nf <= MAX_NFA) || nf * (span + 1u64) == nf *% (span +% 1u64)
+  proof by bv

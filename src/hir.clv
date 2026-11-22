@@ -312,3 +312,9 @@ law fold_word_idempotent(w: U64): foldWord1(foldWord1(w)) == foldWord1(w)
 // folding only adds letters: every byte in the set stays, and nothing but letters is added
 law fold_word_extends(w: U64): (foldWord1(w) & w) == w && ((foldWord1(w) ^ w) & ~0x07FFFFFE07FFFFFEu64) == 0u64
   proof by bv
+
+law err_roundtrip(code: U64): !(code >= 1u64 && code < E_MAX) || (isErr(rxErr(code)) && errCode(rxErr(code)) == code)
+  proof by bv
+
+law values_are_not_errors(v: U64): !(v < 0xFFFFFFFFFFFFFF00u64) || !isErr(v)
+  proof by bv

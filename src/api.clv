@@ -20,6 +20,7 @@ package regex
 //                                                    (all ones when a group did not take part)
 // flags: 1 (?i), 2 (?m), 4 (?s), 8 (?U), 16 (?x)
 
+@noabort(strict)
 export fun clever_regex_compile_size(): U64 = COMPILE_SIZE
 
 @noabort(strict)

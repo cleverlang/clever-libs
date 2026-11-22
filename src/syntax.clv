@@ -587,6 +587,7 @@ fun repeatCounted(p: &mut Bytes, pat: &Bytes): U64 {
   if (pos(p) >= pat.len) { return rxErr(E_REPEAT_UNCLOSED) }
   var mn = 0u64
   var mx = 0u64
+  var unbounded = false
   if (at(pat, pos(p)) == CH_COMMA) {
     if (!bumpSpace(p, pat)) { return rxErr(E_REPEAT_UNCLOSED) }
     if (at(pat, pos(p)) != CH_RBRACE) {
@@ -598,7 +599,7 @@ fun repeatCounted(p: &mut Bytes, pat: &Bytes): U64 {
     } else {
       if (isErr(lo)) { return lo }
       mn = lo
-      mx = NONE32
+      unbounded = true
     }
   } else {
     if (isErr(lo)) { return lo }
@@ -611,10 +612,16 @@ fun repeatCounted(p: &mut Bytes, pat: &Bytes): U64 {
     greedy = false
     bump(p, pat)
   }
-  if (mx != NONE32 && mn > mx) { return rxErr(E_REPEAT_RANGE) }
-  // {n} with n == u32::MAX would read as unbounded here: such a count cannot compile anyway
-  if (mn >= NONE32 || (mx != NONE32 && mx >= NONE32)) { return rxErr(E_TOO_BIG) }
-  repeatOf(p, item, mn, mx, greedy)
+  if (!unbounded && mn > mx) { return rxErr(E_REPEAT_RANGE) }
+  // Hir::repetition's clamp of a child that matches only the empty string first (so
+  // `(?:){0,4294967295}` stays valid); other counts of u32::MAX (NONE32 marks "no upper
+  // bound" in the tree) cannot compile, here as in Rust
+  if (hMax(p, item) == 0u64) {
+    if (mn > 1u64) { mn = 1u64 }
+    if (unbounded || mx > 1u64) { mx = 1u64; unbounded = false }
+  }
+  if (mn >= NONE32 || (!unbounded && mx >= NONE32)) { return rxErr(E_TOO_BIG) }
+  repeatOf(p, item, mn, if (unbounded) { NONE32 } else { mx }, greedy)
 }
 
 // ---------------------------------------------------------------- groups

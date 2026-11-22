@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# The gate: everything that must hold before a commit (README.md, "Tests").
+#
+#   tests/run.sh            the fast tier: 30,000 generated cases, a few minutes
+#   tests/run.sh --full     240,000 generated cases (and ASan/UBSan and both wasm routes on all)
+#
+#  1. obligations: `clever check`; `clever prove` of every module (every law proven by the
+#     kernel, cached in out/prove-cache); the API's @noabort obligations exactly
+#     tests/noabort.expect (all strict); `clever c --require-noabort` under
+#     CLEVER_TV=strict; no trap site left (tools/sites.py)
+#  2. the oracle (tests/oracle: Rust regex 1.13.2, bytes, Unicode off) writes the verdicts
+#     of the hand-written cases (tests/cases/*.txt) and of generated cases
+#  3. C: every case compared field by field (tests/c/check.c) at -O2, then under
+#     ASan/UBSan; tests/c/edges.c: the C ABI's boundary cases
+#  4. wasm: the same cases through `clever wasm` (LLVM) and `clever wasm --direct`
+#  5. dist/ is what tools/dist.sh makes of the sources now
+#
+# Expected verdicts never come from the code under test: they are Rust regex's.
+# Differences listed in tests/known.txt (README.md, "Differences") are counted, not failed.
+# Needs clang, cargo, node, python3. Heavy steps take the host lock (tools/heavy.sh).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CLEVER_TV=strict
+C=tools/clever.sh
+OUT=out/test
+mkdir -p "$OUT"
+full=0; [[ ${1:-} == --full ]] && full=1
+fail() { echo "FAIL: $*"; exit 1; }
+step() { echo "== $*"; }
+
+step "obligations"
+$C check src/api.clv > /dev/null
+total=0
+for f in src/*.clv; do
+  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clv).proofs.json" > "$OUT/prove.log" 2>&1 \
+    || { cat "$OUT/prove.log"; fail "clever prove $f"; }
+  if grep -Eq '^(FAILED|failed|unproven)' "$OUT/prove.log"; then cat "$OUT/prove.log"; fail "a law of $f is not proven"; fi
+  grep -E '^noabort' "$OUT/prove.log" | grep -v proven && fail "a @noabort obligation of $f failed"
+  laws=$(grep -c '^proven' "$OUT/prove.log" || true)
+  total=$((total + laws))
+  [[ $laws != 0 ]] && echo "   $f: $laws laws proven"
+  [[ $f == src/api.clv ]] && cp "$OUT/prove.log" "$OUT/prove-api.log"
+done
+echo "   $total laws proven by the Clever kernel"
+grep '^noabort' "$OUT/prove-api.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
+$C c src/api.clv --require-noabort -o "$OUT/regex.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
+$C header src/api.clv -o "$OUT/clever_regex.h"
+sites=$(python3 tools/sites.py src/api.clv 2>&1 | grep -c '^src/' || true)
+[[ $sites == 0 ]] || { python3 tools/sites.py src/api.clv; fail "trap sites left"; }
+echo "   every export @noabort(strict); no trap site left"
+
+step "oracle: Rust regex verdicts"
+(cd tests/oracle && cargo build --release -q)
+ORACLE=tests/oracle/target/release/oracle
+CASES="$OUT/cases"; rm -rf "$CASES"; mkdir -p "$CASES"
+for f in tests/cases/*.txt; do $ORACLE expect "$f" > "$CASES/$(basename "$f" .txt).tsv"; done
+n=10000; seeds="1 2 3"; [[ $full == 1 ]] && { n=20000; seeds="1 2 3 4 5 11 12 13 14 15 21 22"; }
+for s in $seeds; do $ORACLE gen "$s" "$n" > "$CASES/gen-$s.tsv"; done
+echo "   $(cat "$CASES"/*.tsv | wc -l | tr -d ' ') cases"
+
+step "C: -O2, ASan/UBSan, ABI edges"
+clang -O2 -w -I "$OUT" tests/c/check.c "$OUT/regex.c" -o "$OUT/check"
+"$OUT/check" -k tests/known.txt "$CASES"/*.tsv
+clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -I "$OUT" tests/c/check.c "$OUT/regex.c" -o "$OUT/check_asan"
+if [[ $full == 1 ]]; then tools/heavy.sh "$OUT/check_asan" -k tests/known.txt "$CASES"/*.tsv
+else "$OUT/check_asan" -k tests/known.txt "$CASES"/edge.tsv "$CASES"/gen-1.tsv; fi
+clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -I "$OUT" tests/c/edges.c "$OUT/regex.c" -o "$OUT/edges_asan"
+"$OUT/edges_asan"
+
+step "wasm: LLVM route and clever wasm --direct"
+$C wasm src/api.clv -o "$OUT/regex.llvm.wasm"
+$C wasm src/api.clv --direct -o "$OUT/regex.direct.wasm"
+command -v wasm-validate > /dev/null && wasm-validate "$OUT/regex.direct.wasm"
+if [[ $full == 1 ]]; then node tests/wasm/check.mjs tests/known.txt "$OUT/regex.llvm.wasm,$OUT/regex.direct.wasm" "$CASES"/*.tsv
+else node tests/wasm/check.mjs tests/known.txt "$OUT/regex.llvm.wasm,$OUT/regex.direct.wasm" "$CASES"/edge.tsv "$CASES"/gen-2.tsv; fi
+
+step "dist/ is current"
+tools/dist.sh "$OUT/dist" > /dev/null
+for f in clever_regex.c clever_regex.h clever_regex.wasm; do
+  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
+done
+echo "   dist/ regenerates byte for byte"
+echo "== all passed"

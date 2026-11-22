@@ -464,10 +464,7 @@ fun needleAtFold(hay: &Bytes, p: U64, prog: &Bytes, at: U64, n: U64, ci: Bool): 
   if (!ci) { return needleAt(hay, p, prog, at, n) }
   if (p > hay.len || n > hay.len - p) { return false }
   for (i in 0u64 until n) {
-    val lb = rd8(prog, at +% i)
-    val hb = hay[p + i].toU64()
-    if (isLower(lb)) { if ((hb | 32u64) != lb) { return false } }
-    else if (hb != lb) { return false }
+    if (!foldMatches(hay[p + i].toU64(), rd8(prog, at +% i))) { return false }
   }
   true
 }
@@ -581,3 +578,20 @@ fun pfFindAt(prog: &Bytes, off: U64, hay: &Bytes, from: U64): U64 {
 }
 
 fun pfKind(prog: &Bytes): U64 = rd32(prog, ph(prog, H_PFOFF))
+
+// ---------------------------------------------------------------- laws
+
+// The case-insensitive compares (needleAtFold, Teddy's verification, the CI memmem): for a
+// lower-case letter l, (h | 0x20) == l holds exactly for l and its upper case; any other
+// literal byte compares exactly. So folding finds every case variant and nothing else.
+fun foldMatches(h: U64, l: U64): Bool = if (isLower(l)) { (h | 32u64) == l } else { h == l }
+
+law fold_compare_exact(h: U64, l: U64): !(h < 256u64 && l < 256u64) ||
+  foldMatches(h, l) == (h == l || (isLower(l) && h == (l ^ 32u64)))
+  proof by bv
+
+// casePair's bit arithmetic: bit i (1..26) of word 1 is the upper-case letter 64 + i, and
+// bit i + 32 its lower case 96 + i.
+law case_pair_bits(i: U64): !(i >= 1u64 && i <= 26u64) ||
+  (isAsciiLetter(64u64 + i) && isLower(96u64 + i) && ((64u64 + i) | 32u64) == 96u64 + i)
+  proof by bv
