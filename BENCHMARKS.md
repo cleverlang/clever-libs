@@ -1,8 +1,10 @@
 # Benchmarks
 
 Clever's Zstandard against libzstd 1.5.7, in process, on one machine. The numbers are for
-round 2, commit `7ac9911`. The raw log is `bench/results/2026-11-23-7ac9911.txt`; round 1
-(`c4f20eb`) is beside it, and `bench/run.sh` reproduces either.
+round 2: the code of the commit "Encoder: candidates compared 8 bytes at once", whose
+`zstd/` tree is `4e54d240f2`. The raw log is `bench/results/round2-2026-11-23.txt`. Round 1
+(commit `6dd064c`, `zstd/` tree `e145757bf7`) is beside it, and `bench/run.sh` reproduces
+either.
 
 **Summary.**
 - **Decompression:** libzstd is faster on 46 of 48 frames. Clever runs at 0.67–1.02 of its
@@ -24,7 +26,7 @@ round 2, commit `7ac9911`. The raw log is `bench/results/2026-11-23-7ac9911.txt`
 
 ## Round 2 against round 1
 
-| | round 1 (`c4f20eb`) | round 2 (`7ac9911`) |
+| | round 1 (`zstd/` e145757bf7) | round 2 (`zstd/` 4e54d240f2) |
 |---|---:|---:|
 | decompression, median over 48 frames | 0.817 | 0.855 |
 | decompression, by corpus: bin / src / mixed / json | 0.87 / 0.83 / 0.81 / 0.77 | 0.92 / 0.87 / 0.84 / 0.80 |
@@ -130,7 +132,7 @@ At equal or better ratio, Clever is faster on: json-64k L9 (11.78), json-64k L19
 
 ## Where the time goes
 
-`sample` (3 s at 1 kHz) on round 1's code (`c4f20eb`), as shares of the samples. Round 2
+`sample` (3 s at 1 kHz) on round 1's code, as shares of the samples. Round 2
 was not re-profiled.
 `execSequences` includes the sequence decoding and execution inlined into it, and
 `writeBlock` includes the parser inlined into it.
