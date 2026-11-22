@@ -705,3 +705,17 @@ fun compressHc(dst: &mut Bytes, src: &Bytes, level0: I32, ws: &mut Bytes): U64 {
   hcReset(ws)
   compressHcBlock(dst, src, 0u64, n, 0u64, 0u64, level, ws)
 }
+
+// ---------------------------------------------------------------- Laws
+
+// The head table's index is 15 bits (32768 U32 entries): its mask changes nothing.
+law hc_hash_index(w: U32): hcHash(w) < 32768u64 && ((hcHash(w) << 2) & 131068u64) == (hcHash(w) << 2)
+  proof by bv
+
+// The chain table's slot is an index's low 16 bits, 2 bytes each, within its 128 KiB.
+law hc_chain_slot(idx: U64): HC_CHAIN + ((idx << 1) & 131070u64) + 2u64 <= HC_CHAIN + 131072u64
+  proof by bv
+
+// The optimal parser's cells (4099 of them) lie in the workspace.
+law hc_cells_fit(pos: U64, f: U64): pos >= HC_OPT_NUM + HC_TRAIL || HC_OPT + ((pos << 4) & 0x1FFF0u64) + ((f << 2) & 12u64) + 4u64 <= HC_WS_SIZE
+  proof by bv

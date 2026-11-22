@@ -83,3 +83,10 @@ export fun clever_lz4f_compress(dst: &mut Bytes, src: &Bytes, level: I32, block_
   var ws = Bytes.zeros(frameWsSize(level))
   compressFrame(dst, src, level, block_size_id, opts, ws)
 }
+
+// ---------------------------------------------------------------- XXH32
+//
+//   clever_lz4_xxh32(src, seed)    XXH32 (the frame format's checksum), as xxhash's XXH32
+
+@noabort(strict)
+export fun clever_lz4_xxh32(src: &Bytes, seed: U32): U32 = xxh32(src, seed)

@@ -1,0 +1,24 @@
+[package]
+name = "lz4flexu_shim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# lz4_flex in its fastest mode (no `safe-decode`, no `safe-encode`), symbols lz4flexu_*:
+# the same source as ../ (see ../src/lib.rs)
+[lib]
+crate-type = ["staticlib"]
+path = "../src/lib.rs"
+
+[features]
+default = ["unsafe_mode"]
+unsafe_mode = []
+
+[dependencies]
+lz4_flex = { version = "=0.14.2", default-features = false, features = ["std", "frame"] }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true
+panic = "abort"

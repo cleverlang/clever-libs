@@ -208,3 +208,10 @@ fun frameContentSize(src: &Bytes): U64 {
   val c = src.loadLe64(6u64)
   if (c >= 0x8000000000000000u64) { 0u64 } else { c }
 }
+
+// ---------------------------------------------------------------- Laws
+
+// The block size IDs 4 to 7 are 64 KiB, 256 KiB, 1 MiB and 4 MiB.
+law block_sizes(id: U64): id < 4u64 || id > 7u64 ||
+    blockMaxSize(id) == (if (id == 4u64) { 65536u64 } else if (id == 5u64) { 262144u64 } else if (id == 6u64) { 1048576u64 } else { 4194304u64 })
+  proof by bv

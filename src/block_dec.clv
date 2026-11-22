@@ -368,3 +368,42 @@ fun decodeBlock(dst: &mut Bytes, src: &Bytes, ib: U64, ie: U64, op0: U64, hist: 
   val (ip, op) = decFast(dst, src, ib, ie, op0, hist, oend)
   decSafe(dst, src, ip, ie, op, hist, cend)
 }
+
+// ---------------------------------------------------------------- Laws
+
+// A token's two length codes: at most 15 literals before the length bytes, a match of 4
+// to 19 bytes before them.
+law token_codes_bounded(t: U8): (t.toU64() >> 4) <= 15u64 && (t.toU64() & 15u64) + MINMATCH <= 19u64
+  proof by bv
+
+// The short-sequence case: a literal code below 15 fits the one 16-byte copy, and a match
+// code below 15 (at most 18 bytes) the two 16-byte copies.
+law short_sequence_copies(t: U8): (t.toU64() >> 4) == 15u64 || (t.toU64() >> 4) <= 16u64
+  proof by bv
+law short_match_copies(t: U8): (t.toU64() & 15u64) == 15u64 || (t.toU64() & 15u64) + MINMATCH <= 32u64
+  proof by bv
+
+// The copies of a match at offset d < 16 (wildMatch, decFast): row d of PERIOD_IDX picks
+// the first d bytes in turn (lane i holds i mod d), and the second copy reads from
+// SPREAD16[d] + d back, a multiple of d of at least 16 (so the bytes it reads are the
+// match's own, repeated, and already written), at most 30 back.
+fun periodRowsOk(): Bool {
+  for (d in 1u64 until 16u64) {
+    for (i in 0u64 until 16u64) {
+      if (PERIOD_IDX[d * 16u64 + i].toU64() != i % d) { return false }
+    }
+  }
+  true
+}
+fun spreadsOk(): Bool {
+  for (d in 1u64 until 16u64) {
+    val r = SPREAD16[d].toU64()
+    val back = r + d
+    if (back % d != 0u64 || back < 16u64 || back > 30u64 || r > 15u64) { return false }
+  }
+  true
+}
+law period_rows(): periodRowsOk()
+  proof by decide
+law spread_offsets(): spreadsOk()
+  proof by decide

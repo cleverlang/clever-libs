@@ -279,3 +279,33 @@ fun compressFast(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, accel0: U64): U64
 
 // 0 means 1, above ACCEL_MAX means ACCEL_MAX (LZ4_compress_fast's clamping)
 fun clampAccel(a: U64): U64 = if (a == 0u64) { 1u64 } else if (a > ACCEL_MAX) { ACCEL_MAX } else { a }
+
+// ---------------------------------------------------------------- Laws
+
+// LZ4_hash4 (13 bits) as FastTable computes it, from a 64-bit load: the top half of
+// (w << 32) * prime is the 32-bit product, so the table index is liblz4's.
+law hash4_from_64(w: U64): (((w & 0xFFFFFFFFu64).truncU32() *% 2654435761u32) >> 19).toU64() == ((w << 32) *% 2654435761u64) >> 51
+  proof by bv
+
+// Every table index is in its table: 13 bits (U16 entries, 2 bytes) and 12 bits (U32, 4),
+// so the masks in FastTable.get/put change nothing and the 16 KiB workspace holds both.
+law hash4_index(w: U64): (((w << 32) *% 2654435761u64) >> 51) < 8192u64 &&
+    (((((w << 32) *% 2654435761u64) >> 51) << 1) & 16382u64) == ((((w << 32) *% 2654435761u64) >> 51) << 1)
+  proof by bv
+law hash5_index(w: U64): (((w << 24) *% 889523592379u64) >> 52) < 4096u64 &&
+    (((((w << 24) *% 889523592379u64) >> 52) << 2) & 16380u64) == ((((w << 24) *% 889523592379u64) >> 52) << 2)
+  proof by bv
+
+// The search's skipping: liblz4's step is searchMatchNb++ >> 6 from accel << 6; the
+// compressor's is accel + (k >> 6) at the k-th step, the same number.
+law skip_step(accel: U64, k: U64): accel > ACCEL_MAX || k >= 0x80000000u64 || ((accel << 6) + k) >> 6 == accel + (k >> 6)
+  proof by bv
+
+// Accelerations are clamped to 1..ACCEL_MAX, so the step never stalls.
+law accel_clamped(a: U64): clampAccel(a) >= 1u64 && clampAccel(a) <= ACCEL_MAX
+  proof by bv
+
+// LZ4_compressBound: no overflow, at least the input plus 16 bytes, and below 2^31 (it is
+// an int in liblz4's API) for every input liblz4 accepts.
+law compress_bound_safe(n: U64): n > MAX_INPUT || (compressBound(n) >= n + 16u64 && compressBound(n) < 0x80000000u64)
+  proof by bv

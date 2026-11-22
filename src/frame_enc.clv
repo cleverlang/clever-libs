@@ -150,12 +150,13 @@ fun compressFrame(dst: &mut Bytes, src: &Bytes, level: I32, id0: U64, opts: U64,
 // The frame header at dst[0..] (magic, FLG, BD, the content size n when withSize, the
 // header checksum): its size, or ERR_DST_TOO_SMALL.
 fun putHeader(dst: &mut Bytes, flg: U64, id: U64, withSize: Bool, n: U64): U64 {
-  if (dst.len < 7u64 || (withSize && dst.len < 15u64)) { return lzErr(ERR_DST_TOO_SMALL) }
+  if (dst.len < 7u64) { return lzErr(ERR_DST_TOO_SMALL) }
   dst.storeLe32(0u64, (LZ4F_MAGIC & 0xFFFFFFFFu64).truncU32())
   dst[4u64] = (flg & 0xFFu64).truncU8()
   dst[5u64] = ((id & 7u64) << 4).truncU8()
   var h = 6u64
   if (withSize) {
+    if (dst.len < 15u64) { return lzErr(ERR_DST_TOO_SMALL) }
     dst.storeLe64(6u64, n)
     h = 14u64
   }
