@@ -57,7 +57,8 @@ fun opState(p: &mut Bytes, off: U64, nid: U64, nstates: &mut U64, ntodo: &mut U6
 // after the transitions: the caller moves nothing (it reserves OP_MAX_BYTES + 8 per state).
 fun buildOnePass(p: &mut Bytes, off: U64, foff: U64, nf: U64, boff: U64, ncls: U64, s2: U64, start: U64,
     nslots: U64, looks: U64): U64 {
-  if (nslots > 34u64 || nf > MAX_NFA || (looks & 0x3C0u64) != 0u64 || s2 > 9u64) { return 0u64 }
+  if (nslots > 34u64 || nf > MAX_NFA || (looks & 0xFFC0u64) != 0u64 || s2 > 9u64) { return 0u64 }
+  val pool = foff +% nf *% NFA_STATE
   val stride = 1u64 << s2
   fillBytes(p, OP_MAP, nf * 4u64, 0u8)
   fillBytes(p, OP_SEEN, nf, 0u8)
@@ -95,16 +96,19 @@ fun buildOnePass(p: &mut Bytes, off: U64, foff: U64, nf: U64, boff: U64, ncls: U
       val sa = foff +% id *% NFA_STATE
       val k = rd8(p, sa)
       val next = rd32(p, sa +% 4u64)
-      if (k == K_RANGE || k == K_CLASS) {
-        if (next >= nf) { return 0u64 }
-        val to = opState(p, off, next, nstates, ntodo, stride)
-        if (to == NONE64) { return 0u64 }
-        val t = (to << 43) | (if (matched) { OP_WINS } else { 0u64 }) | eps
+      if (isByteState(k)) {
         for (c in 0u64 until 256u64) {
-          if (c < ncls && nfaAccepts(p, sa, boff, rd8(p, P_REP +% c))) {
-            val ta = off +% (did *% stride +% c) *% 8u64
-            val old = rd64(p, ta)
-            if ((old >> 43) == 0u64) { wr64(p, ta, t) } else if (old != t) { return 0u64 }
+          if (c < ncls) {
+            val nx = nfaNext(p, sa, boff, pool, rd8(p, P_REP +% c))
+            if (nx != NONE32) {
+              if (nx >= nf) { return 0u64 }
+              val to = opState(p, off, nx, nstates, ntodo, stride)
+              if (to == NONE64) { return 0u64 }
+              val t = (to << 43) | (if (matched) { OP_WINS } else { 0u64 }) | eps
+              val ta = off +% (did *% stride +% c) *% 8u64
+              val old = rd64(p, ta)
+              if ((old >> 43) == 0u64) { wr64(p, ta, t) } else if (old != t) { return 0u64 }
+            }
           }
         }
       } else if (k == K_MATCH) {
@@ -162,7 +166,7 @@ fun buildOnePass(p: &mut Bytes, off: U64, foff: U64, nf: U64, boff: U64, ncls: U
 
 // Do the look-arounds of set `looks` (LK_* bits) all hold at `at`?
 fun looksHold(hay: &Bytes, at: U64, looks: U64): Bool {
-  for (k in 0u64 until 10u64) {
+  for (k in 0u64 until 16u64) {
     if (((looks >> k) & 1u64) != 0u64 && !lookHolds(hay, at, k)) { return false }
   }
   true

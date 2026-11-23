@@ -105,6 +105,7 @@ fun canConsume(p: &Bytes, root: U64, b: U64): Bool {
     val k = hKind(p, n)
     if (k == H_LIT) { if (hA(p, n) == b) { return true } }
     else if (k == H_CLASS) { if (bmHas(p, bmAt(hA(p, n)), b)) { return true } }
+    else if (k == H_UCLASS) { if (ucMayHaveByte(p, hA(p, n), hB(p, n), b)) { return true } }
     else if (k == H_REP || k == H_CAP) {
       if (sp >= 64u64) { return true }
       stk[sp & 63u64] = hC(p, n)
@@ -136,6 +137,10 @@ fun disjointFrom(p: &Bytes, root: U64, bm: U64): Bool {
     else if (k == H_CLASS) {
       val c = bmAt(hA(p, n))
       for (w in 0u64 until 4u64) { if ((rd64(p, c +% w *% 8u64) & rd64(p, bm +% w *% 8u64)) != 0u64) { return false } }
+    } else if (k == H_UCLASS) {
+      // its ASCII members exactly; any byte past ASCII may occur
+      if ((rd64(p, bm +% 16u64) | rd64(p, bm +% 24u64)) != 0u64) { return false }
+      for (b in 0u64 until 128u64) { if (bmHas(p, bm, b) && ucHas(p, hA(p, n), hB(p, n), b)) { return false } }
     } else if (k == H_REP || k == H_CAP) {
       if (sp >= 64u64) { return false }
       stk[sp & 63u64] = hC(p, n)
@@ -247,18 +252,21 @@ fun buildReverseInner(p: &mut Bytes, root: U64, off: U64): U64 {
   if (!noEarlierMatch(p, prefix)) { return 0u64 }
   val (ni, istart, iu, ilooks) = buildNfa(p, prefix, off, true)
   if (isErr(ni) || ni > MAX_NFA) { return 0u64 }
-  val pfoff = off +% ni *% NFA_STATE
+  val ipool = slot(p, SL_NPOOL)
+  if (ipool > UPOOL_CAP) { return 0u64 }
+  val pfoff = off +% ni *% NFA_STATE +% ipool *% POOL_ENTRY
   val pflen0 = buildLitPrefilter(p, lit, pfoff)
   val pflen = padPrefilter(p, pfoff, pflen0)
   if (!pfFast(p, pfoff) || pflen > PF_MAX) { return 0u64 }
   wr32(p, H_IOFF, off)
   wr32(p, H_NI, ni)
+  wr32(p, H_IPOOL, ipool)
   wr32(p, H_ISTART, istart)
   wr32(p, H_ILOOKS, ilooks)
   wr32(p, H_IPFOFF, pfoff)
   wr32(p, H_IPFLEN, pflen)
   setSlot(p, SL_RIPREFIX, prefix)
-  ni * NFA_STATE + pflen
+  ni * NFA_STATE + ipool * POOL_ENTRY + pflen
 }
 
 // ---------------------------------------------------------------- run time

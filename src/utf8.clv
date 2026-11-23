@@ -1,0 +1,155 @@
+package regex
+
+// UTF-8 at search time and in the parser: encoding, decoding with exactly the rules of
+// regex-automata's util/utf8.rs (decode, decode_last, is_boundary: the haystack can be any
+// bytes, so the rules for invalid UTF-8 are part of the semantics), and the Unicode word
+// character test of Unicode word boundaries (regex-syntax's is_word_character: PERL_WORD).
+
+const CP_NONE: U64 = 0xFFFFFFFFu64    // "no scalar value here" (invalid UTF-8 or out of range)
+const CP_MAX: U64 = 0x10FFFFu64
+
+// The number of bytes of the UTF-8 encoding of scalar value cp (1..4).
+inline fun utf8Len(cp: U64): U64 =
+  if (cp < 0x80u64) { 1u64 } else if (cp < 0x800u64) { 2u64 } else if (cp < 0x10000u64) { 3u64 } else { 4u64 }
+
+// Byte i (0..3) of the encoding of cp (n = utf8Len(cp) bytes).
+fun utf8Byte(cp: U64, n: U64, i: U64): U64 =
+  if (n == 1u64) { cp & 0x7Fu64 }
+  else if (i == 0u64) {
+    if (n == 2u64) { 0xC0u64 | ((cp >> 6) & 0x1Fu64) } else if (n == 3u64) { 0xE0u64 | ((cp >> 12) & 0x0Fu64) }
+    else { 0xF0u64 | ((cp >> 18) & 0x07u64) }
+  }
+  else if (n -% i == 1u64) { 0x80u64 | (cp & 0x3Fu64) }
+  else if (n -% i == 2u64) { 0x80u64 | ((cp >> 6) & 0x3Fu64) }
+  else { 0x80u64 | ((cp >> 12) & 0x3Fu64) }
+
+// The encoding of cp as a little-endian word (byte 0 first) and its length.
+fun utf8Word(cp: U64): (U64, U64) {
+  val n = utf8Len(cp)
+  var w = 0u64
+  for (i in 0u64 until 4u64) { if (i < n) { w = w | (utf8Byte(cp, n, i) << (i * 8u64)) } }
+  (w, n)
+}
+
+// regex-automata's utf8::len: the length of the encoding a leading byte starts, 0 when b
+// is not a leading byte (a continuation byte or 0xF8..0xFF).
+inline fun leadLen(b: U64): U64 =
+  if (b < 0x80u64) { 1u64 } else if (b < 0xC0u64) { 0u64 } else if (b < 0xE0u64) { 2u64 }
+  else if (b < 0xF0u64) { 3u64 } else if (b < 0xF8u64) { 4u64 } else { 0u64 }
+
+// Is [b0 b1 b2 b3] (n of them) the encoding of a scalar value (core::str::from_utf8's rules:
+// no overlong forms, no surrogates, nothing above U+10FFFF)? The value, or CP_NONE.
+fun decodeN(b0: U64, b1: U64, b2: U64, b3: U64, n: U64): U64 =
+  if (n == 1u64) { if (b0 < 0x80u64) { b0 } else { CP_NONE } }
+  else if ((b1 & 0xC0u64) != 0x80u64) { CP_NONE }
+  else if (n == 2u64) {
+    if (b0 < 0xC2u64 || b0 > 0xDFu64) { CP_NONE } else { ((b0 & 0x1Fu64) << 6) | (b1 & 0x3Fu64) }
+  }
+  else if ((b2 & 0xC0u64) != 0x80u64) { CP_NONE }
+  else if (n == 3u64) {
+    if (b0 < 0xE0u64 || b0 > 0xEFu64 || (b0 == 0xE0u64 && b1 < 0xA0u64) || (b0 == 0xEDu64 && b1 > 0x9Fu64)) { CP_NONE }
+    else { ((b0 & 0x0Fu64) << 12) | ((b1 & 0x3Fu64) << 6) | (b2 & 0x3Fu64) }
+  }
+  else if (n != 4u64 || (b3 & 0xC0u64) != 0x80u64) { CP_NONE }
+  else if (b0 < 0xF0u64 || b0 > 0xF4u64 || (b0 == 0xF0u64 && b1 < 0x90u64) || (b0 == 0xF4u64 && b1 > 0x8Fu64)) { CP_NONE }
+  else { ((b0 & 0x07u64) << 18) | ((b1 & 0x3Fu64) << 12) | ((b2 & 0x3Fu64) << 6) | (b3 & 0x3Fu64) }
+
+// utf8::decode(&hay[at..end]): the scalar value whose encoding starts at `at`, or CP_NONE
+// (nothing there, or invalid). Its length in the second component.
+fun decodeAt(hay: &Bytes, at: U64, end: U64): (U64, U64) {
+  if (end > hay.len || at >= end) { return (CP_NONE, 0u64) }
+  val b0 = hay[at].toU64()
+  if (b0 < 0x80u64) { return (b0, 1u64) }
+  val n = leadLen(b0)
+  if (n == 0u64 || end - at < n) { return (CP_NONE, 0u64) }
+  val b1 = rd8(hay, at +% 1u64)
+  val b2 = if (n > 2u64) { rd8(hay, at +% 2u64) } else { 0u64 }
+  val b3 = if (n > 3u64) { rd8(hay, at +% 3u64) } else { 0u64 }
+  val cp = decodeN(b0, b1, b2, b3, n)
+  (cp, if (cp == CP_NONE) { 0u64 } else { n })
+}
+
+// utf8::decode_last(&hay[..at]): back over at most three continuation bytes to a leading
+// (or invalid) byte, then decode forward from there within hay[..at] (the scalar need not
+// end at `at`: regex-automata's rule, kept for invalid UTF-8). CP_NONE when nothing decodes.
+fun decodeLast(hay: &Bytes, at: U64): U64 {
+  if (at == 0u64 || at > hay.len) { return CP_NONE }
+  var start = at - 1u64
+  val limit = if (at >= 4u64) { at - 4u64 } else { 0u64 }
+  for (k in 0u64 until 3u64) {
+    if (start > limit && (rd8(hay, start) & 0xC0u64) == 0x80u64) { start = start -% 1u64 }
+  }
+  val (cp, n) = decodeAt(hay, start, at)
+  cp
+}
+
+// The scalar value whose encoding ends exactly at `at`, starting at or after `lo`: (its
+// value, its first byte), or (CP_NONE, 0) when there is none (invalid UTF-8 there).
+fun lastChar(hay: &Bytes, at: U64, lo: U64): (U64, U64) {
+  if (at == 0u64 || at > hay.len || at <= lo) { return (CP_NONE, 0u64) }
+  var s = at - 1u64
+  for (k in 0u64 until 3u64) {
+    if (s > lo && (rd8(hay, s) & 0xC0u64) == 0x80u64) { s = s -% 1u64 }
+  }
+  val (cp, n) = decodeAt(hay, s, at)
+  if (cp == CP_NONE || s +% n != at) { (CP_NONE, 0u64) } else { (cp, s) }
+}
+
+// utf8::is_boundary: does `at` not split the encoding of a scalar value (a position at the
+// end, or before a byte that is not a continuation byte)?
+inline fun isCharBoundary(hay: &Bytes, at: U64): Bool =
+  if (at < hay.len) { (hay[at].toU64() & 0xC0u64) != 0x80u64 } else { at == hay.len }
+
+// regex-syntax's is_word_character: \w (PERL_WORD), ASCII word bytes first.
+fun isWordCp(cp: U64): Bool {
+  if (cp < 0x80u64) { return isWordByte(cp) }
+  if (cp < 0x10000u64) { return ((tWordBmp(cp >> 6) >> (cp & 63u64)) & 1u64) != 0u64 }
+  if (cp > CP_MAX) { return false }
+  var lo = 0u64
+  var hi = U_NWORD
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + (hi - lo) / 2u64
+    if (tWordHi(mid) < cp) { lo = mid + 1u64 }
+    else if (tWordLo(mid) > cp) { hi = mid }
+    else { return true }
+  }
+  false
+}
+
+// is_word_char::fwd / rev: a word character starts at `at` / ends before `at` (decoded as
+// above; invalid UTF-8 is not a word character)
+fun wordAfter(hay: &Bytes, at: U64): Bool {
+  val (cp, n) = decodeAt(hay, at, hay.len)
+  cp != CP_NONE && isWordCp(cp)
+}
+fun wordBeforeU(hay: &Bytes, at: U64): Bool {
+  val cp = decodeLast(hay, at)
+  cp != CP_NONE && isWordCp(cp)
+}
+
+// ---------------------------------------------------------------- laws
+
+// Every scalar value's encoding decodes back to it, with the length utf8Len gives.
+law utf8_roundtrip(cp: U64): !(cp <= CP_MAX && !(cp >= 0xD800u64 && cp <= 0xDFFFu64)) ||
+  decodeN(utf8Byte(cp, utf8Len(cp), 0u64), utf8Byte(cp, utf8Len(cp), 1u64), utf8Byte(cp, utf8Len(cp), 2u64),
+          utf8Byte(cp, utf8Len(cp), 3u64), utf8Len(cp)) == cp
+  proof by bv
+
+// What decodes is a scalar value: at most U+10FFFF and never a surrogate.
+law utf8_decodes_scalars(b0: U64, b1: U64, b2: U64, b3: U64, n: U64):
+  decodeN(b0 & 255u64, b1 & 255u64, b2 & 255u64, b3 & 255u64, n) == CP_NONE ||
+  (decodeN(b0 & 255u64, b1 & 255u64, b2 & 255u64, b3 & 255u64, n) <= CP_MAX &&
+   !(decodeN(b0 & 255u64, b1 & 255u64, b2 & 255u64, b3 & 255u64, n) >= 0xD800u64 &&
+     decodeN(b0 & 255u64, b1 & 255u64, b2 & 255u64, b3 & 255u64, n) <= 0xDFFFu64))
+  proof by bv
+
+// Decoding is injective on what it accepts (no overlong forms): re-encoding the value gives
+// back the same n bytes, and the first is a leading byte of length n.
+law utf8_unique(b0: U64, b1: U64, b2: U64, b3: U64, n: U64):
+  decodeN(b0 & 255u64, b1 & 255u64, b2 & 255u64, b3 & 255u64, n) == CP_NONE ||
+  (utf8Len(decodeN(b0 & 255u64, b1 & 255u64, b2 & 255u64, b3 & 255u64, n)) == n && leadLen(b0 & 255u64) == n &&
+   utf8Byte(decodeN(b0 & 255u64, b1 & 255u64, b2 & 255u64, b3 & 255u64, n), n, 0u64) == (b0 & 255u64) &&
+   (n < 2u64 || utf8Byte(decodeN(b0 & 255u64, b1 & 255u64, b2 & 255u64, b3 & 255u64, n), n, 1u64) == (b1 & 255u64)) &&
+   (n < 3u64 || utf8Byte(decodeN(b0 & 255u64, b1 & 255u64, b2 & 255u64, b3 & 255u64, n), n, 2u64) == (b2 & 255u64)) &&
+   (n < 4u64 || utf8Byte(decodeN(b0 & 255u64, b1 & 255u64, b2 & 255u64, b3 & 255u64, n), n, 3u64) == (b3 & 255u64)))
+  proof by bv

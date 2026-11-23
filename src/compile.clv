@@ -37,18 +37,28 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   val (nf, fa, fu, flooks) = buildNfa(p, root, foff, false)
   if (isErr(nf)) { return nf }
   if (nf > MAX_NFA) { return rxErr(E_TOO_BIG) }
+  val fpool = slot(p, SL_NPOOL)
+  if (fpool > UPOOL_CAP) { return rxErr(E_TOO_BIG) }
   // regex-automata's GroupInfo: groups up to the highest index the NFA has (a group under
   // {0} is gone from the tree; a gap before a later group is still counted)
   val ngroups = slot(p, SL_MAXCAP) +% 1u64
   if (ngroups > MAX_GROUPS) { return rxErr(E_TOO_BIG) }
-  val roff = foff + nf * NFA_STATE
+  val roff = foff + nf * NFA_STATE + fpool * POOL_ENTRY
   val (nr, rs, ru, rlooks) = buildNfa(p, root, roff, true)
   if (isErr(nr)) { return nr }
   if (nr > MAX_NFA || ru != rs) { return rxErr(E_TOO_BIG) }
-  val ncls = byteClasses(p, foff, nf, boff, flooks)
+  val rpool = slot(p, SL_NPOOL)
+  if (rpool > UPOOL_CAP) { return rxErr(E_TOO_BIG) }
+  // Unicode word boundaries without ASCII ones: the lazy DFAs decide them on UTF-8, with two
+  // marker classes after the byte classes (dfa.clv)
+  val uwLooks = flooks | rlooks
+  val uw0 = (uwLooks & LOOK_UWORD_BITS) != 0u64 && (uwLooks & LOOK_WORD_BITS) == 0u64
+  val bcls = byteClasses(p, foff, nf, boff, flooks, uw0)
+  val uw = uw0 && bcls <= 250u64
+  val ncls = if (uw) { bcls + 2u64 } else { bcls }
   var stride2 = 0u64
   while (stride2 < 9u64 && (1u64 << stride2) < ncls +% 1u64) decreases (9u64 - stride2) { stride2 = stride2 + 1u64 }
-  val pfoff = roff + nr * NFA_STATE
+  val pfoff = roff + nr * NFA_STATE + rpool * POOL_ENTRY
   val pflen0 = buildPrefilter(p, root, pfoff)
   if (isErr(pflen0)) { return pflen0 }
   val pflen = padPrefilter(p, pfoff, pflen0)
@@ -65,6 +75,9 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   }
   if ((hAnch(p, root) & 2u64) != 0u64) { props = props | PR_ANCHOR_END }
   if (ngroups > 1u64) { props = props | PR_HAS_CAPS }
+  if ((flags0 & AF_UTF8) != 0u64 && nfaHasEmpty(p, foff, nf, fa)) { props = props | PR_UTF8EMPTY }
+  if (((flooks | rlooks) & LOOK_UWORD_BITS) != 0u64) { props = props | PR_UWORD }
+  if (uw) { props = props | PR_UWDFA }
   wr32(p, H_RUNREST, NONE32)
   if (classRunNode(p, root)) {
     props = props | PR_CLASSRUN
@@ -109,6 +122,10 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   wr32(p, H_MAXLEN, hMax(p, root))
   wr32(p, H_PFLEN, pflen)
   wr32(p, H_SLOTS, ngroups * 2u64)
+  wr32(p, H_FPOOL, fpool)
+  wr32(p, H_RPOOL, rpool)
+  wr32(p, H_AFLAGS, flags0 & AF_UTF8)
+  wr32(p, H_UWBASE, if (uw) { bcls } else { 0u64 })
   // the one-pass DFA for captures, last (its own limits keep it below FINAL_MAX)
   if (ngroups > 1u64) {
     val opn = buildOnePass(p, used, foff, nf, boff, ncls, stride2, fa, ngroups * 2u64, flooks)
@@ -121,6 +138,42 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   }
   wr64(p, H_ID, progHash(p, used))
   used
+}
+
+// regex-automata's NFA::has_empty: is the match state reachable from the anchored start
+// without consuming a byte (look-arounds crossed whatever they say)? A walk over the
+// forward NFA (nf states at foff), its visited marks and stack in the UTF-8 compiler's
+// scratch (free once the NFAs are built).
+fun nfaHasEmpty(p: &mut Bytes, foff: U64, nf: U64, start: U64): Bool {
+  if (nf > MAX_NFA) { return true }
+  val seen = U8_HASH
+  val stk = U8_DTRANS
+  fillBytes(p, seen, nf, 0u8)
+  var sp = 1u64
+  wr32(p, stk, start)
+  var fuel = nf *% 2u64 +% 4u64
+  while (sp > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    sp = sp - 1u64
+    val id = rd32(p, stk +% sp *% 4u64)
+    if (id < nf && rd8(p, seen +% id) == 0u64) {
+      wr8(p, seen +% id, 1u64)
+      val sa = foff +% id *% NFA_STATE
+      val k = rd8(p, sa)
+      if (k == K_MATCH) { return true }
+      if (k == K_EMPTY || k == K_CAP || k == K_LOOK || k == K_UNION) {
+        if (sp < 2u64 * MAX_NFA) {
+          wr32(p, stk +% sp *% 4u64, rd32(p, sa +% 4u64))
+          sp = sp + 1u64
+        }
+        if (k == K_UNION && sp < 2u64 * MAX_NFA) {
+          wr32(p, stk +% sp *% 4u64, rd32(p, sa +% 8u64))
+          sp = sp + 1u64
+        }
+      }
+    }
+  }
+  false
 }
 
 // Header fields of a program, 0 when it is not one (callers check progOk first).
@@ -154,7 +207,10 @@ fun progOk(prog: &Bytes): Bool {
   val pfoff = ph(prog, H_PFOFF)
   val pflen = ph(prog, H_PFLEN)
   if (foff > used || roff > used || boff > used || pfoff > used || nbmp > MAX_BMP || pflen > PF_MAX) { return false }
-  if (nf * NFA_STATE > used - foff || nr * NFA_STATE > used - roff) { return false }
+  val fpool = ph(prog, H_FPOOL)
+  val rpool = ph(prog, H_RPOOL)
+  if (fpool > UPOOL_CAP || rpool > UPOOL_CAP) { return false }
+  if (nf * NFA_STATE + fpool * POOL_ENTRY > used - foff || nr * NFA_STATE + rpool * POOL_ENTRY > used - roff) { return false }
   if (nbmp * BMP_SIZE > used - boff || pflen > used - pfoff) { return false }
   if (ph(prog, H_NGROUPS) == 0u64 || ph(prog, H_NGROUPS) > MAX_GROUPS) { return false }
   val opn = ph(prog, H_OPN)
@@ -162,12 +218,17 @@ fun progOk(prog: &Bytes): Bool {
     val opoff = ph(prog, H_OPOFF)
     if (opn > OP_MAX_STATES || opoff > used || opn *% ((1u64 << s2) +% 1u64) *% 8u64 > used - opoff) { return false }
   }
+  if ((ph(prog, H_PROPS) & PR_UWDFA) != 0u64) {
+    val uwb = ph(prog, H_UWBASE)
+    if (uwb == 0u64 || uwb +% 2u64 != ncls) { return false }
+  }
   if ((ph(prog, H_PROPS) & PR_REV_INNER) != 0u64) {
     val ioff = ph(prog, H_IOFF)
     val ni = ph(prog, H_NI)
     val ipf = ph(prog, H_IPFOFF)
     val ipl = ph(prog, H_IPFLEN)
-    if (ni == 0u64 || ni > MAX_NFA || ioff > used || ni * NFA_STATE > used - ioff || ph(prog, H_ISTART) >= ni) { return false }
+    val ipool = ph(prog, H_IPOOL)
+    if (ni == 0u64 || ni > MAX_NFA || ipool > UPOOL_CAP || ioff > used || ni * NFA_STATE + ipool * POOL_ENTRY > used - ioff || ph(prog, H_ISTART) >= ni) { return false }
     if (ipf > used || ipl > PF_MAX || ipl > used - ipf) { return false }
   }
   ph(prog, H_FSTART_A) < nf && ph(prog, H_FSTART_U) < nf && ph(prog, H_RSTART) < nr

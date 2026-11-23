@@ -28,6 +28,8 @@ const H_CAP: U64 = 7u64
 const H_CAT: U64 = 8u64
 const H_ALT: U64 = 9u64
 const H_FLAGS: U64 = 10u64      // a `(?flags)` item of a concatenation (not a node of the tree)
+const H_UCLASS: U64 = 11u64     // a Unicode class with a non-ASCII member: a = its first range in
+                                // the class store (uset.clv), b = its number of ranges
 
 // Look-around kinds (regex-automata's Look, ASCII word boundaries, no CRLF mode)
 const LK_START: U64 = 0u64           // \A, ^
@@ -40,8 +42,17 @@ const LK_WSTART: U64 = 6u64          // \b{start}, \<
 const LK_WEND: U64 = 7u64            // \b{end}, \>
 const LK_WSTART_HALF: U64 = 8u64     // \b{start-half}
 const LK_WEND_HALF: U64 = 9u64       // \b{end-half}
-const LOOK_WORD_BITS: U64 = 0x3F0u64 // the word-boundary kinds
+// the same with Unicode word characters (\w of Unicode, on decoded UTF-8: util/look.rs)
+const LK_UWORD: U64 = 10u64
+const LK_UNWORD: U64 = 11u64
+const LK_UWSTART: U64 = 12u64
+const LK_UWEND: U64 = 13u64
+const LK_UWSTART_HALF: U64 = 14u64
+const LK_UWEND_HALF: U64 = 15u64
+const LOOK_WORD_BITS: U64 = 0x3F0u64 // the ASCII word-boundary kinds
+const LOOK_UWORD_BITS: U64 = 0xFC00u64 // the Unicode ones
 const LOOK_LINE_BITS: U64 = 0xCu64   // (?m)^ and (?m)$
+const UNICODE_LOOK_SHIFT: U64 = 6u64  // LK_U* - this = the ASCII kind
 
 // The kind of a look-around seen from the other direction (the reverse NFA)
 fun lookReversed(k: U64): U64 =
@@ -49,7 +60,16 @@ fun lookReversed(k: U64): U64 =
   else if (k == LK_START_LF) { LK_END_LF } else if (k == LK_END_LF) { LK_START_LF }
   else if (k == LK_WSTART) { LK_WEND } else if (k == LK_WEND) { LK_WSTART }
   else if (k == LK_WSTART_HALF) { LK_WEND_HALF } else if (k == LK_WEND_HALF) { LK_WSTART_HALF }
+  else if (k == LK_UWSTART) { LK_UWEND } else if (k == LK_UWEND) { LK_UWSTART }
+  else if (k == LK_UWSTART_HALF) { LK_UWEND_HALF } else if (k == LK_UWEND_HALF) { LK_UWSTART_HALF }
   else { k }
+
+// The kind a lazy DFA uses for look-around k: a Unicode word boundary is decided as the
+// ASCII one, which it equals wherever the DFA runs (a DFA of a program with Unicode word
+// boundaries gives up at the first non-ASCII byte it would read, as regex-automata's quits).
+inline fun dfaLook(k: U64): U64 = if (k >= LK_UWORD && k <= LK_UWEND_HALF) { k - UNICODE_LOOK_SHIFT } else { k & 15u64 }
+// ... and a set of kinds
+inline fun dfaLooks(looks: U64): U64 = (looks & 0x3FFu64) | ((looks >> UNICODE_LOOK_SHIFT) & LOOK_WORD_BITS)
 
 // ---------------------------------------------------------------- errors
 
@@ -80,6 +100,8 @@ const E_WORKSPACE: U64 = 23u64
 const E_PROGRAM: U64 = 24u64
 const E_GROUPS: U64 = 25u64
 const E_WORD_BOUNDARY: U64 = 26u64
+const E_UNICODE_CLASS: U64 = 27u64   // \p{..}: no such property or value
+const E_INVALID_UTF8: U64 = 28u64    // UTF-8 mode: the pattern could match invalid UTF-8
 const E_MAX: U64 = 256u64
 
 inline fun rxErr(code: U64): U64 = 0u64 -% code
@@ -317,4 +339,17 @@ law err_roundtrip(code: U64): !(code >= 1u64 && code < E_MAX) || (isErr(rxErr(co
   proof by bv
 
 law values_are_not_errors(v: U64): !(v < 0xFFFFFFFFFFFFFF00u64) || !isErr(v)
+  proof by bv
+
+// A lazy DFA's look kinds are the ten ASCII ones: a Unicode word boundary maps onto its ASCII
+// twin, every other kind onto itself.
+law dfa_look_ascii(k: U64): !(k <= 15u64) ||
+  (dfaLook(k) <= 9u64 && (k > 9u64 || dfaLook(k) == k) && (k < 10u64 || dfaLook(k) + UNICODE_LOOK_SHIFT == k))
+  proof by bv
+
+// ... and a set of kinds keeps its word boundaries: some word boundary (ASCII or Unicode) in
+// the set exactly when an ASCII one is in the mapped set.
+law dfa_looks_words(looks: U64):
+  ((dfaLooks(looks) & LOOK_WORD_BITS) != 0u64) == ((looks & (LOOK_WORD_BITS | LOOK_UWORD_BITS)) != 0u64) &&
+  (dfaLooks(looks) & ~0x3FFu64) == 0u64
   proof by bv

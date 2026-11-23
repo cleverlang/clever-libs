@@ -203,6 +203,30 @@ fun prefixLiterals(p: &mut Bytes, root: U64): Bool {
           for (b in 0u64 until 256u64) { if (bmHas(p, bm, b)) { seqPush(p, top, b, 1u64, true) } }
         }
         top = top + 1u64
+      } else if (kind == H_UCLASS) {
+        // a Unicode class: the UTF-8 encodings of its members when there are at most 10
+        val a = hA(p, node)
+        val n = hB(p, node)
+        val cnt = ucChars(p, a, n, LIT_CLASS_MAX +% 1u64)
+        seqSet(p, top, 0u64, cnt > LIT_CLASS_MAX)
+        if (cnt <= LIT_CLASS_MAX) {
+          var i = 0u64
+          while (i < n && i < LIT_CLASS_MAX) decreases (LIT_CLASS_MAX - i) {
+            var c = scalarFrom(ucLo(p, a +% i))
+            val hi = scalarUpTo(ucHi(p, a +% i))
+            var k = 0u64
+            while (c <= hi && k <= LIT_CLASS_MAX) decreases (LIT_CLASS_MAX +% 1u64 -% k) {
+              if (!(c >= 0xD800u64 && c <= 0xDFFFu64)) {
+                val (w, len) = utf8Word(c)
+                seqPush(p, top, w, len, true)
+              }
+              c = c +% 1u64
+              k = k +% 1u64
+            }
+            i = i +% 1u64
+          }
+        }
+        top = top + 1u64
       } else if (kind == H_EMPTY || kind == H_LOOK) {
         seqSet(p, top, 0u64, false)
         seqPush(p, top, 0u64, 0u64, true)

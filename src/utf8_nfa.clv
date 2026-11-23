@@ -1,0 +1,431 @@
+package regex
+
+// Unicode classes as byte automata: a set of scalar value ranges becomes the NFA states
+// that accept exactly the UTF-8 encodings of its members, so the byte engines (lazy DFAs,
+// one-pass DFA, backtracker, PikeVM) run Unicode classes at byte speed.
+//
+// 1. Utf8Sequences (regex-syntax's utf8.rs): each range splits into sequences of 1 to 4
+//    byte ranges, [lo1-hi1][lo2-hi2].., each accepting exactly the encodings of one
+//    sub-range (split at the encoding lengths, the surrogates, and wherever the continuation
+//    bytes would not cover their full range 0x80-0xBF).
+// 2. regex-automata's Utf8Compiler: the sorted sequences are added to a trie whose finished
+//    nodes are shared when equal (Daciuk's incremental construction of a minimal acyclic
+//    automaton; the uncompiled path is at most 5 nodes deep). The result is a DAG of nodes
+//    with disjoint byte-range transitions, from a root to one final node, in the scratch.
+// 3. Forward, each DAG node becomes a sparse NFA state (K_SPARSE: its transitions in the
+//    NFA's pool) or a K_RANGE when it has one transition, and the final node a K_EMPTY.
+//    Reverse, the DAG's edges are turned around: a node's transitions are the edges into
+//    it, which may overlap (the reversed automaton is nondeterministic but unambiguous:
+//    each accepted string has one path), the final node is the entry and the root the exit.
+//    So the reverse automaton is exactly as small as the forward one (regex-automata
+//    instead caches suffixes, or builds a range trie when shrinking).
+
+// Scratch (S_U8): counters, the uncompiled nodes (root first), the DAG nodes, their
+// transitions, the hash table of DAG nodes, the in-degrees and the turned-around edges.
+const U8_META: U64 = S_U8                         // U32: nunc, nnodes, ntrans, generation
+const U8_UNC: U64 = S_U8 + 64u64
+const U8_UNC_NODE: U64 = 2064u64                  // count, has last, last lo, last hi; 256 transitions
+const U8_DNODE: U64 = U8_UNC + 8u64 * U8_UNC_NODE // (first transition, count) U32 pairs
+const U8_MAXN: U64 = 16384u64
+const U8_DTRANS: U64 = U8_DNODE + U8_MAXN * 8u64  // (lo, hi, -, next) of 8 bytes
+const U8_MAXT: U64 = 65536u64
+const U8_HASH: U64 = U8_DTRANS + U8_MAXT * 8u64   // generation << 16 | node + 1
+const U8_HCAP: U64 = 32768u64
+const U8_INDEG: U64 = U8_HASH + U8_HCAP * 4u64    // reverse: per node, in-degree then fill position
+const U8_END: U64 = U8_INDEG + U8_MAXN * 4u64     // (<= S_U8 + S_U8_SIZE)
+
+inline fun u8m(p: &Bytes, k: U64): U64 = rd32(p, U8_META +% (k & 7u64) *% 4u64)
+inline fun u8setm(p: &mut Bytes, k: U64, v: U64) { wr32(p, U8_META +% (k & 7u64) *% 4u64, v) }
+inline fun uncAt(k: U64): U64 = U8_UNC +% (k & 7u64) *% U8_UNC_NODE
+inline fun dnAt(d: U64): U64 = U8_DNODE +% (d % U8_MAXN) *% 8u64
+inline fun dtAt(t: U64): U64 = U8_DTRANS +% (t % U8_MAXT) *% 8u64
+
+// ---------------------------------------------------------------- the trie compiler
+
+// A new compiler: the DAG holds only the final node (0); one empty uncompiled node (the root).
+fun u8Reset(p: &mut Bytes) {
+  u8setm(p, 1u64, 1u64)
+  u8setm(p, 2u64, 0u64)
+  wr32(p, dnAt(0u64), 0u64)
+  wr32(p, dnAt(0u64) +% 4u64, 0u64)
+  var g = (u8m(p, 3u64) +% 1u64) & 0xFFFFu64
+  if (g == 0u64) {
+    fillBytes(p, U8_HASH, U8_HCAP * 4u64, 0u8)
+    g = 1u64
+  }
+  u8setm(p, 3u64, g)
+  u8setm(p, 0u64, 0u64)
+  u8PushEmpty(p)
+}
+
+fun u8PushEmpty(p: &mut Bytes) {
+  val k = u8m(p, 0u64)
+  if (k >= 8u64) { return }
+  wr32(p, uncAt(k), 0u64)
+  wr32(p, uncAt(k) +% 4u64, 0u64)
+  u8setm(p, 0u64, k + 1u64)
+}
+
+// Utf8Node::set_last_transition: the pending last transition of node k, now pointing at
+// DAG node `next`, becomes a real one.
+fun u8FreezeLast(p: &mut Bytes, k: U64, next: U64) {
+  val at = uncAt(k)
+  if (rd32(p, at +% 4u64) == 0u64) { return }
+  val c = rd32(p, at)
+  if (c < 256u64) {
+    val t = at +% 16u64 +% c *% 8u64
+    wr8(p, t, rd32(p, at +% 8u64))
+    wr8(p, t +% 1u64, rd32(p, at +% 12u64))
+    wr32(p, t +% 4u64, next)
+    wr32(p, at, c + 1u64)
+  }
+  wr32(p, at +% 4u64, 0u64)
+}
+
+// The DAG node with the transitions of uncompiled node k (an existing equal one, or a new
+// one): its id, or NONE32 when the DAG is full.
+fun u8Compile(p: &mut Bytes, k: U64): U64 {
+  val at = uncAt(k)
+  val c = rd32(p, at)
+  var h = 0x9E3779B97F4A7C15u64 *% (c +% 1u64)
+  var hi0 = 0u64
+  while (hi0 < c && hi0 < 256u64) decreases (256u64 - hi0) {
+    val t = at +% 16u64 +% hi0 *% 8u64
+    h = (h ^ (rd8(p, t) | (rd8(p, t +% 1u64) << 8) | (rd32(p, t +% 4u64) << 16))) *% 0x100000001b3u64
+    hi0 = hi0 + 1u64
+  }
+  h = h ^ (h >> 29)
+  val gen = u8m(p, 3u64)
+  var slotI = h & (U8_HCAP - 1u64)
+  var probes = U8_HCAP
+  while (probes > 0u64) decreases (probes) {
+    probes = probes - 1u64
+    val e = rd32(p, U8_HASH +% slotI *% 4u64)
+    if ((e >> 16) != gen || (e & 0xFFFFu64) == 0u64) { break }
+    val d = (e & 0xFFFFu64) - 1u64
+    if (rd32(p, dnAt(d) +% 4u64) == c) {
+      val first = rd32(p, dnAt(d))
+      var same = true
+      var i = 0u64
+      while (same && i < c && i < 256u64) decreases (256u64 - i) {
+        if (rd64(p, at +% 16u64 +% i *% 8u64) != rd64(p, dtAt(first +% i))) { same = false }
+        i = i + 1u64
+      }
+      if (same) { return d }
+    }
+    slotI = (slotI +% 1u64) & (U8_HCAP - 1u64)
+  }
+  val nn = u8m(p, 1u64)
+  val nt = u8m(p, 2u64)
+  if (nn >= U8_MAXN - 1u64 || nt +% c > U8_MAXT || probes == 0u64) { return NONE32 }
+  var j = 0u64
+  while (j < c && j < 256u64) decreases (256u64 - j) {
+    wr64(p, dtAt(nt +% j), rd64(p, at +% 16u64 +% j *% 8u64))
+    j = j + 1u64
+  }
+  wr32(p, dnAt(nn), nt)
+  wr32(p, dnAt(nn) +% 4u64, c)
+  u8setm(p, 1u64, nn + 1u64)
+  u8setm(p, 2u64, nt +% c)
+  wr32(p, U8_HASH +% slotI *% 4u64, (gen << 16) | (nn + 1u64))
+  nn
+}
+
+// compile_from: the uncompiled nodes past `from` are frozen and compiled, deepest first.
+fun u8CompileFrom(p: &mut Bytes, from: U64): Bool {
+  var next = 0u64
+  var fuel = 8u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (from +% 1u64 >= u8m(p, 0u64)) { break }
+    val k = u8m(p, 0u64) -% 1u64
+    u8FreezeLast(p, k, next)
+    next = u8Compile(p, k)
+    if (next == NONE32) { return false }
+    u8setm(p, 0u64, k)
+  }
+  val top = u8m(p, 0u64)
+  if (top == 0u64) { return false }
+  u8FreezeLast(p, top - 1u64, next)
+  true
+}
+
+// Utf8Compiler::add: one sequence (n byte ranges, lo/hi bytes packed in los/his, byte i at
+// bits 8i), which must come after every sequence added before (sorted, disjoint).
+fun u8Add(p: &mut Bytes, los: U64, his: U64, n: U64): Bool {
+  if (n == 0u64 || n > 4u64) { return false }
+  // the length of the prefix shared with the uncompiled path
+  var pre = 0u64
+  var same = true
+  for (i in 0u64 until 4u64) {
+    if (same && i < n && i < u8m(p, 0u64)) {
+      val at = uncAt(i)
+      val lo = (los >> (i * 8u64)) & 255u64
+      val hi = (his >> (i * 8u64)) & 255u64
+      if (rd32(p, at +% 4u64) != 0u64 && rd32(p, at +% 8u64) == lo && rd32(p, at +% 12u64) == hi) { pre = pre +% 1u64 }
+      else { same = false }
+    }
+  }
+  if (pre >= n) { return false }
+  if (!u8CompileFrom(p, pre)) { return false }
+  // add_suffix: the first range becomes the last transition of the top node, the others
+  // new nodes
+  for (i in 0u64 until 4u64) {
+    if (i >= pre && i < n) {
+      val lo = (los >> (i * 8u64)) & 255u64
+      val hi = (his >> (i * 8u64)) & 255u64
+      if (i > pre) { u8PushEmpty(p) }
+      val top = u8m(p, 0u64)
+      if (top == 0u64) { return false }
+      val at = uncAt(top - 1u64)
+      wr32(p, at +% 4u64, 1u64)
+      wr32(p, at +% 8u64, lo)
+      wr32(p, at +% 12u64, hi)
+    }
+  }
+  true
+}
+
+// Utf8Compiler::finish: the root's DAG node, or NONE32.
+fun u8Finish(p: &mut Bytes): U64 {
+  if (!u8CompileFrom(p, 0u64)) { return NONE32 }
+  if (u8m(p, 0u64) != 1u64) { return NONE32 }
+  u8Compile(p, 0u64)
+}
+
+// ---------------------------------------------------------------- Utf8Sequences
+
+// The sequences of [lo, hi], in order, into the compiler. false on failure.
+fun u8AddRange(p: &mut Bytes, lo0: U64, hi0: U64): Bool {
+  var stkLo = [0u64; 16]
+  var stkHi = [0u64; 16]
+  stkLo[0] = lo0
+  stkHi[0] = hi0
+  var sp = 1u64
+  var fuel = 256u64
+  while (sp > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    sp = sp - 1u64
+    var s = stkLo[sp & 15u64]
+    var e = stkHi[sp & 15u64]
+    var emit = false
+    var dead = false
+    var inner = 32u64
+    while (inner > 0u64) decreases (inner) {
+      inner = inner - 1u64
+      if (emit || dead) { break }
+      // the surrogates split a range (ScalarRange::split)
+      if (s < 0xE000u64 && e > 0xD7FFu64) {
+        if (sp >= 16u64) { return false }
+        stkLo[sp & 15u64] = 0xE000u64
+        stkHi[sp & 15u64] = e
+        sp = sp + 1u64
+        e = 0xD7FFu64
+      } else if (s > e) {
+        dead = true
+      } else {
+        // the encoding lengths
+        var cut = false
+        for (i in 1u64 until 4u64) {
+          val mx = if (i == 1u64) { 0x7Fu64 } else if (i == 2u64) { 0x7FFu64 } else { 0xFFFFu64 }
+          if (!cut && s <= mx && mx < e) {
+            if (sp < 16u64) {
+              stkLo[sp & 15u64] = mx + 1u64
+              stkHi[sp & 15u64] = e
+              sp = sp + 1u64
+            }
+            e = mx
+            cut = true
+          }
+        }
+        if (!cut && e > 0x7Fu64) {
+          // continuation bytes that would not cover their whole range
+          for (i in 1u64 until 4u64) {
+            val m = (1u64 << (6u64 * i)) - 1u64
+            if (!cut && (s & ~m) != (e & ~m)) {
+              if ((s & m) != 0u64) {
+                if (sp < 16u64) {
+                  stkLo[sp & 15u64] = (s | m) +% 1u64
+                  stkHi[sp & 15u64] = e
+                  sp = sp + 1u64
+                }
+                e = s | m
+                cut = true
+              } else if ((e & m) != m) {
+                if (sp < 16u64) {
+                  stkLo[sp & 15u64] = e & ~m
+                  stkHi[sp & 15u64] = e
+                  sp = sp + 1u64
+                }
+                e = (e & ~m) -% 1u64
+                cut = true
+              }
+            }
+          }
+        }
+        if (!cut) { emit = true }
+      }
+    }
+    if (emit) {
+      if (sp >= 16u64) { return false }
+      val n = utf8Len(s)
+      var los = 0u64
+      var his = 0u64
+      for (i in 0u64 until 4u64) {
+        if (i < n) {
+          los = los | (utf8Byte(s, n, i) << (i * 8u64))
+          his = his | (utf8Byte(e, n, i) << (i * 8u64))
+        }
+      }
+      if (!u8Add(p, los, his, n)) { return false }
+    }
+  }
+  sp == 0u64
+}
+
+// The DAG of the stored class (index a, n ranges): its root, or NONE32.
+fun u8Build(p: &mut Bytes, a: U64, n: U64): U64 {
+  u8Reset(p)
+  var i = 0u64
+  while (i < n && i < UCLS_CAP) decreases (UCLS_CAP - i) {
+    if (!u8AddRange(p, scalarFrom(ucLo(p, a +% i)), scalarUpTo(ucHi(p, a +% i)))) { return NONE32 }
+    i = i + 1u64
+  }
+  u8Finish(p)
+}
+
+// ---------------------------------------------------------------- into the NFA
+
+// Emits the DAG (root `root`, nodes 0..nnodes) into the NFA being built: the piece
+// (start, end). Forward: node d is NFA state base + d. Reverse: the edges turned around.
+fun u8Emit(p: &mut Bytes, root: U64, reverse: Bool): (U64, U64) {
+  val nn = u8m(p, 1u64)
+  val base = slot(p, SL_NSTATES)
+  if (nn == 0u64 || root >= nn || nn > U8_MAXN) {
+    failCompile(p, E_TOO_BIG)
+    return (0u64, 0u64)
+  }
+  if (!reverse) {
+    var d = 0u64
+    while (d < nn) decreases (nn - d) {
+      val c = rd32(p, dnAt(d) +% 4u64)
+      val first = rd32(p, dnAt(d))
+      if (d == 0u64) { emitEmpty(p) }
+      else if (c == 1u64) {
+        val t = dtAt(first)
+        emit(p, K_RANGE, rd8(p, t), rd8(p, t +% 1u64), base +% rd32(p, t +% 4u64), 0u64)
+      } else {
+        val s = emitSparse(p, c)
+        var i = 0u64
+        while (i < c && i < 256u64) decreases (256u64 - i) {
+          val t = dtAt(first +% i)
+          poolSet(p, s, i, rd8(p, t), rd8(p, t +% 1u64), base +% rd32(p, t +% 4u64))
+          i = i + 1u64
+        }
+      }
+      d = d + 1u64
+    }
+    return (base +% root, base)
+  }
+  // in-degrees
+  var v = 0u64
+  while (v < nn) decreases (nn - v) {
+    wr32(p, U8_INDEG +% v *% 4u64, 0u64)
+    v = v + 1u64
+  }
+  var d = 0u64
+  while (d < nn) decreases (nn - d) {
+    val c = rd32(p, dnAt(d) +% 4u64)
+    val first = rd32(p, dnAt(d))
+    var i = 0u64
+    while (i < c && i < 256u64) decreases (256u64 - i) {
+      val to = rd32(p, dtAt(first +% i) +% 4u64)
+      if (to < nn) { wr32(p, U8_INDEG +% to *% 4u64, rd32(p, U8_INDEG +% to *% 4u64) +% 1u64) }
+      i = i + 1u64
+    }
+    d = d + 1u64
+  }
+  // the root is the exit: nothing leads into it (its first bytes are leading bytes, which no
+  // inner node reads)
+  if (rd32(p, U8_INDEG +% root *% 4u64) != 0u64) {
+    failCompile(p, E_TOO_BIG)
+    return (0u64, 0u64)
+  }
+  // the states: node v gets the edges into it (filled below; the in-degree counts down)
+  v = 0u64
+  while (v < nn) decreases (nn - v) {
+    val c = rd32(p, U8_INDEG +% v *% 4u64)
+    if (c == 0u64) { emitEmpty(p) } else { emitSparse(p, c) }
+    v = v + 1u64
+  }
+  d = 0u64
+  while (d < nn) decreases (nn - d) {
+    val c = rd32(p, dnAt(d) +% 4u64)
+    val first = rd32(p, dnAt(d))
+    var i = 0u64
+    while (i < c && i < 256u64) decreases (256u64 - i) {
+      val t = dtAt(first +% i)
+      val to = rd32(p, t +% 4u64)
+      if (to < nn) {
+        val left = rd32(p, U8_INDEG +% to *% 4u64)
+        if (left > 0u64) {
+          wr32(p, U8_INDEG +% to *% 4u64, left - 1u64)
+          // back over the edge's byte range to its source
+          poolSet(p, base +% to, left - 1u64, rd8(p, t), rd8(p, t +% 1u64), base +% d)
+        }
+      }
+      i = i + 1u64
+    }
+    d = d + 1u64
+  }
+  (base, base +% root)
+}
+
+// Compiles the stored class at node n (index hA, count hB) into the NFA: (start, end).
+fun compileUClass(p: &mut Bytes, a: U64, n: U64, reverse: Bool): (U64, U64) {
+  val root = u8Build(p, a, n)
+  if (root == NONE32) {
+    failCompile(p, E_TOO_BIG)
+    return (0u64, 0u64)
+  }
+  u8Emit(p, root, reverse)
+}
+
+// ---------------------------------------------------------------- laws
+
+// Utf8Sequences' final sequences are exact: when [s, e] has one encoding length n and, at
+// every continuation position, either the higher bits agree or the low bits run over their
+// whole range, a scalar value of that length is in [s, e] exactly when each of its bytes
+// lies between the bytes of s and e there (the three-byte case; surrogates are split off
+// before).
+law utf8_seq3_exact(s: U64, e: U64, c: U64):
+  !(s >= 0x800u64 && e <= 0xFFFFu64 && s <= e && c >= 0x800u64 && c <= 0xFFFFu64 &&
+    ((s & ~0x3Fu64) == (e & ~0x3Fu64) || ((s & 0x3Fu64) == 0u64 && (e & 0x3Fu64) == 0x3Fu64)) &&
+    ((s & ~0xFFFu64) == (e & ~0xFFFu64) || ((s & 0xFFFu64) == 0u64 && (e & 0xFFFu64) == 0xFFFu64))) ||
+  ((s <= c && c <= e) ==
+   (utf8Byte(s, 3u64, 0u64) <= utf8Byte(c, 3u64, 0u64) && utf8Byte(c, 3u64, 0u64) <= utf8Byte(e, 3u64, 0u64) &&
+    utf8Byte(s, 3u64, 1u64) <= utf8Byte(c, 3u64, 1u64) && utf8Byte(c, 3u64, 1u64) <= utf8Byte(e, 3u64, 1u64) &&
+    utf8Byte(s, 3u64, 2u64) <= utf8Byte(c, 3u64, 2u64) && utf8Byte(c, 3u64, 2u64) <= utf8Byte(e, 3u64, 2u64)))
+  proof by bv
+
+// The two-byte case.
+law utf8_seq2_exact(s: U64, e: U64, c: U64):
+  !(s >= 0x80u64 && e <= 0x7FFu64 && s <= e && c >= 0x80u64 && c <= 0x7FFu64 &&
+    ((s & ~0x3Fu64) == (e & ~0x3Fu64) || ((s & 0x3Fu64) == 0u64 && (e & 0x3Fu64) == 0x3Fu64))) ||
+  ((s <= c && c <= e) ==
+   (utf8Byte(s, 2u64, 0u64) <= utf8Byte(c, 2u64, 0u64) && utf8Byte(c, 2u64, 0u64) <= utf8Byte(e, 2u64, 0u64) &&
+    utf8Byte(s, 2u64, 1u64) <= utf8Byte(c, 2u64, 1u64) && utf8Byte(c, 2u64, 1u64) <= utf8Byte(e, 2u64, 1u64)))
+  proof by bv
+
+// The four-byte case.
+law utf8_seq4_exact(s: U64, e: U64, c: U64):
+  !(s >= 0x10000u64 && e <= 0x10FFFFu64 && s <= e && c >= 0x10000u64 && c <= 0x10FFFFu64 &&
+    ((s & ~0x3Fu64) == (e & ~0x3Fu64) || ((s & 0x3Fu64) == 0u64 && (e & 0x3Fu64) == 0x3Fu64)) &&
+    ((s & ~0xFFFu64) == (e & ~0xFFFu64) || ((s & 0xFFFu64) == 0u64 && (e & 0xFFFu64) == 0xFFFu64)) &&
+    ((s & ~0x3FFFFu64) == (e & ~0x3FFFFu64) || ((s & 0x3FFFFu64) == 0u64 && (e & 0x3FFFFu64) == 0x3FFFFu64))) ||
+  ((s <= c && c <= e) ==
+   (utf8Byte(s, 4u64, 0u64) <= utf8Byte(c, 4u64, 0u64) && utf8Byte(c, 4u64, 0u64) <= utf8Byte(e, 4u64, 0u64) &&
+    utf8Byte(s, 4u64, 1u64) <= utf8Byte(c, 4u64, 1u64) && utf8Byte(c, 4u64, 1u64) <= utf8Byte(e, 4u64, 1u64) &&
+    utf8Byte(s, 4u64, 2u64) <= utf8Byte(c, 4u64, 2u64) && utf8Byte(c, 4u64, 2u64) <= utf8Byte(e, 4u64, 2u64) &&
+    utf8Byte(s, 4u64, 3u64) <= utf8Byte(c, 4u64, 3u64) && utf8Byte(c, 4u64, 3u64) <= utf8Byte(e, 4u64, 3u64)))
+  proof by bv

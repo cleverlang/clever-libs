@@ -48,6 +48,8 @@ const ST_TEXT: U64 = 0u64
 const ST_LINE: U64 = 1u64
 const ST_WORD: U64 = 2u64
 const ST_NONWORD: U64 = 3u64
+const ST_HIGH: U64 = 4u64       // a byte past ASCII before: non-word, or a quit (Unicode word looks)
+const ST_QUIT: U64 = 5u64       // UTF-8 word boundaries: the search cannot start here (invalid UTF-8)
 
 const C_STARTS: U64 = C_META + 32u64   // 8 cached start states (U32, 0: not built)
 const GIVE_UP: U64 = 0xFFFFFFFFFFFFFFFEu64
@@ -122,7 +124,7 @@ fun dClosure(ws: &mut Bytes, prog: &Bytes, noff: U64, nn: U64, ss: U64, len0: U6
       val sa = noff +% id *% NFA_STATE
       val k = rd8(prog, sa)
       if (k == K_LOOK) {
-        if ((have & (1u64 << (rd8(prog, sa +% 1u64) & 15u64))) == 0u64) { break }
+        if ((have & (1u64 << dfaLook(rd8(prog, sa +% 1u64)))) == 0u64) { break }
         id = rd32(prog, sa +% 4u64)
       } else if (k == K_UNION) {
         if (sp < MAX_NFA *% 4u64) {
@@ -155,7 +157,7 @@ fun dIntern(ws: &mut Bytes, prog: &Bytes, base: U64, noff: U64, s2: U64, flags0:
       wr32(ws, base +% C_SETS +% (nsets +% n) *% 4u64, id)
       n = n + 1u64
       h = (h ^ id) *% 0x100000001b3u64
-      if (k == K_LOOK) { need = need | (1u64 << (rd8(prog, noff +% id *% NFA_STATE +% 1u64) & 15u64)) }
+      if (k == K_LOOK) { need = need | (1u64 << dfaLook(rd8(prog, noff +% id *% NFA_STATE +% 1u64))) }
     }
   }
   // look_have is kept only when some look-around is needed
@@ -245,10 +247,26 @@ fun dNext(ws: &mut Bytes, prog: &Bytes, base: U64, idx: U64, cls: U64, delta: U6
   val rev = base != W_FWD
   val s2 = ph(prog, H_STRIDE2)
   val ncls = ph(prog, H_NCLS)
-  val (noff, nn, looks) = dirNfa(prog, base)
+  val (noff, nn, looks0) = dirNfa(prog, base)
+  val looks = dfaLooks(looks0)
+  val pool = noff +% nn *% NFA_STATE
   val boff = ph(prog, H_BOFF)
-  val eoi = cls >= ncls
-  val b = if (eoi) { 256u64 } else { rd8(prog, P_REP +% (cls & 255u64)) }
+  // UTF-8 word boundaries (PR_UWDFA, the forward and reverse DFAs): classes uwb and uwb + 1
+  // are markers, stepped before each multi-byte character (no byte read) with its wordness;
+  // the bytes of such a character are read as positions inside it, where no Unicode word
+  // boundary holds (util/look.rs: nothing decodes there). Every other position is a
+  // character's start, where the boundary facts come from the last character's wordness
+  // (SF_WORD) and the next one's.
+  val uwb = ph(prog, H_UWBASE)
+  val uw = uwb != 0u64 && base != W_RI && (looks0 & LOOK_UWORD_BITS) != 0u64
+  val marker = uw && (cls == uwb || cls == uwb +% 1u64)
+  val eoi = if (uw) { cls >= uwb +% 2u64 } else { cls >= ncls }
+  val b = if (eoi || marker) { 256u64 } else { rd8(prog, P_REP +% (cls & 255u64)) }
+  // otherwise Unicode word boundaries are decided as ASCII ones: the DFA quits at a byte past
+  // ASCII (regex-automata's unicode_word_boundary heuristic; the byte classes keep such
+  // bytes apart, and the transition is never cached)
+  if (!uw && !eoi && b >= 0x80u64 && (looks0 & LOOK_UWORD_BITS) != 0u64) { return GIVE_UP }
+  val inside = uw && !marker && !eoi && b >= 0x80u64
   val ia = infoAt(base, idx)
   val off = rd32(ws, ia)
   val n = rd32(ws, ia +% 4u64)
@@ -256,7 +274,7 @@ fun dNext(ws: &mut Bytes, prog: &Bytes, base: U64, idx: U64, cls: U64, delta: U6
   val fromWord = (flags & SF_WORD) != 0u64
   val have0 = (flags >> SF_HAVE_SHIFT) & 0x3FFu64
   val need = (flags >> SF_NEED_SHIFT) & 0x3FFu64
-  val isw = !eoi && isWordByte(b)
+  val isw = if (marker) { cls == uwb +% 1u64 } else { !eoi && isWordByte(b) }
   // SS1: the state's NFA states
   var len1 = 0u64
   for (i in 0u64 until n) {
@@ -271,10 +289,15 @@ fun dNext(ws: &mut Bytes, prog: &Bytes, base: U64, idx: U64, cls: U64, delta: U6
     var have = have0
     if (eoi) { have = have | (1u64 << LK_END) | (1u64 << LK_END_LF) }
     else if (b == CH_NL) { have = have | (1u64 << LK_END_LF) }
-    if (fromWord == isw) { have = have | (1u64 << LK_NWORD) } else { have = have | (1u64 << LK_WORD) }
-    if (!isw) { have = have | (1u64 << LK_WEND_HALF) }
-    if (fromWord && !isw) { have = have | (1u64 << LK_WEND) }
-    else if (!fromWord && isw) { have = have | (1u64 << LK_WSTART) }
+    if (!inside) {
+      if (fromWord == isw) { have = have | (1u64 << LK_NWORD) } else { have = have | (1u64 << LK_WORD) }
+      if (!isw) { have = have | (1u64 << LK_WEND_HALF) }
+      if (fromWord && !isw) { have = have | (1u64 << LK_WEND) }
+      else if (!fromWord && isw) { have = have | (1u64 << LK_WSTART) }
+      // (UTF-8 mode: the start-half boundary is a fact of a character's start, from the last
+      // character, not of the byte before)
+      if (uw && !fromWord) { have = have | (1u64 << LK_WSTART_HALF) }
+    }
     if ((have & ~have0 & need) != 0u64) {
       var len2 = 0u64
       for (i in 0u64 until len1) {
@@ -291,10 +314,27 @@ fun dNext(ws: &mut Bytes, prog: &Bytes, base: U64, idx: U64, cls: U64, delta: U6
   // look-behind facts of the new position
   var newHave = 0u64
   if ((looks & LOOK_LINE_BITS) != 0u64 && b == CH_NL) { newHave = newHave | (1u64 << LK_START_LF) }
-  if ((looks & LOOK_WORD_BITS) != 0u64 && !isw) { newHave = newHave | (1u64 << LK_WSTART_HALF) }
+  if ((looks & LOOK_WORD_BITS) != 0u64 && !isw && !uw) { newHave = newHave | (1u64 << LK_WSTART_HALF) }
+  if (marker) { newHave = have0 }
   var isMatch = false
   var len2 = 0u64
   var i = 0u64
+  if (marker) {
+    // no byte read: the threads stay (after the boundary facts' closure), up to the match
+    var j = 0u64
+    while (j < len1) decreases (len1 - j) {
+      val id = rd32(ws, W_SS1 +% j *% 4u64)
+      j = j + 1u64
+      if (rd8(prog, noff +% id *% NFA_STATE) == K_MATCH) {
+        isMatch = true
+        if (!rev) { break }
+      } else if (!ssHasD(ws, W_SS2, len2, id)) {
+        ssAdd(ws, W_SS2, len2, id)
+        len2 = len2 +% 1u64
+      }
+    }
+    i = len1
+  }
   while (i < len1) decreases (len1 - i) {
     val id = rd32(ws, W_SS1 +% i *% 4u64)
     i = i + 1u64
@@ -305,11 +345,25 @@ fun dNext(ws: &mut Bytes, prog: &Bytes, base: U64, idx: U64, cls: U64, delta: U6
       if (!rev) { break }
     } else if ((k == K_RANGE || k == K_CLASS) && !eoi && nfaAccepts(prog, sa, boff, b)) {
       len2 = dClosure(ws, prog, noff, nn, W_SS2, len2, rd32(prog, sa +% 4u64), newHave)
+    } else if (k == K_SPARSE && !eoi) {
+      // every transition on b (a reverse NFA's may overlap)
+      val c = rd32(prog, sa +% 4u64)
+      val first = pool +% rd32(prog, sa +% 8u64) *% POOL_ENTRY
+      var t = 0u64
+      while (t < c && t < UPOOL_CAP) decreases (UPOOL_CAP - t) {
+        val e = first +% t *% POOL_ENTRY
+        if (b >= rd8(prog, e) && b <= rd8(prog, e +% 1u64)) {
+          len2 = dClosure(ws, prog, noff, nn, W_SS2, len2, rd32(prog, e +% 4u64), newHave)
+        }
+        t = t + 1u64
+      }
     }
   }
   var nf = (newHave & 0x3FFu64) << SF_HAVE_SHIFT
   if (isMatch) { nf = nf | SF_MATCH }
-  if (len2 > 0u64 && (looks & LOOK_WORD_BITS) != 0u64 && isw) { nf = nf | SF_WORD }
+  // the last character's wordness: a byte inside a character keeps its marker's
+  val nw = if (inside) { fromWord } else { isw }
+  if (len2 > 0u64 && (looks & LOOK_WORD_BITS) != 0u64 && nw) { nf = nf | SF_WORD }
   val clears = cm(ws, base, CM_CLEARS)
   val v = dAdd(ws, prog, base, nf, len2, delta)
   if (v == GIVE_UP) { return v }
@@ -322,11 +376,18 @@ fun dNext(ws: &mut Bytes, prog: &Bytes, base: U64, idx: U64, cls: U64, delta: U6
 
 // The start state (a value) for a search in direction rev, anchored or not, whose
 // look-behind is kind (ST_*). tagStart: tag it TAG_START (the prefilter's cue).
-fun dStart(ws: &mut Bytes, prog: &Bytes, base: U64, anchored: Bool, kind: U64, tagStart: Bool): U64 {
+fun dStart(ws: &mut Bytes, prog: &Bytes, base: U64, anchored: Bool, kind0: U64, tagStart: Bool): U64 {
+  var kind = kind0
+  if (kind == ST_HIGH) {
+    val (n0, nn0, lk) = dirNfa(prog, base)
+    if ((lk & LOOK_UWORD_BITS) != 0u64) { return GIVE_UP }
+    kind = ST_NONWORD
+  }
   val key = (if (anchored) { 4u64 } else { 0u64 }) + (kind & 3u64)
   val cached = rd32(ws, base +% C_STARTS +% key *% 4u64)
   if (cached != 0u64) { return cached }
-  val (noff, nn, looks) = dirNfa(prog, base)
+  val (noff, nn, looks0) = dirNfa(prog, base)
+  val looks = dfaLooks(looks0)
   var have = 0u64
   var fromWord = false
   val line = (looks & LOOK_LINE_BITS) != 0u64
@@ -363,13 +424,13 @@ fun dStart(ws: &mut Bytes, prog: &Bytes, base: U64, anchored: Bool, kind: U64, t
 fun startKindFwd(hay: &Bytes, at: U64): U64 {
   if (at == 0u64 || at > hay.len) { return ST_TEXT }
   val b = hay[at - 1u64].toU64()
-  if (b == CH_NL) { ST_LINE } else if (isWordByte(b)) { ST_WORD } else { ST_NONWORD }
+  if (b == CH_NL) { ST_LINE } else if (isWordByte(b)) { ST_WORD } else if (b >= 0x80u64) { ST_HIGH } else { ST_NONWORD }
 }
 
 fun startKindRev(hay: &Bytes, end: U64): U64 {
   if (end >= hay.len) { return ST_TEXT }
   val b = hay[end].toU64()
-  if (b == CH_NL) { ST_LINE } else if (isWordByte(b)) { ST_WORD } else { ST_NONWORD }
+  if (b == CH_NL) { ST_LINE } else if (isWordByte(b)) { ST_WORD } else if (b >= 0x80u64) { ST_HIGH } else { ST_NONWORD }
 }
 
 // ---------------------------------------------------------------- searches
@@ -381,7 +442,8 @@ const NO_MATCH: U64 = 0xFFFFFFFFFFFFFFFFu64
 // first match seen), NO_MATCH or GIVE_UP. The byte classes are the workspace's copy (W_CLS).
 fun dfaFwd(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: Bool, earliest: Bool): U64 {
   if (ws.len < WS_FIXED || start > hay.len) { return GIVE_UP }
-  val (r, last) = dfaFwdRun(ws, prog, hay, start, anchored, earliest)
+  val (r, last) = if ((ph(prog, H_PROPS) & PR_UWDFA) != 0u64) { dfaFwdUW(ws, prog, hay, start, anchored, earliest) }
+    else { dfaFwdRun(ws, prog, hay, start, anchored, earliest) }
   setCm(ws, W_FWD, CM_BYTES, cm(ws, W_FWD, CM_BYTES) +% (last -% start))
   r
 }
@@ -609,7 +671,8 @@ fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, 
 // position p >= start such that hay[p, end) matches, NO_MATCH or GIVE_UP.
 fun dfaRev(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): U64 {
   if (ws.len < WS_FIXED || end > hay.len || start > end) { return GIVE_UP }
-  val (r, last) = dfaRevRun(ws, prog, hay, start, end)
+  val (r, last) = if ((ph(prog, H_PROPS) & PR_UWDFA) != 0u64) { dfaRevUW(ws, prog, hay, start, end) }
+    else { dfaRevRun(ws, prog, hay, start, end) }
   setCm(ws, W_REV, CM_BYTES, cm(ws, W_REV, CM_BYTES) +% (end -% last))
   r
 }
@@ -668,6 +731,205 @@ fun dfaRevRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): 
     nx = dNext(ws, prog, W_REV, (sid & ID_MASK) >> (s2 & 15u64), c, end -% start)
     if (nx == GIVE_UP) { return (GIVE_UP, start) }
   }
+  if ((nx & TAG_MATCH) != 0u64) { mat = start }
+  (mat, start)
+}
+
+// ---------------------------------------------------------------- UTF-8 word boundaries
+
+// The start kind of a search at `at` with UTF-8 word boundaries: from the scalar value
+// ending there, ST_QUIT when `at` is inside one or invalid UTF-8 precedes it.
+fun startKindUW(hay: &Bytes, at: U64): U64 {
+  if (at == 0u64) { return ST_TEXT }
+  if (at > hay.len || (at < hay.len && (rd8(hay, at) & 0xC0u64) == 0x80u64)) { return ST_QUIT }
+  val b = rd8(hay, at -% 1u64)
+  if (b < 0x80u64) { return if (b == CH_NL) { ST_LINE } else if (isWordByte(b)) { ST_WORD } else { ST_NONWORD } }
+  val (cp, s) = lastChar(hay, at, 0u64)
+  if (cp == CP_NONE) { ST_QUIT } else if (isWordCp(cp)) { ST_WORD } else { ST_NONWORD }
+}
+
+// ... of a reverse search ending at `end`: from the scalar value starting there.
+fun startKindRevUW(hay: &Bytes, end: U64): U64 {
+  if (end >= hay.len) { return if (end == hay.len) { ST_TEXT } else { ST_QUIT } }
+  val b = rd8(hay, end)
+  if (b < 0x80u64) { return if (b == CH_NL) { ST_LINE } else if (isWordByte(b)) { ST_WORD } else { ST_NONWORD } }
+  val (cp, n) = decodeAt(hay, end, hay.len)
+  if (cp == CP_NONE) { ST_QUIT } else if (isWordCp(cp)) { ST_WORD } else { ST_NONWORD }
+}
+
+// One transition of a lazy DFA: cached, or computed now (GIVE_UP possible).
+inline fun dStep(ws: &mut Bytes, prog: &Bytes, base: U64, sid: U64, cls: U64, s2: U64, delta: U64): U64 {
+  val nx = rd32(ws, transAt(base, (sid & ID_MASK) +% cls))
+  if (nx != TAG_UNKNOWN) { nx } else { dNext(ws, prog, base, (sid & ID_MASK) >> (s2 & 15u64), cls, delta) }
+}
+
+// dfaFwdRun with UTF-8 word boundaries (PR_UWDFA): ASCII bytes one table load each, a
+// multi-byte character decoded first, its marker stepped, then its bytes. Invalid UTF-8
+// gives up (the PikeVM then answers with util/look.rs's rules).
+fun dfaFwdUW(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: Bool, earliest: Bool): (U64, U64) {
+  if (ws.len < WS_FIXED || prog.len < P_DYN || start > hay.len) { return (GIVE_UP, start) }
+  val s2 = ph(prog, H_STRIDE2)
+  val uwb = ph(prog, H_UWBASE)
+  val eoiCls = uwb +% 2u64
+  val kind = pfKind(prog)
+  if (kind == PF_NEVER) { return (NO_MATCH, start) }
+  var usePf = !anchored && kind != PF_NONE
+  var at = start
+  if (usePf) {
+    val p = pfFind(prog, hay, at)
+    if (p == NO_MATCH) { return (NO_MATCH, hay.len) }
+    at = p
+  }
+  val k0 = startKindUW(hay, at)
+  if (k0 == ST_QUIT) { return (GIVE_UP, at) }
+  var sid = dStart(ws, prog, W_FWD, anchored, k0, usePf)
+  if (sid == GIVE_UP) { return (GIVE_UP, start) }
+  var mat = NO_MATCH
+  val end = hay.len
+  var pfCalls = 0u64
+  var pfSkipped = 0u64
+  var fuel = (end -% at) +% 1u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (at >= end) { break }
+    // ASCII bytes while no state is tagged: one load per byte
+    while (sid < SID_LIMIT && at < end) decreases (end - at) {
+      val bb = hay[at].toU64()
+      if (bb >= 0x80u64) { break }
+      val nx = ws.loadLe32(W_FWD + (sid + ws[W_CLS + bb].toU64()) * 4u64).toU64()
+      if (nx >= SID_LIMIT) { break }
+      sid = nx
+      at = at + 1u64
+    }
+    if (at >= end) { break }
+    val b = rd8(hay, at)
+    var n = 1u64
+    var nx = 0u64
+    if (b < 0x80u64) {
+      nx = dStep(ws, prog, W_FWD, sid, rd8(ws, W_CLS +% b), s2, at -% start)
+      if (nx == GIVE_UP) { return (GIVE_UP, at) }
+      if ((nx & TAG_MATCH) != 0u64) {
+        mat = at
+        if (earliest) { return (mat, at) }
+      }
+      if (nx == TAG_DEAD) { return (mat, at) }
+    } else {
+      // a multi-byte character: its marker (the boundary facts at its start), its bytes
+      val (cp, len) = decodeAt(hay, at, end)
+      if (cp == CP_NONE) { return (GIVE_UP, at) }
+      n = len
+      nx = dStep(ws, prog, W_FWD, sid, uwb +% (if (isWordCp(cp)) { 1u64 } else { 0u64 }), s2, at -% start)
+      if (nx == GIVE_UP) { return (GIVE_UP, at) }
+      if ((nx & TAG_MATCH) != 0u64) {
+        mat = at
+        if (earliest) { return (mat, at) }
+      }
+      if (nx == TAG_DEAD) { return (mat, at) }
+      for (k in 0u64 until 4u64) {
+        if (k < n) {
+          if (nx == TAG_DEAD) { return (mat, at +% k) }
+          sid = nx
+          nx = dStep(ws, prog, W_FWD, sid, rd8(ws, W_CLS +% rd8(hay, at +% k)), s2, at -% start)
+          if (nx == GIVE_UP) { return (GIVE_UP, at +% k) }
+          if ((nx & TAG_MATCH) != 0u64) {
+            mat = at +% k
+            if (earliest) { return (mat, at +% k) }
+          }
+        }
+      }
+      if (nx == TAG_DEAD) { return (mat, at +% n) }
+    }
+    sid = nx
+    at = at +% n
+    if ((nx & TAG_START) != 0u64 && usePf && mat == NO_MATCH && at < end) {
+      // back in a start state with no match pending: skip to the next candidate
+      val p = pfFind(prog, hay, at)
+      if (p == NO_MATCH) { return (NO_MATCH, end) }
+      pfCalls = pfCalls +% 1u64
+      if (p > at) {
+        pfSkipped = pfSkipped +% (p - at)
+        at = p
+        val k1 = startKindUW(hay, at)
+        if (k1 == ST_QUIT) { return (GIVE_UP, at) }
+        sid = dStart(ws, prog, W_FWD, false, k1, true)
+        if (sid == GIVE_UP) { return (GIVE_UP, at) }
+      }
+      if (pfCalls >= 32u64 && pfSkipped < pfCalls *% 8u64) { usePf = false }
+    }
+  }
+  val nx = dStep(ws, prog, W_FWD, sid, eoiCls, s2, end -% start)
+  if (nx == GIVE_UP) { return (GIVE_UP, end) }
+  if ((nx & TAG_MATCH) != 0u64) { mat = end }
+  (mat, end)
+}
+
+// dfaRevRun with UTF-8 word boundaries: back over ASCII bytes, and over a multi-byte
+// character (decoded from its end first) its marker then its bytes, last to first.
+fun dfaRevUW(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64): (U64, U64) {
+  if (ws.len < WS_FIXED || prog.len < P_DYN || end > hay.len || start > end) { return (GIVE_UP, end) }
+  val s2 = ph(prog, H_STRIDE2)
+  val uwb = ph(prog, H_UWBASE)
+  val eoiCls = uwb +% 2u64
+  val k0 = startKindRevUW(hay, end)
+  if (k0 == ST_QUIT) { return (GIVE_UP, end) }
+  var sid = dStart(ws, prog, W_REV, true, k0, false)
+  if (sid == GIVE_UP) { return (GIVE_UP, end) }
+  var mat = NO_MATCH
+  var at = end
+  var fuel = (end - start) +% 1u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (at <= start) { break }
+    while (sid < SID_LIMIT && at > start && at <= hay.len) decreases (at) {
+      val bb = hay[at - 1u64].toU64()
+      if (bb >= 0x80u64) { break }
+      val nx = ws.loadLe32(W_REV + (sid + ws[W_CLS + bb].toU64()) * 4u64).toU64()
+      if (nx >= SID_LIMIT) { break }
+      sid = nx
+      at = at - 1u64
+    }
+    if (at <= start) { break }
+    val b = rd8(hay, at -% 1u64)
+    if (b < 0x80u64) {
+      val nx = dStep(ws, prog, W_REV, sid, rd8(ws, W_CLS +% b), s2, end -% at)
+      if (nx == GIVE_UP) { return (GIVE_UP, at) }
+      if ((nx & TAG_MATCH) != 0u64) { mat = at }
+      if (nx == TAG_DEAD) { return (mat, at) }
+      sid = nx
+      at = at -% 1u64
+    } else {
+      val (cp, s0) = lastChar(hay, at, start)
+      if (cp == CP_NONE) { return (GIVE_UP, at) }
+      var nx = dStep(ws, prog, W_REV, sid, uwb +% (if (isWordCp(cp)) { 1u64 } else { 0u64 }), s2, end -% at)
+      if (nx == GIVE_UP) { return (GIVE_UP, at) }
+      if ((nx & TAG_MATCH) != 0u64) { mat = at }
+      for (k in 0u64 until 4u64) {
+        if (at -% k > s0 && at -% k <= at) {
+          if (nx == TAG_DEAD) { return (mat, at -% k) }
+          sid = nx
+          nx = dStep(ws, prog, W_REV, sid, rd8(ws, W_CLS +% rd8(hay, at -% k -% 1u64)), s2, end -% at)
+          if (nx == GIVE_UP) { return (GIVE_UP, at -% k) }
+          if ((nx & TAG_MATCH) != 0u64) { mat = at -% k }
+        }
+      }
+      if (nx == TAG_DEAD) { return (mat, s0) }
+      sid = nx
+      at = s0
+    }
+  }
+  // what precedes `start` (or the end of input) decides a match at `start`
+  var nx = 0u64
+  if (start == 0u64) { nx = dStep(ws, prog, W_REV, sid, eoiCls, s2, end -% start) }
+  else {
+    val b = rd8(hay, start -% 1u64)
+    if (b < 0x80u64) { nx = dStep(ws, prog, W_REV, sid, rd8(ws, W_CLS +% b), s2, end -% start) }
+    else {
+      val (cp, s0) = lastChar(hay, start, 0u64)
+      if (cp == CP_NONE) { return (GIVE_UP, start) }
+      nx = dStep(ws, prog, W_REV, sid, uwb +% (if (isWordCp(cp)) { 1u64 } else { 0u64 }), s2, end -% start)
+    }
+  }
+  if (nx == GIVE_UP) { return (GIVE_UP, start) }
   if ((nx & TAG_MATCH) != 0u64) { mat = start }
   (mat, start)
 }

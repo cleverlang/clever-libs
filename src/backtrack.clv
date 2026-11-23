@@ -31,6 +31,7 @@ fun backtrack(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64, n
   val nf = ph(prog, H_NF)
   val foff = ph(prog, H_FOFF)
   val boff = ph(prog, H_BOFF)
+  val pool = foff +% nf *% NFA_STATE
   if (end > hay.len || start > end || !btFits(nf, end - start) || ns > 2u64 * MAX_GROUPS) { return 2u64 }
   if (ws.len < W_PIKE || ws.len - W_PIKE < pikeSize(nf, ns)) { return 2u64 }
   val width = (end - start) +% 1u64
@@ -65,9 +66,11 @@ fun backtrack(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64, n
         val sa = foff +% sid *% NFA_STATE
         val k = rd8(prog, sa)
         val next = rd32(prog, sa +% 4u64)
-        if (k == K_RANGE || k == K_CLASS) {
-          if (at >= end || !nfaAccepts(prog, sa, boff, hay[at].toU64())) { break }
-          sid = next
+        if (isByteState(k)) {
+          if (at >= end) { break }
+          val nx = nfaNext(prog, sa, boff, pool, hay[at].toU64())
+          if (nx == NONE32) { break }
+          sid = nx
           at = at + 1u64
         } else if (k == K_LOOK) {
           if (!lookHolds(hay, at, rd8(prog, sa +% 1u64))) { break }

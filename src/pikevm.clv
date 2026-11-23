@@ -39,12 +39,13 @@ fun ssHas(ws: &Bytes, d: U64, nf: U64, len: U64, id: U64): Bool {
 
 // Does look-around `k` hold at `at` in hay (regex-automata's LookMatcher::matches)?
 fun lookHolds(hay: &Bytes, at: U64, k: U64): Bool {
-  val before = at > 0u64 && at <= hay.len && isWordByte(hay[at - 1u64].toU64())
-  val after = at < hay.len && isWordByte(hay[at].toU64())
+  if (k >= LK_UWORD) { return uLookHolds(hay, at, k) }
+  val before = at > 0u64 && at <= hay.len && isWordByte(rd8(hay, at -% 1u64))
+  val after = at < hay.len && isWordByte(rd8(hay, at))
   if (k == LK_START) { at == 0u64 }
   else if (k == LK_END) { at == hay.len }
-  else if (k == LK_START_LF) { at == 0u64 || (at <= hay.len && hay[at - 1u64].toU64() == CH_NL) }
-  else if (k == LK_END_LF) { at == hay.len || (at < hay.len && hay[at].toU64() == CH_NL) }
+  else if (k == LK_START_LF) { at == 0u64 || (at <= hay.len && rd8(hay, at -% 1u64) == CH_NL) }
+  else if (k == LK_END_LF) { at == hay.len || (at < hay.len && rd8(hay, at) == CH_NL) }
   else if (k == LK_WORD) { before != after }
   else if (k == LK_NWORD) { before == after }
   else if (k == LK_WSTART) { !before && after }
@@ -52,6 +53,26 @@ fun lookHolds(hay: &Bytes, at: U64, k: U64): Bool {
   else if (k == LK_WSTART_HALF) { !before }
   else if (k == LK_WEND_HALF) { !after }
   else { false }
+}
+
+// The Unicode word boundaries (util/look.rs: is_word_unicode and friends, on decoded
+// UTF-8; where decoding fails, \B and the half boundaries do not hold).
+fun uLookHolds(hay: &Bytes, at: U64, k: U64): Bool {
+  if (at > hay.len) { return false }
+  if (k == LK_UWORD) { return wordBeforeU(hay, at) != wordAfter(hay, at) }
+  if (k == LK_UWSTART) { return !wordBeforeU(hay, at) && wordAfter(hay, at) }
+  if (k == LK_UWEND) { return wordBeforeU(hay, at) && !wordAfter(hay, at) }
+  val cpb = if (at > 0u64) { decodeLast(hay, at) } else { 0u64 }
+  val (cpa, na) = if (at < hay.len) { decodeAt(hay, at, hay.len) } else { (0u64, 0u64) }
+  val before = at > 0u64 && cpb != CP_NONE && isWordCp(cpb)
+  val after = at < hay.len && cpa != CP_NONE && isWordCp(cpa)
+  if (k == LK_UNWORD) {
+    if ((at > 0u64 && cpb == CP_NONE) || (at < hay.len && cpa == CP_NONE)) { return false }
+    return before == after
+  }
+  if (k == LK_UWSTART_HALF) { return !(at > 0u64 && cpb == CP_NONE) && !before }
+  if (k == LK_UWEND_HALF) { return !(at < hay.len && cpa == CP_NONE) && !after }
+  false
 }
 
 // Does NFA state `at` (a K_RANGE or K_CLASS) accept byte b?
@@ -93,7 +114,7 @@ fun pikeClosure(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, at: U64, sid0: U64, d
         val sa = foff +% sid *% NFA_STATE
         val k = rd8(prog, sa)
         val next = rd32(prog, sa +% 4u64)
-        if (k == K_RANGE || k == K_CLASS || k == K_MATCH || k == K_FAIL) {
+        if (k == K_RANGE || k == K_CLASS || k == K_SPARSE || k == K_MATCH || k == K_FAIL) {
           val row = slots +% sid *% ns *% 8u64
           for (i in 0u64 until ns) { wr64(ws, row +% i *% 8u64, rd64(ws, cur +% i *% 8u64)) }
           break
@@ -136,6 +157,7 @@ fun pikeSearch(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64, 
   val nf = ph(prog, H_NF)
   val foff = ph(prog, H_FOFF)
   val boff = ph(prog, H_BOFF)
+  val pool = foff +% nf *% NFA_STATE
   if (end > hay.len || start > end || ns == 0u64 || ns > 2u64 * MAX_GROUPS || nf > MAX_NFA) { return false }
   if (ws.len < W_PIKE || ws.len - W_PIKE < pikeSize(nf, ns)) { return false }
   val anchored = anchored0 || (ph(prog, H_PROPS) & PR_ANCHOR_START) != 0u64
@@ -174,11 +196,14 @@ fun pikeSearch(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64, 
         for (j in 0u64 until ns) { wr64(ws, res +% j *% 8u64, rd64(ws, row +% j *% 8u64)) }
         found = true
         i = lenC
-      } else if ((k == K_RANGE || k == K_CLASS) && at < hay.len && nfaAccepts(prog, sa, boff, hay[at].toU64())) {
-        // the thread's own slots become the current slots of its successor's closure
-        val row = slC +% sid *% ns *% 8u64
-        for (j in 0u64 until ns) { wr64(ws, cur +% j *% 8u64, rd64(ws, row +% j *% 8u64)) }
-        lenN = pikeClosure(ws, prog, hay, at +% 1u64, rd32(prog, sa +% 4u64), setN, lenN, slN, cur, ns, stk, nf, foff)
+      } else if (isByteState(k) && at < hay.len) {
+        val nx = nfaNext(prog, sa, boff, pool, hay[at].toU64())
+        if (nx != NONE32) {
+          // the thread's own slots become the current slots of its successor's closure
+          val row = slC +% sid *% ns *% 8u64
+          for (j in 0u64 until ns) { wr64(ws, cur +% j *% 8u64, rd64(ws, row +% j *% 8u64)) }
+          lenN = pikeClosure(ws, prog, hay, at +% 1u64, nx, setN, lenN, slN, cur, ns, stk, nf, foff)
+        }
       }
     }
     if (earliest && found) { break }
