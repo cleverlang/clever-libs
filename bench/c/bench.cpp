@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <random>
 #include <string>
@@ -62,9 +63,9 @@ int main(int argc, char **argv) {
   double ms = atof(argv[2]);
   std::vector<Work> works;
   // buffers live as long as the closures
-  static std::vector<std::vector<uint8_t>> keep8;
-  static std::vector<std::vector<uint16_t>> keep16;
-  static std::vector<std::vector<uint32_t>> keep32;
+  static std::deque<std::vector<uint8_t>> keep8;
+  static std::deque<std::vector<uint16_t>> keep16;
+  static std::deque<std::vector<uint32_t>> keep32;
   for (int a = 3; a < argc; a++) {
     std::string path = argv[a];
     std::string file = path.substr(path.find_last_of('/') + 1);

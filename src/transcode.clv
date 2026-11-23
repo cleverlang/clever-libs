@@ -22,17 +22,43 @@ fun utf8To16(dst: &mut Slice<U16>, src: &Bytes): U64 {
   for (step in 0u64 until n) {
     if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 16u64) { break }
     val x = Vec<U8, 16>.loadLe(src, i)
-    val len = if (hi7(x)) { win3Len(x) } else { 17u64 }
+    val p3 = hi7(x) && pure3(x) && pure3Ok(pure3Units(x))
+    val has4 = anyNonZero(splat8(0xEFu8).lt(x))
+    val len = if (!hi7(x)) { 17u64 } else if (p3) { 15u64 } else if (has4) { win4Len(x) } else { win3Len(x) }
     if (len == 17u64) {
-      // ASCII
+      // ASCII, 64 bytes at a time when the next 48 are too
       widenLo(x).store(dst, o)
       widenHi(x).store(dst, o + 8u64)
-      i = i + 16u64
-      o = o + 16u64
+      if (n - i >= 64u64 && dst.len - o >= 64u64) {
+        val b = Vec<U8, 16>.loadLe(src, i + 16u64)
+        val c = Vec<U8, 16>.loadLe(src, i + 32u64)
+        val d = Vec<U8, 16>.loadLe(src, i + 48u64)
+        if (hi7(b | c | d)) {
+          i = i + 16u64
+          o = o + 16u64
+        } else {
+          widenLo(b).store(dst, o + 16u64)
+          widenHi(b).store(dst, o + 24u64)
+          widenLo(c).store(dst, o + 32u64)
+          widenHi(c).store(dst, o + 40u64)
+          widenLo(d).store(dst, o + 48u64)
+          widenHi(d).store(dst, o + 56u64)
+          i = i + 64u64
+          o = o + 64u64
+        }
+      } else {
+        i = i + 16u64
+        o = o + 16u64
+      }
+    } else if (p3) {
+      // five 3-byte characters
+      pure3Units(x).store(dst, o)
+      i = i + 15u64
+      o = o + 5u64
     } else if (len != 0u64) {
-      // characters of 1 to 3 bytes: their code points, compacted
-      val (vlo, vhi) = win3Values(x)
-      val keep = win3Keep(x, len)
+      // characters of 1 to 4 bytes: their units, compacted
+      val (vlo, vhi) = if (has4) { win4Values(x) } else { win3Values(x) }
+      val keep = if (has4) { win4Keep(x, len) } else { win3Keep(x, len) }
       val mlo = maskLo(keep)
       val mhi = maskHi(keep)
       compact16(vlo, mlo).store(dst, o)
@@ -70,8 +96,35 @@ fun utf8To32(dst: &mut Slice<U32>, src: &Bytes): U64 {
   for (step in 0u64 until n) {
     if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 16u64) { break }
     val x = Vec<U8, 16>.loadLe(src, i)
-    val len = if (hi7(x)) { win3Len(x) } else { 17u64 }
-    if (len != 17u64 && len != 0u64) {
+    val p3 = hi7(x) && pure3(x) && pure3Ok(pure3Units(x))
+    val has4 = anyNonZero(splat8(0xEFu8).lt(x))
+    val len = if (!hi7(x)) { 17u64 } else if (p3) { 15u64 } else if (has4) { 18u64 +% win4Len(x) } else { win3Len(x) }
+    if (p3) {
+      // five 3-byte characters
+      val u = pure3Units(x)
+      widen32Lo(u).store(dst, o)
+      widen32Hi(u).store(dst, o + 4u64)
+      i = i + 15u64
+      o = o + 5u64
+    } else if (len > 18u64) {
+      // characters of 1 to 4 bytes: their code points, 4 lanes at a time, compacted
+      val l4 = len - 18u64
+      val keep = win3Keep(x, l4)
+      val x1 = down1(x)
+      val x2 = down2(x)
+      val x3 = shuffle2(x, Vec<U8, 16>.splat(0), 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
+      val ml = maskLo(keep)
+      val mh = maskHi(keep)
+      compact32(win4Cps(x, x1, x2, x3, 0u64), ml).store(dst, o)
+      val o1 = o + min4(pop8(ml & 15u64))
+      compact32(win4Cps(x, x1, x2, x3, 1u64), ml >> 4).store(dst, o1)
+      val o2 = o1 + min4(pop8(ml >> 4))
+      compact32(win4Cps(x, x1, x2, x3, 2u64), mh).store(dst, o2)
+      val o3 = o2 + min4(pop8(mh & 15u64))
+      compact32(win4Cps(x, x1, x2, x3, 3u64), mh >> 4).store(dst, o3)
+      o = o3 + min4(pop8(mh >> 4))
+      i = i + (if (l4 > 16u64) { 16u64 } else { l4 })
+    } else if (len != 17u64 && len != 0u64 && len != 18u64) {
       // characters of 1 to 3 bytes: their code points, compacted, widened
       val (vlo, vhi) = win3Values(x)
       val keep = win3Keep(x, len)
@@ -86,7 +139,7 @@ fun utf8To32(dst: &mut Slice<U32>, src: &Bytes): U64 {
       widen32Hi(chi).store(dst, o1 + 4u64)
       o = o1 + min8(pop8(mhi))
       i = i + (if (len > 16u64) { 16u64 } else { len })
-    } else if (len == 0u64) {
+    } else if (len == 0u64 || len == 18u64) {
       val r = utf8Next(src, i)
       if (isError(r)) { return r }
       dst[o] = stepCp(r).truncU32()
@@ -138,8 +191,24 @@ fun utf8ToLatin1(dst: &mut Slice<U8>, src: &Bytes): U64 {
       i = i + l
     } else {
       x.storeLe(dst, o)
-      i = i + 16u64
-      o = o + 16u64
+      if (n - i >= 64u64 && dst.len - o >= 64u64) {
+        val b = Vec<U8, 16>.loadLe(src, i + 16u64)
+        val c = Vec<U8, 16>.loadLe(src, i + 32u64)
+        val d = Vec<U8, 16>.loadLe(src, i + 48u64)
+        if (hi7(b | c | d)) {
+          i = i + 16u64
+          o = o + 16u64
+        } else {
+          b.storeLe(dst, o + 16u64)
+          c.storeLe(dst, o + 32u64)
+          d.storeLe(dst, o + 48u64)
+          i = i + 64u64
+          o = o + 64u64
+        }
+      } else {
+        i = i + 16u64
+        o = o + 16u64
+      }
     }
   }
   utf8ToLatin1From(dst, src, i, o)
@@ -174,8 +243,22 @@ fun utf16To8(dst: &mut Slice<U8>, src: &Slice<U16>): U64 {
     } else {
       shuffle2(Vec<U8, 16>.from(a), Vec<U8, 16>.from(b),
         0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30).storeLe(dst, o)
-      i = i + 16u64
-      o = o + 16u64
+      if (n - i >= 32u64) {
+        val c = Vec<U16, 8>.load(src, i + 16u64)
+        val d = Vec<U16, 8>.load(src, i + 24u64)
+        if (anyNonZero((c | d) & Vec<U16, 8>.splat(0xFF80u16))) {
+          i = i + 16u64
+          o = o + 16u64
+        } else {
+          shuffle2(Vec<U8, 16>.from(c), Vec<U8, 16>.from(d),
+            0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30).storeLe(dst, o + 16u64)
+          i = i + 32u64
+          o = o + 32u64
+        }
+      } else {
+        i = i + 16u64
+        o = o + 16u64
+      }
     }
   }
   utf16To8From(dst, src, i, o)
@@ -235,11 +318,28 @@ fun latin1To8(dst: &mut Slice<U8>, src: &Bytes): U64 {
     val x = Vec<U8, 16>.loadLe(src, i)
     if (hi7(x)) {
       o = o + capK(latin1Block(dst, o, x) -% o, 32u64)
+      i = i + 16u64
     } else {
       x.storeLe(dst, o)
-      o = o + 16u64
+      if (n - i >= 64u64 && dst.len - o >= 64u64) {
+        val b = Vec<U8, 16>.loadLe(src, i + 16u64)
+        val c = Vec<U8, 16>.loadLe(src, i + 32u64)
+        val d = Vec<U8, 16>.loadLe(src, i + 48u64)
+        if (hi7(b | c | d)) {
+          i = i + 16u64
+          o = o + 16u64
+        } else {
+          b.storeLe(dst, o + 16u64)
+          c.storeLe(dst, o + 32u64)
+          d.storeLe(dst, o + 48u64)
+          i = i + 64u64
+          o = o + 64u64
+        }
+      } else {
+        i = i + 16u64
+        o = o + 16u64
+      }
     }
-    i = i + 16u64
   }
   latin1To8From(dst, src, i, o)
 }

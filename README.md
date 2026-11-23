@@ -1,0 +1,66 @@
+# clever-utf8
+
+SIMD Unicode and Base64 in [Clever](../cleverlang): UTF-8 validation, UTF-8 ↔ UTF-16LE,
+UTF-8 ↔ UTF-32, Latin-1 ↔ UTF-8, and RFC 4648 Base64 (standard and URL-safe, padded and
+unpadded, strict). It ships as one C file and one Wasm module.
+
+- **Every export is `@noabort(strict)`, proven.** The source has no `unsafe`, and the
+  optimized C and both Wasm builds keep **0 trap sites**. A too-small output buffer is an
+  error result, never a crash.
+- **Zero allocation.** Every output goes into a buffer the caller passes in.
+- **Results compare field by field with simdutf.** Errors use simdutf's `error_code`
+  numbering and its positions.
+- **25 laws proven by the Clever kernel** (`clever prove`, `proof by bv`, LRAT-checked, no
+  `sorry`):
+  - RFC 3629: byte ranges, overlongs, surrogates, the U+10FFFF limit, and the scalar
+    decoder's agreement with the grammar.
+  - The Keiser–Lemire lane function.
+  - UTF-16 surrogate split and join.
+  - RFC 4648 alphabet bijectivity and the vector lane tables.
+  - Base64 sizes.
+- **Tested, not proven:** the vector loops themselves, by:
+  - 11 laws run in the interpreter;
+  - 133.8 million exhaustive checks against simdutf and the `base64` crate;
+  - differential tests against simdutf 9.4.0, simdutf8, `base64` and `base64-simd` plus
+    an independent model, under ASan/UBSan and in both Wasm builds.
+
+See [docs/DESIGN.md](docs/DESIGN.md) for the interface, the policies and the proven/tested
+split, and [BENCHMARKS.md](BENCHMARKS.md) for every win, tie and loss.
+
+## Use
+
+```c
+#include "clever_utf8.h"   /* dist/: clever_utf8.c, clever_utf8.h, clever_utf8.wasm */
+
+uint64_t r = clever_utf8_validate(buf, len);
+if (clever_utf8_is_error(r))
+    printf("error %llu at byte %llu\n", clever_utf8_error_code(r), clever_utf8_error_pos(r));
+
+uint16_t out[1024];   /* UTF-8 -> UTF-16 never needs more units than input bytes */
+r = clever_utf8_to_utf16le(out, 1024, buf, len);   /* units written, or an error */
+
+uint8_t b64[clever_base64_encoded_len(n, 0)];
+clever_base64_encode(b64, sizeof b64, data, n, 0); /* 0 std, 1 url, 2 std no pad, 3 url pad */
+```
+
+Build with any C11 compiler: `cc -O3 -c dist/clever_utf8.c`. It uses NEON on AArch64,
+SSSE3 on x86-64, and portable code elsewhere. `dist/clever_utf8.wasm` comes from
+`clever wasm --direct` with SIMD128 kept.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/api.clv` | the exports |
+| `src/scalar.clv` | the scalar reference: decoders, encoders, error rules |
+| `src/validate.clv` | Keiser–Lemire UTF-8 validation |
+| `src/compact.clv`, `src/transcode.clv`, `src/tables.clv` | the vector transcoders and their compaction tables |
+| `src/base64.clv` | Base64 |
+| `src/laws.clv` | proven laws; `src/tested.clv`: tested laws |
+| `tests/run.sh` | the gate (`--full`: 210,000 differential cases plus the full exhaustive run) |
+| `bench/` | native (`bench/run.sh`) and Wasm (`bench/wasm/run.sh`) benchmarks |
+
+## Rebuild
+
+`tools/fetch_deps.sh` fetches simdutf 9.4.0 (tests only) and pins the compiler. Then
+`tests/run.sh` runs the gate and `tools/dist.sh` regenerates `dist/`.

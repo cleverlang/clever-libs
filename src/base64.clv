@@ -102,10 +102,21 @@ fun b64Encode(dst: &mut Slice<U8>, src: &Bytes, opt: U64): U64 {
   var i = 0u64
   var o = 0u64
   // 12 bytes (from a 16-byte load) to 16 characters
-  while (i <= n && n - i >= 16u64 && o <= dst.len && dst.len - o >= 16u64) decreases (n - i) {
-    b64Encode12(Vec<U8, 16>.loadLe(src, i), url).storeLe(dst, o)
-    i = i + 12u64
-    o = o + 16u64
+  for (step in 0u64 until n) {
+    if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 16u64) { break }
+    if (n - i >= 52u64 && dst.len - o >= 64u64) {
+      // 48 bytes to 64 characters
+      b64Encode12(Vec<U8, 16>.loadLe(src, i), url).storeLe(dst, o)
+      b64Encode12(Vec<U8, 16>.loadLe(src, i + 12u64), url).storeLe(dst, o + 16u64)
+      b64Encode12(Vec<U8, 16>.loadLe(src, i + 24u64), url).storeLe(dst, o + 32u64)
+      b64Encode12(Vec<U8, 16>.loadLe(src, i + 36u64), url).storeLe(dst, o + 48u64)
+      i = i + 48u64
+      o = o + 64u64
+    } else {
+      b64Encode12(Vec<U8, 16>.loadLe(src, i), url).storeLe(dst, o)
+      i = i + 12u64
+      o = o + 16u64
+    }
   }
   b64EncodeTail(dst, src, i, o, opt)
 }
@@ -163,12 +174,33 @@ fun b64Decode(dst: &mut Slice<U8>, src: &Bytes, opt: U64): U64 {
   var i = 0u64
   var o = 0u64
   // 16 characters to 12 bytes (a 16-byte store), while they are all in the alphabet
-  while (i <= n && n - i >= 16u64 && o <= dst.len && dst.len - o >= 16u64) decreases (n - i) {
-    val (v, bad) = b64DecodeLanes(Vec<U8, 16>.loadLe(src, i), url)
-    if (anyNonZero(bad)) { return b64DecodeTail(dst, src, i, o, opt) }
-    b64Pack16(v).storeLe(dst, o)
-    i = i + 16u64
-    o = o + 12u64
+  for (step in 0u64 until n) {
+    if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 16u64) { break }
+    var four = false
+    if (n - i >= 64u64 && dst.len - o >= 64u64) {
+      // 64 characters to 48 bytes, when all are in the alphabet
+      val (v0, b0) = b64DecodeLanes(Vec<U8, 16>.loadLe(src, i), url)
+      val (v1, b1) = b64DecodeLanes(Vec<U8, 16>.loadLe(src, i + 16u64), url)
+      val (v2, b2) = b64DecodeLanes(Vec<U8, 16>.loadLe(src, i + 32u64), url)
+      val (v3, b3) = b64DecodeLanes(Vec<U8, 16>.loadLe(src, i + 48u64), url)
+      if (!anyNonZero(b0 | b1 | b2 | b3)) {
+        b64Pack16(v0).storeLe(dst, o)
+        b64Pack16(v1).storeLe(dst, o + 12u64)
+        b64Pack16(v2).storeLe(dst, o + 24u64)
+        b64Pack16(v3).storeLe(dst, o + 36u64)
+        four = true
+      }
+    }
+    if (four) {
+      i = i + 64u64
+      o = o + 48u64
+    } else {
+      val (v, bad) = b64DecodeLanes(Vec<U8, 16>.loadLe(src, i), url)
+      if (anyNonZero(bad)) { return b64DecodeTail(dst, src, i, o, opt) }
+      b64Pack16(v).storeLe(dst, o)
+      i = i + 16u64
+      o = o + 12u64
+    }
   }
   b64DecodeTail(dst, src, i, o, opt)
 }

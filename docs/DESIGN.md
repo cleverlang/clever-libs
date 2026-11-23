@@ -87,24 +87,41 @@ lane weights and a multiply per 64-bit half (`mask16`).
   an error the scalar validator runs again from three bytes before the block that flagged
   it (a character starts at most three bytes before) to find the position: the vector
   code only says *whether*.
-- **UTF-8 → UTF-16 / UTF-32**: 16 bytes a step. All ASCII: zero-extend (shuffles with a
-  zero vector). Otherwise the block is decoded by the scalar decoder (validating as it
-  goes) up to the last character that starts in it. Then 1–2-byte and 3-byte fast paths
-  are attempted in vectors where a whole block has a single shape (Cyrillic, Greek,
-  Arabic: all 2-byte; CJK: all 3-byte), see §3.1.
-- **UTF-16 → UTF-8**: 8 units a step: all below 0x80 narrow; all below 0x800 expand to two
-  bytes each; all BMP non-surrogates to three bytes; otherwise scalar, which pairs
-  surrogates.
-- **UTF-32 → UTF-8**: as UTF-16, 4 code points a step, plus the range checks.
-- **Latin-1 → UTF-8**: 16 bytes a step; ASCII copied, else each byte expanded to 1 or 2
-  by a compaction of interleaved lead/continuation bytes.
-- **UTF-8 → Latin-1**: ASCII copied; C2/C3 pairs combined; anything else is
-  `TOO_LARGE` (or the UTF-8 error, by the scalar decoder).
-- **Base64 encode**: 12 input bytes → 16 characters a step: a shuffle spreads each 3-byte
+- **UTF-8 → UTF-16 / UTF-32 / Latin-1** (`src/compact.clv`): 16 bytes a step, starting
+  at a character boundary. All ASCII: zero-extend by shuffles with a zero vector, 64 bytes
+  a step while the next 48 are ASCII too. Five 3-byte characters at lanes 0, 3, 6, 9, 12
+  (CJK): three fixed shuffles gather their bytes and three shifts their code points;
+  overlong and surrogate values send the window to the general code. Otherwise a
+  *window*: every lane is classified (ASCII, continuation, 2-, 3-, 4-byte lead); the
+  window is taken in vectors when every continuation byte is exactly where a lead wants
+  one, no lead is C0, C1 or F5..FF, and E0, ED, F0, F4 are followed by their RFC 3629
+  second-byte ranges (Keiser–Lemire's rules written per lane). The characters that end in
+  the window (16, 15, 14 or 13 bytes of it) are decoded in 16-bit lanes from each byte and
+  the two or three after it; for UTF-16 a 4-byte character puts its high surrogate in its
+  lead's lane and its low surrogate in the next lane. The lanes that hold a unit are
+  packed to the front by `lookup16` with a row of a 256-entry table indexed by 8 bits of
+  the lane mask (`src/tables.clv`, made by `tools/gen_tables.py`), per half; each half is
+  a 16-byte store at the running offset. Lane masks are packed to bits by an and with the
+  lane weights and one multiply per 64-bit half. A window that fails goes through the
+  scalar decoder one character, which reports the error if there is one. UTF-32 takes
+  1–3-byte windows (a 4-byte character goes the scalar way); Latin-1 takes windows of ASCII
+  and C2/C3 pairs.
+- **UTF-16 → UTF-8** (and UTF-32 → UTF-8 after narrowing 16 code points below 0x10000 to
+  16-bit units): 16 units a step. ASCII: narrow by a shuffle (32 a step when the next 16
+  are ASCII). No surrogate: per 8 units, all 2-byte (one 16-byte store of lead /
+  continuation pairs), all 3-byte (two shuffles interleave the (lead, second) pairs and
+  the third bytes: 24 bytes), 1–2 bytes (2-byte slots compacted), else 4-byte slots
+  compacted. With a surrogate: one character the scalar way.
+- **Latin-1 → UTF-8**: 16 bytes a step; ASCII copied (64 a step), else 2-byte slots
+  compacted.
+- **UTF-8 → Latin-1**: see above (windows of ASCII and C2/C3 pairs).
+- **Base64 encode**: 48 input bytes → 64 characters a step (four 16-byte loads), then 12
+  → 16: a shuffle spreads each 3-byte
   group across a 32-bit lane, shifts and masks give the four 6-bit values, and Muła's
   `lookup16` of an offset (indexed by a saturating subtraction and a compare) adds the
   ASCII offset of the value's range. URL-safe differs only in two table entries.
-- **Base64 decode**: 16 characters → 12 bytes a step: Muła's nibble classification (two
+- **Base64 decode**: 64 characters → 48 bytes a step while all are in the alphabet, then
+  16 → 12: Muła's nibble classification (two
   `lookup16` of the high and low nibble, and-ed, zero iff the character is in the
   alphabet), a `lookup16` of the high nibble gives the offset to the 6-bit value, then
   shifts and a shuffle pack 4 × 6 bits into 3 bytes. The last group (with `=`) and short

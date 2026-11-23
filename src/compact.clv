@@ -127,18 +127,21 @@ inline fun bmpTo8(dst: &mut Slice<U8>, o: U64, u: Vec<U16, 8>): U64 {
   if (o > dst.len || dst.len - o < 48u64) { return o }  // never: the callers' loops have the room
   val ge2 = splat16(0x7Fu16).lt(u)
   val ge3 = splat16(0x7FFu16).lt(u)
-  if (allNonZero(ge2) && !anyNonZero(ge3)) {
-    // all 2 bytes (lead, continuation in each 16-bit lane)
-    val two = ((u >> 6) | splat16(0xC0u16)) | ((splat16(0x80u16) | (u & splat16(0x3Fu16))) << 8)
-    Vec<U8, 16>.from(two).storeLe(dst, o)
-    return o + 16u64
+  if (!anyNonZero(ge3)) {
+    if (allNonZero(ge2)) {
+      // all 2 bytes (lead, continuation in each 16-bit lane)
+      Vec<U8, 16>.from(twoBytes(u)).storeLe(dst, o)
+      return o + 16u64
+    }
+    // 1 or 2 bytes: the 2-byte slots, compacted
+    return o + capK(latin1Half(dst, o, u) -% o, 16u64)
   }
   if (allNonZero(ge3)) {
-    // all 3 bytes: the slots without their fourth byte
-    val (s0, k0) = bmpSlots(widen32Lo(u))
-    val (s1, k1) = bmpSlots(widen32Hi(u))
-    shuffle2(s0, s1, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20).storeLe(dst, o)
-    shuffle2(s1, s0, 5, 6, 8, 9, 10, 12, 13, 14, 0, 0, 0, 0, 0, 0, 0, 0).storeLe(dst, o + 16u64)
+    // all 3 bytes: (lead, second) pairs and the third bytes, interleaved by two shuffles
+    val p = Vec<U8, 16>.from((splat16(0xE0u16) | (u >> 12)) | ((splat16(0x80u16) | ((u >> 6) & splat16(0x3Fu16))) << 8))
+    val q = Vec<U8, 16>.from(splat16(0x80u16) | (u & splat16(0x3Fu16)))
+    shuffle2(p, q, 0, 1, 16, 2, 3, 18, 4, 5, 20, 6, 7, 22, 8, 9, 24, 10).storeLe(dst, o)
+    shuffle2(p, q, 11, 26, 12, 13, 28, 14, 15, 30, 0, 0, 0, 0, 0, 0, 0, 0).storeLe(dst, o + 16u64)
     return o + 24u64
   }
   val (s0, k0) = bmpSlots(widen32Lo(u))
@@ -146,6 +149,10 @@ inline fun bmpTo8(dst: &mut Slice<U8>, o: U64, u: Vec<U16, 8>): U64 {
   val (s1, k1) = bmpSlots(widen32Hi(u))
   o1 + capK(putKept(dst, o1, s1, k1) -% o1, 12u64)
 }
+
+// units below 0x800 as (lead, continuation) in each 16-bit lane
+inline fun twoBytes(w: Vec<U16, 8>): Vec<U16, 8> =
+  ((w >> 6) | splat16(0xC0u16)) | ((splat16(0x80u16) | (w & splat16(0x3Fu16))) << 8)
 
 // 16 Latin-1 bytes, some at or above 0x80, as UTF-8 at `o`. Needs 48 bytes of room.
 inline fun latin1Block(dst: &mut Slice<U8>, o: U64, x: Vec<U8, 16>): U64 {
@@ -155,12 +162,14 @@ inline fun latin1Block(dst: &mut Slice<U8>, o: U64, x: Vec<U8, 16>): U64 {
 }
 
 inline fun latin1Half(dst: &mut Slice<U8>, o: U64, w: Vec<U16, 8>): U64 {
-  if (o > dst.len || dst.len - o < 24u64) { return o }  // never: the callers' loops have the room
+  if (o > dst.len || dst.len - o < 16u64) { return o }  // never: the callers' loops have the room
+  // (also for any unit below 0x800: bmpTo8) 8 two-byte slots, byte 1 of each kept when the
+  // unit is 0x80 or more: one lookup of a COMPACT2 row and one 16-byte store
   val hi = splat16(0x7Fu16).lt(w)
-  val two = ((w >> 6) | splat16(0xC0u16)) | ((splat16(0x80u16) | (w & splat16(0x3Fu16))) << 8)
-  val slot = blend(hi, two, w)
-  val keep = splat16(0xFFu16) | (hi & splat16(0xFF00u16))
-  putKept(dst, o, Vec<U8, 16>.from(slot), Vec<U8, 16>.from(keep))
+  val slot = blend(hi, twoBytes(w), w)
+  val m = maskLo(shuffle2(Vec<U8, 16>.from(hi), Vec<U8, 16>.splat(0), 0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16, 16, 16, 16, 16, 16))
+  lookup16(Vec<U8, 16>.from(slot), Vec<U8, 16>.loadLe(COMPACT2, 16u64 * (m & 255u64))).storeLe(dst, o)
+  o + 8u64 + min8(pop8(m))
 }
 
 // The window of 16 bytes `x` at a character boundary, when it holds only ASCII and the
@@ -179,3 +188,117 @@ inline fun winLatin1Values(x: Vec<U8, 16>): Vec<U8, 16> {
   val l2 = (x & splat8(0xFEu8)).eq(splat8(0xC2u8))
   blend(l2, ((x & splat8(3u8)) << 6) | (down1(x) & splat8(0x3Fu8)), x)
 }
+
+// ---- windows with 4-byte characters, for UTF-16 output -----------------------------------------
+
+inline fun up3(v: Vec<U8, 16>): Vec<U8, 16> =
+  shuffle2(Vec<U8, 16>.splat(0), v, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28)
+
+// As win3Len, for characters of 1 to 4 bytes (F0 not before 80..8F, F4 not before 90..BF,
+// no F5..FF): the bytes of the characters that end in the window, else 0.
+inline fun win4Len(x: Vec<U8, 16>): U64 {
+  val cont = (x & splat8(0xC0u8)).eq(splat8(0x80u8))
+  val l2 = (x & splat8(0xE0u8)).eq(splat8(0xC0u8)) & splat8(0xC1u8).lt(x)
+  val l3 = (x & splat8(0xF0u8)).eq(splat8(0xE0u8))
+  val l4 = (x & splat8(0xF8u8)).eq(splat8(0xF0u8)) & x.lt(splat8(0xF5u8))
+  val known = x.lt(splat8(0x80u8)) | cont | l2 | l3 | l4
+  val x1 = down1(x)
+  val range = (x.eq(splat8(0xE0u8)) & x1.lt(splat8(0xA0u8))) | (x.eq(splat8(0xEDu8)) & splat8(0x9Fu8).lt(x1))
+    | (x.eq(splat8(0xF0u8)) & x1.lt(splat8(0x90u8))) | (x.eq(splat8(0xF4u8)) & splat8(0x8Fu8).lt(x1))
+  val inWin = Vec<U8, 16>(255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0)
+  val bad = ((up1(l2 | l3 | l4) | up2(l3 | l4) | up3(l4)) ^ cont) | (range & inWin) | ~known
+  if (anyNonZero(bad)) { return 0u64 }
+  val b13 = x.lane(13)
+  val b14 = x.lane(14)
+  val b15 = x.lane(15)
+  if (b13 >= 0xF0u8) { 13u64 } else if (b14 >= 0xE0u8) { 14u64 } else if (b15 >= 0xC0u8) { 15u64 } else { 16u64 }
+}
+
+// The UTF-16 units of a window win4Len accepted: a character's unit (or its high surrogate)
+// in its lead's lane, a 4-byte character's low surrogate in the lane after; and the lanes
+// that hold a unit of a character the window keeps.
+inline fun win4Values(x: Vec<U8, 16>): (Vec<U16, 8>, Vec<U16, 8>) {
+  val x1 = down1(x)
+  val x2 = down2(x)
+  val x3 = shuffle2(x, Vec<U8, 16>.splat(0), 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
+  val pre = up1(x)
+  (win4Half(widenLo(x), widenLo(x1), widenLo(x2), widenLo(pre)),
+   win4Half(widenHi(x), widenHi(x1), widenHi(x2), widenHi(pre)))
+}
+
+inline fun win4Half(w: Vec<U16, 8>, w1: Vec<U16, 8>, w2: Vec<U16, 8>, wp: Vec<U16, 8>): Vec<U16, 8> {
+  val base = win3Half(w, w1, w2)
+  val isL4 = (w & splat16(0xF8u16)).eq(splat16(0xF0u16))
+  // the high surrogate: 0xD800 + ((cp - 0x10000) >> 10), from the first three bytes
+  val hi = splat16(0xD7C0u16) +% ((w & splat16(7u16)) << 8) +% ((w1 & splat16(0x3Fu16)) << 2) +% ((w2 >> 4) & splat16(3u16))
+  // in the lane after a 4-byte lead (its second byte): the low surrogate from bytes 3 and 4
+  val afterL4 = (wp & splat16(0xF8u16)).eq(splat16(0xF0u16))
+  val lo = splat16(0xDC00u16) | ((w1 & splat16(0xFu16)) << 6) | (w2 & splat16(0x3Fu16))
+  blend(afterL4, lo, blend(isL4, hi, base))
+}
+
+inline fun win4Keep(x: Vec<U8, 16>, len: U64): Vec<U8, 16> {
+  val starts = ~((x & splat8(0xC0u8)).eq(splat8(0x80u8)))
+  val afterL4 = up1((x & splat8(0xF8u8)).eq(splat8(0xF0u8)))
+  val lanes = Vec<U8, 16>(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+  (starts | afterL4) & lanes.lt(splat8(len.truncU8()))
+}
+
+// ---- five 3-byte characters (CJK) -------------------------------------------------------------
+
+// Is the window five 3-byte characters at lanes 0, 3, 6, 9, 12 (lane 15 is not looked at)?
+inline fun pure3(x: Vec<U8, 16>): Bool {
+  val m15 = Vec<U8, 16>(255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0)
+  val leads = Vec<U8, 16>(255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0)
+  val l3 = (x & splat8(0xF0u8)).eq(splat8(0xE0u8)) & m15
+  val cont = (x & splat8(0xC0u8)).eq(splat8(0x80u8)) & m15
+  !anyNonZero((l3 ^ leads) | (cont ^ (leads ^ m15)))
+}
+
+// their code points in 16-bit lanes 0..4 (lanes 5..7: 0), and whether one is overlong or a
+// surrogate (then the general window code decides)
+inline fun pure3Units(x: Vec<U8, 16>): Vec<U16, 8> {
+  val z = Vec<U8, 16>.splat(0)
+  val w0 = Vec<U16, 8>.from(shuffle2(x, z, 0, 16, 3, 16, 6, 16, 9, 16, 12, 16, 16, 16, 16, 16, 16, 16))
+  val w1 = Vec<U16, 8>.from(shuffle2(x, z, 1, 16, 4, 16, 7, 16, 10, 16, 13, 16, 16, 16, 16, 16, 16, 16))
+  val w2 = Vec<U16, 8>.from(shuffle2(x, z, 2, 16, 5, 16, 8, 16, 11, 16, 14, 16, 16, 16, 16, 16, 16, 16))
+  ((w0 & splat16(0x0Fu16)) << 12) | ((w1 & splat16(0x3Fu16)) << 6) | (w2 & splat16(0x3Fu16))
+}
+
+inline fun pure3Ok(u: Vec<U16, 8>): Bool {
+  val five = Vec<U16, 8>(0xFFFFu16, 0xFFFFu16, 0xFFFFu16, 0xFFFFu16, 0xFFFFu16, 0u16, 0u16, 0u16)
+  !anyNonZero((u.lt(splat16(0x800u16)) | (u -% splat16(0xD800u16)).lt(splat16(0x800u16))) & five)
+}
+
+// ---- windows with 4-byte characters, for UTF-32 output -----------------------------------------
+
+// byte q*4 + k of `x` zero-extended to lane k of 32 bits
+inline fun quarter(x: Vec<U8, 16>, q: U64): Vec<U32, 4> {
+  val z = Vec<U8, 16>.splat(0)
+  if (q == 0u64) { return Vec<U32, 4>.from(shuffle2(x, z, 0, 16, 16, 16, 1, 16, 16, 16, 2, 16, 16, 16, 3, 16, 16, 16)) }
+  if (q == 1u64) { return Vec<U32, 4>.from(shuffle2(x, z, 4, 16, 16, 16, 5, 16, 16, 16, 6, 16, 16, 16, 7, 16, 16, 16)) }
+  if (q == 2u64) { return Vec<U32, 4>.from(shuffle2(x, z, 8, 16, 16, 16, 9, 16, 16, 16, 10, 16, 16, 16, 11, 16, 16, 16)) }
+  Vec<U32, 4>.from(shuffle2(x, z, 12, 16, 16, 16, 13, 16, 16, 16, 14, 16, 16, 16, 15, 16, 16, 16))
+}
+
+// the code points of the characters that start in lanes 4q .. 4q + 3 of a window win4Len
+// accepted (other lanes: anything)
+inline fun win4Cps(x: Vec<U8, 16>, x1: Vec<U8, 16>, x2: Vec<U8, 16>, x3: Vec<U8, 16>, q: U64): Vec<U32, 4> {
+  val w = quarter(x, q)
+  val c1 = quarter(x1, q) & splat32(0x3Fu32)
+  val c2 = quarter(x2, q) & splat32(0x3Fu32)
+  val c3 = quarter(x3, q) & splat32(0x3Fu32)
+  val v2 = ((w & splat32(0x1Fu32)) << 6) | c1
+  val v3 = ((w & splat32(0x0Fu32)) << 12) | (c1 << 6) | c2
+  val v4 = ((w & splat32(0x07u32)) << 18) | (c1 << 12) | (c2 << 6) | c3
+  val isL2 = (w & splat32(0xE0u32)).eq(splat32(0xC0u32))
+  val isL3 = (w & splat32(0xF0u32)).eq(splat32(0xE0u32))
+  val isL4 = (w & splat32(0xF8u32)).eq(splat32(0xF0u32))
+  blend(isL4, v4, blend(isL3, v3, blend(isL2, v2, w)))
+}
+
+// the 32-bit lanes of `v` that bit j of `m` (m < 16) keeps, first
+inline fun compact32(v: Vec<U32, 4>, m: U64): Vec<U32, 4> =
+  Vec<U32, 4>.from(lookup16(Vec<U8, 16>.from(v), Vec<U8, 16>.loadLe(COMPACT32, 16u64 * (m & 15u64))))
+
+inline fun min4(c: U64): U64 = if (c > 4u64) { 4u64 } else { c }

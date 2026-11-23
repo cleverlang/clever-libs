@@ -41,7 +41,9 @@ inline fun charStart(b: &Bytes, i: U64): U64 {
 }
 
 // UTF-8 validation: b.len, or the first error (that of the scalar code, which runs again
-// from the start of the character before the 64 bytes in which the vectors saw one).
+// from the start of the character before the block in which the vectors saw one). 64
+// bytes a step, then 16, then the last bytes zero-padded to 16 (a character cut short by
+// the end is then followed by a 0 byte, which the pair rules flag).
 fun utf8Validate(b: &Bytes): U64 {
   val n = b.len
   var previous = Vec<U8, 16>.splat(0)
@@ -63,5 +65,21 @@ fun utf8Validate(b: &Bytes): U64 {
       previous = d
     }
   }
-  utf8ValidateFrom(b, charStart(b, blocks * 64u64))
+  var o = blocks * 64u64
+  for (k in 0u64 until 4u64) {
+    if (o >= n) { break }
+    val r = n - o
+    val x = if (r >= 16u64) { Vec<U8, 16>.loadLe(b, o) } else { Vec<U8, 16>.loadPartial(b, o, r) }
+    if (hi7(x)) {
+      if (anyNonZero(klCheck16(x, previous))) { return utf8ValidateFrom(b, charStart(b, o)) }
+      incomplete = klUnfinished(x)
+    } else {
+      if (anyNonZero(incomplete)) { return utf8ValidateFrom(b, charStart(b, o)) }
+      incomplete = Vec<U8, 16>.splat(0)
+    }
+    previous = x
+    o = o + (if (r >= 16u64) { 16u64 } else { r })
+  }
+  if (anyNonZero(incomplete)) { return utf8ValidateFrom(b, charStart(b, n)) }
+  n
 }
