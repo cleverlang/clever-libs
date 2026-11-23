@@ -174,7 +174,10 @@ rejection is one of them.
    - Chunk types are four letters with an uppercase third letter (libpng 1.6.59 agrees).
    - Unknown critical chunks are rejected wherever they are (libpng skips them once the
      image data is read).
-3. **Palette indices** must be inside PLTE. libpng only warns.
+3. **Palette indices** must be inside PLTE. libpng only warns. The check runs only when PLTE
+   has fewer than 2^depth entries. At depth 8 (`badIndex`) it takes the largest index of a
+   row 64 bytes a step (`max` of 16-byte vectors, then `maxLane`); since Round 3 this
+   halved the decode time of an indexed image whose rows are all filter None.
 4. **The zlib stream must be valid to its end**: the Adler-32 matches, there are no bytes
    after it, and it inflates to exactly the image's size. libpng stops reading once it has
    the rows, so an error in the rest is only a warning to it.

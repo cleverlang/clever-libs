@@ -42,9 +42,23 @@ inline fun sampleAt(row: &Bytes, i: U64, depth: U64): U32 {
 // when n < 2^depth.
 fun badIndex(row: &Bytes, w: U64, depth: U64, n: U64): Bool {
   if (depth == 8u64) {
+    // the largest index, 64 bytes a step (two independent maxima), then the tail
     val m = if (w < row.len) { w } else { row.len }
-    for (i in 0u64 until m) { if (row[i].toU64() >= n) { return true } }
-    false
+    var a0 = Vec<U8, 16>.splat(0u8)
+    var a1 = a0
+    var i = 0u64
+    while (i <= m && m - i >= 64u64 && m <= row.len) decreases (m - i) {
+      a0 = max(a0, max(Vec<U8, 16>.loadLe(row, i), Vec<U8, 16>.loadLe(row, i + 16u64)))
+      a1 = max(a1, max(Vec<U8, 16>.loadLe(row, i + 32u64), Vec<U8, 16>.loadLe(row, i + 48u64)))
+      i = i + 64u64
+    }
+    while (i <= m && m - i >= 16u64 && m <= row.len) decreases (m - i) {
+      a0 = max(a0, Vec<U8, 16>.loadLe(row, i))
+      i = i + 16u64
+    }
+    var top = maxLane(max(a0, a1)).toU64()
+    for (j in i until m) { if (j < row.len && row[j].toU64() > top) { top = row[j].toU64() } }
+    top >= n
   } else {
     for (i in 0u64 until w) { if (sampleAt(row, i, depth).toU64() >= n) { return true } }
     false
