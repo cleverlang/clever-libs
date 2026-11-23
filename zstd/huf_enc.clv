@@ -288,16 +288,29 @@ fun hufStream(cw: &mut Bytes, at: U64, n: U64, pos: U64, cap: U64): U64 {
   var nb = 0u64
   var p = pos
   var i = n
+  // five codes of at most 11 bits between flushes (fewer than 8 bits pending: at most 62)
+  while (i >= 5u64 && i <= n && cw.len >= CW_FIXED) decreases (i) {
+    val q = at + i - 5u64
+    val e0 = cw.loadLe32(CW_HCODE + cw[q + 4u64].toU64() * 4u64).toU64()
+    val e1 = cw.loadLe32(CW_HCODE + cw[q + 3u64].toU64() * 4u64).toU64()
+    val e2 = cw.loadLe32(CW_HCODE + cw[q + 2u64].toU64() * 4u64).toU64()
+    val e3 = cw.loadLe32(CW_HCODE + cw[q + 1u64].toU64() * 4u64).toU64()
+    val e4 = cw.loadLe32(CW_HCODE + cw[q].toU64() * 4u64).toU64()
+    val (a0, n0) = bwAdd(acc, nb & 7u64, e0 >> 8, e0 & 15u64)
+    val (a1, n1) = bwAdd(a0, n0, e1 >> 8, e1 & 15u64)
+    val (a2, n2) = bwAdd(a1, n1, e2 >> 8, e2 & 15u64)
+    val (a3, n3) = bwAdd(a2, n2, e3 >> 8, e3 & 15u64)
+    val (a4, n4) = bwAdd(a3, n3, e4 >> 8, e4 & 15u64)
+    i = i - 5u64
+    val (fa, fb, fp) = bwFlush(cw, a4, n4, p, cap)
+    acc = fa; nb = fb; p = fp
+    if (p == BW_FULL) { return BW_FULL }
+  }
   while (i > 0u64) decreases (i) {
-    // up to four codes of at most 11 bits between flushes
-    val k = if (i < 4u64) { i } else { 4u64 }
-    for (j in 0u64 until k) {
-      val e = cwGet32(cw, CW_HCODE + cwGet8(cw, at + i - 1u64 - j).toU64() * 4u64).toU64()
-      val (a, b) = bwAdd(acc, nb & 63u64, e >> 8, e & 15u64)
-      acc = a; nb = b
-    }
-    i = i - k
-    val (fa, fb, fp) = bwFlush(cw, acc, nb, p, cap)
+    val e = cwGet32(cw, CW_HCODE + cwGet8(cw, at + i - 1u64).toU64() * 4u64).toU64()
+    val (a, b) = bwAdd(acc, nb & 63u64, e >> 8, e & 15u64)
+    i = i - 1u64
+    val (fa, fb, fp) = bwFlush(cw, a, b, p, cap)
     acc = fa; nb = fb; p = fp
     if (p == BW_FULL) { return BW_FULL }
   }
