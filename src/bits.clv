@@ -54,20 +54,22 @@ fun refillSlow(src: &Bytes, end: U64, bb0: U64, nb0: U64, ip0: U64, over0: U64):
 
 // Refill when fewer than 32 bits are valid.
 inline fun refill(src: &Bytes, end: U64, bb: &mut U64, nb: &mut U64, ip: &mut U64, over: &mut U64) {
-  if (nb < 32u64) {
+  val n0 = nb
+  if (n0 < 32u64) {
+    val i0 = ip
     var fast = false
-    if (end <= src.len && ip <= end && end - ip >= 8u64) {
-      val w = src.loadBe64(ip)
+    if (i0 <= src.len && src.len - i0 >= 8u64 && i0 <= end && end - i0 >= 8u64) {
+      val w = src.loadBe64(i0)
       if (!hasFF(w)) {
-        val k = (64u64 - nb) >> 3
-        bb = bb | (w >> nb)
-        ip = ip + k
-        nb = nb + (k << 3)
+        val k = (64u64 - n0) >> 3
+        bb = bb | (w >> n0)
+        ip = i0 +% k
+        nb = n0 + (k << 3)
         fast = true
       }
     }
     if (!fast) {
-      val (b2, n2, i2, o2) = refillSlow(src, end, bb, nb, ip, over)
+      val (b2, n2, i2, o2) = refillSlow(src, end, bb, n0, i0, over)
       bb = b2
       nb = n2
       ip = i2

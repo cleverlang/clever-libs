@@ -16,14 +16,15 @@ const ST_EOBRUN: U64 = 9u64     // progressive: blocks left in an EOB run
 
 // The MCU's blocks, for the row decoder: 6 slots a block, at most 10 blocks.
 const BD_COMP: U64 = 0u64       // scan component index (its predictor)
-const BD_DC: U64 = 1u64         // base of its DC table in the workspace
-const BD_AC: U64 = 2u64         // base of its AC table
-const BD_Q: U64 = 3u64          // offset of its quantizers (zig-zag order)
+const BD_DC: U64 = 1u64         // its DC table (htIndex)
+const BD_AC: U64 = 2u64         // its AC table
+const BD_Q: U64 = 3u64          // its component, for the quantizers
 const BD_OFF: U64 = 4u64        // where the block's samples go for the row's first MCU
 const BD_STEP: U64 = 5u64       // and how far that moves per MCU; 0 with BD_OFF 0: not wanted
 
-inline fun quantZ(ws: &Bytes, qb: U64, k: U64): U64 =
-  if (ws.len >= W_FIXED && qb <= W_QZ + 384u64) { ws.loadLe16(qb + ((k & 63u64) << 1)).toU64() } else { 1u64 }
+// Quantizer k (zig-zag) of slot qc of W_QZ: components 0..2, and slot 3, which holds ones.
+inline fun quantZ(ws: &Bytes, qc: U64, k: U64): U64 =
+  if (ws.len >= W_FIXED) { ws.loadLe16(W_QZ + ((qc & 3u64) << 7) + ((k & 63u64) << 1)).toU64() } else { 1u64 }
 
 // A restart marker at the reader's position (B.2.1, F.2.2.5): the interval's data must be
 // used up to its last byte and RSTn with the expected n must follow (0xFF fill bytes may
@@ -36,19 +37,19 @@ fun takeRestart(src: &Bytes, st: &mut Array<U64, 16>): U64 {
   if (leftover(nb, over) >= 8u64) { return ERR_EXTRA_DATA }
   val n = src.len
   for (f in 0u64 until n) {
-    if (ip < n && n - ip >= 3u64 && src[ip] == 0xFFu8 && src[ip + 1u64] == 0xFFu8) { ip = ip + 1u64 } else { break }
+    if (ip < n && n - ip >= 3u64 && u8At(src, ip) == 0xFFu64 && u8At(src, ip +% 1u64) == 0xFFu64) { ip = ip + 1u64 } else { break }
   }
-  if (ip > n || n - ip < 2u64 || src[ip] != 0xFFu8) { return ERR_RESTART }
-  if (src[ip + 1u64].toU64() != 0xD0u64 + (st[ST_RNEXT] & 7u64)) { return ERR_RESTART }
+  if (ip > n || n - ip < 2u64 || u8At(src, ip) != 0xFFu64) { return ERR_RESTART }
+  if (u8At(src, ip +% 1u64) != 0xD0u64 + (st[ST_RNEXT] & 7u64)) { return ERR_RESTART }
   st[ST_BB] = 0u64
   st[ST_NB] = 0u64
-  st[ST_IP] = ip + 2u64
+  st[ST_IP] = ip +% 2u64
   st[ST_OVER] = 0u64
   st[ST_PRED] = 0u64
   st[ST_PRED + 1u64] = 0u64
   st[ST_PRED + 2u64] = 0u64
   st[ST_EOBRUN] = 0u64
-  st[ST_RNEXT] = (st[ST_RNEXT] + 1u64) & 7u64
+  st[ST_RNEXT] = (st[ST_RNEXT] +% 1u64) & 7u64
   0u64
 }
 
@@ -62,7 +63,7 @@ fun endScan(src: &Bytes, st: &mut Array<U64, 16>): U64 {
   if (pastEnd(nb, over)) { return ERR_DATA_END }
   if (leftover(nb, over) >= 8u64) { return ERR_EXTRA_DATA }
   if (ip >= src.len) { return ERR_TRUNCATED }
-  if (src[ip] != 0xFFu8) { return ERR_EXTRA_DATA }
+  if (u8At(src, ip) != 0xFFu64) { return ERR_EXTRA_DATA }
   0u64
 }
 
@@ -109,7 +110,7 @@ inline fun decodeBlock(src: &Bytes, ws: &Bytes, dcb: U64, acb: U64, qb: U64, bb:
       if (l == 0u64) { return 0x100u64 + ERR_HUFF_CODE }
       if ((sym & 15u64) == 0u64 && (sym >> 4) != 15u64) {
         if (sym != 0u64) { return 0x100u64 + ERR_HUFF_CODE }
-        bb = bb << l
+        bb = bb << (l & 31u64)
         nb = nb -% l
         break
       }

@@ -13,8 +13,8 @@ const K_AC_REFINE: U64 = 4u64   // AC band, refinement (G.1.2.3): new +-1 coeffi
 
 // The blocks of an MCU for the stored scans: 5 slots a block.
 const PD_COMP: U64 = 0u64       // scan component index (its predictor)
-const PD_DC: U64 = 1u64         // base of its DC table
-const PD_AC: U64 = 2u64         // base of its AC table
+const PD_DC: U64 = 1u64         // its DC table (htIndex)
+const PD_AC: U64 = 2u64         // its AC table
 const PD_OFF: U64 = 3u64        // the block's offset in the store for the scan's first MCU
 const PD_STEP: U64 = 4u64       // and how far that moves per MCU
 
@@ -41,7 +41,7 @@ inline fun acSymbol(src: &Bytes, ws: &Bytes, acb: U64, bb: &mut U64, nb: &mut U6
     val (sym, l) = longCode(ws, acb, bb)
     if (l == 0u64) { return (2u64, 0u64, 0u64) }
     if ((sym & 15u64) == 0u64 && (sym >> 4) != 15u64) {
-      bb = bb << l
+      bb = bb << (l & 31u64)
       nb = nb -% l
       return (1u64, (sym >> 4) & 15u64, 0u64)
     }
@@ -76,11 +76,15 @@ inline fun dcDiff(src: &Bytes, ws: &Bytes, dcb: U64, bb: &mut U64, nb: &mut U64,
   d
 }
 
-inline fun coefGet(ws: &Bytes, off: U64, n: U64): U64 =
-  if (off <= ws.len && ws.len - off >= 128u64) { ws.loadLe16(off + ((n & 63u64) << 1)).toU64() } else { 0u64 }
+// Coefficient n (row-major) of the block at ws[off..] (the guard is on the final offset).
+inline fun coefGet(ws: &Bytes, off: U64, n: U64): U64 {
+  val a = off +% ((n & 63u64) << 1)
+  if (a <= ws.len && ws.len - a >= 2u64) { ws.loadLe16(a).toU64() } else { 0u64 }
+}
 
 inline fun coefSet(ws: &mut Bytes, off: U64, n: U64, v: U64) {
-  if (off <= ws.len && ws.len - off >= 128u64) { ws.storeLe16(off + ((n & 63u64) << 1), v.truncU16()) }
+  val a = off +% ((n & 63u64) << 1)
+  if (a <= ws.len && ws.len - a >= 2u64) { ws.storeLe16(a, v.truncU16()) }
 }
 
 // A correction bit for the nonzero coefficient c (G.1.2.3): when it is 1 and the bit p1 is
@@ -91,8 +95,9 @@ inline fun refineCoef(c: U64, bit: U64, p1: U64): U64 =
 // One block of an AC first pass. 0 or an error.
 inline fun acFirstBlock(src: &Bytes, ws: &mut Bytes, acb: U64, off: U64, ss: U64, se: U64, al: U64, bb: &mut U64, nb: &mut U64,
     ip: &mut U64, over: &mut U64, eobrun: &mut U64): U64 {
-  if (eobrun > 0u64) {
-    eobrun = eobrun - 1u64
+  val run0 = eobrun
+  if (run0 > 0u64) {
+    eobrun = run0 - 1u64
     return 0u64
   }
   var k = ss
@@ -167,7 +172,7 @@ inline fun acRefineBlock(src: &Bytes, ws: &mut Bytes, acb: U64, off: U64, ss: U6
       }
       k = k + 1u64
     }
-    eobrun = eobrun - 1u64
+    eobrun = eobrun -% 1u64
   }
   if (pastEnd(nb, over)) { return ERR_DATA_END }
   0u64
@@ -215,7 +220,7 @@ fun storedScanRow(src: &Bytes, ws: &mut Bytes, pd: &Array<U64, 64>, nblk: U64, m
       if (off > ws.len || ws.len - off < 128u64) { return ERR_WS_TOO_SMALL }
       if (kind == K_SEQ) {
         var pred = if (c == 0u64) { p0 } else if (c == 1u64) { p1 } else { p2 }
-        val r = decodeBlock(src, ws, pd[j * 5u64 + PD_DC], pd[j * 5u64 + PD_AC], W_QZ + 384u64, bb, nb, ip, over, pred, blk)
+        val r = decodeBlock(src, ws, pd[j * 5u64 + PD_DC], pd[j * 5u64 + PD_AC], 3u64, bb, nb, ip, over, pred, blk)
         if (r >= 0x100u64) { return r - 0x100u64 }
         if (c == 0u64) { p0 = pred } else if (c == 1u64) { p1 = pred } else { p2 = pred }
         for (i in 0u64 until 8u64) { Vec<U16, 8>.load(blk, i * 8u64).storeLe(ws, off + i * 16u64) }
@@ -312,14 +317,14 @@ fun storedScan(src: &Bytes, ws: &mut Bytes, info: &mut Array<U64, 96>, L: &Array
     }
     val pbw = L[L_PBW + c]
     if (pbw > 0x10000u64) { return ERR_SOF }
-    rowStep[i] = v * pbw * 128u64
+    rowStep[i & 3u64] = v *% pbw *% 128u64
     for (by in 0u64 until v) {
       for (bx in 0u64 until h) {
         if (j >= 10u64) { return ERR_SAMPLING }
         pd[j * 5u64 + PD_COMP] = i
-        pd[j * 5u64 + PD_DC] = htBase(htIndex(0u64, info[scompSlot(i, 1u64)]))
-        pd[j * 5u64 + PD_AC] = htBase(htIndex(1u64, info[scompSlot(i, 2u64)]))
-        pd[j * 5u64 + PD_OFF] = L[L_COEF + c] +% (by * pbw + bx) * 128u64
+        pd[j * 5u64 + PD_DC] = htIndex(0u64, info[scompSlot(i, 1u64)])
+        pd[j * 5u64 + PD_AC] = htIndex(1u64, info[scompSlot(i, 2u64)])
+        pd[j * 5u64 + PD_OFF] = L[L_COEF + c] +% (by *% pbw +% bx) *% 128u64
         pd[j * 5u64 + PD_STEP] = h * 128u64
         j = j + 1u64
       }
@@ -336,11 +341,11 @@ fun storedScan(src: &Bytes, ws: &mut Bytes, info: &mut Array<U64, 96>, L: &Array
     var jj = 0u64
     for (i in 0u64 until ns) {
       val c = info[scompSlot(i, 0u64)]
-      val h = if (ns == 1u64) { 1u64 } else { info[compSlot(c, C_H)] }
-      val v = if (ns == 1u64) { 1u64 } else { info[compSlot(c, C_V)] }
+      val h = if (ns == 1u64) { 1u64 } else { info[compSlot(c, C_H)] & 7u64 }
+      val v = if (ns == 1u64) { 1u64 } else { info[compSlot(c, C_V)] & 7u64 }
       for (b in 0u64 until h * v) {
-        if (jj < 10u64) { pd[jj * 5u64 + PD_OFF] = pd[jj * 5u64 + PD_OFF] +% rowStep[i] }
-        jj = jj + 1u64
+        if (jj < 10u64) { pd[jj * 5u64 + PD_OFF] = pd[jj * 5u64 + PD_OFF] +% rowStep[i & 3u64] }
+        jj = jj +% 1u64
       }
     }
   }
@@ -375,8 +380,8 @@ fun storedToStrips(ws: &mut Bytes, info: &Array<U64, 96>, L: &Array<U64, 32>, m:
         val q7 = Vec<U16, 8>.loadLe(ws, qb + 112u64)
         for (by in 0u64 until v) {
           for (bx in 0u64 until pbw) {
-            val off = coef +% ((m * v + by) * pbw + bx) * 128u64
-            val out = strip +% (2u64 + by * 8u64) * stride +% 16u64 +% bx * 8u64
+            val off = coef +% ((m *% v +% by) *% pbw +% bx) *% 128u64
+            val out = strip +% (2u64 +% by *% 8u64) *% stride +% 16u64 +% bx *% 8u64
             if (off <= ws.len && ws.len - off >= 128u64) {
               val r0 = Vec<U16, 8>.loadLe(ws, off) *% q0
               val r1 = Vec<U16, 8>.loadLe(ws, off + 16u64) *% q1
@@ -408,8 +413,10 @@ fun storedToStrips(ws: &mut Bytes, info: &Array<U64, 96>, L: &Array<U64, 32>, m:
 
 // Stored mode: every scan into the store, then the image out. 0 or an error.
 fun decodeStored(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, info: &mut Array<U64, 96>, L: &Array<U64, 32>, fmt: U64): U64 {
-  if (ws.len < W_FIXED || ws.len < L[L_END] || L[L_COEF] > L[L_END] || L[L_COEF] < W_FIXED) { return ERR_WS_TOO_SMALL }
-  ws.sub(L[L_COEF], L[L_END] - L[L_COEF]).fill(0u8)
+  val c0 = L[L_COEF]
+  val c1 = L[L_END]
+  if (ws.len < W_FIXED || ws.len < c1 || c0 > c1 || c0 < W_FIXED) { return ERR_WS_TOO_SMALL }
+  ws.sub(c0, c1 - c0).fill(0u8)
   // quantizers of 1 for the sequential block decoder: the store keeps coefficients as coded
   for (k in 0u64 until 64u64) { ws.storeLe16(W_QZ + 384u64 + (k << 1), 1u16) }
   var cb = [0xFFu8; 192]

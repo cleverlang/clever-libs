@@ -20,8 +20,8 @@ const UNZIGZAG: Array<U8, 64> = [
   10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60,
   21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63]
 
-inline fun zigzag(k: U64): U64 = ZIGZAG[k & 63u64].toU64()
-inline fun unzigzag(n: U64): U64 = UNZIGZAG[n & 63u64].toU64()
+inline fun zigzag(k: U64): U64 = ZIGZAG[k & 63u64].toU64() & 63u64
+inline fun unzigzag(n: U64): U64 = UNZIGZAG[n & 63u64].toU64() & 63u64
 
 // The two orders are inverse permutations of 0..63: each undoes the other at every index.
 fun zigzagInverseOk(): Bool {

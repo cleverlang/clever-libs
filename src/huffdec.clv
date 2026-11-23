@@ -47,18 +47,45 @@ const E_SPECIAL: U32 = 0x80u32
 
 // The table of class tc (0 DC, 1 AC) and id th (0..3).
 inline fun htIndex(tc: U64, th: U64): U64 = ((tc & 1u64) << 2) | (th & 3u64)
-inline fun htBase(t: U64): U64 = W_HUFF + (t & 7u64) * HT_SIZE
 
-inline fun htEntry(ws: &Bytes, base: U64, idx: U64): U32 =
-  if (ws.len >= W_FIXED && base <= W_FIXED - HT_SIZE) { ws.loadLe32(base + ((idx & 1023u64) << 2)) } else { E_SPECIAL }
+// Table t's lookup entry for the 10-bit window idx. (Every access names the table by its
+// index and masks its parts where it is made, so its range is plain to the compiler.)
+inline fun htEntry(ws: &Bytes, t: U64, idx: U64): U32 =
+  if (ws.len >= W_FIXED) { ws.loadLe32(W_HUFF + (t & 7u64) * HT_SIZE + ((idx & 1023u64) << 2)) } else { E_SPECIAL }
+
+inline fun htSetEntry(ws: &mut Bytes, t: U64, idx: U64, e: U32) {
+  if (ws.len >= W_FIXED) { ws.storeLe32(W_HUFF + (t & 7u64) * HT_SIZE + ((idx & 1023u64) << 2), e) }
+}
+
+// limit[l] and valoff[l] for l = 0..17 (l is masked to 0..31: each array has that room)
+inline fun htLimit(ws: &Bytes, t: U64, l: U64): U64 =
+  if (ws.len >= W_FIXED) { ws.loadLe32(W_HUFF + (t & 7u64) * HT_SIZE + HT_LIMIT + ((l & 31u64) << 2)).toU64() } else { 0u64 }
+
+inline fun htSetLimit(ws: &mut Bytes, t: U64, l: U64, v: U64) {
+  if (ws.len >= W_FIXED) { ws.storeLe32(W_HUFF + (t & 7u64) * HT_SIZE + HT_LIMIT + ((l & 31u64) << 2), v.truncU32()) }
+}
+
+inline fun htValoff(ws: &Bytes, t: U64, l: U64): U64 =
+  if (ws.len >= W_FIXED) { ws.loadLe32(W_HUFF + (t & 7u64) * HT_SIZE + HT_VALOFF + ((l & 31u64) << 2)).toU64() } else { 0u64 }
+
+inline fun htSetValoff(ws: &mut Bytes, t: U64, l: U64, v: U64) {
+  if (ws.len >= W_FIXED) { ws.storeLe32(W_HUFF + (t & 7u64) * HT_SIZE + HT_VALOFF + ((l & 31u64) << 2), v.truncU32()) }
+}
+
+inline fun htVal(ws: &Bytes, t: U64, i: U64): U64 =
+  if (ws.len >= W_FIXED) { ws[W_HUFF + (t & 7u64) * HT_SIZE + HT_VALS + (i & 255u64)].toU64() } else { 0u64 }
+
+inline fun htSetVal(ws: &mut Bytes, t: U64, i: U64, v: U64) {
+  if (ws.len >= W_FIXED) { ws[W_HUFF + (t & 7u64) * HT_SIZE + HT_VALS + (i & 255u64)] = v.truncU8() }
+}
 
 // The value a fused entry holds: `j` is the `rest` bits after an l-bit codeword in a
 // 10-bit window (rest = 10 - l), of which the top s (s <= rest) are the value.
 inline fun fusedValue(j: U64, rest: U64, s: U64): U64 = extendSpec((j & 1023u64) >> ((rest -% s) & 15u64), s)
 
 // The lookup entries of the codeword `code` of length l <= LOOK for the symbol sym.
-fun fillFast(ws: &mut Bytes, base: U64, code: U64, l: U64, sym: U64, isDC: Bool) {
-  if (ws.len < W_FIXED || base > W_FIXED - HT_SIZE || l == 0u64 || l > LOOK) { return }
+fun fillFast(ws: &mut Bytes, t: U64, code: U64, l: U64, sym: U64, isDC: Bool) {
+  if (l == 0u64 || l > LOOK) { return }
   val r = if (isDC) { 0u64 } else { (sym >> 4) & 15u64 }
   val s = sym & 15u64
   val rest = LOOK - l
@@ -69,7 +96,7 @@ fun fillFast(ws: &mut Bytes, base: U64, code: U64, l: U64, sym: U64, isDC: Bool)
     if (special) { e = 0x80u64 | l | (r << 12) }
     else if (s <= rest) { e = (l + s) | (r << 12) | ((fusedValue(j, rest, s) & 0xFFFFu64) << 16) }
     else { e = l | (s << 8) | (r << 12) }
-    ws.storeLe32(base + (((first + j) & 1023u64) << 2), e.truncU32())
+    htSetEntry(ws, t, first + j, e.truncU32())
   }
 }
 
@@ -80,44 +107,38 @@ fun fillFast(ws: &mut Bytes, base: U64, code: U64, l: U64, sym: U64, isDC: Bool)
 fun buildHuff(ws: &mut Bytes, src: &Bytes, at: U64, total: U64, t: U64): U64 {
   if (ws.len < W_FIXED) { return ERR_WS_TOO_SMALL }
   if (at > src.len || src.len - at < 16u64 || total > 256u64 || total > src.len - at - 16u64) { return ERR_DHT }
-  val base = htBase(t)
   val isDC = (t & 4u64) == 0u64
-  for (i in 0u64 until 1024u64) { ws.storeLe32(base + (i << 2), E_SPECIAL) }
-  ws.storeLe32(base + HT_LIMIT, 0u32)
-  ws.storeLe32(base + HT_LIMIT + 68u64, 0x10000u32)
+  for (i in 0u64 until 1024u64) { htSetEntry(ws, t, i, E_SPECIAL) }
+  htSetLimit(ws, t, 0u64, 0u64)
+  htSetLimit(ws, t, 17u64, 0x10000u64)
   var code = 0u64
   var p = 0u64
   for (l in 1u64 until 17u64) {
-    val n = src[at + l - 1u64].toU64()
-    ws.storeLe32(base + HT_VALOFF + (l << 2), (p -% code).truncU32())
+    val n = if (at +% l -% 1u64 < src.len) { src[at +% l -% 1u64].toU64() } else { 0u64 }
+    htSetValoff(ws, t, l, p -% code)
     for (i in 0u64 until n) {
       if (p >= total || code >= (1u64 << l)) { return ERR_DHT }
-      val sym = src[at + 16u64 + p].toU64()
+      val sym = if (at +% 16u64 +% p < src.len) { src[at +% 16u64 +% p].toU64() } else { 0u64 }
       if (isDC && sym > 15u64) { return ERR_DHT }
-      ws[base + HT_VALS + p] = sym.truncU8()
-      if (l <= LOOK) { fillFast(ws, base, code, l, sym, isDC) }
+      htSetVal(ws, t, p, sym)
+      if (l <= LOOK) { fillFast(ws, t, code, l, sym, isDC) }
       code = code + 1u64
       p = p + 1u64
     }
     if (code >= (1u64 << l)) { return ERR_DHT }
-    ws.storeLe32(base + HT_LIMIT + (l << 2), (code << (16u64 - l)).truncU32())
+    htSetLimit(ws, t, l, code << (16u64 - l))
     code = code << 1
   }
   if (p != total) { return ERR_DHT }
   0u64
 }
 
-// The codeword at the top of bb when the lookup did not resolve it: (symbol, length) with
-// length 11..16, or length 0 when the bits are no codeword.
-fun longCode(ws: &Bytes, base: U64, bb: U64): (U64, U64) {
-  if (ws.len < W_FIXED || base > W_FIXED - HT_SIZE) { return (0u64, 0u64) }
+// The codeword at the top of bb when table t's lookup did not resolve it: (symbol, length)
+// with length 11..16, or length 0 when the bits are no codeword.
+fun longCode(ws: &Bytes, t: U64, bb: U64): (U64, U64) {
   val c = bb >> 48
   for (l in 11u64 until 17u64) {
-    if (c < ws.loadLe32(base + HT_LIMIT + (l << 2)).toU64()) {
-      val off = ws.loadLe32(base + HT_VALOFF + (l << 2)).toU64()
-      val idx = ((c >> (16u64 - l)) +% off) & 255u64
-      return (ws[base + HT_VALS + idx].toU64(), l)
-    }
+    if (c < htLimit(ws, t, l)) { return (htVal(ws, t, (c >> (16u64 - l)) +% htValoff(ws, t, l)), l) }
   }
   (0u64, 0u64)
 }

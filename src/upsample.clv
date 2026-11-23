@@ -3,9 +3,10 @@ package jpeg
 // Chroma upsampling (libjpeg's jdsample.c, the reference of docs/DESIGN.md). Each function
 // makes one full-resolution row of a component in a line buffer of the workspace, from one
 // or two of the component's sample rows in its strip. `n` is the component's width in
-// samples; rows are processed 16 samples a step, over n rounded up to 16 (strips and line
-// buffers have that room and 16 bytes before each row), and the two ends are then set by
-// their own formulas.
+// samples. Whole steps of 16 samples run in vectors; they read one sample before and after
+// the row (strips have 16 bytes before each row and at least 32 after), and the two ends,
+// whose formulas differ, are set afterwards. The samples left over (fewer than 16) are done
+// one at a time by the same formulas.
 //
 //   h2v1 fancy   out[2i] = (3 in[i] + in[i-1] + 1) >> 2, out[2i+1] = (3 in[i] + in[i+1] + 2) >> 2,
 //                out[0] = in[0], out[2n-1] = in[n-1]
@@ -27,22 +28,21 @@ inline fun zipLo(a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U8, 16> =
 inline fun zipHi(a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U8, 16> =
   shuffle2(a, b, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
 
-inline fun roundUp16(n: U64): U64 = (n + 15u64) & 0xFFFFFFFFFFFFFFF0u64
+// Is the row of n samples at ws[s..], with one byte before it and one after, and the m
+// bytes of output at ws[d..], inside ws?
+inline fun rowsFit(ws: &Bytes, s: U64, d: U64, n: U64, m: U64): Bool =
+  s >= 1u64 && s <= ws.len && n < ws.len - s && d <= ws.len && m <= ws.len - d
 
-// Do the n samples at ws[s..], rounded up to 16 and with one byte before and 17 after, and
-// m bytes of output at ws[d..] lie inside ws?
-inline fun rowsFit(ws: &Bytes, s: U64, d: U64, nn: U64, m: U64): Bool =
-  s >= 1u64 && s <= ws.len && nn + 17u64 <= ws.len - s && d <= ws.len && m <= ws.len - d
+inline fun at8(ws: &Bytes, o: U64): U64 = if (o < ws.len) { ws[o].toU64() } else { 0u64 }
+inline fun put8(ws: &mut Bytes, o: U64, v: U64) { if (o < ws.len) { ws[o] = v.truncU8() } }
 
 fun h2v1Fancy(ws: &mut Bytes, s: U64, d: U64, n: U64) {
-  if (n == 0u64 || n > 0x10000u64) { return }
-  val nn = roundUp16(n)
-  if (!rowsFit(ws, s, d, nn, 2u64 * nn)) { return }
+  if (n == 0u64 || n > 0x10000u64 || !rowsFit(ws, s, d, n, 2u64 * n)) { return }
   val three = Vec<U16, 8>.splat(3u16)
   val one = Vec<U16, 8>.splat(1u16)
   val two = Vec<U16, 8>.splat(2u16)
   var i = 0u64
-  while (i <= nn && nn - i >= 16u64 && rowsFit(ws, s, d, nn, 2u64 * nn)) decreases (nn - i) {
+  while (i <= n && n - i >= 16u64 && s >= 1u64 && s <= ws.len && n < ws.len - s && d <= ws.len && 2u64 * n <= ws.len - d) decreases (n - i) {
     val cur = Vec<U8, 16>.loadLe(ws, s + i)
     val prev = Vec<U8, 16>.loadLe(ws, s + i - 1u64)
     val next = Vec<U8, 16>.loadLe(ws, s + i + 1u64)
@@ -54,37 +54,41 @@ fun h2v1Fancy(ws: &mut Bytes, s: U64, d: U64, n: U64) {
     zipHi(ev, od).storeLe(ws, d + 2u64 * i + 16u64)
     i = i + 16u64
   }
-  ws[d] = ws[s]
-  ws[d + 2u64 * n - 1u64] = ws[s + n - 1u64]
+  for (j in i until n) {
+    val c = at8(ws, s +% j) *% 3u64
+    put8(ws, d +% 2u64 *% j, (c +% at8(ws, s +% j -% 1u64) +% 1u64) >> 2)
+    put8(ws, d +% 2u64 *% j +% 1u64, (c +% at8(ws, s +% j +% 1u64) +% 2u64) >> 2)
+  }
+  put8(ws, d, at8(ws, s))
+  put8(ws, d +% 2u64 *% n -% 1u64, at8(ws, s +% n -% 1u64))
 }
 
 fun h1v2Fancy(ws: &mut Bytes, s0: U64, s1: U64, d: U64, n: U64, bias: U64) {
-  if (n == 0u64 || n > 0x10000u64) { return }
-  val nn = roundUp16(n)
-  if (!rowsFit(ws, s0, d, nn, nn) || !rowsFit(ws, s1, d, nn, nn)) { return }
+  if (n == 0u64 || n > 0x10000u64 || !rowsFit(ws, s0, d, n, n) || !rowsFit(ws, s1, d, n, n)) { return }
   val three = Vec<U16, 8>.splat(3u16)
   val bv = Vec<U16, 8>.splat((bias & 3u64).truncU16())
   var i = 0u64
-  while (i <= nn && nn - i >= 16u64 && rowsFit(ws, s0, d, nn, nn) && rowsFit(ws, s1, d, nn, nn)) decreases (nn - i) {
+  while (i <= n && n - i >= 16u64 && s0 <= ws.len && n <= ws.len - s0 && s1 <= ws.len && n <= ws.len - s1 && d <= ws.len && n <= ws.len - d) decreases (n - i) {
     val a = Vec<U8, 16>.loadLe(ws, s0 + i)
     val b = Vec<U8, 16>.loadLe(ws, s1 + i)
     narrow((widenLo(a) *% three +% widenLo(b) +% bv) >> 2, (widenHi(a) *% three +% widenHi(b) +% bv) >> 2).storeLe(ws, d + i)
     i = i + 16u64
   }
+  for (j in i until n) { put8(ws, d +% j, (at8(ws, s0 +% j) *% 3u64 +% at8(ws, s1 +% j) +% (bias & 3u64)) >> 2) }
 }
 
 // the column sums 3 near + far of 8 samples
 inline fun colSum(a: Vec<U16, 8>, b: Vec<U16, 8>): Vec<U16, 8> = a *% Vec<U16, 8>.splat(3u16) +% b
+inline fun colSum1(ws: &Bytes, s0: U64, s1: U64, j: U64): U64 = at8(ws, s0 +% j) *% 3u64 +% at8(ws, s1 +% j)
 
 fun h2v2Fancy(ws: &mut Bytes, s0: U64, s1: U64, d: U64, n: U64) {
-  if (n < 2u64 || n > 0x10000u64) { return }
-  val nn = roundUp16(n)
-  if (!rowsFit(ws, s0, d, nn, 2u64 * nn) || !rowsFit(ws, s1, d, nn, 2u64 * nn)) { return }
+  if (n < 2u64 || n > 0x10000u64 || !rowsFit(ws, s0, d, n, 2u64 * n) || !rowsFit(ws, s1, d, n, 2u64 * n)) { return }
   val three = Vec<U16, 8>.splat(3u16)
   val eight = Vec<U16, 8>.splat(8u16)
   val seven = Vec<U16, 8>.splat(7u16)
   var i = 0u64
-  while (i <= nn && nn - i >= 16u64 && rowsFit(ws, s0, d, nn, 2u64 * nn) && rowsFit(ws, s1, d, nn, 2u64 * nn)) decreases (nn - i) {
+  while (i <= n && n - i >= 16u64 && s0 >= 1u64 && s0 <= ws.len && n < ws.len - s0 && s1 >= 1u64 && s1 <= ws.len && n < ws.len - s1 &&
+         d <= ws.len && 2u64 * n <= ws.len - d) decreases (n - i) {
     val a = Vec<U8, 16>.loadLe(ws, s0 + i)
     val b = Vec<U8, 16>.loadLe(ws, s1 + i)
     val ap = Vec<U8, 16>.loadLe(ws, s0 + i - 1u64)
@@ -99,19 +103,21 @@ fun h2v2Fancy(ws: &mut Bytes, s0: U64, s1: U64, d: U64, n: U64) {
     zipHi(ev, od).storeLe(ws, d + 2u64 * i + 16u64)
     i = i + 16u64
   }
-  val first = ws[s0].toU64() * 3u64 + ws[s1].toU64()
-  val last = ws[s0 + n - 1u64].toU64() * 3u64 + ws[s1 + n - 1u64].toU64()
-  ws[d] = ((first * 4u64 + 8u64) >> 4).truncU8()
-  ws[d + 2u64 * n - 1u64] = ((last * 4u64 + 7u64) >> 4).truncU8()
+  for (j in i until n) {
+    val c = colSum1(ws, s0, s1, j) *% 3u64
+    put8(ws, d +% 2u64 *% j, (c +% colSum1(ws, s0, s1, j -% 1u64) +% 8u64) >> 4)
+    put8(ws, d +% 2u64 *% j +% 1u64, (c +% colSum1(ws, s0, s1, j +% 1u64) +% 7u64) >> 4)
+  }
+  put8(ws, d, (colSum1(ws, s0, s1, 0u64) *% 4u64 +% 8u64) >> 4)
+  put8(ws, d +% 2u64 *% n -% 1u64, (colSum1(ws, s0, s1, n -% 1u64) *% 4u64 +% 7u64) >> 4)
 }
 
 // Replication by hx (1..4) horizontally.
 fun boxRow(ws: &mut Bytes, s: U64, d: U64, n: U64, hx: U64) {
   if (n == 0u64 || n > 0x10000u64 || hx == 0u64 || hx > 4u64) { return }
-  if (s > ws.len || n > ws.len - s || d > ws.len || n * hx > ws.len - d) { return }
   for (i in 0u64 until n) {
-    val v = ws[s + i]
-    for (j in 0u64 until hx) { ws[d + i * hx + j] = v }
+    val v = at8(ws, s +% i)
+    for (j in 0u64 until hx) { put8(ws, d +% i *% hx +% j, v) }
   }
 }
 

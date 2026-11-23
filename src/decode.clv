@@ -58,7 +58,9 @@ fun isYcc(info: &Array<U64, 96>): Bool {
 // Is component c needed for the output format? (Gray output of a YCbCr image is its Y.)
 inline fun compNeeded(c: U64, fmt: U64, ycc: Bool): Bool = c == 0u64 || fmt != FMT_GRAY || !ycc
 
-// The workspace layout of the image in info, whose first scan header is parsed. 0 or an error.
+// The workspace layout of the image in info, whose first scan header is parsed. 0 or an
+// error. With at most 8188 MCUs each way and factors up to 4, every size below is under
+// 2^37 and the sums under 2^40 (law layout_sizes_fit), so the wrapping arithmetic is exact.
 fun decodeLayout(info: &Array<U64, 96>, L: &mut Array<U64, 32>): U64 {
   val nc = info[I_NC]
   val mcuw = info[I_MCUW]
@@ -74,23 +76,25 @@ fun decodeLayout(info: &Array<U64, 96>, L: &mut Array<U64, 32>): U64 {
     val h = info[compSlot(c, C_H)]
     val v = info[compSlot(c, C_V)]
     if (h == 0u64 || h > 4u64 || v == 0u64 || v > 4u64) { return ERR_SAMPLING }
-    val stride = mcuw * h * 8u64 + 48u64
-    L[L_STRIP + c] = at
-    L[L_STRIDE + c] = stride
-    L[L_PBW + c] = mcuw * h
-    L[L_PBH + c] = mcuh * v
-    at = at + (8u64 * v + 2u64) * stride
+    val stride = mcuw *% h *% 8u64 +% 48u64
+    L[(L_STRIP + c) & 31u64] = at
+    L[(L_STRIDE + c) & 31u64] = stride
+    L[(L_PBW + c) & 31u64] = mcuw *% h
+    L[(L_PBH + c) & 31u64] = mcuh *% v
+    at = at +% (8u64 *% v +% 2u64) *% stride
     val up = upMethod(info, c)
     if (up == UP_H1V2 || up == UP_H2V2) { lag = 2u64 }
   }
-  val lineW = mcuw * maxH * 8u64 + 64u64
+  val lineW = mcuw *% maxH *% 8u64 +% 64u64
   for (c in 0u64 until nc) {
-    L[L_LINE + c] = at
-    at = at + lineW
+    L[(L_LINE + c) & 31u64] = at
+    at = at +% lineW
   }
   for (c in 0u64 until nc) {
-    L[L_COEF + c] = at
-    if (stored) { at = at + L[L_PBW + c] * L[L_PBH + c] * 128u64 }
+    L[(L_COEF + c) & 31u64] = at
+    val h = info[compSlot(c, C_H)] & 7u64
+    val v = info[compSlot(c, C_V)] & 7u64
+    if (stored) { at = at +% (mcuw *% h) *% (mcuh *% v) *% 128u64 }
   }
   L[L_END] = at
   L[L_STORED] = if (stored) { 1u64 } else { 0u64 }
@@ -99,20 +103,28 @@ fun decodeLayout(info: &Array<U64, 96>, L: &mut Array<U64, 32>): U64 {
   0u64
 }
 
+// The layout's sizes for the largest frame: three strips, three lines and three
+// coefficient stores, with 8188 MCUs each way and factors of 4, stay below 2^40.
+law layout_sizes_fit(mcuw: U64, mcuh: U64, h: U64, v: U64): !(mcuw <= 8188u64 && mcuh <= 8188u64 && h <= 4u64 && v <= 4u64) ||
+    ((8u64 * v + 2u64) * (mcuw * h * 8u64 + 48u64) < 0x1000000u64 && mcuw * 4u64 * 8u64 + 64u64 < 0x100000u64 &&
+     (mcuw * h) * (mcuh * v) * 128u64 < 0x2000000000u64 &&
+     38656u64 + 3u64 * 0x1000000u64 + 3u64 * 0x100000u64 + 3u64 * 0x2000000000u64 < 0x10000000000u64)
+  proof by bv
+
 inline fun bytesPerPixel(fmt: U64): U64 = if (fmt == FMT_RGB) { 3u64 } else if (fmt == FMT_RGBA) { 4u64 } else { 1u64 }
 
 // The output size of the image in a format.
-inline fun outSize(info: &Array<U64, 96>, fmt: U64): U64 = info[I_W] * info[I_H] * bytesPerPixel(fmt)
+inline fun outSize(info: &Array<U64, 96>, fmt: U64): U64 = (info[I_W] & 0xFFFFu64) *% (info[I_H] & 0xFFFFu64) *% bytesPerPixel(fmt)
 
-// n bytes from ws[s..] to ws[d..] (d < s or disjoint), 16 at a time; both ranges rounded up
-// to 16 must lie inside ws.
+// n bytes from ws[s..] to ws[d..] (d < s, or disjoint), 16 at a time and then singly.
 fun copyWithin(ws: &mut Bytes, d: U64, s: U64, n: U64) {
-  val nn = roundUp16(if (n > 0x100000u64) { 0x100000u64 } else { n })
   var i = 0u64
-  while (i <= nn && nn - i >= 16u64 && s <= ws.len && nn <= ws.len - s && d <= ws.len && nn <= ws.len - d) decreases (nn - i) {
+  while (i <= n && n - i >= 16u64 && s <= ws.len && n <= ws.len - s && d <= ws.len && n <= ws.len - d) decreases (n - i) {
     Vec<U8, 16>.loadLe(ws, s + i).storeLe(ws, d + i)
     i = i + 16u64
   }
+  if (n > 0x1000000u64) { return }
+  for (j in i until n) { put8(ws, d +% j, at8(ws, s +% j)) }
 }
 
 // Component c's quantization table, as it is now, becomes the table of its blocks (the
@@ -123,9 +135,9 @@ fun latchQuant(ws: &mut Bytes, info: &mut Array<U64, 96>, c: U64): U64 {
   val tq = info[compSlot(c, C_TQ)] & 3u64
   if (((info[I_QDEF] >> tq) & 1u64) == 0u64) { return ERR_NO_TABLE }
   for (k in 0u64 until 64u64) {
-    val q = ws.loadLe16(W_QT + (tq << 7) + (k << 1))
-    ws.storeLe16(W_QZ + ((c & 3u64) << 7) + (k << 1), q)
-    ws.storeLe16(W_QN + ((c & 3u64) << 7) + (zigzag(k) << 1), q)
+    val q = ws.loadLe16(W_QT + (tq << 7) + ((k & 63u64) << 1))
+    ws.storeLe16(W_QZ + ((c & 3u64) << 7) + ((k & 63u64) << 1), q)
+    ws.storeLe16(W_QN + ((c & 3u64) << 7) + ((zigzag(k) & 63u64) << 1), q)
   }
   info[I_LATCHED] = info[I_LATCHED] | (1u64 << (c & 3u64))
   0u64
@@ -142,16 +154,16 @@ fun compRow(ws: &mut Bytes, info: &Array<U64, 96>, L: &Array<U64, 32>, c: U64, m
   if (vx == 0u64 || vx > 4u64) { return 0u64 }
   val cw = info[compSlot(c, C_CW)]
   val ch = info[compSlot(c, C_CH)]
-  val strip = L[L_STRIP + (c & 3u64)]
-  val stride = L[L_STRIDE + (c & 3u64)]
-  val line = L[L_LINE + (c & 3u64)] +% 16u64
+  val strip = L[(L_STRIP + (c & 3u64)) & 31u64]
+  val stride = L[(L_STRIDE + (c & 3u64)) & 31u64]
+  val line = L[(L_LINE + (c & 3u64)) & 31u64] +% 16u64
   if (ch == 0u64 || ch > 0x10000u64 || stride > 0x100000u64) { return 0u64 }
-  // sample row r is strip row r + 2 - 8 v m
-  val base = 8u64 * v * m
+  // sample row r is strip row r + 2 - 8 v m (m and y are below 2^16: no wrap)
+  val base = 8u64 *% v *% m
   val cy = y / vx
   val up = upMethod(info, c)
-  if (cy + 2u64 < base || cy + 2u64 - base >= 8u64 * v + 2u64) { return 0u64 }
-  val near = strip +% (cy + 2u64 - base) *% stride +% 16u64
+  if (cy +% 2u64 < base || cy +% 2u64 -% base >= 8u64 *% v +% 2u64) { return 0u64 }
+  val near = strip +% (cy +% 2u64 -% base) *% stride +% 16u64
   if (up == UP_NONE) { return near }
   if (up == UP_H2V1) {
     h2v1Fancy(ws, near, line, cw)
@@ -164,9 +176,9 @@ fun compRow(ws: &mut Bytes, info: &Array<U64, 96>, L: &Array<U64, 32>, c: U64, m
   // the next nearest row: above for the upper output row of a pair, below for the lower;
   // at the image's edges it is the nearest row itself
   val upper = (y & 1u64) == 0u64
-  val fy = if (upper) { if (cy == 0u64) { 0u64 } else { cy - 1u64 } } else { if (cy + 1u64 >= ch) { cy } else { cy + 1u64 } }
-  if (fy + 2u64 < base || fy + 2u64 - base >= 8u64 * v + 2u64) { return 0u64 }
-  val far = strip +% (fy + 2u64 - base) *% stride +% 16u64
+  val fy = if (upper) { if (cy == 0u64) { 0u64 } else { cy -% 1u64 } } else { if (cy +% 1u64 >= ch) { cy } else { cy +% 1u64 } }
+  if (fy +% 2u64 < base || fy +% 2u64 -% base >= 8u64 *% v +% 2u64) { return 0u64 }
+  val far = strip +% (fy +% 2u64 -% base) *% stride +% 16u64
   if (up == UP_H1V2) { h1v2Fancy(ws, near, far, line, cw, if (upper) { 1u64 } else { 2u64 }) } else { h2v2Fancy(ws, near, far, line, cw) }
   line
 }
@@ -187,7 +199,7 @@ fun emitRows(dst: &mut Bytes, ws: &mut Bytes, info: &Array<U64, 96>, L: &Array<U
       o1 = compRow(ws, info, L, 1u64, m, y)
       o2 = compRow(ws, info, L, 2u64, m, y)
     }
-    colorRow(dst, y * w * bpp, ws, o0, o1, o2, w, if (one) { 1u64 } else { 3u64 }, ycc, fmt)
+    colorRow(dst, y *% w *% bpp, ws, o0, o1, o2, w, if (one) { 1u64 } else { 3u64 }, ycc, fmt)
   }
 }
 
@@ -200,17 +212,17 @@ fun finishMcuRow(dst: &mut Bytes, ws: &mut Bytes, info: &Array<U64, 96>, L: &Arr
   val lag = L[L_LAG]
   if (maxV == 0u64 || maxV > 4u64 || m > 0xFFFFu64 || h > 0xFFFFu64 || lag > 2u64) { return }
   val mh = 8u64 * maxV
-  val y0 = if (m == 0u64) { 0u64 } else { m * mh - lag }
-  var y1 = (m + 1u64) * mh - lag
+  val y0 = if (m == 0u64) { 0u64 } else { m *% mh -% lag }
+  var y1 = (m +% 1u64) *% mh -% lag
   if (y1 > h || m + 1u64 >= mcuh) { y1 = h }
   emitRows(dst, ws, info, L, m, y0, y1, fmt)
   val ycc = L[L_YCC] != 0u64
   for (c in 0u64 until info[I_NC]) {
     if (c < 3u64 && compNeeded(c, fmt, ycc)) {
       val v = info[compSlot(c, C_V)]
-      val strip = L[L_STRIP + c]
-      val stride = L[L_STRIDE + c]
-      if (v >= 1u64 && v <= 4u64 && stride <= 0x100000u64) { copyWithin(ws, strip, strip +% 8u64 * v * stride, 2u64 * stride) }
+      val strip = L[(L_STRIP + c) & 31u64]
+      val stride = L[(L_STRIDE + c) & 31u64]
+      if (v >= 1u64 && v <= 4u64 && stride <= 0x100000u64) { copyWithin(ws, strip, strip +% 8u64 *% v *% stride, 2u64 *% stride) }
     }
   }
 }
@@ -225,16 +237,16 @@ fun stripBlocks(info: &Array<U64, 96>, L: &Array<U64, 32>, fmt: U64, bd: &mut Ar
     val h = info[compSlot(c, C_H)]
     val v = info[compSlot(c, C_V)]
     if (h > 4u64 || v > 4u64 || c > 2u64) { return 0u64 }
-    val strip = L[L_STRIP + c]
-    val stride = L[L_STRIDE + c]
+    val strip = L[(L_STRIP + c) & 31u64]
+    val stride = L[(L_STRIDE + c) & 31u64]
     for (by in 0u64 until v) {
       for (bx in 0u64 until h) {
         if (j >= 10u64) { return 0u64 }
         bd[j * 6u64 + BD_COMP] = c
-        bd[j * 6u64 + BD_DC] = htBase(htIndex(0u64, info[scompSlot(i, 1u64)]))
-        bd[j * 6u64 + BD_AC] = htBase(htIndex(1u64, info[scompSlot(i, 2u64)]))
-        bd[j * 6u64 + BD_Q] = W_QZ + (c << 7)
-        bd[j * 6u64 + BD_OFF] = strip +% (2u64 + by * 8u64) *% stride +% 16u64 +% bx * 8u64
+        bd[j * 6u64 + BD_DC] = htIndex(0u64, info[scompSlot(i, 1u64)])
+        bd[j * 6u64 + BD_AC] = htIndex(1u64, info[scompSlot(i, 2u64)])
+        bd[j * 6u64 + BD_Q] = c
+        bd[j * 6u64 + BD_OFF] = strip +% (2u64 +% by *% 8u64) *% stride +% 16u64 +% bx *% 8u64
         bd[j * 6u64 + BD_STEP] = if (compNeeded(c, fmt, ycc)) { h * 8u64 } else { 0u64 }
         j = j + 1u64
       }
