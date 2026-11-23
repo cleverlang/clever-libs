@@ -114,7 +114,14 @@ def encode(rng, w, h, ct, depth, interlace, style, opts):
                 x = x0 + px * dx
                 samples.extend(rows[y][x * ch:(x + 1) * ch])
             line = pack_row(samples, depth)
-            ft = ftc % 5 if opts["filters"] == "cycle" else rng.randint(0, 4)
+            if opts["filters"] == "cycle":
+                ft = ftc % 5
+            elif opts["filters"] == "avgpaeth":
+                # runs of Average and Paeth rows, mixed (the decoder's multi-row path), with
+                # an occasional other filter breaking a run
+                ft = rng.choice([3, 4]) if rng.random() < 0.95 else rng.randint(0, 2)
+            else:
+                ft = rng.randint(0, 4)
             ftc += 1
             raw.append(ft)
             raw += filter_row(ft, line, prev, bpp)
@@ -200,6 +207,27 @@ def main():
                         feats += [k for k in ("trns", "suggested_plte", "anc_early", "anc_mid", "anc_late") if opts[k]]
                         manifest.append(name + " " + " ".join(feats))
                         n += 1
+    # Average/Paeth runs at widths around each multi-row group (16, 4 and 2 rows: widths
+    # where a row has R - 1, R and R + 1 pixels), after the images above so they keep their
+    # bytes
+    ap_dims = [(1, 40), (2, 40), (3, 40), (4, 40), (5, 40), (15, 40), (16, 40), (17, 40), (31, 70), (64, 37)]
+    if not quick:
+        ap_dims += [(257, 50), (1000, 33)]
+    for ct, depths in DEPTHS.items():
+        for depth in depths:
+            for interlace in (0, 0, 1):
+                for (w, h) in ap_dims:
+                    opts = {"filters": "avgpaeth", "ftstart": 0, "level": rng.randint(0, 9),
+                            "strategy": strategies[rng.randrange(5)], "wbits": 15,
+                            "idat": 1 if rng.random() < 0.5 else 2,
+                            "npal": rng.randint(1, 1 << depth) if ct == 3 else 0,
+                            "trns": ct in (0, 2, 3) and rng.random() < 0.5}
+                    data = encode(rng, w, h, ct, depth, interlace, rng.randrange(3), opts)
+                    name = f"c{ct}d{depth}i{interlace}_{w}x{h}_{n}"
+                    with open(os.path.join(outdir, "png", name + ".png"), "wb") as f:
+                        f.write(data)
+                    manifest.append(f"{name} ct={ct} depth={depth} interlace={interlace} size={w}x{h} filters=avgpaeth")
+                    n += 1
     with open(os.path.join(outdir, "manifest.txt"), "w") as f:
         f.write("\n".join(manifest) + "\n")
     print(f"corpus: {n} PNGs in {outdir}/png")

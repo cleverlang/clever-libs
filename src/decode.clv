@@ -89,13 +89,18 @@ fun rowsPlain(dst: &mut Bytes, ws: &mut Bytes, g: Geo, filt: U64, fmt: U64): U64
   val padMask = if (used == 0u64) { 255u8 } else { (0xFF00u64 >> used).truncU8() }
   var at = filt
   var o = 0u64
+  // rows before `done` were reconstructed by waveRows (runs of Average/Paeth rows)
+  var done = 0u64
   for (y in 0u64 until g.h) {
     if (at > ws.len || rb + 1u64 > ws.len - at) { return ERR_IMAGE_SIZE }
     if (o > dst.len || orb > dst.len - o) { return ERR_DST_TOO_SMALL }
     val ft = ws[at].toU64()
     if (ft > 4u64) { return ERR_FILTER_TYPE }
     val prev = if (y == 0u64 || at < rb) { at + 1u64 } else { at - rb }
-    unfilterRow(ws, at + 1u64, prev, rb, g.bpp, ft, y == 0u64)
+    if (y >= done) {
+      val k = if (y > 0u64 && (ft == 3u64 || ft == 4u64)) { waveRows(ws, at + 1u64, rb + 1u64, rb, g.bpp, g.h -% y) } else { 0u64 }
+      if (k > 0u64) { done = y +% k } else { unfilterRow(ws, at + 1u64, prev, rb, g.bpp, ft, y == 0u64) }
+    }
     if (fmt == FMT_RAW) {
       if (checkIdx && badIndex(ws.sub(at + 1u64, rb), w, g.d, g.nPal)) { return ERR_PALETTE_INDEX }
       if (rb > dst.len - o) { return ERR_DST_TOO_SMALL }

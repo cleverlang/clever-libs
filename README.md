@@ -11,8 +11,9 @@ with a C ABI and to WebAssembly 2.0, through LLVM or Clever's verified direct em
   - the stored layout (libpng's default output);
   - RGBA8 (`png_set_expand` + `strip_16` + `gray_to_rgb` + `add_alpha`).
 
-  This holds on 1,148 generated PNGs (every color type, bit depth, filter, interlace, IDAT
-  split, tRNS/PLTE case and window size) and 3,457 real PNGs shipped with macOS.
+  This holds on 1,688 generated PNGs (every color type, bit depth, filter, interlace, IDAT
+  split, tRNS/PLTE case and window size) and 19,999 of 20,000 real PNGs from macOS and its
+  applications (the other one has 97 KB after IEND, which Clever rejects: a strict rule).
 - **Strict.** Clever also rejects what the specifications forbid but libpng tolerates: bad
   ancillary CRCs, misordered or invalid chunks, out-of-range palette indices, and a zlib
   stream that is invalid, too long or carries a bad Adler-32 after the last row
@@ -21,16 +22,17 @@ with a C ABI and to WebAssembly 2.0, through LLVM or Clever's verified direct em
   - mutated PNGs against libpng, where every Clever-only rejection must be a strict rule;
   - mutated zlib and raw DEFLATE streams against zlib;
   - random images through the encoder and back through libpng.
-- **Proven laws.** 22 laws are proven by the Clever kernel and 1 is tested: Paeth (both the
-  scalar and the 8-bit vector form equal the specification), Adler-32's overflow bounds,
-  the CRC tables, Huffman canonical order and table packing, the RFC 1951 tables, the
-  overflow-safe image geometry, and Adam7 coverage.
+- **Proven laws.** 23 laws are proven by the Clever kernel and 1 is tested: Paeth (both the
+  scalar and the 8-bit vector form equal the specification), the vector Average, Adler-32's
+  overflow bounds, the CRC tables, Huffman canonical order and table packing, the RFC 1951
+  tables, the overflow-safe image geometry, and Adam7 coverage.
 - **Speed.** BENCHMARKS.md compares against libpng 1.6.59 + zlib 1.2.12, the Rust `png`
   crate, `flate2` and `fdeflate`, and the two wasm routes, with every win and loss.
-  - **Decode (Round 1, Apple M5 Max):**
-    - median 1.13× libpng; 9 of 16 images faster, 3 ties, 4 slower (0.89–0.96, all large
-      Average/Paeth images);
-    - Rust `png` is faster on every image (Clever at 0.40–0.98 of its speed).
+  - **Decode (Round 2, Apple M5 Max):**
+    - faster than libpng on all 16 images: 1.11–2.25×, median 1.64× (Round 1: 1.13×, with
+      4 losses);
+    - against Rust `png`: 7 faster (up to 1.53×), 2 ties, 7 slower (0.40–0.93: indexed
+      images, UI images of mostly Up rows, the photographs); median 0.99.
   - **Encode:**
     - level 1 is 1.4–5.2× libpng;
     - level 6 is 0.76–3.1× libpng, slower on photographs.

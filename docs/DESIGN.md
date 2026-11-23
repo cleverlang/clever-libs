@@ -91,6 +91,24 @@ tRNS colors are matched against the full stored samples before scaling.
   form moved lanes through general registers.
 - **Paeth**: four (or three) channel chains in scalar code, with the branch-free predictor
   of law `paeth_spec`.
+- **Runs of Average and Paeth rows (since Round 2):** `waveRows` reconstructs R consecutive
+  rows together in one 16-byte vector, row r one pixel behind row r − 1 (a wavefront). Each
+  row is a dependency chain, but different rows only meet through the row above: row r's b
+  is row r − 1's result from the previous step, and its c is that step's b.
+  - R is 16 rows for 1 byte per pixel, 4 rows for 2–4 bytes, and 2 rows for 6 and 8 bytes.
+    A lane group (1, 4 or 8 bytes) is at least one pixel.
+  - In a group wider than the pixel, the extra lanes are stored back as loaded.
+  - The R − 1 pixels before and after the wavefront are done one at a time.
+  - Average-only, Paeth-only and mixed groups are separate loops, so Average does not wait on
+    the Paeth chain.
+  - The predictors are the encoder's (law `paeth8_spec`) and `avg16` (law `avg_floor`).
+  - Non-interlaced images only. Other rows, first rows and Adam7 passes go row by row as
+    above.
+  - Not for Average-only groups at 3 bytes per pixel: there each 4-byte group carries a
+    wasted byte, and the single-row loop was 11% faster natively (10–22% in wasm) on
+    photo-1920x1080-rgb.
+  - Decoding GluedPaper went from 0.95× to 1.64× libpng and tap_sheet from 0.89× to 1.86×
+    (BENCHMARKS.md, Round 2).
 
 ## Encoding
 
@@ -167,7 +185,7 @@ rejection is one of them.
 
 ## What is proven, what is tested
 
-Proven by the Clever kernel (`clever prove`, no `sorry`, 22 laws):
+Proven by the Clever kernel (`clever prove`, no `sorry`, 23 laws):
 
 | Law | File | Says |
 |---|---|---|
@@ -183,6 +201,7 @@ Proven by the Clever kernel (`clever prove`, no `sorry`, 22 laws):
 | `adam7_pass_cover`, `adam7_tables` | chunks | each Adam7 pass covers exactly its pixels |
 | `paeth_spec`, `paeth_is_input` | filter | the branch-free Paeth equals ISO/IEC 15948 §9.4's, and is one of its inputs |
 | `paeth8_spec` | filter | the 8-bit (vector-lane) Paeth equals it too |
+| `avg_floor` | filter | the carry-free floor average of two bytes (the vector Average) is (a + b) / 2 |
 
 Tested, not proven (`tests/tested_laws.txt`): `crc_seg_shift`, which says the CRC
 combine constant is x^(2^14) mod P. It has no inputs, so the interpreter's run is a
@@ -195,7 +214,9 @@ complete check, but both kernels exhaust memory on its 14 unrolled GF(2) product
   fragment).
 
 The tests are:
-- byte-for-byte agreement with libpng on 1,148 generated PNGs and 3,457 real ones;
+- byte-for-byte agreement with libpng on 1,688 generated PNGs (540 of them runs of
+  Average/Paeth rows at widths around each wavefront's R) and 19,999 of 20,000 real ones (the
+  other one has 97 KB after IEND: strict rule 2);
 - 12,084 zlib streams;
 - 2,240 compressed streams decoded by zlib;
 - the encoder's round trips through libpng;
@@ -221,7 +242,10 @@ The tests are:
 - **Signed integers are outside the bit-blaster's fragment.** The Paeth specification is
   written on U32 with every quantity offset by 256.
 - **SLP vectorization can hurt.** clang turned the scalar 4-channel Average loop into lane
-  moves on the dependency chain (slower). Explicit `Vec` code avoided it; LLVM did not form
+  moves on the dependency chain (slower). It does the same to the 4-channel Paeth: GluedPaper's
+  Paeth rows took 54 ms, against 37–43 ms for the same C with `-fno-slp-vectorize` (Round 2). A
+  dependency chain one row long cannot be fixed per row under default flags; the wavefront
+  gives the vector R independent chains instead. Explicit `Vec` code avoided it; LLVM did not form
   a halving add from `(a & b) + ((a ^ b) >> 1)` after reassociating it.
 - **Closed claims can still blow up** in both kernels when a value is used twice per
   unrolled step (the GF(2) product).

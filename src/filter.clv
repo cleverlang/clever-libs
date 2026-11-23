@@ -267,6 +267,233 @@ fun unfilterRow(b: &mut Bytes, cur: U64, prev: U64, n: U64, bpp: U64, ft: U64, f
   else if (ft == 4u64) { paethRow(b, cur, prev, n, bpp) }
 }
 
+// ---------------------------------------------------------------- several rows at once
+//
+// Average and Paeth take the byte just reconstructed, so a row is one chain of dependent
+// steps, and a vector of one row's pixels has to wait on itself. Different rows are
+// independent but for the row above: row r's pixel x needs row r - 1's pixels x - 1 and x.
+// waveRows runs R consecutive Average/Paeth rows together in one Vec<U8, 16>, each row one
+// pixel behind the row above (a wavefront).
+//
+// - Lanes [rG, rG + G) hold row r's pixel t - r at step t. G is the lane group: 1 byte for
+//   bpp 1 (R = 16 rows), 4 bytes for bpp 2..4 (R = 4) and 8 bytes for bpp 6 and 8 (R = 2).
+// - At step t, a is the previous step's result. b is the previous step's result moved up
+//   one group, with row 0's taken from the row above the group. c is the previous step's b.
+// - A group wider than the pixel (bpp 2, 3, 6) loads and stores G bytes. The lanes past the
+//   pixel compute nothing useful and are stored back as they were loaded: the start of the
+//   pixel to their right, not reconstructed yet. They only ever feed the same lanes of other
+//   groups.
+// - The R - 1 pixels the wavefront has not reached at the start, and those it leaves at the
+//   end, are reconstructed one at a time (wavePixel), in an order that respects the same
+//   dependencies.
+// The predictors are those of the encoder's predict16 (Paeth: law paeth8_spec lane by lane)
+// and avg16 (law avg_floor).
+
+inline fun avg16(a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U8, 16> = (a & b) +% ((a ^ b) >> 1)
+
+// The floor average without a carry out of the byte (avg16's lanes).
+law avg_floor(a: U8, b: U8): ((a & b) +% ((a ^ b) >> 1)).toU32() == (a.toU32() + b.toU32()) >> 1
+  proof by bv
+
+// mode 0: every row Average; 1: every row Paeth; else Paeth in the lanes of pm.
+inline fun wavePred(mode: U64, pm: Vec<U8, 16>, a: Vec<U8, 16>, b: Vec<U8, 16>, c: Vec<U8, 16>): Vec<U8, 16> =
+  if (mode == 0u64) { avg16(a, b) }
+  else if (mode == 1u64) { predict16(4u64, a, b, c) }
+  else { blend(pm, predict16(4u64, a, b, c), avg16(a, b)) }
+
+// Pixel x of the row at b[row..] (the row above at b[up..]), Average or Paeth, one byte at a
+// time. Bytes outside b are left alone (the callers' ranges are inside).
+fun wavePixel(b: &mut Bytes, row: U64, up: U64, x: U64, bpp: U64, isPaeth: Bool) {
+  for (k in 0u64 until bpp) {
+    val i = row +% x *% bpp +% k
+    val j = up +% x *% bpp +% k
+    if (i < b.len && j < b.len) {
+      val a = if (x > 0u64 && i -% bpp < b.len) { b[i -% bpp].toU32() } else { 0u32 }
+      val c = if (x > 0u64 && j -% bpp < b.len) { b[j -% bpp].toU32() } else { 0u32 }
+      val u = b[j].toU32()
+      val p = if (isPaeth) { paeth(a, u, c) } else { (a + u) >> 1 }
+      b[i] = b[i] +% p.truncU8()
+    }
+  }
+}
+
+// The R - 1 pixels before the wavefront (row r: pixels 0 .. R - 2 - r) and the R - 1 after it
+// (row r: the last r), rows in order. pm: bit r set when row r is Paeth.
+fun waveEdge(b: &mut Bytes, cur: U64, stride: U64, np: U64, bpp: U64, R: U64, pm: U64, after: Bool) {
+  if (R > 16u64 || cur < stride) { return }
+  for (r in 0u64 until R) {
+    val row = cur +% r *% stride
+    val up = row -% stride
+    val isP = ((pm >> (r & 15u64)) & 1u64) == 1u64
+    if (after) {
+      for (k in 0u64 until r) { wavePixel(b, row, up, np -% r +% k, bpp, isP) }
+    } else {
+      for (x in 0u64 until R - 1u64 - r) { wavePixel(b, row, up, x, bpp, isP) }
+    }
+  }
+}
+
+// G = 4: rows r = 0..3 at b[cur + r stride..], n = np bpp bytes each (bpp 2, 3 or 4).
+fun wave4(b: &mut Bytes, cur: U64, stride: U64, np: U64, bpp: U64, pm: U64) {
+  if (b.len < 4u64 || cur < stride || bpp < 2u64 || bpp > 4u64 || np < 4u64) { return }
+  waveEdge(b, cur, stride, np, bpp, 4u64, pm, false)
+  val lim = b.len - 4u64
+  val mode = if ((pm & 15u64) == 0u64) { 0u64 } else if ((pm & 15u64) == 15u64) { 1u64 } else { 2u64 }
+  val pmv = Vec<U8, 16>.from(Vec<U32, 4>(if ((pm & 1u64) != 0u64) { 0xFFFFFFFFu32 } else { 0u32 },
+    if ((pm & 2u64) != 0u64) { 0xFFFFFFFFu32 } else { 0u32 }, if ((pm & 4u64) != 0u64) { 0xFFFFFFFFu32 } else { 0u32 },
+    if ((pm & 8u64) != 0u64) { 0xFFFFFFFFu32 } else { 0u32 }))
+  // the lanes of a group that hold the pixel
+  val live = if (bpp == 4u64) { 0xFFFFFFFFu32 } else if (bpp == 3u64) { 0x00FFFFFFu32 } else { 0x0000FFFFu32 }
+  val keep = Vec<U8, 16>.from(Vec<U32, 4>(live, live, live, live))
+  // the state at t = 3: row r's pixel 2 - r (a) and the pixel above it (c); none for row 3
+  val x0 = 2u64 *% bpp
+  val x1 = bpp
+  var A = Vec<U8, 16>.from(Vec<U32, 4>(
+    if (cur +% x0 <= lim) { b.loadLe32(cur +% x0) } else { 0u32 },
+    if (cur +% stride +% x1 <= lim) { b.loadLe32(cur +% stride +% x1) } else { 0u32 },
+    if (cur +% 2u64 *% stride <= lim) { b.loadLe32(cur +% 2u64 *% stride) } else { 0u32 }, 0u32)) & keep
+  var C = Vec<U8, 16>.from(Vec<U32, 4>(
+    if (cur -% stride +% x0 <= lim) { b.loadLe32(cur -% stride +% x0) } else { 0u32 },
+    if (cur +% x1 <= lim) { b.loadLe32(cur +% x1) } else { 0u32 },
+    if (cur +% stride <= lim) { b.loadLe32(cur +% stride) } else { 0u32 }, 0u32)) & keep
+  // row r's pixel t - r is at p_r = cur + r stride + (t - r) bpp; the row above row 0's at pu
+  var t = 3u64
+  var p0 = cur +% 3u64 *% bpp
+  var p1 = cur +% stride +% 2u64 *% bpp
+  var p2 = cur +% 2u64 *% stride +% bpp
+  var p3 = cur +% 3u64 *% stride
+  var pu = p0 -% stride
+  while (t < np && p0 <= lim && p1 <= lim && p2 <= lim && p3 <= lim && pu <= lim) decreases (np - t) {
+    val X = Vec<U8, 16>.from(Vec<U32, 4>(b.loadLe32(p0), b.loadLe32(p1), b.loadLe32(p2), b.loadLe32(p3)))
+    val top = Vec<U8, 16>.from(Vec<U32, 4>(b.loadLe32(pu), 0u32, 0u32, 0u32))
+    val B = shuffle2(A, top, 16, 17, 18, 19, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+    val O = blend(keep, X +% wavePred(mode, pmv, A, B, C), X)
+    val o = Vec<U32, 4>.from(O)
+    b.storeLe32(p0, o.lane(0))
+    b.storeLe32(p1, o.lane(1))
+    b.storeLe32(p2, o.lane(2))
+    b.storeLe32(p3, o.lane(3))
+    A = O
+    C = B
+    p0 = p0 +% bpp
+    p1 = p1 +% bpp
+    p2 = p2 +% bpp
+    p3 = p3 +% bpp
+    pu = pu +% bpp
+    t = t + 1u64
+  }
+  waveEdge(b, cur, stride, np, bpp, 4u64, pm, true)
+}
+
+// G = 1: rows r = 0..15 at b[cur + r stride..], np bytes each (bpp 1). The lanes go through
+// a 16-byte local array: row r's byte t - r at b[cur + r stride + t - r].
+fun wave1(b: &mut Bytes, cur: U64, stride: U64, np: U64, pm: U64) {
+  if (cur < stride || np < 16u64) { return }
+  waveEdge(b, cur, stride, np, 1u64, 16u64, pm, false)
+  val mode = if ((pm & 0xFFFFu64) == 0u64) { 0u64 } else if ((pm & 0xFFFFu64) == 0xFFFFu64) { 1u64 } else { 2u64 }
+  var pa = [0u8; 16]
+  var aa = [0u8; 16]
+  var ca = [0u8; 16]
+  var base = [0u64; 16]
+  for (r in 0u64 until 16u64) {
+    pa[r] = if (((pm >> r) & 1u64) == 1u64) { 255u8 } else { 0u8 }
+    // row r's byte at t: base[r] + t
+    base[r] = cur +% r *% stride -% r
+    if (r < 15u64) {
+      val i = cur +% r *% stride +% 14u64 -% r
+      aa[r] = if (i < b.len) { b[i] } else { 0u8 }
+      ca[r] = if (i -% stride < b.len) { b[i -% stride] } else { 0u8 }
+    }
+  }
+  val pmv = Vec<U8, 16>.loadLe(pa, 0u64)
+  var A = Vec<U8, 16>.loadLe(aa, 0u64)
+  var C = Vec<U8, 16>.loadLe(ca, 0u64)
+  var xa = [0u8; 16]
+  var oa = [0u8; 16]
+  val up = cur -% stride
+  for (t in 15u64 until np) {
+    for (r in 0u64 until 16u64) {
+      val i = base[r] +% t
+      xa[r] = if (i < b.len) { b[i] } else { 0u8 }
+    }
+    val X = Vec<U8, 16>.loadLe(xa, 0u64)
+    val u = up +% t
+    val top = Vec<U8, 16>.splat(if (u < b.len) { b[u] } else { 0u8 })
+    val B = shuffle2(A, top, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
+    val O = X +% wavePred(mode, pmv, A, B, C)
+    O.storeLe(oa, 0u64)
+    for (r in 0u64 until 16u64) {
+      val i = base[r] +% t
+      if (i < b.len) { b[i] = oa[r] }
+    }
+    A = O
+    C = B
+  }
+  waveEdge(b, cur, stride, np, 1u64, 16u64, pm, true)
+}
+
+// G = 8: rows 0 and 1 at b[cur..] and b[cur + stride..], np bpp bytes each (bpp 6 or 8).
+fun wave8(b: &mut Bytes, cur: U64, stride: U64, np: U64, bpp: U64, pm: U64) {
+  if (b.len < 8u64 || cur < stride || (bpp != 6u64 && bpp != 8u64) || np < 2u64) { return }
+  waveEdge(b, cur, stride, np, bpp, 2u64, pm, false)
+  val lim = b.len - 8u64
+  val mode = if ((pm & 3u64) == 0u64) { 0u64 } else if ((pm & 3u64) == 3u64) { 1u64 } else { 2u64 }
+  val pmv = Vec<U8, 16>.from(Vec<U64, 2>(if ((pm & 1u64) != 0u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 },
+    if ((pm & 2u64) != 0u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }))
+  val live = if (bpp == 8u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0x0000FFFFFFFFFFFFu64 }
+  val keep = Vec<U8, 16>.from(Vec<U64, 2>(live, live))
+  // at t = 1: row 0's pixel 0 and the pixel above it; nothing for row 1
+  var A = Vec<U8, 16>.from(Vec<U64, 2>(if (cur <= lim) { b.loadLe64(cur) } else { 0u64 }, 0u64))
+  var C = Vec<U8, 16>.from(Vec<U64, 2>(if (cur -% stride <= lim) { b.loadLe64(cur -% stride) } else { 0u64 }, 0u64))
+  var t = 1u64
+  var p0 = cur +% bpp
+  var p1 = cur +% stride
+  var pu = p0 -% stride
+  while (t < np && p0 <= lim && p1 <= lim && pu <= lim) decreases (np - t) {
+    val X = Vec<U8, 16>.from(Vec<U64, 2>(b.loadLe64(p0), b.loadLe64(p1)))
+    val top = Vec<U8, 16>.from(Vec<U64, 2>(b.loadLe64(pu), 0u64))
+    val B = shuffle2(A, top, 16, 17, 18, 19, 20, 21, 22, 23, 0, 1, 2, 3, 4, 5, 6, 7)
+    val O = blend(keep, X +% wavePred(mode, pmv, A, B, C), X)
+    val o = Vec<U64, 2>.from(O)
+    b.storeLe64(p0, o.lane(0))
+    b.storeLe64(p1, o.lane(1))
+    A = O
+    C = B
+    p0 = p0 +% bpp
+    p1 = p1 +% bpp
+    pu = pu +% bpp
+    t = t + 1u64
+  }
+  waveEdge(b, cur, stride, np, bpp, 2u64, pm, true)
+}
+
+// Rows y.. of the plain image at b[cur..] (row y's first byte; rows `stride` apart, `rb`
+// bytes each, its row above at cur - stride), when the next R rows are all Average or Paeth
+// and the wavefront fits: they are reconstructed, and the number of rows done is returned
+// (0: nothing done, the caller goes row by row). `left` rows remain from y on.
+fun waveRows(b: &mut Bytes, cur: U64, stride: U64, rb: U64, bpp: U64, left: U64): U64 {
+  val R = if (bpp == 1u64) { 16u64 } else if (bpp >= 2u64 && bpp <= 4u64) { 4u64 } else if (bpp == 6u64 || bpp == 8u64) { 2u64 } else { 0u64 }
+  if (R == 0u64 || left < R || stride != rb +% 1u64 || rb > 0x100000000u64 || cur < stride || bpp == 0u64) { return 0u64 }
+  val np = rb / bpp
+  if (np < R || np *% bpp != rb) { return 0u64 }
+  // everything read or written: [cur - stride, cur + (R - 1) stride + rb + 8)
+  if (cur > b.len || (R - 1u64) *% stride +% rb +% 8u64 > b.len - cur) { return 0u64 }
+  var pm = 0u64
+  for (r in 0u64 until R) {
+    val i = cur +% r *% stride -% 1u64
+    val ft = if (i < b.len) { b[i] } else { 0u8 }
+    if (ft != 3u8 && ft != 4u8) { return 0u64 }
+    if (ft == 4u8) { pm = pm | (1u64 << (r & 15u64)) }
+  }
+  // at 3 bytes a pixel a lane group carries a wasted byte, and Average alone is cheap enough
+  // that the single-row loop wins (photo-1920x1080-rgb: 11% faster natively, 10-22% in wasm)
+  if (bpp == 3u64 && pm == 0u64) { return 0u64 }
+  if (R == 16u64) { wave1(b, cur, stride, np, pm) }
+  else if (R == 4u64) { wave4(b, cur, stride, np, bpp, pm) }
+  else { wave8(b, cur, stride, np, bpp, pm) }
+  R
+}
+
 // ---------------------------------------------------------------- filtering (the encoder)
 //
 // The encoder knows every pixel, so all five filters are lanewise: 16 bytes a step, with
