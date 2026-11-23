@@ -48,8 +48,13 @@ fun pikeFind(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64,
 // the empty string can match, a match that ends inside the encoding of a scalar value is
 // skipped: the search starts again one byte later, until a match ends on a boundary or
 // there is none (regex-automata's util/empty.rs, skip_splits_fwd).
-fun findAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) {
-  if ((ph(prog, H_PROPS) & PR_UTF8EMPTY) == 0u64) { return findAtCore(prog, hay, start, ws) }
+// (A small inline dispatch, so each caller reaches findAtCore directly, as before Unicode
+// mode: an out-of-line wrapper cost every find_next call a few nanoseconds.)
+inline fun findAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) =
+  if ((ph(prog, H_PROPS) & PR_UTF8EMPTY) == 0u64) { findAtCore(prog, hay, start, ws) } else { findSkipSplits(prog, hay, start, ws) }
+
+// findAt in UTF-8 mode when the empty string can match (skip_splits_fwd).
+fun findSkipSplits(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) {
   var at = start
   var fuel = hay.len +% 2u64
   while (fuel > 0u64) decreases (fuel) {
