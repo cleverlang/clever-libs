@@ -25,8 +25,15 @@ with a C ABI and to WebAssembly 2.0, through LLVM or Clever's verified direct em
   scalar and the 8-bit vector form equal the specification), Adler-32's overflow bounds,
   the CRC tables, Huffman canonical order and table packing, the RFC 1951 tables, the
   overflow-safe image geometry, and Adam7 coverage.
-- **Speed.** BENCHMARKS.md compares against libpng + zlib 1.2.12, the Rust `png` crate,
-  `flate2` and `fdeflate`, with every win and loss.
+- **Speed.** BENCHMARKS.md compares against libpng 1.6.59 + zlib 1.2.12, the Rust `png`
+  crate, `flate2` and `fdeflate`, and the two wasm routes, with every win and loss.
+  - **Decode (Round 1, Apple M5 Max):**
+    - median 1.13× libpng; 9 of 16 images faster, 3 ties, 4 slower (0.89–0.96, all large
+      Average/Paeth images);
+    - Rust `png` is faster on every image (Clever at 0.40–0.98 of its speed).
+  - **Encode:**
+    - level 1 is 1.4–5.2× libpng;
+    - level 6 is 0.76–3.1× libpng, slower on photographs.
 
 ## Layout
 

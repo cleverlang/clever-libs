@@ -112,7 +112,9 @@ sed 's/^int main(/static int pngcheck_main(/' tests/c/pngcheck.c > "$OUT/pngchec
 clang -O2 -w tests/c/expect.c "$OUT/pngcheck_lib.c" "$OUT/png.c" "${CC_PNG[@]}" -o "$OUT/expect"
 rm -rf "$OUT/wexp" && mkdir -p "$OUT/wexp"
 "$OUT/expect" "$OUT/wexp" "${IMAGES[@]}"
-node tests/wasm/check.mjs "$OUT/wexp" "$OUT/wnat" "$OUT/png.llvm.wasm,$OUT/png.direct.wasm" "${IMAGES[@]}"
+# --no-maglev: node 24.14.1 can hang at exit after printing both verdicts, its main thread in
+# Environment::Exit waiting on a worker stuck in MaglevCompiler::Compile (a macOS sample)
+node --no-maglev tests/wasm/check.mjs "$OUT/wexp" "$OUT/wnat" "$OUT/png.llvm.wasm,$OUT/png.direct.wasm" "${IMAGES[@]}"
 
 step "dist/ and clever.lock are current"
 tools/dist.sh "$OUT/dist" > /dev/null
