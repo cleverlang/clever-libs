@@ -22,8 +22,26 @@ fun utf8To16(dst: &mut Slice<U16>, src: &Bytes): U64 {
   for (step in 0u64 until n) {
     if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 16u64) { break }
     val x = Vec<U8, 16>.loadLe(src, i)
-    if (hi7(x)) {
-      // one character the scalar way, then back to the vectors
+    val len = if (hi7(x)) { win3Len(x) } else { 17u64 }
+    if (len == 17u64) {
+      // ASCII
+      widenLo(x).store(dst, o)
+      widenHi(x).store(dst, o + 8u64)
+      i = i + 16u64
+      o = o + 16u64
+    } else if (len != 0u64) {
+      // characters of 1 to 3 bytes: their code points, compacted
+      val (vlo, vhi) = win3Values(x)
+      val keep = win3Keep(x, len)
+      val mlo = maskLo(keep)
+      val mhi = maskHi(keep)
+      compact16(vlo, mlo).store(dst, o)
+      val o1 = o + min8(pop8(mlo))
+      compact16(vhi, mhi).store(dst, o1)
+      o = o1 + min8(pop8(mhi))
+      i = i + (if (len > 16u64) { 16u64 } else { len })
+    } else {
+      // anything else: one character the scalar way, then back to the vectors
       val r = utf8Next(src, i)
       if (isError(r)) { return r }
       val l = stepLen(r)
@@ -38,11 +56,6 @@ fun utf8To16(dst: &mut Slice<U16>, src: &Bytes): U64 {
         dst[o + 1u64] = surLo(cp).truncU16()
         o = o + 2u64
       }
-    } else {
-      widenLo(x).store(dst, o)
-      widenHi(x).store(dst, o + 8u64)
-      i = i + 16u64
-      o = o + 16u64
     }
   }
   utf8To16From(dst, src, i, o)
@@ -57,7 +70,23 @@ fun utf8To32(dst: &mut Slice<U32>, src: &Bytes): U64 {
   for (step in 0u64 until n) {
     if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 16u64) { break }
     val x = Vec<U8, 16>.loadLe(src, i)
-    if (hi7(x)) {
+    val len = if (hi7(x)) { win3Len(x) } else { 17u64 }
+    if (len != 17u64 && len != 0u64) {
+      // characters of 1 to 3 bytes: their code points, compacted, widened
+      val (vlo, vhi) = win3Values(x)
+      val keep = win3Keep(x, len)
+      val mlo = maskLo(keep)
+      val mhi = maskHi(keep)
+      val clo = compact16(vlo, mlo)
+      widen32Lo(clo).store(dst, o)
+      widen32Hi(clo).store(dst, o + 4u64)
+      val o1 = o + min8(pop8(mlo))
+      val chi = compact16(vhi, mhi)
+      widen32Lo(chi).store(dst, o1)
+      widen32Hi(chi).store(dst, o1 + 4u64)
+      o = o1 + min8(pop8(mhi))
+      i = i + (if (len > 16u64) { 16u64 } else { len })
+    } else if (len == 0u64) {
       val r = utf8Next(src, i)
       if (isError(r)) { return r }
       dst[o] = stepCp(r).truncU32()
@@ -80,14 +109,26 @@ fun utf8To32(dst: &mut Slice<U32>, src: &Bytes): U64 {
 
 // ---- UTF-8 → Latin-1 ------------------------------------------------------------------------
 
-fun utf8ToLatin1(dst: &mut Bytes, src: &Bytes): U64 {
+fun utf8ToLatin1(dst: &mut Slice<U8>, src: &Bytes): U64 {
   val n = src.len
   var i = 0u64
   var o = 0u64
   for (step in 0u64 until n) {
-    if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 16u64) { break }
+    if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 24u64) { break }
     val x = Vec<U8, 16>.loadLe(src, i)
-    if (hi7(x)) {
+    val len = if (hi7(x)) { winLatin1Len(x) } else { 17u64 }
+    if (len != 17u64 && len != 0u64) {
+      // ASCII and C2/C3 pairs: their bytes, compacted
+      val v = winLatin1Values(x)
+      val keep = win3Keep(x, len)
+      val mlo = maskLo(keep)
+      val mhi = maskHi(keep)
+      compact8(v, mlo, 0u8).storeLe(dst, o)
+      val o1 = o + min8(pop8(mlo))
+      compact8(v, mhi, 8u8).storeLe(dst, o1)
+      o = o1 + min8(pop8(mhi))
+      i = i + (if (len > 16u64) { 16u64 } else { len })
+    } else if (len == 0u64) {
       val r = latin1Next(src, i)
       if (isError(r)) { return r }
       dst[o] = stepCp(r).truncU8()
@@ -106,15 +147,22 @@ fun utf8ToLatin1(dst: &mut Bytes, src: &Bytes): U64 {
 
 // ---- UTF-16 → UTF-8 -------------------------------------------------------------------------
 
-fun utf16To8(dst: &mut Bytes, src: &Slice<U16>): U64 {
+fun utf16To8(dst: &mut Slice<U8>, src: &Slice<U16>): U64 {
   val n = src.len
   var i = 0u64
   var o = 0u64
   for (step in 0u64 until n) {
-    if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 16u64) { break }
+    if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 72u64) { break }
     val a = Vec<U16, 8>.load(src, i)
     val b = Vec<U16, 8>.load(src, i + 8u64)
-    if (anyNonZero((a | b) & Vec<U16, 8>.splat(0xFF80u16))) {
+    val base = Vec<U16, 8>.splat(0xD800u16)
+    val lim = Vec<U16, 8>.splat(0x800u16)
+    if (anyNonZero((a | b) & Vec<U16, 8>.splat(0xFF80u16)) && !anyNonZero((a -% base).lt(lim) | (b -% base).lt(lim))) {
+      // no surrogate: 1 to 3 bytes per unit
+      val o1 = o + capK(bmpTo8(dst, o, a) -% o, 24u64)
+      o = o1 + capK(bmpTo8(dst, o1, b) -% o1, 24u64)
+      i = i + 16u64
+    } else if (anyNonZero((a | b) & Vec<U16, 8>.splat(0xFF80u16))) {
       val r = utf16Next(src, i)
       if (isError(r)) { return r }
       val o2 = utf8Put(dst, o, stepCp(r))
@@ -135,17 +183,29 @@ fun utf16To8(dst: &mut Bytes, src: &Slice<U16>): U64 {
 
 // ---- UTF-32 → UTF-8 -------------------------------------------------------------------------
 
-fun utf32To8(dst: &mut Bytes, src: &Slice<U32>): U64 {
+fun utf32To8(dst: &mut Slice<U8>, src: &Slice<U32>): U64 {
   val n = src.len
   var i = 0u64
   var o = 0u64
   for (step in 0u64 until n) {
-    if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 16u64) { break }
+    if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 72u64) { break }
     val a = Vec<U32, 4>.load(src, i)
     val b = Vec<U32, 4>.load(src, i + 4u64)
     val c = Vec<U32, 4>.load(src, i + 8u64)
     val d = Vec<U32, 4>.load(src, i + 12u64)
-    if (anyNonZero((a | b | c | d) & Vec<U32, 4>.splat(0xFFFF_FF80u32))) {
+    val big = Vec<U32, 4>.splat(0xFFFFu32)
+    val sb = Vec<U32, 4>.splat(0xD800u32)
+    val sl = Vec<U32, 4>.splat(0x800u32)
+    val notBmp = big.lt(a) | big.lt(b) | big.lt(c) | big.lt(d)
+      | (a -% sb).lt(sl) | (b -% sb).lt(sl) | (c -% sb).lt(sl) | (d -% sb).lt(sl)
+    if (anyNonZero((a | b | c | d) & Vec<U32, 4>.splat(0xFFFF_FF80u32)) && !anyNonZero(notBmp)) {
+      // all in the BMP, no surrogate: as UTF-16 units, 1 to 3 bytes each
+      val ab = Vec<U16, 8>.from(shuffle2(Vec<U8, 16>.from(a), Vec<U8, 16>.from(b), 0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29))
+      val cd = Vec<U16, 8>.from(shuffle2(Vec<U8, 16>.from(c), Vec<U8, 16>.from(d), 0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29))
+      val o1 = o + capK(bmpTo8(dst, o, ab) -% o, 24u64)
+      o = o1 + capK(bmpTo8(dst, o1, cd) -% o1, 24u64)
+      i = i + 16u64
+    } else if (anyNonZero((a | b | c | d) & Vec<U32, 4>.splat(0xFFFF_FF80u32))) {
       val cp = src[i].toU64()
       val e = utf32Check(cp, i)
       if (e != 0u64) { return e }
@@ -166,20 +226,20 @@ fun utf32To8(dst: &mut Bytes, src: &Slice<U32>): U64 {
 
 // ---- Latin-1 → UTF-8 ------------------------------------------------------------------------
 
-fun latin1To8(dst: &mut Bytes, src: &Bytes): U64 {
+fun latin1To8(dst: &mut Slice<U8>, src: &Bytes): U64 {
   val n = src.len
   var i = 0u64
   var o = 0u64
   for (step in 0u64 until n) {
-    if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 32u64) { break }
+    if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 48u64) { break }
     val x = Vec<U8, 16>.loadLe(src, i)
     if (hi7(x)) {
-      // both bytes of every character; the lanes of ASCII bytes squeezed out by the scalar code
-      return latin1To8From(dst, src, i, o)
+      o = o + capK(latin1Block(dst, o, x) -% o, 32u64)
+    } else {
+      x.storeLe(dst, o)
+      o = o + 16u64
     }
-    x.storeLe(dst, o)
     i = i + 16u64
-    o = o + 16u64
   }
   latin1To8From(dst, src, i, o)
 }

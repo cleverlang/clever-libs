@@ -6,3 +6,4 @@ deps/simdutf/*
 !deps/simdutf/SHA256
 __pycache__/
 *.pyc
+bench/rust/target-native/

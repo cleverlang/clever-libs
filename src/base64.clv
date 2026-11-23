@@ -93,7 +93,7 @@ inline fun b64Pack16(v: Vec<U8, 16>): Vec<U8, 16> {
 
 // ---- encoding -------------------------------------------------------------------------------
 
-fun b64Encode(dst: &mut Bytes, src: &Bytes, opt: U64): U64 {
+fun b64Encode(dst: &mut Slice<U8>, src: &Bytes, opt: U64): U64 {
   val n = src.len
   if (n >= 0x3000_0000_0000_0000u64) { return err(OUTPUT_BUFFER_TOO_SMALL, 0u64) }
   val need = b64EncodedLen(n, opt)
@@ -110,7 +110,7 @@ fun b64Encode(dst: &mut Bytes, src: &Bytes, opt: U64): U64 {
   b64EncodeTail(dst, src, i, o, opt)
 }
 
-fun b64EncodeTail(dst: &mut Bytes, src: &Bytes, i0: U64, o0: U64, opt: U64): U64 {
+fun b64EncodeTail(dst: &mut Slice<U8>, src: &Bytes, i0: U64, o0: U64, opt: U64): U64 {
   val n = src.len
   val url = b64Url(opt)
   var i = i0
@@ -156,7 +156,7 @@ fun b64EncodeTail(dst: &mut Bytes, src: &Bytes, i0: U64, o0: U64, opt: U64): U64
 
 // ---- decoding -------------------------------------------------------------------------------
 
-fun b64Decode(dst: &mut Bytes, src: &Bytes, opt: U64): U64 {
+fun b64Decode(dst: &mut Slice<U8>, src: &Bytes, opt: U64): U64 {
   val n = src.len
   if (dst.len < b64DecodedLen(src, opt)) { return err(OUTPUT_BUFFER_TOO_SMALL, 0u64) }
   val url = b64Url(opt)
@@ -175,7 +175,7 @@ fun b64Decode(dst: &mut Bytes, src: &Bytes, opt: U64): U64 {
 
 // The strict decoder from (i, o), `i` a multiple of 4: the bytes written in all, or the
 // error of docs/DESIGN.md §4.
-fun b64DecodeTail(dst: &mut Bytes, src: &Bytes, i0: U64, o0: U64, opt: U64): U64 {
+fun b64DecodeTail(dst: &mut Slice<U8>, src: &Bytes, i0: U64, o0: U64, opt: U64): U64 {
   val n = src.len
   val url = b64Url(opt)
   val padded = b64Padded(opt)

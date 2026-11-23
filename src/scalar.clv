@@ -126,7 +126,7 @@ fun latin1Next(b: &Bytes, i: U64): U64 {
 }
 
 // UTF-8 → Latin-1 from (i, o).
-fun utf8ToLatin1From(dst: &mut Bytes, src: &Bytes, i0: U64, o0: U64): U64 {
+fun utf8ToLatin1From(dst: &mut Slice<U8>, src: &Bytes, i0: U64, o0: U64): U64 {
   val n = src.len
   var i = i0
   var o = o0
@@ -145,7 +145,7 @@ fun utf8ToLatin1From(dst: &mut Bytes, src: &Bytes, i0: U64, o0: U64): U64 {
 
 // The UTF-8 of `cp` (a scalar value) at `o` of `dst`: the new offset, or ERR_BIT when it
 // does not fit.
-fun utf8Put(dst: &mut Bytes, o: U64, cp: U64): U64 {
+fun utf8Put(dst: &mut Slice<U8>, o: U64, cp: U64): U64 {
   if (o >= dst.len) { return ERR_BIT }
   if (cp < 0x80u64) {
     dst[o] = cp.truncU8()
@@ -206,7 +206,7 @@ fun utf16ValidateFrom(s: &Slice<U16>, start: U64): U64 {
 }
 
 // UTF-16 → UTF-8 from (i, o).
-fun utf16To8From(dst: &mut Bytes, src: &Slice<U16>, i0: U64, o0: U64): U64 {
+fun utf16To8From(dst: &mut Slice<U8>, src: &Slice<U16>, i0: U64, o0: U64): U64 {
   val n = src.len
   var i = i0
   var o = o0
@@ -241,7 +241,7 @@ fun utf32ValidateFrom(s: &Slice<U32>, start: U64): U64 {
   n
 }
 
-fun utf32To8From(dst: &mut Bytes, src: &Slice<U32>, i0: U64, o0: U64): U64 {
+fun utf32To8From(dst: &mut Slice<U8>, src: &Slice<U32>, i0: U64, o0: U64): U64 {
   val n = src.len
   var i = i0
   var o = o0
@@ -259,7 +259,7 @@ fun utf32To8From(dst: &mut Bytes, src: &Slice<U32>, i0: U64, o0: U64): U64 {
 
 // ---- Latin-1 --------------------------------------------------------------------------------
 
-fun latin1To8From(dst: &mut Bytes, src: &Bytes, i0: U64, o0: U64): U64 {
+fun latin1To8From(dst: &mut Slice<U8>, src: &Bytes, i0: U64, o0: U64): U64 {
   val n = src.len
   var i = i0
   var o = o0
