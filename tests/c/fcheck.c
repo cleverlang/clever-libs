@@ -8,10 +8,11 @@
  * Decoding: Clever (clever_lz4f_decompress) into an exact-size buffer and into a large
  * one gives the expected content, and fails one byte short; liblz4's LZ4F_decompress fed
  * the whole input agrees; the first frame's content size is the one its header records.
- * Encoding: every frame decodes through LZ4F_decompress, lz4_flex's frame decoder and
- * Clever to the input, stays within clever_lz4f_compress_bound, fails one byte short of
- * its size, and does not depend on the workspace's contents (a workspace of random bytes
- * gives the same frame). Exit 1 on any difference.
+ * Encoding: every frame is LZ4F_compressFrame's, byte for byte, with the same level, block
+ * size, block mode and options; it decodes through LZ4F_decompress, lz4_flex's frame
+ * decoder and Clever to the input, stays within clever_lz4f_compress_bound, fails one byte
+ * short of its size, and does not depend on the workspace's contents (a workspace of
+ * random bytes gives the same frame). Exit 1 on any difference.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -100,6 +101,23 @@ static void encode_file(const char *path, const char *outdir) {
         uint64_t zn = clever_lz4f_compress_ws(z, bound, src, n, lvl, (uint64_t)bs, (uint64_t)opts, w, wsz);
         checks++;
         if (clever_lz4_is_error(zn) || zn > bound) { FAIL("%s L%d bs%d opts%d: encode %llu", name, lvl, bs, opts, (unsigned long long)zn); goto next; }
+        {
+          /* the same frame through LZ4F_compressFrame */
+          LZ4F_preferences_t p;
+          memset(&p, 0, sizeof p);
+          p.compressionLevel = lvl;
+          p.frameInfo.blockSizeID = (LZ4F_blockSizeID_t)bs;
+          p.frameInfo.blockMode = (opts & 1) ? LZ4F_blockIndependent : LZ4F_blockLinked;
+          p.frameInfo.blockChecksumFlag = (opts & 2) ? LZ4F_blockChecksumEnabled : LZ4F_noBlockChecksum;
+          p.frameInfo.contentChecksumFlag = (opts & 4) ? LZ4F_contentChecksumEnabled : LZ4F_noContentChecksum;
+          p.frameInfo.contentSize = (opts & 8) ? (unsigned long long)n : 0;
+          size_t lb = LZ4F_compressFrameBound(n, &p);
+          uint8_t *lz = malloc(lb + 16);
+          size_t ln = LZ4F_compressFrame(lz, lb, src, n, &p);
+          if (LZ4F_isError(ln) || ln != zn || memcmp(lz, z, zn))
+            FAIL("%s L%d bs%d opts%d: not LZ4F_compressFrame's frame (%zu bytes, Clever %llu)", name, lvl, bs, opts, ln, (unsigned long long)zn);
+          free(lz);
+        }
         uint64_t zn2 = clever_lz4f_compress_ws(z2, bound, src, n, lvl, (uint64_t)bs, (uint64_t)opts, w2, wsz);
         if (zn2 != zn || memcmp(z, z2, zn)) FAIL("%s L%d bs%d opts%d: depends on the workspace", name, lvl, bs, opts);
         if (zn > 0) {
