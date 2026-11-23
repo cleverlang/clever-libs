@@ -277,6 +277,8 @@ def check(cases, lines, who, classes, fails, refs=True):
         op, opt, cap, data = cases[i]
         want = expect(op, opt, cap, data)
         c = res.get("C", [None])[0]
+        if "X" in res:
+            fails.append((who, "X (a write outside dst)", i, want, c))
         if c != want:
             fails.append((who, "C", i, want, c))
         if op == 15 and res.get("D", [None])[0] != (0, M.b64_decoded_len(data, opt), 0):

@@ -23,3 +23,5 @@ $CC -std=c11 -O1 $SAN -c out/c/clever_utf8.c -o out/test/clever_utf8-san.o
 $CXX -std=c++17 -O2 -Iout/c -Ideps/simdutf tests/c/driver.cpp out/test/clever_utf8.o out/ref/simdutf.o $RS -o out/test/driver
 $CXX -std=c++17 -O1 $SAN -Iout/c -Ideps/simdutf tests/c/driver.cpp out/test/clever_utf8-san.o out/ref/simdutf-san.o $RS -o out/test/driver-san
 echo "build: ok"
+$CXX -std=c++17 -O2 -Iout/c -Ideps/simdutf tests/c/exhaustive.cpp out/test/clever_utf8.o out/ref/simdutf.o $RS -o out/test/exhaustive
+echo "build: exhaustive ok"
