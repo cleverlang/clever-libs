@@ -17,12 +17,17 @@ unpadded, strict). It ships as one C file and one Wasm module.
   - The Keiser–Lemire lane function.
   - UTF-16 surrogate split and join.
   - RFC 4648 alphabet bijectivity and the vector lane tables.
-  - Base64 sizes.
+  - The Base64 encoded-length formula (for n below 2^32).
 - **Tested, not proven:** the vector loops themselves, by:
   - 11 laws run in the interpreter;
   - 133.8 million exhaustive checks against simdutf and the `base64` crate;
   - differential tests against simdutf 9.4.0, simdutf8, `base64` and `base64-simd` plus
     an independent model, under ASan/UBSan and in both Wasm builds.
+
+All vector code is limited to the primitives that `clever wasm --direct` keeps as SIMD128
+(`lookup16`, shuffles, compares, and so on; no `maskBits`, `compressLanes`, `lookup64` or
+interleaves), so one source serves C and both Wasm routes. That may cost some native speed
+(Base64 in particular) and has not been measured.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the interface, the policies and the proven/tested
 split, and [BENCHMARKS.md](BENCHMARKS.md) for every win, tie and loss.
@@ -43,8 +48,9 @@ uint8_t b64[clever_base64_encoded_len(n, 0)];
 clever_base64_encode(b64, sizeof b64, data, n, 0); /* 0 std, 1 url, 2 std no pad, 3 url pad */
 ```
 
-Build with any C11 compiler: `cc -O3 -c dist/clever_utf8.c`. It uses NEON on AArch64,
-SSSE3 on x86-64, and portable code elsewhere. `dist/clever_utf8.wasm` comes from
+Build with any C11 compiler: `cc -O3 -c dist/clever_utf8.c`. It uses NEON on AArch64
+(what the tests and benchmarks run), SSSE3 on x86-64 and portable code elsewhere. The gate
+only smoke-tests those other two builds (`-arch x86_64` under Rosetta 2, `-DCLEVER_NO_HW`). `dist/clever_utf8.wasm` comes from
 `clever wasm --direct` with SIMD128 kept.
 
 ## Layout

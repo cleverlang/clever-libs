@@ -9,7 +9,8 @@ Clever must equal the model on every case: result, error code, position and outp
 references must too, except for the documented classes (docs/DESIGN.md §4), which are
 counted and printed:
   b64-ws          simdutf skips ASCII whitespace in Base64 (WHATWG forgiving-base64)
-  b64-nopad-opt   simdutf's strict mode in the unpadded options requires padding (not compared)
+  b64-nopad-opt   the unpadded options are not compared with simdutf (its documented strict mode
+                  rejects an unpadded final chunk); the base64 crates are compared there
   b64-errkind     the base64 crates name another kind of error for a rejected input
                   (accept/reject and output are compared exactly)
 A difference outside them fails the run and prints the case.

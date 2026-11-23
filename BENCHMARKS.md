@@ -1,50 +1,45 @@
 # Benchmarks
 
-Measured on 2026-11-24 on an Apple M5 Max (macOS, arm64). Every win, tie and loss is
-listed, nothing is left out. The raw per-round times are in `bench/results/`. To
-regenerate: `bench/run.sh 15 20` (native), `bench/wasm/run.sh 15 20` (Wasm), and
-`bench/report.py FILE.json`.
+Apple M5 Max (macOS, arm64), 2026-11-24. Every win, tie and loss is listed; nothing is left
+out. The raw per-round times are in `bench/results/`. To reproduce: `bench/run.sh 15 20`
+(native), `bench/wasm/run.sh 15 20` (Wasm), then `bench/write_md.py`.
 
 ## Method
 
 - **Native.** `dist/clever_utf8.c` is compiled with `clang -O3 -mcpu=native` (Apple clang
-  21). simdutf 9.4.0 is **built from its source release with the same clang and flags**
-  (`deps/simdutf`). It selects its `arm64` NEON kernel. The Rust crates (simdutf8 0.1.5,
-  base64-simd 0.8.0, base64 0.22.1) are built in release mode with fat LTO and
-  `-C target-cpu=native` (rustc 1.98.1). simdutf8 uses NEON and base64-simd uses NEON.
-  All of them are called through the same C++ harness (`bench/c/bench.cpp`). Every
-  output is checked against Clever's before timing.
-- **Paired rounds.** There are 15 rounds, and each implementation runs each workload for
-  about 20 ms per round. The order is shuffled every round. The **speedup** is the median
-  over rounds of (baseline ns / Clever ns) from the same round; above 1, Clever is faster.
-  - **Win:** speedup ≥ 1.03 and Clever faster in at least 12 of 15 rounds.
-  - **Loss:** speedup ≤ 0.97 and Clever slower in at least 12 of 15 rounds.
-  - **Tie:** anything else.
-- **GB/s.** Gigabytes per second of the workload's UTF-8 text. For UTF-16 and UTF-32
-  input this is the same text in UTF-8, so every row of a corpus shares one denominator.
-  Base64 rows use the size of the Base64 text.
+  21). simdutf 9.4.0 is built **from its source release with the same clang and flags**,
+  and its active kernel is `arm64`. The Rust crates (simdutf8 0.1.5, base64-simd 0.8.0,
+  base64 0.22.1) are built in release mode with fat LTO and `-C target-cpu=native`;
+  simdutf8 and base64-simd take their NEON paths. All of them run in one C++ harness
+  (`bench/c/bench.cpp`). Every output is checked against Clever's before timing.
+- **Rounds.** There are 15 paired rounds of about 20 ms per implementation and
+  workload, in an order shuffled each round. The speedup is the median over rounds of
+  (baseline ns / Clever ns) measured in the same round; above 1, Clever is faster.
+  - **W** (win): speedup ≥ 1.03 and Clever faster in at least 80% of the rounds.
+  - **L** (loss): speedup ≤ 0.97 and Clever slower in at least 80% of the rounds.
+  - **=** (tie): anything else.
+- **GB/s.** Bytes of the workload's text in UTF-8 per second. UTF-16 and UTF-32 inputs are
+  the same text, so every row of a corpus has one denominator. Base64 rows use the size of
+  the Base64 text.
 - **Corpora** (`bench/corpus.py`): synthetic, deterministic, word-structured text per
-  script (ascii, latin, cyrillic, greek, arabic, cjk, emoji, mixed). Each file is cut at a
-  character boundary to at most 64 B, 4 KiB, 64 KiB or 1 MiB. Base64 inputs are random
-  bytes.
-- **Like for like.**
-  - Transcoders: all validate. Clever also checks the output capacity on every call;
-    simdutf's `convert_*` functions trust the caller's buffer.
-  - Base64 decode: Clever is strict (RFC 4648, no whitespace). It is compared with
-    simdutf's `base64_to_binary_safe` in `last_chunk_handling_options::strict` (which
-    also skips whitespace, none present here), base64-simd's `STANDARD`, and the base64
-    crate's `STANDARD`.
+  script, cut at a character boundary to at most 64 B, 4 KiB, 64 KiB or 1 MiB. Base64
+  inputs are random bytes, encoded with the standard padded alphabet. URL-safe Base64 is
+  tested but not benchmarked.
+- **What each call does.**
+  - Every transcoder validates. Clever also checks the output capacity; simdutf's
+    `convert_*` functions trust the caller's buffer.
+  - Base64 decoding is strict on every side: Clever; simdutf's `base64_to_binary_safe`
+    with `last_chunk_handling_options::strict`; base64-simd `STANDARD`; base64
+    `STANDARD`.
 - **Wasm.** Run under Node v24.14.1 with `node --no-maglev`.
-  - The reference column is `dist/clever_utf8.wasm` (`clever wasm --direct`, SIMD128
-    kept).
+  - The reference column is `dist/clever_utf8.wasm` (`clever wasm --direct`, SIMD128).
   - `clever-llvm` is Clever's LLVM route (`clever wasm`, `-msimd128`).
   - The Rust crates are built for `wasm32-unknown-unknown` with `+simd128`.
-  - simdutf has no Wasm SIMD kernel, so it is not in the Wasm tables.
-  - The `node … (native)` rows are Node's built-ins, which are native C++ (simdutf
-    inside Node), **not Wasm**. They are given as context and include the cost of making
-    a JS string or Buffer.
+  - simdutf has no Wasm SIMD kernel and is not in the Wasm tables.
+  - The `node … (native)` columns are Node's built-ins: native C++, **not Wasm**,
+    including the cost of making a JS string or Buffer. They are context.
 
-## Summary: native
+## Native: tally
 
 | workload | vs | win | tie | loss |
 |---|---|---|---|---|
@@ -64,32 +59,109 @@ regenerate: `bench/run.sh 15 20` (native), `bench/wasm/run.sh 15 20` (Wasm), and
 | base64-decode | base64 | 4 | 0 | 0 |
 | **all** | | **89** | **50** | **93** |
 
-Clever against simdutf at 64 KiB and 1 MiB (the rows below give every size):
+### Against simdutf
 
-- **Wins:**
-  - UTF-8 → UTF-16: CJK 1.23–1.26×, Latin 1.28–1.31×, ASCII 1.06–1.08×.
-  - UTF-16 → UTF-8: CJK 1.13–1.17×.
-  - UTF-8 → UTF-32: ASCII and Latin, 1.24–1.62×.
-  - UTF-32 → UTF-8: ASCII 1.29–1.30×.
-  - UTF-8 → Latin-1: Latin text 2.45–2.71×.
-  - Latin-1 → UTF-8: ASCII 1.19–1.24×.
-  - Most rows at 64 B, where Clever's call overhead is smaller.
-- **Ties:** UTF-8 validation (0.95–0.98×, 14–15 GB/s on non-ASCII text); UTF-16 → UTF-8 on
-  ASCII.
-- **Losses:**
-  - UTF-16 and UTF-32 → UTF-8 for 2-byte scripts (Cyrillic, Greek, Arabic): about
-    0.5×.
-  - UTF-8 → UTF-32 on CJK (0.80×) and on the 2-byte scripts.
-  - Emoji and mixed text going to UTF-8: surrogate pairs and 4-byte code points take the
-    scalar path, 0.34–0.61×.
-  - UTF-8 → Latin-1 on ASCII (0.62–0.92×).
-  - Base64 against simdutf: about 0.5× encode, 0.66× decode.
-- **Mixed by size:** the Latin rows of UTF-16/UTF-32/Latin-1 → UTF-8 win at 1 MiB and lose
-  at 64 KiB.
-- **Other baselines:** level with base64-simd on encode, ahead of it on decode (4 of 4),
-  and about 2× faster than the base64 crate.
+- At 64 B Clever wins 36 of 46 rows against simdutf.
+- utf8-validate at 64 KiB and 1 MiB: 0 wins, 15 ties, 1 losses; speedups 0.95–0.98x (Clever faster in a median of 0 of 15 rounds).
+- utf8-to-utf16le at 64 KiB and 1 MiB: 7 wins, 3 ties, 6 losses; speedups 0.59–1.31x (Clever faster in a median of 12 of 15 rounds).
+- utf16le-to-utf8 at 64 KiB and 1 MiB: 3 wins, 2 ties, 11 losses; speedups 0.20–1.33x (Clever faster in a median of 0 of 15 rounds).
+- utf8-to-utf32 at 64 KiB and 1 MiB: 4 wins, 0 ties, 12 losses; speedups 0.35–1.62x (Clever faster in a median of 0 of 15 rounds).
+- utf32-to-utf8 at 64 KiB and 1 MiB: 4 wins, 1 ties, 11 losses; speedups 0.54–1.73x (Clever faster in a median of 0 of 15 rounds).
+- latin1-to-utf8 at 64 KiB and 1 MiB: 2 wins, 1 ties, 1 losses; speedups 0.85–1.24x (Clever faster in a median of 12 of 15 rounds).
+- utf8-to-latin1 at 64 KiB and 1 MiB: 2 wins, 0 ties, 2 losses; speedups 0.62–2.71x (Clever faster in a median of 8 of 15 rounds).
+- base64-encode at 64 KiB and 1 MiB: 0 wins, 0 ties, 2 losses; speedups 0.50–0.50x (Clever faster in a median of 0 of 15 rounds).
+- base64-decode at 64 KiB and 1 MiB: 0 wins, 0 ties, 2 losses; speedups 0.66–0.66x (Clever faster in a median of 0 of 15 rounds).
 
-## Summary: WebAssembly
+| workload | corpus | 64 B | 4 KiB | 64 KiB | 1 MiB |
+|---|---|---:|---:|---:|---:|
+| utf8-validate | arabic | 1.12x W | 0.97x = | 0.97x = | 0.97x = |
+| utf8-validate | ascii | 1.76x W | 0.72x L | 0.95x L | 0.97x = |
+| utf8-validate | cjk | 1.14x W | 0.97x = | 0.97x = | 0.97x = |
+| utf8-validate | cyrillic | 1.12x W | 0.97x = | 0.97x = | 0.97x = |
+| utf8-validate | emoji | 1.12x W | 0.96x L | 0.97x = | 0.97x = |
+| utf8-validate | greek | 1.11x W | 0.97x = | 0.98x = | 0.98x = |
+| utf8-validate | latin | 1.13x W | 0.97x = | 0.97x = | 0.97x = |
+| utf8-validate | mixed | 1.09x W | 0.97x = | 0.97x = | 0.97x = |
+| utf8-to-utf16le | arabic | 1.03x = | 0.79x L | 0.89x L | 1.02x = |
+| utf8-to-utf16le | ascii | 1.15x W | 1.05x = | 1.08x W | 1.06x W |
+| utf8-to-utf16le | cjk | 2.66x W | 1.27x W | 1.26x W | 1.23x W |
+| utf8-to-utf16le | cyrillic | 1.41x W | 0.77x L | 0.88x L | 1.02x = |
+| utf8-to-utf16le | emoji | 0.72x L | 0.50x L | 0.59x L | 1.12x W |
+| utf8-to-utf16le | greek | 1.42x W | 0.77x L | 0.86x L | 1.01x = |
+| utf8-to-utf16le | latin | 1.29x W | 1.23x W | 1.31x W | 1.28x W |
+| utf8-to-utf16le | mixed | 2.61x W | 1.27x W | 0.75x L | 0.96x L |
+| utf16le-to-utf8 | arabic | 3.13x W | 0.70x L | 0.56x L | 0.52x L |
+| utf16le-to-utf8 | ascii | 1.64x W | 1.06x W | 1.01x = | 1.00x = |
+| utf16le-to-utf8 | cjk | 2.15x W | 1.25x W | 1.17x W | 1.13x W |
+| utf16le-to-utf8 | cyrillic | 2.91x W | 0.64x L | 0.56x L | 0.53x L |
+| utf16le-to-utf8 | emoji | 0.41x L | 0.23x L | 0.20x L | 0.34x L |
+| utf16le-to-utf8 | greek | 2.81x W | 0.65x L | 0.57x L | 0.54x L |
+| utf16le-to-utf8 | latin | 0.76x L | 0.69x L | 0.74x L | 1.33x W |
+| utf16le-to-utf8 | mixed | 2.20x W | 1.33x W | 0.29x L | 0.33x L |
+| utf8-to-utf32 | arabic | 0.90x L | 0.69x L | 0.72x L | 0.86x L |
+| utf8-to-utf32 | ascii | 0.82x L | 0.70x L | 1.24x W | 1.33x W |
+| utf8-to-utf32 | cjk | 2.29x W | 0.80x L | 0.80x L | 0.80x L |
+| utf8-to-utf32 | cyrillic | 1.14x W | 0.68x L | 0.73x L | 0.86x L |
+| utf8-to-utf32 | emoji | 0.46x L | 0.31x L | 0.35x L | 0.41x L |
+| utf8-to-utf32 | greek | 1.15x W | 0.70x L | 0.73x L | 0.88x L |
+| utf8-to-utf32 | latin | 1.00x = | 1.64x W | 1.62x W | 1.42x W |
+| utf8-to-utf32 | mixed | 2.31x W | 0.80x L | 0.50x L | 0.65x L |
+| utf32-to-utf8 | arabic | 3.28x W | 0.71x L | 0.59x L | 0.55x L |
+| utf32-to-utf8 | ascii | 2.31x W | 1.34x W | 1.30x W | 1.29x W |
+| utf32-to-utf8 | cjk | 2.32x W | 1.13x W | 1.04x W | 0.99x = |
+| utf32-to-utf8 | cyrillic | 3.03x W | 0.71x L | 0.60x L | 0.56x L |
+| utf32-to-utf8 | emoji | 0.88x L | 0.51x L | 0.54x L | 0.61x L |
+| utf32-to-utf8 | greek | 2.62x W | 0.69x L | 0.60x L | 0.56x L |
+| utf32-to-utf8 | latin | 1.10x W | 0.78x L | 0.70x L | 1.73x W |
+| utf32-to-utf8 | mixed | 2.52x W | 1.21x W | 0.67x L | 0.62x L |
+| latin1-to-utf8 | ascii | 2.51x W | 1.32x W | 1.24x W | 1.19x W |
+| latin1-to-utf8 | latin | 1.83x W | 0.83x L | 0.85x L | 1.09x = |
+| utf8-to-latin1 | ascii | 2.60x W | 0.57x L | 0.62x L | 0.92x L |
+| utf8-to-latin1 | latin | 1.97x W | 2.76x W | 2.71x W | 2.45x W |
+| base64-encode | b64 | 0.28x L | 0.49x L | 0.50x L | 0.50x L |
+| base64-decode | b64 | 1.74x W | 0.67x L | 0.66x L | 0.66x L |
+
+### Against simdutf8
+
+- At 64 B Clever wins 8 of 8 rows against simdutf8.
+- utf8-validate at 64 KiB and 1 MiB: 0 wins, 14 ties, 2 losses; speedups 0.68–0.98x (Clever faster in a median of 0 of 15 rounds).
+
+| workload | corpus | 64 B | 4 KiB | 64 KiB | 1 MiB |
+|---|---|---:|---:|---:|---:|
+| utf8-validate | arabic | 3.05x W | 0.97x L | 0.97x = | 0.97x = |
+| utf8-validate | ascii | 1.24x W | 0.65x L | 0.68x L | 0.97x L |
+| utf8-validate | cjk | 3.72x W | 0.97x L | 0.97x = | 0.97x = |
+| utf8-validate | cyrillic | 2.71x W | 0.97x L | 0.97x = | 0.98x = |
+| utf8-validate | emoji | 3.06x W | 0.96x L | 0.97x = | 0.97x = |
+| utf8-validate | greek | 2.85x W | 0.97x = | 0.97x = | 0.97x = |
+| utf8-validate | latin | 3.03x W | 0.97x = | 0.97x = | 0.97x = |
+| utf8-validate | mixed | 3.66x W | 0.97x L | 0.97x = | 0.97x = |
+
+### Against base64-simd
+
+- At 64 B Clever wins 1 of 2 rows against base64-simd.
+- base64-encode at 64 KiB and 1 MiB: 0 wins, 2 ties, 0 losses; speedups 1.00–1.00x (Clever faster in a median of 12 of 15 rounds).
+- base64-decode at 64 KiB and 1 MiB: 2 wins, 0 ties, 0 losses; speedups 1.06–1.06x (Clever faster in a median of 15 of 15 rounds).
+
+| workload | corpus | 64 B | 4 KiB | 64 KiB | 1 MiB |
+|---|---|---:|---:|---:|---:|
+| base64-encode | b64 | 0.48x L | 1.00x = | 1.00x = | 1.00x = |
+| base64-decode | b64 | 1.43x W | 1.06x W | 1.06x W | 1.06x W |
+
+### Against base64
+
+- At 64 B Clever wins 1 of 2 rows against base64.
+- base64-encode at 64 KiB and 1 MiB: 2 wins, 0 ties, 0 losses; speedups 2.51–2.57x (Clever faster in a median of 15 of 15 rounds).
+- base64-decode at 64 KiB and 1 MiB: 2 wins, 0 ties, 0 losses; speedups 2.14–2.20x (Clever faster in a median of 15 of 15 rounds).
+
+| workload | corpus | 64 B | 4 KiB | 64 KiB | 1 MiB |
+|---|---|---:|---:|---:|---:|
+| base64-encode | b64 | 0.92x L | 2.51x W | 2.51x W | 2.57x W |
+| base64-decode | b64 | 2.47x W | 2.15x W | 2.14x W | 2.20x W |
+
+## WebAssembly: tally
+
+Against the Wasm baselines only (simdutf8 (wasm), std::str::from_utf8 (wasm), base64-simd (wasm), base64 (wasm)): **31 wins, 3 ties, 46 losses**. The tally below also counts Clever's LLVM route and Node's native built-ins.
 
 | workload | vs | win | tie | loss |
 |---|---|---|---|---|
@@ -110,16 +182,140 @@ Clever against simdutf at 64 KiB and 1 MiB (the rows below give every size):
 | base64-decode | node Buffer (native) | 1 | 0 | 3 |
 | **all** | | **74** | **12** | **170** |
 
-`clever wasm --direct` is slower than Clever's own LLVM route on almost every row; this is
-an honest measure of the direct emitter today. Against the Rust crates built with
-`+simd128`:
+### Against clever-llvm
 
-- **simdutf8:** loses on validation.
-- **base64-simd:** loses on Base64.
-- **`std::str::from_utf8` and the base64 crate:** wins.
-- **Node's native built-ins:** wins UTF-16 → UTF-8 against `TextEncoder.encodeInto`
-  (which includes reading a JS string) on most rows, and splits roughly even on UTF-8 →
-  UTF-16 against `TextDecoder`.
+- At 64 B Clever wins 1 of 26 rows against clever-llvm.
+- utf8-validate at 64 KiB and 1 MiB: 0 wins, 0 ties, 16 losses; speedups 0.88–0.94x (Clever faster in a median of 0 of 15 rounds).
+- utf8-to-utf16le at 64 KiB and 1 MiB: 0 wins, 0 ties, 16 losses; speedups 0.59–0.94x (Clever faster in a median of 0 of 15 rounds).
+- utf16le-to-utf8 at 64 KiB and 1 MiB: 2 wins, 2 ties, 12 losses; speedups 0.69–1.19x (Clever faster in a median of 0 of 15 rounds).
+- base64-encode at 64 KiB and 1 MiB: 0 wins, 0 ties, 2 losses; speedups 0.70–0.71x (Clever faster in a median of 0 of 15 rounds).
+- base64-decode at 64 KiB and 1 MiB: 0 wins, 0 ties, 2 losses; speedups 0.56–0.57x (Clever faster in a median of 0 of 15 rounds).
+
+| workload | corpus | 64 B | 4 KiB | 64 KiB | 1 MiB |
+|---|---|---:|---:|---:|---:|
+| utf8-validate | arabic | 0.96x L | 0.93x L | 0.93x L | 0.93x L |
+| utf8-validate | ascii | 0.97x = | 0.97x L | 0.89x L | 0.89x L |
+| utf8-validate | cjk | 0.95x L | 0.91x L | 0.93x L | 0.89x L |
+| utf8-validate | cyrillic | 0.94x L | 0.93x L | 0.92x L | 0.92x L |
+| utf8-validate | emoji | 0.96x L | 0.92x L | 0.90x L | 0.88x L |
+| utf8-validate | greek | 0.94x L | 0.92x L | 0.93x L | 0.90x L |
+| utf8-validate | latin | 0.95x L | 0.93x L | 0.93x L | 0.92x L |
+| utf8-validate | mixed | 0.94x L | 0.94x L | 0.94x L | 0.93x L |
+| utf8-to-utf16le | arabic | 0.91x L | 0.81x L | 0.81x L | 0.81x L |
+| utf8-to-utf16le | ascii | 0.89x L | 0.63x L | 0.60x L | 0.59x L |
+| utf8-to-utf16le | cjk | 0.82x L | 0.66x L | 0.66x L | 0.66x L |
+| utf8-to-utf16le | cyrillic | 0.86x L | 0.81x L | 0.80x L | 0.81x L |
+| utf8-to-utf16le | emoji | 0.94x L | 0.99x = | 0.93x L | 0.94x L |
+| utf8-to-utf16le | greek | 0.85x L | 0.81x L | 0.81x L | 0.83x L |
+| utf8-to-utf16le | latin | 0.99x = | 0.76x L | 0.71x L | 0.80x L |
+| utf8-to-utf16le | mixed | 0.82x L | 0.63x L | 0.84x L | 0.84x L |
+| utf16le-to-utf8 | arabic | 0.93x L | 0.69x L | 0.71x L | 0.75x L |
+| utf16le-to-utf8 | ascii | 0.95x L | 0.81x L | 0.80x L | 0.80x L |
+| utf16le-to-utf8 | cjk | 0.90x L | 0.74x L | 0.77x L | 0.78x L |
+| utf16le-to-utf8 | cyrillic | 0.92x L | 0.72x L | 0.71x L | 0.74x L |
+| utf16le-to-utf8 | emoji | 1.03x W | 1.31x W | 1.19x W | 0.91x = |
+| utf16le-to-utf8 | greek | 0.92x L | 0.72x L | 0.69x L | 0.75x L |
+| utf16le-to-utf8 | latin | 0.87x L | 0.74x L | 0.72x L | 0.80x L |
+| utf16le-to-utf8 | mixed | 0.87x L | 0.78x L | 1.13x W | 1.02x = |
+| base64-encode | b64 | 0.91x L | 0.70x L | 0.70x L | 0.71x L |
+| base64-decode | b64 | 0.85x L | 0.57x L | 0.57x L | 0.56x L |
+
+### Against simdutf8 (wasm)
+
+- At 64 B Clever wins 0 of 8 rows against simdutf8 (wasm).
+- utf8-validate at 64 KiB and 1 MiB: 0 wins, 0 ties, 16 losses; speedups 0.61–0.77x (Clever faster in a median of 0 of 15 rounds).
+
+| workload | corpus | 64 B | 4 KiB | 64 KiB | 1 MiB |
+|---|---|---:|---:|---:|---:|
+| utf8-validate | arabic | 0.96x L | 0.72x L | 0.76x L | 0.77x L |
+| utf8-validate | ascii | 0.28x L | 0.52x L | 0.61x L | 0.65x L |
+| utf8-validate | cjk | 1.04x = | 0.71x L | 0.76x L | 0.74x L |
+| utf8-validate | cyrillic | 0.95x L | 0.72x L | 0.76x L | 0.77x L |
+| utf8-validate | emoji | 0.87x L | 0.71x L | 0.75x L | 0.74x L |
+| utf8-validate | greek | 0.95x L | 0.72x L | 0.76x L | 0.75x L |
+| utf8-validate | latin | 0.73x L | 0.73x L | 0.76x L | 0.77x L |
+| utf8-validate | mixed | 1.03x = | 0.72x L | 0.76x L | 0.76x L |
+
+### Against std::str::from_utf8 (wasm)
+
+- At 64 B Clever wins 1 of 8 rows against std::str::from_utf8 (wasm).
+- utf8-validate at 64 KiB and 1 MiB: 16 wins, 0 ties, 0 losses; speedups 2.79–9.41x (Clever faster in a median of 15 of 15 rounds).
+
+| workload | corpus | 64 B | 4 KiB | 64 KiB | 1 MiB |
+|---|---|---:|---:|---:|---:|
+| utf8-validate | arabic | 0.97x L | 4.81x W | 7.53x W | 9.24x W |
+| utf8-validate | ascii | 0.34x L | 2.16x W | 2.79x W | 2.85x W |
+| utf8-validate | cjk | 1.02x = | 5.64x W | 5.43x W | 5.31x W |
+| utf8-validate | cyrillic | 0.94x L | 4.86x W | 7.37x W | 9.41x W |
+| utf8-validate | emoji | 0.87x L | 3.67x W | 5.52x W | 7.47x W |
+| utf8-validate | greek | 0.95x L | 4.86x W | 7.49x W | 9.08x W |
+| utf8-validate | latin | 0.72x L | 2.84x W | 3.34x W | 8.98x W |
+| utf8-validate | mixed | 1.05x W | 5.87x W | 5.68x W | 7.75x W |
+
+### Against node TextDecoder (native)
+
+- At 64 B Clever wins 7 of 8 rows against node TextDecoder (native).
+- utf8-to-utf16le at 64 KiB and 1 MiB: 5 wins, 2 ties, 9 losses; speedups 0.31–1.30x (Clever faster in a median of 0 of 15 rounds).
+
+| workload | corpus | 64 B | 4 KiB | 64 KiB | 1 MiB |
+|---|---|---:|---:|---:|---:|
+| utf8-to-utf16le | arabic | 1.52x W | 0.86x L | 0.86x L | 1.04x W |
+| utf8-to-utf16le | ascii | 0.88x L | 0.56x L | 0.55x L | 0.31x L |
+| utf8-to-utf16le | cjk | 1.99x W | 0.72x L | 0.70x L | 0.83x L |
+| utf8-to-utf16le | cyrillic | 1.84x W | 0.85x L | 0.86x L | 1.04x W |
+| utf8-to-utf16le | emoji | 1.46x W | 0.62x L | 0.57x L | 0.97x = |
+| utf8-to-utf16le | greek | 1.81x W | 0.85x L | 0.84x L | 1.04x W |
+| utf8-to-utf16le | latin | 1.80x W | 1.31x W | 1.21x W | 1.30x W |
+| utf8-to-utf16le | mixed | 1.93x W | 0.70x L | 0.74x L | 1.00x = |
+
+### Against node TextEncoder.encodeInto (native)
+
+- At 64 B Clever wins 4 of 8 rows against node TextEncoder.encodeInto (native).
+- utf16le-to-utf8 at 64 KiB and 1 MiB: 14 wins, 0 ties, 2 losses; speedups 0.59–6.62x (Clever faster in a median of 15 of 15 rounds).
+
+| workload | corpus | 64 B | 4 KiB | 64 KiB | 1 MiB |
+|---|---|---:|---:|---:|---:|
+| utf16le-to-utf8 | arabic | 1.24x W | 3.60x W | 3.88x W | 3.88x W |
+| utf16le-to-utf8 | ascii | 1.04x = | 5.52x W | 6.62x W | 6.44x W |
+| utf16le-to-utf8 | cjk | 1.08x W | 4.77x W | 5.46x W | 5.17x W |
+| utf16le-to-utf8 | cyrillic | 1.23x W | 3.39x W | 3.78x W | 3.87x W |
+| utf16le-to-utf8 | emoji | 0.74x L | 0.73x L | 0.70x L | 0.59x L |
+| utf16le-to-utf8 | greek | 1.18x W | 3.37x W | 3.72x W | 3.82x W |
+| utf16le-to-utf8 | latin | 0.64x L | 1.19x W | 1.43x W | 1.71x W |
+| utf16le-to-utf8 | mixed | 1.03x = | 5.40x W | 1.64x W | 1.71x W |
+
+### Against base64-simd (wasm)
+
+- At 64 B Clever wins 0 of 2 rows against base64-simd (wasm).
+- base64-encode at 64 KiB and 1 MiB: 0 wins, 0 ties, 2 losses; speedups 0.79–0.81x (Clever faster in a median of 0 of 15 rounds).
+- base64-decode at 64 KiB and 1 MiB: 0 wins, 0 ties, 2 losses; speedups 0.75–0.75x (Clever faster in a median of 0 of 15 rounds).
+
+| workload | corpus | 64 B | 4 KiB | 64 KiB | 1 MiB |
+|---|---|---:|---:|---:|---:|
+| base64-encode | b64 | 0.27x L | 0.72x L | 0.79x L | 0.81x L |
+| base64-decode | b64 | 0.39x L | 0.69x L | 0.75x L | 0.75x L |
+
+### Against base64 (wasm)
+
+- At 64 B Clever wins 0 of 2 rows against base64 (wasm).
+- base64-encode at 64 KiB and 1 MiB: 2 wins, 0 ties, 0 losses; speedups 2.25–2.28x (Clever faster in a median of 15 of 15 rounds).
+- base64-decode at 64 KiB and 1 MiB: 2 wins, 0 ties, 0 losses; speedups 1.74–1.75x (Clever faster in a median of 15 of 15 rounds).
+
+| workload | corpus | 64 B | 4 KiB | 64 KiB | 1 MiB |
+|---|---|---:|---:|---:|---:|
+| base64-encode | b64 | 0.46x L | 2.07x W | 2.25x W | 2.28x W |
+| base64-decode | b64 | 0.53x L | 1.63x W | 1.74x W | 1.75x W |
+
+### Against node Buffer (native)
+
+- At 64 B Clever wins 1 of 2 rows against node Buffer (native).
+- base64-encode at 64 KiB and 1 MiB: 0 wins, 0 ties, 2 losses; speedups 0.33–0.66x (Clever faster in a median of 0 of 15 rounds).
+- base64-decode at 64 KiB and 1 MiB: 0 wins, 0 ties, 2 losses; speedups 0.40–0.45x (Clever faster in a median of 0 of 15 rounds).
+
+| workload | corpus | 64 B | 4 KiB | 64 KiB | 1 MiB |
+|---|---|---:|---:|---:|---:|
+| base64-encode | b64 | 0.81x L | 0.65x L | 0.66x L | 0.33x L |
+| base64-decode | b64 | 1.34x W | 0.71x L | 0.45x L | 0.40x L |
 
 ## Native: every row
 

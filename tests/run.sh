@@ -90,5 +90,12 @@ clang -std=c11 -O2 -Wall -Werror -Idist tests/c/smoke.c dist/clever_utf8.c -o "$
   || { cat "$OUT/smoke-cc.log"; fail "dist/clever_utf8.c does not build cleanly with tests/c/smoke.c"; }
 "$OUT/smoke" | sed 's/^/   /'
 [[ ${PIPESTATUS[0]} == 0 ]] || fail "dist smoke test"
+# the other arms of the C: portable (-DCLEVER_NO_HW) and x86-64 SSSE3 (Rosetta 2), smoke only
+clang -std=c11 -O2 -DCLEVER_NO_HW -Wall -Werror -Idist tests/c/smoke.c dist/clever_utf8.c -o "$OUT/smoke-nohw" && "$OUT/smoke-nohw" > /dev/null \
+  || fail "dist smoke test (-DCLEVER_NO_HW)"
+if arch -x86_64 /usr/bin/true 2> /dev/null; then
+  clang -arch x86_64 -mssse3 -std=c11 -O2 -Wall -Werror -Idist tests/c/smoke.c dist/clever_utf8.c -o "$OUT/smoke-x86" && "$OUT/smoke-x86" > /dev/null \
+    || fail "dist smoke test (x86-64)"
+fi
 
 echo "== ok"

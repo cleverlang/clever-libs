@@ -149,12 +149,14 @@ Decoding accepts exactly the text encoding produces (one encoding per byte strin
   options: no `=`, and the length is not 1 mod 4;
 - the unused bits of the last group are zero.
 
-simdutf is compared with `SIMDUTF_LAST_CHUNK_STRICT`, which is this policy **except** that
-simdutf skips ASCII whitespace (the WHATWG forgiving-base64 rule) and, in the unpadded
-options, accepts padding; inputs with whitespace or padding in an unpadded option are a
-documented class in the differential test. The Rust `base64` crate's `STANDARD`,
-`URL_SAFE_NO_PAD`, `STANDARD_NO_PAD` and `URL_SAFE` engines implement this policy exactly
-and are compared without exceptions on accept/reject.
+simdutf is compared with `SIMDUTF_LAST_CHUNK_STRICT`, which is this policy for the
+padded options **except** that simdutf skips ASCII whitespace (the WHATWG
+forgiving-base64 rule); inputs with whitespace are a documented class in the differential
+test. Its strict mode is documented to reject an unpadded final chunk ("error when the
+last chunk is partial, 2 or 3 chars, and unpadded"), so the unpadded options are not
+compared with simdutf. The Rust `base64` crate's `STANDARD`, `URL_SAFE_NO_PAD`,
+`STANDARD_NO_PAD` and `URL_SAFE` engines implement this policy exactly and are compared
+in every option, without exceptions on accept/reject.
 
 ## 5. What is proven, what is tested
 
@@ -174,7 +176,7 @@ and no trusted shortcut), in `src/laws.clv`:
 - RFC 4648: both alphabets are bijections between 0..63 and their 64 characters, and
   every other byte decodes to "invalid"; the vector lane functions (Muła's encode offset
   table, the decode classification and offset tables) agree with the scalar tables on
-  every input; the size functions are exact (`encoded_len` is 4⌈n/3⌉ padded, ⌊4n/3⌉ unpadded; a decode writes exactly `decoded_len`).
+  every input; `encoded_len` is RFC 4648's, 4⌈n/3⌉ padded and ⌈4n/3⌉ unpadded, for every `n` below 2^32 (proven for options 0 and 1; 2 and 3 take the same two formulas). That a decode writes exactly `decoded_len` bytes is tested, not proven.
 
 **Tested**, not proven: that the vector loops compute what the scalar code computes (the
 kernel does not translate vector code; `tests/tested_laws.txt` lists the laws run by

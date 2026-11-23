@@ -75,5 +75,22 @@ def main(argv):
     return 0
 
 
+def matrix(path, base, sizes=("64", "4096", "65536", "1048576")):
+    """Markdown: speedup and verdict of every op x corpus x size against one baseline."""
+    rs = [r for r in rows(json.load(open(path))) if r["base"] == base]
+    ops = list(dict.fromkeys(r["op"] for r in rs))
+    out = ["| workload | corpus | " + " | ".join(SIZE[s] for s in sizes) + " |",
+           "|---|---|" + "---:|" * len(sizes)]
+    for op in ops:
+        for corpus in dict.fromkeys(r["corpus"] for r in rs if r["op"] == op):
+            cells = []
+            for s in sizes:
+                m = [r for r in rs if r["op"] == op and r["corpus"] == corpus and r["size"] == s]
+                cells.append("%.2fx %s" % (m[0]["speedup"], {"win": "W", "tie": "=", "loss": "L"}[m[0]["verdict"]]) if m else "")
+            out.append("| %s | %s | %s |" % (op, corpus, " | ".join(cells)))
+    return "\n".join(out)
+
+
 if __name__ == "__main__":
     sys.exit(main(sys.argv))
+
