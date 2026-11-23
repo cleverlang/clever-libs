@@ -53,20 +53,24 @@ const NO_INDEX: U64 = 0xFFFF_FFFF_FFFF_FFFF
 
 // ---- what the field lines say (a scratch array of the parse) -----------------------------
 
-const S_CL_COUNT: U64 = 0      // Content-Length field lines
-const S_CL: U64 = 1            // their value
-const S_TE_COUNT: U64 = 2      // Transfer-Encoding field lines
-const S_CHUNKED: U64 = 3       // chunked seen
-const S_LAST_CHUNKED: U64 = 4  // the last coding so far is chunked
-const S_HOST_COUNT: U64 = 5
-const S_HOST: U64 = 6          // the index of the first Host line
-const S_FLAGS: U64 = 7
-const S_COUNT: U64 = 8        // field lines
-const SEM_WORDS: U64 = 12
+// The parse keeps what the field lines say in the info words that are only final once the
+// head has ended (so it needs no array of its own): the field count, the Content-Length
+// and the flags in their own words, the first Host line's index in I_HOST, the Host count in
+// I_FRAMING, and the rest in words 12 .. 15, cleared before returning.
+const S_COUNT: U64 = 6         // = I_FIELDS
+const S_HOST_COUNT: U64 = 7    // in I_FRAMING until the end
+const S_CL: U64 = 8            // = I_CLEN
+const S_FLAGS: U64 = 9         // = I_FLAGS
+const S_HOST: U64 = 10         // = I_HOST, the index of the first Host line
+const S_CL_COUNT: U64 = 12     // Content-Length field lines
+const S_TE_COUNT: U64 = 13     // Transfer-Encoding field lines
+const S_CHUNKED: U64 = 14      // chunked seen
+const S_LAST_CHUNKED: U64 = 15 // the last coding so far is chunked
 
 // the case-folded names compared by loads (letters and '-': `| 0x20` is exact on tchar
 // bytes for them, law fold_exact), little-endian
 const N_HOST: U32 = 0x74736F68u32                  // "host"
+const N_HOST_COLON_SP: U64 = 0x203A74736F68u64     // "host: "
 const N_CONTENT_: U64 = 0x2D746E65746E6F63u64      // "content-"
 const N_T_LENGTH: U64 = 0x6874676E656C2D74u64      // "t-length" (bytes 6..13 of content-length)
 const N_EXPECT: U64 = 0x746365707865u64 // "expect"
@@ -142,7 +146,7 @@ fun special(buf: &Bytes, i: U64, n: U64): U64 {
 // second line must give the same value (RFC 9110 §8.6)
 const CL_GUARD: U64 = 922337203685477580u64
 
-fun contentLength(buf: &Bytes, v: U64, e: U64, sem: &mut Array<U64, 12>): U64 {
+fun contentLength(buf: &Bytes, v: U64, e: U64, sem: &mut Array<U64, 16>): U64 {
   if (v >= e || e > buf.len) { return E_BAD_CONTENT_LENGTH }
   var acc = 0u64
   for (i in v until e) {
@@ -188,7 +192,7 @@ fun findByte(buf: &Bytes, s: U64, e: U64, c: U8): U64 {
 // ignore empty list elements; for the one field that frames the message this parser rejects
 // them instead, as readers disagree on such lists (docs/DESIGN.md §3). chunked at most once;
 // remembers whether the last coding of the field lines so far is chunked (RFC 9112 §6.1).
-fun transferEncoding(buf: &Bytes, v: U64, e: U64, sem: &mut Array<U64, 12>): U64 {
+fun transferEncoding(buf: &Bytes, v: U64, e: U64, sem: &mut Array<U64, 16>): U64 {
   if (e > buf.len || v >= e) { return E_BAD_TRANSFER_ENCODING }
   sem[S_TE_COUNT] = sem[S_TE_COUNT] +% 1u64
   // the usual value, whole: chunked
@@ -222,7 +226,7 @@ fun transferEncoding(buf: &Bytes, v: U64, e: U64, sem: &mut Array<U64, 12>): U64
 
 // Connection: the options close, keep-alive and upgrade, case-insensitively; other options
 // and empty elements are ignored (RFC 9110 §7.6.1)
-fun connection(buf: &Bytes, v: U64, e: U64, sem: &mut Array<U64, 12>) {
+fun connection(buf: &Bytes, v: U64, e: U64, sem: &mut Array<U64, 16>) {
   if (e > buf.len || v > e) { return }
   // the usual values, whole: keep-alive, close, upgrade
   val n = e - v
@@ -265,19 +269,27 @@ fun hostOk(buf: &Bytes, v: U64, e: U64): Bool {
   scanHost(buf, v) >= e
 }
 
+// a Host line's meaning: the value checked, the first line's index kept, the lines counted
+inline fun hostMeaning(buf: &Bytes, v: U64, e: U64, index: U64, sem: &mut Array<U64, 16>): U64 {
+  if (!hostOk(buf, v, e)) { return E_BAD_HOST }
+  if (sem[S_HOST_COUNT] == 0) { sem[S_HOST] = index }
+  sem[S_HOST_COUNT] = sem[S_HOST_COUNT] +% 1u64
+  0
+}
+
 // the meaning of one field line (name at i, n bytes; value buf[v .. e)): 0 or an error code
+// the name lengths of the fields with a meaning (4, 6, 7, 10, 14, 17) as bits of a word
+const SPECIAL_LENGTHS: U64 = 0x2_44D0u64
+
 fun fieldMeaning(buf: &Bytes, i: U64, n: U64, v: U64, e: U64, index: U64,
-  sem: &mut Array<U64, 12>): U64 {
+  sem: &mut Array<U64, 16>): U64 {
+  // most names have another length: one test
+  if (n >= 64 || ((SPECIAL_LENGTHS >> n) & 1u64) == 0) { return 0 }
   val k = special(buf, i, n)
   if (k == K_NONE) { return 0 }
   if (k == K_CONTENT_LENGTH) { return contentLength(buf, v, e, sem) }
   if (k == K_TRANSFER_ENCODING) { return transferEncoding(buf, v, e, sem) }
-  if (k == K_HOST) {
-    if (!hostOk(buf, v, e)) { return E_BAD_HOST }
-    if (sem[S_HOST_COUNT] == 0) { sem[S_HOST] = index }
-    sem[S_HOST_COUNT] = sem[S_HOST_COUNT] +% 1u64
-    return 0
-  }
+  if (k == K_HOST) { return hostMeaning(buf, v, e, index, sem) }
   if (k == K_CONNECTION) {
     connection(buf, v, e, sem)
     return 0
@@ -302,43 +314,64 @@ inline fun putField(h: &mut Array<U32, 4>, n0: U64, n1: U64, v0: U64, v1: U64) {
 // The field lines from p0 to the empty line: their spans in `hdrs` (4 words each), their
 // meaning in `sem` when `meaning`; returns the offset after the empty line, INCOMPLETE or an
 // error. buf.len < 2^32 (the callers check), so every offset fits a U32.
-fun fields(buf: &Bytes, p0: U64, hdrs: &mut Slice<U32>, sem: &mut Array<U64, 12>,
+fun fields(buf: &Bytes, p0: U64, hdrs: &mut Slice<U32>, sem: &mut Array<U64, 16>,
   meaning: Bool): U64 {
   var p = p0
   var o = 0u64
   var count = 0u64
   // a field line takes at least 4 bytes, so buf.len rounds are enough
   for (round in 0u64 until buf.len) {
-    if (p >= buf.len) { break }
-    val c = buf[p]
-    if (c == CR) {
-      if (buf.len - p < 2) { return INCOMPLETE }
-      if (at(buf, p +% 1u64) != LF) { return err(E_BARE_CR) }
+    // the empty line that ends the head: one 16-bit compare, before any scan
+    if (ld16(buf, p) == CRLF16) {
       sem[S_COUNT] = count
       return p +% 2u64
     }
-    if (c == LF) { return err(E_BARE_LF) }
-    if (c == SP || c == HTAB) { return err(E_OBS_FOLD) }
-    // the name: tchar up to the colon
-    val ne = scanTchar(buf, p)
+    // The value's end, scanned from the line's start, in parallel with the name: the name
+    // (tchar), the colon and SP hold no byte the value scan stops at, so on the usual line
+    // the first stop from p is the first stop of the value. (An HTAB in the OWS stops it
+    // earlier: then the value is scanned again from its start, below.) The name scan only
+    // feeds the checks, so one scan per line is on the path from one line to the next.
+    val e0 = scanValue(buf, p)
+    // "Host: " (the field of every HTTP/1.1 request; the letters case-folded, ':' and SP
+    // exact) is the name its scan would find: no scan, and its meaning is known
+    val host = ((ld64(buf, p) | FOLD32.toU64()) & 0xFFFF_FFFF_FFFFu64) == N_HOST_COLON_SP
+    // the name: tchar up to the colon. A line that starts with another byte is the empty
+    // line that ends the head, or an error (tested only then: a field line starts with tchar)
+    val ne = if (host) { p +% 4u64 } else { scanTchar(buf, p) }
+    if (ne == p) {
+      if (p >= buf.len) { return INCOMPLETE }
+      val c = buf[p]
+      if (c == CR) {
+        if (buf.len - p < 2) { return INCOMPLETE }
+        if (at(buf, p +% 1u64) != LF) { return err(E_BARE_CR) }
+        sem[S_COUNT] = count
+        return p +% 2u64
+      }
+      if (c == LF) { return err(E_BARE_LF) }
+      if (c == SP || c == HTAB) { return err(E_OBS_FOLD) }
+      return err(E_BAD_HEADER_NAME)
+    }
     if (ne >= buf.len) { return INCOMPLETE }
-    if (ne == p || buf[ne] != COLON) { return err(E_BAD_HEADER_NAME) }
+    if (buf[ne] != COLON) { return err(E_BAD_HEADER_NAME) }
     // OWS, the value (HTAB steps over), OWS
-    // usually one SP, then the value
+    // usually ": " then the value (one 16-bit load); else skip the OWS
     var v = ne +% 2u64
-    if (at(buf, ne +% 1u64) != SP || isOws(at(buf, v))) { v = skipClass(buf, ne +% 1u64, buf.len, C_OWS) }
-    var e = scanValue(buf, v)
+    if (ld16(buf, ne) != COLON_SP16 || isOws(at(buf, v))) { v = skipClass(buf, ne +% 1u64, buf.len, C_OWS) }
+    var e = if (e0 >= v) { e0 } else { scanValue(buf, v) }
     for (k in v until buf.len) {
       if (at(buf, e) != HTAB) { break }
       e = scanValue(buf, e +% 1u64)
     }
-    if (e >= buf.len) { return INCOMPLETE }
-    val stop = buf[e]
-    if (stop != CR) {
-      return if (stop == LF) { err(E_BARE_LF) } else { err(E_BAD_HEADER_VALUE) }
+    // CR LF ends the line (one 16-bit compare); anything else is INCOMPLETE or an error
+    if (ld16(buf, e) != CRLF16) {
+      if (e >= buf.len) { return INCOMPLETE }
+      val stop = buf[e]
+      if (stop != CR) {
+        return if (stop == LF) { err(E_BARE_LF) } else { err(E_BAD_HEADER_VALUE) }
+      }
+      if (buf.len - e < 2) { return INCOMPLETE }
+      return err(E_BARE_CR)
     }
-    if (buf.len - e < 2) { return INCOMPLETE }
-    if (at(buf, e +% 1u64) != LF) { return err(E_BARE_CR) }
     var ve = e
     for (k in v until e) {
       if (!isOws(at(buf, ve -% 1u64))) { break }
@@ -348,7 +381,7 @@ fun fields(buf: &Bytes, p0: U64, hdrs: &mut Slice<U32>, sem: &mut Array<U64, 12>
     if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
     putField(hdrs.sub(o, 4), p, ne -% p, v, ve -% v)
     if (meaning) {
-      val r = fieldMeaning(buf, p, ne -% p, v, ve, count, sem)
+      val r = if (host) { hostMeaning(buf, v, ve, count, sem) } else { fieldMeaning(buf, p, ne -% p, v, ve, count, sem) }
       if (r != 0) { return err(r) }
     }
     o = o +% 4u64
@@ -360,6 +393,10 @@ fun fields(buf: &Bytes, p0: U64, hdrs: &mut Slice<U32>, sem: &mut Array<U64, 12>
 
 // ---- start lines -------------------------------------------------------------------------
 
+const W_GET_SP: U64 = 0x20544547u64          // "GET "
+const W_PUT_SP: U64 = 0x20545550u64          // "PUT "
+const W_POST_SP: U64 = 0x2054534F50u64       // "POST "
+const W_HEAD_SP: U64 = 0x2044414548u64       // "HEAD "
 const HTTP11: U64 = 0x312E312F50545448u64   // "HTTP/1.1"
 const HTTP10: U64 = 0x302E312F50545448u64   // "HTTP/1.0"
 const VERSION_PREFIX: Array<U8, 7> = [72, 84, 84, 80, 47, 49, 46]   // "HTTP/1."
@@ -444,6 +481,12 @@ fun targetForm(buf: &Bytes, t0: U64, t1: U64, method: U64): U64 {
 
 // ---- requests ----------------------------------------------------------------------------
 
+// clears words 6 .. 15, where the parse keeps its state (before the field lines; word 11
+// is written after them)
+inline fun clearState(info: &mut Array<U64, 16>) {
+  for (k in 6u64 until 16) { info[k] = 0 }
+}
+
 inline fun clearTail(info: &mut Array<U64, 16>) {
   info[12] = 0
   info[13] = 0
@@ -475,10 +518,31 @@ fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>):
   }
   if (p >= buf.len) { return INCOMPLETE }
   if (buf[p] == LF) { return err(E_BARE_LF) }
-  // method SP request-target SP HTTP-version CRLF
-  val me = scanTchar(buf, p)
+  // method SP request-target SP HTTP-version CRLF. The usual methods are one 8-byte load
+  // ("GET ", "POST ", "HEAD ", "PUT ": tchar then SP, what the scan would find); any other
+  // token goes through the scan.
+  val w0 = ld64(buf, p)
+  var me = p
+  var method = M_OTHER
+  if ((w0 & 0xFFFF_FFFFu64) == W_GET_SP) {
+    me = p +% 3u64
+    method = M_GET
+  } else if ((w0 & 0xFF_FFFF_FFFFu64) == W_POST_SP) {
+    me = p +% 4u64
+    method = M_POST
+  } else if ((w0 & 0xFF_FFFF_FFFFu64) == W_HEAD_SP) {
+    me = p +% 4u64
+    method = M_HEAD
+  } else if ((w0 & 0xFFFF_FFFFu64) == W_PUT_SP) {
+    me = p +% 3u64
+    method = M_PUT
+  } else {
+    me = scanTchar(buf, p)
+    if (me >= buf.len) { return INCOMPLETE }
+    if (me == p || buf[me] != SP) { return err(E_BAD_METHOD) }
+    method = methodId(buf, p, me -% p)
+  }
   if (me >= buf.len) { return INCOMPLETE }
-  if (me == p || buf[me] != SP) { return err(E_BAD_METHOD) }
   val t0 = me + 1
   val te = scanVchar(buf, t0)
   if (te >= buf.len) { return INCOMPLETE }
@@ -493,14 +557,16 @@ fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>):
   if (v0 <= buf.len && buf.len - v0 >= 10) {
     val w = buf.loadLe64(v0)
     if (w == HTTP11) { minor = 1 } else if (w != HTTP10) { return err(E_BAD_VERSION) }
-    val c8 = at(buf, v0 + 8)
-    if (c8 != CR) { return if (c8 == LF) { err(E_BARE_LF) } else { err(E_BAD_VERSION) } }
-    if (at(buf, v0 + 9) != LF) { return err(E_BARE_CR) }
+    if (ld16(buf, v0 + 8) != CRLF16) {
+      val c8 = at(buf, v0 + 8)
+      if (c8 != CR) { return if (c8 == LF) { err(E_BARE_LF) } else { err(E_BAD_VERSION) } }
+      return err(E_BARE_CR)
+    }
   } else {
     return versionPrefix(buf, v0, CR, E_BAD_VERSION)
   }
-  val method = methodId(buf, p, me -% p)
-  val form = targetForm(buf, t0, te, method)
+  // origin-form, the usual target, decided here; the other forms by targetForm
+  val form = if (method != M_CONNECT && at(buf, t0) == 47u8) { 0u64 } else { targetForm(buf, t0, te, method) }
   if (form == BAD_FORM) { return err(E_BAD_TARGET) }
   info[I_METHOD] = method
   info[I_METHOD_OFF] = p
@@ -508,30 +574,29 @@ fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>):
   info[I_TARGET_OFF] = t0
   info[I_TARGET_LEN] = te -% t0
   info[I_MINOR] = minor
+  clearState(info)
+  val end = fields(buf, v0 +% 10u64, hdrs, info, true)
   info[I_FORM] = form
-  var sem: Array<U64, 12> = [0u64; 12]
-  val end = fields(buf, v0 +% 10u64, hdrs, sem, true)
   if (isFail(end)) { return end }
   // framing (RFC 9112 §6): TE and CL never together; TE needs HTTP/1.1 and chunked last
-  val flags = sem[S_FLAGS]
-  info[I_FIELDS] = sem[S_COUNT]
+  val flags = info[S_FLAGS]
+  val hosts = info[S_HOST_COUNT]
   var f = flags
-  if (sem[S_TE_COUNT] != 0) {
+  if (info[S_TE_COUNT] != 0) {
     if (minor == 0) { return err(E_TE_IN_HTTP10) }
-    if (sem[S_CL_COUNT] != 0) { return err(E_CL_AND_TE) }
-    if (sem[S_LAST_CHUNKED] == 0) { return err(E_CHUNKED_NOT_FINAL) }
+    if (info[S_CL_COUNT] != 0) { return err(E_CL_AND_TE) }
+    if (info[S_LAST_CHUNKED] == 0) { return err(E_CHUNKED_NOT_FINAL) }
     info[I_FRAMING] = F_CHUNKED
     info[I_CLEN] = 0
     f = f | FL_TE
   } else {
     info[I_FRAMING] = F_LENGTH
-    info[I_CLEN] = sem[S_CL]
-    if (sem[S_CL_COUNT] != 0) { f = f | FL_CL }
+    if (info[S_CL_COUNT] != 0) { f = f | FL_CL }
   }
   // Host (RFC 9112 §3.2): exactly one in HTTP/1.1, at most one in HTTP/1.0
-  if (sem[S_HOST_COUNT] > 1) { return err(E_DUPLICATE_HOST) }
-  if (minor == 1 && sem[S_HOST_COUNT] == 0) { return err(E_MISSING_HOST) }
-  info[I_HOST] = if (sem[S_HOST_COUNT] != 0) { sem[S_HOST] } else { NO_INDEX }
+  if (hosts > 1) { return err(E_DUPLICATE_HOST) }
+  if (minor == 1 && hosts == 0) { return err(E_MISSING_HOST) }
+  if (hosts == 0) { info[I_HOST] = NO_INDEX }
   info[I_FLAGS] = f | keepAlive(minor, flags)
   clearTail(info)
   end
@@ -576,35 +641,33 @@ fun parseResponse(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>)
   info[I_METHOD] = 0
   info[I_METHOD_OFF] = 0
   info[I_METHOD_LEN] = 0
-  info[I_CLEN] = 0
-  info[I_HOST] = NO_INDEX
   info[I_TARGET_OFF] = 13
   info[I_TARGET_LEN] = e -% 13u64
   info[I_MINOR] = minor
+  clearState(info)
+  val end = fields(buf, e +% 2u64, hdrs, info, true)
   info[I_FORM] = status
-  var sem: Array<U64, 12> = [0u64; 12]
-  val end = fields(buf, e +% 2u64, hdrs, sem, true)
   if (isFail(end)) { return end }
-  val flags = sem[S_FLAGS]
-  info[I_FIELDS] = sem[S_COUNT]
+  val flags = info[S_FLAGS]
   var f = flags
-  val te = sem[S_TE_COUNT] != 0
-  val cl = sem[S_CL_COUNT] != 0
+  val te = info[S_TE_COUNT] != 0
+  val cl = info[S_CL_COUNT] != 0
+  info[I_HOST] = NO_INDEX
   if (te) { f = f | FL_TE }
   if (cl) { f = f | FL_CL }
   if (te && cl) { return err(E_CL_AND_TE) }
   if (te && minor == 0) { return err(E_TE_IN_HTTP10) }
   // the body (RFC 9112 §6.3)
+  if (!cl) { info[I_CLEN] = 0 }
   if (status < 200 || status == 204) {
     if (te || cl) { return err(E_BODY_FORBIDDEN) }
     info[I_FRAMING] = F_NONE
   } else if (status == 304) {
     info[I_FRAMING] = F_NONE
   } else if (te) {
-    info[I_FRAMING] = if (sem[S_LAST_CHUNKED] != 0) { F_CHUNKED } else { F_UNTIL_CLOSE }
+    info[I_FRAMING] = if (info[S_LAST_CHUNKED] != 0) { F_CHUNKED } else { F_UNTIL_CLOSE }
   } else if (cl) {
     info[I_FRAMING] = F_LENGTH
-    info[I_CLEN] = sem[S_CL]
   } else {
     info[I_FRAMING] = F_UNTIL_CLOSE
   }
@@ -619,9 +682,7 @@ fun parseResponse(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>)
 
 fun parseFieldSection(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>): U64 {
   clearInfo(info)
-  var sem: Array<U64, 12> = [0u64; 12]
-  val end = fields(buf, 0, hdrs, sem, false)
+  val end = fields(buf, 0, hdrs, info, false)
   if (isFail(end)) { return end }
-  info[I_FIELDS] = sem[S_COUNT]
   end
 }

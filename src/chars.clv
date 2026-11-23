@@ -12,6 +12,8 @@ const COLON: U8 = 58
 const COMMA: U8 = 44
 const SEMI: U8 = 59
 const DQUOTE: U8 = 34
+const CRLF16: U16 = 0x0A0Du16   // CR LF as a little-endian 16-bit load
+const COLON_SP16: U16 = 0x203Au16 // ": "
 const BSLASH: U8 = 92
 
 // the bits of CLASS (src/tables.clv; src/laws.clv proves each against its definition)
@@ -85,6 +87,8 @@ const E_HPACK_BAD_CTX: U64 = 47
 // every export free of trap sites without a proof about the callers' arithmetic.
 
 inline fun at(b: &Bytes, i: U64): U8 = if (i < b.len) { b[i] } else { 0u8 }
+inline fun ld16(b: &Bytes, i: U64): U16 =
+  if (i <= b.len && b.len - i >= 2) { b.loadLe16(i) } else { 0u16 }
 inline fun ld32(b: &Bytes, i: U64): U32 =
   if (i <= b.len && b.len - i >= 4) { b.loadLe32(i) } else { 0u32 }
 inline fun ld64(b: &Bytes, i: U64): U64 =

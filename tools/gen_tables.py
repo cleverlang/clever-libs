@@ -92,6 +92,71 @@ def nibble_tables(member):
     return lo, hi
 
 
+# ---- the chunk-extension DFA (RFC 9112 §7.1.1) ------------------------------------------
+#
+# The states of src/chunked.clv's extStep (X_START .. X_QESC = 0 .. 8; 9 an error, 10 the
+# CR that ends the extension), and byte classes that extStep cannot tell apart:
+# 0 other, 1 CR, 2 ";", 3 "=", 4 DQUOTE, 5 "\", 6 OWS, 7 tchar, 8 qdtext not in 2..7.
+# EXT_NEXT[16 * state + class] is extStep(state, byte); rows 9 .. 15 are all errors.
+# Law ext_dfa_* (src/laws.clv) proves the table equals extStep for every state and byte.
+
+X_ERR, X_END = 9, 10
+
+
+def ext_class(c):
+    k = classes(c)
+    if c == 13:
+        return 1
+    if c == 59:
+        return 2
+    if c == 61:
+        return 3
+    if c == 34:
+        return 4
+    if c == 92:
+        return 5
+    if k & C_OWS:
+        return 6
+    if k & C_TCHAR:
+        return 7
+    if k & C_QDTEXT:
+        return 8
+    return 0
+
+
+def ext_step(x, cls):
+    """extStep of src/chunked.clv on a byte of class cls"""
+    CR, SEMI, EQ, DQ, BS, OWS, TCH, QD = 1, 2, 3, 4, 5, 6, 7, 8
+    if x == 0:   # X_START
+        return X_END if cls == CR else 2 if cls == SEMI else 1 if cls == OWS else X_ERR
+    if x == 1:   # X_SP
+        return 2 if cls == SEMI else 1 if cls == OWS else X_ERR
+    if x == 2:   # X_NAME0
+        return 3 if cls == TCH else 2 if cls == OWS else X_ERR
+    if x == 3:   # X_NAME
+        return {TCH: 3, CR: X_END, SEMI: 2, EQ: 5, OWS: 4}.get(cls, X_ERR)
+    if x == 4:   # X_NAME_SP
+        return {SEMI: 2, EQ: 5, OWS: 4}.get(cls, X_ERR)
+    if x == 5:   # X_VAL0
+        return {TCH: 6, DQ: 7, OWS: 5}.get(cls, X_ERR)
+    if x == 6:   # X_TOKEN
+        return {TCH: 6, CR: X_END, SEMI: 2, OWS: 1}.get(cls, X_ERR)
+    if x == 7:   # X_QUOTED: qdtext stays (tchar, ";", "=", OWS and the rest of qdtext)
+        return {DQ: 0, BS: 8, TCH: 7, SEMI: 7, EQ: 7, OWS: 7, QD: 7}.get(cls, X_ERR)
+    if x == 8:   # X_QESC: HTAB / SP / VCHAR / obs-text
+        return 7 if cls in (SEMI, EQ, DQ, BS, OWS, TCH, QD) else X_ERR
+    return X_ERR
+
+
+def ext_tables():
+    cls = [ext_class(c) for c in range(256)]
+    nxt = [X_ERR] * 256
+    for x in range(9):
+        for k in range(16):
+            nxt[16 * x + k] = ext_step(x, k) if k <= 8 else X_ERR
+    return cls, nxt
+
+
 # ---- the static table's name hash ------------------------------------------------------
 
 def name_hash(name, k):
@@ -193,6 +258,7 @@ def gen_tables(static, codes):
     tlo, thi = nibble_tables(lambda c: c in TCHAR)
     llo, lhi = nibble_tables(lambda c: c in TCHAR and not (0x41 <= c <= 0x5A))
     hlo, hhi = nibble_tables(lambda c: (classes(c) & C_HOST) != 0)
+    ecls, enxt = ext_tables()
 
     def vec(name, vals):
         return f"inline fun {name}(): Vec<U8, 16> = Vec<U8, 16>(" + ", ".join(str(v) for v in vals) + ")"
@@ -243,6 +309,11 @@ def gen_tables(static, codes):
         vec("ltcharLoVec", llo), vec("ltcharHiVec", lhi),
         vec("hostLoVec", hlo), vec("hostHiVec", hhi),
         "",
+        "// ---- the chunk-extension DFA (tools/gen_tables.py says how; law ext_dfa_*) ----\n",
+        "// the byte classes: 0 other, 1 CR, 2 ';', 3 '=', 4 DQUOTE, 5 '\\\\', 6 OWS, 7 tchar, 8 other qdtext",
+        arr("EXT_CLASS", "U8", ecls),
+        "// EXT_NEXT[16 * state + class]: the next state (0 .. 8), 9 an error, 10 the end (CR)",
+        arr("EXT_NEXT", "U8", enxt),
         "// ---- the HPACK static table (RFC 7541 Appendix A); entries 0, 62 and 63 are unused ----\n",
         arr("ST_DATA", "U8", list(data)),
         arr("ST_NAME_OFF", "U16", noff),

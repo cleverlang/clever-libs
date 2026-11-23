@@ -237,6 +237,9 @@ Proven by the Clever kernel (`clever prove`; `proof by bv` or `decide`; no `sorr
   gives the RFC's bytes and the decoder reads them back (48 laws; the composition of the
   two is property-tested, as the kernel's bit-blaster runs out of memory on it)
 - the HPACK static lookup finds every entry of Appendix A, by name and by name and value
+- the chunk-extension DFA equals the RFC 9112 §7.1.1 grammar's state function for every
+  state and byte; the length mask and the word constants of the fast paths are the bytes
+  and lengths they stand for; case folding is exact for any byte against a letter
 - the Huffman code table is canonical for its lengths, complete (Kraft sum 1), and
   prefix-free (pairwise); EOS is 30 ones; every entry of the 12-bit decode table
   decodes the symbols whose codes it starts with; the slow path's limits are the
@@ -297,18 +300,38 @@ nghttp2 and h2 under ASan/UBSan, and both wasm routes against native.
 
 ## 7. How the HTTP/1 scanners work
 
-A field line costs one vector scan for the name (tchar, by two `lookup16` nibble tables
-whose and is 0 exactly outside tchar), the colon, usually one SP, and one vector scan for
-the value (a lane below 0x20 or 0x7F stops it; HTAB stops it too and the parser steps
-over it). Each 16-byte comparison mask is packed four bits per lane by a shift-right-
-narrow (`nibbles`: a 16-bit lane shift and an even-byte shuffle, which LLVM emits as one
-`SHRN` on NEON), so the first stop is `ctz / 4` and an empty mask is one compare with 0.
-The last bytes of the buffer are scanned by one more 16-byte load that ends at the end of
-the buffer, its mask shifted past the bytes already scanned; only a buffer shorter than
-16 bytes is scanned byte by byte. Every vector load is preceded by its own bounds
-condition, which the optimizer folds, so no check is left and none is needed.
+**One scan per field line on the critical path.** A field line costs a vector scan for the
+name (tchar, by two `lookup16` nibble tables whose and is 0 exactly outside tchar) and one
+for the value (a lane below 0x20 or 0x7F stops it). Each 16-byte comparison mask is packed
+four bits per lane by a shift-right-narrow (`nibbles`: a 16-bit lane shift and an
+even-byte shuffle, which LLVM emits as one `SHRN` on NEON), so the first stop is `ctz / 4`.
+The value scan starts at the line's *start*, not after the colon. The name (tchar), the
+colon and SP hold no byte the value scan stops at, so on the usual line the first stop
+from the line start is the value's end (an HTAB in the OWS stops it earlier, and then the
+value is scanned again from its start). So the position of the next line depends on that
+one scan; the name scan, the colon and the OWS only feed checks, whose predicted branches
+run beside it. (Round 1 chained name scan → colon → value scan → next line, ~40 cycles of
+vector-to-scalar latency per field; Round 2 halved the time per field on 200-800 byte heads.)
 
-The chunked decoder's fast path takes whole chunks (`HEX CRLF data CRLF`, no extension)
-in a tight loop, copying chunks of up to 64 bytes 16 bytes at a time; anything else (an
-extension, the last chunk, a chunk split across calls) goes through the byte-at-a-time
-state machine, which reaches the same state.
+**Fixed cost per head.** The usual methods are one 8-byte load (`GET `, `POST `, `HEAD `,
+`PUT `: tchar then SP, what the method scan would find); a line starting `Host: ` (letters
+case-folded, the colon and SP exact; law `fold_letter`) skips the name scan and the
+special-name dispatch; the empty line that ends the head is one 16-bit compare before any
+scan; CRLF after a value and after the version, and `": "` after a name, are 16-bit
+compares; origin-form targets are decided inline. The parse keeps its state in the info
+words that are only final at the end (no local array, so no stack-protector canary).
+Every one of these takes exactly the decision the general path would take: the cases, the
+differential fuzzer and the model check that verdicts and spans are unchanged.
+
+**The buffer's tail.** The last bytes of the buffer are scanned by one more 16-byte load
+that ends at the end of the buffer, its mask shifted past the bytes already scanned; only
+a buffer shorter than 16 bytes is scanned byte by byte. Every vector load is preceded by
+its own bounds condition, which the optimizer folds, so no check is left.
+
+**Chunked bodies.** The fast path takes whole chunks (`HEX [chunk-ext] CRLF data CRLF`) in
+a tight loop. Chunk extensions are checked by a DFA (`EXT_CLASS`, `EXT_NEXT` in
+src/tables.clv: 9 byte classes, 9 states, two loads per byte), which laws `ext_dfa_*`
+prove equal to the grammar's state function `extStep` for every state and byte. Data of up
+to 64 bytes is copied 16 bytes at a time, longer data by `memcpy`. Anything else (an
+error, the last chunk, a chunk split across calls) goes through the state machine, which
+runs the same DFA and reaches the same state.

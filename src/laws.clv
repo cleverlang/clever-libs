@@ -446,3 +446,61 @@ fun spread4(x: U64): U64 {
   r
 }
 law nibbles_spread(x: U64): nibbles(maskOf(x)) == spread4(x & 0xFFFFu64)
+
+// ---- the chunk-extension DFA ---------------------------------------------------------------
+
+// EXT_NEXT[16 x + EXT_CLASS[c]] is extStep(x, c) for every state x of the extension grammar
+// and every byte c (9 standing for X_ERR, 10 for X_END); rows 9 .. 15 are errors, and every
+// class is below 9, so the decoder's DFA is the grammar's state function
+fun extStepCode(x: U64, c: U8): U64 {
+  val r = extStep(x, c)
+  if (r == X_ERR) { 9u64 } else if (r == X_END) { 10u64 } else { r }
+}
+fun extDfaOk(lo: U64, hi: U64): Bool {
+  var ok = true
+  for (x in lo until hi) {
+    for (i in 0u64 until 256) {
+      if (EXT_NEXT[16u64 * x + EXT_CLASS[i].toU64()].toU64() != extStepCode(x, i.truncU8())) { ok = false }
+    }
+  }
+  ok
+}
+law ext_dfa_0(): extDfaOk(0, 3)
+  proof by decide
+law ext_dfa_1(): extDfaOk(3, 6)
+  proof by decide
+law ext_dfa_2(): extDfaOk(6, 9)
+  proof by decide
+fun extRowsOk(): Bool {
+  var ok = true
+  for (i in 0u64 until 256) { if (EXT_CLASS[i] >= 9u8) { ok = false } }
+  for (x in 9u64 until 16) {
+    for (k in 0u64 until 16) { if (EXT_NEXT[16u64 * x + k] != 9u8) { ok = false } }
+  }
+  ok
+}
+law ext_dfa_rows(): extRowsOk()
+  proof by decide
+
+// the length mask of fieldMeaning holds exactly the lengths special() compares; the 16-bit
+// and method words are the bytes they stand for
+fun lengthsOk(): Bool {
+  var ok = true
+  for (n in 0u64 until 64) {
+    val want = n == 4 || n == 6 || n == 7 || n == 10 || n == 14 || n == 17
+    if ((((SPECIAL_LENGTHS >> n) & 1u64) != 0) != want) { ok = false }
+  }
+  ok && CRLF16 == 0x0A0Du16 && COLON_SP16 == (58u16 | (32u16 << 8))
+    && W_GET_SP == le32(71u8, 69u8, 84u8, 32u8).toU64() && W_PUT_SP == le32(80u8, 85u8, 84u8, 32u8).toU64()
+    && W_POST_SP == (le32(80u8, 79u8, 83u8, 84u8).toU64() | (32u64 << 32))
+    && W_HEAD_SP == (le32(72u8, 69u8, 65u8, 68u8).toU64() | (32u64 << 32))
+    && N_HOST_COLON_SP == (le32(104u8, 111u8, 115u8, 116u8).toU64() | (58u64 << 32) | (32u64 << 40))
+}
+law special_lengths(): lengthsOk()
+  proof by decide
+
+// for any byte (not only tchar) and a lowercase letter, setting the 0x20 bit gives the letter
+// exactly for that letter in either case: the "Host: " fast path folds bytes before knowing
+// they are tchar
+law fold_letter(c: U8, t: U8): !(t >= 97u8 && t <= 122u8) || (((c | 0x20u8) == t) == (c == t || c == t - 32u8))
+  proof by bv

@@ -65,9 +65,17 @@ fun chunkedInit(st: &mut Array<U64, 8>) {
   st[CH_MAGIC] = CH_MAGIC_VALUE
 }
 
-// one byte of an extension in state x: the next state, or 99 for an error, 100 for its end (CR)
+// one byte of an extension in state x: the next state, or 99 for an error, 100 for its end
+// (CR). extStep is the specification; the decoder runs the DFA of src/tables.clv (EXT_CLASS,
+// EXT_NEXT), which law ext_dfa_* proves equal to it for every state and byte.
 const X_ERR: U64 = 99
 const X_END: U64 = 100
+const DFA_ERR: U64 = 9
+const DFA_END: U64 = 10
+
+// one step of the extension DFA: extStep(x, c), with 9 for X_ERR and 10 for X_END
+inline fun extNext(x: U64, c: U8): U64 =
+  EXT_NEXT[((x << 4) | EXT_CLASS[c].toU64()) & 255u64].toU64()
 
 fun extStep(x: U64, c: U8): U64 {
   val k = CLASS[c]
@@ -180,11 +188,12 @@ inline fun copyShort(dst: &mut Bytes, o: U64, src: &Bytes, i: U64, k: U64) {
   }
 }
 
-// The fast path: whole chunks "HEXDIG.. CRLF data CRLF" with no extension, each inside src,
-// at the start of a chunk-size line: (src offset, dst offset) after the last such chunk. It
-// stops (consuming nothing more) at anything else, the last chunk included, and the state
-// machine of chunkedDecode takes over there: the same bytes give the same result either
-// way, as chunkedDecode would reach the same state after each whole chunk.
+// The fast path: whole chunks "HEXDIG.. [chunk-ext] CRLF data CRLF", each inside src, at
+// the start of a chunk-size line: (src offset, dst offset) after the last such chunk. An
+// extension is checked by the DFA of extNext. The fast path stops (consuming nothing more)
+// at anything else, the last chunk included, and the state machine of chunkedDecode takes
+// over there: the same bytes give the same result either way, as the state machine reaches
+// the same state after each whole chunk, and decides every error itself.
 fun fastChunks(src: &Bytes, i0: U64, dst: &mut Bytes, o0: U64): (U64, U64) {
   var i = i0
   var o = o0
@@ -201,12 +210,22 @@ fun fastChunks(src: &Bytes, i0: U64, dst: &mut Bytes, o0: U64): (U64, U64) {
     }
     // 16 digits may hold more than 2^63 - 1, and a 17th digit is the state machine's error
     if (k == 0 || n == 0 || n >= 0x8000_0000_0000_0000u64 || (k == 16 && (HEXV[at(src, i +% 16u64)] < 16u8))) { break }
-    val j = i +% k
-    if (at(src, j) != CR || at(src, j +% 1u64) != LF) { break }
+    var j = i +% k
+    if (at(src, j) != CR) {
+      // an extension, up to its CR: anything else is left to the state machine
+      var x = X_START
+      for (r in j until src.len) {
+        x = extNext(x, src[r])
+        j = r
+        if (x >= DFA_ERR) { break }
+      }
+      if (x != DFA_END) { break }
+    }
+    if (ld16(src, j) != CRLF16) { break }
     val d0 = j +% 2u64
     if (d0 > src.len || n > src.len - d0 || src.len - d0 - n < 2) { break }
     val end = d0 + n
-    if (at(src, end) != CR || at(src, end +% 1u64) != LF) { break }
+    if (ld16(src, end) != CRLF16) { break }
     if (o > dst.len || n > dst.len - o) { break }
     if (n <= 64) { copyShort(dst, o, src, d0, n) } else { copyChunk(dst, o, src, d0, n) }
     o = o + n
@@ -260,17 +279,17 @@ fun chunkedDecode(st: &mut Array<U64, 8>, src: &Bytes, dst: &mut Bytes): U64 {
         } else {
           if (digits == 0) { return err(E_BAD_CHUNK_SIZE) }
           // the extension (or the CR) starts with this byte
-          val x = extStep(X_START, c)
-          if (x == X_ERR) { return err(if (c == LF) { E_BARE_LF } else { E_BAD_CHUNK_EXT }) }
-          if (x == X_END) { phase = P_SIZE_LF } else {
+          val x = extNext(X_START, c)
+          if (x == DFA_ERR) { return err(if (c == LF) { E_BARE_LF } else { E_BAD_CHUNK_EXT }) }
+          if (x == DFA_END) { phase = P_SIZE_LF } else {
             phase = P_EXT
             sub = x
           }
         }
       } else if (phase == P_EXT) {
-        val x = extStep(sub, c)
-        if (x == X_ERR) { return err(if (c == LF) { E_BARE_LF } else { E_BAD_CHUNK_EXT }) }
-        if (x == X_END) { phase = P_SIZE_LF } else { sub = x }
+        val x = extNext(sub, c)
+        if (x == DFA_ERR) { return err(if (c == LF) { E_BARE_LF } else { E_BAD_CHUNK_EXT }) }
+        if (x == DFA_END) { phase = P_SIZE_LF } else { sub = x }
       } else if (phase == P_SIZE_LF) {
         if (c != LF) { return err(E_BARE_CR) }
         if (n == 0) {
