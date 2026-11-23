@@ -15,7 +15,8 @@ package png
 //   one or two literals a non-literal gets a second refill.
 // - Matches copy 16 bytes at a time (distance >= 16), 8 (distance 8..15), or from a 16-byte
 //   pattern of the period (distance below 8: one table lookup per 16 bytes), and may
-//   write up to 15 bytes past their end: the next symbols overwrite them, and FAST_OUT
+//   write up to 31 bytes past their end (the first 32 bytes of a distance >= 16 are copied
+//   without a test): the next symbols overwrite them, and FAST_OUT
 //   leaves room.
 // - The slow loop decodes the rest one symbol at a time with every check, refilling a byte
 //   at a time; past the end of the input it shifts in zero bytes and counts them (`over`):
@@ -102,13 +103,20 @@ const PERIOD_NEXT: Array<U8, 128> = [
   4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1,
   2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3]
 
-// Copies the match of `len` bytes at distance `dist` to out[op..], writing at most 15
+// Copies the match of `len` bytes at distance `dist` to out[op..], writing at most 31
 // bytes past its end (the fast loop's room: 1 <= dist <= op, len <= 512, out.len - op >= 528).
 inline fun copyMatch(out: &mut Bytes, op: U64, dist: U64, len: U64) {
   if (dist == 0u64 || dist > op || len > 512u64 || op > out.len || out.len - op < 528u64) { return }
   val s = op - dist
   if (dist >= 16u64) {
-    var k = 0u64
+    // the first 32 bytes without a test (most matches are at most 32 long; the room above
+    // covers it), 8 at a time (one load and store also where vectors are scalars: the
+    // direct wasm route), each load after the store before it
+    out.storeLe64(op, out.loadLe64(s))
+    out.storeLe64(op + 8u64, out.loadLe64(s + 8u64))
+    out.storeLe64(op + 16u64, out.loadLe64(s + 16u64))
+    out.storeLe64(op + 24u64, out.loadLe64(s + 24u64))
+    var k = 32u64
     while (k < len) decreases (len - k) {
       Vec<U8, 16>.loadLe(out, s + k).storeLe(out, op + k)
       k = k + 16u64

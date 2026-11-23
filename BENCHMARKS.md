@@ -24,10 +24,13 @@ listed.
 - **Host lock:** each harness runs under `tools/heavy.sh`, so no other benchmark or build ran
   at the same time.
 - **Background load:** the host carried other sessions' light work. The load average was 4.15
-  at the start and 3.06 at the end of the Round 1 run, 6.20 and 1.73 for Round 2, and 3.65
-  and 1.90 for Round 3, on 18 cores.
-- **Compiler:** all three rounds use the same `clever` binary (sha256 `0fac8f23a1bf...`), so
-  the differences come from the sources.
+  at the start and 3.06 at the end of the Round 1 run, 6.20 and 1.73 for Round 2, 3.65
+  and 1.90 for Round 3, and 3.63 and 1.96 for Round 4, on 18 cores.
+- **Compiler:**
+  - Rounds 1–3 use the same `clever` binary (sha256 `0fac8f23a1bf...`), so their
+    differences come from the sources.
+  - Round 4 uses a newer one: cleverlang `feat/noabort-fact-engine` `caac42cb`, sha256
+    `1f1c3afda8fc...`. Round 4's section separates the two effects.
 - **Adler-32:** Rust `png` 0.18.1 does not verify the zlib stream's Adler-32 (its default
   `ignore_adler32: true`). Clever always does, and so does libpng. On ui-1920x1080 that is
   0.53 ms of Clever's 2.2 ms decode.
@@ -469,3 +472,186 @@ Median over 16 images: libpng / Clever 1.690 (range 1.12-4.52); Rust png / Cleve
 | decode | photo-1920x1080-rgb.png | 343 | 458 | 1.335 |
 | encode L6 | photo-1920x1080-rgb.png | 7 | 8 | 1.120 |
 | decode | sprite-512x512-pal8.png | 572 | 1,061 | 1.845 |
+
+## Round 4: hardware Adler-32 and the first 32 bytes of a match
+
+**Compiler.**
+- Round 4 is built with cleverlang `caac42cb` (`feat/noabort-fact-engine`). It has the `@hw`
+  intrinsic `udotU8`, now with a vector-arithmetic reference body (see below).
+- The sources need it: older compilers do not know `udotU8`.
+- What the compiler alone changes was measured in one session: Round 3's sources built by
+  both compilers.
+  - Native decode: within 1% on all seven images measured.
+  - Direct wasm route: within 0.2%.
+  - LLVM wasm route: decode about 4.7× faster on ui-1920x1080 (Round 3: 640 MB/s,
+    Round 4: 3,111).
+
+So the native and direct-route changes below come from the sources, and the LLVM-route
+jump from the compiler.
+
+**Two changes:**
+- **Adler-32 with `udotU8`** (`src/checksum.clv`). Each 16-byte block is two byte dot
+  products, one with ones (the block sum) and one with the weights 16..1. On arm64 that is
+  two `UDOT` instructions. Over 16 MiB it takes 0.56 ms, against 1.07 ms for Round 3's U16
+  lanes and 0.75 ms for zlib.
+  - The intrinsic's reference body runs wherever the instruction does not, wasm included.
+    Its first version extracted lanes one by one and made LLVM-route wasm decode up to 47%
+    slower (Round 3, "Tried").
+  - cleverlang `caac42cb` rewrites it as vector arithmetic: even and odd bytes in U16 lanes,
+    `mulWideLo`/`mulWideHi`, two shuffles. That passes cleverlang's `tests/hw/run.sh`
+    (10,000 records against a model, secrecy with every value secret, no trap site, one
+    `udot` in the assembly).
+  - Adler-32 of 16 MiB in Node: LLVM route 1.15 → 1.29 ms (it was 5.88 with the old
+    reference), direct route 5.66 → 4.77 ms.
+- **Match copies** (`src/inflate.clv`): a distance of 16 or more copies its first 32 bytes
+  as four 8-byte copies with no length test, then 16 at a time.
+  - Most matches here are 32 bytes or shorter (BS220: 96%, ui: 65%), and the loop's exit
+    branch was unpredictable.
+  - Eight-byte copies, not 16-byte vectors: the direct wasm route makes a 16-byte vector
+    16 scalars.
+  - Inflate alone, same session: ui-1920x1080 −8 to −11%, ui-2560x1440 −10 to −13%, BS220
+    −2%, photo-1920 within 1%.
+  - Wasm decode: +3 to +6% on the direct route, −1.2 to +2.7% on the LLVM route.
+  - Overruns grow from 15 to at most 31 bytes, inside the 528 bytes of room the fast loop
+    keeps.
+
+It keeps every guarantee:
+- 17 `@noabort(strict)` exports and no trap site;
+- `adler_chunk_lanes` restated for the dot-product lanes and proven;
+- the gate: checksums against zlib, libpng parity, ASan/UBSan, differential fuzzing, both
+  wasm routes.
+- `tests/unit/clever.lock` records the new intrinsic, so `clever trust` lists `udotU8`'s
+  instruction-equals-reference claim as assumed.
+
+### Decode, Round 3 → Round 4
+
+| Image | Clever MB/s, Round 3 | Round 4 | Round 4 / Round 3 | libpng / Clever, Round 3 | Round 4 | Rust png / Clever, Round 3 | Round 4 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| adam7-1920x1080-rgb.png | 531 | 536 | 1.01 | 1.743 | 1.765 | 1.004 | 1.016 |
+| gray16-1024x1024.png | 382 | 385 | 1.01 | 1.722 | 1.736 | 1.105 | 1.116 |
+| icon-256x256-rgba.png | 705 | 727 | 1.03 | 1.739 | 1.805 | 0.781 | 0.809 |
+| photo-1920x1080-rgb.png | 578 | 583 | 1.01 | 1.207 | 1.218 | 0.790 | 0.803 |
+| photo-3840x2160-rgba.png | 600 | 604 | 1.01 | 1.124 | 1.135 | 0.932 | 0.946 |
+| sprite-512x512-pal8.png | 3,977 | 4,484 | 1.13 | 4.520 | 5.114 | 0.789 | 0.896 |
+| ui-1920x1080-rgba.png | 3,556 | 4,181 | 1.18 | 1.193 | 1.397 | 0.752 | 0.887 |
+| ui-2560x1440-rgb.png | 3,015 | 3,527 | 1.17 | 1.154 | 1.342 | 0.742 | 0.879 |
+| Folder_512x512@2x.png | 981 | 999 | 1.02 | 1.429 | 1.428 | 1.240 | 1.245 |
+| beachball_albedo.png | 1,287 | 1,389 | 1.08 | 1.724 | 1.846 | 1.534 | 1.649 |
+| tap_sheet_sdf_4k.png | 2,015 | 2,177 | 1.08 | 1.897 | 1.974 | 1.304 | 1.376 |
+| Triangles.png | 2,643 | 2,882 | 1.09 | 1.677 | 1.815 | 1.438 | 1.551 |
+| GluedPaper_Textures_03.png | 1,148 | 1,216 | 1.06 | 1.690 | 1.755 | 1.546 | 1.617 |
+| Safari-Background_California-Dogface-Butterfly.661.png | 3,898 | 4,454 | 1.14 | 1.595 | 1.794 | 1.093 | 1.233 |
+| BS220_Stickers_StepTwo.png | 1,724 | 1,837 | 1.07 | 1.828 | 1.954 | 0.754 | 0.800 |
+| 2000011.png | 1,275 | 1,314 | 1.03 | 1.539 | 1.593 | 0.974 | 1.015 |
+
+- **vs Round 3:**
+  - Every image is as fast or faster (1.01–1.18×).
+  - The UI images gain most: ui-1920x1080 1.18×, ui-2560x1440 1.17×. Adler-32 was a
+    quarter of their decode.
+  - Then Safari 1.14×, the sprite 1.13×, and the Paeth-heavy images 1.06–1.09×.
+- **vs libpng:** faster on all 16 (1.14–5.11×, median 1.77×).
+- **vs Rust `png`:**
+  - 7 faster (1.12–1.65×), 2 ties (adam7 1.016, 2000011 1.015), 7 slower: photo-3840 0.95,
+    the sprite 0.90, both UI images 0.88–0.89, the icon 0.81, photo-1920 and BS220 0.80.
+  - The median is 1.016.
+  - Rust still skips the Adler-32 check that Clever and libpng do.
+- **Inflate alone:** ui-1920x1080's stream is now 1.45× zlib and level with `fdeflate`
+  (1.015), both checking Adler-32. On the photo streams `fdeflate` is still 0.80–0.84 of
+  Clever's time: they are literal-heavy (77% of photo-1920's bytes), and literal decoding
+  is where the gap is.
+- **Encode and deflate** are as fast or slightly faster (they also compute Adler-32): L1
+  up to 1.05×, L6 up to 1.03×.
+- **Wasm:**
+  - Direct route: decode 1.07–1.12× Round 3 (ui 416 → 447 MB/s, photo 343 → 369, the
+    sprite 572 → 643).
+  - LLVM route: ui 640 → 3,111 and the sprite 1,061 → 3,022, mostly the compiler's doing
+    (above).
+
+### Tried in Round 4 and not landed
+
+- **A 64-byte head on long-distance match copies** (four 16-byte vectors): native inflate
+  a further 2–3% faster on the UI streams, but on the direct wasm route the sprite was 7%,
+  BS220 13% and photo-1920 10% slower.
+- **The single-row 4-byte Paeth through the vector predictor** (`predict16`; isolated Paeth
+  rows are 28% of ui-1920x1080's decode samples): native ui +2–3% and Triangles +1.5%, but
+  direct-route wasm −2 to −3%.
+- **A vector reference for `udotU8` without shuffles** (U16 products reinterpreted as U32
+  lanes and masked): 2.35 ms (LLVM) and 6.89 ms (direct) for 16 MiB of Adler-32, against
+  1.29 and 4.77.
+- **Hardware CRC-32** stays out: the `crc32u*` reference bodies are bit-serial (Round 3).
+
+### Round 4 tables (bench/results/round4.txt)
+
+#### PNG decoding (MB/s of decoded bytes, stored layout)
+
+| Image | Size | Clever | libpng | Rust png | libpng / Clever time | Rust png / Clever time |
+|---|---|---:|---:|---:|---:|---:|
+| adam7-1920x1080-rgb.png | 1920x1080 | 536 | 304 | 529 | 1.765 | 1.016 |
+| gray16-1024x1024.png | 1024x1024 | 385 | 222 | 345 | 1.736 | 1.116 |
+| icon-256x256-rgba.png | 256x256 | 727 | 405 | 899 | 1.805 | 0.809 |
+| photo-1920x1080-rgb.png | 1920x1080 | 583 | 480 | 727 | 1.218 | 0.803 |
+| photo-3840x2160-rgba.png | 3840x2160 | 604 | 532 | 638 | 1.135 | 0.946 |
+| sprite-512x512-pal8.png | 512x512 | 4,484 | 876 | 5,000 | 5.114 | 0.896 |
+| ui-1920x1080-rgba.png | 1920x1080 | 4,181 | 2,999 | 4,691 | 1.397 | 0.887 |
+| ui-2560x1440-rgb.png | 2560x1440 | 3,527 | 2,646 | 4,021 | 1.342 | 0.879 |
+| Folder_512x512@2x.png | 1024x1024 | 999 | 698 | 799 | 1.428 | 1.245 |
+| beachball_albedo.png | 4096x2048 | 1,389 | 753 | 840 | 1.846 | 1.649 |
+| tap_sheet_sdf_4k.png | 5325x4096 | 2,177 | 1,104 | 1,581 | 1.974 | 1.376 |
+| Triangles.png | 3841x2161 | 2,882 | 1,588 | 1,858 | 1.815 | 1.551 |
+| GluedPaper_Textures_03.png | 3000x4500 | 1,216 | 691 | 751 | 1.755 | 1.617 |
+| Safari-Background_California-Dogface-Butterfly.661.png | 6000x6000 | 4,454 | 2,482 | 3,610 | 1.794 | 1.233 |
+| BS220_Stickers_StepTwo.png | 2936x3962 | 1,837 | 942 | 2,284 | 1.954 | 0.800 |
+| 2000011.png | 3840x2160 | 1,314 | 826 | 1,301 | 1.593 | 1.015 |
+
+Median over 16 images: libpng / Clever 1.765 (range 1.14-5.11); Rust png / Clever 1.016 (range 0.80-1.65). Above 1: Clever faster.
+
+#### PNG encoding (MB/s of raw image bytes; output size)
+
+| Image | Clever L6 | libpng L6 | Rust png Balanced | Clever L1 | libpng L1 | Rust png Fast | libpng / Clever (L6) | libpng / Clever (L1) | Rust Balanced / Clever L6 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| adam7-1920x1080-rgb.png | 10 MB/s, 2,699,591 B | 13 MB/s, 2,703,548 B | 31 MB/s, 2,981,689 B | 164 MB/s, 3,195,447 B | 112 MB/s, 3,195,573 B | 994 MB/s, 3,039,919 B | 0.771 | 1.463 | 0.326 |
+| gray16-1024x1024.png | 27 MB/s, 1,491,108 B | 25 MB/s, 1,493,160 B | 45 MB/s, 1,527,126 B | 123 MB/s, 1,525,749 B | 74 MB/s, 1,532,501 B | 692 MB/s, 1,694,077 B | 1.065 | 1.654 | 0.587 |
+| icon-256x256-rgba.png | 11 MB/s, 115,134 B | 14 MB/s, 115,303 B | 32 MB/s, 129,138 B | 166 MB/s, 136,793 B | 116 MB/s, 136,974 B | 1170 MB/s, 124,538 B | 0.790 | 1.433 | 0.338 |
+| photo-1920x1080-rgb.png | 10 MB/s, 2,699,591 B | 14 MB/s, 2,703,548 B | 32 MB/s, 2,981,689 B | 166 MB/s, 3,195,447 B | 113 MB/s, 3,195,573 B | 1003 MB/s, 3,039,919 B | 0.777 | 1.465 | 0.329 |
+| photo-3840x2160-rgba.png | 9 MB/s, 13,965,253 B | 11 MB/s, 13,986,854 B | 25 MB/s, 15,267,623 B | 167 MB/s, 16,538,946 B | 112 MB/s, 16,563,041 B | 920 MB/s, 15,077,147 B | 0.823 | 1.494 | 0.359 |
+| ui-1920x1080-rgba.png | 138 MB/s, 238,203 B | 99 MB/s, 238,553 B | 141 MB/s, 254,237 B | 782 MB/s, 441,253 B | 251 MB/s, 441,889 B | 1703 MB/s, 1,605,857 B | 1.402 | 3.119 | 0.981 |
+| ui-2560x1440-rgb.png | 137 MB/s, 388,625 B | 82 MB/s, 389,192 B | 117 MB/s, 399,354 B | 690 MB/s, 690,864 B | 234 MB/s, 691,875 B | 1411 MB/s, 2,722,359 B | 1.661 | 2.946 | 1.168 |
+| Folder_512x512@2x.png | 37 MB/s, 515,936 B | 26 MB/s, 516,683 B | 37 MB/s, 520,936 B | 335 MB/s, 696,894 B | 150 MB/s, 697,860 B | 966 MB/s, 714,528 B | 1.388 | 2.235 | 0.984 |
+| beachball_albedo.png | 82 MB/s, 1,674,990 B | 55 MB/s, 1,677,397 B | 88 MB/s, 1,686,356 B | 572 MB/s, 2,405,203 B | 201 MB/s, 2,408,728 B | 1228 MB/s, 2,223,254 B | 1.488 | 2.844 | 0.931 |
+| tap_sheet_sdf_4k.png | 341 MB/s, 576,197 B | 158 MB/s, 577,091 B | 417 MB/s, 588,740 B | 1097 MB/s, 810,522 B | 249 MB/s, 811,044 B | 3220 MB/s, 1,043,549 B | 2.157 | 4.413 | 0.818 |
+| Triangles.png | 535 MB/s, 462,438 B | 167 MB/s, 488,160 B | 507 MB/s, 455,798 B | 1415 MB/s, 719,044 B | 262 MB/s, 781,495 B | 2191 MB/s, 777,796 B | 3.193 | 5.399 | 1.055 |
+| GluedPaper_Textures_03.png | 33 MB/s, 8,869,933 B | 34 MB/s, 8,883,565 B | 31 MB/s, 8,612,638 B | 297 MB/s, 10,767,475 B | 151 MB/s, 10,783,431 B | 848 MB/s, 19,429,674 B | 0.967 | 1.967 | 1.058 |
+| Safari-Background_California-Dogface-Butterfly.661.png | 620 MB/s, 1,071,789 B | 221 MB/s, 1,073,378 B | 689 MB/s, 1,033,529 B | 1592 MB/s, 2,075,824 B | 313 MB/s, 2,078,858 B | 2298 MB/s, 1,952,429 B | 2.804 | 5.086 | 0.901 |
+| 2000011.png | 130 MB/s, 5,771,635 B | 82 MB/s, 5,782,860 B | 137 MB/s, 5,936,127 B | 586 MB/s, 6,890,530 B | 192 MB/s, 6,887,586 B | 1538 MB/s, 7,018,311 B | 1.579 | 3.051 | 0.949 |
+
+#### Inflate (MB/s of output; the images' zlib streams)
+
+| Stream of | Bytes | Clever | zlib 1.2.12 | flate2 | fdeflate | zlib / Clever | flate2 / Clever | fdeflate / Clever |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| photo-1920x1080-rgb.png | 6,221,880 | 722 | 671 | 467 | 904 | 1.074 | 1.545 | 0.798 |
+| ui-1920x1080-rgba.png | 8,295,480 | 8,095 | 5,637 | 4,284 | 8,002 | 1.449 | 1.925 | 1.015 |
+| photo-3840x2160-rgba.png | 33,179,760 | 719 | 735 | 475 | 857 | 0.986 | 1.515 | 0.839 |
+
+#### Deflate (MB/s of input; output bytes; the images' filtered data)
+
+| Data of | Level | Clever | zlib 1.2.12 | flate2 | fdeflate (one mode) | zlib / Clever time |
+|---|---:|---:|---:|---:|---:|---:|
+| photo-1920x1080-rgb.png | 1 | 180.6 MB/s, 3,195,390 B | 171.2 MB/s, 3,190,848 B | 232.8 MB/s, 3,105,283 B | 1694 MB/s, 3,039,862 B | 1.053 |
+| photo-1920x1080-rgb.png | 6 | 17.2 MB/s, 2,974,082 B | 22.5 MB/s, 2,975,222 B | 31.6 MB/s, 2,981,632 B | - | 0.762 |
+| photo-1920x1080-rgb.png | 9 | 18.1 MB/s, 2,974,082 B | 23.5 MB/s, 2,975,222 B | 32.7 MB/s, 2,981,632 B | - | 0.768 |
+| ui-1920x1080-rgba.png | 1 | 1209.8 MB/s, 441,196 B | 624.8 MB/s, 441,196 B | 1667.1 MB/s, 463,514 B | 2660 MB/s, 1,605,519 B | 1.942 |
+| ui-1920x1080-rgba.png | 6 | 149.2 MB/s, 237,757 B | 130.3 MB/s, 237,757 B | 145.4 MB/s, 254,201 B | - | 1.141 |
+| ui-1920x1080-rgba.png | 9 | 12.6 MB/s, 210,565 B | 12.6 MB/s, 210,571 B | 49.4 MB/s, 227,658 B | - | 1.003 |
+| photo-3840x2160-rgba.png | 1 | 184.2 MB/s, 16,538,889 B | 169.3 MB/s, 16,538,768 B | 227.0 MB/s, 16,171,855 B | 1489 MB/s, 15,077,090 B | 1.090 |
+| photo-3840x2160-rgba.png | 6 | 14.2 MB/s, 15,241,554 B | 17.2 MB/s, 15,246,596 B | 25.8 MB/s, 15,267,566 B | - | 0.821 |
+| photo-3840x2160-rgba.png | 9 | 13.5 MB/s, 15,231,230 B | 16.5 MB/s, 15,236,784 B | 24.1 MB/s, 15,256,333 B | - | 0.822 |
+
+#### WebAssembly: `clever wasm --direct` against the LLVM route (Node/V8)
+
+| Workload | Image | direct MB/s | LLVM MB/s | direct / LLVM time |
+|---|---|---:|---:|---:|
+| decode | ui-1920x1080-rgba.png | 447 | 3,111 | 6.977 |
+| encode L6 | ui-1920x1080-rgba.png | 49 | 106 | 2.152 |
+| decode | photo-1920x1080-rgb.png | 369 | 474 | 1.288 |
+| encode L6 | photo-1920x1080-rgb.png | 7 | 8 | 1.127 |
+| decode | sprite-512x512-pal8.png | 643 | 3,022 | 4.702 |

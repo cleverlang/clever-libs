@@ -10,7 +10,7 @@ proven and what is only tested, and the performance techniques.
 | File | What |
 |---|---|
 | `src/errors.clv` | results and errors: a value, or `0 - code` (`isError(r)` is `r > 2^64 - 64`) |
-| `src/checksum.clv` | CRC-32 (slice-by-8, four interleaved registers joined in GF(2)), Adler-32 (16 bytes a step in vector lanes) |
+| `src/checksum.clv` | CRC-32 (slice-by-8, four interleaved registers joined in GF(2)), Adler-32 (16 bytes a step: two byte dot products, `udotU8`) |
 | `src/huffdec.clv` | Huffman decoding tables (primary 11/8/7 bits + subtables, libdeflate's table doubling), two literals per entry |
 | `src/inflate.clv` | the inflater: fast loop, checked slow loop, stored/fixed/dynamic blocks, the zlib wrapper |
 | `src/huffenc.clv` | length-limited code lengths (radix sort, Moffat-Katajainen, miniz's repair), canonical codes |
@@ -69,7 +69,10 @@ tRNS colors are matched against the full stored samples before scaling.
   the hardware's own mask, so a shift by an entry's low bits is one instruction.
 - **Match copies**: 16 bytes at a time (distance ≥ 16), 8 (8..15), or from a 16-byte
   pattern of the period (distance < 8: one table lookup, `lookup16`, per 16 bytes).
-  Copies may overrun by up to 15 bytes into room the fast loop keeps.
+  Since Round 4 a distance ≥ 16 copies its first 32 bytes without a length test, as four
+  8-byte copies (one load and store each also on the direct wasm route, where a 16-byte
+  vector is 16 scalars). Copies may overrun by up to 31 bytes into room the fast loop
+  keeps.
 - **Slow loop**: one symbol at a time with every check. It refills a byte at a time and
   shifts in counted zero bytes past the input's end; consuming any of them means the
   stream is truncated.
@@ -250,5 +253,10 @@ The tests are:
   dependency chain one row long cannot be fixed per row under default flags; the wavefront
   gives the vector R independent chains instead. Explicit `Vec` code avoided it; LLVM did not form
   a halving add from `(a & b) + ((a ^ b) >> 1)` after reassociating it.
+- **A hardware intrinsic's reference body is code for every other target.** `udotU8` and
+  `crc32u64` run their reference bodies in wasm, and a package cannot choose per target.
+  Round 4 needed `udotU8`'s reference rewritten as vector arithmetic (cleverlang
+  `caac42cb`): extracting its lanes had made LLVM-route wasm decode 47% slower. The CRC
+  instructions' reference is bit-serial (11–23× slower in wasm), so CRC-32 stays slice-by-8.
 - **Closed claims can still blow up** in both kernels when a value is used twice per
   unrolled step (the GF(2) product).

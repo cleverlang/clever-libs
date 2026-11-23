@@ -369,8 +369,8 @@ fun crc32Update(crc: U32, src: &Bytes, at: U64, n: U64): U32 {
 //   s1' = s1 + S                      S = the sum of all bytes
 //   s2' = s2 + n * s1 + 16 * P + W    P = sum_k (K - 1 - k) * B_k, B_k block k's sum
 //                                     W = sum_i (16 - i) * C_i, C_i column i's sum
-// P accumulates as `pre += acc; acc += B` per block; C_i in U16 lanes (K <= 257 keeps each
-// column below 2^16; law `adler_chunk_lanes`), even and odd columns apart.
+// P accumulates as `pre += acc; acc += B` per block, and W block by block (law
+// `adler_chunk_lanes` bounds the lanes).
 
 const ADLER_BASE: U64 = 65521u64
 const ADLER_NMAX: U64 = 5552u64
@@ -391,34 +391,28 @@ fun adlerScalar(s1: U64, s2: U64, src: &Bytes, p0: U64, end: U64): (U64, U64) {
   (a % ADLER_BASE, b % ADLER_BASE)
 }
 
-// One chunk of `blocks` <= 256 blocks of 16 bytes at src[p..] from (s1, s2) < BASE.
+// One chunk of `blocks` <= 256 blocks of 16 bytes at src[p..] from (s1, s2) < BASE. Each
+// block is two byte dot products (UDOT on arm64): with ones, its sum in four U32 lanes; with
+// the weights 16..1, its share of W.
 fun adlerChunk(s1: U64, s2: U64, src: &Bytes, p0: U64, blocks: U64): (U64, U64) {
   if (blocks > 256u64 || p0 > src.len || blocks * 16u64 > src.len - p0) { return (s1, s2) }
-  val ff = Vec<U16, 8>.splat(255u16)
-  val lo16 = Vec<U32, 4>.splat(65535u32)
+  val ones = Vec<U8, 16>.splat(1u8)
+  val wts = Vec<U8, 16>(16u8, 15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8)
   var acc = Vec<U32, 4>.splat(0u32)
   var pre = Vec<U32, 4>.splat(0u32)
-  var ce = Vec<U16, 8>.splat(0u16)
-  var co = Vec<U16, 8>.splat(0u16)
+  var wv = Vec<U32, 4>.splat(0u32)
   var p = p0
   val end = p0 + blocks * 16u64
   while (p <= end && end - p >= 16u64 && end <= src.len) decreases (end - p) {
-    val w = Vec<U16, 8>.from(Vec<U8, 16>.loadLe(src, p))
-    val e = w & ff
-    val o = w >> 8
-    ce = ce +% e
-    co = co +% o
-    val q = Vec<U32, 4>.from(e +% o)
+    val x = Vec<U8, 16>.loadLe(src, p)
     pre = pre +% acc
-    acc = acc +% ((q & lo16) +% (q >> 16))
+    acc = udotU8(acc, x, ones)
+    wv = udotU8(wv, x, wts)
     p = p + 16u64
   }
-  val we = Vec<U16, 8>(16u16, 14u16, 12u16, 10u16, 8u16, 6u16, 4u16, 2u16)
-  val wo = Vec<U16, 8>(15u16, 13u16, 11u16, 9u16, 7u16, 5u16, 3u16, 1u16)
-  val wsum = mulWideLo(ce, we) +% mulWideHi(ce, we) +% mulWideLo(co, wo) +% mulWideHi(co, wo)
   val sumS = acc.lane(0).toU64() + acc.lane(1).toU64() + acc.lane(2).toU64() + acc.lane(3).toU64()
   val sumP = pre.lane(0).toU64() + pre.lane(1).toU64() + pre.lane(2).toU64() + pre.lane(3).toU64()
-  val sumW = wsum.lane(0).toU64() + wsum.lane(1).toU64() + wsum.lane(2).toU64() + wsum.lane(3).toU64()
+  val sumW = wv.lane(0).toU64() + wv.lane(1).toU64() + wv.lane(2).toU64() + wv.lane(3).toU64()
   // each term is bounded by law adler_chunk_lanes: the wrapping forms never wrap
   val a = (s1 % ADLER_BASE) +% sumS
   val b = (s2 % ADLER_BASE) +% (blocks *% 16u64) *% (s1 % ADLER_BASE) +% 16u64 *% sumP +% sumW
@@ -479,9 +473,11 @@ fun nmaxBound(n: U64): U64 = 255u64 * n * (n + 1u64) / 2u64 + (n + 1u64) * (ADLE
 law adler_nmax(): nmaxBound(ADLER_NMAX) <= 0xFFFFFFFFu64 && nmaxBound(ADLER_NMAX + 1u64) > 0xFFFFFFFFu64
   proof by bv
 
-// The vector chunk's lanes cannot wrap: a column sum of 256 bytes fits U16; a lane of
-// `acc` (4 bytes a block) fits U32, and so does `pre` (256 such lanes); and the U64 total
-// of s2's update is below 2^63.
-law adler_chunk_lanes(): 256u64 * 255u64 < 65536u64 && 256u64 * 4u64 * 255u64 * 256u64 < 0x100000000u64 &&
-    (ADLER_BASE + ADLER_CHUNK * ADLER_BASE + 16u64 * 4u64 * 256u64 * 256u64 * 1020u64 + 136u64 * 65535u64) < 0x8000000000000000u64
+// The vector chunk's lanes cannot wrap: a lane of `acc` (4 bytes a block, 256 blocks) fits
+// U32, and so does `pre` (256 such lanes) and a lane of `wv` (bytes weighted at most
+// 16 + 15 + 14 + 13 = 58 a block); and the U64 total of s2's update is below 2^63.
+law adler_chunk_lanes(): 256u64 * 4u64 * 255u64 < 0x100000000u64 &&
+    256u64 * 256u64 * 4u64 * 255u64 < 0x100000000u64 && 256u64 * 58u64 * 255u64 < 0x100000000u64 &&
+    (ADLER_BASE + ADLER_CHUNK * ADLER_BASE + 16u64 * 4u64 * 256u64 * 256u64 * 4u64 * 255u64 +
+     4u64 * 256u64 * 58u64 * 255u64) < 0x8000000000000000u64
   proof by bv

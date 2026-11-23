@@ -28,11 +28,11 @@ with a C ABI and to WebAssembly 2.0, through LLVM or Clever's verified direct em
   tables, the overflow-safe image geometry, and Adam7 coverage.
 - **Speed.** BENCHMARKS.md compares against libpng 1.6.59 + zlib 1.2.12, the Rust `png`
   crate, `flate2` and `fdeflate`, and the two wasm routes, with every win and loss.
-  - **Decode (Round 3, Apple M5 Max):**
-    - faster than libpng on all 16 images: 1.12–4.52×, median 1.69× (Round 1: 1.13×, with
+  - **Decode (Round 4, Apple M5 Max):**
+    - faster than libpng on all 16 images: 1.14–5.11×, median 1.77× (Round 1: 1.13×, with
       4 losses);
-    - against Rust `png` (which skips the Adler-32 check): 7 faster (up to 1.55×), 2 ties,
-      7 slower (0.74–0.93, where its inflater is faster); median 1.00.
+    - against Rust `png` (which skips the Adler-32 check): 7 faster (up to 1.65×), 2 ties,
+      7 slower (0.80–0.95, where its inflater is faster); median 1.02.
   - **Encode:**
     - level 1 is 1.4–5.2× libpng;
     - level 6 is 0.76–3.1× libpng, slower on photographs.
@@ -102,7 +102,9 @@ tools/dist.sh                                                  # dist/: all thre
 ```
 
 `tools/clever.sh` runs `$CLEVER_BIN` if set, else `clever` from `PATH`, else
-`../cleverlang/.lake/build/bin/clever`. `clever prove` needs the Lean toolchain pinned in
+`../cleverlang/.lake/build/bin/clever`. Since Round 4 the sources need a compiler with the
+`udotU8` intrinsic: cleverlang `caac42cb` (`feat/noabort-fact-engine`) or later. `dist/` and
+`tests/unit/clever.lock` were made with that build. `clever prove` needs the Lean toolchain pinned in
 `lean-toolchain` (elan).
 
 ## Tests
