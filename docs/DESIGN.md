@@ -155,10 +155,12 @@ and the reader zero-fills nothing. A stream shorter than 8 bytes is read byte by
     matches and a 5-byte hash short ones, and a short match gives way to a long one at
     the next position.
   - Levels 5–12 use rows of 16 (libzstd's row-based match finder): a hash picks a row
-    and a tag byte, one `Vec<U8, 16>` compare of the row's tags gives the candidates, and
-    only those positions are compared, newest first, at most 16. The row tables' indices
-    come from hashed input, which the fact engine does not bound, so each access checks
-    itself (`cwGet`/`cwPut`).
+    and a tag byte, and one compare of the row's 16 tags (two words, a zero-byte test)
+    gives the candidates. Only those positions are compared, newest first, at most 16.
+    The tags are not compared as a `Vec<U8, 16>`: with that compare in the module, the
+    direct wasm route decoded 1.3× slower. The row tables' indices come from hashed
+    input, which the fact engine does not bound, so each access checks itself
+    (`cwGet`/`cwPut`).
   - Levels 13–19 use hash chains, deeper than a row. Both use libzstd's gain heuristic
     for lazy steps.
   - Tables are sized from the input. There is no binary-tree or optimal parser, so levels

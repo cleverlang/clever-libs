@@ -362,11 +362,19 @@ fun chainSearch(cw: &mut Bytes, src: &Bytes, ip: U64, lo: U64, limit: U64, hl: U
 // in rows of 16, at CW_FIXED the positions (U32, position + 1, 0: empty), then one tag
 // byte per entry, then one ring head per row. A position's hash of hl + 4 bits picks its
 // row (the top hl - 4) and its tag (the low 8); a row keeps the 16 latest positions of its
-// hash, the newest at the head. A probe compares the row's 16 tags at once and looks only
-// at the positions whose tag matches.
+// hash, the newest at the head. A probe compares the row's 16 tags at once (two words) and
+// looks only at the positions whose tag matches.
 inline fun rowHash(src: &Bytes, p: U64, mml: U64, hl: U64): U64 = hashAt(src, p, mml, (hl +% 4u64) & 31u64)
 inline fun rowTags(hl: U64): U64 = CW_FIXED +% (4u64 << (hl & 31u64))
 inline fun rowHeads(hl: U64): U64 = rowTags(hl) +% (1u64 << (hl & 31u64))
+
+// Bit i set when byte i of x is 0 (exact: no borrow crosses bytes), the 8 bits gathered by
+// one multiply. The 16 tags are compared as two words, not as a Vec<U8, 16> compare: with
+// that compare (maskBits) in the module, the direct wasm route decoded 1.3x slower.
+inline fun tagHits8(x: U64): U64 {
+  val t = ((x & 0x7F7F7F7F7F7F7F7Fu64) +% 0x7F7F7F7F7F7F7F7Fu64) | x
+  ((((t ^ 0xFFFFFFFFFFFFFFFFu64) & 0x8080808080808080u64) >> 7) *% 0x0102040810204080u64) >> 56
+}
 
 // Inserts position p (its hash h) into its row.
 inline fun rowPut(cw: &mut Bytes, h: U64, p: U64, hl: U64) {
@@ -401,12 +409,13 @@ fun rowSearch(cw: &mut Bytes, src: &Bytes, ip: U64, lo: U64, limit: U64, hl: U64
   var bestOff = 0u64
   if (at <= cw.len && cw.len - at >= 16u64) {
     val head = cwGet8(cw, rowHeads(hl) +% row).toU64() & 15u64
-    val m0 = maskBits(Vec<U8, 16>.loadLe(cw, at).eq(Vec<U8, 16>.splat((h & 255u64).truncU8()))) & 0xFFFFu64
+    val t8 = (h & 255u64) *% 0x0101010101010101u64
+    val m0 = (tagHits8(cwGet64(cw, at) ^ t8) | (tagHits8(cwGet64(cw, at + 8u64) ^ t8) << 8)) & 0xFFFFu64
     // slot head + k is the k-th newest: rotate so that bit k is that slot
     var m = ((m0 >> head) | (m0 << ((16u64 - head) & 63u64))) & 0xFFFFu64
     for (n in 0u64 until 16u64) {
       if (m == 0u64 || n >= depth) { break }
-      val slot = (ctz(m).toU64() + head) & 15u64
+      val slot = (ctz(m).toU64() +% head) & 15u64
       m = m & (m - 1u64)
       val cand = cwGet32(cw, CW_FIXED +% (row *% 16u64 +% slot) *% 4u64).toU64()
       if (cand > lo && cand <= ip && best <= limit) {
