@@ -199,13 +199,30 @@ fun encodeSequences(cw: &mut Bytes, nbSeq: U64, pos: U64, cap: U64): U64 {
     val (sl, vl, kl) = seqSym(cw, KIND_LL, sLL, l, llLog)
     sLL = sl
     val (b3, c3) = bwAdd(b2, c2 & 63u64, vl, kl)
-    val (f1a, f1n, f1p) = bwFlush(cw, b3, c3, wp, cap)
     // the extra bits: literal length, match length (at most 16 each), then the offset
-    val (b4, c4) = bwAdd(f1a, f1n, cwGet32(cw, at).toU64(), llExtra(l))
-    val (b5, c5) = bwAdd(b4, c4 & 63u64, cwGet32(cw, at + 4u64).toU64(), mlExtra(m))
-    val (f2a, f2n, f2p) = bwFlush(cw, b5, c5, f1p, cap)
-    val (b6, c6) = bwAdd(f2a, f2n, cwGet32(cw, at + 8u64).toU64(), o & 31u64)
-    val (f3a, f3n, f3p) = bwFlush(cw, b6, c6, f2p, cap)
+    val el = llExtra(l)
+    val em = mlExtra(m)
+    val eo = o & 31u64
+    var f3a = 0u64
+    var f3n = 0u64
+    var f3p = 0u64
+    if (el + em + eo <= 23u64) {
+      // the usual case: fewer than 8 pending bits, at most 26 of states and 23 extra: one
+      // flush (the bits are the same whatever the flushes, so the stream is too)
+      val (b4, c4) = bwAdd(b3, c3 & 63u64, cwGet32(cw, at).toU64(), el)
+      val (b5, c5) = bwAdd(b4, c4 & 63u64, cwGet32(cw, at + 4u64).toU64(), em)
+      val (b6, c6) = bwAdd(b5, c5 & 63u64, cwGet32(cw, at + 8u64).toU64(), eo)
+      val (fa, fn, fp) = bwFlush(cw, b6, c6, wp, cap)
+      f3a = fa; f3n = fn; f3p = fp
+    } else {
+      val (f1a, f1n, f1p) = bwFlush(cw, b3, c3, wp, cap)
+      val (b4, c4) = bwAdd(f1a, f1n, cwGet32(cw, at).toU64(), el)
+      val (b5, c5) = bwAdd(b4, c4 & 63u64, cwGet32(cw, at + 4u64).toU64(), em)
+      val (f2a, f2n, f2p) = bwFlush(cw, b5, c5, f1p, cap)
+      val (b6, c6) = bwAdd(f2a, f2n, cwGet32(cw, at + 8u64).toU64(), eo)
+      val (fa, fn, fp) = bwFlush(cw, b6, c6, f2p, cap)
+      f3a = fa; f3n = fn; f3p = fp
+    }
     acc = f3a; nb = f3n; wp = f3p
     if (wp == BW_FULL) { return BW_FULL }
   }
