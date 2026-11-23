@@ -75,14 +75,15 @@ fun putLength(dst: &mut Bytes, op: U64, rest: U64): U64 {
 }
 
 // A literal run src[from, from + n) at dst[op..] (its token's high bits set by the
-// caller); 16 bytes a step when dst has the room, exactly otherwise. Returns op + n.
-fun putLits(dst: &mut Bytes, src: &Bytes, op: U64, from: U64, n: U64): U64 {
+// caller); 8 bytes a step when both sides have 8 bytes past the run (liblz4's wildCopy8:
+// the room its output checks keep), exactly otherwise. Returns op + n.
+inline fun putLits(dst: &mut Bytes, src: &Bytes, op: U64, from: U64, n: U64): U64 {
   if (op > dst.len || n > dst.len - op || from > src.len || n > src.len - from) { return op }
-  if (dst.len - op - n >= 16u64 && src.len - from - n >= 16u64) {
+  if (dst.len - op - n >= 8u64 && src.len - from - n >= 8u64) {
     var k = 0u64
     while (k < n) decreases (n - k) {
-      Vec<U8, 16>.loadLe(src, from + k).storeLe(dst, op + k)
-      k = k + 16u64
+      dst.storeLe64(op + k, src.loadLe64(from + k))
+      k = k + 8u64
     }
   } else {
     dst.sub(op, n).copyFrom(src.sub(from, n))
@@ -153,37 +154,41 @@ module FastTable(SMALL: U64) {
     var anchor = start
     put(ws, hash(src.loadLe64(start)), start - base)
     var ip = start + 1u64
-    var fh = hash(src.loadLe64(ip))
+    var fw = src.loadLe64(ip)               // the word at the next position searched, and its hash
+    var fh = hash(fw)
     while (ip < mflimit && anchor <= ip) decreases (n - ip) {
       val first = ip
-      // the search, skipping faster the longer it finds nothing: the step after the
-      // first is accel + k / 64 at the k-th (liblz4's searchMatchNb++ >> 6)
+      // the search, skipping faster the longer it finds nothing: liblz4's step is
+      // searchMatchNb++ >> 6 from accel << 6 (law skip_step)
       var fip = ip
       var step = 1u64
-      var cnt = 0u64
+      var smn = accel << 6
       var mi = 0u64
       var at = 0u64
       var found = false
       while (fip <= mflimit && step >= 1u64 && step <= 0x7FFFFFFu64) decreases (n - fip) {
         val h = fh
+        val w = fw
         mi = get(ws, h) + base
         at = fip
         val nfip = fip + step
-        // (the masks change nothing: a search takes fewer than 2^31 steps)
-        step = (accel + ((cnt >> SKIP_TRIGGER) & 0x3FFFFFFu64)) & 0x7FFFFFFu64
-        cnt = cnt +% 1u64
+        step = (smn >> 6) & 0x7FFFFFFu64
+        smn = smn +% 1u64
         if (nfip > mflimit) { break }
-        fh = hash(src.loadLe64(nfip))
+        fw = src.loadLe64(nfip)
+        fh = hash(fw)
         put(ws, h, at -% base)
-        if (near(mi, at) && src.loadLe32(mi) == src.loadLe32(at)) {
+        // the word hashed is the one compared (liblz4 compares before the distance)
+        if (mi < at && src.loadLe32(mi) == (w & 0xFFFFFFFFu64).truncU32() && near(mi, at)) {
           found = true
           break
         }
         fip = nfip
       }
-      if (!found || at >= mflimit || !near(mi, at) || anchor >= at) { break }
-      // extend backwards
-      val back = extendBack(src, at, mi, anchor, base)
+      if (!found || at >= mflimit || mi >= at || anchor >= at) { break }
+      // extend backwards (the byte before both decides first; liblz4's catch-up)
+      var back = 0u64
+      if (mi > base && src[at - 1u64] == src[mi - 1u64]) { back = extendBack(src, at, mi, anchor, base) }
       if (back > at - anchor || back > mi) { return lzErr(ERR_GENERIC) }
       ip = at - back
       var m = mi - back
@@ -238,7 +243,8 @@ module FastTable(SMALL: U64) {
       }
       if (last || ip >= mflimit) { break }
       ip = ip + 1u64
-      fh = hash(src.loadLe64(ip))
+      fw = src.loadLe64(ip)
+      fh = hash(fw)
       if (ip <= first) { return lzErr(ERR_GENERIC) }
     }
     putLastLits(dst, src, op, anchor, end)
