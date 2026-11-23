@@ -1,0 +1,347 @@
+package http
+
+// HPACK (RFC 7541): prefix integers, string literals, the static and dynamic tables, the
+// decoder and the encoder. A context is one direction of one connection, a byte buffer of
+// the caller's (clever_hpack_ctx_size bytes):
+//
+//   [0, 128)         16 header words (H_*), little-endian U64
+//   [128, D)         the entry records, ECAP of them, 20 bytes each: data offset, name
+//                    length, value length, name hash, name-and-value hash (U32 each); the
+//                    entry numbered `seq` (its insertion number) is in record seq % ECAP
+//   [D, D + DCAP)    the entries' bytes, name then value, each entry in one piece: an entry
+//                    that does not fit before DCAP goes to 0. With DCAP twice the largest
+//                    table size, the oldest live entry never stands in the way (DESIGN.md §4)
+//   [I, I + 8 SLOTS) the encoder's index: insertion numbers by name hash, linear probing; 0
+//                    is an empty slot, a number of an evicted entry a stale one
+//
+// The decoder trusts nothing in the context: every record, offset and length is checked
+// before it is used (BAD_CTX), so a corrupted context gives an error, never an access
+// outside the buffers.
+
+const H_MAGIC: U64 = 0
+const H_CAPMAX: U64 = 1     // the largest table size this context was made for
+const H_PROTO: U64 = 2      // the largest size the peer allows (SETTINGS_HEADER_TABLE_SIZE)
+const H_MAX: U64 = 3        // the table's maximum size now
+const H_SIZE: U64 = 4       // its size (RFC 7541 §4.1: name + value + 32 per entry)
+const H_COUNT: U64 = 5
+const H_HEAD: U64 = 6       // where the next entry's bytes go
+const H_ECAP: U64 = 7       // entry records, a power of two
+const H_SEQ: U64 = 8        // the next insertion number (from 1)
+const H_SLOTS: U64 = 9      // index slots, a power of two
+const H_USED: U64 = 10      // index slots written since the last rebuild
+const H_PENDING: U64 = 11   // encoder: a size update to send before the next field
+const H_PMIN: U64 = 12      // encoder: the smallest maximum since the last block
+const H_NEED_UPDATE: U64 = 13   // decoder: the next block must start with a size update
+const H_DCAP: U64 = 14
+const HDR_BYTES: U64 = 128
+const REC_BYTES: U64 = 20
+const HPACK_MAGIC: U64 = 0x4850_4143_4B00_0001u64
+const HPACK_MAX_TABLE: U64 = 0x10_0000u64     // 1 MiB
+const ENTRY_OVERHEAD: U64 = 32
+
+// ---- the context's geometry --------------------------------------------------------------
+
+// the smallest power of two >= x (x <= 2^40)
+inline fun pow2(x: U64): U64 {
+  if (x <= 1) { return 1 }
+  1u64 << ((64u64 -% clz(x -% 1u64)) & 63u64)
+}
+
+inline fun ecapOf(capmax: U64): U64 {
+  val e = pow2(capmax / ENTRY_OVERHEAD +% 1u64)
+  if (e < 4) { 4u64 } else { e }
+}
+
+// bytes of a context for tables up to `capmax`, 0 above 1 MiB
+fun ctxSize(capmax: U64): U64 {
+  if (capmax > HPACK_MAX_TABLE) { return 0 }
+  val ecap = ecapOf(capmax)
+  HDR_BYTES +% REC_BYTES *% ecap +% 2u64 *% capmax +% 32u64 *% ecap
+}
+
+inline fun recBase(h: &Array<U64, 16>, slot: U64): U64 = HDR_BYTES +% REC_BYTES *% slot
+inline fun dataBase(h: &Array<U64, 16>): U64 = HDR_BYTES +% REC_BYTES *% h[H_ECAP]
+inline fun indexBase(h: &Array<U64, 16>): U64 = dataBase(h) +% h[H_DCAP]
+
+// guarded little-endian U32 / U64 access to the context
+inline fun rd32(b: &Bytes, i: U64): U64 =
+  if (i <= b.len && b.len - i >= 4) { b.loadLe32(i).toU64() } else { 0u64 }
+inline fun rd64(b: &Bytes, i: U64): U64 =
+  if (i <= b.len && b.len - i >= 8) { b.loadLe64(i) } else { 0u64 }
+inline fun wr32(b: &mut Bytes, i: U64, v: U64) {
+  if (i <= b.len && b.len - i >= 4) { b.storeLe32(i, v.truncU32()) }
+}
+inline fun wr64(b: &mut Bytes, i: U64, v: U64) {
+  if (i <= b.len && b.len - i >= 8) { b.storeLe64(i, v) }
+}
+
+fun ctxInit(ctx: &mut Bytes, capmax: U64): U64 {
+  val size = ctxSize(capmax)
+  if (size == 0 || ctx.len < size) { return err(E_CAPACITY) }
+  val ecap = ecapOf(capmax)
+  ctx.sub(0, size).fill(0)
+  var h: Array<U64, 16> = [0u64; 16]
+  h[H_MAGIC] = HPACK_MAGIC
+  h[H_CAPMAX] = capmax
+  h[H_PROTO] = capmax
+  h[H_MAX] = capmax
+  h[H_ECAP] = ecap
+  h[H_SEQ] = 1
+  h[H_SLOTS] = 4u64 *% ecap
+  h[H_PMIN] = capmax
+  h[H_DCAP] = 2u64 *% capmax
+  storeHdr(ctx, h)
+  0
+}
+
+fun storeHdr(ctx: &mut Bytes, h: &Array<U64, 16>) {
+  for (k in 0u64 until 16) { wr64(ctx, 8u64 * k, h[k]) }
+}
+
+// reads and checks the header: false when the context is not one ctxInit made (or is
+// corrupted beyond what the checks of each access cover)
+fun loadHdr(ctx: &Bytes, h: &mut Array<U64, 16>): Bool {
+  if (ctx.len < HDR_BYTES) { return false }
+  for (k in 0u64 until 16) { h[k] = rd64(ctx, 8u64 * k) }
+  val capmax = h[H_CAPMAX]
+  if (h[H_MAGIC] != HPACK_MAGIC || capmax > HPACK_MAX_TABLE) { return false }
+  val ecap = ecapOf(capmax)
+  if (h[H_ECAP] != ecap || h[H_SLOTS] != 4u64 *% ecap || h[H_DCAP] != 2u64 *% capmax) { return false }
+  if (ctx.len < ctxSize(capmax)) { return false }
+  if (h[H_PROTO] > capmax || h[H_MAX] > h[H_PROTO] || h[H_SIZE] > h[H_MAX]) { return false }
+  if (h[H_COUNT] >= ecap || h[H_HEAD] > h[H_DCAP] || h[H_SEQ] <= h[H_COUNT]) { return false }
+  if (h[H_PMIN] > capmax || h[H_USED] > h[H_SLOTS]) { return false }
+  true
+}
+
+// ---- prefix integers (RFC 7541 §5.1) -----------------------------------------------------
+//
+// An integer with an n-bit prefix (n is 1 .. 8): below the prefix's mask, the prefix holds
+// it; else the prefix is all ones and r = v - mask follows in 7-bit groups, low group first,
+// each byte's top bit set when another follows. Both directions work on a word of up to 6
+// bytes, little-endian (the first byte is the low byte), with no branch: values below 2^32,
+// at most 5 continuation bytes (more is BAD_INTEGER). src/laws.clv proves, for each length
+// class, that the encoder's word is the class's formula and that the decoder takes that
+// formula back to the value and the length.
+
+const INT_LIMIT: U64 = 0x1_0000_0000u64
+
+// the n-bit prefix's mask (n is 1 .. 8)
+inline fun prefixMask(n: U64): U64 =
+  ((1u64 << (n & 7u64)) -% 1u64) | ((0u64 -% ((n >> 3) & 1u64)) & 255u64)
+
+// 1 when x is not 0 (x below 2^63), with no branch
+inline fun nz(x: U64): U64 = (0u64 -% x) >> 63
+
+// the integer in the bytes of w with an n-bit prefix: value | length << 56, or 0 (more than
+// 5 continuation bytes, or a value of 2^32 or more)
+fun intDecodeWord(w: U64, n: U64): U64 {
+  val mask = prefixMask(n)
+  val b0 = w & mask
+  val b1 = (w >> 8) & 255u64
+  val b2 = (w >> 16) & 255u64
+  val b3 = (w >> 24) & 255u64
+  val b4 = (w >> 32) & 255u64
+  val b5 = (w >> 40) & 255u64
+  // p_k: bytes 1 .. k all continue (their top bit set)
+  val p1 = b1 >> 7
+  val p2 = p1 & (b2 >> 7)
+  val p3 = p2 & (b3 >> 7)
+  val p4 = p3 & (b4 >> 7)
+  val p5 = p4 & (b5 >> 7)
+  // the 7-bit groups of the bytes that belong to the integer, at disjoint bits
+  val c = (b1 & 127u64) | (((b2 & 127u64) << 7) & (0u64 -% p1)) | (((b3 & 127u64) << 14) & (0u64 -% p2))
+    | (((b4 & 127u64) << 21) & (0u64 -% p3)) | (((b5 & 127u64) << 28) & (0u64 -% p4))
+  val big = mask +% c
+  val len = 2u64 +% p1 +% p2 +% p3 +% p4
+  val small = (b0 -% mask) >> 63
+  val bad = (1u64 -% small) & (p5 | nz(big >> 32))
+  val sm = 0u64 -% small
+  (((b0 | (1u64 << 56)) & sm) | ((big | (len << 56)) & ~sm)) & (bad -% 1u64)
+}
+
+// the bytes of v with an n-bit prefix (the prefix's other bits 0), little-endian (v below 2^32)
+fun intEncodeWord(v: U64, n: U64): U64 {
+  val mask = prefixMask(n)
+  val r = v -% mask
+  val w = mask
+    | (((r & 127u64) | (nz(r >> 7) << 7)) << 8)
+    | ((((r >> 7) & 127u64) | (nz(r >> 14) << 7)) << 16)
+    | ((((r >> 14) & 127u64) | (nz(r >> 21) << 7)) << 24)
+    | ((((r >> 21) & 127u64) | (nz(r >> 28) << 7)) << 32)
+    | (((r >> 28) & 127u64) << 40)
+  // v itself when it is below the mask (v below 2^63)
+  val sm = 0u64 -% ((v -% mask) >> 63)
+  (v & sm) | (w & ~sm)
+}
+
+// the number of bytes of intEncodeWord(v, n)
+fun intLen(v: U64, n: U64): U64 {
+  val r = v -% prefixMask(n)
+  val s = nz(r >> 7) +% nz(r >> 14) +% nz(r >> 21) +% nz(r >> 28)
+  // 1 below the mask, else 2 + s (v below 2^63)
+  (2u64 +% s) -% ((1u64 +% s) & (0u64 -% (r >> 63)))
+}
+
+// the integer at blk[p] with an n-bit prefix: (value, the offset after it), or (error, 0)
+fun readInt(blk: &Bytes, p: U64, n: U64): (U64, U64) {
+  if (p >= blk.len) { return (err(E_HPACK_TRUNCATED), 0) }
+  val avail = blk.len - p
+  var w = 0u64
+  if (avail >= 8) { w = blk.loadLe64(p) } else {
+    for (k in 0u64 until avail) { w = w | (at(blk, p +% k).toU64() << ((8u64 *% k) & 63u64)) }
+  }
+  val r = intDecodeWord(w, n)
+  val len = r >> 56
+  if (len == 0) {
+    // too long, or a continuation byte missing
+    if (avail < 7) { return (err(E_HPACK_TRUNCATED), 0) }
+    return (err(E_HPACK_BAD_INTEGER), 0)
+  }
+  if (len > avail) { return (err(E_HPACK_TRUNCATED), 0) }
+  (r & 0xFF_FFFF_FFFF_FFFFu64, p + len)
+}
+
+// writes the integer v with an n-bit prefix and the representation bits `first` to out at
+// o: the new end, or an error
+fun writeInt(out: &mut Bytes, o: U64, v: U64, n: U64, first: U64): U64 {
+  if (v >= INT_LIMIT) { return err(E_HPACK_BAD_INTEGER) }
+  val w = intEncodeWord(v, n) | first
+  val len = intLen(v, n)
+  if (o <= out.len && out.len - o >= 8) {
+    out.storeLe64(o, w)
+    return o +% len
+  }
+  if (o > out.len || out.len - o < len) { return err(E_HPACK_CAPACITY) }
+  for (k in 0u64 until len) { out[o + k] = (w >> ((8u64 *% k) & 63u64)).truncU8() }
+  o + len
+}
+
+// ---- the dynamic table -------------------------------------------------------------------
+
+// the record of the entry `d` places from the newest (0: the newest), or the oldest when
+// d = count - 1: (data offset, name length, value length, slot)
+inline fun slotOfAge(h: &Array<U64, 16>, d: U64): U64 =
+  (h[H_SEQ] -% 1u64 -% d) & (h[H_ECAP] -% 1u64)
+
+// evicts the oldest entries until the size is at most `limit` (RFC 7541 §4.4)
+fun evictTo(ctx: &Bytes, h: &mut Array<U64, 16>, limit: U64) {
+  for (k in 0u64 until h[H_ECAP]) {
+    val count = h[H_COUNT]
+    val size = h[H_SIZE]
+    if (count == 0 || size <= limit) { break }
+    val rb = recBase(h, slotOfAge(h, count -% 1u64))
+    val need = rd32(ctx, rb +% 4u64) +% rd32(ctx, rb +% 8u64) +% ENTRY_OVERHEAD
+    h[H_SIZE] = if (need > size) { 0u64 } else { size - need }
+    h[H_COUNT] = count - 1
+  }
+  if (h[H_COUNT] == 0) {
+    h[H_SIZE] = 0
+    h[H_HEAD] = 0
+  }
+}
+
+// Inserts the entry (src[no .. no + nl), src[vo .. vo + vl)) with hashes hn, hnv: evicts
+// first; an entry larger than the table empties it and is not inserted (§4.4). Returns the
+// entry's insertion number, or 0 when it was not inserted, or an error.
+fun insertEntry(ctx: &mut Bytes, h: &mut Array<U64, 16>, src: &Bytes, no: U64, nl: U64,
+  vo: U64, vl: U64, hn: U64, hnv: U64): U64 {
+  val need = nl +% vl +% ENTRY_OVERHEAD
+  val max = h[H_MAX]
+  if (nl >= INT_LIMIT || vl >= INT_LIMIT || need > max) {
+    evictTo(ctx, h, 0)
+    return 0
+  }
+  evictTo(ctx, h, max - need)
+  val len = nl + vl
+  val dcap = h[H_DCAP]
+  val head = h[H_HEAD]
+  val pos = if (head > dcap || len > dcap - head) { 0u64 } else { head }
+  val base = dataBase(h) +% pos
+  if (base > ctx.len || nl > ctx.len - base) { return err(E_HPACK_BAD_CTX) }
+  if (no > src.len || nl > src.len - no) { return err(E_HPACK_BAD_CTX) }
+  ctx.sub(base, nl).copyFrom(src.sub(no, nl))
+  val vbase = base +% nl
+  if (vbase > ctx.len || vl > ctx.len - vbase) { return err(E_HPACK_BAD_CTX) }
+  if (vo > src.len || vl > src.len - vo) { return err(E_HPACK_BAD_CTX) }
+  ctx.sub(vbase, vl).copyFrom(src.sub(vo, vl))
+  val seq = h[H_SEQ]
+  val rb = recBase(h, seq & (h[H_ECAP] -% 1u64))
+  wr32(ctx, rb, pos)
+  wr32(ctx, rb +% 4u64, nl)
+  wr32(ctx, rb +% 8u64, vl)
+  wr32(ctx, rb +% 12u64, hn)
+  wr32(ctx, rb +% 16u64, hnv)
+  h[H_HEAD] = pos +% len
+  h[H_COUNT] = h[H_COUNT] +% 1u64
+  h[H_SIZE] = h[H_SIZE] +% need
+  h[H_SEQ] = seq +% 1u64
+  seq
+}
+
+// a size update (§4.3, §6.3) to `size`: evicts to it
+fun setMaxSize(ctx: &Bytes, h: &mut Array<U64, 16>, size: U64) {
+  h[H_MAX] = size
+  evictTo(ctx, h, size)
+}
+
+// ---- the static table --------------------------------------------------------------------
+
+inline fun stName(i: U64): (U64, U64) = (ST_NAME_OFF[i & 63u64].toU64(), ST_NAME_LEN[i & 63u64].toU64())
+inline fun stValue(i: U64): (U64, U64) = (ST_VAL_OFF[i & 63u64].toU64(), ST_VAL_LEN[i & 63u64].toU64())
+
+// src[o .. o + n) equals ST_DATA[so .. so + sn)
+fun eqStatic(src: &Bytes, o: U64, n: U64, so: U64, sn: U64): Bool {
+  if (n != sn || o > src.len || n > src.len - o || so > ST_DATA.len || sn > ST_DATA.len - so) { return false }
+  for (k in 0u64 until n) {
+    if (src[o + k] != ST_DATA[so + k]) { return false }
+  }
+  true
+}
+
+// the static index of the name src[no .. no + nl), and of the entry with that name and the
+// value src[vo .. vo + vl): (name index or 0, entry index or 0)
+fun staticFind(src: &Bytes, no: U64, nl: U64, vo: U64, vl: U64): (U64, U64) {
+  if (nl == 0 || no > src.len || nl > src.len - no) { return (0, 0) }
+  val b0 = at(src, no).toU32()
+  val bl = at(src, no + nl - 1).toU32()
+  val bm = at(src, no + nl / 2).toU32()
+  val x = nl.truncU32() *% ST_K1 +% b0 *% ST_K2 +% bl *% ST_K3 +% bm *% 0x9E37u32
+  val idx = ST_SLOT[((x >> (ST_SHIFT & 31u32)) & 127u32).toU64()].toU64()
+  if (idx == 0) { return (0, 0) }
+  val (so, sn) = stName(idx)
+  if (!eqStatic(src, no, nl, so, sn)) { return (0, 0) }
+  for (j in idx until 62) {
+    val (jo, jn) = stName(j)
+    if (j != idx && !eqStatic(src, no, nl, jo, jn)) { break }
+    val (vo2, vn2) = stValue(j)
+    if (eqStatic(src, vo, vl, vo2, vn2)) { return (idx, j) }
+  }
+  (idx, 0)
+}
+
+// ---- hashing (the encoder's index) -------------------------------------------------------
+
+inline fun mix(h: U64, w: U64): U64 {
+  val x = (h ^ w) *% 0x9E37_79B9_7F4A_7C15u64
+  x ^ (x >> 29)
+}
+
+fun hashBytes(b: &Bytes, o: U64, n: U64, seed: U64): U64 {
+  var h = mix(seed, n)
+  if (o > b.len || n > b.len - o) { return h & 0xFFFF_FFFFu64 }
+  var i = o
+  val end = o + n
+  for (k in 0u64 until n / 8) {
+    h = mix(h, ld64(b, i))
+    i = i +% 8u64
+  }
+  var w = 0u64
+  var sh = 0u64
+  for (k in i until end) {
+    w = w | (b[k].toU64() << (sh & 63u64))
+    sh = sh +% 8u64
+  }
+  h = mix(h, w)
+  (h ^ (h >> 32)) & 0xFFFF_FFFFu64
+}

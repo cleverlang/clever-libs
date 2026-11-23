@@ -1,0 +1,3 @@
+{ "version": 1, "lean": "4.34.0", "source": "src/laws.clv", "source_sha256": "sha256:51a10f6bb302eb2e30471158cab69acc140222e0fd9d5da8a7021ca7a031b82f",
+  "laws": [
+    { "name": "int_roundtrip", "kind": "law", "key": "sha256:1f8c70e5329aca3b948847feb753053fcb7310c9ee0224eb48280f9f448234f1", "status": "failed", "message": "bv: not a claim over words the solver refutes\n  show (if !(if (if (1u64 <= n) then (n <= 8u64) else false) then (v < 268435456u64) else false) then true else (http::intDecodeWord((http::intEncodeWord((v, n)), n)) == (v | (http::intLen((v, n)) << 56u64))))" } ] }

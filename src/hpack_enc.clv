@@ -1,0 +1,222 @@
+package http
+
+// The HPACK encoder (RFC 7541 §6): fields given as spans of `src` (4 words each, the
+// HTTP/1 layout; bit 31 of the name length asks for a never-indexed literal) to one header
+// block. `flags` bits 0-1: Huffman when shorter (0), never (1), always (2); bits 2-3: index
+// like nghttp2 (0), every field (1), no field (2).
+//
+// nghttp2's policy (hd_deflate_should_indexing and the never-indexed rule of
+// nghttp2_hd_deflate_hd): `:path`, `age`, `content-length`, `etag`, `if-modified-since`,
+// `if-none-match`, `location` and `set-cookie` are not indexed, nor an entry larger than
+// three quarters of the table; `authorization`, and a `cookie` under 20 bytes, are never
+// indexed. Fields are found in the static table by a collision-free hash of the name
+// (src/tables.clv), in the dynamic table through the index of the context.
+
+const ST_PATH: U64 = 4
+const ST_AGE: U64 = 21
+const ST_AUTHORIZATION: U64 = 23
+const ST_CONTENT_LENGTH: U64 = 28
+const ST_COOKIE: U64 = 32
+const ST_ETAG: U64 = 34
+const ST_IF_MODIFIED_SINCE: U64 = 40
+const ST_IF_NONE_MATCH: U64 = 41
+const ST_LOCATION: U64 = 46
+const ST_PROXY_AUTHORIZATION: U64 = 49
+const ST_SET_COOKIE: U64 = 55
+
+// ctx[cb .. cb + n) equals src[so .. so + n)
+fun eqCtx(ctx: &Bytes, cb: U64, src: &Bytes, so: U64, n: U64): Bool {
+  if (cb > ctx.len || n > ctx.len - cb || so > src.len || n > src.len - so) { return false }
+  var k = 0u64
+  for (r in 0u64 until n / 8) {
+    if (ld64(ctx, cb +% k) != ld64(src, so +% k)) { return false }
+    k = k +% 8u64
+  }
+  for (j in k until n) {
+    if (ctx[cb + j] != src[so + j]) { return false }
+  }
+  true
+}
+
+// is insertion number s a live entry
+inline fun live(h: &Array<U64, 16>, s: U64): Bool {
+  val seq = h[H_SEQ]
+  s < seq && (seq - s) <= h[H_COUNT]
+}
+
+// the dynamic entries for (name, value): (the HPACK index of an entry with the name or 0, of
+// one with the name and the value or 0)
+fun dynFind(ctx: &Bytes, h: &Array<U64, 16>, src: &Bytes, no: U64, nl: U64, vo: U64, vl: U64,
+  hn: U64, hnv: U64): (U64, U64) {
+  if (h[H_COUNT] == 0) { return (0, 0) }
+  val ib = indexBase(h)
+  val mask = h[H_SLOTS] -% 1u64
+  val db = dataBase(h)
+  var nameIdx = 0u64
+  for (k in 0u64 until h[H_SLOTS]) {
+    val s = rd64(ctx, ib +% 8u64 *% ((hn +% k) & mask))
+    if (s == 0) { break }
+    if (live(h, s)) {
+      val rb = recBase(h, s & (h[H_ECAP] -% 1u64))
+      if (rd32(ctx, rb +% 12u64) == hn && rd32(ctx, rb +% 4u64) == nl) {
+        val off = db +% rd32(ctx, rb)
+        if (eqCtx(ctx, off, src, no, nl)) {
+          val idx = 62u64 +% (h[H_SEQ] -% 1u64 -% s)
+          if (nameIdx == 0) { nameIdx = idx }
+          if (rd32(ctx, rb +% 16u64) == hnv && rd32(ctx, rb +% 8u64) == vl
+              && eqCtx(ctx, off +% nl, src, vo, vl)) {
+            return (nameIdx, idx)
+          }
+        }
+      }
+    }
+  }
+  (nameIdx, 0)
+}
+
+// puts insertion number s (name hash hn) into the index: the first empty or stale slot
+fun indexPut(ctx: &mut Bytes, h: &mut Array<U64, 16>, s: U64, hn: U64) {
+  val ib = indexBase(h)
+  val mask = h[H_SLOTS] -% 1u64
+  for (k in 0u64 until h[H_SLOTS]) {
+    val at8 = ib +% 8u64 *% ((hn +% k) & mask)
+    val t = rd64(ctx, at8)
+    if (t == 0 || !live(h, t)) {
+      if (t == 0) { h[H_USED] = h[H_USED] +% 1u64 }
+      wr64(ctx, at8, s)
+      return
+    }
+  }
+}
+
+// rebuilds the index from the live entries once half of its slots have been written
+// (stale slots only end a probe at an empty one, so they are cleared now and then)
+fun indexMaintain(ctx: &mut Bytes, h: &mut Array<U64, 16>) {
+  if (h[H_USED] *% 2u64 < h[H_SLOTS]) { return }
+  val ib = indexBase(h)
+  val bytes = 8u64 *% h[H_SLOTS]
+  if (ib > ctx.len || bytes > ctx.len - ib) { return }
+  ctx.sub(ib, bytes).fill(0)
+  h[H_USED] = 0
+  for (j in 0u64 until h[H_COUNT]) {
+    val s = h[H_SEQ] -% h[H_COUNT] +% j
+    val rb = recBase(h, s & (h[H_ECAP] -% 1u64))
+    indexPut(ctx, h, s, rd32(ctx, rb +% 12u64))
+  }
+}
+
+// a string literal of src[so .. so + sn) to out at o: the new end, or an error
+fun writeString(out: &mut Bytes, o: U64, src: &Bytes, so: U64, sn: U64, huffMode: U64): U64 {
+  if (huffMode != 1) {
+    val hl = huffLen(src, so, sn)
+    if (huffMode == 2 || hl < sn) {
+      val o1 = writeInt(out, o, hl, 7, 128)
+      if (isFail(o1)) { return o1 }
+      if (o1 > out.len || hl > out.len - o1) { return err(E_HPACK_CAPACITY) }
+      return huffEncode(src, so, sn, out, o1)
+    }
+  }
+  val o1 = writeInt(out, o, sn, 7, 0)
+  if (isFail(o1)) { return o1 }
+  if (o1 > out.len || sn > out.len - o1) { return err(E_HPACK_CAPACITY) }
+  if (so > src.len || sn > src.len - so) { return err(E_HPACK_CAPACITY) }
+  out.sub(o1, sn).copyFrom(src.sub(so, sn))
+  o1 + sn
+}
+
+// should a field be indexed (nghttp2's policy), given its static name index
+inline fun nghttp2Indexes(sName: U64, need: U64, max: U64): Bool =
+  need <= (max *% 3u64) / 4u64
+  && sName != ST_PATH && sName != ST_AGE && sName != ST_CONTENT_LENGTH && sName != ST_ETAG
+  && sName != ST_IF_MODIFIED_SINCE && sName != ST_IF_NONE_MATCH && sName != ST_LOCATION
+  && sName != ST_SET_COOKIE
+
+fun hpackEncode(ctx: &mut Bytes, src: &Bytes, hdrs: &Slice<U32>, count: U64, out: &mut Bytes,
+  flags: U64): U64 {
+  var h: Array<U64, 16> = [0u64; 16]
+  if (!loadHdr(ctx, h)) { return err(E_HPACK_BAD_CTX) }
+  if (out.len >= INT_LIMIT || src.len >= INT_LIMIT) { return err(E_TOO_LARGE) }
+  if (count > hdrs.len / 4) { return err(E_CAPACITY) }
+  val huffMode = flags & 3u64
+  val idxMode = (flags >> 2) & 3u64
+  var o = 0u64
+  // the size updates since the last block (§4.2): the smallest, then the current one
+  if (h[H_PENDING] != 0) {
+    if (h[H_PMIN] < h[H_MAX]) {
+      o = writeInt(out, o, h[H_PMIN], 5, 32)
+      if (isFail(o)) { return o }
+    }
+    o = writeInt(out, o, h[H_MAX], 5, 32)
+    if (isFail(o)) { return o }
+    h[H_PENDING] = 0
+    h[H_PMIN] = h[H_MAX]
+  }
+  var ho = 0u64
+  for (f in 0u64 until count) {
+    if (ho > hdrs.len || hdrs.len - ho < 4) { return err(E_CAPACITY) }
+    val no = hdrs[ho].toU64()
+    val nlw = hdrs[ho + 1].toU64()
+    val vo = hdrs[ho + 2].toU64()
+    val vl = hdrs[ho + 3].toU64()
+    ho = ho + 4
+    val nl = nlw & 0x7FFF_FFFFu64
+    if (no > src.len || nl > src.len - no || vo > src.len || vl > src.len - vo) { return err(E_CAPACITY) }
+    val (sName, sFull) = staticFind(src, no, nl, vo, vl)
+    val never = (nlw & NEVER_BIT) != 0
+      || (idxMode == 0 && (sName == ST_AUTHORIZATION || sName == ST_PROXY_AUTHORIZATION || (sName == ST_COOKIE && vl < 20)))
+    if (!never && sFull != 0) {
+      o = writeInt(out, o, sFull, 7, 128)
+      if (isFail(o)) { return o }
+    } else {
+      val hn = hashBytes(src, no, nl, 1)
+      val hnv = hashBytes(src, vo, vl, hn)
+      val (dName, dFull) = dynFind(ctx, h, src, no, nl, vo, vl, hn, hnv)
+      if (!never && dFull != 0) {
+        o = writeInt(out, o, dFull, 7, 128)
+        if (isFail(o)) { return o }
+      } else {
+        val nameIdx = if (sName != 0) { sName } else { dName }
+        val need = nl +% vl +% ENTRY_OVERHEAD
+        val index = !never && (idxMode == 1 || (idxMode == 0 && nghttp2Indexes(sName, need, h[H_MAX])))
+        if (never) {
+          o = writeInt(out, o, nameIdx, 4, 16)
+        } else if (index) {
+          o = writeInt(out, o, nameIdx, 6, 64)
+        } else {
+          o = writeInt(out, o, nameIdx, 4, 0)
+        }
+        if (isFail(o)) { return o }
+        if (nameIdx == 0) {
+          o = writeString(out, o, src, no, nl, huffMode)
+          if (isFail(o)) { return o }
+        }
+        o = writeString(out, o, src, vo, vl, huffMode)
+        if (isFail(o)) { return o }
+        if (index) {
+          val s = insertEntry(ctx, h, src, no, nl, vo, vl, hn, hnv)
+          if (isFail(s)) { return s }
+          if (s != 0) {
+            indexMaintain(ctx, h)
+            indexPut(ctx, h, s, hn)
+          }
+        }
+      }
+    }
+  }
+  storeHdr(ctx, h)
+  o
+}
+
+// a new maximum table size for an encoder (at most the context's): the table shrinks now,
+// and the next block starts with the size update(s)
+fun encoderSetMax(ctx: &mut Bytes, size: U64): U64 {
+  var h: Array<U64, 16> = [0u64; 16]
+  if (!loadHdr(ctx, h)) { return err(E_HPACK_BAD_CTX) }
+  if (size > h[H_CAPMAX]) { return err(E_CAPACITY) }
+  h[H_PMIN] = if (h[H_PENDING] == 0 || size < h[H_PMIN]) { size } else { h[H_PMIN] }
+  h[H_PROTO] = size
+  setMaxSize(ctx, h, size)
+  h[H_PENDING] = 1
+  storeHdr(ctx, h)
+  0
+}
