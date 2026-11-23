@@ -85,7 +85,38 @@ fun teddyBuild(p: &mut Bytes, off: U64): U64 {
   // literal shorter than m takes any byte at the positions after it, in buckets of its own
   // (the short literals share buckets in proportion to their number, at least one): a
   // two-byte literal no longer cuts every fingerprint to two bytes.
-  val m = if (n <= 8u64) { 3u64 } else { 4u64 }
+  var m = if (n <= 8u64) { 3u64 } else { 4u64 }
+  // The fingerprint positions: the first m, unless one of them has a UTF-8 leading byte in
+  // most literals (shared by a whole block of characters, it selects nothing: Cyrillic
+  // literals read D0 xx D0 xx); then the two positions (of the shortest literal's first 8)
+  // with the fewest leading bytes, which are continuation bytes naming the characters, and
+  // two of them select as well as more bytes would, at half the work.
+  var leadCount = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+  for (pos in 0u64 until 8u64) {
+    for (i in 0u64 until 64u64) {
+      if (i < n && pos < minLen) {
+        val c = stageByte(p, i, pos)
+        if (c >= 0xC2u64 && c <= 0xF4u64) { leadCount[pos] = leadCount[pos] +% 1u64 }
+      }
+    }
+  }
+  var wasteful = false
+  for (pos in 0u64 until 4u64) {
+    if (pos < m && pos < minLen && leadCount[pos] *% 2u64 > n) { wasteful = true }
+  }
+  var two0 = NONE64
+  var two1 = NONE64
+  if (wasteful && minLen != NONE64) {
+    // the fewest leading bytes first, then the earlier position
+    for (pos in 0u64 until 8u64) {
+      if (pos < minLen) {
+        if (two0 == NONE64 || leadCount[pos] < leadCount[two0 & 7u64]) { two1 = two0; two0 = pos }
+        else if (two1 == NONE64 || leadCount[pos] < leadCount[two1 & 7u64]) { two1 = pos }
+      }
+    }
+  }
+  val pair = two0 != NONE64 && two1 != NONE64 && two0 < 8u64 && two1 < 8u64
+  if (pair) { m = 2u64 }
   var nShort = 0u64
   for (i in 0u64 until n) { if (stageLen(p, i) < m) { nShort = nShort + 1u64 } }
   val share = (8u64 *% nShort +% n / 2u64) / n
@@ -101,29 +132,46 @@ fun teddyBuild(p: &mut Bytes, off: U64): U64 {
   // leading byte (shared by a whole block of characters, so they select nothing) when the
   // shortest literal leaves room
   var offs = [0u64, 1u64, 2u64, 3u64]
-  if (minLen >= m && minLen != NONE64) {
-    var k = 0u64
-    var pos = 0u64
-    val lim = if (minLen > 8u64) { 8u64 } else { minLen }
-    while (pos < lim && k < m) decreases (lim - pos) {
-      var allLead = true
-      for (i in 0u64 until 64u64) {
-        if (i < n) {
-          val c = stageByte(p, i, pos)
-          if (!(c >= 0xC2u64 && c <= 0xF4u64)) { allLead = false }
+  if (pair) {
+    val lo = if (two0 < two1) { two0 } else { two1 }
+    val hi = if (two0 < two1) { two1 } else { two0 }
+    offs = [lo, hi, hi, hi]
+  }
+  // when the long literals' first fingerprint bytes take no more values than there are long
+  // buckets, a bucket per value: its first table then holds one byte, and only its other
+  // tables mix (round robin mixes every table, many false candidates for continuation
+  // bytes, whose high nibbles are all 8..B)
+  var seen = [0u64, 0u64, 0u64, 0u64]
+  var distinct = 0u64
+  for (i in 0u64 until 64u64) {
+    if (i < n && stageLen(p, i) >= m) {
+      val c = stageByte(p, i, offs[0]) & 255u64
+      if (((seen[(c >> 6) & 3u64] >> (c & 63u64)) & 1u64) == 0u64) {
+        seen[(c >> 6) & 3u64] = seen[(c >> 6) & 3u64] | (1u64 << (c & 63u64))
+        distinct = distinct +% 1u64
+      }
+    }
+  }
+  // (only when the whole fingerprints have more values: then round robin would mix them)
+  var prefixes = 0u64
+  for (i in 0u64 until 64u64) {
+    if (i < n && stageLen(p, i) >= m) {
+      var fresh = true
+      for (j in 0u64 until 64u64) {
+        if (j < i && stageLen(p, j) >= m) {
+          var same = true
+          for (k in 0u64 until 4u64) { if (k < m && stageByte(p, i, offs[k]) != stageByte(p, j, offs[k])) { same = false } }
+          if (same) { fresh = false }
         }
       }
-      // keep a lead position only when what is left could not fill the fingerprint
-      if (!allLead || lim - pos <= m - k) {
-        offs[k & 3u64] = pos
-        k = k + 1u64
-      }
-      pos = pos + 1u64
+      if (fresh) { prefixes = prefixes +% 1u64 }
     }
-    if (k < m) { offs = [0u64, 1u64, 2u64, 3u64] }
   }
-  // buckets: literals of m bytes or more with the same first m bytes share one; new
-  // prefixes round-robin over the long buckets, short literals over the short ones
+  val longBuckets = 8u64 -% shortBuckets
+  val byFirst = shortBuckets < 8u64 && prefixes > longBuckets && distinct <= longBuckets
+  // buckets: literals of m bytes or more with the same first m bytes (byFirst: the same
+  // first byte) share one; new prefixes round-robin over the long buckets, short literals
+  // over the short ones
   var nextShort = 0u64
   var nextLong = 0u64
   var bytesAt = TD_ENTRIES +% n *% 32u64
@@ -133,7 +181,7 @@ fun teddyBuild(p: &mut Bytes, off: U64): U64 {
     var j = 0u64
     while (j < i && bucket == NONE64 && !short) decreases (i - j) {
       var same = stageLen(p, j) >= m
-      for (k in 0u64 until 4u64) { if (k < m && stageByte(p, i, offs[k]) != stageByte(p, j, offs[k])) { same = false } }
+      for (k in 0u64 until 4u64) { if (k < m && (k == 0u64 || !byFirst) && stageByte(p, i, offs[k]) != stageByte(p, j, offs[k])) { same = false } }
       if (same) { bucket = rd8(p, off +% TD_ENTRIES +% j *% 32u64 +% 3u64) }
       j = j + 1u64
     }

@@ -165,7 +165,7 @@ wordness (SF_WORD). The reverse search decodes each character from its end the s
 Invalid UTF-8 gives up, and the PikeVM answers with Rust's rules. ASCII text costs one table
 load per byte as before; past ASCII one decode and one bitmap test per character.
 
-## Prefilters## Prefilters
+## Prefilters
 
 From the prefix literals of the pattern (classes of at most 10 bytes expand, at most 32
 literals of at most 8 bytes, single common bytes rejected as regex-syntax's "poisonous"),
@@ -210,9 +210,15 @@ Unicode text:
   continuation bytes of `Ш` and `Х` (capital letters, rare), not of `о` and `к`.
 - **Literals.** A multi-byte character's bytes are spliced into the concatenation around
   them, so a string in any script is one literal (memmem); literals are counted in one scan.
-- **Teddy offsets.** The fingerprint bytes skip positions where every literal has a UTF-8
-  leading byte (`Шерлок|Холмс|..` all read `D0 xx D0 ..`): the continuation bytes that name
-  the characters are compared instead.
+- **Teddy offsets.** When one of the first fingerprint positions has a UTF-8 leading byte
+  in most literals (`Шерлок|Холмс|..` all read `D0 xx D0 ..`), the fingerprint is the two
+  positions with the fewest leading bytes instead: the continuation bytes that name the
+  characters, two of which select as well as more bytes would, at half the work.
+- **Teddy buckets.** When the fingerprints take more values than there are buckets but
+  their first bytes do not, literals are bucketed by first byte, so a bucket's first table
+  holds one byte. Round robin would mix every table, and continuation bytes, whose high
+  nibbles are all 8..B, then pass almost anywhere: `(?i)Шерлок|Холмс|Ватсон|Мориарти` (21
+  case-variant prefixes) had 94,003 bucket hits for 21,865 candidates, now 23,144.
 - **Case variants.** Under Unicode `(?i)`, an ASCII letter with a non-ASCII equivalent
   (`k` with KELVIN SIGN, `s` with LONG S) and a letter of another script with its other cases
   are expanded into their variants, ASCII letters staying folded: `(?i)Holmes|Watson|Moriarty`
@@ -253,11 +259,12 @@ Two shapes need no automaton at all (`runs.clv`, chosen at compile time):
 Neither can fail once started, so there is nothing to backtrack and no quadratic case: a
 byte-set prefilter finds the first byte, a table lookup per byte finds the end.
 
-Unicode class runs: a Unicode class repeated greedily (`\w+`, `\p{L}+`, `\s+`, `\S+`) whose
-members are dense in text (it has ASCII letters or the space) is answered the same way, per
-character: its membership is a bitmap of the BMP (8 KiB) and the ranges past it, in the
-program; bounds count characters; invalid UTF-8 is never a member. Classes sparse in text
-(`\p{Greek}`, `\d`) stay with the lazy DFA, which skips non-members a byte per load.
+Unicode class runs: a Unicode class repeated greedily with a minimum of 1 to 3 (`\w+`,
+`\p{L}+`, `\s+`, `\S+`) whose members are dense in text (it has ASCII letters or the space)
+is answered the same way, per character: its membership is a bitmap of the BMP (8 KiB)
+and the ranges past it, in the program; bounds count characters; invalid UTF-8 is never a
+member. Classes sparse in text (`\p{Greek}`, `\d`) and long minimums (`\w{40}`, which
+rarely match) stay with the lazy DFA, which skips non-members a byte per load.
 
 ## Line-led patterns
 
@@ -316,7 +323,7 @@ runs about 20,000 corrupted programs through every search under ASan/UBSan.
 ## Proven, tested
 
 Proven by the Clever kernel (`proof by bv`: bit-blasting with an LRAT certificate checked
-in the kernel), 24 laws:
+in the kernel), 25 laws:
 
 | law | file | states |
 |---|---|---|
@@ -341,6 +348,7 @@ in the kernel), 24 laws:
 | `utf8_seq2_exact`, `utf8_seq3_exact`, `utf8_seq4_exact` | utf8_nfa.clv | a final Utf8Sequences piece accepts exactly the encodings of its range |
 | `range_word_order` | uset.clv | range words keep their bounds and sort as (start, end) pairs |
 | `scalar_clip` | uset.clv | clipping a bound at the surrogates gives a scalar value and only moves inward |
+| `layout_fits` | layout.clv | the largest program (every section at its cap) ends below the compile scratch, and the scratch regions end at the compile buffer's size |
 
 The tables' sortedness is structural (delta encoding) and their content is checked
 exhaustively: `tests/cases/uclass.lst` holds every `\p{..}` query the tables resolve, every

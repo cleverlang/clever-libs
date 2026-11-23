@@ -109,7 +109,8 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   }
   props = props | prefilterProps(p, root, pfoff, pflen)
   // without a fast prefilter: a byte every match contains, looked for once per search
-  if (!pfFast(p, pfoff) && (props & (PR_LITERAL | PR_LITSET | PR_CLASSRUN | PR_WORDRUN | PR_REV_INNER)) == 0u64) {
+  // (not for one anchored attempt: a start-anchored pattern scans nothing it could skip)
+  if (!pfFast(p, pfoff) && (props & (PR_LITERAL | PR_LITSET | PR_CLASSRUN | PR_WORDRUN | PR_REV_INNER | PR_ANCHOR_START)) == 0u64) {
     val rb = requiredByte(p, root)
     wr32(p, H_REQBYTE, rb)
     if (rb != 0u64) { props = props | PR_REQBYTE }

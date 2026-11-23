@@ -969,6 +969,13 @@ fun findNeedle(hay: &Bytes, from: U64, prog: &Bytes, at: U64, n: U64, r1: U64, r
     }
   }
   val mask = if (n >= 8u64) { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << ((n * 8u64) & 63u64)) -% 1u64 }
+  scanNeedle(hay, from, prog, at, n, r1, r2, ci, b1, b2, f1, f2, v1, v2, g1, g2, head, fold, mask)
+}
+
+// findNeedle's scan, its needle's vectors and words given (countNeedle sets them up once).
+fun scanNeedle(hay: &Bytes, from: U64, prog: &Bytes, at: U64, n: U64, r1: U64, r2: U64, ci: Bool, b1: U8, b2: U8,
+    f1: U8, f2: U8, v1: Vec<U8, 16>, v2: Vec<U8, 16>, g1: Vec<U8, 16>, g2: Vec<U8, 16>, head: U64, fold: U64, mask: U64): U64 {
+  if (n == 0u64 || n > hay.len || from > hay.len - n || r1 >= n || r2 >= n) { return NO_MATCH }
   val last = hay.len - n            // the last start position
   var i = from
   // block positions i .. i + 31 need hay[i + r + 31] for both rare offsets; the loop
@@ -1013,11 +1020,11 @@ fun findNeedle(hay: &Bytes, from: U64, prog: &Bytes, at: U64, n: U64, r1: U64, r
   NO_MATCH
 }
 
-// The number of non-overlapping occurrences from `from` (find_iter's count of a literal),
-// in findNeedle's one scan: after a hit the scan resumes where it ends.
+
+// The number of non-overlapping occurrences from `from` (find_iter's count of a literal): the
+// needle set up once, then findNeedle's scan from each occurrence's end.
 fun countNeedle(hay: &Bytes, from: U64, prog: &Bytes, at: U64, n: U64, r1: U64, r2: U64, ci: Bool): U64 {
-  if (n < 2u64 || n > hay.len || from > hay.len - n || r1 >= n || r2 >= n) {
-    // (one byte, or no room: occurrence by occurrence)
+  if (n < 2u64 || n > hay.len || r1 >= n || r2 >= n) {
     var c = 0u64
     var q = from
     var fuel = hay.len +% 2u64
@@ -1030,7 +1037,6 @@ fun countNeedle(hay: &Bytes, from: U64, prog: &Bytes, at: U64, n: U64, r1: U64, 
     }
     return c
   }
-  var count = 0u64
   val b1 = rd8(prog, at +% r1).truncU8()
   val b2 = rd8(prog, at +% r2).truncU8()
   val f1 = if (ci && isLower(b1.toU64())) { 32u8 } else { 0u8 }
@@ -1051,69 +1057,17 @@ fun countNeedle(hay: &Bytes, from: U64, prog: &Bytes, at: U64, n: U64, r1: U64, 
     }
   }
   val mask = if (n >= 8u64) { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << ((n * 8u64) & 63u64)) -% 1u64 }
-  val last = hay.len - n            // the last start position
-  var i = from
-  // block positions i .. i + 31 need hay[i + r + 31] for both rare offsets; the loop
-  // without case folding when neither rare byte folds
-  if (f1 == 0u8 && f2 == 0u8) {
-    var fuel = hay.len +% 1u64
-    while (fuel > 0u64 && i <= last && last - i >= 32u64) decreases (fuel) {
-      fuel = fuel - 1u64
-      val a0 = Vec<U8, 16>.loadLe(hay, i + r1).eq(v1) & Vec<U8, 16>.loadLe(hay, i + r2).eq(v2)
-      val a1 = Vec<U8, 16>.loadLe(hay, i + r1 + 16u64).eq(v1) & Vec<U8, 16>.loadLe(hay, i + r2 + 16u64).eq(v2)
-      if (maxLane(a0 | a1) != 0u8) {
-        var m = laneMask(a0) | (laneMask(a1) << 16)
-        var next = i + 32u64
-        while (m != 0u64) decreases (m) {
-          val p = i +% ctz(m).toU64()
-          var hit = false
-          if (p <= hay.len && hay.len - p >= 8u64) {
-            hit = ((hay.loadLe64(p) | fold) & mask) == head && (n <= 8u64 || needleAtFold(hay, p, prog, at, n, ci))
-          } else { hit = needleAtFold(hay, p, prog, at, n, ci) }
-          if (hit) {
-            count = count +% 1u64
-            next = p +% n
-            m = 0u64
-          } else { m = m & (m - 1u64) }
-        }
-        if (next > last) { return count }
-        i = if (next > i) { next } else { i + 32u64 }
-      } else { i = i + 32u64 }
-    }
-  } else {
-    var fuel = hay.len +% 1u64
-    while (fuel > 0u64 && i <= last && last - i >= 32u64) decreases (fuel) {
-      fuel = fuel - 1u64
-      val a0 = (Vec<U8, 16>.loadLe(hay, i + r1) | g1).eq(v1) & (Vec<U8, 16>.loadLe(hay, i + r2) | g2).eq(v2)
-      val a1 = (Vec<U8, 16>.loadLe(hay, i + r1 + 16u64) | g1).eq(v1) & (Vec<U8, 16>.loadLe(hay, i + r2 + 16u64) | g2).eq(v2)
-      if (maxLane(a0 | a1) != 0u8) {
-        var m = laneMask(a0) | (laneMask(a1) << 16)
-        var next = i + 32u64
-        while (m != 0u64) decreases (m) {
-          val p = i +% ctz(m).toU64()
-          var hit = false
-          if (p <= hay.len && hay.len - p >= 8u64) {
-            hit = ((hay.loadLe64(p) | fold) & mask) == head && (n <= 8u64 || needleAtFold(hay, p, prog, at, n, ci))
-          } else { hit = needleAtFold(hay, p, prog, at, n, ci) }
-          if (hit) {
-            count = count +% 1u64
-            next = p +% n
-            m = 0u64
-          } else { m = m & (m - 1u64) }
-        }
-        if (next > last) { return count }
-        i = if (next > i) { next } else { i + 32u64 }
-      } else { i = i + 32u64 }
-    }
+  var c = 0u64
+  var q = from
+  var fuel = hay.len +% 2u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val p = scanNeedle(hay, q, prog, at, n, r1, r2, ci, b1, b2, f1, f2, v1, v2, g1, g2, head, fold, mask)
+    if (p == NO_MATCH) { break }
+    c = c +% 1u64
+    q = p +% n
   }
-  while (i <= last) decreases (last + 1u64 - i) {
-    if ((hay[i + r1] | f1) == b1 && (hay[i + r2] | f2) == b2 && needleAtFold(hay, i, prog, at, n, ci)) {
-      count = count +% 1u64
-      if (last - i < n) { return count }
-      i = i + n
-    } else { i = i + 1u64 }
-  }
-  count
+  c
 }
 
 // regex-automata's Prefilter::is_fast: memchr and memmem searches, Teddy over at least 3

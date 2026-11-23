@@ -279,7 +279,9 @@ const UR_MAX: U64 = 4096u64
 // character beats a lazy DFA where most characters are members; for sparse classes such as
 // \p{Greek} or \d the DFA skips non-members faster)
 fun ucRunNode(p: &Bytes, root: U64): Bool {
-  if (hKind(p, root) != H_REP || !hGreedy(p, root) || hA(p, root) == 0u64 || hKind(p, hC(p, root)) != H_UCLASS) { return false }
+  // (and short minimums: a long required run, as \w{40}, matches rarely, and the DFA's scan
+  // between matches is the faster one)
+  if (hKind(p, root) != H_REP || !hGreedy(p, root) || hA(p, root) == 0u64 || hA(p, root) > 3u64 || hKind(p, hC(p, root)) != H_UCLASS) { return false }
   val c = hC(p, root)
   ucHas(p, hA(p, c), hB(p, c), 101u64) || ucHas(p, hA(p, c), hB(p, c), 32u64)
 }
