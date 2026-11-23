@@ -18,12 +18,15 @@ LLVM or Clever's verified direct emitter.
   hand-written edge cases and 240,000 generated patterns with haystacks: 0 differences
   outside the documented ones (Unicode and CRLF modes are rejected, group names are ASCII,
   the NFA size limit differs: docs/DESIGN.md, `tests/known.txt`).
-- **Proven laws.** 13 laws are proven by the Clever kernel, among them that the lazy DFA's
-  one-load-per-byte loop can never index outside its table, and that the SIMD
-  case-insensitive compare accepts exactly a letter's two cases (docs/DESIGN.md).
+- **Proven laws.** 14 laws are proven by the Clever kernel, among them that the lazy DFA's
+  one-load-per-byte loop can never index outside its table, that the SIMD
+  case-insensitive compare accepts exactly a letter's two cases, and that the SIMD word-byte
+  test is exactly the word bytes (docs/DESIGN.md).
 - **Speed.** SIMD prefilters (`Vec<U8, 16>`: NEON CMEQ/TBL) for literals, literal sets
-  (Teddy) and byte sets; regex-automata's strategies (reverse inner literal, reverse
-  anchored, one-pass captures). BENCHMARKS.md compares it with Rust `regex` and PCRE2
+  (Teddy) and byte sets, which skip candidates a leading `\b` rules out; regex-automata's
+  strategies (reverse inner literal, reverse anchored, one-pass captures); and searches
+  that need no automaton or no reverse pass (`\w+`, `\b[A-Za-z_]\w*\b`, `(?m)^#+ .*$`, a
+  class run before an inner literal). BENCHMARKS.md compares it with Rust `regex` and PCRE2
   (JIT and interpreter), row by row, wins and losses.
 
 ## Use from C
@@ -121,13 +124,15 @@ tools/dist.sh                                                  # dist/: all thre
 
 ## Benchmarks
 
-Against Rust `regex` 1.13.2 on an M5 Max (BENCHMARKS.md has every row, the method and the
-raw log): **39 wins, 7 ties, 9 losses** over 55 rows. Literal search runs at 0.82–0.86 of
-Rust's time (44–61 GB/s on uncommon literals), case-insensitive literals at 0.29, keyword sets
-at 0.77–1.02, dense matches at 0.79–0.83, extraction 8 of 9 rows faster, captures 2 wins
-and a tie, compilation 0.11–0.42. It loses on `find_next` over very many short matches
-(1.17), IPv4 extraction (1.07), and on 20–100-byte ReDoS haystacks by a few tens of
-nanoseconds. PCRE2's JIT is faster on dense matches, most extraction rows and two captures
-rows; it backtracks exponentially on `^(a?){n}a{n}$` and gives up at n = 25, where
-clever-regex takes 24 ns. `bench/run.sh` reproduces the run (under the host lock, at low
-load).
+Against Rust `regex` 1.13.2 on an M5 Max (BENCHMARKS.md has every row, the method, the raw
+logs and the round-to-round comparison): **54 wins, 1 tie, 0 losses** over 55 rows in round
+2, against 39 wins, 7 ties and 9 losses in round 1. Literal search runs at 0.88–0.94 of
+Rust's time (44–57 GB/s on uncommon literals), case-insensitive literals at 0.32, keyword
+sets at 0.49–0.92, dense matches at 0.33–0.40, extraction at 0.54–0.92, every span of
+`find_iter` at 0.43–0.75, captures at 0.53–0.85, compilation at 0.11–0.45, and 20–100-byte
+ReDoS haystacks in 8–30 ns (0.32–0.92). The tie is `spans/alt` (0.95, a three-word
+alternation's spans). Round 2's Teddy changes cost 1–4% on the literal-set rows, measured
+against round 1's code. PCRE2's JIT is faster on four short-match extraction rows, two
+captures rows and random bytes without a match; it backtracks exponentially on
+`^(a?){n}a{n}$` and gives up at n = 25, where clever-regex takes 12 ns. `bench/run.sh`
+reproduces the run (under the host lock, at low load).
