@@ -62,6 +62,24 @@ const LTCHAR_HI: Array<U8, 16> = [
   0, 0, 1, 2, 0, 4, 8, 16, 0, 0, 0, 0, 0, 0, 0, 0
 ]
 
+// the uri-host [":" port] characters (C_HOST), the same way
+const HOST_LO: Array<U8, 16> = [
+  26, 31, 30, 30, 31, 31, 31, 31, 31, 31, 31, 15, 5, 15, 21, 12
+]
+
+const HOST_HI: Array<U8, 16> = [
+  0, 0, 1, 2, 4, 8, 4, 16, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+// the same tables as vector constants for lookup16 (the scanners of src/chars.clv), from
+// the same numbers as the arrays above (src/laws.clv proves the arrays)
+inline fun tcharLoVec(): Vec<U8, 16> = Vec<U8, 16>(58, 63, 62, 63, 63, 63, 63, 63, 62, 62, 61, 21, 52, 21, 61, 28)
+inline fun tcharHiVec(): Vec<U8, 16> = Vec<U8, 16>(0, 0, 1, 2, 4, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0)
+inline fun ltcharLoVec(): Vec<U8, 16> = Vec<U8, 16>(26, 27, 26, 27, 27, 27, 27, 27, 26, 26, 25, 9, 24, 9, 29, 12)
+inline fun ltcharHiVec(): Vec<U8, 16> = Vec<U8, 16>(0, 0, 1, 2, 0, 4, 8, 16, 0, 0, 0, 0, 0, 0, 0, 0)
+inline fun hostLoVec(): Vec<U8, 16> = Vec<U8, 16>(26, 31, 30, 30, 31, 31, 31, 31, 31, 31, 31, 15, 5, 15, 21, 12)
+inline fun hostHiVec(): Vec<U8, 16> = Vec<U8, 16>(0, 0, 1, 2, 4, 8, 4, 16, 0, 0, 0, 0, 0, 0, 0, 0)
+
 // ---- the HPACK static table (RFC 7541 Appendix A); entries 0, 62 and 63 are unused ----
 
 const ST_DATA: Array<U8, 684> = [
@@ -136,6 +154,14 @@ const ST_VAL_LEN: Array<U8, 64> = [
   13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+// the number of entries from each index on that have its name (1 .. 7)
+const ST_RUN: Array<U8, 64> = [
+  0, 1, 2, 1, 2, 1, 2, 1, 7, 6, 5, 4, 3, 2, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0
 ]
 
 // the static entries by name: slot staticSlot(name) holds the first index with that

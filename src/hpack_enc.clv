@@ -25,18 +25,7 @@ const ST_PROXY_AUTHORIZATION: U64 = 49
 const ST_SET_COOKIE: U64 = 55
 
 // ctx[cb .. cb + n) equals src[so .. so + n)
-fun eqCtx(ctx: &Bytes, cb: U64, src: &Bytes, so: U64, n: U64): Bool {
-  if (cb > ctx.len || n > ctx.len - cb || so > src.len || n > src.len - so) { return false }
-  var k = 0u64
-  for (r in 0u64 until n / 8) {
-    if (ld64(ctx, cb +% k) != ld64(src, so +% k)) { return false }
-    k = k +% 8u64
-  }
-  for (j in k until n) {
-    if (ctx[cb + j] != src[so + j]) { return false }
-  }
-  true
-}
+inline fun eqCtx(ctx: &Bytes, cb: U64, src: &Bytes, so: U64, n: U64): Bool = bytesEqual(ctx, cb, src, so, n)
 
 // is insertion number s a live entry
 inline fun live(h: &Array<U64, 16>, s: U64): Bool {
@@ -60,13 +49,15 @@ fun dynFind(ctx: &Bytes, h: &Array<U64, 16>, src: &Bytes, no: U64, nl: U64, vo: 
       val rb = recBase(h, s & (h[H_ECAP] -% 1u64))
       if (rd32(ctx, rb +% 12u64) == hn && rd32(ctx, rb +% 4u64) == nl) {
         val off = db +% rd32(ctx, rb)
-        if (eqCtx(ctx, off, src, no, nl)) {
-          val idx = 62u64 +% (h[H_SEQ] -% 1u64 -% s)
+        val idx = 62u64 +% (h[H_SEQ] -% 1u64 -% s)
+        // the value's hash first: a full match compares the name and the value once; a name
+        // match is looked for only until one is found
+        val full = rd32(ctx, rb +% 16u64) == hnv && rd32(ctx, rb +% 8u64) == vl
+        if (full && eqCtx(ctx, off, src, no, nl)) {
+          if (eqCtx(ctx, off +% nl, src, vo, vl)) { return (if (nameIdx == 0) { idx } else { nameIdx }, idx) }
           if (nameIdx == 0) { nameIdx = idx }
-          if (rd32(ctx, rb +% 16u64) == hnv && rd32(ctx, rb +% 8u64) == vl
-              && eqCtx(ctx, off +% nl, src, vo, vl)) {
-            return (nameIdx, idx)
-          }
+        } else if (nameIdx == 0 && eqCtx(ctx, off, src, no, nl)) {
+          nameIdx = idx
         }
       }
     }
@@ -168,8 +159,10 @@ fun hpackEncode(ctx: &mut Bytes, src: &Bytes, hdrs: &Slice<U32>, count: U64, out
       o = writeInt(out, o, sFull, 7, 128)
       if (isFail(o)) { return o }
     } else {
-      val hn = hashBytes(src, no, nl, 1)
-      val hnv = hashBytes(src, vo, vl, hn)
+      // no hash when the table is empty and nothing will be indexed
+      val hashed = h[H_COUNT] != 0 || idxMode != 2
+      val hn = if (hashed) { hashBytes(src, no, nl, 1) } else { 0u64 }
+      val hnv = if (hashed) { hashBytes(src, vo, vl, hn) } else { 0u64 }
       val (dName, dFull) = dynFind(ctx, h, src, no, nl, vo, vl, hn, hnv)
       if (!never && dFull != 0) {
         o = writeInt(out, o, dFull, 7, 128)

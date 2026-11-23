@@ -11,7 +11,8 @@ package http
 //   [D, D + DCAP)    the entries' bytes, name then value, each entry in one piece: an entry
 //                    that does not fit before DCAP goes to 0. With DCAP twice the largest
 //                    table size, the oldest live entry never stands in the way (DESIGN.md §4)
-//   [I, I + 8 SLOTS) the encoder's index: insertion numbers by name hash, linear probing; 0
+//   [I, I + 8 SLOTS) the encoder's index (SLOTS = 2 ECAP): insertion numbers by name hash,
+//                    linear probing; 0
 //                    is an empty slot, a number of an evicted entry a stale one
 //
 // The decoder trusts nothing in the context: every record, offset and length is checked
@@ -56,7 +57,7 @@ inline fun ecapOf(capmax: U64): U64 {
 fun ctxSize(capmax: U64): U64 {
   if (capmax > HPACK_MAX_TABLE) { return 0 }
   val ecap = ecapOf(capmax)
-  HDR_BYTES +% REC_BYTES *% ecap +% 2u64 *% capmax +% 32u64 *% ecap
+  HDR_BYTES +% REC_BYTES *% ecap +% 2u64 *% capmax +% 16u64 *% ecap
 }
 
 inline fun recBase(h: &Array<U64, 16>, slot: U64): U64 = HDR_BYTES +% REC_BYTES *% slot
@@ -79,7 +80,6 @@ fun ctxInit(ctx: &mut Bytes, capmax: U64): U64 {
   val size = ctxSize(capmax)
   if (size == 0 || ctx.len < size) { return err(E_CAPACITY) }
   val ecap = ecapOf(capmax)
-  ctx.sub(0, size).fill(0)
   var h: Array<U64, 16> = [0u64; 16]
   h[H_MAGIC] = HPACK_MAGIC
   h[H_CAPMAX] = capmax
@@ -87,10 +87,15 @@ fun ctxInit(ctx: &mut Bytes, capmax: U64): U64 {
   h[H_MAX] = capmax
   h[H_ECAP] = ecap
   h[H_SEQ] = 1
-  h[H_SLOTS] = 4u64 *% ecap
+  h[H_SLOTS] = 2u64 *% ecap
   h[H_PMIN] = capmax
   h[H_DCAP] = 2u64 *% capmax
   storeHdr(ctx, h)
+  // only the header and the index need a value: records and bytes are read for live
+  // entries only, which insertion writes first
+  val ib = indexBase(h)
+  val ibytes = 8u64 *% h[H_SLOTS]
+  if (ib <= ctx.len && ibytes <= ctx.len - ib) { ctx.sub(ib, ibytes).fill(0) }
   0
 }
 
@@ -106,7 +111,7 @@ fun loadHdr(ctx: &Bytes, h: &mut Array<U64, 16>): Bool {
   val capmax = h[H_CAPMAX]
   if (h[H_MAGIC] != HPACK_MAGIC || capmax > HPACK_MAX_TABLE) { return false }
   val ecap = ecapOf(capmax)
-  if (h[H_ECAP] != ecap || h[H_SLOTS] != 4u64 *% ecap || h[H_DCAP] != 2u64 *% capmax) { return false }
+  if (h[H_ECAP] != ecap || h[H_SLOTS] != 2u64 *% ecap || h[H_DCAP] != 2u64 *% capmax) { return false }
   if (ctx.len < ctxSize(capmax)) { return false }
   if (h[H_PROTO] > capmax || h[H_MAX] > h[H_PROTO] || h[H_SIZE] > h[H_MAX]) { return false }
   if (h[H_COUNT] >= ecap || h[H_HEAD] > h[H_DCAP] || h[H_SEQ] <= h[H_COUNT]) { return false }
@@ -186,6 +191,10 @@ fun intLen(v: U64, n: U64): U64 {
 // the integer at blk[p] with an n-bit prefix: (value, the offset after it), or (error, 0)
 fun readInt(blk: &Bytes, p: U64, n: U64): (U64, U64) {
   if (p >= blk.len) { return (err(E_HPACK_TRUNCATED), 0) }
+  // the usual integer: inside the prefix (intDecodeWord's length-1 case)
+  val mask = prefixMask(n)
+  val b0 = blk[p].toU64() & mask
+  if (b0 < mask) { return (b0, p + 1) }
   val avail = blk.len - p
   var w = 0u64
   if (avail >= 8) { w = blk.loadLe64(p) } else {
@@ -205,6 +214,19 @@ fun readInt(blk: &Bytes, p: U64, n: U64): (U64, U64) {
 // writes the integer v with an n-bit prefix and the representation bits `first` to out at
 // o: the new end, or an error
 fun writeInt(out: &mut Bytes, o: U64, v: U64, n: U64, first: U64): U64 {
+  // the usual integers: in the prefix, or one continuation byte (intEncodeWord's bytes)
+  val mask = prefixMask(n)
+  if (v < mask) {
+    if (o >= out.len) { return err(E_HPACK_CAPACITY) }
+    out[o] = (first | v).truncU8()
+    return o + 1
+  }
+  if (v -% mask < 128u64) {
+    if (o > out.len || out.len - o < 2) { return err(E_HPACK_CAPACITY) }
+    out[o] = (first | mask).truncU8()
+    out[o + 1] = (v -% mask).truncU8()
+    return o + 2
+  }
   if (v >= INT_LIMIT) { return err(E_HPACK_BAD_INTEGER) }
   val w = intEncodeWord(v, n) | first
   val len = intLen(v, n)
@@ -290,14 +312,57 @@ fun setMaxSize(ctx: &Bytes, h: &mut Array<U64, 16>, size: U64) {
 inline fun stName(i: U64): (U64, U64) = (ST_NAME_OFF[i & 63u64].toU64(), ST_NAME_LEN[i & 63u64].toU64())
 inline fun stValue(i: U64): (U64, U64) = (ST_VAL_OFF[i & 63u64].toU64(), ST_VAL_LEN[i & 63u64].toU64())
 
-// src[o .. o + n) equals ST_DATA[so .. so + sn)
-fun eqStatic(src: &Bytes, o: U64, n: U64, so: U64, sn: U64): Bool {
-  if (n != sn || o > src.len || n > src.len - o || so > ST_DATA.len || sn > ST_DATA.len - so) { return false }
+// x equals y (both views of the same length): 16 bytes at a time, the last 16 overlapping
+fun sameBytes(x: &Bytes, y: &Bytes): Bool {
+  if (x.len != y.len) { return false }
+  val n = x.len
+  if (n >= 16) {
+    var i = 0u64
+    while (i <= n && n - i >= 16 && i <= y.len && y.len - i >= 16) decreases (n - i) {
+      if (anyNonZero(Vec<U8, 16>.loadLe(x, i) ^ Vec<U8, 16>.loadLe(y, i))) { return false }
+      i = i + 16
+    }
+    if (i == n) { return true }
+    val t = n - 16
+    if (y.len < 16) { return false }
+    return !anyNonZero(Vec<U8, 16>.loadLe(x, t) ^ Vec<U8, 16>.loadLe(y, y.len - 16))
+  }
+  if (n >= 8) {
+    return ld64(x, 0) == ld64(y, 0) && ld64(x, n - 8) == ld64(y, n - 8)
+  }
   for (k in 0u64 until n) {
-    if (src[o + k] != ST_DATA[so + k]) { return false }
+    if (x[k] != at(y, k)) { return false }
   }
   true
 }
+
+// a[ao .. ao + n) equals b[bo .. bo + n)
+fun bytesEqual(a: &Bytes, ao: U64, b: &Bytes, bo: U64, n: U64): Bool {
+  if (ao > a.len || n > a.len - ao || bo > b.len || n > b.len - bo) { return false }
+  sameBytes(a.sub(ao, n), b.sub(bo, n))
+}
+
+// a[ao .. ao + n) equals b[bo .. bo + n), 8 bytes at a time with no vector (so the static
+// lookup stays in the kernel's fragment: law static_lookup)
+fun wordsEqual(a: &Bytes, ao: U64, b: &Bytes, bo: U64, n: U64): Bool {
+  if (ao > a.len || n > a.len - ao || bo > b.len || n > b.len - bo) { return false }
+  if (n < 8) {
+    for (k in 0u64 until n) {
+      if (a[ao + k] != b[bo + k]) { return false }
+    }
+    return true
+  }
+  var k = 0u64
+  for (r in 0u64 until n / 8) {
+    if (ld64(a, ao +% k) != ld64(b, bo +% k)) { return false }
+    k = k +% 8u64
+  }
+  ld64(a, ao +% (n - 8)) == ld64(b, bo +% (n - 8))
+}
+
+// src[o .. o + n) equals ST_DATA[so .. so + sn)
+inline fun eqStatic(src: &Bytes, o: U64, n: U64, so: U64, sn: U64): Bool =
+  n == sn && wordsEqual(src, o, ST_DATA, so, n)
 
 // the static index of the name src[no .. no + nl), and of the entry with that name and the
 // value src[vo .. vo + vl): (name index or 0, entry index or 0)
@@ -311,11 +376,10 @@ fun staticFind(src: &Bytes, no: U64, nl: U64, vo: U64, vl: U64): (U64, U64) {
   if (idx == 0) { return (0, 0) }
   val (so, sn) = stName(idx)
   if (!eqStatic(src, no, nl, so, sn)) { return (0, 0) }
-  for (j in idx until 62) {
-    val (jo, jn) = stName(j)
-    if (j != idx && !eqStatic(src, no, nl, jo, jn)) { break }
+  // the entries that share the name follow it (ST_RUN of them: law static_lookup)
+  for (j in idx until idx + ST_RUN[idx & 63u64].toU64()) {
     val (vo2, vn2) = stValue(j)
-    if (eqStatic(src, vo, vl, vo2, vn2)) { return (idx, j) }
+    if (vl == vn2 && eqStatic(src, vo, vl, vo2, vn2)) { return (idx, j) }
   }
   (idx, 0)
 }
@@ -327,21 +391,25 @@ inline fun mix(h: U64, w: U64): U64 {
   x ^ (x >> 29)
 }
 
+// A hash of b[o .. o + n) for the encoder's index: every byte of a short string; of a long
+// one its length, first 16, middle 8 and last 16 bytes (a collision costs one comparison,
+// never a wrong index: every candidate is compared whole)
 fun hashBytes(b: &Bytes, o: U64, n: U64, seed: U64): U64 {
   var h = mix(seed, n)
   if (o > b.len || n > b.len - o) { return h & 0xFFFF_FFFFu64 }
-  var i = o
-  val end = o + n
-  for (k in 0u64 until n / 8) {
-    h = mix(h, ld64(b, i))
-    i = i +% 8u64
+  if (n >= 16) {
+    val w0 = ld64(b, o)
+    val w1 = ld64(b, o +% 8u64)
+    val w2 = ld64(b, o +% (n / 2))
+    val w3 = ld64(b, o +% (n - 16))
+    val w4 = ld64(b, o +% (n - 8))
+    h = mix(mix(h, w0 ^ (w3 *% 0x9E37_79B9u64)), w1 ^ (w4 *% 0x85EB_CA6Bu64)) ^ mix(w2, n)
+  } else if (n >= 8) {
+    h = mix(mix(h, ld64(b, o)), ld64(b, o +% (n - 8)))
+  } else {
+    var w = 0u64
+    for (k in 0u64 until n) { w = w | (b[o + k].toU64() << ((8u64 *% k) & 63u64)) }
+    h = mix(h, w)
   }
-  var w = 0u64
-  var sh = 0u64
-  for (k in i until end) {
-    w = w | (b[k].toU64() << (sh & 63u64))
-    sh = sh +% 8u64
-  }
-  h = mix(h, w)
   (h ^ (h >> 32)) & 0xFFFF_FFFFu64
 }

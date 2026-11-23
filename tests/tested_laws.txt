@@ -1,0 +1,12 @@
+# Laws checked by `clever test` (tests/run.sh), not proven:
+#   int_roundtrip: the kernel bit-blaster runs out of memory on the composed circuit (its
+#     parts are proven: int_enc_*, int_dec_*)
+#   *_vec, nibbles_spread: laws over vectors, which the kernel does not translate (the
+#     arrays they are compared with are proven: tchar_nibbles, host_nibbles, value_stop, ...)
+src/laws.clv int_roundtrip
+src/laws.clv tchar_vec
+src/laws.clv host_vec
+src/laws.clv ltchar_vec
+src/laws.clv value_vec
+src/laws.clv vchar_vec
+src/laws.clv nibbles_spread

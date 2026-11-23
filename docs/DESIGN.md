@@ -76,8 +76,8 @@ field, bit 7 a `Content-Length` field.
 
 ```c
 uint64_t clever_http_chunked_size(void);                       /* state words: 8 */
-void     clever_http_chunked_init(uint64_t *st, uint64_t n);
-uint64_t clever_http_chunked_decode(uint64_t *st, uint64_t n,
+uint64_t clever_http_chunked_init(uint64_t *st, uint64_t st_len);
+uint64_t clever_http_chunked_decode(uint64_t *st, uint64_t st_len,
                                     const uint8_t *src, uint64_t src_len,
                                     uint8_t *dst, uint64_t dst_len);
 ```
@@ -101,7 +101,8 @@ uint64_t clever_hpack_decode(uint8_t *ctx, uint64_t ctx_len, const uint8_t *bloc
 uint64_t clever_hpack_encode(uint8_t *ctx, uint64_t ctx_len, const uint8_t *src, uint64_t src_len,
                              const uint32_t *hdrs, uint64_t hdrs_len, uint64_t count,
                              uint8_t *out, uint64_t out_len, uint64_t flags);  /* the block's length */
-uint64_t clever_hpack_set_max(uint8_t *ctx, uint64_t ctx_len, uint64_t max_table);
+uint64_t clever_hpack_decoder_set_max(uint8_t *ctx, uint64_t ctx_len, uint64_t max_table);
+uint64_t clever_hpack_encoder_set_max(uint8_t *ctx, uint64_t ctx_len, uint64_t max_table);
 uint64_t clever_hpack_table_size(const uint8_t *ctx, uint64_t ctx_len);
 uint64_t clever_hpack_table_count(const uint8_t *ctx, uint64_t ctx_len);
 ```
@@ -110,7 +111,11 @@ A context is one direction of one connection: one decoder or one encoder. Decode
 and values are copied to `out`, and `hdrs` holds their spans (4 words per field, the
 same layout as HTTP/1). The encoder reads its fields from `src` through the same kind
 of spans. After an error, the context is unspecified. HPACK errors are connection
-errors (RFC 9113 §4.3), so the connection is closed.
+errors (RFC 9113 §4.3), so the connection is closed. `decoder_set_max` records a new
+SETTINGS_HEADER_TABLE_SIZE (a smaller one than the table's makes the next block start
+with a size update); `encoder_set_max` shrinks the table now and makes the next block
+start with the size update(s) RFC 7541 §4.2 asks for (the smallest since the last block,
+then the current one).
 
 ## 2. HTTP/1.1: what is accepted
 
@@ -139,12 +144,12 @@ sequences. Each rule here removes one source of disagreement:
 | case | request | response |
 |---|---|---|
 | `Content-Length` is not 1*DIGIT (empty, sign, space inside, a list `5, 5`, hex) | error | error |
-| `Content-Length` ≥ 2^63 | error (proven overflow bound, §5) | error |
+| `Content-Length` of 9223372036854775800 or more (within 8 of 2^63) | error (proven bound, §5) | error |
 | several `Content-Length` lines with different values | error | error |
 | several with the same value | one value (9110 §8.6 allows this) | same |
 | `Transfer-Encoding` and `Content-Length` together | error (9112 §6.1 MAY reject; strict) | error (9112 §6.3 "ought to be handled as an error") |
 | `Transfer-Encoding` in an HTTP/1.0 message | error (9112 §6.1 MUST treat as faulty) | error |
-| `Transfer-Encoding` coding list | tokens separated by `OWS "," OWS`, compared case-insensitively; an empty element, a parameter (`;`), or a non-token is an error; `chunked` appears at most once | same |
+| `Transfer-Encoding` coding list | tokens separated by exactly one comma with OWS around it, compared case-insensitively; an empty element (`,chunked`, `chunked,`, `gzip,,chunked`), a parameter (`;`), or a non-token is an error; `chunked` appears at most once (several field lines form one list) | same |
 | `chunked` not the final coding | error (9112 §6.1 MUST respond 400) | `UNTIL_CLOSE` (9112 §6.3 rule 4) |
 | `chunked` final | `CHUNKED` | `CHUNKED` |
 | no `Transfer-Encoding`, no `Content-Length` | `LENGTH` 0 | `UNTIL_CLOSE` |
@@ -152,9 +157,22 @@ sequences. Each rule here removes one source of disagreement:
 | status 304 | | `NONE` |
 | `Host` in an HTTP/1.1 request | exactly one line (9112 §3.2 MUST respond 400 otherwise); value is `uri-host [":" port]` characters (ALPHA DIGIT `-._~!$&'()*+,;=%:[]`), possibly empty | |
 
+Empty list elements: RFC 9110 §5.6.1 asks a recipient to ignore a reasonable number of
+them. For `Transfer-Encoding`, the field that decides where a message ends, this parser
+rejects them instead. Readers disagree on such lists (one reads `chunked,` as chunked,
+another as a coding list that does not end in chunked), and an error is the one answer
+that cannot disagree with another reader about the framing.
+
+Keep-alive (RFC 9112 §9.3): `close` wins over `keep-alive`; HTTP/1.1 persists unless
+closed, HTTP/1.0 only with `keep-alive`; a response whose body ends with the connection
+(`UNTIL_CLOSE`) never leaves a connection to keep.
+
 Names are compared case-insensitively, by setting the 0x20 bit of each byte. A law
 proves that this is exact for tchar bytes against the lowercase names that matter
-(letters and `-`).
+(letters and `-`). The names compared (`host`, `content-length`, `transfer-encoding`,
+`connection`, `expect`, `upgrade`) and the usual values (`chunked`, `keep-alive`,
+`close`) are compared as 4- or 8-byte words, whose constants a law checks against the
+bytes.
 
 Messages that the strict rules reject are listed in `tests/cases/smuggling.txt` with the
 reason: obs-fold, bare CR and LF, `Transfer-Encoding: chunked, identity`,
@@ -165,8 +183,11 @@ lines, CL with TE, TE in HTTP/1.0, and chunk-size overflow.
 ## 4. HPACK (RFC 7541)
 
 - **Integers** (§5.1): N-bit prefixes; a value needs at most 5 continuation bytes and
-  must be under 2^32, otherwise `BAD_INTEGER`. Laws prove that encoding then decoding
-  gives the value back, for every prefix 1..8 and every value below 2^28.
+  must be under 2^32, otherwise `BAD_INTEGER`. Both directions are branch-free word
+  functions (the 7-bit groups are or-ed, as they sit at disjoint bits). For the prefixes
+  HPACK uses (4, 5, 6, 7), laws prove for every value below 2^32 and each encoded length
+  K (1 to 6) that the encoder's word is the K-byte encoding the RFC prescribes and that
+  the decoder reads it back as the value with length K.
 - **Strings** (§5.2): the length must fit in the block, otherwise `TRUNCATED`. Huffman
   strings decode through a 4096-entry table indexed by the next 12 bits. Each entry
   holds up to two symbols and the bits they use. Codes longer than 12 bits fall back to
@@ -180,9 +201,14 @@ lines, CL with TE, TE in HTTP/1.0, and chunk-size overflow.
   end until the new entry fits; an entry larger than the table empties the table and is
   not inserted (§4.4). A size update must come before the first field of a block and
   must not exceed the protocol maximum (`BAD_SIZE_UPDATE`).
-- **Encoder lookup**: a hash index of the dynamic table (name hash, name+value hash,
-  absolute insertion number), probed linearly. Evicted entries are recognized by their
-  insertion number and skipped. The index is rebuilt when stale slots fill half of it.
+- **Encoder lookup**: a hash index of the dynamic table (twice as many slots as entry
+  records), keyed by the name's hash and holding insertion numbers, probed linearly; the
+  entry records keep the hashes of the name and of the name and value. Evicted entries
+  are recognized by their insertion number and skipped; the index is rebuilt when half of
+  its slots have been written. A long value's hash samples its length, first 16, middle 8
+  and last 16 bytes: a collision costs one comparison, as every candidate is compared
+  whole. Context initialization writes the header and clears the index only (records and
+  bytes are read for live entries only, which insertion writes first).
 - **Encoder policy** (`flags` bits 0-1: Huffman 0 shorter, 1 never, 2 always; bits 2-3:
   indexing 0 like nghttp2, 1 every field, 2 none): by default the encoder indexes like
   nghttp2's `hd_deflate_should_indexing`. It does not index `:path`, `age`,
@@ -203,18 +229,24 @@ Proven by the Clever kernel (`clever prove`; `proof by bv` or `decide`; no `sorr
   all 256 bytes; the field-value, request-target and Host character classes match
   their RFC definitions; case folding by `| 0x20` is exact for the names compared
 - the decimal Content-Length and hexadecimal chunk-size accumulators never overflow
-  under the guards the parser applies, and the guards accept exactly the values below
-  their bounds
-- HPACK prefix integers round-trip, for every prefix size and every value below 2^28
+  under the guards the parser applies (Content-Length stays below 2^63; chunk-size, at
+  most 16 digits, below 2^63), and the guards turn away only values within 8 of 2^63
+  (Content-Length) or none below 2^63 (chunk-size)
+- HPACK prefix integers: for each prefix size 4..7 and encoded length 1..6, the encoder
+  gives the RFC's bytes and the decoder reads them back (48 laws; the composition of the
+  two is property-tested, as the kernel's bit-blaster runs out of memory on it)
+- the HPACK static lookup finds every entry of Appendix A, by name and by name and value
 - the Huffman code table is canonical for its lengths, complete (Kraft sum 1), and
   prefix-free (pairwise); EOS is 30 ones; every entry of the 12-bit decode table
   decodes the symbols whose codes it starts with; the slow path's limits are the
   canonical ones
 - the error encoding round-trips, and no success value is an error
 
-The vector forms of the character classes (`lookup16`, `maskBits`, lanewise
-comparisons) are not translated by the kernel. They are built from the same constants
-as the proven scalar tables, and `clever test` checks them on random vectors.
+The vector forms of the character classes (`lookup16`, lanewise comparisons, the
+`nibbles` mask) are not translated by the kernel. tools/gen_tables.py writes the vector
+constants from the same numbers as the proven arrays (the gate checks the generated
+files), and `clever test` checks the vector forms against the arrays on random bytes
+(tests/tested_laws.txt).
 
 Tested by `tests/run.sh`, against references that are not the code under test:
 RFC 9112 cases and smuggling vectors with hand-written expectations, the RFC 7541
@@ -248,8 +280,8 @@ nghttp2 and h2 under ASan/UBSan, and both wasm routes against native.
 | 21 | BAD_HOST | |
 | 22 | BAD_STATUS | |
 | 23 | BODY_FORBIDDEN | CL or TE in a 1xx or 204 response |
-| 30 | BAD_CHUNK_SIZE | |
-| 31 | CHUNK_SIZE_OVERFLOW | |
+| 30 | BAD_CHUNK_SIZE | no hex digit |
+| 31 | CHUNK_SIZE_OVERFLOW | more than 16 digits, or 2^63 or more |
 | 32 | BAD_CHUNK_EXT | |
 | 33 | BAD_CHUNK_END | chunk data not followed by CRLF |
 | 34 | BAD_TRAILER | |
@@ -261,3 +293,21 @@ nghttp2 and h2 under ASan/UBSan, and both wasm routes against native.
 | 45 | HPACK_CAPACITY | `out` or `hdrs` too small |
 | 46 | HPACK_BAD_FIELD | RFC 9113 §8.2.1 validation |
 | 47 | HPACK_BAD_CTX | the context was not initialized for this size |
+
+## 7. How the HTTP/1 scanners work
+
+A field line costs one vector scan for the name (tchar, by two `lookup16` nibble tables
+whose and is 0 exactly outside tchar), the colon, usually one SP, and one vector scan for
+the value (a lane below 0x20 or 0x7F stops it; HTAB stops it too and the parser steps
+over it). Each 16-byte comparison mask is packed four bits per lane by a shift-right-
+narrow (`nibbles`: a 16-bit lane shift and an even-byte shuffle, which LLVM emits as one
+`SHRN` on NEON), so the first stop is `ctz / 4` and an empty mask is one compare with 0.
+The last bytes of the buffer are scanned by one more 16-byte load that ends at the end of
+the buffer, its mask shifted past the bytes already scanned; only a buffer shorter than
+16 bytes is scanned byte by byte. Every vector load is preceded by its own bounds
+condition, which the optimizer folds, so no check is left and none is needed.
+
+The chunked decoder's fast path takes whole chunks (`HEX CRLF data CRLF`, no extension)
+in a tight loop, copying chunks of up to 64 bytes 16 bytes at a time; anything else (an
+extension, the last chunk, a chunk split across calls) goes through the byte-at-a-time
+state machine, which reaches the same state.

@@ -7,7 +7,8 @@ package http
 //
 //   chunked-body   = *chunk last-chunk trailer-section CRLF
 //   chunk          = chunk-size [ chunk-ext ] CRLF chunk-data CRLF
-//   chunk-size     = 1*HEXDIG                       (below 2^63: law chunk_step_bound)
+//   chunk-size     = 1*HEXDIG                       (at most 16 digits, below 2^63: law
+//                                                    chunk_step_bound)
 //   chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
 //   chunk-ext-val  = token / quoted-string
 //   trailer-section = *( field-line CRLF )          (checked like a head's field lines)
@@ -158,6 +159,62 @@ inline fun copyChunk(dst: &mut Bytes, o: U64, src: &Bytes, i: U64, k: U64) {
   }
 }
 
+// dst[o .. o + k) = src[i .. i + k) for a short chunk: 16 bytes at a time, the last 16
+// bytes overlapping (k >= 16), byte by byte below 16; the caller has checked both ranges
+inline fun copyShort(dst: &mut Bytes, o: U64, src: &Bytes, i: U64, k: U64) {
+  if (o > dst.len || k > dst.len - o || i > src.len || k > src.len - i) { return }
+  if (k >= 16) {
+    var j = 0u64
+    for (r in 0u64 until k / 16) {
+      if (o +% j <= dst.len && dst.len - (o +% j) >= 16 && i +% j <= src.len && src.len - (i +% j) >= 16) {
+        Vec<U8, 16>.loadLe(src, i +% j).storeLe(dst, o +% j)
+      }
+      j = j +% 16u64
+    }
+    val t = k - 16
+    if (o +% t <= dst.len && dst.len - (o +% t) >= 16 && i +% t <= src.len && src.len - (i +% t) >= 16) {
+      Vec<U8, 16>.loadLe(src, i +% t).storeLe(dst, o +% t)
+    }
+  } else {
+    for (j in 0u64 until k) { dst[o + j] = src[i + j] }
+  }
+}
+
+// The fast path: whole chunks "HEXDIG.. CRLF data CRLF" with no extension, each inside src,
+// at the start of a chunk-size line: (src offset, dst offset) after the last such chunk. It
+// stops (consuming nothing more) at anything else, the last chunk included, and the state
+// machine of chunkedDecode takes over there: the same bytes give the same result either
+// way, as chunkedDecode would reach the same state after each whole chunk.
+fun fastChunks(src: &Bytes, i0: U64, dst: &mut Bytes, o0: U64): (U64, U64) {
+  var i = i0
+  var o = o0
+  for (round in 0u64 until src.len) {
+    if (i > src.len || src.len - i < 5) { break }
+    // the size: 1 .. 16 hex digits
+    var n = 0u64
+    var k = 0u64
+    for (d in 0u64 until 16) {
+      val x = HEXV[at(src, i +% d)]
+      if (x >= 16u8) { break }
+      n = (n << 4) | x.toU64()
+      k = d +% 1u64
+    }
+    // 16 digits may hold more than 2^63 - 1, and a 17th digit is the state machine's error
+    if (k == 0 || n == 0 || n >= 0x8000_0000_0000_0000u64 || (k == 16 && (HEXV[at(src, i +% 16u64)] < 16u8))) { break }
+    val j = i +% k
+    if (at(src, j) != CR || at(src, j +% 1u64) != LF) { break }
+    val d0 = j +% 2u64
+    if (d0 > src.len || n > src.len - d0 || src.len - d0 - n < 2) { break }
+    val end = d0 + n
+    if (at(src, end) != CR || at(src, end +% 1u64) != LF) { break }
+    if (o > dst.len || n > dst.len - o) { break }
+    if (n <= 64) { copyShort(dst, o, src, d0, n) } else { copyChunk(dst, o, src, d0, n) }
+    o = o + n
+    i = end +% 2u64
+  }
+  (i, o)
+}
+
 // Decodes the next bytes of the body. Returns the bytes of src consumed (all of them, unless
 // the body ended inside src: the rest belongs to the next message), or an error; st[CH_OUT]
 // holds the bytes written to dst (dst needs src.len bytes), st[CH_DONE] is 1 at the end.
@@ -173,6 +230,12 @@ fun chunkedDecode(st: &mut Array<U64, 8>, src: &Bytes, dst: &mut Bytes): U64 {
   // every round consumes at least one byte, or copies data, or stops
   for (round in 0u64 until src.len +% 1u64) {
     if (i >= src.len || phase == P_DONE) { break }
+    if (phase == P_SIZE && digits == 0) {
+      val (i2, o2) = fastChunks(src, i, dst, o)
+      i = i2
+      o = o2
+      if (i >= src.len) { break }
+    }
     if (phase == P_DATA) {
       // as much of the chunk as src holds, in one copy
       val avail = src.len - i
@@ -189,7 +252,9 @@ fun chunkedDecode(st: &mut Array<U64, 8>, src: &Bytes, dst: &mut Bytes): U64 {
       if (phase == P_SIZE) {
         val d = HEXV[c]
         if (d < 16u8) {
-          if (n >= CHUNK_GUARD) { return err(E_CHUNK_SIZE_OVERFLOW) }
+          // at most 16 digits, leading zeros too (as picohttpparser, httparse and llhttp
+          // read them), and the size below 2^63
+          if (n >= CHUNK_GUARD || digits >= 16) { return err(E_CHUNK_SIZE_OVERFLOW) }
           n = n * 16u64 + d.toU64()
           digits = digits +% 1u64
         } else {

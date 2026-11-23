@@ -80,6 +80,15 @@ law tchar_nibbles(): nibblesOk(false)
   proof by decide
 law ltchar_nibbles(): nibblesOk(true)
   proof by decide
+fun hostNibblesOk(): Bool {
+  var ok = true
+  for (i in 0u64 until 256) {
+    if (((HOST_LO[i & 15u64] & HOST_HI[i >> 4]) != 0u8) != hostSpec(i.truncU8())) { ok = false }
+  }
+  ok
+}
+law host_nibbles(): hostNibblesOk()
+  proof by decide
 
 // the lanes the value scanner stops at (below 0x20, or DEL) are the bytes outside the
 // field-value class and HTAB (which the parser steps over)
@@ -110,7 +119,9 @@ law fold_exact(c: U8, t: U8): !(tcharSpec(c) && ((t >= 97u8 && t <= 122u8) || (t
   || (((c | 0x20u8) == t) == (lowerSpec(c) == t))
   proof by bv
 
-// the folded names compared as words are the bytes of "host", "content-", "t-length"
+// the folded names compared as words are the bytes of "host", "content-", "t-length",
+// "expect", "upgrade", "connecti", "nnection", "transfer", "-encodin", "keep-ali", "ep-alive",
+// "chunked", "clos" (and "HTTP/1.x")
 fun le32(a: U8, b: U8, c: U8, d: U8): U32 =
   a.toU32() | (b.toU32() << 8) | (c.toU32() << 16) | (d.toU32() << 24)
 law name_words(): N_HOST == le32(104u8, 111u8, 115u8, 116u8)
@@ -118,6 +129,16 @@ law name_words(): N_HOST == le32(104u8, 111u8, 115u8, 116u8)
   && N_T_LENGTH == (le32(116u8, 45u8, 108u8, 101u8).toU64() | (le32(110u8, 103u8, 116u8, 104u8).toU64() << 32))
   && HTTP11 == (le32(72u8, 84u8, 84u8, 80u8).toU64() | (le32(47u8, 49u8, 46u8, 49u8).toU64() << 32))
   && HTTP10 == (le32(72u8, 84u8, 84u8, 80u8).toU64() | (le32(47u8, 49u8, 46u8, 48u8).toU64() << 32))
+  && N_EXPECT == (le32(101u8, 120u8, 112u8, 101u8).toU64() | (le32(99u8, 116u8, 0u8, 0u8).toU64() << 32))
+  && N_UPGRADE == (le32(117u8, 112u8, 103u8, 114u8).toU64() | (le32(97u8, 100u8, 101u8, 0u8).toU64() << 32))
+  && N_CONNECTI == (le32(99u8, 111u8, 110u8, 110u8).toU64() | (le32(101u8, 99u8, 116u8, 105u8).toU64() << 32))
+  && N_NNECTION == (le32(110u8, 110u8, 101u8, 99u8).toU64() | (le32(116u8, 105u8, 111u8, 110u8).toU64() << 32))
+  && N_TRANSFER == (le32(116u8, 114u8, 97u8, 110u8).toU64() | (le32(115u8, 102u8, 101u8, 114u8).toU64() << 32))
+  && N_KEEP_ALI == (le32(107u8, 101u8, 101u8, 112u8).toU64() | (le32(45u8, 97u8, 108u8, 105u8).toU64() << 32))
+  && N_EP_ALIVE == (le32(101u8, 112u8, 45u8, 97u8).toU64() | (le32(108u8, 105u8, 118u8, 101u8).toU64() << 32))
+  && N_CHUNKED == (le32(99u8, 104u8, 117u8, 110u8).toU64() | (le32(107u8, 101u8, 100u8, 0u8).toU64() << 32))
+  && N_CLOS == le32(99u8, 108u8, 111u8, 115u8)
+  && N__ENCODIN == (le32(45u8, 101u8, 110u8, 99u8).toU64() | (le32(111u8, 100u8, 105u8, 110u8).toU64() << 32))
   proof by decide
 
 // ---- the accumulators ----------------------------------------------------------------------
@@ -177,6 +198,29 @@ fun staticOk(): Bool {
   ok
 }
 law static_lookup(): staticOk()
+  proof by decide
+
+// ST_RUN[i] is the number of entries from i on with i's name: each of them has it, and the
+// entry after them has another
+fun runOk(): Bool {
+  var ok = true
+  for (i in 1u64 until 62) {
+    val r = ST_RUN[i].toU64()
+    if (r == 0 || i + r > 62) { ok = false } else {
+      val (a, an) = stName(i)
+      for (j in i until i + r) {
+        val (b, bn) = stName(j)
+        if (!eqStatic(ST_DATA, a, an, b, bn)) { ok = false }
+      }
+      if (i + r < 62) {
+        val (b, bn) = stName(i + r)
+        if (eqStatic(ST_DATA, a, an, b, bn)) { ok = false }
+      }
+    }
+  }
+  ok
+}
+law static_runs(): runOk()
   proof by decide
 
 // ---- HPACK prefix integers (RFC 7541 §5.1) -------------------------------------------------
@@ -375,3 +419,30 @@ law int_dec_4_6(v: U64): !inClass(v, 4u64, 0x10000000u64, 0x100000000u64)
 // the composition, tested (tests/tested_laws.txt)
 law int_roundtrip(v: U64, n: U64): !(n >= 1 && n <= 8 && v < 0x1_0000_0000u64)
   || intDecodeWord(intEncodeWord(v, n), n) == (v | (intLen(v, n) << 56))
+
+// ---- the vector forms (tested: the kernel does not translate vectors; tests/tested_laws.txt)
+
+// the vector tables give, lane by lane, the arrays the laws above prove
+law tchar_vec(c: U8): (lookup16(tcharLoVec(), Vec<U8, 16>.splat(c & 15u8)) & lookup16(tcharHiVec(), Vec<U8, 16>.splat(c >> 4))).lane(0)
+  == (TCHAR_LO[(c & 15u8).toU64()] & TCHAR_HI[(c >> 4).toU64()])
+law host_vec(c: U8): (lookup16(hostLoVec(), Vec<U8, 16>.splat(c & 15u8)) & lookup16(hostHiVec(), Vec<U8, 16>.splat(c >> 4))).lane(0)
+  == (HOST_LO[(c & 15u8).toU64()] & HOST_HI[(c >> 4).toU64()])
+law ltchar_vec(c: U8): (lookup16(ltcharLoVec(), Vec<U8, 16>.splat(c & 15u8)) & lookup16(ltcharHiVec(), Vec<U8, 16>.splat(c >> 4))).lane(0)
+  == (LTCHAR_LO[(c & 15u8).toU64()] & LTCHAR_HI[(c >> 4).toU64()])
+
+// the value and target stop lanes are the scalar tests value_stop and vchar_stop prove
+law value_vec(c: U8): (notPlainValue(Vec<U8, 16>.splat(c)).lane(0) != 0u8) == (c < 32u8 || c == 127u8)
+law vchar_vec(c: U8): (notVchar(Vec<U8, 16>.splat(c)).lane(0) != 0u8) == ((c -% 0x21u8) > 0x5Du8)
+
+// nibbles packs a 0 / 0xFF mask four bits per lane: lane k sets bits 4k .. 4k + 3, so the
+// first set lane is ctz / 4 (the mask built from the 16 bits of x)
+inline fun laneOf(x: U64, k: U64): U8 = if (((x >> k) & 1u64) != 0u64) { 255u8 } else { 0u8 }
+fun maskOf(x: U64): Vec<U8, 16> = Vec<U8, 16>(laneOf(x, 0), laneOf(x, 1), laneOf(x, 2), laneOf(x, 3), laneOf(x, 4),
+  laneOf(x, 5), laneOf(x, 6), laneOf(x, 7), laneOf(x, 8), laneOf(x, 9), laneOf(x, 10), laneOf(x, 11), laneOf(x, 12),
+  laneOf(x, 13), laneOf(x, 14), laneOf(x, 15))
+fun spread4(x: U64): U64 {
+  var r = 0u64
+  for (k in 0u64 until 16) { if (((x >> k) & 1u64) != 0u64) { r = r | (15u64 << (4u64 * k)) } }
+  r
+}
+law nibbles_spread(x: U64): nibbles(maskOf(x)) == spread4(x & 0xFFFFu64)

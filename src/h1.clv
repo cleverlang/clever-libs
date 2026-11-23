@@ -69,6 +69,16 @@ const SEM_WORDS: U64 = 12
 const N_HOST: U32 = 0x74736F68u32                  // "host"
 const N_CONTENT_: U64 = 0x2D746E65746E6F63u64      // "content-"
 const N_T_LENGTH: U64 = 0x6874676E656C2D74u64      // "t-length" (bytes 6..13 of content-length)
+const N_EXPECT: U64 = 0x746365707865u64 // "expect"
+const N_UPGRADE: U64 = 0x65646172677075u64 // "upgrade"
+const N_CONNECTI: U64 = 0x697463656E6E6F63u64 // "connecti"
+const N_NNECTION: U64 = 0x6E6F697463656E6Eu64 // "nnection"
+const N_TRANSFER: U64 = 0x726566736E617274u64 // "transfer"
+const N__ENCODIN: U64 = 0x6E69646F636E652Du64 // "-encodin"
+const N_KEEP_ALI: U64 = 0x696C612D7065656Bu64     // "keep-ali"
+const N_EP_ALIVE: U64 = 0x6576696C612D7065u64     // "ep-alive" (bytes 2..9 of keep-alive)
+const N_CLOS: U32 = 0x736F6C63u32            // "clos"
+const N_CHUNKED: U64 = 0x64656B6E756863u64        // "chunked"
 const FOLD32: U32 = 0x20202020u32
 const FOLD64: U64 = 0x2020202020202020u64
 
@@ -105,20 +115,23 @@ const K_CONTENT_LENGTH: U64 = 5
 const K_TRANSFER_ENCODING: U64 = 6
 
 fun special(buf: &Bytes, i: U64, n: U64): U64 {
+  // a name is followed by at least ":" CR LF, so 8 bytes from its start are in the buffer
+  // for every length compared with a word load (ld64 reads 0 otherwise: no match)
+  val w = ld64(buf, i) | FOLD64
   if (n == 4) {
     if ((ld32(buf, i) | FOLD32) == N_HOST) { return K_HOST }
   } else if (n == 14) {
-    if ((ld64(buf, i) | FOLD64) == N_CONTENT_ && (ld64(buf, i +% 6u64) | FOLD64) == N_T_LENGTH) {
-      return K_CONTENT_LENGTH
-    }
-  } else if (n == 17) {
-    if (foldEq(buf, i, NAME_TRANSFER_ENCODING)) { return K_TRANSFER_ENCODING }
+    if (w == N_CONTENT_ && (ld64(buf, i +% 6u64) | FOLD64) == N_T_LENGTH) { return K_CONTENT_LENGTH }
   } else if (n == 10) {
-    if (foldEq(buf, i, NAME_CONNECTION)) { return K_CONNECTION }
+    if (w == N_CONNECTI && (ld64(buf, i +% 2u64) | FOLD64) == N_NNECTION) { return K_CONNECTION }
+  } else if (n == 17) {
+    if (w == N_TRANSFER && (ld64(buf, i +% 8u64) | FOLD64) == N__ENCODIN && (at(buf, i +% 16u64) | 0x20u8) == 103u8) {
+      return K_TRANSFER_ENCODING
+    }
   } else if (n == 6) {
-    if (foldEq(buf, i, NAME_EXPECT)) { return K_EXPECT }
+    if ((w & 0xFFFF_FFFF_FFFFu64) == N_EXPECT) { return K_EXPECT }
   } else if (n == 7) {
-    if (foldEq(buf, i, NAME_UPGRADE)) { return K_UPGRADE }
+    if ((w & 0xFF_FFFF_FFFF_FFFFu64) == N_UPGRADE) { return K_UPGRADE }
   }
   K_NONE
 }
@@ -170,12 +183,21 @@ fun findByte(buf: &Bytes, s: U64, e: U64, c: U8): U64 {
   r
 }
 
-// Transfer-Encoding: 1#transfer-coding, tokens only (no parameters), separated by
-// OWS "," OWS, no empty element; chunked at most once; remembers whether the last coding of
-// the field lines so far is chunked (RFC 9112 §6.1)
+// Transfer-Encoding: 1#transfer-coding, tokens only (no parameters), separated by exactly one
+// comma with OWS around it; an empty element is an error. RFC 9110 §5.6.1 asks a recipient to
+// ignore empty list elements; for the one field that frames the message this parser rejects
+// them instead, as readers disagree on such lists (docs/DESIGN.md §3). chunked at most once;
+// remembers whether the last coding of the field lines so far is chunked (RFC 9112 §6.1).
 fun transferEncoding(buf: &Bytes, v: U64, e: U64, sem: &mut Array<U64, 12>): U64 {
   if (e > buf.len || v >= e) { return E_BAD_TRANSFER_ENCODING }
   sem[S_TE_COUNT] = sem[S_TE_COUNT] +% 1u64
+  // the usual value, whole: chunked
+  if (e - v == 7 && ((ld64(buf, v) | FOLD64) & 0xFF_FFFF_FFFF_FFFFu64) == N_CHUNKED) {
+    if (sem[S_CHUNKED] != 0) { return E_BAD_TRANSFER_ENCODING }
+    sem[S_CHUNKED] = 1
+    sem[S_LAST_CHUNKED] = 1
+    return 0
+  }
   var i = v
   // each element takes at least one byte, so e - v rounds are enough
   for (k in v until e) {
@@ -201,7 +223,21 @@ fun transferEncoding(buf: &Bytes, v: U64, e: U64, sem: &mut Array<U64, 12>): U64
 // Connection: the options close, keep-alive and upgrade, case-insensitively; other options
 // and empty elements are ignored (RFC 9110 §7.6.1)
 fun connection(buf: &Bytes, v: U64, e: U64, sem: &mut Array<U64, 12>) {
-  if (e > buf.len) { return }
+  if (e > buf.len || v > e) { return }
+  // the usual values, whole: keep-alive, close, upgrade
+  val n = e - v
+  if (n == 10 && (ld64(buf, v) | FOLD64) == N_KEEP_ALI && (ld64(buf, v +% 2u64) | FOLD64) == N_EP_ALIVE) {
+    sem[S_FLAGS] = sem[S_FLAGS] | FL_CONN_KEEP_ALIVE
+    return
+  }
+  if (n == 5 && (ld32(buf, v) | FOLD32) == N_CLOS && (at(buf, v +% 4u64) | 0x20u8) == 101u8) {
+    sem[S_FLAGS] = sem[S_FLAGS] | FL_CONN_CLOSE
+    return
+  }
+  if (n == 7 && (ld64(buf, v) & 0xFF_FFFF_FFFF_FFFFu64 | FOLD64 & 0xFF_FFFF_FFFF_FFFFu64) == N_UPGRADE) {
+    sem[S_FLAGS] = sem[S_FLAGS] | FL_CONN_UPGRADE
+    return
+  }
   var i = v
   var flags = 0u64
   for (k in v until e) {
@@ -225,11 +261,8 @@ fun connection(buf: &Bytes, v: U64, e: U64, sem: &mut Array<U64, 12>) {
 
 // Host: uri-host [":" port] characters only (RFC 9112 §3.2, RFC 3986 §3.2.2); possibly empty
 fun hostOk(buf: &Bytes, v: U64, e: U64): Bool {
-  if (e > buf.len) { return false }
-  for (i in v until e) {
-    if ((CLASS[buf[i]] & C_HOST) == 0) { return false }
-  }
-  true
+  if (e > buf.len || v > e) { return false }
+  scanHost(buf, v) >= e
 }
 
 // the meaning of one field line (name at i, n bytes; value buf[v .. e)): 0 or an error code
@@ -562,7 +595,9 @@ fun parseResponse(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>)
   } else {
     info[I_FRAMING] = F_UNTIL_CLOSE
   }
-  info[I_FLAGS] = f | keepAlive(minor, flags)
+  // a body that ends with the connection leaves no connection to keep (RFC 9112 §9.3)
+  val ka = if (info[I_FRAMING] == F_UNTIL_CLOSE) { 0u64 } else { keepAlive(minor, flags) }
+  info[I_FLAGS] = f | ka
   end
 }
 

@@ -109,14 +109,13 @@ inline fun nibbles(m: Vec<U8, 16>): U64 {
 // the index of the first lane of a non-zero nibble mask
 inline fun firstLane(nb: U64): U64 = ctz(nb) >> 2
 
-// the lanes of `v` that are not tchar: two nibble lookups (TCHAR_LO, TCHAR_HI) whose and
-// is 0 exactly for the bytes outside tchar (law tchar_nibbles)
-inline fun notTchar(v: Vec<U8, 16>): Vec<U8, 16> {
-  val lo = lookup16(Vec<U8, 16>(58, 63, 62, 63, 63, 63, 63, 63, 62, 62, 61, 21, 52, 21, 61, 28),
-    v & Vec<U8, 16>.splat(15))
-  val hi = lookup16(Vec<U8, 16>(0, 0, 1, 2, 4, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0), v >> 4)
-  (lo & hi).eq(Vec<U8, 16>.splat(0))
-}
+// the lanes of `v` outside a class given by two nibble tables (lo[c & 15] & hi[c >> 4] is 0
+// exactly outside it: laws tchar_nibbles, ltchar_nibbles, host_nibbles)
+inline fun outside(v: Vec<U8, 16>, lo: Vec<U8, 16>, hi: Vec<U8, 16>): Vec<U8, 16> =
+  (lookup16(lo, v & Vec<U8, 16>.splat(15)) & lookup16(hi, v >> 4)).eq(Vec<U8, 16>.splat(0))
+
+inline fun notTchar(v: Vec<U8, 16>): Vec<U8, 16> = outside(v, tcharLoVec(), tcharHiVec())
+inline fun notHost(v: Vec<U8, 16>): Vec<U8, 16> = outside(v, hostLoVec(), hostHiVec())
 
 // the lanes of `v` that are not field-value bytes or are HTAB: the controls (below 0x20)
 // and DEL. HTAB stops the scan too; the caller steps over it (it is rare in values).
@@ -127,45 +126,46 @@ inline fun notPlainValue(v: Vec<U8, 16>): Vec<U8, 16> =
 inline fun notVchar(v: Vec<U8, 16>): Vec<U8, 16> =
   Vec<U8, 16>.splat(0x5D).lt(v -% Vec<U8, 16>.splat(0x21))
 
-fun scanTchar(buf: &Bytes, i0: U64): U64 {
+// The stop mask (nibbles) of the 16 bytes at `at`, for scanner `k` (0 tchar, 1 value, 2 vchar,
+// 3 host). The callers have checked that 16 bytes are there; the test here is the load's own
+// bounds condition, so its check folds (and after inlining LLVM drops the test).
+inline fun stops(buf: &Bytes, at: U64, k: U64): U64 {
+  if (at > buf.len || buf.len - at < 16) { return 0 }
+  val v = Vec<U8, 16>.loadLe(buf, at)
+  val m = if (k == 0) { notTchar(v) } else if (k == 1) { notPlainValue(v) } else if (k == 2) { notVchar(v) } else { notHost(v) }
+  nibbles(m)
+}
+
+// the scalar form of `stops` for one byte (buffers under 16 bytes)
+inline fun stopsAt(c: U8, k: U64): Bool =
+  if (k == 0) { (CLASS[c] & C_TCHAR) == 0 } else if (k == 1) { c < 32u8 || c == 127u8 }
+  else if (k == 2) { (CLASS[c] & C_VCHAR) == 0 } else { (CLASS[c] & C_HOST) == 0 }
+
+// The first index >= i0 (i0 <= buf.len) of a byte that scanner k stops at, or buf.len.
+// 16 bytes at a time; the last bytes by one more 16-byte load that ends at the end of the
+// buffer, with the lanes before i shifted out of its mask; byte by byte only when the whole
+// buffer is shorter than 16 bytes.
+inline fun scan(buf: &Bytes, i0: U64, k: U64): U64 {
   var i = i0
   while (i <= buf.len && buf.len - i >= 16) decreases (buf.len - i) {
-    val nb = nibbles(notTchar(Vec<U8, 16>.loadLe(buf, i)))
+    val nb = stops(buf, i, k)
     if (nb != 0) { return i +% firstLane(nb) }
     i = i + 16
   }
+  if (i >= buf.len) { return buf.len }
+  if (buf.len >= 16) {
+    val base = buf.len - 16
+    val nb = stops(buf, base, k) >> (((i -% base) << 2) & 63u64)
+    return if (nb != 0) { i +% firstLane(nb) } else { buf.len }
+  }
   while (i < buf.len) decreases (buf.len - i) {
-    if ((CLASS[buf[i]] & C_TCHAR) == 0) { return i }
+    if (stopsAt(buf[i], k)) { return i }
     i = i + 1
   }
   i
 }
 
-fun scanValue(buf: &Bytes, i0: U64): U64 {
-  var i = i0
-  while (i <= buf.len && buf.len - i >= 16) decreases (buf.len - i) {
-    val nb = nibbles(notPlainValue(Vec<U8, 16>.loadLe(buf, i)))
-    if (nb != 0) { return i +% firstLane(nb) }
-    i = i + 16
-  }
-  while (i < buf.len) decreases (buf.len - i) {
-    val c = buf[i]
-    if (c < 32 || c == 127) { return i }
-    i = i + 1
-  }
-  i
-}
-
-fun scanVchar(buf: &Bytes, i0: U64): U64 {
-  var i = i0
-  while (i <= buf.len && buf.len - i >= 16) decreases (buf.len - i) {
-    val nb = nibbles(notVchar(Vec<U8, 16>.loadLe(buf, i)))
-    if (nb != 0) { return i +% firstLane(nb) }
-    i = i + 16
-  }
-  while (i < buf.len) decreases (buf.len - i) {
-    if ((CLASS[buf[i]] & C_VCHAR) == 0) { return i }
-    i = i + 1
-  }
-  i
-}
+inline fun scanTchar(buf: &Bytes, i0: U64): U64 = scan(buf, i0, 0)
+inline fun scanValue(buf: &Bytes, i0: U64): U64 = scan(buf, i0, 1)
+inline fun scanVchar(buf: &Bytes, i0: U64): U64 = scan(buf, i0, 2)
+inline fun scanHost(buf: &Bytes, i0: U64): U64 = scan(buf, i0, 3)

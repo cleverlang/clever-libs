@@ -14,6 +14,7 @@ use h2hpack::{Decoder, Encoder, Header};
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, StatusCode};
 use std::io::Cursor;
+use std::mem::MaybeUninit;
 use std::slice;
 
 unsafe fn input<'a>(p: *const u8, n: usize) -> &'a [u8] {
@@ -33,9 +34,11 @@ const MAXH: usize = 128;
 #[no_mangle]
 pub unsafe extern "C" fn hp_parse_request(buf: *const u8, len: usize, info: *mut u64, hdrs: *mut u32, max: usize) -> i64 {
     let b = input(buf, len);
-    let mut headers = [httparse::EMPTY_HEADER; MAXH];
-    let mut req = httparse::Request::new(&mut headers[..max.min(MAXH)]);
-    match req.parse(b) {
+    // uninitialized header slots (httparse's own API for this), so a call does not pay for
+    // initializing MAXH of them
+    let mut headers: [MaybeUninit<httparse::Header<'_>>; MAXH] = [const { MaybeUninit::uninit() }; MAXH];
+    let mut req = httparse::Request::new(&mut []);
+    match req.parse_with_uninit_headers(b, &mut headers[..max.min(MAXH)]) {
         Ok(httparse::Status::Complete(n)) => {
             let info = output(info, 6);
             let m = req.method.unwrap_or("").as_bytes();
@@ -65,9 +68,9 @@ pub unsafe extern "C" fn hp_parse_request(buf: *const u8, len: usize, info: *mut
 #[no_mangle]
 pub unsafe extern "C" fn hp_parse_response(buf: *const u8, len: usize, info: *mut u64, hdrs: *mut u32, max: usize) -> i64 {
     let b = input(buf, len);
-    let mut headers = [httparse::EMPTY_HEADER; MAXH];
-    let mut res = httparse::Response::new(&mut headers[..max.min(MAXH)]);
-    match res.parse(b) {
+    let mut headers: [MaybeUninit<httparse::Header<'_>>; MAXH] = [const { MaybeUninit::uninit() }; MAXH];
+    let mut res = httparse::Response::new(&mut []);
+    match httparse::ParserConfig::default().parse_response_with_uninit_headers(&mut res, b, &mut headers[..max.min(MAXH)]) {
         Ok(httparse::Status::Complete(n)) => {
             let info = output(info, 5);
             let r = res.reason.unwrap_or("").as_bytes();
@@ -105,7 +108,7 @@ pub unsafe extern "C" fn hp_chunked_decode(src: *const u8, len: usize, dst: *mut
                 i += n;
                 if size == 0 {
                     let mut headers = [httparse::EMPTY_HEADER; 32];
-                    return match httparse::parse_headers(&s[i..], &mut headers) {
+                    return match httparse::parse_headers(&s[i..], &mut headers[..]) {
                         Ok(httparse::Status::Complete((n, _))) => {
                             *consumed = (i + n) as u64;
                             o as i64
