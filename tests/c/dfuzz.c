@@ -195,10 +195,10 @@ static void h1_one(const uint8_t *b, size_t n, int response, int idx) {
        * head's framing is not in question. */
       ll_start_line[ll.code & 31]++;
     } else if (ll.verdict == V_ERROR) {
-      /* llhttp refuses a head Clever accepts: stricter than RFC 9112 in places (identical
-       * Content-Length lines, empty list elements in Transfer-Encoding, its header token
-       * rules). Counted by llhttp's error, a sample of each kept for review; not a framing
-       * disagreement, as one of the two does not frame the message at all. */
+      /* llhttp refuses a head Clever accepts: it is stricter in places (identical
+       * Content-Length lines, its header token rules). Counted by llhttp's error, a sample
+       * of each kept for review; not a framing disagreement, as one of the two does not
+       * frame the message at all. */
       ll_stricter[ll.code & 31]++;
       if (ll_stricter[ll.code & 31] <= 5) { char k[64]; snprintf(k, sizeof k, "llhttp-stricter-e%d", ll.code); save(k, b, n, idx); }
     } else if (ll.verdict != V_OK || ll.head != c.head || ll.framing != c.framing ||
@@ -370,7 +370,9 @@ static const char *VALUES[] = {"GET", "POST", "/", "/index.html", "https", "http
   "no-cache", "text/html", "application/json", "*/*", "en-US,en;q=0.9", "0", "12345", "Mon, 21 Oct 2013 20:13:21 GMT",
   "www.example.com", "a=b; c=d", "trailers", "\"abc\"", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"};
 
-/* a random header list in buf: count fields, spans in sp */
+/* a random header list in buf: count fields, spans in sp; in half the connections only
+ * values HTTP/2 allows (visible ASCII and SP), so h2 decodes the whole connection too */
+static int valid_only;
 static int random_list(uint8_t *buf, size_t *len, uint32_t *sp, int max) {
   int count = 1 + (int)rn((size_t)max);
   size_t n = 0;
@@ -379,10 +381,12 @@ static int random_list(uint8_t *buf, size_t *len, uint32_t *sp, int max) {
     char val[256];
     if (rn(3) == 0) {   /* a random value: printable ASCII or any bytes */
       size_t l = rn(60);
-      for (size_t k = 0; k < l; k++) val[k] = rn(4) ? (char)(32 + rn(95)) : (char)rnd();
+      for (size_t k = 0; k < l; k++) val[k] = (valid_only || rn(4)) ? (char)(33 + rn(94)) : (char)rnd();
       val[l] = 0;
       if (rn(2)) for (size_t k = 0; k < l; k++) if (!val[k]) val[k] = 'z';
     } else snprintf(val, sizeof val, "%s", VALUES[rn(sizeof VALUES / sizeof *VALUES)]);
+    if (valid_only && !strcmp(nm, ":status")) snprintf(val, sizeof val, "%d", 100 + (int)rn(500));
+    if (valid_only && !strcmp(nm, ":method")) snprintf(val, sizeof val, "%s", rn(2) ? "GET" : "M-SEARCH");
     size_t nl = strlen(nm), vl = strlen(val);
     sp[4 * i] = (uint32_t)n; sp[4 * i + 1] = (uint32_t)nl | (rn(8) == 0 ? 0x80000000u : 0); memcpy(buf + n, nm, nl); n += nl;
     sp[4 * i + 2] = (uint32_t)n; sp[4 * i + 3] = (uint32_t)vl; memcpy(buf + n, val, vl); n += vl;
@@ -434,6 +438,7 @@ static void hpack_round(int idx) {
   nghttp2_hd_inflater *inf2; nghttp2_hd_inflate_new(&inf2);
   nghttp2_hd_deflater *def; nghttp2_hd_deflate_new(&def, 4096);
   H2Dec *h2d = h2_decoder_new(4096);
+  valid_only = (int)rn(2);
   int encflags = (int)rn(3) | ((int)rn(3) << 2);
   static uint8_t src[1 << 16], blk[1 << 16], out[1 << 16], out2[1 << 16];
   uint32_t sp[4 * 64], dsp[4 * 64], dsp2[4 * 64];

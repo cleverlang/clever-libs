@@ -1,0 +1,17 @@
+# bench/wasm/bench.mjs 15 rounds, 150 ms; node v24.14.1 --no-maglev
+request head     req-browser-get.http     llvm    676 direct   2471 MB/s | direct/llvm time 0.274
+request head     req-curl-get.http        llvm    286 direct    991 MB/s | direct/llvm time 0.289
+request head     req-pico-bench.http      llvm    921 direct   3151 MB/s | direct/llvm time 0.293
+request head     req-post-json.http       llvm    996 direct   3145 MB/s | direct/llvm time 0.316
+request head     req-small-get.http       llvm    193 direct    614 MB/s | direct/llvm time 0.316
+response head    resp-api.http            llvm    558 direct   2300 MB/s | direct/llvm time 0.243
+response head    resp-chunked.http        llvm    382 direct   1425 MB/s | direct/llvm time 0.268
+response head    resp-nginx.http          llvm    419 direct   1305 MB/s | direct/llvm time 0.319
+chunked body     chunked-64k-16384.bin    llvm  58413 direct  74508 MB/s | direct/llvm time 0.783
+chunked body     chunked-64k-256.bin      llvm  24262 direct   6271 MB/s | direct/llvm time 3.874
+chunked body     chunked-64k-32.bin       llvm   5406 direct   1245 MB/s | direct/llvm time 4.351
+chunked body     chunked-64k-4096.bin     llvm  57845 direct  41706 MB/s | direct/llvm time 1.387
+hpack encode     hpack-responses.txt      llvm    690 direct    500 MB/s | direct/llvm time 1.380
+hpack decode     hpack-responses.txt      llvm    969 direct    794 MB/s | direct/llvm time 1.221
+hpack encode     hpack-session.txt        llvm   1927 direct   1243 MB/s | direct/llvm time 1.550
+hpack decode     hpack-session.txt        llvm   2520 direct   1956 MB/s | direct/llvm time 1.286

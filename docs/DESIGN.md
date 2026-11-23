@@ -8,9 +8,10 @@ left, and that the export never allocates, recurses or calls the host. The packa
 no `unsafe` code. Every buffer belongs to the caller: input bytes, output arrays and
 workspaces are all passed in.
 
-This document says what is accepted and what is rejected, why, and how. "Strict" always
-means the stricter of the choices RFC 9112 leaves open (MAY, SHOULD), picked so that
-two strict recipients cannot frame one byte stream in two different ways.
+This document says what is accepted and what is rejected, why, and how. "Strict" means
+the stricter of the choices RFC 9112 leaves open (MAY, SHOULD), picked so that two strict
+recipients cannot frame one byte stream in two different ways. In one place it is
+stricter than RFC 9110 allows: empty list elements in `Transfer-Encoding` (§3).
 
 ## 1. The C ABI
 
@@ -45,7 +46,8 @@ uint64_t clever_http_parse_headers(...same...);   /* a bare field section, e.g. 
 On success the result is the length of the head: the start line, the field lines, and
 the empty line. The body (if any) starts at that offset. A call does not keep state. If
 the result is `INCOMPLETE`, the caller reads more bytes and calls again with the whole
-buffer, as with picohttpparser.
+buffer, as with picohttpparser. `info` and `hdrs` are written on success; after
+`INCOMPLETE` or an error their contents are unspecified.
 
 `hdrs` holds 4 `uint32_t` per field line: name offset, name length, value offset, value
 length. Offsets point into `buf`. The value has no leading or trailing whitespace.
@@ -159,9 +161,8 @@ sequences. Each rule here removes one source of disagreement:
 
 Empty list elements: RFC 9110 §5.6.1 asks a recipient to ignore a reasonable number of
 them. For `Transfer-Encoding`, the field that decides where a message ends, this parser
-rejects them instead. Readers disagree on such lists (one reads `chunked,` as chunked,
-another as a coding list that does not end in chunked), and an error is the one answer
-that cannot disagree with another reader about the framing.
+rejects them instead: implementations handle such lists in different ways, and an error
+is the one answer that cannot disagree with another reader about the framing.
 
 Keep-alive (RFC 9112 §9.3): `close` wins over `keep-alive`; HTTP/1.1 persists unless
 closed, HTTP/1.0 only with `keep-alive`; a response whose body ends with the connection
@@ -174,11 +175,11 @@ proves that this is exact for tchar bytes against the lowercase names that matte
 `close`) are compared as 4- or 8-byte words, whose constants a law checks against the
 bytes.
 
-Messages that the strict rules reject are listed in `tests/cases/smuggling.txt` with the
-reason: obs-fold, bare CR and LF, `Transfer-Encoding: chunked, identity`,
-`Transfer-Encoding: xchunked`, `Transfer-Encoding : chunked`, a `\v` or `\f` before
-`chunked`, `Content-Length: +5`, `Content-Length: 5, 6`, two different `Content-Length`
-lines, CL with TE, TE in HTTP/1.0, and chunk-size overflow.
+The smuggling vectors are cases of `tests/cases/h1.txt` and `tests/cases/chunked.txt`,
+each with the error it must give: obs-fold, bare CR and LF, `Transfer-Encoding: chunked,
+identity`, `xchunked`, `Transfer-Encoding : chunked`, a `\v` or `\f` before `chunked`,
+`Content-Length: +5`, `5, 5`, two different `Content-Length` lines, CL with TE, TE in
+HTTP/1.0, `chunked` twice, chunk-size overflow, chunk extensions outside their grammar.
 
 ## 4. HPACK (RFC 7541)
 

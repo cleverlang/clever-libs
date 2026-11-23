@@ -444,6 +444,13 @@ fun targetForm(buf: &Bytes, t0: U64, t1: U64, method: U64): U64 {
 
 // ---- requests ----------------------------------------------------------------------------
 
+inline fun clearTail(info: &mut Array<U64, 16>) {
+  info[12] = 0
+  info[13] = 0
+  info[14] = 0
+  info[15] = 0
+}
+
 fun clearInfo(info: &mut Array<U64, 16>) {
   for (k in 0u64 until 16) { info[k] = 0 }
   info[I_HOST] = NO_INDEX
@@ -456,8 +463,8 @@ inline fun keepAlive(minor: U64, flags: U64): U64 {
   if (!close && (minor == 1 || ka)) { FL_KEEP_ALIVE } else { 0u64 }
 }
 
+// info is written on success only (each word once); after a failure it is unspecified
 fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>): U64 {
-  clearInfo(info)
   var p = 0u64
   // empty lines before the request-line are ignored (RFC 9112 §2.2)
   for (k in 0u64 until buf.len) {
@@ -514,6 +521,7 @@ fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>):
     if (sem[S_CL_COUNT] != 0) { return err(E_CL_AND_TE) }
     if (sem[S_LAST_CHUNKED] == 0) { return err(E_CHUNKED_NOT_FINAL) }
     info[I_FRAMING] = F_CHUNKED
+    info[I_CLEN] = 0
     f = f | FL_TE
   } else {
     info[I_FRAMING] = F_LENGTH
@@ -523,15 +531,15 @@ fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>):
   // Host (RFC 9112 §3.2): exactly one in HTTP/1.1, at most one in HTTP/1.0
   if (sem[S_HOST_COUNT] > 1) { return err(E_DUPLICATE_HOST) }
   if (minor == 1 && sem[S_HOST_COUNT] == 0) { return err(E_MISSING_HOST) }
-  if (sem[S_HOST_COUNT] != 0) { info[I_HOST] = sem[S_HOST] }
+  info[I_HOST] = if (sem[S_HOST_COUNT] != 0) { sem[S_HOST] } else { NO_INDEX }
   info[I_FLAGS] = f | keepAlive(minor, flags)
+  clearTail(info)
   end
 }
 
 // ---- responses ---------------------------------------------------------------------------
 
 fun parseResponse(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>): U64 {
-  clearInfo(info)
   // HTTP-version SP 3DIGIT SP reason-phrase CRLF (RFC 9112 §4)
   if (buf.len < 13) {
     val r = versionPrefix(buf, 0, SP, E_BAD_STATUS)
@@ -565,6 +573,11 @@ fun parseResponse(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>)
   if (stop != CR) { return if (stop == LF) { err(E_BARE_LF) } else { err(E_BAD_STATUS) } }
   if (buf.len - e < 2) { return INCOMPLETE }
   if (at(buf, e +% 1u64) != LF) { return err(E_BARE_CR) }
+  info[I_METHOD] = 0
+  info[I_METHOD_OFF] = 0
+  info[I_METHOD_LEN] = 0
+  info[I_CLEN] = 0
+  info[I_HOST] = NO_INDEX
   info[I_TARGET_OFF] = 13
   info[I_TARGET_LEN] = e -% 13u64
   info[I_MINOR] = minor
@@ -598,6 +611,7 @@ fun parseResponse(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>)
   // a body that ends with the connection leaves no connection to keep (RFC 9112 §9.3)
   val ka = if (info[I_FRAMING] == F_UNTIL_CLOSE) { 0u64 } else { keepAlive(minor, flags) }
   info[I_FLAGS] = f | ka
+  clearTail(info)
   end
 }
 

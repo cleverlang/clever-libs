@@ -23,8 +23,9 @@ It compiles to one C file with a plain C ABI (`clever c`) and to WebAssembly (`c
   the output arrays, the chunked state (8 words) and the HPACK context.
 - **SIMD where it pays.** Field names are scanned 16 bytes at a time through two
   `lookup16` nibble tables (tchar), values and request-targets by lanewise comparisons;
-  each mask is packed four bits per lane with one `SHRN`, and `ctz` finds the stop. The
-  last bytes of a buffer take one overlapping load, never a byte loop.
+  each mask is packed four bits per lane (one `SHRN` on NEON), and `ctz` finds the stop.
+  The last bytes of a buffer take one overlapping load (a byte loop only for a buffer
+  shorter than 16 bytes).
 - **Proven.** 90 laws are proven by the Clever kernel, with no `sorry`. They cover: the
   character classes, nibble tables and Host table against their RFC definitions; case
   folding; the word constants of the names compared; the Content-Length and chunk-size
@@ -38,7 +39,10 @@ It compiles to one C file with a plain C ABI (`clever c`) and to WebAssembly (`c
   byte*, and cross-checked with nghttp2 both ways; differential fuzzing under ASan/UBSan
   against picohttpparser, llhttp, httparse, nghttp2 and h2, every fuzzed head also replayed
   against a byte-at-a-time model of the grammar (tests/model.py); both wasm routes agree
-  with native on every input.
+  with native on every input. The last `tests/run.sh --full`: 300,000 heads (and the
+  model on every one), 300,000 chunked bodies, 30,000 HPACK connections (135,437 blocks,
+  70,352 of them also through h2, and their mutated blocks), 200,000 wasm inputs; no
+  disagreement, no sanitizer report.
 - **Speed.** Against picohttpparser, llhttp 9.4.4 and httparse 1.10.1 for HTTP/1.1, and
   nghttp2 1.71.0 and h2 0.4.20 for HPACK, all built `-O3 -mcpu=native` on an M5 Max:
   BENCHMARKS.md has every row; the summary is below.
@@ -174,4 +178,34 @@ crashes (`reference-crash.bin`).
 
 ## Benchmarks
 
-BENCHMARKS.md has every row, the method and the raw logs.
+Against picohttpparser, llhttp 9.4.4 and httparse 1.10.1 (HTTP/1.1), nghttp2 1.71.0 and
+h2 0.4.20 (HPACK), all from source with `-O3 -mcpu=native` / `target-cpu=native`, in one
+process, on an M5 Max. BENCHMARKS.md has every row, the method and the raw logs; it uses
+15 paired rounds, and a win or a loss means more than 5%.
+
+- **Heads**: ahead of llhttp on every head (1.35 to 2.94), even though Clever also does
+  the framing checks. Against picohttpparser it is 1.14 to 1.37 on the longer requests,
+  but behind on the 37-byte GET and two short responses (0.87 to 0.93), where the fixed
+  cost of those checks shows. Against httparse: 6 wins, 2 ties, no loss on heads.
+- **Chunked bodies**: 1.8 to 2.0 times picohttpparser's speed with 4 to 16 KiB chunks,
+  level with llhttp and httparse. Behind on 32-byte chunks (picohttpparser 0.82,
+  httparse 0.93) and 256-byte chunks (httparse 0.86): Clever checks every chunk
+  extension against the grammar, which the others skip.
+- **HPACK**: decoding 1.49 to 1.85 times nghttp2's and h2's speed. Encoding gives
+  nghttp2's block sizes byte count for byte count, at 1.18 times nghttp2's speed on
+  responses, level (0.98) on requests, and 1.40 to 1.85 times h2's speed.
+- In all, over 44 rows: **30 wins, 8 ties, 6 losses**. Per reference:
+
+  | against | wins | ties | losses |
+  |---|---|---|---|
+  | picohttpparser | 6 | 2 | 4 |
+  | httparse | 6 | 4 | 2 |
+  | llhttp | 11 | 1 | 0 |
+  | nghttp2 | 3 | 1 | 0 |
+  | h2 | 4 | 0 | 0 |
+
+- **WebAssembly**: Clever's `--direct` emitter is 3.1 to 4.1 times faster than the LLVM
+  route on every head, but 3.9 to 4.4 times slower on small-chunk bodies, and 1.2 to 1.55
+  times slower on HPACK (it scalarizes the vector copies and compares).
+
+`bench/run.sh` reproduces the run under the host lock; `bench/report.py` makes the tables.
