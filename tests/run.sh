@@ -108,7 +108,7 @@ clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined tes
 levels=1,2,3,5,7,9,12,16,19; [[ $full == 1 ]] && levels=1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19
 "$OUT/ccheck" "$levels" "$CORPUS"/raw/* | tail -1
 edir="$OUT/enc-$(date +%s)"; mkdir -p "$edir"
-"$OUT/ccheck_asan" -o "$edir" 1,3,19 "$CORPUS"/raw/* | tail -1
+"$OUT/ccheck_asan" -o "$edir" 1,3,9,19 "$CORPUS"/raw/* | tail -1
 ${ZSTD:-/opt/homebrew/bin/zstd} -t -q "$edir"/*.zst && echo "zstd -t: $(ls "$edir" | wc -l | tr -d ' ') frames"
 python3 -I tests/window.py "$CORPUS/raw"
 if [[ $full == 1 ]]; then
@@ -134,7 +134,7 @@ $C wasm zstd/zstd.clv --direct -o "$OUT/zstd.direct.wasm"
 command -v wasm-validate > /dev/null && wasm-validate "$OUT/zstd.direct.wasm"
 node tests/wasm/dcheck.mjs "$CORPUS/expect" "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm" "$CORPUS"/zst/*.zst
 # the encoder on wasm: the same bytes as native C (the frames of the encoder section)
-node tests/wasm/ccheck.mjs "$CORPUS/raw" "$edir" 1,3,19 "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm"
+node tests/wasm/ccheck.mjs "$CORPUS/raw" "$edir" 1,3,9,19 "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm"
 
 step "dist/ and clever.lock are current"
 tools/dist.sh "$OUT/dist" > /dev/null
