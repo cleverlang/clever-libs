@@ -1,0 +1,264 @@
+package utf8
+
+// The scalar code: the reference every vector path hands over to (docs/DESIGN.md §3), and
+// what decides errors and their positions. One character at a time; every index is guarded
+// by a length test the optimizer turns into the fact it needs (no trap site).
+
+// ---- UTF-8 ----------------------------------------------------------------------------------
+
+inline fun isCont(c: U8): Bool = (c & 0xC0u8) == 0x80u8
+
+// The character at `i` of `b`: its code point | its length << 32, or the error at `i`
+// (simdutf's `validate_with_errors` order: lead class, then too few continuation bytes,
+// then the value).
+fun utf8Next(b: &Bytes, i: U64): U64 {
+  val n = b.len
+  if (i >= n) { return err(TOO_SHORT, i) }
+  val c0 = b[i]
+  if (c0 < 0x80u8) { return c0.toU64() | (1u64 << 32) }
+  if (c0 < 0xC0u8) { return err(TOO_LONG, i) }
+  if (c0 < 0xE0u8) {
+    if (n - i < 2u64) { return err(TOO_SHORT, i) }
+    val c1 = b[i + 1u64]
+    if (!isCont(c1)) { return err(TOO_SHORT, i) }
+    val cp = ((c0.toU64() & 0x1Fu64) << 6) | (c1.toU64() & 0x3Fu64)
+    if (cp < 0x80u64) { return err(OVERLONG, i) }
+    return cp | (2u64 << 32)
+  }
+  if (c0 < 0xF0u8) {
+    if (n - i < 3u64) { return err(TOO_SHORT, i) }
+    val c1 = b[i + 1u64]
+    val c2 = b[i + 2u64]
+    if (!isCont(c1) || !isCont(c2)) { return err(TOO_SHORT, i) }
+    val cp = ((c0.toU64() & 0x0Fu64) << 12) | ((c1.toU64() & 0x3Fu64) << 6) | (c2.toU64() & 0x3Fu64)
+    if (cp < 0x800u64) { return err(OVERLONG, i) }
+    if (cp >= 0xD800u64 && cp <= 0xDFFFu64) { return err(SURROGATE, i) }
+    return cp | (3u64 << 32)
+  }
+  if (c0 < 0xF8u8) {
+    if (n - i < 4u64) { return err(TOO_SHORT, i) }
+    val c1 = b[i + 1u64]
+    val c2 = b[i + 2u64]
+    val c3 = b[i + 3u64]
+    if (!isCont(c1) || !isCont(c2) || !isCont(c3)) { return err(TOO_SHORT, i) }
+    val cp = ((c0.toU64() & 0x07u64) << 18) | ((c1.toU64() & 0x3Fu64) << 12)
+      | ((c2.toU64() & 0x3Fu64) << 6) | (c3.toU64() & 0x3Fu64)
+    if (cp < 0x10000u64) { return err(OVERLONG, i) }
+    if (cp > 0x10FFFFu64) { return err(TOO_LARGE, i) }
+    return cp | (4u64 << 32)
+  }
+  err(HEADER_BITS, i)
+}
+
+inline fun stepLen(r: U64): U64 = (r >> 32) & 7u64
+inline fun stepCp(r: U64): U64 = r & 0x1F_FFFFu64
+
+// UTF-8 validation from `start` (a character boundary) to the end: b.len, or the error.
+fun utf8ValidateFrom(b: &Bytes, start: U64): U64 {
+  val n = b.len
+  var i = start
+  while (i < n) decreases (n - i) {
+    val r = utf8Next(b, i)
+    if (isError(r)) { return r }
+    val l = stepLen(r)
+    if (l == 0u64 || l > n - i) { return err(TOO_SHORT, i) }
+    i = i + l
+  }
+  n
+}
+
+// UTF-8 → UTF-16 from (i, o) to the end of `src`: the units written in all, or the error.
+fun utf8To16From(dst: &mut Slice<U16>, src: &Bytes, i0: U64, o0: U64): U64 {
+  val n = src.len
+  var i = i0
+  var o = o0
+  while (i < n) decreases (n - i) {
+    val r = utf8Next(src, i)
+    if (isError(r)) { return r }
+    val cp = stepCp(r)
+    if (cp < 0x10000u64) {
+      if (o >= dst.len) { return err(OUTPUT_BUFFER_TOO_SMALL, i) }
+      dst[o] = cp.truncU16()
+      o = o +% 1u64
+    } else {
+      if (o >= dst.len || dst.len - o < 2u64) { return err(OUTPUT_BUFFER_TOO_SMALL, i) }
+      val c = cp - 0x10000u64
+      dst[o] = (0xD800u64 + (c >> 10)).truncU16()
+      dst[o + 1u64] = (0xDC00u64 + (c & 0x3FFu64)).truncU16()
+      o = o +% 2u64
+    }
+    val l = stepLen(r)
+    if (l == 0u64 || l > n - i) { return err(TOO_SHORT, i) }
+    i = i + l
+  }
+  o
+}
+
+// UTF-8 → UTF-32 from (i, o).
+fun utf8To32From(dst: &mut Slice<U32>, src: &Bytes, i0: U64, o0: U64): U64 {
+  val n = src.len
+  var i = i0
+  var o = o0
+  while (i < n) decreases (n - i) {
+    val r = utf8Next(src, i)
+    if (isError(r)) { return r }
+    if (o >= dst.len) { return err(OUTPUT_BUFFER_TOO_SMALL, i) }
+    dst[o] = stepCp(r).truncU32()
+    o = o +% 1u64
+    val l = stepLen(r)
+    if (l == 0u64 || l > n - i) { return err(TOO_SHORT, i) }
+    i = i + l
+  }
+  o
+}
+
+// UTF-8 → Latin-1 from (i, o): a character above U+00FF is TOO_LARGE at its lead byte.
+fun utf8ToLatin1From(dst: &mut Bytes, src: &Bytes, i0: U64, o0: U64): U64 {
+  val n = src.len
+  var i = i0
+  var o = o0
+  while (i < n) decreases (n - i) {
+    val r = utf8Next(src, i)
+    if (isError(r)) { return r }
+    if (stepCp(r) > 0xFFu64) { return err(TOO_LARGE, i) }
+    if (o >= dst.len) { return err(OUTPUT_BUFFER_TOO_SMALL, i) }
+    dst[o] = stepCp(r).truncU8()
+    o = o +% 1u64
+    val l = stepLen(r)
+    if (l == 0u64 || l > n - i) { return err(TOO_SHORT, i) }
+    i = i + l
+  }
+  o
+}
+
+// The UTF-8 of `cp` (a scalar value) at `o` of `dst`: the new offset, or ERR_BIT when it
+// does not fit.
+fun utf8Put(dst: &mut Bytes, o: U64, cp: U64): U64 {
+  if (o >= dst.len) { return ERR_BIT }
+  if (cp < 0x80u64) {
+    dst[o] = cp.truncU8()
+    return o + 1u64
+  }
+  if (cp < 0x800u64) {
+    if (dst.len - o < 2u64) { return ERR_BIT }
+    dst[o] = (0xC0u64 | (cp >> 6)).truncU8()
+    dst[o + 1u64] = (0x80u64 | (cp & 0x3Fu64)).truncU8()
+    return o + 2u64
+  }
+  if (cp < 0x10000u64) {
+    if (dst.len - o < 3u64) { return ERR_BIT }
+    dst[o] = (0xE0u64 | (cp >> 12)).truncU8()
+    dst[o + 1u64] = (0x80u64 | ((cp >> 6) & 0x3Fu64)).truncU8()
+    dst[o + 2u64] = (0x80u64 | (cp & 0x3Fu64)).truncU8()
+    return o + 3u64
+  }
+  if (dst.len - o < 4u64) { return ERR_BIT }
+  dst[o] = (0xF0u64 | ((cp >> 18) & 0x07u64)).truncU8()
+  dst[o + 1u64] = (0x80u64 | ((cp >> 12) & 0x3Fu64)).truncU8()
+  dst[o + 2u64] = (0x80u64 | ((cp >> 6) & 0x3Fu64)).truncU8()
+  dst[o + 3u64] = (0x80u64 | (cp & 0x3Fu64)).truncU8()
+  o + 4u64
+}
+
+// ---- UTF-16 ---------------------------------------------------------------------------------
+
+// The character at `i` of `s`: code point | units << 32, or SURROGATE at `i`.
+fun utf16Next(s: &Slice<U16>, i: U64): U64 {
+  val n = s.len
+  if (i >= n) { return err(SURROGATE, i) }
+  val u = s[i].toU64()
+  if (u < 0xD800u64 || u > 0xDFFFu64) { return u | (1u64 << 32) }
+  if (u > 0xDBFFu64) { return err(SURROGATE, i) }
+  if (n - i < 2u64) { return err(SURROGATE, i) }
+  val l = s[i + 1u64].toU64()
+  if (l < 0xDC00u64 || l > 0xDFFFu64) { return err(SURROGATE, i) }
+  (0x10000u64 + ((u - 0xD800u64) << 10) + (l - 0xDC00u64)) | (2u64 << 32)
+}
+
+fun utf16ValidateFrom(s: &Slice<U16>, start: U64): U64 {
+  val n = s.len
+  var i = start
+  while (i < n) decreases (n - i) {
+    val r = utf16Next(s, i)
+    if (isError(r)) { return r }
+    val l = stepLen(r)
+    if (l == 0u64 || l > n - i) { return err(SURROGATE, i) }
+    i = i + l
+  }
+  n
+}
+
+// UTF-16 → UTF-8 from (i, o).
+fun utf16To8From(dst: &mut Bytes, src: &Slice<U16>, i0: U64, o0: U64): U64 {
+  val n = src.len
+  var i = i0
+  var o = o0
+  while (i < n) decreases (n - i) {
+    val r = utf16Next(src, i)
+    if (isError(r)) { return r }
+    val o2 = utf8Put(dst, o, stepCp(r))
+    if (isError(o2)) { return err(OUTPUT_BUFFER_TOO_SMALL, i) }
+    o = o2
+    val l = stepLen(r)
+    if (l == 0u64 || l > n - i) { return err(SURROGATE, i) }
+    i = i + l
+  }
+  o
+}
+
+// ---- UTF-32 ---------------------------------------------------------------------------------
+
+inline fun utf32Check(c: U64, i: U64): U64 =
+  if (c > 0x10FFFFu64) { err(TOO_LARGE, i) }
+  else if (c >= 0xD800u64 && c <= 0xDFFFu64) { err(SURROGATE, i) }
+  else { 0u64 }
+
+fun utf32ValidateFrom(s: &Slice<U32>, start: U64): U64 {
+  val n = s.len
+  var i = start
+  while (i < n) decreases (n - i) {
+    val e = utf32Check(s[i].toU64(), i)
+    if (e != 0u64) { return e }
+    i = i + 1u64
+  }
+  n
+}
+
+fun utf32To8From(dst: &mut Bytes, src: &Slice<U32>, i0: U64, o0: U64): U64 {
+  val n = src.len
+  var i = i0
+  var o = o0
+  while (i < n) decreases (n - i) {
+    val c = src[i].toU64()
+    val e = utf32Check(c, i)
+    if (e != 0u64) { return e }
+    val o2 = utf8Put(dst, o, c)
+    if (isError(o2)) { return err(OUTPUT_BUFFER_TOO_SMALL, i) }
+    o = o2
+    i = i + 1u64
+  }
+  o
+}
+
+// ---- Latin-1 --------------------------------------------------------------------------------
+
+fun latin1To8From(dst: &mut Bytes, src: &Bytes, i0: U64, o0: U64): U64 {
+  val n = src.len
+  var i = i0
+  var o = o0
+  while (i < n) decreases (n - i) {
+    val c = src[i]
+    if (o >= dst.len) { return err(OUTPUT_BUFFER_TOO_SMALL, i) }
+    if (c < 0x80u8) {
+      dst[o] = c
+      o = o + 1u64
+    } else {
+      if (dst.len - o < 2u64) { return err(OUTPUT_BUFFER_TOO_SMALL, i) }
+      dst[o] = 0xC0u8 | (c >> 6)
+      dst[o + 1u64] = 0x80u8 | (c & 0x3Fu8)
+      o = o + 2u64
+    }
+    i = i + 1u64
+  }
+  o
+}

@@ -1,0 +1,24 @@
+package utf8
+
+// Results (docs/DESIGN.md §1): a count below 2^63, or 2^63 | code << 48 | pos, `code` in
+// simdutf's `error_code` numbering and `pos` (below 2^48) the input position.
+
+const SUCCESS: U64 = 0u64
+const HEADER_BITS: U64 = 1u64
+const TOO_SHORT: U64 = 2u64
+const TOO_LONG: U64 = 3u64
+const OVERLONG: U64 = 4u64
+const TOO_LARGE: U64 = 5u64
+const SURROGATE: U64 = 6u64
+const INVALID_BASE64_CHARACTER: U64 = 7u64
+const BASE64_INPUT_REMAINDER: U64 = 8u64
+const BASE64_EXTRA_BITS: U64 = 9u64
+const OUTPUT_BUFFER_TOO_SMALL: U64 = 10u64
+
+const ERR_BIT: U64 = 0x8000_0000_0000_0000u64
+const POS_MASK: U64 = 0xFFFF_FFFF_FFFFu64
+
+inline fun err(code: U64, pos: U64): U64 = ERR_BIT | ((code & 0x7FFFu64) << 48) | (pos & POS_MASK)
+inline fun isError(r: U64): Bool = r >= ERR_BIT
+inline fun errCode(r: U64): U64 = if (r >= ERR_BIT) { (r >> 48) & 0x7FFFu64 } else { 0u64 }
+inline fun errPos(r: U64): U64 = r & POS_MASK

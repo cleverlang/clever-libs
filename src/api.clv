@@ -1,0 +1,16 @@
+package utf8
+
+@noabort(strict)
+export fun clever_utf8_validate_scalar(src: &Bytes): U64 = utf8ValidateFrom(src, 0u64)
+
+@noabort(strict)
+export fun clever_utf8_to_utf16le_scalar(dst: &mut Slice<U16>, src: &Bytes): U64 = utf8To16From(dst, src, 0u64, 0u64)
+
+@noabort(strict)
+export fun clever_utf16le_to_utf8_scalar(dst: &mut Bytes, src: &Slice<U16>): U64 = utf16To8From(dst, src, 0u64, 0u64)
+
+@noabort(strict)
+export fun clever_utf32_to_utf8_scalar(dst: &mut Bytes, src: &Slice<U32>): U64 = utf32To8From(dst, src, 0u64, 0u64)
+
+@noabort(strict)
+export fun clever_latin1_to_utf8_scalar(dst: &mut Bytes, src: &Bytes): U64 = latin1To8From(dst, src, 0u64, 0u64)
