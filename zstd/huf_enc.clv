@@ -9,10 +9,30 @@ const HUF_MAX_BITS: U64 = 11u64
 // Byte counts of cw[at, at + n) to CW_HCNT: (largest symbol, distinct symbols, largest count).
 fun hufCount(cw: &mut Bytes, at: U64, n: U64): (U64, U64, U64) {
   if (cw.len < CW_FIXED || at > cw.len || n > cw.len - at) { return (0u64, 0u64, 0u64) }
-  for (s in 0u64 until 256u64) { cwPut32(cw, CW_HCNT + s * 4u64, 0u32) }
-  for (i in 0u64 until n) {
-    val s = cwGet8(cw, at + i).toU64()
-    cwPut32(cw, CW_HCNT + s * 4u64, cwGet32(cw, CW_HCNT + s * 4u64) +% 1u32)
+  // four count tables at CW_HNODE (scratch until the tree is built), so that a run of one
+  // byte does not wait on its own count: 4 bytes at a time, one to each table
+  for (s in 0u64 until 1024u64) { cw.storeLe32(CW_HNODE + s * 4u64, 0u32) }
+  var i = 0u64
+  while (i < n && n - i >= 4u64 && cw.len >= CW_FIXED) decreases (n - i) {
+    val w = cwGet32(cw, at + i).toU64()
+    val a0 = CW_HNODE + (w & 255u64) * 4u64
+    cwPut32(cw, a0, cwGet32(cw, a0) +% 1u32)
+    val a1 = CW_HNODE + 1024u64 + ((w >> 8) & 255u64) * 4u64
+    cwPut32(cw, a1, cwGet32(cw, a1) +% 1u32)
+    val a2 = CW_HNODE + 2048u64 + ((w >> 16) & 255u64) * 4u64
+    cwPut32(cw, a2, cwGet32(cw, a2) +% 1u32)
+    val a3 = CW_HNODE + 3072u64 + ((w >> 24) & 255u64) * 4u64
+    cwPut32(cw, a3, cwGet32(cw, a3) +% 1u32)
+    i = i + 4u64
+  }
+  while (i < n && cw.len >= CW_FIXED) decreases (n - i) {
+    val a0 = CW_HNODE + cw[at + i].toU64() * 4u64
+    cwPut32(cw, a0, cwGet32(cw, a0) +% 1u32)
+    i = i + 1u64
+  }
+  for (s in 0u64 until 256u64) {
+    val t = CW_HNODE + s * 4u64
+    cw.storeLe32(CW_HCNT + s * 4u64, cw.loadLe32(t) +% cw.loadLe32(t + 1024u64) +% cw.loadLe32(t + 2048u64) +% cw.loadLe32(t + 3072u64))
   }
   var maxSym = 0u64
   var distinct = 0u64

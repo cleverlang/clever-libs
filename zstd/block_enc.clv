@@ -100,11 +100,30 @@ fun chooseSeqTable(cw: &mut Bytes, kind: U64, maxSym: U64, total: U64, distinct:
 // Counts the codes of `kind` (at CW_CODE + kind * SEQ_CAP) to CW_FCNT: (largest, distinct).
 fun countCodes(cw: &mut Bytes, kind: U64, nbSeq: U64): (U64, U64) {
   if (cw.len < CW_FIXED || nbSeq > SEQ_CAP || kind > 2u64) { return (0u64, 0u64) }
-  for (s in 0u64 until 64u64) { cwPut32(cw, CW_FCNT + s * 4u64, 0u32) }
+  // four count tables at CW_HNODE (free once the literals are encoded), 4 codes at a time
+  for (s in 0u64 until 256u64) { cw.storeLe32(CW_HNODE + s * 4u64, 0u32) }
   val base = CW_CODE + kind * SEQ_CAP
-  for (i in 0u64 until nbSeq) {
-    val c = cwGet8(cw, base + i).toU64() & 63u64
-    cwPut32(cw, CW_FCNT + c * 4u64, cwGet32(cw, CW_FCNT + c * 4u64) +% 1u32)
+  var i = 0u64
+  while (i < nbSeq && nbSeq - i >= 4u64 && cw.len >= CW_FIXED) decreases (nbSeq - i) {
+    val w = cwGet32(cw, base + i).toU64()
+    val a0 = CW_HNODE + (w & 63u64) * 4u64
+    cwPut32(cw, a0, cwGet32(cw, a0) +% 1u32)
+    val a1 = CW_HNODE + 256u64 + ((w >> 8) & 63u64) * 4u64
+    cwPut32(cw, a1, cwGet32(cw, a1) +% 1u32)
+    val a2 = CW_HNODE + 512u64 + ((w >> 16) & 63u64) * 4u64
+    cwPut32(cw, a2, cwGet32(cw, a2) +% 1u32)
+    val a3 = CW_HNODE + 768u64 + ((w >> 24) & 63u64) * 4u64
+    cwPut32(cw, a3, cwGet32(cw, a3) +% 1u32)
+    i = i + 4u64
+  }
+  while (i < nbSeq && cw.len >= CW_FIXED) decreases (nbSeq - i) {
+    val a0 = CW_HNODE + (cw[base + i].toU64() & 63u64) * 4u64
+    cwPut32(cw, a0, cwGet32(cw, a0) +% 1u32)
+    i = i + 1u64
+  }
+  for (s in 0u64 until 64u64) {
+    val t = CW_HNODE + s * 4u64
+    cw.storeLe32(CW_FCNT + s * 4u64, cw.loadLe32(t) +% cw.loadLe32(t + 256u64) +% cw.loadLe32(t + 512u64) +% cw.loadLe32(t + 768u64))
   }
   var maxSym = 0u64
   var distinct = 0u64
