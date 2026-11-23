@@ -226,6 +226,13 @@ Unicode text:
 - **Skipped lead.** A case-insensitive string after one or two short elements
   (`(?i)Sherlock`: `herloc` after {S, s, LONG S}) is searched by memmem; a hit at q means a
   match starts within the skipped elements' length before q, where the DFA starts.
+- **Leading bytes.** A pattern led by a Unicode class too large for literals whose members
+  all lie in U+2000..U+2FFF or past the BMP (`\p{Emoji_Presentation}`, emoji ranges) is
+  searched for their leading bytes, E2 and F0..F4, which no script's text is dense in (E3..ED,
+  the leads of Chinese, Japanese and Korean text, are left to the lazy DFA). Where they are
+  dense after all, the count pauses the prefilter once it skips fewer than 8 bytes a call
+  (the find loop pauses any prefilter so), and a paused search drops the start tags it meets,
+  keeping the unrolled loop.
 - **Required byte.** Without a fast prefilter, a literal byte every match contains is looked
   for once per search; when it is missing there is no match (`(\w+)+b` on `aaaa..`).
 

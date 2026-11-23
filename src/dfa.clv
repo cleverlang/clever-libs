@@ -517,7 +517,8 @@ fun dfaFwdRun(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, anchored: B
       if (earliest) { return (mat, at) }
     }
     if (nx == TAG_DEAD) { return (mat, at) }
-    sid = nx
+    // (a paused prefilter: the start tag dropped, so the next byte takes the fast loops)
+    sid = if (usePf || kind == PF_NONE) { nx } else { nx & ~TAG_START }
     at = at +% 1u64
     if ((nx & TAG_START) != 0u64 && usePf && mat == NO_MATCH && at < end) {
       // back in a start state with no match pending: skip to the next candidate
@@ -556,6 +557,11 @@ fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, 
   val kind = pfKind(prog)
   if (kind == PF_NEVER) { return (0u64, hay.len, false) }
   val usePf = kind != PF_NONE
+  // a weak prefilter (leadPrefilter) is paused once it skips fewer than 8 bytes a call
+  val weak = usePf && kind != PF_TEDDY && rd32(prog, ph(prog, H_PFOFF) +% 16u64) == 1u64
+  var pfOn = usePf
+  var pfCalls = 0u64
+  var pfSkipped = 0u64
   val end = hay.len
   var count = 0u64
   // a Teddy prefilter's tables, loaded once for the whole count
@@ -576,13 +582,19 @@ fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, 
     // one search, from pos (the prefilter is used at every return to a start state, as
     // regex-automata does: candidates cluster, so a switch-off misjudges)
     var at = pos
-    if (usePf) {
+    if (pfOn) {
       val p = pfFindLoaded(prog, hay, at, td, pfo, t0, t1, t2, t3, t4, t5, t6, t7)
       if (p == NO_MATCH) { return (count, end, false) }
+      if (weak) {
+        pfCalls = pfCalls +% 1u64
+        pfSkipped = pfSkipped +% (p -% at)
+        if (pfCalls >= 32u64 && pfSkipped < pfCalls *% 8u64) { pfOn = false }
+      }
       at = p
     }
     var sid = dStart(ws, prog, W_FWD, false, startKindFwd(hay, at), usePf)
     if (sid == GIVE_UP) { return (count, pos, true) }
+    if (!pfOn) { sid = sid & ~TAG_START }
     var mat = NO_MATCH
     var dead = false
     var fuel = (end -% at) +% 1u64
@@ -593,7 +605,7 @@ fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, 
         // four bytes a step while no state is tagged (regex-automata unrolls the same way);
         // at a tag the step is abandoned and the byte loop below redoes it. Not while a
         // prefilter is paused: start states are tagged then, and the byte loop passes them
-        val unroll = usePf || kind == PF_NONE
+        val unroll = pfOn || kind == PF_NONE
         while (unroll && at < end && end - at >= 4u64) decreases (end - at) {
           val n0 = ws.loadLe32(W_FWD + (sid + ws[W_CLS + hay[at].toU64()].toU64()) * 4u64).toU64()
           if (n0 >= SID_LIMIT) { break }
@@ -606,7 +618,20 @@ fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, 
           sid = n3
           at = at + 4u64
         }
-        val strip = if (usePf) { ~TAG_MATCH } else { ~(TAG_MATCH | TAG_START) }
+        // a paused weak prefilter: the same steps, start tags dropped (they are in the table)
+        while (!unroll && at < end && end - at >= 4u64) decreases (end - at) {
+          val n0 = ws.loadLe32(W_FWD + (sid + ws[W_CLS + hay[at].toU64()].toU64()) * 4u64).toU64() & ~TAG_START
+          if (n0 >= SID_LIMIT) { break }
+          val n1 = ws.loadLe32(W_FWD + (n0 + ws[W_CLS + hay[at + 1u64].toU64()].toU64()) * 4u64).toU64() & ~TAG_START
+          if (n1 >= SID_LIMIT) { break }
+          val n2 = ws.loadLe32(W_FWD + (n1 + ws[W_CLS + hay[at + 2u64].toU64()].toU64()) * 4u64).toU64() & ~TAG_START
+          if (n2 >= SID_LIMIT) { break }
+          val n3 = ws.loadLe32(W_FWD + (n2 + ws[W_CLS + hay[at + 3u64].toU64()].toU64()) * 4u64).toU64() & ~TAG_START
+          if (n3 >= SID_LIMIT) { break }
+          sid = n3
+          at = at + 4u64
+        }
+        val strip = if (pfOn) { ~TAG_MATCH } else { ~(TAG_MATCH | TAG_START) }
         while (at < end) decreases (end - at) {
           val nx = ws.loadLe32(W_FWD + (sid + ws[W_CLS + hay[at].toU64()].toU64()) * 4u64).toU64()
           if (nx < SID_LIMIT) { sid = nx }
@@ -629,11 +654,16 @@ fun dfaCount(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64, 
       if ((nx & TAG_MATCH) != 0u64) { mat = at }
       if (nx == TAG_DEAD) { dead = true }
       else {
-        sid = nx
+        sid = if (pfOn || kind == PF_NONE) { nx } else { nx & ~TAG_START }
         at = at +% 1u64
-        if ((nx & TAG_START) != 0u64 && usePf && mat == NO_MATCH && at < end) {
+        if ((nx & TAG_START) != 0u64 && pfOn && mat == NO_MATCH && at < end) {
           val p = pfFindLoaded(prog, hay, at, td, pfo, t0, t1, t2, t3, t4, t5, t6, t7)
           if (p == NO_MATCH) { return (count, end, false) }
+          if (weak) {
+            pfCalls = pfCalls +% 1u64
+            pfSkipped = pfSkipped +% (p -% at)
+            if (pfCalls >= 32u64 && pfSkipped < pfCalls *% 8u64) { pfOn = false }
+          }
           if (p > at) {
             at = p
             sid = dStart(ws, prog, W_FWD, false, startKindFwd(hay, at), true)

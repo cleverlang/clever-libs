@@ -129,6 +129,58 @@ fun buildPrefilter(p: &mut Bytes, root: U64, off: U64): U64 {
   val len = buildLitPrefilter(p, root, off)
   val k = rd32(p, off)
   if ((k == PF_RANGES || k == PF_TEDDY) && wordStartLed(p, root)) { wr32(p, off +% PF_WSTART, 1u64) }
+  if (k == PF_NONE) {
+    val ll = leadPrefilter(p, root, off)
+    if (ll > 0u64) { return ll }
+  }
+  len
+}
+
+// A pattern led by a Unicode class too large for literals (`\p{Emoji_Presentation}`,
+// `\p{So}`) whose members all lie in U+2000..U+2FFF (punctuation and symbols) or past the
+// BMP: a search for their leading bytes (E2, F0..F4), which no script's text is dense in.
+// (Other three-byte leads are: E3..E9 in Chinese and Japanese text, EA..ED in Korean; there
+// the lazy DFA alone is faster.) Marked weak (+16): where they are dense after all (emoji
+// text), the count stops using it once it skips fewer than 8 bytes a call. Its length, 0
+// when the pattern has no such lead.
+fun leadPrefilter(p: &mut Bytes, root: U64, off: U64): U64 {
+  // the leading class: through captures, the first element of a concatenation, and a
+  // repetition taken at least once
+  var n = root
+  var fuel = 256u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val k = hKind(p, n)
+    if (k == H_CAP) { n = hC(p, n) }
+    else if (k == H_CAT && hB(p, n) > 0u64) { n = hChild(p, n, 0u64) }
+    else if (k == H_REP && hA(p, n) > 0u64) { n = hC(p, n) }
+    else { break }
+  }
+  if (hKind(p, n) != H_UCLASS) { return 0u64 }
+  val a = hA(p, n)
+  val cnt = hB(p, n)
+  var set = [0u64, 0u64, 0u64, 0u64]
+  var bytes = 0u64
+  var i = 0u64
+  while (i < cnt && i < UCLS_CAP) decreases (UCLS_CAP - i) {
+    val lo = scalarFrom(ucLo(p, a +% i))
+    val hi = scalarUpTo(ucHi(p, a +% i))
+    if (lo < 0x2000u64 || (lo < 0x10000u64 && hi > 0x2FFFu64)) { return 0u64 }
+    // the leading bytes of [lo, hi]: E2 within U+2000..U+2FFF, F0 | cp >> 18 past the BMP
+    var b0 = if (lo < 0x10000u64) { 0xE0u64 | (lo >> 12) } else { 0xF0u64 | ((lo >> 18) & 7u64) }
+    val b1 = if (hi < 0x10000u64) { 0xE0u64 | ((hi >> 12) & 15u64) } else { 0xF0u64 | ((hi >> 18) & 7u64) }
+    while (b0 <= b1 && b0 < 256u64) decreases (256u64 - b0) {
+      if (((set[(b0 >> 6) & 3u64] >> (b0 & 63u64)) & 1u64) == 0u64) {
+        set[(b0 >> 6) & 3u64] = set[(b0 >> 6) & 3u64] | (1u64 << (b0 & 63u64))
+        bytes = bytes +% 1u64
+      }
+      b0 = b0 + 1u64
+    }
+    i = i + 1u64
+  }
+  if (bytes == 0u64) { return 0u64 }
+  val len = byteSetPrefilter(p, off, set, bytes)
+  wr32(p, off +% 16u64, 1u64)
   len
 }
 
