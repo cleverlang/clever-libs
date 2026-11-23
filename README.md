@@ -151,25 +151,27 @@ everywhere):
 Against Rust `regex` 1.13.2 on an M5 Max, 5 paired rounds (BENCHMARKS.md has every row,
 the method, the raw logs and the round-to-round comparison):
 
-- **Bytes suite** (`regex::bytes`, Unicode off, 55 rows): **53 wins, 2 ties, 0 losses**
-  (round 2: 54 wins, 1 tie). Literals at 0.85–0.89 of Rust's time (up to 61 GB/s),
-  case-insensitive literals 0.32, keyword sets 0.50, dense matches 0.34–0.39, extraction
-  0.56–0.91, every span of `find_iter` 0.44–0.77, captures 0.56–0.93, compilation
-  0.13–0.51, ReDoS haystacks of 20–100 bytes in 9–30 ns. The ties are two Teddy scans of
-  prose, `alt/10` and `spans/alt` (0.96 each, faster in 5 of 5 rounds; `alt/10` was a win
-  in round 2).
+- **Bytes suite** (`regex::bytes`, Unicode off, 55 rows): **52 wins, 3 ties, 0 losses**
+  (round 2: 54 wins, 1 tie). Literals at 0.72–0.88 of Rust's time (up to 61 GB/s),
+  case-insensitive literals 0.32, keyword sets 0.50, dense matches 0.33–0.42, extraction
+  0.57–0.90, every span of `find_iter` 0.45–0.79, captures 0.57–0.73, compilation
+  0.12–0.47, ReDoS haystacks of 20–100 bytes in 9–32 ns. The ties are two Teddy scans of
+  prose, `alt/10` (0.96) and `spans/alt` (0.99), and `captures/email` (0.96); `alt/10` and
+  `captures/email` were wins in round 2.
 - **Unicode suite** (`regex::Regex`, 47 rows on multilingual, Russian and Chinese text):
-  **46 wins, 1 tie, 0 losses**. Literals in four scripts 0.79–0.86, Unicode
-  case-insensitive literals and sets 0.42–0.93, runs of `\w`, `\p{L}`, `\s`, `\S`, `.`
-  0.53–0.75, Unicode `\b` 0.13–0.17 (Rust's lazy DFA quits at non-ASCII bytes there),
-  `\p{Emoji_Presentation}` 0.04, captures 0.90–0.94, compilation of Unicode classes
-  0.08–0.46. The tie is a memchr-bound extraction (0.96, faster in 5 of 5 rounds).
-- **Against round 2's code** on the same host, round 3's is 4–6% faster on the literal
-  rows, within 3% on 28 rows and 3–15% slower on 19 (compilation, Teddy sets, some
-  per-call costs): Unicode support is not free in bytes mode. BENCHMARKS.md lists them.
+  **46 wins, 1 tie, 0 losses**. Literals in four scripts 0.85–0.93, Unicode
+  case-insensitive literals and sets 0.42–0.94, runs of `\w`, `\p{L}`, `\s`, `\S`, `.`
+  0.54–0.77, Unicode `\b` 0.13–0.17 (Rust's lazy DFA quits at non-ASCII bytes there),
+  `\p{Emoji_Presentation}` 0.05, captures 0.89–0.94, compilation of Unicode classes
+  0.07–0.46. The tie is a memchr-bound extraction (0.95, faster in 5 of 5 rounds).
+- **Against round 2's code** on the same host, round 3's is 5–22% faster on the literal
+  rows and 3–22% slower on 15–30 rows depending on the run (compilation, Teddy sets, the
+  spans and captures paths): Unicode support is not free in bytes mode. One anomaly is
+  open: six prefilter-led count rows ran up to 3.2× slower in some A/B runs only
+  (BENCHMARKS.md).
 
 PCRE2's JIT is faster on some short-match extraction and captures rows, random bytes
 without a match, `(?i)шерлок`, and the compilation of non-literal patterns; it backtracks
-exponentially on `^(a?){n}a{n}$` and gives up at n = 25, where clever-regex takes 12 ns.
+exponentially on `^(a?){n}a{n}$` and gives up at n = 25, where clever-regex takes 13 ns.
 The Unicode corpora are synthetic (real words, generated sentences; `bench/corpus.py`).
 `bench/run.sh` reproduces the run (under the host lock, at low load).
