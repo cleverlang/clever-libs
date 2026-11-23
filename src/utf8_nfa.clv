@@ -22,7 +22,8 @@ package regex
 
 // Scratch (S_U8): counters, the uncompiled nodes (root first), the DAG nodes, their
 // transitions, the hash table of DAG nodes, the in-degrees and the turned-around edges.
-const U8_META: U64 = S_U8                         // U32: nunc, nnodes, ntrans, generation
+const U8_META: U64 = S_U8                         // U32: nunc, nnodes, ntrans, generation, and the
+                                                  // DAG's class (store index + 1, count) and root
 const U8_UNC: U64 = S_U8 + 64u64
 const U8_UNC_NODE: U64 = 2064u64                  // count, has last, last lo, last hi; 256 transitions
 const U8_DNODE: U64 = U8_UNC + 8u64 * U8_UNC_NODE // (first transition, count) U32 pairs
@@ -381,15 +382,29 @@ fun u8Emit(p: &mut Bytes, root: U64, reverse: Bool): (U64, U64) {
   (base, base +% root)
 }
 
-// Compiles the stored class at node n (index hA, count hB) into the NFA: (start, end).
+// Compiles the stored class at node n (index hA, count hB) into the NFA: (start, end). The
+// DAG built last is kept (the reverse NFA reuses the forward one's) until u8Forget.
 fun compileUClass(p: &mut Bytes, a: U64, n: U64, reverse: Bool): (U64, U64) {
-  val root = u8Build(p, a, n)
+  var root = NONE32
+  if (u8m(p, 4u64) == a +% 1u64 && u8m(p, 5u64) == n) { root = u8m(p, 6u64) }
+  else {
+    u8setm(p, 4u64, 0u64)
+    root = u8Build(p, a, n)
+    if (root != NONE32) {
+      u8setm(p, 4u64, a +% 1u64)
+      u8setm(p, 5u64, n)
+      u8setm(p, 6u64, root)
+    }
+  }
   if (root == NONE32) {
     failCompile(p, E_TOO_BIG)
     return (0u64, 0u64)
   }
   u8Emit(p, root, reverse)
 }
+
+// The kept DAG is gone (a new compile, or its scratch used for something else).
+fun u8Forget(p: &mut Bytes) { u8setm(p, 4u64, 0u64) }
 
 // ---------------------------------------------------------------- laws
 

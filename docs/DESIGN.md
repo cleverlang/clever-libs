@@ -63,11 +63,12 @@ them.
 
 ## Memory
 
-The compile buffer is `clever_regex_compile_size()` bytes (5 MiB). The program is built at
-its start and is position independent: `clever_regex_compile` returns its length, and the
-caller may keep only that prefix (a few KiB for typical patterns: 1.3 KiB for
-`Sherlock Holmes`, 3.4 KiB for a 12-keyword alternation with word boundaries). The scratch
-above it is only used while compiling.
+The compile buffer is `clever_regex_compile_size()` bytes (10.4 MiB: 4.5 MiB of room for
+the largest program, then the scratch, a third of it for Unicode classes). The program is
+built at its start and is position independent: `clever_regex_compile` returns its length,
+and the caller may keep only that prefix (a few KiB for typical patterns: 1.3 KiB for
+`Sherlock Holmes`, 3.4 KiB for a 12-keyword alternation with word boundaries, 31 KiB for
+Unicode `\w+`). The scratch above it is only used while compiling.
 
 A workspace is `clever_regex_ws_size(prog)` bytes (4.6 MiB plus the PikeVM's region,
 which grows with states × capture slots). It holds three lazy DFA caches of 1.2 MiB
@@ -78,7 +79,10 @@ and resets its caches when another program comes: one workspace can serve many p
 one at a time; a program and its workspace may be used by one thread at a time.
 
 Limits (each an error, never a trap): pattern 32 KiB, 40,960 syntax nodes, 12,288 distinct
-byte sets, 32,768 NFA states per direction, 4,095 capture groups, nest depth 250. A lazy
+byte sets, 32,768 NFA states and 65,536 sparse transitions per direction (Unicode `\w{40}`
+fits, `\w{60}` does not), 4,095 capture groups, nest depth 250; Unicode sets: 65,536 ranges
+in the parser's arena, 131,072 in the class store. A one-pass DFA has at most 1 MiB of
+transitions (regex-automata's onepass limit in meta). A lazy
 DFA cache holds up to 8,192 states; when full it is cleared, and after 3 clears with fewer
 than 10 bytes searched per state the search gives up and the PikeVM answers
 (regex-automata's defaults).
@@ -198,6 +202,27 @@ Two refinements cut false candidates:
 The byte searchers finish with one vector ending at the end of the haystack (its lanes
 before the position shifted out), not a byte loop.
 
+Unicode text:
+
+- **Rare bytes.** Bytes past ASCII take memchr's default ranking (every UTF-8 leading byte
+  the commonest; continuation bytes by its measured frequency), as the corpus that ranks
+  ASCII has almost none of them: in Russian text `Шерлок Холмс` is searched by the
+  continuation bytes of `Ш` and `Х` (capital letters, rare), not of `о` and `к`.
+- **Literals.** A multi-byte character's bytes are spliced into the concatenation around
+  them, so a string in any script is one literal (memmem); literals are counted in one scan.
+- **Teddy offsets.** The fingerprint bytes skip positions where every literal has a UTF-8
+  leading byte (`Шерлок|Холмс|..` all read `D0 xx D0 ..`): the continuation bytes that name
+  the characters are compared instead.
+- **Case variants.** Under Unicode `(?i)`, an ASCII letter with a non-ASCII equivalent
+  (`k` with KELVIN SIGN, `s` with LONG S) and a letter of another script with its other cases
+  are expanded into their variants, ASCII letters staying folded: `(?i)Holmes|Watson|Moriarty`
+  is five case-insensitive literals, the whole search done by Teddy.
+- **Skipped lead.** A case-insensitive string after one or two short elements
+  (`(?i)Sherlock`: `herloc` after {S, s, LONG S}) is searched by memmem; a hit at q means a
+  match starts within the skipped elements' length before q, where the DFA starts.
+- **Required byte.** Without a fast prefilter, a literal byte every match contains is looked
+  for once per search; when it is missing there is no match (`(\w+)+b` on `aaaa..`).
+
 ## Cost per call
 
 On 20-100-byte haystacks a search is mostly fixed cost, so the entry path is kept short:
@@ -227,6 +252,12 @@ Two shapes need no automaton at all (`runs.clv`, chosen at compile time):
 
 Neither can fail once started, so there is nothing to backtrack and no quadratic case: a
 byte-set prefilter finds the first byte, a table lookup per byte finds the end.
+
+Unicode class runs: a Unicode class repeated greedily (`\w+`, `\p{L}+`, `\s+`, `\S+`) whose
+members are dense in text (it has ASCII letters or the space) is answered the same way, per
+character: its membership is a bitmap of the BMP (8 KiB) and the ranges past it, in the
+program; bounds count characters; invalid UTF-8 is never a member. Classes sparse in text
+(`\p{Greek}`, `\d`) stay with the lazy DFA, which skips non-members a byte per load.
 
 ## Line-led patterns
 

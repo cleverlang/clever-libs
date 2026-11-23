@@ -232,18 +232,41 @@ fun finishConcat(p: &mut Bytes): U64 {
   val first = slot(p, SL_NLIST)
   var mn = 0u64
   var mx = 0u64
+  var count = 0u64
   for (i in cs until top) {
     val n = rd32(p, S_ISTK +% i *% 4u64)
     val k = hKind(p, n)
-    if (k != H_FLAGS && k != H_EMPTY) {
+    if (k == H_CAT && isCharLit(p, n)) {
+      // a multi-byte character's bytes are spliced in (Hir::concat merges literals): a
+      // string of characters stays one run of literal bytes
+      val m = hB(p, n)
+      var j = 0u64
+      while (j < m && j < MAX_HIR) decreases (MAX_HIR - j) {
+        if (!listPush(p, hChild(p, n, j))) { return rxErr(E_TOO_BIG) }
+        count = count +% 1u64
+        j = j + 1u64
+      }
+      mn = lenAddMin(mn, hMin(p, n))
+      mx = lenAddMax(mx, hMax(p, n))
+    } else if (k != H_FLAGS && k != H_EMPTY) {
       if (!listPush(p, n)) { return rxErr(E_TOO_BIG) }
+      count = count +% 1u64
       mn = lenAddMin(mn, hMin(p, n))
       mx = lenAddMax(mx, hMax(p, n))
     }
   }
-  val n = newNode(p, H_CAT, false, first, real, 0u64, mn, mx, depth)
+  val n = newNode(p, H_CAT, false, first, count, 0u64, mn, mx, depth)
   if (!isErr(n)) { hSetAnch(p, n, catAnch(p, n)) }
   n
+}
+
+// Is n the bytes of one scalar value (bytesNode: a concatenation of 2 to 4 literal bytes)?
+fun isCharLit(p: &Bytes, n: U64): Bool {
+  val m = hB(p, n)
+  if (hKind(p, n) != H_CAT || m < 2u64 || m > 4u64) { return false }
+  var all = true
+  for (j in 0u64 until 4u64) { if (j < m && hKind(p, hChild(p, n, j)) != H_LIT) { all = false } }
+  all
 }
 
 // look_set_prefix / suffix of a concatenation, for \A and \z: the union over the leading

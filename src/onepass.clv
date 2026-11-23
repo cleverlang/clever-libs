@@ -16,13 +16,13 @@ package regex
 // twice. A transition met after the match state gets the "match wins" bit: leftmost-first
 // stops there.
 //
-// Section (H_OPOFF, present when H_OPN > 0): per state, stride (2^H_STRIDE2) transitions
+// Section (H_OPOFF, present when H_OPN > 0): per state, H_NCLS transitions (one per class)
 // of 8 bytes: bits 0..31 explicit slots (slot - 2), 32..41 looks, 42 match wins, 43..62
 // the next state (0: dead), 63 the next state is a match state; then per state 8 bytes:
 // bit 63 match state, bits 0..41 the epsilons of reaching the match.
 
 const OP_MAX_STATES: U64 = 2048u64
-const OP_MAX_BYTES: U64 = 131072u64
+const OP_MAX_BYTES: U64 = 1048576u64      // (regex-automata's onepass limit in meta: 1 MiB)
 const OP_MATCH: U64 = 0x8000000000000000u64
 const OP_WINS: U64 = 0x40000000000u64       // bit 42
 const OP_EPS_MASK: U64 = 0x3FFFFFFFFFFu64   // bits 0..41
@@ -59,7 +59,8 @@ fun buildOnePass(p: &mut Bytes, off: U64, foff: U64, nf: U64, boff: U64, ncls: U
     nslots: U64, looks: U64): U64 {
   if (nslots > 34u64 || nf > MAX_NFA || (looks & 0xFFC0u64) != 0u64 || s2 > 9u64) { return 0u64 }
   val pool = foff +% nf *% NFA_STATE
-  val stride = 1u64 << s2
+  if (ncls == 0u64 || ncls > 256u64) { return 0u64 }
+  val stride = ncls
   fillBytes(p, OP_MAP, nf * 4u64, 0u8)
   fillBytes(p, OP_SEEN, nf, 0u8)
   var nstates = 1u64           // state 0 is dead
@@ -180,7 +181,7 @@ fun onePass(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64, end: U64, ns:
   val off = ph(prog, H_OPOFF)
   val s2 = ph(prog, H_STRIDE2)
   if (n < 2u64 || end > hay.len || start > end || ns > 34u64 || ws.len < W_PIKE || ws.len - W_PIKE < pikeSize(nf, ns)) { return false }
-  val stride = 1u64 << (s2 & 15u64)
+  val stride = ph(prog, H_NCLS)
   val mt = off +% n *% stride *% 8u64
   val res = pkResult(nf, ns)
   val cur = pkCurr(nf, ns)

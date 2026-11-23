@@ -95,7 +95,14 @@ fun urCanon(p: &mut Bytes, start: U64): U64 {
     return 0u64
   }
   val n = top - start
-  urSort(p, start, n)
+  // (already sorted, as a table's set is: no sort)
+  var sorted = true
+  var i = 1u64
+  while (i < n && sorted) decreases (n - i) {
+    if (rd64(p, urAt(start +% i -% 1u64)) > rd64(p, urAt(start +% i))) { sorted = false }
+    i = i + 1u64
+  }
+  if (!sorted) { urSort(p, start, n) }
   var w = 0u64
   var lo = urLo(p, start)
   var hi = urHi(p, start)

@@ -63,13 +63,25 @@ fun findAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U
   (false, 0u64, 0u64)
 }
 
+// Is a byte every match contains (H_REQBYTE) missing from hay[at..]? Then nothing matches
+// there. (One memchr; it stops at the first occurrence.)
+fun lacksRequired(prog: &Bytes, hay: &Bytes, at: U64): Bool {
+  if ((ph(prog, H_PROPS) & PR_REQBYTE) == 0u64) { return false }
+  val r = ph(prog, H_REQBYTE)
+  if (r == 0u64) { return false }
+  val b = ((r - 1u64) & 255u64).truncU8()
+  findBytes(hay, at, 1u64, b, b, b) == NO_MATCH
+}
+
 // The leftmost-first match starting at or after `start`: (found, s, e). The forward lazy
 // DFA finds its end, the reverse one (anchored there) its start; the PikeVM answers when a
 // lazy DFA gives up.
 fun findAtCore(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) {
   if (start > hay.len) { return (false, 0u64, 0u64) }
   val props = ph(prog, H_PROPS)
+  if ((props & PR_REQBYTE) != 0u64 && lacksRequired(prog, hay, start)) { return (false, 0u64, 0u64) }
   if ((props & PR_CLASSRUN) != 0u64) { return runFind(ws, prog, hay, start) }
+  if ((props & PR_UCRUN) != 0u64) { return ucRunFind(prog, hay, start) }
   if ((props & PR_WORDRUN) != 0u64) { return wordRunFind(ws, prog, hay, start) }
   if ((props & PR_LITSET) != 0u64) {
     // an alternation of literals: the leftmost position where one occurs, the first of
@@ -121,11 +133,11 @@ fun findAtCore(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U6
 }
 
 fun isMatchAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): Bool {
-  if (start > hay.len) { return false }
+  if (start > hay.len || lacksRequired(prog, hay, start)) { return false }
   // (in UTF-8 mode, when the empty string can match, through findAt's rule: is_match then
   // agrees with find, also on haystacks that are not UTF-8, where regex-automata's answer
   // depends on which of its engines runs)
-  if ((ph(prog, H_PROPS) & (PR_LITERAL | PR_LITSET | PR_CLASSRUN | PR_WORDRUN | PR_UTF8EMPTY)) != 0u64) {
+  if ((ph(prog, H_PROPS) & (PR_LITERAL | PR_LITSET | PR_CLASSRUN | PR_WORDRUN | PR_UTF8EMPTY | PR_UCRUN)) != 0u64) {
     val (f, s, e) = findAt(prog, hay, start, ws)
     return f
   }
@@ -186,12 +198,12 @@ fun findNext(prog: &Bytes, hay: &Bytes, at: U64, lastEnd: U64, ws: &mut Bytes): 
 // (H_MINLEN > 0): the forward search alone. (found, end).
 fun findEndAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64) {
   val props = ph(prog, H_PROPS)
-  if ((props & (PR_LITERAL | PR_LITSET | PR_REV_INNER | PR_ANCHOR_END | PR_CLASSRUN | PR_WORDRUN)) != 0u64) {
+  if ((props & (PR_LITERAL | PR_LITSET | PR_REV_INNER | PR_ANCHOR_END | PR_CLASSRUN | PR_WORDRUN | PR_UCRUN)) != 0u64) {
     val (f, s, e) = findAt(prog, hay, start, ws)
     return (f, e)
   }
   val anch = (props & PR_ANCHOR_START) != 0u64
-  if (start > hay.len || (anch && start > 0u64)) { return (false, 0u64) }
+  if (start > hay.len || (anch && start > 0u64) || lacksRequired(prog, hay, start)) { return (false, 0u64) }
   val e = dfaFwd(ws, prog, hay, start, anch, false)
   if (e == GIVE_UP) {
     val (f, s, e2) = pikeFind(prog, hay, start, ws)
@@ -203,7 +215,7 @@ fun findEndAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64
 // The number of matches find_iter reports. Without empty matches the iteration needs only
 // match ends: each search starts where the last match ended.
 fun countMatches(prog: &Bytes, hay: &Bytes, ws: &mut Bytes): U64 {
-  if (prog.len < P_DYN) { return 0u64 }
+  if (prog.len < P_DYN || lacksRequired(prog, hay, 0u64)) { return 0u64 }
   val minLen = ph(prog, H_MINLEN)
   // (NONE32: regex-syntax's None, which an alternation branch that never matches gives
   // even when other branches match the empty string)
@@ -217,6 +229,12 @@ fun countMatches(prog: &Bytes, hay: &Bytes, ws: &mut Bytes): U64 {
       return if (f) { 1u64 } else { 0u64 }
     }
     if ((props & PR_CLASSRUN) != 0u64) { return runCount(ws, prog, hay, 0u64) }
+    if ((props & PR_UCRUN) != 0u64) { return ucRunCount(prog, hay, 0u64) }
+    if ((props & PR_LITERAL) != 0u64) {
+      // one literal: its occurrences counted in one scan
+      val off = ph(prog, H_PFOFF)
+      return countNeedle(hay, 0u64, prog, off +% PF_HDR, rd32(prog, off +% 4u64), rd32(prog, off +% 8u64), rd32(prog, off +% 12u64), false)
+    }
     if ((props & PR_WORDRUN) != 0u64) { return wordRunCount(ws, prog, hay, 0u64) }
     if ((props & PR_LITSET) != 0u64) {
       // an alternation of literals counted by Teddy in one scan

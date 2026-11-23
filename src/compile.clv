@@ -26,6 +26,7 @@ fun progHash(p: &Bytes, used: U64): U64 {
 // the program (its prefix of p), or an error.
 fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   if (p.len < COMPILE_SIZE) { return rxErr(E_BUFFER) }
+  u8Forget(p)
   val root = parse(p, pat, flags0)
   if (isErr(root)) { return root }
   for (k in H_IOFF until HDR_SIZE) { wr8(p, k, 0u64) }
@@ -79,7 +80,15 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   if (((flooks | rlooks) & LOOK_UWORD_BITS) != 0u64) { props = props | PR_UWORD }
   if (uw) { props = props | PR_UWDFA }
   wr32(p, H_RUNREST, NONE32)
-  if (classRunNode(p, root)) {
+  if (ucRunNode(p, root)) {
+    // a Unicode class repeated: its membership after the program's sections
+    val sz = ucRunBuild(p, root, used)
+    if (sz > 0u64) {
+      props = props | PR_UCRUN
+      wr32(p, H_UROFF, used)
+      used = used +% sz
+    }
+  } else if (classRunNode(p, root)) {
     props = props | PR_CLASSRUN
     runHeader(p, root)
   } else {
@@ -99,6 +108,12 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
     }
   }
   props = props | prefilterProps(p, root, pfoff, pflen)
+  // without a fast prefilter: a byte every match contains, looked for once per search
+  if (!pfFast(p, pfoff) && (props & (PR_LITERAL | PR_LITSET | PR_CLASSRUN | PR_WORDRUN | PR_REV_INNER)) == 0u64) {
+    val rb = requiredByte(p, root)
+    wr32(p, H_REQBYTE, rb)
+    if (rb != 0u64) { props = props | PR_REQBYTE }
+  }
   wr64(p, H_MAGIC, PROG_MAGIC)
   wr64(p, H_USED, used)
   wr64(p, H_ID, 0u64)
@@ -132,7 +147,7 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
     if (opn > 1u64) {
       wr32(p, H_OPOFF, used)
       wr32(p, H_OPN, opn)
-      used = used +% opn *% ((1u64 << (stride2 & 15u64)) +% 1u64) *% 8u64
+      used = used +% opn *% (ncls +% 1u64) *% 8u64
       wr64(p, H_USED, used)
     }
   }
@@ -146,6 +161,7 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
 // scratch (free once the NFAs are built).
 fun nfaHasEmpty(p: &mut Bytes, foff: U64, nf: U64, start: U64): Bool {
   if (nf > MAX_NFA) { return true }
+  u8Forget(p)
   val seen = U8_HASH
   val stk = U8_DTRANS
   fillBytes(p, seen, nf, 0u8)
@@ -174,6 +190,40 @@ fun nfaHasEmpty(p: &mut Bytes, foff: U64, nf: U64, start: U64): Bool {
     }
   }
   false
+}
+
+// A byte every match contains, + 1 (0: none): a literal byte of the top concatenation (or of
+// a literal string there, or of an element repeated at least once, through captures), the
+// rarest by byteRank. (Every element of a concatenation takes part in every match.)
+fun requiredByte(p: &Bytes, root: U64): U64 {
+  val top = uncapture(p, root)
+  val one = hKind(p, top) != H_CAT
+  val cnt = if (one) { 1u64 } else { hB(p, top) }
+  var best = 0u64
+  var bestRank = 256u64
+  var i = 0u64
+  while (i < cnt && i < 4096u64) decreases (4096u64 - i) {
+    var e = uncapture(p, if (one) { top } else { hChild(p, top, i) })
+    if (hKind(p, e) == H_REP && hA(p, e) > 0u64) { e = uncapture(p, hC(p, e)) }
+    val k = hKind(p, e)
+    if (k == H_LIT) {
+      val b = hA(p, e) & 255u64
+      if (byteRank(b) < bestRank) { best = b + 1u64; bestRank = byteRank(b) }
+    } else if (k == H_CAT) {
+      var j = 0u64
+      val m = hB(p, e)
+      while (j < m && j < 64u64) decreases (64u64 - j) {
+        val c = hChild(p, e, j)
+        if (hKind(p, c) == H_LIT) {
+          val b = hA(p, c) & 255u64
+          if (byteRank(b) < bestRank) { best = b + 1u64; bestRank = byteRank(b) }
+        }
+        j = j + 1u64
+      }
+    }
+    i = i + 1u64
+  }
+  best
 }
 
 // Header fields of a program, 0 when it is not one (callers check progOk first).
@@ -216,7 +266,12 @@ fun progOk(prog: &Bytes): Bool {
   val opn = ph(prog, H_OPN)
   if (opn > 0u64) {
     val opoff = ph(prog, H_OPOFF)
-    if (opn > OP_MAX_STATES || opoff > used || opn *% ((1u64 << s2) +% 1u64) *% 8u64 > used - opoff) { return false }
+    if (opn > OP_MAX_STATES || opoff > used || opn *% (ncls +% 1u64) *% 8u64 > used - opoff) { return false }
+  }
+  if ((ph(prog, H_PROPS) & PR_UCRUN) != 0u64) {
+    val uo = ph(prog, H_UROFF)
+    val un = ph(prog, H_URN)
+    if (un > UR_MAX || uo > used || UR_BMP + un *% 8u64 > used - uo) { return false }
   }
   if ((ph(prog, H_PROPS) & PR_UWDFA) != 0u64) {
     val uwb = ph(prog, H_UWBASE)

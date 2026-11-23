@@ -262,3 +262,171 @@ fun runCount(ws: &Bytes, prog: &Bytes, hay: &Bytes, start: U64): U64 {
   }
   c
 }
+
+// ---------------------------------------------------------------- Unicode class runs
+
+// A Unicode class repeated greedily at least once (\w+, \p{L}+, \d{2,}, \S+ in Unicode
+// mode): a match is the first run of member characters at least `min` long, its first
+// `max` characters (bounds count characters). Membership: a bitmap of the BMP (8 KiB) and the
+// ranges past it, in the program (H_UROFF, H_URN of them). A byte that does not start the
+// encoding of a scalar value (invalid UTF-8) is never a member, as in the class's automaton.
+// No look-arounds, no captures, no empty matches.
+
+const UR_BMP: U64 = 8192u64
+const UR_MAX: U64 = 4096u64
+
+// (only for classes dense in text, with ASCII letters or the space: scanning character by
+// character beats a lazy DFA where most characters are members; for sparse classes such as
+// \p{Greek} or \d the DFA skips non-members faster)
+fun ucRunNode(p: &Bytes, root: U64): Bool {
+  if (hKind(p, root) != H_REP || !hGreedy(p, root) || hA(p, root) == 0u64 || hKind(p, hC(p, root)) != H_UCLASS) { return false }
+  val c = hC(p, root)
+  ucHas(p, hA(p, c), hB(p, c), 101u64) || ucHas(p, hA(p, c), hB(p, c), 32u64)
+}
+
+// Writes the membership section of the run class at `off`: its size (0 when the class has
+// more than UR_MAX ranges past the BMP).
+fun ucRunBuild(p: &mut Bytes, root: U64, off: U64): U64 {
+  val c = hC(p, root)
+  val a = hA(p, c)
+  val n = hB(p, c)
+  fillBytes(p, off, UR_BMP, 0u8)
+  var big = 0u64
+  var i = 0u64
+  while (i < n && i < UCLS_CAP) decreases (UCLS_CAP - i) {
+    val lo = scalarFrom(ucLo(p, a +% i))
+    val hi = scalarUpTo(ucHi(p, a +% i))
+    // the BMP part, word by word where whole words are in
+    var cp = lo
+    var fuel = 0x10000u64
+    while (cp <= hi && cp < 0x10000u64 && fuel > 0u64) decreases (fuel) {
+      fuel = fuel - 1u64
+      val w = off +% (cp >> 6) *% 8u64
+      if ((cp & 63u64) == 0u64 && hi >= cp +% 63u64) {
+        wr64(p, w, 0xFFFFFFFFFFFFFFFFu64)
+        cp = cp +% 64u64
+      } else {
+        wr64(p, w, rd64(p, w) | (1u64 << (cp & 63u64)))
+        cp = cp +% 1u64
+      }
+    }
+    if (hi >= 0x10000u64) {
+      if (big >= UR_MAX) { return 0u64 }
+      val l2 = if (lo < 0x10000u64) { 0x10000u64 } else { lo }
+      wr64(p, off +% UR_BMP +% big *% 8u64, (l2 << 32) | hi)
+      big = big +% 1u64
+    }
+    i = i + 1u64
+  }
+  wr32(p, H_URN, big)
+  wr32(p, H_RUNMIN, hA(p, root))
+  wr32(p, H_RUNMAX, hB(p, root))
+  UR_BMP +% big *% 8u64
+}
+
+// Is cp in the run class (section at off, nb ranges past the BMP)?
+inline fun ucRunHas(prog: &Bytes, off: U64, nb: U64, cp: U64): Bool {
+  if (cp < 0x10000u64) { return ((rd64(prog, off +% (cp >> 6) *% 8u64) >> (cp & 63u64)) & 1u64) != 0u64 }
+  var lo = 0u64
+  var hi = nb
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + (hi - lo) / 2u64
+    val e = rd64(prog, off +% UR_BMP +% mid *% 8u64)
+    if ((e & 0xFFFFFFFFu64) < cp) { lo = mid + 1u64 }
+    else if ((e >> 32) > cp) { hi = mid }
+    else { return true }
+  }
+  false
+}
+
+// The member character at hay[i..]: its length, 0 when there is none (a non-member, or a
+// byte that does not start a scalar value's encoding); the length to skip in the second.
+fun ucRunAt(prog: &Bytes, off: U64, nb: U64, a0: U64, a1: U64, hay: &Bytes, i: U64): (U64, U64) {
+  if (i >= hay.len) { return (0u64, 1u64) }
+  val b = hay[i].toU64()
+  if (b < 0x80u64) {
+    val w = if (b < 64u64) { a0 } else { a1 }
+    return (if (((w >> (b & 63u64)) & 1u64) != 0u64) { 1u64 } else { 0u64 }, 1u64)
+  }
+  val (cp, n) = decodeAt(hay, i, hay.len)
+  if (cp == CP_NONE) { return (0u64, 1u64) }
+  (if (ucRunHas(prog, off, nb, cp)) { n } else { 0u64 }, n)
+}
+
+// The leftmost-first match of a Unicode class run at or after `start`: (found, s, e).
+fun ucRunFind(prog: &Bytes, hay: &Bytes, start: U64): (Bool, U64, U64) {
+  val off = ph(prog, H_UROFF)
+  val nb = ph(prog, H_URN)
+  val mn = ph(prog, H_RUNMIN)
+  val mx = ph(prog, H_RUNMAX)
+  val a0 = rd64(prog, off)
+  val a1 = rd64(prog, off +% 8u64)
+  var i = start
+  var fuel = hay.len +% 1u64
+  while (fuel > 0u64 && i < hay.len) decreases (fuel) {
+    fuel = fuel - 1u64
+    val (m, skip) = ucRunAt(prog, off, nb, a0, a1, hay, i)
+    if (m == 0u64) { i = i +% skip }
+    else {
+      // the run from i: its characters, cut at max
+      val s = i
+      var e = i
+      var chars = 0u64
+      var f2 = hay.len +% 1u64
+      while (f2 > 0u64 && e < hay.len) decreases (f2) {
+        f2 = f2 - 1u64
+        if (mx != NONE32 && chars >= mx) { break }
+        val (m2, k2) = ucRunAt(prog, off, nb, a0, a1, hay, e)
+        if (m2 == 0u64) { break }
+        e = e +% m2
+        chars = chars +% 1u64
+      }
+      if (chars >= mn) { return (true, s, e) }
+      // too short: no match starts inside this run
+      i = if (e > i) { e } else { i +% 1u64 }
+    }
+  }
+  (false, 0u64, 0u64)
+}
+
+// find_iter's number of matches of a Unicode class run from `start`, in one scan.
+fun ucRunCount(prog: &Bytes, hay: &Bytes, start: U64): U64 {
+  val off = ph(prog, H_UROFF)
+  val nb = ph(prog, H_URN)
+  val mn = ph(prog, H_RUNMIN)
+  val mx = ph(prog, H_RUNMAX)
+  val a0 = rd64(prog, off)
+  val a1 = rd64(prog, off +% 8u64)
+  var c = 0u64
+  var i = start
+  var fuel = hay.len +% 1u64
+  while (fuel > 0u64 && i < hay.len) decreases (fuel) {
+    fuel = fuel - 1u64
+    val (m, skip) = ucRunAt(prog, off, nb, a0, a1, hay, i)
+    if (m == 0u64) { i = i +% skip }
+    else {
+      // the whole run's characters
+      var e = i
+      var chars = 0u64
+      var f2 = hay.len +% 1u64
+      while (f2 > 0u64 && e < hay.len) decreases (f2) {
+        f2 = f2 - 1u64
+        val (m2, k2) = ucRunAt(prog, off, nb, a0, a1, hay, e)
+        if (m2 == 0u64) { break }
+        e = e +% m2
+        chars = chars +% 1u64
+      }
+      if (chars >= mn) {
+        if (mx == NONE32 || chars <= mx) { c = c +% 1u64 }
+        else if (mx == 0u64) { return c }
+        else {
+          val full = chars / mx
+          val rest = chars % mx
+          c = c +% full +% (if (rest >= mn) { 1u64 } else { 0u64 })
+        }
+      }
+      i = if (e > i) { e } else { i +% 1u64 }
+    }
+  }
+  c
+}

@@ -70,6 +70,9 @@ const H_IPOOL: U64 = 164u64           // ... the reverse inner prefix NFA's
 const H_AFLAGS: U64 = 168u64          // the API flags beyond the scope flags (AF_*)
 const H_UWBASE: U64 = 172u64          // PR_UWDFA: the byte classes; classes UWBASE and UWBASE + 1
                                       // are the word markers, UWBASE + 2 = H_NCLS the end of input
+const H_REQBYTE: U64 = 176u64         // a byte every match contains, + 1 (0: none; search.clv)
+const H_UROFF: U64 = 180u64           // PR_UCRUN: the class's membership section (runs.clv)
+const H_URN: U64 = 184u64             // ... its ranges past the BMP
 const HDR_SIZE: U64 = 192u64
 
 const P_CLS: U64 = 192u64
@@ -90,16 +93,22 @@ const PR_UTF8EMPTY: U64 = 1024u64     // UTF-8 mode and the empty string can mat
                                       // inside a scalar value's encoding (regex-automata's utf8empty)
 const PR_UWORD: U64 = 2048u64         // Unicode word boundaries (the lazy DFAs quit past ASCII...
 const PR_UWDFA: U64 = 4096u64         // ... unless, as here, they decide them on UTF-8: dfa.clv)
+const PR_REQBYTE: U64 = 8192u64       // H_REQBYTE holds a byte every match contains
+const PR_UCRUN: U64 = 16384u64        // a Unicode class repeated greedily: matches are runs (runs.clv)
 
 const NONE32: U64 = 0xFFFFFFFFu64
 
 const NFA_STATE: U64 = 16u64
 const BMP_SIZE: U64 = 32u64
-const FINAL_MAX: U64 = P_DYN + MAX_BMP * BMP_SIZE + 3u64 * MAX_NFA * NFA_STATE + 2u64 * PF_MAX + 147456u64
+// (three NFAs at most: forward, reverse, reverse inner prefix; each its states and its pool
+// of sparse transitions, UPOOL_CAP at most)
+// (and the one-pass DFA: OP_MAX_BYTES of transitions, a word per state for its matches)
+// (and a Unicode class run's membership: an 8 KiB bitmap and UR_MAX ranges)
+const FINAL_MAX: U64 = P_DYN + MAX_BMP * BMP_SIZE + 3u64 * (MAX_NFA * NFA_STATE + UPOOL_CAP * 8u64) + 2u64 * PF_MAX + 1064960u64 + 40960u64
 
 // ---------------------------------------------------------------- compile scratch
 
-const S_BASE: U64 = 2359296u64        // 2.25 MiB, above FINAL_MAX
+const S_BASE: U64 = 4718592u64        // 4.5 MiB, above FINAL_MAX (law layout_fits)
 const S_SLOTS: U64 = S_BASE           // the compiler's state slots (SL_*), 64 U64s
 const S_HIR: U64 = S_BASE + 512u64
 const HIR_NODE: U64 = 32u64
@@ -218,3 +227,7 @@ const W_SS2: U64 = W_SS1 + MAX_NFA * 8u64
 const W_STK: U64 = W_SS2 + MAX_NFA * 8u64     // closure stack: 2 * MAX_NFA U32 (+ slot restores)
 const W_PIKE: U64 = W_STK + MAX_NFA * 16u64   // PikeVM (pikevm.clv): sized by the program
 const WS_FIXED: U64 = W_PIKE
+
+// The largest program ends below the compile scratch, and the scratch ends at COMPILE_SIZE.
+law layout_fits(x: U64): FINAL_MAX <= S_BASE && S_UPOOL + UPOOL_CAP * 8u64 == COMPILE_SIZE && S_LIT + S_LIT_SIZE <= S_URS
+  proof by bv

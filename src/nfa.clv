@@ -378,12 +378,12 @@ fun buildNfa(p: &mut Bytes, root: U64, base: U64, reverse: Bool): (U64, U64, U64
   (slot(p, SL_NSTATES), c0, u, slot(p, SL_LOOKS))
 }
 
-// The pool of the NFA just built goes right after its states (SL_NPOOL transitions), within
-// the room of MAX_NFA states. false when it does not fit.
+// The pool of the NFA just built goes right after its states (SL_NPOOL transitions, at most
+// UPOOL_CAP: the program's room for each NFA, FINAL_MAX). false when it does not fit.
 fun placePool(p: &mut Bytes): Bool {
   val n = slot(p, SL_NSTATES)
   val k = slot(p, SL_NPOOL)
-  if (n > MAX_NFA || k > UPOOL_CAP || n *% NFA_STATE +% k *% POOL_ENTRY > MAX_NFA * NFA_STATE) { return false }
+  if (n > MAX_NFA || k > UPOOL_CAP) { return false }
   moveDown(p, slot(p, SL_NBASE) +% n *% NFA_STATE, S_UPOOL, k *% POOL_ENTRY)
   true
 }
@@ -397,15 +397,26 @@ fun nfaNext(prog: &Bytes, sa: U64, boff: U64, pool: U64, b: U64): U64 {
   if (k == K_SPARSE) {
     val n = rd32(prog, sa +% 4u64)
     val first = pool +% rd32(prog, sa +% 8u64) *% POOL_ENTRY
-    // sorted: a binary search over the transitions
-    var lo = 0u64
     var hi = if (n > 256u64) { 256u64 } else { n }
+    if (b < 0x80u64) {
+      // ASCII sorts first: the first transition reaching b decides (a few predictable steps)
+      var i = 0u64
+      while (i < hi) decreases (hi - i) {
+        val e = rd64(prog, first +% i *% POOL_ENTRY)
+        if (((e >> 8) & 255u64) >= b) { return if ((e & 255u64) <= b) { e >> 32 } else { NONE32 } }
+        i = i + 1u64
+      }
+      return NONE32
+    }
+    // past ASCII: a binary search over the sorted transitions
+    var lo = 0u64
     while (lo < hi) decreases (hi - lo) {
       val mid = lo + (hi - lo) / 2u64
-      val e = first +% mid *% POOL_ENTRY
-      if (rd8(prog, e +% 1u64) < b) { lo = mid + 1u64 }
-      else if (rd8(prog, e) > b) { hi = mid }
-      else { return rd32(prog, e +% 4u64) }
+      // the entry in one load: lo, hi, -, next
+      val e = rd64(prog, first +% mid *% POOL_ENTRY)
+      if (((e >> 8) & 255u64) < b) { lo = mid + 1u64 }
+      else if ((e & 255u64) > b) { hi = mid }
+      else { return e >> 32 }
     }
   }
   NONE32
@@ -445,6 +456,53 @@ fun refine(p: &Bytes, cls: &mut Array<U64, 256>, size: &mut Array<U64, 256>, ncl
       size[c] = size[c] -% 1u64
       size[d] = size[d] +% 1u64
     }
+  }
+  next
+}
+
+// refine for the range [lo, hi], in O(hi - lo + 1): the classes of its bytes split when they
+// also have bytes outside it. cnt, mv and tl are work arrays (cnt 0 and mv NONE32 between
+// calls, restored before returning through the list tl of the classes touched); a split is
+// decided at a class's first byte, before any of its bytes moves.
+fun refineRange(cls: &mut Array<U64, 256>, size: &mut Array<U64, 256>, ncls: U64, lo: U64, hi: U64,
+    cnt: &mut Array<U64, 256>, mv: &mut Array<U64, 256>, tl: &mut Array<U64, 256>): U64 {
+  if (lo > hi || hi > 255u64) { return ncls }
+  var nt = 0u64
+  var b = lo
+  while (b <= hi) decreases (256u64 - b) {
+    val c = cls[b & 255u64] & 255u64
+    if (cnt[c] == 0u64) {
+      tl[nt & 255u64] = c
+      nt = nt +% 1u64
+    }
+    cnt[c] = cnt[c] +% 1u64
+    b = b + 1u64
+  }
+  var next = ncls
+  b = lo
+  while (b <= hi) decreases (256u64 - b) {
+    val c = cls[b & 255u64] & 255u64
+    if (mv[c] == NONE32) {
+      if (cnt[c] < size[c] && next < 256u64) {
+        mv[c] = next
+        size[next & 255u64] = 0u64
+        next = next + 1u64
+      } else { mv[c] = 512u64 }
+    }
+    val d = mv[c]
+    if (d < 256u64) {
+      cls[b & 255u64] = d
+      size[c] = size[c] -% 1u64
+      size[d & 255u64] = size[d & 255u64] +% 1u64
+    }
+    b = b + 1u64
+  }
+  var i = 0u64
+  while (i < nt && i < 256u64) decreases (256u64 - i) {
+    val c = tl[i] & 255u64
+    cnt[c] = 0u64
+    mv[c] = NONE32
+    i = i + 1u64
   }
   next
 }
@@ -501,6 +559,9 @@ fun byteClasses(p: &mut Bytes, base: U64, nf: U64, boff: U64, looks: U64, uw: Bo
   // the byte ranges already refined by (a range refines once: sparse states repeat a few
   // ranges many times), a bit per (lo, hi) in the UTF-8 compiler's in-degree scratch
   fillBytes(p, RANGE_SEEN, 8192u64, 0u8)
+  var cnt = [0u64; 256]
+  var mv = [NONE32; 256]
+  var tl = [0u64; 256]
   for (id in 0u64 until nf) {
     if (ncls < 256u64) {
       val at = base +% id *% NFA_STATE
@@ -510,22 +571,22 @@ fun byteClasses(p: &mut Bytes, base: U64, nf: U64, boff: U64, looks: U64, uw: Bo
         val hi = rd8(p, at +% 2u64)
         if (rangeFirst(p, lo, hi)) {
           if (lo == hi) { ncls = isolate(cls, size, ncls, lo) }
-          else if (!(lo == 0u64 && hi == 255u64)) { ncls = refine(p, cls, size, ncls, NONE32, lo, hi) }
+          else if (!(lo == 0u64 && hi == 255u64)) { ncls = refineRange(cls, size, ncls, lo, hi, cnt, mv, tl) }
         }
       } else if (k == K_CLASS) {
         ncls = refine(p, cls, size, ncls, boff +% rd32(p, at +% 8u64) *% BMP_SIZE, 0u64, 0u64)
       } else if (k == K_SPARSE) {
         val c = rd32(p, at +% 4u64)
         val first = pool +% rd32(p, at +% 8u64) *% POOL_ENTRY
-        for (i in 0u64 until 256u64) {
-          if (i < c && ncls < 256u64) {
-            val lo = rd8(p, first +% i *% POOL_ENTRY)
-            val hi = rd8(p, first +% i *% POOL_ENTRY +% 1u64)
-            if (rangeFirst(p, lo, hi)) {
-              if (lo == hi) { ncls = isolate(cls, size, ncls, lo) }
-              else if (!(lo == 0u64 && hi == 255u64)) { ncls = refine(p, cls, size, ncls, NONE32, lo, hi) }
-            }
+        var i = 0u64
+        while (i < c && i < 256u64 && ncls < 256u64) decreases (256u64 - i) {
+          val lo = rd8(p, first +% i *% POOL_ENTRY)
+          val hi = rd8(p, first +% i *% POOL_ENTRY +% 1u64)
+          if (rangeFirst(p, lo, hi)) {
+            if (lo == hi) { ncls = isolate(cls, size, ncls, lo) }
+            else if (!(lo == 0u64 && hi == 255u64)) { ncls = refineRange(cls, size, ncls, lo, hi, cnt, mv, tl) }
           }
+          i = i + 1u64
         }
       }
     }
