@@ -1,0 +1,121 @@
+package jpeg
+
+// The bit reader of an entropy-coded segment (ISO/IEC 10918-1 F.2.2.5, B.1.1.5).
+//
+// State, held in the caller's locals:
+//   bb    64 bits, the next bit of the stream at bit 63
+//   nb    how many of them are valid (0..64)
+//   ip    the position of the next source byte to load
+//   over  how many zero bytes were fed in after the data ended (at a marker or at `end`)
+//
+// A refill is asked for when nb < 32 and leaves nb >= 57. The fast path loads 8 bytes
+// big-endian; when none of them is 0xFF (one word test) it ORs them in below the valid
+// bits and advances by the whole bytes that fit. The bits of the last, partial byte lie
+// below the valid ones; they are the stream's next bits, so the next refill ORs the same
+// values over them. The slow path goes byte by byte: it clears what lies below the valid
+// bits, takes 0xFF 0x00 as the byte 0xFF, and stops at a marker (0xFF and a byte that is
+// not 0), leaving ip on its 0xFF and feeding zero bytes, which `over` counts.
+//
+// Bits are consumed in order and the fed zeros come last, so a decoder used a fed bit
+// exactly when nb < 8 * over afterwards (`pastEnd`); the scan decoders test that once a
+// block. At the end of a scan or restart interval the real bits left must be fewer than 8
+// (the padding of the last byte): `leftover` gives them.
+
+const OVER_CAP: U64 = 255u64
+
+// Is some byte of w 0xFF? (The zero-byte test of ~w; exact, no false positives.)
+inline fun hasFF(w: U64): Bool = ((~w -% 0x0101010101010101u64) & w & 0x8080808080808080u64) != 0u64
+
+// The slow refill: (bb, nb, ip, over) with nb >= 57.
+fun refillSlow(src: &Bytes, end: U64, bb0: U64, nb0: U64, ip0: U64, over0: U64): (U64, U64, U64, U64) {
+  var nb = if (nb0 > 64u64) { 64u64 } else { nb0 }
+  var bb = if (nb == 0u64) { 0u64 } else { bb0 & (0xFFFFFFFFFFFFFFFFu64 << (64u64 - nb)) }
+  var ip = ip0
+  var over = if (over0 > OVER_CAP) { OVER_CAP } else { over0 }
+  for (j in 0u64 until 8u64) {
+    if (nb <= 56u64) {
+      var byte = 0u64
+      if (ip < end && end <= src.len) {
+        val b = src[ip].toU64()
+        if (b != 0xFFu64) {
+          byte = b
+          ip = ip + 1u64
+        } else if (end - ip >= 2u64 && src[ip + 1u64] == 0u8) {
+          byte = 0xFFu64
+          ip = ip + 2u64
+        } else if (over < OVER_CAP) { over = over + 1u64 }
+      } else if (over < OVER_CAP) { over = over + 1u64 }
+      bb = bb | (byte << (56u64 - nb))
+      nb = nb + 8u64
+    }
+  }
+  (bb, nb, ip, over)
+}
+
+// Refill when fewer than 32 bits are valid.
+inline fun refill(src: &Bytes, end: U64, bb: &mut U64, nb: &mut U64, ip: &mut U64, over: &mut U64) {
+  if (nb < 32u64) {
+    var fast = false
+    if (end <= src.len && ip <= end && end - ip >= 8u64) {
+      val w = src.loadBe64(ip)
+      if (!hasFF(w)) {
+        val k = (64u64 - nb) >> 3
+        bb = bb | (w >> nb)
+        ip = ip + k
+        nb = nb + (k << 3)
+        fast = true
+      }
+    }
+    if (!fast) {
+      val (b2, n2, i2, o2) = refillSlow(src, end, bb, nb, ip, over)
+      bb = b2
+      nb = n2
+      ip = i2
+      over = o2
+    }
+  }
+}
+
+// Did the decoder consume a bit that was not in the data?
+inline fun pastEnd(nb: U64, over: U64): Bool = nb < (over << 3)
+
+// The real bits left in the buffer (after !pastEnd).
+inline fun leftover(nb: U64, over: U64): U64 = nb -% (over << 3)
+
+// EXTEND (F.2.2.1, Figure F.12) of the s-bit value v (v < 2^s, s <= 16): v when its top bit
+// is set, else v - (2^s - 1). As a 64-bit two's-complement word. The specification.
+fun extendSpec(v: U64, s: U64): U64 =
+  if (s == 0u64) { 0u64 } else if (v < (1u64 << ((s -% 1u64) & 63u64))) { v -% ((1u64 << (s & 63u64)) -% 1u64) } else { v }
+
+// The same without a branch, from the bit buffer whose top s bits are the value: the bits,
+// plus 1 - 2^s when the top bit is clear (the mask term is 0 for s = 0).
+inline fun extendTop(bb: U64, s: U64): U64 {
+  val v = (bb >> 1) >> (63u64 -% (s & 63u64) & 63u64)
+  val neg = ((bb >> 63) -% 1u64) & ((0xFFFFFFFFFFFFFFFFu64 << (s & 63u64)) +% 1u64)
+  v +% neg
+}
+
+// extendTop of a buffer is EXTEND of its top s bits.
+law extend_branch_free(bb: U64, s: U64): !(s <= 16u64) ||
+    extendTop(bb, s) == extendSpec(if (s == 0u64) { 0u64 } else { bb >> ((64u64 -% s) & 63u64) }, s)
+  proof by bv
+
+// EXTEND gives a value of magnitude below 2^s: as a 16-bit word, for s <= 15, it is a
+// coefficient that fits (the decoder stores 16 bits).
+law extend_range(v: U64, s: U64): !(s >= 1u64 && s <= 15u64 && v < (1u64 << (s & 63u64))) ||
+    (extendSpec(v, s) +% 32767u64 <= 65534u64 && extendSpec(v, s) != 0u64)
+  proof by bv
+
+// The fast refill's arithmetic: with nb < 32 valid bits it adds k = (64 - nb) / 8 whole
+// bytes, leaving 57..64 valid bits, and the bytes fit the 8 that were loaded.
+law refill_fast_count(nb: U64): !(nb < 32u64) ||
+    (((64u64 - nb) >> 3) >= 4u64 && ((64u64 - nb) >> 3) <= 8u64 &&
+     nb + (((64u64 - nb) >> 3) << 3) >= 57u64 && nb + (((64u64 - nb) >> 3) << 3) <= 64u64)
+  proof by bv
+
+// hasFF is exact on every byte position.
+law has_ff_exact(w: U64): hasFF(w) ==
+    ((w & 0xFFu64) == 0xFFu64 || ((w >> 8) & 0xFFu64) == 0xFFu64 || ((w >> 16) & 0xFFu64) == 0xFFu64 ||
+     ((w >> 24) & 0xFFu64) == 0xFFu64 || ((w >> 32) & 0xFFu64) == 0xFFu64 || ((w >> 40) & 0xFFu64) == 0xFFu64 ||
+     ((w >> 48) & 0xFFu64) == 0xFFu64 || ((w >> 56) & 0xFFu64) == 0xFFu64)
+  proof by bv

@@ -1,0 +1,183 @@
+package jpeg
+
+// The 8x8 inverse DCT: libjpeg's "accurate integer" IDCT (jidctint.c; Loeffler, Ligtenberg
+// and Moschytz, 13-bit constants) with the arithmetic of libjpeg-turbo's NEON version
+// (jidctint-neon.c), which is the reference of docs/DESIGN.md:
+//
+//   pass 1, on columns: 16-bit inputs, 16-bit wrapping sums of inputs, 16x16 -> 32-bit
+//     products, 32-bit sums, then (x + 2^10) >> 11 truncated to 16 bits
+//   pass 2, on rows: the same products and sums, then the high 16 bits of x, then
+//     (h + 2) >> 2 saturated to a signed byte, plus 128
+//
+// On coefficients an encoder can produce nothing wraps or saturates and this is jidctint.c's
+// result exactly; elsewhere it is still a fixed function of the block, the same in every
+// build.
+//
+// A block is 64 16-bit words in row-major order, already dequantized (wrapping, 16 bits).
+// Each pass runs its 8 one-dimensional transforms in the lanes of 16-bit vectors (the
+// products in two 32-bit halves); the block is transposed between and after the passes.
+
+const F_0_541: U32 = 4433u32
+const F_0_541_P_0_765: U32 = 10703u32
+const F_0_541_M_1_847: U32 = 0xFFFFD630u32      // -10704
+const F_1_175: U32 = 9633u32
+const F_1_175_M_1_961: U32 = 0xFFFFE6DCu32      // -6436
+const F_1_175_M_0_390: U32 = 6437u32
+const F_0_298_M_0_899: U32 = 0xFFFFECC1u32      // -4927
+const F_2_053_M_2_562: U32 = 0xFFFFEFB0u32      // -4176
+const F_3_072_M_2_562: U32 = 4177u32
+const F_1_501_M_0_899: U32 = 4926u32
+const F_N_0_899: U32 = 0xFFFFE333u32            // -7373
+const F_N_2_562: U32 = 0xFFFFADFDu32            // -20995
+
+// The low / high four lanes of v, sign-extended to 32 bits.
+inline fun sxLo(v: Vec<U16, 8>): Vec<U32, 4> = sar(Vec<U32, 4>.from(v.shuffle(0, 0, 1, 1, 2, 2, 3, 3)), 16)
+inline fun sxHi(v: Vec<U16, 8>): Vec<U32, 4> = sar(Vec<U32, 4>.from(v.shuffle(4, 4, 5, 5, 6, 6, 7, 7)), 16)
+
+inline fun k(c: U32): Vec<U32, 4> = Vec<U32, 4>.splat(c)
+
+// One-dimensional transform of four lanes. a1..a7 are the inputs 1, 2, 3, 5, 6, 7; s04 and
+// d04 are inputs 0 + 4 and 0 - 4, z3 = input 7 + input 3 and z4 = input 5 + input 1, each
+// formed in 16 bits and sign-extended. The eight outputs before descaling.
+inline fun idctLanes(a1: Vec<U32, 4>, a2: Vec<U32, 4>, a3: Vec<U32, 4>, a5: Vec<U32, 4>, a6: Vec<U32, 4>, a7: Vec<U32, 4>,
+    s04: Vec<U32, 4>, d04: Vec<U32, 4>, z3s: Vec<U32, 4>, z4s: Vec<U32, 4>)
+    : (Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>) {
+  // even part
+  val e2 = a2 *% k(F_0_541) +% a6 *% k(F_0_541_M_1_847)
+  val e3 = a2 *% k(F_0_541_P_0_765) +% a6 *% k(F_0_541)
+  val e0 = s04 << 13
+  val e1 = d04 << 13
+  val t10 = e0 +% e3
+  val t13 = e0 -% e3
+  val t11 = e1 +% e2
+  val t12 = e1 -% e2
+  // odd part
+  val z3 = z3s *% k(F_1_175_M_1_961) +% z4s *% k(F_1_175)
+  val z4 = z3s *% k(F_1_175) +% z4s *% k(F_1_175_M_0_390)
+  val o0 = a7 *% k(F_0_298_M_0_899) +% a1 *% k(F_N_0_899) +% z3
+  val o1 = a5 *% k(F_2_053_M_2_562) +% a3 *% k(F_N_2_562) +% z4
+  val o2 = a3 *% k(F_3_072_M_2_562) +% a5 *% k(F_N_2_562) +% z3
+  val o3 = a1 *% k(F_1_501_M_0_899) +% a7 *% k(F_N_0_899) +% z4
+  (t10 +% o3, t11 +% o2, t12 +% o1, t13 +% o0, t13 -% o0, t12 -% o1, t11 -% o2, t10 -% o3)
+}
+
+// Pass 1's descale of the two halves of an output: (x + 1024) >> 11, the low 16 bits.
+inline fun descale1(lo: Vec<U32, 4>, hi: Vec<U32, 4>): Vec<U16, 8> {
+  val r = Vec<U32, 4>.splat(1024u32)
+  shuffle2(Vec<U16, 8>.from(sar(lo +% r, 11)), Vec<U16, 8>.from(sar(hi +% r, 11)), 0, 2, 4, 6, 8, 10, 12, 14)
+}
+
+// Pass 2's: the high 16 bits, then (h + 2) >> 2 saturated to -128..127, plus 128: a sample
+// in the low byte of each lane.
+inline fun descale2(lo: Vec<U32, 4>, hi: Vec<U32, 4>): Vec<U16, 8> {
+  val h = shuffle2(Vec<U16, 8>.from(lo), Vec<U16, 8>.from(hi), 1, 3, 5, 7, 9, 11, 13, 15)
+  val y = sar(addSatS(h, Vec<U16, 8>.splat(2u16)), 2)
+  val c = minS(maxS(y, Vec<U16, 8>.splat(0xFF80u16)), Vec<U16, 8>.splat(127u16))
+  c +% Vec<U16, 8>.splat(128u16)
+}
+
+// The transpose of the 8x8 matrix whose rows are r0..r7.
+inline fun transpose8(r0: Vec<U16, 8>, r1: Vec<U16, 8>, r2: Vec<U16, 8>, r3: Vec<U16, 8>, r4: Vec<U16, 8>, r5: Vec<U16, 8>,
+    r6: Vec<U16, 8>, r7: Vec<U16, 8>)
+    : (Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>) {
+  // 16-bit zips: a01l = r0[0] r1[0] r0[1] r1[1] ..
+  val a01l = Vec<U32, 4>.from(shuffle2(r0, r1, 0, 8, 1, 9, 2, 10, 3, 11))
+  val a01h = Vec<U32, 4>.from(shuffle2(r0, r1, 4, 12, 5, 13, 6, 14, 7, 15))
+  val a23l = Vec<U32, 4>.from(shuffle2(r2, r3, 0, 8, 1, 9, 2, 10, 3, 11))
+  val a23h = Vec<U32, 4>.from(shuffle2(r2, r3, 4, 12, 5, 13, 6, 14, 7, 15))
+  val a45l = Vec<U32, 4>.from(shuffle2(r4, r5, 0, 8, 1, 9, 2, 10, 3, 11))
+  val a45h = Vec<U32, 4>.from(shuffle2(r4, r5, 4, 12, 5, 13, 6, 14, 7, 15))
+  val a67l = Vec<U32, 4>.from(shuffle2(r6, r7, 0, 8, 1, 9, 2, 10, 3, 11))
+  val a67h = Vec<U32, 4>.from(shuffle2(r6, r7, 4, 12, 5, 13, 6, 14, 7, 15))
+  // 32-bit zips: b0 = columns 0 and 1 of rows 0..3
+  val b0 = Vec<U64, 2>.from(shuffle2(a01l, a23l, 0, 4, 1, 5))
+  val b1 = Vec<U64, 2>.from(shuffle2(a01l, a23l, 2, 6, 3, 7))
+  val b2 = Vec<U64, 2>.from(shuffle2(a01h, a23h, 0, 4, 1, 5))
+  val b3 = Vec<U64, 2>.from(shuffle2(a01h, a23h, 2, 6, 3, 7))
+  val b4 = Vec<U64, 2>.from(shuffle2(a45l, a67l, 0, 4, 1, 5))
+  val b5 = Vec<U64, 2>.from(shuffle2(a45l, a67l, 2, 6, 3, 7))
+  val b6 = Vec<U64, 2>.from(shuffle2(a45h, a67h, 0, 4, 1, 5))
+  val b7 = Vec<U64, 2>.from(shuffle2(a45h, a67h, 2, 6, 3, 7))
+  // 64-bit zips
+  (Vec<U16, 8>.from(shuffle2(b0, b4, 0, 2)), Vec<U16, 8>.from(shuffle2(b0, b4, 1, 3)),
+   Vec<U16, 8>.from(shuffle2(b1, b5, 0, 2)), Vec<U16, 8>.from(shuffle2(b1, b5, 1, 3)),
+   Vec<U16, 8>.from(shuffle2(b2, b6, 0, 2)), Vec<U16, 8>.from(shuffle2(b2, b6, 1, 3)),
+   Vec<U16, 8>.from(shuffle2(b3, b7, 0, 2)), Vec<U16, 8>.from(shuffle2(b3, b7, 1, 3)))
+}
+
+// The 8 bytes of a row of samples (the low bytes of p's lanes) to out[off .. off + 8).
+inline fun storeRow(out: &mut Bytes, off: U64, p: Vec<U16, 8>) {
+  val b = Vec<U8, 16>.from(p)
+  val n = b.shuffle(0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14)
+  out.storeLe64(off, Vec<U64, 2>.from(n).lane(0))
+}
+
+// The IDCT of blk to the 8x8 samples at out[off + r * stride + c]. Does nothing unless the
+// eight rows are inside out.
+fun idctFull(out: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>) {
+  if (stride > 0x100000u64 || off > out.len || out.len - off < 7u64 * stride + 8u64) { return }
+  val r0 = Vec<U16, 8>.load(blk, 0u64)
+  val r1 = Vec<U16, 8>.load(blk, 8u64)
+  val r2 = Vec<U16, 8>.load(blk, 16u64)
+  val r3 = Vec<U16, 8>.load(blk, 24u64)
+  val r4 = Vec<U16, 8>.load(blk, 32u64)
+  val r5 = Vec<U16, 8>.load(blk, 40u64)
+  val r6 = Vec<U16, 8>.load(blk, 48u64)
+  val r7 = Vec<U16, 8>.load(blk, 56u64)
+  // pass 1: lanes are columns
+  val s04 = r0 +% r4
+  val d04 = r0 -% r4
+  val z3 = r7 +% r3
+  val z4 = r5 +% r1
+  val (l0, l1, l2, l3, l4, l5, l6, l7) =
+    idctLanes(sxLo(r1), sxLo(r2), sxLo(r3), sxLo(r5), sxLo(r6), sxLo(r7), sxLo(s04), sxLo(d04), sxLo(z3), sxLo(z4))
+  val (h0, h1, h2, h3, h4, h5, h6, h7) =
+    idctLanes(sxHi(r1), sxHi(r2), sxHi(r3), sxHi(r5), sxHi(r6), sxHi(r7), sxHi(s04), sxHi(d04), sxHi(z3), sxHi(z4))
+  val (c0, c1, c2, c3, c4, c5, c6, c7) =
+    transpose8(descale1(l0, h0), descale1(l1, h1), descale1(l2, h2), descale1(l3, h3), descale1(l4, h4),
+               descale1(l5, h5), descale1(l6, h6), descale1(l7, h7))
+  // pass 2: lanes are rows
+  val t04 = c0 +% c4
+  val u04 = c0 -% c4
+  val y3 = c7 +% c3
+  val y4 = c5 +% c1
+  val (m0, m1, m2, m3, m4, m5, m6, m7) =
+    idctLanes(sxLo(c1), sxLo(c2), sxLo(c3), sxLo(c5), sxLo(c6), sxLo(c7), sxLo(t04), sxLo(u04), sxLo(y3), sxLo(y4))
+  val (n0, n1, n2, n3, n4, n5, n6, n7) =
+    idctLanes(sxHi(c1), sxHi(c2), sxHi(c3), sxHi(c5), sxHi(c6), sxHi(c7), sxHi(t04), sxHi(u04), sxHi(y3), sxHi(y4))
+  val (p0, p1, p2, p3, p4, p5, p6, p7) =
+    transpose8(descale2(m0, n0), descale2(m1, n1), descale2(m2, n2), descale2(m3, n3), descale2(m4, n4),
+               descale2(m5, n5), descale2(m6, n6), descale2(m7, n7))
+  storeRow(out, off, p0)
+  storeRow(out, off + stride, p1)
+  storeRow(out, off + 2u64 * stride, p2)
+  storeRow(out, off + 3u64 * stride, p3)
+  storeRow(out, off + 4u64 * stride, p4)
+  storeRow(out, off + 5u64 * stride, p5)
+  storeRow(out, off + 6u64 * stride, p6)
+  storeRow(out, off + 7u64 * stride, p7)
+}
+
+// The sample every position of a block gets when only its DC coefficient d (dequantized, 16
+// bits) is nonzero. Pass 1 gives column 0 the value d << 2 (16 bits) in every row, pass 2
+// the high half of that times 2^13, i.e. it >> 3; with every quantity offset to stay
+// unsigned: D = (d << 2) + 2^15, Y = ((D >> 3) + 2) >> 2 = y + 1024, sample = clamp(y + 128).
+inline fun dcSample(d: U64): U64 {
+  val dd = (((d << 2) & 0xFFFFu64) ^ 0x8000u64)
+  val y = ((dd >> 3) + 2u64) >> 2
+  if (y < 896u64) { 0u64 } else if (y > 1151u64) { 255u64 } else { y - 896u64 }
+}
+
+// A DC-only block: 64 copies of one sample.
+fun idctDc(out: &mut Bytes, off: U64, stride: U64, d: U64) {
+  if (stride > 0x100000u64 || off > out.len || out.len - off < 7u64 * stride + 8u64) { return }
+  val v = dcSample(d) *% 0x0101010101010101u64
+  out.storeLe64(off, v)
+  out.storeLe64(off + stride, v)
+  out.storeLe64(off + 2u64 * stride, v)
+  out.storeLe64(off + 3u64 * stride, v)
+  out.storeLe64(off + 4u64 * stride, v)
+  out.storeLe64(off + 5u64 * stride, v)
+  out.storeLe64(off + 6u64 * stride, v)
+  out.storeLe64(off + 7u64 * stride, v)
+}

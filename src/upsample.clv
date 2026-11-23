@@ -1,0 +1,133 @@
+package jpeg
+
+// Chroma upsampling (libjpeg's jdsample.c, the reference of docs/DESIGN.md). Each function
+// makes one full-resolution row of a component in a line buffer of the workspace, from one
+// or two of the component's sample rows in its strip. `n` is the component's width in
+// samples; rows are processed 16 samples a step, over n rounded up to 16 (strips and line
+// buffers have that room and 16 bytes before each row), and the two ends are then set by
+// their own formulas.
+//
+//   h2v1 fancy   out[2i] = (3 in[i] + in[i-1] + 1) >> 2, out[2i+1] = (3 in[i] + in[i+1] + 2) >> 2,
+//                out[0] = in[0], out[2n-1] = in[n-1]
+//   h1v2 fancy   out[i] = (3 near[i] + far[i] + bias) >> 2; bias 1 when far is the row above, else 2
+//   h2v2 fancy   s[i] = 3 near[i] + far[i]; out[2i] = (3 s[i] + s[i-1] + 8) >> 4,
+//                out[2i+1] = (3 s[i] + s[i+1] + 7) >> 4, out[0] = (4 s[0] + 8) >> 4,
+//                out[2n-1] = (4 s[n-1] + 7) >> 4
+//   box          out[x] = in[x / hx]
+
+inline fun widenLo(x: Vec<U8, 16>): Vec<U16, 8> =
+  Vec<U16, 8>.from(shuffle2(x, Vec<U8, 16>.splat(0u8), 0, 16, 1, 16, 2, 16, 3, 16, 4, 16, 5, 16, 6, 16, 7, 16))
+inline fun widenHi(x: Vec<U8, 16>): Vec<U16, 8> =
+  Vec<U16, 8>.from(shuffle2(x, Vec<U8, 16>.splat(0u8), 8, 16, 9, 16, 10, 16, 11, 16, 12, 16, 13, 16, 14, 16, 15, 16))
+// the low bytes of the lanes of lo, then of hi
+inline fun narrow(lo: Vec<U16, 8>, hi: Vec<U16, 8>): Vec<U8, 16> =
+  shuffle2(Vec<U8, 16>.from(lo), Vec<U8, 16>.from(hi), 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+inline fun zipLo(a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U8, 16> =
+  shuffle2(a, b, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+inline fun zipHi(a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U8, 16> =
+  shuffle2(a, b, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+
+inline fun roundUp16(n: U64): U64 = (n + 15u64) & 0xFFFFFFFFFFFFFFF0u64
+
+// Do the n samples at ws[s..], rounded up to 16 and with one byte before and 17 after, and
+// m bytes of output at ws[d..] lie inside ws?
+inline fun rowsFit(ws: &Bytes, s: U64, d: U64, nn: U64, m: U64): Bool =
+  s >= 1u64 && s <= ws.len && nn + 17u64 <= ws.len - s && d <= ws.len && m <= ws.len - d
+
+fun h2v1Fancy(ws: &mut Bytes, s: U64, d: U64, n: U64) {
+  if (n == 0u64 || n > 0x10000u64) { return }
+  val nn = roundUp16(n)
+  if (!rowsFit(ws, s, d, nn, 2u64 * nn)) { return }
+  val three = Vec<U16, 8>.splat(3u16)
+  val one = Vec<U16, 8>.splat(1u16)
+  val two = Vec<U16, 8>.splat(2u16)
+  var i = 0u64
+  while (i <= nn && nn - i >= 16u64 && rowsFit(ws, s, d, nn, 2u64 * nn)) decreases (nn - i) {
+    val cur = Vec<U8, 16>.loadLe(ws, s + i)
+    val prev = Vec<U8, 16>.loadLe(ws, s + i - 1u64)
+    val next = Vec<U8, 16>.loadLe(ws, s + i + 1u64)
+    val tl = widenLo(cur) *% three
+    val th = widenHi(cur) *% three
+    val ev = narrow((tl +% widenLo(prev) +% one) >> 2, (th +% widenHi(prev) +% one) >> 2)
+    val od = narrow((tl +% widenLo(next) +% two) >> 2, (th +% widenHi(next) +% two) >> 2)
+    zipLo(ev, od).storeLe(ws, d + 2u64 * i)
+    zipHi(ev, od).storeLe(ws, d + 2u64 * i + 16u64)
+    i = i + 16u64
+  }
+  ws[d] = ws[s]
+  ws[d + 2u64 * n - 1u64] = ws[s + n - 1u64]
+}
+
+fun h1v2Fancy(ws: &mut Bytes, s0: U64, s1: U64, d: U64, n: U64, bias: U64) {
+  if (n == 0u64 || n > 0x10000u64) { return }
+  val nn = roundUp16(n)
+  if (!rowsFit(ws, s0, d, nn, nn) || !rowsFit(ws, s1, d, nn, nn)) { return }
+  val three = Vec<U16, 8>.splat(3u16)
+  val bv = Vec<U16, 8>.splat((bias & 3u64).truncU16())
+  var i = 0u64
+  while (i <= nn && nn - i >= 16u64 && rowsFit(ws, s0, d, nn, nn) && rowsFit(ws, s1, d, nn, nn)) decreases (nn - i) {
+    val a = Vec<U8, 16>.loadLe(ws, s0 + i)
+    val b = Vec<U8, 16>.loadLe(ws, s1 + i)
+    narrow((widenLo(a) *% three +% widenLo(b) +% bv) >> 2, (widenHi(a) *% three +% widenHi(b) +% bv) >> 2).storeLe(ws, d + i)
+    i = i + 16u64
+  }
+}
+
+// the column sums 3 near + far of 8 samples
+inline fun colSum(a: Vec<U16, 8>, b: Vec<U16, 8>): Vec<U16, 8> = a *% Vec<U16, 8>.splat(3u16) +% b
+
+fun h2v2Fancy(ws: &mut Bytes, s0: U64, s1: U64, d: U64, n: U64) {
+  if (n < 2u64 || n > 0x10000u64) { return }
+  val nn = roundUp16(n)
+  if (!rowsFit(ws, s0, d, nn, 2u64 * nn) || !rowsFit(ws, s1, d, nn, 2u64 * nn)) { return }
+  val three = Vec<U16, 8>.splat(3u16)
+  val eight = Vec<U16, 8>.splat(8u16)
+  val seven = Vec<U16, 8>.splat(7u16)
+  var i = 0u64
+  while (i <= nn && nn - i >= 16u64 && rowsFit(ws, s0, d, nn, 2u64 * nn) && rowsFit(ws, s1, d, nn, 2u64 * nn)) decreases (nn - i) {
+    val a = Vec<U8, 16>.loadLe(ws, s0 + i)
+    val b = Vec<U8, 16>.loadLe(ws, s1 + i)
+    val ap = Vec<U8, 16>.loadLe(ws, s0 + i - 1u64)
+    val bp = Vec<U8, 16>.loadLe(ws, s1 + i - 1u64)
+    val an = Vec<U8, 16>.loadLe(ws, s0 + i + 1u64)
+    val bn = Vec<U8, 16>.loadLe(ws, s1 + i + 1u64)
+    val tl = colSum(widenLo(a), widenLo(b)) *% three
+    val th = colSum(widenHi(a), widenHi(b)) *% three
+    val ev = narrow((tl +% colSum(widenLo(ap), widenLo(bp)) +% eight) >> 4, (th +% colSum(widenHi(ap), widenHi(bp)) +% eight) >> 4)
+    val od = narrow((tl +% colSum(widenLo(an), widenLo(bn)) +% seven) >> 4, (th +% colSum(widenHi(an), widenHi(bn)) +% seven) >> 4)
+    zipLo(ev, od).storeLe(ws, d + 2u64 * i)
+    zipHi(ev, od).storeLe(ws, d + 2u64 * i + 16u64)
+    i = i + 16u64
+  }
+  val first = ws[s0].toU64() * 3u64 + ws[s1].toU64()
+  val last = ws[s0 + n - 1u64].toU64() * 3u64 + ws[s1 + n - 1u64].toU64()
+  ws[d] = ((first * 4u64 + 8u64) >> 4).truncU8()
+  ws[d + 2u64 * n - 1u64] = ((last * 4u64 + 7u64) >> 4).truncU8()
+}
+
+// Replication by hx (1..4) horizontally.
+fun boxRow(ws: &mut Bytes, s: U64, d: U64, n: U64, hx: U64) {
+  if (n == 0u64 || n > 0x10000u64 || hx == 0u64 || hx > 4u64) { return }
+  if (s > ws.len || n > ws.len - s || d > ws.len || n * hx > ws.len - d) { return }
+  for (i in 0u64 until n) {
+    val v = ws[s + i]
+    for (j in 0u64 until hx) { ws[d + i * hx + j] = v }
+  }
+}
+
+// The triangle filters' results are samples: the weights of each sum add up to its divisor,
+// so a sum of bytes shifted down is a byte (the vector code keeps the low byte of each lane).
+law h2v1_is_sample(a: U16, b: U16): !(a < 256u16 && b < 256u16) ||
+    (((a *% 3u16 +% b +% 1u16) >> 2) < 256u16 && ((a *% 3u16 +% b +% 2u16) >> 2) < 256u16)
+  proof by bv
+
+law h2v2_is_sample(a: U16, b: U16, c: U16, d: U16): !(a < 256u16 && b < 256u16 && c < 256u16 && d < 256u16) ||
+    ((((a *% 3u16 +% b) *% 3u16 +% (c *% 3u16 +% d) +% 8u16) >> 4) < 256u16 &&
+     (((a *% 3u16 +% b) *% 3u16 +% (c *% 3u16 +% d) +% 7u16) >> 4) < 256u16 &&
+     (((a *% 3u16 +% b) *% 4u16 +% 8u16) >> 4) < 256u16)
+  proof by bv
+
+// At the ends h2v2's 4 s rule is the general rule with the missing neighbor equal to s.
+law h2v2_edge_is_replication(a: U16, b: U16): !(a < 256u16 && b < 256u16) ||
+    (((a *% 3u16 +% b) *% 4u16 +% 8u16) >> 4) == (((a *% 3u16 +% b) *% 3u16 +% (a *% 3u16 +% b) +% 8u16) >> 4)
+  proof by bv

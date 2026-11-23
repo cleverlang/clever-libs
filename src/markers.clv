@@ -1,0 +1,323 @@
+package jpeg
+
+// The marker walk (ISO/IEC 10918-1 Annex B): SOI, then segments. `parseSegments` handles
+// everything between scans (tables, the frame header, application data) and stops after a
+// scan header or at EOI. The image's properties and the walk's state live in an
+// `Array<U64, 96>`:
+
+const I_POS: U64 = 0u64         // where the walk continues
+const I_W: U64 = 1u64           // image width
+const I_H: U64 = 2u64           // image height
+const I_NC: U64 = 3u64          // components in the frame: 1 or 3
+const I_SOF: U64 = 4u64         // the frame's marker code (0xC0, 0xC1, 0xC2), 0 before it
+const I_MAXH: U64 = 5u64        // the largest horizontal sampling factor
+const I_MAXV: U64 = 6u64
+const I_MCUW: U64 = 7u64        // MCUs per row of an interleaved scan
+const I_MCUH: U64 = 8u64        // MCU rows
+const I_RI: U64 = 9u64          // the restart interval in MCUs, 0 for none
+const I_JFIF: U64 = 10u64       // 1 after a JFIF APP0
+const I_ADOBE: U64 = 11u64      // 0, or 1 + the transform flag of an Adobe APP14
+const I_QDEF: U64 = 12u64       // bit id: quantization table id was defined
+const I_HDEF: U64 = 13u64       // bit htIndex: that Huffman table was defined
+const I_SCANS: U64 = 14u64      // scans seen
+const I_LATCHED: U64 = 15u64    // bit c: component c's quantization table was taken
+
+// component c (0..2): 8 slots from I_COMP + 8 c
+const I_COMP: U64 = 16u64
+const C_ID: U64 = 0u64          // its id in the frame header
+const C_H: U64 = 1u64           // sampling factors
+const C_V: U64 = 2u64
+const C_TQ: U64 = 3u64          // quantization table id
+const C_CW: U64 = 4u64          // its width in samples: ceil(W h / maxH)
+const C_CH: U64 = 5u64          // its height in samples
+const C_BW: U64 = 6u64          // its width in blocks: ceil(cw / 8)
+const C_BH: U64 = 7u64          // its height in blocks
+
+// the current scan
+const I_NS: U64 = 48u64         // components in the scan
+const I_SS: U64 = 49u64         // spectral selection start, end
+const I_SE: U64 = 50u64
+const I_AH: U64 = 51u64         // successive approximation: previous and current bit position
+const I_AL: U64 = 52u64
+// scan component i (0..2): 3 slots from I_SCOMP + 3 i: the component's index, Td, Ta
+const I_SCOMP: U64 = 56u64
+
+const INFO_N: U64 = 96u64
+
+// parseSegments' results besides the error codes (all below ERR_MAX)
+const R_SOS: U64 = 0x100u64     // a scan header was parsed; I_POS is the first byte of its data
+const R_EOI: U64 = 0x101u64     // EOI; I_POS is the byte after it
+
+const MAX_DIM: U64 = 65500u64   // libjpeg's JPEG_MAX_DIMENSION
+
+inline fun compSlot(c: U64, f: U64): U64 = I_COMP + ((c & 3u64) << 3) + (f & 7u64)
+inline fun scompSlot(i: U64, f: U64): U64 = I_SCOMP + (if (i > 2u64) { 2u64 } else { i }) * 3u64 + (if (f > 2u64) { 2u64 } else { f })
+
+inline fun ceilDiv(a: U64, b: U64): U64 = if (b == 0u64 || a > 0x100000000u64) { 0u64 } else { (a + (b - 1u64)) / b }
+
+// A checked segment: `len` is its length field, at src[pos + 2 .. pos + 4), for a marker at
+// src[pos]. It is valid when len >= 2 and the segment lies inside the n bytes.
+inline fun segmentOk(n: U64, pos: U64, len: U64): Bool = pos <= n && n - pos >= 4u64 && len >= 2u64 && len <= n - pos - 2u64
+
+// The walk makes progress and stays inside the data: after a valid segment the next
+// position is beyond the marker and its length field, and at most n.
+law segment_advances(n: U64, pos: U64, len: U64): !segmentOk(n, pos, len) ||
+    (pos +% 2u64 +% len >= pos +% 4u64 && pos +% 2u64 +% len <= n && pos +% 2u64 +% len > pos)
+  proof by bv
+
+// A 16-bit length field addresses at most 65535 bytes, so the segment's data [at, at + dl)
+// with at = pos + 4, dl = len - 2 ends exactly at the next marker.
+law segment_data_span(n: U64, pos: U64, len: U64): !segmentOk(n, pos, len) ||
+    ((pos +% 4u64) +% (len -% 2u64) == pos +% 2u64 +% len && len -% 2u64 <= n - (pos +% 4u64))
+  proof by bv
+
+// DQT (B.2.4.1): tables of 64 quantizers, 8 or 16 bits each, in zig-zag order.
+fun parseDqt(src: &Bytes, info: &mut Array<U64, 96>, ws: &mut Bytes, store: Bool, at: U64, dl: U64): U64 {
+  if (at > src.len || dl > src.len - at) { return ERR_TRUNCATED }
+  var p = 0u64
+  // each table takes at least 65 bytes
+  for (it in 0u64 until 5u64) {
+    if (p == dl) { return 0u64 }
+    val pt = src[at + p].toU64()
+    val prec = pt >> 4
+    val id = pt & 15u64
+    if (prec > 1u64 || id > 3u64) { return ERR_DQT }
+    val size = 1u64 + (64u64 << prec)
+    if (dl - p < size) { return ERR_SEGMENT_LENGTH }
+    for (k in 0u64 until 64u64) {
+      val q = if (prec == 0u64) { src[at + p + 1u64 + k].toU64() } else { src.loadBe16(at + p + 1u64 + 2u64 * k).toU64() }
+      if (q == 0u64) { return ERR_DQT }
+      if (store && ws.len >= W_FIXED) { ws.storeLe16(W_QT + (id << 7) + (k << 1), q.truncU16()) }
+    }
+    info[I_QDEF] = info[I_QDEF] | (1u64 << id)
+    p = p + size
+  }
+  if (p == dl) { 0u64 } else { ERR_SEGMENT_LENGTH }
+}
+
+// DHT (B.2.4.2): tables of 16 counts and their symbols.
+fun parseDht(src: &Bytes, info: &mut Array<U64, 96>, ws: &mut Bytes, store: Bool, at: U64, dl: U64): U64 {
+  if (at > src.len || dl > src.len - at) { return ERR_TRUNCATED }
+  var p = 0u64
+  // each table takes at least 17 bytes: at most 3855 in a segment
+  for (it in 0u64 until 3856u64) {
+    if (p == dl) { return 0u64 }
+    if (dl - p < 17u64) { return ERR_SEGMENT_LENGTH }
+    val tt = src[at + p].toU64()
+    val tc = tt >> 4
+    val th = tt & 15u64
+    if (tc > 1u64 || th > 3u64) { return ERR_DHT }
+    var total = 0u64
+    for (l in 0u64 until 16u64) { total = total + src[at + p + 1u64 + l].toU64() }
+    if (total > 256u64) { return ERR_DHT }
+    if (dl - p - 17u64 < total) { return ERR_SEGMENT_LENGTH }
+    val t = htIndex(tc, th)
+    if (store) {
+      val r = buildHuff(ws, src, at + p + 1u64, total, t)
+      if (r != 0u64) { return r }
+    }
+    info[I_HDEF] = info[I_HDEF] | (1u64 << t)
+    p = p + 17u64 + total
+  }
+  if (p == dl) { 0u64 } else { ERR_SEGMENT_LENGTH }
+}
+
+// SOFn (B.2.2) for n = 0, 1, 2: the frame.
+fun parseSof(src: &Bytes, info: &mut Array<U64, 96>, at: U64, dl: U64, m: U64): U64 {
+  if (at > src.len || dl > src.len - at) { return ERR_TRUNCATED }
+  if (info[I_SOF] != 0u64) { return ERR_SOF }
+  if (dl < 6u64) { return ERR_SEGMENT_LENGTH }
+  val prec = src[at].toU64()
+  val h = src.loadBe16(at + 1u64).toU64()
+  val w = src.loadBe16(at + 3u64).toU64()
+  val nc = src[at + 5u64].toU64()
+  if (prec == 12u64 || prec == 16u64) { return ERR_UNSUPPORTED }
+  if (prec != 8u64 || w == 0u64 || nc == 0u64) { return ERR_SOF }
+  if (h == 0u64) { return ERR_UNSUPPORTED }
+  if (dl != 6u64 + 3u64 * nc) { return ERR_SEGMENT_LENGTH }
+  if (nc == 2u64 || nc == 4u64) { return ERR_UNSUPPORTED }
+  if (nc != 1u64 && nc != 3u64) { return ERR_SOF }
+  // (a lone component is never interleaved: its sampling factors do not matter, A.2.2)
+  if (w > MAX_DIM || h > MAX_DIM) { return ERR_TOO_LARGE }
+  var maxH = 1u64
+  var maxV = 1u64
+  for (c in 0u64 until nc) {
+    val id = src[at + 6u64 + 3u64 * c].toU64()
+    val hv = src[at + 7u64 + 3u64 * c].toU64()
+    val tq = src[at + 8u64 + 3u64 * c].toU64()
+    if ((hv >> 4) == 0u64 || (hv >> 4) > 4u64 || (hv & 15u64) == 0u64 || (hv & 15u64) > 4u64) { return ERR_SAMPLING }
+    val ch = if (nc == 1u64) { 1u64 } else { hv >> 4 }
+    val cv = if (nc == 1u64) { 1u64 } else { hv & 15u64 }
+    if (tq > 3u64) { return ERR_SOF }
+    for (d in 0u64 until c) { if (info[compSlot(d, C_ID)] == id) { return ERR_SOF } }
+    info[compSlot(c, C_ID)] = id
+    info[compSlot(c, C_H)] = ch
+    info[compSlot(c, C_V)] = cv
+    info[compSlot(c, C_TQ)] = tq
+    if (ch > maxH) { maxH = ch }
+    if (cv > maxV) { maxV = cv }
+  }
+  for (c in 0u64 until nc) {
+    val ch = info[compSlot(c, C_H)]
+    val cv = info[compSlot(c, C_V)]
+    if (ch == 0u64 || ch > 4u64 || cv == 0u64 || cv > 4u64) { return ERR_SAMPLING }
+    if (maxH % ch != 0u64 || maxV % cv != 0u64) { return ERR_SAMPLING }
+    val cw = ceilDiv(w * ch, maxH)
+    val chh = ceilDiv(h * cv, maxV)
+    info[compSlot(c, C_CW)] = cw
+    info[compSlot(c, C_CH)] = chh
+    info[compSlot(c, C_BW)] = ceilDiv(cw, 8u64)
+    info[compSlot(c, C_BH)] = ceilDiv(chh, 8u64)
+  }
+  info[I_W] = w
+  info[I_H] = h
+  info[I_NC] = nc
+  info[I_SOF] = m
+  info[I_MAXH] = maxH
+  info[I_MAXV] = maxV
+  info[I_MCUW] = ceilDiv(w, 8u64 * maxH)
+  info[I_MCUH] = ceilDiv(h, 8u64 * maxV)
+  0u64
+}
+
+// SOS (B.2.3): the scan header. The components must be the frame's, each once and in
+// frame order, and their tables defined.
+fun parseSos(src: &Bytes, info: &mut Array<U64, 96>, at: U64, dl: U64): U64 {
+  if (at > src.len || dl > src.len - at) { return ERR_TRUNCATED }
+  val nc = info[I_NC]
+  val sof = info[I_SOF]
+  if (sof == 0u64 || nc == 0u64 || nc > 3u64) { return ERR_SOS }
+  if (dl < 1u64) { return ERR_SEGMENT_LENGTH }
+  val ns = src[at].toU64()
+  if (ns == 0u64 || ns > 4u64 || dl != 4u64 + 2u64 * ns) { return ERR_SEGMENT_LENGTH }
+  if (ns > nc) { return ERR_SOS }
+  val ss = src[at + 1u64 + 2u64 * ns].toU64()
+  val se = src[at + 2u64 + 2u64 * ns].toU64()
+  val a = src[at + 3u64 + 2u64 * ns].toU64()
+  val ah = a >> 4
+  val al = a & 15u64
+  val prog = sof == 0xC2u64
+  if (prog) {
+    // G.1.1.1.1: a DC scan has Ss = Se = 0; an AC scan 1 <= Ss <= Se <= 63 and one component;
+    // a refinement lowers the bit position by one; libjpeg's Al <= 13
+    if (ss == 0u64) { if (se != 0u64) { return ERR_SOS } }
+    else if (ss > se || se > 63u64 || ns != 1u64) { return ERR_SOS }
+    if (ah != 0u64 && al != ah - 1u64) { return ERR_SOS }
+    if (al > 13u64) { return ERR_SOS }
+  } else if (ss != 0u64 || se != 63u64 || ah != 0u64 || al != 0u64) { return ERR_SOS }
+  var next = 0u64
+  var blocks = 0u64
+  for (i in 0u64 until ns) {
+    val id = src[at + 1u64 + 2u64 * i].toU64()
+    val tt = src[at + 2u64 + 2u64 * i].toU64()
+    val td = tt >> 4
+    val ta = tt & 15u64
+    if (td > 3u64 || ta > 3u64) { return ERR_SOS }
+    // the component: at or after `next` in the frame
+    var ci = 3u64
+    for (c in 0u64 until nc) { if (ci == 3u64 && c >= next && info[compSlot(c, C_ID)] == id) { ci = c } }
+    if (ci >= 3u64) { return ERR_SOS }
+    next = ci + 1u64
+    val needDc = !prog || (ss == 0u64 && ah == 0u64)
+    val needAc = !prog || ss != 0u64
+    if (needDc && ((info[I_HDEF] >> htIndex(0u64, td)) & 1u64) == 0u64) { return ERR_NO_TABLE }
+    if (needAc && ((info[I_HDEF] >> htIndex(1u64, ta)) & 1u64) == 0u64) { return ERR_NO_TABLE }
+    info[scompSlot(i, 0u64)] = ci
+    info[scompSlot(i, 1u64)] = td
+    info[scompSlot(i, 2u64)] = ta
+    blocks = blocks + info[compSlot(ci, C_H)] * info[compSlot(ci, C_V)]
+  }
+  if (ns > 1u64 && blocks > 10u64) { return ERR_SAMPLING }
+  info[I_NS] = ns
+  info[I_SS] = ss
+  info[I_SE] = se
+  info[I_AH] = ah
+  info[I_AL] = al
+  info[I_SCANS] = info[I_SCANS] + 1u64
+  0u64
+}
+
+// APP0: a JFIF marker is at least 14 bytes starting "JFIF\0". APP14: an Adobe marker is at
+// least 12 bytes starting "Adobe"; its byte 11 is the color transform. (libjpeg's tests.)
+fun parseApp(src: &Bytes, info: &mut Array<U64, 96>, at: U64, dl: U64, m: U64) {
+  if (at > src.len || dl > src.len - at) { return }
+  if (m == 0xE0u64 && dl >= 14u64) {
+    if (src[at] == 0x4Au8 && src[at + 1u64] == 0x46u8 && src[at + 2u64] == 0x49u8 && src[at + 3u64] == 0x46u8 &&
+        src[at + 4u64] == 0u8) {
+      info[I_JFIF] = 1u64
+    }
+  }
+  if (m == 0xEEu64 && dl >= 12u64) {
+    if (src[at] == 0x41u8 && src[at + 1u64] == 0x64u8 && src[at + 2u64] == 0x6Fu8 && src[at + 3u64] == 0x62u8 &&
+        src[at + 4u64] == 0x65u8) {
+      info[I_ADOBE] = 1u64 + src[at + 11u64].toU64()
+    }
+  }
+}
+
+// One segment with marker code m and data src[at, at + dl): 0, R_SOS, or an error.
+fun parseSegment(src: &Bytes, info: &mut Array<U64, 96>, ws: &mut Bytes, store: Bool, m: U64, at: U64, dl: U64): U64 {
+  if (m == 0xDAu64) {
+    val r = parseSos(src, info, at, dl)
+    if (r != 0u64) { return r }
+    return R_SOS
+  }
+  if (m == 0xDBu64) { return parseDqt(src, info, ws, store, at, dl) }
+  if (m == 0xC4u64) { return parseDht(src, info, ws, store, at, dl) }
+  if (m == 0xC0u64 || m == 0xC1u64 || m == 0xC2u64) { return parseSof(src, info, at, dl, m) }
+  if (m == 0xDDu64) {
+    if (dl != 2u64 || at > src.len || src.len - at < 2u64) { return ERR_DRI }
+    info[I_RI] = src.loadBe16(at).toU64()
+    return 0u64
+  }
+  if ((m >= 0xE0u64 && m <= 0xEFu64) || m == 0xFEu64) {
+    parseApp(src, info, at, dl, m)
+    return 0u64
+  }
+  // other frame types, arithmetic conditioning, DNL, hierarchical markers
+  if ((m >= 0xC3u64 && m <= 0xCFu64) || (m >= 0xDCu64 && m <= 0xDFu64)) { return ERR_UNSUPPORTED }
+  ERR_MARKER
+}
+
+// Walks the segments from info[I_POS] to the next scan header (R_SOS) or EOI (R_EOI),
+// storing tables in ws when `store`. Between segments only 0xFF fill bytes may appear.
+fun parseSegments(src: &Bytes, info: &mut Array<U64, 96>, ws: &mut Bytes, store: Bool): U64 {
+  var pos = info[I_POS]
+  val n = src.len
+  // each step consumes at least one byte
+  for (it in 0u64 until n) {
+    if (pos > n || n - pos < 2u64) { return ERR_TRUNCATED }
+    if (src[pos] != 0xFFu8) { return ERR_MARKER }
+    val m = src[pos + 1u64].toU64()
+    if (m == 0xFFu64) { pos = pos + 1u64 }
+    else if (m == 0xD9u64) {
+      info[I_POS] = pos + 2u64
+      return R_EOI
+    } else if (m < 0xC0u64 || (m >= 0xD0u64 && m <= 0xD8u64)) { return ERR_MARKER }
+    else {
+      if (n - pos < 4u64) { return ERR_TRUNCATED }
+      val len = src.loadBe16(pos + 2u64).toU64()
+      if (len < 2u64) { return ERR_SEGMENT_LENGTH }
+      if (len > n - pos - 2u64) { return ERR_TRUNCATED }
+      val r = parseSegment(src, info, ws, store, m, pos + 4u64, len - 2u64)
+      pos = pos + 2u64 + len
+      if (r == R_SOS) {
+        info[I_POS] = pos
+        return R_SOS
+      }
+      if (r != 0u64) { return r }
+    }
+  }
+  ERR_TRUNCATED
+}
+
+// The start of the data: SOI, then the segments up to the first scan header. 0 with the
+// frame and the first scan in info, or an error.
+fun parseHeaders(src: &Bytes, info: &mut Array<U64, 96>, ws: &mut Bytes, store: Bool): U64 {
+  if (src.len < 2u64 || src[0] != 0xFFu8 || src[1] != 0xD8u8) { return ERR_NO_SOI }
+  info[I_POS] = 2u64
+  val r = parseSegments(src, info, ws, store)
+  if (r == R_EOI) { return ERR_MARKER }
+  if (r != R_SOS) { return r }
+  0u64
+}

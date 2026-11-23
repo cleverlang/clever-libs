@@ -1,0 +1,148 @@
+package jpeg
+
+// Color conversion (libjpeg's jdcolor.c, the reference of docs/DESIGN.md): one output row
+// from the full-resolution rows of the components in the workspace.
+//
+//   R = Y + Cr_r[Cr]                         Cr_r[v] = (91881 (v - 128) + 32768) >> 16
+//   G = Y + ((Cb_g[Cb] + Cr_g[Cr]) >> 16)    Cb_g[v] = -22554 (v - 128) + 32768, Cr_g[v] = -46802 (v - 128)
+//   B = Y + Cb_b[Cb]                         Cb_b[v] = (116130 (v - 128) + 32768) >> 16
+// each clamped to 0..255 (the shifts are arithmetic). The vector code computes
+//   R - Y = sqrdmulh(2 (Cr - 128), 22971)       in 16-bit lanes
+//   B - Y = sqrdmulh(2 (Cb - 128), 29033)
+//   G - Y = (-11277 (Cb - 128) - 23401 (Cr - 128) + 16384) >> 15    in 32-bit lanes
+// where sqrdmulh(a, b) = (2 a b + 32768) >> 16; laws ycc_r_exact, ycc_b_exact and
+// ycc_g_exact show these are the table values for every input.
+
+const FMT_RGB: U64 = 0u64
+const FMT_RGBA: U64 = 1u64
+const FMT_GRAY: U64 = 2u64
+
+// ---------------------------------------------------------------- the specification, on words
+// (signed quantities offset to stay unsigned: x = v - 128 is carried as v, and results as
+// result + 512)
+
+// (c x + 32768) >> 16 + 512 for x = v - 128, as jdcolor.c's tables: c positive
+inline fun tabPos(c: U64, v: U64): U64 = ((c * (v & 255u64) + 32768u64 + (512u64 << 16)) -% (c << 7)) >> 16
+// Cr_r, Cb_b, and the G sum, each + 512
+fun specR(v: U64): U64 = tabPos(91881u64, v)
+fun specB(v: U64): U64 = tabPos(116130u64, v)
+fun specG(cb: U64, cr: U64): U64 =
+  (((512u64 << 16) + 32768u64 + (22554u64 << 7) + (46802u64 << 7)) -% 22554u64 * (cb & 255u64) -% 46802u64 * (cr & 255u64)) >> 16
+
+// sqrdmulh(2 (v - 128), k) + 512 for 0 < k < 2^15: (4 k (v - 128) + 32768) >> 16
+inline fun rdmulh2(k: U64, v: U64): U64 = ((4u64 * k * (v & 255u64) + 32768u64 + (512u64 << 16)) -% ((4u64 * k) << 7)) >> 16
+fun fastR(v: U64): U64 = rdmulh2(22971u64, v)
+fun fastB(v: U64): U64 = rdmulh2(29033u64, v)
+fun fastG(cb: U64, cr: U64): U64 =
+  (((512u64 << 15) + 16384u64 + (11277u64 << 7) + (23401u64 << 7)) -% 11277u64 * (cb & 255u64) -% 23401u64 * (cr & 255u64)) >> 15
+
+law ycc_r_exact(v: U64): !(v < 256u64) || fastR(v) == specR(v)
+  proof by bv
+law ycc_b_exact(v: U64): !(v < 256u64) || fastB(v) == specB(v)
+  proof by bv
+law ycc_g_exact(cb: U64, cr: U64): !(cb < 256u64 && cr < 256u64) || fastG(cb, cr) == specG(cb, cr)
+  proof by bv
+
+// The differences stay within -180..228 (offset: 332..740), so Y + difference fits a signed
+// 16-bit lane with room and the clamp to 0..255 is the only saturation.
+law ycc_offsets_bounded(cb: U64, cr: U64): !(cb < 256u64 && cr < 256u64) ||
+    (specR(cr) >= 332u64 && specR(cr) <= 740u64 && specB(cb) >= 285u64 && specB(cb) <= 740u64 &&
+     specG(cb, cr) >= 376u64 && specG(cb, cr) <= 648u64)
+  proof by bv
+
+// ---------------------------------------------------------------- rows
+
+inline fun clampByte(v: Vec<U16, 8>): Vec<U16, 8> = min(maxS(v, Vec<U16, 8>.splat(0u16)), Vec<U16, 8>.splat(255u16))
+
+// G - Y of 8 pixels from Cb - 128 and Cr - 128 (signed 16-bit lanes)
+inline fun gDiff(cb: Vec<U16, 8>, cr: Vec<U16, 8>): Vec<U16, 8> {
+  val kb = Vec<U32, 4>.splat(0xFFFFD3F3u32)     // -11277
+  val kr = Vec<U32, 4>.splat(0xFFFFA497u32)     // -23401
+  val h = Vec<U32, 4>.splat(16384u32)
+  val lo = sar(sxLo(cb) *% kb +% sxLo(cr) *% kr +% h, 15)
+  val hi = sar(sxHi(cb) *% kb +% sxHi(cr) *% kr +% h, 15)
+  shuffle2(Vec<U16, 8>.from(lo), Vec<U16, 8>.from(hi), 0, 2, 4, 6, 8, 10, 12, 14)
+}
+
+// R, G, B of 16 pixels.
+inline fun ycc16(y: Vec<U8, 16>, cb: Vec<U8, 16>, cr: Vec<U8, 16>): (Vec<U8, 16>, Vec<U8, 16>, Vec<U8, 16>) {
+  val c = Vec<U16, 8>.splat(128u16)
+  val kr = Vec<U16, 8>.splat(22971u16)
+  val kb = Vec<U16, 8>.splat(29033u16)
+  val yl = widenLo(y)
+  val yh = widenHi(y)
+  val bl = widenLo(cb) -% c
+  val bh = widenHi(cb) -% c
+  val rl = widenLo(cr) -% c
+  val rh = widenHi(cr) -% c
+  val r = narrow(clampByte(yl +% mulHiDblRound(rl << 1, kr)), clampByte(yh +% mulHiDblRound(rh << 1, kr)))
+  val g = narrow(clampByte(yl +% gDiff(bl, rl)), clampByte(yh +% gDiff(bh, rh)))
+  val b = narrow(clampByte(yl +% mulHiDblRound(bl << 1, kb)), clampByte(yh +% mulHiDblRound(bh << 1, kb)))
+  (r, g, b)
+}
+
+// 16 pixels of three channels to dst[o..]: 48 bytes of RGB or 64 of RGBA.
+inline fun store16(dst: &mut Bytes, o: U64, r: Vec<U8, 16>, g: Vec<U8, 16>, b: Vec<U8, 16>, rgba: Bool) {
+  if (rgba) { interleave4(r, g, b, Vec<U8, 16>.splat(255u8)).storeLe(dst, o) } else { interleave3(r, g, b).storeLe(dst, o) }
+}
+
+// Do w samples at ws[o..], rounded up to 16, lie inside ws?
+inline fun rowIn(ws: &Bytes, o: U64, w: U64): Bool = o <= ws.len && roundUp16(w) <= ws.len - o
+
+// One row of w pixels to dst[at..]: the components' rows are at ws[o0..], ws[o1..],
+// ws[o2..] (o1 and o2 unused when nc = 1). `ycc`: the components are Y, Cb, Cr; otherwise
+// R, G, B. Rows in ws have room for w rounded up to 16.
+fun colorRow(dst: &mut Bytes, at: U64, ws: &Bytes, o0: U64, o1: U64, o2: U64, w: U64, nc: U64, ycc: Bool, fmt: U64) {
+  if (w == 0u64 || w > 0x10000u64 || fmt > FMT_GRAY) { return }
+  val bpp = if (fmt == FMT_RGB) { 3u64 } else if (fmt == FMT_RGBA) { 4u64 } else { 1u64 }
+  if (at > dst.len || w * bpp > dst.len - at) { return }
+  if (!rowIn(ws, o0, w)) { return }
+  if (nc != 1u64 && (!rowIn(ws, o1, w) || !rowIn(ws, o2, w))) { return }
+  if (fmt == FMT_GRAY && (nc == 1u64 || ycc)) {
+    dst.sub(at, w).copyFrom(ws.sub(o0, w))
+    return
+  }
+  if (fmt == FMT_GRAY) {
+    // gray from RGB (jccolor.c's rgb_gray_convert constants)
+    for (x in 0u64 until w) {
+      val v = 19595u64 * ws[o0 + x].toU64() + 38470u64 * ws[o1 + x].toU64() + 7471u64 * ws[o2 + x].toU64() + 32768u64
+      dst[at + x] = (v >> 16).truncU8()
+    }
+    return
+  }
+  val rgba = fmt == FMT_RGBA
+  var tmp = [0u8; 64]
+  var x = 0u64
+  // whole steps go straight to dst; the last, partial one through tmp
+  for (it in 0u64 until 4097u64) {
+    if (x >= w) { break }
+    if (!rowIn(ws, o0, w) || x > w) { break }
+    val y = Vec<U8, 16>.loadLe(ws, o0 + x)
+    var r = y
+    var g = y
+    var b = y
+    if (nc != 1u64) {
+      if (!rowIn(ws, o1, w) || !rowIn(ws, o2, w)) { break }
+      val c1 = Vec<U8, 16>.loadLe(ws, o1 + x)
+      val c2 = Vec<U8, 16>.loadLe(ws, o2 + x)
+      if (ycc) {
+        val (rr, gg, bb) = ycc16(y, c1, c2)
+        r = rr
+        g = gg
+        b = bb
+      } else {
+        g = c1
+        b = c2
+      }
+    }
+    if (w - x >= 16u64) {
+      if (at > dst.len || w * bpp > dst.len - at) { break }
+      store16(dst, at + x * bpp, r, g, b, rgba)
+    } else {
+      store16(tmp, 0u64, r, g, b, rgba)
+      val m = (w - x) * bpp
+      for (i in 0u64 until m) { dst[at + x * bpp + i] = tmp[i & 63u64] }
+    }
+    x = x + 16u64
+  }
+}

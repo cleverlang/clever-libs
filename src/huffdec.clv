@@ -1,0 +1,165 @@
+package jpeg
+
+// Huffman decoding tables (ISO/IEC 10918-1 Annex C, F.2.2.3), built from a DHT segment
+// into the workspace, and the fixed part of the decoder's workspace.
+//
+// The fixed workspace:
+//   W_QT      the 4 quantization tables by id: 64 U16 each, in zig-zag order (as DQT holds them)
+//   W_QZ      each component's table as it was at the component's first scan, zig-zag order
+//   W_QN      the same in row-major order (for the stored mode's vector dequantization)
+//   W_BLOCK   one coefficient block: 64 I16 in row-major order
+//   W_HUFF    8 Huffman tables of HT_SIZE bytes: DC tables 0..3, then AC tables 0..3
+//
+// A Huffman table:
+//   +0         the lookup: 1024 U32 entries indexed by the next LOOK = 10 bits
+//   +HT_LIMIT  limit[l], l = 1..16: one more than the last code of length l, left-justified
+//              to 16 bits (codes of length l are the 16-bit prefixes below limit[l] that are
+//              not below limit[l - 1])
+//   +HT_VALOFF valoff[l]: (index of the first symbol of length l) - (first code of length l)
+//   +HT_VALS   the symbols in code order
+//
+// A lookup entry:
+//   bits 0..4    the bits to consume now: the code length l, plus the value's size s when the
+//                entry is fused; 0 when the next 10 bits are no whole codeword (a longer
+//                code, or no code)
+//   bit 7        E_SPECIAL: an AC symbol with s = 0 other than ZRL (EOB; EOBn in progressive
+//                scans), or an unresolved entry (bits 0..4 are 0)
+//   bits 8..11   the value bits still to read after consuming: s, or 0 when fused
+//   bits 12..15  the run r (AC), or n of EOBn
+//   bits 16..31  the coefficient value, when fused: EXTEND of the s bits after the codeword
+//
+// So a symbol whose codeword and value bits fit in 10 bits costs one lookup and one shift,
+// and the decoder's main path has one test (E_SPECIAL) per symbol.
+
+const W_QT: U64 = 0u64
+const W_QZ: U64 = 512u64
+const W_QN: U64 = 1024u64
+const W_BLOCK: U64 = 1536u64
+const W_HUFF: U64 = 1792u64
+const HT_SIZE: U64 = 4608u64
+const HT_LIMIT: U64 = 4096u64
+const HT_VALOFF: U64 = 4168u64
+const HT_VALS: U64 = 4240u64
+const W_FIXED: U64 = 38656u64       // W_HUFF + 8 * HT_SIZE
+
+const LOOK: U64 = 10u64
+const E_SPECIAL: U32 = 0x80u32
+
+// The table of class tc (0 DC, 1 AC) and id th (0..3).
+inline fun htIndex(tc: U64, th: U64): U64 = ((tc & 1u64) << 2) | (th & 3u64)
+inline fun htBase(t: U64): U64 = W_HUFF + (t & 7u64) * HT_SIZE
+
+inline fun htEntry(ws: &Bytes, base: U64, idx: U64): U32 =
+  if (ws.len >= W_FIXED && base <= W_FIXED - HT_SIZE) { ws.loadLe32(base + ((idx & 1023u64) << 2)) } else { E_SPECIAL }
+
+// The value a fused entry holds: `j` is the `rest` bits after an l-bit codeword in a
+// 10-bit window (rest = 10 - l), of which the top s (s <= rest) are the value.
+inline fun fusedValue(j: U64, rest: U64, s: U64): U64 = extendSpec((j & 1023u64) >> ((rest -% s) & 15u64), s)
+
+// The lookup entries of the codeword `code` of length l <= LOOK for the symbol sym.
+fun fillFast(ws: &mut Bytes, base: U64, code: U64, l: U64, sym: U64, isDC: Bool) {
+  if (ws.len < W_FIXED || base > W_FIXED - HT_SIZE || l == 0u64 || l > LOOK) { return }
+  val r = if (isDC) { 0u64 } else { (sym >> 4) & 15u64 }
+  val s = sym & 15u64
+  val rest = LOOK - l
+  val first = (code << rest) & 1023u64
+  val special = !isDC && s == 0u64 && r != 15u64
+  for (j in 0u64 until (1u64 << rest)) {
+    var e = 0u64
+    if (special) { e = 0x80u64 | l | (r << 12) }
+    else if (s <= rest) { e = (l + s) | (r << 12) | ((fusedValue(j, rest, s) & 0xFFFFu64) << 16) }
+    else { e = l | (s << 8) | (r << 12) }
+    ws.storeLe32(base + (((first + j) & 1023u64) << 2), e.truncU32())
+  }
+}
+
+// Builds table t (htIndex) from the DHT data src[at..]: 16 counts, then `total` symbols
+// (their sum, at most 256; the caller checked that they lie inside src). 0 or ERR_DHT: a
+// code of length l must stay below 2^l - 1 (C.2: no codeword is all ones), and a DC symbol
+// is a category 0..15.
+fun buildHuff(ws: &mut Bytes, src: &Bytes, at: U64, total: U64, t: U64): U64 {
+  if (ws.len < W_FIXED) { return ERR_WS_TOO_SMALL }
+  if (at > src.len || src.len - at < 16u64 || total > 256u64 || total > src.len - at - 16u64) { return ERR_DHT }
+  val base = htBase(t)
+  val isDC = (t & 4u64) == 0u64
+  for (i in 0u64 until 1024u64) { ws.storeLe32(base + (i << 2), E_SPECIAL) }
+  ws.storeLe32(base + HT_LIMIT, 0u32)
+  ws.storeLe32(base + HT_LIMIT + 68u64, 0x10000u32)
+  var code = 0u64
+  var p = 0u64
+  for (l in 1u64 until 17u64) {
+    val n = src[at + l - 1u64].toU64()
+    ws.storeLe32(base + HT_VALOFF + (l << 2), (p -% code).truncU32())
+    for (i in 0u64 until n) {
+      if (p >= total || code >= (1u64 << l)) { return ERR_DHT }
+      val sym = src[at + 16u64 + p].toU64()
+      if (isDC && sym > 15u64) { return ERR_DHT }
+      ws[base + HT_VALS + p] = sym.truncU8()
+      if (l <= LOOK) { fillFast(ws, base, code, l, sym, isDC) }
+      code = code + 1u64
+      p = p + 1u64
+    }
+    if (code >= (1u64 << l)) { return ERR_DHT }
+    ws.storeLe32(base + HT_LIMIT + (l << 2), (code << (16u64 - l)).truncU32())
+    code = code << 1
+  }
+  if (p != total) { return ERR_DHT }
+  0u64
+}
+
+// The codeword at the top of bb when the lookup did not resolve it: (symbol, length) with
+// length 11..16, or length 0 when the bits are no codeword.
+fun longCode(ws: &Bytes, base: U64, bb: U64): (U64, U64) {
+  if (ws.len < W_FIXED || base > W_FIXED - HT_SIZE) { return (0u64, 0u64) }
+  val c = bb >> 48
+  for (l in 11u64 until 17u64) {
+    if (c < ws.loadLe32(base + HT_LIMIT + (l << 2)).toU64()) {
+      val off = ws.loadLe32(base + HT_VALOFF + (l << 2)).toU64()
+      val idx = ((c >> (16u64 - l)) +% off) & 255u64
+      return (ws[base + HT_VALS + idx].toU64(), l)
+    }
+  }
+  (0u64, 0u64)
+}
+
+// ---------------------------------------------------------------- laws
+
+// A fused entry is sound: for a codeword of length l and a value of s bits that fit the
+// 10-bit window (l + s <= 10), the value the table holds for the window at the top of bb is
+// the value the unfused path extracts from bb after consuming the codeword.
+law fused_entry_sound(bb: U64, l: U64, s: U64): !(l >= 1u64 && l <= 10u64 && s <= 10u64 - l) ||
+    fusedValue((bb >> 54) & ((1u64 << ((10u64 - l) & 15u64)) - 1u64), 10u64 - l, s) == extendTop(bb << (l & 63u64), s)
+  proof by bv
+
+// Entries pack without carries: the fields of a fused entry come back as stored.
+inline fun packFused(l: U64, s: U64, r: U64, v: U64): U64 = (l + s) | (r << 12) | ((v & 0xFFFFu64) << 16)
+law entry_fused_fields(l: U64, s: U64, r: U64, v: U64): !(l >= 1u64 && l <= 10u64 && s <= 10u64 - l && r <= 15u64) ||
+    ((packFused(l, s, r, v) & 31u64) == l + s && (packFused(l, s, r, v) & 0x80u64) == 0u64 &&
+     ((packFused(l, s, r, v) >> 8) & 15u64) == 0u64 && ((packFused(l, s, r, v) >> 12) & 15u64) == r &&
+     (packFused(l, s, r, v) >> 16) == (v & 0xFFFFu64))
+  proof by bv
+
+inline fun packPlain(l: U64, s: U64, r: U64): U64 = l | (s << 8) | (r << 12)
+law entry_plain_fields(l: U64, s: U64, r: U64): !(l >= 1u64 && l <= 10u64 && s <= 15u64 && r <= 15u64) ||
+    ((packPlain(l, s, r) & 31u64) == l && (packPlain(l, s, r) & 0x80u64) == 0u64 &&
+     ((packPlain(l, s, r) >> 8) & 15u64) == s && ((packPlain(l, s, r) >> 12) & 15u64) == r &&
+     (packPlain(l, s, r) >> 16) == 0u64)
+  proof by bv
+
+// Canonical codes (Annex C): a code of length l that passed the builder's test is below
+// 2^l - 1, so its lookup index range [code << (10 - l), (code + 1) << (10 - l)) lies inside
+// the table and below the all-ones index, and its left-justified limit fits 16 bits.
+law code_fits_table(code: U64, l: U64): !(l >= 1u64 && l <= 10u64 && code < 0x10000u64 && code +% 1u64 < (1u64 << l)) ||
+    ((code +% 1u64) << (10u64 - l)) < 1024u64
+  proof by bv
+
+law limit_fits(code: U64, l: U64): !(l >= 1u64 && l <= 16u64 && code < (1u64 << l)) ||
+    (code << (16u64 - l)) < 0x10000u64
+  proof by bv
+
+// Canonical order is prefix-free: every code of a length l + d comes after the codes of
+// length l, so it is at least (a + 1) << d for each l-bit code a, and then its l-bit prefix
+// is not a. (So the first length whose limit exceeds the window is the codeword's length.)
+law canonical_prefix_free(a: U32, c: U32, l: U32, d: U32): !(l >= 1u32 && l <= 15u32 && d >= 1u32 && d <= 15u32 && l + d <= 16u32 &&
+    a < (1u32 << l) && c < (1u32 << (l + d)) && c >= ((a +% 1u32) << d)) || (c >> d) != a
+  proof by bv

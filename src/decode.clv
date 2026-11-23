@@ -1,0 +1,329 @@
+package jpeg
+
+// JPEG decoding into a caller's buffer, with a caller's workspace (no allocation).
+//
+// The workspace after its fixed part (huffdec.clv):
+//   per component   a strip: 8 v + 2 rows of `stride` bytes; a row's samples start 16 bytes
+//                   in and are followed by at least 32 bytes of room. Rows 0 and 1 hold the
+//                   last two sample rows of the MCU row above, rows 2.. the current MCU row.
+//   per component   a line buffer of one full-resolution row (16 bytes of room before it)
+//   stored mode     per component, its quantized coefficients: 128 bytes a block, row-major
+//                   over the MCU-padded block grid
+//
+// Output lags the decoder by `lag` rows (2 when a component is upsampled vertically with
+// the triangle filter, which needs the sample row below): after MCU row m, of mh = 8 maxV
+// rows, the output rows [m mh - lag, (m + 1) mh - lag) are written, and everything left
+// after the last MCU row.
+
+const L_STRIP: U64 = 0u64       // + c: the strip of component c
+const L_STRIDE: U64 = 4u64      // + c: its row stride
+const L_COEF: U64 = 8u64        // + c: its coefficients (stored mode)
+const L_LINE: U64 = 12u64       // + c: its line buffer (the row starts 16 bytes in)
+const L_END: U64 = 16u64        // the workspace size
+const L_STORED: U64 = 17u64     // 1 in stored mode
+const L_LAG: U64 = 18u64
+const L_YCC: U64 = 19u64        // 1 when the components are Y, Cb, Cr (or one gray component)
+const L_PBW: U64 = 20u64        // + c: blocks per row of the padded grid
+const L_PBH: U64 = 24u64        // + c: block rows of the padded grid
+
+// How component c is brought to full resolution (libjpeg's jinit_upsampler).
+const UP_NONE: U64 = 0u64
+const UP_H2V1: U64 = 1u64
+const UP_H1V2: U64 = 2u64
+const UP_H2V2: U64 = 3u64
+const UP_BOX: U64 = 4u64
+
+fun upMethod(info: &Array<U64, 96>, c: U64): U64 {
+  val h = info[compSlot(c, C_H)]
+  val v = info[compSlot(c, C_V)]
+  if (h == 0u64 || v == 0u64) { return UP_NONE }
+  val hx = info[I_MAXH] / h
+  val vx = info[I_MAXV] / v
+  val cw = info[compSlot(c, C_CW)]
+  if (hx == 1u64 && vx == 1u64) { UP_NONE }
+  else if (hx == 2u64 && vx == 1u64 && cw > 2u64) { UP_H2V1 }
+  else if (hx == 1u64 && vx == 2u64) { UP_H1V2 }
+  else if (hx == 2u64 && vx == 2u64 && cw > 2u64) { UP_H2V2 }
+  else { UP_BOX }
+}
+
+// Are the components Y, Cb, Cr? (libjpeg's default_decompress_parms.)
+fun isYcc(info: &Array<U64, 96>): Bool {
+  if (info[I_NC] != 3u64) { return true }
+  if (info[I_JFIF] != 0u64) { return true }
+  if (info[I_ADOBE] != 0u64) { return info[I_ADOBE] != 1u64 }
+  !(info[compSlot(0u64, C_ID)] == 82u64 && info[compSlot(1u64, C_ID)] == 71u64 && info[compSlot(2u64, C_ID)] == 66u64)
+}
+
+// Is component c needed for the output format? (Gray output of a YCbCr image is its Y.)
+inline fun compNeeded(c: U64, fmt: U64, ycc: Bool): Bool = c == 0u64 || fmt != FMT_GRAY || !ycc
+
+// The workspace layout of the image in info, whose first scan header is parsed. 0 or an error.
+fun decodeLayout(info: &Array<U64, 96>, L: &mut Array<U64, 32>): U64 {
+  val nc = info[I_NC]
+  val mcuw = info[I_MCUW]
+  val mcuh = info[I_MCUH]
+  val maxH = info[I_MAXH]
+  if (nc == 0u64 || nc > 3u64 || mcuw == 0u64 || mcuw > 8188u64 || mcuh == 0u64 || mcuh > 8188u64 || maxH == 0u64 || maxH > 4u64) {
+    return ERR_SOF
+  }
+  val stored = info[I_SOF] == 0xC2u64 || info[I_NS] != nc
+  var at = W_FIXED
+  var lag = 0u64
+  for (c in 0u64 until nc) {
+    val h = info[compSlot(c, C_H)]
+    val v = info[compSlot(c, C_V)]
+    if (h == 0u64 || h > 4u64 || v == 0u64 || v > 4u64) { return ERR_SAMPLING }
+    val stride = mcuw * h * 8u64 + 48u64
+    L[L_STRIP + c] = at
+    L[L_STRIDE + c] = stride
+    L[L_PBW + c] = mcuw * h
+    L[L_PBH + c] = mcuh * v
+    at = at + (8u64 * v + 2u64) * stride
+    val up = upMethod(info, c)
+    if (up == UP_H1V2 || up == UP_H2V2) { lag = 2u64 }
+  }
+  val lineW = mcuw * maxH * 8u64 + 64u64
+  for (c in 0u64 until nc) {
+    L[L_LINE + c] = at
+    at = at + lineW
+  }
+  for (c in 0u64 until nc) {
+    L[L_COEF + c] = at
+    if (stored) { at = at + L[L_PBW + c] * L[L_PBH + c] * 128u64 }
+  }
+  L[L_END] = at
+  L[L_STORED] = if (stored) { 1u64 } else { 0u64 }
+  L[L_LAG] = lag
+  L[L_YCC] = if (isYcc(info)) { 1u64 } else { 0u64 }
+  0u64
+}
+
+inline fun bytesPerPixel(fmt: U64): U64 = if (fmt == FMT_RGB) { 3u64 } else if (fmt == FMT_RGBA) { 4u64 } else { 1u64 }
+
+// The output size of the image in a format.
+inline fun outSize(info: &Array<U64, 96>, fmt: U64): U64 = info[I_W] * info[I_H] * bytesPerPixel(fmt)
+
+// n bytes from ws[s..] to ws[d..] (d < s or disjoint), 16 at a time; both ranges rounded up
+// to 16 must lie inside ws.
+fun copyWithin(ws: &mut Bytes, d: U64, s: U64, n: U64) {
+  val nn = roundUp16(if (n > 0x100000u64) { 0x100000u64 } else { n })
+  var i = 0u64
+  while (i <= nn && nn - i >= 16u64 && s <= ws.len && nn <= ws.len - s && d <= ws.len && nn <= ws.len - d) decreases (nn - i) {
+    Vec<U8, 16>.loadLe(ws, s + i).storeLe(ws, d + i)
+    i = i + 16u64
+  }
+}
+
+// Component c's quantization table, as it is now, becomes the table of its blocks (the
+// first scan a component is in fixes it: B.2.4.1, libjpeg's latch_quant_tables). 0 or an error.
+fun latchQuant(ws: &mut Bytes, info: &mut Array<U64, 96>, c: U64): U64 {
+  if (ws.len < W_FIXED) { return ERR_WS_TOO_SMALL }
+  if (((info[I_LATCHED] >> (c & 3u64)) & 1u64) != 0u64) { return 0u64 }
+  val tq = info[compSlot(c, C_TQ)] & 3u64
+  if (((info[I_QDEF] >> tq) & 1u64) == 0u64) { return ERR_NO_TABLE }
+  for (k in 0u64 until 64u64) {
+    val q = ws.loadLe16(W_QT + (tq << 7) + (k << 1))
+    ws.storeLe16(W_QZ + ((c & 3u64) << 7) + (k << 1), q)
+    ws.storeLe16(W_QN + ((c & 3u64) << 7) + (zigzag(k) << 1), q)
+  }
+  info[I_LATCHED] = info[I_LATCHED] | (1u64 << (c & 3u64))
+  0u64
+}
+
+// The offset in ws of the full-resolution row y of component c, while the strips hold MCU
+// row m: a strip row, or the component's line buffer after upsampling into it.
+fun compRow(ws: &mut Bytes, info: &Array<U64, 96>, L: &Array<U64, 32>, c: U64, m: U64, y: U64): U64 {
+  val h = info[compSlot(c, C_H)]
+  val v = info[compSlot(c, C_V)]
+  if (h == 0u64 || h > 4u64 || v == 0u64 || v > 4u64 || y > 0xFFFFu64 || m > 0xFFFFu64) { return 0u64 }
+  val hx = info[I_MAXH] / h
+  val vx = info[I_MAXV] / v
+  if (vx == 0u64 || vx > 4u64) { return 0u64 }
+  val cw = info[compSlot(c, C_CW)]
+  val ch = info[compSlot(c, C_CH)]
+  val strip = L[L_STRIP + (c & 3u64)]
+  val stride = L[L_STRIDE + (c & 3u64)]
+  val line = L[L_LINE + (c & 3u64)] +% 16u64
+  if (ch == 0u64 || ch > 0x10000u64 || stride > 0x100000u64) { return 0u64 }
+  // sample row r is strip row r + 2 - 8 v m
+  val base = 8u64 * v * m
+  val cy = y / vx
+  val up = upMethod(info, c)
+  if (cy + 2u64 < base || cy + 2u64 - base >= 8u64 * v + 2u64) { return 0u64 }
+  val near = strip +% (cy + 2u64 - base) *% stride +% 16u64
+  if (up == UP_NONE) { return near }
+  if (up == UP_H2V1) {
+    h2v1Fancy(ws, near, line, cw)
+    return line
+  }
+  if (up == UP_BOX) {
+    boxRow(ws, near, line, cw, hx)
+    return line
+  }
+  // the next nearest row: above for the upper output row of a pair, below for the lower;
+  // at the image's edges it is the nearest row itself
+  val upper = (y & 1u64) == 0u64
+  val fy = if (upper) { if (cy == 0u64) { 0u64 } else { cy - 1u64 } } else { if (cy + 1u64 >= ch) { cy } else { cy + 1u64 } }
+  if (fy + 2u64 < base || fy + 2u64 - base >= 8u64 * v + 2u64) { return 0u64 }
+  val far = strip +% (fy + 2u64 - base) *% stride +% 16u64
+  if (up == UP_H1V2) { h1v2Fancy(ws, near, far, line, cw, if (upper) { 1u64 } else { 2u64 }) } else { h2v2Fancy(ws, near, far, line, cw) }
+  line
+}
+
+// Output rows [y0, y1) while the strips hold MCU row m.
+fun emitRows(dst: &mut Bytes, ws: &mut Bytes, info: &Array<U64, 96>, L: &Array<U64, 32>, m: U64, y0: U64, y1: U64, fmt: U64) {
+  val w = info[I_W]
+  val nc = info[I_NC]
+  val ycc = L[L_YCC] != 0u64
+  val bpp = bytesPerPixel(fmt)
+  if (w == 0u64 || w > 0xFFFFu64 || y1 > 0x10000u64) { return }
+  val one = nc == 1u64 || (fmt == FMT_GRAY && ycc)
+  for (y in y0 until y1) {
+    val o0 = compRow(ws, info, L, 0u64, m, y)
+    var o1 = 0u64
+    var o2 = 0u64
+    if (!one) {
+      o1 = compRow(ws, info, L, 1u64, m, y)
+      o2 = compRow(ws, info, L, 2u64, m, y)
+    }
+    colorRow(dst, y * w * bpp, ws, o0, o1, o2, w, if (one) { 1u64 } else { 3u64 }, ycc, fmt)
+  }
+}
+
+// After MCU row m is in the strips: write the output rows that are ready, then keep each
+// strip's last two rows as the next MCU row's history.
+fun finishMcuRow(dst: &mut Bytes, ws: &mut Bytes, info: &Array<U64, 96>, L: &Array<U64, 32>, m: U64, fmt: U64) {
+  val h = info[I_H]
+  val mcuh = info[I_MCUH]
+  val maxV = info[I_MAXV]
+  val lag = L[L_LAG]
+  if (maxV == 0u64 || maxV > 4u64 || m > 0xFFFFu64 || h > 0xFFFFu64 || lag > 2u64) { return }
+  val mh = 8u64 * maxV
+  val y0 = if (m == 0u64) { 0u64 } else { m * mh - lag }
+  var y1 = (m + 1u64) * mh - lag
+  if (y1 > h || m + 1u64 >= mcuh) { y1 = h }
+  emitRows(dst, ws, info, L, m, y0, y1, fmt)
+  val ycc = L[L_YCC] != 0u64
+  for (c in 0u64 until info[I_NC]) {
+    if (c < 3u64 && compNeeded(c, fmt, ycc)) {
+      val v = info[compSlot(c, C_V)]
+      val strip = L[L_STRIP + c]
+      val stride = L[L_STRIDE + c]
+      if (v >= 1u64 && v <= 4u64 && stride <= 0x100000u64) { copyWithin(ws, strip, strip +% 8u64 * v * stride, 2u64 * stride) }
+    }
+  }
+}
+
+// The block descriptors of an interleaved sequential scan of all components (strip mode).
+fun stripBlocks(info: &Array<U64, 96>, L: &Array<U64, 32>, fmt: U64, bd: &mut Array<U64, 64>): U64 {
+  val ycc = L[L_YCC] != 0u64
+  var j = 0u64
+  for (i in 0u64 until info[I_NS]) {
+    if (i > 2u64) { return 0u64 }
+    val c = info[scompSlot(i, 0u64)]
+    val h = info[compSlot(c, C_H)]
+    val v = info[compSlot(c, C_V)]
+    if (h > 4u64 || v > 4u64 || c > 2u64) { return 0u64 }
+    val strip = L[L_STRIP + c]
+    val stride = L[L_STRIDE + c]
+    for (by in 0u64 until v) {
+      for (bx in 0u64 until h) {
+        if (j >= 10u64) { return 0u64 }
+        bd[j * 6u64 + BD_COMP] = c
+        bd[j * 6u64 + BD_DC] = htBase(htIndex(0u64, info[scompSlot(i, 1u64)]))
+        bd[j * 6u64 + BD_AC] = htBase(htIndex(1u64, info[scompSlot(i, 2u64)]))
+        bd[j * 6u64 + BD_Q] = W_QZ + (c << 7)
+        bd[j * 6u64 + BD_OFF] = strip +% (2u64 + by * 8u64) *% stride +% 16u64 +% bx * 8u64
+        bd[j * 6u64 + BD_STEP] = if (compNeeded(c, fmt, ycc)) { h * 8u64 } else { 0u64 }
+        j = j + 1u64
+      }
+    }
+  }
+  j
+}
+
+// Strip mode: one sequential scan with every component. 0 or an error.
+fun decodeStrip(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, info: &mut Array<U64, 96>, L: &Array<U64, 32>, fmt: U64): U64 {
+  val nc = info[I_NC]
+  for (c in 0u64 until nc) {
+    val r = latchQuant(ws, info, c)
+    if (r != 0u64) { return r }
+  }
+  var bd = [0u64; 64]
+  val nblk = stripBlocks(info, L, fmt, bd)
+  var strides = [0u64; 4]
+  strides[0] = L[L_STRIDE]
+  strides[1] = L[L_STRIDE + 1u64]
+  strides[2] = L[L_STRIDE + 2u64]
+  var st = [0u64; 16]
+  st[ST_IP] = info[I_POS]
+  st[ST_RLEFT] = info[I_RI]
+  val mcuh = info[I_MCUH]
+  for (m in 0u64 until mcuh) {
+    val r = seqRow(src, ws, bd, nblk, info[I_MCUW], info[I_RI], strides, st)
+    if (r != 0u64) { return r }
+    finishMcuRow(dst, ws, info, L, m, fmt)
+  }
+  val e = endScan(src, st)
+  if (e != 0u64) { return e }
+  info[I_POS] = st[ST_IP]
+  val t = parseSegments(src, info, ws, true)
+  if (t == R_SOS) { return ERR_PROGRESSION }
+  if (t != R_EOI) { return t }
+  0u64
+}
+
+// Decodes the JPEG src into dst in format fmt with the workspace ws (decodeWsSize bytes):
+// the bytes written, or an error.
+fun decodeJpeg(dst: &mut Bytes, src: &Bytes, fmt: U64, ws: &mut Bytes): U64 {
+  if (fmt > FMT_GRAY) { return perr(ERR_ARGUMENT) }
+  if (ws.len < W_FIXED) { return perr(ERR_WS_TOO_SMALL) }
+  var info = [0u64; 96]
+  val r = parseHeaders(src, info, ws, true)
+  if (r != 0u64) { return perr(r) }
+  var L = [0u64; 32]
+  val e = decodeLayout(info, L)
+  if (e != 0u64) { return perr(e) }
+  if (ws.len < L[L_END]) { return perr(ERR_WS_TOO_SMALL) }
+  val n = outSize(info, fmt)
+  if (dst.len < n) { return perr(ERR_DST_TOO_SMALL) }
+  val d = if (L[L_STORED] == 0u64) { decodeStrip(dst, src, ws, info, L, fmt) } else { decodeStored(dst, src, ws, info, L, fmt) }
+  if (d != 0u64) { return perr(d) }
+  n
+}
+
+// The workspace bytes decodeJpeg needs for src, or an error (the tables are not validated).
+fun decodeWsSize(src: &Bytes): U64 {
+  var info = [0u64; 96]
+  var none = [0u8; 8]
+  val r = parseHeaders(src, info, none, false)
+  if (r != 0u64) { return perr(r) }
+  var L = [0u64; 32]
+  val e = decodeLayout(info, L)
+  if (e != 0u64) { return perr(e) }
+  L[L_END]
+}
+
+// The image's properties for a C caller: out[0..64) = width, height, components (1 or 3),
+// progressive (0/1), the largest sampling factors h and v, the workspace size, and whether
+// the components are Y, Cb, Cr, as little-endian U64s. 0 or an error.
+fun jpegInfo(src: &Bytes, out: &mut Bytes): U64 {
+  if (out.len < 64u64) { return perr(ERR_ARGUMENT) }
+  var info = [0u64; 96]
+  var none = [0u8; 8]
+  val r = parseHeaders(src, info, none, false)
+  if (r != 0u64) { return perr(r) }
+  var L = [0u64; 32]
+  val e = decodeLayout(info, L)
+  if (e != 0u64) { return perr(e) }
+  out.storeLe64(0u64, info[I_W])
+  out.storeLe64(8u64, info[I_H])
+  out.storeLe64(16u64, info[I_NC])
+  out.storeLe64(24u64, if (info[I_SOF] == 0xC2u64) { 1u64 } else { 0u64 })
+  out.storeLe64(32u64, info[I_MAXH])
+  out.storeLe64(40u64, info[I_MAXV])
+  out.storeLe64(48u64, L[L_END])
+  out.storeLe64(56u64, L[L_YCC])
+  0u64
+}
