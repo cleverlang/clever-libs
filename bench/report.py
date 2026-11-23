@@ -66,17 +66,23 @@ def verdict(r):
     return "loss"
 
 
-out = []
-out.append("| row | clever-regex | throughput | Rust regex | ratio (rounds won) | PCRE2 JIT | ratio | PCRE2 | ratio | counts |")
-out.append("|---|---:|---:|---:|---|---:|---|---:|---|---|")
-tally = collections.Counter()
-for row, engs in rows.items():
+def kind(row):
+    """the row's kind prefix (bytes rows: literal/..., Unicode rows: u/literal/...)"""
+    return row.split("/")[1] if row.startswith("u/") else row.split("/")[0]
+
+
+def table(unicode):
+  out = []
+  out.append("| row | clever-regex | throughput | Rust regex | ratio (rounds won) | PCRE2 JIT | ratio | PCRE2 | ratio | counts |")
+  out.append("|---|---:|---:|---:|---|---:|---|---:|---|---|")
+  tally = collections.Counter()
+  for row, engs in rows.items():
     c = engs.get("clever")
-    if not c:
+    if not c or row.startswith("u/") != unicode:
         continue
     ct = summary(c)
     nbytes = c[0][5]
-    thr = f"{nbytes / ct * 1e3:,.0f} MB/s" if nbytes and ct and not row.startswith("compile") else ""
+    thr = f"{nbytes / ct * 1e3:,.0f} MB/s" if nbytes and ct and kind(row) != "compile" else ""
     cells = [row, fmt_time(ct), thr]
     counts = set()
     for eng in ("rust-regex", "pcre2-jit", "pcre2"):
@@ -90,24 +96,34 @@ for row, engs in rows.items():
         if any(s[6] == "error" for s in e):
             cells += ["error", ""]
             continue
-        counts.add((e[0][3], e[0][4] if eng == "rust-regex" or row.startswith("captures") else None))
+        counts.add((e[0][3], e[0][4] if eng == "rust-regex" or kind(row) == "captures" else None))
         r, won, n = paired(c, e)
         v = verdict(r)
         if eng == "rust-regex":
             tally[v] += 1
         cells += [fmt_time(summary(e)), f"**{r:.2f}** ({won}/{n}, {v})" if r is not None else ""]
     rust = engs.get("rust-regex")
-    agree = "agree" if not rust or (c[0][3] == rust[0][3] and (not row.startswith("captures") or c[0][4] == rust[0][4])) else "DIFFER"
+    agree = "agree" if not rust or (c[0][3] == rust[0][3] and (kind(row) != "captures" or c[0][4] == rust[0][4])) else "DIFFER"
     pj = engs.get("pcre2-jit")
     if pj and not any(s[6] != "ok" for s in pj) and pj[0][3] != c[0][3]:
         agree += " (PCRE2 count differs)"
     cells.append(f"{c[0][3]:,} {agree}")
     out.append("| " + " | ".join(cells) + " |")
+  return out, tally
+
+
 print("\n".join(h for h in header))
-print()
-print("\n".join(out))
-print()
-print(f"Against Rust regex: {tally['win']} wins, {tally['tie']} ties, {tally['loss']} losses (ratio below 0.95, within 5%, above 1.05).")
+for unicode, title in ((False, "Bytes suite (regex::bytes, Unicode off; PCRE2 without UTF)"),
+                       (True, "Unicode suite (regex::Regex, clever-regex flags 96; PCRE2 UTF | UCP)")):
+    out, tally = table(unicode)
+    if len(out) <= 2:
+        continue
+    print()
+    print(f"### {title}")
+    print()
+    print("\n".join(out))
+    print()
+    print(f"Against Rust regex: {tally['win']} wins, {tally['tie']} ties, {tally['loss']} losses (ratio below 0.95, within 5%, above 1.05).")
 
 # wasm: direct emitter vs LLVM route
 wout = ["| row | clever wasm --direct | clever wasm (LLVM) | direct / LLVM | native C |", "|---|---:|---:|---|---:|"]

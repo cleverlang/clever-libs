@@ -2,11 +2,15 @@
 // given (`clever wasm --direct`, `clever wasm` through LLVM), with bench/c/bench.c's method
 // and output format (engine = the module's file name).
 //
-//   node bench/wasm/bench.mjs ROWS CORPUSDIR MS MODULE.wasm[,MODULE2.wasm] [ROW-PREFIX]
+//   node bench/wasm/bench.mjs [-u] ROWS CORPUSDIR MS MODULE.wasm[,MODULE2.wasm] [ROW-PREFIX]
+// -u: patterns compiled with flags 96 (Unicode and UTF-8 mode).
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 
-const [rowsPath, dir, msArg, mods, prefix = ""] = process.argv.slice(2);
+const argv = process.argv.slice(2);
+const unicode = argv[0] === "-u";
+if (unicode) argv.shift();
+const [rowsPath, dir, msArg, mods, prefix = ""] = argv;
 const ms = Number(msArg);
 const rows = readFileSync(rowsPath, "utf8").split("\n").filter((l) => l && !l.startsWith("#")).map((l) => l.split("\t"))
   .filter((r) => r.length >= 4 && r[0].startsWith(prefix) && (r[1] === "count" || r[1] === "ismatch"));
@@ -34,11 +38,11 @@ for (const path of mods.split(",")) {
   };
   for (const [name, kind, cname, pat] of rows) {
     const hay = corpus(cname);
-    const patBytes = Buffer.from(pat, "latin1");
+    const patBytes = Buffer.from(pat, "utf8");
     ensure(base + csize + patBytes.length + 16);
     const patAt = base + csize;
     new Uint8Array(mem.buffer, patAt, patBytes.length).set(patBytes);
-    const used = ex.clever_regex_compile(base, BigInt(csize), patAt, BigInt(patBytes.length), 0);
+    const used = ex.clever_regex_compile(base, BigInt(csize), patAt, BigInt(patBytes.length), unicode ? 96 : 0);
     if (ex.clever_regex_is_error(used) !== 0) {
       console.log(`${name}\t${basename(path)}\t0\t0\t0\t0\t${hay.length}\terror`);
       continue;

@@ -1,0 +1,64 @@
+# The Unicode benchmark rows (rebar-like): every engine in its default Unicode mode, on
+# UTF-8 corpora: clever-regex with flags 96 (Unicode and UTF-8 mode: regex::Regex's
+# semantics), Rust's regex::Regex (Regex::new on &str), PCRE2 with PCRE2_UTF | PCRE2_UCP.
+# Columns as bench/rows.tsv: name, kind, corpus, pattern. PCRE2's Unicode classes differ in
+# places (its UCP \w also has marks and connector punctuation, \d is \p{Nd} as here, \b
+# uses its \w): BENCHMARKS.md notes rows whose counts differ.
+#
+# literals in other scripts
+u/literal/ru	count	ru	Шерлок Холмс
+u/literal/zh	count	zh	福尔摩斯
+u/literal/el	count	uni	Μοριάρτι
+u/literal/en	count	uni	Sherlock Holmes
+u/literal/none	count	uni	Шерлок Зябликов
+# case-insensitive (Unicode simple case folding: k and K, s and ſ, Greek sigmas)
+u/ci/en	count	uni	(?i)Sherlock
+u/ci/ru	count	ru	(?i)шерлок
+u/ci/el	count	uni	(?i)σίσυφος
+u/ci/alt	count	uni	(?i)Holmes|Watson|Moriarty
+u/ci/alt-ru	count	ru	(?i)Шерлок|Холмс|Ватсон|Мориарти
+# literal sets
+u/alt/ru	count	ru	Шерлок|Холмс|Ватсон|Мориарти|Лондон
+u/alt/mixed	count	uni	Holmes|Холмс|福尔摩斯|ホームズ|Χολμς
+# word and letter runs
+u/word/uni	count	uni	\w+
+u/word/ru	count	ru	\w+
+u/word/zh	count	zh	\w+
+u/word/bounded	count	uni	\b\w+\b
+u/letter/uni	count	uni	\p{L}+
+u/letter/greek	count	uni	\p{Greek}+
+u/letter/cyrillic	count	uni	\p{Cyrillic}+
+u/letter/han	count	uni	\p{Han}+
+u/letter/upper	count	uni	\p{Lu}\p{Ll}+
+u/digit/uni	count	uni	\d+
+u/space/uni	count	uni	\s+
+u/nonspace/uni	count	uni	\S+
+u/dot/uni	count	uni	.
+# structured extraction with Unicode classes
+u/extract/email	count	uni	[\w.%+-]+@[\w.-]+\.\w{2,}
+u/extract/date	count	uni	\d{4}-\d{2}-\d{2}
+u/extract/ident	count	uni	\b\p{L}[\p{L}\p{N}_]*\b
+u/extract/suffix	count	ru	\w+ость\b
+u/extract/cap-name	count	uni	\b\p{Lu}\w+\b
+# sparse and no matches
+u/sparse/emoji	count	uni	\p{Emoji_Presentation}
+u/none/words	count	uni	\w{40}
+u/none/greek	count	ru	\p{Greek}+
+# every span
+u/spans/word	spans	uni	\w+
+u/spans/ru	spans	ru	\w+
+u/spans/ci	spans	uni	(?i)Sherlock
+# captures
+u/captures/pair	captures	uni	(\w+)\s+(\w+)
+u/captures/name	captures	uni	(\p{Lu}\w*)\s(\p{Lu}\w*)
+u/captures/date	captures	uni	(\d{4})-(\d{2})-(\d{2})
+# ReDoS shapes with Unicode classes
+u/redos/nested-30	count	a*30	(\w+)+b
+u/redos/nested-1000	count	a*1000	(\w+)+b
+u/redos/alt-30	count	a*30	(\w|\w\w)+b
+# compilation of Unicode classes
+u/compile/word	compile	-	\w+
+u/compile/letter	compile	-	\p{L}+
+u/compile/ci	compile	-	(?i)Шерлок Холмс
+u/compile/scripts	compile	-	[\p{Greek}\p{Cyrillic}\p{Han}]+
+u/compile/ident	compile	-	\b\p{L}[\p{L}\p{N}_]*\b

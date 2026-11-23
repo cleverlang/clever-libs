@@ -7,7 +7,7 @@
 # Rounds alternate the order of the C and Rust processes. Prints raw lines
 #   round \t row \t engine \t matches \t checksum \t best_ns \t median_ns \t bytes \t status
 # which bench/report.py turns into BENCHMARKS.md's tables.
-#   bench/run.sh [ROUNDS] [MS] [OUT] [ROW-PREFIX]
+#   [SUITES="bytes unicode"] bench/run.sh [ROUNDS] [MS] [OUT] [ROW-PREFIX]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROUNDS=${1:-5}
@@ -32,14 +32,19 @@ echo "# compiler: $(tools/clever.sh --version 2>/dev/null | head -1 || echo clev
 echo "# $(clang --version | head -1); $(rustc --version); regex 1.13.2; PCRE2 $(pcre2-config --version 2>/dev/null || echo '?'); node $(node --version)"
 echo "# corpora:"; sed 's/^/#   /' "$OUT/corpus.sha256"
 echo "# load before: $(sysctl -n vm.loadavg)"
+# the suites: bytes (bench/rows.tsv) and Unicode (bench/rows-unicode.tsv, every engine with -u)
 for r in $(seq 1 "$ROUNDS"); do
-  if (( r % 2 == 1 )); then
-    "$OUT/bench_c" bench/rows.tsv "$OUT/corpus" "$MS" clever,pcre2-jit,pcre2 "$PREFIX" | sed "s/^/$r\t/"
-    bench/rust/target/release/rxbench bench/rows.tsv "$OUT/corpus" "$MS" "$PREFIX" | sed "s/^/$r\t/"
-  else
-    bench/rust/target/release/rxbench bench/rows.tsv "$OUT/corpus" "$MS" "$PREFIX" | sed "s/^/$r\t/"
-    "$OUT/bench_c" bench/rows.tsv "$OUT/corpus" "$MS" clever,pcre2-jit,pcre2 "$PREFIX" | sed "s/^/$r\t/"
-  fi
-  node bench/wasm/bench.mjs bench/rows.tsv "$OUT/corpus" "$MS" "$OUT/regex.direct.wasm,$OUT/regex.llvm.wasm" "$PREFIX" | sed "s/^/$r\t/"
+  for suite in ${SUITES:-bytes unicode}; do
+    rows=bench/rows.tsv; u=()
+    [[ $suite == unicode ]] && { rows=bench/rows-unicode.tsv; u=(-u); }
+    if (( r % 2 == 1 )); then
+      "$OUT/bench_c" ${u[@]+"${u[@]}"} "$rows" "$OUT/corpus" "$MS" clever,pcre2-jit,pcre2 "$PREFIX" | sed "s/^/$r\t/"
+      bench/rust/target/release/rxbench ${u[@]+"${u[@]}"} "$rows" "$OUT/corpus" "$MS" "$PREFIX" | sed "s/^/$r\t/"
+    else
+      bench/rust/target/release/rxbench ${u[@]+"${u[@]}"} "$rows" "$OUT/corpus" "$MS" "$PREFIX" | sed "s/^/$r\t/"
+      "$OUT/bench_c" ${u[@]+"${u[@]}"} "$rows" "$OUT/corpus" "$MS" clever,pcre2-jit,pcre2 "$PREFIX" | sed "s/^/$r\t/"
+    fi
+    node bench/wasm/bench.mjs ${u[@]+"${u[@]}"} "$rows" "$OUT/corpus" "$MS" "$OUT/regex.direct.wasm,$OUT/regex.llvm.wasm" "$PREFIX" | sed "s/^/$r\t/"
+  done
   echo "# load after round $r: $(sysctl -n vm.loadavg)"
 done

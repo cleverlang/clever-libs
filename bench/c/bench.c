@@ -10,7 +10,10 @@
 // The checksum sums group spans for captures rows and start + end of every match for spans
 // rows (every match's span computed), so engines can be compared beyond the count.
 //
-//   bench ROWS CORPUSDIR MS ENGINE[,ENGINE...] [ROW-PREFIX]
+//   bench [-u] ROWS CORPUSDIR MS ENGINE[,ENGINE...] [ROW-PREFIX]
+// -u: every engine in its Unicode mode: clever-regex with flags 96 (Unicode, UTF-8 mode:
+// regex::Regex's semantics), PCRE2 with PCRE2_UTF | PCRE2_UCP (the subject's UTF-8 checked
+// once per corpus, as a Rust &str is; an empty match then moves on by a character).
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
 #include <stdio.h>
@@ -24,6 +27,7 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 typedef struct { uint8_t *data; size_t len; char name[64]; } corpus_t;
 static corpus_t corp[16]; static int ncorp;
 static const char *cdir;
+static int unicode;
 
 static corpus_t *load(const char *name) {
   for (int i = 0; i < ncorp; i++) if (!strcmp(corp[i].name, name)) return &corp[i];
@@ -59,7 +63,7 @@ static uint8_t *cbuf;
 static int clever_compile_only(clever_t *c, const char *pat) {
   uint64_t cs = clever_regex_compile_size();
   if (!cbuf) cbuf = malloc(cs);
-  uint64_t used = clever_regex_compile(cbuf, cs, (const uint8_t *)pat, strlen(pat), 0);
+  uint64_t used = clever_regex_compile(cbuf, cs, (const uint8_t *)pat, strlen(pat), unicode ? 96 : 0);
   if (clever_regex_is_error(used)) return 0;
   c->prog = malloc(used); memcpy(c->prog, cbuf, used); c->plen = used;
   c->ws = NULL;
@@ -110,7 +114,7 @@ typedef struct { pcre2_code *re; pcre2_match_data *md; int jit; } pcre_t;
 
 static int pcre_compile_(pcre_t *p, const char *pat, int jit) {
   int err; PCRE2_SIZE off;
-  p->re = pcre2_compile((PCRE2_SPTR)pat, PCRE2_ZERO_TERMINATED, 0, &err, &off, NULL);
+  p->re = pcre2_compile((PCRE2_SPTR)pat, PCRE2_ZERO_TERMINATED, unicode ? (PCRE2_UTF | PCRE2_UCP) : 0, &err, &off, NULL);
   if (!p->re) return 0;
   p->jit = jit;
   if (jit && pcre2_jit_compile(p->re, PCRE2_JIT_COMPLETE) != 0) { pcre2_code_free(p->re); return 0; }
@@ -119,6 +123,7 @@ static int pcre_compile_(pcre_t *p, const char *pat, int jit) {
 }
 
 static int pmatch(pcre_t *p, const uint8_t *h, size_t n, size_t at, uint32_t opts) {
+  if (unicode) opts |= PCRE2_NO_UTF_CHECK;
   return p->jit ? pcre2_jit_match(p->re, h, n, at, opts, p->md, NULL) : pcre2_match(p->re, h, n, at, opts, p->md, NULL);
 }
 
@@ -140,6 +145,7 @@ static result_t pcre_run(pcre_t *p, const char *kind, const uint8_t *h, size_t n
     if (rc == PCRE2_ERROR_NOMATCH) {
       if (opts == 0) break;
       opts = 0; at++;
+      if (unicode) while (at < n && (h[at] & 0xC0) == 0x80) at++;
       continue;
     }
     if (rc < 0) { r.status = (rc == PCRE2_ERROR_MATCHLIMIT || rc == PCRE2_ERROR_DEPTHLIMIT || rc == PCRE2_ERROR_HEAPLIMIT) ? 2 : 1; break; }
@@ -162,7 +168,8 @@ static int cmpu64(const void *a, const void *b) {
 }
 
 int main(int argc, char **argv) {
-  if (argc < 5) { fprintf(stderr, "usage: bench ROWS CORPUSDIR MS ENGINES [PREFIX]\n"); return 2; }
+  if (argc > 1 && !strcmp(argv[1], "-u")) { unicode = 1; argv++; argc--; }
+  if (argc < 5) { fprintf(stderr, "usage: bench [-u] ROWS CORPUSDIR MS ENGINES [PREFIX]\n"); return 2; }
   cdir = argv[2];
   double ms = atof(argv[3]);
   const char *engines = argv[4];
