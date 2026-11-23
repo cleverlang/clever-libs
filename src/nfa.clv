@@ -533,6 +533,46 @@ fun rangeFirst(p: &mut Bytes, lo: U64, hi: U64): Bool {
 // The byte classes of the forward NFA at `base` (nf states; bitmaps at `boff`): bytes in
 // one class are interchangeable for every transition and look-around. Writes P_CLS and
 // P_REP; returns the number of classes.
+// byteClasses' refinement by every state's bytes, with refineRange's scratch (dedup: skip a
+// range refined already, RANGE_SEEN cleared). The class count.
+fun refineStates(p: &mut Bytes, base: U64, nf: U64, pool: U64, boff: U64, cls: &mut Array<U64, 256>,
+    size: &mut Array<U64, 256>, ncls0: U64, dedup: Bool): U64 {
+  var ncls = ncls0
+  var cnt = [0u64; 256]
+  var mv = [NONE32; 256]
+  var tl = [0u64; 256]
+  for (id in 0u64 until nf) {
+    if (ncls < 256u64) {
+      val at = base +% id *% NFA_STATE
+      val k = rd8(p, at)
+      if (k == K_RANGE) {
+        val lo = rd8(p, at +% 1u64)
+        val hi = rd8(p, at +% 2u64)
+        if (!dedup || rangeFirst(p, lo, hi)) {
+          if (lo == hi) { ncls = isolate(cls, size, ncls, lo) }
+          else if (!(lo == 0u64 && hi == 255u64)) { ncls = refineRange(cls, size, ncls, lo, hi, cnt, mv, tl) }
+        }
+      } else if (k == K_CLASS) {
+        ncls = refine(p, cls, size, ncls, boff +% rd32(p, at +% 8u64) *% BMP_SIZE, 0u64, 0u64)
+      } else if (k == K_SPARSE) {
+        val c = rd32(p, at +% 4u64)
+        val first = pool +% rd32(p, at +% 8u64) *% POOL_ENTRY
+        var i = 0u64
+        while (i < c && i < 256u64 && ncls < 256u64) decreases (256u64 - i) {
+          val lo = rd8(p, first +% i *% POOL_ENTRY)
+          val hi = rd8(p, first +% i *% POOL_ENTRY +% 1u64)
+          if (!dedup || rangeFirst(p, lo, hi)) {
+            if (lo == hi) { ncls = isolate(cls, size, ncls, lo) }
+            else if (!(lo == 0u64 && hi == 255u64)) { ncls = refineRange(cls, size, ncls, lo, hi, cnt, mv, tl) }
+          }
+          i = i + 1u64
+        }
+      }
+    }
+  }
+  ncls
+}
+
 fun byteClasses(p: &mut Bytes, base: U64, nf: U64, boff: U64, looks: U64, uw: Bool): U64 {
   val pool = base +% nf *% NFA_STATE
   var cls = [0u64; 256]
@@ -556,37 +596,39 @@ fun byteClasses(p: &mut Bytes, base: U64, nf: U64, boff: U64, looks: U64, uw: Bo
     ncls = refine(p, cls, size, ncls, NONE32, 97u64, 122u64)
   }
   if ((looks & LOOK_LINE_BITS) != 0u64) { ncls = isolate(cls, size, ncls, 10u64) }
-  // the byte ranges already refined by (a range refines once: sparse states repeat a few
-  // ranges many times), a bit per (lo, hi) in the UTF-8 compiler's in-degree scratch
-  fillBytes(p, RANGE_SEEN, 8192u64, 0u8)
-  var cnt = [0u64; 256]
-  var mv = [NONE32; 256]
-  var tl = [0u64; 256]
+  // which refinements the states need: a byte range of several bytes (not all of them) or
+  // sparse transitions need refineRange's scratch; sparse states repeat a few ranges many
+  // times, so those (and large NFAs) skip a range refined already (RANGE_SEEN, a bit per
+  // (lo, hi) in the UTF-8 compiler's in-degree scratch: 8 KiB to clear, which a small
+  // pattern's compile would mostly spend on)
+  var multi = false
+  var sparse = false
   for (id in 0u64 until nf) {
-    if (ncls < 256u64) {
-      val at = base +% id *% NFA_STATE
-      val k = rd8(p, at)
-      if (k == K_RANGE) {
-        val lo = rd8(p, at +% 1u64)
-        val hi = rd8(p, at +% 2u64)
-        if (rangeFirst(p, lo, hi)) {
-          if (lo == hi) { ncls = isolate(cls, size, ncls, lo) }
-          else if (!(lo == 0u64 && hi == 255u64)) { ncls = refineRange(cls, size, ncls, lo, hi, cnt, mv, tl) }
-        }
-      } else if (k == K_CLASS) {
-        ncls = refine(p, cls, size, ncls, boff +% rd32(p, at +% 8u64) *% BMP_SIZE, 0u64, 0u64)
-      } else if (k == K_SPARSE) {
-        val c = rd32(p, at +% 4u64)
-        val first = pool +% rd32(p, at +% 8u64) *% POOL_ENTRY
-        var i = 0u64
-        while (i < c && i < 256u64 && ncls < 256u64) decreases (256u64 - i) {
-          val lo = rd8(p, first +% i *% POOL_ENTRY)
-          val hi = rd8(p, first +% i *% POOL_ENTRY +% 1u64)
-          if (rangeFirst(p, lo, hi)) {
-            if (lo == hi) { ncls = isolate(cls, size, ncls, lo) }
-            else if (!(lo == 0u64 && hi == 255u64)) { ncls = refineRange(cls, size, ncls, lo, hi, cnt, mv, tl) }
-          }
-          i = i + 1u64
+    val at = base +% id *% NFA_STATE
+    val k = rd8(p, at)
+    if (k == K_SPARSE) {
+      sparse = true
+      multi = true
+    } else if (k == K_RANGE) {
+      val lo = rd8(p, at +% 1u64)
+      val hi = rd8(p, at +% 2u64)
+      if (lo != hi && !(lo == 0u64 && hi == 255u64)) { multi = true }
+    }
+  }
+  val dedup = sparse || nf > 512u64
+  if (dedup) { fillBytes(p, RANGE_SEEN, 8192u64, 0u8) }
+  if (multi) { ncls = refineStates(p, base, nf, pool, boff, cls, size, ncls, dedup) }
+  else {
+    // single bytes and byte sets only
+    for (id in 0u64 until nf) {
+      if (ncls < 256u64) {
+        val at = base +% id *% NFA_STATE
+        val k = rd8(p, at)
+        if (k == K_RANGE) {
+          val lo = rd8(p, at +% 1u64)
+          if (lo == rd8(p, at +% 2u64)) { ncls = isolate(cls, size, ncls, lo) }
+        } else if (k == K_CLASS) {
+          ncls = refine(p, cls, size, ncls, boff +% rd32(p, at +% 8u64) *% BMP_SIZE, 0u64, 0u64)
         }
       }
     }

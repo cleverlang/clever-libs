@@ -221,3 +221,11 @@ a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa
 # nesting
 ((((((((((a))))))))))	a
 (?:(?:(?:(?:(?:a)))))+	aa
+# a prefilter whose candidates come every few bytes and fail: the forward search pauses it
+# (32 calls skipping under 8 bytes on average) and finishes with the DFA alone
+ab\d	ababababababababababababababababababababababababababababababababababababababababab1 ab2
+(ab)(\d)	abxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxab7
+[xyz]q\d	xqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqzq9 yq
+\bfoo\d	foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo3
+(?i)abc\d	ABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxaBc5
+ab\d	abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab

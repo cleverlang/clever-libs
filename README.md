@@ -21,9 +21,10 @@ emitter.
   generated Unicode cases (patterns built from Unicode classes, properties, case folding,
   scope toggles and look-arounds, on multilingual and invalid-UTF-8 haystacks): 0
   differences outside the documented ones (CRLF mode is rejected, the NFA size limit
-  differs: docs/DESIGN.md, `tests/known.txt`). Every Unicode class query the tables answer
-  (5,313: each `\p{..}`, Perl class, case-folded range and negation) is compared with
-  regex-syntax's set, all 544.7 million memberships.
+  differs: docs/DESIGN.md, `tests/known.txt`) and one generated case set aside under
+  responsible disclosure (`tests/run.sh` reads that list from outside the repository). Every
+  Unicode class query the tables answer (5,313: each `\p{..}`, Perl class, case-folded range
+  and negation) is compared with regex-syntax's set, all 544.7 million memberships.
 - **Proven laws.** 25 laws are proven by the Clever kernel, among them that UTF-8 encoding
   and decoding are inverse and accept exactly the scalar values, that the byte-range
   sequences Utf8Sequences emits match exactly the encodings of their code-point range, that

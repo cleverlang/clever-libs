@@ -93,8 +93,8 @@ fun teddyBuild(p: &mut Bytes, off: U64): U64 {
   // two of them select as well as more bytes would, at half the work.
   var leadCount = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
   for (pos in 0u64 until 8u64) {
-    for (i in 0u64 until 64u64) {
-      if (i < n && pos < minLen) {
+    if (pos < minLen) {
+      for (i in 0u64 until n) {
         val c = stageByte(p, i, pos)
         if (c >= 0xC2u64 && c <= 0xF4u64) { leadCount[pos] = leadCount[pos] +% 1u64 }
       }
@@ -143,8 +143,8 @@ fun teddyBuild(p: &mut Bytes, off: U64): U64 {
   // bytes, whose high nibbles are all 8..B)
   var seen = [0u64, 0u64, 0u64, 0u64]
   var distinct = 0u64
-  for (i in 0u64 until 64u64) {
-    if (i < n && stageLen(p, i) >= m) {
+  for (i in 0u64 until n) {
+    if (stageLen(p, i) >= m) {
       val c = stageByte(p, i, offs[0]) & 255u64
       if (((seen[(c >> 6) & 3u64] >> (c & 63u64)) & 1u64) == 0u64) {
         seen[(c >> 6) & 3u64] = seen[(c >> 6) & 3u64] | (1u64 << (c & 63u64))
@@ -154,11 +154,11 @@ fun teddyBuild(p: &mut Bytes, off: U64): U64 {
   }
   // (only when the whole fingerprints have more values: then round robin would mix them)
   var prefixes = 0u64
-  for (i in 0u64 until 64u64) {
-    if (i < n && stageLen(p, i) >= m) {
+  for (i in 0u64 until n) {
+    if (stageLen(p, i) >= m) {
       var fresh = true
-      for (j in 0u64 until 64u64) {
-        if (j < i && stageLen(p, j) >= m) {
+      for (j in 0u64 until i) {
+        if (stageLen(p, j) >= m) {
           var same = true
           for (k in 0u64 until 4u64) { if (k < m && stageByte(p, i, offs[k]) != stageByte(p, j, offs[k])) { same = false } }
           if (same) { fresh = false }
