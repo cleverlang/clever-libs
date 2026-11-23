@@ -112,15 +112,23 @@ fun utf8To32From(dst: &mut Slice<U32>, src: &Bytes, i0: U64, o0: U64): U64 {
   o
 }
 
-// UTF-8 → Latin-1 from (i, o): a character above U+00FF is TOO_LARGE at its lead byte.
+// The character at `i` for Latin-1 output: as utf8Next, but in simdutf's order a 3- or
+// 4-byte lead (E0..F7) is TOO_LARGE at once, and C4..DF once its continuation byte is there.
+fun latin1Next(b: &Bytes, i: U64): U64 {
+  if (i < b.len && b[i] >= 0xE0u8 && b[i] < 0xF8u8) { return err(TOO_LARGE, i) }
+  val r = utf8Next(b, i)
+  if (!isError(r) && stepCp(r) > 0xFFu64) { return err(TOO_LARGE, i) }
+  r
+}
+
+// UTF-8 → Latin-1 from (i, o).
 fun utf8ToLatin1From(dst: &mut Bytes, src: &Bytes, i0: U64, o0: U64): U64 {
   val n = src.len
   var i = i0
   var o = o0
   while (i < n) decreases (n - i) {
-    val r = utf8Next(src, i)
+    val r = latin1Next(src, i)
     if (isError(r)) { return r }
-    if (stepCp(r) > 0xFFu64) { return err(TOO_LARGE, i) }
     if (o >= dst.len) { return err(OUTPUT_BUFFER_TOO_SMALL, i) }
     dst[o] = stepCp(r).truncU8()
     o = o +% 1u64

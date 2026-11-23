@@ -21,11 +21,11 @@ target Clever emits: the C `#error`s on big-endian), UTF-32 `uint32_t` code poin
 | `clever_utf16le_to_utf8(dst, src16)` | validating transcode; result: bytes written |
 | `clever_utf32_to_utf8(dst, src32)` | validating transcode; result: bytes written |
 | `clever_latin1_to_utf8(dst, src)` | always valid; result: bytes written |
-| `clever_utf8_to_latin1(dst, src)` | validating; a character above U+00FF is `TOO_LARGE` |
+| `clever_utf8_to_latin1(dst, src)` | validating; a character above U+00FF is `TOO_LARGE` (in simdutf's order: a 3- or 4-byte lead E0..F7 at once, C4..DF once its continuation byte is there) |
 | `clever_utf16_len_from_utf8(src)`, `clever_utf8_len_from_utf16le(src16)`, `clever_utf8_len_from_utf32(src32)`, `clever_utf8_len_from_latin1(src)` | the exact output size of the transcode of a **valid** input (on invalid input, a number no larger than the input's worst case) |
 | `clever_base64_encode(dst, src, opt)` | characters written |
 | `clever_base64_decode(dst, src, opt)` | bytes written; strict (§4) |
-| `clever_base64_encoded_len(n, opt)`, `clever_base64_decoded_max(n)` | sizes |
+| `clever_base64_encoded_len(n, opt)`, `clever_base64_decoded_len(src, opt)` | sizes: the encoding of `n` bytes; the bytes a successful decode of `src` writes (from its length and final `=` alone) |
 | `clever_utf8_is_error(r)`, `clever_utf8_error_code(r)`, `clever_utf8_error_pos(r)` | read a result |
 
 ### Results
@@ -44,10 +44,10 @@ can be compared with simdutf's `result{error, count}` field by field:
 | 4 | `OVERLONG` | C0/C1 leads, E0 80..9F, F0 80..8F |
 | 5 | `TOO_LARGE` | above U+10FFFF (F4 90.., F5..F7; UTF-32 > 0x10FFFF); above U+00FF for Latin-1 output |
 | 6 | `SURROGATE` | U+D800..DFFF in UTF-8 or UTF-32; an unpaired surrogate in UTF-16 |
-| 7 | `INVALID_BASE64_CHARACTER` | a byte outside the alphabet, or a misplaced `=` |
+| 7 | `INVALID_BASE64_CHARACTER` | a byte outside the alphabet, or a misplaced `=` (after a full group, more than two, more than the group needs, or followed by another byte); `pos` the byte, or the first `=` |
 | 8 | `BASE64_INPUT_REMAINDER` | a final group of one character, or padding that is not exactly right |
 | 9 | `BASE64_EXTRA_BITS` | the unused bits of the last group are not zero |
-| 10 | `OUTPUT_BUFFER_TOO_SMALL` | `dst` is too short; `pos` is the input position of the first unit that did not fit |
+| 10 | `OUTPUT_BUFFER_TOO_SMALL` | `dst` is too short. Transcoders: `pos` is the input position of the first character that did not fit. Base64: checked first, against the size of a successful result (`clever_base64_encoded_len`, `clever_base64_decoded_len`), `pos` 0 |
 
 The UTF-8 error and its position are those of simdutf's scalar `validate_with_errors`
 (which its SIMD kernels reproduce): scanning characters from the start, at the first one
@@ -157,7 +157,7 @@ and no trusted shortcut), in `src/laws.clv`:
 - RFC 4648: both alphabets are bijections between 0..63 and their 64 characters, and
   every other byte decodes to "invalid"; the vector lane functions (Muła's encode offset
   table, the decode classification and offset tables) agree with the scalar tables on
-  every input; the size functions (`encoded_len`, `decoded_max`) are exact bounds.
+  every input; the size functions are exact (`encoded_len` is 4⌈n/3⌉ padded, ⌊4n/3⌉ unpadded; a decode writes exactly `decoded_len`).
 
 **Tested**, not proven: that the vector loops compute what the scalar code computes (the
 kernel does not translate vector code; `tests/tested_laws.txt` lists the laws run by

@@ -1,0 +1,67 @@
+package utf8
+
+// UTF-8 validation in vectors (docs/DESIGN.md §3): Keiser & Lemire, "Validating UTF-8 in
+// less than one instruction per byte" (2021). The three nibble tables are simdutf's (see
+// NOTICE); src/laws.clv proves their lane function against the RFC 3629 grammar.
+
+// The errors of the byte pairs (previous, current) and of the continuation rule, of the 16
+// bytes `x` that follow `previous` (the 16 bytes before them).
+inline fun klCheck16(x: Vec<U8, 16>, previous: Vec<U8, 16>): Vec<U8, 16> {
+  val p1 = shuffle2(previous, x, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30)
+  val p2 = shuffle2(previous, x, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29)
+  val p3 = shuffle2(previous, x, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28)
+  val previousHigh = Vec<U8, 16>(2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73)
+  val previousLow = Vec<U8, 16>(
+    231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203, 219, 203, 203)
+  val currentHigh = Vec<U8, 16>(1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1)
+  val pairErrors = lookup16(previousHigh, p1 >> 4)
+    & lookup16(previousLow, p1 & Vec<U8, 16>.splat(15))
+    & lookup16(currentHigh, x >> 4)
+  // bit 7: a continuation byte must be here (two or three after a 3- or 4-byte lead)
+  val required = (Vec<U8, 16>.splat(223).lt(p2) | Vec<U8, 16>.splat(239).lt(p3))
+    & Vec<U8, 16>.splat(128)
+  pairErrors ^ required
+}
+
+// Lanes of the last three bytes that start a character which needs more bytes than the
+// vector has left.
+inline fun klUnfinished(x: Vec<U8, 16>): Vec<U8, 16> =
+  Vec<U8, 16>(255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 239, 223, 191).lt(x)
+
+inline fun hi7(v: Vec<U8, 16>): Bool = anyNonZero(v & Vec<U8, 16>.splat(128))
+
+// Where the scalar code takes over at `i` (every byte before `i` checked by the vectors):
+// the lead byte of the character the last bytes before `i` belong to, or `i`.
+inline fun charStart(b: &Bytes, i: U64): U64 {
+  if (i > b.len) { return i }
+  val s1 = if (i > 0u64 && isCont(b[i - 1u64])) { i - 1u64 } else { i }
+  val s2 = if (s1 < i && s1 > 0u64 && isCont(b[s1 - 1u64])) { s1 - 1u64 } else { s1 }
+  val s3 = if (s2 < s1 && s2 > 0u64 && isCont(b[s2 - 1u64])) { s2 - 1u64 } else { s2 }
+  if (s3 > 0u64 && s3 <= b.len && b[s3 - 1u64] >= 0xC0u8) { s3 - 1u64 } else { s3 }
+}
+
+// UTF-8 validation: b.len, or the first error (that of the scalar code, which runs again
+// from the start of the character before the 64 bytes in which the vectors saw one).
+fun utf8Validate(b: &Bytes): U64 {
+  val n = b.len
+  var previous = Vec<U8, 16>.splat(0)
+  var incomplete = Vec<U8, 16>.splat(0)
+  val blocks = n / 64u64
+  for (k in 0u64 until blocks) {
+    val o = 64u64 * k
+    val a = Vec<U8, 16>.loadLe(b, o)
+    val bb = Vec<U8, 16>.loadLe(b, o + 16u64)
+    val c = Vec<U8, 16>.loadLe(b, o + 32u64)
+    val d = Vec<U8, 16>.loadLe(b, o + 48u64)
+    if (hi7(a | bb | c | d)) {
+      val e = klCheck16(a, previous) | klCheck16(bb, a) | klCheck16(c, bb) | klCheck16(d, c)
+      if (anyNonZero(e)) { return utf8ValidateFrom(b, charStart(b, o)) }
+      previous = d
+      incomplete = klUnfinished(d)
+    } else {
+      if (anyNonZero(incomplete)) { return utf8ValidateFrom(b, charStart(b, o)) }
+      previous = d
+    }
+  }
+  utf8ValidateFrom(b, charStart(b, blocks * 64u64))
+}
