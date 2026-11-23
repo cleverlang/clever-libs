@@ -1,0 +1,132 @@
+# Unicode edge cases: pattern \t haystack \t flags (32 Unicode on, 64 UTF-8 mode: 96 is
+# regex::Regex::new). Haystack escapes: \n \t \r \\ \xHH (bytes).
+#
+# case folding: k K KELVIN SIGN, s S LONG S, sigma forms, titlecase, the dotted i
+(?i)k	kK\xe2\x84\xaa	96
+(?i)K	kK\xe2\x84\xaa	96
+(?i)\x{212A}	kK\xe2\x84\xaa	96
+(?i)s	sS\xc5\xbf	96
+(?i)\x{17F}	sS\xc5\xbf	96
+(?i)σ	σςΣ	96
+(?i)ς	σςΣ	96
+(?i)Σ	σςΣ	96
+(?i)ǅ	ǄǅǆDž	96
+(?i)İ	İiIı	96
+(?i)ı	İiIı	96
+(?i)ß	ßẞss	96
+(?i)sherlock	SHERLOCK ſherlocK sherlock Sherloc\xe2\x84\xaa	96
+(?i)holmes|watson	HOLMES Watson WATSON holmeſ	96
+(?i)шерлок	ШЕРЛОК Шерлок шерЛОК	96
+(?i)σίσυφος	ΣΊΣΥΦΟΣ σίσυφοσ	96
+(?i)[k-s]	K\xe2\x84\xaa\xc5\xbfz	96
+(?i)[^k]	kK\xe2\x84\xaax	96
+(?i)[a-z&&[^k]]+	abKkz\xe2\x84\xaa	96
+(?-i:k)(?i:k)	kK kk K\xe2\x84\xaa	96
+(?i)k	kK\xe2\x84\xaa	32
+(?i)k	kK\xe2\x84\xaa	0
+(?i)(?-u:k)	kK\xe2\x84\xaa	32
+# perl classes and dot
+\w+	café naïve Ελλάδα Россия 中文 日本語 हिन्दी ١٢٣	96
+\d+	123 ١٢٣ ४५६ 7	96
+\s+	a b\xc2\xa0c\xe2\x80\x83d\xe3\x80\x80e\xe2\x80\xa8f	96
+\W+	café, naïve! Ελλάδα;	96
+.	aé中😀	96
+.+	aé中😀\nb	96
+(?s).+	aé\n中	96
+(?-u:\w)+	café	96
+(?-u:\w)+	café	32
+(?-u:.)+	café	32
+(?-u:.)	a	96
+(?-u:\xFF)	\xff	32
+(?-u:\xFF)	a	96
+(?-u:[^a])	b	96
+(?-u:\W)	b	96
+(?-u:[[:^alpha:]])	1	96
+\xFF	ÿ\xff	96
+\xFF	ÿ\xff	32
+[\xFF]	ÿ	96
+# properties
+\p{L}+	abc Ελλάδα 123 中文	96
+\p{Lu}+	ABC Ελλάδα ΑΒΓ	96
+\p{Greek}+	abc Ελλάδα 中文	96
+\p{Cyrillic}+	Россия abc	96
+\p{Han}+	中文 日本語 漢字	96
+\p{Nd}+	123 ١٢٣ ४५६	96
+\P{L}+	abc 123 Ελλάδα!	96
+\pL\pN	a1 Ω٣	96
+\p{Hiragana}\p{Katakana}	あア ア	96
+\p{Emoji}	a😀b	96
+\p{scx=Hira}	あア	96
+\p{sc=Greek}	α	96
+\p{gc=Lu}	A	96
+\p{General_Category=Letter}	a	96
+\p{age=3.0}	a\xe2\x82\xac	96
+\p{Is_Greek}	α	96
+\p{ greek }	α	96
+\p{Greek_}	α	96
+\p{Foo}	a	96
+\p{^Greek}	a	96
+\p{Greek	a	96
+\p	a	96
+\pé	a	96
+\p{L}	a	0
+[\p{L}&&\p{Greek}]+	abcΑΒΓ	96
+[\w--\d]+	ab12cd٣	96
+[^\w\s]+	ab, cd!	96
+[\p{Lu}~~\p{Greek}]+	ABΑΒαβ	96
+[α-ω]+	αβγ ΑΒΓ	96
+[а-яё]+	привет ёж	96
+[😀-🙏]+	😀😂🙏x	96
+[^a]	é	96
+[^a]	é	32
+[^a]	é	0
+[é]	é	0
+[é]	é	32
+# word boundaries
+\b\w+\b	café naïve Ελλάδα	96
+\bé	é xé	96
+\Bé	é xé	96
+\b	éa	96
+\B	éa	96
+\b{start}\w+	Ελλάδα και	96
+\w+\b{end}	Ελλάδα και	96
+\<\w	αβ γδ	96
+\w\>	αβ γδ	96
+\b{start-half}	éa é	96
+\b{end-half}	éa é	96
+(?-u:\b)	éa	32
+(?-u:\b)é	xé é	32
+\bx\b	éxé x	96
+\b\d+\b	٣٤ 12 x5	96
+\b	\xffa\xff	32
+\B	\xff\xff	32
+\B	é\x80	32
+\b{start-half}	\x80a	32
+# empty matches never split a scalar value in UTF-8 mode
+	é中😀	96
+	é中😀	32
+a*	é中😀	96
+a*	é中😀	32
+\b|é	é	96
+(?:)	é	64
+x?	éxé	96
+\B	中文	96
+# Unicode literals and prefilters
+Шерлок	Шерлок Холмс Шерлок	96
+中文	中文中文 中	96
+😀	a😀😀b	96
+Ελλάδα|Россия|中文	Россия Ελλάδα 中文	96
+é+	ééé e	96
+# group names
+(?P<名>a)	a	96
+(?P<σ1>a)	a	96
+(?<é>a)	a	96
+(?P<1a>a)	a	96
+(?P<a١>a)	a	96
+(?P<a b>a)	a	96
+# invalid UTF-8 haystacks, Unicode on, bytes API
+\w+	a\xffé\x80b	32
+.+	a\xffé\xc3	32
+[^a]+	\xff\xfe	32
+\p{L}	\xc3\xa9\xc3	32
+(?i)k	\xe2\x84	32

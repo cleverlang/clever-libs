@@ -1,22 +1,29 @@
 #!/usr/bin/env bash
 # The gate: everything that must hold before a commit (README.md, "Tests").
 #
-#   tests/run.sh            the fast tier: 30,000 generated cases, a few minutes
-#   tests/run.sh --full     240,000 generated cases (and ASan/UBSan and both wasm routes on all)
+#   tests/run.sh            the fast tier: 30,000 generated cases without Unicode and 30,000
+#                           with it, a few minutes
+#   tests/run.sh --full     240,000 of each (and ASan/UBSan and both wasm routes on all)
 #
 #  1. obligations: `clever check`; `clever prove` of every module (every law proven by the
 #     kernel, cached in out/prove-cache); the API's @noabort obligations exactly
 #     tests/noabort.expect (all strict); `clever c --require-noabort` under
 #     CLEVER_TV=strict; no trap site left (tools/sites.py)
-#  2. the oracle (tests/oracle: Rust regex 1.13.2, bytes, Unicode off) writes the verdicts
-#     of the hand-written cases (tests/cases/*.txt) and of generated cases
+#  2. the oracle (tests/oracle: Rust regex 1.13.2: regex::bytes with Unicode off and on,
+#     regex::Regex) writes the verdicts of the hand-written cases (tests/cases/*.txt), of
+#     generated cases, and the exact classes of every \p{..} query and case folding
+#     (tests/cases/uclass.lst, from tools/gen_unicode.py)
 #  3. C: every case compared field by field (tests/c/check.c) at -O2, then under
-#     ASan/UBSan; tests/c/edges.c: the C ABI's boundary cases
+#     ASan/UBSan; every class's members over all scalar values (check -u);
+#     tests/c/edges.c: the C ABI's boundary cases
 #  4. wasm: the same cases through `clever wasm` (LLVM) and `clever wasm --direct`
 #  5. dist/ is what tools/dist.sh makes of the sources now
 #
 # Expected verdicts never come from the code under test: they are Rust regex's.
-# Differences listed in tests/known.txt (README.md, "Differences") are counted, not failed.
+# Differences listed in tests/known.txt (README.md, "Differences") are counted, not failed,
+# as are size-limit differences (Rust's 10 MiB NFA limit against clever-regex's 32,768
+# states) and the cases of a private list of findings under responsible disclosure
+# (~/.clever-security-inbox/clever-regex-*/known-patterns.txt, never in the repository).
 # Needs clang, cargo, node, python3. Heavy steps take the host lock (tools/heavy.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -56,14 +63,19 @@ CASES="$OUT/cases"; rm -rf "$CASES"; mkdir -p "$CASES"
 for f in tests/cases/*.txt; do $ORACLE expect "$f" > "$CASES/$(basename "$f" .txt).tsv"; done
 n=10000; seeds="1 2 3"; [[ $full == 1 ]] && { n=20000; seeds="1 2 3 4 5 11 12 13 14 15 21 22"; }
 for s in $seeds; do $ORACLE gen "$s" "$n" > "$CASES/gen-$s.tsv"; done
-echo "   $(cat "$CASES"/*.tsv | wc -l | tr -d ' ') cases"
+for s in $seeds; do $ORACLE ugen "$s" "$n" > "$CASES/ugen-$s.tsv"; done
+$ORACLE uclass tests/cases/uclass.lst > "$OUT/uclass.tsv"
+PRIV="$OUT/private-known.txt"
+cat ~/.clever-security-inbox/clever-regex-*/known-patterns.txt > "$PRIV" 2>/dev/null || : > "$PRIV"
+echo "   $(cat "$CASES"/*.tsv | wc -l | tr -d ' ') cases ($(cat "$CASES"/ugen-*.tsv "$CASES"/unicode.tsv | wc -l | tr -d ' ') Unicode), $(wc -l < "$OUT/uclass.tsv" | tr -d ' ') classes"
 
 step "C: -O2, ASan/UBSan, ABI edges"
 clang -O2 -w -I "$OUT" tests/c/check.c "$OUT/regex.c" -o "$OUT/check"
-"$OUT/check" -k tests/known.txt "$CASES"/*.tsv
+"$OUT/check" -k tests/known.txt -p "$PRIV" "$CASES"/*.tsv
+"$OUT/check" -u "$OUT/uclass.tsv"
 clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -I "$OUT" tests/c/check.c "$OUT/regex.c" -o "$OUT/check_asan"
-if [[ $full == 1 ]]; then tools/heavy.sh "$OUT/check_asan" -k tests/known.txt "$CASES"/*.tsv
-else "$OUT/check_asan" -k tests/known.txt "$CASES"/edge.tsv "$CASES"/gen-1.tsv; fi
+if [[ $full == 1 ]]; then tools/heavy.sh "$OUT/check_asan" -k tests/known.txt -p "$PRIV" "$CASES"/*.tsv
+else "$OUT/check_asan" -k tests/known.txt -p "$PRIV" "$CASES"/edge.tsv "$CASES"/gen-1.tsv "$CASES"/unicode.tsv "$CASES"/ugen-1.tsv; fi
 clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -I "$OUT" tests/c/edges.c "$OUT/regex.c" -o "$OUT/edges_asan"
 "$OUT/edges_asan"
 
@@ -71,8 +83,8 @@ step "wasm: LLVM route and clever wasm --direct"
 $C wasm src/api.clv -o "$OUT/regex.llvm.wasm"
 $C wasm src/api.clv --direct -o "$OUT/regex.direct.wasm"
 command -v wasm-validate > /dev/null && wasm-validate "$OUT/regex.direct.wasm"
-if [[ $full == 1 ]]; then node tests/wasm/check.mjs tests/known.txt "$OUT/regex.llvm.wasm,$OUT/regex.direct.wasm" "$CASES"/*.tsv
-else node tests/wasm/check.mjs tests/known.txt "$OUT/regex.llvm.wasm,$OUT/regex.direct.wasm" "$CASES"/edge.tsv "$CASES"/gen-2.tsv; fi
+if [[ $full == 1 ]]; then node tests/wasm/check.mjs "tests/known.txt,$PRIV" "$OUT/regex.llvm.wasm,$OUT/regex.direct.wasm" "$CASES"/*.tsv
+else node tests/wasm/check.mjs "tests/known.txt,$PRIV" "$OUT/regex.llvm.wasm,$OUT/regex.direct.wasm" "$CASES"/edge.tsv "$CASES"/gen-2.tsv "$CASES"/unicode.tsv "$CASES"/ugen-2.tsv; fi
 
 step "dist/ is current"
 tools/dist.sh "$OUT/dist" > /dev/null

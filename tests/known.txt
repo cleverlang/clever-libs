@@ -1,8 +1,6 @@
 # Patterns (hex) whose verdict differs from Rust regex for a documented reason
 # (README.md, "Differences from Rust regex"). tests/c/check.c -k counts, not fails, them.
-# (?u)a: Unicode mode is not implemented (bytes only)
-283f752961
-# (?R)a: CRLF mode is not implemented
+# (?R)a: CRLF mode is not implemented (Unicode mode is: (?u) no longer differs)
 283f522961
 # a{40000}: over 32,768 NFA states (Rust limits by memory: 10 MiB)
 617b34303030307d

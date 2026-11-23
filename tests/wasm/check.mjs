@@ -3,15 +3,22 @@
 // with Rust regex's verdicts: rejection, groups, is_match, count, and the captures of the
 // first 64 matches (captures_iter replayed with clever_regex_captures_at).
 //
-//   node tests/wasm/check.mjs KNOWN MODULE.wasm[,MODULE2.wasm] FILE...
+//   node tests/wasm/check.mjs KNOWN[,PRIVATE] MODULE.wasm[,MODULE2.wasm] FILE...
+//
+// Verdicts and lists as tests/c/check.c: BIG and E_TOO_BIG are size-limit differences,
+// UNSPEC cases are checked for compiling and their group count only, PRIVATE lists cases
+// under responsible disclosure (kept outside the repository).
 //
 // ABI (clever wasm, both routes): a `&Bytes` is an (i32 pointer, i64 length) pair into the
 // exported memory, above `__heap_base`; U64 is i64, U32 i32, Bool i32.
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 
-const [knownPath, mods, ...files] = process.argv.slice(2);
-const known = new Set(readFileSync(knownPath, "utf8").split("\n").filter((l) => l && !l.startsWith("#")));
+const [knownPaths, mods, ...files] = process.argv.slice(2);
+const list = (p) => (p ? readFileSync(p, "utf8").split("\n").filter((l) => l && !l.startsWith("#")) : []);
+const [knownPath, privPath] = knownPaths.split(",");
+const known = new Set(list(knownPath));
+const priv = new Set(list(privPath));
 const unhex = (s) => (s === "-" ? new Uint8Array(0) : Uint8Array.from(s.match(/../g), (h) => parseInt(h, 16)));
 const cases = [];
 for (const f of files) {
@@ -40,9 +47,10 @@ for (const path of mods.split(",")) {
     if (need > 0) mem.grow(need);
   };
   ensure(wsAt);
-  let n = 0, diffs = 0, rejected = 0, knownd = 0;
+  let n = 0, diffs = 0, rejected = 0, knownd = 0, sized = 0, unspec = 0, privd = 0;
   for (const c of cases) {
-    const pat = unhex(c[0]), flags = Number(c[1]), hay = unhex(c[2]), wantErr = c[3] === "ERR";
+    const pat = unhex(c[0]), flags = Number(c[1]), hay = unhex(c[2]);
+    const wantBig = c[3] === "BIG", wantErr = wantBig || c[3] === "ERR";
     ensure(base + csize);
     new Uint8Array(mem.buffer, base, 4096).fill(0xa5);
     const patAt = wsAt + wsCap;
@@ -50,9 +58,13 @@ for (const path of mods.split(",")) {
     new Uint8Array(mem.buffer, patAt, pat.length).set(pat);
     const used = ex.clever_regex_compile(base, BigInt(csize), patAt, BigInt(pat.length), flags);
     const gotErr = ex.clever_regex_is_error(used) !== 0;
+    const gotBig = gotErr && ex.clever_regex_error_code(used) === 19n;
     n++;
-    if (gotErr !== wantErr) {
+    if (wantBig && gotBig) { rejected++; continue; }
+    if (gotErr !== wantErr || (wantErr && wantBig !== gotBig)) {
       if (known.has(c[0])) { knownd++; continue; }
+      if (wantBig || gotBig) { sized++; continue; }
+      if (gotErr === wantErr) { rejected++; continue; }
       diffs++;
       console.log(`DIFF ${basename(path)} compile: rust ${wantErr ? "rejects" : "accepts"} ${JSON.stringify(Buffer.from(pat).toString("latin1"))}`);
       continue;
@@ -65,6 +77,11 @@ for (const path of mods.split(",")) {
     new Uint8Array(mem.buffer, hayAt, hay.length).set(hay);
     const P = [base, used], H = [hayAt, BigInt(hay.length)], W = [wsAt, BigInt(wsCap)];
     const ng = Number(ex.clever_regex_group_count(...P));
+    if (c[3] === "UNSPEC") {
+      if (ng !== Number(c[4])) { diffs++; console.log(`DIFF ${basename(path)} groups ${JSON.stringify(Buffer.from(pat).toString("latin1"))}`); }
+      else unspec++;
+      continue;
+    }
     const isM = Number(ex.clever_regex_is_match(...P, ...H, ...W));
     const cnt = Number(ex.clever_regex_count(...P, ...H, ...W));
     const out = [];
@@ -90,11 +107,13 @@ for (const path of mods.split(",")) {
     let fn = 0;
     while (ex.clever_regex_find_next(...P, ...H, iterAt, 16n, spanAt, 16n, ...W) === 1n && fn <= hay.length + 2) fn++;
     if (ng !== Number(c[4]) || isM !== Number(c[5]) || cnt !== Number(c[6]) || got !== c[7] || fn !== Number(c[6])) {
+      if (priv.has(c[0])) { privd++; continue; }
       diffs++;
       console.log(`DIFF ${basename(path)} search ${JSON.stringify(Buffer.from(pat).toString("latin1"))} on ${JSON.stringify(Buffer.from(hay).toString("latin1"))}\n  rust:   ${c.slice(4).join(" ")}\n  clever: ${ng} ${isM} ${cnt} ${got} (find_next ${fn})`);
     }
   }
-  console.log(`${basename(path)}: ${n} cases: ${diffs} differences, ${rejected} rejected by both, ${knownd} known differences`);
+  console.log(`${basename(path)}: ${n} cases: ${diffs} differences, ${rejected} rejected by both, ${knownd} known differences, ${sized} size-limit differences` +
+    (privd ? `, ${privd} under responsible disclosure` : "") + (unspec ? `, ${unspec} unspecified searches` : ""));
   bad += diffs;
 }
 process.exit(bad ? 1 : 0);

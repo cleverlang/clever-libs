@@ -1,19 +1,31 @@
-// The differential oracle: Rust's regex crate (bytes API, Unicode mode off) decides what
-// every case must give. clever-regex never sees this code; its harnesses only read the
-// files written here.
+// The differential oracle: Rust's regex crate decides what every case must give.
+// clever-regex never sees this code; its harnesses only read the files written here.
 //
 //   oracle gen SEED N            N random cases (valid and malformed patterns) with verdicts
+//   oracle ugen SEED N           N random Unicode cases (the three modes below)
 //   oracle expect FILE           the cases of a hand-written file with verdicts
+//   oracle uclass FILE           per pattern of FILE (one per line, Unicode mode): the exact
+//                                set of scalar values regex-syntax gives it (table checks)
 //
 // Output: one line per case, `hex(pattern) \t flags \t hex(haystack) \t verdict`, where the
-// verdict is `ERR` or `OK \t groups \t is_match \t count \t captures`: the captures of the
-// first 64 matches of captures_iter, `;`-separated, each `|`-separated groups `s,e` or `-`.
-// flags: 1 i, 2 m, 4 s, 8 U, 16 x.
+// verdict is `ERR`, `BIG` (Rust's CompiledTooBig: a size limit, counted apart), `UNSPEC \t
+// groups` (UTF-8 mode, a haystack that is not UTF-8 and a pattern that can match the empty
+// string: unspecified in regex-automata, so only compiling and the group count are checked) or
+// `OK \t groups \t is_match \t count \t captures`: the captures of the first 64 matches of
+// captures_iter, `;`-separated, each `|`-separated groups `s,e` or `-`.
+// flags: 1 i, 2 m, 4 s, 8 U, 16 x; 32 Unicode on; 64 UTF-8 mode (regex::Regex). The modes:
+//   0   regex::bytes, unicode(false)          (Round 1 and 2)
+//   32  regex::bytes, unicode(true)           any haystack
+//   96  regex::Regex (unicode(true), UTF-8)   UTF-8 haystacks; other haystacks through
+//       regex-automata's meta::Regex built exactly as regex::Regex builds it (utf8_empty and
+//       syntax utf8 on, the same limits), which is what regex::Regex runs
+//   64  regex::Regex with unicode(false)
 //
 // Hand-written files: `pattern \t haystack [\t flags]` per line, `#` comments; in the
 // haystack \n \t \r \\ \xHH are escapes (patterns are taken verbatim).
 
 use regex::bytes::RegexBuilder;
+use regex_automata::{meta, util::syntax, MatchKind};
 use std::io::{BufRead, Write};
 
 fn hex(b: &[u8]) -> String {
@@ -27,9 +39,94 @@ fn hex(b: &[u8]) -> String {
     s
 }
 
+// The fields after the verdict OK from one engine's answers.
+fn ok_line(ng: usize, is_match: bool, count: usize, caps: Vec<String>) -> String {
+    let caps = if caps.is_empty() { "-".to_string() } else { caps.join(";") };
+    format!("OK\t{}\t{}\t{}\t{}", ng, is_match as u32, count, caps)
+}
+
+fn span_list(ng: usize, get: &dyn Fn(usize) -> Option<(usize, usize)>) -> String {
+    let mut g = Vec::new();
+    for i in 0..ng {
+        match get(i) {
+            Some((s, e)) => g.push(format!("{},{}", s, e)),
+            None => g.push("-".to_string()),
+        }
+    }
+    g.join("|")
+}
+
 fn verdict(pat: &str, flags: u32, hay: &[u8]) -> String {
+    let uni = flags & 32 != 0;
+    if flags & 64 != 0 {
+        // regex::Regex (UTF-8 mode)
+        if let Ok(h) = std::str::from_utf8(hay) {
+            let re = regex::RegexBuilder::new(pat)
+                .unicode(uni)
+                .case_insensitive(flags & 1 != 0)
+                .multi_line(flags & 2 != 0)
+                .dot_matches_new_line(flags & 4 != 0)
+                .swap_greed(flags & 8 != 0)
+                .ignore_whitespace(flags & 16 != 0)
+                .build();
+            let re = match re {
+                Ok(r) => r,
+                Err(regex::Error::CompiledTooBig(_)) => return "BIG".to_string(),
+                Err(_) => return "ERR".to_string(),
+            };
+            let ng = re.captures_len();
+            let mut out = Vec::new();
+            for caps in re.captures_iter(h).take(64) {
+                out.push(span_list(ng, &|i| caps.get(i).map(|m| (m.start(), m.end()))));
+            }
+            return ok_line(ng, re.is_match(h), re.find_iter(h).count(), out);
+        }
+        // not UTF-8: the meta regex regex::Regex wraps, on the bytes. When the pattern can
+        // match the empty string its behavior is unspecified there (utf8_empty's docs: its
+        // engines can disagree, is_match with find): UNSPEC, only the compile verdict and
+        // the group count are compared
+        let metac = meta::Config::new()
+            .nfa_size_limit(Some(10 * (1 << 20)))
+            .hybrid_cache_capacity(2 * (1 << 20))
+            .match_kind(MatchKind::LeftmostFirst)
+            .utf8_empty(true);
+        let syntaxc = syntax::Config::new()
+            .utf8(true)
+            .unicode(uni)
+            .case_insensitive(flags & 1 != 0)
+            .multi_line(flags & 2 != 0)
+            .dot_matches_new_line(flags & 4 != 0)
+            .swap_greed(flags & 8 != 0)
+            .ignore_whitespace(flags & 16 != 0);
+        let re = match meta::Builder::new().configure(metac).syntax(syntaxc).build(pat) {
+            Ok(r) => r,
+            Err(e) if e.size_limit().is_some() => return "BIG".to_string(),
+            Err(_) => return "ERR".to_string(),
+        };
+        let ng = re.captures_len();
+        let can_be_empty = regex_syntax::ParserBuilder::new()
+            .utf8(true)
+            .unicode(uni)
+            .case_insensitive(flags & 1 != 0)
+            .multi_line(flags & 2 != 0)
+            .dot_matches_new_line(flags & 4 != 0)
+            .swap_greed(flags & 8 != 0)
+            .ignore_whitespace(flags & 16 != 0)
+            .build()
+            .parse(pat)
+            .map(|h| h.properties().minimum_len().map_or(true, |m| m == 0))
+            .unwrap_or(true);
+        if can_be_empty {
+            return format!("UNSPEC\t{}", ng);
+        }
+        let mut out = Vec::new();
+        for caps in re.captures_iter(hay).take(64) {
+            out.push(span_list(ng, &|i| caps.get_group(i).map(|s| (s.start, s.end))));
+        }
+        return ok_line(ng, re.is_match(hay), re.find_iter(hay).count(), out);
+    }
     let re = RegexBuilder::new(pat)
-        .unicode(false)
+        .unicode(uni)
         .case_insensitive(flags & 1 != 0)
         .multi_line(flags & 2 != 0)
         .dot_matches_new_line(flags & 4 != 0)
@@ -38,24 +135,15 @@ fn verdict(pat: &str, flags: u32, hay: &[u8]) -> String {
         .build();
     let re = match re {
         Ok(r) => r,
+        Err(regex::Error::CompiledTooBig(_)) => return "BIG".to_string(),
         Err(_) => return "ERR".to_string(),
     };
     let ng = re.captures_len();
-    let is_match = re.is_match(hay) as u32;
-    let count = re.find_iter(hay).count();
     let mut out = Vec::new();
     for caps in re.captures_iter(hay).take(64) {
-        let mut g = Vec::new();
-        for i in 0..ng {
-            match caps.get(i) {
-                Some(m) => g.push(format!("{},{}", m.start(), m.end())),
-                None => g.push("-".to_string()),
-            }
-        }
-        out.push(g.join("|"));
+        out.push(span_list(ng, &|i| caps.get(i).map(|m| (m.start(), m.end()))));
     }
-    let caps = if out.is_empty() { "-".to_string() } else { out.join(";") };
-    format!("OK\t{}\t{}\t{}\t{}", ng, is_match, count, caps)
+    ok_line(ng, re.is_match(hay), re.find_iter(hay).count(), out)
 }
 
 fn line(pat: &str, flags: u32, hay: &[u8]) -> String {
@@ -360,6 +448,218 @@ impl Gen {
     }
 }
 
+// ---------------------------------------------------------------- Unicode cases
+
+// Characters for Unicode haystacks and literals: ASCII, Latin-1 and Latin Extended (case
+// pairs, ß ẞ, the dotted and dotless i), the case-folding specials (K KELVIN SIGN, ſ LONG S,
+// σ ς Σ, ǅ titlecase), Greek, Cyrillic, Hebrew, Arabic, Devanagari (and their digits),
+// CJK, kana, Hangul, emoji, combining marks, Unicode spaces, and characters at the UTF-8
+// length boundaries.
+const UCHARS: &[&str] = &[
+    "a", "b", "c", "k", "K", "s", "S", "x", "A", "B", "e", "z", "_", "0", "1", "9", " ", ".", "-", ",", "\n", "\t",
+    "é", "É", "à", "ñ", "Ñ", "ü", "ß", "ẞ", "ı", "İ", "ø", "æ", "Æ", "ǅ", "ǆ", "Ǆ", "ﬀ",
+    "\u{212A}", "ſ", "σ", "ς", "Σ", "α", "β", "γ", "Δ", "δ", "ω", "Ω", "ά", "ΐ",
+    "к", "К", "а", "я", "Я", "ё", "Ё", "ж", "Щ",
+    "א", "ש", "ع", "ب", "١", "٣", "क", "ष", "५", "०",
+    "中", "文", "字", "人", "あ", "ア", "ン", "한", "글",
+    "😀", "🦀", "👍", "\u{1F3FD}", "\u{0300}", "\u{0301}", "\u{200D}", "\u{FE0F}",
+    "\u{00A0}", "\u{2003}", "\u{3000}", "\u{2028}", "\u{85}",
+    "\u{7F}", "\u{80}", "\u{7FF}", "\u{800}", "\u{FFFF}", "\u{10000}", "\u{10FFFF}", "\u{D7FF}", "\u{E000}",
+];
+
+// Byte sequences that are not UTF-8 (for the modes that take any haystack).
+const BADBYTES: &[&[u8]] = &[
+    b"\xff", b"\x80", b"\xc3", b"\xe2\x82", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xc0\xaf", b"\xa9",
+    b"\xf0\x9f\x98", b"\xe0\x80\x80", b"\xfe",
+];
+
+impl Gen {
+    fn uchar(&mut self) -> &'static str {
+        UCHARS[self.below(UCHARS.len() as u64) as usize]
+    }
+
+    fn uhay(&mut self, bad: bool) -> Vec<u8> {
+        let n = self.below(28) as usize;
+        let mut h = Vec::new();
+        for _ in 0..n {
+            if bad && self.below(10) == 0 {
+                h.extend_from_slice(BADBYTES[self.below(BADBYTES.len() as u64) as usize]);
+            } else {
+                h.extend_from_slice(self.uchar().as_bytes());
+            }
+        }
+        h
+    }
+
+    fn ulit(&mut self) -> String {
+        let c = self.uchar();
+        match c {
+            "\n" => "\\n".to_string(),
+            "\t" => "\\t".to_string(),
+            " " if self.below(2) == 0 => "\\x20".to_string(),
+            "." | "-" => format!("\\{}", c),
+            _ => {
+                let ch = c.chars().next().unwrap() as u32;
+                match self.below(8) {
+                    0 => format!("\\x{{{:x}}}", ch),
+                    1 if ch < 0x10000 => format!("\\u{:04x}", ch),
+                    2 if ch <= 0xFF => format!("\\x{:02x}", ch),
+                    _ => c.to_string(),
+                }
+            }
+        }
+    }
+
+    fn uprop(&mut self) -> String {
+        let names = [
+            "L", "Lu", "Ll", "Lt", "Lm", "Lo", "N", "Nd", "Nl", "No", "P", "Pd", "Ps", "S", "Sm", "Z", "Zs", "M", "Mn",
+            "C", "Cc", "Cf", "Cn", "Greek", "Cyrillic", "Han", "Latin", "Arabic", "Devanagari", "Hebrew",
+            "Hiragana", "Katakana", "Hangul", "Common", "Inherited", "Letter", "Decimal_Number", "Alphabetic",
+            "White_Space", "Uppercase", "Lowercase", "Emoji", "Emoji_Presentation", "Any", "Assigned", "ASCII",
+            "sc=Greek", "scx=Grek", "scx:Hira", "gc=Lu", "gc:Nd", "General_Category=Letter", "Script=Latin",
+            "age=3.0", "Age:V6_1", "wb=ALetter", "gcb=Extend", "sb=Upper", "greek", "IsGreek", "is_greek", " Greek ",
+            "Greek_", "Lu!=x", "sc!=Latin", "lc", "cf", "sc", "Foo", "^Greek", "", ":", "isc", "Nd=", "gc=",
+            "ideographic", "XID_Start", "Dash", "Hex_Digit", "ahex", "Math", "Changes_When_Casefolded",
+        ];
+        let n = names[self.below(names.len() as u64) as usize];
+        let one = ["L", "N", "P", "S", "Z", "M", "C", "l", "n", "Q", "é"];
+        match self.below(10) {
+            0 => format!("\\p{}", one[self.below(one.len() as u64) as usize]),
+            1 => format!("\\P{}", one[self.below(one.len() as u64) as usize]),
+            2 | 3 => format!("\\P{{{}}}", n),
+            _ => format!("\\p{{{}}}", n),
+        }
+    }
+
+    fn uclass(&mut self, depth: u32) -> String {
+        let mut s = String::from("[");
+        if self.below(3) == 0 {
+            s.push('^');
+        }
+        let n = 1 + self.below(3);
+        for _ in 0..n {
+            match self.below(14) {
+                0..=3 => s.push_str(&self.ulit()),
+                4..=5 => s.push_str(self.pick(&["a-z", "α-ω", "А-Я", "а-яё", "\\x{100}-\\x{17f}", "😀-🙏", "0-9", "Ā-ž",
+                    "\\x00-\\x7f", "\\x80-\\xff", "ぁ-ゖ", "一-龥", "\\u0370-\\u03ff", "k-s", "K-S", "σ-ω"])),
+                6..=7 => s.push_str(self.pick(&["\\d", "\\w", "\\s", "\\D", "\\W", "\\S"])),
+                8..=9 => { let p = self.uprop(); s.push_str(&p) }
+                10 => s.push_str(self.pick(&["[:alpha:]", "[:digit:]", "[:^alpha:]", "[:space:]", "[:word:]", "[:upper:]"])),
+                11 if depth < 2 => { let c = self.uclass(depth + 1); s.push_str(&c) }
+                12 if depth < 2 => {
+                    s.push_str(self.pick(&["&&", "--", "~~"]));
+                    let r = match self.below(3) { 0 => self.uprop(), 1 => self.uclass(depth + 1), _ => self.ulit() };
+                    s.push_str(&r);
+                }
+                _ => s.push_str(&self.ulit()),
+            }
+        }
+        s.push(']');
+        s
+    }
+
+    fn uatom(&mut self, depth: u32) -> String {
+        let r = self.below(if depth >= 3 { 72 } else { 100 });
+        match r {
+            0..=24 => self.ulit(),
+            25..=28 => ".".to_string(),
+            29..=36 => self.pick(&["\\w", "\\d", "\\s", "\\W", "\\D", "\\S", "\\w", "\\d"]).to_string(),
+            37..=42 => self.uprop(),
+            43..=52 => self.uclass(0),
+            53..=60 => self.pick(&["\\b", "\\B", "^", "$", "\\A", "\\z", "\\<", "\\>", "\\b{start}", "\\b{end}",
+                "\\b{start-half}", "\\b{end-half}", "(?m)^", "(?m)$", "\\b", "\\B"]).to_string(),
+            61..=63 => self.pick(&["(?i)", "(?-u)", "(?u)", "(?i-u)", "(?-i)", "(?s)", "(?is)", "(?x)", "(?iu)", "(?m)"]).to_string(),
+            64..=67 => {
+                // a scope with Unicode off: bytes classes and boundaries (some match invalid
+                // UTF-8: errors in UTF-8 mode)
+                let inner = self.pick(&["\\w", "\\b", "[a-z]", "\\d+", ".", "\\xff", "[^a]", "\\W", "\\B", "(?i:k)", "\\s",
+                    "[[:^alpha:]]", "\\x41", "[\\x00-\\x7f]", "é", "[é]", "\\p{L}", "\\x{e9}"]);
+                format!("(?-u:{})", inner)
+            }
+            _ => {
+                let inner = self.ualt(depth + 1);
+                match self.below(10) {
+                    0..=4 => format!("({})", inner),
+                    5..=6 => format!("(?:{})", inner),
+                    7 => {
+                        self.names += 1;
+                        let nm = self.pick(&["n", "名", "σ", "x_", "é", "ab", "Ω1"]);
+                        format!("(?P<{}{}>{})", nm, self.names, inner)
+                    }
+                    8 => format!("(?u:{})", inner),
+                    _ => format!("({}{})", self.pick(&["?i:", "?-u:", "?u:", "?s:", "?iu:", "?i-u:", "?U:"]), inner),
+                }
+            }
+        }
+    }
+
+    fn upiece(&mut self, depth: u32) -> String {
+        let a = self.uatom(depth);
+        let q = match self.below(20) {
+            0..=2 => "*",
+            3..=5 => "+",
+            6..=7 => "?",
+            8 => "{2}",
+            9 => "{0,2}",
+            10 => "{1,}",
+            11 => "{2,3}",
+            12 => "*?",
+            13 => "+?",
+            14 => "??",
+            _ => "",
+        };
+        format!("{}{}", a, q)
+    }
+
+    fn uconcat(&mut self, depth: u32) -> String {
+        let n = 1 + self.below(if depth == 0 { 4 } else { 3 });
+        (0..n).map(|_| self.upiece(depth)).collect()
+    }
+
+    fn ualt(&mut self, depth: u32) -> String {
+        let n = if self.below(4) == 0 { 2 + self.below(2) } else { 1 };
+        let mut parts = Vec::new();
+        for _ in 0..n {
+            parts.push(if self.below(14) == 0 { String::new() } else { self.uconcat(depth) });
+        }
+        parts.join("|")
+    }
+
+    // A Unicode case: a mode (UTF-8 mode most often), a pattern, a haystack (invalid UTF-8
+    // sometimes, where the mode allows it, and for UTF-8 mode through the meta regex).
+    fn ucase(&mut self) -> (String, u32, Vec<u8>) {
+        self.names = 0;
+        let mode = match self.below(10) { 0..=5 => 96, 6..=8 => 32, _ => 0 };
+        let bad = self.below(5) == 0;
+        let p = match self.below(8) {
+            0 => {
+                // runs of classes and words (\w+, \b\w+\b, \p{L}+, \d{2,})
+                let pre = self.pick(&["", "", "\\b", "(?m)^", "\\B", "\\<", "\\b{start}"]);
+                let a = self.pick(&["\\w", "\\d", "\\s", "\\p{L}", "\\p{Greek}", "\\p{Cyrillic}", "\\p{Han}", "[^\\s]", ".",
+                    "\\W", "[α-ω]", "\\p{Lu}", "(?i)σ", "(?i)k", "(?i)s", "[\\w--\\d]", "\\pN"]);
+                let q = self.pick(&["+", "{2,}", "{1,3}", "*", "+?", "{2}"]);
+                let post = self.pick(&["", "", "\\b", "$", "\\B", "\\>", "\\b{end}"]);
+                format!("{}{}{}{}", pre, a, q, post)
+            }
+            1 => {
+                // case-insensitive words in several scripts
+                let w = self.pick(&["sherlock", "Holmes", "straße", "STRASSE", "σίσυφος", "ΣΊΣΥΦΟΣ", "kelvin", "Шерлок",
+                    "холмс", "café", "ǅungla", "ſtar", "Kα", "δΔ"]);
+                let alt = if self.below(3) == 0 { format!("|{}", self.pick(&["watson", "Ватсон", "ωμέγα", "k"])) } else { String::new() };
+                format!("(?i){}{}", w, alt)
+            }
+            2 => self.uprop(),
+            3 => self.uclass(0),
+            _ => self.ualt(0),
+        };
+        let p = if self.below(10) == 0 { self.mutate(&p) } else { p };
+        let flags = mode | if self.below(8) == 0 { [1u32, 2, 4, 8, 16, 5][self.below(6) as usize] } else { 0 };
+        let strbad = self.below(6) == 0;
+        let hay = self.uhay(bad && mode != 96 || (mode == 96 && strbad));
+        (p, flags, hay)
+    }
+}
+
 fn unescape(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::new();
@@ -399,6 +699,52 @@ fn main() {
                 writeln!(out, "{}", line(&p, f, &h)).unwrap();
             }
         }
+        Some("ugen") => {
+            let seed: u64 = args[2].parse().expect("seed");
+            let n: u64 = args[3].parse().expect("count");
+            let mut g = Gen { s: seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0x7777, names: 0 };
+            for _ in 0..n {
+                let (p, f, h) = g.ucase();
+                writeln!(out, "{}", line(&p, f, &h)).unwrap();
+            }
+        }
+        Some("uclass") => {
+            // per pattern: hex(pattern) \t ranges (lo-hi,... in hex) as regex-syntax gives the
+            // class (Unicode and UTF-8 mode), or ERR; the C checker matches every scalar value
+            let f = std::fs::File::open(&args[2]).expect("pattern file");
+            for l in std::io::BufReader::new(f).lines() {
+                let l = l.unwrap();
+                if l.is_empty() || l.starts_with('#') {
+                    continue;
+                }
+                let hir = regex_syntax::ParserBuilder::new().utf8(true).unicode(true).build().parse(&l);
+                let ranges: Option<Vec<(u32, u32)>> = match hir {
+                    Err(_) => None,
+                    Ok(h) => match h.kind() {
+                        regex_syntax::hir::HirKind::Class(regex_syntax::hir::Class::Unicode(c)) => {
+                            Some(c.ranges().iter().map(|r| (r.start() as u32, r.end() as u32)).collect())
+                        }
+                        regex_syntax::hir::HirKind::Class(regex_syntax::hir::Class::Bytes(c)) => {
+                            Some(c.ranges().iter().map(|r| (r.start() as u32, r.end() as u32)).collect())
+                        }
+                        regex_syntax::hir::HirKind::Literal(lit) => {
+                            let s = std::str::from_utf8(&lit.0).expect("utf8 literal");
+                            let c = s.chars().next().unwrap() as u32;
+                            assert_eq!(s.chars().count(), 1);
+                            Some(vec![(c, c)])
+                        }
+                        k => panic!("not a class: {} {:?}", l, k),
+                    },
+                };
+                match ranges {
+                    None => writeln!(out, "{}\tERR", hex(l.as_bytes())).unwrap(),
+                    Some(rs) => {
+                        let v: Vec<String> = rs.iter().map(|(a, b)| format!("{:x}-{:x}", a, b)).collect();
+                        writeln!(out, "{}\t{}", hex(l.as_bytes()), if v.is_empty() { "-".to_string() } else { v.join(",") }).unwrap();
+                    }
+                }
+            }
+        }
         Some("expect") => {
             let f = std::fs::File::open(&args[2]).expect("case file");
             for l in std::io::BufReader::new(f).lines() {
@@ -414,7 +760,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("usage: oracle gen SEED N | oracle expect FILE");
+            eprintln!("usage: oracle gen SEED N | ugen SEED N | expect FILE | uclass FILE");
             std::process::exit(2);
         }
     }
