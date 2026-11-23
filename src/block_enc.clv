@@ -28,28 +28,19 @@ fun compressBound(n: U64): U64 = if (n > MAX_INPUT) { 0u64 } else { n + n / 255u
 // The number of equal bytes of src[a..] and src[b..] before position `limit` of a
 // (LZ4_count): 8 bytes at a time, then 4, 2, 1. b < a.
 inline fun countEqual(src: &Bytes, a: U64, b: U64, limit: U64): U64 {
-  var r = 0u64
-  if (b < a && a <= limit && limit <= src.len) {
-    val room = limit - a
-    var k = 0u64
-    var n = 0u64
-    val last8 = if (room >= 8u64) { room - 8u64 } else { 0u64 }
-    while (room >= 8u64 && k <= last8) decreases (room - k) {
-      val x = src.loadLe64(a + k) ^ src.loadLe64(b + k)
-      if (x != 0u64) {
-        n = ctz(x).toU64() >> 3
-        break
-      }
-      k = k + 8u64
-    }
-    if (n == 0u64 && k <= room) {
-      if (room - k >= 4u64 && src.loadLe32(a + k) == src.loadLe32(b + k)) { k = k + 4u64 }
-      if (k <= room && room - k >= 2u64 && src.loadLe16(a + k) == src.loadLe16(b + k)) { k = k + 2u64 }
-      if (k < room && src[a + k] == src[b + k]) { k = k + 1u64 }
-    }
-    if (k <= room && n <= room - k) { r = k + n }
+  if (b >= a || a > limit || limit > src.len) { return 0u64 }
+  val room = limit - a
+  var k = 0u64
+  while (k < room && room - k >= 8u64) decreases (room - k) {
+    val x = src.loadLe64(a + k) ^ src.loadLe64(b + k)
+    if (x != 0u64) { return k + (ctz(x).toU64() >> 3) }
+    k = k + 8u64
   }
-  r
+  if (k > room) { return room }
+  if (room - k >= 4u64 && src.loadLe32(a + k) == src.loadLe32(b + k)) { k = k + 4u64 }
+  if (k <= room && room - k >= 2u64 && src.loadLe16(a + k) == src.loadLe16(b + k)) { k = k + 2u64 }
+  if (k < room && src[a + k] == src[b + k]) { k = k + 1u64 }
+  k
 }
 
 // How far the match at src[at] from src[mi] (low <= mi < at) extends backwards: the equal

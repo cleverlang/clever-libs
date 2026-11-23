@@ -60,14 +60,17 @@ fun hcRebase(ws: &mut Bytes, delta: U64) {
 // LZ4HC_Insert: chains updated for indexes next..target - 1 (positions base + idx - HC_IDX0);
 // returns target, the new next (which may go back: liblz4's re-insertion, kept).
 fun hcInsert(ws: &mut Bytes, src: &Bytes, base: U64, next: U64, target: U64): U64 {
-  if (ws.len < HC_WS_SIZE || base > src.len || next < HC_IDX0) { return target }
+  if (ws.len < HC_WS_SIZE || base > src.len || src.len - base < 4u64 || next < HC_IDX0 || src.len > MAX_END) { return target }
+  // positions with 4 bytes after them: indexes below HC_IDX0 + src.len - base - 3
+  val last = HC_IDX0 + (src.len - base - 3u64)
+  val stop = if (target < last) { target } else { last }
   var idx = next
-  while (idx < target && idx - HC_IDX0 <= src.len - base && src.len - base - (idx - HC_IDX0) >= 4u64) decreases (target - idx) {
+  while (idx < stop) decreases (stop - idx) {
     val h = hcHash(src.loadLe32(base + (idx - HC_IDX0)))
-    val head = hcHead(ws, h)
-    // a U32 difference in liblz4: a head ahead of idx wraps, so is capped like a far one
-    val d = if (head > idx || idx - head > MAX_DISTANCE) { MAX_DISTANCE } else { idx - head }
-    hcSetStep(ws, idx, d)
+    // a U32 difference in liblz4: a head ahead of idx wraps to a large one, capped as a
+    // far one is
+    val diff = idx -% hcHead(ws, h)
+    hcSetStep(ws, idx, if (diff > MAX_DISTANCE) { MAX_DISTANCE } else { diff })
     hcSetHead(ws, h, idx)
     idx = idx + 1u64
   }
@@ -76,7 +79,7 @@ fun hcInsert(ws: &mut Bytes, src: &Bytes, base: U64, next: U64, target: U64): U6
 
 // LZ4HC_countPattern: how many bytes of src[p, iEnd) repeat the 4-byte pattern (its bytes
 // in little-endian order, phase 0 at p)
-fun hcCountPattern(src: &Bytes, p: U64, iEnd: U64, pattern: U32): U64 {
+inline fun hcCountPattern(src: &Bytes, p: U64, iEnd: U64, pattern: U32): U64 {
   if (p > iEnd || iEnd > src.len) { return 0u64 }
   val pat = pattern.toU64() | (pattern.toU64() << 32)
   val room = iEnd - p
@@ -109,7 +112,7 @@ fun hcCountPattern(src: &Bytes, p: U64, iEnd: U64, pattern: U32): U64 {
 
 // LZ4HC_reverseCountPattern: how many bytes of src[iLow, p) before p repeat the pattern
 // backwards (the byte before p is the pattern's last)
-fun hcReverseCountPattern(src: &Bytes, p: U64, iLow: U64, pattern: U32): U64 {
+inline fun hcReverseCountPattern(src: &Bytes, p: U64, iLow: U64, pattern: U32): U64 {
   if (iLow > p || p > src.len) { return 0u64 }
   val words = (p - iLow) >> 2
   var w = words
@@ -134,8 +137,15 @@ fun hcReverseCountPattern(src: &Bytes, p: U64, iLow: U64, pattern: U32): U64 {
 fun hcCountBack(src: &Bytes, ip: U64, m: U64, iLow: U64, mLow: U64): U64 {
   if (iLow > ip || mLow > m || ip > src.len || m > src.len) { return 0u64 }
   val most = if (ip - iLow < m - mLow) { ip - iLow } else { m - mLow }
+  // 4 bytes at a time: the equal bytes nearest ip are a difference's high zero bytes
+  var w = 0u64
+  while (w < most && most - w >= 4u64) decreases (most - w) {
+    val v = src.loadLe32(ip - w - 4u64) ^ src.loadLe32(m - w - 4u64)
+    if (v != 0u32) { return w + (clz(v).toU64() >> 3) }
+    w = w + 4u64
+  }
   var back = most
-  for (k in 0u64 until most) {
+  for (k in w until most) {
     if (src[ip - k - 1u64] != src[m - k - 1u64]) {
       back = k
       break
@@ -173,9 +183,24 @@ fun hcSparsestChain(ws: &Bytes, matchIndex: U64, longest: U64, chainPos: U64): (
 // LZ4HC_InsertAndGetWiderMatch for one segment of input: the longest match at ip (absolute)
 // that may also start before it, down to iLow, and end at iHigh; it must beat `longest0`.
 // Candidates are at `low` or later (the prefix start) and within MAX_DISTANCE. Returns
-// (length, offset, how far back it starts from ip, the new insertion index).
-fun hcWider(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, ip: U64, iLow: U64, iHigh: U64,
-    longest0: U64, tries: U64, patternAnalysis: Bool, chainSwap: Bool): (U64, U64, U64, U64) {
+// (length, offset, how far back it starts from ip, the new insertion index). Three
+// instances of one body, each inlined where it is called: hashChain levels 3..8, level 9
+// (pattern analysis), and the optimal parser's levels 10..12 (pattern analysis and chain
+// swapping). `wider` is inlined into the loop over positions (hashChain), `search` the
+// same as a call.
+instance HcPlain = HcSearch(0u64, 0u64)
+instance HcPa = HcSearch(1u64, 0u64)
+instance HcOpt = HcSearch(1u64, 1u64)
+instance ChainPlain = HcChain(HcPlain)
+instance ChainPa = HcChain(HcPa)
+
+// The search, for one setting of pattern analysis (PA) and chain swapping (SWAP).
+module HcSearch(PA: U64, SWAP: U64) {
+  const patternAnalysis: Bool = PA == 1u64
+  const chainSwap: Bool = SWAP == 1u64
+
+inline fun wider(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, ip: U64, iLow: U64, iHigh: U64,
+    longest0: U64, tries: U64): (U64, U64, U64, U64) {
   var longest = longest0
   var offset = 0u64
   var sBack = 0u64
@@ -190,7 +215,9 @@ fun hcWider(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, ip: U6
     val pattern = src.loadLe32(ip)
     var nb = tries
     var chainPos = 0u64
-    var repeat = 0u64                 // 0 untested, 1 not, 2 confirmed
+    // pattern analysis does something only for a pattern of one repeated byte (lz4hc.c's
+    // rep_confirmed); the run at ip is measured when first needed (0 before)
+    val repeated = patternAnalysis && (pattern & 0xFFFFu32) == (pattern >> 16) && (pattern & 0xFFu32) == (pattern >> 24)
     var srcPatternLength = 0u64
     next = hcInsert(ws, src, base, next, ipIndex)
     var mi = hcHead(ws, hcHash(pattern))
@@ -200,8 +227,7 @@ fun hcWider(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, ip: U6
       val mp = mi - HC_IDX0 + base          // the candidate's position (>= low)
       // the 2 bytes ending at the current longest decide first
       // (liblz4 reads before the input when mp + longest <= lookBack: a mismatch here)
-      if (mp + longest >= lookBack + 1u64 && mp + longest - 1u64 - lookBack + 2u64 <= src.len && iLow + longest + 1u64 <= src.len &&
-          src.loadLe16(iLow + longest - 1u64) == src.loadLe16(mp + longest - 1u64 - lookBack)) {
+      if (mp + longest > lookBack && src.loadLe16(iLow + longest - 1u64) == src.loadLe16(mp + longest - 1u64 - lookBack)) {
         if (src.loadLe32(mp) == pattern) {
           val back = if (lookBack > 0u64) { hcCountBack(src, ip, mp, iLow, low) } else { 0u64 }
           val ce = countEqual(src, ip + MINMATCH, mp + MINMATCH, iHigh)
@@ -218,58 +244,40 @@ fun hcWider(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, ip: U6
         }
       }
       var jumped = false
-      if (chainSwap && matchLength == longest && longest <= ipIndex - mi) {
-        val (dist, cp) = hcSparsestChain(ws, mi, longest, chainPos)
-        chainPos = cp
-        if (dist > 1u64) {
-          if (dist > mi) { break }
-          mi = mi - dist
-          jumped = true
+      if (chainSwap) {
+        if (matchLength == longest && longest <= ipIndex - mi) {
+          val (dist, cp) = hcSparsestChain(ws, mi, longest, chainPos)
+          chainPos = cp
+          if (dist > 1u64) {
+            if (dist > mi) { break }
+            mi = mi - dist
+            jumped = true
+          }
         }
       }
       if (!jumped) {
-        val distNext = hcStep(ws, mi)
         var patterned = false
-        if (patternAnalysis && distNext == 1u64 && chainPos == 0u64 && mi > lowest && lowest >= HC_IDX0 && mi < ipIndex && ipIndex <= MAX_END) {
-          val cand = mi - 1u64
-          if (repeat == 0u64) {
-            if ((pattern & 0xFFFFu32) == (pattern >> 16) && (pattern & 0xFFu32) == (pattern >> 24)) {
-              repeat = 2u64
-              val cp = hcCountPattern(src, ip + 4u64, iHigh, pattern)
-              srcPatternLength = (if (cp > iHigh) { iHigh } else { cp }) + 4u64
-            } else {
-              repeat = 1u64
-            }
-          }
-          if (repeat == 2u64 && cand - HC_IDX0 + base <= src.len && src.len - (cand - HC_IDX0 + base) >= 4u64 &&
-              src.loadLe32(cand - HC_IDX0 + base) == pattern) {
-            // the pattern's run around the candidate (LZ4HC_patternSegment), not below lowest
-            val cpos = cand - HC_IDX0 + base
-            val f0 = hcCountPattern(src, cpos + 4u64, iHigh, pattern)
-            val fwd = (if (f0 > iHigh) { iHigh } else { f0 }) + 4u64
-            val back0 = hcReverseCountPattern(src, cpos, low, pattern)
-            val backLen = if (back0 > cand - lowest) { cand - lowest } else { back0 }
-            if (backLen > MAX_END || fwd > MAX_END) { break }
-            val seg = backLen + fwd
-            val fits = seg >= srcPatternLength && fwd <= srcPatternLength
+        if (repeated && (!chainSwap || chainPos == 0u64) && hcStep(ws, mi) == 1u64) {
+          // a run of the pattern: jump along it (out of line)
+          val (st, nmi, nl, no, nspl) = hcPatternJump(ws, src, base, low, ip, iHigh, pattern, lookBack, lowest,
+                                                      ipIndex, mi, longest, offset, srcPatternLength)
+          srcPatternLength = nspl
+          if (st == 3u64) { break }
+          if (st >= 1u64) {
             patterned = true
-            mi = if (fits) { cand + fwd - srcPatternLength } else { cand - backLen }
-            if (!fits && lookBack == 0u64) {
-              val maxML = if (seg < srcPatternLength) { seg } else { srcPatternLength }
-              if (longest < maxML) {
-                if (mi > ipIndex || ipIndex - mi > MAX_DISTANCE) { break }
-                longest = maxML
-                offset = ipIndex - mi
-              }
-              val d2 = hcStep(ws, mi)
-              if (d2 > mi) { break }
-              mi = mi - d2
-            }
+            mi = nmi
+            longest = nl
+            offset = no
           }
         }
         if (!patterned) {
-          if (chainPos > maxLength || mi > MAX_END) { break }
-          val d = hcStep(ws, mi + chainPos)
+          // (chainPos is 0 unless chains are swapped)
+          var at = mi
+          if (chainSwap) {
+            if (chainPos > maxLength || mi > MAX_END) { break }
+            at = mi + chainPos
+          }
+          val d = hcStep(ws, at)
           if (d > mi) { break }
           mi = mi - d
         }
@@ -277,6 +285,63 @@ fun hcWider(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, ip: U6
     }
   }
   (longest, offset, sBack, next)
+}
+
+fun search(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, ip: U64, iLow: U64, iHigh: U64,
+    longest0: U64, tries: U64): (U64, U64, U64, U64) =
+  wider(ws, src, base, low, next0, ip, iLow, iHigh, longest0, tries)
+}
+
+// The pattern analysis of LZ4HC_InsertAndGetWiderMatch at candidate index mi (its chain step
+// is 1) for a pattern of one repeated byte: (0: nothing done, 1: mi moved, 3: stop the
+// search; the new mi, longest, offset; the length of the pattern's run at ip, measured at
+// the first call (spl0 = 0) and kept across candidates).
+inline fun hcPatternJump(ws: &Bytes, src: &Bytes, base: U64, low: U64, ip: U64, iHigh: U64, pattern: U32, lookBack: U64,
+    lowest: U64, ipIndex: U64, mi: U64, longest0: U64, offset0: U64, spl0: U64): (U64, U64, U64, U64, U64) {
+  var st = 0u64
+  var nmi = mi
+  var longest = longest0
+  var offset = offset0
+  var spl = spl0
+  if (mi > lowest && lowest >= HC_IDX0 && mi < ipIndex && ipIndex <= MAX_END && base <= low && low <= ip && ip <= iHigh &&
+      iHigh <= src.len && iHigh <= MAX_END && spl0 <= MAX_END) {
+    val cand = mi - 1u64
+    if (spl == 0u64) {
+      val cp = if (ip + 4u64 <= iHigh) { hcCountPattern(src, ip + 4u64, iHigh, pattern) } else { 0u64 }
+      spl = (if (cp > iHigh) { iHigh } else { cp }) + 4u64
+    }
+    val cpos = cand - HC_IDX0 + base
+    if (cpos <= src.len && src.len - cpos >= 4u64 && src.loadLe32(cpos) == pattern) {
+      // the pattern's run around the candidate (LZ4HC_patternSegment), not below lowest
+      val f0 = hcCountPattern(src, cpos + 4u64, iHigh, pattern)
+      val fwd = (if (f0 > iHigh) { iHigh } else { f0 }) + 4u64
+      val back0 = hcReverseCountPattern(src, cpos, low, pattern)
+      val backLen = if (back0 > cand - lowest) { cand - lowest } else { back0 }
+      if (backLen > MAX_END || fwd > MAX_END || spl > MAX_END) { st = 3u64 }
+      else {
+        val seg = backLen + fwd
+        val fits = seg >= spl && fwd <= spl
+        st = 1u64
+        // (fits: cand + fwd >= cand - backLen + spl; always backLen <= cand - lowest)
+        nmi = if (fits && cand + fwd >= spl) { cand + fwd - spl } else if (backLen <= cand) { cand - backLen } else { cand }
+        if (!fits && lookBack == 0u64) {
+          val maxML = if (seg < spl) { seg } else { spl }
+          if (longest < maxML) {
+            if (nmi > ipIndex || ipIndex - nmi > MAX_DISTANCE) { st = 3u64 }
+            else {
+              longest = maxML
+              offset = ipIndex - nmi
+            }
+          }
+          if (st == 1u64) {
+            val d2 = hcStep(ws, nmi)
+            if (d2 > nmi) { st = 3u64 } else { nmi = nmi - d2 }
+          }
+        }
+      }
+    }
+  }
+  (st, nmi, longest, offset, spl)
 }
 
 // One sequence at dst[op..] (LZ4HC_encodeSequence): the literals src[anchor, ip), the match
@@ -301,11 +366,12 @@ fun putSequence(dst: &mut Bytes, src: &Bytes, op: U64, anchor: U64, ip: U64, off
   o
 }
 
-// LZ4HC_compress_hashChain over src[start, end) (levels 3..9): the block's size or an
-// error. Each found match goes to hcChainParse.
-fun hcHashChain(dst: &mut Bytes, src: &Bytes, start: U64, end: U64, base: U64, low: U64, tries: U64, ws: &mut Bytes): U64 {
+// LZ4HC_compress_hashChain over src[start, end) (levels 3..9) with the search S (pattern
+// analysis or not): the block's size or an error. Each found match goes to chainParse.
+module HcChain(S: HcSearch) {
+
+fun hashChain(dst: &mut Bytes, src: &Bytes, start: U64, end: U64, base: U64, low: U64, tries: U64, ws: &mut Bytes): U64 {
   if (end > src.len || end > MAX_END || start > end || base > low || low > start || ws.len < HC_WS_SIZE) { return lzErr(ERR_GENERIC) }
-  val pa = tries > 128u64
   var next = start - base + HC_IDX0
   var op = 0u64
   var anchor = start
@@ -315,12 +381,12 @@ fun hcHashChain(dst: &mut Bytes, src: &Bytes, start: U64, end: U64, base: U64, l
     val matchlimit = end - LASTLITERALS
     while (ip <= mflimit && anchor <= ip) decreases (end - ip) {
       val first = ip
-      val (l1, o1, b1, n1) = hcWider(ws, src, base, low, next, ip, ip, matchlimit, MINMATCH - 1u64, tries, pa, false)
+      val (l1, o1, b1, n1) = S.wider(ws, src, base, low, next, ip, ip, matchlimit, MINMATCH - 1u64, tries)
       next = n1
       if (l1 < MINMATCH) {
         ip = ip + 1u64
       } else {
-        val (r, nip, nanchor, nn) = hcChainParse(dst, src, base, low, next, op, anchor, ip, l1, o1, end, tries, pa, ws)
+        val (r, nip, nanchor, nn) = chainParse(dst, src, base, low, next, op, anchor, ip, l1, o1, end, tries, ws)
         if (isError(r)) { return r }
         if (nip <= ip || nip > end || nanchor > nip) { return lzErr(ERR_GENERIC) }
         op = r
@@ -339,8 +405,8 @@ fun hcHashChain(dst: &mut Bytes, src: &Bytes, start: U64, end: U64, base: U64, l
 // may replace or shorten it), up to the next position to search: (the output position or
 // an error, ip, anchor, the insertion index). lz4hc.c's gotos become states (2: _Search2,
 // 3: the m3 loop, 4: encode m1 and stop), and every sequence is written at one place.
-fun hcChainParse(dst: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, op0: U64, anchor0: U64, ip0: U64,
-    l1: U64, o1: U64, end: U64, tries: U64, pa: Bool, ws: &mut Bytes): (U64, U64, U64, U64) {
+fun chainParse(dst: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, op0: U64, anchor0: U64, ip0: U64,
+    l1: U64, o1: U64, end: U64, tries: U64, ws: &mut Bytes): (U64, U64, U64, U64) {
   var op = op0
   var anchor = anchor0
   var ip = ip0
@@ -375,7 +441,7 @@ fun hcChainParse(dst: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, 
         len2 = 0u64
         if (ip + len1 <= mflimit && len1 >= 2u64) {
           val s2 = ip + len1 - 2u64
-          val (l2, o2, bk2, n2) = hcWider(ws, src, base, low, next, s2, ip, matchlimit, len1, tries, pa, false)
+          val (l2, o2, bk2, n2) = S.search(ws, src, base, low, next, s2, ip, matchlimit, len1, tries)
           next = n2
           if (bk2 <= s2 && l2 <= end) {
             start2 = s2 - bk2
@@ -426,7 +492,7 @@ fun hcChainParse(dst: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, 
           len3 = 0u64
           if (start2 + len2 <= mflimit && len2 >= 3u64) {
             val s3 = start2 + len2 - 3u64
-            val (l3, o3, bk3, n3) = hcWider(ws, src, base, low, next, s3, start2, matchlimit, len2, tries, pa, false)
+            val (l3, o3, bk3, n3) = S.search(ws, src, base, low, next, s3, start2, matchlimit, len2, tries)
             next = n3
             if (bk3 <= s3 && l3 <= end) {
               start3 = s3 - bk3
@@ -510,6 +576,7 @@ fun hcChainParse(dst: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, 
   }
   (r, ip, anchor, next)
 }
+}
 
 // ---------------------------------------------------------------- the optimal parser
 
@@ -589,7 +656,7 @@ fun hcOptimal(dst: &mut Bytes, src: &Bytes, start: U64, end: U64, base: U64, low
     while (ip <= mflimit && anchor <= ip) decreases (end - ip) {
       val first = ip
       val llen = hcPricedLitlen(ip - anchor) & 0xFFFFu64
-      val (fl, fo, fb, n1) = hcWider(ws, src, base, low, next, ip, ip, matchlimit, MINMATCH - 1u64, tries, true, true)
+      val (fl, fo, fb, n1) = HcOpt.search(ws, src, base, low, next, ip, ip, matchlimit, MINMATCH - 1u64, tries)
       next = n1
       if (fl < MINMATCH) {
         ip = ip + 1u64
@@ -608,7 +675,7 @@ fun hcOptimal(dst: &mut Bytes, src: &Bytes, start: U64, end: U64, base: U64, low
             if (curPtr > mflimit) { break }
             // not worth searching where the next position costs no more
             if (cellGet(ws, cur + 1u64, C_PRICE) > cellGet(ws, cur, C_PRICE)) {
-              val (nl, no, nbk, n2) = hcWider(ws, src, base, low, next, curPtr, curPtr, matchlimit, MINMATCH - 1u64, tries, true, true)
+              val (nl, no, nbk, n2) = HcOpt.search(ws, src, base, low, next, curPtr, curPtr, matchlimit, MINMATCH - 1u64, tries)
               next = n2
               if (nl >= MINMATCH) {
                 if (nl > sufficient || nl >= HC_OPT_NUM - cur) {
@@ -686,7 +753,8 @@ fun compressHcBlock(dst: &mut Bytes, src: &Bytes, start: U64, end: U64, base: U6
   val tries = if (lv < 13u64) { LEVEL_SEARCHES[lv].toU64() } else { 4u64 }
   val target = if (lv < 13u64) { LEVEL_TARGET[lv].toU64() } else { 16u64 }
   if (lv >= 10u64) { hcOptimal(dst, src, start, end, base, low, tries, target, ws) }
-  else { hcHashChain(dst, src, start, end, base, low, tries, ws) }
+  else if (tries > 128u64) { ChainPa.hashChain(dst, src, start, end, base, low, tries, ws) }
+  else { ChainPlain.hashChain(dst, src, start, end, base, low, tries, ws) }
 }
 
 // The block API: src into dst at `level` (below 3 is 3, above 12 is 12), the tables in ws
