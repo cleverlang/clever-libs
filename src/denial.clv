@@ -106,7 +106,8 @@ fun nsecProof(m: &Bytes, x: &Bytes, q: &Array<U8, 256>, qtype: U64): U64 {
         }
         // a delegation's NSEC at an ancestor of q proves nothing below it
         val ancestor = commonLabels(own, q) == labelCount(own, 0u64)
-        if (nsecCovers(own, nxt, q) && !(deleg && ancestor)) {
+        val cut = deleg || bitmapHas(m, bm, end, T_DNAME)
+        if (nsecCovers(own, nxt, q) && !(cut && ancestor)) {
           covered = true
           val a1 = commonLabels(own, q)
           val a2 = commonLabels(nxt, q)
@@ -276,6 +277,10 @@ fun nsec3Proof(m: &Bytes, x: &Bytes, q: &Array<U8, 256>, qtype: U64): U64 {
           for (j in 0u64 until 20u64) { if (oh[j] != h[j]) { same = false } }
           if (same) {
             matched = true
+            // a delegation or DNAME at an ancestor: nothing below it is proven (RFC 6840 §4.1)
+            if (s > 0u64 && ((bitmapHas(m, bm, end, T_NS) && !bitmapHas(m, bm, end, T_SOA)) || bitmapHas(m, bm, end, T_DNAME))) {
+              return V_NO_PROOF
+            }
             if (s == 0u64) {
               // NODATA at q: the type and CNAME absent; a delegation's record only for DS
               if (bitmapHas(m, bm, end, qtype) || bitmapHas(m, bm, end, T_CNAME)) { return V_NO_PROOF }

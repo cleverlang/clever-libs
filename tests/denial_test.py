@@ -25,6 +25,7 @@ ROOT = os.path.dirname(HERE)
 V_NO_PROOF, V_INSECURE, V_NXDOMAIN, V_NODATA = 50, 51, 52, 53
 
 TYPES = ["A", "AAAA", "MX", "TXT", "NS", "CNAME"]
+# (DNAME is added to one name per zone sometimes, in make_zone)
 
 
 def b32hex(h):
@@ -45,6 +46,8 @@ def make_zone(r):
         names[dns.name.Name((b"*",) + origin.labels)] = {"A", "TXT"}
     if r.random() < 0.4:
         names[dns.name.Name((b"sub",) + origin.labels)] = {"NS"}            # a delegation
+    if r.random() < 0.3:
+        names[dns.name.Name((b"dn",) + origin.labels)] = {"DNAME"}
     # empty non-terminals: every ancestor of a name (below the origin) exists
     ents = set()
     for n in list(names):
@@ -69,11 +72,12 @@ def closest_encloser(origin, names, ents, q):
     return origin
 
 
-def under_delegation(origin, names, q):
-    p = q
+def under_cut(origin, names, q):
+    """q is strictly below a delegation (NS without SOA) or a DNAME"""
+    p = q.parent() if q != origin else q
     while p != origin:
-        if p in names and "NS" in names[p] and "SOA" not in names[p]:
-            return p != q or True
+        if p in names and (("NS" in names[p] and "SOA" not in names[p]) or "DNAME" in names[p]):
+            return True
         p = p.parent()
     return False
 
@@ -158,8 +162,11 @@ def gen(r):
         optout = r.random() < 0.15
         hs, recs, back = nsec3_chain(origin, names, ents, salt, iters, optout)
     for q, qt in qs:
-        if q.is_wild() or under_delegation(origin, names, q) or q == origin and qt == "NS":
+        if q.is_wild() or q == origin and qt == "NS":
             continue
+        cut = under_cut(origin, names, q)
+        if q in names and ("DNAME" in names[q] or ("NS" in names[q] and "SOA" not in names[q])) and not cut:
+            continue          # at the cut itself: a referral or DNAME answer, not a denial
         t = dns.rdatatype.from_text(qt)
         here = names.get(q, set())
         if qt in here or "CNAME" in here:
@@ -213,10 +220,12 @@ def gen(r):
                 hs_ = list(dict.fromkeys(h for h in (hce, hnc, hwc) if h))
                 need = [rrset(own(h), recs[h]) for h in hs_ if h]
                 want = V_INSECURE if optout else V_NXDOMAIN
+        if cut and not (use3 and iters > 150):
+            want = V_NO_PROOF     # a forged denial below a delegation or DNAME proves nothing
         r.shuffle(need)
         out.append((q, t, response(q, t, need), want))
         # a needed record removed: no proof (unless the records repeat one)
-        if len(need) > 1 and want != V_INSECURE:
+        if len(need) > 1 and want not in (V_INSECURE, V_NO_PROOF):
             out.append((q, t, response(q, t, need[1:]), V_NO_PROOF))
     return out
 
