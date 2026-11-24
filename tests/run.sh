@@ -14,7 +14,9 @@
 #  3. x509-limbo: every scored case as limbo expects except tests/limbo/expect.txt's, the
 #     same answers under ASan/UBSan, and in both wasm modules
 #  4. fuzzing: generated and re-signed chains (tests/fuzz/gen.c) under ASan/UBSan, the same
-#     answers as -O2, and in both wasm modules
+#     answers as -O2, and in both wasm modules; a million (--full: three) byte-level
+#     mutations of the fixture chains (tests/c/rawfuzz.c): no damaged chain accepted,
+#     parse offsets inside the input, deterministic answers
 #  5. differential: limbo and the fuzz cases through OpenSSL 4.1.0, rustls-webpki and Go
 #     crypto/x509 (tests/diff); fails if clever-x509 accepts a path all three reject that
 #     tests/diff/accept-alone.txt does not list
@@ -88,6 +90,8 @@ for s in "${seeds[@]}"; do
   cmp -s "$OUT/fz.txt" "$OUT/fz-asan.txt" || fail "fuzz seed $s: ASan/UBSan build answers differently"
   cat "$OUT/fz.bin" >> "$OUT/fuzz.bin"
 done
+clang -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -w -I "$OUT" tests/c/rawfuzz.c "$OUT/x509.c" -o "$OUT/rawfuzz-asan"
+for s in $([[ $full == 1 ]] && echo 1 2 3 || echo 1); do "$OUT/rawfuzz-asan" -n 1000000 -s $s tests/certs | tail -1; done
 "$OUT/limbo" "$OUT/fuzz.bin" > "$OUT/fuzz.txt" 2> /dev/null
 echo "   $(wc -l < "$OUT/fuzz.txt" | tr -d ' ') cases, $(awk '$4==0' "$OUT/fuzz.txt" | wc -l | tr -d ' ') accepted; ASan/UBSan clean"
 node tests/wasm/replay.mjs "$OUT/fuzz.bin" "$OUT/fuzz.txt" "$OUT/dist/clever_x509.wasm" "$OUT/dist/clever_x509.llvm.wasm"

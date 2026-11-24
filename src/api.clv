@@ -41,8 +41,9 @@ export fun x509_unix_epoch(): U64 = UNIX_EPOCH
 const PENDING_LEN: U64 = 8u64 + 7u64 * 64u64   // count, then up to 7 entries of 8 U64
 
 // Validate a certificate path.
-//   chain    DER certificates concatenated: the end entity first, then any intermediates
-//            (an unordered pool, at most 63)
+//   chain    DER certificates concatenated, exactly (no bytes outside them): the end
+//            entity first, then any intermediates (an unordered pool, at most 63; one that
+//            is a DER element but not a valid certificate is skipped, as webpki skips it)
 //   anchors  DER trust-anchor certificates concatenated (at most 64); only their subject,
 //            key and name constraints are used
 //   host     a DNS name (absolute allowed) or an IPv4/IPv6 address as text; empty: no check
@@ -71,13 +72,9 @@ export fun x509_verify(chain: &Bytes, anchors: &Bytes, host: &Bytes, now: U64, f
   var p = 0u64
   while (p < chain.len && ncert < MAX_CHAIN) decreases (MAX_CHAIN - ncert) {
     val q = nextCert(chain, p, chain.len)
-    if (q == DER_BAD) {
-      if (ncert == 0u64) { return E_BAD_DER }
-      perr[ncert & 63u64] = E_BAD_DER
-      ncert = ncert +% 1u64
-      p = chain.len
-      break
-    }
+    // the buffer must be exactly a concatenation of DER elements: anything else breaks the
+    // framing (a certificate that is a DER element but not a valid one is only skipped)
+    if (q == DER_BAD) { return E_BAD_DER }
     perr[ncert & 63u64] = certParse(chain, p, q -% p, work, (((ncert) & 127u64) *% 64u64), MODE_CERT)
     if (ncert == 0u64 && perr[0] != X509_OK) { return perr[0] }
     ncert = ncert +% 1u64
