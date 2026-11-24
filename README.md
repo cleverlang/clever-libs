@@ -17,20 +17,29 @@ The contract is [docs/DESIGN.md](docs/DESIGN.md).
   STRINGs, BOOLEANs, Times; no indefinite lengths, high tags or trailing data at any
   level), the full X.509 v3 structure, and the RFC 5280 / CA/Browser Forum rules a client
   can check (DESIGN.md §5.6).
-- **Proven laws.** Laws checked by the Clever kernel (`proof by bv`, no `sorry`, no Lean
-  escape hatch): DER length canonicality (the decoder accepts exactly the encoder's
-  octets), elements fit their parents, low tags, INTEGER minimality and value, OID arc
-  minimality and value, the calendar's contiguity behind the validity window, case
-  folding, the wildcard's one-label skip, the name-constraint label boundary, CIDR masks,
-  the path-length counter, the error ranking.
+- **Proven laws.** 40 laws checked by the Clever kernel (`proof by bv`: SAT with an LRAT
+  certificate checked in the kernel; no `sorry`, no Lean escape hatch, no axioms), each
+  about a function the code calls (DESIGN.md §7): DER length canonicality (the decoder
+  accepts exactly the encoder's octets), elements fit their parents, low tags, INTEGER
+  minimality and value, OID arc minimality, UTF-8 well-formedness, the calendar's
+  contiguity behind the validity window, case folding, the wildcard's one-label skip,
+  the name-constraint label boundary, CIDR masks, the path-length counter, the error
+  ranking.
 - **Tested against the world.** x509-limbo (9,768 scored cases, BetterTLS included):
   9,749 agree, every other one listed with its reason (`tests/limbo/expect.txt`).
   Wycheproof: 5,843 signature cases, none wrong. Random signatures from OpenSSL's
   libcrypto (RSA 2048-8192, ECDSA P-256/P-384, Ed25519): none wrong. The same answers
   under ASan/UBSan and, case for case, in both wasm modules.
-- **Differentially fuzzed.** Random WebPKI-shaped chains, mutated as DER trees and
-  re-signed by the right issuer, through clever-x509, OpenSSL 4.1.0, rustls-webpki and
-  Go `crypto/x509`; the gate fails on any path clever-x509 accepts and all three refuse.
+- **Differentially fuzzed.** 200,000 random WebPKI-shaped chains (13,700 of them valid),
+  mutated as DER trees and re-signed by the right issuer, through clever-x509, OpenSSL
+  4.1.0, rustls-webpki and Go `crypto/x509`: no path is accepted by clever-x509 alone
+  (the gate fails on one), every other disagreement traced to a rule of DESIGN.md §5.6.
+  3,000,000 byte-level mutations of real chains: none accepted, none crashing. All of it
+  clean under ASan/UBSan.
+- **Post-quantum ready.** ML-DSA-44/65/87 keys and signatures are recognised and checked
+  (sizes, keyUsage per RFC 9881); with `X509_F_DEFER_PQ` their verification is handed to
+  the caller, and with OpenSSL's ML-DSA completing it all six RFC 9881 cases of x509-limbo
+  come out right.
 
 ## What it verifies
 
