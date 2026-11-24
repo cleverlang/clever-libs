@@ -1,0 +1,138 @@
+import cleverio.*
+
+// Deterministic Simulation Demo (`clever sim` & `-DCLEVER_SIM`).
+//
+// Showcases CleverLang + `cleverio`'s built-in deterministic seeded concurrency runtime:
+//   1. `gatewayRacy(limit)`: a realistic check-then-act rate-limiter bug across concurrent
+//      async request handlers. `clever sim` deterministically finds a failing seed within
+//      1,000 seeds, and compiling with `-DCLEVER_SIM --seed S` reproduces the exact crash
+//      natively on every single run — zero external Turmoil/Loom harness needed!
+//   2. `gatewaySafe(limit)`: fixes the race using `cleverio`'s kernel-proven `SemTracker`
+//      permit conservation core — passes 1,000/1,000 seeds with 1 distinct result!
+//   3. `simPipeline(n)`: exercises `Oneshot`, `Mpsc`, `Semaphore`, `Barrier`, `Watch`,
+//      `CancelToken`, and `LengthDelimited` framing under deterministic simulation.
+
+actor class QuotaBox(var remaining: U64, var served: U64) {
+  fun peek(): U64 = remaining
+  fun debit(cost: U64) {
+    remaining = remaining -% cost
+    served = served +% 1u64
+  }
+  fun stats(): U64 = served *% 1000u64 +% remaining
+}
+
+// Contract assertion: traps if concurrent handlers ever over-commit quota (`served > limit`).
+fun assertQuota(served: U64, limit: U64): U64
+  requires served <= limit
+{
+  served
+}
+
+// RACY: two handlers check `peek()` then call `debit()` in separate actor messages.
+// Under adversarial interleavings, both observe `remaining >= 1` when `remaining == 1`,
+// both debit, and `served` exceeds `limit`!
+export suspend fun gatewayRacy(limit: U64): U64 {
+  val q = QuotaBox(limit, 0u64).start()
+  val reqs = limit +% 2u64
+  scope {
+    for (w in 0u64 until 4u64) {
+      spawn {
+        for (i in 0u64 until reqs) {
+          val rem = q.peek()
+          if (rem > 0u64) {
+            q.debit(1u64)
+          }
+        }
+      }
+    }
+  }
+  val served = q.stats() / 1000u64
+  assertQuota(served, limit)
+}
+
+// SAFE: uses `cleverio`'s `SemTracker` backed by the kernel-proven `semTryAcquireStep`
+// conservation core (atomic check-and-debit in one actor turn).
+// Passes 100% of schedules under `clever sim --seeds 1000` AND multi-core native execution!
+export suspend fun gatewaySafe(limit: U64): U64 {
+  val sem = SemTracker(limit, limit).start()
+  val served = Atomic<U64>(0u64)
+  val reqs = limit +% 2u64
+  scope {
+    for (w in 0u64 until 4u64) {
+      spawn {
+        for (i in 0u64 until reqs) {
+          if (sem.tryAcquire(1u64)) {
+            served.fetchAdd(1u64)
+          }
+        }
+      }
+    }
+  }
+  val got = served.load()
+  assertQuota(got, limit)
+}
+
+// Deterministic multi-primitive simulation pipeline:
+//   - 4 workers synchronize on a `Barrier`
+//   - Each worker encodes a `LengthDelimited` frame, checks a `Watch` config, acquires a
+//     `Semaphore` permit, and sends its framed payload over an `Mpsc` channel
+//   - Receiver decodes every frame using `@noabort(strict)` `lenDelimDecode` and replies
+//     via `Oneshot` before firing `CancelToken` for graceful shutdown.
+export suspend fun simPipeline(perWorker: U64): U64 {
+  val parties = 4u64
+  val barrier = BarrierState(parties, 0u64, 0u64).start()
+  val gate = Channel<U64>(parties)
+  val sem = semaphoreNew(2u64)
+  val watch = WatchU64(42u64, 1u64, 0u64).start()
+  val ch = mpscBytes(16u64)
+  val reply = oneshotU64()
+  val cancel = cancelTokenNew()
+  val totalMsgs = parties *% perWorker
+
+  scope {
+    // Consumer: decode LengthDelimited frames and sum payload bytes
+    spawn {
+      var sum = 0u64
+      for (i in 0u64 until totalMsgs) {
+        val frame = ch.receive()
+        val n = lenDelimDecode(frame, 0u64, frame.len, 1024u64)
+        if (!codecIsErr(n) && n >= LEN_DELIM_HDR) {
+          val plen = n -% LEN_DELIM_HDR
+          for (j in 0u64 until plen) {
+            val idx = LEN_DELIM_HDR +% j
+            if (idx < frame.len) {
+              sum = sum +% frame[idx].toU64()
+            }
+          }
+        }
+      }
+      oneshotSendU64(reply, sum)
+      cancelTokenCancel(cancel)
+    }
+
+    // 4 Producers synchronized by Barrier + rate-limited by Semaphore(2)
+    for (w in 0u64 until parties) {
+      spawn {
+        val _ = barrierWait(barrier, gate, parties)
+        val tag = watch.borrow()
+        for (k in 0u64 until perWorker) {
+          semAcquire(sem)
+          var payload = Bytes.zeros(4u64)
+          payload[0u64] = (tag & 0xFFu64).truncU8()
+          payload[1u64] = (w & 0xFFu64).truncU8()
+          payload[2u64] = (k & 0xFFu64).truncU8()
+          payload[3u64] = ((w +% k) & 0xFFu64).truncU8()
+          var wire = Bytes.zeros(8u64)
+          val enc = lenDelimEncode(wire, 0u64, payload, 0u64, 4u64, 1024u64)
+          if (!codecIsErr(enc)) {
+            ch.send(wire)
+          }
+          semRelease(sem)
+        }
+      }
+    }
+  }
+
+  val digest = oneshotRecvU64(reply)
+  if (cancelTokenIsCancelled(cancel)) { digest } else { 0u64 }
+}

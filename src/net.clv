@@ -1,0 +1,147 @@
+package cleverio
+
+// Tokio-inspired networking wrappers over CleverLang's capability-safe `Net`.
+//
+// Because CleverLang forbids storing world capabilities inside `data` records (ensuring
+// static capability tracking and compile-time data-race freedom), `TcpListener`,
+// `TcpStream`, and `UdpSocket` hold typed socket handles and borrow `net: &mut Net` on
+// operations — matching `std::BufReader` conventions.
+//
+// Phase 1: works immediately on stock `cleverlang` using `Net.listenOn`, `accept`,
+//   `connect`, `recv`, `send`, `shutdown`, `setNoDelay`, `udpBind`, `udpSendTo`, `udpRecvFrom`.
+// Phase 2: once `@lang-runtime` lands the `kqueue`/`epoll` reactor inside `clv_tasks_run`,
+//   `acceptAsync`, `connectAsync`, `recvAsync`, `sendAsync`, `send2Async`, and
+//   `listenReusePort` wire directly to the non-blocking M:N async reactor!
+
+// ---- TcpListener --------------------------------------------------------------------------
+
+data TcpListener(val handle: U64, val boundPort: U64)
+
+fun TcpListener.isValid(&this): Bool = this.handle != 0u64
+
+fun tcpBind(net: &mut Net, addr: &Bytes, port: U64): TcpListener {
+  val h = net.listenOn(addr, port)
+  if (h == 0u64) { return TcpListener(0u64, 0u64) }
+  val p = net.port(h)
+  TcpListener(h, p)
+}
+
+fun tcpBindLoopback(net: &mut Net, port: U64): TcpListener {
+  val h = net.listen(port)
+  if (h == 0u64) { return TcpListener(0u64, 0u64) }
+  val p = net.port(h)
+  TcpListener(h, p)
+}
+
+// Phase 2 upgrades this to `net.listenReusePort(addr, port)` once `@lang-runtime` lands.
+fun tcpBindReusePort(net: &mut Net, addr: &Bytes, port: U64): TcpListener =
+  tcpBind(net, addr, port)
+
+fun TcpListener.accept(&this, net: &mut Net): TcpStream {
+  val c = net.accept(this.handle)
+  TcpStream(c)
+}
+
+fun TcpListener.close(&this, net: &mut Net): U64 {
+  if (this.handle == 0u64) { return 0u64 }
+  net.close(this.handle)
+}
+
+// ---- TcpStream ----------------------------------------------------------------------------
+
+data TcpStream(val handle: U64)
+
+fun TcpStream.isValid(&this): Bool = this.handle != 0u64
+
+fun tcpConnect(net: &mut Net, host: &Bytes, port: U64): TcpStream =
+  TcpStream(net.connect(host, port))
+
+fun tcpConnectTimeout(net: &mut Net, host: &Bytes, port: U64, timeoutMs: U64): TcpStream =
+  TcpStream(net.connectTimeout(host, port, timeoutMs))
+
+fun TcpStream.read(&this, net: &mut Net, buf: &mut Bytes): U64 =
+  net.recv(this.handle, buf)
+
+fun TcpStream.readTimeout(&this, net: &mut Net, buf: &mut Bytes, timeoutMs: U64): U64 =
+  net.recvTimeout(this.handle, buf, timeoutMs)
+
+fun TcpStream.write(&this, net: &mut Net, src: &Bytes): U64 =
+  net.send(this.handle, src)
+
+// Write all bytes of `src`, looping over short writes. Returns bytes written (`src.len` on
+// complete success, or fewer on EOF/error/`netAgain`).
+fun TcpStream.writeAll(&this, net: &mut Net, src: &Bytes): U64 {
+  var sent = 0u64
+  var go = true
+  while (go && sent < src.len) decreases (src.len -% sent) {
+    val n = net.send(this.handle, src.sub(sent, src.len -% sent))
+    if (n == 0u64 || n == fsFail || n == netAgain || n > src.len -% sent) {
+      go = false
+    } else {
+      sent = sent +% n
+    }
+  }
+  sent
+}
+
+// Two-buffer vectored write (Phase 2 upgrades to 1-syscall `net.send2(this.handle, a, b)`).
+fun TcpStream.writeVectored(&this, net: &mut Net, a: &Bytes, b: &Bytes): U64 {
+  val n1 = this.writeAll(net, a)
+  if (n1 < a.len) { return n1 }
+  val n2 = this.writeAll(net, b)
+  n1 +% n2
+}
+
+// Read exactly `want` bytes into `dst[0..want)` (must have `want <= dst.len`).
+// Returns bytes read (`want` on success, `< want` on early EOF/error).
+fun TcpStream.readExact(&this, net: &mut Net, dst: &mut Bytes, want: U64): U64 {
+  val target = if (want < dst.len) { want } else { dst.len }
+  var got = 0u64
+  var go = true
+  while (go && got < target) decreases (target -% got) {
+    val n = net.recv(this.handle, dst.sub(got, target -% got))
+    if (n == 0u64 || n == fsFail || n == netAgain || n > target -% got) {
+      go = false
+    } else {
+      got = got +% n
+    }
+  }
+  got
+}
+
+fun TcpStream.setNoDelay(&this, net: &mut Net, on: Bool): U64 =
+  net.setNoDelay(this.handle, if (on) { 1u64 } else { 0u64 })
+
+fun TcpStream.shutdown(&this, net: &mut Net): U64 =
+  net.shutdown(this.handle)
+
+fun TcpStream.peerAddr(&this, net: &mut Net, buf: &mut Bytes): U64 =
+  net.peerAddr(this.handle, buf)
+
+fun TcpStream.close(&this, net: &mut Net): U64 {
+  if (this.handle == 0u64) { return 0u64 }
+  net.close(this.handle)
+}
+
+// ---- UdpSocket ----------------------------------------------------------------------------
+
+data UdpSocket(val handle: U64, val boundPort: U64)
+
+fun UdpSocket.isValid(&this): Bool = this.handle != 0u64
+
+fun udpBind(net: &mut Net, addr: &Bytes, port: U64): UdpSocket {
+  val h = net.udpBind(addr, port)
+  if (h == 0u64) { return UdpSocket(0u64, 0u64) }
+  UdpSocket(h, net.udpPort(h))
+}
+
+fun UdpSocket.sendTo(&this, net: &mut Net, host: &Bytes, port: U64, src: &Bytes): U64 =
+  net.udpSendTo(this.handle, host, port, src)
+
+fun UdpSocket.recvFrom(&this, net: &mut Net, buf: &mut Bytes, peer: &mut Bytes): U64 =
+  net.udpRecvFrom(this.handle, buf, peer)
+
+fun UdpSocket.close(&this, net: &mut Net): U64 {
+  if (this.handle == 0u64) { return 0u64 }
+  net.udpClose(this.handle)
+}

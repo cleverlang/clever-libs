@@ -1,0 +1,350 @@
+package cleverio
+
+// Zero-copy framed stream codecs and power-of-two ring buffer.
+//
+// Every core function in this module is `@noabort(strict)` with 0 traps, 0 heap
+// allocations, and 0 `unsafe`: all state lives in scalar cursors and caller-owned buffers.
+// Core index/bounds/framing invariants are kernel-proven in `laws.clv` (`proof by bv`).
+
+// ---- Status / Error codes (high bit 63 marks error/need-more) -----------------------------
+
+const CODEC_OK: U64        = 0u64
+const CODEC_NEED_MORE: U64 = 0x8000000000000001u64
+const CODEC_TOO_BIG: U64   = 0x8000000000000002u64
+const CODEC_NO_SPACE: U64  = 0x8000000000000003u64
+const CODEC_BAD_ARG: U64   = 0x8000000000000004u64
+
+@noabort(strict)
+fun codecIsErr(code: U64): Bool = (code >> 63u64) != 0u64
+
+// ---- Power-of-two Ring Buffer Core --------------------------------------------------------
+//
+// A ring buffer of capacity `cap` (a power of two, 1 <= cap <= 2^31) uses monotonically
+// wrapping 64-bit `head` (consumer cursor) and `tail` (producer cursor) with invariant:
+//   len = tail -% head <= cap
+// Physical slot index is `cursor & (cap -% 1u64)`.
+
+@noabort(strict)
+fun ringIsPow2(cap: U64): Bool = cap > 0u64 && (cap & (cap -% 1u64)) == 0u64
+
+@noabort(strict)
+fun ringMask(cap: U64): U64 = cap -% 1u64
+
+@noabort(strict)
+fun ringLen(head: U64, tail: U64): U64 = tail -% head
+
+@noabort(strict)
+fun ringFree(head: U64, tail: U64, cap: U64): U64 {
+  val used = tail -% head
+  if (used >= cap) { 0u64 } else { cap -% used }
+}
+
+@noabort(strict)
+fun ringSlot(cursor: U64, cap: U64): U64 = cursor & (cap -% 1u64)
+
+// Advance tail by `n` bytes (clamped to available free space); returns new tail.
+@noabort(strict)
+fun ringAdvanceTail(head: U64, tail: U64, cap: U64, n: U64): U64 {
+  val free = ringFree(head, tail, cap)
+  val take = if (n < free) { n } else { free }
+  tail +% take
+}
+
+// Advance head by `n` bytes (clamped to readable length); returns new head.
+@noabort(strict)
+fun ringAdvanceHead(head: U64, tail: U64, n: U64): U64 {
+  val used = tail -% head
+  val drop = if (n < used) { n } else { used }
+  head +% drop
+}
+
+// State record for a caller-backed ring buffer (buf.len must be power of two >= 1).
+data RingState(val head: U64, val tail: U64, val cap: U64)
+
+@noabort(strict)
+fun ringStateNew(cap: U64): RingState {
+  if (!ringIsPow2(cap)) { return RingState(0u64, 0u64, 0u64) }
+  RingState(0u64, 0u64, cap)
+}
+
+// Write as many bytes of `src[srcOff..srcOff+srcLen)` as fit into `ring[0..cap)`.
+// Returns bytes written (0 if invalid ring or full).
+@noabort(strict)
+fun ringWriteBytes(ring: &mut Bytes, st: &mut RingState, src: &Bytes, srcOff: U64, srcLen: U64): U64 {
+  val cap = st.cap
+  if (cap == 0u64 || !ringIsPow2(cap) || cap > ring.len) { return 0u64 }
+  if (srcOff > src.len) { return 0u64 }
+  val availSrc = src.len -% srcOff
+  val want = if (srcLen < availSrc) { srcLen } else { availSrc }
+  val free = ringFree(st.head, st.tail, cap)
+  val n = if (want < free) { want } else { free }
+  val mask = cap -% 1u64
+  var tail = st.tail
+  for (i in 0u64 until n) {
+    val dstIdx = (tail +% i) & mask
+    val sIdx = srcOff +% i
+    if (dstIdx < ring.len && sIdx < src.len) {
+      ring[dstIdx] = src[sIdx]
+    }
+  }
+  st = RingState(st.head, tail +% n, cap)
+  n
+}
+
+// Peek up to `dstLen` bytes from `ring` into `dst[dstOff..]` without advancing head.
+@noabort(strict)
+fun ringPeekBytes(ring: &Bytes, st: &RingState, dst: &mut Bytes, dstOff: U64, dstLen: U64): U64 {
+  val cap = st.cap
+  if (cap == 0u64 || !ringIsPow2(cap) || cap > ring.len) { return 0u64 }
+  if (dstOff > dst.len) { return 0u64 }
+  val availDst = dst.len -% dstOff
+  val want = if (dstLen < availDst) { dstLen } else { availDst }
+  val used = ringLen(st.head, st.tail)
+  val clampedUsed = if (used < cap) { used } else { cap }
+  val n = if (want < clampedUsed) { want } else { clampedUsed }
+  val mask = cap -% 1u64
+  val head = st.head
+  for (i in 0u64 until n) {
+    val srcIdx = (head +% i) & mask
+    val dIdx = dstOff +% i
+    if (srcIdx < ring.len && dIdx < dst.len) {
+      dst[dIdx] = ring[srcIdx]
+    }
+  }
+  n
+}
+
+// Read up to `dstLen` bytes from `ring` into `dst[dstOff..]` and advance head.
+@noabort(strict)
+fun ringReadBytes(ring: &Bytes, st: &mut RingState, dst: &mut Bytes, dstOff: U64, dstLen: U64): U64 {
+  val n = ringPeekBytes(ring, st, dst, dstOff, dstLen)
+  st = RingState(st.head +% n, st.tail, st.cap)
+  n
+}
+
+// ---- Big-Endian u32 helpers (zero-trap, bit-exact) ----------------------------------------
+
+@noabort(strict)
+fun be32Pack(b0: U8, b1: U8, b2: U8, b3: U8): U64 =
+  (b0.toU64() << 24u64) | (b1.toU64() << 16u64) | (b2.toU64() << 8u64) | b3.toU64()
+
+@noabort(strict)
+fun be32Byte0(v: U64): U8 = ((v >> 24u64) & 0xFFu64).truncU8()
+
+@noabort(strict)
+fun be32Byte1(v: U64): U8 = ((v >> 16u64) & 0xFFu64).truncU8()
+
+@noabort(strict)
+fun be32Byte2(v: U64): U8 = ((v >> 8u64) & 0xFFu64).truncU8()
+
+@noabort(strict)
+fun be32Byte3(v: U64): U8 = (v & 0xFFu64).truncU8()
+
+// ---- LengthDelimited Codec (u32-BE length prefix) -----------------------------------------
+//
+// Wire format: [len: u32 big-endian][payload: len bytes]
+// Maximum allowed payload is bounded by `maxFrame` (<= 0x7FFFFFFF).
+//
+// `lenDelimCheckHeader` is the pure scalar decision step proven in `laws.clv`:
+// Given available bytes `avail`, decoded 32-bit header `frameLen`, and `maxFrame`, returns:
+//   - total frame size `4 + frameLen` when complete and valid
+//   - CODEC_NEED_MORE when `avail < 4` or `avail < 4 + frameLen`
+//   - CODEC_TOO_BIG when `frameLen > maxFrame` or `maxFrame > 0x7FFFFFFF`
+
+const LEN_DELIM_HDR: U64 = 4u64
+const LEN_DELIM_ABS_MAX: U64 = 0x7FFFFFFFu64
+
+@noabort(strict)
+fun lenDelimCheck(avail: U64, frameLen: U64, maxFrame: U64): U64 =
+  if (maxFrame > LEN_DELIM_ABS_MAX) { CODEC_BAD_ARG }
+  else if (avail < LEN_DELIM_HDR) { CODEC_NEED_MORE }
+  else if (frameLen > maxFrame) { CODEC_TOO_BIG }
+  else if (avail < LEN_DELIM_HDR +% frameLen) { CODEC_NEED_MORE }
+  else { LEN_DELIM_HDR +% frameLen }
+
+// Decode one LengthDelimited frame from `buf[off..end)`.
+// Returns total bytes consumed (`4 + frameLen`, where payload is at `[off+4 .. off+4+frameLen)`),
+// or CODEC_NEED_MORE / CODEC_TOO_BIG / CODEC_BAD_ARG.
+@noabort(strict)
+fun lenDelimDecode(buf: &Bytes, off: U64, end: U64, maxFrame: U64): U64 {
+  if (end > buf.len || off > end) { return CODEC_BAD_ARG }
+  val avail = end -% off
+  if (avail < LEN_DELIM_HDR) { return CODEC_NEED_MORE }
+  val i0 = off
+  val i1 = off +% 1u64
+  val i2 = off +% 2u64
+  val i3 = off +% 3u64
+  if (i3 >= buf.len) { return CODEC_BAD_ARG }
+  val frameLen = be32Pack(buf[i0], buf[i1], buf[i2], buf[i3])
+  lenDelimCheck(avail, frameLen, maxFrame)
+}
+
+// Encode `payload[pOff..pOff+pLen)` with a 4-byte BE length header into `out[outOff..]`.
+// Returns total written bytes (`4 + pLen`), or CODEC_TOO_BIG / CODEC_NO_SPACE / CODEC_BAD_ARG.
+@noabort(strict)
+fun lenDelimEncode(
+  out: &mut Bytes,
+  outOff: U64,
+  payload: &Bytes,
+  pOff: U64,
+  pLen: U64,
+  maxFrame: U64
+): U64 {
+  if (maxFrame > LEN_DELIM_ABS_MAX) { return CODEC_BAD_ARG }
+  if (pLen > maxFrame) { return CODEC_TOO_BIG }
+  if (pOff > payload.len || pLen > payload.len -% pOff) { return CODEC_BAD_ARG }
+  val total = LEN_DELIM_HDR +% pLen
+  if (outOff > out.len || total > out.len -% outOff) { return CODEC_NO_SPACE }
+  val o0 = outOff
+  val o1 = outOff +% 1u64
+  val o2 = outOff +% 2u64
+  val o3 = outOff +% 3u64
+  if (o3 < out.len) {
+    out[o0] = be32Byte0(pLen)
+    out[o1] = be32Byte1(pLen)
+    out[o2] = be32Byte2(pLen)
+    out[o3] = be32Byte3(pLen)
+  }
+  val base = outOff +% LEN_DELIM_HDR
+  for (i in 0u64 until pLen) {
+    val d = base +% i
+    val s = pOff +% i
+    if (d < out.len && s < payload.len) {
+      out[d] = payload[s]
+    }
+  }
+  total
+}
+
+// ---- Lines Codec (CRLF / LF framing) ------------------------------------------------------
+//
+// Zero-copy line scanner: scans `buf[off..end)` for `\n` (0x0A), enforcing `maxLine`
+// (excluding the terminator). Strips an optional preceding `\r` (0x0D).
+//
+// Packed result on success (bit 63 == 0):
+//   bits [0..31]  = payloadLen (line bytes without CR/LF)
+//   bits [32..62] = consumed   (bytes to advance cursor, including LF or CRLF)
+// On incomplete / error (bit 63 == 1):
+//   CODEC_NEED_MORE, CODEC_TOO_BIG, or CODEC_BAD_ARG.
+
+const LINE_ABS_MAX: U64 = 0x3FFFFFFFu64
+
+@noabort(strict)
+fun linePackResult(payloadLen: U64, consumed: U64): U64 =
+  ((consumed & 0x7FFFFFFFu64) << 32u64) | (payloadLen & 0xFFFFFFFFu64)
+
+@noabort(strict)
+fun linePayloadLen(packed: U64): U64 = packed & 0xFFFFFFFFu64
+
+@noabort(strict)
+fun lineConsumed(packed: U64): U64 = (packed >> 32u64) & 0x7FFFFFFFu64
+
+// Pure scalar line-end classification (proven in `laws.clv`):
+// `lfRel` = index of `\n` relative to `off`; `hasCr` = whether byte `lfRel - 1` is `\r`.
+@noabort(strict)
+fun lineFinish(lfRel: U64, hasCr: Bool, maxLine: U64): U64 =
+  if (maxLine > LINE_ABS_MAX) { CODEC_BAD_ARG }
+  else {
+    val payloadLen = if (hasCr && lfRel > 0u64) { lfRel -% 1u64 } else { lfRel }
+    if (payloadLen > maxLine) { CODEC_TOO_BIG }
+    else { linePackResult(payloadLen, lfRel +% 1u64) }
+  }
+
+@noabort(strict)
+fun linesDecode(buf: &Bytes, off: U64, end: U64, maxLine: U64): U64 {
+  if (end > buf.len || off > end || maxLine > LINE_ABS_MAX) { return CODEC_BAD_ARG }
+  val avail = end -% off
+  // Scan at most maxLine + 2 bytes (payload + optional CR + LF)
+  val limit = maxLine +% 2u64
+  val scanLen = if (avail < limit) { avail } else { limit }
+  for (i in 0u64 until scanLen) {
+    val idx = off +% i
+    if (idx < buf.len && buf[idx] == 10u8) {
+      val hasCr = i > 0u64 && (off +% i -% 1u64) < buf.len && buf[off +% i -% 1u64] == 13u8
+      return lineFinish(i, hasCr, maxLine)
+    }
+  }
+  if (avail >= limit) { CODEC_TOO_BIG } else { CODEC_NEED_MORE }
+}
+
+// Encode a line with `\r\n` (if `crlf`) or `\n` into `out[outOff..]`.
+@noabort(strict)
+fun linesEncode(
+  out: &mut Bytes,
+  outOff: U64,
+  line: &Bytes,
+  lOff: U64,
+  lLen: U64,
+  crlf: Bool
+): U64 {
+  if (lLen > LINE_ABS_MAX) { return CODEC_TOO_BIG }
+  if (lOff > line.len || lLen > line.len -% lOff) { return CODEC_BAD_ARG }
+  val term = if (crlf) { 2u64 } else { 1u64 }
+  val total = lLen +% term
+  if (outOff > out.len || total > out.len -% outOff) { return CODEC_NO_SPACE }
+  for (i in 0u64 until lLen) {
+    val d = outOff +% i
+    val s = lOff +% i
+    if (d < out.len && s < line.len) {
+      out[d] = line[s]
+    }
+  }
+  val tPos = outOff +% lLen
+  if (crlf) {
+    if (tPos +% 1u64 < out.len) {
+      out[tPos] = 13u8
+      out[tPos +% 1u64] = 10u8
+    }
+  } else {
+    if (tPos < out.len) {
+      out[tPos] = 10u8
+    }
+  }
+  total
+}
+
+// ---- Zero-Trap Sliding Window Buffer (`BufCursor`) ----------------------------------------
+//
+// Manages [pos, end) unread bytes inside a caller-owned `Bytes` buffer with in-place
+// compaction when read head advances.
+
+data BufCursor(val pos: U64, val end: U64)
+
+@noabort(strict)
+fun bufCursorNew(): BufCursor = BufCursor(0u64, 0u64)
+
+@noabort(strict)
+fun bufReadable(c: &BufCursor): U64 = if (c.end >= c.pos) { c.end -% c.pos } else { 0u64 }
+
+@noabort(strict)
+fun bufWritable(c: &BufCursor, cap: U64): U64 = if (cap >= c.end) { cap -% c.end } else { 0u64 }
+
+@noabort(strict)
+fun bufConsume(c: BufCursor, n: U64): BufCursor {
+  val rem = if (c.end >= c.pos) { c.end -% c.pos } else { 0u64 }
+  val step = if (n < rem) { n } else { rem }
+  val npos = c.pos +% step
+  if (npos == c.end) { BufCursor(0u64, 0u64) } else { BufCursor(npos, c.end) }
+}
+
+@noabort(strict)
+fun bufCommit(c: BufCursor, cap: U64, n: U64): BufCursor {
+  val room = if (cap >= c.end) { cap -% c.end } else { 0u64 }
+  val step = if (n < room) { n } else { room }
+  BufCursor(c.pos, c.end +% step)
+}
+
+// Compact unread bytes [pos, end) down to [0, end - pos) in-place.
+@noabort(strict)
+fun bufCompact(buf: &mut Bytes, c: BufCursor): BufCursor {
+  if (c.pos == 0u64 || c.end > buf.len || c.pos > c.end) { return c }
+  val len = c.end -% c.pos
+  if (len == 0u64) { return BufCursor(0u64, 0u64) }
+  for (i in 0u64 until len) {
+    val src = c.pos +% i
+    if (i < buf.len && src < buf.len) {
+      buf[i] = buf[src]
+    }
+  }
+  BufCursor(0u64, len)
+}

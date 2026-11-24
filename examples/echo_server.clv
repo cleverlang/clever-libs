@@ -1,0 +1,56 @@
+import cleverio.*
+
+// Tokio-style TCP echo server built on `cleverio` (`TcpListener`, `TcpStream`, `BufCursor`).
+//
+// Usage: echo_server PORT MAX_CONNS
+// Phase 1: serves connections cleanly using `cleverio`'s `TcpListener`/`TcpStream`.
+// Phase 2: upgrades to `scope { spawn }` per-connection non-blocking async handlers via
+// `@lang-runtime`'s `acceptAsync`/`recvAsync`/`sendAsync`!
+
+fun parseDec(b: &Bytes): U64 {
+  var v = 0u64
+  for (i in 0u64 until b.len) {
+    if (b[i] >= 48u8 && b[i] <= 57u8) {
+      v = v *% 10u64 +% (b[i] -% 48u8).toU64()
+    }
+  }
+  v
+}
+
+partial fun handleConn(net: &mut Net, conn: &TcpStream): U64 {
+  var buf = Bytes.zeros(4096u64)
+  var echoed = 0u64
+  while (true) {
+    val n = conn.read(net, buf)
+    if (n == 0u64 || n == fsFail) { break }
+    if (n != netAgain) {
+      val w = conn.writeAll(net, buf.sub(0u64, n))
+      if (w < n) { break }
+      echoed = echoed +% w
+    }
+  }
+  conn.close(net)
+  echoed
+}
+
+partial fun main(io: Io) {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val port = if (args.len() >= 1u64) { parseDec(args.bytes(0u64)) } else { 0u64 }
+  val maxConns = if (args.len() >= 2u64) { parseDec(args.bytes(1u64)) } else { 1u64 }
+  val listener = tcpBindLoopback(net, port)
+  if (!listener.isValid()) {
+    err.println(b"echo_server: bind failed")
+    return
+  }
+  out.write(b"READY ")
+  out.printU64(listener.boundPort)
+  var totalBytes = 0u64
+  for (c in 0u64 until maxConns) {
+    val conn = listener.accept(net)
+    if (!conn.isValid()) { break }
+    totalBytes = totalBytes +% handleConn(net, conn)
+  }
+  listener.close(net)
+  out.write(b"ECHOED ")
+  out.printU64(totalBytes)
+}

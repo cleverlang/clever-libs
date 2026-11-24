@@ -1,0 +1,199 @@
+package cleverio
+
+// Kernel-proven formal laws (`clever prove`, `proof by bv` with LRAT certificates).
+//
+// Zero `sorry`, zero `axiom`, zero shortcuts. Every law proves properties directly over
+// the shipped `@noabort(strict)` functions in `codec.clv`, `sync.clv`, and `timer.clv`.
+
+// ---- 1. Ring Buffer Laws (`codec.clv`) ----------------------------------------------------
+
+// Power-of-two slot masking always lands strictly inside [0, cap).
+law ring_slot_in_bounds(cursor: U64, cap: U64):
+  !ringIsPow2(cap) || ringSlot(cursor, cap) < cap
+  proof by bv
+
+// When used <= cap, length and free space sum to exact capacity (conservation law).
+law ring_len_free_conservation(head: U64, tail: U64, cap: U64):
+  !ringIsPow2(cap) || ringLen(head, tail) > cap ||
+  ringLen(head, tail) +% ringFree(head, tail, cap) == cap
+  proof by bv
+
+// Advancing tail never causes length to exceed capacity, even across 64-bit wrap-around.
+law ring_advance_tail_bounded(head: U64, tail: U64, cap: U64, n: U64):
+  !ringIsPow2(cap) || ringLen(head, tail) > cap || {
+    val nt = ringAdvanceTail(head, tail, cap, n)
+    ringLen(head, nt) <= cap && ringLen(head, nt) >= ringLen(head, tail)
+  }
+  proof by bv
+
+// Advancing head never underflows past tail and monotonically shrinks length.
+law ring_advance_head_bounded(head: U64, tail: U64, cap: U64, n: U64):
+  !ringIsPow2(cap) || ringLen(head, tail) > cap || {
+    val nh = ringAdvanceHead(head, tail, n)
+    ringLen(nh, tail) <= ringLen(head, tail) && ringLen(nh, tail) <= cap
+  }
+  proof by bv
+
+// Full write followed by equal read returns to exact same length (wrap-around invariance).
+law ring_write_read_roundtrip(head: U64, tail: U64, cap: U64, n: U64):
+  !ringIsPow2(cap) || ringLen(head, tail) > cap || n > ringFree(head, tail, cap) || {
+    val nt = ringAdvanceTail(head, tail, cap, n)
+    val nh = ringAdvanceHead(head, nt, n)
+    ringLen(nh, nt) == ringLen(head, tail)
+  }
+  proof by bv
+
+// ---- 2. LengthDelimited & Big-Endian Framing Laws (`codec.clv`) ---------------------------
+
+// Big-endian u32 pack/unpack is an exact bijection on all 32-bit values.
+law be32_roundtrip_bytes(b0: U8, b1: U8, b2: U8, b3: U8): {
+  val v = be32Pack(b0, b1, b2, b3)
+  be32Byte0(v) == b0 && be32Byte1(v) == b1 && be32Byte2(v) == b2 && be32Byte3(v) == b3
+}
+  proof by bv
+
+law be32_roundtrip_u32(v: U64):
+  v > 0xFFFFFFFFu64 ||
+  be32Pack(be32Byte0(v), be32Byte1(v), be32Byte2(v), be32Byte3(v)) == v
+  proof by bv
+
+// Every accepted LengthDelimited frame fits strictly within `avail`, respects `maxFrame`,
+// and never overflows 64-bit length addition.
+law len_delim_bounds(avail: U64, frameLen: U64, maxFrame: U64): {
+  val r = lenDelimCheck(avail, frameLen, maxFrame)
+  codecIsErr(r) || (
+    maxFrame <= LEN_DELIM_ABS_MAX &&
+    frameLen <= maxFrame &&
+    r == LEN_DELIM_HDR +% frameLen &&
+    r >= LEN_DELIM_HDR &&
+    r <= avail
+  )
+}
+  proof by bv
+
+// Oversized frames are ALWAYS rejected (never accepted).
+law len_delim_rejects_oversize(avail: U64, frameLen: U64, maxFrame: U64):
+  maxFrame > LEN_DELIM_ABS_MAX || avail < LEN_DELIM_HDR || frameLen <= maxFrame ||
+  lenDelimCheck(avail, frameLen, maxFrame) == CODEC_TOO_BIG
+  proof by bv
+
+// ---- 3. Lines Codec Laws (`codec.clv`) ----------------------------------------------------
+
+// Accepted line result always satisfies payloadLen < consumed <= maxLine + 2 and
+// CRLF strips exactly 1 byte relative to LF.
+law line_finish_bounds(lfRel: U64, hasCr: Bool, maxLine: U64): {
+  val r = lineFinish(lfRel, hasCr, maxLine)
+  codecIsErr(r) || (
+    maxLine <= LINE_ABS_MAX &&
+    linePayloadLen(r) <= maxLine &&
+    lineConsumed(r) == lfRel +% 1u64 &&
+    linePayloadLen(r) < lineConsumed(r) &&
+    lineConsumed(r) <= maxLine +% 2u64
+  )
+}
+  proof by bv
+
+law line_pack_roundtrip(payloadLen: U64, consumed: U64):
+  payloadLen > 0xFFFFFFFFu64 || consumed > 0x7FFFFFFFu64 || {
+    val p = linePackResult(payloadLen, consumed)
+    !codecIsErr(p) && linePayloadLen(p) == payloadLen && lineConsumed(p) == consumed
+  }
+  proof by bv
+
+// ---- 4. Semaphore Permit Conservation Laws (`sync.clv`) -----------------------------------
+
+// Acquiring `n` permits preserves `0 <= avail <= maxPermits` and exact conservation:
+// when granted, `newAvail + n == avail`; when denied, `newAvail == avail`.
+law sem_acquire_conservation(avail: U64, maxPermits: U64, n: U64):
+  avail > maxPermits || maxPermits > SEM_MAX_PERMITS || {
+    val r = semTryAcquireStep(avail, maxPermits, n)
+    val ok = semStepOk(r)
+    val na = semStepAvail(r)
+    na <= maxPermits &&
+    (!ok || (n <= avail && na +% n == avail)) &&
+    (ok || na == avail)
+  }
+  proof by bv
+
+// Releasing `n` permits never exceeds `maxPermits` and never decreases available permits.
+law sem_release_bounded(avail: U64, maxPermits: U64, n: U64):
+  avail > maxPermits || maxPermits > SEM_MAX_PERMITS || {
+    val na = semReleaseStep(avail, maxPermits, n)
+    na >= avail && na <= maxPermits
+  }
+  proof by bv
+
+// Acquire followed by matching release restores exact permit count.
+law sem_acquire_release_roundtrip(avail: U64, maxPermits: U64, n: U64):
+  avail > maxPermits || maxPermits > SEM_MAX_PERMITS || n > avail || {
+    val r = semTryAcquireStep(avail, maxPermits, n)
+    semStepOk(r) && semReleaseStep(semStepAvail(r), maxPermits, n) == avail
+  }
+  proof by bv
+
+// ---- 5. CancelToken Monotonicity Laws (`sync.clv`) ----------------------------------------
+
+// Cancellation is strictly monotonic: once cancelled, no state transition can un-cancel it.
+law cancel_fire_sets_cancelled(st: U64):
+  cancelIsCancelledState(cancelFireState(st))
+  proof by bv
+
+law cancel_monotonic(st: U64):
+  !cancelIsCancelledState(st) || cancelIsCancelledState(cancelFireState(st))
+  proof by bv
+
+law cancel_step_monotonic(st: U64, trigger: Bool):
+  !cancelIsCancelledState(st) || cancelIsCancelledState(cancelTransition(st, trigger))
+  proof by bv
+
+// Child propagation: if parent is cancelled, child becomes cancelled; if child is cancelled,
+// child stays cancelled regardless of parent.
+law cancel_child_propagates(parent: U64, child: U64): {
+  val next = cancelPropagate(parent, child)
+  (!cancelIsCancelledState(parent) || cancelIsCancelledState(next)) &&
+  (!cancelIsCancelledState(child) || cancelIsCancelledState(next))
+}
+  proof by bv
+
+// ---- 6. Timer Wheel, Deadline & Min-Heap Laws (`timer.clv`) -------------------------------
+
+// Saturating deadline addition never wraps backwards (`deadlineAfter(now, d) >= now`).
+law deadline_after_monotonic(now: U64, delta: U64):
+  deadlineAfter(now, delta) >= now
+  proof by bv
+
+// Deadline ordering: if d1 <= d2, then deadlineAfter(now, d1) <= deadlineAfter(now, d2).
+law deadline_after_order(now: U64, d1: U64, d2: U64):
+  d1 > d2 || deadlineAfter(now, d1) <= deadlineAfter(now, d2)
+  proof by bv
+
+// Remaining time is zero iff expired, and `now + remaining == deadline` when unexpired.
+law deadline_remaining_exact(now: U64, deadline: U64):
+  (deadlineRemaining(now, deadline) == 0u64) == deadlineExpired(now, deadline) &&
+  (deadlineExpired(now, deadline) || now +% deadlineRemaining(now, deadline) == deadline)
+  proof by bv
+
+// Timer wheel bucket is ALWAYS strictly inside [0, 256) and level in [0, 4).
+law wheel_bucket_in_bounds(now: U64, deadline: U64):
+  wheelBucket(now, deadline) < 256u64 && wheelLevel(deadlineRemaining(now, deadline)) < 4u64
+  proof by bv
+
+// Wheel level is monotone in delta: larger deltas never map to a finer (lower) level.
+law wheel_level_monotone(d1: U64, d2: U64):
+  d1 > d2 || wheelLevel(d1) <= wheelLevel(d2)
+  proof by bv
+
+// Binary min-heap parent/child index laws: for valid indices, parent(left(i)) == i,
+// parent(right(i)) == i, and parent(i) < i for all i > 0.
+law heap_parent_child_inverse(i: U64):
+  i >= TIMER_HEAP_MAX_CAP || (
+    heapParent(heapLeft(i)) == i &&
+    heapParent(heapRight(i)) == i &&
+    heapLeft(i) > i &&
+    heapRight(i) == heapLeft(i) +% 1u64
+  )
+  proof by bv
+
+law heap_parent_strictly_smaller(i: U64):
+  i == 0u64 || heapParent(i) < i
+  proof by bv

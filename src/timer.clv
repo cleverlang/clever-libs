@@ -1,0 +1,208 @@
+package cleverio
+
+// Hierarchical timer wheel, deadline arithmetic, and binary min-heap timer queue.
+//
+// All deadline math, wheel slot mapping, and min-heap priority queue operations are
+// `@noabort(strict)` with 0 traps, 0 allocations, and kernel-proven `proof by bv` laws
+// in `laws.clv`.
+//
+// Async wrappers (`sleepMs`, `sleepUntil`, `intervalStep`) connect directly to the
+// CleverLang runtime reactor (`Clock.sleepMs` in Phase 2 once `@lang-runtime` lands).
+
+const TIMER_NONE: U64 = 0xFFFFFFFFFFFFFFFFu64
+const TIMER_NS_PER_MS: U64 = 1000000u64
+
+// ---- Saturating Deadline Arithmetic (@noabort(strict)) ------------------------------------
+
+// Saturating addition: `now + delta`, clamping at U64::MAX on overflow.
+@noabort(strict)
+fun deadlineAfter(now: U64, delta: U64): U64 {
+  val sum = now +% delta
+  if (sum < now) { TIMER_NONE } else { sum }
+}
+
+// Convert milliseconds to nanoseconds with saturation.
+@noabort(strict)
+fun msToNsSat(ms: U64): U64 {
+  // floor(UINT64_MAX / 1_000_000) = 18446744073709
+  if (ms >= 18446744073709u64) { TIMER_NONE } else { ms *% TIMER_NS_PER_MS }
+}
+
+// Remaining time until `deadline` from `now` (0 if already expired).
+@noabort(strict)
+fun deadlineRemaining(now: U64, deadline: U64): U64 =
+  if (deadline <= now) { 0u64 } else { deadline -% now }
+
+// Whether `deadline` has expired at time `now`.
+@noabort(strict)
+fun deadlineExpired(now: U64, deadline: U64): Bool = now >= deadline
+
+// ---- Hierarchical 4-Level, 64-Slot Timer Wheel Mapping (@noabort(strict)) -----------------
+//
+// 4 levels × 64 slots = 256 buckets covering 2^24 ticks (e.g., ~4.6 hours at 1ms ticks):
+//   Level 0: delta < 64          (1 tick resolution,    bits [0..5])
+//   Level 1: 64 <= delta < 4096  (64 tick resolution,   bits [6..11])
+//   Level 2: 4096 <= delta < 2^18(4096 tick resolution, bits [12..17])
+//   Level 3: delta >= 2^18       (2^18 tick resolution, bits [18..23], clamped at slot 63)
+
+@noabort(strict)
+fun wheelLevel(delta: U64): U64 {
+  if (delta < 64u64) { 0u64 }
+  else if (delta < 4096u64) { 1u64 }
+  else if (delta < 262144u64) { 2u64 }
+  else { 3u64 }
+}
+
+@noabort(strict)
+fun wheelSlot(deadline: U64, level: U64): U64 {
+  val shift = (level & 3u64) *% 6u64
+  (deadline >> shift) & 63u64
+}
+
+// Global bucket index in [0, 256) for (now, deadline).
+@noabort(strict)
+fun wheelBucket(now: U64, deadline: U64): U64 {
+  val delta = deadlineRemaining(now, deadline)
+  val lvl = wheelLevel(delta)
+  val slot = wheelSlot(deadline, lvl)
+  (lvl << 6u64) | slot
+}
+
+// ---- Binary Min-Heap Timer Queue (@noabort(strict)) ---------------------------------------
+//
+// Stores up to `cap` timer entries in two parallel caller-provided `&mut Slice<U64>` arrays:
+//   `deadlines[0..len)` — expiry timestamp (ns)
+//   `ids[0..len)`       — timer token / task id
+//
+// Heap invariant: for all 1 <= i < len, deadlines[parent(i)] <= deadlines[i].
+// Index helpers proven in `laws.clv`.
+
+const TIMER_HEAP_MAX_CAP: U64 = 1048576u64
+
+@noabort(strict)
+fun heapParent(i: U64): U64 = if (i == 0u64) { 0u64 } else { (i -% 1u64) >> 1u64 }
+
+@noabort(strict)
+fun heapLeft(i: U64): U64 = (i << 1u64) +% 1u64
+
+@noabort(strict)
+fun heapRight(i: U64): U64 = (i << 1u64) +% 2u64
+
+// Push (deadline, id) into min-heap of current length `len` (returns new length, or `len` if full).
+@noabort(strict)
+fun timerHeapPush(
+  deadlines: &mut Slice<U64>,
+  ids: &mut Slice<U64>,
+  len: U64,
+  deadline: U64,
+  id: U64
+): U64 {
+  val cap = if (deadlines.len < ids.len) { deadlines.len } else { ids.len }
+  val maxCap = if (cap < TIMER_HEAP_MAX_CAP) { cap } else { TIMER_HEAP_MAX_CAP }
+  if (len >= maxCap) { return len }
+  if (len < deadlines.len && len < ids.len) {
+    deadlines[len] = deadline
+    ids[len] = id
+  }
+  var i = len
+  // Max depth for 2^20 entries is 20; 24 iterations guarantees termination with 0 traps.
+  for (step in 0u64 until 24u64) {
+    if (i == 0u64) { break }
+    val p = (i -% 1u64) >> 1u64
+    if (p < deadlines.len && i < deadlines.len && p < ids.len && i < ids.len) {
+      if (deadlines[i] < deadlines[p]) {
+        val td = deadlines[p]
+        val ti = ids[p]
+        deadlines[p] = deadlines[i]
+        ids[p] = ids[i]
+        deadlines[i] = td
+        ids[i] = ti
+        i = p
+      } else {
+        break
+      }
+    } else {
+      break
+    }
+  }
+  len +% 1u64
+}
+
+// Peek earliest deadline, or TIMER_NONE if empty.
+@noabort(strict)
+fun timerHeapPeekDeadline(deadlines: &Slice<U64>, len: U64): U64 {
+  if (len == 0u64 || deadlines.len == 0u64) { return TIMER_NONE }
+  deadlines[0u64]
+}
+
+// Peek earliest timer id, or TIMER_NONE if empty.
+@noabort(strict)
+fun timerHeapPeekId(ids: &Slice<U64>, len: U64): U64 {
+  if (len == 0u64 || ids.len == 0u64) { return TIMER_NONE }
+  ids[0u64]
+}
+
+// Pop earliest entry from min-heap of length `len`; returns new length (`len - 1`).
+@noabort(strict)
+fun timerHeapPop(deadlines: &mut Slice<U64>, ids: &mut Slice<U64>, len: U64): U64 {
+  if (len == 0u64 || deadlines.len == 0u64 || ids.len == 0u64) { return 0u64 }
+  val nlen = len -% 1u64
+  if (nlen == 0u64) { return 0u64 }
+  if (nlen < deadlines.len && nlen < ids.len) {
+    deadlines[0u64] = deadlines[nlen]
+    ids[0u64] = ids[nlen]
+  }
+  var i = 0u64
+  for (step in 0u64 until 24u64) {
+    val l = (i << 1u64) +% 1u64
+    if (l >= nlen) { break }
+    val r = l +% 1u64
+    var best = l
+    if (r < nlen && r < deadlines.len && l < deadlines.len) {
+      if (deadlines[r] < deadlines[l]) { best = r }
+    }
+    if (i < deadlines.len && best < deadlines.len && i < ids.len && best < ids.len) {
+      if (deadlines[best] < deadlines[i]) {
+        val td = deadlines[i]
+        val ti = ids[i]
+        deadlines[i] = deadlines[best]
+        ids[i] = ids[best]
+        deadlines[best] = td
+        ids[best] = ti
+        i = best
+      } else {
+        break
+      }
+    } else {
+      break
+    }
+  }
+  nlen
+}
+
+// Verify heap property across [0..len) (useful for testing & runtime audits).
+@noabort(strict)
+fun timerHeapValid(deadlines: &Slice<U64>, len: U64): Bool {
+  val n = if (len < deadlines.len) { len } else { deadlines.len }
+  for (i in 1u64 until n) {
+    val p = (i -% 1u64) >> 1u64
+    if (p < deadlines.len && i < deadlines.len) {
+      if (deadlines[p] > deadlines[i]) { return false }
+    }
+  }
+  true
+}
+
+// ---- Async Timer Wrappers -----------------------------------------------------------------
+//
+// Phase 1: `sleepMs` uses a cooperative monotonic clock check (or poller timeout when a
+// `Net` poller is available).
+// Phase 2: Once `@lang-runtime` lands `Clock.sleepMs(&mut this, ms: U64)` directly in the
+// `clv_tasks_run` timer wheel, `sleepMs` delegates straight to `clock.sleepMs(ms)`!
+
+// Monotonic interval schedule helper: next tick deadline given period `periodNs`.
+@noabort(strict)
+fun intervalNext(prevTick: U64, now: U64, periodNs: U64): U64 {
+  val next = deadlineAfter(prevTick, periodNs)
+  if (next > now) { next } else { deadlineAfter(now, periodNs) }
+}

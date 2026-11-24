@@ -1,0 +1,291 @@
+package cleverio
+
+// Async synchronization & coordination primitives for CleverLang's M:N `suspend` runtime.
+//
+// Design:
+//   - Pure `@noabort(strict)` state-machine cores for `Semaphore` permit conservation and
+//     `CancelToken` monotonicity (kernel-proven with `proof by bv` in `laws.clv`).
+//   - Zero-spin async primitives built directly on CleverLang's `Channel<T>`, `actor class`,
+//     and `Atomic<U64>` — 100% data-race-free at compile time AND deterministic under
+//     `-DCLEVER_SIM`!
+
+// ---- 1. Pure @noabort(strict) CancelToken State Machine -----------------------------------
+
+const CANCEL_ACTIVE: U64 = 0u64
+const CANCEL_FIRED: U64  = 1u64
+
+@noabort(strict)
+fun cancelInitState(): U64 = CANCEL_ACTIVE
+
+@noabort(strict)
+fun cancelIsCancelledState(st: U64): Bool = st != CANCEL_ACTIVE
+
+@noabort(strict)
+fun cancelFireState(st: U64): U64 = CANCEL_FIRED
+
+@noabort(strict)
+fun cancelTransition(st: U64, trigger: Bool): U64 =
+  if (st != CANCEL_ACTIVE || trigger) { CANCEL_FIRED } else { CANCEL_ACTIVE }
+
+@noabort(strict)
+fun cancelPropagate(parent: U64, child: U64): U64 =
+  if (parent != CANCEL_ACTIVE || child != CANCEL_ACTIVE) { CANCEL_FIRED } else { CANCEL_ACTIVE }
+
+// Lock-free atomic CancelToken operations (shared across tasks via `&Atomic<U64>`).
+fun cancelTokenNew(): Atomic<U64> = Atomic<U64>(CANCEL_ACTIVE)
+
+fun cancelTokenCancel(tok: &Atomic<U64>) {
+  tok.store(CANCEL_FIRED)
+}
+
+fun cancelTokenIsCancelled(tok: &Atomic<U64>): Bool =
+  cancelIsCancelledState(tok.load())
+
+// Check hierarchical parent -> child cancellation (propagates parent firing to child).
+fun cancelTokenCheckChild(parent: &Atomic<U64>, child: &Atomic<U64>): Bool {
+  val next = cancelPropagate(parent.load(), child.load())
+  if (cancelIsCancelledState(next)) {
+    child.store(CANCEL_FIRED)
+    return true
+  }
+  false
+}
+
+// Actor-backed CancelToken with waiter notification channel for suspend-waiting tasks.
+actor class CancelState(var state: U64, var waiters: U64) {
+  fun fire(): U64 {
+    val prev = state
+    state = cancelFireState(state)
+    val n = waiters
+    waiters = 0u64
+    if (prev == CANCEL_ACTIVE) { n } else { 0u64 }
+  }
+  fun isCancelled(): Bool = cancelIsCancelledState(state)
+  fun registerWaiter(): Bool {
+    if (cancelIsCancelledState(state)) { return true }
+    waiters = waiters +% 1u64
+    false
+  }
+}
+
+suspend fun cancelSignal(st: ActorRef<CancelState>, wakeCh: Channel<U64>) {
+  val toWake = st.fire()
+  for (i in 0u64 until toWake) {
+    wakeCh.send(1u64)
+  }
+}
+
+suspend fun cancelAwait(st: ActorRef<CancelState>, wakeCh: Channel<U64>) {
+  if (!st.registerWaiter()) {
+    val _ = wakeCh.receive()
+  }
+}
+
+// ---- 2. Pure @noabort(strict) Semaphore Permit Core ---------------------------------------
+
+// Max permits fits in 63 bits so bit 63 can pack the granted flag cleanly.
+const SEM_MAX_PERMITS: U64 = 0x3FFFFFFFFFFFFFFFu64
+const SEM_GRANTED_BIT: U64 = 0x8000000000000000u64
+
+@noabort(strict)
+fun semStepOk(packed: U64): Bool = (packed & SEM_GRANTED_BIT) != 0u64
+
+@noabort(strict)
+fun semStepAvail(packed: U64): U64 = packed & (~SEM_GRANTED_BIT)
+
+// Attempt to acquire `n` permits from `avail` (with upper bound `maxPermits`).
+// Returns packed `(granted << 63) | newAvail`.
+@noabort(strict)
+fun semTryAcquireStep(avail: U64, maxPermits: U64, n: U64): U64 {
+  val cap = if (maxPermits <= SEM_MAX_PERMITS) { maxPermits } else { SEM_MAX_PERMITS }
+  val clamped = if (avail <= cap) { avail } else { cap }
+  if (n <= clamped) {
+    SEM_GRANTED_BIT | (clamped -% n)
+  } else {
+    clamped
+  }
+}
+
+// Release `n` permits back into `avail`, saturating safely at `maxPermits`.
+@noabort(strict)
+fun semReleaseStep(avail: U64, maxPermits: U64, n: U64): U64 {
+  val clamped = if (avail <= maxPermits) { avail } else { maxPermits }
+  val room = maxPermits -% clamped
+  val add = if (n < room) { n } else { room }
+  clamped +% add
+}
+
+// Non-blocking tryAcquire / inspection actor over the proven semaphore core.
+actor class SemTracker(var avail: U64, var maxPermits: U64) {
+  fun tryAcquire(n: U64): Bool {
+    val r = semTryAcquireStep(avail, maxPermits, n)
+    avail = semStepAvail(r)
+    semStepOk(r)
+  }
+  fun release(n: U64): U64 {
+    avail = semReleaseStep(avail, maxPermits, n)
+    avail
+  }
+  fun available(): U64 = avail
+  fun capacity(): U64 = maxPermits
+}
+
+// Zero-spin suspending Semaphore backed by a bounded token-bucket `Channel<U64>`.
+// Each token in the channel represents one available permit; `semAcquire` suspends
+// without spinning until a permit is returned via `semRelease`.
+suspend fun semaphoreNew(permits: U64): Channel<U64> {
+  val cap = if (permits == 0u64) { 1u64 } else { permits }
+  val ch = Channel<U64>(cap)
+  for (i in 0u64 until permits) {
+    ch.send(1u64)
+  }
+  ch
+}
+
+suspend fun semAcquire(sem: Channel<U64>) {
+  val _ = sem.receive()
+}
+
+suspend fun semAcquireMany(sem: Channel<U64>, n: U64) {
+  for (i in 0u64 until n) {
+    val _ = sem.receive()
+  }
+}
+
+suspend fun semRelease(sem: Channel<U64>) {
+  sem.send(1u64)
+}
+
+suspend fun semReleaseMany(sem: Channel<U64>, n: U64) {
+  for (i in 0u64 until n) {
+    sem.send(1u64)
+  }
+}
+
+// ---- 3. Oneshot<T> (Single-Use Async Request/Reply Channel) -------------------------------
+
+// Create a single-value oneshot channel for scalar or flat heap values (`U64`, `Bytes`, `String`, `Buf<U8>`).
+suspend fun oneshotU64(): Channel<U64> = Channel<U64>(1u64)
+suspend fun oneshotBytes(): Channel<Bytes> = Channel<Bytes>(1u64)
+suspend fun oneshotString(): Channel<String> = Channel<String>(1u64)
+
+suspend fun oneshotSendU64(tx: Channel<U64>, value: U64) {
+  tx.send(value)
+}
+
+suspend fun oneshotRecvU64(rx: Channel<U64>): U64 = rx.receive()
+
+suspend fun oneshotSendBytes(tx: Channel<Bytes>, value: Bytes) {
+  tx.send(value)
+}
+
+suspend fun oneshotRecvBytes(rx: Channel<Bytes>): Bytes = rx.receive()
+
+// ---- 4. Bounded MPSC Channel Helpers ------------------------------------------------------
+
+const MPSC_EOF: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+suspend fun mpscU64(capacity: U64): Channel<U64> {
+  val cap = if (capacity == 0u64) { 1u64 } else { capacity }
+  Channel<U64>(cap)
+}
+
+suspend fun mpscBytes(capacity: U64): Channel<Bytes> {
+  val cap = if (capacity == 0u64) { 1u64 } else { capacity }
+  Channel<Bytes>(cap)
+}
+
+// ---- 5. Barrier (N-Party Async Rendezvous) ------------------------------------------------
+
+// Zero-spin N-party barrier: `parties - 1` tasks suspend on `gateCh`, and the Nth
+// arriving task releases all waiting peers (returning `true` as the designated leader).
+actor class BarrierState(var parties: U64, var arrived: U64, var epoch: U64) {
+  fun arrive(): Bool {
+    arrived = arrived +% 1u64
+    if (arrived >= parties) {
+      arrived = 0u64
+      epoch = epoch +% 1u64
+      true
+    } else {
+      false
+    }
+  }
+  fun generation(): U64 = epoch
+}
+
+suspend fun barrierWait(state: ActorRef<BarrierState>, gateCh: Channel<U64>, parties: U64): Bool {
+  if (parties <= 1u64) { return true }
+  val isLeader = state.arrive()
+  if (isLeader) {
+    for (i in 1u64 until parties) {
+      gateCh.send(1u64)
+    }
+    true
+  } else {
+    val _ = gateCh.receive()
+    false
+  }
+}
+
+// ---- 6. Watch (Latest-Value State Broadcast) ----------------------------------------------
+
+// Single-producer / multi-consumer latest-value cell with monotonic version counter.
+actor class WatchU64(var value: U64, var version: U64, var closed: U64) {
+  fun send(v: U64): U64 {
+    value = v
+    version = version +% 1u64
+    version
+  }
+  fun borrow(): U64 = value
+  fun currentVersion(): U64 = version
+  fun close() { closed = 1u64 }
+  fun isClosed(): Bool = closed != 0u64
+}
+
+// ---- 7. Broadcast (Bounded Ring Fan-Out Hub) ----------------------------------------------
+
+// Bounded multi-subscriber broadcast channel storing the last `cap` U64 messages in a
+// circular buffer. Subscribers track their own `cursor` and detect lag cleanly.
+const BROADCAST_EMPTY: U64  = 0xFFFFFFFFFFFFFFFEu64
+const BROADCAST_LAGGED: U64 = 0xFFFFFFFFFFFFFFFDu64
+
+actor class BroadcastU64(var ring: Buf<U64>, var headSeq: U64, var tailSeq: U64, var cap: U64) {
+  fun publish(v: U64): U64 {
+    val c = if (cap == 0u64) { 1u64 } else { cap }
+    while (ring.len < c) decreases (c -% ring.len) {
+      ring.push(0u64)
+    }
+    val idx = tailSeq % c
+    if (idx < ring.len) {
+      ring[idx] = v
+    }
+    tailSeq = tailSeq +% 1u64
+    if (tailSeq -% headSeq > c) {
+      headSeq = tailSeq -% c
+    }
+    tailSeq
+  }
+  fun latestSeq(): U64 = tailSeq
+  fun oldestSeq(): U64 = headSeq
+  fun tryRecv(cursor: U64): U64 {
+    if (cursor >= tailSeq) { return BROADCAST_EMPTY }
+    if (cursor < headSeq) { return BROADCAST_LAGGED }
+    val c = if (cap == 0u64) { 1u64 } else { cap }
+    val idx = cursor % c
+    if (idx < ring.len) { ring[idx] } else { BROADCAST_EMPTY }
+  }
+}
+
+// Fan-out helper: broadcast one U64 message to a fixed set of subscriber channels.
+suspend fun broadcastFanOut4(
+  msg: U64,
+  c0: Channel<U64>,
+  c1: Channel<U64>,
+  c2: Channel<U64>,
+  c3: Channel<U64>
+) {
+  c0.send(msg)
+  c1.send(msg)
+  c2.send(msg)
+  c3.send(msg)
+}

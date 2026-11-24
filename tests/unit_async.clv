@@ -1,0 +1,205 @@
+import cleverio.*
+
+// Unit tests for all async synchronization & structured concurrency primitives:
+//   - Oneshot (U64 & Bytes)
+//   - Mpsc fan-in (4 producers -> 1 consumer)
+//   - Semaphore (token-bucket concurrency limiter + SemTracker)
+//   - Barrier (4-party rendezvous across 2 generations)
+//   - Watch & BroadcastU64
+//   - CancelToken (Atomic parent/child + actor await)
+//   - JoinSet / boundedFanOut / workerPool / tryJoin2 / cancellableWorkerPool
+
+export suspend fun testOneshot(): U64 {
+  val ch = oneshotU64()
+  val bch = oneshotBytes()
+  scope {
+    spawn { oneshotSendU64(ch, 12345u64) }
+    spawn {
+      var b = Bytes.zeros(3u64)
+      b[0u64] = 1u8
+      b[1u64] = 2u8
+      b[2u64] = 3u8
+      oneshotSendBytes(bch, b)
+    }
+  }
+  val v = oneshotRecvU64(ch)
+  val b = oneshotRecvBytes(bch)
+  if (v != 12345u64 || b.len != 3u64 || b[2u64] != 3u8) { return 1u64 }
+  0u64
+}
+
+export suspend fun testMpscFanIn(): U64 {
+  val ch = mpscU64(16u64)
+  val n = 100u64
+  scope {
+    for (p in 0u64 until 4u64) {
+      spawn {
+        for (i in 0u64 until n) {
+          ch.send(i +% 1u64)
+        }
+      }
+    }
+    val sum = spawn {
+      var acc = 0u64
+      for (k in 0u64 until 4u64 *% n) {
+        acc = acc +% ch.receive()
+      }
+      acc
+    }
+    val got = sum.await()
+    // 4 * (100 * 101 / 2) = 20200
+    if (got != 20200u64) { 2u64 } else { 0u64 }
+  }
+}
+
+export suspend fun testSemaphoreLimit(): U64 {
+  val sem = semaphoreNew(3u64)
+  val active = Atomic<U64>(0u64)
+  val violation = Atomic<U64>(0u64)
+  val done = Atomic<U64>(0u64)
+  scope {
+    for (t in 0u64 until 16u64) {
+      spawn {
+        semAcquire(sem)
+        val cur = active.fetchAdd(1u64) +% 1u64
+        if (cur > 3u64) { violation.fetchAdd(1u64) }
+        // small work
+        var s = t
+        for (k in 0u64 until 20u64) { s = s *% 31u64 +% k }
+        val _ = active.fetchSub(1u64)
+        done.fetchAdd(1u64)
+        semRelease(sem)
+      }
+    }
+  }
+  if (violation.load() != 0u64 || done.load() != 16u64) { return 3u64 }
+  0u64
+}
+
+export suspend fun testBarrier(): U64 {
+  val parties = 4u64
+  val st = BarrierState(parties, 0u64, 0u64).start()
+  val gate = Channel<U64>(parties)
+  val leaders = Atomic<U64>(0u64)
+  scope {
+    for (w in 0u64 until parties) {
+      spawn {
+        if (barrierWait(st, gate, parties)) { leaders.fetchAdd(1u64) }
+        if (barrierWait(st, gate, parties)) { leaders.fetchAdd(1u64) }
+      }
+    }
+  }
+  // Exactly 1 leader per generation × 2 generations = 2
+  if (leaders.load() != 2u64 || st.generation() != 2u64) { return 4u64 }
+  0u64
+}
+
+export suspend fun testWatchAndBroadcast(): U64 {
+  val w = WatchU64(10u64, 1u64, 0u64).start()
+  val v2 = w.send(99u64)
+  if (v2 != 2u64 || w.borrow() != 99u64) { return 5u64 }
+  w.close()
+  if (!w.isClosed()) { return 6u64 }
+
+  val bc = BroadcastU64(Buf<U64>(), 0u64, 0u64, 4u64).start()
+  for (i in 0u64 until 6u64) {
+    val _ = bc.publish(100u64 +% i)
+  }
+  // Ring holds seq [2, 3, 4, 5] -> values [102, 103, 104, 105]
+  if (bc.tryRecv(0u64) != BROADCAST_LAGGED) { return 7u64 }
+  if (bc.tryRecv(2u64) != 102u64) { return 8u64 }
+  if (bc.tryRecv(5u64) != 105u64) { return 9u64 }
+  if (bc.tryRecv(6u64) != BROADCAST_EMPTY) { return 10u64 }
+  0u64
+}
+
+export suspend fun testCancelAndTasks(): U64 {
+  val parent = cancelTokenNew()
+  val child = cancelTokenNew()
+  if (cancelTokenCheckChild(parent, child)) { return 11u64 }
+  cancelTokenCancel(parent)
+  if (!cancelTokenCheckChild(parent, child) || !cancelTokenIsCancelled(child)) { return 12u64 }
+
+  val cs = CancelState(CANCEL_ACTIVE, 0u64).start()
+  val wake = Channel<U64>(4u64)
+  val drained = Channel<U64>(4u64)
+  val drainSum = scope {
+    spawn {
+      cancelAwait(cs, wake)
+      drained.send(7u64)
+    }
+    spawn {
+      cancelAwait(cs, wake)
+      drained.send(13u64)
+    }
+    // Wait until workers register or signal via gracefulShutdown
+    val g = spawn {
+      // Ensure both waiters receive cancellation even if signalled early
+      gracefulShutdown(cs, wake, drained, 2u64)
+    }
+    g.await()
+  }
+  if (drainSum != 20u64 || !cs.isCancelled()) { return 13u64 }
+
+  // JoinSet fan-out sum (50 tasks: sum 1..50 = 1275)
+  val resCh = Channel<U64>(64u64)
+  val s1 = scope {
+    for (i in 0u64 until 50u64) {
+      spawn { resCh.send(i +% 1u64) }
+    }
+    joinSetCollectSum(resCh, 50u64)
+  }
+  if (s1 != 1275u64) { return 14u64 }
+
+  // Bounded worker pool (4 workers processing 100 items: sum 0..99 = 4950)
+  val jobs = Channel<U64>(16u64)
+  val done = Channel<U64>(16u64)
+  val s2 = scope {
+    spawn { poolFeedRange(jobs, 100u64, 4u64) }
+    for (w in 0u64 until 4u64) {
+      spawn {
+        for (k in 0u64 until 101u64) {
+          val item = jobs.receive()
+          if (item == MPSC_EOF) { break }
+          done.send(item)
+        }
+      }
+    }
+    joinSetCollectSum(done, 100u64)
+  }
+  if (s2 != 4950u64) { return 15u64 }
+
+  // tryJoinTasks2 + tryJoinTasks3
+  val s3 = scope {
+    val a = spawn { 100u64 }
+    val b = spawn { 23u64 }
+    tryJoinTasks2(a, b)
+  }
+  if (s3 != 123u64) { return 16u64 }
+
+  val errCode = 0x8000000000000009u64
+  val s4 = scope {
+    val a = spawn { 10u64 }
+    val b = spawn { errCode }
+    val c = spawn { 30u64 }
+    tryJoinTasks3(a, b, c)
+  }
+  if (s4 != errCode) { return 17u64 }
+  0u64
+}
+
+export suspend fun testAsyncAll(): U64 {
+  val r1 = testOneshot()
+  if (r1 != 0u64) { return r1 }
+  val r2 = testMpscFanIn()
+  if (r2 != 0u64) { return r2 }
+  val r3 = testSemaphoreLimit()
+  if (r3 != 0u64) { return r3 }
+  val r4 = testBarrier()
+  if (r4 != 0u64) { return r4 }
+  val r5 = testWatchAndBroadcast()
+  if (r5 != 0u64) { return r5 }
+  val r6 = testCancelAndTasks()
+  if (r6 != 0u64) { return r6 }
+  0u64
+}

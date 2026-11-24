@@ -1,0 +1,94 @@
+package cleverio
+
+// Public `@noabort(strict)` C / Wasm ABI exports for `cleverio`'s verified core kernels:
+//   - RingBuf zero-copy power-of-two ring buffer
+//   - LengthDelimited (u32-BE) framed codec
+//   - Lines (CRLF/LF) framed codec
+//   - Timer wheel / deadline / binary min-heap queue
+//   - Semaphore permit conservation & CancelToken monotonic state machines
+//
+// Every export here is checked with `--require-noabort` (0 traps, 0 allocations, 0 `unsafe`).
+
+@noabort(strict)
+export fun cleverio_ring_free(head: U64, tail: U64, cap: U64): U64 =
+  ringFree(head, tail, cap)
+
+@noabort(strict)
+export fun cleverio_ring_write(
+  ring: &mut Bytes,
+  head: U64,
+  tail: U64,
+  cap: U64,
+  src: &Bytes
+): U64 {
+  var st = RingState(head, tail, cap)
+  ringWriteBytes(ring, st, src, 0u64, src.len)
+}
+
+@noabort(strict)
+export fun cleverio_ring_read(
+  ring: &Bytes,
+  head: U64,
+  tail: U64,
+  cap: U64,
+  dst: &mut Bytes
+): U64 {
+  var st = RingState(head, tail, cap)
+  ringReadBytes(ring, st, dst, 0u64, dst.len)
+}
+
+@noabort(strict)
+export fun cleverio_len_delim_decode(buf: &Bytes, off: U64, end: U64, maxFrame: U64): U64 =
+  lenDelimDecode(buf, off, end, maxFrame)
+
+@noabort(strict)
+export fun cleverio_len_delim_encode(out: &mut Bytes, payload: &Bytes, maxFrame: U64): U64 =
+  lenDelimEncode(out, 0u64, payload, 0u64, payload.len, maxFrame)
+
+@noabort(strict)
+export fun cleverio_lines_decode(buf: &Bytes, off: U64, end: U64, maxLine: U64): U64 =
+  linesDecode(buf, off, end, maxLine)
+
+@noabort(strict)
+export fun cleverio_lines_encode(out: &mut Bytes, line: &Bytes, crlf: U64): U64 =
+  linesEncode(out, 0u64, line, 0u64, line.len, crlf != 0u64)
+
+@noabort(strict)
+export fun cleverio_deadline_after(now: U64, delta: U64): U64 =
+  deadlineAfter(now, delta)
+
+@noabort(strict)
+export fun cleverio_wheel_bucket(now: U64, deadline: U64): U64 =
+  wheelBucket(now, deadline)
+
+@noabort(strict)
+export fun cleverio_timer_heap_push(
+  deadlines: &mut Slice<U64>,
+  ids: &mut Slice<U64>,
+  len: U64,
+  deadline: U64,
+  id: U64
+): U64 = timerHeapPush(deadlines, ids, len, deadline, id)
+
+@noabort(strict)
+export fun cleverio_timer_heap_pop(
+  deadlines: &mut Slice<U64>,
+  ids: &mut Slice<U64>,
+  len: U64
+): U64 = timerHeapPop(deadlines, ids, len)
+
+@noabort(strict)
+export fun cleverio_timer_heap_valid(deadlines: &Slice<U64>, len: U64): U64 =
+  if (timerHeapValid(deadlines, len)) { 1u64 } else { 0u64 }
+
+@noabort(strict)
+export fun cleverio_sem_try_acquire(avail: U64, maxPermits: U64, n: U64): U64 =
+  semTryAcquireStep(avail, maxPermits, n)
+
+@noabort(strict)
+export fun cleverio_sem_release(avail: U64, maxPermits: U64, n: U64): U64 =
+  semReleaseStep(avail, maxPermits, n)
+
+@noabort(strict)
+export fun cleverio_cancel_step(state: U64, trigger: U64): U64 =
+  cancelTransition(state, trigger != 0u64)

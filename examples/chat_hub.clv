@@ -1,0 +1,85 @@
+import cleverio.*
+
+// Structured async Chat Hub combining `BroadcastU64`, `CancelToken`, `Barrier`, and
+// `@noabort(strict)` `Lines` framing.
+//
+// Runs deterministically under both multi-core `clv_tasks_run` and `-DCLEVER_SIM`!
+
+export suspend fun runChatHub(numMessages: U64): U64 {
+  val hub = BroadcastU64(Buf<U64>(), 0u64, 0u64, 64u64).start()
+  val cancel = CancelState(CANCEL_ACTIVE, 0u64).start()
+  val wakeCh = Channel<U64>(8u64)
+  val c0 = Channel<U64>(64u64)
+  val c1 = Channel<U64>(64u64)
+  val c2 = Channel<U64>(64u64)
+  val c3 = Channel<U64>(64u64)
+  val totals = Atomic<U64>(0u64)
+
+  scope {
+    // Publisher task: publishes framed line lengths to BroadcastU64 + fans out to 4 subscribers
+    spawn {
+      var lineBuf = Bytes.zeros(32u64)
+      var wireBuf = Bytes.zeros(64u64)
+      for (i in 0u64 until numMessages) {
+        val len = (i % 16u64) +% 1u64
+        for (j in 0u64 until len) {
+          if (j < lineBuf.len) { lineBuf[j] = (65u64 +% ((i +% j) % 26u64)).truncU8() }
+        }
+        val written = linesEncode(wireBuf, 0u64, lineBuf, 0u64, len, true)
+        if (!codecIsErr(written)) {
+          val dec = linesDecode(wireBuf, 0u64, written, 64u64)
+          val payloadLen = if (!codecIsErr(dec)) { linePayloadLen(dec) } else { 0u64 }
+          val _ = hub.publish(payloadLen)
+          broadcastFanOut4(payloadLen, c0, c1, c2, c3)
+        }
+      }
+      broadcastFanOut4(MPSC_EOF, c0, c1, c2, c3)
+      cancelSignal(cancel, wakeCh)
+    }
+
+    // 4 concurrent subscriber tasks
+    spawn {
+      var s = 0u64
+      for (k in 0u64 until numMessages +% 1u64) {
+        val m = c0.receive()
+        if (m == MPSC_EOF) { break }
+        s = s +% m
+      }
+      totals.fetchAdd(s)
+    }
+    spawn {
+      var s = 0u64
+      for (k in 0u64 until numMessages +% 1u64) {
+        val m = c1.receive()
+        if (m == MPSC_EOF) { break }
+        s = s +% m
+      }
+      totals.fetchAdd(s)
+    }
+    spawn {
+      var s = 0u64
+      for (k in 0u64 until numMessages +% 1u64) {
+        val m = c2.receive()
+        if (m == MPSC_EOF) { break }
+        s = s +% m
+      }
+      totals.fetchAdd(s)
+    }
+    spawn {
+      var s = 0u64
+      for (k in 0u64 until numMessages +% 1u64) {
+        val m = c3.receive()
+        if (m == MPSC_EOF) { break }
+        s = s +% m
+      }
+      totals.fetchAdd(s)
+    }
+
+    // Graceful shutdown watcher
+    spawn {
+      cancelAwait(cancel, wakeCh)
+    }
+  }
+
+  totals.load()
+}

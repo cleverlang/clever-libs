@@ -1,0 +1,110 @@
+package cleverio
+
+// Structured concurrency combinators built on CleverLang's `scope { spawn }`, `Channel`,
+// `Semaphore`, and `CancelToken`.
+//
+// Because CleverLang's compiler statically enforces that no `Task<T>` escapes its `scope`,
+// every helper here guarantees structured teardown (zero leaked background tasks) and
+// compile-time data-race freedom!
+
+// ---- 1. JoinSet Channel Collectors --------------------------------------------------------
+
+// Collect `count` U64 task results from a JoinSet result channel and return their wrapping sum.
+suspend fun joinSetCollectSum(results: Channel<U64>, count: U64): U64 {
+  var acc = 0u64
+  for (i in 0u64 until count) {
+    acc = acc +% results.receive()
+  }
+  acc
+}
+
+// Collect `count` U64 task results and return the maximum value (0 if count == 0).
+suspend fun joinSetCollectMax(results: Channel<U64>, count: U64): U64 {
+  var best = 0u64
+  for (i in 0u64 until count) {
+    val v = results.receive()
+    if (i == 0u64 || v > best) { best = v }
+  }
+  best
+}
+
+// Drain `count` completion tokens from a JoinSet channel.
+suspend fun joinSetDrain(done: Channel<U64>, count: U64) {
+  for (i in 0u64 until count) {
+    val _ = done.receive()
+  }
+}
+
+// ---- 2. Bounded Worker Pool Helpers -------------------------------------------------------
+
+// Feed item indices [0, numItems) followed by `numWorkers` MPSC_EOF sentinels so every
+// pooled worker exits cleanly with zero leaked tasks.
+suspend fun poolFeedRange(jobs: Channel<U64>, numItems: U64, numWorkers: U64) {
+  for (i in 0u64 until numItems) {
+    jobs.send(i)
+  }
+  for (w in 0u64 until numWorkers) {
+    jobs.send(MPSC_EOF)
+  }
+}
+
+// Feed item indices [0, numItems) until `tok` is cancelled, then send `numWorkers` EOF
+// sentinels so all in-flight workers drain cleanly and exit.
+suspend fun poolFeedCancellable(
+  jobs: Channel<U64>,
+  tok: &Atomic<U64>,
+  numItems: U64,
+  numWorkers: U64
+): U64 {
+  var sent = 0u64
+  for (i in 0u64 until numItems) {
+    if (cancelTokenIsCancelled(tok)) { break }
+    jobs.send(i)
+    sent = sent +% 1u64
+  }
+  for (w in 0u64 until numWorkers) {
+    jobs.send(MPSC_EOF)
+  }
+  sent
+}
+
+// ---- 3. tryJoin Combinators ---------------------------------------------------------------
+
+// Await two spawned `Task<U64>` handles; returns error code (high bit set) if either
+// failed, otherwise returns `ra +% rb`.
+suspend fun tryJoinTasks2(ta: Task<U64>, tb: Task<U64>): U64 {
+  val ra = ta.await()
+  val rb = tb.await()
+  if ((ra >> 63u64) != 0u64) { ra }
+  else if ((rb >> 63u64) != 0u64) { rb }
+  else { ra +% rb }
+}
+
+// Await three spawned `Task<U64>` handles; propagates first error (high bit set) else sum.
+suspend fun tryJoinTasks3(ta: Task<U64>, tb: Task<U64>, tc: Task<U64>): U64 {
+  val ra = ta.await()
+  val rb = tb.await()
+  val rc = tc.await()
+  if ((ra >> 63u64) != 0u64) { ra }
+  else if ((rb >> 63u64) != 0u64) { rb }
+  else if ((rc >> 63u64) != 0u64) { rc }
+  else { ra +% rb +% rc }
+}
+
+// ---- 4. Graceful Shutdown Coordinator -----------------------------------------------------
+
+// Trigger graceful cancellation and wait for `workers` in-flight tasks to report clean
+// drain on `drainedCh`.
+suspend fun gracefulShutdown(
+  cancel: ActorRef<CancelState>,
+  wakeCh: Channel<U64>,
+  drainedCh: Channel<U64>,
+  workers: U64
+): U64 {
+  cancelSignal(cancel, wakeCh)
+  var total = 0u64
+  for (w in 0u64 until workers) {
+    total = total +% drainedCh.receive()
+  }
+  total
+}

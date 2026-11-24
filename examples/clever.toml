@@ -1,0 +1,2 @@
+[deps]
+cleverio = { path = "../src" }
