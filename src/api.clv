@@ -1,14 +1,114 @@
 package x509
 
+// The C / wasm ABI. Every export is @noabort(strict): no input makes it trap, allocate,
+// recurse or call the host. All memory is the caller's; nothing is kept between calls.
+//
+// Results: 0 (X509_OK) or an error code E_* (cert.clv, chain.clv); 64 (E_PENDING_PQ) means
+// "valid, once the caller has verified the ML-DSA signatures listed in `pending`".
+
+// ---- one certificate -----------------------------------------------------------------------
+
+const INFO_LEN: U64 = 256u64          // 32 fields of 8 octets (little-endian)
+
+// Parse one DER certificate (exactly `cert`, in strict mode) and write its record's first
+// 32 fields (cert.clv C_*: offsets into `cert`, times as seconds since 0000-03-01 with
+// x509_unix_epoch() at 1970) into `info` (INFO_LEN octets, when that large). X509_OK or E_*.
 @noabort(strict)
-export fun x509_selftest(pk: &Bytes, sig: &Bytes, msg: &Bytes): U64 {
-  if (pk.len != 32u64 || sig.len != 64u64) { return 0u64 }
-  var p: Array<U8, 32> = [0; 32]
-  var s: Array<U8, 64> = [0; 64]
-  for (i in 0u64 until 32u64) { p[i] = rd8(pk, i).truncU8() }
-  for (i in 0u64 until 64u64) { s[i] = rd8(sig, i).truncU8() }
-  if (ed25519Verify(p, s, msg)) { 1u64 } else { 0u64 }
+export fun x509_parse(cert: &Bytes, info: &mut Bytes): U64 {
+  var t: Array<U64, 8192> = [0; 8192]
+  val r = certParse(cert, 0u64, cert.len, t, 0u64, MODE_CERT)
+  if (info.len >= INFO_LEN) {
+    for (f in 0u64 until 32u64) { info.storeLe64(8u64 *% f, t[f]) }
+  }
+  r
 }
+
+// The time of 1970-01-01T00:00:00Z in x509_parse's seconds
+@noabort(strict)
+export fun x509_unix_epoch(): U64 = UNIX_EPOCH
+
+// ---- path validation -----------------------------------------------------------------------
+
+const PENDING_LEN: U64 = 8u64 + 7u64 * 64u64   // count, then up to 7 entries of 8 U64
+
+// Validate a certificate path.
+//   chain    DER certificates concatenated: the end entity first, then any intermediates
+//            (an unordered pool, at most 63)
+//   anchors  DER trust-anchor certificates concatenated (at most 64); only their subject,
+//            key and name constraints are used
+//   host     a DNS name (absolute allowed) or an IPv4/IPv6 address as text; empty: no check
+//   now      Unix seconds
+//   flags    bits 0-1 the purpose: 0 serverAuth, 1 clientAuth, 2 any; bit 2
+//            X509_F_DEFER_PQ: ML-DSA signatures are left to the caller
+//   pending  with X509_F_DEFER_PQ and the result E_PENDING_PQ: the count, then per ML-DSA
+//            signature 8 little-endian U64: algorithm (10 ML-DSA-44, 11 -65, 12 -87), the
+//            signed message's offset and length in `chain`, the signature's offset and
+//            length in `chain`, the key's buffer (0 chain, 1 anchors), offset and length.
+//            PENDING_LEN octets, when that large.
+@noabort(strict)
+export fun x509_verify(chain: &Bytes, anchors: &Bytes, host: &Bytes, now: U64, flags: U64, pending: &mut Bytes): U64 {
+  if ((flags & 3u64) == 3u64 || (flags >> 3) != 0u64) { return E_ARG }
+  // the host
+  var ip: Array<U8, 16> = [0; 16]
+  var ipn = 0u64
+  if (host.len > 0u64 && !dnsValid(host, 0u64, host.len, ROLE_REFERENCE, false)) {
+    ipn = ipParse(host, ip)
+    if (ipn == 0u64) { return E_BAD_HOST }
+  }
+  var t: Array<U64, 8192> = [0; 8192]
+  // the chain: slot 0 the end entity, 1.. the pool
+  var perr: Array<U64, 64> = [0; 64]
+  var ncert = 0u64
+  var p = 0u64
+  while (p < chain.len && ncert < MAX_CHAIN) decreases (MAX_CHAIN - ncert) {
+    val q = nextCert(chain, p, chain.len)
+    if (q == DER_BAD) {
+      if (ncert == 0u64) { return E_BAD_DER }
+      perr[ncert & 63u64] = E_BAD_DER
+      ncert = ncert +% 1u64
+      p = chain.len
+      break
+    }
+    perr[ncert & 63u64] = certParse(chain, p, q -% p, t, (((ncert) & 127u64) *% 64u64), MODE_CERT)
+    if (ncert == 0u64 && perr[0] != X509_OK) { return perr[0] }
+    ncert = ncert +% 1u64
+    p = q
+  }
+  if (ncert == 0u64) { return E_BAD_DER }
+  if (p < chain.len) { return E_ARG }
+  // the anchors: slots 16..
+  var aerr: Array<U64, 64> = [0; 64]
+  var nanch = 0u64
+  var a = 0u64
+  while (a < anchors.len && nanch < MAX_ANCHORS) decreases (MAX_ANCHORS - nanch) {
+    val q = nextCert(anchors, a, anchors.len)
+    if (q == DER_BAD) { break }
+    aerr[nanch & 63u64] = certParse(anchors, a, q -% a, t, (((MAX_CHAIN +% nanch) & 127u64) *% 64u64), MODE_ANCHOR)
+    nanch = nanch +% 1u64
+    a = q
+  }
+  if (a < anchors.len) { return E_ARG }
+  var s: Array<U64, 512> = [0; 512]
+  s[S_SIGS] = SIG_BUDGET
+  s[S_CALLS] = CALL_BUDGET
+  var nc: Array<U64, 1> = [NC_BUDGET]
+  var depth: Array<U64, 1> = [0; 1]
+  val r = buildPath(chain, anchors, t, s, nc, ncert, perr, nanch, aerr, fromUnix(now), flags, depth)
+  if (r != X509_OK && r != E_PENDING_PQ) { return r }
+  // the end entity's name
+  if (host.len > 0u64) {
+    if ((t[(((0u64) +% (C_FLAGS)) & 8191u64)] & F_SAN) == 0u64) { return E_NAME_MISMATCH }
+    val m = sanMatchesHost(chain, t[(((0u64) +% (C_SAN_AT)) & 8191u64)], t[(((0u64) +% (C_SAN_LEN)) & 8191u64)], host, ip, ipn)
+    if (m != X509_OK) { return m }
+  }
+  if (r == E_PENDING_PQ && pending.len >= PENDING_LEN) {
+    pending.storeLe64(0u64, s[S_NPEND])
+    for (i in 0u64 until 56u64) { pending.storeLe64(8u64 +% 8u64 *% i, s[S_PEND +% i]) }
+  }
+  r
+}
+
+// ---- vectors ---------------------------------------------------------------------------------
 
 // Signature verification of one message under one SubjectPublicKeyInfo (DER) with one
 // signature AlgorithmIdentifier (its content octets): SV_* (sig.clv). For the vector tests.

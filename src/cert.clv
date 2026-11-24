@@ -1,0 +1,671 @@
+package x509
+
+// One certificate (docs/DESIGN.md §4): certParse reads the DER certificate b[at, at + len)
+// once, checks every structural rule, and writes a record of offsets (into b) and decoded
+// values into a table of records (RS fields each), so path building never re-parses.
+
+// ---- errors (shared with chain.clv and the API) ------------------------------------------
+
+const X509_OK: U64 = 0u64
+const E_BAD_DER: U64 = 1u64            // not DER, not the X.509 structure, trailing data
+const E_VERSION: U64 = 2u64            // not a v3 certificate
+const E_SIG_ALG_MISMATCH: U64 = 3u64   // tbs.signature != signatureAlgorithm
+const E_BAD_TIME: U64 = 4u64           // a Time that is not canonical or not a date
+const E_DUP_EXT: U64 = 5u64            // an extension appears twice
+const E_UNKNOWN_CRITICAL: U64 = 6u64   // a critical extension not processed here
+const E_EXT_VALUE: U64 = 7u64          // a known extension whose value is malformed
+const E_SERIAL: U64 = 8u64             // serial number not 1..20 octets of minimal INTEGER
+const E_EMPTY_SUBJECT: U64 = 9u64      // empty subject without a critical subjectAltName
+const E_BAD_NAME: U64 = 10u64          // issuer or subject not a well-formed Name
+const E_EXPIRED: U64 = 20u64
+const E_NOT_YET_VALID: U64 = 21u64
+const E_VALIDITY_ORDER: U64 = 22u64    // notBefore > notAfter
+const E_CA_AS_EE: U64 = 23u64
+const E_EE_AS_CA: U64 = 24u64
+const E_PATHLEN: U64 = 25u64
+const E_EKU: U64 = 26u64               // extKeyUsage without the purpose
+const E_KU_CERTSIGN: U64 = 27u64       // an issuer whose keyUsage lacks keyCertSign
+const E_UNKNOWN_ISSUER: U64 = 28u64
+const E_BAD_SIG: U64 = 29u64
+const E_UNSUPPORTED_SIG: U64 = 30u64
+const E_NAME_MISMATCH: U64 = 31u64     // the end entity is not valid for the host
+const E_NAME_CONSTRAINTS: U64 = 32u64
+const E_BUDGET: U64 = 33u64            // a search budget exhausted
+const E_SIG_KEY_MISMATCH: U64 = 34u64  // the issuer's key cannot make this signature
+const E_BAD_HOST: U64 = 35u64          // the host argument is neither a DNS name nor an IP address
+const E_ARG: U64 = 36u64               // too many certificates, a buffer too small
+const E_BAD_KEY: U64 = 38u64           // the end entity's key is not one the profile allows
+const E_KEY_ID: U64 = 39u64            // subject/authority key identifier missing or inconsistent
+const E_PENDING_PQ: U64 = 64u64        // valid but for ML-DSA signatures left to the caller
+
+// ---- the record --------------------------------------------------------------------------
+
+const RS: U64 = 64u64                  // fields per record
+const TBL: U64 = 8192u64               // the table: 128 records
+inline fun ti(base: U64, f: U64): U64 = (base +% f) & 8191u64
+
+const C_AT: U64 = 0u64                 // the certificate: offset and length
+const C_LEN: U64 = 1u64
+const C_TBS_AT: U64 = 2u64             // tbsCertificate with its header (the signed octets)
+const C_TBS_LEN: U64 = 3u64
+const C_ISS_AT: U64 = 4u64             // issuer Name, with its header
+const C_ISS_LEN: U64 = 5u64
+const C_SUB_AT: U64 = 6u64             // subject Name, with its header
+const C_SUB_LEN: U64 = 7u64
+const C_SPKI_AT: U64 = 8u64            // subjectPublicKeyInfo, with its header
+const C_SPKI_LEN: U64 = 9u64
+const C_NB: U64 = 10u64                // notBefore, notAfter: der.clv seconds
+const C_NA: U64 = 11u64
+const C_KEY_ALG: U64 = 12u64           // the key (sig.clv Key)
+const C_KEY_AT: U64 = 13u64
+const C_KEY_LEN: U64 = 14u64
+const C_KEY_E: U64 = 15u64
+const C_SIG_ALG: U64 = 16u64           // SIG_* of signatureAlgorithm
+const C_SIG_AT: U64 = 17u64            // the signature value's octets
+const C_SIG_LEN: U64 = 18u64
+const C_FLAGS: U64 = 19u64             // F_*
+const C_PATHLEN: U64 = 20u64           // basicConstraints pathLenConstraint, NO_PATHLEN when absent
+const C_SAN_AT: U64 = 21u64            // subjectAltName GeneralNames' content
+const C_SAN_LEN: U64 = 22u64
+const C_KU: U64 = 23u64                // keyUsage bits (bit 0 digitalSignature .. 8 decipherOnly)
+const C_EKU_AT: U64 = 24u64            // extKeyUsage SEQUENCE content
+const C_EKU_LEN: U64 = 25u64
+const C_SER_AT: U64 = 26u64            // serialNumber content
+const C_SER_LEN: U64 = 27u64
+const C_NCP_AT: U64 = 28u64            // nameConstraints permittedSubtrees' content
+const C_NCP_LEN: U64 = 29u64
+const C_NCX_AT: U64 = 30u64            // ... excludedSubtrees' content
+const C_NCX_LEN: U64 = 31u64
+const C_SKI_AT: U64 = 32u64            // subjectKeyIdentifier's octets
+const C_SKI_LEN: U64 = 33u64
+const C_AKI_AT: U64 = 34u64            // authorityKeyIdentifier's keyIdentifier octets
+const C_AKI_LEN: U64 = 35u64
+
+const NO_PATHLEN: U64 = 0xFFFFFFFFu64
+
+const F_BC: U64 = 1u64                 // basicConstraints present
+const F_CA: U64 = 2u64                 // ... with cA TRUE
+const F_KU: U64 = 4u64                 // keyUsage present
+const F_EKU: U64 = 8u64                // extKeyUsage present
+const F_SAN: U64 = 16u64               // subjectAltName present
+const F_SAN_CRIT: U64 = 32u64          // ... and critical
+const F_NC: U64 = 64u64                // nameConstraints present
+const F_NCP: U64 = 128u64              // ... with permittedSubtrees
+const F_NCX: U64 = 256u64              // ... with excludedSubtrees
+const F_SELF_ISSUED: U64 = 512u64      // issuer == subject (bytewise)
+const F_EKU_SERVER: U64 = 1024u64      // extKeyUsage holds id-kp-serverAuth
+const F_EKU_CLIENT: U64 = 2048u64      // ... id-kp-clientAuth
+const F_V1: U64 = 4096u64              // a v1 certificate (trust anchors only)
+const F_BC_CRIT: U64 = 8192u64         // basicConstraints is critical
+const F_EKU_CRIT: U64 = 16384u64       // extKeyUsage is critical
+const F_EKU_ANY: U64 = 32768u64        // extKeyUsage holds anyExtendedKeyUsage
+const F_SKI: U64 = 65536u64            // subjectKeyIdentifier present
+const F_AKI: U64 = 131072u64           // authorityKeyIdentifier present
+const F_AKI_KI: U64 = 262144u64        // ... with keyIdentifier
+const F_AKI_EXTRA: U64 = 524288u64     // ... with authorityCertIssuer or authorityCertSerialNumber
+
+const KU_DIGITAL_SIGNATURE: U64 = 1u64
+const KU_KEY_CERT_SIGN: U64 = 32u64    // bit 5
+
+// parse modes
+const MODE_CERT: U64 = 0u64            // a certificate of the path: every rule
+const MODE_ANCHOR: U64 = 1u64          // a trust anchor: v1 allowed
+
+// ---- extension OIDs (content octets) -----------------------------------------------------
+
+private const OID_PREFIX_CE: Array<U8, 2> = [0x55u8, 0x1du8]                  // 2.5.29
+private const OID_KP_SERVER: Array<U8, 8> = [0x2bu8, 0x06u8, 0x01u8, 0x05u8, 0x05u8, 0x07u8, 0x03u8, 0x01u8]
+private const OID_KP_CLIENT: Array<U8, 8> = [0x2bu8, 0x06u8, 0x01u8, 0x05u8, 0x05u8, 0x07u8, 0x03u8, 0x02u8]
+
+const EXT_SKI: U64 = 14u64
+const EXT_KU: U64 = 15u64
+const EXT_SAN: U64 = 17u64
+const EXT_BC: U64 = 19u64
+const EXT_NC: U64 = 30u64
+const EXT_CRLDP: U64 = 31u64
+const EXT_AKI: U64 = 35u64
+const EXT_EKU: U64 = 37u64
+const EXT_PC: U64 = 36u64              // policyConstraints
+
+private const OID_ANY_EKU: Array<U8, 4> = [0x55u8, 0x1du8, 0x25u8, 0x00u8]
+private const OID_AIA: Array<U8, 8> = [0x2bu8, 0x06u8, 0x01u8, 0x05u8, 0x05u8, 0x07u8, 0x01u8, 0x01u8]
+
+// The id-ce arc (2.5.29.N) of an extension OID's content b[p, p + n), or 0
+private fun ceArc(b: &Bytes, p: U64, n: U64): U64 =
+  if (n == 3u64 && rd8(b, p) == 0x55u64 && rd8(b, p +% 1u64) == 0x1du64 && rd8(b, p +% 2u64) < 0x80u64) { rd8(b, p +% 2u64) }
+  else { 0u64 }
+
+// ---- Names -------------------------------------------------------------------------------
+
+// A Name (RFC 5280 §4.1.2.4) at b[p, end) with header h: SEQUENCE OF RelativeDistinguishedName,
+// each a non-empty SET OF AttributeTypeAndValue, each SEQUENCE { OID, any value }
+fun nameOk(b: &Bytes, p: U64, h: U64): Bool {
+  if (derTag(h) != T_SEQUENCE) { return false }
+  val end = derEnd(p, h)
+  var q = derBody(p, h)
+  var guard = 0u64
+  while (q < end && guard < 4096u64) decreases (4096u64 - guard) {
+    guard = guard +% 1u64
+    val sh = derExpect(b, q, end, T_SET)
+    if (sh == DER_BAD || derLen(sh) == 0u64) { return false }
+    val se = derEnd(q, sh)
+    var r = derBody(q, sh)
+    var g2 = 0u64
+    while (r < se && g2 < 4096u64) decreases (4096u64 - g2) {
+      g2 = g2 +% 1u64
+      val ah = derExpect(b, r, se, T_SEQUENCE)
+      if (ah == DER_BAD) { return false }
+      val ae = derEnd(r, ah)
+      val oh = derExpect(b, derBody(r, ah), ae, T_OID)
+      if (oh == DER_BAD || !oidOk(b, derBody(derBody(r, ah), oh), derLen(oh))) { return false }
+      val vp = derEnd(derBody(r, ah), oh)
+      val vh = derAt(b, vp, ae)
+      if (vh == DER_BAD || derEnd(vp, vh) != ae) { return false }
+      r = ae
+    }
+    if (r != se) { return false }
+    q = se
+  }
+  q == end
+}
+
+// ---- GeneralNames ------------------------------------------------------------------------
+
+const GN_OTHER: U64 = 0xA0u64
+const GN_RFC822: U64 = 0x81u64
+const GN_DNS: U64 = 0x82u64
+const GN_X400: U64 = 0xA3u64
+const GN_DIR: U64 = 0xA4u64
+const GN_EDI: U64 = 0xA5u64
+const GN_URI: U64 = 0x86u64
+const GN_IP: U64 = 0x87u64
+const GN_RID: U64 = 0x88u64
+
+// b[p, p + n) is IA5 (7-bit)
+fun ia5(b: &Bytes, p: U64, n: U64): Bool {
+  if (p > b.len || n > b.len - p) { return false }
+  for (i in 0u64 until n) { if (b[p +% i] >= 0x80u8) { return false } }
+  true
+}
+
+// One GeneralName (header h at p, inside a parent ending at end) is well formed. `ipLens`:
+// the lengths an iPAddress may have (4 or 16 in a SAN; 8 or 32 in a name constraint)
+fun generalNameOk(b: &Bytes, p: U64, h: U64, inConstraint: Bool): Bool {
+  val t = derTag(h)
+  val c = derBody(p, h)
+  val n = derLen(h)
+  if (t == GN_RFC822 || t == GN_DNS || t == GN_URI) { return ia5(b, c, n) }
+  if (t == GN_IP) {
+    return if (inConstraint) { (n == 8u64 || n == 32u64) && maskContiguous(b, c +% (n >> 1), n >> 1) } else { n == 4u64 || n == 16u64 }
+  }
+  if (t == GN_DIR) {
+    val e = derEnd(p, h)
+    val nh = derAt(b, c, e)
+    return nh != DER_BAD && derEnd(c, nh) == e && nameOk(b, c, nh)
+  }
+  if (t == GN_RID) { return oidOk(b, c, n) }
+  if (t == GN_OTHER) {
+    // SEQUENCE-less [0] { type-id OID, [0] EXPLICIT value }
+    val e = derEnd(p, h)
+    val oh = derExpect(b, c, e, T_OID)
+    if (oh == DER_BAD || !oidOk(b, derBody(c, oh), derLen(oh))) { return false }
+    val vh = derExpectLast(b, derEnd(c, oh), e, 0xA0u64)
+    return vh != DER_BAD
+  }
+  t == GN_X400 || t == GN_EDI
+}
+
+// An IP mask's octets b[p, p + n) are contiguous ones then zeros (a CIDR prefix)
+fun maskContiguous(b: &Bytes, p: U64, n: U64): Bool {
+  var seenZero = false
+  for (i in 0u64 until 16u64) {
+    if (i < n) {
+      val o = rd8(b, p +% i)
+      if (seenZero && o != 0u64) { return false }
+      if (!prefixOctet(o)) { return false }
+      if (o != 255u64) { seenZero = true }
+    }
+  }
+  true
+}
+
+// o is 1..1 0..0 (some ones, then zeros) as an octet
+fun prefixOctet(o: U64): Bool = o < 256u64 && ((((~o) & 255u64) +% 1u64) & (~o) & 255u64) == 0u64
+
+// GeneralNames content b[p, end): one or more well-formed GeneralName
+fun generalNamesOk(b: &Bytes, p: U64, end: U64): Bool {
+  if (p >= end) { return false }
+  var q = p
+  var guard = 0u64
+  while (q < end && guard < 4096u64) decreases (4096u64 - guard) {
+    guard = guard +% 1u64
+    val h = derAt(b, q, end)
+    if (h == DER_BAD || !generalNameOk(b, q, h, false)) { return false }
+    q = derEnd(q, h)
+  }
+  q == end
+}
+
+// ---- extensions --------------------------------------------------------------------------
+
+// basicConstraints value at b[p, end): cA, pathLen into the record
+private fun parseBC(b: &Bytes, p: U64, end: U64, t: &mut Array<U64, 8192>, base: U64): U64 {
+  val h = derExpectLast(b, p, end, T_SEQUENCE)
+  if (h == DER_BAD) { return E_EXT_VALUE }
+  val e = derEnd(p, h)
+  var q = derBody(p, h)
+  var ca = false
+  var pl = NO_PATHLEN
+  if (q < e) {
+    val bh = derAt(b, q, e)
+    if (bh == DER_BAD) { return E_EXT_VALUE }
+    if (derTag(bh) == T_BOOLEAN) {
+      val v = derBool(b, q, bh)
+      if (v != 1u64) { return E_EXT_VALUE }               // FALSE is the DEFAULT: not encoded
+      ca = true
+      q = derEnd(q, bh)
+    }
+  }
+  if (q < e) {
+    val ih = derExpectLast(b, q, e, T_INTEGER)
+    if (ih == DER_BAD) { return E_EXT_VALUE }
+    val v = derUint(b, q, ih)
+    if (v == DER_BAD || v > 255u64 || !ca) { return E_EXT_VALUE }   // pathLen needs cA (§4.2.1.9)
+    pl = v
+    q = e
+  }
+  if (q != e) { return E_EXT_VALUE }
+  t[(((base) +% (C_FLAGS)) & 8191u64)] = t[(((base) +% (C_FLAGS)) & 8191u64)] | F_BC | (if (ca) { F_CA } else { 0u64 })
+  t[(((base) +% (C_PATHLEN)) & 8191u64)] = pl
+  X509_OK
+}
+
+// extKeyUsage: a non-empty SEQUENCE OF OID
+private fun parseEKU(b: &Bytes, p: U64, end: U64, t: &mut Array<U64, 8192>, base: U64): U64 {
+  val h = derExpectLast(b, p, end, T_SEQUENCE)
+  if (h == DER_BAD || derLen(h) == 0u64) { return E_EXT_VALUE }
+  val e = derEnd(p, h)
+  var q = derBody(p, h)
+  var f = F_EKU
+  var guard = 0u64
+  while (q < e && guard < 1024u64) decreases (1024u64 - guard) {
+    guard = guard +% 1u64
+    val oh = derExpect(b, q, e, T_OID)
+    if (oh == DER_BAD || !oidOk(b, derBody(q, oh), derLen(oh))) { return E_EXT_VALUE }
+    if (eqConst(b, derBody(q, oh), derLen(oh), OID_KP_SERVER)) { f = f | F_EKU_SERVER }
+    if (eqConst(b, derBody(q, oh), derLen(oh), OID_KP_CLIENT)) { f = f | F_EKU_CLIENT }
+    if (eqConst(b, derBody(q, oh), derLen(oh), OID_ANY_EKU)) { f = f | F_EKU_ANY }
+    q = derEnd(q, oh)
+  }
+  if (q != e) { return E_EXT_VALUE }
+  t[(((base) +% (C_FLAGS)) & 8191u64)] = t[(((base) +% (C_FLAGS)) & 8191u64)] | f
+  t[(((base) +% (C_EKU_AT)) & 8191u64)] = derBody(p, h)
+  t[(((base) +% (C_EKU_LEN)) & 8191u64)] = derLen(h)
+  X509_OK
+}
+
+// GeneralSubtrees content b[p, end): one or more GeneralSubtree { base, minimum DEFAULT 0
+// (absent), maximum (absent) }
+private fun subtreesOk(b: &Bytes, p: U64, end: U64): Bool {
+  if (p >= end) { return false }
+  var q = p
+  var guard = 0u64
+  while (q < end && guard < 4096u64) decreases (4096u64 - guard) {
+    guard = guard +% 1u64
+    val sh = derExpect(b, q, end, T_SEQUENCE)
+    if (sh == DER_BAD) { return false }
+    val se = derEnd(q, sh)
+    val gh = derAt(b, derBody(q, sh), se)
+    if (gh == DER_BAD || derEnd(derBody(q, sh), gh) != se || !generalNameOk(b, derBody(q, sh), gh, true)) { return false }
+    q = se
+  }
+  q == end
+}
+
+// nameConstraints: SEQUENCE { permittedSubtrees [0] OPTIONAL, excludedSubtrees [1] OPTIONAL },
+// at least one present
+private fun parseNC(b: &Bytes, p: U64, end: U64, t: &mut Array<U64, 8192>, base: U64): U64 {
+  val h = derExpectLast(b, p, end, T_SEQUENCE)
+  if (h == DER_BAD || derLen(h) == 0u64) { return E_EXT_VALUE }
+  val e = derEnd(p, h)
+  var q = derBody(p, h)
+  var f = F_NC
+  val ph = derAt(b, q, e)
+  if (ph != DER_BAD && derTag(ph) == 0xA0u64) {
+    if (!subtreesOk(b, derBody(q, ph), derEnd(q, ph))) { return E_EXT_VALUE }
+    t[(((base) +% (C_NCP_AT)) & 8191u64)] = derBody(q, ph)
+    t[(((base) +% (C_NCP_LEN)) & 8191u64)] = derLen(ph)
+    f = f | F_NCP
+    q = derEnd(q, ph)
+  }
+  if (q < e) {
+    val xh = derExpectLast(b, q, e, 0xA1u64)
+    if (xh == DER_BAD || !subtreesOk(b, derBody(q, xh), derEnd(q, xh))) { return E_EXT_VALUE }
+    t[(((base) +% (C_NCX_AT)) & 8191u64)] = derBody(q, xh)
+    t[(((base) +% (C_NCX_LEN)) & 8191u64)] = derLen(xh)
+    f = f | F_NCX
+    q = e
+  }
+  if (q != e || (f & (F_NCP | F_NCX)) == 0u64) { return E_EXT_VALUE }
+  t[(((base) +% (C_FLAGS)) & 8191u64)] = t[(((base) +% (C_FLAGS)) & 8191u64)] | f
+  X509_OK
+}
+
+// authorityKeyIdentifier: SEQUENCE { keyIdentifier [0] OPTIONAL, authorityCertIssuer [1]
+// OPTIONAL, authorityCertSerialNumber [2] OPTIONAL }, in order; recorded
+private fun parseAKI(b: &Bytes, p: U64, end: U64, t: &mut Array<U64, 8192>, base: U64): U64 {
+  val h = derExpectLast(b, p, end, T_SEQUENCE)
+  if (h == DER_BAD) { return E_EXT_VALUE }
+  val e = derEnd(p, h)
+  var q = derBody(p, h)
+  var last = 0u64
+  var f = F_AKI
+  var guard = 0u64
+  while (q < e && guard < 3u64) decreases (3u64 - guard) {
+    guard = guard +% 1u64
+    val xh = derAt(b, q, e)
+    if (xh == DER_BAD) { return E_EXT_VALUE }
+    val tg = derTag(xh)
+    val k = if (tg == 0x80u64) { 1u64 } else if (tg == 0xA1u64) { 2u64 } else if (tg == 0x82u64) { 3u64 } else { 9u64 }
+    if (k == 9u64 || k <= last) { return E_EXT_VALUE }
+    if (k == 1u64) {
+      f = f | F_AKI_KI
+      t[(((base) +% (C_AKI_AT)) & 8191u64)] = derBody(q, xh)
+      t[(((base) +% (C_AKI_LEN)) & 8191u64)] = derLen(xh)
+    } else {
+      f = f | F_AKI_EXTRA
+      if (k == 2u64 && !generalNamesOk(b, derBody(q, xh), derEnd(q, xh))) { return E_EXT_VALUE }
+      if (k == 3u64 && !intMinimal(derLen(xh), rd8(b, derBody(q, xh)), rd8(b, derBody(q, xh) +% 1u64))) { return E_EXT_VALUE }
+    }
+    last = k
+    q = derEnd(q, xh)
+  }
+  if (q != e) { return E_EXT_VALUE }
+  t[(((base) +% (C_FLAGS)) & 8191u64)] = t[(((base) +% (C_FLAGS)) & 8191u64)] | f
+  X509_OK
+}
+
+// authorityInfoAccess: SEQUENCE SIZE (1..MAX) OF SEQUENCE { accessMethod OID, accessLocation GeneralName }
+private fun aiaOk(b: &Bytes, p: U64, end: U64): Bool {
+  val h = derExpectLast(b, p, end, T_SEQUENCE)
+  if (h == DER_BAD || derLen(h) == 0u64) { return false }
+  val e = derEnd(p, h)
+  var q = derBody(p, h)
+  var guard = 0u64
+  while (q < e && guard < 1024u64) decreases (1024u64 - guard) {
+    guard = guard +% 1u64
+    val ah = derExpect(b, q, e, T_SEQUENCE)
+    if (ah == DER_BAD) { return false }
+    val ae = derEnd(q, ah)
+    val oh = derExpect(b, derBody(q, ah), ae, T_OID)
+    if (oh == DER_BAD || !oidOk(b, derBody(derBody(q, ah), oh), derLen(oh))) { return false }
+    val gp = derEnd(derBody(q, ah), oh)
+    val gh = derAt(b, gp, ae)
+    if (gh == DER_BAD || derEnd(gp, gh) != ae || !generalNameOk(b, gp, gh, false)) { return false }
+    q = ae
+  }
+  q == e
+}
+
+// One extension's value b[v, e) of id-ce arc `arc`; X509_OK, or the error
+private fun parseExt(b: &Bytes, arc: U64, critical: Bool, v: U64, e: U64, t: &mut Array<U64, 8192>, base: U64): U64 {
+  if (arc == EXT_BC) {
+    if (critical) { t[(((base) +% (C_FLAGS)) & 8191u64)] = t[(((base) +% (C_FLAGS)) & 8191u64)] | F_BC_CRIT }
+    return parseBC(b, v, e, t, base)
+  }
+  if (arc == EXT_KU) {
+    val h = derExpectLast(b, v, e, T_BITSTRING)
+    if (h == DER_BAD) { return E_EXT_VALUE }
+    val bits = namedBits(b, v, h)
+    if (bits == DER_BAD || bits == 0u64) { return E_EXT_VALUE }
+    t[(((base) +% (C_KU)) & 8191u64)] = bits
+    t[(((base) +% (C_FLAGS)) & 8191u64)] = t[(((base) +% (C_FLAGS)) & 8191u64)] | F_KU
+    return X509_OK
+  }
+  if (arc == EXT_EKU) {
+    if (critical) { t[(((base) +% (C_FLAGS)) & 8191u64)] = t[(((base) +% (C_FLAGS)) & 8191u64)] | F_EKU_CRIT }
+    return parseEKU(b, v, e, t, base)
+  }
+  if (arc == EXT_SAN) {
+    val h = derExpectLast(b, v, e, T_SEQUENCE)
+    if (h == DER_BAD || !generalNamesOk(b, derBody(v, h), e)) { return E_EXT_VALUE }
+    t[(((base) +% (C_SAN_AT)) & 8191u64)] = derBody(v, h)
+    t[(((base) +% (C_SAN_LEN)) & 8191u64)] = derLen(h)
+    t[(((base) +% (C_FLAGS)) & 8191u64)] = t[(((base) +% (C_FLAGS)) & 8191u64)] | F_SAN | (if (critical) { F_SAN_CRIT } else { 0u64 })
+    return X509_OK
+  }
+  // nameConstraints: RFC 5280 says critical; the CA/Browser Forum allows it non-critical,
+  // and either way it is enforced here
+  if (arc == EXT_NC) { return parseNC(b, v, e, t, base) }
+  if (arc == EXT_SKI) {
+    val h = derExpectLast(b, v, e, T_OCTETSTRING)
+    if (h == DER_BAD || critical) { return E_EXT_VALUE }
+    t[(((base) +% (C_SKI_AT)) & 8191u64)] = derBody(v, h)
+    t[(((base) +% (C_SKI_LEN)) & 8191u64)] = derLen(h)
+    t[(((base) +% (C_FLAGS)) & 8191u64)] = t[(((base) +% (C_FLAGS)) & 8191u64)] | F_SKI
+    return X509_OK
+  }
+  if (arc == EXT_AKI) {
+    if (critical) { return E_EXT_VALUE }
+    return parseAKI(b, v, e, t, base)
+  }
+  if (arc == EXT_CRLDP) {
+    val h = derExpectLast(b, v, e, T_SEQUENCE)
+    return if (h == DER_BAD || derLen(h) == 0u64) { E_EXT_VALUE } else { X509_OK }
+  }
+  // policyConstraints: RFC 5280 §4.2.1.11 says it MUST be critical; policies are not
+  // processed here, so a critical one is unknown (below) and a non-critical one malformed
+  if (arc == EXT_PC && !critical) { return E_EXT_VALUE }
+  // not processed here
+  if (critical) { E_UNKNOWN_CRITICAL } else { X509_OK }
+}
+
+// The extensions [3] element at b[p, tEnd) (header xh): a non-empty SEQUENCE OF Extension,
+// each OID once
+private fun parseExts(b: &Bytes, p: U64, xh: U64, t: &mut Array<U64, 8192>, base: U64, mode: U64): U64 {
+  val xEnd = derEnd(p, xh)
+  val lp = derBody(p, xh)
+  val lh = derExpectLast(b, lp, xEnd, T_SEQUENCE)
+  if (lh == DER_BAD || derLen(lh) == 0u64) { return E_BAD_DER }
+  var e = derBody(lp, lh)
+  var count = 0u64
+  var seenAt: Array<U64, 64> = [0; 64]
+  var seenLen: Array<U64, 64> = [0; 64]
+  while (e < xEnd && count < 64u64) decreases (64u64 - count) {
+    val eh = derExpect(b, e, xEnd, T_SEQUENCE)
+    if (eh == DER_BAD) { return E_BAD_DER }
+    val eEnd = derEnd(e, eh)
+    val oAt = derBody(e, eh)
+    val oh = derExpect(b, oAt, eEnd, T_OID)
+    if (oh == DER_BAD) { return E_BAD_DER }
+    val oc = derBody(oAt, oh)
+    val ol = derLen(oh)
+    if (!oidOk(b, oc, ol)) { return E_BAD_DER }
+    for (i in 0u64 until 64u64) {
+      if (i < count && seenLen[i] == ol && bytesEq(b, seenAt[i], b, oc, ol)) { return E_DUP_EXT }
+    }
+    seenAt[count] = oc
+    seenLen[count] = ol
+    count = count +% 1u64
+    var r = derEnd(oAt, oh)
+    var critical = false
+    val bh = derAt(b, r, eEnd)
+    if (bh == DER_BAD) { return E_BAD_DER }
+    if (derTag(bh) == T_BOOLEAN) {
+      if (derBool(b, r, bh) != 1u64) { return E_BAD_DER }   // FALSE is the DEFAULT: not encoded
+      critical = true
+      r = derEnd(r, bh)
+    }
+    val vh = derExpectLast(b, r, eEnd, T_OCTETSTRING)
+    if (vh == DER_BAD) { return E_BAD_DER }
+    val arc = ceArc(b, oc, ol)
+    if (eqConst(b, oc, ol, OID_AIA) && !aiaOk(b, derBody(r, vh), eEnd)) { return E_EXT_VALUE }
+    val err = parseExt(b, arc, critical, derBody(r, vh), eEnd, t, base)
+    if (err != X509_OK) { return err }
+    e = eEnd
+  }
+  if (e != xEnd) { return E_BAD_DER }
+  X509_OK
+}
+
+// ---- the certificate ---------------------------------------------------------------------
+
+// Parse the certificate b[at, at + len) (exactly one DER element) into the record at `base`
+// of t. X509_OK or E_*.
+fun certParse(b: &Bytes, at: U64, len: U64, t: &mut Array<U64, 8192>, base: U64, mode: U64): U64 {
+  if (at > b.len || len > b.len - at || len > 0x10000u64) { return E_BAD_DER }
+  for (f in 0u64 until 64u64) { t[(((base) +% (f)) & 8191u64)] = 0u64 }
+  t[(((base) +% (C_PATHLEN)) & 8191u64)] = NO_PATHLEN
+  val end = at +% len
+  val ch = derExpectLast(b, at, end, T_SEQUENCE)
+  if (ch == DER_BAD) { return E_BAD_DER }
+  t[(((base) +% (C_AT)) & 8191u64)] = at
+  t[(((base) +% (C_LEN)) & 8191u64)] = len
+  // tbsCertificate
+  val tp = derBody(at, ch)
+  val th = derExpect(b, tp, end, T_SEQUENCE)
+  if (th == DER_BAD) { return E_BAD_DER }
+  val tEnd = derEnd(tp, th)
+  t[(((base) +% (C_TBS_AT)) & 8191u64)] = tp
+  t[(((base) +% (C_TBS_LEN)) & 8191u64)] = derWhole(th)
+  var q = derBody(tp, th)
+  // version [0] EXPLICIT INTEGER (DEFAULT v1: never encoded as 0)
+  val vh = derAt(b, q, tEnd)
+  if (vh == DER_BAD) { return E_BAD_DER }
+  if (derTag(vh) == 0xA0u64) {
+    val ih = derExpectLast(b, derBody(q, vh), derEnd(q, vh), T_INTEGER)
+    if (ih == DER_BAD) { return E_BAD_DER }
+    val ver = derUint(b, derBody(q, vh), ih)
+    if (ver != 2u64) { return if (ver == DER_BAD) { E_BAD_DER } else { E_VERSION } }
+    q = derEnd(q, vh)
+  } else if (mode == MODE_ANCHOR) {
+    t[(((base) +% (C_FLAGS)) & 8191u64)] = F_V1
+  } else {
+    return E_VERSION
+  }
+  // serialNumber
+  val sn = derExpect(b, q, tEnd, T_INTEGER)
+  if (sn == DER_BAD) { return E_BAD_DER }
+  // minimal, at most 20 octets, and positive (RFC 5280 §4.1.2.2) except in a trust anchor,
+  // whose serial number has no role (browser-trusted roots with serial 0 exist)
+  if (!derIntOk(b, q, sn) || derLen(sn) > 20u64) { return E_SERIAL }
+  if (mode != MODE_ANCHOR && ((rd8(b, derBody(q, sn)) & 0x80u64) != 0u64 ||
+      (derLen(sn) == 1u64 && rd8(b, derBody(q, sn)) == 0u64))) { return E_SERIAL }
+  t[(((base) +% (C_SER_AT)) & 8191u64)] = derBody(q, sn)
+  t[(((base) +% (C_SER_LEN)) & 8191u64)] = derLen(sn)
+  q = derEnd(q, sn)
+  // signature (inner AlgorithmIdentifier)
+  val ia = derExpect(b, q, tEnd, T_SEQUENCE)
+  if (ia == DER_BAD) { return E_BAD_DER }
+  val innerAt = q
+  val innerLen = derWhole(ia)
+  q = derEnd(q, ia)
+  // issuer
+  val ih = derExpect(b, q, tEnd, T_SEQUENCE)
+  if (ih == DER_BAD) { return E_BAD_DER }
+  if (!nameOk(b, q, ih)) { return E_BAD_NAME }
+  t[(((base) +% (C_ISS_AT)) & 8191u64)] = q
+  t[(((base) +% (C_ISS_LEN)) & 8191u64)] = derWhole(ih)
+  q = derEnd(q, ih)
+  // validity
+  val vd = derExpect(b, q, tEnd, T_SEQUENCE)
+  if (vd == DER_BAD) { return E_BAD_DER }
+  val vEnd = derEnd(q, vd)
+  val nbp = derBody(q, vd)
+  val nbh = derAt(b, nbp, vEnd)
+  if (nbh == DER_BAD) { return E_BAD_DER }
+  val nap = derEnd(nbp, nbh)
+  val nah = derAt(b, nap, vEnd)
+  if (nah == DER_BAD || derEnd(nap, nah) != vEnd) { return E_BAD_DER }
+  val nb = derTime(b, nbp, nbh)
+  val na = derTime(b, nap, nah)
+  if (nb == DER_BAD || na == DER_BAD) { return E_BAD_TIME }
+  t[(((base) +% (C_NB)) & 8191u64)] = nb
+  t[(((base) +% (C_NA)) & 8191u64)] = na
+  q = vEnd
+  // subject
+  val sh = derExpect(b, q, tEnd, T_SEQUENCE)
+  if (sh == DER_BAD) { return E_BAD_DER }
+  if (!nameOk(b, q, sh)) { return E_BAD_NAME }
+  t[(((base) +% (C_SUB_AT)) & 8191u64)] = q
+  t[(((base) +% (C_SUB_LEN)) & 8191u64)] = derWhole(sh)
+  val subjectEmpty = derLen(sh) == 0u64
+  q = derEnd(q, sh)
+  // subjectPublicKeyInfo: SEQUENCE { AlgorithmIdentifier, BIT STRING }
+  val kh = derExpect(b, q, tEnd, T_SEQUENCE)
+  if (kh == DER_BAD) { return E_BAD_DER }
+  val kEnd = derEnd(q, kh)
+  val kah = derExpect(b, derBody(q, kh), kEnd, T_SEQUENCE)
+  if (kah == DER_BAD) { return E_BAD_DER }
+  val kbp = derEnd(derBody(q, kh), kah)
+  val kbh = derExpectLast(b, kbp, kEnd, T_BITSTRING)
+  if (kbh == DER_BAD || !bitsOk(b, kbp, kbh)) { return E_BAD_DER }
+  val key = spkiKey(b, q, kh)
+  t[(((base) +% (C_SPKI_AT)) & 8191u64)] = q
+  t[(((base) +% (C_SPKI_LEN)) & 8191u64)] = derWhole(kh)
+  t[(((base) +% (C_KEY_ALG)) & 8191u64)] = key.alg
+  t[(((base) +% (C_KEY_AT)) & 8191u64)] = key.at
+  t[(((base) +% (C_KEY_LEN)) & 8191u64)] = key.len
+  t[(((base) +% (C_KEY_E)) & 8191u64)] = key.e
+  q = kEnd
+  // issuerUniqueID [1], subjectUniqueID [2] (v2/v3 only, in order), extensions [3]
+  var last = 0u64
+  var guard = 0u64
+  while (q < tEnd && guard < 3u64) decreases (3u64 - guard) {
+    guard = guard +% 1u64
+    val xh = derAt(b, q, tEnd)
+    if (xh == DER_BAD) { return E_BAD_DER }
+    val tag = derTag(xh)
+    val k = if (tag == 0x81u64) { 1u64 } else if (tag == 0x82u64) { 2u64 } else if (tag == 0xA3u64) { 3u64 } else { 9u64 }
+    if (k == 9u64 || k <= last) { return E_BAD_DER }
+    if ((t[(((base) +% (C_FLAGS)) & 8191u64)] & F_V1) != 0u64) { return E_BAD_DER }
+    if (k < 3u64) {
+      if (!bitsOk(b, q, (0x03u64 << 56) | (xh & 0x00FFFFFFFFFFFFFFu64))) { return E_BAD_DER }
+    } else {
+      val err = parseExts(b, q, xh, t, base, mode)
+      if (err != X509_OK) { return err }
+    }
+    last = k
+    q = derEnd(q, xh)
+  }
+  if (q != tEnd) { return E_BAD_DER }
+  // signatureAlgorithm (outer) == the inner one; signatureValue BIT STRING, no unused bits
+  val oa = derExpect(b, tEnd, end, T_SEQUENCE)
+  if (oa == DER_BAD) { return E_BAD_DER }
+  val outerLen = derWhole(oa)
+  val sv = derEnd(tEnd, oa)
+  val svh = derExpectLast(b, sv, end, T_BITSTRING)
+  if (svh == DER_BAD || derLen(svh) < 1u64 || rd8(b, derBody(sv, svh)) != 0u64) { return E_BAD_DER }
+  if (outerLen != innerLen || !bytesEq(b, tEnd, b, innerAt, outerLen)) { return E_SIG_ALG_MISMATCH }
+  t[(((base) +% (C_SIG_ALG)) & 8191u64)] = sigAlgOf(b, derBody(tEnd, oa), derLen(oa))
+  t[(((base) +% (C_SIG_AT)) & 8191u64)] = derBody(sv, svh) +% 1u64
+  t[(((base) +% (C_SIG_LEN)) & 8191u64)] = derLen(svh) -% 1u64
+  // empty subject: subjectAltName present and critical (RFC 5280 §4.1.2.6)
+  val fl = t[(((base) +% (C_FLAGS)) & 8191u64)]
+  if (subjectEmpty && ((fl & F_SAN) == 0u64 || (fl & F_SAN_CRIT) == 0u64)) { return E_EMPTY_SUBJECT }
+  // a CA's subject is a non-empty DN (§4.1.2.6)
+  if (subjectEmpty && (fl & F_CA) != 0u64) { return E_EMPTY_SUBJECT }
+  // subjectAltName is critical only when the subject is empty (§4.2.1.6; CABF 7.1.2.7.12)
+  if (!subjectEmpty && (fl & F_SAN_CRIT) != 0u64) { return E_EXT_VALUE }
+  // keyCertSign only with cA TRUE (§4.2.1.9)
+  if ((fl & F_KU) != 0u64 && (t[(((base) +% (C_KU)) & 8191u64)] & KU_KEY_CERT_SIGN) != 0u64 && (fl & F_CA) == 0u64) { return E_EXT_VALUE }
+  // nameConstraints only in a CA certificate (§4.2.1.10)
+  if ((fl & F_NC) != 0u64 && (fl & F_CA) == 0u64) { return E_EXT_VALUE }
+  // self-issued
+  val il = t[(((base) +% (C_ISS_LEN)) & 8191u64)]
+  if (il == t[(((base) +% (C_SUB_LEN)) & 8191u64)] && bytesEq(b, t[(((base) +% (C_ISS_AT)) & 8191u64)], b, t[(((base) +% (C_SUB_AT)) & 8191u64)], il)) {
+    t[(((base) +% (C_FLAGS)) & 8191u64)] = t[(((base) +% (C_FLAGS)) & 8191u64)] | F_SELF_ISSUED
+  }
+  X509_OK
+}
+
+// The certificate's key as a sig.clv Key
+fun recKey(t: &Array<U64, 8192>, base: U64): Key =
+  Key(t[(((base) +% (C_KEY_ALG)) & 8191u64)], t[(((base) +% (C_KEY_AT)) & 8191u64)], t[(((base) +% (C_KEY_LEN)) & 8191u64)], t[(((base) +% (C_KEY_E)) & 8191u64)])
+
+// One past the DER element starting at b[p] (bounded by end), or DER_BAD: how a
+// concatenation of certificates is split
+fun nextCert(b: &Bytes, p: U64, end: U64): U64 {
+  val h = derAt(b, p, end)
+  if (h == DER_BAD) { DER_BAD } else { derEnd(p, h) }
+}
