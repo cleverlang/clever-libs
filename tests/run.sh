@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Full verification gate for clever-auth:
-#  1. Obligations: clever check; 26 Clever kernel laws (bv/decide); 86 standalone Lean 4
-#     kernel theorems (0 sorry/axiom/admit/native_decide, audited by AuthProofs.Audit);
+#  1. Obligations: clever check; 26 Clever kernel laws (bv/decide); 64 hand-written standalone
+#     Lean 4 kernel theorems (0 sorry/axiom/admit/native_decide, audited by AuthProofs.Audit);
 #     20/20 @noabort(strict) exports matching tests/noabort.expect; 0 trap sites on C & Wasm;
 #     0 __builtin_trap in dist/clever_auth.c; 0 reachable trap checks in dist/clever_auth.wasm
 #     (direct) and dist/clever_auth.llvm.wasm (LLVM); 0 `unsafe` in src/.
@@ -52,7 +52,7 @@ bad_lean=$(grep -rnE '\b(sorry|admit|native_decide)\b|^axiom\b' proofs/AuthProof
 [[ -z $bad_lean ]] || fail "forbidden Lean construct: $bad_lean"
 tools/heavy.sh bash -c 'cd proofs && lake build AuthProofs AuthProofs.Audit' > "$OUT/lean.log" 2>&1 \
   || { cat "$OUT/lean.log"; fail "Lean 4 proofs build"; }
-echo "   proofs/: Lean 4 kernel build + Axiom Audit clean (86 theorems, 0 forbidden axioms)"
+echo "   proofs/: Lean 4 kernel build + Axiom Audit clean (64 hand-written theorems, 0 forbidden axioms)"
 
 step "2. secrets & declassify audit"
 python3 -I tools/declassify.py src | diff -u tests/declassify.expect - \

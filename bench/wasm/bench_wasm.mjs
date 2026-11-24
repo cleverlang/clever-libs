@@ -24,7 +24,7 @@ async function load(path) {
   const putStr = (s) => putBytes(new TextEncoder().encode(s));
   const hex = (s) => { const o = new Uint8Array(s.length / 2); for (let i = 0; i < o.length; i++) o[i] = parseInt(s.slice(2*i, 2*i+2), 16); return o; };
 
-  // Build exact 134-byte canonical CBOR document programmatically (matching native benchmark structure)
+  // Build exact 140-byte canonical CBOR document programmatically (matching native benchmark structure)
   const cborParts = [
     [0xa4, 0x01, 0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20],
     Array.from({ length: 32 }, (_, i) => (0x10 + i) & 0xff),
@@ -35,6 +35,7 @@ async function load(path) {
     [0x04, 0xa2, 0x62, 0x72, 0x70, 0x67, ...new TextEncoder().encode('example'), 0x62, 0x75, 0x76, 0xf5],
   ];
   const cbor = new Uint8Array(cborParts.flat());
+  assert.equal(cbor.length, 140);
   const pCbor = putBytes(cbor);
 
   const tokA1 = 'eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
@@ -76,7 +77,7 @@ function med(arr) {
 }
 
 const cases = [
-  ['CBOR Validate (134 B)', 'cbor', 20000],
+  ['CBOR Validate (140 B)', 'cbor', 20000],
   ['JWT HS256 Verify (Secret CT)', 'jwtHs', 5000],
   ['JWT ES256 Verify (P-256)', 'jwtEs', 200],
   ['WebAuthn AuthData Parse', 'waAd', 50000],

@@ -1,7 +1,7 @@
 WebAssembly Paired Benchmark (11 alternating rounds, node --no-maglev)
 Workload                          Direct (us)      LLVM (us)   LLVM/Direct
 ---------------------------------------------------------------------------
-CBOR Validate (134 B)                0.217 us       0.171 us         1.27x
-JWT HS256 Verify (Secret CT)         2.044 us       1.584 us         1.29x
-JWT ES256 Verify (P-256)           148.346 us     112.436 us         1.32x
-WebAuthn AuthData Parse              0.015 us       0.014 us         1.07x
+CBOR Validate (140 B)                0.218 us       0.170 us         1.28x
+JWT HS256 Verify (Secret CT)         2.027 us       1.590 us         1.27x
+JWT ES256 Verify (P-256)           148.985 us     113.244 us         1.32x
+WebAuthn AuthData Parse              0.015 us       0.014 us         1.05x

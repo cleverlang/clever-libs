@@ -1,12 +1,14 @@
-Native Paired Benchmark (11 alternating rounds; Clever -O3 -mcpu=native vs Rust -C target-cpu=native LTO)
-Workload                       Rust Baseline               Clever (us)    Rust (us)    Speedup
------------------------------------------------------------------------------------------------
-CBOR Validate vs Value (200B)  ciborium 0.2.2 (Cursor)         0.113 us      0.729 us      6.46x
-CBOR Validate vs Wire (200B)   ciborium-ll 0.2.2 (0-alloc)      0.109 us      0.243 us      2.22x
-COSE_Sign1 ES256 Verify        coset 0.3.8 + p256             35.616 us    135.756 us      3.81x
-COSE_Sign1 EdDSA Verify        coset 0.3.8 + ed25519-dalek     18.673 us     22.968 us      1.23x
-JWT HS256 Verify (Secret CT)   jsonwebtoken 10.4.0             1.617 us      1.737 us      1.07x
-JWT ES256 Verify               jsonwebtoken 10.4.0            35.393 us    138.017 us      3.90x
-JWT EdDSA Verify               jsonwebtoken 10.4.0            17.104 us     20.621 us      1.21x
-WebAuthn Assertion (ES256)     Rust (coset+serde+p256)        34.972 us    134.129 us      3.84x
-WebAuthn Assertion (EdDSA)     Rust (coset+serde+dalek)       18.686 us     22.435 us      1.20x
+Native Paired Benchmark (11 alternating rounds; Clever -O3 -mcpu=native vs Rust -C target-cpu=native LTO & OpenSSL 4.1.0)
+Workload                       Baseline                      Clever (us)    Base (us)    Speedup
+-------------------------------------------------------------------------------------------------
+CBOR Validate vs Value (140B)  ciborium 0.2.2 (Cursor)           0.108 us      0.687 us      6.36x
+CBOR Validate vs Wire (140B)   ciborium-ll 0.2.2 (0-alloc)       0.104 us      0.237 us      2.28x
+COSE_Sign1 ES256 Verify        coset 0.3.8 + p256               35.491 us    133.086 us      3.75x
+COSE_Sign1 EdDSA Verify        coset 0.3.8 + ed25519-dalek      18.644 us     22.719 us      1.22x
+JWT HS256 Verify (Secret CT)   jsonwebtoken 10.4.0 (prep)        1.580 us      1.524 us      0.96x
+JWT ES256 Verify               jsonwebtoken 10.4.0 (prep)       34.740 us    132.880 us      3.82x
+JWT EdDSA Verify               jsonwebtoken 10.4.0 (prep)       16.804 us     19.927 us      1.19x
+WebAuthn Assertion (ES256)     Rust (coset+serde+p256)          34.725 us    133.073 us      3.83x
+WebAuthn Assertion (EdDSA)     Rust (coset+serde+dalek)         18.782 us     22.543 us      1.20x
+WebAuthn ES256 vs OpenSSL*     OpenSSL 4.1.0 (sig only)         34.708 us     31.265 us      0.90x
+WebAuthn EdDSA vs OpenSSL*     OpenSSL 4.1.0 (sig only)         18.765 us     37.827 us      2.02x

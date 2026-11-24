@@ -1,11 +1,15 @@
 // Fair 11-round paired head-to-head native benchmark for clever-auth:
-//   CleverLang (-O3 -mcpu=native) vs Rust (-C target-cpu=native, fat LTO, opt-level=3):
-//     - CBOR decode/validate vs ciborium 0.2.2 (Cursor::new zero-copy)
-//     - COSE_Sign1 ES256 & EdDSA verify vs coset 0.3 + p256 / ed25519-dalek
-//     - JWT HS256 (Secret<..>), ES256, EdDSA verify vs jsonwebtoken 10.3.0 (rust_crypto, pre-built DecodingKey)
+//   CleverLang (-O3 -mcpu=native) vs Rust (-C target-cpu=native, fat LTO, opt-level=3) & OpenSSL 4.1.0:
+//     - CBOR decode/validate (140 B) vs ciborium 0.2.2 (Cursor::new) & ciborium-ll 0.2.2 (0-alloc)
+//     - COSE_Sign1 ES256 & EdDSA verify vs coset 0.3.8 + p256 / ed25519-dalek
+//     - JWT HS256 (Secret<..>), ES256, EdDSA verify vs jsonwebtoken 10.4.0 (rust_crypto, prepared DecodingKey+Validation)
 //     - Full WebAuthn Assertion ES256 (DER) & EdDSA verify vs Rust stack
-//   Verifies exact agreement BEFORE timing, genuinely alternates round order (r % 2), reports median ns/op & ratio.
+//     - P-256 ECDSA (DER) + SHA-256 verify vs OpenSSL 4.1.0 (pre-built EVP_PKEY, reused EVP_MD_CTX)
+//   Verifies exact agreement BEFORE timing, genuinely alternates round order (r % 2), reports median us/op & ratio.
 #include <assert.h>
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/param_build.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,7 +82,10 @@ static size_t  g_cose_es_len, g_cose_ed_len;
 static const uint8_t g_aad[] = "cose-bench-aad";
 
 static uint8_t g_hkey[32], g_pub65[65], g_pub32[32];
-static void   *g_rk_es = NULL, *g_rk_ed = NULL;
+static void   *g_rv_hs = NULL, *g_rv_es = NULL, *g_rv_ed = NULL;
+static EVP_PKEY *g_ossl_p256 = NULL, *g_ossl_ed = NULL;
+static EVP_MD_CTX *g_ossl_ctx_ec = NULL, *g_ossl_ctx_ed = NULL;
+static uint8_t g_wa_signed[69];
 static uint8_t g_jwt_hs[512], g_jwt_es[512], g_jwt_ed[512];
 static size_t  g_jwt_hs_len, g_jwt_es_len, g_jwt_ed_len;
 
@@ -101,7 +108,7 @@ static void init_fixtures(void) {
   g_ckey_ec_len = build_cose_key_p256(g_pub65, g_ckey_ec);
   g_ckey_ed_len = build_cose_key_ed25519(g_pub32, g_ckey_ed);
 
-  // Fixture 1: Realistic 200-byte canonical CBOR WebAuthn/COSE nested map document
+  // Fixture 1: Realistic 140-byte canonical CBOR WebAuthn/COSE nested map document
   {
     size_t p = 0;
     g_cbor_doc[p++] = 0xa4; // 4-key map: 1: COSE_Key, 2: tstr, 3: array of 4 ints, 4: nested map
@@ -122,6 +129,7 @@ static void init_fixtures(void) {
     g_cbor_doc[p++] = 0x62; g_cbor_doc[p++] = 'u'; g_cbor_doc[p++] = 'v';
     g_cbor_doc[p++] = 0xf5; // true
     g_cbor_len = p;
+    assert(g_cbor_len == 140);
     assert(clever_auth_cbor_validate(g_cbor_doc, g_cbor_len, 0) == 0);
     assert(rust_cbor_decode(g_cbor_doc, g_cbor_len) == 0);
   }
@@ -168,11 +176,12 @@ static void init_fixtures(void) {
     assert(rust_cose_sign1_verify(g_cose_ed, g_cose_ed_len, g_ckey_ed, g_ckey_ed_len, g_aad, alen) == 0);
   }
 
-  // Fixture 4, 5, 6: JWT HS256, ES256, EdDSA
+  // Fixture 4, 5, 6: JWT HS256, ES256, EdDSA (prepared DecodingKey + Validation handles for Rust!)
   {
-    g_rk_es = rust_jwt_es256_key_new(g_pub65);
-    g_rk_ed = rust_jwt_eddsa_key_new(g_pub32);
-    assert(g_rk_es && g_rk_ed);
+    g_rv_hs = rust_jwt_verifier_new(0, g_hkey, 32, 0, (const uint8_t *)"auth.clever.dev", 15, (const uint8_t *)"api.clever.dev", 14, 0);
+    g_rv_es = rust_jwt_verifier_new(1, g_pub65, 65, 0, (const uint8_t *)"auth.clever.dev", 15, (const uint8_t *)"api.clever.dev", 14, 0);
+    g_rv_ed = rust_jwt_verifier_new(2, g_pub32, 32, 0, (const uint8_t *)"auth.clever.dev", 15, (const uint8_t *)"api.clever.dev", 14, 0);
+    assert(g_rv_hs && g_rv_es && g_rv_ed);
     const char *pay = "{\"iss\":\"auth.clever.dev\",\"aud\":\"api.clever.dev\",\"sub\":\"usr_987654\",\"iat\":1700000000,\"nbf\":1700000000,\"exp\":1900000000}";
     uint8_t pb[256], hb[64], sb[128];
     uint64_t pl = clever_auth_b64url_encode((const uint8_t *)pay, strlen(pay), pb, sizeof(pb));
@@ -200,14 +209,14 @@ static void init_fixtures(void) {
     }
     uint8_t po[256]; uint64_t cl[5]; uint64_t rexp = 0;
     assert(clever_auth_jwt_verify_hs256(g_jwt_hs, g_jwt_hs_len, g_hkey, 32, 1750000000ULL, 0, (const uint8_t *)"auth.clever.dev", 15, (const uint8_t *)"api.clever.dev", 14, 1, po, sizeof(po), cl, 5) == 0);
-    assert(rust_jwt_verify_hs256(g_jwt_hs, g_jwt_hs_len, g_hkey, 32, 1750000000ULL, 0, (const uint8_t *)"auth.clever.dev", 15, (const uint8_t *)"api.clever.dev", 14, 0, &rexp) == 0 && cl[1] == rexp);
+    assert(rust_jwt_verifier_verify(g_rv_hs, g_jwt_hs, g_jwt_hs_len, 1750000000ULL, &rexp) == 0 && cl[1] == rexp);
     assert(clever_auth_jwt_verify_es256(g_jwt_es, g_jwt_es_len, g_pub65, 1750000000ULL, 0, (const uint8_t *)"auth.clever.dev", 15, (const uint8_t *)"api.clever.dev", 14, 1, po, sizeof(po), cl, 5) == 0);
-    assert(rust_jwt_verify_es256(g_jwt_es, g_jwt_es_len, g_rk_es, 1750000000ULL, 0, (const uint8_t *)"auth.clever.dev", 15, (const uint8_t *)"api.clever.dev", 14, 0, &rexp) == 0 && cl[1] == rexp);
+    assert(rust_jwt_verifier_verify(g_rv_es, g_jwt_es, g_jwt_es_len, 1750000000ULL, &rexp) == 0 && cl[1] == rexp);
     assert(clever_auth_jwt_verify_eddsa(g_jwt_ed, g_jwt_ed_len, g_pub32, 1750000000ULL, 0, (const uint8_t *)"auth.clever.dev", 15, (const uint8_t *)"api.clever.dev", 14, 1, po, sizeof(po), cl, 5) == 0);
-    assert(rust_jwt_verify_eddsa(g_jwt_ed, g_jwt_ed_len, g_rk_ed, 1750000000ULL, 0, (const uint8_t *)"auth.clever.dev", 15, (const uint8_t *)"api.clever.dev", 14, 0, &rexp) == 0 && cl[1] == rexp);
+    assert(rust_jwt_verifier_verify(g_rv_ed, g_jwt_ed, g_jwt_ed_len, 1750000000ULL, &rexp) == 0 && cl[1] == rexp);
   }
 
-  // Fixture 7 & 8: WebAuthn Assertion ES256 (DER) & EdDSA
+  // Fixture 7 & 8: WebAuthn Assertion ES256 (DER) & EdDSA + OpenSSL 4.1.0 pre-built EVP_PKEYs
   {
     uint8_t cb[64];
     uint64_t cbl = clever_auth_b64url_encode(g_wa_chal, 32, cb, sizeof(cb));
@@ -217,12 +226,29 @@ static void init_fixtures(void) {
     clever_auth_sha256(g_wa_ad, (const uint8_t *)g_rp, strlen(g_rp));
     g_wa_ad[32] = 0x1D; // UP|UV|BE|BS
     g_wa_ad[33] = 0; g_wa_ad[34] = 0; g_wa_ad[35] = 0; g_wa_ad[36] = 100;
-    uint8_t cdh[32], sd[69];
+    uint8_t cdh[32];
     clever_auth_sha256(cdh, g_wa_cd, g_wa_cd_len);
-    memcpy(sd, g_wa_ad, 37);
-    memcpy(sd + 37, cdh, 32);
-    g_wa_sig_ec_len = rust_sign_es256_der(sk_ec, sd, 69, g_wa_sig_ec, sizeof(g_wa_sig_ec), g_pub65);
-    assert(rust_sign_ed25519(sk_ed, sd, 69, g_wa_sig_ed, g_pub32) == 64);
+    memcpy(g_wa_signed, g_wa_ad, 37);
+    memcpy(g_wa_signed + 37, cdh, 32);
+    g_wa_sig_ec_len = rust_sign_es256_der(sk_ec, g_wa_signed, 69, g_wa_sig_ec, sizeof(g_wa_sig_ec), g_pub65);
+    assert(rust_sign_ed25519(sk_ed, g_wa_signed, 69, g_wa_sig_ed, g_pub32) == 64);
+
+    // Pre-build OpenSSL 4.1.0 P-256 & Ed25519 EVP_PKEYs + reusable EVP_MD_CTX
+    OSSL_PARAM_BLD *bld = OSSL_PARAM_BLD_new();
+    assert(bld && OSSL_PARAM_BLD_push_utf8_string(bld, OSSL_PKEY_PARAM_GROUP_NAME, "prime256v1", 0));
+    assert(OSSL_PARAM_BLD_push_octet_string(bld, OSSL_PKEY_PARAM_PUB_KEY, g_pub65, 65));
+    OSSL_PARAM *params = OSSL_PARAM_BLD_to_param(bld);
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_from_name(NULL, "EC", NULL);
+    assert(params && pctx && EVP_PKEY_fromdata_init(pctx) == 1 && EVP_PKEY_fromdata(pctx, &g_ossl_p256, EVP_PKEY_PUBLIC_KEY, params) == 1);
+    EVP_PKEY_CTX_free(pctx); OSSL_PARAM_free(params); OSSL_PARAM_BLD_free(bld);
+    g_ossl_ed = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, g_pub32, 32);
+    g_ossl_ctx_ec = EVP_MD_CTX_new();
+    g_ossl_ctx_ed = EVP_MD_CTX_new();
+    assert(g_ossl_p256 && g_ossl_ed && g_ossl_ctx_ec && g_ossl_ctx_ed);
+    assert(EVP_DigestVerifyInit(g_ossl_ctx_ec, NULL, EVP_sha256(), NULL, g_ossl_p256) == 1 &&
+           EVP_DigestVerify(g_ossl_ctx_ec, g_wa_sig_ec, g_wa_sig_ec_len, g_wa_signed, 69) == 1);
+    assert(EVP_DigestVerifyInit(g_ossl_ctx_ed, NULL, NULL, NULL, g_ossl_ed) == 1 &&
+           EVP_DigestVerify(g_ossl_ctx_ed, g_wa_sig_ed, 64, g_wa_signed, 69) == 1);
 
     uint64_t out[3]; uint32_t rsc = 0;
     assert(clever_auth_webauthn_verify_assertion(g_wa_ad, 37, g_wa_cd, g_wa_cd_len, g_wa_sig_ec, g_wa_sig_ec_len, g_ckey_ec, g_ckey_ec_len, (const uint8_t *)g_rp, strlen(g_rp), g_wa_chal, 32, (const uint8_t *)g_orig, strlen(g_orig), 99, 1, out, 3) == 0);
@@ -283,7 +309,7 @@ static uint64_t b_jwt_hs_clv(int it) {
 static uint64_t b_jwt_hs_rs(int it) {
   uint64_t acc = 0, rexp = 0;
   for (int i = 0; i < it; i++)
-    acc += (uint64_t)rust_jwt_verify_hs256(g_jwt_hs, g_jwt_hs_len, g_hkey, 32, 1750000000ULL, 0, (const uint8_t *)"auth.clever.dev", 15, (const uint8_t *)"api.clever.dev", 14, 0, &rexp);
+    acc += (uint64_t)rust_jwt_verifier_verify(g_rv_hs, g_jwt_hs, g_jwt_hs_len, 1750000000ULL, &rexp);
   return acc;
 }
 
@@ -296,7 +322,7 @@ static uint64_t b_jwt_es_clv(int it) {
 static uint64_t b_jwt_es_rs(int it) {
   uint64_t acc = 0, rexp = 0;
   for (int i = 0; i < it; i++)
-    acc += (uint64_t)rust_jwt_verify_es256(g_jwt_es, g_jwt_es_len, g_rk_es, 1750000000ULL, 0, (const uint8_t *)"auth.clever.dev", 15, (const uint8_t *)"api.clever.dev", 14, 0, &rexp);
+    acc += (uint64_t)rust_jwt_verifier_verify(g_rv_es, g_jwt_es, g_jwt_es_len, 1750000000ULL, &rexp);
   return acc;
 }
 
@@ -309,7 +335,27 @@ static uint64_t b_jwt_ed_clv(int it) {
 static uint64_t b_jwt_ed_rs(int it) {
   uint64_t acc = 0, rexp = 0;
   for (int i = 0; i < it; i++)
-    acc += (uint64_t)rust_jwt_verify_eddsa(g_jwt_ed, g_jwt_ed_len, g_rk_ed, 1750000000ULL, 0, (const uint8_t *)"auth.clever.dev", 15, (const uint8_t *)"api.clever.dev", 14, 0, &rexp);
+    acc += (uint64_t)rust_jwt_verifier_verify(g_rv_ed, g_jwt_ed, g_jwt_ed_len, 1750000000ULL, &rexp);
+  return acc;
+}
+
+static uint64_t b_wa_es_ossl(int it) {
+  uint64_t acc = 0;
+  for (int i = 0; i < it; i++) {
+    int ok = (EVP_DigestVerifyInit(g_ossl_ctx_ec, NULL, EVP_sha256(), NULL, g_ossl_p256) == 1 &&
+              EVP_DigestVerify(g_ossl_ctx_ec, g_wa_sig_ec, g_wa_sig_ec_len, g_wa_signed, 69) == 1);
+    acc += (uint64_t)(ok ? 0 : 1);
+  }
+  return acc;
+}
+
+static uint64_t b_wa_ed_ossl(int it) {
+  uint64_t acc = 0;
+  for (int i = 0; i < it; i++) {
+    int ok = (EVP_DigestVerifyInit(g_ossl_ctx_ed, NULL, NULL, NULL, g_ossl_ed) == 1 &&
+              EVP_DigestVerify(g_ossl_ctx_ed, g_wa_sig_ed, 64, g_wa_signed, 69) == 1);
+    acc += (uint64_t)(ok ? 0 : 1);
+  }
   return acc;
 }
 
@@ -345,21 +391,23 @@ int main(int argc, char **argv) {
   init_fixtures();
 
   BenchCase cases[] = {
-    {"CBOR Validate vs Value (200B)", "ciborium 0.2.2 (Cursor)",     50000, b_cbor_clv,    b_cbor_rs},
-    {"CBOR Validate vs Wire (200B)",  "ciborium-ll 0.2.2 (0-alloc)", 50000, b_cbor_clv,    b_cbor_ll_rs},
+    {"CBOR Validate vs Value (140B)", "ciborium 0.2.2 (Cursor)",     50000, b_cbor_clv,    b_cbor_rs},
+    {"CBOR Validate vs Wire (140B)",  "ciborium-ll 0.2.2 (0-alloc)", 50000, b_cbor_clv,    b_cbor_ll_rs},
     {"COSE_Sign1 ES256 Verify",       "coset 0.3.8 + p256",           1000, b_cose_es_clv, b_cose_es_rs},
     {"COSE_Sign1 EdDSA Verify",       "coset 0.3.8 + ed25519-dalek",  1000, b_cose_ed_clv, b_cose_ed_rs},
-    {"JWT HS256 Verify (Secret CT)",  "jsonwebtoken 10.4.0",         20000, b_jwt_hs_clv,  b_jwt_hs_rs},
-    {"JWT ES256 Verify",              "jsonwebtoken 10.4.0",          1000, b_jwt_es_clv,  b_jwt_es_rs},
-    {"JWT EdDSA Verify",              "jsonwebtoken 10.4.0",          1000, b_jwt_ed_clv,  b_jwt_ed_rs},
+    {"JWT HS256 Verify (Secret CT)",  "jsonwebtoken 10.4.0 (prep)",  20000, b_jwt_hs_clv,  b_jwt_hs_rs},
+    {"JWT ES256 Verify",              "jsonwebtoken 10.4.0 (prep)",   1000, b_jwt_es_clv,  b_jwt_es_rs},
+    {"JWT EdDSA Verify",              "jsonwebtoken 10.4.0 (prep)",   1000, b_jwt_ed_clv,  b_jwt_ed_rs},
     {"WebAuthn Assertion (ES256)",    "Rust (coset+serde+p256)",      1000, b_wa_es_clv,   b_wa_es_rs},
     {"WebAuthn Assertion (EdDSA)",    "Rust (coset+serde+dalek)",     1000, b_wa_ed_clv,   b_wa_ed_rs},
+    {"WebAuthn ES256 vs OpenSSL*",    "OpenSSL 4.1.0 (sig only)",     1000, b_wa_es_clv,   b_wa_es_ossl},
+    {"WebAuthn EdDSA vs OpenSSL*",    "OpenSSL 4.1.0 (sig only)",     1000, b_wa_ed_clv,   b_wa_ed_ossl},
   };
   int n = (int)(sizeof(cases) / sizeof(cases[0]));
 
-  printf("Native Paired Benchmark (%d alternating rounds; Clever -O3 -mcpu=native vs Rust -C target-cpu=native LTO)\n", rounds);
-  printf("%-30s %-26s %12s %12s %10s\n", "Workload", "Rust Baseline", "Clever (us)", "Rust (us)", "Speedup");
-  printf("-----------------------------------------------------------------------------------------------\n");
+  printf("Native Paired Benchmark (%d alternating rounds; Clever -O3 -mcpu=native vs Rust -C target-cpu=native LTO & OpenSSL 4.1.0)\n", rounds);
+  printf("%-30s %-28s %12s %12s %10s\n", "Workload", "Baseline", "Clever (us)", "Base (us)", "Speedup");
+  printf("-------------------------------------------------------------------------------------------------\n");
 
   for (int c = 0; c < n; c++) {
     // Warmup + exactness check
@@ -385,11 +433,16 @@ int main(int argc, char **argv) {
     double m_clv = median(clv_us, rounds);
     double m_rs  = median(rs_us, rounds);
     double ratio = m_rs / m_clv;
-    printf("%-30s %-26s %10.3f us %10.3f us %9.2fx\n",
+    printf("%-30s %-28s %10.3f us %10.3f us %9.2fx\n",
            cases[c].name, cases[c].vs, m_clv, m_rs, ratio);
   }
 
-  rust_jwt_es256_key_free(g_rk_es);
-  rust_jwt_eddsa_key_free(g_rk_ed);
+  rust_jwt_verifier_free(g_rv_hs);
+  rust_jwt_verifier_free(g_rv_es);
+  rust_jwt_verifier_free(g_rv_ed);
+  EVP_MD_CTX_free(g_ossl_ctx_ec);
+  EVP_MD_CTX_free(g_ossl_ctx_ed);
+  EVP_PKEY_free(g_ossl_p256);
+  EVP_PKEY_free(g_ossl_ed);
   return 0;
 }

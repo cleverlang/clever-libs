@@ -55,6 +55,22 @@ int32_t rust_jwt_verify_eddsa(
     uint64_t ignore_exp,
     uint64_t *out_exp);
 
+// Prepared JWT verifier handle holding pre-built DecodingKey + Validation (zero setup allocs per call).
+// alg: 0 = HS256 (secret bytes), 1 = ES256 (65B uncompressed SEC1), 2 = EdDSA (32B Ed25519).
+void *rust_jwt_verifier_new(
+    uint32_t alg,
+    const uint8_t *key_bytes, size_t key_len,
+    uint64_t leeway_sec,
+    const uint8_t *iss, size_t iss_len,
+    const uint8_t *aud, size_t aud_len,
+    uint64_t ignore_exp);
+void  rust_jwt_verifier_free(void *handle);
+int32_t rust_jwt_verifier_verify(
+    const void *handle,
+    const uint8_t *token, size_t token_len,
+    uint64_t now_sec,
+    uint64_t *out_exp);
+
 // Full WebAuthn assertion verifier in Rust (coset + serde_json + base64 + sha2 + p256/ed25519-dalek).
 // Returns 0 on valid assertion, non-zero on error.
 int32_t rust_webauthn_verify_assertion(

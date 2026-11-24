@@ -396,6 +396,111 @@ pub unsafe extern "C" fn rust_jwt_verify_eddsa(
     }
 }
 
+struct PreparedJwtVerifier {
+    key: DecodingKey,
+    val: Validation,
+    leeway_sec: u64,
+    ignore_exp: bool,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rust_jwt_verifier_new(
+    alg: u32,
+    key_bytes: *const u8,
+    key_len: usize,
+    leeway_sec: u64,
+    iss: *const u8,
+    iss_len: usize,
+    aud: *const u8,
+    aud_len: usize,
+    ignore_exp: u64,
+) -> *mut std::ffi::c_void {
+    let kb = if key_len == 0 { &[] } else { slice::from_raw_parts(key_bytes, key_len) };
+    let iss_s = if iss_len == 0 { &[] } else { slice::from_raw_parts(iss, iss_len) };
+    let aud_s = if aud_len == 0 { &[] } else { slice::from_raw_parts(aud, aud_len) };
+
+    let (jwt_alg, key) = match alg {
+        0 => (Algorithm::HS256, DecodingKey::from_secret(kb)),
+        1 => {
+            if kb.len() != 65 || EcVerifyingKey::from_sec1_bytes(kb).is_err() {
+                return std::ptr::null_mut();
+            }
+            (Algorithm::ES256, DecodingKey::from_ec_der(kb))
+        }
+        2 => {
+            if kb.len() != 32 {
+                return std::ptr::null_mut();
+            }
+            (Algorithm::EdDSA, DecodingKey::from_ed_der(kb))
+        }
+        _ => return std::ptr::null_mut(),
+    };
+
+    let mut val = Validation::new(jwt_alg);
+    val.leeway = leeway_sec;
+    val.validate_exp = false; // checked deterministically against now_sec
+    val.validate_nbf = false;
+    val.required_spec_claims.clear();
+    if !iss_s.is_empty() {
+        let Ok(s) = std::str::from_utf8(iss_s) else { return std::ptr::null_mut() };
+        val.set_issuer(&[s]);
+    }
+    if !aud_s.is_empty() {
+        let Ok(s) = std::str::from_utf8(aud_s) else { return std::ptr::null_mut() };
+        val.set_audience(&[s]);
+    } else {
+        val.validate_aud = false;
+    }
+
+    let v = PreparedJwtVerifier {
+        key,
+        val,
+        leeway_sec,
+        ignore_exp: ignore_exp != 0,
+    };
+    Box::into_raw(Box::new(v)) as *mut std::ffi::c_void
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rust_jwt_verifier_free(handle: *mut std::ffi::c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle as *mut PreparedJwtVerifier));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rust_jwt_verifier_verify(
+    handle: *const std::ffi::c_void,
+    token: *const u8,
+    token_len: usize,
+    now_sec: u64,
+    out_exp: *mut u64,
+) -> i32 {
+    if handle.is_null() {
+        return 36;
+    }
+    let v = &*(handle as *const PreparedJwtVerifier);
+    let tok_s = if token_len == 0 { &[] } else { slice::from_raw_parts(token, token_len) };
+    let Ok(tok_str) = std::str::from_utf8(tok_s) else { return 35 };
+    let Ok(data) = jsonwebtoken::decode::<JwtClaims>(tok_str, &v.key, &v.val) else { return 32 };
+    if !v.ignore_exp {
+        if let Some(exp) = data.claims.exp {
+            if now_sec >= exp.saturating_add(v.leeway_sec) {
+                return 33;
+            }
+        }
+    }
+    if let Some(nbf) = data.claims.nbf {
+        if now_sec.saturating_add(v.leeway_sec) < nbf {
+            return 34;
+        }
+    }
+    if !out_exp.is_null() {
+        *out_exp = data.claims.exp.unwrap_or(0);
+    }
+    0
+}
+
 #[derive(Deserialize)]
 struct ClientData {
     #[serde(rename = "type")]

@@ -6,11 +6,11 @@ Formally verified, memory-safe, zero-allocation, constant-time **CBOR (RFC 8949 
 
 | Property | Verification |
 | :--- | :--- |
-| **Zero Aborts / Traps (C & Wasm)** | **20/20** exports `@noabort(strict)` ([tests/noabort.expect](tests/noabort.expect)); `tools/sites.py` reports **0 trap sites** in `src/` on both C and Wasm; **0** `__builtin_trap` in `dist/clever_auth.c`; **0** reachable trap checks in both `dist/clever_auth.wasm` and `dist/clever_auth.llvm.wasm` (`tools/wasm_traps.py`). |
+| **Zero Aborts / Traps (C & Wasm)** | **20/20** exports `@noabort(strict)` ([tests/noabort.expect](tests/noabort.expect)); `tools/sites.py` reports **0 trap sites in `src/`** on both C and Wasm (3 unreachable sites in unused vendored `crypto::P256` functions); **0** `__builtin_trap` in `dist/clever_auth.c`; **0** reachable trap checks in both `dist/clever_auth.wasm` and `dist/clever_auth.llvm.wasm` (`tools/wasm_traps.py`). |
 | **Memory & Stack Safety** | **0 `unsafe`**, **0 heap allocations** on hot paths, **0 recursion** (bounded explicit stacks, max depth 32), `CLEVER_TV=strict` translation validation on all `dist/` artifacts. |
 | **Constant-Time Secrets** | `Secret<..>` types across HMAC-SHA256 key derivation, SHA-256 compression, and MAC comparison; verified by `clever secrets` with **1 audited `declassify`** ([tests/declassify.expect](tests/declassify.expect): `hmac.clv ctEqSecret32`). |
 | **Clever Kernel Laws** | **26/26** SAT-certified `proof by bv` / `proof by decide` laws in [src/laws.clv](src/laws.clv) (0 `sorry`). |
-| **Standalone Lean 4 Kernel Proofs** | **86/86** theorems in [proofs/AuthProofs/](proofs/AuthProofs/) (`leanprover/lean4:v4.34.0`, zero Mathlib, 0 `sorry`/`axiom`/`admit`/`native_decide`, kernel-audited via [Audit.lean](proofs/AuthProofs/Audit.lean)). |
+| **Standalone Lean 4 Kernel Proofs** | **64** hand-written theorems (+ 22 Lean-generated auxiliaries audited) in [proofs/AuthProofs/](proofs/AuthProofs/) (`leanprover/lean4:v4.34.0`, zero Mathlib, 0 `sorry`/`axiom`/`admit`/`native_decide`, kernel-audited via [Audit.lean](proofs/AuthProofs/Audit.lean)). |
 | **Official Vectors & Fuzzing** | **198** RFC 8949 / 4648 / 4231 / 9052 / 7515 / 7519 / WebAuthn assertions (`-O3` + ASan/UBSan); **205,000** ASan/UBSan differential fuzz cases vs `ciborium 0.2.2`, `coset 0.3.8`, `jsonwebtoken 10.4.0`, OpenSSL 4.1.0, and Rust WebAuthn stack (0 crashes, 0 divergences); **10,032** assertions + **5,000** fuzz cases on both Wasm modules (`node --no-maglev`). |
 
 ## What Is Implemented
@@ -36,12 +36,12 @@ Formally verified, memory-safe, zero-allocation, constant-time **CBOR (RFC 8949 
 
 ## Performance Highlights
 
-11-round alternating paired benchmarks (`-O3 -mcpu=native` vs `-C target-cpu=native` fat-LTO Rust); see [BENCHMARKS.md](BENCHMARKS.md) for full details and WebAssembly results:
+11-round alternating paired benchmarks (`-O3 -mcpu=native` vs `-C target-cpu=native` fat-LTO Rust with prepared handles & OpenSSL 4.1.0); see [BENCHMARKS.md](BENCHMARKS.md) for full details and WebAssembly results:
 
-- **CBOR Validate (200 B):** **0.113 us** (`6.46x` vs `ciborium 0.2.2`, `2.22x` vs zero-alloc `ciborium-ll 0.2.2`)
-- **COSE_Sign1 ES256 / EdDSA:** **35.6 us** (`3.81x` vs `coset` + `p256`) / **18.7 us** (`1.23x` vs `coset` + `ed25519-dalek`)
-- **JWT HS256 / ES256 / EdDSA:** **1.62 us** (`1.07x`) / **35.4 us** (`3.90x`) / **17.1 us** (`1.21x`) vs `jsonwebtoken 10.4.0`
-- **WebAuthn Assertion ES256 / EdDSA:** **35.0 us** (`3.84x`) / **18.7 us** (`1.20x`) vs Rust
+- **CBOR Validate (140 B):** **0.108 us** (`6.36x` vs `ciborium 0.2.2`, `2.28x` vs zero-alloc `ciborium-ll 0.2.2`)
+- **COSE_Sign1 ES256 / EdDSA:** **35.5 us** (`3.75x` vs `coset` + `p256`) / **18.6 us** (`1.22x` vs `coset` + `ed25519-dalek`)
+- **JWT HS256 (`Secret` CT) / ES256 / EdDSA:** **1.58 us** (`0.96x` near-tie) / **34.7 us** (`3.82x`) / **16.8 us** (`1.19x`) vs prepared `jsonwebtoken 10.4.0` (`rust_crypto`)
+- **WebAuthn Assertion ES256 / EdDSA:** **34.7 us** (`3.83x` vs Rust `p256`, `0.90x` vs OpenSSL 4.1.0 sig-only) / **18.8 us** (`1.20x` vs Rust `dalek`, `2.02x` vs OpenSSL 4.1.0 sig-only)
 
 ## Running Verification & Benchmarks
 
