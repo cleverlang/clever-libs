@@ -1,0 +1,102 @@
+package tar
+
+// Clever kernel laws (`clever prove`: SAT-certified `proof by bv` and `proof by decide`, 0 sorry).
+// Complemented by standalone Lean 4 kernel theorems in proofs/TarProofs/.
+
+// ---- 1. Error encoding bijection ----
+
+law err_is_error(code: U64):
+  !(code >= 1u64 && code <= 255u64) || isError(err(code))
+  proof by bv
+
+law err_code_roundtrip(code: U64):
+  !(code >= 1u64 && code <= 255u64) || (errCode(err(code)) == code)
+  proof by bv
+
+law ok_not_error(v: U64):
+  !(v < 0x8000_0000_0000_0000u64) || !isError(v)
+  proof by bv
+
+// ---- 2. 512-byte tar record padding laws ----
+
+law padded_multiple_512(n: U64):
+  !(n <= MAX_ENTRY_SIZE) || ((paddedSize(n) & 511u64) == 0u64)
+  proof by bv
+
+law padded_ge_input(n: U64):
+  !(n <= MAX_ENTRY_SIZE) || (paddedSize(n) >= n)
+  proof by bv
+
+law padded_lt_input_plus_512(n: U64):
+  !(n <= MAX_ENTRY_SIZE) || (paddedSize(n) -% n < 512u64)
+  proof by bv
+
+law padded_idempotent(n: U64):
+  !(n <= MAX_ENTRY_SIZE) || (paddedSize(paddedSize(n)) == paddedSize(n))
+  proof by bv
+
+law padded_monotone(a: U64, b: U64):
+  !(a <= b && b <= MAX_ENTRY_SIZE) || (paddedSize(a) <= paddedSize(b))
+  proof by bv
+
+// ---- 3. SWAR octal digit test & 8-digit octal decoder equivalence ----
+
+// Exactness of the single-byte octal test `(c & 0xF8) == 0x30` vs `'0' <= c <= '7'`.
+law octal_byte_mask_exact(c: U8):
+  ((c & 0xF8u8) == 0x30u8) == (c >= 48u8 && c <= 55u8)
+  proof by bv
+
+// Scalar reference evaluator for 8 little-endian ASCII octal bytes in a U64.
+fun decodeOctal8Spec(w: U64): U64 {
+  val d0 = (w & 7u64)
+  val d1 = ((w >> 8) & 7u64)
+  val d2 = ((w >> 16) & 7u64)
+  val d3 = ((w >> 24) & 7u64)
+  val d4 = ((w >> 32) & 7u64)
+  val d5 = ((w >> 40) & 7u64)
+  val d6 = ((w >> 48) & 7u64)
+  val d7 = ((w >> 56) & 7u64)
+  (d0 << 21) | (d1 << 18) | (d2 << 15) | (d3 << 12) | (d4 << 9) | (d5 << 6) | (d6 << 3) | d7
+}
+
+// SWAR decodeOctal8 is bit-for-bit identical to scalar Horner octal evaluation for ALL U64!
+law swar_decode_octal8_exact(w: U64):
+  decodeOctal8(w) == decodeOctal8Spec(w)
+  proof by bv
+
+// Decoded 8 octal digits always fit in 24 bits (< 2^24).
+law swar_decode_octal8_bound(w: U64):
+  decodeOctal8(w) < 0x100_0000u64
+  proof by bv
+
+// ---- 4. Signed vs unsigned single-byte checksum delta ----
+
+// Every byte's unsigned value minus 256*(high bit) equals its sign-extended 64-bit i8 value.
+law signed_byte_delta_exact(b: U8):
+  (b.toU64() -% ((b >> 7).toU64() << 8)) == (if (b >= 128u8) { 0xFFFF_FFFF_FFFF_FF00u64 | b.toU64() } else { b.toU64() })
+  proof by bv
+
+// ---- 5. Decimal accumulator overflow guard ----
+
+// Guarded decimal step never overflows 2^63 - 1.
+law dec_step_no_overflow(acc: U64, d: U8):
+  !(d <= 9u8 && (acc < DEC_GUARD || (acc == DEC_GUARD && d <= 7u8))) ||
+    (acc *% 10u64 +% d.toU64() < 0x8000_0000_0000_0000u64)
+  proof by bv
+
+// ---- 6. ASCII alpha check & little-endian magic constants ----
+
+law ascii_alpha_exact(c: U8):
+  isAsciiAlpha(c) == ((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8))
+  proof by bv
+
+fun le32(a: U8, b: U8, c: U8, d: U8): U32 =
+  a.toU32() | (b.toU32() << 8) | (c.toU32() << 16) | (d.toU32() << 24)
+
+law magic_constants():
+  MAGIC_USTAR_LE64 == (le32(117u8, 115u8, 116u8, 97u8).toU64() | (le32(114u8, 0u8, 48u8, 48u8).toU64() << 32))
+  && MAGIC_GNU_LE64 == (le32(117u8, 115u8, 116u8, 97u8).toU64() | (le32(114u8, 32u8, 32u8, 0u8).toU64() << 32))
+  && KEY_PATH_LE32 == le32(112u8, 97u8, 116u8, 104u8)
+  && KEY_SIZE_LE32 == le32(115u8, 105u8, 122u8, 101u8)
+  && KEY_LINKPATH_LE64 == (le32(108u8, 105u8, 110u8, 107u8).toU64() | (le32(112u8, 97u8, 116u8, 104u8).toU64() << 32))
+  proof by decide

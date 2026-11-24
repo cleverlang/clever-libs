@@ -1,0 +1,304 @@
+package tar
+
+// Constants, flags, error codes, header field offsets, and zero-trap guarded loads/stores.
+
+const BLOCK_SIZE: U64 = 512
+const BLOCK_MASK: U64 = 511
+const MAX_ENTRY_SIZE: U64 = 0x7FFF_FFFF_FFFF_FC00u64 // < 2^63, safe for + 511 rounding
+const MAX_META_SIZE: U64 = 16777216u64               // 16 MiB max for x/g/L/K meta payloads
+
+// ---- Result encoding ----
+// Values < FAIL_MIN are valid results. 2^64 - code for 1 <= code <= 255 is an error.
+
+const FAIL_MIN: U64 = 0xFFFF_FFFF_FFFF_FF01u64
+
+inline fun err(code: U64): U64 = 0u64 -% code
+inline fun isError(r: U64): Bool = r >= FAIL_MIN
+inline fun errCode(r: U64): U64 = if (r >= FAIL_MIN) { 0u64 -% r } else { 0u64 }
+
+// Error codes (must match src/abi.h)
+const E_NONE: U64 = 0
+const E_CAPACITY: U64 = 1
+const E_TRUNCATED: U64 = 2
+const E_BAD_CHECKSUM: U64 = 3
+const E_BAD_NUMBER: U64 = 4
+const E_SIZE_OVERFLOW: U64 = 5
+const E_BAD_PAX_FRAMING: U64 = 6
+const E_BAD_PAX_VALUE: U64 = 7
+const E_PAX_CONFLICT: U64 = 8
+const E_DANGLING_META: U64 = 9
+const E_PATH_EMPTY: U64 = 10
+const E_PATH_ABSOLUTE: U64 = 11
+const E_PATH_TRAVERSAL: U64 = 12
+const E_PATH_NUL: U64 = 13
+const E_SYMLINK_ESCAPE: U64 = 14
+const E_HARDLINK_ESCAPE: U64 = 15
+const E_NONZERO_SPECIAL: U64 = 16
+const E_BAD_EOF: U64 = 17
+const E_BAD_TYPEFLAG: U64 = 18
+const E_PATH_TOO_LONG: U64 = 19
+
+// Flags (must match src/abi.h)
+const F_ALLOW_SIGNED_CHKSUM: U64 = 1
+const F_ALLOW_SINGLE_EOF: U64 = 2
+const F_RELAX_PATHS: U64 = 4
+const F_ALLOW_BACKSLASH: U64 = 8
+const F_ALLOW_PAX_GNU_MIX: U64 = 16
+
+// Format tags
+const FMT_V7: U64 = 0
+const FMT_USTAR: U64 = 1
+const FMT_GNU: U64 = 2
+const FMT_PAX: U64 = 3
+
+// Entry info words (16 x U64)
+const ENTRY_WORDS: U64 = 16
+const EN_FORMAT: U64 = 0
+const EN_TYPEFLAG: U64 = 1
+const EN_MODE: U64 = 2
+const EN_UID: U64 = 3
+const EN_GID: U64 = 4
+const EN_SIZE: U64 = 5
+const EN_MTIME: U64 = 6
+const EN_DEVMAJOR: U64 = 7
+const EN_DEVMINOR: U64 = 8
+const EN_DATA_OFF: U64 = 9
+const EN_PATH_OFF: U64 = 10
+const EN_PATH_LEN: U64 = 11
+const EN_LINK_OFF: U64 = 12
+const EN_LINK_LEN: U64 = 13
+const EN_HDR_OFF: U64 = 14
+const EN_FLAGS: U64 = 15
+
+// Entry flag bits
+const EF_PATH_IN_SCRATCH: U64 = 1
+const EF_LINK_IN_SCRATCH: U64 = 2
+const EF_HAS_PAX_X: U64 = 4
+const EF_HAS_PAX_G: U64 = 8
+const EF_HAS_GNU_L: U64 = 16
+const EF_HAS_GNU_K: U64 = 32
+const EF_SIGNED_CHKSUM: U64 = 64
+
+// Reader state words (24 x U64)
+const STATE_WORDS: U64 = 24
+const ST_POS: U64 = 0
+const ST_ENTRIES: U64 = 1
+const ST_FLAGS: U64 = 2
+const ST_EOF: U64 = 3
+// Global PAX ('g') persistent overrides inside reader state
+const ST_G_MASK: U64 = 4       // bit0=path, bit1=linkpath, bit2=size, bit3=uid, bit4=gid, bit5=mtime
+const ST_G_PATH_OFF: U64 = 5
+const ST_G_PATH_LEN: U64 = 6
+const ST_G_LINK_OFF: U64 = 7
+const ST_G_LINK_LEN: U64 = 8
+const ST_G_SIZE: U64 = 9
+const ST_G_UID: U64 = 10
+const ST_G_GID: U64 = 11
+const ST_G_MTIME: U64 = 12
+
+// Scan stats words (8 x U64)
+const STATS_WORDS: U64 = 8
+const S_ENTRIES: U64 = 0
+const S_FILES: U64 = 1
+const S_DIRS: U64 = 2
+const S_LINKS: U64 = 3
+const S_DATA_BYTES: U64 = 4
+const S_PATH_BYTES: U64 = 5
+const S_DIGEST: U64 = 6
+const S_CONSUMED: U64 = 7
+
+// Writer metadata words (8 x U64)
+const WRITE_WORDS: U64 = 8
+const W_TYPEFLAG: U64 = 0
+const W_MODE: U64 = 1
+const W_UID: U64 = 2
+const W_GID: U64 = 3
+const W_MTIME: U64 = 4
+const W_DEVMAJOR: U64 = 5
+const W_DEVMINOR: U64 = 6
+
+// PAX presence bits
+const PAX_HAS_PATH: U64 = 1
+const PAX_HAS_LINK: U64 = 2
+const PAX_HAS_SIZE: U64 = 4
+const PAX_HAS_UID: U64 = 8
+const PAX_HAS_GID: U64 = 16
+const PAX_HAS_MTIME: U64 = 32
+
+// POSIX.1-1988 USTAR 512-byte header offsets
+const H_NAME_OFF: U64 = 0
+const H_NAME_LEN: U64 = 100
+const H_MODE_OFF: U64 = 100
+const H_MODE_LEN: U64 = 8
+const H_UID_OFF: U64 = 108
+const H_UID_LEN: U64 = 8
+const H_GID_OFF: U64 = 116
+const H_GID_LEN: U64 = 8
+const H_SIZE_OFF: U64 = 124
+const H_SIZE_LEN: U64 = 12
+const H_MTIME_OFF: U64 = 136
+const H_MTIME_LEN: U64 = 12
+const H_CHKSUM_OFF: U64 = 148
+const H_CHKSUM_LEN: U64 = 8
+const H_TYPEFLAG_OFF: U64 = 156
+const H_LINKNAME_OFF: U64 = 157
+const H_LINKNAME_LEN: U64 = 100
+const H_MAGIC_OFF: U64 = 257
+const H_VERSION_OFF: U64 = 263
+const H_UNAME_OFF: U64 = 265
+const H_GNAME_OFF: U64 = 297
+const H_DEVMAJOR_OFF: U64 = 329
+const H_DEVMAJOR_LEN: U64 = 8
+const H_DEVMINOR_OFF: U64 = 337
+const H_DEVMINOR_LEN: U64 = 8
+const H_PREFIX_OFF: U64 = 345
+const H_PREFIX_LEN: U64 = 155
+
+// Typeflag ASCII bytes
+const TF_REG: U8 = 48u8        // '0'
+const TF_AREG: U8 = 0u8        // '\0' (old v7 regular file)
+const TF_LINK: U8 = 49u8       // '1' hardlink
+const TF_SYMLINK: U8 = 50u8    // '2' symlink
+const TF_CHR: U8 = 51u8        // '3' char device
+const TF_BLK: U8 = 52u8        // '4' block device
+const TF_DIR: U8 = 53u8        // '5' directory
+const TF_FIFO: U8 = 54u8       // '6' fifo
+const TF_CONT: U8 = 55u8       // '7' contiguous file
+const TF_PAX_GLOBAL: U8 = 103u8 // 'g'
+const TF_PAX_EXT: U8 = 120u8   // 'x'
+const TF_GNU_LONGNAME: U8 = 76u8 // 'L'
+const TF_GNU_LONGLINK: U8 = 75u8 // 'K'
+
+// Magic + version 64-bit little-endian constants at offset 257..265:
+// USTAR: "ustar\0" + "00" = 75 73 74 61 72 00 30 30 -> LE64 0x3030_0072_6174_7375
+const MAGIC_USTAR_LE64: U64 = 0x3030_0072_6174_7375u64
+// GNU:   "ustar " + " \0" = 75 73 74 61 72 20 20 00 -> LE64 0x0020_2072_6174_7375
+const MAGIC_GNU_LE64: U64 = 0x0020_2072_6174_7375u64
+
+// ---- Guarded memory access (bounds checks fold away -> 0 trap sites on C & Wasm) ----
+
+inline fun at(b: &Bytes, i: U64): U8 = if (i < b.len) { b[i] } else { 0u8 }
+
+inline fun put(b: &mut Bytes, i: U64, v: U8) {
+  if (i < b.len) { b[i] = v }
+}
+
+inline fun ld32(b: &Bytes, i: U64): U32 =
+  if (i <= b.len && b.len - i >= 4) { b.loadLe32(i) } else { 0u32 }
+
+inline fun ld64(b: &Bytes, i: U64): U64 =
+  if (i <= b.len && b.len - i >= 8) { b.loadLe64(i) } else { 0u64 }
+
+inline fun ldVec16(b: &Bytes, i: U64): Vec<U8, 16> =
+  if (i <= b.len && b.len - i >= 16) { Vec<U8, 16>.loadLe(b, i) } else { Vec<U8, 16>.splat(0u8) }
+
+inline fun st32(b: &mut Bytes, i: U64, v: U32) {
+  if (i <= b.len && b.len - i >= 4) { b.storeLe32(i, v) }
+}
+
+inline fun st64(b: &mut Bytes, i: U64, v: U64) {
+  if (i <= b.len && b.len - i >= 8) { b.storeLe64(i, v) }
+}
+
+inline fun stVec16(b: &mut Bytes, i: U64, v: Vec<U8, 16>) {
+  if (i <= b.len && b.len - i >= 16) { v.storeLe(b, i) }
+}
+
+inline fun getU64(s: &Slice<U64>, i: U64): U64 =
+  if (i < s.len) { s[i] } else { 0u64 }
+
+inline fun setU64(s: &mut Slice<U64>, i: U64, v: U64) {
+  if (i < s.len) { s[i] = v }
+}
+
+inline fun getArrU64(a: &Array<U64, 16>, i: U64): U64 =
+  if (i < 16u64) { a[i] } else { 0u64 }
+
+inline fun setArrU64(a: &mut Array<U64, 16>, i: U64, v: U64) {
+  if (i < 16u64) { a[i] = v }
+}
+
+// 512-byte record padding: rounds n up to next multiple of 512.
+// Caller ensures n <= MAX_ENTRY_SIZE so n + 511 never overflows U64.
+inline fun paddedSize(n: U64): U64 = (n +% BLOCK_MASK) & (0u64 -% BLOCK_SIZE)
+
+// Four bits per lane of a mask whose lanes are 0 or 0xFF (one SHRN on NEON).
+inline fun nibbles(m: Vec<U8, 16>): U64 {
+  val w = Vec<U8, 16>.from(Vec<U16, 8>.from(m) >> 4)
+  Vec<U64, 2>.from(w.shuffle(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15)).lane(0)
+}
+
+inline fun firstLane(nb: U64): U64 = ctz(nb) >> 2
+
+// Fast 512-byte SIMD header zeroing (32 x 16-byte vector stores).
+inline fun zeroBlock512(dst: &mut Bytes, off: U64) {
+  if (off > dst.len || dst.len - off < BLOCK_SIZE) { return }
+  val z = Vec<U8, 16>.splat(0u8)
+  for (k in 0u64 until 8u64) {
+    val base = off +% (k << 6)
+    stVec16(dst, base, z)
+    stVec16(dst, base +% 16u64, z)
+    stVec16(dst, base +% 32u64, z)
+    stVec16(dst, base +% 48u64, z)
+  }
+}
+
+// SIMD zero-fill dst[off .. off + len): 64 B/iter -> 16 B -> 8 B -> 1 B tail.
+fun zeroFill(dst: &mut Bytes, off: U64, len: U64) {
+  if (off > dst.len) { return }
+  val avail = dst.len - off
+  val n = if (len < avail) { len } else { avail }
+  val z = Vec<U8, 16>.splat(0u8)
+  var i = 0u64
+  while (i <= n && n - i >= 64u64) decreases (n - i) {
+    val p = off +% i
+    stVec16(dst, p, z)
+    stVec16(dst, p +% 16u64, z)
+    stVec16(dst, p +% 32u64, z)
+    stVec16(dst, p +% 48u64, z)
+    i = i + 64u64
+  }
+  while (i <= n && n - i >= 16u64) decreases (n - i) {
+    stVec16(dst, off +% i, z)
+    i = i + 16u64
+  }
+  if (i <= n && n - i >= 8u64) {
+    st64(dst, off +% i, 0u64)
+    i = i + 8u64
+  }
+  while (i < n) decreases (n - i) {
+    put(dst, off +% i, 0u8)
+    i = i + 1u64
+  }
+}
+
+// SIMD copy src[sOff .. sOff + len) to dst[dOff .. dOff + len): 64 B/iter -> 16 B -> 8 B -> 1 B.
+fun copyBytes(dst: &mut Bytes, dOff: U64, src: &Bytes, sOff: U64, len: U64) {
+  if (dOff > dst.len || sOff > src.len) { return }
+  val dAvail = dst.len - dOff
+  val sAvail = src.len - sOff
+  val lim = if (dAvail < sAvail) { dAvail } else { sAvail }
+  val n = if (len < lim) { len } else { lim }
+  var i = 0u64
+  while (i <= n && n - i >= 64u64) decreases (n - i) {
+    val dp = dOff +% i
+    val sp = sOff +% i
+    stVec16(dst, dp, ldVec16(src, sp))
+    stVec16(dst, dp +% 16u64, ldVec16(src, sp +% 16u64))
+    stVec16(dst, dp +% 32u64, ldVec16(src, sp +% 32u64))
+    stVec16(dst, dp +% 48u64, ldVec16(src, sp +% 48u64))
+    i = i + 64u64
+  }
+  while (i <= n && n - i >= 16u64) decreases (n - i) {
+    stVec16(dst, dOff +% i, ldVec16(src, sOff +% i))
+    i = i + 16u64
+  }
+  if (i <= n && n - i >= 8u64) {
+    st64(dst, dOff +% i, ld64(src, sOff +% i))
+    i = i + 8u64
+  }
+  while (i < n) decreases (n - i) {
+    put(dst, dOff +% i, at(src, sOff +% i))
+    i = i + 1u64
+  }
+}

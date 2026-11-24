@@ -1,0 +1,276 @@
+package tar
+
+// Strict OCI path-confinement validation (SIMD fast path) + symlink/hardlink escape prevention.
+//
+// Soundness guarantee (proved in Lean 4 TarProofs.PathConfinement):
+//   If validatePathSlice(buf, off, len, flags) == 0 (with F_RELAX_PATHS unset):
+//     1. len > 0
+//     2. buf[off] != '/' (not absolute)
+//     3. No byte in [off..off+len) is 0x00 (no NUL)
+//     4. If F_ALLOW_BACKSLASH unset: no '\\' and no Windows drive prefix [A-Za-z]:
+//     5. No slash-delimited component equals ".."
+
+const CH_NUL: U8 = 0u8
+const CH_DOT: U8 = 46u8     // '.'
+const CH_SLASH: U8 = 47u8   // '/'
+const CH_COLON: U8 = 58u8   // ':'
+const CH_BSLASH: U8 = 92u8  // '\\'
+
+inline fun isAsciiAlpha(c: U8): Bool {
+  val lc = c | 0x20u8
+  lc >= 97u8 && lc <= 122u8
+}
+
+// Find the C-string length in a fixed tar header field buf[off .. off + maxLen)
+// (index of first NUL byte, or maxLen if none). SIMD 16-byte scan.
+fun cstrLen(buf: &Bytes, off: U64, maxLen: U64): U64 {
+  if (off >= buf.len) { return 0u64 }
+  val avail = buf.len - off
+  val lim = if (maxLen < avail) { maxLen } else { avail }
+  val zero = Vec<U8, 16>.splat(0u8)
+  var i = 0u64
+  while (i <= lim && lim - i >= 16u64) decreases (lim - i) {
+    val nb = nibbles(ldVec16(buf, off +% i).eq(zero))
+    if (nb != 0u64) { return i +% firstLane(nb) }
+    i = i +% 16u64
+  }
+  while (i < lim) decreases (lim - i) {
+    if (at(buf, off +% i) == 0u8) { return i }
+    i = i +% 1u64
+  }
+  lim
+}
+
+// Combined SIMD scan of fixed tar header name[0..100): simultaneously finds NUL terminator
+// AND validates strict path confinement in ONE pass for the common safe case (no '.', '\\', leading '/').
+// Returns:
+//   - len (0..100) if strictly valid (or relaxed) with NO suspicious characters needing slow-path check
+//   - err(code) on immediate rejection (empty, leading '/', drive prefix, '\\')
+//   - 0x100 | len (bit 8 set) if a '.' was encountered and slow-path component check is needed!
+fun scanHeaderNameFast(buf: &Bytes, off: U64, maxLen: U64, flags: U64): U64 {
+  if (off > buf.len || buf.len - off < maxLen) { return err(E_TRUNCATED) }
+  val c0 = at(buf, off)
+  if (c0 == 0u8) { return err(E_PATH_EMPTY) }
+  val relax = (flags & F_RELAX_PATHS) != 0u64
+  val allowBs = (flags & F_ALLOW_BACKSLASH) != 0u64
+  if (!relax) {
+    if (c0 == CH_SLASH) { return err(E_PATH_ABSOLUTE) }
+    if (!allowBs) {
+      if (c0 == CH_BSLASH) { return err(E_PATH_TRAVERSAL) }
+      if (maxLen >= 2u64 && isAsciiAlpha(c0) && at(buf, off +% 1u64) == CH_COLON) {
+        return err(E_PATH_ABSOLUTE)
+      }
+    }
+  }
+  if (relax) {
+    return cstrLen(buf, off, maxLen)
+  }
+
+  val vZero = Vec<U8, 16>.splat(0u8)
+  val vDot = Vec<U8, 16>.splat(CH_DOT)
+  val vBs = Vec<U8, 16>.splat(CH_BSLASH)
+  var i = 0u64
+  var sawDot = false
+  while (i <= maxLen && maxLen - i >= 16u64) decreases (maxLen - i) {
+    val v = ldVec16(buf, off +% i)
+    val mZero = v.eq(vZero)
+    val mSpecial = if (allowBs) { mZero | v.eq(vDot) } else { mZero | v.eq(vDot) | v.eq(vBs) }
+    val nb = nibbles(mSpecial)
+    if (nb != 0u64) {
+      val nbZero = nibbles(mZero)
+      val firstZero = if (nbZero != 0u64) { firstLane(nbZero) } else { 16u64 }
+      val firstSp = firstLane(nb)
+      if (firstZero == firstSp) {
+        // NUL came before any dot or backslash in this 16-byte chunk!
+        val totalLen = i +% firstZero
+        return if (sawDot) { 256u64 | totalLen } else { totalLen }
+      }
+      // A dot or backslash appeared before NUL
+      if (!allowBs) {
+        val nbBs = nibbles(v.eq(vBs))
+        if (nbBs != 0u64 && firstLane(nbBs) < firstZero) { return err(E_PATH_TRAVERSAL) }
+      }
+      sawDot = true
+      if (nbZero != 0u64) {
+        return 256u64 | (i +% firstZero)
+      }
+    }
+    i = i +% 16u64
+  }
+  while (i < maxLen) decreases (maxLen - i) {
+    val c = at(buf, off +% i)
+    if (c == 0u8) {
+      return if (sawDot) { 256u64 | i } else { i }
+    }
+    if (!allowBs && c == CH_BSLASH) { return err(E_PATH_TRAVERSAL) }
+    if (c == CH_DOT) { sawDot = true }
+    i = i +% 1u64
+  }
+  if (sawDot) { 256u64 | maxLen } else { maxLen }
+}
+
+// Validate that buf[off .. off + len) has no ".." component, no NUL, no leading '/', no '\\'.
+// Returns 0 if valid, or err(E_PATH_*).
+fun validatePathSlice(buf: &Bytes, off: U64, len: U64, flags: U64): U64 {
+  if (off > buf.len || buf.len - off < len) { return err(E_TRUNCATED) }
+  if (len == 0u64) { return err(E_PATH_EMPTY) }
+  val allowBs = (flags & F_ALLOW_BACKSLASH) != 0u64
+  val relax = (flags & F_RELAX_PATHS) != 0u64
+  val c0 = at(buf, off)
+  if (c0 == 0u8) { return err(E_PATH_NUL) }
+  if (!relax) {
+    if (c0 == CH_SLASH) { return err(E_PATH_ABSOLUTE) }
+    if (!allowBs) {
+      if (c0 == CH_BSLASH) { return err(E_PATH_TRAVERSAL) }
+      if (len >= 2u64 && isAsciiAlpha(c0) && at(buf, off +% 1u64) == CH_COLON) {
+        return err(E_PATH_ABSOLUTE)
+      }
+    }
+  }
+
+  // SIMD fast scan: if no NUL, no '.', no '\\', return 0 immediately!
+  val vZero = Vec<U8, 16>.splat(0u8)
+  val vDot = Vec<U8, 16>.splat(CH_DOT)
+  val vBs = Vec<U8, 16>.splat(CH_BSLASH)
+  var i = 0u64
+  var needDotCheck = false
+  while (i <= len && len - i >= 16u64) decreases (len - i) {
+    val v = ldVec16(buf, off +% i)
+    val m = if (relax) { v.eq(vZero) }
+      else if (allowBs) { v.eq(vZero) | v.eq(vDot) }
+      else { v.eq(vZero) | v.eq(vDot) | v.eq(vBs) }
+    val nb = nibbles(m)
+    if (nb != 0u64) {
+      if (nibbles(v.eq(vZero)) != 0u64) { return err(E_PATH_NUL) }
+      if (!relax && !allowBs && nibbles(v.eq(vBs)) != 0u64) { return err(E_PATH_TRAVERSAL) }
+      needDotCheck = true
+    }
+    i = i +% 16u64
+  }
+  while (i < len) decreases (len - i) {
+    val c = at(buf, off +% i)
+    if (c == 0u8) { return err(E_PATH_NUL) }
+    if (!relax && !allowBs && c == CH_BSLASH) { return err(E_PATH_TRAVERSAL) }
+    if (!relax && c == CH_DOT) { needDotCheck = true }
+    i = i +% 1u64
+  }
+  if (relax || !needDotCheck) { return 0u64 }
+
+  // Exact component scan for ".."
+  validateDotDotOnly(buf, off, len)
+}
+
+// Check whether any slash-separated component in buf[off .. off + len) equals "..".
+// Returns 0 if safe, or err(E_PATH_TRAVERSAL).
+fun validateDotDotOnly(buf: &Bytes, off: U64, len: U64): U64 {
+  if (off > buf.len || buf.len - off < len) { return err(E_TRUNCATED) }
+  var compStart = 0u64
+  for (i in 0u64 until len) {
+    if (at(buf, off +% i) == CH_SLASH) {
+      if (i -% compStart == 2u64
+          && at(buf, off +% compStart) == CH_DOT
+          && at(buf, off +% compStart +% 1u64) == CH_DOT) {
+        return err(E_PATH_TRAVERSAL)
+      }
+      compStart = i +% 1u64
+    }
+  }
+  if (len -% compStart == 2u64
+      && at(buf, off +% compStart) == CH_DOT
+      && at(buf, off +% compStart +% 1u64) == CH_DOT) {
+    return err(E_PATH_TRAVERSAL)
+  }
+  0u64
+}
+
+// Compute the parent directory depth of a confined entry path (number of normal components
+// before the entry's own basename, ignoring "." and empty components and trailing slashes).
+fun pathParentDepth(buf: &Bytes, off: U64, len: U64): U64 {
+  if (off > buf.len || buf.len - off < len || len == 0u64) { return 0u64 }
+  // Trim trailing '/'
+  var end = len
+  for (k in 0u64 until len) {
+    if (end == 0u64 || at(buf, off +% end -% 1u64) != CH_SLASH) { break }
+    end = end -% 1u64
+  }
+  if (end == 0u64) { return 0u64 }
+  var comps = 0u64
+  var compStart = 0u64
+  for (i in 0u64 until end) {
+    if (at(buf, off +% i) == CH_SLASH) {
+      val clen = i -% compStart
+      if (clen > 0u64 && !(clen == 1u64 && at(buf, off +% compStart) == CH_DOT)) {
+        comps = comps +% 1u64
+      }
+      compStart = i +% 1u64
+    }
+  }
+  val tailLen = end -% compStart
+  if (tailLen > 0u64 && !(tailLen == 1u64 && at(buf, off +% compStart) == CH_DOT)) {
+    comps = comps +% 1u64
+  }
+  if (comps > 0u64) { comps -% 1u64 } else { 0u64 }
+}
+
+// Validate a symlink target resolved relative to the parent directory of entry_path.
+// Rejects empty target, NULs, absolute targets, Windows drive/backslash in strict mode,
+// and any ".." step that would drop depth below 0 (escaping the archive root).
+fun validateSymlinkTarget(
+  pBuf: &Bytes, pOff: U64, pLen: U64,
+  tBuf: &Bytes, tOff: U64, tLen: U64,
+  flags: U64
+): U64 {
+  if (tOff > tBuf.len || tBuf.len - tOff < tLen) { return err(E_TRUNCATED) }
+  if (tLen == 0u64) {
+    return if ((flags & F_RELAX_PATHS) != 0u64) { 0u64 } else { err(E_SYMLINK_ESCAPE) }
+  }
+  val relax = (flags & F_RELAX_PATHS) != 0u64
+  val allowBs = (flags & F_ALLOW_BACKSLASH) != 0u64
+
+  // Reject embedded NULs even in relaxed mode
+  for (k in 0u64 until tLen) {
+    val c = at(tBuf, tOff +% k)
+    if (c == 0u8) { return err(E_PATH_NUL) }
+    if (!relax && !allowBs && c == CH_BSLASH) { return err(E_SYMLINK_ESCAPE) }
+  }
+  if (relax) { return 0u64 }
+
+  val c0 = at(tBuf, tOff)
+  if (c0 == CH_SLASH) { return err(E_SYMLINK_ESCAPE) }
+  if (!allowBs && tLen >= 2u64 && isAsciiAlpha(c0) && at(tBuf, tOff +% 1u64) == CH_COLON) {
+    return err(E_SYMLINK_ESCAPE)
+  }
+
+  var depth = pathParentDepth(pBuf, pOff, pLen)
+  var compStart = 0u64
+  for (i in 0u64 until tLen) {
+    if (at(tBuf, tOff +% i) == CH_SLASH) {
+      val clen = i -% compStart
+      if (clen == 2u64
+          && at(tBuf, tOff +% compStart) == CH_DOT
+          && at(tBuf, tOff +% compStart +% 1u64) == CH_DOT) {
+        if (depth == 0u64) { return err(E_SYMLINK_ESCAPE) }
+        depth = depth -% 1u64
+      } else if (clen > 0u64 && !(clen == 1u64 && at(tBuf, tOff +% compStart) == CH_DOT)) {
+        depth = depth +% 1u64
+      }
+      compStart = i +% 1u64
+    }
+  }
+  val tailLen = tLen -% compStart
+  if (tailLen == 2u64
+      && at(tBuf, tOff +% compStart) == CH_DOT
+      && at(tBuf, tOff +% compStart +% 1u64) == CH_DOT) {
+    if (depth == 0u64) { return err(E_SYMLINK_ESCAPE) }
+  }
+  0u64
+}
+
+// Validate a hardlink target (always relative to archive root).
+fun validateHardlinkTarget(tBuf: &Bytes, tOff: U64, tLen: U64, flags: U64): U64 {
+  val r = validatePathSlice(tBuf, tOff, tLen, flags)
+  if (!isError(r)) { return 0u64 }
+  val code = errCode(r)
+  if (code == E_PATH_NUL || code == E_TRUNCATED) { return r }
+  err(E_HARDLINK_ESCAPE)
+}

@@ -1,0 +1,95 @@
+package tar
+
+// Public C & WebAssembly ABI for clever-tar.
+// Every export is `@noabort(strict)`: 0 trap sites on C & Wasm, 0 `unsafe`,
+// 0 recursion, and 0 heap allocations.
+
+// ---- Result inspection helpers ----
+
+@noabort(strict)
+export fun clever_tar_is_error(r: U64): Bool = isError(r)
+
+@noabort(strict)
+export fun clever_tar_error_code(r: U64): U64 = errCode(r)
+
+// ---- Streaming parser & whole-archive validator/indexer ----
+
+@noabort(strict)
+export fun clever_tar_reader_init(state: &mut Slice<U64>, flags: U64): U64 =
+  tarReaderInit(state, flags)
+
+@noabort(strict)
+export fun clever_tar_next(
+  state: &mut Slice<U64>,
+  buf: &Bytes,
+  entry: &mut Slice<U64>,
+  scratch: &mut Bytes
+): U64 = tarNext(state, buf, entry, scratch)
+
+@noabort(strict)
+export fun clever_tar_scan_all(
+  buf: &Bytes,
+  flags: U64,
+  stats: &mut Slice<U64>,
+  scratch: &mut Bytes
+): U64 = tarScanAll(buf, flags, stats, scratch)
+
+@noabort(strict)
+export fun clever_tar_index_all(
+  buf: &Bytes,
+  flags: U64,
+  entries: &mut Slice<U64>,
+  scratch: &mut Bytes
+): U64 = tarIndexAll(buf, flags, entries, scratch)
+
+// ---- Tar archive writer (USTAR + automatic POSIX.1-2001 PAX) ----
+
+@noabort(strict)
+export fun clever_tar_write_entry(
+  out: &mut Bytes,
+  off: U64,
+  path: &Bytes,
+  link: &Bytes,
+  payload: &Bytes,
+  meta: &Slice<U64>,
+  flags: U64
+): U64 = tarWriteEntry(out, off, path, link, payload, meta, flags)
+
+@noabort(strict)
+export fun clever_tar_write_finish(out: &mut Bytes, off: U64): U64 =
+  tarWriteFinish(out, off)
+
+// ---- Standalone verified primitives ----
+
+// Returns unsigned checksum in bits [0..31] and signed checksum (as low 32 bits) in bits [32..63].
+@noabort(strict)
+export fun clever_tar_header_checksum(buf: &Bytes, off: U64): U64 {
+  if (off > buf.len || buf.len - off < BLOCK_SIZE) { return err(E_TRUNCATED) }
+  val usum = headerChecksumUnsigned(buf, off)
+  val ssum = headerChecksumSignedFromUnsigned(usum, buf, off)
+  (usum & 0xFFFF_FFFFu64) | ((ssum & 0xFFFF_FFFFu64) << 32)
+}
+
+@noabort(strict)
+export fun clever_tar_validate_path(path: &Bytes, flags: U64): U64 =
+  validatePathSlice(path, 0u64, path.len, flags)
+
+@noabort(strict)
+export fun clever_tar_validate_symlink(entryPath: &Bytes, target: &Bytes, flags: U64): U64 =
+  validateSymlinkTarget(entryPath, 0u64, entryPath.len, target, 0u64, target.len, flags)
+
+@noabort(strict)
+export fun clever_tar_parse_number(buf: &Bytes, off: U64, len: U64, allowNeg: Bool): U64 =
+  parseTarFieldGeneral(buf, off, len, allowNeg, false)
+
+@noabort(strict)
+export fun clever_tar_parse_pax_record(buf: &Bytes, off: U64, end: U64, out: &mut Slice<U64>): U64 {
+  if (out.len < 5u64) { return err(E_CAPACITY) }
+  var rec: Array<U64, 8> = [0u64; 8]
+  val r = parseOnePaxRecord(buf, off, end, rec)
+  if (isError(r)) { return r }
+  for (i in 0u64 until 5u64) {
+    setU64(out, i, rec[i])
+  }
+  r
+}

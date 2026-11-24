@@ -1,0 +1,7 @@
+Native Paired Benchmark (11 rounds, -O3 -mcpu=native vs libarchive libarchive 3.8.11 zlib/1.2.12 liblzma/5.8.4 bz2lib/1.0.8 liblz4/1.11.1 libzstd/1.5.7 expat/expat_2.7.4 CommonCrypto/system libb2/system vs Rust tar 0.4.46)
+Workload           |      Size |   Entries | Clever scan | Clever strm |   libarchive |    Rust tar | scan vs LA/Rust | strm vs LA/Rust | Verified Digest
+-------------------+-----------+-----------+-------------+-------------+--------------+-------------+-----------------+-----------------+---------------------
+10k-small-files    |    9.8 MB | 10000 ent |    741.0 us |    747.4 us |    3490.5 us |   3929.1 us |   4.71x /  5.30x |   4.67x /  5.26x | dig=0f4d94a22c822d1d
+mixed-repo-tree    |   10.3 MB |  3000 ent |    289.7 us |    289.4 us |    1297.7 us |   1589.5 us |   4.48x /  5.49x |   4.48x /  5.49x | dig=848148e186da9c21
+large-blobs-64m    |   64.0 MB |    64 ent |      3.0 us |      3.0 us |      21.0 us |    992.9 us |   6.91x / 326.62x |   6.96x / 328.79x | dig=7f65f9a204253b9f
+write-5k-files     |    4.9 MB |  5000 ent |    350.4 us |       —     |     764.0 us |   1092.2 us |   2.18x /  3.12x |        —        | dig=9461cb7a754ebcdd

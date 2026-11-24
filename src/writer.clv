@@ -1,0 +1,213 @@
+package tar
+
+// POSIX.1-1988 USTAR + automatic POSIX.1-2001 PAX ('x') tar archive writer.
+// Zero heap allocation: writes directly into caller-provided &mut Bytes.
+
+const MAX_USTAR_OCTAL_7: U64 = 0x1F_FFFFu64       // 7 octal digits (2^21 - 1)
+const MAX_USTAR_OCTAL_11: U64 = 0x1_FFFF_FFFFu64  // 11 octal digits (2^33 - 1 = 8 GiB - 1)
+
+// Static ASCII keys for PAX writer
+const PAX_KEY_PATH: Array<U8, 4> = [112u8, 97u8, 116u8, 104u8] // "path"
+const PAX_KEY_LINKPATH: Array<U8, 8> = [108u8, 105u8, 110u8, 107u8, 112u8, 97u8, 116u8, 104u8] // "linkpath"
+
+// Try to split `path` (len > 100) at a '/' into USTAR prefix (1..155) and name (1..100).
+// Returns the slash index (1..155) if splittable, or 0 if not splittable (PAX required).
+fun findUstarSplit(path: &Bytes): U64 {
+  val n = path.len
+  if (n <= H_NAME_LEN || n > H_PREFIX_LEN +% 1u64 +% H_NAME_LEN) { return 0u64 }
+  // Search backwards from min(155, n - 2) down to max(1, n - 101)
+  val hi = if (n -% 2u64 < H_PREFIX_LEN) { n -% 2u64 } else { H_PREFIX_LEN }
+  val lo = if (n > H_NAME_LEN +% 1u64) { n -% H_NAME_LEN -% 1u64 } else { 1u64 }
+  if (hi < lo) { return 0u64 }
+  val span = hi - lo + 1u64
+  for (step in 0u64 until span) {
+    val i = hi -% step
+    if (at(path, i) == CH_SLASH) {
+      val nameLen = n -% i -% 1u64
+      if (i >= 1u64 && i <= H_PREFIX_LEN && nameLen >= 1u64 && nameLen <= H_NAME_LEN) {
+        return i
+      }
+    }
+  }
+  0u64
+}
+
+// Write a 512-byte USTAR header magic+version ("ustar\000") and finalize checksum.
+inline fun finalizeUstarHeader(out: &mut Bytes, hdrOff: U64) {
+  st64(out, hdrOff +% H_MAGIC_OFF, MAGIC_USTAR_LE64)
+  val sum = headerChecksumUnsigned(out, hdrOff)
+  writeChecksumField(out, hdrOff +% H_CHKSUM_OFF, sum)
+}
+
+// Write a single tar entry (auto-emitting a POSIX.1-2001 PAX 'x' header when needed)
+// into out[off..). Returns the new 512-byte aligned offset, or err(code).
+fun tarWriteEntry(
+  out: &mut Bytes,
+  off: U64,
+  path: &Bytes,
+  link: &Bytes,
+  payload: &Bytes,
+  meta: &Slice<U64>,
+  flags: U64
+): U64 {
+  if (meta.len < WRITE_WORDS) { return err(E_CAPACITY) }
+  if ((off & BLOCK_MASK) != 0u64) { return err(E_CAPACITY) }
+  if (off > out.len) { return err(E_CAPACITY) }
+
+  // Validate path confinement (unless relaxed)
+  val pv = validatePathSlice(path, 0u64, path.len, flags)
+  if (isError(pv)) { return pv }
+
+  val tfRaw = getU64(meta, W_TYPEFLAG)
+  val tf = if (tfRaw == 0u64) { TF_REG } else { tfRaw.truncU8() }
+  val mode = getU64(meta, W_MODE) & 0xFFFu64
+  val uid = getU64(meta, W_UID)
+  val gid = getU64(meta, W_GID)
+  val mtime = getU64(meta, W_MTIME)
+  val devmajor = getU64(meta, W_DEVMAJOR) & MAX_USTAR_OCTAL_7
+  val devminor = getU64(meta, W_DEVMINOR) & MAX_USTAR_OCTAL_7
+
+  val isSpecial = tf == TF_DIR || tf == TF_SYMLINK || tf == TF_LINK
+    || tf == TF_CHR || tf == TF_BLK || tf == TF_FIFO
+  val size = if (isSpecial) { 0u64 } else { payload.len }
+  if (size > MAX_ENTRY_SIZE) { return err(E_SIZE_OVERFLOW) }
+
+  if (tf == TF_SYMLINK) {
+    val sv = validateSymlinkTarget(path, 0u64, path.len, link, 0u64, link.len, flags)
+    if (isError(sv)) { return sv }
+  } else if (tf == TF_LINK) {
+    val hv = validateHardlinkTarget(link, 0u64, link.len, flags)
+    if (isError(hv)) { return hv }
+  }
+
+  // Decide USTAR split vs PAX extended header
+  var splitPos = 0u64
+  var needPaxPath = false
+  if (path.len > H_NAME_LEN) {
+    splitPos = findUstarSplit(path)
+    if (splitPos == 0u64) { needPaxPath = true }
+  }
+  val needPaxLink = link.len > H_LINKNAME_LEN
+  val needPaxSize = size > MAX_USTAR_OCTAL_11
+  val needPaxUid = uid > MAX_USTAR_OCTAL_7
+  val needPaxGid = gid > MAX_USTAR_OCTAL_7
+  val needPaxMtime = mtime > MAX_USTAR_OCTAL_11
+  val needPax = needPaxPath || needPaxLink || needPaxSize || needPaxUid || needPaxGid || needPaxMtime
+
+  var cur = off
+
+  // Emit POSIX.1-2001 PAX 'x' extended header if required
+  if (needPax) {
+    var paxLen = 0u64
+    if (needPaxPath) { paxLen = paxLen +% paxRecordTotalLen(4u64, path.len) }
+    if (needPaxLink) { paxLen = paxLen +% paxRecordTotalLen(8u64, link.len) }
+    if (needPaxSize) { paxLen = paxLen +% paxRecordTotalLen(4u64, decLen(size)) }
+    if (needPaxUid) { paxLen = paxLen +% paxRecordTotalLen(3u64, decLen(uid)) }
+    if (needPaxGid) { paxLen = paxLen +% paxRecordTotalLen(3u64, decLen(gid)) }
+    if (needPaxMtime) { paxLen = paxLen +% paxRecordTotalLen(5u64, decLen(mtime)) }
+
+    if (paxLen > MAX_META_SIZE) { return err(E_PATH_TOO_LONG) }
+    val paxPad = paddedSize(paxLen)
+    if (out.len - cur < BLOCK_SIZE +% paxPad) { return err(E_CAPACITY) }
+
+    val paxHdrOff = cur
+    zeroBlock512(out, paxHdrOff)
+    // PAX header dummy name "PaxHeader"
+    put(out, paxHdrOff +% 0u64, 80u8)  // 'P'
+    put(out, paxHdrOff +% 1u64, 97u8)  // 'a'
+    put(out, paxHdrOff +% 2u64, 120u8) // 'x'
+    put(out, paxHdrOff +% 3u64, 72u8)  // 'H'
+    put(out, paxHdrOff +% 4u64, 101u8) // 'e'
+    put(out, paxHdrOff +% 5u64, 97u8)  // 'a'
+    put(out, paxHdrOff +% 6u64, 100u8) // 'd'
+    put(out, paxHdrOff +% 7u64, 101u8) // 'e'
+    put(out, paxHdrOff +% 8u64, 114u8) // 'r'
+    writeOctal8(out, paxHdrOff +% H_MODE_OFF, 420u64) // 0644
+    writeOctal8(out, paxHdrOff +% H_UID_OFF, 0u64)
+    writeOctal8(out, paxHdrOff +% H_GID_OFF, 0u64)
+    writeOctal12(out, paxHdrOff +% H_SIZE_OFF, paxLen)
+    writeOctal12(out, paxHdrOff +% H_MTIME_OFF, 0u64)
+    put(out, paxHdrOff +% H_TYPEFLAG_OFF, TF_PAX_EXT)
+    finalizeUstarHeader(out, paxHdrOff)
+
+    var pCur = paxHdrOff +% BLOCK_SIZE
+    zeroFill(out, pCur, paxPad)
+    if (needPaxPath) {
+      pCur = writePaxRecordBytes(out, pCur, PAX_KEY_PATH, 0u64, 4u64, path, 0u64, path.len)
+      if (isError(pCur)) { return pCur }
+    }
+    if (needPaxLink) {
+      pCur = writePaxRecordBytes(out, pCur, PAX_KEY_LINKPATH, 0u64, 8u64, link, 0u64, link.len)
+      if (isError(pCur)) { return pCur }
+    }
+    if (needPaxSize) {
+      pCur = writePaxRecordNum(out, pCur, 0u64, size)
+      if (isError(pCur)) { return pCur }
+    }
+    if (needPaxUid) {
+      pCur = writePaxRecordNum(out, pCur, 1u64, uid)
+      if (isError(pCur)) { return pCur }
+    }
+    if (needPaxGid) {
+      pCur = writePaxRecordNum(out, pCur, 2u64, gid)
+      if (isError(pCur)) { return pCur }
+    }
+    if (needPaxMtime) {
+      pCur = writePaxRecordNum(out, pCur, 3u64, mtime)
+      if (isError(pCur)) { return pCur }
+    }
+    cur = paxHdrOff +% BLOCK_SIZE +% paxPad
+  }
+
+  // Write the main 512-byte USTAR header + padded payload
+  val dataPad = paddedSize(size)
+  if (cur > out.len || out.len - cur < BLOCK_SIZE +% dataPad) {
+    return err(E_CAPACITY)
+  }
+
+  val hdrOff = cur
+  zeroBlock512(out, hdrOff)
+
+  if (splitPos != 0u64) {
+    copyBytes(out, hdrOff +% H_PREFIX_OFF, path, 0u64, splitPos)
+    copyBytes(out, hdrOff +% H_NAME_OFF, path, splitPos +% 1u64, path.len -% splitPos -% 1u64)
+  } else {
+    val copyLen = if (path.len < H_NAME_LEN) { path.len } else { H_NAME_LEN }
+    copyBytes(out, hdrOff +% H_NAME_OFF, path, 0u64, copyLen)
+  }
+
+  writeOctal8(out, hdrOff +% H_MODE_OFF, mode)
+  writeOctal8(out, hdrOff +% H_UID_OFF, if (needPaxUid) { 0u64 } else { uid })
+  writeOctal8(out, hdrOff +% H_GID_OFF, if (needPaxGid) { 0u64 } else { gid })
+  writeOctal12(out, hdrOff +% H_SIZE_OFF, if (needPaxSize) { 0u64 } else { size })
+  writeOctal12(out, hdrOff +% H_MTIME_OFF, if (needPaxMtime) { 0u64 } else { mtime })
+  put(out, hdrOff +% H_TYPEFLAG_OFF, tf)
+
+  if (link.len > 0u64) {
+    val lCopy = if (link.len < H_LINKNAME_LEN) { link.len } else { H_LINKNAME_LEN }
+    copyBytes(out, hdrOff +% H_LINKNAME_OFF, link, 0u64, lCopy)
+  }
+  if (tf == TF_CHR || tf == TF_BLK) {
+    writeOctal8(out, hdrOff +% H_DEVMAJOR_OFF, devmajor)
+    writeOctal8(out, hdrOff +% H_DEVMINOR_OFF, devminor)
+  }
+  finalizeUstarHeader(out, hdrOff)
+
+  val payloadOff = hdrOff +% BLOCK_SIZE
+  if (size > 0u64) {
+    copyBytes(out, payloadOff, payload, 0u64, size)
+    if (dataPad > size) {
+      zeroFill(out, payloadOff +% size, dataPad -% size)
+    }
+  }
+  payloadOff +% dataPad
+}
+
+// Write the standard 1024-byte (two 512-byte zero blocks) tar EOF trailer.
+// Returns off + 1024, or err(E_CAPACITY).
+fun tarWriteFinish(out: &mut Bytes, off: U64): U64 {
+  if ((off & BLOCK_MASK) != 0u64) { return err(E_CAPACITY) }
+  if (off > out.len || out.len - off < 1024u64) { return err(E_CAPACITY) }
+  zeroFill(out, off, 1024u64)
+  off +% 1024u64
+}
