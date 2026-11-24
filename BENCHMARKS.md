@@ -22,7 +22,7 @@ below are `bench/report.py`'s output for that run, unedited.
   - `ldns_pkt2wire` for ldns.
 - **verify**: one RRSIG over a two-record A RRset under its DNSKEY. Both messages are parsed beforehand, so each side does the canonical form, the sort, the hash and the signature check.
   - The algorithms: 8 = RSA/SHA-256 with a 2048-bit key and e = 65537; 13 = ECDSA P-256/SHA-256; 15 = Ed25519.
-  - Clever: `dns_verify_rrsig` with its own portable crypto (no assembly, no hardware intrinsics beyond the compiler's).
+  - Clever: `dns_verify_rrsig` with its own crypto in Clever (no assembly; SHA-256/512 use the ARMv8 SHA instructions, `-DCLEVER_NO_HW` turns them off; the multi-precision and curve arithmetic is portable C).
   - hickory: `verify_rrsig` through ring, which has hand-written assembly.
   - ldns: `ldns_verify_rrsig_keylist_time` through OpenSSL, which also has assembly.
 
@@ -40,7 +40,7 @@ Each round runs every implementation once on every workload, in rotating order. 
 A ratio is the other side's time divided by Clever's, so above 1 means Clever is faster. It counts as a win or a loss only when it is outside half the two spreads' relative widths added together; otherwise it is a tie.
 
 **Not measured:**
-- Unbound and BIND 9: they ship no packet parser or validator one can call on a buffer apart from a running resolver, and I did not build one.
+- Unbound and BIND 9: not built or measured here.
 - The Wasm modules: there is no comparable Wasm baseline here.
 - Whole-chain validation (`dns_chain_verify`): no reference does the same work through one call.
 
@@ -152,7 +152,7 @@ Tally, `clever` against each other implementation and input: 27 wins, 0 ties, 3 
 
 ## Reading it honestly
 
-- **Parsing wins everywhere, but the work isn't the same.** Bare `dns_parse` is 3.8–24× faster than the others in this run. It checks more than any of them do (see the reference comparison in the gate), but it builds an index of offsets, not owned records. `clever+expand` does that extra work as well: it decompresses every name and expands every RDATA. It is still faster in every case, by 1.4× (knot, answer.bin) to 15× (c-ares, query). knot's build is Homebrew's generic one, so its numbers may understate a `-mcpu=native` libknot.
+- **Parsing wins everywhere, but the work isn't the same.** Bare `dns_parse` is 3.8–24× faster than the others in this run. It checks every byte of the message (docs/DESIGN.md §3), but it builds an index of offsets, not owned records. `clever+expand` does that extra work as well: it decompresses every name and expands every RDATA. It is still faster in every case, by 1.4× (knot, answer.bin) to 15× (c-ares, query). knot's build is Homebrew's generic one, so its numbers may understate a `-mcpu=native` libknot.
 - **Re-encoding wins too:**
   - 1.5–3.2× against hickory and 3.2–6.3× against ldns;
   - Clever's encoder writes from the index into a caller buffer, with a fixed hash table for compression targets;

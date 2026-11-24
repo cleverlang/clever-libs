@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """DNSSEC vectors: zones signed by dnspython (Ed25519, ECDSA P-256, RSA/SHA-256 and
-RSA/SHA-512 with 1024..4096-bit keys), served in compressed responses with mixed-case
+RSA/SHA-512 with 1024..4096-bit keys, some of a length not a multiple of 8 octets), served in compressed responses with mixed-case
 owners, wildcards and duplicate records, verified by Clever (out/test/dnssec) and, as an
 independent second opinion, by dnspython's validator. Then mutations whose result is known:
 a changed signature, RDATA, signer, time, key flag. Run with deps/venv/bin/python.
@@ -85,7 +85,7 @@ def rrset_for(r, owner, zone):
 
 def case(r):
     alg = r.choice([8, 8, 10, 13, 13, 15, 15])
-    bits = r.choice([1024, 2048, 2048, 3072, 4096]) if alg in (8, 10) else 0
+    bits = r.choice([1024, 1100, 2048, 2048, 2051, 3072, 4096]) if alg in (8, 10) else 0
     e = r.choice([65537, 65537, 3]) if alg in (8, 10) else 0
     zone = dns.name.from_text(r.choice(["example.com.", "a.b.example.org.", "net.", "Example.NET.", "."]))
     ksk = key(r, alg, bits, e)

@@ -57,7 +57,8 @@ No allocation anywhere: the caller owns every buffer (`dns_index_len()`,
   trusting Lean's compiler too); for the other 12 (the four decoder-step laws, `cmp_trans`,
   six lex-step laws, `serial_rfc1982`) `bv_decide` stops at a "potentially spurious
   counterexample" (its abstraction, not a refutation): those rest on Clever's kernel alone.
-  None disagree.
+  None disagree. Why `bv_decide` abstracts those I have not determined (several have no
+  width conversions in them, so it is not only conversions).
 - **Differential.** The parser against an independent Python model (exactly, error code
   and position included), natively, under ASan/UBSan and in both Wasm builds; against
   hickory-proto, ldns, libknot and c-ares where they and the model both accept. DNSSEC
@@ -69,11 +70,14 @@ No allocation anywhere: the caller owns every buffer (`dns_index_len()`,
 ## Building and testing
 
 ```
-tools/pin_compiler.sh            # the compiler (cleverlang feat-zstd-noabort), into deps/clever
-python3 -m venv deps/venv && deps/venv/bin/pip install cryptography==46.0.3 dnspython==2.8.0
+tools/fetch_deps.sh              # the pinned compiler, the Python venv, the ldns / c-ares tarballs
 tests/run.sh                     # the gate (heavy steps take the host lock, tools/heavy.sh)
 tests/run.sh --full              # 210,000 parser cases with the reference libraries
 tools/heavy.sh bench/run.sh build && tools/heavy.sh bench/run.sh run 15
 ```
 
-Needs clang, node, python3, cargo, wabt, Homebrew's ldns, knot, gnutls and openssl@3.
+Needs clang, node, python3, cargo, curl, Homebrew's cmake, wabt, ldns, knot, gnutls and openssl@3.
+
+Under ASan/UBSan in the reference comparison: Clever, ldns and c-ares (built from source by
+`bench/build_refs.sh san`). hickory-proto is linked as a release staticlib and libknot is
+Homebrew's build, so neither is sanitized.

@@ -29,16 +29,17 @@ private inline fun window(k: &Array<U64, 4>, i: U32): U64 {
   x
 }
 
-// [d] p for the digit of the window bits x from the table of p (crypto's `lookup`, every
-// entry read; the digit's magnitude computed from the six window bits with wrapping
-// arithmetic: crypto's `x + 1` is an overflow site to the prover)
+// [d] p for the digit of the window bits x from the table of p (the digit's magnitude
+// computed from the six window bits with wrapping arithmetic: crypto's `x + 1` is an
+// overflow site to the prover). Verification's scalars and points are public, so the entry
+// is read directly, not by crypto's constant-time scan of all sixteen.
 private inline fun lookup(t: &Array<P256.Point, 16>, x: U64): P256.Point {
   val neg = ((x >> 5) & 1u64) == 1u64
   val h = ((x & 63u64) +% 1u64) >> 1
   val mag = select(neg, 32u64 -% h, h)
-  var r = P256.IDENTITY
-  for (i in 0u64 until 16u64) { r = P256.choose(i +% 1u64 == mag, t[i], r) }
-  P256.Point(r.x, P256Fp.choose(neg, P256Fp.neg(r.y), r.y), r.z)
+  if (mag == 0u64) { return P256.IDENTITY }
+  val r = t[(mag -% 1u64) & 15u64]
+  if (neg) { P256.Point(r.x, P256Fp.neg(r.y), r.z) } else { r }
 }
 
 // [k1] p + [k2] q (crypto's mul2, interleaved signed windows)
