@@ -84,7 +84,8 @@ fun checkProps(t: &Array<U64, 8192>, r: U64, isEE: Bool, subCa: U64, now: U64, p
     // critical, without anyExtendedKeyUsage
     if ((fl & F_EKU) == 0u64 || (fl & (F_EKU_CRIT | F_EKU_ANY)) != 0u64) { return E_EKU }
   }
-  if (!isEE && (fl & F_KU) != 0u64 && (t[(((r) +% (C_KU)) & 8191u64)] & KU_KEY_CERT_SIGN) == 0u64) { return E_KU_CERTSIGN }
+  // a CA's keyUsage is present and asserts keyCertSign (RFC 5280 §4.2.1.3, §6.1.4 (n))
+  if (!isEE && ((fl & F_KU) == 0u64 || (t[(((r) +% (C_KU)) & 8191u64)] & KU_KEY_CERT_SIGN) == 0u64)) { return E_KU_CERTSIGN }
   if (!isEE && (fl & F_BC_CRIT) == 0u64) { return E_EXT_VALUE }        // a CA's basicConstraints is critical
   if (isEE && t[(((r) +% (C_KEY_ALG)) & 8191u64)] == KEY_NONE) { return E_BAD_KEY }
   // key identifiers (RFC 5280 §4.2.1.1, §4.2.1.2): a CA has a subjectKeyIdentifier, a
@@ -95,7 +96,7 @@ fun checkProps(t: &Array<U64, 8192>, r: U64, isEE: Bool, subCa: U64, now: U64, p
 }
 
 // A trust anchor usable at `now`: valid then; a v3 anchor is a CA (critical
-// basicConstraints with cA), has a subjectKeyIdentifier and no extKeyUsage (CABF
+// basicConstraints with cA, keyUsage with keyCertSign), has a subjectKeyIdentifier and no extKeyUsage (CABF
 // 7.1.2.1.2), and an authorityKeyIdentifier only with keyIdentifier alone, equal to the
 // subjectKeyIdentifier when self-issued (CABF 7.1.2.1.3)
 fun anchorOk(ab: &Bytes, t: &Array<U64, 8192>, a: U64, now: U64): U64 {
@@ -108,7 +109,7 @@ fun anchorOk(ab: &Bytes, t: &Array<U64, 8192>, a: U64, now: U64): U64 {
   if ((fl & F_V1) != 0u64) { return X509_OK }
   if ((fl & F_CA) == 0u64) { return E_EE_AS_CA }
   if ((fl & F_BC_CRIT) == 0u64) { return E_EXT_VALUE }
-  if ((fl & F_KU) != 0u64 && (t[(((a) +% (C_KU)) & 8191u64)] & KU_KEY_CERT_SIGN) == 0u64) { return E_KU_CERTSIGN }
+  if ((fl & F_KU) == 0u64 || (t[(((a) +% (C_KU)) & 8191u64)] & KU_KEY_CERT_SIGN) == 0u64) { return E_KU_CERTSIGN }
   if ((fl & F_EKU) != 0u64) { return E_EKU }
   if ((fl & F_SKI) == 0u64) { return E_KEY_ID }
   if ((fl & F_AKI) != 0u64) {
@@ -185,6 +186,9 @@ private fun pathSig(cb: &Bytes, ab: &Bytes, t: &Array<U64, 8192>, s: &mut Array<
 // RFC 5280 §6.1.3 (b)). X509_OK, E_PENDING_PQ, or the error.
 private fun tryAnchor(cb: &Bytes, ab: &Bytes, t: &Array<U64, 8192>, s: &mut Array<U64, 512>, nc: &mut Array<U64, 1>, d: U64, a: U64, flags: U64): U64 {
   s[S_NPEND] = 0u64
+  // the anchor's own pathLenConstraint bounds the non-self-issued intermediates under it
+  // (as OpenSSL and Go apply it; webpki ignores an anchor's basicConstraints)
+  if (!pathLenOk(subCaBelow(t, s, d +% 1u64), t[((((a & 127u64) *% 64u64) +% C_PATHLEN) & 8191u64)])) { return E_PATHLEN }
   var pending = false
   var key = a
   for (kk in 0u64 until 8u64) {

@@ -221,16 +221,32 @@ path fails, the error of the deepest failing attempt is returned (webpki's
 
 ### 5.6 Deliberate differences from rustls-webpki
 
-| here | webpki | why |
-|---|---|---|
-| issuer keyUsage without keyCertSign rejected | ignored | RFC 5280 §6.1.4 (n) |
-| proper directoryName constraints | any excluded DN constraint rejects all; permitted never matches | RFC 5280 §4.2.1.10 |
-| non-minimal / negative-zero INTEGERs, BOOLEAN not `FF`, DEFAULT encoded, trailing bits | some accepted | DER (X.690 §10-11) |
-| GeneralizedTime before 2050 rejected | accepted | RFC 5280 §4.1.2.5 |
-| pathLen without cA, NC on a non-CA, empty EKU/SAN/NC | partially | RFC 5280 §4.2.1 |
+Each row is a rule a CA must follow under RFC 5280 or the CA/Browser Forum Baseline
+Requirements that webpki does not check; clever-x509 does, so a certificate that breaks
+it is refused. x509-limbo expects the refusal in every row that it tests.
 
-Every one of these is a policy row in the differential harness: a divergence in one of
-these rows is classified as *intended*, never silently ignored.
+| here | webpki | source |
+|---|---|---|
+| a CA's keyUsage must be present and assert keyCertSign | KU ignored | RFC 5280 §4.2.1.3, §6.1.4 (n) |
+| pathLenConstraint only with keyCertSign; keyCertSign only with cA | not checked | §4.2.1.9 |
+| a CA's basicConstraints must be critical; a CA's subject non-empty | not checked | §4.2.1.9, §4.1.2.6 |
+| SKI in every CA, AKI keyIdentifier in every certificate not self-issued | not checked | §4.2.1.1, §4.2.1.2 |
+| trust anchors: valid at `now`, CA, unknown critical extensions refused, no EKU, pathLen applied, CABF AKI rules | only subject, key, NC used | §6.1 inputs as OpenSSL and Go apply them; CABF 7.1.2.1 |
+| the end entity: extKeyUsage present, non-critical, without anyExtendedKeyUsage | EKU optional | CABF 7.1.2.7.6, 7.1.2.7.10 |
+| the end entity's key: one this verifier supports (no DSA, P-192, RSA < 2048 or not a multiple of 8) | not checked | CABF 6.1.5 |
+| serial numbers positive (path certificates) | lenient | §4.1.2.2 |
+| no '_' in DNS names; no leading '.' in a dNSName constraint | allowed | §4.2.1.6, §4.2.1.10 |
+| critical SAN only with an empty subject; nameConstraints only in a CA | not checked | §4.2.1.6, §4.2.1.10 |
+| proper directoryName constraints | any excluded DN constraint rejects all; permitted never matches | §4.2.1.10 |
+| non-minimal / negative-zero INTEGERs, BOOLEAN not `FF`, DEFAULT encoded, trailing bits | some accepted | DER (X.690 §10-11) |
+| GeneralizedTime before 2050 rejected | accepted | §4.1.2.5 |
+| policyConstraints refused (policies are not processed) | refused when critical | §4.2.1.11 |
+| non-critical nameConstraints accepted and enforced | same | CABF (RFC 5280 says critical) |
+
+Where limbo holds one certificate to two profiles with opposite answers, clever-x509
+follows the CA/Browser Forum one. The rules most likely to refuse a certificate a lenient
+verifier accepts are the leading-'.' constraint (common in private CAs, refused by RFC
+5280 and by limbo) and the end-entity EKU requirement.
 
 ## 6. Signatures (sig.clv, rsa.clv, p256.clv, ed25519.clv)
 

@@ -96,10 +96,10 @@ step "differential: OpenSSL 4.1.0, rustls-webpki, Go crypto/x509"
 tools/heavy.sh bench/rust/build.sh out/rust > /dev/null
 (cd tests/diff/go && go build -o "../../../$OUT/gox509" .)
 clang -O2 -w -I "$OUT" -I tests/c -I tests/diff -I bench/rust -I "$O/include" tests/c/diff.c tests/diff/ossl.c "$OUT/x509.c" \
-  out/rust/libwebpki_shim.a -L"$O/lib" -lcrypto -Wl,-rpath,"$O/lib" -framework Security -framework CoreFoundation -o "$OUT/diff"
+  out/rust/libwebpki_shim.a -L"$O/lib" -lcrypto -Wl,-rpath,"$O/lib" -framework Security -framework CoreFoundation -o "$OUT/diffdrv"
 mkdir -p out/diff
 for set in limbo fuzz; do
-  tools/heavy.sh "$OUT/diff" "$OUT/$set.bin" > out/diff/$set.tsv 2> /dev/null
+  tools/heavy.sh "$OUT/diffdrv" "$OUT/$set.bin" > out/diff/$set.tsv 2> /dev/null
   "$OUT/gox509" "$OUT/$set.bin" > out/diff/$set.go.txt
   python3 -I tests/diff/report.py out/diff/$set.tsv out/diff/$set.go.txt $([[ $set == limbo ]] && echo --expected) > out/diff/$set.report.txt
   python3 -I tests/diff/alone.py out/diff/$set.tsv out/diff/$set.go.txt tests/diff/accept-alone.txt || fail "$set: clever-x509 accepts what OpenSSL, webpki and Go all reject"

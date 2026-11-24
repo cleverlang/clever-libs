@@ -649,6 +649,9 @@ fun certParse(b: &Bytes, at: U64, len: U64, t: &mut Array<U64, 8192>, base: U64,
   if (!subjectEmpty && (fl & F_SAN_CRIT) != 0u64) { return E_EXT_VALUE }
   // keyCertSign only with cA TRUE (§4.2.1.9)
   if ((fl & F_KU) != 0u64 && (t[(((base) +% (C_KU)) & 8191u64)] & KU_KEY_CERT_SIGN) != 0u64 && (fl & F_CA) == 0u64) { return E_EXT_VALUE }
+  // pathLenConstraint only with keyCertSign asserted (§4.2.1.9)
+  if (t[(((base) +% (C_PATHLEN)) & 8191u64)] != NO_PATHLEN &&
+      ((fl & F_KU) == 0u64 || (t[(((base) +% (C_KU)) & 8191u64)] & KU_KEY_CERT_SIGN) == 0u64)) { return E_EXT_VALUE }
   // nameConstraints only in a CA certificate (§4.2.1.10)
   if ((fl & F_NC) != 0u64 && (fl & F_CA) == 0u64) { return E_EXT_VALUE }
   // self-issued
