@@ -14,8 +14,10 @@
 #  2. wasm: both builds (tools/build_wasm.sh)
 #  3. parser: tests/difftest.py against the model (C -O2, ASan/UBSan, both Wasm builds),
 #     with the encoder's round trip on every accepted message
-#  4. DNSSEC: signatures (tests/dnssec_test.py), denial (tests/denial_test.py), chains
-#     (tests/chain_test.py), the name order (tests/name_test.py), each native and ASan
+#  4. DNSSEC: the RFCs' own examples (tests/rfc_vectors.py, tests/rfc_denial_test.py),
+#     signatures (tests/dnssec_test.py), denial (tests/denial_test.py), chains
+#     (tests/chain_test.py), each native, ASan/UBSan and both Wasm modules; the name order
+#     (tests/name_test.py)
 #  5. dist/ is what tools/dist.sh makes of the sources now, and builds on its own with
 #     -Wall -Werror (tests/c/smoke.c)
 #
@@ -63,16 +65,18 @@ if [[ $full == 1 ]]; then
     [[ ${PIPESTATUS[0]} == 0 ]] || fail "difftest seed $seed"
   done
 else
-  tools/heavy.sh python3 -I tests/difftest.py --n 20000 --seed 1 --san --wasm $W | sed 's/^/   /'
+  tools/heavy.sh python3 -I tests/difftest.py --n 20000 --seed 1 --san --wasm $W --refs | sed 's/^/   /'
   [[ ${PIPESTATUS[0]} == 0 ]] || fail "difftest"
 fi
 
-step "DNSSEC"
+step "DNSSEC (native, ASan/UBSan, both Wasm modules)"
 k=$([[ $full == 1 ]] && echo 4 || echo 1)
 tools/heavy.sh bash -c "
-  $PY -I tests/dnssec_test.py --n $((150 * k)) --seed 1 --san &&
-  $PY -I tests/denial_test.py --n $((1000 * k)) --seed 1 --san &&
-  $PY -I tests/chain_test.py --n $((20 * k)) --seed 1 --san &&
+  $PY -I tests/rfc_vectors.py --wasm $W &&
+  $PY -I tests/rfc_denial_test.py --wasm $W &&
+  $PY -I tests/dnssec_test.py --n $((150 * k)) --seed 1 --san --wasm $W &&
+  $PY -I tests/denial_test.py --n $((1000 * k)) --seed 1 --san --wasm $W &&
+  $PY -I tests/chain_test.py --n $((20 * k)) --seed 1 --san --wasm $W &&
   python3 -I tests/name_test.py --n $((100000 * k)) --seed 1" | sed 's/^/   /'
 [[ ${PIPESTATUS[0]} == 0 ]] || fail "DNSSEC tests"
 
