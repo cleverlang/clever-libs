@@ -206,12 +206,14 @@ is one of these, and the differential fuzzer checks that:
 6. **Not supported** (a distinct error): arithmetic coding, lossless and hierarchical
    frames, 12-bit samples, CMYK/YCCK, DNL.
 
-The fuzzer's tally shows which rules fire: of 20,000 mutated streams, 2,302 decoded
-identically in both, 11,830 were rejected by both, 5,084 were rejected by Clever where
-libjpeg-turbo warned and recovered, and 781 where libjpeg-turbo decoded silently (zero
-quantizers 429, unsupported frames 150, runs past the block 116, extra bytes 68, scan
-header order 10, EOBn symbols in sequential scans 7, progression 1). None was decoded by
-Clever and rejected by libjpeg-turbo, and no pair of decodes differed.
+The fuzzer's tally shows which rules fire: of the gate's 30,000 mutated streams, 3,339
+decoded identically in both (7 of them with a libjpeg-turbo warning), 17,894 were rejected
+by both, 7,575 were rejected by Clever where libjpeg-turbo warned and recovered, and 1,191
+where libjpeg-turbo decoded silently (by error code: zero quantizers 683, unsupported
+frames 211, runs past the block 168, extra bytes 96, scan header fields 18, invalid
+codewords 12, and one each of segment length, Huffman table and scan order). One stream
+was skipped for its size. None was decoded by Clever and rejected by libjpeg-turbo, and no
+pair of decodes differed.
 
 ## What is proven, what is tested
 
