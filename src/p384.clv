@@ -29,16 +29,17 @@ private inline fun window384(k: &Array<U64, 6>, i: U32): U64 {
   x
 }
 
-// [d] p for the digit of the window bits x from the table of p (crypto's `lookup`, every
-// entry read; the digit's magnitude computed from the six window bits with wrapping
-// arithmetic: crypto's `x + 1` is an overflow site to the prover)
+// [d] p for the digit of the window bits x from the table of p (crypto's `lookup`, with
+// the digit's magnitude computed with wrapping arithmetic: crypto's `x + 1` is an overflow
+// site to the prover)
 private inline fun lookup384(t: &Array<P384.Point, 16>, x: U64): P384.Point {
+  // public scalars (verification): the entry is read directly, not by a scan of all 16
   val neg = ((x >> 5) & 1u64) == 1u64
   val h = ((x & 63u64) +% 1u64) >> 1
-  val mag = select(neg, 32u64 -% h, h)
-  var r = P384.IDENTITY
-  for (i in 0u64 until 16u64) { r = P384.choose(i +% 1u64 == mag, t[i], r) }
-  P384.Point(r.x, P384Fp.choose(neg, P384Fp.neg(r.y), r.y), r.z)
+  val mag = if (neg) { 32u64 -% h } else { h }
+  if (mag == 0u64) { return P384.IDENTITY }
+  val e = t[(mag -% 1u64) & 15u64]
+  if (neg) { P384.Point(e.x, P384Fp.neg(e.y), e.z) } else { e }
 }
 
 // [k1] p + [k2] q (crypto's mul2, interleaved signed windows)
