@@ -22,9 +22,10 @@ pub unsafe extern "C" fn rust_png_decode(src: *const u8, n: usize, out: *mut u8,
 pub unsafe extern "C" fn rust_png_encode(px: *const u8, n: usize, w: u32, h: u32, ct: u32, d: u32, fast: u32,
                                          out: *mut u8, cap: usize) -> usize {
     let px = slice::from_raw_parts(px, n);
-    let mut v = Vec::with_capacity(cap);
+    let out = slice::from_raw_parts_mut(out, cap);
+    let mut cur = Cursor::new(out);
     {
-        let mut enc = png::Encoder::new(&mut v, w, h);
+        let mut enc = png::Encoder::new(&mut cur, w, h);
         enc.set_color(match ct { 0 => png::ColorType::Grayscale, 2 => png::ColorType::Rgb, 3 => png::ColorType::Indexed,
                                  4 => png::ColorType::GrayscaleAlpha, _ => png::ColorType::Rgba });
         enc.set_depth(match d { 1 => png::BitDepth::One, 2 => png::BitDepth::Two, 4 => png::BitDepth::Four,
@@ -34,9 +35,7 @@ pub unsafe extern "C" fn rust_png_encode(px: *const u8, n: usize, w: u32, h: u32
         if wr.write_image_data(px).is_err() { return 0; }
         if wr.finish().is_err() { return 0; }
     }
-    if v.len() > cap { return 0; }
-    slice::from_raw_parts_mut(out, v.len()).copy_from_slice(&v);
-    v.len()
+    cur.position() as usize
 }
 
 /// flate2 (its default miniz_oxide backend): a zlib stream into out.
@@ -59,12 +58,10 @@ pub unsafe extern "C" fn rust_flate2_inflate(src: *const u8, n: usize, out: *mut
 #[no_mangle]
 pub unsafe extern "C" fn rust_flate2_deflate(src: *const u8, n: usize, level: u32, out: *mut u8, cap: usize) -> usize {
     let src = slice::from_raw_parts(src, n);
-    let mut e = flate2::write::ZlibEncoder::new(Vec::with_capacity(cap), flate2::Compression::new(level));
+    let out = slice::from_raw_parts_mut(out, cap);
+    let mut e = flate2::write::ZlibEncoder::new(Cursor::new(out), flate2::Compression::new(level));
     if e.write_all(src).is_err() { return 0; }
-    let v = match e.finish() { Ok(v) => v, Err(_) => return 0 };
-    if v.len() > cap { return 0; }
-    slice::from_raw_parts_mut(out, v.len()).copy_from_slice(&v);
-    v.len()
+    match e.finish() { Ok(c) => c.position() as usize, Err(_) => 0 }
 }
 
 /// fdeflate: a zlib stream into out (its Decompressor, one shot).
@@ -87,8 +84,8 @@ pub unsafe extern "C" fn rust_fdeflate_inflate(src: *const u8, n: usize, out: *m
 #[no_mangle]
 pub unsafe extern "C" fn rust_fdeflate_deflate(src: *const u8, n: usize, out: *mut u8, cap: usize) -> usize {
     let src = slice::from_raw_parts(src, n);
-    let v = fdeflate::compress_to_vec(src);
-    if v.len() > cap { return 0; }
-    slice::from_raw_parts_mut(out, v.len()).copy_from_slice(&v);
-    v.len()
+    let out = slice::from_raw_parts_mut(out, cap);
+    let mut c = match fdeflate::Compressor::new(Cursor::new(out)) { Ok(c) => c, Err(_) => return 0 };
+    if c.write_data(src).is_err() { return 0; }
+    match c.finish() { Ok(w) => w.position() as usize, Err(_) => 0 }
 }

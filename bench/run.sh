@@ -43,5 +43,5 @@ tools/heavy.sh "$OUT/encbench" "$ROUNDS" "$MS" "${IMAGES[@]}"
 echo "== zlib"
 tools/heavy.sh "$OUT/zbench" "$ROUNDS" "$MS" "$OUT"/corpus/photo-1920x1080-rgb.png "$OUT"/corpus/ui-1920x1080-rgba.png "$OUT"/corpus/photo-3840x2160-rgba.png
 echo "== wasm (Node $(node --version))"
-tools/heavy.sh node bench/wasm/bench.mjs "$OUT/png.direct.wasm" "$OUT/png.llvm.wasm" "$ROUNDS" "$MS" "$OUT"/corpus/ui-1920x1080-rgba.png "$OUT"/corpus/photo-1920x1080-rgb.png "$OUT"/corpus/sprite-512x512-pal8.png
+tools/heavy.sh node --no-maglev bench/wasm/bench.mjs "$OUT/png.direct.wasm" "$OUT/png.llvm.wasm" "$ROUNDS" "$MS" "$OUT"/corpus/ui-1920x1080-rgba.png "$OUT"/corpus/photo-1920x1080-rgb.png "$OUT"/corpus/sprite-512x512-pal8.png
 echo "== load after: $(uptime | sed 's/.*averages: //')"

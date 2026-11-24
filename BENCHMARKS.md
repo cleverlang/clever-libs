@@ -25,12 +25,18 @@ listed.
   at the same time.
 - **Background load:** the host carried other sessions' light work. The load average was 4.15
   at the start and 3.06 at the end of the Round 1 run, 6.20 and 1.73 for Round 2, 3.65
-  and 1.90 for Round 3, and 3.63 and 1.96 for Round 4, on 18 cores.
+  and 1.90 for Round 3, 3.63 and 1.96 for Round 4, and 6.62 and 8.40 for Round 5, on 18 cores.
 - **Compiler:**
   - Rounds 1–3 use the same `clever` binary (sha256 `0fac8f23a1bf...`), so their
     differences come from the sources.
-  - Round 4 uses a newer one: cleverlang `feat/noabort-fact-engine` `caac42cb`, sha256
-    `1f1c3afda8fc...`. Round 4's section separates the two effects.
+  - Round 4 uses cleverlang `feat/noabort-fact-engine` `caac42cb`, sha256 `1f1c3afda8fc...`.
+    Round 4's section separates the two effects.
+  - Round 5 uses cleverlang `feat/noabort-fact-engine` `8fce958c`, sha256 `829a2617e62a...`.
+- **Rust encode / deflate harness (fixed in Round 5):** in Rounds 1–4, `bench/rust/src/lib.rs`
+  allocated a `Vec::with_capacity` and copied into the caller's buffer on each timed encode
+  and deflate call. Round 5 writes directly into `Cursor::new(out)` (zero allocation/copy),
+  and `bench/wasm/bench.mjs` verifies decoded pixel bytes match between the direct and LLVM
+  wasm modules (run under `node --no-maglev`).
 - **Adler-32:** Rust `png` 0.18.1 does not verify the zlib stream's Adler-32 (its default
   `ignore_adler32: true`). Clever always does, and so does libpng. On ui-1920x1080 that is
   0.53 ms of Clever's 2.2 ms decode.
@@ -167,7 +173,7 @@ R is 16 rows at 1 byte per pixel, 4 at 2–4 bytes, and 2 at 6 and 8 bytes.
 
 It keeps every guarantee:
 - 17 `@noabort(strict)` exports and no trap site;
-- 23 laws proven, including the new `avg_floor` for the vector Average;
+- 20 laws proven and 1 tested (`crc_seg_shift`), including the new `avg_floor` for the vector Average;
 - byte-exact libpng output on the corpus, which now has 540 images of Average/Paeth runs
   around each R, on 19,999 of 20,000 real PNGs, and on both wasm routes;
 - the differential fuzzer with no failure.
@@ -655,3 +661,191 @@ Median over 16 images: libpng / Clever 1.765 (range 1.14-5.11); Rust png / Cleve
 | decode | photo-1920x1080-rgb.png | 369 | 474 | 1.288 |
 | encode L6 | photo-1920x1080-rgb.png | 7 | 8 | 1.127 |
 | decode | sprite-512x512-pal8.png | 643 | 3,022 | 4.702 |
+
+## Round 5
+
+Target: close the remaining 7 decode losses against Rust `png` 0.18.1 (`fdeflate`) while
+keeping full Adler-32 + CRC-32 + palette bounds verification, eliminate the L6 photograph
+encode deficit against `libpng`, and enforce zero reachable wasm traps on both routes.
+
+What changed:
+- **Triple-literal Huffman table & spill-free `fastBlock`** (`src/huffdec.clv`,
+  `src/inflate.clv`):
+  - Packed up to three literals per 11-bit primary entry (`E_LIT_1`/`E_LIT_2`/`E_LIT_3` in
+    bits 6..7, bytes in bits 8..31; proven by new law `multi_literal_entry`), covering
+    88–89% of photograph/icon literals three at a time.
+  - Upgraded the primary distance table from 8 to 9 bits (`DIST_BITS = 9`, `INF_WS = 22,048`
+    bytes).
+  - Preloaded the next primary litlen entry `e` across iterations (before the refill, overlapping
+    table load with refill), unrolled up to 4 literal entries (up to 12 literals per refill),
+    and skipped the intermediate refill when a primary match immediately follows a literal
+    entry (≥ 45 bits remain, covering any primary length ≤ 16 plus any distance ≤ 28).
+  - Paired 8-byte loads/stores in `copyMatch` (`dist >= 16` -> `ldp`/`stp` on arm64 while
+    staying scalar 64-bit on direct wasm), specialized `dist == 1` RLE with
+    `0x0101010101010101` multiplication, outlined `copyMatchSlow` (`dist == 2..15`), and
+    kept `fastBlock` standalone (0 stack spills in the hot loop).
+- **4-way 64-byte `udotU8` Adler-32** (`src/checksum.clv`):
+  - `adlerChunk64` runs four independent 16-byte `udotU8` streams per 64 bytes (reducing once
+    per 5,504 bytes; bounds proven in `adler_chunk_lanes`), breaking the loop-carried `udot`
+    latency chain (~63 GB/s on M5 Max, cutting Adler-32 on `ui-1920` and `BS220` by ~3×).
+- **Direct-to-destination unfiltering & 8-row dual wavefronts** (`src/filter.clv`,
+  `src/expand.clv`, `src/decode.clv`):
+  - Non-interlaced `FMT_RAW` rows without bit padding reconstruct straight from `ws` into
+    `dst` (no in-place write + per-row `memcpy`), with 64-byte unrolled `upRowTo`, explicit
+    8-bit SIMD `predict16` in `paethRowTo` (3 and 4 bpp, avoiding clang's SLP lane-extract
+    penalty), fused 64-byte SIMD `copyCheckIdx8` for indexed filter-None rows, and 8-row dual
+    `Vec<U8, 16>` wavefronts (`wave8x4AvgTo`, `wave8x4PaethTo`) for 3- and 4-bpp Average/Paeth
+    runs (covering `photo-1920`'s 1,079 3-bpp Average rows).
+- **Faster filtered L6/L9 match finding & 0-trap Wasm block writer** (`src/match.clv`,
+  `src/deflate.clv`):
+  - Inlined 8-byte XOR match comparison in `longestMatch` (0 per-iteration bounds checks).
+  - For adaptive PNG-filtered streams (`filtered == true`, which discard matches ≤ 5 bytes),
+    `parseLazy` hashes 4 bytes (`hash4`/`insertPos4`) and seeds `prevLen >= 5` in
+    `longestMatch`, speeding up L6 photograph/icon encodes 3.5–4.5× while keeping outputs
+    smaller than `libpng` on 13 of 14 benchmark images (exception: `GluedPaper` +2.8%).
+  - Guarded `writeSymbols` offsets explicitly, eliminating the 3 reachable bounds checks in
+    direct wasm (`tools/wasm_traps.py` now reports 0 reachable trap checks on both direct and
+    LLVM wasm, gated in `tests/run.sh` alongside `tools/sites.py --target wasm` and
+    `--require-noabort` on both wasm routes).
+- **Benchmark harness fixes** (`bench/rust/src/lib.rs`, `bench/wasm/bench.mjs`, `bench/run.sh`):
+  - Rust encode/deflate now write directly into `Cursor::new(out)` (zero per-call `Vec`
+    allocation/copy); `bench/wasm/bench.mjs` verifies direct vs LLVM decoded bytes match and
+    runs under `node --no-maglev`.
+
+It keeps every guarantee:
+- 17 `@noabort(strict)` exports (`tests/noabort.expect`), 0 `unsafe`, `CLEVER_TV=strict`,
+  0 C trap sites, 0 wasm trap sites, 0 reachable wasm trap checks (direct and LLVM);
+- **21 laws proven** by the Clever kernel (including new `multi_literal_entry` and extended
+  `adler_chunk_lanes`) and 1 tested (`crc_seg_shift`);
+- full CRC-32, Adler-32, and palette bounds verification on every decode;
+- the full gate (`tests/run.sh`): checksums, inflate/deflate round-trips, libpng parity
+  (native and ASan/UBSan), differential fuzzing, both wasm routes (`node --no-maglev`),
+  byte-exact `dist/`, and `tests/unit/clever.lock`.
+
+### Decode, Round 4 → Round 5
+
+| Image | Clever MB/s, Round 4 | Round 5 | Round 5 / Round 4 | libpng / Clever, Round 4 | Round 5 | Rust png / Clever, Round 4 | Round 5 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| adam7-1920x1080-rgb.png | 536 | 630 | 1.18 | 1.765 | 2.107 | 1.016 | 1.182 |
+| gray16-1024x1024.png | 385 | 444 | 1.15 | 1.736 | 2.018 | 1.116 | 1.294 |
+| icon-256x256-rgba.png | 727 | 951 | 1.31 | 1.805 | 2.372 | 0.809 | 1.054 |
+| photo-1920x1080-rgb.png | 583 | 793 | 1.36 | 1.218 | 1.661 | 0.803 | 1.093 |
+| photo-3840x2160-rgba.png | 604 | 761 | 1.26 | 1.135 | 1.429 | 0.946 | 1.184 |
+| sprite-512x512-pal8.png | 4,484 | 5,241 | 1.17 | 5.114 | 6.040 | 0.896 | 1.047 |
+| ui-1920x1080-rgba.png | 4,181 | 5,326 | 1.27 | 1.397 | 1.821 | 0.887 | 1.148 |
+| ui-2560x1440-rgb.png | 3,527 | 4,368 | 1.24 | 1.342 | 1.695 | 0.879 | 1.093 |
+| Folder_512x512@2x.png | 999 | 1,227 | 1.23 | 1.428 | 1.790 | 1.245 | 1.552 |
+| beachball_albedo.png | 1,389 | 2,196 | 1.58 | 1.846 | 2.927 | 1.649 | 2.610 |
+| tap_sheet_sdf_4k.png | 2,177 | 2,558 | 1.18 | 1.974 | 2.372 | 1.376 | 1.638 |
+| Triangles.png | 2,882 | 4,395 | 1.52 | 1.815 | 2.793 | 1.551 | 2.396 |
+| GluedPaper_Textures_03.png | 1,216 | 1,684 | 1.38 | 1.755 | 2.463 | 1.617 | 2.248 |
+| Safari-Background_California-Dogface-Butterfly.661.png | 4,454 | 6,450 | 1.45 | 1.794 | 2.612 | 1.233 | 1.787 |
+| BS220_Stickers_StepTwo.png | 1,837 | 2,091 | 1.14 | 1.954 | 2.230 | 0.800 | 0.917 |
+| 2000011.png | 1,314 | 1,452 | 1.11 | 1.593 | 1.768 | 1.015 | 1.114 |
+
+- **vs Round 4:** every single image is 1.11–1.58× faster (even under higher background load:
+  6.62→8.40 vs 3.63→1.96).
+- **vs `libpng 1.6.59`:** faster on all 16 images (16W/0T/0L), 1.43–6.04×, median **2.230×**
+  (Round 4: 1.765×).
+- **vs Rust `png` 0.18.1 (`fdeflate`, which skips Adler-32):** **15 faster** (1.05–2.61×),
+  **0 ties**, **1 slower** (`BS220_Stickers_StepTwo.png` 0.917×, up from 0.800×; Clever still
+  checks Adler-32 + software slice-by-8 CRC-32 + palette bounds, totaling ~0.40 ms of its
+  5.56 ms decode). Median **1.184×** (Round 4: 7W/2T/7L, median 1.016×).
+- **Standalone inflate (with Adler-32):** faster than `zlib` (1.21–1.98×) and `flate2`
+  (1.88–2.54×) on all three streams, and ahead of `fdeflate` on all three (`photo-1920`
+  920 vs 900 MB/s = 1.021×; `ui-1920` 10,490 vs 7,789 MB/s = 1.347×; `photo-3840` 849 vs
+  837 MB/s = 1.014×).
+- **PNG encoding:**
+  - L6 vs `libpng`: **14W/0T/0L** (1.06–4.02×; photographs and icon jumped from 0.77–0.82×
+    to **3.50–3.87×**). Output is smaller than `libpng` on 13 of 14 images (`GluedPaper` is
+    2.8% larger at 9,129,820 vs 8,883,565 B).
+  - L6 vs Rust `png` Balanced (now writing via zero-copy `Cursor::new`): **12W/2T/0L**
+    (0.992–1.722×; `Safari` 0.992 and `ui-1920` 1.010 are ties), with smaller output on 12 of
+    14 images.
+  - L1 vs `libpng`: **14W/0T/0L** (1.47–5.59×).
+  - Standalone unfiltered `deflate` L6/L9 on photos stays 0.76–0.83× `zlib` (the 4-byte hash
+    only activates for PNG-filtered streams where matches ≤ 5 are discarded).
+- **Wasm (`node --no-maglev`):**
+  - LLVM route: `ui-1920` decode 3,111 → **3,351 MB/s** (+8%), `sprite` 3,022 → **3,185 MB/s**
+    (+5%), `photo-1920` decode 474 → **591 MB/s** (+25%), `photo-1920` L6 encode 8 → **38 MB/s**
+    (4.75×).
+  - Direct route: `ui-1920` decode 447 → **800 MB/s** (+79%), `sprite` 643 → **874 MB/s**
+    (+36%), `photo-1920` L6 encode 7 → **27 MB/s** (3.86×). `photo-1920` decode dips from
+    369 to **326 MB/s** (−12%) because `wave8x4AvgTo` uses 16-byte SIMD vectors that the
+    direct route scalarizes (a tradeoff accepted for the +36% native and +25% LLVM wasm gains).
+
+### Round 5 tables (bench/results/round5.txt)
+
+#### PNG decoding (MB/s of decoded bytes, stored layout)
+
+| Image | Size | Clever | libpng | Rust png | libpng / Clever time | Rust png / Clever time |
+|---|---|---:|---:|---:|---:|---:|
+| adam7-1920x1080-rgb.png | 1920x1080 | 630 | 300 | 532 | 2.107 | 1.182 |
+| gray16-1024x1024.png | 1024x1024 | 444 | 220 | 343 | 2.018 | 1.294 |
+| icon-256x256-rgba.png | 256x256 | 951 | 402 | 900 | 2.372 | 1.054 |
+| photo-1920x1080-rgb.png | 1920x1080 | 793 | 477 | 727 | 1.661 | 1.093 |
+| photo-3840x2160-rgba.png | 3840x2160 | 761 | 531 | 642 | 1.429 | 1.184 |
+| sprite-512x512-pal8.png | 512x512 | 5,241 | 868 | 4,999 | 6.040 | 1.047 |
+| ui-1920x1080-rgba.png | 1920x1080 | 5,326 | 2,949 | 4,639 | 1.821 | 1.148 |
+| ui-2560x1440-rgb.png | 2560x1440 | 4,368 | 2,583 | 3,983 | 1.695 | 1.093 |
+| Folder_512x512@2x.png | 1024x1024 | 1,227 | 687 | 791 | 1.790 | 1.552 |
+| beachball_albedo.png | 4096x2048 | 2,196 | 750 | 842 | 2.927 | 2.610 |
+| tap_sheet_sdf_4k.png | 5325x4096 | 2,558 | 1,079 | 1,560 | 2.372 | 1.638 |
+| Triangles.png | 3841x2161 | 4,395 | 1,576 | 1,839 | 2.793 | 2.396 |
+| GluedPaper_Textures_03.png | 3000x4500 | 1,684 | 685 | 748 | 2.463 | 2.248 |
+| Safari-Background_California-Dogface-Butterfly.661.png | 6000x6000 | 6,450 | 2,469 | 3,600 | 2.612 | 1.787 |
+| BS220_Stickers_StepTwo.png | 2936x3962 | 2,091 | 940 | 2,276 | 2.230 | 0.917 |
+| 2000011.png | 3840x2160 | 1,452 | 824 | 1,304 | 1.768 | 1.114 |
+
+Median over 16 images: libpng / Clever 2.230 (range 1.43-6.04); Rust png / Clever 1.184 (range 0.92-2.61). Above 1: Clever faster.
+
+#### PNG encoding (MB/s of raw image bytes; output size)
+
+| Image | Clever L6 | libpng L6 | Rust png Balanced | Clever L1 | libpng L1 | Rust png Fast | libpng / Clever (L6) | libpng / Clever (L1) | Rust Balanced / Clever L6 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| adam7-1920x1080-rgb.png | 47 MB/s, 2,699,591 B | 13 MB/s, 2,703,548 B | 32 MB/s, 2,981,689 B | 171 MB/s, 3,195,447 B | 113 MB/s, 3,195,573 B | 1001 MB/s, 3,039,919 B | 3.501 | 1.514 | 1.470 |
+| gray16-1024x1024.png | 78 MB/s, 1,491,108 B | 25 MB/s, 1,493,160 B | 46 MB/s, 1,527,126 B | 125 MB/s, 1,525,749 B | 74 MB/s, 1,532,501 B | 699 MB/s, 1,694,077 B | 3.139 | 1.677 | 1.722 |
+| icon-256x256-rgba.png | 47 MB/s, 115,138 B | 13 MB/s, 115,303 B | 31 MB/s, 129,138 B | 168 MB/s, 136,793 B | 114 MB/s, 136,974 B | 1178 MB/s, 124,538 B | 3.534 | 1.474 | 1.515 |
+| photo-1920x1080-rgb.png | 46 MB/s, 2,699,591 B | 13 MB/s, 2,703,548 B | 31 MB/s, 2,981,689 B | 168 MB/s, 3,195,447 B | 112 MB/s, 3,195,573 B | 992 MB/s, 3,039,919 B | 3.522 | 1.506 | 1.484 |
+| photo-3840x2160-rgba.png | 40 MB/s, 13,965,757 B | 10 MB/s, 13,986,854 B | 24 MB/s, 15,267,623 B | 168 MB/s, 16,538,946 B | 110 MB/s, 16,563,041 B | 908 MB/s, 15,077,147 B | 3.868 | 1.543 | 1.684 |
+| ui-1920x1080-rgba.png | 137 MB/s, 237,566 B | 95 MB/s, 238,553 B | 135 MB/s, 254,237 B | 773 MB/s, 441,253 B | 244 MB/s, 441,889 B | 1690 MB/s, 1,605,857 B | 1.436 | 3.156 | 1.010 |
+| ui-2560x1440-rgb.png | 153 MB/s, 360,821 B | 78 MB/s, 389,192 B | 111 MB/s, 399,354 B | 683 MB/s, 690,864 B | 227 MB/s, 691,875 B | 1376 MB/s, 2,722,359 B | 1.955 | 3.022 | 1.377 |
+| Folder_512x512@2x.png | 41 MB/s, 496,767 B | 25 MB/s, 516,683 B | 36 MB/s, 520,936 B | 336 MB/s, 696,894 B | 146 MB/s, 697,860 B | 954 MB/s, 714,528 B | 1.659 | 2.309 | 1.155 |
+| beachball_albedo.png | 95 MB/s, 1,635,054 B | 53 MB/s, 1,677,397 B | 85 MB/s, 1,686,356 B | 573 MB/s, 2,405,203 B | 197 MB/s, 2,408,728 B | 1196 MB/s, 2,223,254 B | 1.800 | 2.921 | 1.123 |
+| tap_sheet_sdf_4k.png | 470 MB/s, 572,722 B | 152 MB/s, 577,091 B | 398 MB/s, 588,740 B | 1088 MB/s, 810,522 B | 241 MB/s, 811,044 B | 3065 MB/s, 1,043,549 B | 3.096 | 4.489 | 1.180 |
+| Triangles.png | 658 MB/s, 446,773 B | 164 MB/s, 488,160 B | 496 MB/s, 455,798 B | 1424 MB/s, 719,044 B | 255 MB/s, 781,495 B | 2165 MB/s, 777,796 B | 4.018 | 5.593 | 1.327 |
+| GluedPaper_Textures_03.png | 34 MB/s, 9,129,820 B | 32 MB/s, 8,883,565 B | 30 MB/s, 8,612,638 B | 300 MB/s, 10,767,475 B | 147 MB/s, 10,783,431 B | 845 MB/s, 19,429,674 B | 1.056 | 2.030 | 1.146 |
+| Safari-Background_California-Dogface-Butterfly.661.png | 667 MB/s, 1,065,054 B | 216 MB/s, 1,073,378 B | 671 MB/s, 1,033,529 B | 1600 MB/s, 2,075,824 B | 303 MB/s, 2,078,858 B | 2264 MB/s, 1,952,429 B | 3.086 | 5.271 | 0.992 |
+| 2000011.png | 194 MB/s, 5,753,270 B | 79 MB/s, 5,782,860 B | 130 MB/s, 5,936,127 B | 586 MB/s, 6,890,530 B | 188 MB/s, 6,887,586 B | 1516 MB/s, 7,018,311 B | 2.455 | 3.112 | 1.486 |
+
+#### Inflate (MB/s of output; the images' zlib streams)
+
+| Stream of | Bytes | Clever | zlib 1.2.12 | flate2 | fdeflate | zlib / Clever | flate2 / Clever | fdeflate / Clever |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| photo-1920x1080-rgb.png | 6,221,880 | 920 | 667 | 463 | 900 | 1.376 | 1.986 | 1.021 |
+| ui-1920x1080-rgba.png | 8,295,480 | 10,490 | 5,321 | 4,130 | 7,789 | 1.975 | 2.540 | 1.347 |
+| photo-3840x2160-rgba.png | 33,179,760 | 849 | 701 | 452 | 837 | 1.213 | 1.876 | 1.014 |
+
+#### Deflate (MB/s of input; output bytes; the images' filtered data)
+
+| Data of | Level | Clever | zlib 1.2.12 | flate2 | fdeflate (one mode) | zlib / Clever time |
+|---|---:|---:|---:|---:|---:|---:|
+| photo-1920x1080-rgb.png | 1 | 186.6 MB/s, 3,195,390 B | 170.7 MB/s, 3,190,848 B | 230.7 MB/s, 3,105,283 B | 1476 MB/s, 3,039,862 B | 1.094 |
+| photo-1920x1080-rgb.png | 6 | 17.4 MB/s, 2,974,082 B | 22.6 MB/s, 2,975,222 B | 31.5 MB/s, 2,981,632 B | - | 0.770 |
+| photo-1920x1080-rgb.png | 9 | 17.0 MB/s, 2,974,082 B | 22.3 MB/s, 2,975,222 B | 31.3 MB/s, 2,981,632 B | - | 0.762 |
+| ui-1920x1080-rgba.png | 1 | 1224.5 MB/s, 441,196 B | 611.6 MB/s, 441,196 B | 1630.8 MB/s, 463,514 B | 2214 MB/s, 1,605,519 B | 2.005 |
+| ui-1920x1080-rgba.png | 6 | 141.9 MB/s, 237,757 B | 125.1 MB/s, 237,757 B | 140.6 MB/s, 254,201 B | - | 1.137 |
+| ui-1920x1080-rgba.png | 9 | 12.0 MB/s, 210,565 B | 12.0 MB/s, 210,571 B | 47.3 MB/s, 227,658 B | - | 1.003 |
+| photo-3840x2160-rgba.png | 1 | 182.7 MB/s, 16,538,889 B | 160.9 MB/s, 16,538,768 B | 215.6 MB/s, 16,171,855 B | 1245 MB/s, 15,077,090 B | 1.133 |
+| photo-3840x2160-rgba.png | 6 | 13.4 MB/s, 15,241,554 B | 16.3 MB/s, 15,246,596 B | 24.5 MB/s, 15,267,566 B | - | 0.825 |
+| photo-3840x2160-rgba.png | 9 | 12.7 MB/s, 15,231,230 B | 15.5 MB/s, 15,236,784 B | 22.7 MB/s, 15,256,333 B | - | 0.822 |
+
+#### WebAssembly: `clever wasm --direct` against the LLVM route (Node/V8 `--no-maglev`)
+
+| Workload | Image | direct MB/s | LLVM MB/s | direct / LLVM time |
+|---|---|---:|---:|---:|
+| decode | ui-1920x1080-rgba.png | 800 | 3,351 | 4.204 |
+| encode L6 | ui-1920x1080-rgba.png | 46 | 103 | 2.222 |
+| decode | photo-1920x1080-rgb.png | 326 | 591 | 1.795 |
+| encode L6 | photo-1920x1080-rgb.png | 27 | 38 | 1.438 |
+| decode | sprite-512x512-pal8.png | 874 | 3,185 | 3.647 |

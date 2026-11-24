@@ -18,8 +18,8 @@ package png
 //                 IDAT data made contiguous (more than one IDAT), then the inflated image
 //                 data plus INF_SLACK, so the inflater's fast loop runs to its end
 
-const D_PAL: U64 = 20032u64
-const D_VAR: U64 = 21056u64
+const D_PAL: U64 = 22080u64
+const D_VAR: U64 = 23104u64
 const INF_SLACK: U64 = 640u64
 
 // The workspace layout of an image (info) in a format: L = (rgba row, idat, filtered, end)
@@ -89,8 +89,34 @@ fun rowsPlain(dst: &mut Bytes, ws: &mut Bytes, g: Geo, filt: U64, fmt: U64): U64
   val padMask = if (used == 0u64) { 255u8 } else { (0xFF00u64 >> used).truncU8() }
   var at = filt
   var o = 0u64
-  // rows before `done` were reconstructed by waveRows (runs of Average/Paeth rows)
+  // rows before `done` were reconstructed by waveRows / waveRowsTo (runs of Average/Paeth rows)
   var done = 0u64
+  if (fmt == FMT_RAW && padMask == 255u8) {
+    for (y in 0u64 until g.h) {
+      if (at > ws.len || rb + 1u64 > ws.len - at) { return ERR_IMAGE_SIZE }
+      if (o > dst.len || rb > dst.len - o) { return ERR_DST_TOO_SMALL }
+      val ft = ws[at].toU64()
+      if (ft > 4u64) { return ERR_FILTER_TYPE }
+      if (y >= done && ft == 0u64 && checkIdx && g.d == 8u64) {
+        if (copyCheckIdx8(dst, o, ws, at + 1u64, rb, g.nPal)) { return ERR_PALETTE_INDEX }
+      } else {
+        if (y >= done) {
+          val k = if (y > 0u64 && (ft == 3u64 || ft == 4u64)) {
+            waveRowsTo(dst, o, ws, at + 1u64, rb + 1u64, rb, g.bpp, g.h -% y)
+          } else { 0u64 }
+          if (k > 0u64) { done = y +% k }
+          else {
+            val prev = if (y == 0u64 || o < rb) { o } else { o - rb }
+            unfilterRowTo(dst, o, prev, ws, at + 1u64, rb, g.bpp, ft, y == 0u64)
+          }
+        }
+        if (checkIdx && badIndex(dst.sub(o, rb), w, g.d, g.nPal)) { return ERR_PALETTE_INDEX }
+      }
+      o = o + rb
+      at = at + 1u64 + rb
+    }
+    return 0u64
+  }
   for (y in 0u64 until g.h) {
     if (at > ws.len || rb + 1u64 > ws.len - at) { return ERR_IMAGE_SIZE }
     if (o > dst.len || orb > dst.len - o) { return ERR_DST_TOO_SMALL }

@@ -176,8 +176,13 @@ fun writeSymbols(dst: &mut Bytes, ew: &mut Bytes, nsym: U64) {
       val dist = ((s >> 8) & 0x7FFFu32).toU64() + 1u64
       val ls = lenSym(len)
       val lc = (ls - 257u64) % 29u64
-      bits = bits | (ew.loadLe16(E_LCODE + (ls % 288u64) * 2u64).toU64() << (nb & 63u64))
-      nb = nb +% (ew[E_LLEN + (ls % 288u64)].toU64() & 15u64)
+      val lsi = 257u64 + lc
+      val lca = E_LCODE +% lsi *% 2u64
+      val lla = E_LLEN +% lsi
+      if (lca <= ew.len && ew.len - lca >= 2u64 && lla < ew.len) {
+        bits = bits | (ew.loadLe16(lca).toU64() << (nb & 63u64))
+        nb = nb +% (ew[lla].toU64() & 15u64)
+      }
       bits = bits | (((len -% LEN_BASE[lc].toU64()) & 31u64) << (nb & 63u64))
       nb = nb +% (LEN_EXTRA[lc].toU64() & 7u64)
       if (nb >= 32u64) {
@@ -418,14 +423,19 @@ fun parseLazy(dst: &mut Bytes, src: &Bytes, ew: &mut Bytes, level: U64, filtered
     if (s >= n) { break }
     val look = n - s
     var head = 0u64
-    if (look >= MIN_MATCH) { head = insertPos(ew, src, s) }
+    if (filtered) {
+      if (look >= 6u64) { head = insertPos4(ew, src, s) }
+    } else if (look >= MIN_MATCH) {
+      head = insertPos(ew, src, s)
+    }
     val pl = ml
     val pd = md
     ml = MIN_MATCH - 1u64
     md = 0u64
     if (head != 0u64 && head <= s && pl < maxLazy && s - (head - 1u64) <= WSIZE) {
       val maxLen = if (look > MAX_MATCH) { MAX_MATCH } else { look }
-      val (l, d) = longestMatch(ew, src, s, head, pl, chain, good, nice, maxLen)
+      val minPrev = if (filtered && pl < 5u64) { 5u64 } else { pl }
+      val (l, d) = longestMatch(ew, src, s, head, minPrev, chain, good, nice, maxLen)
       if (d != 0u64) {
         ml = l
         md = d
@@ -436,9 +446,18 @@ fun parseLazy(dst: &mut Bytes, src: &Bytes, ew: &mut Bytes, level: U64, filtered
       // the previous position's match: it covers src[s - 1, s - 1 + pl)
       symPut(ew, nsym, SYM_MATCH | ((pl - 3u64) & 255u64).truncU32() | (((pd - 1u64) & 0x7FFFu64).truncU32() << 8))
       nsym = nsym +% 1u64
-      val maxIns = s + look - MIN_MATCH
-      for (k in 1u64 until pl - 1u64) {
-        if (s + k <= maxIns) { val _h = insertPos(ew, src, s + k) }
+      if (filtered) {
+        if (s + look >= 6u64) {
+          val maxIns = s + look - 6u64
+          for (k in 1u64 until pl - 1u64) {
+            if (s + k <= maxIns) { val _h = insertPos4(ew, src, s + k) }
+          }
+        }
+      } else {
+        val maxIns = s + look - MIN_MATCH
+        for (k in 1u64 until pl - 1u64) {
+          if (s + k <= maxIns) { val _h = insertPos(ew, src, s + k) }
+        }
       }
       s = s +% pl -% 1u64
       avail = false

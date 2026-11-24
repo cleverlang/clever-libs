@@ -65,8 +65,10 @@ diff -u tests/noabort.expect "$OUT/noabort.txt" || fail "the @noabort obligation
 $C c src/api.clv --require-noabort -o "$OUT/png.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
 $C header src/api.clv -o "$OUT/png_clever.h"
 sites=$(python3 tools/sites.py src/api.clv 2>&1 | grep -c '^src/' || true)
-[[ $sites == 0 ]] || { python3 tools/sites.py src/api.clv; fail "trap sites left"; }
-echo "   $(wc -l < tests/noabort.expect | tr -d ' ') exports @noabort(strict), proven; no trap site left"
+[[ $sites == 0 ]] || { python3 tools/sites.py src/api.clv; fail "C trap sites left"; }
+wsites=$(python3 tools/sites.py src/api.clv --target wasm 2>&1 | grep -c '^src/' || true)
+[[ $wsites == 0 ]] || { python3 tools/sites.py src/api.clv --target wasm; fail "wasm trap sites left"; }
+echo "   $(wc -l < tests/noabort.expect | tr -d ' ') exports @noabort(strict), proven; no C or wasm trap site left"
 
 step "checksums, inflate, deflate (native and ASan/UBSan)"
 clang -O2 -w -I "$OUT" tests/c/checksums.c "$OUT/png.c" -lz -o "$OUT/checksums" && "$OUT/checksums"
@@ -105,9 +107,11 @@ tools/heavy.sh "$OUT/dfuzz" zlib "$seed" "$nz" "$fdir" $(cat "$OUT/fuzz-seeds.tx
 "$OUT/dfuzz" enc "$seed" "$ne" "$fdir" | tail -1
 
 step "wasm: the LLVM route and clever wasm --direct"
-$C wasm src/api.clv -o "$OUT/png.llvm.wasm"
-$C wasm src/api.clv --direct -o "$OUT/png.direct.wasm"
+$C wasm src/api.clv --require-noabort -o "$OUT/png.llvm.wasm"
+$C wasm src/api.clv --direct --require-noabort -o "$OUT/png.direct.wasm"
 command -v wasm-validate > /dev/null && wasm-validate "$OUT/png.direct.wasm" && wasm-validate "$OUT/png.llvm.wasm"
+command -v wasm2wat > /dev/null && python3 -I tools/wasm_traps.py "$OUT/png.direct.wasm" > /dev/null || { python3 -I tools/wasm_traps.py "$OUT/png.direct.wasm"; fail "reachable trap check in direct wasm"; }
+command -v wasm2wat > /dev/null && python3 -I tools/wasm_traps.py "$OUT/png.llvm.wasm" > /dev/null || { python3 -I tools/wasm_traps.py "$OUT/png.llvm.wasm"; fail "reachable trap check in llvm wasm"; }
 sed 's/^int main(/static int pngcheck_main(/' tests/c/pngcheck.c > "$OUT/pngcheck_lib.c"
 clang -O2 -w tests/c/expect.c "$OUT/pngcheck_lib.c" "$OUT/png.c" "${CC_PNG[@]}" -o "$OUT/expect"
 rm -rf "$OUT/wexp" && mkdir -p "$OUT/wexp"

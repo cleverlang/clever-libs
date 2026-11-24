@@ -46,9 +46,11 @@ for (const f of files) {
     const dec = () => ex.clever_png_decode(dstAt, BigInt(raw), srcAt, BigInt(src.length), 0, wsAt, wsz);
     const enc = () => ex.clever_png_encode(outAt, cap, dstAt, BigInt(raw), w, h, ct, d, dstAt, 0n, 6, ewAt, ewsz);
     if (Number(dec()) !== raw) throw new Error(`${f}: decode failed`);
-    return { dec, enc, raw, ct };
+    return { dec, enc, raw, ct, dstAt, ex };
   });
-  const same = Buffer.compare(Buffer.from(new Uint8Array(mods[0].ex.memory.buffer)).subarray(0, 0), Buffer.alloc(0)) === 0;
+  const d0 = new Uint8Array(jobs[0].ex.memory.buffer, jobs[0].dstAt, jobs[0].raw);
+  const d1 = new Uint8Array(jobs[1].ex.memory.buffer, jobs[1].dstAt, jobs[1].raw);
+  if (Buffer.compare(d0, d1) !== 0) throw new Error(`${f}: direct and llvm wasm decoded pixels differ`);
   for (const work of ["decode", "encode L6"]) {
     if (work === "encode L6" && jobs[0].ct === 3) continue;
     const t = [[], []], q = [];

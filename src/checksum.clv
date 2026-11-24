@@ -375,6 +375,7 @@ fun crc32Update(crc: U32, src: &Bytes, at: U64, n: U64): U32 {
 const ADLER_BASE: U64 = 65521u64
 const ADLER_NMAX: U64 = 5552u64
 const ADLER_CHUNK: U64 = 4096u64   // 256 blocks of 16 bytes
+const ADLER_SUPER: U64 = 86u64     // 86 superblocks of 64 bytes = 5504 bytes <= NMAX
 
 // The scalar steps over src[p, end) from (s1, s2), with end - p <= ADLER_NMAX: no U64
 // overflow (law `adler_nmax` bounds it far below), reduced at the end.
@@ -388,6 +389,61 @@ fun adlerScalar(s1: U64, s2: U64, src: &Bytes, p0: U64, end: U64): (U64, U64) {
     b = b +% a
     p = p + 1u64
   }
+  (a % ADLER_BASE, b % ADLER_BASE)
+}
+
+// One chunk of `blocks` <= 86 superblocks of 64 bytes at src[p..] from (s1, s2) < BASE.
+// Four independent 16-byte UDOT streams break the loop-carried latency chain (4x ILP on
+// wide NEON/SIMD engines) and reduce once per 5,504 bytes (law `adler_chunk_lanes`).
+fun adlerChunk64(s1: U64, s2: U64, src: &Bytes, p0: U64, blocks: U64): (U64, U64) {
+  if (blocks > ADLER_SUPER || p0 > src.len || blocks * 64u64 > src.len - p0) { return (s1, s2) }
+  val ones = Vec<U8, 16>.splat(1u8)
+  val w64 = Vec<U8, 16>(64u8, 63u8, 62u8, 61u8, 60u8, 59u8, 58u8, 57u8, 56u8, 55u8, 54u8, 53u8, 52u8, 51u8, 50u8, 49u8)
+  val w48 = Vec<U8, 16>(48u8, 47u8, 46u8, 45u8, 44u8, 43u8, 42u8, 41u8, 40u8, 39u8, 38u8, 37u8, 36u8, 35u8, 34u8, 33u8)
+  val w32 = Vec<U8, 16>(32u8, 31u8, 30u8, 29u8, 28u8, 27u8, 26u8, 25u8, 24u8, 23u8, 22u8, 21u8, 20u8, 19u8, 18u8, 17u8)
+  val w16 = Vec<U8, 16>(16u8, 15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8)
+  var acc0 = Vec<U32, 4>.splat(0u32)
+  var acc1 = Vec<U32, 4>.splat(0u32)
+  var acc2 = Vec<U32, 4>.splat(0u32)
+  var acc3 = Vec<U32, 4>.splat(0u32)
+  var pre0 = Vec<U32, 4>.splat(0u32)
+  var pre1 = Vec<U32, 4>.splat(0u32)
+  var pre2 = Vec<U32, 4>.splat(0u32)
+  var pre3 = Vec<U32, 4>.splat(0u32)
+  var wv0 = Vec<U32, 4>.splat(0u32)
+  var wv1 = Vec<U32, 4>.splat(0u32)
+  var wv2 = Vec<U32, 4>.splat(0u32)
+  var wv3 = Vec<U32, 4>.splat(0u32)
+  var p = p0
+  val end = p0 + blocks * 64u64
+  while (p <= end && end - p >= 64u64 && end <= src.len) decreases (end - p) {
+    val x0 = Vec<U8, 16>.loadLe(src, p)
+    val x1 = Vec<U8, 16>.loadLe(src, p + 16u64)
+    val x2 = Vec<U8, 16>.loadLe(src, p + 32u64)
+    val x3 = Vec<U8, 16>.loadLe(src, p + 48u64)
+    pre0 = pre0 +% acc0
+    pre1 = pre1 +% acc1
+    pre2 = pre2 +% acc2
+    pre3 = pre3 +% acc3
+    acc0 = udotU8(acc0, x0, ones)
+    acc1 = udotU8(acc1, x1, ones)
+    acc2 = udotU8(acc2, x2, ones)
+    acc3 = udotU8(acc3, x3, ones)
+    wv0 = udotU8(wv0, x0, w64)
+    wv1 = udotU8(wv1, x1, w48)
+    wv2 = udotU8(wv2, x2, w32)
+    wv3 = udotU8(wv3, x3, w16)
+    p = p + 64u64
+  }
+  val acc = (acc0 +% acc1) +% (acc2 +% acc3)
+  val pre = (pre0 +% pre1) +% (pre2 +% pre3)
+  val wv = (wv0 +% wv1) +% (wv2 +% wv3)
+  val sumS = acc.lane(0).toU64() + acc.lane(1).toU64() + acc.lane(2).toU64() + acc.lane(3).toU64()
+  val sumP = pre.lane(0).toU64() + pre.lane(1).toU64() + pre.lane(2).toU64() + pre.lane(3).toU64()
+  val sumW = wv.lane(0).toU64() + wv.lane(1).toU64() + wv.lane(2).toU64() + wv.lane(3).toU64()
+  // each term is bounded by law adler_chunk_lanes: the wrapping forms never wrap
+  val a = (s1 % ADLER_BASE) +% sumS
+  val b = (s2 % ADLER_BASE) +% (blocks *% 64u64) *% (s1 % ADLER_BASE) +% 64u64 *% sumP +% sumW
   (a % ADLER_BASE, b % ADLER_BASE)
 }
 
@@ -427,9 +483,16 @@ fun adler32Update(adler: U32, src: &Bytes, at: U64, n: U64): U32 {
   var s2 = (adler >> 16).toU64()
   var p = at
   val end = at + n
-  while (p <= end && end - p >= 16u64) decreases (end - p) {
-    val left = (end - p) / 16u64
-    val blocks = if (left > 256u64) { 256u64 } else { left }
+  while (p <= end && end - p >= 64u64) decreases (end - p) {
+    val left = (end - p) / 64u64
+    val blocks = if (left > ADLER_SUPER) { ADLER_SUPER } else { left }
+    val (a, b) = adlerChunk64(s1, s2, src, p, blocks)
+    s1 = a
+    s2 = b
+    p = p + blocks * 64u64
+  }
+  if (p <= end && end - p >= 16u64) {
+    val blocks = (end - p) / 16u64
     val (a, b) = adlerChunk(s1, s2, src, p, blocks)
     s1 = a
     s2 = b
@@ -473,11 +536,17 @@ fun nmaxBound(n: U64): U64 = 255u64 * n * (n + 1u64) / 2u64 + (n + 1u64) * (ADLE
 law adler_nmax(): nmaxBound(ADLER_NMAX) <= 0xFFFFFFFFu64 && nmaxBound(ADLER_NMAX + 1u64) > 0xFFFFFFFFu64
   proof by bv
 
-// The vector chunk's lanes cannot wrap: a lane of `acc` (4 bytes a block, 256 blocks) fits
-// U32, and so does `pre` (256 such lanes) and a lane of `wv` (bytes weighted at most
-// 16 + 15 + 14 + 13 = 58 a block); and the U64 total of s2's update is below 2^63.
+// The vector chunks' lanes cannot wrap: in adlerChunk (<= 256 x 16B) and adlerChunk64
+// (<= 86 x 64B, four summed streams with max lane weight sums 250+186+122+58 = 616), every
+// U32 lane fits below 2^32 and the U64 total of s2's update stays below 2^63.
 law adler_chunk_lanes(): 256u64 * 4u64 * 255u64 < 0x100000000u64 &&
     256u64 * 256u64 * 4u64 * 255u64 < 0x100000000u64 && 256u64 * 58u64 * 255u64 < 0x100000000u64 &&
     (ADLER_BASE + ADLER_CHUNK * ADLER_BASE + 16u64 * 4u64 * 256u64 * 256u64 * 4u64 * 255u64 +
-     4u64 * 256u64 * 58u64 * 255u64) < 0x8000000000000000u64
+     4u64 * 256u64 * 58u64 * 255u64) < 0x8000000000000000u64 &&
+    4u64 * ADLER_SUPER * 4u64 * 255u64 < 0x100000000u64 &&
+    4u64 * ADLER_SUPER * ADLER_SUPER * 4u64 * 255u64 < 0x100000000u64 &&
+    ADLER_SUPER * 616u64 * 255u64 < 0x100000000u64 &&
+    (ADLER_BASE + ADLER_SUPER * 64u64 * ADLER_BASE +
+     64u64 * 4u64 * 4u64 * ADLER_SUPER * ADLER_SUPER * 4u64 * 255u64 +
+     4u64 * ADLER_SUPER * 616u64 * 255u64) < 0x8000000000000000u64
   proof by bv

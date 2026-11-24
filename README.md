@@ -22,20 +22,23 @@ with a C ABI and to WebAssembly 2.0, through LLVM or Clever's verified direct em
   - mutated PNGs against libpng, where every Clever-only rejection must be a strict rule;
   - mutated zlib and raw DEFLATE streams against zlib;
   - random images through the encoder and back through libpng.
-- **Proven laws.** 23 laws are proven by the Clever kernel and 1 is tested: Paeth (both the
-  scalar and the 8-bit vector form equal the specification), the vector Average, Adler-32's
-  overflow bounds, the CRC tables, Huffman canonical order and table packing, the RFC 1951
-  tables, the overflow-safe image geometry, and Adam7 coverage.
+- **Proven laws.** 21 laws are proven by the Clever kernel and 1 is tested (`crc_seg_shift`):
+  Paeth (both the scalar and the 8-bit vector form equal the specification), the vector
+  Average, Adler-32's overflow bounds, the CRC tables, Huffman canonical order and 1–3
+  literal table packing, the RFC 1951 tables, the overflow-safe image geometry, and Adam7
+  coverage.
 - **Speed.** BENCHMARKS.md compares against libpng 1.6.59 + zlib 1.2.12, the Rust `png`
   crate, `flate2` and `fdeflate`, and the two wasm routes, with every win and loss.
-  - **Decode (Round 4, Apple M5 Max):**
-    - faster than libpng on all 16 images: 1.14–5.11×, median 1.77× (Round 1: 1.13×, with
-      4 losses);
-    - against Rust `png` (which skips the Adler-32 check): 7 faster (up to 1.65×), 2 ties,
-      7 slower (0.80–0.95, where its inflater is faster); median 1.02.
-  - **Encode:**
-    - level 1 is 1.4–5.2× libpng;
-    - level 6 is 0.76–3.1× libpng, slower on photographs.
+  - **Decode (Round 5, Apple M5 Max):**
+    - faster than libpng on all 16 images: 1.43–6.04×, median 2.23× (Round 4: 1.77×;
+      Round 1: 1.13×, with 4 losses);
+    - against Rust `png` 0.18.1 (`fdeflate`, which skips the Adler-32 check): 15 faster
+      (1.05–2.61×), 0 ties, 1 slower (`BS220_Stickers_StepTwo.png` 0.92×); median 1.18×
+      (Round 4: 7W/2T/7L, median 1.02×).
+  - **Encode (Round 5):**
+    - level 1 is 1.47–5.59× libpng (all 14 images);
+    - level 6 is 1.06–4.02× libpng (all 14 images, including 3.50–3.87× on photographs and
+      the icon) and 0.99–1.72× Rust `png` Balanced (12 faster, 2 ties, 0 slower).
 
 ## Layout
 
@@ -44,7 +47,7 @@ with a C ABI and to WebAssembly 2.0, through LLVM or Clever's verified direct em
 | `src/` | the Clever package `png` (`clever.toml`); docs/DESIGN.md has the module table. The exports: `src/api.clv` |
 | `tests/` | the gate (`tests/run.sh`), the corpus generator, the C harnesses (libpng/zlib comparisons, fuzzer), the wasm check, the trust-surface lock (`tests/unit/clever.lock`) |
 | `bench/` | the benchmark images (`bench/corpus.c`), the in-process benchmarks (`bench/run.sh`), the Rust comparison library (`bench/rust`), the wasm benchmark |
-| `tools/` | `clever.sh` (which compiler), `heavy.sh` (the host lock), `prove.sh` (a memory ceiling), `sites.py` (trap sites by source line), `dist.sh` |
+| `tools/` | `clever.sh` (which compiler), `heavy.sh` (the host lock), `prove.sh` (a memory ceiling), `sites.py` (C and wasm trap sites by source line), `wasm_traps.py` (reachable wasm trap check), `dist.sh` |
 | `dist/` | the drop-in files: `clever_png.c`, `clever_png.h`, `clever_png.wasm` (`tools/dist.sh`; the gate checks they are current) |
 
 ## Use from C
@@ -97,7 +100,7 @@ change (the inflater's copies overrun into room it keeps). Not supported: APNG f
 ```sh
 tools/clever.sh c src/api.clv --require-noabort -o png.c     # C
 tools/clever.sh header src/api.clv -o png.h
-tools/clever.sh wasm src/api.clv --direct -o png.wasm          # or without --direct: LLVM
+tools/clever.sh wasm src/api.clv --direct --require-noabort -o png.wasm  # or without --direct: LLVM
 tools/dist.sh                                                  # dist/: all three
 ```
 

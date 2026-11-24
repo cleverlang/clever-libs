@@ -10,8 +10,8 @@ proven and what is only tested, and the performance techniques.
 | File | What |
 |---|---|
 | `src/errors.clv` | results and errors: a value, or `0 - code` (`isError(r)` is `r > 2^64 - 64`) |
-| `src/checksum.clv` | CRC-32 (slice-by-8, four interleaved registers joined in GF(2)), Adler-32 (16 bytes a step: two byte dot products, `udotU8`) |
-| `src/huffdec.clv` | Huffman decoding tables (primary 11/8/7 bits + subtables, libdeflate's table doubling), two literals per entry |
+| `src/checksum.clv` | CRC-32 (slice-by-8, four interleaved registers joined in GF(2)), Adler-32 (64 bytes a step: four independent `udotU8` streams) |
+| `src/huffdec.clv` | Huffman decoding tables (primary 11/9/7 bits + subtables, libdeflate's table doubling), up to three literals per entry |
 | `src/inflate.clv` | the inflater: fast loop, checked slow loop, stored/fixed/dynamic blocks, the zlib wrapper |
 | `src/huffenc.clv` | length-limited code lengths (radix sort, Moffat-Katajainen, miniz's repair), canonical codes |
 | `src/match.clv` | the encoder's workspace, hash chains, longest match |
@@ -29,7 +29,7 @@ Every export is `@noabort(strict)`: no trap site, no allocation, no stack check,
 call. Buffers come from the caller, sized by functions of the input:
 
 - **Decoding** (`clever_png_decode_ws_size(src, fmt)`): the inflater's tables and state
-  (20,000 bytes), the RGBA palette, an expanded pass row (RGBA8 with Adam7 only), the IDAT
+  (22,048 bytes), the RGBA palette, an expanded pass row (RGBA8 with Adam7 only), the IDAT
   data made contiguous (only when there is more than one IDAT chunk), and the inflated image
   data plus 640 bytes of slack, so the inflater's fast loop runs to the end of the image.
 - **Encoding** (`clever_png_encode_ws_size`): the deflate workspace (335,584 bytes: chain
@@ -46,9 +46,12 @@ twice over different garbage and compares).
 2. The zlib stream is inflated into the workspace, straight from the source when there is
    one IDAT chunk. It must inflate to exactly the image's filtered size and end exactly at
    the end of the last IDAT chunk.
-3. Each row is reconstructed in place in the inflated data (the row above is the previous
-   reconstructed row there), then copied (FMT_RAW), expanded to RGBA8, or scattered to its
-   Adam7 positions.
+3. For non-interlaced `FMT_RAW` without bit padding (since Round 5), each row is reconstructed
+   directly from the inflated workspace into `dst` (eliminating the workspace write and per-row
+   copy), fusing the 8-bit indexed palette check into the copy (`copyCheckIdx8`) and running
+   8-row dual-vector Average and Paeth wavefronts (`wave8x4AvgTo`, `wave8x4PaethTo`) across
+   3- and 4-byte pixels. Other layouts (RGBA8, sub-byte padded rows, Adam7) reconstruct in
+   place in the workspace, then copy, expand to RGBA8, or scatter to their Adam7 positions.
 
 FMT_RAW is libpng's default output (deinterlaced, packed samples, 16-bit big-endian,
 palette indices); the bits after a row's last pixel are 0. FMT_RGBA8 is libpng's
@@ -57,22 +60,27 @@ tRNS colors are matched against the full stored samples before scaling.
 
 ### Inflate
 
-- **Tables.** Litlen entries index 11 bits, distance entries 8, with subtables for longer
+- **Tables.** Litlen entries index 11 bits, distance entries 9, with subtables for longer
   codes. An entry holds the bits to consume (codeword plus extra bits), so a length or
-  distance costs one lookup, one shift and one masked extraction. Literal entries carry
-  their byte in bits 8..15. A pass over the primary table (`addPairs`) packs a second
-  literal into any entry whose two codes fit in 11 bits. The fast loop always stores two
-  bytes and advances by one or two. The pass is skipped when no two literal codes can fit.
-- **Fast loop** (libdeflate's design): a branchless refill ORs in 8 bytes and advances by
-  the whole bytes that fit, leaving 56..63 bits. One refill covers three literal entries
-  (up to six literals) or a length plus a distance. Shift counts are masked to 63, which is
-  the hardware's own mask, so a shift by an entry's low bits is one instruction.
-- **Match copies**: 16 bytes at a time (distance ≥ 16), 8 (8..15), or from a 16-byte
-  pattern of the period (distance < 8: one table lookup, `lookup16`, per 16 bytes).
-  Since Round 4 a distance ≥ 16 copies its first 32 bytes without a length test, as four
-  8-byte copies (one load and store each also on the direct wasm route, where a 16-byte
-  vector is 16 scalars). Copies may overrun by up to 31 bytes into room the fast loop
-  keeps.
+  distance costs one lookup, one shift and one masked extraction. Single literal entries carry
+  their byte in bits 8..15 and count 1 in bits 6..7. A top-down pass over the primary table
+  (`addTriples`, since Round 5) packs up to three literals into any entry whose codes fit in
+  11 bits (bytes in bits 8..31, count 1..3 in bits 6..7; law `multi_literal_entry`). The fast
+  loop writes 4 bytes (within its slack) and advances by 1, 2 or 3. The pass is skipped when
+  no two literal codes can fit.
+- **Fast loop** (libdeflate's design, refined in Round 5): a branchless refill ORs in 8 bytes
+  and advances by the whole bytes that fit, leaving 56..63 bits. The primary litlen entry `e`
+  is preloaded before the refill so its table load overlaps the refill; one refill covers up
+  to four literal entries (up to 12 literals), and when a primary match immediately follows a
+  literal entry, the remaining ≥ 45 bits cover any primary length plus any distance without
+  an intermediate refill. Shift counts are masked to 63, which is the hardware's own mask, so
+  a shift by an entry's low bits is one instruction.
+- **Match copies**: distance ≥ 16 copies its first 32 bytes without a length test as two
+  paired 8-byte loads/stores (`ldp`/`stp` on arm64; scalar 64-bit on direct wasm), then 16
+  bytes at a time; distance 1 (RLE) multiplies the byte by `0x0101010101010101` for a 32-byte
+  head plus 16-byte splat loop; distances 2..15 are outlined (`copyMatchSlow`) with fast
+  heads for distances 2, 4 and 8..15 so the hot loop stays spill-free. Copies may overrun by
+  up to 31 bytes into room the fast loop keeps.
 - **Slow loop**: one symbol at a time with every check. It refills a byte at a time and
   shifts in counted zero bytes past the input's end; consuming any of them means the
   stream is truncated.
@@ -135,10 +143,12 @@ tRNS colors are matched against the full stored samples before scaling.
 
 ## Total on untrusted input
 
-`@noabort(strict)` is checked on every build by `clever prove` and
-`clever c --require-noabort`. No bounds, overflow or shift check may survive the optimizer.
-`tests/run.sh` pins the 17 obligation lines (`tests/noabort.expect`) and fails if
-`tools/sites.py` finds any trap site. Getting there used these patterns:
+`@noabort(strict)` is checked on every build by `clever prove`,
+`clever c --require-noabort`, and `clever wasm --require-noabort` (both LLVM and `--direct`).
+No bounds, overflow or shift check may survive the optimizer. `tests/run.sh` pins the 17
+obligation lines (`tests/noabort.expect`) and fails if `tools/sites.py` finds any C or wasm
+trap site or if `tools/wasm_traps.py` finds any trap check reachable from a wasm export.
+Getting there used these patterns:
 
 - **Self-guarded accesses.** Table and workspace reads go through helpers that check the
   final offset, so the fact sits next to the access.
@@ -191,15 +201,15 @@ rejection is one of them.
 
 ## What is proven, what is tested
 
-Proven by the Clever kernel (`clever prove`, no `sorry`, 23 laws):
+Proven by the Clever kernel (`clever prove`, no `sorry`, 21 laws):
 
 | Law | File | Says |
 |---|---|---|
 | `crc_table_rows` | checksum | every slice-by-8 table entry is the bitwise CRC of its byte and k zero bytes |
-| `adler_nmax`, `adler_chunk_lanes` | checksum | zlib's NMAX is the largest safe block; the vector lanes cannot wrap |
+| `adler_nmax`, `adler_chunk_lanes` | checksum | zlib's NMAX is the largest safe block; both 16-byte and 4-way 64-byte vector lanes cannot wrap |
 | `perr_is_error`, `error_code_roundtrip`, `size_not_error` | errors | error encoding |
 | `huff_rev_next` | huffdec | the bit-reversed increment is the reversal of the increment of the reversal (canonical code order) |
-| `entry_packing`, `literal_entry`, `sym_results_packable` | huffdec | table entries pack without carries; literal entries write their byte |
+| `entry_packing`, `literal_entry`, `multi_literal_entry`, `sym_results_packable` | huffdec | table entries pack without carries; 1-, 2- and 3-literal entries hold their bytes, count and bit length without overlap |
 | `deflate_tables_closed_form` | huffdec | the length/distance tables are RFC 1951 §3.2.5's closed forms and stay within 258 / 32768 |
 | `mul_capped_exact` | chunks | the capped product is exact or the limit plus one |
 | `row_bytes_fits` | chunks | row sizes are exact and below 2^34 for every bits-per-pixel a PNG has |

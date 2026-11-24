@@ -93,9 +93,25 @@ inline fun hash3(src: &Bytes, p: U64): U64 {
   } else { 0u64 }
 }
 
+// The hash of the 4 bytes at src[p..] (for Z_FILTERED, which drops matches <= 5 bytes).
+inline fun hash4(src: &Bytes, p: U64): U64 =
+  if (p <= src.len && src.len - p >= 4u64) {
+    ((src.loadLe32(p) *% 0x9E3779B1u32) >> 17).toU64()
+  } else { 0u64 }
+
 // Inserts position p into its chain: the old head (position + 1, 0 for none).
 inline fun insertPos(ew: &mut Bytes, src: &Bytes, p: U64): U64 {
   val h = hash3(src, p) & WMASK
+  val head = wsGet32(ew, E_HEAD + h * 4u64)
+  wsSet32(ew, E_PREV + (p & WMASK) * 4u64, head)
+  wsSet32(ew, E_HEAD + h * 4u64, p +% 1u64)
+  head
+}
+
+// Inserts position p using a 4-byte hash (for Z_FILTERED: avoids 3-byte hash collisions
+// when matches of <= 5 bytes are discarded).
+inline fun insertPos4(ew: &mut Bytes, src: &Bytes, p: U64): U64 {
+  val h = hash4(src, p) & WMASK
   val head = wsGet32(ew, E_HEAD + h * 4u64)
   wsSet32(ew, E_PREV + (p & WMASK) * 4u64, head)
   wsSet32(ew, E_HEAD + h * 4u64, p +% 1u64)
@@ -118,10 +134,6 @@ fun matchLen(src: &Bytes, a: U64, b: U64, max: U64): U64 {
   k
 }
 
-// The two bytes at src[at..] as a little-endian word (0 past the end).
-inline fun src16(src: &Bytes, at: U64): U32 =
-  if (at <= src.len && src.len - at >= 2u64) { src.loadLe16(at).toU32() } else { 0xFFFFFFFFu32 }
-
 // The longest match for position cur among the chain from `head` (position + 1): (length,
 // distance), the length 0 unless it beats `prevLen` (zlib: strictly longer). At most
 // `chain` candidates (a quarter after a good one), stopping at `nice`; at most `max` bytes.
@@ -134,24 +146,54 @@ fun longestMatch(ew: &Bytes, src: &Bytes, cur: U64, head: U64, prevLen: U64, cha
   var cand = head
   val chain = if (prevLen >= good) { chain0 >> 2 } else { chain0 }
   val nice = if (nice0 > max) { max } else { nice0 }
-  if (cur > src.len || max > src.len - cur || max > MAX_MATCH || max < 3u64 || src.len - cur < 4u64 ||
-      ew.len < E_WS) {
+  if (cur > src.len || max > src.len - cur || max > MAX_MATCH || max < 3u64 || best < 2u64 || best >= max ||
+      src.len - cur < 4u64 || ew.len < E_WS) {
     return (0u64, 0u64)
   }
+  val minCand = if (cur > WSIZE) { cur - WSIZE + 1u64 } else { 1u64 }
   val start3 = src.loadLe32(cur) & 0xFFFFFFu32
-  var scanEnd = src16(src, cur +% best -% 1u64)
+  val has8 = max >= 8u64
+  val start8 = if (has8) { src.loadLe64(cur) } else { 0u64 }
+  var scanEnd = src.loadLe16(cur + (best - 1u64))
   for (k in 0u64 until chain) {
-    if (cand == 0u64 || cand > cur || best >= max || best < 2u64) { break }
+    if (cand < minCand || cand > cur) { break }
     val c = cand - 1u64
-    if (cur - c > WSIZE) { break }
-    // c < cur and cur + max <= src.len: the words read end before cur + max
-    if (src16(src, c +% best -% 1u64) == scanEnd && (src.loadLe32(c) & 0xFFFFFFu32) == start3) {
-      val len = matchLen(src, c, cur, max)
-      if (len > best) {
-        best = len
-        bestDist = cur - c
-        if (len >= nice || len >= max) { break }
-        scanEnd = src16(src, cur +% best -% 1u64)
+    // c < cur, best < max, cur + max <= src.len => c + best - 1 + 2 <= cur + max - 1 < src.len
+    if (best < max && best >= 2u64 && src.loadLe16(c + best - 1u64) == scanEnd) {
+      if (has8) {
+        val x0 = src.loadLe64(c) ^ start8
+        if ((x0 & 0xFFFFFFu64) == 0u64) {
+          var len = 8u64
+          if (x0 != 0u64) {
+            len = ctz(x0).toU64() >> 3
+          } else {
+            while (len <= max && max - len >= 8u64) decreases (max - len) {
+              val x = src.loadLe64(c + len) ^ src.loadLe64(cur + len)
+              if (x != 0u64) { len = len + (ctz(x).toU64() >> 3); break }
+              len = len + 8u64
+            }
+            if (len < max && max - len < 8u64) {
+              for (j in 0u64 until 8u64) {
+                if (len >= max || src[c + len] != src[cur + len]) { break }
+                len = len + 1u64
+              }
+            }
+          }
+          if (len > best) {
+            best = len
+            bestDist = cur - c
+            if (len >= nice || len >= max) { break }
+            scanEnd = src.loadLe16(cur + best - 1u64)
+          }
+        }
+      } else if ((src.loadLe32(c) & 0xFFFFFFu32) == start3) {
+        val len = matchLen(src, c, cur, max)
+        if (len > best) {
+          best = len
+          bestDist = cur - c
+          if (len >= nice || len >= max) { break }
+          scanEnd = src.loadLe16(cur + best - 1u64)
+        }
       }
     }
     val nx = ew.loadLe32(E_PREV + (c & WMASK) * 4u64).toU64()
