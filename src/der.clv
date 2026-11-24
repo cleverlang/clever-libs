@@ -222,25 +222,22 @@ fun namedBits(b: &Bytes, p: U64, h: U64): U64 {
 // UTF8_BAD on an ill-formed sequence: overlong forms, surrogates (U+D800..DFFF), values past
 // U+10FFFF, stray or missing continuation octets.
 const UTF8_BAD: U64 = 0xFFFFFFFFu64
-fun utf8Step(s: U64, c: U64): U64 {
-  if (s == UTF8_BAD || c > 255u64) { return UTF8_BAD }
-  val need = s >> 16
-  if (need > 0u64) {
-    val lo = (s >> 8) & 255u64
-    val hi = s & 255u64
-    if (c < lo || c > hi) { return UTF8_BAD }
-    return if (need == 1u64) { 0u64 } else { ((need -% 1u64) << 16) | (0x80u64 << 8) | 0xBFu64 }
+fun utf8Step(s: U64, c: U64): U64 =
+  if (s == UTF8_BAD || c > 255u64) { UTF8_BAD }
+  else if ((s >> 16) > 0u64) {
+    if (c < ((s >> 8) & 255u64) || c > (s & 255u64)) { UTF8_BAD }
+    else if ((s >> 16) == 1u64) { 0u64 }
+    else { (((s >> 16) -% 1u64) << 16) | (0x80u64 << 8) | 0xBFu64 }
   }
-  if (c < 0x80u64) { return 0u64 }
-  if (c >= 0xC2u64 && c <= 0xDFu64) { return (1u64 << 16) | (0x80u64 << 8) | 0xBFu64 }
-  if (c == 0xE0u64) { return (2u64 << 16) | (0xA0u64 << 8) | 0xBFu64 }
-  if ((c >= 0xE1u64 && c <= 0xECu64) || c == 0xEEu64 || c == 0xEFu64) { return (2u64 << 16) | (0x80u64 << 8) | 0xBFu64 }
-  if (c == 0xEDu64) { return (2u64 << 16) | (0x80u64 << 8) | 0x9Fu64 }
-  if (c == 0xF0u64) { return (3u64 << 16) | (0x90u64 << 8) | 0xBFu64 }
-  if (c >= 0xF1u64 && c <= 0xF3u64) { return (3u64 << 16) | (0x80u64 << 8) | 0xBFu64 }
-  if (c == 0xF4u64) { return (3u64 << 16) | (0x80u64 << 8) | 0x8Fu64 }
-  UTF8_BAD
-}
+  else if (c < 0x80u64) { 0u64 }
+  else if (c >= 0xC2u64 && c <= 0xDFu64) { (1u64 << 16) | (0x80u64 << 8) | 0xBFu64 }
+  else if (c == 0xE0u64) { (2u64 << 16) | (0xA0u64 << 8) | 0xBFu64 }
+  else if ((c >= 0xE1u64 && c <= 0xECu64) || c == 0xEEu64 || c == 0xEFu64) { (2u64 << 16) | (0x80u64 << 8) | 0xBFu64 }
+  else if (c == 0xEDu64) { (2u64 << 16) | (0x80u64 << 8) | 0x9Fu64 }
+  else if (c == 0xF0u64) { (3u64 << 16) | (0x90u64 << 8) | 0xBFu64 }
+  else if (c >= 0xF1u64 && c <= 0xF3u64) { (3u64 << 16) | (0x80u64 << 8) | 0xBFu64 }
+  else if (c == 0xF4u64) { (3u64 << 16) | (0x80u64 << 8) | 0x8Fu64 }
+  else { UTF8_BAD }
 
 // b[p, p + n) is well-formed UTF-8
 fun utf8Ok(b: &Bytes, p: U64, n: U64): Bool {
@@ -442,11 +439,11 @@ law oid_arc_value(n: U64, o0: U64, o1: U64, o2: U64, o3: U64): n == 0u64 || n > 
   proof by bv
 
 // UTF-8: the 2-, 3- and 4-octet sequences the step function accepts are exactly the
-// shortest encodings of the code points of their length, outside the surrogates and below
+// shortest encodings (for four octets the intermediate states are named, s1 = the state
+// after c0 and so on, so each step appears once in the claim) of the code points of their length, outside the surrogates and below
 // U+110000 (no overlong forms, no surrogates, nothing past U+10FFFF)
 fun utf8Run2(c0: U64, c1: U64): U64 = utf8Step(utf8Step(0u64, c0), c1)
 fun utf8Run3(c0: U64, c1: U64, c2: U64): U64 = utf8Step(utf8Run2(c0, c1), c2)
-fun utf8Run4(c0: U64, c1: U64, c2: U64, c3: U64): U64 = utf8Step(utf8Run3(c0, c1, c2), c3)
 law utf8_two(c0: U64, c1: U64): c0 > 255u64 || c1 > 255u64 ||
   (utf8Run2(c0, c1) == 0u64 && c0 >= 0x80u64) ==
     ((c0 & 0xE0u64) == 0xC0u64 && (c1 & 0xC0u64) == 0x80u64 &&
@@ -459,8 +456,9 @@ law utf8_three(c0: U64, c1: U64, c2: U64): c0 > 255u64 || c1 > 255u64 || c2 > 25
      ((((c0 & 0x0Fu64) << 12) | ((c1 & 0x3Fu64) << 6) | (c2 & 0x3Fu64)) < 0xD800u64 ||
       (((c0 & 0x0Fu64) << 12) | ((c1 & 0x3Fu64) << 6) | (c2 & 0x3Fu64)) > 0xDFFFu64))
   proof by bv
-law utf8_four(c0: U64, c1: U64, c2: U64, c3: U64): c0 > 255u64 || c1 > 255u64 || c2 > 255u64 || c3 > 255u64 ||
-  (utf8Run4(c0, c1, c2, c3) == 0u64 && c0 >= 0xF0u64) ==
+law utf8_four(c0: U64, c1: U64, c2: U64, c3: U64, s1: U64, s2: U64, s3: U64): c0 > 255u64 || c1 > 255u64 || c2 > 255u64 || c3 > 255u64 ||
+  s1 != utf8Step(0u64, c0) || s2 != utf8Step(s1, c1) || s3 != utf8Step(s2, c2) ||
+  (utf8Step(s3, c3) == 0u64 && c0 >= 0xF0u64) ==
     ((c0 & 0xF8u64) == 0xF0u64 && (c1 & 0xC0u64) == 0x80u64 && (c2 & 0xC0u64) == 0x80u64 && (c3 & 0xC0u64) == 0x80u64 &&
      (((c0 & 0x07u64) << 18) | ((c1 & 0x3Fu64) << 12) | ((c2 & 0x3Fu64) << 6) | (c3 & 0x3Fu64)) >= 0x10000u64 &&
      (((c0 & 0x07u64) << 18) | ((c1 & 0x3Fu64) << 12) | ((c2 & 0x3Fu64) << 6) | (c3 & 0x3Fu64)) <= 0x10FFFFu64)

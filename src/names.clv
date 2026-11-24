@@ -111,7 +111,8 @@ const NC_EXACT: U64 = 0xFFFFFFFFFFFFFFFDu64
 const NC_ALL: U64 = 0xFFFFFFFFFFFFFFFEu64
 const NC_NO: U64 = 0xFFFFFFFFFFFFFFFFu64
 fun ncStart(pn: U64, cn: U64, c0: U64, po: U64): U64 =
-  if (pn <= cn) { NC_EXACT }
+  if (pn > 255u64 || cn > 255u64) { NC_NO }             // no DNS id is this long (dnsValid: 253)
+  else if (pn <= cn) { NC_EXACT }
   else if (cn == 0u64) { NC_ALL }
   else if (c0 == 46u64) { pn - cn }
   else if (po == 46u64) { pn - cn }
@@ -476,42 +477,38 @@ law wc_step_final(s: U64, c: U64): s < 2u64 || s > 3u64 || wcStep(s, c) == s
   proof by bv
 
 // ... and the composition itself, run exactly as dnsMatch runs it, over every reference of
-// up to four octets
+// up to four octets (the intermediate results r1..r5 named, so each step appears once)
 fun wcAt(i: U64, n: U64, c0: U64, c1: U64, c2: U64, c3: U64): U64 =
   if (i >= n) { 256u64 } else if (i == 0u64) { c0 & 255u64 } else if (i == 1u64) { c1 & 255u64 }
   else if (i == 2u64) { c2 & 255u64 } else { c3 & 255u64 }
 
-// state << 8 | position after running wcStep as dnsMatch does (the position advances on state 1)
-fun wcRun4(n: U64, c0: U64, c1: U64, c2: U64, c3: U64): U64 {
-  var s = 0u64
-  var j = 0u64
-  for (k in 0u64 until 5u64) {
-    if (s < 2u64) {
-      s = wcStep(s, wcAt(j, n, c0, c1, c2, c3))
-      if (s == 1u64) { j = j +% 1u64 }
-    }
-  }
-  (s << 8) | j
-}
+// one step of the run as dnsMatch takes it, on r = state << 8 | position: the position
+// advances when the new state is 1 (inside the label); finished runs stay put
+fun wcPack(s2: U64, j: U64): U64 = (s2 << 8) | (if (s2 == 1u64) { j +% 1u64 } else { j })
+fun wcAdv(r: U64, n: U64, c0: U64, c1: U64, c2: U64, c3: U64): U64 =
+  if ((r >> 8) >= 2u64) { r } else { wcPack(wcStep(r >> 8, wcAt(r & 255u64, n, c0, c1, c2, c3)), r & 255u64) }
 
 // the skip's result r (state << 8 | position) is either not a success, or a success at a
 // position j >= 1 where octet j is '.' and none before it is
-fun wcOneLabel(r: U64, n: U64, c0: U64, c1: U64, c2: U64, c3: U64): Bool {
-  if ((r >> 8) != 2u64) { return true }
-  val j = r & 255u64
-  j >= 1u64 && wcAt(j, n, c0, c1, c2, c3) == 46u64 &&
-    (j <= 0u64 || wcAt(0u64, n, c0, c1, c2, c3) != 46u64) &&
-    (j <= 1u64 || wcAt(1u64, n, c0, c1, c2, c3) != 46u64) &&
-    (j <= 2u64 || wcAt(2u64, n, c0, c1, c2, c3) != 46u64)
-}
+fun wcOneLabel(r: U64, n: U64, c0: U64, c1: U64, c2: U64, c3: U64): Bool =
+  (r >> 8) != 2u64 ||
+  ((r & 255u64) >= 1u64 && wcAt(r & 255u64, n, c0, c1, c2, c3) == 46u64 &&
+   ((r & 255u64) <= 0u64 || wcAt(0u64, n, c0, c1, c2, c3) != 46u64) &&
+   ((r & 255u64) <= 1u64 || wcAt(1u64, n, c0, c1, c2, c3) != 46u64) &&
+   ((r & 255u64) <= 2u64 || wcAt(2u64, n, c0, c1, c2, c3) != 46u64))
 
-law wildcard_one_label(n: U64, c0: U64, c1: U64, c2: U64, c3: U64): n > 4u64 ||
-  wcOneLabel(wcRun4(n, c0, c1, c2, c3), n, c0, c1, c2, c3)
+law wildcard_one_label(n: U64, c0: U64, c1: U64, c2: U64, c3: U64, r1: U64, r2: U64, r3: U64, r4: U64, r5: U64):
+  n > 4u64 ||
+  r1 != wcAdv(0u64, n, c0, c1, c2, c3) || r2 != wcAdv(r1, n, c0, c1, c2, c3) || r3 != wcAdv(r2, n, c0, c1, c2, c3) ||
+  r4 != wcAdv(r3, n, c0, c1, c2, c3) || r5 != wcAdv(r4, n, c0, c1, c2, c3) ||
+  wcOneLabel(r5, n, c0, c1, c2, c3)
   proof by bv(timeout = 600)
 
 // ... and it succeeds whenever the reference does have such a first label
-law wildcard_complete(n: U64, c0: U64, c1: U64): n < 3u64 || n > 4u64 || c0 > 255u64 || c0 == 46u64 || c1 != 46u64 ||
-  wcRun4(n, c0, c1, 0u64, 0u64) == ((2u64 << 8) | 1u64)
+law wildcard_complete(n: U64, c0: U64, c1: U64, r1: U64, r2: U64, r3: U64): n < 3u64 || n > 4u64 || c0 > 255u64 ||
+  c0 == 46u64 || c1 != 46u64 ||
+  r1 != wcAdv(0u64, n, c0, c1, 0u64, 0u64) || r2 != wcAdv(r1, n, c0, c1, 0u64, 0u64) || r3 != wcAdv(r2, n, c0, c1, 0u64, 0u64) ||
+  (r2 == ((2u64 << 8) | 1u64) && r3 == r2)
   proof by bv(timeout = 600)
 
 // A name-constraint match is anchored at a label boundary: comparison starts at the

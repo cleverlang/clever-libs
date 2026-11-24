@@ -1,0 +1,13 @@
+# 2026-11-24T04:04:13Z node v24.14.1; load { 2.89 3.71 4.60 }
+parse   ed25519  clever_x509.wasm       median      401.5 ns  min      392.3  max      433.6  (15 rounds)
+parse   ed25519  clever_x509.llvm.wasm  median      234.7 ns  min      231.0  max      264.7  (15 rounds)
+parse   p256     clever_x509.wasm       median      693.5 ns  min      684.1  max      909.5  (15 rounds)
+parse   p256     clever_x509.llvm.wasm  median      436.9 ns  min      432.7  max      759.6  (15 rounds)
+parse   rsa2048  clever_x509.wasm       median      443.0 ns  min      436.6  max      461.6  (15 rounds)
+parse   rsa2048  clever_x509.llvm.wasm  median      257.6 ns  min      252.8  max      275.3  (15 rounds)
+verify  ed25519  clever_x509.wasm       median   145240.0 ns  min   143925.0  max   164957.1  (15 rounds)
+verify  ed25519  clever_x509.llvm.wasm  median   128602.9 ns  min   127935.7  max   161403.9  (15 rounds)
+verify  p256     clever_x509.wasm       median   298168.4 ns  min   296763.9  max   383461.0  (15 rounds)
+verify  p256     clever_x509.llvm.wasm  median   226353.0 ns  min   222476.9  max   245731.9  (15 rounds)
+verify  rsa2048  clever_x509.wasm       median   115401.9 ns  min   114996.5  max   125741.9  (15 rounds)
+verify  rsa2048  clever_x509.llvm.wasm  median   180257.1 ns  min   179671.4  max   206985.9  (15 rounds)

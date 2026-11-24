@@ -1,0 +1,5 @@
+noabort x509_work_len: noabort: proven
+noabort x509_parse: noabort: proven
+noabort x509_unix_epoch: noabort: proven
+noabort x509_verify: noabort: proven
+noabort x509_sig_verify: noabort: proven
