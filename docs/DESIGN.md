@@ -294,22 +294,34 @@ signature is assumed valid only for the returned path).
 
 ## 7. Laws (proven by the Clever kernel)
 
-| law | statement |
-|---|---|
-| `der_len_minimal` | an accepted length field has the header length matching its form and a value in that form's minimal range |
-| `der_len_unique` | the encoder and the decoder are inverse; two different accepted length encodings decode to different lengths |
-| `der_fits_in_range` | an accepted element ends within `[p, end]`, without wrap-around |
-| `der_tag_low` | an accepted tag is in low-number form |
-| `der_int_minimal` | an accepted INTEGER's first two octets are not a redundant sign extension |
-| `der_int_value` | a small (≤ 8 octet) INTEGER decodes to the two's-complement value of its octets |
-| `oid_arc_minimal`, `oid_arc_value` | an accepted sub-identifier has no leading 0x80 octet and decodes to its base-128 value |
-| `pathlen_monotone` | the remaining-depth counter strictly decreases at each non-self-issued CA and never goes below zero on an accepted path |
-| `dns_lower_*`, `dns_label_*`, `wildcard_one_label`, `nc_dns_boundary` | case folding is ASCII-only and idempotent; a wildcard matches exactly one non-empty label; a dNSName constraint match is at a label boundary |
-| `ip_constraint_mask` | an IP constraint match means equality under the mask |
-| `time_monotone`, `validity_window` | the date→seconds map is strictly monotone in (y, m, d, h, min, s); the validity check is exactly `nb <= now <= na` |
+Every law is `proof by bv`: bit-blasted, decided by a SAT solver, the LRAT certificate
+checked by the Clever kernel. No `sorry`, no Lean escape hatch, no axioms. Each law is
+about a function the parser or verifier calls, not about a separate model.
 
-The string-matching laws are stated over a bit-vector model of the matcher's state step
-(byte by byte), which the implementation calls; see `src/names.clv`.
+| module | law | statement |
+|---|---|---|
+| der | `der_len_minimal` | an accepted length field has the header length of its form and a value in that form's minimal range |
+| der | `der_len_roundtrip`, `der_len_unique` | decoding the encoder's octets gives the length back; whatever the decoder accepts is exactly the encoder's octets for the length it decodes to (no length has two encodings) |
+| der | `der_len_short`, `der_short_fits` | derAt's short-form fast path is derLenField's first case with derFits's bound |
+| der | `der_fits_in_range` | an accepted element ends within `[p, end]`, without wrap-around |
+| der | `der_tag_low` | an accepted tag is one octet in low-number form |
+| der | `der_int_minimal`, `der_int_complete` | an INTEGER is accepted exactly when its first nine bits are not all equal (no redundant sign octet) |
+| der | `der_int_value` | the big-endian accumulation is the positional value |
+| der | `oid_arc_minimal`, `oid_arc_value` | an accepted sub-identifier has no leading 0x80 octet, so arcs have one encoding; an n-octet arc is below 2^(7n) |
+| der | `utf8_two`, `utf8_three`, `utf8_four`, `utf8_no_stray` | the UTF-8 step function accepts exactly the shortest encodings of non-surrogate code points up to U+10FFFF, and no stray continuation octet |
+| der | `validity_window` | the validity check is exactly `nb <= now <= na` |
+| der | `time_next_day`, `time_next_month`, `time_next_year`, `time_within_day` | the date → seconds map is contiguous across days, months and years, and within a day ordered by (h, m, s): with the month lengths, it is strictly increasing over valid times, so the order of `U64` is the order of time |
+| names | `dns_lower_ascii`, `dns_lower_idem`, `dns_eqfold_exact`, `dns_dot_rigid` | case folding changes only A..Z, is idempotent, identifies exactly a letter with its other case, and never matches '.' with anything else |
+| names | `wc_step_empty_label`, `wc_step_dot_ends`, `wc_step_end_fails`, `wc_step_final` | the wildcard's skip step by step (an empty first label fails; '.' after a label ends it; the reference's end fails; end states stay) |
+| names | `wildcard_one_label`, `wildcard_complete` | run as dnsMatch runs it (over every reference of up to four octets), the skip succeeds exactly over one non-empty first label |
+| names | `nc_dns_boundary`, `nc_dns_all_only_empty` | a dNSName constraint match starts at a label boundary; only the empty constraint matches everything |
+| names | `ip_constraint_mask`, `ip_mask_prefix` | an IP constraint match is equality under the mask; a mask octet is accepted exactly when it is a prefix of ones |
+| chain | `pathlen_count_step`, `pathlen_monotone`, `pathlen_zero`, `pathlen_exact` | the count of intermediates below a CA grows by one exactly at a non-self-issued certificate; a pathLen met by a longer tail is met by every shorter one; pathLen 0 admits none, L admits exactly L |
+| chain | `err_most_specific` | the error kept is one of the two, never less specific than either |
+
+The string laws are stated over the matcher's own step functions; where a law composes
+steps (the wildcard), the general case follows by induction from the per-step laws, and
+the composition is checked exhaustively over bounded lengths.
 
 ## 8. Testing
 
