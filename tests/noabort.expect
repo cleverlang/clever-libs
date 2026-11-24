@@ -1,0 +1,14 @@
+src/api.clv: noabort dns_index_len: noabort: proven
+src/api.clv: noabort dns_parse: noabort: proven
+src/api.clv: noabort dns_name_read: noabort: proven
+src/api.clv: noabort dns_name_cmp: noabort: proven
+src/api.clv: noabort dns_work_len: noabort: proven
+src/api.clv: noabort dns_verify_rrsig: noabort: proven
+src/api.clv: noabort dns_ds_match: noabort: proven
+src/api.clv: noabort dns_key_tag: noabort: proven
+src/api.clv: noabort dns_alg_verify: noabort: proven
+src/api.clv: noabort dns_denial: noabort: proven
+src/api.clv: noabort dns_build_query: noabort: proven
+src/api.clv: noabort dns_encode: noabort: proven
+src/api.clv: noabort dns_rdata_expand: noabort: proven
+src/api.clv: noabort dns_chain_verify: noabort: proven

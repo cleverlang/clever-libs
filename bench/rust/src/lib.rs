@@ -78,3 +78,68 @@ pub extern "C" fn hickory_parse(msg: *const u8, len: usize) -> i64 {
         Err(_) => -1,
     }
 }
+
+// ---- DNSSEC: one RRSIG over its RRset, both messages parsed beforehand ----------------------
+
+use hickory_proto::dnssec::rdata::{DNSSECRData, DNSKEY, RRSIG};
+use hickory_proto::dnssec::Verifier;
+use hickory_proto::rr::RData;
+
+pub struct VerifyCase {
+    records: Vec<Record>,
+    sig: RRSIG,
+    key: DNSKEY,
+}
+
+/// Parses the signed response (its answer: an RRset and one RRSIG) and the key response
+/// (its answer's DNSKEY with the given key tag); a handle for hickory_verify, or null.
+#[no_mangle]
+pub extern "C" fn hickory_verify_setup(msg: *const u8, len: usize, kmsg: *const u8, klen: usize, tag: u16) -> *mut VerifyCase {
+    let m = unsafe { std::slice::from_raw_parts(msg, len) };
+    let k = unsafe { std::slice::from_raw_parts(kmsg, klen) };
+    let (Ok(m), Ok(k)) = (Message::from_vec(m), Message::from_vec(k)) else { return std::ptr::null_mut() };
+    let mut sig = None;
+    let mut records = Vec::new();
+    for r in m.answers.iter() {
+        match &r.data {
+            RData::DNSSEC(DNSSECRData::RRSIG(s)) => sig = Some(s.clone()),
+            _ => records.push(r.clone()),
+        }
+    }
+    let mut key = None;
+    for r in k.answers.iter() {
+        if let RData::DNSSEC(DNSSECRData::DNSKEY(d)) = &r.data {
+            if d.calculate_key_tag().ok() == Some(tag) {
+                key = Some(d.clone());
+            }
+        }
+    }
+    match (sig, key) {
+        (Some(sig), Some(key)) => Box::into_raw(Box::new(VerifyCase { records, sig, key })),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// 0 when the signature verifies
+#[no_mangle]
+pub extern "C" fn hickory_verify(c: *const VerifyCase) -> i32 {
+    let c = unsafe { &*c };
+    let name = &c.records[0].name;
+    match c.key.verify_rrsig(name, c.records[0].dns_class, &c.sig, c.records.iter()) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// The encoder: hickory's parse and re-encode of a message (compressed); the length, or -1
+#[no_mangle]
+pub extern "C" fn hickory_reencode(msg: *const u8, len: usize, out: *mut u8, cap: usize) -> i64 {
+    let m = unsafe { std::slice::from_raw_parts(msg, len) };
+    let Ok(p) = Message::from_vec(m) else { return -1 };
+    let Ok(v) = p.to_vec() else { return -1 };
+    if v.len() > cap {
+        return -1;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len()) };
+    v.len() as i64
+}
