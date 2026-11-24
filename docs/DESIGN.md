@@ -53,21 +53,21 @@ implementation is narrower than the RFCs this document says so.
 
 ```
 src/
-  layout.clv   guarded byte access (rd8/rd16/rd32, bytesEq, copies)
+  layout.clv   guarded byte access (rd8/rd16/rd32, bytesEq, copies; from clever-x509)
+  errors.clv   result encoding and the E_* / V_* codes
   name.clv     wire names: the decompression step and loop, label/name bounds, case
-               folding, canonical comparison (RFC 4034 §6.1), label counting, suffixes
-  wire.clv     header, question, RR framing, per-type RDATA validation, the index
-  edns.clv     OPT (RFC 6891): the pseudo-RR's rules and option framing
-  encode.clv   the writer: queries, and whole messages from an index with compression
+               folding, the canonical comparison (RFC 4034 §6.1), label offsets, suffixes
+  wire.clv     header, questions, record framing, per-type RDATA forms, OPT, the index
+  encode.clv   the writer: queries, and whole messages from an index, compressed
   hash.clv     SHA-256/384/512 (from clever-x509 / clever-tls13); sha1.clv: SHA-1
   ed25519.clv  Ed25519 verification (RFC 8032, from clever-x509)
   p256.clv     ECDSA P-256 verification (from clever-tls13, crypto's curve)
   rsa.clv      RSA PKCS#1 v1.5 verification, 1024..4096-bit moduli (from clever-x509)
-  canon.clv    canonical RR form and RRset order (RFC 4034 §6), the signed data
-  dnssec.clv   RRSIG/DNSKEY/DS checks and verification, key tags, chain validation
+  dnssec.clv   canonical RDATA and RRset order, the signed data, RRSIG/DNSKEY/DS checks,
+               the algorithms, key tags
   denial.clv   NSEC (RFC 4035 §5.4) and NSEC3 (RFC 5155 §8) proofs
+  chain.clv    chain validation from trust-anchor DS records
   laws.clv     the kernel-proved laws (§7)
-  tested.clv   laws `clever test` checks in the interpreter
   api.clv      the C / Wasm ABI
 ```
 

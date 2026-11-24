@@ -5,7 +5,8 @@ under ASan/UBSan, both Wasm builds under node --no-maglev) against tests/model.p
 
     tests/difftest.py --n 20000 --seed 1 [--san] [--wasm a.wasm,b.wasm] [--refs]
 
-With --refs the driver also prints the reference libraries' parses; those are compared
+With --refs the driver (out/test/driver-refs: Clever, ldns and c-ares under ASan/UBSan)
+also prints the reference libraries' parses; those are compared
 with the model only where both accept, and every disagreement is written to the private
 security inbox (never to this repository; docs/DESIGN.md §8), the run's output naming
 only how many there were.
@@ -98,6 +99,24 @@ def model_line(m):
     return " ".join(parts)
 
 
+def encode_all(msgs):
+    """(message, dns_encode of it) through out/test/libclever_dns.dylib"""
+    import ctypes
+    L = ctypes.CDLL(os.path.join(ROOT, "out/test/libclever_dns.dylib"))
+    for f in (L.dns_parse, L.dns_encode):
+        f.restype = ctypes.c_uint64
+    idx = ctypes.create_string_buffer(8224)
+    out = ctypes.create_string_buffer(70000)
+    res = []
+    for m in msgs:
+        if L.dns_parse(m, ctypes.c_uint64(len(m)), idx, ctypes.c_uint64(8224)) >> 63:
+            continue
+        n = L.dns_encode(out, ctypes.c_uint64(70000), m, ctypes.c_uint64(len(m)), idx, ctypes.c_uint64(8224))
+        if n >> 63 == 0:
+            res.append((m, out.raw[:n]))
+    return res
+
+
 def run_bin(cmd, data):
     p = subprocess.run(cmd, input=data, capture_output=True)
     if p.returncode != 0:
@@ -133,6 +152,13 @@ def main():
     if "--refs" in a:
         import refcmp
         refcmp.compare(cs, want, os.path.join(ROOT, "out/test/driver-refs"), seed)
+        # Clever's encoder's output, to the model and to the reference libraries: every
+        # accepted message re-encoded must read as the same records
+        enc = encode_all([m for m, w in zip(cs, want) if w.startswith("K")])
+        bad_enc = sum(1 for m, e in enc if model.ref_form(e) != model.ref_form(m))
+        print("encoder: %d messages re-encoded, %d read differently by the model" % (len(enc), bad_enc))
+        fails += 1 if bad_enc else 0
+        refcmp.compare([e for _, e in enc], [model_line(e) for _, e in enc], os.path.join(ROOT, "out/test/driver-refs"), seed + 1000)
     sys.exit(1 if fails else 0)
 
 

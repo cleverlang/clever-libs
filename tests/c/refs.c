@@ -1,13 +1,15 @@
 // The reference libraries' parses, one line each, in the form tests/refcmp.py compares:
 //   "<tag> ok <records>" with each record " section:owner,type,class,ttl,rdata" (hex, names
 //   uncompressed and their case kept, OPT left out), or "<tag> err".
-// H: hickory-proto (bench/rust), L: ldns, K: libknot.
+// H: hickory-proto (bench/rust), L: ldns, K: libknot, C: c-ares (records as
+// " section:,type,class,ttl,": c-ares gives names in presentation form and no raw RDATA).
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ldns/ldns.h>
 #include <libknot/libknot.h>
+#include <ares.h>
 
 size_t hickory_line(const uint8_t *msg, size_t len, uint8_t *out, size_t cap);
 
@@ -60,10 +62,27 @@ static void knot_line(const uint8_t *m, size_t n, FILE *o) {
   free(w);
 }
 
+static void cares_line(const uint8_t *m, size_t n, FILE *o) {
+  ares_dns_record_t *rec = NULL;
+  if (ares_dns_parse(m, n, 0, &rec) != ARES_SUCCESS) { fprintf(o, "C err\n"); return; }
+  fprintf(o, "C ok");
+  ares_dns_section_t secs[3] = {ARES_SECTION_ANSWER, ARES_SECTION_AUTHORITY, ARES_SECTION_ADDITIONAL};
+  for (int s = 0; s < 3; s++) {
+    for (size_t i = 0; i < ares_dns_record_rr_cnt(rec, secs[s]); i++) {
+      const ares_dns_rr_t *rr = ares_dns_record_rr_get_const(rec, secs[s], i);
+      if (ares_dns_rr_get_type(rr) == ARES_REC_TYPE_OPT) continue;
+      fprintf(o, " %d:,%u,%u,%u,", s + 1, (unsigned)ares_dns_rr_get_type(rr), (unsigned)ares_dns_rr_get_class(rr), (unsigned)ares_dns_rr_get_ttl(rr));
+    }
+  }
+  fprintf(o, "\n");
+  ares_dns_record_destroy(rec);
+}
+
 void refs_line(const uint8_t *m, size_t n, FILE *o) {
   static uint8_t buf[1 << 20];
   hickory_line(m, n, buf, sizeof buf);
   fprintf(o, "%s\n", buf);
   ldns_line(m, n, o);
   knot_line(m, n, o);
+  cares_line(m, n, o);
 }

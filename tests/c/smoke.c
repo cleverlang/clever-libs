@@ -1,5 +1,5 @@
-// dist/ on its own: build a query, parse it, read its name back, compare two names, and
-// verify the RFC 8080 §6.1 Ed25519 example (example.com MX, key tag 3613).
+// dist/ on its own: build a query, parse it, read its name back, compare two names, refuse
+// a truncated message. (The DNSSEC vectors run through tests/rfc_vectors.py.)
 #include <stdio.h>
 #include <string.h>
 #include "clever_dns.h"
