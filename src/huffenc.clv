@@ -1,0 +1,122 @@
+package jpeg
+
+// The encoder's entropy coder (F.1.2): a bit writer with 0xFF stuffing and the block coder
+// of libjpeg's jchuff.c with the Annex K tables.
+//
+// The writer's state, in the caller's locals: `acc` holds the pending bits in its low `cnt`
+// bits (cnt < 32 between calls; the bits above them are stale), `op` is the next output
+// byte. A put appends up to 32 bits; when 32 or more are pending, the oldest 32 leave as
+// four bytes: one big-endian store when none of them is 0xFF (one word test), else byte by
+// byte with a zero after each 0xFF. The caller guarantees room in dst for what it writes
+// (the encoder checks once an MCU); a store that would not fit is skipped.
+
+inline fun outByte(dst: &mut Bytes, op: &mut U64, b: U64) {
+  val o = op
+  if (o < dst.len) { dst[o] = b.truncU8() }
+  op = o +% 1u64
+}
+
+// Four bytes of entropy-coded data, big-endian in the low 32 bits of w.
+inline fun flush32(dst: &mut Bytes, op: &mut U64, w: U64) {
+  val o = op
+  if (!hasFF(w & 0xFFFFFFFFu64) && o <= dst.len && dst.len - o >= 4u64) {
+    dst.storeBe32(o, w.truncU32())
+    op = o +% 4u64
+  } else {
+    for (i in 0u64 until 4u64) {
+      val b = (w >> ((3u64 - i) << 3)) & 255u64
+      outByte(dst, op, b)
+      if (b == 255u64) { outByte(dst, op, 0u64) }
+    }
+  }
+}
+
+// Appends the low n bits of `bits` (n <= 32; the bits above them are 0).
+inline fun putBits(dst: &mut Bytes, op: &mut U64, acc: &mut U64, cnt: &mut U64, bits: U64, n: U64) {
+  val a = (acc << (n & 63u64)) | bits
+  val c = (cnt & 31u64) + (n & 63u64)
+  acc = a
+  if (c >= 32u64) {
+    flush32(dst, op, a >> ((c - 32u64) & 63u64))
+    cnt = c - 32u64
+  } else { cnt = c }
+}
+
+// Pads the pending bits with ones to a byte boundary and writes them (F.1.2.3).
+fun flushBits(dst: &mut Bytes, op0: U64, acc: U64, cnt0: U64): U64 {
+  var op = op0
+  val pad = (8u64 - (cnt0 & 7u64)) & 7u64
+  val a = (acc << pad) | ((1u64 << pad) - 1u64)
+  val c = (cnt0 & 31u64) + pad
+  for (i in 0u64 until 4u64) {
+    if (i * 8u64 < c) {
+      val b = (a >> ((c -% 8u64 -% i * 8u64) & 63u64)) & 255u64
+      outByte(dst, op, b)
+      if (b == 255u64) { outByte(dst, op, 0u64) }
+    }
+  }
+  op
+}
+
+// The code of symbol sym in table t (STD_HUFF's order: 0 DC luminance, 1 AC luminance, 2 DC
+// chrominance, 3 AC chrominance): (code, length).
+inline fun encCode(t: U64, sym: U64): U64 = ENC_HUFF[(((t & 3u64) << 8) | (sym & 255u64)) & 1023u64].toU64()
+
+// The category of the 16-bit two's-complement value v (F.1.2.1.1: the bits of |v|) and
+// the bits that follow its code: v for v > 0, v - 1 for v < 0, in `category` bits.
+inline fun valueBits(v: U64): (U64, U64) {
+  val neg = (v >> 15) & 1u64
+  val a = if (neg != 0u64) { (0u64 -% v) & 0xFFFFu64 } else { v & 0xFFFFu64 }
+  val nb = (64u64 -% clz(a)) & 31u64
+  val bits = (v -% neg) & ((1u64 << nb) -% 1u64)
+  (nb, bits)
+}
+
+// The value bits are the specification's: for a category n value, v itself when positive
+// and v - 1 = v + 2^n - 1 (mod 2^n) when negative, which EXTEND maps back to v.
+law value_bits_roundtrip(v: U64, n: U64): !(n >= 1u64 && n <= 15u64 && v >= (1u64 << (n - 1u64)) && v < (1u64 << n)) ||
+    (extendSpec(v, n) == v && (extendSpec((0u64 -% v -% 1u64) & ((1u64 << n) - 1u64), n) == 0u64 -% v))
+  proof by bv
+
+// One block (row-major, quantized; nz its zig-zag nonzero mask from fdctQuant) with DC table
+// tdc and AC table tac: the DC difference from pred, then run/size symbols, ZRL for runs
+// above 15, EOB unless coefficient 63 is coded.
+inline fun encodeBlock(dst: &mut Bytes, op: &mut U64, acc: &mut U64, cnt: &mut U64, blk: &Array<U16, 64>, nz: U64,
+    pred: &mut U64, tdc: U64, tac: U64) {
+  val dc = blk[0].toU64()
+  val (dn, dbits) = valueBits((dc -% pred) & 0xFFFFu64)
+  pred = dc
+  val dcode = encCode(tdc, dn)
+  putBits(dst, op, acc, cnt, ((dcode & 0xFFFFu64) << (dn & 15u64)) | dbits, (dcode >> 16) +% dn)
+  var m = nz & 0xFFFFFFFFFFFFFFFEu64
+  var last = 0u64
+  val zrl = encCode(tac, 0xF0u64)
+  for (it in 0u64 until 63u64) {
+    if (m == 0u64) { break }
+    val kk = ctz(m) & 63u64
+    m = m & (m -% 1u64)
+    var run = (kk -% last -% 1u64) & 63u64
+    last = kk
+    for (z in 0u64 until 3u64) {
+      if (run >= 16u64) {
+        putBits(dst, op, acc, cnt, zrl & 0xFFFFu64, zrl >> 16)
+        run = run - 16u64
+      }
+    }
+    val (n, bits) = valueBits(blk[zigzag(kk)].toU64())
+    val code = encCode(tac, ((run & 15u64) << 4) | (n & 15u64))
+    putBits(dst, op, acc, cnt, ((code & 0xFFFFu64) << (n & 15u64)) | bits, (code >> 16) +% (n & 15u64))
+  }
+  if (last != 63u64) {
+    val eob = encCode(tac, 0u64)
+    putBits(dst, op, acc, cnt, eob & 0xFFFFu64, eob >> 16)
+  }
+}
+
+// A dummy block (jccoefct.c): its DC is the predictor and it has no AC coefficient.
+inline fun encodeDummy(dst: &mut Bytes, op: &mut U64, acc: &mut U64, cnt: &mut U64, tdc: U64, tac: U64) {
+  val d = encCode(tdc, 0u64)
+  putBits(dst, op, acc, cnt, d & 0xFFFFu64, d >> 16)
+  val eob = encCode(tac, 0u64)
+  putBits(dst, op, acc, cnt, eob & 0xFFFFu64, eob >> 16)
+}

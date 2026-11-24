@@ -304,11 +304,14 @@ law bias_even(a2: U32, a6: U32):
 
 // (the odd part: o0 and o3 from inputs 1 and 7 and the sums z3 = 7 + 3, z4 = 5 + 1)
 inline fun bw(w: U32): U32 = (w & 0xFFFFu32) ^ 0x8000u32
-law bias_odd_07(a1: U32, a7: U32, z3: U32, z4: U32):
-    (K_O0 +% (bw(z4) *% 9633u32 -% bw(z3) *% 6436u32) -% bw(a7) *% 4927u32 -% bw(a1) *% 7373u32 ==
-       (sx16(z4) *% 9633u32 -% sx16(z3) *% 6436u32) -% sx16(a7) *% 4927u32 -% sx16(a1) *% 7373u32) &&
-    (K_O3 +% (bw(z3) *% 9633u32 +% bw(z4) *% 6437u32) +% bw(a1) *% 4926u32 -% bw(a7) *% 7373u32 ==
-       (sx16(z3) *% 9633u32 +% sx16(z4) *% 6437u32) +% sx16(a1) *% 4926u32 -% sx16(a7) *% 7373u32)
+law bias_odd_0(a1: U32, a7: U32, z3: U32, z4: U32):
+    K_O0 +% (bw(z4) *% 9633u32 -% bw(z3) *% 6436u32) -% bw(a7) *% 4927u32 -% bw(a1) *% 7373u32 ==
+      (sx16(z4) *% 9633u32 -% sx16(z3) *% 6436u32) -% sx16(a7) *% 4927u32 -% sx16(a1) *% 7373u32
+  proof by bv
+
+law bias_odd_3(a1: U32, a7: U32, z3: U32, z4: U32):
+    K_O3 +% (bw(z3) *% 9633u32 +% bw(z4) *% 6437u32) +% bw(a1) *% 4926u32 -% bw(a7) *% 7373u32 ==
+      (sx16(z3) *% 9633u32 +% sx16(z4) *% 6437u32) +% sx16(a1) *% 4926u32 -% sx16(a7) *% 7373u32
   proof by bv
 
 law bias_odd_12(a3: U32, a5: U32, z3: U32, z4: U32):
