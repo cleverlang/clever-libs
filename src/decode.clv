@@ -34,12 +34,12 @@ const UP_H2V2: U64 = 3u64
 const UP_BOX: U64 = 4u64
 
 fun upMethod(info: &Array<U64, 96>, c: U64): U64 {
-  val h = info[compSlot(c, C_H)]
-  val v = info[compSlot(c, C_V)]
+  val h = comp(info, c, C_H)
+  val v = comp(info, c, C_V)
   if (h == 0u64 || v == 0u64) { return UP_NONE }
   val hx = info[I_MAXH] / h
   val vx = info[I_MAXV] / v
-  val cw = info[compSlot(c, C_CW)]
+  val cw = comp(info, c, C_CW)
   if (hx == 1u64 && vx == 1u64) { UP_NONE }
   else if (hx == 2u64 && vx == 1u64 && cw > 2u64) { UP_H2V1 }
   else if (hx == 1u64 && vx == 2u64) { UP_H1V2 }
@@ -52,7 +52,7 @@ fun isYcc(info: &Array<U64, 96>): Bool {
   if (info[I_NC] != 3u64) { return true }
   if (info[I_JFIF] != 0u64) { return true }
   if (info[I_ADOBE] != 0u64) { return info[I_ADOBE] != 1u64 }
-  !(info[compSlot(0u64, C_ID)] == 82u64 && info[compSlot(1u64, C_ID)] == 71u64 && info[compSlot(2u64, C_ID)] == 66u64)
+  !(comp(info, 0u64, C_ID) == 82u64 && comp(info, 1u64, C_ID) == 71u64 && comp(info, 2u64, C_ID) == 66u64)
 }
 
 // Is component c needed for the output format? (Gray output of a YCbCr image is its Y.)
@@ -73,8 +73,8 @@ fun decodeLayout(info: &Array<U64, 96>, L: &mut Array<U64, 32>): U64 {
   var at = W_FIXED
   var lag = 0u64
   for (c in 0u64 until nc) {
-    val h = info[compSlot(c, C_H)]
-    val v = info[compSlot(c, C_V)]
+    val h = comp(info, c, C_H)
+    val v = comp(info, c, C_V)
     if (h == 0u64 || h > 4u64 || v == 0u64 || v > 4u64) { return ERR_SAMPLING }
     val stride = mcuw *% h *% 8u64 +% 48u64
     L[(L_STRIP + c) & 31u64] = at
@@ -92,8 +92,8 @@ fun decodeLayout(info: &Array<U64, 96>, L: &mut Array<U64, 32>): U64 {
   }
   for (c in 0u64 until nc) {
     L[(L_COEF + c) & 31u64] = at
-    val h = info[compSlot(c, C_H)] & 7u64
-    val v = info[compSlot(c, C_V)] & 7u64
+    val h = comp(info, c, C_H) & 7u64
+    val v = comp(info, c, C_V) & 7u64
     if (stored) { at = at +% (mcuw *% h) *% (mcuh *% v) *% 128u64 }
   }
   L[L_END] = at
@@ -132,7 +132,7 @@ fun copyWithin(ws: &mut Bytes, d: U64, s: U64, n: U64) {
 fun latchQuant(ws: &mut Bytes, info: &mut Array<U64, 96>, c: U64): U64 {
   if (ws.len < W_FIXED) { return ERR_WS_TOO_SMALL }
   if (((info[I_LATCHED] >> (c & 3u64)) & 1u64) != 0u64) { return 0u64 }
-  val tq = info[compSlot(c, C_TQ)] & 3u64
+  val tq = comp(info, c, C_TQ) & 3u64
   if (((info[I_QDEF] >> tq) & 1u64) == 0u64) { return ERR_NO_TABLE }
   for (k in 0u64 until 64u64) {
     val q = ws.loadLe16(W_QT + (tq << 7) + ((k & 63u64) << 1))
@@ -146,14 +146,14 @@ fun latchQuant(ws: &mut Bytes, info: &mut Array<U64, 96>, c: U64): U64 {
 // The offset in ws of the full-resolution row y of component c, while the strips hold MCU
 // row m: a strip row, or the component's line buffer after upsampling into it.
 fun compRow(ws: &mut Bytes, info: &Array<U64, 96>, L: &Array<U64, 32>, c: U64, m: U64, y: U64): U64 {
-  val h = info[compSlot(c, C_H)]
-  val v = info[compSlot(c, C_V)]
+  val h = comp(info, c, C_H)
+  val v = comp(info, c, C_V)
   if (h == 0u64 || h > 4u64 || v == 0u64 || v > 4u64 || y > 0xFFFFu64 || m > 0xFFFFu64) { return 0u64 }
   val hx = info[I_MAXH] / h
   val vx = info[I_MAXV] / v
   if (vx == 0u64 || vx > 4u64) { return 0u64 }
-  val cw = info[compSlot(c, C_CW)]
-  val ch = info[compSlot(c, C_CH)]
+  val cw = comp(info, c, C_CW)
+  val ch = comp(info, c, C_CH)
   val strip = L[(L_STRIP + (c & 3u64)) & 31u64]
   val stride = L[(L_STRIDE + (c & 3u64)) & 31u64]
   val line = L[(L_LINE + (c & 3u64)) & 31u64] +% 16u64
@@ -219,7 +219,7 @@ fun finishMcuRow(dst: &mut Bytes, ws: &mut Bytes, info: &Array<U64, 96>, L: &Arr
   val ycc = L[L_YCC] != 0u64
   for (c in 0u64 until info[I_NC]) {
     if (c < 3u64 && compNeeded(c, fmt, ycc)) {
-      val v = info[compSlot(c, C_V)]
+      val v = comp(info, c, C_V)
       val strip = L[(L_STRIP + c) & 31u64]
       val stride = L[(L_STRIDE + c) & 31u64]
       if (v >= 1u64 && v <= 4u64 && stride <= 0x100000u64) { copyWithin(ws, strip, strip +% 8u64 *% v *% stride, 2u64 *% stride) }
@@ -233,9 +233,9 @@ fun stripBlocks(info: &Array<U64, 96>, L: &Array<U64, 32>, fmt: U64, bd: &mut Ar
   var j = 0u64
   for (i in 0u64 until info[I_NS]) {
     if (i > 2u64) { return 0u64 }
-    val c = info[scompSlot(i, 0u64)]
-    val h = info[compSlot(c, C_H)]
-    val v = info[compSlot(c, C_V)]
+    val c = scomp(info, i, 0u64)
+    val h = comp(info, c, C_H)
+    val v = comp(info, c, C_V)
     if (h > 4u64 || v > 4u64 || c > 2u64) { return 0u64 }
     val strip = L[(L_STRIP + c) & 31u64]
     val stride = L[(L_STRIDE + c) & 31u64]
@@ -243,8 +243,8 @@ fun stripBlocks(info: &Array<U64, 96>, L: &Array<U64, 32>, fmt: U64, bd: &mut Ar
       for (bx in 0u64 until h) {
         if (j >= 10u64) { return 0u64 }
         bd[j * 6u64 + BD_COMP] = c
-        bd[j * 6u64 + BD_DC] = htIndex(0u64, info[scompSlot(i, 1u64)])
-        bd[j * 6u64 + BD_AC] = htIndex(1u64, info[scompSlot(i, 2u64)])
+        bd[j * 6u64 + BD_DC] = htIndex(0u64, scomp(info, i, 1u64))
+        bd[j * 6u64 + BD_AC] = htIndex(1u64, scomp(info, i, 2u64))
         bd[j * 6u64 + BD_Q] = c
         bd[j * 6u64 + BD_OFF] = strip +% (2u64 +% by *% 8u64) *% stride +% 16u64 +% bx *% 8u64
         bd[j * 6u64 + BD_STEP] = if (compNeeded(c, fmt, ycc)) { h * 8u64 } else { 0u64 }

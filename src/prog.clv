@@ -32,8 +32,8 @@ inline fun acSymbol(src: &Bytes, ws: &Bytes, acb: U64, bb: &mut U64, nb: &mut U6
   refill(src, src.len, bb, nb, ip, over)
   var f = htEntry(ws, acb, bb >> 54)
   if ((f & E_SPECIAL) != 0u32) {
-    if ((f & 31u32) != 0u32) {
-      val le = (f & 31u32).toU64()
+    if ((f & 63u32) != 0u32) {
+      val le = (f & 63u32).toU64()
       bb = bb << le
       nb = nb -% le
       return (1u64, ((f >> 12) & 15u32).toU64(), 0u64)
@@ -45,15 +45,13 @@ inline fun acSymbol(src: &Bytes, ws: &Bytes, acb: U64, bb: &mut U64, nb: &mut U6
       nb = nb -% l
       return (1u64, (sym >> 4) & 15u64, 0u64)
     }
-    f = (l | ((sym & 15u64) << 8) | (((sym >> 4) & 15u64) << 12)).truncU32()
+    f = ((l +% (sym & 15u64)) | ((sym & 15u64) << 8) | (((sym >> 4) & 15u64) << 12)).truncU32()
   }
-  val l1 = (f & 31u32).toU64()
-  bb = bb << l1
-  nb = nb -% l1
+  val t1 = (f & 63u32).toU64()
   val s1 = ((f >> 8) & 15u32).toU64()
-  val v = ((f >> 16).toU64() +% extendTop(bb, s1)) & 0xFFFFu64
-  bb = bb << s1
-  nb = nb -% s1
+  val v = ((f >> 16).toU64() +% extendTop(bb << ((t1 -% s1) & 63u64), s1)) & 0xFFFFu64
+  bb = bb << t1
+  nb = nb -% t1
   (0u64, ((f >> 12) & 15u32).toU64(), v)
 }
 
@@ -64,15 +62,13 @@ inline fun dcDiff(src: &Bytes, ws: &Bytes, dcb: U64, bb: &mut U64, nb: &mut U64,
   if ((e & E_SPECIAL) != 0u32) {
     val (sym, l) = longCode(ws, dcb, bb)
     if (l == 0u64) { return 0x10000u64 }
-    e = (l | ((sym & 15u64) << 8)).truncU32()
+    e = ((l +% (sym & 15u64)) | ((sym & 15u64) << 8)).truncU32()
   }
-  val l0 = (e & 31u32).toU64()
-  bb = bb << l0
-  nb = nb -% l0
+  val t0 = (e & 63u32).toU64()
   val s0 = ((e >> 8) & 15u32).toU64()
-  val d = ((e >> 16).toU64() +% extendTop(bb, s0)) & 0xFFFFu64
-  bb = bb << s0
-  nb = nb -% s0
+  val d = ((e >> 16).toU64() +% extendTop(bb << ((t0 -% s0) & 63u64), s0)) & 0xFFFFu64
+  bb = bb << t0
+  nb = nb -% t0
   d
 }
 
@@ -272,7 +268,7 @@ fun checkProgression(info: &Array<U64, 96>, cb: &mut Array<U8, 192>): U64 {
   if (ss > se || se > 63u64) { return ERR_PROGRESSION }
   for (i in 0u64 until info[I_NS]) {
     if (i > 2u64) { return ERR_PROGRESSION }
-    val c = info[scompSlot(i, 0u64)]
+    val c = scomp(info, i, 0u64)
     if (c > 2u64) { return ERR_PROGRESSION }
     if (ss > 0u64 && cb[c * 64u64] == 0xFFu8) { return ERR_PROGRESSION }
     for (k in ss until se + 1u64) {
@@ -304,16 +300,16 @@ fun storedScan(src: &Bytes, ws: &mut Bytes, info: &mut Array<U64, 96>, L: &Array
   // rowStep[i]: how far a scan component's blocks move per MCU row
   var rowStep = [0u64; 4]
   for (i in 0u64 until ns) {
-    val c = info[scompSlot(i, 0u64)]
+    val c = scomp(info, i, 0u64)
     if (c > 2u64) { return ERR_SOS }
     val r = latchQuant(ws, info, c)
     if (r != 0u64) { return r }
-    val h = if (ns == 1u64) { 1u64 } else { info[compSlot(c, C_H)] }
-    val v = if (ns == 1u64) { 1u64 } else { info[compSlot(c, C_V)] }
+    val h = if (ns == 1u64) { 1u64 } else { comp(info, c, C_H) }
+    val v = if (ns == 1u64) { 1u64 } else { comp(info, c, C_V) }
     if (h == 0u64 || h > 4u64 || v == 0u64 || v > 4u64) { return ERR_SAMPLING }
     if (ns == 1u64) {
-      cols = info[compSlot(c, C_BW)]
-      rows = info[compSlot(c, C_BH)]
+      cols = comp(info, c, C_BW)
+      rows = comp(info, c, C_BH)
     }
     val pbw = L[L_PBW + c]
     if (pbw > 0x10000u64) { return ERR_SOF }
@@ -322,8 +318,8 @@ fun storedScan(src: &Bytes, ws: &mut Bytes, info: &mut Array<U64, 96>, L: &Array
       for (bx in 0u64 until h) {
         if (j >= 10u64) { return ERR_SAMPLING }
         pd[j * 5u64 + PD_COMP] = i
-        pd[j * 5u64 + PD_DC] = htIndex(0u64, info[scompSlot(i, 1u64)])
-        pd[j * 5u64 + PD_AC] = htIndex(1u64, info[scompSlot(i, 2u64)])
+        pd[j * 5u64 + PD_DC] = htIndex(0u64, scomp(info, i, 1u64))
+        pd[j * 5u64 + PD_AC] = htIndex(1u64, scomp(info, i, 2u64))
         pd[j * 5u64 + PD_OFF] = L[L_COEF + c] +% (by *% pbw +% bx) *% 128u64
         pd[j * 5u64 + PD_STEP] = h * 128u64
         j = j + 1u64
@@ -340,9 +336,9 @@ fun storedScan(src: &Bytes, ws: &mut Bytes, info: &mut Array<U64, 96>, L: &Array
     // the next MCU row's blocks
     var jj = 0u64
     for (i in 0u64 until ns) {
-      val c = info[scompSlot(i, 0u64)]
-      val h = if (ns == 1u64) { 1u64 } else { info[compSlot(c, C_H)] & 7u64 }
-      val v = if (ns == 1u64) { 1u64 } else { info[compSlot(c, C_V)] & 7u64 }
+      val c = scomp(info, i, 0u64)
+      val h = if (ns == 1u64) { 1u64 } else { comp(info, c, C_H) & 7u64 }
+      val v = if (ns == 1u64) { 1u64 } else { comp(info, c, C_V) & 7u64 }
       for (b in 0u64 until h * v) {
         if (jj < 10u64) { pd[jj * 5u64 + PD_OFF] = pd[jj * 5u64 + PD_OFF] +% rowStep[i & 3u64] }
         jj = jj +% 1u64
@@ -363,7 +359,7 @@ fun storedToStrips(ws: &mut Bytes, info: &Array<U64, 96>, L: &Array<U64, 32>, m:
   var blk = [0u16; 64]
   for (c in 0u64 until info[I_NC]) {
     if (c < 3u64 && compNeeded(c, fmt, ycc)) {
-      val v = info[compSlot(c, C_V)]
+      val v = comp(info, c, C_V)
       val pbw = L[L_PBW + c]
       val strip = L[L_STRIP + c]
       val stride = L[L_STRIDE + c]

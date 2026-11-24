@@ -56,6 +56,26 @@ inline fun scompSlot(i: U64, f: U64): U64 = (I_SCOMP + (if (i > 2u64) { 2u64 } e
 
 inline fun ceilDiv(a: U64, b: U64): U64 = if (b == 0u64 || a > 0x100000000u64) { 0u64 } else { (a +% (b -% 1u64)) / b }
 
+// Field f of component c, and slot f of scan component i. (The index is computed before the
+// array is touched: an index expression that contains a call makes the compiler take a
+// snapshot of the whole array first.)
+inline fun comp(info: &Array<U64, 96>, c: U64, f: U64): U64 {
+  val i = compSlot(c, f)
+  info[i & 63u64]
+}
+inline fun setComp(info: &mut Array<U64, 96>, c: U64, f: U64, v: U64) {
+  val i = compSlot(c, f)
+  info[i] = v
+}
+inline fun scomp(info: &Array<U64, 96>, i: U64, f: U64): U64 {
+  val k = scompSlot(i, f)
+  info[k & 63u64]
+}
+inline fun setScomp(info: &mut Array<U64, 96>, i: U64, f: U64, v: U64) {
+  val k = scompSlot(i, f)
+  info[k] = v
+}
+
 // A byte and a big-endian 16-bit field of the data, 0 outside it. The parsers check their
 // segments' extents themselves; reading through these keeps every access plainly in range.
 inline fun u8At(src: &Bytes, o: U64): U64 = if (o < src.len) { src[o].toU64() } else { 0u64 }
@@ -138,24 +158,24 @@ fun frameGeometry(info: &mut Array<U64, 96>, w: U64, h: U64, nc: U64): U64 {
   var maxH = 1u64
   var maxV = 1u64
   for (c in 0u64 until nc) {
-    val ch = info[compSlot(c, C_H)]
-    val cv = info[compSlot(c, C_V)]
+    val ch = comp(info, c, C_H)
+    val cv = comp(info, c, C_V)
     if (ch == 0u64 || ch > 4u64 || cv == 0u64 || cv > 4u64) { return ERR_SAMPLING }
     if (ch > maxH) { maxH = ch }
     if (cv > maxV) { maxV = cv }
   }
   for (c in 0u64 until nc) {
-    val ch = info[compSlot(c, C_H)]
-    val cv = info[compSlot(c, C_V)]
+    val ch = comp(info, c, C_H)
+    val cv = comp(info, c, C_V)
     if (ch == 0u64 || ch > 4u64 || cv == 0u64 || cv > 4u64) { return ERR_SAMPLING }
     if (maxH % ch != 0u64 || maxV % cv != 0u64) { return ERR_SAMPLING }
     // at most 65500 * 4: no wrap
     val cw = ceilDiv(w *% ch, maxH)
     val chh = ceilDiv(h *% cv, maxV)
-    info[compSlot(c, C_CW)] = cw
-    info[compSlot(c, C_CH)] = chh
-    info[compSlot(c, C_BW)] = ceilDiv(cw, 8u64)
-    info[compSlot(c, C_BH)] = ceilDiv(chh, 8u64)
+    setComp(info, c, C_CW, cw)
+    setComp(info, c, C_CH, chh)
+    setComp(info, c, C_BW, ceilDiv(cw, 8u64))
+    setComp(info, c, C_BH, ceilDiv(chh, 8u64))
   }
   info[I_MAXH] = maxH
   info[I_MAXV] = maxV
@@ -186,12 +206,12 @@ fun parseSof(src: &Bytes, info: &mut Array<U64, 96>, at: U64, dl: U64, m: U64): 
     val tq = u8At(src, at +% 8u64 +% 3u64 *% c)
     if ((hv >> 4) == 0u64 || (hv >> 4) > 4u64 || (hv & 15u64) == 0u64 || (hv & 15u64) > 4u64) { return ERR_SAMPLING }
     if (tq > 3u64) { return ERR_SOF }
-    for (d in 0u64 until c) { if (info[compSlot(d, C_ID)] == id) { return ERR_SOF } }
-    info[compSlot(c, C_ID)] = id
+    for (d in 0u64 until c) { if (comp(info, d, C_ID) == id) { return ERR_SOF } }
+    setComp(info, c, C_ID, id)
     // (a lone component is never interleaved: its sampling factors do not matter, A.2.2)
-    info[compSlot(c, C_H)] = if (nc == 1u64) { 1u64 } else { hv >> 4 }
-    info[compSlot(c, C_V)] = if (nc == 1u64) { 1u64 } else { hv & 15u64 }
-    info[compSlot(c, C_TQ)] = tq
+    setComp(info, c, C_H, if (nc == 1u64) { 1u64 } else { hv >> 4 })
+    setComp(info, c, C_V, if (nc == 1u64) { 1u64 } else { hv & 15u64 })
+    setComp(info, c, C_TQ, tq)
   }
   val g = frameGeometry(info, w, h, nc)
   if (g != 0u64) { return g }
@@ -209,7 +229,7 @@ fun scanComponent(info: &Array<U64, 96>, id: U64, td: U64, ta: U64, next: U64, n
   val nc = info[I_NC]
   if (td > 3u64 || ta > 3u64) { return 0x100u64 + ERR_SOS }
   var ci = 3u64
-  for (c in 0u64 until 3u64) { if (ci == 3u64 && c < nc && c >= next && info[compSlot(c, C_ID)] == id) { ci = c } }
+  for (c in 0u64 until 3u64) { if (ci == 3u64 && c < nc && c >= next && comp(info, c, C_ID) == id) { ci = c } }
   if (ci >= 3u64) { return 0x100u64 + ERR_SOS }
   if (needDc && ((info[I_HDEF] >> (htIndex(0u64, td) & 7u64)) & 1u64) == 0u64) { return 0x100u64 + ERR_NO_TABLE }
   if (needAc && ((info[I_HDEF] >> (htIndex(1u64, ta) & 7u64)) & 1u64) == 0u64) { return 0x100u64 + ERR_NO_TABLE }
@@ -255,10 +275,10 @@ fun parseSos(src: &Bytes, info: &mut Array<U64, 96>, at: U64, dl: U64): U64 {
     val ci = scanComponent(info, id, tt >> 4, tt & 15u64, next, !prog || (ss == 0u64 && ah == 0u64), !prog || ss != 0u64)
     if (ci >= 0x100u64) { return ci - 0x100u64 }
     next = ci + 1u64
-    info[scompSlot(i, 0u64)] = ci
-    info[scompSlot(i, 1u64)] = tt >> 4
-    info[scompSlot(i, 2u64)] = tt & 15u64
-    blocks = blocks +% (info[compSlot(ci, C_H)] & 7u64) * (info[compSlot(ci, C_V)] & 7u64)
+    setScomp(info, i, 0u64, ci)
+    setScomp(info, i, 1u64, tt >> 4)
+    setScomp(info, i, 2u64, tt & 15u64)
+    blocks = blocks +% (comp(info, ci, C_H) & 7u64) * (comp(info, ci, C_V) & 7u64)
   }
   if (ns > 1u64 && blocks > 10u64) { return ERR_SAMPLING }
   info[I_NS] = ns

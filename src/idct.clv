@@ -15,65 +15,116 @@ package jpeg
 //
 // A block is 64 16-bit words in row-major order, already dequantized (wrapping, 16 bits).
 // Each pass runs its 8 one-dimensional transforms in the lanes of 16-bit vectors (the
-// products in two 32-bit halves); the block is transposed between and after the passes.
+// products in two 32-bit halves); the block is transposed between the passes, and the
+// samples are transposed as bytes on the way out.
+//
+// Signed products without sign extension. The products are of signed 16-bit lanes by
+// constants, and the only widening multiply of vectors is unsigned (UMULL). With
+// x' = x ^ 0x8000 = x + 32768 as an unsigned word, c x = c x' - 32768 c modulo 2^32 (law
+// bias_product), so a sum of products is the sum of the unsigned products of the biased
+// inputs plus one constant, which starts the accumulator (UMLAL/UMLSL add into it). Each
+// input costs one EOR instead of a sign extension, and each product is one instruction.
+//
+// Three variants compute the same function: idctFull; idctSparse, for a block whose
+// nonzero coefficients are all in its top-left 4x4 (pass 1 then has four nonzero columns
+// with inputs 4..7 zero, pass 2 inputs 4..7 zero); idctDc. Terms that are zero are left out,
+// which changes nothing in wrapping arithmetic.
 
-const F_0_541: U32 = 4433u32
-const F_0_541_P_0_765: U32 = 10703u32
-const F_0_541_M_1_847: U32 = 0xFFFFD630u32      // -10704
-const F_1_175: U32 = 9633u32
-const F_1_175_M_1_961: U32 = 0xFFFFE6DCu32      // -6436
-const F_1_175_M_0_390: U32 = 6437u32
-const F_0_298_M_0_899: U32 = 0xFFFFECC1u32      // -4927
-const F_2_053_M_2_562: U32 = 0xFFFFEFB0u32      // -4176
-const F_3_072_M_2_562: U32 = 4177u32
-const F_1_501_M_0_899: U32 = 4926u32
-const F_N_0_899: U32 = 0xFFFFE333u32            // -7373
-const F_N_2_562: U32 = 0xFFFFADFDu32            // -20995
+// The magnitudes of jidctint-neon.c's constants (13-bit fixed point).
+const C_0_541: U16 = 4433u16            // 0.541196100
+const C_0_541_P_0_765: U16 = 10703u16   // 0.541196100 + 0.765366865
+const C_1_847_M_0_541: U16 = 10704u16   // 1.847759065 - 0.541196100, subtracted
+const C_1_175: U16 = 9633u16            // 1.175875602
+const C_1_961_M_1_175: U16 = 6436u16    // subtracted
+const C_1_175_M_0_390: U16 = 6437u16
+const C_0_899_M_0_298: U16 = 4927u16    // subtracted
+const C_2_562_M_2_053: U16 = 4176u16    // subtracted
+const C_3_072_M_2_562: U16 = 4177u16
+const C_1_501_M_0_899: U16 = 4926u16
+const C_0_899: U16 = 7373u16            // subtracted
+const C_2_562: U16 = 20995u16           // subtracted
+const C_ONE: U16 = 8192u16              // 2^13
 
-// The low / high four lanes of v, sign-extended to 32 bits.
-inline fun sxLo(v: Vec<U16, 8>): Vec<U32, 4> = sar(Vec<U32, 4>.from(v.shuffle(0, 0, 1, 1, 2, 2, 3, 3)), 16)
-inline fun sxHi(v: Vec<U16, 8>): Vec<U32, 4> = sar(Vec<U32, 4>.from(v.shuffle(4, 4, 5, 5, 6, 6, 7, 7)), 16)
+// -32768 times the sum of the signed constants of each accumulator (script in
+// docs/DESIGN.md; the laws below check them against the signed form).
+const K_E2: U32 = 0x0C3F8000u32
+const K_E3: U32 = 0xE2700000u32
+const K_E0: U32 = 0xF0000000u32
+const K_O0: U32 = 0x11C78000u32
+const K_O1: U32 = 0x11C68000u32
+const K_O2: U32 = 0x1A9A8000u32
+const K_O3: U32 = 0xE5648000u32
+// the same when inputs 4..7 are zero
+const S_E2: U32 = 0xF7578000u32
+const S_E3: U32 = 0xEB188000u32
+const S_O0: U32 = 0x08280000u32
+const S_O1: U32 = 0x099E8000u32
+const S_O2: U32 = 0xF1990000u32
+const S_O3: U32 = 0xD6FE0000u32
 
 inline fun k(c: U32): Vec<U32, 4> = Vec<U32, 4>.splat(c)
+inline fun bias(v: Vec<U16, 8>): Vec<U16, 8> = v ^ Vec<U16, 8>.splat(0x8000u16)
 
-// One-dimensional transform of four lanes. a1..a7 are the inputs 1, 2, 3, 5, 6, 7; s04 and
-// d04 are inputs 0 + 4 and 0 - 4, z3 = input 7 + input 3 and z4 = input 5 + input 1, each
-// formed in 16 bits and sign-extended. The eight outputs before descaling.
-inline fun idctLanes(a1: Vec<U32, 4>, a2: Vec<U32, 4>, a3: Vec<U32, 4>, a5: Vec<U32, 4>, a6: Vec<U32, 4>, a7: Vec<U32, 4>,
-    s04: Vec<U32, 4>, d04: Vec<U32, 4>, z3s: Vec<U32, 4>, z4s: Vec<U32, 4>)
+// The unsigned products of the low (or high) four lanes of a by c.
+inline fun pw(a: Vec<U16, 8>, c: U16, hi: Bool): Vec<U32, 4> =
+  if (hi) { mulWideHi(a, Vec<U16, 8>.splat(c)) } else { mulWideLo(a, Vec<U16, 8>.splat(c)) }
+
+// One-dimensional transform of the low or high four lanes. b1..b7 are the biased inputs 1,
+// 2, 3, 5, 6, 7; bs, bd, bz3, bz4 the biased 16-bit sums input 0 + 4, 0 - 4, 7 + 3, 5 + 1.
+// The eight outputs plus `round`.
+inline fun idctHalf(b1: Vec<U16, 8>, b2: Vec<U16, 8>, b3: Vec<U16, 8>, b5: Vec<U16, 8>, b6: Vec<U16, 8>, b7: Vec<U16, 8>,
+    bs: Vec<U16, 8>, bd: Vec<U16, 8>, bz3: Vec<U16, 8>, bz4: Vec<U16, 8>, hi: Bool, round: U32)
     : (Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>) {
   // even part
-  val e2 = a2 *% k(F_0_541) +% a6 *% k(F_0_541_M_1_847)
-  val e3 = a2 *% k(F_0_541_P_0_765) +% a6 *% k(F_0_541)
-  val e0 = s04 << 13
-  val e1 = d04 << 13
+  val e2 = k(K_E2) +% pw(b2, C_0_541, hi) -% pw(b6, C_1_847_M_0_541, hi)
+  val e3 = k(K_E3) +% pw(b2, C_0_541_P_0_765, hi) +% pw(b6, C_0_541, hi)
+  val e0 = k(K_E0 +% round) +% pw(bs, C_ONE, hi)
+  val e1 = k(K_E0 +% round) +% pw(bd, C_ONE, hi)
   val t10 = e0 +% e3
   val t13 = e0 -% e3
   val t11 = e1 +% e2
   val t12 = e1 -% e2
   // odd part
-  val z3 = z3s *% k(F_1_175_M_1_961) +% z4s *% k(F_1_175)
-  val z4 = z3s *% k(F_1_175) +% z4s *% k(F_1_175_M_0_390)
-  val o0 = a7 *% k(F_0_298_M_0_899) +% a1 *% k(F_N_0_899) +% z3
-  val o1 = a5 *% k(F_2_053_M_2_562) +% a3 *% k(F_N_2_562) +% z4
-  val o2 = a3 *% k(F_3_072_M_2_562) +% a5 *% k(F_N_2_562) +% z3
-  val o3 = a1 *% k(F_1_501_M_0_899) +% a7 *% k(F_N_0_899) +% z4
+  val z3 = pw(bz4, C_1_175, hi) -% pw(bz3, C_1_961_M_1_175, hi)
+  val z4 = pw(bz3, C_1_175, hi) +% pw(bz4, C_1_175_M_0_390, hi)
+  val o0 = k(K_O0) +% z3 -% pw(b7, C_0_899_M_0_298, hi) -% pw(b1, C_0_899, hi)
+  val o1 = k(K_O1) +% z4 -% pw(b5, C_2_562_M_2_053, hi) -% pw(b3, C_2_562, hi)
+  val o2 = k(K_O2) +% z3 +% pw(b3, C_3_072_M_2_562, hi) -% pw(b5, C_2_562, hi)
+  val o3 = k(K_O3) +% z4 +% pw(b1, C_1_501_M_0_899, hi) -% pw(b7, C_0_899, hi)
   (t10 +% o3, t11 +% o2, t12 +% o1, t13 +% o0, t13 -% o0, t12 -% o1, t11 -% o2, t10 -% o3)
 }
 
-// Pass 1's descale of the two halves of an output: (x + 1024) >> 11, the low 16 bits.
-inline fun descale1(lo: Vec<U32, 4>, hi: Vec<U32, 4>): Vec<U16, 8> {
-  val r = Vec<U32, 4>.splat(1024u32)
-  shuffle2(Vec<U16, 8>.from(sar(lo +% r, 11)), Vec<U16, 8>.from(sar(hi +% r, 11)), 0, 2, 4, 6, 8, 10, 12, 14)
+// The same when inputs 4..7 are zero: b0..b3 are the biased inputs 0..3.
+inline fun idctHalfSparse(b0: Vec<U16, 8>, b1: Vec<U16, 8>, b2: Vec<U16, 8>, b3: Vec<U16, 8>, hi: Bool, round: U32)
+    : (Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>) {
+  val e2 = k(S_E2) +% pw(b2, C_0_541, hi)
+  val e3 = k(S_E3) +% pw(b2, C_0_541_P_0_765, hi)
+  val e0 = k(K_E0 +% round) +% pw(b0, C_ONE, hi)
+  val t10 = e0 +% e3
+  val t13 = e0 -% e3
+  val t11 = e0 +% e2
+  val t12 = e0 -% e2
+  val z3 = pw(b1, C_1_175, hi) -% pw(b3, C_1_961_M_1_175, hi)
+  val z4 = pw(b3, C_1_175, hi) +% pw(b1, C_1_175_M_0_390, hi)
+  val o0 = k(S_O0) +% z3 -% pw(b1, C_0_899, hi)
+  val o1 = k(S_O1) +% z4 -% pw(b3, C_2_562, hi)
+  val o2 = k(S_O2) +% z3 +% pw(b3, C_3_072_M_2_562, hi)
+  val o3 = k(S_O3) +% z4 +% pw(b1, C_1_501_M_0_899, hi)
+  (t10 +% o3, t11 +% o2, t12 +% o1, t13 +% o0, t13 -% o0, t12 -% o1, t11 -% o2, t10 -% o3)
 }
 
-// Pass 2's: the high 16 bits, then (h + 2) >> 2 saturated to -128..127, plus 128: a sample
-// in the low byte of each lane.
+// Pass 1's descale of the two halves of an output (its rounding 2^10 already added):
+// x >> 11, the low 16 bits.
+inline fun descale1(lo: Vec<U32, 4>, hi: Vec<U32, 4>): Vec<U16, 8> =
+  shuffle2(Vec<U16, 8>.from(lo >> 11), Vec<U16, 8>.from(hi >> 11), 0, 2, 4, 6, 8, 10, 12, 14)
+
+// Pass 2's: the high 16 bits h, then (h + 2) >> 2 saturated to -128..127, plus 128. That is
+// (h + 514) >> 2 clamped to 0..255: a saturating add only changes sums that clamp to 255
+// anyway (law output_stage). A sample in each 16-bit lane.
 inline fun descale2(lo: Vec<U32, 4>, hi: Vec<U32, 4>): Vec<U16, 8> {
   val h = shuffle2(Vec<U16, 8>.from(lo), Vec<U16, 8>.from(hi), 1, 3, 5, 7, 9, 11, 13, 15)
-  val y = sar(addSatS(h, Vec<U16, 8>.splat(2u16)), 2)
-  val c = minS(maxS(y, Vec<U16, 8>.splat(0xFF80u16)), Vec<U16, 8>.splat(127u16))
-  c +% Vec<U16, 8>.splat(128u16)
+  val y = sar(addSatS(h, Vec<U16, 8>.splat(514u16)), 2)
+  min(maxS(y, Vec<U16, 8>.splat(0u16)), Vec<U16, 8>.splat(255u16))
 }
 
 // The transpose of the 8x8 matrix whose rows are r0..r7.
@@ -105,16 +156,55 @@ inline fun transpose8(r0: Vec<U16, 8>, r1: Vec<U16, 8>, r2: Vec<U16, 8>, r3: Vec
    Vec<U16, 8>.from(shuffle2(b3, b7, 0, 2)), Vec<U16, 8>.from(shuffle2(b3, b7, 1, 3)))
 }
 
-// The 8 bytes of a row of samples (the low bytes of p's lanes) to out[off .. off + 8), when
-// that lies inside out.
-inline fun storeRow(out: &mut Bytes, off: U64, p: Vec<U16, 8>) {
-  val b = Vec<U8, 16>.from(p)
-  val n = b.shuffle(0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14)
-  if (off <= out.len && out.len - off >= 8u64) { out.storeLe64(off, Vec<U64, 2>.from(n).lane(0)) }
+// Columns 0..3 of the transpose of the 8x4 matrix in the low four lanes of r0..r7.
+inline fun transpose84(r0: Vec<U16, 8>, r1: Vec<U16, 8>, r2: Vec<U16, 8>, r3: Vec<U16, 8>, r4: Vec<U16, 8>, r5: Vec<U16, 8>,
+    r6: Vec<U16, 8>, r7: Vec<U16, 8>): (Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>) {
+  val a = Vec<U32, 4>.from(shuffle2(r0, r1, 0, 8, 1, 9, 2, 10, 3, 11))
+  val b = Vec<U32, 4>.from(shuffle2(r2, r3, 0, 8, 1, 9, 2, 10, 3, 11))
+  val c = Vec<U32, 4>.from(shuffle2(r4, r5, 0, 8, 1, 9, 2, 10, 3, 11))
+  val d = Vec<U32, 4>.from(shuffle2(r6, r7, 0, 8, 1, 9, 2, 10, 3, 11))
+  val e = Vec<U64, 2>.from(shuffle2(a, b, 0, 4, 1, 5))
+  val f = Vec<U64, 2>.from(shuffle2(a, b, 2, 6, 3, 7))
+  val g = Vec<U64, 2>.from(shuffle2(c, d, 0, 4, 1, 5))
+  val h = Vec<U64, 2>.from(shuffle2(c, d, 2, 6, 3, 7))
+  (Vec<U16, 8>.from(shuffle2(e, g, 0, 2)), Vec<U16, 8>.from(shuffle2(e, g, 1, 3)),
+   Vec<U16, 8>.from(shuffle2(f, h, 0, 2)), Vec<U16, 8>.from(shuffle2(f, h, 1, 3)))
 }
 
-// The IDCT of blk to the 8x8 samples at out[off + r * stride + c]. A row outside out is
-// not written.
+inline fun put64(out: &mut Bytes, off: U64, v: U64) {
+  if (off <= out.len && out.len - off >= 8u64) { out.storeLe64(off, v) }
+}
+
+// The samples of pass 2 to the 8 rows at out[off + r * stride ..] (nothing is written unless
+// all eight rows are inside out). c0..c7 are the columns: lane r of c_j is the sample of row r, column j. Pairs
+// of columns are packed into 16-bit lanes, then zipped up to rows of 8 bytes.
+inline fun storeBlock(out: &mut Bytes, off: U64, stride: U64, c0: Vec<U16, 8>, c1: Vec<U16, 8>, c2: Vec<U16, 8>, c3: Vec<U16, 8>,
+    c4: Vec<U16, 8>, c5: Vec<U16, 8>, c6: Vec<U16, 8>, c7: Vec<U16, 8>) {
+  val w01 = c0 | (c1 << 8)
+  val w23 = c2 | (c3 << 8)
+  val w45 = c4 | (c5 << 8)
+  val w67 = c6 | (c7 << 8)
+  // 32-bit lanes: columns 0..3 (4..7) of rows 0..3, then of rows 4..7
+  val al = Vec<U32, 4>.from(shuffle2(w01, w23, 0, 8, 1, 9, 2, 10, 3, 11))
+  val ah = Vec<U32, 4>.from(shuffle2(w01, w23, 4, 12, 5, 13, 6, 14, 7, 15))
+  val bl = Vec<U32, 4>.from(shuffle2(w45, w67, 0, 8, 1, 9, 2, 10, 3, 11))
+  val bh = Vec<U32, 4>.from(shuffle2(w45, w67, 4, 12, 5, 13, 6, 14, 7, 15))
+  val r01 = Vec<U64, 2>.from(shuffle2(al, bl, 0, 4, 1, 5))
+  val r23 = Vec<U64, 2>.from(shuffle2(al, bl, 2, 6, 3, 7))
+  val r45 = Vec<U64, 2>.from(shuffle2(ah, bh, 0, 4, 1, 5))
+  val r67 = Vec<U64, 2>.from(shuffle2(ah, bh, 2, 6, 3, 7))
+  if (stride > 0x100000u64 || off > out.len || out.len - off < 8u64 || out.len - off - 8u64 < 7u64 * stride) { return }
+  out.storeLe64(off, r01.lane(0))
+  out.storeLe64(off + stride, r01.lane(1))
+  out.storeLe64(off + 2u64 * stride, r23.lane(0))
+  out.storeLe64(off + 3u64 * stride, r23.lane(1))
+  out.storeLe64(off + 4u64 * stride, r45.lane(0))
+  out.storeLe64(off + 5u64 * stride, r45.lane(1))
+  out.storeLe64(off + 6u64 * stride, r67.lane(0))
+  out.storeLe64(off + 7u64 * stride, r67.lane(1))
+}
+
+// The IDCT of blk to the 8x8 samples at out[off + r * stride + c].
 fun idctFull(out: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>) {
   val r0 = Vec<U16, 8>.load(blk, 0u64)
   val r1 = Vec<U16, 8>.load(blk, 8u64)
@@ -125,38 +215,136 @@ fun idctFull(out: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>) {
   val r6 = Vec<U16, 8>.load(blk, 48u64)
   val r7 = Vec<U16, 8>.load(blk, 56u64)
   // pass 1: lanes are columns
-  val s04 = r0 +% r4
-  val d04 = r0 -% r4
-  val z3 = r7 +% r3
-  val z4 = r5 +% r1
-  val (l0, l1, l2, l3, l4, l5, l6, l7) =
-    idctLanes(sxLo(r1), sxLo(r2), sxLo(r3), sxLo(r5), sxLo(r6), sxLo(r7), sxLo(s04), sxLo(d04), sxLo(z3), sxLo(z4))
-  val (h0, h1, h2, h3, h4, h5, h6, h7) =
-    idctLanes(sxHi(r1), sxHi(r2), sxHi(r3), sxHi(r5), sxHi(r6), sxHi(r7), sxHi(s04), sxHi(d04), sxHi(z3), sxHi(z4))
+  val b1 = bias(r1)
+  val b2 = bias(r2)
+  val b3 = bias(r3)
+  val b5 = bias(r5)
+  val b6 = bias(r6)
+  val b7 = bias(r7)
+  val bs = bias(r0 +% r4)
+  val bd = bias(r0 -% r4)
+  val bz3 = bias(r7 +% r3)
+  val bz4 = bias(r5 +% r1)
+  val (l0, l1, l2, l3, l4, l5, l6, l7) = idctHalf(b1, b2, b3, b5, b6, b7, bs, bd, bz3, bz4, false, 1024u32)
+  val (h0, h1, h2, h3, h4, h5, h6, h7) = idctHalf(b1, b2, b3, b5, b6, b7, bs, bd, bz3, bz4, true, 1024u32)
   val (c0, c1, c2, c3, c4, c5, c6, c7) =
     transpose8(descale1(l0, h0), descale1(l1, h1), descale1(l2, h2), descale1(l3, h3), descale1(l4, h4),
                descale1(l5, h5), descale1(l6, h6), descale1(l7, h7))
   // pass 2: lanes are rows
-  val t04 = c0 +% c4
-  val u04 = c0 -% c4
-  val y3 = c7 +% c3
-  val y4 = c5 +% c1
-  val (m0, m1, m2, m3, m4, m5, m6, m7) =
-    idctLanes(sxLo(c1), sxLo(c2), sxLo(c3), sxLo(c5), sxLo(c6), sxLo(c7), sxLo(t04), sxLo(u04), sxLo(y3), sxLo(y4))
-  val (n0, n1, n2, n3, n4, n5, n6, n7) =
-    idctLanes(sxHi(c1), sxHi(c2), sxHi(c3), sxHi(c5), sxHi(c6), sxHi(c7), sxHi(t04), sxHi(u04), sxHi(y3), sxHi(y4))
-  val (p0, p1, p2, p3, p4, p5, p6, p7) =
-    transpose8(descale2(m0, n0), descale2(m1, n1), descale2(m2, n2), descale2(m3, n3), descale2(m4, n4),
-               descale2(m5, n5), descale2(m6, n6), descale2(m7, n7))
-  storeRow(out, off, p0)
-  storeRow(out, off +% stride, p1)
-  storeRow(out, off +% 2u64 *% stride, p2)
-  storeRow(out, off +% 3u64 *% stride, p3)
-  storeRow(out, off +% 4u64 *% stride, p4)
-  storeRow(out, off +% 5u64 *% stride, p5)
-  storeRow(out, off +% 6u64 *% stride, p6)
-  storeRow(out, off +% 7u64 *% stride, p7)
+  val d1 = bias(c1)
+  val d2 = bias(c2)
+  val d3 = bias(c3)
+  val d5 = bias(c5)
+  val d6 = bias(c6)
+  val d7 = bias(c7)
+  val ds = bias(c0 +% c4)
+  val dd = bias(c0 -% c4)
+  val dz3 = bias(c7 +% c3)
+  val dz4 = bias(c5 +% c1)
+  val (m0, m1, m2, m3, m4, m5, m6, m7) = idctHalf(d1, d2, d3, d5, d6, d7, ds, dd, dz3, dz4, false, 0u32)
+  val (n0, n1, n2, n3, n4, n5, n6, n7) = idctHalf(d1, d2, d3, d5, d6, d7, ds, dd, dz3, dz4, true, 0u32)
+  storeBlock(out, off, stride, descale2(m0, n0), descale2(m1, n1), descale2(m2, n2), descale2(m3, n3), descale2(m4, n4),
+             descale2(m5, n5), descale2(m6, n6), descale2(m7, n7))
 }
+
+// The same for a block whose nonzero coefficients are all in rows 0..3 and columns 0..3.
+fun idctSparse(out: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>) {
+  val b0 = bias(Vec<U16, 8>.load(blk, 0u64))
+  val b1 = bias(Vec<U16, 8>.load(blk, 8u64))
+  val b2 = bias(Vec<U16, 8>.load(blk, 16u64))
+  val b3 = bias(Vec<U16, 8>.load(blk, 24u64))
+  // pass 1: columns 4..7 are zero and stay zero
+  val (l0, l1, l2, l3, l4, l5, l6, l7) = idctHalfSparse(b0, b1, b2, b3, false, 1024u32)
+  val z = Vec<U32, 4>.splat(0u32)
+  val (c0, c1, c2, c3) =
+    transpose84(descale1(l0, z), descale1(l1, z), descale1(l2, z), descale1(l3, z), descale1(l4, z), descale1(l5, z),
+                descale1(l6, z), descale1(l7, z))
+  // pass 2: inputs 4..7 are zero
+  val d0 = bias(c0)
+  val d1 = bias(c1)
+  val d2 = bias(c2)
+  val d3 = bias(c3)
+  val (m0, m1, m2, m3, m4, m5, m6, m7) = idctHalfSparse(d0, d1, d2, d3, false, 0u32)
+  val (n0, n1, n2, n3, n4, n5, n6, n7) = idctHalfSparse(d0, d1, d2, d3, true, 0u32)
+  storeBlock(out, off, stride, descale2(m0, n0), descale2(m1, n1), descale2(m2, n2), descale2(m3, n3), descale2(m4, n4),
+             descale2(m5, n5), descale2(m6, n6), descale2(m7, n7))
+}
+
+// The last zig-zag index up to which a block is certainly inside its top-left 4x4: the
+// first ten positions of the sequence are (0,0) (0,1) (1,0) (2,0) (1,1) (0,2) (0,3) (1,2)
+// (2,1) (3,0) (law sparse_prefix).
+const SPARSE_LAST: U64 = 9u64
+
+fun sparsePrefixOk(): Bool {
+  for (i in 0u64 until 10u64) {
+    val n = ZIGZAG[i].toU64()
+    if ((n >> 3) > 3u64 || (n & 7u64) > 3u64) { return false }
+  }
+  // and the eleventh is outside
+  (ZIGZAG[10].toU64() >> 3) > 3u64 || (ZIGZAG[10].toU64() & 7u64) > 3u64
+}
+law sparse_prefix(): sparsePrefixOk()
+  proof by decide
+
+// c x for a signed 16-bit x (as a word w) and a constant magnitude c, modulo 2^32, from the
+// unsigned product of the biased word.
+inline fun sx16(w: U32): U32 = ((w & 0xFFFFu32) ^ 0x8000u32) -% 0x8000u32
+law bias_product(w: U32, c: U32): !(c < 0x10000u32) ||
+    sx16(w) *% c == (((w & 0xFFFFu32) ^ 0x8000u32) *% c) -% (32768u32 *% c)
+  proof by bv
+
+// The accumulators' constants: each biased sum equals the signed sum of jidctint-neon.c.
+law bias_even(a2: U32, a6: U32):
+    (K_E2 +% ((a2 & 0xFFFFu32) ^ 0x8000u32) *% 4433u32 -% ((a6 & 0xFFFFu32) ^ 0x8000u32) *% 10704u32 ==
+       sx16(a2) *% 4433u32 -% sx16(a6) *% 10704u32) &&
+    (K_E3 +% ((a2 & 0xFFFFu32) ^ 0x8000u32) *% 10703u32 +% ((a6 & 0xFFFFu32) ^ 0x8000u32) *% 4433u32 ==
+       sx16(a2) *% 10703u32 +% sx16(a6) *% 4433u32) &&
+    (K_E0 +% ((a2 & 0xFFFFu32) ^ 0x8000u32) *% 8192u32 == sx16(a2) << 13)
+  proof by bv
+
+// (the odd part: o0 and o3 from inputs 1 and 7 and the sums z3 = 7 + 3, z4 = 5 + 1)
+inline fun bw(w: U32): U32 = (w & 0xFFFFu32) ^ 0x8000u32
+law bias_odd_07(a1: U32, a7: U32, z3: U32, z4: U32):
+    (K_O0 +% (bw(z4) *% 9633u32 -% bw(z3) *% 6436u32) -% bw(a7) *% 4927u32 -% bw(a1) *% 7373u32 ==
+       (sx16(z4) *% 9633u32 -% sx16(z3) *% 6436u32) -% sx16(a7) *% 4927u32 -% sx16(a1) *% 7373u32) &&
+    (K_O3 +% (bw(z3) *% 9633u32 +% bw(z4) *% 6437u32) +% bw(a1) *% 4926u32 -% bw(a7) *% 7373u32 ==
+       (sx16(z3) *% 9633u32 +% sx16(z4) *% 6437u32) +% sx16(a1) *% 4926u32 -% sx16(a7) *% 7373u32)
+  proof by bv
+
+law bias_odd_12(a3: U32, a5: U32, z3: U32, z4: U32):
+    (K_O1 +% (bw(z3) *% 9633u32 +% bw(z4) *% 6437u32) -% bw(a5) *% 4176u32 -% bw(a3) *% 20995u32 ==
+       (sx16(z3) *% 9633u32 +% sx16(z4) *% 6437u32) -% sx16(a5) *% 4176u32 -% sx16(a3) *% 20995u32) &&
+    (K_O2 +% (bw(z4) *% 9633u32 -% bw(z3) *% 6436u32) +% bw(a3) *% 4177u32 -% bw(a5) *% 20995u32 ==
+       (sx16(z4) *% 9633u32 -% sx16(z3) *% 6436u32) +% sx16(a3) *% 4177u32 -% sx16(a5) *% 20995u32)
+  proof by bv
+
+// The sparse constants: the full sums with inputs 4..7 zero (z3 = input 3, z4 = input 1).
+law bias_sparse(a1: U32, a2: U32, a3: U32):
+    (S_E2 +% bw(a2) *% 4433u32 == K_E2 +% bw(a2) *% 4433u32 -% 0x8000u32 *% 10704u32) &&
+    (S_E3 +% bw(a2) *% 10703u32 == K_E3 +% bw(a2) *% 10703u32 +% 0x8000u32 *% 4433u32) &&
+    (S_O0 +% (bw(a1) *% 9633u32 -% bw(a3) *% 6436u32) -% bw(a1) *% 7373u32 ==
+       K_O0 +% (bw(a1) *% 9633u32 -% bw(a3) *% 6436u32) -% 0x8000u32 *% 4927u32 -% bw(a1) *% 7373u32) &&
+    (S_O1 +% bw(a3) == K_O1 +% bw(a3) -% 0x8000u32 *% 4176u32) &&
+    (S_O2 +% bw(a3) == K_O2 +% bw(a3) -% 0x8000u32 *% 20995u32) &&
+    (S_O3 +% bw(a1) == K_O3 +% bw(a1) -% 0x8000u32 *% 7373u32)
+  proof by bv
+
+// The output stage: with h a signed 16-bit word, NEON's (h + 2) >> 2 saturated to a signed
+// byte, plus 128, is (h + 514, saturating at 32767) >> 2 clamped to 0..255. With h carried
+// as H = h + 32768 (0..65535).
+fun outSpec(hh: U64): U64 {
+  // t + 8192 where t = floor((h + 2) / 4), then clamp(t, -128, 127) + 128
+  val t = (hh + 2u64) >> 2
+  if (t < 8192u64 - 128u64) { 0u64 } else if (t > 8192u64 + 127u64) { 255u64 } else { t - (8192u64 - 128u64) }
+}
+fun outFast(hh: U64): U64 {
+  // H + 514 saturating at 65535 (h + 514 at 32767), >> 2 arithmetic: + 8192; clamp to 0..255
+  val s = if (hh + 514u64 > 65535u64) { 65535u64 } else { hh + 514u64 }
+  val y = s >> 2
+  if (y < 8192u64) { 0u64 } else if (y > 8192u64 + 255u64) { 255u64 } else { y - 8192u64 }
+}
+law output_stage(hh: U64): !(hh < 65536u64) || outFast(hh) == outSpec(hh)
+  proof by bv
 
 // The sample every position of a block gets when only its DC coefficient d (dequantized, 16
 // bits) is nonzero. Pass 1 gives column 0 the value d << 2 (16 bits) in every row, pass 2

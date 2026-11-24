@@ -19,17 +19,19 @@ package jpeg
 //   +HT_VALS   the symbols in code order
 //
 // A lookup entry:
-//   bits 0..4    the bits to consume now: the code length l, plus the value's size s when the
-//                entry is fused; 0 when the next 10 bits are no whole codeword (a longer
-//                code, or no code)
+//   bits 0..5    the bits the symbol takes in all: the code length l plus the value's size
+//                s (at most 10 + 15); 0 when the next 10 bits are no whole codeword (a
+//                longer code, or no code)
 //   bit 7        E_SPECIAL: an AC symbol with s = 0 other than ZRL (EOB; EOBn in progressive
-//                scans), or an unresolved entry (bits 0..4 are 0)
-//   bits 8..11   the value bits still to read after consuming: s, or 0 when fused
+//                scans; bits 0..5 are then l), or an unresolved entry (bits 0..5 are 0)
+//   bits 8..11   the value bits to take from the buffer after the codeword: s, or 0 when fused
 //   bits 12..15  the run r (AC), or n of EOBn
 //   bits 16..31  the coefficient value, when fused: EXTEND of the s bits after the codeword
 //
 // So a symbol whose codeword and value bits fit in 10 bits costs one lookup and one shift,
-// and the decoder's main path has one test (E_SPECIAL) per symbol.
+// and the decoder's main path has one test (E_SPECIAL) per symbol. The bit buffer's next
+// state depends only on the entry's low 6 bits (lookup, then one shift by them): the
+// value's extraction is off that chain, which is what bounds the decoder's speed.
 
 const W_QT: U64 = 0u64
 const W_QZ: U64 = 512u64
@@ -95,7 +97,7 @@ fun fillFast(ws: &mut Bytes, t: U64, code: U64, l: U64, sym: U64, isDC: Bool) {
     var e = 0u64
     if (special) { e = 0x80u64 | l | (r << 12) }
     else if (s <= rest) { e = (l + s) | (r << 12) | ((fusedValue(j, rest, s) & 0xFFFFu64) << 16) }
-    else { e = l | (s << 8) | (r << 12) }
+    else { e = (l + s) | (s << 8) | (r << 12) }
     htSetEntry(ws, t, first + j, e.truncU32())
   }
 }
@@ -155,14 +157,14 @@ law fused_entry_sound(bb: U64, l: U64, s: U64): !(l >= 1u64 && l <= 10u64 && s <
 // Entries pack without carries: the fields of a fused entry come back as stored.
 inline fun packFused(l: U64, s: U64, r: U64, v: U64): U64 = (l + s) | (r << 12) | ((v & 0xFFFFu64) << 16)
 law entry_fused_fields(l: U64, s: U64, r: U64, v: U64): !(l >= 1u64 && l <= 10u64 && s <= 10u64 - l && r <= 15u64) ||
-    ((packFused(l, s, r, v) & 31u64) == l + s && (packFused(l, s, r, v) & 0x80u64) == 0u64 &&
+    ((packFused(l, s, r, v) & 63u64) == l + s && (packFused(l, s, r, v) & 0x80u64) == 0u64 &&
      ((packFused(l, s, r, v) >> 8) & 15u64) == 0u64 && ((packFused(l, s, r, v) >> 12) & 15u64) == r &&
      (packFused(l, s, r, v) >> 16) == (v & 0xFFFFu64))
   proof by bv
 
-inline fun packPlain(l: U64, s: U64, r: U64): U64 = l | (s << 8) | (r << 12)
-law entry_plain_fields(l: U64, s: U64, r: U64): !(l >= 1u64 && l <= 10u64 && s <= 15u64 && r <= 15u64) ||
-    ((packPlain(l, s, r) & 31u64) == l && (packPlain(l, s, r) & 0x80u64) == 0u64 &&
+inline fun packPlain(l: U64, s: U64, r: U64): U64 = (l + s) | (s << 8) | (r << 12)
+law entry_plain_fields(l: U64, s: U64, r: U64): !(l >= 1u64 && l <= 16u64 && s <= 15u64 && r <= 15u64) ||
+    ((packPlain(l, s, r) & 63u64) == l + s && (packPlain(l, s, r) & 0x80u64) == 0u64 &&
      ((packPlain(l, s, r) >> 8) & 15u64) == s && ((packPlain(l, s, r) >> 12) & 15u64) == r &&
      (packPlain(l, s, r) >> 16) == 0u64)
   proof by bv

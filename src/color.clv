@@ -10,6 +10,7 @@ package jpeg
 //   R - Y = sqrdmulh(2 (Cr - 128), 22971)       in 16-bit lanes
 //   B - Y = sqrdmulh(2 (Cb - 128), 29033)
 //   G - Y = (-11277 (Cb - 128) - 23401 (Cr - 128) + 16384) >> 15    in 32-bit lanes
+//         = (4455168 - 11277 Cb - 23401 Cr) >> 15                    (law ycc_g_unsigned)
 // where sqrdmulh(a, b) = (2 a b + 32768) >> 16; laws ycc_r_exact, ycc_b_exact and
 // ycc_g_exact show these are the table values for every input.
 
@@ -43,6 +44,11 @@ law ycc_b_exact(v: U64): !(v < 256u64) || fastB(v) == specB(v)
 law ycc_g_exact(cb: U64, cr: U64): !(cb < 256u64 && cr < 256u64) || fastG(cb, cr) == specG(cb, cr)
   proof by bv
 
+// The unsigned form the vector code uses is the same number.
+law ycc_g_unsigned(cb: U64, cr: U64): !(cb < 256u64 && cr < 256u64) ||
+    ((4455168u64 +% (512u64 << 15)) -% 11277u64 *% cb -% 23401u64 *% cr) >> 15 == fastG(cb, cr)
+  proof by bv
+
 // The differences stay within -180..228 (offset: 332..740), so Y + difference fits a signed
 // 16-bit lane with room and the clamp to 0..255 is the only saturation.
 law ycc_offsets_bounded(cb: U64, cr: U64): !(cb < 256u64 && cr < 256u64) ||
@@ -54,13 +60,15 @@ law ycc_offsets_bounded(cb: U64, cr: U64): !(cb < 256u64 && cr < 256u64) ||
 
 inline fun clampByte(v: Vec<U16, 8>): Vec<U16, 8> = min(maxS(v, Vec<U16, 8>.splat(0u16)), Vec<U16, 8>.splat(255u16))
 
-// G - Y of 8 pixels from Cb - 128 and Cr - 128 (signed 16-bit lanes)
+// G - Y of 8 pixels from Cb and Cr as stored (0..255 in 16-bit lanes):
+// (-11277 (Cb - 128) - 23401 (Cr - 128) + 16384) >> 15 = (K - 11277 Cb - 23401 Cr) >> 15
+// with K = 128 (11277 + 23401) + 16384, in unsigned widening products.
 inline fun gDiff(cb: Vec<U16, 8>, cr: Vec<U16, 8>): Vec<U16, 8> {
-  val kb = Vec<U32, 4>.splat(0xFFFFD3F3u32)     // -11277
-  val kr = Vec<U32, 4>.splat(0xFFFFA497u32)     // -23401
-  val h = Vec<U32, 4>.splat(16384u32)
-  val lo = sar(sxLo(cb) *% kb +% sxLo(cr) *% kr +% h, 15)
-  val hi = sar(sxHi(cb) *% kb +% sxHi(cr) *% kr +% h, 15)
+  val kb = Vec<U16, 8>.splat(11277u16)
+  val kr = Vec<U16, 8>.splat(23401u16)
+  val h = Vec<U32, 4>.splat(4455168u32)
+  val lo = sar(h -% mulWideLo(cb, kb) -% mulWideLo(cr, kr), 15)
+  val hi = sar(h -% mulWideHi(cb, kb) -% mulWideHi(cr, kr), 15)
   shuffle2(Vec<U16, 8>.from(lo), Vec<U16, 8>.from(hi), 0, 2, 4, 6, 8, 10, 12, 14)
 }
 
@@ -71,13 +79,13 @@ inline fun ycc16(y: Vec<U8, 16>, cb: Vec<U8, 16>, cr: Vec<U8, 16>): (Vec<U8, 16>
   val kb = Vec<U16, 8>.splat(29033u16)
   val yl = widenLo(y)
   val yh = widenHi(y)
-  val bl = widenLo(cb) -% c
-  val bh = widenHi(cb) -% c
-  val rl = widenLo(cr) -% c
-  val rh = widenHi(cr) -% c
-  val r = narrow(clampByte(yl +% mulHiDblRound(rl << 1, kr)), clampByte(yh +% mulHiDblRound(rh << 1, kr)))
-  val g = narrow(clampByte(yl +% gDiff(bl, rl)), clampByte(yh +% gDiff(bh, rh)))
-  val b = narrow(clampByte(yl +% mulHiDblRound(bl << 1, kb)), clampByte(yh +% mulHiDblRound(bh << 1, kb)))
+  val ubl = widenLo(cb)
+  val ubh = widenHi(cb)
+  val url = widenLo(cr)
+  val urh = widenHi(cr)
+  val r = narrow(clampByte(yl +% mulHiDblRound((url -% c) << 1, kr)), clampByte(yh +% mulHiDblRound((urh -% c) << 1, kr)))
+  val g = narrow(clampByte(yl +% gDiff(ubl, url)), clampByte(yh +% gDiff(ubh, urh)))
+  val b = narrow(clampByte(yl +% mulHiDblRound((ubl -% c) << 1, kb)), clampByte(yh +% mulHiDblRound((ubh -% c) << 1, kb)))
   (r, g, b)
 }
 

@@ -79,15 +79,13 @@ inline fun decodeBlock(src: &Bytes, ws: &Bytes, dcb: U64, acb: U64, qb: U64, bb:
   if ((e & E_SPECIAL) != 0u32) {
     val (sym, l) = longCode(ws, dcb, bb)
     if (l == 0u64) { return 0x100u64 + ERR_HUFF_CODE }
-    e = (l | ((sym & 15u64) << 8)).truncU32()
+    e = ((l +% (sym & 15u64)) | ((sym & 15u64) << 8)).truncU32()
   }
-  val l0 = (e & 31u32).toU64()
-  bb = bb << l0
-  nb = nb -% l0
+  val t0 = (e & 63u32).toU64()
   val s0 = ((e >> 8) & 15u32).toU64()
-  val diff = (e >> 16).toU64() +% extendTop(bb, s0)
-  bb = bb << s0
-  nb = nb -% s0
+  val diff = (e >> 16).toU64() +% extendTop(bb << ((t0 -% s0) & 63u64), s0)
+  bb = bb << t0
+  nb = nb -% t0
   pred = (pred +% diff) & 0xFFFFu64
   blk[0] = (pred *% quantZ(ws, qb, 0u64)).truncU16()
   // AC: run/size symbols until EOB or coefficient 63 (F.2.2.2)
@@ -98,10 +96,10 @@ inline fun decodeBlock(src: &Bytes, ws: &Bytes, dcb: U64, acb: U64, qb: U64, bb:
     refill(src, end, bb, nb, ip, over)
     var f = htEntry(ws, acb, bb >> 54)
     if ((f & E_SPECIAL) != 0u32) {
-      if ((f & 31u32) != 0u32) {
+      if ((f & 63u32) != 0u32) {
         // EOB; the EOBn of progressive scans are no symbols here
         if (((f >> 12) & 15u32) != 0u32) { return 0x100u64 + ERR_HUFF_CODE }
-        val le = (f & 31u32).toU64()
+        val le = (f & 63u32).toU64()
         bb = bb << le
         nb = nb -% le
         break
@@ -114,15 +112,13 @@ inline fun decodeBlock(src: &Bytes, ws: &Bytes, dcb: U64, acb: U64, qb: U64, bb:
         nb = nb -% l
         break
       }
-      f = (l | ((sym & 15u64) << 8) | (((sym >> 4) & 15u64) << 12)).truncU32()
+      f = ((l +% (sym & 15u64)) | ((sym & 15u64) << 8) | (((sym >> 4) & 15u64) << 12)).truncU32()
     }
-    val l1 = (f & 31u32).toU64()
-    bb = bb << l1
-    nb = nb -% l1
+    val t1 = (f & 63u32).toU64()
     val s1 = ((f >> 8) & 15u32).toU64()
-    val v = (f >> 16).toU64() +% extendTop(bb, s1)
-    bb = bb << s1
-    nb = nb -% s1
+    val v = (f >> 16).toU64() +% extendTop(bb << ((t1 -% s1) & 63u64), s1)
+    bb = bb << t1
+    nb = nb -% t1
     k = k + ((f >> 12) & 15u32).toU64()
     if (k > 63u64) { return 0x100u64 + ERR_RUN }
     blk[zigzag(k)] = (v *% quantZ(ws, qb, k)).truncU16()
@@ -190,7 +186,9 @@ fun seqRow(src: &Bytes, ws: &mut Bytes, bd: &Array<U64, 64>, nblk: U64, mcus: U6
       if (step != 0u64) {
         val off = bd[j * 6u64 + BD_OFF] +% x *% step
         val stride = strides[c & 3u64]
-        if (r == 0u64) { idctDc(ws, off, stride, blk[0].toU64()) } else { idctFull(ws, off, stride, blk) }
+        if (r == 0u64) { idctDc(ws, off, stride, blk[0].toU64()) }
+        else if (r <= SPARSE_LAST) { idctSparse(ws, off, stride, blk) }
+        else { idctFull(ws, off, stride, blk) }
       }
       if (r == 0u64) { blk[0] = 0u16 } else { clearBlock(blk) }
     }
