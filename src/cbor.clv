@@ -1,0 +1,493 @@
+package auth
+
+// Strict RFC 8949 Deterministic (§4.2.1) & CTAP2 Canonical (§6) CBOR decoder, validator,
+// encoder, and zero-copy map navigator.
+//
+// Security guarantees:
+// - Rejects indefinite-length strings, arrays, maps, and stray break (0xff)
+// - Rejects non-minimal integer/length encodings (enforces unique minimal length)
+// - Rejects unsorted AND duplicate map keys (adjacent check over strict total order)
+// - Rejects non-canonical float encodings & non-canonical NaNs (RFC 8949 §4.2.1)
+// - Rejects invalid UTF-8 in text strings (RFC 3629)
+// - Rejects reserved additional info (28, 29, 30) and invalid simple values (< 32 with ai=24)
+// - Rejects excessive nesting depth (> CBOR_MAX_DEPTH = 32), zero recursion, zero heap alloc
+// - Rejects truncated items and trailing garbage.
+
+const CBOR_MAX_DEPTH: U64 = 32u64
+
+// Validation flags
+const CBOR_F_RFC8949_DET: U64 = 0u64  // RFC 8949 §4.2.1 Core Deterministic (lex byte key order, tags allowed)
+const CBOR_F_CTAP2: U64       = 1u64  // CTAP2 Canonical (length-first then lex key order, no tags)
+const CBOR_F_ALLOW_TAGS: U64  = 2u64  // Permit CBOR Major Type 6 tags even when combined with CTAP2 order
+const CBOR_F_ALLOW_UNSORTED_CHECK_DUP: U64 = 4u64 // Reserved (unused in strict modes)
+
+// Major types
+const CBOR_MT_UINT: U8   = 0u8
+const CBOR_MT_NINT: U8   = 1u8
+const CBOR_MT_BYTES: U8  = 2u8
+const CBOR_MT_TEXT: U8   = 3u8
+const CBOR_MT_ARRAY: U8  = 4u8
+const CBOR_MT_MAP: U8    = 5u8
+const CBOR_MT_TAG: U8    = 6u8
+const CBOR_MT_SIMPLE: U8 = 7u8
+
+// Minimal additional info byte for unsigned argument v (RFC 8949 §4.2.1)
+inline fun cborMinimalAi(v: U64): U8 =
+  if (v < 24u64) { v.truncU8() }
+  else if (v <= 0xFFu64) { 24u8 }
+  else if (v <= 0xFFFFu64) { 25u8 }
+  else if (v <= 0xFFFF_FFFFu64) { 26u8 }
+  else { 27u8 }
+
+// Total encoded byte length of a CBOR head for argument v (1, 2, 3, 5, or 9)
+inline fun cborHeadLen(v: U64): U64 =
+  if (v < 24u64) { 1u64 }
+  else if (v <= 0xFFu64) { 2u64 }
+  else if (v <= 0xFFFFu64) { 3u64 }
+  else if (v <= 0xFFFF_FFFFu64) { 5u64 }
+  else { 9u64 }
+
+// Check if (ai, v) is a minimal RFC 8949 deterministic encoding
+inline fun cborArgIsMinimal(ai: U8, v: U64): Bool =
+  if (ai < 24u8) { v == ai.toU64() }
+  else if (ai == 24u8) { v >= 24u64 && v <= 0xFFu64 }
+  else if (ai == 25u8) { v >= 256u64 && v <= 0xFFFFu64 }
+  else if (ai == 26u8) { v >= 65536u64 && v <= 0xFFFF_FFFFu64 }
+  else if (ai == 27u8) { v >= 4294967296u64 }
+  else { false }
+
+// Encode a CBOR head (major type mt in 0..7, unsigned argument v) at out[off..).
+// Returns bytes written (1, 2, 3, 5, or 9), or err(E_CAPACITY / E_BAD_TYPE).
+fun cborEncodeHead(out: &mut Bytes, off: U64, mt: U8, v: U64): U64 {
+  if (mt > 7u8) { return err(E_BAD_TYPE) }
+  val need = cborHeadLen(v)
+  if (off > out.len || out.len - off < need) { return err(E_CAPACITY) }
+  val hi = (mt << 5)
+  if (v < 24u64) {
+    setU8(out, off, hi | v.truncU8())
+  } else if (v <= 0xFFu64) {
+    setU8(out, off, hi | 24u8)
+    setU8(out, off +% 1u64, v.truncU8())
+  } else if (v <= 0xFFFFu64) {
+    setU8(out, off, hi | 25u8)
+    st16Be(out, off +% 1u64, v)
+  } else if (v <= 0xFFFF_FFFFu64) {
+    setU8(out, off, hi | 26u8)
+    st32Be(out, off +% 1u64, v)
+  } else {
+    setU8(out, off, hi | 27u8)
+    st64Be(out, off +% 1u64, v)
+  }
+  need
+}
+
+// Decoded CBOR head result
+data CborHead(val mt: U8, val ai: U8, val arg: U64, val next: U64, val errCode: U64)
+
+// Decode a strict minimal CBOR head at buf[pos..end).
+// Does NOT allow indefinite lengths (ai=31) or reserved ai (28..30).
+// For mt=7 (simple/float), returns raw bits in `arg` and validates canonical simple/float rules!
+fun cborReadHead(buf: &Bytes, pos: U64, end: U64): CborHead {
+  if (pos >= end || end > buf.len) { return CborHead(0u8, 0u8, 0u64, pos, E_TRUNCATED) }
+  val ib = at(buf, pos)
+  val mt = ib >> 5
+  val ai = ib & 31u8
+  if (ai == 31u8) { return CborHead(mt, ai, 0u64, pos, E_INDEFINITE) }
+  if (ai >= 28u8) { return CborHead(mt, ai, 0u64, pos, E_NON_CANONICAL) }
+
+  if (mt == CBOR_MT_SIMPLE) {
+    if (ai < 24u8) {
+      return CborHead(mt, ai, ai.toU64(), pos +% 1u64, E_OK)
+    } else if (ai == 24u8) {
+      if (end - pos < 2u64) { return CborHead(mt, ai, 0u64, pos, E_TRUNCATED) }
+      val v = at(buf, pos +% 1u64).toU64()
+      if (v < 32u64) { return CborHead(mt, ai, 0u64, pos, E_NON_CANONICAL) }
+      return CborHead(mt, ai, v, pos +% 2u64, E_OK)
+    } else if (ai == 25u8) {
+      if (end - pos < 3u64) { return CborHead(mt, ai, 0u64, pos, E_TRUNCATED) }
+      val bits16 = ld16Be(buf, pos +% 1u64)
+      // RFC 8949 §4.2.1: any NaN must be canonical quiet NaN 0x7e00
+      if ((bits16 & 0x7C00u64) == 0x7C00u64 && (bits16 & 0x03FFu64) != 0u64) {
+        if (bits16 != 0x7E00u64) { return CborHead(mt, ai, 0u64, pos, E_NON_CANONICAL) }
+      }
+      return CborHead(mt, ai, bits16, pos +% 3u64, E_OK)
+    } else if (ai == 26u8) {
+      if (end - pos < 5u64) { return CborHead(mt, ai, 0u64, pos, E_TRUNCATED) }
+      val bits32 = ld32Be(buf, pos +% 1u64)
+      if (!cborF32IsCanonical(bits32)) { return CborHead(mt, ai, 0u64, pos, E_NON_CANONICAL) }
+      return CborHead(mt, ai, bits32, pos +% 5u64, E_OK)
+    } else {
+      // ai == 27 (float64)
+      if (end - pos < 9u64) { return CborHead(mt, ai, 0u64, pos, E_TRUNCATED) }
+      val bits64 = ld64Be(buf, pos +% 1u64)
+      if (!cborF64IsCanonical(bits64)) { return CborHead(mt, ai, 0u64, pos, E_NON_CANONICAL) }
+      return CborHead(mt, ai, bits64, pos +% 9u64, E_OK)
+    }
+  }
+
+  // Major types 0..6: minimal unsigned argument encoding
+  if (ai < 24u8) {
+    CborHead(mt, ai, ai.toU64(), pos +% 1u64, E_OK)
+  } else if (ai == 24u8) {
+    if (end - pos < 2u64) { CborHead(mt, ai, 0u64, pos, E_TRUNCATED) }
+    else {
+      val v = at(buf, pos +% 1u64).toU64()
+      if (v < 24u64) { CborHead(mt, ai, 0u64, pos, E_NON_CANONICAL) }
+      else { CborHead(mt, ai, v, pos +% 2u64, E_OK) }
+    }
+  } else if (ai == 25u8) {
+    if (end - pos < 3u64) { CborHead(mt, ai, 0u64, pos, E_TRUNCATED) }
+    else {
+      val v = ld16Be(buf, pos +% 1u64)
+      if (v < 256u64) { CborHead(mt, ai, 0u64, pos, E_NON_CANONICAL) }
+      else { CborHead(mt, ai, v, pos +% 3u64, E_OK) }
+    }
+  } else if (ai == 26u8) {
+    if (end - pos < 5u64) { CborHead(mt, ai, 0u64, pos, E_TRUNCATED) }
+    else {
+      val v = ld32Be(buf, pos +% 1u64)
+      if (v < 65536u64) { CborHead(mt, ai, 0u64, pos, E_NON_CANONICAL) }
+      else { CborHead(mt, ai, v, pos +% 5u64, E_OK) }
+    }
+  } else {
+    if (end - pos < 9u64) { CborHead(mt, ai, 0u64, pos, E_TRUNCATED) }
+    else {
+      val v = ld64Be(buf, pos +% 1u64)
+      if (v < 4294967296u64) { CborHead(mt, ai, 0u64, pos, E_NON_CANONICAL) }
+      else { CborHead(mt, ai, v, pos +% 9u64, E_OK) }
+    }
+  }
+}
+
+// ---- RFC 8949 §4.2.1 Preferred Float Serialization Checks ----
+// A float32 is canonical iff it cannot be represented losslessly as IEEE 754 float16.
+// A float64 is canonical iff it cannot be represented losslessly as IEEE 754 float32 (or float16).
+// Zeroes (+/-0), infinities (+/-inf), and NaNs ALWAYS fit in float16, so they MUST NOT appear as f32 or f64!
+
+fun cborF32IsCanonical(bits: U64): Bool {
+  val exp = (bits >> 23) & 0xFFu64
+  val frac = bits & 0x7F_FFFFu64
+  // +/-0 fits in f16; +/-inf and NaN fit in f16
+  if (exp == 0u64 && frac == 0u64) { return false }
+  if (exp == 0xFFu64) { return false }
+  // Check if normal f32 fits losslessly in normal f16:
+  // f16 normal unbiased exp in [-14..15] => f32 biased exp in [113..142], low 13 frac bits == 0
+  if (exp >= 113u64 && exp <= 142u64) {
+    if ((frac & 0x1FFFu64) == 0u64) { return false }
+    return true
+  }
+  // Check if normal f32 fits losslessly in subnormal f16:
+  // f16 subnormal unbiased exp in [-24..-15] => f32 biased exp in [103..112]
+  // Required low zero bits in 23-bit mantissa: 13 + (113 - exp) = 126 - exp
+  if (exp >= 103u64 && exp <= 112u64) {
+    val shift = 126u64 - exp
+    val mask = (1u64 << shift) -% 1u64
+    if ((frac & mask) == 0u64) { return false }
+    return true
+  }
+  true
+}
+
+fun cborF64IsCanonical(bits: U64): Bool {
+  val exp = (bits >> 52) & 0x7FFu64
+  val frac = bits & 0x000F_FFFF_FFFF_FFFFu64
+  // +/-0, +/-inf, NaN all fit in f16 (so never canonical as f64)
+  if (exp == 0u64 && frac == 0u64) { return false }
+  if (exp == 0x7FFu64) { return false }
+  // Check if normal f64 fits losslessly in normal f32:
+  // f32 normal unbiased exp in [-126..127] => f64 biased exp in [897..1150], low 29 frac bits == 0
+  if (exp >= 897u64 && exp <= 1150u64) {
+    if ((frac & 0x1FFF_FFFFu64) == 0u64) { return false }
+    return true
+  }
+  // Check if normal f64 fits losslessly in subnormal f32:
+  // f32 subnormal unbiased exp in [-149..-127] => f64 biased exp in [874..896]
+  // Required low zero bits in 52-bit mantissa: 29 + (897 - exp) = 926 - exp (in 30..52)
+  if (exp >= 874u64 && exp <= 896u64) {
+    val shift = 926u64 - exp
+    val mask = (1u64 << shift) -% 1u64
+    if ((frac & mask) == 0u64) { return false }
+    return true
+  }
+  true
+}
+
+// Compare two canonical encoded CBOR map keys a[aOff..aOff+aLen) and b[bOff..bOff+bLen).
+// mode == 0 (RFC 8949 §4.2.1): pure bytewise lexicographic order.
+// mode == 1 (CTAP2 §6): shorter encoded byte length first, then bytewise lexicographic.
+// Returns 0 if equal (DUPLICATE!), 1 if a < b (VALID), 2 if a > b (UNSORTED!).
+fun cborKeyCmp(a: &Bytes, aOff: U64, aLen: U64, b: &Bytes, bOff: U64, bLen: U64, ctap2: Bool): U64 {
+  if (ctap2) {
+    if (aLen < bLen) { return 1u64 }
+    if (aLen > bLen) { return 2u64 }
+  }
+  bytesLexCmp(a, aOff, aLen, b, bOff, bLen)
+}
+
+// ---- Non-recursive strict CBOR validator for one complete item at buf[start..end) ----
+// Returns the next byte offset after the item, or err(E_*).
+// Stack frame kinds:
+//   0 = array (rem elements remaining)
+//   1 = map expecting key (rem key-value pairs remaining, including current key)
+//   2 = map expecting value (rem pairs remaining AFTER this value)
+//   3 = tag expecting 1 tagged content item
+fun cborValidateItem(buf: &Bytes, start: U64, end: U64, flags: U64): U64 {
+  if (start >= end || end > buf.len) { return err(E_TRUNCATED) }
+  val ctap2 = (flags & CBOR_F_CTAP2) != 0u64
+  val allowTags = (!ctap2) || ((flags & CBOR_F_ALLOW_TAGS) != 0u64)
+
+  var fKind: Array<U8, 32>   = [0u8; 32]
+  var fRem: Array<U64, 32>   = [0u64; 32]
+  var fHasPrev: Array<U8, 32> = [0u8; 32]
+  var fPrevOff: Array<U64, 32> = [0u64; 32]
+  var fPrevLen: Array<U64, 32> = [0u64; 32]
+  var fCurKeyOff: Array<U64, 32> = [0u64; 32]
+  var depth = 0u64
+  var pos = start
+  var needOne = true
+
+  // Bounded by total bytes + frame pops: at most 2 * (end - start) + 64 steps, guaranteed termination.
+  var budget = ((end - start) *% 4u64) +% 64u64
+  while (needOne && budget > 0u64) decreases (budget) {
+    budget = budget - 1u64
+    val itemStart = pos
+    // If the top frame is a map expecting a key, remember where this key begins!
+    if (depth > 0u64 && depth <= CBOR_MAX_DEPTH) {
+      val top = depth -% 1u64
+      if (fKind[top] == 1u8) {
+        fCurKeyOff[top] = itemStart
+      }
+    }
+
+    val h = cborReadHead(buf, pos, end)
+    if (h.errCode != E_OK) { return err(h.errCode) }
+    pos = h.next
+    if (pos > end) { return err(E_TRUNCATED) }
+
+    var leafDone = false
+    if (h.mt == CBOR_MT_UINT || h.mt == CBOR_MT_NINT || h.mt == CBOR_MT_SIMPLE) {
+      leafDone = true
+    } else if (h.mt == CBOR_MT_BYTES || h.mt == CBOR_MT_TEXT) {
+      if (h.arg > end - pos) { return err(E_TRUNCATED) }
+      if (h.mt == CBOR_MT_TEXT) {
+        if (!utf8ValidRange(buf, pos, h.arg)) { return err(E_BAD_UTF8) }
+      }
+      pos = pos +% h.arg
+      leafDone = true
+    } else if (h.mt == CBOR_MT_TAG) {
+      if (!allowTags) { return err(E_BAD_TYPE) }
+      if (depth >= CBOR_MAX_DEPTH) { return err(E_DEPTH) }
+      fKind[depth] = 3u8
+      fRem[depth] = 1u64
+      fHasPrev[depth] = 0u8
+      depth = depth +% 1u64
+    } else if (h.mt == CBOR_MT_ARRAY) {
+      // Quick bound check: each element needs >= 1 byte
+      if (h.arg > end - pos) { return err(E_TRUNCATED) }
+      if (h.arg == 0u64) {
+        leafDone = true
+      } else {
+        if (depth >= CBOR_MAX_DEPTH) { return err(E_DEPTH) }
+        fKind[depth] = 0u8
+        fRem[depth] = h.arg
+        fHasPrev[depth] = 0u8
+        depth = depth +% 1u64
+      }
+    } else {
+      // CBOR_MT_MAP: each pair needs >= 2 bytes
+      if (h.arg > (end - pos) >> 1) { return err(E_TRUNCATED) }
+      if (h.arg == 0u64) {
+        leafDone = true
+      } else {
+        if (depth >= CBOR_MAX_DEPTH) { return err(E_DEPTH) }
+        fKind[depth] = 1u8
+        fRem[depth] = h.arg
+        fHasPrev[depth] = 0u8
+        fPrevOff[depth] = 0u64
+        fPrevLen[depth] = 0u64
+        fCurKeyOff[depth] = 0u64
+        depth = depth +% 1u64
+      }
+    }
+
+    // Complete finished frames up the stack
+    var popSteps = depth +% 1u64
+    while (leafDone && popSteps > 0u64) decreases (popSteps) {
+      popSteps = popSteps - 1u64
+      if (depth == 0u64) {
+        needOne = false
+        leafDone = false
+      } else {
+        val top = depth -% 1u64
+        if (top >= CBOR_MAX_DEPTH) { return err(E_DEPTH) }
+        val kind = fKind[top]
+        if (kind == 0u8) {
+          // Array element finished
+          val rem = fRem[top] -% 1u64
+          if (rem == 0u64) {
+            depth = top
+          } else {
+            fRem[top] = rem
+            leafDone = false
+          }
+        } else if (kind == 1u8) {
+          // Map KEY finished: enforce strict canonical ordering & zero duplicates!
+          val kOff = fCurKeyOff[top]
+          val kLen = pos -% kOff
+          if (fHasPrev[top] != 0u8) {
+            val cmp = cborKeyCmp(buf, fPrevOff[top], fPrevLen[top], buf, kOff, kLen, ctap2)
+            if (cmp == 0u64) { return err(E_DUPLICATE_KEY) }
+            if (cmp == 2u64) { return err(E_UNSORTED_KEYS) }
+          }
+          fHasPrev[top] = 1u8
+          fPrevOff[top] = kOff
+          fPrevLen[top] = kLen
+          // Transition to expecting this key's VALUE
+          fKind[top] = 2u8
+          leafDone = false
+        } else if (kind == 2u8) {
+          // Map VALUE finished
+          val rem = fRem[top] -% 1u64
+          if (rem == 0u64) {
+            depth = top
+          } else {
+            fRem[top] = rem
+            fKind[top] = 1u8
+            leafDone = false
+          }
+        } else {
+          // Tag content finished
+          depth = top
+        }
+      }
+    }
+  }
+  if (needOne) { return err(E_DEPTH) }
+  pos
+}
+
+// Validate that buf[0..buf.len) is a single complete strict canonical CBOR item with no trailing bytes.
+// Returns E_OK (0) on success, or err(E_*).
+fun cborValidate(buf: &Bytes, flags: U64): U64 {
+  if (buf.len == 0u64) { return err(E_TRUNCATED) }
+  val next = cborValidateItem(buf, 0u64, buf.len, flags)
+  if (isError(next)) { return next }
+  if (next != buf.len) { return err(E_TRAILING) }
+  E_OK
+}
+
+// ---- Zero-copy navigation helpers over validated CBOR ----
+
+// Skip one already-validated CBOR item starting at pos; returns end offset or err(E_*).
+fun cborSkip(buf: &Bytes, pos: U64, end: U64, flags: U64): U64 =
+  cborValidateItem(buf, pos, end, flags)
+
+// Decode a signed CBOR integer (mt 0 or mt 1) at buf[pos..end).
+// Outputs: ok, isNeg (true => value is -1 - mag), mag, next.
+data CborInt(val ok: Bool, val isNeg: Bool, val mag: U64, val next: U64)
+
+fun cborReadInt(buf: &Bytes, pos: U64, end: U64): CborInt {
+  val h = cborReadHead(buf, pos, end)
+  if (h.errCode != E_OK) { return CborInt(false, false, 0u64, pos) }
+  if (h.mt == CBOR_MT_UINT) { return CborInt(true, false, h.arg, h.next) }
+  if (h.mt == CBOR_MT_NINT) { return CborInt(true, true, h.arg, h.next) }
+  CborInt(false, false, 0u64, pos)
+}
+
+// Decode a CBOR byte string (mt 2) header at buf[pos..end).
+data CborSpan(val ok: Bool, val off: U64, val len: U64, val next: U64)
+
+fun cborReadBytes(buf: &Bytes, pos: U64, end: U64): CborSpan {
+  val h = cborReadHead(buf, pos, end)
+  val nxt = h.next
+  if (h.errCode != E_OK || h.mt != CBOR_MT_BYTES || nxt > end) { return CborSpan(false, 0u64, 0u64, pos) }
+  if (h.arg > end - nxt) { return CborSpan(false, 0u64, 0u64, pos) }
+  CborSpan(true, nxt, h.arg, nxt +% h.arg)
+}
+
+fun cborReadText(buf: &Bytes, pos: U64, end: U64): CborSpan {
+  val h = cborReadHead(buf, pos, end)
+  val nxt = h.next
+  if (h.errCode != E_OK || h.mt != CBOR_MT_TEXT || nxt > end) { return CborSpan(false, 0u64, 0u64, pos) }
+  if (h.arg > end - nxt) { return CborSpan(false, 0u64, 0u64, pos) }
+  if (!utf8ValidRange(buf, nxt, h.arg)) { return CborSpan(false, 0u64, 0u64, pos) }
+  CborSpan(true, nxt, h.arg, nxt +% h.arg)
+}
+
+// Find an integer key (isNeg, mag) in a strict canonical CBOR map at buf[mapOff..mapEnd).
+// Writes value span (valOff, valEnd) into out[0..2) and returns 1 if found, 0 if not found, or err(E_*).
+fun cborMapFindInt(
+  buf: &Bytes,
+  mapOff: U64,
+  mapEnd: U64,
+  isNeg: Bool,
+  mag: U64,
+  flags: U64,
+  out: &mut Slice<U64>
+): U64 {
+  if (out.len < 2u64) { return err(E_CAPACITY) }
+  val validEnd = cborValidateItem(buf, mapOff, mapEnd, flags)
+  if (isError(validEnd)) { return validEnd }
+  val mh = cborReadHead(buf, mapOff, validEnd)
+  if (mh.errCode != E_OK || mh.mt != CBOR_MT_MAP) { return err(E_BAD_TYPE) }
+  val nPairs = mh.arg
+  var p = mh.next
+  var i = 0u64
+  while (i < nPairs) decreases (nPairs - i) {
+    val kh = cborReadHead(buf, p, validEnd)
+    if (kh.errCode != E_OK) { return err(kh.errCode) }
+    val keyEnd = cborValidateItem(buf, p, validEnd, flags)
+    if (isError(keyEnd)) { return keyEnd }
+    val valStart = keyEnd
+    val valEnd = cborValidateItem(buf, valStart, validEnd, flags)
+    if (isError(valEnd)) { return valEnd }
+    val wantMt = if (isNeg) { CBOR_MT_NINT } else { CBOR_MT_UINT }
+    if (kh.mt == wantMt && kh.arg == mag) {
+      setU64(out, 0u64, valStart)
+      setU64(out, 1u64, valEnd)
+      return 1u64
+    }
+    p = valEnd
+    i = i + 1u64
+  }
+  0u64
+}
+
+// Find a UTF-8 text key in a strict canonical CBOR map at buf[mapOff..mapEnd).
+// Writes value span (valOff, valEnd) into out[0..2) and returns 1 if found, 0 if not found, or err(E_*).
+fun cborMapFindText(
+  buf: &Bytes,
+  mapOff: U64,
+  mapEnd: U64,
+  key: &Bytes,
+  flags: U64,
+  out: &mut Slice<U64>
+): U64 {
+  if (out.len < 2u64) { return err(E_CAPACITY) }
+  val validEnd = cborValidateItem(buf, mapOff, mapEnd, flags)
+  if (isError(validEnd)) { return validEnd }
+  val mh = cborReadHead(buf, mapOff, validEnd)
+  if (mh.errCode != E_OK || mh.mt != CBOR_MT_MAP) { return err(E_BAD_TYPE) }
+  val nPairs = mh.arg
+  var p = mh.next
+  var i = 0u64
+  while (i < nPairs) decreases (nPairs - i) {
+    val kh = cborReadHead(buf, p, validEnd)
+    if (kh.errCode != E_OK) { return err(kh.errCode) }
+    val keyEnd = cborValidateItem(buf, p, validEnd, flags)
+    if (isError(keyEnd)) { return keyEnd }
+    val valStart = keyEnd
+    val valEnd = cborValidateItem(buf, valStart, validEnd, flags)
+    if (isError(valEnd)) { return valEnd }
+    if (kh.mt == CBOR_MT_TEXT && kh.arg == key.len) {
+      if (bytesEqRange(buf, kh.next, key, 0u64, key.len)) {
+        setU64(out, 0u64, valStart)
+        setU64(out, 1u64, valEnd)
+        return 1u64
+      }
+    }
+    p = valEnd
+    i = i + 1u64
+  }
+  0u64
+}

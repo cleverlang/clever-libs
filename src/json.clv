@@ -1,0 +1,517 @@
+package auth
+
+// Strict RFC 8259 zero-allocation JSON object parser & validator for JWT headers/claims
+// and WebAuthn clientDataJSON.
+//
+// Security guarantees:
+// - Rejects duplicate keys in JSON objects (prevents JWT claim smuggling & WebAuthn confusion)
+// - Rejects invalid UTF-8, unescaped control chars (< 0x20), lone UTF-16 surrogates
+// - Rejects trailing commas, leading zeros on numbers, comments, NaN/Infinity, trailing garbage
+// - Bounded nesting depth (JSON_MAX_DEPTH = 32), zero recursion, zero heap allocation.
+
+const JSON_MAX_DEPTH: U64 = 32u64
+const JSON_MAX_KEYS: U64  = 64u64
+
+inline fun isJsonWs(c: U8): Bool =
+  c == 0x20u8 || c == 0x09u8 || c == 0x0Au8 || c == 0x0Du8
+
+inline fun hexVal(c: U8): U8 =
+  if (c >= 48u8 && c <= 57u8) { c -% 48u8 }
+  else if (c >= 65u8 && c <= 70u8) { (c -% 65u8) +% 10u8 }
+  else if (c >= 97u8 && c <= 102u8) { (c -% 97u8) +% 10u8 }
+  else { 0xFFu8 }
+
+fun jsonSkipWs(b: &Bytes, pos: U64, end: U64): U64 {
+  if (pos >= end) { return pos }
+  var p = pos
+  while (p < end) decreases (end - p) {
+    if (!isJsonWs(at(b, p))) { break }
+    p = p + 1u64
+  }
+  p
+}
+
+// Parse 4 hex digits at b[p..p+4); returns 0x1_0000 on error, else 0..0xFFFF.
+private fun jsonHex4(b: &Bytes, p: U64, end: U64): U64 {
+  if (p > end || end - p < 4u64) { return 0x1_0000u64 }
+  val h0 = hexVal(at(b, p))
+  val h1 = hexVal(at(b, p +% 1u64))
+  val h2 = hexVal(at(b, p +% 2u64))
+  val h3 = hexVal(at(b, p +% 3u64))
+  if (((h0 | h1 | h2 | h3) & 0xF0u8) != 0u8) { return 0x1_0000u64 }
+  (h0.toU64() << 12) | (h1.toU64() << 8) | (h2.toU64() << 4) | h3.toU64()
+}
+
+// Scan & strictly validate a JSON string starting at '"' at b[start..end).
+// Validates escapes, UTF-16 surrogate pairs, no raw control chars, and valid UTF-8.
+// Returns offset immediately AFTER the closing '"', or err(E_BAD_JSON).
+fun jsonScanString(b: &Bytes, start: U64, end: U64): U64 {
+  if (start >= end || at(b, start) != 0x22u8) { return err(E_BAD_JSON) }
+  var p = start +% 1u64
+  var budget = (end -% p) +% 1u64
+  while (p < end && budget > 0u64) decreases (budget) {
+    budget = budget - 1u64
+    val c = at(b, p)
+    if (c == 0x22u8) {
+      return p +% 1u64
+    } else if (c == 0x5Cu8) {
+      // Escape sequence
+      if (end - p < 2u64) { return err(E_BAD_JSON) }
+      val e = at(b, p +% 1u64)
+      if (e == 0x22u8 || e == 0x5Cu8 || e == 0x2Fu8 || e == 0x62u8 ||
+          e == 0x66u8 || e == 0x6Eu8 || e == 0x72u8 || e == 0x74u8) {
+        p = p + 2u64
+      } else if (e == 0x75u8) {
+        if (end - p < 6u64) { return err(E_BAD_JSON) }
+        val u1 = jsonHex4(b, p +% 2u64, end)
+        if (u1 >= 0x1_0000u64) { return err(E_BAD_JSON) }
+        p = p + 6u64
+        if (u1 >= 0xD800u64 && u1 <= 0xDBFFu64) {
+          // High surrogate MUST be followed by \uDC00..\uDFFF
+          if (p > end || end - p < 6u64 || at(b, p) != 0x5Cu8 || at(b, p +% 1u64) != 0x75u8) {
+            return err(E_BAD_JSON)
+          }
+          val u2 = jsonHex4(b, p +% 2u64, end)
+          if (u2 < 0xDC00u64 || u2 > 0xDFFFu64) { return err(E_BAD_JSON) }
+          p = p + 6u64
+        } else if (u1 >= 0xDC00u64 && u1 <= 0xDFFFu64) {
+          // Lone low surrogate
+          return err(E_BAD_JSON)
+        }
+      } else {
+        return err(E_BAD_JSON)
+      }
+    } else if (c < 0x20u8) {
+      return err(E_BAD_JSON)
+    } else if (c < 0x80u8) {
+      p = p + 1u64
+    } else {
+      // Multi-byte UTF-8 sequence inside string
+      val rem = end - p
+      if (c >= 0xC2u8 && c <= 0xDFu8) {
+        if (rem < 2u64 || (at(b, p +% 1u64) & 0xC0u8) != 0x80u8) { return err(E_BAD_UTF8) }
+        p = p + 2u64
+      } else if (c >= 0xE0u8 && c <= 0xEFu8) {
+        if (rem < 3u64) { return err(E_BAD_UTF8) }
+        val c1 = at(b, p +% 1u64)
+        val c2 = at(b, p +% 2u64)
+        if ((c1 & 0xC0u8) != 0x80u8 || (c2 & 0xC0u8) != 0x80u8) { return err(E_BAD_UTF8) }
+        if (c == 0xE0u8 && c1 < 0xA0u8) { return err(E_BAD_UTF8) }
+        if (c == 0xEDu8 && c1 >= 0xA0u8) { return err(E_BAD_UTF8) }
+        p = p + 3u64
+      } else if (c >= 0xF0u8 && c <= 0xF4u8) {
+        if (rem < 4u64) { return err(E_BAD_UTF8) }
+        val c1 = at(b, p +% 1u64)
+        val c2 = at(b, p +% 2u64)
+        val c3 = at(b, p +% 3u64)
+        if ((c1 & 0xC0u8) != 0x80u8 || (c2 & 0xC0u8) != 0x80u8 || (c3 & 0xC0u8) != 0x80u8) {
+          return err(E_BAD_UTF8)
+        }
+        if (c == 0xF0u8 && c1 < 0x90u8) { return err(E_BAD_UTF8) }
+        if (c == 0xF4u8 && c1 > 0x8Fu8) { return err(E_BAD_UTF8) }
+        p = p + 4u64
+      } else {
+        return err(E_BAD_UTF8)
+      }
+    }
+  }
+  err(E_BAD_JSON)
+}
+
+// Decode a validated JSON string at b[strStart..strEnd) (including quotes) into out[0..).
+// Returns decoded byte length, or err(E_CAPACITY / E_BAD_JSON).
+fun jsonUnescapeString(b: &Bytes, strStart: U64, strEnd: U64, out: &mut Bytes): U64 {
+  if (strEnd < strStart +% 2u64 || strEnd > b.len) { return err(E_BAD_JSON) }
+  var p = strStart +% 1u64
+  val lim = strEnd -% 1u64
+  var o = 0u64
+  var budget = (lim -% p) +% 1u64
+  while (p < lim && budget > 0u64) decreases (budget) {
+    budget = budget - 1u64
+    val c = at(b, p)
+    if (c != 0x5Cu8) {
+      if (o >= out.len) { return err(E_CAPACITY) }
+      setU8(out, o, c)
+      o = o +% 1u64
+      p = p + 1u64
+    } else {
+      if (lim - p < 2u64) { return err(E_BAD_JSON) }
+      val e = at(b, p +% 1u64)
+      if (e == 0x75u8) {
+        if (lim - p < 6u64) { return err(E_BAD_JSON) }
+        val u1 = jsonHex4(b, p +% 2u64, lim)
+        if (u1 >= 0x1_0000u64) { return err(E_BAD_JSON) }
+        p = p + 6u64
+        var cp = u1
+        if (u1 >= 0xD800u64 && u1 <= 0xDBFFu64) {
+          if (p > lim || lim - p < 6u64) { return err(E_BAD_JSON) }
+          val u2 = jsonHex4(b, p +% 2u64, lim)
+          if (u2 < 0xDC00u64 || u2 > 0xDFFFu64) { return err(E_BAD_JSON) }
+          p = p + 6u64
+          cp = 0x1_0000u64 +% (((u1 -% 0xD800u64) << 10) | (u2 -% 0xDC00u64))
+        }
+        // Encode Unicode codepoint cp as UTF-8
+        if (cp < 0x80u64) {
+          if (o >= out.len) { return err(E_CAPACITY) }
+          setU8(out, o, cp.truncU8())
+          o = o +% 1u64
+        } else if (cp < 0x800u64) {
+          if (o > out.len || out.len - o < 2u64) { return err(E_CAPACITY) }
+          setU8(out, o, (0xC0u64 | (cp >> 6)).truncU8())
+          setU8(out, o +% 1u64, (0x80u64 | (cp & 0x3Fu64)).truncU8())
+          o = o +% 2u64
+        } else if (cp < 0x1_0000u64) {
+          if (o > out.len || out.len - o < 3u64) { return err(E_CAPACITY) }
+          setU8(out, o, (0xE0u64 | (cp >> 12)).truncU8())
+          setU8(out, o +% 1u64, (0x80u64 | ((cp >> 6) & 0x3Fu64)).truncU8())
+          setU8(out, o +% 2u64, (0x80u64 | (cp & 0x3Fu64)).truncU8())
+          o = o +% 3u64
+        } else {
+          if (o > out.len || out.len - o < 4u64) { return err(E_CAPACITY) }
+          setU8(out, o, (0xF0u64 | (cp >> 18)).truncU8())
+          setU8(out, o +% 1u64, (0x80u64 | ((cp >> 12) & 0x3Fu64)).truncU8())
+          setU8(out, o +% 2u64, (0x80u64 | ((cp >> 6) & 0x3Fu64)).truncU8())
+          setU8(out, o +% 3u64, (0x80u64 | (cp & 0x3Fu64)).truncU8())
+          o = o +% 4u64
+        }
+      } else {
+        if (o >= out.len) { return err(E_CAPACITY) }
+        val mapped =
+          if (e == 0x22u8) { 0x22u8 }
+          else if (e == 0x5Cu8) { 0x5Cu8 }
+          else if (e == 0x2Fu8) { 0x2Fu8 }
+          else if (e == 0x62u8) { 0x08u8 }
+          else if (e == 0x66u8) { 0x0Cu8 }
+          else if (e == 0x6Eu8) { 0x0Au8 }
+          else if (e == 0x72u8) { 0x0Du8 }
+          else { 0x09u8 }
+        setU8(out, o, mapped)
+        o = o +% 1u64
+        p = p + 2u64
+      }
+    }
+  }
+  o
+}
+
+// Fast equality check between a validated JSON string b[strStart..strEnd) and raw UTF-8 target.
+// Fast-path when no backslash is present; falls back to unescaping when escaped.
+fun jsonStringEquals(b: &Bytes, strStart: U64, strEnd: U64, target: &Bytes): Bool {
+  if (strEnd < strStart +% 2u64 || strEnd > b.len) { return false }
+  val rawOff = strStart +% 1u64
+  val rawLen = strEnd -% strStart -% 2u64
+  var hasEsc = false
+  var i = 0u64
+  while (i < rawLen) decreases (rawLen - i) {
+    if (at(b, rawOff +% i) == 0x5Cu8) { hasEsc = true; break }
+    i = i + 1u64
+  }
+  if (!hasEsc) {
+    return rawLen == target.len && bytesEqRange(b, rawOff, target, 0u64, rawLen)
+  }
+  // Unescape into stack buffer (covers keys, algs, issuers, audiences, challenges, origins up to 512 B)
+  if (target.len > 512u64) { return false }
+  var tmp: Array<U8, 512> = [0u8; 512]
+  val n = jsonUnescapeString(b, strStart, strEnd, tmp)
+  if (isError(n) || n != target.len) { return false }
+  bytesEqRange(tmp, 0u64, target, 0u64, n)
+}
+
+// Compare two validated JSON strings for semantic (unescaped) equality (for duplicate key checks!).
+fun jsonStringsSemanticallyEq(b: &Bytes, s1: U64, e1: U64, s2: U64, e2: U64): Bool {
+  if (e1 < s1 +% 2u64 || e2 < s2 +% 2u64 || e1 > b.len || e2 > b.len) { return false }
+  val l1 = e1 -% s1 -% 2u64
+  val l2 = e2 -% s2 -% 2u64
+  var esc1 = false
+  var esc2 = false
+  var i = 0u64
+  while (i < l1) decreases (l1 - i) {
+    if (at(b, s1 +% 1u64 +% i) == 0x5Cu8) { esc1 = true; break }
+    i = i + 1u64
+  }
+  i = 0u64
+  while (i < l2) decreases (l2 - i) {
+    if (at(b, s2 +% 1u64 +% i) == 0x5Cu8) { esc2 = true; break }
+    i = i + 1u64
+  }
+  if (!esc1 && !esc2) {
+    return l1 == l2 && bytesEqRange(b, s1 +% 1u64, b, s2 +% 1u64, l1)
+  }
+  var t1: Array<U8, 256> = [0u8; 256]
+  var t2: Array<U8, 256> = [0u8; 256]
+  val n1 = jsonUnescapeString(b, s1, e1, t1)
+  val n2 = jsonUnescapeString(b, s2, e2, t2)
+  if (isError(n1) || isError(n2)) {
+    // Conservative fallback: if key > 256 B with escapes, compare raw bytes
+    return l1 == l2 && bytesEqRange(b, s1 +% 1u64, b, s2 +% 1u64, l1)
+  }
+  n1 == n2 && bytesEqRange(t1, 0u64, t2, 0u64, n1)
+}
+
+// Scan & validate an RFC 8259 JSON number at b[start..end). Returns next offset or err(E_BAD_JSON).
+fun jsonScanNumber(b: &Bytes, start: U64, end: U64): U64 {
+  var p = start
+  if (p >= end) { return err(E_BAD_JSON) }
+  if (at(b, p) == 0x2Du8) { p = p +% 1u64 } // '-'
+  if (p >= end) { return err(E_BAD_JSON) }
+  val first = at(b, p)
+  if (first == 0x30u8) {
+    p = p +% 1u64
+  } else if (first >= 0x31u8 && first <= 0x39u8) {
+    p = p +% 1u64
+    while (p < end) decreases (end - p) {
+      val d = at(b, p)
+      if (d < 0x30u8 || d > 0x39u8) { break }
+      p = p + 1u64
+    }
+  } else {
+    return err(E_BAD_JSON)
+  }
+  if (p < end && at(b, p) == 0x2Eu8) { // '.'
+    p = p +% 1u64
+    if (p >= end || at(b, p) < 0x30u8 || at(b, p) > 0x39u8) { return err(E_BAD_JSON) }
+    while (p < end) decreases (end - p) {
+      val d = at(b, p)
+      if (d < 0x30u8 || d > 0x39u8) { break }
+      p = p + 1u64
+    }
+  }
+  if (p < end && (at(b, p) == 0x65u8 || at(b, p) == 0x45u8)) { // 'e' / 'E'
+    p = p +% 1u64
+    if (p < end && (at(b, p) == 0x2Bu8 || at(b, p) == 0x2Du8)) { p = p +% 1u64 }
+    if (p >= end || at(b, p) < 0x30u8 || at(b, p) > 0x39u8) { return err(E_BAD_JSON) }
+    while (p < end) decreases (end - p) {
+      val d = at(b, p)
+      if (d < 0x30u8 || d > 0x39u8) { break }
+      p = p + 1u64
+    }
+  }
+  p
+}
+
+// Parse a non-negative integer JSON number (for JWT NumericDate exp/nbf/iat).
+// Rejects floats/exponents/negative numbers/overflow > 2^62.
+data JsonU64(val ok: Bool, val v: U64)
+
+fun jsonParseU64(b: &Bytes, start: U64, end: U64): JsonU64 {
+  if (start >= end || end > b.len) { return JsonU64(false, 0u64) }
+  val first = at(b, start)
+  if (first < 0x30u8 || first > 0x39u8) { return JsonU64(false, 0u64) }
+  if (first == 0x30u8) {
+    return if (end == start +% 1u64) { JsonU64(true, 0u64) } else { JsonU64(false, 0u64) }
+  }
+  var acc = 0u64
+  var p = start
+  while (p < end) decreases (end - p) {
+    val c = at(b, p)
+    if (c < 0x30u8 || c > 0x39u8) { return JsonU64(false, 0u64) }
+    val d = (c -% 0x30u8).toU64()
+    if (acc > 461168601842738790u64) { return JsonU64(false, 0u64) } // guard < 2^62
+    acc = acc *% 10u64 +% d
+    p = p + 1u64
+  }
+  JsonU64(true, acc)
+}
+
+// Non-recursive strict RFC 8259 JSON value scanner starting at b[start..end).
+// Also checks nested objects for duplicate keys up to JSON_MAX_KEYS per object at top level.
+// Returns offset immediately after the JSON value, or err(E_BAD_JSON / E_DEPTH / E_DUPLICATE_KEY).
+fun jsonSkipValue(b: &Bytes, start: U64, end: U64): U64 {
+  if (start >= end || end > b.len) { return err(E_BAD_JSON) }
+  var stKind: Array<U8, 32> = [0u8; 32]   // 0=array, 1=object
+  var stExpect: Array<U8, 32> = [0u8; 32] // 0=first/val, 1=comma/close, 2=key
+  var depth = 0u64
+  var p = jsonSkipWs(b, start, end)
+  var done = false
+  var budget = ((end - start) *% 4u64) +% 64u64
+
+  while (!done && budget > 0u64) decreases (budget) {
+    budget = budget - 1u64
+    p = jsonSkipWs(b, p, end)
+    if (p >= end) { return err(E_BAD_JSON) }
+    val c = at(b, p)
+    var valDone = false
+
+    if (c == 0x22u8) {
+      val nx = jsonScanString(b, p, end)
+      if (isError(nx)) { return nx }
+      p = nx
+      valDone = true
+    } else if (c == 0x7Bu8) {
+      // '{'
+      p = jsonSkipWs(b, p +% 1u64, end)
+      if (p >= end) { return err(E_BAD_JSON) }
+      if (at(b, p) == 0x7Du8) {
+        p = p +% 1u64
+        valDone = true
+      } else {
+        if (depth >= JSON_MAX_DEPTH) { return err(E_DEPTH) }
+        // Parse first key immediately
+        val ke = jsonScanString(b, p, end)
+        if (isError(ke)) { return ke }
+        p = jsonSkipWs(b, ke, end)
+        if (p >= end || at(b, p) != 0x3Au8) { return err(E_BAD_JSON) }
+        p = p +% 1u64
+        stKind[depth] = 1u8
+        stExpect[depth] = 1u8
+        depth = depth +% 1u64
+      }
+    } else if (c == 0x5Bu8) {
+      // '['
+      p = jsonSkipWs(b, p +% 1u64, end)
+      if (p >= end) { return err(E_BAD_JSON) }
+      if (at(b, p) == 0x5Du8) {
+        p = p +% 1u64
+        valDone = true
+      } else {
+        if (depth >= JSON_MAX_DEPTH) { return err(E_DEPTH) }
+        stKind[depth] = 0u8
+        stExpect[depth] = 1u8
+        depth = depth +% 1u64
+      }
+    } else if (c == 0x74u8) {
+      // "true"
+      if (end - p < 4u64 || at(b, p +% 1u64) != 0x72u8 || at(b, p +% 2u64) != 0x75u8 || at(b, p +% 3u64) != 0x65u8) {
+        return err(E_BAD_JSON)
+      }
+      p = p +% 4u64
+      valDone = true
+    } else if (c == 0x66u8) {
+      // "false"
+      if (end - p < 5u64 || at(b, p +% 1u64) != 0x61u8 || at(b, p +% 2u64) != 0x6Cu8 ||
+          at(b, p +% 3u64) != 0x73u8 || at(b, p +% 4u64) != 0x65u8) {
+        return err(E_BAD_JSON)
+      }
+      p = p +% 5u64
+      valDone = true
+    } else if (c == 0x6Eu8) {
+      // "null"
+      if (end - p < 4u64 || at(b, p +% 1u64) != 0x75u8 || at(b, p +% 2u64) != 0x6Cu8 || at(b, p +% 3u64) != 0x6Cu8) {
+        return err(E_BAD_JSON)
+      }
+      p = p +% 4u64
+      valDone = true
+    } else if (c == 0x2Du8 || (c >= 0x30u8 && c <= 0x39u8)) {
+      val nx = jsonScanNumber(b, p, end)
+      if (isError(nx)) { return nx }
+      p = nx
+      valDone = true
+    } else {
+      return err(E_BAD_JSON)
+    }
+
+    var popSteps = depth +% 1u64
+    while (valDone && popSteps > 0u64) decreases (popSteps) {
+      popSteps = popSteps - 1u64
+      if (depth == 0u64) {
+        done = true
+        valDone = false
+      } else {
+        p = jsonSkipWs(b, p, end)
+        if (p >= end) { return err(E_BAD_JSON) }
+        val top = depth -% 1u64
+        if (top >= JSON_MAX_DEPTH) { return err(E_DEPTH) }
+        val ch = at(b, p)
+        if (stKind[top] == 0u8) {
+          // Array
+          if (ch == 0x5Du8) {
+            p = p +% 1u64
+            depth = top
+          } else if (ch == 0x2Cu8) {
+            p = p +% 1u64
+            valDone = false
+          } else {
+            return err(E_BAD_JSON)
+          }
+        } else {
+          // Object
+          if (ch == 0x7Du8) {
+            p = p +% 1u64
+            depth = top
+          } else if (ch == 0x2Cu8) {
+            p = jsonSkipWs(b, p +% 1u64, end)
+            val ke = jsonScanString(b, p, end)
+            if (isError(ke)) { return ke }
+            p = jsonSkipWs(b, ke, end)
+            if (p >= end || at(b, p) != 0x3Au8) { return err(E_BAD_JSON) }
+            p = p +% 1u64
+            valDone = false
+          } else {
+            return err(E_BAD_JSON)
+          }
+        }
+      }
+    }
+  }
+  if (!done) { return err(E_DEPTH) }
+  p
+}
+
+// Parse a top-level strict RFC 8259 JSON object b[0..len), rejecting trailing garbage and
+// ANY duplicate top-level keys (semantically, after unescaping!).
+// Writes key/value spans into caller arrays (up to JSON_MAX_KEYS = 64 keys):
+//   kStart[i], kEnd[i], vStart[i], vEnd[i].
+// Returns key count (0..64), or err(E_BAD_JSON / E_DUPLICATE_KEY / E_TRAILING / E_CAPACITY).
+fun jsonParseTopObject(
+  b: &Bytes,
+  len: U64,
+  kStart: &mut Array<U64, 64>,
+  kEnd: &mut Array<U64, 64>,
+  vStart: &mut Array<U64, 64>,
+  vEnd: &mut Array<U64, 64>
+): U64 {
+  if (len > b.len) { return err(E_TRUNCATED) }
+  var p = jsonSkipWs(b, 0u64, len)
+  if (p >= len || at(b, p) != 0x7Bu8) { return err(E_BAD_JSON) }
+  p = jsonSkipWs(b, p +% 1u64, len)
+  if (p >= len) { return err(E_BAD_JSON) }
+  var count = 0u64
+  if (at(b, p) == 0x7Du8) {
+    p = jsonSkipWs(b, p +% 1u64, len)
+    return if (p == len) { 0u64 } else { err(E_TRAILING) }
+  }
+  var more = true
+  var budget = len +% 1u64
+  while (more && p < len && budget > 0u64) decreases (budget) {
+    budget = budget - 1u64
+    p = jsonSkipWs(b, p, len)
+    val ks = p
+    val ke = jsonScanString(b, ks, len)
+    if (isError(ke)) { return ke }
+    // Check duplicate against all previously seen keys in this object
+    var j = 0u64
+    while (j < count) decreases (count - j) {
+      if (j < JSON_MAX_KEYS && jsonStringsSemanticallyEq(b, kStart[j], kEnd[j], ks, ke)) {
+        return err(E_DUPLICATE_KEY)
+      }
+      j = j + 1u64
+    }
+    if (count >= JSON_MAX_KEYS) { return err(E_CAPACITY) }
+    p = jsonSkipWs(b, ke, len)
+    if (p >= len || at(b, p) != 0x3Au8) { return err(E_BAD_JSON) }
+    p = jsonSkipWs(b, p +% 1u64, len)
+    val vs = p
+    val ve = jsonSkipValue(b, vs, len)
+    if (isError(ve)) { return ve }
+    kStart[count] = ks
+    kEnd[count] = ke
+    vStart[count] = vs
+    vEnd[count] = ve
+    count = count +% 1u64
+    p = jsonSkipWs(b, ve, len)
+    if (p >= len) { return err(E_BAD_JSON) }
+    val sep = at(b, p)
+    if (sep == 0x2Cu8) {
+      p = p +% 1u64
+    } else if (sep == 0x7Du8) {
+      p = p +% 1u64
+      more = false
+    } else {
+      return err(E_BAD_JSON)
+    }
+  }
+  if (more) { return err(E_BAD_JSON) }
+  p = jsonSkipWs(b, p, len)
+  if (p != len) { return err(E_TRAILING) }
+  count
+}

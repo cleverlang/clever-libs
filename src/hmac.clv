@@ -1,0 +1,237 @@
+package auth
+
+// Compiler-enforced constant-time SHA-256 and HMAC-SHA256 (RFC 2104 / FIPS 198-1)
+// using `Secret<..>` types throughout key derivation, inner/outer hash compression,
+// and MAC tag comparison. Only the final single-bit verification result crosses `declassify`.
+
+private const K256: Array<U32, 64> = [
+  0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+  0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+  0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+  0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+  0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+  0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+  0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+  0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+  0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+  0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+  0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+  0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+  0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+  0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+  0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+  0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32
+]
+
+private const IV256_SEC: Array<U32, 8> = [
+  0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+  0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32
+]
+
+private inline fun rotr32Sec(x: Secret<U32>, n: U32): Secret<U32> =
+  (x >> (n & 31u32)) | (x << ((32u32 -% n) & 31u32))
+
+private fun sha256CompressSec(st: &mut Array<Secret<U32>, 8>, blk: &Array<Secret<U8>, 64>) {
+  var w: Array<Secret<U32>, 64> = [0u32; 64]
+  for (i in 0u64 until 16u64) {
+    val j = 4u64 *% i
+    w[i] = (blk[j].toU32() << 24) |
+           (blk[j +% 1u64].toU32() << 16) |
+           (blk[j +% 2u64].toU32() << 8) |
+           blk[j +% 3u64].toU32()
+  }
+  for (i in 16u64 until 64u64) {
+    val w15 = w[i -% 15u64]
+    val w2 = w[i -% 2u64]
+    val s0 = rotr32Sec(w15, 7u32) ^ rotr32Sec(w15, 18u32) ^ (w15 >> 3u32)
+    val s1 = rotr32Sec(w2, 17u32) ^ rotr32Sec(w2, 19u32) ^ (w2 >> 10u32)
+    w[i] = w[i -% 16u64] +% s0 +% w[i -% 7u64] +% s1
+  }
+  var a = st[0]
+  var b = st[1]
+  var c = st[2]
+  var d = st[3]
+  var e = st[4]
+  var f = st[5]
+  var g = st[6]
+  var h = st[7]
+  for (i in 0u64 until 64u64) {
+    val s1 = rotr32Sec(e, 6u32) ^ rotr32Sec(e, 11u32) ^ rotr32Sec(e, 25u32)
+    val ch = (e & f) ^ ((~e) & g)
+    val t1 = h +% s1 +% ch +% K256[i] +% w[i]
+    val s0 = rotr32Sec(a, 2u32) ^ rotr32Sec(a, 13u32) ^ rotr32Sec(a, 22u32)
+    val maj = (a & b) ^ (a & c) ^ (b & c)
+    val t2 = s0 +% maj
+    h = g
+    g = f
+    f = e
+    e = d +% t1
+    d = c
+    c = b
+    b = a
+    a = t1 +% t2
+  }
+  st[0] = st[0] +% a
+  st[1] = st[1] +% b
+  st[2] = st[2] +% c
+  st[3] = st[3] +% d
+  st[4] = st[4] +% e
+  st[5] = st[5] +% f
+  st[6] = st[6] +% g
+  st[7] = st[7] +% h
+}
+
+private fun absorbSecKey(st: &mut Array<Secret<U32>, 8>, p: &mut Array<Secret<U8>, 64>, m: &Slice<Secret<U8>>): U64 {
+  val whole = m.len / 64u64
+  for (k in 0u64 until whole) {
+    val base = 64u64 *% k
+    for (j in 0u64 until 64u64) {
+      if (base +% j < m.len) { p[j] = m[base +% j] }
+    }
+    sha256CompressSec(st, p)
+  }
+  val done = 64u64 *% whole
+  if (done > m.len) { return 0u64 }
+  val rest = m.len - done
+  for (j in 0u64 until rest) {
+    if (j < 64u64 && done +% j < m.len) { p[j] = m[done +% j] }
+  }
+  rest
+}
+
+private fun absorbSecPub(st: &mut Array<Secret<U32>, 8>, p: &mut Array<Secret<U8>, 64>, used: U64, m: &Bytes): U64 {
+  if (used >= 64u64) { return 0u64 }
+  var i = 0u64
+  var u = used
+  if (u > 0u64) {
+    val room = 64u64 - u
+    val take = if (m.len < room) { m.len } else { room }
+    for (j in 0u64 until take) {
+      if (u +% j < 64u64 && j < m.len) { p[u +% j] = m[j] }
+    }
+    u = u +% take
+    i = take
+    if (u < 64u64) { return u }
+    sha256CompressSec(st, p)
+    u = 0u64
+  }
+  if (i > m.len) { return 0u64 }
+  val whole = (m.len - i) / 64u64
+  for (k in 0u64 until whole) {
+    val base = i +% 64u64 *% k
+    for (j in 0u64 until 64u64) {
+      if (base +% j < m.len) { p[j] = m[base +% j] }
+    }
+    sha256CompressSec(st, p)
+  }
+  val done = i +% 64u64 *% whole
+  if (done > m.len) { return 0u64 }
+  val rest = m.len - done
+  for (j in 0u64 until rest) {
+    if (j < 64u64 && done +% j < m.len) { p[j] = m[done +% j] }
+  }
+  rest
+}
+
+private fun padSec256(st: &mut Array<Secret<U32>, 8>, p: &mut Array<Secret<U8>, 64>, used: U64, total: U64) {
+  if (used >= 64u64) { return }
+  p[used] = 0x80u8
+  for (j in used +% 1u64 until 64u64) { p[j] = 0u8 }
+  if (used >= 56u64) {
+    sha256CompressSec(st, p)
+    for (j in 0u64 until 64u64) { p[j] = 0u8 }
+  }
+  val bits = total << 3
+  p[56] = ((bits >> 56) & 0xFFu64).truncU8()
+  p[57] = ((bits >> 48) & 0xFFu64).truncU8()
+  p[58] = ((bits >> 40) & 0xFFu64).truncU8()
+  p[59] = ((bits >> 32) & 0xFFu64).truncU8()
+  p[60] = ((bits >> 24) & 0xFFu64).truncU8()
+  p[61] = ((bits >> 16) & 0xFFu64).truncU8()
+  p[62] = ((bits >> 8) & 0xFFu64).truncU8()
+  p[63] = (bits & 0xFFu64).truncU8()
+  sha256CompressSec(st, p)
+}
+
+private fun stateToBytesSec(st: &Array<Secret<U32>, 8>, out: &mut Array<Secret<U8>, 32>) {
+  for (i in 0u64 until 8u64) {
+    val v = st[i]
+    val j = 4u64 *% i
+    out[j]          = (v >> 24u32).truncU8()
+    out[j +% 1u64]  = (v >> 16u32).truncU8()
+    out[j +% 2u64]  = (v >> 8u32).truncU8()
+    out[j +% 3u64]  = v.truncU8()
+  }
+}
+
+private fun prepareHmacKey(k0: &mut Array<Secret<U8>, 64>, key: &Slice<Secret<U8>>) {
+  for (i in 0u64 until 64u64) { k0[i] = 0u8 }
+  if (key.len <= 64u64) {
+    for (i in 0u64 until key.len) {
+      if (i < 64u64) { k0[i] = key[i] }
+    }
+  } else {
+    var st: Array<Secret<U32>, 8> = [0u32; 8]
+    for (i in 0u64 until 8u64) { st[i] = IV256_SEC[i] }
+    var p: Array<Secret<U8>, 64> = [0u8; 64]
+    val rem = absorbSecKey(st, p, key)
+    padSec256(st, p, rem, key.len)
+    var kh: Array<Secret<U8>, 32> = [0u8; 32]
+    stateToBytesSec(st, kh)
+    for (i in 0u64 until 32u64) { k0[i] = kh[i] }
+  }
+}
+
+// HMAC-SHA256(key, a || b) into secret 32-byte tag
+fun hmacSha256Two(out: &mut Array<Secret<U8>, 32>, key: &Slice<Secret<U8>>, a: &Bytes, b: &Bytes) {
+  var k0: Array<Secret<U8>, 64> = [0u8; 64]
+  prepareHmacKey(k0, key)
+
+  // Inner hash: SHA-256((k0 ^ 0x36) || a || b)
+  var stIn: Array<Secret<U32>, 8> = [0u32; 8]
+  for (i in 0u64 until 8u64) { stIn[i] = IV256_SEC[i] }
+  var blk: Array<Secret<U8>, 64> = [0u8; 64]
+  for (i in 0u64 until 64u64) { blk[i] = k0[i] ^ 0x36u8 }
+  sha256CompressSec(stIn, blk)
+  val u1 = absorbSecPub(stIn, blk, 0u64, a)
+  val u2 = absorbSecPub(stIn, blk, u1, b)
+  padSec256(stIn, blk, u2, 64u64 +% a.len +% b.len)
+  var inner: Array<Secret<U8>, 32> = [0u8; 32]
+  stateToBytesSec(stIn, inner)
+
+  // Outer hash: SHA-256((k0 ^ 0x5c) || inner)
+  var stOut: Array<Secret<U32>, 8> = [0u32; 8]
+  for (i in 0u64 until 8u64) { stOut[i] = IV256_SEC[i] }
+  for (i in 0u64 until 64u64) { blk[i] = k0[i] ^ 0x5cu8 }
+  sha256CompressSec(stOut, blk)
+  for (i in 0u64 until 32u64) { blk[i] = inner[i] }
+  padSec256(stOut, blk, 32u64, 96u64)
+  stateToBytesSec(stOut, out)
+}
+
+fun hmacSha256(out: &mut Array<Secret<U8>, 32>, key: &Slice<Secret<U8>>, msg: &Bytes) {
+  val empty: Array<U8, 0> = []
+  hmacSha256Two(out, key, msg, empty)
+}
+
+// Constant-time comparison of secret MAC against candidate 32-byte tag.
+// Single audited declassify on the final 1-bit equality verdict.
+fun ctEqSecret32(a: &Array<Secret<U8>, 32>, b: &Array<U8, 32>): Bool {
+  var diff: Secret<U8> = 0u8
+  for (i in 0u64 until 32u64) {
+    diff = diff | (a[i] ^ b[i])
+  }
+  declassify(diff) == 0u8
+}
+
+fun hmacSha256Verify(key: &Slice<Secret<U8>>, msg: &Bytes, tag: &Array<U8, 32>): Bool {
+  var mac: Array<Secret<U8>, 32> = [0u8; 32]
+  hmacSha256(mac, key, msg)
+  ctEqSecret32(mac, tag)
+}
+
+fun hmacSha256VerifyTwo(key: &Slice<Secret<U8>>, a: &Bytes, b: &Bytes, tag: &Array<U8, 32>): Bool {
+  var mac: Array<Secret<U8>, 32> = [0u8; 32]
+  hmacSha256Two(mac, key, a, b)
+  ctEqSecret32(mac, tag)
+}

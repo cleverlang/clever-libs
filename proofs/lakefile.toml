@@ -1,0 +1,6 @@
+name = "AuthProofs"
+version = "0.1.0"
+defaultTargets = ["AuthProofs"]
+
+[[lean_lib]]
+name = "AuthProofs"

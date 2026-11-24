@@ -1,0 +1,134 @@
+package auth
+
+// Clever kernel laws (`clever prove`: SAT-certified `proof by bv` and `proof by decide`, 0 sorry).
+// Complemented by standalone Lean 4 kernel theorems in proofs/AuthProofs/.
+
+// ---- 1. Error bit-packing bijection ----
+
+law err_is_error(code: U64):
+  !(code >= 1u64 && code <= 255u64) || isError(err(code))
+  proof by bv
+
+law err_code_roundtrip(code: U64):
+  !(code >= 1u64 && code <= 255u64) || (errCode(err(code)) == code)
+  proof by bv
+
+law ok_not_error(v: U64):
+  !(v < 0x8000_0000_0000_0000u64) || !isError(v)
+  proof by bv
+
+// ---- 2. RFC 8949 Deterministic CBOR minimal integer encoding bijection ----
+
+law cbor_minimal_roundtrip(v: U64):
+  cborArgIsMinimal(cborMinimalAi(v), v)
+  proof by bv
+
+law cbor_minimal_unique(ai1: U8, ai2: U8, v: U64):
+  !(cborArgIsMinimal(ai1, v) && cborArgIsMinimal(ai2, v)) || (ai1 == ai2)
+  proof by bv
+
+law cbor_head_len_valid(v: U64):
+  cborHeadLen(v) == 1u64 || cborHeadLen(v) == 2u64 || cborHeadLen(v) == 3u64 || cborHeadLen(v) == 5u64 || cborHeadLen(v) == 9u64
+  proof by bv
+
+law cbor_head_len_monotone(a: U64, b: U64):
+  !(a <= b) || (cborHeadLen(a) <= cborHeadLen(b))
+  proof by bv
+
+law cbor_non_minimal_24_rejected(v: U64):
+  !(v < 24u64) || !cborArgIsMinimal(24u8, v)
+  proof by bv
+
+law cbor_non_minimal_25_rejected(v: U64):
+  !(v < 256u64) || !cborArgIsMinimal(25u8, v)
+  proof by bv
+
+law cbor_non_minimal_26_rejected(v: U64):
+  !(v < 65536u64) || !cborArgIsMinimal(26u8, v)
+  proof by bv
+
+law cbor_non_minimal_27_rejected(v: U64):
+  !(v < 4294967296u64) || !cborArgIsMinimal(27u8, v)
+  proof by bv
+
+law cbor_reserved_ai_rejected(ai: U8, v: U64):
+  !(ai >= 28u8) || !cborArgIsMinimal(ai, v)
+  proof by bv
+
+// ---- 3. RFC 4648 §5 Canonical Base64url alphabet & trailing-bit bijection ----
+
+law b64url_char_roundtrip(v: U8):
+  !(v < 64u8) || (b64urlDecChar(b64urlEncChar(v)) == v)
+  proof by bv
+
+law b64url_char_dec_enc(c: U8):
+  !(b64urlDecChar(c) < 64u8) || (b64urlEncChar(b64urlDecChar(c)) == c)
+  proof by bv
+
+law b64url_rejects_padding():
+  b64urlDecChar(61u8) == 0xFFu8 && b64urlDecChar(43u8) == 0xFFu8 && b64urlDecChar(47u8) == 0xFFu8
+  proof by decide
+
+law b64url_len_roundtrip(n: U64):
+  !(n <= 0x1FFF_FFFF_FFFF_FFFFu64) || (b64urlDecodedLen(b64urlEncodedLen(n)) == n)
+  proof by bv
+
+// 1-byte canonical tail: (b0 >> 2, (b0 << 4) & 63) has low 4 bits == 0 and reconstructs b0!
+law b64url_tail1_roundtrip(b0: U8):
+  ((((b0 << 4) & 63u8) & 0x0Fu8) == 0u8) &&
+  ((((b0 >> 2) << 2) | (((b0 << 4) & 63u8) >> 4)) == b0)
+  proof by bv
+
+// 2-byte canonical tail: low 2 bits == 0 and reconstructs (b0, b1)!
+law b64url_tail2_roundtrip(b0: U8, b1: U8):
+  ((((b1 << 2) & 63u8) & 0x03u8) == 0u8) &&
+  ((((b0 >> 2) << 2) | ((((b0 << 4) | (b1 >> 4)) & 63u8) >> 4)) == b0) &&
+  ((((((b0 << 4) | (b1 >> 4)) & 63u8) << 4) | (((b1 << 2) & 63u8) >> 2)) == b1)
+  proof by bv
+
+// ---- 4. JWT & COSE algorithm / key-type confinement ----
+
+law jwt_rejects_alg_none(expAlg: U64, keyKind: U64):
+  !jwtAlgKeyAllowed(JWT_ALG_NONE, expAlg, keyKind)
+  proof by bv
+
+law jwt_confinement_exact(hdrAlg: U64, expAlg: U64, keyKind: U64):
+  !jwtAlgKeyAllowed(hdrAlg, expAlg, keyKind) ||
+    (hdrAlg == expAlg &&
+     ((hdrAlg == JWT_ALG_HS256 && keyKind == JWT_KEY_HMAC) ||
+      (hdrAlg == JWT_ALG_ES256 && keyKind == JWT_KEY_P256) ||
+      (hdrAlg == JWT_ALG_EDDSA && keyKind == JWT_KEY_ED25519)))
+  proof by bv
+
+law cose_confinement_exact(alg: U64, kty: U64):
+  !coseAlgMatchesKey(alg, kty) ||
+    ((alg == COSE_ALG_ES256 && kty == COSE_KTY_EC2) ||
+     (alg == COSE_ALG_EDDSA && kty == COSE_KTY_OKP))
+  proof by bv
+
+// ---- 5. WebAuthn bitflags & sign-count monotonicity safety ----
+
+law webauthn_bs_implies_be(fb: U8, reqUp: Bool, reqUv: Bool, allowRfu: Bool):
+  !webauthnFlagsValid(fb, reqUp, reqUv, allowRfu) ||
+    ((fb & WA_BIT_BS) == 0u8 || (fb & WA_BIT_BE) != 0u8)
+  proof by bv
+
+law webauthn_strict_rejects_reserved(fb: U8, reqUp: Bool, reqUv: Bool):
+  !webauthnFlagsValid(fb, reqUp, reqUv, false) ||
+    ((fb & (WA_BIT_RFU1 | WA_BIT_RFU2)) == 0u8)
+  proof by bv
+
+law webauthn_up_uv_enforced(fb: U8, allowRfu: Bool):
+  !webauthnFlagsValid(fb, true, true, allowRfu) ||
+    ((fb & WA_BIT_UP) != 0u8 && (fb & WA_BIT_UV) != 0u8)
+  proof by bv
+
+law webauthn_signcount_monotone(stored: U32, current: U32, reqNz: Bool):
+  !webauthnSignCountValid(stored, current, reqNz) ||
+    (current > stored || (!reqNz && stored == 0u32 && current == 0u32))
+  proof by bv
+
+law webauthn_signcount_nonzero_strict(stored: U32, current: U32):
+  !(stored > 0u32 && current <= stored) ||
+    (!webauthnSignCountValid(stored, current, false) && !webauthnSignCountValid(stored, current, true))
+  proof by bv

@@ -1,0 +1,281 @@
+package auth
+
+// WebAuthn / FIDO2 (Level 2 & Level 3) AuthenticatorData parser and full Assertion verifier.
+//
+// Security checks enforced:
+// 1. Strict authenticatorData framing (>= 37 B, exact end, optional AT + ED CTAP2 CBOR)
+// 2. Strict bitflags: UP (0x01) required, UV (0x04) when requested, BS (0x10) => BE (0x08),
+//    reserved bits (0x02, 0x20) rejected in strict mode
+// 3. rpIdHash == SHA-256(rpId)
+// 4. Sign-count monotonicity (WebAuthn §7.2 step 21): if stored != 0 || current != 0 then current > stored
+// 5. Strict clientDataJSON (RFC 8259, zero duplicate keys):
+//    - type == "webauthn.get"
+//    - challenge == canonical base64url(expectedChallenge)
+//    - origin == expectedOrigin
+//    - crossOrigin != true (unless WA_F_ALLOW_CROSS_ORIGIN)
+// 6. Cryptographic signature over authenticatorData || SHA-256(clientDataJSON) using COSE_Key:
+//    - ES256 (P-256 + SHA-256, strict ASN.1 DER signature per WebAuthn §6.5.1.1)
+//    - EdDSA (Ed25519, 64-byte signature, streaming SHA-512)
+// - Zero heap allocation, zero trap sites on C and Wasm.
+
+// AuthenticatorData flag bits (WebAuthn Level 3 §6.1)
+const WA_BIT_UP: U8       = 0x01u8  // User Present
+const WA_BIT_RFU1: U8     = 0x02u8  // Reserved (must be 0 in strict mode)
+const WA_BIT_UV: U8       = 0x04u8  // User Verified
+const WA_BIT_BE: U8       = 0x08u8  // Backup Eligibility
+const WA_BIT_BS: U8       = 0x10u8  // Backup State (requires BE == 1)
+const WA_BIT_RFU2: U8     = 0x20u8  // Reserved (must be 0 in strict mode)
+const WA_BIT_AT: U8       = 0x40u8  // Attested credential data included
+const WA_BIT_ED: U8       = 0x80u8  // Extension data included
+
+// Assertion verification policy flags
+const WA_F_DEFAULT: U64            = 0u64
+const WA_F_REQUIRE_UV: U64         = 1u64  // Require UV (User Verified) bit
+const WA_F_REQUIRE_SIGN_COUNT: U64 = 2u64  // Reject (stored == 0 && current == 0)
+const WA_F_ALLOW_CROSS_ORIGIN: U64 = 4u64  // Allow clientDataJSON crossOrigin: true
+const WA_F_ALLOW_RESERVED_BITS: U64 = 8u64 // Allow RFU1/RFU2 bits (for forward-compat testing)
+
+// Pure WebAuthn flag validation predicate (proved in src/laws.clv & AuthProofs)
+inline fun webauthnFlagsValid(flagsByte: U8, requireUp: Bool, requireUv: Bool, allowReserved: Bool): Bool =
+  (allowReserved || ((flagsByte & (WA_BIT_RFU1 | WA_BIT_RFU2)) == 0u8)) &&
+  (((flagsByte & WA_BIT_BS) == 0u8) || ((flagsByte & WA_BIT_BE) != 0u8)) &&
+  (!requireUp || ((flagsByte & WA_BIT_UP) != 0u8)) &&
+  (!requireUv || ((flagsByte & WA_BIT_UV) != 0u8))
+
+// Pure WebAuthn sign-count monotonicity predicate (proved in src/laws.clv & AuthProofs)
+inline fun webauthnSignCountValid(stored: U32, current: U32, requireNonZero: Bool): Bool {
+  if (stored == 0u32 && current == 0u32) { !requireNonZero }
+  else { current > stored }
+}
+
+// Parse & strictly validate WebAuthn authenticatorData.
+// Writes parsed fields into out[0..8):
+//   [0] = flags byte
+//   [1] = signCount (U32)
+//   [2] = credIdOff (0 if !AT)
+//   [3] = credIdLen (0 if !AT)
+//   [4] = coseKeyOff (0 if !AT)
+//   [5] = coseKeyLen (0 if !AT)
+//   [6] = extOff (0 if !ED)
+//   [7] = extLen (0 if !ED)
+// Returns E_OK (0) or err(E_*).
+fun webauthnParseAuthData(authData: &Bytes, policyFlags: U64, out: &mut Slice<U64>): U64 {
+  if (out.len < 8u64) { return err(E_CAPACITY) }
+  if (authData.len < 37u64) { return err(E_TRUNCATED) }
+
+  val fb = at(authData, 32u64)
+  val allowRfu = (policyFlags & WA_F_ALLOW_RESERVED_BITS) != 0u64
+  if (!webauthnFlagsValid(fb, false, false, allowRfu)) { return err(E_BAD_FLAGS) }
+
+  val signCount = ld32Be(authData, 33u64)
+  var pos = 37u64
+  var credIdOff = 0u64
+  var credIdLen = 0u64
+  var coseKeyOff = 0u64
+  var coseKeyLen = 0u64
+  var extOff = 0u64
+  var extLen = 0u64
+
+  // Optional Attested Credential Data (AT bit)
+  if ((fb & WA_BIT_AT) != 0u8) {
+    // 16-byte AAGUID + 2-byte credIdLen
+    if (authData.len - pos < 18u64) { return err(E_TRUNCATED) }
+    val cidLen = ld16Be(authData, pos +% 16u64)
+    pos = pos +% 18u64
+    if (cidLen > authData.len - pos) { return err(E_TRUNCATED) }
+    credIdOff = pos
+    credIdLen = cidLen
+    pos = pos +% cidLen
+    // Followed immediately by CTAP2 canonical COSE_Key CBOR map
+    if (pos >= authData.len) { return err(E_TRUNCATED) }
+    val keyEnd = cborValidateItem(authData, pos, authData.len, CBOR_F_CTAP2)
+    if (isError(keyEnd)) { return keyEnd }
+    val ck = coseParseKeyRange(authData, pos, keyEnd, CBOR_F_CTAP2)
+    if (ck.errCode != E_OK) { return err(ck.errCode) }
+    coseKeyOff = pos
+    coseKeyLen = keyEnd -% pos
+    pos = keyEnd
+  }
+
+  // Optional Extension Data (ED bit): strict CBOR map
+  if ((fb & WA_BIT_ED) != 0u8) {
+    if (pos >= authData.len) { return err(E_TRUNCATED) }
+    val extEnd = cborValidateItem(authData, pos, authData.len, CBOR_F_CTAP2)
+    if (isError(extEnd)) { return extEnd }
+    val eh = cborReadHead(authData, pos, extEnd)
+    if (eh.errCode != E_OK || eh.mt != CBOR_MT_MAP) { return err(E_BAD_TYPE) }
+    extOff = pos
+    extLen = extEnd -% pos
+    pos = extEnd
+  }
+
+  // Reject any trailing bytes
+  if (pos != authData.len) { return err(E_TRAILING) }
+
+  setU64(out, 0u64, fb.toU64())
+  setU64(out, 1u64, signCount)
+  setU64(out, 2u64, credIdOff)
+  setU64(out, 3u64, credIdLen)
+  setU64(out, 4u64, coseKeyOff)
+  setU64(out, 5u64, coseKeyLen)
+  setU64(out, 6u64, extOff)
+  setU64(out, 7u64, extLen)
+  E_OK
+}
+
+// ASCII byte constants for WebAuthn clientDataJSON
+private const WA_K_TYPE: Array<U8, 4>        = [116u8, 121u8, 112u8, 101u8] // "type"
+private const WA_K_CHALLENGE: Array<U8, 9>   = [99u8, 104u8, 97u8, 108u8, 108u8, 101u8, 110u8, 103u8, 101u8] // "challenge"
+private const WA_K_ORIGIN: Array<U8, 6>      = [111u8, 114u8, 105u8, 103u8, 105u8, 110u8] // "origin"
+private const WA_K_CROSS: Array<U8, 11>      = [99u8, 114u8, 111u8, 115u8, 115u8, 79u8, 114u8, 105u8, 103u8, 105u8, 110u8] // "crossOrigin"
+private const WA_V_GET: Array<U8, 12>        = [119u8, 101u8, 98u8, 97u8, 117u8, 116u8, 104u8, 110u8, 46u8, 103u8, 101u8, 116u8] // "webauthn.get"
+
+// Strictly validate WebAuthn clientDataJSON for an assertion (webauthn.get).
+private fun webauthnCheckClientData(
+  clientDataJson: &Bytes,
+  expectedChallenge: &Bytes,
+  expectedOrigin: &Bytes,
+  policyFlags: U64
+): U64 {
+  var ks: Array<U64, 64> = [0u64; 64]
+  var ke: Array<U64, 64> = [0u64; 64]
+  var vs: Array<U64, 64> = [0u64; 64]
+  var ve: Array<U64, 64> = [0u64; 64]
+  val nKeys = jsonParseTopObject(clientDataJson, clientDataJson.len, ks, ke, vs, ve)
+  if (isError(nKeys)) { return nKeys }
+
+  var hasType = false
+  var typeOk = false
+  var hasChal = false
+  var chalOk = false
+  var hasOrig = false
+  var origOk = false
+  var crossBad = false
+
+  var i = 0u64
+  while (i < nKeys) decreases (nKeys - i) {
+    if (i < JSON_MAX_KEYS) {
+      if (jsonStringEquals(clientDataJson, ks[i], ke[i], WA_K_TYPE)) {
+        if (at(clientDataJson, vs[i]) != 0x22u8) { return err(E_BAD_AUTH_TYPE) }
+        hasType = true
+        typeOk = jsonStringEquals(clientDataJson, vs[i], ve[i], WA_V_GET)
+      } else if (jsonStringEquals(clientDataJson, ks[i], ke[i], WA_K_CHALLENGE)) {
+        if (at(clientDataJson, vs[i]) != 0x22u8) { return err(E_BAD_CHALLENGE) }
+        hasChal = true
+        var chalStr: Array<U8, 512> = [0u8; 512]
+        val cLen = jsonUnescapeString(clientDataJson, vs[i], ve[i], chalStr)
+        if (!isError(cLen)) {
+          chalOk = b64urlMatchesRaw(chalStr, 0u64, cLen, expectedChallenge)
+        }
+      } else if (jsonStringEquals(clientDataJson, ks[i], ke[i], WA_K_ORIGIN)) {
+        if (at(clientDataJson, vs[i]) != 0x22u8) { return err(E_BAD_ORIGIN) }
+        hasOrig = true
+        origOk = jsonStringEquals(clientDataJson, vs[i], ve[i], expectedOrigin)
+      } else if (jsonStringEquals(clientDataJson, ks[i], ke[i], WA_K_CROSS)) {
+        val c = at(clientDataJson, vs[i])
+        if (c == 0x74u8) { // true
+          if ((policyFlags & WA_F_ALLOW_CROSS_ORIGIN) == 0u64) { crossBad = true }
+        } else if (c != 0x66u8) {
+          return err(E_BAD_JSON)
+        }
+      }
+    }
+    i = i + 1u64
+  }
+
+  if (!hasType || !typeOk) { return err(E_BAD_AUTH_TYPE) }
+  if (!hasChal || !chalOk) { return err(E_BAD_CHALLENGE) }
+  if (!hasOrig || !origOk || crossBad) { return err(E_BAD_ORIGIN) }
+  E_OK
+}
+
+// Full WebAuthn / FIDO2 Assertion Verifier (WebAuthn Level 2/3 §7.2):
+// Verifies authenticatorData, flags (UP/UV/BE/BS), rpIdHash, signCount monotonicity,
+// clientDataJSON (type, challenge, origin, crossOrigin), COSE_Key, and cryptographic signature
+// over authenticatorData || SHA-256(clientDataJSON).
+// On success, writes (flagsByte, newSignCount, coseAlg) into out[0..3) and returns E_OK (0).
+fun webauthnVerifyAssertion(
+  authData: &Bytes,
+  clientDataJson: &Bytes,
+  signature: &Bytes,
+  coseKey: &Bytes,
+  rpId: &Bytes,
+  expectedChallenge: &Bytes,
+  expectedOrigin: &Bytes,
+  storedSignCount: U32,
+  policyFlags: U64,
+  out: &mut Slice<U64>
+): U64 {
+  if (out.len < 3u64) { return err(E_CAPACITY) }
+
+  // 1. Parse & structurally validate authenticatorData
+  var adInfo: Array<U64, 8> = [0u64; 8]
+  val adRes = webauthnParseAuthData(authData, policyFlags, adInfo)
+  if (isError(adRes)) { return adRes }
+
+  // 2. Enforce assertion bitflags (UP mandatory, UV if WA_F_REQUIRE_UV, BS => BE)
+  val fb = adInfo[0].truncU8()
+  val requireUv = (policyFlags & WA_F_REQUIRE_UV) != 0u64
+  val allowRfu = (policyFlags & WA_F_ALLOW_RESERVED_BITS) != 0u64
+  if (!webauthnFlagsValid(fb, true, requireUv, allowRfu)) { return err(E_BAD_FLAGS) }
+
+  // 3. Verify rpIdHash == SHA-256(rpId)
+  var expectedRpHash: Array<U8, 32> = [0u8; 32]
+  sha256One(expectedRpHash, rpId)
+  if (!bytesEqRange(authData, 0u64, expectedRpHash, 0u64, 32u64)) {
+    return err(E_BAD_RP_ID)
+  }
+
+  // 4. Verify sign-count monotonicity
+  val curSignCount = adInfo[1].truncU32()
+  val reqNz = (policyFlags & WA_F_REQUIRE_SIGN_COUNT) != 0u64
+  if (!webauthnSignCountValid(storedSignCount, curSignCount, reqNz)) {
+    return err(E_SIGN_COUNT)
+  }
+
+  // 5. Verify clientDataJSON (type, challenge, origin, crossOrigin, no dup keys)
+  val cdRes = webauthnCheckClientData(clientDataJson, expectedChallenge, expectedOrigin, policyFlags)
+  if (isError(cdRes)) { return cdRes }
+
+  // 6. Parse strict CTAP2 COSE_Key
+  val key = coseParseKeyRange(coseKey, 0u64, coseKey.len, CBOR_F_CTAP2)
+  if (key.errCode != E_OK) { return err(key.errCode) }
+
+  // 7. Compute clientDataHash = SHA-256(clientDataJSON) and verify signature over authData || clientDataHash
+  var clientDataHash: Array<U8, 32> = [0u8; 32]
+  sha256One(clientDataHash, clientDataJson)
+
+  if (key.alg == COSE_ALG_ES256) {
+    // WebAuthn ES256: signature is strict ASN.1 DER ECDSA-Sig-Value over SHA-256(authData || clientDataHash)
+    var r: Array<U8, 32> = [0u8; 32]
+    var s: Array<U8, 32> = [0u8; 32]
+    if (!p256ParseDerSig(r, s, signature)) { return err(E_BAD_SIG) }
+    var digest: Array<U8, 32> = [0u8; 32]
+    sha256Two(digest, authData, clientDataHash)
+    var pub65 = key.pub
+    if (!p256Verify(pub65, digest, r, s)) { return err(E_BAD_SIG) }
+  } else if (key.alg == COSE_ALG_EDDSA) {
+    // WebAuthn EdDSA: 64-byte Ed25519 signature over authData || clientDataHash
+    if (signature.len != 64u64) { return err(E_BAD_SIG) }
+    var pk32: Array<U8, 32> = [0u8; 32]
+    var sig64: Array<U8, 64> = [0u8; 64]
+    for (j in 0u64 until 32u64) { pk32[j] = key.pub[j] }
+    for (j in 0u64 until 64u64) { sig64[j] = at(signature, j) }
+    var ctx512: Array<U8, 200> = [0u8; 200]
+    sha512Init(ctx512)
+    sha512Update(ctx512, sig64.sub(0u64, 32u64))
+    sha512Update(ctx512, pk32)
+    sha512Update(ctx512, authData)
+    sha512Update(ctx512, clientDataHash)
+    var digest512: Array<U8, 64> = [0u8; 64]
+    sha512Final(ctx512, digest512)
+    if (!ed25519VerifyDigest(pk32, sig64, digest512)) { return err(E_BAD_SIG) }
+  } else {
+    return err(E_UNSUPPORTED)
+  }
+
+  setU64(out, 0u64, fb.toU64())
+  setU64(out, 1u64, curSignCount.toU64())
+  setU64(out, 2u64, key.alg)
+  E_OK
+}

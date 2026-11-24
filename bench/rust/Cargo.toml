@@ -1,0 +1,26 @@
+[package]
+name = "rust_auth"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+ciborium = "0.2.2"
+ciborium-ll = "0.2.2"
+coset = "0.3"
+jsonwebtoken = { version = "10.3.0", default-features = false, features = ["rust_crypto"] }
+p256 = { version = "0.13.2", features = ["ecdsa", "pkcs8"] }
+ed25519-dalek = { version = "2.2.0", features = ["pkcs8"] }
+sha2 = "0.10.9"
+hmac = "0.12.1"
+base64 = "0.22.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

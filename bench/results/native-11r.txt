@@ -1,0 +1,12 @@
+Native Paired Benchmark (11 alternating rounds; Clever -O3 -mcpu=native vs Rust -C target-cpu=native LTO)
+Workload                       Rust Baseline               Clever (us)    Rust (us)    Speedup
+-----------------------------------------------------------------------------------------------
+CBOR Validate vs Value (200B)  ciborium 0.2.2 (Cursor)         0.113 us      0.729 us      6.46x
+CBOR Validate vs Wire (200B)   ciborium-ll 0.2.2 (0-alloc)      0.109 us      0.243 us      2.22x
+COSE_Sign1 ES256 Verify        coset 0.3.8 + p256             35.616 us    135.756 us      3.81x
+COSE_Sign1 EdDSA Verify        coset 0.3.8 + ed25519-dalek     18.673 us     22.968 us      1.23x
+JWT HS256 Verify (Secret CT)   jsonwebtoken 10.4.0             1.617 us      1.737 us      1.07x
+JWT ES256 Verify               jsonwebtoken 10.4.0            35.393 us    138.017 us      3.90x
+JWT EdDSA Verify               jsonwebtoken 10.4.0            17.104 us     20.621 us      1.21x
+WebAuthn Assertion (ES256)     Rust (coset+serde+p256)        34.972 us    134.129 us      3.84x
+WebAuthn Assertion (EdDSA)     Rust (coset+serde+dalek)       18.686 us     22.435 us      1.20x
