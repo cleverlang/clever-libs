@@ -6,6 +6,7 @@ The error *position* is part of the contract: each check names the offset it rep
 
 E_SHORT, E_LABEL_TYPE, E_POINTER, E_NAME_LONG, E_COMPRESSED = 1, 2, 3, 4, 5
 E_TRAILING, E_RDATA, E_OPT, E_TOO_MANY, E_QDCOUNT, E_BITMAP, E_TOO_BIG = 6, 7, 8, 9, 10, 11, 12
+E_TYPE = 16
 
 MAX_RR = 512
 
@@ -144,10 +145,10 @@ def rdata(m, t, p, n):
         if n < 7:
             raise Err(E_RDATA, p)
         name_fills(m, p + 6, end, False)
-    elif t == 43:
+    elif t in (43, 59):
         if n < 5:
             raise Err(E_RDATA, p)
-    elif t == 48:
+    elif t in (48, 60):
         if n < 4:
             raise Err(E_RDATA, p)
     elif t == 46:
@@ -245,6 +246,8 @@ def _parse(m):
         if len(m) - rd < n:
             raise Err(E_SHORT, rd)
         sec = 1 if i < an else 2 if i < an + ns else 3
+        if t == 0 or 251 <= t <= 255:
+            raise Err(E_TYPE, e)
         if t == 41:
             if sec != 3 or opt or wl != 1:
                 raise Err(E_OPT, p)

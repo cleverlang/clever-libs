@@ -86,7 +86,9 @@ accepted only if:
 - there is at most one OPT record, it is in the additional section and its owner is the
   root (RFC 6891 §6.1.1); its version is reported, not judged (BADVERS is the server's
   business);
-- the total number of records is at most `MAX_RR` (§4): above that, `E_TOO_MANY`.
+- the total number of records is at most `MAX_RR` (§4): above that, `E_TOO_MANY`;
+- no record has type 0 (reserved) or a QTYPE-only type, IXFR, AXFR, MAILB, MAILA or ANY
+  (251..255, RFC 6895 §3.1): `E_TYPE`.
 
 ### 3.2 Names and compression
 
@@ -137,10 +139,10 @@ names without copying them (`nameCmp`), returning -1, 0 or 1.
 | AAAA (28) | exactly 16 octets |
 | SRV (33) | 6 octets, a name, uncompressed |
 | OPT (41) | options (code, length, value) filling the RDATA exactly |
-| DS (43) | 4 octets, a digest of >= 1 octet (its length per digest type is judged by verification, §5.4) |
+| DS (43), CDS (59) | 4 octets, a digest of >= 1 octet (its length per digest type is judged by verification, §5.4) |
 | RRSIG (46) | 18 octets, then the signer name (uncompressed); the signature is the rest |
 | NSEC (47) | the next name (uncompressed), a type bitmap (§3.5) |
-| DNSKEY (48) | at least 4 octets (protocol 3 is judged by verification, RFC 4034 §2.1.2) |
+| DNSKEY (48), CDNSKEY (60) | at least 4 octets (protocol 3 is judged by verification, RFC 4034 §2.1.2) |
 | NSEC3 (50) | 5 octets, salt, hash length 1..255 and the hash, a type bitmap |
 | NSEC3PARAM (51) | 5 octets, salt, nothing after |
 | SVCB (64), HTTPS (65) | priority, target name (uncompressed), parameters with strictly increasing keys, each filling its length (RFC 9460 §2.2), the fixed-form keys (mandatory, alpn, no-default-alpn, port, ipv4hint, ipv6hint) of their form, key 65535 refused; parameters in the alias form (priority 0) are accepted (§2.4.2: recipients ignore them) |

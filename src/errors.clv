@@ -27,6 +27,7 @@ const E_TOO_BIG: U64 = 12u64       // a message above 65,535 bytes
 const E_INDEX: U64 = 13u64         // the index buffer is too small
 const E_OUT: U64 = 14u64           // the output buffer is too small
 const E_ARG: U64 = 15u64           // an argument out of its range
+const E_TYPE: U64 = 16u64          // a record of type 0 or of a QTYPE-only type (IXFR..ANY, RFC 6895 §3.1)
 
 // ---- DNSSEC (§5): results of verification, not wire errors
 const V_OK: U64 = 0u64

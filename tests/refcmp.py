@@ -16,6 +16,26 @@ INBOX = os.path.expanduser("~/.clever-security-inbox/clever-dns-refcmp")
 NAMES = {"H": "hickory-proto", "L": "ldns", "K": "libknot"}
 
 
+# types whose RDATA holds names (libknot folds those names too)
+NAME_TYPES = {2, 3, 4, 5, 6, 7, 8, 9, 12, 14, 15, 33, 39, 46, 47, 64, 65}
+
+
+def fold_form(form):
+    """the reference form with names' ASCII letters folded (owners; RDATA of NAME_TYPES)"""
+    out = []
+    for tok in form.split():
+        if ":" not in tok or "," not in tok:
+            out.append(tok)
+            continue
+        sec, rest = tok.split(":", 1)
+        own, t, cl, ttl, rd = rest.split(",")
+        own = model.fold(bytes.fromhex(own)).hex()
+        if int(t) in NAME_TYPES:
+            rd = model.fold(bytes.fromhex(rd)).hex()
+        out.append("%s:%s,%s,%s,%s,%s" % (sec, own, t, cl, ttl, rd))
+    return " ".join(out)
+
+
 def compare(cases, want_lines, driver, seed):
     data = b"".join(struct.pack("<I", len(m)) + m for m in cases)
     p = subprocess.run([driver, "--refs"], input=data, capture_output=True, timeout=3600)
@@ -42,7 +62,9 @@ def compare(cases, want_lines, driver, seed):
             if mine is None and not ok:
                 kind = "both-reject"
             elif mine is not None and ok:
-                kind = "agree" if rest == mine else "differ"
+                # libknot stores names lowercased: its names compare case-insensitively
+                same = rest == mine or (tag == "K" and fold_form(rest) == fold_form(mine))
+                kind = "agree" if same else "differ"
             elif mine is None:
                 kind = "ref-accepts"
             else:

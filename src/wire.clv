@@ -192,8 +192,8 @@ fun rdataCheck(m: &Bytes, t: U64, p: U64, n: U64): U64 {
     if (n < 7u64) { return err(E_RDATA, p) }
     return nameFills(m, p +% 6u64, end, false)
   }
-  if (t == T_DS) { return if (n >= 5u64) { 0u64 } else { err(E_RDATA, p) } }
-  if (t == T_DNSKEY) { return if (n >= 4u64) { 0u64 } else { err(E_RDATA, p) } }
+  if (t == T_DS || t == 59u64) { return if (n >= 5u64) { 0u64 } else { err(E_RDATA, p) } }          // DS, CDS
+  if (t == T_DNSKEY || t == 60u64) { return if (n >= 4u64) { 0u64 } else { err(E_RDATA, p) } }      // DNSKEY, CDNSKEY
   if (t == T_RRSIG) {
     if (n < 19u64) { return err(E_RDATA, p) }
     val a = nameScan(m, p +% 18u64, end, false)
@@ -290,6 +290,7 @@ fun parseMsg(m: &Bytes, x: &mut Bytes): U64 {
     val rd = e +% 10u64
     if (m.len -% rd < n) { return err(E_SHORT, rd) }
     val sec = if (i < an) { 1u64 } else if (i < an +% ns) { 2u64 } else { 3u64 }
+    if (t == 0u64 || (t >= 251u64 && t <= 255u64)) { return err(E_TYPE, e) }
     if (t == T_OPT) {
       if (sec != 3u64 || opt != 0u64 || scanWl(r) != 1u64) { return err(E_OPT, p) }
       opt = i +% 1u64
