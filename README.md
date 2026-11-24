@@ -52,7 +52,12 @@ No allocation anywhere: the caller owns every buffer (`dns_index_len()`,
     order, verified against dnspython's signatures).
   - plus RFC 1982 serial arithmetic, the validity window and the key tag formula, proved.
   These are Clever-kernel proofs (`clever prove`: LRAT certificates checked by Clever's
-  kernel); `clever prove --via lean` re-proves the laws in Lean's kernel (see the gate log).
+  kernel). `clever prove --via lean` (Lean 4.34.0, `bv_decide`) proves 16 of the 28 again
+  against Lean's model of the code (11 of those through `bv_decide`'s native evaluation, so
+  trusting Lean's compiler too); for the other 12 (the four decoder-step laws, `cmp_trans`,
+  six lex-step laws, `serial_rfc1982`) `bv_decide` stops at a "potentially spurious
+  counterexample" (its abstraction, not a refutation): those rest on Clever's kernel alone.
+  None disagree.
 - **Differential.** The parser against an independent Python model (exactly, error code
   and position included), natively, under ASan/UBSan and in both Wasm builds; against
   hickory-proto, ldns, libknot and c-ares where they and the model both accept. DNSSEC
