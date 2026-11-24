@@ -49,14 +49,17 @@ fun keyTag(b: &Bytes, at: U64, n: U64): U64 {
 // The canonical RDATA of a record of type t (RDATA m[p, p + n), validated by the parser)
 // at w[o, ..): names expanded, and lowercased for the types of RFC 4034 §6.2 as RFC 6840
 // §5.1 corrects it. Returns the offset after it, or an error (E_OUT: w too small).
-fun canonRdata(w: &mut Bytes, o: U64, m: &Bytes, t: U64, p: U64, n: U64): U64 {
-  if (oneNameComp(t) || t == T_DNAME) { return nameCopy(w, o, m, p, true) }
+fun canonRdata(w: &mut Bytes, o: U64, m: &Bytes, t: U64, p: U64, n: U64): U64 = expandRdata(w, o, m, t, p, n, true)
+
+// the same with the case kept when !low (the encoder's round-trip check)
+fun expandRdata(w: &mut Bytes, o: U64, m: &Bytes, t: U64, p: U64, n: U64, low: Bool): U64 {
+  if (oneNameComp(t) || t == T_DNAME) { return nameCopy(w, o, m, p, low) }
   if (t == T_SOA || t == T_MINFO) {
     val a = nameScan(m, p, p +% n, true)
     if (isErr(a)) { return a }
-    val o1 = nameCopy(w, o, m, p, true)
+    val o1 = nameCopy(w, o, m, p, low)
     if (isErr(o1)) { return o1 }
-    val o2 = nameCopy(w, o1, m, scanEnd(a), true)
+    val o2 = nameCopy(w, o1, m, scanEnd(a), low)
     if (isErr(o2)) { return o2 }
     if (t == T_MINFO) { return o2 }
     val b = nameScan(m, scanEnd(a), p +% n, true)
@@ -67,13 +70,13 @@ fun canonRdata(w: &mut Bytes, o: U64, m: &Bytes, t: U64, p: U64, n: U64): U64 {
   if (t == T_MX || t == T_SRV) {
     val k = if (t == T_MX) { 2u64 } else { 6u64 }
     if (!copyIn(w, o, m, p, k)) { return err(E_OUT, p) }
-    return nameCopy(w, o +% k, m, p +% k, true)
+    return nameCopy(w, o +% k, m, p +% k, low)
   }
   if (t == T_RRSIG) {
     if (!copyIn(w, o, m, p, 18u64)) { return err(E_OUT, p) }
     val a = nameScan(m, p +% 18u64, p +% n, false)
     if (isErr(a)) { return a }
-    val o1 = nameCopy(w, o +% 18u64, m, p +% 18u64, true)
+    val o1 = nameCopy(w, o +% 18u64, m, p +% 18u64, low)
     if (isErr(o1)) { return o1 }
     val rest = p +% n -% scanEnd(a)
     if (!copyIn(w, o1, m, scanEnd(a), rest)) { return err(E_OUT, p) }

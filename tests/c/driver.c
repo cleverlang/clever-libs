@@ -16,6 +16,35 @@ static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1]
 void refs_line(const uint8_t *m, size_t n, FILE *out);
 #endif
 
+static unsigned long rt_ok, rt_fail;
+static uint8_t enc[70000], idx2[8224], e1[70000], e2[70000];
+
+// the encoder's round trip: encode, parse again, the same records with the same names
+// (case kept) and the same RDATA once names are expanded
+static void roundtrip(const uint8_t *m, size_t n, uint64_t cnt) {
+  uint64_t el = dns_encode(enc, sizeof enc, m, n, idx, sizeof idx);
+  int bad = el >> 63;
+  uint64_t c2 = bad ? 0 : dns_parse(enc, el, idx2, sizeof idx2);
+  if (!bad && c2 != cnt) bad = 1;
+  if (!bad && memcmp(enc, m, 12) != 0) bad = 2;
+  for (uint64_t i = 0; !bad && i < cnt; i++) {
+    const uint8_t *a = idx + 32 + 16 * i, *b = idx2 + 32 + 16 * i;
+    if (memcmp(a + 2, b + 2, 4) || memcmp(a + 8, b + 8, 4) || a[14] != b[14] || a[15] != b[15]) { bad = 3; break; }
+    uint64_t w1 = dns_name_read(m, n, le16(a), e1, sizeof e1, 0), w2 = dns_name_read(enc, el, le16(b), e2, sizeof e2, 0);
+    if (w1 != w2 || (w1 >> 63) || memcmp(e1, e2, w1)) { bad = 4; break; }
+    w1 = dns_rdata_expand(m, n, idx, sizeof idx, i, e1, sizeof e1, 0);
+    w2 = dns_rdata_expand(enc, el, idx2, sizeof idx2, i, e2, sizeof e2, 0);
+    if (w1 != w2 || (w1 >> 63) || memcmp(e1, e2, w1)) { bad = 5; break; }
+  }
+  if (bad) {
+    if (rt_fail++ < 3) {
+      fprintf(stderr, "roundtrip %d:", bad);
+      for (size_t k = 0; k < n; k++) fprintf(stderr, "%02x", m[k]);
+      fprintf(stderr, "\n");
+    }
+  } else rt_ok++;
+}
+
 static void clever_line(const uint8_t *m, size_t n) {
   memset(idx, 0xAA, sizeof idx);
   uint64_t r = dns_parse(m, n, idx, sizeof idx);
@@ -40,6 +69,7 @@ static void clever_line(const uint8_t *m, size_t n) {
     for (uint64_t k = 0; k < w; k++) printf("%02x", nb[k]);
   }
   printf("\n");
+  roundtrip(m, n, r);
 }
 
 int main(int argc, char **argv) {
@@ -61,5 +91,6 @@ int main(int argc, char **argv) {
 #endif
     free(m);
   }
-  return 0;
+  fprintf(stderr, "roundtrip: %lu ok, %lu failed\n", rt_ok, rt_fail);
+  return rt_fail ? 3 : 0;
 }
