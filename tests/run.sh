@@ -42,8 +42,8 @@ grep -Eq '^(FAILED|failed|unproven)' "$OUT/laws.log" && { grep -E '^(FAILED|fail
 laws=$(grep -c '^proven' "$OUT/laws.log" || true)
 [[ $laws == $(grep -c '^law ' src/laws.clv) ]] || fail "$laws laws proven of $(grep -c '^law ' src/laws.clv)"
 tools/heavy.sh tools/build_test.sh > "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; fail "build (clever c --require-noabort, drivers)"; }
-grep '^src/api.clv: noabort' "$OUT/build.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - \
-  || fail "the @noabort obligations differ from tests/noabort.expect"
+$C prove src/api.clv -o "$OUT/api.proofs.json" --cache "$OUT/prove-cache" 2>&1 | grep '^noabort' | sed -E 's/ +/ /g' \
+  | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
 [[ $(grep -c '^@noabort(strict)$' src/api.clv) == $(grep -c '^export fun' src/api.clv) ]] || fail "an export is not @noabort(strict)"
 for t in c wasm; do
   s=$(python3 -I tools/sites.py src/api.clv --target $t 2>&1 | grep -c '^src/' || true)
