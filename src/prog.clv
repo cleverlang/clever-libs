@@ -421,6 +421,8 @@ fun decodeStored(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, info: &mut Array<
   for (it in 0u64 until src.len) {
     val p = checkProgression(info, cb)
     if (p != 0u64) { return p }
+    val sr = buildStdTables(ws, info)
+    if (sr != 0u64) { return sr }
     val r = storedScan(src, ws, info, L)
     if (r != 0u64) { return r }
     val t = parseSegments(src, info, ws, true)

@@ -143,6 +143,22 @@ fun latchQuant(ws: &mut Bytes, info: &mut Array<U64, 96>, c: U64): U64 {
   0u64
 }
 
+// Builds the Annex K tables the scan header asked for in place of undefined ones (I_STD).
+fun buildStdTables(ws: &mut Bytes, info: &mut Array<U64, 96>): U64 {
+  val need = info[I_STD]
+  if (need == 0u64) { return 0u64 }
+  // tables 0, 1 (DC 0, 1) and 4, 5 (AC 0, 1); STD_HUFF holds DC lum, AC lum, DC chrom, AC chrom
+  for (t in 0u64 until 8u64) {
+    if (((need >> t) & 1u64) != 0u64 && (t & 2u64) == 0u64) {
+      val i = ((t & 1u64) << 1) | (t >> 2)
+      val r = buildHuff(ws, STD_HUFF, STD_HUFF_AT[i & 3u64].toU64(), STD_HUFF_N[i & 3u64].toU64(), t)
+      if (r != 0u64) { return r }
+    }
+  }
+  info[I_STD] = 0u64
+  0u64
+}
+
 // The offset in ws of the full-resolution row y of component c, while the strips hold MCU
 // row m: a strip row, or the component's line buffer after upsampling into it.
 fun compRow(ws: &mut Bytes, info: &Array<U64, 96>, L: &Array<U64, 32>, c: U64, m: U64, y: U64): U64 {
@@ -262,6 +278,8 @@ fun decodeStrip(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, info: &mut Array<U
     val r = latchQuant(ws, info, c)
     if (r != 0u64) { return r }
   }
+  val sr = buildStdTables(ws, info)
+  if (sr != 0u64) { return sr }
   var bd = [0u64; 64]
   val nblk = stripBlocks(info, L, fmt, bd)
   var strides = [0u64; 4]
