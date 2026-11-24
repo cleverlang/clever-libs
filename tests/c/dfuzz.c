@@ -107,7 +107,9 @@ static size_t find_marker(const uint8_t *p, size_t n, int m) {
 }
 
 // One mutation of (p, *n), capacity cap; `other` is another seed to splice from.
-#define AT(i) p[(i) < len ? (i) : len - 1]
+// (a function, not a macro: the index holds a random draw and must be evaluated once)
+static uint8_t *at_clamped(uint8_t *p, size_t len, size_t i) { return &p[i < len ? i : len - 1]; }
+#define AT(i) (*at_clamped(p, len, (i)))
 static void mutate(uint8_t *p, size_t *n, size_t cap, const buf_t *other) {
   size_t len = *n;
   if (len < 4) return;

@@ -229,6 +229,7 @@ fun parseSof(src: &Bytes, info: &mut Array<U64, 96>, at: U64, dl: U64, m: U64): 
 // (so the scan's components are the frame's, each once, in frame order) and its tables
 // defined. A table 0 or 1 that no DHT defined is the Annex K table of that number
 // (luminance, chrominance), as in libjpeg-turbo: Motion-JPEG frames come without tables.
+// Not in a progressive frame: libjpeg-turbo's progressive decoder has no such default.
 // The component's index, or 0x100 + an error.
 fun scanComponent(info: &mut Array<U64, 96>, id: U64, td: U64, ta: U64, next: U64, needDc: Bool, needAc: Bool): U64 {
   val nc = info[I_NC]
@@ -237,12 +238,12 @@ fun scanComponent(info: &mut Array<U64, 96>, id: U64, td: U64, ta: U64, next: U6
   for (c in 0u64 until 3u64) { if (ci == 3u64 && c < nc && c >= next && comp(info, c, C_ID) == id) { ci = c } }
   if (ci >= 3u64) { return 0x100u64 + ERR_SOS }
   if (needDc && ((info[I_HDEF] >> (htIndex(0u64, td) & 7u64)) & 1u64) == 0u64) {
-    if (td > 1u64) { return 0x100u64 + ERR_NO_TABLE }
+    if (td > 1u64 || info[I_SOF] == 0xC2u64) { return 0x100u64 + ERR_NO_TABLE }
     info[I_STD] = info[I_STD] | (1u64 << (htIndex(0u64, td) & 7u64))
     info[I_HDEF] = info[I_HDEF] | (1u64 << (htIndex(0u64, td) & 7u64))
   }
   if (needAc && ((info[I_HDEF] >> (htIndex(1u64, ta) & 7u64)) & 1u64) == 0u64) {
-    if (ta > 1u64) { return 0x100u64 + ERR_NO_TABLE }
+    if (ta > 1u64 || info[I_SOF] == 0xC2u64) { return 0x100u64 + ERR_NO_TABLE }
     info[I_STD] = info[I_STD] | (1u64 << (htIndex(1u64, ta) & 7u64))
     info[I_HDEF] = info[I_HDEF] | (1u64 << (htIndex(1u64, ta) & 7u64))
   }

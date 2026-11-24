@@ -213,7 +213,7 @@ law fdct_bias_even(t12: U32, t13: U32, s: U32):
   proof by bv
 
 // The odd part's accumulators, in pieces of two inputs (a sum of four is beyond the solver's
-// minute): the product pair of each output, the shared sum z5 with each of its two
+// minute): the product pair of each output, the shared sum z5, each of its two
 // subtractions, and the constants' sums.
 law fdct_bias_p7(x: U32, z: U32):
     0x099F8000u32 +% bw(x) *% 2446u32 -% bw(z) *% 7373u32 == sx16(x) *% 2446u32 -% sx16(z) *% 7373u32
@@ -231,18 +231,18 @@ law fdct_bias_p1(x: U32, z: U32):
     0xF6610000u32 +% bw(x) *% 12299u32 -% bw(z) *% 7373u32 == sx16(x) *% 12299u32 -% sx16(z) *% 7373u32
   proof by bv
 
-law fdct_bias_z3(z3: U32, z4: U32):
-    0xF9C18000u32 +% ((bw(z3) *% 9633u32 +% bw(z4) *% 9633u32) -% bw(z3) *% 16069u32) ==
-      (sx16(z3) *% 9633u32 +% sx16(z4) *% 9633u32) -% sx16(z3) *% 16069u32
+law fdct_bias_zsum(z3: U32, z4: U32):
+    0xDA5F0000u32 +% bw(z3) *% 9633u32 +% bw(z4) *% 9633u32 == sx16(z3) *% 9633u32 +% sx16(z4) *% 9633u32
   proof by bv
 
-law fdct_bias_z4(z3: U32, z4: U32):
-    0xE09D0000u32 +% ((bw(z3) *% 9633u32 +% bw(z4) *% 9633u32) -% bw(z4) *% 3196u32) ==
-      (sx16(z3) *% 9633u32 +% sx16(z4) *% 9633u32) -% sx16(z4) *% 3196u32
+law fdct_bias_zsub(z: U32):
+    (0x1F628000u32 -% bw(z) *% 16069u32 == 0u32 -% sx16(z) *% 16069u32) &&
+    (0x063E0000u32 -% bw(z) *% 3196u32 == 0u32 -% sx16(z) *% 3196u32)
   proof by bv
 
 law fdct_bias_constants(): FK_O7 == 0x099F8000u32 +% 0xF9C18000u32 && FK_O5 == 0x08280000u32 +% 0xE09D0000u32 &&
-    FK_O3 == 0xF7D78000u32 +% 0xF9C18000u32 && FK_O1 == 0xF6610000u32 +% 0xE09D0000u32
+    FK_O3 == 0xF7D78000u32 +% 0xF9C18000u32 && FK_O1 == 0xF6610000u32 +% 0xE09D0000u32 &&
+    0xDA5F0000u32 +% 0x1F628000u32 == 0xF9C18000u32 && 0xDA5F0000u32 +% 0x063E0000u32 == 0xE09D0000u32
   proof by bv
 
 // The sign handling of quantRow: (x ^ m) - m with m the sign mask is |x|, and the same

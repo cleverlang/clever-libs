@@ -49,8 +49,8 @@ r = clever_jpeg_encode(out, cap, px, w * h * 3, w, h, 0, 85 /* quality */, 2, 0 
 - Decoded: 1 or 3 components (gray, YCbCr, RGB by Adobe marker or component ids), 8-bit
   samples, any sampling factors with integral ratios (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1,
   4:1:0, ..), restart intervals, interleaved and non-interleaved scans, progressive with
-  spectral selection and successive approximation, scans without DHT (the Annex K tables,
-  as Motion-JPEG frames need). Not decoded (error 21): arithmetic coding, lossless and
+  spectral selection and successive approximation, sequential scans without DHT (the
+  Annex K tables, as Motion-JPEG frames need). Not decoded (error 21): arithmetic coding, lossless and
   hierarchical frames, 12-bit samples, CMYK/YCCK.
 - The decoder's workspace is 38,656 bytes of tables plus one MCU row of samples; a
   progressive or multi-scan file also needs 2 bytes per coefficient.

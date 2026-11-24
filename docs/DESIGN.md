@@ -187,8 +187,8 @@ is one of these, and the differential fuzzer checks that:
 2. **Tables**: DQT precision 0 or 1, quantizers nonzero (libjpeg-turbo accepts 0); DHT
    classes and ids in range, at most 256 symbols, no code oversubscribed or all ones, DC
    categories at most 15; a scan may only name tables that were defined, except that tables
-   0 and 1 default to the Annex K tables, as in libjpeg-turbo (Motion-JPEG frames carry no
-   DHT).
+   0 and 1 default to the Annex K tables in a sequential frame, as in libjpeg-turbo
+   (Motion-JPEG frames carry no DHT; its progressive decoder has no such default).
 3. **Frame**: one SOF, before any SOS; 8-bit samples; nonzero dimensions at most 65500
    (libjpeg's limit); 1 or 3 components with distinct ids; sampling factors 1..4 whose
    ratios are integral.
@@ -232,7 +232,7 @@ Proven by the Clever kernel (`clever prove`, no `sorry`, 50 laws):
 | `bias_product`, `bias_even`, `bias_odd_0`, `bias_odd_3`, `bias_odd_12`, `bias_sparse` | idct | the unsigned-product form of every IDCT accumulator equals jidctint-neon.c's signed form; the sparse constants are the full ones with inputs 4..7 zero |
 | `output_stage` | idct | the output stage equals NEON's rounding shift saturated to a signed byte, plus 128: a clamp to 0..255 |
 | `sparse_prefix` | idct | the first ten zig-zag positions, and not the eleventh, are in the top-left 4x4 |
-| `fdct_bias_even`, `fdct_bias_p1/p3/p5/p7`, `fdct_bias_z3/z4`, `fdct_bias_constants` | fdct | the same for the forward DCT, in two-input pieces and the sums of their constants |
+| `fdct_bias_even`, `fdct_bias_p1/p3/p5/p7`, `fdct_bias_zsum`, `fdct_bias_zsub`, `fdct_bias_constants` | fdct | the same for the forward DCT, in two-input pieces and the sums of their constants |
 | `abs_by_mask` | fdct | the quantizer's sign handling |
 | `ycc_r_exact`, `ycc_b_exact`, `ycc_g_exact`, `ycc_g_unsigned`, `ycc_offsets_bounded` | color | the vector formulas equal jdcolor.c's tables for every input; the offsets fit signed 16-bit lanes |
 | `rgb_ycc_range`, `rgb_ycc_gray` | encode | RGB→YCbCr gives samples; gray gives Y = v, Cb = Cr = 128 |
