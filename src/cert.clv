@@ -160,7 +160,7 @@ fun nameOk(b: &Bytes, p: U64, h: U64): Bool {
       if (oh == DER_BAD || !oidOk(b, derBody(derBody(r, ah), oh), derLen(oh))) { return false }
       val vp = derEnd(derBody(r, ah), oh)
       val vh = derAt(b, vp, ae)
-      if (vh == DER_BAD || derEnd(vp, vh) != ae) { return false }
+      if (vh == DER_BAD || derEnd(vp, vh) != ae || !dirStringOk(b, vp, vh)) { return false }
       r = ae
     }
     if (r != se) { return false }

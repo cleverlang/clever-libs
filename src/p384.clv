@@ -97,3 +97,17 @@ fun p384Verify(pub: &Array<U8, 97>, e: &Array<U8, 48>, elen: U64, r: &Array<U8, 
   if (!a.ok) { return false }
   P384Fn.eq(P384.reduceToScalar(P384Fp.fromMont(a.p.x)), P384Fn.fromMont(rr.v))
 }
+
+// pub = 04 || x || y is a point of the curve, with canonical coordinates
+fun p384PointOk(pub: &Array<U8, 97>): Bool {
+  if (pub[0] != 4u8) { return false }
+  var xb: Array<U8, 48> = [0; 48]
+  var yb: Array<U8, 48> = [0; 48]
+  for (i in 0u64 until 48u64) {
+    xb[i] = pub[1u64 +% i]
+    yb[i] = pub[49u64 +% i]
+  }
+  val x = P384Fp.fromBytes(xb)
+  val y = P384Fp.fromBytes(yb)
+  x.ok && y.ok && P384.onCurve(x.v, y.v)
+}

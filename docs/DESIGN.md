@@ -111,11 +111,16 @@ fills a record of offsets (into `buf`) and decoded values. Rules:
 - version `[0] EXPLICIT INTEGER 2` (v3) required. v1/v2 are rejected.
 - serial: INTEGER, 1..20 content octets.
 - `tbs.signature` must equal `signatureAlgorithm` byte for byte.
-- issuer, subject: SEQUENCE (contents not interpreted except for directoryName
-  constraints and the email-in-DN check, which webpki also skips). Empty subject allowed
+- issuer, subject: a Name: SEQUENCE OF non-empty SET OF AttributeTypeAndValue with
+  well-formed OIDs; UTF8String values must be well-formed UTF-8 (RFC 3629: no overlong
+  forms, surrogates or values past U+10FFFF), PrintableString values in their alphabet
+  (plus `*` and `&`, as Go accepts), IA5String 7-bit, BMPString of even length. Empty subject allowed
   only if SAN is present and critical (RFC 5280 §4.1.2.6): enforced.
 - validity: two Times, `notBefore <= notAfter` checked at validation time.
-- subjectPublicKeyInfo: recognised exactly (§6.1); an unrecognised key is not an error
+- subjectPublicKeyInfo: recognised exactly (§6.1); an EC key must be a point of its curve
+  with canonical coordinates; a keyUsage must fit the key (RFC 9881 for ML-DSA, RFC 8410
+  for Ed25519: signature bits only; RFC 5480 for EC: no key or data encipherment); an
+  unrecognised key is not an error
   at parse time (it might never be used to verify), but fails `X509_ERR_UNSUPPORTED_KEY`
   when needed.
 - issuerUniqueID `[1]`, subjectUniqueID `[2]`: allowed (skipped), in order.

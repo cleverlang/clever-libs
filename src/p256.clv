@@ -93,3 +93,17 @@ fun p256Verify(pub: &Array<U8, 65>, e: &Array<U8, 32>, r: &Array<U8, 32>, s: &Ar
   if (!a.ok) { return false }
   P256Fn.eq(P256.reduceToScalar(P256Fp.fromMont(a.p.x)), P256Fn.fromMont(rr.v))
 }
+
+// pub = 04 || x || y is a point of the curve, with canonical coordinates
+fun p256PointOk(pub: &Array<U8, 65>): Bool {
+  if (pub[0] != 4u8) { return false }
+  var xb: Array<U8, 32> = [0; 32]
+  var yb: Array<U8, 32> = [0; 32]
+  for (i in 0u64 until 32u64) {
+    xb[i] = pub[1u64 +% i]
+    yb[i] = pub[33u64 +% i]
+  }
+  val x = P256Fp.fromBytes(xb)
+  val y = P256Fp.fromBytes(yb)
+  x.ok && y.ok && P256.onCurve(x.v, y.v)
+}

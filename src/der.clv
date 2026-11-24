@@ -215,6 +215,71 @@ fun namedBits(b: &Bytes, p: U64, h: U64): U64 {
   v
 }
 
+// ---- character strings -------------------------------------------------------------------
+
+// UTF-8 (RFC 3629), one octet c at a time from state s: s packs the octets still expected
+// (bits 16..) and the range the next one must fall in (lo << 8 | hi); 0 between characters.
+// UTF8_BAD on an ill-formed sequence: overlong forms, surrogates (U+D800..DFFF), values past
+// U+10FFFF, stray or missing continuation octets.
+const UTF8_BAD: U64 = 0xFFFFFFFFu64
+fun utf8Step(s: U64, c: U64): U64 {
+  if (s == UTF8_BAD || c > 255u64) { return UTF8_BAD }
+  val need = s >> 16
+  if (need > 0u64) {
+    val lo = (s >> 8) & 255u64
+    val hi = s & 255u64
+    if (c < lo || c > hi) { return UTF8_BAD }
+    return if (need == 1u64) { 0u64 } else { ((need -% 1u64) << 16) | (0x80u64 << 8) | 0xBFu64 }
+  }
+  if (c < 0x80u64) { return 0u64 }
+  if (c >= 0xC2u64 && c <= 0xDFu64) { return (1u64 << 16) | (0x80u64 << 8) | 0xBFu64 }
+  if (c == 0xE0u64) { return (2u64 << 16) | (0xA0u64 << 8) | 0xBFu64 }
+  if ((c >= 0xE1u64 && c <= 0xECu64) || c == 0xEEu64 || c == 0xEFu64) { return (2u64 << 16) | (0x80u64 << 8) | 0xBFu64 }
+  if (c == 0xEDu64) { return (2u64 << 16) | (0x80u64 << 8) | 0x9Fu64 }
+  if (c == 0xF0u64) { return (3u64 << 16) | (0x90u64 << 8) | 0xBFu64 }
+  if (c >= 0xF1u64 && c <= 0xF3u64) { return (3u64 << 16) | (0x80u64 << 8) | 0xBFu64 }
+  if (c == 0xF4u64) { return (3u64 << 16) | (0x80u64 << 8) | 0x8Fu64 }
+  UTF8_BAD
+}
+
+// b[p, p + n) is well-formed UTF-8
+fun utf8Ok(b: &Bytes, p: U64, n: U64): Bool {
+  if (p > b.len || n > b.len - p) { return false }
+  var s = 0u64
+  for (i in 0u64 until n) {
+    s = utf8Step(s, b[p +% i].toU64())
+    if (s == UTF8_BAD) { return false }
+  }
+  s == 0u64
+}
+
+// A PrintableString octet (X.680 §41.4: letters, digits, space ' ( ) + , - . / : = ?; and,
+// as Go and most verifiers accept for certificates in use, * and &)
+fun printableOctet(c: U64): Bool =
+  (c >= 65u64 && c <= 90u64) || (c >= 97u64 && c <= 122u64) || (c >= 48u64 && c <= 57u64) ||
+  c == 32u64 || c == 39u64 || c == 40u64 || c == 41u64 || c == 43u64 || c == 44u64 || c == 45u64 ||
+  c == 46u64 || c == 47u64 || c == 58u64 || c == 61u64 || c == 63u64 || c == 42u64 || c == 38u64
+
+// A directory string value (header h at p) is well formed for its type: UTF8String UTF-8,
+// PrintableString its alphabet, IA5String 7-bit, BMPString an even length; other types
+// (TeletexString, UniversalString, ...) and non-string values are not checked
+fun dirStringOk(b: &Bytes, p: U64, h: U64): Bool {
+  val t = derTag(h)
+  val c = derBody(p, h)
+  val n = derLen(h)
+  if (t == T_UTF8) { return utf8Ok(b, c, n) }
+  if (t == T_PRINTABLE) {
+    for (i in 0u64 until n) { if (!printableOctet(rd8(b, c +% i))) { return false } }
+    return true
+  }
+  if (t == T_IA5) {
+    for (i in 0u64 until n) { if (rd8(b, c +% i) >= 0x80u64) { return false } }
+    return true
+  }
+  if (t == 0x1Eu64) { return (n & 1u64) == 0u64 }
+  true
+}
+
 // ---- Time --------------------------------------------------------------------------------
 //
 // A time is seconds since 0000-03-01T00:00:00Z in the proleptic Gregorian calendar, so
@@ -374,6 +439,34 @@ law oid_arc_minimal(n: U64, o0: U64, o1: U64, o2: U64, o3: U64): n < 2u64 || n >
 // The base-128 value of an n-octet arc is below 2^(7n): distinct arc lengths never collide
 law oid_arc_value(n: U64, o0: U64, o1: U64, o2: U64, o3: U64): n == 0u64 || n > 4u64 ||
   (arcValue(n, o0, o1, o2, o3) >> (7u64 *% n)) == 0u64
+  proof by bv
+
+// UTF-8: the 2-, 3- and 4-octet sequences the step function accepts are exactly the
+// shortest encodings of the code points of their length, outside the surrogates and below
+// U+110000 (no overlong forms, no surrogates, nothing past U+10FFFF)
+fun utf8Run2(c0: U64, c1: U64): U64 = utf8Step(utf8Step(0u64, c0), c1)
+fun utf8Run3(c0: U64, c1: U64, c2: U64): U64 = utf8Step(utf8Run2(c0, c1), c2)
+fun utf8Run4(c0: U64, c1: U64, c2: U64, c3: U64): U64 = utf8Step(utf8Run3(c0, c1, c2), c3)
+law utf8_two(c0: U64, c1: U64): c0 > 255u64 || c1 > 255u64 ||
+  (utf8Run2(c0, c1) == 0u64 && c0 >= 0x80u64) ==
+    ((c0 & 0xE0u64) == 0xC0u64 && (c1 & 0xC0u64) == 0x80u64 &&
+     (((c0 & 0x1Fu64) << 6) | (c1 & 0x3Fu64)) >= 0x80u64)
+  proof by bv
+law utf8_three(c0: U64, c1: U64, c2: U64): c0 > 255u64 || c1 > 255u64 || c2 > 255u64 ||
+  (utf8Run3(c0, c1, c2) == 0u64 && c0 >= 0xE0u64 && c0 < 0xF0u64) ==
+    ((c0 & 0xF0u64) == 0xE0u64 && (c1 & 0xC0u64) == 0x80u64 && (c2 & 0xC0u64) == 0x80u64 &&
+     (((c0 & 0x0Fu64) << 12) | ((c1 & 0x3Fu64) << 6) | (c2 & 0x3Fu64)) >= 0x800u64 &&
+     ((((c0 & 0x0Fu64) << 12) | ((c1 & 0x3Fu64) << 6) | (c2 & 0x3Fu64)) < 0xD800u64 ||
+      (((c0 & 0x0Fu64) << 12) | ((c1 & 0x3Fu64) << 6) | (c2 & 0x3Fu64)) > 0xDFFFu64))
+  proof by bv
+law utf8_four(c0: U64, c1: U64, c2: U64, c3: U64): c0 > 255u64 || c1 > 255u64 || c2 > 255u64 || c3 > 255u64 ||
+  (utf8Run4(c0, c1, c2, c3) == 0u64 && c0 >= 0xF0u64) ==
+    ((c0 & 0xF8u64) == 0xF0u64 && (c1 & 0xC0u64) == 0x80u64 && (c2 & 0xC0u64) == 0x80u64 && (c3 & 0xC0u64) == 0x80u64 &&
+     (((c0 & 0x07u64) << 18) | ((c1 & 0x3Fu64) << 12) | ((c2 & 0x3Fu64) << 6) | (c3 & 0x3Fu64)) >= 0x10000u64 &&
+     (((c0 & 0x07u64) << 18) | ((c1 & 0x3Fu64) << 12) | ((c2 & 0x3Fu64) << 6) | (c3 & 0x3Fu64)) <= 0x10FFFFu64)
+  proof by bv
+// a continuation octet never starts a character
+law utf8_no_stray(c: U64): c > 255u64 || (c & 0xC0u64) != 0x80u64 || utf8Step(0u64, c) == UTF8_BAD
   proof by bv
 
 // The validity check is exactly nb <= now <= na

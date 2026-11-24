@@ -130,7 +130,10 @@ fun spkiKey(b: &Bytes, p: U64, h: U64): Key {
     return if (kn == 32u64) { Key(KEY_ED25519, kc, 32u64, 0u64) } else { noKey() }
   }
   if (eqConst(b, ac, an, A_EC_P256)) {
-    return if (kn == 65u64 && rd8(b, kc) == 4u64) { Key(KEY_P256, kc, 65u64, 0u64) } else { noKey() }
+    if (kn != 65u64 || rd8(b, kc) != 4u64) { return noKey() }
+    var pub: Array<U8, 65> = [0; 65]
+    for (i in 0u64 until 65u64) { pub[i] = rd8(b, kc +% i).truncU8() }
+    return if (p256PointOk(pub)) { Key(KEY_P256, kc, 65u64, 0u64) } else { noKey() }
   }
   if (eqConst(b, ac, an, A_RSA_ENC)) {
     var e: Array<U64, 1> = [0; 1]
@@ -141,7 +144,10 @@ fun spkiKey(b: &Bytes, p: U64, h: U64): Key {
   if (isMldsa(b, ac, an, 0x12u64)) { return if (kn == 1952u64) { Key(KEY_MLDSA65, kc, kn, 0u64) } else { noKey() } }
   if (isMldsa(b, ac, an, 0x13u64)) { return if (kn == 2592u64) { Key(KEY_MLDSA87, kc, kn, 0u64) } else { noKey() } }
   if (eqConst(b, ac, an, A_EC_P384)) {
-    return if (kn == 97u64 && rd8(b, kc) == 4u64) { Key(KEY_P384, kc, 97u64, 0u64) } else { noKey() }
+    if (kn != 97u64 || rd8(b, kc) != 4u64) { return noKey() }
+    var pub: Array<U8, 97> = [0; 97]
+    for (i in 0u64 until 97u64) { pub[i] = rd8(b, kc +% i).truncU8() }
+    return if (p384PointOk(pub)) { Key(KEY_P384, kc, 97u64, 0u64) } else { noKey() }
   }
   if (eqConst(b, ac, an, A_EC_P521)) { return Key(KEY_P521, kc, kn, 0u64) }
   noKey()
