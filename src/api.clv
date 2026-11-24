@@ -1,6 +1,7 @@
 package lz4
 
 // The public API: LZ4 as C functions (`clever header`), shaped like liblz4's.
+// Every export is @noabort(strict): no traps, no heap allocation, no recursion, no host calls.
 
 @noabort(strict)
 export fun clever_lz4_decompress_safe(src: &Bytes, dst: &mut Bytes): U64 =
@@ -13,32 +14,18 @@ export fun clever_lz4_is_error(r: U64): Bool = isError(r)
 export fun clever_lz4_error_code(r: U64): U64 = errorCode(r)
 
 // ---------------------------------------------------------------- block compression
-//
-//   clever_lz4_compress_bound(n)                      LZ4_compressBound
-//   clever_lz4_compress_fast_ws(src, dst, accel, ws)  LZ4_compress_fast_extState: the same
-//                                                     bytes; ws holds clever_lz4_ws_size_fast()
-//   clever_lz4_compress_fast(src, dst, accel)         LZ4_compress_fast
 
+@noabort(strict)
 export fun clever_lz4_compress_bound(n: U64): U64 = compressBound(n)
 
+@noabort(strict)
 export fun clever_lz4_ws_size_fast(): U64 = ENC_WS_SIZE
 
 @noabort(strict)
 export fun clever_lz4_compress_fast_ws(src: &Bytes, dst: &mut Bytes, accel: U64, ws: &mut Bytes): U64 =
   compressFast(dst, src, ws, accel)
 
-@noabort
-export fun clever_lz4_compress_fast(src: &Bytes, dst: &mut Bytes, accel: U64): U64 {
-  var ws = Bytes.zeros(ENC_WS_SIZE)
-  compressFast(dst, src, ws, accel)
-}
-
 // ---------------------------------------------------------------- frames
-//
-//   clever_lz4f_decompress(dst, src)        every frame of src (skippable ones skipped),
-//                                           decoded as LZ4F_decompress decodes them; no
-//                                           workspace, no allocation
-//   clever_lz4f_content_size(src)           the first frame's recorded content size (0: none)
 
 @noabort(strict)
 export fun clever_lz4f_decompress(dst: &mut Bytes, src: &Bytes): U64 = publicResult(decompressFrames(dst, src))
@@ -47,46 +34,25 @@ export fun clever_lz4f_decompress(dst: &mut Bytes, src: &Bytes): U64 = publicRes
 export fun clever_lz4f_content_size(src: &Bytes): U64 = frameContentSize(src)
 
 // ---------------------------------------------------------------- LZ4-HC and frame encoding
-//
-//   clever_lz4_ws_size_hc()                         workspace bytes of the HC entries
-//   clever_lz4_compress_hc_ws(src, dst, level, ws)  LZ4_compress_HC_extStateHC (levels 3..12)
-//   clever_lz4_compress_hc(src, dst, level)         LZ4_compress_HC
-//   clever_lz4f_compress_bound(n, block_size_id, opts)
-//   clever_lz4f_ws_size(level)
-//   clever_lz4f_compress_ws(dst, src, level, block_size_id, opts, ws)   LZ4F_compressFrame
-//   clever_lz4f_compress(dst, src, level, block_size_id, opts)
-//
-// opts: 1 independent blocks, 2 block checksums, 4 content checksum, 8 content size.
 
+@noabort(strict)
 export fun clever_lz4_ws_size_hc(): U64 = HC_WS_SIZE
 
 @noabort(strict)
 export fun clever_lz4_compress_hc_ws(src: &Bytes, dst: &mut Bytes, level: I32, ws: &mut Bytes): U64 =
   compressHc(dst, src, level, ws)
 
-@noabort
-export fun clever_lz4_compress_hc(src: &Bytes, dst: &mut Bytes, level: I32): U64 {
-  var ws = Bytes.zeros(HC_WS_SIZE)
-  compressHc(dst, src, level, ws)
-}
-
+@noabort(strict)
 export fun clever_lz4f_compress_bound(n: U64, block_size_id: U64, opts: U64): U64 = frameBound(n, block_size_id, opts)
 
+@noabort(strict)
 export fun clever_lz4f_ws_size(level: I32): U64 = frameWsSize(level)
 
 @noabort(strict)
 export fun clever_lz4f_compress_ws(dst: &mut Bytes, src: &Bytes, level: I32, block_size_id: U64, opts: U64, ws: &mut Bytes): U64 =
   compressFrame(dst, src, level, block_size_id, opts, ws)
 
-@noabort
-export fun clever_lz4f_compress(dst: &mut Bytes, src: &Bytes, level: I32, block_size_id: U64, opts: U64): U64 {
-  var ws = Bytes.zeros(frameWsSize(level))
-  compressFrame(dst, src, level, block_size_id, opts, ws)
-}
-
 // ---------------------------------------------------------------- XXH32
-//
-//   clever_lz4_xxh32(src, seed)    XXH32 (the frame format's checksum), as xxhash's XXH32
 
 @noabort(strict)
 export fun clever_lz4_xxh32(src: &Bytes, seed: U32): U32 = xxh32(src, seed)

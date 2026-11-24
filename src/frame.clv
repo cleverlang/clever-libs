@@ -69,14 +69,21 @@ fun frameHeader(src: &Bytes, at: U64): (U64, U64, U64) {
 // The blocks of a frame from src[ip0..] into dst from op0 (the frame's first output byte,
 // the history of linked blocks), up to and including the end mark: (the end of the output
 // or an error, the input position after the end mark).
-fun frameBlocks(dst: &mut Bytes, src: &Bytes, ip0: U64, op0: U64, flags: U64, maxBlock: U64): (U64, U64) {
+fun frameBlocks(dst: &mut Bytes, src: &Bytes, ip0: U64, op0: U64, flags: U64, maxBlock: U64): (U64, U64, U32) {
   var ip = ip0
   var op = op0
   var r = lzErr(ERR_GENERIC)
   val bck = (flags & FL_BLOCK_CHECKSUM) != 0u64
+  val cck = (flags & FL_CONTENT_CHECKSUM) != 0u64
   val crc = if (bck) { 4u64 } else { 0u64 }
   val independent = (flags & FL_INDEPENDENT) != 0u64
-  while (ip <= src.len && op <= dst.len && op0 <= op && maxBlock <= 0x400000u64 && op < 0x8000000000000000u64) decreases (src.len - ip) {
+  val (s1, s2, s3, s4) = xxh32Start(0u32)
+  var v1 = s1
+  var v2 = s2
+  var v3 = s3
+  var v4 = s4
+  var hashed = op0
+  while (ip <= src.len && op <= dst.len && op0 <= op && hashed <= op && maxBlock <= 0x400000u64 && op < 0x8000000000000000u64) decreases (src.len - ip) {
     if (src.len - ip < 4u64) {
       r = lzErr(ERR_FRAME_HEADER_INCOMPLETE)
       break
@@ -126,10 +133,22 @@ fun frameBlocks(dst: &mut Bytes, src: &Bytes, ip0: U64, op0: U64, flags: U64, ma
       }
       op = e
     }
+    if (cck && op - hashed >= 16u64) {
+      val bulk = (op - hashed) - ((op - hashed) & 15u64)
+      val (nv1, nv2, nv3, nv4) = xxh32Stripes(dst.sub(hashed, bulk), v1, v2, v3, v4)
+      v1 = nv1
+      v2 = nv2
+      v3 = nv3
+      v4 = nv4
+      hashed = hashed + bulk
+    }
     if (src.len - at - size < crc) { break }
     ip = at + size + crc
   }
-  (r, ip)
+  val digest = if (cck && !isError(r) && op >= op0 && hashed <= op && op <= dst.len) {
+    xxh32Finish(v1, v2, v3, v4, op - op0, dst.sub(hashed, op - hashed), 0u32)
+  } else { 0u32 }
+  (r, ip, digest)
 }
 
 // One frame at src[at..] (its magic number read by the caller) into dst from op0:
@@ -140,14 +159,14 @@ fun decodeFrame(dst: &mut Bytes, src: &Bytes, at: U64, op0: U64): (U64, U64) {
   var next = at
   if (!isError(hs) && at <= src.len && hs <= src.len - at && hs >= MIN_FH_SIZE && op0 <= dst.len) {
     val csize = if ((flags & FL_CONTENT_SIZE) != 0u64 && hs >= 15u64) { src.loadLe64(at + 6u64) } else { 0u64 }
-    val (e, ip) = frameBlocks(dst, src, at + hs, op0, flags, blockMaxSize(id))
+    val (e, ip, digest) = frameBlocks(dst, src, at + hs, op0, flags, blockMaxSize(id))
     r = e
     next = ip
     if (!isError(e) && e >= op0 && e <= dst.len && ip <= src.len) {
       if (csize != 0u64 && csize != e - op0) { r = lzErr(ERR_FRAME_SIZE_WRONG) }
       else if ((flags & FL_CONTENT_CHECKSUM) != 0u64) {
         if (src.len - ip < 4u64) { r = lzErr(ERR_FRAME_HEADER_INCOMPLETE) }
-        else if (xxh32Range(dst, op0, e - op0, 0u32) != src.loadLe32(ip)) { r = lzErr(ERR_CONTENT_CHECKSUM_INVALID) }
+        else if (digest != src.loadLe32(ip)) { r = lzErr(ERR_CONTENT_CHECKSUM_INVALID) }
         else { next = ip + 4u64 }
       }
     }

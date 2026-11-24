@@ -1,0 +1,149 @@
+# bench/run.sh 15 rounds, 80 ms; 2026-11-24T03:47Z; Apple M5 Max
+# compiler: cleverlang 1e23a4d5; dist/clever_lz4.c sha256 cb1b6bb7364930e3
+decompress block (fast)            src-64k         clever    4998  liblz4    4967  lz4_flex    4939  lz4_flex-unsafe    5101  MB/s | liblz4/clever 1.006 lz4_flex/clever 1.013 lz4_flex-unsafe/clever 0.979  ratio 2.167
+decompress block (HC 9)            src-64k         clever    6220  liblz4    5937  lz4_flex    6216  lz4_flex-unsafe    5968  MB/s | liblz4/clever 1.050 lz4_flex/clever 0.992 lz4_flex-unsafe/clever 1.038  ratio 2.641
+decompress block (fast)            json-64k        clever   16033  liblz4   13831  lz4_flex   11195  lz4_flex-unsafe   12603  MB/s | liblz4/clever 1.162 lz4_flex/clever 1.431 lz4_flex-unsafe/clever 1.271  ratio 3.294
+decompress block (HC 9)            json-64k        clever   17647  liblz4   15217  lz4_flex   12807  lz4_flex-unsafe   14260  MB/s | liblz4/clever 1.159 lz4_flex/clever 1.379 lz4_flex-unsafe/clever 1.242  ratio 3.683
+decompress block (fast)            bin-64k         clever    6726  liblz4    6515  lz4_flex    6450  lz4_flex-unsafe    6894  MB/s | liblz4/clever 1.030 lz4_flex/clever 1.043 lz4_flex-unsafe/clever 0.974  ratio 2.161
+decompress block (HC 9)            bin-64k         clever    8239  liblz4    7775  lz4_flex    7781  lz4_flex-unsafe    8159  MB/s | liblz4/clever 1.059 lz4_flex/clever 1.056 lz4_flex-unsafe/clever 1.003  ratio 2.478
+decompress block (fast)            mixed-64k       clever    6596  liblz4    6284  lz4_flex    6107  lz4_flex-unsafe    6329  MB/s | liblz4/clever 1.051 lz4_flex/clever 1.078 lz4_flex-unsafe/clever 1.043  ratio 2.012
+decompress block (HC 9)            mixed-64k       clever    7651  liblz4    7292  lz4_flex    7201  lz4_flex-unsafe    6775  MB/s | liblz4/clever 1.048 lz4_flex/clever 1.062 lz4_flex-unsafe/clever 1.128  ratio 2.286
+decompress block (fast)            src-1m          clever    5738  liblz4    5688  lz4_flex    5539  lz4_flex-unsafe    5557  MB/s | liblz4/clever 1.005 lz4_flex/clever 1.056 lz4_flex-unsafe/clever 1.047  ratio 2.377
+decompress block (HC 9)            src-1m          clever    5842  liblz4    5778  lz4_flex    5514  lz4_flex-unsafe    5612  MB/s | liblz4/clever 1.026 lz4_flex/clever 1.062 lz4_flex-unsafe/clever 1.039  ratio 3.201
+decompress block (fast)            json-1m         clever   31513  liblz4   25459  lz4_flex   19727  lz4_flex-unsafe   21502  MB/s | liblz4/clever 1.250 lz4_flex/clever 1.603 lz4_flex-unsafe/clever 1.470  ratio 2.823
+decompress block (HC 9)            json-1m         clever   10341  liblz4    9396  lz4_flex    8554  lz4_flex-unsafe    9025  MB/s | liblz4/clever 1.100 lz4_flex/clever 1.205 lz4_flex-unsafe/clever 1.145  ratio 3.419
+decompress block (fast)            bin-1m          clever    7334  liblz4    6780  lz4_flex    6349  lz4_flex-unsafe    7078  MB/s | liblz4/clever 1.081 lz4_flex/clever 1.152 lz4_flex-unsafe/clever 1.037  ratio 2.447
+decompress block (HC 9)            bin-1m          clever    7315  liblz4    6812  lz4_flex    6585  lz4_flex-unsafe    7200  MB/s | liblz4/clever 1.076 lz4_flex/clever 1.118 lz4_flex-unsafe/clever 1.018  ratio 3.143
+decompress block (fast)            mixed-1m        clever    9366  liblz4    8533  lz4_flex    7809  lz4_flex-unsafe    8392  MB/s | liblz4/clever 1.100 lz4_flex/clever 1.199 lz4_flex-unsafe/clever 1.116  ratio 2.341
+decompress block (HC 9)            mixed-1m        clever    7882  liblz4    7277  lz4_flex    6563  lz4_flex-unsafe    7337  MB/s | liblz4/clever 1.083 lz4_flex/clever 1.208 lz4_flex-unsafe/clever 1.066  ratio 2.955
+decompress block (fast)            src-4m          clever    5478  liblz4    5626  lz4_flex    4740  lz4_flex-unsafe    4942  MB/s | liblz4/clever 0.975 lz4_flex/clever 1.163 lz4_flex-unsafe/clever 1.112  ratio 2.477
+decompress block (HC 9)            src-4m          clever    5470  liblz4    5567  lz4_flex    4542  lz4_flex-unsafe    4762  MB/s | liblz4/clever 0.983 lz4_flex/clever 1.212 lz4_flex-unsafe/clever 1.166  ratio 3.372
+decompress block (fast)            json-4m         clever   29452  liblz4   19563  lz4_flex   13620  lz4_flex-unsafe   17679  MB/s | liblz4/clever 1.506 lz4_flex/clever 2.170 lz4_flex-unsafe/clever 1.656  ratio 2.265
+decompress block (HC 9)            json-4m         clever    7518  liblz4    7132  lz4_flex    6082  lz4_flex-unsafe    6732  MB/s | liblz4/clever 1.053 lz4_flex/clever 1.239 lz4_flex-unsafe/clever 1.117  ratio 2.806
+decompress block (fast)            bin-4m          clever    6548  liblz4    6413  lz4_flex    5018  lz4_flex-unsafe    5469  MB/s | liblz4/clever 1.016 lz4_flex/clever 1.299 lz4_flex-unsafe/clever 1.197  ratio 2.469
+decompress block (HC 9)            bin-4m          clever    6709  liblz4    6566  lz4_flex    5079  lz4_flex-unsafe    5523  MB/s | liblz4/clever 1.020 lz4_flex/clever 1.320 lz4_flex-unsafe/clever 1.213  ratio 3.212
+decompress block (fast)            mixed-4m        clever    7894  liblz4    7610  lz4_flex    5694  lz4_flex-unsafe    6234  MB/s | liblz4/clever 1.038 lz4_flex/clever 1.390 lz4_flex-unsafe/clever 1.264  ratio 2.338
+decompress block (HC 9)            mixed-4m        clever    6951  liblz4    6772  lz4_flex    5139  lz4_flex-unsafe    5603  MB/s | liblz4/clever 1.028 lz4_flex/clever 1.363 lz4_flex-unsafe/clever 1.240  ratio 2.989
+decompress block (fast)            src-16m         clever    6275  liblz4    6494  lz4_flex    5085  lz4_flex-unsafe    5198  MB/s | liblz4/clever 0.966 lz4_flex/clever 1.236 lz4_flex-unsafe/clever 1.208  ratio 2.600
+decompress block (HC 9)            src-16m         clever    6016  liblz4    6160  lz4_flex    4937  lz4_flex-unsafe    4943  MB/s | liblz4/clever 0.976 lz4_flex/clever 1.220 lz4_flex-unsafe/clever 1.218  ratio 3.635
+decompress block (fast)            bin-16m         clever    6042  liblz4    6173  lz4_flex    4678  lz4_flex-unsafe    4943  MB/s | liblz4/clever 0.976 lz4_flex/clever 1.288 lz4_flex-unsafe/clever 1.220  ratio 2.211
+decompress block (HC 9)            bin-16m         clever    6147  liblz4    6161  lz4_flex    4767  lz4_flex-unsafe    4982  MB/s | liblz4/clever 1.000 lz4_flex/clever 1.292 lz4_flex-unsafe/clever 1.241  ratio 2.915
+decompress block (fast)            mixed-16m       clever    7242  liblz4    7372  lz4_flex    5374  lz4_flex-unsafe    5672  MB/s | liblz4/clever 0.982 lz4_flex/clever 1.355 lz4_flex-unsafe/clever 1.280  ratio 2.238
+decompress block (HC 9)            mixed-16m       clever    6329  liblz4    6355  lz4_flex    4732  lz4_flex-unsafe    5009  MB/s | liblz4/clever 0.998 lz4_flex/clever 1.338 lz4_flex-unsafe/clever 1.272  ratio 2.859
+decompress frame (64K linked)      src-64k         clever    5005  liblz4    4979  lz4_flex    4239  lz4_flex-unsafe    4338  MB/s | liblz4/clever 1.005 lz4_flex/clever 1.182 lz4_flex-unsafe/clever 1.152  ratio 2.166
+decompress frame (4M indep, xxh32) src-64k         clever    2761  liblz4    2754  lz4_flex    2501  lz4_flex-unsafe    2554  MB/s | liblz4/clever 1.002 lz4_flex/clever 1.104 lz4_flex-unsafe/clever 1.085  ratio 2.166
+decompress frame (64K linked)      json-64k        clever   15929  liblz4   13765  lz4_flex    8311  lz4_flex-unsafe    9112  MB/s | liblz4/clever 1.157 lz4_flex/clever 1.915 lz4_flex-unsafe/clever 1.747  ratio 3.291
+decompress frame (4M indep, xxh32) json-64k        clever    4454  liblz4    4257  lz4_flex    3559  lz4_flex-unsafe    3701  MB/s | liblz4/clever 1.046 lz4_flex/clever 1.253 lz4_flex-unsafe/clever 1.205  ratio 3.291
+decompress frame (64K linked)      bin-64k         clever    6753  liblz4    6550  lz4_flex    5292  lz4_flex-unsafe    5596  MB/s | liblz4/clever 1.033 lz4_flex/clever 1.278 lz4_flex-unsafe/clever 1.210  ratio 2.160
+decompress frame (4M indep, xxh32) bin-64k         clever    3222  liblz4    3174  lz4_flex    2847  lz4_flex-unsafe    2927  MB/s | liblz4/clever 1.014 lz4_flex/clever 1.131 lz4_flex-unsafe/clever 1.100  ratio 2.160
+decompress frame (64K linked)      mixed-64k       clever    6616  liblz4    6317  lz4_flex    5025  lz4_flex-unsafe    5184  MB/s | liblz4/clever 1.047 lz4_flex/clever 1.316 lz4_flex-unsafe/clever 1.277  ratio 2.011
+decompress frame (4M indep, xxh32) mixed-64k       clever    3202  liblz4    3125  lz4_flex    2773  lz4_flex-unsafe    2815  MB/s | liblz4/clever 1.021 lz4_flex/clever 1.152 lz4_flex-unsafe/clever 1.136  ratio 2.011
+decompress frame (64K linked)      src-1m          clever    5947  liblz4    5875  lz4_flex    5101  lz4_flex-unsafe    5062  MB/s | liblz4/clever 1.008 lz4_flex/clever 1.164 lz4_flex-unsafe/clever 1.177  ratio 2.376
+decompress frame (4M indep, xxh32) src-1m          clever    3027  liblz4    3011  lz4_flex    2714  lz4_flex-unsafe    2728  MB/s | liblz4/clever 1.006 lz4_flex/clever 1.115 lz4_flex-unsafe/clever 1.107  ratio 2.377
+decompress frame (64K linked)      json-1m         clever   32378  liblz4   26137  lz4_flex   14468  lz4_flex-unsafe   15533  MB/s | liblz4/clever 1.235 lz4_flex/clever 2.244 lz4_flex-unsafe/clever 2.086  ratio 2.821
+decompress frame (4M indep, xxh32) json-1m         clever    5197  liblz4    4974  lz4_flex    4144  lz4_flex-unsafe    4248  MB/s | liblz4/clever 1.045 lz4_flex/clever 1.253 lz4_flex-unsafe/clever 1.222  ratio 2.823
+decompress frame (64K linked)      bin-1m          clever    7350  liblz4    6810  lz4_flex    5962  lz4_flex-unsafe    6125  MB/s | liblz4/clever 1.083 lz4_flex/clever 1.237 lz4_flex-unsafe/clever 1.198  ratio 2.446
+decompress frame (4M indep, xxh32) bin-1m          clever    3353  liblz4    3237  lz4_flex    2881  lz4_flex-unsafe    3007  MB/s | liblz4/clever 1.034 lz4_flex/clever 1.160 lz4_flex-unsafe/clever 1.119  ratio 2.446
+decompress frame (64K linked)      mixed-1m        clever    9447  liblz4    8609  lz4_flex    6986  lz4_flex-unsafe    7456  MB/s | liblz4/clever 1.099 lz4_flex/clever 1.361 lz4_flex-unsafe/clever 1.273  ratio 2.340
+decompress frame (4M indep, xxh32) mixed-1m        clever    3728  liblz4    3596  lz4_flex    3113  lz4_flex-unsafe    3240  MB/s | liblz4/clever 1.038 lz4_flex/clever 1.202 lz4_flex-unsafe/clever 1.150  ratio 2.341
+decompress frame (64K linked)      src-4m          clever    5535  liblz4    5693  lz4_flex    4264  lz4_flex-unsafe    4108  MB/s | liblz4/clever 0.971 lz4_flex/clever 1.298 lz4_flex-unsafe/clever 1.347  ratio 2.476
+decompress frame (4M indep, xxh32) src-4m          clever    2917  liblz4    2964  lz4_flex    2523  lz4_flex-unsafe    2560  MB/s | liblz4/clever 0.983 lz4_flex/clever 1.153 lz4_flex-unsafe/clever 1.141  ratio 2.477
+decompress frame (64K linked)      json-4m         clever   30057  liblz4   21008  lz4_flex   11589  lz4_flex-unsafe   13713  MB/s | liblz4/clever 1.423 lz4_flex/clever 2.576 lz4_flex-unsafe/clever 2.198  ratio 2.264
+decompress frame (4M indep, xxh32) json-4m         clever    5076  liblz4    4428  lz4_flex    3715  lz4_flex-unsafe    3966  MB/s | liblz4/clever 1.147 lz4_flex/clever 1.368 lz4_flex-unsafe/clever 1.279  ratio 2.265
+decompress frame (64K linked)      bin-4m          clever    6549  liblz4    6392  lz4_flex    4498  lz4_flex-unsafe    4521  MB/s | liblz4/clever 1.025 lz4_flex/clever 1.468 lz4_flex-unsafe/clever 1.448  ratio 2.468
+decompress frame (4M indep, xxh32) bin-4m          clever    3168  liblz4    3149  lz4_flex    2547  lz4_flex-unsafe    2669  MB/s | liblz4/clever 1.008 lz4_flex/clever 1.243 lz4_flex-unsafe/clever 1.185  ratio 2.469
+decompress frame (64K linked)      mixed-4m        clever    8049  liblz4    7807  lz4_flex    5307  lz4_flex-unsafe    5504  MB/s | liblz4/clever 1.032 lz4_flex/clever 1.518 lz4_flex-unsafe/clever 1.453  ratio 2.337
+decompress frame (4M indep, xxh32) mixed-4m        clever    3463  liblz4    3420  lz4_flex    2739  lz4_flex-unsafe    2863  MB/s | liblz4/clever 1.011 lz4_flex/clever 1.264 lz4_flex-unsafe/clever 1.214  ratio 2.338
+decompress frame (64K linked)      src-16m         clever    6344  liblz4    6588  lz4_flex    4532  lz4_flex-unsafe    4405  MB/s | liblz4/clever 0.961 lz4_flex/clever 1.399 lz4_flex-unsafe/clever 1.442  ratio 2.593
+decompress frame (4M indep, xxh32) src-16m         clever    3131  liblz4    3185  lz4_flex    2664  lz4_flex-unsafe    2678  MB/s | liblz4/clever 0.986 lz4_flex/clever 1.175 lz4_flex-unsafe/clever 1.170  ratio 2.598
+decompress frame (64K linked)      bin-16m         clever    6114  liblz4    6223  lz4_flex    4202  lz4_flex-unsafe    4247  MB/s | liblz4/clever 0.981 lz4_flex/clever 1.451 lz4_flex-unsafe/clever 1.437  ratio 2.210
+decompress frame (4M indep, xxh32) bin-16m         clever    3070  liblz4    3105  lz4_flex    2535  lz4_flex-unsafe    2610  MB/s | liblz4/clever 0.988 lz4_flex/clever 1.213 lz4_flex-unsafe/clever 1.176  ratio 2.210
+decompress frame (64K linked)      mixed-16m       clever    7280  liblz4    7481  lz4_flex    4817  lz4_flex-unsafe    4934  MB/s | liblz4/clever 0.972 lz4_flex/clever 1.511 lz4_flex-unsafe/clever 1.474  ratio 2.237
+decompress frame (4M indep, xxh32) mixed-16m       clever    3344  liblz4    3388  lz4_flex    2701  lz4_flex-unsafe    2776  MB/s | liblz4/clever 0.989 lz4_flex/clever 1.238 lz4_flex-unsafe/clever 1.205  ratio 2.236
+compress block (fast, accel 1)     src-64k         clever    1351  liblz4    1338  lz4_flex    1512  lz4_flex-unsafe    1708  MB/s | liblz4/clever 1.009 lz4_flex/clever 0.894 lz4_flex-unsafe/clever 0.791  ratio clever=liblz4 2.167 lz4_flex 2.099
+compress block (fast, accel 1)     json-64k        clever    3123  liblz4    3332  lz4_flex    3334  lz4_flex-unsafe    3680  MB/s | liblz4/clever 0.937 lz4_flex/clever 0.937 lz4_flex-unsafe/clever 0.848  ratio clever=liblz4 3.294 lz4_flex 3.162
+compress block (fast, accel 1)     bin-64k         clever    1570  liblz4    1642  lz4_flex    1728  lz4_flex-unsafe    1965  MB/s | liblz4/clever 0.961 lz4_flex/clever 0.915 lz4_flex-unsafe/clever 0.799  ratio clever=liblz4 2.161 lz4_flex 2.102
+compress block (fast, accel 1)     mixed-64k       clever    1545  liblz4    1602  lz4_flex    1718  lz4_flex-unsafe    1965  MB/s | liblz4/clever 0.964 lz4_flex/clever 0.902 lz4_flex-unsafe/clever 0.787  ratio clever=liblz4 2.012 lz4_flex 1.957
+compress block (fast, accel 1)     src-1m          clever     806  liblz4     839  lz4_flex     773  lz4_flex-unsafe     832  MB/s | liblz4/clever 0.958 lz4_flex/clever 1.046 lz4_flex-unsafe/clever 0.965  ratio clever=liblz4 2.377 lz4_flex 2.350
+compress block (fast, accel 1)     json-1m         clever    3609  liblz4    3574  lz4_flex    3019  lz4_flex-unsafe    3225  MB/s | liblz4/clever 1.010 lz4_flex/clever 1.200 lz4_flex-unsafe/clever 1.117  ratio clever=liblz4 2.823 lz4_flex 2.798
+compress block (fast, accel 1)     bin-1m          clever     971  liblz4     999  lz4_flex     913  lz4_flex-unsafe    1013  MB/s | liblz4/clever 0.969 lz4_flex/clever 1.062 lz4_flex-unsafe/clever 0.955  ratio clever=liblz4 2.447 lz4_flex 2.426
+compress block (fast, accel 1)     mixed-1m        clever    1223  liblz4    1329  lz4_flex    1145  lz4_flex-unsafe    1244  MB/s | liblz4/clever 0.922 lz4_flex/clever 1.078 lz4_flex-unsafe/clever 0.984  ratio clever=liblz4 2.341 lz4_flex 2.328
+compress block (fast, accel 1)     src-4m          clever     771  liblz4     797  lz4_flex     728  lz4_flex-unsafe     794  MB/s | liblz4/clever 0.965 lz4_flex/clever 1.059 lz4_flex-unsafe/clever 0.970  ratio clever=liblz4 2.477 lz4_flex 2.444
+compress block (fast, accel 1)     json-4m         clever    3131  liblz4    3285  lz4_flex    2486  lz4_flex-unsafe    2671  MB/s | liblz4/clever 0.954 lz4_flex/clever 1.260 lz4_flex-unsafe/clever 1.172  ratio clever=liblz4 2.265 lz4_flex 2.249
+compress block (fast, accel 1)     bin-4m          clever     911  liblz4     939  lz4_flex     858  lz4_flex-unsafe     947  MB/s | liblz4/clever 0.971 lz4_flex/clever 1.062 lz4_flex-unsafe/clever 0.962  ratio clever=liblz4 2.469 lz4_flex 2.449
+compress block (fast, accel 1)     mixed-4m        clever    1116  liblz4    1146  lz4_flex    1013  lz4_flex-unsafe    1122  MB/s | liblz4/clever 0.975 lz4_flex/clever 1.103 lz4_flex-unsafe/clever 0.994  ratio clever=liblz4 2.338 lz4_flex 2.322
+compress block (fast, accel 1)     src-16m         clever     958  liblz4     988  lz4_flex     887  lz4_flex-unsafe     971  MB/s | liblz4/clever 0.971 lz4_flex/clever 1.081 lz4_flex-unsafe/clever 0.986  ratio clever=liblz4 2.600 lz4_flex 2.605
+compress block (fast, accel 1)     bin-16m         clever     884  liblz4     905  lz4_flex     829  lz4_flex-unsafe     920  MB/s | liblz4/clever 0.977 lz4_flex/clever 1.065 lz4_flex-unsafe/clever 0.960  ratio clever=liblz4 2.211 lz4_flex 2.196
+compress block (fast, accel 1)     mixed-16m       clever    1120  liblz4    1155  lz4_flex    1021  lz4_flex-unsafe    1125  MB/s | liblz4/clever 0.969 lz4_flex/clever 1.097 lz4_flex-unsafe/clever 0.995  ratio clever=liblz4 2.238 lz4_flex 2.226
+compress frame (64K linked, L1)    src-64k         clever    1350  liblz4    1400  lz4_flex    1425  lz4_flex-unsafe    1599  MB/s | liblz4/clever 0.964 lz4_flex/clever 0.947 lz4_flex-unsafe/clever 0.845  sizes clever 30255 liblz4 30255 lz4_flex 31240
+compress frame (64K linked, L9)    src-64k         clever     135  liblz4     138  MB/s | liblz4/clever 0.987  sizes clever 24827 liblz4 24827
+compress frame (64K linked, L1)    json-64k        clever    3313  liblz4    3431  lz4_flex    2988  lz4_flex-unsafe    3278  MB/s | liblz4/clever 0.966 lz4_flex/clever 1.108 lz4_flex-unsafe/clever 1.011  sizes clever 19912 liblz4 19912 lz4_flex 20744
+compress frame (64K linked, L9)    json-64k        clever     265  liblz4     313  MB/s | liblz4/clever 0.838  sizes clever 17808 liblz4 17808
+compress frame (64K linked, L1)    bin-64k         clever    1660  liblz4    1703  lz4_flex    1616  lz4_flex-unsafe    1835  MB/s | liblz4/clever 0.974 lz4_flex/clever 1.026 lz4_flex-unsafe/clever 0.905  sizes clever 30342 liblz4 30342 lz4_flex 31199
+compress frame (64K linked, L9)    bin-64k         clever     181  liblz4     169  MB/s | liblz4/clever 1.067  sizes clever 26459 liblz4 26459
+compress frame (64K linked, L1)    mixed-64k       clever    1589  liblz4    1657  lz4_flex    1600  lz4_flex-unsafe    1812  MB/s | liblz4/clever 0.959 lz4_flex/clever 0.992 lz4_flex-unsafe/clever 0.877  sizes clever 32591 liblz4 32591 lz4_flex 33505
+compress frame (64K linked, L9)    mixed-64k       clever     138  liblz4     148  MB/s | liblz4/clever 0.939  sizes clever 28688 liblz4 28688
+compress frame (64K linked, L1)    src-1m          clever     818  liblz4     862  lz4_flex     748  lz4_flex-unsafe     815  MB/s | liblz4/clever 0.947 lz4_flex/clever 1.076 lz4_flex-unsafe/clever 1.004  sizes clever 441273 liblz4 441273 lz4_flex 446155
+compress frame (64K linked, L9)    src-1m          clever      64  liblz4      71  MB/s | liblz4/clever 0.905  sizes clever 327767 liblz4 327767
+compress frame (64K linked, L1)    json-1m         clever    3358  liblz4    3551  lz4_flex    2804  lz4_flex-unsafe    2985  MB/s | liblz4/clever 0.943 lz4_flex/clever 1.196 lz4_flex-unsafe/clever 1.122  sizes clever 371725 liblz4 371725 lz4_flex 374782
+compress frame (64K linked, L9)    json-1m         clever     160  liblz4     174  MB/s | liblz4/clever 0.920  sizes clever 306869 liblz4 306869
+compress frame (64K linked, L1)    bin-1m          clever     951  liblz4    1012  lz4_flex     886  lz4_flex-unsafe     976  MB/s | liblz4/clever 0.941 lz4_flex/clever 1.075 lz4_flex-unsafe/clever 0.980  sizes clever 428768 liblz4 428768 lz4_flex 432152
+compress frame (64K linked, L9)    bin-1m          clever      83  liblz4      88  MB/s | liblz4/clever 0.939  sizes clever 333757 liblz4 333757
+compress frame (64K linked, L1)    mixed-1m        clever    1217  liblz4    1288  lz4_flex    1104  lz4_flex-unsafe    1184  MB/s | liblz4/clever 0.949 lz4_flex/clever 1.105 lz4_flex-unsafe/clever 1.027  sizes clever 448097 liblz4 448097 lz4_flex 450420
+compress frame (64K linked, L9)    mixed-1m        clever     102  liblz4     112  MB/s | liblz4/clever 0.909  sizes clever 355045 liblz4 355045
+compress frame (64K linked, L1)    src-4m          clever     747  liblz4     795  lz4_flex     716  lz4_flex-unsafe     779  MB/s | liblz4/clever 0.940 lz4_flex/clever 1.041 lz4_flex-unsafe/clever 0.956  sizes clever 1694108 liblz4 1694108 lz4_flex 1715860
+compress frame (64K linked, L9)    src-4m          clever      62  liblz4      68  MB/s | liblz4/clever 0.912  sizes clever 1244496 liblz4 1244496
+compress frame (64K linked, L1)    json-4m         clever    2939  liblz4    2935  lz4_flex    2341  lz4_flex-unsafe    2492  MB/s | liblz4/clever 0.998 lz4_flex/clever 1.258 lz4_flex-unsafe/clever 1.179  sizes clever 1237317 liblz4 1237317 lz4_flex 1245465
+compress frame (64K linked, L9)    json-4m         clever     132  liblz4     143  MB/s | liblz4/clever 0.922  sizes clever 998698 liblz4 998698
+compress frame (64K linked, L1)    bin-4m          clever     870  liblz4     931  lz4_flex     837  lz4_flex-unsafe     922  MB/s | liblz4/clever 0.938 lz4_flex/clever 1.041 lz4_flex-unsafe/clever 0.946  sizes clever 1699734 liblz4 1699734 lz4_flex 1712564
+compress frame (64K linked, L9)    bin-4m          clever      84  liblz4      90  MB/s | liblz4/clever 0.936  sizes clever 1306395 liblz4 1306395
+compress frame (64K linked, L1)    mixed-4m        clever    1042  liblz4    1120  lz4_flex     971  lz4_flex-unsafe    1057  MB/s | liblz4/clever 0.929 lz4_flex/clever 1.080 lz4_flex-unsafe/clever 0.979  sizes clever 1794539 liblz4 1794539 lz4_flex 1806180
+compress frame (64K linked, L9)    mixed-4m        clever      98  liblz4     106  MB/s | liblz4/clever 0.909  sizes clever 1403797 liblz4 1403797
+compress frame (64K linked, L1)    src-16m         clever     914  liblz4     963  lz4_flex     864  lz4_flex-unsafe     945  MB/s | liblz4/clever 0.949 lz4_flex/clever 1.054 lz4_flex-unsafe/clever 0.969  sizes clever 6470512 liblz4 6470512 lz4_flex 6443873
+compress frame (64K linked, L9)    src-16m         clever      75  liblz4      82  MB/s | liblz4/clever 0.913  sizes clever 4618824 liblz4 4618824
+compress frame (64K linked, L1)    bin-16m         clever     838  liblz4     904  lz4_flex     808  lz4_flex-unsafe     893  MB/s | liblz4/clever 0.925 lz4_flex/clever 1.037 lz4_flex-unsafe/clever 0.936  sizes clever 7592408 liblz4 7592408 lz4_flex 7641226
+compress frame (64K linked, L9)    bin-16m         clever      76  liblz4      81  MB/s | liblz4/clever 0.936  sizes clever 5758252 liblz4 5758252
+compress frame (64K linked, L1)    mixed-16m       clever    1054  liblz4    1127  lz4_flex     981  lz4_flex-unsafe    1080  MB/s | liblz4/clever 0.932 lz4_flex/clever 1.075 lz4_flex-unsafe/clever 0.974  sizes clever 7499426 liblz4 7499426 lz4_flex 7539176
+compress frame (64K linked, L9)    mixed-16m       clever      96  liblz4     105  MB/s | liblz4/clever 0.911  sizes clever 5871368 liblz4 5871368
+compress block (HC 3)              src-64k         clever     405  liblz4     393  MB/s | liblz4/clever 1.018  ratio 2.595
+compress block (HC 9)              src-64k         clever     136  liblz4     143  MB/s | liblz4/clever 0.969  ratio 2.641
+compress block (HC 12)             src-64k         clever      52  liblz4      59  MB/s | liblz4/clever 0.888  ratio 2.654
+compress block (HC 3)              json-64k        clever     673  liblz4     753  MB/s | liblz4/clever 0.903  ratio 3.630
+compress block (HC 9)              json-64k        clever     259  liblz4     302  MB/s | liblz4/clever 0.859  ratio 3.683
+compress block (HC 12)             json-64k        clever      76  liblz4      85  MB/s | liblz4/clever 0.886  ratio 3.696
+compress block (HC 3)              bin-64k         clever     490  liblz4     506  MB/s | liblz4/clever 0.951  ratio 2.446
+compress block (HC 9)              bin-64k         clever     178  liblz4     168  MB/s | liblz4/clever 1.057  ratio 2.478
+compress block (HC 12)             bin-64k         clever      48  liblz4      54  MB/s | liblz4/clever 0.901  ratio 2.481
+compress block (HC 3)              mixed-64k       clever     412  liblz4     386  MB/s | liblz4/clever 1.070  ratio 2.261
+compress block (HC 9)              mixed-64k       clever     137  liblz4     152  MB/s | liblz4/clever 0.883  ratio 2.286
+compress block (HC 12)             mixed-64k       clever      52  liblz4      61  MB/s | liblz4/clever 0.843  ratio 2.290
+compress block (HC 3)              src-1m          clever     187  liblz4     203  MB/s | liblz4/clever 0.915  ratio 3.089
+compress block (HC 9)              src-1m          clever      63  liblz4      69  MB/s | liblz4/clever 0.910  ratio 3.201
+compress block (HC 12)             src-1m          clever      33  liblz4      37  MB/s | liblz4/clever 0.890  ratio 3.228
+compress block (HC 3)              json-1m         clever     259  liblz4     291  MB/s | liblz4/clever 0.892  ratio 3.398
+compress block (HC 9)              json-1m         clever     160  liblz4     174  MB/s | liblz4/clever 0.924  ratio 3.419
+compress block (HC 12)             json-1m         clever      62  liblz4      68  MB/s | liblz4/clever 0.907  ratio 3.423
+compress block (HC 3)              bin-1m          clever     198  liblz4     217  MB/s | liblz4/clever 0.914  ratio 3.038
+compress block (HC 9)              bin-1m          clever      83  liblz4      88  MB/s | liblz4/clever 0.944  ratio 3.143
+compress block (HC 12)             bin-1m          clever      36  liblz4      39  MB/s | liblz4/clever 0.916  ratio 3.159
+compress block (HC 3)              mixed-1m        clever     195  liblz4     213  MB/s | liblz4/clever 0.914  ratio 2.905
+compress block (HC 9)              mixed-1m        clever     101  liblz4     111  MB/s | liblz4/clever 0.915  ratio 2.955
+compress block (HC 12)             mixed-1m        clever      45  liblz4      51  MB/s | liblz4/clever 0.874  ratio 2.964
+compress block (HC 3)              src-4m          clever     191  liblz4     208  MB/s | liblz4/clever 0.919  ratio 3.241
+compress block (HC 9)              src-4m          clever      62  liblz4      68  MB/s | liblz4/clever 0.915  ratio 3.372
+compress block (HC 12)             src-4m          clever      32  liblz4      36  MB/s | liblz4/clever 0.889  ratio 3.404
+compress block (HC 3)              json-4m         clever     197  liblz4     216  MB/s | liblz4/clever 0.912  ratio 2.787
+compress block (HC 9)              json-4m         clever     133  liblz4     144  MB/s | liblz4/clever 0.927  ratio 2.806
+compress block (HC 12)             json-4m         clever      58  liblz4      64  MB/s | liblz4/clever 0.905  ratio 2.809
+compress block (HC 3)              bin-4m          clever     198  liblz4     217  MB/s | liblz4/clever 0.910  ratio 3.103
+compress block (HC 9)              bin-4m          clever      85  liblz4      90  MB/s | liblz4/clever 0.946  ratio 3.212
+compress block (HC 12)             bin-4m          clever      35  liblz4      39  MB/s | liblz4/clever 0.915  ratio 3.229
+compress block (HC 3)              mixed-4m        clever     192  liblz4     209  MB/s | liblz4/clever 0.922  ratio 2.931
+compress block (HC 9)              mixed-4m        clever     100  liblz4     110  MB/s | liblz4/clever 0.912  ratio 2.989
+compress block (HC 12)             mixed-4m        clever      45  liblz4      51  MB/s | liblz4/clever 0.877  ratio 3.000
+compress block (HC 3)              src-16m         clever     210  liblz4     230  MB/s | liblz4/clever 0.913  ratio 3.510
+compress block (HC 9)              src-16m         clever      76  liblz4      82  MB/s | liblz4/clever 0.919  ratio 3.635
+compress block (HC 3)              bin-16m         clever     181  liblz4     198  MB/s | liblz4/clever 0.917  ratio 2.821
+compress block (HC 9)              bin-16m         clever      77  liblz4      82  MB/s | liblz4/clever 0.944  ratio 2.915
+compress block (HC 3)              mixed-16m       clever     185  liblz4     201  MB/s | liblz4/clever 0.917  ratio 2.806
+compress block (HC 9)              mixed-16m       clever      98  liblz4     107  MB/s | liblz4/clever 0.917  ratio 2.859

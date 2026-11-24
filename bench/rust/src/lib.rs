@@ -40,13 +40,11 @@ pub unsafe extern "C" fn lz4flex_decompress(src: *const u8, src_len: usize, dst:
 #[cfg_attr(not(feature = "unsafe_mode"), export_name = "lz4flex_frame_compress")]
 #[cfg_attr(feature = "unsafe_mode", export_name = "lz4flexu_frame_compress")]
 pub unsafe extern "C" fn lz4flex_frame_compress(src: *const u8, src_len: usize, dst: *mut u8, dst_cap: usize) -> i64 {
-    let mut out: Vec<u8> = Vec::with_capacity(dst_cap);
-    let mut enc = lz4_flex::frame::FrameEncoder::new(&mut out);
+    let mut cur = std::io::Cursor::new(output(dst, dst_cap));
+    let mut enc = lz4_flex::frame::FrameEncoder::new(&mut cur);
     if enc.write_all(input(src, src_len)).is_err() { return -1; }
     if enc.finish().is_err() { return -1; }
-    if out.len() > dst_cap { return -1; }
-    output(dst, dst_cap)[..out.len()].copy_from_slice(&out);
-    out.len() as i64
+    cur.position() as i64
 }
 
 /// lz4_flex::frame::FrameDecoder over the whole input (concatenated frames), into dst

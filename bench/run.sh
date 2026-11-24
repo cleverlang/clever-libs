@@ -27,8 +27,8 @@ bench/liblz4.sh out/liblz4
 bench/rust/build.sh out/rust
 clang -O3 -mcpu=native -w bench/c/bench.c dist/clever_lz4.c -I dist -I out/liblz4/include -I bench/rust \
   out/liblz4/liblz4.a out/rust/lz4flex.o out/rust/lz4flexu.o -o "$OUT/bench"
-tools/clever.sh wasm src/api.clv -o "$OUT/lz4.llvm.wasm"
-tools/clever.sh wasm src/api.clv --direct -o "$OUT/lz4.direct.wasm"
+tools/clever.sh wasm src/api.clv --require-noabort -o "$OUT/lz4.llvm.wasm"
+tools/clever.sh wasm src/api.clv --require-noabort --direct -o "$OUT/lz4.direct.wasm"
 
 files=()
 for size in 64k 1m 4m 16m; do
@@ -45,7 +45,7 @@ done
   done
 } | tee "$OUT/native.txt"
 {
-  echo "# bench/wasm/bench.mjs $rounds rounds, $ms ms; node $(node --version)"
-  tools/heavy.sh node bench/wasm/bench.mjs "$rounds" "$ms" "$OUT/lz4.llvm.wasm" "$OUT/lz4.direct.wasm" \
+  echo "# bench/wasm/bench.mjs $rounds rounds, $ms ms; node $(node --version) --no-maglev"
+  tools/heavy.sh node --no-maglev bench/wasm/bench.mjs "$rounds" "$ms" "$OUT/lz4.llvm.wasm" "$OUT/lz4.direct.wasm" \
     $(printf '%s\n' "${files[@]}" | grep -E -- '-(64k|1m)$')
 } | tee "$OUT/wasm.txt"

@@ -71,6 +71,7 @@ typedef struct {
   uint8_t *ws; size_t wsz;             /* Clever's workspace */
   void *state;                         /* liblz4's state */
   LZ4F_dctx *dctx;
+  LZ4F_cctx *cctx;
   int level;
   size_t lastSize;
 } job_t;
@@ -113,7 +114,7 @@ static int fenc_liblz4(job_t *j) {
   p.compressionLevel = j->level;
   p.frameInfo.blockSizeID = LZ4F_max64KB;
   p.frameInfo.blockMode = LZ4F_blockLinked;
-  size_t r = LZ4F_compressFrame(j->dst, j->cap, j->src, j->n, &p);
+  size_t r = LZ4F_compressFrame_usingCDict(j->cctx, j->dst, j->cap, j->src, j->n, NULL, &p);
   j->lastSize = r;
   return LZ4F_isError(r);
 }
@@ -123,10 +124,15 @@ static int fenc_flexu(job_t *j) { int64_t r = lz4flexu_frame_compress(j->src, j-
 static int rounds;
 static double ms;
 
-/* times impls[0..k) on j (impl 0 is Clever); prints one line */
-static void run(const char *what, const char *file, job_t *j, impl_fn *impls, const char **names, int k, const char *extra) {
+/* times impls[0..k) on j (impl 0 is Clever); verifies every impl's output before timing */
+static void run(const char *what, const char *file, job_t *j, impl_fn *impls, const char **names, int k, int check_dec, const char *extra) {
   for (int i = 0; i < k; i++) {
+    if (check_dec) memset(j->dst, 0xA5, j->n);
     if (impls[i](j)) { printf("%-34s %-14s %s: FAILED (check)\n", what, file, names[i]); return; }
+    if (check_dec && (j->lastSize != j->n || memcmp(j->dst, j->src, j->n) != 0)) {
+      printf("%-34s %-14s %s: FAILED (decoded bytes differ)\n", what, file, names[i]);
+      return;
+    }
   }
   double t[MAXIMPL][64], ratio[MAXIMPL][64];
   for (int rd = 0; rd < rounds; rd++) {
@@ -157,7 +163,9 @@ int main(int argc, char **argv) {
   ms = atof(argv[3]);
   void *state = malloc((size_t)LZ4_sizeofState()), *statehc = malloc((size_t)LZ4_sizeofStateHC());
   LZ4F_dctx *dctx;
+  LZ4F_cctx *cctx;
   LZ4F_createDecompressionContext(&dctx, LZ4F_VERSION);
+  LZ4F_createCompressionContext(&cctx, LZ4F_VERSION);
   for (int a = 4; a < argc; a++) {
     size_t n;
     uint8_t *src = slurp(argv[a], &n);
@@ -165,7 +173,7 @@ int main(int argc, char **argv) {
     const char *file = strrchr(argv[a], '/') ? strrchr(argv[a], '/') + 1 : argv[a];
     size_t bound = (size_t)LZ4_compressBound((int)n) + n / 8 + 65536;   /* lz4_flex asks for more */
     uint8_t *z = malloc(bound), *dst = malloc(bound + n + 4096);
-    job_t j = {src, n, z, 0, dst, bound, NULL, 0, state, dctx, 0, 0};
+    job_t j = {src, n, z, 0, dst, bound, NULL, 0, state, dctx, cctx, 0, 0};
     char extra[256];
     if (!strcmp(mode, "dec")) {
       impl_fn impls[] = {dec_clever, dec_liblz4, dec_flex, dec_flexu};
@@ -174,19 +182,23 @@ int main(int argc, char **argv) {
         j.zn = hc ? (size_t)LZ4_compress_HC_extStateHC(statehc, (const char *)src, (char *)z, (int)n, (int)bound, 9)
                   : (size_t)LZ4_compress_fast_extState(state, (const char *)src, (char *)z, (int)n, (int)bound, 1);
         snprintf(extra, sizeof extra, "  ratio %.3f", (double)n / (double)j.zn);
-        run(hc ? "decompress block (HC 9)" : "decompress block (fast)", file, &j, impls, names, 4, extra);
-        if (memcmp(dst, src, n)) printf("  decoded bytes differ\n");
+        run(hc ? "decompress block (HC 9)" : "decompress block (fast)", file, &j, impls, names, 4, 1, extra);
       }
     } else if (!strcmp(mode, "fast")) {
       j.ws = malloc(clever_lz4_ws_size_fast()); j.wsz = clever_lz4_ws_size_fast();
       int zl = LZ4_compress_fast_extState(state, (const char *)src, (char *)z, (int)n, (int)bound, 1);
       uint64_t zc = clever_lz4_compress_fast_ws(src, n, dst, bound, 1, j.ws, j.wsz);
-      if (zc != (uint64_t)zl || memcmp(z, dst, (size_t)zl)) printf("compress fast %s: Clever's bytes differ from liblz4's\n", file);
+      if (zc != (uint64_t)zl || memcmp(z, dst, (size_t)zl)) { printf("compress fast %s: Clever's bytes differ from liblz4's\n", file); return 1; }
       int64_t zf = lz4flex_compress(src, n, dst, bound);
+      uint8_t *chk = malloc(n);
+      if (zf < 0 || LZ4_decompress_safe((const char *)dst, (char *)chk, (int)zf, (int)n) != (int)n || memcmp(chk, src, n)) { printf("compress fast %s: lz4_flex roundtrip failed\n", file); return 1; }
+      int64_t zfu = lz4flexu_compress(src, n, dst, bound);
+      if (zfu < 0 || LZ4_decompress_safe((const char *)dst, (char *)chk, (int)zfu, (int)n) != (int)n || memcmp(chk, src, n)) { printf("compress fast %s: lz4_flex-unsafe roundtrip failed\n", file); return 1; }
+      free(chk);
       snprintf(extra, sizeof extra, "  ratio clever=liblz4 %.3f lz4_flex %.3f", (double)n / zl, (double)n / (double)zf);
       impl_fn impls[] = {fast_clever, fast_liblz4, fast_flex, fast_flexu};
       const char *names[] = {"clever", "liblz4", "lz4_flex", "lz4_flex-unsafe"};
-      run("compress block (fast, accel 1)", file, &j, impls, names, 4, extra);
+      run("compress block (fast, accel 1)", file, &j, impls, names, 4, 0, extra);
       free(j.ws);
     } else if (!strcmp(mode, "hc")) {
       j.ws = malloc(clever_lz4_ws_size_hc()); j.wsz = clever_lz4_ws_size_hc(); j.state = statehc;
@@ -196,13 +208,13 @@ int main(int argc, char **argv) {
         j.level = lv[k];
         int zl = LZ4_compress_HC_extStateHC(statehc, (const char *)src, (char *)z, (int)n, (int)bound, lv[k]);
         uint64_t zc = clever_lz4_compress_hc_ws(src, n, dst, bound, lv[k], j.ws, j.wsz);
-        if (zc != (uint64_t)zl || memcmp(z, dst, (size_t)zl)) printf("compress HC %d %s: Clever's bytes differ from liblz4's\n", lv[k], file);
+        if (zc != (uint64_t)zl || memcmp(z, dst, (size_t)zl)) { printf("compress HC %d %s: Clever's bytes differ from liblz4's\n", lv[k], file); return 1; }
         snprintf(extra, sizeof extra, "  ratio %.3f", (double)n / zl);
         char what[64];
         snprintf(what, sizeof what, "compress block (HC %d)", lv[k]);
         impl_fn impls[] = {hc_clever, hc_liblz4};
         const char *names[] = {"clever", "liblz4"};
-        run(what, file, &j, impls, names, 2, extra);
+        run(what, file, &j, impls, names, 2, 0, extra);
       }
       free(j.ws);
     } else if (!strcmp(mode, "fdec")) {
@@ -218,8 +230,7 @@ int main(int argc, char **argv) {
         snprintf(extra, sizeof extra, "  ratio %.3f", (double)n / (double)j.zn);
         impl_fn impls[] = {fdec_clever, fdec_liblz4, fdec_flex, fdec_flexu};
         const char *names[] = {"clever", "liblz4", "lz4_flex", "lz4_flex-unsafe"};
-        run(cli ? "decompress frame (4M indep, xxh32)" : "decompress frame (64K linked)", file, &j, impls, names, 4, extra);
-        if (memcmp(dst, src, n)) printf("  decoded bytes differ\n");
+        run(cli ? "decompress frame (4M indep, xxh32)" : "decompress frame (64K linked)", file, &j, impls, names, 4, 1, extra);
         free(fz);
         j.z = z;
         j.cap = bound;
@@ -230,23 +241,30 @@ int main(int argc, char **argv) {
         j.wsz = clever_lz4f_ws_size(j.level);
         j.ws = malloc(j.wsz);
         j.cap = clever_lz4f_compress_bound(n, 4, 0) + 4096;
-        uint8_t *big = malloc(j.cap + bound);
+        uint8_t *big = malloc(j.cap + bound), *ref = malloc(j.cap + bound);
         j.dst = big;
-        fenc_clever(&j);
+        if (fenc_clever(&j)) { printf("compress frame L%d %s: clever failed\n", j.level, file); return 1; }
         size_t c = j.lastSize;
-        fenc_liblz4(&j);
+        memcpy(ref, big, c);
+        if (fenc_liblz4(&j)) { printf("compress frame L%d %s: liblz4 failed\n", j.level, file); return 1; }
         size_t l = j.lastSize;
+        if (c != l || memcmp(ref, big, c)) { printf("compress frame L%d %s: Clever's bytes differ from liblz4's\n", j.level, file); return 1; }
+        free(ref);
         if (k == 0) {
-          fenc_flex(&j);
-          snprintf(extra, sizeof extra, "  sizes clever %zu liblz4 %zu lz4_flex %zu", c, l, j.lastSize);
+          uint8_t *chk = malloc(n);
+          if (fenc_flex(&j) || clever_lz4f_decompress(chk, n, big, j.lastSize) != n || memcmp(chk, src, n)) { printf("compress frame L1 %s: lz4_flex roundtrip failed\n", file); return 1; }
+          size_t fl = j.lastSize;
+          if (fenc_flexu(&j) || clever_lz4f_decompress(chk, n, big, j.lastSize) != n || memcmp(chk, src, n)) { printf("compress frame L1 %s: lz4_flex-unsafe roundtrip failed\n", file); return 1; }
+          free(chk);
+          snprintf(extra, sizeof extra, "  sizes clever %zu liblz4 %zu lz4_flex %zu", c, l, fl);
           impl_fn impls[] = {fenc_clever, fenc_liblz4, fenc_flex, fenc_flexu};
           const char *names[] = {"clever", "liblz4", "lz4_flex", "lz4_flex-unsafe"};
-          run("compress frame (64K linked, L1)", file, &j, impls, names, 4, extra);
+          run("compress frame (64K linked, L1)", file, &j, impls, names, 4, 0, extra);
         } else {
           snprintf(extra, sizeof extra, "  sizes clever %zu liblz4 %zu", c, l);
           impl_fn impls[] = {fenc_clever, fenc_liblz4};
           const char *names[] = {"clever", "liblz4"};
-          run("compress frame (64K linked, L9)", file, &j, impls, names, 2, extra);
+          run("compress frame (64K linked, L9)", file, &j, impls, names, 2, 0, extra);
         }
         free(big);
         free(j.ws);
@@ -256,5 +274,8 @@ int main(int argc, char **argv) {
     } else { fprintf(stderr, "unknown mode %s\n", mode); return 2; }
     free(src); free(z); free(dst);
   }
+  LZ4F_freeCompressionContext(cctx);
+  LZ4F_freeDecompressionContext(dctx);
+  free(state); free(statehc);
   return 0;
 }

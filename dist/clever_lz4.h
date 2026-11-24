@@ -46,13 +46,6 @@ uint64_t clever_lz4_ws_size_fast(void);
  */
 uint64_t clever_lz4_compress_fast_ws(const uint8_t *src, uint64_t src_len, uint8_t *dst, uint64_t dst_len, uint64_t accel, uint8_t *ws, uint64_t ws_len);
 
-/* export clever_lz4_compress_fast
- * host obligations:
- *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
- *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
- */
-uint64_t clever_lz4_compress_fast(const uint8_t *src, uint64_t src_len, uint8_t *dst, uint64_t dst_len, uint64_t accel);
-
 /* export clever_lz4f_decompress
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
@@ -80,13 +73,6 @@ uint64_t clever_lz4_ws_size_hc(void);
  */
 uint64_t clever_lz4_compress_hc_ws(const uint8_t *src, uint64_t src_len, uint8_t *dst, uint64_t dst_len, int32_t level, uint8_t *ws, uint64_t ws_len);
 
-/* export clever_lz4_compress_hc
- * host obligations:
- *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
- *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
- */
-uint64_t clever_lz4_compress_hc(const uint8_t *src, uint64_t src_len, uint8_t *dst, uint64_t dst_len, int32_t level);
-
 /* export clever_lz4f_compress_bound
  * host obligations:
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
@@ -105,13 +91,6 @@ uint64_t clever_lz4f_ws_size(int32_t level);
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
 uint64_t clever_lz4f_compress_ws(uint8_t *dst, uint64_t dst_len, const uint8_t *src, uint64_t src_len, int32_t level, uint64_t block_size_id, uint64_t opts, uint8_t *ws, uint64_t ws_len);
-
-/* export clever_lz4f_compress
- * host obligations:
- *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
- *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
- */
-uint64_t clever_lz4f_compress(uint8_t *dst, uint64_t dst_len, const uint8_t *src, uint64_t src_len, int32_t level, uint64_t block_size_id, uint64_t opts);
 
 /* export clever_lz4_xxh32
  * host obligations:

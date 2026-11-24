@@ -73,8 +73,13 @@ fun frameBlock(dst: &mut Bytes, src: &Bytes, op: U64, start: U64, end: U64, base
       // (level >= -2^31: no wrap)
       val accel = if (level < 0i32) { (0i64 -% level.toI64()).truncU64() +% 1u64 } else { 1u64 }
       if (!linked) { ws.sub(0u64, ENC_WS_SIZE).fill(0u8) }
-      if (!linked && size < LIMIT_64K) { c = Fast16.compress(dst.sub(op + 4u64, cap), src, start, end, start, ws, clampAccel(accel)) }
-      else { c = Fast32.compress(dst.sub(op + 4u64, cap), src, start, end, base, ws, clampAccel(accel)) }
+      if (!linked && size < LIMIT_64K) {
+        c = if (start == 0u64) { Fast16.compress(dst.sub(op + 4u64, cap), src, start, end, 0u64, ws, clampAccel(accel)) }
+            else { Fast16P.compress(dst.sub(op + 4u64, cap), src, start, end, start, ws, clampAccel(accel)) }
+      } else {
+        c = if (base == 0u64) { Fast32.compress(dst.sub(op + 4u64, cap), src, start, end, 0u64, ws, clampAccel(accel)) }
+            else { Fast32P.compress(dst.sub(op + 4u64, cap), src, start, end, base, ws, clampAccel(accel)) }
+      }
     }
   }
   var len = 0u64

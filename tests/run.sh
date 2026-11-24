@@ -61,7 +61,7 @@ for target in c wasm; do
   sites=$(python3 tools/sites.py src/api.clv --target $target 2>&1 | grep -c '^src/' || true)
   [[ $sites == 0 ]] || { python3 tools/sites.py src/api.clv --target $target; fail "trap sites left ($target)"; }
 done
-echo "   every export @noabort (the workspace entries strict); no trap site left on C or wasm"
+echo "   every export @noabort(strict); no trap site left on C or wasm"
 
 $C header src/api.clv -o "$OUT/clever_lz4.h"
 $C c tests/unit/unit.clv -o "$OUT/unit.c" > /dev/null
@@ -113,17 +113,18 @@ for mode in block frame; do
 done
 
 step "wasm: the LLVM route and clever wasm --direct"
-$C wasm src/api.clv -o "$OUT/lz4.llvm.wasm"
-$C wasm src/api.clv --direct -o "$OUT/lz4.direct.wasm"
+$C wasm src/api.clv --require-noabort -o "$OUT/lz4.llvm.wasm"
+$C wasm src/api.clv --require-noabort --direct -o "$OUT/lz4.direct.wasm"
 command -v wasm-validate > /dev/null && wasm-validate "$OUT/lz4.direct.wasm"
+python3 -I tools/wasm_traps.py "$OUT/lz4.direct.wasm"
 clang -O2 -w tests/c/natenc.c "$OUT/lz4.c" -I "$OUT" -I "$LZ4_INC" -L "$LZ4_LIB" -llz4 -o "$OUT/natenc"
 clang -O2 -w tests/c/replay.c "$OUT/lz4.c" -I "$OUT" -I "$LZ4_INC" -L "$LZ4_LIB" -llz4 -o "$OUT/replay"
 rdir="$OUT/refs"; mkdir -p "$rdir"
 "$OUT/natenc" "$rdir" $(cat "$OUT/enc-raws.txt")
-node tests/wasm/wcheck.mjs "$OUT/lz4.llvm.wasm,$OUT/lz4.direct.wasm" "$CORPUS/expect" "$rdir" "$CORPUS"/lz4/*.lz4 -- $(cat "$OUT/enc-raws.txt")
+node --no-maglev tests/wasm/wcheck.mjs "$OUT/lz4.llvm.wasm,$OUT/lz4.direct.wasm" "$CORPUS/expect" "$rdir" "$CORPUS"/lz4/*.lz4 -- $(cat "$OUT/enc-raws.txt")
 witers=40000; [[ $full == 1 ]] && witers=500000
 wdir="$OUT/wfuzz"; mkdir -p "$wdir"
-tools/heavy.sh node tests/wasm/wfuzz.mjs 1 "$witers" "$OUT/replay" "$OUT/lz4.llvm.wasm,$OUT/lz4.direct.wasm" "$wdir" \
+tools/heavy.sh node --no-maglev tests/wasm/wfuzz.mjs 1 "$witers" "$OUT/replay" "$OUT/lz4.llvm.wasm,$OUT/lz4.direct.wasm" "$wdir" \
   $(awk 'NR % 3 == 0' "$OUT/fuzz-raws.txt") -- $(cat "$OUT/fuzz-frames.txt") 2>/dev/null | tail -1
 
 step "dist/ and clever.lock are current"

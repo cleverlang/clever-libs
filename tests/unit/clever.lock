@@ -18,10 +18,9 @@ dep lz4
   def lz4::block_dec::SPREAD16 const code=sha256:cf5472f67274dda0ecdc7f22e6fbff2036604897ea5446d50128fb2f8b2bea0a spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def lz4::copyLits fun code=sha256:072883e841af1f603dbe90e39e9c9f889739a6fdac447ea2192414e7f5c9058e spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64): Unit
   def lz4::copyMatchExact fun code=sha256:0e08f4f85dece85b570584adeb801572ebc06fed3407591edeb2a2c27edbe804 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, U64, U64, U64): Unit
-  def lz4::decFast fun code=sha256:72a8cc3d0e3d0dd772e695c99536a70b9ff2a7f0c7dfb9506dfc4ca14d0e72a0 spec=sha256:47d15f6b6e71e79f0c6e282c409da8fd5831a11b54cd18891bd465cb04958578 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64): (U64, U64)
+  def lz4::decFast fun code=sha256:e6f3d424cf81f4ec4a5a26597403f8d1798dcefa28369a0dae924db5b0573df2 spec=sha256:47d15f6b6e71e79f0c6e282c409da8fd5831a11b54cd18891bd465cb04958578 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64): (U64, U64)
   def lz4::decSafe fun code=sha256:4349f54f156d772288f053a061bf404705db8632ef97e809f6709bf7b30929d5 spec=sha256:47d15f6b6e71e79f0c6e282c409da8fd5831a11b54cd18891bd465cb04958578 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64): U64
-  def lz4::decShort fun code=sha256:1219631bd7e236a860c359a946f6154d6bb8e1f3485ecdb993e3e3428d7f7da5 spec=sha256:47d15f6b6e71e79f0c6e282c409da8fd5831a11b54cd18891bd465cb04958578 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64): (U64, U64)
-  def lz4::decodeBlock fun code=sha256:5ea54b59972030e9a22c1d50c0848f808ad21f8f827fd72ac18ab5d554549fa1 spec=sha256:47d15f6b6e71e79f0c6e282c409da8fd5831a11b54cd18891bd465cb04958578 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64): U64
+  def lz4::decodeBlock fun code=sha256:2bcb6a2663cfbf8a40848506ce1e7ff33b03bb8da33adb36e336090849c4a2d9 spec=sha256:47d15f6b6e71e79f0c6e282c409da8fd5831a11b54cd18891bd465cb04958578 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64): U64
   def lz4::errorCode fun code=sha256:4c11311d1612973bb664c89665d7106c5de357f701ac02fa06639d43203d21f4 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
   def lz4::extLength fun code=sha256:5e8493f3202588a62178737732d679617d6c18e6e5d6c717440981c34296c093 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&Slice<U8>, U64, U64, U64): (U64, U64)
   def lz4::isError fun code=sha256:087282c58d54e34e94f709beb508653d4c82da799c61b4d4df3ab35835539feb spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): Bool
@@ -29,9 +28,9 @@ dep lz4
   def lz4::litLength fun code=sha256:8eb4b17c952ef7b646d759f5c8b01203a280309e29868898410b5290c78ce58b spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, U64): (U64, U64)
   def lz4::lzErr fun code=sha256:b82bb1083d7f71e325e11651534257f28758a39f948d89dd901f2cfc741e3938 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
   def lz4::matchLength fun code=sha256:4072b8d769fb7383ff8863c7658b98a7858332e5c0357184eb431493f6abf758 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, U64): (U64, U64)
-  def lz4::seqSlow fun code=sha256:c2d8b54bf7561ada058a3ca88bfb6c7aa9f1deb48511d749771e8fcc5bc6abb1 spec=sha256:47d15f6b6e71e79f0c6e282c409da8fd5831a11b54cd18891bd465cb04958578 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64): (U64, U64)
-  def lz4::wildLits fun code=sha256:46b35d1e9a9841566ba772db92d2aa84fd835214d741538a9dfc3517ff5eddda spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64): Unit
+  def lz4::wildLits64 fun code=sha256:7d51db89219ec4c0d39f858908e98046f6046cea1365a944e64d01c3ebccf2e0 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64): Unit
   def lz4::wildMatch fun code=sha256:efd073ff53d752c1ba228a6f6a17a9ee97f37c086e358f039596d175c2726a76 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, U64, U64, U64): Unit
+  def lz4::wildMatchFast fun code=sha256:c8b41a09bd220f76570add4901fa328ce9e919e455be1370ca17595f5c6b87c5 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, U64, U64, U64): Unit
   intrinsic prim.vec
   law lz4::err_is_error proven law err_is_error(code: U64): !(code >= 1u64 && code < ERR_LIMIT) || isError(lzErr(code))
   law lz4::error_code_roundtrip proven law error_code_roundtrip(code: U64): !(code >= 1u64 && code < ERR_LIMIT) || errorCode(lzErr(code)) == code

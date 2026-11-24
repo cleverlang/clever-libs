@@ -11,8 +11,7 @@
  *    levels 3 to 12;
  *  - every such block, and lz4_flex's (both modes), decodes through Clever into an
  *    exact-size buffer and into a large one, through liblz4, and through lz4_flex; one
- *    byte short of its size fails in Clever as in liblz4;
- *  - the allocating entries give the workspace entries' bytes.
+ *    byte short of its size fails in Clever as in liblz4.
  * Expected bytes come from liblz4 and the input, never from the code under test. Exit 1
  * on any difference.
  */
@@ -88,10 +87,6 @@ static void check_input(const char *name, const uint8_t *src, size_t n) {
     }
     free(ta);
     free(tb);
-    if (k == 0) {
-      uint64_t zc = clever_lz4_compress_fast(src, n, b, (uint64_t)bound, 1);
-      if (zc != (uint64_t)za || memcmp(a, b, (size_t)za)) FAIL("%s allocating fast differs", name);
-    }
     decode_all(name, "fast", a, (size_t)za, src, n);
   }
   for (int lvl = 3; lvl <= 12; lvl++) {
@@ -102,8 +97,6 @@ static void check_input(const char *name, const uint8_t *src, size_t n) {
     if (za <= 0 || zb != (uint64_t)za || memcmp(a, b, (size_t)za)) { FAIL("%s HC %d: liblz4 %d clever %llu", name, lvl, za, (unsigned long long)zb); continue; }
     if (lvl == 9) {
       uint8_t *ta = malloc((size_t)bound + 64), *tb = malloc((size_t)bound + 64);
-      uint64_t zc = clever_lz4_compress_hc(src, n, tb, (uint64_t)bound, 9);
-      if (zc != (uint64_t)za || memcmp(a, tb, (size_t)za)) FAIL("%s allocating HC differs", name);
       int ya = LZ4_compress_HC_extStateHC(statehc, (const char *)src, (char *)ta, (int)n, za - 1, lvl);
       uint64_t yb = clever_lz4_compress_hc_ws(src, n, tb, (uint64_t)za - 1, lvl, wshc, clever_lz4_ws_size_hc());
       if ((ya > 0) != !clever_lz4_is_error(yb)) FAIL("%s HC one byte short: liblz4 %d clever %llu", name, ya, (unsigned long long)yb);

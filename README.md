@@ -15,15 +15,14 @@ to WebAssembly (`clever wasm --direct`, Clever's verified emitter, or through LL
   `LZ4F_decompress`'s checks in its order, with its error codes. Differential fuzzing
   against liblz4 under ASan/UBSan (1,200,000 runs per full gate, 600,000 per decoder)
   finds no other difference.
-- **Total on untrusted input.** Every export that reads input or writes output is
-  `@noabort`: on every build the compiler checks that no bounds, overflow, shift,
-  division or unwrap trap site is left. Those that take a caller's workspace (and the
-  decoders, which need none) are `@noabort(strict)`: they also never allocate, recurse or
-  call the host; the three that allocate their own workspace are `@noabort` with that
-  exception. The size queries (`compress_bound`, `ws_size_*`) are plain arithmetic, not
-  annotated; `tools/sites.py` finds no trap site anywhere in the package, on C or on
-  wasm. Corrupted input, or a workspace full of garbage, gives an error value or other
-  bytes, never a crash or an access outside the buffers.
+- **Total on untrusted input.** All 14 public exports are `@noabort(strict)`: on every
+  build the compiler checks that no bounds, overflow, shift, division or unwrap trap site
+  is left, and that no export allocates, recurses or calls the host. `tools/sites.py`
+  finds 0 trap sites on both C and Wasm, `dist/clever_lz4.c` contains 0 trap lines, and
+  `tools/wasm_traps.py` confirms 0 reachable or unreachable trap checks in both
+  `dist/clever_lz4.wasm` (`--direct`) and the LLVM Wasm build. Corrupted input, or a
+  workspace full of garbage, gives an error value or other bytes, never a crash or an
+  access outside the buffers.
 - **Proven laws.** 28 laws are proven by the Clever kernel (`proof by bv`): XXH32's
   steps are bijections, the encoders' hash indexes stay in their tables and are
   liblz4's, the skip schedule is liblz4's, `LZ4_compressBound` cannot overflow, the
@@ -54,16 +53,13 @@ uint64_t r = clever_lz4_decompress_safe(z, zn, out, n);   /* r == n, or an error
 | `clever_lz4_compress_bound(n)` | `LZ4_compressBound` | 0 above `LZ4_MAX_INPUT_SIZE` |
 | `clever_lz4_ws_size_fast()` | | bytes of the fast compressor's workspace (16 KiB) |
 | `clever_lz4_compress_fast_ws(src, n, dst, cap, accel, ws, wn)` | `LZ4_compress_fast_extState` | the same block; no allocation |
-| `clever_lz4_compress_fast(src, n, dst, cap, accel)` | `LZ4_compress_fast` | allocates its workspace |
 | `clever_lz4_ws_size_hc()` | | bytes of the HC workspace (384 KiB) |
 | `clever_lz4_compress_hc_ws(src, n, dst, cap, level, ws, wn)` | `LZ4_compress_HC_extStateHC` | levels 3..12 (others clamped) |
-| `clever_lz4_compress_hc(src, n, dst, cap, level)` | `LZ4_compress_HC` | allocates its workspace |
 | `clever_lz4f_decompress(dst, cap, src, n)` | `LZ4F_decompress` | every frame of the input (skippable frames skipped), one shot |
 | `clever_lz4f_content_size(src, n)` | | the first frame's recorded content size (0: none) |
 | `clever_lz4f_compress_bound(n, block_size_id, opts)` | `LZ4F_compressFrameBound` | |
 | `clever_lz4f_ws_size(level)` | | bytes of the frame encoder's workspace |
-| `clever_lz4f_compress_ws(dst, cap, src, n, level, block_size_id, opts, ws, wn)` | `LZ4F_compressFrame` | the same frame |
-| `clever_lz4f_compress(dst, cap, src, n, level, block_size_id, opts)` | `LZ4F_compressFrame` | allocates its workspace |
+| `clever_lz4f_compress_ws(dst, cap, src, n, level, block_size_id, opts, ws, wn)` | `LZ4F_compressFrame` | the same frame; no allocation |
 | `clever_lz4_xxh32(src, n, seed)` | `XXH32` | |
 | `clever_lz4_is_error(r)`, `clever_lz4_error_code(r)` | `LZ4F_isError`, `LZ4F_getErrorCode` | |
 
@@ -101,7 +97,7 @@ memory; a `&Bytes` parameter is an (i32 pointer, i64 length) pair into that memo
 ```sh
 tools/clever.sh c src/api.clv --require-noabort -o clever_lz4.c   # C
 tools/clever.sh header src/api.clv -o clever_lz4.h
-tools/clever.sh wasm src/api.clv --direct -o clever_lz4.wasm       # Wasm 2.0, direct emitter
+tools/clever.sh wasm src/api.clv --require-noabort --direct -o clever_lz4.wasm  # Wasm 2.0, direct emitter
 tools/dist.sh                                                      # dist/: all three
 ```
 
@@ -149,21 +145,23 @@ Against liblz4 1.11.1 built with the same `-O3 -mcpu=native`, and lz4_flex 0.14.
 an M5 Max (BENCHMARKS.md has every row, the method and the raw logs; 15 paired rounds;
 a win is more than 5% faster, a loss more than 5% slower):
 
-- **Decompression** is ahead of liblz4 on every block and frame at 64 KiB and 1 MiB
-  (1.01 to 1.24 times liblz4's speed: 26 wins, 6 ties), splits at 4 MiB (4 wins, 4 ties,
-  8 losses), and loses every row at 16 MiB (0.80 to 0.91; the cause is not found, see
-  BENCHMARKS.md). Against lz4_flex it wins every row
-  but one tie (1.05 to 1.95), against lz4_flex's unsafe mode it wins or ties every row.
-- **Compression** is behind liblz4: the fast compressor and level-1 frames at 0.91 to
-  1.05 (6 ties, 24 losses), LZ4-HC at 0.85 to 0.99 (3 ties, 54 losses). The bytes are
-  liblz4's; the difference is the checks the `@noabort` proof needs in latency-bound
-  search loops. Against lz4_flex (its own parser): 9 wins, 16 ties, 5 losses (all at
-  64 KiB); against its unsafe mode 4 wins, 9 ties, 17 losses.
-- In all, against liblz4 **30 wins, 19 ties, 98 losses** over 147 rows; against lz4_flex
-  **68 wins, 17 ties, 5 losses**; against lz4_flex unsafe **58 wins, 15 ties, 17
-  losses**.
-- **WebAssembly**: `clever wasm --direct` is faster than the LLVM route on 4 of 40 rows
-  (64 KiB decompression, up to 1.21), ties on 4, and is slower on 32 (every compression
-  row, 0.65 to 0.85; decompression at 1 MiB, 0.52 to 0.99).
+- **Decompression** has **0 losses** against liblz4 across all 60 rows from 64 KiB to
+  16 MiB (`0.961` to `1.506`: **18 wins, 42 ties, 0 losses**; peak **32.4 GB/s** on
+  `json-1m` frames and **1.506x** on `json-4m` blocks). Against `lz4_flex` safe it wins
+  57 and ties 3 (`0.992` to `2.576`); against `lz4_flex` unsafe it wins 51 and ties 9
+  (`0.974` to `2.198`).
+- **Compression** matches liblz4's bytes identically: fast block compression ties on 13
+  of 15 rows (`0.922` to `1.010`, ahead on `src-64k` and `json-1m`); fast + level-1
+  frames total **0 wins, 18 ties, 12 losses**; LZ4-HC + level-9 frames total **3 wins, 4
+  ties, 50 losses** (`0.838` to `1.070`, winning `mixed-64k` HC 3, `bin-64k` HC 9, and
+  `bin-64k` L9 frames). Against `lz4_flex` safe (zero-copy `Cursor::new` shim): **19
+  wins, 6 ties, 5 losses**; against `lz4_flex` unsafe: **4 wins, 17 ties, 9 losses**.
+- In all, against liblz4 **21 wins, 64 ties, 62 losses** over 147 rows (down from 98
+  losses in Round 1); against `lz4_flex` safe **76 wins, 9 ties, 5 losses**; against
+  `lz4_flex` unsafe **55 wins, 26 ties, 9 losses**.
+- **WebAssembly** (`node --no-maglev`): `clever wasm --direct` (105 `v128` SIMD128
+  instructions, 0 reachable/unreachable traps) is faster than the LLVM route on 4 of 40
+  rows (`json-64k` and `mixed-64k` decompression, up to `1.128x`), ties on 4, and trails
+  on 32 (`--direct` `json-1m` decompression reaches **16.7 GB/s**, LLVM **22.6 GB/s**).
 
 `bench/run.sh` reproduces the run under the host lock; `bench/report.py` makes the tables.
