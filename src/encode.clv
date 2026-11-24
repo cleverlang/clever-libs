@@ -47,7 +47,7 @@ fun putName(out: &mut Bytes, p: U64, o: &Array<U8, 256>, wl: U64, ct: &mut Array
       if (e == 0u64) { break }
       if ((e >> 32) == hh) {
         val target = (e & 0xFFFFu64) -% 1u64
-        if (target < q && outNameEq(out, target, o, at)) {
+        if (target < p && outNameEq(out, target, o, at)) {
           if (q > out.len || out.len - q < 2u64) { return err(E_OUT, q) }
           wr16(out, q, 0xC000u64 | target)
           return q +% 2u64

@@ -91,12 +91,12 @@ fun expandRdata(w: &mut Bytes, o: U64, m: &Bytes, t: U64, p: U64, n: U64, low: B
 fun rdataCmp(w: &Bytes, a: U64, b: U64): U64 {
   val la = rd16(w, a)
   val lb = rd16(w, b)
+  var st = CMP_EQ
   for (i in 0u64 until 65536u64) {
-    if (i >= la || i >= lb) { break }
-    val c = octetCmp(rd8(w, a +% 2u64 +% i), rd8(w, b +% 2u64 +% i))
-    if (c != CMP_EQ) { return c }
+    if (st != CMP_EQ || (i >= la && i >= lb)) { break }
+    st = lexAcc(st, octetCmp(padAt(i, la, rd8(w, a +% 2u64 +% i)), padAt(i, lb, rd8(w, b +% 2u64 +% i))))
   }
-  octetCmp(la, lb)
+  st
 }
 
 // insertion sort of the entry offsets e[0, k) by rdataCmp; then exact duplicates removed.

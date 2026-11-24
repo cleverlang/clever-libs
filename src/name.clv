@@ -174,36 +174,45 @@ const CMP_LT: U64 = 0u64
 const CMP_EQ: U64 = 1u64
 const CMP_GT: U64 = 2u64
 
-// One position of a label comparison: x, y the folded octets (256 past a label's end).
-// The result is the comparison once decided (CMP_LT/CMP_GT), or CMP_EQ to go on.
+// Every comparison here (labels, names, RDATA) is one fold: positions 0, 1, ... each give
+// a comparison c (CMP_LT/EQ/GT) and the state goes st -> lexAcc(st, c); the first position
+// that differs decides. A position past an operand's end holds the sentinel 0 and every
+// present octet v holds v + 1, so a proper prefix sorts first (RFC 4034 §6.1, §6.3).
+// src/laws.clv proves the step keeps the order transitive and antisymmetric.
 inline fun octetCmp(x: U64, y: U64): U64 = if (x < y) { CMP_LT } else if (x > y) { CMP_GT } else { CMP_EQ }
+inline fun lexAcc(st: U64, c: U64): U64 = if (st != CMP_EQ) { st } else { c }
+inline fun padAt(i: U64, n: U64, v: U64): U64 = if (i < n) { v +% 1u64 } else { 0u64 }
 
 // labels a[ap] (length la) and b[bp] (length lb), folded, as octet strings
 fun labelCmp(a: &Bytes, ap: U64, la: U64, b: &Bytes, bp: U64, lb: U64): U64 {
+  var st = CMP_EQ
   for (i in 0u64 until 64u64) {
-    if (i >= la || i >= lb) { break }
-    val c = octetCmp(fold(rd8(a, ap +% i)), fold(rd8(b, bp +% i)))
-    if (c != CMP_EQ) { return c }
+    // decided, or both past their ends (every later position is sentinel against sentinel)
+    if (st != CMP_EQ || (i >= la && i >= lb)) { break }
+    st = lexAcc(st, octetCmp(padAt(i, la, fold(rd8(a, ap +% i))), padAt(i, lb, fold(rd8(b, bp +% i)))))
   }
-  octetCmp(la, lb)
+  st
 }
 
-// The canonical order of the uncompressed names a[ao, ..) and b[bo, ..); malformed names
-// (which no caller passes) sort as CMP_EQ with nothing
+// The canonical order of the uncompressed names a[ao, ..) and b[bo, ..): labels from the
+// rightmost, a missing label first; malformed names (which no caller passes) sort as
+// CMP_EQ with everything
 fun nameCmp(a: &Bytes, ao: U64, b: &Bytes, bo: U64): U64 {
   var oa: Array<U8, 128> = [0; 128]
   var ob: Array<U8, 128> = [0; 128]
   val na = labelOffs(a, ao, oa)
   val nb = labelOffs(b, bo, ob)
   if (na > 127u64 || nb > 127u64) { return CMP_EQ }
+  var st = CMP_EQ
   for (k in 0u64 until 128u64) {
-    if (k >= na || k >= nb) { break }
+    if (st != CMP_EQ || (k >= na && k >= nb)) { break }
     val pa = ao +% oa[(na -% 1u64 -% k) & 127u64].toU64()
     val pb = bo +% ob[(nb -% 1u64 -% k) & 127u64].toU64()
-    val c = labelCmp(a, pa +% 1u64, rd8(a, pa), b, pb +% 1u64, rd8(b, pb))
-    if (c != CMP_EQ) { return c }
+    val c = if (k < na && k < nb) { labelCmp(a, pa +% 1u64, rd8(a, pa), b, pb +% 1u64, rd8(b, pb)) }
+      else { octetCmp(padAt(k, na, 0u64), padAt(k, nb, 0u64)) }
+    st = lexAcc(st, c)
   }
-  octetCmp(na, nb)
+  st
 }
 
 // The number of labels of the uncompressed name at b[at, ..) (root not counted), 255 if

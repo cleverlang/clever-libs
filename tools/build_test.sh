@@ -21,3 +21,5 @@ echo "build: dnssec ok"
 $CC -std=c11 -O2 -Iout/c tests/c/denial_driver.c out/test/clever_dns.o -o out/test/denial
 $CC -std=c11 -O1 $SAN -Iout/c tests/c/denial_driver.c out/test/clever_dns-san.o -o out/test/denial-san
 echo "build: denial ok"
+$CC -std=c11 -O2 -shared -fPIC out/c/clever_dns.c -o out/test/libclever_dns.dylib
+echo "build: shared ok"
