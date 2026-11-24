@@ -346,7 +346,8 @@ fun parseSegment(src: &Bytes, info: &mut Array<U64, 96>, ws: &mut Bytes, store: 
 }
 
 // Walks the segments from info[I_POS] to the next scan header (R_SOS) or EOI (R_EOI),
-// storing tables in ws when `store`. Between segments only 0xFF fill bytes may appear.
+// storing tables in ws when `store`. Between segments only 0xFF fill bytes and restart
+// markers may appear.
 fun parseSegments(src: &Bytes, info: &mut Array<U64, 96>, ws: &mut Bytes, store: Bool): U64 {
   var pos = info[I_POS]
   val n = src.len
@@ -359,7 +360,11 @@ fun parseSegments(src: &Bytes, info: &mut Array<U64, 96>, ws: &mut Bytes, store:
     else if (m == 0xD9u64) {
       info[I_POS] = pos + 2u64
       return R_EOI
-    } else if (m < 0xC0u64 || (m >= 0xD0u64 && m <= 0xD8u64)) { return ERR_MARKER }
+    } else if (m >= 0xD0u64 && m <= 0xD7u64) {
+      // a restart marker between segments: some encoders end the last interval with one
+      // (FF Dn FF D9), and libjpeg-turbo skips it without a warning
+      pos = pos + 2u64
+    } else if (m < 0xC0u64 || m == 0xD8u64) { return ERR_MARKER }
     else {
       if (n - pos < 4u64) { return ERR_TRUNCATED }
       val len = be16At(src, pos +% 2u64)

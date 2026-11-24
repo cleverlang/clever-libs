@@ -6,8 +6,7 @@ covers the reference the code is held to, the layout of the code, how it stays t
 untrusted input, the strict rules it enforces beyond libjpeg-turbo, what is proven and what
 is only tested, and the performance techniques.
 
-Sections marked **(plan)** describe work that is designed but not yet measured; they are
-replaced by results as the work lands. BENCHMARKS.md holds the numbers.
+BENCHMARKS.md holds the numbers.
 
 ## The reference: libjpeg-turbo, bit for bit
 
@@ -97,12 +96,14 @@ Decoding has two modes, chosen from the headers:
   (libjpeg-turbo tests every byte). With one, a byte-wise path removes stuffing zeros and
   stops at a marker; past a marker the buffer is fed zeros that are counted, and a block
   that used any of them is an error.
-- **Fused lookup.** A 10-bit table per AC code maps the next bits to (bits consumed, run,
-  remaining size, value). When the codeword and its value bits together fit in 10 bits, the
-  entry holds the finished, sign-extended coefficient, and the symbol costs one lookup and
-  one shift. Otherwise the entry gives the code length and size, and the value comes from
-  the buffer with a branch-free `EXTEND`. Codes longer than 10 bits (rare by construction of
-  a Huffman code) go through the canonical `maxcode` walk.
+- **Fused lookup.** A 10-bit table per code maps the next bits to (total bits of the
+  symbol, run, value size, value). When the codeword and its value bits together fit in 10
+  bits, the entry holds the finished, sign-extended coefficient. Otherwise the value comes
+  from the buffer with a branch-free `EXTEND`. Either way the bit buffer's next state is
+  one lookup and one shift by the entry's low 6 bits; the value's extraction is off that
+  dependency chain, which is what bounds a Huffman decoder's speed. Codes longer than 10
+  bits are resolved without a loop: the canonical limits do not decrease with the length,
+  so the length is 11 plus the number of limits the 16-bit window has reached.
 - **Fused dequantization.** In strip mode each coefficient is multiplied by its quantizer
   as it is stored (in zig-zag order, so the table is read in step), and the decoder knows
   the position of the last nonzero coefficient without looking at the block.
@@ -113,11 +114,25 @@ Decoding has two modes, chosen from the headers:
 
 `idct.clv` is the reference arithmetic above, 8 columns at a time. Three variants compute
 the same function: full; **sparse**, when the last nonzero coefficient is among the first
-ten in zig-zag order, which keeps it in the top-left 4x4 (half the multiplies in each pass);
-and **DC-only**, a splat of one value. Dropping terms that are zero is exact in wrapping
-integer arithmetic, so the variants agree by construction, and the tests check it.
-libjpeg-turbo finds the same cases by OR-ing rows of every block; here the entropy decoder
-already knows.
+ten in zig-zag order, which keeps it in the top-left 4x4 (law `sparse_prefix`; about half
+the multiplies in each pass); and **DC-only**, a splat of one value. Dropping terms that
+are zero is exact in wrapping integer arithmetic, so the variants agree by construction,
+and the tests check it. libjpeg-turbo finds such cases by OR-ing rows of every block; here
+the entropy decoder already knows.
+
+**Signed products from unsigned multiplies.** The transform multiplies signed 16-bit lanes
+by constants into 32 bits. Clever's vectors have an unsigned widening multiply (`UMULL`)
+and no signed one, and a sign extension written with shuffles cost three or four
+instructions per input. Instead each input is biased, `x' = x ^ 0x8000`, and
+`c x = c x' - 32768 c` modulo 2^32 (law `bias_product`): a sum of products is the sum of
+unsigned products of biased inputs plus one constant, which seeds the accumulator. One
+`EOR` per input, one `UMLAL`/`UMULL` per product. The laws `bias_even`, `bias_odd_*`,
+`bias_sparse` (and `fdct_bias_*` for the encoder) check every accumulator constant against
+the signed form.
+
+**Output.** The samples leave pass 2 as columns; pairs of columns are packed into 16-bit
+lanes and zipped twice into rows of 8 bytes (12 instructions instead of a second 16-bit
+transpose and 8 narrowings).
 
 ### Upsampling and color
 
@@ -126,12 +141,29 @@ conversion in 16- and 32-bit lanes with the constants chosen so that every one o
 inputs gives `jdcolor.c`'s result (laws `ycc_r_exact`, `ycc_g_exact`, `ycc_b_exact`), and
 RGB/RGBA written through `interleave3`/`interleave4` (`ST3`/`ST4`).
 
-## Encoding **(plan)**
+## Encoding
 
-RGB/RGBA/gray input, quality 1..100, 4:4:4 / 4:2:2 / 4:2:0 / gray, optional restart
-interval. Color conversion, downsampling and the forward DCT in vectors; quantization by
-exact rounding division; Huffman coding with the standard tables into a 64-bit bit writer
-that stuffs 0xFF bytes eight at a time.
+RGB, RGBA or gray input, quality 1..100, 4:4:4 / 4:2:2 / 4:2:0, optional restart interval;
+baseline, Annex K tables, JFIF header. One MCU row at a time:
+
+1. `fillMcuRow`: rows are converted (16 pixels a step: `LD3`/`LD4`, unsigned widening
+   products, the three channels' high halves) into the Y strip and, for subsampled chroma,
+   into full-resolution rows that are extended to the block width and averaged in pairs or
+   2x2 squares with libjpeg's alternating bias. Rows below the image follow libjpeg's two
+   rules (the last row of a sampling group, then the last downsampled row).
+2. `fdctQuant`: the forward DCT in the lanes of 16-bit vectors (the transpose of the IDCT,
+   same biased products), then division by `8 q` with rounding as two high multiplies by
+   libjpeg's reciprocals, then the mask of nonzero coefficients in zig-zag order from one
+   64-byte table lookup (`lookup64` over the zero-test bytes) and `maskBits`.
+3. `encodeBlock`: the block coder walks the set bits of that mask (`ctz`), so a zero
+   coefficient costs nothing. **The bit writer has no branch per symbol**: it appends to a
+   4 KB buffer by storing the pending bits as 8 big-endian bytes and advancing by the whole
+   bytes among them; after each MCU `stuffCopy` moves the buffer to the output 16 bytes a
+   step, inserting the zero after each 0xFF (a step without one is a vector copy). The
+   first version flushed 32 bits behind a test and spent most of its time on that test's
+   mispredictions.
+4. Blocks an MCU has beyond its component's grid are libjpeg's dummy blocks (DC equal to
+   the previous block's, no AC): a zero difference and an EOB.
 
 ## Total on untrusted input
 
@@ -148,12 +180,15 @@ On valid input the output is libjpeg-turbo's. libjpeg-turbo also *recovers* from
 streams (it warns and decodes something); Clever rejects them. Every Clever-only rejection
 is one of these, and the differential fuzzer checks that:
 
-1. **Marker framing**: SOI first; only 0xFF fill bytes between segments; every segment
+1. **Marker framing**: SOI first; only 0xFF fill bytes between segments (and restart
+   markers, which some encoders write after the last interval and libjpeg-turbo skips); every segment
    length at least 2 and inside the data; exact lengths for DQT, DHT, SOF, DRI, SOS; EOI
    present. Bytes after EOI are ignored (cameras append thumbnails and MPF images there).
-2. **Tables**: DQT precision 0 or 1, quantizers nonzero; DHT classes and ids in range, at
-   most 256 symbols, no code oversubscribed or all ones, DC categories at most 15; a scan
-   may only name tables that were defined.
+2. **Tables**: DQT precision 0 or 1, quantizers nonzero (libjpeg-turbo accepts 0); DHT
+   classes and ids in range, at most 256 symbols, no code oversubscribed or all ones, DC
+   categories at most 15; a scan may only name tables that were defined, except that tables
+   0 and 1 default to the Annex K tables, as in libjpeg-turbo (Motion-JPEG frames carry no
+   DHT).
 3. **Frame**: one SOF, before any SOS; 8-bit samples; nonzero dimensions at most 65500
    (libjpeg's limit); 1 or 3 components with distinct ids; sampling factors 1..4 whose
    ratios are integral.
@@ -162,32 +197,92 @@ is one of these, and the differential fuzzer checks that:
    AC scans one component, `Ah` the previous `Al`, `Al <= 13`, first scans before
    refinements, DC before AC); at most 10 blocks per MCU; every component is covered by a
    sequential file's scans exactly once.
-5. **Entropy-coded data**: no invalid code, no run past coefficient 63, no EOB run past the
-   scan, no data consumed past a marker, no extra bytes before a marker; restart markers
-   exactly where and what they must be.
+5. **Entropy-coded data**: no invalid code (in a sequential scan that includes the symbols
+   0x10..0xE0, which libjpeg-turbo reads as EOB), no run past coefficient 63 or past a
+   progressive band (libjpeg-turbo stores such a coefficient at position 63), no EOB run
+   past the scan or a restart interval, no data consumed past a marker, no extra bytes
+   before a marker (libjpeg-turbo drops up to 7 of them silently, and warns about more);
+   restart markers exactly where and what they must be.
 6. **Not supported** (a distinct error): arithmetic coding, lossless and hierarchical
    frames, 12-bit samples, CMYK/YCCK, DNL.
 
-## What is proven, what is tested **(plan)**
+The fuzzer's tally shows which rules fire: of 20,000 mutated streams, 2,302 decoded
+identically in both, 11,830 were rejected by both, 5,084 were rejected by Clever where
+libjpeg-turbo warned and recovered, and 781 where libjpeg-turbo decoded silently (zero
+quantizers 429, unsupported frames 150, runs past the block 116, extra bytes 68, scan
+header order 10, EOBn symbols in sequential scans 7, progression 1). None was decoded by
+Clever and rejected by libjpeg-turbo, and no pair of decodes differed.
 
-Proven by the Clever kernel (`clever prove`, no `sorry`):
+## What is proven, what is tested
 
-- **Zig-zag**: the scan order and its inverse are mutually inverse permutations of 0..63.
-- **Huffman**: `EXTEND` (F.2.2.1) equals its branch-free form; a fused table entry's value
-  is the value the slow path extracts from the same bits; entries pack and unpack without
-  loss; canonical code assignment keeps codes below `2^len`.
-- **IDCT**: the regrouped products of `jidctint-neon.c` equal `jidctint.c`'s formulation;
-  the output stage's saturation equals a clamp to 0..255; the DC-only value is the full
-  transform of a DC-only block.
-- **Color**: the vector formulas equal `jdcolor.c`'s tables on all inputs; results are
-  bytes.
-- **Framing**: a checked segment lies inside the data and ends after it begins (the marker
-  walk terminates); big-endian fields round-trip.
+Proven by the Clever kernel (`clever prove`, no `sorry`, 50 laws):
 
-Tested, not proven: that the decoder implements ISO/IEC 10918-1; that vector code equals
-its lane-wise meaning (vector laws are outside the kernel's fragment); equality with
-libjpeg-turbo, which is what the corpus and the differential fuzzer check.
+| Law | File | Says |
+|---|---|---|
+| `zigzag_bijection`, `zigzag_is_figure_a6`, `zigzag_padding` | tables | the scan order and its inverse are mutually inverse permutations of 0..63; the order is the walk of Figure A.6; the 16 entries after it are 63 |
+| `enc_huff_is_canonical` | tables | the encoder's code table is the canonical code (Annex C) of the Annex K counts and symbols |
+| `extend_branch_free`, `extend_range` | bits | the branch-free `EXTEND` equals F.2.2.1's; its results are nonzero 16-bit coefficients |
+| `refill_fast_count`, `has_ff_exact` | bits | a fast refill adds 4..8 whole bytes and leaves 57..64 bits; the one-word 0xFF test is exact |
+| `fused_entry_sound` | huffdec | a fused entry's value is the value the unfused path extracts from the same bits |
+| `entry_fused_fields`, `entry_plain_fields` | huffdec | entries pack and unpack without loss |
+| `code_fits_table`, `limit_fits`, `canonical_prefix_free` | huffdec | a canonical code's entries lie inside the table; limits fit 16 bits; no longer code extends a shorter one (so the first length whose limit exceeds the window is the codeword's length) |
+| `segment_advances`, `segment_data_span`, `be16_bytes` | markers | a checked segment lies inside the data and ends after it begins (the marker walk terminates); big-endian fields |
+| `layout_sizes_fit` | decode | the workspace layout's sums stay below 2^40 for the largest frame |
+| `perr_is_error`, `error_code_roundtrip`, `size_not_error` | errors | the error encoding |
+| `bias_product`, `bias_even`, `bias_odd_0`, `bias_odd_3`, `bias_odd_12`, `bias_sparse` | idct | the unsigned-product form of every IDCT accumulator equals jidctint-neon.c's signed form; the sparse constants are the full ones with inputs 4..7 zero |
+| `output_stage` | idct | the output stage equals NEON's rounding shift saturated to a signed byte, plus 128: a clamp to 0..255 |
+| `sparse_prefix` | idct | the first ten zig-zag positions, and not the eleventh, are in the top-left 4x4 |
+| `fdct_bias_even`, `fdct_bias_p1/p3/p5/p7`, `fdct_bias_z3/z4`, `fdct_bias_constants` | fdct | the same for the forward DCT, in two-input pieces and the sums of their constants |
+| `abs_by_mask` | fdct | the quantizer's sign handling |
+| `ycc_r_exact`, `ycc_b_exact`, `ycc_g_exact`, `ycc_g_unsigned`, `ycc_offsets_bounded` | color | the vector formulas equal jdcolor.c's tables for every input; the offsets fit signed 16-bit lanes |
+| `rgb_ycc_range`, `rgb_ycc_gray` | encode | RGB→YCbCr gives samples; gray gives Y = v, Cb = Cr = 128 |
+| `quality_scale_range` | encode | the quality scaling cannot overflow |
+| `value_bits_roundtrip` | huffenc | the bits the encoder appends for a value are the ones `EXTEND` maps back to it |
+| `h2v1_is_sample`, `h2v2_is_sample`, `h2v2_edge_is_replication` | upsample | the triangle filters give samples; the edge rule is the general rule with the neighbor repeated |
 
-## Performance techniques **(plan)**
+**Not proven, tested instead:**
+- that the decoder implements ISO/IEC 10918-1 and the encoder writes a conforming stream;
+- that the vector code equals its lane-wise meaning (vector laws are outside the kernel's
+  fragment): the laws above are about the scalar formulas the vectors implement;
+- the reciprocal division of the quantizer (exhaustively checked outside the kernel for
+  every quantizer 1..255 and magnitude below 24,000);
+- equality with libjpeg-turbo.
 
-See BENCHMARKS.md for what each one bought and for the ones that were tried and not kept.
+The tests are byte-for-byte agreement with libjpeg-turbo on the generated corpus (RGB, RGBA
+and GRAY) and on 39,998 real files; 18,928 encodes compared with libjpeg-turbo's files; the
+differential fuzzers under ASan/UBSan; both wasm routes against libjpeg-turbo.
+
+## Tried and not kept, and what remains
+
+- **Sign extension by shuffles** (duplicate the lanes, arithmetic shift): LLVM formed
+  `SMULL` but kept a `TBL` and a `SHRN` per input. Replaced by the biased products.
+- **A flushing bit writer** (32 bits out behind a test): the test mispredicted on about a
+  third of the symbols; the branch-free writer made encoding 12–27% faster.
+- **Not done**: the encoder's Huffman stage still handles one coefficient at a time with
+  scalar code (libjpeg-turbo's NEON coder computes all 64 categories and value bits in
+  vectors first), and its color conversion uses 32-bit lanes throughout; this is where
+  libjpeg-turbo's encoder is still ahead (BENCHMARKS.md). Progressive decoding stores and
+  re-reads every coefficient and does not use the sparse IDCT.
+
+## What the compiler taught us
+
+- **An index expression with a call snapshots the array.** `info[slot(c, f)]` made the
+  compiler copy the 768-byte array before evaluating the (inline, pure) call, on every
+  access: 3,700 instructions per output row, 60% of the decode time of a small image.
+  Computing the index into a `val` first removes the copy.
+- **Fact-engine idioms.** A masked sum indexes a byte place without a check, but an array
+  needs the mask last (`(base + ((c & 3) << 3) + f) & 63`). A comparison on a variable
+  elsewhere in the function can keep a masked access of it from being proven; an early
+  `return` on the size and a mask at the access works. Values loaded from memory are
+  opaque, and a product of two variables is never proven: sizes use wrapping arithmetic
+  under a law that bounds them (`layout_sizes_fit`), and the final offset is guarded.
+- **Vector loops** are proven when the loop condition restates the whole range
+  (`i <= n && n - i >= 16 && o <= b.len && n <= b.len - o`); rounding `n` up with a mask
+  hides the bound. So rows are processed in exact steps of 16 with a scalar tail, and no
+  buffer needs slack for overruns.
+- **LLVM and unsigned widening multiplies**: `acc +% mulWideLo(a, c)` becomes `UMLAL`, but
+  `acc -% mulWideLo(a, c)` becomes a widen and an `MLA` by the negated constant rather than
+  `UMLSL`.
+- **Closed and small laws.** Table laws are `proof by decide` over a checking function; a
+  bit-vector law with four 16-bit inputs under constant multiplies can exceed the solver's
+  minute where the same statement split into two-input laws proves in a second.
