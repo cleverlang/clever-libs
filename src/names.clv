@@ -137,7 +137,7 @@ fun dnsMatch(pb: &Bytes, pp: U64, pn: U64, rb: &Bytes, rp: U64, rn: U64, role: U
   if (i == 0u64 && rd8(pb, pp) == 42u64 && pn > 0u64 && role != ROLE_PERMITTED) {
     i = 1u64
     var s = 0u64
-    for (k in 0u64 until 256u64) {
+    for (k in 0u64 until rn +% 1u64) {                  // rn <= 253 (dnsValid): one step per octet, then the end
       if (s < 2u64) {
         s = wcStep(s, if (j < rn) { rd8(rb, rp +% j) } else { 256u64 })
         if (s == 1u64) { j = j +% 1u64 }
