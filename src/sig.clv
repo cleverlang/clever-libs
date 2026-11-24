@@ -81,14 +81,20 @@ private fun isPss(b: &Bytes, p: U64, n: U64, hv: U64): Bool {
 private fun isMldsa(b: &Bytes, p: U64, n: U64, last: U64): Bool =
   n == 11u64 && bytesEq(b, p, A_MLDSA, 0u64, 10u64) && rd8(b, p +% 10u64) == last
 
+// sha*WithRSAEncryption with its parameters absent (RFC 4055 §5: NULL, and "implementations
+// MUST accept the parameters being absent as well as present"): the OID alone, last octet
+// `last`
+private fun rsaAbsent(b: &Bytes, p: U64, n: U64, last: U64): Bool =
+  n == 11u64 && bytesEq(b, p, A_RSA_SHA256, 0u64, 10u64) && rd8(b, p +% 10u64) == last
+
 // The signature algorithm whose AlgorithmIdentifier content is b[p, p + n)
 fun sigAlgOf(b: &Bytes, p: U64, n: U64): U64 =
   if (eqConst(b, p, n, A_ED25519)) { SIG_ED25519 }
   else if (eqConst(b, p, n, A_ECDSA_SHA256)) { SIG_ECDSA_SHA256 }
   else if (eqConst(b, p, n, A_ECDSA_SHA384)) { SIG_ECDSA_SHA384 }
-  else if (eqConst(b, p, n, A_RSA_SHA256)) { SIG_RSA_PKCS1_SHA256 }
-  else if (eqConst(b, p, n, A_RSA_SHA384)) { SIG_RSA_PKCS1_SHA384 }
-  else if (eqConst(b, p, n, A_RSA_SHA512)) { SIG_RSA_PKCS1_SHA512 }
+  else if (eqConst(b, p, n, A_RSA_SHA256) || rsaAbsent(b, p, n, 0x0bu64)) { SIG_RSA_PKCS1_SHA256 }
+  else if (eqConst(b, p, n, A_RSA_SHA384) || rsaAbsent(b, p, n, 0x0cu64)) { SIG_RSA_PKCS1_SHA384 }
+  else if (eqConst(b, p, n, A_RSA_SHA512) || rsaAbsent(b, p, n, 0x0du64)) { SIG_RSA_PKCS1_SHA512 }
   else if (isPss(b, p, n, 1u64)) { SIG_RSA_PSS_SHA256 }
   else if (isPss(b, p, n, 2u64)) { SIG_RSA_PSS_SHA384 }
   else if (isPss(b, p, n, 3u64)) { SIG_RSA_PSS_SHA512 }

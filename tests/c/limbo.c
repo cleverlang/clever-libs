@@ -10,9 +10,10 @@ int main(int argc, char **argv) {
     if (!xfile_open(&f, argv[argc - 1])) return 2;
     long right = 0, wrong = 0, skipped = 0;
     static uint8_t pending[512];
+    static uint64_t work[8192];
     while (xnext(&f, &c)) {
         uint64_t r = x509_verify(c.chain, c.chain_len, c.anchors, c.anchors_len, (const uint8_t *)c.host, c.host_len,
-                                 c.time, c.purpose, pending, sizeof pending);
+                                 c.time, c.purpose, pending, sizeof pending, work);
         int got = r == 0;
         printf("%s %d %d %llu %d\n", c.id, c.expected, got, (unsigned long long)r, c.skip);
         if (c.skip) skipped++;

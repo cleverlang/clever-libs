@@ -50,54 +50,71 @@ fun montN0(n0: U64): U64 {
   0u64 -% x
 }
 
-// r = a * b / R mod n (all below n, nl limbs; R = 2^(64 nl))
+// r = a * b / R mod n (all below n, nl limbs; R = 2^(64 nl)): finely integrated operand
+// scanning (FIOS): one pass per limb of b adds a * b_i and m * n and shifts down a limb,
+// with two carry chains, so t is read and written once per limb product. The dispatch
+// gives the 2048- and 4096-bit cases loops of constant length, which the C compiler
+// unrolls.
 fun montMul(r: &mut Array<U64, 128>, a: &Array<U64, 128>, b: &Array<U64, 128>, n: &Array<U64, 128>, n0: U64, nl: U64) {
+  if (nl == 32u64) { montCore(r, a, b, n, n0, 32u64) }
+  else if (nl == 64u64) { montCore(r, a, b, n, n0, 64u64) }
+  else if (nl == 48u64) { montCore(r, a, b, n, n0, 48u64) }
+  else { montCore(r, a, b, n, n0, if (nl > 128u64) { 128u64 } else if (nl == 0u64) { 1u64 } else { nl }) }
+}
+
+inline fun montCore(r: &mut Array<U64, 128>, a: &Array<U64, 128>, b: &Array<U64, 128>, n: &Array<U64, 128>, n0: U64, k: U64) {
   var t: Array<U64, 130> = [0; 130]
-  val k = if (nl > 128u64) { 128u64 } else { nl }
-  for (i in 0u64 until k) {
-    val bi = b[((i) & 127u64)].toU128()
-    var c = 0u128
-    for (j in 0u64 until k) {
-      val x = a[((j) & 127u64)].toU128() *% bi +% t[((j) & 127u64)].toU128() +% c
-      t[((j) & 127u64)] = x.truncU64()
-      c = x >> 64
+  val kk = if (k > 128u64) { 128u64 } else { k }
+  val n0w = n[0].toU128()
+  val a0 = a[0].toU128()
+  for (i in 0u64 until kk) {
+    {
+      val bi = b[i & 127u64].toU128()
+      val x0 = a0 *% bi +% t[0].toU128()
+      val m = (x0.truncU64() *% n0).toU128()
+      val y0 = m *% n0w +% (x0 & 0xFFFFFFFFFFFFFFFFu128)
+      var c1 = x0 >> 64
+      var c2 = y0 >> 64
+      for (j in 1u64 until kk) {
+        {
+          val x = a[j & 127u64].toU128() *% bi +% t[j & 127u64].toU128() +% c1
+          c1 = x >> 64
+          val y = m *% n[j & 127u64].toU128() +% (x & 0xFFFFFFFFFFFFFFFFu128) +% c2
+          c2 = y >> 64
+          t[(j -% 1u64) & 127u64] = y.truncU64()
+        }
+      }
+      val z = t[kk].toU128() +% c1 +% c2
+      t[(kk -% 1u64) & 127u64] = z.truncU64()
+      t[kk] = (z >> 64).truncU64()
     }
-    val top = t[k].toU128() +% c
-    t[k] = top.truncU64()
-    t[k +% 1u64] = (top >> 64).truncU64()
-    val m = (t[0] *% n0).toU128()
-    var d = (m *% n[0].toU128() +% t[0].toU128()) >> 64
-    for (j in 1u64 until k) {
-      val x = m *% n[((j) & 127u64)].toU128() +% t[((j) & 127u64)].toU128() +% d
-      t[((j -% 1u64) & 127u64)] = x.truncU64()
-      d = x >> 64
-    }
-    val y = t[k].toU128() +% d
-    t[((k -% 1u64) & 127u64)] = y.truncU64()
-    t[k] = t[k +% 1u64] +% (y >> 64).truncU64()
   }
   // t < 2n: subtract n once if t >= n
-  var ge = t[k] != 0u64
+  var ge = t[kk] != 0u64
   if (!ge) {
     ge = true
     var decided = false
-    for (jj in 0u64 until k) {
-      val j = k -% 1u64 -% jj
-      if (!decided && t[((j) & 127u64)] != n[((j) & 127u64)]) {
-        decided = true
-        ge = t[((j) & 127u64)] > n[((j) & 127u64)]
+    for (jj in 0u64 until kk) {
+      {
+        val j = (k -% 1u64 -% jj) & 127u64
+        if (!decided && t[j] != n[j & 127u64]) {
+          decided = true
+          ge = t[j] > n[j & 127u64]
+        }
       }
     }
   }
   if (ge) {
     var br = false
-    for (j in 0u64 until k) {
-      val (v, o) = subBorrow(t[((j) & 127u64)], n[((j) & 127u64)], br)
-      r[((j) & 127u64)] = v
-      br = o
+    for (j in 0u64 until kk) {
+      {
+        val (v, o) = subBorrow(t[j], n[j & 127u64], br)
+        r[j & 127u64] = v
+        br = o
+      }
     }
   } else {
-    for (j in 0u64 until k) { r[((j) & 127u64)] = t[((j) & 127u64)] }
+    for (j in 0u64 until kk) { r[j & 127u64] = t[j] }
   }
 }
 
