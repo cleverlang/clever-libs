@@ -117,8 +117,14 @@ that needs more than 256 steps (possible only with chains of pointers to pointer
 `E_POINTER`.
 
 Compression is accepted in the RDATA of the RFC 1035 types only (NS, CNAME, SOA, PTR,
-MX; RFC 3597 §4). In the RDATA of every other type (SRV, RRSIG, NSEC, SVCB, ...) a pointer
+MX, and the obsolete MD, MF, MB, MG, MR, MINFO, each read as its name(s); RFC 3597 §4). In the RDATA of every other type (SRV, RRSIG, NSEC, SVCB, ...) a pointer
 is `E_COMPRESSED`.
+
+This departs from a SHOULD of RFC 3597 §4. That section says receivers should also
+decompress names in RP, AFSDB, RT, SIG, PX, NXT, NAPTR and SRV. clever-dns refuses a pointer
+in SRV, as said above, and reads the other seven as opaque. A compressed name in them is kept
+as its wire octets and is not followed, so their RDATA is neither expanded nor lowercased,
+and the encoder copies it verbatim.
 
 ### 3.3 Canonical names (RFC 4034 §6.1)
 
