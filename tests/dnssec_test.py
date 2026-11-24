@@ -145,11 +145,12 @@ def mutate(r, w, kind):
 
 
 def run(cases, binp):
+    cmd = binp if isinstance(binp, list) else [binp]
     data = b""
     for m, k, d, now in cases:
         for b in (m, k, d, struct.pack("<I", now)):
             data += struct.pack("<I", len(b)) + b
-    p = subprocess.run([binp], input=data, capture_output=True)
+    p = subprocess.run(cmd, input=data, capture_output=True)
     if p.returncode:
         sys.stderr.write(p.stderr.decode()[-3000:])
         raise SystemExit("dnssec driver exited %d" % p.returncode)
@@ -222,6 +223,8 @@ def main():
         except Exception as ex:      # noqa: BLE001
             print("dnspython rejects case %d: %s" % (len(cases), ex))
     bins = [os.path.join(ROOT, "out/test/dnssec")] + ([os.path.join(ROOT, "out/test/dnssec-san")] if "--san" in a else [])
+    for w in (a[a.index("--wasm") + 1].split(",") if "--wasm" in a else []):
+        bins.append(["node", "--no-maglev", os.path.join(HERE, "wasm", "drivers.mjs"), "dnssec", w])
     bad = 0
     for b in bins:
         got = run(cases, b)
@@ -231,8 +234,8 @@ def main():
                 if g.get(k_) != v:
                     bad += 1
                     if bad <= 10:
-                        print("%s: case %d (%s): %s = %s, want %d\n  line: %s\n  msg: %s" % (os.path.basename(b), i, kind, k_, g.get(k_), v, got[i][:200], cases[i][0].hex()))
-        print("%s: %d DNSSEC cases, %d checks, %d wrong" % (os.path.basename(b), len(cases), sum(len(e) for _, e in expect), bad))
+                        print("%s: case %d (%s): %s = %s, want %d\n  line: %s\n  msg: %s" % (os.path.basename(b if isinstance(b, str) else b[-1]), i, kind, k_, g.get(k_), v, got[i][:200], cases[i][0].hex()))
+        print("%s: %d DNSSEC cases, %d checks, %d wrong" % (os.path.basename(b if isinstance(b, str) else b[-1]), len(cases), sum(len(e) for _, e in expect), bad))
     sys.exit(1 if bad else 0)
 
 

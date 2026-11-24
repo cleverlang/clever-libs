@@ -148,8 +148,10 @@ def main():
             cases.append((an, ch, want, mut))
     data = b"".join(struct.pack("<I", len(x)) + x for an, ch, _, _ in cases for x in (an, ch, struct.pack("<I", NOW)))
     bad = 0
-    for b in ["out/test/chain"] + (["out/test/chain-san"] if "--san" in a else []):
-        p = subprocess.run([os.path.join(ROOT, b)], input=data, capture_output=True)
+    bins = ["out/test/chain"] + (["out/test/chain-san"] if "--san" in a else [])
+    bins += [["node", "--no-maglev", os.path.join(ROOT, "tests/wasm/drivers.mjs"), "chain", w] for w in (a[a.index("--wasm") + 1].split(",") if "--wasm" in a else [])]
+    for b in bins:
+        p = subprocess.run([os.path.join(ROOT, b)] if isinstance(b, str) else b, input=data, capture_output=True)
         if p.returncode:
             raise SystemExit("%s exited %d: %s" % (b, p.returncode, p.stderr.decode()[-2000:]))
         got = p.stdout.decode().split("\n")
@@ -158,7 +160,7 @@ def main():
                 bad += 1
                 if bad <= 8:
                     print("%s: case %d (%s): got %s, want %d" % (b, i, mut, got[i], want))
-        print("%s: %d chains, %d wrong" % (os.path.basename(b), len(cases), bad))
+        print("%s: %d chains, %d wrong" % (os.path.basename(b if isinstance(b, str) else b[-1]), len(cases), bad))
     sys.exit(1 if bad else 0)
 
 

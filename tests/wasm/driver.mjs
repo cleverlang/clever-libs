@@ -14,7 +14,8 @@ const ex = new WebAssembly.Instance(mod, imports).exports;
 const base = Math.ceil(Number(ex.__heap_base?.value ?? 65536) / 64) * 64;
 const C = 64, IDX = 8224, NB = 256;
 const msgAt = base + C, idxAt = msgAt + 65536 + 2 * C, nbAt = idxAt + IDX + 2 * C;
-const need = Math.ceil((nbAt + NB + C) / 65536) - ex.memory.buffer.byteLength / 65536;
+const encAt = nbAt + NB + 2 * C, idx2At = encAt + 70000 + C, nb2At = idx2At + IDX + C;
+const need = Math.ceil((nb2At + NB + C) / 65536) - ex.memory.buffer.byteLength / 65536;
 if (need > 0) ex.memory.grow(need);
 
 const all = readFileSync(0);
@@ -51,6 +52,20 @@ while (at + 4 <= all.length) {
       names.push(w >> 63n ? "ERR" : Buffer.from(mm.subarray(nbAt, nbAt + Number(w))).toString("hex"));
     }
     parts.push("N " + names.join(":"));
+    // the encoder's round trip: the same records, owners and order
+    const el = BigInt.asUintN(64, ex.dns_encode(encAt, 70000n, msgAt, BigInt(n), idxAt, BigInt(IDX)));
+    const c2 = el >> 63n ? -1n : BigInt.asUintN(64, ex.dns_parse(encAt, el, idx2At, BigInt(IDX)));
+    let rt = c2 === r;
+    const mm = new Uint8Array(ex.memory.buffer);
+    for (let i = 0; rt && i < cnt; i++) {
+      const a = idxAt + 32 + 16 * i, b = idx2At + 32 + 16 * i;
+      for (let k = 2; k < 6; k++) if (mm[a + k] !== mm[b + k]) rt = false;
+      for (let k = 8; k < 12; k++) if (mm[a + k] !== mm[b + k]) rt = false;
+      const w = BigInt.asUintN(64, ex.dns_name_read(encAt, el, BigInt(mm[b] | (mm[b + 1] << 8)), nb2At, BigInt(NB), 1));
+      const m3 = new Uint8Array(ex.memory.buffer);
+      if (w >> 63n || Buffer.from(m3.subarray(nb2At, nb2At + Number(w))).toString("hex") !== names[i]) rt = false;
+    }
+    if (!rt) parts.push("ROUNDTRIP-FAILED");
   }
   out.push(parts.join(" "));
 }

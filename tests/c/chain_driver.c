@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "clever_dns.h"
-static uint8_t work[196608];
+static uint8_t work[196608], i0[8224], i1[8224], i2[8224];
 static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 static uint8_t *rd(uint32_t *n) {
   uint8_t h[4];
@@ -20,7 +20,7 @@ int main(void) {
     uint8_t *a = rd(&an);
     if (!a) break;
     uint8_t *c = rd(&cn), *t = rd(&tn);
-    printf("%llu\n", (unsigned long long)dns_chain_verify(a, an, c, cn, le32(t), work, sizeof work));
+    printf("%llu\n", (unsigned long long)dns_chain_verify(a, an, c, cn, le32(t), work, sizeof work, i0, sizeof i0, i1, sizeof i1, i2, sizeof i2));
     free(a); free(c); free(t);
   }
   return 0;

@@ -161,68 +161,83 @@ fun dataCount(x: &Bytes, sec: U64): U64 {
   k
 }
 
+const FINAL: U64 = 0x100000000u64
+
+// One zone z of the chain: its DNSKEY response (segment 2z) parsed into kx and trusted
+// from the DS source (the anchors with index dsx when dsSeg is all ones, else that segment
+// of the chain), then the next segment parsed into fx and verified by the zone's keys.
+// V_OK to go on (fx is then the next DS source), FINAL | the result after the final
+// response, or a failure.
+fun zoneStep(anchors: &Bytes, chain: &Bytes, dsSeg: U64, dsx: &Bytes, z: U64, ns: U64, kx: &mut Bytes, fx: &mut Bytes,
+    now: U64, w: &mut Bytes, budget: &mut Array<U64, 1>, zk: &mut Array<U64, 1>): U64 {
+  val ks = segment(chain, 2u64 *% z)
+  if (ks == 0xFFFFFFFFFFFFFFFFu64) { return V_MALFORMED }
+  val ka = ks >> 32
+  val kl = ks & 0xFFFFFFFFu64
+  if (ka > chain.len || kl > chain.len - ka) { return V_MALFORMED }
+  if (isErr(parseMsg(chain.sub(ka, kl), kx))) { return V_MALFORMED }
+  val t = if (dsSeg == 0xFFFFFFFFFFFFFFFFu64) {
+    trustKeys(anchors, dsx, chain.sub(ka, kl), kx, now, w, budget, zk)
+  } else {
+    val da = dsSeg >> 32
+    val dl = dsSeg & 0xFFFFFFFFu64
+    if (da > chain.len || dl > chain.len - da) { return V_MALFORMED }
+    trustKeys(chain.sub(da, dl), dsx, chain.sub(ka, kl), kx, now, w, budget, zk)
+  }
+  if (t != V_OK) { return t }
+  val next = segment(chain, 2u64 *% z +% 1u64)
+  if (next == 0xFFFFFFFFFFFFFFFFu64) { return V_MALFORMED }
+  val na = next >> 32
+  val nl = next & 0xFFFFFFFFu64
+  if (na > chain.len || nl > chain.len - na) { return V_MALFORMED }
+  if (isErr(parseMsg(chain.sub(na, nl), fx))) { return V_MALFORMED }
+  if (2u64 *% z +% 2u64 == ns) {
+    // the final response: its answer and authority sections; with no answer, the denial
+    // its authority section proves for the question
+    val a = verifySection(chain.sub(na, nl), fx, 1u64, chain.sub(ka, kl), kx, zk[0], now, w, budget)
+    if (a != V_OK && a != V_WILDCARD) { return FINAL | a }
+    val b = verifySection(chain.sub(na, nl), fx, 2u64, chain.sub(ka, kl), kx, zk[0], now, w, budget)
+    if (b != V_OK && b != V_WILDCARD) { return FINAL | b }
+    if (dataCount(fx, 1u64) == 0u64) {
+      if (ixRd16(fx, 4u64) != 1u64) { return FINAL | V_NO_PROOF }
+      var q: Array<U8, 256> = [0; 256]
+      if (nameCopyArr(q, chain.sub(na, nl), ixRd16(fx, 20u64)) == 0u64) { return FINAL | V_MALFORMED }
+      var n3 = false
+      for (i in 0u64 until MAX_RR) {
+        if (i >= recCount(fx)) { break }
+        if (recType(fx, i) == T_NSEC3 && recSection(fx, i) == 2u64) { n3 = true }
+      }
+      val qt = ixRd16(fx, 24u64)
+      return FINAL | (if (n3) { nsec3Proof(chain.sub(na, nl), fx, q, qt) } else { nsecProof(chain.sub(na, nl), fx, q, qt) })
+    }
+    return FINAL | (if (a == V_WILDCARD || b == V_WILDCARD) { V_WILDCARD } else { V_OK })
+  }
+  // the child's DS response, verified by this zone's keys, becomes the DS source
+  val d = verifySection(chain.sub(na, nl), fx, 1u64, chain.sub(ka, kl), kx, zk[0], now, w, budget)
+  if (d != V_OK) { return d }
+  if (dataCount(fx, 1u64) == 0u64) { return V_NO_PROOF }
+  V_OK
+}
+
 // Validate the chain (see above): V_OK when the final response's answer section (and its
-// authority section's signed records) verify from the anchors
-fun chainVerify(anchors: &Bytes, chain: &Bytes, now: U64, w: &mut Bytes): U64 {
+// authority section's signed records) verify from the anchors. i0, i1, i2: index buffers
+// of IDX_LEN octets each (the caller's, so the stack stays small): the DS source's and the
+// next segment's alternate between i0 and i2, the zone's DNSKEY response's is i1.
+fun chainVerify(anchors: &Bytes, chain: &Bytes, now: U64, w: &mut Bytes, i0: &mut Bytes, i1: &mut Bytes, i2: &mut Bytes): U64 {
   if (anchors.len > MAX_MSG) { return V_MALFORMED }
+  if (i0.len < IDX_LEN || i1.len < IDX_LEN || i2.len < IDX_LEN) { return V_WORK }
   val ns = segmentCount(chain)
   if (ns < 2u64 || (ns & 1u64) != 0u64 || ns > 2u64 *% MAX_ZONES) { return V_MALFORMED }
-  var ax: Array<U8, 8224> = [0; 8224]     // the trusted DS source's index
-  var kx: Array<U8, 8224> = [0; 8224]     // the current zone's DNSKEY response's index
-  var fx: Array<U8, 8224> = [0; 8224]     // the next segment's index
-  if (isErr(parseMsg(anchors, ax))) { return V_MALFORMED }
+  if (isErr(parseMsg(anchors, i0))) { return V_MALFORMED }
   var budget: Array<U64, 1> = [CHAIN_BUDGET]
   var zk: Array<U64, 1> = [0; 1]
   var dsSeg = 0xFFFFFFFFFFFFFFFFu64        // the DS source: the anchors, or a segment
   for (z in 0u64 until MAX_ZONES) {
-    val ks = segment(chain, 2u64 *% z)
-    if (ks == 0xFFFFFFFFFFFFFFFFu64) { return V_MALFORMED }
-    val ka = ks >> 32
-    val kl = ks & 0xFFFFFFFFu64
-    if (ka > chain.len || kl > chain.len - ka) { return V_MALFORMED }
-    if (isErr(parseMsg(chain.sub(ka, kl), kx))) { return V_MALFORMED }
-    val t = if (dsSeg == 0xFFFFFFFFFFFFFFFFu64) {
-      trustKeys(anchors, ax, chain.sub(ka, kl), kx, now, w, budget, zk)
-    } else {
-      val da = dsSeg >> 32
-      val dl = dsSeg & 0xFFFFFFFFu64
-      if (da > chain.len || dl > chain.len - da) { return V_MALFORMED }
-      trustKeys(chain.sub(da, dl), ax, chain.sub(ka, kl), kx, now, w, budget, zk)
-    }
-    if (t != V_OK) { return t }
-    val next = segment(chain, 2u64 *% z +% 1u64)
-    if (next == 0xFFFFFFFFFFFFFFFFu64) { return V_MALFORMED }
-    val na = next >> 32
-    val nl = next & 0xFFFFFFFFu64
-    if (na > chain.len || nl > chain.len - na) { return V_MALFORMED }
-    if (isErr(parseMsg(chain.sub(na, nl), fx))) { return V_MALFORMED }
-    if (2u64 *% z +% 2u64 == ns) {
-      // the final response: its answer and authority sections; with no answer, the
-      // denial its authority section proves for the question
-      val a = verifySection(chain.sub(na, nl), fx, 1u64, chain.sub(ka, kl), kx, zk[0], now, w, budget)
-      if (a != V_OK && a != V_WILDCARD) { return a }
-      val b = verifySection(chain.sub(na, nl), fx, 2u64, chain.sub(ka, kl), kx, zk[0], now, w, budget)
-      if (b != V_OK && b != V_WILDCARD) { return b }
-      if (dataCount(fx, 1u64) == 0u64) {
-        if (ixRd16(fx, 4u64) != 1u64) { return V_NO_PROOF }
-        var q: Array<U8, 256> = [0; 256]
-        if (nameCopyArr(q, chain.sub(na, nl), ixRd16(fx, 20u64)) == 0u64) { return V_MALFORMED }
-        var n3 = false
-        for (i in 0u64 until MAX_RR) {
-          if (i >= recCount(fx)) { break }
-          if (recType(fx, i) == T_NSEC3 && recSection(fx, i) == 2u64) { n3 = true }
-        }
-        val qt = ixRd16(fx, 24u64)
-        return if (n3) { nsec3Proof(chain.sub(na, nl), fx, q, qt) } else { nsecProof(chain.sub(na, nl), fx, q, qt) }
-      }
-      return if (a == V_WILDCARD || b == V_WILDCARD) { V_WILDCARD } else { V_OK }
-    }
-    // the child's DS response, verified by this zone's keys, becomes the DS source
-    val d = verifySection(chain.sub(na, nl), fx, 1u64, chain.sub(ka, kl), kx, zk[0], now, w, budget)
-    if (d != V_OK) { return d }
-    if (dataCount(fx, 1u64) == 0u64) { return V_NO_PROOF }
-    ax = fx
-    dsSeg = next
+    val r = if ((z & 1u64) == 0u64) { zoneStep(anchors, chain, dsSeg, i0, z, ns, i1, i2, now, w, budget, zk) }
+      else { zoneStep(anchors, chain, dsSeg, i2, z, ns, i1, i0, now, w, budget, zk) }
+    if ((r & FINAL) != 0u64) { return r & 0xFFFFFFFFu64 }
+    if (r != V_OK) { return r }
+    dsSeg = segment(chain, 2u64 *% z +% 1u64)
   }
   V_MALFORMED
 }

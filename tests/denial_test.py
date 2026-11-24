@@ -244,9 +244,10 @@ def main():
         for b in (m, qw, struct.pack("<I", t)):
             data += struct.pack("<I", len(b)) + b
     bins = ["out/test/denial"] + (["out/test/denial-san"] if "--san" in a else [])
+    bins += [["node", "--no-maglev", os.path.join(ROOT, "tests/wasm/drivers.mjs"), "denial", w] for w in (a[a.index("--wasm") + 1].split(",") if "--wasm" in a else [])]
     bad = 0
     for b in bins:
-        p = subprocess.run([os.path.join(ROOT, b)], input=data, capture_output=True)
+        p = subprocess.run([os.path.join(ROOT, b)] if isinstance(b, str) else b, input=data, capture_output=True)
         if p.returncode:
             raise SystemExit("%s exited %d: %s" % (b, p.returncode, p.stderr.decode()[-2000:]))
         got = p.stdout.decode().split("\n")
@@ -257,8 +258,8 @@ def main():
             if got[i] != str(want):
                 bad += 1
                 if bad <= 8:
-                    print("%s: case %d %s %s: got %s, want %d\n  %s" % (b, i, q, dns.rdatatype.to_text(t), got[i], want, m.hex()))
-        print("%s: %d denial cases (%s), %d wrong" % (os.path.basename(b), len(cases),
+                    print("%s: case %d %s %s: got %s, want %d\n  %s" % (b if isinstance(b, str) else b[-1], i, q, dns.rdatatype.to_text(t), got[i], want, m.hex()))
+        print("%s: %d denial cases (%s), %d wrong" % (os.path.basename(b if isinstance(b, str) else b[-1]), len(cases),
               ", ".join("%s %d" % ({50: "no proof", 51: "insecure", 52: "nxdomain", 53: "nodata"}[k], v) for k, v in sorted(kinds.items())), bad))
     sys.exit(1 if bad else 0)
 
