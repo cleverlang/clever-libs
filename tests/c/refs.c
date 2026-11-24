@@ -71,7 +71,10 @@ static void cares_line(const uint8_t *m, size_t n, FILE *o) {
     for (size_t i = 0; i < ares_dns_record_rr_cnt(rec, secs[s]); i++) {
       const ares_dns_rr_t *rr = ares_dns_record_rr_get_const(rec, secs[s], i);
       if (ares_dns_rr_get_type(rr) == ARES_REC_TYPE_OPT) continue;
-      fprintf(o, " %d:,%u,%u,%u,", s + 1, (unsigned)ares_dns_rr_get_type(rr), (unsigned)ares_dns_rr_get_class(rr), (unsigned)ares_dns_rr_get_ttl(rr));
+      /* types c-ares does not parse come back as RAW_RR, keeping the wire type */
+      unsigned t = (unsigned)ares_dns_rr_get_type(rr);
+      if (t == ARES_REC_TYPE_RAW_RR) t = ares_dns_rr_get_u16(rr, ARES_RR_RAW_RR_TYPE);
+      fprintf(o, " %d:,%u,%u,%u,", s + 1, t, (unsigned)ares_dns_rr_get_class(rr), (unsigned)ares_dns_rr_get_ttl(rr));
     }
   }
   fprintf(o, "\n");
