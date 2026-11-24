@@ -185,6 +185,7 @@ typedef struct {
     const uint8_t *content; size_t len;
     uint8_t *own;                 /* replaced content (primitive) */
     int nonmin, indef;            /* length encoding mutations */
+    int dead;                     /* deleted: never picked again */
 } node;
 static node nd[MAXN];
 static int nn;
@@ -203,7 +204,7 @@ static int parse(const uint8_t *b, size_t n, int parent) {
         else return -2;
         if (cl > n - at - hl) return -2;
         int i = nn++;
-        nd[i] = (node){tag, parent, -1, -1, b + at + hl, cl, NULL, 0, 0};
+        nd[i] = (node){tag, parent, -1, -1, b + at + hl, cl, NULL, 0, 0, 0};
         if (last >= 0) nd[last].next = i; else first = i;
         last = i;
         if ((tag & 0x20) && cl > 0) {
@@ -253,7 +254,7 @@ static void set_content(int i, const uint8_t *p, size_t n) {
 static const char *mutate_tree(int root) {
     if (nn <= 1) return "none";
     int i = 1 + pick(nn - 1);
-    if (nd[i].parent < 0 && nd[i].first < 0) return "none";
+    if (nd[i].dead || (nd[i].parent < 0 && nd[i].first < 0)) return "none";
     switch (pick(14)) {
     case 0: {   /* flip a bit of a primitive's content */
         if ((nd[i].tag & 0x20) || nd[i].len == 0) return "none";
@@ -267,7 +268,8 @@ static const char *mutate_tree(int root) {
         int *link = p >= 0 ? &nd[p].first : NULL;
         if (!link) return "none";
         while (*link >= 0 && *link != i) link = &nd[*link].next;
-        if (*link == i) *link = nd[i].next;
+        if (*link != i) return "none";
+        *link = nd[i].next; nd[i].dead = 1;
         return "delete"; }
     case 4: {   /* duplicate */
         if (nn >= MAXN) return "none";
@@ -291,13 +293,18 @@ static const char *mutate_tree(int root) {
         return "truncate"; }
     case 8: {   /* trailing NULL inside a constructed element */
         if (!(nd[i].tag & 0x20) || nn >= MAXN) return "none";
-        int j = nn++; nd[j] = (node){0x05, i, -1, -1, (const uint8_t *)"", 0, NULL, 0, 0};
-        int *link = &nd[i].first; while (*link >= 0) link = &nd[*link].next; *link = j;
+        int j = nn++; nd[j] = (node){0x05, i, -1, -1, (const uint8_t *)"", 0, NULL, 0, 0, 0};
+        int *link = &nd[i].first; int guard = 0;
+        while (*link >= 0 && guard++ < MAXN) link = &nd[*link].next;
+        if (*link >= 0) return "none";
+        *link = j;
         return "trailing-element"; }
     case 9: {   /* swap with the next sibling */
         int j = nd[i].next, p = nd[i].parent;
         if (j < 0 || p < 0) return "none";
-        int *link = &nd[p].first; while (*link != i) link = &nd[*link].next;
+        int *link = &nd[p].first;
+        while (*link >= 0 && *link != i) link = &nd[*link].next;
+        if (*link != i) return "none";
         nd[i].next = nd[j].next; nd[j].next = i; *link = j;
         return "swap"; }
     case 10: nd[i].indef = 1; return "indefinite";
