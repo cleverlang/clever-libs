@@ -3,13 +3,17 @@
 //
 //   decbench ROUNDS MS FILE...
 //
-// For each file and decoder: ROUNDS rounds, each decoding repeatedly for MS milliseconds;
-// the best round's time per decode. Decoders take turns within a round. Output buffers are
-// allocated once; Clever's workspace too (its API takes one); libjpeg-turbo and the Rust
-// crates allocate their own working memory inside each call, as their APIs do. Every
-// decoder's result is checked before timing: Clever's must equal libjpeg-turbo's bytes.
-// Prints one line a file: megapixels, then for each decoder MP/s, and the time ratios
-// other/clever (above 1: Clever is faster).
+// For each file: ROUNDS rounds; in a round every decoder decodes repeatedly for MS
+// milliseconds, and the order of the decoders rotates from round to round. Reported: each
+// decoder's MEDIAN time per decode over the rounds (as MP/s), and for each other decoder the
+// MEDIAN over the rounds of that round's time ratio other/clever (above 1: Clever is
+// faster). Output buffers are allocated once; Clever's workspace too (its API takes one);
+// libjpeg-turbo and the Rust crates allocate their own working memory inside each call, as
+// their APIs do.
+// Every decoder's pixels are checked before timing: Clever's must equal libjpeg-turbo's
+// bytes; zune-jpeg's and jpeg-decoder's (other IDCTs and upsampling filters) must have the
+// same size and differ from libjpeg-turbo's by at most MAX_DIFF in any sample, or the
+// decoder is not timed for that file. The largest difference is printed (d=).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +28,11 @@ size_t zune_decode(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, uint3
 size_t jpegdec_decode(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, uint32_t *w, uint32_t *h);
 #endif
 
+#define MAX_DIFF 24
+#define MAX_ROUNDS 512
+static int cmp_d(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+static double median(double *v, int n) { double t[MAX_ROUNDS]; memcpy(t, v, n * sizeof *t); qsort(t, n, sizeof *t, cmp_d); return n & 1 ? t[n / 2] : 0.5 * (t[n / 2 - 1] + t[n / 2]); }
+static int max_diff(const uint8_t *a, const uint8_t *b, size_t n) { int m = 0; for (size_t i = 0; i < n; i++) { int d = abs(a[i] - b[i]); if (d > m) m = d; } return m; }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
 typedef struct { struct jpeg_error_mgr pub; jmp_buf jb; } errmgr;
@@ -82,15 +91,19 @@ int main(int argc, char **argv) {
     size_t tr = turbo_decode(src, n, o_turbo, on, gray);
     if (clever_jpeg_is_error(cr) || tr != on || memcmp(o_clever, o_turbo, on)) { printf("FAIL %s: clever and libjpeg-turbo differ\n", argv[a]); return 1; }
     enum { ND = 4 };
-    double best[ND]; for (int d = 0; d < ND; d++) best[d] = 1e30;
-    int have[ND] = { 1, 1, 0, 0 };
+    static double t[ND][MAX_ROUNDS];
+    int have[ND] = { 1, 1, 0, 0 }, diff[ND] = { 0, 0, -1, -1 };
 #ifdef WITH_RUST
-    uint32_t rw, rh;
-    have[2] = zune_decode(src, n, o_rust, on, &rw, &rh) == on;
-    have[3] = jpegdec_decode(src, n, o_rust, on, &rw, &rh) == on;
+    uint32_t rw = 0, rh = 0;
+    memset(o_rust, 0, on);
+    if (zune_decode(src, n, o_rust, on, &rw, &rh) == on && rw == w && rh == h) { diff[2] = max_diff(o_rust, o_turbo, on); have[2] = diff[2] <= MAX_DIFF; }
+    memset(o_rust, 0, on); rw = rh = 0;
+    if (jpegdec_decode(src, n, o_rust, on, &rw, &rh) == on && rw == w && rh == h) { diff[3] = max_diff(o_rust, o_turbo, on); have[3] = diff[3] <= MAX_DIFF; }
 #endif
+    if (rounds > MAX_ROUNDS) rounds = MAX_ROUNDS;
     for (int r = 0; r < rounds; r++) {
-      for (int d = 0; d < ND; d++) {
+      for (int k = 0; k < ND; k++) {
+        int d = (k + r) % ND;   // the order rotates
         if (!have[d]) continue;
         int iters = 0; double t0 = now(), t1;
         do {
@@ -102,15 +115,20 @@ int main(int argc, char **argv) {
 #endif
           iters++; t1 = now();
         } while ((t1 - t0) * 1e3 < ms);
-        double per = (t1 - t0) / iters;
-        if (per < best[d]) best[d] = per;
+        t[d][r] = (t1 - t0) / iters;
       }
     }
     const char *base = strrchr(argv[a], '/'); base = base ? base + 1 : argv[a];
-    double mp = (double)w * h / 1e6;
-    printf("%-34s %6.2f MP %7zu KB  clever %7.1f MP/s  turbo %7.1f MP/s (%.3fx)", base, mp, n / 1024, mp / best[0], mp / best[1], best[1] / best[0]);
-    if (have[2]) printf("  zune %7.1f MP/s (%.3fx)", mp / best[2], best[2] / best[0]);
-    if (have[3]) printf("  jpeg-decoder %7.1f MP/s (%.3fx)", mp / best[3], best[3] / best[0]);
+    double mp = (double)w * h / 1e6, ratio[MAX_ROUNDS];
+    static const char *names[ND] = { "clever", "turbo", "zune", "jpeg-decoder" };
+    printf("%-34s %6.2f MP %7zu KB  clever %7.1f MP/s", base, mp, n / 1024, mp / median(t[0], rounds));
+    for (int d = 1; d < ND; d++) {
+      if (!have[d]) { if (diff[d] > MAX_DIFF) printf("  %s not timed (d=%d)", names[d], diff[d]); continue; }
+      for (int r = 0; r < rounds; r++) ratio[r] = t[d][r] / t[0][r];
+      printf("  %s %7.1f MP/s (%.3fx", names[d], mp / median(t[d], rounds), median(ratio, rounds));
+      if (d >= 2) printf(", d=%d", diff[d]);
+      printf(")");
+    }
     printf("\n");
     fflush(stdout);
     free(src); free(o_clever); free(o_turbo); free(o_rust); free(ws);

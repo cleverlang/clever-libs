@@ -1,14 +1,18 @@
 package jpeg
 
-// The encoder's entropy coder (F.1.2): a bit writer with 0xFF stuffing and the block coder
-// of libjpeg's jchuff.c with the Annex K tables.
+// The encoder's entropy coder (F.1.2): a bit writer and the block coder of libjpeg's
+// jchuff.c with the Annex K tables.
 //
-// The writer's state, in the caller's locals: `acc` holds the pending bits in its low `cnt`
-// bits (cnt < 32 between calls; the bits above them are stale), `op` is the next output
-// byte. A put appends up to 32 bits; when 32 or more are pending, the oldest 32 leave as
-// four bytes: one big-endian store when none of them is 0xFF (one word test), else byte by
-// byte with a zero after each 0xFF. The caller guarantees room in dst for what it writes
-// (the encoder checks once an MCU); a store that would not fit is skipped.
+// Writing is in two steps, so that a symbol costs no branch. The block coder appends bits
+// to a small buffer `tmp` without stuffing: `acc` holds the pending bits in its low `cnt`
+// bits (cnt < 8 between puts; the bits above them are stale), and each put stores the
+// pending bits left-justified as 8 big-endian bytes at tmp[tp..] and advances tp by the
+// whole bytes among them. After each MCU, `stuffCopy` moves the buffer to the output, 16
+// bytes a step, adding a zero after each 0xFF (a step without one is a vector copy). The
+// last, partial byte stays in acc for the next MCU; `flushBits` pads it with ones at the end
+// of the data or before a restart marker.
+
+const TMP_SIZE: U64 = 4104u64       // an MCU's bits unstuffed: at most 10 blocks of 216 bytes, and 8 of overrun
 
 inline fun outByte(dst: &mut Bytes, op: &mut U64, b: U64) {
   val o = op
@@ -16,44 +20,55 @@ inline fun outByte(dst: &mut Bytes, op: &mut U64, b: U64) {
   op = o +% 1u64
 }
 
-// Four bytes of entropy-coded data, big-endian in the low 32 bits of w.
-inline fun flush32(dst: &mut Bytes, op: &mut U64, w: U64) {
-  val o = op
-  if (!hasFF(w & 0xFFFFFFFFu64) && o <= dst.len && dst.len - o >= 4u64) {
-    dst.storeBe32(o, w.truncU32())
-    op = o +% 4u64
-  } else {
-    for (i in 0u64 until 4u64) {
-      val b = (w >> ((3u64 - i) << 3)) & 255u64
-      outByte(dst, op, b)
-      if (b == 255u64) { outByte(dst, op, 0u64) }
-    }
-  }
-}
-
-// Appends the low n bits of `bits` (n <= 32; the bits above them are 0).
-inline fun putBits(dst: &mut Bytes, op: &mut U64, acc: &mut U64, cnt: &mut U64, bits: U64, n: U64) {
+// Appends the low n bits of `bits` (n <= 32; the bits above them are 0) to tmp.
+inline fun putBits(tmp: &mut Array<U8, 4104>, tp: &mut U64, acc: &mut U64, cnt: &mut U64, bits: U64, n: U64) {
   val a = (acc << (n & 63u64)) | bits
-  val c = (cnt & 31u64) + (n & 63u64)
+  val c = (cnt & 7u64) + (n & 63u64)
+  val t = tp
+  tmp.storeBe64(t & 4095u64, a << ((64u64 -% c) & 63u64))
+  tp = t +% (c >> 3)
+  cnt = c & 7u64
   acc = a
-  if (c >= 32u64) {
-    flush32(dst, op, a >> ((c - 32u64) & 63u64))
-    cnt = c - 32u64
-  } else { cnt = c }
 }
 
-// Pads the pending bits with ones to a byte boundary and writes them (F.1.2.3).
+// tmp[0, n) to dst[op..] with a zero after each 0xFF: the position after it. The caller
+// has checked that dst has room for 2 n + 16 bytes; a store that would not fit is skipped.
+fun stuffCopy(dst: &mut Bytes, op0: U64, tmp: &Array<U8, 4104>, n0: U64): U64 {
+  val n = if (n0 > 4096u64) { 4096u64 } else { n0 }
+  var op = op0
+  var i = 0u64
+  val ff = Vec<U8, 16>.splat(255u8)
+  while (i <= n && n - i >= 16u64 && op <= dst.len && dst.len - op >= 32u64) decreases (n - i) {
+    val v = Vec<U8, 16>.loadLe(tmp, i)
+    if (anyNonZero(v.eq(ff))) {
+      for (j in 0u64 until 16u64) {
+        val b = tmp[(i + j) & 4095u64].toU64()
+        outByte(dst, op, b)
+        if (b == 255u64) { outByte(dst, op, 0u64) }
+      }
+    } else {
+      v.storeLe(dst, op)
+      op = op + 16u64
+    }
+    i = i + 16u64
+  }
+  for (j in i until n) {
+    val b = tmp[j & 4095u64].toU64()
+    outByte(dst, op, b)
+    if (b == 255u64) { outByte(dst, op, 0u64) }
+  }
+  op
+}
+
+// Pads the pending bits (fewer than 8) with ones to a byte and writes it (F.1.2.3).
 fun flushBits(dst: &mut Bytes, op0: U64, acc: U64, cnt0: U64): U64 {
   var op = op0
-  val pad = (8u64 - (cnt0 & 7u64)) & 7u64
-  val a = (acc << pad) | ((1u64 << pad) - 1u64)
-  val c = (cnt0 & 31u64) + pad
-  for (i in 0u64 until 4u64) {
-    if (i * 8u64 < c) {
-      val b = (a >> ((c -% 8u64 -% i * 8u64) & 63u64)) & 255u64
-      outByte(dst, op, b)
-      if (b == 255u64) { outByte(dst, op, 0u64) }
-    }
+  val c = cnt0 & 7u64
+  if (c != 0u64) {
+    val pad = 8u64 - c
+    val b = ((acc << pad) | ((1u64 << pad) - 1u64)) & 255u64
+    outByte(dst, op, b)
+    if (b == 255u64) { outByte(dst, op, 0u64) }
   }
   op
 }
@@ -81,7 +96,7 @@ law value_bits_roundtrip(v: U64, n: U64): !(n >= 1u64 && n <= 15u64 && v >= (1u6
 // One block (row-major, quantized; nz its zig-zag nonzero mask from fdctQuant) with DC table
 // tdc and AC table tac: the DC difference from pred, then run/size symbols, ZRL for runs
 // above 15, EOB unless coefficient 63 is coded.
-inline fun encodeBlock(dst: &mut Bytes, op: &mut U64, acc: &mut U64, cnt: &mut U64, blk: &Array<U16, 64>, nz: U64,
+inline fun encodeBlock(dst: &mut Array<U8, 4104>, op: &mut U64, acc: &mut U64, cnt: &mut U64, blk: &Array<U16, 64>, nz: U64,
     pred: &mut U64, tdc: U64, tac: U64) {
   val dc = blk[0].toU64()
   val (dn, dbits) = valueBits((dc -% pred) & 0xFFFFu64)
@@ -114,7 +129,7 @@ inline fun encodeBlock(dst: &mut Bytes, op: &mut U64, acc: &mut U64, cnt: &mut U
 }
 
 // A dummy block (jccoefct.c): its DC is the predictor and it has no AC coefficient.
-inline fun encodeDummy(dst: &mut Bytes, op: &mut U64, acc: &mut U64, cnt: &mut U64, tdc: U64, tac: U64) {
+inline fun encodeDummy(dst: &mut Array<U8, 4104>, op: &mut U64, acc: &mut U64, cnt: &mut U64, tdc: U64, tac: U64) {
   val d = encCode(tdc, 0u64)
   putBits(dst, op, acc, cnt, d & 0xFFFFu64, d >> 16)
   val eob = encCode(tac, 0u64)

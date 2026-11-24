@@ -212,24 +212,37 @@ law fdct_bias_even(t12: U32, t13: U32, s: U32):
     (FK_A6 +% bw(s) *% 4433u32 -% bw(t12) *% 15137u32 == sx16(s) *% 4433u32 -% sx16(t12) *% 15137u32)
   proof by bv
 
-law fdct_bias_o7(t4: U32, z1: U32, z3: U32, z4: U32):
-    FK_O7 +% bw(t4) *% 2446u32 -% bw(z1) *% 7373u32 +% ((bw(z3) *% 9633u32 +% bw(z4) *% 9633u32) -% bw(z3) *% 16069u32) ==
-      sx16(t4) *% 2446u32 -% sx16(z1) *% 7373u32 +% ((sx16(z3) *% 9633u32 +% sx16(z4) *% 9633u32) -% sx16(z3) *% 16069u32)
+// The odd part's accumulators, in pieces of two inputs (a sum of four is beyond the solver's
+// minute): the product pair of each output, the shared sum z5 with each of its two
+// subtractions, and the constants' sums.
+law fdct_bias_p7(x: U32, z: U32):
+    0x099F8000u32 +% bw(x) *% 2446u32 -% bw(z) *% 7373u32 == sx16(x) *% 2446u32 -% sx16(z) *% 7373u32
   proof by bv
 
-law fdct_bias_o5(t5: U32, z2: U32, z3: U32, z4: U32):
-    FK_O5 +% bw(t5) *% 16819u32 -% bw(z2) *% 20995u32 +% ((bw(z3) *% 9633u32 +% bw(z4) *% 9633u32) -% bw(z4) *% 3196u32) ==
-      sx16(t5) *% 16819u32 -% sx16(z2) *% 20995u32 +% ((sx16(z3) *% 9633u32 +% sx16(z4) *% 9633u32) -% sx16(z4) *% 3196u32)
+law fdct_bias_p5(x: U32, z: U32):
+    0x08280000u32 +% bw(x) *% 16819u32 -% bw(z) *% 20995u32 == sx16(x) *% 16819u32 -% sx16(z) *% 20995u32
   proof by bv
 
-law fdct_bias_o3(t6: U32, z2: U32, z3: U32, z4: U32):
-    FK_O3 +% bw(t6) *% 25172u32 -% bw(z2) *% 20995u32 +% ((bw(z3) *% 9633u32 +% bw(z4) *% 9633u32) -% bw(z3) *% 16069u32) ==
-      sx16(t6) *% 25172u32 -% sx16(z2) *% 20995u32 +% ((sx16(z3) *% 9633u32 +% sx16(z4) *% 9633u32) -% sx16(z3) *% 16069u32)
+law fdct_bias_p3(x: U32, z: U32):
+    0xF7D78000u32 +% bw(x) *% 25172u32 -% bw(z) *% 20995u32 == sx16(x) *% 25172u32 -% sx16(z) *% 20995u32
   proof by bv
 
-law fdct_bias_o1(t7: U32, z1: U32, z3: U32, z4: U32):
-    FK_O1 +% bw(t7) *% 12299u32 -% bw(z1) *% 7373u32 +% ((bw(z3) *% 9633u32 +% bw(z4) *% 9633u32) -% bw(z4) *% 3196u32) ==
-      sx16(t7) *% 12299u32 -% sx16(z1) *% 7373u32 +% ((sx16(z3) *% 9633u32 +% sx16(z4) *% 9633u32) -% sx16(z4) *% 3196u32)
+law fdct_bias_p1(x: U32, z: U32):
+    0xF6610000u32 +% bw(x) *% 12299u32 -% bw(z) *% 7373u32 == sx16(x) *% 12299u32 -% sx16(z) *% 7373u32
+  proof by bv
+
+law fdct_bias_z3(z3: U32, z4: U32):
+    0xF9C18000u32 +% ((bw(z3) *% 9633u32 +% bw(z4) *% 9633u32) -% bw(z3) *% 16069u32) ==
+      (sx16(z3) *% 9633u32 +% sx16(z4) *% 9633u32) -% sx16(z3) *% 16069u32
+  proof by bv
+
+law fdct_bias_z4(z3: U32, z4: U32):
+    0xE09D0000u32 +% ((bw(z3) *% 9633u32 +% bw(z4) *% 9633u32) -% bw(z4) *% 3196u32) ==
+      (sx16(z3) *% 9633u32 +% sx16(z4) *% 9633u32) -% sx16(z4) *% 3196u32
+  proof by bv
+
+law fdct_bias_constants(): FK_O7 == 0x099F8000u32 +% 0xF9C18000u32 && FK_O5 == 0x08280000u32 +% 0xE09D0000u32 &&
+    FK_O3 == 0xF7D78000u32 +% 0xF9C18000u32 && FK_O1 == 0xF6610000u32 +% 0xE09D0000u32
   proof by bv
 
 // The sign handling of quantRow: (x ^ m) - m with m the sign mask is |x|, and the same

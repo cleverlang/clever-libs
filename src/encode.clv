@@ -303,6 +303,8 @@ fun encodeMcuRow(dst: &mut Bytes, ws: &Bytes, L: &Array<U64, 16>, m: U64, w: U64
   val bhY = (h +% 7u64) >> 3
   val room = (if (gray) { 1u64 } else { hs *% vs +% 2u64 }) *% BLOCK_MAX +% 16u64
   var blk = [0u16; 64]
+  var tmp = [0u8; 4104]
+  var tp = 0u64
   var op = st[ES_OP]
   var acc = st[ES_ACC]
   var cnt = st[ES_CNT]
@@ -332,16 +334,18 @@ fun encodeMcuRow(dst: &mut Bytes, ws: &Bytes, L: &Array<U64, 16>, m: U64, w: U64
       for (bx in 0u64 until hs) {
         if (mx *% hs +% bx < bwY && m *% vs +% by < bhY) {
           val nz = fdctQuant(ws, oY +% by *% 8u64 *% sY +% (mx *% hs +% bx) *% 8u64, sY, 0u64, blk)
-          encodeBlock(dst, op, acc, cnt, blk, nz, p0, 0u64, 1u64)
-        } else { encodeDummy(dst, op, acc, cnt, 0u64, 1u64) }
+          encodeBlock(tmp, tp, acc, cnt, blk, nz, p0, 0u64, 1u64)
+        } else { encodeDummy(tmp, tp, acc, cnt, 0u64, 1u64) }
       }
     }
     if (!gray) {
       val nb = fdctQuant(ws, oCb +% mx *% 8u64, sC, 1u64, blk)
-      encodeBlock(dst, op, acc, cnt, blk, nb, p1, 2u64, 3u64)
+      encodeBlock(tmp, tp, acc, cnt, blk, nb, p1, 2u64, 3u64)
       val nr = fdctQuant(ws, oCr +% mx *% 8u64, sC, 1u64, blk)
-      encodeBlock(dst, op, acc, cnt, blk, nr, p2, 2u64, 3u64)
+      encodeBlock(tmp, tp, acc, cnt, blk, nr, p2, 2u64, 3u64)
     }
+    op = stuffCopy(dst, op, tmp, tp)
+    tp = 0u64
   }
   st[ES_OP] = op
   st[ES_ACC] = acc

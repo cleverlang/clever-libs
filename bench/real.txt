@@ -1,0 +1,12 @@
+# Real photographs shipped with macOS and Apple's apps (not redistributed): bench/run.sh
+# uses those present. One path a line; lines starting with # are skipped.
+# 3840x2160 baseline 4:4:4, 8.0 MB
+/System/Library/Wallpapers/.default/DefaultAerial.jpg
+# 4050x2379 baseline 4:4:4, 5.5 MB
+/Applications/Keynote Creator Studio.app/Contents/SharedSupport/DocumentResources/cf/1fba0b50fa22818e2284119b04435d1357c9e8.jpeg
+# 3132x2088 baseline 4:4:4, 3.0 MB
+/Applications/Keynote Creator Studio.app/Contents/SharedSupport/DocumentResources/65/33e6cfbdcdff105e5afc2ef109c283e87cf14c.jpeg
+# 2880x1920 progressive 4:4:4, 6.3 MB
+/Applications/Numbers Creator Studio.app/Contents/SharedSupport/DocumentResources/68/461d1c901432ae9b53ca66ec07ae0d269666e5.jpeg
+# 1395x928 progressive 4:4:4, 1.9 MB
+/Applications/Numbers Creator Studio.app/Contents/SharedSupport/DocumentResources/67/98cf46ff320bb41f9e092aad08191527d88b7a.jpeg
