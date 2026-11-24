@@ -104,3 +104,35 @@ fun fsDirSummary(fs: &mut Fs, dir: &Bytes): U64 {
   }
   (files << 32u64) | (totalBytes & 0xFFFFFFFFu64)
 }
+
+// Zero-copy send of a file at `path` directly to a connected `TcpStream` via `Net.sendFile`.
+// Returns bytes sent, or `fsFail` on error.
+fun fsSendFile(net: &mut Net, fs: &mut Fs, stream: &TcpStream, path: &Bytes, off: U64, len: U64): U64 {
+  val fh = fs.open(path, 0u64)
+  if (fh == 0u64) { return fsFail }
+  val sent = stream.sendFile(net, fh, off, len)
+  fs.close(fh)
+  sent
+}
+
+// Concurrent two-directory scan using `Fs.split()` across sibling tasks inside `scope`.
+// Returns packed `((filesA + filesB) << 32) | ((bytesA + bytesB) & 0xFFFFFFFF)`.
+suspend fun fsConcurrentDirPair(fs: Fs, dirA: &Bytes, dirB: &Bytes): U64 {
+  val (fsA, fsB) = fs.split()
+  val ch = Channel<U64>(2u64)
+  scope {
+    spawn {
+      var a = fsA
+      ch.send(fsDirSummary(a, dirA))
+    }
+    spawn {
+      var b = fsB
+      ch.send(fsDirSummary(b, dirB))
+    }
+  }
+  val r1 = ch.receive()
+  val r2 = ch.receive()
+  val f = (r1 >> 32u64) +% (r2 >> 32u64)
+  val bytes = (r1 & 0xFFFFFFFFu64) +% (r2 & 0xFFFFFFFFu64)
+  (f << 32u64) | (bytes & 0xFFFFFFFFu64)
+}

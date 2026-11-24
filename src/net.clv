@@ -1,17 +1,12 @@
 package cleverio
 
-// Tokio-inspired networking wrappers over CleverLang's capability-safe `Net`.
+// Tokio-parity async & synchronous networking wrappers over CleverLang's capability-safe `Net`.
 //
-// Because CleverLang forbids storing world capabilities inside `data` records (ensuring
-// static capability tracking and compile-time data-race freedom), `TcpListener`,
-// `TcpStream`, and `UdpSocket` hold typed socket handles and borrow `net: &mut Net` on
-// operations — matching `std::BufReader` conventions.
-//
-// Phase 1: works immediately on stock `cleverlang` using `Net.listenOn`, `accept`,
-//   `connect`, `recv`, `send`, `shutdown`, `setNoDelay`, `udpBind`, `udpSendTo`, `udpRecvFrom`.
-// Phase 2: once `@lang-runtime` lands the `kqueue`/`epoll` reactor inside `clv_tasks_run`,
-//   `acceptAsync`, `connectAsync`, `recvAsync`, `sendAsync`, `send2Async`, and
-//   `listenReusePort` wire directly to the non-blocking M:N async reactor!
+// `TcpListener`, `TcpStream`, and `UdpSocket` hold typed socket handles and borrow `&mut Net`
+// (or consume a split `Net` capability per spawned task via `net.split()`), preserving
+// compile-time data-race freedom while running directly on `clv_tasks_run`'s kqueue/epoll
+// M:N async reactor (`acceptAsync`, `connectAsync`, `recvAsync`, `sendAsync`, `send2Async`,
+// `sendAllAsync`, `listenReusePort`, `sendFile`).
 
 // ---- TcpListener --------------------------------------------------------------------------
 
@@ -22,25 +17,32 @@ fun TcpListener.isValid(&this): Bool = this.handle != 0u64
 fun tcpBind(net: &mut Net, addr: &Bytes, port: U64): TcpListener {
   val h = net.listenOn(addr, port)
   if (h == 0u64) { return TcpListener(0u64, 0u64) }
-  val p = net.port(h)
-  TcpListener(h, p)
+  TcpListener(h, net.port(h))
 }
 
 fun tcpBindLoopback(net: &mut Net, port: U64): TcpListener {
   val h = net.listen(port)
   if (h == 0u64) { return TcpListener(0u64, 0u64) }
-  val p = net.port(h)
-  TcpListener(h, p)
+  TcpListener(h, net.port(h))
 }
 
-// Phase 2 upgrades this to `net.listenReusePort(addr, port)` once `@lang-runtime` lands.
-fun tcpBindReusePort(net: &mut Net, addr: &Bytes, port: U64): TcpListener =
-  tcpBind(net, addr, port)
-
-fun TcpListener.accept(&this, net: &mut Net): TcpStream {
-  val c = net.accept(this.handle)
-  TcpStream(c)
+// Bind with `SO_REUSEPORT` + `SO_REUSEADDR` + `TCP_NODELAY` so multiple worker loops can
+// accept directly from the kernel without socketpair forwarding.
+fun tcpBindReusePort(net: &mut Net, addr: &Bytes, port: U64): TcpListener {
+  val h = net.listenReusePort(addr, port)
+  if (h == 0u64) { return TcpListener(0u64, 0u64) }
+  TcpListener(h, net.port(h))
 }
+
+fun TcpListener.accept(&this, net: &mut Net): TcpStream =
+  TcpStream(net.accept(this.handle))
+
+fun TcpListener.acceptNonBlock(&this, net: &mut Net): U64 =
+  net.acceptNonBlock(this.handle)
+
+// Non-blocking M:N async accept suspending on the kqueue/epoll reactor.
+suspend fun TcpListener.acceptAsync(&this, net: &mut Net): TcpStream =
+  TcpStream(net.acceptAsync(this.handle))
 
 fun TcpListener.close(&this, net: &mut Net): U64 {
   if (this.handle == 0u64) { return 0u64 }
@@ -59,17 +61,50 @@ fun tcpConnect(net: &mut Net, host: &Bytes, port: U64): TcpStream =
 fun tcpConnectTimeout(net: &mut Net, host: &Bytes, port: U64, timeoutMs: U64): TcpStream =
   TcpStream(net.connectTimeout(host, port, timeoutMs))
 
+// Non-blocking M:N async TCP connect suspending on the kqueue/epoll reactor.
+suspend fun tcpConnectAsync(net: &mut Net, host: &Bytes, port: U64): TcpStream =
+  TcpStream(net.connectAsync(host, port))
+
 fun TcpStream.read(&this, net: &mut Net, buf: &mut Bytes): U64 =
   net.recv(this.handle, buf)
 
 fun TcpStream.readTimeout(&this, net: &mut Net, buf: &mut Bytes, timeoutMs: U64): U64 =
   net.recvTimeout(this.handle, buf, timeoutMs)
 
+// Non-blocking M:N async read suspending until bytes arrive, EOF (0), or error (`fsFail`).
+suspend fun TcpStream.readAsync(&this, net: &mut Net, buf: &mut Bytes): U64 =
+  net.recvAsync(this.handle, buf)
+
+// Async read with millisecond deadline timeout (`netAgain` on timeout).
+suspend fun TcpStream.readWithTimeoutAsync(
+  &this,
+  net: &mut Net,
+  clock: &mut Clock,
+  buf: &mut Bytes,
+  timeoutMs: U64
+): U64 {
+  if (net.setNonBlock(this.handle) == fsFail) { return fsFail }
+  val dl = clock.deadlineMs(timeoutMs)
+  while (true) {
+    val n = net.recv(this.handle, buf)
+    if (n != netAgain) { return n }
+    if (dl == 0u64) { return netAgain }
+    val now = clock.now()
+    if (now >= dl) { return netAgain }
+    val remMs = (dl -% now) / TIMER_NS_PER_MS
+    val step = if (remMs > 5u64) { 5u64 } else if (remMs == 0u64) { 1u64 } else { remMs }
+    clock.sleepMs(step)
+  }
+  netAgain
+}
+
 fun TcpStream.write(&this, net: &mut Net, src: &Bytes): U64 =
   net.send(this.handle, src)
 
-// Write all bytes of `src`, looping over short writes. Returns bytes written (`src.len` on
-// complete success, or fewer on EOF/error/`netAgain`).
+suspend fun TcpStream.writeAsync(&this, net: &mut Net, src: &Bytes): U64 =
+  net.sendAsync(this.handle, src)
+
+// Write all bytes of `src` synchronously, looping over short writes.
 fun TcpStream.writeAll(&this, net: &mut Net, src: &Bytes): U64 {
   var sent = 0u64
   var go = true
@@ -84,16 +119,37 @@ fun TcpStream.writeAll(&this, net: &mut Net, src: &Bytes): U64 {
   sent
 }
 
-// Two-buffer vectored write (Phase 2 upgrades to 1-syscall `net.send2(this.handle, a, b)`).
-fun TcpStream.writeVectored(&this, net: &mut Net, a: &Bytes, b: &Bytes): U64 {
-  val n1 = this.writeAll(net, a)
-  if (n1 < a.len) { return n1 }
-  val n2 = this.writeAll(net, b)
-  n1 +% n2
+// Write all bytes of `src` asynchronously over the M:N reactor.
+suspend fun TcpStream.writeAllAsync(&this, net: &mut Net, src: &Bytes): U64 =
+  net.sendAllAsync(this.handle, src)
+
+// 1-syscall scatter-gather write (`writev`) of two buffers `a` and `b`.
+fun TcpStream.writeVectored(&this, net: &mut Net, a: &Bytes, b: &Bytes): U64 =
+  net.send2(this.handle, a, b)
+
+// Async scatter-gather write (`writev`) of two buffers `a` and `b`, completing any tail bytes.
+suspend fun TcpStream.writeVectoredAsync(&this, net: &mut Net, a: &Bytes, b: &Bytes): U64 {
+  val total = a.len +% b.len
+  if (total == 0u64) { return 0u64 }
+  val first = net.send2Async(this.handle, a, b)
+  if (first == 0u64 || first == fsFail) { return 0u64 }
+  if (first >= total) { return first }
+  if (first < a.len) {
+    val remA = a.len -% first
+    val sentA = net.sendAllAsync(this.handle, a.sub(first, remA))
+    if (sentA < remA) { return first +% sentA }
+    return a.len +% net.sendAllAsync(this.handle, b)
+  }
+  val bOff = first -% a.len
+  val remB = b.len -% bOff
+  first +% net.sendAllAsync(this.handle, b.sub(bOff, remB))
 }
 
-// Read exactly `want` bytes into `dst[0..want)` (must have `want <= dst.len`).
-// Returns bytes read (`want` on success, `< want` on early EOF/error).
+// Zero-copy kernel `sendfile` from an open readable `Fs` handle `fh` to this TCP socket.
+fun TcpStream.sendFile(&this, net: &mut Net, fh: U64, off: U64, len: U64): U64 =
+  net.sendFile(this.handle, fh, off, len)
+
+// Read exactly `want` bytes synchronously into `dst[0..want)`.
 fun TcpStream.readExact(&this, net: &mut Net, dst: &mut Bytes, want: U64): U64 {
   val target = if (want < dst.len) { want } else { dst.len }
   var got = 0u64
@@ -105,6 +161,18 @@ fun TcpStream.readExact(&this, net: &mut Net, dst: &mut Bytes, want: U64): U64 {
     } else {
       got = got +% n
     }
+  }
+  got
+}
+
+// Read exactly `want` bytes asynchronously into `dst[0..want)`.
+suspend fun TcpStream.readExactAsync(&this, net: &mut Net, dst: &mut Bytes, want: U64): U64 {
+  val target = if (want < dst.len) { want } else { dst.len }
+  var got = 0u64
+  while (got < target) {
+    val n = net.recvAsync(this.handle, dst.sub(got, target -% got))
+    if (n == 0u64 || n == fsFail || n > target -% got) { return got }
+    got = got +% n
   }
   got
 }

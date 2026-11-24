@@ -37,7 +37,7 @@ def run_tcp_once(server_cmd, env, conns, payload, rounds):
         env=env,
     )
     try:
-        ready = srv.stdout.readline().strip()
+        ready = srv.stderr.readline().strip()
         m = re.match(r"READY\s+(\d+)", ready)
         if not m:
             err = srv.stderr.read()
@@ -49,6 +49,7 @@ def run_tcp_once(server_cmd, env, conns, payload, rounds):
             capture_output=True,
             text=True,
             env=load_env,
+            timeout=60,
             check=True,
         )
         line = lp.stdout.strip()

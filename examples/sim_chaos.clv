@@ -81,7 +81,8 @@ export suspend fun gatewaySafe(limit: U64): U64 {
 export suspend fun simPipeline(perWorker: U64): U64 {
   val parties = 4u64
   val barrier = BarrierState(parties, 0u64, 0u64).start()
-  val gate = Channel<U64>(parties)
+  val gateEven = Channel<U64>(parties)
+  val gateOdd = Channel<U64>(parties)
   val sem = semaphoreNew(2u64)
   val watch = WatchU64(42u64, 1u64, 0u64).start()
   val ch = mpscBytes(16u64)
@@ -113,7 +114,7 @@ export suspend fun simPipeline(perWorker: U64): U64 {
     // 4 Producers synchronized by Barrier + rate-limited by Semaphore(2)
     for (w in 0u64 until parties) {
       spawn {
-        val _ = barrierWait(barrier, gate, parties)
+        val _ = barrierWait(barrier, gateEven, gateOdd, parties)
         val tag = watch.borrow()
         for (k in 0u64 until perWorker) {
           semAcquire(sem)

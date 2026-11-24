@@ -193,16 +193,36 @@ fun timerHeapValid(deadlines: &Slice<U64>, len: U64): Bool {
   true
 }
 
-// ---- Async Timer Wrappers -----------------------------------------------------------------
-//
-// Phase 1: `sleepMs` uses a cooperative monotonic clock check (or poller timeout when a
-// `Net` poller is available).
-// Phase 2: Once `@lang-runtime` lands `Clock.sleepMs(&mut this, ms: U64)` directly in the
-// `clv_tasks_run` timer wheel, `sleepMs` delegates straight to `clock.sleepMs(ms)`!
+// ---- Async Timer Wrappers (wired directly to `clv_tasks_run` timer wheel) -----------------
 
 // Monotonic interval schedule helper: next tick deadline given period `periodNs`.
 @noabort(strict)
 fun intervalNext(prevTick: U64, now: U64, periodNs: U64): U64 {
   val next = deadlineAfter(prevTick, periodNs)
   if (next > now) { next } else { deadlineAfter(now, periodNs) }
+}
+
+// Suspend the current task for `ms` milliseconds on the M:N runtime timer wheel.
+suspend fun sleepMs(clock: &mut Clock, ms: U64) {
+  clock.sleepMs(ms)
+}
+
+// Suspend until absolute monotonic deadline `deadlineNs` (nanoseconds).
+suspend fun sleepUntil(deadlineNs: U64) {
+  clvWaitTimer(deadlineNs)
+}
+
+// Yield control once to the M:N scheduler so other runnable tasks can make progress.
+suspend fun yieldNow() {
+  clvWaitTimer(0u64)
+}
+
+// Advance a periodic interval by one tick of `periodMs` milliseconds, returning the new
+// monotonic tick timestamp (nanoseconds).
+suspend fun intervalTick(clock: &mut Clock, prevTickNs: U64, periodMs: U64): U64 {
+  val now = clock.now()
+  val periodNs = msToNsSat(periodMs)
+  val next = intervalNext(prevTickNs, now, periodNs)
+  clvWaitTimer(next)
+  next
 }

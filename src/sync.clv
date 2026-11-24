@@ -195,34 +195,50 @@ suspend fun mpscBytes(capacity: U64): Channel<Bytes> {
   Channel<Bytes>(cap)
 }
 
-// ---- 5. Barrier (N-Party Async Rendezvous) ------------------------------------------------
+// ---- 5. Barrier (Reusable N-Party Async Rendezvous) ---------------------------------------
 
-// Zero-spin N-party barrier: `parties - 1` tasks suspend on `gateCh`, and the Nth
-// arriving task releases all waiting peers (returning `true` as the designated leader).
+// Zero-spin reusable N-party barrier using double-buffered release channels (`gateEven` /
+// `gateOdd` selected by generation parity) so a fast task entering generation `g + 1` can
+// never steal a wake token belonging to generation `g`.
+const BARRIER_LEADER_BIT: U64 = 0x8000000000000000u64
+
 actor class BarrierState(var parties: U64, var arrived: U64, var epoch: U64) {
-  fun arrive(): Bool {
+  fun arrive(): U64 {
+    val myEpoch = epoch
     arrived = arrived +% 1u64
     if (arrived >= parties) {
       arrived = 0u64
       epoch = epoch +% 1u64
-      true
+      BARRIER_LEADER_BIT | myEpoch
     } else {
-      false
+      myEpoch
     }
   }
   fun generation(): U64 = epoch
 }
 
-suspend fun barrierWait(state: ActorRef<BarrierState>, gateCh: Channel<U64>, parties: U64): Bool {
+suspend fun barrierWait(
+  state: ActorRef<BarrierState>,
+  gateEven: Channel<U64>,
+  gateOdd: Channel<U64>,
+  parties: U64
+): Bool {
   if (parties <= 1u64) { return true }
-  val isLeader = state.arrive()
+  val res = state.arrive()
+  val isLeader = (res & BARRIER_LEADER_BIT) != 0u64
+  val myEpoch = res & (~BARRIER_LEADER_BIT)
+  val useEven = (myEpoch & 1u64) == 0u64
   if (isLeader) {
     for (i in 1u64 until parties) {
-      gateCh.send(1u64)
+      if (useEven) { gateEven.send(1u64) } else { gateOdd.send(1u64) }
     }
     true
   } else {
-    val _ = gateCh.receive()
+    if (useEven) {
+      val _ = gateEven.receive()
+    } else {
+      val _ = gateOdd.receive()
+    }
     false
   }
 }

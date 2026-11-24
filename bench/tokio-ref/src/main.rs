@@ -136,7 +136,7 @@ async fn bench_timer_storm(n: u64) -> u64 {
 async fn run_tcp_echo(port: u16, max_conns: u64) {
     let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     let local_port = listener.local_addr().unwrap().port();
-    println!("READY {}", local_port);
+    eprintln!("READY {}", local_port);
     let mut set = JoinSet::new();
     for _ in 0..max_conns {
         let (mut socket, _) = listener.accept().await.unwrap();

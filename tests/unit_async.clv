@@ -79,13 +79,14 @@ export suspend fun testSemaphoreLimit(): U64 {
 export suspend fun testBarrier(): U64 {
   val parties = 4u64
   val st = BarrierState(parties, 0u64, 0u64).start()
-  val gate = Channel<U64>(parties)
+  val gateEven = Channel<U64>(parties)
+  val gateOdd = Channel<U64>(parties)
   val leaders = Atomic<U64>(0u64)
   scope {
     for (w in 0u64 until parties) {
       spawn {
-        if (barrierWait(st, gate, parties)) { leaders.fetchAdd(1u64) }
-        if (barrierWait(st, gate, parties)) { leaders.fetchAdd(1u64) }
+        if (barrierWait(st, gateEven, gateOdd, parties)) { leaders.fetchAdd(1u64) }
+        if (barrierWait(st, gateEven, gateOdd, parties)) { leaders.fetchAdd(1u64) }
       }
     }
   }

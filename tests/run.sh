@@ -11,7 +11,14 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 mkdir -p out out/prove-cache
 
-CLEVER_RT_DIR="${CLEVER_RT_DIR:-/Users/betterclever/projects/cleverlang/runtime}"
+ASYNC_WT_RT="/Users/betterclever/.gemini/antigravity-cli/worktrees/bfde7348-b834-41dd-b27b-86dec1da9e07/swarm-lang-runtime-6c541f07/runtime"
+if [[ -z "${CLEVER_RT_DIR:-}" ]]; then
+  if [[ -d "$ASYNC_WT_RT" ]]; then
+    CLEVER_RT_DIR="$ASYNC_WT_RT"
+  else
+    CLEVER_RT_DIR="/Users/betterclever/projects/cleverlang/runtime"
+  fi
+fi
 export CLEVER_TV="${CLEVER_TV:-strict}"
 CC="${CC:-clang}"
 
@@ -146,9 +153,22 @@ live_out=$(cd out/tmpfs && ../test_fs_live)
 echo "ok: live Fs + UDP + TCP + LengthDelimited passed"
 
 if [[ -f tests/test_async_net_live.clv ]]; then
-  echo "== [5b/5] Live M:N async reactor tests (1,000 TCP conns + timer storm) =="
+  echo "== [5b/5] Live M:N async reactor tests (1,000 TCP conns + 1,000 timers + SO_REUSEPORT + Fs.split + sendFile) =="
+  rm -rf out/tmpasync && mkdir -p out/tmpasync
   ./tools/clever.sh c tests/test_async_net_live.clv --exe -o out/test_async_net_live
-  CLEVER_THREADS=4 ./out/test_async_net_live
+  async_out=$(cd out/tmpasync && CLEVER_THREADS=4 ../test_async_net_live)
+  [[ "$async_out" == "LIVE_ASYNC_NET_1000_OK" ]] || { echo "FAIL test_async_net_live: $async_out"; exit 1; }
+  echo "ok: $async_out (CLEVER_THREADS=4)"
+
+  # ASan + UBSan build of the 1,000-conn async TCP + timer + Fs.split + sendFile test!
+  # (--exe already emits out/test_async_net_live.c with the host I/O entry wrapper)
+  $CC -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w \
+    out/test_async_net_live.c "$CLEVER_RT_DIR/clever_rt.c" \
+    -o out/test_async_net_live_asan -lpthread
+  rm -rf out/tmpasync_asan && mkdir -p out/tmpasync_asan
+  asan_out=$(cd out/tmpasync_asan && ASAN_OPTIONS="detect_leaks=0:halt_on_error=1" CLEVER_THREADS=4 ../test_async_net_live_asan)
+  [[ "$asan_out" == "LIVE_ASYNC_NET_1000_OK" ]] || { echo "FAIL test_async_net_live_asan: $asan_out"; exit 1; }
+  echo "ok: $asan_out (ASan + UBSan clean, CLEVER_THREADS=4)"
 fi
 
 echo "== ALL CLEVERIO CHECKS PASSED =="

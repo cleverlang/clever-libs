@@ -5,10 +5,10 @@
 //! Output: "TCP_LOAD conns=<C> payload=<B> rounds=<R> total_msgs=<M> secs=<S> rps=<RPS> p50_us=<P50> p99_us=<P99>"
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, Semaphore};
 use tokio::task::JoinSet;
 
 fn main() {
@@ -40,15 +40,31 @@ fn main() {
         }
         let payload = Arc::new(payload);
         let ready = Arc::new(Barrier::new(conns + 1));
+        // Pace initial TCP handshakes to <= 64 in-flight so macOS's default somaxconn=128
+        // never drops SYNs; all `conns` established sockets then hit `ready` barrier together.
+        let dial_sem = Arc::new(Semaphore::new(64));
         let mut set = JoinSet::new();
 
         for c in 0..conns {
             let p = payload.clone();
             let bar = ready.clone();
+            let dsem = dial_sem.clone();
             set.spawn(async move {
-                let mut stream = TcpStream::connect(("127.0.0.1", port))
-                    .await
-                    .unwrap_or_else(|e| panic!("conn {} connect failed: {}", c, e));
+                let mut stream = {
+                    let _permit = dsem.acquire().await.unwrap();
+                    let mut attempts = 0u32;
+                    loop {
+                        match TcpStream::connect(("127.0.0.1", port)).await {
+                            Ok(s) => break s,
+                            Err(_e) if attempts < 60 => {
+                                attempts += 1;
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
+                            Err(e) => panic!("conn {} connect failed: {}", c, e),
+                        }
+                    }
+                };
                 let _ = stream.set_nodelay(true);
                 bar.wait().await;
                 let mut rx = vec![0u8; p.len()];
@@ -63,7 +79,9 @@ fn main() {
                     }
                     lats.push(dt);
                 }
-                let _ = stream.shutdown().await;
+                // Avoid leaving 1,000+ loopback TIME_WAIT sockets after verified echo rounds
+                // (prevents macOS ephemeral-port exhaustion across back-to-back benchmark rounds).
+                let _ = stream.set_linger(Some(Duration::ZERO));
                 lats
             });
         }
