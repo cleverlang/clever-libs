@@ -102,5 +102,5 @@ uint64_t dns_rdata_expand(const uint8_t *msg, uint64_t msg_len, const uint8_t *i
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-uint64_t dns_chain_verify(const uint8_t *anchors, uint64_t anchors_len, const uint8_t *chain, uint64_t chain_len, uint64_t now, uint8_t *work, uint64_t work_len);
+uint64_t dns_chain_verify(const uint8_t *anchors, uint64_t anchors_len, const uint8_t *chain, uint64_t chain_len, uint64_t now, uint8_t *work, uint64_t work_len, uint8_t *i0, uint64_t i0_len, uint8_t *i1, uint64_t i1_len, uint8_t *i2, uint64_t i2_len);
 
