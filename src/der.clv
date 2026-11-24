@@ -16,7 +16,14 @@ fun derAt(b: &Bytes, p: U64, end: U64): U64 {
   if (end > b.len || p >= end || end - p < 2u64) { return DER_BAD }
   val tag = b[p].toU64()
   if (!tagLow(tag)) { return DER_BAD }
-  val f = derLenField(rd8(b, p +% 1u64), rd8(b, p +% 2u64), rd8(b, p +% 3u64), rd8(b, p +% 4u64))
+  val l0 = b[p + 1u64].toU64()                       // p + 1 < end <= b.len
+  // the short form (nearly every element): derLenField's first case, without reading on
+  // (law der_len_short)
+  if (l0 < 0x80u64) {
+    if (l0 > end - p - 2u64) { return DER_BAD }
+    return (tag << 56) | (2u64 << 48) | l0
+  }
+  val f = derLenField(l0, rd8(b, p +% 2u64), rd8(b, p +% 3u64), rd8(b, p +% 4u64))
   if (f == DER_BAD) { return DER_BAD }
   val hlen = f >> 48
   val clen = f & 0xFFFFFFFFFFFFu64
@@ -317,6 +324,14 @@ law der_len_unique(l0: U64, l1: U64, l2: U64, l3: U64): l0 > 255u64 || l1 > 255u
    ((derLenField(l0, l1, l2, l3) >> 48) < 3u64 || ((derLenEncode(derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) >> 16) & 255u64) == l1) &&
    ((derLenField(l0, l1, l2, l3) >> 48) < 4u64 || ((derLenEncode(derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) >> 8) & 255u64) == l2) &&
    ((derLenField(l0, l1, l2, l3) >> 48) < 5u64 || (derLenEncode(derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) & 255u64) == l3))
+  proof by bv
+
+// derAt's short-form fast path is derLenField's first case, whatever follows the length
+// octet, and its bound is derFits's
+law der_len_short(l0: U64, l1: U64, l2: U64, l3: U64): l0 >= 0x80u64 || derLenField(l0, l1, l2, l3) == ((2u64 << 48) | l0)
+  proof by bv
+law der_short_fits(p: U64, end: U64, l0: U64): l0 >= 0x80u64 || end < p || end - p < 2u64 ||
+  derFits(p, end, 2u64, l0) == (l0 <= end - p - 2u64)
   proof by bv
 
 // An element that fits ends inside [p, end], with no wrap-around

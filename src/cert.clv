@@ -481,11 +481,11 @@ private fun parseExts(b: &Bytes, p: U64, xh: U64, t: &mut Array<U64, 8192>, base
     val oc = derBody(oAt, oh)
     val ol = derLen(oh)
     if (!oidOk(b, oc, ol)) { return E_BAD_DER }
-    for (i in 0u64 until 64u64) {
-      if (i < count && seenLen[i] == ol && bytesEq(b, seenAt[i], b, oc, ol)) { return E_DUP_EXT }
+    for (i in 0u64 until count) {
+      if (seenLen[i & 63u64] == ol && bytesEq(b, seenAt[i & 63u64], b, oc, ol)) { return E_DUP_EXT }
     }
-    seenAt[count] = oc
-    seenLen[count] = ol
+    seenAt[count & 63u64] = oc
+    seenLen[count & 63u64] = ol
     count = count +% 1u64
     var r = derEnd(oAt, oh)
     var critical = false
