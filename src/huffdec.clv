@@ -136,13 +136,16 @@ fun buildHuff(ws: &mut Bytes, src: &Bytes, at: U64, total: U64, t: U64): U64 {
 }
 
 // The codeword at the top of bb when table t's lookup did not resolve it: (symbol, length)
-// with length 11..16, or length 0 when the bits are no codeword.
+// with length 11..16, or length 0 when the bits are no codeword. The limits do not
+// decrease with the length, so the length is 11 plus the number of limits the 16-bit
+// window has reached (law canonical_prefix_free): five comparisons and no loop.
 fun longCode(ws: &Bytes, t: U64, bb: U64): (U64, U64) {
   val c = bb >> 48
-  for (l in 11u64 until 17u64) {
-    if (c < htLimit(ws, t, l)) { return (htVal(ws, t, (c >> (16u64 - l)) +% htValoff(ws, t, l)), l) }
-  }
-  (0u64, 0u64)
+  if (c >= htLimit(ws, t, 16u64)) { return (0u64, 0u64) }
+  val l = 11u64 + (if (c >= htLimit(ws, t, 11u64)) { 1u64 } else { 0u64 }) + (if (c >= htLimit(ws, t, 12u64)) { 1u64 } else { 0u64 }) +
+          (if (c >= htLimit(ws, t, 13u64)) { 1u64 } else { 0u64 }) + (if (c >= htLimit(ws, t, 14u64)) { 1u64 } else { 0u64 }) +
+          (if (c >= htLimit(ws, t, 15u64)) { 1u64 } else { 0u64 })
+  (htVal(ws, t, (c >> ((16u64 -% l) & 15u64)) +% htValoff(ws, t, l)), l)
 }
 
 // ---------------------------------------------------------------- laws
