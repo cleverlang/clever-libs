@@ -280,3 +280,32 @@ def name_cmp(a, b):
 
 def wire(labels):
     return b"".join(bytes([len(l)]) + l for l in labels) + b"\0"
+
+
+# ---- the reference comparison's form (tests/refcmp.py) -----------------------------------------
+
+def expand_rdata(m, t, p, n):
+    """RDATA with its names uncompressed, case kept"""
+    end = p + n
+    if t in (2, 3, 4, 5, 7, 8, 9, 12, 39):
+        return wire(name_at(m, p))
+    if t in (6, 14):
+        a, _, la = name_scan(m, p, end, True)
+        b, _, lb = name_scan(m, a, end, True)
+        return wire(la) + wire(lb) + (m[b:end] if t == 6 else b"")
+    if t == 15:
+        return m[p:p + 2] + wire(name_at(m, p + 2))
+    return bytes(m[p:end])
+
+
+def ref_form(m):
+    """"ok <records>" as tests/c/refs.c prints them, or None when the model rejects"""
+    res = parse(m)
+    if res[0] != "ok":
+        return None
+    out = ["ok"]
+    for (own, t, cl, n, ttl, rd, sec, wl) in res[3]:
+        if t == 41:
+            continue
+        out.append("%d:%s,%d,%d,%d,%s" % (sec, wire(name_at(m, own)).hex(), t, cl, ttl, expand_rdata(m, t, rd, n).hex()))
+    return " ".join(out)

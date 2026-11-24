@@ -97,3 +97,11 @@ export fun dns_rdata_expand(msg: &Bytes, index: &Bytes, i: U64, out: &mut Bytes,
   if (msg.len > MAX_MSG || i >= n || n > MAX_RR) { return err(E_ARG, 0u64) }
   expandRdata(out, 0u64, msg, recType(index, i), recRdata(index, i), recRdlen(index, i), low != 0u32)
 }
+
+// Validate a chain of responses from trust-anchor DS records (docs/DESIGN.md §5.5):
+// anchors is a message whose answer holds the anchor zone's DS records; chain the
+// length-prefixed responses (DNSKEY of the anchor zone, then DS and DNSKEY of each child,
+// then the final response). V_OK when the final answer verifies, else a V_* code.
+@noabort(strict)
+export fun dns_chain_verify(anchors: &Bytes, chain: &Bytes, now: U64, work: &mut Bytes): U64 =
+  chainVerify(anchors, chain, now, work)
