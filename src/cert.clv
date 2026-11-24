@@ -649,6 +649,18 @@ fun certParse(b: &Bytes, at: U64, len: U64, t: &mut Array<U64, 8192>, base: U64,
   if (!subjectEmpty && (fl & F_SAN_CRIT) != 0u64) { return E_EXT_VALUE }
   // keyCertSign only with cA TRUE (§4.2.1.9)
   if ((fl & F_KU) != 0u64 && (t[(((base) +% (C_KU)) & 8191u64)] & KU_KEY_CERT_SIGN) != 0u64 && (fl & F_CA) == 0u64) { return E_EXT_VALUE }
+  // keyUsage bits the key can serve: signature keys (ML-DSA, RFC 9881 §5; Ed25519, RFC 8410
+  // §5) only digitalSignature, nonRepudiation, keyCertSign, cRLSign; EC keys (RFC 5480 §3)
+  // never keyEncipherment or dataEncipherment
+  if ((fl & F_KU) != 0u64) {
+    val ku = t[(((base) +% (C_KU)) & 8191u64)]
+    val ka = t[(((base) +% (C_KEY_ALG)) & 8191u64)]
+    val sigOnly = ka == KEY_ED25519 || ka == KEY_MLDSA44 || ka == KEY_MLDSA65 || ka == KEY_MLDSA87
+    val ec = ka == KEY_P256 || ka == KEY_P384
+    // bits: 2 keyEncipherment, 3 dataEncipherment, 4 keyAgreement, 7 encipherOnly, 8 decipherOnly
+    if (sigOnly && (ku & 0x19Cu64) != 0u64) { return E_EXT_VALUE }
+    if (ec && (ku & 0x0Cu64) != 0u64) { return E_EXT_VALUE }
+  }
   // pathLenConstraint only with keyCertSign asserted (§4.2.1.9)
   if (t[(((base) +% (C_PATHLEN)) & 8191u64)] != NO_PATHLEN &&
       ((fl & F_KU) == 0u64 || (t[(((base) +% (C_KU)) & 8191u64)] & KU_KEY_CERT_SIGN) == 0u64)) { return E_EXT_VALUE }
