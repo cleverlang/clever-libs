@@ -82,7 +82,8 @@ fuzz iterations):
    - Every law is proven, or tested when it is listed in `tests/tested_laws.txt`.
    - The `@noabort` lines are exactly `tests/noabort.expect`, and
      `clever c --require-noabort` builds.
-   - No trap site is left (`tools/sites.py`).
+   - No trap site is left on the C or the wasm target (`tools/sites.py`), and both
+     `clever c` and `clever wasm` build with `--require-noabort`.
 2. **Tables.** The predefined FSE tables match `tests/vectors`. The encoder's sequence codes
    match a model for every length. The corpus exercises every RFC feature (`tests/walk.py`,
    a header walker).

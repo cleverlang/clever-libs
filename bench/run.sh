@@ -20,8 +20,8 @@ mkdir -p "$OUT/frames"
 python3 -I bench/corpus.py "$OUT/corpus" "${CLEVERLANG:-../cleverlang}" > "$OUT/corpus.sha256"
 CLEVER_TV=strict $C c zstd/zstd.clv -o "$OUT/zstd.c"
 $C header zstd/zstd.clv -o "$OUT/zstd_clever.h"
-CLEVER_TV=strict $C wasm zstd/zstd.clv -o "$OUT/zstd.llvm.wasm"
-CLEVER_TV=strict $C wasm zstd/zstd.clv --direct -o "$OUT/zstd.direct.wasm"
+CLEVER_TV=strict $C wasm zstd/zstd.clv --require-noabort -o "$OUT/zstd.llvm.wasm"
+CLEVER_TV=strict $C wasm zstd/zstd.clv --direct --require-noabort -o "$OUT/zstd.direct.wasm"
 FLAGS=(-O3 -mcpu=native -w -I "$OUT" -I /opt/homebrew/include -L /opt/homebrew/lib -lzstd)
 clang bench/c/dbench.c "$OUT/zstd.c" "${FLAGS[@]}" -o "$OUT/dbench"
 clang bench/c/cbench.c "$OUT/zstd.c" "${FLAGS[@]}" -o "$OUT/cbench"
@@ -43,5 +43,5 @@ work=()
 for n in src-1m json-1m bin-1m mixed-4m; do
   work+=("d:$OUT/frames/$n.3.zst" "d:$OUT/frames/$n.19.zst" "c:1:$OUT/corpus/$n" "c:3:$OUT/corpus/$n")
 done
-tools/heavy.sh node bench/wasm/bench.mjs "$OUT/zstd.direct.wasm" "$OUT/zstd.llvm.wasm" "$ROUNDS" "$MS" "${work[@]}"
+tools/heavy.sh node --no-maglev bench/wasm/bench.mjs "$OUT/zstd.direct.wasm" "$OUT/zstd.llvm.wasm" "$ROUNDS" "$MS" "${work[@]}"
 echo "== load after: $(uptime | sed 's/.*averages: //')"

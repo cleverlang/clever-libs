@@ -105,7 +105,7 @@ inline fun hufIx(w: U64): U64 = w >> 52
 inline fun hufStep2(ws: &mut Bytes, w: U64, o: U64, tl: U64): (U64, U64, U64) {
   if (ws.len < WS_SIZE || o > WS_LIT + LIT_CAP) { (w, o, 0u64) }
   else {
-    val f = ws.loadLe32(WS_HUF2 + hufIx(w) * 4u64).toU64()
+    val f = wsLoad32(ws, WS_HUF2 + hufIx(w) * 4u64)
     ws.storeLe16(o, (f >> 8).truncU16())
     (w << (f & 63u64), o + ((f >> 24) & 3u64), f & 15u64)
   }
@@ -145,6 +145,45 @@ fun hufTail(ws: &mut Bytes, src: &Bytes, start: U64, bits0: U64, cons0: U64, ptr
   var cons = cons0
   var ptr = ptr0
   var o = o0
+  // four symbols per reload while 8 bytes of stream are left behind ptr (the main loops'
+  // step, one stream alone)
+  while (o <= oend && oend - o >= 4u64 && ptr >= start && ptr - start >= 8u64 && cons < 16u64 &&
+         ptr <= src.len && src.len - ptr >= 8u64) decreases (oend - o) {
+    val (w, d) = huf4(ws, bits << (cons & 63u64), tl)
+    ws.storeLe32(o, w.truncU32())
+    o = o + 4u64
+    val n1 = cons + (d & 63u64)
+    ptr = ptr - ((n1 & 63u64) >> 3)
+    bits = src.loadLe64(ptr)
+    cons = n1 & 7u64
+  }
+  // fewer than 8 bytes behind ptr: the same, the reload moving back at most to the start
+  // (BIT_reloadDStream's end-of-buffer case, as a min)
+  while (o <= oend && oend - o >= 4u64 && ptr > start && cons <= 16u64 && ptr <= src.len &&
+         src.len - ptr >= 8u64) decreases (oend - o) {
+    val (w, d) = huf4(ws, bits << (cons & 63u64), tl)
+    ws.storeLe32(o, w.truncU32())
+    o = o + 4u64
+    val n1 = cons + (d & 63u64)
+    val k = n1 >> 3
+    val room = ptr - start
+    val mv = if (k < room) { k } else { room }
+    ptr = ptr - mv
+    bits = src.loadLe64(ptr)
+    cons = (n1 & 7u64) + (k - mv) * 8u64
+  }
+  // at the start, the window holds all that is left of the stream: no more reloads
+  if (ptr == start && cons <= 64u64 && ws.len >= WS_SIZE) {
+    var w = if (cons < 64u64) { bits << (cons & 63u64) } else { 0u64 }
+    while (o < oend) decreases (oend - o) {
+      if (cons > 64u64) { return zerr(ERR_CORRUPTION) }
+      val e = wsLoad16(ws, WS_HUF + hufIx(w) * 2u64)
+      ws[o] = (e >> 8).truncU8()
+      o = o + 1u64
+      w = w << (e & 15u64)
+      cons = cons + (e & 15u64)
+    }
+  }
   while (o < oend) decreases (oend - o) {
     if (cons > 64u64) { return zerr(ERR_CORRUPTION) }
     val e = hufEntry(ws, bits, cons, tl)

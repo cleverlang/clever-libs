@@ -11,5 +11,5 @@ d=${1:-dist}
 mkdir -p "$d"
 CLEVER_TV=strict tools/clever.sh c zstd/zstd.clv --require-noabort -o "$d/clever_zstd.c" > /dev/null
 CLEVER_TV=strict tools/clever.sh header zstd/zstd.clv -o "$d/clever_zstd.h"
-CLEVER_TV=strict tools/clever.sh wasm zstd/zstd.clv --direct -o "$d/clever_zstd.wasm"
+CLEVER_TV=strict tools/clever.sh wasm zstd/zstd.clv --direct --require-noabort -o "$d/clever_zstd.wasm"
 echo "dist: $(wc -c < "$d/clever_zstd.c" | tr -d ' ') bytes of C, $(wc -c < "$d/clever_zstd.wasm" | tr -d ' ') bytes of wasm"

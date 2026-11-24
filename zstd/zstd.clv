@@ -16,6 +16,7 @@ package zstd
 // (`clever prove`, `clever c --require-noabort`); the workspace entry is `@noabort(strict)`
 // (no allocation, no stack check, no host call either).
 
+@noabort(strict)
 export fun clever_zstd_dctx_size(): U64 = WS_SIZE
 
 @noabort(strict)
@@ -49,8 +50,10 @@ export fun clever_zstd_error_code(r: U64): U64 = errorCode(r)
 // with its content size, an optional content checksum. Compression is `@noabort` as well:
 // the workspace entry strictly, the allocating one excluding its allocation.
 
+@noabort(strict)
 export fun clever_zstd_compress_bound(n: U64): U64 = compressBound(n)
 
+@noabort(strict)
 export fun clever_zstd_cctx_size(level: I32, n: U64): U64 = cctxSize(level, n)
 
 @noabort(strict)

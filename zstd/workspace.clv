@@ -13,8 +13,8 @@ const WS_WFSE: U64 = 27648u64     // FSE table of Huffman weights: 64 entries of
 const WS_WGT: U64 = 28160u64      // Huffman weights: 256 bytes
 const WS_RANK: U64 = 28416u64     // Huffman ranks: 16 U32
 const WS_STATE: U64 = 28480u64    // per-frame state: 16 U64 (the ST_ slots below)
-const WS_SEQ: U64 = 28608u64      // a batch of decoded sequences: SEQ_BATCH of 16 bytes
-const SEQ_BATCH: U64 = 128u64
+const WS_SEQ: U64 = 28608u64      // a batch of decoded sequences: SEQ_BATCH of 16 bytes (room for 128)
+const SEQ_BATCH: U64 = 4u64
 const WS_HUF2: U64 = 30656u64     // the two-symbol Huffman table: 4096 U32 entries
 const WS_LIT: U64 = 47040u64      // literals of one block
 const LIT_CAP: U64 = 131072u64    // ZSTD_BLOCKSIZE_MAX: the most literals a block has
@@ -51,3 +51,11 @@ inline fun stSet(ws: &mut Bytes, slot: U64, v: U64) {
 // caller's offset is (each is a fixed table base plus a masked index).
 inline fun wsLoad64(ws: &Bytes, at: U64): U64 =
   if (at <= ws.len && ws.len - at >= 8u64) { ws.loadLe64(at) } else { 0u64 }
+
+// The same for 4 and 2 bytes (Huffman entries, indexed by a window's top 12 bits). The
+// check is the fact the prover needs on every target (on wasm it kept these loads
+// otherwise); clang folds it.
+inline fun wsLoad32(ws: &Bytes, at: U64): U64 =
+  if (at <= ws.len && ws.len - at >= 4u64) { ws.loadLe32(at).toU64() } else { 0u64 }
+inline fun wsLoad16(ws: &Bytes, at: U64): U64 =
+  if (at <= ws.len && ws.len - at >= 2u64) { ws.loadLe16(at).toU64() } else { 0u64 }

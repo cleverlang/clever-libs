@@ -61,7 +61,7 @@ fun parseFast14(cw: &mut Bytes, src: &Bytes, bs: U64, be: U64, lo: U64,
       ml = if (x1 != 0u64) { ctz(x1).toU64() >> 3 }
            else { 8u64 + (matchLen(src, c1 + 7u64, ip1 + 8u64, be - ip1 - 8u64) & 0xFFFFFu64) }
     }
-    if (ml < mml || ml < 4u64 || off == 0u64 || mstart < lo || off > mstart - lo || mstart > be || ml > be - mstart) {
+    if (ml < 4u64 || off == 0u64 || mstart < lo || off > mstart - lo || mstart > be || ml > be - mstart) {
       // no match: skip faster the longer there has been none
       val step = 2u64 + (((ip - anchor) >> 6) & 0xFFFFu64)
       nip = if (step < ilimit - ip) { ip + step } else { ilimit }
@@ -88,6 +88,24 @@ fun parseFast14(cw: &mut Bytes, src: &Bytes, bs: U64, be: U64, lo: U64,
       // a position inside the match, for later matches
       if (next - bs >= 2u64 && next <= ilimit) {
         tabSet(cw, CW_FIXED + (hashAt(src, next - 2u64, mml, hl) & hmask) * 4u64, next - 1u64)
+      }
+      // libzstd's immediate repeat: while the second repeat offset matches 4 bytes or more
+      // right at the new position, that match is recorded with no literals (the offsets
+      // swap), with no table lookup
+      while (nip <= ilimit && nip >= anchor && nip >= lo && r1 >= 1u64 && r1 <= nip - lo && nSeq < SEQ_CAP - 1u64 &&
+             nip <= src.len && src.len - nip >= 16u64 && be - nip >= 16u64) decreases (be - nip) {
+        val wr = src.loadLe64(nip)
+        val xr = src.loadLe64(nip - r1) ^ wr
+        if ((xr & 0xFFFFFFFFu64) != 0u64) { break }
+        val rl = if (xr != 0u64) { ctz(xr).toU64() >> 3 }
+                 else { 8u64 + (matchLen(src, nip - r1 + 8u64, nip + 8u64, be - nip - 8u64) & 0xFFFFFu64) }
+        if (rl < 4u64 || rl > be - nip) { break }
+        val (a2, b2, c2) = putSeq(cw, src, nSeq, nLit, nip, 0u64, rl, r1, r0, r1, r2)
+        r0 = a2; r1 = b2; r2 = c2
+        nSeq = nSeq + 1u64
+        tabSet(cw, CW_FIXED + (hashWord(wr, mml, hl) & hmask) * 4u64, nip + 1u64)
+        nip = nip + rl
+        anchor = nip
       }
     }
     if (nip <= ip || nip > be) { break }
@@ -157,7 +175,7 @@ fun parseDouble17(cw: &mut Bytes, src: &Bytes, bs: U64, be: U64, lo: U64,
              else { 8u64 + (matchLen(src, cS + 7u64, ip + 8u64, be - ip - 8u64) & 0xFFFFFu64) }
       }
     }
-    if (ml < mml || ml < 4u64 || off == 0u64 || mstart < lo || off > mstart - lo || mstart > be || ml > be - mstart) {
+    if (ml < 4u64 || off == 0u64 || mstart < lo || off > mstart - lo || mstart > be || ml > be - mstart) {
       // no match: skip faster the longer there has been none
       val step = 1u64 + (((ip - anchor) >> 8) & 0xFFFFu64)
       nip = if (step < ilimit - ip) { ip + step } else { ilimit }
@@ -189,6 +207,25 @@ fun parseDouble17(cw: &mut Bytes, src: &Bytes, bs: U64, be: U64, lo: U64,
       }
       nip = next
       anchor = next
+      // libzstd's immediate repeat: while the second repeat offset matches 4 bytes or more
+      // right at the new position, that match is recorded with no literals (the offsets
+      // swap), with no table lookup
+      while (nip <= ilimit && nip >= anchor && nip >= lo && r1 >= 1u64 && r1 <= nip - lo && nSeq < SEQ_CAP - 1u64 &&
+             nip <= src.len && src.len - nip >= 16u64 && be - nip >= 16u64) decreases (be - nip) {
+        val wr = src.loadLe64(nip)
+        val xr = src.loadLe64(nip - r1) ^ wr
+        if ((xr & 0xFFFFFFFFu64) != 0u64) { break }
+        val rl = if (xr != 0u64) { ctz(xr).toU64() >> 3 }
+                 else { 8u64 + (matchLen(src, nip - r1 + 8u64, nip + 8u64, be - nip - 8u64) & 0xFFFFFu64) }
+        if (rl < 4u64 || rl > be - nip) { break }
+        val (a2, b2, c2) = putSeq(cw, src, nSeq, nLit, nip, 0u64, rl, r1, r0, r1, r2)
+        r0 = a2; r1 = b2; r2 = c2
+        nSeq = nSeq + 1u64
+        tabSet(cw, CW_FIXED + (hashWord(wr, 8u64, hl) & lmask) * 4u64, nip + 1u64)
+        tabSet(cw, stab + (hashWord(wr, mml, cl) & smask) * 4u64, nip + 1u64)
+        nip = nip + rl
+        anchor = nip
+      }
     }
     if (nip <= ip || nip > be) { break }
     ip = nip

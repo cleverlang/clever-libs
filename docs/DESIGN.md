@@ -35,7 +35,7 @@ of libzstd's `ZSTD_DCtx` and `ZSTD_CCtx`.
 - the three sequence tables;
 - the scratch for building tables;
 - per-frame state: repeat offsets, table logs, whether tables may repeat, the sequence reader between batches;
-- a batch of 128 decoded sequences;
+- a batch of decoded sequences (4 are used; the area holds 128);
 - the block's literals (128 KiB), plus 64 bytes of slack for 16-byte copies.
 
 **Encoder workspace** (`clever_zstd_cctx_size(level, n)`):
@@ -66,22 +66,33 @@ the input length. It is never derived from the frame being decoded. They are pla
     holds at most 63 consumed bits, so a reload is `BIT_reloadDStream`'s common case alone,
     with no branch.
   - The four streams are decoded together, four lookups per refill from each, so their
-    latencies overlap. Each stream is then finished alone, one symbol at a time, and must
-    be consumed exactly.
+    latencies overlap. Each stream is then finished alone (`hufTail`): four symbols per
+    branch-free refill while 8 bytes are left behind its pointer, then four per refill
+    that moves back at most to the stream's start, then, once the window holds all that
+    is left, one symbol per lookup with no refill. The stream must be consumed exactly.
+    Streams of very different lengths in bytes (mixed content) end the four-stream loop
+    early, so up to a fifth of a section's literals can go through this tail.
   - Sections of at least 16 Ki literals that average under 7 bits each use a two-symbol
     table instead (libzstd's X2 idea). It is built from the one-symbol table and kept for
     later blocks that reuse the tree. Each lookup yields one or two symbols.
-- **Sequences:** decoded 128 at a time into the workspace, then executed. Two small loops
-  replace one large one. Each keeps its own state in registers, and the compiler's fact
-  engine stays within its per-function budget (below).
+- **Sequences:** decoded 4 at a time into the workspace, then executed. Two small loops
+  replace one large one, and the compiler's fact engine stays within its per-function
+  budget (below). Batches this small let the processor run one batch's copies while it
+  decodes the next, as libzstd's single loop does: 3 to 6 measured 4-5% faster than 128
+  (source code 6-9%), 2 slower. The reader, states and repeat offsets go through the
+  workspace between batches; keeping them in registers instead (a tuple in and out)
+  measured slower.
 - **Execution:** a sequence's literals and match are copied 16 or 8 bytes at a time when at
   least 32 bytes of output room remain after the match, and exactly otherwise.
   - The first 32 bytes of literals, and the first 16 of a match at an offset of 8 or more,
     are copied inline. Only longer runs go to the small copy loops (`wildLits`,
     `wildMatch16`, `wildMatch8`), which most sequences never reach.
-  - Decoding and execution stay separate loops, 128 sequences at a time. A fused loop
+  - Decoding and execution stay separate loops, 4 sequences at a time. A fused loop
     (which kept `execSeq`'s per-sequence checks) measured slower on source code. Why was
     not established.
+  - The decoding loop's speed depends on how clang compiles the repeat-offset choice:
+    after inlining it becomes `csel`s, and a copy of the same loop that clang compiled to
+    a branch tree ran 25-30% slower (round 5 notes, BENCHMARKS.md).
   - Offsets below 8 copy their first 8 bytes one at a time. After that they copy 8 bytes at
     a time from a multiple of the period at least 8 back.
   - A copy may write past the match: later sequences overwrite it, and only bytes within
@@ -144,6 +155,11 @@ and the reader zero-fills nothing. A stream shorter than 8 bytes is read byte by
   - Levels 1–2 use a greedy parser over one hash table. Two positions are hashed and looked
     up per step (libzstd's pipelining). The most recent offset is tried first, one byte
     ahead, and positions are skipped faster the longer no match is found.
+  - After each match, while the second repeat offset matches 4 bytes or more right at
+    the new position, that match is recorded with no literals and no table lookup
+    (libzstd's "immediate repcode", levels 1-4).
+  - A candidate is taken from 4 equal bytes, as libzstd's: the minimum match (5 or 6
+    bytes) only sets what is hashed.
   - Every candidate is compared 8 bytes at once against the word already loaded. A length
     below 8 comes from `ctz`, and `matchLen` is called only past 8 equal bytes.
   - At the usual table logs (level 1: 2^14 and 6 bytes; level 3: 2^17, 2^16 and 5 bytes),

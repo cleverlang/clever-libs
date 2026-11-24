@@ -7,7 +7,8 @@
 #  1. obligations: `clever check`; zstd/parsers_fixed.clv is what tools/gen_parsers.py makes
 #     of compress.clv; `clever prove` of every module (laws proven, cached in
 #     out/prove-cache) and of the API (`@noabort` on every decoder export, strict where
-#     it says so); `clever c --require-noabort`; no trap site left (tools/sites.py)
+#     it says so); `clever c --require-noabort`; no trap site left (tools/sites.py), on
+#     the C and the wasm target
 #  2. the predefined FSE tables against tests/vectors (interpreter); the encoder's sequence
 #     codes against a model; the corpus exercises every RFC feature (tests/walk.py)
 #  3. C: the corpus (tests/corpus.py, frames from /opt/homebrew/bin/zstd and hand-built
@@ -66,6 +67,10 @@ grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.exp
 $C c zstd/zstd.clv --require-noabort -o "$OUT/zstd.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
 sites=$(python3 tools/sites.py zstd/zstd.clv 2>&1 | grep -v '^?:0:0  out' | grep -c '^zstd/' || true)
 [[ $sites == 0 ]] || { python3 tools/sites.py zstd/zstd.clv; fail "trap sites left in the decoder"; }
+# the same on the wasm target: its optimizer differs, and a site kept there traps in
+# dist/clever_zstd.wasm (two such loads went unchecked before round 5)
+wsites=$(python3 tools/sites.py zstd/zstd.clv --target wasm 2>&1 | grep -v '^?:0:0  out' | grep -c '^zstd/' || true)
+[[ $wsites == 0 ]] || { python3 tools/sites.py zstd/zstd.clv --target wasm; fail "trap sites left on the wasm target"; }
 echo "   every decoder export @noabort (the workspace entry strict); no trap site left"
 
 step "predefined FSE tables"
@@ -129,12 +134,12 @@ if [[ $full == 1 ]]; then
 fi
 
 step "wasm: LLVM route and clever wasm --direct"
-$C wasm zstd/zstd.clv -o "$OUT/zstd.llvm.wasm"
-$C wasm zstd/zstd.clv --direct -o "$OUT/zstd.direct.wasm"
+$C wasm zstd/zstd.clv --require-noabort -o "$OUT/zstd.llvm.wasm"
+$C wasm zstd/zstd.clv --direct --require-noabort -o "$OUT/zstd.direct.wasm"
 command -v wasm-validate > /dev/null && wasm-validate "$OUT/zstd.direct.wasm"
-node tests/wasm/dcheck.mjs "$CORPUS/expect" "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm" "$CORPUS"/zst/*.zst
+node --no-maglev tests/wasm/dcheck.mjs "$CORPUS/expect" "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm" "$CORPUS"/zst/*.zst
 # the encoder on wasm: the same bytes as native C (the frames of the encoder section)
-node tests/wasm/ccheck.mjs "$CORPUS/raw" "$edir" 1,3,9,19 "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm"
+node --no-maglev tests/wasm/ccheck.mjs "$CORPUS/raw" "$edir" 1,3,9,19 "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm"
 
 step "dist/ and clever.lock are current"
 tools/dist.sh "$OUT/dist" > /dev/null
