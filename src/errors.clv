@@ -52,3 +52,4 @@ const V_NO_PROOF: U64 = 50u64      // the NSEC/NSEC3 records do not prove the de
 const V_INSECURE: U64 = 51u64      // opt-out, or NSEC3 iterations above the limit
 const V_NXDOMAIN: U64 = 52u64      // proven: the name does not exist
 const V_NODATA: U64 = 53u64        // proven: the name exists, the type does not
+const V_WILDCARD: U64 = 54u64      // verified, by a wildcard expansion: that no closer name exists is not proven

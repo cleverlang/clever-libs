@@ -44,21 +44,18 @@ inline fun kindErr(k: U64): U64 =
 // buffer of `avail` octets. A label needs its octets and the octet after it inside the
 // buffer, and leaves room for the root (wl + 1 + len <= 254); a pointer's target must be
 // below `frag`; the root ends the name (wire length wl + 1).
-inline fun nameStep(b0: U64, b1: U64, pos: U64, frag: U64, wl: U64, avail: U64): U64 {
-  if (pos >= avail) { return K_SHORT }
-  if (b0 == 0u64) { return packStep(K_END, pos +% 1u64, frag, wl +% 1u64) }
-  val top = b0 & 0xC0u64
-  if (top == 0xC0u64) {
-    if (avail -% pos < 2u64) { return K_SHORT }
-    val t = ((b0 & 0x3Fu64) << 8) | (b1 & 0xFFu64)
-    if (t >= frag) { return K_POINTER }
-    return packStep(K_PTR, t, t, wl)
+inline fun nameStep(b0: U64, b1: U64, pos: U64, frag: U64, wl: U64, avail: U64): U64 =
+  if (pos >= avail) { K_SHORT }
+  else if (b0 == 0u64) { packStep(K_END, pos +% 1u64, frag, wl +% 1u64) }
+  else if ((b0 & 0xC0u64) == 0xC0u64) {
+    if (avail -% pos < 2u64) { K_SHORT }
+    else if ((((b0 & 0x3Fu64) << 8) | (b1 & 0xFFu64)) >= frag) { K_POINTER }
+    else { packStep(K_PTR, ((b0 & 0x3Fu64) << 8) | (b1 & 0xFFu64), ((b0 & 0x3Fu64) << 8) | (b1 & 0xFFu64), wl) }
   }
-  if (top != 0u64) { return K_LABEL_TYPE }
-  if (wl > 253u64 || b0 > 253u64 -% wl) { return K_LONG }
-  if (avail -% pos <= b0 +% 1u64) { return K_SHORT }
-  packStep(K_LABEL, pos +% 1u64 +% b0, frag, wl +% 1u64 +% b0)
-}
+  else if ((b0 & 0xC0u64) != 0u64) { K_LABEL_TYPE }
+  else if (wl > 253u64 || b0 > 253u64 -% wl) { K_LONG }
+  else if (avail -% pos <= b0 +% 1u64) { K_SHORT }
+  else { packStep(K_LABEL, pos +% 1u64 +% b0, frag, wl +% 1u64 +% b0) }
 
 // ---- reading a name in a message ------------------------------------------------------------
 

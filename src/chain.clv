@@ -43,9 +43,12 @@ fun segmentCount(c: &Bytes): U64 {
 
 inline fun recCount(x: &Bytes): U64 = ixRd16(x, 6u64) +% ixRd16(x, 8u64) +% ixRd16(x, 10u64)
 
-// Verify the DNSKEY RRset of (km, kx) by one of its keys that matches a DS of (dm, dx):
-// V_OK (the set is trusted), else the last failure
-fun trustKeys(dm: &Bytes, dx: &Bytes, km: &Bytes, kx: &Bytes, now: U64, w: &mut Bytes, budget: &mut Array<U64, 1>): U64 {
+// Verify the DNSKEY RRset of (km, kx) by one of its keys that matches a DS of (dm, dx),
+// the RRSIG's owner being that key's owner: V_OK (the set is trusted; the trusted key's
+// record index in zk[0]), else the last failure. The trusted set is exactly the DNSKEY
+// records of the answer section with that owner and class (the RRset the RRSIG covers).
+fun trustKeys(dm: &Bytes, dx: &Bytes, km: &Bytes, kx: &Bytes, now: U64, w: &mut Bytes, budget: &mut Array<U64, 1>,
+    zk: &mut Array<U64, 1>): U64 {
   val nd = recCount(dx)
   val nk = recCount(kx)
   var last = V_NO_KEY
@@ -68,8 +71,15 @@ fun trustKeys(dm: &Bytes, dx: &Bytes, km: &Bytes, kx: &Bytes, now: U64, w: &mut 
               rd16(km, recRdata(kx, s) +% 16u64) == tag) {
             if (budget[0] == 0u64) { return V_BUDGET }
             budget[0] = budget[0] -% 1u64
-            val r = verifyRrsig(km, kx, s, km, kx, j, now, w)
-            if (r == V_OK) { return V_OK }
+            var so: Array<U8, 256> = [0; 256]
+            var jo: Array<U8, 256> = [0; 256]
+            val sl = nameCopyArr(so, km, recOwner(kx, s))
+            val jl = nameCopyArr(jo, km, recOwner(kx, j))
+            val r = if (sameName(so, sl, jo, jl)) { verifyRrsig(km, kx, s, km, kx, j, now, w) } else { V_SIGNER }
+            if (r == V_OK) {
+              zk[0] = j
+              return V_OK
+            }
             last = r
           }
         }
@@ -79,12 +89,26 @@ fun trustKeys(dm: &Bytes, dx: &Bytes, km: &Bytes, kx: &Bytes, now: U64, w: &mut 
   last
 }
 
-// every RRSIG-covered RRset of section `sec` of (m, x) verifies by a key of (km, kx), and
-// every other record of that section is covered by a verified RRSIG
-fun verifySection(m: &Bytes, x: &Bytes, sec: U64, km: &Bytes, kx: &Bytes, now: U64, w: &mut Bytes,
+// a DNSKEY record of (km, kx) in the trusted set: the answer section's DNSKEYs with the
+// owner and class of the trusted key zk
+fun inTrustedSet(km: &Bytes, kx: &Bytes, j: U64, zk: U64): Bool {
+  if (recType(kx, j) != T_DNSKEY || recSection(kx, j) != 1u64 || recClass(kx, j) != recClass(kx, zk)) { return false }
+  var a: Array<U8, 256> = [0; 256]
+  var b: Array<U8, 256> = [0; 256]
+  val al = nameCopyArr(a, km, recOwner(kx, j))
+  val bl = nameCopyArr(b, km, recOwner(kx, zk))
+  sameName(a, al, b, bl)
+}
+
+// every RRSIG-covered RRset of section `sec` of (m, x) verifies by a key of the trusted
+// set of (km, kx) (inTrustedSet), and every other record of that section is covered by a
+// verified RRSIG. V_OK, or V_WILDCARD when a verified RRSIG's Labels is fewer than its
+// owner's (an expansion: RFC 4035 §5.3.4's proof that no closer name exists is not made)
+fun verifySection(m: &Bytes, x: &Bytes, sec: U64, km: &Bytes, kx: &Bytes, zk: U64, now: U64, w: &mut Bytes,
     budget: &mut Array<U64, 1>): U64 {
   val n = recCount(x)
   val nk = recCount(kx)
+  var wild = false
   var ok: Array<U8, 512> = [0; 512]      // records of the section covered by a verified RRSIG
   for (s in 0u64 until MAX_RR) {
     if (s >= n) { break }
@@ -93,8 +117,7 @@ fun verifySection(m: &Bytes, x: &Bytes, sec: U64, km: &Bytes, kx: &Bytes, now: U
       var r = V_NO_KEY
       for (j in 0u64 until MAX_RR) {
         if (j >= nk) { break }
-        if (r != V_OK && recType(kx, j) == T_DNSKEY && recSection(kx, j) == 1u64 &&
-            keyTag(km, recRdata(kx, j), recRdlen(kx, j)) == tag) {
+        if (r != V_OK && keyTag(km, recRdata(kx, j), recRdlen(kx, j)) == tag && inTrustedSet(km, kx, j, zk)) {
           if (budget[0] == 0u64) { return V_BUDGET }
           budget[0] = budget[0] -% 1u64
           r = verifyRrsig(m, x, s, km, kx, j, now, w)
@@ -106,6 +129,9 @@ fun verifySection(m: &Bytes, x: &Bytes, sec: U64, km: &Bytes, kx: &Bytes, now: U
         var cur: Array<U8, 256> = [0; 256]
         val ol = nameCopyArr(own, m, recOwner(x, s))
         val covered = rd16(m, recRdata(x, s))
+        val olab = labelCount(own, 0u64)
+        val starOwner = own[0] == 1u8 && own[1] == 42u8
+        if (!starOwner && rd8(m, recRdata(x, s) +% 3u64) < olab) { wild = true }
         for (i in 0u64 until MAX_RR) {
           if (i >= n) { break }
           if (recSection(x, i) == sec && recType(x, i) == covered) {
@@ -122,7 +148,17 @@ fun verifySection(m: &Bytes, x: &Bytes, sec: U64, km: &Bytes, kx: &Bytes, now: U
       return V_NO_KEY
     }
   }
-  V_OK
+  if (wild) { V_WILDCARD } else { V_OK }
+}
+
+// records of section sec other than RRSIG and OPT
+fun dataCount(x: &Bytes, sec: U64): U64 {
+  var k = 0u64
+  for (i in 0u64 until MAX_RR) {
+    if (i >= recCount(x)) { break }
+    if (recSection(x, i) == sec && recType(x, i) != T_RRSIG && recType(x, i) != T_OPT) { k = k +% 1u64 }
+  }
+  k
 }
 
 // Validate the chain (see above): V_OK when the final response's answer section (and its
@@ -136,6 +172,7 @@ fun chainVerify(anchors: &Bytes, chain: &Bytes, now: U64, w: &mut Bytes): U64 {
   var fx: Array<U8, 8224> = [0; 8224]     // the next segment's index
   if (isErr(parseMsg(anchors, ax))) { return V_MALFORMED }
   var budget: Array<U64, 1> = [CHAIN_BUDGET]
+  var zk: Array<U64, 1> = [0; 1]
   var dsSeg = 0xFFFFFFFFFFFFFFFFu64        // the DS source: the anchors, or a segment
   for (z in 0u64 until MAX_ZONES) {
     val ks = segment(chain, 2u64 *% z)
@@ -145,12 +182,12 @@ fun chainVerify(anchors: &Bytes, chain: &Bytes, now: U64, w: &mut Bytes): U64 {
     if (ka > chain.len || kl > chain.len - ka) { return V_MALFORMED }
     if (isErr(parseMsg(chain.sub(ka, kl), kx))) { return V_MALFORMED }
     val t = if (dsSeg == 0xFFFFFFFFFFFFFFFFu64) {
-      trustKeys(anchors, ax, chain.sub(ka, kl), kx, now, w, budget)
+      trustKeys(anchors, ax, chain.sub(ka, kl), kx, now, w, budget, zk)
     } else {
       val da = dsSeg >> 32
       val dl = dsSeg & 0xFFFFFFFFu64
       if (da > chain.len || dl > chain.len - da) { return V_MALFORMED }
-      trustKeys(chain.sub(da, dl), ax, chain.sub(ka, kl), kx, now, w, budget)
+      trustKeys(chain.sub(da, dl), ax, chain.sub(ka, kl), kx, now, w, budget, zk)
     }
     if (t != V_OK) { return t }
     val next = segment(chain, 2u64 *% z +% 1u64)
@@ -160,14 +197,30 @@ fun chainVerify(anchors: &Bytes, chain: &Bytes, now: U64, w: &mut Bytes): U64 {
     if (na > chain.len || nl > chain.len - na) { return V_MALFORMED }
     if (isErr(parseMsg(chain.sub(na, nl), fx))) { return V_MALFORMED }
     if (2u64 *% z +% 2u64 == ns) {
-      // the final response: its answer and authority sections
-      val a = verifySection(chain.sub(na, nl), fx, 1u64, chain.sub(ka, kl), kx, now, w, budget)
-      if (a != V_OK) { return a }
-      return verifySection(chain.sub(na, nl), fx, 2u64, chain.sub(ka, kl), kx, now, w, budget)
+      // the final response: its answer and authority sections; with no answer, the
+      // denial its authority section proves for the question
+      val a = verifySection(chain.sub(na, nl), fx, 1u64, chain.sub(ka, kl), kx, zk[0], now, w, budget)
+      if (a != V_OK && a != V_WILDCARD) { return a }
+      val b = verifySection(chain.sub(na, nl), fx, 2u64, chain.sub(ka, kl), kx, zk[0], now, w, budget)
+      if (b != V_OK && b != V_WILDCARD) { return b }
+      if (dataCount(fx, 1u64) == 0u64) {
+        if (ixRd16(fx, 4u64) != 1u64) { return V_NO_PROOF }
+        var q: Array<U8, 256> = [0; 256]
+        if (nameCopyArr(q, chain.sub(na, nl), ixRd16(fx, 20u64)) == 0u64) { return V_MALFORMED }
+        var n3 = false
+        for (i in 0u64 until MAX_RR) {
+          if (i >= recCount(fx)) { break }
+          if (recType(fx, i) == T_NSEC3 && recSection(fx, i) == 2u64) { n3 = true }
+        }
+        val qt = ixRd16(fx, 24u64)
+        return if (n3) { nsec3Proof(chain.sub(na, nl), fx, q, qt) } else { nsecProof(chain.sub(na, nl), fx, q, qt) }
+      }
+      return if (a == V_WILDCARD || b == V_WILDCARD) { V_WILDCARD } else { V_OK }
     }
     // the child's DS response, verified by this zone's keys, becomes the DS source
-    val d = verifySection(chain.sub(na, nl), fx, 1u64, chain.sub(ka, kl), kx, now, w, budget)
+    val d = verifySection(chain.sub(na, nl), fx, 1u64, chain.sub(ka, kl), kx, zk[0], now, w, budget)
     if (d != V_OK) { return d }
+    if (dataCount(fx, 1u64) == 0u64) { return V_NO_PROOF }
     ax = fx
     dsSeg = next
   }

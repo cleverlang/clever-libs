@@ -22,7 +22,7 @@ import dns.rrset
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-V_OK, V_NO_KEY, V_BUDGET, V_EXPIRED = 0, 47, 48, 42
+V_OK, V_NO_KEY, V_BUDGET, V_EXPIRED, V_NO_PROOF, V_NXDOMAIN, V_WILDCARD = 0, 47, 48, 42, 50, 52, 54
 NOW = 1_800_000_000
 INC, EXP = NOW - 3600, NOW + 86400
 POL = dns.dnssec.allow_all_policy
@@ -62,13 +62,27 @@ def build(r, mutation=None):
         zones.append((z, k, dk))
     exp = NOW - 10 if mutation == "expired" else EXP
     segs = []
+    evil = ed25519.Ed25519PrivateKey.generate()
+    edk = dns.dnssec.make_dnskey(evil.public_key(), dns.dnssec.Algorithm.ED25519, flags=257)
+    leafz = names[-1]
+    www = dns.name.Name((b"www",) + leafz.labels)
     for i, (z, k, dk) in enumerate(zones):
         ks = dns.rrset.from_rdata(z, 3600, dk)
-        segs.append(resp(z, "DNSKEY", [ks, dns.rrset.from_rdata(z, 3600, sign(ks, k, z, dk, exp))]))
+        ans = [ks, dns.rrset.from_rdata(z, 3600, sign(ks, k, z, dk, exp))]
+        # an attacker's key under another owner in the same answer: never in the trusted set
+        if mutation == "inject" and i == len(zones) - 1:
+            ans.append(dns.rrset.from_rdata(www, 3600, edk))
+        if mutation == "injectds" and i == 0 and len(zones) > 1:
+            ans.append(dns.rrset.from_rdata(zones[1][0], 3600, edk))
+        segs.append(resp(z, "DNSKEY", ans))
         if i + 1 < len(zones):
             cz, _, cdk = zones[i + 1]
             ds = dns.rrset.from_rdata(cz, 3600, dns.dnssec.make_ds(cz, cdk, "SHA256", policy=POL))
             ans = [ds] if mutation == "nodssig" and i == 0 else [ds, dns.rrset.from_rdata(cz, 3600, sign(ds, k, z, dk))]
+            if mutation == "injectds" and i == 0:
+                # a forged DS signed by the injected key (owner: the child)
+                fake = dns.rrset.from_rdata(cz, 3600, dns.dnssec.make_ds(cz, edk, "SHA256", policy=POL))
+                ans = [fake, dns.rrset.from_rdata(cz, 3600, sign(fake, evil, cz, edk))]
             segs.append(resp(cz, "DS", ans))
     leaf, lk, ldk = zones[-1]
     owner = dns.name.Name((b"www",) + leaf.labels)
@@ -76,6 +90,29 @@ def build(r, mutation=None):
     sig = sign(a, lk, leaf, ldk)
     sigset = dns.rrset.from_rdata(owner, 300, sig)
     final = resp(owner, "A", [a, sigset])
+    if mutation == "inject":
+        a2 = dns.rrset.from_text(www, 300, "IN", "A", "203.0.113.66")
+        final = resp(www, "A", [a2, dns.rrset.from_rdata(www, 300, sign(a2, evil, www, edk))])
+    if mutation == "wildcard":
+        star = dns.name.Name((b"*",) + leaf.labels)
+        ws = dns.rrset.from_text(star, 300, "IN", "A", "192.0.2.99")
+        wsig = sign(ws, lk, leaf, ldk)
+        served = dns.name.Name((b"x", b"y") + leaf.labels)
+        wa = dns.rrset.RRset(served, ws.rdclass, ws.rdtype); wa.update(ws); wa.ttl = 300
+        final = resp(served, "A", [wa, dns.rrset.from_rdata(served, 300, wsig)])
+    if mutation in ("nxdomain", "noproof"):
+        q = dns.name.Name((b"nx",) + leaf.labels)
+        m = dns.message.make_query(q, "A")
+        m.flags |= 0x8000 | 3
+        if mutation == "nxdomain":
+            # the zone holds the apex and www: apex -> www -> apex covers nx and *.
+            n1 = dns.rrset.from_text(leaf, 300, "IN", "NSEC", "%s A NS SOA RRSIG NSEC DNSKEY" % www.to_text())
+            n2 = dns.rrset.from_text(www, 300, "IN", "NSEC", "%s A RRSIG NSEC" % leaf.to_text())
+            auth = []
+            for nn in (n1, n2):
+                auth += [nn, dns.rrset.from_rdata(nn.name, 300, sign(nn, lk, leaf, ldk))]
+            m.authority = auth
+        final = m.to_wire()
     if mutation == "badsig":
         final = final[:-1] + bytes([final[-1] ^ 1])
     if mutation == "keytrap":
@@ -103,7 +140,9 @@ def main():
     cases = []
     for _ in range(n):
         for mut, want in [(None, V_OK), ("anchor", V_NO_KEY), ("badsig", V_NO_KEY), ("nodssig", V_NO_KEY),
-                          ("expired", V_EXPIRED), ("keytrap", V_BUDGET)]:
+                          ("expired", V_EXPIRED), ("keytrap", V_BUDGET), ("inject", V_NO_KEY),
+                          ("injectds", V_NO_KEY), ("wildcard", V_WILDCARD), ("nxdomain", V_NXDOMAIN),
+                          ("noproof", V_NO_PROOF)]:
             st = r.getstate()
             an, ch = build(r, mut)
             cases.append((an, ch, want, mut))

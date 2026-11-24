@@ -134,7 +134,7 @@ law pad_both_past(i: U64, n: U64, m: U64, v: U64, u: U64): i < n || i < m || oct
 law pad_order(i: U64, n: U64, m: U64, v: U64, u: U64): v > 255u64 || u > 255u64 || i >= n || i >= m ||
   octetCmp(padAt(i, n, v), padAt(i, m, u)) == octetCmp(v, u)
   proof by bv
-law pad_prefix_first(i: U64, n: U64, m: U64, v: U64, u: U64): v > 255u64 || i < n || i >= m ||
+law pad_prefix_first(i: U64, n: U64, m: U64, v: U64, u: U64): u > 255u64 || i < n || i >= m ||
   octetCmp(padAt(i, n, v), padAt(i, m, u)) == CMP_LT
   proof by bv
 
