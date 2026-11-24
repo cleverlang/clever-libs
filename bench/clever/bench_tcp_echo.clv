@@ -21,14 +21,35 @@ suspend fun echoConn(net: Net, connFd: U64, totalBytes: &Atomic<U64>) {
   var myNet = net
   val conn = TcpStream(connFd)
   conn.setNoDelay(myNet, true)
+  if (myNet.setNonBlock(connFd) == fsFail) {
+    conn.close(myNet)
+    return
+  }
   var buf = Bytes.zeros(4096u64)
   var echoed = 0u64
   while (true) {
-    val n = conn.readAsync(myNet, buf)
-    if (n == 0u64 || n == fsFail) { break }
-    val w = conn.writeAllAsync(myNet, buf.sub(0u64, n))
-    if (w < n) { break }
-    echoed = echoed +% w
+    val n = conn.read(myNet, buf)
+    if (n == netAgain) {
+      clvWaitRead(connFd -% 1u64)
+    } else if (n == 0u64 || n == fsFail) {
+      break
+    } else {
+      val w = conn.write(myNet, buf.sub(0u64, n))
+      if (w == n) {
+        echoed = echoed +% w
+      } else if (w == netAgain) {
+        val w2 = conn.writeAllAsync(myNet, buf.sub(0u64, n))
+        if (w2 < n) { break }
+        echoed = echoed +% w2
+      } else if (w == 0u64 || w == fsFail) {
+        break
+      } else {
+        val rem = n -% w
+        val w2 = conn.writeAllAsync(myNet, buf.sub(w, rem))
+        if (w2 < rem) { break }
+        echoed = echoed +% w +% w2
+      }
+    }
   }
   conn.close(myNet)
   val _ = totalBytes.fetchAdd(echoed)

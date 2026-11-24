@@ -17,11 +17,11 @@
 
 Full tables (including all wins, ties, and honest losses) in [`BENCHMARKS.md`](BENCHMARKS.md):
 
-- **Structured task spawn/join (`10k` / `100k`):** **`0.83 ms` / `8.52 ms`** vs Tokio `4.29 ms` / `42.06 ms` (**5.17x / 4.94x faster**)
-- **MPSC `8→1` fan-in (`1M` msgs):** **`29.4 ms`** vs Tokio `127.6 ms` (**4.35x faster**; `1→1` on 4T is an honest `0.46x` loss due to single global queue, while 1T `1→1` wins `12.80x` at 105M msgs/s)
-- **Actor request-reply RPC (`500k` RPCs):** **`183.2 ms`** vs Tokio `3,477.2 ms` (**18.98x faster** on 4T; **142.99x faster** on 1T)
-- **Async timer storm (`10,000` concurrent `sleep` timers, `1–50 ms`):** **`53.9 ms`** vs Tokio `53.6 ms` (**0.99x tie**)
-- **Async TCP echo server (`1,000` concurrent conns × `4 KiB`):** **`137,790 rps`** vs Tokio `136,472 rps` (**1.01x tie/win**; `0.86x–0.93x` across 64/256/1,000 × 64B & 4KiB)
+- **Structured task spawn/join (`10k` / `100k`):** **`1.56 ms` / `14.24 ms`** vs Tokio `4.54 ms` / `45.09 ms` (**2.91x / 3.17x faster** on 4T; **6.52x / 7.22x faster** on 1T)
+- **MPSC `1→1` & `8→1` (`1M` msgs, cap 256):** **`14.11 ms` / `50.45 ms`** vs Tokio `35.42 ms` / `124.89 ms` (**2.51x / 2.48x faster** on 4T; **9.80x / 9.50x faster** on 1T)
+- **Actor request-reply RPC (`500k` RPCs):** **`33.10 ms`** vs Tokio `3,596.97 ms` (**108.67x faster** on 4T; **81.69x faster** on 1T)
+- **Async timer storm (`10,000` concurrent `sleep` timers, `1–50 ms`):** **`52.27 ms`** vs Tokio `53.44 ms` (**1.02x faster**)
+- **Async TCP echo server (`64 / 256 / 1,000` concurrent conns × `64 B / 4 KiB`):** **`155.9k–176.8k rps`** (**1.01x–1.02x win** on 256c & 1,000c × 4 KiB, **0.99x tie** on 1,000c × 64 B, **0.95x–0.98x** within 2–5% on 64c & 256c × 64 B)
 
 ## Modules (`src/`)
 

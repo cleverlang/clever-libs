@@ -41,8 +41,15 @@ fun TcpListener.acceptNonBlock(&this, net: &mut Net): U64 =
   net.acceptNonBlock(this.handle)
 
 // Non-blocking M:N async accept suspending on the kqueue/epoll reactor.
-suspend fun TcpListener.acceptAsync(&this, net: &mut Net): TcpStream =
-  TcpStream(net.acceptAsync(this.handle))
+suspend fun TcpListener.acceptAsync(&this, net: &mut Net): TcpStream {
+  if (net.setNonBlock(this.handle) == fsFail) { return TcpStream(0u64) }
+  while (true) {
+    val c = net.acceptNonBlock(this.handle)
+    if (c != netAgain) { return TcpStream(c) }
+    clvWaitRead(this.handle -% 1u64)
+  }
+  TcpStream(0u64)
+}
 
 fun TcpListener.close(&this, net: &mut Net): U64 {
   if (this.handle == 0u64) { return 0u64 }
@@ -72,8 +79,15 @@ fun TcpStream.readTimeout(&this, net: &mut Net, buf: &mut Bytes, timeoutMs: U64)
   net.recvTimeout(this.handle, buf, timeoutMs)
 
 // Non-blocking M:N async read suspending until bytes arrive, EOF (0), or error (`fsFail`).
-suspend fun TcpStream.readAsync(&this, net: &mut Net, buf: &mut Bytes): U64 =
-  net.recvAsync(this.handle, buf)
+suspend fun TcpStream.readAsync(&this, net: &mut Net, buf: &mut Bytes): U64 {
+  if (net.setNonBlock(this.handle) == fsFail) { return fsFail }
+  while (true) {
+    val n = net.recv(this.handle, buf)
+    if (n != netAgain) { return n }
+    clvWaitRead(this.handle -% 1u64)
+  }
+  fsFail
+}
 
 // Async read with millisecond deadline timeout (`netAgain` on timeout).
 suspend fun TcpStream.readWithTimeoutAsync(
@@ -101,8 +115,15 @@ suspend fun TcpStream.readWithTimeoutAsync(
 fun TcpStream.write(&this, net: &mut Net, src: &Bytes): U64 =
   net.send(this.handle, src)
 
-suspend fun TcpStream.writeAsync(&this, net: &mut Net, src: &Bytes): U64 =
-  net.sendAsync(this.handle, src)
+suspend fun TcpStream.writeAsync(&this, net: &mut Net, src: &Bytes): U64 {
+  if (net.setNonBlock(this.handle) == fsFail) { return fsFail }
+  while (true) {
+    val n = net.send(this.handle, src)
+    if (n != netAgain) { return n }
+    clvWaitWrite(this.handle -% 1u64)
+  }
+  fsFail
+}
 
 // Write all bytes of `src` synchronously, looping over short writes.
 fun TcpStream.writeAll(&this, net: &mut Net, src: &Bytes): U64 {
@@ -120,8 +141,21 @@ fun TcpStream.writeAll(&this, net: &mut Net, src: &Bytes): U64 {
 }
 
 // Write all bytes of `src` asynchronously over the M:N reactor.
-suspend fun TcpStream.writeAllAsync(&this, net: &mut Net, src: &Bytes): U64 =
-  net.sendAllAsync(this.handle, src)
+suspend fun TcpStream.writeAllAsync(&this, net: &mut Net, src: &Bytes): U64 {
+  if (net.setNonBlock(this.handle) == fsFail) { return 0u64 }
+  var off = 0u64
+  while (off < src.len) {
+    val n = net.send(this.handle, src.sub(off, src.len -% off))
+    if (n == netAgain) {
+      clvWaitWrite(this.handle -% 1u64)
+    } else if (n == 0u64 || n == fsFail) {
+      return off
+    } else {
+      off = off +% n
+    }
+  }
+  off
+}
 
 // 1-syscall scatter-gather write (`writev`) of two buffers `a` and `b`.
 fun TcpStream.writeVectored(&this, net: &mut Net, a: &Bytes, b: &Bytes): U64 =
