@@ -1,0 +1,84 @@
+package dns
+
+// Laws proven by the kernel (`clever prove`): `proof by bv` bit-blasts the claim, a SAT
+// solver refutes its negation and the kernel checks the LRAT certificate. No `sorry`, no
+// trusted shortcut. docs/DESIGN.md §7 says what each covers. Each is about the function the
+// shipped code calls (nameStep, fold, octetCmp, ...), not a copy of it.
+
+// ---- §3.2: the decoder step ------------------------------------------------------------------
+
+// a state the decoder can be in: positions inside a message of at most 65,535 bytes, a
+// wire length that leaves room for the root
+inline fun stepPre(pos: U64, frag: U64, wl: U64, avail: U64): Bool =
+  avail <= 65535u64 && pos < 65536u64 && frag <= 65535u64 && wl <= 254u64
+
+// the termination measure: the fragment start, then the room left in the name
+inline fun measure(frag: U64, wl: U64): U64 = frag *% 256u64 +% (255u64 -% wl)
+
+// 1. every step that does not end the name strictly decreases the measure: no input can
+// make the decoder come back to a state, so it terminates whatever the bytes are
+law name_step_decreases(b0: U8, b1: U8, pos: U64, frag: U64, wl: U64, avail: U64):
+  !stepPre(pos, frag, wl, avail) || {
+    val r = nameStep(b0.toU64(), b1.toU64(), pos, frag, wl, avail)
+    (stepKind(r) != K_LABEL && stepKind(r) != K_PTR) ||
+      (measure(stepFrag(r), stepWl(r)) < measure(frag, wl) && stepWl(r) <= 254u64)
+  }
+  proof by bv
+
+// 2. a pointer goes strictly below its fragment's start, and starts the next fragment there
+law name_ptr_backward(b0: U8, b1: U8, pos: U64, frag: U64, wl: U64, avail: U64):
+  !stepPre(pos, frag, wl, avail) || {
+    val r = nameStep(b0.toU64(), b1.toU64(), pos, frag, wl, avail)
+    stepKind(r) != K_PTR ||
+      (stepPos(r) < frag && stepFrag(r) == stepPos(r) && stepWl(r) == wl && pos +% 1u64 < avail)
+  }
+  proof by bv
+
+// 3. a label: at most 63 octets, all inside the buffer with the octet after them, the
+// fragment kept, the wire length at most 254 (room for the root); the root ends the name
+// at most 255; the label types 01 and 10 never are accepted
+law name_label_bounds(b0: U8, b1: U8, pos: U64, frag: U64, wl: U64, avail: U64):
+  !stepPre(pos, frag, wl, avail) || {
+    val r = nameStep(b0.toU64(), b1.toU64(), pos, frag, wl, avail)
+    (stepKind(r) != K_LABEL ||
+      (b0 <= 63u8 && stepWl(r) == wl +% 1u64 +% b0.toU64() && stepWl(r) <= 254u64 &&
+       stepPos(r) == pos +% 1u64 +% b0.toU64() && stepPos(r) < avail && stepFrag(r) == frag)) &&
+    (stepKind(r) != K_END || (b0 == 0u8 && stepWl(r) == wl +% 1u64 && stepWl(r) <= 255u64 && pos < avail))
+  }
+  proof by bv
+
+law name_label_types(b0: U8, b1: U8, pos: U64, frag: U64, wl: U64, avail: U64):
+  (b0 & 0xC0u8) != 0x40u8 && (b0 & 0xC0u8) != 0x80u8 ||
+    !stepOk(nameStep(b0.toU64(), b1.toU64(), pos, frag, wl, avail))
+  proof by bv
+
+// 4. the step's result fields read back what it packed (positions below 2^16)
+law name_step_pack(k: U64, pos: U64, frag: U64, wl: U64): k > 15u64 || pos > 65535u64 || frag > 65535u64 || wl > 511u64 || {
+    val r = packStep(k, pos, frag, wl)
+    stepKind(r) == k && stepPos(r) == pos && stepFrag(r) == frag && stepWl(r) == wl
+  }
+  proof by bv
+
+// ---- §3.3: case folding and the canonical order -------------------------------------------
+
+law fold_only_letters(c: U64): fold(c) == c || (c >= 65u64 && c <= 90u64 && fold(c) == c +% 32u64)
+  proof by bv
+law fold_idem(c: U64): fold(fold(c)) == fold(c)
+  proof by bv
+law fold_eq_iff(a: U64, b: U64): a > 255u64 || b > 255u64 ||
+  (fold(a) == fold(b)) == (a == b || (a >= 65u64 && a <= 90u64 && b == a +% 32u64) || (b >= 65u64 && b <= 90u64 && a == b +% 32u64))
+  proof by bv
+
+inline fun flip(c: U64): U64 = 2u64 -% c
+
+// the octet comparison every label and RDATA comparison is made of is a strict total order
+law cmp_antisym(x: U64, y: U64): octetCmp(x, y) == flip(octetCmp(y, x))
+  proof by bv
+law cmp_eq_iff(x: U64, y: U64): (octetCmp(x, y) == CMP_EQ) == (x == y)
+  proof by bv
+law cmp_trans(x: U64, y: U64, z: U64): octetCmp(x, y) != CMP_LT || octetCmp(y, z) != CMP_LT || octetCmp(x, z) == CMP_LT
+  proof by bv
+
+// spike: a law over Bytes in the data kernel
+law label_cmp_refl(a: Bytes): labelCmp(a, 0u64, a.len, a, 0u64, a.len) == CMP_EQ
+  proof by induction a; simp

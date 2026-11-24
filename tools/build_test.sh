@@ -15,3 +15,9 @@ $CC -std=c11 -O1 $SAN -c out/c/clever_dns.c -o out/test/clever_dns-san.o
 $CC -std=c11 -O2 -Iout/c tests/c/driver.c out/test/clever_dns.o -o out/test/driver
 $CC -std=c11 -O1 $SAN -Iout/c tests/c/driver.c out/test/clever_dns-san.o -o out/test/driver-san
 echo "build: ok"
+$CC -std=c11 -O2 -Iout/c tests/c/dnssec_driver.c out/test/clever_dns.o -o out/test/dnssec
+$CC -std=c11 -O1 $SAN -Iout/c tests/c/dnssec_driver.c out/test/clever_dns-san.o -o out/test/dnssec-san
+echo "build: dnssec ok"
+$CC -std=c11 -O2 -Iout/c tests/c/denial_driver.c out/test/clever_dns.o -o out/test/denial
+$CC -std=c11 -O1 $SAN -Iout/c tests/c/denial_driver.c out/test/clever_dns-san.o -o out/test/denial-san
+echo "build: denial ok"

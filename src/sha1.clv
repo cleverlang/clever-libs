@@ -1,0 +1,87 @@
+package dns
+
+// SHA-1 (FIPS 180-4 §6.1) over public data: NSEC3's owner hash (RFC 5155 §5, the only hash
+// it defines) and DS digest type 1. SHA-1 is broken for collisions; neither use relies on
+// collision resistance against the zone signer (the signer chooses the names it hashes).
+// Portable rounds (no SHA-1 intrinsic in the prelude); the counters wrap like hash.clv's.
+
+private const H1: Array<U32, 5> = [0x67452301u32, 0xEFCDAB89u32, 0x98BADCFEu32, 0x10325476u32, 0xC3D2E1F0u32]
+
+private fun sha1Compress(st: &mut Array<U32, 5>, blk: &Bytes) {
+  var w: Array<U32, 80> = [0; 80]
+  for (t in 0u64 until 16u64) {
+    w[t] = if (4u64 *% t +% 4u64 <= blk.len) { blk.loadBe32(4u64 *% t) } else { 0u32 }
+  }
+  for (t in 16u64 until 80u64) { w[t] = rotl(w[t -% 3u64] ^ w[t -% 8u64] ^ w[t -% 14u64] ^ w[t -% 16u64], 1u32) }
+  var a = st[0]
+  var b = st[1]
+  var c = st[2]
+  var d = st[3]
+  var e = st[4]
+  for (t in 0u64 until 80u64) {
+    val f = if (t < 20u64) { (b & c) | (~b & d) }
+      else if (t < 40u64) { b ^ c ^ d }
+      else if (t < 60u64) { (b & c) | (b & d) | (c & d) }
+      else { b ^ c ^ d }
+    val k = if (t < 20u64) { 0x5A827999u32 } else if (t < 40u64) { 0x6ED9EBA1u32 }
+      else if (t < 60u64) { 0x8F1BBCDCu32 } else { 0xCA62C1D6u32 }
+    val tmp = rotl(a, 5u32) +% f +% e +% k +% w[t]
+    e = d
+    d = c
+    c = rotl(b, 30u32)
+    b = a
+    a = tmp
+  }
+  st[0] = st[0] +% a
+  st[1] = st[1] +% b
+  st[2] = st[2] +% c
+  st[3] = st[3] +% d
+  st[4] = st[4] +% e
+}
+
+// absorbs m into (st, the pending block p of `used` bytes); the new pending count
+private fun absorb1(st: &mut Array<U32, 5>, p: &mut Array<U8, 64>, used: U64, m: &Bytes): U64 {
+  if (used >= 64u64) { return 0u64 }
+  var i = 0u64
+  var u = used
+  if (u > 0u64) {
+    val room = 64u64 - u
+    val take = if (m.len < room) { m.len } else { room }
+    for (j in 0u64 until take) { if (u +% j < 64u64 && j < m.len) { p[u +% j] = m[j] } }
+    u = u +% take
+    i = take
+    if (u < 64u64) { return u }
+    sha1Compress(st, p)
+    u = 0u64
+  }
+  if (i > m.len) { return 0u64 }
+  val whole = (m.len - i) / 64u64
+  for (k in 0u64 until whole) {
+    val at = i +% 64u64 *% k
+    if (at <= m.len && 64u64 <= m.len - at) { sha1Compress(st, m.sub(at, 64u64)) }
+  }
+  val done = i +% 64u64 *% whole
+  if (done > m.len) { return 0u64 }
+  val rest = m.len - done
+  for (j in 0u64 until rest) { if (j < 64u64 && done +% j < m.len) { p[j] = m[done +% j] } }
+  rest
+}
+
+// out = SHA-1(a || b)
+fun sha1Two(out: &mut Array<U8, 20>, a: &Bytes, b: &Bytes) {
+  var st = H1
+  var p: Array<U8, 64> = [0; 64]
+  val u = absorb1(st, p, 0u64, a)
+  val used = absorb1(st, p, u, b)
+  if (used < 64u64) {
+    p[used] = 0x80u8
+    for (j in used +% 1u64 until 64u64) { p[j] = 0u8 }
+    if (used >= 56u64) {
+      sha1Compress(st, p)
+      p.fill(0u8)
+    }
+    p.storeBe64(56u64, (a.len +% b.len) << 3)
+    sha1Compress(st, p)
+  }
+  for (i in 0u64 until 5u64) { out.storeBe32(4u64 *% i, st[i]) }
+}
