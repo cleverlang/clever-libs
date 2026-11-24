@@ -41,13 +41,13 @@ def b64_tables(a, special):
     lo = [sum(1 << k for k, cl in enumerate(classes) if l not in cl) for l in range(16)]
     roll = [0] * 16
     for v, c in enumerate(a):
-        ix = (c >> 4) | (8 if c == special else 0)
+        ix = 1 if c == special else (c >> 4)
         off = (v - c) & 255
         assert roll[ix] in (0, off)
         roll[ix] = off
     enc = [0] * 16
     for v in range(64):
-        r = max(v - 51, 0) | (13 if v < 26 else 0)
+        r = max(v - 51, 0) + (1 if v > 25 else 0)
         o = (a[v] - v) & 255
         assert enc[r] in (0, o)
         enc[r] = o
@@ -55,9 +55,9 @@ def b64_tables(a, special):
         bad = hi[c >> 4] & lo[c & 15]
         assert (bad != 0) == (c not in a)
         if c in a:
-            assert (c + roll[(c >> 4) | (8 if c == special else 0)]) & 255 == a.index(c)
+            assert (c + roll[1 if c == special else (c >> 4)]) & 255 == a.index(c)
     for v in range(64):
-        r = max(v - 51, 0) | (13 if v < 26 else 0)
+        r = max(v - 51, 0) + (1 if v > 25 else 0)
         assert (v + enc[r]) & 255 == a[v]
     return hi, lo, roll, enc
 

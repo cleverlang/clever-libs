@@ -45,41 +45,62 @@ fun b64DecodedLen(t: &Bytes, opt: U64): U64 {
 // ---- vectors --------------------------------------------------------------------------------
 
 // The characters of 16 six-bit values (Muła): the value's range picks an offset by one
-// `lookup16`, indexed by the saturating difference from 51 (0 for 26..51, 1..10 for the
-// digits, 11 and 12 for the last two) or 13 for the capitals.
-inline fun b64EncodeLanes(v: Vec<U8, 16>, url: Bool): Vec<U8, 16> {
-  val offStd = Vec<U8, 16>(71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 237, 240, 65, 0, 0)
-  val offUrl = Vec<U8, 16>(71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 239, 32, 65, 0, 0)
-  val r = subSat(v, Vec<U8, 16>.splat(51)) | (v.lt(Vec<U8, 16>.splat(26)) & Vec<U8, 16>.splat(13))
-  v +% lookup16(select(url, offUrl, offStd), r)
+// `lookup16`, indexed by subSat(v, 51) + (1 if v > 25 else 0): 0 for capitals, 1 for
+// lowercase, 2..11 for digits, 12 and 13 for the last two.
+inline fun b64OffTbl(url: Bool): Vec<U8, 16> {
+  val offStd = Vec<U8, 16>(65, 71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 237, 240, 0, 0)
+  val offUrl = Vec<U8, 16>(65, 71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 239, 32, 0, 0)
+  select(url, offUrl, offStd)
 }
+
+inline fun b64EncodeLanesTbl(v: Vec<U8, 16>, off: Vec<U8, 16>): Vec<U8, 16> {
+  val r = subSat(v, Vec<U8, 16>.splat(51)) -% Vec<U8, 16>.splat(25).lt(v)
+  v +% lookup16(off, r)
+}
+
+inline fun b64EncodeLanes(v: Vec<U8, 16>, url: Bool): Vec<U8, 16> =
+  b64EncodeLanesTbl(v, b64OffTbl(url))
 
 // 12 bytes (lanes 0..11 of `x`) to their 16 characters: each 3-byte group to one 32-bit
 // lane, most significant byte first, then its four 6-bit values to the lane's four bytes.
-inline fun b64Encode12(x: Vec<U8, 16>, url: Bool): Vec<U8, 16> {
+inline fun b64Encode12Tbl(x: Vec<U8, 16>, off: Vec<U8, 16>): Vec<U8, 16> {
   val z = Vec<U8, 16>.splat(0)
   val g = Vec<U32, 4>.from(shuffle2(x, z, 2, 1, 0, 16, 5, 4, 3, 16, 8, 7, 6, 16, 11, 10, 9, 16))
   val m = Vec<U32, 4>.splat(0x3Fu32)
   val idx = (g >> 18) | (((g >> 12) & m) << 8) | (((g >> 6) & m) << 16) | ((g & m) << 24)
-  b64EncodeLanes(Vec<U8, 16>.from(idx), url)
+  b64EncodeLanesTbl(Vec<U8, 16>.from(idx), off)
+}
+
+inline fun b64Encode12(x: Vec<U8, 16>, url: Bool): Vec<U8, 16> =
+  b64Encode12Tbl(x, b64OffTbl(url))
+
+inline fun b64DecTbls(url: Bool): (Vec<U8, 16>, Vec<U8, 16>, Vec<U8, 16>, Vec<U8, 16>) {
+  val hiStd = Vec<U8, 16>(1, 1, 2, 4, 8, 16, 8, 16, 1, 1, 1, 1, 1, 1, 1, 1)
+  val loStd = Vec<U8, 16>(11, 3, 3, 3, 3, 3, 3, 3, 3, 3, 7, 21, 23, 23, 23, 21)
+  val hiUrl = Vec<U8, 16>(1, 1, 2, 4, 8, 16, 8, 32, 1, 1, 1, 1, 1, 1, 1, 1)
+  val loUrl = Vec<U8, 16>(11, 3, 3, 3, 3, 3, 3, 3, 3, 3, 7, 55, 55, 53, 55, 39)
+  val rollStd = Vec<U8, 16>(0, 16, 19, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0)
+  val rollUrl = Vec<U8, 16>(0, 224, 17, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0)
+  val sp = Vec<U8, 16>.splat(if (url) { 95u8 } else { 47u8 })
+  (select(url, hiUrl, hiStd), select(url, loUrl, loStd), select(url, rollUrl, rollStd), sp)
 }
 
 // The 6-bit values of 16 characters, and a vector whose lanes are non-zero where a
 // character is outside the alphabet (Muła's nibble classes: the classes of the high nibble
 // as bits, the low nibbles each class rules out as bits; src/laws.clv proves both tables).
-inline fun b64DecodeLanes(c: Vec<U8, 16>, url: Bool): (Vec<U8, 16>, Vec<U8, 16>) {
+inline fun b64DecodeLanesTbl(
+  c: Vec<U8, 16>, hiT: Vec<U8, 16>, loT: Vec<U8, 16>, rollT: Vec<U8, 16>, special: Vec<U8, 16>
+): (Vec<U8, 16>, Vec<U8, 16>) {
   val hi = c >> 4
   val lo = c & Vec<U8, 16>.splat(15)
-  val hiStd = Vec<U8, 16>(1, 1, 2, 4, 8, 16, 8, 16, 1, 1, 1, 1, 1, 1, 1, 1)
-  val loStd = Vec<U8, 16>(11, 3, 3, 3, 3, 3, 3, 3, 3, 3, 7, 21, 23, 23, 23, 21)
-  val hiUrl = Vec<U8, 16>(1, 1, 2, 4, 8, 16, 8, 32, 1, 1, 1, 1, 1, 1, 1, 1)
-  val loUrl = Vec<U8, 16>(11, 3, 3, 3, 3, 3, 3, 3, 3, 3, 7, 55, 55, 53, 55, 39)
-  val bad = lookup16(select(url, hiUrl, hiStd), hi) & lookup16(select(url, loUrl, loStd), lo)
-  val rollStd = Vec<U8, 16>(0, 0, 19, 4, 191, 191, 185, 185, 0, 0, 16, 0, 0, 0, 0, 0)
-  val rollUrl = Vec<U8, 16>(0, 0, 17, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 224, 0, 0)
-  val special = Vec<U8, 16>.splat(if (url) { 95u8 } else { 47u8 })
-  val ix = hi | (c.eq(special) & Vec<U8, 16>.splat(8))
-  (c +% lookup16(select(url, rollUrl, rollStd), ix), bad)
+  val bad = lookup16(hiT, hi) & lookup16(loT, lo)
+  val ix = blend(c.eq(special), Vec<U8, 16>.splat(1), hi)
+  (c +% lookup16(rollT, ix), bad)
+}
+
+inline fun b64DecodeLanes(c: Vec<U8, 16>, url: Bool): (Vec<U8, 16>, Vec<U8, 16>) {
+  val (hiT, loT, rollT, sp) = b64DecTbls(url)
+  b64DecodeLanesTbl(c, hiT, loT, rollT, sp)
 }
 
 // 16 six-bit values to their 12 bytes, in lanes 0..11 (lanes 12..15 are 0).
@@ -99,24 +120,46 @@ fun b64Encode(dst: &mut Slice<U8>, src: &Bytes, opt: U64): U64 {
   val need = b64EncodedLen(n, opt)
   if (dst.len < need) { return err(OUTPUT_BUFFER_TOO_SMALL, 0u64) }
   val url = b64Url(opt)
+  val off = b64OffTbl(url)
+  val m63 = Vec<U8, 16>.splat(63u8)
+  val blocks = n / 48u64
   var i = 0u64
   var o = 0u64
-  // 12 bytes (from a 16-byte load) to 16 characters
-  for (step in 0u64 until n) {
-    if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 16u64) { break }
-    if (n - i >= 52u64 && dst.len - o >= 64u64) {
-      // 48 bytes to 64 characters
-      b64Encode12(Vec<U8, 16>.loadLe(src, i), url).storeLe(dst, o)
-      b64Encode12(Vec<U8, 16>.loadLe(src, i + 12u64), url).storeLe(dst, o + 16u64)
-      b64Encode12(Vec<U8, 16>.loadLe(src, i + 24u64), url).storeLe(dst, o + 32u64)
-      b64Encode12(Vec<U8, 16>.loadLe(src, i + 36u64), url).storeLe(dst, o + 48u64)
-      i = i + 48u64
-      o = o + 64u64
-    } else {
-      b64Encode12(Vec<U8, 16>.loadLe(src, i), url).storeLe(dst, o)
-      i = i + 12u64
-      o = o + 16u64
+  // 48 exact input bytes (three 16-byte loads) -> 64 characters (four 16-byte stores)
+  if (dst.len / 64u64 >= blocks) {
+    for (k in 0u64 until blocks) {
+      val io = 48u64 * k
+      val oo = 64u64 * k
+      val x0 = Vec<U8, 16>.loadLe(src, io)
+      val x1 = Vec<U8, 16>.loadLe(src, io + 16u64)
+      val x2 = Vec<U8, 16>.loadLe(src, io + 32u64)
+      val b0t = shuffle2(x0, x1, 0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 0, 0, 0, 0, 0)
+      val b0 = shuffle2(b0t, x2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17, 20, 23, 26, 29)
+      val b1t = shuffle2(x0, x1, 1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 0, 0, 0, 0, 0)
+      val b1 = shuffle2(b1t, x2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 21, 24, 27, 30)
+      val b2t = shuffle2(x0, x1, 2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 0, 0, 0, 0, 0, 0)
+      val b2 = shuffle2(b2t, x2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 19, 22, 25, 28, 31)
+      val r0 = b64EncodeLanesTbl(b0 >> 2, off)
+      val r1 = b64EncodeLanesTbl(((b0 << 4) | (b1 >> 4)) & m63, off)
+      val r2 = b64EncodeLanesTbl(((b1 << 2) | (b2 >> 6)) & m63, off)
+      val r3 = b64EncodeLanesTbl(b2 & m63, off)
+      val z0 = shuffle2(r0, r1, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+      val z1 = shuffle2(r0, r1, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+      val z2 = shuffle2(r2, r3, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+      val z3 = shuffle2(r2, r3, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+      shuffle2(z0, z2, 0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23).storeLe(dst, oo)
+      shuffle2(z0, z2, 8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31).storeLe(dst, oo + 16u64)
+      shuffle2(z1, z3, 0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23).storeLe(dst, oo + 32u64)
+      shuffle2(z1, z3, 8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31).storeLe(dst, oo + 48u64)
     }
+    i = blocks * 48u64
+    o = blocks * 64u64
+  }
+  for (step in 0u64 until 4u64) {
+    if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 16u64) { break }
+    b64Encode12Tbl(Vec<U8, 16>.loadLe(src, i), off).storeLe(dst, o)
+    i = i + 12u64
+    o = o + 16u64
   }
   b64EncodeTail(dst, src, i, o, opt)
 }
@@ -171,36 +214,56 @@ fun b64Decode(dst: &mut Slice<U8>, src: &Bytes, opt: U64): U64 {
   val n = src.len
   if (dst.len < b64DecodedLen(src, opt)) { return err(OUTPUT_BUFFER_TOO_SMALL, 0u64) }
   val url = b64Url(opt)
+  val (hiT, loT, rollT, sp) = b64DecTbls(url)
+  val blocks = n / 64u64
   var i = 0u64
   var o = 0u64
+  // 64 characters -> 48 exact bytes (four 16-byte loads, three 16-byte stores),
+  // accumulating validation errors across blocks (zero per-block horizontal reductions).
+  if (dst.len / 48u64 >= blocks) {
+    var errAcc = Vec<U8, 16>.splat(0)
+    for (k in 0u64 until blocks) {
+      val io = 64u64 * k
+      val oo = 48u64 * k
+      val x0 = Vec<U8, 16>.loadLe(src, io)
+      val x1 = Vec<U8, 16>.loadLe(src, io + 16u64)
+      val x2 = Vec<U8, 16>.loadLe(src, io + 32u64)
+      val x3 = Vec<U8, 16>.loadLe(src, io + 48u64)
+      val u0 = shuffle2(x0, x1, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+      val u1 = shuffle2(x0, x1, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31)
+      val u2 = shuffle2(x2, x3, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+      val u3 = shuffle2(x2, x3, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31)
+      val c0 = shuffle2(u0, u2, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+      val c2 = shuffle2(u0, u2, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31)
+      val c1 = shuffle2(u1, u3, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+      val c3 = shuffle2(u1, u3, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31)
+      val (v0, b0) = b64DecodeLanesTbl(c0, hiT, loT, rollT, sp)
+      val (v1, b1) = b64DecodeLanesTbl(c1, hiT, loT, rollT, sp)
+      val (v2, b2) = b64DecodeLanesTbl(c2, hiT, loT, rollT, sp)
+      val (v3, b3) = b64DecodeLanesTbl(c3, hiT, loT, rollT, sp)
+      errAcc = errAcc | (b0 | b1) | (b2 | b3)
+      val p0 = (v0 << 2) | (v1 >> 4)
+      val p1 = (v1 << 4) | (v2 >> 2)
+      val p2 = (v2 << 6) | v3
+      val t0 = shuffle2(p0, p1, 0, 16, 0, 1, 17, 0, 2, 18, 0, 3, 19, 0, 4, 20, 0, 5)
+      shuffle2(t0, p2, 0, 1, 16, 3, 4, 17, 6, 7, 18, 9, 10, 19, 12, 13, 20, 15).storeLe(dst, oo)
+      val t1 = shuffle2(p0, p1, 21, 0, 6, 22, 0, 7, 23, 0, 8, 24, 0, 9, 25, 0, 10, 26)
+      shuffle2(t1, p2, 0, 21, 2, 3, 22, 5, 6, 23, 8, 9, 24, 11, 12, 25, 14, 15).storeLe(dst, oo + 16u64)
+      val t2 = shuffle2(p0, p1, 0, 11, 27, 0, 12, 28, 0, 13, 29, 0, 14, 30, 0, 15, 31, 0)
+      shuffle2(t2, p2, 26, 1, 2, 27, 4, 5, 28, 7, 8, 29, 10, 11, 30, 13, 14, 31).storeLe(dst, oo + 32u64)
+    }
+    if (anyNonZero(errAcc)) { return b64DecodeTail(dst, src, 0u64, 0u64, opt) }
+    i = blocks * 64u64
+    o = blocks * 48u64
+  }
   // 16 characters to 12 bytes (a 16-byte store), while they are all in the alphabet
-  for (step in 0u64 until n) {
+  for (step in 0u64 until 4u64) {
     if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 16u64) { break }
-    var four = false
-    if (n - i >= 64u64 && dst.len - o >= 64u64) {
-      // 64 characters to 48 bytes, when all are in the alphabet
-      val (v0, b0) = b64DecodeLanes(Vec<U8, 16>.loadLe(src, i), url)
-      val (v1, b1) = b64DecodeLanes(Vec<U8, 16>.loadLe(src, i + 16u64), url)
-      val (v2, b2) = b64DecodeLanes(Vec<U8, 16>.loadLe(src, i + 32u64), url)
-      val (v3, b3) = b64DecodeLanes(Vec<U8, 16>.loadLe(src, i + 48u64), url)
-      if (!anyNonZero(b0 | b1 | b2 | b3)) {
-        b64Pack16(v0).storeLe(dst, o)
-        b64Pack16(v1).storeLe(dst, o + 12u64)
-        b64Pack16(v2).storeLe(dst, o + 24u64)
-        b64Pack16(v3).storeLe(dst, o + 36u64)
-        four = true
-      }
-    }
-    if (four) {
-      i = i + 64u64
-      o = o + 48u64
-    } else {
-      val (v, bad) = b64DecodeLanes(Vec<U8, 16>.loadLe(src, i), url)
-      if (anyNonZero(bad)) { return b64DecodeTail(dst, src, i, o, opt) }
-      b64Pack16(v).storeLe(dst, o)
-      i = i + 16u64
-      o = o + 12u64
-    }
+    val (v, bad) = b64DecodeLanesTbl(Vec<U8, 16>.loadLe(src, i), hiT, loT, rollT, sp)
+    if (anyNonZero(bad)) { return b64DecodeTail(dst, src, i, o, opt) }
+    b64Pack16(v).storeLe(dst, o)
+    i = i + 16u64
+    o = o + 12u64
   }
   b64DecodeTail(dst, src, i, o, opt)
 }

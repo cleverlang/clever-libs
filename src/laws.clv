@@ -178,12 +178,12 @@ law b64_alphabet_rfc4648(v: U8, url: Bool): v >= 64u8
       else { b64Enc(v, url) == (if (url) { 95u8 } else { 47u8 }) })
   proof by bv
 
-// b64EncodeLanes for one lane: the offset table, indexed by subSat(v, 51) | 13 for v < 26
+// b64EncodeLanes for one lane: the offset table, indexed by subSat(v, 51) + (1 if v > 25 else 0)
 inline fun subSat8(a: U8, b: U8): U8 = if (a > b) { a - b } else { 0u8 }
 fun encLane(v: U8, url: Bool): U8 {
-  val r = subSat8(v, 51u8) | (if (v < 26u8) { 13u8 } else { 0u8 })
-  val off = if (url) { tbl(0xFCFCFCFCFCFCFC47u64, 0x00004120EFFCFCFCu64, r) }
-    else { tbl(0xFCFCFCFCFCFCFC47u64, 0x000041F0EDFCFCFCu64, r) }
+  val r = subSat8(v, 51u8) +% (if (v > 25u8) { 1u8 } else { 0u8 })
+  val off = if (url) { tbl(0xFCFCFCFCFCFC4741u64, 0x000020EFFCFCFCFCu64, r) }
+    else { tbl(0xFCFCFCFCFCFC4741u64, 0x0000F0EDFCFCFCFCu64, r) }
   v +% off
 }
 
@@ -197,9 +197,9 @@ fun decBad(c: U8, url: Bool): U8 =
   else { tbl(0x1008100804020101u64, 0x0101010101010101u64, c >> 4) & tbl(0x030303030303030Bu64, 0x1517171715070303u64, c & 15u8) }
 fun decVal(c: U8, url: Bool): U8 {
   val special = if (url) { 95u8 } else { 47u8 }
-  val ix = (c >> 4) | (if (c == special) { 8u8 } else { 0u8 })
-  val roll = if (url) { tbl(0xB9B9BFBF04110000u64, 0x0000E00000000000u64, ix) }
-    else { tbl(0xB9B9BFBF04130000u64, 0x0000000000100000u64, ix) }
+  val ix = if (c == special) { 1u8 } else { c >> 4 }
+  val roll = if (url) { tbl(0xB9B9BFBF0411E000u64, 0x0000000000000000u64, ix) }
+    else { tbl(0xB9B9BFBF04131000u64, 0x0000000000000000u64, ix) }
   c +% roll
 }
 

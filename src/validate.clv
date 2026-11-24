@@ -40,46 +40,65 @@ inline fun charStart(b: &Bytes, i: U64): U64 {
   if (s3 > 0u64 && s3 <= b.len && b[s3 - 1u64] >= 0xC0u8) { s3 - 1u64 } else { s3 }
 }
 
-// UTF-8 validation: b.len, or the first error (that of the scalar code, which runs again
-// from the start of the character before the block in which the vectors saw one). 64
-// bytes a step, then 16, then the last bytes zero-padded to 16 (a character cut short by
-// the end is then followed by a 0 byte, which the pair rules flag).
+// UTF-8 validation: b.len, or the first error (that of the scalar code, which runs from
+// the start if the vectors saw any error). 64 bytes a step (128 bytes a step inside ASCII
+// runs), accumulating errors across blocks without per-block horizontal reductions; then
+// 16-byte steps and the last bytes zero-padded to 16.
 fun utf8Validate(b: &Bytes): U64 {
   val n = b.len
-  var previous = Vec<U8, 16>.splat(0)
-  var incomplete = Vec<U8, 16>.splat(0)
+  val z = Vec<U8, 16>.splat(0)
+  var previous = z
+  var incomplete = z
+  var errAcc = z
+  var o = 0u64
   val blocks = n / 64u64
-  for (k in 0u64 until blocks) {
-    val o = 64u64 * k
+  for (step in 0u64 until blocks) {
+    if (o > n || n - o < 64u64) { break }
     val a = Vec<U8, 16>.loadLe(b, o)
     val bb = Vec<U8, 16>.loadLe(b, o + 16u64)
     val c = Vec<U8, 16>.loadLe(b, o + 32u64)
     val d = Vec<U8, 16>.loadLe(b, o + 48u64)
     if (hi7(a | bb | c | d)) {
-      val e = klCheck16(a, previous) | klCheck16(bb, a) | klCheck16(c, bb) | klCheck16(d, c)
-      if (anyNonZero(e)) { return utf8ValidateFrom(b, charStart(b, o)) }
+      errAcc = errAcc | klCheck16(a, previous) | klCheck16(bb, a) | klCheck16(c, bb) | klCheck16(d, c)
       previous = d
       incomplete = klUnfinished(d)
+      o = o + 64u64
     } else {
-      if (anyNonZero(incomplete)) { return utf8ValidateFrom(b, charStart(b, o)) }
-      previous = d
+      errAcc = errAcc | incomplete
+      incomplete = z
+      previous = z
+      o = o + 64u64
+      // Inner 128-byte ASCII run: incomplete and previous are already 0
+      val rem = (n - o) / 128u64
+      for (ak in 0u64 until rem) {
+        if (o > n || n - o < 128u64) { break }
+        val u0 = Vec<U8, 16>.loadLe(b, o)
+        val u1 = Vec<U8, 16>.loadLe(b, o + 16u64)
+        val u2 = Vec<U8, 16>.loadLe(b, o + 32u64)
+        val u3 = Vec<U8, 16>.loadLe(b, o + 48u64)
+        val u4 = Vec<U8, 16>.loadLe(b, o + 64u64)
+        val u5 = Vec<U8, 16>.loadLe(b, o + 80u64)
+        val u6 = Vec<U8, 16>.loadLe(b, o + 96u64)
+        val u7 = Vec<U8, 16>.loadLe(b, o + 112u64)
+        if (hi7((u0 | u1) | (u2 | u3) | (u4 | u5) | (u6 | u7))) { break }
+        o = o + 128u64
+      }
     }
   }
-  var o = blocks * 64u64
   for (k in 0u64 until 4u64) {
     if (o >= n) { break }
     val r = n - o
     val x = if (r >= 16u64) { Vec<U8, 16>.loadLe(b, o) } else { Vec<U8, 16>.loadPartial(b, o, r) }
     if (hi7(x)) {
-      if (anyNonZero(klCheck16(x, previous))) { return utf8ValidateFrom(b, charStart(b, o)) }
+      errAcc = errAcc | klCheck16(x, previous)
       incomplete = klUnfinished(x)
     } else {
-      if (anyNonZero(incomplete)) { return utf8ValidateFrom(b, charStart(b, o)) }
-      incomplete = Vec<U8, 16>.splat(0)
+      errAcc = errAcc | incomplete
+      incomplete = z
     }
     previous = x
     o = o + (if (r >= 16u64) { 16u64 } else { r })
   }
-  if (anyNonZero(incomplete)) { return utf8ValidateFrom(b, charStart(b, n)) }
+  if (anyNonZero(errAcc | incomplete)) { return utf8ValidateFrom(b, 0u64) }
   n
 }

@@ -83,49 +83,45 @@ lane weights and a multiply per 64-bit half (`mask16`).
 - **UTF-8 validation**: Keiser & Lemire, *Validating UTF-8 in less than one instruction
   per byte* (2021): per 16 bytes three `lookup16` of nibbles of the previous and current
   byte give the 2-byte errors; a saturating compare of the bytes two and three back marks
-  where a continuation must be. 64 bytes a step, with a 64-byte all-ASCII test first. On
-  an error the scalar validator runs again from three bytes before the block that flagged
-  it (a character starts at most three bytes before) to find the position: the vector
-  code only says *whether*.
-- **UTF-8 → UTF-16 / UTF-32 / Latin-1** (`src/compact.clv`): 16 bytes a step, starting
-  at a character boundary. All ASCII: zero-extend by shuffles with a zero vector, 64 bytes
-  a step while the next 48 are ASCII too. Five 3-byte characters at lanes 0, 3, 6, 9, 12
-  (CJK): three fixed shuffles gather their bytes and three shifts their code points;
-  overlong and surrogate values send the window to the general code. Otherwise a
-  *window*: every lane is classified (ASCII, continuation, 2-, 3-, 4-byte lead); the
-  window is taken in vectors when every continuation byte is exactly where a lead wants
-  one, no lead is C0, C1 or F5..FF, and E0, ED, F0, F4 are followed by their RFC 3629
-  second-byte ranges (Keiser–Lemire's rules written per lane). The characters that end in
-  the window (16, 15, 14 or 13 bytes of it) are decoded in 16-bit lanes from each byte and
-  the two or three after it; for UTF-16 a 4-byte character puts its high surrogate in its
-  lead's lane and its low surrogate in the next lane. The lanes that hold a unit are
-  packed to the front by `lookup16` with a row of a 256-entry table indexed by 8 bits of
-  the lane mask (`src/tables.clv`, made by `tools/gen_tables.py`), per half; each half is
-  a 16-byte store at the running offset. Lane masks are packed to bits by an and with the
-  lane weights and one multiply per 64-bit half. A window that fails goes through the
-  scalar decoder one character, which reports the error if there is one. UTF-32 takes
-  1–3-byte windows (a 4-byte character goes the scalar way); Latin-1 takes windows of ASCII
-  and C2/C3 pairs.
+  where a continuation must be. 64 bytes a step with error accumulation across blocks
+  (checked once after the loop) and an inner 128-byte all-ASCII run loop. On an error the
+  scalar validator runs from the start (or three bytes before an early block) to find the
+  exact position: the vector code only says *whether*.
+- **UTF-8 → UTF-16 / UTF-32 / Latin-1** (`src/compact.clv`, `src/transcode.clv`): 16 bytes
+  a step, starting at a character boundary. All ASCII: zero-extend by shuffles with a zero
+  vector, with out-of-line 64-byte (128-byte for Latin-1) ASCII run loops. Five 3-byte
+  characters at lanes 0, 3, 6, 9, 12 (CJK): an out-of-line 2×-unrolled loop (30 bytes →
+  10 units/code points per step) uses three fixed shuffles to gather bytes and three shifts
+  for their code points; overlong and surrogate values send the window to the general code.
+  Otherwise a *window*: 1–2-byte windows take a specialized 8-op check (`win2Len`), while
+  3- and 4-byte windows use the Keiser–Lemire check (`klCheck16`). The characters that end
+  in the window (16, 15, 14 or 13 bytes of it) are decoded from each byte and the two or
+  three after it; for UTF-16 a 4-byte character puts its high surrogate in its lead's lane
+  and its low surrogate in the next lane, and for UTF-32 (`utf8To32Win4Run`) start indices
+  are compacted before gathering and decoding 4-byte code points in 32-bit lanes. Kept
+  lanes are packed by `lookup16` with a row of a 256-entry table (`src/tables.clv`, made by
+  `tools/gen_tables.py`) per half; each half is a 16-byte store at the running offset. A
+  window that fails goes through the scalar decoder one character, which reports the error
+  if there is one. Latin-1 takes windows of ASCII and C2/C3 pairs.
 - **UTF-16 → UTF-8** (and UTF-32 → UTF-8 after narrowing 16 code points below 0x10000 to
   16-bit units): 16 units a step. ASCII: narrow by a shuffle (32 a step when the next 16
-  are ASCII). No surrogate: per 8 units, all 2-byte (one 16-byte store of lead /
-  continuation pairs), all 3-byte (two shuffles interleave the (lead, second) pairs and
-  the third bytes: 24 bytes), 1–2 bytes (2-byte slots compacted), else 4-byte slots
-  compacted. With a surrogate: one character the scalar way.
+  are ASCII). `<= 0x7FF`: branchless 16-unit 2-byte packing (`twoByte16`). Remaining BMP
+  without surrogates: all-3-byte fast path (`bmpAll3`, 48 bytes per 16 units), else 4-byte
+  slots compacted (`bmpTo8Len`). Surrogate pairs in UTF-16 run in an out-of-line SIMD loop
+  (`utf16SurRun`, with a fast path for supplementary+ASCII blocks); supplementary code
+  points in UTF-32 are encoded in 4-lane SIMD blocks (`utf32Slots`). Unpaired surrogates
+  and invalid code points fall through to the scalar code.
 - **Latin-1 → UTF-8**: 16 bytes a step; ASCII copied (64 a step), else 2-byte slots
   compacted.
 - **UTF-8 → Latin-1**: see above (windows of ASCII and C2/C3 pairs).
-- **Base64 encode**: 48 input bytes → 64 characters a step (four 16-byte loads), then 12
-  → 16: a shuffle spreads each 3-byte
-  group across a 32-bit lane, shifts and masks give the four 6-bit values, and Muła's
-  `lookup16` of an offset (indexed by a saturating subtraction and a compare) adds the
-  ASCII offset of the value's range. URL-safe differs only in two table entries.
-- **Base64 decode**: 64 characters → 48 bytes a step while all are in the alphabet, then
-  16 → 12: Muła's nibble classification (two
-  `lookup16` of the high and low nibble, and-ed, zero iff the character is in the
-  alphabet), a `lookup16` of the high nibble gives the offset to the 6-bit value, then
-  shifts and a shuffle pack 4 × 6 bits into 3 bytes. The last group (with `=`) and short
-  inputs go through the scalar decoder.
+- **Base64 encode**: 48 input bytes → 64 characters a step using pure-128-bit `shuffle2`
+  deinterleave-3, Muła's `lookup16` offset table (5-op lane mapping with hoisted tables),
+  and `zip` interleave-4, then 12 → 16. URL-safe differs only in two table entries.
+- **Base64 decode**: 64 characters → 48 bytes a step using `uzp` deinterleave-4, Muła's
+  nibble classification (`lookup16` + hoisted tables) with error accumulation across blocks
+  (checked once after the loop), 4 × 6-bit packing, and pure-128-bit `shuffle2`
+  interleave-3, then 16 → 12. The last group (with `=`) and short inputs go through the
+  scalar decoder.
 
 The scalar code is the reference: every vector path is a fast path for inputs on which it
 computes what the scalar code computes, and hands over to it otherwise.
