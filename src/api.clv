@@ -1,0 +1,21 @@
+package x509
+
+@noabort(strict)
+export fun x509_selftest(pk: &Bytes, sig: &Bytes, msg: &Bytes): U64 {
+  if (pk.len != 32u64 || sig.len != 64u64) { return 0u64 }
+  var p: Array<U8, 32> = [0; 32]
+  var s: Array<U8, 64> = [0; 64]
+  for (i in 0u64 until 32u64) { p[i] = rd8(pk, i).truncU8() }
+  for (i in 0u64 until 64u64) { s[i] = rd8(sig, i).truncU8() }
+  if (ed25519Verify(p, s, msg)) { 1u64 } else { 0u64 }
+}
+
+// Signature verification of one message under one SubjectPublicKeyInfo (DER) with one
+// signature AlgorithmIdentifier (its content octets): SV_* (sig.clv). For the vector tests.
+@noabort(strict)
+export fun x509_sig_verify(spki: &Bytes, alg: &Bytes, sig: &Bytes, msg: &Bytes): U64 {
+  val h = derExpectLast(spki, 0u64, spki.len, T_SEQUENCE)
+  if (h == DER_BAD) { return SV_UNSUPPORTED }
+  val key = spkiKey(spki, 0u64, h)
+  sigVerify(spki, key, sigAlgOf(alg, 0u64, alg.len), sig, 0u64, sig.len, msg, 0u64, msg.len)
+}

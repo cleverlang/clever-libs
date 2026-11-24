@@ -1,0 +1,331 @@
+package x509
+
+// RSA signature verification (RFC 8017): RSASSA-PKCS1-v1_5 and RSASSA-PSS with SHA-256,
+// SHA-384 and SHA-512, for moduli of 2048..8192 bits (docs/DESIGN.md §6.2).
+//
+// Numbers are little-endian 64-bit limbs in fixed arrays (128 limbs: 8192 bits), the
+// working length nl given beside them; every index is masked into its array, so no access
+// can leave it whatever nl is. s^e mod n by Montgomery multiplication (CIOS, one pass per
+// limb of b). R^2 mod n (R = 2^(64 nl)) comes from a short run of modular doublings to
+// the Montgomery form of 2^t, then Montgomery squarings, each doubling the exponent: about
+// 2 * 64 + 6 cheap steps instead of 64 nl doublings. Everything is public (keys,
+// signatures, messages): variable time is fine.
+
+const RSA_LIMBS: U64 = 128u64
+const RSA_MAX_BYTES: U64 = 1024u64
+const RSA_MIN_BITS: U64 = 2048u64
+const RSA_MAX_BITS: U64 = 8192u64
+
+const HASH_SHA256: U64 = 1u64
+const HASH_SHA384: U64 = 2u64
+const HASH_SHA512: U64 = 3u64
+
+inline fun hashLen(alg: U64): U64 =
+  if (alg == HASH_SHA256) { 32u64 } else if (alg == HASH_SHA384) { 48u64 } else if (alg == HASH_SHA512) { 64u64 } else { 0u64 }
+
+// out[0, hashLen) = H(a || b)
+fun hashTwo(out: &mut Array<U8, 64>, alg: U64, a: &Bytes, b: &Bytes) {
+  if (alg == HASH_SHA256) {
+    var h: Array<U8, 32> = [0; 32]
+    sha256Pub(h, a, b)
+    for (i in 0u64 until 32u64) { out[i] = h[i] }
+  } else if (alg == HASH_SHA384) {
+    var h: Array<U8, 48> = [0; 48]
+    sha384Pub(h, a, b)
+    for (i in 0u64 until 48u64) { out[i] = h[i] }
+  } else {
+    val none: Array<U8, 0> = []
+    sha512Pub(out, a, b, none)
+  }
+}
+
+// ---- multi-precision -------------------------------------------------------------------
+
+inline fun lm(i: U64): U64 = i & 127u64
+
+// -n0^-1 mod 2^64 (n0 odd), by Newton's iteration: each step doubles the correct bits
+fun montN0(n0: U64): U64 {
+  var x = n0                         // correct to 3 bits: n0 * n0 == 1 mod 8
+  for (i in 0u64 until 5u64) { x = x *% (2u64 -% n0 *% x) }
+  0u64 -% x
+}
+
+// r = a * b / R mod n (all below n, nl limbs; R = 2^(64 nl))
+fun montMul(r: &mut Array<U64, 128>, a: &Array<U64, 128>, b: &Array<U64, 128>, n: &Array<U64, 128>, n0: U64, nl: U64) {
+  var t: Array<U64, 130> = [0; 130]
+  val k = if (nl > 128u64) { 128u64 } else { nl }
+  for (i in 0u64 until k) {
+    val bi = b[lm(i)].toU128()
+    var c = 0u128
+    for (j in 0u64 until k) {
+      val x = a[lm(j)].toU128() *% bi +% t[lm(j)].toU128() +% c
+      t[lm(j)] = x.truncU64()
+      c = x >> 64
+    }
+    val top = t[k].toU128() +% c
+    t[k] = top.truncU64()
+    t[k +% 1u64] = (top >> 64).truncU64()
+    val m = (t[0] *% n0).toU128()
+    var d = (m *% n[0].toU128() +% t[0].toU128()) >> 64
+    for (j in 1u64 until k) {
+      val x = m *% n[lm(j)].toU128() +% t[lm(j)].toU128() +% d
+      t[lm(j -% 1u64)] = x.truncU64()
+      d = x >> 64
+    }
+    val y = t[k].toU128() +% d
+    t[lm(k -% 1u64)] = y.truncU64()
+    t[k] = t[k +% 1u64] +% (y >> 64).truncU64()
+  }
+  // t < 2n: subtract n once if t >= n
+  var ge = t[k] != 0u64
+  if (!ge) {
+    ge = true
+    var decided = false
+    for (jj in 0u64 until k) {
+      val j = k -% 1u64 -% jj
+      if (!decided && t[lm(j)] != n[lm(j)]) {
+        decided = true
+        ge = t[lm(j)] > n[lm(j)]
+      }
+    }
+  }
+  if (ge) {
+    var br = false
+    for (j in 0u64 until k) {
+      val (v, o) = subBorrow(t[lm(j)], n[lm(j)], br)
+      r[lm(j)] = v
+      br = o
+    }
+  } else {
+    for (j in 0u64 until k) { r[lm(j)] = t[lm(j)] }
+  }
+}
+
+// a < n (nl limbs)
+fun lessThan(a: &Array<U64, 128>, n: &Array<U64, 128>, nl: U64): Bool {
+  val k = if (nl > 128u64) { 128u64 } else { nl }
+  for (jj in 0u64 until k) {
+    val j = k -% 1u64 -% jj
+    if (a[lm(j)] != n[lm(j)]) { return a[lm(j)] < n[lm(j)] }
+  }
+  false
+}
+
+// x = 2 x mod n (x < n)
+fun modDouble(x: &mut Array<U64, 128>, n: &Array<U64, 128>, nl: U64) {
+  val k = if (nl > 128u64) { 128u64 } else { nl }
+  var carry = 0u64
+  for (j in 0u64 until k) {
+    val v = x[lm(j)]
+    x[lm(j)] = (v << 1) | carry
+    carry = v >> 63
+  }
+  if (carry != 0u64 || !lessThan(x, n, k)) {
+    var br = false
+    for (j in 0u64 until k) {
+      val (v, o) = subBorrow(x[lm(j)], n[lm(j)], br)
+      x[lm(j)] = v
+      br = o
+    }
+  }
+}
+
+// rr = R^2 mod n. With 64 nl = t 2^s (t = 64 nl with its factors of two removed down to
+// at most 64 * odd part), the Montgomery form of 2^t is 2^(64 nl + t) mod n: start from
+// 2^(bits - 1) < n and double; then s Montgomery squarings take 2^t to 2^(64 nl) = R,
+// whose Montgomery form is R^2 mod n.
+fun montRR(rr: &mut Array<U64, 128>, n: &Array<U64, 128>, n0: U64, nl: U64, bits: U64) {
+  var t = 64u64 *% nl
+  var s = 0u64
+  for (i in 0u64 until 8u64) { if (t > 64u64 && (t & 1u64) == 0u64) { t = t >> 1; s = s +% 1u64 } }
+  rr.fill(0u64)
+  if (bits == 0u64) { return }
+  val top = bits -% 1u64
+  rr[lm(top >> 6)] = 1u64 << (top & 63u64)
+  val steps = 64u64 *% nl +% t -% top
+  for (i in 0u64 until 16384u64) { if (i < steps) { modDouble(rr, n, nl) } }
+  for (i in 0u64 until 8u64) {
+    if (i < s) {
+      var c: Array<U64, 128> = [0; 128]
+      montMul(c, rr, rr, n, n0, nl)
+      for (j in 0u64 until 128u64) { rr[j] = c[j] }
+    }
+  }
+}
+
+// out = s^e mod n (s < n), e >= 1
+fun modExp(out: &mut Array<U64, 128>, s: &Array<U64, 128>, e: U64, n: &Array<U64, 128>, nl: U64, bits: U64) {
+  val n0 = montN0(n[0])
+  var rr: Array<U64, 128> = [0; 128]
+  montRR(rr, n, n0, nl, bits)
+  var am: Array<U64, 128> = [0; 128]
+  montMul(am, s, rr, n, n0, nl)                // s R mod n
+  var x: Array<U64, 128> = [0; 128]
+  for (j in 0u64 until 128u64) { x[j] = am[j] }
+  val eb = 64u64 -% clz(e).toU64()             // bits of e (e >= 1)
+  var c: Array<U64, 128> = [0; 128]
+  for (ii in 1u64 until 64u64) {
+    if (ii < eb) {
+      val bit = (e >> ((eb -% 1u64 -% ii) & 63u64)) & 1u64
+      montMul(c, x, x, n, n0, nl)
+      if (bit != 0u64) { montMul(x, c, am, n, n0, nl) } else { for (j in 0u64 until 128u64) { x[j] = c[j] } }
+    }
+  }
+  var one: Array<U64, 128> = [0; 128]
+  one[0] = 1u64
+  montMul(out, x, one, n, n0, nl)
+}
+
+// ---- the key and the signature ----------------------------------------------------------
+
+// A big-endian unsigned integer b[at, at + len) (len <= 1024) into limbs
+fun limbsFromBe(x: &mut Array<U64, 128>, b: &Bytes, at: U64, len: U64) {
+  x.fill(0u64)
+  for (i in 0u64 until RSA_MAX_BYTES) {
+    if (i < len) {
+      val v = rd8(b, at +% len -% 1u64 -% i)
+      x[lm(i >> 3)] = x[lm(i >> 3)] | (v << (8u64 *% (i & 7u64)))
+    }
+  }
+}
+
+// RSAPublicKey (RFC 8017 A.1.1) at b[p, end): SEQUENCE { modulus INTEGER, publicExponent
+// INTEGER }, strict DER. The modulus positive, odd, 2048..8192 bits; the exponent odd,
+// 3 <= e < 2^33 (ring's and webpki's bounds). Returns the modulus's first significant
+// byte offset << 32 | its byte length (the exponent in *e), or DER_BAD.
+fun rsaKeyParse(b: &Bytes, p: U64, end: U64, e: &mut Array<U64, 1>): U64 {
+  val h = derExpectLast(b, p, end, T_SEQUENCE)
+  if (h == DER_BAD) { return DER_BAD }
+  val np = derBody(p, h)
+  val nh = derExpect(b, np, end, T_INTEGER)
+  if (nh == DER_BAD || !derIntOk(b, np, nh)) { return DER_BAD }
+  var nAt = derBody(np, nh)
+  var nLen = derLen(nh)
+  if ((rd8(b, nAt) & 0x80u64) != 0u64) { return DER_BAD }          // negative
+  if (rd8(b, nAt) == 0u64) { nAt = nAt +% 1u64; nLen = nLen -% 1u64 }
+  if (nLen == 0u64 || nLen > RSA_MAX_BYTES) { return DER_BAD }
+  val bits = 8u64 *% (nLen -% 1u64) +% (64u64 -% clz(rd8(b, nAt)).toU64())
+  if (bits < RSA_MIN_BITS || bits > RSA_MAX_BITS) { return DER_BAD }
+  if ((rd8(b, nAt +% nLen -% 1u64) & 1u64) == 0u64) { return DER_BAD }   // even modulus
+  val ep = derEnd(np, nh)
+  val eh = derExpectLast(b, ep, end, T_INTEGER)
+  if (eh == DER_BAD) { return DER_BAD }
+  val ev = derUint(b, ep, eh)
+  if (ev == DER_BAD || ev < 3u64 || ev >= (1u64 << 33) || (ev & 1u64) == 0u64) { return DER_BAD }
+  e[0] = ev
+  (nAt << 32) | nLen
+}
+
+private const PKCS1_SHA256: Array<U8, 19> = [0x30u8, 0x31u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8, 0x01u8,
+  0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x01u8, 0x05u8, 0x00u8, 0x04u8, 0x20u8]
+private const PKCS1_SHA384: Array<U8, 19> = [0x30u8, 0x41u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8, 0x01u8,
+  0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x02u8, 0x05u8, 0x00u8, 0x04u8, 0x30u8]
+private const PKCS1_SHA512: Array<U8, 19> = [0x30u8, 0x51u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8, 0x01u8,
+  0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x03u8, 0x05u8, 0x00u8, 0x04u8, 0x40u8]
+
+// the DigestInfo prefix's i-th octet (19 octets for each hash)
+inline fun digestInfo(alg: U64, i: U64): U64 =
+  if (i >= 19u64) { 0u64 }
+  else if (alg == HASH_SHA256) { PKCS1_SHA256[i].toU64() }
+  else if (alg == HASH_SHA384) { PKCS1_SHA384[i].toU64() }
+  else { PKCS1_SHA512[i].toU64() }
+
+const RSA_PKCS1: U64 = 1u64
+const RSA_PSS: U64 = 2u64
+
+// The signature b[sAt, sAt + sLen) verifies under the key (modulus b[nAt, nAt + nLen),
+// exponent e) for the message hash mh (of `alg`), with PKCS#1 v1.5 or PSS (salt length =
+// hash length, MGF1 with the same hash).
+fun rsaVerify(b: &Bytes, nAt: U64, nLen: U64, e: U64, sb: &Bytes, sAt: U64, sLen: U64,
+    scheme: U64, alg: U64, mh: &Array<U8, 64>): Bool {
+  val hLen = hashLen(alg)
+  if (hLen == 0u64 || nLen == 0u64 || nLen > RSA_MAX_BYTES || sLen != nLen) { return false }
+  if (nAt > b.len || nLen > b.len - nAt || sAt > sb.len || sLen > sb.len - sAt) { return false }
+  val nl = (nLen +% 7u64) >> 3
+  val bits = 8u64 *% (nLen -% 1u64) +% (64u64 -% clz(rd8(b, nAt)).toU64())
+  var n: Array<U64, 128> = [0; 128]
+  var s: Array<U64, 128> = [0; 128]
+  limbsFromBe(n, b, nAt, nLen)
+  limbsFromBe(s, sb, sAt, sLen)
+  if (!lessThan(s, n, nl)) { return false }                // RFC 8017 §5.2.2: s < n
+  var m: Array<U64, 128> = [0; 128]
+  modExp(m, s, e, n, nl, bits)
+  // EM = I2OSP(m, k), k = nLen
+  var em: Array<U8, 1024> = [0; 1024]
+  for (i in 0u64 until RSA_MAX_BYTES) {
+    if (i < nLen) {
+      val j = nLen -% 1u64 -% i                              // byte j from the least significant end
+      em[i] = (m[lm(j >> 3)] >> (8u64 *% (j & 7u64))).truncU8()
+    }
+  }
+  if (scheme == RSA_PKCS1) {
+    // 00 01 FF.. 00 DigestInfo H, at least 8 octets of FF
+    val tLen = 19u64 +% hLen
+    if (nLen < tLen +% 11u64) { return false }
+    val ps = nLen -% tLen -% 3u64
+    var bad = em[0].toU64() | (em[1].toU64() ^ 1u64)
+    for (i in 0u64 until RSA_MAX_BYTES) {
+      if (i >= 2u64 && i < nLen) {
+        val want = if (i < 2u64 +% ps) { 0xFFu64 }
+          else if (i == 2u64 +% ps) { 0u64 }
+          else if (i < 3u64 +% ps +% 19u64) { digestInfo(alg, i -% 3u64 -% ps) }
+          else { mh[(i -% 3u64 -% ps -% 19u64) & 63u64].toU64() }
+        bad = bad | (em[i].toU64() ^ want)
+      }
+    }
+    return bad == 0u64
+  }
+  if (scheme != RSA_PSS) { return false }
+  // RFC 8017 §9.1.2 with emBits = bits - 1
+  val emBits = bits -% 1u64
+  val emLen = (emBits +% 7u64) >> 3
+  val off = nLen -% emLen                                    // 0 or 1 leading octet
+  if (off == 1u64 && em[0] != 0u8) { return false }
+  val sLenSalt = hLen
+  if (emLen < hLen +% sLenSalt +% 2u64) { return false }
+  if (em[lm8(off +% emLen -% 1u64)] != 0xbcu8) { return false }
+  val dbLen = emLen -% hLen -% 1u64
+  val hAt = off +% dbLen                                     // H = EM[dbLen, dbLen + hLen)
+  val topBits = (8u64 *% emLen -% emBits) & 7u64             // 0..7
+  val topMask = (0xFFu64 << (8u64 -% topBits)) & 0xFFu64     // the bits that must be zero
+  if (topBits > 0u64 && (em[lm8(off)].toU64() & topMask) != 0u64) { return false }
+  // DB = maskedDB xor MGF1(H, dbLen)
+  var hv: Array<U8, 64> = [0; 64]
+  for (i in 0u64 until 64u64) { if (i < hLen) { hv[i] = em[lm8(hAt +% i)] } }
+  var ctr: Array<U8, 4> = [0; 4]
+  var blk: Array<U8, 64> = [0; 64]
+  val blocks = (dbLen +% hLen -% 1u64) / hLen
+  for (c in 0u64 until 128u64) {
+    if (c < blocks) {
+      ctr.storeBe32(0u64, c.truncU32())
+      hashTwo(blk, alg, hv.sub(0u64, if (hLen <= 64u64) { hLen } else { 64u64 }), ctr)
+      for (i in 0u64 until 64u64) {
+        val at = c *% hLen +% i
+        if (i < hLen && at < dbLen) { em[lm8(off +% at)] = em[lm8(off +% at)] ^ blk[i] }
+      }
+    }
+  }
+  if (topBits > 0u64) { em[lm8(off)] = (em[lm8(off)].toU64() & (0xFFu64 >> topBits)).truncU8() }
+  // DB = 00.. 01 salt
+  val psLen = emLen -% hLen -% sLenSalt -% 2u64
+  var bad = 0u64
+  for (i in 0u64 until RSA_MAX_BYTES) {
+    if (i < psLen) { bad = bad | em[lm8(off +% i)].toU64() }
+  }
+  if (bad != 0u64 || em[lm8(off +% psLen)] != 1u8) { return false }
+  // H' = Hash(00 x 8 || mHash || salt)
+  var mp: Array<U8, 136> = [0; 136]
+  for (i in 0u64 until 64u64) { if (i < hLen) { mp[8u64 +% i] = mh[i] } }
+  for (i in 0u64 until 64u64) {
+    val at = 8u64 +% hLen +% i
+    if (i < sLenSalt && at < 136u64) { mp[at] = em[lm8(off +% psLen +% 1u64 +% i)] }
+  }
+  var h2: Array<U8, 64> = [0; 64]
+  val none: Array<U8, 0> = []
+  val mpl = 8u64 +% hLen +% sLenSalt
+  hashTwo(h2, alg, mp.sub(0u64, if (mpl <= 136u64) { mpl } else { 136u64 }), none)
+  for (i in 0u64 until 64u64) { if (i < hLen && h2[i] != hv[i]) { return false } }
+  true
+}
+
+inline fun lm8(i: U64): U64 = i & 1023u64

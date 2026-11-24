@@ -1,0 +1,387 @@
+package x509
+
+// The DER core (docs/DESIGN.md §3): headers, lengths, tags, and the primitive elements a
+// certificate is made of, each accepted only in its one canonical encoding. Everything
+// reads through layout.clv's guarded rd8 with an explicit end, so no element can reach
+// past its parent, and nothing here can trap.
+
+const DER_BAD: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+// ---- headers ----------------------------------------------------------------------------
+
+// The DER header of the element at b[p, end): tag << 56 | header length << 48 | content
+// length, or DER_BAD unless the tag is in low-number form and the length is definite,
+// minimal, at most three octets, and the content ends by `end`.
+fun derAt(b: &Bytes, p: U64, end: U64): U64 {
+  if (end > b.len || p >= end || end - p < 2u64) { return DER_BAD }
+  val tag = b[p].toU64()
+  if (!tagLow(tag)) { return DER_BAD }
+  val f = derLenField(rd8(b, p +% 1u64), rd8(b, p +% 2u64), rd8(b, p +% 3u64), rd8(b, p +% 4u64))
+  if (f == DER_BAD) { return DER_BAD }
+  val hlen = f >> 48
+  val clen = f & 0xFFFFFFFFFFFFu64
+  if (!derFits(p, end, hlen, clen)) { return DER_BAD }
+  (tag << 56) | f
+}
+
+// a tag octet in low-number form (X.690 §8.1.2.4: 0x1F in the low bits starts the
+// high-number form, which no X.509 structure uses)
+inline fun tagLow(tag: U64): Bool = (tag & 0x1Fu64) != 0x1Fu64 && tag < 256u64
+
+// The length octets l0 (and l1..l3 after it) of a header: header length << 48 | content
+// length, or DER_BAD unless definite and minimal with at most three length octets
+fun derLenField(l0: U64, l1: U64, l2: U64, l3: U64): U64 =
+  if (l0 < 0x80u64) { (2u64 << 48) | l0 }
+  else if (l0 == 0x81u64) {
+    if ((l1 & 255u64) < 0x80u64) { DER_BAD } else { (3u64 << 48) | (l1 & 255u64) }
+  } else if (l0 == 0x82u64) {
+    if ((((l1 & 255u64) << 8) | (l2 & 255u64)) < 0x100u64) { DER_BAD }
+    else { (4u64 << 48) | ((l1 & 255u64) << 8) | (l2 & 255u64) }
+  } else if (l0 == 0x83u64) {
+    if ((((l1 & 255u64) << 16) | ((l2 & 255u64) << 8) | (l3 & 255u64)) < 0x10000u64) { DER_BAD }
+    else { (5u64 << 48) | ((l1 & 255u64) << 16) | ((l2 & 255u64) << 8) | (l3 & 255u64) }
+  } else { DER_BAD }
+
+// The minimal length octets of n (n < 2^24), packed: count << 32 | o0 << 24 | o1 << 16 |
+// o2 << 8 | o3 (the octets in order, unused ones zero). The specification derLenField is
+// checked against (law der_len_unique).
+fun derLenEncode(n: U64): U64 =
+  if (n < 0x80u64) { (1u64 << 32) | (n << 24) }
+  else if (n < 0x100u64) { (2u64 << 32) | (0x81u64 << 24) | (n << 16) }
+  else if (n < 0x10000u64) { (3u64 << 32) | (0x82u64 << 24) | ((n >> 8) << 16) | ((n & 255u64) << 8) }
+  else { (4u64 << 32) | (0x83u64 << 24) | (((n >> 16) & 255u64) << 16) | (((n >> 8) & 255u64) << 8) | (n & 255u64) }
+
+// The element's header and content end by `end`
+fun derFits(p: U64, end: U64, hlen: U64, clen: U64): Bool = end >= p && end - p >= hlen && clen <= end - p - hlen
+
+inline fun derTag(h: U64): U64 = h >> 56
+inline fun derHdr(h: U64): U64 = (h >> 48) & 255u64
+inline fun derLen(h: U64): U64 = h & 0xFFFFFFFFFFFFu64
+// the content's first octet, and one past the element
+inline fun derBody(p: U64, h: U64): U64 = p +% derHdr(h)
+inline fun derEnd(p: U64, h: U64): U64 = p +% derHdr(h) +% derLen(h)
+// the element with its header
+inline fun derWhole(h: U64): U64 = derHdr(h) +% derLen(h)
+
+// The element at p with tag `tag`, or DER_BAD
+fun derExpect(b: &Bytes, p: U64, end: U64, tag: U64): U64 {
+  val h = derAt(b, p, end)
+  if (h == DER_BAD || derTag(h) != tag) { DER_BAD } else { h }
+}
+
+// The element at p with tag `tag` that ends exactly at `end`, or DER_BAD
+fun derExpectLast(b: &Bytes, p: U64, end: U64, tag: U64): U64 {
+  val h = derExpect(b, p, end, tag)
+  if (h == DER_BAD || derEnd(p, h) != end) { DER_BAD } else { h }
+}
+
+// ---- tags --------------------------------------------------------------------------------
+
+const T_BOOLEAN: U64 = 0x01u64
+const T_INTEGER: U64 = 0x02u64
+const T_BITSTRING: U64 = 0x03u64
+const T_OCTETSTRING: U64 = 0x04u64
+const T_NULL: U64 = 0x05u64
+const T_OID: U64 = 0x06u64
+const T_UTF8: U64 = 0x0Cu64
+const T_PRINTABLE: U64 = 0x13u64
+const T_IA5: U64 = 0x16u64
+const T_UTCTIME: U64 = 0x17u64
+const T_GENTIME: U64 = 0x18u64
+const T_SEQUENCE: U64 = 0x30u64
+const T_SET: U64 = 0x31u64
+
+// ---- INTEGER -----------------------------------------------------------------------------
+
+// The first two content octets c0, c1 of an n-octet INTEGER are not a redundant sign
+// extension (X.690 §8.3.2): not 00 followed by a positive octet, not FF by a negative one
+fun intMinimal(n: U64, c0: U64, c1: U64): Bool =
+  n >= 1u64 && (n == 1u64 || !((c0 == 0u64 && c1 < 0x80u64) || (c0 == 0xFFu64 && c1 >= 0x80u64)))
+
+// An INTEGER element (header h at p) with minimal content
+fun derIntOk(b: &Bytes, p: U64, h: U64): Bool {
+  val c = derBody(p, h)
+  derTag(h) == T_INTEGER && intMinimal(derLen(h), rd8(b, c), rd8(b, c +% 1u64))
+}
+
+// The value of a non-negative INTEGER of at most 8 content octets (9 with a leading 00),
+// or DER_BAD (not minimal, negative, or too large)
+fun derUint(b: &Bytes, p: U64, h: U64): U64 {
+  if (!derIntOk(b, p, h)) { return DER_BAD }
+  val c = derBody(p, h)
+  val n = derLen(h)
+  if ((rd8(b, c) & 0x80u64) != 0u64) { return DER_BAD }
+  if (n > 9u64 || (n == 9u64 && rd8(b, c) != 0u64)) { return DER_BAD }
+  var v = 0u64
+  for (i in 0u64 until 9u64) { if (i < n) { v = (v << 8) | rd8(b, c +% i) } }
+  if (v == DER_BAD) { return DER_BAD }
+  v
+}
+
+// big-endian accumulation of up to eight octets: the specification of derUint's loop
+fun be8(n: U64, o0: U64, o1: U64, o2: U64, o3: U64, o4: U64, o5: U64, o6: U64, o7: U64): U64 {
+  var v = 0u64
+  if (n > 0u64) { v = (v << 8) | (o0 & 255u64) }
+  if (n > 1u64) { v = (v << 8) | (o1 & 255u64) }
+  if (n > 2u64) { v = (v << 8) | (o2 & 255u64) }
+  if (n > 3u64) { v = (v << 8) | (o3 & 255u64) }
+  if (n > 4u64) { v = (v << 8) | (o4 & 255u64) }
+  if (n > 5u64) { v = (v << 8) | (o5 & 255u64) }
+  if (n > 6u64) { v = (v << 8) | (o6 & 255u64) }
+  if (n > 7u64) { v = (v << 8) | (o7 & 255u64) }
+  v
+}
+
+// ---- BOOLEAN, NULL -----------------------------------------------------------------------
+
+// A BOOLEAN element: 1 TRUE, 0 FALSE, DER_BAD unless exactly one octet 00 or FF
+fun derBool(b: &Bytes, p: U64, h: U64): U64 {
+  if (derTag(h) != T_BOOLEAN || derLen(h) != 1u64) { return DER_BAD }
+  val v = rd8(b, derBody(p, h))
+  if (v == 0xFFu64) { 1u64 } else if (v == 0u64) { 0u64 } else { DER_BAD }
+}
+
+// ---- OBJECT IDENTIFIER ------------------------------------------------------------------
+
+// One octet of an OID sub-identifier, `first` when it starts a sub-identifier: a
+// sub-identifier may not start with 0x80 (X.690 §8.19.2, minimal base 128)
+inline fun arcOctetOk(o: U64, first: Bool): Bool = !(first && o == 0x80u64)
+
+// The OID content b[c, c + n) is well formed: non-empty, every sub-identifier minimal and
+// at most 9 octets (fits 63 bits), the last octet closing a sub-identifier
+fun oidOk(b: &Bytes, c: U64, n: U64): Bool {
+  if (n == 0u64 || n > 64u64 || c > b.len || n > b.len - c) { return false }
+  var first = true
+  var run = 0u64
+  for (i in 0u64 until n) {
+    val o = rd8(b, c +% i)
+    if (!arcOctetOk(o, first)) { return false }
+    run = run +% 1u64
+    if (run > 9u64) { return false }
+    if ((o & 0x80u64) == 0u64) { first = true; run = 0u64 } else { first = false }
+  }
+  first
+}
+
+// The base-128 value of a sub-identifier of up to four octets o0..o3 (n of them): the
+// specification the laws hold oidOk's octet rule to
+fun arcValue(n: U64, o0: U64, o1: U64, o2: U64, o3: U64): U64 {
+  var v = 0u64
+  if (n > 0u64) { v = (v << 7) | (o0 & 127u64) }
+  if (n > 1u64) { v = (v << 7) | (o1 & 127u64) }
+  if (n > 2u64) { v = (v << 7) | (o2 & 127u64) }
+  if (n > 3u64) { v = (v << 7) | (o3 & 127u64) }
+  v
+}
+
+// ---- BIT STRING --------------------------------------------------------------------------
+
+// A BIT STRING element is canonical: at least the unused-bits octet; 0..7 unused bits,
+// none when there are no data octets; the unused bits of the last octet zero
+fun bitsOk(b: &Bytes, p: U64, h: U64): Bool {
+  if (derTag(h) != T_BITSTRING || derLen(h) == 0u64) { return false }
+  val c = derBody(p, h)
+  val u = rd8(b, c)
+  if (u > 7u64) { return false }
+  if (derLen(h) == 1u64) { return u == 0u64 }
+  val last = rd8(b, c +% derLen(h) -% 1u64)
+  (last & ((1u64 << u) -% 1u64)) == 0u64
+}
+
+// A NamedBitList BIT STRING (X.690 §11.2.2: trailing zero bits removed): canonical, and
+// when non-empty the last used bit is set. Bits 0..15 as a U64 (bit 0 the first), or
+// DER_BAD
+fun namedBits(b: &Bytes, p: U64, h: U64): U64 {
+  if (!bitsOk(b, p, h) || derLen(h) > 3u64) { return DER_BAD }
+  val c = derBody(p, h)
+  val u = rd8(b, c)
+  if (derLen(h) == 1u64) { return 0u64 }
+  val last = rd8(b, c +% derLen(h) -% 1u64)
+  if (((last >> u) & 1u64) == 0u64) { return DER_BAD }
+  var v = 0u64
+  for (i in 0u64 until 2u64) {
+    if (i +% 1u64 < derLen(h)) {
+      val o = rd8(b, c +% 1u64 +% i)
+      for (j in 0u64 until 8u64) { if (((o >> (7u64 - j)) & 1u64) != 0u64) { v = v | (1u64 << (8u64 *% i +% j)) } }
+    }
+  }
+  v
+}
+
+// ---- Time --------------------------------------------------------------------------------
+//
+// A time is seconds since 0000-03-01T00:00:00Z in the proleptic Gregorian calendar, so
+// every date of years 0..9999 is a non-negative U64 and the order of U64 is the order of
+// time (law time_monotone and its successor laws).
+
+// days from 0000-03-01 to y-m-d (m 1..12, d 1..31, y 0..9999; the March-based year makes
+// the leap day the year's last)
+fun civilDays(y: U64, m: U64, d: U64): U64 {
+  val ys = if (m <= 2u64) { y +% 399u64 } else { y +% 400u64 }   // shifted by 400 years: never negative
+  val mp = if (m > 2u64) { m -% 3u64 } else { m +% 9u64 }
+  val doy = (153u64 *% mp +% 2u64) / 5u64 +% d -% 1u64
+  ys *% 365u64 +% ys / 4u64 -% ys / 100u64 +% ys / 400u64 +% doy -% 146097u64
+}
+
+fun isLeap(y: U64): Bool = (y % 4u64 == 0u64 && y % 100u64 != 0u64) || y % 400u64 == 0u64
+
+fun monthDays(y: U64, m: U64): U64 =
+  if (m == 2u64) { if (isLeap(y)) { 29u64 } else { 28u64 } }
+  else if (m == 4u64 || m == 6u64 || m == 9u64 || m == 11u64) { 30u64 }
+  else { 31u64 }
+
+fun civilSecs(y: U64, m: U64, d: U64, hh: U64, mi: U64, ss: U64): U64 =
+  civilDays(y, m, d) *% 86400u64 +% hh *% 3600u64 +% mi *% 60u64 +% ss
+
+// days from 0000-03-01 to 1970-01-01, and the Unix epoch in these seconds
+const UNIX_DAYS: U64 = 719468u64
+const UNIX_EPOCH: U64 = 62162035200u64
+
+// Unix seconds in the seconds of this file (saturating: a time past year 584 billion is
+// the end of time)
+fun fromUnix(t: U64): U64 = if (t > 0xFFFFFFFFFFFFFFFFu64 - UNIX_EPOCH) { 0xFFFFFFFFFFFFFFFFu64 } else { t + UNIX_EPOCH }
+
+// Two decimal digits at b[p], or 100 when either is not a digit
+fun dig2(b: &Bytes, p: U64): U64 {
+  val a = rd8(b, p)
+  val c = rd8(b, p +% 1u64)
+  if (a < 48u64 || a > 57u64 || c < 48u64 || c > 57u64) { return 100u64 }
+  (a - 48u64) *% 10u64 +% (c - 48u64)
+}
+
+// A Time element (header h at p): UTCTime YYMMDDHHMMSSZ for 1950..2049, GeneralizedTime
+// YYYYMMDDHHMMSSZ for 0000..1949 and 2050..9999 (RFC 5280 §4.1.2.5), as seconds; DER_BAD
+// when malformed, not a calendar date, or in the form the RFC forbids for its year
+fun derTime(b: &Bytes, p: U64, h: U64): U64 {
+  val c = derBody(p, h)
+  var y = 0u64
+  var q = c
+  if (derTag(h) == T_UTCTIME && derLen(h) == 13u64) {
+    val yy = dig2(b, c)
+    if (yy >= 100u64) { return DER_BAD }
+    y = if (yy >= 50u64) { 1900u64 +% yy } else { 2000u64 +% yy }
+    q = c +% 2u64
+  } else if (derTag(h) == T_GENTIME && derLen(h) == 15u64) {
+    val y1 = dig2(b, c)
+    val y2 = dig2(b, c +% 2u64)
+    if (y1 >= 100u64 || y2 >= 100u64) { return DER_BAD }
+    y = y1 *% 100u64 +% y2
+    if (y >= 1950u64 && y < 2050u64) { return DER_BAD }
+    q = c +% 4u64
+  } else {
+    return DER_BAD
+  }
+  val mo = dig2(b, q)
+  val d = dig2(b, q +% 2u64)
+  val hh = dig2(b, q +% 4u64)
+  val mi = dig2(b, q +% 6u64)
+  val ss = dig2(b, q +% 8u64)
+  if (rd8(b, q +% 10u64) != 90u64) { return DER_BAD }   // 'Z'
+  if (mo < 1u64 || mo > 12u64 || d < 1u64 || d > monthDays(y, mo) || hh > 23u64 || mi > 59u64 || ss > 59u64) {
+    return DER_BAD
+  }
+  civilSecs(y, mo, d, hh, mi, ss)
+}
+
+// The validity check (RFC 5280 §6.1.3 (a)(2)): the window is ordered and holds `now`
+fun validAt(nb: U64, na: U64, now: U64): Bool = nb <= na && nb <= now && now <= na
+
+// ---- laws --------------------------------------------------------------------------------
+
+// A length field is accepted only in its form's minimal range, with the header length of
+// that form
+law der_len_minimal(l0: U64, l1: U64, l2: U64, l3: U64): derLenField(l0, l1, l2, l3) == DER_BAD ||
+  ((derLenField(l0, l1, l2, l3) >> 48) == 2u64 && (derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) < 0x80u64) ||
+  ((derLenField(l0, l1, l2, l3) >> 48) == 3u64 && (derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) >= 0x80u64 &&
+    (derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) < 0x100u64) ||
+  ((derLenField(l0, l1, l2, l3) >> 48) == 4u64 && (derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) >= 0x100u64 &&
+    (derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) < 0x10000u64) ||
+  ((derLenField(l0, l1, l2, l3) >> 48) == 5u64 && (derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) >= 0x10000u64 &&
+    (derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) < 0x1000000u64)
+  proof by bv
+
+// Canonicality: the decoder accepts exactly the encoder's octets. Decoding the encoding
+// of any n < 2^24 gives n back with the encoding's length...
+law der_len_roundtrip(n: U64): n >= 0x1000000u64 ||
+  derLenField((derLenEncode(n) >> 24) & 255u64, (derLenEncode(n) >> 16) & 255u64,
+    (derLenEncode(n) >> 8) & 255u64, derLenEncode(n) & 255u64) ==
+  (((derLenEncode(n) >> 32) +% 1u64) << 48 | n)
+  proof by bv
+
+// ... and whatever the decoder accepts is that encoding: its octets are the encoder's for
+// the length it decodes to (so no length has two accepted encodings)
+law der_len_unique(l0: U64, l1: U64, l2: U64, l3: U64): l0 > 255u64 || l1 > 255u64 || l2 > 255u64 || l3 > 255u64 ||
+  derLenField(l0, l1, l2, l3) == DER_BAD ||
+  ((derLenEncode(derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) >> 32) +% 1u64 == (derLenField(l0, l1, l2, l3) >> 48) &&
+   ((derLenEncode(derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) >> 24) & 255u64) == l0 &&
+   ((derLenField(l0, l1, l2, l3) >> 48) < 3u64 || ((derLenEncode(derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) >> 16) & 255u64) == l1) &&
+   ((derLenField(l0, l1, l2, l3) >> 48) < 4u64 || ((derLenEncode(derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) >> 8) & 255u64) == l2) &&
+   ((derLenField(l0, l1, l2, l3) >> 48) < 5u64 || (derLenEncode(derLenField(l0, l1, l2, l3) & 0xFFFFFFFFFFFFu64) & 255u64) == l3))
+  proof by bv
+
+// An element that fits ends inside [p, end], with no wrap-around
+law der_fits_in_range(p: U64, end: U64, hlen: U64, clen: U64): !derFits(p, end, hlen, clen) ||
+  (p +% hlen +% clen <= end && p +% hlen +% clen >= p && p +% hlen >= p)
+  proof by bv
+
+// An accepted tag is one octet in low-number form
+law der_tag_low(t: U64): !tagLow(t) || (t < 256u64 && (t & 31u64) < 31u64)
+  proof by bv
+
+// An accepted INTEGER of two or more octets does not begin with a redundant sign octet:
+// its top nine bits are not all equal
+law der_int_minimal(n: U64, c0: U64, c1: U64): c0 > 255u64 || c1 > 255u64 || !intMinimal(n, c0, c1) || n == 1u64 ||
+  (((c0 << 1) | (c1 >> 7)) != 0u64 && ((c0 << 1) | (c1 >> 7)) != 511u64)
+  proof by bv
+
+// ... and conversely every INTEGER whose top nine bits differ is accepted
+law der_int_complete(n: U64, c0: U64, c1: U64): c0 > 255u64 || c1 > 255u64 || n < 2u64 ||
+  ((c0 << 1) | (c1 >> 7)) == 0u64 || ((c0 << 1) | (c1 >> 7)) == 511u64 || intMinimal(n, c0, c1)
+  proof by bv
+
+// The big-endian accumulation is the positional value: an n-octet value is below 2^(8n)
+// and its last octet is its low byte
+law der_int_value(n: U64, o0: U64, o1: U64, o2: U64, o3: U64, o4: U64, o5: U64, o6: U64, o7: U64):
+  n == 0u64 || n > 8u64 ||
+  ((be8(n, o0, o1, o2, o3, o4, o5, o6, o7) & 255u64) ==
+     (if (n == 1u64) { o0 } else if (n == 2u64) { o1 } else if (n == 3u64) { o2 } else if (n == 4u64) { o3 }
+      else if (n == 5u64) { o4 } else if (n == 6u64) { o5 } else if (n == 7u64) { o6 } else { o7 }) & 255u64 &&
+   (n == 8u64 || (be8(n, o0, o1, o2, o3, o4, o5, o6, o7) >> (8u64 *% n)) == 0u64))
+  proof by bv
+
+// A sub-identifier is minimal: when its first octet is accepted, it is not 0x80, so an
+// arc of n >= 2 octets has value at least 128^(n-1) (no arc has two encodings)
+law oid_arc_minimal(n: U64, o0: U64, o1: U64, o2: U64, o3: U64): n < 2u64 || n > 4u64 ||
+  o0 > 255u64 || o0 < 0x80u64 || !arcOctetOk(o0, true) ||
+  arcValue(n, o0, o1, o2, o3) >= (1u64 << (7u64 *% (n -% 1u64)))
+  proof by bv
+
+// The base-128 value of an n-octet arc is below 2^(7n): distinct arc lengths never collide
+law oid_arc_value(n: U64, o0: U64, o1: U64, o2: U64, o3: U64): n == 0u64 || n > 4u64 ||
+  (arcValue(n, o0, o1, o2, o3) >> (7u64 *% n)) == 0u64
+  proof by bv
+
+// The validity check is exactly nb <= now <= na
+law validity_window(nb: U64, na: U64, now: U64): validAt(nb, na, now) == (nb <= now && now <= na)
+  proof by bv
+
+// The calendar is contiguous: the day after the last of a month is the first of the next,
+// and within a month consecutive days are consecutive numbers. With the month lengths of
+// monthDays, these make civilDays strictly increasing in (y, m, d) over valid dates.
+law time_next_day(y: U64, m: U64, d: U64): y > 9999u64 || m < 1u64 || m > 12u64 || d < 1u64 || d >= 31u64 ||
+  civilDays(y, m, d +% 1u64) == civilDays(y, m, d) +% 1u64
+  proof by bv(timeout = 900)
+
+law time_next_month(y: U64, m: U64): y > 9999u64 || m < 1u64 || m >= 12u64 ||
+  civilDays(y, m +% 1u64, 1u64) == civilDays(y, m, monthDays(y, m)) +% 1u64
+  proof by bv(timeout = 900)
+
+law time_next_year(y: U64): y >= 9999u64 || civilDays(y +% 1u64, 1u64, 1u64) == civilDays(y, 12u64, 31u64) +% 1u64
+  proof by bv(timeout = 900)
+
+// Within a day the seconds are ordered lexicographically by (h, m, s) and stay below the
+// next day's first second
+law time_within_day(days: U64, hh: U64, mi: U64, ss: U64): days > 4000000u64 || hh > 23u64 || mi > 59u64 || ss > 59u64 ||
+  (days *% 86400u64 +% hh *% 3600u64 +% mi *% 60u64 +% ss < (days +% 1u64) *% 86400u64 &&
+   days *% 86400u64 +% hh *% 3600u64 +% mi *% 60u64 +% ss >= days *% 86400u64)
+  proof by bv
