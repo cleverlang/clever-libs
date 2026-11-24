@@ -22,7 +22,8 @@
 #
 # Needs clang, node, python3, go, cargo (offline), wasm2wat and OpenSSL 4.1.0 (Homebrew
 # openssl@4); the suites in out/suites (tests/suites/fetch.sh). Heavy steps take the host
-# lock (tools/heavy.sh). CLEVER_TV=strict.
+# lock (tools/heavy.sh: the proofs and the Rust build; the rest is single-threaded and
+# short). CLEVER_TV=strict.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CLEVER_TV=strict
@@ -38,15 +39,14 @@ O=${OSSL_PREFIX:-/opt/homebrew/opt/openssl@4}
 
 step "obligations"
 $C check src/api.clv > /dev/null
-for f in $(grep -l '^law' src/*.clv); do
-  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clv).proofs.json" > "$OUT/prove.log" 2>&1 \
-    || { cat "$OUT/prove.log"; fail "clever prove $f"; }
-  if grep -Eq '^(FAILED|failed|unproven)' "$OUT/prove.log"; then cat "$OUT/prove.log"; fail "a law of $f is not proven"; fi
-  grep -q 'sorry' "$OUT/prove.log" && fail "$f: sorry"
-  echo "   $f: $(grep -c '^proven' "$OUT/prove.log") laws proven"
+tools/heavy.sh tools/prove-all.sh > "$OUT/prove-all.log" 2>&1 || { cat "$OUT/prove-all.log"; fail "clever prove (see out/test/prove-*.log)"; }
+grep -v '^heavy:' "$OUT/prove-all.log" | sed 's/^/   /'
+for f in "$OUT"/prove-*.log; do
+  [[ $f == */prove-all.log ]] && continue
+  grep -Eq '^(FAILED|failed|unproven)' "$f" && { cat "$f"; fail "a law is not proven ($f)"; }
+  grep -q 'sorry' "$f" && fail "sorry in $f"
 done
-tools/heavy.sh tools/prove.sh src/api.clv "$OUT/api.proofs.json" > "$OUT/prove.log" 2>&1 || { cat "$OUT/prove.log"; fail "clever prove src/api.clv"; }
-grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
+grep '^noabort' "$OUT/prove-api.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
 tools/dist.sh "$OUT/dist" > /dev/null || fail "--require-noabort (C, wasm --direct, wasm LLVM)"
 traps=$(grep -v '^ \*' "$OUT/dist/clever_x509.c" | grep -c '__builtin_trap' || true)
 [[ $traps == 0 ]] || fail "the emitted C holds $traps trap instruction(s)"
@@ -75,22 +75,22 @@ clang -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -w -I "$OUT"
 python3 -I tests/limbo/check.py "$OUT/limbo.txt" tests/limbo/expect.txt
 "$OUT/limbo-asan" "$OUT/limbo.bin" > "$OUT/limbo-asan.txt" 2> /dev/null
 cmp -s "$OUT/limbo.txt" "$OUT/limbo-asan.txt" || fail "limbo: ASan/UBSan build answers differently"
-tools/heavy.sh node tests/wasm/replay.mjs "$OUT/limbo.bin" "$OUT/limbo.txt" "$OUT/dist/clever_x509.wasm" "$OUT/dist/clever_x509.llvm.wasm"
+node tests/wasm/replay.mjs "$OUT/limbo.bin" "$OUT/limbo.txt" "$OUT/dist/clever_x509.wasm" "$OUT/dist/clever_x509.llvm.wasm"
 
 step "fuzzing: generated, mutated and re-signed chains under ASan/UBSan, then in both wasm modules"
 clang -O2 -w -I "$O/include" tests/fuzz/gen.c -L"$O/lib" -lcrypto -Wl,-rpath,"$O/lib" -o "$OUT/gen"
-if [[ $full == 1 ]]; then seeds=(101 102 103 104 105 106 107 108 109 110); n=20000; else seeds=(101 102); n=5000; fi
+if [[ $full == 1 ]]; then seeds=($(seq 1001 1040)); n=5000; else seeds=(101 102); n=5000; fi
 : > "$OUT/fuzz.bin"
 for s in "${seeds[@]}"; do
   "$OUT/gen" -n $n -s $s > "$OUT/fz.bin" 2> /dev/null
-  tools/heavy.sh "$OUT/limbo-asan" "$OUT/fz.bin" > "$OUT/fz-asan.txt" 2> /dev/null || fail "fuzz seed $s: ASan/UBSan"
+  "$OUT/limbo-asan" "$OUT/fz.bin" > "$OUT/fz-asan.txt" 2> /dev/null || fail "fuzz seed $s: ASan/UBSan"
   "$OUT/limbo" "$OUT/fz.bin" > "$OUT/fz.txt" 2> /dev/null
   cmp -s "$OUT/fz.txt" "$OUT/fz-asan.txt" || fail "fuzz seed $s: ASan/UBSan build answers differently"
   cat "$OUT/fz.bin" >> "$OUT/fuzz.bin"
 done
 "$OUT/limbo" "$OUT/fuzz.bin" > "$OUT/fuzz.txt" 2> /dev/null
 echo "   $(wc -l < "$OUT/fuzz.txt" | tr -d ' ') cases, $(awk '$4==0' "$OUT/fuzz.txt" | wc -l | tr -d ' ') accepted; ASan/UBSan clean"
-tools/heavy.sh node tests/wasm/replay.mjs "$OUT/fuzz.bin" "$OUT/fuzz.txt" "$OUT/dist/clever_x509.wasm" "$OUT/dist/clever_x509.llvm.wasm"
+node tests/wasm/replay.mjs "$OUT/fuzz.bin" "$OUT/fuzz.txt" "$OUT/dist/clever_x509.wasm" "$OUT/dist/clever_x509.llvm.wasm"
 
 step "differential: OpenSSL 4.1.0, rustls-webpki, Go crypto/x509"
 tools/heavy.sh bench/rust/build.sh out/rust > /dev/null
@@ -99,7 +99,7 @@ clang -O2 -w -I "$OUT" -I tests/c -I tests/diff -I bench/rust -I "$O/include" te
   out/rust/libwebpki_shim.a -L"$O/lib" -lcrypto -Wl,-rpath,"$O/lib" -framework Security -framework CoreFoundation -o "$OUT/diffdrv"
 mkdir -p out/diff
 for set in limbo fuzz; do
-  tools/heavy.sh "$OUT/diffdrv" "$OUT/$set.bin" > out/diff/$set.tsv 2> /dev/null
+  "$OUT/diffdrv" "$OUT/$set.bin" > out/diff/$set.tsv 2> /dev/null
   "$OUT/gox509" "$OUT/$set.bin" > out/diff/$set.go.txt
   python3 -I tests/diff/report.py out/diff/$set.tsv out/diff/$set.go.txt $([[ $set == limbo ]] && echo --expected) > out/diff/$set.report.txt
   python3 -I tests/diff/alone.py out/diff/$set.tsv out/diff/$set.go.txt tests/diff/accept-alone.txt || fail "$set: clever-x509 accepts what OpenSSL, webpki and Go all reject"
