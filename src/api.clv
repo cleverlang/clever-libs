@@ -1,0 +1,62 @@
+package dns
+
+// The C / Wasm ABI (docs/DESIGN.md). Every export is @noabort(strict): no input makes it
+// trap, allocate, recurse or call the host. All memory is the caller's.
+
+@noabort(strict)
+export fun dns_index_len(): U64 = IDX_LEN
+
+// Parse a message into an index (§4): the record count, or an error (bit 63, code, offset)
+@noabort(strict)
+export fun dns_parse(msg: &Bytes, index: &mut Bytes): U64 = parseMsg(msg, index)
+
+// The name at `at` in msg written uncompressed (lowercased when low != 0) into out; its
+// wire length, or an error
+@noabort(strict)
+export fun dns_name_read(msg: &Bytes, at: U64, out: &mut Bytes, low: U32): U64 {
+  if (msg.len > MAX_MSG) { return err(E_TOO_BIG, 0u64) }
+  val r = nameScan(msg, at, msg.len, true)
+  if (isErr(r)) { return r }
+  nameCopy(out, 0u64, msg, at, low != 0u32)
+}
+
+// The canonical order (RFC 4034 §6.1) of two uncompressed wire names: 0 less, 1 equal,
+// 2 greater; 3 when either is not a well-formed uncompressed name filling its buffer
+@noabort(strict)
+export fun dns_name_cmp(a: &Bytes, b: &Bytes): U64 {
+  if (nameLen(a, 0u64) != a.len || nameLen(b, 0u64) != b.len) { return 3u64 }
+  nameCmp(a, 0u64, b, 0u64)
+}
+
+@noabort(strict)
+export fun spike_ed25519(pk: &Bytes, sig: &Bytes, msg: &Bytes): Bool {
+  if (pk.len != 32u64 || sig.len != 64u64) { return false }
+  var a: Array<U8, 32> = [0; 32]
+  var s: Array<U8, 64> = [0; 64]
+  for (i in 0u64 until 32u64) { a[i] = pk[i] }
+  for (i in 0u64 until 64u64) { s[i] = sig[i] }
+  ed25519Verify(a, s, msg)
+}
+
+@noabort(strict)
+export fun spike_p256(pk: &Bytes, sig: &Bytes, msg: &Bytes): Bool {
+  if (pk.len != 64u64 || sig.len != 64u64) { return false }
+  var q: Array<U8, 65> = [0; 65]
+  q[0] = 4u8
+  var r: Array<U8, 32> = [0; 32]
+  var s: Array<U8, 32> = [0; 32]
+  for (i in 0u64 until 64u64) { q[1u64 +% i] = pk[i] }
+  for (i in 0u64 until 32u64) { r[i] = sig[i]; s[i] = sig[32u64 +% i] }
+  var e: Array<U8, 32> = [0; 32]
+  val none: Array<U8, 0> = []
+  sha256Pub(e, msg, none)
+  p256Verify(q, e, r, s)
+}
+
+@noabort(strict)
+export fun spike_rsa(n: &Bytes, e: U64, sig: &Bytes, msg: &Bytes): Bool {
+  var mh: Array<U8, 64> = [0; 64]
+  val none: Array<U8, 0> = []
+  hashTwo(mh, HASH_SHA256, msg, none)
+  rsaVerify(n, 0u64, n.len, e, sig, 0u64, sig.len, RSA_PKCS1, HASH_SHA256, mh)
+}

@@ -1,0 +1,54 @@
+package dns
+
+// Results (docs/DESIGN.md §4): a value below 2^63 is a success (a count, a length, an
+// offset); an error has bit 63 set, its code in the low byte and the offset in the
+// message where it was found in bits 8..31.
+
+const ERR_BIT: U64 = 0x8000000000000000u64
+
+inline fun err(code: U64, at: U64): U64 = ERR_BIT | ((at & 0xFFFFFFu64) << 8) | (code & 0xFFu64)
+inline fun isErr(r: U64): Bool = r >= ERR_BIT
+inline fun errCode(r: U64): U64 = if (isErr(r)) { r & 0xFFu64 } else { 0u64 }
+inline fun errAt(r: U64): U64 = if (isErr(r)) { (r >> 8) & 0xFFFFFFu64 } else { 0u64 }
+
+// ---- wire (§3)
+const E_SHORT: U64 = 1u64          // the message ends inside a field
+const E_LABEL_TYPE: U64 = 2u64     // a label byte with top bits 01 or 10
+const E_POINTER: U64 = 3u64        // a pointer not below its fragment's start, or too many steps
+const E_NAME_LONG: U64 = 4u64      // a name's wire length above 255
+const E_COMPRESSED: U64 = 5u64     // a pointer where compression is not allowed
+const E_TRAILING: U64 = 6u64       // bytes after the last record
+const E_RDATA: U64 = 7u64          // RDATA not of its type's form
+const E_OPT: U64 = 8u64            // OPT not in additional, twice, or owner not root
+const E_TOO_MANY: U64 = 9u64       // more than MAX_RR records
+const E_QDCOUNT: U64 = 10u64       // QDCOUNT above 1 for opcode QUERY
+const E_BITMAP: U64 = 11u64        // a malformed type bitmap
+const E_TOO_BIG: U64 = 12u64       // a message above 65,535 bytes
+const E_INDEX: U64 = 13u64         // the index buffer is too small
+const E_OUT: U64 = 14u64           // the output buffer is too small
+const E_ARG: U64 = 15u64           // an argument out of its range
+
+// ---- DNSSEC (§5): results of verification, not wire errors
+const V_OK: U64 = 0u64
+const V_UNSUPPORTED: U64 = 32u64   // algorithm or digest type not implemented
+const V_BAD_SIG: U64 = 33u64       // the cryptographic check failed
+const V_BAD_KEY: U64 = 34u64       // a key not of its algorithm's form
+const V_TYPE: U64 = 35u64          // covered type is not the RRset's type
+const V_CLASS: U64 = 36u64
+const V_SIGNER: U64 = 37u64        // signer is not the owner or an ancestor; or not the key's owner
+const V_LABELS: U64 = 38u64        // RRSIG Labels above the owner's label count
+const V_KEYTAG: U64 = 39u64
+const V_ALG: U64 = 40u64           // key algorithm differs from the signature's
+const V_NOT_ZONE_KEY: U64 = 41u64  // DNSKEY without the Zone Key flag, or protocol not 3
+const V_EXPIRED: U64 = 42u64
+const V_NOT_YET: U64 = 43u64
+const V_WORK: U64 = 44u64          // the RRset does not fit the work buffer
+const V_EMPTY: U64 = 45u64         // no record of the RRset
+const V_DS_MISMATCH: U64 = 46u64
+const V_NO_KEY: U64 = 47u64        // no trusted key verifies the set
+const V_BUDGET: U64 = 48u64        // the verification budget is spent (KeyTrap bound)
+const V_MALFORMED: U64 = 49u64     // a message of the chain does not parse
+const V_NO_PROOF: U64 = 50u64      // the NSEC/NSEC3 records do not prove the denial
+const V_INSECURE: U64 = 51u64      // opt-out, or NSEC3 iterations above the limit
+const V_NXDOMAIN: U64 = 52u64      // proven: the name does not exist
+const V_NODATA: U64 = 53u64        // proven: the name exists, the type does not

@@ -1,0 +1,230 @@
+package dns
+
+// Wire names (docs/DESIGN.md §3.2, §3.3).
+//
+// A name is read in steps: one label, or one pointer. `nameStep` is the whole decision of
+// one step, on the two octets at the position and the decoder's state (position, the start
+// of the current fragment, the wire length so far); every loop over a name in this
+// package runs it, and src/laws.clv proves its termination measure and bounds on every
+// input. Positions are below 2^16 (a message is at most 65,535 bytes, checked by every
+// entry point), so a step's result packs into one word:
+//
+//   bits 0..3   the kind: K_LABEL, K_PTR, K_END, or an error code (E_*, all >= 4... see kindErr)
+//   bits 8..23  the next position
+//   bits 24..39 the next fragment start
+//   bits 48..56 the next wire length
+
+const NAME_MAX: U64 = 255u64
+const LABEL_MAX: U64 = 63u64
+const NAME_STEPS: U64 = 256u64     // labels (at most 128 with the root) and pointers
+
+const K_LABEL: U64 = 1u64
+const K_PTR: U64 = 2u64
+const K_END: U64 = 3u64
+const K_SHORT: U64 = 4u64
+const K_LABEL_TYPE: U64 = 5u64
+const K_POINTER: U64 = 6u64
+const K_LONG: U64 = 7u64
+
+inline fun stepOk(r: U64): Bool = (r & 15u64) >= K_LABEL && (r & 15u64) <= K_END
+inline fun stepKind(r: U64): U64 = r & 15u64
+inline fun stepPos(r: U64): U64 = (r >> 8) & 0xFFFFu64
+inline fun stepFrag(r: U64): U64 = (r >> 24) & 0xFFFFu64
+inline fun stepWl(r: U64): U64 = (r >> 48) & 0x1FFu64
+inline fun packStep(k: U64, pos: U64, frag: U64, wl: U64): U64 =
+  k | ((pos & 0xFFFFu64) << 8) | ((frag & 0xFFFFu64) << 24) | ((wl & 0x1FFu64) << 48)
+
+// the wire error of a failed step's kind
+inline fun kindErr(k: U64): U64 =
+  if (k == K_LABEL_TYPE) { E_LABEL_TYPE } else if (k == K_POINTER) { E_POINTER }
+  else if (k == K_LONG) { E_NAME_LONG } else { E_SHORT }
+
+// One step at `pos` (b0, b1 the octets at pos and pos + 1, 0 past the end) of a name whose
+// current fragment starts at `frag`, with wire length `wl` so far (root not counted), in a
+// buffer of `avail` octets. A label needs its octets and the octet after it inside the
+// buffer, and leaves room for the root (wl + 1 + len <= 254); a pointer's target must be
+// below `frag`; the root ends the name (wire length wl + 1).
+inline fun nameStep(b0: U64, b1: U64, pos: U64, frag: U64, wl: U64, avail: U64): U64 {
+  if (pos >= avail) { return K_SHORT }
+  if (b0 == 0u64) { return packStep(K_END, pos +% 1u64, frag, wl +% 1u64) }
+  val top = b0 & 0xC0u64
+  if (top == 0xC0u64) {
+    if (avail -% pos < 2u64) { return K_SHORT }
+    val t = ((b0 & 0x3Fu64) << 8) | (b1 & 0xFFu64)
+    if (t >= frag) { return K_POINTER }
+    return packStep(K_PTR, t, t, wl)
+  }
+  if (top != 0u64) { return K_LABEL_TYPE }
+  if (wl > 253u64 || b0 > 253u64 -% wl) { return K_LONG }
+  if (avail -% pos <= b0 +% 1u64) { return K_SHORT }
+  packStep(K_LABEL, pos +% 1u64 +% b0, frag, wl +% 1u64 +% b0)
+}
+
+// ---- reading a name in a message ------------------------------------------------------------
+
+// The name at `at` in m[0, lim) (lim <= m.len <= 65535): pointers allowed when `comp`.
+// Result: the offset after the name's in-place octets (after its first pointer or its
+// root) | wire length << 32; or an error at the failing position. Every pointer target is
+// inside m (it is below a fragment start, itself inside m).
+fun nameScan(m: &Bytes, at: U64, lim: U64, comp: Bool): U64 {
+  var pos = at
+  var frag = at
+  var wl = 0u64
+  var end = 0u64
+  val avail = if (lim <= m.len) { lim } else { m.len }
+  for (step in 0u64 until NAME_STEPS) {
+    // after a pointer the name continues anywhere earlier in the message
+    val r = nameStep(rd8(m, pos), rd8(m, pos +% 1u64), pos, frag, wl, if (end == 0u64) { avail } else { m.len })
+    val k = stepKind(r)
+    if (k == K_END) {
+      val e = if (end == 0u64) { pos +% 1u64 } else { end }
+      return e | (stepWl(r) << 32)
+    }
+    if (k == K_PTR) {
+      if (!comp) { return err(E_COMPRESSED, pos) }
+      if (end == 0u64) { end = pos +% 2u64 }
+    } else if (k != K_LABEL) {
+      return err(kindErr(k), pos)
+    }
+    pos = stepPos(r)
+    frag = stepFrag(r)
+    wl = stepWl(r)
+  }
+  err(E_POINTER, pos)
+}
+
+inline fun scanEnd(r: U64): U64 = r & 0xFFFFFFFFu64
+inline fun scanWl(r: U64): U64 = (r >> 32) & 0x1FFu64
+
+// The name at `at` in m (already accepted by nameScan with compression) written out
+// uncompressed at dst[o, ..), folded to lower case when `low`. Returns the offset after
+// it in dst, or an error (E_OUT when dst is too small).
+fun nameCopy(dst: &mut Bytes, o: U64, m: &Bytes, at: U64, low: Bool): U64 {
+  var pos = at
+  var frag = at
+  var wl = 0u64
+  var d = o
+  for (step in 0u64 until NAME_STEPS) {
+    val b0 = rd8(m, pos)
+    val r = nameStep(b0, rd8(m, pos +% 1u64), pos, frag, wl, m.len)
+    val k = stepKind(r)
+    if (k == K_END) {
+      if (d >= dst.len) { return err(E_OUT, pos) }
+      dst[d] = 0u8
+      return d +% 1u64
+    }
+    if (k == K_LABEL) {
+      if (d > dst.len || dst.len - d <= b0) { return err(E_OUT, pos) }
+      dst[d] = b0.truncU8()
+      for (i in 0u64 until 64u64) {
+        if (i >= b0) { break }
+        val c = rd8(m, pos +% 1u64 +% i)
+        val e = d +% 1u64 +% i
+        if (e < dst.len) { dst[e] = (if (low) { fold(c) } else { c }).truncU8() }
+      }
+      d = d +% 1u64 +% b0
+    } else if (k != K_PTR) {
+      return err(kindErr(k), pos)
+    }
+    pos = stepPos(r)
+    frag = stepFrag(r)
+    wl = stepWl(r)
+  }
+  err(E_POINTER, pos)
+}
+
+// ---- uncompressed names in a buffer ---------------------------------------------------------
+
+// ASCII case folding: A-Z to a-z, nothing else
+inline fun fold(c: U64): U64 = if (c >= 65u64 && c <= 90u64) { c +% 32u64 } else { c }
+
+// The label offsets (relative to `at`) of the uncompressed name b[at, ..) in offs, from the
+// leftmost; the root is not counted. Returns the count, or 255 when the name is not a
+// well-formed uncompressed name inside b.
+fun labelOffs(b: &Bytes, at: U64, offs: &mut Array<U8, 128>): U64 {
+  var p = 0u64
+  var n = 0u64
+  for (step in 0u64 until 128u64) {
+    val l = rd8(b, at +% p)
+    if (at +% p >= b.len || at +% p < at) { return 255u64 }
+    if (l == 0u64) { return n }
+    if (l > LABEL_MAX || p +% l > 253u64) { return 255u64 }
+    offs[n & 127u64] = p.truncU8()
+    n = n +% 1u64
+    p = p +% 1u64 +% l
+  }
+  255u64
+}
+
+// The wire length of the uncompressed name at b[at, ..) (root included), 0 if malformed
+fun nameLen(b: &Bytes, at: U64): U64 {
+  var p = 0u64
+  for (step in 0u64 until 128u64) {
+    if (at +% p >= b.len || at +% p < at) { return 0u64 }
+    val l = rd8(b, at +% p)
+    if (l == 0u64) { return p +% 1u64 }
+    if (l > LABEL_MAX || p +% l > 253u64) { return 0u64 }
+    p = p +% 1u64 +% l
+  }
+  0u64
+}
+
+// The canonical order (RFC 4034 §6.1): CMP_LT, CMP_EQ or CMP_GT
+const CMP_LT: U64 = 0u64
+const CMP_EQ: U64 = 1u64
+const CMP_GT: U64 = 2u64
+
+// One position of a label comparison: x, y the folded octets (256 past a label's end).
+// The result is the comparison once decided (CMP_LT/CMP_GT), or CMP_EQ to go on.
+inline fun octetCmp(x: U64, y: U64): U64 = if (x < y) { CMP_LT } else if (x > y) { CMP_GT } else { CMP_EQ }
+
+// labels a[ap] (length la) and b[bp] (length lb), folded, as octet strings
+fun labelCmp(a: &Bytes, ap: U64, la: U64, b: &Bytes, bp: U64, lb: U64): U64 {
+  for (i in 0u64 until 64u64) {
+    if (i >= la || i >= lb) { break }
+    val c = octetCmp(fold(rd8(a, ap +% i)), fold(rd8(b, bp +% i)))
+    if (c != CMP_EQ) { return c }
+  }
+  octetCmp(la, lb)
+}
+
+// The canonical order of the uncompressed names a[ao, ..) and b[bo, ..); malformed names
+// (which no caller passes) sort as CMP_EQ with nothing
+fun nameCmp(a: &Bytes, ao: U64, b: &Bytes, bo: U64): U64 {
+  var oa: Array<U8, 128> = [0; 128]
+  var ob: Array<U8, 128> = [0; 128]
+  val na = labelOffs(a, ao, oa)
+  val nb = labelOffs(b, bo, ob)
+  if (na > 127u64 || nb > 127u64) { return CMP_EQ }
+  for (k in 0u64 until 128u64) {
+    if (k >= na || k >= nb) { break }
+    val pa = ao +% oa[(na -% 1u64 -% k) & 127u64].toU64()
+    val pb = bo +% ob[(nb -% 1u64 -% k) & 127u64].toU64()
+    val c = labelCmp(a, pa +% 1u64, rd8(a, pa), b, pb +% 1u64, rd8(b, pb))
+    if (c != CMP_EQ) { return c }
+  }
+  octetCmp(na, nb)
+}
+
+// The number of labels of the uncompressed name at b[at, ..) (root not counted), 255 if
+// malformed
+fun labelCount(b: &Bytes, at: U64): U64 {
+  var offs: Array<U8, 128> = [0; 128]
+  labelOffs(b, at, offs)
+}
+
+// The uncompressed name a[ao, ..) is c[co, ..) or a name below it (folded comparison)
+fun isSubdomain(a: &Bytes, ao: U64, c: &Bytes, co: U64): Bool {
+  var oa: Array<U8, 128> = [0; 128]
+  var oc: Array<U8, 128> = [0; 128]
+  val na = labelOffs(a, ao, oa)
+  val nc = labelOffs(c, co, oc)
+  if (na > 127u64 || nc > 127u64 || nc > na) { return false }
+  for (k in 0u64 until 128u64) {
+    if (k >= nc) { break }
+    val pa = ao +% oa[(na -% 1u64 -% k) & 127u64].toU64()
+    val pc = co +% oc[(nc -% 1u64 -% k) & 127u64].toU64()
+    if (labelCmp(a, pa +% 1u64, rd8(a, pa), c, pc +% 1u64, rd8(c, pc)) != CMP_EQ) { return false }
+  }
+  true
+}

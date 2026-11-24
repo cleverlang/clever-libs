@@ -1,0 +1,333 @@
+# clever-dns: design
+
+A strict DNS wire decoder and encoder (RFC 1035, RFC 3597, RFC 6891) and a DNSSEC
+validator (RFC 4033/4034/4035, RFC 5155, RFC 6840) in Clever, compiled to one C file
+(`dist/clever_dns.c` + `.h`) and to WebAssembly by both routes (Clever's verified
+`--direct` emitter and LLVM). This document is the contract: the code, the laws, the tests
+and the differential harnesses are checked against what is written here, and where the
+implementation is narrower than the RFCs this document says so.
+
+## 1. Goals and non-goals
+
+**Goals**
+
+1. *Total.* Every export is `@noabort(strict)`: the compiler proves that no input makes it
+   trap (bounds, overflow, shift, division), allocate, recurse or call the host. No
+   `unsafe`. No trap site left in C or Wasm (`tools/sites.py`), `clever c
+   --require-noabort`, `CLEVER_TV=strict` (a function the translation validator rejects
+   is a build error).
+2. *Strict.* A message is accepted only when every byte of it is accounted for by the
+   RFCs (§3). What a lenient parser would skip or repair is an error with a specific code.
+3. *Loop-proof names.* Name decompression terminates on every input by construction (a
+   bounded `for` loop) *and* by a kernel-proved measure: every step strictly decreases it,
+   so no input can make the decoder revisit a state (§3.2, §7).
+4. *Zero allocation.* No heap anywhere. The caller owns every buffer: the message, an index
+   of fixed-size records the parser fills, and a work buffer for DNSSEC canonicalisation.
+5. *DNSSEC that a resolver can use.* RRSIG verification over canonical RRsets, DNSKEY/DS
+   matching, chain validation from a trust anchor, and NSEC/NSEC3 denial of existence,
+   with Ed25519, ECDSA P-256/SHA-256, RSA/SHA-256 and RSA/SHA-512 (§5).
+6. *Proven where bugs become exploits* (§7): pointer termination, label/name bounds,
+   canonical ordering, the RR wire round trip, the canonical RRset order.
+7. *Differentially fuzzed* (§8) against an independent Python model, Rust hickory-proto,
+   and the C libraries that build here (ldns, c-ares, libknot), under ASan/UBSan and in
+   both Wasm builds.
+8. *Benchmarked honestly* (§9): every win, tie and loss, with what each side does.
+
+**Non-goals (stated, not hidden)**
+
+- Resolution, caching, transport, TSIG/SIG(0) verification, zone files, presentation
+  format. The library takes and produces wire bytes.
+- DNSSEC algorithms other than 8, 10, 13 and 15 (RFC 8624 lists these as MUST/RECOMMENDED
+  for validation). A signature with another algorithm is `UNSUPPORTED`, which RFC 4035
+  §5.2 treats as "no usable key" (insecure), never as bogus.
+- DS digest types other than 1 (SHA-1), 2 (SHA-256) and 4 (SHA-384).
+- NSEC3 hash algorithms other than 1 (SHA-1), the only one defined.
+- Messages above 65,535 bytes (the DNS limit) or with more than `MAX_RR` (§4) records.
+
+## 2. Package layout
+
+```
+src/
+  layout.clv   guarded byte access (rd8/rd16/rd32, bytesEq, copies)
+  name.clv     wire names: the decompression step and loop, label/name bounds, case
+               folding, canonical comparison (RFC 4034 §6.1), label counting, suffixes
+  wire.clv     header, question, RR framing, per-type RDATA validation, the index
+  edns.clv     OPT (RFC 6891): the pseudo-RR's rules and option framing
+  encode.clv   the writer: queries, and whole messages from an index with compression
+  hash.clv     SHA-256/384/512 (from clever-x509 / clever-tls13); sha1.clv: SHA-1
+  ed25519.clv  Ed25519 verification (RFC 8032, from clever-x509)
+  p256.clv     ECDSA P-256 verification (from clever-tls13, crypto's curve)
+  rsa.clv      RSA PKCS#1 v1.5 verification, 1024..4096-bit moduli (from clever-x509)
+  canon.clv    canonical RR form and RRset order (RFC 4034 §6), the signed data
+  dnssec.clv   RRSIG/DNSKEY/DS checks and verification, key tags, chain validation
+  denial.clv   NSEC (RFC 4035 §5.4) and NSEC3 (RFC 5155 §8) proofs
+  laws.clv     the kernel-proved laws (§7)
+  tested.clv   laws `clever test` checks in the interpreter
+  api.clv      the C / Wasm ABI
+```
+
+## 3. The wire format
+
+### 3.1 Header and sections
+
+A message has a 12-byte header, then QDCOUNT questions and AN/NS/ARCOUNT records. It is
+accepted only if:
+
+- every count is honoured exactly and the last record ends at the message's last byte
+  (trailing bytes: `E_TRAILING`); a truncated message (TC=1) is held to the same rule;
+- QDCOUNT is 0 or 1 when the opcode is QUERY (RFC 9619); other opcodes take any count;
+- each record's RDLENGTH lies inside the message and its RDATA has exactly the form of its
+  type (§3.4);
+- there is at most one OPT record, it is in the additional section and its owner is the
+  root (RFC 6891 §6.1.1); its version is reported, not judged (BADVERS is the server's
+  business);
+- the total number of records is at most `MAX_RR` (§4): above that, `E_TOO_MANY`.
+
+### 3.2 Names and compression
+
+A name is a sequence of labels ended by the zero-length root label. Its *wire length* (the
+uncompressed form, root byte included) is at most 255; each label at most 63 octets
+(RFC 1035 §2.3.4). A label byte with the top bits `01` or `10` (RFC 6891's extended label
+types, never deployed) is `E_LABEL_TYPE`. Any octet may appear in a label.
+
+A pointer (`11` + 14-bit offset) continues the name at an earlier offset. The decoder
+reads a name as a sequence of *fragments*: the first starts where the name does; each
+pointer starts a new one. **A pointer is accepted only if its target is strictly below the
+start of the fragment it occurs in** (`E_POINTER`). This is stricter than "the target is
+before the pointer": that rule alone lets a fragment run forward onto its own pointer and
+loop. With this rule, fragment starts strictly decrease, so the number of pointers is
+bounded by the message. Every compressor in practice points back at names written
+earlier, which satisfy the rule.
+
+The decoder is one `for` loop of at most `NAME_STEPS` = 255 steps (each step reads one
+label or follows one pointer). Each accepted step decreases the measure
+
+    m = fragStart * 256 + (255 - wireLen)
+
+(a label keeps `fragStart` and adds at least one to `wireLen`; a pointer lowers
+`fragStart` and keeps `wireLen`). §7 proves this for every input byte and position. A name
+that needs more than 255 steps (possible only with chains of pointers to pointers) is
+`E_POINTER`.
+
+Compression is accepted in the RDATA of the RFC 1035 types only (NS, CNAME, SOA, PTR,
+MX; RFC 3597 §4). In the RDATA of every other type (SRV, RRSIG, NSEC, SVCB, ...) a pointer
+is `E_COMPRESSED`.
+
+### 3.3 Canonical names (RFC 4034 §6.1)
+
+Case folding maps the ASCII letters A-Z to a-z and nothing else. Two names compare by
+their labels from the rightmost; labels compare as octet strings after folding, the
+shorter one first when one is a prefix of the other. `name.clv` implements this on wire
+names without copying them (`nameCmp`), returning -1, 0 or 1.
+
+### 3.4 RDATA (strict forms)
+
+| type | form |
+|------|------|
+| A (1) | exactly 4 octets |
+| NS (2), CNAME (5), PTR (12), DNAME (39) | one name, filling the RDATA (compression: NS, CNAME, PTR) |
+| SOA (6) | two names (compressible), then exactly 20 octets |
+| MX (15) | 2 octets, a name (compressible) |
+| TXT (16) | one or more character-strings filling the RDATA exactly |
+| AAAA (28) | exactly 16 octets |
+| SRV (33) | 6 octets, a name, uncompressed |
+| OPT (41) | options (code, length, value) filling the RDATA exactly |
+| DS (43) | 4 octets, a digest; length 20/32/48 for digest types 1/2/4, any other type >= 1 octet |
+| RRSIG (46) | 18 octets, the signer name (uncompressed), a signature of >= 1 octet |
+| NSEC (47) | the next name (uncompressed), a type bitmap (§3.5) |
+| DNSKEY (48) | 4 octets (protocol must be 3), a key of >= 1 octet |
+| NSEC3 (50) | 5 octets, salt, hash length 1..255 and the hash, a type bitmap |
+| NSEC3PARAM (51) | 5 octets, salt, nothing after |
+| SVCB (64), HTTPS (65) | priority, target name (uncompressed), parameters with strictly increasing keys, each filling its length (RFC 9460 §2.2); priority 0 (alias form) has no parameters |
+| CAA (257) | flags, tag length 1..15, tag of ASCII letters and digits, value |
+| any other | opaque (RFC 3597) |
+
+Class is not judged (CH, HS and the QCLASS values appear in real traffic), except that the
+OPT record's class field is its UDP size.
+
+### 3.5 Type bitmaps (RFC 4034 §4.1.2)
+
+Window blocks in strictly increasing window order, each with a bitmap length 1..32 whose
+last octet is not zero, filling the field exactly. An empty bitmap is allowed (an NSEC3
+for an empty non-terminal).
+
+## 4. The index (what the parser produces)
+
+`dns_parse(msg, index)` fills `index` (caller memory, `IDX_HEAD + 16 * MAX_RR` octets,
+`MAX_RR` = 512) and returns the number of records, or an error (bit 63 set, code in the
+low byte, the offset of the failure in bits 8..31). Nothing points into the index from
+outside; everything in it is an offset into `msg`.
+
+Header part (`IDX_HEAD` = 32 octets, little-endian): id, flags, the four counts, the OPT
+record's index + 1 (0: none), its UDP size, extended RCODE, version, DO bit, the
+question's name offset, name wire length, type and class.
+
+One 16-octet record per RR, in message order:
+
+| off | size | field |
+|-----|------|-------|
+| 0 | 2 | owner name offset in `msg` |
+| 2 | 2 | type |
+| 4 | 2 | class |
+| 6 | 2 | RDLENGTH |
+| 8 | 4 | TTL |
+| 12 | 2 | RDATA offset in `msg` |
+| 14 | 1 | section (1 answer, 2 authority, 3 additional) |
+| 15 | 1 | owner wire length - 1 (0..254) |
+
+Once a message is indexed, every later function (canonicalisation, DNSSEC) reads names
+through the same decoder, so a name that the index admits is never re-judged differently.
+
+## 5. DNSSEC
+
+### 5.1 Canonical form and the signed data (RFC 4034 §3.1.8.1, §6.2, §6.3)
+
+For an RRset (records of one owner, class and type) and an RRSIG over it:
+
+- The owner is lowercased. If the RRSIG Labels field is less than the owner's label count
+  (root not counted, a leading `*` label not counted, RFC 4035 §5.3.2), the owner is the
+  wildcard `*.` + its rightmost Labels labels; if Labels is greater, `E_SIG_LABELS`.
+- The TTL is the RRSIG's Original TTL.
+- Names in RDATA are expanded and lowercased for NS, CNAME, SOA, PTR, MX, SRV, DNAME
+  (RFC 4034 §6.2 as corrected by RFC 6840 §5.1: NSEC's next name is *not* lowercased);
+  RRSIG's signer name too. All other RDATA is taken as is.
+- The records are sorted by their canonical RDATA as left-justified unsigned octet
+  strings (shorter first on a common prefix), and exact duplicates are removed
+  (RFC 4034 §6.3). The sort is an insertion sort over an index array in the work buffer,
+  so equal elements cannot reorder and no comparison is made twice per pair.
+- Signed data = RRSIG RDATA without the signature, signer name lowercased, then each
+  record's owner | type | class | original TTL | RDLENGTH | RDATA.
+
+All of this is built in the caller's work buffer (`WORK_LEN` octets; a set that does not
+fit is `E_WORK`).
+
+### 5.2 RRSIG checks (RFC 4035 §5.3.1)
+
+Before any cryptography: covered type = the RRset's type; class equal; the signer name is
+the owner or an ancestor of it; Labels as above; the DNSKEY's owner is the signer name,
+its algorithm and key tag (RFC 4034 Appendix B, computed) match the RRSIG, its Zone Key
+flag (bit 7) is set and its protocol is 3; inception <= now <= expiration in RFC 1982
+serial arithmetic on 32-bit values (`now` is the caller's, there is no clock). Each failure
+has its own code.
+
+### 5.3 Algorithms
+
+| alg | name | key form | signature |
+|-----|------|----------|-----------|
+| 8 | RSASHA256 | RFC 3110: exponent length (1 or 3 octets), exponent, modulus; 1024..4096 bits, exponent >= 3, odd, < 2^33 | PKCS#1 v1.5, SHA-256 DigestInfo |
+| 10 | RSASHA512 | as 8 | PKCS#1 v1.5, SHA-512 |
+| 13 | ECDSAP256SHA256 | 64 octets x \|\| y (RFC 6605), on the curve | 64 octets r \|\| s, 1 <= r, s < n |
+| 15 | ED25519 | 32 octets (RFC 8080) | 64 octets, RFC 8032 strict (S < L, canonical A) |
+
+### 5.4 DS (RFC 4034 §5.1.4)
+
+digest = H(canonical owner | DNSKEY RDATA), H = SHA-1, SHA-256 or SHA-384 by digest type;
+the key tag and algorithm must match as well. The DNSKEY must have the Zone Key flag.
+
+### 5.5 Chain validation
+
+`dns_chain_verify(chain, anchors, now, work)` takes the trust anchors as DS records of the
+root (or any zone) and a sequence of length-prefixed messages, from the anchor's zone
+down: for each zone, a response with its DNSKEY RRset and RRSIGs, then (except for the
+last zone) a response with the child's DS RRset and RRSIGs; finally the response whose
+answer is to be validated. A zone's DNSKEY RRset is trusted when some DNSKEY in it
+matches a trusted DS and an RRSIG over the set by that key verifies; then every key in it
+is trusted to verify the next DS RRset, and so on. The final answer's RRsets are each
+verified by a trusted key of the last zone.
+
+Limits (each a stated constant, each failure a code): at most 16 zones, 8 RRSIGs tried per
+RRset, 64 key/signature verifications per call (the KeyTrap bound, CVE-2023-50387: a
+validator must not be made to try every key against every signature).
+
+### 5.6 Denial of existence
+
+**NSEC (RFC 4035 §5.4).** An NSEC at owner O with next name N *covers* q when O < q < N
+in canonical order, or O < q with N at or before O (the last NSEC of the zone, N the
+apex). NXDOMAIN is proven by an NSEC covering q and one covering the wildcard at the
+closest encloser (or matching it, the wildcard does not exist then); NODATA by an NSEC
+whose owner is q and whose bitmap has neither the type nor CNAME. An NSEC whose bitmap has
+NS but not SOA (a delegation's parent side) cannot prove the absence of anything under it
+(RFC 6840 §4.1).
+
+**NSEC3 (RFC 5155 §8).** The hash of a name is SHA-1 iterated (iterations + 1 times over
+the canonical name, then each digest, each time followed by the salt). The closest
+encloser proof finds the longest ancestor of q with a matching NSEC3 and an NSEC3 that
+covers the next closer name; NXDOMAIN also needs the wildcard at the closest encloser
+covered; NODATA a matching NSEC3 without the type and CNAME. An NSEC3 with the Opt-Out flag
+covering the next closer name proves only an insecure delegation (`INSECURE`).
+Iterations above 150 make the response `INSECURE` (RFC 9276 §3.2); the salt is at most 255
+octets by its wire form.
+
+## 6. Encoding
+
+- `dns_build_query(out, id, flags, qname, qtype, qclass, udp, do_bit)`: a query with an
+  optional OPT record. `qname` is an uncompressed wire name, checked as §3.2.
+- `dns_encode(out, msg, index, work)`: the message `index` describes, written again with
+  compression: each owner and each compressible RDATA name is compressed against every
+  suffix written so far (a table of up to 1,024 suffix offsets in the work buffer, exact
+  octet match so case is kept); all other RDATA is copied, with names inside it expanded.
+  The result parses to the same records (§7, law `roundtrip`), and is never longer than
+  the input expanded.
+
+## 7. Laws
+
+Kernel-proved (`clever prove`; `proof by bv` bit-blasts the claim and the kernel checks
+the solver's LRAT certificate; `simp`/`induction` run in Clever's data kernel; no
+`sorry`, no axioms beyond Lean's three). `src/laws.clv` holds them; the gate fails if one
+is unproven. They are about the functions the shipped code calls, not copies of them.
+
+1. *Pointer termination.* The decoder step (`nameStep`: one label or one pointer, on any
+   two octets at any position with any fragment start and wire length) either fails or
+   strictly decreases the measure of §3.2.
+2. *Pointer direction.* An accepted pointer's target is below its fragment's start.
+3. *Bounds.* An accepted label step keeps the label at most 63 octets and the wire length
+   at most 255; a label byte with top bits 01/10 never is accepted.
+4. *Case folding.* `fold` changes exactly A-Z, is idempotent, and two octets fold equal
+   iff equal or the same letter.
+5. *Canonical order.* The label comparison and the name comparison combine as a total
+   order: antisymmetry (`cmp(a, b) == -cmp(b, a)`), transitivity, and `cmp(a, b) == 0` iff
+   the names are equal after folding, proven for the comparison's step function on every
+   pair of octet states, and in the data kernel for the label-sequence order by
+   induction.
+6. *Round trip.* Each fixed-size field written by the encoder (16-, 32-bit big-endian, the
+   pointer word) reads back as written; and the compressor emits a pointer only to an
+   offset below the one it is writing at (so its output satisfies §3.2's rule).
+7. *RRset order.* The RDATA comparison is a total order (as 5), and the insertion sort's
+   step keeps the sorted prefix sorted and is a permutation step.
+8. *Serial arithmetic.* RFC 1982 comparison on 32-bit values: irreflexive and asymmetric,
+   and `inception <= now <= expiration` is what `sigTimeOk` computes.
+9. *Key tag.* `keyTag` is the RFC 4034 Appendix B sum for every RDATA of up to 4 octets
+   (bit-blasted), as a check on the folding of the 32-bit accumulator.
+
+What is *tested* rather than proven (stated in `src/tested.clv`, run by `clever test`):
+the whole parser against the model on generated messages; the whole encoder's round trip;
+the whole sort against a reference sort.
+
+## 8. Differential testing
+
+- `tests/model.py`: an independent Python implementation of §3 and §4 (it does not
+  look at the Clever code), the oracle for every run.
+- `tests/difftest.py`: mutated messages (bit flips, byte insertions/deletions, pointer
+  rewrites at every name, count changes, truncations, splices of two messages) from a
+  seeded corpus of realistic queries and responses (including DNSSEC-signed responses).
+  Each is given to Clever's C at -O2, the same under ASan/UBSan, both Wasm builds under
+  `node --no-maglev`, and the reference libraries. Clever must agree with the model on
+  every case, exactly (error code included). The reference libraries are compared where
+  they and the model both accept: same records, same names, same RDATA.
+- DNSSEC vectors: RFC 8080 (Ed25519), RFC 6605 (P-256), RFC 5702 (RSA/SHA-256/512), the
+  RFC 4035 Appendix B and RFC 5155 Appendix B example zones' responses, and freshly
+  signed zones (keys generated by the test, signatures by OpenSSL), each with mutations
+  that must fail.
+- Findings about a reference library (a crash, a hang, an acceptance the RFCs forbid, a
+  disagreement with the model) are never recorded in this repository: they go to
+  `~/.clever-security-inbox/<slug>/` (mode 700) for coordinated disclosure.
+
+## 9. Benchmarks
+
+`bench/`: the same messages and RRsets through Clever (C at -O3 -mcpu=native, and Wasm),
+hickory-proto (`--release`, `-C target-cpu=native`), ldns, c-ares and libknot (built from
+source at -O3 -mcpu=native), on the same core, paired rounds, medians and spread.
+`BENCHMARKS.md` reports every result, and says what each side does: Clever fills an index
+of offsets; hickory builds an owned `Message`; ldns allocates an `ldns_pkt`; c-ares
+allocates its record structure; libknot parses into its packet structure. Where one side
+does more work, an equal-work variant is shown too.

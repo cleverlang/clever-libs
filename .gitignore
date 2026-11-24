@@ -1,0 +1,9 @@
+out/
+deps/clever/clever
+deps/src/
+bench/rust/target/
+bench/c/build/
+tests/__pycache__/
+bench/__pycache__/
+*.o
+.DS_Store

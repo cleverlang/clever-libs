@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# The differential drivers: out/test/driver (Clever's C at -O2) and out/test/driver-san (the
+# same under ASan and UBSan). Builds the C from src/ first (clever c --require-noabort,
+# strict translation validation).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CLEVER_TV=strict
+mkdir -p out/c out/test
+tools/clever.sh c src/api.clv --require-noabort -o out/c/clever_dns.c > /dev/null
+tools/clever.sh header src/api.clv -o out/c/clever_dns.h
+CC=${CC:-clang}
+SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+$CC -std=c11 -O2 -mcpu=native -c out/c/clever_dns.c -o out/test/clever_dns.o
+$CC -std=c11 -O1 $SAN -c out/c/clever_dns.c -o out/test/clever_dns-san.o
+$CC -std=c11 -O2 -Iout/c tests/c/driver.c out/test/clever_dns.o -o out/test/driver
+$CC -std=c11 -O1 $SAN -Iout/c tests/c/driver.c out/test/clever_dns-san.o -o out/test/driver-san
+echo "build: ok"
