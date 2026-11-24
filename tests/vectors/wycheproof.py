@@ -7,7 +7,7 @@ ALG is the content of the signature AlgorithmIdentifier the file's algorithm has
 certificate (the encodings of docs/DESIGN.md §6.1); EXPECT is 1 valid, 0 invalid,
 2 acceptable (either answer is right). Only files whose parameters are ones X.509 here
 names are used: PKCS#1 v1.5 and PSS (MGF1 with the same hash, salt = hash length) with
-SHA-256/384/512, ECDSA P-256 with SHA-256/384 (DER signatures), Ed25519.
+SHA-256/384/512, ECDSA P-256 and P-384 with SHA-256/384/512 (DER signatures), Ed25519.
 
     python3 -I tests/vectors/wycheproof.py WYCHEPROOF_DIR > out/wycheproof.txt
 """
@@ -20,7 +20,7 @@ def pss(h):
     v = HV[h]
     return ("06092a864886f70d01010a3034a00f300d0609608648016503040201".replace("040201", "0402%02x" % v)
             + "0500a11c301a06092a864886f70d010108300d060960864801650304020%d0500a2030201%02x" % (v, 16 * (v + 1)))
-ECDSA = {"SHA-256": "06082a8648ce3d040302", "SHA-384": "06082a8648ce3d040303"}
+ECDSA = {"SHA-256": "06082a8648ce3d040302", "SHA-384": "06082a8648ce3d040303", "SHA-512": "06082a8648ce3d040304"}
 ED25519 = "06032b6570"
 
 FILES = []
@@ -31,8 +31,9 @@ for name, h in (("rsa_pss_2048_sha256_mgf1_32_test.json", "SHA-256"), ("rsa_pss_
                 ("rsa_pss_4096_sha256_mgf1_32_test.json", "SHA-256"), ("rsa_pss_2048_sha384_mgf1_48_test.json", "SHA-384"),
                 ("rsa_pss_4096_sha384_mgf1_48_test.json", "SHA-384"), ("rsa_pss_4096_sha512_mgf1_64_test.json", "SHA-512")):
     FILES.append((name, lambda g, h=h: pss(h)))
-for h in ("256", "384"):
-    FILES.append(("ecdsa_secp256r1_sha%s_test.json" % h, lambda g, h=h: ECDSA["SHA-" + h]))
+for curve in ("256", "384"):
+    for h in ("256", "384", "512"):
+        FILES.append(("ecdsa_secp%sr1_sha%s_test.json" % (curve, h), lambda g, h=h: ECDSA["SHA-" + h]))
 FILES.append(("ed25519_test.json", lambda g: ED25519))
 
 def main():

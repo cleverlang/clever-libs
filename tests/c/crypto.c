@@ -2,7 +2,7 @@
  * for each key type and size, random messages signed by OpenSSL must verify
  * (x509_sig_verify == 0), and with one random bit of the signature or the message
  * flipped must not. RSA 2048, 3072, 4096 and 8192 bits, PKCS#1 v1.5 and PSS (salt =
- * hash length), SHA-256/384/512; ECDSA P-256 with SHA-256/384; Ed25519.
+ * hash length), SHA-256/384/512; ECDSA P-256 and P-384 with SHA-256/384/512; Ed25519.
  *     crypto [-n ROUNDS] */
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
@@ -69,6 +69,12 @@ int main(int argc, char **argv) {
             EVP_PKEY *k = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
             al = unhex("06082a8648ce3d040302", alg); one("ECDSA P-256 SHA-256", k, mds[0], 0, alg, al);
             al = unhex("06082a8648ce3d040303", alg); one("ECDSA P-256 SHA-384", k, mds[1], 0, alg, al);
+            al = unhex("06082a8648ce3d040304", alg); one("ECDSA P-256 SHA-512", k, mds[2], 0, alg, al);
+            EVP_PKEY_free(k);
+            k = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-384");
+            al = unhex("06082a8648ce3d040302", alg); one("ECDSA P-384 SHA-256", k, mds[0], 0, alg, al);
+            al = unhex("06082a8648ce3d040303", alg); one("ECDSA P-384 SHA-384", k, mds[1], 0, alg, al);
+            al = unhex("06082a8648ce3d040304", alg); one("ECDSA P-384 SHA-512", k, mds[2], 0, alg, al);
             EVP_PKEY_free(k);
             k = EVP_PKEY_Q_keygen(NULL, NULL, "ED25519");
             al = unhex("06032b6570", alg); one("Ed25519", k, NULL, 0, alg, al);

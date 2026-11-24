@@ -1,0 +1,98 @@
+package x509
+
+import crypto.{P384, P384Fp, P384Fn}
+
+// ECDSA verification on P-384 (SEC 1 §4.1.4, FIPS 186-5), for certificate signatures by
+// P-384 keys: p256.clv (from clever-tls13) at six limbs. Public data only, variable time.
+// The curve, its fields, the point table and the constant-time lookup are crypto's
+// (lib/crypto/ecdsa.clv's ShortWeierstrass instance P384); this file repeats crypto's
+// `ecdsaVerify` with three parts of its own: the point decoding takes the
+// uncompressed form only (crypto's generic decode also carries the compressed form's
+// square root, whose generic Tonelli-Shanks branch leaves an underflow site for a field
+// where it is never taken), and the double-scalar multiplication's window index is
+// computed with wrapping arithmetic (crypto's `5 * i + j` is an overflow site to the
+// `@noabort` prover), and so is the table lookup's digit.
+
+private const NW384: U32 = 77u32        // 64 * 6 / 5 + 1 windows of five bits
+
+// bit b of k (0 past the top)
+private inline fun bitAt384(k: &Array<U64, 6>, b: U32): U64 =
+  if (b >= 384u32) { 0u64 } else { (k[((b >> 6) % 6u32)] >> (b & 63u32).toU64()) & 1u64 }
+
+// the six bits b(5i - 1) .. b(5i + 4) of window i (Booth recoding, as crypto's `window`)
+private inline fun window384(k: &Array<U64, 6>, i: U32): U64 {
+  var x = 0u64
+  for (j in 0u32 until 6u32) {
+    val b = 5u32 *% i +% j
+    if (b >= 1u32 && i < NW384) { x = x | (bitAt384(k, b -% 1u32) << j.toU64()) }
+  }
+  x
+}
+
+// [d] p for the digit of the window bits x from the table of p (crypto's `lookup`, every
+// entry read; the digit's magnitude computed from the six window bits with wrapping
+// arithmetic: crypto's `x + 1` is an overflow site to the prover)
+private inline fun lookup384(t: &Array<P384.Point, 16>, x: U64): P384.Point {
+  val neg = ((x >> 5) & 1u64) == 1u64
+  val h = ((x & 63u64) +% 1u64) >> 1
+  val mag = select(neg, 32u64 -% h, h)
+  var r = P384.IDENTITY
+  for (i in 0u64 until 16u64) { r = P384.choose(i +% 1u64 == mag, t[i], r) }
+  P384.Point(r.x, P384Fp.choose(neg, P384Fp.neg(r.y), r.y), r.z)
+}
+
+// [k1] p + [k2] q (crypto's mul2, interleaved signed windows)
+private fun mul2384(p: P384.Point, k1: Array<U64, 6>, q: P384.Point, k2: Array<U64, 6>): P384.Point {
+  val tp = P384.table(p)
+  val tq = P384.table(q)
+  var r = P384.add(lookup384(tp, window384(k1, NW384 -% 1u32)), lookup384(tq, window384(k2, NW384 -% 1u32)))
+  for (w in 1u32 until NW384) {
+    val i = NW384 -% 1u32 -% w
+    r = P384.add(P384.add(P384.dbl5(r), lookup384(tp, window384(k1, i))), lookup384(tq, window384(k2, i)))
+  }
+  r
+}
+
+// The signature (r, s) (big-endian, 48 bytes each) of the hash e (elen = 32 or 48 bytes,
+// big-endian: an integer below 2^384, reduced mod n) under the public key pub = 04 || x || y,
+// which must be on the curve with canonical coordinates.
+fun p384Verify(pub: &Array<U8, 97>, e: &Array<U8, 48>, elen: U64, r: &Array<U8, 48>, s: &Array<U8, 48>): Bool {
+  if (pub[0] != 4u8) { return false }
+  var xb: Array<U8, 48> = [0; 48]
+  var yb: Array<U8, 48> = [0; 48]
+  for (i in 0u64 until 48u64) {
+    xb[i] = pub[1u64 +% i]
+    yb[i] = pub[49u64 +% i]
+  }
+  val x = P384Fp.fromBytes(xb)
+  val y = P384Fp.fromBytes(yb)
+  if (!x.ok || !y.ok || !P384.onCurve(x.v, y.v)) { return false }
+  val q = P384.fromAffine(x.v, y.v)
+  val rr = P384Fn.fromBytes(r)
+  val ss = P384Fn.fromBytes(s)
+  if (!rr.ok || !ss.ok || P384Fn.isZero(rr.v) || P384Fn.isZero(ss.v)) { return false }
+  // e as an integer (its elen bytes), reduced mod n (e < 2^384 < 2 n)
+  var ei: Array<U64, 6> = [0; 6]
+  val el = if (elen > 48u64) { 48u64 } else { elen }
+  for (i in 0u64 until 48u64) {
+    if (i < el) {
+      val k = el -% 1u64 -% i
+      ei[(k >> 3) % 6u64] = ei[(k >> 3) % 6u64] | (e[i].toU64() << (8u64 *% (k & 7u64)))
+    }
+  }
+  var d: Array<U64, 6> = [0; 6]
+  var bo = false
+  for (i in 0u64 until 6u64) {
+    val (v, o) = subBorrow(ei[i], P384Fn.M[i], bo)
+    d[i] = v
+    bo = o
+  }
+  val em = P384Fn.toMont(P384Fn.choose(bo, ei, d))
+  val w = P384Fn.inv(ss.v)
+  val u1 = P384Fn.fromMont(P384Fn.mul(em, w))
+  val u2 = P384Fn.fromMont(P384Fn.mul(rr.v, w))
+  val rp = mul2384(P384.G, u1, q, u2)
+  val a = P384.toAffine(rp)
+  if (!a.ok) { return false }
+  P384Fn.eq(P384.reduceToScalar(P384Fp.fromMont(a.p.x)), P384Fn.fromMont(rr.v))
+}

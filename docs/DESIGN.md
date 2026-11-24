@@ -34,7 +34,8 @@ the tests and the differential harnesses are all checked against what is written
   policy constraints/inhibitAnyPolicy *processing*: the extensions are recognised (so a
   critical one does not fail as "unknown"), the policy tree is not built. webpki makes the
   same choice.
-- P-384, P-521, secp256k1, RSA keys below 2048 or above 8192 bits, SHA-1, MD5, DSA.
+- P-521, secp256k1, RSA keys below 2048 or above 8192 bits (or not a multiple of 8), SHA-1,
+  MD5, DSA.
   A certificate signed with one of these fails with `X509_ERR_UNSUPPORTED_SIG`.
 - Subject common-name host matching (deprecated; webpki and Go ignore it too).
 - Name canonicalisation (RFC 5280 §7.1 caseIgnoreMatch): issuer/subject chaining and
@@ -52,6 +53,7 @@ src/
   hash.clv     SHA-256, SHA-384, SHA-512 over public data (ARMv8 SHA where present)
   ed25519.clv  Ed25519 verification (RFC 8032), from clever-tls13
   p256.clv     ECDSA P-256 verification, from clever-tls13 (crypto's Weierstrass curve)
+  p384.clv     ECDSA P-384 verification: p256.clv at six limbs
   rsa.clv      RSA: 2048..8192-bit Montgomery exponentiation, PKCS#1 v1.5 and PSS
   sig.clv      algorithm identifiers -> verification; the ML-DSA hook (§6.4)
   cert.clv     one certificate -> a fixed record of offsets and decoded fields
@@ -237,8 +239,8 @@ these rows is classified as *intended*, never silently ignored.
 | signature algorithm | key (SPKI) |
 |---|---|
 | Ed25519 `1.3.101.112`, no parameters | Ed25519 (32-byte key) |
-| ecdsa-with-SHA256 / SHA384, no parameters | id-ecPublicKey + prime256v1, uncompressed point |
-| sha256/384/512WithRSAEncryption, NULL parameters | rsaEncryption + NULL, `RSAPublicKey` |
+| ecdsa-with-SHA256 / SHA384 / SHA512, no parameters | id-ecPublicKey + prime256v1 or secp384r1, uncompressed point |
+| sha256/384/512WithRSAEncryption, NULL or absent parameters (RFC 4055 §5) | rsaEncryption + NULL, `RSAPublicKey` |
 | RSASSA-PSS with SHA-256/384/512, MGF1 with the same hash, salt = hash length (the three exact encodings) | rsaEncryption |
 | ML-DSA-44/65/87 (`2.16.840.1.101.3.4.3.17/18/19`), no parameters | the same OID, key 1312/1952/2592 octets |
 

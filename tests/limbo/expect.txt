@@ -22,11 +22,6 @@ webpki::cn::utf8-vs-punycode-mismatch  unimplemented  CABF 7.1.4.3 commonName-vs
 webpki::cn::not-in-san  unimplemented  CABF 7.1.4.3 commonName-vs-SAN lint
 webpki::cn::case-mismatch  unimplemented  CABF 7.1.4.3 commonName-vs-SAN lint
 rfc5280::aki::cross-signed-root-missing-aki  unimplemented  requiring AKI on cross-signed anchors breaks cve::cve-2024-0567's valid chain
-# unsupported algorithms
-online::akamai.com  unsupported  ECDSA P-384 in the chain
-online::apple.com  unsupported  ECDSA P-384 in the chain
-online::cloudflare.com  unsupported  ECDSA P-384 in the chain
-online::stackoverflow.com  unsupported  ECDSA P-384 in the chain
 # ML-DSA: X509_F_DEFER_PQ hands the signatures to the caller; tests/c/limbo.c runs without
 # it (the differential driver verifies them with OpenSSL's ML-DSA)
 rfc9881::ml-dsa-44  deferred  ML-DSA verification is the caller's (docs/DESIGN.md §6.4)
