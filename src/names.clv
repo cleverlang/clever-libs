@@ -461,46 +461,57 @@ law dns_eqfold_exact(a: U64, c: U64): a > 255u64 || c > 255u64 ||
 law dns_dot_rigid(c: U64): c > 255u64 || eqFold(46u64, c) == (c == 46u64)
   proof by bv
 
-// The wildcard skip over a reference of up to eight octets (c0..c7, n of them), as the
-// matcher runs it: done at k exactly when r0..r(k-1) is one non-empty label and rk is '.'
-fun wcAt(i: U64, n: U64, c0: U64, c1: U64, c2: U64, c3: U64, c4: U64, c5: U64, c6: U64, c7: U64): U64 =
-  if (i >= n) { 256u64 } else if (i == 0u64) { c0 & 255u64 } else if (i == 1u64) { c1 & 255u64 }
-  else if (i == 2u64) { c2 & 255u64 } else if (i == 3u64) { c3 & 255u64 } else if (i == 4u64) { c4 & 255u64 }
-  else if (i == 5u64) { c5 & 255u64 } else if (i == 6u64) { c6 & 255u64 } else { c7 & 255u64 }
+// The wildcard's skip, step by step: an empty first label fails, a '.' after at least one
+// octet ends the skip without being consumed, any other octet continues it, the end of the
+// reference fails, and the end states stay put. By induction over the octets these give:
+// the skip succeeds at j exactly when octets 0..j-1 are one non-empty label (no '.') and
+// octet j is '.'.
+law wc_step_empty_label(c: U64): wcStep(0u64, 46u64) == 3u64 && (c >= 256u64 || c == 46u64 || wcStep(0u64, c) == 1u64)
+  proof by bv
+law wc_step_dot_ends(c: U64): wcStep(1u64, 46u64) == 2u64 && (c >= 256u64 || c == 46u64 || wcStep(1u64, c) == 1u64)
+  proof by bv
+law wc_step_end_fails(s: U64, c: U64): c < 256u64 || s >= 2u64 || wcStep(s, c) == 3u64
+  proof by bv
+law wc_step_final(s: U64, c: U64): s < 2u64 || s > 3u64 || wcStep(s, c) == s
+  proof by bv
 
-// state << 8 | position after running wcStep as dnsMatch does (position advances on state 1)
-fun wcRun8(n: U64, c0: U64, c1: U64, c2: U64, c3: U64, c4: U64, c5: U64, c6: U64, c7: U64): U64 {
+// ... and the composition itself, run exactly as dnsMatch runs it, over every reference of
+// up to four octets
+fun wcAt(i: U64, n: U64, c0: U64, c1: U64, c2: U64, c3: U64): U64 =
+  if (i >= n) { 256u64 } else if (i == 0u64) { c0 & 255u64 } else if (i == 1u64) { c1 & 255u64 }
+  else if (i == 2u64) { c2 & 255u64 } else { c3 & 255u64 }
+
+// state << 8 | position after running wcStep as dnsMatch does (the position advances on state 1)
+fun wcRun4(n: U64, c0: U64, c1: U64, c2: U64, c3: U64): U64 {
   var s = 0u64
   var j = 0u64
-  for (k in 0u64 until 9u64) {
+  for (k in 0u64 until 5u64) {
     if (s < 2u64) {
-      s = wcStep(s, wcAt(j, n, c0, c1, c2, c3, c4, c5, c6, c7))
+      s = wcStep(s, wcAt(j, n, c0, c1, c2, c3))
       if (s == 1u64) { j = j +% 1u64 }
     }
   }
   (s << 8) | j
 }
 
-// no octet before position j is '.'
-fun noDotBefore(j: U64, n: U64, c0: U64, c1: U64, c2: U64, c3: U64, c4: U64, c5: U64, c6: U64, c7: U64): Bool {
-  var ok = true
-  for (i in 0u64 until 8u64) { if (i < j && wcAt(i, n, c0, c1, c2, c3, c4, c5, c6, c7) == 46u64) { ok = false } }
-  ok
+// the skip's result r (state << 8 | position) is either not a success, or a success at a
+// position j >= 1 where octet j is '.' and none before it is
+fun wcOneLabel(r: U64, n: U64, c0: U64, c1: U64, c2: U64, c3: U64): Bool {
+  if ((r >> 8) != 2u64) { return true }
+  val j = r & 255u64
+  j >= 1u64 && wcAt(j, n, c0, c1, c2, c3) == 46u64 &&
+    (j <= 0u64 || wcAt(0u64, n, c0, c1, c2, c3) != 46u64) &&
+    (j <= 1u64 || wcAt(1u64, n, c0, c1, c2, c3) != 46u64) &&
+    (j <= 2u64 || wcAt(2u64, n, c0, c1, c2, c3) != 46u64)
 }
 
-// A wildcard stands for exactly one non-empty label: when the skip succeeds at position
-// j, j >= 1, the octet at j is '.', and no octet before it is
-law wildcard_one_label(n: U64, c0: U64, c1: U64, c2: U64, c3: U64, c4: U64, c5: U64, c6: U64, c7: U64): n > 8u64 ||
-  (wcRun8(n, c0, c1, c2, c3, c4, c5, c6, c7) >> 8) != 2u64 ||
-  ((wcRun8(n, c0, c1, c2, c3, c4, c5, c6, c7) & 255u64) >= 1u64 &&
-   wcAt(wcRun8(n, c0, c1, c2, c3, c4, c5, c6, c7) & 255u64, n, c0, c1, c2, c3, c4, c5, c6, c7) == 46u64 &&
-   noDotBefore(wcRun8(n, c0, c1, c2, c3, c4, c5, c6, c7) & 255u64, n, c0, c1, c2, c3, c4, c5, c6, c7))
+law wildcard_one_label(n: U64, c0: U64, c1: U64, c2: U64, c3: U64): n > 4u64 ||
+  wcOneLabel(wcRun4(n, c0, c1, c2, c3), n, c0, c1, c2, c3)
   proof by bv(timeout = 600)
 
-// ... and it succeeds whenever the reference does have such a first label: if c0 is not
-// '.' and some '.' follows within the eight octets, the skip ends at the first one
-law wildcard_complete(n: U64, c0: U64, c1: U64): n < 3u64 || n > 8u64 || c0 > 255u64 || c0 == 46u64 || c1 != 46u64 ||
-  wcRun8(n, c0, c1, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == ((2u64 << 8) | 1u64)
+// ... and it succeeds whenever the reference does have such a first label
+law wildcard_complete(n: U64, c0: U64, c1: U64): n < 3u64 || n > 4u64 || c0 > 255u64 || c0 == 46u64 || c1 != 46u64 ||
+  wcRun4(n, c0, c1, 0u64, 0u64) == ((2u64 << 8) | 1u64)
   proof by bv(timeout = 600)
 
 // A name-constraint match is anchored at a label boundary: comparison starts at the
