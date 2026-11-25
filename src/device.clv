@@ -58,6 +58,9 @@ fun memDev(record: Bool): MemDev {
   MemDev(Bytes(), Bytes(), Buf<U64>(), Bytes(), st)
 }
 
+// the device works for `calls` more calls, then every one fails (DEV_FAIL: it works again)
+fun MemDev.failAfter(&mut this, calls: U64) { this.st[MD_FAIL] = calls }
+
 // a device whose files hold these bytes
 fun memDevOf(db: &Bytes, log: &Bytes): MemDev {
   var d = memDev(false)

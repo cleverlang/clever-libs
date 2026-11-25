@@ -135,7 +135,8 @@ prints each) and 1 tested:
   decomposes, all 2,048 table entries equal the definition, the RFC 3720 check value.
   Tested, not proven: `crc_word_is_bytes` (the 8-byte step equals eight 1-byte steps).
 
-The laws cover the engine's arithmetic for keys up to eight bytes and fixed-size facts. **They
+The order laws are about models of keys up to eight bytes (`keyLess`, `lexLess8`), not about
+`cmpBytes`; the split, redistribution and search laws are about the arithmetic of those loops. **They
 are not a proof of the engine**: that a whole `put` keeps the tree right, or that recovery
 gives a committed state, is tested (below), not proven.
 

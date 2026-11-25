@@ -2,8 +2,11 @@ package cdb
 
 // Laws of the engine's arithmetic, proven by the Clever kernel (`clever prove`: bit-blasting
 // to SAT, the LRAT certificate checked by a checker proven in Lean; no axiom, no `sorry`).
-// They are about the functions the engine calls, not about copies of them. What they do not
-// cover (whole operations over pages in memory) is tested: docs/DESIGN.md.
+// Layout, slot, log-record, table and CRC laws are about functions the engine calls. The key
+// order laws are about models defined here (`lexLess8`, `pad8`, `keyLess`: keys of at most
+// eight bytes) and about be64 / be32, which the engine calls; the split, redistribution and
+// search-step laws are about the arithmetic of those loops. Whole operations over pages in
+// memory (cmpBytes, put, recovery) are tested, not proven: docs/DESIGN.md.
 
 // ---- page layout ----
 

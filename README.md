@@ -11,8 +11,9 @@ crash recovery, snapshots, range scans. It compiles to C and, in memory, to WebA
   is left, no allocation, no recursion, no host call. 0 trap sites in
   `dist/clever_db_core.c`, 0 `unreachable` and 0 imports in `dist/clever_db_core.wasm`.
   (The string `__builtin_trap` occurs once in the C file, in the compiler's ABI comment.)
-- **47 laws proven** by the Clever kernel about the functions the engine calls: page layout,
-  splits, key order, log framing, sequence numbers, CRC32C. One more is tested only.
+- **47 laws proven** by the Clever kernel: about functions the engine calls (page layout, slots,
+  log framing, sequence numbers, CRC32C), and about models of its arithmetic (key order up to
+  eight bytes, the bounds of splits and searches). One more is tested only.
 - **Everything else is tested, not proven**: that a whole operation keeps the tree right and that
   recovery is correct. See below. This is not a proof of the database.
 
@@ -34,7 +35,8 @@ Oracle, power loss and API also run under ASan and UBSan. `tests/run.sh` runs th
 
 88 wins, 0 ties, 8 losses against SQLite 3.54.1 (WAL), redb 5.0.0 and LMDB 1.0.3, one verdict per
 tier, workload and opponent; every one is in [BENCHMARKS.md](BENCHMARKS.md), generated from the raw
-logs in `bench/results`. Apple M5 Max, 100,000 records of 16 + 100 bytes.
+logs in `bench/results`. Without workloads 4c and 4d (the same scans through clever-db's row cursor)
+it is 72 wins, 0 ties, 2 losses. Apple M5 Max, 100,000 records of 16 + 100 bytes.
 
 - Against redb: 35 wins. Against SQLite: 34 wins, 1 loss (durable one-record commits, 0.96x: both
   wait for the same `F_FULLFSYNC`).

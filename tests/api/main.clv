@@ -153,6 +153,33 @@ fun crashes(out: &mut Out): U64 {
   bad + say(out, b"every crash image of MemDev's history recovers", lost == 0u64)
 }
 
+// The device stops working after k calls, for every k: what was acknowledged is there after
+// it works again, and the handle that saw the failure refuses to write.
+fun failures(out: &mut Out): U64 {
+  var bad = 0u64
+  for (k in 0u64 until 60u64) {
+    var d = memDev(false)
+    var db = dbOpen(d, b"t", opts())!!
+    if (work(db, d, 0u64, 2u64) != 0u64) { bad = bad + 1u64 }
+    d.failAfter(k)
+    var acked = 2u64
+    var failed = false
+    for (t in 2u64 until 14u64) {
+      if (!failed) {
+        if (work(db, d, t, t + 1u64) == 0u64) { acked = t + 1u64 } else { failed = true }
+      }
+    }
+    if (failed) {
+      val again = ok(db.beginWrite(d))
+      if (again != E_IO) { bad = bad + 1u64 }
+    }
+    d.failAfter(DEV_FAIL)
+    var x = dbOpen(d, b"t", opts())!!
+    if (!holds(x, d, acked, 16u64) && !holds(x, d, acked + 1u64, 16u64)) { bad = bad + 1u64 }
+  }
+  say(out, b"the device failing after every number of calls", bad == 0u64)
+}
+
 fun main(io: Io): U8 {
   val (out0, err, inp, fs0, clock, rng, net, args) = io
   var out = out0
@@ -183,5 +210,6 @@ fun main(io: Io): U8 {
   fs.remove(b"apitest.wal")
   out.println(b"-- crashes")
   bad = bad + crashes(out)
+  bad = bad + failures(out)
   if (bad == 0u64) { 0u8 } else { 1u8 }
 }
