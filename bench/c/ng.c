@@ -67,25 +67,23 @@ uint64_t ngb_roundtrip(uint64_t it, NgKeys *k, uint8_t *buf, const uint8_t *hdr,
   }
   return bad;
 }
-static void initial_keys(NgKeys *k, const uint8_t *dcid, size_t n) {
+// both directions, as a server makes for a client's first packet: k receives, t sends
+static void initial_keys(NgKeys *k, NgKeys *t, const uint8_t *dcid, size_t n) {
   ngtcp2_cid c; ngtcp2_cid_init(&c, dcid, n);
   uint8_t rx[32], tx[32], s[32];
   ngtcp2_crypto_derive_initial_secrets(rx, tx, s, NGTCP2_PROTO_VER_V1, &c, NGTCP2_CRYPTO_SIDE_SERVER);
   keys_init(k, 1, rx, 2);
+  keys_init(t, 1, tx, 1);
 }
 static void keys_done(NgKeys *k) {
   if (k->enc.native_handle) ngtcp2_crypto_aead_ctx_free(&k->enc);
   if (k->dec.native_handle) ngtcp2_crypto_aead_ctx_free(&k->dec);
   ngtcp2_crypto_cipher_ctx_free(&k->hp);
 }
-// both directions, as a server makes for a client's first packet
 void ngb_initial_keys(uint64_t it, const uint8_t *dcid, size_t n) {
   for (uint64_t i = 0; i < it; i++) {
     NgKeys a = {0}, b = {0};
-    ngtcp2_cid c; ngtcp2_cid_init(&c, dcid, n);
-    uint8_t rx[32], tx[32], s[32];
-    ngtcp2_crypto_derive_initial_secrets(rx, tx, s, NGTCP2_PROTO_VER_V1, &c, NGTCP2_CRYPTO_SIDE_SERVER);
-    keys_init(&a, 1, rx, 2); keys_init(&b, 1, tx, 1);
+    initial_keys(&a, &b, dcid, n);
     keys_done(&a); keys_done(&b);
   }
 }
@@ -105,17 +103,17 @@ uint64_t ngb_frames_parse(uint64_t it, const uint8_t *b, size_t n) {
   return k;
 }
 uint64_t ngb_initial(uint64_t it, const uint8_t *pkt, size_t n, uint8_t *buf, uint64_t derive) {
-  NgKeys k = {0}; uint64_t fr = 0; int have = 0;
+  NgKeys k = {0}, t = {0}; uint64_t fr = 0; int have = 0;
   for (uint64_t i = 0; i < it; i++) {
     memcpy(buf, pkt, n);
     ngtcp2_pkt_hd hd;
     ngtcp2_ssize off = ngtcp2_pkt_decode_hd_long(&hd, buf, n);
     if (off < 0) return UINT64_MAX;
-    if (derive || !have) { initial_keys(&k, hd.dcid.data, hd.dcid.datalen); have = 1; }
+    if (derive || !have) { initial_keys(&k, &t, hd.dcid.data, hd.dcid.datalen); have = 1; }
     size_t po, pl; uint64_t r;
     if (unprotect(&k, buf, (size_t)off, (size_t)off + hd.len, -1, &po, &pl, &r)) return UINT64_MAX;
     fr += ng_frames_parse(buf + po, pl);
-    if (derive) keys_done(&k);
+    if (derive) { keys_done(&k); keys_done(&t); }
   }
   return fr;
 }

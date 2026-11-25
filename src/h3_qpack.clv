@@ -537,10 +537,11 @@ fun h3SettingsFrame(out: &mut Bytes, o: U64, pairs: &Slice<U64>, n: U64): U64 {
       len = len +% l
     }
   }
-  var p = h3Header(out, o, H3_SETTINGS, len)
+  val q = viWriteN(out, o, H3_SETTINGS, 1u64)
+  var p = viWriteN(out, q, len, viLen(len))
   for (k in 0u64 until 2u64 *% n) {
     if (isErr(p)) { return p }
-    if (k < pairs.len) { p = viWrite(out, p, pairs[k]) }
+    if (k < pairs.len) { p = viWriteN(out, p, pairs[k], viLen(pairs[k])) }
   }
   p
 }

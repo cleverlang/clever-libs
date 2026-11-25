@@ -47,15 +47,15 @@ too. Each timed loop runs inside its own language, so a batch pays one foreign c
 
 ## The recorded run
 
-- date: 2026-11-25T05:13:23Z
+- date: 2026-11-25T05:21:04Z
 - machine: Apple M5 Max, macOS 27.3, 18 cores
-- commit: 98ec413; dist/clever_quic.c sha256 4939683e4de821b7
+- commit: 1a72111; dist/clever_quic.c sha256 5b3d4dc8aa12f4b6
 - clever-quic: Apple clang version 21.0.0 (clang-2100.3.34.2), -O3 -mcpu=native
 - quiche 0.30.1 (crates.io, visibility patch only), boring-sys 5.6.0: rustc 1.98.1 (48a229cea 2026-09-01), --release, -C target-cpu=native, lto=fat, codegen-units=1
 - ngtcp2 1.26.0, nghttp3 1.19.0: Apple clang version 21.0.0 (clang-2100.3.34.2), -O3 -mcpu=native -DNDEBUG; OpenSSL 3.5.9 (Homebrew)
 - rounds: 15 of about 60 ms per row and implementation, order rotated each round
-- load average at start: { 8.57 8.54 7.82 }
-- load average at end: { 8.01 8.36 7.80 }
+- load average at start: { 6.16 7.57 7.74 }
+- load average at end: { 5.39 7.07 7.54 }
 
 ## Tally
 
@@ -71,61 +71,61 @@ too. Each timed loop runs inside its own language, so a batch pays one foreign c
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| decrypt+frames-1200 | 1551.0 ns | 504.8 ns | 0.32x (0.31..0.33) | **LOSS** | 355.1 ns | 0.23x (0.21..0.24) | **LOSS** |
-| derive+decrypt+frames-1200 | 2766.2 ns | 1873.0 ns | 0.67x (0.65..0.70) | **LOSS** | 4209.8 ns | 1.52x (1.41..1.63) | WIN |
-| keys | 1171.1 ns | 1259.2 ns | 1.06x (1.04..1.12) | WIN | 5614.5 ns | 4.75x (4.52..4.98) | WIN |
+| decrypt+frames-1200 | 1506.6 ns | 499.4 ns | 0.33x (0.32..0.34) | **LOSS** | 347.1 ns | 0.23x (0.23..0.23) | **LOSS** |
+| derive+decrypt+frames-1200 | 2728.0 ns | 1864.0 ns | 0.68x (0.65..0.69) | **LOSS** | 4135.3 ns | 1.52x (1.41..1.55) | WIN |
+| keys | 1205.0 ns | 1282.1 ns | 1.07x (1.06..1.08) | WIN | 5727.1 ns | 4.75x (4.59..4.94) | WIN |
 
 ### 2a. 1-RTT packets, ChaCha20-Poly1305
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| protect-64 | 195.9 ns | 252.0 ns | 1.29x (1.25..1.38) | WIN | 288.1 ns | 1.45x (1.40..1.52) | WIN |
-| protect-1200 | 731.0 ns | 733.5 ns | 1.00x (0.96..1.04) | tie | 904.0 ns | 1.24x (1.16..1.28) | WIN |
-| protect-4096 | 1748.9 ns | 2071.2 ns | 1.18x (1.12..1.22) | WIN | 2048.0 ns | 1.17x (1.11..1.21) | WIN |
-| protect+unprotect-64 | 388.6 ns | 511.1 ns | 1.31x (1.25..1.38) | WIN | 563.4 ns | 1.44x (1.40..1.50) | WIN |
-| protect+unprotect-1200 | 1429.7 ns | 1528.3 ns | 1.07x (1.01..1.09) | WIN | 1769.6 ns | 1.24x (1.20..1.26) | WIN |
-| protect+unprotect-4096 | 3487.4 ns | 4232.4 ns | 1.21x (1.18..1.27) | WIN | 4119.3 ns | 1.18x (1.14..1.21) | WIN |
+| protect-64 | 191.8 ns | 245.9 ns | 1.28x (1.22..1.30) | WIN | 274.5 ns | 1.43x (1.36..1.47) | WIN |
+| protect-1200 | 689.0 ns | 698.5 ns | 1.02x (0.99..1.05) | tie | 859.9 ns | 1.25x (1.24..1.25) | WIN |
+| protect-4096 | 1663.7 ns | 1974.5 ns | 1.18x (1.12..1.24) | WIN | 1949.6 ns | 1.17x (1.08..1.20) | WIN |
+| protect+unprotect-64 | 390.0 ns | 511.8 ns | 1.31x (1.26..1.34) | WIN | 558.4 ns | 1.44x (1.38..1.47) | WIN |
+| protect+unprotect-1200 | 1392.0 ns | 1496.5 ns | 1.08x (1.05..1.12) | WIN | 1732.1 ns | 1.24x (1.22..1.25) | WIN |
+| protect+unprotect-4096 | 3322.2 ns | 4071.5 ns | 1.23x (1.19..1.29) | WIN | 3951.3 ns | 1.19x (1.15..1.23) | WIN |
 
 ### 2b. 1-RTT packets, AES-128-GCM
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| protect-64 | 322.5 ns | 44.4 ns | 0.14x (0.13..0.14) | **LOSS** | 63.8 ns | 0.20x (0.19..0.20) | **LOSS** |
-| protect-1200 | 1457.7 ns | 156.3 ns | 0.11x (0.10..0.11) | **LOSS** | 194.9 ns | 0.13x (0.13..0.14) | **LOSS** |
-| protect-4096 | 4622.7 ns | 442.0 ns | 0.10x (0.09..0.10) | **LOSS** | 552.4 ns | 0.12x (0.11..0.12) | **LOSS** |
-| protect+unprotect-64 | 653.1 ns | 102.2 ns | 0.16x (0.15..0.16) | **LOSS** | 133.8 ns | 0.20x (0.20..0.22) | **LOSS** |
-| protect+unprotect-1200 | 3072.1 ns | 332.0 ns | 0.11x (0.10..0.11) | **LOSS** | 413.5 ns | 0.14x (0.13..0.14) | **LOSS** |
-| protect+unprotect-4096 | 9165.0 ns | 838.7 ns | 0.09x (0.09..0.10) | **LOSS** | 1078.7 ns | 0.12x (0.12..0.12) | **LOSS** |
+| protect-64 | 303.0 ns | 42.4 ns | 0.14x (0.14..0.14) | **LOSS** | 60.7 ns | 0.20x (0.20..0.21) | **LOSS** |
+| protect-1200 | 1399.6 ns | 149.4 ns | 0.11x (0.10..0.11) | **LOSS** | 191.9 ns | 0.14x (0.13..0.14) | **LOSS** |
+| protect-4096 | 4365.4 ns | 416.5 ns | 0.10x (0.09..0.10) | **LOSS** | 523.3 ns | 0.12x (0.12..0.12) | **LOSS** |
+| protect+unprotect-64 | 616.3 ns | 96.7 ns | 0.16x (0.16..0.16) | **LOSS** | 124.8 ns | 0.20x (0.20..0.24) | **LOSS** |
+| protect+unprotect-1200 | 2823.4 ns | 307.7 ns | 0.11x (0.11..0.11) | **LOSS** | 391.5 ns | 0.14x (0.14..0.14) | **LOSS** |
+| protect+unprotect-4096 | 8749.1 ns | 820.7 ns | 0.09x (0.09..0.10) | **LOSS** | 1052.7 ns | 0.12x (0.12..0.12) | **LOSS** |
 
 ### 3a. Frames: STREAM (700 B) + ACK (16 ranges) + CRYPTO (300 B)
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| parse | 26.2 ns | 419.3 ns | 16.11x (12.83..16.59) | WIN | 66.6 ns | 2.54x (2.06..2.76) | WIN |
-| encode | 45.3 ns | 90.5 ns | 1.99x (1.87..2.09) | WIN | 78.6 ns | 1.73x (1.61..1.82) | WIN |
+| parse | 24.1 ns | 400.6 ns | 16.90x (15.27..17.63) | WIN | 65.8 ns | 2.73x (2.53..2.85) | WIN |
+| encode | 43.9 ns | 89.1 ns | 2.00x (1.94..2.17) | WIN | 76.4 ns | 1.73x (1.66..1.80) | WIN |
 
 ### 3b. 1000 varints of mixed lengths
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| decode-1000 | 1272.2 ns | 1042.2 ns | 0.81x (0.79..0.87) | **LOSS** | 1888.5 ns | 1.48x (1.43..1.54) | WIN |
-| encode-1000 | 1101.2 ns | 1757.7 ns | 1.61x (1.53..1.66) | WIN | 3779.4 ns | 3.47x (3.34..3.53) | WIN |
+| decode-1000 | 1282.2 ns | 1050.3 ns | 0.82x (0.79..0.84) | **LOSS** | 1852.0 ns | 1.45x (1.40..1.48) | WIN |
+| encode-1000 | 1065.1 ns | 1679.9 ns | 1.58x (1.54..1.64) | WIN | 3631.7 ns | 3.40x (3.28..3.49) | WIN |
 
 ### 4. HTTP/3 HEADERS + QPACK (second competitor: nghttp3)
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| encode-rest | 165.5 ns | 223.3 ns | 1.35x (1.26..1.43) | WIN | 233.1 ns | 1.40x (1.33..1.46) | WIN |
-| decode-rest | 290.6 ns | 713.8 ns | 2.44x (2.30..2.49) | WIN | 571.6 ns | 1.96x (1.80..2.03) | WIN |
-| encode-browser | 351.6 ns | 466.7 ns | 1.32x (1.29..1.40) | WIN | 484.0 ns | 1.39x (1.35..1.45) | WIN |
-| decode-browser | 675.0 ns | 1507.7 ns | 2.24x (2.07..2.30) | WIN | 1268.6 ns | 1.88x (1.80..1.96) | WIN |
-| encode-response | 134.3 ns | 192.5 ns | 1.41x (1.19..1.90) | WIN | 186.8 ns | 1.37x (1.17..1.52) | WIN |
-| decode-response | 159.7 ns | 563.6 ns | 3.35x (1.94..3.67) | WIN | 340.4 ns | 2.08x (1.21..2.28) | WIN |
+| encode-rest | 153.8 ns | 199.1 ns | 1.30x (1.27..1.32) | WIN | 214.2 ns | 1.39x (1.36..1.42) | WIN |
+| decode-rest | 270.5 ns | 657.9 ns | 2.43x (2.39..2.45) | WIN | 525.7 ns | 1.94x (1.92..1.97) | WIN |
+| encode-browser | 334.8 ns | 437.0 ns | 1.30x (1.28..1.32) | WIN | 466.1 ns | 1.39x (1.34..1.41) | WIN |
+| decode-browser | 631.5 ns | 1399.8 ns | 2.22x (2.08..2.25) | WIN | 1200.7 ns | 1.90x (1.79..1.93) | WIN |
+| encode-response | 122.9 ns | 168.6 ns | 1.38x (1.32..1.41) | WIN | 171.0 ns | 1.39x (1.34..1.41) | WIN |
+| decode-response | 133.1 ns | 476.2 ns | 3.56x (3.20..3.66) | WIN | 303.9 ns | 2.28x (2.04..2.32) | WIN |
 
 ### 5. Recovery: 16 packets sent, one ACK of 15, one loss
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| ack-step-newreno | 108.7 ns | 731.4 ns | 6.80x (5.90..7.01) | WIN | n/a |  |  |
-| ack-step-cubic | 112.1 ns | 794.1 ns | 7.10x (6.67..7.35) | WIN | n/a |  |  |
+| ack-step-newreno | 102.5 ns | 683.7 ns | 6.71x (6.55..7.08) | WIN | n/a |  |  |
+| ack-step-cubic | 101.0 ns | 710.1 ns | 7.02x (6.91..7.47) | WIN | n/a |  |  |
 

@@ -25,8 +25,8 @@ too. Each timed loop runs inside its own language, so a batch pays one foreign c
   use the CPU's AES units. That is the AES rows and the Initial rows (Initial packets are always AES-128-GCM).
   GHASH uses PMULL.
 - **ChaCha20-Poly1305** has no such instruction on either side. Both competitors run hand-written assembly.
-- **initial/keys and derive+decrypt**: all sides derive both directions. ngtcp2's figure is mostly OpenSSL 3's
-  EVP fetch and context setup, not HKDF.
+- **initial/keys and derive+decrypt**: all sides derive and install both directions' keys. ngtcp2's figures are
+  mostly OpenSSL 3's context setup, not HKDF.
 - **frames/parse**: quiche copies STREAM and CRYPTO data into owned buffers and ACK ranges into a set;
   clever-quic and ngtcp2 leave data in place. ngtcp2 keeps ranges as sent; clever-quic and quiche resolve
   and validate them. These are the layers' real outputs, not equal work.
@@ -38,10 +38,17 @@ too. Each timed loop runs inside its own language, so a batch pays one foreign c
   No side uses a dynamic table.
 - **recovery** is the least comparable: quiche also keeps the sent frames for retransmission, delivery-rate
   samples, spurious-loss history and ack/loss events; clever-quic keeps 24 bytes a packet and reports packet
-  numbers, leaving frames to its caller. ngtcp2's needs a whole connection, so it has no row.
+  numbers, leaving frames to its caller. The harness checks this row's losses on clever-quic's side only; that
+  the two agree on losses, RTT and bytes in flight is checked by `tests/c/interop.c` on other traces. ngtcp2's
+  needs a whole connection, so it has no row.
 - Development runs (not recorded, shorter) were seen before the code was final: the varint array decoder and
   QPACK string encoding were improved after them. The harness's recovery row was corrected before recording
   (it had timed the creation of a quiche TLS context).
 - One machine, one core, warm caches, other sessions' work on other cores (the load averages are in the log).
   No network, no system calls, no full connection.
+- **Recorded runs.** Three, all in `bench/results/`; the tables below are the last. The first
+  (`native-2026-11-25T051323Z.txt`, commit 98ec413: 35 wins, 1 tie, 16 losses) was superseded by Retry and Version
+  Negotiation encoders in the shipped file; the second (`native-2026-11-25T052104Z.txt`, commit 1a72111: 35, 1,
+  16) by a fix outside the timed code (SETTINGS encoding) and by ngtcp2's derive+decrypt row, which in the first
+  two installed only the receiving keys. No other timed code changed between them.
 
