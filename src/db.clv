@@ -1,0 +1,760 @@
+package cdb
+
+// The database on a device: the loops that answer the core's NEED_*, opening and recovery,
+// commits, checkpoints, and the user API `Db`.
+
+const SYNC_OFF: U64 = 0u64        // never syncs: survives a process crash, not a power loss
+const SYNC_NORMAL: U64 = 1u64     // syncs at checkpoints: a power loss keeps a prefix of the commits
+const SYNC_FULL: U64 = 2u64       // syncs the log at every commit (or every `group` commits)
+
+const RETRIES: U64 = 0x100_0000u64
+
+// ---- answering NEED_* ----
+
+// write out the dirty page REQ_PID
+fun <D: Dev> pageOut(c: &mut Slice<U64>, m: &mut Bytes, d: &mut D): U64 {
+  val pid = cg(c, C_REQ_PID)
+  val at = frameBase(cg(c, C_REQ_FRAME))
+  if (at > m.len || m.len - at < PAGE) { return E_ARGS }
+  if (d.devWrite(cg(c, C_DB_H), pid << 12, m.sub(at, PAGE)) != PAGE) {
+    cs(c, C_POISON, 1u64)
+    return E_IO
+  }
+  pageWritten(c)
+  0u64
+}
+
+// read in the page REQ_PID
+fun <D: Dev> pageIn(c: &mut Slice<U64>, m: &mut Bytes, d: &mut D): U64 {
+  val pid = cg(c, C_REQ_PID)
+  for (k in 0u64 until RETRIES) {
+    val at = readFrame(c, m)
+    if (at == NEED_WRITE) {
+      val r = pageOut(c, m, d)
+      if (r != 0u64) { return r }
+    } else if (isErr(at)) { return at }
+    else {
+      if (at > m.len || m.len - at < PAGE) { return E_ARGS }
+      cs(c, C_REQ_PID, pid)
+      val n = d.devRead(cg(c, C_DB_H), pid << 12, m.sub(at, PAGE))
+      if (n == DEV_FAIL) { return E_IO }
+      if (n != PAGE) { return E_CORRUPT }
+      return readDone(c, m)
+    }
+  }
+  E_CACHE
+}
+
+// write out the log buffer
+fun <D: Dev> walFlush(c: &mut Slice<U64>, w: &Bytes, d: &mut D): U64 {
+  val used = cg(c, C_W_USED)
+  if (used == 0u64) { return 0u64 }
+  if (used > w.len) { return E_ARGS }
+  if (d.devWrite(cg(c, C_WAL_H), cg(c, C_W_BASE), w.sub(0u64, used)) != used) {
+    cs(c, C_POISON, 1u64)
+    return E_IO
+  }
+  walFlushed(c)
+  0u64
+}
+
+// 0 when the request of an operation that answered `r` was served: call it again. Any other
+// answer is final.
+fun <D: Dev> serve(c: &mut Slice<U64>, m: &mut Bytes, w: &Bytes, d: &mut D, r: U64): U64 =
+  if (r == NEED_READ) { pageIn(c, m, d) }
+  else if (r == NEED_WRITE) { pageOut(c, m, d) }
+  else if (r == NEED_WAL) { walFlush(c, w, d) }
+  else { r }
+
+inline fun needs(r: U64): Bool = r == NEED_READ || r == NEED_WRITE || r == NEED_WAL
+
+// ---- operations ----
+
+fun <D: Dev> opGet(c: &mut Slice<U64>, m: &mut Bytes, w: &Bytes, d: &mut D, snap: U64, key: &Bytes): U64 {
+  for (k in 0u64 until RETRIES) {
+    val r = dbGet(c, m, snap, key)
+    if (!needs(r)) { return r }
+    val s = serve(c, m, w, d, r)
+    if (s != 0u64) { return s }
+  }
+  E_CACHE
+}
+
+fun <D: Dev> opSeek(
+  c: &mut Slice<U64>, m: &mut Bytes, w: &Bytes, d: &mut D, cur: &mut Slice<U64>, snap: U64, lo: &Bytes
+): U64 {
+  for (k in 0u64 until RETRIES) {
+    val r = scanSeek(c, m, cur, snap, lo)
+    if (!needs(r)) { return r }
+    val s = serve(c, m, w, d, r)
+    if (s != 0u64) { return s }
+  }
+  E_CACHE
+}
+
+fun <D: Dev> opNext(
+  c: &mut Slice<U64>, m: &mut Bytes, w: &Bytes, d: &mut D, cur: &mut Slice<U64>, hi: &Bytes
+): U64 {
+  for (k in 0u64 until RETRIES) {
+    val r = scanNext(c, m, cur, hi)
+    if (!needs(r)) { return r }
+    val s = serve(c, m, w, d, r)
+    if (s != 0u64) { return s }
+  }
+  E_CACHE
+}
+
+fun <D: Dev> opBatch(
+  c: &mut Slice<U64>, m: &mut Bytes, w: &Bytes, d: &mut D, cur: &mut Slice<U64>, hi: &Bytes,
+  out: &mut Slice<U64>
+): U64 {
+  for (k in 0u64 until RETRIES) {
+    val r = scanBatch(c, m, cur, hi, out)
+    if (!needs(r)) { return r }
+    val s = serve(c, m, w, d, r)
+    if (s != 0u64) { return s }
+  }
+  E_CACHE
+}
+
+fun <D: Dev> opBegin(c: &mut Slice<U64>, m: &mut Bytes, w: &mut Bytes, d: &mut D): U64 {
+  val r = txnBegin(c, w)
+  if (r != NEED_WAL) { return r }
+  val s = walFlush(c, w, d)
+  if (s != 0u64) { return s }
+  txnBegin(c, w)
+}
+
+fun <D: Dev> opPut(
+  c: &mut Slice<U64>, m: &mut Bytes, w: &mut Bytes, d: &mut D, key: &Bytes, value: &Bytes
+): U64 {
+  for (k in 0u64 until RETRIES) {
+    val r = txnPut(c, m, w, key, value)
+    if (!needs(r)) { return r }
+    val s = serve(c, m, w, d, r)
+    if (s != 0u64) { return s }
+  }
+  E_CACHE
+}
+
+fun <D: Dev> opDelete(c: &mut Slice<U64>, m: &mut Bytes, w: &mut Bytes, d: &mut D, key: &Bytes): U64 {
+  for (k in 0u64 until RETRIES) {
+    val r = txnDelete(c, m, w, key)
+    if (!needs(r)) { return r }
+    val s = serve(c, m, w, d, r)
+    if (s != 0u64) { return s }
+  }
+  E_CACHE
+}
+
+fun opAbort(c: &mut Slice<U64>): U64 = txnAbort(c)
+
+// Make the commits so far durable.
+fun <D: Dev> opSync(c: &mut Slice<U64>, w: &Bytes, d: &mut D): U64 {
+  if (!logged(c) || cg(c, C_UNSYNCED) == 0u64) { return 0u64 }
+  val r = walFlush(c, w, d)
+  if (r != 0u64) { return r }
+  if (d.devSync(cg(c, C_WAL_H)) != 0u64) {
+    cs(c, C_POISON, 1u64)
+    return E_IO
+  }
+  inc(c, C_STAT_SYNC)
+  cs(c, C_UNSYNCED, 0u64)
+  0u64
+}
+
+// Commit. Once this answers 0 the transaction is as durable as the sync level says. On a
+// device error the transaction is rolled back in memory and the handle refuses further
+// writes: what the device holds is known only after opening again.
+fun <D: Dev> opCommit(c: &mut Slice<U64>, m: &mut Bytes, w: &mut Bytes, o: &mut Bytes, d: &mut D): U64 {
+  if (cg(c, C_POISON) != 0u64) {
+    txnAbort(c)
+    return E_IO
+  }
+  val changed = cg(c, C_WOPS) != 0u64
+  var r = txnPrepare(c, w)
+  if (r == NEED_WAL) {
+    r = walFlush(c, w, d)
+    if (r == 0u64) { r = txnPrepare(c, w) }
+  }
+  if (r == 0u64 && changed && logged(c)) {
+    r = walFlush(c, w, d)
+    if (r == 0u64 && cg(c, C_SYNC) == SYNC_FULL && cg(c, C_UNSYNCED) + 1u64 >= cg(c, C_GROUP)) {
+      if (d.devSync(cg(c, C_WAL_H)) == 0u64) {
+        inc(c, C_STAT_SYNC)
+        cs(c, C_UNSYNCED, 0u64)
+        r = txnPublish(c)
+        cs(c, C_UNSYNCED, 0u64)
+        return if (r == 0u64) { autoCheckpoint(c, m, w, o, d) } else { r }
+      }
+      cs(c, C_POISON, 1u64)
+      r = E_IO
+    }
+  }
+  if (r != 0u64) {
+    txnAbort(c)
+    return r
+  }
+  if (!changed) { return txnAbort(c) }
+  r = txnPublish(c)
+  if (r == 0u64) { autoCheckpoint(c, m, w, o, d) } else { r }
+}
+
+fun <D: Dev> autoCheckpoint(c: &mut Slice<U64>, m: &mut Bytes, w: &mut Bytes, o: &mut Bytes, d: &mut D): U64 {
+  if (logged(c) && walEnd(c) >= cg(c, C_CKPT_BYTES)) {
+    // the commit itself is done: a failure here shows up as a poisoned handle
+    opCheckpoint(c, m, w, o, d)
+  }
+  0u64
+}
+
+fun <D: Dev> syncDb(c: &mut Slice<U64>, d: &mut D): U64 {
+  if (cg(c, C_SYNC) == SYNC_OFF) { return 0u64 }
+  inc(c, C_STAT_SYNC)
+  if (d.devSync(cg(c, C_DB_H)) == 0u64) { 0u64 } else { E_IO }
+}
+
+// Write the committed tree to the database file and start an empty log.
+fun <D: Dev> opCheckpoint(c: &mut Slice<U64>, m: &mut Bytes, w: &mut Bytes, o: &mut Bytes, d: &mut D): U64 {
+  if (!ready(c)) { return E_ARGS }
+  if (!logged(c)) { return 0u64 }
+  if (cg(c, C_TXN) != 0u64) { return E_TXN_OPEN }
+  if (cg(c, C_POISON) != 0u64) { return E_IO }
+  if (cg(c, C_GEN) != 0u64 && cg(c, C_TXID) == cg(c, C_CKPT_TXID)) { return 0u64 }
+  val r = checkpointNow(c, m, w, o, d, false)
+  if (r != 0u64) { cs(c, C_POISON, 1u64) }
+  r
+}
+
+// `fresh`: the database's first checkpoint, whose meta page goes to both slots.
+fun <D: Dev> checkpointNow(
+  c: &mut Slice<U64>, m: &mut Bytes, w: &mut Bytes, o: &mut Bytes, d: &mut D, fresh: Bool
+): U64 {
+  if (o.len < PAGE) { return E_ARGS }
+  reclaim(c)
+  val h = cg(c, C_DB_H)
+  var from = 2u64
+  for (k in 0u64 until MAX_PAGES) {
+    val g = ckptGather(c, m, o, from)
+    if (isErr(g)) { break }
+    val first = g >> 16
+    val n = g & 0xFFFFu64
+    if ((n << 12) > o.len) { return E_ARGS }
+    if (d.devWrite(h, first << 12, o.sub(0u64, n << 12)) != (n << 12)) { return E_IO }
+    cs(c, C_STAT_WRITE, cg(c, C_STAT_WRITE) +% n)
+    from = first +% n
+  }
+  if (syncDb(c, d) != 0u64) { return E_IO }
+  metaWrite(c, o)
+  val slot = (cg(c, C_GEN) +% 1u64) & 1u64
+  if (d.devWrite(h, slot << 12, o.sub(0u64, PAGE)) != PAGE) { return E_IO }
+  if (syncDb(c, d) != 0u64) { return E_IO }
+  if (fresh) {
+    if (d.devWrite(h, (slot ^ 1u64) << 12, o.sub(0u64, PAGE)) != PAGE) { return E_IO }
+    if (syncDb(c, d) != 0u64) { return E_IO }
+  }
+  ckptDone(c, w)
+  // the new log's header goes out now: from here on a log whose generation is newer than
+  // every valid meta page proves that a meta page was damaged
+  walFlush(c, w, d)
+}
+
+// ---- opening ----
+
+fun filePath(path: &Bytes, ext: &Bytes): Bytes {
+  var p = Bytes()
+  p.append(path)
+  p.append(ext)
+  p
+}
+
+// could this be what a crash left of the creation of a database: no bytes of another kind
+// where a meta page's magic number goes
+fun blankMeta(o: &Bytes, n: U64): Bool {
+  for (k in 8u64 until 16u64) {
+    if (k < n) {
+      val b = ld8(o, k)
+      if (b != 0u64 && b != (MAGIC >> ((k & 7u64) << 3)) & 255u64) { return false }
+    }
+  }
+  true
+}
+
+// Open the database `path` (files `path.db`, `path.wal`), creating it when there is none,
+// and recover: the newest checkpoint, then every transaction of its log whose COMMIT record
+// is whole. The state is then checkpointed, so opening again after a crash at any moment of
+// this gives the same.
+fun <D: Dev> opOpen(
+  c: &mut Slice<U64>, m: &mut Bytes, w: &mut Bytes, o: &mut Bytes, d: &mut D, path: &Bytes,
+  maxPages: U64, frames: U64, sync: U64, group: U64, ckptBytes: U64
+): U64 {
+  if (w.len < WAL_MIN || o.len < 2u64 * PAGE || sync > SYNC_FULL) { return E_ARGS }
+  val i = pagerInit(c, m, 0u64, maxPages, frames)
+  if (i != 0u64) { return i }
+  cs(c, C_SYNC, sync)
+  cs(c, C_GROUP, if (group == 0u64) { 1u64 } else { group })
+  cs(c, C_CKPT_BYTES, if (ckptBytes < 65536u64) { 65536u64 } else { ckptBytes })
+  val pd = filePath(path, b".db")
+  val pw = filePath(path, b".wal")
+  val h = d.devOpen(pd)
+  if (h == 0u64) { return E_IO }
+  val hw = d.devOpen(pw)
+  if (hw == 0u64) {
+    d.devClose(h)
+    return E_IO
+  }
+  cs(c, C_DB_H, h)
+  cs(c, C_WAL_H, hw)
+  val r = recover(c, m, w, o, d, pd, pw)
+  if (r != 0u64) {
+    d.devClose(h)
+    d.devClose(hw)
+    cs(c, C_MAGIC, 0u64)
+  }
+  r
+}
+
+fun <D: Dev> recover(
+  c: &mut Slice<U64>, m: &mut Bytes, w: &mut Bytes, o: &mut Bytes, d: &mut D, pd: &Bytes, pw: &Bytes
+): U64 {
+  val h = cg(c, C_DB_H)
+  val hw = cg(c, C_WAL_H)
+  val wsize = d.devSize(pw)
+  val dsize = d.devSize(pd)
+  if (wsize == DEV_FAIL || dsize == DEV_FAIL) { return E_IO }
+  // the newer valid meta page
+  var best = 0u64
+  var gen = 0u64
+  var blank = true
+  for (slot in 0u64 until upTo(c, 2u64)) {
+    o.sub(0u64, PAGE).fill(0u8)
+    val n = d.devRead(h, slot << 12, o.sub(0u64, PAGE))
+    if (n == DEV_FAIL) { return E_IO }
+    val g = metaGen(o)
+    if (g > gen) {
+      gen = g
+      best = slot
+    }
+    if (!blankMeta(o, PAGE)) { blank = false }
+  }
+  if (gen == 0u64) {
+    // nothing was ever committed here, or this is not (any more) a database
+    if (wsize != 0u64 || dsize > 3u64 * PAGE || !blank) { return E_CORRUPT }
+    val cr = dbCreate(c, m)
+    if (cr != 0u64) { return cr }
+    val ck = checkpointNow(c, m, w, o, d, true)
+    if (ck != 0u64) { return ck }
+    if (cg(c, C_SYNC) != SYNC_OFF) {
+      if (d.devSync(hw) != 0u64 || d.devSyncDir() != 0u64) { return E_IO }
+    }
+    return 0u64
+  }
+  val bn = d.devRead(h, best << 12, o.sub(0u64, PAGE))
+  if (bn == DEV_FAIL) { return E_IO }
+  if (bn != PAGE || metaGen(o) != gen) { return E_CORRUPT }
+  val ml = metaLoad(c, o)
+  if (ml != 0u64) { return ml }
+  // a log of a later generation: a meta page that was durable is gone
+  val hn = d.devRead(hw, 0u64, w.sub(0u64, W_HDR))
+  if (hn == DEV_FAIL) { return E_IO }
+  if (hn == W_HDR) {
+    val lg = ld64(w, 8u64)
+    if (!isErr(walHeaderValid(w, lg)) && lg > gen) { return E_CORRUPT }
+  }
+  // the free ids
+  freeScanStart(c)
+  var go = true
+  for (k in 0u64 until RETRIES) {
+    if (!go) { break }
+    val r = freeScanStep(c, m)
+    if (needs(r)) {
+      val s = serve(c, m, w, d, r)
+      if (s != 0u64) { return s }
+    } else if (r != 0u64) { return r }
+    else { go = false }
+  }
+  if (go) { return E_CORRUPT }
+  val rp = replay(c, m, w, o, d, wsize)
+  if (rp != 0u64) { return rp }
+  if (wsize <= W_HDR && cg(c, C_STAT_REPLAY) == 0u64) {
+    walStart(c, w)
+    return walFlush(c, w, d)
+  }
+  // a log with anything in it: fold it in, and start an empty one
+  val ck = checkpointNow(c, m, w, o, d, false)
+  if (ck != 0u64) { return ck }
+  if (d.devTruncate(hw, W_HDR) != 0u64) { return E_IO }
+  0u64
+}
+
+// Apply the committed transactions of the log. The chain's seed is recomputed from the meta
+// page, so a damaged header loses nothing. The log is read in pieces through `o`; the
+// records are applied without being logged again (the log buffer `w` is not used).
+fun <D: Dev> replay(
+  c: &mut Slice<U64>, m: &mut Bytes, w: &mut Bytes, o: &mut Bytes, d: &mut D, wsize: U64
+): U64 {
+  val hw = cg(c, C_WAL_H)
+  var chain = walHeader(w, cg(c, C_GEN), cg(c, C_LSN))
+  var lsn = cg(c, C_LSN)
+  // what is committed so far
+  var okLsn = lsn
+  var fileAt = W_HDR               // file offset of o[0]
+  var have = 0u64                  // valid bytes in o
+  var pos = 0u64
+  var eof = wsize <= W_HDR
+  var open = false
+  var done = 0u64
+  for (step in 0u64 until 0x4000_0000_0000u64) {
+    if (!eof && have - pos < MAX_REC) {
+      // keep the rest, read on
+      copyDown(o, 0u64, pos, have - pos)
+      fileAt = fileAt + pos
+      have = have - pos
+      pos = 0u64
+      val n = d.devRead(hw, fileAt + have, o.sub(have, o.len - have))
+      if (n == DEV_FAIL) { return E_IO }
+      have = have + n
+      if (n == 0u64 || fileAt + have >= wsize) { eof = true }
+    }
+    val size = recValid(o, pos, have, lsn, chain)
+    if (size == 0u64) {
+      if (eof || have - pos >= MAX_REC) { break }
+    } else {
+      val type = ld8(o, pos + 4u64)
+      val klen = ld16(o, pos + 6u64)
+      val vlen = ld32(o, pos + 8u64)
+      val kp = pos + W_REC
+      chain = ld32(o, pos)
+      lsn = nextLsn(lsn)
+      if (type == R_BEGIN) {
+        if (open || ld64(o, kp) != cg(c, C_TXID) + 1u64) { return E_CORRUPT }
+        val b = replayBegin(c)
+        if (b != 0u64) { return b }
+        open = true
+      } else if (!open) { return E_CORRUPT }
+      else if (type == R_COMMIT) {
+        if (ld64(o, kp) != cg(c, C_WTXID) || ld64(o, kp + 8u64) != cg(c, C_WOPS)) { return E_CORRUPT }
+        val p = txnPublish(c)
+        if (p != 0u64) { return p }
+        open = false
+        okLsn = lsn
+        done = done + 1u64
+        reclaim(c)
+      } else {
+        cs(c, C_LSN, lsn)
+        val r = if (type == R_PUT) { replayPut(c, m, w, d, o, kp, klen, vlen) }
+          else { replayDelete(c, m, w, d, o, kp, klen) }
+        if (isErr(r)) { return r }
+        inc(c, C_WOPS)
+      }
+      pos = pos + size
+    }
+  }
+  if (open) { txnAbort(c) }
+  cs(c, C_LSN, okLsn)
+  cs(c, C_STAT_REPLAY, done)
+  cs(c, C_W_USED, 0u64)
+  0u64
+}
+
+// a transaction that logs nothing
+fun replayBegin(c: &mut Slice<U64>): U64 {
+  cs(c, C_T_LSN, cg(c, C_LSN))
+  cs(c, C_T_CRC, 0u64)
+  cs(c, C_T_END, 0u64)
+  cs(c, C_W_USED, 0u64)
+  cs(c, C_W_BASE, 0u64)
+  cs(c, C_TXN, 1u64)
+  cs(c, C_WROOT, cg(c, C_ROOT))
+  cs(c, C_WHEIGHT, cg(c, C_HEIGHT))
+  cs(c, C_WCOUNT, cg(c, C_COUNT))
+  cs(c, C_WTXID, cg(c, C_TXID) +% 1u64)
+  cs(c, C_WOPS, 0u64)
+  cs(c, C_NLOOSE, 0u64)
+  cs(c, C_NALLOC, 0u64)
+  cs(c, C_NFREED, 0u64)
+  cs(c, C_FINGER, 0u64)
+  0u64
+}
+
+fun <D: Dev> replayPut(
+  c: &mut Slice<U64>, m: &mut Bytes, w: &Bytes, d: &mut D, o: &Bytes, kp: U64, klen: U64, vlen: U64
+): U64 {
+  for (k in 0u64 until RETRIES) {
+    val r = btPut(c, m, o.sub(kp, klen), o.sub(kp + klen, vlen))
+    if (!needs(r)) { return r }
+    val s = serve(c, m, w, d, r)
+    if (s != 0u64) { return s }
+  }
+  E_CACHE
+}
+
+fun <D: Dev> replayDelete(
+  c: &mut Slice<U64>, m: &mut Bytes, w: &Bytes, d: &mut D, o: &Bytes, kp: U64, klen: U64
+): U64 {
+  for (k in 0u64 until RETRIES) {
+    val r = btDelete(c, m, o.sub(kp, klen))
+    if (!needs(r)) { return r }
+    val s = serve(c, m, w, d, r)
+    if (s != 0u64) { return s }
+  }
+  E_CACHE
+}
+
+// Checkpoint and close. An open transaction is rolled back.
+fun <D: Dev> opClose(c: &mut Slice<U64>, m: &mut Bytes, w: &mut Bytes, o: &mut Bytes, d: &mut D): U64 {
+  if (!ready(c)) { return E_ARGS }
+  if (cg(c, C_TXN) != 0u64) { txnAbort(c) }
+  var r = 0u64
+  if (logged(c)) {
+    if (cg(c, C_POISON) == 0u64) {
+      r = opCheckpoint(c, m, w, o, d)
+      if (r == 0u64 && d.devTruncate(cg(c, C_WAL_H), W_HDR) != 0u64) { r = E_IO }
+    }
+    d.devClose(cg(c, C_DB_H))
+    d.devClose(cg(c, C_WAL_H))
+  }
+  cs(c, C_MAGIC, 0u64)
+  r
+}
+
+// ---- the user API ----
+//
+// A `Db` owns its buffers: ctls holds the control block, bufs the cache, the log buffer and
+// the I/O buffer. A call takes them out (moves, no copies) and puts them back, because a
+// call may not borrow two fields of one record for writing.
+
+data Db(val ctls: Buf<Buf<U64>>, val bufs: Buf<Bytes>)
+
+// A range scan: `next` until it answers false, then `key`, `value`.
+data Scan(val cur: Buf<U64>, val hi: Bytes, val key: Bytes, val value: Bytes)
+
+data Options(val maxPages: U64, val frames: U64, val sync: U64, val group: U64, val ckptBytes: U64)
+
+fun defaultOptions(): Options = Options(1_048_576u64, 16_384u64, SYNC_FULL, 1u64, 4_194_304u64)
+
+inline fun Db.takeCtl(&mut this): Buf<U64> = this.ctls.pop() ?: Buf<U64>()
+inline fun Db.takeBuf(&mut this): Bytes = this.bufs.pop() ?: Bytes()
+inline fun Db.give(&mut this, c: Buf<U64>, m: Bytes, w: Bytes, o: Bytes) {
+  this.bufs.push(o)
+  this.bufs.push(w)
+  this.bufs.push(m)
+  this.ctls.push(c)
+}
+inline fun dbOf(c: Buf<U64>, m: Bytes, w: Bytes, o: Bytes): Db {
+  var db = Db(Buf<Buf<U64>>(), Buf<Bytes>())
+  db.give(c, m, w, o)
+  db
+}
+
+inline fun unitOf(r: U64): Result<U64, U64> = if (isErr(r)) { Err(r) } else { Ok(r) }
+
+// Open or create, and recover.
+fun <D: Dev> dbOpen(d: &mut D, path: &Bytes, opt: &Options): Result<Db, U64> {
+  var c = Buf<U64>()
+  c.resize(ctlWords(opt.maxPages, opt.frames), 0u64)
+  var m = Bytes.zeros(cacheBytes(opt.frames))
+  var w = Bytes.zeros(262_144u64)
+  var o = Bytes.zeros(1_048_576u64)
+  val r = opOpen(c, m, w, o, d, path, opt.maxPages, opt.frames, opt.sync, opt.group, opt.ckptBytes)
+  if (r != 0u64) { return Err(r) }
+  Ok(dbOf(c, m, w, o))
+}
+
+// A database in memory only (its operations take any device and do not use it).
+fun dbMemory(maxPages: U64): Result<Db, U64> {
+  var c = Buf<U64>()
+  c.resize(ctlWords(maxPages, maxPages), 0u64)
+  var m = Bytes.zeros(cacheBytes(maxPages))
+  val r = memOpen(c, m, maxPages, maxPages)
+  if (r != 0u64) { return Err(r) }
+  Ok(dbOf(c, m, Bytes.zeros(WAL_MIN), Bytes()))
+}
+
+// `snap`: 0 for the current state, or a snapshot `beginRead` answered.
+fun <D: Dev> Db.get(&mut this, d: &mut D, snap: U64, key: &Bytes): Result<Bytes?, U64> {
+  var c = this.takeCtl()
+  var m = this.takeBuf()
+  var w = this.takeBuf()
+  val r = opGet(c, m, w, d, snap, key)
+  var v = Bytes()
+  if (!isErr(r)) { v.append(m.sub(r >> 16, r & 0xFFFFu64)) }
+  this.bufs.push(w)
+  this.bufs.push(m)
+  this.ctls.push(c)
+  if (r == E_NOT_FOUND) { return Ok(null) }
+  if (isErr(r)) { return Err(r) }
+  Ok(Some(v))
+}
+
+fun <D: Dev> Db.beginWrite(&mut this, d: &mut D): Result<U64, U64> {
+  var c = this.takeCtl()
+  var m = this.takeBuf()
+  var w = this.takeBuf()
+  var o = this.takeBuf()
+  val r = opBegin(c, m, w, d)
+  this.give(c, m, w, o)
+  unitOf(r)
+}
+
+// inside a write transaction: 1 when the key was there
+fun <D: Dev> Db.put(&mut this, d: &mut D, key: &Bytes, value: &Bytes): Result<U64, U64> {
+  var c = this.takeCtl()
+  var m = this.takeBuf()
+  var w = this.takeBuf()
+  var o = this.takeBuf()
+  val r = opPut(c, m, w, d, key, value)
+  this.give(c, m, w, o)
+  unitOf(r)
+}
+
+fun <D: Dev> Db.delete(&mut this, d: &mut D, key: &Bytes): Result<U64, U64> {
+  var c = this.takeCtl()
+  var m = this.takeBuf()
+  var w = this.takeBuf()
+  var o = this.takeBuf()
+  val r = opDelete(c, m, w, d, key)
+  this.give(c, m, w, o)
+  unitOf(r)
+}
+
+fun <D: Dev> Db.commit(&mut this, d: &mut D): Result<U64, U64> {
+  var c = this.takeCtl()
+  var m = this.takeBuf()
+  var w = this.takeBuf()
+  var o = this.takeBuf()
+  val r = opCommit(c, m, w, o, d)
+  this.give(c, m, w, o)
+  unitOf(r)
+}
+
+fun Db.abort(&mut this): Result<U64, U64> {
+  var c = this.takeCtl()
+  val r = txnAbort(c)
+  this.ctls.push(c)
+  unitOf(r)
+}
+
+// commits of a group (SYNC_FULL with `group` > 1) made durable now
+fun <D: Dev> Db.sync(&mut this, d: &mut D): Result<U64, U64> {
+  var c = this.takeCtl()
+  var m = this.takeBuf()
+  var w = this.takeBuf()
+  val r = opSync(c, w, d)
+  this.bufs.push(w)
+  this.bufs.push(m)
+  this.ctls.push(c)
+  unitOf(r)
+}
+
+fun Db.beginRead(&mut this): Result<U64, U64> {
+  var c = this.takeCtl()
+  val r = snapBegin(c)
+  this.ctls.push(c)
+  unitOf(r)
+}
+
+fun Db.endRead(&mut this, snap: U64): Result<U64, U64> {
+  var c = this.takeCtl()
+  val r = snapEnd(c, snap)
+  this.ctls.push(c)
+  unitOf(r)
+}
+
+fun Db.count(&mut this, snap: U64): U64 {
+  var c = this.takeCtl()
+  val r = dbCount(c, snap)
+  this.ctls.push(c)
+  r
+}
+
+// a word of the control block (statistics)
+fun Db.stat(&mut this, i: U64): U64 {
+  var c = this.takeCtl()
+  val r = cg(c, i)
+  this.ctls.push(c)
+  r
+}
+
+fun <D: Dev> Db.checkpoint(&mut this, d: &mut D): Result<U64, U64> {
+  var c = this.takeCtl()
+  var m = this.takeBuf()
+  var w = this.takeBuf()
+  var o = this.takeBuf()
+  val r = opCheckpoint(c, m, w, o, d)
+  this.give(c, m, w, o)
+  unitOf(r)
+}
+
+fun <D: Dev> Db.close(&mut this, d: &mut D): Result<U64, U64> {
+  var c = this.takeCtl()
+  var m = this.takeBuf()
+  var w = this.takeBuf()
+  var o = this.takeBuf()
+  val r = opClose(c, m, w, o, d)
+  this.give(c, m, w, o)
+  unitOf(r)
+}
+
+// Records with lo <= key < hi (no upper bound when `hi` is empty), in key order.
+fun <D: Dev> Db.scan(&mut this, d: &mut D, snap: U64, lo: &Bytes, hi: &Bytes): Result<Scan, U64> {
+  var c = this.takeCtl()
+  var m = this.takeBuf()
+  var w = this.takeBuf()
+  var cur = Buf<U64>()
+  cur.resize(CUR_W, 0u64)
+  val r = opSeek(c, m, w, d, cur, snap, lo)
+  this.bufs.push(w)
+  this.bufs.push(m)
+  this.ctls.push(c)
+  if (isErr(r)) { return Err(r) }
+  var h = Bytes()
+  h.append(hi)
+  Ok(Scan(cur, h, Bytes(), Bytes()))
+}
+
+fun <D: Dev> Db.next(&mut this, d: &mut D, s: &mut Scan): Result<Bool, U64> {
+  var c = this.takeCtl()
+  var m = this.takeBuf()
+  var w = this.takeBuf()
+  var hi = Bytes()
+  hi.append(s.hi)
+  val r = opNext(c, m, w, d, s.cur, hi)
+  if (r == 0u64) {
+    s.key.truncate(0u64)
+    s.value.truncate(0u64)
+    s.key.append(m.sub(s.cur[CUR_KPOS], s.cur[CUR_KLEN]))
+    s.value.append(m.sub(s.cur[CUR_VPOS], s.cur[CUR_VLEN]))
+  }
+  this.bufs.push(w)
+  this.bufs.push(m)
+  this.ctls.push(c)
+  if (r == E_NOT_FOUND) { return Ok(false) }
+  if (isErr(r)) { return Err(r) }
+  Ok(true)
+}
+
+// The committed state's structure (tests): the number of records. The cache must be large
+// enough for the whole tree. `marks`: one word per page id.
+fun <D: Dev> opCheck(c: &mut Slice<U64>, m: &mut Bytes, w: &Bytes, d: &mut D, marks: &mut Slice<U64>): U64 {
+  for (k in 0u64 until RETRIES) {
+    val r = dbCheck(c, m, marks)
+    if (!needs(r)) { return r }
+    val s = serve(c, m, w, d, r)
+    if (s != 0u64) { return s }
+  }
+  E_CACHE
+}
+
+fun <D: Dev> Db.check(&mut this, d: &mut D): U64 {
+  var c = this.takeCtl()
+  var m = this.takeBuf()
+  var w = this.takeBuf()
+  var marks = Buf<U64>()
+  marks.resize(cg(c, C_MAXPAGES), 0u64)
+  val r = opCheck(c, m, w, d, marks)
+  this.bufs.push(w)
+  this.bufs.push(m)
+  this.ctls.push(c)
+  r
+}

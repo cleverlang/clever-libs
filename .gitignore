@@ -1,0 +1,8 @@
+out/
+*.o
+*.a
+*.dSYM/
+.DS_Store
+__pycache__/
+bench/rust/target/
+.lake/

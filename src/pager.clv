@@ -1,0 +1,374 @@
+package cdb
+
+// The control block and the page cache.
+//
+// The caller owns three buffers: the control block `c` (64-bit words), the cache `m`
+// (`frames` pages of 4 KiB, then three scratch pages), and the log buffer. Pages are named
+// by id; `ptab` maps an id to its frame. Committed pages are never changed: a transaction
+// works on copies with new ids, so a page written out early (evicted, or by a checkpoint
+// that a crash interrupts) never touches a page the last checkpoint or a snapshot needs.
+//
+// The core does no I/O. An operation that needs a page that is not cached answers NEED_READ
+// (the id in c[REQ_PID]) before it changed anything; one that must evict a dirty page
+// answers NEED_WRITE. The device layer (db.clv) does the transfer and calls again.
+
+// header words
+const C_MAGIC: U64 = 0u64
+const C_FLAGS: U64 = 1u64
+const C_MAXPAGES: U64 = 2u64
+const C_FRAMES: U64 = 3u64
+const C_NPAGES: U64 = 4u64          // page ids below this one were used at some time
+const C_ROOT: U64 = 5u64            // committed tree
+const C_HEIGHT: U64 = 6u64
+const C_COUNT: U64 = 7u64
+const C_TXID: U64 = 8u64            // last committed transaction
+const C_CKPT_TXID: U64 = 9u64       // the transaction the last checkpoint holds
+const C_LSN: U64 = 10u64            // last log sequence number
+const C_GEN: U64 = 11u64            // checkpoint generation (names the live log)
+const C_TXN: U64 = 12u64            // 1 while a write transaction is open
+const C_WROOT: U64 = 13u64          // the open transaction's tree
+const C_WHEIGHT: U64 = 14u64
+const C_WCOUNT: U64 = 15u64
+const C_WTXID: U64 = 16u64
+const C_WOPS: U64 = 17u64
+const C_OPID: U64 = 18u64           // stamps frames an unfinished operation uses
+const C_HAND: U64 = 19u64           // clock hand
+const C_SLOW: U64 = 20u64           // 1 after a NEED_*: touched frames are stamped
+const C_NFREEFR: U64 = 21u64        // free frames
+const C_NFREE: U64 = 22u64          // free page ids
+const C_MEM_HEAD: U64 = 23u64       // ring of freed pages no checkpoint holds
+const C_MEM_LEN: U64 = 24u64
+const C_DSK_HEAD: U64 = 25u64       // ring of freed pages the last checkpoint holds
+const C_DSK_LEN: U64 = 26u64
+const C_NLOOSE: U64 = 27u64         // pages allocated and freed by the open transaction
+const C_NALLOC: U64 = 28u64         // every id the open transaction allocated
+const C_NFREED: U64 = 29u64         // committed pages the open transaction replaced
+const C_REQ_PID: U64 = 30u64
+const C_REQ_FRAME: U64 = 31u64
+const C_MODSEQ: U64 = 32u64         // bumped by every change of the open transaction's tree
+const C_W_USED: U64 = 33u64         // log buffer: bytes used
+const C_W_BASE: U64 = 34u64         // file offset of the buffer's first byte
+const C_W_CRC: U64 = 35u64          // the chain: CRC of the last record
+const C_T_LSN: U64 = 36u64          // saved at begin, for an abort
+const C_T_CRC: U64 = 37u64
+const C_T_END: U64 = 38u64
+const C_POISON: U64 = 39u64         // a device failure: no further writes
+const C_SYNC: U64 = 40u64           // 0 off, 1 normal, 2 full
+const C_GROUP: U64 = 41u64          // full: commits per sync
+const C_UNSYNCED: U64 = 42u64       // commits not synced yet
+const C_CKPT_BYTES: U64 = 43u64     // checkpoint when the log file is at least this long
+const C_W_HDR: U64 = 44u64          // 1 when the log header of this generation is in place
+const C_FINGER: U64 = 45u64         // pid of the rightmost leaf the open transaction owns, or 0
+const C_STAT_READ: U64 = 46u64
+const C_STAT_WRITE: U64 = 47u64
+const C_STAT_EVICT: U64 = 48u64
+const C_STAT_SYNC: U64 = 49u64
+const C_STAT_CKPT: U64 = 50u64
+const C_STAT_REPLAY: U64 = 51u64    // transactions recovery replayed
+const C_DB_H: U64 = 52u64           // device handles (db.clv)
+const C_WAL_H: U64 = 53u64
+const C_SNAP: U64 = 64u64           // SNAPS snapshots of SNAP_W words: active, root, height, count, txid
+const SNAPS: U64 = 16u64
+const SNAP_W: U64 = 5u64
+const C_HDR: U64 = 192u64
+
+const MAGIC: U64 = 0x3142_4456_4C43_4443u64
+const FLAG_MEM: U64 = 1u64          // no device and no log: every page stays cached
+const NSCRATCH: U64 = 3u64
+const MIN_FRAMES: U64 = 64u64
+const MAX_PAGES: U64 = 0x1000_0000u64
+
+// ptab entries: frame + 1, flags above
+const PT_REF: U64 = 0x1_0000_0000u64
+const PT_DIRTY: U64 = 0x2_0000_0000u64
+const PT_FRAME: U64 = 0xFFFF_FFFFu64
+
+// Regions after the header: ptab, frame page ids, frame stamps, free frames, free ids, the
+// two rings (id and transaction), loose ids, allocated ids, replaced ids.
+inline fun rPtab(): U64 = C_HDR
+inline fun rFpid(c: &Slice<U64>): U64 = C_HDR +% cg(c, C_MAXPAGES)
+inline fun rStamp(c: &Slice<U64>): U64 = rFpid(c) +% cg(c, C_FRAMES)
+inline fun rFreeFr(c: &Slice<U64>): U64 = rStamp(c) +% cg(c, C_FRAMES)
+inline fun rFree(c: &Slice<U64>): U64 = rFreeFr(c) +% cg(c, C_FRAMES)
+inline fun rMem(c: &Slice<U64>): U64 = rFree(c) +% cg(c, C_MAXPAGES)
+inline fun rDsk(c: &Slice<U64>): U64 = rMem(c) +% 2u64 *% cg(c, C_MAXPAGES)
+inline fun rLoose(c: &Slice<U64>): U64 = rDsk(c) +% 2u64 *% cg(c, C_MAXPAGES)
+inline fun rAlloc(c: &Slice<U64>): U64 = rLoose(c) +% cg(c, C_MAXPAGES)
+inline fun rFreed(c: &Slice<U64>): U64 = rAlloc(c) +% cg(c, C_MAXPAGES)
+
+// words of the control block
+fun ctlWords(maxPages: U64, frames: U64): U64 =
+  if (maxPages > MAX_PAGES || frames > MAX_PAGES) { 0u64 }
+  else { C_HDR +% 9u64 *% maxPages +% 3u64 *% frames }
+
+fun cacheBytes(frames: U64): U64 =
+  if (frames > MAX_PAGES) { 0u64 } else { (frames +% NSCRATCH) << 12 }
+
+inline fun inc(c: &mut Slice<U64>, i: U64) { cs(c, i, cg(c, i) +% 1u64) }
+inline fun frameBase(f: U64): U64 = f << 12
+inline fun scratch(c: &Slice<U64>, k: U64): U64 = (cg(c, C_FRAMES) +% k) << 12
+inline fun ptGet(c: &Slice<U64>, pid: U64): U64 =
+  if (pid < cg(c, C_MAXPAGES)) { cg(c, C_HDR +% pid) } else { 0u64 }
+inline fun ptSet(c: &mut Slice<U64>, pid: U64, v: U64) {
+  if (pid < cg(c, C_MAXPAGES)) { cs(c, C_HDR +% pid, v) }
+}
+
+// Set up an empty control block; the cache's contents do not matter.
+fun pagerInit(c: &mut Slice<U64>, m: &Bytes, flags: U64, maxPages: U64, frames: U64): U64 {
+  val words = ctlWords(maxPages, frames)
+  if (words == 0u64 || c.len < words) { return E_ARGS }
+  if (frames < MIN_FRAMES || maxPages < 8u64 || m.len < cacheBytes(frames)) { return E_ARGS }
+  if (flags & FLAG_MEM == FLAG_MEM && frames < maxPages) { return E_ARGS }
+  for (i in 0u64 until C_HDR) { cs(c, i, 0u64) }
+  cs(c, C_FLAGS, flags)
+  cs(c, C_MAXPAGES, maxPages)
+  cs(c, C_FRAMES, frames)
+  // the rings and stacks need no clearing: their lengths are zero
+  for (i in 0u64 until maxPages) { cs(c, C_HDR +% i, 0u64) }
+  val fp = rFpid(c)
+  val ff = rFreeFr(c)
+  for (i in 0u64 until frames) {
+    cs(c, fp +% i, 0u64)
+    cs(c, fp +% frames +% i, 0u64)
+    cs(c, ff +% i, frames -% 1u64 -% i)
+  }
+  cs(c, C_NFREEFR, frames)
+  cs(c, C_NPAGES, 2u64)
+  cs(c, C_OPID, 1u64)
+  cs(c, C_MAGIC, MAGIC)
+  0u64
+}
+
+inline fun ready(c: &Slice<U64>): Bool = c.len >= C_HDR && c[0] == MAGIC
+
+// ---- cache ----
+
+// The byte offset of a cached page plus one, 0 when it is not cached.
+inline fun pageAt(c: &mut Slice<U64>, pid: U64): U64 {
+  val e = ptGet(c, pid)
+  val f = e & PT_FRAME
+  if (f == 0u64) { 0u64 } else {
+    if (e & PT_REF == 0u64) { ptSet(c, pid, e | PT_REF) }
+    if (cg(c, C_SLOW) != 0u64) { cs(c, rStamp(c) +% f -% 1u64, cg(c, C_OPID)) }
+    ((f -% 1u64) << 12) +% 1u64
+  }
+}
+
+// From here until `opDone`, the frames the operation touches are stamped with a new operation
+// id, and stay: every retry finds more of its pages cached.
+inline fun opSlow(c: &mut Slice<U64>) {
+  if (cg(c, C_SLOW) == 0u64) {
+    inc(c, C_OPID)
+    cs(c, C_SLOW, 1u64)
+  }
+}
+
+inline fun needRead(c: &mut Slice<U64>, pid: U64): U64 {
+  if (pid < 2u64 || pid >= cg(c, C_NPAGES)) { E_CORRUPT } else {
+    opSlow(c)
+    cs(c, C_REQ_PID, pid)
+    NEED_READ
+  }
+}
+
+// an operation is over: its frames can be evicted
+inline fun opDone(c: &mut Slice<U64>) {
+  if (cg(c, C_SLOW) != 0u64) {
+    cs(c, C_SLOW, 0u64)
+    inc(c, C_OPID)
+  }
+}
+
+inline fun setDirty(c: &mut Slice<U64>, pid: U64) {
+  val e = ptGet(c, pid)
+  if (e & PT_DIRTY == 0u64) { ptSet(c, pid, e | PT_DIRTY) }
+}
+
+// release the frame of a page (its contents are not needed)
+fun dropPage(c: &mut Slice<U64>, pid: U64) {
+  val f = ptGet(c, pid) & PT_FRAME
+  if (f == 0u64) { return }
+  ptSet(c, pid, 0u64)
+  cs(c, rFpid(c) +% f -% 1u64, 0u64)
+  val n = cg(c, C_NFREEFR)
+  if (n < cg(c, C_FRAMES)) {
+    cs(c, rFreeFr(c) +% n, f -% 1u64)
+    cs(c, C_NFREEFR, n +% 1u64)
+  }
+}
+
+// `need` free frames: 0, NEED_WRITE (write REQ_PID out of REQ_FRAME, then call again) or
+// E_CACHE. Clock with a reference bit; frames stamped by the running operation stay.
+fun ensureFrames(c: &mut Slice<U64>, m: &mut Bytes, need: U64): U64 {
+  val frames = cg(c, C_FRAMES)
+  if (cg(c, C_NFREEFR) >= need) { return 0u64 }
+  if (need > frames) { return E_CACHE }
+  opSlow(c)
+  val fp = rFpid(c)
+  val stamps = rStamp(c)
+  val op = cg(c, C_OPID)
+  val steps = 3u64 *% minU(frames, MAX_PAGES)
+  for (k in 0u64 until steps) {
+    if (cg(c, C_NFREEFR) >= need) { return 0u64 }
+    val h = cg(c, C_HAND)
+    val f = if (h < frames) { h } else { 0u64 }
+    cs(c, C_HAND, f +% 1u64)
+    val pid = cg(c, fp +% f)
+    if (pid != 0u64 && cg(c, stamps +% f) != op) {
+      val e = ptGet(c, pid)
+      if (e & PT_REF != 0u64) { ptSet(c, pid, e ^ PT_REF) }
+      else if (e & PT_DIRTY != 0u64) {
+        if (cg(c, C_FLAGS) & FLAG_MEM == 0u64) {
+          pageStamp(m, frameBase(f), pid)
+          cs(c, C_REQ_PID, pid)
+          cs(c, C_REQ_FRAME, f)
+          cs(c, C_HAND, f)               // it is the next one considered, clean then
+          return NEED_WRITE
+        }
+      } else {
+        dropPage(c, pid)
+        inc(c, C_STAT_EVICT)
+      }
+    }
+  }
+  if (cg(c, C_NFREEFR) >= need) { 0u64 } else { E_CACHE }
+}
+
+// the page REQ_PID was written out
+fun pageWritten(c: &mut Slice<U64>) {
+  val pid = cg(c, C_REQ_PID)
+  val e = ptGet(c, pid)
+  ptSet(c, pid, e & (PT_DIRTY ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+  inc(c, C_STAT_WRITE)
+}
+
+// a frame for `pid` (there is one: ensureFrames), its byte offset plus one; 0 when none
+fun takeFrame(c: &mut Slice<U64>, pid: U64): U64 {
+  val e = ptGet(c, pid) & PT_FRAME
+  if (e != 0u64) { return ((e -% 1u64) << 12) +% 1u64 }
+  val n = cg(c, C_NFREEFR)
+  if (n == 0u64 || pid >= cg(c, C_MAXPAGES)) { return 0u64 }
+  val f = cg(c, rFreeFr(c) +% n -% 1u64)
+  cs(c, C_NFREEFR, n -% 1u64)
+  cs(c, rFpid(c) +% f, pid)
+  cs(c, rStamp(c) +% f, cg(c, C_OPID))
+  ptSet(c, pid, (f +% 1u64) | PT_REF)
+  (f << 12) +% 1u64
+}
+
+// After NEED_READ: the byte offset in the cache to read page REQ_PID to, or NEED_WRITE or
+// E_CACHE first. Then `readDone`.
+fun readFrame(c: &mut Slice<U64>, m: &mut Bytes): U64 {
+  if (!ready(c)) { return E_ARGS }
+  val r = ensureFrames(c, m, 1u64)
+  if (r != 0u64) { return r }
+  val n = cg(c, C_NFREEFR)
+  frameBase(cg(c, rFreeFr(c) +% n -% 1u64))
+}
+
+// the bytes are there: check the page and map it
+fun readDone(c: &mut Slice<U64>, m: &Bytes): U64 {
+  if (!ready(c)) { return E_ARGS }
+  val pid = cg(c, C_REQ_PID)
+  val n = cg(c, C_NFREEFR)
+  if (n == 0u64) { return E_CACHE }
+  if (ptGet(c, pid) & PT_FRAME != 0u64) { return 0u64 }
+  if (!pageValid(m, frameBase(cg(c, rFreeFr(c) +% n -% 1u64)), pid)) { return E_CORRUPT }
+  inc(c, C_STAT_READ)
+  if (takeFrame(c, pid) == 0u64) { E_CACHE } else { 0u64 }
+}
+
+// ---- page ids ----
+
+// push `v` on the stack of `cap` words at `base` whose length is c[len]
+inline fun push(c: &mut Slice<U64>, base: U64, len: U64, cap: U64, v: U64) {
+  val n = cg(c, len)
+  if (n < cap) {
+    cs(c, base +% n, v)
+    cs(c, len, n +% 1u64)
+  }
+}
+
+inline fun ringPush(c: &mut Slice<U64>, base: U64, head: U64, len: U64, pid: U64, txid: U64) {
+  val cap = cg(c, C_MAXPAGES)
+  val n = cg(c, len)
+  if (n < cap) {
+    val k = cg(c, head) +% n
+    val at = base +% 2u64 *% (if (k >= cap) { k -% cap } else { k })
+    cs(c, at, pid)
+    cs(c, at +% 1u64, txid)
+    cs(c, len, n +% 1u64)
+  }
+}
+
+// move ids whose transaction is <= `upTo` from a ring to the free stack
+fun ringReclaim(c: &mut Slice<U64>, base: U64, head: U64, len: U64, upTo: U64) {
+  val cap = cg(c, C_MAXPAGES)
+  val n0 = minU(cg(c, len), MAX_PAGES)
+  for (k in 0u64 until n0) {
+    val h = cg(c, head)
+    val at = base +% 2u64 *% h
+    if (cg(c, at +% 1u64) > upTo) { return }
+    val pid = cg(c, at)
+    dropPage(c, pid)
+    push(c, rFree(c), C_NFREE, cap, pid)
+    cs(c, head, if (h +% 1u64 >= cap) { 0u64 } else { h +% 1u64 })
+    cs(c, len, cg(c, len) -% 1u64)
+  }
+}
+
+// the oldest transaction a snapshot still reads (the last committed one without snapshots)
+fun oldestSnapshot(c: &Slice<U64>): U64 {
+  var o = cg(c, C_TXID)
+  for (k in 0u64 until upTo(c, SNAPS)) {
+    val b = C_SNAP +% k *% SNAP_W
+    if (cg(c, b) != 0u64 && cg(c, b +% 4u64) < o) { o = cg(c, b +% 4u64) }
+  }
+  o
+}
+
+// A page freed by transaction T can be used again when every snapshot is of T or later and
+// no checkpoint that a crash would return to holds it.
+fun reclaim(c: &mut Slice<U64>) {
+  val o = oldestSnapshot(c)
+  ringReclaim(c, rMem(c), C_MEM_HEAD, C_MEM_LEN, o)
+  ringReclaim(c, rDsk(c), C_DSK_HEAD, C_DSK_LEN, minU(o, cg(c, C_CKPT_TXID)))
+}
+
+// page ids the open transaction can still allocate
+fun idsLeft(c: &Slice<U64>): U64 =
+  cg(c, C_NLOOSE) +% cg(c, C_NFREE) +% (cg(c, C_MAXPAGES) -% minU(cg(c, C_NPAGES), cg(c, C_MAXPAGES)))
+
+// a page id for the open transaction, 0 when the database is full
+fun allocPid(c: &mut Slice<U64>): U64 {
+  val l = cg(c, C_NLOOSE)
+  if (l > 0u64) {
+    cs(c, C_NLOOSE, l -% 1u64)
+    return cg(c, rLoose(c) +% l -% 1u64)
+  }
+  val cap = cg(c, C_MAXPAGES)
+  val n = cg(c, C_NFREE)
+  var pid = 0u64
+  if (n > 0u64) {
+    cs(c, C_NFREE, n -% 1u64)
+    pid = cg(c, rFree(c) +% n -% 1u64)
+  } else {
+    val np = cg(c, C_NPAGES)
+    if (np >= cap) { return 0u64 }
+    cs(c, C_NPAGES, np +% 1u64)
+    pid = np
+  }
+  push(c, rAlloc(c), C_NALLOC, cap, pid)
+  pid
+}
+
+// the open transaction no longer uses page `pid`, created by transaction `born`
+fun freePid(c: &mut Slice<U64>, pid: U64, born: U64) {
+  val cap = cg(c, C_MAXPAGES)
+  if (born == cg(c, C_WTXID)) {
+    dropPage(c, pid)
+    push(c, rLoose(c), C_NLOOSE, cap, pid)
+  } else {
+    push(c, rFreed(c), C_NFREED, cap, pid | (if (born > cg(c, C_CKPT_TXID)) { 0u64 } else { PT_DIRTY }))
+  }
+}

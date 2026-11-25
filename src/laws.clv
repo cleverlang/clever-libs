@@ -1,0 +1,273 @@
+package cdb
+
+// Laws of the engine's arithmetic, proven by the Clever kernel (`clever prove`: bit-blasting
+// to SAT, the LRAT certificate checked by a checker proven in Lean; no axiom, no `sorry`).
+// They are about the functions the engine calls, not about copies of them. What they do not
+// cover (whole operations over pages in memory) is tested: docs/DESIGN.md.
+
+// ---- page layout ----
+
+// slots do not overlap
+law slots_disjoint(i: U64, j: U64):
+  !(i < j && j <= MAX_SLOTS) || slotOff(i) +% 8u64 <= slotOff(j)
+  proof by bv(timeout = 40)
+
+// in a valid page every slot lies between the header and the cell area
+law slot_in_bounds(i: U64, n: U64, cell: U64):
+  !(i < n && n <= MAX_SLOTS && slotOff(n) <= cell && cell <= PAGE) ||
+    (slotOff(i) >= HDR && slotOff(i) +% 8u64 <= cell && slotOff(i) +% 8u64 <= PAGE)
+  proof by bv(timeout = 40)
+
+// the gap is exactly the bytes between them
+law gap_exact(n: U64, cell: U64):
+  !(n <= MAX_SLOTS && slotOff(n) <= cell && cell <= PAGE) || slotOff(n) +% gapOf(n, cell) == cell
+  proof by bv(timeout = 40)
+
+// adding a cell that fits the gap keeps slots and cells apart, and the new cell below the old
+law insert_keeps_apart(n: U64, cell: U64, size: U64):
+  !(n < MAX_SLOTS && cell <= PAGE && size >= 2u64 && size <= PAGE && gapOf(n, cell) >= size +% 8u64) ||
+    (slotOff(n +% 1u64) <= cell -% size && cell -% size <= cell && cell -% size < PAGE)
+  proof by bv(timeout = 40)
+
+// the engine's 16-bit rounding of the new cell start changes nothing: cells stay even
+law cell_top_exact(cell: U64, size: U64):
+  !(cell <= PAGE && size <= cell && cell & 1u64 == 0u64 && size & 1u64 == 0u64) ||
+    ((cell -% size) & 0xFFFEu64) == cell -% size
+  proof by bv(timeout = 40)
+
+law even_rounds_up(x: U64):
+  !(x <= PAGE) || (even(x) >= x && even(x) <= x +% 1u64 && even(x) & 1u64 == 0u64)
+  proof by bv(timeout = 40)
+
+// a leaf cell holds its length field, key and value
+law leaf_cell_holds(k: U64, v: U64):
+  !(k <= MAX_KV && v <= MAX_KV) || leafCell(k, v) >= 2u64 +% k +% v
+  proof by bv(timeout = 40)
+
+// four of the largest cells and their slots fit a page: a split always has room
+law four_leaf_cells(k: U64, v: U64):
+  !(k <= MAX_KEY && v <= MAX_KV && k +% v <= MAX_KV) || 4u64 *% (leafCell(k, v) +% 8u64) <= CAP
+  proof by bv(timeout = 40)
+
+law four_inner_cells(k: U64):
+  !(k <= MAX_KEY) || 4u64 *% (innerCell(k) +% 8u64) <= CAP
+  proof by bv(timeout = 40)
+
+// the split loop: a cell joins the left page only below half, so both halves fit
+law split_left_fits(used: U64, size: U64, sum: U64, next: U64):
+  !(used <= CAP && size <= 1010u64 && next <= 1010u64 && sum < ((used +% size) >> 1)) ||
+    sum +% next <= CAP
+  proof by bv(timeout = 40)
+
+law split_right_fits(used: U64, size: U64, sum: U64):
+  !(used <= CAP && size <= 1010u64 && sum >= ((used +% size) >> 1) && sum <= used +% size) ||
+    (used +% size) -% sum <= CAP
+  proof by bv(timeout = 40)
+
+// a page below the merge threshold and another one: the two halves of a redistribution fit
+law redistribute_fits(a: U64, b: U64, sep: U64, sum: U64, next: U64):
+  !(a < MIN_FILL && b <= CAP && sep <= 268u64 && next <= 1010u64 && sum < ((a +% b +% sep) >> 1)) ||
+    sum +% next <= CAP
+  proof by bv(timeout = 40)
+
+// ---- slots ----
+
+law slot_roundtrip(off: U64, klen: U64, head: U64):
+  !(off < 65536u64 && klen < 65536u64 && head < 0x1_0000_0000u64) ||
+    (slotKeyOff(makeSlot(off, klen, head)) == off && slotKlen(makeSlot(off, klen, head)) == klen &&
+      slotHead(makeSlot(off, klen, head)) == head)
+  proof by bv(timeout = 40)
+
+// replacing the head (rehead) keeps the cell
+law slot_rehead(s: U64, h: U64):
+  !(h < 0x1_0000_0000u64) ||
+    (slotKeyOff((s & 0xFFFF_FFFFu64) | (h << 32)) == slotKeyOff(s) &&
+      slotKlen((s & 0xFFFF_FFFFu64) | (h << 32)) == slotKlen(s) &&
+      slotHead((s & 0xFFFF_FFFFu64) | (h << 32)) == h)
+  proof by bv(timeout = 40)
+
+// a search result: one past the separator when it is equal, else the first greater one
+law child_index(i: U64):
+  !(i <= MAX_SLOTS) || (childIndex(i) == i && childIndex(i | FOUND) == i +% 1u64)
+  proof by bv(timeout = 40)
+
+// ---- key order ----
+
+law byte_swap_involution(x: U64): be64(be64(x)) == x
+  proof by bv(timeout = 40)
+
+law be64_injective(x: U64, y: U64): be64(x) != be64(y) || x == y
+  proof by bv(timeout = 40)
+
+// Comparing two little-endian loads as big-endian numbers is comparing the bytes in order.
+inline fun byteAt(x: U64, k: U64): U64 = (x >> (8u64 *% k & 63u64)) & 255u64
+inline fun lexFrom(x: U64, y: U64, k: U64, rest: Bool): Bool =
+  if (byteAt(x, k) != byteAt(y, k)) { byteAt(x, k) < byteAt(y, k) } else { rest }
+fun lexLess8(x: U64, y: U64): Bool =
+  lexFrom(x, y, 0u64, lexFrom(x, y, 1u64, lexFrom(x, y, 2u64, lexFrom(x, y, 3u64, lexFrom(x, y, 4u64,
+    lexFrom(x, y, 5u64, lexFrom(x, y, 6u64, lexFrom(x, y, 7u64, false))))))))
+
+law word_order_is_byte_order(x: U64, y: U64): (be64(x) < be64(y)) == lexLess8(x, y)
+  proof by bv(timeout = 40)
+
+law head_is_top_half(x: U64): be32(x & 0xFFFF_FFFFu64) == be64(x) >> 32
+  proof by bv(timeout = 40)
+
+// Keys of at most eight bytes as zero-padded big-endian words with their length: the order
+// cmpBytes decides by (word first, then length) is total, antisymmetric and transitive.
+inline fun pad8(x: U64, n: U64): U64 =
+  if (n == 0u64) { 0u64 } else if (n >= 8u64) { x } else { x & ~(0xFFFF_FFFF_FFFF_FFFFu64 >> ((8u64 *% n) & 63u64)) }
+inline fun keyLess(x: U64, a: U64, y: U64, b: U64): Bool =
+  pad8(x, a) < pad8(y, b) || (pad8(x, a) == pad8(y, b) && a < b)
+
+law key_order_irreflexive(x: U64, a: U64): !keyLess(x, a, x, a)
+  proof by bv(timeout = 40)
+
+law key_order_asymmetric(x: U64, a: U64, y: U64, b: U64):
+  !(keyLess(x, a, y, b) && keyLess(y, b, x, a))
+  proof by bv(timeout = 40)
+
+law key_order_total(x: U64, a: U64, y: U64, b: U64):
+  !(a <= 8u64 && b <= 8u64) || keyLess(x, a, y, b) || keyLess(y, b, x, a) ||
+    (a == b && pad8(x, a) == pad8(y, b))
+  proof by bv(timeout = 40)
+
+law key_order_transitive(x: U64, a: U64, y: U64, b: U64, z: U64, c: U64):
+  !(keyLess(x, a, y, b) && keyLess(y, b, z, c)) || keyLess(x, a, z, c)
+  proof by bv(timeout = 40)
+
+// The head decides when heads differ: the four-byte zero-padded prefixes order the keys.
+law head_order(x: U64, a: U64, y: U64, b: U64):
+  !(a <= 8u64 && b <= 8u64 && (pad8(x, a) >> 32) < (pad8(y, b) >> 32)) || keyLess(x, a, y, b)
+  proof by bv(timeout = 40)
+
+// and a smaller key never has a greater head
+law head_monotone(x: U64, a: U64, y: U64, b: U64):
+  !keyLess(x, a, y, b) || (pad8(x, a) >> 32) <= (pad8(y, b) >> 32)
+  proof by bv(timeout = 40)
+
+// binary search: the halving step stays inside the range and gets smaller
+law search_step(base: U64, size: U64, n: U64):
+  !(size > 1u64 && n <= MAX_SLOTS && base <= n && size <= n -% base) ||
+    (base +% (size >> 1) -% 1u64 < n && size -% (size >> 1) < size && size -% (size >> 1) >= 1u64 &&
+      size -% (size >> 1) <= n -% (base +% (size >> 1)))
+  proof by bv(timeout = 40)
+
+// ---- log records ----
+
+law rec_aligned(k: U64, v: U64):
+  !(k <= MAX_KEY && v <= MAX_KV) || recSize(k, v) & 7u64 == 0u64
+  proof by bv(timeout = 40)
+
+law rec_holds(k: U64, v: U64):
+  !(k <= MAX_KEY && v <= MAX_KV) ||
+    (recSize(k, v) >= W_REC +% k +% v && recSize(k, v) < W_REC +% k +% v +% 8u64)
+  proof by bv(timeout = 40)
+
+law rec_bounded(k: U64, v: U64):
+  !(k <= MAX_KEY && v <= MAX_KV && k +% v <= MAX_KV) || (recSize(k, v) >= 24u64 && recSize(k, v) <= MAX_REC)
+  proof by bv(timeout = 40)
+
+// a record ends after it starts and before the next one: no two overlap, replay advances
+law rec_advances(at: U64, k: U64, v: U64):
+  !(k <= MAX_KEY && v <= MAX_KV && at <= 0x7FFF_FFFF_FFFF_0000u64) || at +% recSize(k, v) > at
+  proof by bv(timeout = 40)
+
+law lsn_increases(l: U64): l == 0xFFFF_FFFF_FFFF_FFFFu64 || nextLsn(l) > l
+  proof by bv(timeout = 40)
+
+law lsn_injective(a: U64, b: U64): nextLsn(a) != nextLsn(b) || a == b
+  proof by bv(timeout = 40)
+
+// replay accepts the successor of a sequence number and nothing else
+law lsn_no_gap(l: U64, x: U64):
+  !(x == nextLsn(l) && l != 0xFFFF_FFFF_FFFF_FFFFu64) || (x > l && x -% l == 1u64)
+  proof by bv(timeout = 40)
+
+// type and key length share a word of the record
+law rec_word_roundtrip(type: U64, klen: U64):
+  !(type < 256u64 && klen <= MAX_KEY) ||
+    (((type | (klen << 16)) & 255u64) == type && (((type | (klen << 16)) >> 16) & 0xFFFFu64) == klen &&
+      (type | (klen << 16)) < 0x1_0000_0000u64)
+  proof by bv(timeout = 40)
+
+// ---- checkpoints ----
+
+// consecutive generations use different meta slots
+law meta_slots_alternate(g: U64): ((g +% 1u64) & 1u64) != (g & 1u64)
+  proof by bv(timeout = 40)
+
+// page ids and frames in one table word
+law ptab_roundtrip(f: U64):
+  !(f < MAX_PAGES) ||
+    (((f +% 1u64) | PT_REF | PT_DIRTY) & PT_FRAME) -% 1u64 == f
+  proof by bv(timeout = 40)
+
+law ptab_clean(e: U64):
+  (e & (PT_DIRTY ^ 0xFFFF_FFFF_FFFF_FFFFu64)) & PT_DIRTY == 0u64 &&
+    (e & (PT_DIRTY ^ 0xFFFF_FFFF_FFFF_FFFFu64)) & PT_FRAME == e & PT_FRAME
+  proof by bv(timeout = 40)
+
+// the frames' bytes: distinct frames do not overlap, all inside the cache, scratch after them
+law frames_disjoint(f: U64, g: U64):
+  !(f < g && g < MAX_PAGES) || frameBase(f) +% PAGE <= frameBase(g)
+  proof by bv(timeout = 40)
+
+law frame_in_cache(f: U64, frames: U64):
+  !(f < frames && frames <= MAX_PAGES) ||
+    (frameBase(f) +% PAGE <= frames << 12 && frameBase(f) +% PAGE <= cacheBytes(frames))
+  proof by bv(timeout = 40)
+
+// every position answer (position << 16 | length) is below the error codes
+law answer_not_error(pos: U64, n: U64):
+  !(pos <= cacheBytes(MAX_PAGES) && n < 65536u64) ||
+    (!isErr((pos << 16) | n) && ((pos << 16) | n) >> 16 == pos && ((pos << 16) | n) & 0xFFFFu64 == n)
+  proof by bv(timeout = 40)
+
+// the snapshot table stays inside the header of the control block
+law snapshot_table_fits(k: U64):
+  !(k < SNAPS) || (C_SNAP +% k *% SNAP_W +% 4u64 < C_HDR && C_SNAP +% k *% SNAP_W >= C_DB_H +% 2u64)
+  proof by bv(timeout = 40)
+
+// ---- CRC32C ----
+
+// one bit: linear, and invertible: no two registers collide
+law crc_shift_linear(a: U32, b: U32): crcShift(a ^ b) == (crcShift(a) ^ crcShift(b))
+  proof by bv(timeout = 40)
+
+law crc_shift_injective(a: U32, b: U32): crcShift(a) != crcShift(b) || a == b
+  proof by bv(timeout = 40)
+
+law crc_step_injective(a: U32, b: U32): crcByteSpec(a) != crcByteSpec(b) || a == b
+  proof by bv(timeout = 40)
+
+// the table-driven step is the definition, given the table (next law)
+law crc_step_decomposes(s: U32): crcByteSpec(s) == ((s >> 8u32) ^ crcByteSpec(s & 0xFFu32))
+  proof by bv(timeout = 40)
+
+// every entry of the eight rows: the register after its byte and k zero bytes
+fun crcTableOk(): Bool {
+  for (b in 0u64 until 256u64) {
+    var c = crcByteSpec(b.truncU32())
+    if (CRC_T[b] != c) { return false }
+    for (k in 1u64 until 8u64) {
+      c = crcByteSpec(c)
+      if (CRC_T[k * 256u64 + b] != c) { return false }
+    }
+  }
+  true
+}
+law crc_table_is_spec(): crcTableOk()
+  proof by decide
+
+// the check value of the standard (RFC 3720): crc32c("123456789") = 0xE3069283, and the
+// eight-byte step against eight one-byte steps
+law crc_check_value(): crc32c(b"123456789", 0u64, 9u64) == 0xE306_9283u64
+  proof by decide
+
+fun crcBytewise(c0: U32, w: U64): U32 {
+  var c = c0
+  for (k in 0u64 until 8u64) { c = crcByte(c ^ ((w >> (8u64 * k)) & 255u64).truncU32()) }
+  c
+}
+law crc_word_is_bytes(c: U32, w: U64): crcWord(c, w) == crcBytewise(c, w)

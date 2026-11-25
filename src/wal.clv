@@ -1,0 +1,134 @@
+package cdb
+
+// The write-ahead log. A file header of 32 bytes, then records back to back.
+//
+//   header   magic u64, generation u64, first lsn u64, crc u32 of those 24 bytes, zero u32
+//   record   0  crc   u32   CRC32C of bytes 4..size, seeded with the previous record's crc
+//            4  type  u8    BEGIN, PUT, DEL, COMMIT
+//            5  -     u8
+//            6  klen  u16
+//            8  vlen  u32
+//           12  lsn   u64   the previous record's plus one
+//           20  key, value, zeros to a multiple of 8
+//
+// The crc chain starts at the header's crc, so a record is valid only after exactly the
+// records before it, in this generation: left-overs of an older log or of an aborted
+// transaction cannot follow new records. The log counts only when its generation is the
+// newest checkpoint's. BEGIN's value is the transaction id, COMMIT's the id and the number
+// of operations.
+
+const W_HDR: U64 = 32u64
+const W_REC: U64 = 20u64
+const W_MAGIC: U64 = 0x314C_4157_4244_4C43u64
+const R_BEGIN: U64 = 1u64
+const R_PUT: U64 = 2u64
+const R_DEL: U64 = 3u64
+const R_COMMIT: U64 = 4u64
+const MAX_REC: U64 = 1280u64          // recSize of the largest record, rounded up
+const WAL_MIN: U64 = 4096u64          // the least log buffer
+
+inline fun recSize(klen: U64, vlen: U64): U64 = (W_REC +% klen +% vlen +% 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+inline fun nextLsn(lsn: U64): U64 = lsn +% 1u64
+
+// the 32 header bytes at w[0 ..], the chain's first crc as the answer
+fun walHeader(w: &mut Bytes, gen: U64, lsn: U64): U64 {
+  st64(w, 0u64, W_MAGIC)
+  st64(w, 8u64, gen)
+  st64(w, 16u64, lsn)
+  val k = crc32c(w, 0u64, 24u64)
+  st64(w, 24u64, k)
+  k
+}
+
+// The chain's first crc when the header at w[0 ..] is of generation `gen`, else E_CORRUPT.
+fun walHeaderValid(w: &Bytes, gen: U64): U64 {
+  if (w.len < W_HDR || ld64(w, 0u64) != W_MAGIC || ld64(w, 8u64) != gen) { return E_CORRUPT }
+  val k = crc32c(w, 0u64, 24u64)
+  if (ld64(w, 24u64) == k) { k } else { E_CORRUPT }
+}
+
+// A record at w[at ..] (there is room): its crc.
+fun recWrite(
+  w: &mut Bytes, at: U64, type: U64, lsn: U64, chain: U64, key: &Bytes, value: &Bytes
+): U64 {
+  val size = recSize(key.len, value.len)
+  if (at > w.len || w.len - at < size || size < 24u64) { return 0u64 }
+  // the last word first: the padding
+  st64(w, at +% size -% 8u64, 0u64)
+  st32(w, at +% 4u64, type | (key.len << 16))
+  st32(w, at +% 8u64, value.len)
+  st64(w, at +% 12u64, lsn)
+  copyIn(w, at +% W_REC, key, 0u64, key.len)
+  copyIn(w, at +% W_REC +% key.len, value, 0u64, value.len)
+  val k = crc32cSeeded(chain, w, at +% 4u64, size -% 4u64)
+  st32(w, at, k)
+  k
+}
+
+// The size of the valid record at w[at .. end) that follows (`lsn`, `chain`), 0 when there
+// is none.
+fun recValid(w: &Bytes, at: U64, end: U64, lsn: U64, chain: U64): U64 {
+  if (end > w.len || at > end || end - at < W_REC) { return 0u64 }
+  val type = ld8(w, at +% 4u64)
+  val klen = ld16(w, at +% 6u64)
+  val vlen = ld32(w, at +% 8u64)
+  if (type < R_BEGIN || type > R_COMMIT || klen > MAX_KEY || vlen > MAX_KV) { return 0u64 }
+  if (klen +% vlen > MAX_KV) { return 0u64 }
+  val size = recSize(klen, vlen)
+  if (end - at < size) { return 0u64 }
+  if (ld64(w, at +% 12u64) != nextLsn(lsn)) { return 0u64 }
+  if (ld32(w, at) != crc32cSeeded(chain, w, at +% 4u64, size -% 4u64)) { return 0u64 }
+  if (type == R_BEGIN && (klen != 0u64 || vlen != 8u64)) { return 0u64 }
+  if (type == R_COMMIT && (klen != 0u64 || vlen != 16u64)) { return 0u64 }
+  size
+}
+
+// ---- the log of the open database ----
+
+inline fun logged(c: &Slice<U64>): Bool = cg(c, C_FLAGS) & FLAG_MEM == 0u64
+
+// file offset of the log's end
+inline fun walEnd(c: &Slice<U64>): U64 = cg(c, C_W_BASE) +% cg(c, C_W_USED)
+
+// Room for `size` more bytes in the buffer, or NEED_WAL.
+inline fun walRoom(c: &Slice<U64>, w: &Bytes, size: U64): U64 {
+  val used = cg(c, C_W_USED)
+  if (used <= w.len && w.len - used >= size) { 0u64 } else { NEED_WAL }
+}
+
+// Append a record (there is room).
+inline fun walAppend(c: &mut Slice<U64>, w: &mut Bytes, type: U64, key: &Bytes, value: &Bytes) {
+  val lsn = nextLsn(cg(c, C_LSN))
+  cs(c, C_LSN, lsn)
+  if (logged(c)) {
+    val used = cg(c, C_W_USED)
+    cs(c, C_W_CRC, recWrite(w, used, type, lsn, cg(c, C_W_CRC), key, value))
+    cs(c, C_W_USED, used +% recSize(key.len, value.len))
+  }
+}
+
+// Start the log of the current generation: its header becomes the first bytes to write.
+fun walStart(c: &mut Slice<U64>, w: &mut Bytes) {
+  cs(c, C_W_CRC, walHeader(w, cg(c, C_GEN), cg(c, C_LSN)))
+  cs(c, C_W_BASE, 0u64)
+  cs(c, C_W_USED, W_HDR)
+}
+
+// the buffer's bytes were written at C_W_BASE
+fun walFlushed(c: &mut Slice<U64>) {
+  cs(c, C_W_BASE, walEnd(c))
+  cs(c, C_W_USED, 0u64)
+}
+
+// An aborted transaction's records leave the log.
+fun walRollback(c: &mut Slice<U64>) {
+  val end = cg(c, C_T_END)
+  val base = cg(c, C_W_BASE)
+  cs(c, C_LSN, cg(c, C_T_LSN))
+  cs(c, C_W_CRC, cg(c, C_T_CRC))
+  if (end >= base) { cs(c, C_W_USED, end -% base) }
+  else {
+    cs(c, C_W_BASE, end)
+    cs(c, C_W_USED, 0u64)
+  }
+}

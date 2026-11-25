@@ -1,0 +1,93 @@
+package cdb
+
+// The C and WebAssembly ABI of the core: a pure state machine over the caller's buffers.
+// Every export is @noabort(strict): no trap, no allocation, no recursion, no host call.
+//
+//   ctl    64-bit words, at least clever_db_ctl_words(max_pages, frames)
+//   cache  bytes, at least clever_db_cache_bytes(frames)
+//   wal    the log buffer, at least 4096 bytes
+//
+// An in-memory database needs nothing else. A database on a device answers CDB_NEED_READ,
+// CDB_NEED_WRITE and CDB_NEED_WAL; src/db.clv is the device layer.
+
+@noabort(strict)
+export fun clever_db_ctl_words(maxPages: U64, frames: U64): U64 = ctlWords(maxPages, frames)
+
+@noabort(strict)
+export fun clever_db_cache_bytes(frames: U64): U64 = cacheBytes(frames)
+
+@noabort(strict)
+export fun clever_db_mem_open(ctl: &mut Slice<U64>, cache: &mut Bytes, maxPages: U64, frames: U64): U64 =
+  memOpen(ctl, cache, maxPages, frames)
+
+// the value's position in the cache << 16 | its length
+@noabort(strict)
+export fun clever_db_get(ctl: &mut Slice<U64>, cache: &Bytes, snap: U64, key: &Bytes): U64 =
+  dbGet(ctl, cache, snap, key)
+
+@noabort(strict)
+export fun clever_db_count(ctl: &Slice<U64>, snap: U64): U64 = dbCount(ctl, snap)
+
+@noabort(strict)
+export fun clever_db_begin_read(ctl: &mut Slice<U64>): U64 = snapBegin(ctl)
+
+@noabort(strict)
+export fun clever_db_end_read(ctl: &mut Slice<U64>, snap: U64): U64 = snapEnd(ctl, snap)
+
+@noabort(strict)
+export fun clever_db_begin_write(ctl: &mut Slice<U64>, wal: &mut Bytes): U64 = txnBegin(ctl, wal)
+
+@noabort(strict)
+export fun clever_db_put(
+  ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &mut Bytes, key: &Bytes, value: &Bytes
+): U64 = txnPut(ctl, cache, wal, key, value)
+
+@noabort(strict)
+export fun clever_db_delete(ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &mut Bytes, key: &Bytes): U64 =
+  txnDelete(ctl, cache, wal, key)
+
+// commit, in the two steps the device layer needs; in memory just call both
+@noabort(strict)
+export fun clever_db_prepare(ctl: &mut Slice<U64>, wal: &mut Bytes): U64 = txnPrepare(ctl, wal)
+
+@noabort(strict)
+export fun clever_db_publish(ctl: &mut Slice<U64>): U64 = txnPublish(ctl)
+
+@noabort(strict)
+export fun clever_db_rollback(ctl: &mut Slice<U64>): U64 = txnAbort(ctl)
+
+@noabort(strict)
+export fun clever_db_scan_seek(
+  ctl: &mut Slice<U64>, cache: &Bytes, cur: &mut Slice<U64>, snap: U64, lo: &Bytes
+): U64 = scanSeek(ctl, cache, cur, snap, lo)
+
+@noabort(strict)
+export fun clever_db_scan_next(
+  ctl: &mut Slice<U64>, cache: &Bytes, cur: &mut Slice<U64>, hi: &Bytes
+): U64 = scanNext(ctl, cache, cur, hi)
+
+@noabort(strict)
+export fun clever_db_scan_batch(
+  ctl: &mut Slice<U64>, cache: &Bytes, cur: &mut Slice<U64>, hi: &Bytes, out: &mut Slice<U64>
+): U64 = scanBatch(ctl, cache, cur, hi, out)
+
+@noabort(strict)
+export fun clever_db_check(ctl: &mut Slice<U64>, cache: &mut Bytes, marks: &mut Slice<U64>): U64 =
+  dbCheck(ctl, cache, marks)
+
+@noabort(strict)
+export fun clever_db_crc32c(b: &Bytes): U64 = crc32c(b, 0u64, b.len)
+
+// ---- the pieces of the device layer, for hosts that write their own ----
+
+@noabort(strict)
+export fun clever_db_read_frame(ctl: &mut Slice<U64>, cache: &mut Bytes): U64 = readFrame(ctl, cache)
+
+@noabort(strict)
+export fun clever_db_read_done(ctl: &mut Slice<U64>, cache: &Bytes): U64 = readDone(ctl, cache)
+
+@noabort(strict)
+export fun clever_db_page_written(ctl: &mut Slice<U64>) { pageWritten(ctl) }
+
+@noabort(strict)
+export fun clever_db_wal_flushed(ctl: &mut Slice<U64>) { walFlushed(ctl) }

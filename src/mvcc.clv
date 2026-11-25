@@ -1,0 +1,416 @@
+package cdb
+
+// Transactions, snapshots, checkpoints. One writer at a time. A snapshot is a committed
+// root: the pages below it are immutable and stay until no snapshot needs them.
+
+// ---- reads ----
+
+// `snap`: 0 the open transaction's tree (the committed one without a transaction), k the
+// snapshot k - 1. The root page id, 0 when there is no such snapshot.
+inline fun rootOf(c: &Slice<U64>, snap: U64): U64 =
+  if (snap == 0u64) { if (cg(c, C_TXN) != 0u64) { cg(c, C_WROOT) } else { cg(c, C_ROOT) } }
+  else if (snap <= SNAPS && cg(c, C_SNAP +% (snap -% 1u64) *% SNAP_W) != 0u64) {
+    cg(c, C_SNAP +% (snap -% 1u64) *% SNAP_W +% 1u64)
+  } else { 0u64 }
+
+fun dbGet(c: &mut Slice<U64>, m: &Bytes, snap: U64, key: &Bytes): U64 {
+  if (!ready(c)) { return E_ARGS }
+  val root = rootOf(c, snap)
+  if (root == 0u64) { return E_BAD_SNAPSHOT }
+  btGet(c, m, root, key)
+}
+
+// the number of records
+fun dbCount(c: &Slice<U64>, snap: U64): U64 {
+  if (snap == 0u64) { return if (cg(c, C_TXN) != 0u64) { cg(c, C_WCOUNT) } else { cg(c, C_COUNT) } }
+  if (snap > SNAPS) { return E_BAD_SNAPSHOT }
+  val b = C_SNAP +% (snap -% 1u64) *% SNAP_W
+  if (cg(c, b) == 0u64) { E_BAD_SNAPSHOT } else { cg(c, b +% 3u64) }
+}
+
+// A snapshot of the last committed state: its number (1 ..), or E_SNAPSHOTS.
+fun snapBegin(c: &mut Slice<U64>): U64 {
+  if (!ready(c)) { return E_ARGS }
+  for (k in 0u64 until upTo(c, SNAPS)) {
+    val b = C_SNAP +% k *% SNAP_W
+    if (cg(c, b) == 0u64) {
+      cs(c, b, 1u64)
+      cs(c, b +% 1u64, cg(c, C_ROOT))
+      cs(c, b +% 2u64, cg(c, C_HEIGHT))
+      cs(c, b +% 3u64, cg(c, C_COUNT))
+      cs(c, b +% 4u64, cg(c, C_TXID))
+      return k +% 1u64
+    }
+  }
+  E_SNAPSHOTS
+}
+
+fun snapEnd(c: &mut Slice<U64>, snap: U64): U64 {
+  if (snap == 0u64 || snap > SNAPS) { return E_BAD_SNAPSHOT }
+  val b = C_SNAP +% (snap -% 1u64) *% SNAP_W
+  if (cg(c, b) == 0u64) { return E_BAD_SNAPSHOT }
+  cs(c, b, 0u64)
+  0u64
+}
+
+fun scanSeek(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, snap: U64, lo: &Bytes): U64 {
+  if (!ready(c) || cur.len < CUR_W) { return E_ARGS }
+  val root = rootOf(c, snap)
+  if (root == 0u64) { return E_BAD_SNAPSHOT }
+  cs(cur, CUR_SNAP, snap)
+  curSeek(c, m, cur, root, lo)
+}
+
+// may the cursor go on? 0, or why not
+inline fun scanState(c: &Slice<U64>, cur: &Slice<U64>): U64 {
+  if (!ready(c) || cur.len < CUR_W) { return E_ARGS }
+  val snap = cg(cur, CUR_SNAP)
+  if (snap == 0u64) {
+    if (cg(cur, CUR_SEQ) != cg(c, C_MODSEQ)) { return E_STALE }
+  } else if (rootOf(c, snap) != cg(cur, CUR_ROOT)) { return E_BAD_SNAPSHOT }
+  0u64
+}
+
+fun scanNext(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, hi: &Bytes): U64 {
+  val r = scanState(c, cur)
+  if (r != 0u64) { r } else { curNext(c, m, cur, hi) }
+}
+
+fun scanBatch(
+  c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, hi: &Bytes, out: &mut Slice<U64>
+): U64 {
+  val r = scanState(c, cur)
+  if (r != 0u64) { r } else { curBatch(c, m, cur, hi, out) }
+}
+
+// ---- write transactions ----
+
+// NEED_WAL when the log buffer must be written out first.
+fun txnBegin(c: &mut Slice<U64>, w: &mut Bytes): U64 {
+  if (!ready(c)) { return E_ARGS }
+  if (cg(c, C_TXN) != 0u64) { return E_TXN_OPEN }
+  if (cg(c, C_POISON) != 0u64) { return E_IO }
+  if (logged(c) && walRoom(c, w, MAX_REC) != 0u64) { return NEED_WAL }
+  reclaim(c)
+  cs(c, C_T_LSN, cg(c, C_LSN))
+  cs(c, C_T_CRC, cg(c, C_W_CRC))
+  cs(c, C_T_END, walEnd(c))
+  cs(c, C_TXN, 1u64)
+  cs(c, C_WROOT, cg(c, C_ROOT))
+  cs(c, C_WHEIGHT, cg(c, C_HEIGHT))
+  cs(c, C_WCOUNT, cg(c, C_COUNT))
+  val tx = cg(c, C_TXID) +% 1u64
+  cs(c, C_WTXID, tx)
+  cs(c, C_WOPS, 0u64)
+  cs(c, C_NLOOSE, 0u64)
+  cs(c, C_NALLOC, 0u64)
+  cs(c, C_NFREED, 0u64)
+  cs(c, C_FINGER, 0u64)
+  inc(c, C_MODSEQ)
+  logWords(c, w, R_BEGIN, tx, 0u64, 8u64)
+  0u64
+}
+
+// a record without a key, whose value is one or two words
+fun logWords(c: &mut Slice<U64>, w: &mut Bytes, type: U64, a: U64, b: U64, n: U64) {
+  var v: Array<U8, 16> = [0u8; 16]
+  for (k in 0u64 until 8u64) {
+    v[k] = (a >> (k << 3)).truncU8()
+    v[k +% 8u64] = (b >> (k << 3)).truncU8()
+  }
+  if (n <= 16u64) { walAppend(c, w, type, v.sub(0u64, 0u64), v.sub(0u64, n)) }
+}
+
+fun txnPut(c: &mut Slice<U64>, m: &mut Bytes, w: &mut Bytes, key: &Bytes, value: &Bytes): U64 {
+  if (!ready(c)) { return E_ARGS }
+  if (cg(c, C_TXN) == 0u64) { return E_NO_TXN }
+  if (key.len > MAX_KEY || value.len > MAX_KV || key.len +% value.len > MAX_KV) { return E_TOO_BIG }
+  if (logged(c) && walRoom(c, w, recSize(key.len, value.len)) != 0u64) { return NEED_WAL }
+  val r = btPut(c, m, key, value)
+  if (isErr(r)) { return r }
+  walAppend(c, w, R_PUT, key, value)
+  inc(c, C_WOPS)
+  r
+}
+
+fun txnDelete(c: &mut Slice<U64>, m: &mut Bytes, w: &mut Bytes, key: &Bytes): U64 {
+  if (!ready(c)) { return E_ARGS }
+  if (cg(c, C_TXN) == 0u64) { return E_NO_TXN }
+  if (key.len > MAX_KEY) { return E_TOO_BIG }
+  if (logged(c) && walRoom(c, w, recSize(key.len, 0u64)) != 0u64) { return NEED_WAL }
+  val r = btDelete(c, m, key)
+  if (isErr(r)) { return r }
+  if (r == 1u64) {
+    walAppend(c, w, R_DEL, key, key.sub(0u64, 0u64))
+    inc(c, C_WOPS)
+  }
+  r
+}
+
+// The COMMIT record enters the log buffer (NEED_WAL: write the buffer out first). Then the
+// device layer makes the log as durable as the sync level asks, then `txnPublish`.
+fun txnPrepare(c: &mut Slice<U64>, w: &mut Bytes): U64 {
+  if (!ready(c)) { return E_ARGS }
+  if (cg(c, C_TXN) == 0u64) { return E_NO_TXN }
+  if (logged(c) && walRoom(c, w, 64u64) != 0u64) { return NEED_WAL }
+  if (cg(c, C_WOPS) == 0u64 && logged(c)) {
+    walRollback(c)                        // nothing changed: no records
+    return 0u64
+  }
+  logWords(c, w, R_COMMIT, cg(c, C_WTXID), cg(c, C_WOPS), 16u64)
+  0u64
+}
+
+// The transaction's tree becomes the committed one.
+fun txnPublish(c: &mut Slice<U64>): U64 {
+  if (!ready(c)) { return E_ARGS }
+  if (cg(c, C_TXN) == 0u64) { return E_NO_TXN }
+  val cap = cg(c, C_MAXPAGES)
+  val tx = cg(c, C_WTXID)
+  val nf = minU(cg(c, C_NFREED), MAX_PAGES)
+  val rf = rFreed(c)
+  for (k in 0u64 until nf) {
+    val e = cg(c, rf +% k)
+    val pid = e & PT_FRAME
+    if (e & PT_DIRTY != 0u64) { ringPush(c, rDsk(c), C_DSK_HEAD, C_DSK_LEN, pid, tx) }
+    else { ringPush(c, rMem(c), C_MEM_HEAD, C_MEM_LEN, pid, tx) }
+  }
+  val nl = minU(cg(c, C_NLOOSE), MAX_PAGES)
+  val rl = rLoose(c)
+  for (k in 0u64 until nl) { push(c, rFree(c), C_NFREE, cap, cg(c, rl +% k)) }
+  cs(c, C_NLOOSE, 0u64)
+  cs(c, C_NALLOC, 0u64)
+  cs(c, C_NFREED, 0u64)
+  cs(c, C_ROOT, cg(c, C_WROOT))
+  cs(c, C_HEIGHT, cg(c, C_WHEIGHT))
+  cs(c, C_COUNT, cg(c, C_WCOUNT))
+  cs(c, C_TXID, tx)
+  cs(c, C_TXN, 0u64)
+  inc(c, C_UNSYNCED)
+  0u64
+}
+
+// Nothing of the transaction stays.
+fun txnAbort(c: &mut Slice<U64>): U64 {
+  if (!ready(c)) { return E_ARGS }
+  if (cg(c, C_TXN) == 0u64) { return E_NO_TXN }
+  val cap = cg(c, C_MAXPAGES)
+  val na = minU(cg(c, C_NALLOC), MAX_PAGES)
+  val ra = rAlloc(c)
+  for (k in 0u64 until na) {
+    val pid = cg(c, ra +% k)
+    dropPage(c, pid)
+    push(c, rFree(c), C_NFREE, cap, pid)
+  }
+  cs(c, C_NLOOSE, 0u64)
+  cs(c, C_NALLOC, 0u64)
+  cs(c, C_NFREED, 0u64)
+  cs(c, C_TXN, 0u64)
+  inc(c, C_MODSEQ)
+  walRollback(c)
+  0u64
+}
+
+// ---- checkpoints and opening ----
+//
+// The database file: pages 0 and 1 are the two meta pages, the others the tree. A
+// checkpoint writes the dirty pages, syncs, writes the meta page of the next generation to
+// slot (generation & 1), syncs. A crash before the meta page is whole leaves the previous
+// checkpoint, whose pages nothing has overwritten.
+//
+//   meta   0 crc u32 (bytes 4..128), 4 version u32, 8 magic u64, 16 generation u64,
+//         24 root u64, 32 height u64, 40 count u64, 48 txid u64, 56 lsn u64, 64 pages u64
+
+const META_VERSION: U64 = 1u64
+const META_LEN: U64 = 128u64
+
+// The meta page of the next generation at o[0 .. PAGE).
+fun metaWrite(c: &Slice<U64>, o: &mut Bytes) {
+  for (k in 0u64 until 512u64) { st64(o, k << 3, 0u64) }
+  st32(o, 4u64, META_VERSION)
+  st64(o, 8u64, MAGIC)
+  st64(o, 16u64, cg(c, C_GEN) +% 1u64)
+  st64(o, 24u64, cg(c, C_ROOT))
+  st64(o, 32u64, cg(c, C_HEIGHT))
+  st64(o, 40u64, cg(c, C_COUNT))
+  st64(o, 48u64, cg(c, C_TXID))
+  st64(o, 56u64, cg(c, C_LSN))
+  st64(o, 64u64, cg(c, C_NPAGES))
+  st32(o, 0u64, crc32c(o, 4u64, META_LEN -% 4u64))
+}
+
+// The generation of the meta page at o[0 ..], 0 when it is not valid.
+fun metaGen(o: &Bytes): U64 {
+  if (o.len < META_LEN || ld64(o, 8u64) != MAGIC || ld32(o, 4u64) != META_VERSION) { return 0u64 }
+  if (ld32(o, 0u64) != crc32c(o, 4u64, META_LEN -% 4u64)) { return 0u64 }
+  ld64(o, 16u64)
+}
+
+// Take over a valid meta page (the cache is empty).
+fun metaLoad(c: &mut Slice<U64>, o: &Bytes): U64 {
+  val root = ld64(o, 24u64)
+  val height = ld64(o, 32u64)
+  val pages = ld64(o, 64u64)
+  if (pages > cg(c, C_MAXPAGES)) { return E_FULL }
+  if (root < 2u64 || root >= pages || height == 0u64 || height > MAX_H) { return E_CORRUPT }
+  cs(c, C_GEN, ld64(o, 16u64))
+  cs(c, C_ROOT, root)
+  cs(c, C_HEIGHT, height)
+  cs(c, C_COUNT, ld64(o, 40u64))
+  cs(c, C_TXID, ld64(o, 48u64))
+  cs(c, C_CKPT_TXID, ld64(o, 48u64))
+  cs(c, C_LSN, ld64(o, 56u64))
+  cs(c, C_NPAGES, pages)
+  0u64
+}
+
+// An empty database: one empty leaf (dirty), transaction 1.
+fun dbCreate(c: &mut Slice<U64>, m: &mut Bytes): U64 {
+  cs(c, C_WTXID, 1u64)
+  cs(c, C_NALLOC, 0u64)
+  val pid = newPage(c, m, T_LEAF, 0u64)
+  if (pid == 0u64) { return E_FULL }
+  cs(c, C_NALLOC, 0u64)
+  cs(c, C_ROOT, pid)
+  cs(c, C_HEIGHT, 1u64)
+  cs(c, C_COUNT, 0u64)
+  cs(c, C_TXID, 1u64)
+  0u64
+}
+
+// An in-memory database: no device, no log, every page stays in the cache.
+fun memOpen(c: &mut Slice<U64>, m: &mut Bytes, maxPages: U64, frames: U64): U64 {
+  val r = pagerInit(c, m, FLAG_MEM, maxPages, frames)
+  if (r != 0u64) { return r }
+  dbCreate(c, m)
+}
+
+// The next run of dirty committed pages, of ids >= `from`, copied to o with their checksums
+// stamped: the first id and the number of pages (`first << 16 | n`), E_NOT_FOUND when none
+// is left. Pages that nothing can read any more are skipped by `reclaim` before.
+fun ckptGather(c: &mut Slice<U64>, m: &mut Bytes, o: &mut Bytes, from: U64): U64 {
+  val np = minU(cg(c, C_NPAGES), cg(c, C_MAXPAGES))
+  val room = minU(o.len >> 12, 1024u64)
+  var first = 0u64
+  var n = 0u64
+  if (from >= np) { return E_NOT_FOUND }
+  for (pid in from until np) {
+    if (n >= room) { break }
+    val e = ptGet(c, pid)
+    if (e & PT_DIRTY != 0u64) {
+      if (n == 0u64) { first = pid }
+      val p = ((e & PT_FRAME) -% 1u64) << 12
+      pageStamp(m, p, pid)
+      copyIn(o, n << 12, m, p, PAGE)
+      ptSet(c, pid, e ^ PT_DIRTY)
+      n = n +% 1u64
+    } else if (n > 0u64) { break }
+  }
+  if (n == 0u64) { E_NOT_FOUND } else { (first << 16) | n }
+}
+
+// The meta page is durable: the next generation starts with an empty log.
+fun ckptDone(c: &mut Slice<U64>, w: &mut Bytes) {
+  inc(c, C_GEN)
+  inc(c, C_STAT_CKPT)
+  cs(c, C_CKPT_TXID, cg(c, C_TXID))
+  cs(c, C_UNSYNCED, 0u64)
+  walStart(c, w)
+  reclaim(c)
+}
+
+// Rebuild the free ids after opening: every id the tree does not reach. Needs the internal
+// pages (NEED_READ); call again until it answers 0. Uses the allocation regions as scratch:
+// rAlloc a mark per id, rLoose the queue, rFreed nothing.
+fun freeScanStart(c: &mut Slice<U64>) {
+  val np = minU(cg(c, C_NPAGES), cg(c, C_MAXPAGES))
+  val marks = rAlloc(c)
+  for (k in 0u64 until np) { cs(c, marks +% k, 0u64) }
+  cs(c, rLoose(c), cg(c, C_ROOT))
+  cs(c, marks +% cg(c, C_ROOT), 1u64)
+  cs(c, C_NLOOSE, 1u64)        // queue length
+  cs(c, C_NALLOC, 0u64)        // queue position
+  cs(c, C_NFREE, 0u64)
+}
+
+fun freeScanStep(c: &mut Slice<U64>, m: &Bytes): U64 {
+  val marks = rAlloc(c)
+  val queue = rLoose(c)
+  val np = minU(cg(c, C_NPAGES), cg(c, C_MAXPAGES))
+  val height = cg(c, C_HEIGHT)
+  // a root leaf has no children to visit
+  for (k in 0u64 until MAX_PAGES) {
+    val at = cg(c, C_NALLOC)
+    if (at >= cg(c, C_NLOOSE)) { break }
+    val pid = cg(c, queue +% at)
+    val b = pageAt(c, pid)
+    if (b == 0u64) { return needRead(c, pid) }
+    val p = b -% 1u64
+    if (pid == cg(c, C_ROOT) && pLevel(m, p) +% 1u64 != height) { return E_CORRUPT }
+    if (pType(m, p) == T_INNER) {
+      val n = minU(pN(m, p), MAX_SLOTS)
+      for (i in 0u64 until n +% 1u64) {
+        val ch = childAt(m, p, i)
+        if (ch < 2u64 || ch >= np || cg(c, marks +% ch) != 0u64) { return E_CORRUPT }
+        cs(c, marks +% ch, 1u64)
+        // leaves need no visit
+        if (pLevel(m, p) > 1u64) {
+          val q = cg(c, C_NLOOSE)
+          cs(c, queue +% q, ch)
+          cs(c, C_NLOOSE, q +% 1u64)
+        }
+      }
+    }
+    opDone(c)
+    cs(c, C_NALLOC, at +% 1u64)
+  }
+  // ascending ids come off the stack first
+  val cap = cg(c, C_MAXPAGES)
+  for (k in 0u64 until np) {
+    val pid = np -% 1u64 -% k
+    if (pid >= 2u64 && cg(c, marks +% pid) == 0u64) { push(c, rFree(c), C_NFREE, cap, pid) }
+  }
+  cs(c, C_NLOOSE, 0u64)
+  cs(c, C_NALLOC, 0u64)
+  0u64
+}
+
+// ---- the whole database, checked (tests) ----
+//
+// The committed tree's structure, and that every id is exactly one of: a meta page, in the
+// committed tree, free, or waiting in a ring (no snapshots, no open transaction). Every page
+// of the tree must be cached or be read in (NEED_READ: start over).
+fun dbCheck(c: &mut Slice<U64>, m: &mut Bytes, marks: &mut Slice<U64>): U64 {
+  if (!ready(c)) { return E_ARGS }
+  val np = minU(cg(c, C_NPAGES), cg(c, C_MAXPAGES))
+  if (marks.len < cg(c, C_MAXPAGES)) { return E_ARGS }
+  for (k in 0u64 until np) { cs(marks, k, 0u64) }
+  val n = btCheck(c, m, cg(c, C_ROOT), cg(c, C_HEIGHT), marks)
+  if (isErr(n)) { return n }
+  opDone(c)
+  if (n != cg(c, C_COUNT)) { return E_CORRUPT }
+  if (cg(c, C_TXN) != 0u64 || oldestSnapshot(c) != cg(c, C_TXID)) { return n }
+  val nf = minU(cg(c, C_NFREE), MAX_PAGES)
+  val rf = rFree(c)
+  for (k in 0u64 until nf) {
+    val pid = cg(c, rf +% k)
+    if (pid < 2u64 || pid >= np || cg(marks, pid) != 0u64) { return E_CORRUPT }
+    cs(marks, pid, 2u64)
+  }
+  val cap = cg(c, C_MAXPAGES)
+  for (which in 0u64 until upTo(c, 2u64)) {
+    val base = if (which == 0u64) { rMem(c) } else { rDsk(c) }
+    val head = cg(c, if (which == 0u64) { C_MEM_HEAD } else { C_DSK_HEAD })
+    val len = minU(cg(c, if (which == 0u64) { C_MEM_LEN } else { C_DSK_LEN }), MAX_PAGES)
+    for (k in 0u64 until len) {
+      val at = head +% k
+      val pid = cg(c, base +% 2u64 *% (if (at >= cap) { at -% cap } else { at }))
+      if (pid < 2u64 || pid >= np || cg(marks, pid) != 0u64) { return E_CORRUPT }
+      cs(marks, pid, 3u64)
+    }
+  }
+  for (pid in 2u64 until np) {
+    if (cg(marks, pid) == 0u64) { return E_CORRUPT }
+  }
+  n
+}
