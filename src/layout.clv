@@ -1,0 +1,124 @@
+package wg
+
+// A tunnel (one peer) is two caller-owned buffers: `st`, 256 public U64 words, and `ks`, 704
+// secret bytes. Nothing else is kept anywhere.
+//
+// st: the fixed part, then four session slots (three are ever live: previous, current, next)
+
+const ST_MAGIC: U64 = 0u64
+const ST_PHASE: U64 = 1u64           // the handshake in progress: PH_*
+const ST_HS_LOCAL: U64 = 2u64        // its sender index on our side
+const ST_HS_REMOTE: U64 = 3u64       // the peer's sender index (PH_CONSUMED)
+const ST_HS_TIME: U64 = 4u64         // when it last advanced (ms)
+const ST_HS_REMOTE_E: U64 = 5u64     // 4 words: the peer's ephemeral public key (PH_CONSUMED)
+const ST_PUB: U64 = 9u64             // 4 words: our static public key
+const ST_PEER: U64 = 13u64           // 4 words: the peer's static public key
+const ST_RX_TAI: U64 = 17u64         // 2 words: the greatest TAI64N accepted (seconds, nanoseconds)
+const ST_TX_TAI: U64 = 19u64         // 2 words: the last TAI64N sent
+const ST_MAC1: U64 = 21u64           // 2 words: the mac1 of the last handshake message sent
+const ST_MAC1_SET: U64 = 23u64
+const ST_MAC1_INDEX: U64 = 24u64     // that message's sender index
+const ST_COOKIE_SET: U64 = 25u64     // a cookie from the peer is held
+const ST_COOKIE_TIME: U64 = 26u64
+const ST_SECRET_TIME: U64 = 27u64    // when our cookie secret was set
+const ST_CUR: U64 = 28u64            // the slots' roles: a slot number, or NO_SLOT
+const ST_PREV: U64 = 29u64
+const ST_NEXT: U64 = 30u64
+const ST_TX_BYTES: U64 = 31u64
+const ST_RX_BYTES: U64 = 32u64
+const ST_SECRET_SET: U64 = 33u64
+
+const ST_SLOTS: U64 = 64u64
+const SLOT_WORDS: U64 = 40u64
+const SL_VALID: U64 = 0u64
+const SL_LOCAL: U64 = 1u64
+const SL_REMOTE: U64 = 2u64
+const SL_TX: U64 = 3u64              // the next counter to send with
+const SL_TIME: U64 = 4u64            // when the session was made (ms)
+const SL_INITIATOR: U64 = 5u64       // 1: we initiated the handshake that made it
+const SL_WINDOW: U64 = 6u64          // 34 words: replay.clv
+
+const NO_SLOT: U64 = 4u64
+const WG_MAGIC: U64 = 0x31307677635F6C63u64
+
+const PH_NONE: U64 = 0u64
+const PH_CREATED: U64 = 1u64         // we sent an initiation
+const PH_CONSUMED: U64 = 2u64        // we accepted the peer's initiation
+
+// ks: 32 bytes each unless noted
+
+const KS_PRIV: U64 = 0u64            // our static private key
+const KS_SS: U64 = 32u64             // DH(our static, the peer's static)
+const KS_PSK: U64 = 64u64
+const KS_CK: U64 = 96u64             // the handshake's chaining key
+const KS_HASH: U64 = 128u64          // the handshake's transcript hash
+const KS_E: U64 = 160u64             // our ephemeral private key (PH_CREATED)
+const KS_H_PEER: U64 = 192u64        // HASH(HASH(HASH(construction) || identifier) || peer static)
+const KS_H_SELF: U64 = 224u64        // the same over our static public key
+const KS_MAC1_TX: U64 = 256u64       // mac1's state after its key block, for messages to the peer
+const KS_MAC1_RX: U64 = 288u64       // the same for messages to us
+const KS_CKEY_PEER: U64 = 320u64     // HASH("cookie--" || peer static): opens the peer's cookies
+const KS_CKEY_SELF: U64 = 352u64     // HASH("cookie--" || our static): seals ours
+const KS_COOKIE: U64 = 384u64        // the cookie held, 16 bytes
+const KS_SECRET: U64 = 416u64        // our changing cookie secret
+// the slots, 64 bytes each: the send key, then the receive key
+const KS_SLOTS: U64 = 448u64
+const KS_SIZE: U64 = 704u64
+
+// Errors are at or above WG_ERR; every other result is a length or a verdict.
+
+const WG_ERR: U64 = 0xFFFFFFFFFFFFFF00u64
+const WG_ERR_ARG: U64 = 0xFFFFFFFFFFFFFF01u64         // a buffer too small, an argument out of range
+const WG_ERR_STATE: U64 = 0xFFFFFFFFFFFFFF02u64       // not a tunnel, or not in a state for this call
+const WG_ERR_FORMAT: U64 = 0xFFFFFFFFFFFFFF03u64      // wrong message type, reserved bytes or length
+const WG_ERR_MAC1: U64 = 0xFFFFFFFFFFFFFF04u64
+const WG_ERR_MAC2: U64 = 0xFFFFFFFFFFFFFF05u64        // under load and no valid mac2: send a cookie reply
+const WG_ERR_AUTH: U64 = 0xFFFFFFFFFFFFFF06u64        // an AEAD tag does not match (or an all-zero DH)
+const WG_ERR_REPLAY: U64 = 0xFFFFFFFFFFFFFF07u64      // the counter was seen or is too old
+const WG_ERR_TIMESTAMP: U64 = 0xFFFFFFFFFFFFFF08u64   // a TAI64N not after the last one
+const WG_ERR_PEER: U64 = 0xFFFFFFFFFFFFFF09u64        // an initiation from another static key
+const WG_ERR_INDEX: U64 = 0xFFFFFFFFFFFFFF0Au64       // no session or handshake with this receiver index
+const WG_ERR_EXPIRED: U64 = 0xFFFFFFFFFFFFFF0Bu64     // the session is past its time or message limit
+const WG_ERR_IP: U64 = 0xFFFFFFFFFFFFFF0Cu64          // not a well-formed IPv4 or IPv6 packet inside
+
+// ---- words and bytes ---------------------------------------------------------------------
+
+fun stLoad32(st: &Array<U64, 256>, at: U64): Array<U8, 32> {
+  var b: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 4u64) { if (at +% i < 256u64) { b.storeLe64(8u64 *% i, st[at +% i]) } }
+  b
+}
+
+fun stStore32(st: &mut Array<U64, 256>, at: U64, b: &Array<U8, 32>) {
+  for (i in 0u64 until 4u64) { if (at +% i < 256u64) { st[at +% i] = b.loadLe64(8u64 *% i) } }
+}
+
+fun ksLoad32(ks: &Array<Secret<U8>, 704>, at: U64): Array<Secret<U8>, 32> {
+  var b: Array<Secret<U8>, 32> = [0u8; 32]
+  if (at <= 672u64) { b.copyFrom(ks.sub(at, 32u64)) }
+  b
+}
+
+fun ksStore32(ks: &mut Array<Secret<U8>, 704>, at: U64, b: &Array<Secret<U8>, 32>) {
+  if (at <= 672u64) { ks.sub(at, 32u64).copyFrom(b) }
+}
+
+fun ksWipe32(ks: &mut Array<Secret<U8>, 704>, at: U64) {
+  if (at <= 672u64) { ks.sub(at, 32u64).fill(0u8) }
+}
+
+// the first st word and ks byte of slot s
+inline fun slotAt(s: U64): U64 = ST_SLOTS +% SLOT_WORDS *% (s & 3u64)
+
+inline fun slotKey(s: U64): U64 = KS_SLOTS +% 64u64 *% (s & 3u64)
+
+// one secret verdict for a byte comparison, every byte read
+fun ctEq16(a: &Array<Secret<U8>, 16>, b: &Array<Secret<U8>, 16>): Secret<Bool> =
+  ((a.loadLe64(0u64) ^ b.loadLe64(0u64)) | (a.loadLe64(8u64) ^ b.loadLe64(8u64))) == 0u64
+
+fun ctEq32(a: &Array<Secret<U8>, 32>, b: &Array<Secret<U8>, 32>): Secret<Bool> =
+  ((a.loadLe64(0u64) ^ b.loadLe64(0u64)) | (a.loadLe64(8u64) ^ b.loadLe64(8u64)) |
+    (a.loadLe64(16u64) ^ b.loadLe64(16u64)) | (a.loadLe64(24u64) ^ b.loadLe64(24u64))) == 0u64
+
+fun ctZero32(a: &Array<Secret<U8>, 32>): Secret<Bool> =
+  (a.loadLe64(0u64) | a.loadLe64(8u64) | a.loadLe64(16u64) | a.loadLe64(24u64)) == 0u64

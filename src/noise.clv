@@ -1,0 +1,440 @@
+package wg
+
+// WireGuard's handshake, Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s (whitepaper sections 5.4.2 to
+// 5.4.5 and 5.4.7): the initiation (type 1, 148 bytes), the response (type 2, 92 bytes), the
+// cookie reply (type 3, 64 bytes), and the session keys.
+//
+// The chaining key, the transcript hash, every DH result and every key are `Secret<..>`.
+// What becomes public: messages (ephemeral public keys, AEAD ciphertexts and tags, mac1,
+// mac2), the decrypted static key and timestamp, and the verdicts on tags, macs and all-zero
+// DH results. A message that fails any check changes nothing in st or ks.
+
+const MSG_INITIATION: U64 = 148u64
+const MSG_RESPONSE: U64 = 92u64
+const MSG_COOKIE: U64 = 64u64
+const MSG_TRANSPORT_MIN: U64 = 32u64
+
+const COOKIE_LIFE_MS: U64 = 120000u64
+
+// HASH("Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"), and HASH(that || "WireGuard v1 zx2c4
+// Jason@zx2c4.com") (tests/c/vectors.c recomputes both)
+private const INIT_CK: Array<U8, 32> = [96u8, 226u8, 109u8, 174u8, 243u8, 39u8, 239u8, 192u8, 46u8,
+  195u8, 53u8, 226u8, 160u8, 37u8, 210u8, 208u8, 22u8, 235u8, 66u8, 6u8, 248u8, 114u8, 119u8, 245u8,
+  45u8, 56u8, 209u8, 152u8, 139u8, 120u8, 205u8, 54u8]
+private const INIT_HASH: Array<U8, 32> = [34u8, 17u8, 179u8, 97u8, 8u8, 26u8, 197u8, 102u8, 105u8,
+  18u8, 67u8, 219u8, 69u8, 138u8, 213u8, 50u8, 45u8, 156u8, 108u8, 102u8, 34u8, 147u8, 232u8, 183u8,
+  14u8, 225u8, 156u8, 101u8, 186u8, 7u8, 158u8, 243u8]
+private const LABEL_MAC1: Array<U8, 8> = [109u8, 97u8, 99u8, 49u8, 45u8, 45u8, 45u8, 45u8]   // "mac1----"
+private const LABEL_COOKIE: Array<U8, 8> = [99u8, 111u8, 111u8, 107u8, 105u8, 101u8, 45u8, 45u8]   // "cookie--"
+private const ZERO_NONCE: Array<U8, 12> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+// the first four bytes of a message as a word: its type and three zero bytes
+inline fun typeWord(m: &Bytes): U64 = if (m.len >= 4u64) { m.loadLe32(0u64).toU64() } else { 0u64 }
+
+// The message kind (1..4) when the type word and the length agree, else 0.
+inline fun msgKind(word: U64, len: U64): U64 =
+  if (word == 1u64) { if (len == MSG_INITIATION) { 1u64 } else { 0u64 } }
+  else if (word == 2u64) { if (len == MSG_RESPONSE) { 2u64 } else { 0u64 } }
+  else if (word == 3u64) { if (len == MSG_COOKIE) { 3u64 } else { 0u64 } }
+  else if (word == 4u64) { if (len >= MSG_TRANSPORT_MIN) { 4u64 } else { 0u64 } }
+  else { 0u64 }
+
+// TAI64N order: is (s, n) after (s0, n0)?
+inline fun taiAfter(s: U64, n: U64, s0: U64, n0: U64): Bool = s > s0 || (s == s0 && n > n0)
+
+// h = HASH(h || m), m at most 64 bytes
+private fun mixHash(h: &mut Array<Secret<U8>, 32>, m: &Slice<Secret<U8>>) {
+  var b: Array<Secret<U8>, 96> = [0u8; 96]
+  b.sub(0u64, 32u64).copyFrom(h)
+  val n = if (m.len < 64u64) { m.len } else { 64u64 }
+  b.sub(32u64, n).copyFrom(m.sub(0u64, n))
+  b2sHash(h, b.sub(0u64, 32u64 +% n))
+}
+
+// ck = KDF1(ck, input)
+private fun mixKey(ck: &mut Array<Secret<U8>, 32>, input: &Array<Secret<U8>, 32>) {
+  var t1: Array<Secret<U8>, 32> = [0u8; 32]
+  var t2: Array<Secret<U8>, 32> = [0u8; 32]
+  var t3: Array<Secret<U8>, 32> = [0u8; 32]
+  kdf(t1, t2, t3, 1u64, ck, input.sub(0u64, 32u64))
+  ck = t1
+}
+
+// (ck, key) = KDF2(ck, input)
+private fun mixKey2(ck: &mut Array<Secret<U8>, 32>, key: &mut Array<Secret<U8>, 32>,
+  input: &Array<Secret<U8>, 32>) {
+  var t1: Array<Secret<U8>, 32> = [0u8; 32]
+  var t3: Array<Secret<U8>, 32> = [0u8; 32]
+  kdf(t1, key, t3, 2u64, ck, input.sub(0u64, 32u64))
+  ck = t1
+}
+
+// HASH(label || pk)
+private fun labelHash(out: &mut Array<Secret<U8>, 32>, label: &Array<U8, 8>, pk: &Array<U8, 32>) {
+  var b: Array<Secret<U8>, 40> = [0u8; 40]
+  b.sub(0u64, 8u64).copyFrom(label)
+  b.sub(8u64, 32u64).copyFrom(pk)
+  b2sHash(out, b.sub(0u64, 40u64))
+}
+
+// ---- setup -------------------------------------------------------------------------------
+
+// The per-peer precomputation. False (nothing kept) when the peer's key gives an all-zero
+// static-static DH.
+fun tunnelInit(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, sk: &Array<Secret<U8>, 32>,
+  peer: &Array<U8, 32>, psk: &Array<Secret<U8>, 32>): Bool {
+  st.fill(0u64)
+  ks.fill(0u8)
+  var pk: Array<U8, 32> = [0u8; 32]
+  x25519Base(pk, sk)
+  var ss: Array<Secret<U8>, 32> = [0u8; 32]
+  x25519(ss, sk, peer)
+  if (declassify(ctZero32(ss))) { return false }
+  ksStore32(ks, KS_PRIV, sk)
+  ksStore32(ks, KS_SS, ss)
+  ksStore32(ks, KS_PSK, psk)
+  stStore32(st, ST_PUB, pk)
+  stStore32(st, ST_PEER, peer)
+  var h: Array<Secret<U8>, 32> = [0u8; 32]
+  h.copyFrom(INIT_HASH)
+  mixHash(h, peer.sub(0u64, 32u64))
+  ksStore32(ks, KS_H_PEER, h)
+  h.copyFrom(INIT_HASH)
+  mixHash(h, pk.sub(0u64, 32u64))
+  ksStore32(ks, KS_H_SELF, h)
+  var k: Array<Secret<U8>, 32> = [0u8; 32]
+  var mid: Array<Secret<U8>, 32> = [0u8; 32]
+  labelHash(k, LABEL_MAC1, peer)
+  b2sMacMid(mid, k)
+  ksStore32(ks, KS_MAC1_TX, mid)
+  labelHash(k, LABEL_MAC1, pk)
+  b2sMacMid(mid, k)
+  ksStore32(ks, KS_MAC1_RX, mid)
+  labelHash(k, LABEL_COOKIE, peer)
+  ksStore32(ks, KS_CKEY_PEER, k)
+  labelHash(k, LABEL_COOKIE, pk)
+  ksStore32(ks, KS_CKEY_SELF, k)
+  st[ST_CUR] = NO_SLOT
+  st[ST_PREV] = NO_SLOT
+  st[ST_NEXT] = NO_SLOT
+  st[ST_MAGIC] = WG_MAGIC
+  true
+}
+
+// ---- mac1, mac2, cookies -----------------------------------------------------------------
+
+// mac1 and mac2 of the handshake message of n bytes in out (n = 148 or 92): mac1 over
+// [0, n - 32), mac2 (zeros without a fresh cookie) over [0, n - 16).
+private fun addMacs(st: &mut Array<U64, 256>, ks: &Array<Secret<U8>, 704>, out: &mut Bytes, n: U64,
+  index: U64, now: U64) {
+  if (n < 64u64 || out.len < n) { return }
+  var m: Array<Secret<U8>, 16> = [0u8; 16]
+  val mid = ksLoad32(ks, KS_MAC1_TX)
+  b2sMacFinish(m, mid, out.sub(0u64, n - 32u64))
+  val m0 = declassify(m.loadLe64(0u64))
+  val m1 = declassify(m.loadLe64(8u64))
+  out.sub(n - 32u64, 16u64).storeLe64(0u64, m0)
+  out.sub(n - 32u64, 16u64).storeLe64(8u64, m1)
+  st[ST_MAC1] = m0
+  st[ST_MAC1 +% 1u64] = m1
+  st[ST_MAC1_SET] = 1u64
+  st[ST_MAC1_INDEX] = index
+  var c0 = 0u64
+  var c1 = 0u64
+  if (st[ST_COOKIE_SET] == 1u64 && ageMs(st[ST_COOKIE_TIME], now) < COOKIE_LIFE_MS) {
+    b2sMac(m, ks.sub(KS_COOKIE, 16u64), out.sub(0u64, n - 16u64))
+    c0 = declassify(m.loadLe64(0u64))
+    c1 = declassify(m.loadLe64(8u64))
+  }
+  out.sub(n - 16u64, 16u64).storeLe64(0u64, c0)
+  out.sub(n - 16u64, 16u64).storeLe64(8u64, c1)
+}
+
+// Is mac1 of a handshake message (148 or 92 bytes) to us right?
+fun checkMac1(ks: &Array<Secret<U8>, 704>, msg: &Bytes): Bool {
+  if (msg.len < 64u64) { return false }
+  var m: Array<Secret<U8>, 16> = [0u8; 16]
+  val mid = ksLoad32(ks, KS_MAC1_RX)
+  b2sMacFinish(m, mid, msg.sub(0u64, msg.len - 32u64))
+  declassify(ctEq16(m, msg.sub(msg.len - 32u64, 16u64)))
+}
+
+// The cookie of a source address: MAC(the changing secret, src).
+private fun cookieOf(out: &mut Array<Secret<U8>, 16>, ks: &Array<Secret<U8>, 704>, src: &Bytes) {
+  b2sMac(out, ks.sub(KS_SECRET, 32u64), src)
+}
+
+// Is mac2 the MAC of the message under the source's current cookie?
+fun checkMac2(st: &Array<U64, 256>, ks: &Array<Secret<U8>, 704>, msg: &Bytes, src: &Bytes, now: U64): Bool {
+  if (msg.len < 64u64 || st[ST_SECRET_SET] != 1u64) { return false }
+  if (ageMs(st[ST_SECRET_TIME], now) >= COOKIE_LIFE_MS) { return false }
+  var c: Array<Secret<U8>, 16> = [0u8; 16]
+  cookieOf(c, ks, src)
+  var m: Array<Secret<U8>, 16> = [0u8; 16]
+  b2sMac(m, c.sub(0u64, 16u64), msg.sub(0u64, msg.len - 16u64))
+  declassify(ctEq16(m, msg.sub(msg.len - 16u64, 16u64)))
+}
+
+// The cookie reply to a handshake message: type 3, the message's sender index, the nonce,
+// XAEAD(cookie key, nonce, cookie, mac1).
+fun cookieReply(ks: &Array<Secret<U8>, 704>, out: &mut Bytes, msg: &Bytes, src: &Bytes,
+  nonce: &Array<U8, 24>) {
+  if (out.len < MSG_COOKIE || msg.len < 64u64) { return }
+  var c: Array<Secret<U8>, 16> = [0u8; 16]
+  cookieOf(c, ks, src)
+  // the cookie is sealed below; it is public to the AEAD's plaintext type only
+  var pt: Array<U8, 16> = [0u8; 16]
+  for (i in 0u64 until 16u64) { pt[i] = declassify(c[i]) }
+  out.storeLe32(0u64, 3u32)
+  out.storeLe32(4u64, msg.loadLe32(4u64))
+  out.sub(8u64, 24u64).copyFrom(nonce)
+  var tag: Array<U8, 16> = [0u8; 16]
+  val key = ksLoad32(ks, KS_CKEY_SELF)
+  var mac1: Array<Secret<U8>, 16> = [0u8; 16]
+  mac1.copyFrom(msg.sub(msg.len - 32u64, 16u64))
+  xaeadSeal(out.sub(32u64, 16u64), tag, key, nonce, mac1.sub(0u64, 16u64), pt)
+  out.sub(48u64, 16u64).copyFrom(tag)
+}
+
+// A cookie reply to our last handshake message.
+fun consumeCookie(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, msg: &Bytes, now: U64): U64 {
+  if (msgKind(typeWord(msg), msg.len) != 3u64 || msg.len != MSG_COOKIE) { return WG_ERR_FORMAT }
+  if (st[ST_MAC1_SET] != 1u64) { return WG_ERR_STATE }
+  if (msg.loadLe32(4u64).toU64() != st[ST_MAC1_INDEX]) { return WG_ERR_INDEX }
+  var nonce: Array<U8, 24> = [0u8; 24]
+  nonce.copyFrom(msg.sub(8u64, 24u64))
+  var mac1: Array<Secret<U8>, 16> = [0u8; 16]
+  mac1.storeLe64(0u64, st[ST_MAC1])
+  mac1.storeLe64(8u64, st[ST_MAC1 +% 1u64])
+  var tag: Array<U8, 16> = [0u8; 16]
+  tag.copyFrom(msg.sub(48u64, 16u64))
+  var pt: Array<U8, 16> = [0u8; 16]
+  val key = ksLoad32(ks, KS_CKEY_PEER)
+  if (!xaeadOpen(pt, tag, key, nonce, mac1.sub(0u64, 16u64), msg.sub(32u64, 16u64))) { return WG_ERR_AUTH }
+  ks.sub(KS_COOKIE, 16u64).copyFrom(pt)
+  st[ST_COOKIE_SET] = 1u64
+  st[ST_COOKIE_TIME] = now
+  st[ST_MAC1_SET] = 0u64                         // one reply per message sent
+  0u64
+}
+
+// ---- initiation --------------------------------------------------------------------------
+
+// Writes the 148-byte initiation into out. tai must be after the last one sent.
+fun createInitiation(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, out: &mut Bytes,
+  entropy: &Array<Secret<U8>, 32>, index: U64, tai: &Array<U8, 12>, now: U64): U64 {
+  if (out.len < MSG_INITIATION || index > 0xFFFFFFFFu64) { return WG_ERR_ARG }
+  val ts = tai.loadBe64(0u64)
+  val tn = tai.loadBe32(8u64).toU64()
+  if (!taiAfter(ts, tn, st[ST_TX_TAI], st[ST_TX_TAI +% 1u64])) { return WG_ERR_TIMESTAMP }
+  var h = ksLoad32(ks, KS_H_PEER)
+  var ck: Array<Secret<U8>, 32> = [0u8; 32]
+  ck.copyFrom(INIT_CK)
+  out.storeLe32(0u64, 1u32)
+  out.storeLe32(4u64, index.truncU32())
+  // e
+  var epk: Array<U8, 32> = [0u8; 32]
+  x25519Base(epk, entropy)
+  out.sub(8u64, 32u64).copyFrom(epk)
+  mixHash(h, epk.sub(0u64, 32u64))
+  mixKey(ck, epk)
+  // es, s
+  var dh: Array<Secret<U8>, 32> = [0u8; 32]
+  val peer = stLoad32(st, ST_PEER)
+  x25519(dh, entropy, peer)
+  if (declassify(ctZero32(dh))) { return WG_ERR_AUTH }
+  var key: Array<Secret<U8>, 32> = [0u8; 32]
+  mixKey2(ck, key, dh)
+  var tag: Array<U8, 16> = [0u8; 16]
+  val pk = stLoad32(st, ST_PUB)
+  aeadSeal(out.sub(40u64, 32u64), tag, key, ZERO_NONCE, h.sub(0u64, 32u64), pk)
+  out.sub(72u64, 16u64).copyFrom(tag)
+  mixHash(h, out.sub(40u64, 48u64))
+  // ss, timestamp
+  val ss = ksLoad32(ks, KS_SS)
+  mixKey2(ck, key, ss)
+  aeadSeal(out.sub(88u64, 12u64), tag, key, ZERO_NONCE, h.sub(0u64, 32u64), tai)
+  out.sub(100u64, 16u64).copyFrom(tag)
+  mixHash(h, out.sub(88u64, 28u64))
+  addMacs(st, ks, out, MSG_INITIATION, index, now)
+  ksStore32(ks, KS_CK, ck)
+  ksStore32(ks, KS_HASH, h)
+  ksStore32(ks, KS_E, entropy)
+  st[ST_TX_TAI] = ts
+  st[ST_TX_TAI +% 1u64] = tn
+  st[ST_PHASE] = PH_CREATED
+  st[ST_HS_LOCAL] = index
+  st[ST_HS_TIME] = now
+  MSG_INITIATION
+}
+
+// The initiator's static key inside an initiation to us: into out. Checks mac1 and that
+// AEAD only; nothing is changed. (Which peer is it? See wg_initiation_static.)
+fun openStatic(ks: &Array<Secret<U8>, 704>, msg: &Bytes, out: &mut Array<U8, 32>,
+  h: &mut Array<Secret<U8>, 32>, ck: &mut Array<Secret<U8>, 32>): U64 {
+  if (msgKind(typeWord(msg), msg.len) != 1u64 || msg.len != MSG_INITIATION) { return WG_ERR_FORMAT }
+  if (!checkMac1(ks, msg)) { return WG_ERR_MAC1 }
+  h = ksLoad32(ks, KS_H_SELF)
+  ck.copyFrom(INIT_CK)
+  var re: Array<Secret<U8>, 32> = [0u8; 32]
+  re.copyFrom(msg.sub(8u64, 32u64))
+  mixHash(h, re.sub(0u64, 32u64))
+  mixKey(ck, re)
+  var dh: Array<Secret<U8>, 32> = [0u8; 32]
+  val sk = ksLoad32(ks, KS_PRIV)
+  x25519(dh, sk, re)
+  if (declassify(ctZero32(dh))) { return WG_ERR_AUTH }
+  var key: Array<Secret<U8>, 32> = [0u8; 32]
+  mixKey2(ck, key, dh)
+  var tag: Array<U8, 16> = [0u8; 16]
+  tag.copyFrom(msg.sub(72u64, 16u64))
+  if (!aeadOpen(out, tag, key, ZERO_NONCE, h.sub(0u64, 32u64), msg.sub(40u64, 32u64))) { return WG_ERR_AUTH }
+  mixHash(h, msg.sub(40u64, 48u64))
+  0u64
+}
+
+// Accepts the peer's initiation: 0, or an error (nothing changed).
+fun consumeInitiation(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, msg: &Bytes, now: U64): U64 {
+  var h: Array<Secret<U8>, 32> = [0u8; 32]
+  var ck: Array<Secret<U8>, 32> = [0u8; 32]
+  var rs: Array<U8, 32> = [0u8; 32]
+  val r = openStatic(ks, msg, rs, h, ck)
+  if (r != 0u64) { return r }
+  if (msg.len != MSG_INITIATION) { return WG_ERR_FORMAT }
+  val peer = stLoad32(st, ST_PEER)
+  if (!declassify(ctEq32(rs, peer))) { return WG_ERR_PEER }
+  var key: Array<Secret<U8>, 32> = [0u8; 32]
+  val ss = ksLoad32(ks, KS_SS)
+  mixKey2(ck, key, ss)
+  var tag: Array<U8, 16> = [0u8; 16]
+  tag.copyFrom(msg.sub(100u64, 16u64))
+  var tai: Array<U8, 12> = [0u8; 12]
+  if (!aeadOpen(tai, tag, key, ZERO_NONCE, h.sub(0u64, 32u64), msg.sub(88u64, 12u64))) { return WG_ERR_AUTH }
+  mixHash(h, msg.sub(88u64, 28u64))
+  val ts = tai.loadBe64(0u64)
+  val tn = tai.loadBe32(8u64).toU64()
+  if (!taiAfter(ts, tn, st[ST_RX_TAI], st[ST_RX_TAI +% 1u64])) { return WG_ERR_TIMESTAMP }
+  st[ST_RX_TAI] = ts
+  st[ST_RX_TAI +% 1u64] = tn
+  ksStore32(ks, KS_CK, ck)
+  ksStore32(ks, KS_HASH, h)
+  ksWipe32(ks, KS_E)                             // an initiation of our own is abandoned
+  for (i in 0u64 until 4u64) { st[ST_HS_REMOTE_E +% i] = msg.sub(8u64 +% 8u64 *% i, 8u64).loadLe64(0u64) }
+  st[ST_PHASE] = PH_CONSUMED
+  st[ST_HS_REMOTE] = msg.loadLe32(4u64).toU64()
+  st[ST_HS_TIME] = now
+  0u64
+}
+
+// ---- response ----------------------------------------------------------------------------
+
+private fun wipeHandshake(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>) {
+  st[ST_PHASE] = PH_NONE
+  ksWipe32(ks, KS_CK)
+  ksWipe32(ks, KS_HASH)
+  ksWipe32(ks, KS_E)
+}
+
+fun abandonHandshake(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>) { wipeHandshake(st, ks) }
+
+// The session keys from the final chaining key, into a fresh slot: the initiator sends with
+// the first of KDF2(ck, empty), the responder with the second.
+private fun deriveSession(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, ck: &Array<Secret<U8>, 32>,
+  local: U64, remote: U64, initiator: Bool, now: U64) {
+  var t1: Array<Secret<U8>, 32> = [0u8; 32]
+  var t2: Array<Secret<U8>, 32> = [0u8; 32]
+  var t3: Array<Secret<U8>, 32> = [0u8; 32]
+  kdf(t1, t2, t3, 2u64, ck, ck.sub(0u64, 0u64))
+  val s = slotFree(st)
+  slotOpen(st, s, local, remote, initiator, now)
+  if (initiator) {
+    ksStore32(ks, slotKey(s), t1)
+    ksStore32(ks, slotKey(s) + 32u64, t2)
+    installInitiator(st, ks, s)
+  } else {
+    ksStore32(ks, slotKey(s), t2)
+    ksStore32(ks, slotKey(s) + 32u64, t1)
+    installResponder(st, ks, s)
+  }
+}
+
+// Writes the 92-byte response to the initiation just accepted into out and makes the next
+// session (in use once the initiator's first transport packet opens with it).
+fun createResponse(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, out: &mut Bytes,
+  entropy: &Array<Secret<U8>, 32>, index: U64, now: U64): U64 {
+  if (out.len < MSG_RESPONSE || index > 0xFFFFFFFFu64) { return WG_ERR_ARG }
+  if (st[ST_PHASE] != PH_CONSUMED) { return WG_ERR_STATE }
+  if (slotFind(st, index) != NO_SLOT) { return WG_ERR_ARG }
+  var h = ksLoad32(ks, KS_HASH)
+  var ck = ksLoad32(ks, KS_CK)
+  val remote = st[ST_HS_REMOTE]
+  out.storeLe32(0u64, 2u32)
+  out.storeLe32(4u64, index.truncU32())
+  out.storeLe32(8u64, remote.truncU32())
+  var epk: Array<U8, 32> = [0u8; 32]
+  x25519Base(epk, entropy)
+  out.sub(12u64, 32u64).copyFrom(epk)
+  mixHash(h, epk.sub(0u64, 32u64))
+  mixKey(ck, epk)
+  var dh: Array<Secret<U8>, 32> = [0u8; 32]
+  val re = stLoad32(st, ST_HS_REMOTE_E)
+  x25519(dh, entropy, re)
+  if (declassify(ctZero32(dh))) { return WG_ERR_AUTH }
+  mixKey(ck, dh)
+  val rs = stLoad32(st, ST_PEER)
+  x25519(dh, entropy, rs)
+  if (declassify(ctZero32(dh))) { return WG_ERR_AUTH }
+  mixKey(ck, dh)
+  var t1: Array<Secret<U8>, 32> = [0u8; 32]
+  var tau: Array<Secret<U8>, 32> = [0u8; 32]
+  var key: Array<Secret<U8>, 32> = [0u8; 32]
+  kdf(t1, tau, key, 3u64, ck, ks.sub(KS_PSK, 32u64))
+  mixHash(h, tau.sub(0u64, 32u64))
+  var tag: Array<U8, 16> = [0u8; 16]
+  var none: Array<U8, 1> = [0u8; 1]
+  aeadSeal(none.sub(0u64, 0u64), tag, key, ZERO_NONCE, h.sub(0u64, 32u64), ZERO_NONCE.sub(0u64, 0u64))
+  out.sub(44u64, 16u64).copyFrom(tag)
+  addMacs(st, ks, out, MSG_RESPONSE, index, now)
+  wipeHandshake(st, ks)
+  deriveSession(st, ks, t1, index, remote, false, now)
+  MSG_RESPONSE
+}
+
+// Accepts the response to our initiation and makes the session current: 0, or an error
+// (nothing changed).
+fun consumeResponse(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, msg: &Bytes, now: U64): U64 {
+  if (msgKind(typeWord(msg), msg.len) != 2u64 || msg.len != MSG_RESPONSE) { return WG_ERR_FORMAT }
+  if (!checkMac1(ks, msg)) { return WG_ERR_MAC1 }
+  if (st[ST_PHASE] != PH_CREATED) { return WG_ERR_STATE }
+  val local = st[ST_HS_LOCAL]
+  if (msg.loadLe32(8u64).toU64() != local) { return WG_ERR_INDEX }
+  var h = ksLoad32(ks, KS_HASH)
+  var ck = ksLoad32(ks, KS_CK)
+  var re: Array<Secret<U8>, 32> = [0u8; 32]
+  re.copyFrom(msg.sub(12u64, 32u64))
+  mixHash(h, re.sub(0u64, 32u64))
+  mixKey(ck, re)
+  var dh: Array<Secret<U8>, 32> = [0u8; 32]
+  val e = ksLoad32(ks, KS_E)
+  x25519(dh, e, re)
+  if (declassify(ctZero32(dh))) { return WG_ERR_AUTH }
+  mixKey(ck, dh)
+  val sk = ksLoad32(ks, KS_PRIV)
+  x25519(dh, sk, re)
+  if (declassify(ctZero32(dh))) { return WG_ERR_AUTH }
+  mixKey(ck, dh)
+  var t1: Array<Secret<U8>, 32> = [0u8; 32]
+  var tau: Array<Secret<U8>, 32> = [0u8; 32]
+  var key: Array<Secret<U8>, 32> = [0u8; 32]
+  kdf(t1, tau, key, 3u64, ck, ks.sub(KS_PSK, 32u64))
+  mixHash(h, tau.sub(0u64, 32u64))
+  var tag: Array<U8, 16> = [0u8; 16]
+  tag.copyFrom(msg.sub(44u64, 16u64))
+  var none: Array<U8, 1> = [0u8; 1]
+  if (!aeadOpen(none.sub(0u64, 0u64), tag, key, ZERO_NONCE, h.sub(0u64, 32u64), msg.sub(0u64, 0u64))) {
+    return WG_ERR_AUTH
+  }
+  wipeHandshake(st, ks)
+  deriveSession(st, ks, t1, local, msg.loadLe32(4u64).toU64(), true, now)
+  0u64
+}

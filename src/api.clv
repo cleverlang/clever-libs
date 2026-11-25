@@ -1,0 +1,243 @@
+package wg
+
+// The exports: a WireGuard tunnel to one peer as a sans-I/O engine, and its primitives. The
+// caller owns all memory (a tunnel is st, 256 U64 words, public, and ks, 704 bytes, secret;
+// zero both to destroy it, or wg_wipe) and supplies randomness, the clock (`now`: monotonic
+// milliseconds) and timers. Every export is @noabort(strict): no input, buffer contents or
+// call sequence makes it trap, allocate, recurse or call the host.
+//
+// Results at or above WG_ERR (2^64 - 256) are errors (layout.clv). Output buffers and inputs
+// must not overlap.
+
+private fun live(st: &Array<U64, 256>): Bool = st[ST_MAGIC] == WG_MAGIC
+
+@noabort(strict)
+export fun wg_state_size(): U64 = 2048u64
+
+@noabort(strict)
+export fun wg_keys_size(): U64 = KS_SIZE
+
+// A tunnel: our private key, the peer's public key, the pre-shared key (zeros for none).
+// WG_ERR_AUTH for a peer key of low order.
+@noabort(strict)
+export fun wg_init(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, sk: &Array<Secret<U8>, 32>,
+  peer: &Array<U8, 32>, psk: &Array<Secret<U8>, 32>): U64 =
+  if (tunnelInit(st, ks, sk, peer, psk)) { 0u64 } else { WG_ERR_AUTH }
+
+// Erases a tunnel.
+@noabort(strict)
+export fun wg_wipe(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>) {
+  st.fill(0u64)
+  ks.fill(0u8)
+}
+
+// The message kind: 1 initiation, 2 response, 3 cookie reply, 4 transport data; 0 otherwise
+// (wrong type word or length).
+@noabort(strict)
+export fun wg_kind(msg: &Bytes): U64 = msgKind(typeWord(msg), msg.len)
+
+// The receiver index of a response, cookie reply or transport packet (which tunnel is it
+// for?), or WG_ERR_FORMAT.
+@noabort(strict)
+export fun wg_receiver(msg: &Bytes): U64 {
+  val k = msgKind(typeWord(msg), msg.len)
+  if (msg.len < 12u64) { return WG_ERR_FORMAT }
+  if (k == 2u64) { return msg.loadLe32(8u64).toU64() }
+  if (k == 3u64 || k == 4u64) { return msg.loadLe32(4u64).toU64() }
+  WG_ERR_FORMAT
+}
+
+// ---- handshake -----------------------------------------------------------------------------
+
+// Starts a handshake: the 148-byte initiation into out; its length, or an error. entropy: 32
+// random bytes (the ephemeral private key). index: our 32-bit sender index, not in use. tai:
+// a TAI64N later than any sent before (WG_ERR_TIMESTAMP).
+@noabort(strict)
+export fun wg_initiate(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, out: &mut Bytes,
+  entropy: &Array<Secret<U8>, 32>, index: U64, tai: &Array<U8, 12>, now: U64): U64 {
+  if (!live(st)) { return WG_ERR_STATE }
+  if (slotFind(st, index) != NO_SLOT) { return WG_ERR_ARG }
+  createInitiation(st, ks, out, entropy, index, tai, now)
+}
+
+// The initiator's static public key in an initiation to this tunnel's private key, into out:
+// 0, or an error. For a host with several peers: make the tunnel of that peer consume it.
+@noabort(strict)
+export fun wg_initiation_static(st: &Array<U64, 256>, ks: &Array<Secret<U8>, 704>, out: &mut Array<U8, 32>,
+  msg: &Bytes): U64 {
+  if (!live(st)) { return WG_ERR_STATE }
+  var h: Array<Secret<U8>, 32> = [0u8; 32]
+  var ck: Array<Secret<U8>, 32> = [0u8; 32]
+  openStatic(ks, msg, out, h, ck)
+}
+
+// The peer's initiation: 0 (then wg_respond), or an error and nothing changed.
+@noabort(strict)
+export fun wg_consume_initiation(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, msg: &Bytes,
+  now: U64): U64 = if (live(st)) { consumeInitiation(st, ks, msg, now) } else { WG_ERR_STATE }
+
+// The 92-byte response into out; its length, or an error. The new session is used for
+// sending once the initiator's first transport packet arrives.
+@noabort(strict)
+export fun wg_respond(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, out: &mut Bytes,
+  entropy: &Array<Secret<U8>, 32>, index: U64, now: U64): U64 =
+  if (live(st)) { createResponse(st, ks, out, entropy, index, now) } else { WG_ERR_STATE }
+
+// The response to our initiation: 0 and the session is current (send a packet, if only a
+// keepalive, so the responder can use it), or an error and nothing changed.
+@noabort(strict)
+export fun wg_consume_response(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, msg: &Bytes,
+  now: U64): U64 = if (live(st)) { consumeResponse(st, ks, msg, now) } else { WG_ERR_STATE }
+
+// ---- cookies (under load) --------------------------------------------------------------------
+
+// Our changing cookie secret: 32 random bytes, new at least every two minutes.
+@noabort(strict)
+export fun wg_cookie_secret(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>,
+  secret: &Array<Secret<U8>, 32>, now: U64): U64 {
+  if (!live(st)) { return WG_ERR_STATE }
+  ksStore32(ks, KS_SECRET, secret)
+  st[ST_SECRET_SET] = 1u64
+  st[ST_SECRET_TIME] = now
+  0u64
+}
+
+// The macs of a handshake message to us, cheaply (no DH): 0 when mac1 is right and, if
+// under_load is not 0, mac2 proves the sender owns src (its address and port, as bytes);
+// WG_ERR_MAC1 (drop it) or WG_ERR_MAC2 (send wg_cookie_reply).
+@noabort(strict)
+export fun wg_check_macs(st: &Array<U64, 256>, ks: &Array<Secret<U8>, 704>, msg: &Bytes, src: &Bytes,
+  under_load: U64, now: U64): U64 {
+  if (!live(st)) { return WG_ERR_STATE }
+  val k = msgKind(typeWord(msg), msg.len)
+  if (k != 1u64 && k != 2u64) { return WG_ERR_FORMAT }
+  if (!checkMac1(ks, msg)) { return WG_ERR_MAC1 }
+  if (under_load != 0u64 && !checkMac2(st, ks, msg, src, now)) { return WG_ERR_MAC2 }
+  0u64
+}
+
+// The 64-byte cookie reply to a handshake message whose mac1 is right, into out; its length,
+// or an error. nonce: 24 random bytes.
+@noabort(strict)
+export fun wg_cookie_reply(st: &Array<U64, 256>, ks: &Array<Secret<U8>, 704>, out: &mut Bytes, msg: &Bytes,
+  src: &Bytes, nonce: &Array<U8, 24>, now: U64): U64 {
+  if (!live(st) || st[ST_SECRET_SET] != 1u64) { return WG_ERR_STATE }
+  if (ageMs(st[ST_SECRET_TIME], now) >= COOKIE_LIFE_MS) { return WG_ERR_EXPIRED }
+  val k = msgKind(typeWord(msg), msg.len)
+  if (k != 1u64 && k != 2u64) { return WG_ERR_FORMAT }
+  if (out.len < MSG_COOKIE) { return WG_ERR_ARG }
+  if (!checkMac1(ks, msg)) { return WG_ERR_MAC1 }
+  cookieReply(ks, out, msg, src, nonce)
+  MSG_COOKIE
+}
+
+// A cookie reply to our last handshake message: 0 (retry the handshake: mac2 is then sent),
+// or an error.
+@noabort(strict)
+export fun wg_consume_cookie(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, msg: &Bytes,
+  now: U64): U64 = if (live(st)) { consumeCookie(st, ks, msg, now) } else { WG_ERR_STATE }
+
+// ---- transport -------------------------------------------------------------------------------
+
+// A transport packet for payload (an IP packet; empty: a keepalive), padded with zeros to a
+// multiple of 16 but not past mtu (0: no MTU), into out (payload + 47 bytes at most): its
+// length, or an error (WG_ERR_STATE: handshake first; WG_ERR_EXPIRED: rekey).
+@noabort(strict)
+export fun wg_encap(st: &mut Array<U64, 256>, ks: &Array<Secret<U8>, 704>, out: &mut Bytes, payload: &Bytes,
+  mtu: U64, now: U64): U64 = if (live(st)) { encap(st, ks, out, payload, mtu, now) } else { WG_ERR_STATE }
+
+// Opens a transport packet into out (packet - 32 bytes): the padded payload's length (0: a
+// keepalive), or an error (out cleared if the tag was wrong).
+@noabort(strict)
+export fun wg_decap_raw(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, out: &mut Bytes, pkt: &Bytes,
+  now: U64): U64 = if (live(st)) { decap(st, ks, out, pkt, now) } else { WG_ERR_STATE }
+
+// wg_decap_raw, then the length of the IPv4 or IPv6 packet inside (padding dropped; 0: a
+// keepalive), or WG_ERR_IP. The caller still checks its source address (cryptokey routing).
+@noabort(strict)
+export fun wg_decap(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, out: &mut Bytes, pkt: &Bytes,
+  now: U64): U64 {
+  if (!live(st)) { return WG_ERR_STATE }
+  val n = decap(st, ks, out, pkt, now)
+  if (n >= WG_ERR) { return n }
+  innerLen(out, n)
+}
+
+// Call about once a second: erases expired sessions, handshakes and cookies. A set of bits: 1
+// rekey now, 2 no session to send with, 4 a session was erased, 8 a handshake was abandoned.
+@noabort(strict)
+export fun wg_tick(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, now: U64): U64 =
+  if (live(st)) { tick(st, ks, now) } else { WG_ERR_STATE }
+
+// ---- primitives --------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun wg_x25519(out: &mut Array<Secret<U8>, 32>, k: &Array<Secret<U8>, 32>, u: &Array<Secret<U8>, 32>) {
+  x25519(out, k, u)
+}
+
+@noabort(strict)
+export fun wg_public_key(out: &mut Array<U8, 32>, k: &Array<Secret<U8>, 32>) { x25519Base(out, k) }
+
+// BLAKE2s: the first 32 bytes' nn-byte digest (nn 1..32, the rest of out zero) of msg with a
+// key of at most 32 bytes. False (nothing written) for lengths out of range.
+@noabort(strict)
+export fun wg_blake2s(out: &mut Array<Secret<U8>, 32>, nn: U64, key: &Slice<Secret<U8>>,
+  msg: &Slice<Secret<U8>>): Bool {
+  if (nn == 0u64 || nn > 32u64 || key.len > 32u64) { return false }
+  b2sKeyed(out, nn, key, msg)
+  for (i in nn until 32u64) { out[i] = 0u8 }
+  true
+}
+
+@noabort(strict)
+export fun wg_hmac(out: &mut Array<Secret<U8>, 32>, key: &Array<Secret<U8>, 32>, msg: &Slice<Secret<U8>>) {
+  hmacBlake2s(out, key, msg)
+}
+
+// KDF1, KDF2, KDF3 (n = 1, 2, 3): the first n outputs.
+@noabort(strict)
+export fun wg_kdf(t1: &mut Array<Secret<U8>, 32>, t2: &mut Array<Secret<U8>, 32>, t3: &mut Array<Secret<U8>, 32>,
+  n: U64, key: &Array<Secret<U8>, 32>, input: &Slice<Secret<U8>>) {
+  kdf(t1, t2, t3, n, key, input)
+}
+
+// ChaCha20-Poly1305: ct (as long as pt) and tag. False when the lengths differ.
+@noabort(strict)
+export fun wg_aead_seal(ct: &mut Bytes, tag: &mut Array<U8, 16>, key: &Array<Secret<U8>, 32>,
+  nonce: &Array<U8, 12>, aad: &Slice<Secret<U8>>, pt: &Bytes): Bool {
+  if (ct.len != pt.len) { return false }
+  aeadSeal(ct, tag, key, nonce, aad, pt)
+  true
+}
+
+@noabort(strict)
+export fun wg_aead_open(pt: &mut Bytes, tag: &Array<U8, 16>, key: &Array<Secret<U8>, 32>,
+  nonce: &Array<U8, 12>, aad: &Slice<Secret<U8>>, ct: &Bytes): Bool =
+  aeadOpen(pt, tag, key, nonce, aad, ct)
+
+// XChaCha20-Poly1305 (24-byte nonce)
+@noabort(strict)
+export fun wg_xaead_seal(ct: &mut Bytes, tag: &mut Array<U8, 16>, key: &Array<Secret<U8>, 32>,
+  nonce: &Array<U8, 24>, aad: &Slice<Secret<U8>>, pt: &Bytes): Bool {
+  if (ct.len != pt.len) { return false }
+  xaeadSeal(ct, tag, key, nonce, aad, pt)
+  true
+}
+
+@noabort(strict)
+export fun wg_xaead_open(pt: &mut Bytes, tag: &Array<U8, 16>, key: &Array<Secret<U8>, 32>,
+  nonce: &Array<U8, 24>, aad: &Slice<Secret<U8>>, ct: &Bytes): Bool =
+  xaeadOpen(pt, tag, key, nonce, aad, ct)
+
+@noabort(strict)
+export fun wg_hchacha20(out: &mut Array<Secret<U8>, 32>, key: &Array<Secret<U8>, 32>, nonce: &Array<U8, 16>) {
+  hchacha20(out, key, nonce)
+}
+
+// The anti-replay window alone: 34 words, zero to start.
+@noabort(strict)
+export fun wg_replay_accept(w: &mut Array<U64, 34>, c: U64): Bool = replayAccept(w, c)
+
+@noabort(strict)
+export fun wg_replay_fresh(w: &Array<U64, 34>, c: U64): Bool = replayFresh(w, c)
