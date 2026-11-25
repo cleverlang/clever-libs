@@ -1,0 +1,83 @@
+package quic
+
+// Variable-length integers (RFC 9000 section 16). The two most significant bits of the first
+// byte give the length, 1, 2, 4 or 8 bytes; the rest is the value, big-endian. Both directions
+// work on a 64-bit word holding the encoding left-aligned (first byte in the top byte):
+// `viWord` and `viOfWord` are what src/laws.clv proves, and what the byte code calls.
+
+// the length of the shortest encoding of v; 0 for a value above 2^62 - 1
+inline fun viLen(v: U64): U64 =
+  if (v < 64u64) { 1u64 } else if (v < 16384u64) { 2u64 } else if (v < 1073741824u64) { 4u64 }
+  else if (v <= PN_MAX) { 8u64 } else { 0u64 }
+
+// the encoding of v in n bytes (1, 2, 4 or 8, at least viLen(v)), left-aligned
+inline fun viWordN(v: U64, n: U64): U64 =
+  if (n == 1u64) { v << 56 }
+  else if (n == 2u64) { (v | 0x4000u64) << 48 }
+  else if (n == 4u64) { (v | 0x8000_0000u64) << 32 }
+  else { v | 0xC000_0000_0000_0000u64 }
+
+// the shortest encoding of v, left-aligned
+inline fun viWord(v: U64): U64 = viWordN(v, viLen(v))
+
+// the length the first byte of w states
+inline fun viLenOfWord(w: U64): U64 = 1u64 << (w >> 62)
+
+// the value at the top of w, whatever bytes follow it
+inline fun viOfWord(w: U64): U64 = (w & PN_MAX) >> ((64u64 -% (8u64 << (w >> 62))) & 63u64)
+
+inline fun byteAt(b: &Bytes, i: U64): U64 = if (i < b.len) { b[i].toU64() } else { 0u64 }
+
+// the next bytes of b at i (i <= b.len), left-aligned, zeros past the end
+private fun viTail(b: &Bytes, i: U64): U64 {
+  var w = 0u64
+  for (k in 0u64 until 8u64) {
+    w = (w << 8) | (byteAt(b, i +% k))
+  }
+  w
+}
+
+// The varint at b[i]: (value, offset after it); the value is E_TRUNCATED when b ends early.
+// A value longer than necessary is accepted (only frame types must be minimal).
+inline fun viRead(b: &Bytes, i: U64): (U64, U64) {
+  if (i <= b.len && b.len - i >= 8u64) {
+    val w = b.loadBe64(i)
+    (viOfWord(w), i +% viLenOfWord(w))
+  } else { viReadSlow(b, i) }
+}
+
+fun viReadSlow(b: &Bytes, i: U64): (U64, U64) {
+  if (i >= b.len) { return (E_TRUNCATED, i) }
+  val w = viTail(b, i)
+  val n = viLenOfWord(w)
+  if (n > b.len - i) { return (E_TRUNCATED, i) }
+  (viOfWord(w), i + n)
+}
+
+// v as a shortest varint at out[o]: the offset after it, or an error (o may be an error)
+inline fun viWrite(out: &mut Bytes, o: U64, v: U64): U64 {
+  if (o <= out.len && out.len - o >= 8u64) {
+    val n = viLen(v)
+    if (n == 0u64) { return E_RANGE }
+    if (n == 1u64) {
+      out[o] = v.truncU8()
+      return o + 1u64
+    }
+    out.storeBe64(o, viWordN(v, n))
+    o + n
+  } else { viWriteN(out, o, v, viLen(v)) }
+}
+
+// v in n bytes exactly (1, 2, 4 or 8, at least viLen(v))
+fun viWriteN(out: &mut Bytes, o: U64, v: U64, n: U64): U64 {
+  if (isErr(o)) { return o }
+  val m = viLen(v)
+  if (m == 0u64 || n < m) { return E_RANGE }
+  if (n != 1u64 && n != 2u64 && n != 4u64 && n != 8u64) { return E_ARG }
+  if (o > out.len || out.len - o < n) { return E_SPACE }
+  val w = viWordN(v, n)
+  for (k in 0u64 until n) {
+    if (o + k < out.len) { out[o + k] = (w >> ((56u64 -% 8u64 *% k) & 63u64)).truncU8() }
+  }
+  o + n
+}

@@ -1,0 +1,51 @@
+package quic
+
+// ---- varints ---------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun quic_varint_len(v: U64): U64 = viLen(v)
+
+// ---- keys ------------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun quic_initial_secrets(client: &mut Array<Secret<U8>, 32>, server: &mut Array<Secret<U8>, 32>, dcid: &Bytes): U64 =
+  if (initialSecrets(client, server, dcid)) { 0u64 } else { E_ARG }
+
+@noabort(strict)
+export fun quic_keys_install(ks: &mut Array<Secret<U64>, 416>, alg: U64, secret: &Array<Secret<U8>, 32>): U64 =
+  if (keysInstall(ks, alg, secret, false)) { 0u64 } else { E_ARG }
+
+@noabort(strict)
+export fun quic_keys_update(ks: &mut Array<Secret<U64>, 416>, alg: U64): U64 =
+  if (keysUpdate(ks, alg)) { 0u64 } else { E_ARG }
+
+// ---- packets ---------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun quic_header_parse(pkt: &Bytes, dcid_len: U64, h: &mut Array<U64, 12>): U64 = headerParse(pkt, dcid_len, h)
+
+@noabort(strict)
+export fun quic_short_header(out: &mut Bytes, dcid: &Bytes, spin: U64, phase: U64, pn: U64, pn_len: U64): U64 =
+  shortHeader(out, dcid, spin, phase, pn, pn_len)
+
+@noabort(strict)
+export fun quic_long_header(out: &mut Bytes, ty: U64, dcid: &Bytes, scid: &Bytes, token: &Bytes, payload_len: U64,
+  pn: U64, pn_len: U64, len_bytes: U64): U64 = longHeader(out, ty, dcid, scid, token, payload_len, pn, pn_len, len_bytes)
+
+@noabort(strict)
+export fun quic_protect(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, hdr: &Bytes, pn: U64, payload: &Bytes): U64 =
+  protect(ks, alg, out, hdr, pn, payload)
+
+@noabort(strict)
+export fun quic_unprotect(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, pkt: &mut Bytes, pn_off: U64,
+  largest: U64, res: &mut Array<U64, 4>): U64 = unprotect(ks, alg, out, pkt, pn_off, largest, res)
+
+@noabort(strict)
+export fun quic_retry_tag(tag: &mut Array<U8, 16>, odcid: &Bytes, retry: &Bytes): U64 =
+  if (retryTag(tag, odcid, retry)) { 0u64 } else { E_ARG }
+
+@noabort(strict)
+export fun quic_pn_len(pn: U64, acked: U64): U64 = pnBytes(pn, acked)
+
+@noabort(strict)
+export fun quic_pn_decode(largest: U64, truncated: U64, n: U64): U64 = decodePn(largest, truncated, n)

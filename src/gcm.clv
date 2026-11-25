@@ -1,0 +1,183 @@
+package quic
+
+// AES-128-GCM (NIST SP 800-38D) over the bitsliced AES (aes.clv) and a PMULL GHASH.
+//
+// GHASH is computed as POLYVAL (RFC 8452 appendix A): blocks byte-reversed, the key times x,
+// products of eight blocks added before one Montgomery reduction. The table is the powers
+// 1 .. 8 of the key, 4 words each: h0, h1, h0 ^ h1, 0 (for Karatsuba).
+
+// One carry-less product of lane 0 of two secret vectors (see sha256.clv on declassify here).
+private inline fun ctClmul(a: Secret<Vec<U64, 2>>, b: Secret<Vec<U64, 2>>): Secret<Vec<U64, 2>> =
+  clmulLo(declassify(a), declassify(b))
+
+private inline fun swapLanes(x: Secret<Vec<U64, 2>>): Secret<Vec<U64, 2>> = x.shuffle(1, 0)
+
+// lo + 2^64 mid + 2^128 hi (mid before Karatsuba's correction), divided by 2^128 modulo
+// x^128 + x^127 + x^126 + x^121 + 1
+private inline fun ghashReduce(lo: Secret<Vec<U64, 2>>, mid: Secret<Vec<U64, 2>>, hi: Secret<Vec<U64, 2>>): Secret<Vec<U64, 2>> {
+  val z = Vec<U64, 2>.splat(0u64)
+  val p = Vec<U64, 2>.splat(0xC200000000000000u64)
+  val m = mid ^ lo ^ hi
+  val l = lo ^ shuffle2(z, m, 0, 2)
+  val h = hi ^ shuffle2(m, z, 1, 2)
+  val l1 = swapLanes(l) ^ ctClmul(l, p)
+  val l2 = swapLanes(l1) ^ ctClmul(l1, p)
+  h ^ l2
+}
+
+private inline fun ghashMul(a: Secret<Vec<U64, 2>>, b: Secret<Vec<U64, 2>>): Secret<Vec<U64, 2>> {
+  val as1 = swapLanes(a)
+  val bs1 = swapLanes(b)
+  ghashReduce(ctClmul(a, b), ctClmul(a ^ as1, b ^ bs1), ctClmul(as1, bs1))
+}
+
+// the 16 bytes at off, byte-reversed
+private inline fun revBlock(b: &Bytes, off: U64): Secret<Vec<U64, 2>> =
+  if (off <= b.len && b.len - off >= 16u64) { Vec<U64, 2>.loadBe(b, off).shuffle(1, 0) } else { Vec<U64, 2>.splat(0u64) }
+
+// the powers of H (its 16 bytes as two little-endian words)
+fun ghashInit(t: &mut Array<Secret<U64>, 32>, w0: Secret<U64>, w1: Secret<U64>) {
+  // byte-reversed: (low, high); then times x modulo the polynomial
+  val lo = byteSwap(w1)
+  val hi = byteSwap(w0)
+  val c = 0u64 -% (hi >> 63)
+  val h0 = (lo << 1) ^ (c & 1u64)
+  val h1 = ((hi << 1) | (lo >> 63)) ^ (c & 0xC200000000000000u64)
+  val h: Secret<Vec<U64, 2>> = Vec<U64, 2>(h0, h1)
+  var p: Secret<Vec<U64, 2>> = h
+  for (k in 0u64 until 8u64) {
+    p.store(t, 4u64 * k)
+    t[4u64 * k + 2u64] = p.lane(0) ^ p.lane(1)
+    t[4u64 * k + 3u64] = 0u64
+    p = ghashMul(p, h)
+  }
+}
+
+// y absorbs n blocks of b from off on (n is 1 .. 8; blocks past the end read as zeros)
+private inline fun ghashBlocks(y: Secret<Vec<U64, 2>>, t: &Array<Secret<U64>, 32>, b: &Bytes, off: U64, n: U64): Secret<Vec<U64, 2>> {
+  var lo: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+  var mid: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+  var hi: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+  var first: Secret<Vec<U64, 2>> = y
+  for (i in 0u64 until n) {
+    val x = revBlock(b, off +% 16u64 *% i) ^ first
+    first = Vec<U64, 2>.splat(0u64)
+    val xs = swapLanes(x)
+    val k = (4u64 *% (n -% 1u64 -% i)) & 28u64
+    lo = lo ^ ctClmul(x, Vec<U64, 2>.load(t, k))
+    hi = hi ^ ctClmul(xs, Vec<U64, 2>.load(t, k + 1u64))
+    mid = mid ^ ctClmul(x ^ xs, Vec<U64, 2>.load(t, k + 2u64))
+  }
+  ghashReduce(lo, mid, hi)
+}
+
+// y absorbs b, zero-padded to a whole block
+fun ghashBytes(y0: Secret<Vec<U64, 2>>, t: &Array<Secret<U64>, 32>, b: &Bytes): Secret<Vec<U64, 2>> {
+  var y: Secret<Vec<U64, 2>> = y0
+  val n8 = b.len / 128u64
+  for (i in 0u64 until n8) { y = ghashBlocks(y, t, b, 128u64 *% i, 8u64) }
+  val at = 128u64 *% n8
+  val rest = (b.len -% at) / 16u64
+  if (rest != 0u64 && rest < 8u64) { y = ghashBlocks(y, t, b, at, rest) }
+  val tail = at +% 16u64 *% rest
+  if (tail < b.len) {
+    var last: Array<U8, 16> = [0u8; 16]
+    for (j in 0u64 until 16u64) { if (tail + j < b.len) { last[j] = b[tail + j] } }
+    y = ghashBlocks(y, t, last, 0u64, 1u64)
+  }
+  y
+}
+
+// s[0 .. 16) = the eight counter blocks nonce || ctr + 0 .. 7, encrypted
+private inline fun ctr8(s: &mut Array<Secret<U64>, 16>, rk: &Array<Secret<U64>, 176>, n0: Secret<U64>,
+  n1: Secret<U64>, ctr: U32) {
+  for (j in 0u64 until 8u64) {
+    s[2u64 * j] = n0
+    s[2u64 * j + 1u64] = n1 | (byteSwap(ctr +% j.truncU32()).toU64() << 32)
+  }
+  aes8(s, rk)
+}
+
+// out = inp ^ keystream, from word 2 skip of s: up to 128 - 16 skip bytes
+private fun xorKs(out: &mut Bytes, inp: &Bytes, s: &Array<Secret<U64>, 16>, skip: U64) {
+  val n = if (inp.len < out.len) { inp.len } else { out.len }
+  val room = 8u64 -% skip
+  val full = if (n / 16u64 < room) { n / 16u64 } else { room }
+  for (j in 0u64 until full) {
+    val o = 16u64 *% j
+    val w = 2u64 *% (skip +% j)
+    if (w <= 14u64 && o <= out.len && out.len - o >= 16u64 && o <= inp.len && inp.len - o >= 16u64) {
+      declassify(Vec<U64, 2>.loadLe(inp, o) ^ Vec<U64, 2>.load(s, w)).storeLe(out, o)
+    }
+  }
+  val o = 16u64 *% full
+  val w = 2u64 *% (skip +% full)
+  if (o < n && w <= 14u64) {
+    for (j in 0u64 until 16u64) {
+      if (o + j < n && o + j < out.len && o + j < inp.len) {
+        val kb = (s[w + j / 8u64] >> (8u64 * (j % 8u64))).truncU8()
+        out[o + j] = declassify(inp[o + j] ^ kb)
+      }
+    }
+  }
+}
+
+// CTR over inp from counter 2 on, into out (the same length); returns E(nonce || 1)
+private fun gcmCtr(out: &mut Bytes, inp: &Bytes, rk: &Array<Secret<U64>, 176>, n0: Secret<U64>, n1: Secret<U64>): (Secret<U64>, Secret<U64>) {
+  var s: Array<Secret<U64>, 16> = [0u64; 16]
+  ctr8(s, rk, n0, n1, 1u32)
+  val m0 = s[0]
+  val m1 = s[1]
+  val n = if (inp.len < out.len) { inp.len } else { out.len }
+  val head = if (n < 112u64) { n } else { 112u64 }
+  xorKs(out.sub(0u64, head), inp.sub(0u64, head), s, 1u64)
+  val batches = (n -% head +% 127u64) / 128u64
+  for (i in 0u64 until batches) {
+    val at = 112u64 +% 128u64 *% i
+    if (at <= out.len && at <= inp.len && at <= n) {
+      val len = if (n - at < 128u64) { n - at } else { 128u64 }
+      ctr8(s, rk, n0, n1, 9u32 +% 8u32 *% i.truncU32())
+      if (len <= out.len - at && len <= inp.len - at) {
+        xorKs(out.sub(at, len), inp.sub(at, len), s, 0u64)
+      }
+    }
+  }
+  (m0, m1)
+}
+
+// the tag words (little-endian) of GHASH state y over alen and clen bytes
+inline fun gcmFinish(y: Secret<Vec<U64, 2>>, t: &Array<Secret<U64>, 32>, alen: U64, clen: U64, m0: Secret<U64>, m1: Secret<U64>): (Secret<U64>, Secret<U64>) {
+  val lens: Secret<Vec<U64, 2>> = Vec<U64, 2>(8u64 *% clen, 8u64 *% alen)
+  val z = ghashMul(y ^ lens, Vec<U64, 2>.load(t, 0))
+  (byteSwap(z.lane(1)) ^ m0, byteSwap(z.lane(0)) ^ m1)
+}
+
+private inline fun gcmTag(t: &Array<Secret<U64>, 32>, aad: &Bytes, ct: &Bytes, m0: Secret<U64>, m1: Secret<U64>): (Secret<U64>, Secret<U64>) {
+  val y1 = ghashBytes(Vec<U64, 2>.splat(0u64), t, aad)
+  val y2 = ghashBytes(y1, t, ct)
+  gcmFinish(y2, t, aad.len, ct.len, m0, m1)
+}
+
+// ct (pt.len bytes) and the tag. The nonce is n0 (8 bytes) and the low 4 bytes of n1.
+fun gcmSeal(ct: &mut Bytes, tag: &mut Array<U8, 16>, rk: &Array<Secret<U64>, 176>,
+  t: &Array<Secret<U64>, 32>, n0: Secret<U64>, n1: Secret<U64>, aad: &Bytes, pt: &Bytes) {
+  if (ct.len != pt.len) { return }
+  val (m0, m1) = gcmCtr(ct, pt, rk, n0, n1)
+  val (t0, t1) = gcmTag(t, aad, ct, m0, m1)
+  tag.storeLe64(0u64, declassify(t0))
+  tag.storeLe64(8u64, declassify(t1))
+}
+
+// The plaintext and true, or false and nothing but zeros in pt.
+fun gcmOpen(pt: &mut Bytes, tag: &Array<U8, 16>, rk: &Array<Secret<U64>, 176>,
+  t: &Array<Secret<U64>, 32>, n0: Secret<U64>, n1: Secret<U64>, aad: &Bytes, ct: &Bytes): Bool {
+  if (ct.len != pt.len) { return false }
+  val (m0, m1) = gcmCtr(pt, ct, rk, n0, n1)
+  val (t0, t1) = gcmTag(t, aad, ct, m0, m1)
+  val diff = (t0 ^ tag.loadLe64(0u64)) | (t1 ^ tag.loadLe64(8u64))
+  if (declassify(diff != 0u64)) {
+    pt.fill(0u8)
+    return false
+  }
+  true
+}

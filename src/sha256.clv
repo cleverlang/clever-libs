@@ -1,0 +1,123 @@
+package quic
+
+// SHA-256 (FIPS 180-4) over `Secret<..>` data, HMAC-SHA256 (RFC 2104), HKDF (RFC 5869) and
+// HKDF-Expand-Label (RFC 8446 section 7.1), for the packet protection keys of RFC 9001.
+//
+// The compiler's hardware intrinsics take public vectors. `ctRounds4`, `ctSched4` (and
+// `ctClmul`, gcm.clv) are the only places a secret reaches one: they declassify the operands
+// of one intrinsic and nothing else, and relabel the result. Each intrinsic's reference body
+// is branch-free and index-free (the compiler checks its prelude with every value secret),
+// and the Arm instructions are data-independent in time. tests/declassify.expect lists them.
+
+private const K256: Array<U32, 64> = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+private const IV256: Array<U32, 8> = [
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+]
+
+private inline fun ctRounds4(abcd: Secret<Vec<U32, 4>>, efgh: Secret<Vec<U32, 4>>,
+  wk: Secret<Vec<U32, 4>>): (Secret<Vec<U32, 4>>, Secret<Vec<U32, 4>>) =
+  sha256Rounds4(declassify(abcd), declassify(efgh), declassify(wk))
+
+private inline fun ctSched4(w0: Secret<Vec<U32, 4>>, w1: Secret<Vec<U32, 4>>,
+  w2: Secret<Vec<U32, 4>>, w3: Secret<Vec<U32, 4>>): Secret<Vec<U32, 4>> =
+  sha256Sched4(declassify(w0), declassify(w1), declassify(w2), declassify(w3))
+
+// H(i) from H(i-1) (`st`) and one 64-byte block (FIPS 180-4 section 6.2.2).
+fun sha256Block(st: &mut Array<Secret<U32>, 8>, blk: &Array<Secret<U8>, 64>) {
+  val abcd0 = Vec<U32, 4>.load(st, 0)
+  val efgh0 = Vec<U32, 4>.load(st, 4)
+  var abcd: Secret<Vec<U32, 4>> = abcd0
+  var efgh: Secret<Vec<U32, 4>> = efgh0
+  var w0: Secret<Vec<U32, 4>> = Vec<U32, 4>.loadBe(blk, 0)
+  var w1: Secret<Vec<U32, 4>> = Vec<U32, 4>.loadBe(blk, 16)
+  var w2: Secret<Vec<U32, 4>> = Vec<U32, 4>.loadBe(blk, 32)
+  var w3: Secret<Vec<U32, 4>> = Vec<U32, 4>.loadBe(blk, 48)
+  for (i in 0u64 until 4) {
+    val t = 16 * i
+    val (a1, e1) = ctRounds4(abcd, efgh, w0 +% Vec<U32, 4>.load(K256, t))
+    val (a2, e2) = ctRounds4(a1, e1, w1 +% Vec<U32, 4>.load(K256, t + 4))
+    val (a3, e3) = ctRounds4(a2, e2, w2 +% Vec<U32, 4>.load(K256, t + 8))
+    val (a4, e4) = ctRounds4(a3, e3, w3 +% Vec<U32, 4>.load(K256, t + 12))
+    abcd = a4
+    efgh = e4
+    if (i < 3) {
+      w0 = ctSched4(w0, w1, w2, w3)
+      w1 = ctSched4(w1, w2, w3, w0)
+      w2 = ctSched4(w2, w3, w0, w1)
+      w3 = ctSched4(w3, w0, w1, w2)
+    }
+  }
+  (abcd0 +% abcd).store(st, 0)
+  (efgh0 +% efgh).store(st, 4)
+}
+
+fun sha256Init(): Array<Secret<U32>, 8> = [IV256[0], IV256[1], IV256[2], IV256[3], IV256[4], IV256[5], IV256[6], IV256[7]]
+
+// An HMAC key with its two pads absorbed: each one-block message costs two compressions.
+data HmacKey(val inner: Array<Secret<U32>, 8>, val outer: Array<Secret<U32>, 8>)
+
+// The HMAC key of a key of at most 64 bytes (the first 64, were it longer: callers pass a
+// 20-byte salt or a 32-byte secret).
+fun hmacKey(key: &Slice<Secret<U8>>): HmacKey {
+  var ipad: Array<Secret<U8>, 64> = [0x36u8; 64]
+  var opad: Array<Secret<U8>, 64> = [0x5cu8; 64]
+  for (j in 0u64 until key.len) {
+    if (j < 64u64) {
+      ipad[j] = key[j] ^ 0x36u8
+      opad[j] = key[j] ^ 0x5cu8
+    }
+  }
+  var inner = sha256Init()
+  sha256Block(inner, ipad)
+  var outer = sha256Init()
+  sha256Block(outer, opad)
+  HmacKey(inner, outer)
+}
+
+// The 8 digest words of HMAC(k, m) for a message of n < 56 bytes that the caller has put in
+// the first n bytes of blk, the rest zero (blk is overwritten).
+fun hmacShort(k: &HmacKey, blk: &mut Array<Secret<U8>, 64>, n: U64): Array<Secret<U32>, 8> {
+  if (n < 56u64) { blk[n] = 0x80u8 }
+  blk.storeBe64(56u64, 512u64 +% 8u64 *% n)
+  var st = k.inner
+  sha256Block(st, blk)
+  var b2: Array<Secret<U8>, 64> = [0u8; 64]
+  for (i in 0u64 until 8u64) { b2.storeBe32(4u64 * i, st[i]) }
+  b2[32] = 0x80u8
+  b2.storeBe64(56u64, 768u64)
+  var st2 = k.outer
+  sha256Block(st2, b2)
+  st2
+}
+
+fun digestBytes(out: &mut Array<Secret<U8>, 32>, st: &Array<Secret<U32>, 8>) {
+  for (i in 0u64 until 8u64) { out.storeBe32(4u64 * i, st[i]) }
+}
+
+// "tls13 "
+private const TLS13: Array<U8, 6> = [116u8, 108u8, 115u8, 49u8, 51u8, 32u8]
+
+// HKDF-Expand-Label(k, label, "", len) for len <= 32 (one HMAC block) and a label of at most
+// 16 bytes; the caller takes the first len bytes.
+fun expandLabel(out: &mut Array<Secret<U8>, 32>, k: &HmacKey, label: &Slice<U8>, len: U64) {
+  var blk: Array<Secret<U8>, 64> = [0u8; 64]
+  val n = if (label.len <= 16u64) { label.len } else { 16u64 }
+  // HkdfLabel = uint16 length || opaque label<7..255> || opaque context<0..255>, then 0x01
+  blk[1] = len.truncU8()
+  blk[2] = (6u64 + n).truncU8()
+  for (j in 0u64 until 6u64) { blk[3u64 + j] = TLS13[j] }
+  for (j in 0u64 until n) { blk[9u64 + j] = label[j] }
+  blk[10u64 + n] = 1u8
+  val st = hmacShort(k, blk, 11u64 + n)
+  digestBytes(out, st)
+}

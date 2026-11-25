@@ -1,0 +1,4 @@
+package quic
+
+law varint_len_bounds(v: U64): viLen(v) <= 8u64 && viLen(v) >= 1u64
+  proof by bv
