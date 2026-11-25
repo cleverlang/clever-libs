@@ -146,24 +146,30 @@ RGB/RGBA written through `interleave3`/`interleave4` (`ST3`/`ST4`).
 RGB, RGBA or gray input, quality 1..100, 4:4:4 / 4:2:2 / 4:2:0, optional restart interval;
 baseline, Annex K tables, JFIF header. One MCU row at a time:
 
-1. `fillMcuRow`: rows are converted (16 pixels a step: `LD3`/`LD4`, unsigned widening
-   products, the three channels' high halves) into the Y strip and, for subsampled chroma,
-   into full-resolution rows that are extended to the block width and averaged in pairs or
-   2x2 squares with libjpeg's alternating bias. Rows below the image follow libjpeg's two
-   rules (the last row of a sampling group, then the last downsampled row).
-2. `fdctQuant`: the forward DCT in the lanes of 16-bit vectors (the transpose of the IDCT,
-   same biased products), then division by `8 q` with rounding as two high multiplies by
-   libjpeg's reciprocals, then the mask of nonzero coefficients in zig-zag order from one
-   64-byte table lookup (`lookup64` over the zero-test bytes) and `maskBits`.
-3. `encodeBlock`: the block coder walks the set bits of that mask (`ctz`), so a zero
-   coefficient costs nothing. **The bit writer has no branch per symbol**: it appends to a
-   4 KB buffer by storing the pending bits as 8 big-endian bytes and advancing by the whole
-   bytes among them; after each MCU `stuffCopy` moves the buffer to the output 16 bytes a
-   step, inserting the zero after each 0xFF (a step without one is a vector copy). The
-   first version flushed 32 bits behind a test and spent most of its time on that test's
-   mispredictions.
-4. Blocks an MCU has beyond its component's grid are libjpeg's dummy blocks (DC equal to
-   the previous block's, no AC): a zero difference and an EOB.
+1. `fillMcuRow`: rows are converted 16 pixels a step (`LD3`/`LD4` + indexed-lane unsigned
+   widening `UMULL`/`UMLAL` using `~x = 255 - x` so all RGB→YCbCr terms are positive, law
+   `rgb_ycc_pos_exact`). For interior 4:2:0 and 4:2:2 rows (`rgbRows420`, `rgbRow422`),
+   the chroma box-filter downsampling with libjpeg's alternating bias is fused in
+   registers, eliminating intermediate full-resolution chroma strip writes and reads.
+   Rows below the image follow libjpeg's two rules (the last row of a sampling group, then
+   the last downsampled row).
+2. `fdctQuant`: the forward DCT in 16-bit vector lanes with all-positive biased products
+   (workspace-loaded constants for indexed-lane `UMULL`/`UMLAL` with zero vector spills),
+   quantization by `mulHi` + `mulHiDbl` (`SQDMULH`) returning magnitude and sign mask,
+   fused NEON zig-zag scatter (`lookup64`), DC-only fast exit, and 16-coefficient quarter
+   packing (`pack16`, `lookup16`) producing packed `(nb << 12) | bits` entries directly in
+   zig-zag order.
+3. `encodeBlock`: walks the set bits of the AC mask (`ctz`) directly on zig-zag packed
+   coefficients using a pre-shifted Huffman table `ENC_HUFF2` (law `enc_huff2_matches`)
+   storing `(code << nb) | ((len + nb) << 26)`. Fast paths fuse `DC + EOB` and
+   `DC + AC[0] + EOB`, and the general AC loop is 2x-unrolled with `putBits2` (accumulating
+   two symbols into one 64-bit store) plus `last AC + EOB` fusion. Pending unstuffed bytes
+   are staged in a workspace-resident 4 KB buffer carried across MCUs and MCU rows, and
+   flushed in `>= 2560 B` bursts through a 64-bit SWAR `stuffCopy` (`storeLe64` when no
+   `0xFF` byte is present, branchless `storeLe16` + `cinc` otherwise).
+4. Interior 4:2:0 and 4:4:4 MCU rows run straight-line fast paths without dummy-block
+   checks; edge blocks beyond a component's grid emit libjpeg's dummy blocks (DC equal to
+   the previous block's, no AC).
 
 ## Total on untrusted input
 
@@ -217,12 +223,12 @@ pair of decodes differed.
 
 ## What is proven, what is tested
 
-Proven by the Clever kernel (`clever prove`, no `sorry`, 50 laws):
+Proven by the Clever kernel (`clever prove`, no `sorry`, 52 laws):
 
 | Law | File | Says |
 |---|---|---|
 | `zigzag_bijection`, `zigzag_is_figure_a6`, `zigzag_padding` | tables | the scan order and its inverse are mutually inverse permutations of 0..63; the order is the walk of Figure A.6; the 16 entries after it are 63 |
-| `enc_huff_is_canonical` | tables | the encoder's code table is the canonical code (Annex C) of the Annex K counts and symbols |
+| `enc_huff_is_canonical`, `enc_huff2_matches` | tables | the encoder's code table is the canonical code (Annex C) of the Annex K counts and symbols; the pre-shifted `ENC_HUFF2` table matches `(code << nb) \| ((len + nb) << 26)` |
 | `extend_branch_free`, `extend_range` | bits | the branch-free `EXTEND` equals F.2.2.1's; its results are nonzero 16-bit coefficients |
 | `refill_fast_count`, `has_ff_exact` | bits | a fast refill adds 4..8 whole bytes and leaves 57..64 bits; the one-word 0xFF test is exact |
 | `fused_entry_sound` | huffdec | a fused entry's value is the value the unfused path extracts from the same bits |
@@ -234,10 +240,10 @@ Proven by the Clever kernel (`clever prove`, no `sorry`, 50 laws):
 | `bias_product`, `bias_even`, `bias_odd_0`, `bias_odd_3`, `bias_odd_12`, `bias_sparse` | idct | the unsigned-product form of every IDCT accumulator equals jidctint-neon.c's signed form; the sparse constants are the full ones with inputs 4..7 zero |
 | `output_stage` | idct | the output stage equals NEON's rounding shift saturated to a signed byte, plus 128: a clamp to 0..255 |
 | `sparse_prefix` | idct | the first ten zig-zag positions, and not the eleventh, are in the top-left 4x4 |
-| `fdct_bias_even`, `fdct_bias_p1/p3/p5/p7`, `fdct_bias_zsum`, `fdct_bias_zsub`, `fdct_bias_constants` | fdct | the same for the forward DCT, in two-input pieces and the sums of their constants |
+| `fdct_bias_even`, `fdct_bias_p1/p3/p5/p7`, `fdct_bias_z3`, `fdct_bias_z4`, `fdct_bias_constants` | fdct | the same for the forward DCT, in two-input pieces and the sums of their constants |
 | `abs_by_mask` | fdct | the quantizer's sign handling |
 | `ycc_r_exact`, `ycc_b_exact`, `ycc_g_exact`, `ycc_g_unsigned`, `ycc_offsets_bounded` | color | the vector formulas equal jdcolor.c's tables for every input; the offsets fit signed 16-bit lanes |
-| `rgb_ycc_range`, `rgb_ycc_gray` | encode | RGB→YCbCr gives samples; gray gives Y = v, Cb = Cr = 128 |
+| `rgb_ycc_range`, `rgb_ycc_gray`, `rgb_ycc_pos_exact` | encode | RGB→YCbCr gives samples; gray gives Y = v, Cb = Cr = 128; the `~x` all-positive formula equals `jccolor.c` bit-for-bit |
 | `quality_scale_range` | encode | the quality scaling cannot overflow |
 | `value_bits_roundtrip` | huffenc | the bits the encoder appends for a value are the ones `EXTEND` maps back to it |
 | `h2v1_is_sample`, `h2v2_is_sample`, `h2v2_edge_is_replication` | upsample | the triangle filters give samples; the edge rule is the general rule with the neighbor repeated |
@@ -260,11 +266,10 @@ differential fuzzers under ASan/UBSan; both wasm routes against libjpeg-turbo.
   `SMULL` but kept a `TBL` and a `SHRN` per input. Replaced by the biased products.
 - **A flushing bit writer** (32 bits out behind a test): the test mispredicted on about a
   third of the symbols; the branch-free writer made encoding 12–27% faster.
-- **Not done**: the encoder's Huffman stage still handles one coefficient at a time with
-  scalar code (libjpeg-turbo's NEON coder computes all 64 categories and value bits in
-  vectors first), and its color conversion uses 32-bit lanes throughout; this is where
-  libjpeg-turbo's encoder is still ahead (BENCHMARKS.md). Progressive decoding stores and
-  re-reads every coefficient and does not use the sparse IDCT.
+- **Not done**: on native ARM64 NEON, encoding now beats libjpeg-turbo on 24 of 26 runs
+  (`1.081x` geomean), leaving small-image fixed setup on the 256x256 thumbnail (`0.95x`),
+  the Wasm SIMD128 `lookup64` expansion cost in the encoder, and progressive decoding's
+  stored-block path (which does not use the sparse IDCT).
 
 ## What the compiler taught us
 

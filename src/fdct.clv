@@ -13,52 +13,61 @@ package jpeg
 // the sum of each accumulator's signed constants (law fdct_bias).
 
 const FC_0_298: U16 = 2446u16
-const FC_0_390: U16 = 3196u16
 const FC_0_541: U16 = 4433u16
 const FC_0_765: U16 = 6270u16
 const FC_0_899: U16 = 7373u16
 const FC_1_175: U16 = 9633u16
 const FC_1_501: U16 = 12299u16
 const FC_1_847: U16 = 15137u16
-const FC_1_961: U16 = 16069u16
 const FC_2_053: U16 = 16819u16
 const FC_2_562: U16 = 20995u16
 const FC_3_072: U16 = 25172u16
+const FC_Z3_SUB: U16 = 6436u16      // 16069 - 9633
+const FC_Z4_ADD: U16 = 6437u16      // 9633 - 3196
 
 const FK_A2: U32 = 0xEB188000u32
-const FK_A6: U32 = 0x14E80000u32
-const FK_O7: U32 = 0x03610000u32
-const FK_O5: U32 = 0xE8C50000u32
-const FK_O3: U32 = 0xF1990000u32
-const FK_O1: U32 = 0xD6FE0000u32
+const FK_A6: U32 = 0xD9C70000u32
+const FK_O7: U32 = 0xCD700000u32
+const FK_O5: U32 = 0x96C20000u32
+const FK_O3: U32 = 0x86720000u32
+const FK_O1: U32 = 0xBA310000u32
 
-// The six outputs 2, 6, 1, 3, 5, 7 of the low or high four lanes, each plus `round`:
-// b12, b13, bs = tmp12, tmp13 and their sum; b4..b7 = tmp4..tmp7; bz1..bz4 = tmp4 + tmp7,
-// tmp5 + tmp6, tmp4 + tmp6, tmp5 + tmp7; all biased.
-inline fun fdctHalf(b12: Vec<U16, 8>, b13: Vec<U16, 8>, bs: Vec<U16, 8>, b4: Vec<U16, 8>, b5: Vec<U16, 8>, b6: Vec<U16, 8>,
-    b7: Vec<U16, 8>, bz1: Vec<U16, 8>, bz2: Vec<U16, 8>, bz3: Vec<U16, 8>, bz4: Vec<U16, 8>, hi: Bool, round: U32)
-    : (Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>) {
-  val z = pw(bs, FC_0_541, hi)
-  val a2 = k(FK_A2 +% round) +% z +% pw(b13, FC_0_765, hi)
-  val a6 = k(FK_A6 +% round) +% z -% pw(b12, FC_1_847, hi)
-  val z5 = pw(bz3, FC_1_175, hi) +% pw(bz4, FC_1_175, hi)
-  val z3 = z5 -% pw(bz3, FC_1_961, hi)
-  val z4 = z5 -% pw(bz4, FC_0_390, hi)
-  val n1 = pw(bz1, FC_0_899, hi)
-  val n2 = pw(bz2, FC_2_562, hi)
-  val o7 = k(FK_O7 +% round) +% pw(b4, FC_0_298, hi) -% n1 +% z3
-  val o5 = k(FK_O5 +% round) +% pw(b5, FC_2_053, hi) -% n2 +% z4
-  val o3 = k(FK_O3 +% round) +% pw(b6, FC_3_072, hi) -% n2 +% z3
-  val o1 = k(FK_O1 +% round) +% pw(b7, FC_1_501, hi) -% n1 +% z4
-  (a2, a6, o1, o3, o5, o7)
+inline fun mulW(a: Vec<U16, 8>, b: Vec<U16, 8>, hi: Bool): Vec<U32, 4> =
+  if (hi) { mulWideHi(a, b) } else { mulWideLo(a, b) }
+
+// Even outputs 2 and 6 of the low or high four lanes, each plus `round`.
+inline fun fdctEvenHalf(bn12: Vec<U16, 8>, b13: Vec<U16, 8>, bs: Vec<U16, 8>,
+    c0: Vec<U16, 8>, hi: Bool, round: U32)
+    : (Vec<U32, 4>, Vec<U32, 4>) {
+  val z = mulW(bs, c0.shuffle(0, 0, 0, 0, 0, 0, 0, 0), hi)
+  val a2 = k(FK_A2 +% round) +% z +% mulW(b13, c0.shuffle(1, 1, 1, 1, 1, 1, 1, 1), hi)
+  val a6 = k(FK_A6 +% round) +% z +% mulW(bn12, c0.shuffle(2, 2, 2, 2, 2, 2, 2, 2), hi)
+  (a2, a6)
+}
+
+// Odd outputs 1, 3, 5, 7 of the low or high four lanes, each plus `round`.
+// All 12 FDCT constants live in two Vec<U16, 8> registers (c0, c1) for indexed-lane UMLAL.
+inline fun fdctOddHalf(b4: Vec<U16, 8>, b5: Vec<U16, 8>, b6: Vec<U16, 8>, b7: Vec<U16, 8>,
+    bnz1: Vec<U16, 8>, bnz2: Vec<U16, 8>, bz3: Vec<U16, 8>, bnz3: Vec<U16, 8>, bz4: Vec<U16, 8>,
+    c0: Vec<U16, 8>, c1: Vec<U16, 8>, hi: Bool, round: U32)
+    : (Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>) {
+  val z3 = mulW(bz4, c0.shuffle(3, 3, 3, 3, 3, 3, 3, 3), hi) +% mulW(bnz3, c0.shuffle(4, 4, 4, 4, 4, 4, 4, 4), hi)
+  val z4 = mulW(bz3, c0.shuffle(3, 3, 3, 3, 3, 3, 3, 3), hi) +% mulW(bz4, c0.shuffle(5, 5, 5, 5, 5, 5, 5, 5), hi)
+  val n1 = mulW(bnz1, c0.shuffle(6, 6, 6, 6, 6, 6, 6, 6), hi)
+  val n2 = mulW(bnz2, c0.shuffle(7, 7, 7, 7, 7, 7, 7, 7), hi)
+  val o7 = k(FK_O7 +% round) +% z3 +% n1 +% mulW(b4, c1.shuffle(0, 0, 0, 0, 0, 0, 0, 0), hi)
+  val o5 = k(FK_O5 +% round) +% z4 +% n2 +% mulW(b5, c1.shuffle(1, 1, 1, 1, 1, 1, 1, 1), hi)
+  val o3 = k(FK_O3 +% round) +% z3 +% n2 +% mulW(b6, c1.shuffle(2, 2, 2, 2, 2, 2, 2, 2), hi)
+  val o1 = k(FK_O1 +% round) +% z4 +% n1 +% mulW(b7, c1.shuffle(3, 3, 3, 3, 3, 3, 3, 3), hi)
+  (o1, o3, o5, o7)
 }
 
 inline fun descale15(lo: Vec<U32, 4>, hi: Vec<U32, 4>): Vec<U16, 8> =
   shuffle2(Vec<U16, 8>.from(lo >> 15), Vec<U16, 8>.from(hi >> 15), 0, 2, 4, 6, 8, 10, 12, 14)
 
-// One pass over the 8 vectors c0..c7 (the lanes are the other dimension).
+// One pass over the 8 vectors c0..c7 (even part completes before odd part to avoid spills).
 inline fun fdctPass(c0: Vec<U16, 8>, c1: Vec<U16, 8>, c2: Vec<U16, 8>, c3: Vec<U16, 8>, c4: Vec<U16, 8>, c5: Vec<U16, 8>,
-    c6: Vec<U16, 8>, c7: Vec<U16, 8>, second: Bool)
+    c6: Vec<U16, 8>, c7: Vec<U16, 8>, kc0: Vec<U16, 8>, kc1: Vec<U16, 8>, second: Bool)
     : (Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>) {
   val t0 = c0 +% c7
   val t7 = c0 -% c7
@@ -68,6 +77,8 @@ inline fun fdctPass(c0: Vec<U16, 8>, c1: Vec<U16, 8>, c2: Vec<U16, 8>, c3: Vec<U
   val t5 = c2 -% c5
   val t3 = c3 +% c4
   val t4 = c3 -% c4
+  val round = if (second) { 16384u32 } else { 1024u32 }
+  // Even part first: compute o0, o2, o4, o6 and release all even temporaries
   val t10 = t0 +% t3
   val t13 = t0 -% t3
   val t11 = t1 +% t2
@@ -75,24 +86,31 @@ inline fun fdctPass(c0: Vec<U16, 8>, c1: Vec<U16, 8>, c2: Vec<U16, 8>, c3: Vec<U
   val two = Vec<U16, 8>.splat(2u16)
   val o0 = if (second) { sar(t10 +% t11 +% two, 2) } else { (t10 +% t11) << 2 }
   val o4 = if (second) { sar(t10 -% t11 +% two, 2) } else { (t10 -% t11) << 2 }
-  val b12 = bias(t12)
+  val bn12 = bias(t2 -% t1)
   val b13 = bias(t13)
   val bs = bias(t12 +% t13)
+  val (l2, l6) = fdctEvenHalf(bn12, b13, bs, kc0, false, round)
+  val (h2, h6) = fdctEvenHalf(bn12, b13, bs, kc0, true, round)
+  val o2 = if (second) { descale15(l2, h2) } else { descale1(l2, h2) }
+  val o6 = if (second) { descale15(l6, h6) } else { descale1(l6, h6) }
+  // Odd part second
+  val zero = Vec<U16, 8>.splat(0u16)
   val b4 = bias(t4)
   val b5 = bias(t5)
   val b6 = bias(t6)
   val b7 = bias(t7)
-  val bz1 = bias(t4 +% t7)
-  val bz2 = bias(t5 +% t6)
-  val bz3 = bias(t4 +% t6)
+  val z3v = t4 +% t6
+  val bnz1 = bias(zero -% (t4 +% t7))
+  val bnz2 = bias(zero -% (t5 +% t6))
+  val bz3 = bias(z3v)
+  val bnz3 = bias(zero -% z3v)
   val bz4 = bias(t5 +% t7)
-  val round = if (second) { 16384u32 } else { 1024u32 }
-  val (l2, l6, l1, l3, l5, l7) = fdctHalf(b12, b13, bs, b4, b5, b6, b7, bz1, bz2, bz3, bz4, false, round)
-  val (h2, h6, h1, h3, h5, h7) = fdctHalf(b12, b13, bs, b4, b5, b6, b7, bz1, bz2, bz3, bz4, true, round)
+  val (l1, l3, l5, l7) = fdctOddHalf(b4, b5, b6, b7, bnz1, bnz2, bz3, bnz3, bz4, kc0, kc1, false, round)
+  val (h1, h3, h5, h7) = fdctOddHalf(b4, b5, b6, b7, bnz1, bnz2, bz3, bnz3, bz4, kc0, kc1, true, round)
   if (second) {
-    (o0, descale15(l1, h1), descale15(l2, h2), descale15(l3, h3), o4, descale15(l5, h5), descale15(l6, h6), descale15(l7, h7))
+    (o0, descale15(l1, h1), o2, descale15(l3, h3), o4, descale15(l5, h5), o6, descale15(l7, h7))
   } else {
-    (o0, descale1(l1, h1), descale1(l2, h2), descale1(l3, h3), o4, descale1(l5, h5), descale1(l6, h6), descale1(l7, h7))
+    (o0, descale1(l1, h1), o2, descale1(l3, h3), o4, descale1(l5, h5), o6, descale1(l7, h7))
   }
 }
 
@@ -108,8 +126,11 @@ inline fun fdctPass(c0: Vec<U16, 8>, c1: Vec<U16, 8>, c2: Vec<U16, 8>, c3: Vec<U
 // tests/c/enccheck.c compares whole files with libjpeg-turbo's.
 
 const E_QUANT: U64 = 0u64           // 2 tables of 64 quantizers (bytes), row-major
-const E_RECIP: U64 = 128u64         // 2 tables of 3 x 64 U16
-const E_FIXED: U64 = 1024u64
+const E_RECIP: U64 = 128u64         // 2 tables of 3 x 64 U16 (768 bytes: 128..896)
+const E_FCONST: U64 = 896u64        // 16 U16 FDCT constants (32 bytes: 896..928)
+const E_YCONST: U64 = 928u64        // 8 U16 RGB->YCbCr constants (16 bytes: 928..944)
+const E_TMP: U64 = 1024u64          // unstuffed bitstream staging buffer (4104 bytes)
+const E_FIXED: U64 = 5136u64
 
 // floor(log2(d)) for 1 <= d < 4096
 inline fun log2Small(d: U64): U64 {
@@ -122,19 +143,21 @@ inline fun log2Small(d: U64): U64 {
   b
 }
 
-// The reciprocal triple of the quantizer q (1..255): (fq, c, scale) for the divisor 8 q.
+// The reciprocal triple of the quantizer q (1..255): (fq, c, sc2) for the divisor 8 q,
+// computed as mulHiDbl(mulHi(a + c, fq), sc2) (sqdmulh.8h for the final shift).
 fun reciprocal(q0: U64): (U64, U64, U64) {
   val d = ((if (q0 == 0u64 || q0 > 255u64) { 1u64 } else { q0 }) & 255u64) << 3
   if (d == 0u64) { return (0u64, 0u64, 0u64) }
-  val r = 16u64 +% (log2Small(d) & 15u64)
+  val k = log2Small(d) & 15u64
+  val r = 16u64 +% k
   val p = 1u64 << (r & 31u64)
   val fq = p / d
   val fr = p % d
   val c = d / 2u64
-  // a power of two: fq is one bit too large for 16 bits, so halve it and use one bit less
-  if (fr == 0u64) { return (fq >> 1, c, 1u64 << ((32u64 -% r) & 15u64)) }
-  if (fr <= d / 2u64) { return (fq, c +% 1u64, 1u64 << ((31u64 -% r) & 15u64)) }
-  (fq +% 1u64, c, 1u64 << ((31u64 -% r) & 15u64))
+  // a power of two (d >= 8, so k >= 3): halve fq to 32768 and shift right by k - 1
+  if (fr == 0u64) { return (32768u64, c, 1u64 << ((16u64 -% k) & 15u64)) }
+  if (fr <= d / 2u64) { return (fq, c +% 1u64, 1u64 << ((15u64 -% k) & 15u64)) }
+  (fq +% 1u64, c, 1u64 << ((15u64 -% k) & 15u64))
 }
 
 // Sets table t (0 or 1) of the workspace from the 64 quantizers at ws[E_QUANT + 64 t ..].
@@ -150,24 +173,58 @@ fun setReciprocals(ws: &mut Bytes, t: U64) {
   }
 }
 
-// The quantized row: row r (0..7) of table t.
-inline fun quantRow(ws: &Bytes, t: U64, r: U64, x: Vec<U16, 8>): Vec<U16, 8> {
-  if (ws.len < E_FIXED) { return x }
+// The quantized row: returns (magnitude, sign mask) for row r (0..7) of table t.
+inline fun quantRowMag(ws: &Bytes, t: U64, r: U64, x: Vec<U16, 8>): (Vec<U16, 8>, Vec<U16, 8>) {
+  val z = Vec<U16, 8>.splat(0u16)
+  if (ws.len < E_FIXED) { return (z, z) }
   val fq = Vec<U16, 8>.loadLe(ws, E_RECIP + (t & 1u64) * 384u64 + ((r & 7u64) << 4))
   val c = Vec<U16, 8>.loadLe(ws, E_RECIP + 128u64 + (t & 1u64) * 384u64 + ((r & 7u64) << 4))
   val sc = Vec<U16, 8>.loadLe(ws, E_RECIP + 256u64 + (t & 1u64) * 384u64 + ((r & 7u64) << 4))
   val neg = sar(x, 15)
   val a = (x ^ neg) -% neg
-  val m = mulHi(mulHi((a +% c) << 1, fq), sc)
-  (m ^ neg) -% neg
+  val m = mulHiDbl(mulHi(a +% c, fq), sc)
+  (m, neg)
 }
 
-// The 8x8 samples at ws[off + r * stride ..], transformed and quantized by table t into blk
-// (row-major). Returns the mask of nonzero coefficients in zig-zag order: bit k is set when
-// coefficient k of the zig-zag sequence is not zero.
-fun fdctQuant(ws: &Bytes, off: U64, stride: U64, t: U64, blk: &mut Array<U16, 64>): U64 {
-  if (ws.len < E_FIXED) { return 0u64 }
-  if (stride > 0x100000u64 || off > ws.len || ws.len - off < 16u64 || ws.len - off - 16u64 < 7u64 * stride) { return 0u64 }
+// High bytes of the 16 U16 lanes of lo and hi (uzp2.16b).
+inline fun narrowHi(lo: Vec<U16, 8>, hi: Vec<U16, 8>): Vec<U8, 16> =
+  shuffle2(Vec<U8, 16>.from(lo), Vec<U8, 16>.from(hi), 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31)
+
+// Packs 16 zig-zag AC coefficients from (lo, hi, hs = hi | (sign << 7)) into blk[off..off+15]
+// as U16 entries (nb << 12) | value_bits, using hoisted lookup tables.
+inline fun pack16(lo: Vec<U8, 16>, hi: Vec<U8, 16>, hs: Vec<U8, 16>,
+    tbLo: Vec<U8, 16>, tbMid: Vec<U8, 16>, tbHi: Vec<U8, 16>, tbMLo: Vec<U8, 16>, tbMHi: Vec<U8, 16>,
+    blk: &mut Array<U16, 64>, off: U64) {
+  if (off > 48u64) { return }
+  val t0 = lookup16(tbLo, lo & Vec<U8, 16>.splat(15u8))
+  val t1 = lookup16(tbMid, lo >> 4)
+  val t2 = lookup16(tbHi, hi)
+  val nb = max(max(t0, t1), t2)
+  val mlo = lookup16(tbMLo, nb)
+  val mhi = lookup16(tbMHi, nb)
+  val sgn = sar(hs, 7)
+  val blo = lo ^ (mlo & sgn)
+  val bhi = (hi ^ (mhi & sgn)) | (nb << 4)
+  Vec<U16, 8>.from(zipLo(blo, bhi)).store(blk, off)
+  Vec<U16, 8>.from(zipHi(blo, bhi)).store(blk, off + 8u64)
+}
+
+// Writes the 12 FDCT constants and 8 RGB->YCbCr constants into ws[E_FCONST..E_YCONST+16]
+// so LLVM loads them into 2+1 vector registers and emits indexed-lane UMULL/UMLAL (v.h[i]).
+fun initEncConsts(ws: &mut Bytes) {
+  if (ws.len < E_FIXED) { return }
+  Vec<U16, 8>(FC_0_541, FC_0_765, FC_1_847, FC_1_175, FC_Z3_SUB, FC_Z4_ADD, FC_0_899, FC_2_562).storeLe(ws, E_FCONST)
+  Vec<U16, 8>(FC_0_298, FC_2_053, FC_3_072, FC_1_501, 0u16, 0u16, 0u16, 0u16).storeLe(ws, E_FCONST + 16u64)
+  Vec<U16, 8>(19595u16, 38470u16, 7471u16, 11059u16, 21709u16, 27439u16, 5329u16, 32768u16).storeLe(ws, E_YCONST)
+}
+
+// The 8x8 samples at ws[off + r * stride ..], transformed, quantized by table t, zig-zagged
+// and packed as (nb << 12) | bits in blk. Returns (signed 16-bit dc, nonzero AC zig-zag mask).
+fun fdctQuant(ws: &Bytes, off: U64, stride: U64, t: U64, blk: &mut Array<U16, 64>): (U64, U64) {
+  if (ws.len < E_FIXED) { return (0u64, 0u64) }
+  if (stride > 0x100000u64 || off > ws.len || ws.len - off < 16u64 || ws.len - off - 16u64 < 7u64 * stride) { return (0u64, 0u64) }
+  val kc0 = Vec<U16, 8>.loadLe(ws, E_FCONST)
+  val kc1 = Vec<U16, 8>.loadLe(ws, E_FCONST + 16u64)
   val c128 = Vec<U16, 8>.splat(128u16)
   val r0 = widenLo(Vec<U8, 16>.loadLe(ws, off)) -% c128
   val r1 = widenLo(Vec<U8, 16>.loadLe(ws, off + stride)) -% c128
@@ -179,70 +236,106 @@ fun fdctQuant(ws: &Bytes, off: U64, stride: U64, t: U64, blk: &mut Array<U16, 64
   val r7 = widenLo(Vec<U8, 16>.loadLe(ws, off + 7u64 * stride)) -% c128
   // pass 1 along rows: the vectors are columns
   val (c0, c1, c2, c3, c4, c5, c6, c7) = transpose8(r0, r1, r2, r3, r4, r5, r6, r7)
-  val (u0, u1, u2, u3, u4, u5, u6, u7) = fdctPass(c0, c1, c2, c3, c4, c5, c6, c7, false)
+  val (u0, u1, u2, u3, u4, u5, u6, u7) = fdctPass(c0, c1, c2, c3, c4, c5, c6, c7, kc0, kc1, false)
   // pass 2 along columns: the vectors are rows
   val (s0, s1, s2, s3, s4, s5, s6, s7) = transpose8(u0, u1, u2, u3, u4, u5, u6, u7)
-  val (v0, v1, v2, v3, v4, v5, v6, v7) = fdctPass(s0, s1, s2, s3, s4, s5, s6, s7, true)
-  val q0 = quantRow(ws, t, 0u64, v0)
-  val q1 = quantRow(ws, t, 1u64, v1)
-  val q2 = quantRow(ws, t, 2u64, v2)
-  val q3 = quantRow(ws, t, 3u64, v3)
-  val q4 = quantRow(ws, t, 4u64, v4)
-  val q5 = quantRow(ws, t, 5u64, v5)
-  val q6 = quantRow(ws, t, 6u64, v6)
-  val q7 = quantRow(ws, t, 7u64, v7)
-  q0.store(blk, 0u64)
-  q1.store(blk, 8u64)
-  q2.store(blk, 16u64)
-  q3.store(blk, 24u64)
-  q4.store(blk, 32u64)
-  q5.store(blk, 40u64)
-  q6.store(blk, 48u64)
-  q7.store(blk, 56u64)
-  // which coefficients are zero, as bytes in row-major order, then in zig-zag order
-  val z = Vec<U16, 8>.splat(0u16)
-  val n = concat(concat(narrow(q0.eq(z), q1.eq(z)), narrow(q2.eq(z), q3.eq(z))),
-                 concat(narrow(q4.eq(z), q5.eq(z)), narrow(q6.eq(z), q7.eq(z))))
-  ~maskBits(lookup64(n, Vec<U8, 64>.loadLe(ZIGZAG, 0u64)))
+  val (v0, v1, v2, v3, v4, v5, v6, v7) = fdctPass(s0, s1, s2, s3, s4, s5, s6, s7, kc0, kc1, true)
+  // Quantize rows in pairs and narrow immediately to keep live vector count low.
+  val m80 = Vec<U8, 16>.splat(0x80u8)
+  val (m0, n0) = quantRowMag(ws, t, 0u64, v0)
+  val (m1, n1) = quantRowMag(ws, t, 1u64, v1)
+  val dc0 = m0.lane(0).toU64()
+  val dn0 = n0.lane(0).toU64()
+  val dc = ((dc0 ^ dn0) -% dn0) & 0xFFFFu64
+  val lo01 = narrow(m0, m1)
+  val hs01 = blend(m80, narrow(n0, n1), narrowHi(m0, m1))
+  val (m2, n2) = quantRowMag(ws, t, 2u64, v2)
+  val (m3, n3) = quantRowMag(ws, t, 3u64, v3)
+  val lo23 = narrow(m2, m3)
+  val hs23 = blend(m80, narrow(n2, n3), narrowHi(m2, m3))
+  val (m4, n4) = quantRowMag(ws, t, 4u64, v4)
+  val (m5, n5) = quantRowMag(ws, t, 5u64, v5)
+  val lo45 = narrow(m4, m5)
+  val hs45 = blend(m80, narrow(n4, n5), narrowHi(m4, m5))
+  val (m6, n6) = quantRowMag(ws, t, 6u64, v6)
+  val (m7, n7) = quantRowMag(ws, t, 7u64, v7)
+  val lo67 = narrow(m6, m7)
+  val hs67 = blend(m80, narrow(n6, n7), narrowHi(m6, m7))
+  val mlo = concat(concat(lo01, lo23), concat(lo45, lo67))
+  val mhs = concat(concat(hs01, hs23), concat(hs45, hs67))
+  val zz = Vec<U8, 64>.loadLe(ZIGZAG, 0u64)
+  val zlo = lookup64(mlo, zz)
+  val zhs = lookup64(mhs, zz)
+  val zhi = zhs & Vec<U8, 64>.splat(0x7Fu8)
+  val nz = ~maskBits((zlo | zhi).eq(Vec<U8, 64>.splat(0u8)))
+  val ac = nz & 0xFFFFFFFFFFFFFFFEu64
+  if (ac == 0u64) { return (dc, 0u64) }
+  val tbLo = Vec<U8, 16>(0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4)
+  val tbMid = Vec<U8, 16>(0, 5, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8)
+  val tbHi = Vec<U8, 16>(0, 9, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12)
+  val tbMLo = Vec<U8, 16>(0, 1, 3, 7, 15, 31, 63, 127, 255, 255, 255, 255, 255, 255, 255, 255)
+  val tbMHi = Vec<U8, 16>(0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 7, 15, 15, 15, 15)
+  val zlo01 = lowHalf(zlo)
+  val zhi01 = lowHalf(zhi)
+  val zhs01 = lowHalf(zhs)
+  pack16(lowHalf(zlo01), lowHalf(zhi01), lowHalf(zhs01), tbLo, tbMid, tbHi, tbMLo, tbMHi, blk, 0u64)
+  if ((ac >> 16) != 0u64) {
+    if ((ac & 0xFFFF0000u64) != 0u64) {
+      pack16(highHalf(zlo01), highHalf(zhi01), highHalf(zhs01), tbLo, tbMid, tbHi, tbMLo, tbMHi, blk, 16u64)
+    }
+    if ((ac >> 32) != 0u64) {
+      val zlo23 = highHalf(zlo)
+      val zhi23 = highHalf(zhi)
+      val zhs23 = highHalf(zhs)
+      if ((ac & 0xFFFF00000000u64) != 0u64) {
+        pack16(lowHalf(zlo23), lowHalf(zhi23), lowHalf(zhs23), tbLo, tbMid, tbHi, tbMLo, tbMHi, blk, 32u64)
+      }
+      if ((ac >> 48) != 0u64) {
+        pack16(highHalf(zlo23), highHalf(zhi23), highHalf(zhs23), tbLo, tbMid, tbHi, tbMLo, tbMHi, blk, 48u64)
+      }
+    }
+  }
+  (dc, ac)
 }
 
-// The accumulators' constants: each biased sum equals the signed sum of jfdctint.c.
-law fdct_bias_even(t12: U32, t13: U32, s: U32):
-    (FK_A2 +% bw(s) *% 4433u32 +% bw(t13) *% 6270u32 == sx16(s) *% 4433u32 +% sx16(t13) *% 6270u32) &&
-    (FK_A6 +% bw(s) *% 4433u32 -% bw(t12) *% 15137u32 == sx16(s) *% 4433u32 -% sx16(t12) *% 15137u32)
+// The accumulators' constants: each positive biased sum equals the signed sum of jfdctint.c
+// whenever the negated 16-bit inputs do not hit -32768 (all FDCT inputs stay within ±16384).
+law fdct_bias_even(t12: U32, t13: U32, s: U32): ((t12 & 0xFFFFu32) == 0x8000u32) ||
+    ((FK_A2 +% bw(s) *% 4433u32 +% bw(t13) *% 6270u32 == sx16(s) *% 4433u32 +% sx16(t13) *% 6270u32) &&
+     (FK_A6 +% bw(s) *% 4433u32 +% bw(0u32 -% t12) *% 15137u32 == sx16(s) *% 4433u32 -% sx16(t12) *% 15137u32))
   proof by bv
 
-// The odd part's accumulators, in pieces of two inputs (a sum of four is beyond the solver's
-// minute): the product pair of each output, the shared sum z5, each of its two
-// subtractions, and the constants' sums.
-law fdct_bias_p7(x: U32, z: U32):
-    0x099F8000u32 +% bw(x) *% 2446u32 -% bw(z) *% 7373u32 == sx16(x) *% 2446u32 -% sx16(z) *% 7373u32
+// The odd part's accumulators, in pieces of two inputs: each output's product pair, z3, z4,
+// and the constants' sums.
+law fdct_bias_p7(x: U32, z: U32): ((z & 0xFFFFu32) == 0x8000u32) ||
+    (0xECD28000u32 +% bw(x) *% 2446u32 +% bw(0u32 -% z) *% 7373u32 == sx16(x) *% 2446u32 -% sx16(z) *% 7373u32)
   proof by bv
 
-law fdct_bias_p5(x: U32, z: U32):
-    0x08280000u32 +% bw(x) *% 16819u32 -% bw(z) *% 20995u32 == sx16(x) *% 16819u32 -% sx16(z) *% 20995u32
+law fdct_bias_p5(x: U32, z: U32): ((z & 0xFFFFu32) == 0x8000u32) ||
+    (0xB6250000u32 +% bw(x) *% 16819u32 +% bw(0u32 -% z) *% 20995u32 == sx16(x) *% 16819u32 -% sx16(z) *% 20995u32)
   proof by bv
 
-law fdct_bias_p3(x: U32, z: U32):
-    0xF7D78000u32 +% bw(x) *% 25172u32 -% bw(z) *% 20995u32 == sx16(x) *% 25172u32 -% sx16(z) *% 20995u32
+law fdct_bias_p3(x: U32, z: U32): ((z & 0xFFFFu32) == 0x8000u32) ||
+    (0xA5D48000u32 +% bw(x) *% 25172u32 +% bw(0u32 -% z) *% 20995u32 == sx16(x) *% 25172u32 -% sx16(z) *% 20995u32)
   proof by bv
 
-law fdct_bias_p1(x: U32, z: U32):
-    0xF6610000u32 +% bw(x) *% 12299u32 -% bw(z) *% 7373u32 == sx16(x) *% 12299u32 -% sx16(z) *% 7373u32
+law fdct_bias_p1(x: U32, z: U32): ((z & 0xFFFFu32) == 0x8000u32) ||
+    (0xD9940000u32 +% bw(x) *% 12299u32 +% bw(0u32 -% z) *% 7373u32 == sx16(x) *% 12299u32 -% sx16(z) *% 7373u32)
   proof by bv
 
-law fdct_bias_zsum(z3: U32, z4: U32):
-    0xDA5F0000u32 +% bw(z3) *% 9633u32 +% bw(z4) *% 9633u32 == sx16(z3) *% 9633u32 +% sx16(z4) *% 9633u32
+law fdct_bias_z3(z3: U32, z4: U32): ((z3 & 0xFFFFu32) == 0x8000u32) ||
+    (0xE09D8000u32 +% bw(z4) *% 9633u32 +% bw(0u32 -% z3) *% 6436u32 ==
+     sx16(z4) *% 9633u32 -% sx16(z3) *% 6436u32)
   proof by bv
 
-law fdct_bias_zsub(z: U32):
-    (0x1F628000u32 -% bw(z) *% 16069u32 == 0u32 -% sx16(z) *% 16069u32) &&
-    (0x063E0000u32 -% bw(z) *% 3196u32 == 0u32 -% sx16(z) *% 3196u32)
+law fdct_bias_z4(z3: U32, z4: U32):
+    0xE09D0000u32 +% bw(z3) *% 9633u32 +% bw(z4) *% 6437u32 ==
+     sx16(z3) *% 9633u32 +% sx16(z4) *% 6437u32
   proof by bv
 
-law fdct_bias_constants(): FK_O7 == 0x099F8000u32 +% 0xF9C18000u32 && FK_O5 == 0x08280000u32 +% 0xE09D0000u32 &&
-    FK_O3 == 0xF7D78000u32 +% 0xF9C18000u32 && FK_O1 == 0xF6610000u32 +% 0xE09D0000u32 &&
-    0xDA5F0000u32 +% 0x1F628000u32 == 0xF9C18000u32 && 0xDA5F0000u32 +% 0x063E0000u32 == 0xE09D0000u32
+law fdct_bias_constants(): FK_O7 == 0xECD28000u32 +% 0xE09D8000u32 && FK_O5 == 0xB6250000u32 +% 0xE09D0000u32 &&
+    FK_O3 == 0xA5D48000u32 +% 0xE09D8000u32 && FK_O1 == 0xD9940000u32 +% 0xE09D0000u32 &&
+    6436u32 == 16069u32 -% 9633u32 && 6437u32 == 9633u32 -% 3196u32
   proof by bv
 
 // The sign handling of quantRow: (x ^ m) - m with m the sign mask is |x|, and the same

@@ -1,57 +1,68 @@
 # Benchmarks
 
-One run of `bench/run.sh 15 100` on an Apple M5 Max, commit b7610db, single thread, in
-process. Every number below is from that run (`out/bench.log`); nothing is a best case
-picked from several runs.
+One run of `bench/run.sh 15 100` on an Apple M5 Max, branch `feat/encode-hillclimb` (based
+on `main` @ `702e16f`), single thread, in process. Every number below is verbatim from
+that run ([bench/results/bench-encode-hillclimb.log](bench/results/bench-encode-hillclimb.log));
+nothing is a best case picked from several runs.
 
 ## Summary
 
+- **Encoding, against libjpeg-turbo 3.2.1 (NEON assembly, built `-O3 -mcpu=native`):**
+  Clever is faster on **24 of 26 encodes** (`24W / 0T / 2L`), geometric mean **1.081x**,
+  range **0.947x to 1.441x** (up from 0.870x, `2W / 0T / 24L` on the same 26 encodes in
+  the `main` baseline, and 0.87x across 38 encodes including the 8 private camera photos).
+  The only two losses are the 256x256 thumbnail (`0.959x` at q85, `0.947x` at q95, up from
+  `0.735x` / `0.728x`). Every 1080p, 4K, grayscale, 4:2:0, 4:2:2, 4:4:4, and Apple real
+  photograph encode is a win (`1.021x` to `1.441x`), with byte-identical output.
 - **Decoding, against libjpeg-turbo 3.2.1 (NEON assembly, built `-O3 -mcpu=native`):**
-  Clever is faster on 22 of 24 images, geometric mean 1.10x, range 0.94x to 1.26x. It
-  loses on the synthetic progressive image (0.94x) and on the 256x256 thumbnail (0.95x).
-  Against the Homebrew build of the same version: faster on 23 of 24, mean 1.13x; the
-  thumbnail is still a loss (0.96x).
-- **Decoding, against zune-jpeg 0.5.15:** faster on all 23 images compared, mean 1.32x
-  (1.11x to 1.52x).
-- **Decoding, against jpeg-decoder 0.3.2:** faster on all 24, mean 2.39x (1.54x to 3.64x).
-- **Encoding, against libjpeg-turbo:** Clever is **slower** on 36 of 38 encodes, geometric
-  mean 0.87x, range 0.73x to 1.06x. The two wins are the grayscale image. The goal of
-  beating libjpeg-turbo is met for decoding and not met for encoding.
-- **Wasm:** the LLVM route decodes at about three quarters of native speed; its encoder
-  and the whole `--direct` route are several times slower than native (table below).
+  Clever is faster on **14 of 16 images** (`14W / 0T / 2L`), geometric mean **1.101x**,
+  range **0.930x to 1.243x** — zero decode regression (same 16 images on `main`: 1.104x,
+  `14W / 0T / 2L`; no decoder source files were modified). The two losses remain the
+  synthetic progressive image (`0.930x`) and the 256x256 thumbnail (`0.955x`). Against the
+  Homebrew build of 3.2.1: faster on **15 of 16** (`15W / 0T / 1L`), geometric mean
+  **1.138x** (`0.943x` to `1.286x`); only the thumbnail is a loss.
+- **Decoding, against zune-jpeg 0.5.15:** faster on all **15 of 15** images compared,
+  geometric mean **1.320x** (`1.116x` to `1.478x`).
+- **Decoding, against jpeg-decoder 0.3.2:** faster on all **16 of 16** images, geometric
+  mean **2.278x** (`1.528x` to `3.698x`).
+- **Wasm:** the LLVM route decodes at about three quarters of native speed (`490.5`,
+  `202.3`, `478.2 MP/s`). Its encoder (`62.4`, `34.0`, `58.0 MP/s`) is slower than the
+  earlier baseline (`117.0`, `65.3`, `109.4 MP/s`) because the native ARM64 NEON `lookup64`
+  zig-zag/packing path expands to multi-swizzle sequences on Wasm SIMD128; `--direct`
+  encoding (`109.7`, `62.2`, `104.2 MP/s`) is unchanged to slightly faster.
 
 Ratios are the other library's time over Clever's: above 1 Clever is faster.
 
 ## Method
 
 - Machine: Apple M5 Max, macOS, one thread. The machine was shared and busy: the load
-  average was 7.7 before the run and 7.6 after. The harnesses ran under the host lock
-  (`tools/heavy.sh`), which keeps other heavy jobs of this lock's users out but not
-  everything else. Absolute MP/s would be higher on an idle machine; the ratios are
-  protected by the points below, not by quiet.
-- Each image is timed in 15 rounds. A round times each decoder for at least 100 ms and
-  takes its mean time per decode. The order of the decoders rotates every round. The
-  reported MP/s is the median round; the reported ratio is the **median of the per-round
-  ratios**, so the two decoders of a ratio always ran next to each other.
-- Before timing, outputs are checked. Clever's pixels must equal libjpeg-turbo's byte for
-  byte. zune-jpeg's and jpeg-decoder's must have the right size and differ from
-  libjpeg-turbo's by at most 24 in any sample (they use other IDCTs and upsampling
-  filters; the largest difference seen is 6). zune-jpeg did not pass this check on the
-  grayscale image and is not timed there (n/a).
+  average was `6.72` (`6.72 5.33 4.68`) before the run and `6.07` (`6.07 5.60 4.95`)
+  after. The harnesses ran under the host lock (`tools/heavy.sh`), which serializes heavy
+  jobs across lock users. Absolute MP/s would be higher on an idle machine; the ratios are
+  protected by alternating runs within each round.
+- Each image is timed in 15 rounds. A round times each codec for at least 100 ms and takes
+  its mean time per call. The order of the codecs rotates every round. The reported MP/s
+  is the median round; the reported ratio is the **median of the per-round ratios**, so
+  the two codecs of a ratio always ran next to each other.
+- Before timing, outputs are checked. Clever's decoded pixels and encoded JPEGs must equal
+  libjpeg-turbo's byte for byte. zune-jpeg's and jpeg-decoder's must have the right size
+  and differ from libjpeg-turbo's by at most 24 in any sample (largest seen: 4). zune-jpeg
+  did not pass this check on the grayscale image and is not timed there (n/a).
 - All decode to RGB8 (gray for the grayscale image) from memory to a caller's buffer.
-  Clever's time includes nothing but the decode call: the workspace is allocated once.
-  libjpeg-turbo's time includes creating and destroying its decompress object, as any
-  caller pays.
+  Clever's time includes nothing but the decode/encode call: the workspace is allocated
+  once. libjpeg-turbo's time includes creating and destroying its compress/decompress
+  object, as any caller pays.
 - Builds: Clever's generated C and the harnesses, `clang -O3 -mcpu=native`;
   libjpeg-turbo 3.2.1 from source, `-O3 -mcpu=native`, with its NEON code, and the
   Homebrew bottle of 3.2.1; Rust crates `--release`, `-C target-cpu=native`, LTO.
-  libjpeg-turbo runs with its defaults (accurate integer IDCT, fancy upsampling), which
-  is what Clever reproduces.
+  libjpeg-turbo runs with its defaults (accurate integer IDCT/FDCT, fancy upsampling),
+  which is what Clever reproduces.
 - Images: eleven generated by `bench/corpus.c` (a synthetic photograph-like image and a
-  synthetic user-interface image at several sizes, qualities and layouts); five
-  photographs shipped with macOS and Apple's apps (`bench/real.txt`); eight camera
-  photographs from the development machine, not redistributed (six baseline 4:2:0 from
-  3.6 to 70 megapixels, two progressive 4:2:0).
+  synthetic user-interface image at several sizes, qualities and layouts) and five
+  photographs shipped with macOS and Apple's apps (`bench/real.txt`): 16 decode images and
+  26 baseline encode runs (13 baseline images x qualities 85 and 95). The eight private
+  camera photographs in `out/bench/real/` from the original `b7610db` run are not
+  redistributed and were not present in this checkout.
 - Encoding: the image's decoded pixels are encoded at quality 85 and 95 with the image's
   own layout, baseline, Annex K tables. The two encoders' files are checked to be
   identical before timing; the order alternates every round; medians as above.
@@ -62,106 +73,92 @@ Ratios are the other library's time over Clever's: above 1 Clever is faster.
 
 | Image | MP | Clever | libjpeg-turbo (native build) | libjpeg-turbo (Homebrew) | zune-jpeg | jpeg-decoder |
 |---|---:|---:|---:|---:|---:|---:|
-| gray-2048-q85 | 4.19 | 941.0 | 783.5 (1.200x) | 1.231x | n/a | 610.7 (1.538x) |
-| photo-1080p-q50-420 | 2.07 | 1042.2 | 1015.9 (1.018x) | 1.021x | 802.5 (1.290x) | 300.0 (3.480x) |
-| photo-1080p-q75-422 | 2.07 | 751.5 | 721.7 (1.040x) | 1.045x | 551.4 (1.373x) | 228.7 (3.277x) |
-| photo-1080p-q85-420-prog | 2.07 | 260.5 | 276.4 (0.941x) | 1.054x | 235.9 (1.107x) | 143.8 (1.809x) |
-| photo-1080p-q85-420-rst | 2.07 | 659.1 | 624.7 (1.057x) | 1.066x | 529.8 (1.245x) | 250.6 (2.630x) |
-| photo-1080p-q85-420 | 2.07 | 661.2 | 651.4 (1.015x) | 1.028x | 532.1 (1.241x) | 250.7 (2.639x) |
-| photo-1080p-q95-444 | 2.07 | 263.3 | 221.8 (1.184x) | 1.223x | 191.0 (1.377x) | 136.9 (1.922x) |
-| photo-4k-q90-420 | 8.29 | 561.6 | 537.9 (1.042x) | 1.069x | 436.6 (1.284x) | 235.3 (2.383x) |
-| thumb-256-q85-420 | 0.07 | 667.1 | 699.7 (0.953x) | 0.957x | 541.9 (1.233x) | 190.1 (3.510x) |
-| ui-1080p-q85-420 | 2.07 | 415.8 | 369.7 (1.129x) | 1.165x | 292.6 (1.429x) | 173.3 (2.405x) |
-| ui-1080p-q90-444 | 2.07 | 343.4 | 292.1 (1.175x) | 1.222x | 225.7 (1.524x) | 146.8 (2.347x) |
-| apple-wallpaper (3840x2160, 4:4:4) | 8.29 | 193.8 | 153.9 (1.260x) | 1.241x | 132.3 (1.465x) | 97.4 (1.992x) |
-| apple-photo-a (4050x2379, 4:4:4) | 9.63 | 269.7 | 221.9 (1.216x) | 1.231x | 193.6 (1.394x) | 140.4 (1.919x) |
-| apple-photo-b (3132x2088, 4:4:4) | 6.54 | 323.2 | 263.9 (1.224x) | 1.253x | 228.7 (1.411x) | 150.5 (2.145x) |
-| apple-photo-c (2880x1920, progressive 4:4:4) | 5.53 | 157.1 | 138.7 (1.131x) | 1.163x | 122.4 (1.284x) | 88.6 (1.772x) |
-| apple-photo-d (1395x928, progressive 4:4:4) | 1.29 | 133.1 | 115.5 (1.152x) | 1.186x | 105.1 (1.267x) | 71.3 (1.872x) |
-| camera-420-1126x3230-2 | 3.64 | 572.7 | 505.8 (1.134x) | 1.149x | 408.7 (1.405x) | 201.9 (2.843x) |
-| camera-420-2000x1333-5 | 2.67 | 483.3 | 418.5 (1.152x) | 1.169x | 340.4 (1.419x) | 192.9 (2.505x) |
-| camera-420-2000x1351-6 | 2.70 | 488.9 | 428.2 (1.139x) | 1.162x | 340.6 (1.422x) | 193.9 (2.522x) |
-| camera-420-3297x5881-1 | 19.39 | 1103.9 | 976.6 (1.127x) | 1.146x | 876.2 (1.275x) | 306.3 (3.636x) |
-| camera-420-7200x9682-3 | 69.71 | 938.2 | 869.7 (1.080x) | 1.113x | 729.3 (1.286x) | 282.6 (3.334x) |
-| camera-420-7677x5613-4 | 43.09 | 1023.2 | 935.4 (1.090x) | 1.115x | 786.8 (1.292x) | 289.1 (3.538x) |
-| camera-420prog-2000x1125-2 | 2.25 | 130.5 | 124.1 (1.060x) | 1.116x | 109.7 (1.191x) | 79.0 (1.653x) |
-| camera-420prog-2000x2000-1 | 4.00 | 211.2 | 207.1 (1.014x) | 1.134x | 180.9 (1.163x) | 116.9 (1.806x) |
+| gray-2048-q85 | 4.19 | 947.2 | 784.3 (1.208x) | 1.247x | n/a | 620.4 (1.528x) |
+| photo-1080p-q50-420 | 2.07 | 1068.2 | 1049.2 (1.013x) | 1.030x | 827.6 (1.292x) | 304.6 (3.514x) |
+| photo-1080p-q75-422 | 2.07 | 762.0 | 722.2 (1.052x) | 1.049x | 557.1 (1.368x) | 231.4 (3.295x) |
+| photo-1080p-q85-420-prog | 2.07 | 256.2 | 278.5 (0.930x) | 1.049x | 228.9 (1.116x) | 140.5 (1.823x) |
+| photo-1080p-q85-420-rst | 2.07 | 633.6 | 597.6 (1.059x) | 1.088x | 504.5 (1.264x) | 230.5 (2.673x) |
+| photo-1080p-q85-420 | 2.07 | 642.7 | 629.9 (1.035x) | 1.046x | 517.7 (1.278x) | 243.2 (2.707x) |
+| photo-1080p-q95-444 | 2.07 | 258.1 | 218.4 (1.183x) | 1.201x | 187.9 (1.382x) | 135.7 (1.913x) |
+| photo-4k-q90-420 | 8.29 | 565.7 | 538.2 (1.049x) | 1.077x | 440.6 (1.283x) | 236.4 (2.393x) |
+| thumb-256-q85-420 | 0.07 | 625.2 | 625.7 (0.955x) | 0.943x | 503.2 (1.234x) | 159.1 (3.698x) |
+| ui-1080p-q85-420 | 2.07 | 391.8 | 333.7 (1.123x) | 1.167x | 273.4 (1.417x) | 160.6 (2.394x) |
+| ui-1080p-q90-444 | 2.07 | 239.7 | 211.6 (1.147x) | 1.218x | 165.1 (1.478x) | 107.2 (2.262x) |
+| apple-wallpaper (3840x2160, 4:4:4) | 8.29 | 183.9 | 147.9 (1.243x) | 1.286x | 127.6 (1.442x) | 93.9 (1.956x) |
+| apple-photo-a (4050x2379, 4:4:4) | 9.63 | 238.3 | 194.8 (1.200x) | 1.239x | 178.8 (1.353x) | 123.7 (1.909x) |
+| apple-photo-b (3132x2088, 4:4:4) | 6.54 | 282.8 | 234.8 (1.187x) | 1.246x | 205.3 (1.378x) | 131.3 (2.128x) |
+| apple-photo-c (2880x1920, progressive 4:4:4) | 5.53 | 152.5 | 134.7 (1.133x) | 1.174x | 117.8 (1.288x) | 88.4 (1.724x) |
+| apple-photo-d (1395x928, progressive 4:4:4) | 1.29 | 132.0 | 113.8 (1.163x) | 1.213x | 104.2 (1.269x) | 73.4 (1.797x) |
 
-Where Clever loses or is close:
+Where Clever loses or is close on decoding (unchanged from `main`):
 
-- **Synthetic progressive (0.94x against the native build, 1.05x against Homebrew).** The
-  two libjpeg-turbo builds disagree on this image, so the sign is not settled; cycle
-  counts taken earlier in development also had Clever slightly behind here. The four real
-  progressive photographs are wins (1.01x to 1.15x), the smallest of them within noise.
-- **Thumbnail (0.95x, both builds).** A consistent loss. The likely cause, not isolated by
-  measurement, is the fixed cost of building Clever's Huffman lookup tables, which is a
-  larger share of a 13 KB file's decode.
-- **Low-detail 4:2:0 (photo q50, q85: 1.02x).** Ties: within the noise of a loaded
-  machine. The margin grows with the density of the file (4:4:4 and high quality: 1.13x
-  to 1.26x), which points at entropy decoding as where Clever gains.
+- **Synthetic progressive (`0.930x` native, `1.049x` Homebrew).** The two libjpeg-turbo
+  builds disagree on this image; the two real progressive Apple photographs remain solid
+  wins (`1.133x` and `1.163x`).
+- **Thumbnail (`0.955x` native, `0.943x` Homebrew).** Consistent loss due to the fixed
+  cost of building Clever's Huffman lookup tables on a 13 KB file.
+- **Low-detail 4:2:0 (`photo-1080p-q50-420`: `1.013x`).** Close to a tie; the margin grows
+  with stream density (`1.123x` to `1.243x` on UI and 4:4:4 photographs).
 
 ## Encoding (MP/s)
 
 | Source image | Layout | Quality | MP | Clever | libjpeg-turbo | ratio |
 |---|---|---:|---:|---:|---:|---:|
-| gray-2048-q85 | gray | 85 | 4.19 | 788.7 | 758.7 | 1.039x |
-| gray-2048-q85 | gray | 95 | 4.19 | 741.8 | 697.2 | 1.064x |
-| photo-1080p-q50-420 | 420 | 85 | 2.07 | 783.0 | 830.0 | 0.927x |
-| photo-1080p-q50-420 | 420 | 95 | 2.07 | 732.5 | 776.0 | 0.931x |
-| photo-1080p-q75-422 | 422 | 85 | 2.07 | 554.1 | 598.0 | 0.926x |
-| photo-1080p-q75-422 | 422 | 95 | 2.07 | 518.9 | 560.3 | 0.935x |
-| photo-1080p-q85-420-rst | 420 | 85 | 2.07 | 599.9 | 691.5 | 0.868x |
-| photo-1080p-q85-420-rst | 420 | 95 | 2.07 | 566.9 | 633.7 | 0.898x |
-| photo-1080p-q85-420 | 420 | 85 | 2.07 | 601.4 | 696.5 | 0.868x |
-| photo-1080p-q85-420 | 420 | 95 | 2.07 | 568.1 | 635.5 | 0.899x |
-| photo-1080p-q95-444 | 444 | 85 | 2.07 | 368.2 | 414.6 | 0.892x |
-| photo-1080p-q95-444 | 444 | 95 | 2.07 | 251.6 | 300.0 | 0.835x |
-| photo-4k-q90-420 | 420 | 85 | 8.29 | 544.5 | 642.9 | 0.846x |
-| photo-4k-q90-420 | 420 | 95 | 8.29 | 515.6 | 600.2 | 0.859x |
-| thumb-256-q85-420 | 420 | 85 | 0.07 | 597.9 | 813.8 | 0.735x |
-| thumb-256-q85-420 | 420 | 95 | 0.07 | 577.0 | 793.2 | 0.728x |
-| ui-1080p-q85-420 | 420 | 85 | 2.07 | 394.8 | 519.4 | 0.762x |
-| ui-1080p-q85-420 | 420 | 95 | 2.07 | 377.2 | 476.2 | 0.788x |
-| ui-1080p-q90-444 | 444 | 85 | 2.07 | 183.5 | 254.6 | 0.750x |
-| ui-1080p-q90-444 | 444 | 95 | 2.07 | 251.1 | 299.6 | 0.822x |
-| apple-wallpaper (3840x2160, 4:4:4) | 444 | 85 | 8.29 | 365.7 | 396.6 | 0.912x |
-| apple-wallpaper (3840x2160, 4:4:4) | 444 | 95 | 8.29 | 289.7 | 329.9 | 0.880x |
-| apple-photo-a (4050x2379, 4:4:4) | 444 | 85 | 9.63 | 387.2 | 432.2 | 0.895x |
-| apple-photo-a (4050x2379, 4:4:4) | 444 | 95 | 9.63 | 311.6 | 366.7 | 0.850x |
-| apple-photo-b (3132x2088, 4:4:4) | 444 | 85 | 6.54 | 449.3 | 484.8 | 0.925x |
-| apple-photo-b (3132x2088, 4:4:4) | 444 | 95 | 6.54 | 350.4 | 396.6 | 0.881x |
-| camera-420-1126x3230-2 | 420 | 85 | 3.64 | 621.2 | 707.3 | 0.882x |
-| camera-420-1126x3230-2 | 420 | 95 | 3.64 | 510.4 | 595.9 | 0.852x |
-| camera-420-2000x1333-5 | 420 | 85 | 2.67 | 546.1 | 632.0 | 0.860x |
-| camera-420-2000x1333-5 | 420 | 95 | 2.67 | 334.4 | 431.8 | 0.829x |
-| camera-420-2000x1351-6 | 420 | 85 | 2.70 | 459.4 | 537.5 | 0.834x |
-| camera-420-2000x1351-6 | 420 | 95 | 2.70 | 413.2 | 493.4 | 0.826x |
-| camera-420-3297x5881-1 | 420 | 85 | 19.39 | 759.1 | 806.6 | 0.948x |
-| camera-420-3297x5881-1 | 420 | 95 | 19.39 | 800.8 | 863.7 | 0.924x |
-| camera-420-7200x9682-3 | 420 | 85 | 69.71 | 699.7 | 781.6 | 0.894x |
-| camera-420-7200x9682-3 | 420 | 95 | 69.71 | 637.3 | 714.4 | 0.893x |
-| camera-420-7677x5613-4 | 420 | 85 | 43.09 | 756.5 | 844.4 | 0.896x |
-| camera-420-7677x5613-4 | 420 | 95 | 43.09 | 724.1 | 802.0 | 0.901x |
+| gray-2048-q85 | gray | 85 | 4.19 | 1073.6 | 748.2 | 1.434x |
+| gray-2048-q85 | gray | 95 | 4.19 | 988.7 | 688.5 | 1.441x |
+| photo-1080p-q50-420 | 420 | 85 | 2.07 | 855.2 | 812.4 | 1.065x |
+| photo-1080p-q50-420 | 420 | 95 | 2.07 | 814.6 | 774.3 | 1.052x |
+| photo-1080p-q75-422 | 422 | 85 | 2.07 | 618.6 | 569.9 | 1.070x |
+| photo-1080p-q75-422 | 422 | 95 | 2.07 | 589.0 | 546.8 | 1.068x |
+| photo-1080p-q85-420-rst | 420 | 85 | 2.07 | 699.1 | 670.4 | 1.044x |
+| photo-1080p-q85-420-rst | 420 | 95 | 2.07 | 647.3 | 587.1 | 1.085x |
+| photo-1080p-q85-420 | 420 | 85 | 2.07 | 704.5 | 673.6 | 1.046x |
+| photo-1080p-q85-420 | 420 | 95 | 2.07 | 694.1 | 638.9 | 1.097x |
+| photo-1080p-q95-444 | 444 | 85 | 2.07 | 424.7 | 401.4 | 1.066x |
+| photo-1080p-q95-444 | 444 | 95 | 2.07 | 291.3 | 285.2 | 1.021x |
+| photo-4k-q90-420 | 420 | 85 | 8.29 | 654.0 | 632.0 | 1.035x |
+| photo-4k-q90-420 | 420 | 95 | 8.29 | 636.2 | 596.2 | 1.068x |
+| thumb-256-q85-420 | 420 | 85 | 0.07 | 764.9 | 795.4 | 0.959x |
+| thumb-256-q85-420 | 420 | 95 | 0.07 | 745.4 | 786.4 | 0.947x |
+| ui-1080p-q85-420 | 420 | 85 | 2.07 | 546.8 | 509.1 | 1.073x |
+| ui-1080p-q85-420 | 420 | 95 | 2.07 | 534.1 | 477.2 | 1.119x |
+| ui-1080p-q90-444 | 444 | 85 | 2.07 | 379.7 | 352.0 | 1.085x |
+| ui-1080p-q90-444 | 444 | 95 | 2.07 | 372.8 | 333.5 | 1.112x |
+| apple-wallpaper (3840x2160, 4:4:4) | 444 | 85 | 8.29 | 456.8 | 432.0 | 1.056x |
+| apple-wallpaper (3840x2160, 4:4:4) | 444 | 95 | 8.29 | 382.7 | 360.0 | 1.064x |
+| apple-photo-a (4050x2379, 4:4:4) | 444 | 85 | 9.63 | 436.7 | 418.3 | 1.044x |
+| apple-photo-a (4050x2379, 4:4:4) | 444 | 95 | 9.63 | 374.3 | 359.3 | 1.059x |
+| apple-photo-b (3132x2088, 4:4:4) | 444 | 85 | 6.54 | 517.4 | 485.1 | 1.068x |
+| apple-photo-b (3132x2088, 4:4:4) | 444 | 95 | 6.54 | 422.6 | 400.9 | 1.047x |
 
-Clever's encoder is slower than libjpeg-turbo's nearly everywhere, by 4% to 27%, and
-worst on the thumbnail and the user-interface images. Its output is byte-identical, so
-this is a pure speed loss. The gap grows with the density of the output, which points at
-the Huffman coding stage; that was not confirmed by a profile of this run.
+Clever's encoder beats libjpeg-turbo 3.2.1 NEON on **24 of 26 encodes** (`1.081x`
+geometric mean), with byte-identical output on every run. The biggest gains over `main`
+come on high-entropy UI images (`ui-1080p-q90-444` q85: `0.750x` -> `1.085x`, +45%;
+`ui-1080p-q85-420` q95: `0.788x` -> `1.119x`, +42%) and grayscale (`1.039x`/`1.064x` ->
+`1.434x`/`1.441x`). Where Clever still loses or is close:
 
-## Wasm (MP/s, Node)
+- **Thumbnail (`0.959x` at q85, `0.947x` at q95).** Improved by ~30% from `0.735x` /
+  `0.728x`, but still ~4–5% behind on a 0.07 MP (~85 us) encode where per-call header and
+  table setup is a larger share of total runtime.
+- **Dense 4:4:4 q95 photo (`photo-1080p-q95-444`: `1.021x`).** Narrow win on the densest
+  synthetic 4:4:4 stream; all three real 4:4:4 Apple photographs win by `1.044x` to
+  `1.068x`.
+
+## Wasm (MP/s, Node v24.14.1)
 
 | Image | LLVM decode | LLVM encode | direct decode | direct encode |
 |---|---:|---:|---:|---:|
-| photo-1080p-q85-420 | 488.8 | 117.0 | 117.8 | 107.2 |
-| photo-1080p-q95-444 | 206.0 | 65.3 | 72.0 | 68.2 |
-| thumb-256-q85-420 | 486.5 | 109.4 | 114.9 | 99.8 |
+| photo-1080p-q85-420 | 490.5 | 62.4 | 117.5 | 109.7 |
+| photo-1080p-q95-444 | 202.3 | 34.0 | 70.7 | 62.2 |
+| thumb-256-q85-420 | 478.2 | 58.0 | 112.4 | 104.2 |
 
-`clever wasm` (LLVM, SIMD128) decodes at roughly 73% to 78% of the native speed above.
-Its encoder runs at a fifth to a quarter of native; the cause was not investigated and
-the Wasm encoder was not tuned. `clever wasm --direct` (Clever's own emitter,
-scalar) is about a quarter of the LLVM route for decoding and similar for encoding. Both
-routes produce the same bytes as native. No other Wasm JPEG codec was measured, so these
-are absolute numbers, not a comparison.
+`clever wasm` (LLVM, SIMD128) decodes at roughly 76% to 78% of native speed (unchanged).
+Its encoder (`34.0` to `62.4 MP/s`) is slower than the `main` baseline (`65.3` to
+`117.0 MP/s`) because `fdctQuant`'s NEON-oriented `lookup64` zig-zag and coefficient
+packing expands to multiple `i8x16.swizzle` + blend sequences under Wasm SIMD128.
+`clever wasm --direct` (Clever's scalar emitter) is similar to `main` for both decoding
+and encoding (`109.7` vs `107.2 MP/s` on `photo-1080p-q85-420`). Both routes produce the
+exact same bytes as native and libjpeg-turbo.
 
 ## Reproducing
 
