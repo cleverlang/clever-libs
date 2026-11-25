@@ -62,14 +62,16 @@ downloads are pinned by SHA-256.
 
 ## The recorded runs
 
-The headline is the first run that met a criterion about the machine, not about a result
-(`bench/record.sh`): no other repository's heavy job overlapped it, and the 1-minute load average was
-below 6 at its start and end. The first two logs were disturbed (the first overlapped such a job; in
-the second the load reached 6.28, and its first row took twice as long for all three implementations). Overlap
-was recorded from the first run on, and that it disqualifies a run was decided before that run's results
-were looked at; the load rule was added after seeing the second run's and before the third. Short
-disturbances remain in the headline too (its first GCM row, 64 B seal + open, took twice as long for all three as in
-the other runs; the ratio did not move). Every log is in `bench/results/`; their tallies:
+The headline is a run that met a criterion about the machine, not about a result (`bench/record.sh`):
+no other repository's heavy job overlapped it, and the 1-minute load average was below 6 at its start
+and end. Runs that miss it are repeated, and every log stays in `bench/results/`, listed here. Overlap was
+recorded from the first run on, and that it disqualifies a run was decided before that run's results
+were looked at; the load rule was added after seeing the second run, whose first row took twice as
+long for all three implementations, and before the third. The third met both rules and was the headline until
+the sources of the two ciphers were merged into `src/cipher.clv`, which renamed symbols in `dist/`; runs
+after it are of that file. Each log's header names the SHA-256 of the `dist/clever_ssh.c` it timed (the first
+logs' commit ids are from before the local history was tidied). Short disturbances remain in
+every run: compare a row's min..max.
 
 @RUNS@
 
