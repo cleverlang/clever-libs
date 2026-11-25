@@ -1,0 +1,511 @@
+package ssh
+
+// ssh-ed25519 public key authentication (RFC 4252 section 7, RFC 8709), the openssh-key-v1 private
+// key file (OpenSSH PROTOCOL.key), and channels with flow control (RFC 4254).
+
+// ---- public key authentication ----------------------------------------------------------------------
+//
+// The signature covers string session_id followed by the request up to the signature, so it
+// cannot be replayed into another session.
+
+private const AUTH_MAX: U64 = 512u64             // session id string and request, without the signature
+
+// the request for user up to the signature (signed: the flag that one follows); the next position
+private fun authPrefix(o: &mut Bytes, at: U64, user: &Bytes, pk: &Array<U8, 32>, signed: Bool): U64 {
+  var p = put8(o, at, 50u64)
+  p = putStr(o, p, user)
+  p = putStr(o, p, N_CONNECTION)
+  p = putStr(o, p, N_PUBLICKEY)
+  p = put8(o, p, if (signed) { 1u64 } else { 0u64 })
+  p = putStr(o, p, N_ED25519)
+  var b: Array<U8, 51> = [0u8; 51]
+  keyBlob(b, pk)
+  putStr(o, p, b)
+}
+
+// Writes the signed SSH_MSG_USERAUTH_REQUEST payload for user (at most 255 bytes) bound to sid.
+fun authSign(out: &mut Bytes, sid: &Array<U8, 32>, seed: &Array<Secret<U8>, 32>, user: &Bytes): U64 {
+  if (user.len > 255u64) { return SSH_ERR_SIZE }
+  var pk: Array<U8, 32> = [0u8; 32]
+  ed25519PublicKey(pk, seed)
+  var t: Array<U8, 512> = [0u8; 512]
+  val s = putStr(t, 0u64, sid)
+  val n = authPrefix(t, s, user, pk, true)
+  if (n > 512u64 || n < 36u64) { return SSH_ERR_SPACE }
+  var sig: Array<U8, 64> = [0u8; 64]
+  ed25519Sign(sig, seed, pk, t.sub(0u64, n))
+  var sb: Array<U8, 83> = [0u8; 83]
+  sigBlob(sb, sig)
+  val p = putBytes(out, 0u64, t.sub(36u64, n - 36u64))
+  putStr(out, p, sb)
+}
+
+// Reads a USERAUTH_REQUEST payload. ev[0]: 1 = publickey with a signature that verifies, 2 =
+// publickey without one (a query), 3 = another method; ev[1], ev[2]: the user name's offset and
+// length; ev[3]: the service is ssh-connection. pk: the key. SSH_ERR_SIG when a signature is wrong.
+fun authRead(m: &Bytes, sid: &Array<U8, 32>, pk: &mut Array<U8, 32>, ev: &mut Array<U64, 8>): U64 {
+  ev.fill(0u64)
+  if (rd8(m, 0u64) != 50u64) { return SSH_ERR_FORMAT }
+  val svc = rdStr(m, 1u64)
+  val meth = rdStr(m, svc)
+  val flag = rdStr(m, meth)
+  if (isErr(flag)) { return SSH_ERR_FORMAT }
+  ev[1] = 5u64
+  ev[2] = rd32(m, 1u64)
+  ev[3] = if (strIs(m, svc, N_CONNECTION)) { 1u64 } else { 0u64 }
+  if (!strIs(m, meth, N_PUBLICKEY) || ev[3] != 1u64) {
+    ev[0] = 3u64
+    return 0u64
+  }
+  if (flag >= m.len) { return SSH_ERR_FORMAT }
+  val signed = rd8(m, flag) != 0u64
+  val alg = flag +% 1u64
+  val blob = rdStr(m, alg)
+  val sig = rdStr(m, blob)
+  if (isErr(sig)) { return SSH_ERR_FORMAT }
+  if (!strIs(m, alg, N_ED25519)) {
+    ev[0] = 3u64
+    return 0u64
+  }
+  if (!keyBlobOk(m, blob +% 4u64, rd32(m, blob))) { return SSH_ERR_FORMAT }
+  val ka = blob +% 23u64
+  if (ka > m.len || 32u64 > m.len - ka) { return SSH_ERR_FORMAT }
+  pk.copyFrom(m.sub(ka, 32u64))
+  if (!signed) {
+    if (sig != m.len) { return SSH_ERR_FORMAT }
+    ev[0] = 2u64
+    return 0u64
+  }
+  val end = rdStr(m, sig)
+  if (isErr(end) || end != m.len || !sigBlobOk(m, sig +% 4u64, rd32(m, sig))) { return SSH_ERR_FORMAT }
+  if (ev[2] > 255u64) { return SSH_ERR_SIZE }
+  // what was signed, rebuilt from its parts: equal to the request's own bytes when the service,
+  // the method and the algorithm are the ones expected
+  var t: Array<U8, 512> = [0u8; 512]
+  val s = putStr(t, 0u64, sid)
+  if (sig > m.len || sig > 476u64) { return SSH_ERR_SIZE }
+  val n = putBytes(t, s, m.sub(0u64, sig))
+  if (n > 512u64) { return SSH_ERR_SIZE }
+  var sb: Array<U8, 64> = [0u8; 64]
+  if (end < 64u64 || end > m.len) { return SSH_ERR_FORMAT }
+  sb.copyFrom(m.sub(end - 64u64, 64u64))
+  if (!ed25519Verify(pk, sb, t.sub(0u64, n))) { return SSH_ERR_SIG }
+  ev[0] = 1u64
+  0u64
+}
+
+// ---- openssh-key-v1 ------------------------------------------------------------------------------------
+//
+// The file's text is secret: base64 is decoded without a branch or an index on a character. What is
+// declassified is the shape (line breaks, the armor, whether a character is legal), the length
+// fields and the public part; never the private key.
+
+const KEYFILE_MAX: U64 = 4096u64
+private const KEYBIN: U64 = 3072u64
+
+// 0xFF where a <= c <= b (bytes), else 0
+private inline fun inRange(c: Secret<U32>, a: U32, b: U32): Secret<U32> =
+  0u32 -% ((((c -% a) | (b -% c)) >> 31) ^ 1u32)
+
+// The 6 bits of a base64 character; bit 8 set when it is not one.
+inline fun b64Value(c: Secret<U32>): Secret<U32> {
+  val u = inRange(c, 65u32, 90u32)
+  val l = inRange(c, 97u32, 122u32)
+  val d = inRange(c, 48u32, 57u32)
+  val p = inRange(c, 43u32, 43u32)
+  val s = inRange(c, 47u32, 47u32)
+  (u & (c -% 65u32)) | (l & (c -% 71u32)) | (d & (c +% 4u32)) | (p & 62u32) | (s & 63u32) |
+    (~(u | l | d | p | s) & 256u32)
+}
+
+// does the text continue with s at `at`?
+private fun textIs(t: &Slice<Secret<U8>>, at: U64, s: &Bytes): Bool {
+  if (at > t.len || s.len > t.len - at) { return false }
+  var d: Secret<U8> = 0u8
+  for (i in 0u64 until s.len) { if (at +% i < t.len) { d = d | (t[at +% i] ^ s[i]) } }
+  declassify(d == 0u8)
+}
+
+private inline fun textByte(t: &Slice<Secret<U8>>, at: U64): Secret<U32> = if (at < t.len) { t[at].toU32() } else { 0u32 }
+
+// is the character at `at` CR or LF (public: the file's shape)?
+private fun lineBreak(t: &Slice<Secret<U8>>, at: U64): Bool {
+  val c = textByte(t, at)
+  declassify((c == 10u32) | (c == 13u32))
+}
+
+private fun isPad(t: &Slice<Secret<U8>>, at: U64): Bool = declassify(textByte(t, at) == 61u32)
+private fun isDash(t: &Slice<Secret<U8>>, at: U64): Bool = declassify(textByte(t, at) == 45u32)
+
+// The armored base64 into bin: how many bytes, or SSH_ERR_FORMAT.
+private fun unarmor(bin: &mut Array<Secret<U8>, 3072>, t: &Slice<Secret<U8>>): U64 {
+  if (t.len > KEYFILE_MAX || !textIs(t, 0u64, N_BEGIN)) { return SSH_ERR_FORMAT }
+  var n = 0u64                                   // bytes out
+  var acc: Secret<U32> = 0u32
+  var k = 0u64                                   // characters in acc
+  var pads = 0u64
+  var bad: Secret<U32> = 0u32
+  var end = 0u64
+  var shape = true
+  for (i in 35u64 until t.len) {
+    if (end == 0u64) {
+      if (isDash(t, i)) { end = i }
+      else if (lineBreak(t, i)) { }
+      else if (isPad(t, i)) {
+        pads = pads +% 1u64
+      }
+      else {
+        if (pads != 0u64) { shape = false }
+        val v = b64Value(textByte(t, i))
+        bad = bad | v
+        acc = (acc << 6) | (v & 63u32)
+        k = k +% 1u64
+        if (k == 4u64) {
+          if (n < 3070u64) {
+            bin[n] = (acc >> 16).truncU8()
+            bin[n + 1u64] = (acc >> 8).truncU8()
+            bin[n + 2u64] = acc.truncU8()
+            n = n + 3u64
+          } else { shape = false }
+          acc = 0u32
+          k = 0u64
+        }
+      }
+    }
+  }
+  if (!shape || end == 0u64 || !textIs(t, end, N_END) || declassify((bad & 256u32) != 0u32)) { return SSH_ERR_FORMAT }
+  if (n >= 3070u64) { return SSH_ERR_FORMAT }
+  if (k == 2u64 && pads == 2u64) {
+    if (declassify((acc & 15u32) != 0u32)) { return SSH_ERR_FORMAT }
+    bin[n] = (acc >> 4).truncU8()
+    return n + 1u64
+  }
+  if (k == 3u64 && pads == 1u64) {
+    if (declassify((acc & 3u32) != 0u32)) { return SSH_ERR_FORMAT }
+    bin[n] = (acc >> 10).truncU8()
+    bin[n + 1u64] = (acc >> 2).truncU8()
+    return n + 2u64
+  }
+  if (k != 0u64 || pads != 0u64) { return SSH_ERR_FORMAT }
+  n
+}
+
+// a length field (public)
+private fun len32(b: &Array<Secret<U8>, 3072>, at: U64): U64 =
+  if (at <= 3068u64) { declassify(b.loadBe32(at)).toU64() } else { 0u64 }
+
+private inline fun binNext(b: &Array<Secret<U8>, 3072>, at: U64, end: U64): U64 =
+  if (isErr(at)) { at } else { strNext(at, end, len32(b, at)) }
+
+// are the n bytes at `at` s?
+private fun binIs(b: &Array<Secret<U8>, 3072>, at: U64, n: U64, s: &Bytes): Bool {
+  if (n != s.len || at > 3072u64 || n > 3072u64 - at) { return false }
+  var d: Secret<U8> = 0u8
+  for (i in 0u64 until n) { if (at +% i < 3072u64 && i < s.len) { d = d | (b[at +% i] ^ s[i]) } }
+  declassify(d == 0u8)
+}
+
+private fun binPublic32(out: &mut Array<U8, 32>, b: &Array<Secret<U8>, 3072>, at: U64) {
+  for (i in 0u64 until 32u64) { if (at +% i < 3072u64) { out[i] = declassify(b[at +% i]) } }
+}
+
+// Parses an ssh-ed25519 openssh-key-v1 file: the seed and the public key. 0; SSH_ERR_ENCRYPTED for
+// one under a passphrase (pk is set then); SSH_ERR_UNSUPPORTED for another key type; or
+// SSH_ERR_FORMAT.
+fun keyfileParse(seed: &mut Array<Secret<U8>, 32>, pk: &mut Array<U8, 32>, text: &Slice<Secret<U8>>): U64 {
+  seed.fill(0u8)
+  pk.fill(0u8)
+  var b: Array<Secret<U8>, 3072> = [0u8; 3072]
+  val n = unarmor(b, text)
+  if (isErr(n) || n > 3072u64 || n < 15u64) { return SSH_ERR_FORMAT }
+  if (!binIs(b, 0u64, 15u64, N_KEYMAGIC)) { return SSH_ERR_FORMAT }
+  val kdf = binNext(b, 15u64, n)
+  val opts = binNext(b, kdf, n)
+  val count = binNext(b, opts, n)
+  if (isErr(count) || count > n || 4u64 > n - count) { return SSH_ERR_FORMAT }
+  if (len32(b, count) != 1u64) { return SSH_ERR_UNSUPPORTED }
+  val pub = count +% 4u64
+  val prv = binNext(b, pub, n)
+  val end = binNext(b, prv, n)
+  if (isErr(end) || end != n) { return SSH_ERR_FORMAT }
+  // the public key blob
+  if (!binIs(b, pub +% 8u64, len32(b, pub +% 4u64), N_ED25519)) { return SSH_ERR_UNSUPPORTED }
+  if (len32(b, pub) != KEYBLOB || len32(b, pub +% 19u64) != 32u64) { return SSH_ERR_FORMAT }
+  binPublic32(pk, b, pub +% 23u64)
+  if (!binIs(b, 19u64, len32(b, 15u64), N_NONE)) { return SSH_ERR_ENCRYPTED }
+  if (!binIs(b, kdf +% 4u64, len32(b, kdf), N_NONE) || len32(b, opts) != 0u64) { return SSH_ERR_FORMAT }
+  // the private part: two equal check words, the key, the comment, the padding 1, 2, 3, ...
+  val p0 = prv +% 4u64
+  if ((len32(b, prv) & 7u64) != 0u64 || p0 > n || n - p0 < 8u64) { return SSH_ERR_FORMAT }
+  if (len32(b, p0) != len32(b, p0 +% 4u64)) { return SSH_ERR_FORMAT }
+  val t0 = p0 +% 8u64
+  val k0 = binNext(b, t0, n)
+  val s0 = binNext(b, k0, n)
+  val c0 = binNext(b, s0, n)
+  val z0 = binNext(b, c0, n)
+  if (isErr(z0) || z0 > n || n - z0 >= 8u64) { return SSH_ERR_FORMAT }
+  if (!binIs(b, t0 +% 4u64, len32(b, t0), N_ED25519)) { return SSH_ERR_FORMAT }
+  if (len32(b, k0) != 32u64 || len32(b, s0) != 64u64) { return SSH_ERR_FORMAT }
+  // all three copies of the public key agree
+  if (!binIs(b, k0 +% 4u64, 32u64, pk) || !binIs(b, s0 +% 36u64, 32u64, pk)) { return SSH_ERR_FORMAT }
+  var d: Secret<U8> = 0u8
+  for (i in 0u64 until 8u64) { if (i < n - z0 && z0 +% i < 3072u64) { d = d | (b[z0 +% i] ^ (i +% 1u64).truncU8()) } }
+  if (declassify(d != 0u8)) { return SSH_ERR_FORMAT }
+  val sk = s0 +% 4u64
+  for (i in 0u64 until 32u64) { if (sk +% i < 3072u64) { seed[i] = b[sk +% i] } }
+  0u64
+}
+
+// ---- channels (RFC 4254 section 5) -----------------------------------------------------------------------
+//
+// Sixteen channels of eight words at st[ST_CHAN]: the state, the peer's number, how much we may
+// still receive and send, the largest data either way, flags. Our number is the index.
+
+const CHANNELS: U64 = 16u64
+const CH_STATE: U64 = 0u64                       // 0 free, 1 opened by us, 2 open, 3 opened by the peer
+const CH_PEER: U64 = 1u64
+const CH_RWIN: U64 = 2u64                        // our window: what the peer may still send
+const CH_TWIN: U64 = 3u64                        // the peer's window: what we may still send
+const CH_RMAX: U64 = 4u64
+const CH_TMAX: U64 = 5u64
+const CH_FLAGS: U64 = 6u64                       // 1, 2 EOF sent, received; 4, 8 CLOSE sent, received
+
+const WIN_MAX: U64 = 0xFFFFFFFFu64
+const WIN_BAD: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+// A window after an adjustment by n, or WIN_BAD past 2^32 - 1 (RFC 4254 section 5.2).
+inline fun winAdd(w: U64, n: U64): U64 = if (w <= WIN_MAX && n <= WIN_MAX -% w) { w +% n } else { WIN_BAD }
+
+// A window after n bytes of data of at most max a message, or WIN_BAD.
+inline fun winTake(w: U64, max: U64, n: U64): U64 = if (n <= w && n <= max && w <= WIN_MAX) { w -% n } else { WIN_BAD }
+
+// How many of n bytes one data message may carry now.
+inline fun winRoom(w: U64, max: U64, n: U64): U64 {
+  val a = if (n < w) { n } else { w }
+  if (a < max) { a } else { max }
+}
+
+inline fun chWord(id: U64, f: U64): U64 = ST_CHAN +% (id & 15u64) *% 8u64 +% (f & 7u64)
+
+private inline fun cg(st: &Array<U64, 256>, id: U64, f: U64): U64 = st[chWord(id, f) & 255u64]
+private inline fun cs(st: &mut Array<U64, 256>, id: U64, f: U64, v: U64) { st[chWord(id, f) & 255u64] = v }
+
+private inline fun isOpen(st: &Array<U64, 256>, id: U64): Bool = id < CHANNELS && cg(st, id, CH_STATE) == 2u64
+
+private fun freeChannel(st: &Array<U64, 256>): U64 {
+  var id = CHANNELS
+  for (i in 0u64 until CHANNELS) { if (id == CHANNELS && cg(st, i, CH_STATE) == 0u64) { id = i } }
+  id
+}
+
+private fun setChannel(st: &mut Array<U64, 256>, id: U64, state: U64, win: U64, max: U64) {
+  cs(st, id, CH_STATE, state)
+  cs(st, id, CH_PEER, 0u64)
+  cs(st, id, CH_RWIN, win)
+  cs(st, id, CH_TWIN, 0u64)
+  cs(st, id, CH_RMAX, max)
+  cs(st, id, CH_TMAX, 0u64)
+  cs(st, id, CH_FLAGS, 0u64)
+}
+
+// CHANNEL_OPEN of a type; the payload's length, our number in ev[0].
+fun chanOpen(st: &mut Array<U64, 256>, o: &mut Bytes, kind: &Bytes, win: U64, max: U64, ev: &mut Array<U64, 8>): U64 {
+  if (st[ST_AUTH] != 2u64) { return SSH_ERR_STATE }
+  if (kind.len == 0u64 || kind.len > 64u64 || win > WIN_MAX || max > MAX_PAYLOAD || max == 0u64) { return SSH_ERR_SIZE }
+  val id = freeChannel(st)
+  if (id >= CHANNELS) { return SSH_ERR_CHANNEL }
+  var p = put8(o, 0u64, 90u64)
+  p = putStr(o, p, kind)
+  p = put32(o, p, id)
+  p = put32(o, p, win)
+  p = put32(o, p, max)
+  if (isErr(p)) { return p }
+  setChannel(st, id, 1u64, win, max)
+  ev[0] = id
+  p
+}
+
+// Answers a CHANNEL_OPEN (chanIn's event 90 for our number id): yes, with our window and maximum, or
+// no with a reason.
+fun chanAccept(st: &mut Array<U64, 256>, o: &mut Bytes, id: U64, win: U64, max: U64): U64 {
+  if (id >= CHANNELS || cg(st, id, CH_STATE) != 3u64) { return SSH_ERR_CHANNEL }
+  if (win > WIN_MAX || max > MAX_PAYLOAD || max == 0u64) { return SSH_ERR_SIZE }
+  var p = put8(o, 0u64, 91u64)
+  p = put32(o, p, cg(st, id, CH_PEER))
+  p = put32(o, p, id)
+  p = put32(o, p, win)
+  p = put32(o, p, max)
+  if (isErr(p)) { return p }
+  cs(st, id, CH_RWIN, win)
+  cs(st, id, CH_RMAX, max)
+  cs(st, id, CH_STATE, 2u64)
+  p
+}
+
+fun chanRefuse(st: &mut Array<U64, 256>, o: &mut Bytes, id: U64, reason: U64): U64 {
+  val full = id == CHANNELS
+  if (!full && (id > CHANNELS || cg(st, id, CH_STATE) != 3u64)) { return SSH_ERR_CHANNEL }
+  var p = put8(o, 0u64, 92u64)
+  p = put32(o, p, if (full) { st[ST_REFUSE] } else { cg(st, id, CH_PEER) })
+  p = put32(o, p, reason)
+  p = put32(o, p, 0u64)
+  p = put32(o, p, 0u64)
+  if (isErr(p)) { return p }
+  if (!full) { setChannel(st, id, 0u64, 0u64, 0u64) }
+  p
+}
+
+// CHANNEL_DATA with as much of data as the peer's window and maximum allow: the payload's length,
+// how many bytes it carries in ev[0]; SSH_ERR_WINDOW when none.
+fun chanData(st: &mut Array<U64, 256>, o: &mut Bytes, id: U64, body: &Bytes, ev: &mut Array<U64, 8>): U64 {
+  if (!isOpen(st, id)) { return SSH_ERR_CHANNEL }
+  if ((cg(st, id, CH_FLAGS) & 5u64) != 0u64) { return SSH_ERR_STATE }
+  val n = winRoom(cg(st, id, CH_TWIN), cg(st, id, CH_TMAX), body.len)
+  if (n == 0u64 || n > body.len) { return SSH_ERR_WINDOW }
+  var p = put8(o, 0u64, 94u64)
+  p = put32(o, p, cg(st, id, CH_PEER))
+  p = putStr(o, p, body.sub(0u64, n))
+  if (isErr(p)) { return p }
+  cs(st, id, CH_TWIN, winTake(cg(st, id, CH_TWIN), cg(st, id, CH_TMAX), n))
+  ev[0] = n
+  p
+}
+
+// CHANNEL_WINDOW_ADJUST: lets the peer send n more bytes.
+fun chanAdjust(st: &mut Array<U64, 256>, o: &mut Bytes, id: U64, n: U64): U64 {
+  if (!isOpen(st, id)) { return SSH_ERR_CHANNEL }
+  val w = winAdd(cg(st, id, CH_RWIN), n)
+  if (w == WIN_BAD || n == 0u64) { return SSH_ERR_WINDOW }
+  var p = put8(o, 0u64, 93u64)
+  p = put32(o, p, cg(st, id, CH_PEER))
+  p = put32(o, p, n)
+  if (isErr(p)) { return p }
+  cs(st, id, CH_RWIN, w)
+  p
+}
+
+// CHANNEL_EOF (96), CHANNEL_CLOSE (97), CHANNEL_SUCCESS (99) or CHANNEL_FAILURE (100).
+fun chanSignal(st: &mut Array<U64, 256>, o: &mut Bytes, id: U64, msg: U64): U64 {
+  if (!isOpen(st, id)) { return SSH_ERR_CHANNEL }
+  if (msg != 96u64 && msg != 97u64 && msg != 99u64 && msg != 100u64) { return SSH_ERR_STATE }
+  val f = cg(st, id, CH_FLAGS)
+  if ((f & 4u64) != 0u64 || (msg == 96u64 && (f & 1u64) != 0u64)) { return SSH_ERR_STATE }
+  var p = put8(o, 0u64, msg)
+  p = put32(o, p, cg(st, id, CH_PEER))
+  if (isErr(p)) { return p }
+  if (msg == 96u64) { cs(st, id, CH_FLAGS, f | 1u64) }
+  if (msg == 97u64) {
+    cs(st, id, CH_FLAGS, f | 4u64)
+    if ((f & 8u64) != 0u64) { setChannel(st, id, 0u64, 0u64, 0u64) }
+  }
+  p
+}
+
+// CHANNEL_REQUEST of a type with its own data.
+fun chanRequest(st: &Array<U64, 256>, o: &mut Bytes, id: U64, kind: &Bytes, reply: Bool, body: &Bytes): U64 {
+  if (!isOpen(st, id)) { return SSH_ERR_CHANNEL }
+  if ((cg(st, id, CH_FLAGS) & 4u64) != 0u64) { return SSH_ERR_STATE }
+  if (kind.len == 0u64 || kind.len > 64u64) { return SSH_ERR_SIZE }
+  var p = put8(o, 0u64, 98u64)
+  p = put32(o, p, cg(st, id, CH_PEER))
+  p = putStr(o, p, kind)
+  p = put8(o, p, if (reply) { 1u64 } else { 0u64 })
+  putBytes(o, p, body)
+}
+
+// Takes a channel message (90 .. 100): checks it against the channels and flow control and updates
+// them. ev: [0] the message, [1] our channel number, [2], [3] the offset and length of its data (95
+// and 94: data; 98: the request's own data; 90: the type), [4] 95: the data type, 93: the added
+// window, 98: wants a reply, 92: the reason, [5], [6] 98: the request type's offset and length.
+fun chanIn(st: &mut Array<U64, 256>, m: &Bytes, ev: &mut Array<U64, 8>): U64 {
+  ev.fill(0u64)
+  val msg = rd8(m, 0u64)
+  ev[0] = msg
+  if (st[ST_AUTH] != 2u64) { return SSH_ERR_STATE }
+  if (msg == 90u64) { return openIn(st, m, ev) }
+  if (msg < 91u64 || msg > 100u64 || m.len < 5u64) { return SSH_ERR_FORMAT }
+  val id = rd32(m, 1u64)
+  ev[1] = id
+  if (id >= CHANNELS) { return SSH_ERR_CHANNEL }
+  val state = cg(st, id, CH_STATE)
+  if (msg == 91u64 || msg == 92u64) {
+    if (state != 1u64) { return SSH_ERR_CHANNEL }
+    if (msg == 92u64) {
+      val a = rdStr(m, 9u64)
+      val b = rdStr(m, a)
+      if (m.len < 9u64 || isErr(b) || b != m.len) { return SSH_ERR_FORMAT }
+      ev[4] = rd32(m, 5u64)
+      setChannel(st, id, 0u64, 0u64, 0u64)
+      return 0u64
+    }
+    if (m.len < 17u64) { return SSH_ERR_FORMAT }
+    cs(st, id, CH_PEER, rd32(m, 5u64))
+    cs(st, id, CH_TWIN, rd32(m, 9u64))
+    cs(st, id, CH_TMAX, clampMax(rd32(m, 13u64)))
+    cs(st, id, CH_STATE, 2u64)
+    return 0u64
+  }
+  if (state != 2u64) { return SSH_ERR_CHANNEL }
+  val f = cg(st, id, CH_FLAGS)
+  if ((f & 8u64) != 0u64) { return SSH_ERR_CHANNEL }           // nothing after CLOSE
+  if (msg == 93u64) {
+    if (m.len != 9u64) { return SSH_ERR_FORMAT }
+    val w = winAdd(cg(st, id, CH_TWIN), rd32(m, 5u64))
+    if (w == WIN_BAD) { return SSH_ERR_WINDOW }
+    cs(st, id, CH_TWIN, w)
+    ev[4] = rd32(m, 5u64)
+    return 0u64
+  }
+  if (msg == 94u64 || msg == 95u64) {
+    val at = if (msg == 94u64) { 5u64 } else { 9u64 }
+    val end = rdStr(m, at)
+    if (m.len < at || isErr(end) || end != m.len) { return SSH_ERR_FORMAT }
+    if ((f & 2u64) != 0u64) { return SSH_ERR_CHANNEL }         // nothing after EOF
+    val n = rd32(m, at)
+    val w = winTake(cg(st, id, CH_RWIN), cg(st, id, CH_RMAX), n)
+    if (w == WIN_BAD) { return SSH_ERR_WINDOW }
+    cs(st, id, CH_RWIN, w)
+    ev[2] = at +% 4u64
+    ev[3] = n
+    if (msg == 95u64) { ev[4] = rd32(m, 5u64) }
+    return 0u64
+  }
+  if (msg == 98u64) {
+    val a = rdStr(m, 5u64)
+    if (isErr(a) || a >= m.len) { return SSH_ERR_FORMAT }
+    ev[5] = 9u64
+    ev[6] = rd32(m, 5u64)
+    ev[4] = if (rd8(m, a) != 0u64) { 1u64 } else { 0u64 }
+    ev[2] = a +% 1u64
+    ev[3] = m.len -% ev[2]
+    return 0u64
+  }
+  if (m.len != 5u64) { return SSH_ERR_FORMAT }                 // 96, 97, 99, 100
+  if (msg == 96u64) { cs(st, id, CH_FLAGS, f | 2u64) }
+  if (msg == 97u64) {
+    cs(st, id, CH_FLAGS, f | 8u64)
+    if ((f & 4u64) != 0u64) { setChannel(st, id, 0u64, 0u64, 0u64) }
+  }
+  0u64
+}
+
+// the peer's largest data message, as much of it as a packet of ours can carry
+inline fun clampMax(m: U64): U64 = if (m < 261900u64) { m } else { 261900u64 }
+
+private fun openIn(st: &mut Array<U64, 256>, m: &Bytes, ev: &mut Array<U64, 8>): U64 {
+  val a = rdStr(m, 1u64)
+  if (isErr(a) || a > m.len || 12u64 > m.len - a) { return SSH_ERR_FORMAT }
+  val id = freeChannel(st)
+  ev[1] = id
+  ev[2] = 5u64
+  ev[3] = rd32(m, 1u64)
+  if (id >= CHANNELS) {                          // no room: chanRefuse(16) says so
+    st[ST_REFUSE] = rd32(m, a)
+    return 0u64
+  }
+  setChannel(st, id, 3u64, 0u64, 0u64)
+  cs(st, id, CH_PEER, rd32(m, a))
+  cs(st, id, CH_TWIN, rd32(m, a +% 4u64))
+  cs(st, id, CH_TMAX, clampMax(rd32(m, a +% 8u64)))
+  0u64
+}

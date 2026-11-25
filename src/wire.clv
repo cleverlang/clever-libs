@@ -1,0 +1,297 @@
+package ssh
+
+// The SSH wire format: RFC 4251 section 5 data types, the identification string (RFC 4253
+// section 4.2) and the binary packet's framing (section 6). The scalar functions here are the
+// ones the laws (laws.clv) speak about and the ones every parser and cipher uses.
+//
+// A position or length result at or above SSH_ERR (2^64 - 256) is an error.
+
+const SSH_ERR: U64 = 0xFFFFFFFFFFFFFF00u64
+const SSH_ERR_SIZE: U64 = 0xFFFFFFFFFFFFFF01u64       // a length outside its bounds
+const SSH_ERR_SPACE: U64 = 0xFFFFFFFFFFFFFF02u64      // the output buffer is too small
+const SSH_ERR_MAC: U64 = 0xFFFFFFFFFFFFFF03u64        // a packet's tag does not match
+const SSH_ERR_FORMAT: U64 = 0xFFFFFFFFFFFFFF04u64     // malformed data
+const SSH_ERR_STRICT: U64 = 0xFFFFFFFFFFFFFF05u64     // strict key exchange violated (Terrapin)
+const SSH_ERR_STATE: U64 = 0xFFFFFFFFFFFFFF06u64      // not allowed now
+const SSH_ERR_SEQ: U64 = 0xFFFFFFFFFFFFFF07u64        // a sequence number or counter would wrap
+const SSH_ERR_NEGOTIATE: U64 = 0xFFFFFFFFFFFFFF08u64  // no common algorithm
+const SSH_ERR_KEX: U64 = 0xFFFFFFFFFFFFFF09u64        // a bad key share
+const SSH_ERR_SIG: U64 = 0xFFFFFFFFFFFFFF0Au64        // a signature does not verify
+const SSH_ERR_WINDOW: U64 = 0xFFFFFFFFFFFFFF0Bu64     // channel flow control violated
+const SSH_ERR_CHANNEL: U64 = 0xFFFFFFFFFFFFFF0Cu64    // no such channel
+const SSH_ERR_DEAD: U64 = 0xFFFFFFFFFFFFFF0Du64       // the session has failed or was closed
+const SSH_ERR_HOSTKEY: U64 = 0xFFFFFFFFFFFFFF0Eu64    // the host key was not accepted
+const SSH_ERR_ENCRYPTED: U64 = 0xFFFFFFFFFFFFFF0Fu64  // the key file is encrypted
+const SSH_ERR_UNSUPPORTED: U64 = 0xFFFFFFFFFFFFFF10u64
+const SSH_ERR_DISCONNECT: U64 = 0xFFFFFFFFFFFFFF11u64 // the peer sent DISCONNECT
+
+inline fun isErr(x: U64): Bool = x >= SSH_ERR
+
+// ---- binary packet framing (RFC 4253 section 6) ---------------------------------------------
+
+const MAX_PACKET: U64 = 262144u64                // the largest packet_length (OpenSSH's limit)
+const MAX_PAYLOAD: U64 = 262000u64
+
+// The padding length for a payload of n bytes: at least 4, at most block + 11, such that the
+// padded part (hdr length-field bytes, the padding length, payload, padding) is a multiple of
+// block (8 or 16), and the packet (with its length field) has at least 16 bytes. hdr is 4 when
+// the length field is encrypted with the body (before the first keys), 0 for the AEAD ciphers.
+inline fun padLen(n: U64, block: U64, hdr: U64): U64 {
+  val p = 4u64 +% ((0u64 -% (n +% 5u64 +% hdr)) & (block -% 1u64))
+  if (5u64 +% n +% p < 16u64) { p +% block } else { p }
+}
+
+// Is packet_length n acceptable (before anything is authenticated)?
+inline fun frameLenOk(n: U64, block: U64, hdr: U64): Bool =
+  n >= 6u64 && n <= MAX_PACKET && ((n +% hdr) & (block -% 1u64)) == 0u64
+
+// Is padding length p acceptable in a packet of packet_length n (n >= 6)? Leaves a payload of
+// at least one byte.
+inline fun framePadOk(n: U64, p: U64): Bool = p >= 4u64 && p < 256u64 && n >= 6u64 && p <= n -% 2u64
+
+inline fun framePayload(n: U64, p: U64): U64 = n -% p -% 1u64
+
+// ---- reading ----------------------------------------------------------------------------------
+
+inline fun rd8(b: &Bytes, at: U64): U64 = if (at < b.len) { b[at].toU64() } else { 0u64 }
+
+// the big-endian uint32 at `at`, 0 past the end (the callers have checked)
+inline fun rd32(b: &Bytes, at: U64): U64 =
+  if (at <= b.len && 4u64 <= b.len - at) { b.sub(at, 4u64).loadBe32(0u64).toU64() } else { 0u64 }
+
+// uint64 (RFC 4251 section 5)
+inline fun rd64(b: &Bytes, at: U64): U64 =
+  if (at <= b.len && 8u64 <= b.len - at) { b.sub(at, 8u64).loadBe64(0u64) } else { 0u64 }
+
+// Where a string whose length field sits at `at` and says n ends, inside end bytes.
+inline fun strNext(at: U64, end: U64, n: U64): U64 =
+  if (at <= end && 4u64 <= end -% at && n <= end -% at -% 4u64) { at +% 4u64 +% n } else { SSH_ERR_FORMAT }
+
+// The position after the string at `at`; an error passes through.
+inline fun rdStr(b: &Bytes, at: U64): U64 = if (isErr(at)) { at } else { strNext(at, b.len, rd32(b, at)) }
+
+// Do b's n bytes at `at` equal s?
+fun bytesAre(b: &Bytes, at: U64, n: U64, s: &Bytes): Bool {
+  if (n != s.len || at > b.len || n > b.len - at) { return false }
+  var d = 0u8
+  for (i in 0u64 until n) { if (i < s.len && at +% i < b.len) { d = d | (b[at +% i] ^ s[i]) } }
+  d == 0u8
+}
+
+// Is the string at `at` s?
+fun strIs(b: &Bytes, at: U64, s: &Bytes): Bool =
+  !isErr(rdStr(b, at)) && bytesAre(b, at +% 4u64, rd32(b, at), s)
+
+// ---- writing -----------------------------------------------------------------------------------
+//
+// Each writer takes a position and gives the next one; an error passes through.
+
+fun put8(o: &mut Bytes, at: U64, v: U64): U64 {
+  if (isErr(at) || at >= o.len) { return SSH_ERR_SPACE }
+  o[at] = (v & 255u64).truncU8()
+  at +% 1u64
+}
+
+fun put32(o: &mut Bytes, at: U64, v: U64): U64 {
+  if (isErr(at) || at > o.len || 4u64 > o.len - at) { return SSH_ERR_SPACE }
+  o.sub(at, 4u64).storeBe32(0u64, v.truncU32())
+  at +% 4u64
+}
+
+fun putBytes(o: &mut Bytes, at: U64, s: &Bytes): U64 {
+  if (isErr(at) || at > o.len || s.len > o.len - at) { return SSH_ERR_SPACE }
+  o.sub(at, s.len).copyFrom(s)
+  at +% s.len
+}
+
+fun putStr(o: &mut Bytes, at: U64, s: &Bytes): U64 {
+  val p = put32(o, at, s.len)
+  putBytes(o, p, s)
+}
+
+// ---- mpint (RFC 4251 section 5) ------------------------------------------------------------------
+//
+// Two's complement, big-endian, the shortest form: zero has no bytes, no first byte may be
+// dropped (a leading 00 only before a byte >= 80, a leading FF only before one < 80).
+
+// Is an mpint of n bytes starting b0, b1 in the canonical form?
+inline fun mpintOk(n: U64, b0: U64, b1: U64): Bool =
+  if (n == 0u64) { true }
+  else if (n == 1u64) { b0 != 0u64 }
+  else { !(b0 == 0u64 && b1 < 128u64) && !(b0 == 255u64 && b1 >= 128u64) }
+
+inline fun mpintNegative(n: U64, b0: U64): Bool = n != 0u64 && b0 >= 128u64
+
+// The bytes of a nonnegative mpint whose magnitude has m bytes (no leading zero), top being its
+// first byte.
+inline fun mpintLen(m: U64, top: U64): U64 = if (m != 0u64 && top >= 128u64) { m +% 1u64 } else { m }
+
+// ... of a U64
+inline fun mp64Len(x: U64): U64 =
+  if (x == 0u64) { 0u64 } else if (x < 0x80u64) { 1u64 } else if (x < 0x8000u64) { 2u64 }
+  else if (x < 0x800000u64) { 3u64 } else if (x < 0x80000000u64) { 4u64 } else if (x < 0x8000000000u64) { 5u64 }
+  else if (x < 0x800000000000u64) { 6u64 } else if (x < 0x80000000000000u64) { 7u64 }
+  else if (x < 0x8000000000000000u64) { 8u64 } else { 9u64 }
+
+// byte k of x's mpint counted from its end
+inline fun mp64Byte(x: U64, k: U64): U64 = if (k < 8u64) { (x >> (8u64 *% (k & 7u64))) & 255u64 } else { 0u64 }
+
+// one more byte of a value being read
+inline fun mp64Step(v: U64, b: U64): U64 = (v << 8) | (b & 255u64)
+
+// Writes x as an mpint (with its length field); the next position.
+fun putMpint64(o: &mut Bytes, at: U64, x: U64): U64 {
+  val n = mp64Len(x)
+  var p = put32(o, at, n)
+  for (i in 0u64 until 9u64) { if (i < n) { p = put8(o, p, mp64Byte(x, n -% 1u64 -% i)) } }
+  p
+}
+
+// Reads the mpint at `at` into v[0]: the next position, or SSH_ERR_FORMAT for one that is not
+// canonical, negative or too large for a U64.
+fun rdMpint64(b: &Bytes, at: U64, v: &mut Array<U64, 1>): U64 {
+  val next = rdStr(b, at)
+  if (isErr(next)) { return SSH_ERR_FORMAT }
+  val n = rd32(b, at)
+  val b0 = rd8(b, at +% 4u64)
+  if (!mpintOk(n, b0, rd8(b, at +% 5u64)) || mpintNegative(n, b0) || n > 9u64 || (n == 9u64 && b0 != 0u64)) { return SSH_ERR_FORMAT }
+  var x = 0u64
+  for (i in 0u64 until 9u64) { if (i < n) { x = mp64Step(x, rd8(b, at +% 4u64 +% i)) } }
+  v[0] = x
+  next
+}
+
+// Is the string at `at` a canonical mpint? The next position, or an error.
+fun rdMpint(b: &Bytes, at: U64): U64 {
+  val next = rdStr(b, at)
+  if (isErr(next)) { return next }
+  if (!mpintOk(rd32(b, at), rd8(b, at +% 4u64), rd8(b, at +% 5u64))) { return SSH_ERR_FORMAT }
+  next
+}
+
+// Writes the magnitude m (big-endian, leading zeros allowed) as an mpint; the next position.
+fun putMpint(o: &mut Bytes, at: U64, m: &Bytes): U64 {
+  var z = 0u64
+  for (i in 0u64 until m.len) { if (z == i && m[i] == 0u8) { z = z +% 1u64 } }
+  if (z > m.len) { return SSH_ERR_FORMAT }
+  val k = m.len - z
+  val n = mpintLen(k, rd8(m, z))
+  val p = put32(o, at, n)
+  val q = if (n > k) { put8(o, p, 0u64) } else { p }
+  putBytes(o, q, m.sub(z, k))
+}
+
+// K of curve25519-sha256: the 32 secret bytes as an mpint with its length field, in out[0 ..]; its
+// length (at most 37). How many leading zero bits K has rounds to its length, which every
+// implementation hashes and so cannot hide; that number alone is declassified.
+fun mpintSecret(out: &mut Array<Secret<U8>, 40>, k: &Array<Secret<U8>, 32>): U64 {
+  var seen: Secret<Bool> = false
+  var zs: Secret<U64> = 0u64
+  var top: Secret<U8> = 0u8
+  for (i in 0u64 until 32u64) {
+    val nz = k[i] != 0u8
+    top = select(nz & !seen, k[i], top)
+    seen = seen | nz
+    zs = zs +% select(seen, 0u64, 1u64)
+  }
+  val z = declassify(zs)
+  val sign = declassify(top >> 7).toU64()
+  out.fill(0u8)
+  if (z > 32u64) { return 0u64 }
+  val m = 32u64 - z
+  val n = m +% (sign & 1u64)
+  out[3] = (n & 255u64).truncU8()
+  val from = 4u64 +% (sign & 1u64)
+  for (i in 0u64 until m) { if (from +% i < 40u64 && z +% i < 32u64) { out[from +% i] = k[z +% i] } }
+  4u64 +% n
+}
+
+// ---- name-lists (RFC 4251 sections 5 and 6) ---------------------------------------------------------
+
+// One byte of a name: printable, not a comma.
+inline fun nameByteOk(c: U64): Bool = c > 32u64 && c < 127u64 && c != 44u64
+
+// Is b[at, at + n) a name-list: comma-separated names of 1 to 64 such bytes, or nothing?
+fun nameListOk(b: &Bytes, at: U64, n: U64): Bool {
+  if (at > b.len || n > b.len - at) { return false }
+  namesOk(b.sub(at, n))
+}
+
+private fun namesOk(s: &Bytes): Bool {
+  if (s.len == 0u64) { return true }
+  var run = 0u64
+  var ok = true
+  for (i in 0u64 until s.len) {
+    val c = s[i].toU64()
+    if (c == 44u64) {
+      if (run == 0u64) { ok = false }
+      run = 0u64
+    } else {
+      if (!nameByteOk(c) || run >= 64u64) { ok = false }
+      run = run +% 1u64
+    }
+  }
+  ok && run != 0u64
+}
+
+// Is s (nonempty) one of the names of the list b[at, at + n)?
+fun listHas(b: &Bytes, at: U64, n: U64, s: &Bytes): Bool = !isErr(listFind(b, at, n, s))
+
+// The offset in the list at which the name s first starts, or SSH_ERR_NEGOTIATE.
+fun listFind(b: &Bytes, at: U64, n: U64, s: &Bytes): U64 {
+  if (at > b.len || n > b.len - at || s.len == 0u64) { return SSH_ERR_NEGOTIATE }
+  findName(b.sub(at, n), s)
+}
+
+private fun findName(l: &Bytes, s: &Bytes): U64 {
+  // k: how many bytes of the current name match s so far; miss: one did not, or too many
+  var k = 0u64
+  var miss = false
+  var start = 0u64
+  for (i in 0u64 until l.len) {
+    val c = l[i]
+    if (c == 44u8) {
+      if (!miss && k == s.len) { return start }
+      k = 0u64
+      miss = false
+      start = i +% 1u64
+    } else if (!miss) {
+      if (k < s.len) { if (c != s[k]) { miss = true } } else { miss = true }
+      k = k +% 1u64
+    }
+  }
+  if (!miss && k == s.len) { start } else { SSH_ERR_NEGOTIATE }
+}
+
+// ---- the identification string (RFC 4253 section 4.2) ---------------------------------------------------
+
+// The longest line, CR LF included.
+const VERSION_MAX: U64 = 255u64
+
+// One line at the start of b: its length with the line feed (below 256), 0 when b does not hold a
+// whole line yet, SSH_ERR_FORMAT when it is too long or holds a NUL. Bit 8 of the result is set
+// when the line is an identification string "SSH-2.0-...".
+fun versionLine(b: &Bytes): U64 {
+  val lim = if (b.len < VERSION_MAX) { b.len } else { VERSION_MAX }
+  var e = VERSION_MAX
+  var bad = false
+  for (i in 0u64 until lim) {
+    if (e == VERSION_MAX) {
+      if (b[i] == 10u8) { e = i }
+      if (b[i] == 0u8) { bad = true }
+    }
+  }
+  if (bad) { return SSH_ERR_FORMAT }
+  if (e == VERSION_MAX) { return if (b.len >= VERSION_MAX) { SSH_ERR_FORMAT } else { 0u64 } }
+  val n = versionLen(b, e)
+  if (n < 4u64 || !bytesAre(b, 0u64, 4u64, N_SSH2.sub(0u64, 4u64))) { return e +% 1u64 }
+  // it says "SSH-": it must be protocol 2.0 with a nonempty printable softwareversion
+  if (n < 9u64 || !bytesAre(b, 0u64, 8u64, N_SSH2) || rd8(b, 8u64) == 32u64) { return SSH_ERR_UNSUPPORTED }
+  for (i in 8u64 until n) { if (rd8(b, i) < 32u64 || rd8(b, i) > 126u64) { bad = true } }
+  if (bad) { return SSH_ERR_FORMAT }
+  (e +% 1u64) | 256u64
+}
+
+// The length of the line that ends at e (exclusive) without its CR.
+fun versionLen(b: &Bytes, e: U64): U64 =
+  if (e > 0u64 && rd8(b, e -% 1u64) == 13u64) { e -% 1u64 } else { e }
