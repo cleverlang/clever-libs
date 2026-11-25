@@ -123,7 +123,7 @@ or the erasing of secrets from the C stack. `ks` is erased as described above; l
 |---|---|
 | 83 laws | 82 by Clever's kernel (bit-blasting, LRAT certificates checked by the kernel), 1 (`rot8_is_rotl`, a vector shuffle) by Lean's kernel |
 | no input traps any export | `@noabort(strict)` on all 32, by the compiler's checks engine under `CLEVER_TV=strict`: on the optimized intermediate code; the C and wasm backends are tested, not proven |
-| no trap in what is shipped | the gate counts trap tokens in the C (comments stripped) and `unreachable` in the wasm: 0 and 0 |
+| no trap in what is shipped | the gate counts trap tokens in the C (`tools/c_tokens.py`, comments stripped), trap instructions in its object and `unreachable` in the wasm: 0, 0 and 0 |
 | the primitives are the standards' | published vectors (`tests/vectors/vectors.txt`, made by `tools/vectors.py` from the RFCs, x/crypto and wireguard-go) |
 | the protocol is WireGuard's | live interop with BoringTun, both directions |
 | tampering is refused | the fuzzer, ASan and UBSan |

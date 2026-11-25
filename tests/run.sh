@@ -51,16 +51,25 @@ echo "   $(wc -l < tests/noabort.expect | tr -d ' ') exports @noabort(strict): p
 step "dist/"
 tools/dist.sh "$OUT/dist" > "$OUT/dist.log" 2>&1 || { cat "$OUT/dist.log"; fail "tools/dist.sh"; }
 for f in clever_wg.c clever_wg.h clever_wg.wasm; do cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f is stale (run tools/dist.sh)"; done
-# comments stripped (clang -E -fpreprocessed), then every trap or abort token, on word boundaries
-traps=$(clang -E -P -fpreprocessed -xc dist/clever_wg.c 2>/dev/null | grep -Ewc '__builtin_trap|clv_trap|abort|__builtin_unreachable' || true)
-[[ $traps == 0 ]] || fail "dist/clever_wg.c holds $traps trap tokens"
-heap=$(clang -E -P -fpreprocessed -xc dist/clever_wg.c 2>/dev/null | grep -Ewc 'malloc|calloc|realloc|free' || true)
+# comments and strings stripped, then every trap or heap token (the tool checks itself first)
+tokens=$(python3 -I tools/c_tokens.py dist/clever_wg.c) || fail "trap tokens in dist/clever_wg.c: $tokens"
+read -r traps heap <<< "$tokens"
+[[ $traps == 0 && $heap == 0 ]] || fail "dist/clever_wg.c holds $traps trap and $heap heap tokens"
+# the compiled object: no brk instruction, and nothing undefined but memory primitives
+clang -O2 -fno-stack-protector -w -c dist/clever_wg.c -o "$OUT/wg.nsp.o"
+otool -tv "$OUT/wg.nsp.o" > "$OUT/wg.asm"
+[[ $(grep -cw ret "$OUT/wg.asm") -gt 32 ]] || fail "the disassembly is empty"
+brk=$(grep -cwE 'brk|udf' "$OUT/wg.asm" || true)
+[[ $brk == 0 ]] || fail "$brk trap instructions in the object"
+undef=$(nm -u "$OUT/wg.nsp.o" | grep -vwE '_memcpy|_memset|_bzero|_memmove|___chkstk_darwin' || true)
+[[ -z $undef ]] || fail "undefined symbols: $undef"
 wat=$(wasm2wat dist/clever_wg.wasm)
+[[ $(grep -c '(export "wg_' <<< "$wat") == 32 ]] || fail "clever_wg.wasm does not have 32 wg_ exports"
 un=$(grep -c unreachable <<< "$wat" || true); im=$(grep -c '(import' <<< "$wat" || true)
 [[ $un == 0 && $im == 0 ]] || fail "dist/clever_wg.wasm: $un unreachable, $im imports"
 $C wasm src/api.clv --direct --require-noabort -o "$OUT/wg.direct.wasm" > "$OUT/direct.log" 2>&1 || { cat "$OUT/direct.log"; fail "wasm --direct"; }
 python3 -I tools/wasm_traps.py "$OUT/wg.direct.wasm" > "$OUT/traps.log" || { cat "$OUT/traps.log"; fail "a trap check is reachable in the direct module"; }
-echo "   current; clever_wg.c: $traps trap/abort tokens, $heap heap calls; clever_wg.wasm: $un unreachable, $im imports; direct module: 0 reachable trap checks"
+echo "   current; clever_wg.c: $traps trap tokens, $heap heap tokens, $brk trap instructions in its object; clever_wg.wasm: $un unreachable, $im imports; direct module: 0 reachable trap checks"
 
 step "secrets"
 python3 -I tools/declassify.py src | diff -u tests/declassify.expect - || fail "the declassifications differ from tests/declassify.expect"
