@@ -1,44 +1,129 @@
 # Benchmarks
 
 Clever's Zstandard against libzstd 1.5.7, in process, on one machine. The numbers are for
-round 5: the code whose `zstd/` tree is `f90fedb604`. The raw log is
-`bench/results/round5-2026-11-24.txt`. Rounds 1–4 are beside it (`zstd/` trees
-e145757bf7, 4e54d240f2, fd12284721 and 5b2890547f), and `bench/run.sh` reproduces any of them.
+round 6: the code whose `zstd/` tree is `5470dff0e7`. The raw log is
+`bench/results/round6-2026-11-25.txt`, and the paired round-5-vs-round-6 log is
+`bench/results/round6-paired-2026-11-25.txt`. Rounds 1–5 are beside them (`zstd/` trees
+e145757bf7, 4e54d240f2, fd12284721, 5b2890547f and f90fedb604), and `bench/run.sh`
+reproduces any of them.
 
 **Summary.**
-- **Decompression:** libzstd is still faster on most frames: 3 wins, 1 tie, 44 losses
-  (round 4: 2 / 1 / 45; a win is above 1.02, a tie 0.98–1.02). Clever runs at 0.755–1.050
-  of its speed, median 0.896 (round 4: 0.855). Wins: bin-4m L19 1.050, bin-1m L19 1.032,
-  bin-4m L3 1.026; tie: bin-1m L3 0.981. Paired against round 4's code in one process,
-  all 48 frames: +4.3% (geometric mean) on a quieter host, +4% to +14% on the mixed frames,
-  +3% to +7% on source code; repeated after the audit fix below under load 10–16: +1.3%
-  (the pre-fix build in that same run: -0.9%, so that run's noise is a few percent).
-  The target of this round, beating libzstd's median, was not reached.
-- **Compression, levels 1 and 3:** speed unchanged (paired against round 4: 0.996 in both
-  runs; json-1m 3–7% slower), ratio better. Level 1 is now within -2.5%..+2.6% of
-  libzstd's ratio (round 4: -5.8%..+0.7%) and above it on bin and mixed 1–4 MiB; level 3
-  within -5.7%..0.0% (round 4: -7.0%..-0.2%). Speed: level 1 0.56–0.62 of libzstd's,
-  level 3 0.39–0.70. Against libzstd's lowest level reaching Clever's ratio, level 1 is
-  0.56–0.80 (round 4: 0.53–0.81 with lower ratios).
-- **Compression, level 9:** frames byte-identical to round 4's, speed the same within the
-  noise (paired: 0.996–1.000): faster than libzstd on the four 64 KiB inputs (1.05–1.34);
-  0.85–0.97 on the 1–4 MiB ones except mixed-1m (1.00, a tie). Pushing those past 1.00 was
-  a target of this round; it was not reached.
-- **Compression, level 19:** round 4's code; faster than libzstd on 11 of 12 inputs (src-4m
-  0.98), 4–13% worse ratio.
-- **WebAssembly:** the direct emitter takes 1.07–1.55 of the LLVM route's time (round 4:
-  0.99–1.54); this run's host load was 10–16, and the wasm rows moved most between runs
-  (bin-1m.3 1.27 in round 4, 1.40 and 1.55 in round 5's two runs). Not investigated.
-- **Audit fix (no trap left on wasm):** an independent audit found two reachable trap sites
-  on the wasm target, in the two-symbol Huffman step (`hufStep2`, there since round 2) and
-  in round 5's new Huffman tail. Both table loads are now self-checking (`wsLoad32`,
-  `wsLoad16`); `tools/sites.py --target wasm` reports 0, and `tests/run.sh` now fails on any
-  wasm site, builds both wasm routes with `--require-noabort`, and runs Node with
-  `--no-maglev`. The size exports (`clever_zstd_dctx_size`, `clever_zstd_cctx_size`,
-  `clever_zstd_compress_bound`) are now `@noabort(strict)`, proven, and listed in
-  `tests/noabort.expect`. The numbers on this page are for the fixed code.
+- **Decompression:** Clever now beats libzstd DCtx on the median frame: **18 wins, 17 ties,
+  13 losses** (round 5: 3 / 1 / 44; a win is above 1.02, a tie 0.98–1.02, a loss below
+  0.98). Clever runs at 0.879–1.306 of libzstd's speed, median **1.003** (`bench/report.py`
+  upper middle of 48; even midpoint 1.000, geometric mean 1.017; round 5: median 0.896).
+  Top wins: bin-4m L19 1.306, bin-1m L19 1.233, bin-4m L3 1.216, bin-4m L9 1.173,
+  bin-4m L1 1.152, bin-1m L3 1.103, mixed-4m L19 1.092, src-4m L19 1.058, json-4m L3 1.036.
+  Losses remain on json-1m L19 (0.879), mixed-64k L1/L3/L9 (0.880 / 0.904 / 0.906),
+  bin-64k L1–L19 (0.926–0.976), json-4m L19 (0.941), json-64k L1/L3/L19 (0.958–0.977), and
+  src-64k L1 (0.974). Paired against round 5's code in one process across all 48 frames
+  (`bench/results/round6-paired-2026-11-25.txt`): **+15.6%** geometric mean (0.888 → 1.026;
+  median 0.891 → 1.006, 21 wins / 14 ties / 13 losses), gaining +17.6% on bin, +17.2% on
+  json, +14.8% on src, and +12.1% on mixed. The target of this round, beating libzstd's
+  median, was reached.
+- **Compression (levels 1, 3, 9, 19):** encoder unchanged in round 6; all ratios are
+  byte-identical to round 5's. Speeds in the round 6 run: level 1 0.57–0.62 of libzstd's
+  (0.57–0.78 at equal ratio), level 3 0.38–0.72, level 9 0.82–1.30 (1.05–1.30 on 64 KiB,
+  0.82–0.97 on 1–4 MiB), level 19 0.76–21.00 (4–13% worse ratio).
+- **WebAssembly:** the direct emitter takes 0.94–1.57 of the LLVM route's time (round 5:
+  1.07–1.55), beating LLVM on json-1m.19 (2,134 vs 2,029 MB/s, 0.944× time). Decompression
+  throughput rose substantially on both routes (direct: json-1m.3 1,093 → 1,780 MB/s,
+  json-1m.19 1,545 → 2,134 MB/s, bin-1m.3 300 → 526 MB/s, mixed-4m.3 383 → 975 MB/s,
+  mixed-4m.19 623 → 1,006 MB/s).
+- **Verification:** `0` `unsafe` in `zstd/`, `0` `$zstd::*` trap sites on both `--target c`
+  and `--target wasm` (`tools/sites.py`, `--require-noabort`), 17 proven Lean laws (+ 2
+  tested, 0 failed), 1,791 / 1,791 corpus frames exact across native C, ASan/UBSan, and
+  both Wasm routes, 800,000 differential fuzz runs + 80,000 forced-X2 fuzz runs against
+  libzstd 1.5.7 with 0 wrong.
 
-## Round 5 against round 4
+## Round 6 against round 5
+
+Paired: round 5's `zstd/` (`f90fedb604`) and round 6's (`5470dff0e7`), built into one
+binary (`bench/ab/build_d.sh`), alternating with libzstd every round across all 48 frames,
+9 rounds of 60 ms under the host lock (`bench/results/round6-paired-2026-11-25.txt`).
+
+| | round 5 (`zstd/` f90fedb604) | round 6 (`zstd/` 5470dff0e7) |
+|---|---:|---:|
+| decompression, median over 48 frames, paired run | 0.891 | 1.006 |
+| decompression, geomean over 48 frames, paired run (+15.6%) | 0.888 | 1.026 |
+| decompression, paired run: wins / ties / losses | 2 / 2 / 44 | 21 / 14 / 13 |
+| decompression, median over 48 frames, `bench/run.sh` | 0.896 | 1.003 |
+| decompression, geomean over 48 frames, `bench/run.sh` | 0.894 | 1.017 |
+| decompression, `bench/run.sh`: wins / ties / losses | 3 / 1 / 44 | 18 / 17 / 13 |
+| decompression by corpus, `bench/run.sh`: bin / json / mixed / src | 0.96 / 0.85 / 0.90 / 0.92 | 1.10 / 0.98 / 1.00 / 1.03 |
+| decompression by level, `bench/run.sh`: L1 / L3 / L9 / L19 | 0.89 / 0.90 / 0.90 / 0.93 | 1.01 / 1.02 / 1.00 / 1.02 |
+
+**What changed** (each step verified A/B in one process against the step before it).
+- **Fused sequence decode-and-execute loop** (`execSeqFast` in `zstd/sequences.clv`):
+  replaces the `SEQ_BATCH = 4` round-trip through `WS_SEQ` and `WS_STATE` whenever
+  `left > 1`, `ptr >= start + 16`, and `op <= dst.len - 32` (falling back to
+  `decodeSeqBatch` + `execSeqBatch` only for the last few sequences). Key details that
+  made the fused loop win where rounds 2 and 5's attempts lost:
+  - Repeat-offset selection written as balanced two-way `if/else` selects (`rep01`, `rep23`,
+    `rep`), verified in ARM64 assembly to compile to branchless `csel` instructions instead
+    of a mispredicting branch tree (fixing that alone swung `src-1m.3` from 0.775× to 1.048×).
+  - Pre-shifting `w0 = bits << (cons & 63)` and `w0s = w0 >> 1` in parallel with the three
+    L1 FSE table loads, plus a branchless 3-instruction `bitReload` (`ptr -= k; bits =
+    loadLe64(ptr); cons &= 7`).
+  - Reverse-pair 32-byte literal copies (`wildLits` stores the upper 16 bytes before the
+    lower 16 bytes) so LLVM emits inline NEON `ldp`/`stp` instead of `bl _memcpy`, keeping
+    the hot loop free of function calls and register spills.
+  - Unconditional 32-byte match copy for `off >= 16` (removing the mispredicting `ml > 16`
+    branch), 32-byte unrolled `wildMatch16`, and `off == 1` byte-broadcast (`b *%
+    0x0101010101010101u64`) in `copyMatchShort`.
+- **11-bit Huffman tables, sentinel-bit 5-step decode, and lower X2 threshold**
+  (`zstd/huffman.clv`, `zstd/literals.clv`, `zstd/workspace.clv`, `zstd/bitstream.clv`):
+  - `readHuffmanTree` now builds `tlog = 11` (2,048 entries, half the table size and build
+    cost) whenever the tree's `tl <= 11` (all standard Zstandard frames), using 64-bit
+    `storeLe64` for runs of 4+ entries; `tlog = 12` stays as fallback.
+  - `buildHufX2` is 4-way unrolled with 64-bit loads/stores, and `X2_MIN` drops from
+    16,384 to 2,048 literals so medium-sized blocks use the two-symbol decoder.
+  - Dedicated `tl == 11` four-stream decoders (`decodeHuf4_11` with `huf5x11`, and
+    `decodeHuf4X2_11` with `huf5X2` + single-stream X2 tail `hufTailX2`): five steps per
+    refill using sentinel-bit `ctz(w)` (`(bits | 1) << cons`, eliminating per-stream bit
+    counters and 16 bit-length adds), zero per-step output bounds branches, and direct
+    dispatch from `decodeLiterals` (separating the 11-bit hot path from 12-bit fallback).
+  - `bitInit` moved out of line (`fun` instead of `inline fun`) to avoid 4× duplicated
+    short-word loops inside the four-stream entry points.
+- **Precomputed predefined FSE tables and lazy `WS_NORM` zeroing** (`zstd/fse.clv`,
+  `zstd/sequences.clv`):
+  - `copyPredefTable` copies static `LL_PREDEF_TBL`, `OF_PREDEF_TBL`, `ML_PREDEF_TBL`
+    arrays for mode-0 sequence tables instead of rebuilding them from normalized counts.
+  - `readNCount` zeroes only skipped zero-count slots instead of clearing all 512 bytes of
+    `WS_NORM` up front.
+
+**Tried and rejected in round 6** (each measured in one process).
+- **Optimized batched sequence loop (`SEQ_BATCH = 4`)** with fast reloads and 32-byte
+  copies: +6.1% over round 5, beaten by the fused `csel` loop (+17.4% on the same subset).
+- **Unconditional 32-byte literal copies in `execSeqFast`** (removing `if (ll > 16)`):
+  slower on short-literal frames (`json-1m.19` 0.880 vs 0.924, `mixed-1m.3` 0.971 vs 1.027,
+  `src-4m.3` 1.054 vs 1.128); kept `if (ll > 16)`.
+- **Fast `bitReload` in `decodeFseWeights` + shared `remDst = dst.len - op` local in
+  `execSeqFast`**: -1.6% geomean across 16 frames (1.011× vs 1.027×, extra live value in
+  the hot sequence loop); reverted.
+
+## Summary tables
+
+**Decompression** (Clever / libzstd DCtx speed; above 1 means Clever is faster):
+
+| | level 1 | level 3 | level 9 | level 19 |
+|---|---:|---:|---:|---:|
+| median | 1.01 | 1.02 | 1.00 | 1.02 |
+| range | 0.88–1.15 | 0.90–1.22 | 0.91–1.17 | 0.88–1.31 |
+
+By corpus (median over its levels and sizes): bin 1.10, json 0.98, mixed 1.00, src 1.03; over all 48 frames: 1.003.
+
+**Compression** (Clever / libzstd):
+
+| | level 1 | level 3 | level 9 | level 19 |
+|---|---:|---:|---:|---:|
+| speed at the same level | 0.57–0.62 | 0.38–0.72 | 0.82–1.30 | 0.76–21.00 |
+| Clever's ratio vs libzstd's, same level | -2.5%–+2.6% | -5.7%–+0.0% | -7.0%–+3.9% | -13.2%–-4.0% |
+| speed against libzstd's lowest level reaching Clever's ratio | 0.57–0.78 | 0.20–0.71 | 0.10–14.13 | 0.02–4.69 |
+
+At equal or better ratio, Clever is faster on: json-64k L9 (14.13), json-64k L19 (4.69).
+
+## Round 5 against round 4 (for the record)
 
 Paired: round 4's `zstd/` and round 5's, built into one binary each run, alternating with
 libzstd every round, under the host lock (`bench/ab/`: `build_d.sh` and `build_c.sh` link both builds and libzstd into one binary; 9 rounds of 40 or
@@ -72,12 +157,12 @@ libzstd every round, under the host lock (`bench/ab/`: `build_d.sh` and `build_c
   mixed L1 -0.5% → +2.1% of libzstd's, bin L3 -3.3% → 0.0%. Speed level; json-1m 4–7%
   slower (more, shorter sequences).
 
-**Where the time is now** (`sample` of libzstd's own functions on the same frames, and of
+**Where the time was in round 5** (`sample` of libzstd's own functions on the same frames, and of
 Clever's with its loops out of line, converted to µs per MB of output):
 - json-1m L19: Huffman 148 (Clever) vs 95 (libzstd), sequences 61 vs 58, XXH64 44 vs 37.
-  libzstd decodes almost every block with its two-symbol decoder; Clever uses it only for
-  sections of 16 Ki literals or more, because building its 4096-entry table costs more
-  than it saves on smaller ones (lowering the threshold to 2–4 Ki: 0.95–0.96×).
+  libzstd decodes almost every block with its two-symbol decoder; Clever used it only for
+  sections of 16 Ki literals or more, because building its 4096-entry table cost more
+  than it saved on smaller ones (lowering the threshold to 2–4 Ki: 0.95–0.96×).
 - src-1m L3: sequences about 550 vs 470; the rest within 10 µs.
 
 **Tried and rejected in round 5** (each slower or level, measured in one process).
@@ -101,27 +186,6 @@ Clever's with its loops out of line, converted to µs per MB of output):
 - **Level 1 table loads one step ahead** (libzstd's pipelining; byte-identical frames):
   1.00×; its table (64 KiB) is in L1 already. **Level 9 candidates filtered on 4 bytes
   with the length of short matches inline** (no `matchLen` call): 1.00×.
-
-## Summary tables
-
-**Decompression** (Clever / libzstd DCtx speed; above 1 means Clever is faster):
-
-| | level 1 | level 3 | level 9 | level 19 |
-|---|---:|---:|---:|---:|
-| median | 0.89 | 0.90 | 0.90 | 0.93 |
-| range | 0.79–0.96 | 0.76–1.03 | 0.86–0.97 | 0.76–1.05 |
-
-By corpus (median over its levels and sizes): bin 0.96, json 0.85, mixed 0.90, src 0.92; over all 48 frames: 0.896.
-
-**Compression** (Clever / libzstd):
-
-| | level 1 | level 3 | level 9 | level 19 |
-|---|---:|---:|---:|---:|
-| speed at the same level | 0.56–0.62 | 0.39–0.70 | 0.85–1.33 | 0.98–20.78 |
-| Clever's ratio vs libzstd's, same level | -2.5%–+2.6% | -5.7%–+0.0% | -7.0%–+3.9% | -13.2%–-4.0% |
-| speed against libzstd's lowest level reaching Clever's ratio | 0.56–0.80 | 0.20–0.71 | 0.10–14.19 | 0.02–4.62 |
-
-At equal or better ratio, Clever is faster on: json-64k L9 (14.19), json-64k L19 (4.62).
 
 ## Round 4 against round 3 (for the record)
 
@@ -261,7 +325,7 @@ link orders; two identical builds differ by about 1.5% from code placement alone
 | | |
 |---|---|
 | Host | Apple M5 Max (18 cores), 48 GiB, macOS 27.3; shared with other work, so load averages are noted |
-| Load | Round 5: the host was shared with other sessions' builds and test suites throughout (load 10.2–14.8 at the start of `bench/run.sh`, 9.5–16.0 at the end). The host lock (`tools/heavy.sh`) kept other heavy jobs off while each section ran; the paired runs (round 4 against round 5 in one process) are the comparison to trust |
+| Load | Round 6: load 4.92 3.46 3.96 at the start of `bench/run.sh`, 5.96 4.83 4.46 at the end; serialized through the host lock (`tools/heavy.sh`) |
 | Clever | `../cleverlang/.lake/build/bin/clever`, sha256 `0fac8f23…27a4c5` (the binary of round 4) (tests/unit/clever.lock records `a05edc33…c75514`, round 3's; round 3's sources give the same `dist/clever_zstd.c` with both), `CLEVER_TV=strict` |
 | C | Clever's `clever c` output and the harnesses: Apple clang 21.0.0, `-O3 -mcpu=native` |
 | libzstd | 1.5.7, Homebrew's prebuilt bottle (`/opt/homebrew/lib/libzstd.dylib`, its own build flags), through the C API |
@@ -309,62 +373,62 @@ shows separately; shares of the samples.
 - **Compression:** the level-1 and level-3 parsers are now most of the time. Their hash
   tables are indexed by hashed input, so every access keeps a check.
 
-## Full results (round 5)
+## Full results (round 6)
 
 ### Decompression (MB/s of output)
 
 | Input | Level | Ratio | Clever | libzstd DCtx | libzstd one-shot | Clever / DCtx |
 |---|---:|---:|---:|---:|---:|---:|
-| bin-1m | 1 | 3.52 | 1,774 | 1,901 | 1,926 | 0.907 |
-| bin-1m | 3 | 3.88 | 1,789 | 1,839 | 1,853 | 0.981 |
-| bin-1m | 9 | 4.23 | 1,880 | 2,010 | 2,063 | 0.940 |
-| bin-1m | 19 | 4.75 | 1,635 | 1,583 | 1,611 | 1.032 |
-| bin-4m | 1 | 3.63 | 1,678 | 1,740 | 1,770 | 0.962 |
-| bin-4m | 3 | 4.08 | 1,734 | 1,699 | 1,721 | 1.026 |
-| bin-4m | 9 | 4.55 | 1,831 | 1,901 | 1,925 | 0.967 |
-| bin-4m | 19 | 5.14 | 1,613 | 1,530 | 1,548 | 1.050 |
-| bin-64k | 1 | 2.90 | 1,676 | 1,899 | 1,889 | 0.885 |
-| bin-64k | 3 | 2.99 | 1,649 | 1,880 | 1,876 | 0.879 |
-| bin-64k | 9 | 3.16 | 1,624 | 1,836 | 1,831 | 0.885 |
-| bin-64k | 19 | 3.53 | 1,373 | 1,553 | 1,553 | 0.884 |
-| json-1m | 1 | 5.32 | 3,658 | 4,282 | 4,305 | 0.856 |
-| json-1m | 3 | 5.05 | 2,916 | 3,529 | 3,560 | 0.828 |
-| json-1m | 9 | 5.21 | 2,935 | 3,326 | 3,330 | 0.886 |
-| json-1m | 19 | 5.68 | 3,869 | 5,058 | 5,063 | 0.765 |
-| json-4m | 1 | 4.24 | 3,131 | 3,704 | 3,746 | 0.849 |
-| json-4m | 3 | 4.12 | 2,295 | 2,716 | 2,760 | 0.847 |
-| json-4m | 9 | 4.10 | 2,224 | 2,419 | 2,448 | 0.919 |
-| json-4m | 19 | 4.50 | 2,880 | 3,761 | 3,811 | 0.763 |
-| json-64k | 1 | 5.49 | 2,940 | 3,554 | 3,532 | 0.828 |
-| json-64k | 3 | 5.48 | 2,893 | 3,472 | 3,462 | 0.833 |
-| json-64k | 9 | 5.55 | 2,810 | 3,208 | 3,195 | 0.876 |
-| json-64k | 19 | 6.03 | 3,007 | 3,783 | 3,761 | 0.796 |
-| mixed-1m | 1 | 3.23 | 1,695 | 1,991 | 2,023 | 0.859 |
-| mixed-1m | 3 | 3.78 | 1,637 | 1,828 | 1,853 | 0.895 |
-| mixed-1m | 9 | 4.11 | 1,716 | 1,968 | 2,021 | 0.857 |
-| mixed-1m | 19 | 4.37 | 1,453 | 1,536 | 1,550 | 0.951 |
-| mixed-4m | 1 | 3.19 | 1,577 | 1,759 | 1,778 | 0.896 |
-| mixed-4m | 3 | 3.86 | 1,467 | 1,610 | 1,611 | 0.894 |
-| mixed-4m | 9 | 4.26 | 1,553 | 1,743 | 1,769 | 0.892 |
-| mixed-4m | 19 | 4.55 | 1,477 | 1,522 | 1,528 | 0.954 |
-| mixed-64k | 1 | 2.46 | 1,471 | 1,859 | 1,848 | 0.792 |
-| mixed-64k | 3 | 2.60 | 1,345 | 1,783 | 1,775 | 0.755 |
-| mixed-64k | 9 | 2.78 | 1,552 | 1,704 | 1,695 | 0.910 |
-| mixed-64k | 19 | 2.97 | 1,320 | 1,413 | 1,410 | 0.935 |
-| src-1m | 1 | 3.37 | 1,749 | 1,956 | 1,976 | 0.893 |
-| src-1m | 3 | 3.80 | 1,680 | 1,788 | 1,805 | 0.942 |
-| src-1m | 9 | 4.30 | 1,775 | 1,967 | 1,974 | 0.899 |
-| src-1m | 19 | 4.68 | 1,670 | 1,809 | 1,829 | 0.925 |
-| src-4m | 1 | 3.52 | 1,741 | 1,896 | 1,913 | 0.920 |
-| src-4m | 3 | 3.93 | 1,666 | 1,757 | 1,764 | 0.950 |
-| src-4m | 9 | 4.57 | 1,798 | 1,978 | 1,994 | 0.903 |
-| src-4m | 19 | 5.10 | 1,753 | 1,911 | 1,919 | 0.922 |
-| src-64k | 1 | 2.92 | 1,552 | 1,799 | 1,791 | 0.864 |
-| src-64k | 3 | 3.11 | 1,514 | 1,655 | 1,651 | 0.915 |
-| src-64k | 9 | 3.36 | 1,483 | 1,605 | 1,601 | 0.924 |
-| src-64k | 19 | 3.48 | 1,351 | 1,451 | 1,442 | 0.934 |
+| bin-1m | 1 | 3.52 | 2,039 | 1,912 | 1,927 | 1.064 |
+| bin-1m | 3 | 3.88 | 2,051 | 1,854 | 1,870 | 1.103 |
+| bin-1m | 9 | 4.23 | 2,216 | 2,048 | 2,073 | 1.080 |
+| bin-1m | 19 | 4.75 | 1,990 | 1,621 | 1,638 | 1.233 |
+| bin-4m | 1 | 3.63 | 2,035 | 1,766 | 1,770 | 1.152 |
+| bin-4m | 3 | 4.08 | 2,064 | 1,698 | 1,705 | 1.216 |
+| bin-4m | 9 | 4.55 | 2,195 | 1,872 | 1,876 | 1.173 |
+| bin-4m | 19 | 5.14 | 2,016 | 1,537 | 1,544 | 1.306 |
+| bin-64k | 1 | 2.90 | 1,707 | 1,852 | 1,828 | 0.926 |
+| bin-64k | 3 | 2.99 | 1,774 | 1,834 | 1,832 | 0.966 |
+| bin-64k | 9 | 3.16 | 1,749 | 1,811 | 1,810 | 0.970 |
+| bin-64k | 19 | 3.53 | 1,486 | 1,510 | 1,500 | 0.976 |
+| json-1m | 1 | 5.32 | 4,140 | 4,136 | 4,130 | 1.003 |
+| json-1m | 3 | 5.05 | 3,205 | 3,256 | 3,259 | 1.018 |
+| json-1m | 9 | 5.21 | 2,845 | 2,968 | 2,994 | 0.982 |
+| json-1m | 19 | 5.68 | 4,370 | 4,973 | 4,908 | 0.879 |
+| json-4m | 1 | 4.24 | 3,723 | 3,683 | 3,715 | 1.012 |
+| json-4m | 3 | 4.12 | 2,795 | 2,683 | 2,718 | 1.036 |
+| json-4m | 9 | 4.10 | 2,460 | 2,414 | 2,429 | 1.016 |
+| json-4m | 19 | 4.50 | 3,460 | 3,657 | 3,691 | 0.941 |
+| json-64k | 1 | 5.49 | 3,410 | 3,538 | 3,489 | 0.968 |
+| json-64k | 3 | 5.48 | 3,356 | 3,449 | 3,413 | 0.977 |
+| json-64k | 9 | 5.55 | 3,115 | 3,180 | 3,170 | 0.985 |
+| json-64k | 19 | 6.03 | 3,644 | 3,797 | 3,771 | 0.958 |
+| mixed-1m | 1 | 3.23 | 1,932 | 1,976 | 1,983 | 0.983 |
+| mixed-1m | 3 | 3.78 | 1,800 | 1,805 | 1,800 | 0.997 |
+| mixed-1m | 9 | 4.11 | 1,927 | 1,935 | 1,938 | 0.994 |
+| mixed-1m | 19 | 4.37 | 1,610 | 1,545 | 1,553 | 1.039 |
+| mixed-4m | 1 | 3.19 | 1,772 | 1,745 | 1,752 | 1.026 |
+| mixed-4m | 3 | 3.86 | 1,614 | 1,641 | 1,645 | 0.984 |
+| mixed-4m | 9 | 4.26 | 1,758 | 1,775 | 1,773 | 0.996 |
+| mixed-4m | 19 | 4.55 | 1,683 | 1,539 | 1,537 | 1.092 |
+| mixed-64k | 1 | 2.46 | 1,635 | 1,857 | 1,852 | 0.880 |
+| mixed-64k | 3 | 2.60 | 1,613 | 1,781 | 1,772 | 0.904 |
+| mixed-64k | 9 | 2.78 | 1,557 | 1,717 | 1,710 | 0.906 |
+| mixed-64k | 19 | 2.97 | 1,441 | 1,415 | 1,414 | 1.017 |
+| src-1m | 1 | 3.37 | 2,062 | 1,984 | 2,000 | 1.030 |
+| src-1m | 3 | 3.80 | 1,735 | 1,673 | 1,688 | 1.037 |
+| src-1m | 9 | 4.30 | 1,886 | 1,859 | 1,856 | 1.015 |
+| src-1m | 19 | 4.68 | 1,221 | 1,236 | 1,231 | 0.985 |
+| src-4m | 1 | 3.52 | 1,864 | 1,737 | 1,768 | 1.046 |
+| src-4m | 3 | 3.93 | 1,696 | 1,615 | 1,616 | 1.043 |
+| src-4m | 9 | 4.57 | 1,945 | 1,860 | 1,874 | 1.051 |
+| src-4m | 19 | 5.10 | 1,871 | 1,774 | 1,780 | 1.058 |
+| src-64k | 1 | 2.92 | 1,539 | 1,589 | 1,605 | 0.974 |
+| src-64k | 3 | 3.11 | 1,464 | 1,511 | 1,494 | 0.997 |
+| src-64k | 9 | 3.36 | 1,425 | 1,433 | 1,424 | 0.993 |
+| src-64k | 19 | 3.48 | 1,346 | 1,401 | 1,396 | 0.989 |
 
-Median Clever / DCtx over 48 frames: 0.896 (min 0.755, max 1.050).
+Median Clever / DCtx over 48 frames: 1.003 (min 0.879, max 1.306).
 
 ### Compression (MB/s of input)
 
@@ -372,72 +436,72 @@ At the same level, and against libzstd's lowest level whose ratio on that input 
 
 | Input | Level | Clever MB/s | Clever ratio | libzstd MB/s | libzstd ratio | Clever / libzstd speed | libzstd at >= Clever's ratio | Clever / that speed |
 |---|---:|---:|---:|---:|---:|---:|---|---:|
-| bin-1m | 1 | 505.1 | 3.572 | 889.5 | 3.516 | 0.564 | L2 (3.775), 713.0 MB/s | 0.704 |
-| bin-1m | 3 | 341.1 | 3.881 | 660.6 | 3.882 | 0.512 | L3 (3.882), 675.6 MB/s | 0.503 |
-| bin-1m | 9 | 105.1 | 4.140 | 117.8 | 4.232 | 0.871 | L6 (4.148), 174.6 MB/s | 0.571 |
-| bin-1m | 19 | 13.9 | 4.228 | 6.8 | 4.744 | 2.041 | L8 (4.229), 124.7 MB/s | 0.112 |
-| bin-4m | 1 | 516.5 | 3.693 | 868.4 | 3.638 | 0.595 | L2 (3.923), 737.7 MB/s | 0.701 |
-| bin-4m | 3 | 399.9 | 4.063 | 668.5 | 4.076 | 0.599 | L3 (4.076), 667.7 MB/s | 0.599 |
-| bin-4m | 9 | 104.0 | 4.411 | 121.8 | 4.557 | 0.853 | L7 (4.446), 163.7 MB/s | 0.630 |
-| bin-4m | 19 | 5.5 | 4.554 | 5.5 | 5.144 | 0.989 | L9 (4.557), 119.0 MB/s | 0.045 |
-| bin-64k | 1 | 633.6 | 2.887 | 1,081.9 | 2.898 | 0.586 | L1 (2.898), 1,078.3 MB/s | 0.586 |
-| bin-64k | 3 | 467.6 | 2.989 | 939.6 | 2.988 | 0.501 | L4 (3.033), 872.4 MB/s | 0.541 |
-| bin-64k | 9 | 133.7 | 3.048 | 125.3 | 3.165 | 1.086 | L5 (3.104), 319.1 MB/s | 0.407 |
-| bin-64k | 19 | 57.8 | 3.059 | 7.6 | 3.526 | 7.617 | L5 (3.104), 329.2 MB/s | 0.173 |
-| json-1m | 1 | 1,133.6 | 5.245 | 1,986.5 | 5.319 | 0.572 | L1 (5.319), 1,989.6 MB/s | 0.564 |
-| json-1m | 3 | 386.5 | 5.030 | 1,007.0 | 5.051 | 0.385 | L1 (5.319), 1,955.1 MB/s | 0.198 |
-| json-1m | 9 | 223.6 | 5.153 | 243.5 | 5.206 | 0.913 | L1 (5.319), 1,968.6 MB/s | 0.113 |
-| json-1m | 19 | 58.1 | 5.199 | 5.4 | 5.680 | 10.705 | L1 (5.319), 1,978.8 MB/s | 0.029 |
-| json-4m | 1 | 1,070.6 | 4.164 | 1,736.1 | 4.271 | 0.616 | L1 (4.271), 1,759.7 MB/s | 0.606 |
-| json-4m | 3 | 392.3 | 4.091 | 770.3 | 4.119 | 0.508 | L1 (4.271), 1,725.9 MB/s | 0.227 |
-| json-4m | 9 | 177.1 | 4.070 | 195.9 | 4.100 | 0.909 | L1 (4.271), 1,721.6 MB/s | 0.103 |
-| json-4m | 19 | 32.5 | 4.093 | 5.7 | 4.498 | 5.779 | L1 (4.271), 1,726.9 MB/s | 0.019 |
-| json-64k | 1 | 1,103.3 | 5.434 | 1,815.4 | 5.492 | 0.609 | L1 (5.492), 1,817.2 MB/s | 0.607 |
-| json-64k | 3 | 641.2 | 5.464 | 1,322.0 | 5.477 | 0.484 | L1 (5.492), 1,816.2 MB/s | 0.353 |
-| json-64k | 9 | 252.2 | 5.763 | 242.2 | 5.548 | 1.052 | L15 (5.948), 17.8 MB/s | 14.192 |
-| json-64k | 19 | 82.4 | 5.789 | 4.0 | 6.031 | 20.777 | L15 (5.948), 17.8 MB/s | 4.625 |
-| mixed-1m | 1 | 540.7 | 3.292 | 923.1 | 3.225 | 0.591 | L2 (3.503), 694.1 MB/s | 0.781 |
-| mixed-1m | 3 | 315.3 | 3.610 | 576.3 | 3.799 | 0.542 | L3 (3.799), 584.1 MB/s | 0.534 |
-| mixed-1m | 9 | 121.7 | 3.871 | 119.4 | 4.147 | 1.004 | L5 (3.987), 258.6 MB/s | 0.480 |
-| mixed-1m | 19 | 27.1 | 3.909 | 6.3 | 4.380 | 4.300 | L5 (3.987), 250.2 MB/s | 0.110 |
-| mixed-4m | 1 | 543.5 | 3.273 | 871.4 | 3.190 | 0.618 | L2 (3.519), 706.7 MB/s | 0.769 |
-| mixed-4m | 3 | 364.2 | 3.677 | 523.9 | 3.901 | 0.696 | L3 (3.901), 529.7 MB/s | 0.683 |
-| mixed-4m | 9 | 117.3 | 4.012 | 123.0 | 4.315 | 0.948 | L5 (4.100), 252.1 MB/s | 0.467 |
-| mixed-4m | 19 | 12.3 | 4.098 | 5.9 | 4.578 | 2.119 | L5 (4.100), 254.3 MB/s | 0.049 |
-| mixed-64k | 1 | 592.7 | 2.470 | 1,050.0 | 2.461 | 0.568 | L2 (2.543), 919.3 MB/s | 0.649 |
-| mixed-64k | 3 | 397.5 | 2.592 | 804.1 | 2.596 | 0.493 | L3 (2.596), 805.5 MB/s | 0.493 |
-| mixed-64k | 9 | 162.5 | 2.685 | 139.1 | 2.783 | 1.166 | L5 (2.729), 291.4 MB/s | 0.561 |
-| mixed-64k | 19 | 86.8 | 2.688 | 8.0 | 2.975 | 10.809 | L5 (2.729), 290.8 MB/s | 0.299 |
-| src-1m | 1 | 425.2 | 3.401 | 706.1 | 3.371 | 0.606 | L2 (3.579), 556.5 MB/s | 0.770 |
-| src-1m | 3 | 326.7 | 3.773 | 512.7 | 3.805 | 0.639 | L3 (3.805), 513.3 MB/s | 0.627 |
-| src-1m | 9 | 105.7 | 4.253 | 116.0 | 4.301 | 0.913 | L8 (4.299), 118.2 MB/s | 0.895 |
-| src-1m | 19 | 16.6 | 4.327 | 7.7 | 4.682 | 2.181 | L10 (4.329), 89.8 MB/s | 0.185 |
-| src-4m | 1 | 422.1 | 3.528 | 673.7 | 3.517 | 0.624 | L2 (3.696), 528.5 MB/s | 0.797 |
-| src-4m | 3 | 326.3 | 3.890 | 463.8 | 3.927 | 0.703 | L3 (3.927), 462.5 MB/s | 0.706 |
-| src-4m | 9 | 97.1 | 4.485 | 106.8 | 4.567 | 0.906 | L8 (4.547), 110.1 MB/s | 0.877 |
-| src-4m | 19 | 5.6 | 4.645 | 5.8 | 5.100 | 0.982 | L11 (4.648), 58.3 MB/s | 0.097 |
-| src-64k | 1 | 577.7 | 2.939 | 968.7 | 2.919 | 0.606 | L2 (2.995), 784.8 MB/s | 0.737 |
-| src-64k | 3 | 417.7 | 3.106 | 769.7 | 3.111 | 0.549 | L3 (3.111), 770.5 MB/s | 0.551 |
-| src-64k | 9 | 146.3 | 3.297 | 108.7 | 3.365 | 1.335 | L6 (3.314), 207.9 MB/s | 0.700 |
-| src-64k | 19 | 95.0 | 3.309 | 8.1 | 3.479 | 11.742 | L6 (3.314), 208.2 MB/s | 0.462 |
+| bin-1m | 1 | 480.4 | 3.572 | 832.3 | 3.516 | 0.575 | L2 (3.775), 672.8 MB/s | 0.702 |
+| bin-1m | 3 | 332.2 | 3.881 | 655.7 | 3.882 | 0.508 | L3 (3.882), 678.5 MB/s | 0.497 |
+| bin-1m | 9 | 98.1 | 4.140 | 116.7 | 4.232 | 0.844 | L6 (4.148), 179.5 MB/s | 0.552 |
+| bin-1m | 19 | 12.6 | 4.228 | 6.7 | 4.744 | 1.856 | L8 (4.229), 120.7 MB/s | 0.103 |
+| bin-4m | 1 | 485.3 | 3.693 | 813.7 | 3.638 | 0.592 | L2 (3.923), 691.8 MB/s | 0.698 |
+| bin-4m | 3 | 373.0 | 4.063 | 616.0 | 4.076 | 0.598 | L3 (4.076), 609.1 MB/s | 0.598 |
+| bin-4m | 9 | 85.2 | 4.411 | 104.4 | 4.557 | 0.816 | L7 (4.446), 140.3 MB/s | 0.607 |
+| bin-4m | 19 | 4.5 | 4.554 | 5.1 | 5.144 | 0.873 | L9 (4.557), 114.9 MB/s | 0.039 |
+| bin-64k | 1 | 626.1 | 2.887 | 1,080.9 | 2.898 | 0.577 | L1 (2.898), 1,083.3 MB/s | 0.580 |
+| bin-64k | 3 | 471.1 | 2.989 | 940.0 | 2.988 | 0.500 | L4 (3.033), 868.6 MB/s | 0.542 |
+| bin-64k | 9 | 132.5 | 3.048 | 120.0 | 3.165 | 1.100 | L5 (3.104), 304.7 MB/s | 0.430 |
+| bin-64k | 19 | 58.9 | 3.059 | 7.9 | 3.526 | 7.797 | L5 (3.104), 340.8 MB/s | 0.177 |
+| json-1m | 1 | 1,133.1 | 5.245 | 1,959.4 | 5.319 | 0.577 | L1 (5.319), 1,977.7 MB/s | 0.573 |
+| json-1m | 3 | 384.5 | 5.030 | 1,007.5 | 5.051 | 0.381 | L1 (5.319), 1,939.0 MB/s | 0.198 |
+| json-1m | 9 | 222.4 | 5.153 | 232.7 | 5.206 | 0.956 | L1 (5.319), 1,956.0 MB/s | 0.114 |
+| json-1m | 19 | 53.9 | 5.199 | 5.3 | 5.680 | 10.285 | L1 (5.319), 1,943.8 MB/s | 0.027 |
+| json-4m | 1 | 1,051.8 | 4.164 | 1,701.0 | 4.271 | 0.619 | L1 (4.271), 1,684.5 MB/s | 0.616 |
+| json-4m | 3 | 376.2 | 4.091 | 739.8 | 4.119 | 0.508 | L1 (4.271), 1,635.0 MB/s | 0.228 |
+| json-4m | 9 | 165.0 | 4.070 | 169.2 | 4.100 | 0.974 | L1 (4.271), 1,655.6 MB/s | 0.100 |
+| json-4m | 19 | 29.4 | 4.093 | 5.6 | 4.498 | 5.732 | L1 (4.271), 1,697.0 MB/s | 0.017 |
+| json-64k | 1 | 1,101.6 | 5.434 | 1,800.6 | 5.492 | 0.612 | L1 (5.492), 1,807.6 MB/s | 0.609 |
+| json-64k | 3 | 638.5 | 5.464 | 1,353.1 | 5.477 | 0.473 | L1 (5.492), 1,805.9 MB/s | 0.353 |
+| json-64k | 9 | 260.2 | 5.763 | 248.0 | 5.548 | 1.049 | L15 (5.948), 18.4 MB/s | 14.130 |
+| json-64k | 19 | 85.0 | 5.789 | 4.0 | 6.031 | 20.996 | L15 (5.948), 18.1 MB/s | 4.689 |
+| mixed-1m | 1 | 561.2 | 3.292 | 937.0 | 3.225 | 0.595 | L2 (3.503), 714.8 MB/s | 0.781 |
+| mixed-1m | 3 | 323.8 | 3.610 | 599.4 | 3.799 | 0.538 | L3 (3.799), 601.9 MB/s | 0.534 |
+| mixed-1m | 9 | 128.3 | 3.871 | 135.7 | 4.147 | 0.941 | L5 (3.987), 267.0 MB/s | 0.479 |
+| mixed-1m | 19 | 33.9 | 3.909 | 7.3 | 4.380 | 4.613 | L5 (3.987), 266.5 MB/s | 0.127 |
+| mixed-4m | 1 | 553.8 | 3.273 | 894.5 | 3.190 | 0.619 | L2 (3.519), 727.3 MB/s | 0.760 |
+| mixed-4m | 3 | 375.7 | 3.677 | 541.2 | 3.901 | 0.693 | L3 (3.901), 540.3 MB/s | 0.694 |
+| mixed-4m | 9 | 121.7 | 4.012 | 129.4 | 4.315 | 0.942 | L5 (4.100), 253.7 MB/s | 0.477 |
+| mixed-4m | 19 | 14.5 | 4.098 | 6.5 | 4.578 | 2.169 | L5 (4.100), 261.3 MB/s | 0.055 |
+| mixed-64k | 1 | 594.1 | 2.470 | 1,048.7 | 2.461 | 0.569 | L2 (2.543), 911.4 MB/s | 0.656 |
+| mixed-64k | 3 | 383.5 | 2.592 | 788.7 | 2.596 | 0.488 | L3 (2.596), 788.9 MB/s | 0.485 |
+| mixed-64k | 9 | 162.8 | 2.685 | 139.3 | 2.783 | 1.163 | L5 (2.729), 290.7 MB/s | 0.563 |
+| mixed-64k | 19 | 89.6 | 2.688 | 8.2 | 2.975 | 10.927 | L5 (2.729), 293.2 MB/s | 0.305 |
+| src-1m | 1 | 436.9 | 3.401 | 708.6 | 3.371 | 0.617 | L2 (3.579), 563.1 MB/s | 0.771 |
+| src-1m | 3 | 328.5 | 3.773 | 509.1 | 3.805 | 0.643 | L3 (3.805), 512.2 MB/s | 0.639 |
+| src-1m | 9 | 107.0 | 4.253 | 120.2 | 4.301 | 0.894 | L8 (4.299), 120.6 MB/s | 0.890 |
+| src-1m | 19 | 19.6 | 4.327 | 9.0 | 4.682 | 2.154 | L10 (4.329), 95.7 MB/s | 0.204 |
+| src-4m | 1 | 433.1 | 3.528 | 700.8 | 3.517 | 0.624 | L2 (3.696), 562.7 MB/s | 0.777 |
+| src-4m | 3 | 350.7 | 3.890 | 486.4 | 3.927 | 0.719 | L3 (3.927), 490.6 MB/s | 0.711 |
+| src-4m | 9 | 71.7 | 4.485 | 79.1 | 4.567 | 0.884 | L8 (4.547), 83.7 MB/s | 0.872 |
+| src-4m | 19 | 3.6 | 4.645 | 4.6 | 5.100 | 0.760 | L11 (4.648), 51.4 MB/s | 0.068 |
+| src-64k | 1 | 539.5 | 2.939 | 893.2 | 2.919 | 0.602 | L2 (2.995), 747.4 MB/s | 0.721 |
+| src-64k | 3 | 380.9 | 3.106 | 685.0 | 3.111 | 0.552 | L3 (3.111), 698.5 MB/s | 0.550 |
+| src-64k | 9 | 122.3 | 3.297 | 95.6 | 3.365 | 1.296 | L6 (3.314), 171.4 MB/s | 0.713 |
+| src-64k | 19 | 83.2 | 3.309 | 7.1 | 3.479 | 11.775 | L6 (3.314), 180.7 MB/s | 0.466 |
 
 ### WebAssembly: `clever wasm --direct` against the LLVM route (Node/V8)
 
 | Workload | Input | direct MB/s | LLVM MB/s | direct / LLVM time |
 |---|---|---:|---:|---:|
-| decompress | src-1m.3.zst | 855 | 926 | 1.078 |
-| decompress | src-1m.19.zst | 446 | 468 | 1.073 |
-| compress L1 | src-1m | 158 | 211 | 1.325 |
-| compress L3 | src-1m | 161 | 200 | 1.234 |
-| decompress | json-1m.3.zst | 1,093 | 1,336 | 1.217 |
-| decompress | json-1m.19.zst | 1,545 | 2,208 | 1.461 |
-| compress L1 | json-1m | 55 | 41 | 1.277 |
-| compress L3 | json-1m | 86 | 120 | 1.450 |
-| decompress | bin-1m.3.zst | 300 | 404 | 1.547 |
-| decompress | bin-1m.19.zst | 353 | 489 | 1.348 |
-| compress L1 | bin-1m | 124 | 167 | 1.374 |
-| compress L3 | bin-1m | 96 | 124 | 1.285 |
-| decompress | mixed-4m.3.zst | 383 | 473 | 1.224 |
-| decompress | mixed-4m.19.zst | 623 | 748 | 1.171 |
-| compress L1 | mixed-4m | 261 | 366 | 1.392 |
-| compress L3 | mixed-4m | 208 | 281 | 1.335 |
+| decompress | src-1m.3.zst | 723 | 837 | 1.226 |
+| decompress | src-1m.19.zst | 475 | 638 | 1.378 |
+| compress L1 | src-1m | 138 | 189 | 1.366 |
+| compress L3 | src-1m | 164 | 206 | 1.290 |
+| decompress | json-1m.3.zst | 1,780 | 1,833 | 1.064 |
+| decompress | json-1m.19.zst | 2,134 | 2,029 | 0.944 |
+| compress L1 | json-1m | 487 | 818 | 1.569 |
+| compress L3 | json-1m | 186 | 249 | 1.323 |
+| decompress | bin-1m.3.zst | 526 | 671 | 1.272 |
+| decompress | bin-1m.19.zst | 544 | 693 | 1.265 |
+| compress L1 | bin-1m | 190 | 263 | 1.396 |
+| compress L3 | bin-1m | 189 | 241 | 1.299 |
+| decompress | mixed-4m.3.zst | 975 | 1,089 | 1.134 |
+| decompress | mixed-4m.19.zst | 1,006 | 1,236 | 1.213 |
+| compress L1 | mixed-4m | 190 | 257 | 1.411 |
+| compress L3 | mixed-4m | 198 | 263 | 1.390 |

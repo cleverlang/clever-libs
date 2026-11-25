@@ -78,8 +78,13 @@ fun decodeLiterals(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, dstCap: U6
     stSet(ws, ST_HUF2, 1u64)
   }
   val r = if (single) { decodeHufStream(ws, src, hs, he, WS_LIT, n, tl) }
-          else if (x2) { decodeHuf4X2(ws, src, hs, he, n, tl) }
-          else { decodeHuf4(ws, src, hs, he, n, tl) }
+          else if (x2) {
+            if (tl == 11u64) { decodeHuf4X2_11(ws, src, hs, he, n) }
+            else { decodeHuf4X2(ws, src, hs, he, n, tl) }
+          } else {
+            if (tl == 11u64) { decodeHuf4_11(ws, src, hs, he, n) }
+            else { decodeHuf4(ws, src, hs, he, n, tl) }
+          }
   if (isError(r)) { return (zerr(ERR_CORRUPTION), 0u64) }
   stSet(ws, ST_HUFLOG, tl)
   (lh + cn, n)

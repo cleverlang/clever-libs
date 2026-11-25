@@ -37,7 +37,7 @@ const ST_LLS: U64 = 88u64         // the three FSE states between batches
 const ST_OFS: U64 = 96u64
 const ST_MLS: U64 = 104u64
 const ST_HUF2: U64 = 112u64       // 1 when WS_HUF2 holds the two-symbol form of WS_HUF's table
-const X2_MIN: U64 = 16384u64      // literals from which a 4-stream section may use WS_HUF2
+const X2_MIN: U64 = 2048u64       // literals from which a 4-stream section may use WS_HUF2
 const X2_BITS: U64 = 7u64         // ... when they average fewer bits than this
 
 inline fun stGet(ws: &Bytes, slot: U64): U64 =

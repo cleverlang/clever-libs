@@ -59,7 +59,7 @@ fun bitShortWord(src: &Bytes, start: U64, end: U64): U64 {
 // The reader of src[start, end), which must be non-empty with a non-zero last byte:
 // (bits, cons, ptr). Callers check both first (libzstd's BIT_initDStream errors); without
 // them the reader is overconsumed from the start.
-inline fun bitInit(src: &Bytes, start: U64, end: U64): (U64, U64, U64) {
+fun bitInit(src: &Bytes, start: U64, end: U64): (U64, U64, U64) {
   if (start >= end || end > src.len) { (0u64, 128u64, start) }
   else if (end - start >= 8u64) { (src.loadLe64(end - 8u64), clz(src[end - 1u64]).toU64() + 1u64, end - 8u64) }
   else {
