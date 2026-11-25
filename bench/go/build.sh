@@ -16,12 +16,8 @@ cp -R "$mod" "$w/wireguard"; chmod -R u+w "$w/wireguard"
 cp "$root/bench/go/zz_bench.go" "$w/wireguard/device/zz_bench.go"
 cp "$root/bench/go/main.go" "$w/main/"
 cd "$w/main"
-cat > go.mod <<M
-module wggo
-go 1.25
-require golang.zx2c4.com/wireguard v0.0.0
-replace golang.zx2c4.com/wireguard => ../wireguard
-M
-go mod tidy > /dev/null 2>&1 || go mod tidy
+# the pinned dependency versions and checksums (no `go mod tidy`: nothing may drift)
+cp "$root/bench/go/go.mod.pin" go.mod
+cp "$root/bench/go/go.sum.pin" go.sum
 go build -buildmode=c-archive -o "$dst/libwggo.a" .
 echo "built $dst/libwggo.a (wireguard-go $ver, $(go version))"
