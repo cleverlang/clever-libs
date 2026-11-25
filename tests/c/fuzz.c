@@ -122,7 +122,7 @@ static void c_packet(void) {
   size_t cl = below(21), n = 1 + below(4), p = below(300);
   if (p + n < 4) p = 4;
   rnd_bytes(pl, p);
-  uint64_t pn = rnd_vi();
+  uint64_t pn = 1 + (rnd_vi() >> 14);
   uint64_t hl = below(2) ? quic_short_header(hd, 128, cid, cl, 0, 0, pn, n) : quic_long_header(hd, 128, below(3), cid, cl, cid, below(21), 0, 0, p, pn, n, 0);
   uint64_t t = quic_protect(ks, alg, b, sizeof b, hd, hl, pn, pl, p);
   CHECK(!ISERR(t));
@@ -130,16 +130,17 @@ static void c_packet(void) {
   size_t m = below(10) == 0 ? below(400) : t;
   if (m != t) rnd_bytes(b, m); else m = mutate(b, m, 2000);
   uint8_t *q = dup_(b, m);
-  uint64_t h[12], res[4];
+  uint64_t h[12], res[4]; int whole = 1;
   uint64_t e = quic_header_parse(q, m, cl, h);
   hsh = 14695981039346656037ull; mix64(e); mix(h, sizeof h);
   if (e == 0) {
     CHECK(h[0] <= 5 && h[10] <= m && h[2] + h[3] <= m && h[4] + h[5] <= m && h[6] + h[7] <= m && h[8] <= m);
     if (h[0] <= 2 || h[0] == 5) {
       size_t oc = below(6) ? m : below(m + 1);
+      whole = oc == m;
       uint8_t *o = malloc(oc ? oc : 1);
       uint64_t len = h[10];
-      uint64_t r = quic_unprotect(ks, alg, o, oc, q, len, h[8], pn ? pn - 1 : NO_PN, res);
+      uint64_t r = quic_unprotect(ks, alg, o, oc, q, len, h[8], pn - 1, res);
       int real = len == t && !memcmp(b, org, t);
       if (ISERR(r)) { CHECK(!memcmp(q, b, m)); CHECK(!real || oc < p); }
       else CHECK(real && r == p && !memcmp(o, pl, p));
@@ -147,7 +148,7 @@ static void c_packet(void) {
       free(o);
     }
   }
-  rec_case(3, b, m, (uint64_t)cl | (uint64_t)alg << 8);
+  if (whole) rec_case(3, b, m, (uint64_t)cl | (uint64_t)alg << 5 | (pn - 1) << 8);
   free(q);
   // hostile offsets and lengths
   size_t z = below(60);

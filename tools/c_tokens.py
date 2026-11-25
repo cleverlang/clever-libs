@@ -27,7 +27,7 @@ src = open(sys.argv[1]).read()
 assert count('int f(void){ __builtin_trap(); abort(); free(0); }')[:2] == (2, 1)
 assert count('/* __builtin_trap() */ // abort\nchar *s = "abort"; int noabort;')[:2] == (0, 0)
 t, h, code = count(src)
-assert code.count("wg_decap") >= 2 and len(code) > len(src) // 2, "the stripped file is not the program"
+assert code.count("quic_unprotect") >= 2 and len(code) > len(src) // 2, "the stripped file is not the program"
 assert count(src + "\nvoid planted(void){ __builtin_trap(); }\n")[0] == t + 1
 print(t, h)
 sys.exit(t != 0)

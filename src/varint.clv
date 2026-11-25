@@ -26,6 +26,12 @@ inline fun viLenOfWord(w: U64): U64 = 1u64 << (w >> 62)
 // the value at the top of w, whatever bytes follow it
 inline fun viOfWord(w: U64): U64 = (w & PN_MAX) >> ((64u64 -% (8u64 << (w >> 62))) & 63u64)
 
+// the same, once the length is known
+inline fun viOfWord1(w: U64): U64 = w >> 56
+inline fun viOfWord2(w: U64): U64 = (w >> 48) & 0x3FFFu64
+inline fun viOfWord4(w: U64): U64 = (w >> 32) & 0x3FFF_FFFFu64
+inline fun viOfWord8(w: U64): U64 = w & PN_MAX
+
 inline fun byteAt(b: &Bytes, i: U64): U64 = if (i < b.len) { b[i].toU64() } else { 0u64 }
 
 // the next bytes of b at i (i <= b.len), left-aligned, zeros past the end

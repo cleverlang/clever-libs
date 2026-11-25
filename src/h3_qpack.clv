@@ -358,6 +358,15 @@ fun qpackDecode(b: &Bytes, out: &mut Bytes, fields: &mut Slice<U32>, flags: U64,
 // the string src[i .. i + n) with an n-bit length prefix, Huffman-coded unless that is longer
 private fun writeString(out: &mut Bytes, o: U64, src: &Bytes, i: U64, n: U64, prefix: U64, first: U64): U64 {
   if (isErr(o)) { return o }
+  val mask = prefixMask(prefix)
+  if (n < mask && o < out.len) {
+    // the length takes the first byte: code the string after it, and see
+    val e = huffEncode(src, i, n, out, o + 1u64)
+    if (!isErr(e) && e -% o -% 1u64 <= n) {
+      out[o] = (first | (1u64 << (prefix & 7u64)) | ((e -% o -% 1u64) & mask)).truncU8()
+      return e
+    }
+  }
   val h = huffLen(src, i, n)
   if (h <= n) {
     val q = writeInt(out, o, h, prefix, first | (1u64 << (prefix & 7u64)))

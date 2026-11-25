@@ -32,6 +32,13 @@ law varint_roundtrip_any(v: U64, n: U64, t: U64): !(v <= PN_MAX && isN(n) && viL
 // encodings of n bytes and the values of at most n bytes correspond one to one
 law varint_bytes_back(w: U64): viWordN(viOfWord(w), viLenOfWord(w)) == topOf(w, viLenOfWord(w))
   proof by bv
+// the reader's four branches are that decoder
+law varint_branches(w: U64):
+  (if (w < 0x4000_0000_0000_0000u64) { viOfWord1(w) } else if (w < 0x8000_0000_0000_0000u64) { viOfWord2(w) }
+   else if (w < 0xC000_0000_0000_0000u64) { viOfWord4(w) } else { viOfWord8(w) }) == viOfWord(w)
+  && (if (w < 0x4000_0000_0000_0000u64) { 1u64 } else if (w < 0x8000_0000_0000_0000u64) { 2u64 }
+   else if (w < 0xC000_0000_0000_0000u64) { 4u64 } else { 8u64 }) == viLenOfWord(w)
+  proof by bv
 // every word decodes to a varint value, and no encoding is shorter than the shortest
 law varint_decode_range(w: U64): viOfWord(w) <= PN_MAX && isN(viLenOfWord(w)) && viLen(viOfWord(w)) <= viLenOfWord(w)
   proof by bv

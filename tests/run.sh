@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# The gate: everything that must hold before a commit.
+#
+#   tests/run.sh            the fast tier
+#   tests/run.sh --full     + 600,000 fuzz cases under ASan/UBSan, 20,000 interop rounds, the
+#                             mutation tests
+#
+#  1. obligations: no `unsafe` in src/; `clever check`; every law of src/laws.clv and
+#     src/huff_laws.clv proven, none unproven; the @noabort obligations exactly as
+#     tests/noabort.expect; `--require-noabort` for C and wasm under strict translation
+#     validation; no trap site in the package on either target (tools/sites.py)
+#  2. dist/: regenerates byte for byte; no trap or heap token in clever_quic.c outside comments,
+#     no trap instruction in its object, nothing undefined but memory primitives; no
+#     `unreachable` and no import in clever_quic.wasm
+#  3. generated sources: the tables come out of the RFC texts and gate lists again
+#  4. secrets: every `declassify` is one tests/declassify.expect lists
+#  5. vectors: RFC 9001 Appendix A; random packets against OpenSSL; -O2 and ASan/UBSan
+#  6. the RFCs' rules one by one (tests/c/rules.c); recovery against a reference model, -O2 and ASan/UBSan
+#  7. interop with quiche 0.30.1, -O2 and ASan/UBSan on our side
+#  8. fuzzing under ASan/UBSan; the same cases in the wasm module
+#
+# Needs clang, node, python3, wasm2wat (wabt), cargo, cmake (BoringSSL) and OpenSSL 3. Expected
+# outputs never come from the code under test.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CLEVER_TV=strict
+C=tools/clever.sh
+OUT=out/test
+O=${OPENSSL_ROOT:-/opt/homebrew/opt/openssl@3}
+mkdir -p "$OUT"
+full=0; [[ ${1:-} == --full ]] && full=1
+fail() { echo "FAIL: $*"; exit 1; }
+step() { echo "== $*"; }
+SAN="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -w"
+RL="-lc++ -framework Security -framework CoreFoundation"
+
+step "obligations"
+if awk '{ sub(/\/\/.*/, ""); if (/(^|[^A-Za-z_])unsafe([^A-Za-z_]|$)/) { print FILENAME ":" FNR ": " $0; f = 1 } } END { exit !f }' src/*.clv; then fail "unsafe in src/"; fi
+$C check src/api.clv > /dev/null
+for f in laws huff_laws; do
+  tools/heavy.sh tools/prove.sh src/$f.clv "$OUT/$f.proofs.json" > "$OUT/$f.log" 2>&1 || { cat "$OUT/$f.log"; fail "clever prove src/$f.clv"; }
+  grep -Eq '^(FAILED|failed|unproven|assumed|tested)' "$OUT/$f.log" && { cat "$OUT/$f.log"; fail "a law is not proven"; }
+  laws=$(grep -c '^law ' src/$f.clv); kern=$(grep -c '^proven (clever kernel)' "$OUT/$f.log")
+  [[ $kern == "$laws" ]] || fail "src/$f.clv: $laws laws, $kern proven"
+  echo "   src/$f.clv: $laws laws, all proven by Clever's kernel"
+done
+$C c src/api.clv --require-noabort -o "$OUT/quic.c" > "$OUT/noabort.log" 2>&1 || { grep -v proven "$OUT/noabort.log"; fail "--require-noabort (C)"; }
+$C prove src/api.clv -o "$OUT/api.json" > "$OUT/api.log" 2>&1 || { cat "$OUT/api.log"; fail "clever prove src/api.clv"; }
+grep '^noabort' "$OUT/api.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
+for target in c wasm; do
+  s=$(python3 -I tools/sites.py src/api.clv --target $target 2>&1); [[ $s == "no trap sites" ]] || { echo "$s"; fail "trap sites ($target)"; }
+done
+exports=$(wc -l < tests/noabort.expect | tr -d ' ')
+echo "   $exports exports @noabort(strict): proven; 0 trap sites (C and wasm); 0 unsafe"
+
+step "dist/"
+tools/dist.sh "$OUT/dist" > "$OUT/dist.log" 2>&1 || { cat "$OUT/dist.log"; fail "tools/dist.sh"; }
+for f in clever_quic.c clever_quic.h clever_quic.wasm; do cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f is stale (run tools/dist.sh)"; done
+tokens=$(python3 -I tools/c_tokens.py dist/clever_quic.c) || fail "trap tokens in dist/clever_quic.c: $tokens"
+read -r traps heap <<< "$tokens"
+[[ $traps == 0 && $heap == 0 ]] || fail "dist/clever_quic.c holds $traps trap and $heap heap tokens"
+clang -O2 -fno-stack-protector -w -c dist/clever_quic.c -o "$OUT/q.nsp.o"
+otool -tv "$OUT/q.nsp.o" > "$OUT/q.asm"
+[[ $(grep -cw ret "$OUT/q.asm") -gt 35 ]] || fail "the disassembly is empty"
+brk=$(grep -cwE 'brk|udf' "$OUT/q.asm" || true)
+[[ $brk == 0 ]] || fail "$brk trap instructions in the object"
+undef=$(nm -u "$OUT/q.nsp.o" | grep -vwE '_memcpy|_memset|_bzero|_memmove|___chkstk_darwin' || true)
+[[ -z $undef ]] || fail "undefined symbols: $undef"
+wat=$(wasm2wat dist/clever_quic.wasm)
+[[ $(grep -c '(export "quic_' <<< "$wat") == "$exports" ]] || fail "clever_quic.wasm does not have $exports quic_ exports"
+un=$(grep -c unreachable <<< "$wat" || true); im=$(grep -c '(import' <<< "$wat" || true)
+[[ $un == 0 && $im == 0 ]] || fail "dist/clever_quic.wasm: $un unreachable, $im imports"
+echo "   current; clever_quic.c: $traps trap tokens, $heap heap tokens, $brk trap instructions in its object; clever_quic.wasm: $un unreachable, $im imports"
+
+step "references and generated sources"
+tools/fetch_refs.sh quiche > "$OUT/refs.log" 2>&1 || { cat "$OUT/refs.log"; fail "tools/fetch_refs.sh"; }
+python3 -I tools/gen_aes.py | cmp -s - src/aes_sbox.clv || fail "src/aes_sbox.clv is stale"
+python3 -I tools/gen_qpack.py out/ref/rfc9204.txt | cmp -s - src/qpack_tables.clv || fail "src/qpack_tables.clv is stale"
+python3 -I tools/vectors.py out/ref/rfc9001.txt | cmp -s - tests/vectors/rfc9001.txt || fail "tests/vectors/rfc9001.txt is stale"
+echo "   the S-box circuit, the static table and the vectors come out again"
+
+step "secrets"
+python3 -I tools/declassify.py src | diff -u tests/declassify.expect - || fail "the declassifications differ from tests/declassify.expect"
+$C secrets src/api.clv > "$OUT/secrets.log" 2>&1 || { cat "$OUT/secrets.log"; fail "clever secrets"; }
+echo "   $(wc -l < tests/declassify.expect | tr -d ' ') functions declassify, each listed"
+
+clang -O2 -w -c dist/clever_quic.c -o "$OUT/q.o"
+clang $SAN -c dist/clever_quic.c -o "$OUT/q.san.o"
+
+step "vectors"
+for v in "-O2 -w:q.o:vectors:4000" "$SAN:q.san.o:vectors-san:1200"; do
+  IFS=: read -r fl ob ex n <<< "$v"
+  clang $fl -Idist -Itests/c -I$O/include tests/c/vectors.c "$OUT/$ob" $O/lib/libcrypto.a -o "$OUT/$ex"
+  "$OUT/$ex" tests/vectors/rfc9001.txt $n
+done
+
+step "rules and recovery"
+clang -O2 -w -Idist -Itests/c tests/c/rules.c "$OUT/q.o" -o "$OUT/rules"; "$OUT/rules"
+clang $SAN -Idist -Itests/c tests/c/rules.c "$OUT/q.san.o" -o "$OUT/rules-san"; "$OUT/rules-san"
+clang -O2 -w -Idist -Itests/c tests/c/recovery.c "$OUT/q.o" -o "$OUT/recovery"; "$OUT/recovery"
+clang $SAN -Idist -Itests/c tests/c/recovery.c "$OUT/q.san.o" -o "$OUT/recovery-san"; "$OUT/recovery-san"
+
+step "interop with quiche"
+tools/heavy.sh bench/rust/build.sh out/rust > "$OUT/rust.log" 2>&1 || { tail -20 "$OUT/rust.log"; fail "cargo build"; }
+CERT="out/ref/quiche/examples/cert.crt out/ref/quiche/examples/cert.key"
+rounds=2000; [[ $full == 1 ]] && rounds=20000
+clang -O2 -w -Idist -Itests/c -Ibench/rust tests/c/interop.c "$OUT/q.o" out/rust/libquicrust.a $RL -o "$OUT/interop"; "$OUT/interop" $CERT $rounds
+clang $SAN -Idist -Itests/c -Ibench/rust tests/c/interop.c "$OUT/q.san.o" out/rust/libquicrust.a $RL -o "$OUT/interop-san"; "$OUT/interop-san" $CERT 400
+
+step "fuzzing under ASan/UBSan, then the same cases in the wasm module"
+clang $SAN -Idist -Itests/c tests/c/fuzz.c "$OUT/q.san.o" -o "$OUT/fuzz-san"
+clang -O2 -w -Idist -Itests/c tests/c/fuzz.c "$OUT/q.o" -o "$OUT/fuzz"
+if [[ $full == 1 ]]; then seeds=(101 102 103); n=200000; wn=30000; else seeds=(101); n=200000; wn=12000; fi
+for s in "${seeds[@]}"; do "$OUT/fuzz-san" -n $n -s "$s"; done
+"$OUT/fuzz" -n $wn -s 201 -d "$OUT/cases.bin" > /dev/null
+node tests/wasm/wasm.mjs dist/clever_quic.wasm tests/vectors/rfc9001.txt "$OUT/cases.bin"
+
+if [[ $full == 1 ]]; then
+  step "mutation tests"
+  tests/mutants.sh > "$OUT/mutants.log" || { cat "$OUT/mutants.log"; fail "a planted bug survived"; }
+  echo "   $(grep -c '^KILLED' "$OUT/mutants.log") planted bugs, all caught"
+fi
+echo "== all passed"

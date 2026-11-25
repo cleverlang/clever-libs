@@ -118,19 +118,22 @@ pub extern "C" fn q_pn_len(pn: u64, acked: u64) -> u64 { packet::pkt_num_len(pn,
 pub unsafe extern "C" fn qb_protect(iters: u64, k: *mut Keys, buf: *mut u8, cap: usize, hdr: *const u8, h: usize, n: usize, p: usize, pn: u64) {
     for i in 0..iters {
         std::ptr::copy_nonoverlapping(hdr, buf, h);
+        *buf.add(h - 2) = ((pn + i) >> 8) as u8;
+        *buf.add(h - 1) = (pn + i) as u8;
         black_box(q_protect(k, black_box(buf), cap, h, pn + i, n, p));
     }
 }
-/// Protect then unprotect one packet, in place.
+/// Protect then unprotect a packet, in place; a new packet number (2 bytes) each time.
 #[no_mangle]
 pub unsafe extern "C" fn qb_roundtrip(iters: u64, k: *mut Keys, buf: *mut u8, cap: usize, hdr: *const u8, h: usize, n: usize, p: usize, dcid_len: usize, pn: u64) -> u64 {
     let mut bad = 0;
     let mut res = [0u64; 5];
     for i in 0..iters {
         std::ptr::copy_nonoverlapping(hdr, buf, h);
+        *buf.add(h - 2) = ((pn + i) >> 8) as u8;
+        *buf.add(h - 1) = (pn + i) as u8;
         let t = q_protect(k, black_box(buf), cap, h, pn + i, n, p);
-        // the truncated number in hdr is pn's: keep the window on it
-        bad += (q_unprotect(k, buf, t, dcid_len, pn.wrapping_sub(1), res.as_mut_ptr()) != 0) as u64;
+        bad += (q_unprotect(k, buf, t, dcid_len, pn + i - 1, res.as_mut_ptr()) != 0) as u64;
     }
     bad
 }
@@ -308,7 +311,7 @@ pub unsafe extern "C" fn q_h3_settings_parse(b: *const u8, n: usize, res: *mut u
 
 pub struct Rec { r: Recovery, base: Instant, hs: HandshakeStatus }
 
-fn rec_new(cc: u64, mds: usize, max_ack_delay: u64, base: Instant) -> Recovery {
+fn rec_config(cc: u64, mds: usize, max_ack_delay: u64) -> RecoveryConfig {
     let mut cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
     cfg.set_cc_algorithm(if cc == 0 { quiche::CongestionControlAlgorithm::Reno } else { quiche::CongestionControlAlgorithm::CUBIC });
     cfg.enable_hystart(false);
@@ -316,8 +319,7 @@ fn rec_new(cc: u64, mds: usize, max_ack_delay: u64, base: Instant) -> Recovery {
     cfg.set_max_send_udp_payload_size(mds);
     let mut c = RecoveryConfig::from_config(&cfg);
     c.max_ack_delay = Duration::from_nanos(max_ack_delay);
-    black_box(base);
-    Recovery::new_with_config(&c)
+    c
 }
 fn sent(pn: u64, size: usize, now: Instant) -> Sent {
     Sent {
@@ -331,7 +333,7 @@ fn hs() -> HandshakeStatus { HandshakeStatus { has_handshake_keys: true, peer_ve
 #[no_mangle]
 pub extern "C" fn q_rec_new(cc: u64, mds: usize, max_ack_delay: u64) -> *mut Rec {
     let base = Instant::now();
-    Box::into_raw(Box::new(Rec { r: rec_new(cc, mds, max_ack_delay, base), base, hs: hs() }))
+    Box::into_raw(Box::new(Rec { r: Recovery::new_with_config(&rec_config(cc, mds, max_ack_delay)), base, hs: hs() }))
 }
 #[no_mangle]
 pub unsafe extern "C" fn q_rec_free(r: *mut Rec) { drop(Box::from_raw(r)) }
@@ -369,10 +371,13 @@ pub unsafe extern "C" fn q_rec_get(r: *const Rec, out: *mut u64) {
 /// the ACK's ranges are already decoded, as frames are in the other rows.
 #[no_mangle]
 pub unsafe extern "C" fn qb_rec(iters: u64, rounds: u64, per: u64, mds: usize, rel: *const u64, n: usize, cc: u64) -> u64 {
+    // made once per process: quiche::Config holds a TLS context, which is no part of this row
+    static CFG: std::sync::OnceLock<[RecoveryConfig; 2]> = std::sync::OnceLock::new();
+    let cfg = CFG.get_or_init(|| [rec_config(0, mds, 25_000_000), rec_config(1, mds, 25_000_000)])[cc as usize];
     let mut acc = 0;
     for _ in 0..iters {
         let base = Instant::now();
-        let mut r = rec_new(cc, mds, 25_000_000, base);
+        let mut r = Recovery::new_with_config(black_box(&cfg));
         r.update_app_limited(false);
         let h = hs();
         let mut now = base;

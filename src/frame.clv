@@ -412,12 +412,47 @@ fun varintsDecode(b: &Bytes, out: &mut Slice<U64>): U64 {
   var k = 0u64
   for (round in 0u64 until b.len) {
     if (i >= b.len) { break }
-    val (v, j) = viRead(b, i)
-    if (isErr(v)) { return v }
-    if (k >= out.len) { return E_SPACE }
-    out[k] = v
-    i = j
-    k = k + 1u64
+    if (b.len - i >= 16u64 && k < out.len && out.len - k >= 2u64) {
+      // two values at most per turn. The lengths are told apart by branches: a predicted one
+      // frees the next read from waiting for this one's length.
+      val w = b.loadBe64(i)
+      if (w < 0x4000_0000_0000_0000u64) {
+        out[k] = viOfWord1(w)
+        val y = (w >> 48) & 255u64
+        i = i + 1u64
+        k = k + 1u64
+        if (y < 64u64) {
+          out[k] = y
+          i = i + 1u64
+          k = k + 1u64
+        }
+      } else if (w < 0x8000_0000_0000_0000u64) {
+        out[k] = viOfWord2(w)
+        i = i + 2u64
+        k = k + 1u64
+        val y = b.loadBe64(i)
+        if (y < 0x4000_0000_0000_0000u64) {
+          out[k] = viOfWord1(y)
+          i = i + 1u64
+          k = k + 1u64
+        }
+      } else if (w < 0xC000_0000_0000_0000u64) {
+        out[k] = viOfWord4(w)
+        i = i + 4u64
+        k = k + 1u64
+      } else {
+        out[k] = viOfWord8(w)
+        i = i + 8u64
+        k = k + 1u64
+      }
+    } else {
+      val (v, j) = viRead(b, i)
+      if (isErr(v)) { return v }
+      if (k >= out.len) { return E_SPACE }
+      out[k] = v
+      i = j
+      k = k + 1u64
+    }
   }
   k
 }
