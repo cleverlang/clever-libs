@@ -14,8 +14,8 @@ that was measured is in the tables, in the order it was measured, wins and losse
 - **The rule, fixed before the first recorded run** (in `bench/report.py`): ratio of 1.02 or
   more WIN, 0.98 or less LOSS, in between tie.
 - **Identical work, checked.** Same packet sizes, same valid IPv4 payload, same ciphertext
-  lengths (64, 512, 4096 and 16384 are multiples of 16 and 1420 is the MTU, so nobody pads;
-  BoringTun never pads). Before timing, each implementation's decrypted output is compared
+  lengths (64, 512, 4096 and 16384 are multiples of 16 and 1420 is the MTU, so nobody
+  pads). Before timing, each implementation's decrypted output is compared
   with the payload, and the three must give the same replay verdicts. Inside the timed loops
   every result is checked (a length, a tunnel result, a verdict).
 - **Each in its own terms.** Every loop runs inside its implementation's language, so no call
