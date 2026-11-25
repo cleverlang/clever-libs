@@ -75,7 +75,7 @@ int main(int argc, char **argv) {
         case 2: r = wg_respond(x.st, x.ks, ou, lo, e, idx, t); break;
         case 3: r = wg_consume_response(x.st, x.ks, in, ln, t); break;
         case 4: r = wg_consume_cookie(x.st, x.ks, in, ln, t); break;
-        case 5: r = wg_cookie_reply(x.st, x.ks, ou, lo, in, ln, src, 6, nonce, t); break;
+        case 5: r = wg_under_load(x.st, x.ks, ou, lo, in, ln, src, 6, nonce, t); break;
         case 6: r = wg_check_macs(x.st, x.ks, in, ln, src, 6, rnd() & 1, t); break;
         case 7: r = wg_encap(x.st, x.ks, ou, lo, in, ln, mtu, t); break;
         case 8: r = wg_decap(x.st, x.ks, ou, lo, in, ln, t); break;
@@ -103,7 +103,7 @@ int main(int argc, char **argv) {
       n = tun_respond(&tb, m, now); peer = ta; to = &peer;
     } else if (kind == 2) {
       tun_initiate(&ta, m, now); a.tai = ta.tai;
-      n = wg_cookie_reply(b.st, b.ks, o, 64, m, 148, src, 6, nonce, now); memcpy(m, o, 64); peer = ta; to = &peer;
+      n = wg_under_load(b.st, b.ks, o, 64, m, 148, src, 6, nonce, now); memcpy(m, o, 64); peer = ta; to = &peer;
       CHECK(n == 64);
     } else n = wg_encap(a.st, a.ks, m, sizeof m, body, bl, rnd() & 1 ? 1420 : 0, now);
     CHECK(n < WG_ERR);

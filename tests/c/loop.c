@@ -111,10 +111,10 @@ int main(void) {
     // cookies: expiry on both sides
     uint8_t sec[32], nonce[24], src[18], ck[64]; rnd_bytes(sec, 32); rnd_bytes(nonce, 24); rnd_bytes(src, 18);
     CHECK(tun_initiate(&a, msg, t0) == 148);
-    CHECK(wg_cookie_reply(b.st, b.ks, ck, 64, msg, 148, src, 18, nonce, t0) == E_STATE);      // no secret yet
+    CHECK(wg_under_load(b.st, b.ks, ck, 64, msg, 148, src, 18, nonce, t0) == E_STATE);      // no secret yet
     CHECK(wg_cookie_secret(b.st, b.ks, sec, t0) == 0);
-    CHECK(wg_cookie_reply(b.st, b.ks, ck, 64, msg, 148, src, 18, nonce, t0 + 120000) == E_EXPIRED);
-    CHECK(wg_cookie_reply(b.st, b.ks, ck, 64, msg, 148, src, 18, nonce, t0) == 64);
+    CHECK(wg_under_load(b.st, b.ks, ck, 64, msg, 148, src, 18, nonce, t0 + 120000) == E_EXPIRED);
+    CHECK(wg_under_load(b.st, b.ks, ck, 64, msg, 148, src, 18, nonce, t0) == 64);
     ck[4] ^= 1; CHECK(wg_consume_cookie(a.st, a.ks, ck, 64, t0) == E_INDEX); ck[4] ^= 1;
     CHECK(wg_consume_cookie(a.st, a.ks, ck, 64, t0) == 0);
     CHECK(wg_consume_cookie(a.st, a.ks, ck, 64, t0) == E_STATE);               // one per message sent

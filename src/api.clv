@@ -104,7 +104,7 @@ export fun wg_cookie_secret(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>,
 
 // The macs of a handshake message to us, cheaply (no DH): 0 when mac1 is right and, if
 // under_load is not 0, mac2 proves the sender owns src (its address and port, as bytes);
-// WG_ERR_MAC1 (drop it) or WG_ERR_MAC2 (send wg_cookie_reply).
+// WG_ERR_MAC1 (drop it) or WG_ERR_MAC2 (send wg_under_load's cookie reply).
 @noabort(strict)
 export fun wg_check_macs(st: &Array<U64, 256>, ks: &Array<Secret<U8>, 704>, msg: &Bytes, src: &Bytes,
   under_load: U64, now: U64): U64 {
@@ -112,22 +112,27 @@ export fun wg_check_macs(st: &Array<U64, 256>, ks: &Array<Secret<U8>, 704>, msg:
   val k = msgKind(typeWord(msg), msg.len)
   if (k != 1u64 && k != 2u64) { return WG_ERR_FORMAT }
   if (!checkMac1(ks, msg)) { return WG_ERR_MAC1 }
-  if (under_load != 0u64 && !checkMac2(st, ks, msg, src, now)) { return WG_ERR_MAC2 }
+  if (under_load == 0u64) { return 0u64 }
+  var none: Array<U8, 1> = [0u8; 1]
+  var nonce: Array<U8, 24> = [0u8; 24]
+  if (!secretFresh(st, now) || !checkMac2(ks, none.sub(0u64, 0u64), msg, src, nonce, false)) { return WG_ERR_MAC2 }
   0u64
 }
 
-// The 64-byte cookie reply to a handshake message whose mac1 is right, into out; its length,
-// or an error. nonce: 24 random bytes.
+// Under load, in one pass: 0 when mac1 and mac2 of the handshake message are right (process
+// it); 64 when only mac1 is, and the 64-byte cookie reply to it is in out (send it, drop the
+// message); or an error (drop it; WG_ERR_EXPIRED: wg_cookie_secret is due). nonce: 24 bytes
+// never used before.
 @noabort(strict)
-export fun wg_cookie_reply(st: &Array<U64, 256>, ks: &Array<Secret<U8>, 704>, out: &mut Bytes, msg: &Bytes,
+export fun wg_under_load(st: &Array<U64, 256>, ks: &Array<Secret<U8>, 704>, out: &mut Bytes, msg: &Bytes,
   src: &Bytes, nonce: &Array<U8, 24>, now: U64): U64 {
   if (!live(st) || st[ST_SECRET_SET] != 1u64) { return WG_ERR_STATE }
-  if (ageMs(st[ST_SECRET_TIME], now) >= COOKIE_LIFE_MS) { return WG_ERR_EXPIRED }
+  if (!secretFresh(st, now)) { return WG_ERR_EXPIRED }
   val k = msgKind(typeWord(msg), msg.len)
   if (k != 1u64 && k != 2u64) { return WG_ERR_FORMAT }
   if (out.len < MSG_COOKIE) { return WG_ERR_ARG }
   if (!checkMac1(ks, msg)) { return WG_ERR_MAC1 }
-  cookieReply(ks, out, msg, src, nonce)
+  if (checkMac2(ks, out, msg, src, nonce, true)) { return 0u64 }
   MSG_COOKIE
 }
 

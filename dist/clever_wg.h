@@ -97,12 +97,12 @@ uint64_t wg_cookie_secret(uint64_t *st, uint8_t *ks, const uint8_t *secret, uint
  */
 uint64_t wg_check_macs(const uint64_t *st, const uint8_t *ks, const uint8_t *msg, uint64_t msg_len, const uint8_t *src, uint64_t src_len, uint64_t under_load, uint64_t now);
 
-/* export wg_cookie_reply
+/* export wg_under_load
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-uint64_t wg_cookie_reply(const uint64_t *st, const uint8_t *ks, uint8_t *out, uint64_t out_len, const uint8_t *msg, uint64_t msg_len, const uint8_t *src, uint64_t src_len, const uint8_t *nonce, uint64_t now);
+uint64_t wg_under_load(const uint64_t *st, const uint8_t *ks, uint8_t *out, uint64_t out_len, const uint8_t *msg, uint64_t msg_len, const uint8_t *src, uint64_t src_len, const uint8_t *nonce, uint64_t now);
 
 /* export wg_consume_cookie
  * host obligations:

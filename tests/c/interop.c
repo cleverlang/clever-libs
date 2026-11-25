@@ -142,7 +142,7 @@ int main(int argc, char **argv) {
     CHECK(bt_initiate(b, msg, sizeof msg, &n) == 1);
     CHECK(wg_check_macs(c.st, c.ks, msg, 148, src, 6, 0, now) == 0);
     CHECK(wg_check_macs(c.st, c.ks, msg, 148, src, 6, 1, now) == E_MAC2);
-    CHECK(wg_cookie_reply(c.st, c.ks, ck, 64, msg, 148, src, 6, nonce, now) == 64);
+    CHECK(wg_under_load(c.st, c.ks, ck, 64, msg, 148, src, 6, nonce, now) == 64);
     CHECK(bt_decap(b, ck, 64, out, sizeof out, &n) == 0);
     CHECK(bt_initiate(b, msg, sizeof msg, &n) == 1);
     CHECK(wg_check_macs(c.st, c.ks, msg, 148, src, 6, 1, now) == 0);

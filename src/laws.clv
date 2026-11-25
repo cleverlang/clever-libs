@@ -44,6 +44,12 @@ law replay_verdict(w: U64, last: U64, s: U64, seen: Bool):
     (rpFresh(w, last, s) == !seen)
   proof by bv
 
+// the branch-free verdict is the definition
+law replay_fresh_is_definition(w: U64, last: U64, c: U64):
+  rpFresh(w, last, c) ==
+    (c < REJECT_AFTER_MESSAGES && (c > last || (!rpTooOld(last, c) && (w & rpBit(c)) == 0u64)))
+  proof by bv
+
 // a duplicate of a counter just accepted is refused
 law replay_duplicate_rejected(w: U64, last: U64, c: U64):
   !(rpFresh(w, last, c)) ||
@@ -82,6 +88,11 @@ law replay_limit(w: U64, last: U64, c: U64):
 law replay_marks(w: U64, last: U64, c: U64): (rpNext(w, rpIndex(c), last, c) & rpBit(c)) == rpBit(c)
   proof by bv
 
+// a counter ahead of the window is fresh exactly below the limit (the advance path's check)
+law replay_ahead_verdict(w: U64, last: U64, c: U64):
+  !(c > last) || rpFresh(w, last, c) == (c < REJECT_AFTER_MESSAGES)
+  proof by bv
+
 // an advance keeps the bit of every other counter that stays in the window
 law replay_advance_preserves(w: U64, last: U64, c: U64, s: U64):
   !(c > last && s <= last && s != c && !rpTooOld(c, s)) ||
@@ -110,6 +121,20 @@ law replay_fast_path(w: U64, last: U64, c: U64):
 law replay_fast_path_others(w: U64, i: U64, last: U64, c: U64):
   !(i < 32u64 && i != rpIndex(c) && (c <= last || (c >> 6) == (last >> 6))) ||
     rpNext(w, i, last, c) == w
+  proof by bv
+
+// exactly the words of the blocks (last >> 6) + 1 ..= c >> 6 are entered: the first block
+// after last's that lives in word i is at most c's
+law replay_enters_exact(i: U64, last: U64, c: U64):
+  !(i < 32u64 && c > last) ||
+    rpEnters(i, last, c) == ((last >> 6) +% 1u64 +% (((i -% (last >> 6)) -% 1u64) & 31u64) <= (c >> 6))
+  proof by bv
+
+// and at the edges of the ring: the 31st, 32nd and 33rd block ahead
+law replay_enters_edges(i: U64, b: U64):
+  !(b < 0x100000000000000u64) ||
+    (rpEnters((b +% 31u64) & 31u64, b << 6, (b +% 31u64) << 6) && !rpEnters(b & 31u64, b << 6, (b +% 31u64) << 6) &&
+      rpEnters(b & 31u64, b << 6, (b +% 32u64) << 6) && rpEnters(i & 31u64, b << 6, (b +% 33u64) << 6))
   proof by bv
 
 // an advance of a whole ring or more clears every word
@@ -209,6 +234,33 @@ law ip_length_header(n: U64, vihl: U64, tl: U64, pl: U64):
     ipLen(n, vihl, tl, pl) >= 20u64
   proof by bv
 
+// and is exactly the header's
+law ip_length_v4(n: U64, low: U64, tl: U64, pl: U64):
+  !(n >= 20u64 && low < 16u64) ||
+    ipLen(n, 0x40u64 | low, tl, pl) == (if (tl >= 20u64 && tl <= n) { tl } else { WG_ERR_IP })
+  proof by bv
+
+law ip_length_v4_small(n: U64, tl: U64, pl: U64):
+  ipLen((n & 63u64) +% 20u64, 0x45u64, tl & 127u64, pl) ==
+    (if ((tl & 127u64) >= 20u64 && (tl & 127u64) <= (n & 63u64) +% 20u64) { tl & 127u64 } else { WG_ERR_IP })
+  proof by bv
+
+law ip_length_v6(n: U64, low: U64, tl: U64, pl: U64):
+  !(n >= 40u64 && low < 16u64 && pl < 65536u64) ||
+    ipLen(n, 0x60u64 | low, tl, pl) == (if (pl +% 40u64 <= n) { pl +% 40u64 } else { WG_ERR_IP })
+  proof by bv
+
+law ip_length_v6_small(n: U64, tl: U64, pl: U64):
+  ipLen((n & 63u64) +% 40u64, 0x60u64, tl, pl & 127u64) ==
+    (if ((pl & 127u64) +% 40u64 <= (n & 63u64) +% 40u64) { (pl & 127u64) +% 40u64 } else { WG_ERR_IP })
+  proof by bv
+
+// a short payload that says it is IP is refused; a keepalive is 0
+law ip_length_short(n: U64, tl: U64, pl: U64):
+  ipLen(0u64, tl, tl, pl) == 0u64 && ipLen((n % 19u64) +% 1u64, 0x45u64, tl, pl) == WG_ERR_IP &&
+    ipLen((n % 39u64) +% 1u64, 0x60u64, tl, pl) == WG_ERR_IP
+  proof by bv
+
 // ---- order and time ----------------------------------------------------------------------------
 
 // TAI64N "after" is a strict total order: nothing is after itself (a replay is refused), and
@@ -230,6 +282,11 @@ law tai_total(s: U64, n: U64, t: U64, m: U64):
 
 // a clock that went back makes an age of 0, never a huge one
 law age_bounded(since: U64, now: U64): ageMs(since, now) <= now && implies(now <= since, ageMs(since, now) == 0u64)
+  proof by bv
+
+law age_exact(since: U64, d: U64):
+  !(since <= 0x7FFFFFFFFFFFFFFFu64 && d <= 0x7FFFFFFFFFFFFFFFu64) ||
+    ageMs(since, since +% d) == d
   proof by bv
 
 law age_monotone(since: U64, now: U64, later: U64):
@@ -318,6 +375,10 @@ law blake2s_g_invertible(a: U32, b: U32, c: U32, d: U32, x: U32, y: U32): b2sGIn
 law blake2s_params(x: U64):
   b2sParam(32u64, 0u64) == 0x01010020u32 && b2sParam(16u64, 32u64) == 0x01012010u32 &&
     b2sParam(16u64, 16u64) == 0x01011010u32
+  proof by bv
+
+law blake2s_param_exact(n: U64, k: U64):
+  b2sParam(n & 63u64, k & 63u64) == (0x01010000u32 ^ (((k & 63u64) << 8).truncU32()) ^ ((n & 63u64).truncU32()))
   proof by bv
 
 law blake2s_param_injective(n: U64, k: U64, m: U64, j: U64):

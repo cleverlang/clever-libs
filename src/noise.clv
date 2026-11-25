@@ -164,24 +164,18 @@ private fun cookieOf(out: &mut Array<Secret<U8>, 16>, ks: &Array<Secret<U8>, 704
   b2sMac(out, ks.sub(KS_SECRET, 32u64), src)
 }
 
-// Is mac2 the MAC of the message under the source's current cookie?
-fun checkMac2(st: &Array<U64, 256>, ks: &Array<Secret<U8>, 704>, msg: &Bytes, src: &Bytes, now: U64): Bool {
-  if (msg.len < 64u64 || st[ST_SECRET_SET] != 1u64) { return false }
-  if (ageMs(st[ST_SECRET_TIME], now) >= COOKIE_LIFE_MS) { return false }
+// Under load (the mac1 of msg is right): is its mac2 the MAC of the message under the
+// source's current cookie? If not and out has room, the cookie reply is written into out: type
+// 3, the message's sender index, the nonce, XAEAD(cookie key, nonce, cookie, mac1).
+fun checkMac2(ks: &Array<Secret<U8>, 704>, out: &mut Bytes, msg: &Bytes, src: &Bytes,
+  nonce: &Array<U8, 24>, reply: Bool): Bool {
+  if (msg.len < 64u64) { return false }
   var c: Array<Secret<U8>, 16> = [0u8; 16]
   cookieOf(c, ks, src)
   var m: Array<Secret<U8>, 16> = [0u8; 16]
   b2sMac(m, c.sub(0u64, 16u64), msg.sub(0u64, msg.len - 16u64))
-  declassify(ctEq16(m, msg.sub(msg.len - 16u64, 16u64)))
-}
-
-// The cookie reply to a handshake message: type 3, the message's sender index, the nonce,
-// XAEAD(cookie key, nonce, cookie, mac1).
-fun cookieReply(ks: &Array<Secret<U8>, 704>, out: &mut Bytes, msg: &Bytes, src: &Bytes,
-  nonce: &Array<U8, 24>) {
-  if (out.len < MSG_COOKIE || msg.len < 64u64) { return }
-  var c: Array<Secret<U8>, 16> = [0u8; 16]
-  cookieOf(c, ks, src)
+  if (declassify(ctEq16(m, msg.sub(msg.len - 16u64, 16u64)))) { return true }
+  if (!reply || out.len < MSG_COOKIE) { return false }
   // the cookie is sealed below; it is public to the AEAD's plaintext type only
   var pt: Array<U8, 16> = [0u8; 16]
   for (i in 0u64 until 16u64) { pt[i] = declassify(c[i]) }
@@ -194,7 +188,12 @@ fun cookieReply(ks: &Array<Secret<U8>, 704>, out: &mut Bytes, msg: &Bytes, src: 
   mac1.copyFrom(msg.sub(msg.len - 32u64, 16u64))
   xaeadSeal(out.sub(32u64, 16u64), tag, key, nonce, mac1.sub(0u64, 16u64), pt)
   out.sub(48u64, 16u64).copyFrom(tag)
+  false
 }
+
+// Our cookie secret is set and not too old to honour.
+fun secretFresh(st: &Array<U64, 256>, now: U64): Bool =
+  st[ST_SECRET_SET] == 1u64 && ageMs(st[ST_SECRET_TIME], now) < COOKIE_LIFE_MS
 
 // A cookie reply to our last handshake message.
 fun consumeCookie(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, msg: &Bytes, now: U64): U64 {
