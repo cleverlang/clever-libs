@@ -1170,22 +1170,29 @@ private fun xorPart(o: &mut Bytes, inp: &Bytes, ks: &Array<Secret<U8>, 256>, kof
 
 // ---------------------------------------------------------------- Poly1305
 
-// One 16-byte block (m0, m1) with the 2^128 pad bit: h = (h + m) * r mod 2^130 - 5,
+// One 16-byte block (m0, m1), hi = 1 for the 2^128 pad bit: h = (h + m) * r mod 2^130 - 5,
 // partially reduced (h2 < 8).
-private inline fun polyBlock(h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: Secret<U64>,
-  r1: Secret<U64>, s1: Secret<U64>, m0: Secret<U64>, m1: Secret<U64>)
+private inline fun polyStep(h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: Secret<U64>,
+  r1: Secret<U64>, s1: Secret<U64>, m0: Secret<U64>, m1: Secret<U64>, hi: U64)
   : (Secret<U64>, Secret<U64>, Secret<U64>) {
     val (a0, c0) = addCarry(h0, m0, false)
     val (a1, c1) = addCarry(h1, m1, c0)
-    val a2 = h2 +% c1.toU64() +% 1u64
+    val a2 = h2 +% c1.toU64() +% hi
     val d0 = mulWide(a0, r0) +% mulWide(a1, s1)
     val d1 = mulWide(a0, r1) +% mulWide(a1, r0) +% (a2 *% s1).toU128() +% (d0 >> 64)
     val d2 = (a2 *% r0) +% (d1 >> 64).truncU64()
-    val c = (d2 >> 2) +% (d2 & ~3u64)
+    val c = polyFold(d2)
     val (e0, f0) = addCarry(d0.truncU64(), c, false)
     val (e1, f1) = addCarry(d1.truncU64(), 0u64, f0)
     (e0, e1, (d2 & 3u64) +% f1.toU64())
   }
+
+// 5 * (d >> 2): what folding 2^130 = 5 (mod p) adds
+inline fun polyFold(d: Secret<U64>): Secret<U64> = (d >> 2) +% (d & ~3u64)
+
+private inline fun polyBlock(h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: Secret<U64>,
+  r1: Secret<U64>, s1: Secret<U64>, m0: Secret<U64>, m1: Secret<U64>)
+  : (Secret<U64>, Secret<U64>, Secret<U64>) = polyStep(h0, h1, h2, r0, r1, s1, m0, m1, 1u64)
 
 // Every whole 16-byte block of m.
 private inline fun polyFull(h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: Secret<U64>,
@@ -1263,15 +1270,19 @@ private inline fun chachaState(key: &Array<Secret<U8>, 32>,
   st
 }
 
-private inline fun writePolyTag(tag: &mut Array<Secret<U8>, 16>, f0: Secret<U64>, f1: Secret<U64>,
-  f2: Secret<U64>, k0: Secret<U64>, k1: Secret<U64>) {
-  // Final reduction: h - p if h >= p (p = 2^130 - 5), then + (k0, k1) mod 2^128.
+// The low 128 bits of h mod p, for h = f0 + 2^64 f1 + 2^128 f2 below 2 p (f2 < 8).
+inline fun polyCanon(f0: Secret<U64>, f1: Secret<U64>, f2: Secret<U64>): (Secret<U64>, Secret<U64>) {
   val (g0, c0) = addCarry(f0, 5u64, false)
   val (g1, c1) = addCarry(f1, 0u64, c0)
   val g2 = f2 +% c1.toU64()
   val big = (g2 >> 2) != 0u64
-  val t0 = select(big, g0, f0)
-  val t1 = select(big, g1, f1)
+  (select(big, g0, f0), select(big, g1, f1))
+}
+
+private inline fun writePolyTag(tag: &mut Array<Secret<U8>, 16>, f0: Secret<U64>, f1: Secret<U64>,
+  f2: Secret<U64>, k0: Secret<U64>, k1: Secret<U64>) {
+  // Final reduction: h - p if h >= p (p = 2^130 - 5), then + (k0, k1) mod 2^128.
+  val (t0, t1) = polyCanon(f0, f1, f2)
   val (u0, d0) = addCarry(t0, k0, false)
   val (u1, _) = addCarry(t1, k1, d0)
   tag.storeLe64(0u64, u0)
@@ -1441,6 +1452,26 @@ fun aeadOpen(pt: &mut Bytes, tag: &Array<U8, 16>, key: &Array<Secret<U8>, 32>,
     return false
   }
   true
+}
+
+// Poly1305 alone (RFC 8439 section 2.5), with a one-time key.
+fun poly1305(tag: &mut Array<Secret<U8>, 16>, key: &Array<Secret<U8>, 32>, msg: &Bytes) {
+  val r0 = key.loadLe64(0u64) & 0x0ffffffc0fffffffu64
+  val r1 = key.loadLe64(8u64) & 0x0ffffffc0ffffffcu64
+  val s1 = r1 +% (r1 >> 2)
+  val (a0, a1, a2) = polyFull(0u64, 0u64, 0u64, r0, r1, s1, msg)
+  var h0 = a0
+  var h1 = a1
+  var h2 = a2
+  val full = msg.len / 16u64 * 16u64
+  if (msg.len > full) {
+    var b: Array<U8, 16> = [0u8; 16]
+    for (i in full until msg.len) { b[i - full] = msg[i] }
+    b[msg.len - full] = 1u8
+    val (e0, e1, e2) = polyStep(h0, h1, h2, r0, r1, s1, b.loadLe64(0u64), b.loadLe64(8u64), 0u64)
+    h0 = e0; h1 = e1; h2 = e2
+  }
+  writePolyTag(tag, h0, h1, h2, key.loadLe64(16u64), key.loadLe64(24u64))
 }
 
 // ---------------------------------------------------------------- XChaCha20-Poly1305

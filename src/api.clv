@@ -235,6 +235,11 @@ export fun wg_hchacha20(out: &mut Array<Secret<U8>, 32>, key: &Array<Secret<U8>,
   hchacha20(out, key, nonce)
 }
 
+@noabort(strict)
+export fun wg_poly1305(tag: &mut Array<Secret<U8>, 16>, key: &Array<Secret<U8>, 32>, msg: &Bytes) {
+  poly1305(tag, key, msg)
+}
+
 // The anti-replay window alone: 34 words, zero to start.
 @noabort(strict)
 export fun wg_replay_accept(w: &mut Array<U64, 34>, c: U64): Bool = replayAccept(w, c)

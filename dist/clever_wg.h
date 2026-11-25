@@ -209,6 +209,13 @@ bool wg_xaead_open(uint8_t *pt, uint64_t pt_len, const uint8_t *tag, const uint8
  */
 void wg_hchacha20(uint8_t *out, const uint8_t *key, const uint8_t *nonce);
 
+/* export wg_poly1305
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+void wg_poly1305(uint8_t *tag, const uint8_t *key, const uint8_t *msg, uint64_t msg_len);
+
 /* export wg_replay_accept
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
