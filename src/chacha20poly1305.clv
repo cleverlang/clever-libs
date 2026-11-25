@@ -18,7 +18,7 @@ package wg
 // ---------------------------------------------------------------- ChaCha20, 4-way
 
 // rotl by 8 in every 32-bit lane as one byte shuffle (tbl), shorter latency than shl+usra.
-private inline fun rot8(x: Secret<Vec<U32, 4>>): Secret<Vec<U32, 4>> =
+inline fun rot8(x: Secret<Vec<U32, 4>>): Secret<Vec<U32, 4>> =
   Vec<U32, 4>.from(Vec<U8, 16>.from(x).shuffle(
     3,
     0,
@@ -269,7 +269,7 @@ private inline fun qr2(a: Secret<Vec<U32, 4>>, b: Secret<Vec<U32, 4>>, c: Secret
 // ---------------------------------------------------------------- ChaCha20, scalar
 
 // Two independent scalar quarter rounds (ror is one cycle; lower latency than NEON).
-private inline fun qrs2(a: Secret<U32>, b: Secret<U32>, c: Secret<U32>, d: Secret<U32>,
+inline fun qrs2(a: Secret<U32>, b: Secret<U32>, c: Secret<U32>, d: Secret<U32>,
   e: Secret<U32>, f: Secret<U32>, g: Secret<U32>, h: Secret<U32>)
   : (Secret<U32>, Secret<U32>, Secret<U32>, Secret<U32>,
     Secret<U32>, Secret<U32>, Secret<U32>, Secret<U32>) {
@@ -1476,7 +1476,7 @@ fun poly1305(tag: &mut Array<Secret<U8>, 16>, key: &Array<Secret<U8>, 32>, msg: 
 
 // ---------------------------------------------------------------- XChaCha20-Poly1305
 
-private inline fun qrs(a: Secret<U32>, b: Secret<U32>, c: Secret<U32>, d: Secret<U32>)
+inline fun qrs(a: Secret<U32>, b: Secret<U32>, c: Secret<U32>, d: Secret<U32>)
   : (Secret<U32>, Secret<U32>, Secret<U32>, Secret<U32>) {
     val a1 = a +% b
     val d1 = rotl(d ^ a1, 16)

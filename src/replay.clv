@@ -50,22 +50,20 @@ const RP_COUNT: U64 = 33u64
 
 fun replayFresh(w: &Array<U64, 34>, c: U64): Bool = rpFresh(w[rpIndex(c)], w[RP_LAST], c)
 
-// Accepts c and marks it, or returns false (window unchanged).
+// Accepts c and marks it, or returns false (window unchanged). Every ring word i becomes
+// rpNext(word, i, last, c): written out for each word when the window enters a new block;
+// otherwise only c's word changes (laws replay_fast_path, replay_fast_path_others).
 fun replayAccept(w: &mut Array<U64, 34>, c: U64): Bool {
   val last = w[RP_LAST]
   val k = rpIndex(c)
   val x = w[k]
   if (!rpFresh(x, last, c)) { return false }
-  if (c > last) {
-    if ((c >> 6) != (last >> 6)) {
-      // every word as rpNext has it; c's own word is set below
-      for (i in 0u64 until 32u64) {
-        if (rpEnters(i, last, c)) { w[i] = 0u64 }
-      }
-    }
-    w[RP_LAST] = c
+  if (c > last && (c >> 6) != (last >> 6)) {
+    for (i in 0u64 until 32u64) { w[i] = rpNext(w[i], i, last, c) }
+  } else {
+    w[k] = x | rpBit(c)
   }
-  w[k] = w[k] | rpBit(c)
+  w[RP_LAST] = if (c > last) { c } else { last }
   w[RP_COUNT] = w[RP_COUNT] +% 1u64
   true
 }

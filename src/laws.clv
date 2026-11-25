@@ -1,0 +1,609 @@
+package wg
+
+// The laws, checked by `clever prove`: each is bit-blasted and the LRAT certificate checked
+// by Clever's kernel (`proof by bv`; `simp` first where the claim is about a function over
+// secret-typed arrays or tuples). A law that names a function of this package speaks about
+// the one the engine runs; the few that do not (blake2s_final_block, hmac_pads,
+// poly_clamp_s1, poly_top_no_wrap, poly_top_bound, ct_compare*, comb_recode,
+// safegcd_mask_neg, send_counter_advances) state the arithmetic of an expression in it.
+
+private fun implies(p: Bool, q: Bool): Bool = !p || q
+
+private fun maxU(a: U64, b: U64): U64 = if (a < b) { b } else { a }
+
+// ---- the anti-replay window ----------------------------------------------------------------
+//
+// One arbitrary counter s is tracked through any sequence of accepted counters c. w is the
+// ring word of s, `seen` says whether s was accepted. rpInv is the invariant: inside the
+// window the bit of s says whether it was seen; above `last` it was not seen, and its bit is
+// clear if its block is already in the ring (the partially filled block of `last`).
+
+private fun rpInv(w: U64, last: U64, s: U64, seen: Bool): Bool =
+  if (s > last) { !seen && implies((s >> 6) == (last >> 6), (w & rpBit(s)) == 0u64) }
+  else { rpTooOld(last, s) || ((w & rpBit(s)) != 0u64) == seen }
+
+// the window starts empty
+law replay_init(s: U64): rpInv(0u64, 0u64, s, false)
+  proof by bv
+
+// soundness, the induction step: accepting any c (not too old; not seen before, if it is s)
+// keeps the invariant, and s is now seen exactly if it was or c is s
+private fun rpStep(w: U64, last: U64, s: U64, c: U64, seen: Bool): Bool {
+  val ok = c < REJECT_AFTER_MESSAGES && (c > last || !rpTooOld(last, c)) && implies(c == s, rpFresh(w, last, c))
+  implies(rpInv(w, last, s, seen) && ok,
+    rpInv(rpNext(w, rpIndex(s), last, c), maxU(last, c), s, seen || c == s))
+}
+
+law replay_step(w: U64, last: U64, s: U64, c: U64, seen: Bool): rpStep(w, last, s, c, seen)
+  proof by bv
+
+// under the invariant, a counter that is not too old (and below the limit) is accepted
+// exactly when it has not been seen
+law replay_verdict(w: U64, last: U64, s: U64, seen: Bool):
+  !(rpInv(w, last, s, seen) && s < REJECT_AFTER_MESSAGES && !rpTooOld(last, s)) ||
+    (rpFresh(w, last, s) == !seen)
+  proof by bv
+
+// a duplicate of a counter just accepted is refused
+law replay_duplicate_rejected(w: U64, last: U64, c: U64):
+  !(rpFresh(w, last, c)) ||
+    !rpFresh(rpNext(w, rpIndex(c), last, c), maxU(last, c), c)
+  proof by bv
+
+// a counter below the window is refused, whatever the bitmap holds
+law replay_too_old_rejected(w: U64, last: U64, c: U64):
+  !(c <= last && last -% c > 1984u64) ||
+    !rpFresh(w, last, c)
+  proof by bv
+
+// too old stays too old
+law replay_too_old_forever(last: U64, c: U64, s: U64):
+  !(rpTooOld(last, s)) ||
+    rpTooOld(maxU(last, c), s)
+  proof by bv
+
+// an unseen counter inside the window is accepted, out of order or not
+law replay_window_accepts(w: U64, last: U64, c: U64):
+  !(c <= last && last -% c <= 1984u64 && c < REJECT_AFTER_MESSAGES && (w & rpBit(c)) == 0u64) ||
+    rpFresh(w, last, c)
+  proof by bv
+
+law replay_ahead_accepts(w: U64, last: U64, c: U64):
+  !(c > last && c < REJECT_AFTER_MESSAGES) ||
+    rpFresh(w, last, c)
+  proof by bv
+
+law replay_limit(w: U64, last: U64, c: U64):
+  !(c >= REJECT_AFTER_MESSAGES) ||
+    !rpFresh(w, last, c)
+  proof by bv
+
+// an accepted counter is marked
+law replay_marks(w: U64, last: U64, c: U64): (rpNext(w, rpIndex(c), last, c) & rpBit(c)) == rpBit(c)
+  proof by bv
+
+// an advance keeps the bit of every other counter that stays in the window
+law replay_advance_preserves(w: U64, last: U64, c: U64, s: U64):
+  !(c > last && s <= last && s != c && !rpTooOld(c, s)) ||
+    ((rpNext(w, rpIndex(s), last, c) & rpBit(s)) == (w & rpBit(s)))
+  proof by bv
+
+// and clears the bits of the skipped counters in the blocks it enters
+law replay_advance_clears(w: U64, last: U64, c: U64, s: U64):
+  !(c > last && s > last && s < c && (s >> 6) != (last >> 6) && !rpTooOld(c, s)) ||
+    ((rpNext(w, rpIndex(s), last, c) & rpBit(s)) == 0u64)
+  proof by bv
+
+// an accept without an advance changes c's bit and nothing else
+law replay_in_window_one_bit(w: U64, i: U64, last: U64, c: U64):
+  !(c <= last && i < 32u64) ||
+    ((rpNext(w, i, last, c) ^ w) & ~(if (i == rpIndex(c)) { rpBit(c) } else { 0u64 }) == 0u64)
+  proof by bv
+
+// the update's fast path: when the window enters no new block, c's word gains c's bit ...
+law replay_fast_path(w: U64, last: U64, c: U64):
+  !(c <= last || (c >> 6) == (last >> 6)) ||
+    rpNext(w, rpIndex(c), last, c) == (w | rpBit(c))
+  proof by bv
+
+// ... and no other word changes
+law replay_fast_path_others(w: U64, i: U64, last: U64, c: U64):
+  !(i < 32u64 && i != rpIndex(c) && (c <= last || (c >> 6) == (last >> 6))) ||
+    rpNext(w, i, last, c) == w
+  proof by bv
+
+// an advance of a whole ring or more clears every word
+law replay_far_jump_clears_all(i: U64, last: U64, c: U64):
+  !(i < 32u64 && c > last && (c >> 6) -% (last >> 6) >= 32u64) ||
+    rpEnters(i, last, c)
+  proof by bv
+
+// c's own word is entered exactly when its block changes
+law replay_own_word(last: U64, c: U64):
+  !(c > last) ||
+    (rpEnters(rpIndex(c), last, c) == ((c >> 6) != (last >> 6)))
+  proof by bv
+
+law replay_index_range(c: U64): rpIndex(c) < 32u64 && rpBit(c) != 0u64 && (rpBit(c) & (rpBit(c) -% 1u64)) == 0u64
+  proof by bv
+
+// two counters of one window never share a ring bit
+law replay_no_alias(a: U64, b: U64):
+  !(a < b && b -% a <= RP_WINDOW) ||
+    (rpIndex(a) != rpIndex(b) || rpBit(a) != rpBit(b))
+  proof by bv
+
+// ---- messages --------------------------------------------------------------------------------
+
+// the kind is the type word: kinds are disjoint, and a nonzero reserved byte has none
+law kind_is_type(word: U64, len: U64): msgKind(word, len) == 0u64 || msgKind(word, len) == word
+  proof by bv
+
+law kind_disjoint(a: U64, b: U64, la: U64, lb: U64):
+  !(a != b && msgKind(a, la) != 0u64 && msgKind(b, lb) != 0u64) ||
+    msgKind(a, la) != msgKind(b, lb)
+  proof by bv
+
+law kind_reserved_zero(word: U64, len: U64):
+  !((word >> 8) != 0u64) ||
+    (msgKind(word, len) == 0u64)
+  proof by bv
+
+law kind_lengths(word: U64, len: U64):
+  implies(msgKind(word, len) == 1u64, len == 148u64) && implies(msgKind(word, len) == 2u64, len == 92u64) &&
+    implies(msgKind(word, len) == 3u64, len == 64u64) && implies(msgKind(word, len) == 4u64, len >= 32u64)
+  proof by bv
+
+law kind_complete(len: U64):
+  msgKind(1u64, 148u64) == 1u64 && msgKind(2u64, 92u64) == 2u64 && msgKind(3u64, 64u64) == 3u64 &&
+    implies(len >= 32u64, msgKind(4u64, len) == 4u64) && msgKind(0u64, len) == 0u64
+  proof by bv
+
+// padding: never shorter, at most 15 bytes more, not past the MTU, whole blocks without one,
+// and within what aeadSeal accepts
+law padding_bounds(n: U64, mtu: U64):
+  !(n <= 65535u64) ||
+    (paddedLen(n, mtu) >= n && paddedLen(n, mtu) -% n <= 15u64 && paddedLen(n, mtu) <= 65536u64)
+  proof by bv
+
+law padding_within_mtu(n: U64, mtu: U64):
+  !(n <= mtu && n <= 65535u64) ||
+    paddedLen(n, mtu) <= mtu
+  proof by bv
+
+law padding_aligned(n: U64, mtu: U64):
+  !(n <= 65535u64 && (mtu == 0u64 || paddedLen(n, mtu) < mtu) && (mtu == 0u64 || n <= mtu)) ||
+    ((paddedLen(n, mtu) & 15u64) == 0u64)
+  proof by bv
+
+law padding_sealable(n: U64, mtu: U64):
+  !(n <= 65535u64) ||
+    paddedLen(n, mtu) <= ((n +% 15u64) & ~15u64)
+  proof by bv
+
+law padding_idempotent(n: U64):
+  !(n <= 65535u64) ||
+    (paddedLen(paddedLen(n, 0u64), 0u64) == paddedLen(n, 0u64))
+  proof by bv
+
+// a transport packet's length is never taken for an error, and a packet of it is transport data
+law packet_length(n: U64, mtu: U64):
+  !(n <= 65535u64) ||
+    (paddedLen(n, mtu) +% 32u64 < WG_ERR && msgKind(4u64, paddedLen(n, mtu) +% 32u64) == 4u64)
+  proof by bv
+
+// the inner packet's length is an error or stays inside the payload
+law ip_length_bounds(n: U64, vihl: U64, tl: U64, pl: U64):
+  !(n <= 65536u64 && vihl < 256u64 && tl < 65536u64 && pl < 65536u64) ||
+    (ipLen(n, vihl, tl, pl) == WG_ERR_IP || ipLen(n, vihl, tl, pl) <= n)
+  proof by bv
+
+law ip_length_version(n: U64, vihl: U64, tl: U64, pl: U64):
+  !(n != 0u64 && vihl < 256u64 && (vihl >> 4) != 4u64 && (vihl >> 4) != 6u64) ||
+    (ipLen(n, vihl, tl, pl) == WG_ERR_IP)
+  proof by bv
+
+law ip_length_header(n: U64, vihl: U64, tl: U64, pl: U64):
+  !(n != 0u64 && n <= 65536u64 && vihl < 256u64 && tl < 65536u64 && pl < 65536u64 &&
+    ipLen(n, vihl, tl, pl) != WG_ERR_IP) ||
+    ipLen(n, vihl, tl, pl) >= 20u64
+  proof by bv
+
+// ---- order and time ----------------------------------------------------------------------------
+
+// TAI64N "after" is a strict total order: nothing is after itself (a replay is refused), and
+// the greatest timestamp accepted only grows
+law tai_irreflexive(s: U64, n: U64): !taiAfter(s, n, s, n)
+  proof by bv
+
+law tai_asymmetric(s: U64, n: U64, t: U64, m: U64): !(taiAfter(s, n, t, m) && taiAfter(t, m, s, n))
+  proof by bv
+
+law tai_transitive(a: U64, b: U64, c: U64, d: U64, e: U64, f: U64):
+  !(taiAfter(a, b, c, d) && taiAfter(c, d, e, f)) ||
+    taiAfter(a, b, e, f)
+  proof by bv
+
+law tai_total(s: U64, n: U64, t: U64, m: U64):
+  taiAfter(s, n, t, m) || taiAfter(t, m, s, n) || (s == t && n == m)
+  proof by bv
+
+// a clock that went back makes an age of 0, never a huge one
+law age_bounded(since: U64, now: U64): ageMs(since, now) <= now && implies(now <= since, ageMs(since, now) == 0u64)
+  proof by bv
+
+law age_monotone(since: U64, now: U64, later: U64):
+  !(now <= later) ||
+    ageMs(since, now) <= ageMs(since, later)
+  proof by bv
+
+// an expired session stays expired as time passes
+law expiry_permanent(since: U64, now: U64, later: U64):
+  !(ageMs(since, now) >= REJECT_AFTER_MS && now <= later) ||
+    ageMs(since, later) >= REJECT_AFTER_MS
+  proof by bv
+
+// rekeying is asked for before the keys are refused, in time and in messages
+law rekey_before_reject(age: U64, c: U64):
+  implies(age >= REJECT_AFTER_MS, age >= REKEY_AFTER_MS) && implies(c >= REJECT_AFTER_MESSAGES, c >= REKEY_AFTER_MESSAGES)
+  proof by bv
+
+// the send counter never wraps and never repeats: a send happens only below the limit
+law send_counter_advances(c: U64):
+  !(c < REJECT_AFTER_MESSAGES) ||
+    c +% 1u64 > c
+  proof by bv
+
+// ---- layout --------------------------------------------------------------------------------------
+
+law slot_words_in_range(s: U64): slotAt(s) >= 64u64 && slotAt(s) +% 40u64 <= 224u64
+  proof by bv
+
+law slot_keys_in_range(s: U64): slotKey(s) >= 448u64 && slotKey(s) +% 64u64 <= 704u64
+  proof by bv
+
+// different slots share no word and no key byte
+law slot_disjoint(s: U64, t: U64):
+  !((s & 3u64) != (t & 3u64)) ||
+    ((slotAt(s) +% 40u64 <= slotAt(t) || slotAt(t) +% 40u64 <= slotAt(s)) &&
+    (slotKey(s) +% 64u64 <= slotKey(t) || slotKey(t) +% 64u64 <= slotKey(s)))
+  proof by bv
+
+// ---- BLAKE2s ----------------------------------------------------------------------------------------
+
+// G is RFC 7693's, with the rotations written as shifts
+private fun b2sGSpec(a0: U32, b0: U32, c0: U32, d0: U32, x: U32, y: U32): Secret<Bool> {
+  val (ra, rb, rc, rd) = b2sG(a0, b0, c0, d0, x, y)
+  val a1 = a0 +% b0 +% x
+  val t1 = d0 ^ a1
+  val d1 = (t1 >> 16) | (t1 << 16)
+  val c1 = c0 +% d1
+  val t2 = b0 ^ c1
+  val b1 = (t2 >> 12) | (t2 << 20)
+  val a2 = a1 +% b1 +% y
+  val t3 = d1 ^ a2
+  val d2 = (t3 >> 8) | (t3 << 24)
+  val c2 = c1 +% d2
+  val t4 = b1 ^ c2
+  val b2 = (t4 >> 7) | (t4 << 25)
+  (ra == a2) & (rb == b2) & (rc == c2) & (rd == d2)
+}
+
+law blake2s_g_spec(a: U32, b: U32, c: U32, d: U32, x: U32, y: U32): b2sGSpec(a, b, c, d, x, y)
+  proof by
+    simp
+    bv
+
+// for fixed message words G is a permutation of the state: this is its inverse
+private fun b2sGInverse(a0: U32, b0: U32, c0: U32, d0: U32, x: U32, y: U32): Secret<Bool> {
+  val (a2, b2, c2, d2) = b2sG(a0, b0, c0, d0, x, y)
+  val b1 = rotl(b2, 7) ^ c2
+  val c1 = c2 -% d2
+  val d1 = rotl(d2, 8) ^ a2
+  val a1 = a2 -% b1 -% y
+  val b = rotl(b1, 12) ^ c1
+  val c = c1 -% d1
+  val d = rotl(d1, 16) ^ a1
+  val a = a1 -% b -% x
+  (a == a0) & (b == b0) & (c == c0) & (d == d0)
+}
+
+law blake2s_g_invertible(a: U32, b: U32, c: U32, d: U32, x: U32, y: U32): b2sGInverse(a, b, c, d, x, y)
+  proof by
+    simp
+    bv
+
+// the parameter words of HASH (32-byte digest, no key) and of MAC (16-byte digest, 32-byte or
+// 16-byte key), and that digest and key length always give different ones
+law blake2s_params(x: U64):
+  b2sParam(32u64, 0u64) == 0x01010020u32 && b2sParam(16u64, 32u64) == 0x01012010u32 &&
+    b2sParam(16u64, 16u64) == 0x01011010u32
+  proof by bv
+
+law blake2s_param_injective(n: U64, k: U64, m: U64, j: U64):
+  !(n <= 32u64 && k <= 32u64 && m <= 32u64 && j <= 32u64 && b2sParam(n, k) == b2sParam(m, j)) ||
+    (n == m && k == j)
+  proof by bv
+
+// the last block: nothing left of an empty message, else 1 to 64 bytes
+law blake2s_final_block(len: U64):
+  (if (len == 0u64) { 0u64 } else { ((len -% 1u64) / 64u64) *% 64u64 }) <= len &&
+    len -% (if (len == 0u64) { 0u64 } else { ((len -% 1u64) / 64u64) *% 64u64 }) <= 64u64 &&
+    (len == 0u64 || len -% ((len -% 1u64) / 64u64) *% 64u64 >= 1u64)
+  proof by bv
+
+// the inner pad turned into the outer one
+law hmac_pads(k: U64): ((k ^ 0x3636363636363636u64) ^ 0x6a6a6a6a6a6a6a6au64) == (k ^ 0x5c5c5c5c5c5c5c5cu64)
+  proof by bv
+
+// ---- ChaCha20 ------------------------------------------------------------------------------------------
+
+private fun qrSpec(a0: U32, b0: U32, c0: U32, d0: U32): Secret<Bool> {
+  val (ra, rb, rc, rd) = qrs(a0, b0, c0, d0)
+  val a1 = a0 +% b0
+  val t1 = d0 ^ a1
+  val d1 = (t1 << 16) | (t1 >> 16)
+  val c1 = c0 +% d1
+  val t2 = b0 ^ c1
+  val b1 = (t2 << 12) | (t2 >> 20)
+  val a2 = a1 +% b1
+  val t3 = d1 ^ a2
+  val d2 = (t3 << 8) | (t3 >> 24)
+  val c2 = c1 +% d2
+  val t4 = b1 ^ c2
+  val b2 = (t4 << 7) | (t4 >> 25)
+  (ra == a2) & (rb == b2) & (rc == c2) & (rd == d2)
+}
+
+// the quarter round is RFC 8439 section 2.1's
+law chacha_qr_spec(a: U32, b: U32, c: U32, d: U32): qrSpec(a, b, c, d)
+  proof by
+    simp
+    bv
+
+private fun qrInverse(a0: U32, b0: U32, c0: U32, d0: U32): Secret<Bool> {
+  val (a2, b2, c2, d2) = qrs(a0, b0, c0, d0)
+  val b1 = rotr(b2, 7) ^ c2
+  val c1 = c2 -% d2
+  val d1 = rotr(d2, 8) ^ a2
+  val a1 = a2 -% b1
+  val b = rotr(b1, 12) ^ c1
+  val c = c1 -% d1
+  val d = rotr(d1, 16) ^ a1
+  val a = a1 -% b
+  (a == a0) & (b == b0) & (c == c0) & (d == d0)
+}
+
+law chacha_qr_invertible(a: U32, b: U32, c: U32, d: U32): qrInverse(a, b, c, d)
+  proof by
+    simp
+    bv
+
+// section 2.1.1's example
+private fun qrExample(a: U32): Secret<Bool> {
+  val (ra, rb, rc, rd) = qrs(0x11111111u32 ^ (a & 0u32), 0x01020304u32, 0x9b8d6f43u32, 0x01234567u32)
+  (ra == 0xea2a92f4u32) & (rb == 0xcb1cf8ceu32) & (rc == 0x4581472eu32) & (rd == 0x5881c4bbu32)
+}
+
+law chacha_qr_example(a: U32): qrExample(a)
+  proof by
+    simp
+    bv
+
+// the interleaved pair of quarter rounds is two quarter rounds
+private fun qrPair(a: U32, b: U32, c: U32, d: U32, e: U32, f: U32, g: U32, h: U32): Secret<Bool> {
+  val (pa, pb, pc, pd, pe, pf, pg, ph) = qrs2(a, b, c, d, e, f, g, h)
+  val (qa, qb, qc, qd) = qrs(a, b, c, d)
+  val (re, rf, rg, rh) = qrs(e, f, g, h)
+  (pa == qa) & (pb == qb) & (pc == qc) & (pd == qd) & (pe == re) & (pf == rf) & (pg == rg) & (ph == rh)
+}
+
+law chacha_qr_pair(a: U32, b: U32, c: U32, d: U32, e: U32, f: U32, g: U32, h: U32): qrPair(a, b, c, d, e, f, g, h)
+  proof by
+    simp
+    bv
+
+// rot8 (a byte shuffle) equals rotl by 8 in a lane. Vectors are outside the kernel fragment, so
+// the proof is Lean's, against the model: lane 2 of rot8 is bits 64..95 of the image of the
+// shuffled bytes (`rfl`), which are bytes 11, 8, 9, 10 of the input's image, the bytes of x.
+private fun rot8lane(x: U32): U32 = declassify(rot8(Vec<U32, 4>(x, x ^ 1u32, x, x))).lane(2)
+law rot8_is_rotl(x: U32): rot8lane(x) == rotl(x, 8)
+  proof by lean:
+    intro x
+    apply beq_iff_eq.mpr
+    apply UInt32.toNat_inj.mp
+    have hx := x.toNat_lt
+    have hm := (x ^^^ 1).toNat_lt
+    have u8 : ∀ n : Nat, (UInt8.ofNat n).toNat = n % 256 := fun n => UInt8.toNat_ofNat ..
+    have lt8 : ∀ n : Nat, (UInt8.ofNat n).toNat < 256 := fun n => (UInt8.ofNat n).toNat_lt
+    -- lane 2 of `rot8 v`: bits 64..95 of the image of the shuffled bytes of v's image I
+    have lane2 : ∀ v : Vector UInt32 4, idxU («wg::rot8» v) 2 = UInt32.ofNat (clvImage 8
+        (let I := clvImage 32 (v.toList.map (·.toNat)); [(UInt8.ofNat (I >>> 24)).toNat, (UInt8.ofNat (I >>> 0)).toNat, (UInt8.ofNat (I >>> 8)).toNat, (UInt8.ofNat (I >>> 16)).toNat, (UInt8.ofNat (I >>> 56)).toNat, (UInt8.ofNat (I >>> 32)).toNat, (UInt8.ofNat (I >>> 40)).toNat, (UInt8.ofNat (I >>> 48)).toNat, (UInt8.ofNat (I >>> 88)).toNat, (UInt8.ofNat (I >>> 64)).toNat, (UInt8.ofNat (I >>> 72)).toNat, (UInt8.ofNat (I >>> 80)).toNat, (UInt8.ofNat (I >>> 120)).toNat, (UInt8.ofNat (I >>> 96)).toNat, (UInt8.ofNat (I >>> 104)).toNat, (UInt8.ofNat (I >>> 112)).toNat]) >>> 64) := fun v => rfl
+    have list4 : ∀ a b c d : UInt32, (#v[a, b, c, d] : Vector UInt32 4).toList.map (·.toNat) =
+        [a.toNat, b.toNat, c.toNat, d.toNat] := fun _ _ _ _ => rfl
+    -- bits 64..95 of a 16-byte image are its bytes 8..11
+    have img8 : ∀ c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 : Nat, c0 < 256 → c1 < 256 → c2 < 256 → c3 < 256 → c4 < 256 → c5 < 256 → c6 < 256 → c7 < 256 → c8 < 256 → c9 < 256 → c10 < 256 → c11 < 256 → c12 < 256 → c13 < 256 → c14 < 256 → c15 < 256 →
+        (clvImage 8 [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15] >>> 64) % 4294967296 = c8 + c9 * 256 + c10 * 65536 + c11 * 16777216 := by
+      intro c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15
+      delta clvImage
+      simp only [List.foldr, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, Nat.zero_mul, Nat.add_zero]
+      omega
+    -- byte k of lane 2 of the image of [n, m, n, n] is byte k of n
+    have img32 : ∀ n m k : Nat, n < 4294967296 → m < 4294967296 → k < 4 →
+        (clvImage 32 [n, m, n, n] >>> (64 + 8 * k)) % 256 = (n >>> (8 * k)) % 256 := by
+      intro n m k hn hm hk
+      have hI : clvImage 32 [n, m, n, n] = (n + m * 2 ^ 32) + 2 ^ 64 * (n + n * 2 ^ 32) := by
+        delta clvImage; simp only [List.foldr, Nat.shiftLeft_eq, Nat.zero_mul, Nat.add_zero]; omega
+      have hlo : n + m * 2 ^ 32 < 2 ^ 64 := by omega
+      rw [hI, Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow, Nat.pow_add, ← Nat.div_div_eq_div_mul,
+        Nat.add_mul_div_left _ _ (Nat.two_pow_pos 64), Nat.div_eq_of_lt hlo, Nat.zero_add]
+      rcases (by omega : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3) with rfl | rfl | rfl | rfl
+      · simp only [Nat.reduceMul, Nat.pow_zero, Nat.div_one]; omega
+      · simp only [Nat.reduceMul, Nat.reducePow]
+        rw [show n + n * 4294967296 = n + 256 * (256 * (n * 65536)) by omega, Nat.add_mul_div_left _ _ (by decide),
+          Nat.add_mul_mod_self_left]
+      · simp only [Nat.reduceMul, Nat.reducePow]
+        rw [show n + n * 4294967296 = n + 65536 * (256 * (n * 256)) by omega, Nat.add_mul_div_left _ _ (by decide),
+          Nat.add_mul_mod_self_left]
+      · simp only [Nat.reduceMul, Nat.reducePow]
+        rw [show n + n * 4294967296 = n + 16777216 * (256 * n) by omega, Nat.add_mul_div_left _ _ (by decide),
+          Nat.add_mul_mod_self_left]
+    -- rotl by 8 in numbers
+    have hr : (U32.rotl x 8).toNat = (x.toNat % 16777216) * 256 + x.toNat / 16777216 := by
+      simp only [U32.rotl]
+      rw [UInt32.toNat_or]
+      have h1 : (x <<< ((8 : UInt32) % 32)).toNat = (x.toNat % 16777216) * 2 ^ 8 := by
+        rw [UInt32.toNat_shiftLeft]
+        simp only [Nat.shiftLeft_eq, UInt32.reduceMod, UInt32.reduceToNat, Nat.reduceMod, Nat.reducePow]
+        omega
+      have h2 : (x >>> ((32 - (8 : UInt32) % 32) % 32)).toNat = x.toNat / 16777216 := by
+        rw [UInt32.toNat_shiftRight]; simp [Nat.shiftRight_eq_div_pow]
+      rw [h1, h2, Nat.mul_comm, ← Nat.two_pow_add_eq_or_of_lt (by omega)]
+    show (idxU («wg::rot8» #v[x, x ^^^ 1, x, x]) 2).toNat = _
+    rw [lane2, list4]
+    simp only []
+    rw [UInt32.toNat_ofNat', img8 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (lt8 _) (lt8 _) (lt8 _) (lt8 _) (lt8 _)
+      (lt8 _) (lt8 _) (lt8 _) (lt8 _) (lt8 _) (lt8 _) (lt8 _) (lt8 _) (lt8 _) (lt8 _) (lt8 _), u8, u8, u8, u8]
+    have b3 := img32 x.toNat (x ^^^ 1).toNat 3 hx hm (by decide)
+    have b0 := img32 x.toNat (x ^^^ 1).toNat 0 hx hm (by decide)
+    have b1 := img32 x.toNat (x ^^^ 1).toNat 1 hx hm (by decide)
+    have b2 := img32 x.toNat (x ^^^ 1).toNat 2 hx hm (by decide)
+    simp only [Nat.reduceMul, Nat.reduceAdd] at b0 b1 b2 b3
+    rw [b0, b1, b2, b3, hr]
+    simp only [Nat.shiftRight_eq_div_pow, Nat.reducePow, Nat.pow_zero, Nat.div_one]
+    omega
+
+// ---- Poly1305 --------------------------------------------------------------------------------------------
+
+// folding 2^130 = 5 (mod p) adds exactly 5 times the bits above 2^130
+private fun foldIsFive(d: U64): Secret<Bool> = polyFold(d) == 5u64 *% (d >> 2)
+
+law poly_fold(d: U64): (d >= 0x3000000000000000u64) | foldIsFive(d)
+  proof by
+    simp
+    bv
+
+// a clamped r1 is a multiple of 4: s1 = r1 + r1 / 4 is exactly 5 r1 / 4
+law poly_clamp_s1(x: U64): (x & 0x0ffffffc0ffffffcu64) +% ((x & 0x0ffffffc0ffffffcu64) >> 2) ==
+  ((x & 0x0ffffffc0ffffffcu64) >> 2) *% 5u64
+  proof by bv
+
+// the top limb's products do not wrap: h2 < 8 makes a2 <= 9, r0 and s1 are below 2^60 and 2^61
+law poly_top_no_wrap(h2: U64, x: U64):
+  !(h2 < 8u64) ||
+    ((h2 +% 2u64) < 10u64 &&
+    ((x & 0x0ffffffc0ffffffcu64) +% ((x & 0x0ffffffc0ffffffcu64) >> 2)) <= 0xFFFFFFFFFFFFFFFFu64 / 10u64)
+  proof by bv
+
+// the partially reduced top limb is below 8 again
+law poly_top_bound(d: U64, carry: Bool): (d & 3u64) +% (if (carry) { 1u64 } else { 0u64 }) < 8u64
+  proof by bv
+
+// the final reduction: the low 128 bits of h if h < p, else of h - p (f2 < 8)
+private fun canonSpec(f0: U64, f1: U64, f2: U64): Secret<Bool> {
+  val (t0, t1) = polyCanon(f0, f1, f2)
+  // h >= p = 2^130 - 5
+  val ge = f2 > 3u64 || (f2 == 3u64 && f1 == 0xFFFFFFFFFFFFFFFFu64 && f0 >= 0xFFFFFFFFFFFFFFFBu64)
+  val u0 = f0 +% 5u64                            // h - p = h + 5 - 2^130
+  val k = if (u0 < f0) { 1u64 } else { 0u64 }
+  val u1 = f1 +% k
+  (t0 == (if (ge) { u0 } else { f0 })) & (t1 == (if (ge) { u1 } else { f1 }))
+}
+
+law poly_canon(f0: U64, f1: U64, f2: U64): (f2 >= 8u64) | canonSpec(f0, f1, f2)
+  proof by
+    simp
+    bv
+
+// ---- constant time ------------------------------------------------------------------------------------------
+
+private fun selectSpec(c: Bool, x: U64, y: U64): Secret<Bool> = select(c, x, y) == (if (c) { x } else { y })
+
+law select_spec(c: Bool, x: U64, y: U64): selectSpec(c, x, y)
+  proof by
+    simp
+    bv
+
+// the comparison behind every tag and mac check: zero exactly for equal words
+law ct_compare(a: U64, b: U64, c: U64, d: U64): (((a ^ b) | (c ^ d)) == 0u64) == (a == b && c == d)
+  proof by bv
+
+law ct_compare_32(a: U64, b: U64, c: U64, d: U64, e: U64, f: U64, g: U64, h: U64):
+  (((a ^ b) | (c ^ d) | (e ^ f) | (g ^ h)) == 0u64) == (a == b && c == d && e == f && g == h)
+  proof by bv
+
+private fun feSelectSpec(c: Bool, x0: U64, x1: U64, x2: U64, x3: U64, y0: U64, y1: U64, y2: U64, y3: U64): Secret<Bool> {
+  val r = feSelect(c, [x0, x1, x2, x3], [y0, y1, y2, y3])
+  (r[0] == (if (c) { x0 } else { y0 })) & (r[1] == (if (c) { x1 } else { y1 })) &
+    (r[2] == (if (c) { x2 } else { y2 })) & (r[3] == (if (c) { x3 } else { y3 }))
+}
+
+law x25519_select(c: Bool, x0: U64, x1: U64, x2: U64, x3: U64, y0: U64, y1: U64, y2: U64, y3: U64):
+  feSelectSpec(c, x0, x1, x2, x3, y0, y1, y2, y3)
+  proof by
+    simp
+    bv
+
+// ---- X25519 --------------------------------------------------------------------------------------------------
+
+// feFold's result is below 2^255 + 2^64 (what feSub needs) for every carry below 2^58
+private fun foldBounded(r0: U64, r1: U64, r2: U64, r3: U64, c: U64): Secret<Bool> {
+  val f = feFold(r0, r1, r2, r3, c)
+  (f[3] < 0x8000000000000000u64) | ((f[3] == 0x8000000000000000u64) & (f[2] == 0u64) & (f[1] == 0u64))
+}
+
+law x25519_fold_bound(r0: U64, r1: U64, r2: U64, r3: U64, c: U64):
+  (c >= 0x0400000000000000u64) | foldBounded(r0, r1, r2, r3, c)
+  proof by
+    simp
+    bv
+
+// feCanon gives a representative below p = 2^255 - 19
+private fun canonBelowP(a0: U64, a1: U64, a2: U64, a3: U64): Secret<Bool> {
+  val r = feCanon([a0, a1, a2, a3])
+  val top = r[3] < 0x8000000000000000u64
+  val atP = (r[3] == 0x7FFFFFFFFFFFFFFFu64) & (r[2] == 0xFFFFFFFFFFFFFFFFu64) & (r[1] == 0xFFFFFFFFFFFFFFFFu64) &
+    (r[0] >= 0xFFFFFFFFFFFFFFEDu64)
+  top & !atP
+}
+
+law x25519_canon_below_p(a0: U64, a1: U64, a2: U64, a3: U64): canonBelowP(a0, a1, a2, a3)
+  proof by
+    simp
+    bv
+
+// feCanon leaves a canonical element as it is
+private fun canonFixes(a0: U64, a1: U64, a2: U64, a3: U64): Secret<Bool> {
+  val r = feCanon([a0, a1, a2, a3])
+  (r[0] == a0) & (r[1] == a1) & (r[2] == a2) & (r[3] == a3)
+}
+
+law x25519_canon_idempotent(a0: U64, a1: U64, a2: U64, a3: U64):
+  (a3 > 0x7FFFFFFFFFFFFFFFu64 || (a3 == 0x7FFFFFFFFFFFFFFFu64 && a2 == 0xFFFFFFFFFFFFFFFFu64 &&
+    a1 == 0xFFFFFFFFFFFFFFFFu64 && a0 >= 0xFFFFFFFFFFFFFFEDu64)) | canonFixes(a0, a1, a2, a3)
+  proof by
+    simp
+    bv
+
+// the signed 62-bit split that inversion starts from loses nothing
+private fun signed62Repacks(a0: U64, a1: U64, a2: U64, a3: U64): Secret<Bool> {
+  val r = signed62Secret([a0, a1, a2, a3])
+  ((r[0] | (r[1] << 62)).truncU64() == a0) & (((r[1] >> 2) | (r[2] << 60)).truncU64() == a1) &
+    (((r[2] >> 4) | (r[3] << 58)).truncU64() == a2) & (((r[3] >> 6) | (r[4] << 56)).truncU64() == a3)
+}
+
+law safegcd_split(a0: U64, a1: U64, a2: U64, a3: U64): signed62Repacks(a0, a1, a2, a3)
+  proof by
+    simp
+    bv
+
+// its branchless conditional negation
+law safegcd_mask_neg(x: I64, m: I64): ((x ^ (m >> 63)) -% (m >> 63)) == (if (m < 0i64) { 0i64 -% x } else { x })
+  proof by bv
+
+// the comb's signed radix-16 recoding: a digit plus carry less 16 times the carry out is in
+// [-8, 8), and the carry out is 0 or 1
+law comb_recode(d: U64, carry: U64):
+  !(d < 16u64 && carry < 2u64) ||
+    (((d +% carry +% 8u64) >> 4) < 2u64 && ((d +% carry) -% (((d +% carry +% 8u64) >> 4) << 4)) +% 8u64 < 16u64)
+  proof by bv
