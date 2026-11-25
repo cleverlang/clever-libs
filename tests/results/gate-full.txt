@@ -1,0 +1,109 @@
+== obligations
+   47 laws proven, 1 tested; 22 exports @noabort(strict), proven; 0 core trap sites (c, wasm); 0 unsafe
+== dist/
+C: 0 trap sites
+wasm: 0 unreachable, 0 imports, 0 indirect calls
+== the core under ASan/UBSan
+core fuzz: checksums, limits, a full database, 100000 damaged states: no access outside the buffers
+== differential oracle
+oracle: 740634 operations (112039 get, 92399 put, 75354 delete, 32162 scans of 11889392 rows, 18177 commits, 6171 aborts, 11060 snapshots, 572 checkpoints, 744 reopens, 2400 structure checks): all equal
+oracle: 741746 operations (112413 get, 91605 put, 75376 delete, 32458 scans of 12206557 rows, 18337 commits, 6376 aborts, 10941 snapshots, 635 checkpoints, 769 reopens, 2479 structure checks): all equal
+oracle: 740855 operations (112212 get, 92084 put, 76351 delete, 32003 scans of 11141023 rows, 18053 commits, 6650 aborts, 10679 snapshots, 518 checkpoints, 758 reopens, 2344 structure checks): all equal
+oracle: 741071 operations (113289 get, 91840 put, 75400 delete, 31641 scans of 11689812 rows, 18269 commits, 6269 aborts, 11179 snapshots, 555 checkpoints, 730 reopens, 2312 structure checks): all equal
+oracle: 740489 operations (112175 get, 92134 put, 75724 delete, 31453 scans of 11351758 rows, 18822 commits, 6277 aborts, 10826 snapshots, 599 checkpoints, 763 reopens, 2447 structure checks): all equal
+oracle: 740266 operations (112358 get, 91913 put, 76543 delete, 32248 scans of 11856569 rows, 18216 commits, 6413 aborts, 10555 snapshots, 515 checkpoints, 666 reopens, 2320 structure checks): all equal
+oracle: 740972 operations (111842 get, 93334 put, 76055 delete, 31809 scans of 11789314 rows, 18136 commits, 6638 aborts, 10549 snapshots, 701 checkpoints, 754 reopens, 2392 structure checks): all equal
+oracle: 740592 operations (111952 get, 92624 put, 74970 delete, 32536 scans of 11713398 rows, 18177 commits, 6531 aborts, 10475 snapshots, 670 checkpoints, 636 reopens, 2405 structure checks): all equal
+   ASan/UBSan:
+oracle: 112022 operations (16546 get, 13693 put, 11572 delete, 5003 scans of 712646 rows, 2662 commits, 1003 aborts, 1622 snapshots, 116 checkpoints, 111 reopens, 380 structure checks): all equal
+== power-loss torture
+crash: 103402 images opened: 13306 log cuts (every byte), 13304 log byte flips (every byte), 18980 crash points in order (18719 torn writes), 5600 reordered, 963 inside recovery, 49152 database byte flips, 806 database cuts, 400 device failures, 800 after aborted left-overs
+crash: 0 committed transactions lost, 0 uncommitted leaked, 0 structure violations, 17184 damaged files refused (E_CORRUPT), 0 wrong answers
+crash: 107028 images opened: 13474 log cuts (every byte), 13472 log byte flips (every byte), 18128 crash points in order (17887 torn writes), 5600 reordered, 942 inside recovery, 53248 database byte flips, 873 database cuts, 400 device failures, 800 after aborted left-overs
+crash: 0 committed transactions lost, 0 uncommitted leaked, 0 structure violations, 17184 damaged files refused (E_CORRUPT), 0 wrong answers
+crash: 104649 images opened: 14162 log cuts (every byte), 14160 log byte flips (every byte), 22608 crash points in order (22350 torn writes), 5600 reordered, 1033 inside recovery, 45056 database byte flips, 739 database cuts, 400 device failures, 800 after aborted left-overs
+crash: 0 committed transactions lost, 0 uncommitted leaked, 0 structure violations, 17117 damaged files refused (E_CORRUPT), 0 wrong answers
+crash: 105496 images opened: 13426 log cuts (every byte), 13424 log byte flips (every byte), 20838 crash points in order (20591 torn writes), 5600 reordered, 959 inside recovery, 49152 database byte flips, 806 database cuts, 400 device failures, 800 after aborted left-overs
+crash: 0 committed transactions lost, 0 uncommitted leaked, 0 structure violations, 17318 damaged files refused (E_CORRUPT), 0 wrong answers
+crash: 109390 images opened: 14314 log cuts (every byte), 14312 log byte flips (every byte), 23019 crash points in order (22764 torn writes), 5600 reordered, 896 inside recovery, 49152 database byte flips, 806 database cuts, 400 device failures, 800 after aborted left-overs
+crash: 0 committed transactions lost, 0 uncommitted leaked, 0 structure violations, 17184 damaged files refused (E_CORRUPT), 0 wrong answers
+crash: 113151 images opened: 13786 log cuts (every byte), 13784 log byte flips (every byte), 19460 crash points in order (19215 torn writes), 5600 reordered, 945 inside recovery, 57344 database byte flips, 941 database cuts, 400 device failures, 800 after aborted left-overs
+crash: 0 committed transactions lost, 0 uncommitted leaked, 0 structure violations, 17453 damaged files refused (E_CORRUPT), 0 wrong answers
+   ASan/UBSan:
+crash: 84813 images opened: 13178 log cuts (every byte), 13176 log byte flips (every byte), 21476 crash points in order (21222 torn writes), 5600 reordered, 949 inside recovery, 28672 database byte flips, 471 database cuts, 400 device failures, 800 after aborted left-overs
+crash: 0 committed transactions lost, 0 uncommitted leaked, 0 structure violations, 12819 damaged files refused (E_CORRUPT), 0 wrong answers
+== the Clever API: memory, MemDev, files; hand-built trees
+-- in memory
+ok   transactions
+ok   state after 40 transactions
+ok   more transactions
+ok   a snapshot does not see later commits
+ok   end of the snapshot
+ok   state after 60 transactions
+ok   put without a transaction is refused
+-- on MemDev
+ok   transactions
+ok   state after 40 transactions
+ok   more transactions
+ok   a snapshot does not see later commits
+ok   end of the snapshot
+ok   state after 60 transactions
+ok   put without a transaction is refused
+ok   close
+ok   state after close and open
+-- on files
+ok   transactions
+ok   state after 40 transactions
+ok   more transactions
+ok   a snapshot does not see later commits
+ok   end of the snapshot
+ok   state after 60 transactions
+ok   put without a transaction is refused
+ok   recovery from the log
+ok   close
+-- crashes
+     crash images: 253
+ok   every crash image of MemDev's history recovers
+unit: 64
+      hand-built trees with single-child pages, failures: 0
+   the same under ASan/UBSan: 26 checks
+== WebAssembly
+wasm: 0 imports, 600 transactions, 3549 records, 191818 comparisons with a JavaScript Map: all equal
+== mutants (do the suites notice planted bugs?)
+killed  reuse-checkpointed-pages           oracle: FAIL tests/cpp/oracle.cpp:150: x == 0: reopen ffffffffffffff05
+killed  reuse-snapshot-pages               oracle: FAIL tests/cpp/oracle.cpp:50: v[i].first == it->first && v[i].second == it->second: scan row 0
+killed  free-born-as-mem                   oracle: FAIL tests/cpp/oracle.cpp:150: x == 0: reopen ffffffffffffff05
+killed  no-chain                           crash: FAIL tests/cpp/crash.cpp:113: r == 0: leftover at 2: open ffffffffffffff05
+killed  no-record-crc                      crash: FAIL tests/cpp/crash.cpp:124: found >= 0: flip at 32: state is none of 0..0 (count 45)
+killed  no-sync-before-meta                crash: FAIL tests/cpp/crash.cpp:113: r == 0: reorder full at 57: open ffffffffffffff05
+killed  no-sync-after-meta                 crash: FAIL tests/cpp/crash.cpp:113: r == 0: reorder full at 1: open ffffffffffffff05
+killed  one-meta-slot                      crash: FAIL tests/cpp/crash.cpp:113: r == 0: ordered full at 31: open ffffffffffffff05
+mutants: 8 of 8 killed
+killed  no-commit-sync                     crash: FAIL tests/cpp/crash.cpp:124: found >= 0: reorder full at 3: state is none of 28..29 (count 43)
+killed  no-commit-flush                    oracle: FAIL tests/cpp/oracle.cpp:50: v[i].first == it->first && v[i].second == it->second: scan row 109
+killed  replay-keeps-open-txn              oracle: FAIL tests/cpp/oracle.cpp:50: v[i].first == it->first && v[i].second == it->second: scan row 16
+killed  no-generation-in-log               crash: FAIL tests/cpp/crash.cpp:123: false: dbflip at 0: WRONG DATA accepted
+killed  no-later-log-check                 crash: FAIL tests/cpp/crash.cpp:123: false: dbflip at 0: WRONG DATA accepted
+killed  no-page-crc                        crash: FAIL tests/cpp/crash.cpp:123: false: dbflip at 29692: WRONG DATA accepted
+killed  abort-keeps-records                oracle: FAIL tests/cpp/oracle.cpp:50: v[i].first == it->first && v[i].second == it->second: scan row 88
+killed  no-shadow-copy                     unit: unit: 64 hand-built trees with single-child pages, failures: 32
+mutants: 8 of 8 killed
+killed  separator-is-left-key              unit: unit: 64 hand-built trees with single-child pages, failures: 47
+killed  merge-loses-separator              oracle: FAIL tests/cpp/oracle.cpp:50: v[i].first == it->first && v[i].second == it->second: scan row 73
+killed  prefix-not-shrunk                  unit: unit: 64 hand-built trees with single-child pages, failures: 136
+killed  dirty-evicted-unwritten            oracle: FAIL tests/cpp/oracle.cpp:50: v[i].first == it->first && v[i].second == it->second: scan row 91
+killed  finger-survives-delete             oracle: FAIL tests/cpp/oracle.cpp:251: db.del(k) == 1: remove
+killed  finger-survives-begin              oracle: FAIL tests/cpp/oracle.cpp:49: i < v.size(): scan too short at 262
+killed  frag-forgotten                     unit: unit: 64 hand-built trees with single-child pages, failures: 24
+killed  stop-at-equal-head                 oracle: FAIL tests/cpp/oracle.cpp:52: i == v.size(): scan too long: 2 vs 0
+mutants: 8 of 8 killed
+killed  free-scan-skips-root               oracle: FAIL tests/cpp/oracle.cpp:50: v[i].first == it->first && v[i].second == it->second: scan row 104
+killed  unlink-never                       unit: unit: 64 hand-built trees with single-child pages, failures: 60
+killed  unlink-keeps-left-child            unit: unit: 64 hand-built trees with single-child pages, failures: 2460
+killed  unlink-leaks-pages                 unit: unit: 64 hand-built trees with single-child pages, failures: 72
+killed  group-sync-forgotten               crash: FAIL tests/cpp/crash.cpp:124: found >= 0: group at 0: state is none of 1..2 (count 0)
+killed  no-truncate-after-recovery-ckpt    oracle: FAIL tests/cpp/oracle.cpp:50: v[i].first == it->first && v[i].second == it->second: scan row 3
+mutants: 6 of 6 killed
+   30 mutants, all noticed
+== all passed
+exit 0

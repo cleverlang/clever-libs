@@ -21,10 +21,16 @@ mkdir -p "$r"
 } > "$r/host.txt"
 work=$PWD/out/bench-work
 mkdir -p "$work"
-export CDB_BENCH_DIR=$work/data
+export CDB_BENCH_DIR=data            # relative: Fs takes no absolute paths
 tools/heavy.sh bash -c "cd '$work' && DYLD_INSERT_LIBRARIES='$PWD/out/bench/syncspy.dylib' '$PWD/out/bench/cdbbench' audit" > "$r/audit.txt"
 for t in memory:${MEMORY:-11} off:${OFF:-11} normal:${NORMAL:-9} full:${FULL:-7}; do
   tier=${t%:*}; n=${t#*:}
+  # other sessions do not all take the lock: wait (at most 4 minutes) for a quieter host; the
+  # load is recorded either way
+  for k in $(seq 1 48); do
+    awk -v l="$(sysctl -n vm.loadavg | awk '{print $2}')" 'BEGIN{exit !(l < 3)}' && break
+    sleep 5
+  done
   tools/heavy.sh bash -c "uptime | sed 's/^/# /'; cd '$work' && '$PWD/out/bench/cdbbench' $tier $n; uptime | sed 's/^/# /'" > "$r/$tier.txt"
   echo "$tier: $(grep -c '^raw' "$r/$tier.txt") measurements"
 done

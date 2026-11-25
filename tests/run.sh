@@ -90,7 +90,7 @@ chmod +x "$OUT/shim/cc"
 CC="$PWD/$OUT/shim/cc" PATH="$PWD/$OUT/shim:$PATH" $C c tests/api/main.clv --exe -o "$OUT/apitest_asan" > /dev/null
 CC="$PWD/$OUT/shim/cc" PATH="$PWD/$OUT/shim:$PATH" $C c tests/unit/main.clv --exe -o "$OUT/unit_asan" > /dev/null
 "$OUT/unit_asan" > /dev/null || fail "unit under ASan/UBSan"
-nm "$OUT/apitest_asan" | grep -q __asan || fail "apitest_asan is not instrumented"
+for b in apitest_asan unit_asan; do [[ $(nm "$OUT/$b" | grep -c __asan) != 0 ]] || fail "$b is not instrumented"; done
 (cd "$OUT" && ./apitest_asan > apitest_asan.log) || { cat "$OUT/apitest_asan.log"; fail "apitest under ASan/UBSan"; }
 echo "   the same under ASan/UBSan: $(grep -c '^ok' "$OUT/apitest_asan.log") checks"
 

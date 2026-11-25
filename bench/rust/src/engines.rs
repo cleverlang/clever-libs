@@ -24,6 +24,8 @@ pub trait Engine {
     fn read(&mut self, items: &[(Key, [u8; 100])], idx: &[u32]) -> u64;
     // records from `lo` on, at most n: the digest
     fn scan(&mut self, lo: &Key, n: usize) -> (usize, u64);
+    // the same, one record per call to the engine (clever-db's `scan` is leaf-at-a-time)
+    fn scan_rows(&mut self, lo: &Key, n: usize) -> (usize, u64) { self.scan(lo, n) }
     fn count(&mut self) -> u64;
     fn durable(&mut self);
 }
@@ -144,6 +146,26 @@ impl Engine for Clever {
                     acc = digest(acc, std::slice::from_raw_parts(m.add((e[1] >> 16) as usize), (e[1] & 0xFFFF) as usize));
                 }
                 got += r as usize;
+            }
+            cdb_end_read(c, cn, snap);
+        }
+        (got, acc)
+    }
+    fn scan_rows(&mut self, lo: &Key, n: usize) -> (usize, u64) {
+        let mut cur = [0u64; 48];
+        let (mut acc, mut got) = (0, 0);
+        unsafe {
+            let (c, cn) = (self.ctl.as_mut_ptr(), self.ctl.len() as u64);
+            let (m, mn) = (self.m.as_mut_ptr(), self.m.len() as u64);
+            let (w, wn) = (self.w.as_ptr(), self.w.len() as u64);
+            let fs = self.fs.as_mut_ptr();
+            let snap = cdb_begin_read(c, cn);
+            assert_eq!(cdb_scan_seek(c, cn, m, mn, w, wn, fs, cur.as_mut_ptr(), 48, snap, lo.as_ptr(), 16), 0);
+            while got < n {
+                if cdb_scan_next(c, cn, m, mn, w, wn, fs, cur.as_mut_ptr(), 48, lo.as_ptr(), 0) != 0 { break; }
+                acc = digest(acc, std::slice::from_raw_parts(m.add(cur[4] as usize), cur[5] as usize));
+                acc = digest(acc, std::slice::from_raw_parts(m.add(cur[6] as usize), cur[7] as usize));
+                got += 1;
             }
             cdb_end_read(c, cn, snap);
         }

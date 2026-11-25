@@ -183,14 +183,20 @@ fn main() {
             emit("point-lookup", e.name(), pos, t, N);
         }
         // 4. range scans
-        for (name, starts, n) in [("scan-1000", &scans1k, 1000usize), ("scan-10000", &scans10k, 10000)] {
+        for (name, starts, n, rows) in [
+            ("scan-1000", &scans1k, 1000usize, false),
+            ("scan-10000", &scans10k, 10000, false),
+            ("scan-1000-row", &scans1k, 1000, true),
+            ("scan-10000-row", &scans10k, 10000, true),
+        ] {
+            let scan = |e: &mut Box<dyn Engine>, lo: &Key| if rows { e.scan_rows(lo, n) } else { e.scan(lo, n) };
             let want: Vec<(usize, u64)> = starts.iter().map(|&s| expect_scan(&v1, s, n)).collect();
             for (pos, &k) in order.iter().enumerate() {
                 let e = dbs[k].as_mut().unwrap();
-                for (s, w) in starts.iter().zip(&want) { assert_eq!(e.scan(&v1[*s].0, n), *w, "{} scan", e.name()); }
+                for (s, w) in starts.iter().zip(&want) { assert_eq!(scan(e, &v1[*s].0), *w, "{} scan", e.name()); }
                 let t = Instant::now();
                 let mut acc = 0;
-                for s in starts { acc ^= e.scan(&v1[*s].0, n).1; }
+                for s in starts { acc ^= scan(e, &v1[*s].0).1; }
                 let t = t.elapsed();
                 assert_eq!(acc, want.iter().fold(0, |a, w| a ^ w.1));
                 emit(name, e.name(), pos, t, starts.len() * n);
