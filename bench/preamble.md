@@ -52,15 +52,21 @@ that was measured is in the tables, in the order it was measured, wins and losse
 - One machine (Apple M-series, macOS) and one core. On x86-64 with AVX2 or AVX-512, ring's
   and wireguard-go's assembly is a different opponent; nothing here speaks for it.
 - The host was shared: other builds ran on other cores (the load averages are in the log). The
-  lock (`cleverlang/tools/heavy.sh`, taken in this repository, after waiting for the sibling
-  repositories' locks) keeps other recorded benchmarks away, not other work. The pairing is
+  lock is `cleverlang/tools/heavy.sh`, run from this repository so that nothing is written
+  outside it, after waiting for the sibling repositories' locks to be free. It is this
+  repository's lock: a sibling's job could still start during the run. The pairing is
   there for that; absolute numbers are the machine's under that load.
 - The kernel's WireGuard, GSO/GRO batching, multi-core scaling and real networks are not
   measured.
-- `bench/results/development/` holds the short runs (3 to 5 rounds of 20 ms) made while
-  optimizing, as they came, including the losses they showed; they guided the work (shorter
-  ChaCha20 passes for 512 and 1420 bytes, one-pass cookie replies, RFC 6479's unconditional
-  store) and are not results.
+- `bench/results/development/` holds short runs (3 to 5 rounds of 20 ms) made while
+  optimizing, with the losses they showed: 7 of 54 in the first, 4 in the second. They guided the work
+  (shorter ChaCha20 passes for 512 and 1420 bytes, one-pass cookie replies, RFC 6479's
+  unconditional store) and are not results. Two more replay-only runs were overwritten by the
+  third file and are not kept; they measured replay code that is not in the tree, and lost
+  to both competitors on some rows (0.49x at worst).
+- There is one recorded run. The rows nearest the line are `mac1-generate` against BoringTun
+  (1.03x, with rounds from 0.96x), decap of 64 bytes (1.05x) and encap+decap of 64 bytes (1.06x,
+  with rounds from 0.99x): call those close.
 
 ## Results
 

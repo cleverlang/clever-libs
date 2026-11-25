@@ -132,9 +132,13 @@ or the erasing of secrets from the C stack. `ks` is erased as described above; l
 The laws are about the arithmetic and the decisions: they are not a proof that X25519 computes
 the group law, that Poly1305 evaluates its polynomial, or that the Noise handshake is secure.
 
-`clever prove --via lean` re-checks the kernel's laws with Lean's `bv_decide`, which trusts Lean's
-native evaluation. It reproduces some and not others (the generated Lean for functions over
-secret arrays and tuples does not go through), and disagrees with none; nothing here rests on it.
+`clever prove --via lean` re-checks the kernel's 82 laws with Lean's `bv_decide`, which trusts
+Lean's native evaluation: 62 reproduce, 20 do not (the Lean generated for functions over secret
+arrays and tuples does not go through), 0 disagree. Nothing here rests on it.
+
+`tools/specmutate.sh` plants 381 bugs in 20 functions the laws speak about (a sample where a
+function has more than 60): the laws refute 336, 24 do not compile, 20 are likely equivalent, and 1
+(in `polyCanon`) escapes the tool's random inputs, though `poly_canon` no longer proves with it.
 
 ## wasm
 
