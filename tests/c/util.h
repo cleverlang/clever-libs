@@ -13,7 +13,6 @@
 #define E_VERSION (QUIC_ERR + 0x05)
 #define E_AUTH (QUIC_ERR + 0x06)
 #define E_FRAME (QUIC_ERR + 0x07)
-#define E_STREAMS (QUIC_ERR + 0x08)
 #define E_RANGE (QUIC_ERR + 0x09)
 #define E_PROTOCOL (QUIC_ERR + 0x0A)
 #define E_H3_FRAME (QUIC_ERR + 0x10)
@@ -39,7 +38,8 @@ static inline void rnd_bytes(uint8_t *b, size_t n) { for (size_t i = 0; i < n; i
 static inline uint64_t rnd_vi(void) { return rnd() >> (2 + below(62)); }
 
 static long fails, total;
-#define CHECK(c) do { total++; if (!(c)) { fails++; if (fails < 20) printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); } } while (0)
+// the first failure of each check is printed
+#define CHECK(c) do { static long bad_; total++; if (!(c)) { fails++; if (!bad_++) printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); } } while (0)
 static inline int done(const char *what) {
   printf("   %s: %ld checks, %ld failures\n", what, total, fails);
   return fails != 0;

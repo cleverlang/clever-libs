@@ -1,0 +1,169 @@
+package quic
+
+// The Huffman code of QPACK (RFC 9204 section 4.1.2: RFC 7541 §5.2, Appendix B; adapted from
+// clever-http): decoding through a 12-bit table
+// that gives up to two symbols per lookup, canonical decoding for the codes longer than 12
+// bits, and encoding 32 bits at a time. The tables are src/huff_tables.clv, checked against
+// the code by the laws of src/huff_laws.clv.
+//
+// Decoding keeps the next bits of the string left-aligned in a 64-bit word `acc`, `nb` of
+// them valid. While 8 bytes of the string remain, a refill ORs the next 8 bytes in below the
+// valid bits and counts the whole bytes that fit: the bits below `nb` are then the string's
+// own next bits or 0, so a later refill ORs the same bits again (the refill of Giesen's
+// "Reading bits in far too many ways"). Near the end the bytes go in one at a time, and the
+// bits past the end read as ones, the prefix of EOS: a symbol that needs them is not there,
+// and what is left must be fewer than 8 ones (§5.2: longer padding, padding that is not the
+// prefix of EOS, and EOS itself are decoding errors).
+
+const HUFF_EOS: U64 = 256
+
+// the code of the 32-bit left-justified window `w` whose first code is longer than 12 bits,
+// by the canonical limits: (symbol, length)
+fun huffSlow(w: U64): (U64, U64) {
+  for (len in 13u64 until 31) {
+    if (w < HUFF_LIMIT[len]) {
+      val first = HUFF_FIRST[len].toU64()
+      val code = w >> (32u64 - len)
+      val k = HUFF_OFFSET[len].toU64() +% (code -% first)
+      if (k >= 257) { return (HUFF_EOS, 30) }
+      return (HUFF_SYMS[k].toU64(), len)
+    }
+  }
+  (HUFF_EOS, 30)
+}
+
+inline fun put8(out: &mut Bytes, o: U64, b: U64): Bool {
+  if (o < out.len) {
+    out[o] = b.truncU8()
+    true
+  } else { false }
+}
+
+// Decodes the Huffman string blk[i .. i + n) to out from o: the new end in out, or an error
+// (TRUNCATED: the string passes the block; BAD_HUFFMAN; CAPACITY).
+fun huffDecode(blk: &Bytes, i: U64, n: U64, out: &mut Bytes, o0: U64): U64 {
+  if (i > blk.len || n > blk.len - i) { return E_QPACK }
+  val end = i + n
+  var p = i
+  var acc = 0u64
+  var nb = 0u64
+  var o = o0
+  // the fast part: 8 bytes of the string are left; each refill gives at least 56 bits,
+  // and every lookup consumes at most 30 while 30 remain
+  for (round in 0u64 until n) {
+    if (p > end || end - p < 8) { break }
+    val w = blk.loadBe64(p)
+    acc = acc | (w >> (nb & 63u64))
+    val take = (63u64 -% nb) >> 3
+    p = p +% take
+    nb = nb +% (take << 3)
+    for (k in 0u64 until 3) {
+      if (nb < 30) { break }
+      val e = HUFF_DEC[acc >> 52].toU64()
+      val cnt = (e >> 26) & 3u64
+      if (cnt == 2) {
+        if (o > out.len || out.len - o < 2) { return E_SPACE }
+        out[o] = e.truncU8()
+        out[o + 1] = (e >> 8).truncU8()
+        o = o + 2
+        val used = (e >> 21) & 31u64
+        acc = acc << used
+        nb = nb -% used
+      } else if (cnt == 1) {
+        if (!put8(out, o, e)) { return E_SPACE }
+        o = o +% 1u64
+        val used = (e >> 16) & 31u64
+        acc = acc << used
+        nb = nb -% used
+      } else {
+        val (sym, len) = huffSlow(acc >> 32)
+        if (sym == HUFF_EOS) { return E_QPACK }
+        if (!put8(out, o, sym)) { return E_SPACE }
+        o = o +% 1u64
+        acc = acc << (len & 63u64)
+        nb = nb -% len
+      }
+    }
+  }
+  // the tail: fewer than 8 bytes; bytes go in while 48 bits or fewer are held (so nb stays
+  // below 57, and every shift below is by less than 64), the bits after the string read as
+  // ones
+  for (round in 0u64 until 64) {
+    for (k in 0u64 until 8) {
+      if (p >= end || nb > 48) { break }
+      acc = acc | (byteAt(blk, p) << ((56u64 -% nb) & 63u64))
+      nb = nb +% 8u64
+      p = p +% 1u64
+    }
+    if (nb == 0) { break }
+    var win = acc
+    if (p >= end) { win = acc | (0xFFFF_FFFF_FFFF_FFFFu64 >> (nb & 63u64)) }
+    val e = HUFF_DEC[win >> 52].toU64()
+    val cnt = (e >> 26) & 3u64
+    var sym = e & 255u64
+    var len = (e >> 16) & 31u64
+    if (cnt == 0) {
+      val (s, l) = huffSlow(win >> 32)
+      sym = s
+      len = l
+    }
+    if (len > nb) {
+      // no symbol in the bits that are left: padding, fewer than 8 ones
+      val ones = (0xFFFF_FFFF_FFFF_FFFFu64 << ((64u64 -% nb) & 63u64))
+      if (nb <= 7 && (acc & ones) == ones) { return o }
+      return E_QPACK
+    }
+    if (sym == HUFF_EOS) { return E_QPACK }
+    if (!put8(out, o, sym)) { return E_SPACE }
+    o = o +% 1u64
+    acc = acc << (len & 63u64)
+    nb = nb -% len
+    if (cnt == 2) {
+      val len2 = ((e >> 21) & 31u64) -% len
+      if (len2 <= nb) {
+        if (!put8(out, o, (e >> 8) & 255u64)) { return E_SPACE }
+        o = o +% 1u64
+        acc = acc << (len2 & 63u64)
+        nb = nb -% len2
+      }
+    }
+  }
+  if (nb == 0) { o } else { E_QPACK }
+}
+
+// the length of the Huffman code of src[i .. i + n), in bytes
+fun huffLen(src: &Bytes, i: U64, n: U64): U64 {
+  if (i > src.len || n > src.len - i) { return 0xFFFF_FFFFu64 }
+  var bits = 0u64
+  for (k in i until i + n) { bits = bits +% HUFF_LEN[src[k]].toU64() }
+  (bits +% 7u64) >> 3
+}
+
+// Writes the Huffman code of src[i .. i + n) to out from o: the new end in out, or E_SPACE.
+fun huffEncode(src: &Bytes, i: U64, n: U64, out: &mut Bytes, o0: U64): U64 {
+  if (i > src.len || n > src.len - i) { return E_ARG }
+  var acc = 0u64
+  var nb = 0u64
+  var o = o0
+  for (k in i until i + n) {
+    val e = HUFF_ENC[src[k]]
+    val len = e >> 32
+    acc = (acc << (len & 63u64)) | (e & 0xFFFF_FFFFu64)
+    nb = nb +% len
+    if (nb >= 32) {
+      nb = nb - 32
+      if (o > out.len || out.len - o < 4) { return E_SPACE }
+      out.storeBe32(o, (acc >> (nb & 63u64)).truncU32())
+      o = o + 4
+    }
+  }
+  // the last bits, padded with the prefix of EOS (ones)
+  val bytes = (nb +% 7u64) >> 3
+  val pad = (bytes << 3) -% nb
+  val last = (acc << (pad & 63u64)) | ((1u64 << (pad & 63u64)) -% 1u64)
+  for (k in 0u64 until bytes) {
+    if (!put8(out, o, (last >> ((((bytes -% 1u64) -% k) << 3) & 63u64)) & 255u64)) { return E_SPACE }
+    o = o +% 1u64
+  }
+  o
+}

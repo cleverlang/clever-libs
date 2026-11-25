@@ -64,7 +64,7 @@ inline fun viWrite(out: &mut Bytes, o: U64, v: U64): U64 {
       return o + 1u64
     }
     out.storeBe64(o, viWordN(v, n))
-    o + n
+    o +% n
   } else { viWriteN(out, o, v, viLen(v)) }
 }
 

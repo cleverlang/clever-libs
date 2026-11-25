@@ -1,4 +1,502 @@
 package quic
 
-law varint_len_bounds(v: U64): viLen(v) <= 8u64 && viLen(v) >= 1u64
+// Laws of the protocol core, proven by Clever's kernel: `proof by bv` bit-blasts the claim and
+// checks a SAT certificate, `proof by decide` evaluates a closed one. They speak about the word
+// functions the byte code calls. docs/DESIGN.md says what they cover and what they do not;
+// src/huff_laws.clv has the Huffman tables' laws.
+
+// ---- varints (RFC 9000 section 16) -------------------------------------------------------------
+
+inline fun isN(n: U64): Bool = n == 1u64 || n == 2u64 || n == 4u64 || n == 8u64
+// the largest value of n bytes
+inline fun viMaxOf(n: U64): U64 = PN_MAX >> ((64u64 -% 8u64 *% n) & 63u64)
+// junk after n encoded bytes of a left-aligned word
+inline fun after(t: U64, n: U64): U64 = if (n == 8u64) { 0u64 } else { t >> ((8u64 *% n) & 63u64) }
+inline fun topOf(w: U64, n: U64): U64 = w & ~(if (n == 8u64) { 0u64 } else { 0xFFFF_FFFF_FFFF_FFFFu64 >> ((8u64 *% n) & 63u64) })
+
+law varint_len_fits(v: U64): v > PN_MAX || (isN(viLen(v)) && v <= viMaxOf(viLen(v)))
+  proof by bv
+law varint_len_minimal(v: U64, n: U64): !(v <= PN_MAX && isN(n) && v <= viMaxOf(n)) || viLen(v) <= n
+  proof by bv
+law varint_len_refuses(v: U64): (viLen(v) == 0u64) == (v > PN_MAX)
+  proof by bv
+// decoding the shortest encoding gives the value and the length, whatever bytes follow
+law varint_roundtrip(v: U64, t: U64): v > PN_MAX
+  || (viOfWord(viWord(v) | after(t, viLen(v))) == v && viLenOfWord(viWord(v) | after(t, viLen(v))) == viLen(v))
+  proof by bv
+// and so does any encoding long enough
+law varint_roundtrip_any(v: U64, n: U64, t: U64): !(v <= PN_MAX && isN(n) && viLen(v) <= n)
+  || (viOfWord(viWordN(v, n) | after(t, n)) == v && viLenOfWord(viWordN(v, n) | after(t, n)) == n)
+  proof by bv
+// encoding what was decoded, in the length it had, gives the bytes back: with the above, the
+// encodings of n bytes and the values of at most n bytes correspond one to one
+law varint_bytes_back(w: U64): viWordN(viOfWord(w), viLenOfWord(w)) == topOf(w, viLenOfWord(w))
+  proof by bv
+// every word decodes to a varint value, and no encoding is shorter than the shortest
+law varint_decode_range(w: U64): viOfWord(w) <= PN_MAX && isN(viLenOfWord(w)) && viLen(viOfWord(w)) <= viLenOfWord(w)
+  proof by bv
+// the shortest encodings are distinct
+law varint_injective(a: U64, b: U64): a > PN_MAX || b > PN_MAX || a == b || viWord(a) != viWord(b)
+  proof by bv
+
+// ---- packet numbers (RFC 9000 section 17.1, appendix A) ------------------------------------------
+
+// a largest processed packet number: none, or a packet number
+inline fun isLargest(l: U64): Bool = l == NO_PN || l <= PN_MAX
+// pn lies in the window around the expected number: (expected - win/2, expected + win/2]
+inline fun inWindow(l: U64, pn: U64, n: U64): Bool =
+  pn +% (pnWin(n) >> 1) > l +% 1u64 && pn <= l +% 1u64 +% (pnWin(n) >> 1)
+
+law pn_window_1(l: U64, pn: U64): !(isLargest(l) && pn <= PN_MAX && inWindow(l, pn, 1u64)) || decodePn(l, pnTruncate(pn, 1u64), 1u64) == pn
+  proof by bv
+law pn_window_2(l: U64, pn: U64): !(isLargest(l) && pn <= PN_MAX && inWindow(l, pn, 2u64)) || decodePn(l, pnTruncate(pn, 2u64), 2u64) == pn
+  proof by bv
+law pn_window_3(l: U64, pn: U64): !(isLargest(l) && pn <= PN_MAX && inWindow(l, pn, 3u64)) || decodePn(l, pnTruncate(pn, 3u64), 3u64) == pn
+  proof by bv
+law pn_window_4(l: U64, pn: U64): !(isLargest(l) && pn <= PN_MAX && inWindow(l, pn, 4u64)) || decodePn(l, pnTruncate(pn, 4u64), 4u64) == pn
+  proof by bv
+// the result always ends in the bytes that were sent: wraparound moves whole windows only
+law pn_congruent(l: U64, t: U64, n: U64): !(n >= 1u64 && n <= 4u64 && t < pnWin(n) && isLargest(l))
+  || pnTruncate(decodePn(l, t, n), n) == t
+  proof by bv
+// and lies in the window, wherever the window does not cross 0 or 2^62
+law pn_result_in_window(l: U64, t: U64, n: U64): !(n >= 1u64 && n <= 4u64 && t < pnWin(n) && l <= PN_MAX
+    && l >= pnWin(n) && l < 0x4000_0000_0000_0000u64 -% 2u64 *% pnWin(n)) || inWindow(l, decodePn(l, t, n), n)
+  proof by bv
+// the sender's length works for every receiver that has processed `acked` or anything after it
+// before pn (acked NO_PN: nothing is known, the receiver may have processed nothing)
+inline fun receiverMay(l: U64, acked: U64, pn: U64): Bool =
+  if (acked == NO_PN) { l == NO_PN || l < pn } else { l >= acked && l < pn }
+law pn_sender_receiver(pn: U64, acked: U64, l: U64): !(pn <= PN_MAX && (acked == NO_PN || acked < pn) && receiverMay(l, acked, pn)
+    && pnBytes(pn, acked) != 0u64) || decodePn(l, pnTruncate(pn, pnBytes(pn, acked)), pnBytes(pn, acked)) == pn
+  proof by bv
+// the length is RFC 9000 A.2's: the window is at least twice the unacknowledged count, and no
+// shorter one is
+law pn_bytes_enough(pn: U64, acked: U64): !(pn <= PN_MAX && (acked == NO_PN || acked < pn) && pnBytes(pn, acked) != 0u64)
+  || (pnWin(pnBytes(pn, acked)) >> 1) >= pn -% acked
+  proof by bv
+law pn_bytes_minimal(pn: U64, acked: U64): !(pn <= PN_MAX && (acked == NO_PN || acked < pn) && pnBytes(pn, acked) > 1u64)
+  || (pnWin(pnBytes(pn, acked) -% 1u64) >> 1) < pn -% acked
+  proof by bv
+// the bytes on the wire
+law pn_word_roundtrip(t: U64, n: U64): !(n >= 1u64 && n <= 4u64 && t < pnWin(n)) || pnOfWord(pnWordOf(t, n), n) == t
+  proof by bv
+
+// ---- header protection (RFC 9001 section 5.4) and the nonce (section 5.3) ----------------------------
+
+law hp_first_involution(b: U64, m: U64): b > 255u64 || hpFirst(hpFirst(b, m), m) == b
+  proof by bv
+law hp_pn_involution(w: U64, m: U64, n: U64): !(n >= 1u64 && n <= 4u64) || hpPn(hpPn(w, m, n), m, n) == w
+  proof by bv
+// removing protection, which learns the packet number's length from the byte it has just
+// uncovered, undoes applying it
+law hp_roundtrip(b: U64, w: U64, m: U64): b > 255u64
+  || (hpFirst(hpFirst(b, m), m) & 3u64) +% 1u64 == (b & 3u64) +% 1u64
+    && hpPn(hpPn(w, m, (b & 3u64) +% 1u64), m, (hpFirst(hpFirst(b, m), m) & 3u64) +% 1u64) == w
+  proof by bv
+// header form and fixed bit stay in the clear; so do a long header's type and the bytes after
+// the packet number
+law hp_keeps_form(b: U64, m: U64): b > 255u64 || ((hpFirst(b, m) ^ b) & (if (b >= 128u64) { 0xF0u64 } else { 0xE0u64 })) == 0u64
+  proof by bv
+law hp_keeps_rest(w: U64, m: U64, n: U64): !(n >= 1u64 && n <= 4u64) || (hpPn(w, m, n) ^ w) < pnWin(n)
+  proof by bv
+// two packet numbers never share a nonce under one IV
+fun sameNonce(i0: U64, i1: U64, a: U64, b: U64): Bool =
+  declassify(nonce0(i0, a)) == declassify(nonce0(i0, b)) && declassify(nonce1(i1, a)) == declassify(nonce1(i1, b))
+law nonce_injective(i0: U64, i1: U64, a: U64, b: U64): a == b || !sameNonce(i0, i1, a, b)
+  proof by bv
+
+// ---- ACK ranges (RFC 9000 section 19.3.1) ------------------------------------------------------------
+
+// an accepted range lies below the one before it, at least one number apart, and above zero:
+// nothing underflowed
+law ack_next_sound(s: U64, gap: U64, len: U64): !(s <= PN_MAX && gap <= PN_MAX && len <= PN_MAX && ackNextOk(s, gap, len))
+  || (ackNextLo(s, gap, len) <= ackNextHi(s, gap) && ackNextHi(s, gap) < s && s -% ackNextHi(s, gap) >= 2u64
+    && ackNextHi(s, gap) -% ackNextLo(s, gap, len) == len && s -% ackNextHi(s, gap) -% 2u64 == gap)
+  proof by bv
+// exactly the ranges that would go below zero are refused
+law ack_next_exact(s: U64, gap: U64, len: U64): !(s <= PN_MAX && gap <= PN_MAX && len <= PN_MAX)
+  || ackNextOk(s, gap, len) == (gap +% 2u64 +% len <= s)
+  proof by bv
+// what the encoder writes for a range is read back as that range
+law ack_next_roundtrip(s: U64, lo: U64, hi: U64): !(s <= PN_MAX && lo <= hi && hi +% 2u64 <= s && hi <= PN_MAX)
+  || (ackNextOk(s, s -% hi -% 2u64, hi -% lo) && ackNextHi(s, s -% hi -% 2u64) == hi
+    && ackNextLo(s, s -% hi -% 2u64, hi -% lo) == lo)
+  proof by bv
+// the receiver's set: a number is in a range, touches it on one side, or neither; growing by a
+// touching number adds exactly that number
+law range_cases(lo: U64, hi: U64, pn: U64): !(lo <= hi && hi <= PN_MAX && pn <= PN_MAX)
+  || !(rangeHas(lo, hi, pn) && (rangeAbove(hi, pn) || rangeBelow(lo, pn))) && !(rangeAbove(hi, pn) && rangeBelow(lo, pn))
+  proof by bv
+law range_grow_above(lo: U64, hi: U64, pn: U64, x: U64): !(lo <= hi && hi <= PN_MAX && rangeAbove(hi, pn))
+  || rangeHas(lo, pn, x) == (rangeHas(lo, hi, x) || x == pn)
+  proof by bv
+law range_grow_below(lo: U64, hi: U64, pn: U64, x: U64): !(lo <= hi && hi <= PN_MAX && pn <= PN_MAX && rangeBelow(lo, pn))
+  || rangeHas(pn, hi, x) == (rangeHas(lo, hi, x) || x == pn)
+  proof by bv
+// two ranges with one number between them, joined by it
+law range_join(lo: U64, hi: U64, lo2: U64, hi2: U64, pn: U64, x: U64):
+  !(lo2 <= hi2 && hi2 < lo && lo <= hi && hi <= PN_MAX && rangeBelow(lo, pn) && rangeAbove(hi2, pn))
+  || rangeHas(lo2, hi, x) == (rangeHas(lo, hi, x) || rangeHas(lo2, hi2, x) || x == pn)
+  proof by bv
+
+// ---- frames (RFC 9000 section 12.4) --------------------------------------------------------------------
+
+// table 3's Pkts column, and the note after it on 0-RTT, spelled out
+fun frameSpec(ty: U64, pt: U64): Bool =
+  if (ty > 0x1Eu64) { false }
+  else if (pt == PT_1RTT) { true }
+  else if (pt == PT_INITIAL || pt == PT_HANDSHAKE) { ty == 0u64 || ty == 1u64 || ty == 2u64 || ty == 3u64 || ty == 6u64 || ty == 0x1Cu64 }
+  else if (pt == PT_0RTT) { !(ty == 2u64 || ty == 3u64 || ty == 6u64 || ty == 7u64 || ty == 0x19u64 || ty == 0x1Bu64 || ty == 0x1Eu64) }
+  else { false }
+law frame_table(ty: U64, pt: U64): frameAllowed(ty, pt) == frameSpec(ty, pt)
+  proof by bv
+law frame_eliciting(ty: U64): ackEliciting(ty)
+  == (ty <= 0x1Eu64 && !(ty == 0u64 || ty == 2u64 || ty == 3u64 || ty == 0x1Cu64 || ty == 0x1Du64))
+  proof by bv
+
+// ---- recovery (RFC 9002) ---------------------------------------------------------------------------------
+
+law rtt_smooth_bounds(s: U64, a: U64): !(s <= RTT_MAX && a <= RTT_MAX)
+  || (rttSmooth(s, a) <= maxU(s, a) && rttSmooth(s, a) +% 2u64 >= minU(s, a))
+  proof by bv
+law rtt_var_bounds(v: U64, s: U64, a: U64): !(v <= RTT_MAX && s <= RTT_MAX && a <= RTT_MAX)
+  || rttVar(v, s, a) <= maxU(v, maxU(s, a))
+  proof by bv
+// the adjusted sample is never below min_rtt nor above the sample
+law rtt_adjust_bounds(l: U64, m: U64, d: U64): !(l <= RTT_MAX && d <= RTT_MAX && m <= l)
+  || (rttAdjust(l, m, d) >= m && rttAdjust(l, m, d) <= l)
+  proof by bv
+law loss_delay_bounds(l: U64, s: U64): !(l <= RTT_MAX && s <= RTT_MAX)
+  || (lossDelay(l, s) >= GRANULARITY && lossDelay(l, s) >= l && lossDelay(l, s) >= s && lossDelay(l, s) <= 2u64 *% RTT_MAX)
+  proof by bv
+law pto_bounds(s: U64, v: U64): !(s <= RTT_MAX && v <= RTT_MAX)
+  || (ptoBase(s, v) >= s +% GRANULARITY && ptoBase(s, v) >= s +% 4u64 *% v)
+  proof by bv
+// nothing above the largest acknowledged is lost; nothing within the packet threshold is lost
+// before its time; and a packet once lost stays lost as time passes and acknowledgments come
+law lost_only_below(pn: U64, sent: U64, l: U64, now: U64, d: U64): pn <= l || !isLost(pn, sent, l, now, d)
+  proof by bv
+law lost_not_early(pn: U64, sent: U64, l: U64, now: U64, d: U64): !(pn <= l && l -% pn < 3u64 && sent <= now && now -% sent < d)
+  || !isLost(pn, sent, l, now, d)
+  proof by bv
+law lost_by_packets(pn: U64, sent: U64, l: U64, now: U64, d: U64): !(pn <= l && l -% pn >= 3u64) || isLost(pn, sent, l, now, d)
+  proof by bv
+law lost_monotone(pn: U64, sent: U64, l: U64, l2: U64, now: U64, now2: U64, d: U64): !(l <= l2 && now <= now2 && isLost(pn, sent, l, now, d))
+  || isLost(pn, sent, l2, now2, d)
+  proof by bv
+
+// ---- AES --------------------------------------------------------------------------------------------------
+
+inline fun xtime(a: U64): U64 = ((a << 1) & 255u64) ^ (if ((a & 128u64) != 0u64) { 0x1Bu64 } else { 0u64 })
+inline fun gbit(a: U64, b: U64, i: U64): U64 = a & (0u64 -% ((b >> i) & 1u64))
+fun gmul(a: U64, b: U64): U64 {
+  val a1 = xtime(a)
+  val a2 = xtime(a1)
+  val a3 = xtime(a2)
+  val a4 = xtime(a3)
+  val a5 = xtime(a4)
+  val a6 = xtime(a5)
+  val a7 = xtime(a6)
+  gbit(a, b, 0u64) ^ gbit(a1, b, 1u64) ^ gbit(a2, b, 2u64) ^ gbit(a3, b, 3u64)
+    ^ gbit(a4, b, 4u64) ^ gbit(a5, b, 5u64) ^ gbit(a6, b, 6u64) ^ gbit(a7, b, 7u64)
+}
+inline fun rotl8(x: U64, k: U64): U64 = ((x << k) | (x >> (8u64 -% k))) & 255u64
+// FIPS 197's affine map without its constant, and its inverse
+inline fun invAffine(y: U64): U64 = rotl8(y, 1u64) ^ rotl8(y, 3u64) ^ rotl8(y, 6u64)
+fun lane(x: U64, k: U64): U64 = (x >> ((8u64 *% k) & 63u64)) & 255u64
+fun sboxPub(x: U64): U64 = declassify(sboxWord(x))
+fun transposePub(x: U64): U64 = declassify(transpose8(x))
+inline fun sboxRight(a: U64, y: U64): Bool =
+  if (a == 0u64) { y == 0x63u64 } else { gmul(a, invAffine(y ^ 0x63u64)) == 1u64 }
+// the circuit is the S-box on every byte value in every lane (undoing the affine map leaves the
+// inverse in GF(2^8), 0 for 0); the eight lanes of each word hold different values
+fun sboxOk(lo: U64, hi: U64): Bool {
+  var ok = true
+  for (x in lo until hi) {
+    var w = 0u64
+    for (k in 0u64 until 8u64) { w = w | (((x +% 37u64 *% k) & 255u64) << ((8u64 *% k) & 63u64)) }
+    val y = sboxPub(w)
+    for (k in 0u64 until 8u64) { if (!sboxRight((x +% 37u64 *% k) & 255u64, lane(y, k))) { ok = false } }
+  }
+  ok
+}
+law sbox_0(): sboxOk(0u64, 64u64)
+  proof by decide
+law sbox_1(): sboxOk(64u64, 128u64)
+  proof by decide
+law sbox_2(): sboxOk(128u64, 192u64)
+  proof by decide
+law sbox_3(): sboxOk(192u64, 256u64)
+  proof by decide
+law transpose_involution(x: U64): transposePub(transposePub(x)) == x
+  proof by bv
+
+// ---- HTTP/3 (RFC 9114) -------------------------------------------------------------------------------------
+
+fun nameSpec(c: U64): Bool = (c >= 97u64 && c <= 122u64) || (c >= 48u64 && c <= 57u64) || c == 33u64 || c == 35u64
+  || c == 36u64 || c == 37u64 || c == 38u64 || c == 39u64 || c == 42u64 || c == 43u64 || c == 45u64 || c == 46u64
+  || c == 94u64 || c == 95u64 || c == 96u64 || c == 124u64 || c == 126u64
+law field_name_bytes(c: U64): nameByte(c) == nameSpec(c)
+  proof by bv
+law h3_settings_first(ty: U64): h3Allowed(ty, H3S_CONTROL_START) == (ty == H3_SETTINGS)
+  proof by bv
+law h3_settings_once(ty: U64, s: U64): !(ty == H3_SETTINGS && s != H3S_CONTROL_START) || !h3Allowed(ty, s)
+  proof by bv
+law h3_no_http2(ty: U64, s: U64): !h3Reserved(ty) || !h3Allowed(ty, s)
+  proof by bv
+law h3_unknown_ignored(ty: U64, s: U64): !(ty > 13u64 && (s == H3S_REQUEST || s == H3S_PUSH || s == H3S_CONTROL)) || h3Allowed(ty, s)
+  proof by bv
+
+// ---- the QPACK static table (RFC 9204 appendix A) -----------------------------------------------------------
+
+// every entry lies inside the data, with the room a 64-byte copy needs
+fun staticBounds(): Bool {
+  var ok = true
+  for (i in 0u64 until 99u64) {
+    val no = QS_NOFF[i].toU64()
+    val vo = QS_VOFF[i].toU64()
+    if (no > 1344u64 || vo > 1344u64 || QS_NLEN[i].toU64() > 64u64 || QS_VLEN[i].toU64() > 64u64) { ok = false }
+  }
+  ok
+}
+law static_bounds(): staticBounds()
+  proof by decide
+// the encoder finds every entry by its own name and value
+fun staticFinds(lo: U64, hi: U64): Bool {
+  var ok = true
+  for (i in lo until hi) {
+    val (j, w) = staticFind(QS_DATA, QS_NOFF[i].toU64(), QS_NLEN[i].toU64(), QS_VOFF[i].toU64(), QS_VLEN[i].toU64())
+    if (j != i || w != 1u64) { ok = false }
+  }
+  ok
+}
+law static_find_0(): staticFinds(0u64, 25u64)
+  proof by decide
+law static_find_1(): staticFinds(25u64, 50u64)
+  proof by decide
+law static_find_2(): staticFinds(50u64, 75u64)
+  proof by decide
+law static_find_3(): staticFinds(75u64, 99u64)
+  proof by decide
+
+// ---- QPACK prefix integers (RFC 9204 section 4.1.1) -----------------------------------------------------------
+//
+// For each prefix size QPACK uses here (8, 7, 6, 4, 3) and every value v below 2^32, by the
+// length K of its encoding: v below the prefix's mask is the one byte v (K = 1); otherwise r = v -
+// mask lies in [2^(7(K-2)), 2^(7(K-1))) (K = 2 .. 6), and
+//   int_enc_K: the encoder's word is intWordK(v, n), the K bytes the RFC prescribes, and
+//              intLen says K;
+//   int_dec_K: the decoder reads intWordK(v, n) back as v, with length K, whatever bytes
+//              follow (t) and whatever the first byte's other bits are (f).
+// Together: decoding the encoding gives the value and the length.
+
+inline fun inClass(v: U64, n: U64, lo: U64, hi: U64): Bool =
+  v >= prefixMask(n) && (v -% prefixMask(n)) >= lo && (v -% prefixMask(n)) < hi && v < 0x1_0000_0000u64
+
+fun intWord2(v: U64, n: U64): U64 {
+  val r = v -% prefixMask(n)
+  prefixMask(n)
+    | ((r & 127u64) << 8)
+}
+fun intWord3(v: U64, n: U64): U64 {
+  val r = v -% prefixMask(n)
+  prefixMask(n)
+    | (((r & 127u64) | 128u64) << 8)
+    | (((r >> 7) & 127u64) << 16)
+}
+fun intWord4(v: U64, n: U64): U64 {
+  val r = v -% prefixMask(n)
+  prefixMask(n)
+    | (((r & 127u64) | 128u64) << 8)
+    | ((((r >> 7) & 127u64) | 128u64) << 16)
+    | (((r >> 14) & 127u64) << 24)
+}
+fun intWord5(v: U64, n: U64): U64 {
+  val r = v -% prefixMask(n)
+  prefixMask(n)
+    | (((r & 127u64) | 128u64) << 8)
+    | ((((r >> 7) & 127u64) | 128u64) << 16)
+    | ((((r >> 14) & 127u64) | 128u64) << 24)
+    | (((r >> 21) & 127u64) << 32)
+}
+fun intWord6(v: U64, n: U64): U64 {
+  val r = v -% prefixMask(n)
+  prefixMask(n)
+    | (((r & 127u64) | 128u64) << 8)
+    | ((((r >> 7) & 127u64) | 128u64) << 16)
+    | ((((r >> 14) & 127u64) | 128u64) << 24)
+    | ((((r >> 21) & 127u64) | 128u64) << 32)
+    | (((r >> 28) & 127u64) << 40)
+}
+
+law int_enc_3_1(v: U64): v >= prefixMask(3u64) || (intEncodeWord(v, 3u64) == v && intLen(v, 3u64) == 1u64)
+  proof by bv
+law int_dec_3_1(v: U64, t: U64): v >= prefixMask(3u64) || intDecodeWord(v | (t << 3u64), 3u64) == (v | (1u64 << 56))
+  proof by bv
+law int_enc_3_2(v: U64): !inClass(v, 3u64, 0u64, 0x80u64)
+  || (intEncodeWord(v, 3u64) == intWord2(v, 3u64) && intLen(v, 3u64) == 2u64)
+  proof by bv
+law int_dec_3_2(v: U64, t: U64, f: U64): !inClass(v, 3u64, 0u64, 0x80u64)
+  || intDecodeWord(intWord2(v, 3u64) | (t << 16u64) | ((f << 3u64) & 255u64), 3u64) == (v | (2u64 << 56))
+  proof by bv
+law int_enc_3_3(v: U64): !inClass(v, 3u64, 0x80u64, 0x4000u64)
+  || (intEncodeWord(v, 3u64) == intWord3(v, 3u64) && intLen(v, 3u64) == 3u64)
+  proof by bv
+law int_dec_3_3(v: U64, t: U64, f: U64): !inClass(v, 3u64, 0x80u64, 0x4000u64)
+  || intDecodeWord(intWord3(v, 3u64) | (t << 24u64) | ((f << 3u64) & 255u64), 3u64) == (v | (3u64 << 56))
+  proof by bv
+law int_enc_3_4(v: U64): !inClass(v, 3u64, 0x4000u64, 0x200000u64)
+  || (intEncodeWord(v, 3u64) == intWord4(v, 3u64) && intLen(v, 3u64) == 4u64)
+  proof by bv
+law int_dec_3_4(v: U64, t: U64, f: U64): !inClass(v, 3u64, 0x4000u64, 0x200000u64)
+  || intDecodeWord(intWord4(v, 3u64) | (t << 32u64) | ((f << 3u64) & 255u64), 3u64) == (v | (4u64 << 56))
+  proof by bv
+law int_enc_3_5(v: U64): !inClass(v, 3u64, 0x200000u64, 0x10000000u64)
+  || (intEncodeWord(v, 3u64) == intWord5(v, 3u64) && intLen(v, 3u64) == 5u64)
+  proof by bv
+law int_dec_3_5(v: U64, t: U64, f: U64): !inClass(v, 3u64, 0x200000u64, 0x10000000u64)
+  || intDecodeWord(intWord5(v, 3u64) | (t << 40u64) | ((f << 3u64) & 255u64), 3u64) == (v | (5u64 << 56))
+  proof by bv
+law int_enc_3_6(v: U64): !inClass(v, 3u64, 0x10000000u64, 0x100000000u64)
+  || (intEncodeWord(v, 3u64) == intWord6(v, 3u64) && intLen(v, 3u64) == 6u64)
+  proof by bv
+law int_dec_3_6(v: U64, t: U64, f: U64): !inClass(v, 3u64, 0x10000000u64, 0x100000000u64)
+  || intDecodeWord(intWord6(v, 3u64) | (t << 48u64) | ((f << 3u64) & 255u64), 3u64) == (v | (6u64 << 56))
+  proof by bv
+law int_enc_4_1(v: U64): v >= prefixMask(4u64) || (intEncodeWord(v, 4u64) == v && intLen(v, 4u64) == 1u64)
+  proof by bv
+law int_dec_4_1(v: U64, t: U64): v >= prefixMask(4u64) || intDecodeWord(v | (t << 4u64), 4u64) == (v | (1u64 << 56))
+  proof by bv
+law int_enc_4_2(v: U64): !inClass(v, 4u64, 0u64, 0x80u64)
+  || (intEncodeWord(v, 4u64) == intWord2(v, 4u64) && intLen(v, 4u64) == 2u64)
+  proof by bv
+law int_dec_4_2(v: U64, t: U64, f: U64): !inClass(v, 4u64, 0u64, 0x80u64)
+  || intDecodeWord(intWord2(v, 4u64) | (t << 16u64) | ((f << 4u64) & 255u64), 4u64) == (v | (2u64 << 56))
+  proof by bv
+law int_enc_4_3(v: U64): !inClass(v, 4u64, 0x80u64, 0x4000u64)
+  || (intEncodeWord(v, 4u64) == intWord3(v, 4u64) && intLen(v, 4u64) == 3u64)
+  proof by bv
+law int_dec_4_3(v: U64, t: U64, f: U64): !inClass(v, 4u64, 0x80u64, 0x4000u64)
+  || intDecodeWord(intWord3(v, 4u64) | (t << 24u64) | ((f << 4u64) & 255u64), 4u64) == (v | (3u64 << 56))
+  proof by bv
+law int_enc_4_4(v: U64): !inClass(v, 4u64, 0x4000u64, 0x200000u64)
+  || (intEncodeWord(v, 4u64) == intWord4(v, 4u64) && intLen(v, 4u64) == 4u64)
+  proof by bv
+law int_dec_4_4(v: U64, t: U64, f: U64): !inClass(v, 4u64, 0x4000u64, 0x200000u64)
+  || intDecodeWord(intWord4(v, 4u64) | (t << 32u64) | ((f << 4u64) & 255u64), 4u64) == (v | (4u64 << 56))
+  proof by bv
+law int_enc_4_5(v: U64): !inClass(v, 4u64, 0x200000u64, 0x10000000u64)
+  || (intEncodeWord(v, 4u64) == intWord5(v, 4u64) && intLen(v, 4u64) == 5u64)
+  proof by bv
+law int_dec_4_5(v: U64, t: U64, f: U64): !inClass(v, 4u64, 0x200000u64, 0x10000000u64)
+  || intDecodeWord(intWord5(v, 4u64) | (t << 40u64) | ((f << 4u64) & 255u64), 4u64) == (v | (5u64 << 56))
+  proof by bv
+law int_enc_4_6(v: U64): !inClass(v, 4u64, 0x10000000u64, 0x100000000u64)
+  || (intEncodeWord(v, 4u64) == intWord6(v, 4u64) && intLen(v, 4u64) == 6u64)
+  proof by bv
+law int_dec_4_6(v: U64, t: U64, f: U64): !inClass(v, 4u64, 0x10000000u64, 0x100000000u64)
+  || intDecodeWord(intWord6(v, 4u64) | (t << 48u64) | ((f << 4u64) & 255u64), 4u64) == (v | (6u64 << 56))
+  proof by bv
+law int_enc_6_1(v: U64): v >= prefixMask(6u64) || (intEncodeWord(v, 6u64) == v && intLen(v, 6u64) == 1u64)
+  proof by bv
+law int_dec_6_1(v: U64, t: U64): v >= prefixMask(6u64) || intDecodeWord(v | (t << 6u64), 6u64) == (v | (1u64 << 56))
+  proof by bv
+law int_enc_6_2(v: U64): !inClass(v, 6u64, 0u64, 0x80u64)
+  || (intEncodeWord(v, 6u64) == intWord2(v, 6u64) && intLen(v, 6u64) == 2u64)
+  proof by bv
+law int_dec_6_2(v: U64, t: U64, f: U64): !inClass(v, 6u64, 0u64, 0x80u64)
+  || intDecodeWord(intWord2(v, 6u64) | (t << 16u64) | ((f << 6u64) & 255u64), 6u64) == (v | (2u64 << 56))
+  proof by bv
+law int_enc_6_3(v: U64): !inClass(v, 6u64, 0x80u64, 0x4000u64)
+  || (intEncodeWord(v, 6u64) == intWord3(v, 6u64) && intLen(v, 6u64) == 3u64)
+  proof by bv
+law int_dec_6_3(v: U64, t: U64, f: U64): !inClass(v, 6u64, 0x80u64, 0x4000u64)
+  || intDecodeWord(intWord3(v, 6u64) | (t << 24u64) | ((f << 6u64) & 255u64), 6u64) == (v | (3u64 << 56))
+  proof by bv
+law int_enc_6_4(v: U64): !inClass(v, 6u64, 0x4000u64, 0x200000u64)
+  || (intEncodeWord(v, 6u64) == intWord4(v, 6u64) && intLen(v, 6u64) == 4u64)
+  proof by bv
+law int_dec_6_4(v: U64, t: U64, f: U64): !inClass(v, 6u64, 0x4000u64, 0x200000u64)
+  || intDecodeWord(intWord4(v, 6u64) | (t << 32u64) | ((f << 6u64) & 255u64), 6u64) == (v | (4u64 << 56))
+  proof by bv
+law int_enc_6_5(v: U64): !inClass(v, 6u64, 0x200000u64, 0x10000000u64)
+  || (intEncodeWord(v, 6u64) == intWord5(v, 6u64) && intLen(v, 6u64) == 5u64)
+  proof by bv
+law int_dec_6_5(v: U64, t: U64, f: U64): !inClass(v, 6u64, 0x200000u64, 0x10000000u64)
+  || intDecodeWord(intWord5(v, 6u64) | (t << 40u64) | ((f << 6u64) & 255u64), 6u64) == (v | (5u64 << 56))
+  proof by bv
+law int_enc_6_6(v: U64): !inClass(v, 6u64, 0x10000000u64, 0x100000000u64)
+  || (intEncodeWord(v, 6u64) == intWord6(v, 6u64) && intLen(v, 6u64) == 6u64)
+  proof by bv
+law int_dec_6_6(v: U64, t: U64, f: U64): !inClass(v, 6u64, 0x10000000u64, 0x100000000u64)
+  || intDecodeWord(intWord6(v, 6u64) | (t << 48u64) | ((f << 6u64) & 255u64), 6u64) == (v | (6u64 << 56))
+  proof by bv
+law int_enc_7_1(v: U64): v >= prefixMask(7u64) || (intEncodeWord(v, 7u64) == v && intLen(v, 7u64) == 1u64)
+  proof by bv
+law int_dec_7_1(v: U64, t: U64): v >= prefixMask(7u64) || intDecodeWord(v | (t << 7u64), 7u64) == (v | (1u64 << 56))
+  proof by bv
+law int_enc_7_2(v: U64): !inClass(v, 7u64, 0u64, 0x80u64)
+  || (intEncodeWord(v, 7u64) == intWord2(v, 7u64) && intLen(v, 7u64) == 2u64)
+  proof by bv
+law int_dec_7_2(v: U64, t: U64, f: U64): !inClass(v, 7u64, 0u64, 0x80u64)
+  || intDecodeWord(intWord2(v, 7u64) | (t << 16u64) | ((f << 7u64) & 255u64), 7u64) == (v | (2u64 << 56))
+  proof by bv
+law int_enc_7_3(v: U64): !inClass(v, 7u64, 0x80u64, 0x4000u64)
+  || (intEncodeWord(v, 7u64) == intWord3(v, 7u64) && intLen(v, 7u64) == 3u64)
+  proof by bv
+law int_dec_7_3(v: U64, t: U64, f: U64): !inClass(v, 7u64, 0x80u64, 0x4000u64)
+  || intDecodeWord(intWord3(v, 7u64) | (t << 24u64) | ((f << 7u64) & 255u64), 7u64) == (v | (3u64 << 56))
+  proof by bv
+law int_enc_7_4(v: U64): !inClass(v, 7u64, 0x4000u64, 0x200000u64)
+  || (intEncodeWord(v, 7u64) == intWord4(v, 7u64) && intLen(v, 7u64) == 4u64)
+  proof by bv
+law int_dec_7_4(v: U64, t: U64, f: U64): !inClass(v, 7u64, 0x4000u64, 0x200000u64)
+  || intDecodeWord(intWord4(v, 7u64) | (t << 32u64) | ((f << 7u64) & 255u64), 7u64) == (v | (4u64 << 56))
+  proof by bv
+law int_enc_7_5(v: U64): !inClass(v, 7u64, 0x200000u64, 0x10000000u64)
+  || (intEncodeWord(v, 7u64) == intWord5(v, 7u64) && intLen(v, 7u64) == 5u64)
+  proof by bv
+law int_dec_7_5(v: U64, t: U64, f: U64): !inClass(v, 7u64, 0x200000u64, 0x10000000u64)
+  || intDecodeWord(intWord5(v, 7u64) | (t << 40u64) | ((f << 7u64) & 255u64), 7u64) == (v | (5u64 << 56))
+  proof by bv
+law int_enc_7_6(v: U64): !inClass(v, 7u64, 0x10000000u64, 0x100000000u64)
+  || (intEncodeWord(v, 7u64) == intWord6(v, 7u64) && intLen(v, 7u64) == 6u64)
+  proof by bv
+law int_dec_7_6(v: U64, t: U64, f: U64): !inClass(v, 7u64, 0x10000000u64, 0x100000000u64)
+  || intDecodeWord(intWord6(v, 7u64) | (t << 48u64) | ((f << 7u64) & 255u64), 7u64) == (v | (6u64 << 56))
+  proof by bv
+law int_enc_8_1(v: U64): v >= prefixMask(8u64) || (intEncodeWord(v, 8u64) == v && intLen(v, 8u64) == 1u64)
+  proof by bv
+law int_dec_8_1(v: U64, t: U64): v >= prefixMask(8u64) || intDecodeWord(v | (t << 8u64), 8u64) == (v | (1u64 << 56))
+  proof by bv
+law int_enc_8_2(v: U64): !inClass(v, 8u64, 0u64, 0x80u64)
+  || (intEncodeWord(v, 8u64) == intWord2(v, 8u64) && intLen(v, 8u64) == 2u64)
+  proof by bv
+law int_dec_8_2(v: U64, t: U64, f: U64): !inClass(v, 8u64, 0u64, 0x80u64)
+  || intDecodeWord(intWord2(v, 8u64) | (t << 16u64) | 0u64, 8u64) == (v | (2u64 << 56))
+  proof by bv
+law int_enc_8_3(v: U64): !inClass(v, 8u64, 0x80u64, 0x4000u64)
+  || (intEncodeWord(v, 8u64) == intWord3(v, 8u64) && intLen(v, 8u64) == 3u64)
+  proof by bv
+law int_dec_8_3(v: U64, t: U64, f: U64): !inClass(v, 8u64, 0x80u64, 0x4000u64)
+  || intDecodeWord(intWord3(v, 8u64) | (t << 24u64) | 0u64, 8u64) == (v | (3u64 << 56))
+  proof by bv
+law int_enc_8_4(v: U64): !inClass(v, 8u64, 0x4000u64, 0x200000u64)
+  || (intEncodeWord(v, 8u64) == intWord4(v, 8u64) && intLen(v, 8u64) == 4u64)
+  proof by bv
+law int_dec_8_4(v: U64, t: U64, f: U64): !inClass(v, 8u64, 0x4000u64, 0x200000u64)
+  || intDecodeWord(intWord4(v, 8u64) | (t << 32u64) | 0u64, 8u64) == (v | (4u64 << 56))
+  proof by bv
+law int_enc_8_5(v: U64): !inClass(v, 8u64, 0x200000u64, 0x10000000u64)
+  || (intEncodeWord(v, 8u64) == intWord5(v, 8u64) && intLen(v, 8u64) == 5u64)
+  proof by bv
+law int_dec_8_5(v: U64, t: U64, f: U64): !inClass(v, 8u64, 0x200000u64, 0x10000000u64)
+  || intDecodeWord(intWord5(v, 8u64) | (t << 40u64) | 0u64, 8u64) == (v | (5u64 << 56))
+  proof by bv
+law int_enc_8_6(v: U64): !inClass(v, 8u64, 0x10000000u64, 0x100000000u64)
+  || (intEncodeWord(v, 8u64) == intWord6(v, 8u64) && intLen(v, 8u64) == 6u64)
+  proof by bv
+law int_dec_8_6(v: U64, t: U64, f: U64): !inClass(v, 8u64, 0x10000000u64, 0x100000000u64)
+  || intDecodeWord(intWord6(v, 8u64) | (t << 48u64) | 0u64, 8u64) == (v | (6u64 << 56))
   proof by bv

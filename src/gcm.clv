@@ -88,7 +88,7 @@ fun ghashBytes(y0: Secret<Vec<U64, 2>>, t: &Array<Secret<U64>, 32>, b: &Bytes): 
   y
 }
 
-// s[0 .. 16) = the eight counter blocks nonce || ctr + 0 .. 7, encrypted
+// s = the counter blocks nonce || ctr, ctr + 1, .. encrypted: 8 of them, or 16
 private inline fun ctr8(s: &mut Array<Secret<U64>, 16>, rk: &Array<Secret<U64>, 176>, n0: Secret<U64>,
   n1: Secret<U64>, ctr: U32) {
   for (j in 0u64 until 8u64) {
@@ -97,22 +97,30 @@ private inline fun ctr8(s: &mut Array<Secret<U64>, 16>, rk: &Array<Secret<U64>, 
   }
   aes8(s, rk)
 }
+private inline fun ctr16(s: &mut Array<Secret<U64>, 32>, rk: &Array<Secret<U64>, 176>, n0: Secret<U64>,
+  n1: Secret<U64>, ctr: U32) {
+  for (j in 0u64 until 16u64) {
+    s[2u64 * j] = n0
+    s[2u64 * j + 1u64] = n1 | (byteSwap(ctr +% j.truncU32()).toU64() << 32)
+  }
+  aes16(s, rk)
+}
 
-// out = inp ^ keystream, from word 2 skip of s: up to 128 - 16 skip bytes
-private fun xorKs(out: &mut Bytes, inp: &Bytes, s: &Array<Secret<U64>, 16>, skip: U64) {
+// out = inp ^ keystream, from block `skip` of s: up to 256 - 16 skip bytes
+private fun xorKs(out: &mut Bytes, inp: &Bytes, s: &Array<Secret<U64>, 32>, skip: U64) {
   val n = if (inp.len < out.len) { inp.len } else { out.len }
-  val room = 8u64 -% skip
+  val room = 16u64 -% skip
   val full = if (n / 16u64 < room) { n / 16u64 } else { room }
   for (j in 0u64 until full) {
     val o = 16u64 *% j
     val w = 2u64 *% (skip +% j)
-    if (w <= 14u64 && o <= out.len && out.len - o >= 16u64 && o <= inp.len && inp.len - o >= 16u64) {
+    if (w <= 30u64 && o <= out.len && out.len - o >= 16u64 && o <= inp.len && inp.len - o >= 16u64) {
       declassify(Vec<U64, 2>.loadLe(inp, o) ^ Vec<U64, 2>.load(s, w)).storeLe(out, o)
     }
   }
   val o = 16u64 *% full
   val w = 2u64 *% (skip +% full)
-  if (o < n && w <= 14u64) {
+  if (o < n && w <= 30u64) {
     for (j in 0u64 until 16u64) {
       if (o + j < n && o + j < out.len && o + j < inp.len) {
         val kb = (s[w + j / 8u64] >> (8u64 * (j % 8u64))).truncU8()
@@ -124,19 +132,20 @@ private fun xorKs(out: &mut Bytes, inp: &Bytes, s: &Array<Secret<U64>, 16>, skip
 
 // CTR over inp from counter 2 on, into out (the same length); returns E(nonce || 1)
 private fun gcmCtr(out: &mut Bytes, inp: &Bytes, rk: &Array<Secret<U64>, 176>, n0: Secret<U64>, n1: Secret<U64>): (Secret<U64>, Secret<U64>) {
-  var s: Array<Secret<U64>, 16> = [0u64; 16]
-  ctr8(s, rk, n0, n1, 1u32)
+  var s: Array<Secret<U64>, 32> = [0u64; 32]
+  val n = if (inp.len < out.len) { inp.len } else { out.len }
+  if (n <= 112u64) { ctr8(s.sub(0u64, 16u64), rk, n0, n1, 1u32) } else { ctr16(s, rk, n0, n1, 1u32) }
   val m0 = s[0]
   val m1 = s[1]
-  val n = if (inp.len < out.len) { inp.len } else { out.len }
-  val head = if (n < 112u64) { n } else { 112u64 }
+  val head = if (n < 240u64) { n } else { 240u64 }
   xorKs(out.sub(0u64, head), inp.sub(0u64, head), s, 1u64)
-  val batches = (n -% head +% 127u64) / 128u64
+  val batches = (n -% head +% 255u64) / 256u64
   for (i in 0u64 until batches) {
-    val at = 112u64 +% 128u64 *% i
+    val at = 240u64 +% 256u64 *% i
     if (at <= out.len && at <= inp.len && at <= n) {
-      val len = if (n - at < 128u64) { n - at } else { 128u64 }
-      ctr8(s, rk, n0, n1, 9u32 +% 8u32 *% i.truncU32())
+      val len = if (n - at < 256u64) { n - at } else { 256u64 }
+      val ctr = 17u32 +% 16u32 *% i.truncU32()
+      if (len <= 128u64) { ctr8(s.sub(0u64, 16u64), rk, n0, n1, ctr) } else { ctr16(s, rk, n0, n1, ctr) }
       if (len <= out.len - at && len <= inp.len - at) {
         xorKs(out.sub(at, len), inp.sub(at, len), s, 0u64)
       }

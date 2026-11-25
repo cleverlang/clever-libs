@@ -15,9 +15,9 @@ inline fun decodePn(largest: U64, truncated: U64, n: U64): U64 {
   val win = pnWin(n)
   val hwin = win >> 1
   val candidate = (expected & ~(win -% 1u64)) | truncated
-  if (candidate +% hwin <= expected && candidate < 0x4000_0000_0000_0000u64 -% win) { return candidate +% win }
-  if (candidate > expected +% hwin && candidate >= win) { return candidate -% win }
-  candidate
+  if (candidate +% hwin <= expected && candidate < 0x4000_0000_0000_0000u64 -% win) { candidate +% win }
+  else if (candidate > expected +% hwin && candidate >= win) { candidate -% win }
+  else { candidate }
 }
 
 // The bytes to encode pn in so that a peer that has processed `acked` or anything later up to
@@ -42,11 +42,17 @@ inline fun hpFirst(b0: U64, mask: U64): U64 =
 // one) with the first n of them masked by mask bytes 1 .. n (`mask`: its 5 bytes, little-endian)
 inline fun hpPn(w: U64, mask: U64, n: U64): U64 = w ^ ((mask >> 8) & (pnWin(n) -% 1u64))
 
+// the low four bytes of x reversed (and eight: the kernel has no byteSwap; clang sees a rev)
+inline fun swap32(x: U64): U64 =
+  ((x & 255u64) << 24) | ((x & 0xFF00u64) << 8) | ((x >> 8) & 0xFF00u64) | ((x >> 24) & 255u64)
+inline fun swap64(x: U64): U64 = (swap32(x) << 32) | swap32(x >> 32)
+
 // The n packet number bytes of w (little-endian word, first byte lowest) as a number
 inline fun pnOfWord(w: U64, n: U64): U64 =
-  byteSwap(w << 32) >> ((32u64 -% 8u64 *% n) & 63u64)
+  swap32(w) >> ((32u64 -% 8u64 *% n) & 63u64)
 // and back: the n bytes of a truncated packet number, first byte lowest
-inline fun pnWordOf(t: U64, n: U64): U64 = byteSwap(t << ((32u64 -% 8u64 *% n) & 63u64)) >> 32
+inline fun pnWordOf(t: U64, n: U64): U64 =
+  swap32(t << ((32u64 -% 8u64 *% n) & 63u64))
 
 // the AES-ECB or ChaCha20 mask of a 16-byte sample (two little-endian words): 5 bytes
 fun hpMask(ks: &Array<Secret<U64>, 416>, alg: U64, s0: U64, s1: U64): U64 {
@@ -64,8 +70,8 @@ fun hpMask(ks: &Array<Secret<U64>, 416>, alg: U64, s0: U64, s1: U64): U64 {
 // ---- the nonce -----------------------------------------------------------------------------------
 
 // the IV's 12 bytes (two words) xor the packet number, right-aligned big-endian
-inline fun nonce0(iv0: Secret<U64>, pn: U64): Secret<U64> = iv0 ^ ((byteSwap(pn) & 0xFFFF_FFFFu64) << 32)
-inline fun nonce1(iv1: Secret<U64>, pn: U64): Secret<U64> = iv1 ^ (byteSwap(pn) >> 32)
+inline fun nonce0(iv0: Secret<U64>, pn: U64): Secret<U64> = iv0 ^ ((swap64(pn) & 0xFFFF_FFFFu64) << 32)
+inline fun nonce1(iv1: Secret<U64>, pn: U64): Secret<U64> = iv1 ^ (swap64(pn) >> 32)
 
 // ---- protect -------------------------------------------------------------------------------------
 

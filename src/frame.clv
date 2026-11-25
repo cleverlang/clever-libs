@@ -1,0 +1,433 @@
+package quic
+
+// Frames (RFC 9000 sections 12.4 and 19), every type 0x00 .. 0x1e. A decoded frame is a record
+// of 8 words; offsets are into the payload the frame came from, ranges into a caller's array:
+//
+//   type                      1            2           3          4            5      6     7
+//   0x00 PADDING (a run)      bytes
+//   0x01 PING
+//   0x02, 0x03 ACK            largest      ack delay   ranges     range index  ECT0   ECT1  CE
+//   0x04 RESET_STREAM         stream id    error code  final size
+//   0x05 STOP_SENDING         stream id    error code
+//   0x06 CRYPTO               -            offset      data at    data length
+//   0x07 NEW_TOKEN            -            -           token at   token length
+//   0x08 .. 0x0f STREAM       stream id    offset      data at    data length  FIN
+//   0x10 MAX_DATA             maximum
+//   0x11 MAX_STREAM_DATA      stream id    maximum
+//   0x12, 0x13 MAX_STREAMS    maximum
+//   0x14 DATA_BLOCKED         limit
+//   0x15 STREAM_DATA_BLOCKED  stream id    limit
+//   0x16, 0x17 STREAMS_BLOCKED  limit
+//   0x18 NEW_CONNECTION_ID    sequence     retire prior to  CID at  CID length  token at
+//   0x19 RETIRE_CONNECTION_ID sequence
+//   0x1a, 0x1b PATH_*         -            -           data at (8 bytes)
+//   0x1c, 0x1d CONNECTION_CLOSE  error     frame type  reason at  reason length
+//   0x1e HANDSHAKE_DONE
+//
+// ACK ranges are pairs (smallest, largest), from the largest packet number down, at index
+// 2 * (range index) on.
+
+// ---- which frames a packet type may carry (section 12.4, table 3 and the note after it) ------
+
+const FRAMES_IH: U64 = 0x1000_004Fu64       // 0x00 .. 0x03, 0x06, 0x1c
+const FRAMES_0RTT: U64 = 0x35FF_FF33u64     // all but ACK, CRYPTO, NEW_TOKEN, RETIRE_CONNECTION_ID, PATH_RESPONSE, HANDSHAKE_DONE
+const FRAMES_1RTT: U64 = 0x7FFF_FFFFu64
+const NOT_ELICITING: U64 = 0x3000_000Du64   // PADDING, ACK, CONNECTION_CLOSE
+
+inline fun frameMask(pt: U64): U64 =
+  if (pt == PT_1RTT) { FRAMES_1RTT } else if (pt == PT_0RTT) { FRAMES_0RTT }
+  else if (pt == PT_INITIAL || pt == PT_HANDSHAKE) { FRAMES_IH } else { 0u64 }
+
+inline fun frameAllowed(ty: U64, pt: U64): Bool = ty <= 0x1Eu64 && ((frameMask(pt) >> (ty & 63u64)) & 1u64) != 0u64
+inline fun ackEliciting(ty: U64): Bool = ty <= 0x1Eu64 && ((NOT_ELICITING >> (ty & 63u64)) & 1u64) == 0u64
+
+// ---- ACK ranges (section 19.3.1) ---------------------------------------------------------------
+
+// The range after one whose smallest number is `small`: gap and length as sent. Its largest
+// and smallest, when nothing goes below zero.
+inline fun ackNextOk(small: U64, gap: U64, len: U64): Bool = small >= 2u64 +% gap && small -% gap -% 2u64 >= len
+inline fun ackNextHi(small: U64, gap: U64): U64 = small -% gap -% 2u64
+inline fun ackNextLo(small: U64, gap: U64, len: U64): U64 = small -% gap -% 2u64 -% len
+
+// The ranges after the first, n of them, at b[i]; pairs from ranges[2 ri] on. Returns the
+// offset after them, or an error.
+private fun ackRanges(b: &Bytes, i0: U64, n: U64, low: U64, ranges: &mut Slice<U64>, ri: U64): U64 {
+  var i = i0
+  var small = low
+  var w = ri
+  for (k in 0u64 until n) {
+    var gap = 0u64
+    var len = 0u64
+    // the usual range: two one-byte varints
+    if (i <= b.len && b.len - i >= 2u64 && (b.loadLe16(i) & 0xC0C0u16) == 0u16) {
+      gap = byteAt(b, i)
+      len = byteAt(b, i +% 1u64)
+      i = i +% 2u64
+    } else {
+      val (g, j) = viRead(b, i)
+      if (isErr(g)) { return E_FRAME }
+      val (l, q) = viRead(b, j)
+      if (isErr(l)) { return E_FRAME }
+      gap = g
+      len = l
+      i = q
+    }
+    if (!ackNextOk(small, gap, len)) { return E_FRAME }
+    if (w >= ranges.len || ranges.len - w < 2u64) { return E_SPACE }
+    ranges[w] = ackNextLo(small, gap, len)
+    ranges[w + 1u64] = ackNextHi(small, gap)
+    small = ackNextLo(small, gap, len)
+    w = w +% 2u64
+  }
+  i
+}
+
+// ---- decoding --------------------------------------------------------------------------------------
+
+// the first byte at or after i that is not zero (b.len: none)
+private fun skipZeros(b: &Bytes, i0: U64): U64 {
+  var i = i0
+  while (i <= b.len && b.len - i >= 16u64) decreases (b.len - i) {
+    if (anyNonZero(Vec<U8, 16>.loadLe(b, i))) { break }
+    i = i + 16u64
+  }
+  while (i < b.len) decreases (b.len - i) {
+    if (b[i] != 0u8) { break }
+    i = i + 1u64
+  }
+  i
+}
+
+// a run of n bytes at i fits in b
+inline fun fits(b: &Bytes, i: U64, n: U64): Bool = i <= b.len && n <= b.len - i
+
+// The frame at b[i] of a packet of type pt into rec; ACK ranges from ranges[2 ri] on. Returns
+// the offset after it, or an error.
+fun frameDecode(b: &Bytes, i: U64, pt: U64, rec: &mut Array<U64, 8>, ranges: &mut Slice<U64>, ri: U64): U64 {
+  if (i >= b.len || ri > 0x1000_0000u64) { return E_ARG }
+  val ty = b[i].toU64()
+  if (ty > 0x1Eu64) {
+    // a longer type: a type of ours not in its shortest encoding, or an unknown one
+    if (ty >= 64u64) {
+      val (t, _) = viRead(b, i)
+      if (!isErr(t) && t <= 0x1Eu64) { return E_PROTOCOL }
+    }
+    return E_FRAME
+  }
+  if (!frameAllowed(ty, pt)) { return E_PROTOCOL }
+  val p = i + 1u64
+  rec[0] = ty
+  if (ty >= 8u64 && ty < 16u64) {
+    // STREAM: OFF 4, LEN 2, FIN 1
+    val (id, q0) = viRead(b, p)
+    if (isErr(id)) { return E_FRAME }
+    var q = q0
+    var off = 0u64
+    if ((ty & 4u64) != 0u64) {
+      val (o, r) = viRead(b, q)
+      if (isErr(o)) { return E_FRAME }
+      off = o
+      q = r
+    }
+    var len = b.len -% q
+    if ((ty & 2u64) != 0u64) {
+      val (l, r) = viRead(b, q)
+      if (isErr(l)) { return E_FRAME }
+      len = l
+      q = r
+    }
+    if (!fits(b, q, len) || off +% len > PN_MAX) { return E_FRAME }
+    rec[1] = id
+    rec[2] = off
+    rec[3] = q
+    rec[4] = len
+    rec[5] = ty & 1u64
+    return q +% len
+  }
+  if (ty == 2u64 || ty == 3u64) {
+    val (largest, q1) = viRead(b, p)
+    if (isErr(largest)) { return E_FRAME }
+    val (delay, q2) = viRead(b, q1)
+    if (isErr(delay)) { return E_FRAME }
+    val (count, q3) = viRead(b, q2)
+    if (isErr(count)) { return E_FRAME }
+    val (first, q4) = viRead(b, q3)
+    if (isErr(first) || first > largest) { return E_FRAME }
+    val w = 2u64 *% ri
+    if (w >= ranges.len || ranges.len - w < 2u64) { return E_SPACE }
+    ranges[w] = largest -% first
+    ranges[w + 1u64] = largest
+    // a range takes two bytes or more
+    if (count > b.len) { return E_FRAME }
+    var q = ackRanges(b, q4, count, largest -% first, ranges, w +% 2u64)
+    if (isErr(q)) { return q }
+    rec[1] = largest
+    rec[2] = delay
+    rec[3] = count +% 1u64
+    rec[4] = ri
+    rec[5] = 0u64
+    rec[6] = 0u64
+    rec[7] = 0u64
+    if (ty == 3u64) {
+      val (e0, r0) = viRead(b, q)
+      if (isErr(e0)) { return E_FRAME }
+      val (e1, r1) = viRead(b, r0)
+      if (isErr(e1)) { return E_FRAME }
+      val (ce, r2) = viRead(b, r1)
+      if (isErr(ce)) { return E_FRAME }
+      rec[5] = e0
+      rec[6] = e1
+      rec[7] = ce
+      q = r2
+    }
+    return q
+  }
+  if (ty == 0u64) {
+    val e = skipZeros(b, p)
+    rec[1] = e -% i
+    return e
+  }
+  if (ty == 1u64 || ty == 0x1Eu64) { return p }
+  if (ty == 6u64) {
+    val (off, q) = viRead(b, p)
+    if (isErr(off)) { return E_FRAME }
+    val (len, r) = viRead(b, q)
+    if (isErr(len) || !fits(b, r, len) || off +% len > PN_MAX) { return E_FRAME }
+    rec[2] = off
+    rec[3] = r
+    rec[4] = len
+    return r +% len
+  }
+  if (ty == 7u64) {
+    val (len, r) = viRead(b, p)
+    if (isErr(len) || len == 0u64 || !fits(b, r, len)) { return E_FRAME }
+    rec[3] = r
+    rec[4] = len
+    return r +% len
+  }
+  if (ty == 0x1Au64 || ty == 0x1Bu64) {
+    if (!fits(b, p, 8u64)) { return E_FRAME }
+    rec[3] = p
+    return p + 8u64
+  }
+  // the rest begin with one varint
+  val (a, q) = viRead(b, p)
+  if (isErr(a)) { return E_FRAME }
+  rec[1] = a
+  if (ty == 0x10u64 || ty == 0x14u64 || ty == 0x19u64) { return q }
+  if (ty == 0x12u64 || ty == 0x13u64 || ty == 0x16u64 || ty == 0x17u64) {
+    // a stream count above 2^60 names streams that cannot exist (sections 19.11, 19.14)
+    if (a > 0x1000_0000_0000_0000u64) { return E_FRAME }
+    return q
+  }
+  if (ty == 0x1Du64) {
+    val (len, r) = viRead(b, q)
+    if (isErr(len) || !fits(b, r, len)) { return E_FRAME }
+    rec[2] = 0u64
+    rec[3] = r
+    rec[4] = len
+    return r +% len
+  }
+  // .. and then another
+  val (c, q2) = viRead(b, q)
+  if (isErr(c)) { return E_FRAME }
+  rec[2] = c
+  if (ty == 5u64 || ty == 0x11u64 || ty == 0x15u64) { return q2 }
+  if (ty == 4u64) {
+    val (z, r) = viRead(b, q2)
+    if (isErr(z)) { return E_FRAME }
+    rec[3] = z
+    return r
+  }
+  if (ty == 0x1Cu64) {
+    val (len, r) = viRead(b, q2)
+    if (isErr(len) || !fits(b, r, len)) { return E_FRAME }
+    rec[3] = r
+    rec[4] = len
+    return r +% len
+  }
+  // 0x18 NEW_CONNECTION_ID: retire prior to is at most the sequence number (section 19.15)
+  if (c > a || q2 >= b.len) { return E_FRAME }
+  val n = byteAt(b, q2)
+  if (n < 1u64 || n > CID_MAX || !fits(b, q2 +% 1u64, n +% 16u64)) { return E_FRAME }
+  rec[3] = q2 +% 1u64
+  rec[4] = n
+  rec[5] = q2 +% 1u64 +% n
+  q2 +% 17u64 +% n
+}
+
+// Every frame of a payload: records of 8 words in recs, ranges in ranges. Returns the number
+// of frames, or an error (stop[0]: the offset of the frame that failed). stop[1]: the ranges
+// used, stop[2]: 1 when some frame elicits an acknowledgment.
+fun framesDecode(b: &Bytes, pt: U64, recs: &mut Slice<U64>, ranges: &mut Slice<U64>, stop: &mut Array<U64, 4>): U64 {
+  var i = 0u64
+  var k = 0u64
+  var ri = 0u64
+  var eliciting = 0u64
+  stop.fill(0u64)
+  // a packet with no frame (section 12.4)
+  if (b.len == 0u64) { return E_PROTOCOL }
+  for (round in 0u64 until b.len) {
+    if (i >= b.len) { break }
+    val o = 8u64 *% k
+    if (o > recs.len || recs.len - o < 8u64) { return E_SPACE }
+    val r = frameDecode(b, i, pt, recs.sub(o, 8u64), ranges, ri)
+    if (isErr(r)) {
+      stop[0] = i
+      return r
+    }
+    val ty = recs[o]
+    if (ty == 2u64 || ty == 3u64) { ri = ri +% recs[o + 3u64] }
+    if (ackEliciting(ty)) { eliciting = 1u64 }
+    i = r
+    k = k +% 1u64
+  }
+  stop[1] = ri
+  stop[2] = eliciting
+  k
+}
+
+// ---- encoding ----------------------------------------------------------------------------------------
+
+// the bytes src[at .. at + n) at out[o]
+private fun putFrom(out: &mut Bytes, o: U64, src: &Bytes, at: U64, n: U64): U64 {
+  if (isErr(o)) { return o }
+  if (!fits(src, at, n)) { return E_ARG }
+  putBytes(out, o, src.sub(at, n))
+}
+
+private fun viWriteAfter(out: &mut Bytes, o: U64, v: U64): U64 =
+  if (isErr(o)) { o } else { viWrite(out, o, v) }
+
+// Writes the ranges [ri, ri + n) of an ACK (checked: descending, apart by one at least)
+private fun putAckRanges(out: &mut Bytes, o0: U64, ranges: &Slice<U64>, ri: U64, n: U64): U64 {
+  var o = o0
+  var small = 0u64
+  for (k in 0u64 until n) {
+    val w = 2u64 *% (ri +% k)
+    if (w >= ranges.len || ranges.len - w < 2u64) { return E_ARG }
+    val lo = ranges[w]
+    val hi = ranges[w + 1u64]
+    if (lo > hi || hi > PN_MAX) { return E_ARG }
+    if (k != 0u64) {
+      if (hi +% 2u64 > small) { return E_ARG }
+      o = viWriteAfter(out, o, small -% hi -% 2u64)
+    }
+    o = viWriteAfter(out, o, hi -% lo)
+    small = lo
+    if (isErr(o)) { return o }
+  }
+  o
+}
+
+// The frame of a record at out[o]: the offset after it, or an error. Data comes from src at
+// the record's offsets, ranges from `ranges`. STREAM is written with the flags of its type
+// (bit 4: offset, bit 2: length) and FIN from word 5.
+fun frameEncode(out: &mut Bytes, o: U64, rec: &Array<U64, 8>, src: &Bytes, ranges: &Slice<U64>): U64 {
+  val ty = rec[0]
+  if (ty > 0x1Eu64) { return E_ARG }
+  if (isErr(o)) { return o }
+  if (ty == 0u64) {
+    val n = rec[1]
+    if (n == 0u64) { return E_ARG }
+    if (o > out.len || n > out.len - o) { return E_SPACE }
+    out.sub(o, n).fill(0u8)
+    return o + n
+  }
+  if (ty >= 8u64 && ty < 16u64) {
+    val fin = rec[5] & 1u64
+    if ((ty & 4u64) == 0u64 && rec[2] != 0u64) { return E_ARG }
+    if (rec[4] > PN_MAX || rec[2] +% rec[4] > PN_MAX) { return E_RANGE }
+    val o0 = putByte(out, o, (ty & 0x0Eu64) | fin)
+    val o1 = viWriteAfter(out, o0, rec[1])
+    val o2 = if ((ty & 4u64) != 0u64) { viWriteAfter(out, o1, rec[2]) } else { o1 }
+    val o3 = if ((ty & 2u64) != 0u64) { viWriteAfter(out, o2, rec[4]) } else { o2 }
+    return putFrom(out, o3, src, rec[3], rec[4])
+  }
+  val p = putByte(out, o, ty)
+  if (isErr(p) || ty == 1u64 || ty == 0x1Eu64) { return p }
+  if (ty == 2u64 || ty == 3u64) {
+    val n = rec[3]
+    val ri = rec[4]
+    val w = 2u64 *% ri
+    if (n < 1u64 || n > 0x1000_0000u64 || ri > 0x1000_0000u64) { return E_ARG }
+    if (w >= ranges.len || ranges.len - w < 2u64 || ranges[w + 1u64] != rec[1]) { return E_ARG }
+    val o1 = viWriteAfter(out, p, rec[1])
+    val o2 = viWriteAfter(out, o1, rec[2])
+    val o3 = viWriteAfter(out, o2, n -% 1u64)
+    val o4 = putAckRanges(out, o3, ranges, ri, n)
+    if (ty == 2u64) { return o4 }
+    val o5 = viWriteAfter(out, o4, rec[5])
+    val o6 = viWriteAfter(out, o5, rec[6])
+    return viWriteAfter(out, o6, rec[7])
+  }
+  if (ty == 6u64) {
+    if (rec[4] > PN_MAX || rec[2] +% rec[4] > PN_MAX) { return E_RANGE }
+    val o1 = viWriteAfter(out, p, rec[2])
+    val o2 = viWriteAfter(out, o1, rec[4])
+    return putFrom(out, o2, src, rec[3], rec[4])
+  }
+  if (ty == 7u64) {
+    if (rec[4] == 0u64) { return E_ARG }
+    val o1 = viWriteAfter(out, p, rec[4])
+    return putFrom(out, o1, src, rec[3], rec[4])
+  }
+  if (ty == 0x1Au64 || ty == 0x1Bu64) { return putFrom(out, p, src, rec[3], 8u64) }
+  val o1 = viWriteAfter(out, p, rec[1])
+  if (ty == 0x10u64 || ty == 0x14u64 || ty == 0x19u64) { return o1 }
+  if (ty == 0x12u64 || ty == 0x13u64 || ty == 0x16u64 || ty == 0x17u64) {
+    return if (rec[1] > 0x1000_0000_0000_0000u64) { E_RANGE } else { o1 }
+  }
+  val o2 = if (ty == 0x1Du64) { o1 } else { viWriteAfter(out, o1, rec[2]) }
+  if (ty == 5u64 || ty == 0x11u64 || ty == 0x15u64) { return o2 }
+  if (ty == 4u64) { return viWriteAfter(out, o2, rec[3]) }
+  if (ty == 0x1Cu64 || ty == 0x1Du64) {
+    val o3 = viWriteAfter(out, o2, rec[4])
+    return putFrom(out, o3, src, rec[3], rec[4])
+  }
+  // NEW_CONNECTION_ID
+  if (rec[2] > rec[1] || rec[4] < 1u64 || rec[4] > CID_MAX) { return E_ARG }
+  val o3 = putByte(out, o2, rec[4])
+  val o4 = putFrom(out, o3, src, rec[3], rec[4])
+  putFrom(out, o4, src, rec[5], 16u64)
+}
+
+// n records at out[0 ..]: the length written, or an error
+fun framesEncode(out: &mut Bytes, recs: &Slice<U64>, n: U64, src: &Bytes, ranges: &Slice<U64>): U64 {
+  var o = 0u64
+  for (k in 0u64 until n) {
+    val w = 8u64 *% k
+    if (w > recs.len || recs.len - w < 8u64) { return E_ARG }
+    o = frameEncode(out, o, recs.sub(w, 8u64), src, ranges)
+    if (isErr(o)) { return o }
+  }
+  o
+}
+
+// ---- varint arrays -----------------------------------------------------------------------------------
+
+// b as consecutive varints into out: how many, or an error
+fun varintsDecode(b: &Bytes, out: &mut Slice<U64>): U64 {
+  var i = 0u64
+  var k = 0u64
+  for (round in 0u64 until b.len) {
+    if (i >= b.len) { break }
+    val (v, j) = viRead(b, i)
+    if (isErr(v)) { return v }
+    if (k >= out.len) { return E_SPACE }
+    out[k] = v
+    i = j
+    k = k + 1u64
+  }
+  k
+}
+
+// the values as consecutive shortest varints: the bytes written, or an error
+fun varintsEncode(out: &mut Bytes, v: &Slice<U64>): U64 {
+  var o = 0u64
+  for (k in 0u64 until v.len) {
+    o = viWrite(out, o, v[k])
+    if (isErr(o)) { return o }
+  }
+  o
+}

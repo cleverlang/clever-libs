@@ -1,0 +1,19 @@
+[package]
+name = "quicrust"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+quiche = { path = "../../out/ref/quiche" }
+octets = { version = "=0.3.7", features = ["huffman_hpack"] }
+smallvec = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
