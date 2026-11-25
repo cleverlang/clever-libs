@@ -25,8 +25,8 @@ too. Each timed loop runs inside its own language, so a batch pays one foreign c
   use the CPU's AES units. That is the AES rows and the Initial rows (Initial packets are always AES-128-GCM).
   GHASH uses PMULL.
 - **ChaCha20-Poly1305** has no such instruction on either side. Both competitors run hand-written assembly.
-- **initial/keys and derive+decrypt**: all sides derive both directions. ngtcp2's figure is mostly OpenSSL 3's
-  EVP fetch and context setup, not HKDF.
+- **initial/keys and derive+decrypt**: all sides derive and install both directions' keys. ngtcp2's figures are
+  mostly OpenSSL 3's context setup, not HKDF.
 - **frames/parse**: quiche copies STREAM and CRYPTO data into owned buffers and ACK ranges into a set;
   clever-quic and ngtcp2 leave data in place. ngtcp2 keeps ranges as sent; clever-quic and quiche resolve
   and validate them. These are the layers' real outputs, not equal work.
@@ -38,24 +38,31 @@ too. Each timed loop runs inside its own language, so a batch pays one foreign c
   No side uses a dynamic table.
 - **recovery** is the least comparable: quiche also keeps the sent frames for retransmission, delivery-rate
   samples, spurious-loss history and ack/loss events; clever-quic keeps 24 bytes a packet and reports packet
-  numbers, leaving frames to its caller. ngtcp2's needs a whole connection, so it has no row.
+  numbers, leaving frames to its caller. The harness checks this row's losses on clever-quic's side only; that
+  the two agree on losses, RTT and bytes in flight is checked by `tests/c/interop.c` on other traces. ngtcp2's
+  needs a whole connection, so it has no row.
 - Development runs (not recorded, shorter) were seen before the code was final: the varint array decoder and
   QPACK string encoding were improved after them. The harness's recovery row was corrected before recording
   (it had timed the creation of a quiche TLS context).
 - One machine, one core, warm caches, other sessions' work on other cores (the load averages are in the log).
   No network, no system calls, no full connection.
+- **Recorded runs.** Three, all in `bench/results/`; the tables below are the last. The first
+  (`native-2026-11-25T051323Z.txt`, commit 98ec413: 35 wins, 1 tie, 16 losses) was superseded by Retry and Version
+  Negotiation encoders in the shipped file; the second (`native-2026-11-25T052104Z.txt`, commit 1a72111: 35, 1,
+  16) by a fix outside the timed code (SETTINGS encoding) and by ngtcp2's derive+decrypt row, which in the first
+  two installed only the receiving keys. No other timed code changed between them.
 
 ## The recorded run
 
-- date: 2026-11-25T05:21:04Z
+- date: 2026-11-25T05:33:44Z
 - machine: Apple M5 Max, macOS 27.3, 18 cores
-- commit: 1a72111; dist/clever_quic.c sha256 5b3d4dc8aa12f4b6
+- commit: b50d7ae; dist/clever_quic.c sha256 7110e8ee78976eac
 - clever-quic: Apple clang version 21.0.0 (clang-2100.3.34.2), -O3 -mcpu=native
 - quiche 0.30.1 (crates.io, visibility patch only), boring-sys 5.6.0: rustc 1.98.1 (48a229cea 2026-09-01), --release, -C target-cpu=native, lto=fat, codegen-units=1
 - ngtcp2 1.26.0, nghttp3 1.19.0: Apple clang version 21.0.0 (clang-2100.3.34.2), -O3 -mcpu=native -DNDEBUG; OpenSSL 3.5.9 (Homebrew)
 - rounds: 15 of about 60 ms per row and implementation, order rotated each round
-- load average at start: { 6.16 7.57 7.74 }
-- load average at end: { 5.39 7.07 7.54 }
+- load average at start: { 3.34 4.40 5.84 }
+- load average at end: { 3.65 4.25 5.66 }
 
 ## Tally
 
@@ -71,61 +78,61 @@ too. Each timed loop runs inside its own language, so a batch pays one foreign c
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| decrypt+frames-1200 | 1506.6 ns | 499.4 ns | 0.33x (0.32..0.34) | **LOSS** | 347.1 ns | 0.23x (0.23..0.23) | **LOSS** |
-| derive+decrypt+frames-1200 | 2728.0 ns | 1864.0 ns | 0.68x (0.65..0.69) | **LOSS** | 4135.3 ns | 1.52x (1.41..1.55) | WIN |
-| keys | 1205.0 ns | 1282.1 ns | 1.07x (1.06..1.08) | WIN | 5727.1 ns | 4.75x (4.59..4.94) | WIN |
+| decrypt+frames-1200 | 1457.3 ns | 475.9 ns | 0.33x (0.32..0.33) | **LOSS** | 336.2 ns | 0.23x (0.23..0.23) | **LOSS** |
+| derive+decrypt+frames-1200 | 2618.6 ns | 1771.3 ns | 0.68x (0.67..0.68) | **LOSS** | 5918.6 ns | 2.26x (2.21..2.45) | WIN |
+| keys | 1151.5 ns | 1230.0 ns | 1.07x (1.06..1.09) | WIN | 5481.0 ns | 4.77x (4.64..4.83) | WIN |
 
 ### 2a. 1-RTT packets, ChaCha20-Poly1305
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| protect-64 | 191.8 ns | 245.9 ns | 1.28x (1.22..1.30) | WIN | 274.5 ns | 1.43x (1.36..1.47) | WIN |
-| protect-1200 | 689.0 ns | 698.5 ns | 1.02x (0.99..1.05) | tie | 859.9 ns | 1.25x (1.24..1.25) | WIN |
-| protect-4096 | 1663.7 ns | 1974.5 ns | 1.18x (1.12..1.24) | WIN | 1949.6 ns | 1.17x (1.08..1.20) | WIN |
-| protect+unprotect-64 | 390.0 ns | 511.8 ns | 1.31x (1.26..1.34) | WIN | 558.4 ns | 1.44x (1.38..1.47) | WIN |
-| protect+unprotect-1200 | 1392.0 ns | 1496.5 ns | 1.08x (1.05..1.12) | WIN | 1732.1 ns | 1.24x (1.22..1.25) | WIN |
-| protect+unprotect-4096 | 3322.2 ns | 4071.5 ns | 1.23x (1.19..1.29) | WIN | 3951.3 ns | 1.19x (1.15..1.23) | WIN |
+| protect-64 | 187.7 ns | 243.2 ns | 1.30x (1.28..1.31) | WIN | 272.2 ns | 1.45x (1.44..1.48) | WIN |
+| protect-1200 | 685.8 ns | 696.6 ns | 1.02x (0.98..1.12) | tie | 857.4 ns | 1.25x (1.21..1.28) | WIN |
+| protect-4096 | 1715.2 ns | 2026.3 ns | 1.18x (1.11..1.31) | WIN | 1993.7 ns | 1.18x (1.09..1.20) | WIN |
+| protect+unprotect-64 | 396.3 ns | 517.6 ns | 1.31x (1.26..1.45) | WIN | 571.8 ns | 1.44x (1.41..1.53) | WIN |
+| protect+unprotect-1200 | 1416.9 ns | 1550.0 ns | 1.08x (1.03..1.15) | WIN | 1768.4 ns | 1.24x (1.20..1.29) | WIN |
+| protect+unprotect-4096 | 3388.5 ns | 4157.3 ns | 1.23x (1.17..1.27) | WIN | 4021.5 ns | 1.19x (1.12..1.25) | WIN |
 
 ### 2b. 1-RTT packets, AES-128-GCM
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| protect-64 | 303.0 ns | 42.4 ns | 0.14x (0.14..0.14) | **LOSS** | 60.7 ns | 0.20x (0.20..0.21) | **LOSS** |
-| protect-1200 | 1399.6 ns | 149.4 ns | 0.11x (0.10..0.11) | **LOSS** | 191.9 ns | 0.14x (0.13..0.14) | **LOSS** |
-| protect-4096 | 4365.4 ns | 416.5 ns | 0.10x (0.09..0.10) | **LOSS** | 523.3 ns | 0.12x (0.12..0.12) | **LOSS** |
-| protect+unprotect-64 | 616.3 ns | 96.7 ns | 0.16x (0.16..0.16) | **LOSS** | 124.8 ns | 0.20x (0.20..0.24) | **LOSS** |
-| protect+unprotect-1200 | 2823.4 ns | 307.7 ns | 0.11x (0.11..0.11) | **LOSS** | 391.5 ns | 0.14x (0.14..0.14) | **LOSS** |
-| protect+unprotect-4096 | 8749.1 ns | 820.7 ns | 0.09x (0.09..0.10) | **LOSS** | 1052.7 ns | 0.12x (0.12..0.12) | **LOSS** |
+| protect-64 | 320.0 ns | 43.5 ns | 0.14x (0.13..0.15) | **LOSS** | 63.4 ns | 0.20x (0.18..0.21) | **LOSS** |
+| protect-1200 | 1499.0 ns | 157.1 ns | 0.10x (0.10..0.12) | **LOSS** | 199.2 ns | 0.13x (0.13..0.14) | **LOSS** |
+| protect-4096 | 4755.8 ns | 449.0 ns | 0.09x (0.09..0.10) | **LOSS** | 556.5 ns | 0.12x (0.11..0.12) | **LOSS** |
+| protect+unprotect-64 | 650.2 ns | 99.3 ns | 0.16x (0.15..0.16) | **LOSS** | 132.4 ns | 0.20x (0.19..0.21) | **LOSS** |
+| protect+unprotect-1200 | 2945.4 ns | 314.6 ns | 0.11x (0.10..0.11) | **LOSS** | 395.4 ns | 0.14x (0.13..0.14) | **LOSS** |
+| protect+unprotect-4096 | 9053.3 ns | 846.8 ns | 0.09x (0.09..0.10) | **LOSS** | 1085.2 ns | 0.12x (0.12..0.13) | **LOSS** |
 
 ### 3a. Frames: STREAM (700 B) + ACK (16 ranges) + CRYPTO (300 B)
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| parse | 24.1 ns | 400.6 ns | 16.90x (15.27..17.63) | WIN | 65.8 ns | 2.73x (2.53..2.85) | WIN |
-| encode | 43.9 ns | 89.1 ns | 2.00x (1.94..2.17) | WIN | 76.4 ns | 1.73x (1.66..1.80) | WIN |
+| parse | 23.1 ns | 373.6 ns | 16.22x (15.58..16.53) | WIN | 61.9 ns | 2.67x (2.58..2.77) | WIN |
+| encode | 42.5 ns | 84.8 ns | 1.99x (1.77..2.17) | WIN | 83.9 ns | 1.98x (1.74..2.18) | WIN |
 
 ### 3b. 1000 varints of mixed lengths
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| decode-1000 | 1282.2 ns | 1050.3 ns | 0.82x (0.79..0.84) | **LOSS** | 1852.0 ns | 1.45x (1.40..1.48) | WIN |
-| encode-1000 | 1065.1 ns | 1679.9 ns | 1.58x (1.54..1.64) | WIN | 3631.7 ns | 3.40x (3.28..3.49) | WIN |
+| decode-1000 | 1244.3 ns | 991.6 ns | 0.78x (0.73..0.83) | **LOSS** | 1796.4 ns | 1.45x (1.30..1.48) | WIN |
+| encode-1000 | 1037.8 ns | 1745.2 ns | 1.68x (1.58..1.74) | WIN | 3883.4 ns | 3.71x (3.35..3.90) | WIN |
 
 ### 4. HTTP/3 HEADERS + QPACK (second competitor: nghttp3)
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| encode-rest | 153.8 ns | 199.1 ns | 1.30x (1.27..1.32) | WIN | 214.2 ns | 1.39x (1.36..1.42) | WIN |
-| decode-rest | 270.5 ns | 657.9 ns | 2.43x (2.39..2.45) | WIN | 525.7 ns | 1.94x (1.92..1.97) | WIN |
-| encode-browser | 334.8 ns | 437.0 ns | 1.30x (1.28..1.32) | WIN | 466.1 ns | 1.39x (1.34..1.41) | WIN |
-| decode-browser | 631.5 ns | 1399.8 ns | 2.22x (2.08..2.25) | WIN | 1200.7 ns | 1.90x (1.79..1.93) | WIN |
-| encode-response | 122.9 ns | 168.6 ns | 1.38x (1.32..1.41) | WIN | 171.0 ns | 1.39x (1.34..1.41) | WIN |
-| decode-response | 133.1 ns | 476.2 ns | 3.56x (3.20..3.66) | WIN | 303.9 ns | 2.28x (2.04..2.32) | WIN |
+| encode-rest | 157.9 ns | 209.7 ns | 1.31x (1.26..1.47) | WIN | 222.0 ns | 1.39x (1.30..1.46) | WIN |
+| decode-rest | 274.9 ns | 670.0 ns | 2.44x (2.36..2.67) | WIN | 535.3 ns | 1.95x (1.85..2.21) | WIN |
+| encode-browser | 344.6 ns | 452.8 ns | 1.33x (1.27..1.37) | WIN | 475.3 ns | 1.39x (1.36..1.44) | WIN |
+| decode-browser | 631.9 ns | 1408.8 ns | 2.23x (2.10..2.26) | WIN | 1252.0 ns | 1.98x (1.76..2.10) | WIN |
+| encode-response | 125.1 ns | 174.8 ns | 1.39x (1.33..1.49) | WIN | 178.1 ns | 1.41x (1.37..1.57) | WIN |
+| decode-response | 154.3 ns | 485.2 ns | 3.09x (2.88..3.65) | WIN | 311.6 ns | 2.04x (1.85..2.33) | WIN |
 
 ### 5. Recovery: 16 packets sent, one ACK of 15, one loss
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| ack-step-newreno | 102.5 ns | 683.7 ns | 6.71x (6.55..7.08) | WIN | n/a |  |  |
-| ack-step-cubic | 101.0 ns | 710.1 ns | 7.02x (6.91..7.47) | WIN | n/a |  |  |
+| ack-step-newreno | 101.6 ns | 689.8 ns | 6.79x (6.56..7.28) | WIN | n/a |  |  |
+| ack-step-cubic | 105.0 ns | 727.8 ns | 6.87x (6.42..7.20) | WIN | n/a |  |  |
 
