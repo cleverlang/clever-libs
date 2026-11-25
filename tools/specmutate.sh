@@ -5,6 +5,6 @@
 #   tools/specmutate.sh > out/specmutate.log
 set -uo pipefail
 cd "$(dirname "$0")/.."
-for f in rpFresh rpNext rpEnters rpTooOld rpIndex rpBit msgKind paddedLen ipLen taiAfter ageMs b2sG b2sParam qrs qrs2 polyCanon polyFold slotAt slotKey feSelect; do
-  tools/clever.sh spec-mutate src/laws.clv --fn "wg::$f" --max 60 2>&1 | grep -E '^function|mutants [0-9]+:|SURVIVED' | sed -E 's/^function /== /' | tr '\n' ' ' | sed 's/$/\n/'
+for f in mp64Len mp64Byte mpintOk mpintLen strNext padLen frameLenOk framePadOk framePayload phaseNext seqNext seqUsable maySend pick3 winAdd winTake winRoom chWord nameByteOk nameLenOk clampMax b64Value bswap32 lenSeal lenOpen qrs polyCanon polyFold feSelect; do
+  tools/clever.sh spec-mutate src/laws.clv --fn "ssh::$f" --max 60 2>&1 | grep -E '^function|mutants [0-9]+:|SURVIVED' | sed -E 's/^function /== /' | tr '\n' ' ' | sed 's/$/\n/'
 done

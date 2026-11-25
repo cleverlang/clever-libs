@@ -227,12 +227,14 @@ fun keyfileParse(seed: &mut Array<Secret<U8>, 32>, pk: &mut Array<U8, 32>, text:
   val pub = count +% 4u64
   val prv = binNext(b, pub, n)
   val end = binNext(b, prv, n)
-  if (isErr(end) || end != n) { return SSH_ERR_FORMAT }
+  // (an AEAD cipher's tag follows the private part of an encrypted file)
+  val plain = binIs(b, 19u64, len32(b, 15u64), N_NONE)
+  if (isErr(end) || end > n || (plain && end != n) || (!plain && end != n && n - end != 16u64)) { return SSH_ERR_FORMAT }
   // the public key blob
   if (!binIs(b, pub +% 8u64, len32(b, pub +% 4u64), N_ED25519)) { return SSH_ERR_UNSUPPORTED }
   if (len32(b, pub) != KEYBLOB || len32(b, pub +% 19u64) != 32u64) { return SSH_ERR_FORMAT }
   binPublic32(pk, b, pub +% 23u64)
-  if (!binIs(b, 19u64, len32(b, 15u64), N_NONE)) { return SSH_ERR_ENCRYPTED }
+  if (!plain) { return SSH_ERR_ENCRYPTED }
   if (!binIs(b, kdf +% 4u64, len32(b, kdf), N_NONE) || len32(b, opts) != 0u64) { return SSH_ERR_FORMAT }
   // the private part: two equal check words, the key, the comment, the padding 1, 2, 3, ...
   val p0 = prv +% 4u64

@@ -10,6 +10,7 @@
  * Key files are read by the engine (ssh_keyfile_parse). Loopback only. The last line on stderr
  * says what was negotiated. */
 #include "conn.h"
+#include <sys/wait.h>
 
 static const char *KEXN[] = { "?", "mlkem768x25519-sha256", "curve25519-sha256", "curve25519-sha256@libssh.org" };
 static const char *CIPN[] = { "none", "chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com" };
@@ -203,8 +204,13 @@ int main(int argc, char **argv) {
     uint8_t hs[32], hp[32], as[32], ap[32];
     readkey(argv[3], hs, hp); readkey(argv[4], as, ap);
     int l = tcp_listen(atoi(argv[2]));
-    for (int i = 0; i < atoi(argv[5]); i++) { int fd = accept(l, 0, 0); serve(fd, hs, ap); }
-    return 0;
+    int bad = 0;                                           /* one process per connection */
+    for (int i = 0; i < atoi(argv[5]); i++) {
+      int fd = accept(l, 0, 0), st = 0; pid_t k = fork();
+      if (k == 0) { close(l); rng_s ^= (uint64_t)getpid() * 0x1000193ull; exit(serve(fd, hs, ap)); }
+      close(fd); waitpid(k, &st, 0); bad |= st;
+    }
+    return bad != 0;
   }
   fprintf(stderr, "usage: see the head of peer.c\n"); return 2;
 }
