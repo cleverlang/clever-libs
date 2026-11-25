@@ -5153,15 +5153,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v58_v14 = v54_ite;
   v448_d = v58_v14;
   { /* block inl_405_exit */
-    v411_t = v20_ld + v28_ld;
-    v412_t = v411_t + v4_ld;
+    v411_t = v20_ld + v4_ld;
+    v412_t = v411_t + v28_ld;
     v413_t = v47_t ^ v412_t;
     v414_t = (v413_t >> ((unsigned)(16u) & 31u)) | (v413_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v415_t = v37_ld + v414_t;
     v416_t = v28_ld ^ v415_t;
     v417_t = (v416_t >> ((unsigned)(12u) & 31u)) | (v416_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v418_t = v412_t + v417_t;
-    v419_t = v418_t + v5_ld;
+    v418_t = v412_t + v5_ld;
+    v419_t = v418_t + v417_t;
     v420_t = v414_t ^ v419_t;
     v421_t = (v420_t >> ((unsigned)(8u) & 31u)) | (v420_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v422_t = v415_t + v421_t;
@@ -5175,15 +5175,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L0_inl_405_exit:;
   { /* block inl_425_exit */
-    v431_t = v22_ld + v30_ld;
-    v432_t = v431_t + v6_ld;
+    v431_t = v22_ld + v6_ld;
+    v432_t = v431_t + v30_ld;
     v433_t = v52_t ^ v432_t;
     v434_t = (v433_t >> ((unsigned)(16u) & 31u)) | (v433_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v435_t = v39_ld + v434_t;
     v436_t = v30_ld ^ v435_t;
     v437_t = (v436_t >> ((unsigned)(12u) & 31u)) | (v436_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v438_t = v432_t + v437_t;
-    v439_t = v438_t + v7_ld;
+    v438_t = v432_t + v7_ld;
+    v439_t = v438_t + v437_t;
     v440_t = v434_t ^ v439_t;
     v441_t = (v440_t >> ((unsigned)(8u) & 31u)) | (v440_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v442_t = v435_t + v441_t;
@@ -5197,15 +5197,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L1_inl_425_exit:;
   { /* block inl_445_exit */
-    v451_t = v24_ld + v32_ld;
-    v452_t = v451_t + v8_ld;
+    v451_t = v24_ld + v8_ld;
+    v452_t = v451_t + v32_ld;
     v453_t = v448_d ^ v452_t;
     v454_t = (v453_t >> ((unsigned)(16u) & 31u)) | (v453_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v455_t = v41_ld + v454_t;
     v456_t = v32_ld ^ v455_t;
     v457_t = (v456_t >> ((unsigned)(12u) & 31u)) | (v456_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v458_t = v452_t + v457_t;
-    v459_t = v458_t + v9_ld;
+    v458_t = v452_t + v9_ld;
+    v459_t = v458_t + v457_t;
     v460_t = v454_t ^ v459_t;
     v461_t = (v460_t >> ((unsigned)(8u) & 31u)) | (v460_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v462_t = v455_t + v461_t;
@@ -5219,15 +5219,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L2_inl_445_exit:;
   { /* block inl_465_exit */
-    v471_t = v26_ld + v34_ld;
-    v472_t = v471_t + v10_ld;
+    v471_t = v26_ld + v10_ld;
+    v472_t = v471_t + v34_ld;
     v473_t = v59_ld ^ v472_t;
     v474_t = (v473_t >> ((unsigned)(16u) & 31u)) | (v473_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v475_t = v43_ld + v474_t;
     v476_t = v34_ld ^ v475_t;
     v477_t = (v476_t >> ((unsigned)(12u) & 31u)) | (v476_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v478_t = v472_t + v477_t;
-    v479_t = v478_t + v11_ld;
+    v478_t = v472_t + v11_ld;
+    v479_t = v478_t + v477_t;
     v480_t = v474_t ^ v479_t;
     v481_t = (v480_t >> ((unsigned)(8u) & 31u)) | (v480_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v482_t = v475_t + v481_t;
@@ -5274,15 +5274,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v547_c = v40_v9;
   v548_d = v58_v14;
   { /* block inl_485_exit */
-    v491_t = v485_a + v486_b;
-    v492_t = v491_t + v12_ld;
+    v491_t = v485_a + v12_ld;
+    v492_t = v491_t + v486_b;
     v493_t = v488_d ^ v492_t;
     v494_t = (v493_t >> ((unsigned)(16u) & 31u)) | (v493_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v495_t = v487_c + v494_t;
     v496_t = v486_b ^ v495_t;
     v497_t = (v496_t >> ((unsigned)(12u) & 31u)) | (v496_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v498_t = v492_t + v497_t;
-    v499_t = v498_t + v13_ld;
+    v498_t = v492_t + v13_ld;
+    v499_t = v498_t + v497_t;
     v500_t = v494_t ^ v499_t;
     v501_t = (v500_t >> ((unsigned)(8u) & 31u)) | (v500_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v502_t = v495_t + v501_t;
@@ -5296,15 +5296,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L4_inl_485_exit:;
   { /* block inl_505_exit */
-    v511_t = v505_a + v506_b;
-    v512_t = v511_t + v14_ld;
+    v511_t = v505_a + v14_ld;
+    v512_t = v511_t + v506_b;
     v513_t = v508_d ^ v512_t;
     v514_t = (v513_t >> ((unsigned)(16u) & 31u)) | (v513_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v515_t = v507_c + v514_t;
     v516_t = v506_b ^ v515_t;
     v517_t = (v516_t >> ((unsigned)(12u) & 31u)) | (v516_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v518_t = v512_t + v517_t;
-    v519_t = v518_t + v15_ld;
+    v518_t = v512_t + v15_ld;
+    v519_t = v518_t + v517_t;
     v520_t = v514_t ^ v519_t;
     v521_t = (v520_t >> ((unsigned)(8u) & 31u)) | (v520_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v522_t = v515_t + v521_t;
@@ -5318,15 +5318,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L5_inl_505_exit:;
   { /* block inl_525_exit */
-    v531_t = v525_a + v526_b;
-    v532_t = v531_t + v16_ld;
+    v531_t = v525_a + v16_ld;
+    v532_t = v531_t + v526_b;
     v533_t = v528_d ^ v532_t;
     v534_t = (v533_t >> ((unsigned)(16u) & 31u)) | (v533_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v535_t = v527_c + v534_t;
     v536_t = v526_b ^ v535_t;
     v537_t = (v536_t >> ((unsigned)(12u) & 31u)) | (v536_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v538_t = v532_t + v537_t;
-    v539_t = v538_t + v17_ld;
+    v538_t = v532_t + v17_ld;
+    v539_t = v538_t + v537_t;
     v540_t = v534_t ^ v539_t;
     v541_t = (v540_t >> ((unsigned)(8u) & 31u)) | (v540_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v542_t = v535_t + v541_t;
@@ -5340,15 +5340,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L6_inl_525_exit:;
   { /* block inl_545_exit */
-    v551_t = v545_a + v546_b;
-    v552_t = v551_t + v18_ld;
+    v551_t = v545_a + v18_ld;
+    v552_t = v551_t + v546_b;
     v553_t = v548_d ^ v552_t;
     v554_t = (v553_t >> ((unsigned)(16u) & 31u)) | (v553_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v555_t = v547_c + v554_t;
     v556_t = v546_b ^ v555_t;
     v557_t = (v556_t >> ((unsigned)(12u) & 31u)) | (v556_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v558_t = v552_t + v557_t;
-    v559_t = v558_t + v19_ld;
+    v558_t = v552_t + v19_ld;
+    v559_t = v558_t + v557_t;
     v560_t = v554_t ^ v559_t;
     v561_t = (v560_t >> ((unsigned)(8u) & 31u)) | (v560_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v562_t = v555_t + v561_t;
@@ -5394,15 +5394,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v627_c = v44_v11;
   v628_d = v60_v15;
   { /* block inl_565_exit */
-    v571_t = v565_a + v566_b;
-    v572_t = v571_t + v18_ld;
+    v571_t = v565_a + v18_ld;
+    v572_t = v571_t + v566_b;
     v573_t = v568_d ^ v572_t;
     v574_t = (v573_t >> ((unsigned)(16u) & 31u)) | (v573_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v575_t = v567_c + v574_t;
     v576_t = v566_b ^ v575_t;
     v577_t = (v576_t >> ((unsigned)(12u) & 31u)) | (v576_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v578_t = v572_t + v577_t;
-    v579_t = v578_t + v14_ld;
+    v578_t = v572_t + v14_ld;
+    v579_t = v578_t + v577_t;
     v580_t = v574_t ^ v579_t;
     v581_t = (v580_t >> ((unsigned)(8u) & 31u)) | (v580_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v582_t = v575_t + v581_t;
@@ -5416,15 +5416,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L8_inl_565_exit:;
   { /* block inl_585_exit */
-    v591_t = v585_a + v586_b;
-    v592_t = v591_t + v8_ld;
+    v591_t = v585_a + v8_ld;
+    v592_t = v591_t + v586_b;
     v593_t = v588_d ^ v592_t;
     v594_t = (v593_t >> ((unsigned)(16u) & 31u)) | (v593_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v595_t = v587_c + v594_t;
     v596_t = v586_b ^ v595_t;
     v597_t = (v596_t >> ((unsigned)(12u) & 31u)) | (v596_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v598_t = v592_t + v597_t;
-    v599_t = v598_t + v12_ld;
+    v598_t = v592_t + v12_ld;
+    v599_t = v598_t + v597_t;
     v600_t = v594_t ^ v599_t;
     v601_t = (v600_t >> ((unsigned)(8u) & 31u)) | (v600_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v602_t = v595_t + v601_t;
@@ -5438,15 +5438,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L9_inl_585_exit:;
   { /* block inl_605_exit */
-    v611_t = v605_a + v606_b;
-    v612_t = v611_t + v13_ld;
+    v611_t = v605_a + v13_ld;
+    v612_t = v611_t + v606_b;
     v613_t = v608_d ^ v612_t;
     v614_t = (v613_t >> ((unsigned)(16u) & 31u)) | (v613_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v615_t = v607_c + v614_t;
     v616_t = v606_b ^ v615_t;
     v617_t = (v616_t >> ((unsigned)(12u) & 31u)) | (v616_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v618_t = v612_t + v617_t;
-    v619_t = v618_t + v19_ld;
+    v618_t = v612_t + v19_ld;
+    v619_t = v618_t + v617_t;
     v620_t = v614_t ^ v619_t;
     v621_t = (v620_t >> ((unsigned)(8u) & 31u)) | (v620_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v622_t = v615_t + v621_t;
@@ -5460,15 +5460,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L10_inl_605_exit:;
   { /* block inl_625_exit */
-    v631_t = v625_a + v626_b;
-    v632_t = v631_t + v17_ld;
+    v631_t = v625_a + v17_ld;
+    v632_t = v631_t + v626_b;
     v633_t = v628_d ^ v632_t;
     v634_t = (v633_t >> ((unsigned)(16u) & 31u)) | (v633_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v635_t = v627_c + v634_t;
     v636_t = v626_b ^ v635_t;
     v637_t = (v636_t >> ((unsigned)(12u) & 31u)) | (v636_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v638_t = v632_t + v637_t;
-    v639_t = v638_t + v10_ld;
+    v638_t = v632_t + v10_ld;
+    v639_t = v638_t + v637_t;
     v640_t = v634_t ^ v639_t;
     v641_t = (v640_t >> ((unsigned)(8u) & 31u)) | (v640_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v642_t = v635_t + v641_t;
@@ -5514,15 +5514,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v707_c = v40_v9;
   v708_d = v58_v14;
   { /* block inl_645_exit */
-    v651_t = v645_a + v646_b;
-    v652_t = v651_t + v5_ld;
+    v651_t = v645_a + v5_ld;
+    v652_t = v651_t + v646_b;
     v653_t = v648_d ^ v652_t;
     v654_t = (v653_t >> ((unsigned)(16u) & 31u)) | (v653_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v655_t = v647_c + v654_t;
     v656_t = v646_b ^ v655_t;
     v657_t = (v656_t >> ((unsigned)(12u) & 31u)) | (v656_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v658_t = v652_t + v657_t;
-    v659_t = v658_t + v16_ld;
+    v658_t = v652_t + v16_ld;
+    v659_t = v658_t + v657_t;
     v660_t = v654_t ^ v659_t;
     v661_t = (v660_t >> ((unsigned)(8u) & 31u)) | (v660_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v662_t = v655_t + v661_t;
@@ -5536,15 +5536,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L12_inl_645_exit:;
   { /* block inl_665_exit */
-    v671_t = v665_a + v666_b;
-    v672_t = v671_t + v4_ld;
+    v671_t = v665_a + v4_ld;
+    v672_t = v671_t + v666_b;
     v673_t = v668_d ^ v672_t;
     v674_t = (v673_t >> ((unsigned)(16u) & 31u)) | (v673_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v675_t = v667_c + v674_t;
     v676_t = v666_b ^ v675_t;
     v677_t = (v676_t >> ((unsigned)(12u) & 31u)) | (v676_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v678_t = v672_t + v677_t;
-    v679_t = v678_t + v6_ld;
+    v678_t = v672_t + v6_ld;
+    v679_t = v678_t + v677_t;
     v680_t = v674_t ^ v679_t;
     v681_t = (v680_t >> ((unsigned)(8u) & 31u)) | (v680_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v682_t = v675_t + v681_t;
@@ -5558,15 +5558,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L13_inl_665_exit:;
   { /* block inl_685_exit */
-    v691_t = v685_a + v686_b;
-    v692_t = v691_t + v15_ld;
+    v691_t = v685_a + v15_ld;
+    v692_t = v691_t + v686_b;
     v693_t = v688_d ^ v692_t;
     v694_t = (v693_t >> ((unsigned)(16u) & 31u)) | (v693_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v695_t = v687_c + v694_t;
     v696_t = v686_b ^ v695_t;
     v697_t = (v696_t >> ((unsigned)(12u) & 31u)) | (v696_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v698_t = v692_t + v697_t;
-    v699_t = v698_t + v11_ld;
+    v698_t = v692_t + v11_ld;
+    v699_t = v698_t + v697_t;
     v700_t = v694_t ^ v699_t;
     v701_t = (v700_t >> ((unsigned)(8u) & 31u)) | (v700_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v702_t = v695_t + v701_t;
@@ -5580,15 +5580,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L14_inl_685_exit:;
   { /* block inl_705_exit */
-    v711_t = v705_a + v706_b;
-    v712_t = v711_t + v9_ld;
+    v711_t = v705_a + v9_ld;
+    v712_t = v711_t + v706_b;
     v713_t = v708_d ^ v712_t;
     v714_t = (v713_t >> ((unsigned)(16u) & 31u)) | (v713_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v715_t = v707_c + v714_t;
     v716_t = v706_b ^ v715_t;
     v717_t = (v716_t >> ((unsigned)(12u) & 31u)) | (v716_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v718_t = v712_t + v717_t;
-    v719_t = v718_t + v7_ld;
+    v718_t = v712_t + v7_ld;
+    v719_t = v718_t + v717_t;
     v720_t = v714_t ^ v719_t;
     v721_t = (v720_t >> ((unsigned)(8u) & 31u)) | (v720_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v722_t = v715_t + v721_t;
@@ -5634,15 +5634,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v787_c = v44_v11;
   v788_d = v60_v15;
   { /* block inl_725_exit */
-    v731_t = v725_a + v726_b;
-    v732_t = v731_t + v15_ld;
+    v731_t = v725_a + v15_ld;
+    v732_t = v731_t + v726_b;
     v733_t = v728_d ^ v732_t;
     v734_t = (v733_t >> ((unsigned)(16u) & 31u)) | (v733_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v735_t = v727_c + v734_t;
     v736_t = v726_b ^ v735_t;
     v737_t = (v736_t >> ((unsigned)(12u) & 31u)) | (v736_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v738_t = v732_t + v737_t;
-    v739_t = v738_t + v12_ld;
+    v738_t = v732_t + v12_ld;
+    v739_t = v738_t + v737_t;
     v740_t = v734_t ^ v739_t;
     v741_t = (v740_t >> ((unsigned)(8u) & 31u)) | (v740_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v742_t = v735_t + v741_t;
@@ -5656,15 +5656,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L16_inl_725_exit:;
   { /* block inl_745_exit */
-    v751_t = v745_a + v746_b;
-    v752_t = v751_t + v16_ld;
+    v751_t = v745_a + v16_ld;
+    v752_t = v751_t + v746_b;
     v753_t = v748_d ^ v752_t;
     v754_t = (v753_t >> ((unsigned)(16u) & 31u)) | (v753_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v755_t = v747_c + v754_t;
     v756_t = v746_b ^ v755_t;
     v757_t = (v756_t >> ((unsigned)(12u) & 31u)) | (v756_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v758_t = v752_t + v757_t;
-    v759_t = v758_t + v4_ld;
+    v758_t = v752_t + v4_ld;
+    v759_t = v758_t + v757_t;
     v760_t = v754_t ^ v759_t;
     v761_t = (v760_t >> ((unsigned)(8u) & 31u)) | (v760_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v762_t = v755_t + v761_t;
@@ -5678,15 +5678,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L17_inl_745_exit:;
   { /* block inl_765_exit */
-    v771_t = v765_a + v766_b;
-    v772_t = v771_t + v9_ld;
+    v771_t = v765_a + v9_ld;
+    v772_t = v771_t + v766_b;
     v773_t = v768_d ^ v772_t;
     v774_t = (v773_t >> ((unsigned)(16u) & 31u)) | (v773_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v775_t = v767_c + v774_t;
     v776_t = v766_b ^ v775_t;
     v777_t = (v776_t >> ((unsigned)(12u) & 31u)) | (v776_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v778_t = v772_t + v777_t;
-    v779_t = v778_t + v6_ld;
+    v778_t = v772_t + v6_ld;
+    v779_t = v778_t + v777_t;
     v780_t = v774_t ^ v779_t;
     v781_t = (v780_t >> ((unsigned)(8u) & 31u)) | (v780_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v782_t = v775_t + v781_t;
@@ -5700,15 +5700,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L18_inl_765_exit:;
   { /* block inl_785_exit */
-    v791_t = v785_a + v786_b;
-    v792_t = v791_t + v19_ld;
+    v791_t = v785_a + v19_ld;
+    v792_t = v791_t + v786_b;
     v793_t = v788_d ^ v792_t;
     v794_t = (v793_t >> ((unsigned)(16u) & 31u)) | (v793_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v795_t = v787_c + v794_t;
     v796_t = v786_b ^ v795_t;
     v797_t = (v796_t >> ((unsigned)(12u) & 31u)) | (v796_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v798_t = v792_t + v797_t;
-    v799_t = v798_t + v17_ld;
+    v798_t = v792_t + v17_ld;
+    v799_t = v798_t + v797_t;
     v800_t = v794_t ^ v799_t;
     v801_t = (v800_t >> ((unsigned)(8u) & 31u)) | (v800_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v802_t = v795_t + v801_t;
@@ -5754,15 +5754,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v867_c = v40_v9;
   v868_d = v58_v14;
   { /* block inl_805_exit */
-    v811_t = v805_a + v806_b;
-    v812_t = v811_t + v14_ld;
+    v811_t = v805_a + v14_ld;
+    v812_t = v811_t + v806_b;
     v813_t = v808_d ^ v812_t;
     v814_t = (v813_t >> ((unsigned)(16u) & 31u)) | (v813_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v815_t = v807_c + v814_t;
     v816_t = v806_b ^ v815_t;
     v817_t = (v816_t >> ((unsigned)(12u) & 31u)) | (v816_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v818_t = v812_t + v817_t;
-    v819_t = v818_t + v18_ld;
+    v818_t = v812_t + v18_ld;
+    v819_t = v818_t + v817_t;
     v820_t = v814_t ^ v819_t;
     v821_t = (v820_t >> ((unsigned)(8u) & 31u)) | (v820_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v822_t = v815_t + v821_t;
@@ -5776,15 +5776,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L20_inl_805_exit:;
   { /* block inl_825_exit */
-    v831_t = v825_a + v826_b;
-    v832_t = v831_t + v7_ld;
+    v831_t = v825_a + v7_ld;
+    v832_t = v831_t + v826_b;
     v833_t = v828_d ^ v832_t;
     v834_t = (v833_t >> ((unsigned)(16u) & 31u)) | (v833_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v835_t = v827_c + v834_t;
     v836_t = v826_b ^ v835_t;
     v837_t = (v836_t >> ((unsigned)(12u) & 31u)) | (v836_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v838_t = v832_t + v837_t;
-    v839_t = v838_t + v10_ld;
+    v838_t = v832_t + v10_ld;
+    v839_t = v838_t + v837_t;
     v840_t = v834_t ^ v839_t;
     v841_t = (v840_t >> ((unsigned)(8u) & 31u)) | (v840_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v842_t = v835_t + v841_t;
@@ -5798,15 +5798,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L21_inl_825_exit:;
   { /* block inl_845_exit */
-    v851_t = v845_a + v846_b;
-    v852_t = v851_t + v11_ld;
+    v851_t = v845_a + v11_ld;
+    v852_t = v851_t + v846_b;
     v853_t = v848_d ^ v852_t;
     v854_t = (v853_t >> ((unsigned)(16u) & 31u)) | (v853_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v855_t = v847_c + v854_t;
     v856_t = v846_b ^ v855_t;
     v857_t = (v856_t >> ((unsigned)(12u) & 31u)) | (v856_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v858_t = v852_t + v857_t;
-    v859_t = v858_t + v5_ld;
+    v858_t = v852_t + v5_ld;
+    v859_t = v858_t + v857_t;
     v860_t = v854_t ^ v859_t;
     v861_t = (v860_t >> ((unsigned)(8u) & 31u)) | (v860_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v862_t = v855_t + v861_t;
@@ -5820,15 +5820,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L22_inl_845_exit:;
   { /* block inl_865_exit */
-    v871_t = v865_a + v866_b;
-    v872_t = v871_t + v13_ld;
+    v871_t = v865_a + v13_ld;
+    v872_t = v871_t + v866_b;
     v873_t = v868_d ^ v872_t;
     v874_t = (v873_t >> ((unsigned)(16u) & 31u)) | (v873_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v875_t = v867_c + v874_t;
     v876_t = v866_b ^ v875_t;
     v877_t = (v876_t >> ((unsigned)(12u) & 31u)) | (v876_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v878_t = v872_t + v877_t;
-    v879_t = v878_t + v8_ld;
+    v878_t = v872_t + v8_ld;
+    v879_t = v878_t + v877_t;
     v880_t = v874_t ^ v879_t;
     v881_t = (v880_t >> ((unsigned)(8u) & 31u)) | (v880_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v882_t = v875_t + v881_t;
@@ -5874,15 +5874,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v947_c = v44_v11;
   v948_d = v60_v15;
   { /* block inl_885_exit */
-    v891_t = v885_a + v886_b;
-    v892_t = v891_t + v11_ld;
+    v891_t = v885_a + v11_ld;
+    v892_t = v891_t + v886_b;
     v893_t = v888_d ^ v892_t;
     v894_t = (v893_t >> ((unsigned)(16u) & 31u)) | (v893_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v895_t = v887_c + v894_t;
     v896_t = v886_b ^ v895_t;
     v897_t = (v896_t >> ((unsigned)(12u) & 31u)) | (v896_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v898_t = v892_t + v897_t;
-    v899_t = v898_t + v13_ld;
+    v898_t = v892_t + v13_ld;
+    v899_t = v898_t + v897_t;
     v900_t = v894_t ^ v899_t;
     v901_t = (v900_t >> ((unsigned)(8u) & 31u)) | (v900_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v902_t = v895_t + v901_t;
@@ -5896,15 +5896,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L24_inl_885_exit:;
   { /* block inl_905_exit */
-    v911_t = v905_a + v906_b;
-    v912_t = v911_t + v7_ld;
+    v911_t = v905_a + v7_ld;
+    v912_t = v911_t + v906_b;
     v913_t = v908_d ^ v912_t;
     v914_t = (v913_t >> ((unsigned)(16u) & 31u)) | (v913_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v915_t = v907_c + v914_t;
     v916_t = v906_b ^ v915_t;
     v917_t = (v916_t >> ((unsigned)(12u) & 31u)) | (v916_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v918_t = v912_t + v917_t;
-    v919_t = v918_t + v5_ld;
+    v918_t = v912_t + v5_ld;
+    v919_t = v918_t + v917_t;
     v920_t = v914_t ^ v919_t;
     v921_t = (v920_t >> ((unsigned)(8u) & 31u)) | (v920_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v922_t = v915_t + v921_t;
@@ -5918,15 +5918,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L25_inl_905_exit:;
   { /* block inl_925_exit */
-    v931_t = v925_a + v926_b;
-    v932_t = v931_t + v17_ld;
+    v931_t = v925_a + v17_ld;
+    v932_t = v931_t + v926_b;
     v933_t = v928_d ^ v932_t;
     v934_t = (v933_t >> ((unsigned)(16u) & 31u)) | (v933_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v935_t = v927_c + v934_t;
     v936_t = v926_b ^ v935_t;
     v937_t = (v936_t >> ((unsigned)(12u) & 31u)) | (v936_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v938_t = v932_t + v937_t;
-    v939_t = v938_t + v16_ld;
+    v938_t = v932_t + v16_ld;
+    v939_t = v938_t + v937_t;
     v940_t = v934_t ^ v939_t;
     v941_t = (v940_t >> ((unsigned)(8u) & 31u)) | (v940_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v942_t = v935_t + v941_t;
@@ -5940,15 +5940,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L26_inl_925_exit:;
   { /* block inl_945_exit */
-    v951_t = v945_a + v946_b;
-    v952_t = v951_t + v15_ld;
+    v951_t = v945_a + v15_ld;
+    v952_t = v951_t + v946_b;
     v953_t = v948_d ^ v952_t;
     v954_t = (v953_t >> ((unsigned)(16u) & 31u)) | (v953_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v955_t = v947_c + v954_t;
     v956_t = v946_b ^ v955_t;
     v957_t = (v956_t >> ((unsigned)(12u) & 31u)) | (v956_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v958_t = v952_t + v957_t;
-    v959_t = v958_t + v18_ld;
+    v958_t = v952_t + v18_ld;
+    v959_t = v958_t + v957_t;
     v960_t = v954_t ^ v959_t;
     v961_t = (v960_t >> ((unsigned)(8u) & 31u)) | (v960_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v962_t = v955_t + v961_t;
@@ -5994,15 +5994,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v1027_c = v40_v9;
   v1028_d = v58_v14;
   { /* block inl_965_exit */
-    v971_t = v965_a + v966_b;
-    v972_t = v971_t + v6_ld;
+    v971_t = v965_a + v6_ld;
+    v972_t = v971_t + v966_b;
     v973_t = v968_d ^ v972_t;
     v974_t = (v973_t >> ((unsigned)(16u) & 31u)) | (v973_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v975_t = v967_c + v974_t;
     v976_t = v966_b ^ v975_t;
     v977_t = (v976_t >> ((unsigned)(12u) & 31u)) | (v976_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v978_t = v972_t + v977_t;
-    v979_t = v978_t + v10_ld;
+    v978_t = v972_t + v10_ld;
+    v979_t = v978_t + v977_t;
     v980_t = v974_t ^ v979_t;
     v981_t = (v980_t >> ((unsigned)(8u) & 31u)) | (v980_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v982_t = v975_t + v981_t;
@@ -6016,15 +6016,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L28_inl_965_exit:;
   { /* block inl_985_exit */
-    v991_t = v985_a + v986_b;
-    v992_t = v991_t + v9_ld;
+    v991_t = v985_a + v9_ld;
+    v992_t = v991_t + v986_b;
     v993_t = v988_d ^ v992_t;
     v994_t = (v993_t >> ((unsigned)(16u) & 31u)) | (v993_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v995_t = v987_c + v994_t;
     v996_t = v986_b ^ v995_t;
     v997_t = (v996_t >> ((unsigned)(12u) & 31u)) | (v996_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v998_t = v992_t + v997_t;
-    v999_t = v998_t + v14_ld;
+    v998_t = v992_t + v14_ld;
+    v999_t = v998_t + v997_t;
     v1000_t = v994_t ^ v999_t;
     v1001_t = (v1000_t >> ((unsigned)(8u) & 31u)) | (v1000_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1002_t = v995_t + v1001_t;
@@ -6038,15 +6038,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L29_inl_985_exit:;
   { /* block inl_1005_exit */
-    v1011_t = v1005_a + v1006_b;
-    v1012_t = v1011_t + v8_ld;
+    v1011_t = v1005_a + v8_ld;
+    v1012_t = v1011_t + v1006_b;
     v1013_t = v1008_d ^ v1012_t;
     v1014_t = (v1013_t >> ((unsigned)(16u) & 31u)) | (v1013_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1015_t = v1007_c + v1014_t;
     v1016_t = v1006_b ^ v1015_t;
     v1017_t = (v1016_t >> ((unsigned)(12u) & 31u)) | (v1016_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1018_t = v1012_t + v1017_t;
-    v1019_t = v1018_t + v4_ld;
+    v1018_t = v1012_t + v4_ld;
+    v1019_t = v1018_t + v1017_t;
     v1020_t = v1014_t ^ v1019_t;
     v1021_t = (v1020_t >> ((unsigned)(8u) & 31u)) | (v1020_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1022_t = v1015_t + v1021_t;
@@ -6060,15 +6060,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L30_inl_1005_exit:;
   { /* block inl_1025_exit */
-    v1031_t = v1025_a + v1026_b;
-    v1032_t = v1031_t + v19_ld;
+    v1031_t = v1025_a + v19_ld;
+    v1032_t = v1031_t + v1026_b;
     v1033_t = v1028_d ^ v1032_t;
     v1034_t = (v1033_t >> ((unsigned)(16u) & 31u)) | (v1033_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1035_t = v1027_c + v1034_t;
     v1036_t = v1026_b ^ v1035_t;
     v1037_t = (v1036_t >> ((unsigned)(12u) & 31u)) | (v1036_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1038_t = v1032_t + v1037_t;
-    v1039_t = v1038_t + v12_ld;
+    v1038_t = v1032_t + v12_ld;
+    v1039_t = v1038_t + v1037_t;
     v1040_t = v1034_t ^ v1039_t;
     v1041_t = (v1040_t >> ((unsigned)(8u) & 31u)) | (v1040_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1042_t = v1035_t + v1041_t;
@@ -6114,15 +6114,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v1107_c = v44_v11;
   v1108_d = v60_v15;
   { /* block inl_1045_exit */
-    v1051_t = v1045_a + v1046_b;
-    v1052_t = v1051_t + v13_ld;
+    v1051_t = v1045_a + v13_ld;
+    v1052_t = v1051_t + v1046_b;
     v1053_t = v1048_d ^ v1052_t;
     v1054_t = (v1053_t >> ((unsigned)(16u) & 31u)) | (v1053_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1055_t = v1047_c + v1054_t;
     v1056_t = v1046_b ^ v1055_t;
     v1057_t = (v1056_t >> ((unsigned)(12u) & 31u)) | (v1056_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1058_t = v1052_t + v1057_t;
-    v1059_t = v1058_t + v4_ld;
+    v1058_t = v1052_t + v4_ld;
+    v1059_t = v1058_t + v1057_t;
     v1060_t = v1054_t ^ v1059_t;
     v1061_t = (v1060_t >> ((unsigned)(8u) & 31u)) | (v1060_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1062_t = v1055_t + v1061_t;
@@ -6136,15 +6136,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L32_inl_1045_exit:;
   { /* block inl_1065_exit */
-    v1071_t = v1065_a + v1066_b;
-    v1072_t = v1071_t + v9_ld;
+    v1071_t = v1065_a + v9_ld;
+    v1072_t = v1071_t + v1066_b;
     v1073_t = v1068_d ^ v1072_t;
     v1074_t = (v1073_t >> ((unsigned)(16u) & 31u)) | (v1073_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1075_t = v1067_c + v1074_t;
     v1076_t = v1066_b ^ v1075_t;
     v1077_t = (v1076_t >> ((unsigned)(12u) & 31u)) | (v1076_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1078_t = v1072_t + v1077_t;
-    v1079_t = v1078_t + v11_ld;
+    v1078_t = v1072_t + v11_ld;
+    v1079_t = v1078_t + v1077_t;
     v1080_t = v1074_t ^ v1079_t;
     v1081_t = (v1080_t >> ((unsigned)(8u) & 31u)) | (v1080_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1082_t = v1075_t + v1081_t;
@@ -6158,15 +6158,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L33_inl_1065_exit:;
   { /* block inl_1085_exit */
-    v1091_t = v1085_a + v1086_b;
-    v1092_t = v1091_t + v6_ld;
+    v1091_t = v1085_a + v6_ld;
+    v1092_t = v1091_t + v1086_b;
     v1093_t = v1088_d ^ v1092_t;
     v1094_t = (v1093_t >> ((unsigned)(16u) & 31u)) | (v1093_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1095_t = v1087_c + v1094_t;
     v1096_t = v1086_b ^ v1095_t;
     v1097_t = (v1096_t >> ((unsigned)(12u) & 31u)) | (v1096_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1098_t = v1092_t + v1097_t;
-    v1099_t = v1098_t + v8_ld;
+    v1098_t = v1092_t + v8_ld;
+    v1099_t = v1098_t + v1097_t;
     v1100_t = v1094_t ^ v1099_t;
     v1101_t = (v1100_t >> ((unsigned)(8u) & 31u)) | (v1100_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1102_t = v1095_t + v1101_t;
@@ -6180,15 +6180,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L34_inl_1085_exit:;
   { /* block inl_1105_exit */
-    v1111_t = v1105_a + v1106_b;
-    v1112_t = v1111_t + v14_ld;
+    v1111_t = v1105_a + v14_ld;
+    v1112_t = v1111_t + v1106_b;
     v1113_t = v1108_d ^ v1112_t;
     v1114_t = (v1113_t >> ((unsigned)(16u) & 31u)) | (v1113_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1115_t = v1107_c + v1114_t;
     v1116_t = v1106_b ^ v1115_t;
     v1117_t = (v1116_t >> ((unsigned)(12u) & 31u)) | (v1116_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1118_t = v1112_t + v1117_t;
-    v1119_t = v1118_t + v19_ld;
+    v1118_t = v1112_t + v19_ld;
+    v1119_t = v1118_t + v1117_t;
     v1120_t = v1114_t ^ v1119_t;
     v1121_t = (v1120_t >> ((unsigned)(8u) & 31u)) | (v1120_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1122_t = v1115_t + v1121_t;
@@ -6234,15 +6234,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v1187_c = v40_v9;
   v1188_d = v58_v14;
   { /* block inl_1125_exit */
-    v1131_t = v1125_a + v1126_b;
-    v1132_t = v1131_t + v18_ld;
+    v1131_t = v1125_a + v18_ld;
+    v1132_t = v1131_t + v1126_b;
     v1133_t = v1128_d ^ v1132_t;
     v1134_t = (v1133_t >> ((unsigned)(16u) & 31u)) | (v1133_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1135_t = v1127_c + v1134_t;
     v1136_t = v1126_b ^ v1135_t;
     v1137_t = (v1136_t >> ((unsigned)(12u) & 31u)) | (v1136_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1138_t = v1132_t + v1137_t;
-    v1139_t = v1138_t + v5_ld;
+    v1138_t = v1132_t + v5_ld;
+    v1139_t = v1138_t + v1137_t;
     v1140_t = v1134_t ^ v1139_t;
     v1141_t = (v1140_t >> ((unsigned)(8u) & 31u)) | (v1140_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1142_t = v1135_t + v1141_t;
@@ -6256,15 +6256,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L36_inl_1125_exit:;
   { /* block inl_1145_exit */
-    v1151_t = v1145_a + v1146_b;
-    v1152_t = v1151_t + v15_ld;
+    v1151_t = v1145_a + v15_ld;
+    v1152_t = v1151_t + v1146_b;
     v1153_t = v1148_d ^ v1152_t;
     v1154_t = (v1153_t >> ((unsigned)(16u) & 31u)) | (v1153_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1155_t = v1147_c + v1154_t;
     v1156_t = v1146_b ^ v1155_t;
     v1157_t = (v1156_t >> ((unsigned)(12u) & 31u)) | (v1156_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1158_t = v1152_t + v1157_t;
-    v1159_t = v1158_t + v16_ld;
+    v1158_t = v1152_t + v16_ld;
+    v1159_t = v1158_t + v1157_t;
     v1160_t = v1154_t ^ v1159_t;
     v1161_t = (v1160_t >> ((unsigned)(8u) & 31u)) | (v1160_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1162_t = v1155_t + v1161_t;
@@ -6278,15 +6278,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L37_inl_1145_exit:;
   { /* block inl_1165_exit */
-    v1171_t = v1165_a + v1166_b;
-    v1172_t = v1171_t + v10_ld;
+    v1171_t = v1165_a + v10_ld;
+    v1172_t = v1171_t + v1166_b;
     v1173_t = v1168_d ^ v1172_t;
     v1174_t = (v1173_t >> ((unsigned)(16u) & 31u)) | (v1173_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1175_t = v1167_c + v1174_t;
     v1176_t = v1166_b ^ v1175_t;
     v1177_t = (v1176_t >> ((unsigned)(12u) & 31u)) | (v1176_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1178_t = v1172_t + v1177_t;
-    v1179_t = v1178_t + v12_ld;
+    v1178_t = v1172_t + v12_ld;
+    v1179_t = v1178_t + v1177_t;
     v1180_t = v1174_t ^ v1179_t;
     v1181_t = (v1180_t >> ((unsigned)(8u) & 31u)) | (v1180_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1182_t = v1175_t + v1181_t;
@@ -6300,15 +6300,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L38_inl_1165_exit:;
   { /* block inl_1185_exit */
-    v1191_t = v1185_a + v1186_b;
-    v1192_t = v1191_t + v7_ld;
+    v1191_t = v1185_a + v7_ld;
+    v1192_t = v1191_t + v1186_b;
     v1193_t = v1188_d ^ v1192_t;
     v1194_t = (v1193_t >> ((unsigned)(16u) & 31u)) | (v1193_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1195_t = v1187_c + v1194_t;
     v1196_t = v1186_b ^ v1195_t;
     v1197_t = (v1196_t >> ((unsigned)(12u) & 31u)) | (v1196_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1198_t = v1192_t + v1197_t;
-    v1199_t = v1198_t + v17_ld;
+    v1198_t = v1192_t + v17_ld;
+    v1199_t = v1198_t + v1197_t;
     v1200_t = v1194_t ^ v1199_t;
     v1201_t = (v1200_t >> ((unsigned)(8u) & 31u)) | (v1200_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1202_t = v1195_t + v1201_t;
@@ -6354,15 +6354,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v1267_c = v44_v11;
   v1268_d = v60_v15;
   { /* block inl_1205_exit */
-    v1211_t = v1205_a + v1206_b;
-    v1212_t = v1211_t + v6_ld;
+    v1211_t = v1205_a + v6_ld;
+    v1212_t = v1211_t + v1206_b;
     v1213_t = v1208_d ^ v1212_t;
     v1214_t = (v1213_t >> ((unsigned)(16u) & 31u)) | (v1213_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1215_t = v1207_c + v1214_t;
     v1216_t = v1206_b ^ v1215_t;
     v1217_t = (v1216_t >> ((unsigned)(12u) & 31u)) | (v1216_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1218_t = v1212_t + v1217_t;
-    v1219_t = v1218_t + v16_ld;
+    v1218_t = v1212_t + v16_ld;
+    v1219_t = v1218_t + v1217_t;
     v1220_t = v1214_t ^ v1219_t;
     v1221_t = (v1220_t >> ((unsigned)(8u) & 31u)) | (v1220_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1222_t = v1215_t + v1221_t;
@@ -6376,15 +6376,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L40_inl_1205_exit:;
   { /* block inl_1225_exit */
-    v1231_t = v1225_a + v1226_b;
-    v1232_t = v1231_t + v10_ld;
+    v1231_t = v1225_a + v10_ld;
+    v1232_t = v1231_t + v1226_b;
     v1233_t = v1228_d ^ v1232_t;
     v1234_t = (v1233_t >> ((unsigned)(16u) & 31u)) | (v1233_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1235_t = v1227_c + v1234_t;
     v1236_t = v1226_b ^ v1235_t;
     v1237_t = (v1236_t >> ((unsigned)(12u) & 31u)) | (v1236_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1238_t = v1232_t + v1237_t;
-    v1239_t = v1238_t + v14_ld;
+    v1238_t = v1232_t + v14_ld;
+    v1239_t = v1238_t + v1237_t;
     v1240_t = v1234_t ^ v1239_t;
     v1241_t = (v1240_t >> ((unsigned)(8u) & 31u)) | (v1240_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1242_t = v1235_t + v1241_t;
@@ -6398,15 +6398,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L41_inl_1225_exit:;
   { /* block inl_1245_exit */
-    v1251_t = v1245_a + v1246_b;
-    v1252_t = v1251_t + v4_ld;
+    v1251_t = v1245_a + v4_ld;
+    v1252_t = v1251_t + v1246_b;
     v1253_t = v1248_d ^ v1252_t;
     v1254_t = (v1253_t >> ((unsigned)(16u) & 31u)) | (v1253_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1255_t = v1247_c + v1254_t;
     v1256_t = v1246_b ^ v1255_t;
     v1257_t = (v1256_t >> ((unsigned)(12u) & 31u)) | (v1256_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1258_t = v1252_t + v1257_t;
-    v1259_t = v1258_t + v15_ld;
+    v1258_t = v1252_t + v15_ld;
+    v1259_t = v1258_t + v1257_t;
     v1260_t = v1254_t ^ v1259_t;
     v1261_t = (v1260_t >> ((unsigned)(8u) & 31u)) | (v1260_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1262_t = v1255_t + v1261_t;
@@ -6420,15 +6420,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L42_inl_1245_exit:;
   { /* block inl_1265_exit */
-    v1271_t = v1265_a + v1266_b;
-    v1272_t = v1271_t + v12_ld;
+    v1271_t = v1265_a + v12_ld;
+    v1272_t = v1271_t + v1266_b;
     v1273_t = v1268_d ^ v1272_t;
     v1274_t = (v1273_t >> ((unsigned)(16u) & 31u)) | (v1273_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1275_t = v1267_c + v1274_t;
     v1276_t = v1266_b ^ v1275_t;
     v1277_t = (v1276_t >> ((unsigned)(12u) & 31u)) | (v1276_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1278_t = v1272_t + v1277_t;
-    v1279_t = v1278_t + v7_ld;
+    v1278_t = v1272_t + v7_ld;
+    v1279_t = v1278_t + v1277_t;
     v1280_t = v1274_t ^ v1279_t;
     v1281_t = (v1280_t >> ((unsigned)(8u) & 31u)) | (v1280_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1282_t = v1275_t + v1281_t;
@@ -6474,15 +6474,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v1347_c = v40_v9;
   v1348_d = v58_v14;
   { /* block inl_1285_exit */
-    v1291_t = v1285_a + v1286_b;
-    v1292_t = v1291_t + v8_ld;
+    v1291_t = v1285_a + v8_ld;
+    v1292_t = v1291_t + v1286_b;
     v1293_t = v1288_d ^ v1292_t;
     v1294_t = (v1293_t >> ((unsigned)(16u) & 31u)) | (v1293_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1295_t = v1287_c + v1294_t;
     v1296_t = v1286_b ^ v1295_t;
     v1297_t = (v1296_t >> ((unsigned)(12u) & 31u)) | (v1296_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1298_t = v1292_t + v1297_t;
-    v1299_t = v1298_t + v17_ld;
+    v1298_t = v1292_t + v17_ld;
+    v1299_t = v1298_t + v1297_t;
     v1300_t = v1294_t ^ v1299_t;
     v1301_t = (v1300_t >> ((unsigned)(8u) & 31u)) | (v1300_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1302_t = v1295_t + v1301_t;
@@ -6496,15 +6496,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L44_inl_1285_exit:;
   { /* block inl_1305_exit */
-    v1311_t = v1305_a + v1306_b;
-    v1312_t = v1311_t + v11_ld;
+    v1311_t = v1305_a + v11_ld;
+    v1312_t = v1311_t + v1306_b;
     v1313_t = v1308_d ^ v1312_t;
     v1314_t = (v1313_t >> ((unsigned)(16u) & 31u)) | (v1313_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1315_t = v1307_c + v1314_t;
     v1316_t = v1306_b ^ v1315_t;
     v1317_t = (v1316_t >> ((unsigned)(12u) & 31u)) | (v1316_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1318_t = v1312_t + v1317_t;
-    v1319_t = v1318_t + v9_ld;
+    v1318_t = v1312_t + v9_ld;
+    v1319_t = v1318_t + v1317_t;
     v1320_t = v1314_t ^ v1319_t;
     v1321_t = (v1320_t >> ((unsigned)(8u) & 31u)) | (v1320_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1322_t = v1315_t + v1321_t;
@@ -6518,15 +6518,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L45_inl_1305_exit:;
   { /* block inl_1325_exit */
-    v1331_t = v1325_a + v1326_b;
-    v1332_t = v1331_t + v19_ld;
+    v1331_t = v1325_a + v19_ld;
+    v1332_t = v1331_t + v1326_b;
     v1333_t = v1328_d ^ v1332_t;
     v1334_t = (v1333_t >> ((unsigned)(16u) & 31u)) | (v1333_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1335_t = v1327_c + v1334_t;
     v1336_t = v1326_b ^ v1335_t;
     v1337_t = (v1336_t >> ((unsigned)(12u) & 31u)) | (v1336_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1338_t = v1332_t + v1337_t;
-    v1339_t = v1338_t + v18_ld;
+    v1338_t = v1332_t + v18_ld;
+    v1339_t = v1338_t + v1337_t;
     v1340_t = v1334_t ^ v1339_t;
     v1341_t = (v1340_t >> ((unsigned)(8u) & 31u)) | (v1340_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1342_t = v1335_t + v1341_t;
@@ -6540,15 +6540,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L46_inl_1325_exit:;
   { /* block inl_1345_exit */
-    v1351_t = v1345_a + v1346_b;
-    v1352_t = v1351_t + v5_ld;
+    v1351_t = v1345_a + v5_ld;
+    v1352_t = v1351_t + v1346_b;
     v1353_t = v1348_d ^ v1352_t;
     v1354_t = (v1353_t >> ((unsigned)(16u) & 31u)) | (v1353_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1355_t = v1347_c + v1354_t;
     v1356_t = v1346_b ^ v1355_t;
     v1357_t = (v1356_t >> ((unsigned)(12u) & 31u)) | (v1356_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1358_t = v1352_t + v1357_t;
-    v1359_t = v1358_t + v13_ld;
+    v1358_t = v1352_t + v13_ld;
+    v1359_t = v1358_t + v1357_t;
     v1360_t = v1354_t ^ v1359_t;
     v1361_t = (v1360_t >> ((unsigned)(8u) & 31u)) | (v1360_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1362_t = v1355_t + v1361_t;
@@ -6594,15 +6594,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v1427_c = v44_v11;
   v1428_d = v60_v15;
   { /* block inl_1365_exit */
-    v1371_t = v1365_a + v1366_b;
-    v1372_t = v1371_t + v16_ld;
+    v1371_t = v1365_a + v16_ld;
+    v1372_t = v1371_t + v1366_b;
     v1373_t = v1368_d ^ v1372_t;
     v1374_t = (v1373_t >> ((unsigned)(16u) & 31u)) | (v1373_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1375_t = v1367_c + v1374_t;
     v1376_t = v1366_b ^ v1375_t;
     v1377_t = (v1376_t >> ((unsigned)(12u) & 31u)) | (v1376_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1378_t = v1372_t + v1377_t;
-    v1379_t = v1378_t + v9_ld;
+    v1378_t = v1372_t + v9_ld;
+    v1379_t = v1378_t + v1377_t;
     v1380_t = v1374_t ^ v1379_t;
     v1381_t = (v1380_t >> ((unsigned)(8u) & 31u)) | (v1380_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1382_t = v1375_t + v1381_t;
@@ -6616,15 +6616,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L48_inl_1365_exit:;
   { /* block inl_1385_exit */
-    v1391_t = v1385_a + v1386_b;
-    v1392_t = v1391_t + v5_ld;
+    v1391_t = v1385_a + v5_ld;
+    v1392_t = v1391_t + v1386_b;
     v1393_t = v1388_d ^ v1392_t;
     v1394_t = (v1393_t >> ((unsigned)(16u) & 31u)) | (v1393_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1395_t = v1387_c + v1394_t;
     v1396_t = v1386_b ^ v1395_t;
     v1397_t = (v1396_t >> ((unsigned)(12u) & 31u)) | (v1396_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1398_t = v1392_t + v1397_t;
-    v1399_t = v1398_t + v19_ld;
+    v1398_t = v1392_t + v19_ld;
+    v1399_t = v1398_t + v1397_t;
     v1400_t = v1394_t ^ v1399_t;
     v1401_t = (v1400_t >> ((unsigned)(8u) & 31u)) | (v1400_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1402_t = v1395_t + v1401_t;
@@ -6638,15 +6638,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L49_inl_1385_exit:;
   { /* block inl_1405_exit */
-    v1411_t = v1405_a + v1406_b;
-    v1412_t = v1411_t + v18_ld;
+    v1411_t = v1405_a + v18_ld;
+    v1412_t = v1411_t + v1406_b;
     v1413_t = v1408_d ^ v1412_t;
     v1414_t = (v1413_t >> ((unsigned)(16u) & 31u)) | (v1413_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1415_t = v1407_c + v1414_t;
     v1416_t = v1406_b ^ v1415_t;
     v1417_t = (v1416_t >> ((unsigned)(12u) & 31u)) | (v1416_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1418_t = v1412_t + v1417_t;
-    v1419_t = v1418_t + v17_ld;
+    v1418_t = v1412_t + v17_ld;
+    v1419_t = v1418_t + v1417_t;
     v1420_t = v1414_t ^ v1419_t;
     v1421_t = (v1420_t >> ((unsigned)(8u) & 31u)) | (v1420_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1422_t = v1415_t + v1421_t;
@@ -6660,15 +6660,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L50_inl_1405_exit:;
   { /* block inl_1425_exit */
-    v1431_t = v1425_a + v1426_b;
-    v1432_t = v1431_t + v8_ld;
+    v1431_t = v1425_a + v8_ld;
+    v1432_t = v1431_t + v1426_b;
     v1433_t = v1428_d ^ v1432_t;
     v1434_t = (v1433_t >> ((unsigned)(16u) & 31u)) | (v1433_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1435_t = v1427_c + v1434_t;
     v1436_t = v1426_b ^ v1435_t;
     v1437_t = (v1436_t >> ((unsigned)(12u) & 31u)) | (v1436_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1438_t = v1432_t + v1437_t;
-    v1439_t = v1438_t + v14_ld;
+    v1438_t = v1432_t + v14_ld;
+    v1439_t = v1438_t + v1437_t;
     v1440_t = v1434_t ^ v1439_t;
     v1441_t = (v1440_t >> ((unsigned)(8u) & 31u)) | (v1440_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1442_t = v1435_t + v1441_t;
@@ -6714,15 +6714,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v1507_c = v40_v9;
   v1508_d = v58_v14;
   { /* block inl_1445_exit */
-    v1451_t = v1445_a + v1446_b;
-    v1452_t = v1451_t + v4_ld;
+    v1451_t = v1445_a + v4_ld;
+    v1452_t = v1451_t + v1446_b;
     v1453_t = v1448_d ^ v1452_t;
     v1454_t = (v1453_t >> ((unsigned)(16u) & 31u)) | (v1453_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1455_t = v1447_c + v1454_t;
     v1456_t = v1446_b ^ v1455_t;
     v1457_t = (v1456_t >> ((unsigned)(12u) & 31u)) | (v1456_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1458_t = v1452_t + v1457_t;
-    v1459_t = v1458_t + v11_ld;
+    v1458_t = v1452_t + v11_ld;
+    v1459_t = v1458_t + v1457_t;
     v1460_t = v1454_t ^ v1459_t;
     v1461_t = (v1460_t >> ((unsigned)(8u) & 31u)) | (v1460_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1462_t = v1455_t + v1461_t;
@@ -6736,15 +6736,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L52_inl_1445_exit:;
   { /* block inl_1465_exit */
-    v1471_t = v1465_a + v1466_b;
-    v1472_t = v1471_t + v10_ld;
+    v1471_t = v1465_a + v10_ld;
+    v1472_t = v1471_t + v1466_b;
     v1473_t = v1468_d ^ v1472_t;
     v1474_t = (v1473_t >> ((unsigned)(16u) & 31u)) | (v1473_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1475_t = v1467_c + v1474_t;
     v1476_t = v1466_b ^ v1475_t;
     v1477_t = (v1476_t >> ((unsigned)(12u) & 31u)) | (v1476_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1478_t = v1472_t + v1477_t;
-    v1479_t = v1478_t + v7_ld;
+    v1478_t = v1472_t + v7_ld;
+    v1479_t = v1478_t + v1477_t;
     v1480_t = v1474_t ^ v1479_t;
     v1481_t = (v1480_t >> ((unsigned)(8u) & 31u)) | (v1480_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1482_t = v1475_t + v1481_t;
@@ -6758,15 +6758,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L53_inl_1465_exit:;
   { /* block inl_1485_exit */
-    v1491_t = v1485_a + v1486_b;
-    v1492_t = v1491_t + v13_ld;
+    v1491_t = v1485_a + v13_ld;
+    v1492_t = v1491_t + v1486_b;
     v1493_t = v1488_d ^ v1492_t;
     v1494_t = (v1493_t >> ((unsigned)(16u) & 31u)) | (v1493_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1495_t = v1487_c + v1494_t;
     v1496_t = v1486_b ^ v1495_t;
     v1497_t = (v1496_t >> ((unsigned)(12u) & 31u)) | (v1496_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1498_t = v1492_t + v1497_t;
-    v1499_t = v1498_t + v6_ld;
+    v1498_t = v1492_t + v6_ld;
+    v1499_t = v1498_t + v1497_t;
     v1500_t = v1494_t ^ v1499_t;
     v1501_t = (v1500_t >> ((unsigned)(8u) & 31u)) | (v1500_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1502_t = v1495_t + v1501_t;
@@ -6780,15 +6780,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L54_inl_1485_exit:;
   { /* block inl_1505_exit */
-    v1511_t = v1505_a + v1506_b;
-    v1512_t = v1511_t + v12_ld;
+    v1511_t = v1505_a + v12_ld;
+    v1512_t = v1511_t + v1506_b;
     v1513_t = v1508_d ^ v1512_t;
     v1514_t = (v1513_t >> ((unsigned)(16u) & 31u)) | (v1513_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1515_t = v1507_c + v1514_t;
     v1516_t = v1506_b ^ v1515_t;
     v1517_t = (v1516_t >> ((unsigned)(12u) & 31u)) | (v1516_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1518_t = v1512_t + v1517_t;
-    v1519_t = v1518_t + v15_ld;
+    v1518_t = v1512_t + v15_ld;
+    v1519_t = v1518_t + v1517_t;
     v1520_t = v1514_t ^ v1519_t;
     v1521_t = (v1520_t >> ((unsigned)(8u) & 31u)) | (v1520_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1522_t = v1515_t + v1521_t;
@@ -6834,15 +6834,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v1587_c = v44_v11;
   v1588_d = v60_v15;
   { /* block inl_1525_exit */
-    v1531_t = v1525_a + v1526_b;
-    v1532_t = v1531_t + v17_ld;
+    v1531_t = v1525_a + v17_ld;
+    v1532_t = v1531_t + v1526_b;
     v1533_t = v1528_d ^ v1532_t;
     v1534_t = (v1533_t >> ((unsigned)(16u) & 31u)) | (v1533_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1535_t = v1527_c + v1534_t;
     v1536_t = v1526_b ^ v1535_t;
     v1537_t = (v1536_t >> ((unsigned)(12u) & 31u)) | (v1536_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1538_t = v1532_t + v1537_t;
-    v1539_t = v1538_t + v15_ld;
+    v1538_t = v1532_t + v15_ld;
+    v1539_t = v1538_t + v1537_t;
     v1540_t = v1534_t ^ v1539_t;
     v1541_t = (v1540_t >> ((unsigned)(8u) & 31u)) | (v1540_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1542_t = v1535_t + v1541_t;
@@ -6856,15 +6856,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L56_inl_1525_exit:;
   { /* block inl_1545_exit */
-    v1551_t = v1545_a + v1546_b;
-    v1552_t = v1551_t + v11_ld;
+    v1551_t = v1545_a + v11_ld;
+    v1552_t = v1551_t + v1546_b;
     v1553_t = v1548_d ^ v1552_t;
     v1554_t = (v1553_t >> ((unsigned)(16u) & 31u)) | (v1553_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1555_t = v1547_c + v1554_t;
     v1556_t = v1546_b ^ v1555_t;
     v1557_t = (v1556_t >> ((unsigned)(12u) & 31u)) | (v1556_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1558_t = v1552_t + v1557_t;
-    v1559_t = v1558_t + v18_ld;
+    v1558_t = v1552_t + v18_ld;
+    v1559_t = v1558_t + v1557_t;
     v1560_t = v1554_t ^ v1559_t;
     v1561_t = (v1560_t >> ((unsigned)(8u) & 31u)) | (v1560_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1562_t = v1555_t + v1561_t;
@@ -6878,15 +6878,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L57_inl_1545_exit:;
   { /* block inl_1565_exit */
-    v1571_t = v1565_a + v1566_b;
-    v1572_t = v1571_t + v16_ld;
+    v1571_t = v1565_a + v16_ld;
+    v1572_t = v1571_t + v1566_b;
     v1573_t = v1568_d ^ v1572_t;
     v1574_t = (v1573_t >> ((unsigned)(16u) & 31u)) | (v1573_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1575_t = v1567_c + v1574_t;
     v1576_t = v1566_b ^ v1575_t;
     v1577_t = (v1576_t >> ((unsigned)(12u) & 31u)) | (v1576_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1578_t = v1572_t + v1577_t;
-    v1579_t = v1578_t + v5_ld;
+    v1578_t = v1572_t + v5_ld;
+    v1579_t = v1578_t + v1577_t;
     v1580_t = v1574_t ^ v1579_t;
     v1581_t = (v1580_t >> ((unsigned)(8u) & 31u)) | (v1580_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1582_t = v1575_t + v1581_t;
@@ -6900,15 +6900,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L58_inl_1565_exit:;
   { /* block inl_1585_exit */
-    v1591_t = v1585_a + v1586_b;
-    v1592_t = v1591_t + v7_ld;
+    v1591_t = v1585_a + v7_ld;
+    v1592_t = v1591_t + v1586_b;
     v1593_t = v1588_d ^ v1592_t;
     v1594_t = (v1593_t >> ((unsigned)(16u) & 31u)) | (v1593_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1595_t = v1587_c + v1594_t;
     v1596_t = v1586_b ^ v1595_t;
     v1597_t = (v1596_t >> ((unsigned)(12u) & 31u)) | (v1596_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1598_t = v1592_t + v1597_t;
-    v1599_t = v1598_t + v13_ld;
+    v1598_t = v1592_t + v13_ld;
+    v1599_t = v1598_t + v1597_t;
     v1600_t = v1594_t ^ v1599_t;
     v1601_t = (v1600_t >> ((unsigned)(8u) & 31u)) | (v1600_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1602_t = v1595_t + v1601_t;
@@ -6954,15 +6954,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v1667_c = v40_v9;
   v1668_d = v58_v14;
   { /* block inl_1605_exit */
-    v1611_t = v1605_a + v1606_b;
-    v1612_t = v1611_t + v9_ld;
+    v1611_t = v1605_a + v9_ld;
+    v1612_t = v1611_t + v1606_b;
     v1613_t = v1608_d ^ v1612_t;
     v1614_t = (v1613_t >> ((unsigned)(16u) & 31u)) | (v1613_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1615_t = v1607_c + v1614_t;
     v1616_t = v1606_b ^ v1615_t;
     v1617_t = (v1616_t >> ((unsigned)(12u) & 31u)) | (v1616_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1618_t = v1612_t + v1617_t;
-    v1619_t = v1618_t + v4_ld;
+    v1618_t = v1612_t + v4_ld;
+    v1619_t = v1618_t + v1617_t;
     v1620_t = v1614_t ^ v1619_t;
     v1621_t = (v1620_t >> ((unsigned)(8u) & 31u)) | (v1620_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1622_t = v1615_t + v1621_t;
@@ -6976,15 +6976,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L60_inl_1605_exit:;
   { /* block inl_1625_exit */
-    v1631_t = v1625_a + v1626_b;
-    v1632_t = v1631_t + v19_ld;
+    v1631_t = v1625_a + v19_ld;
+    v1632_t = v1631_t + v1626_b;
     v1633_t = v1628_d ^ v1632_t;
     v1634_t = (v1633_t >> ((unsigned)(16u) & 31u)) | (v1633_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1635_t = v1627_c + v1634_t;
     v1636_t = v1626_b ^ v1635_t;
     v1637_t = (v1636_t >> ((unsigned)(12u) & 31u)) | (v1636_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1638_t = v1632_t + v1637_t;
-    v1639_t = v1638_t + v8_ld;
+    v1638_t = v1632_t + v8_ld;
+    v1639_t = v1638_t + v1637_t;
     v1640_t = v1634_t ^ v1639_t;
     v1641_t = (v1640_t >> ((unsigned)(8u) & 31u)) | (v1640_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1642_t = v1635_t + v1641_t;
@@ -6998,15 +6998,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L61_inl_1625_exit:;
   { /* block inl_1645_exit */
-    v1651_t = v1645_a + v1646_b;
-    v1652_t = v1651_t + v12_ld;
+    v1651_t = v1645_a + v12_ld;
+    v1652_t = v1651_t + v1646_b;
     v1653_t = v1648_d ^ v1652_t;
     v1654_t = (v1653_t >> ((unsigned)(16u) & 31u)) | (v1653_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1655_t = v1647_c + v1654_t;
     v1656_t = v1646_b ^ v1655_t;
     v1657_t = (v1656_t >> ((unsigned)(12u) & 31u)) | (v1656_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1658_t = v1652_t + v1657_t;
-    v1659_t = v1658_t + v10_ld;
+    v1658_t = v1652_t + v10_ld;
+    v1659_t = v1658_t + v1657_t;
     v1660_t = v1654_t ^ v1659_t;
     v1661_t = (v1660_t >> ((unsigned)(8u) & 31u)) | (v1660_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1662_t = v1655_t + v1661_t;
@@ -7020,15 +7020,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L62_inl_1645_exit:;
   { /* block inl_1665_exit */
-    v1671_t = v1665_a + v1666_b;
-    v1672_t = v1671_t + v6_ld;
+    v1671_t = v1665_a + v6_ld;
+    v1672_t = v1671_t + v1666_b;
     v1673_t = v1668_d ^ v1672_t;
     v1674_t = (v1673_t >> ((unsigned)(16u) & 31u)) | (v1673_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1675_t = v1667_c + v1674_t;
     v1676_t = v1666_b ^ v1675_t;
     v1677_t = (v1676_t >> ((unsigned)(12u) & 31u)) | (v1676_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1678_t = v1672_t + v1677_t;
-    v1679_t = v1678_t + v14_ld;
+    v1678_t = v1672_t + v14_ld;
+    v1679_t = v1678_t + v1677_t;
     v1680_t = v1674_t ^ v1679_t;
     v1681_t = (v1680_t >> ((unsigned)(8u) & 31u)) | (v1680_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1682_t = v1675_t + v1681_t;
@@ -7074,15 +7074,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v1747_c = v44_v11;
   v1748_d = v60_v15;
   { /* block inl_1685_exit */
-    v1691_t = v1685_a + v1686_b;
-    v1692_t = v1691_t + v10_ld;
+    v1691_t = v1685_a + v10_ld;
+    v1692_t = v1691_t + v1686_b;
     v1693_t = v1688_d ^ v1692_t;
     v1694_t = (v1693_t >> ((unsigned)(16u) & 31u)) | (v1693_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1695_t = v1687_c + v1694_t;
     v1696_t = v1686_b ^ v1695_t;
     v1697_t = (v1696_t >> ((unsigned)(12u) & 31u)) | (v1696_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1698_t = v1692_t + v1697_t;
-    v1699_t = v1698_t + v19_ld;
+    v1698_t = v1692_t + v19_ld;
+    v1699_t = v1698_t + v1697_t;
     v1700_t = v1694_t ^ v1699_t;
     v1701_t = (v1700_t >> ((unsigned)(8u) & 31u)) | (v1700_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1702_t = v1695_t + v1701_t;
@@ -7096,15 +7096,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L64_inl_1685_exit:;
   { /* block inl_1705_exit */
-    v1711_t = v1705_a + v1706_b;
-    v1712_t = v1711_t + v18_ld;
+    v1711_t = v1705_a + v18_ld;
+    v1712_t = v1711_t + v1706_b;
     v1713_t = v1708_d ^ v1712_t;
     v1714_t = (v1713_t >> ((unsigned)(16u) & 31u)) | (v1713_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1715_t = v1707_c + v1714_t;
     v1716_t = v1706_b ^ v1715_t;
     v1717_t = (v1716_t >> ((unsigned)(12u) & 31u)) | (v1716_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1718_t = v1712_t + v1717_t;
-    v1719_t = v1718_t + v13_ld;
+    v1718_t = v1712_t + v13_ld;
+    v1719_t = v1718_t + v1717_t;
     v1720_t = v1714_t ^ v1719_t;
     v1721_t = (v1720_t >> ((unsigned)(8u) & 31u)) | (v1720_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1722_t = v1715_t + v1721_t;
@@ -7118,15 +7118,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L65_inl_1705_exit:;
   { /* block inl_1725_exit */
-    v1731_t = v1725_a + v1726_b;
-    v1732_t = v1731_t + v15_ld;
+    v1731_t = v1725_a + v15_ld;
+    v1732_t = v1731_t + v1726_b;
     v1733_t = v1728_d ^ v1732_t;
     v1734_t = (v1733_t >> ((unsigned)(16u) & 31u)) | (v1733_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1735_t = v1727_c + v1734_t;
     v1736_t = v1726_b ^ v1735_t;
     v1737_t = (v1736_t >> ((unsigned)(12u) & 31u)) | (v1736_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1738_t = v1732_t + v1737_t;
-    v1739_t = v1738_t + v7_ld;
+    v1738_t = v1732_t + v7_ld;
+    v1739_t = v1738_t + v1737_t;
     v1740_t = v1734_t ^ v1739_t;
     v1741_t = (v1740_t >> ((unsigned)(8u) & 31u)) | (v1740_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1742_t = v1735_t + v1741_t;
@@ -7140,15 +7140,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L66_inl_1725_exit:;
   { /* block inl_1745_exit */
-    v1751_t = v1745_a + v1746_b;
-    v1752_t = v1751_t + v4_ld;
+    v1751_t = v1745_a + v4_ld;
+    v1752_t = v1751_t + v1746_b;
     v1753_t = v1748_d ^ v1752_t;
     v1754_t = (v1753_t >> ((unsigned)(16u) & 31u)) | (v1753_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1755_t = v1747_c + v1754_t;
     v1756_t = v1746_b ^ v1755_t;
     v1757_t = (v1756_t >> ((unsigned)(12u) & 31u)) | (v1756_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1758_t = v1752_t + v1757_t;
-    v1759_t = v1758_t + v12_ld;
+    v1758_t = v1752_t + v12_ld;
+    v1759_t = v1758_t + v1757_t;
     v1760_t = v1754_t ^ v1759_t;
     v1761_t = (v1760_t >> ((unsigned)(8u) & 31u)) | (v1760_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1762_t = v1755_t + v1761_t;
@@ -7194,15 +7194,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v1827_c = v40_v9;
   v1828_d = v58_v14;
   { /* block inl_1765_exit */
-    v1771_t = v1765_a + v1766_b;
-    v1772_t = v1771_t + v16_ld;
+    v1771_t = v1765_a + v16_ld;
+    v1772_t = v1771_t + v1766_b;
     v1773_t = v1768_d ^ v1772_t;
     v1774_t = (v1773_t >> ((unsigned)(16u) & 31u)) | (v1773_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1775_t = v1767_c + v1774_t;
     v1776_t = v1766_b ^ v1775_t;
     v1777_t = (v1776_t >> ((unsigned)(12u) & 31u)) | (v1776_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1778_t = v1772_t + v1777_t;
-    v1779_t = v1778_t + v6_ld;
+    v1778_t = v1772_t + v6_ld;
+    v1779_t = v1778_t + v1777_t;
     v1780_t = v1774_t ^ v1779_t;
     v1781_t = (v1780_t >> ((unsigned)(8u) & 31u)) | (v1780_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1782_t = v1775_t + v1781_t;
@@ -7216,15 +7216,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L68_inl_1765_exit:;
   { /* block inl_1785_exit */
-    v1791_t = v1785_a + v1786_b;
-    v1792_t = v1791_t + v17_ld;
+    v1791_t = v1785_a + v17_ld;
+    v1792_t = v1791_t + v1786_b;
     v1793_t = v1788_d ^ v1792_t;
     v1794_t = (v1793_t >> ((unsigned)(16u) & 31u)) | (v1793_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1795_t = v1787_c + v1794_t;
     v1796_t = v1786_b ^ v1795_t;
     v1797_t = (v1796_t >> ((unsigned)(12u) & 31u)) | (v1796_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1798_t = v1792_t + v1797_t;
-    v1799_t = v1798_t + v11_ld;
+    v1798_t = v1792_t + v11_ld;
+    v1799_t = v1798_t + v1797_t;
     v1800_t = v1794_t ^ v1799_t;
     v1801_t = (v1800_t >> ((unsigned)(8u) & 31u)) | (v1800_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1802_t = v1795_t + v1801_t;
@@ -7238,15 +7238,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L69_inl_1785_exit:;
   { /* block inl_1805_exit */
-    v1811_t = v1805_a + v1806_b;
-    v1812_t = v1811_t + v5_ld;
+    v1811_t = v1805_a + v5_ld;
+    v1812_t = v1811_t + v1806_b;
     v1813_t = v1808_d ^ v1812_t;
     v1814_t = (v1813_t >> ((unsigned)(16u) & 31u)) | (v1813_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1815_t = v1807_c + v1814_t;
     v1816_t = v1806_b ^ v1815_t;
     v1817_t = (v1816_t >> ((unsigned)(12u) & 31u)) | (v1816_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1818_t = v1812_t + v1817_t;
-    v1819_t = v1818_t + v8_ld;
+    v1818_t = v1812_t + v8_ld;
+    v1819_t = v1818_t + v1817_t;
     v1820_t = v1814_t ^ v1819_t;
     v1821_t = (v1820_t >> ((unsigned)(8u) & 31u)) | (v1820_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1822_t = v1815_t + v1821_t;
@@ -7260,15 +7260,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L70_inl_1805_exit:;
   { /* block inl_1825_exit */
-    v1831_t = v1825_a + v1826_b;
-    v1832_t = v1831_t + v14_ld;
+    v1831_t = v1825_a + v14_ld;
+    v1832_t = v1831_t + v1826_b;
     v1833_t = v1828_d ^ v1832_t;
     v1834_t = (v1833_t >> ((unsigned)(16u) & 31u)) | (v1833_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1835_t = v1827_c + v1834_t;
     v1836_t = v1826_b ^ v1835_t;
     v1837_t = (v1836_t >> ((unsigned)(12u) & 31u)) | (v1836_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1838_t = v1832_t + v1837_t;
-    v1839_t = v1838_t + v9_ld;
+    v1838_t = v1832_t + v9_ld;
+    v1839_t = v1838_t + v1837_t;
     v1840_t = v1834_t ^ v1839_t;
     v1841_t = (v1840_t >> ((unsigned)(8u) & 31u)) | (v1840_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1842_t = v1835_t + v1841_t;
@@ -7314,15 +7314,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v1907_c = v44_v11;
   v1908_d = v60_v15;
   { /* block inl_1845_exit */
-    v1851_t = v1845_a + v1846_b;
-    v1852_t = v1851_t + v14_ld;
+    v1851_t = v1845_a + v14_ld;
+    v1852_t = v1851_t + v1846_b;
     v1853_t = v1848_d ^ v1852_t;
     v1854_t = (v1853_t >> ((unsigned)(16u) & 31u)) | (v1853_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1855_t = v1847_c + v1854_t;
     v1856_t = v1846_b ^ v1855_t;
     v1857_t = (v1856_t >> ((unsigned)(12u) & 31u)) | (v1856_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1858_t = v1852_t + v1857_t;
-    v1859_t = v1858_t + v6_ld;
+    v1858_t = v1852_t + v6_ld;
+    v1859_t = v1858_t + v1857_t;
     v1860_t = v1854_t ^ v1859_t;
     v1861_t = (v1860_t >> ((unsigned)(8u) & 31u)) | (v1860_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1862_t = v1855_t + v1861_t;
@@ -7336,15 +7336,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L72_inl_1845_exit:;
   { /* block inl_1865_exit */
-    v1871_t = v1865_a + v1866_b;
-    v1872_t = v1871_t + v12_ld;
+    v1871_t = v1865_a + v12_ld;
+    v1872_t = v1871_t + v1866_b;
     v1873_t = v1868_d ^ v1872_t;
     v1874_t = (v1873_t >> ((unsigned)(16u) & 31u)) | (v1873_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1875_t = v1867_c + v1874_t;
     v1876_t = v1866_b ^ v1875_t;
     v1877_t = (v1876_t >> ((unsigned)(12u) & 31u)) | (v1876_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1878_t = v1872_t + v1877_t;
-    v1879_t = v1878_t + v8_ld;
+    v1878_t = v1872_t + v8_ld;
+    v1879_t = v1878_t + v1877_t;
     v1880_t = v1874_t ^ v1879_t;
     v1881_t = (v1880_t >> ((unsigned)(8u) & 31u)) | (v1880_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1882_t = v1875_t + v1881_t;
@@ -7358,15 +7358,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L73_inl_1865_exit:;
   { /* block inl_1885_exit */
-    v1891_t = v1885_a + v1886_b;
-    v1892_t = v1891_t + v11_ld;
+    v1891_t = v1885_a + v11_ld;
+    v1892_t = v1891_t + v1886_b;
     v1893_t = v1888_d ^ v1892_t;
     v1894_t = (v1893_t >> ((unsigned)(16u) & 31u)) | (v1893_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1895_t = v1887_c + v1894_t;
     v1896_t = v1886_b ^ v1895_t;
     v1897_t = (v1896_t >> ((unsigned)(12u) & 31u)) | (v1896_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1898_t = v1892_t + v1897_t;
-    v1899_t = v1898_t + v10_ld;
+    v1898_t = v1892_t + v10_ld;
+    v1899_t = v1898_t + v1897_t;
     v1900_t = v1894_t ^ v1899_t;
     v1901_t = (v1900_t >> ((unsigned)(8u) & 31u)) | (v1900_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1902_t = v1895_t + v1901_t;
@@ -7380,15 +7380,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L74_inl_1885_exit:;
   { /* block inl_1905_exit */
-    v1911_t = v1905_a + v1906_b;
-    v1912_t = v1911_t + v5_ld;
+    v1911_t = v1905_a + v5_ld;
+    v1912_t = v1911_t + v1906_b;
     v1913_t = v1908_d ^ v1912_t;
     v1914_t = (v1913_t >> ((unsigned)(16u) & 31u)) | (v1913_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1915_t = v1907_c + v1914_t;
     v1916_t = v1906_b ^ v1915_t;
     v1917_t = (v1916_t >> ((unsigned)(12u) & 31u)) | (v1916_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1918_t = v1912_t + v1917_t;
-    v1919_t = v1918_t + v9_ld;
+    v1918_t = v1912_t + v9_ld;
+    v1919_t = v1918_t + v1917_t;
     v1920_t = v1914_t ^ v1919_t;
     v1921_t = (v1920_t >> ((unsigned)(8u) & 31u)) | (v1920_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1922_t = v1915_t + v1921_t;
@@ -7434,15 +7434,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   v1987_c = v40_v9;
   v1988_d = v58_v14;
   { /* block inl_1925_exit */
-    v1931_t = v1925_a + v1926_b;
-    v1932_t = v1931_t + v19_ld;
+    v1931_t = v1925_a + v19_ld;
+    v1932_t = v1931_t + v1926_b;
     v1933_t = v1928_d ^ v1932_t;
     v1934_t = (v1933_t >> ((unsigned)(16u) & 31u)) | (v1933_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1935_t = v1927_c + v1934_t;
     v1936_t = v1926_b ^ v1935_t;
     v1937_t = (v1936_t >> ((unsigned)(12u) & 31u)) | (v1936_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1938_t = v1932_t + v1937_t;
-    v1939_t = v1938_t + v15_ld;
+    v1938_t = v1932_t + v15_ld;
+    v1939_t = v1938_t + v1937_t;
     v1940_t = v1934_t ^ v1939_t;
     v1941_t = (v1940_t >> ((unsigned)(8u) & 31u)) | (v1940_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1942_t = v1935_t + v1941_t;
@@ -7456,15 +7456,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L76_inl_1925_exit:;
   { /* block inl_1945_exit */
-    v1951_t = v1945_a + v1946_b;
-    v1952_t = v1951_t + v13_ld;
+    v1951_t = v1945_a + v13_ld;
+    v1952_t = v1951_t + v1946_b;
     v1953_t = v1948_d ^ v1952_t;
     v1954_t = (v1953_t >> ((unsigned)(16u) & 31u)) | (v1953_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1955_t = v1947_c + v1954_t;
     v1956_t = v1946_b ^ v1955_t;
     v1957_t = (v1956_t >> ((unsigned)(12u) & 31u)) | (v1956_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1958_t = v1952_t + v1957_t;
-    v1959_t = v1958_t + v18_ld;
+    v1958_t = v1952_t + v18_ld;
+    v1959_t = v1958_t + v1957_t;
     v1960_t = v1954_t ^ v1959_t;
     v1961_t = (v1960_t >> ((unsigned)(8u) & 31u)) | (v1960_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1962_t = v1955_t + v1961_t;
@@ -7478,15 +7478,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L77_inl_1945_exit:;
   { /* block inl_1965_exit */
-    v1971_t = v1965_a + v1966_b;
-    v1972_t = v1971_t + v7_ld;
+    v1971_t = v1965_a + v7_ld;
+    v1972_t = v1971_t + v1966_b;
     v1973_t = v1968_d ^ v1972_t;
     v1974_t = (v1973_t >> ((unsigned)(16u) & 31u)) | (v1973_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1975_t = v1967_c + v1974_t;
     v1976_t = v1966_b ^ v1975_t;
     v1977_t = (v1976_t >> ((unsigned)(12u) & 31u)) | (v1976_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1978_t = v1972_t + v1977_t;
-    v1979_t = v1978_t + v16_ld;
+    v1978_t = v1972_t + v16_ld;
+    v1979_t = v1978_t + v1977_t;
     v1980_t = v1974_t ^ v1979_t;
     v1981_t = (v1980_t >> ((unsigned)(8u) & 31u)) | (v1980_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v1982_t = v1975_t + v1981_t;
@@ -7500,15 +7500,15 @@ void clv_f32_wg__b2sCompress(uint8_t *restrict v0_h, const uint8_t *restrict v1_
   }
   L78_inl_1965_exit:;
   { /* block inl_1985_exit */
-    v1991_t = v1985_a + v1986_b;
-    v1992_t = v1991_t + v17_ld;
+    v1991_t = v1985_a + v17_ld;
+    v1992_t = v1991_t + v1986_b;
     v1993_t = v1988_d ^ v1992_t;
     v1994_t = (v1993_t >> ((unsigned)(16u) & 31u)) | (v1993_t << ((0u - ((unsigned)(16u) & 31u)) & 31u));
     v1995_t = v1987_c + v1994_t;
     v1996_t = v1986_b ^ v1995_t;
     v1997_t = (v1996_t >> ((unsigned)(12u) & 31u)) | (v1996_t << ((0u - ((unsigned)(12u) & 31u)) & 31u));
-    v1998_t = v1992_t + v1997_t;
-    v1999_t = v1998_t + v4_ld;
+    v1998_t = v1992_t + v4_ld;
+    v1999_t = v1998_t + v1997_t;
     v2000_t = v1994_t ^ v1999_t;
     v2001_t = (v2000_t >> ((unsigned)(8u) & 31u)) | (v2000_t << ((0u - ((unsigned)(8u) & 31u)) & 31u));
     v2002_t = v1995_t + v2001_t;
@@ -51686,21 +51686,20 @@ bool clv_f78_wg__replayFresh(const uint8_t *restrict v0_w, uint64_t v1_c) {
   bool v7_call = 0;
   uint64_t v9_t = 0;
   uint64_t v10_t = 0;
-  uint64_t v14_call = 0;
-  bool v15_t = 0;
-  bool v19_t = 0;
-  uint64_t v20_ite = 0;
-  uint64_t v21_t = 0;
-  bool v22_t = 0;
-  uint64_t v23_ite = 0;
-  uint64_t v24_t = 0;
-  uint64_t v25_t = 0;
+  bool v14_t = 0;
+  bool v15_and = 0;
+  uint64_t v16_call = 0;
+  bool v17_t = 0;
+  bool v21_t = 0;
+  uint64_t v22_ite = 0;
+  uint64_t v23_t = 0;
+  bool v24_t = 0;
+  uint64_t v25_ite = 0;
   uint64_t v26_t = 0;
-  bool v27_t = 0;
-  uint64_t v28_ite = 0;
+  uint64_t v27_t = 0;
+  uint64_t v28_t = 0;
   uint64_t v29_t = 0;
   uint64_t v30_t = 0;
-  uint64_t v31_t = 0;
   _Alignas(8) uint8_t clv_stack0[272];
   __builtin_memset(clv_stack0, 0, 272);
   v2_cpy = clv_stack0;
@@ -51715,38 +51714,37 @@ bool clv_f78_wg__replayFresh(const uint8_t *restrict v0_w, uint64_t v1_c) {
   v5_ld = clv_ld64(v2_cpy + (size_t)v3_call * 8u);
   v6_ld = clv_ld64(((uint8_t *)v0_w) + 256u);
   { /* block inl_11_exit */
-    { /* block inl_16_exit */
-      v19_t = v1_c >= UINT64_C(0xffffffffffffdfff);
-      if (v19_t) {
-        v20_ite = UINT64_C(1);
-      } else {
-        v20_ite = UINT64_C(0);
+    v14_t = v1_c < UINT64_C(0xffffffffffffdfff);
+    if (v14_t) {
+      { /* block inl_18_exit */
+        v21_t = v1_c <= v6_ld;
+        if (v21_t) {
+          v22_ite = UINT64_C(1);
+        } else {
+          v22_ite = UINT64_C(0);
+        }
+        v23_t = v6_ld - v1_c;
+        v24_t = v23_t > UINT64_C(1984);
+        if (v24_t) {
+          v25_ite = UINT64_C(1);
+        } else {
+          v25_ite = UINT64_C(0);
+        }
+        v26_t = v1_c & UINT64_C(63);
+        v27_t = v5_ld >> ((unsigned)(v26_t) & 63u);
+        v28_t = v27_t & UINT64_C(1);
+        v29_t = v25_ite | v28_t;
+        v30_t = v22_ite & v29_t;
+        v16_call = v30_t;
+        goto L2_inl_18_exit;
       }
-      v21_t = v6_ld - v1_c;
-      v22_t = v21_t > UINT64_C(1984);
-      if (v22_t) {
-        v23_ite = UINT64_C(1);
-      } else {
-        v23_ite = UINT64_C(0);
-      }
-      v24_t = v1_c & UINT64_C(63);
-      v25_t = v5_ld >> ((unsigned)(v24_t) & 63u);
-      v27_t = v1_c <= v6_ld;
-      v26_t = v25_t & UINT64_C(1);
-      if (v27_t) {
-        v28_ite = UINT64_C(1);
-      } else {
-        v28_ite = UINT64_C(0);
-      }
-      v29_t = v23_ite | v26_t;
-      v30_t = v28_ite & v29_t;
-      v31_t = v20_ite | v30_t;
-      v14_call = v31_t;
-      goto L2_inl_16_exit;
+      L2_inl_18_exit:;
+      v17_t = v16_call == UINT64_C(0);
+      v15_and = v17_t;
+    } else {
+      v15_and = 0u;
     }
-    L2_inl_16_exit:;
-    v15_t = v14_call == UINT64_C(0);
-    v7_call = v15_t;
+    v7_call = v15_and;
     goto L1_inl_11_exit;
   }
   L1_inl_11_exit:;
@@ -51755,228 +51753,236 @@ bool clv_f78_wg__replayFresh(const uint8_t *restrict v0_w, uint64_t v1_c) {
 
 /* Flow function wg__replayAccept */
 bool clv_f79_wg__replayAccept(uint8_t *restrict v0_w, uint64_t v1_c) {
-  uint64_t v2_ld = 0;
-  uint64_t v3_call = 0;
-  uint64_t v5_ld = 0;
-  bool v6_t = 0;
-  bool v7_and = 0;
-  uint64_t v8_t = 0;
-  uint64_t v9_t = 0;
+  bool v2_t = 0;
+  uint64_t v3_ld = 0;
+  bool v4_t = 0;
+  bool v5_and = 0;
+  uint64_t v6_t = 0;
+  uint64_t v7_t = 0;
+  bool v8_t = 0;
+  uint64_t v9_i = 0;
   bool v10_t = 0;
-  bool v11_t = 0;
-  uint64_t v12_i = 0;
-  bool v13_t = 0;
-  uint64_t v14_ld = 0;
-  uint64_t v15_call = 0;
-  bool v16_call = 0;
-  uint64_t v18_ite = 0;
-  uint64_t v19_call = 0;
-  uint64_t v20_t = 0;
-  bool v21_and = 0;
-  bool v22_t = 0;
-  uint64_t v23_ite = 0;
-  uint64_t v25_t = 0;
-  uint64_t v26_t = 0;
-  uint64_t v28_i = 0;
+  uint64_t v11_ld = 0;
+  uint64_t v12_call = 0;
+  uint64_t v13_call = 0;
+  uint64_t v15_ld = 0;
+  uint64_t v17_call = 0;
+  bool v18_t = 0;
+  uint64_t v19_ite = 0;
+  uint64_t v20_call = 0;
+  bool v21_t = 0;
+  uint64_t v23_i = 0;
+  bool v26_t = 0;
+  bool v27_and = 0;
+  bool v28_call = 0;
+  uint64_t v29_ite = 0;
+  uint64_t v30_call = 0;
   bool v31_t = 0;
-  bool v32_and = 0;
-  bool v33_call = 0;
-  uint64_t v34_ite = 0;
-  uint64_t v35_call = 0;
-  bool v36_t = 0;
-  uint64_t v37_ite = 0;
-  uint64_t v38_call = 0;
+  uint64_t v32_ite = 0;
+  uint64_t v33_call = 0;
+  uint64_t v34_t = 0;
+  uint64_t v38_t = 0;
   uint64_t v39_t = 0;
+  uint64_t v40_t = 0;
+  uint64_t v41_t = 0;
+  uint64_t v42_t = 0;
   uint64_t v43_t = 0;
   uint64_t v44_t = 0;
-  uint64_t v45_t = 0;
-  uint64_t v46_t = 0;
-  uint64_t v47_t = 0;
-  uint64_t v48_t = 0;
+  bool v45_t = 0;
+  uint64_t v46_ite = 0;
+  bool v47_t = 0;
   uint64_t v49_t = 0;
-  bool v50_t = 0;
-  uint64_t v51_ite = 0;
-  bool v52_t = 0;
-  uint64_t v54_t = 0;
+  uint64_t v50_t = 0;
+  uint64_t v52_t = 0;
+  uint64_t v53_t = 0;
   uint64_t v55_t = 0;
-  uint64_t v57_t = 0;
-  uint64_t v58_t = 0;
-  uint64_t v62_call = 0;
-  bool v63_t = 0;
-  bool v67_t = 0;
-  uint64_t v68_ite = 0;
-  uint64_t v69_t = 0;
-  bool v70_t = 0;
-  uint64_t v71_ite = 0;
-  uint64_t v72_t = 0;
+  uint64_t v56_t = 0;
+  uint64_t v60_call = 0;
+  uint64_t v61_t = 0;
+  uint64_t v62_t = 0;
+  uint64_t v63_t = 0;
+  uint64_t v64_t = 0;
+  bool v68_t = 0;
+  uint64_t v69_ite = 0;
+  uint64_t v70_t = 0;
+  bool v71_t = 0;
+  uint64_t v72_ite = 0;
   uint64_t v73_t = 0;
   uint64_t v74_t = 0;
-  bool v75_t = 0;
-  uint64_t v76_ite = 0;
+  uint64_t v75_t = 0;
+  uint64_t v76_t = 0;
   uint64_t v77_t = 0;
-  uint64_t v78_t = 0;
-  uint64_t v79_t = 0;
-  uint64_t v81_t = 0;
-  uint64_t v82_t = 0;
-  { /* block inl_24_exit */
-    v25_t = v1_c >> ((unsigned)(UINT64_C(6)) & 63u);
-    v26_t = v25_t & UINT64_C(31);
-    v3_call = v26_t;
-    goto L0_inl_24_exit;
+  bool v81_t = 0;
+  uint64_t v82_ite = 0;
+  uint64_t v83_t = 0;
+  bool v84_t = 0;
+  uint64_t v85_ite = 0;
+  uint64_t v86_t = 0;
+  uint64_t v87_t = 0;
+  uint64_t v88_t = 0;
+  uint64_t v89_t = 0;
+  uint64_t v90_t = 0;
+  v2_t = v1_c >= UINT64_C(0xffffffffffffdfff);
+  if (v2_t) {
+    return 0u;
   }
-  L0_inl_24_exit:;
-  v2_ld = clv_ld64(v0_w + 256u);
-  v5_ld = clv_ld64(v0_w + (size_t)v3_call * 8u);
-  v6_t = v1_c > v2_ld;
-  if (v6_t) {
-    v8_t = v1_c >> ((unsigned)(UINT64_C(6)) & 63u);
-    v9_t = v2_ld >> ((unsigned)(UINT64_C(6)) & 63u);
-    v10_t = v8_t != v9_t;
-    v7_and = v10_t;
+  v3_ld = clv_ld64(v0_w + 256u);
+  v4_t = v1_c > v3_ld;
+  if (v4_t) {
+    v6_t = v1_c >> ((unsigned)(UINT64_C(6)) & 63u);
+    v7_t = v3_ld >> ((unsigned)(UINT64_C(6)) & 63u);
+    v8_t = v6_t != v7_t;
+    v5_and = v8_t;
   } else {
-    v7_and = 0u;
+    v5_and = 0u;
   }
-  if (v7_and) {
-    v11_t = v1_c >= UINT64_C(0xffffffffffffdfff);
-    if (v11_t) {
-      return 0u;
-    }
-    v12_i = UINT64_C(0);
+  if (v5_and) {
+    v9_i = UINT64_C(0);
     { /* block for_end0 */
-      L2_for1:; /* loop for1 */
+      L1_for1:; /* loop for1 */
       {
-        v13_t = v12_i >= UINT64_C(32);
-        if (v13_t) goto L1_for_end0;
-        v14_ld = clv_ld64(v0_w + (size_t)v12_i * 8u);
-        v28_i = v12_i;
-        { /* block inl_27_exit */
-          v31_t = v1_c > v2_ld;
-          if (v31_t) {
-            { /* block inl_40_exit */
-              v46_t = v2_ld >> ((unsigned)(UINT64_C(6)) & 63u);
-              v43_t = v1_c >> ((unsigned)(UINT64_C(6)) & 63u);
-              v47_t = v28_i - v46_t;
-              v44_t = v2_ld >> ((unsigned)(UINT64_C(6)) & 63u);
-              v48_t = v47_t - UINT64_C(1);
-              v45_t = v43_t - v44_t;
-              v49_t = v48_t & UINT64_C(31);
-              v50_t = v45_t < UINT64_C(32);
-              if (v50_t) {
-                v51_ite = v45_t;
+        v10_t = v9_i >= UINT64_C(32);
+        if (v10_t) goto L0_for_end0;
+        v11_ld = clv_ld64(v0_w + (size_t)v9_i * 8u);
+        v23_i = v9_i;
+        { /* block inl_22_exit */
+          v26_t = v1_c > v3_ld;
+          if (v26_t) {
+            { /* block inl_35_exit */
+              v41_t = v3_ld >> ((unsigned)(UINT64_C(6)) & 63u);
+              v38_t = v1_c >> ((unsigned)(UINT64_C(6)) & 63u);
+              v42_t = v23_i - v41_t;
+              v39_t = v3_ld >> ((unsigned)(UINT64_C(6)) & 63u);
+              v43_t = v42_t - UINT64_C(1);
+              v40_t = v38_t - v39_t;
+              v44_t = v43_t & UINT64_C(31);
+              v45_t = v40_t < UINT64_C(32);
+              if (v45_t) {
+                v46_ite = v40_t;
               } else {
-                v51_ite = UINT64_C(32);
+                v46_ite = UINT64_C(32);
               }
-              v52_t = v49_t < v51_ite;
-              v33_call = v52_t;
-              goto L4_inl_40_exit;
+              v47_t = v44_t < v46_ite;
+              v28_call = v47_t;
+              goto L3_inl_35_exit;
             }
-            L4_inl_40_exit:;
-            v32_and = v33_call;
+            L3_inl_35_exit:;
+            v27_and = v28_call;
           } else {
-            v32_and = 0u;
+            v27_and = 0u;
           }
-          if (v32_and) {
-            v34_ite = UINT64_C(0);
+          if (v27_and) {
+            v29_ite = UINT64_C(0);
           } else {
-            v34_ite = v14_ld;
+            v29_ite = v11_ld;
           }
-          { /* block inl_53_exit */
-            v54_t = v1_c >> ((unsigned)(UINT64_C(6)) & 63u);
-            v55_t = v54_t & UINT64_C(31);
-            v35_call = v55_t;
-            goto L5_inl_53_exit;
+          { /* block inl_48_exit */
+            v49_t = v1_c >> ((unsigned)(UINT64_C(6)) & 63u);
+            v50_t = v49_t & UINT64_C(31);
+            v30_call = v50_t;
+            goto L4_inl_48_exit;
           }
-          L5_inl_53_exit:;
-          v36_t = v28_i == v35_call;
-          if (v36_t) {
-            { /* block inl_56_exit */
-              v57_t = v1_c & UINT64_C(63);
-              v58_t = UINT64_C(1) << ((unsigned)(v57_t) & 63u);
-              v38_call = v58_t;
-              goto L6_inl_56_exit;
+          L4_inl_48_exit:;
+          v31_t = v23_i == v30_call;
+          if (v31_t) {
+            { /* block inl_51_exit */
+              v52_t = v1_c & UINT64_C(63);
+              v53_t = UINT64_C(1) << ((unsigned)(v52_t) & 63u);
+              v33_call = v53_t;
+              goto L5_inl_51_exit;
             }
-            L6_inl_56_exit:;
-            v39_t = v34_ite | v38_call;
-            v37_ite = v39_t;
+            L5_inl_51_exit:;
+            v34_t = v29_ite | v33_call;
+            v32_ite = v34_t;
           } else {
-            v37_ite = v34_ite;
+            v32_ite = v29_ite;
           }
-          v15_call = v37_ite;
-          goto L3_inl_27_exit;
+          v12_call = v32_ite;
+          goto L2_inl_22_exit;
         }
-        L3_inl_27_exit:;
-        clv_st64(v0_w + (size_t)v12_i * 8u, v15_call);
-        v12_i = v12_i + UINT64_C(1);
-        goto L2_for1;
+        L2_inl_22_exit:;
+        clv_st64(v0_w + (size_t)v9_i * 8u, v12_call);
+        v9_i = v9_i + UINT64_C(1);
+        goto L1_for1;
       }
     }
-    L1_for_end0:;
+    L0_for_end0:;
     clv_st64(v0_w + 256u, v1_c);
     return 1u;
   }
-  { /* block inl_59_exit */
-    { /* block inl_64_exit */
-      v67_t = v1_c >= UINT64_C(0xffffffffffffdfff);
-      if (v67_t) {
-        v68_ite = UINT64_C(1);
+  { /* block inl_54_exit */
+    v55_t = v1_c >> ((unsigned)(UINT64_C(6)) & 63u);
+    v56_t = v55_t & UINT64_C(31);
+    v13_call = v56_t;
+    goto L6_inl_54_exit;
+  }
+  L6_inl_54_exit:;
+  v15_ld = clv_ld64(v0_w + (size_t)v13_call * 8u);
+  { /* block inl_57_exit */
+    { /* block inl_65_exit */
+      v68_t = v1_c <= v3_ld;
+      if (v68_t) {
+        v69_ite = UINT64_C(1);
       } else {
-        v68_ite = UINT64_C(0);
+        v69_ite = UINT64_C(0);
       }
-      v69_t = v2_ld - v1_c;
-      v70_t = v69_t > UINT64_C(1984);
-      if (v70_t) {
-        v71_ite = UINT64_C(1);
+      v70_t = v3_ld - v1_c;
+      v71_t = v70_t > UINT64_C(1984);
+      if (v71_t) {
+        v72_ite = UINT64_C(1);
       } else {
-        v71_ite = UINT64_C(0);
+        v72_ite = UINT64_C(0);
       }
-      v72_t = v1_c & UINT64_C(63);
-      v73_t = v5_ld >> ((unsigned)(v72_t) & 63u);
-      v75_t = v1_c <= v2_ld;
-      v74_t = v73_t & UINT64_C(1);
-      if (v75_t) {
-        v76_ite = UINT64_C(1);
-      } else {
-        v76_ite = UINT64_C(0);
-      }
-      v77_t = v71_ite | v74_t;
-      v78_t = v76_ite & v77_t;
-      v79_t = v68_ite | v78_t;
-      v62_call = v79_t;
-      goto L8_inl_64_exit;
+      v73_t = v1_c & UINT64_C(63);
+      v74_t = v15_ld >> ((unsigned)(v73_t) & 63u);
+      v75_t = v74_t & UINT64_C(1);
+      v76_t = v72_ite | v75_t;
+      v77_t = v69_ite & v76_t;
+      v60_call = v77_t;
+      goto L8_inl_65_exit;
     }
-    L8_inl_64_exit:;
-    v63_t = v62_call == UINT64_C(0);
-    v16_call = v63_t;
-    goto L7_inl_59_exit;
+    L8_inl_65_exit:;
+    v61_t = v60_call ^ UINT64_C(1);
+    v62_t = v1_c & UINT64_C(63);
+    v63_t = v61_t << ((unsigned)(v62_t) & 63u);
+    v64_t = v15_ld | v63_t;
+    v17_call = v64_t;
+    goto L7_inl_57_exit;
   }
-  L7_inl_59_exit:;
-  if (v16_call) {
-    { /* block inl_80_exit */
-      v81_t = v1_c & UINT64_C(63);
-      v82_t = UINT64_C(1) << ((unsigned)(v81_t) & 63u);
-      v19_call = v82_t;
-      goto L9_inl_80_exit;
+  L7_inl_57_exit:;
+  v18_t = v1_c > v3_ld;
+  clv_st64(v0_w + (size_t)v13_call * 8u, v17_call);
+  if (v18_t) {
+    v19_ite = v1_c;
+  } else {
+    v19_ite = v3_ld;
+  }
+  { /* block inl_78_exit */
+    v81_t = v1_c <= v3_ld;
+    if (v81_t) {
+      v82_ite = UINT64_C(1);
+    } else {
+      v82_ite = UINT64_C(0);
     }
-    L9_inl_80_exit:;
-    v20_t = v5_ld | v19_call;
-    v18_ite = v20_t;
-  } else {
-    v18_ite = v5_ld;
+    v83_t = v3_ld - v1_c;
+    v84_t = v83_t > UINT64_C(1984);
+    if (v84_t) {
+      v85_ite = UINT64_C(1);
+    } else {
+      v85_ite = UINT64_C(0);
+    }
+    v86_t = v1_c & UINT64_C(63);
+    v87_t = v15_ld >> ((unsigned)(v86_t) & 63u);
+    v88_t = v87_t & UINT64_C(1);
+    v89_t = v85_ite | v88_t;
+    v90_t = v82_ite & v89_t;
+    v20_call = v90_t;
+    goto L9_inl_78_exit;
   }
-  clv_st64(v0_w + (size_t)v3_call * 8u, v18_ite);
-  if (v16_call) {
-    v22_t = v1_c > v2_ld;
-    v21_and = v22_t;
-  } else {
-    v21_and = 0u;
-  }
-  if (v21_and) {
-    v23_ite = v1_c;
-  } else {
-    v23_ite = v2_ld;
-  }
-  clv_st64(v0_w + 256u, v23_ite);
-  return v16_call;
+  L9_inl_78_exit:;
+  clv_st64(v0_w + 256u, v19_ite);
+  v21_t = v20_call == UINT64_C(0);
+  return v21_t;
 }
 
 /* Flow function wg__gcdStepsSecret (sret) */

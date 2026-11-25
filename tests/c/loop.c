@@ -81,7 +81,9 @@ int main(void) {
     a.st[19] = 0; a.st[20] = 0; a.tai -= 3;                                   // a clock that went back
     CHECK(tun_initiate(&a, msg, now + 5) == 148);
     CHECK(wg_consume_initiation(b.st, b.ks, newer, 148, now + 5) == 0);
+    Tun was = b;
     CHECK(wg_consume_initiation(b.st, b.ks, msg, 148, now + 5) == E_TIMESTAMP);
+    CHECK(!memcmp(was.st, b.st, sizeof b.st) && !memcmp(was.ks, b.ks, sizeof b.ks));
     a.tai += 10;
     handshake(&a, &b, now + 6); CHECK(send(&a, &b, 50, 0, now + 6)); CHECK(send(&b, &a, 50, 0, now + 6));
     // time limits: rekey asked at 120 s (the initiator only), refused and erased at 180 s
@@ -127,7 +129,9 @@ int main(void) {
     Tun c; tun_keys(&c); CHECK(tun_init(&c, b.pk, NULL) == 0);
     CHECK(tun_initiate(&c, msg, t0) == 148);
     uint8_t who[32]; CHECK(wg_initiation_static(b.st, b.ks, who, msg, 148) == 0 && !memcmp(who, c.pk, 32));
+    was = b;
     CHECK(wg_consume_initiation(b.st, b.ks, msg, 148, t0) == E_PEER);
+    CHECK(!memcmp(was.st, b.st, sizeof b.st) && !memcmp(was.ks, b.ks, sizeof b.ks));
     // buffers too small, indexes in use or out of range
     CHECK(wg_initiate(a.st, a.ks, msg, 147, e, 1, ts, t0) == E_ARG);
     tai_bytes(ts, 1000000); CHECK(wg_initiate(a.st, a.ks, msg, 148, e, 1ull << 32, ts, t0) == E_ARG);

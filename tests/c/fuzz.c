@@ -6,7 +6,7 @@
 #include "util.h"
 
 static FILE *dump;
-static long kinds[16], rejected, accepted, forged;
+static long kinds[16], rejected, accepted, forged, index_only;
 
 static uint8_t *dup_exact(const uint8_t *p, size_t n) { uint8_t *b = malloc(n ? n : 1); if (n) memcpy(b, p, n); return b; }
 
@@ -25,6 +25,17 @@ static size_t mutate(uint8_t *m, size_t n, const uint8_t *other, size_t on) {
     case 9: { size_t k = rnd() % 260; rnd_bytes(m, k); if (k > 4 && (rnd() & 1)) { m[0] = 1 + rnd() % 4; m[1] = m[2] = m[3] = 0; } return k; }
     default: if (n >= 48) memset(m + n - 32, (int)(rnd() & 255), 32); return n;   // macs or tag
   }
+}
+
+// mac1 as anyone who knows the recipient's public key can make it: the key is public, so an
+// attacker's mutation comes with a right mac1
+static void remac(uint8_t *m, size_t n, const uint8_t pk[32]) {
+  uint8_t b[40], k[32], mac[32];
+  if (n != 148 && n != 92) return;
+  memcpy(b, "mac1----", 8); memcpy(b + 8, pk, 32);
+  wg_blake2s(k, 32, b, 0, b, 40);
+  wg_blake2s(mac, 16, k, 32, m, n - 32);
+  memcpy(m + n - 32, mac, 16);
 }
 
 int main(int argc, char **argv) {
@@ -84,11 +95,10 @@ int main(int argc, char **argv) {
         case 11: r = wg_initiation_static(x.st, x.ks, e, in, ln); break;
         case 12: wg_kind(in, ln); wg_receiver(in, ln); break;
         case 13: wg_replay_accept(x.st, rnd()); wg_replay_fresh(x.st, rnd()); break;
-        case 14: wg_blake2s(e, rnd() % 40, in, ln, ou, lo); wg_hmac(e, e + 0 == e ? x.ks : e, in, ln); break;
+        case 14: wg_blake2s(e, rnd() % 40, in, ln, ou, lo); wg_hmac(e, x.ks, in, ln); break;
         default: { uint8_t tag[16]; wg_aead_open(ou, lo, in, x.ks, nonce, src, 6, ou, 0); wg_aead_seal(ou, lo, tag, x.ks, nonce, in, ln, m, lo); wg_poly1305(tag, x.ks, in, ln); } break;
       }
-      // random keys never open anything
-      if (r < WG_ERR && ln == 148 && 0) forged++;
+      (void)r;
       free(in); free(ou);
       total++;
       continue;
@@ -113,6 +123,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < muts; i++) k = mutate(m, k, other, on);
     genuine = k == n && memcmp(m, orig, n) == 0;
     // mac2 is not checked without load: a change there alone is not a forgery
+    if ((kind == 0 || kind == 1 || kind == 5) && rnd() % 4) remac(m, k, kind == 1 ? a.pk : b.pk);
+    genuine = k == n && memcmp(m, orig, n) == 0;
     bool only_mac2 = k == n && (kind == 0 || kind == 1 || kind == 5) && memcmp(m, orig, n - 16) == 0;
     uint8_t *in = dup_exact(m, k);
     size_t lo = k >= 32 ? k - 32 : 0; uint8_t *ou = malloc(lo ? lo : 1);
@@ -121,6 +133,7 @@ int main(int argc, char **argv) {
     else if (kind == 1) r = wg_consume_response(to->st, to->ks, in, k, now);
     else if (kind == 2) r = wg_consume_cookie(to->st, to->ks, in, k, now);
     else r = wg_decap(to->st, to->ks, ou, lo, in, k, now);
+    Tun after = *to;
     total++;
     // a splice of the previous genuine packet is genuine too (kind 3, 4: other was never sent)
     bool other_whole = (kind == 3 || kind == 4) && k == on && memcmp(m, other, on) == 0;
@@ -128,7 +141,11 @@ int main(int argc, char **argv) {
       accepted++;
       bool ok = genuine || only_mac2 || other_whole;
       if (kind == 5) ok = false;                                // no valid mac2 was ever sent here
-      if (!ok) { forged++; fails++; printf("FORGERY kind %d seed case %ld\n", kind, c); }
+      // bytes 4..8 of a handshake message, the sender index, are covered by mac1 alone (the
+      // whitepaper's transcript hash does not include them), and anyone can make a mac1: a
+      // change there, and in the macs, is all that may differ in an accepted message
+      if (!ok && k == n && (kind == 0 || kind == 1) && !memcmp(m, orig, 4) && !memcmp(m + 8, orig + 8, n - 8 - 32)) { ok = true; index_only++; }
+      if (!ok) { forged++; fails++; if (forged < 20) printf("FORGERY kind %d seed case %ld\n", kind, c); }
       if (kind >= 3 && kind != 5) { CHECK(r == bl && memcmp(ou, body, bl) == 0);
         // the same packet again is a replay
         CHECK(wg_decap(to->st, to->ks, ou, lo, in, k, now) == E_REPLAY); }
@@ -143,14 +160,14 @@ int main(int argc, char **argv) {
       uint32_t h[3] = {(uint32_t)(kind == 0 ? 0 : kind == 1 ? 1 : kind == 2 ? 2 : kind == 5 ? 5 : 3), (uint32_t)k, (uint32_t)lo};
       fwrite(h, 4, 3, dump); fwrite(&now, 8, 1, dump); fwrite(&r, 8, 1, dump);
       fwrite(before.st, 2048, 1, dump); fwrite(before.ks, 704, 1, dump); fwrite(in, 1, k, dump);
-      if (r < WG_ERR && kind >= 3 && kind != 5) {}
+      fwrite(after.st, 2048, 1, dump); fwrite(after.ks, 704, 1, dump);
     }
     free(in); free(ou);
-    if (kind == 0 && r < WG_ERR) b.st[17] = before.st[17], b.st[18] = before.st[18], b = before;   // keep the tunnel as it was
+    if (kind == 0 && r < WG_ERR) b = before;                    // keep the tunnel as it was
   }
   if (dump) fclose(dump);
   printf("fuzz: %ld cases (", cases);
   for (int i = 0; i < 8; i++) printf("%s%ld", i ? "/" : "", kinds[i]);
-  printf(" by kind), %ld rejected, %ld accepted, %ld forgeries, %ld checks, %ld failed\n", rejected, accepted, forged, total, fails);
+  printf(" by kind), %ld rejected, %ld accepted (%ld with only the unauthenticated sender index changed), %ld forgeries, %ld checks, %ld failed\n", rejected, accepted, index_only, forged, total, fails);
   return fails != 0;
 }

@@ -16,11 +16,11 @@ private const B2S_IV: Array<U32, 8> =
 // The mixing function G (RFC 7693 section 3.1).
 inline fun b2sG(a: Secret<U32>, b: Secret<U32>, c: Secret<U32>, d: Secret<U32>, x: Secret<U32>,
   y: Secret<U32>): (Secret<U32>, Secret<U32>, Secret<U32>, Secret<U32>) {
-  val a1 = a +% b +% x
+  val a1 = (a +% x) +% b                          // the message word first: b is the late operand
   val d1 = rotr(d ^ a1, 16)
   val c1 = c +% d1
   val b1 = rotr(b ^ c1, 12)
-  val a2 = a1 +% b1 +% y
+  val a2 = (a1 +% y) +% b1
   val d2 = rotr(d1 ^ a2, 8)
   val c2 = c1 +% d2
   val b2 = rotr(b1 ^ c2, 7)

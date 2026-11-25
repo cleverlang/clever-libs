@@ -50,6 +50,12 @@ law replay_fresh_is_definition(w: U64, last: U64, c: U64):
     (c < REJECT_AFTER_MESSAGES && (c > last || (!rpTooOld(last, c) && (w & rpBit(c)) == 0u64)))
   proof by bv
 
+// the fast path's store: c's bit is set exactly when c is accepted, and nothing else changes
+law replay_mark(w: U64, last: U64, c: U64):
+  !(c < REJECT_AFTER_MESSAGES) ||
+    rpMark(w, last, c) == (if (rpFresh(w, last, c)) { w | rpBit(c) } else { w })
+  proof by bv
+
 // a duplicate of a counter just accepted is refused
 law replay_duplicate_rejected(w: U64, last: U64, c: U64):
   !(rpFresh(w, last, c)) ||
