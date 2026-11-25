@@ -96,6 +96,12 @@ int main(int argc, char **argv) {
   uint8_t tag[16];
   CHECK(quic_header_parse(rt.p, rt.n, 0, h) == 0 && h[0] == 3 && h[7] == 5 && !memcmp(rt.p + h[6], "token", 5));
   CHECK(quic_retry_tag(tag, dcid.p, dcid.n, rt.p, rt.n - 16) == 0); CHECK(!memcmp(tag, rt.p + rt.n - 16, 16));
+  { Hex sc = hex_of("f067a5502a4262b5");
+    CHECK(quic_retry(out, sizeof out, dcid.p, dcid.n, 0, 0, sc.p, sc.n, (uint8_t *)"token", 5, 15) == rt.n && eq(out, rt));
+    CHECK(quic_retry(out, rt.n - 1, dcid.p, dcid.n, 0, 0, sc.p, sc.n, (uint8_t *)"token", 5, 15) == E_SPACE);
+    CHECK(quic_retry_check(dcid.p, dcid.n, rt.p, rt.n) == 0);
+    for (size_t k = 0; k < rt.n; k++) { memcpy(buf, rt.p, rt.n); buf[k] ^= 1; CHECK(quic_retry_check(dcid.p, dcid.n, buf, rt.n) == E_AUTH); }
+    CHECK(quic_retry_check(dcid.p, dcid.n - 1, rt.p, rt.n) == E_AUTH); }
   // A.5
   Hex sec = V("chacha_secret"), ch = V("chacha_header"), cp = V("chacha_packet");
   CHECK(quic_keys_install(ks, CHACHA, sec.p) == 0);

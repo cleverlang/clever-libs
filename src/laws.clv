@@ -142,9 +142,9 @@ law range_grow_below(lo: U64, hi: U64, pn: U64, x: U64): !(lo <= hi && hi <= PN_
   || rangeHas(pn, hi, x) == (rangeHas(lo, hi, x) || x == pn)
   proof by bv
 // two ranges with one number between them, joined by it
-law range_join(lo: U64, hi: U64, lo2: U64, hi2: U64, pn: U64, x: U64):
-  !(lo2 <= hi2 && hi2 < lo && lo <= hi && hi <= PN_MAX && rangeBelow(lo, pn) && rangeAbove(hi2, pn))
-  || rangeHas(lo2, hi, x) == (rangeHas(lo, hi, x) || rangeHas(lo2, hi2, x) || x == pn)
+law range_join(lo2: U64, hi: U64, pn: U64, x: U64): !(lo2 < pn && pn < hi && hi <= PN_MAX)
+  || (rangeBelow(pn +% 1u64, pn) && rangeAbove(pn -% 1u64, pn)
+    && rangeHas(lo2, hi, x) == (rangeHas(pn +% 1u64, hi, x) || rangeHas(lo2, pn -% 1u64, x) || x == pn))
   proof by bv
 
 // ---- frames (RFC 9000 section 12.4) --------------------------------------------------------------------

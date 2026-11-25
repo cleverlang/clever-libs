@@ -161,6 +161,10 @@ static void c_packet(void) {
   quic_long_header(o, below(64), below(6), s, below(z + 1), s, below(z + 1), s, below(z + 1), rnd() >> below(64), rnd() >> below(10), below(7), below(10));
   uint8_t tag[16];
   quic_retry_tag(tag, s, below(z + 1), s, z);
+  { uint32_t ver[4] = {1, 2, 3, 4}; quic_version_negotiation(o, below(64), s, below(z + 1), s, below(z + 1), ver, below(5), rnd()); }
+  quic_retry_check(s, below(z + 1), s, z);
+  uint64_t rl = quic_retry(o, below(64), s, below(z + 1), s, below(z + 1), s, below(z + 1), s, below(z + 1), rnd());
+  if (!ISERR(rl)) { uint64_t hh[12]; CHECK(rl <= 64 && quic_header_parse(o, rl, 0, hh) == 0 && hh[0] == 3); }
   free(s); free(o);
 }
 

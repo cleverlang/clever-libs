@@ -63,6 +63,12 @@ int main(void) {
   CHECK(hp("c0000000ff" "15" C20 "15" "00" "00", 0) == E_VERSION);                 // RFC 8999: another version's CIDs may be longer
   CHECK(hp("8000000000" "00" "00" "00000001", 0) == 0); CHECK(hp("8000000000" "00" "00", 0) == E_PACKET); CHECK(hp("8000000000" "00" "00" "000000010a", 0) == E_PACKET);
   CHECK(hp("f000000001" "00" "00" "aa" "000102030405060708090a0b0c0d0e0f", 0) == 0); CHECK(hp("f000000001" "00" "00" "000102030405060708090a0b0c0d0e", 0) == E_TRUNCATED);
+  // Version Negotiation out and back; Retry needs a token
+  { uint8_t d[200] = {1}, o[600]; uint32_t ver[2] = {0x1a2a3a4a, 1}; uint64_t h[12];
+    uint64_t n = quic_version_negotiation(o, sizeof o, d, 200, d, 3, ver, 2, 0xff);
+    CHECK(n == 5 + 1 + 200 + 1 + 3 + 8 && o[0] == 0xff && quic_header_parse(o, n, 0, h) == 0 && h[0] == 4 && h[3] == 200 && h[5] == 3 && h[9] == 2 && h[8] == n - 8);
+    CHECK(!memcmp(o + n - 8, "\x1a\x2a\x3a\x4a\0\0\0\1", 8)); CHECK(quic_version_negotiation(o, n - 1, d, 200, d, 3, ver, 2, 0) == E_SPACE && quic_version_negotiation(o, 600, d, 200, d, 3, ver, 0, 0) == E_ARG);
+    CHECK(quic_retry(o, 600, d, 8, d, 8, d, 8, d, 0, 0) == E_ARG && quic_retry(o, 600, d, 8, d, 21, d, 8, d, 3, 0) == E_ARG); }
   // A.2: the shortest length whose window is twice what is unacknowledged, at the edges
   CHECK(quic_pn_len(127, NO_PN) == 1 && quic_pn_len(128, NO_PN) == 2 && quic_pn_len(1128, 1000) == 1 && quic_pn_len(1129, 1000) == 2);
   CHECK(quic_pn_len(1000 + 32768, 1000) == 2 && quic_pn_len(1000 + 32769, 1000) == 3 && quic_pn_len(1000 + (1 << 23), 1000) == 3 && quic_pn_len(1001 + (1 << 23), 1000) == 4);

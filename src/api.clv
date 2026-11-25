@@ -45,6 +45,17 @@ export fun quic_retry_tag(tag: &mut Array<U8, 16>, odcid: &Bytes, retry: &Bytes)
   if (retryTag(tag, odcid, retry)) { 0u64 } else { E_ARG }
 
 @noabort(strict)
+export fun quic_retry(out: &mut Bytes, odcid: &Bytes, dcid: &Bytes, scid: &Bytes, token: &Bytes, unused: U64): U64 =
+  retryPacket(out, odcid, dcid, scid, token, unused)
+
+@noabort(strict)
+export fun quic_retry_check(odcid: &Bytes, pkt: &Bytes): U64 = retryCheck(odcid, pkt)
+
+@noabort(strict)
+export fun quic_version_negotiation(out: &mut Bytes, dcid: &Bytes, scid: &Bytes, versions: &Slice<U32>, rnd: U64): U64 =
+  versionPacket(out, dcid, scid, versions, rnd)
+
+@noabort(strict)
 export fun quic_pn_len(pn: U64, acked: U64): U64 = pnBytes(pn, acked)
 
 @noabort(strict)

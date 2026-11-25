@@ -1,0 +1,165 @@
+# Design
+
+## What it is
+
+The protocol core of QUIC v1 and HTTP/3, sans I/O: bytes in, bytes out. It is the layers below a
+connection: packets, keys, frames, loss recovery and congestion control, HTTP/3 frames and QPACK. It
+is not a connection: the TLS 1.3 handshake, streams and their reassembly, flow control, connection
+IDs, migration, timers and sockets belong to the host. Nothing here allocates or keeps global state;
+every buffer is the caller's.
+
+| File | What |
+|---|---|
+| `src/varint.clv` | variable-length integers (RFC 9000 §16) |
+| `src/packet.clv` | long and short headers, whole Retry and Version Negotiation packets; the Retry tag |
+| `src/header_prot.clv` | packet numbers, header protection, packet protection |
+| `src/keys.clv`, `sha256.clv` | Initial secrets, keys of a traffic secret, key updates; HKDF-SHA256 |
+| `src/aes.clv`, `aes_sbox.clv`, `gcm.clv` | AES-128 bitsliced, GCM |
+| `src/chacha20poly1305.clv` | ChaCha20-Poly1305, the ChaCha20 mask |
+| `src/frame.clv` | every frame of RFC 9000, 0x00 to 0x1e, decoded and encoded |
+| `src/recovery.clv` | RFC 9002 with NewReno or CUBIC (RFC 9438); received packet number ranges |
+| `src/h3_qpack.clv`, `qpack_tables.clv`, `huffman.clv`, `huff_tables.clv` | HTTP/3 frames; QPACK with the static table |
+| `src/api.clv`, `layout.clv` | the 38 exports; error codes and the key context |
+| `src/laws.clv`, `huff_laws.clv` | the laws |
+
+Where code comes from: ChaCha20-Poly1305 is adapted from clever-wg (cleverlang's `lib/crypto`); the
+Huffman tables, decoder and their laws, and the prefix-integer word functions, from clever-http; the
+SHA-256 block function from `lib/crypto`. Each file says what changed. The S-box circuit is Boyar and
+Peralta's.
+
+## Packets
+
+`headerParse` reads a header without keys. It checks what RFC 8999 and RFC 9000 §17 let a receiver
+check there (fixed bit, connection ID lengths, lengths that fit, room for a sample) and gives where
+the packet ends, so coalesced packets are split by the caller.
+
+`protect` takes a clear header that ends with its packet number, and the payload. `unprotect` removes
+header protection in place, reconstructs the packet number (RFC 9000 A.3), opens the payload into
+another buffer, and only then looks at the reserved bits. When the packet does not authenticate it
+puts header protection back, so the input is as it was, and the output holds no plaintext: it is
+cleared (the decryption is one pass). A caller with two key generations tries each context; the
+header protection key is the same.
+
+Two ciphers: AEAD_AES_128_GCM and AEAD_CHACHA20_POLY1305. AES-256-GCM (SHA-384) and AES-128-CCM are
+not here. RFC 9001 §6.6's limits on packets per key are the caller's to count.
+
+## AES
+
+Clever has no AES instruction, and its secrecy checker rejects an index, or a vector table lookup, that
+depends on a secret. So AES is bitsliced: eight blocks are eight 128-bit planes, SubBytes is a
+113-gate circuit, ShiftRows and MixColumns are byte shuffles and exclusive-ors. `aes16` runs two
+batches a round at a time, because the circuit is deep and one batch leaves a wide core waiting.
+That is about 0.9 GB/s on an M5 Max, against 8 or 9 GB/s for AES instructions: the price of the
+constant-time guarantee without the instruction, and the main losses in BENCHMARKS.md. GHASH is
+carry-less multiplication (PMULL where the CPU has it), eight blocks per reduction.
+
+## Secrets
+
+Keys, IVs, traffic secrets, key schedules, GHASH keys, the keystream, HMAC states and expected tags
+are `Secret<..>`: the compiler refuses a branch, an index, a division or a trap that depends on one.
+Values become public only at `declassify`, in the functions `tests/declassify.expect` lists (the gate
+compares): ciphertext and plaintext bytes at the XOR, tags that are sent, the header protection mask,
+and one-bit tag verdicts.
+
+Three wrappers (`ctClmul`, `ctRounds4`, `ctSched4`) declassify for another reason: the compiler's
+hardware intrinsics take public vectors. Each passes its operands to one intrinsic and relabels the
+result. The intrinsics' reference bodies are branch-free and index-free. This is a trust decision: at
+those three places the type system stops checking.
+
+Not claimed: that clang keeps the property, anything about speculation, or that locals are erased from
+the stack. The key context is the caller's to erase.
+
+## Frames
+
+A decoded frame is 8 words; data stays where it is and ACK ranges go to a caller's array. Decoding
+refuses what the RFC calls malformed: ranges below zero, stream and crypto data past 2^62 - 1, an
+empty NEW_TOKEN, stream counts above 2^60, NEW_CONNECTION_ID's lengths and order, a frame type not in
+its shortest form, a frame its packet type may not carry, a packet without frames. In 0-RTT packets it
+refuses the frames RFC 9000 §12.4 lists as impossible there. DATAGRAM (RFC 9221) is not decoded.
+
+## Recovery
+
+One array of words: a header and, per packet number space, a ring of 24-byte slots. `recSent`
+refuses a packet when the ring is full, so a caller bounds what it has outstanding (64 packets in the
+Initial and Handshake spaces, a chosen power of two for application data). `recAck` reports the newly
+acknowledged and the lost packet numbers; what was in them is the caller's. Times are nanoseconds.
+
+It follows RFC 9002's appendices, with these choices: the packet threshold 3 and time threshold 9/8;
+congestion avoidance by RFC 3465 byte counting; persistent congestion over consecutive lost numbers
+of one space found lost together (stricter than the RFC allows, never looser); acknowledgment delay
+ignored in the Initial space; CUBIC in integers with milliseconds, the Reno-friendly region and fast
+convergence. There is no pacing, HyStart++, spurious-loss detection or ECN validation (the caller
+passes a CE count only if it trusts it).
+
+## HTTP/3 and QPACK
+
+QPACK uses the static table only: the encoder makes no dynamic entry, and the decoder is for an endpoint
+that leaves SETTINGS_QPACK_MAX_TABLE_CAPACITY at 0, so a reference to a dynamic entry, or a nonzero
+Required Insert Count, is an error. There are no encoder or decoder stream instructions to handle in
+that mode. The decoder optionally checks every field as RFC 9114 §4.2 says; pseudo-header rules
+across a message are the caller's. `h3Decode` enforces which frame may come on which stream, SETTINGS
+first and once, reserved HTTP/2 types and settings, exact lengths.
+
+## What is checked, and by what
+
+| Claim | By |
+|---|---|
+| 136 laws | Clever's kernel: bit-blasting with LRAT certificates, or evaluation of closed claims |
+| no input traps any export | `@noabort(strict)` on all 38, by the compiler's checks engine under `CLEVER_TV=strict`; the C and wasm backends are tested, not proven |
+| no trap in what is shipped | the gate counts trap tokens in the C, trap instructions in its object, `unreachable` and imports in the wasm: 0 of each |
+| the packets are RFC 9001's | Appendix A, every value, read from the RFC's text; OpenSSL on random packets |
+| the RFCs' rules | `tests/c/rules.c`, inputs written by hand |
+| recovery | `tests/c/recovery.c` (RFC 9002 and 9438 in floating point); quiche on random traces |
+| interoperation | `tests/c/interop.c`: quiche 0.30.1, layer by layer and live |
+| memory safety of the C | ASan and UBSan, every buffer an exact heap block |
+| wasm equals native | the fuzzer's cases, outcome by outcome |
+| the tests notice | `tests/mutants.sh`: 33 planted bugs |
+
+The laws:
+
+- **Varints**: the shortest length is minimal and fits; decoding any encoding of sufficient length gives
+  the value and the length whatever bytes follow; re-encoding in the same length gives the bytes back;
+  shortest encodings are distinct.
+- **Packet numbers**: for every largest processed number and every number in the window around the next
+  one, `decodePn` of the truncated number is that number, at each of the 4 lengths; the result is always
+  congruent to what was sent; a length chosen by `pnBytes` decodes at every receiver that may hold
+  anything from the acknowledged number up; that length is the least.
+- **Header protection**: applying a mask twice is the identity, on the first byte and on the packet
+  number; unprotecting, which learns the packet number's length from the byte it has just uncovered,
+  undoes protecting; form bits and the bytes after the packet number do not change.
+- **Nonces**: two packet numbers never share one under an IV.
+- **ACK ranges**: an accepted range lies below the one before, at least one number apart, with nothing
+  underflowed; exactly the ranges that would pass zero are refused; what is encoded decodes. For the
+  receiver's set: growing and joining ranges add exactly the new number.
+- **Frames, HTTP/3**: the packed tables are RFC 9000's table 3 and RFC 9110's tchar; SETTINGS first and
+  once; reserved types never.
+- **Recovery**: RTT smoothing stays between its inputs (less 2 ns of rounding), the loss delay and PTO
+  respect their floors, loss detection is monotone and never early.
+- **AES**: the circuit is FIPS 197's S-box on every byte (by evaluation, all 256 values in mixed lanes).
+- **QPACK**: prefix integers, for prefixes of 3, 4, 6, 7 and 8 bits and every value below 2^32, both ways,
+  whatever bits and bytes surround them; every static entry is found by its name and value. **Huffman**: the
+  code is canonical, complete and prefix-free, and every decode table entry agrees with it.
+
+They are about arithmetic and decisions. They are not a proof that AES, GHASH, ChaCha20 or SHA-256 compute
+their standards, of the vector code (the kernel does not translate vectors), of the byte loops that join
+the word functions, or of any security property of QUIC. Prefix integers from 2^32 to 2^62 are tested.
+
+## Interop
+
+`tests/c/interop.c` runs quiche 0.30.1 in the same process: packets of every type protected by each and
+opened by the other, byte for byte; frames parsed and written by both; QPACK sections byte for byte, but
+that a static entry with an empty value is sent here as one index where quiche sends a name reference
+and an empty string; recovery traces with equal RTT state, losses, bytes in flight and timers, and
+windows equal outside congestion avoidance, where the two count acknowledged bytes from different starts
+(at most two datagrams apart). Live: a quiche client and server handshake and exchange an HTTP/3
+request; with their logged secrets every packet they sent is opened, its frames parsed and the packet
+rebuilt byte for byte, and packets made here (an HTTP/3 request with an ACK, stream data) are delivered
+to the quiche server, which reads them and drops a forged one. The live connections negotiate
+AES-128-GCM; ChaCha20-Poly1305 is covered packet by packet. ngtcp2 and nghttp3 are cross-checked by the
+benchmark before it times anything.
+
+## wasm
+
+`dist/clever_quic.wasm` is the LLVM route (SIMD128): 0 imports, 0 `unreachable`. SHA-256 and carry-less
+multiplication are their portable reference bodies there. The module has a 256 KiB shadow stack; place
+buffers at or above `__heap_base`.

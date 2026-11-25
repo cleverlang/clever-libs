@@ -201,3 +201,52 @@ fun retryTag(tag: &mut Array<U8, 16>, odcid: &Bytes, retry: &Bytes): Bool {
   tag.storeLe64(8u64, declassify(t1))
   true
 }
+
+// A whole Retry packet, its tag included, to a client whose first destination connection ID
+// was odcid: its length, or an error. unused: the first byte's 4 low bits.
+fun retryPacket(out: &mut Bytes, odcid: &Bytes, dcid: &Bytes, scid: &Bytes, token: &Bytes, unused: U64): U64 {
+  if (dcid.len > CID_MAX || scid.len > CID_MAX || odcid.len > CID_MAX) { return E_ARG }
+  // a client drops a Retry without a token (RFC 9000 section 17.2.5.2)
+  if (token.len == 0u64 || token.len > 65000u64) { return E_ARG }
+  val o1 = putByte(out, 0u64, 0xF0u64 | (unused & 15u64))
+  val o2 = putBe32(out, o1, VERSION_1)
+  val o3 = putByte(out, o2, dcid.len)
+  val o4 = putBytes(out, o3, dcid)
+  val o5 = putByte(out, o4, scid.len)
+  val o6 = putBytes(out, o5, scid)
+  val o7 = putBytes(out, o6, token)
+  if (isErr(o7)) { return o7 }
+  if (o7 > out.len || out.len - o7 < 16u64) { return E_SPACE }
+  var tag: Array<U8, 16> = [0u8; 16]
+  if (!retryTag(tag, odcid, out.sub(0u64, o7))) { return E_ARG }
+  out.sub(o7, 16u64).copyFrom(tag)
+  o7 + 16u64
+}
+
+// A client's check of a Retry packet (all of it): 0, or E_AUTH (drop it).
+fun retryCheck(odcid: &Bytes, pkt: &Bytes): U64 {
+  if (pkt.len < 23u64 || pkt.len > 65535u64) { return E_PACKET }
+  var tag: Array<U8, 16> = [0u8; 16]
+  if (!retryTag(tag, odcid, pkt.sub(0u64, pkt.len - 16u64))) { return E_ARG }
+  val d = (tag.loadLe64(0u64) ^ pkt.loadLe64(pkt.len - 16u64)) | (tag.loadLe64(8u64) ^ pkt.loadLe64(pkt.len - 8u64))
+  if (d == 0u64) { 0u64 } else { E_AUTH }
+}
+
+// A Version Negotiation packet (RFC 9000 section 17.2.1; dcid and scid as they go out, up to 255
+// bytes, RFC 8999) offering the versions: its length, or an error. rnd: the first byte's 7
+// unused bits.
+fun versionPacket(out: &mut Bytes, dcid: &Bytes, scid: &Bytes, versions: &Slice<U32>, rnd: U64): U64 {
+  if (dcid.len > 255u64 || scid.len > 255u64 || versions.len == 0u64) { return E_ARG }
+  // the fixed bit is set, so the packet is not taken for another protocol's (section 17.2.1)
+  val o1 = putByte(out, 0u64, 0xC0u64 | (rnd & 0x3Fu64))
+  val o2 = putBe32(out, o1, 0u64)
+  val o3 = putByte(out, o2, dcid.len)
+  val o4 = putBytes(out, o3, dcid)
+  val o5 = putByte(out, o4, scid.len)
+  var o = putBytes(out, o5, scid)
+  for (k in 0u64 until versions.len) {
+    if (isErr(o)) { return o }
+    o = putBe32(out, o, versions[k].toU64())
+  }
+  o
+}

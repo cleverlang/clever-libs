@@ -77,6 +77,27 @@ uint64_t quic_unprotect(const uint64_t *ks, uint64_t alg, uint8_t *out, uint64_t
  */
 uint64_t quic_retry_tag(uint8_t *tag, const uint8_t *odcid, uint64_t odcid_len, const uint8_t *retry, uint64_t retry_len);
 
+/* export quic_retry
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_retry(uint8_t *out, uint64_t out_len, const uint8_t *odcid, uint64_t odcid_len, const uint8_t *dcid, uint64_t dcid_len, const uint8_t *scid, uint64_t scid_len, const uint8_t *token, uint64_t token_len, uint64_t unused);
+
+/* export quic_retry_check
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_retry_check(const uint8_t *odcid, uint64_t odcid_len, const uint8_t *pkt, uint64_t pkt_len);
+
+/* export quic_version_negotiation
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_version_negotiation(uint8_t *out, uint64_t out_len, const uint8_t *dcid, uint64_t dcid_len, const uint8_t *scid, uint64_t scid_len, const uint32_t *versions, uint64_t versions_len, uint64_t rnd);
+
 /* export quic_pn_len
  * host obligations:
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
