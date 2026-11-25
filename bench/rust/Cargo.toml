@@ -1,0 +1,22 @@
+[package]
+name = "wgrust"
+version = "0.0.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+boringtun = "=0.7.1"
+blake2 = "0.10"
+getrandom = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[workspace]
