@@ -7,7 +7,7 @@ export CLEVER_TV=strict
 W=out/mutants; mkdir -p $W
 bad=0
 mutant() {  # NAME FILE FROM TO
-  mkdir -p $W/src; cp src/* $W/src/
+  mkdir -p $W/src; rm -f out/mutants/src/*.clv; cp src/* $W/src/
   python3 -I - "$W/src/$2" "$3" "$4" <<'P' || { echo "STALE    $1 (text not found)"; bad=1; return; }
 import sys
 p, a, b = sys.argv[1:]
@@ -24,10 +24,10 @@ P
   elif ! timeout 120 $W/fuzz -n 20000 -s 5 > $W/log 2>&1; then echo "KILLED   $1 (fuzz)"
   else echo "SURVIVED $1"; bad=1; fi
 }
-mutant "chacha ignores the tag" chacha.clv 'if (bad || !framePadOk(n, padl))' 'if (!framePadOk(n, padl))'
-mutant "gcm ignores the tag" gcm.clv 'if (declassify(diff != 0u64)) { return SSH_ERR_MAC }' ''
-mutant "a failed open leaves plaintext" chacha.clv 'if (n - 1u64 <= out.len) { out.sub(0u64, n - 1u64).fill(0u8) }' ''
-mutant "the MAC skips the length field" chacha.clv 'var from = 0u64
+mutant "chacha ignores the tag" cipher.clv 'if (bad || !framePadOk(n, padl))' 'if (!framePadOk(n, padl))'
+mutant "gcm ignores the tag" cipher.clv 'if (declassify(diff != 0u64)) { return SSH_ERR_MAC }' ''
+mutant "a failed open leaves plaintext" cipher.clv 'if (n - 1u64 <= out.len) { out.sub(0u64, n - 1u64).fill(0u8) }' ''
+mutant "the MAC skips the length field" cipher.clv 'var from = 0u64
   if (n > 512u64) {
     val chunks' 'var from = if (n <= 512u64) { 4u64 } else { 0u64 }
   if (n > 512u64) {
@@ -52,12 +52,17 @@ mutant "the encapsulation key is not checked" kex.clv 'if (!mlkem768CheckEk(ek))
 mutant "K_PQ and K_CL swapped" kex.clv 'b.sub(0u64, 32u64).copyFrom(pq)
   b.sub(32u64, 32u64).copyFrom(cl)' 'b.sub(0u64, 32u64).copyFrom(cl)
   b.sub(32u64, 32u64).copyFrom(pq)'
-mutant "K's leading zeros are kept" wire.clv 'val z = declassify(zs)' 'val z = declassify(zs & 0u64)'
+mutant "K's leading zeros are kept" wire.clv 'val z = declassify(zs)' 'val z = declassify(zs >> 1)'
 mutant "K's sign byte is missing" wire.clv 'val sign = declassify(top >> 7).toU64()' 'val sign = declassify(top >> 7).toU64() & 0u64'
 mutant "the session id follows re-exchanges" session.clv 'if (st[ST_SID] == 0u64) {
     pb.sub' 'if (st[ST_SID] <= 1u64) {
     pb.sub'
 mutant "the request's signature is not checked" auth_chan.clv 'if (!ed25519Verify(pk, sb, t.sub(0u64, n))) { return SSH_ERR_SIG }' ''
+mutant "the signature is not bound to the session" auth_chan.clv 'val s = putStr(t, 0u64, sid)
+  if (sig' 'val s = 36u64
+  if (sig'
+mutant "the session id is not checked when one is given" api.clv '  sid.copyFrom(pb.sub(PB_SID, 32u64))
+  authRead(m, sid, pk, ev)' '  authRead(m, sid, pk, ev)'
 mutant "channels work before authentication" session.clv 'if (msg >= 80u64 && st[ST_AUTH] != 2u64) { return SSH_ERR_STATE }' ''
 mutant "an unasked USERAUTH_SUCCESS counts" session.clv 'if (st[ST_AUTH] != 1u64) { return SSH_ERR_STATE }' ''
 mutant "a dead session keeps its keys" session.clv '  ks.fill(0u8)
@@ -74,5 +79,6 @@ mutant "empty names are taken" wire.clv 'n >= 1u64 && n <= 64u64' 'n <= 64u64'
 mutant "the server prefers its own order" kex.clv 'r[0] = pick3(ki[1], ki[2], ki[3], server)' 'r[0] = pick3(ki[1], ki[2], ki[3], false)'
 mutant "the key file's public keys may differ" auth_chan.clv 'if (!binIs(b, k0 +% 4u64, 32u64, pk) || !binIs(b, s0 +% 36u64, 32u64, pk)) { return SSH_ERR_FORMAT }' ''
 mutant "the key file's padding is not checked" auth_chan.clv 'if (declassify(d != 0u8)) { return SSH_ERR_FORMAT }' ''
+mutant "the key file's seed may be another key's" auth_chan.clv 'if (!bytesAre(own, 0u64, 32u64, pk)) {' 'if (false) {'
 mutant "the announced size does not bind" session.clv 'if (st[ST_NEED] != 0u64 && st[ST_NEED] != pkt.len) { return die(st, ks, SSH_ERR_SIZE) }' ''
 exit $bad

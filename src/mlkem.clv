@@ -222,13 +222,3 @@ fun mlkem768CheckEk(ek: &Array<U8, 1184>): Bool {
   }
   bad == 0u16
 }
-
-fun mlkem768CheckDk(dk: &Array<Secret<U8>, 2400>): Bool {
-  var ek: Array<U8, 1184> = [0u8; 1184]
-  for (i in 0u64 until 1184u64) { ek[i] = declassify(dk[1152u64 + i]) }
-  var h: Array<U8, 32> = [0u8; 32]
-  sha3_256(h, ek)
-  var diff: Secret<U8> = 0u8
-  for (i in 0u64 until 32u64) { diff = diff | (h[i] ^ dk[2336u64 + i]) }
-  declassify(diff == 0u8)
-}

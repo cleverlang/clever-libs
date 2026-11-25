@@ -83,6 +83,10 @@ law mpint_magnitude(m: U64, top: U64, next: U64):
       (if (mpintLen(m, top) > m) { mpintOk(m +% 1u64, 0u64, top) } else { mpintOk(m, top, next) && !mpintNegative(m, top) }))
   proof by bv
 
+law mpint_magnitude_exact(m: U64, top: U64):
+  mpintLen(0u64, top) == 0u64 && implies(m >= 1u64 && m <= 32u64, mpintLen(m, top) == (if (top >= 128u64) { m +% 1u64 } else { m }))
+  proof by bv
+
 // ---- strings and packets (RFC 4251 section 5, RFC 4253 section 6) -----------------------------------
 
 // a string's end never passes the buffer and never wraps
@@ -235,7 +239,7 @@ law sequence_advances(s: U64, m: U64):
   implies(seqUsable(s) && m != MSG_NEWKEYS, seqNext(s, m) == s +% 1u64 && seqNext(s, m) > s && seqNext(s, m) <= 0xFFFFFFFFu64)
   proof by bv
 
-law sequence_end(s: U64): implies(seqUsable(s), s < 0xFFFFFFFFu64) && !seqUsable(0xFFFFFFFFu64) && implies(s >= 0xFFFFFFFFu64, !seqUsable(s))
+law sequence_end(s: U64): implies(seqUsable(s), s < 0xFFFFFFFFu64) && seqUsable(0xFFFFFFFEu64) && !seqUsable(0xFFFFFFFFu64) && implies(s >= 0xFFFFFFFFu64, !seqUsable(s))
   proof by bv
 
 // the choice of an algorithm: one that both offer, and ours first when we are the client

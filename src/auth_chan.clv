@@ -255,6 +255,13 @@ fun keyfileParse(seed: &mut Array<Secret<U8>, 32>, pk: &mut Array<U8, 32>, text:
   if (declassify(d != 0u8)) { return SSH_ERR_FORMAT }
   val sk = s0 +% 4u64
   for (i in 0u64 until 32u64) { if (sk +% i < 3072u64) { seed[i] = b[sk +% i] } }
+  // and they are the seed's own
+  var own: Array<U8, 32> = [0u8; 32]
+  ed25519PublicKey(own, seed)
+  if (!bytesAre(own, 0u64, 32u64, pk)) {
+    seed.fill(0u8)
+    return SSH_ERR_FORMAT
+  }
   0u64
 }
 

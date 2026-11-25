@@ -212,8 +212,68 @@ static void windows(void) {
   CHECK(p_send(&P.c, &P.s, m, n, pay) == n && ssh_channel_in(P.s.st, P.s.ks, pay, n, ev) == 0 && ev[1] == 16);
   n = ssh_channel_refuse(P.s.st, m, sizeof m, 16, 4); CHECK(n == 17 && be32(m + 1) == 77 && be32(m + 5) == 4);
 }
+/* the peer does not announce strict kex (an old implementation, not an attack): refused at once;
+   and framing that only a hostile peer sends */
+static void directed(void) {
+  uint64_t n;
+  for (int server = 0; server < 2; server++) {
+    p_init(&P); p_versions(&P);
+    sess *f = server ? &P.c : &P.s, *t = server ? &P.s : &P.c;
+    n = s_next(f, b, sizeof b); CHECK(!is_err(n));
+    int hit = 0; for (size_t i = 0; i + 11 < n; i++) if (!memcmp(b + i, "kex-strict-", 11)) { b[i] = 'x'; hit = 1; }
+    CHECK(hit && s_len(t, b) == n && s_recv(t, pay, sizeof pay, b, n) == ERR(E_STRICT) && ssh_dead(t->st) == ERR(E_STRICT));
+    for (size_t i = 0; i < sizeof t->ks; i++) CHECK(!t->ks[i]);
+  }
+  for (int pad = 0; pad < 8; pad++) {                                  /* padding below 4 (RFC 4253 section 6) */
+    p_init(&P); p_versions(&P); n = s_next(&P.c, b, sizeof b); size_t pl = n - 5 - b[4];
+    /* the same KEXINIT with a language name as long as makes the packet aligned with this padding */
+    size_t l = 0; while ((5 + pl + l + pad) % 8) l++;
+    memcpy(m, b + 5, pl - 5); pbe32(m + pl - 9, l); memset(m + pl - 5, 'x', l); memset(m + pl - 5 + l, 0, 5); size_t k = pl + l;
+    pbe32(b, 1 + k + pad); b[4] = pad; memcpy(b + 5, m, k); memset(b + 5 + k, 0, pad);
+    CHECK(s_len(&P.s, b) == 5 + k + pad); uint64_t r = s_recv(&P.s, pay, sizeof pay, b, 5 + k + pad);
+    CHECK(pad < 4 ? r == ERR(E_FORMAT) && ssh_dead(P.s.st) == ERR(E_FORMAT) : r == k, "%d: %llx", pad, (unsigned long long)r);
+  }
+  /* the size announced by the header binds the packet that may be opened */
+  p_init(&P); p_versions(&P); p_move(&P.c, &P.s, pay); p_move(&P.s, &P.c, pay);
+  P.c.st[14] = P.c.st[15] = P.s.st[14] = P.s.st[15] = 2; p_kex(&P); m[0] = 2;
+  n = s_seal(&P.c, b, sizeof b, m, 60); uint8_t h[4]; pbe32(h, 160); CHECK(s_len(&P.s, h) == 180);
+  CHECK(s_recv(&P.s, pay, sizeof pay, b, n) == ERR(E_SIZE) && ssh_dead(P.s.st));
+  /* data far beyond the window, below the maximum message */
+  uint64_t ci, si, ev[8];
+  for (uint64_t over = 1; over < 4000; over += 1 + over / 3) {
+    p_up(&P); p_channel(&P, 100, 5000, &ci, &si); m[0] = 94; pbe32(m + 1, si); pbe32(m + 5, 100 + over);
+    CHECK(p_send(&P.c, &P.s, m, 109 + over, pay) == 109 + over && ssh_channel_in(P.s.st, P.s.ks, pay, 109 + over, ev) == ERR(E_WINDOW) && ssh_dead(P.s.st));
+  }
+}
+/* a key file whose binary is edited and encoded again: every consistency rule on its own */
+static void keyfiles(void) {
+  static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  uint8_t d[512], e[512], t[1200], seed[32], pk[32], s[32], p[32]; size_t n = 0;
+  rndbuf(seed, 32); ssh_ed25519_public(pk, seed);
+  memcpy(d, "openssh-key-v1", 15); n = 15;
+#define STR(x, l) do { pbe32(d + n, l); memcpy(d + n + 4, x, l); n += 4 + (l); } while (0)
+  STR("none", 4); STR("none", 4); STR("", 0); pbe32(d + n, 1); n += 4;
+  uint8_t blob[51]; pbe32(blob, 11); memcpy(blob + 4, "ssh-ed25519", 11); pbe32(blob + 15, 32); memcpy(blob + 19, pk, 32); STR(blob, 51);
+  size_t lenat = n; n += 4; size_t p0 = n; pbe32(d + n, 0x12345678); pbe32(d + n + 4, 0x12345678); n += 8;
+  STR("ssh-ed25519", 11); STR(pk, 32); uint8_t sk[64]; memcpy(sk, seed, 32); memcpy(sk + 32, pk, 32); size_t skat = n + 4; STR(sk, 64); STR("cc", 2);
+  size_t padat = n; for (int i = 1; (n - p0) % 8; i++) d[n++] = i;
+  CHECK(n > padat); pbe32(d + lenat, n - p0);
+  for (size_t at = 0; at <= n; at++) for (int bit = 0; bit < (at == n ? 1 : 8); bit++) {
+    memcpy(e, d, n); if (at < n) e[at] ^= 1 << bit;
+    size_t k = 0; k += sprintf((char *)t, "-----BEGIN OPENSSH PRIVATE KEY-----\n"); int col = 0;
+    for (size_t i = 0; i < n; i += 3) { uint32_t v = e[i] << 16 | (i + 1 < n ? e[i + 1] : 0) << 8 | (i + 2 < n ? e[i + 2] : 0);
+      t[k++] = A[v >> 18]; t[k++] = A[v >> 12 & 63]; t[k++] = i + 1 < n ? A[v >> 6 & 63] : '='; t[k++] = i + 2 < n ? A[v & 63] : '='; if ((col += 4) >= 70) { t[k++] = '\n'; col = 0; } }
+    k += sprintf((char *)t + k, "\n-----END OPENSSH PRIVATE KEY-----\n");
+    uint64_t r = ssh_keyfile_parse(s, p, t, k);
+    /* only the comment's text may change */
+    int comment = at >= padat - 2 && at < padat;
+    if (at == n) CHECK(r == 0 && !memcmp(s, seed, 32) && !memcmp(p, pk, 32));
+    else if (comment) CHECK(r == 0 && !memcmp(s, seed, 32));
+    else { CHECK(is_err(r), "byte %zu bit %d", at, bit); for (int i = 0; i < 32; i++) CHECK(!s[i]); }
+  }
+}
 int main(void) {
-  framing(); mpints(); names(); phases(); versions(); negotiation(); sessions(); refusals(); windows();
+  framing(); mpints(); names(); phases(); versions(); negotiation(); sessions(); refusals(); windows(); directed(); keyfiles();
   printf("   engine: %ld checks\n", checks);
   return 0;
 }
