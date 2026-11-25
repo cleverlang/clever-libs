@@ -1,0 +1,472 @@
+package proto
+
+// The wire format (docs/DESIGN.md §2, §4): reading, skipping and writing fields. Everything
+// here is total: an index that may come from the input or from the caller's arena is compared
+// before it is used, and an error is a result (errors.clv).
+
+// ---- loads ----------------------------------------------------------------------------------
+
+// The bytes there are of b[p .. p + 8), zero-extended.
+fun ldTail(b: &Bytes, p: U64): U64 {
+  var w = 0u64
+  if (p < b.len) {
+    val n = b.len - p
+    @rolled for (k in 0u64 until 8u64) {
+      if (k < n) { w = w | (b[p + k].toU64() << ((k << 3) & 63u64)) }
+    }
+  }
+  w
+}
+
+// b[p .. p + 8), little-endian; bytes past the end read as 0.
+inline fun ld64(b: &Bytes, p: U64): U64 =
+  if (b.len >= 8u64 && p <= b.len - 8u64) { b.loadLe64(p) } else { ldTail(b, p) }
+
+// ---- varints --------------------------------------------------------------------------------
+
+// A varint at `vp` (`vw` the bytes there, at least two): its value and the position
+// after it, 0 when it has more than 10 bytes. One of at most `b`'s remaining bytes or that
+// runs off the end ends in the zeros past it: the position is then past b.len.
+inline fun rdVar(b: &Bytes, vp: U64, vw: U64): (U64, U64) {
+  if ((vw & 0x80u64) == 0u64) { (vw & 0x7Fu64, vp +% 1u64) }
+  else if ((vw & 0x8000u64) == 0u64) { (varVal2(vw), vp +% 2u64) }
+  else { rdVarLong(b, vp) }
+}
+inline fun rdVarLong(b: &Bytes, vp: U64): (U64, U64) {
+  val lo = ld64(b, vp)
+  if ((~lo & CONT8) != 0u64) { (varVal8(lo), vp +% varLen8(lo)) }
+  else {
+    val hi = ld64(b, vp +% 8u64)
+    val n = varLen10(hi)
+    (varVal10(lo, hi), if (n == 0u64) { 0u64 } else { vp +% n })
+  }
+}
+
+// A length prefix is a varint of at most 5 bytes: a length is below 2^31, and no padding
+// beyond what 32 bits can need is read.
+const MAX_LEN_BYTES: U64 = 5u64
+
+// ---- unknown fields -------------------------------------------------------------------------
+
+// The position after the field whose tag `tag` ends at `p` (inside a message that ends at
+// `end`), or an error; a group of `depth` more nested groups at most, whose fields are
+// checked as any other's.
+fun skipField(b: &Bytes, p: U64, end: U64, tag: U64, depth: U64): U64 {
+  if (end > b.len || b.len > MAX_LEN || p > end) { return err(E_TRUNCATED, p) }
+  if (!tagOk(tag)) { return err(E_TAG, p) }
+  val wt = tagWire(tag)
+  if (wt == WT_SGROUP) { return skipGroup(b, p, end, tagField(tag), depth) }
+  skipValue(b, p, end, wt)
+}
+
+// The position after a value that is not a group.
+inline fun skipValue(b: &Bytes, p: U64, end: U64, wt: U64): U64 {
+  if (p > end) { return err(E_TRUNCATED, p) }
+  if (wt == WT_VARINT) {
+    val (v, np) = rdVar(b, p, ld64(b, p))
+    return if (np == 0u64) { err(E_VARINT, p) } else if (np > end) { err(E_TRUNCATED, p) } else { np }
+  }
+  if (wt == WT_LEN) {
+    val (n, np) = rdVar(b, p, ld64(b, p))
+    if (np == 0u64) { return err(E_VARINT, p) }
+    if (np > end) { return err(E_TRUNCATED, p) }
+    if (np -% p > MAX_LEN_BYTES) { return err(E_VARINT, p) }
+    if (n > end - np) { return err(E_TRUNCATED, p) }
+    return np + n
+  }
+  if (wt == WT_I64) { return if (end - p < 8u64) { err(E_TRUNCATED, p) } else { p + 8u64 } }
+  if (wt == WT_I32) { return if (end - p < 4u64) { err(E_TRUNCATED, p) } else { p + 4u64 } }
+  err(E_GROUP, p)
+}
+
+// The position after the end tag of the group of field `field` whose contents start at `p0`.
+// The fields of the open groups are on a stack of their own: no recursion.
+fun skipGroup(b: &Bytes, p0: U64, end: U64, field: U64, depth: U64): U64 {
+  if (end > b.len || b.len > MAX_LEN || p0 > end) { return err(E_TRUNCATED, p0) }
+  if (depth == 0u64) { return err(E_DEPTH, p0) }
+  var open = [0u32; 128]
+  open[0u64] = field.truncU32()
+  var d = 1u64
+  var p = p0
+  while (p < end) decreases (end - p) {
+    val w = ld64(b, p)
+    val tag = tagVal(w)
+    val tl = tagLen(w)
+    if (tl == 0u64 || !tagOk(tag)) { return err(E_TAG, p) }
+    val q = p + (tl & 7u64)
+    if (q <= p || q > end) { return err(E_TRUNCATED, p) }
+    val wt = tagWire(tag)
+    if (wt == WT_EGROUP) {
+      d = (d -% 1u64) & 127u64
+      if (open[d].toU64() != tagField(tag)) { return err(E_GROUP, p) }
+      if (d == 0u64) { return q }
+      p = q
+    } else if (wt == WT_SGROUP) {
+      if (d >= depth || d >= 127u64) { return err(E_DEPTH, p) }
+      open[d & 127u64] = tagField(tag).truncU32()
+      d = (d +% 1u64) & 127u64
+      p = q
+    } else {
+      val np = skipValue(b, q, end, wt)
+      if (isError(np)) { return np }
+      if (np < q || np > end) { return err(E_TRUNCATED, p) }
+      p = np
+    }
+  }
+  err(E_TRUNCATED, p)
+}
+
+// A message of unknown schema: every field read and skipped.
+fun wireValidate(b: &Bytes, depth: U64): U64 {
+  val end = b.len
+  if (end > MAX_LEN) { return err(E_TOO_LARGE, 0u64) }
+  var p = 0u64
+  while (p < end) decreases (end - p) {
+    val w = ld64(b, p)
+    val t1 = w & 0xFFu64
+    val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
+    val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
+    if (tl == 0u64 || !tagOk(tag)) { return err(E_TAG, p) }
+    val q = p + (tl & 7u64)
+    if (q <= p || q > end) { return err(E_TRUNCATED, p) }
+    val wt = tagWire(tag)
+    val np = if (wt == WT_SGROUP) { skipGroup(b, q, end, tagField(tag), depth) } else { skipValue(b, q, end, wt) }
+    if (isError(np)) { return np }
+    if (np < q || np > end) { return err(E_TRUNCATED, p) }
+    p = np
+  }
+  p
+}
+
+// ---- the arena: records and arrays (docs/DESIGN.md §4) --------------------------------------
+
+// A repeated field is two words of its record: count | capacity << 32, and the arena index of
+// the elements (one word each). Makes room for `extra` more at the arena's top; the new top,
+// or an error (at input position `pos`).
+fun arrRoom(a: &mut Slice<U64>, h: U64, extra: U64, top: U64, pos: U64): U64 {
+  if (a.len > MAX_LEN || a.len < 2u64 || h > a.len - 2u64 || top > a.len || extra > a.len) { return err(E_ARENA, pos) }
+  val hd = a[h]
+  val n = hd & 0xFFFF_FFFFu64
+  val cap = hd >> 32
+  val d = a[h + 1u64]
+  if (n > a.len || cap > a.len || d > a.len) { return err(E_RECORD, pos) }
+  val need = n + extra
+  if (need <= cap) { return top }
+  if (n == 0u64) {
+    // nothing to keep: a new array at the top
+    val c = if (extra < 4u64) { 4u64 } else { extra }
+    if (a.len - top < c) { return err(E_ARENA, pos) }
+    a[h] = c << 32
+    a[h + 1u64] = top
+    return top + c
+  }
+  val want = if (need > 2u64 * cap) { need } else { 2u64 * cap }
+  if (d + cap == top) {
+    // the last thing in the arena: it grows where it is
+    if (a.len - d < want) { return err(E_ARENA, pos) }
+    a[h] = n | (want << 32)
+    return d + want
+  }
+  if (a.len - top < want || n > want) { return err(E_ARENA, pos) }
+  for (i in 0u64 until n) {
+    if (d + i < a.len) { a[top + i] = a[d + i] }
+  }
+  a[h] = n | (want << 32)
+  a[h + 1u64] = top
+  top + want
+}
+
+// Appends one element.
+fun arrPush(a: &mut Slice<U64>, h: U64, v: U64, top: U64, pos: U64): U64 {
+  if (a.len > MAX_LEN || a.len < 2u64 || h > a.len - 2u64) { return err(E_ARENA, pos) }
+  val hd = a[h]
+  var t = top
+  if ((hd & 0xFFFF_FFFFu64) >= (hd >> 32)) {
+    t = arrRoom(a, h, 1u64, top, pos)
+    if (isError(t)) { return t }
+  }
+  val i = a[h + 1u64] +% (a[h] & 0xFFFF_FFFFu64)
+  if (i >= a.len) { return err(E_ARENA, pos) }
+  a[i] = v
+  a[h] = a[h] +% 1u64
+  t
+}
+
+// ---- packed fields --------------------------------------------------------------------------
+
+// The population count.
+inline fun ones(x: U64): U64 {
+  val a = x -% ((x >> 1) & 0x5555_5555_5555_5555u64)
+  val b = (a & 0x3333_3333_3333_3333u64) +% ((a >> 2) & 0x3333_3333_3333_3333u64)
+  val c = (b +% (b >> 4)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+  (c *% 0x0101_0101_0101_0101u64) >> 56
+}
+
+// Bit i: byte i of the 64 at b[p ..) ends a varint (0 past the end of `b`).
+inline fun ends64(b: &Bytes, p: U64): U64 {
+  if (b.len < 64u64 || p > b.len - 64u64) { return 0u64 }
+  ~laneMask(Vec<U8, 64>.loadLe(b, p))
+}
+
+// the number of varints that end in b[p .. p + n)
+fun countVarints(b: &Bytes, p: U64, n: U64): U64 {
+  if (p > b.len || n > b.len - p) { return 0u64 }
+  val stop = p + n
+  var c = 0u64
+  var q = p
+  while (q < stop) decreases (stop - q) {
+    if (stop - q < 64u64) { break }
+    c = c +% ones(ends64(b, q))
+    q = q + 64u64
+  }
+  while (q < stop) decreases (stop - q) {
+    if (stop - q < 8u64) { break }
+    c = c +% ((((~b.loadLe64(q) & CONT8) >> 7) *% 0x0101_0101_0101_0101u64) >> 56)
+    q = q + 8u64
+  }
+  for (k in 0u64 until 8u64) {
+    if (q < stop) {
+      if (b[q] < 128u8) { c = c +% 1u64 }
+      q = q + 1u64
+    }
+  }
+  c
+}
+
+// How a varint becomes an element: 0 as it is, 1 its low 32 bits, 2 ZigZag 32, 3 ZigZag 64,
+// 4 a bool.
+inline fun elem(v: U64, mode: U64): U64 =
+  if (mode == 0u64) { v }
+  else if (mode == 1u64) { v & 0xFFFF_FFFFu64 }
+  else if (mode == 2u64) { unzigzag32(v.truncU32()).toU64() }
+  else if (mode == 3u64) { unzigzag64(v) }
+  else if (v != 0u64) { 1u64 } else { 0u64 }
+
+// The varint of the `l` bytes that end with the one at `e` < b.len (the only one of them that
+// does not continue); the caller has l <= 8. The word that ends at `e`, its first 8 - l bytes
+// shifted out.
+inline fun varEndingAt(b: &Bytes, e: U64, l: U64): U64 {
+  if (e >= 7u64 && e < b.len && b.len <= MAX_LEN) { compact7(b.loadLe64(e - 7u64) >> ((64u64 -% (l << 3)) & 63u64)) }
+  else {
+    val sh = (64u64 -% (l << 3)) & 63u64
+    compact7((ld64(b, (e +% 1u64) -% l) << sh) >> sh)
+  }
+}
+
+// One copy of each loop per conversion.
+module Pack(MODE: U64) {
+// Varints from b[p ..) to a[base .. base + c), by 64-byte blocks that end by `end`: the
+// positions the varints end at come from a mask, so no varint waits for the length of the one
+// before it. Returns how many were read and where the next one starts (or an error there).
+fun varintBlocks(b: &Bytes, a: &mut Slice<U64>, base: U64, c: U64, p: U64, end: U64): (U64, U64) {
+  if (b.len > MAX_LEN || end > b.len || p > end || a.len > MAX_LEN || base > a.len || c > a.len - base) { return (0u64, p) }
+  var i = 0u64
+  var s = p
+  var blk = p
+  while (blk < end) decreases (end - blk) {
+    if (i > c || end - blk < 64u64 || c - i < 64u64) { break }
+    var m = ends64(b, blk)
+    if (m == 0xFFFF_FFFF_FFFF_FFFFu64 && s == blk) {
+      for (k in 0u64 until 64u64) { a[base + i + k] = elem((b[blk + k] & 127u8).toU64(), MODE) }
+      i = i + 64u64
+      s = blk + 64u64
+    } else {
+      val k = ones(m) & 127u64
+      if (k > 64u64) { return (i, err(E_VARINT, s)) }
+      val i0 = i
+      for (j in 0u64 until k) {
+        val e = blk + (ctz(m).toU64() & 63u64)
+        m = m & (m -% 1u64)
+        val l = (e +% 1u64) -% s
+        if (l <= 8u64) { a[base + i0 + j] = elem(varEndingAt(b, e, l), MODE) }
+        else {
+          if (l > 10u64) { return (i, err(E_VARINT, s)) }
+          a[base + i0 + j] = elem(varVal10(ld64(b, s), ld64(b, s +% 8u64)), MODE)
+        }
+        s = e + 1u64
+      }
+      i = i0 + k
+    }
+    blk = blk + 64u64
+  }
+  (i, s)
+}
+
+// Appends the varints of b[p .. p + n) to the array at `h`.
+fun packVarints(b: &Bytes, a: &mut Slice<U64>, h: U64, p: U64, n: U64, top: U64): U64 {
+  if (n == 0u64) { return top }
+  if (b.len > MAX_LEN || p > b.len || n > b.len - p) { return err(E_TRUNCATED, p) }
+  val end = p + n
+  val c = countVarints(b, p, n)
+  if (c > n) { return err(E_TRUNCATED, p) }
+  val t = arrRoom(a, h, c, top, p)
+  if (isError(t)) { return t }
+  if (a.len > MAX_LEN || a.len < 2u64 || h > a.len - 2u64) { return err(E_ARENA, p) }
+  val have = a[h] & 0xFFFF_FFFFu64
+  val d = a[h + 1u64]
+  if (d > a.len || have > a.len - d || c > a.len - d - have) { return err(E_ARENA, p) }
+  val base = d + have
+  val (i0, q0) = varintBlocks(b, a, base, c, p, end)
+  if (isError(q0)) { return q0 }
+  var q = q0
+  var i = i0
+  while (i < c) decreases (c - i) {
+    val lo = ld64(b, q)
+    if ((lo & CONT8) == 0u64 && c - i >= 8u64) {
+      val at = base + i
+      a[at] = elem(lo & 0x7Fu64, MODE)
+      a[at + 1u64] = elem((lo >> 8) & 0x7Fu64, MODE)
+      a[at + 2u64] = elem((lo >> 16) & 0x7Fu64, MODE)
+      a[at + 3u64] = elem((lo >> 24) & 0x7Fu64, MODE)
+      a[at + 4u64] = elem((lo >> 32) & 0x7Fu64, MODE)
+      a[at + 5u64] = elem((lo >> 40) & 0x7Fu64, MODE)
+      a[at + 6u64] = elem((lo >> 48) & 0x7Fu64, MODE)
+      a[at + 7u64] = elem((lo >> 56) & 0x7Fu64, MODE)
+      q = q +% 8u64
+      i = i + 8u64
+    } else {
+      if ((~lo & CONT8) != 0u64) {
+        a[base + i] = elem(varVal8(lo), MODE)
+        q = q +% varLen8(lo)
+      } else {
+        val hi = ld64(b, q +% 8u64)
+        val l = varLen10(hi)
+        if (l == 0u64) { return err(E_VARINT, q) }
+        a[base + i] = elem(varVal10(lo, hi), MODE)
+        q = q +% l
+      }
+      i = i + 1u64
+    }
+  }
+  if (q != end) { return err(E_TRUNCATED, p) }
+  a[h] = a[h] +% c
+  t
+}
+}
+instance PackU64 = Pack(0u64)
+instance PackU32 = Pack(1u64)
+instance PackS32 = Pack(2u64)
+instance PackS64 = Pack(3u64)
+instance PackBool = Pack(4u64)
+
+fun packU64(b: &Bytes, a: &mut Slice<U64>, h: U64, p: U64, n: U64, top: U64): U64 = PackU64.packVarints(b, a, h, p, n, top)
+fun packU32(b: &Bytes, a: &mut Slice<U64>, h: U64, p: U64, n: U64, top: U64): U64 = PackU32.packVarints(b, a, h, p, n, top)
+fun packS32(b: &Bytes, a: &mut Slice<U64>, h: U64, p: U64, n: U64, top: U64): U64 = PackS32.packVarints(b, a, h, p, n, top)
+fun packS64(b: &Bytes, a: &mut Slice<U64>, h: U64, p: U64, n: U64, top: U64): U64 = PackS64.packVarints(b, a, h, p, n, top)
+fun packBool(b: &Bytes, a: &mut Slice<U64>, h: U64, p: U64, n: U64, top: U64): U64 = PackBool.packVarints(b, a, h, p, n, top)
+
+// Appends the fixed-width values of b[p .. p + n).
+fun packI64(b: &Bytes, a: &mut Slice<U64>, h: U64, p: U64, n: U64, top: U64): U64 {
+  if (n == 0u64) { return top }
+  if (b.len > MAX_LEN || p > b.len || n > b.len - p) { return err(E_TRUNCATED, p) }
+  if ((n & 7u64) != 0u64) { return err(E_PACKED, p) }
+  val c = n >> 3
+  val t = arrRoom(a, h, c, top, p)
+  if (isError(t)) { return t }
+  if (a.len > MAX_LEN || a.len < 2u64 || h > a.len - 2u64) { return err(E_ARENA, p) }
+  val have = a[h] & 0xFFFF_FFFFu64
+  val d = a[h + 1u64]
+  if (d > a.len || have > a.len - d || c > a.len - d - have) { return err(E_ARENA, p) }
+  val base = d + have
+  for (i in 0u64 until c) {
+    a[base + i] = b.loadLe64(p + 8u64 * i)
+  }
+  a[h] = a[h] +% c
+  t
+}
+fun packI32(b: &Bytes, a: &mut Slice<U64>, h: U64, p: U64, n: U64, top: U64): U64 {
+  if (n == 0u64) { return top }
+  if (b.len > MAX_LEN || p > b.len || n > b.len - p) { return err(E_TRUNCATED, p) }
+  if ((n & 3u64) != 0u64) { return err(E_PACKED, p) }
+  val c = n >> 2
+  val t = arrRoom(a, h, c, top, p)
+  if (isError(t)) { return t }
+  if (a.len > MAX_LEN || a.len < 2u64 || h > a.len - 2u64) { return err(E_ARENA, p) }
+  val have = a[h] & 0xFFFF_FFFFu64
+  val d = a[h + 1u64]
+  if (d > a.len || have > a.len - d || c > a.len - d - have) { return err(E_ARENA, p) }
+  val base = d + have
+  for (i in 0u64 until c) {
+    a[base + i] = b.loadLe32(p + 4u64 * i).toU64()
+  }
+  a[h] = a[h] +% c
+  t
+}
+
+// ---- writing --------------------------------------------------------------------------------
+// The writer fills `dst` from its end towards its start, so a length is known when its prefix
+// is written. Every writer starts at `o`, needs SLACK bytes below it, and returns the new `o`
+// or an error; a word store may put bytes that mean nothing below the new `o`, where the next
+// field goes.
+
+const SLACK: U64 = 32u64
+
+inline fun outErr(o: U64): U64 = if (isError(o)) { o } else { err(E_OUTPUT, 0u64) }
+
+// `tagw`: a tag's varint bytes; `tl`: how many, 1..5.
+fun putTag(dst: &mut Bytes, o: U64, tagw: U64, tl: U64): U64 {
+  if (o > dst.len || dst.len > MAX_LEN || o < SLACK) { return outErr(o) }
+  if (tl == 1u64) { dst[o - 1u64] = tagw.truncU8() }
+  else if (tl == 2u64) { dst.storeLe16(o - 2u64, tagw.truncU16()) }
+  else { dst.storeLe64(o - 8u64, tagw << ((64u64 -% (tl << 3)) & 63u64)) }
+  o - (tl & 7u64)
+}
+
+// a varint
+fun putVar(dst: &mut Bytes, o: U64, v: U64): U64 {
+  if (o > dst.len || dst.len > MAX_LEN || o < SLACK) { return outErr(o) }
+  if (v < 128u64) {
+    dst[o - 1u64] = v.truncU8()
+    return o - 1u64
+  }
+  val n = varSize(v)
+  if (n <= 8u64) {
+    dst.storeLe64(o - 8u64, varLo(v, n) << ((64u64 -% (n << 3)) & 63u64))
+    o - n
+  } else {
+    val hi = varHi(v)
+    if (n == 9u64) {
+      dst[o - 1u64] = hi.truncU8()
+      dst.storeLe64(o - 9u64, varLo(v, 9u64))
+      o - 9u64
+    } else {
+      dst.storeLe16(o - 2u64, hi.truncU16())
+      dst.storeLe64(o - 10u64, varLo(v, 10u64))
+      o - 10u64
+    }
+  }
+}
+
+fun putTagVar(dst: &mut Bytes, o: U64, tagw: U64, tl: U64, v: U64): U64 {
+  val q = putVar(dst, o, v)
+  putTag(dst, q, tagw, tl)
+}
+
+fun put64(dst: &mut Bytes, o: U64, v: U64): U64 {
+  if (o > dst.len || dst.len > MAX_LEN || o < SLACK) { return outErr(o) }
+  dst.storeLe64(o - 8u64, v)
+  o - 8u64
+}
+fun put32(dst: &mut Bytes, o: U64, v: U64): U64 {
+  if (o > dst.len || dst.len > MAX_LEN || o < SLACK) { return outErr(o) }
+  dst.storeLe32(o - 4u64, v.truncU32())
+  o - 4u64
+}
+
+// The bytes of a span of `b` (offset | length << 32).
+fun putSpanLong(dst: &mut Bytes, b: &Bytes, o: U64, off: U64, n: U64): U64 {
+  if (o > dst.len || n > o) { return err(E_OUTPUT, 0u64) }
+  if (off > b.len || n > b.len - off) { return err(E_RECORD, 0u64) }
+  dst.sub(o - n, n).copyFrom(b.sub(off, n))
+  o - n
+}
+fun putSpan(dst: &mut Bytes, b: &Bytes, o: U64, span: U64): U64 {
+  val off = span & 0xFFFF_FFFFu64
+  val n = span >> 32
+  if (o > dst.len || dst.len > MAX_LEN || o < SLACK) { return outErr(o) }
+  if (n <= 16u64 && b.len <= MAX_LEN && off + n <= b.len && off + n >= 16u64) {
+    Vec<U8, 16>.loadLe(b, off + n - 16u64).storeLe(dst, o - 16u64)
+    return o - n
+  }
+  putSpanLong(dst, b, o, off, n)
+}

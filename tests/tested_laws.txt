@@ -1,0 +1,8 @@
+t_ctz
+t_ctz_stop
+t_clz
+t_clz_shifted
+t_varint_roundtrip
+t_varint_decode
+t_tag_len
+t_ones

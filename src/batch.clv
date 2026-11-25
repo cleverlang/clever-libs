@@ -1,0 +1,46 @@
+package proto
+
+// Runs of varints (docs/DESIGN.md §3).
+
+fun varintsDecode(b: &Bytes, out: &mut Slice<U64>): U64 {
+  if (b.len > MAX_LEN) { return err(E_TOO_LARGE, 0u64) }
+  if (out.len > MAX_LEN) { return err(E_TOO_LARGE, 0u64) }
+  val (i0, q0) = PackU64.varintBlocks(b, out, 0u64, out.len, 0u64, b.len)
+  if (isError(q0)) { return q0 }
+  var q = q0
+  for (i in i0 until out.len) {
+    val lo = ld64(b, q)
+    if ((~lo & CONT8) != 0u64) {
+      out[i] = varVal8(lo)
+      q = q +% varLen8(lo)
+    } else {
+      val hi = ld64(b, q +% 8u64)
+      val l = varLen10(hi)
+      if (l == 0u64) { return err(E_VARINT, q) }
+      out[i] = varVal10(lo, hi)
+      q = q +% l
+    }
+    if (q > b.len) { return err(E_TRUNCATED, q) }
+  }
+  q
+}
+
+fun varintsEncode(dst: &mut Bytes, src: &Slice<U64>): U64 {
+  if (dst.len > MAX_LEN) { return err(E_TOO_LARGE, 0u64) }
+  if (src.len > MAX_LEN || src.len * 10u64 > dst.len) { return err(E_OUTPUT, 0u64) }
+  var o = 0u64
+  for (i in 0u64 until src.len) {
+    if (o > dst.len || dst.len - o < 10u64) { return err(E_OUTPUT, i) }
+    val v = src[i]
+    if (v < 128u64) {
+      dst[o] = v.truncU8()
+      o = o + 1u64
+    } else {
+      val n = varSize(v)
+      dst.storeLe64(o, varLo(v, n))
+      if (n > 8u64) { dst.storeLe16(o + 8u64, varHi(v).truncU16()) }
+      o = o + (n & 15u64)
+    }
+  }
+  o
+}

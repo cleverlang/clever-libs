@@ -1,0 +1,56 @@
+package proto
+
+// UTF-8 validation of a span (RFC 3629) by Keiser & Lemire's lookup algorithm ("Validating
+// UTF-8 in less than one instruction per byte", 2021): three nibble lookups per 16 bytes flag
+// every pair of adjacent bytes no well-formed sequence has; bit 7 compares "a continuation
+// after a continuation" with "a 3- or 4-byte lead is two or three bytes back". src/laws.clv
+// proves the lane function against the grammar.
+
+inline fun klErrors(x: Vec<U8, 16>, prev: Vec<U8, 16>): Vec<U8, 16> {
+  val p1 = shuffle2(prev, x, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30)
+  val p2 = shuffle2(prev, x, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29)
+  val p3 = shuffle2(prev, x, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28)
+  val t1 = Vec<U8, 16>(2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73)
+  val t2 = Vec<U8, 16>(231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203, 219, 203, 203)
+  val t3 = Vec<U8, 16>(1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1)
+  val pairs = lookup16(t1, p1 >> 4) & lookup16(t2, p1 & Vec<U8, 16>.splat(15)) & lookup16(t3, x >> 4)
+  val must = (Vec<U8, 16>.splat(223).lt(p2) | Vec<U8, 16>.splat(239).lt(p3)) & Vec<U8, 16>.splat(128)
+  pairs ^ must
+}
+
+inline fun hi7(v: Vec<U8, 16>): Bool = anyNonZero(v & Vec<U8, 16>.splat(128))
+
+// Is b[off .. off + n) UTF-8? 16 bytes a step; the last step is the bytes left (perhaps none)
+// and zeros, so a character that is cut off there is a lead followed by a 0.
+fun utf8Ok(b: &Bytes, off: U64, n: U64): Bool {
+  if (off > b.len || n > b.len - off) { return false }
+  val stop = off + n
+  val z = Vec<U8, 16>.splat(0)
+  val iota = Vec<U8, 16>(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+  var prev = z
+  var bad = z
+  var o = off
+  while (o < stop) decreases (stop - o) {
+    val r = stop - o
+    if (r < 16u64) { break }
+    val x = Vec<U8, 16>.loadLe(b, o)
+    if (hi7(x | prev)) { bad = bad | klErrors(x, prev) }
+    prev = x
+    o = o + 16u64
+  }
+  if (o > stop) { return false }
+  val r = stop - o
+  var x = z
+  if (r > 0u64 && r < 16u64) {
+    if (b.len >= 16u64 && o <= b.len - 16u64) { x = Vec<U8, 16>.loadLe(b, o) & iota.lt(Vec<U8, 16>.splat(r.truncU8())) }
+    else { x = Vec<U8, 16>.loadPartial(b, o, r) }
+  }
+  if (hi7(x | prev)) { bad = bad | klErrors(x, prev) }
+  !anyNonZero(bad)
+}
+
+// The same, with the common case (at most 8 bytes, all ASCII) in line.
+inline fun shortBits(w: U64, n: U64): U64 = (w << ((64u64 -% (n << 3)) & 63u64)) & CONT8
+inline fun strOk(b: &Bytes, off: U64, n: U64): Bool =
+  if (n <= 8u64 && shortBits(ld64(b, off), n) == 0u64) { true }
+  else { utf8Ok(b, off, n) }

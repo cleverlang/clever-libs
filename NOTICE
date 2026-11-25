@@ -1,0 +1,3 @@
+The UTF-8 validation algorithm and its tables (src/utf8.clv) are those of John Keiser and Daniel
+Lemire, "Validating UTF-8 in less than one instruction per byte" (Software: Practice and
+Experience 51, 2021), as used in simdutf and simdjson (Apache-2.0 / MIT).

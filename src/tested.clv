@@ -1,0 +1,23 @@
+package proto
+
+// Laws outside the kernel's fragment, run by `clever test`: the bit-count primitives against
+// the definitions src/laws.clv proves everything from, the composed functions the codec calls,
+// and the vector and loop code against the scalar code.
+
+law t_ctz(x: U64): x == 0u64 || ctz(x).toU64() == tzRef(x)
+law t_ctz_stop(x: U64): ctz(stopBits(x)).toU64() == tzRef(stopBits(x))
+law t_clz(x: U64): x == 0u64 || clz(x).toU64() == lzRef(x)
+law t_clz_shifted(x: U64, s: U64): clz((x >> (s & 63u64)) | 1u64).toU64() == lzRef((x >> (s & 63u64)) | 1u64)
+law t_varint_roundtrip(x: U64, s: U64):
+  varVal(varLo(x >> (s & 63u64), varSize(x >> (s & 63u64))), varHi(x >> (s & 63u64))) == (x >> (s & 63u64))
+  && varLen(varLo(x >> (s & 63u64), varSize(x >> (s & 63u64))), varHi(x >> (s & 63u64))) == varSize(x >> (s & 63u64))
+law t_varint_decode(lo: U64, hi: U64, m: U64): varLen(lo & m, hi) == refLen(lo & m, hi)
+law t_tag_len(lo: U64, m: U64): tagLen(lo & m) == rTagLen(lo & m)
+
+// the population count, against a count of one bit at a time
+fun onesRef(x: U64): U64 {
+  var c = 0u64
+  for (i in 0u64 until 64u64) { c = c +% ((x >> i) & 1u64) }
+  c
+}
+law t_ones(x: U64, m: U64): ones(x) == onesRef(x) && ones(x & m) == onesRef(x & m)

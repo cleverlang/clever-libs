@@ -1,0 +1,26 @@
+package proto
+
+// Results (docs/DESIGN.md §1): a value below 2^63, or 2^63 | code << 48 | pos, `pos` (below
+// 2^48) the input position of the field or element the error was found in.
+
+const E_TRUNCATED: U64 = 1u64   // a field runs past the end of its message
+const E_VARINT: U64 = 2u64      // a varint of more than 10 bytes
+const E_TAG: U64 = 3u64         // field number 0, wire type 6 or 7, or more than 32 bits
+const E_GROUP: U64 = 4u64       // an end-group tag without its start, or of another field
+const E_UTF8: U64 = 5u64        // a string field that is not UTF-8
+const E_DEPTH: U64 = 6u64       // more than 100 nested messages and groups
+const E_ARENA: U64 = 7u64       // the arena is too small
+const E_TOO_LARGE: U64 = 8u64   // an input or an arena of 2^31 elements or more
+const E_PACKED: U64 = 9u64      // packed fixed-width values that do not divide the length
+const E_OUTPUT: U64 = 10u64     // the output buffer is too small
+const E_RECORD: U64 = 11u64     // (encode) an index or a span that is not in the arena or text
+
+const ERR_BIT: U64 = 0x8000_0000_0000_0000u64
+const POS_MASK: U64 = 0xFFFF_FFFF_FFFFu64
+const MAX_LEN: U64 = 0x7FFF_FFFFu64
+const MAX_DEPTH: U64 = 100u64
+
+inline fun err(code: U64, pos: U64): U64 = ERR_BIT | ((code & 0x7FFFu64) << 48) | (pos & POS_MASK)
+inline fun isError(r: U64): Bool = r >= ERR_BIT
+inline fun errCode(r: U64): U64 = if (r >= ERR_BIT) { (r >> 48) & 0x7FFFu64 } else { 0u64 }
+inline fun errPos(r: U64): U64 = r & POS_MASK

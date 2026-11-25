@@ -1,0 +1,22 @@
+[package]
+name = "protobench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+prost = "=0.14.6"
+bytes = "1"
+
+[build-dependencies]
+prost-build = "=0.14.6"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
