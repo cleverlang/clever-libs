@@ -211,56 +211,74 @@ fun mpintSecret(out: &mut Array<Secret<U8>, 40>, k: &Array<Secret<U8>, 32>): U64
 // One byte of a name: printable, not a comma.
 inline fun nameByteOk(c: U64): Bool = c > 32u64 && c < 127u64 && c != 44u64
 
-// Is b[at, at + n) a name-list: comma-separated names of 1 to 64 such bytes, or nothing?
-fun nameListOk(b: &Bytes, at: U64, n: U64): Bool {
+// The names this implementation knows; 0 for any other.
+const ID_MLKEM: U64 = 1u64
+const ID_C25519: U64 = 2u64
+const ID_C25519_OLD: U64 = 3u64
+const ID_STRICT_C: U64 = 4u64
+const ID_STRICT_S: U64 = 5u64
+const ID_ED25519: U64 = 6u64
+const ID_CHACHA: U64 = 7u64
+const ID_GCM: U64 = 8u64
+const ID_NONE: U64 = 9u64
+
+fun nameId(l: &Bytes, at: U64, n: U64): U64 {
+  if (n == 4u64) { return if (bytesAre(l, at, n, N_NONE)) { ID_NONE } else { 0u64 } }
+  if (n == 11u64) { return if (bytesAre(l, at, n, N_ED25519)) { ID_ED25519 } else { 0u64 } }
+  if (n == 17u64) { return if (bytesAre(l, at, n, N_KEX_C25519)) { ID_C25519 } else { 0u64 } }
+  if (n == 21u64) { return if (bytesAre(l, at, n, N_KEX_MLKEM)) { ID_MLKEM } else { 0u64 } }
+  if (n == 22u64) { return if (bytesAre(l, at, n, N_GCM)) { ID_GCM } else { 0u64 } }
+  if (n == 29u64) { return if (bytesAre(l, at, n, N_CHACHA)) { ID_CHACHA } else { 0u64 } }
+  if (n != 28u64) { return 0u64 }
+  if (bytesAre(l, at, n, N_KEX_C25519_OLD)) { return ID_C25519_OLD }
+  if (bytesAre(l, at, n, N_STRICT_C)) { return ID_STRICT_C }
+  if (bytesAre(l, at, n, N_STRICT_S)) { ID_STRICT_S } else { 0u64 }
+}
+
+// A name of n bytes ends: is its length right?
+inline fun nameLenOk(n: U64): Bool = n >= 1u64 && n <= 64u64
+
+// Is b[at, at + n) a name-list: comma-separated names of 1 to 64 bytes (nameByteOk), or nothing?
+// first[id] becomes the offset in the list at which the known name id first starts, where it is
+// there (the caller sets the others to SSH_ERR_NEGOTIATE).
+fun nameListOk(b: &Bytes, at: U64, n: U64, first: &mut Array<U64, 16>): Bool {
   if (at > b.len || n > b.len - at) { return false }
-  namesOk(b.sub(at, n))
+  scanNames(b.sub(at, n), first)
 }
 
-private fun namesOk(s: &Bytes): Bool {
-  if (s.len == 0u64) { return true }
-  var run = 0u64
-  var ok = true
-  for (i in 0u64 until s.len) {
-    val c = s[i].toU64()
-    if (c == 44u64) {
-      if (run == 0u64) { ok = false }
-      run = 0u64
-    } else {
-      if (!nameByteOk(c) || run >= 64u64) { ok = false }
-      run = run +% 1u64
-    }
-  }
-  ok && run != 0u64
+private fun note(l: &Bytes, start: U64, n: U64, first: &mut Array<U64, 16>) {
+  val id = nameId(l, start, n) & 15u64
+  if (id != 0u64 && first[id] == SSH_ERR_NEGOTIATE) { first[id] = start }
 }
 
-// Is s (nonempty) one of the names of the list b[at, at + n)?
-fun listHas(b: &Bytes, at: U64, n: U64, s: &Bytes): Bool = !isErr(listFind(b, at, n, s))
-
-// The offset in the list at which the name s first starts, or SSH_ERR_NEGOTIATE.
-fun listFind(b: &Bytes, at: U64, n: U64, s: &Bytes): U64 {
-  if (at > b.len || n > b.len - at || s.len == 0u64) { return SSH_ERR_NEGOTIATE }
-  findName(b.sub(at, n), s)
-}
-
-private fun findName(l: &Bytes, s: &Bytes): U64 {
-  // k: how many bytes of the current name match s so far; miss: one did not, or too many
-  var k = 0u64
-  var miss = false
+private fun scanNames(l: &Bytes, first: &mut Array<U64, 16>): Bool {
+  if (l.len == 0u64) { return true }
   var start = 0u64
-  for (i in 0u64 until l.len) {
-    val c = l[i]
-    if (c == 44u8) {
-      if (!miss && k == s.len) { return start }
-      k = 0u64
-      miss = false
-      start = i +% 1u64
-    } else if (!miss) {
-      if (k < s.len) { if (c != s[k]) { miss = true } } else { miss = true }
-      k = k +% 1u64
+  var bad = 0u64
+  for (i in 0u64 until l.len / 16u64) {
+    if (16u64 *% i > l.len || 16u64 > l.len - 16u64 *% i) { return false }
+    val v = Vec<U8, 16>.loadLe(l.sub(16u64 *% i, 16u64), 0u64)
+    bad = bad | laneMask(v.lt(Vec<U8, 16>.splat(33u8))) | laneMask(Vec<U8, 16>.splat(126u8).lt(v))
+    var m = laneMask(v.eq(Vec<U8, 16>.splat(44u8)))
+    while (m != 0u64) decreases (m) {
+      val p = 16u64 *% i +% ctz(m).toU64()
+      m = m & (m -% 1u64)
+      if (!nameLenOk(p -% start)) { bad = 1u64 }
+      note(l, start, p -% start, first)
+      start = p +% 1u64
     }
   }
-  if (!miss && k == s.len) { start } else { SSH_ERR_NEGOTIATE }
+  for (i in l.len / 16u64 *% 16u64 until l.len) {
+    val c = l[i].toU64()
+    if (c == 44u64) {
+      if (!nameLenOk(i -% start)) { bad = 1u64 }
+      note(l, start, i -% start, first)
+      start = i +% 1u64
+    } else if (!nameByteOk(c)) { bad = 1u64 }
+  }
+  if (!nameLenOk(l.len -% start)) { bad = 1u64 }
+  note(l, start, l.len -% start, first)
+  bad == 0u64
 }
 
 // ---- the identification string (RFC 4253 section 4.2) ---------------------------------------------------

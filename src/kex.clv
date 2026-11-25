@@ -87,52 +87,55 @@ fun kexinitWrite(o: &mut Bytes, server: Bool, cookie: &Array<Secret<U8>, 96>): U
   put32(o, p, 0u64)
 }
 
-// Checks a KEXINIT payload's whole structure; pos[2 i], pos[2 i + 1] are where name-list i starts
-// and its length (0 kex, 1 host keys, 2, 3 ciphers, 4, 5 MACs, 6, 7 compression, 8, 9 languages),
-// pos[20] first_kex_packet_follows. 0, or SSH_ERR_FORMAT.
-fun kexinitParse(b: &Bytes, pos: &mut Array<U64, 24>): U64 {
+// What a KEXINIT says: first[0 .. 10] where each known name first is in the kex list, and 16 words
+// on for each of host keys, the two cipher lists and the two compression lists.
+const KI_KEX: U64 = 0u64
+const KI_KEY: U64 = 16u64
+const KI_CS: U64 = 32u64
+const KI_SC: U64 = 48u64
+const KI_ZCS: U64 = 64u64
+const KI_ZSC: U64 = 80u64
+const KI_OTHER: U64 = 96u64                      // MACs and languages: checked, not used
+const KI_FOLLOWS: U64 = 112u64
+
+// which part of ki name-list i fills
+private inline fun kiSlot(i: U64): U64 =
+  if (i < 4u64) { 16u64 *% i } else if (i == 6u64) { KI_ZCS } else if (i == 7u64) { KI_ZSC } else { KI_OTHER }
+
+// Checks a KEXINIT payload's whole structure and finds the known names in its lists, into ki. 0, or
+// SSH_ERR_FORMAT.
+fun kexinitParse(b: &Bytes, ki: &mut Array<U64, 128>): U64 {
+  ki.fill(SSH_ERR_NEGOTIATE)
   if (rd8(b, 0u64) != MSG_KEXINIT || b.len < 17u64) { return SSH_ERR_FORMAT }
   var at = 17u64
-  var ok = true
   for (i in 0u64 until 10u64) {
     val next = rdStr(b, at)
     if (isErr(next)) { return SSH_ERR_FORMAT }
-    val n = rd32(b, at)
-    pos[2u64 * i] = at +% 4u64
-    pos[2u64 * i + 1u64] = n
-    if (!nameListOk(b, at +% 4u64, n)) { ok = false }
+    val slot = kiSlot(i)
+    if (slot > 112u64) { return SSH_ERR_FORMAT }
+    if (!nameListOk(b, at +% 4u64, rd32(b, at), ki.sub(slot, 16u64))) { return SSH_ERR_FORMAT }
     at = next
   }
-  if (!ok || at > b.len || b.len - at != 5u64) { return SSH_ERR_FORMAT }
-  pos[20] = rd8(b, at)
+  if (at > b.len || b.len - at != 5u64) { return SSH_ERR_FORMAT }
+  ki[KI_FOLLOWS] = rd8(b, at)
   0u64
 }
 
-// What KEXINIT b (parsed into pos) and ours agree on. server: we are. r[0] the kex algorithm, r[1]
-// and r[2] the ciphers client to server and back, r[3] 1 when the peer says strict kex, r[4] 1 when
-// a wrongly guessed DH packet follows and must be skipped. 0, or SSH_ERR_NEGOTIATE.
-fun negotiate(b: &Bytes, pos: &Array<U64, 24>, server: Bool, r: &mut Array<U64, 8>): U64 {
-  val ka = pos[0]
-  val kn = pos[1]
+// What a parsed KEXINIT and ours agree on. server: we are. r[0] the kex algorithm, r[1] and r[2]
+// the ciphers client to server and back, r[3] 1 when the peer says strict kex, r[4] 1 when a wrongly
+// guessed DH packet follows and must be skipped. 0, or SSH_ERR_NEGOTIATE.
+fun negotiate(ki: &Array<U64, 128>, server: Bool, r: &mut Array<U64, 8>): U64 {
   // the client's preference decides (RFC 4253 section 7.1): ours in order when we are the client
-  val m = listFind(b, ka, kn, N_KEX_MLKEM)
-  val c = listFind(b, ka, kn, N_KEX_C25519)
-  val l = listFind(b, ka, kn, N_KEX_C25519_OLD)
-  r[0] = pick3(m, c, l, server)
-  if (r[0] == 0u64) { return SSH_ERR_NEGOTIATE }
-  if (!listHas(b, pos[2], pos[3], N_ED25519)) { return SSH_ERR_NEGOTIATE }
-  for (d in 0u64 until 2u64) {
-    val a = pos[4u64 + 2u64 * d]
-    val n = pos[5u64 + 2u64 * d]
-    r[1u64 + d] = pick2(listFind(b, a, n, N_CHACHA), listFind(b, a, n, N_GCM), server)
-    if (r[1u64 + d] == 0u64) { return SSH_ERR_NEGOTIATE }
-    if (!listHas(b, pos[12u64 + 2u64 * d], pos[13u64 + 2u64 * d], N_NONE)) { return SSH_ERR_NEGOTIATE }
-  }
-  val strict = if (server) { listHas(b, ka, kn, N_STRICT_C) } else { listHas(b, ka, kn, N_STRICT_S) }
+  r[0] = pick3(ki[1], ki[2], ki[3], server)
+  r[1] = pick2(ki[39], ki[40], server)           // KI_CS + ID_CHACHA, ID_GCM
+  r[2] = pick2(ki[55], ki[56], server)           // KI_SC + ..
+  if (r[0] == 0u64 || r[1] == 0u64 || r[2] == 0u64) { return SSH_ERR_NEGOTIATE }
+  // the host key, and no compression either way (KI_KEY + ID_ED25519, KI_ZCS and KI_ZSC + ID_NONE)
+  if (isErr(ki[22]) || isErr(ki[73]) || isErr(ki[89])) { return SSH_ERR_NEGOTIATE }
+  val strict = if (server) { !isErr(ki[4]) } else { !isErr(ki[5]) }
   r[3] = if (strict) { 1u64 } else { 0u64 }
   // a guess is right when the first kex and host key algorithms of both sides agree
-  val right = listFind(b, ka, kn, N_KEX_MLKEM) == 0u64 && listFind(b, pos[2], pos[3], N_ED25519) == 0u64
-  r[4] = if (pos[20] != 0u64 && !right) { 1u64 } else { 0u64 }
+  r[4] = if (ki[KI_FOLLOWS] != 0u64 && !(ki[1] == 0u64 && ki[22] == 0u64)) { 1u64 } else { 0u64 }
   0u64
 }
 

@@ -342,14 +342,14 @@ uint64_t ssh_kexinit_write(uint8_t *out, uint64_t out_len, bool server, const ui
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-uint64_t ssh_kexinit_parse(const uint8_t *b, uint64_t b_len, uint64_t *pos);
+uint64_t ssh_kexinit_parse(const uint8_t *b, uint64_t b_len, uint64_t *ki);
 
 /* export ssh_negotiate
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-uint64_t ssh_negotiate(const uint8_t *b, uint64_t b_len, const uint64_t *pos, bool server, uint64_t *r);
+uint64_t ssh_negotiate(const uint64_t *ki, bool server, uint64_t *r);
 
 /* export ssh_x25519
  * host obligations:

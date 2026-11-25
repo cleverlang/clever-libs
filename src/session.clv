@@ -252,11 +252,11 @@ private fun kexinitIn(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, m: &B
   // no new exchange while ours is past its KEXINIT (we owe NEWKEYS)
   if (st[ST_TX] == PH_NEWKEYS) { return SSH_ERR_STATE }
   if (m.len > PB_IP_MAX) { return SSH_ERR_SIZE }
-  var pos: Array<U64, 24> = [0u64; 24]
-  val e = kexinitParse(m, pos)
+  var ki: Array<U64, 128> = [0u64; 128]
+  val e = kexinitParse(m, ki)
   if (e != 0u64) { return e }
   var r: Array<U64, 8> = [0u64; 8]
-  val f = negotiate(m, pos, st[ST_ROLE] == 1u64, r)
+  val f = negotiate(ki, st[ST_ROLE] == 1u64, r)
   if (f != 0u64) { return f }
   // strict kex is announced in the first KEXINIT, and that one must be the first packet
   if (st[ST_RX_INIT] == 1u64 && (r[3] != 1u64 || st[ST_RX_SEQ] != 0u64)) { return SSH_ERR_STRICT }

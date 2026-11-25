@@ -204,17 +204,7 @@ export fun ssh_channel_in(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 5
 // v: the window the peer has left to send, the window we have left to send, the largest data
 // message each way, the state, the flags, the peer's number.
 @noabort(strict)
-export fun ssh_channel_info(st: &Array<U64, 256>, id: U64, v: &mut Array<U64, 8>) {
-  v.fill(0u64)
-  if (id >= CHANNELS) { return }
-  v[0] = st[chWord(id, CH_RWIN) & 255u64]
-  v[1] = st[chWord(id, CH_TWIN) & 255u64]
-  v[2] = st[chWord(id, CH_RMAX) & 255u64]
-  v[3] = st[chWord(id, CH_TMAX) & 255u64]
-  v[4] = st[chWord(id, CH_STATE) & 255u64]
-  v[5] = st[chWord(id, CH_FLAGS) & 255u64]
-  v[6] = st[chWord(id, CH_PEER) & 255u64]
-}
+export fun ssh_channel_info(st: &Array<U64, 256>, id: U64, v: &mut Array<U64, 8>) { chanInfo(st, id, v) }
 
 // ---- the packet ciphers -----------------------------------------------------------------------------------
 
@@ -281,10 +271,10 @@ export fun ssh_kdf(out: &mut Array<Secret<U8>, 64>, k: &Array<Secret<U8>, 40>, k
 export fun ssh_kexinit_write(out: &mut Bytes, server: Bool, cookie: &Array<Secret<U8>, 96>): U64 = kexinitWrite(out, server, cookie)
 
 @noabort(strict)
-export fun ssh_kexinit_parse(b: &Bytes, pos: &mut Array<U64, 24>): U64 = kexinitParse(b, pos)
+export fun ssh_kexinit_parse(b: &Bytes, ki: &mut Array<U64, 128>): U64 = kexinitParse(b, ki)
 
 @noabort(strict)
-export fun ssh_negotiate(b: &Bytes, pos: &Array<U64, 24>, server: Bool, r: &mut Array<U64, 8>): U64 = negotiate(b, pos, server, r)
+export fun ssh_negotiate(ki: &Array<U64, 128>, server: Bool, r: &mut Array<U64, 8>): U64 = negotiate(ki, server, r)
 
 // ---- primitives and wire types (for tests and hosts) -----------------------------------------------------------
 
@@ -338,7 +328,10 @@ export fun ssh_sha512(out: &mut Array<U8, 64>, m: &Bytes) {
 export fun ssh_version_line(b: &Bytes): U64 = versionLine(b)
 
 @noabort(strict)
-export fun ssh_name_list_ok(b: &Bytes): Bool = nameListOk(b, 0u64, b.len)
+export fun ssh_name_list_ok(b: &Bytes): Bool {
+  var first: Array<U64, 16> = [0u64; 16]
+  nameListOk(b, 0u64, b.len, first)
+}
 
 // The mpint of a magnitude (big-endian), of a U64; reading one back; is the string at 0 canonical?
 @noabort(strict)

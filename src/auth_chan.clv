@@ -287,10 +287,29 @@ inline fun winRoom(w: U64, max: U64, n: U64): U64 {
 
 inline fun chWord(id: U64, f: U64): U64 = ST_CHAN +% (id & 15u64) *% 8u64 +% (f & 7u64)
 
-private inline fun cg(st: &Array<U64, 256>, id: U64, f: U64): U64 = st[chWord(id, f) & 255u64]
-private inline fun cs(st: &mut Array<U64, 256>, id: U64, f: U64, v: U64) { st[chWord(id, f) & 255u64] = v }
+// (the index is computed first: in `st[chWord(..)]` the array would be copied for the call)
+private fun cg(st: &Array<U64, 256>, id: U64, f: U64): U64 {
+  val w = chWord(id, f) & 255u64
+  st[w]
+}
+private fun cs(st: &mut Array<U64, 256>, id: U64, f: U64, v: U64) {
+  val w = chWord(id, f) & 255u64
+  st[w] = v
+}
 
-private inline fun isOpen(st: &Array<U64, 256>, id: U64): Bool = id < CHANNELS && cg(st, id, CH_STATE) == 2u64
+fun chanInfo(st: &Array<U64, 256>, id: U64, v: &mut Array<U64, 8>) {
+  v.fill(0u64)
+  if (id >= CHANNELS) { return }
+  v[0] = cg(st, id, CH_RWIN)
+  v[1] = cg(st, id, CH_TWIN)
+  v[2] = cg(st, id, CH_RMAX)
+  v[3] = cg(st, id, CH_TMAX)
+  v[4] = cg(st, id, CH_STATE)
+  v[5] = cg(st, id, CH_FLAGS)
+  v[6] = cg(st, id, CH_PEER)
+}
+
+private fun isOpen(st: &Array<U64, 256>, id: U64): Bool = id < CHANNELS && cg(st, id, CH_STATE) == 2u64
 
 private fun freeChannel(st: &Array<U64, 256>): U64 {
   var id = CHANNELS

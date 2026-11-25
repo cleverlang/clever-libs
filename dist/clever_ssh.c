@@ -68,8 +68,8 @@
  *   void ssh_exchange_hash(uint8_t *restrict v0_h, const uint8_t *restrict v1_vc, uint64_t v2_vc_len, const uint8_t *restrict v3_vs, uint64_t v4_vs_len, const uint8_t *restrict v5_cinit, uint64_t v6_cinit_len, const uint8_t *restrict v7_sinit, uint64_t v8_sinit_len, const uint8_t *restrict v9_ks, uint64_t v10_ks_len, const uint8_t *restrict v11_qc, uint64_t v12_qc_len, const uint8_t *restrict v13_qs, uint64_t v14_qs_len, const uint8_t *restrict v15_k, uint64_t v16_kn);
  *   void ssh_kdf(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, uint64_t v2_kn, const uint8_t *restrict v3_h, uint8_t v4_letter, const uint8_t *restrict v5_sid);
  *   uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v2_server, const uint8_t *restrict v3_cookie);
- *   uint64_t ssh_kexinit_parse(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint8_t *restrict v2_pos);
- *   uint64_t ssh_negotiate(const uint8_t *restrict v0_b, uint64_t v1_b_len, const uint8_t *restrict v2_pos, bool v3_server, uint8_t *restrict v4_r);
+ *   uint64_t ssh_kexinit_parse(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint8_t *restrict v2_ki);
+ *   uint64_t ssh_negotiate(const uint8_t *restrict v0_ki, bool v1_server, uint8_t *restrict v2_r);
  *   void ssh_x25519(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, const uint8_t *restrict v2_u);
  *   void ssh_x25519_base(uint8_t *restrict v0_out, const uint8_t *restrict v1_k);
  *   void ssh_ed25519_public(uint8_t *restrict v0_pk, const uint8_t *restrict v1_seed);
@@ -184,6 +184,18 @@ static inline __attribute__((always_inline, unused)) clv_v2u64 clv_bcax(clv_v2u6
   return a ^ (b & ~c);
 #endif
 }
+static inline __attribute__((always_inline, unused)) uint64_t clv_lanemask_16u8(clv_v16u8 a) {
+#if defined(__clang__) && __clang_major__ >= 15 && !defined(CLEVER_NO_HW)
+  typedef _Bool clv_b16u8 __attribute__((ext_vector_type(16)));
+  uint64_t r = 0;
+  { clv_b16u8 m = __builtin_convertvector((clv_v16i8)a < 0, clv_b16u8); uint16_t t = 0; __builtin_memcpy(&t, &m, sizeof m); r |= (uint64_t)(t & 65535u) << 0; }
+  return r;
+#else
+  uint64_t r = 0;
+  for (int k = 0; k < 16; k++) r |= (uint64_t)(a[k] >> 7) << k;
+  return r;
+#endif
+}
 #if defined(__clang__) || defined(__GNUC__)
 static inline __attribute__((always_inline)) uint64_t clv_ct_bool(uint64_t c) { __asm__ volatile("" : "+r"(c)); return c; }
 #else
@@ -274,8 +286,8 @@ uint64_t ssh_kex_client_finish(uint64_t v0_alg, uint8_t *restrict v1_k, const ui
 void ssh_exchange_hash(uint8_t *restrict v0_h, const uint8_t *restrict v1_vc, uint64_t v2_vc_len, const uint8_t *restrict v3_vs, uint64_t v4_vs_len, const uint8_t *restrict v5_cinit, uint64_t v6_cinit_len, const uint8_t *restrict v7_sinit, uint64_t v8_sinit_len, const uint8_t *restrict v9_ks, uint64_t v10_ks_len, const uint8_t *restrict v11_qc, uint64_t v12_qc_len, const uint8_t *restrict v13_qs, uint64_t v14_qs_len, const uint8_t *restrict v15_k, uint64_t v16_kn);
 void ssh_kdf(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, uint64_t v2_kn, const uint8_t *restrict v3_h, uint8_t v4_letter, const uint8_t *restrict v5_sid);
 uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v2_server, const uint8_t *restrict v3_cookie);
-uint64_t ssh_kexinit_parse(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint8_t *restrict v2_pos);
-uint64_t ssh_negotiate(const uint8_t *restrict v0_b, uint64_t v1_b_len, const uint8_t *restrict v2_pos, bool v3_server, uint8_t *restrict v4_r);
+uint64_t ssh_kexinit_parse(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint8_t *restrict v2_ki);
+uint64_t ssh_negotiate(const uint8_t *restrict v0_ki, bool v1_server, uint8_t *restrict v2_r);
 void ssh_x25519(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, const uint8_t *restrict v2_u);
 void ssh_x25519_base(uint8_t *restrict v0_out, const uint8_t *restrict v1_k);
 void ssh_ed25519_public(uint8_t *restrict v0_pk, const uint8_t *restrict v1_seed);
@@ -314,173 +326,172 @@ static uint64_t clv_f83_ssh__winRoom(uint64_t v0_w, uint64_t v1_max, uint64_t v2
 static uint64_t clv_f84_ssh__chWord(uint64_t v0_id, uint64_t v1_f) __attribute__((unused));
 static uint64_t clv_f85_ssh__auth_chan__cg(const uint8_t *restrict v0_st, uint64_t v1_id, uint64_t v2_f) __attribute__((unused));
 static void clv_f86_ssh__auth_chan__cs(uint8_t *restrict v0_st, uint64_t v1_id, uint64_t v2_f, uint64_t v3_v) __attribute__((unused));
-static uint64_t clv_f87_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1_m, uint64_t v2_m_len, uint8_t *restrict v3_ev) __attribute__((unused));
-static uint64_t clv_f88_ssh__clampMax(uint64_t v0_m) __attribute__((unused));
-static struct clv_ret_u64_u64_u64 clv_f89_ssh__chacha__polyFull(uint64_t v0_h0, uint64_t v1_h1, uint64_t v2_h2, uint64_t v3_r0, uint64_t v4_r1, uint64_t v5_s1, const uint8_t *restrict v6_m, uint64_t v7_m_len) __attribute__((unused));
-static uint32_t clv_f90_ssh__bswap32(uint32_t v0_x) __attribute__((unused));
-static uint32_t clv_f91_ssh__chacha__headerWord(const uint8_t *restrict v0_st) __attribute__((unused));
-static struct clv_ret_u64_u64_u64 clv_f92_ssh__chacha__polyLast(uint64_t v0_h0, uint64_t v1_h1, uint64_t v2_h2, uint64_t v3_r0, uint64_t v4_r1, uint64_t v5_s1, const uint8_t *restrict v6_m, uint64_t v7_m_len) __attribute__((unused));
-static void clv_f93_ssh__chacha__gather(uint8_t *restrict v0_b, uint64_t v1_from, uint64_t v2_len, uint64_t v3_p, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) __attribute__((unused));
-static uint64_t clv_f94_ssh__cpSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_key, uint32_t v3_seq, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) __attribute__((unused));
-static uint64_t clv_f95_ssh__cpLength(const uint8_t *restrict v0_key, uint32_t v1_seq, const uint8_t *restrict v2_hdr) __attribute__((unused));
-static uint64_t clv_f96_ssh__cpOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_key, uint32_t v3_seq, const uint8_t *restrict v4_pkt, uint64_t v5_pkt_len) __attribute__((unused));
-static void clv_f97_ssh__feCarryWide(uint8_t *restrict v0_sret, clv_u128 v1_c0, clv_u128 v2_c1, clv_u128 v3_c2, clv_u128 v4_c3, clv_u128 v5_c4) __attribute__((unused));
-static void clv_f98_ssh__ed25519__feMul(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint8_t *restrict v2_b) __attribute__((unused));
-static void clv_f99_ssh__ed25519__feSq(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) __attribute__((unused));
-static void clv_f100_ssh__feSqN(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint32_t v2_n) __attribute__((unused));
-static void clv_f101_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) __attribute__((unused));
-static void clv_f102_ssh__ed25519__feToBytes(uint8_t *restrict v0_out, uint8_t *restrict v1_a) __attribute__((unused));
-static bool clv_f103_ssh__feEq(uint8_t *restrict v0_a, uint8_t *restrict v1_b) __attribute__((unused));
-static void clv_f104_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) __attribute__((unused));
-static void clv_f105_ssh__feLoad(uint8_t *restrict v0_sret, const uint8_t *restrict v1_a) __attribute__((unused));
-static void clv_f106_ssh__scCondSubL(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) __attribute__((unused));
-static void clv_f107_ssh__scMulC(uint8_t *restrict v0_sret, uint8_t *restrict v1_h) __attribute__((unused));
-static void clv_f108_ssh__scReduce(uint8_t *restrict v0_sret, uint8_t *restrict v1_x) __attribute__((unused));
-static void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restrict v1_k, uint8_t *restrict v2_a, uint8_t *restrict v3_s) __attribute__((unused));
-static void clv_f110_ssh__ed25519__edDecodePoint(uint8_t *restrict v0_sret, const uint8_t *restrict v1_enc, bool v2_strict) __attribute__((unused));
-static void clv_f111_ssh__edEncode(uint8_t *restrict v0_out, uint8_t *restrict v1_p) __attribute__((unused));
-static void clv_f112_ssh__ed25519__edSignaturePoint(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint8_t *restrict v2_s, const uint8_t *restrict v3_pk, const uint8_t *restrict v4_sig, const uint8_t *restrict v5_msg, uint64_t v6_msg_len) __attribute__((unused));
-static bool clv_f113_ssh__ed25519__edVerifyEncoded(const uint8_t *restrict v0_pk, const uint8_t *restrict v1_sig, const uint8_t *restrict v2_msg, uint64_t v3_msg_len, bool v4_strict) __attribute__((unused));
-static void clv_f114_ssh__edbase__addDigit(uint8_t *restrict v0_sret, uint8_t *restrict v1_h, uint64_t v2_i, uint64_t v3_e) __attribute__((unused));
-static void clv_f115_ssh__edMulBase(uint8_t *restrict v0_sret, uint8_t *restrict v1_k) __attribute__((unused));
-static void clv_f116_ssh__x25519Base(uint8_t *restrict v0_out, const uint8_t *restrict v1_k) __attribute__((unused));
-static void clv_f117_ssh__feSqNSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint32_t v2_n) __attribute__((unused));
-static void clv_f118_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) __attribute__((unused));
-static void clv_f119_ssh__feToBytesSecret(uint8_t *restrict v0_out, uint8_t *restrict v1_a) __attribute__((unused));
-static void clv_f120_ssh__edAddCompleteSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_p, uint8_t *restrict v2_q) __attribute__((unused));
-static struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, uint32_t v1_hdr, const uint8_t *restrict v2_ct, uint64_t v3_ct_len) __attribute__((unused));
-static void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_key, const uint8_t *restrict v2_iv) __attribute__((unused));
-static uint64_t clv_f123_ssh__gcmSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_ctx, uint64_t v3_count, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) __attribute__((unused));
-static uint64_t clv_f124_ssh__gcmOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_ctx, uint64_t v3_count, const uint8_t *restrict v4_pkt, uint64_t v5_pkt_len) __attribute__((unused));
-static uint64_t clv_f125_ssh__hash__absorb256(uint8_t *restrict v0_st, uint8_t *restrict v1_p, uint64_t v2_used, const uint8_t *restrict v3_m, uint64_t v4_m_len) __attribute__((unused));
-static void clv_f126_ssh__hash__pad256(uint8_t *restrict v0_st, uint8_t *restrict v1_p, uint64_t v2_used, uint64_t v3_total) __attribute__((unused));
-static void clv_f127_ssh__thUpdate(uint8_t *restrict v0_c, const uint8_t *restrict v1_m, uint64_t v2_m_len) __attribute__((unused));
-static void clv_f128_ssh__thFinal(const uint8_t *restrict v0_c, uint8_t *restrict v1_out) __attribute__((unused));
-static void clv_f129_ssh__thFinalSecret(uint8_t *restrict v0_out, const uint8_t *restrict v1_c, const uint8_t *restrict v2_t, uint64_t v3_n) __attribute__((unused));
-static uint64_t clv_f130_ssh__hash__absorb512(uint8_t *restrict v0_st, uint8_t *restrict v1_p, uint64_t v2_used, const uint8_t *restrict v3_m, uint64_t v4_m_len) __attribute__((unused));
-static void clv_f131_ssh__sha512Pub(uint8_t *restrict v0_out, const uint8_t *restrict v1_a, uint64_t v2_a_len, const uint8_t *restrict v3_b, uint64_t v4_b_len, const uint8_t *restrict v5_c, uint64_t v6_c_len) __attribute__((unused));
-static void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *restrict v1_blk) __attribute__((unused));
-static void clv_f133_ssh__keccakF1600x2(uint8_t *restrict v0_s0, uint8_t *restrict v1_s1) __attribute__((unused));
-static void clv_f134_ssh__keccakF1600(uint8_t *restrict v0_s) __attribute__((unused));
-static void clv_f135_ssh__keccakF1600x2Secret(uint8_t *restrict v0_s0, uint8_t *restrict v1_s1) __attribute__((unused));
-static void clv_f136_ssh__keccakF1600Secret(uint8_t *restrict v0_s) __attribute__((unused));
-static uint64_t clv_f137_ssh__shake256Absorb(uint8_t *restrict v0_s, uint64_t v1_pos0, const uint8_t *restrict v2_inp, uint64_t v3_inp_len) __attribute__((unused));
-static void clv_f138_ssh__sha3_256(uint8_t *restrict v0_out, const uint8_t *restrict v1_msg, uint64_t v2_msg_len) __attribute__((unused));
-static void clv_f139_ssh__shake128Start34(uint8_t *restrict v0_s, const uint8_t *restrict v1_seed) __attribute__((unused));
-static uint64_t clv_f140_ssh__shake256AbsorbSecret(uint8_t *restrict v0_s, uint64_t v1_pos0, const uint8_t *restrict v2_inp, uint64_t v3_inp_len) __attribute__((unused));
-static void clv_f141_ssh__sha3_512Secret(uint8_t *restrict v0_out, const uint8_t *restrict v1_msg, uint64_t v2_msg_len) __attribute__((unused));
-static void clv_f142_ssh__shake256Secret(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_msg, uint64_t v3_msg_len) __attribute__((unused));
-static void clv_f143_ssh__shake256StartSecret33(uint8_t *restrict v0_s, const uint8_t *restrict v1_seed, uint8_t v2_nonce) __attribute__((unused));
-static uint64_t clv_f144_ssh__phaseNext(uint64_t v0_phase, bool v1_initial, uint64_t v2_dh, uint64_t v3_msg) __attribute__((unused));
-static uint64_t clv_f145_ssh__seqNext(uint64_t v0_seq, uint64_t v1_msg) __attribute__((unused));
-static bool clv_f146_ssh__seqUsable(uint64_t v0_seq) __attribute__((unused));
-static bool clv_f147_ssh__maySend(uint64_t v0_phase, bool v1_initial, uint64_t v2_msg) __attribute__((unused));
-static uint64_t clv_f148_ssh__kexinitParse(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint8_t *restrict v2_pos) __attribute__((unused));
-static uint64_t clv_f149_ssh__pick3(uint64_t v0_a, uint64_t v1_b, uint64_t v2_c, bool v3_server) __attribute__((unused));
-static uint64_t clv_f150_ssh__pick2(uint64_t v0_a, uint64_t v1_b, bool v2_server) __attribute__((unused));
-static uint64_t clv_f151_ssh__kex__hybridK(uint8_t *restrict v0_k, const uint8_t *restrict v1_pq, const uint8_t *restrict v2_cl) __attribute__((unused));
-static uint64_t clv_f152_ssh__kexClientInit(uint64_t v0_alg, uint8_t *restrict v1_q, uint8_t *restrict v2_priv, uint8_t *restrict v3_dk, const uint8_t *restrict v4_e) __attribute__((unused));
-static uint64_t clv_f153_ssh__kexServer(uint64_t v0_alg, uint8_t *restrict v1_r, uint8_t *restrict v2_k, const uint8_t *restrict v3_q, uint64_t v4_q_len, const uint8_t *restrict v5_e) __attribute__((unused));
-static uint64_t clv_f154_ssh__kexClientFinish(uint64_t v0_alg, uint8_t *restrict v1_k, const uint8_t *restrict v2_priv, const uint8_t *restrict v3_dk, const uint8_t *restrict v4_r, uint64_t v5_r_len) __attribute__((unused));
-static void clv_f155_ssh__thString(uint8_t *restrict v0_c, const uint8_t *restrict v1_s, uint64_t v2_s_len) __attribute__((unused));
-static void clv_f156_ssh__exchangeHash(uint8_t *restrict v0_h, const uint8_t *restrict v1_c, const uint8_t *restrict v2_k, uint64_t v3_kn) __attribute__((unused));
-static void clv_f157_ssh__deriveKey(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, uint64_t v2_kn, const uint8_t *restrict v3_h, uint8_t v4_letter, const uint8_t *restrict v5_sid, uint64_t v6_n) __attribute__((unused));
-static void clv_f158_ssh__mlkem__mlkemMatrix768(uint8_t *restrict v0_a, const uint8_t *restrict v1_rho, bool v2_transpose) __attribute__((unused));
-static void clv_f159_ssh__mlkem__mlkem768PkeEncrypt(uint8_t *restrict v0_ct, const uint8_t *restrict v1_ek, const uint8_t *restrict v2_m, const uint8_t *restrict v3_r) __attribute__((unused));
-static void clv_f160_ssh__mlkem__mlkem768PkeDecrypt(uint8_t *restrict v0_m, const uint8_t *restrict v1_dk, const uint8_t *restrict v2_ct) __attribute__((unused));
-static void clv_f161_ssh__mlkem768Keygen(uint8_t *restrict v0_ek, uint8_t *restrict v1_dk, const uint8_t *restrict v2_d, const uint8_t *restrict v3_z) __attribute__((unused));
-static void clv_f162_ssh__mlkem768Encaps(uint8_t *restrict v0_ct, uint8_t *restrict v1_ss, const uint8_t *restrict v2_ek, const uint8_t *restrict v3_m) __attribute__((unused));
-static void clv_f163_ssh__mlkem768Decaps(uint8_t *restrict v0_ss, const uint8_t *restrict v1_dk, const uint8_t *restrict v2_ct) __attribute__((unused));
-static bool clv_f164_ssh__mlkem768CheckEk(const uint8_t *restrict v0_ek) __attribute__((unused));
-static inline clv_v8u16 clv_f165_ssh__mlkem_arith__vFqMul(clv_v8u16 v0_a, clv_v8u16 v1_w, clv_v8u16 v2_wsh) __attribute__((unused, always_inline));
-static void clv_f166_ssh__mlkem_arith__nttLayer64(uint8_t *restrict v0_a) __attribute__((unused));
-static void clv_f167_ssh__mlkem_arith__nttLayer32(uint8_t *restrict v0_a) __attribute__((unused));
-static void clv_f168_ssh__mlkem_arith__nttLayer16(uint8_t *restrict v0_a) __attribute__((unused));
-static void clv_f169_ssh__mlkemNtt(uint8_t *restrict v0_a) __attribute__((unused));
-static void clv_f170_ssh__mlkem_arith__invNttLayer16(uint8_t *restrict v0_a) __attribute__((unused));
-static void clv_f171_ssh__mlkem_arith__invNttLayer32(uint8_t *restrict v0_a) __attribute__((unused));
-static void clv_f172_ssh__mlkem_arith__invNttLayer64(uint8_t *restrict v0_a) __attribute__((unused));
-static void clv_f173_ssh__mlkemInvNttMont(uint8_t *restrict v0_a) __attribute__((unused));
-static void clv_f174_ssh__mlkemMulAcc(uint8_t *restrict v0_acc, const uint8_t *restrict v1_a, const uint8_t *restrict v2_b) __attribute__((unused));
-static void clv_f175_ssh__mlkemAccReduce(uint8_t *restrict v0_r, const uint8_t *restrict v1_acc) __attribute__((unused));
-static void clv_f176_ssh__mlkemAccReduceAdd(uint8_t *restrict v0_r, const uint8_t *restrict v1_acc, const uint8_t *restrict v2_e) __attribute__((unused));
-static void clv_f177_ssh__mlkemAdd(uint8_t *restrict v0_r, const uint8_t *restrict v1_a) __attribute__((unused));
-static uint64_t clv_f178_ssh__mlkem_arith__mlkemRejBlock(uint8_t *restrict v0_t, const uint8_t *restrict v1_buf, uint64_t v2_n0) __attribute__((unused));
-static void clv_f179_ssh__mlkemSampleNtt(uint8_t *restrict v0_p, const uint8_t *restrict v1_seed) __attribute__((unused));
-static void clv_f180_ssh__mlkemSampleNtt2(uint8_t *restrict v0_p0, uint8_t *restrict v1_p1, const uint8_t *restrict v2_seed0, const uint8_t *restrict v3_seed1) __attribute__((unused));
-static void clv_f181_ssh__mlkemCbd2(uint8_t *restrict v0_p, const uint8_t *restrict v1_buf) __attribute__((unused));
-static void clv_f182_ssh__mlkemNoise(uint8_t *restrict v0_p, const uint8_t *restrict v1_seed, uint8_t v2_nonce) __attribute__((unused));
-static void clv_f183_ssh__mlkemNoise2(uint8_t *restrict v0_p0, uint8_t *restrict v1_p1, const uint8_t *restrict v2_seed, uint8_t v3_nonce0, uint8_t v4_nonce1) __attribute__((unused));
-static void clv_f184_ssh__mlkemEncode12(uint8_t *restrict v0_out, const uint8_t *restrict v1_p) __attribute__((unused));
-static void clv_f185_ssh__mlkemDecode12(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) __attribute__((unused));
-static void clv_f186_ssh__mlkemDecode12Public(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) __attribute__((unused));
-static void clv_f187_ssh__mlkemCompressEncode10(uint8_t *restrict v0_out, const uint8_t *restrict v1_p) __attribute__((unused));
-static void clv_f188_ssh__mlkemDecodeDecompress10(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) __attribute__((unused));
-static void clv_f189_ssh__mlkemCompressEncode4(uint8_t *restrict v0_out, const uint8_t *restrict v1_p) __attribute__((unused));
-static void clv_f190_ssh__mlkemDecodeDecompress4(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) __attribute__((unused));
-static void clv_f191_ssh__mlkemAddMessage(uint8_t *restrict v0_r, const uint8_t *restrict v1_m) __attribute__((unused));
-static void clv_f192_ssh__mlkemSubToMessage(uint8_t *restrict v0_m, const uint8_t *restrict v1_v, const uint8_t *restrict v2_p) __attribute__((unused));
-static void clv_f193_ssh__gcdStepsSecret(uint8_t *restrict v0_sret, uint64_t v1_zeta0, uint64_t v2_f0, uint64_t v3_g0) __attribute__((unused));
-static void clv_f194_ssh__sessionInit(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, bool v3_server) __attribute__((unused));
-static uint64_t clv_f195_ssh__session__blockOf(uint64_t v0_c) __attribute__((unused));
-static uint64_t clv_f196_ssh__session__plainSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_payload, uint64_t v3_payload_len, const uint8_t *restrict v4_pad) __attribute__((unused));
-static uint64_t clv_f197_ssh__session__kexinitIn(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, const uint8_t *restrict v2_m, uint64_t v3_m_len) __attribute__((unused));
-static uint64_t clv_f198_ssh__session__initIn(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, const uint8_t *restrict v2_m, uint64_t v3_m_len) __attribute__((unused));
-static void clv_f199_ssh__session__hashPrefix(uint8_t *restrict v0_c, const uint8_t *restrict v1_st, const uint8_t *restrict v2_pb, uint64_t v3_qn) __attribute__((unused));
-static void clv_f200_ssh__session__derive(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, const uint8_t *restrict v3_k, uint64_t v4_kn, const uint8_t *restrict v5_h) __attribute__((unused));
-static uint64_t clv_f201_ssh__session__replyIn(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, const uint8_t *restrict v3_m, uint64_t v4_m_len) __attribute__((unused));
-static void clv_f202_ssh__session__install(uint8_t *restrict v0_ks, uint64_t v1_pend, uint64_t v2_cipher, bool v3_tx) __attribute__((unused));
-static uint64_t clv_f203_ssh__session__newkeysIn(uint8_t *restrict v0_st, uint8_t *restrict v1_ks, const uint8_t *restrict v2_m, uint64_t v3_m_len) __attribute__((unused));
-static uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, uint8_t *restrict v3_out, uint64_t v4_out_len, const uint8_t *restrict v5_e, const uint8_t *restrict v6_pad) __attribute__((unused));
-static uint64_t clv_f205_ssh__session__initWrite(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, uint8_t *restrict v3_m, const uint8_t *restrict v4_e) __attribute__((unused));
-static uint64_t clv_f206_ssh__session__replyWrite(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, uint8_t *restrict v3_m, const uint8_t *restrict v4_e) __attribute__((unused));
-static uint64_t clv_f207_ssh__setHostSeed(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, const uint8_t *restrict v3_seed) __attribute__((unused));
-static void clv_f208_ssh__sha256Compress(uint8_t *restrict v0_st, const uint8_t *restrict v1_blk) __attribute__((unused));
-static void clv_f209_ssh__sha256Finish(uint8_t *restrict v0_st, uint64_t v1_prefix, const uint8_t *restrict v2_msg, uint64_t v3_msg_len) __attribute__((unused));
-static void clv_f210_ssh__sha256Secret(uint8_t *restrict v0_out, const uint8_t *restrict v1_msg, uint64_t v2_msg_len) __attribute__((unused));
-static void clv_f211_ssh__sha512Compress(uint8_t *restrict v0_st, const uint8_t *restrict v1_blk) __attribute__((unused));
-static void clv_f212_ssh__sha512Two(uint8_t *restrict v0_out, const uint8_t *restrict v1_a, uint64_t v2_a_len, const uint8_t *restrict v3_b, uint64_t v4_b_len) __attribute__((unused));
-static void clv_f213_ssh__sign__encodeMulB(uint8_t *restrict v0_out, uint8_t *restrict v1_k) __attribute__((unused));
-static void clv_f214_ssh__sign__expandSeed(uint8_t *restrict v0_s, uint8_t *restrict v1_prefix, const uint8_t *restrict v2_seed) __attribute__((unused));
-static void clv_f215_ssh__ed25519PublicKey(uint8_t *restrict v0_pk, const uint8_t *restrict v1_seed) __attribute__((unused));
-static void clv_f216_ssh__sign__mulScalars(uint8_t *restrict v0_sret, const uint8_t *restrict v1_k, const uint8_t *restrict v2_s) __attribute__((unused));
-static void clv_f217_ssh__ed25519Sign(uint8_t *restrict v0_sig, const uint8_t *restrict v1_seed, const uint8_t *restrict v2_pk, const uint8_t *restrict v3_msg, uint64_t v4_msg_len) __attribute__((unused));
-static void clv_f218_ssh__scCondSubLSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) __attribute__((unused));
-static void clv_f219_ssh__scMulCSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_h) __attribute__((unused));
-static void clv_f220_ssh__scReduceSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_x) __attribute__((unused));
-static bool clv_f221_ssh__isErr(uint64_t v0_x) __attribute__((unused));
-static bool clv_f222_ssh__frameLenOk(uint64_t v0_n, uint64_t v1_block, uint64_t v2_hdr) __attribute__((unused));
-static bool clv_f223_ssh__framePadOk(uint64_t v0_n, uint64_t v1_p) __attribute__((unused));
-static uint64_t clv_f224_ssh__framePayload(uint64_t v0_n, uint64_t v1_p) __attribute__((unused));
-static uint64_t clv_f225_ssh__rd8(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at) __attribute__((unused));
-static uint64_t clv_f226_ssh__rd32(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at) __attribute__((unused));
-static uint64_t clv_f227_ssh__strNext(uint64_t v0_at, uint64_t v1_end, uint64_t v2_n) __attribute__((unused));
-static uint64_t clv_f228_ssh__rdStr(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at) __attribute__((unused));
-static bool clv_f229_ssh__bytesAre(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at, uint64_t v3_n, const uint8_t *restrict v4_s, uint64_t v5_s_len) __attribute__((unused));
-static uint64_t clv_f230_ssh__put32(uint8_t *restrict v0_o, uint64_t v1_o_len, uint64_t v2_at, uint64_t v3_v) __attribute__((unused));
-static uint64_t clv_f231_ssh__putBytes(uint8_t *restrict v0_o, uint64_t v1_o_len, uint64_t v2_at, const uint8_t *restrict v3_s, uint64_t v4_s_len) __attribute__((unused));
-static bool clv_f232_ssh__mpintOk(uint64_t v0_n, uint64_t v1_b0, uint64_t v2_b1) __attribute__((unused));
-static bool clv_f233_ssh__mpintNegative(uint64_t v0_n, uint64_t v1_b0) __attribute__((unused));
-static uint64_t clv_f234_ssh__mp64Len(uint64_t v0_x) __attribute__((unused));
-static uint64_t clv_f235_ssh__mp64Byte(uint64_t v0_x, uint64_t v1_k) __attribute__((unused));
-static uint64_t clv_f236_ssh__mp64Step(uint64_t v0_v, uint64_t v1_b) __attribute__((unused));
-static uint64_t clv_f237_ssh__putMpint(uint8_t *restrict v0_o, uint64_t v1_o_len, uint64_t v2_at, const uint8_t *restrict v3_m, uint64_t v4_m_len) __attribute__((unused));
-static uint64_t clv_f238_ssh__mpintSecret(uint8_t *restrict v0_out, const uint8_t *restrict v1_k) __attribute__((unused));
-static bool clv_f239_ssh__wire__namesOk(const uint8_t *restrict v0_s, uint64_t v1_s_len) __attribute__((unused));
-static uint64_t clv_f240_ssh__listFind(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at, uint64_t v3_n, const uint8_t *restrict v4_s, uint64_t v5_s_len) __attribute__((unused));
-static uint64_t clv_f241_ssh__wire__findName(const uint8_t *restrict v0_l, uint64_t v1_l_len, const uint8_t *restrict v2_s, uint64_t v3_s_len) __attribute__((unused));
-static uint64_t clv_f242_ssh__versionLine(const uint8_t *restrict v0_b, uint64_t v1_b_len) __attribute__((unused));
-static void clv_f243_ssh__x25519__feToBytes(uint8_t *restrict v0_out, uint8_t *restrict v1_a) __attribute__((unused));
-static void clv_f244_ssh__Inv__updateDeSecret(uint8_t *restrict v0_d, uint8_t *restrict v1_e, const uint8_t *restrict v2_t) __attribute__((unused));
-static void clv_f245_ssh__Inv__normalizeSecret(uint8_t *restrict v0_sret, const uint8_t *restrict v1_x, uint64_t v2_s) __attribute__((unused));
-static void clv_f246_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) __attribute__((unused));
-static void clv_f247_ssh__x25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) __attribute__((unused));
-static void clv_f248_ssh__x25519(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, const uint8_t *restrict v2_u) __attribute__((unused));
-static inline struct clv_ret_v4u32_v4u32 clv_f249_sha256Rounds4(clv_v4u32 v0_abcd, clv_v4u32 v1_efgh, clv_v4u32 v2_wk) __attribute__((unused, always_inline));
-static inline clv_v4u32 clv_f250_sha256Sched4(clv_v4u32 v0_w0, clv_v4u32 v1_w1, clv_v4u32 v2_w2, clv_v4u32 v3_w3) __attribute__((unused, always_inline));
-static inline struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_f251_sha512Rounds2(clv_v2u64 v0_ab, clv_v2u64 v1_cd, clv_v2u64 v2_ef, clv_v2u64 v3_gh, clv_v2u64 v4_wk) __attribute__((unused, always_inline));
-static inline clv_v2u64 clv_f252_sha512Sched2(clv_v2u64 v0_w0, clv_v2u64 v1_w1, clv_v2u64 v2_w4, clv_v2u64 v3_w5, clv_v2u64 v4_w7) __attribute__((unused, always_inline));
-static inline clv_v2u64 clv_f253_clmulLo(clv_v2u64 v0_a, clv_v2u64 v1_b) __attribute__((unused, always_inline));
+static void clv_f87_ssh__chanInfo(const uint8_t *restrict v0_st, uint64_t v1_id, uint8_t *restrict v2_v) __attribute__((unused));
+static uint64_t clv_f88_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1_m, uint64_t v2_m_len, uint8_t *restrict v3_ev) __attribute__((unused));
+static uint64_t clv_f89_ssh__clampMax(uint64_t v0_m) __attribute__((unused));
+static struct clv_ret_u64_u64_u64 clv_f90_ssh__chacha__polyFull(uint64_t v0_h0, uint64_t v1_h1, uint64_t v2_h2, uint64_t v3_r0, uint64_t v4_r1, uint64_t v5_s1, const uint8_t *restrict v6_m, uint64_t v7_m_len) __attribute__((unused));
+static uint32_t clv_f91_ssh__bswap32(uint32_t v0_x) __attribute__((unused));
+static uint32_t clv_f92_ssh__chacha__headerWord(const uint8_t *restrict v0_st) __attribute__((unused));
+static struct clv_ret_u64_u64_u64 clv_f93_ssh__chacha__polyLast(uint64_t v0_h0, uint64_t v1_h1, uint64_t v2_h2, uint64_t v3_r0, uint64_t v4_r1, uint64_t v5_s1, const uint8_t *restrict v6_m, uint64_t v7_m_len) __attribute__((unused));
+static void clv_f94_ssh__chacha__gather(uint8_t *restrict v0_b, uint64_t v1_from, uint64_t v2_len, uint64_t v3_p, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) __attribute__((unused));
+static uint64_t clv_f95_ssh__cpSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_key, uint32_t v3_seq, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) __attribute__((unused));
+static uint64_t clv_f96_ssh__cpLength(const uint8_t *restrict v0_key, uint32_t v1_seq, const uint8_t *restrict v2_hdr) __attribute__((unused));
+static uint64_t clv_f97_ssh__cpOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_key, uint32_t v3_seq, const uint8_t *restrict v4_pkt, uint64_t v5_pkt_len) __attribute__((unused));
+static void clv_f98_ssh__feCarryWide(uint8_t *restrict v0_sret, clv_u128 v1_c0, clv_u128 v2_c1, clv_u128 v3_c2, clv_u128 v4_c3, clv_u128 v5_c4) __attribute__((unused));
+static void clv_f99_ssh__ed25519__feMul(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint8_t *restrict v2_b) __attribute__((unused));
+static void clv_f100_ssh__ed25519__feSq(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) __attribute__((unused));
+static void clv_f101_ssh__feSqN(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint32_t v2_n) __attribute__((unused));
+static void clv_f102_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) __attribute__((unused));
+static void clv_f103_ssh__ed25519__feToBytes(uint8_t *restrict v0_out, uint8_t *restrict v1_a) __attribute__((unused));
+static bool clv_f104_ssh__feEq(uint8_t *restrict v0_a, uint8_t *restrict v1_b) __attribute__((unused));
+static void clv_f105_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) __attribute__((unused));
+static void clv_f106_ssh__feLoad(uint8_t *restrict v0_sret, const uint8_t *restrict v1_a) __attribute__((unused));
+static void clv_f107_ssh__scCondSubL(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) __attribute__((unused));
+static void clv_f108_ssh__scMulC(uint8_t *restrict v0_sret, uint8_t *restrict v1_h) __attribute__((unused));
+static void clv_f109_ssh__scReduce(uint8_t *restrict v0_sret, uint8_t *restrict v1_x) __attribute__((unused));
+static void clv_f110_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restrict v1_k, uint8_t *restrict v2_a, uint8_t *restrict v3_s) __attribute__((unused));
+static void clv_f111_ssh__ed25519__edDecodePoint(uint8_t *restrict v0_sret, const uint8_t *restrict v1_enc, bool v2_strict) __attribute__((unused));
+static void clv_f112_ssh__edEncode(uint8_t *restrict v0_out, uint8_t *restrict v1_p) __attribute__((unused));
+static void clv_f113_ssh__ed25519__edSignaturePoint(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint8_t *restrict v2_s, const uint8_t *restrict v3_pk, const uint8_t *restrict v4_sig, const uint8_t *restrict v5_msg, uint64_t v6_msg_len) __attribute__((unused));
+static bool clv_f114_ssh__ed25519__edVerifyEncoded(const uint8_t *restrict v0_pk, const uint8_t *restrict v1_sig, const uint8_t *restrict v2_msg, uint64_t v3_msg_len, bool v4_strict) __attribute__((unused));
+static void clv_f115_ssh__edbase__addDigit(uint8_t *restrict v0_sret, uint8_t *restrict v1_h, uint64_t v2_i, uint64_t v3_e) __attribute__((unused));
+static void clv_f116_ssh__edMulBase(uint8_t *restrict v0_sret, uint8_t *restrict v1_k) __attribute__((unused));
+static void clv_f117_ssh__x25519Base(uint8_t *restrict v0_out, const uint8_t *restrict v1_k) __attribute__((unused));
+static void clv_f118_ssh__feSqNSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint32_t v2_n) __attribute__((unused));
+static void clv_f119_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) __attribute__((unused));
+static void clv_f120_ssh__feToBytesSecret(uint8_t *restrict v0_out, uint8_t *restrict v1_a) __attribute__((unused));
+static void clv_f121_ssh__edAddCompleteSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_p, uint8_t *restrict v2_q) __attribute__((unused));
+static struct clv_ret_u64_u64 clv_f122_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, uint32_t v1_hdr, const uint8_t *restrict v2_ct, uint64_t v3_ct_len) __attribute__((unused));
+static void clv_f123_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_key, const uint8_t *restrict v2_iv) __attribute__((unused));
+static uint64_t clv_f124_ssh__gcmSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_ctx, uint64_t v3_count, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) __attribute__((unused));
+static uint64_t clv_f125_ssh__gcmOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_ctx, uint64_t v3_count, const uint8_t *restrict v4_pkt, uint64_t v5_pkt_len) __attribute__((unused));
+static uint64_t clv_f126_ssh__hash__absorb256(uint8_t *restrict v0_st, uint8_t *restrict v1_p, uint64_t v2_used, const uint8_t *restrict v3_m, uint64_t v4_m_len) __attribute__((unused));
+static void clv_f127_ssh__hash__pad256(uint8_t *restrict v0_st, uint8_t *restrict v1_p, uint64_t v2_used, uint64_t v3_total) __attribute__((unused));
+static void clv_f128_ssh__thUpdate(uint8_t *restrict v0_c, const uint8_t *restrict v1_m, uint64_t v2_m_len) __attribute__((unused));
+static void clv_f129_ssh__thFinal(const uint8_t *restrict v0_c, uint8_t *restrict v1_out) __attribute__((unused));
+static void clv_f130_ssh__thFinalSecret(uint8_t *restrict v0_out, const uint8_t *restrict v1_c, const uint8_t *restrict v2_t, uint64_t v3_n) __attribute__((unused));
+static uint64_t clv_f131_ssh__hash__absorb512(uint8_t *restrict v0_st, uint8_t *restrict v1_p, uint64_t v2_used, const uint8_t *restrict v3_m, uint64_t v4_m_len) __attribute__((unused));
+static void clv_f132_ssh__sha512Pub(uint8_t *restrict v0_out, const uint8_t *restrict v1_a, uint64_t v2_a_len, const uint8_t *restrict v3_b, uint64_t v4_b_len, const uint8_t *restrict v5_c, uint64_t v6_c_len) __attribute__((unused));
+static void clv_f133_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *restrict v1_blk) __attribute__((unused));
+static void clv_f134_ssh__keccakF1600x2(uint8_t *restrict v0_s0, uint8_t *restrict v1_s1) __attribute__((unused));
+static void clv_f135_ssh__keccakF1600(uint8_t *restrict v0_s) __attribute__((unused));
+static void clv_f136_ssh__keccakF1600x2Secret(uint8_t *restrict v0_s0, uint8_t *restrict v1_s1) __attribute__((unused));
+static void clv_f137_ssh__keccakF1600Secret(uint8_t *restrict v0_s) __attribute__((unused));
+static uint64_t clv_f138_ssh__shake256Absorb(uint8_t *restrict v0_s, uint64_t v1_pos0, const uint8_t *restrict v2_inp, uint64_t v3_inp_len) __attribute__((unused));
+static void clv_f139_ssh__sha3_256(uint8_t *restrict v0_out, const uint8_t *restrict v1_msg, uint64_t v2_msg_len) __attribute__((unused));
+static void clv_f140_ssh__shake128Start34(uint8_t *restrict v0_s, const uint8_t *restrict v1_seed) __attribute__((unused));
+static uint64_t clv_f141_ssh__shake256AbsorbSecret(uint8_t *restrict v0_s, uint64_t v1_pos0, const uint8_t *restrict v2_inp, uint64_t v3_inp_len) __attribute__((unused));
+static void clv_f142_ssh__sha3_512Secret(uint8_t *restrict v0_out, const uint8_t *restrict v1_msg, uint64_t v2_msg_len) __attribute__((unused));
+static void clv_f143_ssh__shake256Secret(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_msg, uint64_t v3_msg_len) __attribute__((unused));
+static void clv_f144_ssh__shake256StartSecret33(uint8_t *restrict v0_s, const uint8_t *restrict v1_seed, uint8_t v2_nonce) __attribute__((unused));
+static uint64_t clv_f145_ssh__phaseNext(uint64_t v0_phase, bool v1_initial, uint64_t v2_dh, uint64_t v3_msg) __attribute__((unused));
+static uint64_t clv_f146_ssh__seqNext(uint64_t v0_seq, uint64_t v1_msg) __attribute__((unused));
+static bool clv_f147_ssh__seqUsable(uint64_t v0_seq) __attribute__((unused));
+static bool clv_f148_ssh__maySend(uint64_t v0_phase, bool v1_initial, uint64_t v2_msg) __attribute__((unused));
+static uint64_t clv_f149_ssh__kexinitParse(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint8_t *restrict v2_ki) __attribute__((unused));
+static uint64_t clv_f150_ssh__pick3(uint64_t v0_a, uint64_t v1_b, uint64_t v2_c, bool v3_server) __attribute__((unused));
+static uint64_t clv_f151_ssh__pick2(uint64_t v0_a, uint64_t v1_b, bool v2_server) __attribute__((unused));
+static uint64_t clv_f152_ssh__kex__hybridK(uint8_t *restrict v0_k, const uint8_t *restrict v1_pq, const uint8_t *restrict v2_cl) __attribute__((unused));
+static uint64_t clv_f153_ssh__kexClientInit(uint64_t v0_alg, uint8_t *restrict v1_q, uint8_t *restrict v2_priv, uint8_t *restrict v3_dk, const uint8_t *restrict v4_e) __attribute__((unused));
+static uint64_t clv_f154_ssh__kexServer(uint64_t v0_alg, uint8_t *restrict v1_r, uint8_t *restrict v2_k, const uint8_t *restrict v3_q, uint64_t v4_q_len, const uint8_t *restrict v5_e) __attribute__((unused));
+static uint64_t clv_f155_ssh__kexClientFinish(uint64_t v0_alg, uint8_t *restrict v1_k, const uint8_t *restrict v2_priv, const uint8_t *restrict v3_dk, const uint8_t *restrict v4_r, uint64_t v5_r_len) __attribute__((unused));
+static void clv_f156_ssh__thString(uint8_t *restrict v0_c, const uint8_t *restrict v1_s, uint64_t v2_s_len) __attribute__((unused));
+static void clv_f157_ssh__exchangeHash(uint8_t *restrict v0_h, const uint8_t *restrict v1_c, const uint8_t *restrict v2_k, uint64_t v3_kn) __attribute__((unused));
+static void clv_f158_ssh__deriveKey(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, uint64_t v2_kn, const uint8_t *restrict v3_h, uint8_t v4_letter, const uint8_t *restrict v5_sid, uint64_t v6_n) __attribute__((unused));
+static void clv_f159_ssh__mlkem__mlkemMatrix768(uint8_t *restrict v0_a, const uint8_t *restrict v1_rho, bool v2_transpose) __attribute__((unused));
+static void clv_f160_ssh__mlkem__mlkem768PkeEncrypt(uint8_t *restrict v0_ct, const uint8_t *restrict v1_ek, const uint8_t *restrict v2_m, const uint8_t *restrict v3_r) __attribute__((unused));
+static void clv_f161_ssh__mlkem__mlkem768PkeDecrypt(uint8_t *restrict v0_m, const uint8_t *restrict v1_dk, const uint8_t *restrict v2_ct) __attribute__((unused));
+static void clv_f162_ssh__mlkem768Keygen(uint8_t *restrict v0_ek, uint8_t *restrict v1_dk, const uint8_t *restrict v2_d, const uint8_t *restrict v3_z) __attribute__((unused));
+static void clv_f163_ssh__mlkem768Encaps(uint8_t *restrict v0_ct, uint8_t *restrict v1_ss, const uint8_t *restrict v2_ek, const uint8_t *restrict v3_m) __attribute__((unused));
+static void clv_f164_ssh__mlkem768Decaps(uint8_t *restrict v0_ss, const uint8_t *restrict v1_dk, const uint8_t *restrict v2_ct) __attribute__((unused));
+static bool clv_f165_ssh__mlkem768CheckEk(const uint8_t *restrict v0_ek) __attribute__((unused));
+static inline clv_v8u16 clv_f166_ssh__mlkem_arith__vFqMul(clv_v8u16 v0_a, clv_v8u16 v1_w, clv_v8u16 v2_wsh) __attribute__((unused, always_inline));
+static void clv_f167_ssh__mlkem_arith__nttLayer64(uint8_t *restrict v0_a) __attribute__((unused));
+static void clv_f168_ssh__mlkem_arith__nttLayer32(uint8_t *restrict v0_a) __attribute__((unused));
+static void clv_f169_ssh__mlkem_arith__nttLayer16(uint8_t *restrict v0_a) __attribute__((unused));
+static void clv_f170_ssh__mlkemNtt(uint8_t *restrict v0_a) __attribute__((unused));
+static void clv_f171_ssh__mlkem_arith__invNttLayer16(uint8_t *restrict v0_a) __attribute__((unused));
+static void clv_f172_ssh__mlkem_arith__invNttLayer32(uint8_t *restrict v0_a) __attribute__((unused));
+static void clv_f173_ssh__mlkem_arith__invNttLayer64(uint8_t *restrict v0_a) __attribute__((unused));
+static void clv_f174_ssh__mlkemInvNttMont(uint8_t *restrict v0_a) __attribute__((unused));
+static void clv_f175_ssh__mlkemMulAcc(uint8_t *restrict v0_acc, const uint8_t *restrict v1_a, const uint8_t *restrict v2_b) __attribute__((unused));
+static void clv_f176_ssh__mlkemAccReduce(uint8_t *restrict v0_r, const uint8_t *restrict v1_acc) __attribute__((unused));
+static void clv_f177_ssh__mlkemAccReduceAdd(uint8_t *restrict v0_r, const uint8_t *restrict v1_acc, const uint8_t *restrict v2_e) __attribute__((unused));
+static void clv_f178_ssh__mlkemAdd(uint8_t *restrict v0_r, const uint8_t *restrict v1_a) __attribute__((unused));
+static uint64_t clv_f179_ssh__mlkem_arith__mlkemRejBlock(uint8_t *restrict v0_t, const uint8_t *restrict v1_buf, uint64_t v2_n0) __attribute__((unused));
+static void clv_f180_ssh__mlkemSampleNtt(uint8_t *restrict v0_p, const uint8_t *restrict v1_seed) __attribute__((unused));
+static void clv_f181_ssh__mlkemSampleNtt2(uint8_t *restrict v0_p0, uint8_t *restrict v1_p1, const uint8_t *restrict v2_seed0, const uint8_t *restrict v3_seed1) __attribute__((unused));
+static void clv_f182_ssh__mlkemCbd2(uint8_t *restrict v0_p, const uint8_t *restrict v1_buf) __attribute__((unused));
+static void clv_f183_ssh__mlkemNoise(uint8_t *restrict v0_p, const uint8_t *restrict v1_seed, uint8_t v2_nonce) __attribute__((unused));
+static void clv_f184_ssh__mlkemNoise2(uint8_t *restrict v0_p0, uint8_t *restrict v1_p1, const uint8_t *restrict v2_seed, uint8_t v3_nonce0, uint8_t v4_nonce1) __attribute__((unused));
+static void clv_f185_ssh__mlkemEncode12(uint8_t *restrict v0_out, const uint8_t *restrict v1_p) __attribute__((unused));
+static void clv_f186_ssh__mlkemDecode12(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) __attribute__((unused));
+static void clv_f187_ssh__mlkemDecode12Public(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) __attribute__((unused));
+static void clv_f188_ssh__mlkemCompressEncode10(uint8_t *restrict v0_out, const uint8_t *restrict v1_p) __attribute__((unused));
+static void clv_f189_ssh__mlkemDecodeDecompress10(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) __attribute__((unused));
+static void clv_f190_ssh__mlkemCompressEncode4(uint8_t *restrict v0_out, const uint8_t *restrict v1_p) __attribute__((unused));
+static void clv_f191_ssh__mlkemDecodeDecompress4(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) __attribute__((unused));
+static void clv_f192_ssh__mlkemAddMessage(uint8_t *restrict v0_r, const uint8_t *restrict v1_m) __attribute__((unused));
+static void clv_f193_ssh__mlkemSubToMessage(uint8_t *restrict v0_m, const uint8_t *restrict v1_v, const uint8_t *restrict v2_p) __attribute__((unused));
+static void clv_f194_ssh__gcdStepsSecret(uint8_t *restrict v0_sret, uint64_t v1_zeta0, uint64_t v2_f0, uint64_t v3_g0) __attribute__((unused));
+static void clv_f195_ssh__sessionInit(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, bool v3_server) __attribute__((unused));
+static uint64_t clv_f196_ssh__session__blockOf(uint64_t v0_c) __attribute__((unused));
+static uint64_t clv_f197_ssh__session__plainSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_payload, uint64_t v3_payload_len, const uint8_t *restrict v4_pad) __attribute__((unused));
+static uint64_t clv_f198_ssh__session__kexinitIn(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, const uint8_t *restrict v2_m, uint64_t v3_m_len) __attribute__((unused));
+static uint64_t clv_f199_ssh__session__initIn(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, const uint8_t *restrict v2_m, uint64_t v3_m_len) __attribute__((unused));
+static void clv_f200_ssh__session__hashPrefix(uint8_t *restrict v0_c, const uint8_t *restrict v1_st, const uint8_t *restrict v2_pb, uint64_t v3_qn) __attribute__((unused));
+static void clv_f201_ssh__session__derive(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, const uint8_t *restrict v3_k, uint64_t v4_kn, const uint8_t *restrict v5_h) __attribute__((unused));
+static uint64_t clv_f202_ssh__session__replyIn(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, const uint8_t *restrict v3_m, uint64_t v4_m_len) __attribute__((unused));
+static void clv_f203_ssh__session__install(uint8_t *restrict v0_ks, uint64_t v1_pend, uint64_t v2_cipher, bool v3_tx) __attribute__((unused));
+static uint64_t clv_f204_ssh__session__newkeysIn(uint8_t *restrict v0_st, uint8_t *restrict v1_ks, const uint8_t *restrict v2_m, uint64_t v3_m_len) __attribute__((unused));
+static uint64_t clv_f205_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, uint8_t *restrict v3_out, uint64_t v4_out_len, const uint8_t *restrict v5_e, const uint8_t *restrict v6_pad) __attribute__((unused));
+static uint64_t clv_f206_ssh__session__initWrite(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, uint8_t *restrict v3_m, const uint8_t *restrict v4_e) __attribute__((unused));
+static uint64_t clv_f207_ssh__session__replyWrite(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, uint8_t *restrict v3_m, const uint8_t *restrict v4_e) __attribute__((unused));
+static uint64_t clv_f208_ssh__setHostSeed(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, const uint8_t *restrict v3_seed) __attribute__((unused));
+static void clv_f209_ssh__sha256Compress(uint8_t *restrict v0_st, const uint8_t *restrict v1_blk) __attribute__((unused));
+static void clv_f210_ssh__sha256Finish(uint8_t *restrict v0_st, uint64_t v1_prefix, const uint8_t *restrict v2_msg, uint64_t v3_msg_len) __attribute__((unused));
+static void clv_f211_ssh__sha256Secret(uint8_t *restrict v0_out, const uint8_t *restrict v1_msg, uint64_t v2_msg_len) __attribute__((unused));
+static void clv_f212_ssh__sha512Compress(uint8_t *restrict v0_st, const uint8_t *restrict v1_blk) __attribute__((unused));
+static void clv_f213_ssh__sha512Two(uint8_t *restrict v0_out, const uint8_t *restrict v1_a, uint64_t v2_a_len, const uint8_t *restrict v3_b, uint64_t v4_b_len) __attribute__((unused));
+static void clv_f214_ssh__sign__encodeMulB(uint8_t *restrict v0_out, uint8_t *restrict v1_k) __attribute__((unused));
+static void clv_f215_ssh__sign__expandSeed(uint8_t *restrict v0_s, uint8_t *restrict v1_prefix, const uint8_t *restrict v2_seed) __attribute__((unused));
+static void clv_f216_ssh__ed25519PublicKey(uint8_t *restrict v0_pk, const uint8_t *restrict v1_seed) __attribute__((unused));
+static void clv_f217_ssh__sign__mulScalars(uint8_t *restrict v0_sret, const uint8_t *restrict v1_k, const uint8_t *restrict v2_s) __attribute__((unused));
+static void clv_f218_ssh__ed25519Sign(uint8_t *restrict v0_sig, const uint8_t *restrict v1_seed, const uint8_t *restrict v2_pk, const uint8_t *restrict v3_msg, uint64_t v4_msg_len) __attribute__((unused));
+static void clv_f219_ssh__scCondSubLSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) __attribute__((unused));
+static void clv_f220_ssh__scMulCSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_h) __attribute__((unused));
+static void clv_f221_ssh__scReduceSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_x) __attribute__((unused));
+static bool clv_f222_ssh__isErr(uint64_t v0_x) __attribute__((unused));
+static bool clv_f223_ssh__frameLenOk(uint64_t v0_n, uint64_t v1_block, uint64_t v2_hdr) __attribute__((unused));
+static bool clv_f224_ssh__framePadOk(uint64_t v0_n, uint64_t v1_p) __attribute__((unused));
+static uint64_t clv_f225_ssh__framePayload(uint64_t v0_n, uint64_t v1_p) __attribute__((unused));
+static uint64_t clv_f226_ssh__rd8(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at) __attribute__((unused));
+static uint64_t clv_f227_ssh__rd32(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at) __attribute__((unused));
+static uint64_t clv_f228_ssh__strNext(uint64_t v0_at, uint64_t v1_end, uint64_t v2_n) __attribute__((unused));
+static uint64_t clv_f229_ssh__rdStr(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at) __attribute__((unused));
+static bool clv_f230_ssh__bytesAre(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at, uint64_t v3_n, const uint8_t *restrict v4_s, uint64_t v5_s_len) __attribute__((unused));
+static uint64_t clv_f231_ssh__put32(uint8_t *restrict v0_o, uint64_t v1_o_len, uint64_t v2_at, uint64_t v3_v) __attribute__((unused));
+static uint64_t clv_f232_ssh__putBytes(uint8_t *restrict v0_o, uint64_t v1_o_len, uint64_t v2_at, const uint8_t *restrict v3_s, uint64_t v4_s_len) __attribute__((unused));
+static bool clv_f233_ssh__mpintOk(uint64_t v0_n, uint64_t v1_b0, uint64_t v2_b1) __attribute__((unused));
+static bool clv_f234_ssh__mpintNegative(uint64_t v0_n, uint64_t v1_b0) __attribute__((unused));
+static uint64_t clv_f235_ssh__mp64Len(uint64_t v0_x) __attribute__((unused));
+static uint64_t clv_f236_ssh__mp64Byte(uint64_t v0_x, uint64_t v1_k) __attribute__((unused));
+static uint64_t clv_f237_ssh__mp64Step(uint64_t v0_v, uint64_t v1_b) __attribute__((unused));
+static uint64_t clv_f238_ssh__putMpint(uint8_t *restrict v0_o, uint64_t v1_o_len, uint64_t v2_at, const uint8_t *restrict v3_m, uint64_t v4_m_len) __attribute__((unused));
+static uint64_t clv_f239_ssh__mpintSecret(uint8_t *restrict v0_out, const uint8_t *restrict v1_k) __attribute__((unused));
+static bool clv_f240_ssh__wire__scanNames(const uint8_t *restrict v0_l, uint64_t v1_l_len, uint8_t *restrict v2_first) __attribute__((unused));
+static uint64_t clv_f241_ssh__versionLine(const uint8_t *restrict v0_b, uint64_t v1_b_len) __attribute__((unused));
+static void clv_f242_ssh__x25519__feToBytes(uint8_t *restrict v0_out, uint8_t *restrict v1_a) __attribute__((unused));
+static void clv_f243_ssh__Inv__updateDeSecret(uint8_t *restrict v0_d, uint8_t *restrict v1_e, const uint8_t *restrict v2_t) __attribute__((unused));
+static void clv_f244_ssh__Inv__normalizeSecret(uint8_t *restrict v0_sret, const uint8_t *restrict v1_x, uint64_t v2_s) __attribute__((unused));
+static void clv_f245_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) __attribute__((unused));
+static void clv_f246_ssh__x25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) __attribute__((unused));
+static void clv_f247_ssh__x25519(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, const uint8_t *restrict v2_u) __attribute__((unused));
+static inline struct clv_ret_v4u32_v4u32 clv_f248_sha256Rounds4(clv_v4u32 v0_abcd, clv_v4u32 v1_efgh, clv_v4u32 v2_wk) __attribute__((unused, always_inline));
+static inline clv_v4u32 clv_f249_sha256Sched4(clv_v4u32 v0_w0, clv_v4u32 v1_w1, clv_v4u32 v2_w2, clv_v4u32 v3_w3) __attribute__((unused, always_inline));
+static inline struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_f250_sha512Rounds2(clv_v2u64 v0_ab, clv_v2u64 v1_cd, clv_v2u64 v2_ef, clv_v2u64 v3_gh, clv_v2u64 v4_wk) __attribute__((unused, always_inline));
+static inline clv_v2u64 clv_f251_sha512Sched2(clv_v2u64 v0_w0, clv_v2u64 v1_w1, clv_v2u64 v2_w4, clv_v2u64 v3_w5, clv_v2u64 v4_w7) __attribute__((unused, always_inline));
+static inline clv_v2u64 clv_f252_clmulLo(clv_v2u64 v0_a, clv_v2u64 v1_b) __attribute__((unused, always_inline));
 
 /* data segment ssh__SC_L (32 bytes) */
 static _Alignas(8) __attribute__((unused)) const uint8_t clv_d0_ssh__SC_L[32] = {
@@ -3211,7 +3222,7 @@ static _Alignas(8) __attribute__((unused)) const uint8_t clv_d37_ssh__Inv__P62[4
 
 /* Flow function ssh_session_init */
 void ssh_session_init(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, bool v3_server) {
-  clv_f194_ssh__sessionInit(v0_st, v1_pb, v2_ks, v3_server);
+  clv_f195_ssh__sessionInit(v0_st, v1_pb, v2_ks, v3_server);
   return;
 }
 
@@ -3239,7 +3250,7 @@ void ssh_session_wipe(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t 
 /* Flow function ssh_set_host_key */
 uint64_t ssh_set_host_key(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, const uint8_t *restrict v3_seed) {
   uint64_t v4_call = 0;
-  v4_call = clv_f207_ssh__setHostSeed(v0_st, v1_pb, v2_ks, ((uint8_t *)v3_seed));
+  v4_call = clv_f208_ssh__setHostSeed(v0_st, v1_pb, v2_ks, ((uint8_t *)v3_seed));
   return v4_call;
 }
 
@@ -3345,7 +3356,7 @@ uint64_t ssh_version_write(const uint8_t *restrict v0_st, uint8_t *restrict v1_o
   { /* block opt_inline_4_exit */
     v7_ssh__N_VERSION = (uint8_t *)clv_d15_ssh__N_VERSION;
     { /* block opt_inline_12_exit */
-      v17_call = clv_f221_ssh__isErr(UINT64_C(0));
+      v17_call = clv_f222_ssh__isErr(UINT64_C(0));
       if (v17_call) {
         v18_or = 1u;
       } else {
@@ -3370,7 +3381,7 @@ uint64_t ssh_version_write(const uint8_t *restrict v0_st, uint8_t *restrict v1_o
     v9_p = v8_call;
     v32_at = v9_p;
     { /* block opt_inline_30_exit */
-      v34_call = clv_f221_ssh__isErr(v32_at);
+      v34_call = clv_f222_ssh__isErr(v32_at);
       if (v34_call) {
         v35_or = 1u;
       } else {
@@ -3390,7 +3401,7 @@ uint64_t ssh_version_write(const uint8_t *restrict v0_st, uint8_t *restrict v1_o
     v9_p = v10_call;
     v43_at = v9_p;
     { /* block opt_inline_41_exit */
-      v45_call = clv_f221_ssh__isErr(v43_at);
+      v45_call = clv_f222_ssh__isErr(v43_at);
       if (v45_call) {
         v46_or = 1u;
       } else {
@@ -3491,8 +3502,8 @@ uint64_t ssh_version_read(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint
       v5_call = UINT64_C(0xffffffffffffff06);
       goto L0_opt_inline_6_exit;
     }
-    v15_call = clv_f242_ssh__versionLine(((uint8_t *)v3_b), v4_b_len);
-    v16_call = clv_f221_ssh__isErr(v15_call);
+    v15_call = clv_f241_ssh__versionLine(((uint8_t *)v3_b), v4_b_len);
+    v16_call = clv_f222_ssh__isErr(v15_call);
     if (v16_call) {
       { /* block opt_inline_55_exit */
         clv_st64(v0_st + 16u, v15_call);
@@ -3550,7 +3561,7 @@ uint64_t ssh_version_read(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint
       v64_t = v32_t > UINT64_C(0);
       if (v64_t) {
         v66_t = v32_t - UINT64_C(1);
-        v67_call = clv_f225_ssh__rd8(((uint8_t *)v3_b), v4_b_len, v66_t);
+        v67_call = clv_f226_ssh__rd8(((uint8_t *)v3_b), v4_b_len, v66_t);
         v68_t = v67_call == UINT64_C(13);
         v65_and = v68_t;
       } else {
@@ -3612,7 +3623,7 @@ bool ssh_version_done(const uint8_t *restrict v0_st) {
 /* Flow function ssh_next */
 uint64_t ssh_next(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, uint8_t *restrict v3_out, uint64_t v4_out_len, const uint8_t *restrict v5_e, const uint8_t *restrict v6_pad) {
   uint64_t v7_call = 0;
-  v7_call = clv_f204_ssh__nextPacket(v0_st, v1_pb, v2_ks, v3_out, v4_out_len, ((uint8_t *)v5_e), ((uint8_t *)v6_pad));
+  v7_call = clv_f205_ssh__nextPacket(v0_st, v1_pb, v2_ks, v3_out, v4_out_len, ((uint8_t *)v5_e), ((uint8_t *)v6_pad));
   return v7_call;
 }
 
@@ -3677,22 +3688,22 @@ uint64_t ssh_packet_length(uint8_t *restrict v0_st, uint8_t *restrict v1_ks, con
       v13_ld = clv_ld64(v0_st + 56u);
       v12_p = v1_ks + 4176u;
       v14_t = (uint32_t)v13_ld;
-      v15_call = clv_f95_ssh__cpLength(v12_p, v14_t, ((uint8_t *)v2_hdr));
+      v15_call = clv_f96_ssh__cpLength(v12_p, v14_t, ((uint8_t *)v2_hdr));
       v11_ite = v15_call;
     } else {
       v16_ld = clv_ld32(((uint8_t *)v2_hdr));
-      v17_call = clv_f90_ssh__bswap32(v16_ld);
+      v17_call = clv_f91_ssh__bswap32(v16_ld);
       v18_t = (uint64_t)v17_call;
       v11_ite = v18_t;
     }
-    v19_call = clv_f195_ssh__session__blockOf(v9_ld);
+    v19_call = clv_f196_ssh__session__blockOf(v9_ld);
     v20_t = v9_ld == UINT64_C(0);
     if (v20_t) {
       v21_ite = UINT64_C(4);
     } else {
       v21_ite = UINT64_C(0);
     }
-    v22_call = clv_f222_ssh__frameLenOk(v11_ite, v19_call, v21_ite);
+    v22_call = clv_f223_ssh__frameLenOk(v11_ite, v19_call, v21_ite);
     v23_t = !(uint32_t)v22_call;
     if (v23_t) {
       { /* block opt_inline_35_exit */
@@ -3870,13 +3881,13 @@ uint64_t ssh_recv(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *res
       goto L0_opt_inline_8_exit;
     }
     v19_ld = clv_ld64(v0_st + 56u);
-    v20_call = clv_f146_ssh__seqUsable(v19_ld);
+    v20_call = clv_f147_ssh__seqUsable(v19_ld);
     v21_t = !(uint32_t)v20_call;
     if (v21_t) {
       v22_or = 1u;
     } else {
       v23_ld = clv_ld64(v0_st + 88u);
-      v24_call = clv_f146_ssh__seqUsable(v23_ld);
+      v24_call = clv_f147_ssh__seqUsable(v23_ld);
       v25_t = !(uint32_t)v24_call;
       v22_or = v25_t;
     }
@@ -3917,14 +3928,14 @@ uint64_t ssh_recv(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *res
     if (v34_t) {
       v36_p = v2_ks + 4176u;
       v37_t = (uint32_t)v19_ld;
-      v38_call = clv_f96_ssh__cpOpen(v3_out, v4_out_len, v36_p, v37_t, ((uint8_t *)v5_pkt), v6_pkt_len);
+      v38_call = clv_f97_ssh__cpOpen(v3_out, v4_out_len, v36_p, v37_t, ((uint8_t *)v5_pkt), v6_pkt_len);
       v35_ite = v38_call;
     } else {
       v39_t = v33_ld == UINT64_C(2);
       if (v39_t) {
         v42_ld = clv_ld64(v0_st + 88u);
         v41_p = v2_ks + 4176u;
-        v43_call = clv_f124_ssh__gcmOpen(v3_out, v4_out_len, v41_p, v42_ld, ((uint8_t *)v5_pkt), v6_pkt_len);
+        v43_call = clv_f125_ssh__gcmOpen(v3_out, v4_out_len, v41_p, v42_ld, ((uint8_t *)v5_pkt), v6_pkt_len);
         v40_ite = v43_call;
       } else {
         { /* block opt_inline_80_exit */
@@ -3934,12 +3945,12 @@ uint64_t ssh_recv(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *res
             goto L4_opt_inline_80_exit;
           }
           v86_t = v6_pkt_len - UINT64_C(4);
-          v87_call = clv_f226_ssh__rd32(((uint8_t *)v5_pkt), v6_pkt_len, UINT64_C(0));
+          v87_call = clv_f227_ssh__rd32(((uint8_t *)v5_pkt), v6_pkt_len, UINT64_C(0));
           v88_t = v87_call != v86_t;
           if (v88_t) {
             v89_or = 1u;
           } else {
-            v90_call = clv_f222_ssh__frameLenOk(v86_t, UINT64_C(8), UINT64_C(4));
+            v90_call = clv_f223_ssh__frameLenOk(v86_t, UINT64_C(8), UINT64_C(4));
             v91_t = !(uint32_t)v90_call;
             v89_or = v91_t;
           }
@@ -3947,14 +3958,14 @@ uint64_t ssh_recv(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *res
             v44_call = UINT64_C(0xffffffffffffff01);
             goto L4_opt_inline_80_exit;
           }
-          v92_call = clv_f225_ssh__rd8(((uint8_t *)v5_pkt), v6_pkt_len, UINT64_C(4));
-          v93_call = clv_f223_ssh__framePadOk(v86_t, v92_call);
+          v92_call = clv_f226_ssh__rd8(((uint8_t *)v5_pkt), v6_pkt_len, UINT64_C(4));
+          v93_call = clv_f224_ssh__framePadOk(v86_t, v92_call);
           v94_t = !(uint32_t)v93_call;
           if (v94_t) {
             v44_call = UINT64_C(0xffffffffffffff04);
             goto L4_opt_inline_80_exit;
           }
-          v95_call = clv_f224_ssh__framePayload(v86_t, v92_call);
+          v95_call = clv_f225_ssh__framePayload(v86_t, v92_call);
           v96_t = v95_call > v4_out_len;
           if (v96_t) {
             v97_or = 1u;
@@ -3981,7 +3992,7 @@ uint64_t ssh_recv(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *res
       v7_call = v35_ite;
       goto L0_opt_inline_8_exit;
     }
-    v46_call = clv_f221_ssh__isErr(v35_ite);
+    v46_call = clv_f222_ssh__isErr(v35_ite);
     if (v46_call) {
       v111_e = v35_ite;
       { /* block opt_inline_109_exit */
@@ -4008,7 +4019,7 @@ uint64_t ssh_recv(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *res
     }
     v119_m_len = v35_ite;
     { /* block opt_inline_115_exit */
-      v121_call = clv_f225_ssh__rd8(v3_out, v119_m_len, UINT64_C(0));
+      v121_call = clv_f226_ssh__rd8(v3_out, v119_m_len, UINT64_C(0));
       v122_t = v121_call == UINT64_C(1);
       if (v122_t) {
         v54_call = UINT64_C(0xffffffffffffff11);
@@ -4041,7 +4052,7 @@ uint64_t ssh_recv(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *res
       }
       if (v133_and) {
         clv_st64(v0_st + 192u, UINT64_C(0));
-        v136_call = clv_f145_ssh__seqNext(v19_ld, v121_call);
+        v136_call = clv_f146_ssh__seqNext(v19_ld, v121_call);
         v54_call = UINT64_C(0);
         clv_st64(v0_st + 56u, v136_call);
         goto L7_opt_inline_115_exit;
@@ -4052,7 +4063,7 @@ uint64_t ssh_recv(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *res
       } else {
         v138_ite = UINT64_C(31);
       }
-      v139_call = clv_f144_ssh__phaseNext(v137_ld, v124_t, v138_ite, v121_call);
+      v139_call = clv_f145_ssh__phaseNext(v137_ld, v124_t, v138_ite, v121_call);
       v140_t = v139_call == UINT64_C(255);
       if (v140_t) {
         v54_call = UINT64_C(0xffffffffffffff05);
@@ -4089,7 +4100,7 @@ uint64_t ssh_recv(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *res
       v150_e = UINT64_C(0);
       v151_t = v121_call == UINT64_C(20);
       if (v151_t) {
-        v152_call = clv_f197_ssh__session__kexinitIn(v0_st, v1_pb, v3_out, v119_m_len);
+        v152_call = clv_f198_ssh__session__kexinitIn(v0_st, v1_pb, v3_out, v119_m_len);
         v150_e = v152_call;
       } else {
         v153_t = v121_call == UINT64_C(30);
@@ -4099,7 +4110,7 @@ uint64_t ssh_recv(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *res
           v154_and = 0u;
         }
         if (v154_and) {
-          v155_call = clv_f198_ssh__session__initIn(v0_st, v1_pb, v3_out, v119_m_len);
+          v155_call = clv_f199_ssh__session__initIn(v0_st, v1_pb, v3_out, v119_m_len);
           v150_e = v155_call;
         } else {
           v156_t = v121_call == UINT64_C(31);
@@ -4110,12 +4121,12 @@ uint64_t ssh_recv(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *res
             v157_and = 0u;
           }
           if (v157_and) {
-            v159_call = clv_f201_ssh__session__replyIn(v0_st, v1_pb, v2_ks, v3_out, v119_m_len);
+            v159_call = clv_f202_ssh__session__replyIn(v0_st, v1_pb, v2_ks, v3_out, v119_m_len);
             v150_e = v159_call;
           } else {
             v160_t = v121_call == UINT64_C(21);
             if (v160_t) {
-              v161_call = clv_f203_ssh__session__newkeysIn(v0_st, v2_ks, v3_out, v119_m_len);
+              v161_call = clv_f204_ssh__session__newkeysIn(v0_st, v2_ks, v3_out, v119_m_len);
               v150_e = v161_call;
             }
           }
@@ -4127,7 +4138,7 @@ uint64_t ssh_recv(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *res
         goto L7_opt_inline_115_exit;
       }
       clv_st64(v0_st + 24u, v139_call);
-      v163_call = clv_f145_ssh__seqNext(v19_ld, v121_call);
+      v163_call = clv_f146_ssh__seqNext(v19_ld, v121_call);
       v54_call = UINT64_C(0);
       clv_st64(v0_st + 56u, v163_call);
       goto L7_opt_inline_115_exit;
@@ -4266,7 +4277,7 @@ uint64_t ssh_seal(uint8_t *restrict v0_st, uint8_t *restrict v1_ks, uint8_t *res
     v18_ld = clv_ld64(v0_st + 48u);
     v17_ld = clv_ld64(v0_st + 32u);
     v19_t = v18_ld == UINT64_C(1);
-    v21_call = clv_f147_ssh__maySend(v17_ld, v19_t, v20_call);
+    v21_call = clv_f148_ssh__maySend(v17_ld, v19_t, v20_call);
     v22_t = !(uint32_t)v21_call;
     if (v22_t) {
       v7_call = UINT64_C(0xffffffffffffff06);
@@ -4274,13 +4285,13 @@ uint64_t ssh_seal(uint8_t *restrict v0_st, uint8_t *restrict v1_ks, uint8_t *res
     }
     { /* block opt_inline_39_exit */
       v46_ld = clv_ld64(v0_st + 64u);
-      v47_call = clv_f146_ssh__seqUsable(v46_ld);
+      v47_call = clv_f147_ssh__seqUsable(v46_ld);
       v48_t = !(uint32_t)v47_call;
       if (v48_t) {
         v49_or = 1u;
       } else {
         v50_ld = clv_ld64(v0_st + 96u);
-        v51_call = clv_f146_ssh__seqUsable(v50_ld);
+        v51_call = clv_f147_ssh__seqUsable(v50_ld);
         v52_t = !(uint32_t)v51_call;
         v49_or = v52_t;
       }
@@ -4293,28 +4304,28 @@ uint64_t ssh_seal(uint8_t *restrict v0_st, uint8_t *restrict v1_ks, uint8_t *res
       if (v54_t) {
         v56_p = v1_ks + 2624u;
         v57_t = (uint32_t)v46_ld;
-        v58_call = clv_f94_ssh__cpSeal(v2_out, v3_out_len, v56_p, v57_t, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
+        v58_call = clv_f95_ssh__cpSeal(v2_out, v3_out_len, v56_p, v57_t, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
         v55_ite = v58_call;
       } else {
         v59_t = v53_ld == UINT64_C(2);
         if (v59_t) {
           v62_ld = clv_ld64(v0_st + 96u);
           v61_p = v1_ks + 2624u;
-          v63_call = clv_f123_ssh__gcmSeal(v2_out, v3_out_len, v61_p, v62_ld, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
+          v63_call = clv_f124_ssh__gcmSeal(v2_out, v3_out_len, v61_p, v62_ld, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
           v60_ite = v63_call;
         } else {
-          v64_call = clv_f196_ssh__session__plainSeal(v2_out, v3_out_len, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
+          v64_call = clv_f197_ssh__session__plainSeal(v2_out, v3_out_len, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
           v60_ite = v64_call;
         }
         v55_ite = v60_ite;
       }
-      v65_call = clv_f221_ssh__isErr(v55_ite);
+      v65_call = clv_f222_ssh__isErr(v55_ite);
       if (v65_call) {
         v23_call = v55_ite;
         goto L3_opt_inline_39_exit;
       }
-      v66_call = clv_f225_ssh__rd8(((uint8_t *)v4_payload), v5_payload_len, UINT64_C(0));
-      v67_call = clv_f145_ssh__seqNext(v46_ld, v66_call);
+      v66_call = clv_f226_ssh__rd8(((uint8_t *)v4_payload), v5_payload_len, UINT64_C(0));
+      v67_call = clv_f146_ssh__seqNext(v46_ld, v66_call);
       v68_ld = clv_ld64(v0_st + 96u);
       v70_ld = clv_ld64(v0_st + 240u);
       v69_t = v68_ld + UINT64_C(1);
@@ -4732,7 +4743,7 @@ uint64_t ssh_auth_accept(uint8_t *restrict v0_st, uint8_t *restrict v1_out, uint
     return UINT64_C(0xffffffffffffff06);
   }
   { /* block opt_inline_23_exit */
-    v27_call = clv_f221_ssh__isErr(UINT64_C(0));
+    v27_call = clv_f222_ssh__isErr(UINT64_C(0));
     if (v27_call) {
       v28_or = 1u;
     } else {
@@ -5137,7 +5148,7 @@ uint64_t ssh_channel_open(uint8_t *restrict v0_st, uint8_t *restrict v1_out, uin
       goto L0_opt_inline_9_exit;
     }
     { /* block opt_inline_103_exit */
-      v107_call = clv_f221_ssh__isErr(UINT64_C(0));
+      v107_call = clv_f222_ssh__isErr(UINT64_C(0));
       if (v107_call) {
         v108_or = 1u;
       } else {
@@ -5156,8 +5167,8 @@ uint64_t ssh_channel_open(uint8_t *restrict v0_st, uint8_t *restrict v1_out, uin
     v31_p = v30_call;
     v116_at = v31_p;
     { /* block opt_inline_114_exit */
-      v119_call = clv_f230_ssh__put32(v1_out, v2_out_len, v116_at, v4_kind_len);
-      v120_call = clv_f231_ssh__putBytes(v1_out, v2_out_len, v119_call, ((uint8_t *)v3_kind), v4_kind_len);
+      v119_call = clv_f231_ssh__put32(v1_out, v2_out_len, v116_at, v4_kind_len);
+      v120_call = clv_f232_ssh__putBytes(v1_out, v2_out_len, v119_call, ((uint8_t *)v3_kind), v4_kind_len);
       v32_call = v120_call;
       goto L3_opt_inline_114_exit;
     }
@@ -5166,7 +5177,7 @@ uint64_t ssh_channel_open(uint8_t *restrict v0_st, uint8_t *restrict v1_out, uin
     v123_at = v31_p;
     v124_v = v28_call;
     { /* block opt_inline_121_exit */
-      v125_call = clv_f221_ssh__isErr(v123_at);
+      v125_call = clv_f222_ssh__isErr(v123_at);
       if (v125_call) {
         v126_or = 1u;
       } else {
@@ -5196,7 +5207,7 @@ uint64_t ssh_channel_open(uint8_t *restrict v0_st, uint8_t *restrict v1_out, uin
     v31_p = v33_call;
     v144_at = v31_p;
     { /* block opt_inline_142_exit */
-      v146_call = clv_f221_ssh__isErr(v144_at);
+      v146_call = clv_f222_ssh__isErr(v144_at);
       if (v146_call) {
         v147_or = 1u;
       } else {
@@ -5226,7 +5237,7 @@ uint64_t ssh_channel_open(uint8_t *restrict v0_st, uint8_t *restrict v1_out, uin
     v31_p = v34_call;
     v165_at = v31_p;
     { /* block opt_inline_163_exit */
-      v167_call = clv_f221_ssh__isErr(v165_at);
+      v167_call = clv_f222_ssh__isErr(v165_at);
       if (v167_call) {
         v168_or = 1u;
       } else {
@@ -5254,7 +5265,7 @@ uint64_t ssh_channel_open(uint8_t *restrict v0_st, uint8_t *restrict v1_out, uin
     }
     L6_opt_inline_163_exit:;
     v31_p = v35_call;
-    v36_call = clv_f221_ssh__isErr(v31_p);
+    v36_call = clv_f222_ssh__isErr(v31_p);
     if (v36_call) {
       v8_call = v31_p;
       goto L0_opt_inline_9_exit;
@@ -5300,64 +5311,78 @@ uint64_t ssh_channel_accept(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
   uint64_t v28_call = 0;
   uint64_t v29_call = 0;
   bool v30_call = 0;
-  bool v35_call = 0;
-  bool v36_or = 0;
-  bool v37_t = 0;
-  bool v46_call = 0;
-  bool v47_or = 0;
-  bool v48_t = 0;
-  bool v49_or = 0;
-  uint64_t v51_t = 0;
-  bool v52_t = 0;
-  uint32_t v56_t = 0;
-  uint32_t v60_bsw = 0;
-  uint8_t *v61_p = 0;
-  uint64_t v62_t = 0;
-  uint64_t v65_at = 0;
-  bool v67_call = 0;
-  bool v68_or = 0;
-  bool v69_t = 0;
-  bool v70_or = 0;
-  uint64_t v72_t = 0;
-  bool v73_t = 0;
-  uint32_t v77_t = 0;
-  uint32_t v81_bsw = 0;
-  uint8_t *v82_p = 0;
-  uint64_t v83_t = 0;
-  uint64_t v86_at = 0;
-  bool v88_call = 0;
-  bool v89_or = 0;
-  bool v90_t = 0;
-  bool v91_or = 0;
-  uint64_t v93_t = 0;
-  bool v94_t = 0;
-  uint32_t v98_t = 0;
-  uint32_t v102_bsw = 0;
-  uint8_t *v103_p = 0;
-  uint64_t v104_t = 0;
-  uint64_t v107_at = 0;
-  bool v109_call = 0;
-  bool v110_or = 0;
-  bool v111_t = 0;
-  bool v112_or = 0;
-  uint64_t v114_t = 0;
-  bool v115_t = 0;
-  uint32_t v119_t = 0;
-  uint32_t v123_bsw = 0;
-  uint8_t *v124_p = 0;
-  uint64_t v125_t = 0;
-  uint64_t v130_call = 0;
-  uint64_t v131_t = 0;
-  uint64_t v136_call = 0;
+  uint64_t v34_call = 0;
+  uint64_t v35_t = 0;
+  uint64_t v36_ld = 0;
+  bool v41_call = 0;
+  bool v42_or = 0;
+  bool v43_t = 0;
+  uint64_t v51_call = 0;
+  uint64_t v52_t = 0;
+  uint64_t v53_ld = 0;
+  uint64_t v57_v = 0;
+  bool v58_call = 0;
+  bool v59_or = 0;
+  bool v60_t = 0;
+  bool v61_or = 0;
+  uint64_t v63_t = 0;
+  bool v64_t = 0;
+  uint32_t v68_t = 0;
+  uint32_t v72_bsw = 0;
+  uint8_t *v73_p = 0;
+  uint64_t v74_t = 0;
+  uint64_t v77_at = 0;
+  bool v79_call = 0;
+  bool v80_or = 0;
+  bool v81_t = 0;
+  bool v82_or = 0;
+  uint64_t v84_t = 0;
+  bool v85_t = 0;
+  uint32_t v89_t = 0;
+  uint32_t v93_bsw = 0;
+  uint8_t *v94_p = 0;
+  uint64_t v95_t = 0;
+  uint64_t v98_at = 0;
+  bool v100_call = 0;
+  bool v101_or = 0;
+  bool v102_t = 0;
+  bool v103_or = 0;
+  uint64_t v105_t = 0;
+  bool v106_t = 0;
+  uint32_t v110_t = 0;
+  uint32_t v114_bsw = 0;
+  uint8_t *v115_p = 0;
+  uint64_t v116_t = 0;
+  uint64_t v119_at = 0;
+  bool v121_call = 0;
+  bool v122_or = 0;
+  bool v123_t = 0;
+  bool v124_or = 0;
+  uint64_t v126_t = 0;
+  bool v127_t = 0;
+  uint32_t v131_t = 0;
+  uint32_t v135_bsw = 0;
+  uint8_t *v136_p = 0;
   uint64_t v137_t = 0;
   uint64_t v142_call = 0;
   uint64_t v143_t = 0;
+  uint64_t v148_call = 0;
+  uint64_t v149_t = 0;
+  uint64_t v154_call = 0;
+  uint64_t v155_t = 0;
   { /* block opt_inline_7_exit */
     v13_t = v3_id >= UINT64_C(16);
     if (v13_t) {
       v14_or = 1u;
     } else {
-      v15_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(0));
+      { /* block opt_inline_31_exit */
+        v34_call = clv_f84_ssh__chWord(v3_id, UINT64_C(0));
+        v35_t = v34_call & UINT64_C(255);
+        v36_ld = clv_ld64(v0_st + (size_t)v35_t * 8u);
+        v15_call = v36_ld;
+        goto L1_opt_inline_31_exit;
+      }
+      L1_opt_inline_31_exit:;
       v16_t = v15_call != UINT64_C(3);
       v14_or = v16_t;
     }
@@ -5382,171 +5407,179 @@ uint64_t ssh_channel_accept(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
       v6_call = UINT64_C(0xffffffffffffff01);
       goto L0_opt_inline_7_exit;
     }
-    { /* block opt_inline_31_exit */
-      v35_call = clv_f221_ssh__isErr(UINT64_C(0));
-      if (v35_call) {
-        v36_or = 1u;
+    { /* block opt_inline_37_exit */
+      v41_call = clv_f222_ssh__isErr(UINT64_C(0));
+      if (v41_call) {
+        v42_or = 1u;
       } else {
-        v37_t = UINT64_C(0) >= v2_out_len;
-        v36_or = v37_t;
+        v43_t = UINT64_C(0) >= v2_out_len;
+        v42_or = v43_t;
       }
-      if (v36_or) {
+      if (v42_or) {
         v22_call = UINT64_C(0xffffffffffffff02);
-        goto L1_opt_inline_31_exit;
+        goto L2_opt_inline_37_exit;
       }
       clv_st8(v1_out, 91u);
       v22_call = UINT64_C(1);
-      goto L1_opt_inline_31_exit;
+      goto L2_opt_inline_37_exit;
     }
-    L1_opt_inline_31_exit:;
+    L2_opt_inline_37_exit:;
+    { /* block opt_inline_48_exit */
+      v51_call = clv_f84_ssh__chWord(v3_id, UINT64_C(1));
+      v52_t = v51_call & UINT64_C(255);
+      v53_ld = clv_ld64(v0_st + (size_t)v52_t * 8u);
+      v25_call = v53_ld;
+      goto L3_opt_inline_48_exit;
+    }
+    L3_opt_inline_48_exit:;
     v23_p = v22_call;
     v24_snap = v23_p;
-    v25_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(1));
-    { /* block opt_inline_42_exit */
-      v46_call = clv_f221_ssh__isErr(v24_snap);
-      if (v46_call) {
-        v47_or = 1u;
+    v57_v = v25_call;
+    { /* block opt_inline_54_exit */
+      v58_call = clv_f222_ssh__isErr(v24_snap);
+      if (v58_call) {
+        v59_or = 1u;
       } else {
-        v48_t = v24_snap > v2_out_len;
-        v47_or = v48_t;
+        v60_t = v24_snap > v2_out_len;
+        v59_or = v60_t;
       }
-      if (v47_or) {
-        v49_or = 1u;
+      if (v59_or) {
+        v61_or = 1u;
       } else {
-        v51_t = v2_out_len - v24_snap;
-        v52_t = UINT64_C(4) > v51_t;
-        v49_or = v52_t;
+        v63_t = v2_out_len - v24_snap;
+        v64_t = UINT64_C(4) > v63_t;
+        v61_or = v64_t;
       }
-      if (v49_or) {
+      if (v61_or) {
         v26_call = UINT64_C(0xffffffffffffff02);
-        goto L2_opt_inline_42_exit;
+        goto L4_opt_inline_54_exit;
       }
-      v56_t = (uint32_t)v25_call;
-      v62_t = v24_snap + UINT64_C(4);
-      v60_bsw = __builtin_bswap32(v56_t);
-      v61_p = v1_out + (size_t)v24_snap;
-      v26_call = v62_t;
-      clv_st32(v61_p, v60_bsw);
-      goto L2_opt_inline_42_exit;
+      v68_t = (uint32_t)v57_v;
+      v74_t = v24_snap + UINT64_C(4);
+      v72_bsw = __builtin_bswap32(v68_t);
+      v73_p = v1_out + (size_t)v24_snap;
+      v26_call = v74_t;
+      clv_st32(v73_p, v72_bsw);
+      goto L4_opt_inline_54_exit;
     }
-    L2_opt_inline_42_exit:;
+    L4_opt_inline_54_exit:;
     v23_p = v26_call;
-    v65_at = v23_p;
-    { /* block opt_inline_63_exit */
-      v67_call = clv_f221_ssh__isErr(v65_at);
-      if (v67_call) {
-        v68_or = 1u;
+    v77_at = v23_p;
+    { /* block opt_inline_75_exit */
+      v79_call = clv_f222_ssh__isErr(v77_at);
+      if (v79_call) {
+        v80_or = 1u;
       } else {
-        v69_t = v65_at > v2_out_len;
-        v68_or = v69_t;
+        v81_t = v77_at > v2_out_len;
+        v80_or = v81_t;
       }
-      if (v68_or) {
-        v70_or = 1u;
+      if (v80_or) {
+        v82_or = 1u;
       } else {
-        v72_t = v2_out_len - v65_at;
-        v73_t = UINT64_C(4) > v72_t;
-        v70_or = v73_t;
+        v84_t = v2_out_len - v77_at;
+        v85_t = UINT64_C(4) > v84_t;
+        v82_or = v85_t;
       }
-      if (v70_or) {
+      if (v82_or) {
         v27_call = UINT64_C(0xffffffffffffff02);
-        goto L3_opt_inline_63_exit;
+        goto L5_opt_inline_75_exit;
       }
-      v77_t = (uint32_t)v3_id;
-      v83_t = v65_at + UINT64_C(4);
-      v81_bsw = __builtin_bswap32(v77_t);
-      v82_p = v1_out + (size_t)v65_at;
-      v27_call = v83_t;
-      clv_st32(v82_p, v81_bsw);
-      goto L3_opt_inline_63_exit;
+      v89_t = (uint32_t)v3_id;
+      v95_t = v77_at + UINT64_C(4);
+      v93_bsw = __builtin_bswap32(v89_t);
+      v94_p = v1_out + (size_t)v77_at;
+      v27_call = v95_t;
+      clv_st32(v94_p, v93_bsw);
+      goto L5_opt_inline_75_exit;
     }
-    L3_opt_inline_63_exit:;
+    L5_opt_inline_75_exit:;
     v23_p = v27_call;
-    v86_at = v23_p;
-    { /* block opt_inline_84_exit */
-      v88_call = clv_f221_ssh__isErr(v86_at);
-      if (v88_call) {
-        v89_or = 1u;
+    v98_at = v23_p;
+    { /* block opt_inline_96_exit */
+      v100_call = clv_f222_ssh__isErr(v98_at);
+      if (v100_call) {
+        v101_or = 1u;
       } else {
-        v90_t = v86_at > v2_out_len;
-        v89_or = v90_t;
+        v102_t = v98_at > v2_out_len;
+        v101_or = v102_t;
       }
-      if (v89_or) {
-        v91_or = 1u;
+      if (v101_or) {
+        v103_or = 1u;
       } else {
-        v93_t = v2_out_len - v86_at;
-        v94_t = UINT64_C(4) > v93_t;
-        v91_or = v94_t;
+        v105_t = v2_out_len - v98_at;
+        v106_t = UINT64_C(4) > v105_t;
+        v103_or = v106_t;
       }
-      if (v91_or) {
+      if (v103_or) {
         v28_call = UINT64_C(0xffffffffffffff02);
-        goto L4_opt_inline_84_exit;
+        goto L6_opt_inline_96_exit;
       }
-      v98_t = (uint32_t)v4_win;
-      v104_t = v86_at + UINT64_C(4);
-      v102_bsw = __builtin_bswap32(v98_t);
-      v103_p = v1_out + (size_t)v86_at;
-      v28_call = v104_t;
-      clv_st32(v103_p, v102_bsw);
-      goto L4_opt_inline_84_exit;
+      v110_t = (uint32_t)v4_win;
+      v116_t = v98_at + UINT64_C(4);
+      v114_bsw = __builtin_bswap32(v110_t);
+      v115_p = v1_out + (size_t)v98_at;
+      v28_call = v116_t;
+      clv_st32(v115_p, v114_bsw);
+      goto L6_opt_inline_96_exit;
     }
-    L4_opt_inline_84_exit:;
+    L6_opt_inline_96_exit:;
     v23_p = v28_call;
-    v107_at = v23_p;
-    { /* block opt_inline_105_exit */
-      v109_call = clv_f221_ssh__isErr(v107_at);
-      if (v109_call) {
-        v110_or = 1u;
+    v119_at = v23_p;
+    { /* block opt_inline_117_exit */
+      v121_call = clv_f222_ssh__isErr(v119_at);
+      if (v121_call) {
+        v122_or = 1u;
       } else {
-        v111_t = v107_at > v2_out_len;
-        v110_or = v111_t;
+        v123_t = v119_at > v2_out_len;
+        v122_or = v123_t;
       }
-      if (v110_or) {
-        v112_or = 1u;
+      if (v122_or) {
+        v124_or = 1u;
       } else {
-        v114_t = v2_out_len - v107_at;
-        v115_t = UINT64_C(4) > v114_t;
-        v112_or = v115_t;
+        v126_t = v2_out_len - v119_at;
+        v127_t = UINT64_C(4) > v126_t;
+        v124_or = v127_t;
       }
-      if (v112_or) {
+      if (v124_or) {
         v29_call = UINT64_C(0xffffffffffffff02);
-        goto L5_opt_inline_105_exit;
+        goto L7_opt_inline_117_exit;
       }
-      v119_t = (uint32_t)v5_max;
-      v125_t = v107_at + UINT64_C(4);
-      v123_bsw = __builtin_bswap32(v119_t);
-      v124_p = v1_out + (size_t)v107_at;
-      v29_call = v125_t;
-      clv_st32(v124_p, v123_bsw);
-      goto L5_opt_inline_105_exit;
+      v131_t = (uint32_t)v5_max;
+      v137_t = v119_at + UINT64_C(4);
+      v135_bsw = __builtin_bswap32(v131_t);
+      v136_p = v1_out + (size_t)v119_at;
+      v29_call = v137_t;
+      clv_st32(v136_p, v135_bsw);
+      goto L7_opt_inline_117_exit;
     }
-    L5_opt_inline_105_exit:;
+    L7_opt_inline_117_exit:;
     v23_p = v29_call;
-    v30_call = clv_f221_ssh__isErr(v23_p);
+    v30_call = clv_f222_ssh__isErr(v23_p);
     if (v30_call) {
       v6_call = v23_p;
       goto L0_opt_inline_7_exit;
     }
-    { /* block opt_inline_126_exit */
-      v130_call = clv_f84_ssh__chWord(v3_id, UINT64_C(2));
-      v131_t = v130_call & UINT64_C(255);
-      clv_st64(v0_st + (size_t)v131_t * 8u, v4_win);
-      goto L6_opt_inline_126_exit;
-    }
-    L6_opt_inline_126_exit:;
-    { /* block opt_inline_132_exit */
-      v136_call = clv_f84_ssh__chWord(v3_id, UINT64_C(4));
-      v137_t = v136_call & UINT64_C(255);
-      clv_st64(v0_st + (size_t)v137_t * 8u, v5_max);
-      goto L7_opt_inline_132_exit;
-    }
-    L7_opt_inline_132_exit:;
     { /* block opt_inline_138_exit */
-      v142_call = clv_f84_ssh__chWord(v3_id, UINT64_C(0));
+      v142_call = clv_f84_ssh__chWord(v3_id, UINT64_C(2));
       v143_t = v142_call & UINT64_C(255);
-      clv_st64(v0_st + (size_t)v143_t * 8u, UINT64_C(2));
+      clv_st64(v0_st + (size_t)v143_t * 8u, v4_win);
       goto L8_opt_inline_138_exit;
     }
     L8_opt_inline_138_exit:;
+    { /* block opt_inline_144_exit */
+      v148_call = clv_f84_ssh__chWord(v3_id, UINT64_C(4));
+      v149_t = v148_call & UINT64_C(255);
+      clv_st64(v0_st + (size_t)v149_t * 8u, v5_max);
+      goto L9_opt_inline_144_exit;
+    }
+    L9_opt_inline_144_exit:;
+    { /* block opt_inline_150_exit */
+      v154_call = clv_f84_ssh__chWord(v3_id, UINT64_C(0));
+      v155_t = v154_call & UINT64_C(255);
+      clv_st64(v0_st + (size_t)v155_t * 8u, UINT64_C(2));
+      goto L10_opt_inline_150_exit;
+    }
+    L10_opt_inline_150_exit:;
     v6_call = v23_p;
     goto L0_opt_inline_7_exit;
   }
@@ -5576,49 +5609,55 @@ uint64_t ssh_channel_refuse(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
   uint64_t v27_call = 0;
   bool v28_call = 0;
   bool v29_t = 0;
-  bool v34_call = 0;
-  bool v35_or = 0;
-  bool v36_t = 0;
-  uint64_t v44_v = 0;
-  bool v45_call = 0;
-  bool v46_or = 0;
-  bool v47_t = 0;
-  bool v48_or = 0;
-  uint64_t v50_t = 0;
-  bool v51_t = 0;
-  uint32_t v55_t = 0;
-  uint32_t v59_bsw = 0;
-  uint8_t *v60_p = 0;
-  uint64_t v61_t = 0;
-  uint64_t v64_at = 0;
-  bool v66_call = 0;
-  bool v67_or = 0;
-  bool v68_t = 0;
-  bool v69_or = 0;
-  uint64_t v71_t = 0;
-  bool v72_t = 0;
-  uint32_t v76_t = 0;
-  uint32_t v80_bsw = 0;
-  uint8_t *v81_p = 0;
-  uint64_t v82_t = 0;
-  uint64_t v85_at = 0;
-  bool v87_call = 0;
-  bool v88_or = 0;
-  bool v89_t = 0;
-  bool v90_or = 0;
-  uint64_t v92_t = 0;
-  bool v93_t = 0;
-  uint8_t *v102_p = 0;
-  uint64_t v103_t = 0;
-  uint64_t v106_at = 0;
-  bool v108_call = 0;
-  bool v109_or = 0;
-  bool v110_t = 0;
-  bool v111_or = 0;
-  uint64_t v113_t = 0;
-  bool v114_t = 0;
-  uint8_t *v123_p = 0;
-  uint64_t v124_t = 0;
+  uint64_t v33_call = 0;
+  uint64_t v34_t = 0;
+  uint64_t v35_ld = 0;
+  bool v40_call = 0;
+  bool v41_or = 0;
+  bool v42_t = 0;
+  uint64_t v50_call = 0;
+  uint64_t v51_t = 0;
+  uint64_t v52_ld = 0;
+  uint64_t v56_v = 0;
+  bool v57_call = 0;
+  bool v58_or = 0;
+  bool v59_t = 0;
+  bool v60_or = 0;
+  uint64_t v62_t = 0;
+  bool v63_t = 0;
+  uint32_t v67_t = 0;
+  uint32_t v71_bsw = 0;
+  uint8_t *v72_p = 0;
+  uint64_t v73_t = 0;
+  uint64_t v76_at = 0;
+  bool v78_call = 0;
+  bool v79_or = 0;
+  bool v80_t = 0;
+  bool v81_or = 0;
+  uint64_t v83_t = 0;
+  bool v84_t = 0;
+  uint32_t v88_t = 0;
+  uint32_t v92_bsw = 0;
+  uint8_t *v93_p = 0;
+  uint64_t v94_t = 0;
+  uint64_t v97_at = 0;
+  bool v99_call = 0;
+  bool v100_or = 0;
+  bool v101_t = 0;
+  bool v102_or = 0;
+  uint64_t v104_t = 0;
+  bool v105_t = 0;
+  uint8_t *v114_p = 0;
+  uint64_t v115_t = 0;
+  uint64_t v118_at = 0;
+  bool v120_call = 0;
+  bool v121_or = 0;
+  bool v122_t = 0;
+  bool v123_or = 0;
+  uint64_t v125_t = 0;
+  bool v126_t = 0;
+  uint8_t *v135_p = 0;
+  uint64_t v136_t = 0;
   { /* block opt_inline_6_exit */
     v11_t = v3_id == UINT64_C(16);
     v12_t = !(uint32_t)v11_t;
@@ -5627,7 +5666,14 @@ uint64_t ssh_channel_refuse(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
       if (v14_t) {
         v15_or = 1u;
       } else {
-        v16_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(0));
+        { /* block opt_inline_30_exit */
+          v33_call = clv_f84_ssh__chWord(v3_id, UINT64_C(0));
+          v34_t = v33_call & UINT64_C(255);
+          v35_ld = clv_ld64(v0_st + (size_t)v34_t * 8u);
+          v16_call = v35_ld;
+          goto L1_opt_inline_30_exit;
+        }
+        L1_opt_inline_30_exit:;
         v17_t = v16_call != UINT64_C(3);
         v15_or = v17_t;
       }
@@ -5639,156 +5685,163 @@ uint64_t ssh_channel_refuse(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
       v5_call = UINT64_C(0xffffffffffffff0c);
       goto L0_opt_inline_6_exit;
     }
-    { /* block opt_inline_30_exit */
-      v34_call = clv_f221_ssh__isErr(UINT64_C(0));
-      if (v34_call) {
-        v35_or = 1u;
+    { /* block opt_inline_36_exit */
+      v40_call = clv_f222_ssh__isErr(UINT64_C(0));
+      if (v40_call) {
+        v41_or = 1u;
       } else {
-        v36_t = UINT64_C(0) >= v2_out_len;
-        v35_or = v36_t;
+        v42_t = UINT64_C(0) >= v2_out_len;
+        v41_or = v42_t;
       }
-      if (v35_or) {
+      if (v41_or) {
         v18_call = UINT64_C(0xffffffffffffff02);
-        goto L1_opt_inline_30_exit;
+        goto L2_opt_inline_36_exit;
       }
       clv_st8(v1_out, 92u);
       v18_call = UINT64_C(1);
-      goto L1_opt_inline_30_exit;
+      goto L2_opt_inline_36_exit;
     }
-    L1_opt_inline_30_exit:;
+    L2_opt_inline_36_exit:;
     v19_p = v18_call;
     v20_snap = v19_p;
     if (v11_t) {
       v22_ld = clv_ld64(v0_st + 256u);
       v21_ite = v22_ld;
     } else {
-      v23_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(1));
+      { /* block opt_inline_47_exit */
+        v50_call = clv_f84_ssh__chWord(v3_id, UINT64_C(1));
+        v51_t = v50_call & UINT64_C(255);
+        v52_ld = clv_ld64(v0_st + (size_t)v51_t * 8u);
+        v23_call = v52_ld;
+        goto L3_opt_inline_47_exit;
+      }
+      L3_opt_inline_47_exit:;
       v21_ite = v23_call;
     }
-    v44_v = v21_ite;
-    { /* block opt_inline_41_exit */
-      v45_call = clv_f221_ssh__isErr(v20_snap);
-      if (v45_call) {
-        v46_or = 1u;
+    v56_v = v21_ite;
+    { /* block opt_inline_53_exit */
+      v57_call = clv_f222_ssh__isErr(v20_snap);
+      if (v57_call) {
+        v58_or = 1u;
       } else {
-        v47_t = v20_snap > v2_out_len;
-        v46_or = v47_t;
+        v59_t = v20_snap > v2_out_len;
+        v58_or = v59_t;
       }
-      if (v46_or) {
-        v48_or = 1u;
+      if (v58_or) {
+        v60_or = 1u;
       } else {
-        v50_t = v2_out_len - v20_snap;
-        v51_t = UINT64_C(4) > v50_t;
-        v48_or = v51_t;
+        v62_t = v2_out_len - v20_snap;
+        v63_t = UINT64_C(4) > v62_t;
+        v60_or = v63_t;
       }
-      if (v48_or) {
+      if (v60_or) {
         v24_call = UINT64_C(0xffffffffffffff02);
-        goto L2_opt_inline_41_exit;
+        goto L4_opt_inline_53_exit;
       }
-      v55_t = (uint32_t)v44_v;
-      v61_t = v20_snap + UINT64_C(4);
-      v59_bsw = __builtin_bswap32(v55_t);
-      v60_p = v1_out + (size_t)v20_snap;
-      v24_call = v61_t;
-      clv_st32(v60_p, v59_bsw);
-      goto L2_opt_inline_41_exit;
+      v67_t = (uint32_t)v56_v;
+      v73_t = v20_snap + UINT64_C(4);
+      v71_bsw = __builtin_bswap32(v67_t);
+      v72_p = v1_out + (size_t)v20_snap;
+      v24_call = v73_t;
+      clv_st32(v72_p, v71_bsw);
+      goto L4_opt_inline_53_exit;
     }
-    L2_opt_inline_41_exit:;
+    L4_opt_inline_53_exit:;
     v19_p = v24_call;
-    v64_at = v19_p;
-    { /* block opt_inline_62_exit */
-      v66_call = clv_f221_ssh__isErr(v64_at);
-      if (v66_call) {
-        v67_or = 1u;
+    v76_at = v19_p;
+    { /* block opt_inline_74_exit */
+      v78_call = clv_f222_ssh__isErr(v76_at);
+      if (v78_call) {
+        v79_or = 1u;
       } else {
-        v68_t = v64_at > v2_out_len;
-        v67_or = v68_t;
+        v80_t = v76_at > v2_out_len;
+        v79_or = v80_t;
       }
-      if (v67_or) {
-        v69_or = 1u;
+      if (v79_or) {
+        v81_or = 1u;
       } else {
-        v71_t = v2_out_len - v64_at;
-        v72_t = UINT64_C(4) > v71_t;
-        v69_or = v72_t;
+        v83_t = v2_out_len - v76_at;
+        v84_t = UINT64_C(4) > v83_t;
+        v81_or = v84_t;
       }
-      if (v69_or) {
+      if (v81_or) {
         v25_call = UINT64_C(0xffffffffffffff02);
-        goto L3_opt_inline_62_exit;
+        goto L5_opt_inline_74_exit;
       }
-      v76_t = (uint32_t)v4_reason;
-      v82_t = v64_at + UINT64_C(4);
-      v80_bsw = __builtin_bswap32(v76_t);
-      v81_p = v1_out + (size_t)v64_at;
-      v25_call = v82_t;
-      clv_st32(v81_p, v80_bsw);
-      goto L3_opt_inline_62_exit;
+      v88_t = (uint32_t)v4_reason;
+      v94_t = v76_at + UINT64_C(4);
+      v92_bsw = __builtin_bswap32(v88_t);
+      v93_p = v1_out + (size_t)v76_at;
+      v25_call = v94_t;
+      clv_st32(v93_p, v92_bsw);
+      goto L5_opt_inline_74_exit;
     }
-    L3_opt_inline_62_exit:;
+    L5_opt_inline_74_exit:;
     v19_p = v25_call;
-    v85_at = v19_p;
-    { /* block opt_inline_83_exit */
-      v87_call = clv_f221_ssh__isErr(v85_at);
-      if (v87_call) {
-        v88_or = 1u;
+    v97_at = v19_p;
+    { /* block opt_inline_95_exit */
+      v99_call = clv_f222_ssh__isErr(v97_at);
+      if (v99_call) {
+        v100_or = 1u;
       } else {
-        v89_t = v85_at > v2_out_len;
-        v88_or = v89_t;
+        v101_t = v97_at > v2_out_len;
+        v100_or = v101_t;
       }
-      if (v88_or) {
-        v90_or = 1u;
+      if (v100_or) {
+        v102_or = 1u;
       } else {
-        v92_t = v2_out_len - v85_at;
-        v93_t = UINT64_C(4) > v92_t;
-        v90_or = v93_t;
+        v104_t = v2_out_len - v97_at;
+        v105_t = UINT64_C(4) > v104_t;
+        v102_or = v105_t;
       }
-      if (v90_or) {
+      if (v102_or) {
         v26_call = UINT64_C(0xffffffffffffff02);
-        goto L4_opt_inline_83_exit;
+        goto L6_opt_inline_95_exit;
       }
-      v102_p = v1_out + (size_t)v85_at;
-      v103_t = v85_at + UINT64_C(4);
-      clv_st32(v102_p, 0u);
-      v26_call = v103_t;
-      goto L4_opt_inline_83_exit;
+      v114_p = v1_out + (size_t)v97_at;
+      v115_t = v97_at + UINT64_C(4);
+      clv_st32(v114_p, 0u);
+      v26_call = v115_t;
+      goto L6_opt_inline_95_exit;
     }
-    L4_opt_inline_83_exit:;
+    L6_opt_inline_95_exit:;
     v19_p = v26_call;
-    v106_at = v19_p;
-    { /* block opt_inline_104_exit */
-      v108_call = clv_f221_ssh__isErr(v106_at);
-      if (v108_call) {
-        v109_or = 1u;
+    v118_at = v19_p;
+    { /* block opt_inline_116_exit */
+      v120_call = clv_f222_ssh__isErr(v118_at);
+      if (v120_call) {
+        v121_or = 1u;
       } else {
-        v110_t = v106_at > v2_out_len;
-        v109_or = v110_t;
+        v122_t = v118_at > v2_out_len;
+        v121_or = v122_t;
       }
-      if (v109_or) {
-        v111_or = 1u;
+      if (v121_or) {
+        v123_or = 1u;
       } else {
-        v113_t = v2_out_len - v106_at;
-        v114_t = UINT64_C(4) > v113_t;
-        v111_or = v114_t;
+        v125_t = v2_out_len - v118_at;
+        v126_t = UINT64_C(4) > v125_t;
+        v123_or = v126_t;
       }
-      if (v111_or) {
+      if (v123_or) {
         v27_call = UINT64_C(0xffffffffffffff02);
-        goto L5_opt_inline_104_exit;
+        goto L7_opt_inline_116_exit;
       }
-      v123_p = v1_out + (size_t)v106_at;
-      v124_t = v106_at + UINT64_C(4);
-      clv_st32(v123_p, 0u);
-      v27_call = v124_t;
-      goto L5_opt_inline_104_exit;
+      v135_p = v1_out + (size_t)v118_at;
+      v136_t = v118_at + UINT64_C(4);
+      clv_st32(v135_p, 0u);
+      v27_call = v136_t;
+      goto L7_opt_inline_116_exit;
     }
-    L5_opt_inline_104_exit:;
+    L7_opt_inline_116_exit:;
     v19_p = v27_call;
-    v28_call = clv_f221_ssh__isErr(v19_p);
+    v28_call = clv_f222_ssh__isErr(v19_p);
     if (v28_call) {
       v5_call = v19_p;
       goto L0_opt_inline_6_exit;
     }
     v29_t = !(uint32_t)v11_t;
     if (v29_t) {
-      { /* block opt_inline_125_exit */
+      { /* block opt_inline_137_exit */
         clv_f86_ssh__auth_chan__cs(v0_st, v3_id, UINT64_C(0), UINT64_C(0));
         clv_f86_ssh__auth_chan__cs(v0_st, v3_id, UINT64_C(1), UINT64_C(0));
         clv_f86_ssh__auth_chan__cs(v0_st, v3_id, UINT64_C(2), UINT64_C(0));
@@ -5796,9 +5849,9 @@ uint64_t ssh_channel_refuse(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
         clv_f86_ssh__auth_chan__cs(v0_st, v3_id, UINT64_C(4), UINT64_C(0));
         clv_f86_ssh__auth_chan__cs(v0_st, v3_id, UINT64_C(5), UINT64_C(0));
         clv_f86_ssh__auth_chan__cs(v0_st, v3_id, UINT64_C(6), UINT64_C(0));
-        goto L6_opt_inline_125_exit;
+        goto L8_opt_inline_137_exit;
       }
-      L6_opt_inline_125_exit:;
+      L8_opt_inline_137_exit:;
     }
     v5_call = v19_p;
     goto L0_opt_inline_6_exit;
@@ -5835,24 +5888,43 @@ uint64_t ssh_channel_data(uint8_t *restrict v0_st, uint8_t *restrict v1_out, uin
   bool v43_and = 0;
   uint64_t v44_call = 0;
   bool v45_t = 0;
-  bool v50_call = 0;
-  bool v51_or = 0;
-  bool v52_t = 0;
-  bool v61_call = 0;
-  bool v62_or = 0;
-  bool v63_t = 0;
-  bool v64_or = 0;
-  uint64_t v66_t = 0;
-  bool v67_t = 0;
-  uint32_t v71_t = 0;
-  uint32_t v75_bsw = 0;
-  uint8_t *v76_p = 0;
-  uint64_t v77_t = 0;
-  uint64_t v80_at = 0;
-  uint64_t v83_call = 0;
-  uint64_t v84_call = 0;
-  uint64_t v89_call = 0;
+  uint64_t v49_call = 0;
+  uint64_t v50_t = 0;
+  uint64_t v51_ld = 0;
+  uint64_t v55_call = 0;
+  uint64_t v56_t = 0;
+  uint64_t v57_ld = 0;
+  uint64_t v61_call = 0;
+  uint64_t v62_t = 0;
+  uint64_t v63_ld = 0;
+  bool v68_call = 0;
+  bool v69_or = 0;
+  bool v70_t = 0;
+  uint64_t v78_call = 0;
+  uint64_t v79_t = 0;
+  uint64_t v80_ld = 0;
+  uint64_t v84_v = 0;
+  bool v85_call = 0;
+  bool v86_or = 0;
+  bool v87_t = 0;
+  bool v88_or = 0;
   uint64_t v90_t = 0;
+  bool v91_t = 0;
+  uint32_t v95_t = 0;
+  uint32_t v99_bsw = 0;
+  uint8_t *v100_p = 0;
+  uint64_t v101_t = 0;
+  uint64_t v104_at = 0;
+  uint64_t v107_call = 0;
+  uint64_t v108_call = 0;
+  uint64_t v112_call = 0;
+  uint64_t v113_t = 0;
+  uint64_t v114_ld = 0;
+  uint64_t v118_call = 0;
+  uint64_t v119_t = 0;
+  uint64_t v120_ld = 0;
+  uint64_t v125_call = 0;
+  uint64_t v126_t = 0;
   { /* block opt_inline_8_exit */
     { /* block opt_inline_40_exit */
       v42_t = v3_id < UINT64_C(16);
@@ -5872,15 +5944,36 @@ uint64_t ssh_channel_data(uint8_t *restrict v0_st, uint8_t *restrict v1_out, uin
       v7_call = UINT64_C(0xffffffffffffff0c);
       goto L0_opt_inline_8_exit;
     }
-    v17_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(6));
+    { /* block opt_inline_46_exit */
+      v49_call = clv_f84_ssh__chWord(v3_id, UINT64_C(6));
+      v50_t = v49_call & UINT64_C(255);
+      v51_ld = clv_ld64(v0_st + (size_t)v50_t * 8u);
+      v17_call = v51_ld;
+      goto L2_opt_inline_46_exit;
+    }
+    L2_opt_inline_46_exit:;
     v18_t = v17_call & UINT64_C(5);
     v19_t = v18_t != UINT64_C(0);
     if (v19_t) {
       v7_call = UINT64_C(0xffffffffffffff06);
       goto L0_opt_inline_8_exit;
     }
-    v20_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(3));
-    v21_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(5));
+    { /* block opt_inline_52_exit */
+      v55_call = clv_f84_ssh__chWord(v3_id, UINT64_C(3));
+      v56_t = v55_call & UINT64_C(255);
+      v57_ld = clv_ld64(v0_st + (size_t)v56_t * 8u);
+      v20_call = v57_ld;
+      goto L3_opt_inline_52_exit;
+    }
+    L3_opt_inline_52_exit:;
+    { /* block opt_inline_58_exit */
+      v61_call = clv_f84_ssh__chWord(v3_id, UINT64_C(5));
+      v62_t = v61_call & UINT64_C(255);
+      v63_ld = clv_ld64(v0_st + (size_t)v62_t * 8u);
+      v21_call = v63_ld;
+      goto L4_opt_inline_58_exit;
+    }
+    L4_opt_inline_58_exit:;
     v22_call = clv_f83_ssh__winRoom(v20_call, v21_call, v5_body_len);
     v23_t = v22_call == UINT64_C(0);
     if (v23_t) {
@@ -5893,79 +5986,101 @@ uint64_t ssh_channel_data(uint8_t *restrict v0_st, uint8_t *restrict v1_out, uin
       v7_call = UINT64_C(0xffffffffffffff0b);
       goto L0_opt_inline_8_exit;
     }
-    { /* block opt_inline_46_exit */
-      v50_call = clv_f221_ssh__isErr(UINT64_C(0));
-      if (v50_call) {
-        v51_or = 1u;
+    { /* block opt_inline_64_exit */
+      v68_call = clv_f222_ssh__isErr(UINT64_C(0));
+      if (v68_call) {
+        v69_or = 1u;
       } else {
-        v52_t = UINT64_C(0) >= v2_out_len;
-        v51_or = v52_t;
+        v70_t = UINT64_C(0) >= v2_out_len;
+        v69_or = v70_t;
       }
-      if (v51_or) {
+      if (v69_or) {
         v26_call = UINT64_C(0xffffffffffffff02);
-        goto L2_opt_inline_46_exit;
+        goto L5_opt_inline_64_exit;
       }
       clv_st8(v1_out, 94u);
       v26_call = UINT64_C(1);
-      goto L2_opt_inline_46_exit;
+      goto L5_opt_inline_64_exit;
     }
-    L2_opt_inline_46_exit:;
+    L5_opt_inline_64_exit:;
+    { /* block opt_inline_75_exit */
+      v78_call = clv_f84_ssh__chWord(v3_id, UINT64_C(1));
+      v79_t = v78_call & UINT64_C(255);
+      v80_ld = clv_ld64(v0_st + (size_t)v79_t * 8u);
+      v29_call = v80_ld;
+      goto L6_opt_inline_75_exit;
+    }
+    L6_opt_inline_75_exit:;
     v27_p = v26_call;
     v28_snap = v27_p;
-    v29_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(1));
-    { /* block opt_inline_57_exit */
-      v61_call = clv_f221_ssh__isErr(v28_snap);
-      if (v61_call) {
-        v62_or = 1u;
+    v84_v = v29_call;
+    { /* block opt_inline_81_exit */
+      v85_call = clv_f222_ssh__isErr(v28_snap);
+      if (v85_call) {
+        v86_or = 1u;
       } else {
-        v63_t = v28_snap > v2_out_len;
-        v62_or = v63_t;
+        v87_t = v28_snap > v2_out_len;
+        v86_or = v87_t;
       }
-      if (v62_or) {
-        v64_or = 1u;
+      if (v86_or) {
+        v88_or = 1u;
       } else {
-        v66_t = v2_out_len - v28_snap;
-        v67_t = UINT64_C(4) > v66_t;
-        v64_or = v67_t;
+        v90_t = v2_out_len - v28_snap;
+        v91_t = UINT64_C(4) > v90_t;
+        v88_or = v91_t;
       }
-      if (v64_or) {
+      if (v88_or) {
         v30_call = UINT64_C(0xffffffffffffff02);
-        goto L3_opt_inline_57_exit;
+        goto L7_opt_inline_81_exit;
       }
-      v71_t = (uint32_t)v29_call;
-      v77_t = v28_snap + UINT64_C(4);
-      v75_bsw = __builtin_bswap32(v71_t);
-      v76_p = v1_out + (size_t)v28_snap;
-      v30_call = v77_t;
-      clv_st32(v76_p, v75_bsw);
-      goto L3_opt_inline_57_exit;
+      v95_t = (uint32_t)v84_v;
+      v101_t = v28_snap + UINT64_C(4);
+      v99_bsw = __builtin_bswap32(v95_t);
+      v100_p = v1_out + (size_t)v28_snap;
+      v30_call = v101_t;
+      clv_st32(v100_p, v99_bsw);
+      goto L7_opt_inline_81_exit;
     }
-    L3_opt_inline_57_exit:;
+    L7_opt_inline_81_exit:;
     v27_p = v30_call;
-    v80_at = v27_p;
-    { /* block opt_inline_78_exit */
-      v83_call = clv_f230_ssh__put32(v1_out, v2_out_len, v80_at, v22_call);
-      v84_call = clv_f231_ssh__putBytes(v1_out, v2_out_len, v83_call, ((uint8_t *)v4_body), v22_call);
-      v35_call = v84_call;
-      goto L4_opt_inline_78_exit;
+    v104_at = v27_p;
+    { /* block opt_inline_102_exit */
+      v107_call = clv_f231_ssh__put32(v1_out, v2_out_len, v104_at, v22_call);
+      v108_call = clv_f232_ssh__putBytes(v1_out, v2_out_len, v107_call, ((uint8_t *)v4_body), v22_call);
+      v35_call = v108_call;
+      goto L8_opt_inline_102_exit;
     }
-    L4_opt_inline_78_exit:;
+    L8_opt_inline_102_exit:;
     v27_p = v35_call;
-    v36_call = clv_f221_ssh__isErr(v27_p);
+    v36_call = clv_f222_ssh__isErr(v27_p);
     if (v36_call) {
       v7_call = v27_p;
       goto L0_opt_inline_8_exit;
     }
-    v37_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(3));
-    v38_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(5));
-    v39_call = clv_f82_ssh__winTake(v37_call, v38_call, v22_call);
-    { /* block opt_inline_85_exit */
-      v89_call = clv_f84_ssh__chWord(v3_id, UINT64_C(3));
-      v90_t = v89_call & UINT64_C(255);
-      clv_st64(v0_st + (size_t)v90_t * 8u, v39_call);
-      goto L5_opt_inline_85_exit;
+    { /* block opt_inline_109_exit */
+      v112_call = clv_f84_ssh__chWord(v3_id, UINT64_C(3));
+      v113_t = v112_call & UINT64_C(255);
+      v114_ld = clv_ld64(v0_st + (size_t)v113_t * 8u);
+      v37_call = v114_ld;
+      goto L9_opt_inline_109_exit;
     }
-    L5_opt_inline_85_exit:;
+    L9_opt_inline_109_exit:;
+    { /* block opt_inline_115_exit */
+      v118_call = clv_f84_ssh__chWord(v3_id, UINT64_C(5));
+      v119_t = v118_call & UINT64_C(255);
+      v120_ld = clv_ld64(v0_st + (size_t)v119_t * 8u);
+      v38_call = v120_ld;
+      goto L10_opt_inline_115_exit;
+    }
+    L10_opt_inline_115_exit:;
+    v39_call = clv_f82_ssh__winTake(v37_call, v38_call, v22_call);
+    { /* block opt_inline_121_exit */
+      v125_call = clv_f84_ssh__chWord(v3_id, UINT64_C(3));
+      v126_t = v125_call & UINT64_C(255);
+      clv_st64(v0_st + (size_t)v126_t * 8u, v39_call);
+      goto L11_opt_inline_121_exit;
+    }
+    L11_opt_inline_121_exit:;
     clv_st64(v6_ev, v22_call);
     v7_call = v27_p;
     goto L0_opt_inline_8_exit;
@@ -5995,32 +6110,39 @@ uint64_t ssh_channel_adjust(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
   bool v28_and = 0;
   uint64_t v29_call = 0;
   bool v30_t = 0;
-  bool v35_call = 0;
-  bool v36_or = 0;
-  bool v37_t = 0;
-  bool v46_call = 0;
-  bool v47_or = 0;
-  bool v48_t = 0;
-  bool v49_or = 0;
-  uint64_t v51_t = 0;
-  bool v52_t = 0;
-  uint32_t v56_t = 0;
-  uint32_t v60_bsw = 0;
-  uint8_t *v61_p = 0;
-  uint64_t v62_t = 0;
-  uint64_t v65_at = 0;
-  bool v67_call = 0;
-  bool v68_or = 0;
-  bool v69_t = 0;
-  bool v70_or = 0;
-  uint64_t v72_t = 0;
-  bool v73_t = 0;
-  uint32_t v77_t = 0;
-  uint32_t v81_bsw = 0;
-  uint8_t *v82_p = 0;
-  uint64_t v83_t = 0;
-  uint64_t v88_call = 0;
-  uint64_t v89_t = 0;
+  uint64_t v34_call = 0;
+  uint64_t v35_t = 0;
+  uint64_t v36_ld = 0;
+  bool v41_call = 0;
+  bool v42_or = 0;
+  bool v43_t = 0;
+  uint64_t v51_call = 0;
+  uint64_t v52_t = 0;
+  uint64_t v53_ld = 0;
+  uint64_t v57_v = 0;
+  bool v58_call = 0;
+  bool v59_or = 0;
+  bool v60_t = 0;
+  bool v61_or = 0;
+  uint64_t v63_t = 0;
+  bool v64_t = 0;
+  uint32_t v68_t = 0;
+  uint32_t v72_bsw = 0;
+  uint8_t *v73_p = 0;
+  uint64_t v74_t = 0;
+  uint64_t v77_at = 0;
+  bool v79_call = 0;
+  bool v80_or = 0;
+  bool v81_t = 0;
+  bool v82_or = 0;
+  uint64_t v84_t = 0;
+  bool v85_t = 0;
+  uint32_t v89_t = 0;
+  uint32_t v93_bsw = 0;
+  uint8_t *v94_p = 0;
+  uint64_t v95_t = 0;
+  uint64_t v100_call = 0;
+  uint64_t v101_t = 0;
   { /* block opt_inline_6_exit */
     { /* block opt_inline_25_exit */
       v27_t = v3_id < UINT64_C(16);
@@ -6040,7 +6162,14 @@ uint64_t ssh_channel_adjust(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
       v5_call = UINT64_C(0xffffffffffffff0c);
       goto L0_opt_inline_6_exit;
     }
-    v13_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(2));
+    { /* block opt_inline_31_exit */
+      v34_call = clv_f84_ssh__chWord(v3_id, UINT64_C(2));
+      v35_t = v34_call & UINT64_C(255);
+      v36_ld = clv_ld64(v0_st + (size_t)v35_t * 8u);
+      v13_call = v36_ld;
+      goto L2_opt_inline_31_exit;
+    }
+    L2_opt_inline_31_exit:;
     v14_call = clv_f81_ssh__winAdd(v13_call, v4_n);
     v15_t = v14_call == UINT64_C(0xffffffffffffffff);
     if (v15_t) {
@@ -6053,97 +6182,105 @@ uint64_t ssh_channel_adjust(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
       v5_call = UINT64_C(0xffffffffffffff0b);
       goto L0_opt_inline_6_exit;
     }
-    { /* block opt_inline_31_exit */
-      v35_call = clv_f221_ssh__isErr(UINT64_C(0));
-      if (v35_call) {
-        v36_or = 1u;
+    { /* block opt_inline_37_exit */
+      v41_call = clv_f222_ssh__isErr(UINT64_C(0));
+      if (v41_call) {
+        v42_or = 1u;
       } else {
-        v37_t = UINT64_C(0) >= v2_out_len;
-        v36_or = v37_t;
+        v43_t = UINT64_C(0) >= v2_out_len;
+        v42_or = v43_t;
       }
-      if (v36_or) {
+      if (v42_or) {
         v18_call = UINT64_C(0xffffffffffffff02);
-        goto L2_opt_inline_31_exit;
+        goto L3_opt_inline_37_exit;
       }
       clv_st8(v1_out, 93u);
       v18_call = UINT64_C(1);
-      goto L2_opt_inline_31_exit;
+      goto L3_opt_inline_37_exit;
     }
-    L2_opt_inline_31_exit:;
+    L3_opt_inline_37_exit:;
+    { /* block opt_inline_48_exit */
+      v51_call = clv_f84_ssh__chWord(v3_id, UINT64_C(1));
+      v52_t = v51_call & UINT64_C(255);
+      v53_ld = clv_ld64(v0_st + (size_t)v52_t * 8u);
+      v21_call = v53_ld;
+      goto L4_opt_inline_48_exit;
+    }
+    L4_opt_inline_48_exit:;
     v19_p = v18_call;
     v20_snap = v19_p;
-    v21_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(1));
-    { /* block opt_inline_42_exit */
-      v46_call = clv_f221_ssh__isErr(v20_snap);
-      if (v46_call) {
-        v47_or = 1u;
+    v57_v = v21_call;
+    { /* block opt_inline_54_exit */
+      v58_call = clv_f222_ssh__isErr(v20_snap);
+      if (v58_call) {
+        v59_or = 1u;
       } else {
-        v48_t = v20_snap > v2_out_len;
-        v47_or = v48_t;
+        v60_t = v20_snap > v2_out_len;
+        v59_or = v60_t;
       }
-      if (v47_or) {
-        v49_or = 1u;
+      if (v59_or) {
+        v61_or = 1u;
       } else {
-        v51_t = v2_out_len - v20_snap;
-        v52_t = UINT64_C(4) > v51_t;
-        v49_or = v52_t;
+        v63_t = v2_out_len - v20_snap;
+        v64_t = UINT64_C(4) > v63_t;
+        v61_or = v64_t;
       }
-      if (v49_or) {
+      if (v61_or) {
         v22_call = UINT64_C(0xffffffffffffff02);
-        goto L3_opt_inline_42_exit;
+        goto L5_opt_inline_54_exit;
       }
-      v56_t = (uint32_t)v21_call;
-      v62_t = v20_snap + UINT64_C(4);
-      v60_bsw = __builtin_bswap32(v56_t);
-      v61_p = v1_out + (size_t)v20_snap;
-      v22_call = v62_t;
-      clv_st32(v61_p, v60_bsw);
-      goto L3_opt_inline_42_exit;
+      v68_t = (uint32_t)v57_v;
+      v74_t = v20_snap + UINT64_C(4);
+      v72_bsw = __builtin_bswap32(v68_t);
+      v73_p = v1_out + (size_t)v20_snap;
+      v22_call = v74_t;
+      clv_st32(v73_p, v72_bsw);
+      goto L5_opt_inline_54_exit;
     }
-    L3_opt_inline_42_exit:;
+    L5_opt_inline_54_exit:;
     v19_p = v22_call;
-    v65_at = v19_p;
-    { /* block opt_inline_63_exit */
-      v67_call = clv_f221_ssh__isErr(v65_at);
-      if (v67_call) {
-        v68_or = 1u;
+    v77_at = v19_p;
+    { /* block opt_inline_75_exit */
+      v79_call = clv_f222_ssh__isErr(v77_at);
+      if (v79_call) {
+        v80_or = 1u;
       } else {
-        v69_t = v65_at > v2_out_len;
-        v68_or = v69_t;
+        v81_t = v77_at > v2_out_len;
+        v80_or = v81_t;
       }
-      if (v68_or) {
-        v70_or = 1u;
+      if (v80_or) {
+        v82_or = 1u;
       } else {
-        v72_t = v2_out_len - v65_at;
-        v73_t = UINT64_C(4) > v72_t;
-        v70_or = v73_t;
+        v84_t = v2_out_len - v77_at;
+        v85_t = UINT64_C(4) > v84_t;
+        v82_or = v85_t;
       }
-      if (v70_or) {
+      if (v82_or) {
         v23_call = UINT64_C(0xffffffffffffff02);
-        goto L4_opt_inline_63_exit;
+        goto L6_opt_inline_75_exit;
       }
-      v77_t = (uint32_t)v4_n;
-      v83_t = v65_at + UINT64_C(4);
-      v81_bsw = __builtin_bswap32(v77_t);
-      v82_p = v1_out + (size_t)v65_at;
-      v23_call = v83_t;
-      clv_st32(v82_p, v81_bsw);
-      goto L4_opt_inline_63_exit;
+      v89_t = (uint32_t)v4_n;
+      v95_t = v77_at + UINT64_C(4);
+      v93_bsw = __builtin_bswap32(v89_t);
+      v94_p = v1_out + (size_t)v77_at;
+      v23_call = v95_t;
+      clv_st32(v94_p, v93_bsw);
+      goto L6_opt_inline_75_exit;
     }
-    L4_opt_inline_63_exit:;
+    L6_opt_inline_75_exit:;
     v19_p = v23_call;
-    v24_call = clv_f221_ssh__isErr(v19_p);
+    v24_call = clv_f222_ssh__isErr(v19_p);
     if (v24_call) {
       v5_call = v19_p;
       goto L0_opt_inline_6_exit;
     }
-    { /* block opt_inline_84_exit */
-      v88_call = clv_f84_ssh__chWord(v3_id, UINT64_C(2));
-      v89_t = v88_call & UINT64_C(255);
-      clv_st64(v0_st + (size_t)v89_t * 8u, v14_call);
-      goto L5_opt_inline_84_exit;
+    { /* block opt_inline_96_exit */
+      v100_call = clv_f84_ssh__chWord(v3_id, UINT64_C(2));
+      v101_t = v100_call & UINT64_C(255);
+      clv_st64(v0_st + (size_t)v101_t * 8u, v14_call);
+      goto L7_opt_inline_96_exit;
     }
-    L5_opt_inline_84_exit:;
+    L7_opt_inline_96_exit:;
     v5_call = v19_p;
     goto L0_opt_inline_6_exit;
   }
@@ -6187,25 +6324,32 @@ uint64_t ssh_channel_signal(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
   bool v43_and = 0;
   uint64_t v44_call = 0;
   bool v45_t = 0;
-  bool v50_call = 0;
-  bool v51_or = 0;
-  bool v52_t = 0;
-  uint64_t v54_t = 0;
-  uint8_t v55_t = 0;
-  bool v61_call = 0;
-  bool v62_or = 0;
-  bool v63_t = 0;
-  bool v64_or = 0;
-  uint64_t v66_t = 0;
-  bool v67_t = 0;
-  uint32_t v71_t = 0;
-  uint32_t v75_bsw = 0;
-  uint8_t *v76_p = 0;
-  uint64_t v77_t = 0;
-  uint64_t v82_call = 0;
-  uint64_t v83_t = 0;
-  uint64_t v88_call = 0;
+  uint64_t v49_call = 0;
+  uint64_t v50_t = 0;
+  uint64_t v51_ld = 0;
+  bool v56_call = 0;
+  bool v57_or = 0;
+  bool v58_t = 0;
+  uint64_t v60_t = 0;
+  uint8_t v61_t = 0;
+  uint64_t v66_call = 0;
+  uint64_t v67_t = 0;
+  uint64_t v68_ld = 0;
+  uint64_t v72_v = 0;
+  bool v73_call = 0;
+  bool v74_or = 0;
+  bool v75_t = 0;
+  bool v76_or = 0;
+  uint64_t v78_t = 0;
+  bool v79_t = 0;
+  uint32_t v83_t = 0;
+  uint32_t v87_bsw = 0;
+  uint8_t *v88_p = 0;
   uint64_t v89_t = 0;
+  uint64_t v94_call = 0;
+  uint64_t v95_t = 0;
+  uint64_t v100_call = 0;
+  uint64_t v101_t = 0;
   { /* block opt_inline_6_exit */
     { /* block opt_inline_40_exit */
       v42_t = v3_id < UINT64_C(16);
@@ -6248,7 +6392,14 @@ uint64_t ssh_channel_signal(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
       v5_call = UINT64_C(0xffffffffffffff06);
       goto L0_opt_inline_6_exit;
     }
-    v20_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(6));
+    { /* block opt_inline_46_exit */
+      v49_call = clv_f84_ssh__chWord(v3_id, UINT64_C(6));
+      v50_t = v49_call & UINT64_C(255);
+      v51_ld = clv_ld64(v0_st + (size_t)v50_t * 8u);
+      v20_call = v51_ld;
+      goto L2_opt_inline_46_exit;
+    }
+    L2_opt_inline_46_exit:;
     v21_t = v20_call & UINT64_C(4);
     v22_t = v21_t != UINT64_C(0);
     if (v22_t) {
@@ -6268,58 +6419,66 @@ uint64_t ssh_channel_signal(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
       v5_call = UINT64_C(0xffffffffffffff06);
       goto L0_opt_inline_6_exit;
     }
-    { /* block opt_inline_46_exit */
-      v50_call = clv_f221_ssh__isErr(UINT64_C(0));
-      if (v50_call) {
-        v51_or = 1u;
+    { /* block opt_inline_52_exit */
+      v56_call = clv_f222_ssh__isErr(UINT64_C(0));
+      if (v56_call) {
+        v57_or = 1u;
       } else {
-        v52_t = UINT64_C(0) >= v2_out_len;
-        v51_or = v52_t;
+        v58_t = UINT64_C(0) >= v2_out_len;
+        v57_or = v58_t;
       }
-      if (v51_or) {
+      if (v57_or) {
         v28_call = UINT64_C(0xffffffffffffff02);
-        goto L2_opt_inline_46_exit;
+        goto L3_opt_inline_52_exit;
       }
-      v54_t = v4_msg & UINT64_C(255);
-      v55_t = (uint8_t)v54_t;
+      v60_t = v4_msg & UINT64_C(255);
+      v61_t = (uint8_t)v60_t;
       v28_call = UINT64_C(1);
-      clv_st8(v1_out, v55_t);
-      goto L2_opt_inline_46_exit;
+      clv_st8(v1_out, v61_t);
+      goto L3_opt_inline_52_exit;
     }
-    L2_opt_inline_46_exit:;
+    L3_opt_inline_52_exit:;
+    { /* block opt_inline_63_exit */
+      v66_call = clv_f84_ssh__chWord(v3_id, UINT64_C(1));
+      v67_t = v66_call & UINT64_C(255);
+      v68_ld = clv_ld64(v0_st + (size_t)v67_t * 8u);
+      v31_call = v68_ld;
+      goto L4_opt_inline_63_exit;
+    }
+    L4_opt_inline_63_exit:;
     v29_p = v28_call;
     v30_snap = v29_p;
-    v31_call = clv_f85_ssh__auth_chan__cg(v0_st, v3_id, UINT64_C(1));
-    { /* block opt_inline_57_exit */
-      v61_call = clv_f221_ssh__isErr(v30_snap);
-      if (v61_call) {
-        v62_or = 1u;
+    v72_v = v31_call;
+    { /* block opt_inline_69_exit */
+      v73_call = clv_f222_ssh__isErr(v30_snap);
+      if (v73_call) {
+        v74_or = 1u;
       } else {
-        v63_t = v30_snap > v2_out_len;
-        v62_or = v63_t;
+        v75_t = v30_snap > v2_out_len;
+        v74_or = v75_t;
       }
-      if (v62_or) {
-        v64_or = 1u;
+      if (v74_or) {
+        v76_or = 1u;
       } else {
-        v66_t = v2_out_len - v30_snap;
-        v67_t = UINT64_C(4) > v66_t;
-        v64_or = v67_t;
+        v78_t = v2_out_len - v30_snap;
+        v79_t = UINT64_C(4) > v78_t;
+        v76_or = v79_t;
       }
-      if (v64_or) {
+      if (v76_or) {
         v32_call = UINT64_C(0xffffffffffffff02);
-        goto L3_opt_inline_57_exit;
+        goto L5_opt_inline_69_exit;
       }
-      v71_t = (uint32_t)v31_call;
-      v77_t = v30_snap + UINT64_C(4);
-      v75_bsw = __builtin_bswap32(v71_t);
-      v76_p = v1_out + (size_t)v30_snap;
-      v32_call = v77_t;
-      clv_st32(v76_p, v75_bsw);
-      goto L3_opt_inline_57_exit;
+      v83_t = (uint32_t)v72_v;
+      v89_t = v30_snap + UINT64_C(4);
+      v87_bsw = __builtin_bswap32(v83_t);
+      v88_p = v1_out + (size_t)v30_snap;
+      v32_call = v89_t;
+      clv_st32(v88_p, v87_bsw);
+      goto L5_opt_inline_69_exit;
     }
-    L3_opt_inline_57_exit:;
+    L5_opt_inline_69_exit:;
     v29_p = v32_call;
-    v33_call = clv_f221_ssh__isErr(v29_p);
+    v33_call = clv_f222_ssh__isErr(v29_p);
     if (v33_call) {
       v5_call = v29_p;
       goto L0_opt_inline_6_exit;
@@ -6327,28 +6486,28 @@ uint64_t ssh_channel_signal(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
     v34_t = v4_msg == UINT64_C(96);
     if (v34_t) {
       v35_t = v20_call | UINT64_C(1);
-      { /* block opt_inline_78_exit */
-        v82_call = clv_f84_ssh__chWord(v3_id, UINT64_C(6));
-        v83_t = v82_call & UINT64_C(255);
-        clv_st64(v0_st + (size_t)v83_t * 8u, v35_t);
-        goto L4_opt_inline_78_exit;
+      { /* block opt_inline_90_exit */
+        v94_call = clv_f84_ssh__chWord(v3_id, UINT64_C(6));
+        v95_t = v94_call & UINT64_C(255);
+        clv_st64(v0_st + (size_t)v95_t * 8u, v35_t);
+        goto L6_opt_inline_90_exit;
       }
-      L4_opt_inline_78_exit:;
+      L6_opt_inline_90_exit:;
     }
     v36_t = v4_msg == UINT64_C(97);
     if (v36_t) {
       v37_t = v20_call | UINT64_C(4);
-      { /* block opt_inline_84_exit */
-        v88_call = clv_f84_ssh__chWord(v3_id, UINT64_C(6));
-        v89_t = v88_call & UINT64_C(255);
-        clv_st64(v0_st + (size_t)v89_t * 8u, v37_t);
-        goto L5_opt_inline_84_exit;
+      { /* block opt_inline_96_exit */
+        v100_call = clv_f84_ssh__chWord(v3_id, UINT64_C(6));
+        v101_t = v100_call & UINT64_C(255);
+        clv_st64(v0_st + (size_t)v101_t * 8u, v37_t);
+        goto L7_opt_inline_96_exit;
       }
-      L5_opt_inline_84_exit:;
+      L7_opt_inline_96_exit:;
       v38_t = v20_call & UINT64_C(8);
       v39_t = v38_t != UINT64_C(0);
       if (v39_t) {
-        { /* block opt_inline_90_exit */
+        { /* block opt_inline_102_exit */
           clv_f86_ssh__auth_chan__cs(v0_st, v3_id, UINT64_C(0), UINT64_C(0));
           clv_f86_ssh__auth_chan__cs(v0_st, v3_id, UINT64_C(1), UINT64_C(0));
           clv_f86_ssh__auth_chan__cs(v0_st, v3_id, UINT64_C(2), UINT64_C(0));
@@ -6356,9 +6515,9 @@ uint64_t ssh_channel_signal(uint8_t *restrict v0_st, uint8_t *restrict v1_out, u
           clv_f86_ssh__auth_chan__cs(v0_st, v3_id, UINT64_C(4), UINT64_C(0));
           clv_f86_ssh__auth_chan__cs(v0_st, v3_id, UINT64_C(5), UINT64_C(0));
           clv_f86_ssh__auth_chan__cs(v0_st, v3_id, UINT64_C(6), UINT64_C(0));
-          goto L6_opt_inline_90_exit;
+          goto L8_opt_inline_102_exit;
         }
-        L6_opt_inline_90_exit:;
+        L8_opt_inline_102_exit:;
       }
     }
     v5_call = v29_p;
@@ -6393,38 +6552,45 @@ uint64_t ssh_channel_request(const uint8_t *restrict v0_st, uint8_t *restrict v1
   bool v40_and = 0;
   uint64_t v41_call = 0;
   bool v42_t = 0;
-  bool v47_call = 0;
-  bool v48_or = 0;
-  bool v49_t = 0;
-  bool v58_call = 0;
-  bool v59_or = 0;
-  bool v60_t = 0;
-  bool v61_or = 0;
-  uint64_t v63_t = 0;
-  bool v64_t = 0;
-  uint32_t v68_t = 0;
-  uint32_t v72_bsw = 0;
-  uint8_t *v73_p = 0;
-  uint64_t v74_t = 0;
-  uint64_t v77_at = 0;
-  uint64_t v80_call = 0;
-  uint64_t v81_call = 0;
-  uint64_t v85_v = 0;
-  bool v86_call = 0;
-  bool v87_or = 0;
-  bool v88_t = 0;
-  uint64_t v90_t = 0;
-  uint8_t v91_t = 0;
-  uint64_t v92_t = 0;
-  uint64_t v95_at = 0;
+  uint64_t v46_call = 0;
+  uint64_t v47_t = 0;
+  uint64_t v48_ld = 0;
+  bool v53_call = 0;
+  bool v54_or = 0;
+  bool v55_t = 0;
+  uint64_t v63_call = 0;
+  uint64_t v64_t = 0;
+  uint64_t v65_ld = 0;
+  uint64_t v69_v = 0;
+  bool v70_call = 0;
+  bool v71_or = 0;
+  bool v72_t = 0;
+  bool v73_or = 0;
+  uint64_t v75_t = 0;
+  bool v76_t = 0;
+  uint32_t v80_t = 0;
+  uint32_t v84_bsw = 0;
+  uint8_t *v85_p = 0;
+  uint64_t v86_t = 0;
+  uint64_t v89_at = 0;
+  uint64_t v92_call = 0;
+  uint64_t v93_call = 0;
+  uint64_t v97_v = 0;
   bool v98_call = 0;
   bool v99_or = 0;
   bool v100_t = 0;
-  bool v101_or = 0;
-  uint64_t v103_t = 0;
-  bool v104_t = 0;
-  uint8_t *v108_p = 0;
-  uint64_t v110_t = 0;
+  uint64_t v102_t = 0;
+  uint8_t v103_t = 0;
+  uint64_t v104_t = 0;
+  uint64_t v107_at = 0;
+  bool v110_call = 0;
+  bool v111_or = 0;
+  bool v112_t = 0;
+  bool v113_or = 0;
+  uint64_t v115_t = 0;
+  bool v116_t = 0;
+  uint8_t *v120_p = 0;
+  uint64_t v122_t = 0;
   { /* block opt_inline_10_exit */
     { /* block opt_inline_37_exit */
       v39_t = v3_id < UINT64_C(16);
@@ -6444,7 +6610,14 @@ uint64_t ssh_channel_request(const uint8_t *restrict v0_st, uint8_t *restrict v1
       v9_call = UINT64_C(0xffffffffffffff0c);
       goto L0_opt_inline_10_exit;
     }
-    v21_call = clv_f85_ssh__auth_chan__cg(((uint8_t *)v0_st), v3_id, UINT64_C(6));
+    { /* block opt_inline_43_exit */
+      v46_call = clv_f84_ssh__chWord(v3_id, UINT64_C(6));
+      v47_t = v46_call & UINT64_C(255);
+      v48_ld = clv_ld64(((uint8_t *)v0_st) + (size_t)v47_t * 8u);
+      v21_call = v48_ld;
+      goto L2_opt_inline_43_exit;
+    }
+    L2_opt_inline_43_exit:;
     v22_t = v21_call & UINT64_C(4);
     v23_t = v22_t != UINT64_C(0);
     if (v23_t) {
@@ -6462,63 +6635,71 @@ uint64_t ssh_channel_request(const uint8_t *restrict v0_st, uint8_t *restrict v1
       v9_call = UINT64_C(0xffffffffffffff01);
       goto L0_opt_inline_10_exit;
     }
-    { /* block opt_inline_43_exit */
-      v47_call = clv_f221_ssh__isErr(UINT64_C(0));
-      if (v47_call) {
-        v48_or = 1u;
+    { /* block opt_inline_49_exit */
+      v53_call = clv_f222_ssh__isErr(UINT64_C(0));
+      if (v53_call) {
+        v54_or = 1u;
       } else {
-        v49_t = UINT64_C(0) >= v2_out_len;
-        v48_or = v49_t;
+        v55_t = UINT64_C(0) >= v2_out_len;
+        v54_or = v55_t;
       }
-      if (v48_or) {
+      if (v54_or) {
         v27_call = UINT64_C(0xffffffffffffff02);
-        goto L2_opt_inline_43_exit;
+        goto L3_opt_inline_49_exit;
       }
       clv_st8(v1_out, 98u);
       v27_call = UINT64_C(1);
-      goto L2_opt_inline_43_exit;
+      goto L3_opt_inline_49_exit;
     }
-    L2_opt_inline_43_exit:;
+    L3_opt_inline_49_exit:;
+    { /* block opt_inline_60_exit */
+      v63_call = clv_f84_ssh__chWord(v3_id, UINT64_C(1));
+      v64_t = v63_call & UINT64_C(255);
+      v65_ld = clv_ld64(((uint8_t *)v0_st) + (size_t)v64_t * 8u);
+      v30_call = v65_ld;
+      goto L4_opt_inline_60_exit;
+    }
+    L4_opt_inline_60_exit:;
     v28_p = v27_call;
     v29_snap = v28_p;
-    v30_call = clv_f85_ssh__auth_chan__cg(((uint8_t *)v0_st), v3_id, UINT64_C(1));
-    { /* block opt_inline_54_exit */
-      v58_call = clv_f221_ssh__isErr(v29_snap);
-      if (v58_call) {
-        v59_or = 1u;
+    v69_v = v30_call;
+    { /* block opt_inline_66_exit */
+      v70_call = clv_f222_ssh__isErr(v29_snap);
+      if (v70_call) {
+        v71_or = 1u;
       } else {
-        v60_t = v29_snap > v2_out_len;
-        v59_or = v60_t;
+        v72_t = v29_snap > v2_out_len;
+        v71_or = v72_t;
       }
-      if (v59_or) {
-        v61_or = 1u;
+      if (v71_or) {
+        v73_or = 1u;
       } else {
-        v63_t = v2_out_len - v29_snap;
-        v64_t = UINT64_C(4) > v63_t;
-        v61_or = v64_t;
+        v75_t = v2_out_len - v29_snap;
+        v76_t = UINT64_C(4) > v75_t;
+        v73_or = v76_t;
       }
-      if (v61_or) {
+      if (v73_or) {
         v31_call = UINT64_C(0xffffffffffffff02);
-        goto L3_opt_inline_54_exit;
+        goto L5_opt_inline_66_exit;
       }
-      v68_t = (uint32_t)v30_call;
-      v74_t = v29_snap + UINT64_C(4);
-      v72_bsw = __builtin_bswap32(v68_t);
-      v73_p = v1_out + (size_t)v29_snap;
-      v31_call = v74_t;
-      clv_st32(v73_p, v72_bsw);
-      goto L3_opt_inline_54_exit;
+      v80_t = (uint32_t)v69_v;
+      v86_t = v29_snap + UINT64_C(4);
+      v84_bsw = __builtin_bswap32(v80_t);
+      v85_p = v1_out + (size_t)v29_snap;
+      v31_call = v86_t;
+      clv_st32(v85_p, v84_bsw);
+      goto L5_opt_inline_66_exit;
     }
-    L3_opt_inline_54_exit:;
+    L5_opt_inline_66_exit:;
     v28_p = v31_call;
-    v77_at = v28_p;
-    { /* block opt_inline_75_exit */
-      v80_call = clv_f230_ssh__put32(v1_out, v2_out_len, v77_at, v5_kind_len);
-      v81_call = clv_f231_ssh__putBytes(v1_out, v2_out_len, v80_call, ((uint8_t *)v4_kind), v5_kind_len);
-      v32_call = v81_call;
-      goto L4_opt_inline_75_exit;
+    v89_at = v28_p;
+    { /* block opt_inline_87_exit */
+      v92_call = clv_f231_ssh__put32(v1_out, v2_out_len, v89_at, v5_kind_len);
+      v93_call = clv_f232_ssh__putBytes(v1_out, v2_out_len, v92_call, ((uint8_t *)v4_kind), v5_kind_len);
+      v32_call = v93_call;
+      goto L6_opt_inline_87_exit;
     }
-    L4_opt_inline_75_exit:;
+    L6_opt_inline_87_exit:;
     v28_p = v32_call;
     v33_snap = v28_p;
     if (v6_reply) {
@@ -6526,55 +6707,55 @@ uint64_t ssh_channel_request(const uint8_t *restrict v0_st, uint8_t *restrict v1
     } else {
       v34_ite = UINT64_C(0);
     }
-    v85_v = v34_ite;
-    { /* block opt_inline_82_exit */
-      v86_call = clv_f221_ssh__isErr(v33_snap);
-      if (v86_call) {
-        v87_or = 1u;
-      } else {
-        v88_t = v33_snap >= v2_out_len;
-        v87_or = v88_t;
-      }
-      if (v87_or) {
-        v35_call = UINT64_C(0xffffffffffffff02);
-        goto L5_opt_inline_82_exit;
-      }
-      v90_t = v85_v & UINT64_C(255);
-      v92_t = v33_snap + UINT64_C(1);
-      v91_t = (uint8_t)v90_t;
-      v35_call = v92_t;
-      clv_st8(v1_out + (size_t)v33_snap, v91_t);
-      goto L5_opt_inline_82_exit;
-    }
-    L5_opt_inline_82_exit:;
-    v28_p = v35_call;
-    v95_at = v28_p;
-    { /* block opt_inline_93_exit */
-      v98_call = clv_f221_ssh__isErr(v95_at);
+    v97_v = v34_ite;
+    { /* block opt_inline_94_exit */
+      v98_call = clv_f222_ssh__isErr(v33_snap);
       if (v98_call) {
         v99_or = 1u;
       } else {
-        v100_t = v95_at > v2_out_len;
+        v100_t = v33_snap >= v2_out_len;
         v99_or = v100_t;
       }
       if (v99_or) {
-        v101_or = 1u;
-      } else {
-        v103_t = v2_out_len - v95_at;
-        v104_t = v8_body_len > v103_t;
-        v101_or = v104_t;
+        v35_call = UINT64_C(0xffffffffffffff02);
+        goto L7_opt_inline_94_exit;
       }
-      if (v101_or) {
-        v36_call = UINT64_C(0xffffffffffffff02);
-        goto L6_opt_inline_93_exit;
-      }
-      v108_p = v1_out + (size_t)v95_at;
-      v110_t = v95_at + v8_body_len;
-      { size_t clv_n = (size_t)v8_body_len; if (clv_n > 0) __builtin_memcpy(v108_p, ((uint8_t *)v7_body), clv_n); }
-      v36_call = v110_t;
-      goto L6_opt_inline_93_exit;
+      v102_t = v97_v & UINT64_C(255);
+      v104_t = v33_snap + UINT64_C(1);
+      v103_t = (uint8_t)v102_t;
+      v35_call = v104_t;
+      clv_st8(v1_out + (size_t)v33_snap, v103_t);
+      goto L7_opt_inline_94_exit;
     }
-    L6_opt_inline_93_exit:;
+    L7_opt_inline_94_exit:;
+    v28_p = v35_call;
+    v107_at = v28_p;
+    { /* block opt_inline_105_exit */
+      v110_call = clv_f222_ssh__isErr(v107_at);
+      if (v110_call) {
+        v111_or = 1u;
+      } else {
+        v112_t = v107_at > v2_out_len;
+        v111_or = v112_t;
+      }
+      if (v111_or) {
+        v113_or = 1u;
+      } else {
+        v115_t = v2_out_len - v107_at;
+        v116_t = v8_body_len > v115_t;
+        v113_or = v116_t;
+      }
+      if (v113_or) {
+        v36_call = UINT64_C(0xffffffffffffff02);
+        goto L8_opt_inline_105_exit;
+      }
+      v120_p = v1_out + (size_t)v107_at;
+      v122_t = v107_at + v8_body_len;
+      { size_t clv_n = (size_t)v8_body_len; if (clv_n > 0) __builtin_memcpy(v120_p, ((uint8_t *)v7_body), clv_n); }
+      v36_call = v122_t;
+      goto L8_opt_inline_105_exit;
+    }
+    L8_opt_inline_105_exit:;
     v9_call = v36_call;
     goto L0_opt_inline_10_exit;
   }
@@ -6618,7 +6799,7 @@ uint64_t ssh_channel_in(uint8_t *restrict v0_st, uint8_t *restrict v1_ks, const 
   if (v6_t) {
     return v5_call;
   }
-  v7_call = clv_f87_ssh__chanIn(v0_st, ((uint8_t *)v2_m), v3_m_len, v4_ev);
+  v7_call = clv_f88_ssh__chanIn(v0_st, ((uint8_t *)v2_m), v3_m_len, v4_ev);
   v8_t = v7_call != UINT64_C(0);
   if (v8_t) {
     { /* block opt_inline_17_exit */
@@ -6635,255 +6816,69 @@ uint64_t ssh_channel_in(uint8_t *restrict v0_st, uint8_t *restrict v1_ks, const 
 
 /* Flow function ssh_channel_info */
 void ssh_channel_info(const uint8_t *restrict v0_st, uint64_t v1_id, uint8_t *restrict v2_v) {
-  uint64_t v3_fill = 0;
-  bool v4_t = 0;
-  bool v5_t = 0;
-  uint8_t *v6_cpy = 0;
-  uint64_t v7_call = 0;
-  uint64_t v8_t = 0;
-  uint64_t v9_ld = 0;
-  uint8_t *v10_cpy = 0;
-  uint64_t v11_call = 0;
-  uint64_t v12_t = 0;
-  uint64_t v13_ld = 0;
-  uint8_t *v14_cpy = 0;
-  uint64_t v15_call = 0;
-  uint64_t v16_t = 0;
-  uint64_t v17_ld = 0;
-  uint8_t *v18_cpy = 0;
-  uint64_t v19_call = 0;
-  uint64_t v20_t = 0;
-  uint64_t v21_ld = 0;
-  uint8_t *v22_cpy = 0;
-  uint64_t v23_call = 0;
-  uint64_t v24_t = 0;
-  uint64_t v25_ld = 0;
-  uint8_t *v26_cpy = 0;
-  uint64_t v27_call = 0;
-  uint64_t v28_t = 0;
-  uint64_t v29_ld = 0;
-  uint8_t *v30_cpy = 0;
-  uint64_t v31_call = 0;
-  uint64_t v32_t = 0;
-  uint64_t v33_ld = 0;
-  uint64_t v36_t = 0;
-  uint64_t v37_t = 0;
-  uint64_t v38_t = 0;
-  uint64_t v40_t = 0;
-  uint64_t v43_t = 0;
-  uint64_t v44_t = 0;
-  uint64_t v45_t = 0;
-  uint64_t v47_t = 0;
-  uint64_t v50_t = 0;
-  uint64_t v51_t = 0;
-  uint64_t v52_t = 0;
-  uint64_t v54_t = 0;
-  uint64_t v57_t = 0;
-  uint64_t v58_t = 0;
-  uint64_t v59_t = 0;
-  uint64_t v61_t = 0;
-  uint64_t v64_t = 0;
-  uint64_t v65_t = 0;
-  uint64_t v66_t = 0;
-  uint64_t v68_t = 0;
-  uint64_t v71_t = 0;
-  uint64_t v72_t = 0;
-  uint64_t v73_t = 0;
-  uint64_t v75_t = 0;
-  uint64_t v78_t = 0;
-  uint64_t v79_t = 0;
-  uint64_t v80_t = 0;
-  uint64_t v82_t = 0;
-  _Alignas(8) uint8_t clv_stack0[2048];
-  _Alignas(8) uint8_t clv_stack1[2048];
-  _Alignas(8) uint8_t clv_stack2[2048];
-  _Alignas(8) uint8_t clv_stack3[2048];
-  _Alignas(8) uint8_t clv_stack4[2048];
-  _Alignas(8) uint8_t clv_stack5[2048];
-  _Alignas(8) uint8_t clv_stack6[2048];
-  __builtin_memset(clv_stack0, 0, 2048);
-  v6_cpy = clv_stack0;
-  __builtin_memset(clv_stack1, 0, 2048);
-  v10_cpy = clv_stack1;
-  __builtin_memset(clv_stack2, 0, 2048);
-  v14_cpy = clv_stack2;
-  __builtin_memset(clv_stack3, 0, 2048);
-  v18_cpy = clv_stack3;
-  __builtin_memset(clv_stack4, 0, 2048);
-  v22_cpy = clv_stack4;
-  __builtin_memset(clv_stack5, 0, 2048);
-  v26_cpy = clv_stack5;
-  __builtin_memset(clv_stack6, 0, 2048);
-  v30_cpy = clv_stack6;
-  v3_fill = UINT64_C(0);
-  { /* block fill_end0 */
-    L1_fill1:; /* loop fill1 */
-    {
-      v4_t = v3_fill >= UINT64_C(8);
-      if (v4_t) goto L0_fill_end0;
-      clv_st64(v2_v + (size_t)v3_fill * 8u, UINT64_C(0));
-      v3_fill = v3_fill + UINT64_C(1);
-      goto L1_fill1;
-    }
-  }
-  L0_fill_end0:;
-  v5_t = v1_id >= UINT64_C(16);
-  if (v5_t) {
-    return;
-  }
-  __builtin_memmove(v6_cpy, ((uint8_t *)v0_st), 2048);
-  { /* block inl_34_exit */
-    v36_t = v1_id & UINT64_C(15);
-    v37_t = v36_t * UINT64_C(8);
-    v38_t = UINT64_C(64) + v37_t;
-    v40_t = v38_t + UINT64_C(2);
-    v7_call = v40_t;
-    goto L2_inl_34_exit;
-  }
-  L2_inl_34_exit:;
-  __builtin_memmove(v10_cpy, ((uint8_t *)v0_st), 2048);
-  { /* block inl_41_exit */
-    v43_t = v1_id & UINT64_C(15);
-    v44_t = v43_t * UINT64_C(8);
-    v45_t = UINT64_C(64) + v44_t;
-    v47_t = v45_t + UINT64_C(3);
-    v11_call = v47_t;
-    goto L3_inl_41_exit;
-  }
-  L3_inl_41_exit:;
-  __builtin_memmove(v14_cpy, ((uint8_t *)v0_st), 2048);
-  { /* block inl_48_exit */
-    v50_t = v1_id & UINT64_C(15);
-    v51_t = v50_t * UINT64_C(8);
-    v52_t = UINT64_C(64) + v51_t;
-    v54_t = v52_t + UINT64_C(4);
-    v15_call = v54_t;
-    goto L4_inl_48_exit;
-  }
-  L4_inl_48_exit:;
-  __builtin_memmove(v18_cpy, ((uint8_t *)v0_st), 2048);
-  { /* block inl_55_exit */
-    v57_t = v1_id & UINT64_C(15);
-    v58_t = v57_t * UINT64_C(8);
-    v59_t = UINT64_C(64) + v58_t;
-    v61_t = v59_t + UINT64_C(5);
-    v19_call = v61_t;
-    goto L5_inl_55_exit;
-  }
-  L5_inl_55_exit:;
-  v8_t = v7_call & UINT64_C(255);
-  __builtin_memmove(v22_cpy, ((uint8_t *)v0_st), 2048);
-  { /* block inl_62_exit */
-    v64_t = v1_id & UINT64_C(15);
-    v65_t = v64_t * UINT64_C(8);
-    v66_t = UINT64_C(64) + v65_t;
-    v68_t = v66_t + UINT64_C(0);
-    v23_call = v68_t;
-    goto L6_inl_62_exit;
-  }
-  L6_inl_62_exit:;
-  v9_ld = clv_ld64(v6_cpy + (size_t)v8_t * 8u);
-  v12_t = v11_call & UINT64_C(255);
-  __builtin_memmove(v26_cpy, ((uint8_t *)v0_st), 2048);
-  v16_t = v15_call & UINT64_C(255);
-  { /* block inl_69_exit */
-    v71_t = v1_id & UINT64_C(15);
-    v72_t = v71_t * UINT64_C(8);
-    v73_t = UINT64_C(64) + v72_t;
-    v75_t = v73_t + UINT64_C(6);
-    v27_call = v75_t;
-    goto L7_inl_69_exit;
-  }
-  L7_inl_69_exit:;
-  v13_ld = clv_ld64(v10_cpy + (size_t)v12_t * 8u);
-  v17_ld = clv_ld64(v14_cpy + (size_t)v16_t * 8u);
-  v20_t = v19_call & UINT64_C(255);
-  __builtin_memmove(v30_cpy, ((uint8_t *)v0_st), 2048);
-  { /* block inl_76_exit */
-    v78_t = v1_id & UINT64_C(15);
-    v79_t = v78_t * UINT64_C(8);
-    v80_t = UINT64_C(64) + v79_t;
-    v82_t = v80_t + UINT64_C(1);
-    v31_call = v82_t;
-    goto L8_inl_76_exit;
-  }
-  L8_inl_76_exit:;
-  clv_st64(v2_v, v9_ld);
-  v21_ld = clv_ld64(v18_cpy + (size_t)v20_t * 8u);
-  v24_t = v23_call & UINT64_C(255);
-  v25_ld = clv_ld64(v22_cpy + (size_t)v24_t * 8u);
-  clv_st64(v2_v + 8u, v13_ld);
-  clv_st64(v2_v + 16u, v17_ld);
-  v28_t = v27_call & UINT64_C(255);
-  v29_ld = clv_ld64(v26_cpy + (size_t)v28_t * 8u);
-  clv_st64(v2_v + 24u, v21_ld);
-  v32_t = v31_call & UINT64_C(255);
-  v33_ld = clv_ld64(v30_cpy + (size_t)v32_t * 8u);
-  clv_st64(v2_v + 32u, v25_ld);
-  clv_st64(v2_v + 40u, v29_ld);
-  clv_st64(v2_v + 48u, v33_ld);
+  clv_f87_ssh__chanInfo(((uint8_t *)v0_st), v1_id, v2_v);
   return;
 }
 
 /* Flow function ssh_cp_seal */
 uint64_t ssh_cp_seal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_key, uint32_t v3_seq, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) {
   uint64_t v7_call = 0;
-  v7_call = clv_f94_ssh__cpSeal(v0_out, v1_out_len, ((uint8_t *)v2_key), v3_seq, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
+  v7_call = clv_f95_ssh__cpSeal(v0_out, v1_out_len, ((uint8_t *)v2_key), v3_seq, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
   return v7_call;
 }
 
 /* Flow function ssh_cp_length */
 uint64_t ssh_cp_length(const uint8_t *restrict v0_key, uint32_t v1_seq, const uint8_t *restrict v2_hdr) {
   uint64_t v3_call = 0;
-  v3_call = clv_f95_ssh__cpLength(((uint8_t *)v0_key), v1_seq, ((uint8_t *)v2_hdr));
+  v3_call = clv_f96_ssh__cpLength(((uint8_t *)v0_key), v1_seq, ((uint8_t *)v2_hdr));
   return v3_call;
 }
 
 /* Flow function ssh_cp_open */
 uint64_t ssh_cp_open(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_key, uint32_t v3_seq, const uint8_t *restrict v4_pkt, uint64_t v5_pkt_len) {
   uint64_t v6_call = 0;
-  v6_call = clv_f96_ssh__cpOpen(v0_out, v1_out_len, ((uint8_t *)v2_key), v3_seq, ((uint8_t *)v4_pkt), v5_pkt_len);
+  v6_call = clv_f97_ssh__cpOpen(v0_out, v1_out_len, ((uint8_t *)v2_key), v3_seq, ((uint8_t *)v4_pkt), v5_pkt_len);
   return v6_call;
 }
 
 /* Flow function ssh_gcm_init */
 void ssh_gcm_init(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_key, const uint8_t *restrict v2_iv) {
-  clv_f122_ssh__gcmInit(v0_ctx, ((uint8_t *)v1_key), ((uint8_t *)v2_iv));
+  clv_f123_ssh__gcmInit(v0_ctx, ((uint8_t *)v1_key), ((uint8_t *)v2_iv));
   return;
 }
 
 /* Flow function ssh_gcm_seal */
 uint64_t ssh_gcm_seal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_ctx, uint64_t v3_count, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) {
   uint64_t v7_call = 0;
-  v7_call = clv_f123_ssh__gcmSeal(v0_out, v1_out_len, ((uint8_t *)v2_ctx), v3_count, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
+  v7_call = clv_f124_ssh__gcmSeal(v0_out, v1_out_len, ((uint8_t *)v2_ctx), v3_count, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
   return v7_call;
 }
 
 /* Flow function ssh_gcm_open */
 uint64_t ssh_gcm_open(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_ctx, uint64_t v3_count, const uint8_t *restrict v4_pkt, uint64_t v5_pkt_len) {
   uint64_t v6_call = 0;
-  v6_call = clv_f124_ssh__gcmOpen(v0_out, v1_out_len, ((uint8_t *)v2_ctx), v3_count, ((uint8_t *)v4_pkt), v5_pkt_len);
+  v6_call = clv_f125_ssh__gcmOpen(v0_out, v1_out_len, ((uint8_t *)v2_ctx), v3_count, ((uint8_t *)v4_pkt), v5_pkt_len);
   return v6_call;
 }
 
 /* Flow function ssh_kex_client_init */
 uint64_t ssh_kex_client_init(uint64_t v0_alg, uint8_t *restrict v1_q, uint8_t *restrict v2_priv, uint8_t *restrict v3_dk, const uint8_t *restrict v4_e) {
   uint64_t v5_call = 0;
-  v5_call = clv_f152_ssh__kexClientInit(v0_alg, v1_q, v2_priv, v3_dk, ((uint8_t *)v4_e));
+  v5_call = clv_f153_ssh__kexClientInit(v0_alg, v1_q, v2_priv, v3_dk, ((uint8_t *)v4_e));
   return v5_call;
 }
 
 /* Flow function ssh_kex_server */
 uint64_t ssh_kex_server(uint64_t v0_alg, uint8_t *restrict v1_r, uint8_t *restrict v2_k, const uint8_t *restrict v3_q, uint64_t v4_q_len, const uint8_t *restrict v5_e) {
   uint64_t v6_call = 0;
-  v6_call = clv_f153_ssh__kexServer(v0_alg, v1_r, v2_k, ((uint8_t *)v3_q), v4_q_len, ((uint8_t *)v5_e));
+  v6_call = clv_f154_ssh__kexServer(v0_alg, v1_r, v2_k, ((uint8_t *)v3_q), v4_q_len, ((uint8_t *)v5_e));
   return v6_call;
 }
 
 /* Flow function ssh_kex_client_finish */
 uint64_t ssh_kex_client_finish(uint64_t v0_alg, uint8_t *restrict v1_k, const uint8_t *restrict v2_priv, const uint8_t *restrict v3_dk, const uint8_t *restrict v4_r, uint64_t v5_r_len) {
   uint64_t v6_call = 0;
-  v6_call = clv_f154_ssh__kexClientFinish(v0_alg, v1_k, ((uint8_t *)v2_priv), ((uint8_t *)v3_dk), ((uint8_t *)v4_r), v5_r_len);
+  v6_call = clv_f155_ssh__kexClientFinish(v0_alg, v1_k, ((uint8_t *)v2_priv), ((uint8_t *)v3_dk), ((uint8_t *)v4_r), v5_r_len);
   return v6_call;
 }
 
@@ -6925,20 +6920,20 @@ void ssh_exchange_hash(uint8_t *restrict v0_h, const uint8_t *restrict v1_vc, ui
     goto L0_opt_inline_18_exit;
   }
   L0_opt_inline_18_exit:;
-  clv_f155_ssh__thString(v17_c, ((uint8_t *)v1_vc), v2_vc_len);
-  clv_f155_ssh__thString(v17_c, ((uint8_t *)v3_vs), v4_vs_len);
-  clv_f155_ssh__thString(v17_c, ((uint8_t *)v5_cinit), v6_cinit_len);
-  clv_f155_ssh__thString(v17_c, ((uint8_t *)v7_sinit), v8_sinit_len);
-  clv_f155_ssh__thString(v17_c, ((uint8_t *)v9_ks), v10_ks_len);
-  clv_f155_ssh__thString(v17_c, ((uint8_t *)v11_qc), v12_qc_len);
-  clv_f155_ssh__thString(v17_c, ((uint8_t *)v13_qs), v14_qs_len);
-  clv_f156_ssh__exchangeHash(v0_h, v17_c, ((uint8_t *)v15_k), v16_kn);
+  clv_f156_ssh__thString(v17_c, ((uint8_t *)v1_vc), v2_vc_len);
+  clv_f156_ssh__thString(v17_c, ((uint8_t *)v3_vs), v4_vs_len);
+  clv_f156_ssh__thString(v17_c, ((uint8_t *)v5_cinit), v6_cinit_len);
+  clv_f156_ssh__thString(v17_c, ((uint8_t *)v7_sinit), v8_sinit_len);
+  clv_f156_ssh__thString(v17_c, ((uint8_t *)v9_ks), v10_ks_len);
+  clv_f156_ssh__thString(v17_c, ((uint8_t *)v11_qc), v12_qc_len);
+  clv_f156_ssh__thString(v17_c, ((uint8_t *)v13_qs), v14_qs_len);
+  clv_f157_ssh__exchangeHash(v0_h, v17_c, ((uint8_t *)v15_k), v16_kn);
   return;
 }
 
 /* Flow function ssh_kdf */
 void ssh_kdf(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, uint64_t v2_kn, const uint8_t *restrict v3_h, uint8_t v4_letter, const uint8_t *restrict v5_sid) {
-  clv_f157_ssh__deriveKey(v0_out, ((uint8_t *)v1_k), v2_kn, ((uint8_t *)v3_h), v4_letter, ((uint8_t *)v5_sid), UINT64_C(64));
+  clv_f158_ssh__deriveKey(v0_out, ((uint8_t *)v1_k), v2_kn, ((uint8_t *)v3_h), v4_letter, ((uint8_t *)v5_sid), UINT64_C(64));
   return;
 }
 
@@ -7329,7 +7324,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
   uint64_t v671_t = 0;
   { /* block opt_inline_5_exit */
     { /* block opt_inline_96_exit */
-      v100_call = clv_f221_ssh__isErr(UINT64_C(0));
+      v100_call = clv_f222_ssh__isErr(UINT64_C(0));
       if (v100_call) {
         v101_or = 1u;
       } else {
@@ -7350,7 +7345,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v12_t = (uint64_t)v11_ld;
     v109_at = v10_p;
     { /* block opt_inline_107_exit */
-      v111_call = clv_f221_ssh__isErr(v109_at);
+      v111_call = clv_f222_ssh__isErr(v109_at);
       if (v111_call) {
         v112_or = 1u;
       } else {
@@ -7374,7 +7369,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v15_t = (uint64_t)v14_ld;
     v120_at = v10_p;
     { /* block opt_inline_118_exit */
-      v122_call = clv_f221_ssh__isErr(v120_at);
+      v122_call = clv_f222_ssh__isErr(v120_at);
       if (v122_call) {
         v123_or = 1u;
       } else {
@@ -7398,7 +7393,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v18_t = (uint64_t)v17_ld;
     v131_at = v10_p;
     { /* block opt_inline_129_exit */
-      v133_call = clv_f221_ssh__isErr(v131_at);
+      v133_call = clv_f222_ssh__isErr(v131_at);
       if (v133_call) {
         v134_or = 1u;
       } else {
@@ -7422,7 +7417,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v21_t = (uint64_t)v20_ld;
     v142_at = v10_p;
     { /* block opt_inline_140_exit */
-      v144_call = clv_f221_ssh__isErr(v142_at);
+      v144_call = clv_f222_ssh__isErr(v142_at);
       if (v144_call) {
         v145_or = 1u;
       } else {
@@ -7446,7 +7441,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v24_t = (uint64_t)v23_ld;
     v153_at = v10_p;
     { /* block opt_inline_151_exit */
-      v155_call = clv_f221_ssh__isErr(v153_at);
+      v155_call = clv_f222_ssh__isErr(v153_at);
       if (v155_call) {
         v156_or = 1u;
       } else {
@@ -7470,7 +7465,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v27_t = (uint64_t)v26_ld;
     v164_at = v10_p;
     { /* block opt_inline_162_exit */
-      v166_call = clv_f221_ssh__isErr(v164_at);
+      v166_call = clv_f222_ssh__isErr(v164_at);
       if (v166_call) {
         v167_or = 1u;
       } else {
@@ -7494,7 +7489,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v30_t = (uint64_t)v29_ld;
     v175_at = v10_p;
     { /* block opt_inline_173_exit */
-      v177_call = clv_f221_ssh__isErr(v175_at);
+      v177_call = clv_f222_ssh__isErr(v175_at);
       if (v177_call) {
         v178_or = 1u;
       } else {
@@ -7518,7 +7513,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v33_t = (uint64_t)v32_ld;
     v186_at = v10_p;
     { /* block opt_inline_184_exit */
-      v188_call = clv_f221_ssh__isErr(v186_at);
+      v188_call = clv_f222_ssh__isErr(v186_at);
       if (v188_call) {
         v189_or = 1u;
       } else {
@@ -7542,7 +7537,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v36_t = (uint64_t)v35_ld;
     v197_at = v10_p;
     { /* block opt_inline_195_exit */
-      v199_call = clv_f221_ssh__isErr(v197_at);
+      v199_call = clv_f222_ssh__isErr(v197_at);
       if (v199_call) {
         v200_or = 1u;
       } else {
@@ -7566,7 +7561,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v39_t = (uint64_t)v38_ld;
     v208_at = v10_p;
     { /* block opt_inline_206_exit */
-      v210_call = clv_f221_ssh__isErr(v208_at);
+      v210_call = clv_f222_ssh__isErr(v208_at);
       if (v210_call) {
         v211_or = 1u;
       } else {
@@ -7590,7 +7585,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v42_t = (uint64_t)v41_ld;
     v219_at = v10_p;
     { /* block opt_inline_217_exit */
-      v221_call = clv_f221_ssh__isErr(v219_at);
+      v221_call = clv_f222_ssh__isErr(v219_at);
       if (v221_call) {
         v222_or = 1u;
       } else {
@@ -7614,7 +7609,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v45_t = (uint64_t)v44_ld;
     v230_at = v10_p;
     { /* block opt_inline_228_exit */
-      v232_call = clv_f221_ssh__isErr(v230_at);
+      v232_call = clv_f222_ssh__isErr(v230_at);
       if (v232_call) {
         v233_or = 1u;
       } else {
@@ -7638,7 +7633,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v48_t = (uint64_t)v47_ld;
     v241_at = v10_p;
     { /* block opt_inline_239_exit */
-      v243_call = clv_f221_ssh__isErr(v241_at);
+      v243_call = clv_f222_ssh__isErr(v241_at);
       if (v243_call) {
         v244_or = 1u;
       } else {
@@ -7662,7 +7657,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v51_t = (uint64_t)v50_ld;
     v252_at = v10_p;
     { /* block opt_inline_250_exit */
-      v254_call = clv_f221_ssh__isErr(v252_at);
+      v254_call = clv_f222_ssh__isErr(v252_at);
       if (v254_call) {
         v255_or = 1u;
       } else {
@@ -7686,7 +7681,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v54_t = (uint64_t)v53_ld;
     v263_at = v10_p;
     { /* block opt_inline_261_exit */
-      v265_call = clv_f221_ssh__isErr(v263_at);
+      v265_call = clv_f222_ssh__isErr(v263_at);
       if (v265_call) {
         v266_or = 1u;
       } else {
@@ -7710,7 +7705,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v57_t = (uint64_t)v56_ld;
     v274_at = v10_p;
     { /* block opt_inline_272_exit */
-      v276_call = clv_f221_ssh__isErr(v274_at);
+      v276_call = clv_f222_ssh__isErr(v274_at);
       if (v276_call) {
         v277_or = 1u;
       } else {
@@ -7732,7 +7727,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v58_call;
     v285_at = v10_p;
     { /* block opt_inline_283_exit */
-      v287_call = clv_f221_ssh__isErr(v285_at);
+      v287_call = clv_f222_ssh__isErr(v285_at);
       if (v287_call) {
         v288_or = 1u;
       } else {
@@ -7761,7 +7756,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v60_ssh__N_KEX_MLKEM = (uint8_t *)clv_d17_ssh__N_KEX_MLKEM;
     v306_at = v10_p;
     { /* block opt_inline_304_exit */
-      v309_call = clv_f221_ssh__isErr(v306_at);
+      v309_call = clv_f222_ssh__isErr(v306_at);
       if (v309_call) {
         v310_or = 1u;
       } else {
@@ -7789,7 +7784,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v61_call;
     v324_at = v10_p;
     { /* block opt_inline_322_exit */
-      v326_call = clv_f221_ssh__isErr(v324_at);
+      v326_call = clv_f222_ssh__isErr(v324_at);
       if (v326_call) {
         v327_or = 1u;
       } else {
@@ -7810,7 +7805,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v63_ssh__N_KEX_C25519 = (uint8_t *)clv_d18_ssh__N_KEX_C25519;
     v335_at = v10_p;
     { /* block opt_inline_333_exit */
-      v338_call = clv_f221_ssh__isErr(v335_at);
+      v338_call = clv_f222_ssh__isErr(v335_at);
       if (v338_call) {
         v339_or = 1u;
       } else {
@@ -7838,7 +7833,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v64_call;
     v353_at = v10_p;
     { /* block opt_inline_351_exit */
-      v355_call = clv_f221_ssh__isErr(v353_at);
+      v355_call = clv_f222_ssh__isErr(v353_at);
       if (v355_call) {
         v356_or = 1u;
       } else {
@@ -7859,7 +7854,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v66_ssh__N_KEX_C25519_OLD = (uint8_t *)clv_d19_ssh__N_KEX_C25519_OLD;
     v364_at = v10_p;
     { /* block opt_inline_362_exit */
-      v367_call = clv_f221_ssh__isErr(v364_at);
+      v367_call = clv_f222_ssh__isErr(v364_at);
       if (v367_call) {
         v368_or = 1u;
       } else {
@@ -7887,7 +7882,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v67_call;
     v382_at = v10_p;
     { /* block opt_inline_380_exit */
-      v384_call = clv_f221_ssh__isErr(v382_at);
+      v384_call = clv_f222_ssh__isErr(v382_at);
       if (v384_call) {
         v385_or = 1u;
       } else {
@@ -7915,7 +7910,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     if (v2_server) {
       v393_at = v10_p;
       { /* block opt_inline_391_exit */
-        v396_call = clv_f221_ssh__isErr(v393_at);
+        v396_call = clv_f222_ssh__isErr(v393_at);
         if (v396_call) {
           v397_or = 1u;
         } else {
@@ -7944,7 +7939,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     } else {
       v411_at = v10_p;
       { /* block opt_inline_409_exit */
-        v414_call = clv_f221_ssh__isErr(v411_at);
+        v414_call = clv_f222_ssh__isErr(v411_at);
         if (v414_call) {
           v415_or = 1u;
         } else {
@@ -7974,8 +7969,8 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v69_ite;
     v429_at = v10_p;
     { /* block opt_inline_427_exit */
-      v432_call = clv_f230_ssh__put32(v0_out, v1_out_len, v429_at, UINT64_C(11));
-      v433_call = clv_f231_ssh__putBytes(v0_out, v1_out_len, v432_call, v74_ssh__N_ED25519, UINT64_C(11));
+      v432_call = clv_f231_ssh__put32(v0_out, v1_out_len, v429_at, UINT64_C(11));
+      v433_call = clv_f232_ssh__putBytes(v0_out, v1_out_len, v432_call, v74_ssh__N_ED25519, UINT64_C(11));
       v75_call = v433_call;
       goto L27_opt_inline_427_exit;
     }
@@ -7983,7 +7978,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v75_call;
     v436_at = v10_p;
     { /* block opt_inline_434_exit */
-      v438_call = clv_f221_ssh__isErr(v436_at);
+      v438_call = clv_f222_ssh__isErr(v436_at);
       if (v438_call) {
         v439_or = 1u;
       } else {
@@ -8011,7 +8006,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v76_call;
     v457_at = v10_p;
     { /* block opt_inline_455_exit */
-      v460_call = clv_f221_ssh__isErr(v457_at);
+      v460_call = clv_f222_ssh__isErr(v457_at);
       if (v460_call) {
         v461_or = 1u;
       } else {
@@ -8039,7 +8034,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v78_call;
     v475_at = v10_p;
     { /* block opt_inline_473_exit */
-      v477_call = clv_f221_ssh__isErr(v475_at);
+      v477_call = clv_f222_ssh__isErr(v475_at);
       if (v477_call) {
         v478_or = 1u;
       } else {
@@ -8059,7 +8054,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v79_call;
     v486_at = v10_p;
     { /* block opt_inline_484_exit */
-      v489_call = clv_f221_ssh__isErr(v486_at);
+      v489_call = clv_f222_ssh__isErr(v486_at);
       if (v489_call) {
         v490_or = 1u;
       } else {
@@ -8087,7 +8082,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v81_call;
     v504_at = v10_p;
     { /* block opt_inline_502_exit */
-      v506_call = clv_f221_ssh__isErr(v504_at);
+      v506_call = clv_f222_ssh__isErr(v504_at);
       if (v506_call) {
         v507_or = 1u;
       } else {
@@ -8115,7 +8110,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v82_call;
     v525_at = v10_p;
     { /* block opt_inline_523_exit */
-      v528_call = clv_f221_ssh__isErr(v525_at);
+      v528_call = clv_f222_ssh__isErr(v525_at);
       if (v528_call) {
         v529_or = 1u;
       } else {
@@ -8143,7 +8138,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v83_call;
     v543_at = v10_p;
     { /* block opt_inline_541_exit */
-      v545_call = clv_f221_ssh__isErr(v543_at);
+      v545_call = clv_f222_ssh__isErr(v543_at);
       if (v545_call) {
         v546_or = 1u;
       } else {
@@ -8163,7 +8158,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v84_call;
     v554_at = v10_p;
     { /* block opt_inline_552_exit */
-      v557_call = clv_f221_ssh__isErr(v554_at);
+      v557_call = clv_f222_ssh__isErr(v554_at);
       if (v557_call) {
         v558_or = 1u;
       } else {
@@ -8191,8 +8186,8 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v85_call;
     v572_at = v10_p;
     { /* block opt_inline_570_exit */
-      v575_call = clv_f230_ssh__put32(v0_out, v1_out_len, v572_at, UINT64_C(13));
-      v576_call = clv_f231_ssh__putBytes(v0_out, v1_out_len, v575_call, v86_ssh__N_HMAC, UINT64_C(13));
+      v575_call = clv_f231_ssh__put32(v0_out, v1_out_len, v572_at, UINT64_C(13));
+      v576_call = clv_f232_ssh__putBytes(v0_out, v1_out_len, v575_call, v86_ssh__N_HMAC, UINT64_C(13));
       v87_call = v576_call;
       goto L36_opt_inline_570_exit;
     }
@@ -8200,8 +8195,8 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v87_call;
     v579_at = v10_p;
     { /* block opt_inline_577_exit */
-      v582_call = clv_f230_ssh__put32(v0_out, v1_out_len, v579_at, UINT64_C(13));
-      v583_call = clv_f231_ssh__putBytes(v0_out, v1_out_len, v582_call, v86_ssh__N_HMAC, UINT64_C(13));
+      v582_call = clv_f231_ssh__put32(v0_out, v1_out_len, v579_at, UINT64_C(13));
+      v583_call = clv_f232_ssh__putBytes(v0_out, v1_out_len, v582_call, v86_ssh__N_HMAC, UINT64_C(13));
       v88_call = v583_call;
       goto L37_opt_inline_577_exit;
     }
@@ -8209,8 +8204,8 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v88_call;
     v586_at = v10_p;
     { /* block opt_inline_584_exit */
-      v589_call = clv_f230_ssh__put32(v0_out, v1_out_len, v586_at, UINT64_C(4));
-      v590_call = clv_f231_ssh__putBytes(v0_out, v1_out_len, v589_call, v89_ssh__N_NONE, UINT64_C(4));
+      v589_call = clv_f231_ssh__put32(v0_out, v1_out_len, v586_at, UINT64_C(4));
+      v590_call = clv_f232_ssh__putBytes(v0_out, v1_out_len, v589_call, v89_ssh__N_NONE, UINT64_C(4));
       v90_call = v590_call;
       goto L38_opt_inline_584_exit;
     }
@@ -8218,8 +8213,8 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v90_call;
     v593_at = v10_p;
     { /* block opt_inline_591_exit */
-      v596_call = clv_f230_ssh__put32(v0_out, v1_out_len, v593_at, UINT64_C(4));
-      v597_call = clv_f231_ssh__putBytes(v0_out, v1_out_len, v596_call, v89_ssh__N_NONE, UINT64_C(4));
+      v596_call = clv_f231_ssh__put32(v0_out, v1_out_len, v593_at, UINT64_C(4));
+      v597_call = clv_f232_ssh__putBytes(v0_out, v1_out_len, v596_call, v89_ssh__N_NONE, UINT64_C(4));
       v91_call = v597_call;
       goto L39_opt_inline_591_exit;
     }
@@ -8227,7 +8222,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v91_call;
     v600_at = v10_p;
     { /* block opt_inline_598_exit */
-      v602_call = clv_f221_ssh__isErr(v600_at);
+      v602_call = clv_f222_ssh__isErr(v600_at);
       if (v602_call) {
         v603_or = 1u;
       } else {
@@ -8255,7 +8250,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v92_call;
     v621_at = v10_p;
     { /* block opt_inline_619_exit */
-      v623_call = clv_f221_ssh__isErr(v621_at);
+      v623_call = clv_f222_ssh__isErr(v621_at);
       if (v623_call) {
         v624_or = 1u;
       } else {
@@ -8283,7 +8278,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v93_call;
     v642_at = v10_p;
     { /* block opt_inline_640_exit */
-      v644_call = clv_f221_ssh__isErr(v642_at);
+      v644_call = clv_f222_ssh__isErr(v642_at);
       if (v644_call) {
         v645_or = 1u;
       } else {
@@ -8303,7 +8298,7 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
     v10_p = v94_call;
     v653_at = v10_p;
     { /* block opt_inline_651_exit */
-      v655_call = clv_f221_ssh__isErr(v653_at);
+      v655_call = clv_f222_ssh__isErr(v653_at);
       if (v655_call) {
         v656_or = 1u;
       } else {
@@ -8336,531 +8331,181 @@ uint64_t ssh_kexinit_write(uint8_t *restrict v0_out, uint64_t v1_out_len, bool v
 }
 
 /* Flow function ssh_kexinit_parse */
-uint64_t ssh_kexinit_parse(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint8_t *restrict v2_pos) {
+uint64_t ssh_kexinit_parse(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint8_t *restrict v2_ki) {
   uint64_t v3_call = 0;
-  v3_call = clv_f148_ssh__kexinitParse(((uint8_t *)v0_b), v1_b_len, v2_pos);
+  v3_call = clv_f149_ssh__kexinitParse(((uint8_t *)v0_b), v1_b_len, v2_ki);
   return v3_call;
 }
 
 /* Flow function ssh_negotiate */
-uint64_t ssh_negotiate(const uint8_t *restrict v0_b, uint64_t v1_b_len, const uint8_t *restrict v2_pos, bool v3_server, uint8_t *restrict v4_r) {
-  uint64_t v5_call = 0;
+uint64_t ssh_negotiate(const uint8_t *restrict v0_ki, bool v1_server, uint8_t *restrict v2_r) {
+  uint64_t v3_call = 0;
+  uint64_t v7_ld = 0;
+  uint64_t v8_ld = 0;
+  uint64_t v9_ld = 0;
+  uint64_t v10_call = 0;
   uint64_t v11_ld = 0;
   uint64_t v12_ld = 0;
-  uint8_t *v13_ssh__N_KEX_MLKEM = 0;
-  uint64_t v14_call = 0;
-  uint8_t *v15_ssh__N_KEX_C25519 = 0;
+  uint64_t v13_call = 0;
+  uint64_t v14_ld = 0;
+  uint64_t v15_ld = 0;
   uint64_t v16_call = 0;
-  uint8_t *v17_ssh__N_KEX_C25519_OLD = 0;
-  uint64_t v18_call = 0;
-  uint64_t v19_call = 0;
+  uint64_t v17_ld = 0;
+  bool v18_t = 0;
+  bool v19_or = 0;
   uint64_t v20_ld = 0;
   bool v21_t = 0;
-  uint64_t v22_ld = 0;
+  bool v22_or = 0;
   uint64_t v23_ld = 0;
-  uint8_t *v24_ssh__N_ED25519 = 0;
-  bool v25_call = 0;
-  bool v26_t = 0;
-  uint64_t v29_ld = 0;
-  uint64_t v32_ld = 0;
-  uint8_t *v34_ssh__N_CHACHA = 0;
-  uint64_t v35_call = 0;
-  uint8_t *v36_ssh__N_GCM = 0;
-  uint64_t v37_call = 0;
-  uint64_t v38_call = 0;
-  uint64_t v40_ld = 0;
-  bool v41_t = 0;
+  bool v24_t = 0;
+  uint64_t v25_ld = 0;
+  bool v26_call = 0;
+  bool v27_or = 0;
+  uint64_t v28_ld = 0;
+  bool v29_call = 0;
+  bool v30_or = 0;
+  uint64_t v31_ld = 0;
+  bool v32_call = 0;
+  bool v33_ite = 0;
+  uint64_t v34_ld = 0;
+  bool v35_call = 0;
+  bool v36_t = 0;
+  uint64_t v37_ld = 0;
+  bool v38_call = 0;
+  bool v39_t = 0;
+  uint64_t v40_ite = 0;
+  uint64_t v41_ld = 0;
+  bool v42_t = 0;
+  bool v43_and = 0;
   uint64_t v44_ld = 0;
+  bool v45_t = 0;
+  bool v46_and = 0;
   uint64_t v47_ld = 0;
-  uint8_t *v48_ssh__N_NONE = 0;
-  bool v49_call = 0;
-  bool v50_t = 0;
-  uint64_t v53_ld = 0;
-  uint64_t v56_ld = 0;
-  uint64_t v58_call = 0;
-  uint64_t v59_call = 0;
-  uint64_t v60_call = 0;
-  uint64_t v62_ld = 0;
-  bool v63_t = 0;
-  uint64_t v66_ld = 0;
-  uint64_t v69_ld = 0;
-  bool v70_call = 0;
-  bool v71_t = 0;
-  bool v72_ite = 0;
-  uint8_t *v73_ssh__N_STRICT_C = 0;
-  bool v74_call = 0;
-  uint8_t *v75_ssh__N_STRICT_S = 0;
-  bool v76_call = 0;
-  uint64_t v77_ite = 0;
-  uint64_t v78_call = 0;
-  bool v79_t = 0;
-  bool v80_and = 0;
-  uint64_t v81_ld = 0;
-  uint64_t v82_ld = 0;
-  uint64_t v83_call = 0;
-  bool v84_t = 0;
-  uint64_t v85_ld = 0;
-  bool v86_t = 0;
-  bool v87_and = 0;
-  bool v88_t = 0;
-  uint64_t v89_ite = 0;
-  bool v96_t = 0;
-  bool v97_or = 0;
-  uint64_t v99_t = 0;
-  bool v100_t = 0;
-  bool v101_or = 0;
-  uint8_t *v106_p = 0;
-  uint64_t v107_call = 0;
-  bool v114_t = 0;
-  bool v115_or = 0;
-  uint64_t v117_t = 0;
-  bool v118_t = 0;
-  bool v119_or = 0;
-  uint8_t *v124_p = 0;
-  uint64_t v125_call = 0;
-  bool v132_t = 0;
-  bool v133_or = 0;
-  uint64_t v135_t = 0;
-  bool v136_t = 0;
-  bool v137_or = 0;
-  uint8_t *v142_p = 0;
-  uint64_t v143_call = 0;
-  uint64_t v150_call = 0;
-  bool v151_call = 0;
-  bool v152_t = 0;
-  bool v159_t = 0;
-  bool v160_or = 0;
-  uint64_t v162_t = 0;
-  bool v163_t = 0;
-  bool v164_or = 0;
-  uint8_t *v169_p = 0;
-  uint64_t v170_call = 0;
-  bool v177_t = 0;
-  bool v178_or = 0;
-  uint64_t v180_t = 0;
-  bool v181_t = 0;
-  bool v182_or = 0;
-  uint8_t *v187_p = 0;
-  uint64_t v188_call = 0;
-  uint64_t v195_call = 0;
-  bool v196_call = 0;
-  bool v197_t = 0;
-  bool v204_t = 0;
-  bool v205_or = 0;
-  uint64_t v207_t = 0;
-  bool v208_t = 0;
-  bool v209_or = 0;
-  uint8_t *v214_p = 0;
-  uint64_t v215_call = 0;
-  bool v222_t = 0;
-  bool v223_or = 0;
-  uint64_t v225_t = 0;
-  bool v226_t = 0;
-  bool v227_or = 0;
-  uint8_t *v232_p = 0;
-  uint64_t v233_call = 0;
-  uint64_t v240_call = 0;
-  bool v241_call = 0;
-  bool v242_t = 0;
-  uint64_t v249_call = 0;
-  bool v250_call = 0;
-  bool v251_t = 0;
-  uint64_t v258_call = 0;
-  bool v259_call = 0;
-  bool v260_t = 0;
-  bool v267_t = 0;
-  bool v268_or = 0;
-  uint64_t v270_t = 0;
-  bool v271_t = 0;
-  bool v272_or = 0;
-  uint8_t *v277_p = 0;
-  uint64_t v278_call = 0;
-  bool v285_t = 0;
-  bool v286_or = 0;
-  uint64_t v288_t = 0;
-  bool v289_t = 0;
-  bool v290_or = 0;
-  uint8_t *v295_p = 0;
-  uint64_t v296_call = 0;
-  { /* block opt_inline_6_exit */
-    v11_ld = clv_ld64(((uint8_t *)v2_pos));
-    v12_ld = clv_ld64(((uint8_t *)v2_pos) + 8u);
-    v13_ssh__N_KEX_MLKEM = (uint8_t *)clv_d17_ssh__N_KEX_MLKEM;
-    { /* block opt_inline_90_exit */
-      v96_t = v11_ld > v1_b_len;
-      if (v96_t) {
-        v97_or = 1u;
-      } else {
-        v99_t = v1_b_len - v11_ld;
-        v100_t = v12_ld > v99_t;
-        v97_or = v100_t;
-      }
-      if (v97_or) {
-        v101_or = 1u;
-      } else {
-        v101_or = 0u;
-      }
-      if (v101_or) {
-        v14_call = UINT64_C(0xffffffffffffff08);
-        goto L1_opt_inline_90_exit;
-      }
-      v106_p = ((uint8_t *)v0_b) + (size_t)v11_ld;
-      v107_call = clv_f241_ssh__wire__findName(v106_p, v12_ld, v13_ssh__N_KEX_MLKEM, UINT64_C(21));
-      v14_call = v107_call;
-      goto L1_opt_inline_90_exit;
-    }
-    L1_opt_inline_90_exit:;
-    v15_ssh__N_KEX_C25519 = (uint8_t *)clv_d18_ssh__N_KEX_C25519;
-    { /* block opt_inline_108_exit */
-      v114_t = v11_ld > v1_b_len;
-      if (v114_t) {
-        v115_or = 1u;
-      } else {
-        v117_t = v1_b_len - v11_ld;
-        v118_t = v12_ld > v117_t;
-        v115_or = v118_t;
-      }
-      if (v115_or) {
-        v119_or = 1u;
-      } else {
-        v119_or = 0u;
-      }
-      if (v119_or) {
-        v16_call = UINT64_C(0xffffffffffffff08);
-        goto L2_opt_inline_108_exit;
-      }
-      v124_p = ((uint8_t *)v0_b) + (size_t)v11_ld;
-      v125_call = clv_f241_ssh__wire__findName(v124_p, v12_ld, v15_ssh__N_KEX_C25519, UINT64_C(17));
-      v16_call = v125_call;
-      goto L2_opt_inline_108_exit;
-    }
-    L2_opt_inline_108_exit:;
-    v17_ssh__N_KEX_C25519_OLD = (uint8_t *)clv_d19_ssh__N_KEX_C25519_OLD;
-    { /* block opt_inline_126_exit */
-      v132_t = v11_ld > v1_b_len;
-      if (v132_t) {
-        v133_or = 1u;
-      } else {
-        v135_t = v1_b_len - v11_ld;
-        v136_t = v12_ld > v135_t;
-        v133_or = v136_t;
-      }
-      if (v133_or) {
-        v137_or = 1u;
-      } else {
-        v137_or = 0u;
-      }
-      if (v137_or) {
-        v18_call = UINT64_C(0xffffffffffffff08);
-        goto L3_opt_inline_126_exit;
-      }
-      v142_p = ((uint8_t *)v0_b) + (size_t)v11_ld;
-      v143_call = clv_f241_ssh__wire__findName(v142_p, v12_ld, v17_ssh__N_KEX_C25519_OLD, UINT64_C(28));
-      v18_call = v143_call;
-      goto L3_opt_inline_126_exit;
-    }
-    L3_opt_inline_126_exit:;
-    v19_call = clv_f149_ssh__pick3(v14_call, v16_call, v18_call, v3_server);
-    clv_st64(v4_r, v19_call);
-    v20_ld = clv_ld64(v4_r);
-    v24_ssh__N_ED25519 = (uint8_t *)clv_d22_ssh__N_ED25519;
-    v34_ssh__N_CHACHA = (uint8_t *)clv_d23_ssh__N_CHACHA;
-    v36_ssh__N_GCM = (uint8_t *)clv_d24_ssh__N_GCM;
-    v48_ssh__N_NONE = (uint8_t *)clv_d26_ssh__N_NONE;
-    v73_ssh__N_STRICT_C = (uint8_t *)clv_d20_ssh__N_STRICT_C;
-    v75_ssh__N_STRICT_S = (uint8_t *)clv_d21_ssh__N_STRICT_S;
-    v21_t = v20_ld == UINT64_C(0);
-    if (v21_t) {
-      v5_call = UINT64_C(0xffffffffffffff08);
-      goto L0_opt_inline_6_exit;
-    }
-    v22_ld = clv_ld64(((uint8_t *)v2_pos) + 16u);
-    v23_ld = clv_ld64(((uint8_t *)v2_pos) + 24u);
-    { /* block opt_inline_144_exit */
-      v150_call = clv_f240_ssh__listFind(((uint8_t *)v0_b), v1_b_len, v22_ld, v23_ld, v24_ssh__N_ED25519, UINT64_C(11));
-      v151_call = clv_f221_ssh__isErr(v150_call);
-      v152_t = !(uint32_t)v151_call;
-      v25_call = v152_t;
-      goto L4_opt_inline_144_exit;
-    }
-    L4_opt_inline_144_exit:;
-    v26_t = !(uint32_t)v25_call;
-    if (v26_t) {
-      v5_call = UINT64_C(0xffffffffffffff08);
-      goto L0_opt_inline_6_exit;
-    }
-    v29_ld = clv_ld64(((uint8_t *)v2_pos) + 32u);
-    v32_ld = clv_ld64(((uint8_t *)v2_pos) + 40u);
-    { /* block opt_inline_153_exit */
-      v159_t = v29_ld > v1_b_len;
-      if (v159_t) {
-        v160_or = 1u;
-      } else {
-        v162_t = v1_b_len - v29_ld;
-        v163_t = v32_ld > v162_t;
-        v160_or = v163_t;
-      }
-      if (v160_or) {
-        v164_or = 1u;
-      } else {
-        v164_or = 0u;
-      }
-      if (v164_or) {
-        v35_call = UINT64_C(0xffffffffffffff08);
-        goto L5_opt_inline_153_exit;
-      }
-      v169_p = ((uint8_t *)v0_b) + (size_t)v29_ld;
-      v170_call = clv_f241_ssh__wire__findName(v169_p, v32_ld, v34_ssh__N_CHACHA, UINT64_C(29));
-      v35_call = v170_call;
-      goto L5_opt_inline_153_exit;
-    }
-    L5_opt_inline_153_exit:;
-    { /* block opt_inline_171_exit */
-      v177_t = v29_ld > v1_b_len;
-      if (v177_t) {
-        v178_or = 1u;
-      } else {
-        v180_t = v1_b_len - v29_ld;
-        v181_t = v32_ld > v180_t;
-        v178_or = v181_t;
-      }
-      if (v178_or) {
-        v182_or = 1u;
-      } else {
-        v182_or = 0u;
-      }
-      if (v182_or) {
-        v37_call = UINT64_C(0xffffffffffffff08);
-        goto L6_opt_inline_171_exit;
-      }
-      v187_p = ((uint8_t *)v0_b) + (size_t)v29_ld;
-      v188_call = clv_f241_ssh__wire__findName(v187_p, v32_ld, v36_ssh__N_GCM, UINT64_C(22));
-      v37_call = v188_call;
-      goto L6_opt_inline_171_exit;
-    }
-    L6_opt_inline_171_exit:;
-    v38_call = clv_f150_ssh__pick2(v35_call, v37_call, v3_server);
-    clv_st64(v4_r + 8u, v38_call);
-    v40_ld = clv_ld64(v4_r + 8u);
-    v41_t = v40_ld == UINT64_C(0);
-    if (v41_t) {
-      v5_call = UINT64_C(0xffffffffffffff08);
-      goto L0_opt_inline_6_exit;
-    }
-    v44_ld = clv_ld64(((uint8_t *)v2_pos) + 96u);
-    v47_ld = clv_ld64(((uint8_t *)v2_pos) + 104u);
-    { /* block opt_inline_189_exit */
-      v195_call = clv_f240_ssh__listFind(((uint8_t *)v0_b), v1_b_len, v44_ld, v47_ld, v48_ssh__N_NONE, UINT64_C(4));
-      v196_call = clv_f221_ssh__isErr(v195_call);
-      v197_t = !(uint32_t)v196_call;
-      v49_call = v197_t;
-      goto L7_opt_inline_189_exit;
-    }
-    L7_opt_inline_189_exit:;
-    v50_t = !(uint32_t)v49_call;
-    if (v50_t) {
-      v5_call = UINT64_C(0xffffffffffffff08);
-      goto L0_opt_inline_6_exit;
-    }
-    v53_ld = clv_ld64(((uint8_t *)v2_pos) + 48u);
-    v56_ld = clv_ld64(((uint8_t *)v2_pos) + 56u);
-    { /* block opt_inline_198_exit */
-      v204_t = v53_ld > v1_b_len;
-      if (v204_t) {
-        v205_or = 1u;
-      } else {
-        v207_t = v1_b_len - v53_ld;
-        v208_t = v56_ld > v207_t;
-        v205_or = v208_t;
-      }
-      if (v205_or) {
-        v209_or = 1u;
-      } else {
-        v209_or = 0u;
-      }
-      if (v209_or) {
-        v58_call = UINT64_C(0xffffffffffffff08);
-        goto L8_opt_inline_198_exit;
-      }
-      v214_p = ((uint8_t *)v0_b) + (size_t)v53_ld;
-      v215_call = clv_f241_ssh__wire__findName(v214_p, v56_ld, v34_ssh__N_CHACHA, UINT64_C(29));
-      v58_call = v215_call;
-      goto L8_opt_inline_198_exit;
-    }
-    L8_opt_inline_198_exit:;
-    { /* block opt_inline_216_exit */
-      v222_t = v53_ld > v1_b_len;
-      if (v222_t) {
-        v223_or = 1u;
-      } else {
-        v225_t = v1_b_len - v53_ld;
-        v226_t = v56_ld > v225_t;
-        v223_or = v226_t;
-      }
-      if (v223_or) {
-        v227_or = 1u;
-      } else {
-        v227_or = 0u;
-      }
-      if (v227_or) {
-        v59_call = UINT64_C(0xffffffffffffff08);
-        goto L9_opt_inline_216_exit;
-      }
-      v232_p = ((uint8_t *)v0_b) + (size_t)v53_ld;
-      v233_call = clv_f241_ssh__wire__findName(v232_p, v56_ld, v36_ssh__N_GCM, UINT64_C(22));
-      v59_call = v233_call;
-      goto L9_opt_inline_216_exit;
-    }
-    L9_opt_inline_216_exit:;
-    v60_call = clv_f150_ssh__pick2(v58_call, v59_call, v3_server);
-    clv_st64(v4_r + 16u, v60_call);
-    v62_ld = clv_ld64(v4_r + 16u);
-    v63_t = v62_ld == UINT64_C(0);
-    if (v63_t) {
-      v5_call = UINT64_C(0xffffffffffffff08);
-      goto L0_opt_inline_6_exit;
-    }
-    v66_ld = clv_ld64(((uint8_t *)v2_pos) + 112u);
-    v69_ld = clv_ld64(((uint8_t *)v2_pos) + 120u);
-    { /* block opt_inline_234_exit */
-      v240_call = clv_f240_ssh__listFind(((uint8_t *)v0_b), v1_b_len, v66_ld, v69_ld, v48_ssh__N_NONE, UINT64_C(4));
-      v241_call = clv_f221_ssh__isErr(v240_call);
-      v242_t = !(uint32_t)v241_call;
-      v70_call = v242_t;
-      goto L10_opt_inline_234_exit;
-    }
-    L10_opt_inline_234_exit:;
-    v71_t = !(uint32_t)v70_call;
-    if (v71_t) {
-      v5_call = UINT64_C(0xffffffffffffff08);
-      goto L0_opt_inline_6_exit;
-    }
-    if (v3_server) {
-      { /* block opt_inline_243_exit */
-        v249_call = clv_f240_ssh__listFind(((uint8_t *)v0_b), v1_b_len, v11_ld, v12_ld, v73_ssh__N_STRICT_C, UINT64_C(28));
-        v250_call = clv_f221_ssh__isErr(v249_call);
-        v251_t = !(uint32_t)v250_call;
-        v74_call = v251_t;
-        goto L11_opt_inline_243_exit;
-      }
-      L11_opt_inline_243_exit:;
-      v72_ite = v74_call;
+  bool v48_t = 0;
+  bool v49_t = 0;
+  uint64_t v50_ite = 0;
+  { /* block opt_inline_4_exit */
+    v7_ld = clv_ld64(((uint8_t *)v0_ki) + 8u);
+    v8_ld = clv_ld64(((uint8_t *)v0_ki) + 16u);
+    v9_ld = clv_ld64(((uint8_t *)v0_ki) + 24u);
+    v10_call = clv_f150_ssh__pick3(v7_ld, v8_ld, v9_ld, v1_server);
+    v11_ld = clv_ld64(((uint8_t *)v0_ki) + 312u);
+    v12_ld = clv_ld64(((uint8_t *)v0_ki) + 320u);
+    clv_st64(v2_r, v10_call);
+    v13_call = clv_f151_ssh__pick2(v11_ld, v12_ld, v1_server);
+    v14_ld = clv_ld64(((uint8_t *)v0_ki) + 440u);
+    v15_ld = clv_ld64(((uint8_t *)v0_ki) + 448u);
+    clv_st64(v2_r + 8u, v13_call);
+    v16_call = clv_f151_ssh__pick2(v14_ld, v15_ld, v1_server);
+    v17_ld = clv_ld64(v2_r);
+    clv_st64(v2_r + 16u, v16_call);
+    v18_t = v17_ld == UINT64_C(0);
+    if (v18_t) {
+      v19_or = 1u;
     } else {
-      { /* block opt_inline_252_exit */
-        v258_call = clv_f240_ssh__listFind(((uint8_t *)v0_b), v1_b_len, v11_ld, v12_ld, v75_ssh__N_STRICT_S, UINT64_C(28));
-        v259_call = clv_f221_ssh__isErr(v258_call);
-        v260_t = !(uint32_t)v259_call;
-        v76_call = v260_t;
-        goto L12_opt_inline_252_exit;
-      }
-      L12_opt_inline_252_exit:;
-      v72_ite = v76_call;
+      v20_ld = clv_ld64(v2_r + 8u);
+      v21_t = v20_ld == UINT64_C(0);
+      v19_or = v21_t;
     }
-    if (v72_ite) {
-      v77_ite = UINT64_C(1);
+    if (v19_or) {
+      v22_or = 1u;
     } else {
-      v77_ite = UINT64_C(0);
+      v23_ld = clv_ld64(v2_r + 16u);
+      v24_t = v23_ld == UINT64_C(0);
+      v22_or = v24_t;
     }
-    clv_st64(v4_r + 24u, v77_ite);
-    { /* block opt_inline_261_exit */
-      v267_t = v11_ld > v1_b_len;
-      if (v267_t) {
-        v268_or = 1u;
+    if (v22_or) {
+      v3_call = UINT64_C(0xffffffffffffff08);
+      goto L0_opt_inline_4_exit;
+    }
+    v25_ld = clv_ld64(((uint8_t *)v0_ki) + 176u);
+    v26_call = clv_f222_ssh__isErr(v25_ld);
+    if (v26_call) {
+      v27_or = 1u;
+    } else {
+      v28_ld = clv_ld64(((uint8_t *)v0_ki) + 584u);
+      v29_call = clv_f222_ssh__isErr(v28_ld);
+      v27_or = v29_call;
+    }
+    if (v27_or) {
+      v30_or = 1u;
+    } else {
+      v31_ld = clv_ld64(((uint8_t *)v0_ki) + 712u);
+      v32_call = clv_f222_ssh__isErr(v31_ld);
+      v30_or = v32_call;
+    }
+    if (v30_or) {
+      v3_call = UINT64_C(0xffffffffffffff08);
+      goto L0_opt_inline_4_exit;
+    }
+    if (v1_server) {
+      v34_ld = clv_ld64(((uint8_t *)v0_ki) + 32u);
+      v35_call = clv_f222_ssh__isErr(v34_ld);
+      v36_t = !(uint32_t)v35_call;
+      v33_ite = v36_t;
+    } else {
+      v37_ld = clv_ld64(((uint8_t *)v0_ki) + 40u);
+      v38_call = clv_f222_ssh__isErr(v37_ld);
+      v39_t = !(uint32_t)v38_call;
+      v33_ite = v39_t;
+    }
+    if (v33_ite) {
+      v40_ite = UINT64_C(1);
+    } else {
+      v40_ite = UINT64_C(0);
+    }
+    v41_ld = clv_ld64(((uint8_t *)v0_ki) + 896u);
+    clv_st64(v2_r + 24u, v40_ite);
+    v42_t = v41_ld != UINT64_C(0);
+    if (v42_t) {
+      v44_ld = clv_ld64(((uint8_t *)v0_ki) + 8u);
+      v45_t = v44_ld == UINT64_C(0);
+      if (v45_t) {
+        v47_ld = clv_ld64(((uint8_t *)v0_ki) + 176u);
+        v48_t = v47_ld == UINT64_C(0);
+        v46_and = v48_t;
       } else {
-        v270_t = v1_b_len - v11_ld;
-        v271_t = v12_ld > v270_t;
-        v268_or = v271_t;
+        v46_and = 0u;
       }
-      if (v268_or) {
-        v272_or = 1u;
-      } else {
-        v272_or = 0u;
-      }
-      if (v272_or) {
-        v78_call = UINT64_C(0xffffffffffffff08);
-        goto L13_opt_inline_261_exit;
-      }
-      v277_p = ((uint8_t *)v0_b) + (size_t)v11_ld;
-      v278_call = clv_f241_ssh__wire__findName(v277_p, v12_ld, v13_ssh__N_KEX_MLKEM, UINT64_C(21));
-      v78_call = v278_call;
-      goto L13_opt_inline_261_exit;
-    }
-    L13_opt_inline_261_exit:;
-    v79_t = v78_call == UINT64_C(0);
-    if (v79_t) {
-      v81_ld = clv_ld64(((uint8_t *)v2_pos) + 16u);
-      v82_ld = clv_ld64(((uint8_t *)v2_pos) + 24u);
-      { /* block opt_inline_279_exit */
-        v285_t = v81_ld > v1_b_len;
-        if (v285_t) {
-          v286_or = 1u;
-        } else {
-          v288_t = v1_b_len - v81_ld;
-          v289_t = v82_ld > v288_t;
-          v286_or = v289_t;
-        }
-        if (v286_or) {
-          v290_or = 1u;
-        } else {
-          v290_or = 0u;
-        }
-        if (v290_or) {
-          v83_call = UINT64_C(0xffffffffffffff08);
-          goto L14_opt_inline_279_exit;
-        }
-        v295_p = ((uint8_t *)v0_b) + (size_t)v81_ld;
-        v296_call = clv_f241_ssh__wire__findName(v295_p, v82_ld, v24_ssh__N_ED25519, UINT64_C(11));
-        v83_call = v296_call;
-        goto L14_opt_inline_279_exit;
-      }
-      L14_opt_inline_279_exit:;
-      v84_t = v83_call == UINT64_C(0);
-      v80_and = v84_t;
+      v49_t = !(uint32_t)v46_and;
+      v43_and = v49_t;
     } else {
-      v80_and = 0u;
+      v43_and = 0u;
     }
-    v85_ld = clv_ld64(((uint8_t *)v2_pos) + 160u);
-    v86_t = v85_ld != UINT64_C(0);
-    if (v86_t) {
-      v88_t = !(uint32_t)v80_and;
-      v87_and = v88_t;
+    if (v43_and) {
+      v50_ite = UINT64_C(1);
     } else {
-      v87_and = 0u;
+      v50_ite = UINT64_C(0);
     }
-    if (v87_and) {
-      v89_ite = UINT64_C(1);
-    } else {
-      v89_ite = UINT64_C(0);
-    }
-    clv_st64(v4_r + 32u, v89_ite);
-    v5_call = UINT64_C(0);
-    goto L0_opt_inline_6_exit;
+    clv_st64(v2_r + 32u, v50_ite);
+    v3_call = UINT64_C(0);
+    goto L0_opt_inline_4_exit;
   }
-  L0_opt_inline_6_exit:;
-  return v5_call;
+  L0_opt_inline_4_exit:;
+  return v3_call;
 }
 
 /* Flow function ssh_x25519 */
 void ssh_x25519(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, const uint8_t *restrict v2_u) {
-  clv_f248_ssh__x25519(v0_out, ((uint8_t *)v1_k), ((uint8_t *)v2_u));
+  clv_f247_ssh__x25519(v0_out, ((uint8_t *)v1_k), ((uint8_t *)v2_u));
   return;
 }
 
 /* Flow function ssh_x25519_base */
 void ssh_x25519_base(uint8_t *restrict v0_out, const uint8_t *restrict v1_k) {
-  clv_f116_ssh__x25519Base(v0_out, ((uint8_t *)v1_k));
+  clv_f117_ssh__x25519Base(v0_out, ((uint8_t *)v1_k));
   return;
 }
 
 /* Flow function ssh_ed25519_public */
 void ssh_ed25519_public(uint8_t *restrict v0_pk, const uint8_t *restrict v1_seed) {
-  clv_f215_ssh__ed25519PublicKey(v0_pk, ((uint8_t *)v1_seed));
+  clv_f216_ssh__ed25519PublicKey(v0_pk, ((uint8_t *)v1_seed));
   return;
 }
 
 /* Flow function ssh_ed25519_sign */
 void ssh_ed25519_sign(uint8_t *restrict v0_sig, const uint8_t *restrict v1_seed, const uint8_t *restrict v2_pk, const uint8_t *restrict v3_msg, uint64_t v4_msg_len) {
-  clv_f217_ssh__ed25519Sign(v0_sig, ((uint8_t *)v1_seed), ((uint8_t *)v2_pk), ((uint8_t *)v3_msg), v4_msg_len);
+  clv_f218_ssh__ed25519Sign(v0_sig, ((uint8_t *)v1_seed), ((uint8_t *)v2_pk), ((uint8_t *)v3_msg), v4_msg_len);
   return;
 }
 
@@ -8869,7 +8514,7 @@ bool ssh_ed25519_verify(const uint8_t *restrict v0_pk, const uint8_t *restrict v
   bool v4_call = 0;
   bool v9_call = 0;
   { /* block opt_inline_5_exit */
-    v9_call = clv_f113_ssh__ed25519__edVerifyEncoded(((uint8_t *)v0_pk), ((uint8_t *)v1_sig), ((uint8_t *)v2_msg), v3_msg_len, 1u);
+    v9_call = clv_f114_ssh__ed25519__edVerifyEncoded(((uint8_t *)v0_pk), ((uint8_t *)v1_sig), ((uint8_t *)v2_msg), v3_msg_len, 1u);
     v4_call = v9_call;
     goto L0_opt_inline_5_exit;
   }
@@ -8879,19 +8524,19 @@ bool ssh_ed25519_verify(const uint8_t *restrict v0_pk, const uint8_t *restrict v
 
 /* Flow function ssh_mlkem768_keygen */
 void ssh_mlkem768_keygen(uint8_t *restrict v0_ek, uint8_t *restrict v1_dk, const uint8_t *restrict v2_d, const uint8_t *restrict v3_z) {
-  clv_f161_ssh__mlkem768Keygen(v0_ek, v1_dk, ((uint8_t *)v2_d), ((uint8_t *)v3_z));
+  clv_f162_ssh__mlkem768Keygen(v0_ek, v1_dk, ((uint8_t *)v2_d), ((uint8_t *)v3_z));
   return;
 }
 
 /* Flow function ssh_mlkem768_encaps */
 void ssh_mlkem768_encaps(uint8_t *restrict v0_ct, uint8_t *restrict v1_ss, const uint8_t *restrict v2_ek, const uint8_t *restrict v3_m) {
-  clv_f162_ssh__mlkem768Encaps(v0_ct, v1_ss, ((uint8_t *)v2_ek), ((uint8_t *)v3_m));
+  clv_f163_ssh__mlkem768Encaps(v0_ct, v1_ss, ((uint8_t *)v2_ek), ((uint8_t *)v3_m));
   return;
 }
 
 /* Flow function ssh_mlkem768_decaps */
 void ssh_mlkem768_decaps(uint8_t *restrict v0_ss, const uint8_t *restrict v1_dk, const uint8_t *restrict v2_ct) {
-  clv_f163_ssh__mlkem768Decaps(v0_ss, ((uint8_t *)v1_dk), ((uint8_t *)v2_ct));
+  clv_f164_ssh__mlkem768Decaps(v0_ss, ((uint8_t *)v1_dk), ((uint8_t *)v2_ct));
   return;
 }
 
@@ -8933,8 +8578,8 @@ void ssh_sha256(uint8_t *restrict v0_out, const uint8_t *restrict v1_m, uint64_t
     goto L0_opt_inline_4_exit;
   }
   L0_opt_inline_4_exit:;
-  clv_f127_ssh__thUpdate(v3_c, ((uint8_t *)v1_m), v2_m_len);
-  clv_f128_ssh__thFinal(v3_c, v0_out);
+  clv_f128_ssh__thUpdate(v3_c, ((uint8_t *)v1_m), v2_m_len);
+  clv_f129_ssh__thFinal(v3_c, v0_out);
   return;
 }
 
@@ -8943,42 +8588,47 @@ void ssh_sha512(uint8_t *restrict v0_out, const uint8_t *restrict v1_m, uint64_t
   uint8_t *v3_none = 0;
   _Alignas(1) uint8_t clv_stack0[1];
   v3_none = clv_stack0;
-  clv_f131_ssh__sha512Pub(v0_out, ((uint8_t *)v1_m), v2_m_len, v3_none, UINT64_C(0), v3_none, UINT64_C(0));
+  clv_f132_ssh__sha512Pub(v0_out, ((uint8_t *)v1_m), v2_m_len, v3_none, UINT64_C(0), v3_none, UINT64_C(0));
   return;
 }
 
 /* Flow function ssh_version_line */
 uint64_t ssh_version_line(const uint8_t *restrict v0_b, uint64_t v1_b_len) {
   uint64_t v2_call = 0;
-  v2_call = clv_f242_ssh__versionLine(((uint8_t *)v0_b), v1_b_len);
+  v2_call = clv_f241_ssh__versionLine(((uint8_t *)v0_b), v1_b_len);
   return v2_call;
 }
 
 /* Flow function ssh_name_list_ok */
 bool ssh_name_list_ok(const uint8_t *restrict v0_b, uint64_t v1_b_len) {
-  bool v2_call = 0;
-  uint64_t v10_t = 0;
-  bool v11_t = 0;
-  bool v16_call = 0;
-  { /* block opt_inline_3_exit */
-    v10_t = v1_b_len - UINT64_C(0);
-    v11_t = v1_b_len > v10_t;
-    if (v11_t) {
-      v2_call = 0u;
-      goto L0_opt_inline_3_exit;
+  uint8_t *v2_first = 0;
+  bool v3_call = 0;
+  uint64_t v12_t = 0;
+  bool v13_t = 0;
+  bool v18_call = 0;
+  _Alignas(8) uint8_t clv_stack0[128];
+  __builtin_memset(clv_stack0, 0, 128);
+  v2_first = clv_stack0;
+  __builtin_memset(v2_first, 0, 128);
+  { /* block opt_inline_4_exit */
+    v12_t = v1_b_len - UINT64_C(0);
+    v13_t = v1_b_len > v12_t;
+    if (v13_t) {
+      v3_call = 0u;
+      goto L0_opt_inline_4_exit;
     }
-    v16_call = clv_f239_ssh__wire__namesOk(((uint8_t *)v0_b), v1_b_len);
-    v2_call = v16_call;
-    goto L0_opt_inline_3_exit;
+    v18_call = clv_f240_ssh__wire__scanNames(((uint8_t *)v0_b), v1_b_len, v2_first);
+    v3_call = v18_call;
+    goto L0_opt_inline_4_exit;
   }
-  L0_opt_inline_3_exit:;
-  return v2_call;
+  L0_opt_inline_4_exit:;
+  return v3_call;
 }
 
 /* Flow function ssh_put_mpint */
 uint64_t ssh_put_mpint(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_m, uint64_t v3_m_len) {
   uint64_t v4_call = 0;
-  v4_call = clv_f237_ssh__putMpint(v0_out, v1_out_len, UINT64_C(0), ((uint8_t *)v2_m), v3_m_len);
+  v4_call = clv_f238_ssh__putMpint(v0_out, v1_out_len, UINT64_C(0), ((uint8_t *)v2_m), v3_m_len);
   return v4_call;
 }
 
@@ -9104,9 +8754,9 @@ uint64_t ssh_put_mpint_u64(uint8_t *restrict v0_out, uint64_t v1_out_len, uint64
   uint8_t v183_t = 0;
   uint64_t v184_t = 0;
   { /* block opt_inline_4_exit */
-    v8_call = clv_f234_ssh__mp64Len(v2_x);
+    v8_call = clv_f235_ssh__mp64Len(v2_x);
     { /* block opt_inline_65_exit */
-      v69_call = clv_f221_ssh__isErr(UINT64_C(0));
+      v69_call = clv_f222_ssh__isErr(UINT64_C(0));
       if (v69_call) {
         v70_or = 1u;
       } else {
@@ -9136,9 +8786,9 @@ uint64_t ssh_put_mpint_u64(uint8_t *restrict v0_out, uint64_t v1_out_len, uint64
       v13_t = v8_call - UINT64_C(1);
       v14_t = v13_t - UINT64_C(0);
       v12_snap = v10_p;
-      v15_call = clv_f235_ssh__mp64Byte(v2_x, v14_t);
+      v15_call = clv_f236_ssh__mp64Byte(v2_x, v14_t);
       { /* block opt_inline_86_exit */
-        v90_call = clv_f221_ssh__isErr(v12_snap);
+        v90_call = clv_f222_ssh__isErr(v12_snap);
         if (v90_call) {
           v91_or = 1u;
         } else {
@@ -9164,9 +8814,9 @@ uint64_t ssh_put_mpint_u64(uint8_t *restrict v0_out, uint64_t v1_out_len, uint64
       v19_t = v8_call - UINT64_C(1);
       v20_t = v19_t - UINT64_C(1);
       v18_snap = v10_p;
-      v21_call = clv_f235_ssh__mp64Byte(v2_x, v20_t);
+      v21_call = clv_f236_ssh__mp64Byte(v2_x, v20_t);
       { /* block opt_inline_97_exit */
-        v101_call = clv_f221_ssh__isErr(v18_snap);
+        v101_call = clv_f222_ssh__isErr(v18_snap);
         if (v101_call) {
           v102_or = 1u;
         } else {
@@ -9192,9 +8842,9 @@ uint64_t ssh_put_mpint_u64(uint8_t *restrict v0_out, uint64_t v1_out_len, uint64
       v25_t = v8_call - UINT64_C(1);
       v26_t = v25_t - UINT64_C(2);
       v24_snap = v10_p;
-      v27_call = clv_f235_ssh__mp64Byte(v2_x, v26_t);
+      v27_call = clv_f236_ssh__mp64Byte(v2_x, v26_t);
       { /* block opt_inline_108_exit */
-        v112_call = clv_f221_ssh__isErr(v24_snap);
+        v112_call = clv_f222_ssh__isErr(v24_snap);
         if (v112_call) {
           v113_or = 1u;
         } else {
@@ -9220,9 +8870,9 @@ uint64_t ssh_put_mpint_u64(uint8_t *restrict v0_out, uint64_t v1_out_len, uint64
       v31_t = v8_call - UINT64_C(1);
       v32_t = v31_t - UINT64_C(3);
       v30_snap = v10_p;
-      v33_call = clv_f235_ssh__mp64Byte(v2_x, v32_t);
+      v33_call = clv_f236_ssh__mp64Byte(v2_x, v32_t);
       { /* block opt_inline_119_exit */
-        v123_call = clv_f221_ssh__isErr(v30_snap);
+        v123_call = clv_f222_ssh__isErr(v30_snap);
         if (v123_call) {
           v124_or = 1u;
         } else {
@@ -9248,9 +8898,9 @@ uint64_t ssh_put_mpint_u64(uint8_t *restrict v0_out, uint64_t v1_out_len, uint64
       v37_t = v8_call - UINT64_C(1);
       v38_t = v37_t - UINT64_C(4);
       v36_snap = v10_p;
-      v39_call = clv_f235_ssh__mp64Byte(v2_x, v38_t);
+      v39_call = clv_f236_ssh__mp64Byte(v2_x, v38_t);
       { /* block opt_inline_130_exit */
-        v134_call = clv_f221_ssh__isErr(v36_snap);
+        v134_call = clv_f222_ssh__isErr(v36_snap);
         if (v134_call) {
           v135_or = 1u;
         } else {
@@ -9276,9 +8926,9 @@ uint64_t ssh_put_mpint_u64(uint8_t *restrict v0_out, uint64_t v1_out_len, uint64
       v43_t = v8_call - UINT64_C(1);
       v44_t = v43_t - UINT64_C(5);
       v42_snap = v10_p;
-      v45_call = clv_f235_ssh__mp64Byte(v2_x, v44_t);
+      v45_call = clv_f236_ssh__mp64Byte(v2_x, v44_t);
       { /* block opt_inline_141_exit */
-        v145_call = clv_f221_ssh__isErr(v42_snap);
+        v145_call = clv_f222_ssh__isErr(v42_snap);
         if (v145_call) {
           v146_or = 1u;
         } else {
@@ -9304,9 +8954,9 @@ uint64_t ssh_put_mpint_u64(uint8_t *restrict v0_out, uint64_t v1_out_len, uint64
       v49_t = v8_call - UINT64_C(1);
       v50_t = v49_t - UINT64_C(6);
       v48_snap = v10_p;
-      v51_call = clv_f235_ssh__mp64Byte(v2_x, v50_t);
+      v51_call = clv_f236_ssh__mp64Byte(v2_x, v50_t);
       { /* block opt_inline_152_exit */
-        v156_call = clv_f221_ssh__isErr(v48_snap);
+        v156_call = clv_f222_ssh__isErr(v48_snap);
         if (v156_call) {
           v157_or = 1u;
         } else {
@@ -9332,9 +8982,9 @@ uint64_t ssh_put_mpint_u64(uint8_t *restrict v0_out, uint64_t v1_out_len, uint64
       v55_t = v8_call - UINT64_C(1);
       v56_t = v55_t - UINT64_C(7);
       v54_snap = v10_p;
-      v57_call = clv_f235_ssh__mp64Byte(v2_x, v56_t);
+      v57_call = clv_f236_ssh__mp64Byte(v2_x, v56_t);
       { /* block opt_inline_163_exit */
-        v167_call = clv_f221_ssh__isErr(v54_snap);
+        v167_call = clv_f222_ssh__isErr(v54_snap);
         if (v167_call) {
           v168_or = 1u;
         } else {
@@ -9360,9 +9010,9 @@ uint64_t ssh_put_mpint_u64(uint8_t *restrict v0_out, uint64_t v1_out_len, uint64
       v61_t = v8_call - UINT64_C(1);
       v62_t = v61_t - UINT64_C(8);
       v60_snap = v10_p;
-      v63_call = clv_f235_ssh__mp64Byte(v2_x, v62_t);
+      v63_call = clv_f236_ssh__mp64Byte(v2_x, v62_t);
       { /* block opt_inline_174_exit */
-        v178_call = clv_f221_ssh__isErr(v60_snap);
+        v178_call = clv_f222_ssh__isErr(v60_snap);
         if (v178_call) {
           v179_or = 1u;
         } else {
@@ -9500,19 +9150,19 @@ uint64_t ssh_get_mpint_u64(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint
   uint64_t v193_t = 0;
   { /* block opt_inline_4_exit */
     { /* block opt_inline_80_exit */
-      v83_call = clv_f221_ssh__isErr(UINT64_C(0));
+      v83_call = clv_f222_ssh__isErr(UINT64_C(0));
       if (v83_call) {
         v84_ite = UINT64_C(0);
       } else {
-        v85_call = clv_f226_ssh__rd32(((uint8_t *)v0_b), v1_b_len, UINT64_C(0));
-        v86_call = clv_f227_ssh__strNext(UINT64_C(0), v1_b_len, v85_call);
+        v85_call = clv_f227_ssh__rd32(((uint8_t *)v0_b), v1_b_len, UINT64_C(0));
+        v86_call = clv_f228_ssh__strNext(UINT64_C(0), v1_b_len, v85_call);
         v84_ite = v86_call;
       }
       v8_call = v84_ite;
       goto L1_opt_inline_80_exit;
     }
     L1_opt_inline_80_exit:;
-    v9_call = clv_f221_ssh__isErr(v8_call);
+    v9_call = clv_f222_ssh__isErr(v8_call);
     if (v9_call) {
       v3_call = UINT64_C(0xffffffffffffff04);
       goto L0_opt_inline_4_exit;
@@ -9558,12 +9208,12 @@ uint64_t ssh_get_mpint_u64(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint
       goto L4_opt_inline_114_exit;
     }
     L4_opt_inline_114_exit:;
-    v15_call = clv_f232_ssh__mpintOk(v10_call, v12_call, v14_call);
+    v15_call = clv_f233_ssh__mpintOk(v10_call, v12_call, v14_call);
     v16_t = !(uint32_t)v15_call;
     if (v16_t) {
       v17_or = 1u;
     } else {
-      v18_call = clv_f233_ssh__mpintNegative(v10_call, v12_call);
+      v18_call = clv_f234_ssh__mpintNegative(v10_call, v12_call);
       v17_or = v18_call;
     }
     if (v17_or) {
@@ -9604,7 +9254,7 @@ uint64_t ssh_get_mpint_u64(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint
         goto L5_opt_inline_122_exit;
       }
       L5_opt_inline_122_exit:;
-      v31_call = clv_f236_ssh__mp64Step(UINT64_C(0), v30_call);
+      v31_call = clv_f237_ssh__mp64Step(UINT64_C(0), v30_call);
       v25_x = v31_call;
     }
     v32_t = UINT64_C(1) < v10_call;
@@ -9623,7 +9273,7 @@ uint64_t ssh_get_mpint_u64(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint
       }
       L6_opt_inline_130_exit:;
       v33_snap = v25_x;
-      v37_call = clv_f236_ssh__mp64Step(v33_snap, v36_call);
+      v37_call = clv_f237_ssh__mp64Step(v33_snap, v36_call);
       v25_x = v37_call;
     }
     v38_t = UINT64_C(2) < v10_call;
@@ -9642,7 +9292,7 @@ uint64_t ssh_get_mpint_u64(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint
       }
       L7_opt_inline_138_exit:;
       v39_snap = v25_x;
-      v43_call = clv_f236_ssh__mp64Step(v39_snap, v42_call);
+      v43_call = clv_f237_ssh__mp64Step(v39_snap, v42_call);
       v25_x = v43_call;
     }
     v44_t = UINT64_C(3) < v10_call;
@@ -9661,7 +9311,7 @@ uint64_t ssh_get_mpint_u64(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint
       }
       L8_opt_inline_146_exit:;
       v45_snap = v25_x;
-      v49_call = clv_f236_ssh__mp64Step(v45_snap, v48_call);
+      v49_call = clv_f237_ssh__mp64Step(v45_snap, v48_call);
       v25_x = v49_call;
     }
     v50_t = UINT64_C(4) < v10_call;
@@ -9680,7 +9330,7 @@ uint64_t ssh_get_mpint_u64(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint
       }
       L9_opt_inline_154_exit:;
       v51_snap = v25_x;
-      v55_call = clv_f236_ssh__mp64Step(v51_snap, v54_call);
+      v55_call = clv_f237_ssh__mp64Step(v51_snap, v54_call);
       v25_x = v55_call;
     }
     v56_t = UINT64_C(5) < v10_call;
@@ -9699,7 +9349,7 @@ uint64_t ssh_get_mpint_u64(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint
       }
       L10_opt_inline_162_exit:;
       v57_snap = v25_x;
-      v61_call = clv_f236_ssh__mp64Step(v57_snap, v60_call);
+      v61_call = clv_f237_ssh__mp64Step(v57_snap, v60_call);
       v25_x = v61_call;
     }
     v62_t = UINT64_C(6) < v10_call;
@@ -9718,7 +9368,7 @@ uint64_t ssh_get_mpint_u64(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint
       }
       L11_opt_inline_170_exit:;
       v63_snap = v25_x;
-      v67_call = clv_f236_ssh__mp64Step(v63_snap, v66_call);
+      v67_call = clv_f237_ssh__mp64Step(v63_snap, v66_call);
       v25_x = v67_call;
     }
     v68_t = UINT64_C(7) < v10_call;
@@ -9737,7 +9387,7 @@ uint64_t ssh_get_mpint_u64(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint
       }
       L12_opt_inline_178_exit:;
       v69_snap = v25_x;
-      v73_call = clv_f236_ssh__mp64Step(v69_snap, v72_call);
+      v73_call = clv_f237_ssh__mp64Step(v69_snap, v72_call);
       v25_x = v73_call;
     }
     v74_t = UINT64_C(8) < v10_call;
@@ -9756,7 +9406,7 @@ uint64_t ssh_get_mpint_u64(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint
       }
       L13_opt_inline_186_exit:;
       v75_snap = v25_x;
-      v79_call = clv_f236_ssh__mp64Step(v75_snap, v78_call);
+      v79_call = clv_f237_ssh__mp64Step(v75_snap, v78_call);
       v25_x = v79_call;
     }
     clv_st64(v2_v, v25_x);
@@ -9797,19 +9447,19 @@ uint64_t ssh_check_mpint(const uint8_t *restrict v0_b, uint64_t v1_b_len) {
   uint64_t v56_t = 0;
   { /* block opt_inline_3_exit */
     { /* block opt_inline_15_exit */
-      v18_call = clv_f221_ssh__isErr(UINT64_C(0));
+      v18_call = clv_f222_ssh__isErr(UINT64_C(0));
       if (v18_call) {
         v19_ite = UINT64_C(0);
       } else {
-        v20_call = clv_f226_ssh__rd32(((uint8_t *)v0_b), v1_b_len, UINT64_C(0));
-        v21_call = clv_f227_ssh__strNext(UINT64_C(0), v1_b_len, v20_call);
+        v20_call = clv_f227_ssh__rd32(((uint8_t *)v0_b), v1_b_len, UINT64_C(0));
+        v21_call = clv_f228_ssh__strNext(UINT64_C(0), v1_b_len, v20_call);
         v19_ite = v21_call;
       }
       v6_call = v19_ite;
       goto L1_opt_inline_15_exit;
     }
     L1_opt_inline_15_exit:;
-    v7_call = clv_f221_ssh__isErr(v6_call);
+    v7_call = clv_f222_ssh__isErr(v6_call);
     if (v7_call) {
       v2_call = v6_call;
       goto L0_opt_inline_3_exit;
@@ -9855,7 +9505,7 @@ uint64_t ssh_check_mpint(const uint8_t *restrict v0_b, uint64_t v1_b_len) {
       goto L4_opt_inline_49_exit;
     }
     L4_opt_inline_49_exit:;
-    v13_call = clv_f232_ssh__mpintOk(v8_call, v10_call, v12_call);
+    v13_call = clv_f233_ssh__mpintOk(v8_call, v10_call, v12_call);
     v14_t = !(uint32_t)v13_call;
     if (v14_t) {
       v2_call = UINT64_C(0xffffffffffffff04);
@@ -9871,7 +9521,7 @@ uint64_t ssh_check_mpint(const uint8_t *restrict v0_b, uint64_t v1_b_len) {
 /* Flow function ssh_mpint_secret */
 uint64_t ssh_mpint_secret(uint8_t *restrict v0_out, const uint8_t *restrict v1_k) {
   uint64_t v2_call = 0;
-  v2_call = clv_f238_ssh__mpintSecret(v0_out, ((uint8_t *)v1_k));
+  v2_call = clv_f239_ssh__mpintSecret(v0_out, ((uint8_t *)v1_k));
   return v2_call;
 }
 
@@ -20173,7 +19823,7 @@ uint64_t clv_f73_ssh__auth_chan__authPrefix(uint8_t *restrict v0_o, uint64_t v1_
   __builtin_memset(clv_stack0, 0, 51);
   v19_b = clv_stack0;
   { /* block opt_inline_21_exit */
-    v25_call = clv_f221_ssh__isErr(v2_at);
+    v25_call = clv_f222_ssh__isErr(v2_at);
     if (v25_call) {
       v26_or = 1u;
     } else {
@@ -20194,7 +19844,7 @@ uint64_t clv_f73_ssh__auth_chan__authPrefix(uint8_t *restrict v0_o, uint64_t v1_
   v34_at = v8_p;
   { /* block opt_inline_32_exit */
     { /* block opt_inline_39_exit */
-      v43_call = clv_f221_ssh__isErr(v34_at);
+      v43_call = clv_f222_ssh__isErr(v34_at);
       if (v43_call) {
         v44_or = 1u;
       } else {
@@ -20223,7 +19873,7 @@ uint64_t clv_f73_ssh__auth_chan__authPrefix(uint8_t *restrict v0_o, uint64_t v1_
     L2_opt_inline_39_exit:;
     v62_at = v37_call;
     { /* block opt_inline_60_exit */
-      v65_call = clv_f221_ssh__isErr(v62_at);
+      v65_call = clv_f222_ssh__isErr(v62_at);
       if (v65_call) {
         v66_or = 1u;
       } else {
@@ -20256,7 +19906,7 @@ uint64_t clv_f73_ssh__auth_chan__authPrefix(uint8_t *restrict v0_o, uint64_t v1_
   v80_at = v8_p;
   { /* block opt_inline_78_exit */
     { /* block opt_inline_85_exit */
-      v89_call = clv_f221_ssh__isErr(v80_at);
+      v89_call = clv_f222_ssh__isErr(v80_at);
       if (v89_call) {
         v90_or = 1u;
       } else {
@@ -20283,7 +19933,7 @@ uint64_t clv_f73_ssh__auth_chan__authPrefix(uint8_t *restrict v0_o, uint64_t v1_
     L5_opt_inline_85_exit:;
     v108_at = v83_call;
     { /* block opt_inline_106_exit */
-      v111_call = clv_f221_ssh__isErr(v108_at);
+      v111_call = clv_f222_ssh__isErr(v108_at);
       if (v111_call) {
         v112_or = 1u;
       } else {
@@ -20316,7 +19966,7 @@ uint64_t clv_f73_ssh__auth_chan__authPrefix(uint8_t *restrict v0_o, uint64_t v1_
   v126_at = v8_p;
   { /* block opt_inline_124_exit */
     { /* block opt_inline_131_exit */
-      v135_call = clv_f221_ssh__isErr(v126_at);
+      v135_call = clv_f222_ssh__isErr(v126_at);
       if (v135_call) {
         v136_or = 1u;
       } else {
@@ -20343,7 +19993,7 @@ uint64_t clv_f73_ssh__auth_chan__authPrefix(uint8_t *restrict v0_o, uint64_t v1_
     L8_opt_inline_131_exit:;
     v154_at = v129_call;
     { /* block opt_inline_152_exit */
-      v157_call = clv_f221_ssh__isErr(v154_at);
+      v157_call = clv_f222_ssh__isErr(v154_at);
       if (v157_call) {
         v158_or = 1u;
       } else {
@@ -20381,7 +20031,7 @@ uint64_t clv_f73_ssh__auth_chan__authPrefix(uint8_t *restrict v0_o, uint64_t v1_
   }
   v173_v = v15_ite;
   { /* block opt_inline_170_exit */
-    v174_call = clv_f221_ssh__isErr(v14_snap);
+    v174_call = clv_f222_ssh__isErr(v14_snap);
     if (v174_call) {
       v175_or = 1u;
     } else {
@@ -20404,7 +20054,7 @@ uint64_t clv_f73_ssh__auth_chan__authPrefix(uint8_t *restrict v0_o, uint64_t v1_
   v183_at = v8_p;
   { /* block opt_inline_181_exit */
     { /* block opt_inline_188_exit */
-      v192_call = clv_f221_ssh__isErr(v183_at);
+      v192_call = clv_f222_ssh__isErr(v183_at);
       if (v192_call) {
         v193_or = 1u;
       } else {
@@ -20431,7 +20081,7 @@ uint64_t clv_f73_ssh__auth_chan__authPrefix(uint8_t *restrict v0_o, uint64_t v1_
     L12_opt_inline_188_exit:;
     v211_at = v186_call;
     { /* block opt_inline_209_exit */
-      v214_call = clv_f221_ssh__isErr(v211_at);
+      v214_call = clv_f222_ssh__isErr(v211_at);
       if (v214_call) {
         v215_or = 1u;
       } else {
@@ -20475,7 +20125,7 @@ uint64_t clv_f73_ssh__auth_chan__authPrefix(uint8_t *restrict v0_o, uint64_t v1_
   v238_at = v8_p;
   { /* block opt_inline_236_exit */
     { /* block opt_inline_243_exit */
-      v247_call = clv_f221_ssh__isErr(v238_at);
+      v247_call = clv_f222_ssh__isErr(v238_at);
       if (v247_call) {
         v248_or = 1u;
       } else {
@@ -20502,7 +20152,7 @@ uint64_t clv_f73_ssh__auth_chan__authPrefix(uint8_t *restrict v0_o, uint64_t v1_
     L16_opt_inline_243_exit:;
     v266_at = v241_call;
     { /* block opt_inline_264_exit */
-      v269_call = clv_f221_ssh__isErr(v266_at);
+      v269_call = clv_f222_ssh__isErr(v266_at);
       if (v269_call) {
         v270_or = 1u;
       } else {
@@ -20610,11 +20260,11 @@ uint64_t clv_f74_ssh__authSign(uint8_t *restrict v0_out, uint64_t v1_out_len, co
     return UINT64_C(0xffffffffffffff01);
   }
   __builtin_memset(v7_pk, 0, 32);
-  clv_f215_ssh__ed25519PublicKey(v7_pk, ((uint8_t *)v3_seed));
+  clv_f216_ssh__ed25519PublicKey(v7_pk, ((uint8_t *)v3_seed));
   __builtin_memset(v8_t, 0, 512);
   { /* block opt_inline_28_exit */
     { /* block opt_inline_35_exit */
-      v39_call = clv_f221_ssh__isErr(UINT64_C(0));
+      v39_call = clv_f222_ssh__isErr(UINT64_C(0));
       if (v39_call) {
         v40_or = 1u;
       } else {
@@ -20636,7 +20286,7 @@ uint64_t clv_f74_ssh__authSign(uint8_t *restrict v0_out, uint64_t v1_out_len, co
     L1_opt_inline_35_exit:;
     v58_at = v33_call;
     { /* block opt_inline_56_exit */
-      v61_call = clv_f221_ssh__isErr(v58_at);
+      v61_call = clv_f222_ssh__isErr(v58_at);
       if (v61_call) {
         v62_or = 1u;
       } else {
@@ -20677,7 +20327,7 @@ uint64_t clv_f74_ssh__authSign(uint8_t *restrict v0_out, uint64_t v1_out_len, co
     return UINT64_C(0xffffffffffffff02);
   }
   __builtin_memset(v14_sig, 0, 64);
-  clv_f217_ssh__ed25519Sign(v14_sig, ((uint8_t *)v3_seed), v7_pk, v8_t, v10_call);
+  clv_f218_ssh__ed25519Sign(v14_sig, ((uint8_t *)v3_seed), v7_pk, v8_t, v10_call);
   { /* block opt_inline_74_exit */
     v78_ssh__N_ED25519 = (uint8_t *)clv_d22_ssh__N_ED25519;
     clv_st32(v19_sb, 0xb000000u);
@@ -20692,7 +20342,7 @@ uint64_t clv_f74_ssh__authSign(uint8_t *restrict v0_out, uint64_t v1_out_len, co
   v21_t = v10_call - UINT64_C(36);
   v25_p = v8_t + 36u;
   { /* block opt_inline_83_exit */
-    v88_call = clv_f221_ssh__isErr(UINT64_C(0));
+    v88_call = clv_f222_ssh__isErr(UINT64_C(0));
     if (v88_call) {
       v89_or = 1u;
     } else {
@@ -20718,7 +20368,7 @@ uint64_t clv_f74_ssh__authSign(uint8_t *restrict v0_out, uint64_t v1_out_len, co
   v103_at = v26_call;
   { /* block opt_inline_101_exit */
     { /* block opt_inline_108_exit */
-      v112_call = clv_f221_ssh__isErr(v103_at);
+      v112_call = clv_f222_ssh__isErr(v103_at);
       if (v112_call) {
         v113_or = 1u;
       } else {
@@ -20745,7 +20395,7 @@ uint64_t clv_f74_ssh__authSign(uint8_t *restrict v0_out, uint64_t v1_out_len, co
     L6_opt_inline_108_exit:;
     v131_at = v106_call;
     { /* block opt_inline_129_exit */
-      v134_call = clv_f221_ssh__isErr(v131_at);
+      v134_call = clv_f222_ssh__isErr(v131_at);
       if (v134_call) {
         v135_or = 1u;
       } else {
@@ -21467,19 +21117,19 @@ uint64_t clv_f75_ssh__authRead(const uint8_t *restrict v0_m, uint64_t v1_m_len, 
   clv_st64(v4_ev + 16u, v13_call);
   { /* block opt_inline_418_exit */
     { /* block opt_inline_430_exit */
-      v433_call = clv_f221_ssh__isErr(v420_at);
+      v433_call = clv_f222_ssh__isErr(v420_at);
       if (v433_call) {
         v434_ite = v420_at;
       } else {
-        v435_call = clv_f226_ssh__rd32(((uint8_t *)v0_m), v1_m_len, v420_at);
-        v436_call = clv_f227_ssh__strNext(v420_at, v1_m_len, v435_call);
+        v435_call = clv_f227_ssh__rd32(((uint8_t *)v0_m), v1_m_len, v420_at);
+        v436_call = clv_f228_ssh__strNext(v420_at, v1_m_len, v435_call);
         v434_ite = v436_call;
       }
       v423_call = v434_ite;
       goto L18_opt_inline_430_exit;
     }
     L18_opt_inline_430_exit:;
-    v424_call = clv_f221_ssh__isErr(v423_call);
+    v424_call = clv_f222_ssh__isErr(v423_call);
     v425_t = !(uint32_t)v424_call;
     if (v425_t) {
       v427_t = v420_at + UINT64_C(4);
@@ -21505,7 +21155,7 @@ uint64_t clv_f75_ssh__authRead(const uint8_t *restrict v0_m, uint64_t v1_m_len, 
         goto L19_opt_inline_437_exit;
       }
       L19_opt_inline_437_exit:;
-      v429_call = clv_f229_ssh__bytesAre(((uint8_t *)v0_m), v1_m_len, v427_t, v428_call, v14_ssh__N_CONNECTION, UINT64_C(14));
+      v429_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_m), v1_m_len, v427_t, v428_call, v14_ssh__N_CONNECTION, UINT64_C(14));
       v426_and = v429_call;
     } else {
       v426_and = 0u;
@@ -21523,19 +21173,19 @@ uint64_t clv_f75_ssh__authRead(const uint8_t *restrict v0_m, uint64_t v1_m_len, 
   v458_at = v10_call;
   { /* block opt_inline_456_exit */
     { /* block opt_inline_468_exit */
-      v471_call = clv_f221_ssh__isErr(v458_at);
+      v471_call = clv_f222_ssh__isErr(v458_at);
       if (v471_call) {
         v472_ite = v458_at;
       } else {
-        v473_call = clv_f226_ssh__rd32(((uint8_t *)v0_m), v1_m_len, v458_at);
-        v474_call = clv_f227_ssh__strNext(v458_at, v1_m_len, v473_call);
+        v473_call = clv_f227_ssh__rd32(((uint8_t *)v0_m), v1_m_len, v458_at);
+        v474_call = clv_f228_ssh__strNext(v458_at, v1_m_len, v473_call);
         v472_ite = v474_call;
       }
       v461_call = v472_ite;
       goto L21_opt_inline_468_exit;
     }
     L21_opt_inline_468_exit:;
-    v462_call = clv_f221_ssh__isErr(v461_call);
+    v462_call = clv_f222_ssh__isErr(v461_call);
     v463_t = !(uint32_t)v462_call;
     if (v463_t) {
       { /* block opt_inline_475_exit */
@@ -21561,7 +21211,7 @@ uint64_t clv_f75_ssh__authRead(const uint8_t *restrict v0_m, uint64_t v1_m_len, 
       }
       L22_opt_inline_475_exit:;
       v465_t = v458_at + UINT64_C(4);
-      v467_call = clv_f229_ssh__bytesAre(((uint8_t *)v0_m), v1_m_len, v465_t, v466_call, v17_ssh__N_PUBLICKEY, UINT64_C(9));
+      v467_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_m), v1_m_len, v465_t, v466_call, v17_ssh__N_PUBLICKEY, UINT64_C(9));
       v464_and = v467_call;
     } else {
       v464_and = 0u;
@@ -21743,19 +21393,19 @@ uint64_t clv_f75_ssh__authRead(const uint8_t *restrict v0_m, uint64_t v1_m_len, 
   }
   { /* block opt_inline_494_exit */
     { /* block opt_inline_506_exit */
-      v509_call = clv_f221_ssh__isErr(v26_t);
+      v509_call = clv_f222_ssh__isErr(v26_t);
       if (v509_call) {
         v510_ite = v26_t;
       } else {
-        v511_call = clv_f226_ssh__rd32(((uint8_t *)v0_m), v1_m_len, v26_t);
-        v512_call = clv_f227_ssh__strNext(v26_t, v1_m_len, v511_call);
+        v511_call = clv_f227_ssh__rd32(((uint8_t *)v0_m), v1_m_len, v26_t);
+        v512_call = clv_f228_ssh__strNext(v26_t, v1_m_len, v511_call);
         v510_ite = v512_call;
       }
       v499_call = v510_ite;
       goto L34_opt_inline_506_exit;
     }
     L34_opt_inline_506_exit:;
-    v500_call = clv_f221_ssh__isErr(v499_call);
+    v500_call = clv_f222_ssh__isErr(v499_call);
     v501_t = !(uint32_t)v500_call;
     if (v501_t) {
       { /* block opt_inline_513_exit */
@@ -21781,7 +21431,7 @@ uint64_t clv_f75_ssh__authRead(const uint8_t *restrict v0_m, uint64_t v1_m_len, 
       }
       L35_opt_inline_513_exit:;
       v503_t = v26_t + UINT64_C(4);
-      v505_call = clv_f229_ssh__bytesAre(((uint8_t *)v0_m), v1_m_len, v503_t, v504_call, v30_ssh__N_ED25519, UINT64_C(11));
+      v505_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_m), v1_m_len, v503_t, v504_call, v30_ssh__N_ED25519, UINT64_C(11));
       v502_and = v505_call;
     } else {
       v502_and = 0u;
@@ -21838,13 +21488,13 @@ uint64_t clv_f75_ssh__authRead(const uint8_t *restrict v0_m, uint64_t v1_m_len, 
     }
     if (v539_and) {
       { /* block opt_inline_550_exit */
-        v555_call = clv_f228_ssh__rdStr(((uint8_t *)v0_m), v1_m_len, v33_t);
-        v556_call = clv_f221_ssh__isErr(v555_call);
+        v555_call = clv_f229_ssh__rdStr(((uint8_t *)v0_m), v1_m_len, v33_t);
+        v556_call = clv_f222_ssh__isErr(v555_call);
         v557_t = !(uint32_t)v556_call;
         if (v557_t) {
           v559_t = v33_t + UINT64_C(4);
-          v560_call = clv_f226_ssh__rd32(((uint8_t *)v0_m), v1_m_len, v33_t);
-          v561_call = clv_f229_ssh__bytesAre(((uint8_t *)v0_m), v1_m_len, v559_t, v560_call, v544_ssh__N_ED25519, UINT64_C(11));
+          v560_call = clv_f227_ssh__rd32(((uint8_t *)v0_m), v1_m_len, v33_t);
+          v561_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_m), v1_m_len, v559_t, v560_call, v544_ssh__N_ED25519, UINT64_C(11));
           v558_and = v561_call;
         } else {
           v558_and = 0u;
@@ -22043,13 +21693,13 @@ uint64_t clv_f75_ssh__authRead(const uint8_t *restrict v0_m, uint64_t v1_m_len, 
       }
       if (v588_and) {
         { /* block opt_inline_599_exit */
-          v604_call = clv_f228_ssh__rdStr(((uint8_t *)v0_m), v1_m_len, v54_t);
-          v605_call = clv_f221_ssh__isErr(v604_call);
+          v604_call = clv_f229_ssh__rdStr(((uint8_t *)v0_m), v1_m_len, v54_t);
+          v605_call = clv_f222_ssh__isErr(v604_call);
           v606_t = !(uint32_t)v605_call;
           if (v606_t) {
             v608_t = v54_t + UINT64_C(4);
-            v609_call = clv_f226_ssh__rd32(((uint8_t *)v0_m), v1_m_len, v54_t);
-            v610_call = clv_f229_ssh__bytesAre(((uint8_t *)v0_m), v1_m_len, v608_t, v609_call, v593_ssh__N_ED25519, UINT64_C(11));
+            v609_call = clv_f227_ssh__rd32(((uint8_t *)v0_m), v1_m_len, v54_t);
+            v610_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_m), v1_m_len, v608_t, v609_call, v593_ssh__N_ED25519, UINT64_C(11));
             v607_and = v610_call;
           } else {
             v607_and = 0u;
@@ -22109,7 +21759,7 @@ uint64_t clv_f75_ssh__authRead(const uint8_t *restrict v0_m, uint64_t v1_m_len, 
   __builtin_memset(v60_t, 0, 512);
   { /* block opt_inline_630_exit */
     { /* block opt_inline_637_exit */
-      v641_call = clv_f221_ssh__isErr(UINT64_C(0));
+      v641_call = clv_f222_ssh__isErr(UINT64_C(0));
       if (v641_call) {
         v642_or = 1u;
       } else {
@@ -22131,7 +21781,7 @@ uint64_t clv_f75_ssh__authRead(const uint8_t *restrict v0_m, uint64_t v1_m_len, 
     L50_opt_inline_637_exit:;
     v660_at = v635_call;
     { /* block opt_inline_658_exit */
-      v663_call = clv_f221_ssh__isErr(v660_at);
+      v663_call = clv_f222_ssh__isErr(v660_at);
       if (v663_call) {
         v664_or = 1u;
       } else {
@@ -22173,7 +21823,7 @@ uint64_t clv_f75_ssh__authRead(const uint8_t *restrict v0_m, uint64_t v1_m_len, 
   v678_at = v61_call;
   v680_s_len = v28_call;
   { /* block opt_inline_676_exit */
-    v681_call = clv_f221_ssh__isErr(v678_at);
+    v681_call = clv_f222_ssh__isErr(v678_at);
     if (v681_call) {
       v682_or = 1u;
     } else {
@@ -22217,7 +21867,7 @@ uint64_t clv_f75_ssh__authRead(const uint8_t *restrict v0_m, uint64_t v1_m_len, 
   v697_msg_len = v69_call;
   { size_t clv_n = (size_t)UINT64_C(64); if (clv_n > 0) __builtin_memcpy(v71_sb, ((uint8_t *)v0_m) + (size_t)v76_t, clv_n); }
   { /* block opt_inline_694_exit */
-    v698_call = clv_f113_ssh__ed25519__edVerifyEncoded(v3_pk, v71_sb, v60_t, v697_msg_len, 1u);
+    v698_call = clv_f114_ssh__ed25519__edVerifyEncoded(v3_pk, v71_sb, v60_t, v697_msg_len, 1u);
     v85_call = v698_call;
     goto L53_opt_inline_694_exit;
   }
@@ -24436,32 +24086,27 @@ uint64_t clv_f84_ssh__chWord(uint64_t v0_id, uint64_t v1_f) {
 
 /* Flow function ssh__auth_chan__cg */
 uint64_t clv_f85_ssh__auth_chan__cg(const uint8_t *restrict v0_st, uint64_t v1_id, uint64_t v2_f) {
-  uint8_t *v3_cpy = 0;
-  uint64_t v4_call = 0;
-  uint64_t v5_t = 0;
-  uint64_t v6_ld = 0;
+  uint64_t v3_call = 0;
+  uint64_t v4_t = 0;
+  uint64_t v5_ld = 0;
+  uint64_t v8_t = 0;
   uint64_t v9_t = 0;
   uint64_t v10_t = 0;
   uint64_t v11_t = 0;
   uint64_t v12_t = 0;
-  uint64_t v13_t = 0;
-  _Alignas(8) uint8_t clv_stack0[2048];
-  __builtin_memset(clv_stack0, 0, 2048);
-  v3_cpy = clv_stack0;
-  __builtin_memmove(v3_cpy, ((uint8_t *)v0_st), 2048);
-  { /* block inl_7_exit */
-    v9_t = v1_id & UINT64_C(15);
-    v12_t = v2_f & UINT64_C(7);
-    v10_t = v9_t * UINT64_C(8);
-    v11_t = UINT64_C(64) + v10_t;
-    v13_t = v11_t + v12_t;
-    v4_call = v13_t;
-    goto L0_inl_7_exit;
+  { /* block inl_6_exit */
+    v8_t = v1_id & UINT64_C(15);
+    v11_t = v2_f & UINT64_C(7);
+    v9_t = v8_t * UINT64_C(8);
+    v10_t = UINT64_C(64) + v9_t;
+    v12_t = v10_t + v11_t;
+    v3_call = v12_t;
+    goto L0_inl_6_exit;
   }
-  L0_inl_7_exit:;
-  v5_t = v4_call & UINT64_C(255);
-  v6_ld = clv_ld64(v3_cpy + (size_t)v5_t * 8u);
-  return v6_ld;
+  L0_inl_6_exit:;
+  v4_t = v3_call & UINT64_C(255);
+  v5_ld = clv_ld64(((uint8_t *)v0_st) + (size_t)v4_t * 8u);
+  return v5_ld;
 }
 
 /* Flow function ssh__auth_chan__cs */
@@ -24488,8 +24133,123 @@ void clv_f86_ssh__auth_chan__cs(uint8_t *restrict v0_st, uint64_t v1_id, uint64_
   return;
 }
 
+/* Flow function ssh__chanInfo */
+void clv_f87_ssh__chanInfo(const uint8_t *restrict v0_st, uint64_t v1_id, uint8_t *restrict v2_v) {
+  uint64_t v3_fill = 0;
+  bool v4_t = 0;
+  bool v5_t = 0;
+  uint64_t v6_call = 0;
+  uint64_t v7_call = 0;
+  uint64_t v8_call = 0;
+  uint64_t v9_call = 0;
+  uint64_t v10_call = 0;
+  uint64_t v11_call = 0;
+  uint64_t v12_call = 0;
+  uint64_t v16_call = 0;
+  uint64_t v17_t = 0;
+  uint64_t v18_ld = 0;
+  uint64_t v22_call = 0;
+  uint64_t v23_t = 0;
+  uint64_t v24_ld = 0;
+  uint64_t v28_call = 0;
+  uint64_t v29_t = 0;
+  uint64_t v30_ld = 0;
+  uint64_t v34_call = 0;
+  uint64_t v35_t = 0;
+  uint64_t v36_ld = 0;
+  uint64_t v40_call = 0;
+  uint64_t v41_t = 0;
+  uint64_t v42_ld = 0;
+  uint64_t v46_call = 0;
+  uint64_t v47_t = 0;
+  uint64_t v48_ld = 0;
+  uint64_t v52_call = 0;
+  uint64_t v53_t = 0;
+  uint64_t v54_ld = 0;
+  v3_fill = UINT64_C(0);
+  { /* block fill_end0 */
+    L1_fill1:; /* loop fill1 */
+    {
+      v4_t = v3_fill >= UINT64_C(8);
+      if (v4_t) goto L0_fill_end0;
+      clv_st64(v2_v + (size_t)v3_fill * 8u, UINT64_C(0));
+      v3_fill = v3_fill + UINT64_C(1);
+      goto L1_fill1;
+    }
+  }
+  L0_fill_end0:;
+  v5_t = v1_id >= UINT64_C(16);
+  if (v5_t) {
+    return;
+  }
+  { /* block opt_inline_13_exit */
+    v16_call = clv_f84_ssh__chWord(v1_id, UINT64_C(2));
+    v17_t = v16_call & UINT64_C(255);
+    v18_ld = clv_ld64(((uint8_t *)v0_st) + (size_t)v17_t * 8u);
+    v6_call = v18_ld;
+    goto L2_opt_inline_13_exit;
+  }
+  L2_opt_inline_13_exit:;
+  clv_st64(v2_v, v6_call);
+  { /* block opt_inline_19_exit */
+    v22_call = clv_f84_ssh__chWord(v1_id, UINT64_C(3));
+    v23_t = v22_call & UINT64_C(255);
+    v24_ld = clv_ld64(((uint8_t *)v0_st) + (size_t)v23_t * 8u);
+    v7_call = v24_ld;
+    goto L3_opt_inline_19_exit;
+  }
+  L3_opt_inline_19_exit:;
+  clv_st64(v2_v + 8u, v7_call);
+  { /* block opt_inline_25_exit */
+    v28_call = clv_f84_ssh__chWord(v1_id, UINT64_C(4));
+    v29_t = v28_call & UINT64_C(255);
+    v30_ld = clv_ld64(((uint8_t *)v0_st) + (size_t)v29_t * 8u);
+    v8_call = v30_ld;
+    goto L4_opt_inline_25_exit;
+  }
+  L4_opt_inline_25_exit:;
+  clv_st64(v2_v + 16u, v8_call);
+  { /* block opt_inline_31_exit */
+    v34_call = clv_f84_ssh__chWord(v1_id, UINT64_C(5));
+    v35_t = v34_call & UINT64_C(255);
+    v36_ld = clv_ld64(((uint8_t *)v0_st) + (size_t)v35_t * 8u);
+    v9_call = v36_ld;
+    goto L5_opt_inline_31_exit;
+  }
+  L5_opt_inline_31_exit:;
+  clv_st64(v2_v + 24u, v9_call);
+  { /* block opt_inline_37_exit */
+    v40_call = clv_f84_ssh__chWord(v1_id, UINT64_C(0));
+    v41_t = v40_call & UINT64_C(255);
+    v42_ld = clv_ld64(((uint8_t *)v0_st) + (size_t)v41_t * 8u);
+    v10_call = v42_ld;
+    goto L6_opt_inline_37_exit;
+  }
+  L6_opt_inline_37_exit:;
+  clv_st64(v2_v + 32u, v10_call);
+  { /* block opt_inline_43_exit */
+    v46_call = clv_f84_ssh__chWord(v1_id, UINT64_C(6));
+    v47_t = v46_call & UINT64_C(255);
+    v48_ld = clv_ld64(((uint8_t *)v0_st) + (size_t)v47_t * 8u);
+    v11_call = v48_ld;
+    goto L7_opt_inline_43_exit;
+  }
+  L7_opt_inline_43_exit:;
+  clv_st64(v2_v + 40u, v11_call);
+  { /* block opt_inline_49_exit */
+    v52_call = clv_f84_ssh__chWord(v1_id, UINT64_C(1));
+    v53_t = v52_call & UINT64_C(255);
+    v54_ld = clv_ld64(((uint8_t *)v0_st) + (size_t)v53_t * 8u);
+    v12_call = v54_ld;
+    goto L8_opt_inline_49_exit;
+  }
+  L8_opt_inline_49_exit:;
+  clv_st64(v2_v + 48u, v12_call);
+  return;
+}
+
 /* Flow function ssh__chanIn */
-uint64_t clv_f87_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1_m, uint64_t v2_m_len, uint8_t *restrict v3_ev) {
+uint64_t clv_f88_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1_m, uint64_t v2_m_len, uint8_t *restrict v3_ev) {
   uint64_t v4_fill = 0;
   bool v5_t = 0;
   uint64_t v6_call = 0;
@@ -24587,491 +24347,419 @@ uint64_t clv_f87_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1
   uint8_t *v112_p = 0;
   uint32_t v113_bsw = 0;
   uint64_t v114_t = 0;
-  uint64_t v116_id = 0;
-  uint8_t *v118_cpy = 0;
-  uint64_t v119_call = 0;
-  uint64_t v120_t = 0;
-  uint64_t v121_ld = 0;
-  uint64_t v124_t = 0;
-  uint64_t v125_t = 0;
-  uint64_t v126_t = 0;
-  uint64_t v128_t = 0;
-  bool v132_call = 0;
-  uint64_t v133_ite = 0;
-  uint64_t v134_call = 0;
-  uint64_t v135_call = 0;
-  bool v141_t = 0;
-  bool v142_and = 0;
-  uint64_t v144_t = 0;
-  bool v145_t = 0;
-  uint64_t v146_ite = 0;
-  uint32_t v153_ld = 0;
-  uint8_t *v154_p = 0;
-  uint32_t v155_bsw = 0;
+  bool v118_call = 0;
+  uint64_t v119_ite = 0;
+  uint64_t v120_call = 0;
+  uint64_t v121_call = 0;
+  bool v127_t = 0;
+  bool v128_and = 0;
+  uint64_t v130_t = 0;
+  bool v131_t = 0;
+  uint64_t v132_ite = 0;
+  uint32_t v139_ld = 0;
+  uint8_t *v140_p = 0;
+  uint32_t v141_bsw = 0;
+  uint64_t v142_t = 0;
+  uint64_t v145_n = 0;
+  bool v146_t = 0;
+  bool v147_and = 0;
+  uint64_t v148_t = 0;
+  bool v149_t = 0;
+  bool v150_and = 0;
+  uint64_t v151_t = 0;
+  uint64_t v152_t = 0;
+  bool v153_t = 0;
+  uint64_t v154_ite = 0;
   uint64_t v156_t = 0;
-  uint64_t v159_n = 0;
-  bool v160_t = 0;
-  bool v161_and = 0;
-  uint64_t v162_t = 0;
-  bool v163_t = 0;
-  bool v164_and = 0;
-  uint64_t v165_t = 0;
-  uint64_t v166_t = 0;
-  bool v167_t = 0;
-  uint64_t v168_ite = 0;
-  uint64_t v170_t = 0;
-  uint64_t v173_at = 0;
-  bool v174_call = 0;
-  uint64_t v175_ite = 0;
-  uint64_t v176_call = 0;
-  uint64_t v177_call = 0;
-  bool v179_t = 0;
-  bool v183_t = 0;
-  bool v184_and = 0;
-  uint64_t v186_t = 0;
-  bool v187_t = 0;
-  uint64_t v188_ite = 0;
-  uint32_t v195_ld = 0;
-  uint8_t *v196_p = 0;
-  uint32_t v197_bsw = 0;
+  uint64_t v159_at = 0;
+  bool v160_call = 0;
+  uint64_t v161_ite = 0;
+  uint64_t v162_call = 0;
+  uint64_t v163_call = 0;
+  bool v165_t = 0;
+  bool v169_t = 0;
+  bool v170_and = 0;
+  uint64_t v172_t = 0;
+  bool v173_t = 0;
+  uint64_t v174_ite = 0;
+  uint32_t v181_ld = 0;
+  uint8_t *v182_p = 0;
+  uint32_t v183_bsw = 0;
+  uint64_t v184_t = 0;
+  uint64_t v187_n = 0;
+  bool v188_t = 0;
+  bool v189_and = 0;
+  uint64_t v190_t = 0;
+  bool v191_t = 0;
+  bool v192_and = 0;
+  uint64_t v193_t = 0;
+  uint64_t v194_t = 0;
+  bool v195_t = 0;
+  uint64_t v196_ite = 0;
+  uint64_t v197_t = 0;
   uint64_t v198_t = 0;
-  uint64_t v201_n = 0;
-  bool v202_t = 0;
-  bool v203_and = 0;
-  uint64_t v204_t = 0;
-  bool v205_t = 0;
-  bool v206_and = 0;
+  uint64_t v199_x = 0;
+  bool v200_t = 0;
+  bool v204_t = 0;
+  bool v205_and = 0;
   uint64_t v207_t = 0;
-  uint64_t v208_t = 0;
-  bool v209_t = 0;
-  uint64_t v210_ite = 0;
-  uint64_t v211_t = 0;
-  uint64_t v212_t = 0;
-  uint64_t v213_x = 0;
-  bool v214_t = 0;
-  bool v218_t = 0;
-  bool v219_and = 0;
-  uint64_t v221_t = 0;
-  bool v222_t = 0;
-  uint64_t v223_ite = 0;
-  uint32_t v230_ld = 0;
-  uint8_t *v231_p = 0;
-  uint32_t v232_bsw = 0;
-  uint64_t v233_t = 0;
-  uint32_t v249_ld = 0;
-  uint8_t *v250_p = 0;
-  uint32_t v251_bsw = 0;
-  uint64_t v252_t = 0;
-  uint64_t v254_id = 0;
-  uint64_t v256_v = 0;
-  uint64_t v257_call = 0;
-  uint64_t v258_t = 0;
-  uint64_t v261_t = 0;
-  uint64_t v262_t = 0;
-  uint64_t v263_t = 0;
-  uint64_t v265_t = 0;
-  uint32_t v281_ld = 0;
-  uint8_t *v282_p = 0;
-  uint32_t v283_bsw = 0;
-  uint64_t v284_t = 0;
-  uint64_t v286_id = 0;
-  uint64_t v288_v = 0;
-  uint64_t v289_call = 0;
-  uint64_t v290_t = 0;
-  uint64_t v293_t = 0;
-  uint64_t v294_t = 0;
-  uint64_t v295_t = 0;
-  uint64_t v297_t = 0;
-  uint32_t v313_ld = 0;
-  uint8_t *v314_p = 0;
-  uint32_t v315_bsw = 0;
-  uint64_t v316_t = 0;
-  uint64_t v317_m = 0;
-  bool v318_t = 0;
-  uint64_t v319_ite = 0;
-  uint64_t v321_id = 0;
-  uint64_t v323_v = 0;
-  uint64_t v324_call = 0;
+  bool v208_t = 0;
+  uint64_t v209_ite = 0;
+  uint32_t v216_ld = 0;
+  uint8_t *v217_p = 0;
+  uint32_t v218_bsw = 0;
+  uint64_t v219_t = 0;
+  uint32_t v235_ld = 0;
+  uint8_t *v236_p = 0;
+  uint32_t v237_bsw = 0;
+  uint64_t v238_t = 0;
+  uint32_t v254_ld = 0;
+  uint8_t *v255_p = 0;
+  uint32_t v256_bsw = 0;
+  uint64_t v257_t = 0;
+  uint32_t v273_ld = 0;
+  uint8_t *v274_p = 0;
+  uint32_t v275_bsw = 0;
+  uint64_t v276_t = 0;
+  uint64_t v277_m = 0;
+  bool v278_t = 0;
+  uint64_t v279_ite = 0;
+  uint32_t v295_ld = 0;
+  uint8_t *v296_p = 0;
+  uint32_t v297_bsw = 0;
+  uint64_t v298_t = 0;
+  uint64_t v299_w = 0;
+  uint64_t v300_n = 0;
+  bool v301_t = 0;
+  bool v302_and = 0;
+  uint64_t v303_t = 0;
+  bool v304_t = 0;
+  uint64_t v305_ite = 0;
+  uint64_t v306_t = 0;
+  uint32_t v322_ld = 0;
+  uint8_t *v323_p = 0;
+  uint32_t v324_bsw = 0;
   uint64_t v325_t = 0;
-  uint64_t v328_t = 0;
-  uint64_t v329_t = 0;
-  uint64_t v330_t = 0;
-  uint64_t v332_t = 0;
-  uint64_t v334_id = 0;
-  uint64_t v337_call = 0;
-  uint64_t v338_t = 0;
+  uint64_t v328_at = 0;
+  bool v329_call = 0;
+  uint64_t v330_ite = 0;
+  uint64_t v331_call = 0;
+  uint64_t v332_call = 0;
+  bool v334_t = 0;
+  bool v338_t = 0;
+  bool v339_and = 0;
   uint64_t v341_t = 0;
-  uint64_t v342_t = 0;
-  uint64_t v343_t = 0;
-  uint64_t v345_t = 0;
-  uint64_t v347_id = 0;
-  uint8_t *v349_cpy = 0;
-  uint64_t v350_call = 0;
-  uint64_t v351_t = 0;
-  uint64_t v352_ld = 0;
-  uint64_t v355_t = 0;
-  uint64_t v356_t = 0;
-  uint64_t v357_t = 0;
+  bool v342_t = 0;
+  uint64_t v343_ite = 0;
+  uint32_t v350_ld = 0;
+  uint8_t *v351_p = 0;
+  uint32_t v352_bsw = 0;
+  uint64_t v353_t = 0;
+  uint64_t v356_n = 0;
+  bool v357_t = 0;
+  bool v358_and = 0;
   uint64_t v359_t = 0;
-  uint64_t v361_id = 0;
-  uint8_t *v363_cpy = 0;
-  uint64_t v364_call = 0;
-  uint64_t v365_t = 0;
-  uint64_t v366_ld = 0;
-  uint64_t v369_t = 0;
-  uint64_t v370_t = 0;
-  uint64_t v371_t = 0;
-  uint64_t v373_t = 0;
-  uint32_t v389_ld = 0;
-  uint8_t *v390_p = 0;
-  uint32_t v391_bsw = 0;
-  uint64_t v392_t = 0;
-  uint64_t v393_w = 0;
-  uint64_t v394_n = 0;
-  bool v395_t = 0;
-  bool v396_and = 0;
-  uint64_t v397_t = 0;
-  bool v398_t = 0;
-  uint64_t v399_ite = 0;
-  uint64_t v400_t = 0;
-  uint64_t v402_id = 0;
-  uint64_t v404_v = 0;
-  uint64_t v405_call = 0;
-  uint64_t v406_t = 0;
-  uint64_t v409_t = 0;
-  uint64_t v410_t = 0;
-  uint64_t v411_t = 0;
-  uint64_t v413_t = 0;
-  uint32_t v429_ld = 0;
-  uint8_t *v430_p = 0;
-  uint32_t v431_bsw = 0;
-  uint64_t v432_t = 0;
-  uint64_t v435_at = 0;
-  bool v436_call = 0;
-  uint64_t v437_ite = 0;
-  uint64_t v438_call = 0;
-  uint64_t v439_call = 0;
-  bool v441_t = 0;
-  bool v445_t = 0;
-  bool v446_and = 0;
-  uint64_t v448_t = 0;
+  bool v360_t = 0;
+  bool v361_and = 0;
+  uint64_t v362_t = 0;
+  uint64_t v363_t = 0;
+  bool v364_t = 0;
+  uint64_t v365_ite = 0;
+  uint64_t v366_t = 0;
+  uint64_t v367_t = 0;
+  uint64_t v368_x = 0;
+  bool v369_t = 0;
+  uint64_t v372_at = 0;
+  bool v373_t = 0;
+  bool v374_and = 0;
+  uint64_t v376_t = 0;
+  bool v377_t = 0;
+  uint64_t v378_ite = 0;
+  uint32_t v385_ld = 0;
+  uint8_t *v386_p = 0;
+  uint32_t v387_bsw = 0;
+  uint64_t v388_t = 0;
+  uint64_t v389_w = 0;
+  uint64_t v390_max = 0;
+  uint64_t v391_n = 0;
+  bool v392_t = 0;
+  bool v393_and = 0;
+  bool v394_t = 0;
+  bool v395_and = 0;
+  bool v396_t = 0;
+  uint64_t v397_ite = 0;
+  uint64_t v398_t = 0;
+  bool v402_t = 0;
+  bool v403_and = 0;
+  uint64_t v405_t = 0;
+  bool v406_t = 0;
+  uint64_t v407_ite = 0;
+  uint32_t v414_ld = 0;
+  uint8_t *v415_p = 0;
+  uint32_t v416_bsw = 0;
+  uint64_t v417_t = 0;
+  bool v421_call = 0;
+  uint64_t v422_ite = 0;
+  uint64_t v423_call = 0;
+  uint64_t v424_call = 0;
+  bool v430_t = 0;
+  bool v431_and = 0;
+  uint64_t v433_t = 0;
+  bool v434_t = 0;
+  uint64_t v435_ite = 0;
+  uint32_t v442_ld = 0;
+  uint8_t *v443_p = 0;
+  uint32_t v444_bsw = 0;
+  uint64_t v445_t = 0;
+  uint64_t v448_n = 0;
   bool v449_t = 0;
-  uint64_t v450_ite = 0;
-  uint32_t v457_ld = 0;
-  uint8_t *v458_p = 0;
-  uint32_t v459_bsw = 0;
-  uint64_t v460_t = 0;
-  uint64_t v463_n = 0;
-  bool v464_t = 0;
-  bool v465_and = 0;
-  uint64_t v466_t = 0;
-  bool v467_t = 0;
-  bool v468_and = 0;
-  uint64_t v469_t = 0;
-  uint64_t v470_t = 0;
-  bool v471_t = 0;
-  uint64_t v472_ite = 0;
-  uint64_t v473_t = 0;
-  uint64_t v474_t = 0;
-  uint64_t v475_x = 0;
-  bool v476_t = 0;
-  uint64_t v479_at = 0;
-  bool v480_t = 0;
-  bool v481_and = 0;
-  uint64_t v483_t = 0;
+  bool v450_and = 0;
+  uint64_t v451_t = 0;
+  bool v452_t = 0;
+  bool v453_and = 0;
+  uint64_t v454_t = 0;
+  uint64_t v455_t = 0;
+  bool v456_t = 0;
+  uint64_t v457_ite = 0;
+  uint64_t v459_t = 0;
+  uint64_t v460_x = 0;
+  bool v461_t = 0;
+  bool v465_t = 0;
+  bool v466_and = 0;
+  uint64_t v468_t = 0;
+  bool v469_t = 0;
+  uint64_t v470_ite = 0;
+  uint32_t v477_ld = 0;
+  uint8_t *v478_p = 0;
+  uint32_t v479_bsw = 0;
+  uint64_t v480_t = 0;
+  uint64_t v483_at = 0;
   bool v484_t = 0;
   uint64_t v485_ite = 0;
-  uint32_t v492_ld = 0;
-  uint8_t *v493_p = 0;
-  uint32_t v494_bsw = 0;
-  uint64_t v495_t = 0;
-  uint64_t v497_id = 0;
-  uint8_t *v499_cpy = 0;
-  uint64_t v500_call = 0;
-  uint64_t v501_t = 0;
-  uint64_t v502_ld = 0;
-  uint64_t v505_t = 0;
+  uint8_t v487_ld = 0;
+  uint64_t v488_t = 0;
+  uint64_t v493_call = 0;
+  bool v494_call = 0;
+  bool v495_or = 0;
+  bool v496_t = 0;
+  bool v497_or = 0;
+  uint64_t v499_t = 0;
+  bool v500_t = 0;
+  uint64_t v501_call = 0;
+  uint64_t v502_call = 0;
+  bool v503_t = 0;
+  uint64_t v504_call = 0;
+  uint64_t v505_call = 0;
   uint64_t v506_t = 0;
-  uint64_t v507_t = 0;
-  uint64_t v509_t = 0;
-  uint64_t v511_id = 0;
-  uint8_t *v513_cpy = 0;
-  uint64_t v514_call = 0;
-  uint64_t v515_t = 0;
-  uint64_t v516_ld = 0;
-  uint64_t v519_t = 0;
-  uint64_t v520_t = 0;
-  uint64_t v521_t = 0;
-  uint64_t v523_t = 0;
-  uint64_t v524_w = 0;
-  uint64_t v525_max = 0;
-  uint64_t v526_n = 0;
+  uint64_t v507_call = 0;
+  uint64_t v508_t = 0;
+  uint64_t v509_call = 0;
+  uint64_t v510_call = 0;
+  bool v514_call = 0;
+  uint64_t v515_ite = 0;
+  uint64_t v516_call = 0;
+  uint64_t v517_call = 0;
+  uint64_t v519_id = 0;
+  uint64_t v522_call = 0;
+  bool v523_t = 0;
+  bool v524_t = 0;
+  bool v525_and = 0;
+  uint64_t v526_call = 0;
   bool v527_t = 0;
-  bool v528_and = 0;
-  bool v529_t = 0;
-  bool v530_and = 0;
+  bool v528_t = 0;
+  bool v529_and = 0;
+  uint64_t v530_call = 0;
   bool v531_t = 0;
-  uint64_t v532_ite = 0;
-  uint64_t v533_t = 0;
-  uint64_t v535_id = 0;
-  uint64_t v537_v = 0;
+  bool v532_t = 0;
+  bool v533_and = 0;
+  uint64_t v534_call = 0;
+  bool v535_t = 0;
+  bool v536_t = 0;
+  bool v537_and = 0;
   uint64_t v538_call = 0;
-  uint64_t v539_t = 0;
-  uint64_t v542_t = 0;
-  uint64_t v543_t = 0;
-  uint64_t v544_t = 0;
-  uint64_t v546_t = 0;
-  bool v550_t = 0;
-  bool v551_and = 0;
-  uint64_t v553_t = 0;
-  bool v554_t = 0;
-  uint64_t v555_ite = 0;
-  uint32_t v562_ld = 0;
-  uint8_t *v563_p = 0;
-  uint32_t v564_bsw = 0;
-  uint64_t v565_t = 0;
-  bool v569_call = 0;
-  uint64_t v570_ite = 0;
-  uint64_t v571_call = 0;
-  uint64_t v572_call = 0;
-  bool v578_t = 0;
-  bool v579_and = 0;
-  uint64_t v581_t = 0;
-  bool v582_t = 0;
-  uint64_t v583_ite = 0;
-  uint32_t v590_ld = 0;
-  uint8_t *v591_p = 0;
-  uint32_t v592_bsw = 0;
-  uint64_t v593_t = 0;
-  uint64_t v596_n = 0;
-  bool v597_t = 0;
-  bool v598_and = 0;
-  uint64_t v599_t = 0;
-  bool v600_t = 0;
-  bool v601_and = 0;
+  bool v539_t = 0;
+  bool v540_t = 0;
+  bool v541_and = 0;
+  uint64_t v542_call = 0;
+  bool v543_t = 0;
+  bool v544_t = 0;
+  bool v545_and = 0;
+  uint64_t v546_call = 0;
+  bool v547_t = 0;
+  bool v548_t = 0;
+  bool v549_and = 0;
+  uint64_t v550_call = 0;
+  bool v551_t = 0;
+  bool v552_t = 0;
+  bool v553_and = 0;
+  uint64_t v554_call = 0;
+  bool v555_t = 0;
+  bool v556_t = 0;
+  bool v557_and = 0;
+  uint64_t v558_call = 0;
+  bool v559_t = 0;
+  bool v560_t = 0;
+  bool v561_and = 0;
+  uint64_t v562_call = 0;
+  bool v563_t = 0;
+  bool v564_t = 0;
+  bool v565_and = 0;
+  uint64_t v566_call = 0;
+  bool v567_t = 0;
+  bool v568_t = 0;
+  bool v569_and = 0;
+  uint64_t v570_call = 0;
+  bool v571_t = 0;
+  bool v572_t = 0;
+  bool v573_and = 0;
+  uint64_t v574_call = 0;
+  bool v575_t = 0;
+  bool v576_t = 0;
+  bool v577_and = 0;
+  uint64_t v578_call = 0;
+  bool v579_t = 0;
+  bool v580_t = 0;
+  bool v581_and = 0;
+  uint64_t v582_call = 0;
+  bool v583_t = 0;
+  bool v587_t = 0;
+  bool v588_and = 0;
+  uint64_t v590_t = 0;
+  bool v591_t = 0;
+  uint64_t v592_ite = 0;
+  uint32_t v599_ld = 0;
+  uint8_t *v600_p = 0;
+  uint32_t v601_bsw = 0;
   uint64_t v602_t = 0;
-  uint64_t v603_t = 0;
-  bool v604_t = 0;
-  uint64_t v605_ite = 0;
-  uint64_t v607_t = 0;
-  uint64_t v608_x = 0;
-  bool v609_t = 0;
-  bool v613_t = 0;
-  bool v614_and = 0;
-  uint64_t v616_t = 0;
-  bool v617_t = 0;
-  uint64_t v618_ite = 0;
-  uint32_t v625_ld = 0;
-  uint8_t *v626_p = 0;
-  uint32_t v627_bsw = 0;
-  uint64_t v628_t = 0;
-  uint64_t v631_at = 0;
-  bool v632_t = 0;
-  uint64_t v633_ite = 0;
-  uint8_t v635_ld = 0;
-  uint64_t v636_t = 0;
-  uint64_t v638_id = 0;
-  uint64_t v641_call = 0;
-  uint64_t v642_t = 0;
+  uint64_t v605_at = 0;
+  bool v606_t = 0;
+  bool v607_and = 0;
+  uint64_t v609_t = 0;
+  bool v610_t = 0;
+  uint64_t v611_ite = 0;
+  uint32_t v618_ld = 0;
+  uint8_t *v619_p = 0;
+  uint32_t v620_bsw = 0;
+  uint64_t v621_t = 0;
+  uint64_t v623_id = 0;
+  uint64_t v629_at = 0;
+  bool v630_t = 0;
+  bool v631_and = 0;
+  uint64_t v633_t = 0;
+  bool v634_t = 0;
+  uint64_t v635_ite = 0;
+  uint32_t v642_ld = 0;
+  uint8_t *v643_p = 0;
+  uint32_t v644_bsw = 0;
   uint64_t v645_t = 0;
-  uint64_t v646_t = 0;
-  uint64_t v647_t = 0;
-  uint64_t v649_t = 0;
-  uint64_t v651_id = 0;
-  uint64_t v654_call = 0;
-  uint64_t v655_t = 0;
+  uint64_t v647_id = 0;
+  uint64_t v649_v = 0;
+  uint64_t v650_call = 0;
+  uint64_t v651_t = 0;
+  bool v655_t = 0;
+  bool v656_and = 0;
   uint64_t v658_t = 0;
-  uint64_t v659_t = 0;
-  uint64_t v660_t = 0;
-  uint64_t v662_t = 0;
-  uint64_t v667_call = 0;
-  bool v668_call = 0;
-  bool v669_or = 0;
-  bool v670_t = 0;
-  bool v671_or = 0;
-  uint64_t v673_t = 0;
-  bool v674_t = 0;
+  bool v659_t = 0;
+  uint64_t v660_ite = 0;
+  uint32_t v667_ld = 0;
+  uint8_t *v668_p = 0;
+  uint32_t v669_bsw = 0;
+  uint64_t v670_t = 0;
+  uint64_t v672_id = 0;
+  uint64_t v674_v = 0;
   uint64_t v675_call = 0;
-  uint64_t v676_call = 0;
-  bool v677_t = 0;
-  uint64_t v678_call = 0;
-  uint64_t v679_call = 0;
-  uint64_t v680_t = 0;
-  uint64_t v681_call = 0;
-  uint64_t v682_t = 0;
-  uint64_t v683_call = 0;
-  uint64_t v684_call = 0;
-  bool v688_call = 0;
-  uint64_t v689_ite = 0;
-  uint64_t v690_call = 0;
-  uint64_t v691_call = 0;
-  uint64_t v693_id = 0;
-  uint64_t v696_call = 0;
-  bool v697_t = 0;
-  bool v698_t = 0;
-  bool v699_and = 0;
+  uint64_t v676_t = 0;
+  bool v680_t = 0;
+  bool v681_and = 0;
+  uint64_t v683_t = 0;
+  bool v684_t = 0;
+  uint64_t v685_ite = 0;
+  uint32_t v692_ld = 0;
+  uint8_t *v693_p = 0;
+  uint32_t v694_bsw = 0;
+  uint64_t v695_t = 0;
+  uint64_t v697_id = 0;
   uint64_t v700_call = 0;
-  bool v701_t = 0;
-  bool v702_t = 0;
-  bool v703_and = 0;
-  uint64_t v704_call = 0;
-  bool v705_t = 0;
-  bool v706_t = 0;
-  bool v707_and = 0;
-  uint64_t v708_call = 0;
-  bool v709_t = 0;
-  bool v710_t = 0;
-  bool v711_and = 0;
-  uint64_t v712_call = 0;
-  bool v713_t = 0;
-  bool v714_t = 0;
-  bool v715_and = 0;
-  uint64_t v716_call = 0;
-  bool v717_t = 0;
-  bool v718_t = 0;
-  bool v719_and = 0;
-  uint64_t v720_call = 0;
-  bool v721_t = 0;
-  bool v722_t = 0;
-  bool v723_and = 0;
-  uint64_t v724_call = 0;
-  bool v725_t = 0;
-  bool v726_t = 0;
-  bool v727_and = 0;
-  uint64_t v728_call = 0;
-  bool v729_t = 0;
-  bool v730_t = 0;
-  bool v731_and = 0;
-  uint64_t v732_call = 0;
-  bool v733_t = 0;
-  bool v734_t = 0;
-  bool v735_and = 0;
-  uint64_t v736_call = 0;
-  bool v737_t = 0;
-  bool v738_t = 0;
-  bool v739_and = 0;
-  uint64_t v740_call = 0;
-  bool v741_t = 0;
-  bool v742_t = 0;
-  bool v743_and = 0;
-  uint64_t v744_call = 0;
-  bool v745_t = 0;
-  bool v746_t = 0;
-  bool v747_and = 0;
-  uint64_t v748_call = 0;
-  bool v749_t = 0;
-  bool v750_t = 0;
-  bool v751_and = 0;
-  uint64_t v752_call = 0;
-  bool v753_t = 0;
-  bool v754_t = 0;
-  bool v755_and = 0;
-  uint64_t v756_call = 0;
-  bool v757_t = 0;
-  bool v761_t = 0;
-  bool v762_and = 0;
-  uint64_t v764_t = 0;
-  bool v765_t = 0;
-  uint64_t v766_ite = 0;
-  uint32_t v773_ld = 0;
-  uint8_t *v774_p = 0;
-  uint32_t v775_bsw = 0;
-  uint64_t v776_t = 0;
-  uint64_t v779_at = 0;
-  bool v780_t = 0;
-  bool v781_and = 0;
+  uint64_t v701_t = 0;
+  uint64_t v703_id = 0;
+  uint64_t v705_call = 0;
+  uint64_t v706_t = 0;
+  uint64_t v707_ld = 0;
+  uint64_t v709_id = 0;
+  uint64_t v717_call = 0;
+  uint64_t v718_t = 0;
+  uint64_t v723_call = 0;
+  uint64_t v724_t = 0;
+  uint64_t v729_call = 0;
+  uint64_t v730_t = 0;
+  uint64_t v735_call = 0;
+  uint64_t v736_t = 0;
+  uint64_t v741_call = 0;
+  uint64_t v742_t = 0;
+  uint64_t v747_call = 0;
+  uint64_t v748_t = 0;
+  uint64_t v753_call = 0;
+  uint64_t v754_t = 0;
+  uint64_t v756_id = 0;
+  uint64_t v758_v = 0;
+  uint64_t v759_call = 0;
+  uint64_t v760_t = 0;
+  uint64_t v762_id = 0;
+  uint64_t v764_v = 0;
+  uint64_t v765_call = 0;
+  uint64_t v766_t = 0;
+  uint64_t v768_id = 0;
+  uint64_t v770_v = 0;
+  uint64_t v771_call = 0;
+  uint64_t v772_t = 0;
+  uint64_t v774_id = 0;
+  uint64_t v777_call = 0;
+  uint64_t v778_t = 0;
+  uint64_t v780_id = 0;
+  uint64_t v782_call = 0;
   uint64_t v783_t = 0;
-  bool v784_t = 0;
-  uint64_t v785_ite = 0;
-  uint32_t v792_ld = 0;
-  uint8_t *v793_p = 0;
-  uint32_t v794_bsw = 0;
-  uint64_t v795_t = 0;
-  uint64_t v797_id = 0;
-  uint64_t v803_at = 0;
-  bool v804_t = 0;
-  bool v805_and = 0;
+  uint64_t v784_ld = 0;
+  uint64_t v786_id = 0;
+  uint64_t v788_call = 0;
+  uint64_t v789_t = 0;
+  uint64_t v790_ld = 0;
+  uint64_t v792_id = 0;
+  uint64_t v794_v = 0;
+  uint64_t v795_call = 0;
+  uint64_t v796_t = 0;
+  uint64_t v798_id = 0;
+  uint64_t v800_call = 0;
+  uint64_t v801_t = 0;
+  uint64_t v802_ld = 0;
+  uint64_t v804_id = 0;
+  uint64_t v806_call = 0;
   uint64_t v807_t = 0;
-  bool v808_t = 0;
-  uint64_t v809_ite = 0;
-  uint32_t v816_ld = 0;
-  uint8_t *v817_p = 0;
-  uint32_t v818_bsw = 0;
-  uint64_t v819_t = 0;
-  uint64_t v821_id = 0;
-  uint64_t v823_v = 0;
-  uint64_t v824_call = 0;
-  uint64_t v825_t = 0;
-  bool v829_t = 0;
-  bool v830_and = 0;
-  uint64_t v832_t = 0;
-  bool v833_t = 0;
-  uint64_t v834_ite = 0;
-  uint32_t v841_ld = 0;
-  uint8_t *v842_p = 0;
-  uint32_t v843_bsw = 0;
-  uint64_t v844_t = 0;
-  uint64_t v846_id = 0;
-  uint64_t v848_v = 0;
-  uint64_t v849_call = 0;
-  uint64_t v850_t = 0;
-  bool v854_t = 0;
-  bool v855_and = 0;
-  uint64_t v857_t = 0;
-  bool v858_t = 0;
-  uint64_t v859_ite = 0;
-  uint32_t v866_ld = 0;
-  uint8_t *v867_p = 0;
-  uint32_t v868_bsw = 0;
-  uint64_t v869_t = 0;
-  uint64_t v871_id = 0;
-  uint64_t v874_call = 0;
-  uint64_t v875_t = 0;
-  uint64_t v877_id = 0;
-  uint64_t v885_call = 0;
-  uint64_t v886_t = 0;
-  uint64_t v891_call = 0;
-  uint64_t v892_t = 0;
-  uint64_t v897_call = 0;
-  uint64_t v898_t = 0;
-  uint64_t v903_call = 0;
-  uint64_t v904_t = 0;
-  uint64_t v909_call = 0;
-  uint64_t v910_t = 0;
-  uint64_t v915_call = 0;
-  uint64_t v916_t = 0;
-  uint64_t v921_call = 0;
-  uint64_t v922_t = 0;
-  uint64_t v924_id = 0;
-  uint64_t v932_call = 0;
-  uint64_t v933_t = 0;
-  uint64_t v938_call = 0;
-  uint64_t v939_t = 0;
-  uint64_t v944_call = 0;
-  uint64_t v945_t = 0;
-  uint64_t v950_call = 0;
-  uint64_t v951_t = 0;
-  uint64_t v956_call = 0;
-  uint64_t v957_t = 0;
-  uint64_t v962_call = 0;
-  uint64_t v963_t = 0;
-  uint64_t v968_call = 0;
-  uint64_t v969_t = 0;
-  _Alignas(8) uint8_t clv_stack0[2048];
-  _Alignas(8) uint8_t clv_stack1[2048];
-  _Alignas(8) uint8_t clv_stack2[2048];
-  _Alignas(8) uint8_t clv_stack3[2048];
-  _Alignas(8) uint8_t clv_stack4[2048];
-  __builtin_memset(clv_stack0, 0, 2048);
-  v118_cpy = clv_stack0;
-  __builtin_memset(clv_stack1, 0, 2048);
-  v349_cpy = clv_stack1;
-  __builtin_memset(clv_stack2, 0, 2048);
-  v363_cpy = clv_stack2;
-  __builtin_memset(clv_stack3, 0, 2048);
-  v499_cpy = clv_stack3;
-  __builtin_memset(clv_stack4, 0, 2048);
-  v513_cpy = clv_stack4;
+  uint64_t v808_ld = 0;
+  uint64_t v810_id = 0;
+  uint64_t v812_v = 0;
+  uint64_t v813_call = 0;
+  uint64_t v814_t = 0;
+  uint64_t v816_id = 0;
+  uint64_t v819_call = 0;
+  uint64_t v820_t = 0;
+  uint64_t v822_id = 0;
+  uint64_t v825_call = 0;
+  uint64_t v826_t = 0;
+  uint64_t v828_id = 0;
+  uint64_t v836_call = 0;
+  uint64_t v837_t = 0;
+  uint64_t v842_call = 0;
+  uint64_t v843_t = 0;
+  uint64_t v848_call = 0;
+  uint64_t v849_t = 0;
+  uint64_t v854_call = 0;
+  uint64_t v855_t = 0;
+  uint64_t v860_call = 0;
+  uint64_t v861_t = 0;
+  uint64_t v866_call = 0;
+  uint64_t v867_t = 0;
+  uint64_t v872_call = 0;
+  uint64_t v873_t = 0;
   v4_fill = UINT64_C(0);
   { /* block fill_end0 */
     L1_fill1:; /* loop fill1 */
@@ -25105,380 +24793,380 @@ uint64_t clv_f87_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1
   }
   v9_t = v6_call == UINT64_C(90);
   if (v9_t) {
-    { /* block opt_inline_663_exit */
-      { /* block opt_inline_685_exit */
-        v688_call = clv_f221_ssh__isErr(UINT64_C(1));
-        if (v688_call) {
-          v689_ite = UINT64_C(1);
+    { /* block opt_inline_489_exit */
+      { /* block opt_inline_511_exit */
+        v514_call = clv_f222_ssh__isErr(UINT64_C(1));
+        if (v514_call) {
+          v515_ite = UINT64_C(1);
         } else {
-          v690_call = clv_f226_ssh__rd32(((uint8_t *)v1_m), v2_m_len, UINT64_C(1));
-          v691_call = clv_f227_ssh__strNext(UINT64_C(1), v2_m_len, v690_call);
-          v689_ite = v691_call;
+          v516_call = clv_f227_ssh__rd32(((uint8_t *)v1_m), v2_m_len, UINT64_C(1));
+          v517_call = clv_f228_ssh__strNext(UINT64_C(1), v2_m_len, v516_call);
+          v515_ite = v517_call;
         }
-        v667_call = v689_ite;
-        goto L4_opt_inline_685_exit;
+        v493_call = v515_ite;
+        goto L4_opt_inline_511_exit;
       }
-      L4_opt_inline_685_exit:;
-      v668_call = clv_f221_ssh__isErr(v667_call);
-      if (v668_call) {
-        v669_or = 1u;
+      L4_opt_inline_511_exit:;
+      v494_call = clv_f222_ssh__isErr(v493_call);
+      if (v494_call) {
+        v495_or = 1u;
       } else {
-        v670_t = v667_call > v2_m_len;
-        v669_or = v670_t;
+        v496_t = v493_call > v2_m_len;
+        v495_or = v496_t;
       }
-      if (v669_or) {
-        v671_or = 1u;
+      if (v495_or) {
+        v497_or = 1u;
       } else {
-        v673_t = v2_m_len - v667_call;
-        v674_t = UINT64_C(12) > v673_t;
-        v671_or = v674_t;
+        v499_t = v2_m_len - v493_call;
+        v500_t = UINT64_C(12) > v499_t;
+        v497_or = v500_t;
       }
-      if (v671_or) {
+      if (v497_or) {
         v10_call = UINT64_C(0xffffffffffffff04);
-        goto L3_opt_inline_663_exit;
+        goto L3_opt_inline_489_exit;
       }
-      { /* block opt_inline_692_exit */
-        v693_id = UINT64_C(16);
-        v696_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(0), UINT64_C(0));
-        v697_t = v696_call == UINT64_C(0);
-        if (v697_t) {
-          v693_id = UINT64_C(0);
+      { /* block opt_inline_518_exit */
+        v519_id = UINT64_C(16);
+        v522_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(0), UINT64_C(0));
+        v523_t = v522_call == UINT64_C(0);
+        if (v523_t) {
+          v519_id = UINT64_C(0);
         }
-        v698_t = v693_id == UINT64_C(16);
-        if (v698_t) {
-          v700_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(1), UINT64_C(0));
-          v701_t = v700_call == UINT64_C(0);
-          v699_and = v701_t;
+        v524_t = v519_id == UINT64_C(16);
+        if (v524_t) {
+          v526_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(1), UINT64_C(0));
+          v527_t = v526_call == UINT64_C(0);
+          v525_and = v527_t;
         } else {
-          v699_and = 0u;
+          v525_and = 0u;
         }
-        if (v699_and) {
-          v693_id = UINT64_C(1);
+        if (v525_and) {
+          v519_id = UINT64_C(1);
         }
-        v702_t = v693_id == UINT64_C(16);
-        if (v702_t) {
-          v704_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(2), UINT64_C(0));
-          v705_t = v704_call == UINT64_C(0);
-          v703_and = v705_t;
+        v528_t = v519_id == UINT64_C(16);
+        if (v528_t) {
+          v530_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(2), UINT64_C(0));
+          v531_t = v530_call == UINT64_C(0);
+          v529_and = v531_t;
         } else {
-          v703_and = 0u;
+          v529_and = 0u;
         }
-        if (v703_and) {
-          v693_id = UINT64_C(2);
+        if (v529_and) {
+          v519_id = UINT64_C(2);
         }
-        v706_t = v693_id == UINT64_C(16);
-        if (v706_t) {
-          v708_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(3), UINT64_C(0));
-          v709_t = v708_call == UINT64_C(0);
-          v707_and = v709_t;
+        v532_t = v519_id == UINT64_C(16);
+        if (v532_t) {
+          v534_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(3), UINT64_C(0));
+          v535_t = v534_call == UINT64_C(0);
+          v533_and = v535_t;
         } else {
-          v707_and = 0u;
+          v533_and = 0u;
         }
-        if (v707_and) {
-          v693_id = UINT64_C(3);
+        if (v533_and) {
+          v519_id = UINT64_C(3);
         }
-        v710_t = v693_id == UINT64_C(16);
-        if (v710_t) {
-          v712_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(4), UINT64_C(0));
-          v713_t = v712_call == UINT64_C(0);
-          v711_and = v713_t;
+        v536_t = v519_id == UINT64_C(16);
+        if (v536_t) {
+          v538_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(4), UINT64_C(0));
+          v539_t = v538_call == UINT64_C(0);
+          v537_and = v539_t;
         } else {
-          v711_and = 0u;
+          v537_and = 0u;
         }
-        if (v711_and) {
-          v693_id = UINT64_C(4);
+        if (v537_and) {
+          v519_id = UINT64_C(4);
         }
-        v714_t = v693_id == UINT64_C(16);
-        if (v714_t) {
-          v716_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(5), UINT64_C(0));
-          v717_t = v716_call == UINT64_C(0);
-          v715_and = v717_t;
+        v540_t = v519_id == UINT64_C(16);
+        if (v540_t) {
+          v542_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(5), UINT64_C(0));
+          v543_t = v542_call == UINT64_C(0);
+          v541_and = v543_t;
         } else {
-          v715_and = 0u;
+          v541_and = 0u;
         }
-        if (v715_and) {
-          v693_id = UINT64_C(5);
+        if (v541_and) {
+          v519_id = UINT64_C(5);
         }
-        v718_t = v693_id == UINT64_C(16);
-        if (v718_t) {
-          v720_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(6), UINT64_C(0));
-          v721_t = v720_call == UINT64_C(0);
-          v719_and = v721_t;
+        v544_t = v519_id == UINT64_C(16);
+        if (v544_t) {
+          v546_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(6), UINT64_C(0));
+          v547_t = v546_call == UINT64_C(0);
+          v545_and = v547_t;
         } else {
-          v719_and = 0u;
+          v545_and = 0u;
         }
-        if (v719_and) {
-          v693_id = UINT64_C(6);
+        if (v545_and) {
+          v519_id = UINT64_C(6);
         }
-        v722_t = v693_id == UINT64_C(16);
-        if (v722_t) {
-          v724_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(7), UINT64_C(0));
-          v725_t = v724_call == UINT64_C(0);
-          v723_and = v725_t;
+        v548_t = v519_id == UINT64_C(16);
+        if (v548_t) {
+          v550_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(7), UINT64_C(0));
+          v551_t = v550_call == UINT64_C(0);
+          v549_and = v551_t;
         } else {
-          v723_and = 0u;
+          v549_and = 0u;
         }
-        if (v723_and) {
-          v693_id = UINT64_C(7);
+        if (v549_and) {
+          v519_id = UINT64_C(7);
         }
-        v726_t = v693_id == UINT64_C(16);
-        if (v726_t) {
-          v728_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(8), UINT64_C(0));
-          v729_t = v728_call == UINT64_C(0);
-          v727_and = v729_t;
+        v552_t = v519_id == UINT64_C(16);
+        if (v552_t) {
+          v554_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(8), UINT64_C(0));
+          v555_t = v554_call == UINT64_C(0);
+          v553_and = v555_t;
         } else {
-          v727_and = 0u;
+          v553_and = 0u;
         }
-        if (v727_and) {
-          v693_id = UINT64_C(8);
+        if (v553_and) {
+          v519_id = UINT64_C(8);
         }
-        v730_t = v693_id == UINT64_C(16);
-        if (v730_t) {
-          v732_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(9), UINT64_C(0));
-          v733_t = v732_call == UINT64_C(0);
-          v731_and = v733_t;
+        v556_t = v519_id == UINT64_C(16);
+        if (v556_t) {
+          v558_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(9), UINT64_C(0));
+          v559_t = v558_call == UINT64_C(0);
+          v557_and = v559_t;
         } else {
-          v731_and = 0u;
+          v557_and = 0u;
         }
-        if (v731_and) {
-          v693_id = UINT64_C(9);
+        if (v557_and) {
+          v519_id = UINT64_C(9);
         }
-        v734_t = v693_id == UINT64_C(16);
-        if (v734_t) {
-          v736_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(10), UINT64_C(0));
-          v737_t = v736_call == UINT64_C(0);
-          v735_and = v737_t;
+        v560_t = v519_id == UINT64_C(16);
+        if (v560_t) {
+          v562_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(10), UINT64_C(0));
+          v563_t = v562_call == UINT64_C(0);
+          v561_and = v563_t;
         } else {
-          v735_and = 0u;
+          v561_and = 0u;
         }
-        if (v735_and) {
-          v693_id = UINT64_C(10);
+        if (v561_and) {
+          v519_id = UINT64_C(10);
         }
-        v738_t = v693_id == UINT64_C(16);
-        if (v738_t) {
-          v740_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(11), UINT64_C(0));
-          v741_t = v740_call == UINT64_C(0);
-          v739_and = v741_t;
+        v564_t = v519_id == UINT64_C(16);
+        if (v564_t) {
+          v566_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(11), UINT64_C(0));
+          v567_t = v566_call == UINT64_C(0);
+          v565_and = v567_t;
         } else {
-          v739_and = 0u;
+          v565_and = 0u;
         }
-        if (v739_and) {
-          v693_id = UINT64_C(11);
+        if (v565_and) {
+          v519_id = UINT64_C(11);
         }
-        v742_t = v693_id == UINT64_C(16);
-        if (v742_t) {
-          v744_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(12), UINT64_C(0));
-          v745_t = v744_call == UINT64_C(0);
-          v743_and = v745_t;
+        v568_t = v519_id == UINT64_C(16);
+        if (v568_t) {
+          v570_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(12), UINT64_C(0));
+          v571_t = v570_call == UINT64_C(0);
+          v569_and = v571_t;
         } else {
-          v743_and = 0u;
+          v569_and = 0u;
         }
-        if (v743_and) {
-          v693_id = UINT64_C(12);
+        if (v569_and) {
+          v519_id = UINT64_C(12);
         }
-        v746_t = v693_id == UINT64_C(16);
-        if (v746_t) {
-          v748_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(13), UINT64_C(0));
-          v749_t = v748_call == UINT64_C(0);
-          v747_and = v749_t;
+        v572_t = v519_id == UINT64_C(16);
+        if (v572_t) {
+          v574_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(13), UINT64_C(0));
+          v575_t = v574_call == UINT64_C(0);
+          v573_and = v575_t;
         } else {
-          v747_and = 0u;
+          v573_and = 0u;
         }
-        if (v747_and) {
-          v693_id = UINT64_C(13);
+        if (v573_and) {
+          v519_id = UINT64_C(13);
         }
-        v750_t = v693_id == UINT64_C(16);
-        if (v750_t) {
-          v752_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(14), UINT64_C(0));
-          v753_t = v752_call == UINT64_C(0);
-          v751_and = v753_t;
+        v576_t = v519_id == UINT64_C(16);
+        if (v576_t) {
+          v578_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(14), UINT64_C(0));
+          v579_t = v578_call == UINT64_C(0);
+          v577_and = v579_t;
         } else {
-          v751_and = 0u;
+          v577_and = 0u;
         }
-        if (v751_and) {
-          v693_id = UINT64_C(14);
+        if (v577_and) {
+          v519_id = UINT64_C(14);
         }
-        v754_t = v693_id == UINT64_C(16);
-        if (v754_t) {
-          v756_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(15), UINT64_C(0));
-          v757_t = v756_call == UINT64_C(0);
-          v755_and = v757_t;
+        v580_t = v519_id == UINT64_C(16);
+        if (v580_t) {
+          v582_call = clv_f85_ssh__auth_chan__cg(v0_st, UINT64_C(15), UINT64_C(0));
+          v583_t = v582_call == UINT64_C(0);
+          v581_and = v583_t;
         } else {
-          v755_and = 0u;
+          v581_and = 0u;
         }
-        if (v755_and) {
-          v693_id = UINT64_C(15);
+        if (v581_and) {
+          v519_id = UINT64_C(15);
         }
-        v675_call = v693_id;
-        goto L5_opt_inline_692_exit;
+        v501_call = v519_id;
+        goto L5_opt_inline_518_exit;
       }
-      L5_opt_inline_692_exit:;
-      { /* block opt_inline_758_exit */
-        v761_t = UINT64_C(1) <= v2_m_len;
-        if (v761_t) {
-          v764_t = v2_m_len - UINT64_C(1);
-          v765_t = UINT64_C(4) <= v764_t;
-          v762_and = v765_t;
+      L5_opt_inline_518_exit:;
+      { /* block opt_inline_584_exit */
+        v587_t = UINT64_C(1) <= v2_m_len;
+        if (v587_t) {
+          v590_t = v2_m_len - UINT64_C(1);
+          v591_t = UINT64_C(4) <= v590_t;
+          v588_and = v591_t;
         } else {
-          v762_and = 0u;
+          v588_and = 0u;
         }
-        if (v762_and) {
-          v774_p = ((uint8_t *)v1_m) + 1u;
-          v773_ld = clv_ld32(v774_p);
-          v775_bsw = __builtin_bswap32(v773_ld);
-          v776_t = (uint64_t)v775_bsw;
-          v766_ite = v776_t;
+        if (v588_and) {
+          v600_p = ((uint8_t *)v1_m) + 1u;
+          v599_ld = clv_ld32(v600_p);
+          v601_bsw = __builtin_bswap32(v599_ld);
+          v602_t = (uint64_t)v601_bsw;
+          v592_ite = v602_t;
         } else {
-          v766_ite = UINT64_C(0);
+          v592_ite = UINT64_C(0);
         }
-        v676_call = v766_ite;
-        goto L6_opt_inline_758_exit;
+        v502_call = v592_ite;
+        goto L6_opt_inline_584_exit;
       }
-      L6_opt_inline_758_exit:;
+      L6_opt_inline_584_exit:;
       clv_st64(v3_ev + 16u, UINT64_C(5));
-      clv_st64(v3_ev + 8u, v675_call);
-      clv_st64(v3_ev + 24u, v676_call);
-      v677_t = v675_call >= UINT64_C(16);
-      if (v677_t) {
-        v779_at = v667_call;
-        { /* block opt_inline_777_exit */
-          v780_t = v779_at <= v2_m_len;
-          if (v780_t) {
-            v783_t = v2_m_len - v779_at;
-            v784_t = UINT64_C(4) <= v783_t;
-            v781_and = v784_t;
+      clv_st64(v3_ev + 8u, v501_call);
+      clv_st64(v3_ev + 24u, v502_call);
+      v503_t = v501_call >= UINT64_C(16);
+      if (v503_t) {
+        v605_at = v493_call;
+        { /* block opt_inline_603_exit */
+          v606_t = v605_at <= v2_m_len;
+          if (v606_t) {
+            v609_t = v2_m_len - v605_at;
+            v610_t = UINT64_C(4) <= v609_t;
+            v607_and = v610_t;
           } else {
-            v781_and = 0u;
+            v607_and = 0u;
           }
-          if (v781_and) {
-            v793_p = ((uint8_t *)v1_m) + (size_t)v779_at;
-            v792_ld = clv_ld32(v793_p);
-            v794_bsw = __builtin_bswap32(v792_ld);
-            v795_t = (uint64_t)v794_bsw;
-            v785_ite = v795_t;
+          if (v607_and) {
+            v619_p = ((uint8_t *)v1_m) + (size_t)v605_at;
+            v618_ld = clv_ld32(v619_p);
+            v620_bsw = __builtin_bswap32(v618_ld);
+            v621_t = (uint64_t)v620_bsw;
+            v611_ite = v621_t;
           } else {
-            v785_ite = UINT64_C(0);
+            v611_ite = UINT64_C(0);
           }
-          v678_call = v785_ite;
-          goto L7_opt_inline_777_exit;
+          v504_call = v611_ite;
+          goto L7_opt_inline_603_exit;
         }
-        L7_opt_inline_777_exit:;
+        L7_opt_inline_603_exit:;
         v10_call = UINT64_C(0);
-        clv_st64(v0_st + 256u, v678_call);
-        goto L3_opt_inline_663_exit;
+        clv_st64(v0_st + 256u, v504_call);
+        goto L3_opt_inline_489_exit;
       }
-      v797_id = v675_call;
-      { /* block opt_inline_796_exit */
-        clv_f86_ssh__auth_chan__cs(v0_st, v797_id, UINT64_C(0), UINT64_C(3));
-        clv_f86_ssh__auth_chan__cs(v0_st, v797_id, UINT64_C(1), UINT64_C(0));
-        clv_f86_ssh__auth_chan__cs(v0_st, v797_id, UINT64_C(2), UINT64_C(0));
-        clv_f86_ssh__auth_chan__cs(v0_st, v797_id, UINT64_C(3), UINT64_C(0));
-        clv_f86_ssh__auth_chan__cs(v0_st, v797_id, UINT64_C(4), UINT64_C(0));
-        clv_f86_ssh__auth_chan__cs(v0_st, v797_id, UINT64_C(5), UINT64_C(0));
-        clv_f86_ssh__auth_chan__cs(v0_st, v797_id, UINT64_C(6), UINT64_C(0));
-        goto L8_opt_inline_796_exit;
+      v623_id = v501_call;
+      { /* block opt_inline_622_exit */
+        clv_f86_ssh__auth_chan__cs(v0_st, v623_id, UINT64_C(0), UINT64_C(3));
+        clv_f86_ssh__auth_chan__cs(v0_st, v623_id, UINT64_C(1), UINT64_C(0));
+        clv_f86_ssh__auth_chan__cs(v0_st, v623_id, UINT64_C(2), UINT64_C(0));
+        clv_f86_ssh__auth_chan__cs(v0_st, v623_id, UINT64_C(3), UINT64_C(0));
+        clv_f86_ssh__auth_chan__cs(v0_st, v623_id, UINT64_C(4), UINT64_C(0));
+        clv_f86_ssh__auth_chan__cs(v0_st, v623_id, UINT64_C(5), UINT64_C(0));
+        clv_f86_ssh__auth_chan__cs(v0_st, v623_id, UINT64_C(6), UINT64_C(0));
+        goto L8_opt_inline_622_exit;
       }
-      L8_opt_inline_796_exit:;
-      v803_at = v667_call;
-      { /* block opt_inline_801_exit */
-        v804_t = v803_at <= v2_m_len;
-        if (v804_t) {
-          v807_t = v2_m_len - v803_at;
-          v808_t = UINT64_C(4) <= v807_t;
-          v805_and = v808_t;
+      L8_opt_inline_622_exit:;
+      v629_at = v493_call;
+      { /* block opt_inline_627_exit */
+        v630_t = v629_at <= v2_m_len;
+        if (v630_t) {
+          v633_t = v2_m_len - v629_at;
+          v634_t = UINT64_C(4) <= v633_t;
+          v631_and = v634_t;
         } else {
-          v805_and = 0u;
+          v631_and = 0u;
         }
-        if (v805_and) {
-          v817_p = ((uint8_t *)v1_m) + (size_t)v803_at;
-          v816_ld = clv_ld32(v817_p);
-          v818_bsw = __builtin_bswap32(v816_ld);
-          v819_t = (uint64_t)v818_bsw;
-          v809_ite = v819_t;
+        if (v631_and) {
+          v643_p = ((uint8_t *)v1_m) + (size_t)v629_at;
+          v642_ld = clv_ld32(v643_p);
+          v644_bsw = __builtin_bswap32(v642_ld);
+          v645_t = (uint64_t)v644_bsw;
+          v635_ite = v645_t;
         } else {
-          v809_ite = UINT64_C(0);
+          v635_ite = UINT64_C(0);
         }
-        v679_call = v809_ite;
-        goto L9_opt_inline_801_exit;
+        v505_call = v635_ite;
+        goto L9_opt_inline_627_exit;
       }
-      L9_opt_inline_801_exit:;
-      v821_id = v675_call;
-      v823_v = v679_call;
-      { /* block opt_inline_820_exit */
-        v824_call = clv_f84_ssh__chWord(v821_id, UINT64_C(1));
-        v825_t = v824_call & UINT64_C(255);
-        clv_st64(v0_st + (size_t)v825_t * 8u, v823_v);
-        goto L10_opt_inline_820_exit;
+      L9_opt_inline_627_exit:;
+      v647_id = v501_call;
+      v649_v = v505_call;
+      { /* block opt_inline_646_exit */
+        v650_call = clv_f84_ssh__chWord(v647_id, UINT64_C(1));
+        v651_t = v650_call & UINT64_C(255);
+        clv_st64(v0_st + (size_t)v651_t * 8u, v649_v);
+        goto L10_opt_inline_646_exit;
       }
-      L10_opt_inline_820_exit:;
-      v680_t = v667_call + UINT64_C(4);
-      { /* block opt_inline_826_exit */
-        v829_t = v680_t <= v2_m_len;
-        if (v829_t) {
-          v832_t = v2_m_len - v680_t;
-          v833_t = UINT64_C(4) <= v832_t;
-          v830_and = v833_t;
+      L10_opt_inline_646_exit:;
+      v506_t = v493_call + UINT64_C(4);
+      { /* block opt_inline_652_exit */
+        v655_t = v506_t <= v2_m_len;
+        if (v655_t) {
+          v658_t = v2_m_len - v506_t;
+          v659_t = UINT64_C(4) <= v658_t;
+          v656_and = v659_t;
         } else {
-          v830_and = 0u;
+          v656_and = 0u;
         }
-        if (v830_and) {
-          v842_p = ((uint8_t *)v1_m) + (size_t)v680_t;
-          v841_ld = clv_ld32(v842_p);
-          v843_bsw = __builtin_bswap32(v841_ld);
-          v844_t = (uint64_t)v843_bsw;
-          v834_ite = v844_t;
+        if (v656_and) {
+          v668_p = ((uint8_t *)v1_m) + (size_t)v506_t;
+          v667_ld = clv_ld32(v668_p);
+          v669_bsw = __builtin_bswap32(v667_ld);
+          v670_t = (uint64_t)v669_bsw;
+          v660_ite = v670_t;
         } else {
-          v834_ite = UINT64_C(0);
+          v660_ite = UINT64_C(0);
         }
-        v681_call = v834_ite;
-        goto L11_opt_inline_826_exit;
+        v507_call = v660_ite;
+        goto L11_opt_inline_652_exit;
       }
-      L11_opt_inline_826_exit:;
-      v846_id = v675_call;
-      v848_v = v681_call;
-      { /* block opt_inline_845_exit */
-        v849_call = clv_f84_ssh__chWord(v846_id, UINT64_C(3));
-        v850_t = v849_call & UINT64_C(255);
-        clv_st64(v0_st + (size_t)v850_t * 8u, v848_v);
-        goto L12_opt_inline_845_exit;
+      L11_opt_inline_652_exit:;
+      v672_id = v501_call;
+      v674_v = v507_call;
+      { /* block opt_inline_671_exit */
+        v675_call = clv_f84_ssh__chWord(v672_id, UINT64_C(3));
+        v676_t = v675_call & UINT64_C(255);
+        clv_st64(v0_st + (size_t)v676_t * 8u, v674_v);
+        goto L12_opt_inline_671_exit;
       }
-      L12_opt_inline_845_exit:;
-      v682_t = v667_call + UINT64_C(8);
-      { /* block opt_inline_851_exit */
-        v854_t = v682_t <= v2_m_len;
-        if (v854_t) {
-          v857_t = v2_m_len - v682_t;
-          v858_t = UINT64_C(4) <= v857_t;
-          v855_and = v858_t;
+      L12_opt_inline_671_exit:;
+      v508_t = v493_call + UINT64_C(8);
+      { /* block opt_inline_677_exit */
+        v680_t = v508_t <= v2_m_len;
+        if (v680_t) {
+          v683_t = v2_m_len - v508_t;
+          v684_t = UINT64_C(4) <= v683_t;
+          v681_and = v684_t;
         } else {
-          v855_and = 0u;
+          v681_and = 0u;
         }
-        if (v855_and) {
-          v867_p = ((uint8_t *)v1_m) + (size_t)v682_t;
-          v866_ld = clv_ld32(v867_p);
-          v868_bsw = __builtin_bswap32(v866_ld);
-          v869_t = (uint64_t)v868_bsw;
-          v859_ite = v869_t;
+        if (v681_and) {
+          v693_p = ((uint8_t *)v1_m) + (size_t)v508_t;
+          v692_ld = clv_ld32(v693_p);
+          v694_bsw = __builtin_bswap32(v692_ld);
+          v695_t = (uint64_t)v694_bsw;
+          v685_ite = v695_t;
         } else {
-          v859_ite = UINT64_C(0);
+          v685_ite = UINT64_C(0);
         }
-        v683_call = v859_ite;
-        goto L13_opt_inline_851_exit;
+        v509_call = v685_ite;
+        goto L13_opt_inline_677_exit;
       }
-      L13_opt_inline_851_exit:;
-      v684_call = clv_f88_ssh__clampMax(v683_call);
-      v871_id = v675_call;
-      { /* block opt_inline_870_exit */
-        v874_call = clv_f84_ssh__chWord(v871_id, UINT64_C(5));
-        v875_t = v874_call & UINT64_C(255);
-        clv_st64(v0_st + (size_t)v875_t * 8u, v684_call);
-        goto L14_opt_inline_870_exit;
+      L13_opt_inline_677_exit:;
+      v510_call = clv_f89_ssh__clampMax(v509_call);
+      v697_id = v501_call;
+      { /* block opt_inline_696_exit */
+        v700_call = clv_f84_ssh__chWord(v697_id, UINT64_C(5));
+        v701_t = v700_call & UINT64_C(255);
+        clv_st64(v0_st + (size_t)v701_t * 8u, v510_call);
+        goto L14_opt_inline_696_exit;
       }
-      L14_opt_inline_870_exit:;
+      L14_opt_inline_696_exit:;
       v10_call = UINT64_C(0);
-      goto L3_opt_inline_663_exit;
+      goto L3_opt_inline_489_exit;
     }
-    L3_opt_inline_663_exit:;
+    L3_opt_inline_489_exit:;
     return v10_call;
   }
   v11_t = v6_call < UINT64_C(91);
@@ -25524,25 +25212,16 @@ uint64_t clv_f87_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1
   if (v17_t) {
     return UINT64_C(0xffffffffffffff0c);
   }
-  v116_id = v16_call;
-  v19_t = v6_call == UINT64_C(91);
-  { /* block inl_115_exit */
-    __builtin_memmove(v118_cpy, v0_st, 2048);
-    { /* block inl_122_exit */
-      v124_t = v116_id & UINT64_C(15);
-      v125_t = v124_t * UINT64_C(8);
-      v126_t = UINT64_C(64) + v125_t;
-      v128_t = v126_t + UINT64_C(0);
-      v119_call = v128_t;
-      goto L17_inl_122_exit;
-    }
-    L17_inl_122_exit:;
-    v120_t = v119_call & UINT64_C(255);
-    v121_ld = clv_ld64(v118_cpy + (size_t)v120_t * 8u);
-    v18_call = v121_ld;
-    goto L16_inl_115_exit;
+  v703_id = v16_call;
+  { /* block opt_inline_702_exit */
+    v705_call = clv_f84_ssh__chWord(v703_id, UINT64_C(0));
+    v706_t = v705_call & UINT64_C(255);
+    v707_ld = clv_ld64(v0_st + (size_t)v706_t * 8u);
+    v18_call = v707_ld;
+    goto L16_opt_inline_702_exit;
   }
-  L16_inl_115_exit:;
+  L16_opt_inline_702_exit:;
+  v19_t = v6_call == UINT64_C(91);
   if (v19_t) {
     v20_or = 1u;
   } else {
@@ -25556,150 +25235,150 @@ uint64_t clv_f87_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1
     }
     v23_t = v6_call == UINT64_C(92);
     if (v23_t) {
-      { /* block inl_129_exit */
-        { /* block inl_136_exit */
-          v132_call = 0u;
-          goto L19_inl_136_exit;
+      { /* block inl_115_exit */
+        { /* block inl_122_exit */
+          v118_call = 0u;
+          goto L18_inl_122_exit;
         }
-        L19_inl_136_exit:;
-        if (v132_call) {
-          v133_ite = UINT64_C(9);
+        L18_inl_122_exit:;
+        if (v118_call) {
+          v119_ite = UINT64_C(9);
         } else {
-          { /* block inl_138_exit */
-            v141_t = UINT64_C(9) <= v2_m_len;
-            if (v141_t) {
-              v144_t = v2_m_len - UINT64_C(9);
-              v145_t = UINT64_C(4) <= v144_t;
-              v142_and = v145_t;
+          { /* block inl_124_exit */
+            v127_t = UINT64_C(9) <= v2_m_len;
+            if (v127_t) {
+              v130_t = v2_m_len - UINT64_C(9);
+              v131_t = UINT64_C(4) <= v130_t;
+              v128_and = v131_t;
             } else {
-              v142_and = 0u;
+              v128_and = 0u;
             }
-            if (v142_and) {
-              v154_p = ((uint8_t *)v1_m) + 9u;
-              v153_ld = clv_ld32(v154_p);
-              v155_bsw = __builtin_bswap32(v153_ld);
-              v156_t = (uint64_t)v155_bsw;
-              v146_ite = v156_t;
+            if (v128_and) {
+              v140_p = ((uint8_t *)v1_m) + 9u;
+              v139_ld = clv_ld32(v140_p);
+              v141_bsw = __builtin_bswap32(v139_ld);
+              v142_t = (uint64_t)v141_bsw;
+              v132_ite = v142_t;
             } else {
-              v146_ite = UINT64_C(0);
+              v132_ite = UINT64_C(0);
             }
-            v134_call = v146_ite;
-            goto L20_inl_138_exit;
+            v120_call = v132_ite;
+            goto L19_inl_124_exit;
           }
-          L20_inl_138_exit:;
-          v159_n = v134_call;
-          { /* block inl_157_exit */
-            v160_t = UINT64_C(9) <= v2_m_len;
-            if (v160_t) {
-              v162_t = v2_m_len - UINT64_C(9);
-              v163_t = UINT64_C(4) <= v162_t;
-              v161_and = v163_t;
+          L19_inl_124_exit:;
+          v145_n = v120_call;
+          { /* block inl_143_exit */
+            v146_t = UINT64_C(9) <= v2_m_len;
+            if (v146_t) {
+              v148_t = v2_m_len - UINT64_C(9);
+              v149_t = UINT64_C(4) <= v148_t;
+              v147_and = v149_t;
             } else {
-              v161_and = 0u;
+              v147_and = 0u;
             }
-            if (v161_and) {
-              v165_t = v2_m_len - UINT64_C(9);
-              v166_t = v165_t - UINT64_C(4);
-              v167_t = v159_n <= v166_t;
-              v164_and = v167_t;
+            if (v147_and) {
+              v151_t = v2_m_len - UINT64_C(9);
+              v152_t = v151_t - UINT64_C(4);
+              v153_t = v145_n <= v152_t;
+              v150_and = v153_t;
             } else {
-              v164_and = 0u;
+              v150_and = 0u;
             }
-            if (v164_and) {
-              v170_t = UINT64_C(13) + v159_n;
-              v168_ite = v170_t;
+            if (v150_and) {
+              v156_t = UINT64_C(13) + v145_n;
+              v154_ite = v156_t;
             } else {
-              v168_ite = UINT64_C(0xffffffffffffff04);
+              v154_ite = UINT64_C(0xffffffffffffff04);
             }
-            v135_call = v168_ite;
-            goto L21_inl_157_exit;
+            v121_call = v154_ite;
+            goto L20_inl_143_exit;
           }
-          L21_inl_157_exit:;
-          v133_ite = v135_call;
+          L20_inl_143_exit:;
+          v119_ite = v121_call;
         }
-        v24_call = v133_ite;
-        goto L18_inl_129_exit;
+        v24_call = v119_ite;
+        goto L17_inl_115_exit;
       }
-      L18_inl_129_exit:;
-      v173_at = v24_call;
-      { /* block inl_171_exit */
-        { /* block inl_178_exit */
-          v179_t = v173_at >= UINT64_C(0xffffffffffffff00);
-          v174_call = v179_t;
-          goto L23_inl_178_exit;
+      L17_inl_115_exit:;
+      v159_at = v24_call;
+      { /* block inl_157_exit */
+        { /* block inl_164_exit */
+          v165_t = v159_at >= UINT64_C(0xffffffffffffff00);
+          v160_call = v165_t;
+          goto L22_inl_164_exit;
         }
-        L23_inl_178_exit:;
-        if (v174_call) {
-          v175_ite = v173_at;
+        L22_inl_164_exit:;
+        if (v160_call) {
+          v161_ite = v159_at;
         } else {
-          { /* block inl_180_exit */
-            v183_t = v173_at <= v2_m_len;
-            if (v183_t) {
-              v186_t = v2_m_len - v173_at;
-              v187_t = UINT64_C(4) <= v186_t;
-              v184_and = v187_t;
+          { /* block inl_166_exit */
+            v169_t = v159_at <= v2_m_len;
+            if (v169_t) {
+              v172_t = v2_m_len - v159_at;
+              v173_t = UINT64_C(4) <= v172_t;
+              v170_and = v173_t;
             } else {
-              v184_and = 0u;
+              v170_and = 0u;
             }
-            if (v184_and) {
-              v196_p = ((uint8_t *)v1_m) + (size_t)v173_at;
-              v195_ld = clv_ld32(v196_p);
-              v197_bsw = __builtin_bswap32(v195_ld);
-              v198_t = (uint64_t)v197_bsw;
-              v188_ite = v198_t;
+            if (v170_and) {
+              v182_p = ((uint8_t *)v1_m) + (size_t)v159_at;
+              v181_ld = clv_ld32(v182_p);
+              v183_bsw = __builtin_bswap32(v181_ld);
+              v184_t = (uint64_t)v183_bsw;
+              v174_ite = v184_t;
             } else {
-              v188_ite = UINT64_C(0);
+              v174_ite = UINT64_C(0);
             }
-            v176_call = v188_ite;
-            goto L24_inl_180_exit;
+            v162_call = v174_ite;
+            goto L23_inl_166_exit;
           }
-          L24_inl_180_exit:;
-          v201_n = v176_call;
-          { /* block inl_199_exit */
-            v202_t = v173_at <= v2_m_len;
-            if (v202_t) {
-              v204_t = v2_m_len - v173_at;
-              v205_t = UINT64_C(4) <= v204_t;
-              v203_and = v205_t;
+          L23_inl_166_exit:;
+          v187_n = v162_call;
+          { /* block inl_185_exit */
+            v188_t = v159_at <= v2_m_len;
+            if (v188_t) {
+              v190_t = v2_m_len - v159_at;
+              v191_t = UINT64_C(4) <= v190_t;
+              v189_and = v191_t;
             } else {
-              v203_and = 0u;
+              v189_and = 0u;
             }
-            if (v203_and) {
-              v207_t = v2_m_len - v173_at;
-              v208_t = v207_t - UINT64_C(4);
-              v209_t = v201_n <= v208_t;
-              v206_and = v209_t;
+            if (v189_and) {
+              v193_t = v2_m_len - v159_at;
+              v194_t = v193_t - UINT64_C(4);
+              v195_t = v187_n <= v194_t;
+              v192_and = v195_t;
             } else {
-              v206_and = 0u;
+              v192_and = 0u;
             }
-            if (v206_and) {
-              v211_t = v173_at + UINT64_C(4);
-              v212_t = v211_t + v201_n;
-              v210_ite = v212_t;
+            if (v192_and) {
+              v197_t = v159_at + UINT64_C(4);
+              v198_t = v197_t + v187_n;
+              v196_ite = v198_t;
             } else {
-              v210_ite = UINT64_C(0xffffffffffffff04);
+              v196_ite = UINT64_C(0xffffffffffffff04);
             }
-            v177_call = v210_ite;
-            goto L25_inl_199_exit;
+            v163_call = v196_ite;
+            goto L24_inl_185_exit;
           }
-          L25_inl_199_exit:;
-          v175_ite = v177_call;
+          L24_inl_185_exit:;
+          v161_ite = v163_call;
         }
-        v25_call = v175_ite;
-        goto L22_inl_171_exit;
+        v25_call = v161_ite;
+        goto L21_inl_157_exit;
       }
-      L22_inl_171_exit:;
+      L21_inl_157_exit:;
       v26_t = v2_m_len < UINT64_C(9);
       if (v26_t) {
         v27_or = 1u;
       } else {
-        v213_x = v25_call;
-        { /* block inl_213_exit */
-          v214_t = v213_x >= UINT64_C(0xffffffffffffff00);
-          v28_call = v214_t;
-          goto L26_inl_213_exit;
+        v199_x = v25_call;
+        { /* block inl_199_exit */
+          v200_t = v199_x >= UINT64_C(0xffffffffffffff00);
+          v28_call = v200_t;
+          goto L25_inl_199_exit;
         }
-        L26_inl_213_exit:;
+        L25_inl_199_exit:;
         v27_or = v28_call;
       }
       if (v27_or) {
@@ -25711,219 +25390,178 @@ uint64_t clv_f87_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1
       if (v29_or) {
         return UINT64_C(0xffffffffffffff04);
       }
-      { /* block inl_215_exit */
-        v218_t = UINT64_C(5) <= v2_m_len;
-        if (v218_t) {
-          v221_t = v2_m_len - UINT64_C(5);
-          v222_t = UINT64_C(4) <= v221_t;
-          v219_and = v222_t;
+      { /* block inl_201_exit */
+        v204_t = UINT64_C(5) <= v2_m_len;
+        if (v204_t) {
+          v207_t = v2_m_len - UINT64_C(5);
+          v208_t = UINT64_C(4) <= v207_t;
+          v205_and = v208_t;
         } else {
-          v219_and = 0u;
+          v205_and = 0u;
         }
-        if (v219_and) {
-          v231_p = ((uint8_t *)v1_m) + 5u;
-          v230_ld = clv_ld32(v231_p);
-          v232_bsw = __builtin_bswap32(v230_ld);
-          v233_t = (uint64_t)v232_bsw;
-          v223_ite = v233_t;
+        if (v205_and) {
+          v217_p = ((uint8_t *)v1_m) + 5u;
+          v216_ld = clv_ld32(v217_p);
+          v218_bsw = __builtin_bswap32(v216_ld);
+          v219_t = (uint64_t)v218_bsw;
+          v209_ite = v219_t;
         } else {
-          v223_ite = UINT64_C(0);
+          v209_ite = UINT64_C(0);
         }
-        v31_call = v223_ite;
-        goto L27_inl_215_exit;
+        v31_call = v209_ite;
+        goto L26_inl_201_exit;
       }
-      L27_inl_215_exit:;
-      v877_id = v16_call;
+      L26_inl_201_exit:;
+      v709_id = v16_call;
       clv_st64(v3_ev + 32u, v31_call);
-      { /* block opt_inline_876_exit */
-        { /* block opt_inline_881_exit */
-          v885_call = clv_f84_ssh__chWord(v877_id, UINT64_C(0));
-          v886_t = v885_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v886_t * 8u, UINT64_C(0));
-          goto L29_opt_inline_881_exit;
+      { /* block opt_inline_708_exit */
+        { /* block opt_inline_713_exit */
+          v717_call = clv_f84_ssh__chWord(v709_id, UINT64_C(0));
+          v718_t = v717_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v718_t * 8u, UINT64_C(0));
+          goto L28_opt_inline_713_exit;
         }
-        L29_opt_inline_881_exit:;
-        { /* block opt_inline_887_exit */
-          v891_call = clv_f84_ssh__chWord(v877_id, UINT64_C(1));
-          v892_t = v891_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v892_t * 8u, UINT64_C(0));
-          goto L30_opt_inline_887_exit;
+        L28_opt_inline_713_exit:;
+        { /* block opt_inline_719_exit */
+          v723_call = clv_f84_ssh__chWord(v709_id, UINT64_C(1));
+          v724_t = v723_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v724_t * 8u, UINT64_C(0));
+          goto L29_opt_inline_719_exit;
         }
-        L30_opt_inline_887_exit:;
-        { /* block opt_inline_893_exit */
-          v897_call = clv_f84_ssh__chWord(v877_id, UINT64_C(2));
-          v898_t = v897_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v898_t * 8u, UINT64_C(0));
-          goto L31_opt_inline_893_exit;
+        L29_opt_inline_719_exit:;
+        { /* block opt_inline_725_exit */
+          v729_call = clv_f84_ssh__chWord(v709_id, UINT64_C(2));
+          v730_t = v729_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v730_t * 8u, UINT64_C(0));
+          goto L30_opt_inline_725_exit;
         }
-        L31_opt_inline_893_exit:;
-        { /* block opt_inline_899_exit */
-          v903_call = clv_f84_ssh__chWord(v877_id, UINT64_C(3));
-          v904_t = v903_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v904_t * 8u, UINT64_C(0));
-          goto L32_opt_inline_899_exit;
+        L30_opt_inline_725_exit:;
+        { /* block opt_inline_731_exit */
+          v735_call = clv_f84_ssh__chWord(v709_id, UINT64_C(3));
+          v736_t = v735_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v736_t * 8u, UINT64_C(0));
+          goto L31_opt_inline_731_exit;
         }
-        L32_opt_inline_899_exit:;
-        { /* block opt_inline_905_exit */
-          v909_call = clv_f84_ssh__chWord(v877_id, UINT64_C(4));
-          v910_t = v909_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v910_t * 8u, UINT64_C(0));
-          goto L33_opt_inline_905_exit;
+        L31_opt_inline_731_exit:;
+        { /* block opt_inline_737_exit */
+          v741_call = clv_f84_ssh__chWord(v709_id, UINT64_C(4));
+          v742_t = v741_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v742_t * 8u, UINT64_C(0));
+          goto L32_opt_inline_737_exit;
         }
-        L33_opt_inline_905_exit:;
-        { /* block opt_inline_911_exit */
-          v915_call = clv_f84_ssh__chWord(v877_id, UINT64_C(5));
-          v916_t = v915_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v916_t * 8u, UINT64_C(0));
-          goto L34_opt_inline_911_exit;
+        L32_opt_inline_737_exit:;
+        { /* block opt_inline_743_exit */
+          v747_call = clv_f84_ssh__chWord(v709_id, UINT64_C(5));
+          v748_t = v747_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v748_t * 8u, UINT64_C(0));
+          goto L33_opt_inline_743_exit;
         }
-        L34_opt_inline_911_exit:;
-        { /* block opt_inline_917_exit */
-          v921_call = clv_f84_ssh__chWord(v877_id, UINT64_C(6));
-          v922_t = v921_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v922_t * 8u, UINT64_C(0));
-          goto L35_opt_inline_917_exit;
+        L33_opt_inline_743_exit:;
+        { /* block opt_inline_749_exit */
+          v753_call = clv_f84_ssh__chWord(v709_id, UINT64_C(6));
+          v754_t = v753_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v754_t * 8u, UINT64_C(0));
+          goto L34_opt_inline_749_exit;
         }
-        L35_opt_inline_917_exit:;
-        goto L28_opt_inline_876_exit;
+        L34_opt_inline_749_exit:;
+        goto L27_opt_inline_708_exit;
       }
-      L28_opt_inline_876_exit:;
+      L27_opt_inline_708_exit:;
       return UINT64_C(0);
     }
     v32_t = v2_m_len < UINT64_C(17);
     if (v32_t) {
       return UINT64_C(0xffffffffffffff04);
     }
-    { /* block inl_234_exit */
-      v250_p = ((uint8_t *)v1_m) + 5u;
-      v249_ld = clv_ld32(v250_p);
-      v251_bsw = __builtin_bswap32(v249_ld);
-      v252_t = (uint64_t)v251_bsw;
-      v33_call = v252_t;
-      goto L36_inl_234_exit;
+    { /* block inl_220_exit */
+      v236_p = ((uint8_t *)v1_m) + 5u;
+      v235_ld = clv_ld32(v236_p);
+      v237_bsw = __builtin_bswap32(v235_ld);
+      v238_t = (uint64_t)v237_bsw;
+      v33_call = v238_t;
+      goto L35_inl_220_exit;
     }
-    L36_inl_234_exit:;
-    v254_id = v16_call;
-    { /* block inl_266_exit */
-      v282_p = ((uint8_t *)v1_m) + 9u;
-      v281_ld = clv_ld32(v282_p);
-      v283_bsw = __builtin_bswap32(v281_ld);
-      v284_t = (uint64_t)v283_bsw;
-      v34_call = v284_t;
-      goto L37_inl_266_exit;
+    L35_inl_220_exit:;
+    v756_id = v16_call;
+    v758_v = v33_call;
+    { /* block opt_inline_755_exit */
+      v759_call = clv_f84_ssh__chWord(v756_id, UINT64_C(1));
+      v760_t = v759_call & UINT64_C(255);
+      clv_st64(v0_st + (size_t)v760_t * 8u, v758_v);
+      goto L36_opt_inline_755_exit;
     }
-    L37_inl_266_exit:;
-    v286_id = v16_call;
-    { /* block inl_298_exit */
-      v314_p = ((uint8_t *)v1_m) + 13u;
-      v313_ld = clv_ld32(v314_p);
-      v315_bsw = __builtin_bswap32(v313_ld);
-      v316_t = (uint64_t)v315_bsw;
-      v35_call = v316_t;
-      goto L38_inl_298_exit;
+    L36_opt_inline_755_exit:;
+    { /* block inl_239_exit */
+      v255_p = ((uint8_t *)v1_m) + 9u;
+      v254_ld = clv_ld32(v255_p);
+      v256_bsw = __builtin_bswap32(v254_ld);
+      v257_t = (uint64_t)v256_bsw;
+      v34_call = v257_t;
+      goto L37_inl_239_exit;
     }
-    L38_inl_298_exit:;
-    v321_id = v16_call;
-    v334_id = v16_call;
-    v256_v = v33_call;
-    { /* block inl_253_exit */
-      { /* block inl_259_exit */
-        v261_t = v254_id & UINT64_C(15);
-        v262_t = v261_t * UINT64_C(8);
-        v263_t = UINT64_C(64) + v262_t;
-        v265_t = v263_t + UINT64_C(1);
-        v257_call = v265_t;
-        goto L40_inl_259_exit;
-      }
-      L40_inl_259_exit:;
-      v258_t = v257_call & UINT64_C(255);
-      clv_st64(v0_st + (size_t)v258_t * 8u, v256_v);
-      goto L39_inl_253_exit;
+    L37_inl_239_exit:;
+    v762_id = v16_call;
+    v764_v = v34_call;
+    { /* block opt_inline_761_exit */
+      v765_call = clv_f84_ssh__chWord(v762_id, UINT64_C(3));
+      v766_t = v765_call & UINT64_C(255);
+      clv_st64(v0_st + (size_t)v766_t * 8u, v764_v);
+      goto L38_opt_inline_761_exit;
     }
-    L39_inl_253_exit:;
-    v288_v = v34_call;
-    v317_m = v35_call;
-    { /* block inl_317_exit */
-      v318_t = v317_m < UINT64_C(0x3ff0c);
-      if (v318_t) {
-        v319_ite = v317_m;
+    L38_opt_inline_761_exit:;
+    { /* block inl_258_exit */
+      v274_p = ((uint8_t *)v1_m) + 13u;
+      v273_ld = clv_ld32(v274_p);
+      v275_bsw = __builtin_bswap32(v273_ld);
+      v276_t = (uint64_t)v275_bsw;
+      v35_call = v276_t;
+      goto L39_inl_258_exit;
+    }
+    L39_inl_258_exit:;
+    v277_m = v35_call;
+    { /* block inl_277_exit */
+      v278_t = v277_m < UINT64_C(0x3ff0c);
+      if (v278_t) {
+        v279_ite = v277_m;
       } else {
-        v319_ite = UINT64_C(0x3ff0c);
+        v279_ite = UINT64_C(0x3ff0c);
       }
-      v36_call = v319_ite;
-      goto L41_inl_317_exit;
+      v36_call = v279_ite;
+      goto L40_inl_277_exit;
     }
-    L41_inl_317_exit:;
-    { /* block inl_285_exit */
-      { /* block inl_291_exit */
-        v293_t = v286_id & UINT64_C(15);
-        v294_t = v293_t * UINT64_C(8);
-        v295_t = UINT64_C(64) + v294_t;
-        v297_t = v295_t + UINT64_C(3);
-        v289_call = v297_t;
-        goto L43_inl_291_exit;
-      }
-      L43_inl_291_exit:;
-      v290_t = v289_call & UINT64_C(255);
-      clv_st64(v0_st + (size_t)v290_t * 8u, v288_v);
-      goto L42_inl_285_exit;
+    L40_inl_277_exit:;
+    v768_id = v16_call;
+    v770_v = v36_call;
+    { /* block opt_inline_767_exit */
+      v771_call = clv_f84_ssh__chWord(v768_id, UINT64_C(5));
+      v772_t = v771_call & UINT64_C(255);
+      clv_st64(v0_st + (size_t)v772_t * 8u, v770_v);
+      goto L41_opt_inline_767_exit;
     }
-    L42_inl_285_exit:;
-    v323_v = v36_call;
-    { /* block inl_320_exit */
-      { /* block inl_326_exit */
-        v328_t = v321_id & UINT64_C(15);
-        v329_t = v328_t * UINT64_C(8);
-        v330_t = UINT64_C(64) + v329_t;
-        v332_t = v330_t + UINT64_C(5);
-        v324_call = v332_t;
-        goto L45_inl_326_exit;
-      }
-      L45_inl_326_exit:;
-      v325_t = v324_call & UINT64_C(255);
-      clv_st64(v0_st + (size_t)v325_t * 8u, v323_v);
-      goto L44_inl_320_exit;
+    L41_opt_inline_767_exit:;
+    v774_id = v16_call;
+    { /* block opt_inline_773_exit */
+      v777_call = clv_f84_ssh__chWord(v774_id, UINT64_C(0));
+      v778_t = v777_call & UINT64_C(255);
+      clv_st64(v0_st + (size_t)v778_t * 8u, UINT64_C(2));
+      goto L42_opt_inline_773_exit;
     }
-    L44_inl_320_exit:;
-    { /* block inl_333_exit */
-      { /* block inl_339_exit */
-        v341_t = v334_id & UINT64_C(15);
-        v342_t = v341_t * UINT64_C(8);
-        v343_t = UINT64_C(64) + v342_t;
-        v345_t = v343_t + UINT64_C(0);
-        v337_call = v345_t;
-        goto L47_inl_339_exit;
-      }
-      L47_inl_339_exit:;
-      v338_t = v337_call & UINT64_C(255);
-      clv_st64(v0_st + (size_t)v338_t * 8u, UINT64_C(2));
-      goto L46_inl_333_exit;
-    }
-    L46_inl_333_exit:;
+    L42_opt_inline_773_exit:;
     return UINT64_C(0);
   }
   v37_t = v18_call != UINT64_C(2);
   if (v37_t) {
     return UINT64_C(0xffffffffffffff0c);
   }
-  v347_id = v16_call;
-  { /* block inl_346_exit */
-    __builtin_memmove(v349_cpy, v0_st, 2048);
-    { /* block inl_353_exit */
-      v355_t = v347_id & UINT64_C(15);
-      v356_t = v355_t * UINT64_C(8);
-      v357_t = UINT64_C(64) + v356_t;
-      v359_t = v357_t + UINT64_C(6);
-      v350_call = v359_t;
-      goto L49_inl_353_exit;
-    }
-    L49_inl_353_exit:;
-    v351_t = v350_call & UINT64_C(255);
-    v352_ld = clv_ld64(v349_cpy + (size_t)v351_t * 8u);
-    v38_call = v352_ld;
-    goto L48_inl_346_exit;
+  v780_id = v16_call;
+  { /* block opt_inline_779_exit */
+    v782_call = clv_f84_ssh__chWord(v780_id, UINT64_C(6));
+    v783_t = v782_call & UINT64_C(255);
+    v784_ld = clv_ld64(v0_st + (size_t)v783_t * 8u);
+    v38_call = v784_ld;
+    goto L43_opt_inline_779_exit;
   }
-  L48_inl_346_exit:;
+  L43_opt_inline_779_exit:;
   v39_t = v38_call & UINT64_C(8);
   v40_t = v39_t != UINT64_C(0);
   if (v40_t) {
@@ -25935,84 +25573,67 @@ uint64_t clv_f87_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1
     if (v42_t) {
       return UINT64_C(0xffffffffffffff04);
     }
-    v361_id = v16_call;
-    { /* block inl_374_exit */
-      v390_p = ((uint8_t *)v1_m) + 5u;
-      v389_ld = clv_ld32(v390_p);
-      v391_bsw = __builtin_bswap32(v389_ld);
-      v392_t = (uint64_t)v391_bsw;
-      v44_call = v392_t;
-      goto L50_inl_374_exit;
+    v786_id = v16_call;
+    { /* block opt_inline_785_exit */
+      v788_call = clv_f84_ssh__chWord(v786_id, UINT64_C(3));
+      v789_t = v788_call & UINT64_C(255);
+      v790_ld = clv_ld64(v0_st + (size_t)v789_t * 8u);
+      v43_call = v790_ld;
+      goto L44_opt_inline_785_exit;
     }
-    L50_inl_374_exit:;
-    { /* block inl_360_exit */
-      __builtin_memmove(v363_cpy, v0_st, 2048);
-      { /* block inl_367_exit */
-        v369_t = v361_id & UINT64_C(15);
-        v370_t = v369_t * UINT64_C(8);
-        v371_t = UINT64_C(64) + v370_t;
-        v373_t = v371_t + UINT64_C(3);
-        v364_call = v373_t;
-        goto L52_inl_367_exit;
-      }
-      L52_inl_367_exit:;
-      v365_t = v364_call & UINT64_C(255);
-      v366_ld = clv_ld64(v363_cpy + (size_t)v365_t * 8u);
-      v43_call = v366_ld;
-      goto L51_inl_360_exit;
+    L44_opt_inline_785_exit:;
+    { /* block inl_280_exit */
+      v296_p = ((uint8_t *)v1_m) + 5u;
+      v295_ld = clv_ld32(v296_p);
+      v297_bsw = __builtin_bswap32(v295_ld);
+      v298_t = (uint64_t)v297_bsw;
+      v44_call = v298_t;
+      goto L45_inl_280_exit;
     }
-    L51_inl_360_exit:;
-    v394_n = v44_call;
-    v393_w = v43_call;
-    { /* block inl_393_exit */
-      v395_t = v393_w <= UINT64_C(0xffffffff);
-      if (v395_t) {
-        v397_t = UINT64_C(0xffffffff) - v393_w;
-        v398_t = v394_n <= v397_t;
-        v396_and = v398_t;
+    L45_inl_280_exit:;
+    v299_w = v43_call;
+    v300_n = v44_call;
+    { /* block inl_299_exit */
+      v301_t = v299_w <= UINT64_C(0xffffffff);
+      if (v301_t) {
+        v303_t = UINT64_C(0xffffffff) - v299_w;
+        v304_t = v300_n <= v303_t;
+        v302_and = v304_t;
       } else {
-        v396_and = 0u;
+        v302_and = 0u;
       }
-      if (v396_and) {
-        v400_t = v393_w + v394_n;
-        v399_ite = v400_t;
+      if (v302_and) {
+        v306_t = v299_w + v300_n;
+        v305_ite = v306_t;
       } else {
-        v399_ite = UINT64_C(0xffffffffffffffff);
+        v305_ite = UINT64_C(0xffffffffffffffff);
       }
-      v45_call = v399_ite;
-      goto L53_inl_393_exit;
+      v45_call = v305_ite;
+      goto L46_inl_299_exit;
     }
-    L53_inl_393_exit:;
+    L46_inl_299_exit:;
     v46_t = v45_call == UINT64_C(0xffffffffffffffff);
     if (v46_t) {
       return UINT64_C(0xffffffffffffff0b);
     }
-    v402_id = v16_call;
-    v404_v = v45_call;
-    { /* block inl_414_exit */
-      v430_p = ((uint8_t *)v1_m) + 5u;
-      v429_ld = clv_ld32(v430_p);
-      v431_bsw = __builtin_bswap32(v429_ld);
-      v432_t = (uint64_t)v431_bsw;
-      v47_call = v432_t;
-      goto L54_inl_414_exit;
+    v792_id = v16_call;
+    v794_v = v45_call;
+    { /* block opt_inline_791_exit */
+      v795_call = clv_f84_ssh__chWord(v792_id, UINT64_C(3));
+      v796_t = v795_call & UINT64_C(255);
+      clv_st64(v0_st + (size_t)v796_t * 8u, v794_v);
+      goto L47_opt_inline_791_exit;
     }
-    L54_inl_414_exit:;
-    { /* block inl_401_exit */
-      { /* block inl_407_exit */
-        v409_t = v402_id & UINT64_C(15);
-        v410_t = v409_t * UINT64_C(8);
-        v411_t = UINT64_C(64) + v410_t;
-        v413_t = v411_t + UINT64_C(3);
-        v405_call = v413_t;
-        goto L56_inl_407_exit;
-      }
-      L56_inl_407_exit:;
-      v406_t = v405_call & UINT64_C(255);
-      clv_st64(v0_st + (size_t)v406_t * 8u, v404_v);
-      goto L55_inl_401_exit;
+    L47_opt_inline_791_exit:;
+    { /* block inl_307_exit */
+      v323_p = ((uint8_t *)v1_m) + 5u;
+      v322_ld = clv_ld32(v323_p);
+      v324_bsw = __builtin_bswap32(v322_ld);
+      v325_t = (uint64_t)v324_bsw;
+      v47_call = v325_t;
+      goto L48_inl_307_exit;
     }
-    L55_inl_401_exit:;
+    L48_inl_307_exit:;
     clv_st64(v3_ev + 32u, v47_call);
     return UINT64_C(0);
   }
@@ -26030,85 +25651,85 @@ uint64_t clv_f87_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1
     } else {
       v52_ite = UINT64_C(9);
     }
-    v435_at = v52_ite;
-    { /* block inl_433_exit */
-      { /* block inl_440_exit */
-        v441_t = v435_at >= UINT64_C(0xffffffffffffff00);
-        v436_call = v441_t;
-        goto L58_inl_440_exit;
+    v328_at = v52_ite;
+    { /* block inl_326_exit */
+      { /* block inl_333_exit */
+        v334_t = v328_at >= UINT64_C(0xffffffffffffff00);
+        v329_call = v334_t;
+        goto L50_inl_333_exit;
       }
-      L58_inl_440_exit:;
-      if (v436_call) {
-        v437_ite = v435_at;
+      L50_inl_333_exit:;
+      if (v329_call) {
+        v330_ite = v328_at;
       } else {
-        { /* block inl_442_exit */
-          v445_t = v435_at <= v2_m_len;
-          if (v445_t) {
-            v448_t = v2_m_len - v435_at;
-            v449_t = UINT64_C(4) <= v448_t;
-            v446_and = v449_t;
+        { /* block inl_335_exit */
+          v338_t = v328_at <= v2_m_len;
+          if (v338_t) {
+            v341_t = v2_m_len - v328_at;
+            v342_t = UINT64_C(4) <= v341_t;
+            v339_and = v342_t;
           } else {
-            v446_and = 0u;
+            v339_and = 0u;
           }
-          if (v446_and) {
-            v458_p = ((uint8_t *)v1_m) + (size_t)v435_at;
-            v457_ld = clv_ld32(v458_p);
-            v459_bsw = __builtin_bswap32(v457_ld);
-            v460_t = (uint64_t)v459_bsw;
-            v450_ite = v460_t;
+          if (v339_and) {
+            v351_p = ((uint8_t *)v1_m) + (size_t)v328_at;
+            v350_ld = clv_ld32(v351_p);
+            v352_bsw = __builtin_bswap32(v350_ld);
+            v353_t = (uint64_t)v352_bsw;
+            v343_ite = v353_t;
           } else {
-            v450_ite = UINT64_C(0);
+            v343_ite = UINT64_C(0);
           }
-          v438_call = v450_ite;
-          goto L59_inl_442_exit;
+          v331_call = v343_ite;
+          goto L51_inl_335_exit;
         }
-        L59_inl_442_exit:;
-        v463_n = v438_call;
-        { /* block inl_461_exit */
-          v464_t = v435_at <= v2_m_len;
-          if (v464_t) {
-            v466_t = v2_m_len - v435_at;
-            v467_t = UINT64_C(4) <= v466_t;
-            v465_and = v467_t;
+        L51_inl_335_exit:;
+        v356_n = v331_call;
+        { /* block inl_354_exit */
+          v357_t = v328_at <= v2_m_len;
+          if (v357_t) {
+            v359_t = v2_m_len - v328_at;
+            v360_t = UINT64_C(4) <= v359_t;
+            v358_and = v360_t;
           } else {
-            v465_and = 0u;
+            v358_and = 0u;
           }
-          if (v465_and) {
-            v469_t = v2_m_len - v435_at;
-            v470_t = v469_t - UINT64_C(4);
-            v471_t = v463_n <= v470_t;
-            v468_and = v471_t;
+          if (v358_and) {
+            v362_t = v2_m_len - v328_at;
+            v363_t = v362_t - UINT64_C(4);
+            v364_t = v356_n <= v363_t;
+            v361_and = v364_t;
           } else {
-            v468_and = 0u;
+            v361_and = 0u;
           }
-          if (v468_and) {
-            v473_t = v435_at + UINT64_C(4);
-            v474_t = v473_t + v463_n;
-            v472_ite = v474_t;
+          if (v361_and) {
+            v366_t = v328_at + UINT64_C(4);
+            v367_t = v366_t + v356_n;
+            v365_ite = v367_t;
           } else {
-            v472_ite = UINT64_C(0xffffffffffffff04);
+            v365_ite = UINT64_C(0xffffffffffffff04);
           }
-          v439_call = v472_ite;
-          goto L60_inl_461_exit;
+          v332_call = v365_ite;
+          goto L52_inl_354_exit;
         }
-        L60_inl_461_exit:;
-        v437_ite = v439_call;
+        L52_inl_354_exit:;
+        v330_ite = v332_call;
       }
-      v53_call = v437_ite;
-      goto L57_inl_433_exit;
+      v53_call = v330_ite;
+      goto L49_inl_326_exit;
     }
-    L57_inl_433_exit:;
+    L49_inl_326_exit:;
     v54_t = v2_m_len < v52_ite;
     if (v54_t) {
       v55_or = 1u;
     } else {
-      v475_x = v53_call;
-      { /* block inl_475_exit */
-        v476_t = v475_x >= UINT64_C(0xffffffffffffff00);
-        v56_call = v476_t;
-        goto L61_inl_475_exit;
+      v368_x = v53_call;
+      { /* block inl_368_exit */
+        v369_t = v368_x >= UINT64_C(0xffffffffffffff00);
+        v56_call = v369_t;
+        goto L53_inl_368_exit;
       }
-      L61_inl_475_exit:;
+      L53_inl_368_exit:;
       v55_or = v56_call;
     }
     if (v55_or) {
@@ -26125,218 +25746,192 @@ uint64_t clv_f87_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1
     if (v60_t) {
       return UINT64_C(0xffffffffffffff0c);
     }
-    v479_at = v52_ite;
-    v497_id = v16_call;
-    v511_id = v16_call;
-    { /* block inl_477_exit */
-      v480_t = v479_at <= v2_m_len;
-      if (v480_t) {
-        v483_t = v2_m_len - v479_at;
-        v484_t = UINT64_C(4) <= v483_t;
-        v481_and = v484_t;
+    v372_at = v52_ite;
+    { /* block inl_370_exit */
+      v373_t = v372_at <= v2_m_len;
+      if (v373_t) {
+        v376_t = v2_m_len - v372_at;
+        v377_t = UINT64_C(4) <= v376_t;
+        v374_and = v377_t;
       } else {
-        v481_and = 0u;
+        v374_and = 0u;
       }
-      if (v481_and) {
-        v493_p = ((uint8_t *)v1_m) + (size_t)v479_at;
-        v492_ld = clv_ld32(v493_p);
-        v494_bsw = __builtin_bswap32(v492_ld);
-        v495_t = (uint64_t)v494_bsw;
-        v485_ite = v495_t;
+      if (v374_and) {
+        v386_p = ((uint8_t *)v1_m) + (size_t)v372_at;
+        v385_ld = clv_ld32(v386_p);
+        v387_bsw = __builtin_bswap32(v385_ld);
+        v388_t = (uint64_t)v387_bsw;
+        v378_ite = v388_t;
       } else {
-        v485_ite = UINT64_C(0);
+        v378_ite = UINT64_C(0);
       }
-      v61_call = v485_ite;
-      goto L62_inl_477_exit;
+      v61_call = v378_ite;
+      goto L54_inl_370_exit;
     }
-    L62_inl_477_exit:;
-    { /* block inl_496_exit */
-      __builtin_memmove(v499_cpy, v0_st, 2048);
-      { /* block inl_503_exit */
-        v505_t = v497_id & UINT64_C(15);
-        v506_t = v505_t * UINT64_C(8);
-        v507_t = UINT64_C(64) + v506_t;
-        v509_t = v507_t + UINT64_C(2);
-        v500_call = v509_t;
-        goto L64_inl_503_exit;
-      }
-      L64_inl_503_exit:;
-      v501_t = v500_call & UINT64_C(255);
-      v502_ld = clv_ld64(v499_cpy + (size_t)v501_t * 8u);
-      v62_call = v502_ld;
-      goto L63_inl_496_exit;
+    L54_inl_370_exit:;
+    v798_id = v16_call;
+    { /* block opt_inline_797_exit */
+      v800_call = clv_f84_ssh__chWord(v798_id, UINT64_C(2));
+      v801_t = v800_call & UINT64_C(255);
+      v802_ld = clv_ld64(v0_st + (size_t)v801_t * 8u);
+      v62_call = v802_ld;
+      goto L55_opt_inline_797_exit;
     }
-    L63_inl_496_exit:;
-    { /* block inl_510_exit */
-      __builtin_memmove(v513_cpy, v0_st, 2048);
-      { /* block inl_517_exit */
-        v519_t = v511_id & UINT64_C(15);
-        v520_t = v519_t * UINT64_C(8);
-        v521_t = UINT64_C(64) + v520_t;
-        v523_t = v521_t + UINT64_C(4);
-        v514_call = v523_t;
-        goto L66_inl_517_exit;
-      }
-      L66_inl_517_exit:;
-      v515_t = v514_call & UINT64_C(255);
-      v516_ld = clv_ld64(v513_cpy + (size_t)v515_t * 8u);
-      v63_call = v516_ld;
-      goto L65_inl_510_exit;
+    L55_opt_inline_797_exit:;
+    v804_id = v16_call;
+    { /* block opt_inline_803_exit */
+      v806_call = clv_f84_ssh__chWord(v804_id, UINT64_C(4));
+      v807_t = v806_call & UINT64_C(255);
+      v808_ld = clv_ld64(v0_st + (size_t)v807_t * 8u);
+      v63_call = v808_ld;
+      goto L56_opt_inline_803_exit;
     }
-    L65_inl_510_exit:;
-    v526_n = v61_call;
-    v524_w = v62_call;
-    v525_max = v63_call;
-    { /* block inl_524_exit */
-      v527_t = v526_n <= v524_w;
-      if (v527_t) {
-        v529_t = v526_n <= v525_max;
-        v528_and = v529_t;
+    L56_opt_inline_803_exit:;
+    v389_w = v62_call;
+    v390_max = v63_call;
+    v391_n = v61_call;
+    { /* block inl_389_exit */
+      v392_t = v391_n <= v389_w;
+      if (v392_t) {
+        v394_t = v391_n <= v390_max;
+        v393_and = v394_t;
       } else {
-        v528_and = 0u;
+        v393_and = 0u;
       }
-      if (v528_and) {
-        v531_t = v524_w <= UINT64_C(0xffffffff);
-        v530_and = v531_t;
+      if (v393_and) {
+        v396_t = v389_w <= UINT64_C(0xffffffff);
+        v395_and = v396_t;
       } else {
-        v530_and = 0u;
+        v395_and = 0u;
       }
-      if (v530_and) {
-        v533_t = v524_w - v526_n;
-        v532_ite = v533_t;
+      if (v395_and) {
+        v398_t = v389_w - v391_n;
+        v397_ite = v398_t;
       } else {
-        v532_ite = UINT64_C(0xffffffffffffffff);
+        v397_ite = UINT64_C(0xffffffffffffffff);
       }
-      v64_call = v532_ite;
-      goto L67_inl_524_exit;
+      v64_call = v397_ite;
+      goto L57_inl_389_exit;
     }
-    L67_inl_524_exit:;
+    L57_inl_389_exit:;
     v65_t = v64_call == UINT64_C(0xffffffffffffffff);
     if (v65_t) {
       return UINT64_C(0xffffffffffffff0b);
     }
-    v535_id = v16_call;
-    v537_v = v64_call;
+    v810_id = v16_call;
+    v812_v = v64_call;
+    { /* block opt_inline_809_exit */
+      v813_call = clv_f84_ssh__chWord(v810_id, UINT64_C(2));
+      v814_t = v813_call & UINT64_C(255);
+      clv_st64(v0_st + (size_t)v814_t * 8u, v812_v);
+      goto L58_opt_inline_809_exit;
+    }
+    L58_opt_inline_809_exit:;
     v66_t = v52_ite + UINT64_C(4);
     clv_st64(v3_ev + 24u, v61_call);
     v67_t = v6_call == UINT64_C(95);
-    { /* block inl_534_exit */
-      { /* block inl_540_exit */
-        v542_t = v535_id & UINT64_C(15);
-        v543_t = v542_t * UINT64_C(8);
-        v544_t = UINT64_C(64) + v543_t;
-        v546_t = v544_t + UINT64_C(2);
-        v538_call = v546_t;
-        goto L69_inl_540_exit;
-      }
-      L69_inl_540_exit:;
-      v539_t = v538_call & UINT64_C(255);
-      clv_st64(v0_st + (size_t)v539_t * 8u, v537_v);
-      goto L68_inl_534_exit;
-    }
-    L68_inl_534_exit:;
     clv_st64(v3_ev + 16u, v66_t);
     if (v67_t) {
-      { /* block inl_547_exit */
-        v550_t = UINT64_C(5) <= v2_m_len;
-        if (v550_t) {
-          v553_t = v2_m_len - UINT64_C(5);
-          v554_t = UINT64_C(4) <= v553_t;
-          v551_and = v554_t;
+      { /* block inl_399_exit */
+        v402_t = UINT64_C(5) <= v2_m_len;
+        if (v402_t) {
+          v405_t = v2_m_len - UINT64_C(5);
+          v406_t = UINT64_C(4) <= v405_t;
+          v403_and = v406_t;
         } else {
-          v551_and = 0u;
+          v403_and = 0u;
         }
-        if (v551_and) {
-          v563_p = ((uint8_t *)v1_m) + 5u;
-          v562_ld = clv_ld32(v563_p);
-          v564_bsw = __builtin_bswap32(v562_ld);
-          v565_t = (uint64_t)v564_bsw;
-          v555_ite = v565_t;
+        if (v403_and) {
+          v415_p = ((uint8_t *)v1_m) + 5u;
+          v414_ld = clv_ld32(v415_p);
+          v416_bsw = __builtin_bswap32(v414_ld);
+          v417_t = (uint64_t)v416_bsw;
+          v407_ite = v417_t;
         } else {
-          v555_ite = UINT64_C(0);
+          v407_ite = UINT64_C(0);
         }
-        v68_call = v555_ite;
-        goto L70_inl_547_exit;
+        v68_call = v407_ite;
+        goto L59_inl_399_exit;
       }
-      L70_inl_547_exit:;
+      L59_inl_399_exit:;
       clv_st64(v3_ev + 32u, v68_call);
     }
     return UINT64_C(0);
   }
   v69_t = v6_call == UINT64_C(98);
   if (v69_t) {
-    { /* block inl_566_exit */
-      { /* block inl_573_exit */
-        v569_call = 0u;
-        goto L72_inl_573_exit;
+    { /* block inl_418_exit */
+      { /* block inl_425_exit */
+        v421_call = 0u;
+        goto L61_inl_425_exit;
       }
-      L72_inl_573_exit:;
-      if (v569_call) {
-        v570_ite = UINT64_C(5);
+      L61_inl_425_exit:;
+      if (v421_call) {
+        v422_ite = UINT64_C(5);
       } else {
-        { /* block inl_575_exit */
-          v578_t = UINT64_C(5) <= v2_m_len;
-          if (v578_t) {
-            v581_t = v2_m_len - UINT64_C(5);
-            v582_t = UINT64_C(4) <= v581_t;
-            v579_and = v582_t;
+        { /* block inl_427_exit */
+          v430_t = UINT64_C(5) <= v2_m_len;
+          if (v430_t) {
+            v433_t = v2_m_len - UINT64_C(5);
+            v434_t = UINT64_C(4) <= v433_t;
+            v431_and = v434_t;
           } else {
-            v579_and = 0u;
+            v431_and = 0u;
           }
-          if (v579_and) {
-            v591_p = ((uint8_t *)v1_m) + 5u;
-            v590_ld = clv_ld32(v591_p);
-            v592_bsw = __builtin_bswap32(v590_ld);
-            v593_t = (uint64_t)v592_bsw;
-            v583_ite = v593_t;
+          if (v431_and) {
+            v443_p = ((uint8_t *)v1_m) + 5u;
+            v442_ld = clv_ld32(v443_p);
+            v444_bsw = __builtin_bswap32(v442_ld);
+            v445_t = (uint64_t)v444_bsw;
+            v435_ite = v445_t;
           } else {
-            v583_ite = UINT64_C(0);
+            v435_ite = UINT64_C(0);
           }
-          v571_call = v583_ite;
-          goto L73_inl_575_exit;
+          v423_call = v435_ite;
+          goto L62_inl_427_exit;
         }
-        L73_inl_575_exit:;
-        v596_n = v571_call;
-        { /* block inl_594_exit */
-          v597_t = UINT64_C(5) <= v2_m_len;
-          if (v597_t) {
-            v599_t = v2_m_len - UINT64_C(5);
-            v600_t = UINT64_C(4) <= v599_t;
-            v598_and = v600_t;
+        L62_inl_427_exit:;
+        v448_n = v423_call;
+        { /* block inl_446_exit */
+          v449_t = UINT64_C(5) <= v2_m_len;
+          if (v449_t) {
+            v451_t = v2_m_len - UINT64_C(5);
+            v452_t = UINT64_C(4) <= v451_t;
+            v450_and = v452_t;
           } else {
-            v598_and = 0u;
+            v450_and = 0u;
           }
-          if (v598_and) {
-            v602_t = v2_m_len - UINT64_C(5);
-            v603_t = v602_t - UINT64_C(4);
-            v604_t = v596_n <= v603_t;
-            v601_and = v604_t;
+          if (v450_and) {
+            v454_t = v2_m_len - UINT64_C(5);
+            v455_t = v454_t - UINT64_C(4);
+            v456_t = v448_n <= v455_t;
+            v453_and = v456_t;
           } else {
-            v601_and = 0u;
+            v453_and = 0u;
           }
-          if (v601_and) {
-            v607_t = UINT64_C(9) + v596_n;
-            v605_ite = v607_t;
+          if (v453_and) {
+            v459_t = UINT64_C(9) + v448_n;
+            v457_ite = v459_t;
           } else {
-            v605_ite = UINT64_C(0xffffffffffffff04);
+            v457_ite = UINT64_C(0xffffffffffffff04);
           }
-          v572_call = v605_ite;
-          goto L74_inl_594_exit;
+          v424_call = v457_ite;
+          goto L63_inl_446_exit;
         }
-        L74_inl_594_exit:;
-        v570_ite = v572_call;
+        L63_inl_446_exit:;
+        v422_ite = v424_call;
       }
-      v70_call = v570_ite;
-      goto L71_inl_566_exit;
+      v70_call = v422_ite;
+      goto L60_inl_418_exit;
     }
-    L71_inl_566_exit:;
-    v608_x = v70_call;
-    { /* block inl_608_exit */
-      v609_t = v608_x >= UINT64_C(0xffffffffffffff00);
-      v71_call = v609_t;
-      goto L75_inl_608_exit;
+    L60_inl_418_exit:;
+    v460_x = v70_call;
+    { /* block inl_460_exit */
+      v461_t = v460_x >= UINT64_C(0xffffffffffffff00);
+      v71_call = v461_t;
+      goto L64_inl_460_exit;
     }
-    L75_inl_608_exit:;
+    L64_inl_460_exit:;
     if (v71_call) {
       v72_or = 1u;
     } else {
@@ -26346,42 +25941,42 @@ uint64_t clv_f87_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1
     if (v72_or) {
       return UINT64_C(0xffffffffffffff04);
     }
-    { /* block inl_610_exit */
-      v613_t = UINT64_C(5) <= v2_m_len;
-      if (v613_t) {
-        v616_t = v2_m_len - UINT64_C(5);
-        v617_t = UINT64_C(4) <= v616_t;
-        v614_and = v617_t;
+    { /* block inl_462_exit */
+      v465_t = UINT64_C(5) <= v2_m_len;
+      if (v465_t) {
+        v468_t = v2_m_len - UINT64_C(5);
+        v469_t = UINT64_C(4) <= v468_t;
+        v466_and = v469_t;
       } else {
-        v614_and = 0u;
+        v466_and = 0u;
       }
-      if (v614_and) {
-        v626_p = ((uint8_t *)v1_m) + 5u;
-        v625_ld = clv_ld32(v626_p);
-        v627_bsw = __builtin_bswap32(v625_ld);
-        v628_t = (uint64_t)v627_bsw;
-        v618_ite = v628_t;
+      if (v466_and) {
+        v478_p = ((uint8_t *)v1_m) + 5u;
+        v477_ld = clv_ld32(v478_p);
+        v479_bsw = __builtin_bswap32(v477_ld);
+        v480_t = (uint64_t)v479_bsw;
+        v470_ite = v480_t;
       } else {
-        v618_ite = UINT64_C(0);
+        v470_ite = UINT64_C(0);
       }
-      v74_call = v618_ite;
-      goto L76_inl_610_exit;
+      v74_call = v470_ite;
+      goto L65_inl_462_exit;
     }
-    L76_inl_610_exit:;
-    v631_at = v70_call;
-    { /* block inl_629_exit */
-      v632_t = v631_at < v2_m_len;
-      if (v632_t) {
-        v635_ld = clv_ld8(((uint8_t *)v1_m) + (size_t)v631_at);
-        v636_t = (uint64_t)v635_ld;
-        v633_ite = v636_t;
+    L65_inl_462_exit:;
+    v483_at = v70_call;
+    { /* block inl_481_exit */
+      v484_t = v483_at < v2_m_len;
+      if (v484_t) {
+        v487_ld = clv_ld8(((uint8_t *)v1_m) + (size_t)v483_at);
+        v488_t = (uint64_t)v487_ld;
+        v485_ite = v488_t;
       } else {
-        v633_ite = UINT64_C(0);
+        v485_ite = UINT64_C(0);
       }
-      v75_call = v633_ite;
-      goto L77_inl_629_exit;
+      v75_call = v485_ite;
+      goto L66_inl_481_exit;
     }
-    L77_inl_629_exit:;
+    L66_inl_481_exit:;
     clv_st64(v3_ev + 40u, UINT64_C(9));
     clv_st64(v3_ev + 48u, v74_call);
     v76_t = v75_call != UINT64_C(0);
@@ -26405,106 +26000,90 @@ uint64_t clv_f87_ssh__chanIn(uint8_t *restrict v0_st, const uint8_t *restrict v1
   v82_t = v6_call == UINT64_C(96);
   if (v82_t) {
     v83_t = v38_call | UINT64_C(2);
-    v638_id = v16_call;
-    { /* block inl_637_exit */
-      { /* block inl_643_exit */
-        v645_t = v638_id & UINT64_C(15);
-        v646_t = v645_t * UINT64_C(8);
-        v647_t = UINT64_C(64) + v646_t;
-        v649_t = v647_t + UINT64_C(6);
-        v641_call = v649_t;
-        goto L79_inl_643_exit;
-      }
-      L79_inl_643_exit:;
-      v642_t = v641_call & UINT64_C(255);
-      clv_st64(v0_st + (size_t)v642_t * 8u, v83_t);
-      goto L78_inl_637_exit;
+    v816_id = v16_call;
+    { /* block opt_inline_815_exit */
+      v819_call = clv_f84_ssh__chWord(v816_id, UINT64_C(6));
+      v820_t = v819_call & UINT64_C(255);
+      clv_st64(v0_st + (size_t)v820_t * 8u, v83_t);
+      goto L67_opt_inline_815_exit;
     }
-    L78_inl_637_exit:;
+    L67_opt_inline_815_exit:;
   }
   v84_t = v6_call == UINT64_C(97);
   if (v84_t) {
     v85_t = v38_call | UINT64_C(8);
-    v651_id = v16_call;
-    v86_t = v38_call & UINT64_C(4);
-    { /* block inl_650_exit */
-      { /* block inl_656_exit */
-        v658_t = v651_id & UINT64_C(15);
-        v659_t = v658_t * UINT64_C(8);
-        v660_t = UINT64_C(64) + v659_t;
-        v662_t = v660_t + UINT64_C(6);
-        v654_call = v662_t;
-        goto L81_inl_656_exit;
-      }
-      L81_inl_656_exit:;
-      v655_t = v654_call & UINT64_C(255);
-      clv_st64(v0_st + (size_t)v655_t * 8u, v85_t);
-      goto L80_inl_650_exit;
+    v822_id = v16_call;
+    { /* block opt_inline_821_exit */
+      v825_call = clv_f84_ssh__chWord(v822_id, UINT64_C(6));
+      v826_t = v825_call & UINT64_C(255);
+      clv_st64(v0_st + (size_t)v826_t * 8u, v85_t);
+      goto L68_opt_inline_821_exit;
     }
-    L80_inl_650_exit:;
+    L68_opt_inline_821_exit:;
+    v86_t = v38_call & UINT64_C(4);
     v87_t = v86_t != UINT64_C(0);
     if (v87_t) {
-      v924_id = v16_call;
-      { /* block opt_inline_923_exit */
-        { /* block opt_inline_928_exit */
-          v932_call = clv_f84_ssh__chWord(v924_id, UINT64_C(0));
-          v933_t = v932_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v933_t * 8u, UINT64_C(0));
-          goto L83_opt_inline_928_exit;
+      v828_id = v16_call;
+      { /* block opt_inline_827_exit */
+        { /* block opt_inline_832_exit */
+          v836_call = clv_f84_ssh__chWord(v828_id, UINT64_C(0));
+          v837_t = v836_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v837_t * 8u, UINT64_C(0));
+          goto L70_opt_inline_832_exit;
         }
-        L83_opt_inline_928_exit:;
-        { /* block opt_inline_934_exit */
-          v938_call = clv_f84_ssh__chWord(v924_id, UINT64_C(1));
-          v939_t = v938_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v939_t * 8u, UINT64_C(0));
-          goto L84_opt_inline_934_exit;
+        L70_opt_inline_832_exit:;
+        { /* block opt_inline_838_exit */
+          v842_call = clv_f84_ssh__chWord(v828_id, UINT64_C(1));
+          v843_t = v842_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v843_t * 8u, UINT64_C(0));
+          goto L71_opt_inline_838_exit;
         }
-        L84_opt_inline_934_exit:;
-        { /* block opt_inline_940_exit */
-          v944_call = clv_f84_ssh__chWord(v924_id, UINT64_C(2));
-          v945_t = v944_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v945_t * 8u, UINT64_C(0));
-          goto L85_opt_inline_940_exit;
+        L71_opt_inline_838_exit:;
+        { /* block opt_inline_844_exit */
+          v848_call = clv_f84_ssh__chWord(v828_id, UINT64_C(2));
+          v849_t = v848_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v849_t * 8u, UINT64_C(0));
+          goto L72_opt_inline_844_exit;
         }
-        L85_opt_inline_940_exit:;
-        { /* block opt_inline_946_exit */
-          v950_call = clv_f84_ssh__chWord(v924_id, UINT64_C(3));
-          v951_t = v950_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v951_t * 8u, UINT64_C(0));
-          goto L86_opt_inline_946_exit;
+        L72_opt_inline_844_exit:;
+        { /* block opt_inline_850_exit */
+          v854_call = clv_f84_ssh__chWord(v828_id, UINT64_C(3));
+          v855_t = v854_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v855_t * 8u, UINT64_C(0));
+          goto L73_opt_inline_850_exit;
         }
-        L86_opt_inline_946_exit:;
-        { /* block opt_inline_952_exit */
-          v956_call = clv_f84_ssh__chWord(v924_id, UINT64_C(4));
-          v957_t = v956_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v957_t * 8u, UINT64_C(0));
-          goto L87_opt_inline_952_exit;
+        L73_opt_inline_850_exit:;
+        { /* block opt_inline_856_exit */
+          v860_call = clv_f84_ssh__chWord(v828_id, UINT64_C(4));
+          v861_t = v860_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v861_t * 8u, UINT64_C(0));
+          goto L74_opt_inline_856_exit;
         }
-        L87_opt_inline_952_exit:;
-        { /* block opt_inline_958_exit */
-          v962_call = clv_f84_ssh__chWord(v924_id, UINT64_C(5));
-          v963_t = v962_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v963_t * 8u, UINT64_C(0));
-          goto L88_opt_inline_958_exit;
+        L74_opt_inline_856_exit:;
+        { /* block opt_inline_862_exit */
+          v866_call = clv_f84_ssh__chWord(v828_id, UINT64_C(5));
+          v867_t = v866_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v867_t * 8u, UINT64_C(0));
+          goto L75_opt_inline_862_exit;
         }
-        L88_opt_inline_958_exit:;
-        { /* block opt_inline_964_exit */
-          v968_call = clv_f84_ssh__chWord(v924_id, UINT64_C(6));
-          v969_t = v968_call & UINT64_C(255);
-          clv_st64(v0_st + (size_t)v969_t * 8u, UINT64_C(0));
-          goto L89_opt_inline_964_exit;
+        L75_opt_inline_862_exit:;
+        { /* block opt_inline_868_exit */
+          v872_call = clv_f84_ssh__chWord(v828_id, UINT64_C(6));
+          v873_t = v872_call & UINT64_C(255);
+          clv_st64(v0_st + (size_t)v873_t * 8u, UINT64_C(0));
+          goto L76_opt_inline_868_exit;
         }
-        L89_opt_inline_964_exit:;
-        goto L82_opt_inline_923_exit;
+        L76_opt_inline_868_exit:;
+        goto L69_opt_inline_827_exit;
       }
-      L82_opt_inline_923_exit:;
+      L69_opt_inline_827_exit:;
     }
   }
   return UINT64_C(0);
 }
 
 /* Flow function ssh__clampMax */
-uint64_t clv_f88_ssh__clampMax(uint64_t v0_m) {
+uint64_t clv_f89_ssh__clampMax(uint64_t v0_m) {
   bool v1_t = 0;
   uint64_t v2_ite = 0;
   v1_t = v0_m < UINT64_C(0x3ff0c);
@@ -26517,7 +26096,7 @@ uint64_t clv_f88_ssh__clampMax(uint64_t v0_m) {
 }
 
 /* Flow function ssh__chacha__polyFull */
-struct clv_ret_u64_u64_u64 clv_f89_ssh__chacha__polyFull(uint64_t v0_h0, uint64_t v1_h1, uint64_t v2_h2, uint64_t v3_r0, uint64_t v4_r1, uint64_t v5_s1, const uint8_t *restrict v6_m, uint64_t v7_m_len) {
+struct clv_ret_u64_u64_u64 clv_f90_ssh__chacha__polyFull(uint64_t v0_h0, uint64_t v1_h1, uint64_t v2_h2, uint64_t v3_r0, uint64_t v4_r1, uint64_t v5_s1, const uint8_t *restrict v6_m, uint64_t v7_m_len) {
   uint64_t v8_a0 = 0;
   uint64_t v9_a1 = 0;
   uint64_t v10_a2 = 0;
@@ -26664,7 +26243,7 @@ struct clv_ret_u64_u64_u64 clv_f89_ssh__chacha__polyFull(uint64_t v0_h0, uint64_
 }
 
 /* Flow function ssh__bswap32 */
-uint32_t clv_f90_ssh__bswap32(uint32_t v0_x) {
+uint32_t clv_f91_ssh__bswap32(uint32_t v0_x) {
   uint32_t v1_t = 0;
   uint32_t v2_t = 0;
   uint32_t v3_t = 0;
@@ -26687,7 +26266,7 @@ uint32_t clv_f90_ssh__bswap32(uint32_t v0_x) {
 }
 
 /* Flow function ssh__chacha__headerWord */
-uint32_t clv_f91_ssh__chacha__headerWord(const uint8_t *restrict v0_st) {
+uint32_t clv_f92_ssh__chacha__headerWord(const uint8_t *restrict v0_st) {
   uint32_t v1_ld = 0;
   uint32_t v2_x0 = 0;
   uint32_t v3_ld = 0;
@@ -27155,7 +26734,7 @@ uint32_t clv_f91_ssh__chacha__headerWord(const uint8_t *restrict v0_st) {
 }
 
 /* Flow function ssh__chacha__polyLast */
-struct clv_ret_u64_u64_u64 clv_f92_ssh__chacha__polyLast(uint64_t v0_h0, uint64_t v1_h1, uint64_t v2_h2, uint64_t v3_r0, uint64_t v4_r1, uint64_t v5_s1, const uint8_t *restrict v6_m, uint64_t v7_m_len) {
+struct clv_ret_u64_u64_u64 clv_f93_ssh__chacha__polyLast(uint64_t v0_h0, uint64_t v1_h1, uint64_t v2_h2, uint64_t v3_r0, uint64_t v4_r1, uint64_t v5_s1, const uint8_t *restrict v6_m, uint64_t v7_m_len) {
   uint64_t v8_call = 0;
   uint64_t v9_call = 0;
   uint64_t v10_call = 0;
@@ -27461,7 +27040,7 @@ struct clv_ret_u64_u64_u64 clv_f92_ssh__chacha__polyLast(uint64_t v0_h0, uint64_
 }
 
 /* Flow function ssh__chacha__gather */
-void clv_f93_ssh__chacha__gather(uint8_t *restrict v0_b, uint64_t v1_from, uint64_t v2_len, uint64_t v3_p, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) {
+void clv_f94_ssh__chacha__gather(uint8_t *restrict v0_b, uint64_t v1_from, uint64_t v2_len, uint64_t v3_p, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) {
   bool v7_t = 0;
   bool v8_or = 0;
   bool v9_t = 0;
@@ -27617,7 +27196,7 @@ void clv_f93_ssh__chacha__gather(uint8_t *restrict v0_b, uint64_t v1_from, uint6
 }
 
 /* Flow function ssh__cpSeal */
-uint64_t clv_f94_ssh__cpSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_key, uint32_t v3_seq, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) {
+uint64_t clv_f95_ssh__cpSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_key, uint32_t v3_seq, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) {
   bool v7_t = 0;
   bool v8_or = 0;
   bool v9_t = 0;
@@ -35916,7 +35495,7 @@ uint64_t clv_f94_ssh__cpSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, cons
         L63_inl_1523_exit:;
       }
     }
-    v354_call = clv_f91_ssh__chacha__headerWord(v23_hs);
+    v354_call = clv_f92_ssh__chacha__headerWord(v23_hs);
     v25_call = UINT64_C(0);
     v26_call = v354_call;
     goto L5_inl_341_exit;
@@ -35970,7 +35549,7 @@ uint64_t clv_f94_ssh__cpSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, cons
   } else {
     v68_ite = UINT64_C(512);
   }
-  clv_f93_ssh__chacha__gather(v66_b, UINT64_C(0), v68_ite, v10_call, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
+  clv_f94_ssh__chacha__gather(v66_b, UINT64_C(0), v68_ite, v10_call, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
   v72_p = v0_out + 4u;
   v73_t = v25_call + UINT64_C(64);
   v2443_o_len = v68_ite;
@@ -37884,7 +37463,7 @@ uint64_t clv_f94_ssh__cpSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, cons
         v6590_t = v6589_lim == UINT64_C(32);
         if (v6590_t) {
           v6594_p = v77_cb + 12u;
-          { struct clv_ret_u64_u64_u64 clv_r = clv_f89_ssh__chacha__polyFull(v6582_h0, v6583_h1, v6584_h2, v41_t, v48_t, v50_t, v6594_p, UINT64_C(512));
+          { struct clv_ret_u64_u64_u64 clv_r = clv_f90_ssh__chacha__polyFull(v6582_h0, v6583_h1, v6584_h2, v41_t, v48_t, v50_t, v6594_p, UINT64_C(512));
             v6595_call = clv_r.r0;
             v6596_call = clv_r.r1;
             v6597_call = clv_r.r2;
@@ -37894,7 +37473,7 @@ uint64_t clv_f94_ssh__cpSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, cons
           v6593_ite = v6597_call;
         } else {
           v6598_p = v77_cb + 12u;
-          { struct clv_ret_u64_u64_u64 clv_r = clv_f89_ssh__chacha__polyFull(v6582_h0, v6583_h1, v6584_h2, v41_t, v48_t, v50_t, v6598_p, UINT64_C(576));
+          { struct clv_ret_u64_u64_u64 clv_r = clv_f90_ssh__chacha__polyFull(v6582_h0, v6583_h1, v6584_h2, v41_t, v48_t, v50_t, v6598_p, UINT64_C(576));
             v6599_call = clv_r.r0;
             v6600_call = clv_r.r1;
             v6601_call = clv_r.r2;
@@ -40112,7 +39691,7 @@ uint64_t clv_f94_ssh__cpSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, cons
       v151_and = 0u;
     }
     if (v151_and) {
-      clv_f93_ssh__chacha__gather(v66_b, v129_t, v138_ite, v10_call, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
+      clv_f94_ssh__chacha__gather(v66_b, v129_t, v138_ite, v10_call, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
       v156_t = v129_t + UINT64_C(4);
       v5998_o_len = v138_ite;
       v160_p = v0_out + (size_t)v156_t;
@@ -40804,7 +40383,7 @@ uint64_t clv_f94_ssh__cpSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, cons
           goto L252_inl_6051_exit;
         }
         L252_inl_6051_exit:;
-        clv_f93_ssh__chacha__gather(v66_b, v162_t, v164_t, v10_call, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
+        clv_f94_ssh__chacha__gather(v66_b, v162_t, v164_t, v10_call, ((uint8_t *)v4_payload), v5_payload_len, ((uint8_t *)v6_pad));
         v175_t = v162_t + UINT64_C(4);
         v179_p = v0_out + (size_t)v175_t;
         { /* block inl_6502_exit */
@@ -40907,7 +40486,7 @@ uint64_t clv_f94_ssh__cpSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, cons
   }
   v189_t = v180_t - v75_from;
   v193_p = v0_out + (size_t)v75_from;
-  { struct clv_ret_u64_u64_u64 clv_r = clv_f92_ssh__chacha__polyLast(v63_h0, v64_h1, v65_h2, v41_t, v48_t, v50_t, v193_p, v189_t);
+  { struct clv_ret_u64_u64_u64 clv_r = clv_f93_ssh__chacha__polyLast(v63_h0, v64_h1, v65_h2, v41_t, v48_t, v50_t, v193_p, v189_t);
     v194_call = clv_r.r0;
     v195_call = clv_r.r1;
     v196_call = clv_r.r2;
@@ -40948,7 +40527,7 @@ uint64_t clv_f94_ssh__cpSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, cons
 }
 
 /* Flow function ssh__cpLength */
-uint64_t clv_f95_ssh__cpLength(const uint8_t *restrict v0_key, uint32_t v1_seq, const uint8_t *restrict v2_hdr) {
+uint64_t clv_f96_ssh__cpLength(const uint8_t *restrict v0_key, uint32_t v1_seq, const uint8_t *restrict v2_hdr) {
   uint8_t *v3_hs = 0;
   uint32_t v4_ld = 0;
   uint32_t v5_call = 0;
@@ -41030,7 +40609,7 @@ uint64_t clv_f95_ssh__cpLength(const uint8_t *restrict v0_key, uint32_t v1_seq, 
   }
   L0_inl_8_exit:;
   v4_ld = clv_ld32(((uint8_t *)v2_hdr));
-  v5_call = clv_f91_ssh__chacha__headerWord(v3_hs);
+  v5_call = clv_f92_ssh__chacha__headerWord(v3_hs);
   { /* block inl_64_exit */
     v66_t = v4_ld ^ v5_call;
     v67_t = v66_t >> ((unsigned)(24u) & 31u);
@@ -41051,7 +40630,7 @@ uint64_t clv_f95_ssh__cpLength(const uint8_t *restrict v0_key, uint32_t v1_seq, 
 }
 
 /* Flow function ssh__cpOpen */
-uint64_t clv_f96_ssh__cpOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_key, uint32_t v3_seq, const uint8_t *restrict v4_pkt, uint64_t v5_pkt_len) {
+uint64_t clv_f97_ssh__cpOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_key, uint32_t v3_seq, const uint8_t *restrict v4_pkt, uint64_t v5_pkt_len) {
   bool v6_t = 0;
   bool v7_or = 0;
   bool v9_t = 0;
@@ -50936,7 +50515,7 @@ uint64_t clv_f96_ssh__cpOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, cons
         v6152_t = v6151_lim == UINT64_C(32);
         if (v6152_t) {
           v6156_p = v120_cb + 12u;
-          { struct clv_ret_u64_u64_u64 clv_r = clv_f89_ssh__chacha__polyFull(v6144_h0, v6145_h1, v6146_h2, v25_t, v27_t, v29_t, v6156_p, UINT64_C(512));
+          { struct clv_ret_u64_u64_u64 clv_r = clv_f90_ssh__chacha__polyFull(v6144_h0, v6145_h1, v6146_h2, v25_t, v27_t, v29_t, v6156_p, UINT64_C(512));
             v6157_call = clv_r.r0;
             v6158_call = clv_r.r1;
             v6159_call = clv_r.r2;
@@ -50946,7 +50525,7 @@ uint64_t clv_f96_ssh__cpOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, cons
           v6155_ite = v6159_call;
         } else {
           v6160_p = v120_cb + 12u;
-          { struct clv_ret_u64_u64_u64 clv_r = clv_f89_ssh__chacha__polyFull(v6144_h0, v6145_h1, v6146_h2, v25_t, v27_t, v29_t, v6160_p, UINT64_C(576));
+          { struct clv_ret_u64_u64_u64 clv_r = clv_f90_ssh__chacha__polyFull(v6144_h0, v6145_h1, v6146_h2, v25_t, v27_t, v29_t, v6160_p, UINT64_C(576));
             v6161_call = clv_r.r0;
             v6162_call = clv_r.r1;
             v6163_call = clv_r.r2;
@@ -53284,7 +52863,7 @@ uint64_t clv_f96_ssh__cpOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, cons
   }
   v200_t = v191_t - v67_from;
   v204_p = ((uint8_t *)v4_pkt) + (size_t)v67_from;
-  { struct clv_ret_u64_u64_u64 clv_r = clv_f92_ssh__chacha__polyLast(v32_h0, v33_h1, v34_h2, v25_t, v27_t, v29_t, v204_p, v200_t);
+  { struct clv_ret_u64_u64_u64 clv_r = clv_f93_ssh__chacha__polyLast(v32_h0, v33_h1, v34_h2, v25_t, v27_t, v29_t, v204_p, v200_t);
     v205_call = clv_r.r0;
     v206_call = clv_r.r1;
     v207_call = clv_r.r2;
@@ -53379,7 +52958,7 @@ uint64_t clv_f96_ssh__cpOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, cons
 }
 
 /* Flow function ssh__feCarryWide (sret) */
-void clv_f97_ssh__feCarryWide(uint8_t *restrict v0_sret, clv_u128 v1_c0, clv_u128 v2_c1, clv_u128 v3_c2, clv_u128 v4_c3, clv_u128 v5_c4) {
+void clv_f98_ssh__feCarryWide(uint8_t *restrict v0_sret, clv_u128 v1_c0, clv_u128 v2_c1, clv_u128 v3_c2, clv_u128 v4_c3, clv_u128 v5_c4) {
   clv_u128 v6_t = 0;
   clv_u128 v7_t = 0;
   clv_u128 v8_t = 0;
@@ -53439,7 +53018,7 @@ void clv_f97_ssh__feCarryWide(uint8_t *restrict v0_sret, clv_u128 v1_c0, clv_u12
 }
 
 /* Flow function ssh__ed25519__feMul (sret) */
-void clv_f98_ssh__ed25519__feMul(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint8_t *restrict v2_b) {
+void clv_f99_ssh__ed25519__feMul(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint8_t *restrict v2_b) {
   uint64_t v3_ld = 0;
   uint64_t v4_t = 0;
   uint64_t v5_ld = 0;
@@ -53789,7 +53368,7 @@ void clv_f98_ssh__ed25519__feMul(uint8_t *restrict v0_sret, uint8_t *restrict v1
 }
 
 /* Flow function ssh__ed25519__feSq (sret) */
-void clv_f99_ssh__ed25519__feSq(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) {
+void clv_f100_ssh__ed25519__feSq(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) {
   uint64_t v2_ld = 0;
   uint64_t v3_t = 0;
   uint64_t v4_ld = 0;
@@ -54029,7 +53608,7 @@ void clv_f99_ssh__ed25519__feSq(uint8_t *restrict v0_sret, uint8_t *restrict v1_
 }
 
 /* Flow function ssh__feSqN (sret) */
-void clv_f100_ssh__feSqN(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint32_t v2_n) {
+void clv_f101_ssh__feSqN(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint32_t v2_n) {
   uint8_t *v3_r = 0;
   uint8_t *v4_cpy = 0;
   uint32_t v5_i = 0;
@@ -54545,7 +54124,7 @@ void clv_f100_ssh__feSqN(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint
 }
 
 /* Flow function ssh__ed25519__feInvert (sret) */
-void clv_f101_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) {
+void clv_f102_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) {
   uint8_t *v2_z2 = 0;
   uint8_t *v3_cpy = 0;
   uint8_t *v4_z9 = 0;
@@ -56931,7 +56510,7 @@ void clv_f101_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restric
   }
   L0_opt_inline_46_exit:;
   __builtin_memmove(v7_cpy, v2_z2, 40);
-  clv_f100_ssh__feSqN(v6_cpy, v7_cpy, 2u);
+  clv_f101_ssh__feSqN(v6_cpy, v7_cpy, 2u);
   { /* block opt_inline_167_exit */
     v170_ld = clv_ld64(v6_cpy + 8u);
     v171_t = v170_ld * UINT64_C(19);
@@ -57606,7 +57185,7 @@ void clv_f101_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restric
   }
   L8_opt_inline_642_exit:;
   __builtin_memmove(v17_cpy, v11_e5, 40);
-  clv_f100_ssh__feSqN(v16_cpy, v17_cpy, 5u);
+  clv_f101_ssh__feSqN(v16_cpy, v17_cpy, 5u);
   __builtin_memmove(v18_cpy, v11_e5, 40);
   { /* block opt_inline_819_exit */
     v822_ld = clv_ld64(v18_cpy + 8u);
@@ -57790,7 +57369,7 @@ void clv_f101_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restric
   }
   L10_opt_inline_819_exit:;
   __builtin_memmove(v21_cpy, v15_e10, 40);
-  clv_f100_ssh__feSqN(v20_cpy, v21_cpy, 10u);
+  clv_f101_ssh__feSqN(v20_cpy, v21_cpy, 10u);
   __builtin_memmove(v22_cpy, v15_e10, 40);
   { /* block opt_inline_996_exit */
     v999_ld = clv_ld64(v22_cpy + 8u);
@@ -57974,7 +57553,7 @@ void clv_f101_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restric
   }
   L12_opt_inline_996_exit:;
   __builtin_memmove(v25_cpy, v19_e20, 40);
-  clv_f100_ssh__feSqN(v24_cpy, v25_cpy, 20u);
+  clv_f101_ssh__feSqN(v24_cpy, v25_cpy, 20u);
   __builtin_memmove(v26_cpy, v19_e20, 40);
   { /* block opt_inline_1173_exit */
     v1176_ld = clv_ld64(v26_cpy + 8u);
@@ -58158,7 +57737,7 @@ void clv_f101_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restric
   }
   L14_opt_inline_1173_exit:;
   __builtin_memmove(v29_cpy, v23_e40, 40);
-  clv_f100_ssh__feSqN(v28_cpy, v29_cpy, 10u);
+  clv_f101_ssh__feSqN(v28_cpy, v29_cpy, 10u);
   __builtin_memmove(v30_cpy, v15_e10, 40);
   { /* block opt_inline_1350_exit */
     v1353_ld = clv_ld64(v30_cpy + 8u);
@@ -58342,7 +57921,7 @@ void clv_f101_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restric
   }
   L16_opt_inline_1350_exit:;
   __builtin_memmove(v33_cpy, v27_e50, 40);
-  clv_f100_ssh__feSqN(v32_cpy, v33_cpy, 50u);
+  clv_f101_ssh__feSqN(v32_cpy, v33_cpy, 50u);
   __builtin_memmove(v34_cpy, v27_e50, 40);
   { /* block opt_inline_1527_exit */
     v1530_ld = clv_ld64(v34_cpy + 8u);
@@ -58526,7 +58105,7 @@ void clv_f101_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restric
   }
   L18_opt_inline_1527_exit:;
   __builtin_memmove(v37_cpy, v31_e100, 40);
-  clv_f100_ssh__feSqN(v36_cpy, v37_cpy, 100u);
+  clv_f101_ssh__feSqN(v36_cpy, v37_cpy, 100u);
   __builtin_memmove(v38_cpy, v31_e100, 40);
   { /* block opt_inline_1704_exit */
     v1707_ld = clv_ld64(v38_cpy + 8u);
@@ -58710,7 +58289,7 @@ void clv_f101_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restric
   }
   L20_opt_inline_1704_exit:;
   __builtin_memmove(v41_cpy, v35_e200, 40);
-  clv_f100_ssh__feSqN(v40_cpy, v41_cpy, 50u);
+  clv_f101_ssh__feSqN(v40_cpy, v41_cpy, 50u);
   __builtin_memmove(v42_cpy, v27_e50, 40);
   { /* block opt_inline_1881_exit */
     v1884_ld = clv_ld64(v42_cpy + 8u);
@@ -58894,7 +58473,7 @@ void clv_f101_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restric
   }
   L22_opt_inline_1881_exit:;
   __builtin_memmove(v44_cpy, v39_e250, 40);
-  clv_f100_ssh__feSqN(v43_cpy, v44_cpy, 5u);
+  clv_f101_ssh__feSqN(v43_cpy, v44_cpy, 5u);
   __builtin_memmove(v45_cpy, v8_z11, 40);
   { /* block opt_inline_2058_exit */
     v2061_ld = clv_ld64(v45_cpy + 8u);
@@ -59081,7 +58660,7 @@ void clv_f101_ssh__ed25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restric
 }
 
 /* Flow function ssh__ed25519__feToBytes */
-void clv_f102_ssh__ed25519__feToBytes(uint8_t *restrict v0_out, uint8_t *restrict v1_a) {
+void clv_f103_ssh__ed25519__feToBytes(uint8_t *restrict v0_out, uint8_t *restrict v1_a) {
   uint8_t *v3_cpy = 0;
   uint64_t v4_ld = 0;
   uint64_t v5_t = 0;
@@ -59258,7 +58837,7 @@ void clv_f102_ssh__ed25519__feToBytes(uint8_t *restrict v0_out, uint8_t *restric
 }
 
 /* Flow function ssh__feEq */
-bool clv_f103_ssh__feEq(uint8_t *restrict v0_a, uint8_t *restrict v1_b) {
+bool clv_f104_ssh__feEq(uint8_t *restrict v0_a, uint8_t *restrict v1_b) {
   uint8_t *v2_x = 0;
   uint8_t *v3_y = 0;
   uint8_t *v4_cpy = 0;
@@ -59286,9 +58865,9 @@ bool clv_f103_ssh__feEq(uint8_t *restrict v0_a, uint8_t *restrict v1_b) {
   __builtin_memset(v2_x, 0, 32);
   __builtin_memset(v3_y, 0, 32);
   __builtin_memmove(v4_cpy, v0_a, 40);
-  clv_f102_ssh__ed25519__feToBytes(v2_x, v4_cpy);
+  clv_f103_ssh__ed25519__feToBytes(v2_x, v4_cpy);
   __builtin_memmove(v5_cpy, v1_b, 40);
-  clv_f102_ssh__ed25519__feToBytes(v3_y, v5_cpy);
+  clv_f103_ssh__ed25519__feToBytes(v3_y, v5_cpy);
   v6_diff = 0u;
   v7_i = 0u;
   { /* block for_end0 */
@@ -59311,7 +58890,7 @@ bool clv_f103_ssh__feEq(uint8_t *restrict v0_a, uint8_t *restrict v1_b) {
 }
 
 /* Flow function ssh__fePow22523 (sret) */
-void clv_f104_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) {
+void clv_f105_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) {
   uint8_t *v2_z2 = 0;
   uint8_t *v3_cpy = 0;
   uint8_t *v4_z9 = 0;
@@ -61697,7 +61276,7 @@ void clv_f104_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z)
   }
   L0_opt_inline_46_exit:;
   __builtin_memmove(v7_cpy, v2_z2, 40);
-  clv_f100_ssh__feSqN(v6_cpy, v7_cpy, 2u);
+  clv_f101_ssh__feSqN(v6_cpy, v7_cpy, 2u);
   { /* block opt_inline_167_exit */
     v170_ld = clv_ld64(v6_cpy + 8u);
     v171_t = v170_ld * UINT64_C(19);
@@ -62372,7 +61951,7 @@ void clv_f104_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z)
   }
   L8_opt_inline_642_exit:;
   __builtin_memmove(v17_cpy, v11_e5, 40);
-  clv_f100_ssh__feSqN(v16_cpy, v17_cpy, 5u);
+  clv_f101_ssh__feSqN(v16_cpy, v17_cpy, 5u);
   __builtin_memmove(v18_cpy, v11_e5, 40);
   { /* block opt_inline_819_exit */
     v822_ld = clv_ld64(v18_cpy + 8u);
@@ -62556,7 +62135,7 @@ void clv_f104_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z)
   }
   L10_opt_inline_819_exit:;
   __builtin_memmove(v21_cpy, v15_e10, 40);
-  clv_f100_ssh__feSqN(v20_cpy, v21_cpy, 10u);
+  clv_f101_ssh__feSqN(v20_cpy, v21_cpy, 10u);
   __builtin_memmove(v22_cpy, v15_e10, 40);
   { /* block opt_inline_996_exit */
     v999_ld = clv_ld64(v22_cpy + 8u);
@@ -62740,7 +62319,7 @@ void clv_f104_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z)
   }
   L12_opt_inline_996_exit:;
   __builtin_memmove(v25_cpy, v19_e20, 40);
-  clv_f100_ssh__feSqN(v24_cpy, v25_cpy, 20u);
+  clv_f101_ssh__feSqN(v24_cpy, v25_cpy, 20u);
   __builtin_memmove(v26_cpy, v19_e20, 40);
   { /* block opt_inline_1173_exit */
     v1176_ld = clv_ld64(v26_cpy + 8u);
@@ -62924,7 +62503,7 @@ void clv_f104_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z)
   }
   L14_opt_inline_1173_exit:;
   __builtin_memmove(v29_cpy, v23_e40, 40);
-  clv_f100_ssh__feSqN(v28_cpy, v29_cpy, 10u);
+  clv_f101_ssh__feSqN(v28_cpy, v29_cpy, 10u);
   __builtin_memmove(v30_cpy, v15_e10, 40);
   { /* block opt_inline_1350_exit */
     v1353_ld = clv_ld64(v30_cpy + 8u);
@@ -63108,7 +62687,7 @@ void clv_f104_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z)
   }
   L16_opt_inline_1350_exit:;
   __builtin_memmove(v33_cpy, v27_e50, 40);
-  clv_f100_ssh__feSqN(v32_cpy, v33_cpy, 50u);
+  clv_f101_ssh__feSqN(v32_cpy, v33_cpy, 50u);
   __builtin_memmove(v34_cpy, v27_e50, 40);
   { /* block opt_inline_1527_exit */
     v1530_ld = clv_ld64(v34_cpy + 8u);
@@ -63292,7 +62871,7 @@ void clv_f104_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z)
   }
   L18_opt_inline_1527_exit:;
   __builtin_memmove(v37_cpy, v31_e100, 40);
-  clv_f100_ssh__feSqN(v36_cpy, v37_cpy, 100u);
+  clv_f101_ssh__feSqN(v36_cpy, v37_cpy, 100u);
   __builtin_memmove(v38_cpy, v31_e100, 40);
   { /* block opt_inline_1704_exit */
     v1707_ld = clv_ld64(v38_cpy + 8u);
@@ -63476,7 +63055,7 @@ void clv_f104_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z)
   }
   L20_opt_inline_1704_exit:;
   __builtin_memmove(v41_cpy, v35_e200, 40);
-  clv_f100_ssh__feSqN(v40_cpy, v41_cpy, 50u);
+  clv_f101_ssh__feSqN(v40_cpy, v41_cpy, 50u);
   __builtin_memmove(v42_cpy, v27_e50, 40);
   { /* block opt_inline_1881_exit */
     v1884_ld = clv_ld64(v42_cpy + 8u);
@@ -63660,7 +63239,7 @@ void clv_f104_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z)
   }
   L22_opt_inline_1881_exit:;
   __builtin_memmove(v44_cpy, v39_e250, 40);
-  clv_f100_ssh__feSqN(v43_cpy, v44_cpy, 2u);
+  clv_f101_ssh__feSqN(v43_cpy, v44_cpy, 2u);
   __builtin_memmove(v45_cpy, v1_z, 40);
   { /* block opt_inline_2058_exit */
     v2061_ld = clv_ld64(v45_cpy + 8u);
@@ -63847,7 +63426,7 @@ void clv_f104_ssh__fePow22523(uint8_t *restrict v0_sret, uint8_t *restrict v1_z)
 }
 
 /* Flow function ssh__feLoad (sret) */
-void clv_f105_ssh__feLoad(uint8_t *restrict v0_sret, const uint8_t *restrict v1_a) {
+void clv_f106_ssh__feLoad(uint8_t *restrict v0_sret, const uint8_t *restrict v1_a) {
   uint64_t v2_ld = 0;
   uint64_t v3_ld = 0;
   uint64_t v4_ld = 0;
@@ -63867,7 +63446,7 @@ void clv_f105_ssh__feLoad(uint8_t *restrict v0_sret, const uint8_t *restrict v1_
 }
 
 /* Flow function ssh__scCondSubL (sret) */
-void clv_f106_ssh__scCondSubL(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) {
+void clv_f107_ssh__scCondSubL(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) {
   uint8_t *v2_cpy = 0;
   bool v3_call = 0;
   uint8_t *v4_cpy = 0;
@@ -63970,7 +63549,7 @@ void clv_f106_ssh__scCondSubL(uint8_t *restrict v0_sret, uint8_t *restrict v1_a)
 }
 
 /* Flow function ssh__scMulC (sret) */
-void clv_f107_ssh__scMulC(uint8_t *restrict v0_sret, uint8_t *restrict v1_h) {
+void clv_f108_ssh__scMulC(uint8_t *restrict v0_sret, uint8_t *restrict v1_h) {
   uint8_t *v2_r = 0;
   uint64_t v4_ld = 0;
   uint8_t *v5_ssh__SC_L = 0;
@@ -64210,7 +63789,7 @@ void clv_f107_ssh__scMulC(uint8_t *restrict v0_sret, uint8_t *restrict v1_h) {
 }
 
 /* Flow function ssh__scReduce (sret) */
-void clv_f108_ssh__scReduce(uint8_t *restrict v0_sret, uint8_t *restrict v1_x) {
+void clv_f109_ssh__scReduce(uint8_t *restrict v0_sret, uint8_t *restrict v1_x) {
   uint8_t *v2_y1 = 0;
   uint8_t *v3_cpy = 0;
   uint8_t *v4_cpy = 0;
@@ -64527,7 +64106,7 @@ void clv_f108_ssh__scReduce(uint8_t *restrict v0_sret, uint8_t *restrict v1_x) {
     goto L0_opt_inline_29_exit;
   }
   L0_opt_inline_29_exit:;
-  clv_f107_ssh__scMulC(v2_y1, v3_cpy);
+  clv_f108_ssh__scMulC(v2_y1, v3_cpy);
   __builtin_memmove(v7_cpy, v2_y1, 64);
   { /* block opt_inline_53_exit */
     v55_ld = clv_ld64(v7_cpy + 24u);
@@ -64560,7 +64139,7 @@ void clv_f108_ssh__scReduce(uint8_t *restrict v0_sret, uint8_t *restrict v1_x) {
     goto L1_opt_inline_53_exit;
   }
   L1_opt_inline_53_exit:;
-  clv_f107_ssh__scMulC(v5_y2, v6_cpy);
+  clv_f108_ssh__scMulC(v5_y2, v6_cpy);
   __builtin_memmove(v10_cpy, v5_y2, 64);
   { /* block opt_inline_77_exit */
     v79_ld = clv_ld64(v10_cpy + 24u);
@@ -64593,7 +64172,7 @@ void clv_f108_ssh__scReduce(uint8_t *restrict v0_sret, uint8_t *restrict v1_x) {
     goto L2_opt_inline_77_exit;
   }
   L2_opt_inline_77_exit:;
-  clv_f107_ssh__scMulC(v8_y3, v9_cpy);
+  clv_f108_ssh__scMulC(v8_y3, v9_cpy);
   __builtin_memmove(v14_cpy, v1_x, 64);
   __builtin_memmove(v16_cpy, v5_y2, 64);
   { /* block opt_inline_101_exit */
@@ -64733,14 +64312,14 @@ void clv_f108_ssh__scReduce(uint8_t *restrict v0_sret, uint8_t *restrict v1_x) {
   }
   L10_opt_inline_186_exit:;
   __builtin_memmove(v28_cpy, v19_v, 32);
-  clv_f106_ssh__scCondSubL(v27_cpy, v28_cpy);
-  clv_f106_ssh__scCondSubL(v26_cpy, v27_cpy);
-  clv_f106_ssh__scCondSubL(v0_sret, v26_cpy);
+  clv_f107_ssh__scCondSubL(v27_cpy, v28_cpy);
+  clv_f107_ssh__scCondSubL(v26_cpy, v27_cpy);
+  clv_f107_ssh__scCondSubL(v0_sret, v26_cpy);
   return;
 }
 
 /* Flow function ssh__edDoubleScalarMul (sret) */
-void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restrict v1_k, uint8_t *restrict v2_a, uint8_t *restrict v3_s) {
+void clv_f110_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restrict v1_k, uint8_t *restrict v2_a, uint8_t *restrict v3_s) {
   uint8_t *v4_kn = 0;
   uint8_t *v5_sn = 0;
   uint8_t *v6_cpy = 0;
@@ -78186,18 +77765,18 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
       v7354_t = (clv_u128)v7352_ld;
       v7355_t = v7353_t * v7354_t;
       v7356_t = v7350_t + v7355_t;
-      clv_f97_ssh__feCarryWide(v952_p, v7246_t, v7272_t, v7299_t, v7327_t, v7356_t);
+      clv_f98_ssh__feCarryWide(v952_p, v7246_t, v7272_t, v7299_t, v7327_t, v7356_t);
       goto L88_opt_inline_7211_exit;
     }
     L88_opt_inline_7211_exit:;
     __builtin_memmove(v953_cpy, v21_cpy + 80u, 40);
     __builtin_memmove(v954_cpy, v21_cpy + 120u, 40);
     v955_p = v20_cpy + 80u;
-    clv_f98_ssh__ed25519__feMul(v955_p, v953_cpy, v954_cpy);
+    clv_f99_ssh__ed25519__feMul(v955_p, v953_cpy, v954_cpy);
     __builtin_memmove(v956_cpy, v21_cpy, 40);
     __builtin_memmove(v957_cpy, v21_cpy + 40u, 40);
     v958_p = v20_cpy + 120u;
-    clv_f98_ssh__ed25519__feMul(v958_p, v956_cpy, v957_cpy);
+    clv_f99_ssh__ed25519__feMul(v958_p, v956_cpy, v957_cpy);
     goto L85_inl_946_exit;
   }
   L85_inl_946_exit:;
@@ -78287,7 +77866,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     __builtin_memmove(v966_cpy, v20_cpy + 120u, 40);
     __builtin_memmove(v967_cpy, v968_ssh__ED_2D, 40);
     v969_p = v19_cpy + 120u;
-    clv_f98_ssh__ed25519__feMul(v969_p, v966_cpy, v967_cpy);
+    clv_f99_ssh__ed25519__feMul(v969_p, v966_cpy, v967_cpy);
     goto L89_inl_959_exit;
   }
   L89_inl_959_exit:;
@@ -78334,7 +77913,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     }
     L94_inl_1073_exit:;
     __builtin_memmove(v1047_cpy, v29_cpy, 40);
-    clv_f98_ssh__ed25519__feMul(v1043_pp, v1044_cpy, v1047_cpy);
+    clv_f99_ssh__ed25519__feMul(v1043_pp, v1044_cpy, v1047_cpy);
     __builtin_memmove(v1050_cpy, v28_cpy + 40u, 40);
     __builtin_memmove(v1051_cpy, v28_cpy, 40);
     { /* block inl_1091_exit */
@@ -78367,13 +77946,13 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     }
     L95_inl_1091_exit:;
     __builtin_memmove(v1052_cpy, v29_cpy + 40u, 40);
-    clv_f98_ssh__ed25519__feMul(v1048_mm, v1049_cpy, v1052_cpy);
+    clv_f99_ssh__ed25519__feMul(v1048_mm, v1049_cpy, v1052_cpy);
     __builtin_memmove(v1054_cpy, v28_cpy + 120u, 40);
     __builtin_memmove(v1055_cpy, v29_cpy + 120u, 40);
-    clv_f98_ssh__ed25519__feMul(v1053_tt, v1054_cpy, v1055_cpy);
+    clv_f99_ssh__ed25519__feMul(v1053_tt, v1054_cpy, v1055_cpy);
     __builtin_memmove(v1057_cpy, v28_cpy + 80u, 40);
     __builtin_memmove(v1058_cpy, v29_cpy + 80u, 40);
-    clv_f98_ssh__ed25519__feMul(v1056_zz, v1057_cpy, v1058_cpy);
+    clv_f99_ssh__ed25519__feMul(v1056_zz, v1057_cpy, v1058_cpy);
     __builtin_memmove(v1060_cpy, v1056_zz, 40);
     __builtin_memmove(v1061_cpy, v1056_zz, 40);
     { /* block inl_1114_exit */
@@ -78531,19 +78110,19 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     __builtin_memset(v1225_cpy, 0, 40);
     __builtin_memmove(v1216_cpy, v27_cpy, 40);
     __builtin_memmove(v1217_cpy, v27_cpy + 120u, 40);
-    clv_f98_ssh__ed25519__feMul(v26_cpy, v1216_cpy, v1217_cpy);
+    clv_f99_ssh__ed25519__feMul(v26_cpy, v1216_cpy, v1217_cpy);
     __builtin_memmove(v1218_cpy, v27_cpy + 40u, 40);
     __builtin_memmove(v1219_cpy, v27_cpy + 80u, 40);
     v1220_p = v26_cpy + 40u;
-    clv_f98_ssh__ed25519__feMul(v1220_p, v1218_cpy, v1219_cpy);
+    clv_f99_ssh__ed25519__feMul(v1220_p, v1218_cpy, v1219_cpy);
     __builtin_memmove(v1221_cpy, v27_cpy + 80u, 40);
     __builtin_memmove(v1222_cpy, v27_cpy + 120u, 40);
     v1223_p = v26_cpy + 80u;
-    clv_f98_ssh__ed25519__feMul(v1223_p, v1221_cpy, v1222_cpy);
+    clv_f99_ssh__ed25519__feMul(v1223_p, v1221_cpy, v1222_cpy);
     __builtin_memmove(v1224_cpy, v27_cpy, 40);
     __builtin_memmove(v1225_cpy, v27_cpy + 40u, 40);
     v1226_p = v26_cpy + 120u;
-    clv_f98_ssh__ed25519__feMul(v1226_p, v1224_cpy, v1225_cpy);
+    clv_f99_ssh__ed25519__feMul(v1226_p, v1224_cpy, v1225_cpy);
     goto L101_inl_1214_exit;
   }
   L101_inl_1214_exit:;
@@ -78633,7 +78212,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     __builtin_memmove(v1234_cpy, v26_cpy + 120u, 40);
     __builtin_memmove(v1235_cpy, v1236_ssh__ED_2D, 40);
     v1237_p = v25_cpy + 120u;
-    clv_f98_ssh__ed25519__feMul(v1237_p, v1234_cpy, v1235_cpy);
+    clv_f99_ssh__ed25519__feMul(v1237_p, v1234_cpy, v1235_cpy);
     goto L102_inl_1227_exit;
   }
   L102_inl_1227_exit:;
@@ -78680,7 +78259,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     }
     L107_inl_1341_exit:;
     __builtin_memmove(v1315_cpy, v35_cpy, 40);
-    clv_f98_ssh__ed25519__feMul(v1311_pp, v1312_cpy, v1315_cpy);
+    clv_f99_ssh__ed25519__feMul(v1311_pp, v1312_cpy, v1315_cpy);
     __builtin_memmove(v1318_cpy, v34_cpy + 40u, 40);
     __builtin_memmove(v1319_cpy, v34_cpy, 40);
     { /* block inl_1359_exit */
@@ -78713,13 +78292,13 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     }
     L108_inl_1359_exit:;
     __builtin_memmove(v1320_cpy, v35_cpy + 40u, 40);
-    clv_f98_ssh__ed25519__feMul(v1316_mm, v1317_cpy, v1320_cpy);
+    clv_f99_ssh__ed25519__feMul(v1316_mm, v1317_cpy, v1320_cpy);
     __builtin_memmove(v1322_cpy, v34_cpy + 120u, 40);
     __builtin_memmove(v1323_cpy, v35_cpy + 120u, 40);
-    clv_f98_ssh__ed25519__feMul(v1321_tt, v1322_cpy, v1323_cpy);
+    clv_f99_ssh__ed25519__feMul(v1321_tt, v1322_cpy, v1323_cpy);
     __builtin_memmove(v1325_cpy, v34_cpy + 80u, 40);
     __builtin_memmove(v1326_cpy, v35_cpy + 80u, 40);
-    clv_f98_ssh__ed25519__feMul(v1324_zz, v1325_cpy, v1326_cpy);
+    clv_f99_ssh__ed25519__feMul(v1324_zz, v1325_cpy, v1326_cpy);
     __builtin_memmove(v1328_cpy, v1324_zz, 40);
     __builtin_memmove(v1329_cpy, v1324_zz, 40);
     { /* block inl_1382_exit */
@@ -78877,19 +78456,19 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     __builtin_memset(v1493_cpy, 0, 40);
     __builtin_memmove(v1484_cpy, v33_cpy, 40);
     __builtin_memmove(v1485_cpy, v33_cpy + 120u, 40);
-    clv_f98_ssh__ed25519__feMul(v32_cpy, v1484_cpy, v1485_cpy);
+    clv_f99_ssh__ed25519__feMul(v32_cpy, v1484_cpy, v1485_cpy);
     __builtin_memmove(v1486_cpy, v33_cpy + 40u, 40);
     __builtin_memmove(v1487_cpy, v33_cpy + 80u, 40);
     v1488_p = v32_cpy + 40u;
-    clv_f98_ssh__ed25519__feMul(v1488_p, v1486_cpy, v1487_cpy);
+    clv_f99_ssh__ed25519__feMul(v1488_p, v1486_cpy, v1487_cpy);
     __builtin_memmove(v1489_cpy, v33_cpy + 80u, 40);
     __builtin_memmove(v1490_cpy, v33_cpy + 120u, 40);
     v1491_p = v32_cpy + 80u;
-    clv_f98_ssh__ed25519__feMul(v1491_p, v1489_cpy, v1490_cpy);
+    clv_f99_ssh__ed25519__feMul(v1491_p, v1489_cpy, v1490_cpy);
     __builtin_memmove(v1492_cpy, v33_cpy, 40);
     __builtin_memmove(v1493_cpy, v33_cpy + 40u, 40);
     v1494_p = v32_cpy + 120u;
-    clv_f98_ssh__ed25519__feMul(v1494_p, v1492_cpy, v1493_cpy);
+    clv_f99_ssh__ed25519__feMul(v1494_p, v1492_cpy, v1493_cpy);
     goto L114_inl_1482_exit;
   }
   L114_inl_1482_exit:;
@@ -78979,7 +78558,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     __builtin_memmove(v1502_cpy, v32_cpy + 120u, 40);
     __builtin_memmove(v1503_cpy, v1504_ssh__ED_2D, 40);
     v1505_p = v31_cpy + 120u;
-    clv_f98_ssh__ed25519__feMul(v1505_p, v1502_cpy, v1503_cpy);
+    clv_f99_ssh__ed25519__feMul(v1505_p, v1502_cpy, v1503_cpy);
     goto L115_inl_1495_exit;
   }
   L115_inl_1495_exit:;
@@ -79026,7 +78605,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     }
     L120_inl_1609_exit:;
     __builtin_memmove(v1583_cpy, v41_cpy, 40);
-    clv_f98_ssh__ed25519__feMul(v1579_pp, v1580_cpy, v1583_cpy);
+    clv_f99_ssh__ed25519__feMul(v1579_pp, v1580_cpy, v1583_cpy);
     __builtin_memmove(v1586_cpy, v40_cpy + 40u, 40);
     __builtin_memmove(v1587_cpy, v40_cpy, 40);
     { /* block inl_1627_exit */
@@ -79059,13 +78638,13 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     }
     L121_inl_1627_exit:;
     __builtin_memmove(v1588_cpy, v41_cpy + 40u, 40);
-    clv_f98_ssh__ed25519__feMul(v1584_mm, v1585_cpy, v1588_cpy);
+    clv_f99_ssh__ed25519__feMul(v1584_mm, v1585_cpy, v1588_cpy);
     __builtin_memmove(v1590_cpy, v40_cpy + 120u, 40);
     __builtin_memmove(v1591_cpy, v41_cpy + 120u, 40);
-    clv_f98_ssh__ed25519__feMul(v1589_tt, v1590_cpy, v1591_cpy);
+    clv_f99_ssh__ed25519__feMul(v1589_tt, v1590_cpy, v1591_cpy);
     __builtin_memmove(v1593_cpy, v40_cpy + 80u, 40);
     __builtin_memmove(v1594_cpy, v41_cpy + 80u, 40);
-    clv_f98_ssh__ed25519__feMul(v1592_zz, v1593_cpy, v1594_cpy);
+    clv_f99_ssh__ed25519__feMul(v1592_zz, v1593_cpy, v1594_cpy);
     __builtin_memmove(v1596_cpy, v1592_zz, 40);
     __builtin_memmove(v1597_cpy, v1592_zz, 40);
     { /* block inl_1650_exit */
@@ -79223,19 +78802,19 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     __builtin_memset(v1761_cpy, 0, 40);
     __builtin_memmove(v1752_cpy, v39_cpy, 40);
     __builtin_memmove(v1753_cpy, v39_cpy + 120u, 40);
-    clv_f98_ssh__ed25519__feMul(v38_cpy, v1752_cpy, v1753_cpy);
+    clv_f99_ssh__ed25519__feMul(v38_cpy, v1752_cpy, v1753_cpy);
     __builtin_memmove(v1754_cpy, v39_cpy + 40u, 40);
     __builtin_memmove(v1755_cpy, v39_cpy + 80u, 40);
     v1756_p = v38_cpy + 40u;
-    clv_f98_ssh__ed25519__feMul(v1756_p, v1754_cpy, v1755_cpy);
+    clv_f99_ssh__ed25519__feMul(v1756_p, v1754_cpy, v1755_cpy);
     __builtin_memmove(v1757_cpy, v39_cpy + 80u, 40);
     __builtin_memmove(v1758_cpy, v39_cpy + 120u, 40);
     v1759_p = v38_cpy + 80u;
-    clv_f98_ssh__ed25519__feMul(v1759_p, v1757_cpy, v1758_cpy);
+    clv_f99_ssh__ed25519__feMul(v1759_p, v1757_cpy, v1758_cpy);
     __builtin_memmove(v1760_cpy, v39_cpy, 40);
     __builtin_memmove(v1761_cpy, v39_cpy + 40u, 40);
     v1762_p = v38_cpy + 120u;
-    clv_f98_ssh__ed25519__feMul(v1762_p, v1760_cpy, v1761_cpy);
+    clv_f99_ssh__ed25519__feMul(v1762_p, v1760_cpy, v1761_cpy);
     goto L127_inl_1750_exit;
   }
   L127_inl_1750_exit:;
@@ -79325,7 +78904,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     __builtin_memmove(v1770_cpy, v38_cpy + 120u, 40);
     __builtin_memmove(v1771_cpy, v1772_ssh__ED_2D, 40);
     v1773_p = v37_cpy + 120u;
-    clv_f98_ssh__ed25519__feMul(v1773_p, v1770_cpy, v1771_cpy);
+    clv_f99_ssh__ed25519__feMul(v1773_p, v1770_cpy, v1771_cpy);
     goto L128_inl_1763_exit;
   }
   L128_inl_1763_exit:;
@@ -79372,7 +78951,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     }
     L133_inl_1877_exit:;
     __builtin_memmove(v1851_cpy, v47_cpy, 40);
-    clv_f98_ssh__ed25519__feMul(v1847_pp, v1848_cpy, v1851_cpy);
+    clv_f99_ssh__ed25519__feMul(v1847_pp, v1848_cpy, v1851_cpy);
     __builtin_memmove(v1854_cpy, v46_cpy + 40u, 40);
     __builtin_memmove(v1855_cpy, v46_cpy, 40);
     { /* block inl_1895_exit */
@@ -79405,13 +78984,13 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     }
     L134_inl_1895_exit:;
     __builtin_memmove(v1856_cpy, v47_cpy + 40u, 40);
-    clv_f98_ssh__ed25519__feMul(v1852_mm, v1853_cpy, v1856_cpy);
+    clv_f99_ssh__ed25519__feMul(v1852_mm, v1853_cpy, v1856_cpy);
     __builtin_memmove(v1858_cpy, v46_cpy + 120u, 40);
     __builtin_memmove(v1859_cpy, v47_cpy + 120u, 40);
-    clv_f98_ssh__ed25519__feMul(v1857_tt, v1858_cpy, v1859_cpy);
+    clv_f99_ssh__ed25519__feMul(v1857_tt, v1858_cpy, v1859_cpy);
     __builtin_memmove(v1861_cpy, v46_cpy + 80u, 40);
     __builtin_memmove(v1862_cpy, v47_cpy + 80u, 40);
-    clv_f98_ssh__ed25519__feMul(v1860_zz, v1861_cpy, v1862_cpy);
+    clv_f99_ssh__ed25519__feMul(v1860_zz, v1861_cpy, v1862_cpy);
     __builtin_memmove(v1864_cpy, v1860_zz, 40);
     __builtin_memmove(v1865_cpy, v1860_zz, 40);
     { /* block inl_1918_exit */
@@ -79569,19 +79148,19 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     __builtin_memset(v2029_cpy, 0, 40);
     __builtin_memmove(v2020_cpy, v45_cpy, 40);
     __builtin_memmove(v2021_cpy, v45_cpy + 120u, 40);
-    clv_f98_ssh__ed25519__feMul(v44_cpy, v2020_cpy, v2021_cpy);
+    clv_f99_ssh__ed25519__feMul(v44_cpy, v2020_cpy, v2021_cpy);
     __builtin_memmove(v2022_cpy, v45_cpy + 40u, 40);
     __builtin_memmove(v2023_cpy, v45_cpy + 80u, 40);
     v2024_p = v44_cpy + 40u;
-    clv_f98_ssh__ed25519__feMul(v2024_p, v2022_cpy, v2023_cpy);
+    clv_f99_ssh__ed25519__feMul(v2024_p, v2022_cpy, v2023_cpy);
     __builtin_memmove(v2025_cpy, v45_cpy + 80u, 40);
     __builtin_memmove(v2026_cpy, v45_cpy + 120u, 40);
     v2027_p = v44_cpy + 80u;
-    clv_f98_ssh__ed25519__feMul(v2027_p, v2025_cpy, v2026_cpy);
+    clv_f99_ssh__ed25519__feMul(v2027_p, v2025_cpy, v2026_cpy);
     __builtin_memmove(v2028_cpy, v45_cpy, 40);
     __builtin_memmove(v2029_cpy, v45_cpy + 40u, 40);
     v2030_p = v44_cpy + 120u;
-    clv_f98_ssh__ed25519__feMul(v2030_p, v2028_cpy, v2029_cpy);
+    clv_f99_ssh__ed25519__feMul(v2030_p, v2028_cpy, v2029_cpy);
     goto L140_inl_2018_exit;
   }
   L140_inl_2018_exit:;
@@ -79671,7 +79250,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     __builtin_memmove(v2038_cpy, v44_cpy + 120u, 40);
     __builtin_memmove(v2039_cpy, v2040_ssh__ED_2D, 40);
     v2041_p = v43_cpy + 120u;
-    clv_f98_ssh__ed25519__feMul(v2041_p, v2038_cpy, v2039_cpy);
+    clv_f99_ssh__ed25519__feMul(v2041_p, v2038_cpy, v2039_cpy);
     goto L141_inl_2031_exit;
   }
   L141_inl_2031_exit:;
@@ -79718,7 +79297,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     }
     L146_inl_2145_exit:;
     __builtin_memmove(v2119_cpy, v53_cpy, 40);
-    clv_f98_ssh__ed25519__feMul(v2115_pp, v2116_cpy, v2119_cpy);
+    clv_f99_ssh__ed25519__feMul(v2115_pp, v2116_cpy, v2119_cpy);
     __builtin_memmove(v2122_cpy, v52_cpy + 40u, 40);
     __builtin_memmove(v2123_cpy, v52_cpy, 40);
     { /* block inl_2163_exit */
@@ -79751,13 +79330,13 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     }
     L147_inl_2163_exit:;
     __builtin_memmove(v2124_cpy, v53_cpy + 40u, 40);
-    clv_f98_ssh__ed25519__feMul(v2120_mm, v2121_cpy, v2124_cpy);
+    clv_f99_ssh__ed25519__feMul(v2120_mm, v2121_cpy, v2124_cpy);
     __builtin_memmove(v2126_cpy, v52_cpy + 120u, 40);
     __builtin_memmove(v2127_cpy, v53_cpy + 120u, 40);
-    clv_f98_ssh__ed25519__feMul(v2125_tt, v2126_cpy, v2127_cpy);
+    clv_f99_ssh__ed25519__feMul(v2125_tt, v2126_cpy, v2127_cpy);
     __builtin_memmove(v2129_cpy, v52_cpy + 80u, 40);
     __builtin_memmove(v2130_cpy, v53_cpy + 80u, 40);
-    clv_f98_ssh__ed25519__feMul(v2128_zz, v2129_cpy, v2130_cpy);
+    clv_f99_ssh__ed25519__feMul(v2128_zz, v2129_cpy, v2130_cpy);
     __builtin_memmove(v2132_cpy, v2128_zz, 40);
     __builtin_memmove(v2133_cpy, v2128_zz, 40);
     { /* block inl_2186_exit */
@@ -79915,19 +79494,19 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     __builtin_memset(v2297_cpy, 0, 40);
     __builtin_memmove(v2288_cpy, v51_cpy, 40);
     __builtin_memmove(v2289_cpy, v51_cpy + 120u, 40);
-    clv_f98_ssh__ed25519__feMul(v50_cpy, v2288_cpy, v2289_cpy);
+    clv_f99_ssh__ed25519__feMul(v50_cpy, v2288_cpy, v2289_cpy);
     __builtin_memmove(v2290_cpy, v51_cpy + 40u, 40);
     __builtin_memmove(v2291_cpy, v51_cpy + 80u, 40);
     v2292_p = v50_cpy + 40u;
-    clv_f98_ssh__ed25519__feMul(v2292_p, v2290_cpy, v2291_cpy);
+    clv_f99_ssh__ed25519__feMul(v2292_p, v2290_cpy, v2291_cpy);
     __builtin_memmove(v2293_cpy, v51_cpy + 80u, 40);
     __builtin_memmove(v2294_cpy, v51_cpy + 120u, 40);
     v2295_p = v50_cpy + 80u;
-    clv_f98_ssh__ed25519__feMul(v2295_p, v2293_cpy, v2294_cpy);
+    clv_f99_ssh__ed25519__feMul(v2295_p, v2293_cpy, v2294_cpy);
     __builtin_memmove(v2296_cpy, v51_cpy, 40);
     __builtin_memmove(v2297_cpy, v51_cpy + 40u, 40);
     v2298_p = v50_cpy + 120u;
-    clv_f98_ssh__ed25519__feMul(v2298_p, v2296_cpy, v2297_cpy);
+    clv_f99_ssh__ed25519__feMul(v2298_p, v2296_cpy, v2297_cpy);
     goto L153_inl_2286_exit;
   }
   L153_inl_2286_exit:;
@@ -80017,7 +79596,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
     __builtin_memmove(v2306_cpy, v50_cpy + 120u, 40);
     __builtin_memmove(v2307_cpy, v2308_ssh__ED_2D, 40);
     v2309_p = v49_cpy + 120u;
-    clv_f98_ssh__ed25519__feMul(v2309_p, v2306_cpy, v2307_cpy);
+    clv_f99_ssh__ed25519__feMul(v2309_p, v2306_cpy, v2307_cpy);
     goto L154_inl_2299_exit;
   }
   L154_inl_2299_exit:;
@@ -80077,11 +79656,11 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
           __builtin_memset(v2402_cpy, 0, 40);
           __builtin_memset(v2403_cpy, 0, 40);
           __builtin_memmove(v2383_cpy, v69_cpy, 40);
-          clv_f99_ssh__ed25519__feSq(v2382_xx, v2383_cpy);
+          clv_f100_ssh__ed25519__feSq(v2382_xx, v2383_cpy);
           __builtin_memmove(v2385_cpy, v69_cpy + 40u, 40);
-          clv_f99_ssh__ed25519__feSq(v2384_yy, v2385_cpy);
+          clv_f100_ssh__ed25519__feSq(v2384_yy, v2385_cpy);
           __builtin_memmove(v2387_cpy, v69_cpy + 80u, 40);
-          clv_f99_ssh__ed25519__feSq(v2386_zz, v2387_cpy);
+          clv_f100_ssh__ed25519__feSq(v2386_zz, v2387_cpy);
           __builtin_memmove(v2390_cpy, v69_cpy, 40);
           __builtin_memmove(v2391_cpy, v69_cpy + 40u, 40);
           { /* block inl_2405_exit */
@@ -80108,7 +79687,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
             goto L161_inl_2405_exit;
           }
           L161_inl_2405_exit:;
-          clv_f99_ssh__ed25519__feSq(v2388_s, v2389_cpy);
+          clv_f100_ssh__ed25519__feSq(v2388_s, v2389_cpy);
           __builtin_memmove(v2393_cpy, v2384_yy, 40);
           __builtin_memmove(v2394_cpy, v2382_xx, 40);
           __builtin_memmove(v2396_cpy, v2384_yy, 40);
@@ -80314,19 +79893,19 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               __builtin_memset(v2597_cpy, 0, 40);
               __builtin_memmove(v2588_cpy, v74_cpy, 40);
               __builtin_memmove(v2589_cpy, v74_cpy + 120u, 40);
-              clv_f98_ssh__ed25519__feMul(v73_cpy, v2588_cpy, v2589_cpy);
+              clv_f99_ssh__ed25519__feMul(v73_cpy, v2588_cpy, v2589_cpy);
               __builtin_memmove(v2590_cpy, v74_cpy + 40u, 40);
               __builtin_memmove(v2591_cpy, v74_cpy + 80u, 40);
               v2592_p = v73_cpy + 40u;
-              clv_f98_ssh__ed25519__feMul(v2592_p, v2590_cpy, v2591_cpy);
+              clv_f99_ssh__ed25519__feMul(v2592_p, v2590_cpy, v2591_cpy);
               __builtin_memmove(v2593_cpy, v74_cpy + 80u, 40);
               __builtin_memmove(v2594_cpy, v74_cpy + 120u, 40);
               v2595_p = v73_cpy + 80u;
-              clv_f98_ssh__ed25519__feMul(v2595_p, v2593_cpy, v2594_cpy);
+              clv_f99_ssh__ed25519__feMul(v2595_p, v2593_cpy, v2594_cpy);
               __builtin_memmove(v2596_cpy, v74_cpy, 40);
               __builtin_memmove(v2597_cpy, v74_cpy + 40u, 40);
               v2598_p = v73_cpy + 120u;
-              clv_f98_ssh__ed25519__feMul(v2598_p, v2596_cpy, v2597_cpy);
+              clv_f99_ssh__ed25519__feMul(v2598_p, v2596_cpy, v2597_cpy);
               goto L169_inl_2586_exit;
             }
             L169_inl_2586_exit:;
@@ -80388,7 +79967,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               }
               L171_inl_2632_exit:;
               __builtin_memmove(v2606_cpy, v75_cpy, 40);
-              clv_f98_ssh__ed25519__feMul(v2602_pp, v2603_cpy, v2606_cpy);
+              clv_f99_ssh__ed25519__feMul(v2602_pp, v2603_cpy, v2606_cpy);
               __builtin_memmove(v2609_cpy, v73_cpy + 40u, 40);
               __builtin_memmove(v2610_cpy, v73_cpy, 40);
               { /* block inl_2650_exit */
@@ -80421,13 +80000,13 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               }
               L172_inl_2650_exit:;
               __builtin_memmove(v2611_cpy, v75_cpy + 40u, 40);
-              clv_f98_ssh__ed25519__feMul(v2607_mm, v2608_cpy, v2611_cpy);
+              clv_f99_ssh__ed25519__feMul(v2607_mm, v2608_cpy, v2611_cpy);
               __builtin_memmove(v2613_cpy, v73_cpy + 120u, 40);
               __builtin_memmove(v2614_cpy, v75_cpy + 120u, 40);
-              clv_f98_ssh__ed25519__feMul(v2612_tt, v2613_cpy, v2614_cpy);
+              clv_f99_ssh__ed25519__feMul(v2612_tt, v2613_cpy, v2614_cpy);
               __builtin_memmove(v2616_cpy, v73_cpy + 80u, 40);
               __builtin_memmove(v2617_cpy, v75_cpy + 80u, 40);
-              clv_f98_ssh__ed25519__feMul(v2615_zz, v2616_cpy, v2617_cpy);
+              clv_f99_ssh__ed25519__feMul(v2615_zz, v2616_cpy, v2617_cpy);
               __builtin_memmove(v2619_cpy, v2615_zz, 40);
               __builtin_memmove(v2620_cpy, v2615_zz, 40);
               { /* block inl_2673_exit */
@@ -80588,19 +80167,19 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               __builtin_memset(v2784_cpy, 0, 40);
               __builtin_memmove(v2775_cpy, v80_cpy, 40);
               __builtin_memmove(v2776_cpy, v80_cpy + 120u, 40);
-              clv_f98_ssh__ed25519__feMul(v79_cpy, v2775_cpy, v2776_cpy);
+              clv_f99_ssh__ed25519__feMul(v79_cpy, v2775_cpy, v2776_cpy);
               __builtin_memmove(v2777_cpy, v80_cpy + 40u, 40);
               __builtin_memmove(v2778_cpy, v80_cpy + 80u, 40);
               v2779_p = v79_cpy + 40u;
-              clv_f98_ssh__ed25519__feMul(v2779_p, v2777_cpy, v2778_cpy);
+              clv_f99_ssh__ed25519__feMul(v2779_p, v2777_cpy, v2778_cpy);
               __builtin_memmove(v2780_cpy, v80_cpy + 80u, 40);
               __builtin_memmove(v2781_cpy, v80_cpy + 120u, 40);
               v2782_p = v79_cpy + 80u;
-              clv_f98_ssh__ed25519__feMul(v2782_p, v2780_cpy, v2781_cpy);
+              clv_f99_ssh__ed25519__feMul(v2782_p, v2780_cpy, v2781_cpy);
               __builtin_memmove(v2783_cpy, v80_cpy, 40);
               __builtin_memmove(v2784_cpy, v80_cpy + 40u, 40);
               v2785_p = v79_cpy + 120u;
-              clv_f98_ssh__ed25519__feMul(v2785_p, v2783_cpy, v2784_cpy);
+              clv_f99_ssh__ed25519__feMul(v2785_p, v2783_cpy, v2784_cpy);
               goto L178_inl_2773_exit;
             }
             L178_inl_2773_exit:;
@@ -80663,7 +80242,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               }
               L180_inl_2819_exit:;
               __builtin_memmove(v2793_cpy, v81_cpy + 40u, 40);
-              clv_f98_ssh__ed25519__feMul(v2789_pm, v2790_cpy, v2793_cpy);
+              clv_f99_ssh__ed25519__feMul(v2789_pm, v2790_cpy, v2793_cpy);
               __builtin_memmove(v2796_cpy, v79_cpy + 40u, 40);
               __builtin_memmove(v2797_cpy, v79_cpy, 40);
               { /* block inl_2837_exit */
@@ -80696,13 +80275,13 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               }
               L181_inl_2837_exit:;
               __builtin_memmove(v2798_cpy, v81_cpy, 40);
-              clv_f98_ssh__ed25519__feMul(v2794_mp, v2795_cpy, v2798_cpy);
+              clv_f99_ssh__ed25519__feMul(v2794_mp, v2795_cpy, v2798_cpy);
               __builtin_memmove(v2800_cpy, v79_cpy + 120u, 40);
               __builtin_memmove(v2801_cpy, v81_cpy + 120u, 40);
-              clv_f98_ssh__ed25519__feMul(v2799_tt, v2800_cpy, v2801_cpy);
+              clv_f99_ssh__ed25519__feMul(v2799_tt, v2800_cpy, v2801_cpy);
               __builtin_memmove(v2803_cpy, v79_cpy + 80u, 40);
               __builtin_memmove(v2804_cpy, v81_cpy + 80u, 40);
-              clv_f98_ssh__ed25519__feMul(v2802_zz, v2803_cpy, v2804_cpy);
+              clv_f99_ssh__ed25519__feMul(v2802_zz, v2803_cpy, v2804_cpy);
               __builtin_memmove(v2806_cpy, v2802_zz, 40);
               __builtin_memmove(v2807_cpy, v2802_zz, 40);
               { /* block inl_2860_exit */
@@ -80869,19 +80448,19 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               __builtin_memset(v2971_cpy, 0, 40);
               __builtin_memmove(v2962_cpy, v89_cpy, 40);
               __builtin_memmove(v2963_cpy, v89_cpy + 120u, 40);
-              clv_f98_ssh__ed25519__feMul(v88_cpy, v2962_cpy, v2963_cpy);
+              clv_f99_ssh__ed25519__feMul(v88_cpy, v2962_cpy, v2963_cpy);
               __builtin_memmove(v2964_cpy, v89_cpy + 40u, 40);
               __builtin_memmove(v2965_cpy, v89_cpy + 80u, 40);
               v2966_p = v88_cpy + 40u;
-              clv_f98_ssh__ed25519__feMul(v2966_p, v2964_cpy, v2965_cpy);
+              clv_f99_ssh__ed25519__feMul(v2966_p, v2964_cpy, v2965_cpy);
               __builtin_memmove(v2967_cpy, v89_cpy + 80u, 40);
               __builtin_memmove(v2968_cpy, v89_cpy + 120u, 40);
               v2969_p = v88_cpy + 80u;
-              clv_f98_ssh__ed25519__feMul(v2969_p, v2967_cpy, v2968_cpy);
+              clv_f99_ssh__ed25519__feMul(v2969_p, v2967_cpy, v2968_cpy);
               __builtin_memmove(v2970_cpy, v89_cpy, 40);
               __builtin_memmove(v2971_cpy, v89_cpy + 40u, 40);
               v2972_p = v88_cpy + 120u;
-              clv_f98_ssh__ed25519__feMul(v2972_p, v2970_cpy, v2971_cpy);
+              clv_f99_ssh__ed25519__feMul(v2972_p, v2970_cpy, v2971_cpy);
               goto L187_inl_2960_exit;
             }
             L187_inl_2960_exit:;
@@ -80953,7 +80532,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               v2986_t = UINT64_C(15) * v2976_t;
               v2987_t = v2986_t + UINT64_C(10);
               v2988_p = (uint8_t *)(void *)((const uint64_t *)(const void *)v2978_ssh__B_ODD + (size_t)v2987_t);
-              clv_f105_ssh__feLoad(v2985_xy2d, v2988_p);
+              clv_f106_ssh__feLoad(v2985_xy2d, v2988_p);
               __builtin_memmove(v2991_cpy, v88_cpy + 40u, 40);
               __builtin_memmove(v2992_cpy, v88_cpy, 40);
               { /* block inl_3016_exit */
@@ -80981,7 +80560,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               }
               L191_inl_3016_exit:;
               __builtin_memmove(v2993_cpy, v2977_ypx, 40);
-              clv_f98_ssh__ed25519__feMul(v2989_pp, v2990_cpy, v2993_cpy);
+              clv_f99_ssh__ed25519__feMul(v2989_pp, v2990_cpy, v2993_cpy);
               __builtin_memmove(v2996_cpy, v88_cpy + 40u, 40);
               __builtin_memmove(v2997_cpy, v88_cpy, 40);
               { /* block inl_3034_exit */
@@ -81014,10 +80593,10 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               }
               L192_inl_3034_exit:;
               __builtin_memmove(v2998_cpy, v2981_ymx, 40);
-              clv_f98_ssh__ed25519__feMul(v2994_mm, v2995_cpy, v2998_cpy);
+              clv_f99_ssh__ed25519__feMul(v2994_mm, v2995_cpy, v2998_cpy);
               __builtin_memmove(v3000_cpy, v88_cpy + 120u, 40);
               __builtin_memmove(v3001_cpy, v2985_xy2d, 40);
-              clv_f98_ssh__ed25519__feMul(v2999_tt, v3000_cpy, v3001_cpy);
+              clv_f99_ssh__ed25519__feMul(v2999_tt, v3000_cpy, v3001_cpy);
               __builtin_memmove(v3003_cpy, v88_cpy + 80u, 40);
               __builtin_memmove(v3004_cpy, v88_cpy + 80u, 40);
               { /* block inl_3057_exit */
@@ -81179,19 +80758,19 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               __builtin_memset(v3168_cpy, 0, 40);
               __builtin_memmove(v3159_cpy, v95_cpy, 40);
               __builtin_memmove(v3160_cpy, v95_cpy + 120u, 40);
-              clv_f98_ssh__ed25519__feMul(v94_cpy, v3159_cpy, v3160_cpy);
+              clv_f99_ssh__ed25519__feMul(v94_cpy, v3159_cpy, v3160_cpy);
               __builtin_memmove(v3161_cpy, v95_cpy + 40u, 40);
               __builtin_memmove(v3162_cpy, v95_cpy + 80u, 40);
               v3163_p = v94_cpy + 40u;
-              clv_f98_ssh__ed25519__feMul(v3163_p, v3161_cpy, v3162_cpy);
+              clv_f99_ssh__ed25519__feMul(v3163_p, v3161_cpy, v3162_cpy);
               __builtin_memmove(v3164_cpy, v95_cpy + 80u, 40);
               __builtin_memmove(v3165_cpy, v95_cpy + 120u, 40);
               v3166_p = v94_cpy + 80u;
-              clv_f98_ssh__ed25519__feMul(v3166_p, v3164_cpy, v3165_cpy);
+              clv_f99_ssh__ed25519__feMul(v3166_p, v3164_cpy, v3165_cpy);
               __builtin_memmove(v3167_cpy, v95_cpy, 40);
               __builtin_memmove(v3168_cpy, v95_cpy + 40u, 40);
               v3169_p = v94_cpy + 120u;
-              clv_f98_ssh__ed25519__feMul(v3169_p, v3167_cpy, v3168_cpy);
+              clv_f99_ssh__ed25519__feMul(v3169_p, v3167_cpy, v3168_cpy);
               goto L198_inl_3157_exit;
             }
             L198_inl_3157_exit:;
@@ -81230,15 +80809,15 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               v3173_t = v99_t & UINT64_C(63);
               v3176_t = UINT64_C(15) * v3173_t;
               v3177_p = (uint8_t *)(void *)((const uint64_t *)(const void *)v3175_ssh__B_ODD + (size_t)v3176_t);
-              clv_f105_ssh__feLoad(v3174_ypx, v3177_p);
+              clv_f106_ssh__feLoad(v3174_ypx, v3177_p);
               v3179_t = UINT64_C(15) * v3173_t;
               v3180_t = v3179_t + UINT64_C(5);
               v3181_p = (uint8_t *)(void *)((const uint64_t *)(const void *)v3175_ssh__B_ODD + (size_t)v3180_t);
-              clv_f105_ssh__feLoad(v3178_ymx, v3181_p);
+              clv_f106_ssh__feLoad(v3178_ymx, v3181_p);
               v3183_t = UINT64_C(15) * v3173_t;
               v3184_t = v3183_t + UINT64_C(10);
               v3185_p = (uint8_t *)(void *)((const uint64_t *)(const void *)v3175_ssh__B_ODD + (size_t)v3184_t);
-              clv_f105_ssh__feLoad(v3182_xy2d, v3185_p);
+              clv_f106_ssh__feLoad(v3182_xy2d, v3185_p);
               __builtin_memmove(v3188_cpy, v94_cpy + 40u, 40);
               __builtin_memmove(v3189_cpy, v94_cpy, 40);
               { /* block inl_3213_exit */
@@ -81266,7 +80845,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               }
               L200_inl_3213_exit:;
               __builtin_memmove(v3190_cpy, v3178_ymx, 40);
-              clv_f98_ssh__ed25519__feMul(v3186_pm, v3187_cpy, v3190_cpy);
+              clv_f99_ssh__ed25519__feMul(v3186_pm, v3187_cpy, v3190_cpy);
               __builtin_memmove(v3193_cpy, v94_cpy + 40u, 40);
               __builtin_memmove(v3194_cpy, v94_cpy, 40);
               { /* block inl_3231_exit */
@@ -81299,10 +80878,10 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
               }
               L201_inl_3231_exit:;
               __builtin_memmove(v3195_cpy, v3174_ypx, 40);
-              clv_f98_ssh__ed25519__feMul(v3191_mp, v3192_cpy, v3195_cpy);
+              clv_f99_ssh__ed25519__feMul(v3191_mp, v3192_cpy, v3195_cpy);
               __builtin_memmove(v3197_cpy, v94_cpy + 120u, 40);
               __builtin_memmove(v3198_cpy, v3182_xy2d, 40);
-              clv_f98_ssh__ed25519__feMul(v3196_tt, v3197_cpy, v3198_cpy);
+              clv_f99_ssh__ed25519__feMul(v3196_tt, v3197_cpy, v3198_cpy);
               __builtin_memmove(v3200_cpy, v94_cpy + 80u, 40);
               __builtin_memmove(v3201_cpy, v94_cpy + 80u, 40);
               { /* block inl_3254_exit */
@@ -81462,15 +81041,15 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
           __builtin_memset(v3362_cpy, 0, 40);
           __builtin_memmove(v3356_cpy, v101_cpy, 40);
           __builtin_memmove(v3357_cpy, v101_cpy + 120u, 40);
-          clv_f98_ssh__ed25519__feMul(v100_cpy, v3356_cpy, v3357_cpy);
+          clv_f99_ssh__ed25519__feMul(v100_cpy, v3356_cpy, v3357_cpy);
           __builtin_memmove(v3358_cpy, v101_cpy + 40u, 40);
           __builtin_memmove(v3359_cpy, v101_cpy + 80u, 40);
           v3360_p = v100_cpy + 40u;
-          clv_f98_ssh__ed25519__feMul(v3360_p, v3358_cpy, v3359_cpy);
+          clv_f99_ssh__ed25519__feMul(v3360_p, v3358_cpy, v3359_cpy);
           __builtin_memmove(v3361_cpy, v101_cpy + 80u, 40);
           __builtin_memmove(v3362_cpy, v101_cpy + 120u, 40);
           v3363_p = v100_cpy + 80u;
-          clv_f98_ssh__ed25519__feMul(v3363_p, v3361_cpy, v3362_cpy);
+          clv_f99_ssh__ed25519__feMul(v3363_p, v3361_cpy, v3362_cpy);
           goto L207_inl_3354_exit;
         }
         L207_inl_3354_exit:;
@@ -81486,7 +81065,7 @@ void clv_f109_ssh__edDoubleScalarMul(uint8_t *restrict v0_sret, uint8_t *restric
 }
 
 /* Flow function ssh__ed25519__edDecodePoint (sret) */
-void clv_f110_ssh__ed25519__edDecodePoint(uint8_t *restrict v0_sret, const uint8_t *restrict v1_enc, bool v2_strict) {
+void clv_f111_ssh__ed25519__edDecodePoint(uint8_t *restrict v0_sret, const uint8_t *restrict v1_enc, bool v2_strict) {
   uint8_t *v3_y = 0;
   uint8_t *v4_chk = 0;
   uint8_t *v5_cpy = 0;
@@ -83722,7 +83301,7 @@ void clv_f110_ssh__ed25519__edDecodePoint(uint8_t *restrict v0_sret, const uint8
   if (v2_strict) {
     __builtin_memset(v4_chk, 0, 32);
     __builtin_memmove(v5_cpy, v3_y, 40);
-    clv_f102_ssh__ed25519__feToBytes(v4_chk, v5_cpy);
+    clv_f103_ssh__ed25519__feToBytes(v4_chk, v5_cpy);
     v7_ld = clv_ld8(((uint8_t *)v1_enc) + 31u);
     v6_ld = clv_ld8(v4_chk + 31u);
     v8_t = (uint8_t)((uint32_t)v7_ld & 127u);
@@ -85125,7 +84704,7 @@ void clv_f110_ssh__ed25519__edDecodePoint(uint8_t *restrict v0_sret, const uint8
     goto L20_opt_inline_1358_exit;
   }
   L20_opt_inline_1358_exit:;
-  clv_f104_ssh__fePow22523(v43_cpy, v44_cpy);
+  clv_f105_ssh__fePow22523(v43_cpy, v44_cpy);
   { /* block opt_inline_1535_exit */
     v1538_ld = clv_ld64(v43_cpy + 8u);
     v1539_t = v1538_ld * UINT64_C(19);
@@ -85618,7 +85197,7 @@ void clv_f110_ssh__ed25519__edDecodePoint(uint8_t *restrict v0_sret, const uint8
   }
   L26_opt_inline_1833_exit:;
   __builtin_memmove(v51_cpy, v47_vxx, 40);
-  v53_call = clv_f103_ssh__feEq(v51_cpy, v52_cpy);
+  v53_call = clv_f104_ssh__feEq(v51_cpy, v52_cpy);
   v54_t = !(uint32_t)v53_call;
   if (v54_t) {
     __builtin_memmove(v55_cpy, v47_vxx, 40);
@@ -85679,7 +85258,7 @@ void clv_f110_ssh__ed25519__edDecodePoint(uint8_t *restrict v0_sret, const uint8
       goto L28_inl_152_exit;
     }
     L28_inl_152_exit:;
-    v58_call = clv_f103_ssh__feEq(v55_cpy, v56_cpy);
+    v58_call = clv_f104_ssh__feEq(v55_cpy, v56_cpy);
     v59_t = !(uint32_t)v58_call;
     if (v59_t) {
       clv_st64(v0_sret, UINT64_C(0xffffffffffffffff));
@@ -85877,7 +85456,7 @@ void clv_f110_ssh__ed25519__edDecodePoint(uint8_t *restrict v0_sret, const uint8
   }
   __builtin_memset(v64_xb, 0, 32);
   __builtin_memmove(v65_cpy, v39_x, 40);
-  clv_f102_ssh__ed25519__feToBytes(v64_xb, v65_cpy);
+  clv_f103_ssh__ed25519__feToBytes(v64_xb, v65_cpy);
   v66_nz = 0u;
   v67_i_1 = 0u;
   { /* block for_end2 */
@@ -85985,7 +85564,7 @@ void clv_f110_ssh__ed25519__edDecodePoint(uint8_t *restrict v0_sret, const uint8
 }
 
 /* Flow function ssh__edEncode */
-void clv_f111_ssh__edEncode(uint8_t *restrict v0_out, uint8_t *restrict v1_p) {
+void clv_f112_ssh__edEncode(uint8_t *restrict v0_out, uint8_t *restrict v1_p) {
   uint8_t *v2_zinv = 0;
   uint8_t *v3_cpy = 0;
   uint8_t *v4_xb = 0;
@@ -86364,7 +85943,7 @@ void clv_f111_ssh__edEncode(uint8_t *restrict v0_out, uint8_t *restrict v1_p) {
   __builtin_memset(clv_stack8, 0, 40);
   v10_cpy = clv_stack8;
   __builtin_memmove(v3_cpy, v1_p + 80u, 40);
-  clv_f101_ssh__ed25519__feInvert(v2_zinv, v3_cpy);
+  clv_f102_ssh__ed25519__feInvert(v2_zinv, v3_cpy);
   __builtin_memmove(v6_cpy, v1_p, 40);
   __builtin_memset(v4_xb, 0, 32);
   __builtin_memmove(v7_cpy, v2_zinv, 40);
@@ -86549,7 +86128,7 @@ void clv_f111_ssh__edEncode(uint8_t *restrict v0_out, uint8_t *restrict v1_p) {
     goto L0_opt_inline_16_exit;
   }
   L0_opt_inline_16_exit:;
-  clv_f102_ssh__ed25519__feToBytes(v4_xb, v5_cpy);
+  clv_f103_ssh__ed25519__feToBytes(v4_xb, v5_cpy);
   __builtin_memmove(v9_cpy, v1_p + 40u, 40);
   __builtin_memmove(v10_cpy, v2_zinv, 40);
   { /* block opt_inline_193_exit */
@@ -86733,7 +86312,7 @@ void clv_f111_ssh__edEncode(uint8_t *restrict v0_out, uint8_t *restrict v1_p) {
     goto L2_opt_inline_193_exit;
   }
   L2_opt_inline_193_exit:;
-  clv_f102_ssh__ed25519__feToBytes(v0_out, v8_cpy);
+  clv_f103_ssh__ed25519__feToBytes(v0_out, v8_cpy);
   v12_ld = clv_ld8(v4_xb);
   v11_ld = clv_ld8(v0_out + 31u);
   v13_t = (uint8_t)((uint32_t)v12_ld & 1u);
@@ -86744,7 +86323,7 @@ void clv_f111_ssh__edEncode(uint8_t *restrict v0_out, uint8_t *restrict v1_p) {
 }
 
 /* Flow function ssh__ed25519__edSignaturePoint (sret) */
-void clv_f112_ssh__ed25519__edSignaturePoint(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint8_t *restrict v2_s, const uint8_t *restrict v3_pk, const uint8_t *restrict v4_sig, const uint8_t *restrict v5_msg, uint64_t v6_msg_len) {
+void clv_f113_ssh__ed25519__edSignaturePoint(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint8_t *restrict v2_s, const uint8_t *restrict v3_pk, const uint8_t *restrict v4_sig, const uint8_t *restrict v5_msg, uint64_t v6_msg_len) {
   uint8_t *v7_h = 0;
   uint8_t *v9_k = 0;
   uint8_t *v10_cpy = 0;
@@ -87010,7 +86589,7 @@ void clv_f112_ssh__ed25519__edSignaturePoint(uint8_t *restrict v0_sret, uint8_t 
   __builtin_memset(clv_stack11, 0, 32);
   v27_cpy = clv_stack11;
   __builtin_memset(v7_h, 0, 64);
-  clv_f131_ssh__sha512Pub(v7_h, ((uint8_t *)v4_sig), UINT64_C(32), ((uint8_t *)v3_pk), UINT64_C(32), ((uint8_t *)v5_msg), v6_msg_len);
+  clv_f132_ssh__sha512Pub(v7_h, ((uint8_t *)v4_sig), UINT64_C(32), ((uint8_t *)v3_pk), UINT64_C(32), ((uint8_t *)v5_msg), v6_msg_len);
   v11_ld = clv_ld64(v7_h);
   v12_ld = clv_ld64(v7_h + 8u);
   v13_ld = clv_ld64(v7_h + 16u);
@@ -87027,7 +86606,7 @@ void clv_f112_ssh__ed25519__edSignaturePoint(uint8_t *restrict v0_sret, uint8_t 
   clv_st64(v10_cpy + 40u, v16_ld);
   clv_st64(v10_cpy + 48u, v17_ld);
   clv_st64(v10_cpy + 56u, v18_ld);
-  clv_f108_ssh__scReduce(v9_k, v10_cpy);
+  clv_f109_ssh__scReduce(v9_k, v10_cpy);
   __builtin_memmove(v20_cpy, v1_a, 40);
   __builtin_memmove(v21_cpy, v9_k, 32);
   __builtin_memmove(v22_cpy + 40u, v1_a + 40u, 40);
@@ -87274,12 +86853,12 @@ void clv_f112_ssh__ed25519__edSignaturePoint(uint8_t *restrict v0_sret, uint8_t 
     goto L3_opt_inline_85_exit;
   }
   L3_opt_inline_85_exit:;
-  clv_f109_ssh__edDoubleScalarMul(v0_sret, v21_cpy, v22_cpy, v27_cpy);
+  clv_f110_ssh__edDoubleScalarMul(v0_sret, v21_cpy, v22_cpy, v27_cpy);
   return;
 }
 
 /* Flow function ssh__ed25519__edVerifyEncoded */
-bool clv_f113_ssh__ed25519__edVerifyEncoded(const uint8_t *restrict v0_pk, const uint8_t *restrict v1_sig, const uint8_t *restrict v2_msg, uint64_t v3_msg_len, bool v4_strict) {
+bool clv_f114_ssh__ed25519__edVerifyEncoded(const uint8_t *restrict v0_pk, const uint8_t *restrict v1_sig, const uint8_t *restrict v2_msg, uint64_t v3_msg_len, bool v4_strict) {
   uint8_t *v5_s = 0;
   uint8_t *v6_cpy = 0;
   bool v7_call = 0;
@@ -87384,7 +86963,7 @@ bool clv_f113_ssh__ed25519__edVerifyEncoded(const uint8_t *restrict v0_pk, const
   if (v8_t) {
     return 0u;
   }
-  clv_f110_ssh__ed25519__edDecodePoint(v9_a, ((uint8_t *)v0_pk), v4_strict);
+  clv_f111_ssh__ed25519__edDecodePoint(v9_a, ((uint8_t *)v0_pk), v4_strict);
   v10_ld = clv_ld64(v9_a);
   v11_t = v10_ld == UINT64_C(0xffffffffffffffff);
   if (v11_t) {
@@ -87392,10 +86971,10 @@ bool clv_f113_ssh__ed25519__edVerifyEncoded(const uint8_t *restrict v0_pk, const
   }
   __builtin_memmove(v13_cpy, v9_a, 80);
   __builtin_memmove(v14_cpy, v5_s, 32);
-  clv_f112_ssh__ed25519__edSignaturePoint(v12_r, v13_cpy, v14_cpy, ((uint8_t *)v0_pk), ((uint8_t *)v1_sig), ((uint8_t *)v2_msg), v3_msg_len);
+  clv_f113_ssh__ed25519__edSignaturePoint(v12_r, v13_cpy, v14_cpy, ((uint8_t *)v0_pk), ((uint8_t *)v1_sig), ((uint8_t *)v2_msg), v3_msg_len);
   __builtin_memset(v15_enc, 0, 32);
   __builtin_memmove(v16_cpy, v12_r, 120);
-  clv_f111_ssh__edEncode(v15_enc, v16_cpy);
+  clv_f112_ssh__edEncode(v15_enc, v16_cpy);
   v17_diff = 0u;
   v18_i = 0u;
   { /* block for_end0 */
@@ -87418,7 +86997,7 @@ bool clv_f113_ssh__ed25519__edVerifyEncoded(const uint8_t *restrict v0_pk, const
 }
 
 /* Flow function ssh__edbase__addDigit (sret) */
-void clv_f114_ssh__edbase__addDigit(uint8_t *restrict v0_sret, uint8_t *restrict v1_h, uint64_t v2_i, uint64_t v3_e) {
+void clv_f115_ssh__edbase__addDigit(uint8_t *restrict v0_sret, uint8_t *restrict v1_h, uint64_t v2_i, uint64_t v3_e) {
   uint64_t v4_t = 0;
   bool v5_t = 0;
   uint64_t v6_pr = 0;
@@ -93429,7 +93008,7 @@ void clv_f114_ssh__edbase__addDigit(uint8_t *restrict v0_sret, uint8_t *restrict
 }
 
 /* Flow function ssh__edMulBase (sret) */
-void clv_f115_ssh__edMulBase(uint8_t *restrict v0_sret, uint8_t *restrict v1_k) {
+void clv_f116_ssh__edMulBase(uint8_t *restrict v0_sret, uint8_t *restrict v1_k) {
   uint8_t *v2_e = 0;
   uint64_t v3_i = 0;
   bool v4_t = 0;
@@ -93621,7 +93200,7 @@ void clv_f115_ssh__edMulBase(uint8_t *restrict v0_sret, uint8_t *restrict v1_k) 
       v37_t = v36_t + UINT64_C(1);
       v38_t = v37_t & UINT64_C(63);
       v39_ld = clv_ld64(v2_e + (size_t)v38_t * 8u);
-      clv_f114_ssh__edbase__addDigit(v34_cpy, v35_cpy, v32_i_2, v39_ld);
+      clv_f115_ssh__edbase__addDigit(v34_cpy, v35_cpy, v32_i_2, v39_ld);
       __builtin_memmove(v31_h, v34_cpy, 160);
       v32_i_2 = v32_i_2 + UINT64_C(1);
       goto L5_for5;
@@ -93630,19 +93209,19 @@ void clv_f115_ssh__edMulBase(uint8_t *restrict v0_sret, uint8_t *restrict v1_k) 
   L4_for_end4:;
   __builtin_memmove(v41_cpy, v31_h, 160);
   __builtin_memmove(v42_cpy, v31_h, 160);
-  clv_f120_ssh__edAddCompleteSecret(v40_cpy, v41_cpy, v42_cpy);
+  clv_f121_ssh__edAddCompleteSecret(v40_cpy, v41_cpy, v42_cpy);
   __builtin_memmove(v31_h, v40_cpy, 160);
   __builtin_memmove(v44_cpy, v31_h, 160);
   __builtin_memmove(v45_cpy, v31_h, 160);
-  clv_f120_ssh__edAddCompleteSecret(v43_cpy, v44_cpy, v45_cpy);
+  clv_f121_ssh__edAddCompleteSecret(v43_cpy, v44_cpy, v45_cpy);
   __builtin_memmove(v31_h, v43_cpy, 160);
   __builtin_memmove(v47_cpy, v31_h, 160);
   __builtin_memmove(v48_cpy, v31_h, 160);
-  clv_f120_ssh__edAddCompleteSecret(v46_cpy, v47_cpy, v48_cpy);
+  clv_f121_ssh__edAddCompleteSecret(v46_cpy, v47_cpy, v48_cpy);
   __builtin_memmove(v31_h, v46_cpy, 160);
   __builtin_memmove(v50_cpy, v31_h, 160);
   __builtin_memmove(v51_cpy, v31_h, 160);
-  clv_f120_ssh__edAddCompleteSecret(v49_cpy, v50_cpy, v51_cpy);
+  clv_f121_ssh__edAddCompleteSecret(v49_cpy, v50_cpy, v51_cpy);
   __builtin_memmove(v31_h, v49_cpy, 160);
   v52_i_3 = UINT64_C(0);
   { /* block for_end6 */
@@ -93654,7 +93233,7 @@ void clv_f115_ssh__edMulBase(uint8_t *restrict v0_sret, uint8_t *restrict v1_k) 
       v56_t = UINT64_C(2) * v52_i_3;
       v57_t = v56_t & UINT64_C(63);
       v58_ld = clv_ld64(v2_e + (size_t)v57_t * 8u);
-      clv_f114_ssh__edbase__addDigit(v54_cpy, v55_cpy, v52_i_3, v58_ld);
+      clv_f115_ssh__edbase__addDigit(v54_cpy, v55_cpy, v52_i_3, v58_ld);
       __builtin_memmove(v31_h, v54_cpy, 160);
       v52_i_3 = v52_i_3 + UINT64_C(1);
       goto L7_for7;
@@ -93666,7 +93245,7 @@ void clv_f115_ssh__edMulBase(uint8_t *restrict v0_sret, uint8_t *restrict v1_k) 
 }
 
 /* Flow function ssh__x25519Base */
-void clv_f116_ssh__x25519Base(uint8_t *restrict v0_out, const uint8_t *restrict v1_k) {
+void clv_f117_ssh__x25519Base(uint8_t *restrict v0_out, const uint8_t *restrict v1_k) {
   uint8_t *v2_c = 0;
   uint64_t v3_i = 0;
   bool v4_t = 0;
@@ -93994,7 +93573,7 @@ void clv_f116_ssh__x25519Base(uint8_t *restrict v0_out, const uint8_t *restrict 
   v16_ld = clv_ld64(v2_c + 24u);
   clv_st64(v12_cpy, v13_ld);
   clv_st64(v12_cpy + 24u, v16_ld);
-  clv_f115_ssh__edMulBase(v11_p, v12_cpy);
+  clv_f116_ssh__edMulBase(v11_p, v12_cpy);
   __builtin_memmove(v23_cpy, v11_p + 80u, 40);
   __builtin_memmove(v19_cpy, v11_p + 80u, 40);
   __builtin_memmove(v20_cpy, v11_p + 40u, 40);
@@ -94072,7 +93651,7 @@ void clv_f116_ssh__x25519Base(uint8_t *restrict v0_out, const uint8_t *restrict 
     goto L3_inl_48_exit;
   }
   L3_inl_48_exit:;
-  clv_f118_ssh__feInvertSecret(v21_cpy, v22_cpy);
+  clv_f119_ssh__feInvertSecret(v21_cpy, v22_cpy);
   { /* block opt_inline_100_exit */
     v103_ld = clv_ld64(v21_cpy + 8u);
     v104_t = v103_ld * UINT64_C(19);
@@ -94256,7 +93835,7 @@ void clv_f116_ssh__x25519Base(uint8_t *restrict v0_out, const uint8_t *restrict 
   L5_opt_inline_100_exit:;
   __builtin_memset(v25_ub, 0, 32);
   __builtin_memmove(v26_cpy, v17_u, 40);
-  clv_f119_ssh__feToBytesSecret(v25_ub, v26_cpy);
+  clv_f120_ssh__feToBytesSecret(v25_ub, v26_cpy);
   { /* block for_end2 */
     L8_for3:; /* loop for3 */
     {
@@ -94273,7 +93852,7 @@ void clv_f116_ssh__x25519Base(uint8_t *restrict v0_out, const uint8_t *restrict 
 }
 
 /* Flow function ssh__feSqNSecret (sret) */
-void clv_f117_ssh__feSqNSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint32_t v2_n) {
+void clv_f118_ssh__feSqNSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_a, uint32_t v2_n) {
   uint8_t *v3_r = 0;
   uint8_t *v4_cpy = 0;
   uint32_t v5_i = 0;
@@ -94789,7 +94368,7 @@ void clv_f117_ssh__feSqNSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_a
 }
 
 /* Flow function ssh__feInvertSecret (sret) */
-void clv_f118_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) {
+void clv_f119_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) {
   uint8_t *v2_z2 = 0;
   uint8_t *v3_cpy = 0;
   uint8_t *v4_z9 = 0;
@@ -97175,7 +96754,7 @@ void clv_f118_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   }
   L0_opt_inline_46_exit:;
   __builtin_memmove(v7_cpy, v2_z2, 40);
-  clv_f117_ssh__feSqNSecret(v6_cpy, v7_cpy, 2u);
+  clv_f118_ssh__feSqNSecret(v6_cpy, v7_cpy, 2u);
   { /* block opt_inline_167_exit */
     v170_ld = clv_ld64(v6_cpy + 8u);
     v171_t = v170_ld * UINT64_C(19);
@@ -97850,7 +97429,7 @@ void clv_f118_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   }
   L8_opt_inline_642_exit:;
   __builtin_memmove(v17_cpy, v11_e5, 40);
-  clv_f117_ssh__feSqNSecret(v16_cpy, v17_cpy, 5u);
+  clv_f118_ssh__feSqNSecret(v16_cpy, v17_cpy, 5u);
   __builtin_memmove(v18_cpy, v11_e5, 40);
   { /* block opt_inline_819_exit */
     v822_ld = clv_ld64(v18_cpy + 8u);
@@ -98034,7 +97613,7 @@ void clv_f118_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   }
   L10_opt_inline_819_exit:;
   __builtin_memmove(v21_cpy, v15_e10, 40);
-  clv_f117_ssh__feSqNSecret(v20_cpy, v21_cpy, 10u);
+  clv_f118_ssh__feSqNSecret(v20_cpy, v21_cpy, 10u);
   __builtin_memmove(v22_cpy, v15_e10, 40);
   { /* block opt_inline_996_exit */
     v999_ld = clv_ld64(v22_cpy + 8u);
@@ -98218,7 +97797,7 @@ void clv_f118_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   }
   L12_opt_inline_996_exit:;
   __builtin_memmove(v25_cpy, v19_e20, 40);
-  clv_f117_ssh__feSqNSecret(v24_cpy, v25_cpy, 20u);
+  clv_f118_ssh__feSqNSecret(v24_cpy, v25_cpy, 20u);
   __builtin_memmove(v26_cpy, v19_e20, 40);
   { /* block opt_inline_1173_exit */
     v1176_ld = clv_ld64(v26_cpy + 8u);
@@ -98402,7 +97981,7 @@ void clv_f118_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   }
   L14_opt_inline_1173_exit:;
   __builtin_memmove(v29_cpy, v23_e40, 40);
-  clv_f117_ssh__feSqNSecret(v28_cpy, v29_cpy, 10u);
+  clv_f118_ssh__feSqNSecret(v28_cpy, v29_cpy, 10u);
   __builtin_memmove(v30_cpy, v15_e10, 40);
   { /* block opt_inline_1350_exit */
     v1353_ld = clv_ld64(v30_cpy + 8u);
@@ -98586,7 +98165,7 @@ void clv_f118_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   }
   L16_opt_inline_1350_exit:;
   __builtin_memmove(v33_cpy, v27_e50, 40);
-  clv_f117_ssh__feSqNSecret(v32_cpy, v33_cpy, 50u);
+  clv_f118_ssh__feSqNSecret(v32_cpy, v33_cpy, 50u);
   __builtin_memmove(v34_cpy, v27_e50, 40);
   { /* block opt_inline_1527_exit */
     v1530_ld = clv_ld64(v34_cpy + 8u);
@@ -98770,7 +98349,7 @@ void clv_f118_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   }
   L18_opt_inline_1527_exit:;
   __builtin_memmove(v37_cpy, v31_e100, 40);
-  clv_f117_ssh__feSqNSecret(v36_cpy, v37_cpy, 100u);
+  clv_f118_ssh__feSqNSecret(v36_cpy, v37_cpy, 100u);
   __builtin_memmove(v38_cpy, v31_e100, 40);
   { /* block opt_inline_1704_exit */
     v1707_ld = clv_ld64(v38_cpy + 8u);
@@ -98954,7 +98533,7 @@ void clv_f118_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   }
   L20_opt_inline_1704_exit:;
   __builtin_memmove(v41_cpy, v35_e200, 40);
-  clv_f117_ssh__feSqNSecret(v40_cpy, v41_cpy, 50u);
+  clv_f118_ssh__feSqNSecret(v40_cpy, v41_cpy, 50u);
   __builtin_memmove(v42_cpy, v27_e50, 40);
   { /* block opt_inline_1881_exit */
     v1884_ld = clv_ld64(v42_cpy + 8u);
@@ -99138,7 +98717,7 @@ void clv_f118_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   }
   L22_opt_inline_1881_exit:;
   __builtin_memmove(v44_cpy, v39_e250, 40);
-  clv_f117_ssh__feSqNSecret(v43_cpy, v44_cpy, 5u);
+  clv_f118_ssh__feSqNSecret(v43_cpy, v44_cpy, 5u);
   __builtin_memmove(v45_cpy, v8_z11, 40);
   { /* block opt_inline_2058_exit */
     v2061_ld = clv_ld64(v45_cpy + 8u);
@@ -99325,7 +98904,7 @@ void clv_f118_ssh__feInvertSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
 }
 
 /* Flow function ssh__feToBytesSecret */
-void clv_f119_ssh__feToBytesSecret(uint8_t *restrict v0_out, uint8_t *restrict v1_a) {
+void clv_f120_ssh__feToBytesSecret(uint8_t *restrict v0_out, uint8_t *restrict v1_a) {
   uint8_t *v3_cpy = 0;
   uint64_t v4_ld = 0;
   uint64_t v5_t = 0;
@@ -99502,7 +99081,7 @@ void clv_f119_ssh__feToBytesSecret(uint8_t *restrict v0_out, uint8_t *restrict v
 }
 
 /* Flow function ssh__edAddCompleteSecret (sret) */
-void clv_f120_ssh__edAddCompleteSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_p, uint8_t *restrict v2_q) {
+void clv_f121_ssh__edAddCompleteSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_p, uint8_t *restrict v2_q) {
   uint8_t *v3_a = 0;
   uint8_t *v5_cpy = 0;
   uint8_t *v6_cpy = 0;
@@ -103433,7 +103012,7 @@ void clv_f120_ssh__edAddCompleteSecret(uint8_t *restrict v0_sret, uint8_t *restr
 }
 
 /* Flow function ssh__gcm__ghash */
-struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, uint32_t v1_hdr, const uint8_t *restrict v2_ct, uint64_t v3_ct_len) {
+struct clv_ret_u64_u64 clv_f122_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, uint32_t v1_hdr, const uint8_t *restrict v2_ct, uint64_t v3_ct_len) {
   clv_v2u64 v4_pr = {0};
   uint64_t v5_t = 0;
   clv_v2u64 v6_y = {0};
@@ -103673,7 +103252,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
     }
     L4_inl_88_exit:;
     { /* block inl_90_exit */
-      v92_call = clv_f253_clmulLo(v13_pr, v75_h);
+      v92_call = clv_f252_clmulLo(v13_pr, v75_h);
       v78_call = v92_call;
       goto L5_inl_90_exit;
     }
@@ -103682,7 +103261,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
     v79_pr = v4_pr ^ v78_call;
     v81_pr = v75_h ^ v77_call;
     { /* block inl_93_exit */
-      v95_call = clv_f253_clmulLo(v80_pr, v81_pr);
+      v95_call = clv_f252_clmulLo(v80_pr, v81_pr);
       v82_call = v95_call;
       goto L6_inl_93_exit;
     }
@@ -103691,7 +103270,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
     v96_a = v76_call;
     v97_b = v77_call;
     { /* block inl_96_exit */
-      v98_call = clv_f253_clmulLo(v96_a, v97_b);
+      v98_call = clv_f252_clmulLo(v96_a, v97_b);
       v84_call = v98_call;
       goto L7_inl_96_exit;
     }
@@ -103729,7 +103308,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
       v108_pr = v101_hi ^ v107_pr;
       v109_pr = (clv_v2u64){(uint64_t)(UINT64_C(0xc200000000000000)), (uint64_t)(UINT64_C(0xc200000000000000))};
       { /* block inl_119_exit */
-        v121_call = clv_f253_clmulLo(v106_pr, v109_pr);
+        v121_call = clv_f252_clmulLo(v106_pr, v109_pr);
         v111_call = v121_call;
         goto L10_inl_119_exit;
       }
@@ -103742,7 +103321,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
       }
       L11_inl_122_exit:;
       { /* block inl_124_exit */
-        v126_call = clv_f253_clmulLo(v112_pr, v109_pr);
+        v126_call = clv_f252_clmulLo(v112_pr, v109_pr);
         v114_call = v126_call;
         goto L12_inl_124_exit;
       }
@@ -103805,7 +103384,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
         }
         L19_inl_153_exit:;
         { /* block inl_155_exit */
-          v157_call = clv_f253_clmulLo(v35_pr, v140_h);
+          v157_call = clv_f252_clmulLo(v35_pr, v140_h);
           v143_call = v157_call;
           goto L20_inl_155_exit;
         }
@@ -103814,7 +103393,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
         v144_pr = v29_snap ^ v143_call;
         v146_pr = v140_h ^ v142_call;
         { /* block inl_158_exit */
-          v160_call = clv_f253_clmulLo(v145_pr, v146_pr);
+          v160_call = clv_f252_clmulLo(v145_pr, v146_pr);
           v147_call = v160_call;
           goto L21_inl_158_exit;
         }
@@ -103823,7 +103402,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
         v161_a = v141_call;
         v162_b = v142_call;
         { /* block inl_161_exit */
-          v163_call = clv_f253_clmulLo(v161_a, v162_b);
+          v163_call = clv_f252_clmulLo(v161_a, v162_b);
           v149_call = v163_call;
           goto L22_inl_161_exit;
         }
@@ -103860,7 +103439,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
           v173_pr = v166_hi ^ v172_pr;
           v174_pr = (clv_v2u64){(uint64_t)(UINT64_C(0xc200000000000000)), (uint64_t)(UINT64_C(0xc200000000000000))};
           { /* block inl_184_exit */
-            v186_call = clv_f253_clmulLo(v171_pr, v174_pr);
+            v186_call = clv_f252_clmulLo(v171_pr, v174_pr);
             v176_call = v186_call;
             goto L25_inl_184_exit;
           }
@@ -103873,7 +103452,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
           }
           L26_inl_187_exit:;
           { /* block inl_189_exit */
-            v191_call = clv_f253_clmulLo(v177_pr, v174_pr);
+            v191_call = clv_f252_clmulLo(v177_pr, v174_pr);
             v179_call = v191_call;
             goto L27_inl_189_exit;
           }
@@ -103921,7 +103500,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
     }
     L31_inl_215_exit:;
     { /* block inl_217_exit */
-      v219_call = clv_f253_clmulLo(v47_pr, v202_h);
+      v219_call = clv_f252_clmulLo(v47_pr, v202_h);
       v205_call = v219_call;
       goto L32_inl_217_exit;
     }
@@ -103930,7 +103509,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
     v206_pr = v42_snap ^ v205_call;
     v208_pr = v202_h ^ v204_call;
     { /* block inl_220_exit */
-      v222_call = clv_f253_clmulLo(v207_pr, v208_pr);
+      v222_call = clv_f252_clmulLo(v207_pr, v208_pr);
       v209_call = v222_call;
       goto L33_inl_220_exit;
     }
@@ -103939,7 +103518,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
     v223_a = v203_call;
     v224_b = v204_call;
     { /* block inl_223_exit */
-      v225_call = clv_f253_clmulLo(v223_a, v224_b);
+      v225_call = clv_f252_clmulLo(v223_a, v224_b);
       v211_call = v225_call;
       goto L34_inl_223_exit;
     }
@@ -103970,7 +103549,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
     v235_pr = v228_hi ^ v234_pr;
     v236_pr = (clv_v2u64){(uint64_t)(UINT64_C(0xc200000000000000)), (uint64_t)(UINT64_C(0xc200000000000000))};
     { /* block inl_246_exit */
-      v248_call = clv_f253_clmulLo(v233_pr, v236_pr);
+      v248_call = clv_f252_clmulLo(v233_pr, v236_pr);
       v238_call = v248_call;
       goto L37_inl_246_exit;
     }
@@ -103983,7 +103562,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
     }
     L38_inl_249_exit:;
     { /* block inl_251_exit */
-      v253_call = clv_f253_clmulLo(v239_pr, v236_pr);
+      v253_call = clv_f252_clmulLo(v239_pr, v236_pr);
       v241_call = v253_call;
       goto L39_inl_251_exit;
     }
@@ -104000,7 +103579,7 @@ struct clv_ret_u64_u64 clv_f121_ssh__gcm__ghash(const uint8_t *restrict v0_ctx, 
 }
 
 /* Flow function ssh__gcmInit */
-void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_key, const uint8_t *restrict v2_iv) {
+void clv_f123_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_key, const uint8_t *restrict v2_iv) {
   uint8_t *v4_hb = 0;
   uint64_t v6_ld = 0;
   uint64_t v7_bsw = 0;
@@ -104416,7 +103995,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     }
     L3_inl_60_exit:;
     { /* block inl_62_exit */
-      v64_call = clv_f253_clmulLo(v20_pr, v20_pr);
+      v64_call = clv_f252_clmulLo(v20_pr, v20_pr);
       v52_call = v64_call;
       goto L4_inl_62_exit;
     }
@@ -104424,7 +104003,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v53_pr = v20_pr ^ v50_call;
     v54_pr = v20_pr ^ v51_call;
     { /* block inl_65_exit */
-      v67_call = clv_f253_clmulLo(v53_pr, v54_pr);
+      v67_call = clv_f252_clmulLo(v53_pr, v54_pr);
       v55_call = v67_call;
       goto L5_inl_65_exit;
     }
@@ -104432,7 +104011,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v68_a = v50_call;
     v69_b = v51_call;
     { /* block inl_68_exit */
-      v70_call = clv_f253_clmulLo(v68_a, v69_b);
+      v70_call = clv_f252_clmulLo(v68_a, v69_b);
       v56_call = v70_call;
       goto L6_inl_68_exit;
     }
@@ -104456,7 +104035,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L8_inl_89_exit:;
       { /* block inl_91_exit */
-        v93_call = clv_f253_clmulLo(v78_pr, v81_pr);
+        v93_call = clv_f252_clmulLo(v78_pr, v81_pr);
         v83_call = v93_call;
         goto L9_inl_91_exit;
       }
@@ -104469,7 +104048,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L10_inl_94_exit:;
       { /* block inl_96_exit */
-        v98_call = clv_f253_clmulLo(v84_pr, v81_pr);
+        v98_call = clv_f252_clmulLo(v84_pr, v81_pr);
         v86_call = v98_call;
         goto L11_inl_96_exit;
       }
@@ -104501,7 +104080,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     }
     L14_inl_111_exit:;
     { /* block inl_113_exit */
-      v115_call = clv_f253_clmulLo(v99_a, v20_pr);
+      v115_call = clv_f252_clmulLo(v99_a, v20_pr);
       v103_call = v115_call;
       goto L15_inl_113_exit;
     }
@@ -104509,7 +104088,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v104_pr = v99_a ^ v101_call;
     v105_pr = v20_pr ^ v102_call;
     { /* block inl_116_exit */
-      v118_call = clv_f253_clmulLo(v104_pr, v105_pr);
+      v118_call = clv_f252_clmulLo(v104_pr, v105_pr);
       v106_call = v118_call;
       goto L16_inl_116_exit;
     }
@@ -104517,7 +104096,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v119_a = v101_call;
     v120_b = v102_call;
     { /* block inl_119_exit */
-      v121_call = clv_f253_clmulLo(v119_a, v120_b);
+      v121_call = clv_f252_clmulLo(v119_a, v120_b);
       v107_call = v121_call;
       goto L17_inl_119_exit;
     }
@@ -104541,7 +104120,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L19_inl_140_exit:;
       { /* block inl_142_exit */
-        v144_call = clv_f253_clmulLo(v129_pr, v132_pr);
+        v144_call = clv_f252_clmulLo(v129_pr, v132_pr);
         v134_call = v144_call;
         goto L20_inl_142_exit;
       }
@@ -104554,7 +104133,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L21_inl_145_exit:;
       { /* block inl_147_exit */
-        v149_call = clv_f253_clmulLo(v135_pr, v132_pr);
+        v149_call = clv_f252_clmulLo(v135_pr, v132_pr);
         v137_call = v149_call;
         goto L22_inl_147_exit;
       }
@@ -104586,7 +104165,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     }
     L25_inl_162_exit:;
     { /* block inl_164_exit */
-      v166_call = clv_f253_clmulLo(v150_a, v20_pr);
+      v166_call = clv_f252_clmulLo(v150_a, v20_pr);
       v154_call = v166_call;
       goto L26_inl_164_exit;
     }
@@ -104594,7 +104173,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v155_pr = v150_a ^ v152_call;
     v156_pr = v20_pr ^ v153_call;
     { /* block inl_167_exit */
-      v169_call = clv_f253_clmulLo(v155_pr, v156_pr);
+      v169_call = clv_f252_clmulLo(v155_pr, v156_pr);
       v157_call = v169_call;
       goto L27_inl_167_exit;
     }
@@ -104602,7 +104181,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v170_a = v152_call;
     v171_b = v153_call;
     { /* block inl_170_exit */
-      v172_call = clv_f253_clmulLo(v170_a, v171_b);
+      v172_call = clv_f252_clmulLo(v170_a, v171_b);
       v158_call = v172_call;
       goto L28_inl_170_exit;
     }
@@ -104626,7 +104205,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L30_inl_191_exit:;
       { /* block inl_193_exit */
-        v195_call = clv_f253_clmulLo(v180_pr, v183_pr);
+        v195_call = clv_f252_clmulLo(v180_pr, v183_pr);
         v185_call = v195_call;
         goto L31_inl_193_exit;
       }
@@ -104639,7 +104218,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L32_inl_196_exit:;
       { /* block inl_198_exit */
-        v200_call = clv_f253_clmulLo(v186_pr, v183_pr);
+        v200_call = clv_f252_clmulLo(v186_pr, v183_pr);
         v188_call = v200_call;
         goto L33_inl_198_exit;
       }
@@ -104671,7 +104250,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     }
     L36_inl_213_exit:;
     { /* block inl_215_exit */
-      v217_call = clv_f253_clmulLo(v201_a, v20_pr);
+      v217_call = clv_f252_clmulLo(v201_a, v20_pr);
       v205_call = v217_call;
       goto L37_inl_215_exit;
     }
@@ -104679,7 +104258,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v206_pr = v201_a ^ v203_call;
     v207_pr = v20_pr ^ v204_call;
     { /* block inl_218_exit */
-      v220_call = clv_f253_clmulLo(v206_pr, v207_pr);
+      v220_call = clv_f252_clmulLo(v206_pr, v207_pr);
       v208_call = v220_call;
       goto L38_inl_218_exit;
     }
@@ -104687,7 +104266,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v221_a = v203_call;
     v222_b = v204_call;
     { /* block inl_221_exit */
-      v223_call = clv_f253_clmulLo(v221_a, v222_b);
+      v223_call = clv_f252_clmulLo(v221_a, v222_b);
       v209_call = v223_call;
       goto L39_inl_221_exit;
     }
@@ -104711,7 +104290,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L41_inl_242_exit:;
       { /* block inl_244_exit */
-        v246_call = clv_f253_clmulLo(v231_pr, v234_pr);
+        v246_call = clv_f252_clmulLo(v231_pr, v234_pr);
         v236_call = v246_call;
         goto L42_inl_244_exit;
       }
@@ -104724,7 +104303,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L43_inl_247_exit:;
       { /* block inl_249_exit */
-        v251_call = clv_f253_clmulLo(v237_pr, v234_pr);
+        v251_call = clv_f252_clmulLo(v237_pr, v234_pr);
         v239_call = v251_call;
         goto L44_inl_249_exit;
       }
@@ -104756,7 +104335,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     }
     L47_inl_264_exit:;
     { /* block inl_266_exit */
-      v268_call = clv_f253_clmulLo(v252_a, v20_pr);
+      v268_call = clv_f252_clmulLo(v252_a, v20_pr);
       v256_call = v268_call;
       goto L48_inl_266_exit;
     }
@@ -104764,7 +104343,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v257_pr = v252_a ^ v254_call;
     v258_pr = v20_pr ^ v255_call;
     { /* block inl_269_exit */
-      v271_call = clv_f253_clmulLo(v257_pr, v258_pr);
+      v271_call = clv_f252_clmulLo(v257_pr, v258_pr);
       v259_call = v271_call;
       goto L49_inl_269_exit;
     }
@@ -104772,7 +104351,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v272_a = v254_call;
     v273_b = v255_call;
     { /* block inl_272_exit */
-      v274_call = clv_f253_clmulLo(v272_a, v273_b);
+      v274_call = clv_f252_clmulLo(v272_a, v273_b);
       v260_call = v274_call;
       goto L50_inl_272_exit;
     }
@@ -104796,7 +104375,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L52_inl_293_exit:;
       { /* block inl_295_exit */
-        v297_call = clv_f253_clmulLo(v282_pr, v285_pr);
+        v297_call = clv_f252_clmulLo(v282_pr, v285_pr);
         v287_call = v297_call;
         goto L53_inl_295_exit;
       }
@@ -104809,7 +104388,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L54_inl_298_exit:;
       { /* block inl_300_exit */
-        v302_call = clv_f253_clmulLo(v288_pr, v285_pr);
+        v302_call = clv_f252_clmulLo(v288_pr, v285_pr);
         v290_call = v302_call;
         goto L55_inl_300_exit;
       }
@@ -104841,7 +104420,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     }
     L58_inl_315_exit:;
     { /* block inl_317_exit */
-      v319_call = clv_f253_clmulLo(v303_a, v20_pr);
+      v319_call = clv_f252_clmulLo(v303_a, v20_pr);
       v307_call = v319_call;
       goto L59_inl_317_exit;
     }
@@ -104849,7 +104428,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v308_pr = v303_a ^ v305_call;
     v309_pr = v20_pr ^ v306_call;
     { /* block inl_320_exit */
-      v322_call = clv_f253_clmulLo(v308_pr, v309_pr);
+      v322_call = clv_f252_clmulLo(v308_pr, v309_pr);
       v310_call = v322_call;
       goto L60_inl_320_exit;
     }
@@ -104857,7 +104436,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v323_a = v305_call;
     v324_b = v306_call;
     { /* block inl_323_exit */
-      v325_call = clv_f253_clmulLo(v323_a, v324_b);
+      v325_call = clv_f252_clmulLo(v323_a, v324_b);
       v311_call = v325_call;
       goto L61_inl_323_exit;
     }
@@ -104881,7 +104460,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L63_inl_344_exit:;
       { /* block inl_346_exit */
-        v348_call = clv_f253_clmulLo(v333_pr, v336_pr);
+        v348_call = clv_f252_clmulLo(v333_pr, v336_pr);
         v338_call = v348_call;
         goto L64_inl_346_exit;
       }
@@ -104894,7 +104473,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L65_inl_349_exit:;
       { /* block inl_351_exit */
-        v353_call = clv_f253_clmulLo(v339_pr, v336_pr);
+        v353_call = clv_f252_clmulLo(v339_pr, v336_pr);
         v341_call = v353_call;
         goto L66_inl_351_exit;
       }
@@ -104926,7 +104505,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     }
     L69_inl_366_exit:;
     { /* block inl_368_exit */
-      v370_call = clv_f253_clmulLo(v354_a, v20_pr);
+      v370_call = clv_f252_clmulLo(v354_a, v20_pr);
       v358_call = v370_call;
       goto L70_inl_368_exit;
     }
@@ -104934,7 +104513,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v359_pr = v354_a ^ v356_call;
     v360_pr = v20_pr ^ v357_call;
     { /* block inl_371_exit */
-      v373_call = clv_f253_clmulLo(v359_pr, v360_pr);
+      v373_call = clv_f252_clmulLo(v359_pr, v360_pr);
       v361_call = v373_call;
       goto L71_inl_371_exit;
     }
@@ -104942,7 +104521,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v374_a = v356_call;
     v375_b = v357_call;
     { /* block inl_374_exit */
-      v376_call = clv_f253_clmulLo(v374_a, v375_b);
+      v376_call = clv_f252_clmulLo(v374_a, v375_b);
       v362_call = v376_call;
       goto L72_inl_374_exit;
     }
@@ -104966,7 +104545,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L74_inl_395_exit:;
       { /* block inl_397_exit */
-        v399_call = clv_f253_clmulLo(v384_pr, v387_pr);
+        v399_call = clv_f252_clmulLo(v384_pr, v387_pr);
         v389_call = v399_call;
         goto L75_inl_397_exit;
       }
@@ -104979,7 +104558,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L76_inl_400_exit:;
       { /* block inl_402_exit */
-        v404_call = clv_f253_clmulLo(v390_pr, v387_pr);
+        v404_call = clv_f252_clmulLo(v390_pr, v387_pr);
         v392_call = v404_call;
         goto L77_inl_402_exit;
       }
@@ -105011,7 +104590,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     }
     L80_inl_417_exit:;
     { /* block inl_419_exit */
-      v421_call = clv_f253_clmulLo(v405_a, v20_pr);
+      v421_call = clv_f252_clmulLo(v405_a, v20_pr);
       v409_call = v421_call;
       goto L81_inl_419_exit;
     }
@@ -105019,7 +104598,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v410_pr = v405_a ^ v407_call;
     v411_pr = v20_pr ^ v408_call;
     { /* block inl_422_exit */
-      v424_call = clv_f253_clmulLo(v410_pr, v411_pr);
+      v424_call = clv_f252_clmulLo(v410_pr, v411_pr);
       v412_call = v424_call;
       goto L82_inl_422_exit;
     }
@@ -105027,7 +104606,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
     v425_a = v407_call;
     v426_b = v408_call;
     { /* block inl_425_exit */
-      v427_call = clv_f253_clmulLo(v425_a, v426_b);
+      v427_call = clv_f252_clmulLo(v425_a, v426_b);
       v413_call = v427_call;
       goto L83_inl_425_exit;
     }
@@ -105051,7 +104630,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L85_inl_446_exit:;
       { /* block inl_448_exit */
-        v450_call = clv_f253_clmulLo(v435_pr, v438_pr);
+        v450_call = clv_f252_clmulLo(v435_pr, v438_pr);
         v440_call = v450_call;
         goto L86_inl_448_exit;
       }
@@ -105064,7 +104643,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
       }
       L87_inl_451_exit:;
       { /* block inl_453_exit */
-        v455_call = clv_f253_clmulLo(v441_pr, v438_pr);
+        v455_call = clv_f252_clmulLo(v441_pr, v438_pr);
         v443_call = v455_call;
         goto L88_inl_453_exit;
       }
@@ -105086,7 +104665,7 @@ void clv_f122_ssh__gcmInit(uint8_t *restrict v0_ctx, const uint8_t *restrict v1_
 }
 
 /* Flow function ssh__gcmSeal */
-uint64_t clv_f123_ssh__gcmSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_ctx, uint64_t v3_count, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) {
+uint64_t clv_f124_ssh__gcmSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_ctx, uint64_t v3_count, const uint8_t *restrict v4_payload, uint64_t v5_payload_len, const uint8_t *restrict v6_pad) {
   bool v7_t = 0;
   bool v8_or = 0;
   bool v9_t = 0;
@@ -105899,7 +105478,7 @@ uint64_t clv_f123_ssh__gcmSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, co
   v97_p = v0_out + 4u;
   v393_hdr = v93_call;
   { /* block opt_inline_391_exit */
-    { struct clv_ret_u64_u64 clv_r = clv_f121_ssh__gcm__ghash(((uint8_t *)v2_ctx), v393_hdr, v97_p, v12_t);
+    { struct clv_ret_u64_u64 clv_r = clv_f122_ssh__gcm__ghash(((uint8_t *)v2_ctx), v393_hdr, v97_p, v12_t);
       v397_call = clv_r.r0;
       v398_call = clv_r.r1;
     }
@@ -106022,7 +105601,7 @@ uint64_t clv_f123_ssh__gcmSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, co
 }
 
 /* Flow function ssh__gcmOpen */
-uint64_t clv_f124_ssh__gcmOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_ctx, uint64_t v3_count, const uint8_t *restrict v4_pkt, uint64_t v5_pkt_len) {
+uint64_t clv_f125_ssh__gcmOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_ctx, uint64_t v3_count, const uint8_t *restrict v4_pkt, uint64_t v5_pkt_len) {
   bool v6_t = 0;
   bool v7_or = 0;
   bool v9_t = 0;
@@ -106537,7 +106116,7 @@ uint64_t clv_f124_ssh__gcmOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, co
   L6_opt_inline_302_exit:;
   v39_p = ((uint8_t *)v4_pkt) + 4u;
   { /* block opt_inline_346_exit */
-    { struct clv_ret_u64_u64 clv_r = clv_f121_ssh__gcm__ghash(((uint8_t *)v2_ctx), v18_ld, v39_p, v11_t);
+    { struct clv_ret_u64_u64 clv_r = clv_f122_ssh__gcm__ghash(((uint8_t *)v2_ctx), v18_ld, v39_p, v11_t);
       v352_call = clv_r.r0;
       v353_call = clv_r.r1;
     }
@@ -106951,7 +106530,7 @@ uint64_t clv_f124_ssh__gcmOpen(uint8_t *restrict v0_out, uint64_t v1_out_len, co
 }
 
 /* Flow function ssh__hash__absorb256 */
-uint64_t clv_f125_ssh__hash__absorb256(uint8_t *restrict v0_st, uint8_t *restrict v1_p, uint64_t v2_used, const uint8_t *restrict v3_m, uint64_t v4_m_len) {
+uint64_t clv_f126_ssh__hash__absorb256(uint8_t *restrict v0_st, uint8_t *restrict v1_p, uint64_t v2_used, const uint8_t *restrict v3_m, uint64_t v4_m_len) {
   bool v5_t = 0;
   uint64_t v6_i = 0;
   bool v8_t = 0;
@@ -107252,109 +106831,109 @@ uint64_t clv_f125_ssh__hash__absorb256(uint8_t *restrict v0_st, uint8_t *restric
       v76_vbsw = (clv_v4u32)v75_vrev;
       v81_vbsw = (clv_v4u32)v80_vrev;
       v86_pr = v66_vbsw + v85_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v59_vld, v60_vld, v86_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v59_vld, v60_vld, v86_pr);
         v87_call = clv_r.r0;
         v88_call = clv_r.r1;
       }
       __builtin_memcpy(&v90_vld, v84_ssh__K256 + 16u, 16);
       v91_pr = v71_vbsw + v90_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v87_call, v88_call, v91_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v87_call, v88_call, v91_pr);
         v92_call = clv_r.r0;
         v93_call = clv_r.r1;
       }
       __builtin_memcpy(&v95_vld, v84_ssh__K256 + 32u, 16);
       v96_pr = v76_vbsw + v95_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v92_call, v93_call, v96_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v92_call, v93_call, v96_pr);
         v97_call = clv_r.r0;
         v98_call = clv_r.r1;
       }
       __builtin_memcpy(&v100_vld, v84_ssh__K256 + 48u, 16);
       v101_pr = v81_vbsw + v100_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v97_call, v98_call, v101_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v97_call, v98_call, v101_pr);
         v102_call = clv_r.r0;
         v103_call = clv_r.r1;
       }
-      v105_call = clv_f250_sha256Sched4(v66_vbsw, v71_vbsw, v76_vbsw, v81_vbsw);
-      v106_call = clv_f250_sha256Sched4(v71_vbsw, v76_vbsw, v81_vbsw, v105_call);
-      v107_call = clv_f250_sha256Sched4(v76_vbsw, v81_vbsw, v105_call, v106_call);
-      v108_call = clv_f250_sha256Sched4(v81_vbsw, v105_call, v106_call, v107_call);
+      v105_call = clv_f249_sha256Sched4(v66_vbsw, v71_vbsw, v76_vbsw, v81_vbsw);
+      v106_call = clv_f249_sha256Sched4(v71_vbsw, v76_vbsw, v81_vbsw, v105_call);
+      v107_call = clv_f249_sha256Sched4(v76_vbsw, v81_vbsw, v105_call, v106_call);
+      v108_call = clv_f249_sha256Sched4(v81_vbsw, v105_call, v106_call, v107_call);
       __builtin_memcpy(&v110_vld, v84_ssh__K256 + 64u, 16);
       v111_pr = v105_call + v110_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v102_call, v103_call, v111_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v102_call, v103_call, v111_pr);
         v112_call = clv_r.r0;
         v113_call = clv_r.r1;
       }
       __builtin_memcpy(&v115_vld, v84_ssh__K256 + 80u, 16);
       v116_pr = v106_call + v115_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v112_call, v113_call, v116_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v112_call, v113_call, v116_pr);
         v117_call = clv_r.r0;
         v118_call = clv_r.r1;
       }
       __builtin_memcpy(&v120_vld, v84_ssh__K256 + 96u, 16);
       v121_pr = v107_call + v120_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v117_call, v118_call, v121_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v117_call, v118_call, v121_pr);
         v122_call = clv_r.r0;
         v123_call = clv_r.r1;
       }
       __builtin_memcpy(&v125_vld, v84_ssh__K256 + 112u, 16);
       v126_pr = v108_call + v125_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v122_call, v123_call, v126_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v122_call, v123_call, v126_pr);
         v127_call = clv_r.r0;
         v128_call = clv_r.r1;
       }
-      v130_call = clv_f250_sha256Sched4(v105_call, v106_call, v107_call, v108_call);
-      v131_call = clv_f250_sha256Sched4(v106_call, v107_call, v108_call, v130_call);
-      v132_call = clv_f250_sha256Sched4(v107_call, v108_call, v130_call, v131_call);
-      v133_call = clv_f250_sha256Sched4(v108_call, v130_call, v131_call, v132_call);
+      v130_call = clv_f249_sha256Sched4(v105_call, v106_call, v107_call, v108_call);
+      v131_call = clv_f249_sha256Sched4(v106_call, v107_call, v108_call, v130_call);
+      v132_call = clv_f249_sha256Sched4(v107_call, v108_call, v130_call, v131_call);
+      v133_call = clv_f249_sha256Sched4(v108_call, v130_call, v131_call, v132_call);
       __builtin_memcpy(&v135_vld, v84_ssh__K256 + 128u, 16);
       v136_pr = v130_call + v135_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v127_call, v128_call, v136_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v127_call, v128_call, v136_pr);
         v137_call = clv_r.r0;
         v138_call = clv_r.r1;
       }
       __builtin_memcpy(&v140_vld, v84_ssh__K256 + 144u, 16);
       v141_pr = v131_call + v140_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v137_call, v138_call, v141_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v137_call, v138_call, v141_pr);
         v142_call = clv_r.r0;
         v143_call = clv_r.r1;
       }
       __builtin_memcpy(&v145_vld, v84_ssh__K256 + 160u, 16);
       v146_pr = v132_call + v145_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v142_call, v143_call, v146_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v142_call, v143_call, v146_pr);
         v147_call = clv_r.r0;
         v148_call = clv_r.r1;
       }
       __builtin_memcpy(&v150_vld, v84_ssh__K256 + 176u, 16);
       v151_pr = v133_call + v150_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v147_call, v148_call, v151_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v147_call, v148_call, v151_pr);
         v152_call = clv_r.r0;
         v153_call = clv_r.r1;
       }
-      v155_call = clv_f250_sha256Sched4(v130_call, v131_call, v132_call, v133_call);
-      v156_call = clv_f250_sha256Sched4(v131_call, v132_call, v133_call, v155_call);
-      v157_call = clv_f250_sha256Sched4(v132_call, v133_call, v155_call, v156_call);
-      v158_call = clv_f250_sha256Sched4(v133_call, v155_call, v156_call, v157_call);
+      v155_call = clv_f249_sha256Sched4(v130_call, v131_call, v132_call, v133_call);
+      v156_call = clv_f249_sha256Sched4(v131_call, v132_call, v133_call, v155_call);
+      v157_call = clv_f249_sha256Sched4(v132_call, v133_call, v155_call, v156_call);
+      v158_call = clv_f249_sha256Sched4(v133_call, v155_call, v156_call, v157_call);
       __builtin_memcpy(&v160_vld, v84_ssh__K256 + 192u, 16);
       v161_pr = v155_call + v160_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v152_call, v153_call, v161_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v152_call, v153_call, v161_pr);
         v162_call = clv_r.r0;
         v163_call = clv_r.r1;
       }
       __builtin_memcpy(&v165_vld, v84_ssh__K256 + 208u, 16);
       v166_pr = v156_call + v165_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v162_call, v163_call, v166_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v162_call, v163_call, v166_pr);
         v167_call = clv_r.r0;
         v168_call = clv_r.r1;
       }
       __builtin_memcpy(&v170_vld, v84_ssh__K256 + 224u, 16);
       v171_pr = v157_call + v170_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v167_call, v168_call, v171_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v167_call, v168_call, v171_pr);
         v172_call = clv_r.r0;
         v173_call = clv_r.r1;
       }
       __builtin_memcpy(&v175_vld, v84_ssh__K256 + 240u, 16);
       v176_pr = v158_call + v175_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v172_call, v173_call, v176_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v172_call, v173_call, v176_pr);
         v177_call = clv_r.r0;
         v178_call = clv_r.r1;
       }
@@ -107412,109 +106991,109 @@ uint64_t clv_f125_ssh__hash__absorb256(uint8_t *restrict v0_st, uint8_t *restric
           v205_vbsw = (clv_v4u32)v204_vrev;
           v210_vbsw = (clv_v4u32)v209_vrev;
           v215_pr = v195_vbsw + v214_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v188_vld, v189_vld, v215_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v188_vld, v189_vld, v215_pr);
             v216_call = clv_r.r0;
             v217_call = clv_r.r1;
           }
           __builtin_memcpy(&v219_vld, v213_ssh__K256 + 16u, 16);
           v220_pr = v200_vbsw + v219_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v216_call, v217_call, v220_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v216_call, v217_call, v220_pr);
             v221_call = clv_r.r0;
             v222_call = clv_r.r1;
           }
           __builtin_memcpy(&v224_vld, v213_ssh__K256 + 32u, 16);
           v225_pr = v205_vbsw + v224_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v221_call, v222_call, v225_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v221_call, v222_call, v225_pr);
             v226_call = clv_r.r0;
             v227_call = clv_r.r1;
           }
           __builtin_memcpy(&v229_vld, v213_ssh__K256 + 48u, 16);
           v230_pr = v210_vbsw + v229_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v226_call, v227_call, v230_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v226_call, v227_call, v230_pr);
             v231_call = clv_r.r0;
             v232_call = clv_r.r1;
           }
-          v234_call = clv_f250_sha256Sched4(v195_vbsw, v200_vbsw, v205_vbsw, v210_vbsw);
-          v235_call = clv_f250_sha256Sched4(v200_vbsw, v205_vbsw, v210_vbsw, v234_call);
-          v236_call = clv_f250_sha256Sched4(v205_vbsw, v210_vbsw, v234_call, v235_call);
-          v237_call = clv_f250_sha256Sched4(v210_vbsw, v234_call, v235_call, v236_call);
+          v234_call = clv_f249_sha256Sched4(v195_vbsw, v200_vbsw, v205_vbsw, v210_vbsw);
+          v235_call = clv_f249_sha256Sched4(v200_vbsw, v205_vbsw, v210_vbsw, v234_call);
+          v236_call = clv_f249_sha256Sched4(v205_vbsw, v210_vbsw, v234_call, v235_call);
+          v237_call = clv_f249_sha256Sched4(v210_vbsw, v234_call, v235_call, v236_call);
           __builtin_memcpy(&v239_vld, v213_ssh__K256 + 64u, 16);
           v240_pr = v234_call + v239_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v231_call, v232_call, v240_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v231_call, v232_call, v240_pr);
             v241_call = clv_r.r0;
             v242_call = clv_r.r1;
           }
           __builtin_memcpy(&v244_vld, v213_ssh__K256 + 80u, 16);
           v245_pr = v235_call + v244_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v241_call, v242_call, v245_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v241_call, v242_call, v245_pr);
             v246_call = clv_r.r0;
             v247_call = clv_r.r1;
           }
           __builtin_memcpy(&v249_vld, v213_ssh__K256 + 96u, 16);
           v250_pr = v236_call + v249_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v246_call, v247_call, v250_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v246_call, v247_call, v250_pr);
             v251_call = clv_r.r0;
             v252_call = clv_r.r1;
           }
           __builtin_memcpy(&v254_vld, v213_ssh__K256 + 112u, 16);
           v255_pr = v237_call + v254_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v251_call, v252_call, v255_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v251_call, v252_call, v255_pr);
             v256_call = clv_r.r0;
             v257_call = clv_r.r1;
           }
-          v259_call = clv_f250_sha256Sched4(v234_call, v235_call, v236_call, v237_call);
-          v260_call = clv_f250_sha256Sched4(v235_call, v236_call, v237_call, v259_call);
-          v261_call = clv_f250_sha256Sched4(v236_call, v237_call, v259_call, v260_call);
-          v262_call = clv_f250_sha256Sched4(v237_call, v259_call, v260_call, v261_call);
+          v259_call = clv_f249_sha256Sched4(v234_call, v235_call, v236_call, v237_call);
+          v260_call = clv_f249_sha256Sched4(v235_call, v236_call, v237_call, v259_call);
+          v261_call = clv_f249_sha256Sched4(v236_call, v237_call, v259_call, v260_call);
+          v262_call = clv_f249_sha256Sched4(v237_call, v259_call, v260_call, v261_call);
           __builtin_memcpy(&v264_vld, v213_ssh__K256 + 128u, 16);
           v265_pr = v259_call + v264_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v256_call, v257_call, v265_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v256_call, v257_call, v265_pr);
             v266_call = clv_r.r0;
             v267_call = clv_r.r1;
           }
           __builtin_memcpy(&v269_vld, v213_ssh__K256 + 144u, 16);
           v270_pr = v260_call + v269_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v266_call, v267_call, v270_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v266_call, v267_call, v270_pr);
             v271_call = clv_r.r0;
             v272_call = clv_r.r1;
           }
           __builtin_memcpy(&v274_vld, v213_ssh__K256 + 160u, 16);
           v275_pr = v261_call + v274_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v271_call, v272_call, v275_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v271_call, v272_call, v275_pr);
             v276_call = clv_r.r0;
             v277_call = clv_r.r1;
           }
           __builtin_memcpy(&v279_vld, v213_ssh__K256 + 176u, 16);
           v280_pr = v262_call + v279_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v276_call, v277_call, v280_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v276_call, v277_call, v280_pr);
             v281_call = clv_r.r0;
             v282_call = clv_r.r1;
           }
-          v284_call = clv_f250_sha256Sched4(v259_call, v260_call, v261_call, v262_call);
-          v285_call = clv_f250_sha256Sched4(v260_call, v261_call, v262_call, v284_call);
-          v286_call = clv_f250_sha256Sched4(v261_call, v262_call, v284_call, v285_call);
-          v287_call = clv_f250_sha256Sched4(v262_call, v284_call, v285_call, v286_call);
+          v284_call = clv_f249_sha256Sched4(v259_call, v260_call, v261_call, v262_call);
+          v285_call = clv_f249_sha256Sched4(v260_call, v261_call, v262_call, v284_call);
+          v286_call = clv_f249_sha256Sched4(v261_call, v262_call, v284_call, v285_call);
+          v287_call = clv_f249_sha256Sched4(v262_call, v284_call, v285_call, v286_call);
           __builtin_memcpy(&v289_vld, v213_ssh__K256 + 192u, 16);
           v290_pr = v284_call + v289_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v281_call, v282_call, v290_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v281_call, v282_call, v290_pr);
             v291_call = clv_r.r0;
             v292_call = clv_r.r1;
           }
           __builtin_memcpy(&v294_vld, v213_ssh__K256 + 208u, 16);
           v295_pr = v285_call + v294_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v291_call, v292_call, v295_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v291_call, v292_call, v295_pr);
             v296_call = clv_r.r0;
             v297_call = clv_r.r1;
           }
           __builtin_memcpy(&v299_vld, v213_ssh__K256 + 224u, 16);
           v300_pr = v286_call + v299_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v296_call, v297_call, v300_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v296_call, v297_call, v300_pr);
             v301_call = clv_r.r0;
             v302_call = clv_r.r1;
           }
           __builtin_memcpy(&v304_vld, v213_ssh__K256 + 240u, 16);
           v305_pr = v287_call + v304_vld;
-          { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v301_call, v302_call, v305_pr);
+          { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v301_call, v302_call, v305_pr);
             v306_call = clv_r.r0;
             v307_call = clv_r.r1;
           }
@@ -107566,7 +107145,7 @@ uint64_t clv_f125_ssh__hash__absorb256(uint8_t *restrict v0_st, uint8_t *restric
 }
 
 /* Flow function ssh__hash__pad256 */
-void clv_f126_ssh__hash__pad256(uint8_t *restrict v0_st, uint8_t *restrict v1_p, uint64_t v2_used, uint64_t v3_total) {
+void clv_f127_ssh__hash__pad256(uint8_t *restrict v0_st, uint8_t *restrict v1_p, uint64_t v2_used, uint64_t v3_total) {
   bool v4_t = 0;
   uint64_t v6_t = 0;
   uint64_t v7_j = 0;
@@ -107810,109 +107389,109 @@ void clv_f126_ssh__hash__pad256(uint8_t *restrict v0_st, uint8_t *restrict v1_p,
       v31_vbsw = (clv_v4u32)v30_vrev;
       v36_vbsw = (clv_v4u32)v35_vrev;
       v41_pr = v21_vbsw + v40_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v14_vld, v15_vld, v41_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v14_vld, v15_vld, v41_pr);
         v42_call = clv_r.r0;
         v43_call = clv_r.r1;
       }
       __builtin_memcpy(&v45_vld, v39_ssh__K256 + 16u, 16);
       v46_pr = v26_vbsw + v45_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v42_call, v43_call, v46_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v42_call, v43_call, v46_pr);
         v47_call = clv_r.r0;
         v48_call = clv_r.r1;
       }
       __builtin_memcpy(&v50_vld, v39_ssh__K256 + 32u, 16);
       v51_pr = v31_vbsw + v50_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v47_call, v48_call, v51_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v47_call, v48_call, v51_pr);
         v52_call = clv_r.r0;
         v53_call = clv_r.r1;
       }
       __builtin_memcpy(&v55_vld, v39_ssh__K256 + 48u, 16);
       v56_pr = v36_vbsw + v55_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v52_call, v53_call, v56_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v52_call, v53_call, v56_pr);
         v57_call = clv_r.r0;
         v58_call = clv_r.r1;
       }
-      v60_call = clv_f250_sha256Sched4(v21_vbsw, v26_vbsw, v31_vbsw, v36_vbsw);
-      v61_call = clv_f250_sha256Sched4(v26_vbsw, v31_vbsw, v36_vbsw, v60_call);
-      v62_call = clv_f250_sha256Sched4(v31_vbsw, v36_vbsw, v60_call, v61_call);
-      v63_call = clv_f250_sha256Sched4(v36_vbsw, v60_call, v61_call, v62_call);
+      v60_call = clv_f249_sha256Sched4(v21_vbsw, v26_vbsw, v31_vbsw, v36_vbsw);
+      v61_call = clv_f249_sha256Sched4(v26_vbsw, v31_vbsw, v36_vbsw, v60_call);
+      v62_call = clv_f249_sha256Sched4(v31_vbsw, v36_vbsw, v60_call, v61_call);
+      v63_call = clv_f249_sha256Sched4(v36_vbsw, v60_call, v61_call, v62_call);
       __builtin_memcpy(&v65_vld, v39_ssh__K256 + 64u, 16);
       v66_pr = v60_call + v65_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v57_call, v58_call, v66_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v57_call, v58_call, v66_pr);
         v67_call = clv_r.r0;
         v68_call = clv_r.r1;
       }
       __builtin_memcpy(&v70_vld, v39_ssh__K256 + 80u, 16);
       v71_pr = v61_call + v70_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v67_call, v68_call, v71_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v67_call, v68_call, v71_pr);
         v72_call = clv_r.r0;
         v73_call = clv_r.r1;
       }
       __builtin_memcpy(&v75_vld, v39_ssh__K256 + 96u, 16);
       v76_pr = v62_call + v75_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v72_call, v73_call, v76_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v72_call, v73_call, v76_pr);
         v77_call = clv_r.r0;
         v78_call = clv_r.r1;
       }
       __builtin_memcpy(&v80_vld, v39_ssh__K256 + 112u, 16);
       v81_pr = v63_call + v80_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v77_call, v78_call, v81_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v77_call, v78_call, v81_pr);
         v82_call = clv_r.r0;
         v83_call = clv_r.r1;
       }
-      v85_call = clv_f250_sha256Sched4(v60_call, v61_call, v62_call, v63_call);
-      v86_call = clv_f250_sha256Sched4(v61_call, v62_call, v63_call, v85_call);
-      v87_call = clv_f250_sha256Sched4(v62_call, v63_call, v85_call, v86_call);
-      v88_call = clv_f250_sha256Sched4(v63_call, v85_call, v86_call, v87_call);
+      v85_call = clv_f249_sha256Sched4(v60_call, v61_call, v62_call, v63_call);
+      v86_call = clv_f249_sha256Sched4(v61_call, v62_call, v63_call, v85_call);
+      v87_call = clv_f249_sha256Sched4(v62_call, v63_call, v85_call, v86_call);
+      v88_call = clv_f249_sha256Sched4(v63_call, v85_call, v86_call, v87_call);
       __builtin_memcpy(&v90_vld, v39_ssh__K256 + 128u, 16);
       v91_pr = v85_call + v90_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v82_call, v83_call, v91_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v82_call, v83_call, v91_pr);
         v92_call = clv_r.r0;
         v93_call = clv_r.r1;
       }
       __builtin_memcpy(&v95_vld, v39_ssh__K256 + 144u, 16);
       v96_pr = v86_call + v95_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v92_call, v93_call, v96_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v92_call, v93_call, v96_pr);
         v97_call = clv_r.r0;
         v98_call = clv_r.r1;
       }
       __builtin_memcpy(&v100_vld, v39_ssh__K256 + 160u, 16);
       v101_pr = v87_call + v100_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v97_call, v98_call, v101_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v97_call, v98_call, v101_pr);
         v102_call = clv_r.r0;
         v103_call = clv_r.r1;
       }
       __builtin_memcpy(&v105_vld, v39_ssh__K256 + 176u, 16);
       v106_pr = v88_call + v105_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v102_call, v103_call, v106_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v102_call, v103_call, v106_pr);
         v107_call = clv_r.r0;
         v108_call = clv_r.r1;
       }
-      v110_call = clv_f250_sha256Sched4(v85_call, v86_call, v87_call, v88_call);
-      v111_call = clv_f250_sha256Sched4(v86_call, v87_call, v88_call, v110_call);
-      v112_call = clv_f250_sha256Sched4(v87_call, v88_call, v110_call, v111_call);
-      v113_call = clv_f250_sha256Sched4(v88_call, v110_call, v111_call, v112_call);
+      v110_call = clv_f249_sha256Sched4(v85_call, v86_call, v87_call, v88_call);
+      v111_call = clv_f249_sha256Sched4(v86_call, v87_call, v88_call, v110_call);
+      v112_call = clv_f249_sha256Sched4(v87_call, v88_call, v110_call, v111_call);
+      v113_call = clv_f249_sha256Sched4(v88_call, v110_call, v111_call, v112_call);
       __builtin_memcpy(&v115_vld, v39_ssh__K256 + 192u, 16);
       v116_pr = v110_call + v115_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v107_call, v108_call, v116_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v107_call, v108_call, v116_pr);
         v117_call = clv_r.r0;
         v118_call = clv_r.r1;
       }
       __builtin_memcpy(&v120_vld, v39_ssh__K256 + 208u, 16);
       v121_pr = v111_call + v120_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v117_call, v118_call, v121_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v117_call, v118_call, v121_pr);
         v122_call = clv_r.r0;
         v123_call = clv_r.r1;
       }
       __builtin_memcpy(&v125_vld, v39_ssh__K256 + 224u, 16);
       v126_pr = v112_call + v125_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v122_call, v123_call, v126_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v122_call, v123_call, v126_pr);
         v127_call = clv_r.r0;
         v128_call = clv_r.r1;
       }
       __builtin_memcpy(&v130_vld, v39_ssh__K256 + 240u, 16);
       v131_pr = v113_call + v130_vld;
-      { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v127_call, v128_call, v131_pr);
+      { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v127_call, v128_call, v131_pr);
         v132_call = clv_r.r0;
         v133_call = clv_r.r1;
       }
@@ -107950,109 +107529,109 @@ void clv_f126_ssh__hash__pad256(uint8_t *restrict v0_st, uint8_t *restrict v1_p,
     v160_vbsw = (clv_v4u32)v159_vrev;
     v165_vbsw = (clv_v4u32)v164_vrev;
     v170_pr = v150_vbsw + v169_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v143_vld, v144_vld, v170_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v143_vld, v144_vld, v170_pr);
       v171_call = clv_r.r0;
       v172_call = clv_r.r1;
     }
     __builtin_memcpy(&v174_vld, v168_ssh__K256 + 16u, 16);
     v175_pr = v155_vbsw + v174_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v171_call, v172_call, v175_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v171_call, v172_call, v175_pr);
       v176_call = clv_r.r0;
       v177_call = clv_r.r1;
     }
     __builtin_memcpy(&v179_vld, v168_ssh__K256 + 32u, 16);
     v180_pr = v160_vbsw + v179_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v176_call, v177_call, v180_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v176_call, v177_call, v180_pr);
       v181_call = clv_r.r0;
       v182_call = clv_r.r1;
     }
     __builtin_memcpy(&v184_vld, v168_ssh__K256 + 48u, 16);
     v185_pr = v165_vbsw + v184_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v181_call, v182_call, v185_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v181_call, v182_call, v185_pr);
       v186_call = clv_r.r0;
       v187_call = clv_r.r1;
     }
-    v189_call = clv_f250_sha256Sched4(v150_vbsw, v155_vbsw, v160_vbsw, v165_vbsw);
-    v190_call = clv_f250_sha256Sched4(v155_vbsw, v160_vbsw, v165_vbsw, v189_call);
-    v191_call = clv_f250_sha256Sched4(v160_vbsw, v165_vbsw, v189_call, v190_call);
-    v192_call = clv_f250_sha256Sched4(v165_vbsw, v189_call, v190_call, v191_call);
+    v189_call = clv_f249_sha256Sched4(v150_vbsw, v155_vbsw, v160_vbsw, v165_vbsw);
+    v190_call = clv_f249_sha256Sched4(v155_vbsw, v160_vbsw, v165_vbsw, v189_call);
+    v191_call = clv_f249_sha256Sched4(v160_vbsw, v165_vbsw, v189_call, v190_call);
+    v192_call = clv_f249_sha256Sched4(v165_vbsw, v189_call, v190_call, v191_call);
     __builtin_memcpy(&v194_vld, v168_ssh__K256 + 64u, 16);
     v195_pr = v189_call + v194_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v186_call, v187_call, v195_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v186_call, v187_call, v195_pr);
       v196_call = clv_r.r0;
       v197_call = clv_r.r1;
     }
     __builtin_memcpy(&v199_vld, v168_ssh__K256 + 80u, 16);
     v200_pr = v190_call + v199_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v196_call, v197_call, v200_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v196_call, v197_call, v200_pr);
       v201_call = clv_r.r0;
       v202_call = clv_r.r1;
     }
     __builtin_memcpy(&v204_vld, v168_ssh__K256 + 96u, 16);
     v205_pr = v191_call + v204_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v201_call, v202_call, v205_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v201_call, v202_call, v205_pr);
       v206_call = clv_r.r0;
       v207_call = clv_r.r1;
     }
     __builtin_memcpy(&v209_vld, v168_ssh__K256 + 112u, 16);
     v210_pr = v192_call + v209_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v206_call, v207_call, v210_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v206_call, v207_call, v210_pr);
       v211_call = clv_r.r0;
       v212_call = clv_r.r1;
     }
-    v214_call = clv_f250_sha256Sched4(v189_call, v190_call, v191_call, v192_call);
-    v215_call = clv_f250_sha256Sched4(v190_call, v191_call, v192_call, v214_call);
-    v216_call = clv_f250_sha256Sched4(v191_call, v192_call, v214_call, v215_call);
-    v217_call = clv_f250_sha256Sched4(v192_call, v214_call, v215_call, v216_call);
+    v214_call = clv_f249_sha256Sched4(v189_call, v190_call, v191_call, v192_call);
+    v215_call = clv_f249_sha256Sched4(v190_call, v191_call, v192_call, v214_call);
+    v216_call = clv_f249_sha256Sched4(v191_call, v192_call, v214_call, v215_call);
+    v217_call = clv_f249_sha256Sched4(v192_call, v214_call, v215_call, v216_call);
     __builtin_memcpy(&v219_vld, v168_ssh__K256 + 128u, 16);
     v220_pr = v214_call + v219_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v211_call, v212_call, v220_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v211_call, v212_call, v220_pr);
       v221_call = clv_r.r0;
       v222_call = clv_r.r1;
     }
     __builtin_memcpy(&v224_vld, v168_ssh__K256 + 144u, 16);
     v225_pr = v215_call + v224_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v221_call, v222_call, v225_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v221_call, v222_call, v225_pr);
       v226_call = clv_r.r0;
       v227_call = clv_r.r1;
     }
     __builtin_memcpy(&v229_vld, v168_ssh__K256 + 160u, 16);
     v230_pr = v216_call + v229_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v226_call, v227_call, v230_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v226_call, v227_call, v230_pr);
       v231_call = clv_r.r0;
       v232_call = clv_r.r1;
     }
     __builtin_memcpy(&v234_vld, v168_ssh__K256 + 176u, 16);
     v235_pr = v217_call + v234_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v231_call, v232_call, v235_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v231_call, v232_call, v235_pr);
       v236_call = clv_r.r0;
       v237_call = clv_r.r1;
     }
-    v239_call = clv_f250_sha256Sched4(v214_call, v215_call, v216_call, v217_call);
-    v240_call = clv_f250_sha256Sched4(v215_call, v216_call, v217_call, v239_call);
-    v241_call = clv_f250_sha256Sched4(v216_call, v217_call, v239_call, v240_call);
-    v242_call = clv_f250_sha256Sched4(v217_call, v239_call, v240_call, v241_call);
+    v239_call = clv_f249_sha256Sched4(v214_call, v215_call, v216_call, v217_call);
+    v240_call = clv_f249_sha256Sched4(v215_call, v216_call, v217_call, v239_call);
+    v241_call = clv_f249_sha256Sched4(v216_call, v217_call, v239_call, v240_call);
+    v242_call = clv_f249_sha256Sched4(v217_call, v239_call, v240_call, v241_call);
     __builtin_memcpy(&v244_vld, v168_ssh__K256 + 192u, 16);
     v245_pr = v239_call + v244_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v236_call, v237_call, v245_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v236_call, v237_call, v245_pr);
       v246_call = clv_r.r0;
       v247_call = clv_r.r1;
     }
     __builtin_memcpy(&v249_vld, v168_ssh__K256 + 208u, 16);
     v250_pr = v240_call + v249_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v246_call, v247_call, v250_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v246_call, v247_call, v250_pr);
       v251_call = clv_r.r0;
       v252_call = clv_r.r1;
     }
     __builtin_memcpy(&v254_vld, v168_ssh__K256 + 224u, 16);
     v255_pr = v241_call + v254_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v251_call, v252_call, v255_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v251_call, v252_call, v255_pr);
       v256_call = clv_r.r0;
       v257_call = clv_r.r1;
     }
     __builtin_memcpy(&v259_vld, v168_ssh__K256 + 240u, 16);
     v260_pr = v242_call + v259_vld;
-    { struct clv_ret_v4u32_v4u32 clv_r = clv_f249_sha256Rounds4(v256_call, v257_call, v260_pr);
+    { struct clv_ret_v4u32_v4u32 clv_r = clv_f248_sha256Rounds4(v256_call, v257_call, v260_pr);
       v261_call = clv_r.r0;
       v262_call = clv_r.r1;
     }
@@ -108067,7 +107646,7 @@ void clv_f126_ssh__hash__pad256(uint8_t *restrict v0_st, uint8_t *restrict v1_p,
 }
 
 /* Flow function ssh__thUpdate */
-void clv_f127_ssh__thUpdate(uint8_t *restrict v0_c, const uint8_t *restrict v1_m, uint64_t v2_m_len) {
+void clv_f128_ssh__thUpdate(uint8_t *restrict v0_c, const uint8_t *restrict v1_m, uint64_t v2_m_len) {
   uint8_t *v3_st = 0;
   uint32_t v5_ld = 0;
   uint32_t v7_ld = 0;
@@ -108135,7 +107714,7 @@ void clv_f127_ssh__thUpdate(uint8_t *restrict v0_c, const uint8_t *restrict v1_m
   v49_field_20 = v15_ld;
   v50_field_24 = v17_ld;
   v51_field_28 = v19_ld;
-  v24_call = clv_f125_ssh__hash__absorb256(v3_st, v20_p, v23_t, ((uint8_t *)v1_m), v2_m_len);
+  v24_call = clv_f126_ssh__hash__absorb256(v3_st, v20_p, v23_t, ((uint8_t *)v1_m), v2_m_len);
   v44_field_0 = clv_ld32(v3_st);
   v45_field_4 = clv_ld32(v3_st + 4u);
   v46_field_8 = clv_ld32(v3_st + 8u);
@@ -108168,7 +107747,7 @@ void clv_f127_ssh__thUpdate(uint8_t *restrict v0_c, const uint8_t *restrict v1_m
 }
 
 /* Flow function ssh__thFinal */
-void clv_f128_ssh__thFinal(const uint8_t *restrict v0_c, uint8_t *restrict v1_out) {
+void clv_f129_ssh__thFinal(const uint8_t *restrict v0_c, uint8_t *restrict v1_out) {
   uint8_t *v2_st = 0;
   uint32_t v4_ld = 0;
   uint32_t v6_ld = 0;
@@ -108240,7 +107819,7 @@ void clv_f128_ssh__thFinal(const uint8_t *restrict v0_c, uint8_t *restrict v1_ou
   v52_field_20 = v14_ld;
   v53_field_24 = v16_ld;
   v54_field_28 = v18_ld;
-  clv_f126_ssh__hash__pad256(v2_st, v19_p, v22_t, v21_ld);
+  clv_f127_ssh__hash__pad256(v2_st, v19_p, v22_t, v21_ld);
   v47_field_0 = clv_ld32(v2_st);
   v48_field_4 = clv_ld32(v2_st + 4u);
   v49_field_8 = clv_ld32(v2_st + 8u);
@@ -108277,7 +107856,7 @@ void clv_f128_ssh__thFinal(const uint8_t *restrict v0_c, uint8_t *restrict v1_ou
 }
 
 /* Flow function ssh__thFinalSecret */
-void clv_f129_ssh__thFinalSecret(uint8_t *restrict v0_out, const uint8_t *restrict v1_c, const uint8_t *restrict v2_t, uint64_t v3_n) {
+void clv_f130_ssh__thFinalSecret(uint8_t *restrict v0_out, const uint8_t *restrict v1_c, const uint8_t *restrict v2_t, uint64_t v3_n) {
   bool v4_t = 0;
   uint8_t *v5_st = 0;
   uint32_t v7_ld = 0;
@@ -108389,13 +107968,13 @@ void clv_f129_ssh__thFinalSecret(uint8_t *restrict v0_out, const uint8_t *restri
   if (v44_t) {
     v45_bsw = __builtin_bswap64(v41_t);
     clv_st64(v24_b + 56u, v45_bsw);
-    clv_f208_ssh__sha256Compress(v5_st, v24_b);
+    clv_f209_ssh__sha256Compress(v5_st, v24_b);
   } else {
     v47_bsw = __builtin_bswap64(v41_t);
     clv_st64(v24_b + 120u, v47_bsw);
-    clv_f208_ssh__sha256Compress(v5_st, v24_b);
+    clv_f209_ssh__sha256Compress(v5_st, v24_b);
     v49_p = v24_b + 64u;
-    clv_f208_ssh__sha256Compress(v5_st, v49_p);
+    clv_f209_ssh__sha256Compress(v5_st, v49_p);
   }
   { /* block opt_inline_50_exit */
     v76_field_0 = clv_ld32(v5_st);
@@ -108437,7 +108016,7 @@ void clv_f129_ssh__thFinalSecret(uint8_t *restrict v0_out, const uint8_t *restri
 }
 
 /* Flow function ssh__hash__absorb512 */
-uint64_t clv_f130_ssh__hash__absorb512(uint8_t *restrict v0_st, uint8_t *restrict v1_p, uint64_t v2_used, const uint8_t *restrict v3_m, uint64_t v4_m_len) {
+uint64_t clv_f131_ssh__hash__absorb512(uint8_t *restrict v0_st, uint8_t *restrict v1_p, uint64_t v2_used, const uint8_t *restrict v3_m, uint64_t v4_m_len) {
   bool v5_t = 0;
   uint64_t v6_i = 0;
   bool v8_t = 0;
@@ -108522,7 +108101,7 @@ uint64_t clv_f130_ssh__hash__absorb512(uint8_t *restrict v0_st, uint8_t *restric
     if (v24_t) {
       return v23_t;
     }
-    clv_f132_ssh__sha512CompressHw(v0_st, v1_p);
+    clv_f133_ssh__sha512CompressHw(v0_st, v1_p);
   }
   v25_t = v6_i > v4_m_len;
   if (v25_t) {
@@ -108548,7 +108127,7 @@ uint64_t clv_f130_ssh__hash__absorb512(uint8_t *restrict v0_st, uint8_t *restric
       }
       if (v34_and) {
         v41_p = ((uint8_t *)v3_m) + (size_t)v32_t;
-        clv_f132_ssh__sha512CompressHw(v0_st, v41_p);
+        clv_f133_ssh__sha512CompressHw(v0_st, v41_p);
       }
       v29_k = v29_k + UINT64_C(1);
       goto L3_for3;
@@ -108590,7 +108169,7 @@ uint64_t clv_f130_ssh__hash__absorb512(uint8_t *restrict v0_st, uint8_t *restric
 }
 
 /* Flow function ssh__sha512Pub */
-void clv_f131_ssh__sha512Pub(uint8_t *restrict v0_out, const uint8_t *restrict v1_a, uint64_t v2_a_len, const uint8_t *restrict v3_b, uint64_t v4_b_len, const uint8_t *restrict v5_c, uint64_t v6_c_len) {
+void clv_f132_ssh__sha512Pub(uint8_t *restrict v0_out, const uint8_t *restrict v1_a, uint64_t v2_a_len, const uint8_t *restrict v3_b, uint64_t v4_b_len, const uint8_t *restrict v5_c, uint64_t v6_c_len) {
   uint8_t *v7_st = 0;
   uint8_t *v8_ssh__hash__H512 = 0;
   uint8_t *v9_p = 0;
@@ -108633,10 +108212,10 @@ void clv_f131_ssh__sha512Pub(uint8_t *restrict v0_out, const uint8_t *restrict v
   v9_p = clv_stack1;
   __builtin_memmove(v7_st, v8_ssh__hash__H512, 64);
   __builtin_memset(v9_p, 0, 128);
-  v10_call = clv_f130_ssh__hash__absorb512(v7_st, v9_p, UINT64_C(0), ((uint8_t *)v1_a), v2_a_len);
-  v11_call = clv_f130_ssh__hash__absorb512(v7_st, v9_p, v10_call, ((uint8_t *)v3_b), v4_b_len);
+  v10_call = clv_f131_ssh__hash__absorb512(v7_st, v9_p, UINT64_C(0), ((uint8_t *)v1_a), v2_a_len);
+  v11_call = clv_f131_ssh__hash__absorb512(v7_st, v9_p, v10_call, ((uint8_t *)v3_b), v4_b_len);
   v13_t = v2_a_len + v4_b_len;
-  v12_call = clv_f130_ssh__hash__absorb512(v7_st, v9_p, v11_call, ((uint8_t *)v5_c), v6_c_len);
+  v12_call = clv_f131_ssh__hash__absorb512(v7_st, v9_p, v11_call, ((uint8_t *)v5_c), v6_c_len);
   v14_t = v13_t + v6_c_len;
   v15_t = v12_call >= UINT64_C(128);
   if (v15_t) {
@@ -108658,7 +108237,7 @@ void clv_f131_ssh__sha512Pub(uint8_t *restrict v0_out, const uint8_t *restrict v
   L0_for_end0:;
   v20_t = v12_call >= UINT64_C(112);
   if (v20_t) {
-    clv_f132_ssh__sha512CompressHw(v7_st, v9_p);
+    clv_f133_ssh__sha512CompressHw(v7_st, v9_p);
     { size_t clv_n = (size_t)UINT64_C(128); if (clv_n > 0) __builtin_memset(v9_p, (int)0u, clv_n); }
   }
   v21_t = v14_t >> ((unsigned)(UINT64_C(61)) & 63u);
@@ -108667,7 +108246,7 @@ void clv_f131_ssh__sha512Pub(uint8_t *restrict v0_out, const uint8_t *restrict v
   v24_bsw = __builtin_bswap64(v23_t);
   clv_st64(v9_p + 112u, v22_bsw);
   clv_st64(v9_p + 120u, v24_bsw);
-  clv_f132_ssh__sha512CompressHw(v7_st, v9_p);
+  clv_f133_ssh__sha512CompressHw(v7_st, v9_p);
   v26_ld = clv_ld64(v7_st);
   v29_ld = clv_ld64(v7_st + 8u);
   v32_ld = clv_ld64(v7_st + 16u);
@@ -108696,7 +108275,7 @@ void clv_f131_ssh__sha512Pub(uint8_t *restrict v0_out, const uint8_t *restrict v
 }
 
 /* Flow function ssh__sha512CompressHw */
-void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *restrict v1_blk) {
+void clv_f133_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *restrict v1_blk) {
   clv_v2u64 v2_vld = {0};
   clv_v2u64 v3_vld = {0};
   clv_v2u64 v4_vld = {0};
@@ -109049,7 +108628,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   v43_vbsw = (clv_v2u64)v42_vrev;
   v48_vbsw = (clv_v2u64)v47_vrev;
   v53_pr = v13_vbsw + v52_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v2_vld, v3_vld, v4_vld, v5_vld, v53_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v2_vld, v3_vld, v4_vld, v5_vld, v53_pr);
     v54_call = clv_r.r0;
     v55_call = clv_r.r1;
     v56_call = clv_r.r2;
@@ -109057,7 +108636,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v59_vld, v51_ssh__K512 + 16u, 16);
   v60_pr = v18_vbsw + v59_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v54_call, v55_call, v56_call, v57_call, v60_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v54_call, v55_call, v56_call, v57_call, v60_pr);
     v61_call = clv_r.r0;
     v62_call = clv_r.r1;
     v63_call = clv_r.r2;
@@ -109065,7 +108644,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v66_vld, v51_ssh__K512 + 32u, 16);
   v67_pr = v23_vbsw + v66_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v61_call, v62_call, v63_call, v64_call, v67_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v61_call, v62_call, v63_call, v64_call, v67_pr);
     v68_call = clv_r.r0;
     v69_call = clv_r.r1;
     v70_call = clv_r.r2;
@@ -109073,7 +108652,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v73_vld, v51_ssh__K512 + 48u, 16);
   v74_pr = v28_vbsw + v73_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v68_call, v69_call, v70_call, v71_call, v74_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v68_call, v69_call, v70_call, v71_call, v74_pr);
     v75_call = clv_r.r0;
     v76_call = clv_r.r1;
     v77_call = clv_r.r2;
@@ -109081,7 +108660,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v80_vld, v51_ssh__K512 + 64u, 16);
   v81_pr = v33_vbsw + v80_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v75_call, v76_call, v77_call, v78_call, v81_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v75_call, v76_call, v77_call, v78_call, v81_pr);
     v82_call = clv_r.r0;
     v83_call = clv_r.r1;
     v84_call = clv_r.r2;
@@ -109089,7 +108668,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v87_vld, v51_ssh__K512 + 80u, 16);
   v88_pr = v38_vbsw + v87_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v82_call, v83_call, v84_call, v85_call, v88_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v82_call, v83_call, v84_call, v85_call, v88_pr);
     v89_call = clv_r.r0;
     v90_call = clv_r.r1;
     v91_call = clv_r.r2;
@@ -109097,7 +108676,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v94_vld, v51_ssh__K512 + 96u, 16);
   v95_pr = v43_vbsw + v94_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v89_call, v90_call, v91_call, v92_call, v95_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v89_call, v90_call, v91_call, v92_call, v95_pr);
     v96_call = clv_r.r0;
     v97_call = clv_r.r1;
     v98_call = clv_r.r2;
@@ -109105,23 +108684,23 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v101_vld, v51_ssh__K512 + 112u, 16);
   v102_pr = v48_vbsw + v101_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v96_call, v97_call, v98_call, v99_call, v102_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v96_call, v97_call, v98_call, v99_call, v102_pr);
     v103_call = clv_r.r0;
     v104_call = clv_r.r1;
     v105_call = clv_r.r2;
     v106_call = clv_r.r3;
   }
-  v108_call = clv_f252_sha512Sched2(v13_vbsw, v18_vbsw, v33_vbsw, v38_vbsw, v48_vbsw);
-  v109_call = clv_f252_sha512Sched2(v18_vbsw, v23_vbsw, v38_vbsw, v43_vbsw, v108_call);
-  v110_call = clv_f252_sha512Sched2(v23_vbsw, v28_vbsw, v43_vbsw, v48_vbsw, v109_call);
-  v111_call = clv_f252_sha512Sched2(v28_vbsw, v33_vbsw, v48_vbsw, v108_call, v110_call);
-  v112_call = clv_f252_sha512Sched2(v33_vbsw, v38_vbsw, v108_call, v109_call, v111_call);
-  v113_call = clv_f252_sha512Sched2(v38_vbsw, v43_vbsw, v109_call, v110_call, v112_call);
-  v114_call = clv_f252_sha512Sched2(v43_vbsw, v48_vbsw, v110_call, v111_call, v113_call);
-  v115_call = clv_f252_sha512Sched2(v48_vbsw, v108_call, v111_call, v112_call, v114_call);
+  v108_call = clv_f251_sha512Sched2(v13_vbsw, v18_vbsw, v33_vbsw, v38_vbsw, v48_vbsw);
+  v109_call = clv_f251_sha512Sched2(v18_vbsw, v23_vbsw, v38_vbsw, v43_vbsw, v108_call);
+  v110_call = clv_f251_sha512Sched2(v23_vbsw, v28_vbsw, v43_vbsw, v48_vbsw, v109_call);
+  v111_call = clv_f251_sha512Sched2(v28_vbsw, v33_vbsw, v48_vbsw, v108_call, v110_call);
+  v112_call = clv_f251_sha512Sched2(v33_vbsw, v38_vbsw, v108_call, v109_call, v111_call);
+  v113_call = clv_f251_sha512Sched2(v38_vbsw, v43_vbsw, v109_call, v110_call, v112_call);
+  v114_call = clv_f251_sha512Sched2(v43_vbsw, v48_vbsw, v110_call, v111_call, v113_call);
+  v115_call = clv_f251_sha512Sched2(v48_vbsw, v108_call, v111_call, v112_call, v114_call);
   __builtin_memcpy(&v117_vld, v51_ssh__K512 + 128u, 16);
   v118_pr = v108_call + v117_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v103_call, v104_call, v105_call, v106_call, v118_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v103_call, v104_call, v105_call, v106_call, v118_pr);
     v119_call = clv_r.r0;
     v120_call = clv_r.r1;
     v121_call = clv_r.r2;
@@ -109129,7 +108708,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v124_vld, v51_ssh__K512 + 144u, 16);
   v125_pr = v109_call + v124_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v119_call, v120_call, v121_call, v122_call, v125_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v119_call, v120_call, v121_call, v122_call, v125_pr);
     v126_call = clv_r.r0;
     v127_call = clv_r.r1;
     v128_call = clv_r.r2;
@@ -109137,7 +108716,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v131_vld, v51_ssh__K512 + 160u, 16);
   v132_pr = v110_call + v131_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v126_call, v127_call, v128_call, v129_call, v132_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v126_call, v127_call, v128_call, v129_call, v132_pr);
     v133_call = clv_r.r0;
     v134_call = clv_r.r1;
     v135_call = clv_r.r2;
@@ -109145,7 +108724,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v138_vld, v51_ssh__K512 + 176u, 16);
   v139_pr = v111_call + v138_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v133_call, v134_call, v135_call, v136_call, v139_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v133_call, v134_call, v135_call, v136_call, v139_pr);
     v140_call = clv_r.r0;
     v141_call = clv_r.r1;
     v142_call = clv_r.r2;
@@ -109153,7 +108732,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v145_vld, v51_ssh__K512 + 192u, 16);
   v146_pr = v112_call + v145_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v140_call, v141_call, v142_call, v143_call, v146_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v140_call, v141_call, v142_call, v143_call, v146_pr);
     v147_call = clv_r.r0;
     v148_call = clv_r.r1;
     v149_call = clv_r.r2;
@@ -109161,7 +108740,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v152_vld, v51_ssh__K512 + 208u, 16);
   v153_pr = v113_call + v152_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v147_call, v148_call, v149_call, v150_call, v153_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v147_call, v148_call, v149_call, v150_call, v153_pr);
     v154_call = clv_r.r0;
     v155_call = clv_r.r1;
     v156_call = clv_r.r2;
@@ -109169,7 +108748,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v159_vld, v51_ssh__K512 + 224u, 16);
   v160_pr = v114_call + v159_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v154_call, v155_call, v156_call, v157_call, v160_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v154_call, v155_call, v156_call, v157_call, v160_pr);
     v161_call = clv_r.r0;
     v162_call = clv_r.r1;
     v163_call = clv_r.r2;
@@ -109177,23 +108756,23 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v166_vld, v51_ssh__K512 + 240u, 16);
   v167_pr = v115_call + v166_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v161_call, v162_call, v163_call, v164_call, v167_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v161_call, v162_call, v163_call, v164_call, v167_pr);
     v168_call = clv_r.r0;
     v169_call = clv_r.r1;
     v170_call = clv_r.r2;
     v171_call = clv_r.r3;
   }
-  v173_call = clv_f252_sha512Sched2(v108_call, v109_call, v112_call, v113_call, v115_call);
-  v174_call = clv_f252_sha512Sched2(v109_call, v110_call, v113_call, v114_call, v173_call);
-  v175_call = clv_f252_sha512Sched2(v110_call, v111_call, v114_call, v115_call, v174_call);
-  v176_call = clv_f252_sha512Sched2(v111_call, v112_call, v115_call, v173_call, v175_call);
-  v177_call = clv_f252_sha512Sched2(v112_call, v113_call, v173_call, v174_call, v176_call);
-  v178_call = clv_f252_sha512Sched2(v113_call, v114_call, v174_call, v175_call, v177_call);
-  v179_call = clv_f252_sha512Sched2(v114_call, v115_call, v175_call, v176_call, v178_call);
-  v180_call = clv_f252_sha512Sched2(v115_call, v173_call, v176_call, v177_call, v179_call);
+  v173_call = clv_f251_sha512Sched2(v108_call, v109_call, v112_call, v113_call, v115_call);
+  v174_call = clv_f251_sha512Sched2(v109_call, v110_call, v113_call, v114_call, v173_call);
+  v175_call = clv_f251_sha512Sched2(v110_call, v111_call, v114_call, v115_call, v174_call);
+  v176_call = clv_f251_sha512Sched2(v111_call, v112_call, v115_call, v173_call, v175_call);
+  v177_call = clv_f251_sha512Sched2(v112_call, v113_call, v173_call, v174_call, v176_call);
+  v178_call = clv_f251_sha512Sched2(v113_call, v114_call, v174_call, v175_call, v177_call);
+  v179_call = clv_f251_sha512Sched2(v114_call, v115_call, v175_call, v176_call, v178_call);
+  v180_call = clv_f251_sha512Sched2(v115_call, v173_call, v176_call, v177_call, v179_call);
   __builtin_memcpy(&v182_vld, v51_ssh__K512 + 256u, 16);
   v183_pr = v173_call + v182_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v168_call, v169_call, v170_call, v171_call, v183_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v168_call, v169_call, v170_call, v171_call, v183_pr);
     v184_call = clv_r.r0;
     v185_call = clv_r.r1;
     v186_call = clv_r.r2;
@@ -109201,7 +108780,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v189_vld, v51_ssh__K512 + 272u, 16);
   v190_pr = v174_call + v189_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v184_call, v185_call, v186_call, v187_call, v190_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v184_call, v185_call, v186_call, v187_call, v190_pr);
     v191_call = clv_r.r0;
     v192_call = clv_r.r1;
     v193_call = clv_r.r2;
@@ -109209,7 +108788,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v196_vld, v51_ssh__K512 + 288u, 16);
   v197_pr = v175_call + v196_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v191_call, v192_call, v193_call, v194_call, v197_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v191_call, v192_call, v193_call, v194_call, v197_pr);
     v198_call = clv_r.r0;
     v199_call = clv_r.r1;
     v200_call = clv_r.r2;
@@ -109217,7 +108796,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v203_vld, v51_ssh__K512 + 304u, 16);
   v204_pr = v176_call + v203_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v198_call, v199_call, v200_call, v201_call, v204_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v198_call, v199_call, v200_call, v201_call, v204_pr);
     v205_call = clv_r.r0;
     v206_call = clv_r.r1;
     v207_call = clv_r.r2;
@@ -109225,7 +108804,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v210_vld, v51_ssh__K512 + 320u, 16);
   v211_pr = v177_call + v210_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v205_call, v206_call, v207_call, v208_call, v211_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v205_call, v206_call, v207_call, v208_call, v211_pr);
     v212_call = clv_r.r0;
     v213_call = clv_r.r1;
     v214_call = clv_r.r2;
@@ -109233,7 +108812,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v217_vld, v51_ssh__K512 + 336u, 16);
   v218_pr = v178_call + v217_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v212_call, v213_call, v214_call, v215_call, v218_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v212_call, v213_call, v214_call, v215_call, v218_pr);
     v219_call = clv_r.r0;
     v220_call = clv_r.r1;
     v221_call = clv_r.r2;
@@ -109241,7 +108820,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v224_vld, v51_ssh__K512 + 352u, 16);
   v225_pr = v179_call + v224_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v219_call, v220_call, v221_call, v222_call, v225_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v219_call, v220_call, v221_call, v222_call, v225_pr);
     v226_call = clv_r.r0;
     v227_call = clv_r.r1;
     v228_call = clv_r.r2;
@@ -109249,23 +108828,23 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v231_vld, v51_ssh__K512 + 368u, 16);
   v232_pr = v180_call + v231_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v226_call, v227_call, v228_call, v229_call, v232_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v226_call, v227_call, v228_call, v229_call, v232_pr);
     v233_call = clv_r.r0;
     v234_call = clv_r.r1;
     v235_call = clv_r.r2;
     v236_call = clv_r.r3;
   }
-  v238_call = clv_f252_sha512Sched2(v173_call, v174_call, v177_call, v178_call, v180_call);
-  v239_call = clv_f252_sha512Sched2(v174_call, v175_call, v178_call, v179_call, v238_call);
-  v240_call = clv_f252_sha512Sched2(v175_call, v176_call, v179_call, v180_call, v239_call);
-  v241_call = clv_f252_sha512Sched2(v176_call, v177_call, v180_call, v238_call, v240_call);
-  v242_call = clv_f252_sha512Sched2(v177_call, v178_call, v238_call, v239_call, v241_call);
-  v243_call = clv_f252_sha512Sched2(v178_call, v179_call, v239_call, v240_call, v242_call);
-  v244_call = clv_f252_sha512Sched2(v179_call, v180_call, v240_call, v241_call, v243_call);
-  v245_call = clv_f252_sha512Sched2(v180_call, v238_call, v241_call, v242_call, v244_call);
+  v238_call = clv_f251_sha512Sched2(v173_call, v174_call, v177_call, v178_call, v180_call);
+  v239_call = clv_f251_sha512Sched2(v174_call, v175_call, v178_call, v179_call, v238_call);
+  v240_call = clv_f251_sha512Sched2(v175_call, v176_call, v179_call, v180_call, v239_call);
+  v241_call = clv_f251_sha512Sched2(v176_call, v177_call, v180_call, v238_call, v240_call);
+  v242_call = clv_f251_sha512Sched2(v177_call, v178_call, v238_call, v239_call, v241_call);
+  v243_call = clv_f251_sha512Sched2(v178_call, v179_call, v239_call, v240_call, v242_call);
+  v244_call = clv_f251_sha512Sched2(v179_call, v180_call, v240_call, v241_call, v243_call);
+  v245_call = clv_f251_sha512Sched2(v180_call, v238_call, v241_call, v242_call, v244_call);
   __builtin_memcpy(&v247_vld, v51_ssh__K512 + 384u, 16);
   v248_pr = v238_call + v247_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v233_call, v234_call, v235_call, v236_call, v248_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v233_call, v234_call, v235_call, v236_call, v248_pr);
     v249_call = clv_r.r0;
     v250_call = clv_r.r1;
     v251_call = clv_r.r2;
@@ -109273,7 +108852,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v254_vld, v51_ssh__K512 + 400u, 16);
   v255_pr = v239_call + v254_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v249_call, v250_call, v251_call, v252_call, v255_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v249_call, v250_call, v251_call, v252_call, v255_pr);
     v256_call = clv_r.r0;
     v257_call = clv_r.r1;
     v258_call = clv_r.r2;
@@ -109281,7 +108860,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v261_vld, v51_ssh__K512 + 416u, 16);
   v262_pr = v240_call + v261_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v256_call, v257_call, v258_call, v259_call, v262_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v256_call, v257_call, v258_call, v259_call, v262_pr);
     v263_call = clv_r.r0;
     v264_call = clv_r.r1;
     v265_call = clv_r.r2;
@@ -109289,7 +108868,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v268_vld, v51_ssh__K512 + 432u, 16);
   v269_pr = v241_call + v268_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v263_call, v264_call, v265_call, v266_call, v269_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v263_call, v264_call, v265_call, v266_call, v269_pr);
     v270_call = clv_r.r0;
     v271_call = clv_r.r1;
     v272_call = clv_r.r2;
@@ -109297,7 +108876,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v275_vld, v51_ssh__K512 + 448u, 16);
   v276_pr = v242_call + v275_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v270_call, v271_call, v272_call, v273_call, v276_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v270_call, v271_call, v272_call, v273_call, v276_pr);
     v277_call = clv_r.r0;
     v278_call = clv_r.r1;
     v279_call = clv_r.r2;
@@ -109305,7 +108884,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v282_vld, v51_ssh__K512 + 464u, 16);
   v283_pr = v243_call + v282_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v277_call, v278_call, v279_call, v280_call, v283_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v277_call, v278_call, v279_call, v280_call, v283_pr);
     v284_call = clv_r.r0;
     v285_call = clv_r.r1;
     v286_call = clv_r.r2;
@@ -109313,7 +108892,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v289_vld, v51_ssh__K512 + 480u, 16);
   v290_pr = v244_call + v289_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v284_call, v285_call, v286_call, v287_call, v290_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v284_call, v285_call, v286_call, v287_call, v290_pr);
     v291_call = clv_r.r0;
     v292_call = clv_r.r1;
     v293_call = clv_r.r2;
@@ -109321,23 +108900,23 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v296_vld, v51_ssh__K512 + 496u, 16);
   v297_pr = v245_call + v296_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v291_call, v292_call, v293_call, v294_call, v297_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v291_call, v292_call, v293_call, v294_call, v297_pr);
     v298_call = clv_r.r0;
     v299_call = clv_r.r1;
     v300_call = clv_r.r2;
     v301_call = clv_r.r3;
   }
-  v303_call = clv_f252_sha512Sched2(v238_call, v239_call, v242_call, v243_call, v245_call);
-  v304_call = clv_f252_sha512Sched2(v239_call, v240_call, v243_call, v244_call, v303_call);
-  v305_call = clv_f252_sha512Sched2(v240_call, v241_call, v244_call, v245_call, v304_call);
-  v306_call = clv_f252_sha512Sched2(v241_call, v242_call, v245_call, v303_call, v305_call);
-  v307_call = clv_f252_sha512Sched2(v242_call, v243_call, v303_call, v304_call, v306_call);
-  v308_call = clv_f252_sha512Sched2(v243_call, v244_call, v304_call, v305_call, v307_call);
-  v309_call = clv_f252_sha512Sched2(v244_call, v245_call, v305_call, v306_call, v308_call);
-  v310_call = clv_f252_sha512Sched2(v245_call, v303_call, v306_call, v307_call, v309_call);
+  v303_call = clv_f251_sha512Sched2(v238_call, v239_call, v242_call, v243_call, v245_call);
+  v304_call = clv_f251_sha512Sched2(v239_call, v240_call, v243_call, v244_call, v303_call);
+  v305_call = clv_f251_sha512Sched2(v240_call, v241_call, v244_call, v245_call, v304_call);
+  v306_call = clv_f251_sha512Sched2(v241_call, v242_call, v245_call, v303_call, v305_call);
+  v307_call = clv_f251_sha512Sched2(v242_call, v243_call, v303_call, v304_call, v306_call);
+  v308_call = clv_f251_sha512Sched2(v243_call, v244_call, v304_call, v305_call, v307_call);
+  v309_call = clv_f251_sha512Sched2(v244_call, v245_call, v305_call, v306_call, v308_call);
+  v310_call = clv_f251_sha512Sched2(v245_call, v303_call, v306_call, v307_call, v309_call);
   __builtin_memcpy(&v312_vld, v51_ssh__K512 + 512u, 16);
   v313_pr = v303_call + v312_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v298_call, v299_call, v300_call, v301_call, v313_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v298_call, v299_call, v300_call, v301_call, v313_pr);
     v314_call = clv_r.r0;
     v315_call = clv_r.r1;
     v316_call = clv_r.r2;
@@ -109345,7 +108924,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v319_vld, v51_ssh__K512 + 528u, 16);
   v320_pr = v304_call + v319_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v314_call, v315_call, v316_call, v317_call, v320_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v314_call, v315_call, v316_call, v317_call, v320_pr);
     v321_call = clv_r.r0;
     v322_call = clv_r.r1;
     v323_call = clv_r.r2;
@@ -109353,7 +108932,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v326_vld, v51_ssh__K512 + 544u, 16);
   v327_pr = v305_call + v326_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v321_call, v322_call, v323_call, v324_call, v327_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v321_call, v322_call, v323_call, v324_call, v327_pr);
     v328_call = clv_r.r0;
     v329_call = clv_r.r1;
     v330_call = clv_r.r2;
@@ -109361,7 +108940,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v333_vld, v51_ssh__K512 + 560u, 16);
   v334_pr = v306_call + v333_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v328_call, v329_call, v330_call, v331_call, v334_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v328_call, v329_call, v330_call, v331_call, v334_pr);
     v335_call = clv_r.r0;
     v336_call = clv_r.r1;
     v337_call = clv_r.r2;
@@ -109369,7 +108948,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v340_vld, v51_ssh__K512 + 576u, 16);
   v341_pr = v307_call + v340_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v335_call, v336_call, v337_call, v338_call, v341_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v335_call, v336_call, v337_call, v338_call, v341_pr);
     v342_call = clv_r.r0;
     v343_call = clv_r.r1;
     v344_call = clv_r.r2;
@@ -109377,7 +108956,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v347_vld, v51_ssh__K512 + 592u, 16);
   v348_pr = v308_call + v347_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v342_call, v343_call, v344_call, v345_call, v348_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v342_call, v343_call, v344_call, v345_call, v348_pr);
     v349_call = clv_r.r0;
     v350_call = clv_r.r1;
     v351_call = clv_r.r2;
@@ -109385,7 +108964,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v354_vld, v51_ssh__K512 + 608u, 16);
   v355_pr = v309_call + v354_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v349_call, v350_call, v351_call, v352_call, v355_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v349_call, v350_call, v351_call, v352_call, v355_pr);
     v356_call = clv_r.r0;
     v357_call = clv_r.r1;
     v358_call = clv_r.r2;
@@ -109393,7 +108972,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
   }
   __builtin_memcpy(&v361_vld, v51_ssh__K512 + 624u, 16);
   v362_pr = v310_call + v361_vld;
-  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f251_sha512Rounds2(v356_call, v357_call, v358_call, v359_call, v362_pr);
+  { struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_r = clv_f250_sha512Rounds2(v356_call, v357_call, v358_call, v359_call, v362_pr);
     v363_call = clv_r.r0;
     v364_call = clv_r.r1;
     v365_call = clv_r.r2;
@@ -109411,7 +108990,7 @@ void clv_f132_ssh__sha512CompressHw(uint8_t *restrict v0_st, const uint8_t *rest
 }
 
 /* Flow function ssh__keccakF1600x2 */
-void clv_f133_ssh__keccakF1600x2(uint8_t *restrict v0_s0, uint8_t *restrict v1_s1) {
+void clv_f134_ssh__keccakF1600x2(uint8_t *restrict v0_s0, uint8_t *restrict v1_s1) {
   uint64_t v2_ld = 0;
   uint64_t v3_ld = 0;
   clv_v2u64 v4_pr = {0};
@@ -109942,7 +109521,7 @@ void clv_f133_ssh__keccakF1600x2(uint8_t *restrict v0_s0, uint8_t *restrict v1_s
 }
 
 /* Flow function ssh__keccakF1600 */
-void clv_f134_ssh__keccakF1600(uint8_t *restrict v0_s) {
+void clv_f135_ssh__keccakF1600(uint8_t *restrict v0_s) {
   uint64_t v1_ld = 0;
   clv_v2u64 v2_pr = {0};
   clv_v2u64 v3_a0 = {0};
@@ -110348,7 +109927,7 @@ void clv_f134_ssh__keccakF1600(uint8_t *restrict v0_s) {
 }
 
 /* Flow function ssh__keccakF1600x2Secret */
-void clv_f135_ssh__keccakF1600x2Secret(uint8_t *restrict v0_s0, uint8_t *restrict v1_s1) {
+void clv_f136_ssh__keccakF1600x2Secret(uint8_t *restrict v0_s0, uint8_t *restrict v1_s1) {
   uint64_t v2_ld = 0;
   uint64_t v3_ld = 0;
   clv_v2u64 v4_pr = {0};
@@ -110879,7 +110458,7 @@ void clv_f135_ssh__keccakF1600x2Secret(uint8_t *restrict v0_s0, uint8_t *restric
 }
 
 /* Flow function ssh__keccakF1600Secret */
-void clv_f136_ssh__keccakF1600Secret(uint8_t *restrict v0_s) {
+void clv_f137_ssh__keccakF1600Secret(uint8_t *restrict v0_s) {
   uint64_t v1_ld = 0;
   clv_v2u64 v2_pr = {0};
   clv_v2u64 v3_a0 = {0};
@@ -111285,7 +110864,7 @@ void clv_f136_ssh__keccakF1600Secret(uint8_t *restrict v0_s) {
 }
 
 /* Flow function ssh__shake256Absorb */
-uint64_t clv_f137_ssh__shake256Absorb(uint8_t *restrict v0_s, uint64_t v1_pos0, const uint8_t *restrict v2_inp, uint64_t v3_inp_len) {
+uint64_t clv_f138_ssh__shake256Absorb(uint8_t *restrict v0_s, uint64_t v1_pos0, const uint8_t *restrict v2_inp, uint64_t v3_inp_len) {
   bool v4_t = 0;
   uint64_t v5_ite = 0;
   uint64_t v6_pos = 0;
@@ -111368,7 +110947,7 @@ uint64_t clv_f137_ssh__shake256Absorb(uint8_t *restrict v0_s, uint64_t v1_pos0, 
           }
           L2_for_end2:;
           v28_t = v7_off + UINT64_C(136);
-          clv_f134_ssh__keccakF1600(v0_s);
+          clv_f135_ssh__keccakF1600(v0_s);
           v7_off = v28_t;
         }
         v10_b = v10_b + UINT64_C(1);
@@ -111404,7 +110983,7 @@ uint64_t clv_f137_ssh__shake256Absorb(uint8_t *restrict v0_s, uint64_t v1_pos0, 
         v6_pos = v47_t;
         v48_t = v47_t >= UINT64_C(136);
         if (v48_t) {
-          clv_f134_ssh__keccakF1600(v0_s);
+          clv_f135_ssh__keccakF1600(v0_s);
           v6_pos = UINT64_C(0);
         }
         v49_t = v7_off + UINT64_C(1);
@@ -111421,7 +111000,7 @@ uint64_t clv_f137_ssh__shake256Absorb(uint8_t *restrict v0_s, uint64_t v1_pos0, 
 }
 
 /* Flow function ssh__sha3_256 */
-void clv_f138_ssh__sha3_256(uint8_t *restrict v0_out, const uint8_t *restrict v1_msg, uint64_t v2_msg_len) {
+void clv_f139_ssh__sha3_256(uint8_t *restrict v0_out, const uint8_t *restrict v1_msg, uint64_t v2_msg_len) {
   uint8_t *v3_s = 0;
   uint64_t v4_call = 0;
   uint64_t v5_t = 0;
@@ -111444,7 +111023,7 @@ void clv_f138_ssh__sha3_256(uint8_t *restrict v0_out, const uint8_t *restrict v1
   __builtin_memset(clv_stack0, 0, 200);
   v3_s = clv_stack0;
   __builtin_memset(v3_s, 0, 200);
-  v4_call = clv_f137_ssh__shake256Absorb(v3_s, UINT64_C(0), ((uint8_t *)v1_msg), v2_msg_len);
+  v4_call = clv_f138_ssh__shake256Absorb(v3_s, UINT64_C(0), ((uint8_t *)v1_msg), v2_msg_len);
   v6_t = v4_call & UINT64_C(7);
   v5_t = v4_call >> ((unsigned)(UINT64_C(3)) & 63u);
   v7_t = v6_t << ((unsigned)(UINT64_C(3)) & 63u);
@@ -111461,7 +111040,7 @@ void clv_f138_ssh__sha3_256(uint8_t *restrict v0_out, const uint8_t *restrict v1
   v16_ld = v26_field_128;
   v17_t = v16_ld ^ UINT64_C(0x8000000000000000);
   clv_st64(v3_s + 128u, v17_t);
-  clv_f134_ssh__keccakF1600(v3_s);
+  clv_f135_ssh__keccakF1600(v3_s);
   v19_ld = clv_ld64(v3_s);
   v21_ld = clv_ld64(v3_s + 8u);
   v23_ld = clv_ld64(v3_s + 16u);
@@ -111475,7 +111054,7 @@ void clv_f138_ssh__sha3_256(uint8_t *restrict v0_out, const uint8_t *restrict v1
 }
 
 /* Flow function ssh__shake128Start34 */
-void clv_f139_ssh__shake128Start34(uint8_t *restrict v0_s, const uint8_t *restrict v1_seed) {
+void clv_f140_ssh__shake128Start34(uint8_t *restrict v0_s, const uint8_t *restrict v1_seed) {
   uint64_t v2_fill = 0;
   bool v3_t = 0;
   uint64_t v4_ld = 0;
@@ -111522,7 +111101,7 @@ void clv_f139_ssh__shake128Start34(uint8_t *restrict v0_s, const uint8_t *restri
 }
 
 /* Flow function ssh__shake256AbsorbSecret */
-uint64_t clv_f140_ssh__shake256AbsorbSecret(uint8_t *restrict v0_s, uint64_t v1_pos0, const uint8_t *restrict v2_inp, uint64_t v3_inp_len) {
+uint64_t clv_f141_ssh__shake256AbsorbSecret(uint8_t *restrict v0_s, uint64_t v1_pos0, const uint8_t *restrict v2_inp, uint64_t v3_inp_len) {
   bool v4_t = 0;
   uint64_t v5_ite = 0;
   uint64_t v6_pos = 0;
@@ -111605,7 +111184,7 @@ uint64_t clv_f140_ssh__shake256AbsorbSecret(uint8_t *restrict v0_s, uint64_t v1_
           }
           L2_for_end2:;
           v28_t = v7_off + UINT64_C(136);
-          clv_f136_ssh__keccakF1600Secret(v0_s);
+          clv_f137_ssh__keccakF1600Secret(v0_s);
           v7_off = v28_t;
         }
         v10_b = v10_b + UINT64_C(1);
@@ -111641,7 +111220,7 @@ uint64_t clv_f140_ssh__shake256AbsorbSecret(uint8_t *restrict v0_s, uint64_t v1_
         v6_pos = v47_t;
         v48_t = v47_t >= UINT64_C(136);
         if (v48_t) {
-          clv_f136_ssh__keccakF1600Secret(v0_s);
+          clv_f137_ssh__keccakF1600Secret(v0_s);
           v6_pos = UINT64_C(0);
         }
         v49_t = v7_off + UINT64_C(1);
@@ -111658,7 +111237,7 @@ uint64_t clv_f140_ssh__shake256AbsorbSecret(uint8_t *restrict v0_s, uint64_t v1_
 }
 
 /* Flow function ssh__sha3_512Secret */
-void clv_f141_ssh__sha3_512Secret(uint8_t *restrict v0_out, const uint8_t *restrict v1_msg, uint64_t v2_msg_len) {
+void clv_f142_ssh__sha3_512Secret(uint8_t *restrict v0_out, const uint8_t *restrict v1_msg, uint64_t v2_msg_len) {
   uint8_t *v3_s = 0;
   uint64_t v4_pos = 0;
   uint64_t v5_off = 0;
@@ -111733,7 +111312,7 @@ void clv_f141_ssh__sha3_512Secret(uint8_t *restrict v0_out, const uint8_t *restr
         v4_pos = v24_t;
         v25_t = v24_t >= UINT64_C(72);
         if (v25_t) {
-          clv_f136_ssh__keccakF1600Secret(v3_s);
+          clv_f137_ssh__keccakF1600Secret(v3_s);
           v4_pos = UINT64_C(0);
         }
         v26_t = v5_off + UINT64_C(1);
@@ -111760,7 +111339,7 @@ void clv_f141_ssh__sha3_512Secret(uint8_t *restrict v0_out, const uint8_t *restr
   v38_ld = v56_field_64;
   v39_t = v38_ld ^ UINT64_C(0x8000000000000000);
   clv_st64(v3_s + 64u, v39_t);
-  clv_f136_ssh__keccakF1600Secret(v3_s);
+  clv_f137_ssh__keccakF1600Secret(v3_s);
   v41_ld = clv_ld64(v3_s);
   v43_ld = clv_ld64(v3_s + 8u);
   v45_ld = clv_ld64(v3_s + 16u);
@@ -111782,7 +111361,7 @@ void clv_f141_ssh__sha3_512Secret(uint8_t *restrict v0_out, const uint8_t *restr
 }
 
 /* Flow function ssh__shake256Secret */
-void clv_f142_ssh__shake256Secret(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_msg, uint64_t v3_msg_len) {
+void clv_f143_ssh__shake256Secret(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_msg, uint64_t v3_msg_len) {
   uint8_t *v4_s = 0;
   uint64_t v5_call = 0;
   uint64_t v6_off = 0;
@@ -111835,7 +111414,7 @@ void clv_f142_ssh__shake256Secret(uint8_t *restrict v0_out, uint64_t v1_out_len,
   __builtin_memset(clv_stack1, 0, 136);
   v26_blk = clv_stack1;
   __builtin_memset(v4_s, 0, 200);
-  v5_call = clv_f140_ssh__shake256AbsorbSecret(v4_s, UINT64_C(0), ((uint8_t *)v2_msg), v3_msg_len);
+  v5_call = clv_f141_ssh__shake256AbsorbSecret(v4_s, UINT64_C(0), ((uint8_t *)v2_msg), v3_msg_len);
   { /* block opt_inline_45_exit */
     v47_t = v5_call < UINT64_C(136);
     if (v47_t) {
@@ -111871,7 +111450,7 @@ void clv_f142_ssh__shake256Secret(uint8_t *restrict v0_out, uint64_t v1_out_len,
     {
       v9_t = v8_b >= v7_t;
       if (v9_t) goto L1_for_end0;
-      clv_f136_ssh__keccakF1600Secret(v4_s);
+      clv_f137_ssh__keccakF1600Secret(v4_s);
       v10_t = v6_off <= v1_out_len;
       if (v10_t) {
         v13_t = v1_out_len - v6_off;
@@ -111906,7 +111485,7 @@ void clv_f142_ssh__shake256Secret(uint8_t *restrict v0_out, uint64_t v1_out_len,
   L1_for_end0:;
   v25_t = v6_off < v1_out_len;
   if (v25_t) {
-    clv_f136_ssh__keccakF1600Secret(v4_s);
+    clv_f137_ssh__keccakF1600Secret(v4_s);
     v27_i_1 = UINT64_C(0);
     { /* block for_end4 */
       L6_for5:; /* loop for5 */
@@ -111951,7 +111530,7 @@ void clv_f142_ssh__shake256Secret(uint8_t *restrict v0_out, uint64_t v1_out_len,
 }
 
 /* Flow function ssh__shake256StartSecret33 */
-void clv_f143_ssh__shake256StartSecret33(uint8_t *restrict v0_s, const uint8_t *restrict v1_seed, uint8_t v2_nonce) {
+void clv_f144_ssh__shake256StartSecret33(uint8_t *restrict v0_s, const uint8_t *restrict v1_seed, uint8_t v2_nonce) {
   uint64_t v3_fill = 0;
   bool v4_t = 0;
   uint64_t v5_ld = 0;
@@ -111988,7 +111567,7 @@ void clv_f143_ssh__shake256StartSecret33(uint8_t *restrict v0_s, const uint8_t *
 }
 
 /* Flow function ssh__phaseNext */
-uint64_t clv_f144_ssh__phaseNext(uint64_t v0_phase, bool v1_initial, uint64_t v2_dh, uint64_t v3_msg) {
+uint64_t clv_f145_ssh__phaseNext(uint64_t v0_phase, bool v1_initial, uint64_t v2_dh, uint64_t v3_msg) {
   bool v4_t = 0;
   uint64_t v5_ite = 0;
   bool v6_t = 0;
@@ -112121,7 +111700,7 @@ uint64_t clv_f144_ssh__phaseNext(uint64_t v0_phase, bool v1_initial, uint64_t v2
 }
 
 /* Flow function ssh__seqNext */
-uint64_t clv_f145_ssh__seqNext(uint64_t v0_seq, uint64_t v1_msg) {
+uint64_t clv_f146_ssh__seqNext(uint64_t v0_seq, uint64_t v1_msg) {
   bool v2_t = 0;
   uint64_t v3_ite = 0;
   uint64_t v4_t = 0;
@@ -112136,14 +111715,14 @@ uint64_t clv_f145_ssh__seqNext(uint64_t v0_seq, uint64_t v1_msg) {
 }
 
 /* Flow function ssh__seqUsable */
-bool clv_f146_ssh__seqUsable(uint64_t v0_seq) {
+bool clv_f147_ssh__seqUsable(uint64_t v0_seq) {
   bool v1_t = 0;
   v1_t = v0_seq < UINT64_C(0xffffffff);
   return v1_t;
 }
 
 /* Flow function ssh__maySend */
-bool clv_f147_ssh__maySend(uint64_t v0_phase, bool v1_initial, uint64_t v2_msg) {
+bool clv_f148_ssh__maySend(uint64_t v0_phase, bool v1_initial, uint64_t v2_msg) {
   bool v3_t = 0;
   bool v4_and = 0;
   bool v5_t = 0;
@@ -112220,196 +111799,192 @@ bool clv_f147_ssh__maySend(uint64_t v0_phase, bool v1_initial, uint64_t v2_msg) 
 }
 
 /* Flow function ssh__kexinitParse */
-uint64_t clv_f148_ssh__kexinitParse(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint8_t *restrict v2_pos) {
-  uint64_t v3_call = 0;
+uint64_t clv_f149_ssh__kexinitParse(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint8_t *restrict v2_ki) {
+  uint64_t v3_fill = 0;
   bool v4_t = 0;
-  bool v5_or = 0;
+  uint64_t v5_call = 0;
   bool v6_t = 0;
-  uint64_t v7_at = 0;
-  bool v8_ok = 0;
-  uint64_t v9_call = 0;
-  bool v10_call = 0;
-  uint64_t v11_call = 0;
-  bool v17_call = 0;
-  bool v18_t = 0;
-  uint64_t v19_call = 0;
+  bool v7_or = 0;
+  bool v8_t = 0;
+  uint64_t v9_at = 0;
+  uint64_t v10_call = 0;
+  bool v11_call = 0;
+  uint64_t v12_call = 0;
+  bool v13_t = 0;
+  uint64_t v15_call = 0;
+  uint8_t *v19_p = 0;
   bool v20_call = 0;
-  uint64_t v21_call = 0;
-  uint64_t v23_t = 0;
+  bool v21_t = 0;
+  uint64_t v22_call = 0;
+  bool v23_call = 0;
+  uint64_t v24_call = 0;
+  bool v25_t = 0;
   uint64_t v26_t = 0;
-  bool v27_call = 0;
-  bool v28_t = 0;
-  uint64_t v29_call = 0;
-  bool v30_call = 0;
-  uint64_t v31_call = 0;
-  uint64_t v33_t = 0;
-  uint64_t v36_t = 0;
-  bool v37_call = 0;
-  bool v38_t = 0;
+  uint64_t v27_call = 0;
+  uint8_t *v31_p = 0;
+  bool v32_call = 0;
+  bool v33_t = 0;
+  uint64_t v34_call = 0;
+  bool v35_call = 0;
+  uint64_t v36_call = 0;
+  bool v37_t = 0;
+  uint64_t v38_t = 0;
   uint64_t v39_call = 0;
-  bool v40_call = 0;
-  uint64_t v41_call = 0;
-  uint64_t v43_t = 0;
-  uint64_t v46_t = 0;
+  uint8_t *v43_p = 0;
+  bool v44_call = 0;
+  bool v45_t = 0;
+  uint64_t v46_call = 0;
   bool v47_call = 0;
-  bool v48_t = 0;
-  uint64_t v49_call = 0;
-  bool v50_call = 0;
+  uint64_t v48_call = 0;
+  bool v49_t = 0;
+  uint64_t v50_t = 0;
   uint64_t v51_call = 0;
-  uint64_t v53_t = 0;
-  uint64_t v56_t = 0;
-  bool v57_call = 0;
-  bool v58_t = 0;
-  uint64_t v59_call = 0;
-  bool v60_call = 0;
-  uint64_t v61_call = 0;
-  uint64_t v63_t = 0;
-  uint64_t v66_t = 0;
-  bool v67_call = 0;
-  bool v68_t = 0;
-  uint64_t v69_call = 0;
-  bool v70_call = 0;
-  uint64_t v71_call = 0;
-  uint64_t v73_t = 0;
-  uint64_t v76_t = 0;
-  bool v77_call = 0;
-  bool v78_t = 0;
-  uint64_t v79_call = 0;
+  uint8_t *v55_p = 0;
+  bool v56_call = 0;
+  bool v57_t = 0;
+  uint64_t v58_call = 0;
+  bool v59_call = 0;
+  uint64_t v60_call = 0;
+  bool v61_t = 0;
+  uint64_t v62_t = 0;
+  uint64_t v63_call = 0;
+  uint8_t *v67_p = 0;
+  bool v68_call = 0;
+  bool v69_t = 0;
+  uint64_t v70_call = 0;
+  bool v71_call = 0;
+  uint64_t v72_call = 0;
+  bool v73_t = 0;
+  uint64_t v74_t = 0;
+  uint64_t v75_call = 0;
+  uint8_t *v79_p = 0;
   bool v80_call = 0;
-  uint64_t v81_call = 0;
-  uint64_t v83_t = 0;
+  bool v81_t = 0;
+  uint64_t v82_call = 0;
+  bool v83_call = 0;
+  uint64_t v84_call = 0;
+  bool v85_t = 0;
   uint64_t v86_t = 0;
-  bool v87_call = 0;
-  bool v88_t = 0;
-  uint64_t v89_call = 0;
-  bool v90_call = 0;
-  uint64_t v91_call = 0;
-  uint64_t v93_t = 0;
-  uint64_t v96_t = 0;
-  bool v97_call = 0;
-  bool v98_t = 0;
+  uint64_t v87_call = 0;
+  uint8_t *v91_p = 0;
+  bool v92_call = 0;
+  bool v93_t = 0;
+  uint64_t v94_call = 0;
+  bool v95_call = 0;
+  uint64_t v96_call = 0;
+  bool v97_t = 0;
+  uint64_t v98_t = 0;
   uint64_t v99_call = 0;
-  bool v100_call = 0;
-  uint64_t v101_call = 0;
-  uint64_t v103_t = 0;
-  uint64_t v106_t = 0;
+  uint8_t *v103_p = 0;
+  bool v104_call = 0;
+  bool v105_t = 0;
+  uint64_t v106_call = 0;
   bool v107_call = 0;
-  bool v108_t = 0;
+  uint64_t v108_call = 0;
   bool v109_t = 0;
-  bool v110_or = 0;
-  bool v111_t = 0;
-  bool v112_or = 0;
-  uint64_t v114_t = 0;
-  bool v115_t = 0;
-  uint64_t v116_call = 0;
-  bool v120_t = 0;
-  uint64_t v121_ite = 0;
-  uint8_t v123_ld = 0;
-  uint64_t v124_t = 0;
+  uint64_t v110_t = 0;
+  uint64_t v111_call = 0;
+  uint8_t *v115_p = 0;
+  bool v116_call = 0;
+  bool v117_t = 0;
+  uint64_t v118_call = 0;
+  bool v119_call = 0;
+  uint64_t v120_call = 0;
+  bool v121_t = 0;
+  uint64_t v122_t = 0;
+  uint64_t v123_call = 0;
+  uint8_t *v127_p = 0;
   bool v128_call = 0;
-  uint64_t v129_ite = 0;
-  uint64_t v130_call = 0;
-  uint64_t v131_call = 0;
-  bool v137_t = 0;
-  bool v138_and = 0;
-  uint64_t v140_t = 0;
-  bool v141_t = 0;
-  uint64_t v142_ite = 0;
-  uint32_t v149_ld = 0;
-  uint8_t *v150_p = 0;
-  uint32_t v151_bsw = 0;
-  uint64_t v152_t = 0;
-  uint64_t v155_n = 0;
+  bool v129_t = 0;
+  bool v130_t = 0;
+  bool v131_or = 0;
+  uint64_t v133_t = 0;
+  bool v134_t = 0;
+  uint64_t v135_call = 0;
+  bool v139_t = 0;
+  uint64_t v140_ite = 0;
+  uint8_t v142_ld = 0;
+  uint64_t v143_t = 0;
+  bool v147_call = 0;
+  uint64_t v148_ite = 0;
+  uint64_t v149_call = 0;
+  uint64_t v150_call = 0;
   bool v156_t = 0;
   bool v157_and = 0;
-  uint64_t v158_t = 0;
-  bool v159_t = 0;
-  bool v160_and = 0;
-  uint64_t v161_t = 0;
-  uint64_t v162_t = 0;
-  bool v163_t = 0;
-  uint64_t v164_ite = 0;
-  uint64_t v166_t = 0;
-  uint64_t v167_x = 0;
-  bool v168_t = 0;
-  bool v172_t = 0;
-  bool v173_and = 0;
-  uint64_t v175_t = 0;
-  bool v176_t = 0;
-  uint64_t v177_ite = 0;
-  uint32_t v184_ld = 0;
-  uint8_t *v185_p = 0;
-  uint32_t v186_bsw = 0;
-  uint64_t v187_t = 0;
-  uint64_t v190_at = 0;
-  bool v191_call = 0;
-  uint64_t v192_ite = 0;
-  uint64_t v193_call = 0;
-  uint64_t v194_call = 0;
-  bool v196_t = 0;
-  bool v200_t = 0;
-  bool v201_and = 0;
-  uint64_t v203_t = 0;
-  bool v204_t = 0;
-  uint64_t v205_ite = 0;
-  uint32_t v212_ld = 0;
-  uint8_t *v213_p = 0;
-  uint32_t v214_bsw = 0;
-  uint64_t v215_t = 0;
-  uint64_t v218_n = 0;
-  bool v219_t = 0;
-  bool v220_and = 0;
-  uint64_t v221_t = 0;
-  bool v222_t = 0;
-  bool v223_and = 0;
-  uint64_t v224_t = 0;
-  uint64_t v225_t = 0;
-  bool v226_t = 0;
-  uint64_t v227_ite = 0;
-  uint64_t v228_t = 0;
-  uint64_t v229_t = 0;
-  uint64_t v230_x = 0;
+  uint64_t v159_t = 0;
+  bool v160_t = 0;
+  uint64_t v161_ite = 0;
+  uint32_t v168_ld = 0;
+  uint8_t *v169_p = 0;
+  uint32_t v170_bsw = 0;
+  uint64_t v171_t = 0;
+  uint64_t v174_n = 0;
+  bool v175_t = 0;
+  bool v176_and = 0;
+  uint64_t v177_t = 0;
+  bool v178_t = 0;
+  bool v179_and = 0;
+  uint64_t v180_t = 0;
+  uint64_t v181_t = 0;
+  bool v182_t = 0;
+  uint64_t v183_ite = 0;
+  uint64_t v185_t = 0;
+  uint64_t v186_x = 0;
+  bool v187_t = 0;
+  bool v199_t = 0;
+  bool v200_and = 0;
+  uint64_t v202_t = 0;
+  bool v203_t = 0;
+  uint64_t v204_ite = 0;
+  uint32_t v211_ld = 0;
+  uint8_t *v212_p = 0;
+  uint32_t v213_bsw = 0;
+  uint64_t v214_t = 0;
+  uint64_t v217_at = 0;
+  bool v218_call = 0;
+  uint64_t v219_ite = 0;
+  uint64_t v220_call = 0;
+  uint64_t v221_call = 0;
+  bool v223_t = 0;
+  bool v227_t = 0;
+  bool v228_and = 0;
+  uint64_t v230_t = 0;
   bool v231_t = 0;
-  uint64_t v234_at = 0;
-  bool v235_t = 0;
-  bool v236_and = 0;
-  uint64_t v238_t = 0;
-  bool v239_t = 0;
-  uint64_t v240_ite = 0;
-  uint32_t v247_ld = 0;
-  uint8_t *v248_p = 0;
-  uint32_t v249_bsw = 0;
-  uint64_t v250_t = 0;
-  uint64_t v253_at = 0;
-  bool v254_call = 0;
-  uint64_t v255_ite = 0;
-  uint64_t v256_call = 0;
-  uint64_t v257_call = 0;
-  bool v259_t = 0;
-  bool v263_t = 0;
-  bool v264_and = 0;
-  uint64_t v266_t = 0;
-  bool v267_t = 0;
-  uint64_t v268_ite = 0;
-  uint32_t v275_ld = 0;
-  uint8_t *v276_p = 0;
-  uint32_t v277_bsw = 0;
-  uint64_t v278_t = 0;
-  uint64_t v281_n = 0;
-  bool v282_t = 0;
-  bool v283_and = 0;
-  uint64_t v284_t = 0;
-  bool v285_t = 0;
-  bool v286_and = 0;
-  uint64_t v287_t = 0;
-  uint64_t v288_t = 0;
-  bool v289_t = 0;
+  uint64_t v232_ite = 0;
+  uint32_t v239_ld = 0;
+  uint8_t *v240_p = 0;
+  uint32_t v241_bsw = 0;
+  uint64_t v242_t = 0;
+  uint64_t v245_n = 0;
+  bool v246_t = 0;
+  bool v247_and = 0;
+  uint64_t v248_t = 0;
+  bool v249_t = 0;
+  bool v250_and = 0;
+  uint64_t v251_t = 0;
+  uint64_t v252_t = 0;
+  bool v253_t = 0;
+  uint64_t v254_ite = 0;
+  uint64_t v255_t = 0;
+  uint64_t v256_t = 0;
+  uint64_t v257_x = 0;
+  bool v258_t = 0;
+  uint64_t v269_at = 0;
+  bool v270_t = 0;
+  bool v271_and = 0;
+  uint64_t v273_t = 0;
+  bool v274_t = 0;
+  uint64_t v275_ite = 0;
+  uint32_t v282_ld = 0;
+  uint8_t *v283_p = 0;
+  uint32_t v284_bsw = 0;
+  uint64_t v285_t = 0;
+  uint64_t v288_at = 0;
+  bool v289_call = 0;
   uint64_t v290_ite = 0;
-  uint64_t v291_t = 0;
-  uint64_t v292_t = 0;
-  uint64_t v293_x = 0;
+  uint64_t v291_call = 0;
+  uint64_t v292_call = 0;
   bool v294_t = 0;
-  uint64_t v297_at = 0;
   bool v298_t = 0;
   bool v299_and = 0;
   uint64_t v301_t = 0;
@@ -112419,1710 +111994,1810 @@ uint64_t clv_f148_ssh__kexinitParse(const uint8_t *restrict v0_b, uint64_t v1_b_
   uint8_t *v311_p = 0;
   uint32_t v312_bsw = 0;
   uint64_t v313_t = 0;
-  uint64_t v316_at = 0;
-  bool v317_call = 0;
-  uint64_t v318_ite = 0;
-  uint64_t v319_call = 0;
-  uint64_t v320_call = 0;
-  bool v322_t = 0;
-  bool v326_t = 0;
-  bool v327_and = 0;
-  uint64_t v329_t = 0;
-  bool v330_t = 0;
-  uint64_t v331_ite = 0;
-  uint32_t v338_ld = 0;
-  uint8_t *v339_p = 0;
-  uint32_t v340_bsw = 0;
-  uint64_t v341_t = 0;
-  uint64_t v344_n = 0;
+  uint64_t v316_n = 0;
+  bool v317_t = 0;
+  bool v318_and = 0;
+  uint64_t v319_t = 0;
+  bool v320_t = 0;
+  bool v321_and = 0;
+  uint64_t v322_t = 0;
+  uint64_t v323_t = 0;
+  bool v324_t = 0;
+  uint64_t v325_ite = 0;
+  uint64_t v326_t = 0;
+  uint64_t v327_t = 0;
+  uint64_t v328_x = 0;
+  bool v329_t = 0;
+  uint64_t v340_at = 0;
+  bool v341_t = 0;
+  bool v342_and = 0;
+  uint64_t v344_t = 0;
   bool v345_t = 0;
-  bool v346_and = 0;
-  uint64_t v347_t = 0;
-  bool v348_t = 0;
-  bool v349_and = 0;
-  uint64_t v350_t = 0;
-  uint64_t v351_t = 0;
-  bool v352_t = 0;
-  uint64_t v353_ite = 0;
-  uint64_t v354_t = 0;
-  uint64_t v355_t = 0;
-  uint64_t v356_x = 0;
-  bool v357_t = 0;
-  uint64_t v360_at = 0;
-  bool v361_t = 0;
-  bool v362_and = 0;
-  uint64_t v364_t = 0;
+  uint64_t v346_ite = 0;
+  uint32_t v353_ld = 0;
+  uint8_t *v354_p = 0;
+  uint32_t v355_bsw = 0;
+  uint64_t v356_t = 0;
+  uint64_t v359_at = 0;
+  bool v360_call = 0;
+  uint64_t v361_ite = 0;
+  uint64_t v362_call = 0;
+  uint64_t v363_call = 0;
   bool v365_t = 0;
-  uint64_t v366_ite = 0;
-  uint32_t v373_ld = 0;
-  uint8_t *v374_p = 0;
-  uint32_t v375_bsw = 0;
-  uint64_t v376_t = 0;
-  uint64_t v379_at = 0;
-  bool v380_call = 0;
-  uint64_t v381_ite = 0;
-  uint64_t v382_call = 0;
-  uint64_t v383_call = 0;
-  bool v385_t = 0;
-  bool v389_t = 0;
-  bool v390_and = 0;
-  uint64_t v392_t = 0;
-  bool v393_t = 0;
-  uint64_t v394_ite = 0;
-  uint32_t v401_ld = 0;
-  uint8_t *v402_p = 0;
-  uint32_t v403_bsw = 0;
-  uint64_t v404_t = 0;
-  uint64_t v407_n = 0;
-  bool v408_t = 0;
-  bool v409_and = 0;
-  uint64_t v410_t = 0;
-  bool v411_t = 0;
-  bool v412_and = 0;
-  uint64_t v413_t = 0;
-  uint64_t v414_t = 0;
-  bool v415_t = 0;
-  uint64_t v416_ite = 0;
-  uint64_t v417_t = 0;
-  uint64_t v418_t = 0;
-  uint64_t v419_x = 0;
-  bool v420_t = 0;
-  uint64_t v423_at = 0;
-  bool v424_t = 0;
-  bool v425_and = 0;
+  bool v369_t = 0;
+  bool v370_and = 0;
+  uint64_t v372_t = 0;
+  bool v373_t = 0;
+  uint64_t v374_ite = 0;
+  uint32_t v381_ld = 0;
+  uint8_t *v382_p = 0;
+  uint32_t v383_bsw = 0;
+  uint64_t v384_t = 0;
+  uint64_t v387_n = 0;
+  bool v388_t = 0;
+  bool v389_and = 0;
+  uint64_t v390_t = 0;
+  bool v391_t = 0;
+  bool v392_and = 0;
+  uint64_t v393_t = 0;
+  uint64_t v394_t = 0;
+  bool v395_t = 0;
+  uint64_t v396_ite = 0;
+  uint64_t v397_t = 0;
+  uint64_t v398_t = 0;
+  uint64_t v399_x = 0;
+  bool v400_t = 0;
+  uint64_t v411_at = 0;
+  bool v412_t = 0;
+  bool v413_and = 0;
+  uint64_t v415_t = 0;
+  bool v416_t = 0;
+  uint64_t v417_ite = 0;
+  uint32_t v424_ld = 0;
+  uint8_t *v425_p = 0;
+  uint32_t v426_bsw = 0;
   uint64_t v427_t = 0;
-  bool v428_t = 0;
-  uint64_t v429_ite = 0;
-  uint32_t v436_ld = 0;
-  uint8_t *v437_p = 0;
-  uint32_t v438_bsw = 0;
-  uint64_t v439_t = 0;
-  uint64_t v442_at = 0;
-  bool v443_call = 0;
-  uint64_t v444_ite = 0;
-  uint64_t v445_call = 0;
-  uint64_t v446_call = 0;
-  bool v448_t = 0;
-  bool v452_t = 0;
-  bool v453_and = 0;
+  uint64_t v430_at = 0;
+  bool v431_call = 0;
+  uint64_t v432_ite = 0;
+  uint64_t v433_call = 0;
+  uint64_t v434_call = 0;
+  bool v436_t = 0;
+  bool v440_t = 0;
+  bool v441_and = 0;
+  uint64_t v443_t = 0;
+  bool v444_t = 0;
+  uint64_t v445_ite = 0;
+  uint32_t v452_ld = 0;
+  uint8_t *v453_p = 0;
+  uint32_t v454_bsw = 0;
   uint64_t v455_t = 0;
-  bool v456_t = 0;
-  uint64_t v457_ite = 0;
-  uint32_t v464_ld = 0;
-  uint8_t *v465_p = 0;
-  uint32_t v466_bsw = 0;
-  uint64_t v467_t = 0;
-  uint64_t v470_n = 0;
+  uint64_t v458_n = 0;
+  bool v459_t = 0;
+  bool v460_and = 0;
+  uint64_t v461_t = 0;
+  bool v462_t = 0;
+  bool v463_and = 0;
+  uint64_t v464_t = 0;
+  uint64_t v465_t = 0;
+  bool v466_t = 0;
+  uint64_t v467_ite = 0;
+  uint64_t v468_t = 0;
+  uint64_t v469_t = 0;
+  uint64_t v470_x = 0;
   bool v471_t = 0;
-  bool v472_and = 0;
-  uint64_t v473_t = 0;
-  bool v474_t = 0;
-  bool v475_and = 0;
-  uint64_t v476_t = 0;
-  uint64_t v477_t = 0;
-  bool v478_t = 0;
-  uint64_t v479_ite = 0;
-  uint64_t v480_t = 0;
-  uint64_t v481_t = 0;
-  uint64_t v482_x = 0;
+  uint64_t v482_at = 0;
   bool v483_t = 0;
-  uint64_t v486_at = 0;
+  bool v484_and = 0;
+  uint64_t v486_t = 0;
   bool v487_t = 0;
-  bool v488_and = 0;
-  uint64_t v490_t = 0;
-  bool v491_t = 0;
-  uint64_t v492_ite = 0;
-  uint32_t v499_ld = 0;
-  uint8_t *v500_p = 0;
-  uint32_t v501_bsw = 0;
-  uint64_t v502_t = 0;
-  uint64_t v505_at = 0;
-  bool v506_call = 0;
-  uint64_t v507_ite = 0;
-  uint64_t v508_call = 0;
-  uint64_t v509_call = 0;
+  uint64_t v488_ite = 0;
+  uint32_t v495_ld = 0;
+  uint8_t *v496_p = 0;
+  uint32_t v497_bsw = 0;
+  uint64_t v498_t = 0;
+  uint64_t v501_at = 0;
+  bool v502_call = 0;
+  uint64_t v503_ite = 0;
+  uint64_t v504_call = 0;
+  uint64_t v505_call = 0;
+  bool v507_t = 0;
   bool v511_t = 0;
+  bool v512_and = 0;
+  uint64_t v514_t = 0;
   bool v515_t = 0;
-  bool v516_and = 0;
-  uint64_t v518_t = 0;
-  bool v519_t = 0;
-  uint64_t v520_ite = 0;
-  uint32_t v527_ld = 0;
-  uint8_t *v528_p = 0;
-  uint32_t v529_bsw = 0;
-  uint64_t v530_t = 0;
-  uint64_t v533_n = 0;
-  bool v534_t = 0;
-  bool v535_and = 0;
+  uint64_t v516_ite = 0;
+  uint32_t v523_ld = 0;
+  uint8_t *v524_p = 0;
+  uint32_t v525_bsw = 0;
+  uint64_t v526_t = 0;
+  uint64_t v529_n = 0;
+  bool v530_t = 0;
+  bool v531_and = 0;
+  uint64_t v532_t = 0;
+  bool v533_t = 0;
+  bool v534_and = 0;
+  uint64_t v535_t = 0;
   uint64_t v536_t = 0;
   bool v537_t = 0;
-  bool v538_and = 0;
+  uint64_t v538_ite = 0;
   uint64_t v539_t = 0;
   uint64_t v540_t = 0;
-  bool v541_t = 0;
-  uint64_t v542_ite = 0;
-  uint64_t v543_t = 0;
-  uint64_t v544_t = 0;
-  uint64_t v545_x = 0;
-  bool v546_t = 0;
-  uint64_t v549_at = 0;
-  bool v550_t = 0;
-  bool v551_and = 0;
-  uint64_t v553_t = 0;
+  uint64_t v541_x = 0;
+  bool v542_t = 0;
+  uint64_t v553_at = 0;
   bool v554_t = 0;
-  uint64_t v555_ite = 0;
-  uint32_t v562_ld = 0;
-  uint8_t *v563_p = 0;
-  uint32_t v564_bsw = 0;
-  uint64_t v565_t = 0;
-  uint64_t v568_at = 0;
-  bool v569_call = 0;
-  uint64_t v570_ite = 0;
-  uint64_t v571_call = 0;
-  uint64_t v572_call = 0;
-  bool v574_t = 0;
+  bool v555_and = 0;
+  uint64_t v557_t = 0;
+  bool v558_t = 0;
+  uint64_t v559_ite = 0;
+  uint32_t v566_ld = 0;
+  uint8_t *v567_p = 0;
+  uint32_t v568_bsw = 0;
+  uint64_t v569_t = 0;
+  uint64_t v572_at = 0;
+  bool v573_call = 0;
+  uint64_t v574_ite = 0;
+  uint64_t v575_call = 0;
+  uint64_t v576_call = 0;
   bool v578_t = 0;
-  bool v579_and = 0;
-  uint64_t v581_t = 0;
   bool v582_t = 0;
-  uint64_t v583_ite = 0;
-  uint32_t v590_ld = 0;
-  uint8_t *v591_p = 0;
-  uint32_t v592_bsw = 0;
-  uint64_t v593_t = 0;
-  uint64_t v596_n = 0;
-  bool v597_t = 0;
-  bool v598_and = 0;
-  uint64_t v599_t = 0;
-  bool v600_t = 0;
-  bool v601_and = 0;
-  uint64_t v602_t = 0;
+  bool v583_and = 0;
+  uint64_t v585_t = 0;
+  bool v586_t = 0;
+  uint64_t v587_ite = 0;
+  uint32_t v594_ld = 0;
+  uint8_t *v595_p = 0;
+  uint32_t v596_bsw = 0;
+  uint64_t v597_t = 0;
+  uint64_t v600_n = 0;
+  bool v601_t = 0;
+  bool v602_and = 0;
   uint64_t v603_t = 0;
   bool v604_t = 0;
-  uint64_t v605_ite = 0;
+  bool v605_and = 0;
   uint64_t v606_t = 0;
   uint64_t v607_t = 0;
-  uint64_t v608_x = 0;
-  bool v609_t = 0;
-  uint64_t v612_at = 0;
+  bool v608_t = 0;
+  uint64_t v609_ite = 0;
+  uint64_t v610_t = 0;
+  uint64_t v611_t = 0;
+  uint64_t v612_x = 0;
   bool v613_t = 0;
-  bool v614_and = 0;
-  uint64_t v616_t = 0;
-  bool v617_t = 0;
-  uint64_t v618_ite = 0;
-  uint32_t v625_ld = 0;
-  uint8_t *v626_p = 0;
-  uint32_t v627_bsw = 0;
+  uint64_t v624_at = 0;
+  bool v625_t = 0;
+  bool v626_and = 0;
   uint64_t v628_t = 0;
-  uint64_t v631_at = 0;
-  bool v632_call = 0;
-  uint64_t v633_ite = 0;
-  uint64_t v634_call = 0;
-  uint64_t v635_call = 0;
-  bool v637_t = 0;
-  bool v641_t = 0;
-  bool v642_and = 0;
-  uint64_t v644_t = 0;
-  bool v645_t = 0;
-  uint64_t v646_ite = 0;
-  uint32_t v653_ld = 0;
-  uint8_t *v654_p = 0;
-  uint32_t v655_bsw = 0;
+  bool v629_t = 0;
+  uint64_t v630_ite = 0;
+  uint32_t v637_ld = 0;
+  uint8_t *v638_p = 0;
+  uint32_t v639_bsw = 0;
+  uint64_t v640_t = 0;
+  uint64_t v643_at = 0;
+  bool v644_call = 0;
+  uint64_t v645_ite = 0;
+  uint64_t v646_call = 0;
+  uint64_t v647_call = 0;
+  bool v649_t = 0;
+  bool v653_t = 0;
+  bool v654_and = 0;
   uint64_t v656_t = 0;
-  uint64_t v659_n = 0;
-  bool v660_t = 0;
-  bool v661_and = 0;
-  uint64_t v662_t = 0;
-  bool v663_t = 0;
-  bool v664_and = 0;
-  uint64_t v665_t = 0;
-  uint64_t v666_t = 0;
-  bool v667_t = 0;
-  uint64_t v668_ite = 0;
-  uint64_t v669_t = 0;
-  uint64_t v670_t = 0;
-  uint64_t v671_x = 0;
+  bool v657_t = 0;
+  uint64_t v658_ite = 0;
+  uint32_t v665_ld = 0;
+  uint8_t *v666_p = 0;
+  uint32_t v667_bsw = 0;
+  uint64_t v668_t = 0;
+  uint64_t v671_n = 0;
   bool v672_t = 0;
-  uint64_t v675_at = 0;
-  bool v676_t = 0;
-  bool v677_and = 0;
-  uint64_t v679_t = 0;
-  bool v680_t = 0;
-  uint64_t v681_ite = 0;
-  uint32_t v688_ld = 0;
-  uint8_t *v689_p = 0;
-  uint32_t v690_bsw = 0;
-  uint64_t v691_t = 0;
-  uint64_t v694_at = 0;
-  bool v695_call = 0;
-  uint64_t v696_ite = 0;
-  uint64_t v697_call = 0;
-  uint64_t v698_call = 0;
+  bool v673_and = 0;
+  uint64_t v674_t = 0;
+  bool v675_t = 0;
+  bool v676_and = 0;
+  uint64_t v677_t = 0;
+  uint64_t v678_t = 0;
+  bool v679_t = 0;
+  uint64_t v680_ite = 0;
+  uint64_t v681_t = 0;
+  uint64_t v682_t = 0;
+  uint64_t v683_x = 0;
+  bool v684_t = 0;
+  uint64_t v695_at = 0;
+  bool v696_t = 0;
+  bool v697_and = 0;
+  uint64_t v699_t = 0;
   bool v700_t = 0;
-  bool v704_t = 0;
-  bool v705_and = 0;
-  uint64_t v707_t = 0;
-  bool v708_t = 0;
-  uint64_t v709_ite = 0;
-  uint32_t v716_ld = 0;
-  uint8_t *v717_p = 0;
-  uint32_t v718_bsw = 0;
-  uint64_t v719_t = 0;
-  uint64_t v722_n = 0;
-  bool v723_t = 0;
-  bool v724_and = 0;
-  uint64_t v725_t = 0;
-  bool v726_t = 0;
-  bool v727_and = 0;
-  uint64_t v728_t = 0;
-  uint64_t v729_t = 0;
-  bool v730_t = 0;
-  uint64_t v731_ite = 0;
-  uint64_t v732_t = 0;
-  uint64_t v733_t = 0;
-  uint64_t v734_x = 0;
-  bool v735_t = 0;
-  uint64_t v738_at = 0;
-  bool v739_t = 0;
-  bool v740_and = 0;
-  uint64_t v742_t = 0;
+  uint64_t v701_ite = 0;
+  uint32_t v708_ld = 0;
+  uint8_t *v709_p = 0;
+  uint32_t v710_bsw = 0;
+  uint64_t v711_t = 0;
+  uint64_t v714_at = 0;
+  bool v715_call = 0;
+  uint64_t v716_ite = 0;
+  uint64_t v717_call = 0;
+  uint64_t v718_call = 0;
+  bool v720_t = 0;
+  bool v724_t = 0;
+  bool v725_and = 0;
+  uint64_t v727_t = 0;
+  bool v728_t = 0;
+  uint64_t v729_ite = 0;
+  uint32_t v736_ld = 0;
+  uint8_t *v737_p = 0;
+  uint32_t v738_bsw = 0;
+  uint64_t v739_t = 0;
+  uint64_t v742_n = 0;
   bool v743_t = 0;
-  uint64_t v744_ite = 0;
-  uint32_t v751_ld = 0;
-  uint8_t *v752_p = 0;
-  uint32_t v753_bsw = 0;
-  uint64_t v754_t = 0;
-  uint64_t v757_at = 0;
-  bool v758_t = 0;
-  uint64_t v759_ite = 0;
-  uint8_t v761_ld = 0;
-  uint64_t v762_t = 0;
-  uint64_t v766_n = 0;
+  bool v744_and = 0;
+  uint64_t v745_t = 0;
+  bool v746_t = 0;
+  bool v747_and = 0;
+  uint64_t v748_t = 0;
+  uint64_t v749_t = 0;
+  bool v750_t = 0;
+  uint64_t v751_ite = 0;
+  uint64_t v752_t = 0;
+  uint64_t v753_t = 0;
+  uint64_t v754_x = 0;
+  bool v755_t = 0;
+  uint64_t v766_at = 0;
   bool v767_t = 0;
-  bool v768_or = 0;
+  bool v768_and = 0;
   uint64_t v770_t = 0;
   bool v771_t = 0;
-  uint8_t *v775_p = 0;
-  bool v776_call = 0;
-  uint64_t v780_n = 0;
-  bool v781_t = 0;
-  bool v782_or = 0;
-  uint64_t v784_t = 0;
-  bool v785_t = 0;
-  uint8_t *v789_p = 0;
-  bool v790_call = 0;
-  uint64_t v794_n = 0;
+  uint64_t v772_ite = 0;
+  uint32_t v779_ld = 0;
+  uint8_t *v780_p = 0;
+  uint32_t v781_bsw = 0;
+  uint64_t v782_t = 0;
+  uint64_t v785_at = 0;
+  bool v786_call = 0;
+  uint64_t v787_ite = 0;
+  uint64_t v788_call = 0;
+  uint64_t v789_call = 0;
+  bool v791_t = 0;
   bool v795_t = 0;
-  bool v796_or = 0;
+  bool v796_and = 0;
   uint64_t v798_t = 0;
   bool v799_t = 0;
-  uint8_t *v803_p = 0;
-  bool v804_call = 0;
-  uint64_t v808_n = 0;
-  bool v809_t = 0;
-  bool v810_or = 0;
-  uint64_t v812_t = 0;
-  bool v813_t = 0;
-  uint8_t *v817_p = 0;
-  bool v818_call = 0;
-  uint64_t v822_n = 0;
-  bool v823_t = 0;
-  bool v824_or = 0;
-  uint64_t v826_t = 0;
-  bool v827_t = 0;
-  uint8_t *v831_p = 0;
-  bool v832_call = 0;
-  uint64_t v836_n = 0;
-  bool v837_t = 0;
-  bool v838_or = 0;
-  uint64_t v840_t = 0;
-  bool v841_t = 0;
-  uint8_t *v845_p = 0;
-  bool v846_call = 0;
-  uint64_t v850_n = 0;
-  bool v851_t = 0;
-  bool v852_or = 0;
-  uint64_t v854_t = 0;
-  bool v855_t = 0;
-  uint8_t *v859_p = 0;
-  bool v860_call = 0;
-  uint64_t v864_n = 0;
-  bool v865_t = 0;
-  bool v866_or = 0;
-  uint64_t v868_t = 0;
-  bool v869_t = 0;
-  uint8_t *v873_p = 0;
-  bool v874_call = 0;
-  uint64_t v878_n = 0;
-  bool v879_t = 0;
-  bool v880_or = 0;
-  uint64_t v882_t = 0;
-  bool v883_t = 0;
-  uint8_t *v887_p = 0;
-  bool v888_call = 0;
-  uint64_t v892_n = 0;
-  bool v893_t = 0;
-  bool v894_or = 0;
-  uint64_t v896_t = 0;
+  uint64_t v800_ite = 0;
+  uint32_t v807_ld = 0;
+  uint8_t *v808_p = 0;
+  uint32_t v809_bsw = 0;
+  uint64_t v810_t = 0;
+  uint64_t v813_n = 0;
+  bool v814_t = 0;
+  bool v815_and = 0;
+  uint64_t v816_t = 0;
+  bool v817_t = 0;
+  bool v818_and = 0;
+  uint64_t v819_t = 0;
+  uint64_t v820_t = 0;
+  bool v821_t = 0;
+  uint64_t v822_ite = 0;
+  uint64_t v823_t = 0;
+  uint64_t v824_t = 0;
+  uint64_t v825_x = 0;
+  bool v826_t = 0;
+  uint64_t v837_at = 0;
+  bool v838_t = 0;
+  bool v839_and = 0;
+  uint64_t v841_t = 0;
+  bool v842_t = 0;
+  uint64_t v843_ite = 0;
+  uint32_t v850_ld = 0;
+  uint8_t *v851_p = 0;
+  uint32_t v852_bsw = 0;
+  uint64_t v853_t = 0;
+  uint64_t v856_at = 0;
+  bool v857_t = 0;
+  uint64_t v858_ite = 0;
+  uint8_t v860_ld = 0;
+  uint64_t v861_t = 0;
+  uint64_t v865_n = 0;
+  bool v867_t = 0;
+  bool v868_or = 0;
+  uint64_t v870_t = 0;
+  bool v871_t = 0;
+  uint8_t *v875_p = 0;
+  bool v876_call = 0;
+  uint64_t v880_n = 0;
+  bool v882_t = 0;
+  bool v883_or = 0;
+  uint64_t v885_t = 0;
+  bool v886_t = 0;
+  uint8_t *v890_p = 0;
+  bool v891_call = 0;
+  uint64_t v895_n = 0;
   bool v897_t = 0;
-  uint8_t *v901_p = 0;
-  bool v902_call = 0;
-  { /* block inl_117_exit */
-    v120_t = UINT64_C(0) < v1_b_len;
-    if (v120_t) {
-      v123_ld = clv_ld8(((uint8_t *)v0_b));
-      v124_t = (uint64_t)v123_ld;
-      v121_ite = v124_t;
-    } else {
-      v121_ite = UINT64_C(0);
+  bool v898_or = 0;
+  uint64_t v900_t = 0;
+  bool v901_t = 0;
+  uint8_t *v905_p = 0;
+  bool v906_call = 0;
+  uint64_t v910_n = 0;
+  bool v912_t = 0;
+  bool v913_or = 0;
+  uint64_t v915_t = 0;
+  bool v916_t = 0;
+  uint8_t *v920_p = 0;
+  bool v921_call = 0;
+  uint64_t v925_n = 0;
+  bool v927_t = 0;
+  bool v928_or = 0;
+  uint64_t v930_t = 0;
+  bool v931_t = 0;
+  uint8_t *v935_p = 0;
+  bool v936_call = 0;
+  uint64_t v940_n = 0;
+  bool v942_t = 0;
+  bool v943_or = 0;
+  uint64_t v945_t = 0;
+  bool v946_t = 0;
+  uint8_t *v950_p = 0;
+  bool v951_call = 0;
+  uint64_t v955_n = 0;
+  bool v957_t = 0;
+  bool v958_or = 0;
+  uint64_t v960_t = 0;
+  bool v961_t = 0;
+  uint8_t *v965_p = 0;
+  bool v966_call = 0;
+  uint64_t v970_n = 0;
+  bool v972_t = 0;
+  bool v973_or = 0;
+  uint64_t v975_t = 0;
+  bool v976_t = 0;
+  uint8_t *v980_p = 0;
+  bool v981_call = 0;
+  uint64_t v985_n = 0;
+  bool v987_t = 0;
+  bool v988_or = 0;
+  uint64_t v990_t = 0;
+  bool v991_t = 0;
+  uint8_t *v995_p = 0;
+  bool v996_call = 0;
+  uint64_t v1000_n = 0;
+  bool v1002_t = 0;
+  bool v1003_or = 0;
+  uint64_t v1005_t = 0;
+  bool v1006_t = 0;
+  uint8_t *v1010_p = 0;
+  bool v1011_call = 0;
+  v3_fill = UINT64_C(0);
+  { /* block fill_end0 */
+    L1_fill1:; /* loop fill1 */
+    {
+      v4_t = v3_fill >= UINT64_C(128);
+      if (v4_t) goto L0_fill_end0;
+      clv_st64(v2_ki + (size_t)v3_fill * 8u, UINT64_C(0xffffffffffffff08));
+      v3_fill = v3_fill + UINT64_C(1);
+      goto L1_fill1;
     }
-    v3_call = v121_ite;
-    goto L0_inl_117_exit;
   }
-  L0_inl_117_exit:;
-  v4_t = v3_call != UINT64_C(20);
-  if (v4_t) {
-    v5_or = 1u;
+  L0_fill_end0:;
+  { /* block inl_136_exit */
+    v139_t = UINT64_C(0) < v1_b_len;
+    if (v139_t) {
+      v142_ld = clv_ld8(((uint8_t *)v0_b));
+      v143_t = (uint64_t)v142_ld;
+      v140_ite = v143_t;
+    } else {
+      v140_ite = UINT64_C(0);
+    }
+    v5_call = v140_ite;
+    goto L2_inl_136_exit;
+  }
+  L2_inl_136_exit:;
+  v6_t = v5_call != UINT64_C(20);
+  if (v6_t) {
+    v7_or = 1u;
   } else {
-    v6_t = v1_b_len < UINT64_C(17);
-    v5_or = v6_t;
+    v8_t = v1_b_len < UINT64_C(17);
+    v7_or = v8_t;
   }
-  if (v5_or) {
+  if (v7_or) {
     return UINT64_C(0xffffffffffffff04);
   }
-  { /* block inl_125_exit */
-    { /* block inl_132_exit */
-      v128_call = 0u;
-      goto L2_inl_132_exit;
+  { /* block inl_144_exit */
+    { /* block inl_151_exit */
+      v147_call = 0u;
+      goto L4_inl_151_exit;
     }
-    L2_inl_132_exit:;
-    if (v128_call) {
-      v129_ite = UINT64_C(17);
+    L4_inl_151_exit:;
+    if (v147_call) {
+      v148_ite = UINT64_C(17);
     } else {
-      { /* block inl_134_exit */
-        v137_t = UINT64_C(17) <= v1_b_len;
-        if (v137_t) {
-          v140_t = v1_b_len - UINT64_C(17);
-          v141_t = UINT64_C(4) <= v140_t;
-          v138_and = v141_t;
-        } else {
-          v138_and = 0u;
-        }
-        if (v138_and) {
-          v150_p = ((uint8_t *)v0_b) + 17u;
-          v149_ld = clv_ld32(v150_p);
-          v151_bsw = __builtin_bswap32(v149_ld);
-          v152_t = (uint64_t)v151_bsw;
-          v142_ite = v152_t;
-        } else {
-          v142_ite = UINT64_C(0);
-        }
-        v130_call = v142_ite;
-        goto L3_inl_134_exit;
-      }
-      L3_inl_134_exit:;
-      v155_n = v130_call;
       { /* block inl_153_exit */
         v156_t = UINT64_C(17) <= v1_b_len;
         if (v156_t) {
-          v158_t = v1_b_len - UINT64_C(17);
-          v159_t = UINT64_C(4) <= v158_t;
-          v157_and = v159_t;
+          v159_t = v1_b_len - UINT64_C(17);
+          v160_t = UINT64_C(4) <= v159_t;
+          v157_and = v160_t;
         } else {
           v157_and = 0u;
         }
         if (v157_and) {
-          v161_t = v1_b_len - UINT64_C(17);
-          v162_t = v161_t - UINT64_C(4);
-          v163_t = v155_n <= v162_t;
-          v160_and = v163_t;
+          v169_p = ((uint8_t *)v0_b) + 17u;
+          v168_ld = clv_ld32(v169_p);
+          v170_bsw = __builtin_bswap32(v168_ld);
+          v171_t = (uint64_t)v170_bsw;
+          v161_ite = v171_t;
         } else {
-          v160_and = 0u;
+          v161_ite = UINT64_C(0);
         }
-        if (v160_and) {
-          v166_t = UINT64_C(21) + v155_n;
-          v164_ite = v166_t;
-        } else {
-          v164_ite = UINT64_C(0xffffffffffffff04);
-        }
-        v131_call = v164_ite;
-        goto L4_inl_153_exit;
+        v149_call = v161_ite;
+        goto L5_inl_153_exit;
       }
-      L4_inl_153_exit:;
-      v129_ite = v131_call;
+      L5_inl_153_exit:;
+      v174_n = v149_call;
+      { /* block inl_172_exit */
+        v175_t = UINT64_C(17) <= v1_b_len;
+        if (v175_t) {
+          v177_t = v1_b_len - UINT64_C(17);
+          v178_t = UINT64_C(4) <= v177_t;
+          v176_and = v178_t;
+        } else {
+          v176_and = 0u;
+        }
+        if (v176_and) {
+          v180_t = v1_b_len - UINT64_C(17);
+          v181_t = v180_t - UINT64_C(4);
+          v182_t = v174_n <= v181_t;
+          v179_and = v182_t;
+        } else {
+          v179_and = 0u;
+        }
+        if (v179_and) {
+          v185_t = UINT64_C(21) + v174_n;
+          v183_ite = v185_t;
+        } else {
+          v183_ite = UINT64_C(0xffffffffffffff04);
+        }
+        v150_call = v183_ite;
+        goto L6_inl_172_exit;
+      }
+      L6_inl_172_exit:;
+      v148_ite = v150_call;
     }
-    v9_call = v129_ite;
-    goto L1_inl_125_exit;
+    v10_call = v148_ite;
+    goto L3_inl_144_exit;
   }
-  L1_inl_125_exit:;
-  v167_x = v9_call;
-  { /* block inl_167_exit */
-    v168_t = v167_x >= UINT64_C(0xffffffffffffff00);
-    v10_call = v168_t;
-    goto L5_inl_167_exit;
+  L3_inl_144_exit:;
+  v186_x = v10_call;
+  { /* block inl_186_exit */
+    v187_t = v186_x >= UINT64_C(0xffffffffffffff00);
+    v11_call = v187_t;
+    goto L7_inl_186_exit;
   }
-  L5_inl_167_exit:;
-  v7_at = UINT64_C(17);
-  v8_ok = 1u;
-  if (v10_call) {
+  L7_inl_186_exit:;
+  v9_at = UINT64_C(17);
+  if (v11_call) {
     return UINT64_C(0xffffffffffffff04);
   }
-  { /* block inl_169_exit */
-    v172_t = UINT64_C(17) <= v1_b_len;
-    if (v172_t) {
-      v175_t = v1_b_len - UINT64_C(17);
-      v176_t = UINT64_C(4) <= v175_t;
-      v173_and = v176_t;
-    } else {
-      v173_and = 0u;
-    }
-    if (v173_and) {
-      v185_p = ((uint8_t *)v0_b) + 17u;
-      v184_ld = clv_ld32(v185_p);
-      v186_bsw = __builtin_bswap32(v184_ld);
-      v187_t = (uint64_t)v186_bsw;
-      v177_ite = v187_t;
-    } else {
-      v177_ite = UINT64_C(0);
-    }
-    v11_call = v177_ite;
-    goto L6_inl_169_exit;
-  }
-  L6_inl_169_exit:;
-  clv_st64(v2_pos, UINT64_C(21));
-  clv_st64(v2_pos + 8u, v11_call);
-  v766_n = v11_call;
-  { /* block opt_inline_763_exit */
-    v767_t = UINT64_C(21) > v1_b_len;
-    if (v767_t) {
-      v768_or = 1u;
-    } else {
-      v770_t = v1_b_len - UINT64_C(21);
-      v771_t = v766_n > v770_t;
-      v768_or = v771_t;
-    }
-    if (v768_or) {
-      v17_call = 0u;
-      goto L7_opt_inline_763_exit;
-    }
-    v775_p = ((uint8_t *)v0_b) + 21u;
-    v776_call = clv_f239_ssh__wire__namesOk(v775_p, v766_n);
-    v17_call = v776_call;
-    goto L7_opt_inline_763_exit;
-  }
-  L7_opt_inline_763_exit:;
-  v18_t = !(uint32_t)v17_call;
-  if (v18_t) {
-    v8_ok = 0u;
-  }
-  v7_at = v9_call;
-  v190_at = v7_at;
   { /* block inl_188_exit */
-    { /* block inl_195_exit */
-      v196_t = v190_at >= UINT64_C(0xffffffffffffff00);
-      v191_call = v196_t;
-      goto L9_inl_195_exit;
-    }
-    L9_inl_195_exit:;
-    if (v191_call) {
-      v192_ite = v190_at;
-    } else {
-      { /* block inl_197_exit */
-        v200_t = v190_at <= v1_b_len;
-        if (v200_t) {
-          v203_t = v1_b_len - v190_at;
-          v204_t = UINT64_C(4) <= v203_t;
-          v201_and = v204_t;
-        } else {
-          v201_and = 0u;
-        }
-        if (v201_and) {
-          v213_p = ((uint8_t *)v0_b) + (size_t)v190_at;
-          v212_ld = clv_ld32(v213_p);
-          v214_bsw = __builtin_bswap32(v212_ld);
-          v215_t = (uint64_t)v214_bsw;
-          v205_ite = v215_t;
-        } else {
-          v205_ite = UINT64_C(0);
-        }
-        v193_call = v205_ite;
-        goto L10_inl_197_exit;
-      }
-      L10_inl_197_exit:;
-      v218_n = v193_call;
-      { /* block inl_216_exit */
-        v219_t = v190_at <= v1_b_len;
-        if (v219_t) {
-          v221_t = v1_b_len - v190_at;
-          v222_t = UINT64_C(4) <= v221_t;
-          v220_and = v222_t;
-        } else {
-          v220_and = 0u;
-        }
-        if (v220_and) {
-          v224_t = v1_b_len - v190_at;
-          v225_t = v224_t - UINT64_C(4);
-          v226_t = v218_n <= v225_t;
-          v223_and = v226_t;
-        } else {
-          v223_and = 0u;
-        }
-        if (v223_and) {
-          v228_t = v190_at + UINT64_C(4);
-          v229_t = v228_t + v218_n;
-          v227_ite = v229_t;
-        } else {
-          v227_ite = UINT64_C(0xffffffffffffff04);
-        }
-        v194_call = v227_ite;
-        goto L11_inl_216_exit;
-      }
-      L11_inl_216_exit:;
-      v192_ite = v194_call;
-    }
-    v19_call = v192_ite;
+    v12_call = UINT64_C(0);
     goto L8_inl_188_exit;
   }
   L8_inl_188_exit:;
-  v230_x = v19_call;
-  { /* block inl_230_exit */
-    v231_t = v230_x >= UINT64_C(0xffffffffffffff00);
-    v20_call = v231_t;
-    goto L12_inl_230_exit;
-  }
-  L12_inl_230_exit:;
-  if (v20_call) {
+  v13_t = v12_call > UINT64_C(112);
+  if (v13_t) {
     return UINT64_C(0xffffffffffffff04);
   }
-  v234_at = v7_at;
-  { /* block inl_232_exit */
-    v235_t = v234_at <= v1_b_len;
-    if (v235_t) {
-      v238_t = v1_b_len - v234_at;
-      v239_t = UINT64_C(4) <= v238_t;
-      v236_and = v239_t;
+  { /* block inl_196_exit */
+    v199_t = UINT64_C(17) <= v1_b_len;
+    if (v199_t) {
+      v202_t = v1_b_len - UINT64_C(17);
+      v203_t = UINT64_C(4) <= v202_t;
+      v200_and = v203_t;
     } else {
-      v236_and = 0u;
+      v200_and = 0u;
     }
-    if (v236_and) {
-      v248_p = ((uint8_t *)v0_b) + (size_t)v234_at;
-      v247_ld = clv_ld32(v248_p);
-      v249_bsw = __builtin_bswap32(v247_ld);
-      v250_t = (uint64_t)v249_bsw;
-      v240_ite = v250_t;
+    if (v200_and) {
+      v212_p = ((uint8_t *)v0_b) + 17u;
+      v211_ld = clv_ld32(v212_p);
+      v213_bsw = __builtin_bswap32(v211_ld);
+      v214_t = (uint64_t)v213_bsw;
+      v204_ite = v214_t;
     } else {
-      v240_ite = UINT64_C(0);
+      v204_ite = UINT64_C(0);
     }
-    v21_call = v240_ite;
-    goto L13_inl_232_exit;
+    v15_call = v204_ite;
+    goto L9_inl_196_exit;
   }
-  L13_inl_232_exit:;
-  v23_t = v7_at + UINT64_C(4);
-  clv_st64(v2_pos + 24u, v21_call);
-  clv_st64(v2_pos + 16u, v23_t);
-  v26_t = v7_at + UINT64_C(4);
-  v780_n = v21_call;
-  { /* block opt_inline_777_exit */
-    v781_t = v26_t > v1_b_len;
-    if (v781_t) {
-      v782_or = 1u;
+  L9_inl_196_exit:;
+  v19_p = v2_ki + (size_t)v12_call * 8u;
+  v865_n = v15_call;
+  { /* block opt_inline_862_exit */
+    v867_t = UINT64_C(21) > v1_b_len;
+    if (v867_t) {
+      v868_or = 1u;
     } else {
-      v784_t = v1_b_len - v26_t;
-      v785_t = v780_n > v784_t;
-      v782_or = v785_t;
+      v870_t = v1_b_len - UINT64_C(21);
+      v871_t = v865_n > v870_t;
+      v868_or = v871_t;
     }
-    if (v782_or) {
-      v27_call = 0u;
-      goto L14_opt_inline_777_exit;
+    if (v868_or) {
+      v20_call = 0u;
+      goto L10_opt_inline_862_exit;
     }
-    v789_p = ((uint8_t *)v0_b) + (size_t)v26_t;
-    v790_call = clv_f239_ssh__wire__namesOk(v789_p, v780_n);
-    v27_call = v790_call;
-    goto L14_opt_inline_777_exit;
+    v875_p = ((uint8_t *)v0_b) + 21u;
+    v876_call = clv_f240_ssh__wire__scanNames(v875_p, v865_n, v19_p);
+    v20_call = v876_call;
+    goto L10_opt_inline_862_exit;
   }
-  L14_opt_inline_777_exit:;
-  v28_t = !(uint32_t)v27_call;
-  if (v28_t) {
-    v8_ok = 0u;
-  }
-  v7_at = v19_call;
-  v253_at = v7_at;
-  { /* block inl_251_exit */
-    { /* block inl_258_exit */
-      v259_t = v253_at >= UINT64_C(0xffffffffffffff00);
-      v254_call = v259_t;
-      goto L16_inl_258_exit;
-    }
-    L16_inl_258_exit:;
-    if (v254_call) {
-      v255_ite = v253_at;
-    } else {
-      { /* block inl_260_exit */
-        v263_t = v253_at <= v1_b_len;
-        if (v263_t) {
-          v266_t = v1_b_len - v253_at;
-          v267_t = UINT64_C(4) <= v266_t;
-          v264_and = v267_t;
-        } else {
-          v264_and = 0u;
-        }
-        if (v264_and) {
-          v276_p = ((uint8_t *)v0_b) + (size_t)v253_at;
-          v275_ld = clv_ld32(v276_p);
-          v277_bsw = __builtin_bswap32(v275_ld);
-          v278_t = (uint64_t)v277_bsw;
-          v268_ite = v278_t;
-        } else {
-          v268_ite = UINT64_C(0);
-        }
-        v256_call = v268_ite;
-        goto L17_inl_260_exit;
-      }
-      L17_inl_260_exit:;
-      v281_n = v256_call;
-      { /* block inl_279_exit */
-        v282_t = v253_at <= v1_b_len;
-        if (v282_t) {
-          v284_t = v1_b_len - v253_at;
-          v285_t = UINT64_C(4) <= v284_t;
-          v283_and = v285_t;
-        } else {
-          v283_and = 0u;
-        }
-        if (v283_and) {
-          v287_t = v1_b_len - v253_at;
-          v288_t = v287_t - UINT64_C(4);
-          v289_t = v281_n <= v288_t;
-          v286_and = v289_t;
-        } else {
-          v286_and = 0u;
-        }
-        if (v286_and) {
-          v291_t = v253_at + UINT64_C(4);
-          v292_t = v291_t + v281_n;
-          v290_ite = v292_t;
-        } else {
-          v290_ite = UINT64_C(0xffffffffffffff04);
-        }
-        v257_call = v290_ite;
-        goto L18_inl_279_exit;
-      }
-      L18_inl_279_exit:;
-      v255_ite = v257_call;
-    }
-    v29_call = v255_ite;
-    goto L15_inl_251_exit;
-  }
-  L15_inl_251_exit:;
-  v293_x = v29_call;
-  { /* block inl_293_exit */
-    v294_t = v293_x >= UINT64_C(0xffffffffffffff00);
-    v30_call = v294_t;
-    goto L19_inl_293_exit;
-  }
-  L19_inl_293_exit:;
-  if (v30_call) {
+  L10_opt_inline_862_exit:;
+  v21_t = !(uint32_t)v20_call;
+  if (v21_t) {
     return UINT64_C(0xffffffffffffff04);
   }
-  v297_at = v7_at;
-  { /* block inl_295_exit */
-    v298_t = v297_at <= v1_b_len;
-    if (v298_t) {
-      v301_t = v1_b_len - v297_at;
-      v302_t = UINT64_C(4) <= v301_t;
-      v299_and = v302_t;
+  v9_at = v10_call;
+  v217_at = v9_at;
+  { /* block inl_215_exit */
+    { /* block inl_222_exit */
+      v223_t = v217_at >= UINT64_C(0xffffffffffffff00);
+      v218_call = v223_t;
+      goto L12_inl_222_exit;
+    }
+    L12_inl_222_exit:;
+    if (v218_call) {
+      v219_ite = v217_at;
     } else {
-      v299_and = 0u;
-    }
-    if (v299_and) {
-      v311_p = ((uint8_t *)v0_b) + (size_t)v297_at;
-      v310_ld = clv_ld32(v311_p);
-      v312_bsw = __builtin_bswap32(v310_ld);
-      v313_t = (uint64_t)v312_bsw;
-      v303_ite = v313_t;
-    } else {
-      v303_ite = UINT64_C(0);
-    }
-    v31_call = v303_ite;
-    goto L20_inl_295_exit;
-  }
-  L20_inl_295_exit:;
-  v33_t = v7_at + UINT64_C(4);
-  clv_st64(v2_pos + 40u, v31_call);
-  clv_st64(v2_pos + 32u, v33_t);
-  v36_t = v7_at + UINT64_C(4);
-  v794_n = v31_call;
-  { /* block opt_inline_791_exit */
-    v795_t = v36_t > v1_b_len;
-    if (v795_t) {
-      v796_or = 1u;
-    } else {
-      v798_t = v1_b_len - v36_t;
-      v799_t = v794_n > v798_t;
-      v796_or = v799_t;
-    }
-    if (v796_or) {
-      v37_call = 0u;
-      goto L21_opt_inline_791_exit;
-    }
-    v803_p = ((uint8_t *)v0_b) + (size_t)v36_t;
-    v804_call = clv_f239_ssh__wire__namesOk(v803_p, v794_n);
-    v37_call = v804_call;
-    goto L21_opt_inline_791_exit;
-  }
-  L21_opt_inline_791_exit:;
-  v38_t = !(uint32_t)v37_call;
-  if (v38_t) {
-    v8_ok = 0u;
-  }
-  v7_at = v29_call;
-  v316_at = v7_at;
-  { /* block inl_314_exit */
-    { /* block inl_321_exit */
-      v322_t = v316_at >= UINT64_C(0xffffffffffffff00);
-      v317_call = v322_t;
-      goto L23_inl_321_exit;
-    }
-    L23_inl_321_exit:;
-    if (v317_call) {
-      v318_ite = v316_at;
-    } else {
-      { /* block inl_323_exit */
-        v326_t = v316_at <= v1_b_len;
-        if (v326_t) {
-          v329_t = v1_b_len - v316_at;
-          v330_t = UINT64_C(4) <= v329_t;
-          v327_and = v330_t;
+      { /* block inl_224_exit */
+        v227_t = v217_at <= v1_b_len;
+        if (v227_t) {
+          v230_t = v1_b_len - v217_at;
+          v231_t = UINT64_C(4) <= v230_t;
+          v228_and = v231_t;
         } else {
-          v327_and = 0u;
+          v228_and = 0u;
         }
-        if (v327_and) {
-          v339_p = ((uint8_t *)v0_b) + (size_t)v316_at;
-          v338_ld = clv_ld32(v339_p);
-          v340_bsw = __builtin_bswap32(v338_ld);
-          v341_t = (uint64_t)v340_bsw;
-          v331_ite = v341_t;
+        if (v228_and) {
+          v240_p = ((uint8_t *)v0_b) + (size_t)v217_at;
+          v239_ld = clv_ld32(v240_p);
+          v241_bsw = __builtin_bswap32(v239_ld);
+          v242_t = (uint64_t)v241_bsw;
+          v232_ite = v242_t;
         } else {
-          v331_ite = UINT64_C(0);
+          v232_ite = UINT64_C(0);
         }
-        v319_call = v331_ite;
-        goto L24_inl_323_exit;
+        v220_call = v232_ite;
+        goto L13_inl_224_exit;
       }
-      L24_inl_323_exit:;
-      v344_n = v319_call;
-      { /* block inl_342_exit */
-        v345_t = v316_at <= v1_b_len;
-        if (v345_t) {
-          v347_t = v1_b_len - v316_at;
-          v348_t = UINT64_C(4) <= v347_t;
-          v346_and = v348_t;
+      L13_inl_224_exit:;
+      v245_n = v220_call;
+      { /* block inl_243_exit */
+        v246_t = v217_at <= v1_b_len;
+        if (v246_t) {
+          v248_t = v1_b_len - v217_at;
+          v249_t = UINT64_C(4) <= v248_t;
+          v247_and = v249_t;
         } else {
-          v346_and = 0u;
+          v247_and = 0u;
         }
-        if (v346_and) {
-          v350_t = v1_b_len - v316_at;
-          v351_t = v350_t - UINT64_C(4);
-          v352_t = v344_n <= v351_t;
-          v349_and = v352_t;
+        if (v247_and) {
+          v251_t = v1_b_len - v217_at;
+          v252_t = v251_t - UINT64_C(4);
+          v253_t = v245_n <= v252_t;
+          v250_and = v253_t;
         } else {
-          v349_and = 0u;
+          v250_and = 0u;
         }
-        if (v349_and) {
-          v354_t = v316_at + UINT64_C(4);
-          v355_t = v354_t + v344_n;
-          v353_ite = v355_t;
+        if (v250_and) {
+          v255_t = v217_at + UINT64_C(4);
+          v256_t = v255_t + v245_n;
+          v254_ite = v256_t;
         } else {
-          v353_ite = UINT64_C(0xffffffffffffff04);
+          v254_ite = UINT64_C(0xffffffffffffff04);
         }
-        v320_call = v353_ite;
-        goto L25_inl_342_exit;
+        v221_call = v254_ite;
+        goto L14_inl_243_exit;
       }
-      L25_inl_342_exit:;
-      v318_ite = v320_call;
+      L14_inl_243_exit:;
+      v219_ite = v221_call;
     }
-    v39_call = v318_ite;
-    goto L22_inl_314_exit;
+    v22_call = v219_ite;
+    goto L11_inl_215_exit;
   }
-  L22_inl_314_exit:;
-  v356_x = v39_call;
-  { /* block inl_356_exit */
-    v357_t = v356_x >= UINT64_C(0xffffffffffffff00);
-    v40_call = v357_t;
-    goto L26_inl_356_exit;
+  L11_inl_215_exit:;
+  v257_x = v22_call;
+  { /* block inl_257_exit */
+    v258_t = v257_x >= UINT64_C(0xffffffffffffff00);
+    v23_call = v258_t;
+    goto L15_inl_257_exit;
   }
-  L26_inl_356_exit:;
-  if (v40_call) {
+  L15_inl_257_exit:;
+  if (v23_call) {
     return UINT64_C(0xffffffffffffff04);
   }
-  v360_at = v7_at;
-  { /* block inl_358_exit */
-    v361_t = v360_at <= v1_b_len;
-    if (v361_t) {
-      v364_t = v1_b_len - v360_at;
-      v365_t = UINT64_C(4) <= v364_t;
-      v362_and = v365_t;
-    } else {
-      v362_and = 0u;
-    }
-    if (v362_and) {
-      v374_p = ((uint8_t *)v0_b) + (size_t)v360_at;
-      v373_ld = clv_ld32(v374_p);
-      v375_bsw = __builtin_bswap32(v373_ld);
-      v376_t = (uint64_t)v375_bsw;
-      v366_ite = v376_t;
-    } else {
-      v366_ite = UINT64_C(0);
-    }
-    v41_call = v366_ite;
-    goto L27_inl_358_exit;
+  { /* block inl_259_exit */
+    v24_call = UINT64_C(16);
+    goto L16_inl_259_exit;
   }
-  L27_inl_358_exit:;
-  v43_t = v7_at + UINT64_C(4);
-  clv_st64(v2_pos + 56u, v41_call);
-  clv_st64(v2_pos + 48u, v43_t);
-  v46_t = v7_at + UINT64_C(4);
-  v808_n = v41_call;
-  { /* block opt_inline_805_exit */
-    v809_t = v46_t > v1_b_len;
-    if (v809_t) {
-      v810_or = 1u;
-    } else {
-      v812_t = v1_b_len - v46_t;
-      v813_t = v808_n > v812_t;
-      v810_or = v813_t;
-    }
-    if (v810_or) {
-      v47_call = 0u;
-      goto L28_opt_inline_805_exit;
-    }
-    v817_p = ((uint8_t *)v0_b) + (size_t)v46_t;
-    v818_call = clv_f239_ssh__wire__namesOk(v817_p, v808_n);
-    v47_call = v818_call;
-    goto L28_opt_inline_805_exit;
-  }
-  L28_opt_inline_805_exit:;
-  v48_t = !(uint32_t)v47_call;
-  if (v48_t) {
-    v8_ok = 0u;
-  }
-  v7_at = v39_call;
-  v379_at = v7_at;
-  { /* block inl_377_exit */
-    { /* block inl_384_exit */
-      v385_t = v379_at >= UINT64_C(0xffffffffffffff00);
-      v380_call = v385_t;
-      goto L30_inl_384_exit;
-    }
-    L30_inl_384_exit:;
-    if (v380_call) {
-      v381_ite = v379_at;
-    } else {
-      { /* block inl_386_exit */
-        v389_t = v379_at <= v1_b_len;
-        if (v389_t) {
-          v392_t = v1_b_len - v379_at;
-          v393_t = UINT64_C(4) <= v392_t;
-          v390_and = v393_t;
-        } else {
-          v390_and = 0u;
-        }
-        if (v390_and) {
-          v402_p = ((uint8_t *)v0_b) + (size_t)v379_at;
-          v401_ld = clv_ld32(v402_p);
-          v403_bsw = __builtin_bswap32(v401_ld);
-          v404_t = (uint64_t)v403_bsw;
-          v394_ite = v404_t;
-        } else {
-          v394_ite = UINT64_C(0);
-        }
-        v382_call = v394_ite;
-        goto L31_inl_386_exit;
-      }
-      L31_inl_386_exit:;
-      v407_n = v382_call;
-      { /* block inl_405_exit */
-        v408_t = v379_at <= v1_b_len;
-        if (v408_t) {
-          v410_t = v1_b_len - v379_at;
-          v411_t = UINT64_C(4) <= v410_t;
-          v409_and = v411_t;
-        } else {
-          v409_and = 0u;
-        }
-        if (v409_and) {
-          v413_t = v1_b_len - v379_at;
-          v414_t = v413_t - UINT64_C(4);
-          v415_t = v407_n <= v414_t;
-          v412_and = v415_t;
-        } else {
-          v412_and = 0u;
-        }
-        if (v412_and) {
-          v417_t = v379_at + UINT64_C(4);
-          v418_t = v417_t + v407_n;
-          v416_ite = v418_t;
-        } else {
-          v416_ite = UINT64_C(0xffffffffffffff04);
-        }
-        v383_call = v416_ite;
-        goto L32_inl_405_exit;
-      }
-      L32_inl_405_exit:;
-      v381_ite = v383_call;
-    }
-    v49_call = v381_ite;
-    goto L29_inl_377_exit;
-  }
-  L29_inl_377_exit:;
-  v419_x = v49_call;
-  { /* block inl_419_exit */
-    v420_t = v419_x >= UINT64_C(0xffffffffffffff00);
-    v50_call = v420_t;
-    goto L33_inl_419_exit;
-  }
-  L33_inl_419_exit:;
-  if (v50_call) {
+  L16_inl_259_exit:;
+  v25_t = v24_call > UINT64_C(112);
+  if (v25_t) {
     return UINT64_C(0xffffffffffffff04);
   }
-  v423_at = v7_at;
-  { /* block inl_421_exit */
-    v424_t = v423_at <= v1_b_len;
-    if (v424_t) {
-      v427_t = v1_b_len - v423_at;
-      v428_t = UINT64_C(4) <= v427_t;
-      v425_and = v428_t;
+  v269_at = v9_at;
+  { /* block inl_267_exit */
+    v270_t = v269_at <= v1_b_len;
+    if (v270_t) {
+      v273_t = v1_b_len - v269_at;
+      v274_t = UINT64_C(4) <= v273_t;
+      v271_and = v274_t;
     } else {
-      v425_and = 0u;
+      v271_and = 0u;
     }
-    if (v425_and) {
-      v437_p = ((uint8_t *)v0_b) + (size_t)v423_at;
-      v436_ld = clv_ld32(v437_p);
-      v438_bsw = __builtin_bswap32(v436_ld);
-      v439_t = (uint64_t)v438_bsw;
-      v429_ite = v439_t;
+    if (v271_and) {
+      v283_p = ((uint8_t *)v0_b) + (size_t)v269_at;
+      v282_ld = clv_ld32(v283_p);
+      v284_bsw = __builtin_bswap32(v282_ld);
+      v285_t = (uint64_t)v284_bsw;
+      v275_ite = v285_t;
     } else {
-      v429_ite = UINT64_C(0);
+      v275_ite = UINT64_C(0);
     }
-    v51_call = v429_ite;
-    goto L34_inl_421_exit;
+    v27_call = v275_ite;
+    goto L17_inl_267_exit;
   }
-  L34_inl_421_exit:;
-  v53_t = v7_at + UINT64_C(4);
-  clv_st64(v2_pos + 72u, v51_call);
-  clv_st64(v2_pos + 64u, v53_t);
-  v56_t = v7_at + UINT64_C(4);
-  v822_n = v51_call;
-  { /* block opt_inline_819_exit */
-    v823_t = v56_t > v1_b_len;
-    if (v823_t) {
-      v824_or = 1u;
+  L17_inl_267_exit:;
+  v26_t = v9_at + UINT64_C(4);
+  v31_p = v2_ki + (size_t)v24_call * 8u;
+  v880_n = v27_call;
+  { /* block opt_inline_877_exit */
+    v882_t = v26_t > v1_b_len;
+    if (v882_t) {
+      v883_or = 1u;
     } else {
-      v826_t = v1_b_len - v56_t;
-      v827_t = v822_n > v826_t;
-      v824_or = v827_t;
+      v885_t = v1_b_len - v26_t;
+      v886_t = v880_n > v885_t;
+      v883_or = v886_t;
     }
-    if (v824_or) {
-      v57_call = 0u;
-      goto L35_opt_inline_819_exit;
+    if (v883_or) {
+      v32_call = 0u;
+      goto L18_opt_inline_877_exit;
     }
-    v831_p = ((uint8_t *)v0_b) + (size_t)v56_t;
-    v832_call = clv_f239_ssh__wire__namesOk(v831_p, v822_n);
-    v57_call = v832_call;
-    goto L35_opt_inline_819_exit;
+    v890_p = ((uint8_t *)v0_b) + (size_t)v26_t;
+    v891_call = clv_f240_ssh__wire__scanNames(v890_p, v880_n, v31_p);
+    v32_call = v891_call;
+    goto L18_opt_inline_877_exit;
   }
-  L35_opt_inline_819_exit:;
-  v58_t = !(uint32_t)v57_call;
-  if (v58_t) {
-    v8_ok = 0u;
-  }
-  v7_at = v49_call;
-  v442_at = v7_at;
-  { /* block inl_440_exit */
-    { /* block inl_447_exit */
-      v448_t = v442_at >= UINT64_C(0xffffffffffffff00);
-      v443_call = v448_t;
-      goto L37_inl_447_exit;
-    }
-    L37_inl_447_exit:;
-    if (v443_call) {
-      v444_ite = v442_at;
-    } else {
-      { /* block inl_449_exit */
-        v452_t = v442_at <= v1_b_len;
-        if (v452_t) {
-          v455_t = v1_b_len - v442_at;
-          v456_t = UINT64_C(4) <= v455_t;
-          v453_and = v456_t;
-        } else {
-          v453_and = 0u;
-        }
-        if (v453_and) {
-          v465_p = ((uint8_t *)v0_b) + (size_t)v442_at;
-          v464_ld = clv_ld32(v465_p);
-          v466_bsw = __builtin_bswap32(v464_ld);
-          v467_t = (uint64_t)v466_bsw;
-          v457_ite = v467_t;
-        } else {
-          v457_ite = UINT64_C(0);
-        }
-        v445_call = v457_ite;
-        goto L38_inl_449_exit;
-      }
-      L38_inl_449_exit:;
-      v470_n = v445_call;
-      { /* block inl_468_exit */
-        v471_t = v442_at <= v1_b_len;
-        if (v471_t) {
-          v473_t = v1_b_len - v442_at;
-          v474_t = UINT64_C(4) <= v473_t;
-          v472_and = v474_t;
-        } else {
-          v472_and = 0u;
-        }
-        if (v472_and) {
-          v476_t = v1_b_len - v442_at;
-          v477_t = v476_t - UINT64_C(4);
-          v478_t = v470_n <= v477_t;
-          v475_and = v478_t;
-        } else {
-          v475_and = 0u;
-        }
-        if (v475_and) {
-          v480_t = v442_at + UINT64_C(4);
-          v481_t = v480_t + v470_n;
-          v479_ite = v481_t;
-        } else {
-          v479_ite = UINT64_C(0xffffffffffffff04);
-        }
-        v446_call = v479_ite;
-        goto L39_inl_468_exit;
-      }
-      L39_inl_468_exit:;
-      v444_ite = v446_call;
-    }
-    v59_call = v444_ite;
-    goto L36_inl_440_exit;
-  }
-  L36_inl_440_exit:;
-  v482_x = v59_call;
-  { /* block inl_482_exit */
-    v483_t = v482_x >= UINT64_C(0xffffffffffffff00);
-    v60_call = v483_t;
-    goto L40_inl_482_exit;
-  }
-  L40_inl_482_exit:;
-  if (v60_call) {
+  L18_opt_inline_877_exit:;
+  v33_t = !(uint32_t)v32_call;
+  if (v33_t) {
     return UINT64_C(0xffffffffffffff04);
   }
-  v486_at = v7_at;
-  { /* block inl_484_exit */
-    v487_t = v486_at <= v1_b_len;
-    if (v487_t) {
-      v490_t = v1_b_len - v486_at;
-      v491_t = UINT64_C(4) <= v490_t;
-      v488_and = v491_t;
+  v9_at = v22_call;
+  v288_at = v9_at;
+  { /* block inl_286_exit */
+    { /* block inl_293_exit */
+      v294_t = v288_at >= UINT64_C(0xffffffffffffff00);
+      v289_call = v294_t;
+      goto L20_inl_293_exit;
+    }
+    L20_inl_293_exit:;
+    if (v289_call) {
+      v290_ite = v288_at;
     } else {
-      v488_and = 0u;
-    }
-    if (v488_and) {
-      v500_p = ((uint8_t *)v0_b) + (size_t)v486_at;
-      v499_ld = clv_ld32(v500_p);
-      v501_bsw = __builtin_bswap32(v499_ld);
-      v502_t = (uint64_t)v501_bsw;
-      v492_ite = v502_t;
-    } else {
-      v492_ite = UINT64_C(0);
-    }
-    v61_call = v492_ite;
-    goto L41_inl_484_exit;
-  }
-  L41_inl_484_exit:;
-  v63_t = v7_at + UINT64_C(4);
-  clv_st64(v2_pos + 88u, v61_call);
-  clv_st64(v2_pos + 80u, v63_t);
-  v66_t = v7_at + UINT64_C(4);
-  v836_n = v61_call;
-  { /* block opt_inline_833_exit */
-    v837_t = v66_t > v1_b_len;
-    if (v837_t) {
-      v838_or = 1u;
-    } else {
-      v840_t = v1_b_len - v66_t;
-      v841_t = v836_n > v840_t;
-      v838_or = v841_t;
-    }
-    if (v838_or) {
-      v67_call = 0u;
-      goto L42_opt_inline_833_exit;
-    }
-    v845_p = ((uint8_t *)v0_b) + (size_t)v66_t;
-    v846_call = clv_f239_ssh__wire__namesOk(v845_p, v836_n);
-    v67_call = v846_call;
-    goto L42_opt_inline_833_exit;
-  }
-  L42_opt_inline_833_exit:;
-  v68_t = !(uint32_t)v67_call;
-  if (v68_t) {
-    v8_ok = 0u;
-  }
-  v7_at = v59_call;
-  v505_at = v7_at;
-  { /* block inl_503_exit */
-    { /* block inl_510_exit */
-      v511_t = v505_at >= UINT64_C(0xffffffffffffff00);
-      v506_call = v511_t;
-      goto L44_inl_510_exit;
-    }
-    L44_inl_510_exit:;
-    if (v506_call) {
-      v507_ite = v505_at;
-    } else {
-      { /* block inl_512_exit */
-        v515_t = v505_at <= v1_b_len;
-        if (v515_t) {
-          v518_t = v1_b_len - v505_at;
-          v519_t = UINT64_C(4) <= v518_t;
-          v516_and = v519_t;
+      { /* block inl_295_exit */
+        v298_t = v288_at <= v1_b_len;
+        if (v298_t) {
+          v301_t = v1_b_len - v288_at;
+          v302_t = UINT64_C(4) <= v301_t;
+          v299_and = v302_t;
         } else {
-          v516_and = 0u;
+          v299_and = 0u;
         }
-        if (v516_and) {
-          v528_p = ((uint8_t *)v0_b) + (size_t)v505_at;
-          v527_ld = clv_ld32(v528_p);
-          v529_bsw = __builtin_bswap32(v527_ld);
-          v530_t = (uint64_t)v529_bsw;
-          v520_ite = v530_t;
+        if (v299_and) {
+          v311_p = ((uint8_t *)v0_b) + (size_t)v288_at;
+          v310_ld = clv_ld32(v311_p);
+          v312_bsw = __builtin_bswap32(v310_ld);
+          v313_t = (uint64_t)v312_bsw;
+          v303_ite = v313_t;
         } else {
-          v520_ite = UINT64_C(0);
+          v303_ite = UINT64_C(0);
         }
-        v508_call = v520_ite;
-        goto L45_inl_512_exit;
+        v291_call = v303_ite;
+        goto L21_inl_295_exit;
       }
-      L45_inl_512_exit:;
-      v533_n = v508_call;
-      { /* block inl_531_exit */
-        v534_t = v505_at <= v1_b_len;
-        if (v534_t) {
-          v536_t = v1_b_len - v505_at;
-          v537_t = UINT64_C(4) <= v536_t;
-          v535_and = v537_t;
+      L21_inl_295_exit:;
+      v316_n = v291_call;
+      { /* block inl_314_exit */
+        v317_t = v288_at <= v1_b_len;
+        if (v317_t) {
+          v319_t = v1_b_len - v288_at;
+          v320_t = UINT64_C(4) <= v319_t;
+          v318_and = v320_t;
         } else {
-          v535_and = 0u;
+          v318_and = 0u;
         }
-        if (v535_and) {
-          v539_t = v1_b_len - v505_at;
-          v540_t = v539_t - UINT64_C(4);
-          v541_t = v533_n <= v540_t;
-          v538_and = v541_t;
+        if (v318_and) {
+          v322_t = v1_b_len - v288_at;
+          v323_t = v322_t - UINT64_C(4);
+          v324_t = v316_n <= v323_t;
+          v321_and = v324_t;
         } else {
-          v538_and = 0u;
+          v321_and = 0u;
         }
-        if (v538_and) {
-          v543_t = v505_at + UINT64_C(4);
-          v544_t = v543_t + v533_n;
-          v542_ite = v544_t;
+        if (v321_and) {
+          v326_t = v288_at + UINT64_C(4);
+          v327_t = v326_t + v316_n;
+          v325_ite = v327_t;
         } else {
-          v542_ite = UINT64_C(0xffffffffffffff04);
+          v325_ite = UINT64_C(0xffffffffffffff04);
         }
-        v509_call = v542_ite;
-        goto L46_inl_531_exit;
+        v292_call = v325_ite;
+        goto L22_inl_314_exit;
       }
-      L46_inl_531_exit:;
-      v507_ite = v509_call;
+      L22_inl_314_exit:;
+      v290_ite = v292_call;
     }
-    v69_call = v507_ite;
-    goto L43_inl_503_exit;
+    v34_call = v290_ite;
+    goto L19_inl_286_exit;
   }
-  L43_inl_503_exit:;
-  v545_x = v69_call;
-  { /* block inl_545_exit */
-    v546_t = v545_x >= UINT64_C(0xffffffffffffff00);
-    v70_call = v546_t;
-    goto L47_inl_545_exit;
+  L19_inl_286_exit:;
+  v328_x = v34_call;
+  { /* block inl_328_exit */
+    v329_t = v328_x >= UINT64_C(0xffffffffffffff00);
+    v35_call = v329_t;
+    goto L23_inl_328_exit;
   }
-  L47_inl_545_exit:;
-  if (v70_call) {
+  L23_inl_328_exit:;
+  if (v35_call) {
     return UINT64_C(0xffffffffffffff04);
   }
-  v549_at = v7_at;
-  { /* block inl_547_exit */
-    v550_t = v549_at <= v1_b_len;
-    if (v550_t) {
-      v553_t = v1_b_len - v549_at;
-      v554_t = UINT64_C(4) <= v553_t;
-      v551_and = v554_t;
-    } else {
-      v551_and = 0u;
-    }
-    if (v551_and) {
-      v563_p = ((uint8_t *)v0_b) + (size_t)v549_at;
-      v562_ld = clv_ld32(v563_p);
-      v564_bsw = __builtin_bswap32(v562_ld);
-      v565_t = (uint64_t)v564_bsw;
-      v555_ite = v565_t;
-    } else {
-      v555_ite = UINT64_C(0);
-    }
-    v71_call = v555_ite;
-    goto L48_inl_547_exit;
+  { /* block inl_330_exit */
+    v36_call = UINT64_C(32);
+    goto L24_inl_330_exit;
   }
-  L48_inl_547_exit:;
-  v73_t = v7_at + UINT64_C(4);
-  clv_st64(v2_pos + 104u, v71_call);
-  clv_st64(v2_pos + 96u, v73_t);
-  v76_t = v7_at + UINT64_C(4);
-  v850_n = v71_call;
-  { /* block opt_inline_847_exit */
-    v851_t = v76_t > v1_b_len;
-    if (v851_t) {
-      v852_or = 1u;
-    } else {
-      v854_t = v1_b_len - v76_t;
-      v855_t = v850_n > v854_t;
-      v852_or = v855_t;
-    }
-    if (v852_or) {
-      v77_call = 0u;
-      goto L49_opt_inline_847_exit;
-    }
-    v859_p = ((uint8_t *)v0_b) + (size_t)v76_t;
-    v860_call = clv_f239_ssh__wire__namesOk(v859_p, v850_n);
-    v77_call = v860_call;
-    goto L49_opt_inline_847_exit;
-  }
-  L49_opt_inline_847_exit:;
-  v78_t = !(uint32_t)v77_call;
-  if (v78_t) {
-    v8_ok = 0u;
-  }
-  v7_at = v69_call;
-  v568_at = v7_at;
-  { /* block inl_566_exit */
-    { /* block inl_573_exit */
-      v574_t = v568_at >= UINT64_C(0xffffffffffffff00);
-      v569_call = v574_t;
-      goto L51_inl_573_exit;
-    }
-    L51_inl_573_exit:;
-    if (v569_call) {
-      v570_ite = v568_at;
-    } else {
-      { /* block inl_575_exit */
-        v578_t = v568_at <= v1_b_len;
-        if (v578_t) {
-          v581_t = v1_b_len - v568_at;
-          v582_t = UINT64_C(4) <= v581_t;
-          v579_and = v582_t;
-        } else {
-          v579_and = 0u;
-        }
-        if (v579_and) {
-          v591_p = ((uint8_t *)v0_b) + (size_t)v568_at;
-          v590_ld = clv_ld32(v591_p);
-          v592_bsw = __builtin_bswap32(v590_ld);
-          v593_t = (uint64_t)v592_bsw;
-          v583_ite = v593_t;
-        } else {
-          v583_ite = UINT64_C(0);
-        }
-        v571_call = v583_ite;
-        goto L52_inl_575_exit;
-      }
-      L52_inl_575_exit:;
-      v596_n = v571_call;
-      { /* block inl_594_exit */
-        v597_t = v568_at <= v1_b_len;
-        if (v597_t) {
-          v599_t = v1_b_len - v568_at;
-          v600_t = UINT64_C(4) <= v599_t;
-          v598_and = v600_t;
-        } else {
-          v598_and = 0u;
-        }
-        if (v598_and) {
-          v602_t = v1_b_len - v568_at;
-          v603_t = v602_t - UINT64_C(4);
-          v604_t = v596_n <= v603_t;
-          v601_and = v604_t;
-        } else {
-          v601_and = 0u;
-        }
-        if (v601_and) {
-          v606_t = v568_at + UINT64_C(4);
-          v607_t = v606_t + v596_n;
-          v605_ite = v607_t;
-        } else {
-          v605_ite = UINT64_C(0xffffffffffffff04);
-        }
-        v572_call = v605_ite;
-        goto L53_inl_594_exit;
-      }
-      L53_inl_594_exit:;
-      v570_ite = v572_call;
-    }
-    v79_call = v570_ite;
-    goto L50_inl_566_exit;
-  }
-  L50_inl_566_exit:;
-  v608_x = v79_call;
-  { /* block inl_608_exit */
-    v609_t = v608_x >= UINT64_C(0xffffffffffffff00);
-    v80_call = v609_t;
-    goto L54_inl_608_exit;
-  }
-  L54_inl_608_exit:;
-  if (v80_call) {
+  L24_inl_330_exit:;
+  v37_t = v36_call > UINT64_C(112);
+  if (v37_t) {
     return UINT64_C(0xffffffffffffff04);
   }
-  v612_at = v7_at;
-  { /* block inl_610_exit */
-    v613_t = v612_at <= v1_b_len;
-    if (v613_t) {
-      v616_t = v1_b_len - v612_at;
-      v617_t = UINT64_C(4) <= v616_t;
-      v614_and = v617_t;
+  v340_at = v9_at;
+  { /* block inl_338_exit */
+    v341_t = v340_at <= v1_b_len;
+    if (v341_t) {
+      v344_t = v1_b_len - v340_at;
+      v345_t = UINT64_C(4) <= v344_t;
+      v342_and = v345_t;
     } else {
-      v614_and = 0u;
+      v342_and = 0u;
     }
-    if (v614_and) {
-      v626_p = ((uint8_t *)v0_b) + (size_t)v612_at;
-      v625_ld = clv_ld32(v626_p);
-      v627_bsw = __builtin_bswap32(v625_ld);
-      v628_t = (uint64_t)v627_bsw;
-      v618_ite = v628_t;
+    if (v342_and) {
+      v354_p = ((uint8_t *)v0_b) + (size_t)v340_at;
+      v353_ld = clv_ld32(v354_p);
+      v355_bsw = __builtin_bswap32(v353_ld);
+      v356_t = (uint64_t)v355_bsw;
+      v346_ite = v356_t;
     } else {
-      v618_ite = UINT64_C(0);
+      v346_ite = UINT64_C(0);
     }
-    v81_call = v618_ite;
-    goto L55_inl_610_exit;
+    v39_call = v346_ite;
+    goto L25_inl_338_exit;
   }
-  L55_inl_610_exit:;
-  v83_t = v7_at + UINT64_C(4);
-  clv_st64(v2_pos + 120u, v81_call);
-  clv_st64(v2_pos + 112u, v83_t);
-  v86_t = v7_at + UINT64_C(4);
-  v864_n = v81_call;
-  { /* block opt_inline_861_exit */
-    v865_t = v86_t > v1_b_len;
-    if (v865_t) {
-      v866_or = 1u;
+  L25_inl_338_exit:;
+  v38_t = v9_at + UINT64_C(4);
+  v43_p = v2_ki + (size_t)v36_call * 8u;
+  v895_n = v39_call;
+  { /* block opt_inline_892_exit */
+    v897_t = v38_t > v1_b_len;
+    if (v897_t) {
+      v898_or = 1u;
     } else {
-      v868_t = v1_b_len - v86_t;
-      v869_t = v864_n > v868_t;
-      v866_or = v869_t;
+      v900_t = v1_b_len - v38_t;
+      v901_t = v895_n > v900_t;
+      v898_or = v901_t;
     }
-    if (v866_or) {
-      v87_call = 0u;
-      goto L56_opt_inline_861_exit;
+    if (v898_or) {
+      v44_call = 0u;
+      goto L26_opt_inline_892_exit;
     }
-    v873_p = ((uint8_t *)v0_b) + (size_t)v86_t;
-    v874_call = clv_f239_ssh__wire__namesOk(v873_p, v864_n);
-    v87_call = v874_call;
-    goto L56_opt_inline_861_exit;
+    v905_p = ((uint8_t *)v0_b) + (size_t)v38_t;
+    v906_call = clv_f240_ssh__wire__scanNames(v905_p, v895_n, v43_p);
+    v44_call = v906_call;
+    goto L26_opt_inline_892_exit;
   }
-  L56_opt_inline_861_exit:;
-  v88_t = !(uint32_t)v87_call;
-  if (v88_t) {
-    v8_ok = 0u;
-  }
-  v7_at = v79_call;
-  v631_at = v7_at;
-  { /* block inl_629_exit */
-    { /* block inl_636_exit */
-      v637_t = v631_at >= UINT64_C(0xffffffffffffff00);
-      v632_call = v637_t;
-      goto L58_inl_636_exit;
-    }
-    L58_inl_636_exit:;
-    if (v632_call) {
-      v633_ite = v631_at;
-    } else {
-      { /* block inl_638_exit */
-        v641_t = v631_at <= v1_b_len;
-        if (v641_t) {
-          v644_t = v1_b_len - v631_at;
-          v645_t = UINT64_C(4) <= v644_t;
-          v642_and = v645_t;
-        } else {
-          v642_and = 0u;
-        }
-        if (v642_and) {
-          v654_p = ((uint8_t *)v0_b) + (size_t)v631_at;
-          v653_ld = clv_ld32(v654_p);
-          v655_bsw = __builtin_bswap32(v653_ld);
-          v656_t = (uint64_t)v655_bsw;
-          v646_ite = v656_t;
-        } else {
-          v646_ite = UINT64_C(0);
-        }
-        v634_call = v646_ite;
-        goto L59_inl_638_exit;
-      }
-      L59_inl_638_exit:;
-      v659_n = v634_call;
-      { /* block inl_657_exit */
-        v660_t = v631_at <= v1_b_len;
-        if (v660_t) {
-          v662_t = v1_b_len - v631_at;
-          v663_t = UINT64_C(4) <= v662_t;
-          v661_and = v663_t;
-        } else {
-          v661_and = 0u;
-        }
-        if (v661_and) {
-          v665_t = v1_b_len - v631_at;
-          v666_t = v665_t - UINT64_C(4);
-          v667_t = v659_n <= v666_t;
-          v664_and = v667_t;
-        } else {
-          v664_and = 0u;
-        }
-        if (v664_and) {
-          v669_t = v631_at + UINT64_C(4);
-          v670_t = v669_t + v659_n;
-          v668_ite = v670_t;
-        } else {
-          v668_ite = UINT64_C(0xffffffffffffff04);
-        }
-        v635_call = v668_ite;
-        goto L60_inl_657_exit;
-      }
-      L60_inl_657_exit:;
-      v633_ite = v635_call;
-    }
-    v89_call = v633_ite;
-    goto L57_inl_629_exit;
-  }
-  L57_inl_629_exit:;
-  v671_x = v89_call;
-  { /* block inl_671_exit */
-    v672_t = v671_x >= UINT64_C(0xffffffffffffff00);
-    v90_call = v672_t;
-    goto L61_inl_671_exit;
-  }
-  L61_inl_671_exit:;
-  if (v90_call) {
+  L26_opt_inline_892_exit:;
+  v45_t = !(uint32_t)v44_call;
+  if (v45_t) {
     return UINT64_C(0xffffffffffffff04);
   }
-  v675_at = v7_at;
-  { /* block inl_673_exit */
-    v676_t = v675_at <= v1_b_len;
-    if (v676_t) {
-      v679_t = v1_b_len - v675_at;
-      v680_t = UINT64_C(4) <= v679_t;
-      v677_and = v680_t;
+  v9_at = v34_call;
+  v359_at = v9_at;
+  { /* block inl_357_exit */
+    { /* block inl_364_exit */
+      v365_t = v359_at >= UINT64_C(0xffffffffffffff00);
+      v360_call = v365_t;
+      goto L28_inl_364_exit;
+    }
+    L28_inl_364_exit:;
+    if (v360_call) {
+      v361_ite = v359_at;
     } else {
-      v677_and = 0u;
-    }
-    if (v677_and) {
-      v689_p = ((uint8_t *)v0_b) + (size_t)v675_at;
-      v688_ld = clv_ld32(v689_p);
-      v690_bsw = __builtin_bswap32(v688_ld);
-      v691_t = (uint64_t)v690_bsw;
-      v681_ite = v691_t;
-    } else {
-      v681_ite = UINT64_C(0);
-    }
-    v91_call = v681_ite;
-    goto L62_inl_673_exit;
-  }
-  L62_inl_673_exit:;
-  v93_t = v7_at + UINT64_C(4);
-  clv_st64(v2_pos + 136u, v91_call);
-  clv_st64(v2_pos + 128u, v93_t);
-  v96_t = v7_at + UINT64_C(4);
-  v878_n = v91_call;
-  { /* block opt_inline_875_exit */
-    v879_t = v96_t > v1_b_len;
-    if (v879_t) {
-      v880_or = 1u;
-    } else {
-      v882_t = v1_b_len - v96_t;
-      v883_t = v878_n > v882_t;
-      v880_or = v883_t;
-    }
-    if (v880_or) {
-      v97_call = 0u;
-      goto L63_opt_inline_875_exit;
-    }
-    v887_p = ((uint8_t *)v0_b) + (size_t)v96_t;
-    v888_call = clv_f239_ssh__wire__namesOk(v887_p, v878_n);
-    v97_call = v888_call;
-    goto L63_opt_inline_875_exit;
-  }
-  L63_opt_inline_875_exit:;
-  v98_t = !(uint32_t)v97_call;
-  if (v98_t) {
-    v8_ok = 0u;
-  }
-  v7_at = v89_call;
-  v694_at = v7_at;
-  { /* block inl_692_exit */
-    { /* block inl_699_exit */
-      v700_t = v694_at >= UINT64_C(0xffffffffffffff00);
-      v695_call = v700_t;
-      goto L65_inl_699_exit;
-    }
-    L65_inl_699_exit:;
-    if (v695_call) {
-      v696_ite = v694_at;
-    } else {
-      { /* block inl_701_exit */
-        v704_t = v694_at <= v1_b_len;
-        if (v704_t) {
-          v707_t = v1_b_len - v694_at;
-          v708_t = UINT64_C(4) <= v707_t;
-          v705_and = v708_t;
+      { /* block inl_366_exit */
+        v369_t = v359_at <= v1_b_len;
+        if (v369_t) {
+          v372_t = v1_b_len - v359_at;
+          v373_t = UINT64_C(4) <= v372_t;
+          v370_and = v373_t;
         } else {
-          v705_and = 0u;
+          v370_and = 0u;
         }
-        if (v705_and) {
-          v717_p = ((uint8_t *)v0_b) + (size_t)v694_at;
-          v716_ld = clv_ld32(v717_p);
-          v718_bsw = __builtin_bswap32(v716_ld);
-          v719_t = (uint64_t)v718_bsw;
-          v709_ite = v719_t;
+        if (v370_and) {
+          v382_p = ((uint8_t *)v0_b) + (size_t)v359_at;
+          v381_ld = clv_ld32(v382_p);
+          v383_bsw = __builtin_bswap32(v381_ld);
+          v384_t = (uint64_t)v383_bsw;
+          v374_ite = v384_t;
         } else {
-          v709_ite = UINT64_C(0);
+          v374_ite = UINT64_C(0);
         }
-        v697_call = v709_ite;
-        goto L66_inl_701_exit;
+        v362_call = v374_ite;
+        goto L29_inl_366_exit;
       }
-      L66_inl_701_exit:;
-      v722_n = v697_call;
-      { /* block inl_720_exit */
-        v723_t = v694_at <= v1_b_len;
-        if (v723_t) {
-          v725_t = v1_b_len - v694_at;
-          v726_t = UINT64_C(4) <= v725_t;
-          v724_and = v726_t;
+      L29_inl_366_exit:;
+      v387_n = v362_call;
+      { /* block inl_385_exit */
+        v388_t = v359_at <= v1_b_len;
+        if (v388_t) {
+          v390_t = v1_b_len - v359_at;
+          v391_t = UINT64_C(4) <= v390_t;
+          v389_and = v391_t;
         } else {
-          v724_and = 0u;
+          v389_and = 0u;
         }
-        if (v724_and) {
-          v728_t = v1_b_len - v694_at;
-          v729_t = v728_t - UINT64_C(4);
-          v730_t = v722_n <= v729_t;
-          v727_and = v730_t;
+        if (v389_and) {
+          v393_t = v1_b_len - v359_at;
+          v394_t = v393_t - UINT64_C(4);
+          v395_t = v387_n <= v394_t;
+          v392_and = v395_t;
         } else {
-          v727_and = 0u;
+          v392_and = 0u;
         }
-        if (v727_and) {
-          v732_t = v694_at + UINT64_C(4);
-          v733_t = v732_t + v722_n;
-          v731_ite = v733_t;
+        if (v392_and) {
+          v397_t = v359_at + UINT64_C(4);
+          v398_t = v397_t + v387_n;
+          v396_ite = v398_t;
         } else {
-          v731_ite = UINT64_C(0xffffffffffffff04);
+          v396_ite = UINT64_C(0xffffffffffffff04);
         }
-        v698_call = v731_ite;
-        goto L67_inl_720_exit;
+        v363_call = v396_ite;
+        goto L30_inl_385_exit;
       }
-      L67_inl_720_exit:;
-      v696_ite = v698_call;
+      L30_inl_385_exit:;
+      v361_ite = v363_call;
     }
-    v99_call = v696_ite;
-    goto L64_inl_692_exit;
+    v46_call = v361_ite;
+    goto L27_inl_357_exit;
   }
-  L64_inl_692_exit:;
-  v734_x = v99_call;
-  { /* block inl_734_exit */
-    v735_t = v734_x >= UINT64_C(0xffffffffffffff00);
-    v100_call = v735_t;
-    goto L68_inl_734_exit;
+  L27_inl_357_exit:;
+  v399_x = v46_call;
+  { /* block inl_399_exit */
+    v400_t = v399_x >= UINT64_C(0xffffffffffffff00);
+    v47_call = v400_t;
+    goto L31_inl_399_exit;
   }
-  L68_inl_734_exit:;
-  if (v100_call) {
+  L31_inl_399_exit:;
+  if (v47_call) {
     return UINT64_C(0xffffffffffffff04);
   }
-  v738_at = v7_at;
-  { /* block inl_736_exit */
-    v739_t = v738_at <= v1_b_len;
-    if (v739_t) {
-      v742_t = v1_b_len - v738_at;
-      v743_t = UINT64_C(4) <= v742_t;
-      v740_and = v743_t;
-    } else {
-      v740_and = 0u;
-    }
-    if (v740_and) {
-      v752_p = ((uint8_t *)v0_b) + (size_t)v738_at;
-      v751_ld = clv_ld32(v752_p);
-      v753_bsw = __builtin_bswap32(v751_ld);
-      v754_t = (uint64_t)v753_bsw;
-      v744_ite = v754_t;
-    } else {
-      v744_ite = UINT64_C(0);
-    }
-    v101_call = v744_ite;
-    goto L69_inl_736_exit;
+  { /* block inl_401_exit */
+    v48_call = UINT64_C(48);
+    goto L32_inl_401_exit;
   }
-  L69_inl_736_exit:;
-  v103_t = v7_at + UINT64_C(4);
-  clv_st64(v2_pos + 152u, v101_call);
-  clv_st64(v2_pos + 144u, v103_t);
-  v106_t = v7_at + UINT64_C(4);
-  v892_n = v101_call;
-  { /* block opt_inline_889_exit */
-    v893_t = v106_t > v1_b_len;
-    if (v893_t) {
-      v894_or = 1u;
+  L32_inl_401_exit:;
+  v49_t = v48_call > UINT64_C(112);
+  if (v49_t) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v411_at = v9_at;
+  { /* block inl_409_exit */
+    v412_t = v411_at <= v1_b_len;
+    if (v412_t) {
+      v415_t = v1_b_len - v411_at;
+      v416_t = UINT64_C(4) <= v415_t;
+      v413_and = v416_t;
     } else {
-      v896_t = v1_b_len - v106_t;
-      v897_t = v892_n > v896_t;
-      v894_or = v897_t;
+      v413_and = 0u;
     }
-    if (v894_or) {
-      v107_call = 0u;
-      goto L70_opt_inline_889_exit;
+    if (v413_and) {
+      v425_p = ((uint8_t *)v0_b) + (size_t)v411_at;
+      v424_ld = clv_ld32(v425_p);
+      v426_bsw = __builtin_bswap32(v424_ld);
+      v427_t = (uint64_t)v426_bsw;
+      v417_ite = v427_t;
+    } else {
+      v417_ite = UINT64_C(0);
     }
-    v901_p = ((uint8_t *)v0_b) + (size_t)v106_t;
-    v902_call = clv_f239_ssh__wire__namesOk(v901_p, v892_n);
-    v107_call = v902_call;
-    goto L70_opt_inline_889_exit;
+    v51_call = v417_ite;
+    goto L33_inl_409_exit;
   }
-  L70_opt_inline_889_exit:;
-  v108_t = !(uint32_t)v107_call;
-  if (v108_t) {
-    v8_ok = 0u;
+  L33_inl_409_exit:;
+  v50_t = v9_at + UINT64_C(4);
+  v55_p = v2_ki + (size_t)v48_call * 8u;
+  v910_n = v51_call;
+  { /* block opt_inline_907_exit */
+    v912_t = v50_t > v1_b_len;
+    if (v912_t) {
+      v913_or = 1u;
+    } else {
+      v915_t = v1_b_len - v50_t;
+      v916_t = v910_n > v915_t;
+      v913_or = v916_t;
+    }
+    if (v913_or) {
+      v56_call = 0u;
+      goto L34_opt_inline_907_exit;
+    }
+    v920_p = ((uint8_t *)v0_b) + (size_t)v50_t;
+    v921_call = clv_f240_ssh__wire__scanNames(v920_p, v910_n, v55_p);
+    v56_call = v921_call;
+    goto L34_opt_inline_907_exit;
   }
-  v7_at = v99_call;
-  v109_t = !(uint32_t)v8_ok;
+  L34_opt_inline_907_exit:;
+  v57_t = !(uint32_t)v56_call;
+  if (v57_t) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v9_at = v46_call;
+  v430_at = v9_at;
+  { /* block inl_428_exit */
+    { /* block inl_435_exit */
+      v436_t = v430_at >= UINT64_C(0xffffffffffffff00);
+      v431_call = v436_t;
+      goto L36_inl_435_exit;
+    }
+    L36_inl_435_exit:;
+    if (v431_call) {
+      v432_ite = v430_at;
+    } else {
+      { /* block inl_437_exit */
+        v440_t = v430_at <= v1_b_len;
+        if (v440_t) {
+          v443_t = v1_b_len - v430_at;
+          v444_t = UINT64_C(4) <= v443_t;
+          v441_and = v444_t;
+        } else {
+          v441_and = 0u;
+        }
+        if (v441_and) {
+          v453_p = ((uint8_t *)v0_b) + (size_t)v430_at;
+          v452_ld = clv_ld32(v453_p);
+          v454_bsw = __builtin_bswap32(v452_ld);
+          v455_t = (uint64_t)v454_bsw;
+          v445_ite = v455_t;
+        } else {
+          v445_ite = UINT64_C(0);
+        }
+        v433_call = v445_ite;
+        goto L37_inl_437_exit;
+      }
+      L37_inl_437_exit:;
+      v458_n = v433_call;
+      { /* block inl_456_exit */
+        v459_t = v430_at <= v1_b_len;
+        if (v459_t) {
+          v461_t = v1_b_len - v430_at;
+          v462_t = UINT64_C(4) <= v461_t;
+          v460_and = v462_t;
+        } else {
+          v460_and = 0u;
+        }
+        if (v460_and) {
+          v464_t = v1_b_len - v430_at;
+          v465_t = v464_t - UINT64_C(4);
+          v466_t = v458_n <= v465_t;
+          v463_and = v466_t;
+        } else {
+          v463_and = 0u;
+        }
+        if (v463_and) {
+          v468_t = v430_at + UINT64_C(4);
+          v469_t = v468_t + v458_n;
+          v467_ite = v469_t;
+        } else {
+          v467_ite = UINT64_C(0xffffffffffffff04);
+        }
+        v434_call = v467_ite;
+        goto L38_inl_456_exit;
+      }
+      L38_inl_456_exit:;
+      v432_ite = v434_call;
+    }
+    v58_call = v432_ite;
+    goto L35_inl_428_exit;
+  }
+  L35_inl_428_exit:;
+  v470_x = v58_call;
+  { /* block inl_470_exit */
+    v471_t = v470_x >= UINT64_C(0xffffffffffffff00);
+    v59_call = v471_t;
+    goto L39_inl_470_exit;
+  }
+  L39_inl_470_exit:;
+  if (v59_call) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  { /* block inl_472_exit */
+    v60_call = UINT64_C(96);
+    goto L40_inl_472_exit;
+  }
+  L40_inl_472_exit:;
+  v61_t = v60_call > UINT64_C(112);
+  if (v61_t) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v482_at = v9_at;
+  { /* block inl_480_exit */
+    v483_t = v482_at <= v1_b_len;
+    if (v483_t) {
+      v486_t = v1_b_len - v482_at;
+      v487_t = UINT64_C(4) <= v486_t;
+      v484_and = v487_t;
+    } else {
+      v484_and = 0u;
+    }
+    if (v484_and) {
+      v496_p = ((uint8_t *)v0_b) + (size_t)v482_at;
+      v495_ld = clv_ld32(v496_p);
+      v497_bsw = __builtin_bswap32(v495_ld);
+      v498_t = (uint64_t)v497_bsw;
+      v488_ite = v498_t;
+    } else {
+      v488_ite = UINT64_C(0);
+    }
+    v63_call = v488_ite;
+    goto L41_inl_480_exit;
+  }
+  L41_inl_480_exit:;
+  v62_t = v9_at + UINT64_C(4);
+  v67_p = v2_ki + (size_t)v60_call * 8u;
+  v925_n = v63_call;
+  { /* block opt_inline_922_exit */
+    v927_t = v62_t > v1_b_len;
+    if (v927_t) {
+      v928_or = 1u;
+    } else {
+      v930_t = v1_b_len - v62_t;
+      v931_t = v925_n > v930_t;
+      v928_or = v931_t;
+    }
+    if (v928_or) {
+      v68_call = 0u;
+      goto L42_opt_inline_922_exit;
+    }
+    v935_p = ((uint8_t *)v0_b) + (size_t)v62_t;
+    v936_call = clv_f240_ssh__wire__scanNames(v935_p, v925_n, v67_p);
+    v68_call = v936_call;
+    goto L42_opt_inline_922_exit;
+  }
+  L42_opt_inline_922_exit:;
+  v69_t = !(uint32_t)v68_call;
+  if (v69_t) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v9_at = v58_call;
+  v501_at = v9_at;
+  { /* block inl_499_exit */
+    { /* block inl_506_exit */
+      v507_t = v501_at >= UINT64_C(0xffffffffffffff00);
+      v502_call = v507_t;
+      goto L44_inl_506_exit;
+    }
+    L44_inl_506_exit:;
+    if (v502_call) {
+      v503_ite = v501_at;
+    } else {
+      { /* block inl_508_exit */
+        v511_t = v501_at <= v1_b_len;
+        if (v511_t) {
+          v514_t = v1_b_len - v501_at;
+          v515_t = UINT64_C(4) <= v514_t;
+          v512_and = v515_t;
+        } else {
+          v512_and = 0u;
+        }
+        if (v512_and) {
+          v524_p = ((uint8_t *)v0_b) + (size_t)v501_at;
+          v523_ld = clv_ld32(v524_p);
+          v525_bsw = __builtin_bswap32(v523_ld);
+          v526_t = (uint64_t)v525_bsw;
+          v516_ite = v526_t;
+        } else {
+          v516_ite = UINT64_C(0);
+        }
+        v504_call = v516_ite;
+        goto L45_inl_508_exit;
+      }
+      L45_inl_508_exit:;
+      v529_n = v504_call;
+      { /* block inl_527_exit */
+        v530_t = v501_at <= v1_b_len;
+        if (v530_t) {
+          v532_t = v1_b_len - v501_at;
+          v533_t = UINT64_C(4) <= v532_t;
+          v531_and = v533_t;
+        } else {
+          v531_and = 0u;
+        }
+        if (v531_and) {
+          v535_t = v1_b_len - v501_at;
+          v536_t = v535_t - UINT64_C(4);
+          v537_t = v529_n <= v536_t;
+          v534_and = v537_t;
+        } else {
+          v534_and = 0u;
+        }
+        if (v534_and) {
+          v539_t = v501_at + UINT64_C(4);
+          v540_t = v539_t + v529_n;
+          v538_ite = v540_t;
+        } else {
+          v538_ite = UINT64_C(0xffffffffffffff04);
+        }
+        v505_call = v538_ite;
+        goto L46_inl_527_exit;
+      }
+      L46_inl_527_exit:;
+      v503_ite = v505_call;
+    }
+    v70_call = v503_ite;
+    goto L43_inl_499_exit;
+  }
+  L43_inl_499_exit:;
+  v541_x = v70_call;
+  { /* block inl_541_exit */
+    v542_t = v541_x >= UINT64_C(0xffffffffffffff00);
+    v71_call = v542_t;
+    goto L47_inl_541_exit;
+  }
+  L47_inl_541_exit:;
+  if (v71_call) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  { /* block inl_543_exit */
+    v72_call = UINT64_C(96);
+    goto L48_inl_543_exit;
+  }
+  L48_inl_543_exit:;
+  v73_t = v72_call > UINT64_C(112);
+  if (v73_t) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v553_at = v9_at;
+  { /* block inl_551_exit */
+    v554_t = v553_at <= v1_b_len;
+    if (v554_t) {
+      v557_t = v1_b_len - v553_at;
+      v558_t = UINT64_C(4) <= v557_t;
+      v555_and = v558_t;
+    } else {
+      v555_and = 0u;
+    }
+    if (v555_and) {
+      v567_p = ((uint8_t *)v0_b) + (size_t)v553_at;
+      v566_ld = clv_ld32(v567_p);
+      v568_bsw = __builtin_bswap32(v566_ld);
+      v569_t = (uint64_t)v568_bsw;
+      v559_ite = v569_t;
+    } else {
+      v559_ite = UINT64_C(0);
+    }
+    v75_call = v559_ite;
+    goto L49_inl_551_exit;
+  }
+  L49_inl_551_exit:;
+  v74_t = v9_at + UINT64_C(4);
+  v79_p = v2_ki + (size_t)v72_call * 8u;
+  v940_n = v75_call;
+  { /* block opt_inline_937_exit */
+    v942_t = v74_t > v1_b_len;
+    if (v942_t) {
+      v943_or = 1u;
+    } else {
+      v945_t = v1_b_len - v74_t;
+      v946_t = v940_n > v945_t;
+      v943_or = v946_t;
+    }
+    if (v943_or) {
+      v80_call = 0u;
+      goto L50_opt_inline_937_exit;
+    }
+    v950_p = ((uint8_t *)v0_b) + (size_t)v74_t;
+    v951_call = clv_f240_ssh__wire__scanNames(v950_p, v940_n, v79_p);
+    v80_call = v951_call;
+    goto L50_opt_inline_937_exit;
+  }
+  L50_opt_inline_937_exit:;
+  v81_t = !(uint32_t)v80_call;
+  if (v81_t) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v9_at = v70_call;
+  v572_at = v9_at;
+  { /* block inl_570_exit */
+    { /* block inl_577_exit */
+      v578_t = v572_at >= UINT64_C(0xffffffffffffff00);
+      v573_call = v578_t;
+      goto L52_inl_577_exit;
+    }
+    L52_inl_577_exit:;
+    if (v573_call) {
+      v574_ite = v572_at;
+    } else {
+      { /* block inl_579_exit */
+        v582_t = v572_at <= v1_b_len;
+        if (v582_t) {
+          v585_t = v1_b_len - v572_at;
+          v586_t = UINT64_C(4) <= v585_t;
+          v583_and = v586_t;
+        } else {
+          v583_and = 0u;
+        }
+        if (v583_and) {
+          v595_p = ((uint8_t *)v0_b) + (size_t)v572_at;
+          v594_ld = clv_ld32(v595_p);
+          v596_bsw = __builtin_bswap32(v594_ld);
+          v597_t = (uint64_t)v596_bsw;
+          v587_ite = v597_t;
+        } else {
+          v587_ite = UINT64_C(0);
+        }
+        v575_call = v587_ite;
+        goto L53_inl_579_exit;
+      }
+      L53_inl_579_exit:;
+      v600_n = v575_call;
+      { /* block inl_598_exit */
+        v601_t = v572_at <= v1_b_len;
+        if (v601_t) {
+          v603_t = v1_b_len - v572_at;
+          v604_t = UINT64_C(4) <= v603_t;
+          v602_and = v604_t;
+        } else {
+          v602_and = 0u;
+        }
+        if (v602_and) {
+          v606_t = v1_b_len - v572_at;
+          v607_t = v606_t - UINT64_C(4);
+          v608_t = v600_n <= v607_t;
+          v605_and = v608_t;
+        } else {
+          v605_and = 0u;
+        }
+        if (v605_and) {
+          v610_t = v572_at + UINT64_C(4);
+          v611_t = v610_t + v600_n;
+          v609_ite = v611_t;
+        } else {
+          v609_ite = UINT64_C(0xffffffffffffff04);
+        }
+        v576_call = v609_ite;
+        goto L54_inl_598_exit;
+      }
+      L54_inl_598_exit:;
+      v574_ite = v576_call;
+    }
+    v82_call = v574_ite;
+    goto L51_inl_570_exit;
+  }
+  L51_inl_570_exit:;
+  v612_x = v82_call;
+  { /* block inl_612_exit */
+    v613_t = v612_x >= UINT64_C(0xffffffffffffff00);
+    v83_call = v613_t;
+    goto L55_inl_612_exit;
+  }
+  L55_inl_612_exit:;
+  if (v83_call) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  { /* block inl_614_exit */
+    v84_call = UINT64_C(64);
+    goto L56_inl_614_exit;
+  }
+  L56_inl_614_exit:;
+  v85_t = v84_call > UINT64_C(112);
+  if (v85_t) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v624_at = v9_at;
+  { /* block inl_622_exit */
+    v625_t = v624_at <= v1_b_len;
+    if (v625_t) {
+      v628_t = v1_b_len - v624_at;
+      v629_t = UINT64_C(4) <= v628_t;
+      v626_and = v629_t;
+    } else {
+      v626_and = 0u;
+    }
+    if (v626_and) {
+      v638_p = ((uint8_t *)v0_b) + (size_t)v624_at;
+      v637_ld = clv_ld32(v638_p);
+      v639_bsw = __builtin_bswap32(v637_ld);
+      v640_t = (uint64_t)v639_bsw;
+      v630_ite = v640_t;
+    } else {
+      v630_ite = UINT64_C(0);
+    }
+    v87_call = v630_ite;
+    goto L57_inl_622_exit;
+  }
+  L57_inl_622_exit:;
+  v86_t = v9_at + UINT64_C(4);
+  v91_p = v2_ki + (size_t)v84_call * 8u;
+  v955_n = v87_call;
+  { /* block opt_inline_952_exit */
+    v957_t = v86_t > v1_b_len;
+    if (v957_t) {
+      v958_or = 1u;
+    } else {
+      v960_t = v1_b_len - v86_t;
+      v961_t = v955_n > v960_t;
+      v958_or = v961_t;
+    }
+    if (v958_or) {
+      v92_call = 0u;
+      goto L58_opt_inline_952_exit;
+    }
+    v965_p = ((uint8_t *)v0_b) + (size_t)v86_t;
+    v966_call = clv_f240_ssh__wire__scanNames(v965_p, v955_n, v91_p);
+    v92_call = v966_call;
+    goto L58_opt_inline_952_exit;
+  }
+  L58_opt_inline_952_exit:;
+  v93_t = !(uint32_t)v92_call;
+  if (v93_t) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v9_at = v82_call;
+  v643_at = v9_at;
+  { /* block inl_641_exit */
+    { /* block inl_648_exit */
+      v649_t = v643_at >= UINT64_C(0xffffffffffffff00);
+      v644_call = v649_t;
+      goto L60_inl_648_exit;
+    }
+    L60_inl_648_exit:;
+    if (v644_call) {
+      v645_ite = v643_at;
+    } else {
+      { /* block inl_650_exit */
+        v653_t = v643_at <= v1_b_len;
+        if (v653_t) {
+          v656_t = v1_b_len - v643_at;
+          v657_t = UINT64_C(4) <= v656_t;
+          v654_and = v657_t;
+        } else {
+          v654_and = 0u;
+        }
+        if (v654_and) {
+          v666_p = ((uint8_t *)v0_b) + (size_t)v643_at;
+          v665_ld = clv_ld32(v666_p);
+          v667_bsw = __builtin_bswap32(v665_ld);
+          v668_t = (uint64_t)v667_bsw;
+          v658_ite = v668_t;
+        } else {
+          v658_ite = UINT64_C(0);
+        }
+        v646_call = v658_ite;
+        goto L61_inl_650_exit;
+      }
+      L61_inl_650_exit:;
+      v671_n = v646_call;
+      { /* block inl_669_exit */
+        v672_t = v643_at <= v1_b_len;
+        if (v672_t) {
+          v674_t = v1_b_len - v643_at;
+          v675_t = UINT64_C(4) <= v674_t;
+          v673_and = v675_t;
+        } else {
+          v673_and = 0u;
+        }
+        if (v673_and) {
+          v677_t = v1_b_len - v643_at;
+          v678_t = v677_t - UINT64_C(4);
+          v679_t = v671_n <= v678_t;
+          v676_and = v679_t;
+        } else {
+          v676_and = 0u;
+        }
+        if (v676_and) {
+          v681_t = v643_at + UINT64_C(4);
+          v682_t = v681_t + v671_n;
+          v680_ite = v682_t;
+        } else {
+          v680_ite = UINT64_C(0xffffffffffffff04);
+        }
+        v647_call = v680_ite;
+        goto L62_inl_669_exit;
+      }
+      L62_inl_669_exit:;
+      v645_ite = v647_call;
+    }
+    v94_call = v645_ite;
+    goto L59_inl_641_exit;
+  }
+  L59_inl_641_exit:;
+  v683_x = v94_call;
+  { /* block inl_683_exit */
+    v684_t = v683_x >= UINT64_C(0xffffffffffffff00);
+    v95_call = v684_t;
+    goto L63_inl_683_exit;
+  }
+  L63_inl_683_exit:;
+  if (v95_call) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  { /* block inl_685_exit */
+    v96_call = UINT64_C(80);
+    goto L64_inl_685_exit;
+  }
+  L64_inl_685_exit:;
+  v97_t = v96_call > UINT64_C(112);
+  if (v97_t) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v695_at = v9_at;
+  { /* block inl_693_exit */
+    v696_t = v695_at <= v1_b_len;
+    if (v696_t) {
+      v699_t = v1_b_len - v695_at;
+      v700_t = UINT64_C(4) <= v699_t;
+      v697_and = v700_t;
+    } else {
+      v697_and = 0u;
+    }
+    if (v697_and) {
+      v709_p = ((uint8_t *)v0_b) + (size_t)v695_at;
+      v708_ld = clv_ld32(v709_p);
+      v710_bsw = __builtin_bswap32(v708_ld);
+      v711_t = (uint64_t)v710_bsw;
+      v701_ite = v711_t;
+    } else {
+      v701_ite = UINT64_C(0);
+    }
+    v99_call = v701_ite;
+    goto L65_inl_693_exit;
+  }
+  L65_inl_693_exit:;
+  v98_t = v9_at + UINT64_C(4);
+  v103_p = v2_ki + (size_t)v96_call * 8u;
+  v970_n = v99_call;
+  { /* block opt_inline_967_exit */
+    v972_t = v98_t > v1_b_len;
+    if (v972_t) {
+      v973_or = 1u;
+    } else {
+      v975_t = v1_b_len - v98_t;
+      v976_t = v970_n > v975_t;
+      v973_or = v976_t;
+    }
+    if (v973_or) {
+      v104_call = 0u;
+      goto L66_opt_inline_967_exit;
+    }
+    v980_p = ((uint8_t *)v0_b) + (size_t)v98_t;
+    v981_call = clv_f240_ssh__wire__scanNames(v980_p, v970_n, v103_p);
+    v104_call = v981_call;
+    goto L66_opt_inline_967_exit;
+  }
+  L66_opt_inline_967_exit:;
+  v105_t = !(uint32_t)v104_call;
+  if (v105_t) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v9_at = v94_call;
+  v714_at = v9_at;
+  { /* block inl_712_exit */
+    { /* block inl_719_exit */
+      v720_t = v714_at >= UINT64_C(0xffffffffffffff00);
+      v715_call = v720_t;
+      goto L68_inl_719_exit;
+    }
+    L68_inl_719_exit:;
+    if (v715_call) {
+      v716_ite = v714_at;
+    } else {
+      { /* block inl_721_exit */
+        v724_t = v714_at <= v1_b_len;
+        if (v724_t) {
+          v727_t = v1_b_len - v714_at;
+          v728_t = UINT64_C(4) <= v727_t;
+          v725_and = v728_t;
+        } else {
+          v725_and = 0u;
+        }
+        if (v725_and) {
+          v737_p = ((uint8_t *)v0_b) + (size_t)v714_at;
+          v736_ld = clv_ld32(v737_p);
+          v738_bsw = __builtin_bswap32(v736_ld);
+          v739_t = (uint64_t)v738_bsw;
+          v729_ite = v739_t;
+        } else {
+          v729_ite = UINT64_C(0);
+        }
+        v717_call = v729_ite;
+        goto L69_inl_721_exit;
+      }
+      L69_inl_721_exit:;
+      v742_n = v717_call;
+      { /* block inl_740_exit */
+        v743_t = v714_at <= v1_b_len;
+        if (v743_t) {
+          v745_t = v1_b_len - v714_at;
+          v746_t = UINT64_C(4) <= v745_t;
+          v744_and = v746_t;
+        } else {
+          v744_and = 0u;
+        }
+        if (v744_and) {
+          v748_t = v1_b_len - v714_at;
+          v749_t = v748_t - UINT64_C(4);
+          v750_t = v742_n <= v749_t;
+          v747_and = v750_t;
+        } else {
+          v747_and = 0u;
+        }
+        if (v747_and) {
+          v752_t = v714_at + UINT64_C(4);
+          v753_t = v752_t + v742_n;
+          v751_ite = v753_t;
+        } else {
+          v751_ite = UINT64_C(0xffffffffffffff04);
+        }
+        v718_call = v751_ite;
+        goto L70_inl_740_exit;
+      }
+      L70_inl_740_exit:;
+      v716_ite = v718_call;
+    }
+    v106_call = v716_ite;
+    goto L67_inl_712_exit;
+  }
+  L67_inl_712_exit:;
+  v754_x = v106_call;
+  { /* block inl_754_exit */
+    v755_t = v754_x >= UINT64_C(0xffffffffffffff00);
+    v107_call = v755_t;
+    goto L71_inl_754_exit;
+  }
+  L71_inl_754_exit:;
+  if (v107_call) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  { /* block inl_756_exit */
+    v108_call = UINT64_C(96);
+    goto L72_inl_756_exit;
+  }
+  L72_inl_756_exit:;
+  v109_t = v108_call > UINT64_C(112);
   if (v109_t) {
-    v110_or = 1u;
-  } else {
-    v111_t = v7_at > v1_b_len;
-    v110_or = v111_t;
-  }
-  if (v110_or) {
-    v112_or = 1u;
-  } else {
-    v114_t = v1_b_len - v7_at;
-    v115_t = v114_t != UINT64_C(5);
-    v112_or = v115_t;
-  }
-  if (v112_or) {
     return UINT64_C(0xffffffffffffff04);
   }
-  v757_at = v7_at;
-  { /* block inl_755_exit */
-    v758_t = v757_at < v1_b_len;
-    if (v758_t) {
-      v761_ld = clv_ld8(((uint8_t *)v0_b) + (size_t)v757_at);
-      v762_t = (uint64_t)v761_ld;
-      v759_ite = v762_t;
+  v766_at = v9_at;
+  { /* block inl_764_exit */
+    v767_t = v766_at <= v1_b_len;
+    if (v767_t) {
+      v770_t = v1_b_len - v766_at;
+      v771_t = UINT64_C(4) <= v770_t;
+      v768_and = v771_t;
     } else {
-      v759_ite = UINT64_C(0);
+      v768_and = 0u;
     }
-    v116_call = v759_ite;
-    goto L71_inl_755_exit;
+    if (v768_and) {
+      v780_p = ((uint8_t *)v0_b) + (size_t)v766_at;
+      v779_ld = clv_ld32(v780_p);
+      v781_bsw = __builtin_bswap32(v779_ld);
+      v782_t = (uint64_t)v781_bsw;
+      v772_ite = v782_t;
+    } else {
+      v772_ite = UINT64_C(0);
+    }
+    v111_call = v772_ite;
+    goto L73_inl_764_exit;
   }
-  L71_inl_755_exit:;
-  clv_st64(v2_pos + 160u, v116_call);
+  L73_inl_764_exit:;
+  v110_t = v9_at + UINT64_C(4);
+  v115_p = v2_ki + (size_t)v108_call * 8u;
+  v985_n = v111_call;
+  { /* block opt_inline_982_exit */
+    v987_t = v110_t > v1_b_len;
+    if (v987_t) {
+      v988_or = 1u;
+    } else {
+      v990_t = v1_b_len - v110_t;
+      v991_t = v985_n > v990_t;
+      v988_or = v991_t;
+    }
+    if (v988_or) {
+      v116_call = 0u;
+      goto L74_opt_inline_982_exit;
+    }
+    v995_p = ((uint8_t *)v0_b) + (size_t)v110_t;
+    v996_call = clv_f240_ssh__wire__scanNames(v995_p, v985_n, v115_p);
+    v116_call = v996_call;
+    goto L74_opt_inline_982_exit;
+  }
+  L74_opt_inline_982_exit:;
+  v117_t = !(uint32_t)v116_call;
+  if (v117_t) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v9_at = v106_call;
+  v785_at = v9_at;
+  { /* block inl_783_exit */
+    { /* block inl_790_exit */
+      v791_t = v785_at >= UINT64_C(0xffffffffffffff00);
+      v786_call = v791_t;
+      goto L76_inl_790_exit;
+    }
+    L76_inl_790_exit:;
+    if (v786_call) {
+      v787_ite = v785_at;
+    } else {
+      { /* block inl_792_exit */
+        v795_t = v785_at <= v1_b_len;
+        if (v795_t) {
+          v798_t = v1_b_len - v785_at;
+          v799_t = UINT64_C(4) <= v798_t;
+          v796_and = v799_t;
+        } else {
+          v796_and = 0u;
+        }
+        if (v796_and) {
+          v808_p = ((uint8_t *)v0_b) + (size_t)v785_at;
+          v807_ld = clv_ld32(v808_p);
+          v809_bsw = __builtin_bswap32(v807_ld);
+          v810_t = (uint64_t)v809_bsw;
+          v800_ite = v810_t;
+        } else {
+          v800_ite = UINT64_C(0);
+        }
+        v788_call = v800_ite;
+        goto L77_inl_792_exit;
+      }
+      L77_inl_792_exit:;
+      v813_n = v788_call;
+      { /* block inl_811_exit */
+        v814_t = v785_at <= v1_b_len;
+        if (v814_t) {
+          v816_t = v1_b_len - v785_at;
+          v817_t = UINT64_C(4) <= v816_t;
+          v815_and = v817_t;
+        } else {
+          v815_and = 0u;
+        }
+        if (v815_and) {
+          v819_t = v1_b_len - v785_at;
+          v820_t = v819_t - UINT64_C(4);
+          v821_t = v813_n <= v820_t;
+          v818_and = v821_t;
+        } else {
+          v818_and = 0u;
+        }
+        if (v818_and) {
+          v823_t = v785_at + UINT64_C(4);
+          v824_t = v823_t + v813_n;
+          v822_ite = v824_t;
+        } else {
+          v822_ite = UINT64_C(0xffffffffffffff04);
+        }
+        v789_call = v822_ite;
+        goto L78_inl_811_exit;
+      }
+      L78_inl_811_exit:;
+      v787_ite = v789_call;
+    }
+    v118_call = v787_ite;
+    goto L75_inl_783_exit;
+  }
+  L75_inl_783_exit:;
+  v825_x = v118_call;
+  { /* block inl_825_exit */
+    v826_t = v825_x >= UINT64_C(0xffffffffffffff00);
+    v119_call = v826_t;
+    goto L79_inl_825_exit;
+  }
+  L79_inl_825_exit:;
+  if (v119_call) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  { /* block inl_827_exit */
+    v120_call = UINT64_C(96);
+    goto L80_inl_827_exit;
+  }
+  L80_inl_827_exit:;
+  v121_t = v120_call > UINT64_C(112);
+  if (v121_t) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v837_at = v9_at;
+  { /* block inl_835_exit */
+    v838_t = v837_at <= v1_b_len;
+    if (v838_t) {
+      v841_t = v1_b_len - v837_at;
+      v842_t = UINT64_C(4) <= v841_t;
+      v839_and = v842_t;
+    } else {
+      v839_and = 0u;
+    }
+    if (v839_and) {
+      v851_p = ((uint8_t *)v0_b) + (size_t)v837_at;
+      v850_ld = clv_ld32(v851_p);
+      v852_bsw = __builtin_bswap32(v850_ld);
+      v853_t = (uint64_t)v852_bsw;
+      v843_ite = v853_t;
+    } else {
+      v843_ite = UINT64_C(0);
+    }
+    v123_call = v843_ite;
+    goto L81_inl_835_exit;
+  }
+  L81_inl_835_exit:;
+  v122_t = v9_at + UINT64_C(4);
+  v127_p = v2_ki + (size_t)v120_call * 8u;
+  v1000_n = v123_call;
+  { /* block opt_inline_997_exit */
+    v1002_t = v122_t > v1_b_len;
+    if (v1002_t) {
+      v1003_or = 1u;
+    } else {
+      v1005_t = v1_b_len - v122_t;
+      v1006_t = v1000_n > v1005_t;
+      v1003_or = v1006_t;
+    }
+    if (v1003_or) {
+      v128_call = 0u;
+      goto L82_opt_inline_997_exit;
+    }
+    v1010_p = ((uint8_t *)v0_b) + (size_t)v122_t;
+    v1011_call = clv_f240_ssh__wire__scanNames(v1010_p, v1000_n, v127_p);
+    v128_call = v1011_call;
+    goto L82_opt_inline_997_exit;
+  }
+  L82_opt_inline_997_exit:;
+  v129_t = !(uint32_t)v128_call;
+  if (v129_t) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v9_at = v118_call;
+  v130_t = v9_at > v1_b_len;
+  if (v130_t) {
+    v131_or = 1u;
+  } else {
+    v133_t = v1_b_len - v9_at;
+    v134_t = v133_t != UINT64_C(5);
+    v131_or = v134_t;
+  }
+  if (v131_or) {
+    return UINT64_C(0xffffffffffffff04);
+  }
+  v856_at = v9_at;
+  { /* block inl_854_exit */
+    v857_t = v856_at < v1_b_len;
+    if (v857_t) {
+      v860_ld = clv_ld8(((uint8_t *)v0_b) + (size_t)v856_at);
+      v861_t = (uint64_t)v860_ld;
+      v858_ite = v861_t;
+    } else {
+      v858_ite = UINT64_C(0);
+    }
+    v135_call = v858_ite;
+    goto L83_inl_854_exit;
+  }
+  L83_inl_854_exit:;
+  clv_st64(v2_ki + 896u, v135_call);
   return UINT64_C(0);
 }
 
 /* Flow function ssh__pick3 */
-uint64_t clv_f149_ssh__pick3(uint64_t v0_a, uint64_t v1_b, uint64_t v2_c, bool v3_server) {
+uint64_t clv_f150_ssh__pick3(uint64_t v0_a, uint64_t v1_b, uint64_t v2_c, bool v3_server) {
   uint64_t v4_ite = 0;
   bool v5_call = 0;
   bool v6_and = 0;
@@ -114247,7 +113922,7 @@ uint64_t clv_f149_ssh__pick3(uint64_t v0_a, uint64_t v1_b, uint64_t v2_c, bool v
 }
 
 /* Flow function ssh__pick2 */
-uint64_t clv_f150_ssh__pick2(uint64_t v0_a, uint64_t v1_b, bool v2_server) {
+uint64_t clv_f151_ssh__pick2(uint64_t v0_a, uint64_t v1_b, bool v2_server) {
   uint64_t v3_call = 0;
   uint64_t v8_ite = 0;
   bool v9_call = 0;
@@ -114374,7 +114049,7 @@ uint64_t clv_f150_ssh__pick2(uint64_t v0_a, uint64_t v1_b, bool v2_server) {
 }
 
 /* Flow function ssh__kex__hybridK */
-uint64_t clv_f151_ssh__kex__hybridK(uint8_t *restrict v0_k, const uint8_t *restrict v1_pq, const uint8_t *restrict v2_cl) {
+uint64_t clv_f152_ssh__kex__hybridK(uint8_t *restrict v0_k, const uint8_t *restrict v1_pq, const uint8_t *restrict v2_cl) {
   uint8_t *v3_b = 0;
   uint8_t *v6_p = 0;
   uint8_t *v8_h = 0;
@@ -114390,7 +114065,7 @@ uint64_t clv_f151_ssh__kex__hybridK(uint8_t *restrict v0_k, const uint8_t *restr
   v6_p = v3_b + 32u;
   __builtin_memset(v8_h, 0, 32);
   { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v6_p, ((uint8_t *)v2_cl), clv_n); }
-  clv_f210_ssh__sha256Secret(v8_h, v3_b, UINT64_C(64));
+  clv_f211_ssh__sha256Secret(v8_h, v3_b, UINT64_C(64));
   { size_t clv_n = (size_t)UINT64_C(40); if (clv_n > 0) __builtin_memset(v0_k, (int)0u, clv_n); }
   clv_st8(v0_k + 3u, 32u);
   v9_p = v0_k + 4u;
@@ -114399,7 +114074,7 @@ uint64_t clv_f151_ssh__kex__hybridK(uint8_t *restrict v0_k, const uint8_t *restr
 }
 
 /* Flow function ssh__kexClientInit */
-uint64_t clv_f152_ssh__kexClientInit(uint64_t v0_alg, uint8_t *restrict v1_q, uint8_t *restrict v2_priv, uint8_t *restrict v3_dk, const uint8_t *restrict v4_e) {
+uint64_t clv_f153_ssh__kexClientInit(uint64_t v0_alg, uint8_t *restrict v1_q, uint8_t *restrict v2_priv, uint8_t *restrict v3_dk, const uint8_t *restrict v4_e) {
   uint8_t *v6_pub = 0;
   bool v7_t = 0;
   uint8_t *v10_p = 0;
@@ -114409,11 +114084,11 @@ uint64_t clv_f152_ssh__kexClientInit(uint64_t v0_alg, uint8_t *restrict v1_q, ui
   v6_pub = clv_stack0;
   { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v2_priv, ((uint8_t *)v4_e) + 64u, clv_n); }
   __builtin_memset(v6_pub, 0, 32);
-  clv_f116_ssh__x25519Base(v6_pub, v2_priv);
+  clv_f117_ssh__x25519Base(v6_pub, v2_priv);
   v7_t = v0_alg == UINT64_C(1);
   if (v7_t) {
     v10_p = ((uint8_t *)v4_e) + 32u;
-    clv_f161_ssh__mlkem768Keygen(v1_q, v3_dk, ((uint8_t *)v4_e), v10_p);
+    clv_f162_ssh__mlkem768Keygen(v1_q, v3_dk, ((uint8_t *)v4_e), v10_p);
     v11_p = v1_q + 1184u;
     { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v11_p, v6_pub, clv_n); }
     return UINT64_C(1216);
@@ -114423,7 +114098,7 @@ uint64_t clv_f152_ssh__kexClientInit(uint64_t v0_alg, uint8_t *restrict v1_q, ui
 }
 
 /* Flow function ssh__kexServer */
-uint64_t clv_f153_ssh__kexServer(uint64_t v0_alg, uint8_t *restrict v1_r, uint8_t *restrict v2_k, const uint8_t *restrict v3_q, uint64_t v4_q_len, const uint8_t *restrict v5_e) {
+uint64_t clv_f154_ssh__kexServer(uint64_t v0_alg, uint8_t *restrict v1_r, uint8_t *restrict v2_k, const uint8_t *restrict v3_q, uint64_t v4_q_len, const uint8_t *restrict v5_e) {
   uint8_t *v6_priv = 0;
   uint8_t *v8_pub = 0;
   uint8_t *v9_u = 0;
@@ -114491,14 +114166,14 @@ uint64_t clv_f153_ssh__kexServer(uint64_t v0_alg, uint8_t *restrict v1_r, uint8_
     }
     __builtin_memset(v13_ek, 0, 1184);
     { size_t clv_n = (size_t)UINT64_C(1184); if (clv_n > 0) __builtin_memcpy(v13_ek, ((uint8_t *)v3_q), clv_n); }
-    v18_call = clv_f164_ssh__mlkem768CheckEk(v13_ek);
+    v18_call = clv_f165_ssh__mlkem768CheckEk(v13_ek);
     v19_t = !(uint32_t)v18_call;
     if (v19_t) {
       return UINT64_C(0xffffffffffffff09);
     }
     { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v9_u, ((uint8_t *)v3_q) + 1184u, clv_n); }
     { /* block opt_inline_39_exit */
-      clv_f248_ssh__x25519(v10_cl, v6_priv, v9_u);
+      clv_f247_ssh__x25519(v10_cl, v6_priv, v9_u);
       v42_ld = clv_ld64(v10_cl);
       v43_ld = clv_ld64(v10_cl + 8u);
       v45_ld = clv_ld64(v10_cl + 16u);
@@ -114517,11 +114192,11 @@ uint64_t clv_f153_ssh__kexServer(uint64_t v0_alg, uint8_t *restrict v1_r, uint8_
       return UINT64_C(0xffffffffffffff09);
     }
     __builtin_memset(v26_pq, 0, 32);
-    clv_f162_ssh__mlkem768Encaps(v1_r, v26_pq, v13_ek, ((uint8_t *)v5_e));
-    clv_f116_ssh__x25519Base(v8_pub, v6_priv);
+    clv_f163_ssh__mlkem768Encaps(v1_r, v26_pq, v13_ek, ((uint8_t *)v5_e));
+    clv_f117_ssh__x25519Base(v8_pub, v6_priv);
     v29_p = v1_r + 1088u;
     { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v29_p, v8_pub, clv_n); }
-    v31_call = clv_f151_ssh__kex__hybridK(v2_k, v26_pq, v10_cl);
+    v31_call = clv_f152_ssh__kex__hybridK(v2_k, v26_pq, v10_cl);
     return v31_call;
   }
   v32_t = v4_q_len != UINT64_C(32);
@@ -114530,7 +114205,7 @@ uint64_t clv_f153_ssh__kexServer(uint64_t v0_alg, uint8_t *restrict v1_r, uint8_
   }
   { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v9_u, ((uint8_t *)v3_q), clv_n); }
   { /* block opt_inline_51_exit */
-    clv_f248_ssh__x25519(v10_cl, v6_priv, v9_u);
+    clv_f247_ssh__x25519(v10_cl, v6_priv, v9_u);
     v54_ld = clv_ld64(v10_cl);
     v55_ld = clv_ld64(v10_cl + 8u);
     v57_ld = clv_ld64(v10_cl + 16u);
@@ -114548,14 +114223,14 @@ uint64_t clv_f153_ssh__kexServer(uint64_t v0_alg, uint8_t *restrict v1_r, uint8_
   if (v35_t) {
     return UINT64_C(0xffffffffffffff09);
   }
-  clv_f116_ssh__x25519Base(v8_pub, v6_priv);
+  clv_f117_ssh__x25519Base(v8_pub, v6_priv);
   { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v1_r, v8_pub, clv_n); }
-  v38_call = clv_f238_ssh__mpintSecret(v2_k, v10_cl);
+  v38_call = clv_f239_ssh__mpintSecret(v2_k, v10_cl);
   return v38_call;
 }
 
 /* Flow function ssh__kexClientFinish */
-uint64_t clv_f154_ssh__kexClientFinish(uint64_t v0_alg, uint8_t *restrict v1_k, const uint8_t *restrict v2_priv, const uint8_t *restrict v3_dk, const uint8_t *restrict v4_r, uint64_t v5_r_len) {
+uint64_t clv_f155_ssh__kexClientFinish(uint64_t v0_alg, uint8_t *restrict v1_k, const uint8_t *restrict v2_priv, const uint8_t *restrict v3_dk, const uint8_t *restrict v4_r, uint64_t v5_r_len) {
   uint8_t *v6_u = 0;
   uint8_t *v7_cl = 0;
   bool v8_t = 0;
@@ -114609,7 +114284,7 @@ uint64_t clv_f154_ssh__kexClientFinish(uint64_t v0_alg, uint8_t *restrict v1_k, 
     }
     { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v6_u, ((uint8_t *)v4_r) + 1088u, clv_n); }
     { /* block opt_inline_28_exit */
-      clv_f248_ssh__x25519(v7_cl, ((uint8_t *)v2_priv), v6_u);
+      clv_f247_ssh__x25519(v7_cl, ((uint8_t *)v2_priv), v6_u);
       v31_ld = clv_ld64(v7_cl);
       v32_ld = clv_ld64(v7_cl + 8u);
       v34_ld = clv_ld64(v7_cl + 16u);
@@ -114630,8 +114305,8 @@ uint64_t clv_f154_ssh__kexClientFinish(uint64_t v0_alg, uint8_t *restrict v1_k, 
     __builtin_memset(v17_ct, 0, 1088);
     __builtin_memset(v16_pq, 0, 32);
     { size_t clv_n = (size_t)UINT64_C(1088); if (clv_n > 0) __builtin_memcpy(v17_ct, ((uint8_t *)v4_r), clv_n); }
-    clv_f163_ssh__mlkem768Decaps(v16_pq, ((uint8_t *)v3_dk), v17_ct);
-    v22_call = clv_f151_ssh__kex__hybridK(v1_k, v16_pq, v7_cl);
+    clv_f164_ssh__mlkem768Decaps(v16_pq, ((uint8_t *)v3_dk), v17_ct);
+    v22_call = clv_f152_ssh__kex__hybridK(v1_k, v16_pq, v7_cl);
     return v22_call;
   }
   v23_t = v5_r_len != UINT64_C(32);
@@ -114640,7 +114315,7 @@ uint64_t clv_f154_ssh__kexClientFinish(uint64_t v0_alg, uint8_t *restrict v1_k, 
   }
   { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v6_u, ((uint8_t *)v4_r), clv_n); }
   { /* block opt_inline_40_exit */
-    clv_f248_ssh__x25519(v7_cl, ((uint8_t *)v2_priv), v6_u);
+    clv_f247_ssh__x25519(v7_cl, ((uint8_t *)v2_priv), v6_u);
     v43_ld = clv_ld64(v7_cl);
     v44_ld = clv_ld64(v7_cl + 8u);
     v46_ld = clv_ld64(v7_cl + 16u);
@@ -114658,12 +114333,12 @@ uint64_t clv_f154_ssh__kexClientFinish(uint64_t v0_alg, uint8_t *restrict v1_k, 
   if (v26_t) {
     return UINT64_C(0xffffffffffffff09);
   }
-  v27_call = clv_f238_ssh__mpintSecret(v1_k, v7_cl);
+  v27_call = clv_f239_ssh__mpintSecret(v1_k, v7_cl);
   return v27_call;
 }
 
 /* Flow function ssh__thString */
-void clv_f155_ssh__thString(uint8_t *restrict v0_c, const uint8_t *restrict v1_s, uint64_t v2_s_len) {
+void clv_f156_ssh__thString(uint8_t *restrict v0_c, const uint8_t *restrict v1_s, uint64_t v2_s_len) {
   uint8_t *v3_n = 0;
   uint32_t v4_t = 0;
   uint32_t v5_bsw = 0;
@@ -114674,13 +114349,13 @@ void clv_f155_ssh__thString(uint8_t *restrict v0_c, const uint8_t *restrict v1_s
   __builtin_memset(v3_n, 0, 4);
   v5_bsw = __builtin_bswap32(v4_t);
   clv_st32(v3_n, v5_bsw);
-  clv_f127_ssh__thUpdate(v0_c, v3_n, UINT64_C(4));
-  clv_f127_ssh__thUpdate(v0_c, ((uint8_t *)v1_s), v2_s_len);
+  clv_f128_ssh__thUpdate(v0_c, v3_n, UINT64_C(4));
+  clv_f128_ssh__thUpdate(v0_c, ((uint8_t *)v1_s), v2_s_len);
   return;
 }
 
 /* Flow function ssh__exchangeHash */
-void clv_f156_ssh__exchangeHash(uint8_t *restrict v0_h, const uint8_t *restrict v1_c, const uint8_t *restrict v2_k, uint64_t v3_kn) {
+void clv_f157_ssh__exchangeHash(uint8_t *restrict v0_h, const uint8_t *restrict v1_c, const uint8_t *restrict v2_k, uint64_t v3_kn) {
   uint8_t *v4_s = 0;
   uint64_t v5_i = 0;
   bool v6_t = 0;
@@ -114689,7 +114364,7 @@ void clv_f156_ssh__exchangeHash(uint8_t *restrict v0_h, const uint8_t *restrict 
   __builtin_memset(clv_stack0, 0, 32);
   v4_s = clv_stack0;
   __builtin_memset(v4_s, 0, 32);
-  clv_f129_ssh__thFinalSecret(v4_s, ((uint8_t *)v1_c), ((uint8_t *)v2_k), v3_kn);
+  clv_f130_ssh__thFinalSecret(v4_s, ((uint8_t *)v1_c), ((uint8_t *)v2_k), v3_kn);
   v5_i = UINT64_C(0);
   { /* block for_end0 */
     L1_for1:; /* loop for1 */
@@ -114707,7 +114382,7 @@ void clv_f156_ssh__exchangeHash(uint8_t *restrict v0_h, const uint8_t *restrict 
 }
 
 /* Flow function ssh__deriveKey */
-void clv_f157_ssh__deriveKey(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, uint64_t v2_kn, const uint8_t *restrict v3_h, uint8_t v4_letter, const uint8_t *restrict v5_sid, uint64_t v6_n) {
+void clv_f158_ssh__deriveKey(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, uint64_t v2_kn, const uint8_t *restrict v3_h, uint8_t v4_letter, const uint8_t *restrict v5_sid, uint64_t v6_n) {
   bool v7_t = 0;
   uint8_t *v8_b = 0;
   uint8_t *v20_p = 0;
@@ -114743,7 +114418,7 @@ void clv_f157_ssh__deriveKey(uint8_t *restrict v0_out, const uint8_t *restrict v
   __builtin_memset(v32_d, 0, 32);
   v33_t = v2_kn + UINT64_C(65);
   { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v30_p, ((uint8_t *)v5_sid), clv_n); }
-  clv_f210_ssh__sha256Secret(v32_d, v8_b, v33_t);
+  clv_f211_ssh__sha256Secret(v32_d, v8_b, v33_t);
   { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v0_out, v32_d, clv_n); }
   v41_t = v6_n > UINT64_C(32);
   if (v41_t) {
@@ -114751,7 +114426,7 @@ void clv_f157_ssh__deriveKey(uint8_t *restrict v0_out, const uint8_t *restrict v
     v47_p = v8_b + (size_t)v42_t;
     v49_t = v2_kn + UINT64_C(64);
     { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v47_p, v32_d, clv_n); }
-    clv_f210_ssh__sha256Secret(v32_d, v8_b, v49_t);
+    clv_f211_ssh__sha256Secret(v32_d, v8_b, v49_t);
     v55_p = v0_out + 32u;
     { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v55_p, v32_d, clv_n); }
   }
@@ -114759,7 +114434,7 @@ void clv_f157_ssh__deriveKey(uint8_t *restrict v0_out, const uint8_t *restrict v
 }
 
 /* Flow function ssh__mlkem__mlkemMatrix768 */
-void clv_f158_ssh__mlkem__mlkemMatrix768(uint8_t *restrict v0_a, const uint8_t *restrict v1_rho, bool v2_transpose) {
+void clv_f159_ssh__mlkem__mlkemMatrix768(uint8_t *restrict v0_a, const uint8_t *restrict v1_rho, bool v2_transpose) {
   uint8_t *v3_s0 = 0;
   uint8_t *v4_s1 = 0;
   uint64_t v11_ite = 0;
@@ -114841,7 +114516,7 @@ void clv_f158_ssh__mlkem__mlkemMatrix768(uint8_t *restrict v0_a, const uint8_t *
   v26_t = (uint8_t)v23_ite;
   v37_p = v0_a + 512u;
   clv_st8(v4_s1 + 33u, v26_t);
-  clv_f180_ssh__mlkemSampleNtt2(v0_a, v37_p, v3_s0, v4_s1);
+  clv_f181_ssh__mlkemSampleNtt2(v0_a, v37_p, v3_s0, v4_s1);
   if (v2_transpose) {
     v40_ite = UINT64_C(0);
   } else {
@@ -114872,7 +114547,7 @@ void clv_f158_ssh__mlkem__mlkemMatrix768(uint8_t *restrict v0_a, const uint8_t *
   v65_p = v0_a + 1024u;
   clv_st8(v4_s1 + 33u, v55_t);
   v66_p = v0_a + 1536u;
-  clv_f180_ssh__mlkemSampleNtt2(v65_p, v66_p, v3_s0, v4_s1);
+  clv_f181_ssh__mlkemSampleNtt2(v65_p, v66_p, v3_s0, v4_s1);
   if (v2_transpose) {
     v69_ite = UINT64_C(1);
   } else {
@@ -114903,7 +114578,7 @@ void clv_f158_ssh__mlkem__mlkemMatrix768(uint8_t *restrict v0_a, const uint8_t *
   v94_p = v0_a + 2048u;
   clv_st8(v4_s1 + 33u, v84_t);
   v95_p = v0_a + 2560u;
-  clv_f180_ssh__mlkemSampleNtt2(v94_p, v95_p, v3_s0, v4_s1);
+  clv_f181_ssh__mlkemSampleNtt2(v94_p, v95_p, v3_s0, v4_s1);
   if (v2_transpose) {
     v98_ite = UINT64_C(2);
   } else {
@@ -114934,16 +114609,16 @@ void clv_f158_ssh__mlkem__mlkemMatrix768(uint8_t *restrict v0_a, const uint8_t *
   v123_p = v0_a + 3072u;
   clv_st8(v4_s1 + 33u, v113_t);
   v124_p = v0_a + 3584u;
-  clv_f180_ssh__mlkemSampleNtt2(v123_p, v124_p, v3_s0, v4_s1);
+  clv_f181_ssh__mlkemSampleNtt2(v123_p, v124_p, v3_s0, v4_s1);
   clv_st8(v3_s0 + 32u, 2u);
   clv_st8(v3_s0 + 33u, 2u);
   v125_p = v0_a + 4096u;
-  clv_f179_ssh__mlkemSampleNtt(v125_p, v3_s0);
+  clv_f180_ssh__mlkemSampleNtt(v125_p, v3_s0);
   return;
 }
 
 /* Flow function ssh__mlkem__mlkem768PkeEncrypt */
-void clv_f159_ssh__mlkem__mlkem768PkeEncrypt(uint8_t *restrict v0_ct, const uint8_t *restrict v1_ek, const uint8_t *restrict v2_m, const uint8_t *restrict v3_r) {
+void clv_f160_ssh__mlkem__mlkem768PkeEncrypt(uint8_t *restrict v0_ct, const uint8_t *restrict v1_ek, const uint8_t *restrict v2_m, const uint8_t *restrict v3_r) {
   uint8_t *v4_a = 0;
   uint8_t *v5_y = 0;
   uint8_t *v6_e1 = 0;
@@ -115032,20 +114707,20 @@ void clv_f159_ssh__mlkem__mlkem768PkeEncrypt(uint8_t *restrict v0_ct, const uint
   __builtin_memset(v11_c10, 0, 320);
   __builtin_memset(v12_c4, 0, 128);
   { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v13_rho, ((uint8_t *)v1_ek) + 1152u, clv_n); }
-  clv_f158_ssh__mlkem__mlkemMatrix768(v4_a, v13_rho, 1u);
+  clv_f159_ssh__mlkem__mlkemMatrix768(v4_a, v13_rho, 1u);
   v22_p = v5_y + 512u;
-  clv_f183_ssh__mlkemNoise2(v5_y, v22_p, ((uint8_t *)v3_r), 0u, 1u);
+  clv_f184_ssh__mlkemNoise2(v5_y, v22_p, ((uint8_t *)v3_r), 0u, 1u);
   v23_p = v5_y + 1024u;
-  clv_f183_ssh__mlkemNoise2(v23_p, v6_e1, ((uint8_t *)v3_r), 2u, 3u);
+  clv_f184_ssh__mlkemNoise2(v23_p, v6_e1, ((uint8_t *)v3_r), 2u, 3u);
   v31_p = v6_e1 + 512u;
   v32_p = v6_e1 + 1024u;
-  clv_f183_ssh__mlkemNoise2(v31_p, v32_p, ((uint8_t *)v3_r), 4u, 5u);
-  clv_f169_ssh__mlkemNtt(v5_y);
+  clv_f184_ssh__mlkemNoise2(v31_p, v32_p, ((uint8_t *)v3_r), 4u, 5u);
+  clv_f170_ssh__mlkemNtt(v5_y);
   v36_p = v5_y + 512u;
-  clv_f169_ssh__mlkemNtt(v36_p);
+  clv_f170_ssh__mlkemNtt(v36_p);
   v38_p = v5_y + 1024u;
   v39_fill = UINT64_C(0);
-  clv_f169_ssh__mlkemNtt(v38_p);
+  clv_f170_ssh__mlkemNtt(v38_p);
   { /* block fill_end0 */
     L1_fill1:; /* loop fill1 */
     {
@@ -115057,17 +114732,17 @@ void clv_f159_ssh__mlkem__mlkem768PkeEncrypt(uint8_t *restrict v0_ct, const uint
     }
   }
   L0_fill_end0:;
-  clv_f174_ssh__mlkemMulAcc(v10_acc, v4_a, v5_y);
+  clv_f175_ssh__mlkemMulAcc(v10_acc, v4_a, v5_y);
   v50_p = v4_a + 512u;
   v52_p = v5_y + 512u;
-  clv_f174_ssh__mlkemMulAcc(v10_acc, v50_p, v52_p);
+  clv_f175_ssh__mlkemMulAcc(v10_acc, v50_p, v52_p);
   v56_p = v4_a + 1024u;
   v58_p = v5_y + 1024u;
-  clv_f174_ssh__mlkemMulAcc(v10_acc, v56_p, v58_p);
-  clv_f175_ssh__mlkemAccReduce(v8_u, v10_acc);
-  clv_f173_ssh__mlkemInvNttMont(v8_u);
-  clv_f177_ssh__mlkemAdd(v8_u, v6_e1);
-  clv_f187_ssh__mlkemCompressEncode10(v11_c10, v8_u);
+  clv_f175_ssh__mlkemMulAcc(v10_acc, v56_p, v58_p);
+  clv_f176_ssh__mlkemAccReduce(v8_u, v10_acc);
+  clv_f174_ssh__mlkemInvNttMont(v8_u);
+  clv_f178_ssh__mlkemAdd(v8_u, v6_e1);
+  clv_f188_ssh__mlkemCompressEncode10(v11_c10, v8_u);
   { size_t clv_n = (size_t)UINT64_C(320); if (clv_n > 0) __builtin_memcpy(v0_ct, v11_c10, clv_n); }
   v64_fill = UINT64_C(0);
   { /* block fill_end2 */
@@ -115082,18 +114757,18 @@ void clv_f159_ssh__mlkem__mlkem768PkeEncrypt(uint8_t *restrict v0_ct, const uint
   }
   L2_fill_end2:;
   v69_p = v4_a + 1536u;
-  clv_f174_ssh__mlkemMulAcc(v10_acc, v69_p, v5_y);
+  clv_f175_ssh__mlkemMulAcc(v10_acc, v69_p, v5_y);
   v75_p = v4_a + 2048u;
   v77_p = v5_y + 512u;
-  clv_f174_ssh__mlkemMulAcc(v10_acc, v75_p, v77_p);
+  clv_f175_ssh__mlkemMulAcc(v10_acc, v75_p, v77_p);
   v81_p = v4_a + 2560u;
   v83_p = v5_y + 1024u;
-  clv_f174_ssh__mlkemMulAcc(v10_acc, v81_p, v83_p);
-  clv_f175_ssh__mlkemAccReduce(v8_u, v10_acc);
-  clv_f173_ssh__mlkemInvNttMont(v8_u);
+  clv_f175_ssh__mlkemMulAcc(v10_acc, v81_p, v83_p);
+  clv_f176_ssh__mlkemAccReduce(v8_u, v10_acc);
+  clv_f174_ssh__mlkemInvNttMont(v8_u);
   v85_p = v6_e1 + 512u;
-  clv_f177_ssh__mlkemAdd(v8_u, v85_p);
-  clv_f187_ssh__mlkemCompressEncode10(v11_c10, v8_u);
+  clv_f178_ssh__mlkemAdd(v8_u, v85_p);
+  clv_f188_ssh__mlkemCompressEncode10(v11_c10, v8_u);
   v87_p = v0_ct + 320u;
   v89_fill = UINT64_C(0);
   { size_t clv_n = (size_t)UINT64_C(320); if (clv_n > 0) __builtin_memcpy(v87_p, v11_c10, clv_n); }
@@ -115109,18 +114784,18 @@ void clv_f159_ssh__mlkem__mlkem768PkeEncrypt(uint8_t *restrict v0_ct, const uint
   }
   L4_fill_end4:;
   v94_p = v4_a + 3072u;
-  clv_f174_ssh__mlkemMulAcc(v10_acc, v94_p, v5_y);
+  clv_f175_ssh__mlkemMulAcc(v10_acc, v94_p, v5_y);
   v100_p = v4_a + 3584u;
   v102_p = v5_y + 512u;
-  clv_f174_ssh__mlkemMulAcc(v10_acc, v100_p, v102_p);
+  clv_f175_ssh__mlkemMulAcc(v10_acc, v100_p, v102_p);
   v106_p = v4_a + 4096u;
   v108_p = v5_y + 1024u;
-  clv_f174_ssh__mlkemMulAcc(v10_acc, v106_p, v108_p);
-  clv_f175_ssh__mlkemAccReduce(v8_u, v10_acc);
-  clv_f173_ssh__mlkemInvNttMont(v8_u);
+  clv_f175_ssh__mlkemMulAcc(v10_acc, v106_p, v108_p);
+  clv_f176_ssh__mlkemAccReduce(v8_u, v10_acc);
+  clv_f174_ssh__mlkemInvNttMont(v8_u);
   v110_p = v6_e1 + 1024u;
-  clv_f177_ssh__mlkemAdd(v8_u, v110_p);
-  clv_f187_ssh__mlkemCompressEncode10(v11_c10, v8_u);
+  clv_f178_ssh__mlkemAdd(v8_u, v110_p);
+  clv_f188_ssh__mlkemCompressEncode10(v11_c10, v8_u);
   v112_p = v0_ct + 640u;
   v114_fill = UINT64_C(0);
   { size_t clv_n = (size_t)UINT64_C(320); if (clv_n > 0) __builtin_memcpy(v112_p, v11_c10, clv_n); }
@@ -115135,29 +114810,29 @@ void clv_f159_ssh__mlkem__mlkem768PkeEncrypt(uint8_t *restrict v0_ct, const uint
     }
   }
   L6_fill_end6:;
-  clv_f186_ssh__mlkemDecode12Public(v7_t, ((uint8_t *)v1_ek));
-  clv_f174_ssh__mlkemMulAcc(v10_acc, v7_t, v5_y);
+  clv_f187_ssh__mlkemDecode12Public(v7_t, ((uint8_t *)v1_ek));
+  clv_f175_ssh__mlkemMulAcc(v10_acc, v7_t, v5_y);
   v121_p = ((uint8_t *)v1_ek) + 384u;
-  clv_f186_ssh__mlkemDecode12Public(v7_t, v121_p);
+  clv_f187_ssh__mlkemDecode12Public(v7_t, v121_p);
   v123_p = v5_y + 512u;
-  clv_f174_ssh__mlkemMulAcc(v10_acc, v7_t, v123_p);
+  clv_f175_ssh__mlkemMulAcc(v10_acc, v7_t, v123_p);
   v125_p = ((uint8_t *)v1_ek) + 768u;
-  clv_f186_ssh__mlkemDecode12Public(v7_t, v125_p);
+  clv_f187_ssh__mlkemDecode12Public(v7_t, v125_p);
   v127_p = v5_y + 1024u;
-  clv_f174_ssh__mlkemMulAcc(v10_acc, v7_t, v127_p);
-  clv_f175_ssh__mlkemAccReduce(v8_u, v10_acc);
-  clv_f173_ssh__mlkemInvNttMont(v8_u);
-  clv_f182_ssh__mlkemNoise(v9_e2, ((uint8_t *)v3_r), 6u);
-  clv_f177_ssh__mlkemAdd(v8_u, v9_e2);
-  clv_f191_ssh__mlkemAddMessage(v8_u, ((uint8_t *)v2_m));
-  clv_f189_ssh__mlkemCompressEncode4(v12_c4, v8_u);
+  clv_f175_ssh__mlkemMulAcc(v10_acc, v7_t, v127_p);
+  clv_f176_ssh__mlkemAccReduce(v8_u, v10_acc);
+  clv_f174_ssh__mlkemInvNttMont(v8_u);
+  clv_f183_ssh__mlkemNoise(v9_e2, ((uint8_t *)v3_r), 6u);
+  clv_f178_ssh__mlkemAdd(v8_u, v9_e2);
+  clv_f192_ssh__mlkemAddMessage(v8_u, ((uint8_t *)v2_m));
+  clv_f190_ssh__mlkemCompressEncode4(v12_c4, v8_u);
   v128_p = v0_ct + 960u;
   { size_t clv_n = (size_t)UINT64_C(128); if (clv_n > 0) __builtin_memcpy(v128_p, v12_c4, clv_n); }
   return;
 }
 
 /* Flow function ssh__mlkem__mlkem768PkeDecrypt */
-void clv_f160_ssh__mlkem__mlkem768PkeDecrypt(uint8_t *restrict v0_m, const uint8_t *restrict v1_dk, const uint8_t *restrict v2_ct) {
+void clv_f161_ssh__mlkem__mlkem768PkeDecrypt(uint8_t *restrict v0_m, const uint8_t *restrict v1_dk, const uint8_t *restrict v2_ct) {
   uint8_t *v3_s = 0;
   uint8_t *v4_u = 0;
   uint8_t *v5_v = 0;
@@ -115183,32 +114858,32 @@ void clv_f160_ssh__mlkem__mlkem768PkeDecrypt(uint8_t *restrict v0_m, const uint8
   __builtin_memset(v4_u, 0, 512);
   __builtin_memset(v5_v, 0, 512);
   __builtin_memset(v6_acc, 0, 1024);
-  clv_f185_ssh__mlkemDecode12(v3_s, ((uint8_t *)v1_dk));
-  clv_f188_ssh__mlkemDecodeDecompress10(v4_u, ((uint8_t *)v2_ct));
-  clv_f169_ssh__mlkemNtt(v4_u);
-  clv_f174_ssh__mlkemMulAcc(v6_acc, v3_s, v4_u);
+  clv_f186_ssh__mlkemDecode12(v3_s, ((uint8_t *)v1_dk));
+  clv_f189_ssh__mlkemDecodeDecompress10(v4_u, ((uint8_t *)v2_ct));
+  clv_f170_ssh__mlkemNtt(v4_u);
+  clv_f175_ssh__mlkemMulAcc(v6_acc, v3_s, v4_u);
   v12_p = ((uint8_t *)v1_dk) + 384u;
-  clv_f185_ssh__mlkemDecode12(v3_s, v12_p);
+  clv_f186_ssh__mlkemDecode12(v3_s, v12_p);
   v14_p = ((uint8_t *)v2_ct) + 320u;
-  clv_f188_ssh__mlkemDecodeDecompress10(v4_u, v14_p);
-  clv_f169_ssh__mlkemNtt(v4_u);
-  clv_f174_ssh__mlkemMulAcc(v6_acc, v3_s, v4_u);
+  clv_f189_ssh__mlkemDecodeDecompress10(v4_u, v14_p);
+  clv_f170_ssh__mlkemNtt(v4_u);
+  clv_f175_ssh__mlkemMulAcc(v6_acc, v3_s, v4_u);
   v16_p = ((uint8_t *)v1_dk) + 768u;
-  clv_f185_ssh__mlkemDecode12(v3_s, v16_p);
+  clv_f186_ssh__mlkemDecode12(v3_s, v16_p);
   v18_p = ((uint8_t *)v2_ct) + 640u;
-  clv_f188_ssh__mlkemDecodeDecompress10(v4_u, v18_p);
-  clv_f169_ssh__mlkemNtt(v4_u);
-  clv_f174_ssh__mlkemMulAcc(v6_acc, v3_s, v4_u);
-  clv_f175_ssh__mlkemAccReduce(v4_u, v6_acc);
-  clv_f173_ssh__mlkemInvNttMont(v4_u);
+  clv_f189_ssh__mlkemDecodeDecompress10(v4_u, v18_p);
+  clv_f170_ssh__mlkemNtt(v4_u);
+  clv_f175_ssh__mlkemMulAcc(v6_acc, v3_s, v4_u);
+  clv_f176_ssh__mlkemAccReduce(v4_u, v6_acc);
+  clv_f174_ssh__mlkemInvNttMont(v4_u);
   v19_p = ((uint8_t *)v2_ct) + 960u;
-  clv_f190_ssh__mlkemDecodeDecompress4(v5_v, v19_p);
-  clv_f192_ssh__mlkemSubToMessage(v0_m, v5_v, v4_u);
+  clv_f191_ssh__mlkemDecodeDecompress4(v5_v, v19_p);
+  clv_f193_ssh__mlkemSubToMessage(v0_m, v5_v, v4_u);
   return;
 }
 
 /* Flow function ssh__mlkem768Keygen */
-void clv_f161_ssh__mlkem768Keygen(uint8_t *restrict v0_ek, uint8_t *restrict v1_dk, const uint8_t *restrict v2_d, const uint8_t *restrict v3_z) {
+void clv_f162_ssh__mlkem768Keygen(uint8_t *restrict v0_ek, uint8_t *restrict v1_dk, const uint8_t *restrict v2_d, const uint8_t *restrict v3_z) {
   uint8_t *v4_gin = 0;
   uint8_t *v7_g = 0;
   uint8_t *v8_rho = 0;
@@ -115319,7 +114994,7 @@ void clv_f161_ssh__mlkem768Keygen(uint8_t *restrict v0_ek, uint8_t *restrict v1_
   { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v4_gin, ((uint8_t *)v2_d), clv_n); }
   clv_st8(v4_gin + 32u, 3u);
   __builtin_memset(v7_g, 0, 64);
-  clv_f141_ssh__sha3_512Secret(v7_g, v4_gin, UINT64_C(33));
+  clv_f142_ssh__sha3_512Secret(v7_g, v4_gin, UINT64_C(33));
   __builtin_memset(v8_rho, 0, 32);
   __builtin_memset(v9_sigma, 0, 32);
   v10_i = UINT64_C(0);
@@ -115339,30 +115014,30 @@ void clv_f161_ssh__mlkem768Keygen(uint8_t *restrict v0_ek, uint8_t *restrict v1_
   }
   L0_for_end0:;
   __builtin_memset(v15_a, 0, 4608);
-  clv_f158_ssh__mlkem__mlkemMatrix768(v15_a, v8_rho, 0u);
+  clv_f159_ssh__mlkem__mlkemMatrix768(v15_a, v8_rho, 0u);
   __builtin_memset(v16_s, 0, 1536);
   __builtin_memset(v17_e, 0, 1536);
   v25_p = v16_s + 512u;
-  clv_f183_ssh__mlkemNoise2(v16_s, v25_p, v9_sigma, 0u, 1u);
+  clv_f184_ssh__mlkemNoise2(v16_s, v25_p, v9_sigma, 0u, 1u);
   v26_p = v16_s + 1024u;
-  clv_f183_ssh__mlkemNoise2(v26_p, v17_e, v9_sigma, 2u, 3u);
+  clv_f184_ssh__mlkemNoise2(v26_p, v17_e, v9_sigma, 2u, 3u);
   v34_p = v17_e + 512u;
   v35_p = v17_e + 1024u;
-  clv_f183_ssh__mlkemNoise2(v34_p, v35_p, v9_sigma, 4u, 5u);
+  clv_f184_ssh__mlkemNoise2(v34_p, v35_p, v9_sigma, 4u, 5u);
   __builtin_memset(v36_enc, 0, 384);
-  clv_f169_ssh__mlkemNtt(v16_s);
-  clv_f184_ssh__mlkemEncode12(v36_enc, v16_s);
+  clv_f170_ssh__mlkemNtt(v16_s);
+  clv_f185_ssh__mlkemEncode12(v36_enc, v16_s);
   { size_t clv_n = (size_t)UINT64_C(384); if (clv_n > 0) __builtin_memcpy(v1_dk, v36_enc, clv_n); }
   v45_p = v16_s + 512u;
-  clv_f169_ssh__mlkemNtt(v45_p);
+  clv_f170_ssh__mlkemNtt(v45_p);
   v47_p = v16_s + 512u;
-  clv_f184_ssh__mlkemEncode12(v36_enc, v47_p);
+  clv_f185_ssh__mlkemEncode12(v36_enc, v47_p);
   v49_p = v1_dk + 384u;
   v52_p = v16_s + 1024u;
   { size_t clv_n = (size_t)UINT64_C(384); if (clv_n > 0) __builtin_memcpy(v49_p, v36_enc, clv_n); }
-  clv_f169_ssh__mlkemNtt(v52_p);
+  clv_f170_ssh__mlkemNtt(v52_p);
   v54_p = v16_s + 1024u;
-  clv_f184_ssh__mlkemEncode12(v36_enc, v54_p);
+  clv_f185_ssh__mlkemEncode12(v36_enc, v54_p);
   v56_p = v1_dk + 768u;
   __builtin_memset(v58_t, 0, 512);
   __builtin_memset(v59_acc, 0, 1024);
@@ -115379,16 +115054,16 @@ void clv_f161_ssh__mlkem768Keygen(uint8_t *restrict v0_ek, uint8_t *restrict v1_
     }
   }
   L2_fill_end2:;
-  clv_f174_ssh__mlkemMulAcc(v59_acc, v15_a, v16_s);
+  clv_f175_ssh__mlkemMulAcc(v59_acc, v15_a, v16_s);
   v71_p = v15_a + 512u;
   v73_p = v16_s + 512u;
-  clv_f174_ssh__mlkemMulAcc(v59_acc, v71_p, v73_p);
+  clv_f175_ssh__mlkemMulAcc(v59_acc, v71_p, v73_p);
   v77_p = v15_a + 1024u;
   v79_p = v16_s + 1024u;
-  clv_f174_ssh__mlkemMulAcc(v59_acc, v77_p, v79_p);
-  clv_f169_ssh__mlkemNtt(v17_e);
-  clv_f176_ssh__mlkemAccReduceAdd(v58_t, v59_acc, v17_e);
-  clv_f184_ssh__mlkemEncode12(v36_enc, v58_t);
+  clv_f175_ssh__mlkemMulAcc(v59_acc, v77_p, v79_p);
+  clv_f170_ssh__mlkemNtt(v17_e);
+  clv_f177_ssh__mlkemAccReduceAdd(v58_t, v59_acc, v17_e);
+  clv_f185_ssh__mlkemEncode12(v36_enc, v58_t);
   v84_k = UINT64_C(0);
   { /* block for_end4 */
     L5_for5:; /* loop for5 */
@@ -115416,18 +115091,18 @@ void clv_f161_ssh__mlkem768Keygen(uint8_t *restrict v0_ek, uint8_t *restrict v1_
   }
   L6_fill_end6:;
   v94_p = v15_a + 1536u;
-  clv_f174_ssh__mlkemMulAcc(v59_acc, v94_p, v16_s);
+  clv_f175_ssh__mlkemMulAcc(v59_acc, v94_p, v16_s);
   v100_p = v15_a + 2048u;
   v102_p = v16_s + 512u;
-  clv_f174_ssh__mlkemMulAcc(v59_acc, v100_p, v102_p);
+  clv_f175_ssh__mlkemMulAcc(v59_acc, v100_p, v102_p);
   v106_p = v15_a + 2560u;
   v108_p = v16_s + 1024u;
-  clv_f174_ssh__mlkemMulAcc(v59_acc, v106_p, v108_p);
+  clv_f175_ssh__mlkemMulAcc(v59_acc, v106_p, v108_p);
   v110_p = v17_e + 512u;
-  clv_f169_ssh__mlkemNtt(v110_p);
+  clv_f170_ssh__mlkemNtt(v110_p);
   v112_p = v17_e + 512u;
-  clv_f176_ssh__mlkemAccReduceAdd(v58_t, v59_acc, v112_p);
-  clv_f184_ssh__mlkemEncode12(v36_enc, v58_t);
+  clv_f177_ssh__mlkemAccReduceAdd(v58_t, v59_acc, v112_p);
+  clv_f185_ssh__mlkemEncode12(v36_enc, v58_t);
   v113_k = UINT64_C(0);
   { /* block for_end8 */
     L9_for9:; /* loop for9 */
@@ -115455,18 +115130,18 @@ void clv_f161_ssh__mlkem768Keygen(uint8_t *restrict v0_ek, uint8_t *restrict v1_
   }
   L10_fill_end10:;
   v123_p = v15_a + 3072u;
-  clv_f174_ssh__mlkemMulAcc(v59_acc, v123_p, v16_s);
+  clv_f175_ssh__mlkemMulAcc(v59_acc, v123_p, v16_s);
   v129_p = v15_a + 3584u;
   v131_p = v16_s + 512u;
-  clv_f174_ssh__mlkemMulAcc(v59_acc, v129_p, v131_p);
+  clv_f175_ssh__mlkemMulAcc(v59_acc, v129_p, v131_p);
   v135_p = v15_a + 4096u;
   v137_p = v16_s + 1024u;
-  clv_f174_ssh__mlkemMulAcc(v59_acc, v135_p, v137_p);
+  clv_f175_ssh__mlkemMulAcc(v59_acc, v135_p, v137_p);
   v139_p = v17_e + 1024u;
-  clv_f169_ssh__mlkemNtt(v139_p);
+  clv_f170_ssh__mlkemNtt(v139_p);
   v141_p = v17_e + 1024u;
-  clv_f176_ssh__mlkemAccReduceAdd(v58_t, v59_acc, v141_p);
-  clv_f184_ssh__mlkemEncode12(v36_enc, v58_t);
+  clv_f177_ssh__mlkemAccReduceAdd(v58_t, v59_acc, v141_p);
+  clv_f185_ssh__mlkemEncode12(v36_enc, v58_t);
   v142_k = UINT64_C(0);
   { /* block for_end12 */
     L13_for13:; /* loop for13 */
@@ -115484,7 +115159,7 @@ void clv_f161_ssh__mlkem768Keygen(uint8_t *restrict v0_ek, uint8_t *restrict v1_
   v147_p = v0_ek + 1152u;
   __builtin_memset(v149_h, 0, 32);
   { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v147_p, v8_rho, clv_n); }
-  clv_f138_ssh__sha3_256(v149_h, v0_ek, UINT64_C(1184));
+  clv_f139_ssh__sha3_256(v149_h, v0_ek, UINT64_C(1184));
   v150_k_3 = UINT64_C(0);
   { /* block for_end14 */
     L15_for15:; /* loop for15 */
@@ -115520,7 +115195,7 @@ void clv_f161_ssh__mlkem768Keygen(uint8_t *restrict v0_ek, uint8_t *restrict v1_
 }
 
 /* Flow function ssh__mlkem768Encaps */
-void clv_f162_ssh__mlkem768Encaps(uint8_t *restrict v0_ct, uint8_t *restrict v1_ss, const uint8_t *restrict v2_ek, const uint8_t *restrict v3_m) {
+void clv_f163_ssh__mlkem768Encaps(uint8_t *restrict v0_ct, uint8_t *restrict v1_ss, const uint8_t *restrict v2_ek, const uint8_t *restrict v3_m) {
   uint8_t *v4_h = 0;
   uint8_t *v5_gin = 0;
   uint64_t v6_i = 0;
@@ -115555,7 +115230,7 @@ void clv_f162_ssh__mlkem768Encaps(uint8_t *restrict v0_ct, uint8_t *restrict v1_
   __builtin_memset(clv_stack4, 0, 1088);
   v18_c = clv_stack4;
   __builtin_memset(v4_h, 0, 32);
-  clv_f138_ssh__sha3_256(v4_h, ((uint8_t *)v2_ek), UINT64_C(1184));
+  clv_f139_ssh__sha3_256(v4_h, ((uint8_t *)v2_ek), UINT64_C(1184));
   __builtin_memset(v5_gin, 0, 64);
   v6_i = UINT64_C(0);
   { /* block for_end0 */
@@ -115574,7 +115249,7 @@ void clv_f162_ssh__mlkem768Encaps(uint8_t *restrict v0_ct, uint8_t *restrict v1_
   }
   L0_for_end0:;
   __builtin_memset(v11_g, 0, 64);
-  clv_f141_ssh__sha3_512Secret(v11_g, v5_gin, UINT64_C(64));
+  clv_f142_ssh__sha3_512Secret(v11_g, v5_gin, UINT64_C(64));
   __builtin_memset(v12_r, 0, 32);
   v13_i_1 = UINT64_C(0);
   { /* block for_end2 */
@@ -115593,7 +115268,7 @@ void clv_f162_ssh__mlkem768Encaps(uint8_t *restrict v0_ct, uint8_t *restrict v1_
   }
   L2_for_end2:;
   __builtin_memset(v18_c, 0, 1088);
-  clv_f159_ssh__mlkem__mlkem768PkeEncrypt(v18_c, ((uint8_t *)v2_ek), ((uint8_t *)v3_m), v12_r);
+  clv_f160_ssh__mlkem__mlkem768PkeEncrypt(v18_c, ((uint8_t *)v2_ek), ((uint8_t *)v3_m), v12_r);
   v19_i_2 = UINT64_C(0);
   { /* block for_end4 */
     L5_for5:; /* loop for5 */
@@ -115611,7 +115286,7 @@ void clv_f162_ssh__mlkem768Encaps(uint8_t *restrict v0_ct, uint8_t *restrict v1_
 }
 
 /* Flow function ssh__mlkem768Decaps */
-void clv_f163_ssh__mlkem768Decaps(uint8_t *restrict v0_ss, const uint8_t *restrict v1_dk, const uint8_t *restrict v2_ct) {
+void clv_f164_ssh__mlkem768Decaps(uint8_t *restrict v0_ss, const uint8_t *restrict v1_dk, const uint8_t *restrict v2_ct) {
   uint8_t *v3_m = 0;
   uint8_t *v4_gin = 0;
   uint64_t v5_i = 0;
@@ -115686,7 +115361,7 @@ void clv_f163_ssh__mlkem768Decaps(uint8_t *restrict v0_ss, const uint8_t *restri
   __builtin_memset(clv_stack7, 0, 1088);
   v32_c2 = clv_stack7;
   __builtin_memset(v3_m, 0, 32);
-  clv_f160_ssh__mlkem__mlkem768PkeDecrypt(v3_m, ((uint8_t *)v1_dk), ((uint8_t *)v2_ct));
+  clv_f161_ssh__mlkem__mlkem768PkeDecrypt(v3_m, ((uint8_t *)v1_dk), ((uint8_t *)v2_ct));
   __builtin_memset(v4_gin, 0, 64);
   v5_i = UINT64_C(0);
   { /* block for_end0 */
@@ -115706,7 +115381,7 @@ void clv_f163_ssh__mlkem768Decaps(uint8_t *restrict v0_ss, const uint8_t *restri
   }
   L0_for_end0:;
   __builtin_memset(v11_g, 0, 64);
-  clv_f141_ssh__sha3_512Secret(v11_g, v4_gin, UINT64_C(64));
+  clv_f142_ssh__sha3_512Secret(v11_g, v4_gin, UINT64_C(64));
   __builtin_memset(v12_r, 0, 32);
   v13_i_1 = UINT64_C(0);
   { /* block for_end2 */
@@ -115752,7 +115427,7 @@ void clv_f163_ssh__mlkem768Decaps(uint8_t *restrict v0_ss, const uint8_t *restri
   }
   L6_for_end6:;
   __builtin_memset(v26_kbar, 0, 32);
-  clv_f142_ssh__shake256Secret(v26_kbar, UINT64_C(32), v17_jin, UINT64_C(1120));
+  clv_f143_ssh__shake256Secret(v26_kbar, UINT64_C(32), v17_jin, UINT64_C(1120));
   __builtin_memset(v27_ek, 0, 1184);
   v28_i_4 = UINT64_C(0);
   { /* block for_end8 */
@@ -115769,7 +115444,7 @@ void clv_f163_ssh__mlkem768Decaps(uint8_t *restrict v0_ss, const uint8_t *restri
   }
   L8_for_end8:;
   __builtin_memset(v32_c2, 0, 1088);
-  clv_f159_ssh__mlkem__mlkem768PkeEncrypt(v32_c2, v27_ek, v3_m, v12_r);
+  clv_f160_ssh__mlkem__mlkem768PkeEncrypt(v32_c2, v27_ek, v3_m, v12_r);
   v33_diff = 0u;
   v34_i_5 = UINT64_C(0);
   { /* block for_end10 */
@@ -115813,7 +115488,7 @@ void clv_f163_ssh__mlkem768Decaps(uint8_t *restrict v0_ss, const uint8_t *restri
 }
 
 /* Flow function ssh__mlkem768CheckEk */
-bool clv_f164_ssh__mlkem768CheckEk(const uint8_t *restrict v0_ek) {
+bool clv_f165_ssh__mlkem768CheckEk(const uint8_t *restrict v0_ek) {
   uint16_t v1_bad = 0;
   uint64_t v2_i = 0;
   bool v3_t = 0;
@@ -115882,7 +115557,7 @@ bool clv_f164_ssh__mlkem768CheckEk(const uint8_t *restrict v0_ek) {
 }
 
 /* Flow function ssh__mlkem_arith__vFqMul */
-clv_v8u16 clv_f165_ssh__mlkem_arith__vFqMul(clv_v8u16 v0_a, clv_v8u16 v1_w, clv_v8u16 v2_wsh) {
+clv_v8u16 clv_f166_ssh__mlkem_arith__vFqMul(clv_v8u16 v0_a, clv_v8u16 v1_w, clv_v8u16 v2_wsh) {
   clv_v8u16 v3_pr = {0};
   clv_v8u16 v4_pr = {0};
   clv_v8u16 v5_pr = {0};
@@ -115897,7 +115572,7 @@ clv_v8u16 clv_f165_ssh__mlkem_arith__vFqMul(clv_v8u16 v0_a, clv_v8u16 v1_w, clv_
 }
 
 /* Flow function ssh__mlkem_arith__nttLayer64 */
-void clv_f166_ssh__mlkem_arith__nttLayer64(uint8_t *restrict v0_a) {
+void clv_f167_ssh__mlkem_arith__nttLayer64(uint8_t *restrict v0_a) {
   uint8_t *v1_ssh__mlkem_arith__MLKEM_ZETA_S = 0;
   uint16_t v3_ld = 0;
   clv_v8u16 v4_pr = {0};
@@ -116338,7 +116013,7 @@ void clv_f166_ssh__mlkem_arith__nttLayer64(uint8_t *restrict v0_a) {
 }
 
 /* Flow function ssh__mlkem_arith__nttLayer32 */
-void clv_f167_ssh__mlkem_arith__nttLayer32(uint8_t *restrict v0_a) {
+void clv_f168_ssh__mlkem_arith__nttLayer32(uint8_t *restrict v0_a) {
   uint8_t *v1_ssh__mlkem_arith__MLKEM_ZETA_S = 0;
   uint16_t v3_ld = 0;
   clv_v8u16 v4_pr = {0};
@@ -116795,7 +116470,7 @@ void clv_f167_ssh__mlkem_arith__nttLayer32(uint8_t *restrict v0_a) {
 }
 
 /* Flow function ssh__mlkem_arith__nttLayer16 */
-void clv_f168_ssh__mlkem_arith__nttLayer16(uint8_t *restrict v0_a) {
+void clv_f169_ssh__mlkem_arith__nttLayer16(uint8_t *restrict v0_a) {
   uint8_t *v1_ssh__mlkem_arith__MLKEM_ZETA_S = 0;
   uint16_t v3_ld = 0;
   clv_v8u16 v4_pr = {0};
@@ -117284,7 +116959,7 @@ void clv_f168_ssh__mlkem_arith__nttLayer16(uint8_t *restrict v0_a) {
 }
 
 /* Flow function ssh__mlkemNtt */
-void clv_f169_ssh__mlkemNtt(uint8_t *restrict v0_a) {
+void clv_f170_ssh__mlkemNtt(uint8_t *restrict v0_a) {
   clv_v8u16 v2_vld = {0};
   clv_v8u16 v4_vld = {0};
   uint8_t *v5_ssh__mlkem_arith__MLKEM_ZETA_S = 0;
@@ -118694,112 +118369,112 @@ void clv_f169_ssh__mlkemNtt(uint8_t *restrict v0_a) {
     v1769_pr = (clv_v8u16){(uint16_t)(v1768_ld), (uint16_t)(v1768_ld), (uint16_t)(v1768_ld), (uint16_t)(v1768_ld), (uint16_t)(v1768_ld), (uint16_t)(v1768_ld), (uint16_t)(v1768_ld), (uint16_t)(v1768_ld)};
     __builtin_memcpy(&v1771_vld, v0_a, 16);
     __builtin_memcpy(&v1773_vld, v0_a + 256u, 16);
-    v1774_call = clv_f165_ssh__mlkem_arith__vFqMul(v1773_vld, v1766_pr, v1769_pr);
+    v1774_call = clv_f166_ssh__mlkem_arith__vFqMul(v1773_vld, v1766_pr, v1769_pr);
     v1775_pr = v1771_vld + v1774_call;
     __builtin_memcpy(v0_a, &v1775_pr, 16);
     v1776_pr = v1771_vld - v1774_call;
     __builtin_memcpy(v0_a + 256u, &v1776_pr, 16);
     __builtin_memcpy(&v1779_vld, v0_a + 16u, 16);
     __builtin_memcpy(&v1781_vld, v0_a + 272u, 16);
-    v1782_call = clv_f165_ssh__mlkem_arith__vFqMul(v1781_vld, v1766_pr, v1769_pr);
+    v1782_call = clv_f166_ssh__mlkem_arith__vFqMul(v1781_vld, v1766_pr, v1769_pr);
     v1783_pr = v1779_vld + v1782_call;
     __builtin_memcpy(v0_a + 16u, &v1783_pr, 16);
     v1784_pr = v1779_vld - v1782_call;
     __builtin_memcpy(v0_a + 272u, &v1784_pr, 16);
     __builtin_memcpy(&v1787_vld, v0_a + 32u, 16);
     __builtin_memcpy(&v1789_vld, v0_a + 288u, 16);
-    v1790_call = clv_f165_ssh__mlkem_arith__vFqMul(v1789_vld, v1766_pr, v1769_pr);
+    v1790_call = clv_f166_ssh__mlkem_arith__vFqMul(v1789_vld, v1766_pr, v1769_pr);
     v1791_pr = v1787_vld + v1790_call;
     __builtin_memcpy(v0_a + 32u, &v1791_pr, 16);
     v1792_pr = v1787_vld - v1790_call;
     __builtin_memcpy(v0_a + 288u, &v1792_pr, 16);
     __builtin_memcpy(&v1795_vld, v0_a + 48u, 16);
     __builtin_memcpy(&v1797_vld, v0_a + 304u, 16);
-    v1798_call = clv_f165_ssh__mlkem_arith__vFqMul(v1797_vld, v1766_pr, v1769_pr);
+    v1798_call = clv_f166_ssh__mlkem_arith__vFqMul(v1797_vld, v1766_pr, v1769_pr);
     v1799_pr = v1795_vld + v1798_call;
     __builtin_memcpy(v0_a + 48u, &v1799_pr, 16);
     v1800_pr = v1795_vld - v1798_call;
     __builtin_memcpy(v0_a + 304u, &v1800_pr, 16);
     __builtin_memcpy(&v1803_vld, v0_a + 64u, 16);
     __builtin_memcpy(&v1805_vld, v0_a + 320u, 16);
-    v1806_call = clv_f165_ssh__mlkem_arith__vFqMul(v1805_vld, v1766_pr, v1769_pr);
+    v1806_call = clv_f166_ssh__mlkem_arith__vFqMul(v1805_vld, v1766_pr, v1769_pr);
     v1807_pr = v1803_vld + v1806_call;
     __builtin_memcpy(v0_a + 64u, &v1807_pr, 16);
     v1808_pr = v1803_vld - v1806_call;
     __builtin_memcpy(v0_a + 320u, &v1808_pr, 16);
     __builtin_memcpy(&v1811_vld, v0_a + 80u, 16);
     __builtin_memcpy(&v1813_vld, v0_a + 336u, 16);
-    v1814_call = clv_f165_ssh__mlkem_arith__vFqMul(v1813_vld, v1766_pr, v1769_pr);
+    v1814_call = clv_f166_ssh__mlkem_arith__vFqMul(v1813_vld, v1766_pr, v1769_pr);
     v1815_pr = v1811_vld + v1814_call;
     __builtin_memcpy(v0_a + 80u, &v1815_pr, 16);
     v1816_pr = v1811_vld - v1814_call;
     __builtin_memcpy(v0_a + 336u, &v1816_pr, 16);
     __builtin_memcpy(&v1819_vld, v0_a + 96u, 16);
     __builtin_memcpy(&v1821_vld, v0_a + 352u, 16);
-    v1822_call = clv_f165_ssh__mlkem_arith__vFqMul(v1821_vld, v1766_pr, v1769_pr);
+    v1822_call = clv_f166_ssh__mlkem_arith__vFqMul(v1821_vld, v1766_pr, v1769_pr);
     v1823_pr = v1819_vld + v1822_call;
     __builtin_memcpy(v0_a + 96u, &v1823_pr, 16);
     v1824_pr = v1819_vld - v1822_call;
     __builtin_memcpy(v0_a + 352u, &v1824_pr, 16);
     __builtin_memcpy(&v1827_vld, v0_a + 112u, 16);
     __builtin_memcpy(&v1829_vld, v0_a + 368u, 16);
-    v1830_call = clv_f165_ssh__mlkem_arith__vFqMul(v1829_vld, v1766_pr, v1769_pr);
+    v1830_call = clv_f166_ssh__mlkem_arith__vFqMul(v1829_vld, v1766_pr, v1769_pr);
     v1831_pr = v1827_vld + v1830_call;
     __builtin_memcpy(v0_a + 112u, &v1831_pr, 16);
     v1832_pr = v1827_vld - v1830_call;
     __builtin_memcpy(v0_a + 368u, &v1832_pr, 16);
     __builtin_memcpy(&v1835_vld, v0_a + 128u, 16);
     __builtin_memcpy(&v1837_vld, v0_a + 384u, 16);
-    v1838_call = clv_f165_ssh__mlkem_arith__vFqMul(v1837_vld, v1766_pr, v1769_pr);
+    v1838_call = clv_f166_ssh__mlkem_arith__vFqMul(v1837_vld, v1766_pr, v1769_pr);
     v1839_pr = v1835_vld + v1838_call;
     __builtin_memcpy(v0_a + 128u, &v1839_pr, 16);
     v1840_pr = v1835_vld - v1838_call;
     __builtin_memcpy(v0_a + 384u, &v1840_pr, 16);
     __builtin_memcpy(&v1843_vld, v0_a + 144u, 16);
     __builtin_memcpy(&v1845_vld, v0_a + 400u, 16);
-    v1846_call = clv_f165_ssh__mlkem_arith__vFqMul(v1845_vld, v1766_pr, v1769_pr);
+    v1846_call = clv_f166_ssh__mlkem_arith__vFqMul(v1845_vld, v1766_pr, v1769_pr);
     v1847_pr = v1843_vld + v1846_call;
     __builtin_memcpy(v0_a + 144u, &v1847_pr, 16);
     v1848_pr = v1843_vld - v1846_call;
     __builtin_memcpy(v0_a + 400u, &v1848_pr, 16);
     __builtin_memcpy(&v1851_vld, v0_a + 160u, 16);
     __builtin_memcpy(&v1853_vld, v0_a + 416u, 16);
-    v1854_call = clv_f165_ssh__mlkem_arith__vFqMul(v1853_vld, v1766_pr, v1769_pr);
+    v1854_call = clv_f166_ssh__mlkem_arith__vFqMul(v1853_vld, v1766_pr, v1769_pr);
     v1855_pr = v1851_vld + v1854_call;
     __builtin_memcpy(v0_a + 160u, &v1855_pr, 16);
     v1856_pr = v1851_vld - v1854_call;
     __builtin_memcpy(v0_a + 416u, &v1856_pr, 16);
     __builtin_memcpy(&v1859_vld, v0_a + 176u, 16);
     __builtin_memcpy(&v1861_vld, v0_a + 432u, 16);
-    v1862_call = clv_f165_ssh__mlkem_arith__vFqMul(v1861_vld, v1766_pr, v1769_pr);
+    v1862_call = clv_f166_ssh__mlkem_arith__vFqMul(v1861_vld, v1766_pr, v1769_pr);
     v1863_pr = v1859_vld + v1862_call;
     __builtin_memcpy(v0_a + 176u, &v1863_pr, 16);
     v1864_pr = v1859_vld - v1862_call;
     __builtin_memcpy(v0_a + 432u, &v1864_pr, 16);
     __builtin_memcpy(&v1867_vld, v0_a + 192u, 16);
     __builtin_memcpy(&v1869_vld, v0_a + 448u, 16);
-    v1870_call = clv_f165_ssh__mlkem_arith__vFqMul(v1869_vld, v1766_pr, v1769_pr);
+    v1870_call = clv_f166_ssh__mlkem_arith__vFqMul(v1869_vld, v1766_pr, v1769_pr);
     v1871_pr = v1867_vld + v1870_call;
     __builtin_memcpy(v0_a + 192u, &v1871_pr, 16);
     v1872_pr = v1867_vld - v1870_call;
     __builtin_memcpy(v0_a + 448u, &v1872_pr, 16);
     __builtin_memcpy(&v1875_vld, v0_a + 208u, 16);
     __builtin_memcpy(&v1877_vld, v0_a + 464u, 16);
-    v1878_call = clv_f165_ssh__mlkem_arith__vFqMul(v1877_vld, v1766_pr, v1769_pr);
+    v1878_call = clv_f166_ssh__mlkem_arith__vFqMul(v1877_vld, v1766_pr, v1769_pr);
     v1879_pr = v1875_vld + v1878_call;
     __builtin_memcpy(v0_a + 208u, &v1879_pr, 16);
     v1880_pr = v1875_vld - v1878_call;
     __builtin_memcpy(v0_a + 464u, &v1880_pr, 16);
     __builtin_memcpy(&v1883_vld, v0_a + 224u, 16);
     __builtin_memcpy(&v1885_vld, v0_a + 480u, 16);
-    v1886_call = clv_f165_ssh__mlkem_arith__vFqMul(v1885_vld, v1766_pr, v1769_pr);
+    v1886_call = clv_f166_ssh__mlkem_arith__vFqMul(v1885_vld, v1766_pr, v1769_pr);
     v1887_pr = v1883_vld + v1886_call;
     __builtin_memcpy(v0_a + 224u, &v1887_pr, 16);
     v1888_pr = v1883_vld - v1886_call;
     __builtin_memcpy(v0_a + 480u, &v1888_pr, 16);
     __builtin_memcpy(&v1891_vld, v0_a + 240u, 16);
     __builtin_memcpy(&v1893_vld, v0_a + 496u, 16);
-    v1894_call = clv_f165_ssh__mlkem_arith__vFqMul(v1893_vld, v1766_pr, v1769_pr);
+    v1894_call = clv_f166_ssh__mlkem_arith__vFqMul(v1893_vld, v1766_pr, v1769_pr);
     v1895_pr = v1891_vld + v1894_call;
     __builtin_memcpy(v0_a + 240u, &v1895_pr, 16);
     v1896_pr = v1891_vld - v1894_call;
@@ -118807,10 +118482,10 @@ void clv_f169_ssh__mlkemNtt(uint8_t *restrict v0_a) {
     goto L0_opt_inline_1763_exit;
   }
   L0_opt_inline_1763_exit:;
-  clv_f166_ssh__mlkem_arith__nttLayer64(v0_a);
-  clv_f167_ssh__mlkem_arith__nttLayer32(v0_a);
+  clv_f167_ssh__mlkem_arith__nttLayer64(v0_a);
+  clv_f168_ssh__mlkem_arith__nttLayer32(v0_a);
   v5_ssh__mlkem_arith__MLKEM_ZETA_S = (uint8_t *)clv_d12_ssh__mlkem_arith__MLKEM_ZETA_S;
-  clv_f168_ssh__mlkem_arith__nttLayer16(v0_a);
+  clv_f169_ssh__mlkem_arith__nttLayer16(v0_a);
   v9_ssh__mlkem_arith__MLKEM_ZETA_S_SH = (uint8_t *)clv_d13_ssh__mlkem_arith__MLKEM_ZETA_S_SH;
   v7_ld = clv_ld16(v5_ssh__mlkem_arith__MLKEM_ZETA_S + 32u);
   v11_ld = clv_ld16(v9_ssh__mlkem_arith__MLKEM_ZETA_S_SH + 32u);
@@ -120608,7 +120283,7 @@ void clv_f169_ssh__mlkemNtt(uint8_t *restrict v0_a) {
 }
 
 /* Flow function ssh__mlkem_arith__invNttLayer16 */
-void clv_f170_ssh__mlkem_arith__invNttLayer16(uint8_t *restrict v0_a) {
+void clv_f171_ssh__mlkem_arith__invNttLayer16(uint8_t *restrict v0_a) {
   uint8_t *v2_ssh__mlkem_arith__MLKEM_ZETA_S = 0;
   uint16_t v3_ld = 0;
   clv_v8u16 v4_pr = {0};
@@ -121097,7 +120772,7 @@ void clv_f170_ssh__mlkem_arith__invNttLayer16(uint8_t *restrict v0_a) {
 }
 
 /* Flow function ssh__mlkem_arith__invNttLayer32 */
-void clv_f171_ssh__mlkem_arith__invNttLayer32(uint8_t *restrict v0_a) {
+void clv_f172_ssh__mlkem_arith__invNttLayer32(uint8_t *restrict v0_a) {
   uint8_t *v2_ssh__mlkem_arith__MLKEM_ZETA_S = 0;
   uint16_t v3_ld = 0;
   clv_v8u16 v4_pr = {0};
@@ -121554,7 +121229,7 @@ void clv_f171_ssh__mlkem_arith__invNttLayer32(uint8_t *restrict v0_a) {
 }
 
 /* Flow function ssh__mlkem_arith__invNttLayer64 */
-void clv_f172_ssh__mlkem_arith__invNttLayer64(uint8_t *restrict v0_a) {
+void clv_f173_ssh__mlkem_arith__invNttLayer64(uint8_t *restrict v0_a) {
   uint8_t *v2_ssh__mlkem_arith__MLKEM_ZETA_S = 0;
   uint16_t v3_ld = 0;
   clv_v8u16 v4_pr = {0};
@@ -121995,7 +121670,7 @@ void clv_f172_ssh__mlkem_arith__invNttLayer64(uint8_t *restrict v0_a) {
 }
 
 /* Flow function ssh__mlkemInvNttMont */
-void clv_f173_ssh__mlkemInvNttMont(uint8_t *restrict v0_a) {
+void clv_f174_ssh__mlkemInvNttMont(uint8_t *restrict v0_a) {
   uint8_t *v4_ssh__mlkem_arith__MLKEM_ZETA_S = 0;
   uint16_t v5_ld = 0;
   uint16_t v7_ld = 0;
@@ -125138,9 +124813,9 @@ void clv_f173_ssh__mlkemInvNttMont(uint8_t *restrict v0_a) {
   __builtin_memcpy(v0_a + 464u, &v856_call, 16);
   __builtin_memcpy(v0_a + 480u, &v910_call, 16);
   __builtin_memcpy(v0_a + 496u, &v913_call, 16);
-  clv_f170_ssh__mlkem_arith__invNttLayer16(v0_a);
-  clv_f171_ssh__mlkem_arith__invNttLayer32(v0_a);
-  clv_f172_ssh__mlkem_arith__invNttLayer64(v0_a);
+  clv_f171_ssh__mlkem_arith__invNttLayer16(v0_a);
+  clv_f172_ssh__mlkem_arith__invNttLayer32(v0_a);
+  clv_f173_ssh__mlkem_arith__invNttLayer64(v0_a);
   v915_v = UINT64_C(0);
   { /* block for_end0 */
     L81_for1:; /* loop for1 */
@@ -126089,7 +125764,7 @@ void clv_f173_ssh__mlkemInvNttMont(uint8_t *restrict v0_a) {
 }
 
 /* Flow function ssh__mlkemMulAcc */
-void clv_f174_ssh__mlkemMulAcc(uint8_t *restrict v0_acc, const uint8_t *restrict v1_a, const uint8_t *restrict v2_b) {
+void clv_f175_ssh__mlkemMulAcc(uint8_t *restrict v0_acc, const uint8_t *restrict v1_a, const uint8_t *restrict v2_b) {
   clv_v4u32 v3_pr = {0};
   clv_v4u32 v4_pr = {0};
   clv_v4u32 v5_pr = {0};
@@ -126201,7 +125876,7 @@ void clv_f174_ssh__mlkemMulAcc(uint8_t *restrict v0_acc, const uint8_t *restrict
 }
 
 /* Flow function ssh__mlkemAccReduce */
-void clv_f175_ssh__mlkemAccReduce(uint8_t *restrict v0_r, const uint8_t *restrict v1_acc) {
+void clv_f176_ssh__mlkemAccReduce(uint8_t *restrict v0_r, const uint8_t *restrict v1_acc) {
   clv_v4u32 v2_pr = {0};
   clv_v4u32 v3_pr = {0};
   clv_v4u32 v4_pr = {0};
@@ -126270,7 +125945,7 @@ void clv_f175_ssh__mlkemAccReduce(uint8_t *restrict v0_r, const uint8_t *restric
 }
 
 /* Flow function ssh__mlkemAccReduceAdd */
-void clv_f176_ssh__mlkemAccReduceAdd(uint8_t *restrict v0_r, const uint8_t *restrict v1_acc, const uint8_t *restrict v2_e) {
+void clv_f177_ssh__mlkemAccReduceAdd(uint8_t *restrict v0_r, const uint8_t *restrict v1_acc, const uint8_t *restrict v2_e) {
   clv_v4u32 v3_pr = {0};
   clv_v4u32 v4_pr = {0};
   clv_v4u32 v5_pr = {0};
@@ -126387,7 +126062,7 @@ void clv_f176_ssh__mlkemAccReduceAdd(uint8_t *restrict v0_r, const uint8_t *rest
 }
 
 /* Flow function ssh__mlkemAdd */
-void clv_f177_ssh__mlkemAdd(uint8_t *restrict v0_r, const uint8_t *restrict v1_a) {
+void clv_f178_ssh__mlkemAdd(uint8_t *restrict v0_r, const uint8_t *restrict v1_a) {
   clv_v8u16 v2_pr = {0};
   uint64_t v3_v = 0;
   bool v4_t = 0;
@@ -126424,7 +126099,7 @@ void clv_f177_ssh__mlkemAdd(uint8_t *restrict v0_r, const uint8_t *restrict v1_a
 }
 
 /* Flow function ssh__mlkem_arith__mlkemRejBlock */
-uint64_t clv_f178_ssh__mlkem_arith__mlkemRejBlock(uint8_t *restrict v0_t, const uint8_t *restrict v1_buf, uint64_t v2_n0) {
+uint64_t clv_f179_ssh__mlkem_arith__mlkemRejBlock(uint8_t *restrict v0_t, const uint8_t *restrict v1_buf, uint64_t v2_n0) {
   uint64_t v3_n = 0;
   uint64_t v4_i = 0;
   bool v5_t = 0;
@@ -126504,7 +126179,7 @@ uint64_t clv_f178_ssh__mlkem_arith__mlkemRejBlock(uint8_t *restrict v0_t, const 
 }
 
 /* Flow function ssh__mlkemSampleNtt */
-void clv_f179_ssh__mlkemSampleNtt(uint8_t *restrict v0_p, const uint8_t *restrict v1_seed) {
+void clv_f180_ssh__mlkemSampleNtt(uint8_t *restrict v0_p, const uint8_t *restrict v1_seed) {
   uint8_t *v2_s = 0;
   uint8_t *v3_b = 0;
   uint8_t *v4_t = 0;
@@ -126529,7 +126204,7 @@ void clv_f179_ssh__mlkemSampleNtt(uint8_t *restrict v0_p, const uint8_t *restric
   __builtin_memset(v2_s, 0, 200);
   __builtin_memset(v3_b, 0, 168);
   __builtin_memset(v4_t, 0, 768);
-  clv_f139_ssh__shake128Start34(v2_s, ((uint8_t *)v1_seed));
+  clv_f140_ssh__shake128Start34(v2_s, ((uint8_t *)v1_seed));
   v5_n = UINT64_C(0);
   v6_blk = UINT64_C(0);
   { /* block for_end0 */
@@ -126538,7 +126213,7 @@ void clv_f179_ssh__mlkemSampleNtt(uint8_t *restrict v0_p, const uint8_t *restric
       v7_t = v6_blk >= UINT64_C(0xffffffff);
       if (v7_t) goto L0_for_end0;
       { /* block inl_12_exit */
-        clv_f134_ssh__keccakF1600(v2_s);
+        clv_f135_ssh__keccakF1600(v2_s);
         v14_i = UINT64_C(0);
         { /* block inl_12_for_end0 */
           L4_inl_12_for1:; /* loop inl_12_for1 */
@@ -126556,7 +126231,7 @@ void clv_f179_ssh__mlkemSampleNtt(uint8_t *restrict v0_p, const uint8_t *restric
         goto L2_inl_12_exit;
       }
       L2_inl_12_exit:;
-      v8_call = clv_f178_ssh__mlkem_arith__mlkemRejBlock(v4_t, v3_b, v5_n);
+      v8_call = clv_f179_ssh__mlkem_arith__mlkemRejBlock(v4_t, v3_b, v5_n);
       v5_n = v8_call;
       v9_t = v8_call >= UINT64_C(256);
       if (v9_t) {
@@ -126572,7 +126247,7 @@ void clv_f179_ssh__mlkemSampleNtt(uint8_t *restrict v0_p, const uint8_t *restric
 }
 
 /* Flow function ssh__mlkemSampleNtt2 */
-void clv_f180_ssh__mlkemSampleNtt2(uint8_t *restrict v0_p0, uint8_t *restrict v1_p1, const uint8_t *restrict v2_seed0, const uint8_t *restrict v3_seed1) {
+void clv_f181_ssh__mlkemSampleNtt2(uint8_t *restrict v0_p0, uint8_t *restrict v1_p1, const uint8_t *restrict v2_seed0, const uint8_t *restrict v3_seed1) {
   uint8_t *v4_s0 = 0;
   uint8_t *v5_s1 = 0;
   uint8_t *v6_b0 = 0;
@@ -126620,8 +126295,8 @@ void clv_f180_ssh__mlkemSampleNtt2(uint8_t *restrict v0_p0, uint8_t *restrict v1
   __builtin_memset(v7_b1, 0, 168);
   __builtin_memset(v8_t0, 0, 768);
   __builtin_memset(v9_t1, 0, 768);
-  clv_f139_ssh__shake128Start34(v4_s0, ((uint8_t *)v2_seed0));
-  clv_f139_ssh__shake128Start34(v5_s1, ((uint8_t *)v3_seed1));
+  clv_f140_ssh__shake128Start34(v4_s0, ((uint8_t *)v2_seed0));
+  clv_f140_ssh__shake128Start34(v5_s1, ((uint8_t *)v3_seed1));
   v10_n0 = UINT64_C(0);
   v11_n1 = UINT64_C(0);
   v12_blk = UINT64_C(0);
@@ -126631,7 +126306,7 @@ void clv_f180_ssh__mlkemSampleNtt2(uint8_t *restrict v0_p0, uint8_t *restrict v1
       v13_t = v12_blk >= UINT64_C(0xffffffff);
       if (v13_t) goto L0_for_end0;
       { /* block inl_25_exit */
-        clv_f133_ssh__keccakF1600x2(v4_s0, v5_s1);
+        clv_f134_ssh__keccakF1600x2(v4_s0, v5_s1);
         v29_i = UINT64_C(0);
         { /* block inl_25_for_end0 */
           L4_inl_25_for1:; /* loop inl_25_for1 */
@@ -126654,12 +126329,12 @@ void clv_f180_ssh__mlkemSampleNtt2(uint8_t *restrict v0_p0, uint8_t *restrict v1
       L2_inl_25_exit:;
       v14_t = v10_n0 < UINT64_C(256);
       if (v14_t) {
-        v15_call = clv_f178_ssh__mlkem_arith__mlkemRejBlock(v8_t0, v6_b0, v10_n0);
+        v15_call = clv_f179_ssh__mlkem_arith__mlkemRejBlock(v8_t0, v6_b0, v10_n0);
         v10_n0 = v15_call;
       }
       v16_t = v11_n1 < UINT64_C(256);
       if (v16_t) {
-        v17_call = clv_f178_ssh__mlkem_arith__mlkemRejBlock(v9_t1, v7_b1, v11_n1);
+        v17_call = clv_f179_ssh__mlkem_arith__mlkemRejBlock(v9_t1, v7_b1, v11_n1);
         v11_n1 = v17_call;
       }
       v18_t = v10_n0 >= UINT64_C(256);
@@ -126683,7 +126358,7 @@ void clv_f180_ssh__mlkemSampleNtt2(uint8_t *restrict v0_p0, uint8_t *restrict v1
 }
 
 /* Flow function ssh__mlkemCbd2 */
-void clv_f181_ssh__mlkemCbd2(uint8_t *restrict v0_p, const uint8_t *restrict v1_buf) {
+void clv_f182_ssh__mlkemCbd2(uint8_t *restrict v0_p, const uint8_t *restrict v1_buf) {
   uint64_t v2_i = 0;
   bool v3_t = 0;
   uint64_t v4_t = 0;
@@ -127009,7 +126684,7 @@ void clv_f181_ssh__mlkemCbd2(uint8_t *restrict v0_p, const uint8_t *restrict v1_
 }
 
 /* Flow function ssh__mlkemNoise */
-void clv_f182_ssh__mlkemNoise(uint8_t *restrict v0_p, const uint8_t *restrict v1_seed, uint8_t v2_nonce) {
+void clv_f183_ssh__mlkemNoise(uint8_t *restrict v0_p, const uint8_t *restrict v1_seed, uint8_t v2_nonce) {
   uint8_t *v3_s = 0;
   uint8_t *v4_buf = 0;
   uint64_t v8_i = 0;
@@ -127024,9 +126699,9 @@ void clv_f182_ssh__mlkemNoise(uint8_t *restrict v0_p, const uint8_t *restrict v1
   v4_buf = clv_stack1;
   __builtin_memset(v3_s, 0, 200);
   __builtin_memset(v4_buf, 0, 136);
-  clv_f143_ssh__shake256StartSecret33(v3_s, ((uint8_t *)v1_seed), v2_nonce);
+  clv_f144_ssh__shake256StartSecret33(v3_s, ((uint8_t *)v1_seed), v2_nonce);
   { /* block inl_6_exit */
-    clv_f136_ssh__keccakF1600Secret(v3_s);
+    clv_f137_ssh__keccakF1600Secret(v3_s);
     v8_i = UINT64_C(0);
     { /* block inl_6_for_end0 */
       L2_inl_6_for1:; /* loop inl_6_for1 */
@@ -127044,12 +126719,12 @@ void clv_f182_ssh__mlkemNoise(uint8_t *restrict v0_p, const uint8_t *restrict v1
     goto L0_inl_6_exit;
   }
   L0_inl_6_exit:;
-  clv_f181_ssh__mlkemCbd2(v0_p, v4_buf);
+  clv_f182_ssh__mlkemCbd2(v0_p, v4_buf);
   return;
 }
 
 /* Flow function ssh__mlkemNoise2 */
-void clv_f183_ssh__mlkemNoise2(uint8_t *restrict v0_p0, uint8_t *restrict v1_p1, const uint8_t *restrict v2_seed, uint8_t v3_nonce0, uint8_t v4_nonce1) {
+void clv_f184_ssh__mlkemNoise2(uint8_t *restrict v0_p0, uint8_t *restrict v1_p1, const uint8_t *restrict v2_seed, uint8_t v3_nonce0, uint8_t v4_nonce1) {
   uint8_t *v5_s0 = 0;
   uint8_t *v6_s1 = 0;
   uint8_t *v7_buf0 = 0;
@@ -127076,10 +126751,10 @@ void clv_f183_ssh__mlkemNoise2(uint8_t *restrict v0_p0, uint8_t *restrict v1_p1,
   __builtin_memset(v6_s1, 0, 200);
   __builtin_memset(v7_buf0, 0, 136);
   __builtin_memset(v8_buf1, 0, 136);
-  clv_f143_ssh__shake256StartSecret33(v5_s0, ((uint8_t *)v2_seed), v3_nonce0);
-  clv_f143_ssh__shake256StartSecret33(v6_s1, ((uint8_t *)v2_seed), v4_nonce1);
+  clv_f144_ssh__shake256StartSecret33(v5_s0, ((uint8_t *)v2_seed), v3_nonce0);
+  clv_f144_ssh__shake256StartSecret33(v6_s1, ((uint8_t *)v2_seed), v4_nonce1);
   { /* block inl_11_exit */
-    clv_f135_ssh__keccakF1600x2Secret(v5_s0, v6_s1);
+    clv_f136_ssh__keccakF1600x2Secret(v5_s0, v6_s1);
     v15_i = UINT64_C(0);
     { /* block inl_11_for_end0 */
       L2_inl_11_for1:; /* loop inl_11_for1 */
@@ -127100,13 +126775,13 @@ void clv_f183_ssh__mlkemNoise2(uint8_t *restrict v0_p0, uint8_t *restrict v1_p1,
     goto L0_inl_11_exit;
   }
   L0_inl_11_exit:;
-  clv_f181_ssh__mlkemCbd2(v0_p0, v7_buf0);
-  clv_f181_ssh__mlkemCbd2(v1_p1, v8_buf1);
+  clv_f182_ssh__mlkemCbd2(v0_p0, v7_buf0);
+  clv_f182_ssh__mlkemCbd2(v1_p1, v8_buf1);
   return;
 }
 
 /* Flow function ssh__mlkemEncode12 */
-void clv_f184_ssh__mlkemEncode12(uint8_t *restrict v0_out, const uint8_t *restrict v1_p) {
+void clv_f185_ssh__mlkemEncode12(uint8_t *restrict v0_out, const uint8_t *restrict v1_p) {
   uint64_t v2_i = 0;
   bool v3_t = 0;
   uint64_t v4_t = 0;
@@ -127161,7 +126836,7 @@ void clv_f184_ssh__mlkemEncode12(uint8_t *restrict v0_out, const uint8_t *restri
 }
 
 /* Flow function ssh__mlkemDecode12 */
-void clv_f185_ssh__mlkemDecode12(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) {
+void clv_f186_ssh__mlkemDecode12(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) {
   uint64_t v2_i = 0;
   bool v3_t = 0;
   uint64_t v4_t = 0;
@@ -127253,7 +126928,7 @@ void clv_f185_ssh__mlkemDecode12(uint8_t *restrict v0_p, const uint8_t *restrict
 }
 
 /* Flow function ssh__mlkemDecode12Public */
-void clv_f186_ssh__mlkemDecode12Public(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) {
+void clv_f187_ssh__mlkemDecode12Public(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) {
   uint64_t v2_i = 0;
   bool v3_t = 0;
   uint64_t v4_t = 0;
@@ -127333,7 +127008,7 @@ void clv_f186_ssh__mlkemDecode12Public(uint8_t *restrict v0_p, const uint8_t *re
 }
 
 /* Flow function ssh__mlkemCompressEncode10 */
-void clv_f187_ssh__mlkemCompressEncode10(uint8_t *restrict v0_out, const uint8_t *restrict v1_p) {
+void clv_f188_ssh__mlkemCompressEncode10(uint8_t *restrict v0_out, const uint8_t *restrict v1_p) {
   uint64_t v2_i = 0;
   bool v3_t = 0;
   uint64_t v4_t = 0;
@@ -127506,7 +127181,7 @@ void clv_f187_ssh__mlkemCompressEncode10(uint8_t *restrict v0_out, const uint8_t
 }
 
 /* Flow function ssh__mlkemDecodeDecompress10 */
-void clv_f188_ssh__mlkemDecodeDecompress10(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) {
+void clv_f189_ssh__mlkemDecodeDecompress10(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) {
   uint64_t v2_i = 0;
   bool v3_t = 0;
   uint64_t v4_t = 0;
@@ -127674,7 +127349,7 @@ void clv_f188_ssh__mlkemDecodeDecompress10(uint8_t *restrict v0_p, const uint8_t
 }
 
 /* Flow function ssh__mlkemCompressEncode4 */
-void clv_f189_ssh__mlkemCompressEncode4(uint8_t *restrict v0_out, const uint8_t *restrict v1_p) {
+void clv_f190_ssh__mlkemCompressEncode4(uint8_t *restrict v0_out, const uint8_t *restrict v1_p) {
   uint64_t v2_i = 0;
   bool v3_t = 0;
   uint64_t v4_t = 0;
@@ -127747,7 +127422,7 @@ void clv_f189_ssh__mlkemCompressEncode4(uint8_t *restrict v0_out, const uint8_t 
 }
 
 /* Flow function ssh__mlkemDecodeDecompress4 */
-void clv_f190_ssh__mlkemDecodeDecompress4(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) {
+void clv_f191_ssh__mlkemDecodeDecompress4(uint8_t *restrict v0_p, const uint8_t *restrict v1_b) {
   uint64_t v2_i = 0;
   bool v3_t = 0;
   uint64_t v4_t = 0;
@@ -127813,7 +127488,7 @@ void clv_f190_ssh__mlkemDecodeDecompress4(uint8_t *restrict v0_p, const uint8_t 
 }
 
 /* Flow function ssh__mlkemAddMessage */
-void clv_f191_ssh__mlkemAddMessage(uint8_t *restrict v0_r, const uint8_t *restrict v1_m) {
+void clv_f192_ssh__mlkemAddMessage(uint8_t *restrict v0_r, const uint8_t *restrict v1_m) {
   uint64_t v2_i = 0;
   bool v3_t = 0;
   uint8_t v4_ld = 0;
@@ -128131,7 +127806,7 @@ void clv_f191_ssh__mlkemAddMessage(uint8_t *restrict v0_r, const uint8_t *restri
 }
 
 /* Flow function ssh__mlkemSubToMessage */
-void clv_f192_ssh__mlkemSubToMessage(uint8_t *restrict v0_m, const uint8_t *restrict v1_v, const uint8_t *restrict v2_p) {
+void clv_f193_ssh__mlkemSubToMessage(uint8_t *restrict v0_m, const uint8_t *restrict v1_v, const uint8_t *restrict v2_p) {
   uint64_t v3_i = 0;
   bool v4_t = 0;
   uint64_t v7_t = 0;
@@ -128614,7 +128289,7 @@ void clv_f192_ssh__mlkemSubToMessage(uint8_t *restrict v0_m, const uint8_t *rest
 }
 
 /* Flow function ssh__gcdStepsSecret (sret) */
-void clv_f193_ssh__gcdStepsSecret(uint8_t *restrict v0_sret, uint64_t v1_zeta0, uint64_t v2_f0, uint64_t v3_g0) {
+void clv_f194_ssh__gcdStepsSecret(uint8_t *restrict v0_sret, uint64_t v1_zeta0, uint64_t v2_f0, uint64_t v3_g0) {
   uint64_t v4_zeta = 0;
   uint64_t v5_f = 0;
   uint64_t v6_g = 0;
@@ -128715,7 +128390,7 @@ void clv_f193_ssh__gcdStepsSecret(uint8_t *restrict v0_sret, uint64_t v1_zeta0, 
 }
 
 /* Flow function ssh__sessionInit */
-void clv_f194_ssh__sessionInit(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, bool v3_server) {
+void clv_f195_ssh__sessionInit(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, bool v3_server) {
   uint64_t v4_fill = 0;
   bool v5_t = 0;
   uint64_t v6_ite = 0;
@@ -128750,7 +128425,7 @@ void clv_f194_ssh__sessionInit(uint8_t *restrict v0_st, uint8_t *restrict v1_pb,
 }
 
 /* Flow function ssh__session__blockOf */
-uint64_t clv_f195_ssh__session__blockOf(uint64_t v0_c) {
+uint64_t clv_f196_ssh__session__blockOf(uint64_t v0_c) {
   bool v1_t = 0;
   uint64_t v2_ite = 0;
   v1_t = v0_c == UINT64_C(2);
@@ -128763,7 +128438,7 @@ uint64_t clv_f195_ssh__session__blockOf(uint64_t v0_c) {
 }
 
 /* Flow function ssh__session__plainSeal */
-uint64_t clv_f196_ssh__session__plainSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_payload, uint64_t v3_payload_len, const uint8_t *restrict v4_pad) {
+uint64_t clv_f197_ssh__session__plainSeal(uint8_t *restrict v0_out, uint64_t v1_out_len, const uint8_t *restrict v2_payload, uint64_t v3_payload_len, const uint8_t *restrict v4_pad) {
   bool v5_t = 0;
   bool v6_or = 0;
   bool v7_t = 0;
@@ -128853,7 +128528,7 @@ uint64_t clv_f196_ssh__session__plainSeal(uint8_t *restrict v0_out, uint64_t v1_
   v9_t = v3_payload_len + UINT64_C(1);
   v10_t = v9_t + v8_call;
   { /* block opt_inline_35_exit */
-    v39_call = clv_f221_ssh__isErr(UINT64_C(0));
+    v39_call = clv_f222_ssh__isErr(UINT64_C(0));
     if (v39_call) {
       v40_or = 1u;
     } else {
@@ -128881,7 +128556,7 @@ uint64_t clv_f196_ssh__session__plainSeal(uint8_t *restrict v0_out, uint64_t v1_
   v58_at = v12_at;
   v59_v = v8_call;
   { /* block opt_inline_56_exit */
-    v60_call = clv_f221_ssh__isErr(v58_at);
+    v60_call = clv_f222_ssh__isErr(v58_at);
     if (v60_call) {
       v61_or = 1u;
     } else {
@@ -128903,7 +128578,7 @@ uint64_t clv_f196_ssh__session__plainSeal(uint8_t *restrict v0_out, uint64_t v1_
   v12_at = v13_call;
   v69_at = v12_at;
   { /* block opt_inline_67_exit */
-    v72_call = clv_f221_ssh__isErr(v69_at);
+    v72_call = clv_f222_ssh__isErr(v69_at);
     if (v72_call) {
       v73_or = 1u;
     } else {
@@ -128941,7 +128616,7 @@ uint64_t clv_f196_ssh__session__plainSeal(uint8_t *restrict v0_out, uint64_t v1_
         v19_t = (uint64_t)v18_ld;
         v87_at = v12_at;
         { /* block opt_inline_85_exit */
-          v89_call = clv_f221_ssh__isErr(v87_at);
+          v89_call = clv_f222_ssh__isErr(v87_at);
           if (v89_call) {
             v90_or = 1u;
           } else {
@@ -128971,11 +128646,11 @@ uint64_t clv_f196_ssh__session__plainSeal(uint8_t *restrict v0_out, uint64_t v1_
 }
 
 /* Flow function ssh__session__kexinitIn */
-uint64_t clv_f197_ssh__session__kexinitIn(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, const uint8_t *restrict v2_m, uint64_t v3_m_len) {
+uint64_t clv_f198_ssh__session__kexinitIn(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, const uint8_t *restrict v2_m, uint64_t v3_m_len) {
   uint64_t v4_ld = 0;
   bool v5_t = 0;
   bool v6_t = 0;
-  uint8_t *v7_pos = 0;
+  uint8_t *v7_ki = 0;
   uint64_t v8_call = 0;
   bool v9_t = 0;
   uint64_t v11_ld = 0;
@@ -128995,154 +128670,61 @@ uint64_t clv_f197_ssh__session__kexinitIn(uint8_t *restrict v0_st, uint8_t *rest
   uint64_t v25_ld = 0;
   uint64_t v26_ld = 0;
   uint8_t *v30_p = 0;
+  uint64_t v35_ld = 0;
+  uint64_t v36_ld = 0;
   uint64_t v37_ld = 0;
-  uint64_t v38_ld = 0;
-  uint8_t *v39_ssh__N_KEX_MLKEM = 0;
-  uint64_t v40_call = 0;
-  uint8_t *v41_ssh__N_KEX_C25519 = 0;
-  uint64_t v42_call = 0;
-  uint8_t *v43_ssh__N_KEX_C25519_OLD = 0;
+  uint64_t v38_call = 0;
+  uint64_t v39_ld = 0;
+  uint64_t v40_ld = 0;
+  uint64_t v41_call = 0;
+  uint64_t v42_ld = 0;
+  uint64_t v43_ld = 0;
   uint64_t v44_call = 0;
-  uint64_t v45_call = 0;
-  bool v47_t = 0;
-  uint64_t v48_ld = 0;
-  uint64_t v49_ld = 0;
-  uint8_t *v50_ssh__N_ED25519 = 0;
-  bool v51_call = 0;
+  bool v46_t = 0;
+  bool v47_or = 0;
+  bool v49_t = 0;
+  bool v50_or = 0;
   bool v52_t = 0;
-  uint64_t v55_ld = 0;
-  uint64_t v58_ld = 0;
-  uint8_t *v60_ssh__N_CHACHA = 0;
-  uint64_t v61_call = 0;
-  uint8_t *v62_ssh__N_GCM = 0;
-  uint64_t v63_call = 0;
-  uint64_t v64_call = 0;
+  uint64_t v53_ld = 0;
+  bool v54_call = 0;
+  bool v55_or = 0;
+  uint64_t v56_ld = 0;
+  bool v57_call = 0;
+  bool v58_or = 0;
+  uint64_t v59_ld = 0;
+  bool v60_call = 0;
+  bool v61_ite = 0;
+  uint64_t v62_ld = 0;
+  bool v63_call = 0;
+  bool v64_t = 0;
+  uint64_t v65_ld = 0;
+  bool v66_call = 0;
   bool v67_t = 0;
-  uint64_t v70_ld = 0;
-  uint64_t v73_ld = 0;
-  uint8_t *v74_ssh__N_NONE = 0;
-  bool v75_call = 0;
+  uint64_t v68_ite = 0;
+  uint64_t v69_ld = 0;
+  bool v70_t = 0;
+  bool v71_and = 0;
+  uint64_t v72_ld = 0;
+  bool v73_t = 0;
+  bool v74_and = 0;
+  uint64_t v75_ld = 0;
   bool v76_t = 0;
-  uint64_t v79_ld = 0;
-  uint64_t v82_ld = 0;
-  uint64_t v84_call = 0;
-  uint64_t v85_call = 0;
-  uint64_t v86_call = 0;
-  bool v89_t = 0;
-  uint64_t v92_ld = 0;
-  uint64_t v95_ld = 0;
-  bool v96_call = 0;
-  bool v97_t = 0;
-  bool v98_ite = 0;
-  uint8_t *v99_ssh__N_STRICT_C = 0;
-  bool v100_call = 0;
-  uint8_t *v101_ssh__N_STRICT_S = 0;
-  bool v102_call = 0;
-  uint64_t v103_ite = 0;
-  uint64_t v104_call = 0;
-  bool v105_t = 0;
-  bool v106_and = 0;
-  uint64_t v107_ld = 0;
-  uint64_t v108_ld = 0;
-  uint64_t v109_call = 0;
-  bool v110_t = 0;
-  uint64_t v111_ld = 0;
-  bool v112_t = 0;
-  bool v113_and = 0;
-  bool v114_t = 0;
-  uint64_t v115_ite = 0;
-  bool v122_t = 0;
-  bool v123_or = 0;
-  uint64_t v125_t = 0;
-  bool v126_t = 0;
-  bool v127_or = 0;
-  uint8_t *v132_p = 0;
-  uint64_t v133_call = 0;
-  bool v140_t = 0;
-  bool v141_or = 0;
-  uint64_t v143_t = 0;
-  bool v144_t = 0;
-  bool v145_or = 0;
-  uint8_t *v150_p = 0;
-  uint64_t v151_call = 0;
-  bool v158_t = 0;
-  bool v159_or = 0;
-  uint64_t v161_t = 0;
-  bool v162_t = 0;
-  bool v163_or = 0;
-  uint8_t *v168_p = 0;
-  uint64_t v169_call = 0;
-  uint64_t v176_call = 0;
-  bool v177_call = 0;
-  bool v178_t = 0;
-  bool v185_t = 0;
-  bool v186_or = 0;
-  uint64_t v188_t = 0;
-  bool v189_t = 0;
-  bool v190_or = 0;
-  uint8_t *v195_p = 0;
-  uint64_t v196_call = 0;
-  bool v203_t = 0;
-  bool v204_or = 0;
-  uint64_t v206_t = 0;
-  bool v207_t = 0;
-  bool v208_or = 0;
-  uint8_t *v213_p = 0;
-  uint64_t v214_call = 0;
-  uint64_t v221_call = 0;
-  bool v222_call = 0;
-  bool v223_t = 0;
-  bool v230_t = 0;
-  bool v231_or = 0;
-  uint64_t v233_t = 0;
-  bool v234_t = 0;
-  bool v235_or = 0;
-  uint8_t *v240_p = 0;
-  uint64_t v241_call = 0;
-  bool v248_t = 0;
-  bool v249_or = 0;
-  uint64_t v251_t = 0;
-  bool v252_t = 0;
-  bool v253_or = 0;
-  uint8_t *v258_p = 0;
-  uint64_t v259_call = 0;
-  uint64_t v266_call = 0;
-  bool v267_call = 0;
-  bool v268_t = 0;
-  uint64_t v275_call = 0;
-  bool v276_call = 0;
-  bool v277_t = 0;
-  uint64_t v284_call = 0;
-  bool v285_call = 0;
-  bool v286_t = 0;
-  bool v293_t = 0;
-  bool v294_or = 0;
-  uint64_t v296_t = 0;
-  bool v297_t = 0;
-  bool v298_or = 0;
-  uint8_t *v303_p = 0;
-  uint64_t v304_call = 0;
-  bool v311_t = 0;
-  bool v312_or = 0;
-  uint64_t v314_t = 0;
-  bool v315_t = 0;
-  bool v316_or = 0;
-  uint8_t *v321_p = 0;
-  uint64_t v322_call = 0;
-  uint64_t v323_scalar_32 = 0;
-  uint64_t v324_scalar_16 = 0;
-  uint64_t v325_scalar_8 = 0;
-  uint64_t v326_scalar_0 = 0;
-  uint64_t v327_scalar_24 = 0;
-  _Alignas(8) uint8_t clv_stack0[192];
-  __builtin_memset(clv_stack0, 0, 192);
-  v7_pos = clv_stack0;
+  bool v77_t = 0;
+  uint64_t v78_ite = 0;
+  uint64_t v79_scalar_32 = 0;
+  uint64_t v80_scalar_16 = 0;
+  uint64_t v81_scalar_8 = 0;
+  uint64_t v82_scalar_0 = 0;
+  uint64_t v83_scalar_24 = 0;
+  _Alignas(8) uint8_t clv_stack0[1024];
+  __builtin_memset(clv_stack0, 0, 1024);
+  v7_ki = clv_stack0;
   v4_ld = clv_ld64(v0_st + 32u);
-  v323_scalar_32 = UINT64_C(0);
-  v324_scalar_16 = UINT64_C(0);
-  v325_scalar_8 = UINT64_C(0);
-  v326_scalar_0 = UINT64_C(0);
-  v327_scalar_24 = UINT64_C(0);
+  v79_scalar_32 = UINT64_C(0);
+  v80_scalar_16 = UINT64_C(0);
+  v81_scalar_8 = UINT64_C(0);
+  v82_scalar_0 = UINT64_C(0);
+  v83_scalar_24 = UINT64_C(0);
   v5_t = v4_ld == UINT64_C(2);
   if (v5_t) {
     return UINT64_C(0xffffffffffffff06);
@@ -129151,367 +128733,110 @@ uint64_t clv_f197_ssh__session__kexinitIn(uint8_t *restrict v0_st, uint8_t *rest
   if (v6_t) {
     return UINT64_C(0xffffffffffffff01);
   }
-  __builtin_memset(v7_pos, 0, 192);
-  v8_call = clv_f148_ssh__kexinitParse(((uint8_t *)v2_m), v3_m_len, v7_pos);
+  __builtin_memset(v7_ki, 0, 1024);
+  v8_call = clv_f149_ssh__kexinitParse(((uint8_t *)v2_m), v3_m_len, v7_ki);
   v9_t = v8_call != UINT64_C(0);
   if (v9_t) {
     return v8_call;
   }
   v11_ld = clv_ld64(v0_st + 8u);
-  v323_scalar_32 = UINT64_C(0);
-  v324_scalar_16 = UINT64_C(0);
-  v325_scalar_8 = UINT64_C(0);
-  v326_scalar_0 = UINT64_C(0);
-  v327_scalar_24 = UINT64_C(0);
+  v79_scalar_32 = UINT64_C(0);
+  v80_scalar_16 = UINT64_C(0);
+  v81_scalar_8 = UINT64_C(0);
+  v82_scalar_0 = UINT64_C(0);
+  v83_scalar_24 = UINT64_C(0);
   v12_t = v11_ld == UINT64_C(1);
   { /* block opt_inline_32_exit */
-    v37_ld = clv_ld64(v7_pos);
-    v38_ld = clv_ld64(v7_pos + 8u);
-    v39_ssh__N_KEX_MLKEM = (uint8_t *)clv_d17_ssh__N_KEX_MLKEM;
-    { /* block opt_inline_116_exit */
-      v122_t = v37_ld > v3_m_len;
-      if (v122_t) {
-        v123_or = 1u;
-      } else {
-        v125_t = v3_m_len - v37_ld;
-        v126_t = v38_ld > v125_t;
-        v123_or = v126_t;
-      }
-      if (v123_or) {
-        v127_or = 1u;
-      } else {
-        v127_or = 0u;
-      }
-      if (v127_or) {
-        v40_call = UINT64_C(0xffffffffffffff08);
-        goto L1_opt_inline_116_exit;
-      }
-      v132_p = ((uint8_t *)v2_m) + (size_t)v37_ld;
-      v133_call = clv_f241_ssh__wire__findName(v132_p, v38_ld, v39_ssh__N_KEX_MLKEM, UINT64_C(21));
-      v40_call = v133_call;
-      goto L1_opt_inline_116_exit;
+    v35_ld = clv_ld64(v7_ki + 8u);
+    v36_ld = clv_ld64(v7_ki + 16u);
+    v37_ld = clv_ld64(v7_ki + 24u);
+    v38_call = clv_f150_ssh__pick3(v35_ld, v36_ld, v37_ld, v12_t);
+    v39_ld = clv_ld64(v7_ki + 312u);
+    v40_ld = clv_ld64(v7_ki + 320u);
+    v41_call = clv_f151_ssh__pick2(v39_ld, v40_ld, v12_t);
+    v42_ld = clv_ld64(v7_ki + 440u);
+    v43_ld = clv_ld64(v7_ki + 448u);
+    v44_call = clv_f151_ssh__pick2(v42_ld, v43_ld, v12_t);
+    v82_scalar_0 = v38_call;
+    v81_scalar_8 = v41_call;
+    v80_scalar_16 = v44_call;
+    v46_t = v38_call == UINT64_C(0);
+    if (v46_t) {
+      v47_or = 1u;
+    } else {
+      v49_t = v41_call == UINT64_C(0);
+      v47_or = v49_t;
     }
-    L1_opt_inline_116_exit:;
-    v41_ssh__N_KEX_C25519 = (uint8_t *)clv_d18_ssh__N_KEX_C25519;
-    { /* block opt_inline_134_exit */
-      v140_t = v37_ld > v3_m_len;
-      if (v140_t) {
-        v141_or = 1u;
-      } else {
-        v143_t = v3_m_len - v37_ld;
-        v144_t = v38_ld > v143_t;
-        v141_or = v144_t;
-      }
-      if (v141_or) {
-        v145_or = 1u;
-      } else {
-        v145_or = 0u;
-      }
-      if (v145_or) {
-        v42_call = UINT64_C(0xffffffffffffff08);
-        goto L2_opt_inline_134_exit;
-      }
-      v150_p = ((uint8_t *)v2_m) + (size_t)v37_ld;
-      v151_call = clv_f241_ssh__wire__findName(v150_p, v38_ld, v41_ssh__N_KEX_C25519, UINT64_C(17));
-      v42_call = v151_call;
-      goto L2_opt_inline_134_exit;
+    if (v47_or) {
+      v50_or = 1u;
+    } else {
+      v52_t = v44_call == UINT64_C(0);
+      v50_or = v52_t;
     }
-    L2_opt_inline_134_exit:;
-    v43_ssh__N_KEX_C25519_OLD = (uint8_t *)clv_d19_ssh__N_KEX_C25519_OLD;
-    { /* block opt_inline_152_exit */
-      v158_t = v37_ld > v3_m_len;
-      if (v158_t) {
-        v159_or = 1u;
-      } else {
-        v161_t = v3_m_len - v37_ld;
-        v162_t = v38_ld > v161_t;
-        v159_or = v162_t;
-      }
-      if (v159_or) {
-        v163_or = 1u;
-      } else {
-        v163_or = 0u;
-      }
-      if (v163_or) {
-        v44_call = UINT64_C(0xffffffffffffff08);
-        goto L3_opt_inline_152_exit;
-      }
-      v168_p = ((uint8_t *)v2_m) + (size_t)v37_ld;
-      v169_call = clv_f241_ssh__wire__findName(v168_p, v38_ld, v43_ssh__N_KEX_C25519_OLD, UINT64_C(28));
-      v44_call = v169_call;
-      goto L3_opt_inline_152_exit;
-    }
-    L3_opt_inline_152_exit:;
-    v45_call = clv_f149_ssh__pick3(v40_call, v42_call, v44_call, v12_t);
-    v50_ssh__N_ED25519 = (uint8_t *)clv_d22_ssh__N_ED25519;
-    v60_ssh__N_CHACHA = (uint8_t *)clv_d23_ssh__N_CHACHA;
-    v62_ssh__N_GCM = (uint8_t *)clv_d24_ssh__N_GCM;
-    v74_ssh__N_NONE = (uint8_t *)clv_d26_ssh__N_NONE;
-    v99_ssh__N_STRICT_C = (uint8_t *)clv_d20_ssh__N_STRICT_C;
-    v101_ssh__N_STRICT_S = (uint8_t *)clv_d21_ssh__N_STRICT_S;
-    v326_scalar_0 = v45_call;
-    v47_t = v45_call == UINT64_C(0);
-    if (v47_t) {
+    if (v50_or) {
       v13_call = UINT64_C(0xffffffffffffff08);
       goto L0_opt_inline_32_exit;
     }
-    v48_ld = clv_ld64(v7_pos + 16u);
-    v49_ld = clv_ld64(v7_pos + 24u);
-    { /* block opt_inline_170_exit */
-      v176_call = clv_f240_ssh__listFind(((uint8_t *)v2_m), v3_m_len, v48_ld, v49_ld, v50_ssh__N_ED25519, UINT64_C(11));
-      v177_call = clv_f221_ssh__isErr(v176_call);
-      v178_t = !(uint32_t)v177_call;
-      v51_call = v178_t;
-      goto L4_opt_inline_170_exit;
+    v53_ld = clv_ld64(v7_ki + 176u);
+    v54_call = clv_f222_ssh__isErr(v53_ld);
+    if (v54_call) {
+      v55_or = 1u;
+    } else {
+      v56_ld = clv_ld64(v7_ki + 584u);
+      v57_call = clv_f222_ssh__isErr(v56_ld);
+      v55_or = v57_call;
     }
-    L4_opt_inline_170_exit:;
-    v52_t = !(uint32_t)v51_call;
-    if (v52_t) {
-      v13_call = UINT64_C(0xffffffffffffff08);
-      goto L0_opt_inline_32_exit;
+    if (v55_or) {
+      v58_or = 1u;
+    } else {
+      v59_ld = clv_ld64(v7_ki + 712u);
+      v60_call = clv_f222_ssh__isErr(v59_ld);
+      v58_or = v60_call;
     }
-    v55_ld = clv_ld64(v7_pos + 32u);
-    v58_ld = clv_ld64(v7_pos + 40u);
-    { /* block opt_inline_179_exit */
-      v185_t = v55_ld > v3_m_len;
-      if (v185_t) {
-        v186_or = 1u;
-      } else {
-        v188_t = v3_m_len - v55_ld;
-        v189_t = v58_ld > v188_t;
-        v186_or = v189_t;
-      }
-      if (v186_or) {
-        v190_or = 1u;
-      } else {
-        v190_or = 0u;
-      }
-      if (v190_or) {
-        v61_call = UINT64_C(0xffffffffffffff08);
-        goto L5_opt_inline_179_exit;
-      }
-      v195_p = ((uint8_t *)v2_m) + (size_t)v55_ld;
-      v196_call = clv_f241_ssh__wire__findName(v195_p, v58_ld, v60_ssh__N_CHACHA, UINT64_C(29));
-      v61_call = v196_call;
-      goto L5_opt_inline_179_exit;
-    }
-    L5_opt_inline_179_exit:;
-    { /* block opt_inline_197_exit */
-      v203_t = v55_ld > v3_m_len;
-      if (v203_t) {
-        v204_or = 1u;
-      } else {
-        v206_t = v3_m_len - v55_ld;
-        v207_t = v58_ld > v206_t;
-        v204_or = v207_t;
-      }
-      if (v204_or) {
-        v208_or = 1u;
-      } else {
-        v208_or = 0u;
-      }
-      if (v208_or) {
-        v63_call = UINT64_C(0xffffffffffffff08);
-        goto L6_opt_inline_197_exit;
-      }
-      v213_p = ((uint8_t *)v2_m) + (size_t)v55_ld;
-      v214_call = clv_f241_ssh__wire__findName(v213_p, v58_ld, v62_ssh__N_GCM, UINT64_C(22));
-      v63_call = v214_call;
-      goto L6_opt_inline_197_exit;
-    }
-    L6_opt_inline_197_exit:;
-    v64_call = clv_f150_ssh__pick2(v61_call, v63_call, v12_t);
-    v325_scalar_8 = v64_call;
-    v67_t = v64_call == UINT64_C(0);
-    if (v67_t) {
-      v13_call = UINT64_C(0xffffffffffffff08);
-      goto L0_opt_inline_32_exit;
-    }
-    v70_ld = clv_ld64(v7_pos + 96u);
-    v73_ld = clv_ld64(v7_pos + 104u);
-    { /* block opt_inline_215_exit */
-      v221_call = clv_f240_ssh__listFind(((uint8_t *)v2_m), v3_m_len, v70_ld, v73_ld, v74_ssh__N_NONE, UINT64_C(4));
-      v222_call = clv_f221_ssh__isErr(v221_call);
-      v223_t = !(uint32_t)v222_call;
-      v75_call = v223_t;
-      goto L7_opt_inline_215_exit;
-    }
-    L7_opt_inline_215_exit:;
-    v76_t = !(uint32_t)v75_call;
-    if (v76_t) {
-      v13_call = UINT64_C(0xffffffffffffff08);
-      goto L0_opt_inline_32_exit;
-    }
-    v79_ld = clv_ld64(v7_pos + 48u);
-    v82_ld = clv_ld64(v7_pos + 56u);
-    { /* block opt_inline_224_exit */
-      v230_t = v79_ld > v3_m_len;
-      if (v230_t) {
-        v231_or = 1u;
-      } else {
-        v233_t = v3_m_len - v79_ld;
-        v234_t = v82_ld > v233_t;
-        v231_or = v234_t;
-      }
-      if (v231_or) {
-        v235_or = 1u;
-      } else {
-        v235_or = 0u;
-      }
-      if (v235_or) {
-        v84_call = UINT64_C(0xffffffffffffff08);
-        goto L8_opt_inline_224_exit;
-      }
-      v240_p = ((uint8_t *)v2_m) + (size_t)v79_ld;
-      v241_call = clv_f241_ssh__wire__findName(v240_p, v82_ld, v60_ssh__N_CHACHA, UINT64_C(29));
-      v84_call = v241_call;
-      goto L8_opt_inline_224_exit;
-    }
-    L8_opt_inline_224_exit:;
-    { /* block opt_inline_242_exit */
-      v248_t = v79_ld > v3_m_len;
-      if (v248_t) {
-        v249_or = 1u;
-      } else {
-        v251_t = v3_m_len - v79_ld;
-        v252_t = v82_ld > v251_t;
-        v249_or = v252_t;
-      }
-      if (v249_or) {
-        v253_or = 1u;
-      } else {
-        v253_or = 0u;
-      }
-      if (v253_or) {
-        v85_call = UINT64_C(0xffffffffffffff08);
-        goto L9_opt_inline_242_exit;
-      }
-      v258_p = ((uint8_t *)v2_m) + (size_t)v79_ld;
-      v259_call = clv_f241_ssh__wire__findName(v258_p, v82_ld, v62_ssh__N_GCM, UINT64_C(22));
-      v85_call = v259_call;
-      goto L9_opt_inline_242_exit;
-    }
-    L9_opt_inline_242_exit:;
-    v86_call = clv_f150_ssh__pick2(v84_call, v85_call, v12_t);
-    v324_scalar_16 = v86_call;
-    v89_t = v86_call == UINT64_C(0);
-    if (v89_t) {
-      v13_call = UINT64_C(0xffffffffffffff08);
-      goto L0_opt_inline_32_exit;
-    }
-    v92_ld = clv_ld64(v7_pos + 112u);
-    v95_ld = clv_ld64(v7_pos + 120u);
-    { /* block opt_inline_260_exit */
-      v266_call = clv_f240_ssh__listFind(((uint8_t *)v2_m), v3_m_len, v92_ld, v95_ld, v74_ssh__N_NONE, UINT64_C(4));
-      v267_call = clv_f221_ssh__isErr(v266_call);
-      v268_t = !(uint32_t)v267_call;
-      v96_call = v268_t;
-      goto L10_opt_inline_260_exit;
-    }
-    L10_opt_inline_260_exit:;
-    v97_t = !(uint32_t)v96_call;
-    if (v97_t) {
+    if (v58_or) {
       v13_call = UINT64_C(0xffffffffffffff08);
       goto L0_opt_inline_32_exit;
     }
     if (v12_t) {
-      { /* block opt_inline_269_exit */
-        v275_call = clv_f240_ssh__listFind(((uint8_t *)v2_m), v3_m_len, v37_ld, v38_ld, v99_ssh__N_STRICT_C, UINT64_C(28));
-        v276_call = clv_f221_ssh__isErr(v275_call);
-        v277_t = !(uint32_t)v276_call;
-        v100_call = v277_t;
-        goto L11_opt_inline_269_exit;
-      }
-      L11_opt_inline_269_exit:;
-      v98_ite = v100_call;
+      v62_ld = clv_ld64(v7_ki + 32u);
+      v63_call = clv_f222_ssh__isErr(v62_ld);
+      v64_t = !(uint32_t)v63_call;
+      v61_ite = v64_t;
     } else {
-      { /* block opt_inline_278_exit */
-        v284_call = clv_f240_ssh__listFind(((uint8_t *)v2_m), v3_m_len, v37_ld, v38_ld, v101_ssh__N_STRICT_S, UINT64_C(28));
-        v285_call = clv_f221_ssh__isErr(v284_call);
-        v286_t = !(uint32_t)v285_call;
-        v102_call = v286_t;
-        goto L12_opt_inline_278_exit;
-      }
-      L12_opt_inline_278_exit:;
-      v98_ite = v102_call;
+      v65_ld = clv_ld64(v7_ki + 40u);
+      v66_call = clv_f222_ssh__isErr(v65_ld);
+      v67_t = !(uint32_t)v66_call;
+      v61_ite = v67_t;
     }
-    if (v98_ite) {
-      v103_ite = UINT64_C(1);
+    if (v61_ite) {
+      v68_ite = UINT64_C(1);
     } else {
-      v103_ite = UINT64_C(0);
+      v68_ite = UINT64_C(0);
     }
-    { /* block opt_inline_287_exit */
-      v293_t = v37_ld > v3_m_len;
-      if (v293_t) {
-        v294_or = 1u;
+    v69_ld = clv_ld64(v7_ki + 896u);
+    v83_scalar_24 = v68_ite;
+    v70_t = v69_ld != UINT64_C(0);
+    if (v70_t) {
+      v72_ld = clv_ld64(v7_ki + 8u);
+      v73_t = v72_ld == UINT64_C(0);
+      if (v73_t) {
+        v75_ld = clv_ld64(v7_ki + 176u);
+        v76_t = v75_ld == UINT64_C(0);
+        v74_and = v76_t;
       } else {
-        v296_t = v3_m_len - v37_ld;
-        v297_t = v38_ld > v296_t;
-        v294_or = v297_t;
+        v74_and = 0u;
       }
-      if (v294_or) {
-        v298_or = 1u;
-      } else {
-        v298_or = 0u;
-      }
-      if (v298_or) {
-        v104_call = UINT64_C(0xffffffffffffff08);
-        goto L13_opt_inline_287_exit;
-      }
-      v303_p = ((uint8_t *)v2_m) + (size_t)v37_ld;
-      v304_call = clv_f241_ssh__wire__findName(v303_p, v38_ld, v39_ssh__N_KEX_MLKEM, UINT64_C(21));
-      v104_call = v304_call;
-      goto L13_opt_inline_287_exit;
-    }
-    L13_opt_inline_287_exit:;
-    v327_scalar_24 = v103_ite;
-    v105_t = v104_call == UINT64_C(0);
-    if (v105_t) {
-      v107_ld = clv_ld64(v7_pos + 16u);
-      v108_ld = clv_ld64(v7_pos + 24u);
-      { /* block opt_inline_305_exit */
-        v311_t = v107_ld > v3_m_len;
-        if (v311_t) {
-          v312_or = 1u;
-        } else {
-          v314_t = v3_m_len - v107_ld;
-          v315_t = v108_ld > v314_t;
-          v312_or = v315_t;
-        }
-        if (v312_or) {
-          v316_or = 1u;
-        } else {
-          v316_or = 0u;
-        }
-        if (v316_or) {
-          v109_call = UINT64_C(0xffffffffffffff08);
-          goto L14_opt_inline_305_exit;
-        }
-        v321_p = ((uint8_t *)v2_m) + (size_t)v107_ld;
-        v322_call = clv_f241_ssh__wire__findName(v321_p, v108_ld, v50_ssh__N_ED25519, UINT64_C(11));
-        v109_call = v322_call;
-        goto L14_opt_inline_305_exit;
-      }
-      L14_opt_inline_305_exit:;
-      v110_t = v109_call == UINT64_C(0);
-      v106_and = v110_t;
+      v77_t = !(uint32_t)v74_and;
+      v71_and = v77_t;
     } else {
-      v106_and = 0u;
+      v71_and = 0u;
     }
-    v111_ld = clv_ld64(v7_pos + 160u);
-    v112_t = v111_ld != UINT64_C(0);
-    if (v112_t) {
-      v114_t = !(uint32_t)v106_and;
-      v113_and = v114_t;
+    if (v71_and) {
+      v78_ite = UINT64_C(1);
     } else {
-      v113_and = 0u;
+      v78_ite = UINT64_C(0);
     }
-    if (v113_and) {
-      v115_ite = UINT64_C(1);
-    } else {
-      v115_ite = UINT64_C(0);
-    }
-    v323_scalar_32 = v115_ite;
+    v79_scalar_32 = v78_ite;
     v13_call = UINT64_C(0);
     goto L0_opt_inline_32_exit;
   }
@@ -129523,7 +128848,7 @@ uint64_t clv_f197_ssh__session__kexinitIn(uint8_t *restrict v0_st, uint8_t *rest
   v15_ld = clv_ld64(v0_st + 40u);
   v16_t = v15_ld == UINT64_C(1);
   if (v16_t) {
-    v18_ld = v327_scalar_24;
+    v18_ld = v83_scalar_24;
     v19_t = v18_ld != UINT64_C(1);
     if (v19_t) {
       v20_or = 1u;
@@ -129539,10 +128864,10 @@ uint64_t clv_f197_ssh__session__kexinitIn(uint8_t *restrict v0_st, uint8_t *rest
   if (v17_and) {
     return UINT64_C(0xffffffffffffff05);
   }
-  v23_ld = v326_scalar_0;
-  v24_ld = v325_scalar_8;
-  v25_ld = v324_scalar_16;
-  v26_ld = v323_scalar_32;
+  v23_ld = v82_scalar_0;
+  v24_ld = v81_scalar_8;
+  v25_ld = v80_scalar_16;
+  v26_ld = v79_scalar_32;
   v30_p = v1_pb + 1536u;
   clv_st64(v0_st + 152u, v3_m_len);
   clv_st64(v0_st + 104u, v23_ld);
@@ -129554,7 +128879,7 @@ uint64_t clv_f197_ssh__session__kexinitIn(uint8_t *restrict v0_st, uint8_t *rest
 }
 
 /* Flow function ssh__session__initIn */
-uint64_t clv_f198_ssh__session__initIn(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, const uint8_t *restrict v2_m, uint64_t v3_m_len) {
+uint64_t clv_f199_ssh__session__initIn(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, const uint8_t *restrict v2_m, uint64_t v3_m_len) {
   uint64_t v4_call = 0;
   bool v5_call = 0;
   bool v6_or = 0;
@@ -129744,7 +129069,7 @@ uint64_t clv_f198_ssh__session__initIn(uint8_t *restrict v0_st, uint8_t *restric
 }
 
 /* Flow function ssh__session__hashPrefix */
-void clv_f199_ssh__session__hashPrefix(uint8_t *restrict v0_c, const uint8_t *restrict v1_st, const uint8_t *restrict v2_pb, uint64_t v3_qn) {
+void clv_f200_ssh__session__hashPrefix(uint8_t *restrict v0_c, const uint8_t *restrict v1_st, const uint8_t *restrict v2_pb, uint64_t v3_qn) {
   uint64_t v4_ld = 0;
   bool v5_t = 0;
   uint64_t v6_ld = 0;
@@ -129833,20 +129158,20 @@ void clv_f199_ssh__session__hashPrefix(uint8_t *restrict v0_c, const uint8_t *re
   L1_opt_inline_40_exit:;
   if (v5_t) {
     v16_p = ((uint8_t *)v2_pb) + 256u;
-    clv_f155_ssh__thString(v0_c, v16_p, v9_t);
-    clv_f155_ssh__thString(v0_c, ((uint8_t *)v2_pb), v7_t);
+    clv_f156_ssh__thString(v0_c, v16_p, v9_t);
+    clv_f156_ssh__thString(v0_c, ((uint8_t *)v2_pb), v7_t);
     v21_p = ((uint8_t *)v2_pb) + 1536u;
-    clv_f155_ssh__thString(v0_c, v21_p, v13_call);
+    clv_f156_ssh__thString(v0_c, v21_p, v13_call);
     v22_p = ((uint8_t *)v2_pb) + 512u;
-    clv_f155_ssh__thString(v0_c, v22_p, v11_t);
+    clv_f156_ssh__thString(v0_c, v22_p, v11_t);
   } else {
-    clv_f155_ssh__thString(v0_c, ((uint8_t *)v2_pb), v7_t);
+    clv_f156_ssh__thString(v0_c, ((uint8_t *)v2_pb), v7_t);
     v24_p = ((uint8_t *)v2_pb) + 256u;
-    clv_f155_ssh__thString(v0_c, v24_p, v9_t);
+    clv_f156_ssh__thString(v0_c, v24_p, v9_t);
     v25_p = ((uint8_t *)v2_pb) + 512u;
-    clv_f155_ssh__thString(v0_c, v25_p, v11_t);
+    clv_f156_ssh__thString(v0_c, v25_p, v11_t);
     v29_p = ((uint8_t *)v2_pb) + 1536u;
-    clv_f155_ssh__thString(v0_c, v29_p, v13_call);
+    clv_f156_ssh__thString(v0_c, v29_p, v13_call);
   }
   __builtin_memset(v30_b, 0, 51);
   v31_p = ((uint8_t *)v2_pb) + 10944u;
@@ -129861,14 +129186,14 @@ void clv_f199_ssh__session__hashPrefix(uint8_t *restrict v0_c, const uint8_t *re
     goto L2_opt_inline_58_exit;
   }
   L2_opt_inline_58_exit:;
-  clv_f155_ssh__thString(v0_c, v30_b, UINT64_C(51));
+  clv_f156_ssh__thString(v0_c, v30_b, UINT64_C(51));
   v35_p = ((uint8_t *)v2_pb) + 9728u;
-  clv_f155_ssh__thString(v0_c, v35_p, v15_ite);
+  clv_f156_ssh__thString(v0_c, v35_p, v15_ite);
   return;
 }
 
 /* Flow function ssh__session__derive */
-void clv_f200_ssh__session__derive(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, const uint8_t *restrict v3_k, uint64_t v4_kn, const uint8_t *restrict v5_h) {
+void clv_f201_ssh__session__derive(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, const uint8_t *restrict v3_k, uint64_t v4_kn, const uint8_t *restrict v5_h) {
   uint64_t v6_ld = 0;
   bool v7_t = 0;
   uint8_t *v8_p = 0;
@@ -129925,12 +129250,12 @@ void clv_f200_ssh__session__derive(uint8_t *restrict v0_st, uint8_t *restrict v1
   } else {
     v25_ite = UINT64_C(64);
   }
-  clv_f157_ssh__deriveKey(v14_m, ((uint8_t *)v3_k), v4_kn, ((uint8_t *)v5_h), 67u, v10_sid, v25_ite);
+  clv_f158_ssh__deriveKey(v14_m, ((uint8_t *)v3_k), v4_kn, ((uint8_t *)v5_h), 67u, v10_sid, v25_ite);
   v26_p = v2_ks + (size_t)v21_ite;
   v28_t = v17_ld == UINT64_C(2);
   { size_t clv_n = (size_t)UINT64_C(64); if (clv_n > 0) __builtin_memcpy(v26_p, v14_m, clv_n); }
   if (v28_t) {
-    clv_f157_ssh__deriveKey(v14_m, ((uint8_t *)v3_k), v4_kn, ((uint8_t *)v5_h), 65u, v10_sid, UINT64_C(32));
+    clv_f158_ssh__deriveKey(v14_m, ((uint8_t *)v3_k), v4_kn, ((uint8_t *)v5_h), 65u, v10_sid, UINT64_C(32));
     v31_t = v21_ite + UINT64_C(64);
     v32_p = v2_ks + (size_t)v31_t;
     { size_t clv_n = (size_t)UINT64_C(12); if (clv_n > 0) __builtin_memcpy(v32_p, v14_m, clv_n); }
@@ -129948,12 +129273,12 @@ void clv_f200_ssh__session__derive(uint8_t *restrict v0_st, uint8_t *restrict v1
   } else {
     v44_ite = UINT64_C(64);
   }
-  clv_f157_ssh__deriveKey(v14_m, ((uint8_t *)v3_k), v4_kn, ((uint8_t *)v5_h), 68u, v10_sid, v44_ite);
+  clv_f158_ssh__deriveKey(v14_m, ((uint8_t *)v3_k), v4_kn, ((uint8_t *)v5_h), 68u, v10_sid, v44_ite);
   v45_p = v2_ks + (size_t)v40_ite;
   v47_t = v37_ld == UINT64_C(2);
   { size_t clv_n = (size_t)UINT64_C(64); if (clv_n > 0) __builtin_memcpy(v45_p, v14_m, clv_n); }
   if (v47_t) {
-    clv_f157_ssh__deriveKey(v14_m, ((uint8_t *)v3_k), v4_kn, ((uint8_t *)v5_h), 66u, v10_sid, UINT64_C(32));
+    clv_f158_ssh__deriveKey(v14_m, ((uint8_t *)v3_k), v4_kn, ((uint8_t *)v5_h), 66u, v10_sid, UINT64_C(32));
     v50_t = v40_ite + UINT64_C(64);
     v51_p = v2_ks + (size_t)v50_t;
     { size_t clv_n = (size_t)UINT64_C(12); if (clv_n > 0) __builtin_memcpy(v51_p, v14_m, clv_n); }
@@ -129964,7 +129289,7 @@ void clv_f200_ssh__session__derive(uint8_t *restrict v0_st, uint8_t *restrict v1
 }
 
 /* Flow function ssh__session__replyIn */
-uint64_t clv_f201_ssh__session__replyIn(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, const uint8_t *restrict v3_m, uint64_t v4_m_len) {
+uint64_t clv_f202_ssh__session__replyIn(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, const uint8_t *restrict v3_m, uint64_t v4_m_len) {
   uint64_t v5_ld = 0;
   bool v6_t = 0;
   uint64_t v7_call = 0;
@@ -130492,12 +129817,12 @@ uint64_t clv_f201_ssh__session__replyIn(uint8_t *restrict v0_st, uint8_t *restri
     }
     if (v273_and) {
       { /* block opt_inline_284_exit */
-        v289_call = clv_f228_ssh__rdStr(((uint8_t *)v3_m), v4_m_len, UINT64_C(5));
-        v290_call = clv_f221_ssh__isErr(v289_call);
+        v289_call = clv_f229_ssh__rdStr(((uint8_t *)v3_m), v4_m_len, UINT64_C(5));
+        v290_call = clv_f222_ssh__isErr(v289_call);
         v291_t = !(uint32_t)v290_call;
         if (v291_t) {
-          v294_call = clv_f226_ssh__rd32(((uint8_t *)v3_m), v4_m_len, UINT64_C(5));
-          v295_call = clv_f229_ssh__bytesAre(((uint8_t *)v3_m), v4_m_len, UINT64_C(9), v294_call, v278_ssh__N_ED25519, UINT64_C(11));
+          v294_call = clv_f227_ssh__rd32(((uint8_t *)v3_m), v4_m_len, UINT64_C(5));
+          v295_call = clv_f230_ssh__bytesAre(((uint8_t *)v3_m), v4_m_len, UINT64_C(9), v294_call, v278_ssh__N_ED25519, UINT64_C(11));
           v292_and = v295_call;
         } else {
           v292_and = 0u;
@@ -130589,13 +129914,13 @@ uint64_t clv_f201_ssh__session__replyIn(uint8_t *restrict v0_st, uint8_t *restri
       }
       if (v322_and) {
         { /* block opt_inline_333_exit */
-          v338_call = clv_f228_ssh__rdStr(((uint8_t *)v3_m), v4_m_len, v18_t);
-          v339_call = clv_f221_ssh__isErr(v338_call);
+          v338_call = clv_f229_ssh__rdStr(((uint8_t *)v3_m), v4_m_len, v18_t);
+          v339_call = clv_f222_ssh__isErr(v338_call);
           v340_t = !(uint32_t)v339_call;
           if (v340_t) {
             v342_t = v18_t + UINT64_C(4);
-            v343_call = clv_f226_ssh__rd32(((uint8_t *)v3_m), v4_m_len, v18_t);
-            v344_call = clv_f229_ssh__bytesAre(((uint8_t *)v3_m), v4_m_len, v342_t, v343_call, v327_ssh__N_ED25519, UINT64_C(11));
+            v343_call = clv_f227_ssh__rd32(((uint8_t *)v3_m), v4_m_len, v18_t);
+            v344_call = clv_f230_ssh__bytesAre(((uint8_t *)v3_m), v4_m_len, v342_t, v343_call, v327_ssh__N_ED25519, UINT64_C(11));
             v341_and = v344_call;
           } else {
             v341_and = 0u;
@@ -130681,7 +130006,7 @@ uint64_t clv_f201_ssh__session__replyIn(uint8_t *restrict v0_st, uint8_t *restri
     v37_or = v39_t;
   }
   if (v37_or) {
-    v40_call = clv_f229_ssh__bytesAre(v1_pb, UINT64_C(12288), UINT64_C(10944), UINT64_C(32), v30_host, UINT64_C(32));
+    v40_call = clv_f230_ssh__bytesAre(v1_pb, UINT64_C(12288), UINT64_C(10944), UINT64_C(32), v30_host, UINT64_C(32));
     v41_t = !(uint32_t)v40_call;
     if (v41_t) {
       return UINT64_C(0xffffffffffffff0e);
@@ -130699,7 +130024,7 @@ uint64_t clv_f201_ssh__session__replyIn(uint8_t *restrict v0_st, uint8_t *restri
   v49_p = v2_ks + 32u;
   v50_p = v2_ks + 64u;
   v54_p = ((uint8_t *)v3_m) + 60u;
-  v55_call = clv_f154_ssh__kexClientFinish(v48_ld, v44_k, v49_p, v50_p, v54_p, v13_call);
+  v55_call = clv_f155_ssh__kexClientFinish(v48_ld, v44_k, v49_p, v50_p, v54_p, v13_call);
   { /* block inl_264_exit */
     v265_t = v55_call >= UINT64_C(0xffffffffffffff00);
     v56_call = v265_t;
@@ -130715,16 +130040,16 @@ uint64_t clv_f201_ssh__session__replyIn(uint8_t *restrict v0_st, uint8_t *restri
   } else {
     v58_ite = UINT64_C(32);
   }
-  clv_f199_ssh__session__hashPrefix(v57_c, v0_st, v1_pb, v58_ite);
+  clv_f200_ssh__session__hashPrefix(v57_c, v0_st, v1_pb, v58_ite);
   v62_p = ((uint8_t *)v3_m) + 60u;
-  clv_f155_ssh__thString(v57_c, v62_p, v13_call);
+  clv_f156_ssh__thString(v57_c, v62_p, v13_call);
   __builtin_memset(v63_h, 0, 32);
-  clv_f156_ssh__exchangeHash(v63_h, v57_c, v44_k, v55_call);
+  clv_f157_ssh__exchangeHash(v63_h, v57_c, v44_k, v55_call);
   __builtin_memset(v64_sig, 0, 64);
   v66_t = v4_m_len - UINT64_C(64);
   { size_t clv_n = (size_t)UINT64_C(64); if (clv_n > 0) __builtin_memcpy(v64_sig, ((uint8_t *)v3_m) + (size_t)v66_t, clv_n); }
   { /* block opt_inline_364_exit */
-    v368_call = clv_f113_ssh__ed25519__edVerifyEncoded(v30_host, v64_sig, v63_h, UINT64_C(32), 1u);
+    v368_call = clv_f114_ssh__ed25519__edVerifyEncoded(v30_host, v64_sig, v63_h, UINT64_C(32), 1u);
     v71_call = v368_call;
     goto L23_opt_inline_364_exit;
   }
@@ -130745,14 +130070,14 @@ uint64_t clv_f201_ssh__session__replyIn(uint8_t *restrict v0_st, uint8_t *restri
     }
     clv_st64(v0_st + 176u, v77_ite);
   }
-  clv_f200_ssh__session__derive(v0_st, v1_pb, v2_ks, v44_k, v55_call, v63_h);
+  clv_f201_ssh__session__derive(v0_st, v1_pb, v2_ks, v44_k, v55_call, v63_h);
   v78_p = v2_ks + 32u;
   { size_t clv_n = (size_t)UINT64_C(2432); if (clv_n > 0) __builtin_memset(v78_p, (int)0u, clv_n); }
   return UINT64_C(0);
 }
 
 /* Flow function ssh__session__install */
-void clv_f202_ssh__session__install(uint8_t *restrict v0_ks, uint64_t v1_pend, uint64_t v2_cipher, bool v3_tx) {
+void clv_f203_ssh__session__install(uint8_t *restrict v0_ks, uint64_t v1_pend, uint64_t v2_cipher, bool v3_tx) {
   bool v4_t = 0;
   uint64_t v5_ite = 0;
   uint8_t *v6_key = 0;
@@ -130788,7 +130113,7 @@ void clv_f202_ssh__session__install(uint8_t *restrict v0_ks, uint64_t v1_pend, u
   v13_t = v2_cipher == UINT64_C(2);
   { size_t clv_n = (size_t)UINT64_C(80); if (clv_n > 0) __builtin_memset(v11_p, (int)0u, clv_n); }
   if (v13_t) {
-    clv_f122_ssh__gcmInit(v12_c, v6_key, v8_iv);
+    clv_f123_ssh__gcmInit(v12_c, v6_key, v8_iv);
   } else {
     { size_t clv_n = (size_t)UINT64_C(64); if (clv_n > 0) __builtin_memcpy(v12_c, v6_key, clv_n); }
   }
@@ -130803,7 +130128,7 @@ void clv_f202_ssh__session__install(uint8_t *restrict v0_ks, uint64_t v1_pend, u
 }
 
 /* Flow function ssh__session__newkeysIn */
-uint64_t clv_f203_ssh__session__newkeysIn(uint8_t *restrict v0_st, uint8_t *restrict v1_ks, const uint8_t *restrict v2_m, uint64_t v3_m_len) {
+uint64_t clv_f204_ssh__session__newkeysIn(uint8_t *restrict v0_st, uint8_t *restrict v1_ks, const uint8_t *restrict v2_m, uint64_t v3_m_len) {
   bool v4_t = 0;
   uint64_t v5_ld = 0;
   bool v6_t = 0;
@@ -130831,7 +130156,7 @@ uint64_t clv_f203_ssh__session__newkeysIn(uint8_t *restrict v0_st, uint8_t *rest
     v11_ld = clv_ld64(v0_st + 120u);
     v9_ite = v11_ld;
   }
-  clv_f202_ssh__session__install(v1_ks, UINT64_C(2544), v9_ite, 0u);
+  clv_f203_ssh__session__install(v1_ks, UINT64_C(2544), v9_ite, 0u);
   clv_st64(v0_st + 160u, UINT64_C(0));
   clv_st64(v0_st + 72u, v9_ite);
   clv_st64(v0_st + 40u, UINT64_C(0));
@@ -130840,7 +130165,7 @@ uint64_t clv_f203_ssh__session__newkeysIn(uint8_t *restrict v0_st, uint8_t *rest
 }
 
 /* Flow function ssh__nextPacket */
-uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, uint8_t *restrict v3_out, uint64_t v4_out_len, const uint8_t *restrict v5_e, const uint8_t *restrict v6_pad) {
+uint64_t clv_f205_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, uint8_t *restrict v3_out, uint64_t v4_out_len, const uint8_t *restrict v5_e, const uint8_t *restrict v6_pad) {
   uint64_t v7_call = 0;
   bool v8_t = 0;
   uint64_t v9_ld = 0;
@@ -131435,7 +130760,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
   if (v20_or) {
     { /* block opt_inline_127_exit */
       { /* block opt_inline_218_exit */
-        v222_call = clv_f221_ssh__isErr(UINT64_C(0));
+        v222_call = clv_f222_ssh__isErr(UINT64_C(0));
         if (v222_call) {
           v223_or = 1u;
         } else {
@@ -131455,7 +130780,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v134_t = (uint64_t)v133_ld;
       v231_at = v132_p;
       { /* block opt_inline_229_exit */
-        v233_call = clv_f221_ssh__isErr(v231_at);
+        v233_call = clv_f222_ssh__isErr(v231_at);
         if (v233_call) {
           v234_or = 1u;
         } else {
@@ -131479,7 +130804,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v137_t = (uint64_t)v136_ld;
       v242_at = v132_p;
       { /* block opt_inline_240_exit */
-        v244_call = clv_f221_ssh__isErr(v242_at);
+        v244_call = clv_f222_ssh__isErr(v242_at);
         if (v244_call) {
           v245_or = 1u;
         } else {
@@ -131503,7 +130828,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v140_t = (uint64_t)v139_ld;
       v253_at = v132_p;
       { /* block opt_inline_251_exit */
-        v255_call = clv_f221_ssh__isErr(v253_at);
+        v255_call = clv_f222_ssh__isErr(v253_at);
         if (v255_call) {
           v256_or = 1u;
         } else {
@@ -131527,7 +130852,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v143_t = (uint64_t)v142_ld;
       v264_at = v132_p;
       { /* block opt_inline_262_exit */
-        v266_call = clv_f221_ssh__isErr(v264_at);
+        v266_call = clv_f222_ssh__isErr(v264_at);
         if (v266_call) {
           v267_or = 1u;
         } else {
@@ -131551,7 +130876,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v146_t = (uint64_t)v145_ld;
       v275_at = v132_p;
       { /* block opt_inline_273_exit */
-        v277_call = clv_f221_ssh__isErr(v275_at);
+        v277_call = clv_f222_ssh__isErr(v275_at);
         if (v277_call) {
           v278_or = 1u;
         } else {
@@ -131575,7 +130900,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v149_t = (uint64_t)v148_ld;
       v286_at = v132_p;
       { /* block opt_inline_284_exit */
-        v288_call = clv_f221_ssh__isErr(v286_at);
+        v288_call = clv_f222_ssh__isErr(v286_at);
         if (v288_call) {
           v289_or = 1u;
         } else {
@@ -131599,7 +130924,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v152_t = (uint64_t)v151_ld;
       v297_at = v132_p;
       { /* block opt_inline_295_exit */
-        v299_call = clv_f221_ssh__isErr(v297_at);
+        v299_call = clv_f222_ssh__isErr(v297_at);
         if (v299_call) {
           v300_or = 1u;
         } else {
@@ -131623,7 +130948,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v155_t = (uint64_t)v154_ld;
       v308_at = v132_p;
       { /* block opt_inline_306_exit */
-        v310_call = clv_f221_ssh__isErr(v308_at);
+        v310_call = clv_f222_ssh__isErr(v308_at);
         if (v310_call) {
           v311_or = 1u;
         } else {
@@ -131647,7 +130972,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v158_t = (uint64_t)v157_ld;
       v319_at = v132_p;
       { /* block opt_inline_317_exit */
-        v321_call = clv_f221_ssh__isErr(v319_at);
+        v321_call = clv_f222_ssh__isErr(v319_at);
         if (v321_call) {
           v322_or = 1u;
         } else {
@@ -131671,7 +130996,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v161_t = (uint64_t)v160_ld;
       v330_at = v132_p;
       { /* block opt_inline_328_exit */
-        v332_call = clv_f221_ssh__isErr(v330_at);
+        v332_call = clv_f222_ssh__isErr(v330_at);
         if (v332_call) {
           v333_or = 1u;
         } else {
@@ -131695,7 +131020,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v164_t = (uint64_t)v163_ld;
       v341_at = v132_p;
       { /* block opt_inline_339_exit */
-        v343_call = clv_f221_ssh__isErr(v341_at);
+        v343_call = clv_f222_ssh__isErr(v341_at);
         if (v343_call) {
           v344_or = 1u;
         } else {
@@ -131719,7 +131044,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v167_t = (uint64_t)v166_ld;
       v352_at = v132_p;
       { /* block opt_inline_350_exit */
-        v354_call = clv_f221_ssh__isErr(v352_at);
+        v354_call = clv_f222_ssh__isErr(v352_at);
         if (v354_call) {
           v355_or = 1u;
         } else {
@@ -131743,7 +131068,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v170_t = (uint64_t)v169_ld;
       v363_at = v132_p;
       { /* block opt_inline_361_exit */
-        v365_call = clv_f221_ssh__isErr(v363_at);
+        v365_call = clv_f222_ssh__isErr(v363_at);
         if (v365_call) {
           v366_or = 1u;
         } else {
@@ -131767,7 +131092,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v173_t = (uint64_t)v172_ld;
       v374_at = v132_p;
       { /* block opt_inline_372_exit */
-        v376_call = clv_f221_ssh__isErr(v374_at);
+        v376_call = clv_f222_ssh__isErr(v374_at);
         if (v376_call) {
           v377_or = 1u;
         } else {
@@ -131791,7 +131116,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v176_t = (uint64_t)v175_ld;
       v385_at = v132_p;
       { /* block opt_inline_383_exit */
-        v387_call = clv_f221_ssh__isErr(v385_at);
+        v387_call = clv_f222_ssh__isErr(v385_at);
         if (v387_call) {
           v388_or = 1u;
         } else {
@@ -131815,7 +131140,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v179_t = (uint64_t)v178_ld;
       v396_at = v132_p;
       { /* block opt_inline_394_exit */
-        v398_call = clv_f221_ssh__isErr(v396_at);
+        v398_call = clv_f222_ssh__isErr(v396_at);
         if (v398_call) {
           v399_or = 1u;
         } else {
@@ -131837,7 +131162,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v180_call;
       v407_at = v132_p;
       { /* block opt_inline_405_exit */
-        v409_call = clv_f221_ssh__isErr(v407_at);
+        v409_call = clv_f222_ssh__isErr(v407_at);
         if (v409_call) {
           v410_or = 1u;
         } else {
@@ -131866,7 +131191,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v182_ssh__N_KEX_MLKEM = (uint8_t *)clv_d17_ssh__N_KEX_MLKEM;
       v428_at = v132_p;
       { /* block opt_inline_426_exit */
-        v431_call = clv_f221_ssh__isErr(v428_at);
+        v431_call = clv_f222_ssh__isErr(v428_at);
         if (v431_call) {
           v432_or = 1u;
         } else {
@@ -131894,7 +131219,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v183_call;
       v446_at = v132_p;
       { /* block opt_inline_444_exit */
-        v448_call = clv_f221_ssh__isErr(v446_at);
+        v448_call = clv_f222_ssh__isErr(v446_at);
         if (v448_call) {
           v449_or = 1u;
         } else {
@@ -131915,7 +131240,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v185_ssh__N_KEX_C25519 = (uint8_t *)clv_d18_ssh__N_KEX_C25519;
       v457_at = v132_p;
       { /* block opt_inline_455_exit */
-        v460_call = clv_f221_ssh__isErr(v457_at);
+        v460_call = clv_f222_ssh__isErr(v457_at);
         if (v460_call) {
           v461_or = 1u;
         } else {
@@ -131943,7 +131268,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v186_call;
       v475_at = v132_p;
       { /* block opt_inline_473_exit */
-        v477_call = clv_f221_ssh__isErr(v475_at);
+        v477_call = clv_f222_ssh__isErr(v475_at);
         if (v477_call) {
           v478_or = 1u;
         } else {
@@ -131964,7 +131289,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v188_ssh__N_KEX_C25519_OLD = (uint8_t *)clv_d19_ssh__N_KEX_C25519_OLD;
       v486_at = v132_p;
       { /* block opt_inline_484_exit */
-        v489_call = clv_f221_ssh__isErr(v486_at);
+        v489_call = clv_f222_ssh__isErr(v486_at);
         if (v489_call) {
           v490_or = 1u;
         } else {
@@ -131992,7 +131317,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v189_call;
       v504_at = v132_p;
       { /* block opt_inline_502_exit */
-        v506_call = clv_f221_ssh__isErr(v504_at);
+        v506_call = clv_f222_ssh__isErr(v504_at);
         if (v506_call) {
           v507_or = 1u;
         } else {
@@ -132020,7 +131345,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       if (v10_t) {
         v515_at = v132_p;
         { /* block opt_inline_513_exit */
-          v518_call = clv_f221_ssh__isErr(v515_at);
+          v518_call = clv_f222_ssh__isErr(v515_at);
           if (v518_call) {
             v519_or = 1u;
           } else {
@@ -132049,7 +131374,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       } else {
         v533_at = v132_p;
         { /* block opt_inline_531_exit */
-          v536_call = clv_f221_ssh__isErr(v533_at);
+          v536_call = clv_f222_ssh__isErr(v533_at);
           if (v536_call) {
             v537_or = 1u;
           } else {
@@ -132079,8 +131404,8 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v191_ite;
       v551_at = v132_p;
       { /* block opt_inline_549_exit */
-        v554_call = clv_f230_ssh__put32(v15_m, UINT64_C(1400), v551_at, UINT64_C(11));
-        v555_call = clv_f231_ssh__putBytes(v15_m, UINT64_C(1400), v554_call, v196_ssh__N_ED25519, UINT64_C(11));
+        v554_call = clv_f231_ssh__put32(v15_m, UINT64_C(1400), v551_at, UINT64_C(11));
+        v555_call = clv_f232_ssh__putBytes(v15_m, UINT64_C(1400), v554_call, v196_ssh__N_ED25519, UINT64_C(11));
         v197_call = v555_call;
         goto L28_opt_inline_549_exit;
       }
@@ -132088,7 +131413,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v197_call;
       v558_at = v132_p;
       { /* block opt_inline_556_exit */
-        v560_call = clv_f221_ssh__isErr(v558_at);
+        v560_call = clv_f222_ssh__isErr(v558_at);
         if (v560_call) {
           v561_or = 1u;
         } else {
@@ -132116,7 +131441,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v198_call;
       v579_at = v132_p;
       { /* block opt_inline_577_exit */
-        v582_call = clv_f221_ssh__isErr(v579_at);
+        v582_call = clv_f222_ssh__isErr(v579_at);
         if (v582_call) {
           v583_or = 1u;
         } else {
@@ -132144,7 +131469,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v200_call;
       v597_at = v132_p;
       { /* block opt_inline_595_exit */
-        v599_call = clv_f221_ssh__isErr(v597_at);
+        v599_call = clv_f222_ssh__isErr(v597_at);
         if (v599_call) {
           v600_or = 1u;
         } else {
@@ -132164,7 +131489,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v201_call;
       v608_at = v132_p;
       { /* block opt_inline_606_exit */
-        v611_call = clv_f221_ssh__isErr(v608_at);
+        v611_call = clv_f222_ssh__isErr(v608_at);
         if (v611_call) {
           v612_or = 1u;
         } else {
@@ -132192,7 +131517,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v203_call;
       v626_at = v132_p;
       { /* block opt_inline_624_exit */
-        v628_call = clv_f221_ssh__isErr(v626_at);
+        v628_call = clv_f222_ssh__isErr(v626_at);
         if (v628_call) {
           v629_or = 1u;
         } else {
@@ -132220,7 +131545,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v204_call;
       v647_at = v132_p;
       { /* block opt_inline_645_exit */
-        v650_call = clv_f221_ssh__isErr(v647_at);
+        v650_call = clv_f222_ssh__isErr(v647_at);
         if (v650_call) {
           v651_or = 1u;
         } else {
@@ -132248,7 +131573,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v205_call;
       v665_at = v132_p;
       { /* block opt_inline_663_exit */
-        v667_call = clv_f221_ssh__isErr(v665_at);
+        v667_call = clv_f222_ssh__isErr(v665_at);
         if (v667_call) {
           v668_or = 1u;
         } else {
@@ -132268,7 +131593,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v206_call;
       v676_at = v132_p;
       { /* block opt_inline_674_exit */
-        v679_call = clv_f221_ssh__isErr(v676_at);
+        v679_call = clv_f222_ssh__isErr(v676_at);
         if (v679_call) {
           v680_or = 1u;
         } else {
@@ -132296,8 +131621,8 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v207_call;
       v694_at = v132_p;
       { /* block opt_inline_692_exit */
-        v697_call = clv_f230_ssh__put32(v15_m, UINT64_C(1400), v694_at, UINT64_C(13));
-        v698_call = clv_f231_ssh__putBytes(v15_m, UINT64_C(1400), v697_call, v208_ssh__N_HMAC, UINT64_C(13));
+        v697_call = clv_f231_ssh__put32(v15_m, UINT64_C(1400), v694_at, UINT64_C(13));
+        v698_call = clv_f232_ssh__putBytes(v15_m, UINT64_C(1400), v697_call, v208_ssh__N_HMAC, UINT64_C(13));
         v209_call = v698_call;
         goto L37_opt_inline_692_exit;
       }
@@ -132305,8 +131630,8 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v209_call;
       v701_at = v132_p;
       { /* block opt_inline_699_exit */
-        v704_call = clv_f230_ssh__put32(v15_m, UINT64_C(1400), v701_at, UINT64_C(13));
-        v705_call = clv_f231_ssh__putBytes(v15_m, UINT64_C(1400), v704_call, v208_ssh__N_HMAC, UINT64_C(13));
+        v704_call = clv_f231_ssh__put32(v15_m, UINT64_C(1400), v701_at, UINT64_C(13));
+        v705_call = clv_f232_ssh__putBytes(v15_m, UINT64_C(1400), v704_call, v208_ssh__N_HMAC, UINT64_C(13));
         v210_call = v705_call;
         goto L38_opt_inline_699_exit;
       }
@@ -132314,8 +131639,8 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v210_call;
       v708_at = v132_p;
       { /* block opt_inline_706_exit */
-        v711_call = clv_f230_ssh__put32(v15_m, UINT64_C(1400), v708_at, UINT64_C(4));
-        v712_call = clv_f231_ssh__putBytes(v15_m, UINT64_C(1400), v711_call, v211_ssh__N_NONE, UINT64_C(4));
+        v711_call = clv_f231_ssh__put32(v15_m, UINT64_C(1400), v708_at, UINT64_C(4));
+        v712_call = clv_f232_ssh__putBytes(v15_m, UINT64_C(1400), v711_call, v211_ssh__N_NONE, UINT64_C(4));
         v212_call = v712_call;
         goto L39_opt_inline_706_exit;
       }
@@ -132323,8 +131648,8 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v212_call;
       v715_at = v132_p;
       { /* block opt_inline_713_exit */
-        v718_call = clv_f230_ssh__put32(v15_m, UINT64_C(1400), v715_at, UINT64_C(4));
-        v719_call = clv_f231_ssh__putBytes(v15_m, UINT64_C(1400), v718_call, v211_ssh__N_NONE, UINT64_C(4));
+        v718_call = clv_f231_ssh__put32(v15_m, UINT64_C(1400), v715_at, UINT64_C(4));
+        v719_call = clv_f232_ssh__putBytes(v15_m, UINT64_C(1400), v718_call, v211_ssh__N_NONE, UINT64_C(4));
         v213_call = v719_call;
         goto L40_opt_inline_713_exit;
       }
@@ -132332,7 +131657,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v213_call;
       v722_at = v132_p;
       { /* block opt_inline_720_exit */
-        v724_call = clv_f221_ssh__isErr(v722_at);
+        v724_call = clv_f222_ssh__isErr(v722_at);
         if (v724_call) {
           v725_or = 1u;
         } else {
@@ -132360,7 +131685,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v214_call;
       v743_at = v132_p;
       { /* block opt_inline_741_exit */
-        v745_call = clv_f221_ssh__isErr(v743_at);
+        v745_call = clv_f222_ssh__isErr(v743_at);
         if (v745_call) {
           v746_or = 1u;
         } else {
@@ -132388,7 +131713,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v215_call;
       v764_at = v132_p;
       { /* block opt_inline_762_exit */
-        v766_call = clv_f221_ssh__isErr(v764_at);
+        v766_call = clv_f222_ssh__isErr(v764_at);
         if (v766_call) {
           v767_or = 1u;
         } else {
@@ -132408,7 +131733,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v132_p = v216_call;
       v775_at = v132_p;
       { /* block opt_inline_773_exit */
-        v777_call = clv_f221_ssh__isErr(v775_at);
+        v777_call = clv_f222_ssh__isErr(v775_at);
         if (v777_call) {
           v778_or = 1u;
         } else {
@@ -132466,7 +131791,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v34_and = 0u;
     }
     if (v34_and) {
-      v36_call = clv_f205_ssh__session__initWrite(v0_st, v1_pb, v2_ks, v15_m, ((uint8_t *)v5_e));
+      v36_call = clv_f206_ssh__session__initWrite(v0_st, v1_pb, v2_ks, v15_m, ((uint8_t *)v5_e));
       v16_n = v36_call;
     } else {
       v37_t = v17_ld == UINT64_C(1);
@@ -132482,7 +131807,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
         v39_and = 0u;
       }
       if (v39_and) {
-        v41_call = clv_f206_ssh__session__replyWrite(v0_st, v1_pb, v2_ks, v15_m, ((uint8_t *)v5_e));
+        v41_call = clv_f207_ssh__session__replyWrite(v0_st, v1_pb, v2_ks, v15_m, ((uint8_t *)v5_e));
         { /* block inl_79_exit */
           v80_t = v41_call >= UINT64_C(0xffffffffffffff00);
           v42_call = v80_t;
@@ -132663,13 +131988,13 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
   v61_snap = v16_n;
   { /* block opt_inline_809_exit */
     v816_ld = clv_ld64(v0_st + 64u);
-    v817_call = clv_f146_ssh__seqUsable(v816_ld);
+    v817_call = clv_f147_ssh__seqUsable(v816_ld);
     v818_t = !(uint32_t)v817_call;
     if (v818_t) {
       v819_or = 1u;
     } else {
       v820_ld = clv_ld64(v0_st + 96u);
-      v821_call = clv_f146_ssh__seqUsable(v820_ld);
+      v821_call = clv_f147_ssh__seqUsable(v820_ld);
       v822_t = !(uint32_t)v821_call;
       v819_or = v822_t;
     }
@@ -132682,22 +132007,22 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
     if (v824_t) {
       v826_p = v2_ks + 2624u;
       v827_t = (uint32_t)v816_ld;
-      v828_call = clv_f94_ssh__cpSeal(v3_out, v4_out_len, v826_p, v827_t, v15_m, v61_snap, ((uint8_t *)v6_pad));
+      v828_call = clv_f95_ssh__cpSeal(v3_out, v4_out_len, v826_p, v827_t, v15_m, v61_snap, ((uint8_t *)v6_pad));
       v825_ite = v828_call;
     } else {
       v829_t = v823_ld == UINT64_C(2);
       if (v829_t) {
         v832_ld = clv_ld64(v0_st + 96u);
         v831_p = v2_ks + 2624u;
-        v833_call = clv_f123_ssh__gcmSeal(v3_out, v4_out_len, v831_p, v832_ld, v15_m, v61_snap, ((uint8_t *)v6_pad));
+        v833_call = clv_f124_ssh__gcmSeal(v3_out, v4_out_len, v831_p, v832_ld, v15_m, v61_snap, ((uint8_t *)v6_pad));
         v830_ite = v833_call;
       } else {
-        v834_call = clv_f196_ssh__session__plainSeal(v3_out, v4_out_len, v15_m, v61_snap, ((uint8_t *)v6_pad));
+        v834_call = clv_f197_ssh__session__plainSeal(v3_out, v4_out_len, v15_m, v61_snap, ((uint8_t *)v6_pad));
         v830_ite = v834_call;
       }
       v825_ite = v830_ite;
     }
-    v835_call = clv_f221_ssh__isErr(v825_ite);
+    v835_call = clv_f222_ssh__isErr(v825_ite);
     if (v835_call) {
       v66_call = v825_ite;
       goto L50_opt_inline_809_exit;
@@ -132715,7 +132040,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       goto L51_opt_inline_842_exit;
     }
     L51_opt_inline_842_exit:;
-    v837_call = clv_f145_ssh__seqNext(v816_ld, v836_call);
+    v837_call = clv_f146_ssh__seqNext(v816_ld, v836_call);
     v838_ld = clv_ld64(v0_st + 96u);
     v840_ld = clv_ld64(v0_st + 240u);
     v839_t = v838_ld + UINT64_C(1);
@@ -132747,7 +132072,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
       v71_ld = clv_ld64(v0_st + 112u);
       v69_ite = v71_ld;
     }
-    clv_f202_ssh__session__install(v2_ks, UINT64_C(2464), v69_ite, 1u);
+    clv_f203_ssh__session__install(v2_ks, UINT64_C(2464), v69_ite, 1u);
     clv_st64(v0_st + 168u, UINT64_C(0));
     clv_st64(v0_st + 80u, v69_ite);
     clv_st64(v0_st + 96u, UINT64_C(0));
@@ -132758,7 +132083,7 @@ uint64_t clv_f204_ssh__nextPacket(uint8_t *restrict v0_st, uint8_t *restrict v1_
 }
 
 /* Flow function ssh__session__initWrite */
-uint64_t clv_f205_ssh__session__initWrite(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, uint8_t *restrict v3_m, const uint8_t *restrict v4_e) {
+uint64_t clv_f206_ssh__session__initWrite(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, uint8_t *restrict v3_m, const uint8_t *restrict v4_e) {
   uint8_t *v5_q = 0;
   uint8_t *v6_priv = 0;
   uint8_t *v7_dk = 0;
@@ -132799,7 +132124,7 @@ uint64_t clv_f205_ssh__session__initWrite(uint8_t *restrict v0_st, uint8_t *rest
   __builtin_memset(v5_q, 0, 1216);
   __builtin_memset(v6_priv, 0, 32);
   __builtin_memset(v7_dk, 0, 2400);
-  v9_call = clv_f152_ssh__kexClientInit(v8_ld, v5_q, v6_priv, v7_dk, ((uint8_t *)v4_e));
+  v9_call = clv_f153_ssh__kexClientInit(v8_ld, v5_q, v6_priv, v7_dk, ((uint8_t *)v4_e));
   v10_t = v9_call > UINT64_C(1216);
   if (v10_t) {
     return UINT64_C(0xffffffffffffff02);
@@ -132814,7 +132139,7 @@ uint64_t clv_f205_ssh__session__initWrite(uint8_t *restrict v0_st, uint8_t *rest
   { size_t clv_n = (size_t)v9_call; if (clv_n > 0) __builtin_memcpy(v18_p, v5_q, clv_n); }
   { /* block opt_inline_28_exit */
     { /* block opt_inline_35_exit */
-      v39_call = clv_f221_ssh__isErr(UINT64_C(1));
+      v39_call = clv_f222_ssh__isErr(UINT64_C(1));
       if (v39_call) {
         v40_or = 1u;
       } else {
@@ -132839,7 +132164,7 @@ uint64_t clv_f205_ssh__session__initWrite(uint8_t *restrict v0_st, uint8_t *rest
     L1_opt_inline_35_exit:;
     v58_at = v33_call;
     { /* block opt_inline_56_exit */
-      v61_call = clv_f221_ssh__isErr(v58_at);
+      v61_call = clv_f222_ssh__isErr(v58_at);
       if (v61_call) {
         v62_or = 1u;
       } else {
@@ -132872,7 +132197,7 @@ uint64_t clv_f205_ssh__session__initWrite(uint8_t *restrict v0_st, uint8_t *rest
 }
 
 /* Flow function ssh__session__replyWrite */
-uint64_t clv_f206_ssh__session__replyWrite(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, uint8_t *restrict v3_m, const uint8_t *restrict v4_e) {
+uint64_t clv_f207_ssh__session__replyWrite(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, uint8_t *restrict v3_m, const uint8_t *restrict v4_e) {
   uint64_t v5_ld = 0;
   bool v6_t = 0;
   uint64_t v7_ite = 0;
@@ -133005,7 +132330,7 @@ uint64_t clv_f206_ssh__session__replyWrite(uint8_t *restrict v0_st, uint8_t *res
   __builtin_memset(v11_r, 0, 1120);
   __builtin_memset(v12_k, 0, 40);
   v14_p = v1_pb + 9728u;
-  v15_call = clv_f153_ssh__kexServer(v13_ld, v11_r, v12_k, v14_p, v7_ite, ((uint8_t *)v4_e));
+  v15_call = clv_f154_ssh__kexServer(v13_ld, v11_r, v12_k, v14_p, v7_ite, ((uint8_t *)v4_e));
   { /* block inl_31_exit */
     v32_t = v15_call >= UINT64_C(0xffffffffffffff00);
     v16_call = v32_t;
@@ -133016,15 +132341,15 @@ uint64_t clv_f206_ssh__session__replyWrite(uint8_t *restrict v0_st, uint8_t *res
     return v15_call;
   }
   __builtin_memset(v17_c, 0, 104);
-  clv_f199_ssh__session__hashPrefix(v17_c, v0_st, v1_pb, v7_ite);
-  clv_f155_ssh__thString(v17_c, v11_r, v8_ite);
+  clv_f200_ssh__session__hashPrefix(v17_c, v0_st, v1_pb, v7_ite);
+  clv_f156_ssh__thString(v17_c, v11_r, v8_ite);
   __builtin_memset(v19_h, 0, 32);
-  clv_f156_ssh__exchangeHash(v19_h, v17_c, v12_k, v15_call);
+  clv_f157_ssh__exchangeHash(v19_h, v17_c, v12_k, v15_call);
   __builtin_memset(v20_pk, 0, 32);
   { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v20_pk, v1_pb + 10944u, clv_n); }
   __builtin_memset(v22_sig, 0, 64);
-  clv_f217_ssh__ed25519Sign(v22_sig, v2_ks, v20_pk, v19_h, UINT64_C(32));
-  clv_f200_ssh__session__derive(v0_st, v1_pb, v2_ks, v12_k, v15_call, v19_h);
+  clv_f218_ssh__ed25519Sign(v22_sig, v2_ks, v20_pk, v19_h, UINT64_C(32));
+  clv_f201_ssh__session__derive(v0_st, v1_pb, v2_ks, v12_k, v15_call, v19_h);
   { /* block opt_inline_33_exit */
     v37_ssh__N_ED25519 = (uint8_t *)clv_d22_ssh__N_ED25519;
     clv_st32(v24_kb, 0xb000000u);
@@ -133050,7 +132375,7 @@ uint64_t clv_f206_ssh__session__replyWrite(uint8_t *restrict v0_st, uint8_t *res
   clv_st8(v3_m, 31u);
   { /* block opt_inline_51_exit */
     { /* block opt_inline_58_exit */
-      v62_call = clv_f221_ssh__isErr(UINT64_C(1));
+      v62_call = clv_f222_ssh__isErr(UINT64_C(1));
       if (v62_call) {
         v63_or = 1u;
       } else {
@@ -133073,7 +132398,7 @@ uint64_t clv_f206_ssh__session__replyWrite(uint8_t *restrict v0_st, uint8_t *res
     L4_opt_inline_58_exit:;
     v81_at = v56_call;
     { /* block opt_inline_79_exit */
-      v84_call = clv_f221_ssh__isErr(v81_at);
+      v84_call = clv_f222_ssh__isErr(v81_at);
       if (v84_call) {
         v85_or = 1u;
       } else {
@@ -133107,7 +132432,7 @@ uint64_t clv_f206_ssh__session__replyWrite(uint8_t *restrict v0_st, uint8_t *res
   v101_s_len = v8_ite;
   { /* block opt_inline_97_exit */
     { /* block opt_inline_104_exit */
-      v108_call = clv_f221_ssh__isErr(v99_at);
+      v108_call = clv_f222_ssh__isErr(v99_at);
       if (v108_call) {
         v109_or = 1u;
       } else {
@@ -133136,7 +132461,7 @@ uint64_t clv_f206_ssh__session__replyWrite(uint8_t *restrict v0_st, uint8_t *res
     L7_opt_inline_104_exit:;
     v127_at = v102_call;
     { /* block opt_inline_125_exit */
-      v130_call = clv_f221_ssh__isErr(v127_at);
+      v130_call = clv_f222_ssh__isErr(v127_at);
       if (v130_call) {
         v131_or = 1u;
       } else {
@@ -133169,7 +132494,7 @@ uint64_t clv_f206_ssh__session__replyWrite(uint8_t *restrict v0_st, uint8_t *res
   v145_at = v27_p;
   { /* block opt_inline_143_exit */
     { /* block opt_inline_150_exit */
-      v154_call = clv_f221_ssh__isErr(v145_at);
+      v154_call = clv_f222_ssh__isErr(v145_at);
       if (v154_call) {
         v155_or = 1u;
       } else {
@@ -133196,7 +132521,7 @@ uint64_t clv_f206_ssh__session__replyWrite(uint8_t *restrict v0_st, uint8_t *res
     L10_opt_inline_150_exit:;
     v173_at = v148_call;
     { /* block opt_inline_171_exit */
-      v176_call = clv_f221_ssh__isErr(v173_at);
+      v176_call = clv_f222_ssh__isErr(v173_at);
       if (v176_call) {
         v177_or = 1u;
       } else {
@@ -133229,7 +132554,7 @@ uint64_t clv_f206_ssh__session__replyWrite(uint8_t *restrict v0_st, uint8_t *res
 }
 
 /* Flow function ssh__setHostSeed */
-uint64_t clv_f207_ssh__setHostSeed(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, const uint8_t *restrict v3_seed) {
+uint64_t clv_f208_ssh__setHostSeed(uint8_t *restrict v0_st, uint8_t *restrict v1_pb, uint8_t *restrict v2_ks, const uint8_t *restrict v3_seed) {
   uint64_t v4_call = 0;
   bool v5_t = 0;
   uint64_t v6_ld = 0;
@@ -133285,7 +132610,7 @@ uint64_t clv_f207_ssh__setHostSeed(uint8_t *restrict v0_st, uint8_t *restrict v1
   }
   { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v2_ks, ((uint8_t *)v3_seed), clv_n); }
   __builtin_memset(v13_pk, 0, 32);
-  clv_f215_ssh__ed25519PublicKey(v13_pk, ((uint8_t *)v3_seed));
+  clv_f216_ssh__ed25519PublicKey(v13_pk, ((uint8_t *)v3_seed));
   v14_p = v1_pb + 10944u;
   clv_st64(v0_st + 176u, UINT64_C(2));
   { size_t clv_n = (size_t)UINT64_C(32); if (clv_n > 0) __builtin_memcpy(v14_p, v13_pk, clv_n); }
@@ -133293,7 +132618,7 @@ uint64_t clv_f207_ssh__setHostSeed(uint8_t *restrict v0_st, uint8_t *restrict v1
 }
 
 /* Flow function ssh__sha256Compress */
-void clv_f208_ssh__sha256Compress(uint8_t *restrict v0_st, const uint8_t *restrict v1_blk) {
+void clv_f209_ssh__sha256Compress(uint8_t *restrict v0_st, const uint8_t *restrict v1_blk) {
   uint32_t v4_ld = 0;
   uint32_t v5_bsw = 0;
   uint32_t v7_ld = 0;
@@ -141556,7 +140881,7 @@ void clv_f208_ssh__sha256Compress(uint8_t *restrict v0_st, const uint8_t *restri
 }
 
 /* Flow function ssh__sha256Finish */
-void clv_f209_ssh__sha256Finish(uint8_t *restrict v0_st, uint64_t v1_prefix, const uint8_t *restrict v2_msg, uint64_t v3_msg_len) {
+void clv_f210_ssh__sha256Finish(uint8_t *restrict v0_st, uint64_t v1_prefix, const uint8_t *restrict v2_msg, uint64_t v3_msg_len) {
   uint64_t v4_t = 0;
   uint8_t *v5_blk = 0;
   uint64_t v6_k = 0;
@@ -141622,7 +140947,7 @@ void clv_f209_ssh__sha256Finish(uint8_t *restrict v0_st, uint64_t v1_prefix, con
           }
         }
         L2_for_end2:;
-        clv_f208_ssh__sha256Compress(v0_st, v5_blk);
+        clv_f209_ssh__sha256Compress(v0_st, v5_blk);
       }
       v6_k = v6_k + UINT64_C(1);
       goto L1_for1;
@@ -141668,19 +140993,19 @@ void clv_f209_ssh__sha256Finish(uint8_t *restrict v0_st, uint64_t v1_prefix, con
   if (v39_t) {
     v40_bsw = __builtin_bswap64(v38_t);
     clv_st64(v20_last + 56u, v40_bsw);
-    clv_f208_ssh__sha256Compress(v0_st, v20_last);
+    clv_f209_ssh__sha256Compress(v0_st, v20_last);
   } else {
     v42_bsw = __builtin_bswap64(v38_t);
     clv_st64(v20_last + 120u, v42_bsw);
-    clv_f208_ssh__sha256Compress(v0_st, v20_last);
+    clv_f209_ssh__sha256Compress(v0_st, v20_last);
     v44_p = v20_last + 64u;
-    clv_f208_ssh__sha256Compress(v0_st, v44_p);
+    clv_f209_ssh__sha256Compress(v0_st, v44_p);
   }
   return;
 }
 
 /* Flow function ssh__sha256Secret */
-void clv_f210_ssh__sha256Secret(uint8_t *restrict v0_out, const uint8_t *restrict v1_msg, uint64_t v2_msg_len) {
+void clv_f211_ssh__sha256Secret(uint8_t *restrict v0_out, const uint8_t *restrict v1_msg, uint64_t v2_msg_len) {
   uint8_t *v3_st = 0;
   uint8_t *v5_ssh__sha2__IV256 = 0;
   uint32_t v6_ld = 0;
@@ -141747,7 +141072,7 @@ void clv_f210_ssh__sha256Secret(uint8_t *restrict v0_out, const uint8_t *restric
     goto L0_opt_inline_4_exit;
   }
   L0_opt_inline_4_exit:;
-  clv_f209_ssh__sha256Finish(v3_st, UINT64_C(0), ((uint8_t *)v1_msg), v2_msg_len);
+  clv_f210_ssh__sha256Finish(v3_st, UINT64_C(0), ((uint8_t *)v1_msg), v2_msg_len);
   { /* block opt_inline_14_exit */
     v40_field_0 = clv_ld32(v3_st);
     v41_field_4 = clv_ld32(v3_st + 4u);
@@ -141788,7 +141113,7 @@ void clv_f210_ssh__sha256Secret(uint8_t *restrict v0_out, const uint8_t *restric
 }
 
 /* Flow function ssh__sha512Compress */
-void clv_f211_ssh__sha512Compress(uint8_t *restrict v0_st, const uint8_t *restrict v1_blk) {
+void clv_f212_ssh__sha512Compress(uint8_t *restrict v0_st, const uint8_t *restrict v1_blk) {
   uint64_t v4_ld = 0;
   uint64_t v5_bsw = 0;
   uint64_t v7_ld = 0;
@@ -152243,7 +151568,7 @@ void clv_f211_ssh__sha512Compress(uint8_t *restrict v0_st, const uint8_t *restri
 }
 
 /* Flow function ssh__sha512Two */
-void clv_f212_ssh__sha512Two(uint8_t *restrict v0_out, const uint8_t *restrict v1_a, uint64_t v2_a_len, const uint8_t *restrict v3_b, uint64_t v4_b_len) {
+void clv_f213_ssh__sha512Two(uint8_t *restrict v0_out, const uint8_t *restrict v1_a, uint64_t v2_a_len, const uint8_t *restrict v3_b, uint64_t v4_b_len) {
   uint8_t *v5_st = 0;
   uint8_t *v6_ssh__sha2__IV512 = 0;
   uint64_t v7_ld = 0;
@@ -152349,7 +151674,7 @@ void clv_f212_ssh__sha512Two(uint8_t *restrict v0_out, const uint8_t *restrict v
       v17_fill = v23_t;
       v24_t = v23_t == UINT64_C(128);
       if (v24_t) {
-        clv_f211_ssh__sha512Compress(v5_st, v15_blk);
+        clv_f212_ssh__sha512Compress(v5_st, v15_blk);
         v17_fill = UINT64_C(0);
       }
       v18_i = v18_i + UINT64_C(1);
@@ -152370,7 +151695,7 @@ void clv_f212_ssh__sha512Two(uint8_t *restrict v0_out, const uint8_t *restrict v
       v17_fill = v30_t;
       v31_t = v30_t == UINT64_C(128);
       if (v31_t) {
-        clv_f211_ssh__sha512Compress(v5_st, v15_blk);
+        clv_f212_ssh__sha512Compress(v5_st, v15_blk);
         v17_fill = UINT64_C(0);
       }
       v25_i_1 = v25_i_1 + UINT64_C(1);
@@ -152397,7 +151722,7 @@ void clv_f212_ssh__sha512Two(uint8_t *restrict v0_out, const uint8_t *restrict v
   L4_for_end4:;
   v36_t = v17_fill >= UINT64_C(112);
   if (v36_t) {
-    clv_f211_ssh__sha512Compress(v5_st, v15_blk);
+    clv_f212_ssh__sha512Compress(v5_st, v15_blk);
     v37_j_2 = UINT64_C(0);
     { /* block for_end6 */
       L7_for7:; /* loop for7 */
@@ -152414,7 +151739,7 @@ void clv_f212_ssh__sha512Two(uint8_t *restrict v0_out, const uint8_t *restrict v
   v39_t = v16_t * UINT64_C(8);
   v40_bsw = __builtin_bswap64(v39_t);
   clv_st64(v15_blk + 120u, v40_bsw);
-  clv_f211_ssh__sha512Compress(v5_st, v15_blk);
+  clv_f212_ssh__sha512Compress(v5_st, v15_blk);
   v65_field_0 = clv_ld64(v5_st);
   v66_field_8 = clv_ld64(v5_st + 8u);
   v67_field_16 = clv_ld64(v5_st + 16u);
@@ -152451,7 +151776,7 @@ void clv_f212_ssh__sha512Two(uint8_t *restrict v0_out, const uint8_t *restrict v
 }
 
 /* Flow function ssh__sign__encodeMulB */
-void clv_f213_ssh__sign__encodeMulB(uint8_t *restrict v0_out, uint8_t *restrict v1_k) {
+void clv_f214_ssh__sign__encodeMulB(uint8_t *restrict v0_out, uint8_t *restrict v1_k) {
   uint8_t *v2_p = 0;
   uint8_t *v3_cpy = 0;
   uint8_t *v4_zi = 0;
@@ -152847,9 +152172,9 @@ void clv_f213_ssh__sign__encodeMulB(uint8_t *restrict v0_out, uint8_t *restrict 
   v13_cpy = clv_stack11;
   __builtin_memmove(v3_cpy, v1_k, 32);
   v19_i = UINT64_C(0);
-  clv_f115_ssh__edMulBase(v2_p, v3_cpy);
+  clv_f116_ssh__edMulBase(v2_p, v3_cpy);
   __builtin_memmove(v5_cpy, v2_p + 80u, 40);
-  clv_f118_ssh__feInvertSecret(v4_zi, v5_cpy);
+  clv_f119_ssh__feInvertSecret(v4_zi, v5_cpy);
   __builtin_memmove(v9_cpy, v2_p, 40);
   __builtin_memset(v6_xb, 0, 32);
   __builtin_memset(v7_yb, 0, 32);
@@ -153035,7 +152360,7 @@ void clv_f213_ssh__sign__encodeMulB(uint8_t *restrict v0_out, uint8_t *restrict 
     goto L0_opt_inline_22_exit;
   }
   L0_opt_inline_22_exit:;
-  clv_f119_ssh__feToBytesSecret(v6_xb, v8_cpy);
+  clv_f120_ssh__feToBytesSecret(v6_xb, v8_cpy);
   __builtin_memmove(v12_cpy, v2_p + 40u, 40);
   __builtin_memmove(v13_cpy, v4_zi, 40);
   { /* block opt_inline_199_exit */
@@ -153219,7 +152544,7 @@ void clv_f213_ssh__sign__encodeMulB(uint8_t *restrict v0_out, uint8_t *restrict 
     goto L2_opt_inline_199_exit;
   }
   L2_opt_inline_199_exit:;
-  clv_f119_ssh__feToBytesSecret(v7_yb, v11_cpy);
+  clv_f120_ssh__feToBytesSecret(v7_yb, v11_cpy);
   v15_ld = clv_ld8(v6_xb);
   v376_field_31 = clv_ld8(v7_yb + 31u);
   v16_t = (uint8_t)((uint32_t)v15_ld & 1u);
@@ -153244,7 +152569,7 @@ void clv_f213_ssh__sign__encodeMulB(uint8_t *restrict v0_out, uint8_t *restrict 
 }
 
 /* Flow function ssh__sign__expandSeed */
-void clv_f214_ssh__sign__expandSeed(uint8_t *restrict v0_s, uint8_t *restrict v1_prefix, const uint8_t *restrict v2_seed) {
+void clv_f215_ssh__sign__expandSeed(uint8_t *restrict v0_s, uint8_t *restrict v1_prefix, const uint8_t *restrict v2_seed) {
   uint8_t *v3_h = 0;
   uint8_t *v4_empty = 0;
   uint8_t v5_ld = 0;
@@ -153268,7 +152593,7 @@ void clv_f214_ssh__sign__expandSeed(uint8_t *restrict v0_s, uint8_t *restrict v1
   v3_h = clv_stack0;
   v4_empty = clv_stack1;
   __builtin_memset(v3_h, 0, 64);
-  clv_f212_ssh__sha512Two(v3_h, ((uint8_t *)v2_seed), UINT64_C(32), v4_empty, UINT64_C(0));
+  clv_f213_ssh__sha512Two(v3_h, ((uint8_t *)v2_seed), UINT64_C(32), v4_empty, UINT64_C(0));
   v23_field_31 = clv_ld8(v3_h + 31u);
   v22_field_0 = clv_ld8(v3_h);
   v7_ld = v23_field_31;
@@ -153306,7 +152631,7 @@ void clv_f214_ssh__sign__expandSeed(uint8_t *restrict v0_s, uint8_t *restrict v1
 }
 
 /* Flow function ssh__ed25519PublicKey */
-void clv_f215_ssh__ed25519PublicKey(uint8_t *restrict v0_pk, const uint8_t *restrict v1_seed) {
+void clv_f216_ssh__ed25519PublicKey(uint8_t *restrict v0_pk, const uint8_t *restrict v1_seed) {
   uint8_t *v2_s = 0;
   uint8_t *v3_prefix = 0;
   uint8_t *v4_cpy = 0;
@@ -153325,7 +152650,7 @@ void clv_f215_ssh__ed25519PublicKey(uint8_t *restrict v0_pk, const uint8_t *rest
   v4_cpy = clv_stack2;
   __builtin_memset(v2_s, 0, 32);
   __builtin_memset(v3_prefix, 0, 32);
-  clv_f214_ssh__sign__expandSeed(v2_s, v3_prefix, ((uint8_t *)v1_seed));
+  clv_f215_ssh__sign__expandSeed(v2_s, v3_prefix, ((uint8_t *)v1_seed));
   v5_ld = clv_ld64(v2_s);
   v6_ld = clv_ld64(v2_s + 8u);
   v7_ld = clv_ld64(v2_s + 16u);
@@ -153334,12 +152659,12 @@ void clv_f215_ssh__ed25519PublicKey(uint8_t *restrict v0_pk, const uint8_t *rest
   clv_st64(v4_cpy + 8u, v6_ld);
   clv_st64(v4_cpy + 16u, v7_ld);
   clv_st64(v4_cpy + 24u, v8_ld);
-  clv_f213_ssh__sign__encodeMulB(v0_pk, v4_cpy);
+  clv_f214_ssh__sign__encodeMulB(v0_pk, v4_cpy);
   return;
 }
 
 /* Flow function ssh__sign__mulScalars (sret) */
-void clv_f216_ssh__sign__mulScalars(uint8_t *restrict v0_sret, const uint8_t *restrict v1_k, const uint8_t *restrict v2_s) {
+void clv_f217_ssh__sign__mulScalars(uint8_t *restrict v0_sret, const uint8_t *restrict v1_k, const uint8_t *restrict v2_s) {
   uint8_t *v3_t = 0;
   uint64_t v5_ld = 0;
   uint64_t v6_ld = 0;
@@ -153771,7 +153096,7 @@ void clv_f216_ssh__sign__mulScalars(uint8_t *restrict v0_sret, const uint8_t *re
 }
 
 /* Flow function ssh__ed25519Sign */
-void clv_f217_ssh__ed25519Sign(uint8_t *restrict v0_sig, const uint8_t *restrict v1_seed, const uint8_t *restrict v2_pk, const uint8_t *restrict v3_msg, uint64_t v4_msg_len) {
+void clv_f218_ssh__ed25519Sign(uint8_t *restrict v0_sig, const uint8_t *restrict v1_seed, const uint8_t *restrict v2_pk, const uint8_t *restrict v3_msg, uint64_t v4_msg_len) {
   uint8_t *v5_s = 0;
   uint8_t *v6_prefix = 0;
   uint8_t *v7_rh = 0;
@@ -153878,9 +153203,9 @@ void clv_f217_ssh__ed25519Sign(uint8_t *restrict v0_sig, const uint8_t *restrict
   v36_cpy = clv_stack15;
   __builtin_memset(v5_s, 0, 32);
   __builtin_memset(v6_prefix, 0, 32);
-  clv_f214_ssh__sign__expandSeed(v5_s, v6_prefix, ((uint8_t *)v1_seed));
+  clv_f215_ssh__sign__expandSeed(v5_s, v6_prefix, ((uint8_t *)v1_seed));
   __builtin_memset(v7_rh, 0, 64);
-  clv_f212_ssh__sha512Two(v7_rh, v6_prefix, UINT64_C(32), ((uint8_t *)v3_msg), v4_msg_len);
+  clv_f213_ssh__sha512Two(v7_rh, v6_prefix, UINT64_C(32), ((uint8_t *)v3_msg), v4_msg_len);
   v10_ld = clv_ld64(v7_rh);
   v11_ld = clv_ld64(v7_rh + 8u);
   v12_ld = clv_ld64(v7_rh + 16u);
@@ -153897,12 +153222,12 @@ void clv_f217_ssh__ed25519Sign(uint8_t *restrict v0_sig, const uint8_t *restrict
   clv_st64(v9_cpy + 40u, v15_ld);
   clv_st64(v9_cpy + 48u, v16_ld);
   clv_st64(v9_cpy + 56u, v17_ld);
-  clv_f220_ssh__scReduceSecret(v8_r, v9_cpy);
+  clv_f221_ssh__scReduceSecret(v8_r, v9_cpy);
   __builtin_memset(v18_rEnc, 0, 32);
   __builtin_memmove(v19_cpy, v8_r, 32);
-  clv_f213_ssh__sign__encodeMulB(v18_rEnc, v19_cpy);
+  clv_f214_ssh__sign__encodeMulB(v18_rEnc, v19_cpy);
   __builtin_memset(v20_kh, 0, 64);
-  clv_f131_ssh__sha512Pub(v20_kh, v18_rEnc, UINT64_C(32), ((uint8_t *)v2_pk), UINT64_C(32), ((uint8_t *)v3_msg), v4_msg_len);
+  clv_f132_ssh__sha512Pub(v20_kh, v18_rEnc, UINT64_C(32), ((uint8_t *)v2_pk), UINT64_C(32), ((uint8_t *)v3_msg), v4_msg_len);
   v23_ld = clv_ld64(v20_kh);
   v24_ld = clv_ld64(v20_kh + 8u);
   v25_ld = clv_ld64(v20_kh + 16u);
@@ -153919,9 +153244,9 @@ void clv_f217_ssh__ed25519Sign(uint8_t *restrict v0_sig, const uint8_t *restrict
   clv_st64(v22_cpy + 40u, v28_ld);
   clv_st64(v22_cpy + 48u, v29_ld);
   clv_st64(v22_cpy + 56u, v30_ld);
-  clv_f108_ssh__scReduce(v21_k, v22_cpy);
-  clv_f216_ssh__sign__mulScalars(v32_cpy, v21_k, v5_s);
-  clv_f220_ssh__scReduceSecret(v31_ks, v32_cpy);
+  clv_f109_ssh__scReduce(v21_k, v22_cpy);
+  clv_f217_ssh__sign__mulScalars(v32_cpy, v21_k, v5_s);
+  clv_f221_ssh__scReduceSecret(v31_ks, v32_cpy);
   __builtin_memmove(v35_cpy, v8_r, 32);
   __builtin_memmove(v36_cpy, v31_ks, 32);
   { /* block opt_inline_52_exit */
@@ -153944,7 +153269,7 @@ void clv_f217_ssh__ed25519Sign(uint8_t *restrict v0_sig, const uint8_t *restrict
     goto L0_opt_inline_52_exit;
   }
   L0_opt_inline_52_exit:;
-  clv_f218_ssh__scCondSubLSecret(v33_sum, v34_cpy);
+  clv_f219_ssh__scCondSubLSecret(v33_sum, v34_cpy);
   v37_i = UINT64_C(0);
   { /* block for_end0 */
     L2_for1:; /* loop for1 */
@@ -153970,7 +153295,7 @@ void clv_f217_ssh__ed25519Sign(uint8_t *restrict v0_sig, const uint8_t *restrict
 }
 
 /* Flow function ssh__scCondSubLSecret (sret) */
-void clv_f218_ssh__scCondSubLSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) {
+void clv_f219_ssh__scCondSubLSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) {
   uint8_t *v2_cpy = 0;
   bool v3_call = 0;
   uint64_t v4_pr = 0;
@@ -154107,7 +153432,7 @@ void clv_f218_ssh__scCondSubLSecret(uint8_t *restrict v0_sret, uint8_t *restrict
 }
 
 /* Flow function ssh__scMulCSecret (sret) */
-void clv_f219_ssh__scMulCSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_h) {
+void clv_f220_ssh__scMulCSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_h) {
   uint8_t *v2_r = 0;
   uint64_t v4_ld = 0;
   uint8_t *v5_ssh__SC_L = 0;
@@ -154347,7 +153672,7 @@ void clv_f219_ssh__scMulCSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_
 }
 
 /* Flow function ssh__scReduceSecret (sret) */
-void clv_f220_ssh__scReduceSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_x) {
+void clv_f221_ssh__scReduceSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_x) {
   uint8_t *v2_y1 = 0;
   uint8_t *v3_cpy = 0;
   uint8_t *v4_cpy = 0;
@@ -154664,7 +153989,7 @@ void clv_f220_ssh__scReduceSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
     goto L0_opt_inline_29_exit;
   }
   L0_opt_inline_29_exit:;
-  clv_f219_ssh__scMulCSecret(v2_y1, v3_cpy);
+  clv_f220_ssh__scMulCSecret(v2_y1, v3_cpy);
   __builtin_memmove(v7_cpy, v2_y1, 64);
   { /* block opt_inline_53_exit */
     v55_ld = clv_ld64(v7_cpy + 24u);
@@ -154697,7 +154022,7 @@ void clv_f220_ssh__scReduceSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
     goto L1_opt_inline_53_exit;
   }
   L1_opt_inline_53_exit:;
-  clv_f219_ssh__scMulCSecret(v5_y2, v6_cpy);
+  clv_f220_ssh__scMulCSecret(v5_y2, v6_cpy);
   __builtin_memmove(v10_cpy, v5_y2, 64);
   { /* block opt_inline_77_exit */
     v79_ld = clv_ld64(v10_cpy + 24u);
@@ -154730,7 +154055,7 @@ void clv_f220_ssh__scReduceSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
     goto L2_opt_inline_77_exit;
   }
   L2_opt_inline_77_exit:;
-  clv_f219_ssh__scMulCSecret(v8_y3, v9_cpy);
+  clv_f220_ssh__scMulCSecret(v8_y3, v9_cpy);
   __builtin_memmove(v14_cpy, v1_x, 64);
   __builtin_memmove(v16_cpy, v5_y2, 64);
   { /* block opt_inline_101_exit */
@@ -154870,21 +154195,21 @@ void clv_f220_ssh__scReduceSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   }
   L10_opt_inline_186_exit:;
   __builtin_memmove(v28_cpy, v19_v, 32);
-  clv_f218_ssh__scCondSubLSecret(v27_cpy, v28_cpy);
-  clv_f218_ssh__scCondSubLSecret(v26_cpy, v27_cpy);
-  clv_f218_ssh__scCondSubLSecret(v0_sret, v26_cpy);
+  clv_f219_ssh__scCondSubLSecret(v27_cpy, v28_cpy);
+  clv_f219_ssh__scCondSubLSecret(v26_cpy, v27_cpy);
+  clv_f219_ssh__scCondSubLSecret(v0_sret, v26_cpy);
   return;
 }
 
 /* Flow function ssh__isErr */
-bool clv_f221_ssh__isErr(uint64_t v0_x) {
+bool clv_f222_ssh__isErr(uint64_t v0_x) {
   bool v1_t = 0;
   v1_t = v0_x >= UINT64_C(0xffffffffffffff00);
   return v1_t;
 }
 
 /* Flow function ssh__frameLenOk */
-bool clv_f222_ssh__frameLenOk(uint64_t v0_n, uint64_t v1_block, uint64_t v2_hdr) {
+bool clv_f223_ssh__frameLenOk(uint64_t v0_n, uint64_t v1_block, uint64_t v2_hdr) {
   bool v3_t = 0;
   bool v4_and = 0;
   bool v5_t = 0;
@@ -154913,7 +154238,7 @@ bool clv_f222_ssh__frameLenOk(uint64_t v0_n, uint64_t v1_block, uint64_t v2_hdr)
 }
 
 /* Flow function ssh__framePadOk */
-bool clv_f223_ssh__framePadOk(uint64_t v0_n, uint64_t v1_p) {
+bool clv_f224_ssh__framePadOk(uint64_t v0_n, uint64_t v1_p) {
   bool v2_t = 0;
   bool v3_and = 0;
   bool v4_t = 0;
@@ -154946,7 +154271,7 @@ bool clv_f223_ssh__framePadOk(uint64_t v0_n, uint64_t v1_p) {
 }
 
 /* Flow function ssh__framePayload */
-uint64_t clv_f224_ssh__framePayload(uint64_t v0_n, uint64_t v1_p) {
+uint64_t clv_f225_ssh__framePayload(uint64_t v0_n, uint64_t v1_p) {
   uint64_t v2_t = 0;
   uint64_t v3_t = 0;
   v2_t = v0_n - v1_p;
@@ -154955,7 +154280,7 @@ uint64_t clv_f224_ssh__framePayload(uint64_t v0_n, uint64_t v1_p) {
 }
 
 /* Flow function ssh__rd8 */
-uint64_t clv_f225_ssh__rd8(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at) {
+uint64_t clv_f226_ssh__rd8(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at) {
   bool v3_t = 0;
   uint64_t v4_ite = 0;
   uint8_t v6_ld = 0;
@@ -154972,7 +154297,7 @@ uint64_t clv_f225_ssh__rd8(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint
 }
 
 /* Flow function ssh__rd32 */
-uint64_t clv_f226_ssh__rd32(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at) {
+uint64_t clv_f227_ssh__rd32(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at) {
   bool v3_t = 0;
   bool v4_and = 0;
   uint64_t v6_t = 0;
@@ -155003,7 +154328,7 @@ uint64_t clv_f226_ssh__rd32(const uint8_t *restrict v0_b, uint64_t v1_b_len, uin
 }
 
 /* Flow function ssh__strNext */
-uint64_t clv_f227_ssh__strNext(uint64_t v0_at, uint64_t v1_end, uint64_t v2_n) {
+uint64_t clv_f228_ssh__strNext(uint64_t v0_at, uint64_t v1_end, uint64_t v2_n) {
   bool v3_t = 0;
   bool v4_and = 0;
   uint64_t v5_t = 0;
@@ -155042,7 +154367,7 @@ uint64_t clv_f227_ssh__strNext(uint64_t v0_at, uint64_t v1_end, uint64_t v2_n) {
 }
 
 /* Flow function ssh__rdStr */
-uint64_t clv_f228_ssh__rdStr(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at) {
+uint64_t clv_f229_ssh__rdStr(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at) {
   bool v3_call = 0;
   uint64_t v4_ite = 0;
   uint64_t v5_call = 0;
@@ -155135,7 +154460,7 @@ uint64_t clv_f228_ssh__rdStr(const uint8_t *restrict v0_b, uint64_t v1_b_len, ui
 }
 
 /* Flow function ssh__bytesAre */
-bool clv_f229_ssh__bytesAre(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at, uint64_t v3_n, const uint8_t *restrict v4_s, uint64_t v5_s_len) {
+bool clv_f230_ssh__bytesAre(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at, uint64_t v3_n, const uint8_t *restrict v4_s, uint64_t v5_s_len) {
   bool v6_t = 0;
   bool v7_or = 0;
   bool v8_t = 0;
@@ -155205,7 +154530,7 @@ bool clv_f229_ssh__bytesAre(const uint8_t *restrict v0_b, uint64_t v1_b_len, uin
 }
 
 /* Flow function ssh__put32 */
-uint64_t clv_f230_ssh__put32(uint8_t *restrict v0_o, uint64_t v1_o_len, uint64_t v2_at, uint64_t v3_v) {
+uint64_t clv_f231_ssh__put32(uint8_t *restrict v0_o, uint64_t v1_o_len, uint64_t v2_at, uint64_t v3_v) {
   bool v4_call = 0;
   bool v5_or = 0;
   bool v6_t = 0;
@@ -155248,7 +154573,7 @@ uint64_t clv_f230_ssh__put32(uint8_t *restrict v0_o, uint64_t v1_o_len, uint64_t
 }
 
 /* Flow function ssh__putBytes */
-uint64_t clv_f231_ssh__putBytes(uint8_t *restrict v0_o, uint64_t v1_o_len, uint64_t v2_at, const uint8_t *restrict v3_s, uint64_t v4_s_len) {
+uint64_t clv_f232_ssh__putBytes(uint8_t *restrict v0_o, uint64_t v1_o_len, uint64_t v2_at, const uint8_t *restrict v3_s, uint64_t v4_s_len) {
   bool v5_call = 0;
   bool v6_or = 0;
   bool v7_t = 0;
@@ -155287,7 +154612,7 @@ uint64_t clv_f231_ssh__putBytes(uint8_t *restrict v0_o, uint64_t v1_o_len, uint6
 }
 
 /* Flow function ssh__mpintOk */
-bool clv_f232_ssh__mpintOk(uint64_t v0_n, uint64_t v1_b0, uint64_t v2_b1) {
+bool clv_f233_ssh__mpintOk(uint64_t v0_n, uint64_t v1_b0, uint64_t v2_b1) {
   bool v3_t = 0;
   bool v4_ite = 0;
   bool v5_t = 0;
@@ -155340,7 +154665,7 @@ bool clv_f232_ssh__mpintOk(uint64_t v0_n, uint64_t v1_b0, uint64_t v2_b1) {
 }
 
 /* Flow function ssh__mpintNegative */
-bool clv_f233_ssh__mpintNegative(uint64_t v0_n, uint64_t v1_b0) {
+bool clv_f234_ssh__mpintNegative(uint64_t v0_n, uint64_t v1_b0) {
   bool v2_t = 0;
   bool v3_and = 0;
   bool v4_t = 0;
@@ -155355,7 +154680,7 @@ bool clv_f233_ssh__mpintNegative(uint64_t v0_n, uint64_t v1_b0) {
 }
 
 /* Flow function ssh__mp64Len */
-uint64_t clv_f234_ssh__mp64Len(uint64_t v0_x) {
+uint64_t clv_f235_ssh__mp64Len(uint64_t v0_x) {
   bool v1_t = 0;
   uint64_t v2_ite = 0;
   bool v3_t = 0;
@@ -155432,7 +154757,7 @@ uint64_t clv_f234_ssh__mp64Len(uint64_t v0_x) {
 }
 
 /* Flow function ssh__mp64Byte */
-uint64_t clv_f235_ssh__mp64Byte(uint64_t v0_x, uint64_t v1_k) {
+uint64_t clv_f236_ssh__mp64Byte(uint64_t v0_x, uint64_t v1_k) {
   bool v2_t = 0;
   uint64_t v3_ite = 0;
   uint64_t v4_t = 0;
@@ -155453,7 +154778,7 @@ uint64_t clv_f235_ssh__mp64Byte(uint64_t v0_x, uint64_t v1_k) {
 }
 
 /* Flow function ssh__mp64Step */
-uint64_t clv_f236_ssh__mp64Step(uint64_t v0_v, uint64_t v1_b) {
+uint64_t clv_f237_ssh__mp64Step(uint64_t v0_v, uint64_t v1_b) {
   uint64_t v2_t = 0;
   uint64_t v3_t = 0;
   uint64_t v4_t = 0;
@@ -155464,7 +154789,7 @@ uint64_t clv_f236_ssh__mp64Step(uint64_t v0_v, uint64_t v1_b) {
 }
 
 /* Flow function ssh__putMpint */
-uint64_t clv_f237_ssh__putMpint(uint8_t *restrict v0_o, uint64_t v1_o_len, uint64_t v2_at, const uint8_t *restrict v3_m, uint64_t v4_m_len) {
+uint64_t clv_f238_ssh__putMpint(uint8_t *restrict v0_o, uint64_t v1_o_len, uint64_t v2_at, const uint8_t *restrict v3_m, uint64_t v4_m_len) {
   uint64_t v5_z = 0;
   uint64_t v6_i = 0;
   bool v7_t = 0;
@@ -155583,7 +154908,7 @@ uint64_t clv_f237_ssh__putMpint(uint8_t *restrict v0_o, uint64_t v1_o_len, uint6
   L3_inl_36_exit:;
   v46_v = v18_call;
   { /* block opt_inline_43_exit */
-    v47_call = clv_f221_ssh__isErr(v2_at);
+    v47_call = clv_f222_ssh__isErr(v2_at);
     if (v47_call) {
       v48_or = 1u;
     } else {
@@ -155614,7 +154939,7 @@ uint64_t clv_f237_ssh__putMpint(uint8_t *restrict v0_o, uint64_t v1_o_len, uint6
   if (v20_t) {
     v66_at = v19_call;
     { /* block opt_inline_64_exit */
-      v68_call = clv_f221_ssh__isErr(v66_at);
+      v68_call = clv_f222_ssh__isErr(v66_at);
       if (v68_call) {
         v69_or = 1u;
       } else {
@@ -155638,7 +154963,7 @@ uint64_t clv_f237_ssh__putMpint(uint8_t *restrict v0_o, uint64_t v1_o_len, uint6
   v26_p = ((uint8_t *)v3_m) + (size_t)v5_z;
   v77_at = v21_ite;
   { /* block opt_inline_75_exit */
-    v80_call = clv_f221_ssh__isErr(v77_at);
+    v80_call = clv_f222_ssh__isErr(v77_at);
     if (v80_call) {
       v81_or = 1u;
     } else {
@@ -155667,7 +154992,7 @@ uint64_t clv_f237_ssh__putMpint(uint8_t *restrict v0_o, uint64_t v1_o_len, uint6
 }
 
 /* Flow function ssh__mpintSecret */
-uint64_t clv_f238_ssh__mpintSecret(uint8_t *restrict v0_out, const uint8_t *restrict v1_k) {
+uint64_t clv_f239_ssh__mpintSecret(uint8_t *restrict v0_out, const uint8_t *restrict v1_k) {
   bool v2_seen = 0;
   uint64_t v3_zs = 0;
   uint8_t v4_top = 0;
@@ -155780,215 +155105,722 @@ uint64_t clv_f238_ssh__mpintSecret(uint8_t *restrict v0_out, const uint8_t *rest
   return v41_t;
 }
 
-/* Flow function ssh__wire__namesOk */
-bool clv_f239_ssh__wire__namesOk(const uint8_t *restrict v0_s, uint64_t v1_s_len) {
-  bool v2_t = 0;
-  uint64_t v3_run = 0;
-  bool v4_ok = 0;
-  uint64_t v5_i = 0;
-  bool v6_t = 0;
-  uint8_t v8_ld = 0;
-  uint64_t v9_t = 0;
-  bool v10_t = 0;
-  bool v11_t = 0;
-  bool v12_call = 0;
-  bool v13_t = 0;
-  bool v14_or = 0;
-  bool v15_t = 0;
-  uint64_t v16_t = 0;
-  bool v17_and = 0;
-  bool v18_t = 0;
-  bool v20_t = 0;
-  bool v21_and = 0;
-  bool v22_t = 0;
-  bool v23_and = 0;
-  v2_t = v1_s_len == UINT64_C(0);
-  if (v2_t) {
-    return 1u;
-  }
-  v3_run = UINT64_C(0);
-  v4_ok = 1u;
-  v5_i = UINT64_C(0);
-  { /* block for_end0 */
-    L1_for1:; /* loop for1 */
-    {
-      v6_t = v5_i >= v1_s_len;
-      if (v6_t) goto L0_for_end0;
-      v8_ld = clv_ld8(((uint8_t *)v0_s) + (size_t)v5_i);
-      v9_t = (uint64_t)v8_ld;
-      v10_t = v9_t == UINT64_C(44);
-      if (v10_t) {
-        v11_t = v3_run == UINT64_C(0);
-        if (v11_t) {
-          v4_ok = 0u;
-        }
-        v3_run = UINT64_C(0);
-      } else {
-        { /* block inl_19_exit */
-          v20_t = v9_t > UINT64_C(32);
-          if (v20_t) {
-            v22_t = v9_t < UINT64_C(127);
-            v21_and = v22_t;
-          } else {
-            v21_and = 0u;
-          }
-          if (v21_and) {
-            v23_and = 1u;
-          } else {
-            v23_and = 0u;
-          }
-          v12_call = v23_and;
-          goto L2_inl_19_exit;
-        }
-        L2_inl_19_exit:;
-        v13_t = !(uint32_t)v12_call;
-        if (v13_t) {
-          v14_or = 1u;
-        } else {
-          v15_t = v3_run >= UINT64_C(64);
-          v14_or = v15_t;
-        }
-        if (v14_or) {
-          v4_ok = 0u;
-        }
-        v16_t = v3_run + UINT64_C(1);
-        v3_run = v16_t;
-      }
-      v5_i = v5_i + UINT64_C(1);
-      goto L1_for1;
-    }
-  }
-  L0_for_end0:;
-  if (v4_ok) {
-    v18_t = v3_run != UINT64_C(0);
-    v17_and = v18_t;
-  } else {
-    v17_and = 0u;
-  }
-  return v17_and;
-}
-
-/* Flow function ssh__listFind */
-uint64_t clv_f240_ssh__listFind(const uint8_t *restrict v0_b, uint64_t v1_b_len, uint64_t v2_at, uint64_t v3_n, const uint8_t *restrict v4_s, uint64_t v5_s_len) {
-  bool v6_t = 0;
-  bool v7_or = 0;
+/* Flow function ssh__wire__scanNames */
+bool clv_f240_ssh__wire__scanNames(const uint8_t *restrict v0_l, uint64_t v1_l_len, uint8_t *restrict v2_first) {
+  bool v3_t = 0;
+  uint64_t v4_start = 0;
+  uint64_t v5_bad = 0;
+  uint64_t v6_t = 0;
+  uint64_t v7_i = 0;
+  bool v8_t = 0;
   uint64_t v9_t = 0;
   bool v10_t = 0;
   bool v11_or = 0;
-  bool v12_t = 0;
-  uint8_t *v16_p = 0;
-  uint64_t v17_call = 0;
-  v6_t = v2_at > v1_b_len;
-  if (v6_t) {
-    v7_or = 1u;
-  } else {
-    v9_t = v1_b_len - v2_at;
-    v10_t = v3_n > v9_t;
-    v7_or = v10_t;
+  uint64_t v12_t = 0;
+  uint64_t v14_t = 0;
+  bool v15_t = 0;
+  uint64_t v16_t = 0;
+  clv_v16u8 v23_vld = {0};
+  uint8_t *v24_p = 0;
+  clv_v16u8 v25_pr = {0};
+  clv_v16u8 v26_pr = {0};
+  uint64_t v27_pr = 0;
+  uint64_t v28_t = 0;
+  clv_v16u8 v29_pr = {0};
+  clv_v16u8 v30_pr = {0};
+  uint64_t v31_pr = 0;
+  uint64_t v32_t = 0;
+  clv_v16u8 v33_pr = {0};
+  clv_v16u8 v34_pr = {0};
+  uint64_t v35_pr = 0;
+  uint64_t v36_m = 0;
+  bool v37_first = 0;
+  bool v39_t = 0;
+  bool v40_stop = 0;
+  uint64_t v43_t = 0;
+  uint64_t v44_pr = 0;
+  uint64_t v45_t = 0;
+  uint64_t v46_t = 0;
+  uint64_t v47_t = 0;
+  uint64_t v48_t = 0;
+  bool v49_call = 0;
+  bool v50_t = 0;
+  uint64_t v51_t = 0;
+  uint64_t v52_t = 0;
+  uint64_t v56_t = 0;
+  uint64_t v57_t = 0;
+  uint64_t v58_i_1 = 0;
+  bool v59_t = 0;
+  uint8_t v61_ld = 0;
+  uint64_t v62_t = 0;
+  bool v63_t = 0;
+  uint64_t v64_t = 0;
+  bool v65_call = 0;
+  bool v66_t = 0;
+  uint64_t v67_t = 0;
+  uint64_t v68_t = 0;
+  bool v69_call = 0;
+  bool v70_t = 0;
+  uint64_t v71_t = 0;
+  bool v72_call = 0;
+  bool v73_t = 0;
+  uint64_t v74_t = 0;
+  bool v75_t = 0;
+  bool v77_t = 0;
+  bool v78_and = 0;
+  bool v79_t = 0;
+  bool v81_t = 0;
+  bool v82_and = 0;
+  bool v83_t = 0;
+  bool v85_t = 0;
+  bool v86_and = 0;
+  bool v87_t = 0;
+  bool v88_and = 0;
+  bool v91_t = 0;
+  bool v92_and = 0;
+  bool v93_t = 0;
+  uint64_t v96_start = 0;
+  uint64_t v99_call = 0;
+  uint64_t v100_t = 0;
+  bool v101_t = 0;
+  bool v102_and = 0;
+  uint64_t v103_ld = 0;
+  bool v104_t = 0;
+  bool v109_t = 0;
+  uint8_t *v110_ssh__N_NONE = 0;
+  bool v111_call = 0;
+  uint64_t v112_ite = 0;
+  bool v113_t = 0;
+  uint8_t *v114_ssh__N_ED25519 = 0;
+  bool v115_call = 0;
+  uint64_t v116_ite = 0;
+  bool v117_t = 0;
+  uint8_t *v118_ssh__N_KEX_C25519 = 0;
+  bool v119_call = 0;
+  uint64_t v120_ite = 0;
+  bool v121_t = 0;
+  uint8_t *v122_ssh__N_KEX_MLKEM = 0;
+  bool v123_call = 0;
+  uint64_t v124_ite = 0;
+  bool v125_t = 0;
+  uint8_t *v126_ssh__N_GCM = 0;
+  bool v127_call = 0;
+  uint64_t v128_ite = 0;
+  bool v129_t = 0;
+  uint8_t *v130_ssh__N_CHACHA = 0;
+  bool v131_call = 0;
+  uint64_t v132_ite = 0;
+  bool v133_t = 0;
+  uint8_t *v134_ssh__N_KEX_C25519_OLD = 0;
+  bool v135_call = 0;
+  uint8_t *v136_ssh__N_STRICT_C = 0;
+  bool v137_call = 0;
+  uint8_t *v138_ssh__N_STRICT_S = 0;
+  bool v139_call = 0;
+  uint64_t v140_ite = 0;
+  uint64_t v143_start = 0;
+  uint64_t v146_call = 0;
+  uint64_t v147_t = 0;
+  bool v148_t = 0;
+  bool v149_and = 0;
+  uint64_t v150_ld = 0;
+  bool v151_t = 0;
+  bool v156_t = 0;
+  uint8_t *v157_ssh__N_NONE = 0;
+  bool v158_call = 0;
+  uint64_t v159_ite = 0;
+  bool v160_t = 0;
+  uint8_t *v161_ssh__N_ED25519 = 0;
+  bool v162_call = 0;
+  uint64_t v163_ite = 0;
+  bool v164_t = 0;
+  uint8_t *v165_ssh__N_KEX_C25519 = 0;
+  bool v166_call = 0;
+  uint64_t v167_ite = 0;
+  bool v168_t = 0;
+  uint8_t *v169_ssh__N_KEX_MLKEM = 0;
+  bool v170_call = 0;
+  uint64_t v171_ite = 0;
+  bool v172_t = 0;
+  uint8_t *v173_ssh__N_GCM = 0;
+  bool v174_call = 0;
+  uint64_t v175_ite = 0;
+  bool v176_t = 0;
+  uint8_t *v177_ssh__N_CHACHA = 0;
+  bool v178_call = 0;
+  uint64_t v179_ite = 0;
+  bool v180_t = 0;
+  uint8_t *v181_ssh__N_KEX_C25519_OLD = 0;
+  bool v182_call = 0;
+  uint8_t *v183_ssh__N_STRICT_C = 0;
+  bool v184_call = 0;
+  uint8_t *v185_ssh__N_STRICT_S = 0;
+  bool v186_call = 0;
+  uint64_t v187_ite = 0;
+  uint64_t v190_start = 0;
+  uint64_t v193_call = 0;
+  uint64_t v194_t = 0;
+  bool v195_t = 0;
+  bool v196_and = 0;
+  uint64_t v197_ld = 0;
+  bool v198_t = 0;
+  bool v203_t = 0;
+  uint8_t *v204_ssh__N_NONE = 0;
+  bool v205_call = 0;
+  uint64_t v206_ite = 0;
+  bool v207_t = 0;
+  uint8_t *v208_ssh__N_ED25519 = 0;
+  bool v209_call = 0;
+  uint64_t v210_ite = 0;
+  bool v211_t = 0;
+  uint8_t *v212_ssh__N_KEX_C25519 = 0;
+  bool v213_call = 0;
+  uint64_t v214_ite = 0;
+  bool v215_t = 0;
+  uint8_t *v216_ssh__N_KEX_MLKEM = 0;
+  bool v217_call = 0;
+  uint64_t v218_ite = 0;
+  bool v219_t = 0;
+  uint8_t *v220_ssh__N_GCM = 0;
+  bool v221_call = 0;
+  uint64_t v222_ite = 0;
+  bool v223_t = 0;
+  uint8_t *v224_ssh__N_CHACHA = 0;
+  bool v225_call = 0;
+  uint64_t v226_ite = 0;
+  bool v227_t = 0;
+  uint8_t *v228_ssh__N_KEX_C25519_OLD = 0;
+  bool v229_call = 0;
+  uint8_t *v230_ssh__N_STRICT_C = 0;
+  bool v231_call = 0;
+  uint8_t *v232_ssh__N_STRICT_S = 0;
+  bool v233_call = 0;
+  uint64_t v234_ite = 0;
+  v3_t = v1_l_len == UINT64_C(0);
+  if (v3_t) {
+    return 1u;
   }
-  if (v7_or) {
-    v11_or = 1u;
-  } else {
-    v12_t = v5_s_len == UINT64_C(0);
-    v11_or = v12_t;
-  }
-  if (v11_or) {
-    return UINT64_C(0xffffffffffffff08);
-  }
-  v16_p = ((uint8_t *)v0_b) + (size_t)v2_at;
-  v17_call = clv_f241_ssh__wire__findName(v16_p, v3_n, ((uint8_t *)v4_s), v5_s_len);
-  return v17_call;
-}
-
-/* Flow function ssh__wire__findName */
-uint64_t clv_f241_ssh__wire__findName(const uint8_t *restrict v0_l, uint64_t v1_l_len, const uint8_t *restrict v2_s, uint64_t v3_s_len) {
-  uint64_t v4_k = 0;
-  bool v5_miss = 0;
-  uint64_t v6_start = 0;
-  uint64_t v7_i = 0;
-  bool v8_t = 0;
-  uint8_t v10_ld = 0;
-  bool v11_t = 0;
-  bool v12_t = 0;
-  bool v13_and = 0;
-  bool v14_t = 0;
-  uint64_t v15_t = 0;
-  bool v16_t = 0;
-  bool v17_t = 0;
-  uint64_t v18_snap = 0;
-  uint8_t v20_ld = 0;
-  bool v21_t = 0;
-  uint64_t v22_t = 0;
-  bool v23_t = 0;
-  bool v24_and = 0;
-  bool v25_t = 0;
-  uint64_t v26_ite = 0;
-  v4_k = UINT64_C(0);
-  v5_miss = 0u;
-  v6_start = UINT64_C(0);
+  v4_start = UINT64_C(0);
+  v5_bad = UINT64_C(0);
+  v6_t = v1_l_len / UINT64_C(16);
   v7_i = UINT64_C(0);
   { /* block for_end0 */
     L1_for1:; /* loop for1 */
     {
-      v8_t = v7_i >= v1_l_len;
+      v8_t = v7_i >= v6_t;
       if (v8_t) goto L0_for_end0;
-      v10_ld = clv_ld8(((uint8_t *)v0_l) + (size_t)v7_i);
-      v11_t = (uint32_t)v10_ld == 44u;
-      if (v11_t) {
-        v12_t = !(uint32_t)v5_miss;
-        if (v12_t) {
-          v14_t = v4_k == v3_s_len;
-          v13_and = v14_t;
-        } else {
-          v13_and = 0u;
-        }
-        if (v13_and) {
-          return v6_start;
-        }
-        v15_t = v7_i + UINT64_C(1);
-        v4_k = UINT64_C(0);
-        v5_miss = 0u;
-        v6_start = v15_t;
+      v9_t = UINT64_C(16) * v7_i;
+      v10_t = v9_t > v1_l_len;
+      if (v10_t) {
+        v11_or = 1u;
       } else {
-        v16_t = !(uint32_t)v5_miss;
-        if (v16_t) {
-          v17_t = v4_k < v3_s_len;
-          if (v17_t) {
-            v18_snap = v4_k;
-            v20_ld = clv_ld8(((uint8_t *)v2_s) + (size_t)v18_snap);
-            v21_t = (uint32_t)v10_ld != (uint32_t)v20_ld;
-            if (v21_t) {
-              v5_miss = 1u;
-            }
-          } else {
-            v5_miss = 1u;
+        v12_t = UINT64_C(16) * v7_i;
+        v14_t = v1_l_len - v12_t;
+        v15_t = UINT64_C(16) > v14_t;
+        v11_or = v15_t;
+      }
+      if (v11_or) {
+        return 0u;
+      }
+      v16_t = UINT64_C(16) * v7_i;
+      v25_pr = (clv_v16u8){(uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u), (uint8_t)(33u)};
+      v29_pr = (clv_v16u8){(uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u), (uint8_t)(126u)};
+      v33_pr = (clv_v16u8){(uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u), (uint8_t)(44u)};
+      v37_first = 1u;
+      v24_p = ((uint8_t *)v0_l) + (size_t)v16_t;
+      __builtin_memcpy(&v23_vld, v24_p, 16);
+      v26_pr = (clv_v16u8)(v23_vld < v25_pr);
+      v30_pr = (clv_v16u8)(v29_pr < v23_vld);
+      v34_pr = (clv_v16u8)(v23_vld == v33_pr);
+      v27_pr = clv_lanemask_16u8(v26_pr);
+      v31_pr = clv_lanemask_16u8(v30_pr);
+      v35_pr = clv_lanemask_16u8(v34_pr);
+      v28_t = v5_bad | v27_pr;
+      v36_m = v35_pr;
+      v32_t = v28_t | v31_pr;
+      v5_bad = v32_t;
+      { /* block while_end2 */
+        L3_while3:; /* loop while3 */
+        {
+          v39_t = v36_m != UINT64_C(0);
+          v40_stop = !(uint32_t)v39_t;
+          if (v40_stop) goto L2_while_end2;
+          if (v37_first) {
           }
-          v22_t = v4_k + UINT64_C(1);
-          v4_k = v22_t;
+          v37_first = 0u;
+          v43_t = UINT64_C(16) * v7_i;
+          { unsigned long long clv_x = v36_m; v44_pr = clv_x == 0 ? 64 : __builtin_ctzll(clv_x); }
+          v46_t = v36_m - UINT64_C(1);
+          v47_t = v36_m & v46_t;
+          v36_m = v47_t;
+          v45_t = v43_t + v44_pr;
+          v48_t = v45_t - v4_start;
+          { /* block inl_76_exit */
+            v77_t = v48_t >= UINT64_C(1);
+            if (v77_t) {
+              v79_t = v48_t <= UINT64_C(64);
+              v78_and = v79_t;
+            } else {
+              v78_and = 0u;
+            }
+            v49_call = v78_and;
+            goto L4_inl_76_exit;
+          }
+          L4_inl_76_exit:;
+          v50_t = !(uint32_t)v49_call;
+          if (v50_t) {
+            v5_bad = UINT64_C(1);
+          }
+          v51_t = v45_t - v4_start;
+          v96_start = v4_start;
+          { /* block opt_inline_94_exit */
+            { /* block opt_inline_105_exit */
+              v110_ssh__N_NONE = (uint8_t *)clv_d26_ssh__N_NONE;
+              v114_ssh__N_ED25519 = (uint8_t *)clv_d22_ssh__N_ED25519;
+              v118_ssh__N_KEX_C25519 = (uint8_t *)clv_d18_ssh__N_KEX_C25519;
+              v122_ssh__N_KEX_MLKEM = (uint8_t *)clv_d17_ssh__N_KEX_MLKEM;
+              v126_ssh__N_GCM = (uint8_t *)clv_d24_ssh__N_GCM;
+              v130_ssh__N_CHACHA = (uint8_t *)clv_d23_ssh__N_CHACHA;
+              v134_ssh__N_KEX_C25519_OLD = (uint8_t *)clv_d19_ssh__N_KEX_C25519_OLD;
+              v136_ssh__N_STRICT_C = (uint8_t *)clv_d20_ssh__N_STRICT_C;
+              v138_ssh__N_STRICT_S = (uint8_t *)clv_d21_ssh__N_STRICT_S;
+              v109_t = v51_t == UINT64_C(4);
+              if (v109_t) {
+                v111_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v96_start, v51_t, v110_ssh__N_NONE, UINT64_C(4));
+                if (v111_call) {
+                  v112_ite = UINT64_C(9);
+                } else {
+                  v112_ite = UINT64_C(0);
+                }
+                v99_call = v112_ite;
+                goto L6_opt_inline_105_exit;
+              }
+              v113_t = v51_t == UINT64_C(11);
+              if (v113_t) {
+                v115_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v96_start, v51_t, v114_ssh__N_ED25519, UINT64_C(11));
+                if (v115_call) {
+                  v116_ite = UINT64_C(6);
+                } else {
+                  v116_ite = UINT64_C(0);
+                }
+                v99_call = v116_ite;
+                goto L6_opt_inline_105_exit;
+              }
+              v117_t = v51_t == UINT64_C(17);
+              if (v117_t) {
+                v119_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v96_start, v51_t, v118_ssh__N_KEX_C25519, UINT64_C(17));
+                if (v119_call) {
+                  v120_ite = UINT64_C(2);
+                } else {
+                  v120_ite = UINT64_C(0);
+                }
+                v99_call = v120_ite;
+                goto L6_opt_inline_105_exit;
+              }
+              v121_t = v51_t == UINT64_C(21);
+              if (v121_t) {
+                v123_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v96_start, v51_t, v122_ssh__N_KEX_MLKEM, UINT64_C(21));
+                if (v123_call) {
+                  v124_ite = UINT64_C(1);
+                } else {
+                  v124_ite = UINT64_C(0);
+                }
+                v99_call = v124_ite;
+                goto L6_opt_inline_105_exit;
+              }
+              v125_t = v51_t == UINT64_C(22);
+              if (v125_t) {
+                v127_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v96_start, v51_t, v126_ssh__N_GCM, UINT64_C(22));
+                if (v127_call) {
+                  v128_ite = UINT64_C(8);
+                } else {
+                  v128_ite = UINT64_C(0);
+                }
+                v99_call = v128_ite;
+                goto L6_opt_inline_105_exit;
+              }
+              v129_t = v51_t == UINT64_C(29);
+              if (v129_t) {
+                v131_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v96_start, v51_t, v130_ssh__N_CHACHA, UINT64_C(29));
+                if (v131_call) {
+                  v132_ite = UINT64_C(7);
+                } else {
+                  v132_ite = UINT64_C(0);
+                }
+                v99_call = v132_ite;
+                goto L6_opt_inline_105_exit;
+              }
+              v133_t = v51_t != UINT64_C(28);
+              if (v133_t) {
+                v99_call = UINT64_C(0);
+                goto L6_opt_inline_105_exit;
+              }
+              v135_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v96_start, v51_t, v134_ssh__N_KEX_C25519_OLD, UINT64_C(28));
+              if (v135_call) {
+                v99_call = UINT64_C(3);
+                goto L6_opt_inline_105_exit;
+              }
+              v137_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v96_start, v51_t, v136_ssh__N_STRICT_C, UINT64_C(28));
+              if (v137_call) {
+                v99_call = UINT64_C(4);
+                goto L6_opt_inline_105_exit;
+              }
+              v139_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v96_start, v51_t, v138_ssh__N_STRICT_S, UINT64_C(28));
+              if (v139_call) {
+                v140_ite = UINT64_C(5);
+              } else {
+                v140_ite = UINT64_C(0);
+              }
+              v99_call = v140_ite;
+              goto L6_opt_inline_105_exit;
+            }
+            L6_opt_inline_105_exit:;
+            v100_t = v99_call & UINT64_C(15);
+            v101_t = v100_t != UINT64_C(0);
+            if (v101_t) {
+              v103_ld = clv_ld64(v2_first + (size_t)v100_t * 8u);
+              v104_t = v103_ld == UINT64_C(0xffffffffffffff08);
+              v102_and = v104_t;
+            } else {
+              v102_and = 0u;
+            }
+            if (v102_and) {
+              clv_st64(v2_first + (size_t)v100_t * 8u, v96_start);
+            }
+            goto L5_opt_inline_94_exit;
+          }
+          L5_opt_inline_94_exit:;
+          v52_t = v45_t + UINT64_C(1);
+          v4_start = v52_t;
+          goto L3_while3;
         }
       }
+      L2_while_end2:;
       v7_i = v7_i + UINT64_C(1);
       goto L1_for1;
     }
   }
   L0_for_end0:;
-  v23_t = !(uint32_t)v5_miss;
-  if (v23_t) {
-    v25_t = v4_k == v3_s_len;
-    v24_and = v25_t;
-  } else {
-    v24_and = 0u;
+  v56_t = v1_l_len / UINT64_C(16);
+  v57_t = v56_t * UINT64_C(16);
+  v58_i_1 = v57_t;
+  { /* block for_end5 */
+    L8_for6:; /* loop for6 */
+    {
+      v59_t = v58_i_1 >= v1_l_len;
+      if (v59_t) goto L7_for_end5;
+      v61_ld = clv_ld8(((uint8_t *)v0_l) + (size_t)v58_i_1);
+      v62_t = (uint64_t)v61_ld;
+      v63_t = v62_t == UINT64_C(44);
+      if (v63_t) {
+        v64_t = v58_i_1 - v4_start;
+        { /* block inl_80_exit */
+          v81_t = v64_t >= UINT64_C(1);
+          if (v81_t) {
+            v83_t = v64_t <= UINT64_C(64);
+            v82_and = v83_t;
+          } else {
+            v82_and = 0u;
+          }
+          v65_call = v82_and;
+          goto L9_inl_80_exit;
+        }
+        L9_inl_80_exit:;
+        v66_t = !(uint32_t)v65_call;
+        if (v66_t) {
+          v5_bad = UINT64_C(1);
+        }
+        v67_t = v58_i_1 - v4_start;
+        v143_start = v4_start;
+        { /* block opt_inline_141_exit */
+          { /* block opt_inline_152_exit */
+            v157_ssh__N_NONE = (uint8_t *)clv_d26_ssh__N_NONE;
+            v161_ssh__N_ED25519 = (uint8_t *)clv_d22_ssh__N_ED25519;
+            v165_ssh__N_KEX_C25519 = (uint8_t *)clv_d18_ssh__N_KEX_C25519;
+            v169_ssh__N_KEX_MLKEM = (uint8_t *)clv_d17_ssh__N_KEX_MLKEM;
+            v173_ssh__N_GCM = (uint8_t *)clv_d24_ssh__N_GCM;
+            v177_ssh__N_CHACHA = (uint8_t *)clv_d23_ssh__N_CHACHA;
+            v181_ssh__N_KEX_C25519_OLD = (uint8_t *)clv_d19_ssh__N_KEX_C25519_OLD;
+            v183_ssh__N_STRICT_C = (uint8_t *)clv_d20_ssh__N_STRICT_C;
+            v185_ssh__N_STRICT_S = (uint8_t *)clv_d21_ssh__N_STRICT_S;
+            v156_t = v67_t == UINT64_C(4);
+            if (v156_t) {
+              v158_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v143_start, v67_t, v157_ssh__N_NONE, UINT64_C(4));
+              if (v158_call) {
+                v159_ite = UINT64_C(9);
+              } else {
+                v159_ite = UINT64_C(0);
+              }
+              v146_call = v159_ite;
+              goto L11_opt_inline_152_exit;
+            }
+            v160_t = v67_t == UINT64_C(11);
+            if (v160_t) {
+              v162_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v143_start, v67_t, v161_ssh__N_ED25519, UINT64_C(11));
+              if (v162_call) {
+                v163_ite = UINT64_C(6);
+              } else {
+                v163_ite = UINT64_C(0);
+              }
+              v146_call = v163_ite;
+              goto L11_opt_inline_152_exit;
+            }
+            v164_t = v67_t == UINT64_C(17);
+            if (v164_t) {
+              v166_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v143_start, v67_t, v165_ssh__N_KEX_C25519, UINT64_C(17));
+              if (v166_call) {
+                v167_ite = UINT64_C(2);
+              } else {
+                v167_ite = UINT64_C(0);
+              }
+              v146_call = v167_ite;
+              goto L11_opt_inline_152_exit;
+            }
+            v168_t = v67_t == UINT64_C(21);
+            if (v168_t) {
+              v170_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v143_start, v67_t, v169_ssh__N_KEX_MLKEM, UINT64_C(21));
+              if (v170_call) {
+                v171_ite = UINT64_C(1);
+              } else {
+                v171_ite = UINT64_C(0);
+              }
+              v146_call = v171_ite;
+              goto L11_opt_inline_152_exit;
+            }
+            v172_t = v67_t == UINT64_C(22);
+            if (v172_t) {
+              v174_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v143_start, v67_t, v173_ssh__N_GCM, UINT64_C(22));
+              if (v174_call) {
+                v175_ite = UINT64_C(8);
+              } else {
+                v175_ite = UINT64_C(0);
+              }
+              v146_call = v175_ite;
+              goto L11_opt_inline_152_exit;
+            }
+            v176_t = v67_t == UINT64_C(29);
+            if (v176_t) {
+              v178_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v143_start, v67_t, v177_ssh__N_CHACHA, UINT64_C(29));
+              if (v178_call) {
+                v179_ite = UINT64_C(7);
+              } else {
+                v179_ite = UINT64_C(0);
+              }
+              v146_call = v179_ite;
+              goto L11_opt_inline_152_exit;
+            }
+            v180_t = v67_t != UINT64_C(28);
+            if (v180_t) {
+              v146_call = UINT64_C(0);
+              goto L11_opt_inline_152_exit;
+            }
+            v182_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v143_start, v67_t, v181_ssh__N_KEX_C25519_OLD, UINT64_C(28));
+            if (v182_call) {
+              v146_call = UINT64_C(3);
+              goto L11_opt_inline_152_exit;
+            }
+            v184_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v143_start, v67_t, v183_ssh__N_STRICT_C, UINT64_C(28));
+            if (v184_call) {
+              v146_call = UINT64_C(4);
+              goto L11_opt_inline_152_exit;
+            }
+            v186_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v143_start, v67_t, v185_ssh__N_STRICT_S, UINT64_C(28));
+            if (v186_call) {
+              v187_ite = UINT64_C(5);
+            } else {
+              v187_ite = UINT64_C(0);
+            }
+            v146_call = v187_ite;
+            goto L11_opt_inline_152_exit;
+          }
+          L11_opt_inline_152_exit:;
+          v147_t = v146_call & UINT64_C(15);
+          v148_t = v147_t != UINT64_C(0);
+          if (v148_t) {
+            v150_ld = clv_ld64(v2_first + (size_t)v147_t * 8u);
+            v151_t = v150_ld == UINT64_C(0xffffffffffffff08);
+            v149_and = v151_t;
+          } else {
+            v149_and = 0u;
+          }
+          if (v149_and) {
+            clv_st64(v2_first + (size_t)v147_t * 8u, v143_start);
+          }
+          goto L10_opt_inline_141_exit;
+        }
+        L10_opt_inline_141_exit:;
+        v68_t = v58_i_1 + UINT64_C(1);
+        v4_start = v68_t;
+      } else {
+        { /* block inl_84_exit */
+          v85_t = v62_t > UINT64_C(32);
+          if (v85_t) {
+            v87_t = v62_t < UINT64_C(127);
+            v86_and = v87_t;
+          } else {
+            v86_and = 0u;
+          }
+          if (v86_and) {
+            v88_and = 1u;
+          } else {
+            v88_and = 0u;
+          }
+          v69_call = v88_and;
+          goto L12_inl_84_exit;
+        }
+        L12_inl_84_exit:;
+        v70_t = !(uint32_t)v69_call;
+        if (v70_t) {
+          v5_bad = UINT64_C(1);
+        }
+      }
+      v58_i_1 = v58_i_1 + UINT64_C(1);
+      goto L8_for6;
+    }
   }
-  if (v24_and) {
-    v26_ite = v6_start;
-  } else {
-    v26_ite = UINT64_C(0xffffffffffffff08);
+  L7_for_end5:;
+  v71_t = v1_l_len - v4_start;
+  { /* block inl_90_exit */
+    v91_t = v71_t >= UINT64_C(1);
+    if (v91_t) {
+      v93_t = v71_t <= UINT64_C(64);
+      v92_and = v93_t;
+    } else {
+      v92_and = 0u;
+    }
+    v72_call = v92_and;
+    goto L13_inl_90_exit;
   }
-  return v26_ite;
+  L13_inl_90_exit:;
+  v73_t = !(uint32_t)v72_call;
+  if (v73_t) {
+    v5_bad = UINT64_C(1);
+  }
+  v74_t = v1_l_len - v4_start;
+  v190_start = v4_start;
+  { /* block opt_inline_188_exit */
+    { /* block opt_inline_199_exit */
+      v204_ssh__N_NONE = (uint8_t *)clv_d26_ssh__N_NONE;
+      v208_ssh__N_ED25519 = (uint8_t *)clv_d22_ssh__N_ED25519;
+      v212_ssh__N_KEX_C25519 = (uint8_t *)clv_d18_ssh__N_KEX_C25519;
+      v216_ssh__N_KEX_MLKEM = (uint8_t *)clv_d17_ssh__N_KEX_MLKEM;
+      v220_ssh__N_GCM = (uint8_t *)clv_d24_ssh__N_GCM;
+      v224_ssh__N_CHACHA = (uint8_t *)clv_d23_ssh__N_CHACHA;
+      v228_ssh__N_KEX_C25519_OLD = (uint8_t *)clv_d19_ssh__N_KEX_C25519_OLD;
+      v230_ssh__N_STRICT_C = (uint8_t *)clv_d20_ssh__N_STRICT_C;
+      v232_ssh__N_STRICT_S = (uint8_t *)clv_d21_ssh__N_STRICT_S;
+      v203_t = v74_t == UINT64_C(4);
+      if (v203_t) {
+        v205_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v190_start, v74_t, v204_ssh__N_NONE, UINT64_C(4));
+        if (v205_call) {
+          v206_ite = UINT64_C(9);
+        } else {
+          v206_ite = UINT64_C(0);
+        }
+        v193_call = v206_ite;
+        goto L15_opt_inline_199_exit;
+      }
+      v207_t = v74_t == UINT64_C(11);
+      if (v207_t) {
+        v209_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v190_start, v74_t, v208_ssh__N_ED25519, UINT64_C(11));
+        if (v209_call) {
+          v210_ite = UINT64_C(6);
+        } else {
+          v210_ite = UINT64_C(0);
+        }
+        v193_call = v210_ite;
+        goto L15_opt_inline_199_exit;
+      }
+      v211_t = v74_t == UINT64_C(17);
+      if (v211_t) {
+        v213_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v190_start, v74_t, v212_ssh__N_KEX_C25519, UINT64_C(17));
+        if (v213_call) {
+          v214_ite = UINT64_C(2);
+        } else {
+          v214_ite = UINT64_C(0);
+        }
+        v193_call = v214_ite;
+        goto L15_opt_inline_199_exit;
+      }
+      v215_t = v74_t == UINT64_C(21);
+      if (v215_t) {
+        v217_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v190_start, v74_t, v216_ssh__N_KEX_MLKEM, UINT64_C(21));
+        if (v217_call) {
+          v218_ite = UINT64_C(1);
+        } else {
+          v218_ite = UINT64_C(0);
+        }
+        v193_call = v218_ite;
+        goto L15_opt_inline_199_exit;
+      }
+      v219_t = v74_t == UINT64_C(22);
+      if (v219_t) {
+        v221_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v190_start, v74_t, v220_ssh__N_GCM, UINT64_C(22));
+        if (v221_call) {
+          v222_ite = UINT64_C(8);
+        } else {
+          v222_ite = UINT64_C(0);
+        }
+        v193_call = v222_ite;
+        goto L15_opt_inline_199_exit;
+      }
+      v223_t = v74_t == UINT64_C(29);
+      if (v223_t) {
+        v225_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v190_start, v74_t, v224_ssh__N_CHACHA, UINT64_C(29));
+        if (v225_call) {
+          v226_ite = UINT64_C(7);
+        } else {
+          v226_ite = UINT64_C(0);
+        }
+        v193_call = v226_ite;
+        goto L15_opt_inline_199_exit;
+      }
+      v227_t = v74_t != UINT64_C(28);
+      if (v227_t) {
+        v193_call = UINT64_C(0);
+        goto L15_opt_inline_199_exit;
+      }
+      v229_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v190_start, v74_t, v228_ssh__N_KEX_C25519_OLD, UINT64_C(28));
+      if (v229_call) {
+        v193_call = UINT64_C(3);
+        goto L15_opt_inline_199_exit;
+      }
+      v231_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v190_start, v74_t, v230_ssh__N_STRICT_C, UINT64_C(28));
+      if (v231_call) {
+        v193_call = UINT64_C(4);
+        goto L15_opt_inline_199_exit;
+      }
+      v233_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_l), v1_l_len, v190_start, v74_t, v232_ssh__N_STRICT_S, UINT64_C(28));
+      if (v233_call) {
+        v234_ite = UINT64_C(5);
+      } else {
+        v234_ite = UINT64_C(0);
+      }
+      v193_call = v234_ite;
+      goto L15_opt_inline_199_exit;
+    }
+    L15_opt_inline_199_exit:;
+    v194_t = v193_call & UINT64_C(15);
+    v195_t = v194_t != UINT64_C(0);
+    if (v195_t) {
+      v197_ld = clv_ld64(v2_first + (size_t)v194_t * 8u);
+      v198_t = v197_ld == UINT64_C(0xffffffffffffff08);
+      v196_and = v198_t;
+    } else {
+      v196_and = 0u;
+    }
+    if (v196_and) {
+      clv_st64(v2_first + (size_t)v194_t * 8u, v190_start);
+    }
+    goto L14_opt_inline_188_exit;
+  }
+  L14_opt_inline_188_exit:;
+  v75_t = v5_bad == UINT64_C(0);
+  return v75_t;
 }
 
 /* Flow function ssh__versionLine */
-uint64_t clv_f242_ssh__versionLine(const uint8_t *restrict v0_b, uint64_t v1_b_len) {
+uint64_t clv_f241_ssh__versionLine(const uint8_t *restrict v0_b, uint64_t v1_b_len) {
   bool v2_t = 0;
   uint64_t v3_ite = 0;
   uint64_t v4_e = 0;
@@ -156135,7 +155967,7 @@ uint64_t clv_f242_ssh__versionLine(const uint8_t *restrict v0_b, uint64_t v1_b_l
   if (v19_t) {
     v20_or = 1u;
   } else {
-    v23_call = clv_f229_ssh__bytesAre(((uint8_t *)v0_b), v1_b_len, UINT64_C(0), UINT64_C(4), v21_ssh__N_SSH2, UINT64_C(4));
+    v23_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_b), v1_b_len, UINT64_C(0), UINT64_C(4), v21_ssh__N_SSH2, UINT64_C(4));
     v24_t = !(uint32_t)v23_call;
     v20_or = v24_t;
   }
@@ -156147,7 +155979,7 @@ uint64_t clv_f242_ssh__versionLine(const uint8_t *restrict v0_b, uint64_t v1_b_l
   if (v26_t) {
     v27_or = 1u;
   } else {
-    v28_call = clv_f229_ssh__bytesAre(((uint8_t *)v0_b), v1_b_len, UINT64_C(0), UINT64_C(8), v21_ssh__N_SSH2, UINT64_C(8));
+    v28_call = clv_f230_ssh__bytesAre(((uint8_t *)v0_b), v1_b_len, UINT64_C(0), UINT64_C(8), v21_ssh__N_SSH2, UINT64_C(8));
     v29_t = !(uint32_t)v28_call;
     v27_or = v29_t;
   }
@@ -156231,7 +156063,7 @@ uint64_t clv_f242_ssh__versionLine(const uint8_t *restrict v0_b, uint64_t v1_b_l
 }
 
 /* Flow function ssh__x25519__feToBytes */
-void clv_f243_ssh__x25519__feToBytes(uint8_t *restrict v0_out, uint8_t *restrict v1_a) {
+void clv_f242_ssh__x25519__feToBytes(uint8_t *restrict v0_out, uint8_t *restrict v1_a) {
   uint8_t *v3_cpy = 0;
   uint64_t v4_ld = 0;
   uint64_t v5_ld = 0;
@@ -156327,7 +156159,7 @@ void clv_f243_ssh__x25519__feToBytes(uint8_t *restrict v0_out, uint8_t *restrict
 }
 
 /* Flow function ssh__Inv_updateDeSecret */
-void clv_f244_ssh__Inv__updateDeSecret(uint8_t *restrict v0_d, uint8_t *restrict v1_e, const uint8_t *restrict v2_t) {
+void clv_f243_ssh__Inv__updateDeSecret(uint8_t *restrict v0_d, uint8_t *restrict v1_e, const uint8_t *restrict v2_t) {
   uint64_t v3_ld = 0;
   uint64_t v4_t = 0;
   uint64_t v5_ld = 0;
@@ -156752,7 +156584,7 @@ void clv_f244_ssh__Inv__updateDeSecret(uint8_t *restrict v0_d, uint8_t *restrict
 }
 
 /* Flow function ssh__Inv_normalizeSecret (sret) */
-void clv_f245_ssh__Inv__normalizeSecret(uint8_t *restrict v0_sret, const uint8_t *restrict v1_x, uint64_t v2_s) {
+void clv_f244_ssh__Inv__normalizeSecret(uint8_t *restrict v0_sret, const uint8_t *restrict v1_x, uint64_t v2_s) {
   uint64_t v4_ld = 0;
   uint64_t v5_ld = 0;
   uint64_t v6_ld = 0;
@@ -156929,7 +156761,7 @@ void clv_f245_ssh__Inv__normalizeSecret(uint8_t *restrict v0_sret, const uint8_t
 }
 
 /* Flow function ssh__Inv_invSecret (sret) */
-void clv_f246_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) {
+void clv_f245_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v1_a) {
   uint8_t *v3_ssh__Inv__P62 = 0;
   uint64_t v4_ld = 0;
   uint64_t v5_ld = 0;
@@ -158401,9 +158233,9 @@ void clv_f246_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   clv_st64(v12_e + 24u, UINT64_C(0));
   clv_st64(v12_e + 32u, UINT64_C(0));
   v16_ld = v1514_scalar_0;
-  clv_f193_ssh__gcdStepsSecret(v14_t, UINT64_C(0xffffffffffffffff), v4_ld, v16_ld);
+  clv_f194_ssh__gcdStepsSecret(v14_t, UINT64_C(0xffffffffffffffff), v4_ld, v16_ld);
   v17_ld = clv_ld64(v14_t);
-  clv_f244_ssh__Inv__updateDeSecret(v11_d, v12_e, v14_t);
+  clv_f243_ssh__Inv__updateDeSecret(v11_d, v12_e, v14_t);
   { /* block opt_inline_79_exit */
     v82_ld = clv_ld64(v14_t + 8u);
     v83_ld = clv_ld64(v14_t + 16u);
@@ -158540,9 +158372,9 @@ void clv_f246_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   L1_opt_inline_79_exit:;
   v19_ld = v1510_scalar_0;
   v20_ld = v1514_scalar_0;
-  clv_f193_ssh__gcdStepsSecret(v18_t, v17_ld, v19_ld, v20_ld);
+  clv_f194_ssh__gcdStepsSecret(v18_t, v17_ld, v19_ld, v20_ld);
   v21_ld = clv_ld64(v18_t);
-  clv_f244_ssh__Inv__updateDeSecret(v11_d, v12_e, v18_t);
+  clv_f243_ssh__Inv__updateDeSecret(v11_d, v12_e, v18_t);
   { /* block opt_inline_222_exit */
     v225_ld = clv_ld64(v18_t + 8u);
     v226_ld = clv_ld64(v18_t + 16u);
@@ -158689,9 +158521,9 @@ void clv_f246_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   L2_opt_inline_222_exit:;
   v23_ld = v1510_scalar_0;
   v24_ld = v1514_scalar_0;
-  clv_f193_ssh__gcdStepsSecret(v22_t, v21_ld, v23_ld, v24_ld);
+  clv_f194_ssh__gcdStepsSecret(v22_t, v21_ld, v23_ld, v24_ld);
   v25_ld = clv_ld64(v22_t);
-  clv_f244_ssh__Inv__updateDeSecret(v11_d, v12_e, v22_t);
+  clv_f243_ssh__Inv__updateDeSecret(v11_d, v12_e, v22_t);
   { /* block opt_inline_365_exit */
     v368_ld = clv_ld64(v22_t + 8u);
     v369_ld = clv_ld64(v22_t + 16u);
@@ -158838,9 +158670,9 @@ void clv_f246_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   L3_opt_inline_365_exit:;
   v27_ld = v1510_scalar_0;
   v28_ld = v1514_scalar_0;
-  clv_f193_ssh__gcdStepsSecret(v26_t, v25_ld, v27_ld, v28_ld);
+  clv_f194_ssh__gcdStepsSecret(v26_t, v25_ld, v27_ld, v28_ld);
   v29_ld = clv_ld64(v26_t);
-  clv_f244_ssh__Inv__updateDeSecret(v11_d, v12_e, v26_t);
+  clv_f243_ssh__Inv__updateDeSecret(v11_d, v12_e, v26_t);
   { /* block opt_inline_508_exit */
     v511_ld = clv_ld64(v26_t + 8u);
     v512_ld = clv_ld64(v26_t + 16u);
@@ -158987,9 +158819,9 @@ void clv_f246_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   L4_opt_inline_508_exit:;
   v31_ld = v1510_scalar_0;
   v32_ld = v1514_scalar_0;
-  clv_f193_ssh__gcdStepsSecret(v30_t, v29_ld, v31_ld, v32_ld);
+  clv_f194_ssh__gcdStepsSecret(v30_t, v29_ld, v31_ld, v32_ld);
   v33_ld = clv_ld64(v30_t);
-  clv_f244_ssh__Inv__updateDeSecret(v11_d, v12_e, v30_t);
+  clv_f243_ssh__Inv__updateDeSecret(v11_d, v12_e, v30_t);
   { /* block opt_inline_651_exit */
     v654_ld = clv_ld64(v30_t + 8u);
     v655_ld = clv_ld64(v30_t + 16u);
@@ -159136,9 +158968,9 @@ void clv_f246_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   L5_opt_inline_651_exit:;
   v35_ld = v1510_scalar_0;
   v36_ld = v1514_scalar_0;
-  clv_f193_ssh__gcdStepsSecret(v34_t, v33_ld, v35_ld, v36_ld);
+  clv_f194_ssh__gcdStepsSecret(v34_t, v33_ld, v35_ld, v36_ld);
   v37_ld = clv_ld64(v34_t);
-  clv_f244_ssh__Inv__updateDeSecret(v11_d, v12_e, v34_t);
+  clv_f243_ssh__Inv__updateDeSecret(v11_d, v12_e, v34_t);
   { /* block opt_inline_794_exit */
     v797_ld = clv_ld64(v34_t + 8u);
     v798_ld = clv_ld64(v34_t + 16u);
@@ -159285,9 +159117,9 @@ void clv_f246_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   L6_opt_inline_794_exit:;
   v39_ld = v1510_scalar_0;
   v40_ld = v1514_scalar_0;
-  clv_f193_ssh__gcdStepsSecret(v38_t, v37_ld, v39_ld, v40_ld);
+  clv_f194_ssh__gcdStepsSecret(v38_t, v37_ld, v39_ld, v40_ld);
   v41_ld = clv_ld64(v38_t);
-  clv_f244_ssh__Inv__updateDeSecret(v11_d, v12_e, v38_t);
+  clv_f243_ssh__Inv__updateDeSecret(v11_d, v12_e, v38_t);
   { /* block opt_inline_937_exit */
     v940_ld = clv_ld64(v38_t + 8u);
     v941_ld = clv_ld64(v38_t + 16u);
@@ -159434,9 +159266,9 @@ void clv_f246_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   L7_opt_inline_937_exit:;
   v43_ld = v1510_scalar_0;
   v44_ld = v1514_scalar_0;
-  clv_f193_ssh__gcdStepsSecret(v42_t, v41_ld, v43_ld, v44_ld);
+  clv_f194_ssh__gcdStepsSecret(v42_t, v41_ld, v43_ld, v44_ld);
   v45_ld = clv_ld64(v42_t);
-  clv_f244_ssh__Inv__updateDeSecret(v11_d, v12_e, v42_t);
+  clv_f243_ssh__Inv__updateDeSecret(v11_d, v12_e, v42_t);
   { /* block opt_inline_1080_exit */
     v1083_ld = clv_ld64(v42_t + 8u);
     v1084_ld = clv_ld64(v42_t + 16u);
@@ -159583,9 +159415,9 @@ void clv_f246_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   L8_opt_inline_1080_exit:;
   v47_ld = v1510_scalar_0;
   v48_ld = v1514_scalar_0;
-  clv_f193_ssh__gcdStepsSecret(v46_t, v45_ld, v47_ld, v48_ld);
+  clv_f194_ssh__gcdStepsSecret(v46_t, v45_ld, v47_ld, v48_ld);
   v49_ld = clv_ld64(v46_t);
-  clv_f244_ssh__Inv__updateDeSecret(v11_d, v12_e, v46_t);
+  clv_f243_ssh__Inv__updateDeSecret(v11_d, v12_e, v46_t);
   { /* block opt_inline_1223_exit */
     v1226_ld = clv_ld64(v46_t + 8u);
     v1227_ld = clv_ld64(v46_t + 16u);
@@ -159732,9 +159564,9 @@ void clv_f246_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   L9_opt_inline_1223_exit:;
   v51_ld = v1510_scalar_0;
   v52_ld = v1514_scalar_0;
-  clv_f193_ssh__gcdStepsSecret(v50_t, v49_ld, v51_ld, v52_ld);
+  clv_f194_ssh__gcdStepsSecret(v50_t, v49_ld, v51_ld, v52_ld);
   v53_ld = clv_ld64(v50_t);
-  clv_f244_ssh__Inv__updateDeSecret(v11_d, v12_e, v50_t);
+  clv_f243_ssh__Inv__updateDeSecret(v11_d, v12_e, v50_t);
   { /* block opt_inline_1366_exit */
     v1369_ld = clv_ld64(v50_t + 8u);
     v1370_ld = clv_ld64(v50_t + 16u);
@@ -159880,12 +159712,12 @@ void clv_f246_ssh__Inv__invSecret(uint8_t *restrict v0_sret, uint8_t *restrict v
   }
   L10_opt_inline_1366_exit:;
   v54_ld = v1509_scalar_32;
-  clv_f245_ssh__Inv__normalizeSecret(v0_sret, v11_d, v54_ld);
+  clv_f244_ssh__Inv__normalizeSecret(v0_sret, v11_d, v54_ld);
   return;
 }
 
 /* Flow function ssh__x25519__feInvert (sret) */
-void clv_f247_ssh__x25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) {
+void clv_f246_ssh__x25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restrict v1_z) {
   uint8_t *v2_cpy = 0;
   uint8_t *v3_cpy = 0;
   uint64_t v6_ld = 0;
@@ -159961,12 +159793,12 @@ void clv_f247_ssh__x25519__feInvert(uint8_t *restrict v0_sret, uint8_t *restrict
     goto L0_opt_inline_4_exit;
   }
   L0_opt_inline_4_exit:;
-  clv_f246_ssh__Inv__invSecret(v0_sret, v2_cpy);
+  clv_f245_ssh__Inv__invSecret(v0_sret, v2_cpy);
   return;
 }
 
 /* Flow function ssh__x25519 */
-void clv_f248_ssh__x25519(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, const uint8_t *restrict v2_u) {
+void clv_f247_ssh__x25519(uint8_t *restrict v0_out, const uint8_t *restrict v1_k, const uint8_t *restrict v2_u) {
   uint8_t *v3_x1 = 0;
   uint8_t *v4_one = 0;
   uint8_t *v5_xm = 0;
@@ -169196,7 +169028,7 @@ void clv_f248_ssh__x25519(uint8_t *restrict v0_out, const uint8_t *restrict v1_k
   L97_for_end2:;
   __builtin_memmove(v94_cpy, v78_x, 32);
   __builtin_memmove(v96_cpy, v81_z, 32);
-  clv_f247_ssh__x25519__feInvert(v95_cpy, v96_cpy);
+  clv_f246_ssh__x25519__feInvert(v95_cpy, v96_cpy);
   { /* block inl_6116_exit */
     v6676_scalar_32 = UINT64_C(0);
     v6677_scalar_24 = UINT64_C(0);
@@ -169435,12 +169267,12 @@ void clv_f248_ssh__x25519(uint8_t *restrict v0_out, const uint8_t *restrict v1_k
     goto L128_inl_6116_exit;
   }
   L128_inl_6116_exit:;
-  clv_f243_ssh__x25519__feToBytes(v0_out, v93_cpy);
+  clv_f242_ssh__x25519__feToBytes(v0_out, v93_cpy);
   return;
 }
 
 /* Flow function sha256Rounds4 */
-struct clv_ret_v4u32_v4u32 clv_f249_sha256Rounds4(clv_v4u32 v0_abcd, clv_v4u32 v1_efgh, clv_v4u32 v2_wk) {
+struct clv_ret_v4u32_v4u32 clv_f248_sha256Rounds4(clv_v4u32 v0_abcd, clv_v4u32 v1_efgh, clv_v4u32 v2_wk) {
 #if defined(__ARM_FEATURE_SHA2) && !defined(CLEVER_NO_HW)
   uint32x4_t hw_x = (uint32x4_t)v0_abcd, hw_y = (uint32x4_t)v1_efgh, hw_k = (uint32x4_t)v2_wk;
   struct clv_ret_v4u32_v4u32 hw_r;
@@ -169817,7 +169649,7 @@ struct clv_ret_v4u32_v4u32 clv_f249_sha256Rounds4(clv_v4u32 v0_abcd, clv_v4u32 v
 }
 
 /* Flow function sha256Sched4 */
-clv_v4u32 clv_f250_sha256Sched4(clv_v4u32 v0_w0, clv_v4u32 v1_w1, clv_v4u32 v2_w2, clv_v4u32 v3_w3) {
+clv_v4u32 clv_f249_sha256Sched4(clv_v4u32 v0_w0, clv_v4u32 v1_w1, clv_v4u32 v2_w2, clv_v4u32 v3_w3) {
 #if defined(__ARM_FEATURE_SHA2) && !defined(CLEVER_NO_HW)
   return (clv_v4u32)vsha256su1q_u32(vsha256su0q_u32((uint32x4_t)v0_w0, (uint32x4_t)v1_w1), (uint32x4_t)v2_w2, (uint32x4_t)v3_w3);
 #else
@@ -170008,7 +169840,7 @@ clv_v4u32 clv_f250_sha256Sched4(clv_v4u32 v0_w0, clv_v4u32 v1_w1, clv_v4u32 v2_w
 }
 
 /* Flow function sha512Rounds2 */
-struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_f251_sha512Rounds2(clv_v2u64 v0_ab, clv_v2u64 v1_cd, clv_v2u64 v2_ef, clv_v2u64 v3_gh, clv_v2u64 v4_wk) {
+struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_f250_sha512Rounds2(clv_v2u64 v0_ab, clv_v2u64 v1_cd, clv_v2u64 v2_ef, clv_v2u64 v3_gh, clv_v2u64 v4_wk) {
 #if defined(__ARM_FEATURE_SHA512) && !defined(CLEVER_NO_HW)
   uint64x2_t hw_ab = (uint64x2_t)v0_ab, hw_cd = (uint64x2_t)v1_cd, hw_ef = (uint64x2_t)v2_ef, hw_gh = (uint64x2_t)v3_gh, hw_k = (uint64x2_t)v4_wk;
   uint64x2_t hw_s = vaddq_u64(vextq_u64(hw_k, hw_k, 1), hw_gh);
@@ -170209,7 +170041,7 @@ struct clv_ret_v2u64_v2u64_v2u64_v2u64 clv_f251_sha512Rounds2(clv_v2u64 v0_ab, c
 }
 
 /* Flow function sha512Sched2 */
-clv_v2u64 clv_f252_sha512Sched2(clv_v2u64 v0_w0, clv_v2u64 v1_w1, clv_v2u64 v2_w4, clv_v2u64 v3_w5, clv_v2u64 v4_w7) {
+clv_v2u64 clv_f251_sha512Sched2(clv_v2u64 v0_w0, clv_v2u64 v1_w1, clv_v2u64 v2_w4, clv_v2u64 v3_w5, clv_v2u64 v4_w7) {
 #if defined(__ARM_FEATURE_SHA512) && !defined(CLEVER_NO_HW)
   return (clv_v2u64)vsha512su1q_u64(vsha512su0q_u64((uint64x2_t)v0_w0, (uint64x2_t)v1_w1), (uint64x2_t)v4_w7, vextq_u64((uint64x2_t)v2_w4, (uint64x2_t)v3_w5, 1));
 #else
@@ -170312,7 +170144,7 @@ clv_v2u64 clv_f252_sha512Sched2(clv_v2u64 v0_w0, clv_v2u64 v1_w1, clv_v2u64 v2_w
 }
 
 /* Flow function clmulLo */
-clv_v2u64 clv_f253_clmulLo(clv_v2u64 v0_a, clv_v2u64 v1_b) {
+clv_v2u64 clv_f252_clmulLo(clv_v2u64 v0_a, clv_v2u64 v1_b) {
 #if defined(__ARM_FEATURE_AES) && !defined(CLEVER_NO_HW)
   return (clv_v2u64)vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64((uint64x2_t)v0_a, 0), (poly64_t)vgetq_lane_u64((uint64x2_t)v1_b, 0)));
 #else
