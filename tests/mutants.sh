@@ -25,7 +25,7 @@ P
   else echo "SURVIVED $1"; bad=1; fi
 }
 mutant "decap ignores the tag" session.clv 'if (!aeadOpen(out.sub(0u64, n)' 'if (false && !aeadOpen(out.sub(0u64, n)'
-mutant "accepted counters are not marked" replay.clv 'w[k] = rpMark(x, last, c)' 'w[k] = x'
+mutant "accepted counters are not marked" replay.clv 'w[k] = x | bit' 'w[k] = x'
 mutant "the window is one block too wide" replay.clv 'RP_WINDOW: U64 = 1984u64' 'RP_WINDOW: U64 = 2048u64'
 mutant "an advance clears nothing" replay.clv 'val kept = if (c > last && rpEnters(i, last, c)) { 0u64 } else { w }' 'val kept = w'
 mutant "the counter limit is not enforced" replay.clv 'if (c >= REJECT_AFTER_MESSAGES) { return false }' ''

@@ -144,7 +144,11 @@ int main(int argc, char **argv) {
       // bytes 4..8 of a handshake message, the sender index, are covered by mac1 alone (the
       // whitepaper's transcript hash does not include them), and anyone can make a mac1: a
       // change there, and in the macs, is all that may differ in an accepted message
-      if (!ok && k == n && (kind == 0 || kind == 1) && !memcmp(m, orig, 4) && !memcmp(m + 8, orig + 8, n - 8 - 32)) { ok = true; index_only++; }
+      if (!ok && k == n && (kind == 0 || kind == 1) && !memcmp(m, orig, 4) && !memcmp(m + 8, orig + 8, n - 8 - 32)) {
+        uint8_t right[148]; memcpy(right, m, n); remac(right, n, kind == 1 ? a.pk : b.pk);
+        ok = !memcmp(m + n - 32, right + n - 32, 16);           // and mac1 must be right
+        index_only += ok;
+      }
       if (!ok) { forged++; fails++; if (forged < 20) printf("FORGERY kind %d seed case %ld\n", kind, c); }
       if (kind >= 3 && kind != 5) { CHECK(r == bl && memcmp(ou, body, bl) == 0);
         // the same packet again is a replay

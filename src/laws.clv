@@ -44,16 +44,31 @@ law replay_verdict(w: U64, last: U64, s: U64, seen: Bool):
     (rpFresh(w, last, s) == !seen)
   proof by bv
 
-// the branch-free verdict is the definition
-law replay_fresh_is_definition(w: U64, last: U64, c: U64):
-  rpFresh(w, last, c) ==
-    (c < REJECT_AFTER_MESSAGES && (c > last || (!rpTooOld(last, c) && (w & rpBit(c)) == 0u64)))
+// replayAccept's paths against the model (rpFresh, rpNext). Ahead, in the block of last:
+// accepted, and c's word gains c's bit
+law replay_same_block(w: U64, last: U64, c: U64):
+  !(c > last && (c >> 6) == (last >> 6) && c < REJECT_AFTER_MESSAGES) ||
+    (rpFresh(w, last, c) && rpNext(w, rpIndex(c), last, c) == (w | rpBit(c)))
   proof by bv
 
-// the fast path's store: c's bit is set exactly when c is accepted, and nothing else changes
-law replay_mark(w: U64, last: U64, c: U64):
-  !(c < REJECT_AFTER_MESSAGES) ||
-    rpMark(w, last, c) == (if (rpFresh(w, last, c)) { w | rpBit(c) } else { w })
+// ahead, in the next block: accepted, and c's word becomes c's bit alone
+law replay_next_block(w: U64, last: U64, c: U64):
+  !(c > last && (c >> 6) -% (last >> 6) == 1u64 && c < REJECT_AFTER_MESSAGES) ||
+    (rpFresh(w, last, c) && rpNext(w, rpIndex(c), last, c) == rpBit(c))
+  proof by bv
+
+// not ahead and not too old: accepted exactly when c's bit was clear, and setting it is
+// rpNext (or no change)
+law replay_behind(w: U64, last: U64, c: U64):
+  !(c <= last && last -% c <= RP_WINDOW && c < REJECT_AFTER_MESSAGES) ||
+    (rpFresh(w, last, c) == ((w & rpBit(c)) == 0u64) && rpNext(w, rpIndex(c), last, c) == (w | rpBit(c)) &&
+      (rpFresh(w, last, c) || (w | rpBit(c)) == w))
+  proof by bv
+
+// in all three no other word changes
+law replay_other_words(w: U64, i: U64, last: U64, c: U64):
+  !(i < 32u64 && i != rpIndex(c) && (c <= last || (c >> 6) -% (last >> 6) <= 1u64)) ||
+    rpNext(w, i, last, c) == w
   proof by bv
 
 // a duplicate of a counter just accepted is refused
@@ -115,18 +130,6 @@ law replay_advance_clears(w: U64, last: U64, c: U64, s: U64):
 law replay_in_window_one_bit(w: U64, i: U64, last: U64, c: U64):
   !(c <= last && i < 32u64) ||
     ((rpNext(w, i, last, c) ^ w) & ~(if (i == rpIndex(c)) { rpBit(c) } else { 0u64 }) == 0u64)
-  proof by bv
-
-// the update's fast path: when the window enters no new block, c's word gains c's bit ...
-law replay_fast_path(w: U64, last: U64, c: U64):
-  !(c <= last || (c >> 6) == (last >> 6)) ||
-    rpNext(w, rpIndex(c), last, c) == (w | rpBit(c))
-  proof by bv
-
-// ... and no other word changes
-law replay_fast_path_others(w: U64, i: U64, last: U64, c: U64):
-  !(i < 32u64 && i != rpIndex(c) && (c <= last || (c >> 6) == (last >> 6))) ||
-    rpNext(w, i, last, c) == w
   proof by bv
 
 // exactly the words of the blocks (last >> 6) + 1 ..= c >> 6 are entered: the first block

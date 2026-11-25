@@ -40,42 +40,38 @@ inline fun rpNext(w: U64, i: U64, last: U64, c: U64): U64 {
   if (i == rpIndex(c)) { kept | rpBit(c) } else { kept }
 }
 
-// Would counter c be accepted? w: the ring word of c. 0: yes; 1: behind the window, or behind
-// `last` and seen (computed without a branch).
-inline fun rpRefused(w: U64, last: U64, c: U64): U64 {
-  val behind = if (c <= last) { 1u64 } else { 0u64 }
-  val old = if (last -% c > RP_WINDOW) { 1u64 } else { 0u64 }
-  behind & (old | ((w >> (c & 63u64)) & 1u64))
-}
-
-inline fun rpFresh(w: U64, last: U64, c: U64): Bool = c < REJECT_AFTER_MESSAGES && rpRefused(w, last, c) == 0u64
-
-// The ring word of c after c was offered: its bit set when c is accepted.
-inline fun rpMark(w: U64, last: U64, c: U64): U64 = w | ((rpRefused(w, last, c) ^ 1u64) << (c & 63u64))
+// Would counter c be accepted? w: the ring word of c.
+inline fun rpFresh(w: U64, last: U64, c: U64): Bool =
+  c < REJECT_AFTER_MESSAGES && (c > last || (!rpTooOld(last, c) && (w & rpBit(c)) == 0u64))
 
 // The window record: 32 ring words, then the highest counter accepted (word 33 is unused).
 const RP_LAST: U64 = 32u64
 
 fun replayFresh(w: &Array<U64, 34>, c: U64): Bool = rpFresh(w[rpIndex(c)], w[RP_LAST], c)
 
-// Accepts c and marks it, or returns false (window unchanged). Every ring word i becomes
-// rpNext(word, i, last, c): written out for each word when the window enters a new block;
-// otherwise only c's word changes (laws replay_fast_path, replay_fast_path_others,
-// replay_mark), and the verdict is not branched on (reordered and duplicated traffic does not
-// mispredict).
+// Accepts c and marks it, or returns false (the window means what it did). In each of the
+// four ways a counter arrives, every ring word i ends as rpNext(word, i, last, c) when c is
+// accepted: laws replay_same_block, replay_next_block, replay_behind (and
+// replay_other_words for the words not written); the jump over a block writes rpNext itself.
+// A seen counter's bit is set again, which changes nothing, so a duplicate takes no branch
+// of its own (as in RFC 6479 and wireguard-go).
 fun replayAccept(w: &mut Array<U64, 34>, c: U64): Bool {
   if (c >= REJECT_AFTER_MESSAGES) { return false }
   val last = w[RP_LAST]
-  if (c > last && (c >> 6) != (last >> 6)) {
-    for (i in 0u64 until 32u64) { w[i] = rpNext(w[i], i, last, c) }
+  val k = rpIndex(c)
+  val bit = rpBit(c)
+  if (c > last) {
+    val ahead = (c >> 6) -% (last >> 6)
+    if (ahead == 0u64) { w[k] = w[k] | bit }
+    else if (ahead == 1u64) { w[k] = bit }
+    else { for (i in 0u64 until 32u64) { w[i] = rpNext(w[i], i, last, c) } }
     w[RP_LAST] = c
     return true
   }
-  val k = rpIndex(c)
+  if (last - c > RP_WINDOW) { return false }
   val x = w[k]
-  w[k] = rpMark(x, last, c)
-  w[RP_LAST] = if (c > last) { c } else { last }
-  rpRefused(x, last, c) == 0u64
+  w[k] = x | bit
+  (x & bit) == 0u64
 }
 
 fun replayReset(w: &mut Array<U64, 34>) { w.fill(0u64) }
