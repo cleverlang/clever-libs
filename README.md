@@ -12,16 +12,19 @@ WebAssembly module with no imports. The host brings sockets, randomness and trus
   `dist/clever_ssh.c` has 0 trap and 0 heap tokens and its object 0 trap instructions;
   `dist/clever_ssh.wasm` has 0 `unreachable` and 0 imports. No `unsafe`.
 - **Secrets are typed.** Keys, shared secrets, keystream and expected tags are `Secret<..>`, which the compiler keeps
-  out of branches, indexes, divisions and traps. 32 functions declassify, each listed in
+  out of branches, indexes, divisions and traps, through the AES and carry-less multiply instructions too. 32 functions declassify, each listed in
   `tests/declassify.expect`; [docs/DESIGN.md](docs/DESIGN.md) discusses the ones that matter.
-- **89 laws, all proven by Clever's kernel**: mpints are canonical and round-trip, framing and padding,
+- **94 laws, all proven by Clever's kernel**: mpints are canonical and round-trip, framing and padding,
   the strict-kex state machine (only KEXINIT, DH, NEWKEYS reach the keyed phase, and then sequence numbers are
-  0), window arithmetic, the encrypted length. 33 bugs planted in those functions are all refuted by the
-  prover. They are about these functions, not the whole protocol; DESIGN.md says what is not proven.
+  0), window arithmetic, the encrypted length, the AES key schedule's S-box and Rcon. 34 bugs planted in
+  those functions are all refuted by the prover. They are about these functions, not the whole protocol; DESIGN.md says what is not proven.
+- **AES on the AES instructions.** aes128-gcm uses AESE/AESMC and PMULL on Arm (AES-NI and PCLMULQDQ on
+  x86) through the compiler's intrinsics; without them, and in wasm, the same calls run a constant-time
+  bitsliced circuit. The gate tests both builds.
 - **Interoperates.** Live with OpenSSH 10.5's `ssh` and `sshd` and with russh 0.65.4, as client and as server, both key
   exchanges, both ciphers, with re-exchanges: 40 sessions, 62 MB compared byte for byte, every gate run.
 
-Not audited. It is a core, not an SSH program. AES-GCM is slow here (no AES instructions): see below.
+Not audited. It is a core, not an SSH program.
 
 ## Use
 
@@ -52,27 +55,31 @@ A result at or above 2^64 - 256 is an error (`src/wire.clv`); one from `ssh_recv
 ## Numbers
 
 One recorded run on an Apple M5 Max, one core, 15 alternating rounds, 26 rows, each against two competitors:
-**32 wins, 0 ties, 20 losses** (16, 0, 10 against russh 0.65.4; 16, 0, 10 against OpenSSH 10.6p2).
-A win is a median ratio of 1.02 or more.
+**45 wins, 0 ties, 7 losses** (23, 0, 3 against russh 0.65.4; 22, 0, 4 against OpenSSH 10.6p2).
+A win is a median ratio of 1.02 or more. Two earlier runs of the same file, repeated because the host was
+busier than the recording rule allows, gave the same tally.
 
 | | clever-ssh | russh 0.65.4 | | OpenSSH 10.6p2 | |
 |---|---:|---:|---|---:|---|
-| mlkem768x25519-sha256 + Ed25519, both sides | 93.32 us | 202.73 us | 2.17x win | 2194.15 us | 23.51x win |
-| curve25519-sha256 + Ed25519, both sides | 71.28 us | 114.21 us | 1.60x win | 2167.76 us | 30.49x win |
-| chacha20-poly1305 seal + open, 64 B | 420.5 ns | 656.5 ns | 1.56x win | 765.7 ns | 1.82x win |
-| chacha20-poly1305 seal + open, 1024 B | 1163.5 ns | 1768.0 ns | 1.52x win | 1852.6 ns | 1.59x win |
-| chacha20-poly1305 seal + open, 16384 B | 11.45 us | 21.65 us | 1.89x win | 21.16 us | 1.84x win |
-| chacha20-poly1305 seal + open, 32768 B | 22.41 us | 43.06 us | 1.92x win | 42.07 us | 1.88x win |
-| aes128-gcm seal + open, 64 B | 326.2 ns | 144.1 ns | 0.44x **loss** | 123.6 ns | 0.38x **loss** |
-| aes128-gcm seal + open, 1024 B | 2888.9 ns | 321.3 ns | 0.11x **loss** | 294.2 ns | 0.10x **loss** |
-| aes128-gcm seal + open, 16384 B | 41.87 us | 3146.2 ns | 0.07x **loss** | 2983.3 ns | 0.07x **loss** |
-| KEXINIT parse + negotiate | 232.7 ns | 2188.0 ns | 9.43x win | 1657.1 ns | 7.10x win |
-| CHANNEL_DATA parse | 2.37 ns | 39.9 ns | 16.86x win | 24.0 ns | 10.08x win |
-| openssh-key-v1 parse | 8455.7 ns | 7830.5 ns | 0.93x **loss** | 2719.7 ns | 0.32x **loss** |
+| mlkem768x25519-sha256 + Ed25519, both sides | 94.34 us | 205.70 us | 2.18x win | 2213.31 us | 23.44x win |
+| curve25519-sha256 + Ed25519, both sides | 71.61 us | 116.01 us | 1.62x win | 2173.69 us | 30.12x win |
+| chacha20-poly1305 seal + open, 64 B | 422.7 ns | 669.4 ns | 1.58x win | 771.9 ns | 1.82x win |
+| chacha20-poly1305 seal + open, 1024 B | 1180.5 ns | 1794.0 ns | 1.52x win | 1874.8 ns | 1.59x win |
+| chacha20-poly1305 seal + open, 16384 B | 11.42 us | 21.66 us | 1.90x win | 21.25 us | 1.86x win |
+| chacha20-poly1305 seal + open, 32768 B | 22.43 us | 43.12 us | 1.92x win | 42.12 us | 1.88x win |
+| aes128-gcm seal + open, 64 B | 40.6 ns | 141.2 ns | 3.48x win | 121.4 ns | 2.99x win |
+| aes128-gcm seal + open, 1024 B | 229.9 ns | 317.4 ns | 1.38x win | 297.2 ns | 1.29x win |
+| aes128-gcm seal + open, 16384 B | 3310.0 ns | 3131.4 ns | 0.95x **loss** | 2965.1 ns | 0.90x **loss** |
+| KEXINIT parse + negotiate | 227.8 ns | 2154.9 ns | 9.45x win | 1628.8 ns | 7.15x win |
+| CHANNEL_DATA parse | 2.37 ns | 39.9 ns | 16.81x win | 24.2 ns | 10.11x win |
+| openssh-key-v1 parse | 8278.8 ns | 7633.0 ns | 0.92x **loss** | 2691.9 ns | 0.32x **loss** |
 
-The losses: **every AES-128-GCM row, by 2 to 14 times** (bitsliced software AES against AES instructions), and the key
-file, where clever-ssh derives the public key from the seed and compares it, which is most of that row's time. OpenSSH's key exchange is slow
-because its X25519 is a portable reference implementation, so the ratio against russh is the one to read.
+The losses: **AES-128-GCM on 16 KiB packets, ratios 0.85 to 0.95** (all three on the AES instructions now;
+opening checks the tag before it decrypts, so its two passes are not stitched; 16 KiB open still beats
+russh), and the key file, where clever-ssh derives the public key from the seed and compares it, which is
+most of that row's time. Before 2026-11-26 Clever had no AES intrinsic and every AES-128-GCM row lost by 2 to 14 times. OpenSSH's
+key exchange is slow because its X25519 is a portable reference implementation, so the ratio against russh
+is the one to read.
 [BENCHMARKS.md](BENCHMARKS.md) has every row, the method, every recorded run and what the numbers do not show; raw logs
 are in `bench/results/`.
 
@@ -84,12 +91,13 @@ tools/dist.sh           # dist/ from src/
 bench/record.sh         # the benchmark, then BENCHMARKS.md
 ```
 
-Needs `clever` (`CLEVER_BIN`, or a cleverlang checkout beside this one), clang, node, python3, wabt, cargo, OpenSSH, and
+Needs `clever` with the AES intrinsics (cleverlang of 2026-11-25 or later; `CLEVER_BIN`, or a checkout beside this one), clang, node, python3, wabt, cargo, OpenSSH, and
 OpenSSL 4 for the benchmark. Third-party code is fetched into `out/` and checked against pinned hashes, never into `$HOME`.
 
-`tests/run.sh --full`: 252 vector lines (1.5 million checks; OpenSSH 10.6p2's own code, RFCs, FIPS 180-4, NIST ACVP), 1.28
+`tests/run.sh --full`: 252 vector lines (1.5 million checks; OpenSSH 10.6p2's own code, RFCs, FIPS 180-4, NIST ACVP; run with the
+AES and PMULL instructions and again with `-DCLEVER_NO_HW`), 1.28
 million engine checks against reference models, the interop above, 20 Terrapin attacks between real peers (all
 refused), 1,000,000 adversarial cases under ASan and UBSan (0 crashes, 0 accepted forgeries; of the Terrapin edits 108,511 were
 refused, 4,582 deletions left both sides waiting with nothing accepted, and 12,404 changed only padding, which SSH
-authenticates nowhere before the first NEWKEYS), vectors, a session and 13,844 fuzz packets in both wasm modules, 41 planted bugs, all caught, and
-33 more in the functions the laws speak about, all refuted by the prover.
+authenticates nowhere before the first NEWKEYS), vectors, a session and 13,844 fuzz packets in both wasm modules, 47 planted bugs, all caught, and
+34 more in the functions the laws speak about, all refuted by the prover.

@@ -43,10 +43,13 @@ downloads are pinned by SHA-256.
 
 ## What to read into it, and what not
 
-- **AES-128-GCM is lost, by a lot, everywhere.** russh (aws-lc) and OpenSSH (OpenSSL) use the CPU's
-  AES instructions. Clever has no AES intrinsic, so `src/aes.clv` is a bitsliced software AES, which
-  is constant time but more than ten times slower on long packets. On hardware with AES
-  instructions, prefer chacha20-poly1305 with this library.
+- **AES-128-GCM runs on the AES instructions on all three sides.** clever-ssh calls the compiler's AES
+  and carry-less multiply intrinsics (AESE/AESMC, PMULL/PMULL2) from C the compiler wrote; russh
+  (aws-lc) and OpenSSH (OpenSSL) use hand-written assembly. Until 2026-11-26 Clever had no AES
+  intrinsic and `src/aes.clv` was bitsliced software, 2 to 14 times slower on these rows (the
+  2026-11-25 logs below). Opening checks the tag before decrypting, in two passes; sealing stitches
+  GHASH into the counter mode. Built with `-DCLEVER_NO_HW`, or as wasm, the same source runs the
+  intrinsics' constant-time reference bodies; those builds are not timed here.
 - **OpenSSH's key exchange is slow by choice of code, not by this build.** Its X25519 is the
   portable reference implementation (`smult_curve25519_ref.c`), about 550 us per scalar
   multiplication here with or without the hardening flags its configure adds, four per exchange. A
@@ -55,7 +58,7 @@ downloads are pinned by SHA-256.
 - OpenSSH is built with its default hardening (`-ftrapv`, stack protector, zeroed registers and
   automatic variables) and `-O3 -mcpu=native`, linked to Homebrew's OpenSSL 4.1.0 as shipped.
 - One machine, one core, warm caches, in memory. Not measured: other CPUs (the vector code is written
-  for 128-bit SIMD; SHA-2 and carry-less multiplication use Arm instructions), networks, concurrency,
+  for 128-bit SIMD; SHA-2, AES and carry-less multiplication use Arm instructions), networks, concurrency,
   wasm speed. Every implementation's bigger costs in real use (system calls, scheduling) are absent.
 - Parsing rows take nanoseconds to microseconds once per message or connection.
 - No DIT bit is set by any of the three.
@@ -70,8 +73,10 @@ were looked at; the load rule was added after seeing the second run, whose first
 long for all three implementations, and before the third. The third met both rules and was the headline until
 the sources of the two ciphers were merged into `src/cipher.clv`, which renamed symbols in `dist/`; runs
 after it are of that file. Each log's header names the SHA-256 of the `dist/clever_ssh.c` it timed (the first
-logs' commit ids are from before the local history was tidied). Short disturbances remain in
-every run: compare a row's min..max.
+logs' commit ids are from before the local history was tidied). The runs of 2026-11-26 time
+AES-128-GCM on the AES instructions (commit 16c901a); the first two missed the load rule and were
+repeated, and all three have the same tally. Short disturbances remain in every run: compare a row's
+min..max.
 
 @RUNS@
 
