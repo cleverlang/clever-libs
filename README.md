@@ -5,14 +5,15 @@ A formally verified, zero-trap, zero-import-Wasm, constant-time **libp2p** trans
 - **Zero Python and zero Shell** in `src/`, `tests/`, and `bench/` (all tests, adversarial DoS suites, live TCP interop peers, and benchmark runners are pure `.clv`).
 - **Zero `unsafe`**, **zero `extern`** in `src/`, **zero heap allocation** in the core (`dist/clever_libp2p.{c,wasm,direct.wasm}`).
 - **90 / 90 core exports `noabort: proven`** under `CLEVER_TV=strict --require-noabort`.
+- **14 / 14 M5 Max benchmark wins vs `rust-libp2p 0.57.1`** (`14W / 0T / 0L`, **32.8× lower whole-suite Peak RSS** — see [BENCHMARKS.md](BENCHMARKS.md)).
 
 ## Implemented Stack (`src/`)
 
 | Module | Scope | Key Properties |
 |---|---|---|
 | [src/varint.clv](src/varint.clv) | Canonical unsigned LEB128 varints + length-prefixed framing | `<= 63` bits, `<= 9` bytes, rejects overlong & length bombs (`5/5` kernel laws proven) |
-| [src/peer_id.clv](src/peer_id.clv) | Ed25519 `PeerId`, `crypto.pb.PublicKey`, Base58btc | Identity multihash (`0x00 0x24 ...`), byte-exact with `rust-libp2p` (`12D3KooW...`) |
-| [src/multiaddr.clv](src/multiaddr.clv) | Text & binary `multiaddr` codec | `/ip4`, `/ip6` (RFC 5952), `/dns{,4,6}`, `/tcp`, `/udp`, `/quic-v1`, `/p2p`, `/tls`, `/noise`, `/yamux` |
+| [src/peer_id.clv](src/peer_id.clv) | Ed25519 `PeerId`, `crypto.pb.PublicKey`, Base58btc | Identity multihash (`0x00 0x24 ...`), radix-`58^5` + LUT codec, byte-exact with `rust-libp2p` |
+| [src/multiaddr.clv](src/multiaddr.clv) | Text & binary `multiaddr` codec | Single-pass `/ip4`, `/ip6` (RFC 5952), `/dns{,4,6}`, `/tcp`, `/udp`, `/quic-v1`, `/p2p`, `/tls`, `/noise`, `/yamux` |
 | [src/multistream.clv](src/multistream.clv) | `multistream-select 1.0.0` | Interactive & optimistic dialer/listener, `/na`, `ls`, exact byte consumption |
 | [src/noise_xx.clv](src/noise_xx.clv) | `Noise_XX_25519_ChaChaPoly_SHA256` | Rev 34 handshake + libp2p Ed25519 identity payload + `Secret<U8>` keys |
 | [src/yamux.clv](src/yamux.clv) | Yamux v1.0.0 stream multiplexer | `Data`, `WindowUpdate`, `Ping`, `GoAway`, flow-control & parity enforcement |
@@ -28,9 +29,9 @@ A formally verified, zero-trap, zero-import-Wasm, constant-time **libp2p** trans
 ## Verification Receipts
 
 - **`CLEVER_TV=strict clever c --require-noabort src/api.clv`** + **`clever-gate --check-obj`**:
-  - `dist/clever_libp2p.c`: `12,431,701 B` (`traps=0`, `heap=0`, `obj_traps=0` via `clang -O2 -c` + `objdump -d`)
-  - `dist/clever_libp2p.wasm` (`--via-c`): `1,252,860 B` (`imports=0`, `reach_traps=0`, `call_indirect=0`, instantiated in Node.js)
-  - `dist/clever_libp2p.direct.wasm` (`--direct`): `4,851,936 B` (`imports=0`, `reach_traps=0`, `call_indirect=0`, instantiated in Node.js)
+  - `dist/clever_libp2p.c`: `12,522,776 B` (`traps=0`, `heap=0`, `obj_traps=0` via `clang -O2 -c` + `objdump -d`)
+  - `dist/clever_libp2p.wasm` (`--via-c`): `1,253,793 B` (`imports=0`, `reach_traps=0`, `call_indirect=0`, instantiated in Node.js)
+  - `dist/clever_libp2p.direct.wasm` (`--direct`): `4,860,276 B` (`imports=0`, `reach_traps=0`, `call_indirect=0`, instantiated in Node.js)
 - **Formal Proofs (`clever prove`)**:
   - `src/varint.clv`: `5/5` `uvarint_*` / `lp_err_*` kernel laws proven
   - `src/laws.clv`: `39/39` `lp_*` protocol & transport kernel laws proven (`122` total proven laws in file)
@@ -39,8 +40,8 @@ A formally verified, zero-trap, zero-import-Wasm, constant-time **libp2p** trans
 - **Unit + Adversarial DoS Suite (`tests/test_libp2p.clv`)**:
   - Compiled with `clang -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer`: **`UNIT_TESTS_PASS passed=136 failed=0`** (overlong varints, 10B varint bombs, 4 GiB frame length bombs, truncated frames, Noise XX bad MAC / tampered msg2 & msg3 / replay nonce / oversized plaintext, Yamux bad parity SYN / 32 MiB window overflow / >64 KiB frame / 64-stream saturation, QUIC X.509 cert tamper, Ping chunked & tampered echo, Kademlia `K=20` bucket saturation & dead-LRU eviction, GossipSub v1.2 `IDONTWANT` suppression & P4 invalid-msg graylist drop & >1 MiB RPC frame bomb).
 - **Live Bidirectional TCP Loopback Interop vs `rust-libp2p 0.57.1`** (`interop/rust-libp2p/`):
-  - **Direction A (`clever-libp2p` dialing `rust-libp2p`)**: Noise XX auth (`12D3KooWKQtr7wGNcW16b9eGZy3WFchTeo61Z53mippVXE56YjA3`) + Yamux + Identify (`rust-libp2p-interop/0.57.1`, 9 protocols) + Ping (`rtt_us=95`) + GossipSub v1.2 (`hello-from-rust-server` & `pong:from-clever`) + Kademlia `GET_VALUE` (`rust-libp2p-value`) → `INTEROP_CLIENT_PASS` (`rc=0`).
-  - **Direction B (`rust-libp2p` dialing `clever-libp2p`)**: Noise XX auth (`12D3KooWM8W4vSXpBP31GhcUfPWTuF6t6YSwvb2sDmA3dzCi7wtP`) + Yamux + Identify (`clever-libp2p/0.1.0`, 4 protocols) + Ping (`rtt_us=48`) + GossipSub v1.2 (`hello-from-clever-server` & `ping:from-rust`) + Kademlia `FIND_NODE` (`peers=1`) → `DIAL_INTEROP_PASS` & `INTEROP_SERVER_PASS` (`rc=0`).
+  - **Direction A (`clever-libp2p` dialing `rust-libp2p`)**: Noise XX auth (`12D3KooWKQtr7wGNcW16b9eGZy3WFchTeo61Z53mippVXE56YjA3`) + Yamux + Identify (`rust-libp2p-interop/0.57.1`, 9 protocols) + Ping (`rtt_us=92`) + GossipSub v1.2 (`hello-from-rust-server` & `pong:from-clever`) + Kademlia `GET_VALUE` (`rust-libp2p-value`) → `INTEROP_CLIENT_PASS` (`rc=0`).
+  - **Direction B (`rust-libp2p` dialing `clever-libp2p`)**: Noise XX auth (`12D3KooWM8W4vSXpBP31GhcUfPWTuF6t6YSwvb2sDmA3dzCi7wtP`) + Yamux + Identify (`clever-libp2p/0.1.0`, 4 protocols) + Ping (`rtt_us=163`) + GossipSub v1.2 (`hello-from-clever-server` & `ping:from-rust`) + Kademlia `FIND_NODE` (`peers=1`) → `DIAL_INTEROP_PASS` & `INTEROP_SERVER_PASS` (`rc=0`).
   - Note on `QUIC-v1`: `interop/rust-libp2p` runs a live `QUIC-v1` listener and self-test (`DIAL_INTEROP_PASS`), while `clever-libp2p`'s `src/quic_transport.clv` sans-I/O packet/X.509 stack is verified in `tests/test_libp2p.clv`; live UDP `QUIC-v1` loopback between `clever-libp2p` and `rust-libp2p` is not yet wired in the `tests/test_libp2p.clv` CLI runner (TCP loopback is live-verified in both directions).
 
 ## Reproducing Build, Tests, Gates & Benchmarks
@@ -64,9 +65,14 @@ clang -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer out/test_libp2
 
 # Live bidirectional TCP interop vs rust-libp2p 0.57.1
 (cd interop/rust-libp2p && RUSTFLAGS="-C target-cpu=native" cargo build --release)
+
+# Direction A: clever-libp2p -> rust-libp2p
 ./interop/rust-libp2p/target/release/rust-libp2p-interop serve --seed 1 --publish-on-sub hello-from-rust-server --ready-file /tmp/r.txt &
-# read port & peer_id from /tmp/r.txt, then:
 ./out/test_libp2p interop-client <TCP_PORT> <PEER_ID>
+
+# Direction B: rust-libp2p -> clever-libp2p
+./out/test_libp2p interop-server 0 out/clv_ready.txt &
+./interop/rust-libp2p/target/release/rust-libp2p-interop dial --addr /ip4/127.0.0.1/tcp/<CLV_PORT> --seed 2 --publish ping:from-rust --kad-find --expect-identify --expect-ping --expect-gossip
 
 # Benchmarks (see BENCHMARKS.md for full M5 Max table)
 clever c bench/bench_libp2p.clv --exe -o out/bench_libp2p
