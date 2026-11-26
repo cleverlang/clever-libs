@@ -7,11 +7,15 @@ header compression, sans I/O. One C file with a plain C ABI, or one WebAssembly 
 - **Cannot trap.** All 38 exports are `@noabort(strict)`: the compiler checks, on every build, that no
   input makes them trap, allocate, recurse or call the host. `dist/clever_quic.c` has no trap or abort
   call and no heap call; `dist/clever_quic.wasm` has 0 `unreachable` and 0 imports. No `unsafe`.
-- **136 laws proven** by Clever's kernel: varints are a bijection, packet numbers reconstruct through
+- **137 laws proven** by Clever's kernel: varints are a bijection, packet numbers reconstruct through
   every wraparound, header protection undoes itself, nonces never repeat, ACK ranges never underflow,
   QPACK integers round-trip, and more. [docs/DESIGN.md](docs/DESIGN.md) says what they do not cover.
 - **Secrets are typed.** Keys, keystreams and tags are `Secret<..>`, kept out of branches and indexes
-  by the compiler. Functions that declassify are listed in `tests/declassify.expect`.
+  by the compiler, the AES and carry-less multiply instructions included. Functions that declassify are
+  listed in `tests/declassify.expect`.
+- **AES on the AES instructions.** AES-128-GCM uses AESE/AESMC and PMULL on Arm (AES-NI and PCLMULQDQ
+  on x86) through the compiler's intrinsics; without them, and in wasm, the same calls run a
+  constant-time bitsliced circuit.
 - **Byte-exact.** RFC 9001 Appendix A, every value, read from the RFC's text; OpenSSL on random packets.
 - **Interoperates** with Cloudflare quiche 0.30.1: packets, frames, QPACK and recovery compared layer by
   layer, live connections opened and rebuilt byte for byte, our packets read by its server.
@@ -48,20 +52,22 @@ comments at each function in `src/` are the reference.
 
 ## Numbers
 
-The last of three recorded runs (all kept, the same tally each time) on an Apple M5 Max, one core, 15
-alternating rounds, 27 rows: **35 wins, 1 tie, 16 losses** (17/1/9 against quiche, 18/0/7 against
-ngtcp2 and nghttp3). **AES-128-GCM loses by 5 to 11 times**: Clever has no AES instruction, so it is
-constant-time software here, and so is every Initial packet, whose decryption loses by 3 to 4.
+The last of three recorded runs of this code (all kept) on an Apple M5 Max, one core, 15 alternating
+rounds, 27 rows: **50 wins, 1 tie, 1 loss** (25/1/1 against quiche, 25/0/0 against ngtcp2 and nghttp3).
+The other two runs: 50/0/2 and 47/0/5, differing only in ChaCha20-Poly1305 rows whose ratios to quiche
+sit near 1. AES-128-GCM and Initial packets, which lost by 3 to 11 times with bitsliced AES (2026-11-25),
+win every row in all three runs now that the compiler has AES and PMULL intrinsics. Decoding 1000
+varints loses to quiche in all three.
 
 | | clever-quic | quiche | ngtcp2 / nghttp3 |
 |---|---:|---:|---:|
-| Initial: decrypt + frames, 1200 B | 1.46 us | **0.48 us** | **0.34 us** |
-| 1-RTT ChaCha20-Poly1305 protect + unprotect, 1200 B | **1.42 us** | 1.55 us | 1.77 us |
-| 1-RTT AES-128-GCM protect + unprotect, 1200 B | 2.95 us | **0.31 us** | **0.40 us** |
-| parse STREAM + ACK (16 ranges) + CRYPTO | **23 ns** | 374 ns | 62 ns |
-| decode 1000 varints | 1.24 us | **0.99 us** | 1.80 us |
-| decode a browser's HEADERS | **0.63 us** | 1.41 us | 1.25 us |
-| recovery: 16 sent, one ACK, one loss | **102 ns** | 690 ns | n/a |
+| Initial: decrypt + frames, 1200 B | **0.17 us** | 0.52 us | 0.35 us |
+| 1-RTT ChaCha20-Poly1305 protect + unprotect, 1200 B | **1.46 us** | 1.57 us | 1.83 us |
+| 1-RTT AES-128-GCM protect + unprotect, 1200 B | **0.27 us** | 0.32 us | 0.41 us |
+| parse STREAM + ACK (16 ranges) + CRYPTO | **25 ns** | 411 ns | 70 ns |
+| decode 1000 varints | 1.30 us | **1.09 us** | 1.88 us |
+| decode a browser's HEADERS | **0.72 us** | 1.49 us | 1.28 us |
+| recovery: 16 sent, one ACK, one loss | **104 ns** | 723 ns | n/a |
 
 The layers do not all do equal work (quiche copies and allocates where this leaves data in place; its
 recovery keeps more). [BENCHMARKS.md](BENCHMARKS.md) has every row, the method and the caveats; the raw
@@ -75,10 +81,12 @@ tools/dist.sh           # dist/ from src/
 bench/run.sh            # the benchmark, then BENCHMARKS.md
 ```
 
-Needs `clever` (`CLEVER_BIN`, or a cleverlang checkout beside this one), clang, node, python3, wabt, cargo,
-cmake and OpenSSL 3. References and crates are fetched into `out/`, pinned by hash, never into `$HOME`.
+Needs `clever` with the AES intrinsics (cleverlang of 2026-11-25 or later; `CLEVER_BIN`, or a checkout
+beside this one), clang, node, python3, wabt, cargo, cmake and OpenSSL 3. References and crates are
+fetched into `out/`, pinned by hash, never into `$HOME`.
 
-The last `tests/run.sh --full`: 136 laws proven, 44,028 vector checks (88 of them RFC 9001 Appendix A and
-RFC 9000's examples), 437 rule checks, 1,488,955 checks against quiche (201 live handshakes, 4,824 of
-its packets rebuilt byte for byte, 402 of ours read by it), 600,000 fuzz cases under ASan and UBSan with no
-failure, 20,775 of the fuzzer's cases replayed in wasm, 33 planted bugs, all caught.
+The last `tests/run.sh --full`: 137 laws proven, 44,028 vector checks (88 of them RFC 9001 Appendix A
+and RFC 9000's examples; 13,252 more with `-DCLEVER_NO_HW`, the reference bodies), 437 rule checks,
+1,488,955 checks against quiche (201 live handshakes, 4,824 of its packets rebuilt byte for byte, 402 of
+ours read by it), 600,000 fuzz cases under ASan and UBSan with no failure, 20,775 of the fuzzer's cases
+replayed in wasm, 37 planted bugs, all caught.

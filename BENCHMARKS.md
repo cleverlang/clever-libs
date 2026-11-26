@@ -20,10 +20,13 @@ too. Each timed loop runs inside its own language, so a batch pays one foreign c
 
 ## Read this before the numbers
 
-- **AES-128-GCM is slower here, by about an order of magnitude.** Clever has no AES instruction, and its
-  secrecy checker refuses a table indexed by a secret, so AES is bitsliced software; BoringSSL and OpenSSL
-  use the CPU's AES units. That is the AES rows and the Initial rows (Initial packets are always AES-128-GCM).
-  GHASH uses PMULL.
+- **AES-128-GCM runs on the AES instructions on every side.** clever-quic calls the compiler's AES and
+  carry-less multiply intrinsics (AESE/AESMC and PMULL/PMULL2 here, with secret operands), stitched CTR and
+  GHASH, in C the compiler wrote; BoringSSL (quiche) and OpenSSL (ngtcp2) use their hand-written assembly.
+  That is the AES rows and the Initial rows (Initial packets are always AES-128-GCM). Before 2026-11-26
+  Clever had no AES intrinsic and these rows ran bitsliced software, 5 to 11 times slower than both
+  competitors (the 2026-11-25 logs). Built with `-DCLEVER_NO_HW`, or as wasm, the same source runs the
+  intrinsics' constant-time reference bodies; those builds are not timed here.
 - **ChaCha20-Poly1305** has no such instruction on either side. Both competitors run hand-written assembly.
 - **initial/keys and derive+decrypt**: all sides derive and install both directions' keys. ngtcp2's figures are
   mostly OpenSSL 3's context setup, not HKDF.
@@ -46,31 +49,37 @@ too. Each timed loop runs inside its own language, so a batch pays one foreign c
   (it had timed the creation of a quiche TLS context).
 - One machine, one core, warm caches, other sessions' work on other cores (the load averages are in the log).
   No network, no system calls, no full connection.
-- **Recorded runs.** Three, all in `bench/results/`; the tables below are the last. The first
-  (`native-2026-11-25T051323Z.txt`, commit 98ec413: 35 wins, 1 tie, 16 losses) was superseded by Retry and Version
-  Negotiation encoders in the shipped file; the second (`native-2026-11-25T052104Z.txt`, commit 1a72111: 35, 1,
-  16) by a fix outside the timed code (SETTINGS encoding) and by ngtcp2's derive+decrypt row, which in the first
-  two installed only the receiving keys. No other timed code changed between them.
-
+- **Recorded runs.** Six, all in `bench/results/`; the tables below are the last. Three on 2026-11-25 with
+  bitsliced AES: the first (`native-2026-11-25T051323Z.txt`, commit 98ec413: 35 wins, 1 tie, 16 losses) was
+  superseded by Retry and Version Negotiation encoders in the shipped file; the second
+  (`native-2026-11-25T052104Z.txt`, commit 1a72111: 35, 1, 16) by a fix outside the timed code (SETTINGS
+  encoding) and by ngtcp2's derive+decrypt row, which in the first two installed only the receiving keys; the
+  third (`native-2026-11-25T053344Z.txt`, commit b50d7ae: 35, 1, 16) by the AES instructions. Three on
+  2026-11-26 of commit 1716767, the same file each time: 50 wins, 0 ties, 2 losses
+  (`native-2026-11-26T053600Z.txt`); 47, 0, 5 (`native-2026-11-26T053904Z.txt`); 50, 1, 1 (below). They
+  differ only in ChaCha20-Poly1305 rows, whose code did not change and whose ratios to quiche sit near 1
+  (protect-1200 from 0.93 to 1.00, protect-4096 from 0.97 to 1.11; every round is in the logs), and the
+  second run had the highest load. Every AES-128-GCM and Initial row won against both competitors in all
+  three, and decoding 1000 varints lost to quiche in all three.
 ## The recorded run
 
-- date: 2026-11-25T05:33:44Z
+- date: 2026-11-26T05:42:15Z
 - machine: Apple M5 Max, macOS 27.3, 18 cores
-- commit: b50d7ae; dist/clever_quic.c sha256 7110e8ee78976eac
+- commit: 1716767; dist/clever_quic.c sha256 e93531831038bc3e
 - clever-quic: Apple clang version 21.0.0 (clang-2100.3.34.2), -O3 -mcpu=native
 - quiche 0.30.1 (crates.io, visibility patch only), boring-sys 5.6.0: rustc 1.98.1 (48a229cea 2026-09-01), --release, -C target-cpu=native, lto=fat, codegen-units=1
 - ngtcp2 1.26.0, nghttp3 1.19.0: Apple clang version 21.0.0 (clang-2100.3.34.2), -O3 -mcpu=native -DNDEBUG; OpenSSL 3.5.9 (Homebrew)
 - rounds: 15 of about 60 ms per row and implementation, order rotated each round
-- load average at start: { 3.34 4.40 5.84 }
-- load average at end: { 3.65 4.25 5.66 }
+- load average at start: { 7.38 8.73 12.45 }
+- load average at end: { 7.01 8.43 12.04 }
 
 ## Tally
 
 | Against | wins | ties | losses |
 |---|---:|---:|---:|
-| quiche | 17 | 1 | 9 |
-| ngtcp2 / nghttp3 | 18 | 0 | 7 |
-| total | 35 | 1 | 16 |
+| quiche | 25 | 1 | 1 |
+| ngtcp2 / nghttp3 | 25 | 0 | 0 |
+| total | 50 | 1 | 1 |
 
 ## Every row
 
@@ -78,61 +87,61 @@ too. Each timed loop runs inside its own language, so a batch pays one foreign c
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| decrypt+frames-1200 | 1457.3 ns | 475.9 ns | 0.33x (0.32..0.33) | **LOSS** | 336.2 ns | 0.23x (0.23..0.23) | **LOSS** |
-| derive+decrypt+frames-1200 | 2618.6 ns | 1771.3 ns | 0.68x (0.67..0.68) | **LOSS** | 5918.6 ns | 2.26x (2.21..2.45) | WIN |
-| keys | 1151.5 ns | 1230.0 ns | 1.07x (1.06..1.09) | WIN | 5481.0 ns | 4.77x (4.64..4.83) | WIN |
+| decrypt+frames-1200 | 172.9 ns | 516.7 ns | 2.98x (2.83..3.18) | WIN | 352.2 ns | 2.04x (1.98..2.09) | WIN |
+| derive+decrypt+frames-1200 | 766.3 ns | 1929.7 ns | 2.51x (1.98..2.76) | WIN | 6378.8 ns | 8.35x (7.57..8.52) | WIN |
+| keys | 559.0 ns | 1305.6 ns | 2.35x (2.22..2.72) | WIN | 5890.7 ns | 10.55x (10.32..11.96) | WIN |
 
 ### 2a. 1-RTT packets, ChaCha20-Poly1305
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| protect-64 | 187.7 ns | 243.2 ns | 1.30x (1.28..1.31) | WIN | 272.2 ns | 1.45x (1.44..1.48) | WIN |
-| protect-1200 | 685.8 ns | 696.6 ns | 1.02x (0.98..1.12) | tie | 857.4 ns | 1.25x (1.21..1.28) | WIN |
-| protect-4096 | 1715.2 ns | 2026.3 ns | 1.18x (1.11..1.31) | WIN | 1993.7 ns | 1.18x (1.09..1.20) | WIN |
-| protect+unprotect-64 | 396.3 ns | 517.6 ns | 1.31x (1.26..1.45) | WIN | 571.8 ns | 1.44x (1.41..1.53) | WIN |
-| protect+unprotect-1200 | 1416.9 ns | 1550.0 ns | 1.08x (1.03..1.15) | WIN | 1768.4 ns | 1.24x (1.20..1.29) | WIN |
-| protect+unprotect-4096 | 3388.5 ns | 4157.3 ns | 1.23x (1.17..1.27) | WIN | 4021.5 ns | 1.19x (1.12..1.25) | WIN |
+| protect-64 | 200.6 ns | 259.8 ns | 1.30x (1.22..1.34) | WIN | 290.3 ns | 1.45x (1.38..1.50) | WIN |
+| protect-1200 | 732.3 ns | 739.7 ns | 1.00x (0.83..1.03) | tie | 910.0 ns | 1.24x (1.06..1.27) | WIN |
+| protect-4096 | 1754.5 ns | 2068.9 ns | 1.19x (1.15..1.20) | WIN | 2041.4 ns | 1.17x (1.14..1.18) | WIN |
+| protect+unprotect-64 | 410.8 ns | 537.4 ns | 1.31x (1.27..1.35) | WIN | 588.7 ns | 1.44x (1.41..1.52) | WIN |
+| protect+unprotect-1200 | 1464.0 ns | 1571.7 ns | 1.07x (1.05..1.10) | WIN | 1826.6 ns | 1.25x (1.22..1.27) | WIN |
+| protect+unprotect-4096 | 3472.7 ns | 4226.0 ns | 1.22x (1.05..1.26) | WIN | 4054.2 ns | 1.17x (1.03..1.19) | WIN |
 
 ### 2b. 1-RTT packets, AES-128-GCM
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| protect-64 | 320.0 ns | 43.5 ns | 0.14x (0.13..0.15) | **LOSS** | 63.4 ns | 0.20x (0.18..0.21) | **LOSS** |
-| protect-1200 | 1499.0 ns | 157.1 ns | 0.10x (0.10..0.12) | **LOSS** | 199.2 ns | 0.13x (0.13..0.14) | **LOSS** |
-| protect-4096 | 4755.8 ns | 449.0 ns | 0.09x (0.09..0.10) | **LOSS** | 556.5 ns | 0.12x (0.11..0.12) | **LOSS** |
-| protect+unprotect-64 | 650.2 ns | 99.3 ns | 0.16x (0.15..0.16) | **LOSS** | 132.4 ns | 0.20x (0.19..0.21) | **LOSS** |
-| protect+unprotect-1200 | 2945.4 ns | 314.6 ns | 0.11x (0.10..0.11) | **LOSS** | 395.4 ns | 0.14x (0.13..0.14) | **LOSS** |
-| protect+unprotect-4096 | 9053.3 ns | 846.8 ns | 0.09x (0.09..0.10) | **LOSS** | 1085.2 ns | 0.12x (0.12..0.13) | **LOSS** |
+| protect-64 | 26.6 ns | 44.0 ns | 1.66x (1.36..1.68) | WIN | 62.8 ns | 2.37x (2.03..2.44) | WIN |
+| protect-1200 | 138.1 ns | 157.9 ns | 1.15x (1.12..1.17) | WIN | 202.2 ns | 1.46x (1.44..1.50) | WIN |
+| protect-4096 | 400.1 ns | 432.8 ns | 1.07x (1.04..1.10) | WIN | 547.4 ns | 1.37x (1.30..1.40) | WIN |
+| protect+unprotect-64 | 56.2 ns | 101.6 ns | 1.81x (1.78..1.83) | WIN | 130.7 ns | 2.33x (2.29..2.40) | WIN |
+| protect+unprotect-1200 | 265.1 ns | 321.1 ns | 1.21x (1.18..1.23) | WIN | 410.1 ns | 1.55x (1.52..1.60) | WIN |
+| protect+unprotect-4096 | 774.6 ns | 851.8 ns | 1.10x (1.04..1.12) | WIN | 1103.3 ns | 1.42x (1.35..1.45) | WIN |
 
 ### 3a. Frames: STREAM (700 B) + ACK (16 ranges) + CRYPTO (300 B)
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| parse | 23.1 ns | 373.6 ns | 16.22x (15.58..16.53) | WIN | 61.9 ns | 2.67x (2.58..2.77) | WIN |
-| encode | 42.5 ns | 84.8 ns | 1.99x (1.77..2.17) | WIN | 83.9 ns | 1.98x (1.74..2.18) | WIN |
+| parse | 25.1 ns | 410.8 ns | 16.44x (15.97..17.10) | WIN | 69.6 ns | 2.79x (2.69..2.95) | WIN |
+| encode | 45.4 ns | 91.2 ns | 2.00x (1.86..2.07) | WIN | 89.8 ns | 1.96x (1.77..2.05) | WIN |
 
 ### 3b. 1000 varints of mixed lengths
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| decode-1000 | 1244.3 ns | 991.6 ns | 0.78x (0.73..0.83) | **LOSS** | 1796.4 ns | 1.45x (1.30..1.48) | WIN |
-| encode-1000 | 1037.8 ns | 1745.2 ns | 1.68x (1.58..1.74) | WIN | 3883.4 ns | 3.71x (3.35..3.90) | WIN |
+| decode-1000 | 1302.5 ns | 1087.9 ns | 0.83x (0.81..0.86) | **LOSS** | 1879.2 ns | 1.45x (1.39..1.49) | WIN |
+| encode-1000 | 1133.4 ns | 1769.6 ns | 1.56x (1.51..1.60) | WIN | 3992.5 ns | 3.52x (3.45..3.64) | WIN |
 
 ### 4. HTTP/3 HEADERS + QPACK (second competitor: nghttp3)
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| encode-rest | 157.9 ns | 209.7 ns | 1.31x (1.26..1.47) | WIN | 222.0 ns | 1.39x (1.30..1.46) | WIN |
-| decode-rest | 274.9 ns | 670.0 ns | 2.44x (2.36..2.67) | WIN | 535.3 ns | 1.95x (1.85..2.21) | WIN |
-| encode-browser | 344.6 ns | 452.8 ns | 1.33x (1.27..1.37) | WIN | 475.3 ns | 1.39x (1.36..1.44) | WIN |
-| decode-browser | 631.9 ns | 1408.8 ns | 2.23x (2.10..2.26) | WIN | 1252.0 ns | 1.98x (1.76..2.10) | WIN |
-| encode-response | 125.1 ns | 174.8 ns | 1.39x (1.33..1.49) | WIN | 178.1 ns | 1.41x (1.37..1.57) | WIN |
-| decode-response | 154.3 ns | 485.2 ns | 3.09x (2.88..3.65) | WIN | 311.6 ns | 2.04x (1.85..2.33) | WIN |
+| encode-rest | 159.6 ns | 210.3 ns | 1.32x (1.16..1.37) | WIN | 228.8 ns | 1.43x (1.27..1.45) | WIN |
+| decode-rest | 312.4 ns | 691.3 ns | 2.17x (2.12..2.32) | WIN | 570.7 ns | 1.79x (1.74..1.97) | WIN |
+| encode-browser | 359.6 ns | 464.8 ns | 1.30x (1.20..1.37) | WIN | 504.3 ns | 1.40x (1.28..1.44) | WIN |
+| decode-browser | 724.8 ns | 1485.7 ns | 2.04x (1.92..2.24) | WIN | 1280.3 ns | 1.76x (1.65..1.98) | WIN |
+| encode-response | 123.2 ns | 178.8 ns | 1.45x (1.40..1.50) | WIN | 181.9 ns | 1.47x (1.44..1.53) | WIN |
+| decode-response | 163.6 ns | 502.9 ns | 3.09x (2.99..3.40) | WIN | 340.1 ns | 2.08x (2.03..2.33) | WIN |
 
 ### 5. Recovery: 16 packets sent, one ACK of 15, one loss
 
 | Row | clever-quic | quiche | ratio (min..max) | | ngtcp2 / nghttp3 | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| ack-step-newreno | 101.6 ns | 689.8 ns | 6.79x (6.56..7.28) | WIN | n/a |  |  |
-| ack-step-cubic | 105.0 ns | 727.8 ns | 6.87x (6.42..7.20) | WIN | n/a |  |  |
+| ack-step-newreno | 103.6 ns | 722.8 ns | 6.94x (6.86..7.53) | WIN | n/a |  |  |
+| ack-step-cubic | 104.1 ns | 733.8 ns | 7.13x (6.80..7.34) | WIN | n/a |  |  |
 

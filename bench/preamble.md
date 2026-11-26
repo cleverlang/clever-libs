@@ -20,10 +20,13 @@ too. Each timed loop runs inside its own language, so a batch pays one foreign c
 
 ## Read this before the numbers
 
-- **AES-128-GCM is slower here, by about an order of magnitude.** Clever has no AES instruction, and its
-  secrecy checker refuses a table indexed by a secret, so AES is bitsliced software; BoringSSL and OpenSSL
-  use the CPU's AES units. That is the AES rows and the Initial rows (Initial packets are always AES-128-GCM).
-  GHASH uses PMULL.
+- **AES-128-GCM runs on the AES instructions on every side.** clever-quic calls the compiler's AES and
+  carry-less multiply intrinsics (AESE/AESMC and PMULL/PMULL2 here, with secret operands), stitched CTR and
+  GHASH, in C the compiler wrote; BoringSSL (quiche) and OpenSSL (ngtcp2) use their hand-written assembly.
+  That is the AES rows and the Initial rows (Initial packets are always AES-128-GCM). Before 2026-11-26
+  Clever had no AES intrinsic and these rows ran bitsliced software, 5 to 11 times slower than both
+  competitors (the 2026-11-25 logs). Built with `-DCLEVER_NO_HW`, or as wasm, the same source runs the
+  intrinsics' constant-time reference bodies; those builds are not timed here.
 - **ChaCha20-Poly1305** has no such instruction on either side. Both competitors run hand-written assembly.
 - **initial/keys and derive+decrypt**: all sides derive and install both directions' keys. ngtcp2's figures are
   mostly OpenSSL 3's context setup, not HKDF.
@@ -46,9 +49,15 @@ too. Each timed loop runs inside its own language, so a batch pays one foreign c
   (it had timed the creation of a quiche TLS context).
 - One machine, one core, warm caches, other sessions' work on other cores (the load averages are in the log).
   No network, no system calls, no full connection.
-- **Recorded runs.** Three, all in `bench/results/`; the tables below are the last. The first
-  (`native-2026-11-25T051323Z.txt`, commit 98ec413: 35 wins, 1 tie, 16 losses) was superseded by Retry and Version
-  Negotiation encoders in the shipped file; the second (`native-2026-11-25T052104Z.txt`, commit 1a72111: 35, 1,
-  16) by a fix outside the timed code (SETTINGS encoding) and by ngtcp2's derive+decrypt row, which in the first
-  two installed only the receiving keys. No other timed code changed between them.
-
+- **Recorded runs.** Six, all in `bench/results/`; the tables below are the last. Three on 2026-11-25 with
+  bitsliced AES: the first (`native-2026-11-25T051323Z.txt`, commit 98ec413: 35 wins, 1 tie, 16 losses) was
+  superseded by Retry and Version Negotiation encoders in the shipped file; the second
+  (`native-2026-11-25T052104Z.txt`, commit 1a72111: 35, 1, 16) by a fix outside the timed code (SETTINGS
+  encoding) and by ngtcp2's derive+decrypt row, which in the first two installed only the receiving keys; the
+  third (`native-2026-11-25T053344Z.txt`, commit b50d7ae: 35, 1, 16) by the AES instructions. Three on
+  2026-11-26 of commit 1716767, the same file each time: 50 wins, 0 ties, 2 losses
+  (`native-2026-11-26T053600Z.txt`); 47, 0, 5 (`native-2026-11-26T053904Z.txt`); 50, 1, 1 (below). They
+  differ only in ChaCha20-Poly1305 rows, whose code did not change and whose ratios to quiche sit near 1
+  (protect-1200 from 0.93 to 1.00, protect-4096 from 0.97 to 1.11; every round is in the logs), and the
+  second run had the highest load. Every AES-128-GCM and Initial row won against both competitors in all
+  three, and decoding 1000 varints lost to quiche in all three.

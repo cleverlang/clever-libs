@@ -57,8 +57,8 @@ gate builds both ways: the vectors run against OpenSSL with the instructions and
 `-DCLEVER_NO_HW`, and the object of the first must hold `aese` and `pmull`, the second neither.
 
 Before 2026-11-26 the compiler had no AES intrinsic and AES here was bitsliced software, about
-0.9 GB/s on an M5 Max; with the instructions a 1200-byte packet protects in about the time quiche's
-BoringSSL takes (BENCHMARKS.md). That an instruction computes its reference body is the compiler's
+0.9 GB/s on an M5 Max; with the instructions a 1200-byte packet protects and unprotects in 0.27 us,
+against 0.32 us for quiche's BoringSSL and 0.41 us for ngtcp2's OpenSSL (BENCHMARKS.md). That an instruction computes its reference body is the compiler's
 assumption, tested by cleverlang's `tests/hw` (the Arm build, the no-instruction build and an x86-64
 build against a model, 10,000 inputs per intrinsic) and listed by `clever trust`.
 
