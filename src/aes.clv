@@ -1,296 +1,86 @@
 package ssh
 
-// AES-128 (FIPS 197), encryption only, bitsliced: eight blocks at a time (Kasper-Schwabe), no
-// table, no branch and no index on secret data, all of it `Secret<..>`. Plane i is a 128-bit
-// vector whose byte j holds bit i of byte j of the eight blocks (bit k: block k). SubBytes is
-// Boyar and Peralta's 113-gate circuit on the planes, ShiftRows and the rotations of MixColumns
-// are byte shuffles with constant indices. Clever has no AES instruction intrinsic, so this is
-// the constant-time way; it is slower than hardware AES (BENCHMARKS.md).
+// AES-128 (FIPS 197), encryption only, on the compiler's AES intrinsics (Clever/Prelude/hw.clv,
+// SPEC-v1 section 8): `aesEncRound`, `aesEncLastRound`, their four-block forms and `aesSubWord`.
+// On the C target each is AESE/AESMC on Arm and AESENC on x86 where the target has the
+// instructions; everywhere else (no feature macro, wasm, the interpreter) it is the reference
+// body, a constant-time bitsliced circuit with no table and no branch. The intrinsics take
+// `Secret<..>` operands and give secret results (section 8.3): nothing here declassifies.
 //
-// A key schedule is 11 round keys of eight planes, 1408 bytes.
+// A key schedule is the 11 round keys of FIPS 197 section 5.2, 16 bytes each (176 bytes), at
+// the start of a 1408-byte region (the rest is not read).
 
-// The S-box on planes: x0 is bit 7 (the most significant) of every byte, s0 bit 7 of the result.
-inline fun aesSbox(x0: Secret<Vec<U64, 2>>, x1: Secret<Vec<U64, 2>>, x2: Secret<Vec<U64, 2>>, x3: Secret<Vec<U64, 2>>, x4: Secret<Vec<U64, 2>>, x5: Secret<Vec<U64, 2>>, x6: Secret<Vec<U64, 2>>, x7: Secret<Vec<U64, 2>>): (Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>) {
-  val y14 = x3 ^ x5
-  val y13 = x0 ^ x6
-  val y9 = x0 ^ x3
-  val y8 = x0 ^ x5
-  val t0 = x1 ^ x2
-  val y1 = t0 ^ x7
-  val y4 = y1 ^ x3
-  val y12 = y13 ^ y14
-  val y2 = y1 ^ x0
-  val y5 = y1 ^ x6
-  val y3 = y5 ^ y8
-  val t1 = x4 ^ y12
-  val y15 = t1 ^ x5
-  val y20 = t1 ^ x1
-  val y6 = y15 ^ x7
-  val y10 = y15 ^ t0
-  val y11 = y20 ^ y9
-  val y7 = x7 ^ y11
-  val y17 = y10 ^ y11
-  val y19 = y10 ^ y8
-  val y16 = t0 ^ y11
-  val y21 = y13 ^ y16
-  val y18 = x0 ^ y16
-  val t2 = y12 & y15
-  val t3 = y3 & y6
-  val t4 = t3 ^ t2
-  val t5 = y4 & x7
-  val t6 = t5 ^ t2
-  val t7 = y13 & y16
-  val t8 = y5 & y1
-  val t9 = t8 ^ t7
-  val t10 = y2 & y7
-  val t11 = t10 ^ t7
-  val t12 = y9 & y11
-  val t13 = y14 & y17
-  val t14 = t13 ^ t12
-  val t15 = y8 & y10
-  val t16 = t15 ^ t12
-  val t17 = t4 ^ t14
-  val t18 = t6 ^ t16
-  val t19 = t9 ^ t14
-  val t20 = t11 ^ t16
-  val t21 = t17 ^ y20
-  val t22 = t18 ^ y19
-  val t23 = t19 ^ y21
-  val t24 = t20 ^ y18
-  val t25 = t21 ^ t22
-  val t26 = t21 & t23
-  val t27 = t24 ^ t26
-  val t28 = t25 & t27
-  val t29 = t28 ^ t22
-  val t30 = t23 ^ t24
-  val t31 = t22 ^ t26
-  val t32 = t31 & t30
-  val t33 = t32 ^ t24
-  val t34 = t23 ^ t33
-  val t35 = t27 ^ t33
-  val t36 = t24 & t35
-  val t37 = t36 ^ t34
-  val t38 = t27 ^ t36
-  val t39 = t29 & t38
-  val t40 = t25 ^ t39
-  val t41 = t40 ^ t37
-  val t42 = t29 ^ t33
-  val t43 = t29 ^ t40
-  val t44 = t33 ^ t37
-  val t45 = t42 ^ t41
-  val z0 = t44 & y15
-  val z1 = t37 & y6
-  val z2 = t33 & x7
-  val z3 = t43 & y16
-  val z4 = t40 & y1
-  val z5 = t29 & y7
-  val z6 = t42 & y11
-  val z7 = t45 & y17
-  val z8 = t41 & y10
-  val z9 = t44 & y12
-  val z10 = t37 & y3
-  val z11 = t33 & y4
-  val z12 = t43 & y13
-  val z13 = t40 & y5
-  val z14 = t29 & y2
-  val z15 = t42 & y9
-  val z16 = t45 & y14
-  val z17 = t41 & y8
-  val t46 = z15 ^ z16
-  val t47 = z10 ^ z11
-  val t48 = z5 ^ z13
-  val t49 = z9 ^ z10
-  val t50 = z2 ^ z12
-  val t51 = z2 ^ z5
-  val t52 = z7 ^ z8
-  val t53 = z0 ^ z3
-  val t54 = z6 ^ z7
-  val t55 = z16 ^ z17
-  val t56 = z12 ^ t48
-  val t57 = t50 ^ t53
-  val t58 = z4 ^ t46
-  val t59 = z3 ^ t54
-  val t60 = t46 ^ t57
-  val t61 = z14 ^ t57
-  val t62 = t52 ^ t58
-  val t63 = t49 ^ t58
-  val t64 = z4 ^ t59
-  val t65 = t61 ^ t62
-  val t66 = z1 ^ t63
-  val s0 = t59 ^ t63
-  val s6 = t56 ^ ~t62
-  val s7 = t48 ^ ~t60
-  val t67 = t64 ^ t65
-  val s3 = t53 ^ t66
-  val s4 = t51 ^ t66
-  val s5 = t47 ^ t65
-  val s1 = t64 ^ ~s3
-  val s2 = t55 ^ ~t67
-  (s0, s1, s2, s3, s4, s5, s6, s7)
-}
+// round key r (0 .. 10; a public round number, the last key above that)
+private inline fun rk(sch: &Array<Secret<U8>, 1408>, r: U64): Secret<Vec<U8, 16>> =
+  Vec<U8, 16>.loadLe(sch, if (r < 10u64) { 16u64 *% r } else { 160u64 })
 
-// swap the bits of a under mask m << s with the bits of b under m (s = 1, 2, 4)
-private inline fun swapMove1(a: Secret<Vec<U64, 2>>, b: Secret<Vec<U64, 2>>): (Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>) {
-  val t = ((a >> 1) ^ b) & Vec<U64, 2>.splat(0x5555555555555555u64)
-  (a ^ (t << 1), b ^ t)
-}
+// The counter block IV || BE32(ctr) as two little-endian words, xor the first round key.
+private inline fun ctrBlock(k0: Secret<Vec<U8, 16>>, iv0: U64, iv1: U32, ctr: U32): Secret<Vec<U8, 16>> =
+  Vec<U8, 16>.from(Vec<U64, 2>(iv0, iv1.toU64() | (bswap32(ctr).toU64() << 32))) ^ k0
 
-private inline fun swapMove2(a: Secret<Vec<U64, 2>>, b: Secret<Vec<U64, 2>>): (Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>) {
-  val t = ((a >> 2) ^ b) & Vec<U64, 2>.splat(0x3333333333333333u64)
-  (a ^ (t << 2), b ^ t)
-}
-
-private inline fun swapMove4(a: Secret<Vec<U64, 2>>, b: Secret<Vec<U64, 2>>): (Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>) {
-  val t = ((a >> 4) ^ b) & Vec<U64, 2>.splat(0x0f0f0f0f0f0f0f0fu64)
-  (a ^ (t << 4), b ^ t)
-}
-
-// The 8x8 bit transpose of every byte position: blocks to planes, and (its own inverse) back.
-private inline fun transpose8(a0: Secret<Vec<U64, 2>>, a1: Secret<Vec<U64, 2>>, a2: Secret<Vec<U64, 2>>, a3: Secret<Vec<U64, 2>>, a4: Secret<Vec<U64, 2>>, a5: Secret<Vec<U64, 2>>, a6: Secret<Vec<U64, 2>>, a7: Secret<Vec<U64, 2>>): (Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>) {
-  val (b0, b1) = swapMove1(a0, a1)
-  val (b2, b3) = swapMove1(a2, a3)
-  val (b4, b5) = swapMove1(a4, a5)
-  val (b6, b7) = swapMove1(a6, a7)
-  val (c0, c2) = swapMove2(b0, b2)
-  val (c1, c3) = swapMove2(b1, b3)
-  val (c4, c6) = swapMove2(b4, b6)
-  val (c5, c7) = swapMove2(b5, b7)
-  val (d0, d4) = swapMove4(c0, c4)
-  val (d1, d5) = swapMove4(c1, c5)
-  val (d2, d6) = swapMove4(c2, c6)
-  val (d3, d7) = swapMove4(c3, c7)
-  (d0, d1, d2, d3, d4, d5, d6, d7)
-}
-
-private inline fun shiftRows(x: Secret<Vec<U64, 2>>): Secret<Vec<U64, 2>> =
-  Vec<U64, 2>.from(Vec<U8, 16>.from(x).shuffle(0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11))
-
-// every byte replaced by the next one of its column; by the one after that
-private inline fun rot1(x: Secret<Vec<U64, 2>>): Secret<Vec<U64, 2>> =
-  Vec<U64, 2>.from(Vec<U8, 16>.from(x).shuffle(1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12))
-private inline fun rot2(x: Secret<Vec<U64, 2>>): Secret<Vec<U64, 2>> =
-  Vec<U64, 2>.from(Vec<U8, 16>.from(x).shuffle(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13))
-
-// One plane of round key r.
-private inline fun rk(sch: &Array<Secret<U8>, 1408>, r: U64, i: U64): Secret<Vec<U64, 2>> =
-  Vec<U64, 2>.loadLe(sch, (r % 11u64) *% 128u64 +% (i & 7u64) *% 16u64)
-
-// The eight planes through the cipher, whitening to last round.
-private inline fun aesRounds(sch: &Array<Secret<U8>, 1408>, p0: Secret<Vec<U64, 2>>, p1: Secret<Vec<U64, 2>>, p2: Secret<Vec<U64, 2>>, p3: Secret<Vec<U64, 2>>,
-  p4: Secret<Vec<U64, 2>>, p5: Secret<Vec<U64, 2>>, p6: Secret<Vec<U64, 2>>, p7: Secret<Vec<U64, 2>>): (Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>) {
-  var q0 = p0 ^ rk(sch, 0u64, 0u64)
-  var q1 = p1 ^ rk(sch, 0u64, 1u64)
-  var q2 = p2 ^ rk(sch, 0u64, 2u64)
-  var q3 = p3 ^ rk(sch, 0u64, 3u64)
-  var q4 = p4 ^ rk(sch, 0u64, 4u64)
-  var q5 = p5 ^ rk(sch, 0u64, 5u64)
-  var q6 = p6 ^ rk(sch, 0u64, 6u64)
-  var q7 = p7 ^ rk(sch, 0u64, 7u64)
-  for (r in 1u64 until 10u64) {
-    val (s7, s6, s5, s4, s3, s2, s1, s0) = aesSbox(q7, q6, q5, q4, q3, q2, q1, q0)
-    val a0 = shiftRows(s0)
-    val a1 = shiftRows(s1)
-    val a2 = shiftRows(s2)
-    val a3 = shiftRows(s3)
-    val a4 = shiftRows(s4)
-    val a5 = shiftRows(s5)
-    val a6 = shiftRows(s6)
-    val a7 = shiftRows(s7)
-    // MixColumns: 2 (a + rot1 a) + rot1 a + rot2 (a + rot1 a)
-    val r0 = rot1(a0)
-    val r1 = rot1(a1)
-    val r2 = rot1(a2)
-    val r3 = rot1(a3)
-    val r4 = rot1(a4)
-    val r5 = rot1(a5)
-    val r6 = rot1(a6)
-    val r7 = rot1(a7)
-    val t0 = a0 ^ r0
-    val t1 = a1 ^ r1
-    val t2 = a2 ^ r2
-    val t3 = a3 ^ r3
-    val t4 = a4 ^ r4
-    val t5 = a5 ^ r5
-    val t6 = a6 ^ r6
-    val t7 = a7 ^ r7
-    q0 = t7 ^ r0 ^ rot2(t0) ^ rk(sch, r, 0u64)
-    q1 = t0 ^ t7 ^ r1 ^ rot2(t1) ^ rk(sch, r, 1u64)
-    q2 = t1 ^ r2 ^ rot2(t2) ^ rk(sch, r, 2u64)
-    q3 = t2 ^ t7 ^ r3 ^ rot2(t3) ^ rk(sch, r, 3u64)
-    q4 = t3 ^ t7 ^ r4 ^ rot2(t4) ^ rk(sch, r, 4u64)
-    q5 = t4 ^ r5 ^ rot2(t5) ^ rk(sch, r, 5u64)
-    q6 = t5 ^ r6 ^ rot2(t6) ^ rk(sch, r, 6u64)
-    q7 = t6 ^ r7 ^ rot2(t7) ^ rk(sch, r, 7u64)
-  }
-  val (s7, s6, s5, s4, s3, s2, s1, s0) = aesSbox(q7, q6, q5, q4, q3, q2, q1, q0)
-  (shiftRows(s0) ^ rk(sch, 10u64, 0u64), shiftRows(s1) ^ rk(sch, 10u64, 1u64),
-    shiftRows(s2) ^ rk(sch, 10u64, 2u64), shiftRows(s3) ^ rk(sch, 10u64, 3u64),
-    shiftRows(s4) ^ rk(sch, 10u64, 4u64), shiftRows(s5) ^ rk(sch, 10u64, 5u64),
-    shiftRows(s6) ^ rk(sch, 10u64, 6u64), shiftRows(s7) ^ rk(sch, 10u64, 7u64))
-}
-
-// The counter block IV || BE32(ctr) as two little-endian words.
-private inline fun ctrBlock(iv0: U64, iv1: U32, ctr: U32): Secret<Vec<U64, 2>> =
-  Vec<U64, 2>(iv0, iv1.toU64() | (bswap32(ctr).toU64() << 32))
-
-// o = the keystream E(IV || ctr) .. E(IV || ctr + 7).
+// o = the keystream E(IV || ctr) .. E(IV || ctr + 7): two streams of four blocks, one round key
+// load per round.
 fun aesCtr8(o: &mut Array<Secret<U8>, 128>, sch: &Array<Secret<U8>, 1408>, iv0: U64, iv1: U32, ctr: U32) {
-  val (p0, p1, p2, p3, p4, p5, p6, p7) = transpose8(ctrBlock(iv0, iv1, ctr), ctrBlock(iv0, iv1, ctr +% 1u32),
-    ctrBlock(iv0, iv1, ctr +% 2u32), ctrBlock(iv0, iv1, ctr +% 3u32), ctrBlock(iv0, iv1, ctr +% 4u32),
-    ctrBlock(iv0, iv1, ctr +% 5u32), ctrBlock(iv0, iv1, ctr +% 6u32), ctrBlock(iv0, iv1, ctr +% 7u32))
-  val (q0, q1, q2, q3, q4, q5, q6, q7) = aesRounds(sch, p0, p1, p2, p3, p4, p5, p6, p7)
-  val (c0, c1, c2, c3, c4, c5, c6, c7) = transpose8(q0, q1, q2, q3, q4, q5, q6, q7)
+  val k0 = rk(sch, 0u64)
+  var a0: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr)
+  var a1: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 1u32)
+  var a2: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 2u32)
+  var a3: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 3u32)
+  var b0: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 4u32)
+  var b1: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 5u32)
+  var b2: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 6u32)
+  var b3: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 7u32)
+  for (r in 1u64 until 10u64) {
+    val k = rk(sch, r)
+    val (c0, c1, c2, c3) = aesEncRound4(a0, a1, a2, a3, k)
+    val (d0, d1, d2, d3) = aesEncRound4(b0, b1, b2, b3, k)
+    a0 = c0; a1 = c1; a2 = c2; a3 = c3
+    b0 = d0; b1 = d1; b2 = d2; b3 = d3
+  }
+  val k10 = rk(sch, 10u64)
+  val (c0, c1, c2, c3) = aesEncLastRound4(a0, a1, a2, a3, k10)
+  val (d0, d1, d2, d3) = aesEncLastRound4(b0, b1, b2, b3, k10)
   c0.storeLe(o, 0u64)
   c1.storeLe(o, 16u64)
   c2.storeLe(o, 32u64)
   c3.storeLe(o, 48u64)
-  c4.storeLe(o, 64u64)
-  c5.storeLe(o, 80u64)
-  c6.storeLe(o, 96u64)
-  c7.storeLe(o, 112u64)
+  d0.storeLe(o, 64u64)
+  d1.storeLe(o, 80u64)
+  d2.storeLe(o, 96u64)
+  d3.storeLe(o, 112u64)
 }
 
-// SubBytes of 16 secret bytes, through the planes of one block.
-private fun subBytes16(b: &mut Array<Secret<U8>, 16>) {
-  val z = Vec<U64, 2>.splat(0u64)
-  val (p0, p1, p2, p3, p4, p5, p6, p7) = transpose8(Vec<U64, 2>.loadLe(b, 0u64), z, z, z, z, z, z, z)
-  val (s7, s6, s5, s4, s3, s2, s1, s0) = aesSbox(p7, p6, p5, p4, p3, p2, p1, p0)
-  val (c0, _, _, _, _, _, _, _) = transpose8(s0, s1, s2, s3, s4, s5, s6, s7)
-  c0.storeLe(b, 0u64)
-}
+// FIPS 197 section 5.2: Rcon of the next round from this round's (xtime)
+inline fun rconNext(c: U32): U32 = (c << 1) ^ (0x11Bu32 & (0u32 -% (c >> 7)))
 
-// The key schedule (FIPS 197 section 5.2), each round key spread into planes: byte j of plane i
-// is 0xFF or 0x00, bit i of the round key's byte j.
+// The key schedule (FIPS 197 section 5.2). Words are little-endian, so RotWord is a rotation to
+// the right by one byte and Rcon is in the low byte.
 fun aesExpand(sch: &mut Array<Secret<U8>, 1408>, key: &Array<Secret<U8>, 16>) {
-  var w: Array<Secret<U8>, 16> = [0u8; 16]
-  w.copyFrom(key)
-  var rcon = 1u8
-  for (r in 0u64 until 11u64) {
-    for (i in 0u64 until 8u64) {
-      for (j in 0u64 until 16u64) {
-        val bit = (w[j] >> i.truncU8()) & 1u8
-        sch[(r *% 128u64 +% i *% 16u64 +% j) % 1408u64] = 0u8 -% bit
-      }
-    }
-    if (r < 10u64) {
-      var t: Array<Secret<U8>, 16> = [0u8; 16]
-      t[0] = w[13]
-      t[1] = w[14]
-      t[2] = w[15]
-      t[3] = w[12]
-      subBytes16(t)
-      t[0] = t[0] ^ rcon
-      for (j in 0u64 until 4u64) { w[j] = w[j] ^ t[j] }
-      for (j in 4u64 until 16u64) { w[j] = w[j] ^ w[j - 4u64] }
-      rcon = (rcon << 1) ^ (if (rcon >= 128u8) { 0x1bu8 } else { 0u8 })
-    }
+  var w0: Secret<U32> = key.loadLe32(0u64)
+  var w1: Secret<U32> = key.loadLe32(4u64)
+  var w2: Secret<U32> = key.loadLe32(8u64)
+  var w3: Secret<U32> = key.loadLe32(12u64)
+  sch.storeLe32(0u64, w0)
+  sch.storeLe32(4u64, w1)
+  sch.storeLe32(8u64, w2)
+  sch.storeLe32(12u64, w3)
+  var rcon = 1u32
+  for (r in 1u64 until 11u64) {
+    w0 = w0 ^ aesSubWord(rotr(w3, 8)) ^ rcon
+    w1 = w1 ^ w0
+    w2 = w2 ^ w1
+    w3 = w3 ^ w2
+    rcon = rconNext(rcon)
+    sch.storeLe32(16u64 * r, w0)
+    sch.storeLe32(16u64 * r + 4u64, w1)
+    sch.storeLe32(16u64 * r + 8u64, w2)
+    sch.storeLe32(16u64 * r + 12u64, w3)
   }
 }
 
 // o = E(0), the GHASH key.
 fun aesZero(o: &mut Array<Secret<U8>, 16>, sch: &Array<Secret<U8>, 1408>) {
-  val z = Vec<U64, 2>.splat(0u64)
-  val (q0, q1, q2, q3, q4, q5, q6, q7) = aesRounds(sch, z, z, z, z, z, z, z, z)
-  val (c0, _, _, _, _, _, _, _) = transpose8(q0, q1, q2, q3, q4, q5, q6, q7)
-  c0.storeLe(o, 0u64)
+  var s: Secret<Vec<U8, 16>> = rk(sch, 0u64)
+  for (r in 1u64 until 10u64) { s = aesEncRound(s, rk(sch, r)) }
+  aesEncLastRound(s, rk(sch, 10u64)).storeLe(o, 0u64)
 }

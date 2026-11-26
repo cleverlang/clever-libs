@@ -26,6 +26,12 @@ P
 }
 mutant "chacha ignores the tag" cipher.clv 'if (bad || !framePadOk(n, padl))' 'if (!framePadOk(n, padl))'
 mutant "gcm ignores the tag" cipher.clv 'if (declassify(diff != 0u64)) { return SSH_ERR_MAC }' ''
+mutant "gcm's batches start a block late" cipher.clv '9u32 +% 8u32 *% k.truncU32())' '10u32 +% 8u32 *% k.truncU32())'
+mutant "GHASH takes the high product from the low lanes" cipher.clv 'hi ^ clmulHi(x, h))' 'hi ^ clmulLo(x, h))'
+mutant "the stitched GHASH skips a group" cipher.clv 'done = done +% 1u64' 'done = done +% 2u64'
+mutant "GHASH's Karatsuba operand of the next power" cipher.clv 'GCM_HK +% 16u64 *% (k & 15u64)' 'GCM_HK +% 16u64 *% ((k +% 1u64) & 15u64)'
+mutant "AES drops its ninth round" aes.clv 'for (r in 1u64 until 10u64) { s = aesEncRound' 'for (r in 1u64 until 9u64) { s = aesEncRound'
+mutant "the AES key schedule keeps Rcon at 1" aes.clv '    rcon = rconNext(rcon)' ''
 mutant "a failed open leaves plaintext" cipher.clv 'if (n - 1u64 <= out.len) { out.sub(0u64, n - 1u64).fill(0u8) }' ''
 mutant "the MAC skips the length field" cipher.clv 'var from = 0u64
   if (n > 512u64) {

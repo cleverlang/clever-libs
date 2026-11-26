@@ -11,7 +11,8 @@
 #     trap instruction in its object; 0 imports and 0 `unreachable` in clever_ssh.wasm; no trap check
 #     reachable from an export in the direct emitter's module (tools/wasm_traps.py)
 #  3. secrets: every `declassify` is one tests/declassify.expect lists
-#  4. vectors: tests/vectors (OpenSSH 10.6p2's code, RFCs, FIPS, NIST ACVP), -O2 and ASan/UBSan
+#  4. vectors: tests/vectors (OpenSSH 10.6p2's code, RFCs, FIPS, NIST ACVP), -O2 with the AES and
+#     PMULL instructions, ASan/UBSan, and -DCLEVER_NO_HW (the intrinsics' constant-time reference bodies)
 #  5. the engine against itself and reference models, -O2 and ASan/UBSan
 #  6. live interop with OpenSSH and russh, and Terrapin attacks between real peers (ASan/UBSan on our side)
 #  7. fuzzing under ASan/UBSan; vectors, a session and the fuzz packets in both wasm modules
@@ -79,13 +80,18 @@ echo "   $(grep -vc '^laws.clv' tests/declassify.expect) functions of the engine
 
 clang -O2 -w -c dist/clever_ssh.c -o "$OUT/ssh.o"
 clang $SAN -c dist/clever_ssh.c -o "$OUT/ssh.san.o"
+clang -O2 -w -DCLEVER_NO_HW -c dist/clever_ssh.c -o "$OUT/ssh.nohw.o"
+aese=$(otool -tv "$OUT/ssh.o" | grep -cw aese || true); pmull=$(otool -tv "$OUT/ssh.o" | grep -cwE 'pmull2?' || true)
+nohw=$(otool -tv "$OUT/ssh.nohw.o" | grep -cwE 'aese|pmull2?' || true)
+[[ $aese -gt 0 && $pmull -gt 0 && $nohw == 0 ]] || fail "AES/PMULL instructions: $aese aese, $pmull pmull; $nohw in the CLEVER_NO_HW build"
+clang -O2 -w -Idist -Itests/c tests/c/vectors.c "$OUT/ssh.nohw.o" -o "$OUT/vectors-nohw"
 for t in vectors loop fuzz peer; do
   clang -O2 -w -Idist -Itests/c tests/c/$t.c "$OUT/ssh.o" -o "$OUT/$t"
   clang $SAN -Idist -Itests/c tests/c/$t.c "$OUT/ssh.san.o" -o "$OUT/$t-san"
 done
 
-step "vectors, -O2 and ASan/UBSan"
-"$OUT/vectors" $V; "$OUT/vectors-san" $V
+step "vectors: -O2 (AES and PMULL instructions), ASan/UBSan, -DCLEVER_NO_HW (the reference bodies)"
+"$OUT/vectors" $V; "$OUT/vectors-san" $V; "$OUT/vectors-nohw" $V
 step "the engine against itself, -O2 and ASan/UBSan"
 "$OUT/loop"; "$OUT/loop-san"
 

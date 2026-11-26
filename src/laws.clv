@@ -3,7 +3,8 @@ package ssh
 // The laws, checked by `clever prove`: each is bit-blasted and the LRAT certificate checked by
 // Clever's kernel (`proof by bv`; `simp` first where the claim is about a function over
 // secret-typed arrays or tuples). A law that names a function of this package speaks about the one
-// the engine runs. The few that do not (poly_clamp_s1, poly_top_no_wrap, poly_top_bound, comb_recode,
+// the engine runs (aes_sbox_* speak about the compiler's `aesSubWord`, which the key schedule calls).
+// The few that do not (poly_clamp_s1, poly_top_no_wrap, poly_top_bound, comb_recode,
 // safegcd_mask_neg, gcm_counter_distinct) state the arithmetic of an expression in it.
 
 private fun implies(p: Bool, q: Bool): Bool = !p || q
@@ -553,3 +554,63 @@ law comb_recode(d: U64, carry: U64):
   !(d < 16u64 && carry < 2u64) ||
     (((d +% carry +% 8u64) >> 4) < 2u64 && ((d +% carry) -% (((d +% carry +% 8u64) >> 4) << 4)) +% 8u64 < 16u64)
   proof by bv
+
+// ---- AES (FIPS 197; aes.clv) --------------------------------------------------------------------
+
+// GF(2^8) = GF(2)[x] / (x^8 + x^4 + x^3 + x + 1): times x, and a product by shift-and-add
+private fun gx(a: U64): U64 = ((a << 1) & 255u64) ^ (if ((a & 128u64) != 0u64) { 0x1Bu64 } else { 0u64 })
+private fun gbit(a: U64, b: U64, i: U64): U64 = a & (0u64 -% ((b >> i) & 1u64))
+private fun gmul(a: U64, b: U64): U64 {
+  val a1 = gx(a)
+  val a2 = gx(a1)
+  val a3 = gx(a2)
+  val a4 = gx(a3)
+  val a5 = gx(a4)
+  val a6 = gx(a5)
+  val a7 = gx(a6)
+  gbit(a, b, 0u64) ^ gbit(a1, b, 1u64) ^ gbit(a2, b, 2u64) ^ gbit(a3, b, 3u64)
+    ^ gbit(a4, b, 4u64) ^ gbit(a5, b, 5u64) ^ gbit(a6, b, 6u64) ^ gbit(a7, b, 7u64)
+}
+private fun rotl8(x: U64, k: U64): U64 = ((x << k) | (x >> (8u64 -% k))) & 255u64
+// the inverse of the S-box's affine map, without its constant 0x63
+private fun invAffine(y: U64): U64 = rotl8(y, 1u64) ^ rotl8(y, 3u64) ^ rotl8(y, 6u64)
+private fun sboxRight(a: U64, y: U64): Bool =
+  if (a == 0u64) { y == 0x63u64 } else { gmul(a, invAffine(y ^ 0x63u64)) == 1u64 }
+private fun byteOf(x: U64, k: U64): U64 = (x >> ((8u64 *% k) & 63u64)) & 255u64
+
+// SubWord of the key schedule is the `aesSubWord` intrinsic: the kernel evaluates its reference
+// body (that AESE computes the same is the compiler's tested assumption). Every byte value in every
+// lane maps to FIPS 197's S-box value: the inverse in GF(2^8) (0 for 0) once the affine map is undone.
+private fun sboxOk(lo: U64, hi: U64): Bool {
+  var ok = true
+  for (x in lo until hi) {
+    var w = 0u64
+    for (k in 0u64 until 4u64) { w = w | (((x +% 67u64 *% k) & 255u64) << ((8u64 *% k) & 63u64)) }
+    val y = aesSubWord(w.truncU32()).toU64()
+    for (k in 0u64 until 4u64) { if (!sboxRight((x +% 67u64 *% k) & 255u64, byteOf(y, k))) { ok = false } }
+  }
+  ok
+}
+law aes_sbox_0(): sboxOk(0u64, 64u64)
+  proof by decide
+law aes_sbox_1(): sboxOk(64u64, 128u64)
+  proof by decide
+law aes_sbox_2(): sboxOk(128u64, 192u64)
+  proof by decide
+law aes_sbox_3(): sboxOk(192u64, 256u64)
+  proof by decide
+
+// the key schedule's Rcon recurrence (rconNext) gives FIPS 197's ten constants, 1 .. 0x36
+private fun rconOk(): Bool {
+  var ok = true
+  var c = 1u32
+  var p = 1u64
+  for (r in 1u64 until 11u64) {
+    if (c.toU64() != p) { ok = false }
+    c = rconNext(c)
+    p = gx(p)
+  }
+  ok && p == 0x6Cu64
+}
+law aes_rcon_fips197(): rconOk()
+  proof by decide

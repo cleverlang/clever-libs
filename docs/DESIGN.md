@@ -11,7 +11,7 @@ packet, and the decision to trust a host key. Nothing allocates, recurses, or ca
 | File | What |
 |---|---|
 | `src/wire.clv` | RFC 4251 types, name-lists, mpints, the identification string, packet framing |
-| `src/cipher.clv`, `src/aes.clv` | the packet ciphers: chacha20-poly1305@openssh.com; bitsliced AES-128, aes128-gcm@openssh.com |
+| `src/cipher.clv`, `src/aes.clv` | the packet ciphers: chacha20-poly1305@openssh.com; AES-128 on the AES instructions, aes128-gcm@openssh.com |
 | `src/kex.clv` | strict kex state machine, KEXINIT and negotiation, both key exchanges, exchange hash, key derivation |
 | `src/session.clv` | the engine: receive, send, phases, NEWKEYS, re-exchange |
 | `src/auth_chan.clv` | publickey authentication, openssh-key-v1, channels and flow control |
@@ -53,20 +53,28 @@ pass; on a bad tag the output is cleared before the error is returned. The lengt
 it is authenticated, as the cipher requires: it bounds how much to read and nothing else, and a packet of another
 size than announced is refused.
 
-`aes128-gcm@openssh.com`: Clever has no AES intrinsic, and a table S-box would index by secrets, so
-AES is bitsliced, eight blocks at a time, with Boyar and Peralta's S-box circuit; GHASH uses `clmulLo`
-(PMULL) in POLYVAL's convention. The tag is checked before anything is decrypted.
+`aes128-gcm@openssh.com`: AES-128 is the compiler's AES intrinsics (`aesEncRound4`, `aesEncLastRound4`,
+`aesSubWord`; cleverlang's `Clever/Prelude/hw.clv`), eight counter blocks at a time: AESE and AESMC on Arm,
+AES-NI on x86, and where the target has neither (`-DCLEVER_NO_HW`, wasm) the intrinsics' reference bodies,
+a constant-time bitsliced circuit (Boyar and Peralta's S-box) with no table and no branch. GHASH is
+`clmulLo` and `clmulHi` (PMULL and PMULL2, or PCLMULQDQ) in POLYVAL's convention, sixteen blocks per
+reduction, with the powers H^1 .. H^16 and their Karatsuba operands in the context. Sealing stitches
+GHASH into the counter mode: each sixteen-block group is hashed as soon as it is ciphertext, so AES
+rounds and carry-less products overlap. Opening checks the tag before anything is decrypted, so its
+two passes stay apart. The gate runs the vectors with the instructions and with `-DCLEVER_NO_HW`.
+Before 2026-11-26 the compiler had no AES intrinsic and this AES was bitsliced software, up to 14 times
+slower than OpenSSH's (the earlier logs in `bench/results/`).
 
 ## Secrets
 
 Keys, seeds, ephemeral secrets, shared secrets, keystream, MAC state and expected tags are
 `Secret<..>`: the compiler rejects a branch, index, division or trap that depends on one. What leaves
 is listed in `tests/declassify.expect` (checked on every run): ciphertext and tags, opened plaintext,
-public keys, signatures, the exchange hash, verdicts, and
+public keys, signatures, the exchange hash, verdicts, and the items below. The hardware intrinsics (AES
+rounds, carry-less multiplication) take secret operands and give secret results, and the compiler
+checks their reference bodies as constant time with every value secret (SPEC-v1 §8.3), so GHASH's key
+and state stay secret through PMULL; that the instructions take data-independent time is assumed.
 
-- `cipher.clmulS`: `clmulLo` takes public vectors, so GHASH's key and state are declassified for that one
-  call. PMULL's time does not depend on its operands; on other targets the body is branch-free
-  masking, which the type checker then no longer enforces.
 - `wire.mpintSecret`: how many leading zero bytes K has, and its top bit. They are the mpint's length, which SSH
   hashes; no implementation can hide it. The hybrid exchange encodes K as a string and has no such leak.
 - `auth_chan`: a key file's line structure and length fields, not its contents.
@@ -77,8 +85,8 @@ is not a proof about the machine code, speculation, or erasure of registers and 
 
 ## What is proven
 
-89 laws, all by Clever's kernel (bit-blasted, the LRAT certificate checked): 80 in `src/laws.clv`, 7 in
-`mlkem_arith.clv`, 2 in `keccak.clv`. About functions the engine runs:
+94 laws, all by Clever's kernel (bit-blasted with the LRAT certificate checked, or closed claims evaluated):
+85 in `src/laws.clv`, 7 in `mlkem_arith.clv`, 2 in `keccak.clv`. About functions the engine runs:
 
 - **mpint**: reading what is written gives the value back; what is written is canonical, the
   shortest, and the *only* canonical encoding of its value (so the two are inverse bijections). For
@@ -94,6 +102,9 @@ is not a proof about the machine code, speculation, or erasure of registers and 
 - **the encrypted length**: a round trip both ways, hence a bijection, for every keystream; and it is malleable,
   which is why the MAC covers it.
 - base64 digits, ChaCha20's and Poly1305's algebra, X25519's reductions, selects, ML-KEM's rounding.
+- **AES**: `aesSubWord`, the key schedule's SubWord, is FIPS 197's S-box on every byte value in every lane
+  (by evaluation of the intrinsic's reference body; that AESE computes the same is the compiler's tested
+  assumption), and the Rcon recurrence gives FIPS 197's ten constants.
 
 Lean was asked for a second opinion (`clever prove --via lean`): its automatic tactic reproves 54 of the 79
 laws of `laws.clv` at that time; for the other 25 it stops with "a potentially spurious counterexample", which is neither a proof nor a

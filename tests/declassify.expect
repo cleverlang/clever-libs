@@ -15,8 +15,8 @@ cipher.clv xorOut 2
 cipher.clv cpSeal 3
 cipher.clv cpLength 1
 cipher.clv cpOpen 1
-cipher.clv clmulS 2
 cipher.clv nonceWords 2
+cipher.clv xor16 1
 cipher.clv xorIn 2
 cipher.clv gcmSeal 2
 cipher.clv gcmOpen 2

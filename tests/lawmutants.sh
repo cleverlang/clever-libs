@@ -22,6 +22,7 @@ P
   else echo "UNNOTICED $1: $2 -> $3"; bad=1; fi
 }
 m kex.clv 'phase == PH_DH && msg == dh' 'phase == PH_DH && msg >= 30u64'
+m aes.clv '(0x11Bu32 & (0u32 -% (c >> 7)))' '(0x11Au32 & (0u32 -% (c >> 7)))'
 m kex.clv 'phase == PH_NEWKEYS && msg == MSG_NEWKEYS' 'msg == MSG_NEWKEYS'
 m kex.clv 'phase == PH_KEXINIT && msg == MSG_KEXINIT' 'phase <= PH_DH && msg == MSG_KEXINIT'
 m kex.clv '&& !initial && msg >= 1u64' '&& msg >= 1u64'
