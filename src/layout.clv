@@ -42,8 +42,8 @@ const ALG_AES: U64 = 1u64            // AEAD_AES_128_GCM
 const ALG_CHACHA: U64 = 2u64         // AEAD_CHACHA20_POLY1305
 
 // The key context of one direction at one encryption level: 416 secret words.
-//   [0, 176)    the packet key's bitsliced AES schedule
-//   [176, 352)  the header protection key's
+//   [0, 22)     the packet key's AES-128 round keys (aes.clv); [22, 176) unused
+//   [176, 198)  the header protection key's; [198, 352) unused
 //   [352, 384)  GHASH powers
 //   [384, 386)  the IV (12 bytes, little-endian words)
 //   [386, 390)  the ChaCha20 packet key

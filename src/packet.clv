@@ -171,15 +171,12 @@ fun retryTag(tag: &mut Array<U8, 16>, odcid: &Bytes, retry: &Bytes): Bool {
   if (odcid.len > CID_MAX || retry.len > 65535u64) { return false }
   var a: Array<Secret<U32>, 4> = [0u32; 4]
   for (j in 0u64 until 4u64) { a[j] = RETRY_KEY.loadLe32(4u64 * j) }
-  var rk: Array<Secret<U64>, 176> = [0u64; 176]
-  var rk2: Array<Secret<U64>, 176> = [0u64; 176]
-  aesExpand2(rk, rk2, a, a)
-  var s: Array<Secret<U64>, 16> = [0u64; 16]
-  s[2] = RETRY_NONCE.loadLe64(0u64)
-  s[3] = RETRY_NONCE.loadLe64(8u64) | (byteSwap(1u32).toU64() << 32)
-  aes8(s, rk)
+  var rk: Array<Secret<U64>, 22> = [0u64; 22]
+  aesExpand(rk, a)
+  val (h0, h1) = aesBlockWords(rk, 0u64, 0u64)
+  val (m0, m1) = aesBlockWords(rk, RETRY_NONCE.loadLe64(0u64), RETRY_NONCE.loadLe64(8u64) | ctrWord(1u32))
   var t: Array<Secret<U64>, 32> = [0u64; 32]
-  ghashInit(t, s[0], s[1])
+  ghashInit(t, h0, h1)
   // the pseudo-packet: odcid length, odcid, retry; absorbed a block at a time
   var y: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
   var blk: Array<U8, 16> = [0u8; 16]
@@ -196,7 +193,7 @@ fun retryTag(tag: &mut Array<U8, 16>, odcid: &Bytes, retry: &Bytes): Bool {
     }
   }
   if (fill != 0u64) { y = ghashBytes(y, t, blk) }
-  val (t0, t1) = gcmFinish(y, t, total, 0u64, s[2], s[3])
+  val (t0, t1) = gcmFinish(y, t, total, 0u64, m0, m1)
   tag.storeLe64(0u64, declassify(t0))
   tag.storeLe64(8u64, declassify(t1))
   true

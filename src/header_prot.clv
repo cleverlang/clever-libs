@@ -57,11 +57,8 @@ inline fun pnWordOf(t: U64, n: U64): U64 =
 // the AES-ECB or ChaCha20 mask of a 16-byte sample (two little-endian words): 5 bytes
 fun hpMask(ks: &Array<Secret<U64>, 416>, alg: U64, s0: U64, s1: U64): U64 {
   if (alg == ALG_AES) {
-    var s: Array<Secret<U64>, 16> = [0u64; 16]
-    s[0] = s0
-    s[1] = s1
-    aes8(s, ks.sub(176u64, 176u64))
-    declassify(s[0] & 0xFF_FFFF_FFFFu64)
+    val (m, _) = aesBlockWords(ks.sub(176u64, 22u64), s0, s1)
+    declassify(m & 0xFF_FFFF_FFFFu64)
   } else {
     declassify(chachaMask(ks.sub(390u64, 4u64), s0, s1) & 0xFF_FFFF_FFFFu64)
   }
@@ -96,7 +93,7 @@ fun protect(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, hdr: &Bytes
   val n0 = nonce0(ks[384], pn)
   val n1 = nonce1(ks[385], pn)
   if (alg == ALG_AES) {
-    gcmSeal(out.sub(h, p), tag, ks.sub(0u64, 176u64), ks.sub(352u64, 32u64), n0, n1, hdr, payload)
+    gcmSeal(out.sub(h, p), tag, ks.sub(0u64, 22u64), ks.sub(352u64, 32u64), n0, n1, hdr, payload)
   } else {
     val st = chachaState(ks.sub(386u64, 4u64), n0, n1)
     aeadSeal(out.sub(h, p), tag, st, hdr, payload)
@@ -148,7 +145,7 @@ fun openAt(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, pkt: &Bytes,
   val n0 = nonce0(ks[384], pn)
   val n1 = nonce1(ks[385], pn)
   val ok = if (alg == ALG_AES) {
-    gcmOpen(out.sub(0u64, p), tag, ks.sub(0u64, 176u64), ks.sub(352u64, 32u64), n0, n1, pkt.sub(0u64, h), pkt.sub(h, p))
+    gcmOpen(out.sub(0u64, p), tag, ks.sub(0u64, 22u64), ks.sub(352u64, 32u64), n0, n1, pkt.sub(0u64, h), pkt.sub(h, p))
   } else {
     val st = chachaState(ks.sub(386u64, 4u64), n0, n1)
     aeadOpen(out.sub(0u64, p), tag, st, pkt.sub(0u64, h), pkt.sub(h, p))

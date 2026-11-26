@@ -14,7 +14,8 @@
 #     `unreachable` and no import in clever_quic.wasm
 #  3. generated sources: the tables come out of the RFC texts and gate lists again
 #  4. secrets: every `declassify` is one tests/declassify.expect lists
-#  5. vectors: RFC 9001 Appendix A; random packets against OpenSSL; -O2 and ASan/UBSan
+#  5. vectors: RFC 9001 Appendix A; random packets against OpenSSL; -O2 with the AES and PMULL
+#     instructions, ASan/UBSan, and -DCLEVER_NO_HW (the intrinsics' constant-time reference bodies)
 #  6. the RFCs' rules one by one (tests/c/rules.c); recovery against a reference model, -O2 and ASan/UBSan
 #  7. interop with quiche 0.30.1, -O2 and ASan/UBSan on our side
 #  8. fuzzing under ASan/UBSan; the same cases in the wasm module
@@ -74,10 +75,9 @@ echo "   current; clever_quic.c: $traps trap tokens, $heap heap tokens, $brk tra
 
 step "references and generated sources"
 tools/fetch_refs.sh quiche > "$OUT/refs.log" 2>&1 || { cat "$OUT/refs.log"; fail "tools/fetch_refs.sh"; }
-python3 -I tools/gen_aes.py | cmp -s - src/aes_sbox.clv || fail "src/aes_sbox.clv is stale"
 python3 -I tools/gen_qpack.py out/ref/rfc9204.txt | cmp -s - src/qpack_tables.clv || fail "src/qpack_tables.clv is stale"
 python3 -I tools/vectors.py out/ref/rfc9001.txt | cmp -s - tests/vectors/rfc9001.txt || fail "tests/vectors/rfc9001.txt is stale"
-echo "   the S-box circuit, the static table and the vectors come out again"
+echo "   the static table and the vectors come out again"
 
 step "secrets"
 python3 -I tools/declassify.py src | diff -u tests/declassify.expect - || fail "the declassifications differ from tests/declassify.expect"
@@ -86,9 +86,13 @@ echo "   $(wc -l < tests/declassify.expect | tr -d ' ') functions declassify, ea
 
 clang -O2 -w -c dist/clever_quic.c -o "$OUT/q.o"
 clang $SAN -c dist/clever_quic.c -o "$OUT/q.san.o"
+clang -O2 -w -DCLEVER_NO_HW -c dist/clever_quic.c -o "$OUT/q.nohw.o"
+aese=$(otool -tv "$OUT/q.o" | grep -cw aese || true); pmull=$(otool -tv "$OUT/q.o" | grep -cwE 'pmull2?' || true)
+nohw=$(otool -tv "$OUT/q.nohw.o" | grep -cwE 'aese|pmull2?' || true)
+[[ $aese -gt 0 && $pmull -gt 0 && $nohw == 0 ]] || fail "AES/PMULL instructions: $aese aese, $pmull pmull; $nohw in the CLEVER_NO_HW build"
 
 step "vectors"
-for v in "-O2 -w:q.o:vectors:4000" "$SAN:q.san.o:vectors-san:1200"; do
+for v in "-O2 -w:q.o:vectors:4000" "$SAN:q.san.o:vectors-san:1200" "-O2 -w:q.nohw.o:vectors-nohw:1200"; do
   IFS=: read -r fl ob ex n <<< "$v"
   clang $fl -Idist -Itests/c -I$O/include tests/c/vectors.c "$OUT/$ob" $O/lib/libcrypto.a -o "$OUT/$ex"
   "$OUT/$ex" tests/vectors/rfc9001.txt $n

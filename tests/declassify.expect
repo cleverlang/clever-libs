@@ -5,14 +5,9 @@ chacha20poly1305.clv chacha9o 8
 chacha20poly1305.clv xorPart 2
 chacha20poly1305.clv aeadSeal 2
 chacha20poly1305.clv aeadOpen 1
-gcm.clv ctClmul 2
-gcm.clv xorKs 2
+gcm.clv xor16 1
 gcm.clv gcmSeal 2
 gcm.clv gcmOpen 1
 header_prot.clv hpMask 2
 laws.clv sameNonce 4
-laws.clv sboxPub 1
-laws.clv transposePub 1
 packet.clv retryTag 2
-sha256.clv ctRounds4 3
-sha256.clv ctSched4 4

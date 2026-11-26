@@ -52,14 +52,10 @@ fun keysInstall(ks: &mut Array<Secret<U64>, 416>, alg: U64, secret: &Array<Secre
       a[j] = key.loadLe32(4u64 * j)
       b[j] = hp.loadLe32(4u64 * j)
     }
-    var rka: Array<Secret<U64>, 176> = [0u64; 176]
-    var rkb: Array<Secret<U64>, 176> = [0u64; 176]
-    aesExpand2(rka, rkb, a, b)
-    var s: Array<Secret<U64>, 16> = [0u64; 16]
-    aes8(s, rka)
-    ks.sub(0u64, 176u64).copyFrom(rka)
-    if (!update) { ks.sub(176u64, 176u64).copyFrom(rkb) }
-    ghashInit(ks.sub(352u64, 32u64), s[0], s[1])
+    aesExpand(ks.sub(0u64, 22u64), a)
+    if (!update) { aesExpand(ks.sub(176u64, 22u64), b) }
+    val (h0, h1) = aesBlockWords(ks.sub(0u64, 22u64), 0u64, 0u64)
+    ghashInit(ks.sub(352u64, 32u64), h0, h1)
   } else {
     for (j in 0u64 until 4u64) {
       ks[386u64 + j] = key.loadLe64(8u64 * j)

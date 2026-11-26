@@ -14,7 +14,7 @@ every buffer is the caller's.
 | `src/packet.clv` | long and short headers, whole Retry and Version Negotiation packets; the Retry tag |
 | `src/header_prot.clv` | packet numbers, header protection, packet protection |
 | `src/keys.clv`, `sha256.clv` | Initial secrets, keys of a traffic secret, key updates; HKDF-SHA256 |
-| `src/aes.clv`, `aes_sbox.clv`, `gcm.clv` | AES-128 bitsliced, GCM |
+| `src/aes.clv`, `gcm.clv` | AES-128 on the AES instructions, GCM |
 | `src/chacha20poly1305.clv` | ChaCha20-Poly1305, the ChaCha20 mask |
 | `src/frame.clv` | every frame of RFC 9000, 0x00 to 0x1e, decoded and encoded |
 | `src/recovery.clv` | RFC 9002 with NewReno or CUBIC (RFC 9438); received packet number ranges |
@@ -24,8 +24,8 @@ every buffer is the caller's.
 
 Where code comes from: ChaCha20-Poly1305 is adapted from clever-wg (cleverlang's `lib/crypto`); the
 Huffman tables, decoder and their laws, and the prefix-integer word functions, from clever-http; the
-SHA-256 block function from `lib/crypto`. Each file says what changed. The S-box circuit is Boyar and
-Peralta's.
+SHA-256 block function and the shape of the AES key schedule from `lib/crypto`. Each file says what
+changed.
 
 ## Packets
 
@@ -45,13 +45,22 @@ not here. RFC 9001 §6.6's limits on packets per key are the caller's to count.
 
 ## AES
 
-Clever has no AES instruction, and its secrecy checker rejects an index, or a vector table lookup, that
-depends on a secret. So AES is bitsliced: eight blocks are eight 128-bit planes, SubBytes is a
-113-gate circuit, ShiftRows and MixColumns are byte shuffles and exclusive-ors. `aes16` runs two
-batches a round at a time, because the circuit is deep and one batch leaves a wide core waiting.
-That is about 0.9 GB/s on an M5 Max, against 8 or 9 GB/s for AES instructions: the price of the
-constant-time guarantee without the instruction, and the main losses in BENCHMARKS.md. GHASH is
-carry-less multiplication (PMULL where the CPU has it), eight blocks per reduction.
+AES uses the compiler's AES intrinsics (`aesEncRound`, `aesEncLastRound`, their four-block forms,
+`aesSubWord`; cleverlang's `Clever/Prelude/hw.clv`). In the C file each is AESE and AESMC on Arm, or
+AESENC on x86 with AES-NI, and the round key is folded into the next AESE. Where the target has no AES
+instruction (`-DCLEVER_NO_HW`, a CPU without the feature, wasm) the same call runs the intrinsic's
+reference body: a constant-time bitsliced S-box circuit (Boyar and Peralta), with no table and no branch.
+GHASH is `clmulLo` and `clmulHi` (PMULL and PMULL2, or PCLMULQDQ), eight blocks per reduction, and
+GCM is stitched: each batch of eight counter blocks is encrypted and then hashed in the same loop
+iteration, so the AES rounds of one batch and the carry-less products of the one before overlap. The
+gate builds both ways: the vectors run against OpenSSL with the instructions and with
+`-DCLEVER_NO_HW`, and the object of the first must hold `aese` and `pmull`, the second neither.
+
+Before 2026-11-26 the compiler had no AES intrinsic and AES here was bitsliced software, about
+0.9 GB/s on an M5 Max; with the instructions a 1200-byte packet protects in about the time quiche's
+BoringSSL takes (BENCHMARKS.md). That an instruction computes its reference body is the compiler's
+assumption, tested by cleverlang's `tests/hw` (the Arm build, the no-instruction build and an x86-64
+build against a model, 10,000 inputs per intrinsic) and listed by `clever trust`.
 
 ## Secrets
 
@@ -61,10 +70,10 @@ Values become public only at `declassify`, in the functions `tests/declassify.ex
 compares): ciphertext and plaintext bytes at the XOR, tags that are sent, the header protection mask,
 and one-bit tag verdicts.
 
-Three wrappers (`ctClmul`, `ctRounds4`, `ctSched4`) declassify for another reason: the compiler's
-hardware intrinsics take public vectors. Each passes its operands to one intrinsic and relabels the
-result. The intrinsics' reference bodies are branch-free and index-free. This is a trust decision: at
-those three places the type system stops checking.
+The hardware intrinsics (AES rounds, carry-less multiplication, SHA-256 rounds) take secret operands
+and give secret results, so no `declassify` is needed to reach them: the compiler checks every
+intrinsic's reference body as constant time with every value secret (SPEC-v1 §8.3). That the
+instructions take data-independent time is assumed, as for the multiply and shift instructions.
 
 Not claimed: that clang keeps the property, anything about speculation, or that locals are erased from
 the stack. The key context is the caller's to erase.
@@ -104,7 +113,7 @@ first and once, reserved HTTP/2 types and settings, exact lengths.
 
 | Claim | By |
 |---|---|
-| 136 laws | Clever's kernel: bit-blasting with LRAT certificates, or evaluation of closed claims |
+| 137 laws | Clever's kernel: bit-blasting with LRAT certificates, or evaluation of closed claims |
 | no input traps any export | `@noabort(strict)` on all 38, by the compiler's checks engine under `CLEVER_TV=strict`; the C and wasm backends are tested, not proven |
 | no trap in what is shipped | the gate counts trap tokens in the C, trap instructions in its object, `unreachable` and imports in the wasm: 0 of each |
 | the packets are RFC 9001's | Appendix A, every value, read from the RFC's text; OpenSSL on random packets |
@@ -135,7 +144,11 @@ The laws:
   once; reserved types never.
 - **Recovery**: RTT smoothing stays between its inputs (less 2 ns of rounding), the loss delay and PTO
   respect their floors, loss detection is monotone and never early.
-- **AES**: the circuit is FIPS 197's S-box on every byte (by evaluation, all 256 values in mixed lanes).
+- **AES**: `aesSubWord`, the key schedule's SubWord, is FIPS 197's S-box on every byte (by evaluation
+  of the intrinsic's reference body, all 256 values in mixed lanes); the key schedule's Rcon recurrence
+  gives FIPS 197's ten constants. The kernel evaluates the reference body: that AESE computes the same
+  is the compiler's tested assumption. **GCM**: different 32-bit counters give different counter
+  blocks, so no key stream block repeats within a packet.
 - **QPACK**: prefix integers, for prefixes of 3, 4, 6, 7 and 8 bits and every value below 2^32, both ways,
   whatever bits and bytes surround them; every static entry is found by its name and value. **Huffman**: the
   code is canonical, complete and prefix-free, and every decode table entry agrees with it.
@@ -160,6 +173,6 @@ benchmark before it times anything.
 
 ## wasm
 
-`dist/clever_quic.wasm` is the LLVM route (SIMD128): 0 imports, 0 `unreachable`. SHA-256 and carry-less
-multiplication are their portable reference bodies there. The module has a 256 KiB shadow stack; place
+`dist/clever_quic.wasm` is the LLVM route (SIMD128): 0 imports, 0 `unreachable`. AES, SHA-256 and
+carry-less multiplication are their constant-time reference bodies there. The module has a 256 KiB shadow stack; place
 buffers at or above `__heap_base`.

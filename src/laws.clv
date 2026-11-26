@@ -212,19 +212,20 @@ inline fun rotl8(x: U64, k: U64): U64 = ((x << k) | (x >> (8u64 -% k))) & 255u64
 // FIPS 197's affine map without its constant, and its inverse
 inline fun invAffine(y: U64): U64 = rotl8(y, 1u64) ^ rotl8(y, 3u64) ^ rotl8(y, 6u64)
 fun lane(x: U64, k: U64): U64 = (x >> ((8u64 *% k) & 63u64)) & 255u64
-fun sboxPub(x: U64): U64 = declassify(sboxWord(x))
-fun transposePub(x: U64): U64 = declassify(transpose8(x))
+// SubWord of the key schedule: the `aesSubWord` intrinsic (its reference body, which the kernel
+// evaluates; that the AESE instruction computes the same is the compiler's tested assumption)
+fun subWord(w: U64): U64 = aesSubWord(w.truncU32()).toU64()
 inline fun sboxRight(a: U64, y: U64): Bool =
   if (a == 0u64) { y == 0x63u64 } else { gmul(a, invAffine(y ^ 0x63u64)) == 1u64 }
-// the circuit is the S-box on every byte value in every lane (undoing the affine map leaves the
-// inverse in GF(2^8), 0 for 0); the eight lanes of each word hold different values
+// the S-box on every byte value in every lane (undoing the affine map leaves the inverse in
+// GF(2^8), 0 for 0); the four lanes of each word hold different values
 fun sboxOk(lo: U64, hi: U64): Bool {
   var ok = true
   for (x in lo until hi) {
     var w = 0u64
-    for (k in 0u64 until 8u64) { w = w | (((x +% 37u64 *% k) & 255u64) << ((8u64 *% k) & 63u64)) }
-    val y = sboxPub(w)
-    for (k in 0u64 until 8u64) { if (!sboxRight((x +% 37u64 *% k) & 255u64, lane(y, k))) { ok = false } }
+    for (k in 0u64 until 4u64) { w = w | (((x +% 67u64 *% k) & 255u64) << ((8u64 *% k) & 63u64)) }
+    val y = subWord(w)
+    for (k in 0u64 until 4u64) { if (!sboxRight((x +% 67u64 *% k) & 255u64, lane(y, k))) { ok = false } }
   }
   ok
 }
@@ -236,7 +237,27 @@ law sbox_2(): sboxOk(128u64, 192u64)
   proof by decide
 law sbox_3(): sboxOk(192u64, 256u64)
   proof by decide
-law transpose_involution(x: U64): transposePub(transposePub(x)) == x
+// the key schedule's Rcon recurrence (aes.clv) gives FIPS 197's ten constants
+fun rconAt(r: U64): U32 {
+  var c = 1u32
+  for (i in 1u64 until 10u64) { if (i < r) { c = rconNext(c) } }
+  c
+}
+fun rconOk(): Bool {
+  var ok = true
+  var p = 1u64
+  for (r in 1u64 until 11u64) {
+    if (rconAt(r).toU64() != p) { ok = false }
+    p = xtime(p)
+  }
+  ok && rconAt(10u64) == 0x36u32
+}
+law rcon_fips197(): rconOk()
+  proof by decide
+// two different 32-bit counters give different counter blocks: within one packet (at most
+// 65,535 bytes, 4,098 blocks) the GCM key stream does not repeat
+law ctr_distinct(a: U64, b: U64): !(a < 0x1_0000_0000u64 && b < 0x1_0000_0000u64 && a != b)
+  || ctrWord(a.truncU32()) != ctrWord(b.truncU32())
   proof by bv
 
 // ---- HTTP/3 (RFC 9114) -------------------------------------------------------------------------------------

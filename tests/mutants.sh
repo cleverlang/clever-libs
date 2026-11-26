@@ -34,6 +34,10 @@ P
 }
 mutant "GCM ignores the tag" gcm.clv 'if (declassify(diff != 0u64)) {' 'if (false) {'
 mutant "GCM leaves plaintext after a failure" gcm.clv '    pt.fill(0u8)' ''
+mutant "GCM key stream starts at counter 1" gcm.clv '2u32 +% 8u32 *% i.truncU32()' '1u32 +% 8u32 *% i.truncU32()'
+mutant "GHASH takes the high product from the low lanes" gcm.clv 'hi = hi ^ clmulHi(x, ' 'hi = hi ^ clmulLo(x, '
+mutant "AES drops its ninth round" aes.clv 'for (r in 1u64 until 10u64) { s = aesEncRound' 'for (r in 1u64 until 9u64) { s = aesEncRound'
+mutant "the key schedule keeps Rcon at 1" aes.clv '    rcon = rconNext(rcon)' ''
 mutant "ChaCha20-Poly1305 leaves plaintext after a failure" chacha20poly1305.clv '    pt.fill(0u8)' ''
 mutant "ChaCha20-Poly1305 ignores half the tag" chacha20poly1305.clv '    (tag.loadLe64(8u64) ^ expected.loadLe64(8u64))' '    0u64'
 mutant "the nonce drops the packet number's high half" header_prot.clv 'iv1 ^ (swap64(pn) >> 32)' 'iv1 ^ 0u64'
