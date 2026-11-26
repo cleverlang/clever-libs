@@ -1,0 +1,703 @@
+package libp2p_bench
+
+import libp2p.*
+import tls13.{ed25519PublicKey}
+import proto.{isError}
+
+// Pure CleverLang benchmark harness for clever-libp2p (ZERO Python, ZERO Shell).
+// Matches interop/rust-libp2p/src/bench.rs payloads, iteration counts, and output format:
+//   BENCH_ROW <name> iters=<N> median_ns=<ns> min_ns=<ns> max_ns=<ns> ops_sec=<ops> mb_sec=<mb>
+
+// ---- Formatting & CLI helpers ---------------------------------------------------------------
+
+private fun bytesEq(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (a[i] != b[i]) { return false }
+  }
+  true
+}
+
+private fun cliParseU64(s: &Bytes, fallback: U64): U64 {
+  if (s.len == 0u64) { return fallback }
+  var v = 0u64
+  for (i in 0u64 until s.len) {
+    val c = s[i]
+    if (c < 48u8 || c > 57u8) { return fallback }
+    v = v *% 10u64 +% (c - 48u8).toU64()
+  }
+  v
+}
+
+private fun pushU64(dst: &mut Buf<U8>, v: U64) {
+  if (v == 0u64) {
+    dst.push(48u8)
+    return
+  }
+  var tmp: Array<U8, 24> = [0u8; 24]
+  var n = 0u64
+  var x = v
+  while (x > 0u64 && n < 24u64) decreases (x) {
+    tmp[n] = (48u64 + (x % 10u64)).truncU8()
+    x = x / 10u64
+    n = n + 1u64
+  }
+  for (i in 0u64 until n) {
+    dst.push(tmp[n - 1u64 - i])
+  }
+}
+
+private fun pushTenths(dst: &mut Buf<U8>, tenths: U64) {
+  pushU64(dst, tenths / 10u64)
+  dst.push(46u8) // '.'
+  dst.push((48u64 + (tenths % 10u64)).truncU8())
+}
+
+private fun pushHundredths(dst: &mut Buf<U8>, hundredths: U64) {
+  pushU64(dst, hundredths / 100u64)
+  dst.push(46u8)
+  val r = hundredths % 100u64
+  dst.push((48u64 + (r / 10u64)).truncU8())
+  dst.push((48u64 + (r % 10u64)).truncU8())
+}
+
+private fun sortSamples(a: &mut Array<U64, 64>, n: U64) {
+  for (i in 1u64 until n) {
+    val key = a[i]
+    var j = i
+    while (j > 0u64 && a[j - 1u64] > key) decreases (j) {
+      a[j] = a[j - 1u64]
+      j = j - 1u64
+    }
+    a[j] = key
+  }
+}
+
+// Each sample in `samplesTenths` is ns_per_op * 10 (tenths of a nanosecond).
+private fun emitRow(
+  out: &mut Out,
+  name: &Bytes,
+  iters: U64,
+  bytesPerOp: U64,
+  samplesTenths: &mut Array<U64, 64>,
+  rounds: U64,
+  sink: U64
+) {
+  if (rounds == 0u64) { return }
+  sortSamples(samplesTenths, rounds)
+  val med = samplesTenths[rounds >> 1]
+  val mn = samplesTenths[0]
+  val mx = samplesTenths[rounds - 1u64]
+  // ops_sec * 10 = (10^10 * 10) / med = 10^11 / med
+  val opsTenths = if (med > 0u64) { 100_000_000_000u64 / med } else { 0u64 }
+  // mb_sec * 100 = bytesPerOp * 10^12 / (med * 1048576)
+  // Avoid overflow: (bytesPerOp * 953674316u64) / (med * 1000u64) -> exact to 0.01 MB/s
+  val mbHundredths = if (bytesPerOp > 0u64 && med > 0u64) {
+    // 10^12 / 1048576 = 953674.3164...
+    // Split bytesPerOp * 953674 + (bytesPerOp * 316) / 1000
+    val num = bytesPerOp *% 953674u64 +% (bytesPerOp *% 316u64) / 1000u64
+    num / med
+  } else { 0u64 }
+
+  var line = Bytes()
+  line.append(b"BENCH_ROW ")
+  line.append(name)
+  line.append(b" iters=")
+  pushU64(line, iters)
+  line.append(b" median_ns=")
+  pushTenths(line, med)
+  line.append(b" min_ns=")
+  pushTenths(line, mn)
+  line.append(b" max_ns=")
+  pushTenths(line, mx)
+  line.append(b" ops_sec=")
+  pushTenths(line, opsTenths)
+  line.append(b" mb_sec=")
+  pushHundredths(line, mbHundredths)
+  line.append(b" sink=")
+  pushU64(line, sink & 0xFFFFu64)
+  out.println(line)
+}
+
+// ---- Deterministic key & struct helpers -----------------------------------------------------
+
+private fun makeSecretSeed(idx: U64, out: &mut Array<Secret<U8>, 32>) {
+  var inp = Bytes.zeros(24u64)
+  val pfx = b"bench-peer-seed:"
+  inp.sub(0u64, 16u64).copyFrom(pfx)
+  inp.storeLe64(16u64, idx)
+  var digest: Array<U8, 32> = [0u8; 32]
+  libp2pSha256(digest, inp)
+  for (i in 0u64 until 32u64) {
+    out[i] = digest[i]
+  }
+}
+
+private fun makePeerIdBytes(idx: U64, out: &mut Bytes) {
+  var seed: Array<Secret<U8>, 32> = [0u8; 32]
+  makeSecretSeed(idx, seed)
+  val pid = peerIdFromEd25519Seed(seed)
+  val _ = peerIdToBytes(pid, out, 0u64)
+}
+
+private fun mkGsRpc(): GsRpc = GsRpc(
+  0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+  [gsSubOptZero(); 32],
+  [gsWireMsgZero(); 32],
+  [gsCtrlIHaveZero(); 16],
+  [0u64; 64],
+  [gsCtrlIWantZero(); 16],
+  [0u64; 64],
+  [gsCtrlGraftZero(); 16],
+  [gsCtrlPruneZero(); 16],
+  [gsPeerInfoZero(); 32],
+  [gsCtrlIDontWantZero(); 16],
+  [0u64; 64]
+)
+
+private fun mkGsOutbox(): GsOutbox = GsOutbox(0u32, 0u32, [gsActionZero(); 128])
+
+private fun mkGsTopicZero(): GsTopicState =
+  GsTopicState(0u8, 0u8, 0u8, 0u8, 0u32, 0u64, 0u64, 0u64, [0u8; 64])
+
+private fun mkGsPeerZero(): GsPeerState =
+  GsPeerState(
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u16, 0u64,
+    [0u64; 16], [0u64; 16], [[0u8; 32]; 16], peerScoreStateNew()
+  )
+
+private fun mkGsEngine(): GsEngine = GsEngine(
+  gsDefaultConfig(), 0u64, 0u32, 0u32, 0u64,
+  [scoreDefaultTopicParams(); 16],
+  [mkGsTopicZero(); 16],
+  [mkGsPeerZero(); 64],
+  [GsSeenEntry(0u8, 0u8, 0u16, 0u32, 0u64, [0u8; 32]); 256],
+  [GsMcacheEntry(0u8, 0u8, 0u8, 0u8, 0u32, [0u8; 32]); 160]
+)
+
+// ---- 1. Noise XX Handshake ------------------------------------------------------------------
+
+private fun benchNoiseHandshake(clk: &mut Clock, out: &mut Out, rounds: U64) {
+  val iters = 200u64
+  var idI: Array<Secret<U8>, 32> = [0u8; 32]
+  var idR: Array<Secret<U8>, 32> = [0u8; 32]
+  var sI: Array<Secret<U8>, 32> = [0u8; 32]
+  var sR: Array<Secret<U8>, 32> = [0u8; 32]
+  var eI: Array<Secret<U8>, 32> = [0u8; 32]
+  var eR: Array<Secret<U8>, 32> = [0u8; 32]
+  makeSecretSeed(1u64, idI)
+  makeSecretSeed(2u64, idR)
+  makeSecretSeed(3u64, sI)
+  makeSecretSeed(4u64, sR)
+  makeSecretSeed(5u64, eI)
+  makeSecretSeed(6u64, eR)
+
+  var m1 = Bytes.zeros(1024u64)
+  var m2 = Bytes.zeros(1024u64)
+  var m3 = Bytes.zeros(1024u64)
+  var samples: Array<U64, 64> = [0u64; 64]
+  var sink = 0u64
+
+  for (r in 0u64 until rounds) {
+    val t0 = clk.now()
+    for (k in 0u64 until iters) {
+      var initSt = noiseEmpty()
+      var respSt = noiseEmpty()
+      noiseInit(initSt, NOISE_ROLE_INITIATOR, idI, sI, eI)
+      noiseInit(respSt, NOISE_ROLE_RESPONDER, idR, sR, eR)
+
+      val n1 = noiseWriteMessage(initSt, m1, 0u64)
+      val c1 = noiseReadMessage(respSt, m1.sub(0u64, n1), 0u64)
+      val n2 = noiseWriteMessage(respSt, m2, 0u64)
+      val c2 = noiseReadMessage(initSt, m2.sub(0u64, n2), 0u64)
+      val n3 = noiseWriteMessage(initSt, m3, 0u64)
+      val c3 = noiseReadMessage(respSt, m3.sub(0u64, n3), 0u64)
+      sink = sink +% n1 +% c1 +% n2 +% c2 +% n3 +% c3
+    }
+    val dt = clk.now() -% t0
+    samples[r] = (dt *% 10u64) / iters
+  }
+  emitRow(out, b"noise_handshake", iters, 0u64, samples, rounds, sink)
+}
+
+// ---- 2. Noise XX Transport AEAD (64B / 1KiB / 16KiB / 64KiB) --------------------------------
+
+private fun benchNoiseAead(
+  clk: &mut Clock,
+  out: &mut Out,
+  name: &Bytes,
+  payloadLen: U64,
+  iters: U64,
+  rounds: U64
+) {
+  var idI: Array<Secret<U8>, 32> = [0u8; 32]
+  var idR: Array<Secret<U8>, 32> = [0u8; 32]
+  var sI: Array<Secret<U8>, 32> = [0u8; 32]
+  var sR: Array<Secret<U8>, 32> = [0u8; 32]
+  var eI: Array<Secret<U8>, 32> = [0u8; 32]
+  var eR: Array<Secret<U8>, 32> = [0u8; 32]
+  makeSecretSeed(11u64, idI)
+  makeSecretSeed(12u64, idR)
+  makeSecretSeed(13u64, sI)
+  makeSecretSeed(14u64, sR)
+  makeSecretSeed(15u64, eI)
+  makeSecretSeed(16u64, eR)
+
+  var initSt = noiseEmpty()
+  var respSt = noiseEmpty()
+  noiseInit(initSt, NOISE_ROLE_INITIATOR, idI, sI, eI)
+  noiseInit(respSt, NOISE_ROLE_RESPONDER, idR, sR, eR)
+  var hs = Bytes.zeros(1024u64)
+  val n1 = noiseWriteMessage(initSt, hs, 0u64)
+  val _r1 = noiseReadMessage(respSt, hs.sub(0u64, n1), 0u64)
+  val n2 = noiseWriteMessage(respSt, hs, 0u64)
+  val _r2 = noiseReadMessage(initSt, hs.sub(0u64, n2), 0u64)
+  val n3 = noiseWriteMessage(initSt, hs, 0u64)
+  val _r3 = noiseReadMessage(respSt, hs.sub(0u64, n3), 0u64)
+
+  var pt = Bytes.zeros(payloadLen)
+  for (i in 0u64 until payloadLen) { pt[i] = ((i *% 31u64 +% 7u64) & 255u64).truncU8() }
+  var frame = Bytes.zeros(payloadLen + 64u64)
+  var dec = Bytes.zeros(payloadLen + 64u64)
+
+  var samples: Array<U64, 64> = [0u64; 64]
+  var sink = 0u64
+  for (r in 0u64 until rounds) {
+    val t0 = clk.now()
+    for (k in 0u64 until iters) {
+      val fEnd = noiseEncryptFrame(initSt, pt, frame, 0u64)
+      val (dLen, _) = noiseDecryptFrame(respSt, frame.sub(0u64, fEnd), 0u64, dec, 0u64)
+      sink = sink +% dLen +% dec[0].toU64()
+    }
+    val dt = clk.now() -% t0
+    samples[r] = (dt *% 10u64) / iters
+  }
+  emitRow(out, name, iters, payloadLen, samples, rounds, sink)
+}
+
+// ---- 3. Yamux v1.0.0 Mux/Demux (256 x 1KiB frames) ------------------------------------------
+
+private fun benchYamuxMuxDemux(clk: &mut Clock, out: &mut Out, rounds: U64) {
+  val frames = 256u64
+  var payload = Bytes.zeros(1024u64)
+  for (i in 0u64 until 1024u64) { payload[i] = 0xA5u8 }
+  var wire = Bytes.zeros(2048u64)
+  var wuWire = Bytes.zeros(64u64)
+  var samples: Array<U64, 64> = [0u64; 64]
+  var sink = 0u64
+
+  for (r in 0u64 until rounds) {
+    var cli = yamuxEmpty(true)
+    var srv = yamuxEmpty(false)
+    var ev = yamuxEventEmpty()
+
+    val t0 = clk.now()
+    val (sid, nOpen) = yamuxOpenStream(cli, wire, 0u64)
+    val _y0 = yamuxRecvFrame(srv, wire.sub(0u64, nOpen), 0u64, ev)
+
+    for (f in 0u64 until frames) {
+      val nSend = yamuxSendData(cli, sid.truncU32(), payload, false, wire, 0u64)
+      val c = yamuxRecvFrame(srv, wire.sub(0u64, nSend), 0u64, ev)
+      sink = sink +% c +% ev.payloadLen
+      if (((f +% 1u64) & 63u64) == 0u64) {
+        val nw = yamuxSendWindowUpdate(srv, sid.truncU32(), 65536u64, wuWire, 0u64)
+        val _yw = yamuxRecvFrame(cli, wuWire.sub(0u64, nw), 0u64, ev)
+      }
+    }
+    val nFin = yamuxSendFin(cli, sid.truncU32(), wire, 0u64)
+    val _yf = yamuxRecvFrame(srv, wire.sub(0u64, nFin), 0u64, ev)
+
+    val dt = clk.now() -% t0
+    samples[r] = (dt *% 10u64) / frames
+  }
+  emitRow(out, b"yamux_mux_demux_1k", frames, 1024u64, samples, rounds, sink)
+}
+
+// ---- 4. Multiaddr & PeerId ------------------------------------------------------------------
+
+private fun benchMultiaddr(clk: &mut Clock, out: &mut Out, rounds: U64) {
+  val iters = 20_000u64
+  var seed: Array<Secret<U8>, 32> = [0u8; 32]
+  makeSecretSeed(42u64, seed)
+  val pid = peerIdFromEd25519Seed(seed)
+  var b58 = Bytes.zeros(96u64)
+  val b58End = peerIdToBase58(pid, b58, 0u64)
+
+  var text = Bytes()
+  text.append(b"/ip4/127.0.0.1/tcp/4001/p2p/")
+  text.append(b58.sub(0u64, b58End))
+
+  var ma1 = multiaddrEmpty()
+  var ma2 = multiaddrEmpty()
+  var bin = Bytes.zeros(512u64)
+  var txtOut = Bytes.zeros(1024u64)
+  var samples: Array<U64, 64> = [0u64; 64]
+  var sink = 0u64
+
+  for (r in 0u64 until rounds) {
+    val t0 = clk.now()
+    for (k in 0u64 until iters) {
+      val _p1 = multiaddrParseText(text, ma1)
+      val bEnd = multiaddrEncodeBin(ma1, bin, 0u64)
+      val _p2 = multiaddrDecodeBin(bin.sub(0u64, bEnd), ma2)
+      val tEnd = multiaddrFormatText(ma2, txtOut, 0u64)
+      sink = sink +% tEnd
+    }
+    val dt = clk.now() -% t0
+    samples[r] = (dt *% 10u64) / iters
+  }
+  emitRow(out, b"multiaddr_codec", iters, text.len, samples, rounds, sink)
+}
+
+private fun benchPeerId(clk: &mut Clock, out: &mut Out, rounds: U64) {
+  val iters = 20_000u64
+  var seed: Array<Secret<U8>, 32> = [0u8; 32]
+  makeSecretSeed(7u64, seed)
+  var pk: Array<U8, 32> = [0u8; 32]
+  ed25519PublicKey(pk, seed)
+  var b58 = Bytes.zeros(96u64)
+  var raw = Bytes.zeros(64u64)
+  var samples: Array<U64, 64> = [0u64; 64]
+  var sink = 0u64
+
+  for (r in 0u64 until rounds) {
+    val t0 = clk.now()
+    for (k in 0u64 until iters) {
+      val pid = peerIdFromEd25519Pub(pk)
+      val bEnd = peerIdToBase58(pid, b58, 0u64)
+      val (pid2, _) = peerIdFromBase58(b58.sub(0u64, bEnd))
+      val rEnd = peerIdToBytes(pid2, raw, 0u64)
+      sink = sink +% rEnd
+    }
+    val dt = clk.now() -% t0
+    samples[r] = (dt *% 10u64) / iters
+  }
+  emitRow(out, b"peerid_ed25519", iters, 38u64, samples, rounds, sink)
+}
+
+// ---- 5. Kademlia Routing Table + Wire Codec -------------------------------------------------
+
+private fun benchKadRouting(clk: &mut Clock, out: &mut Out, rounds: U64) {
+  val nPeers = 256u64
+  val queries = 1_000u64
+  var localPid = Bytes.zeros(38u64)
+  makePeerIdBytes(0u64, localPid)
+
+  // Precompute 256 peer IDs (38B each = 9728B flat) and 1000 target key hashes (32B each)
+  var peerPids = Bytes.zeros(nPeers * 38u64)
+  var tmpPid = Bytes.zeros(38u64)
+  for (i in 0u64 until nPeers) {
+    makePeerIdBytes(i + 1u64, tmpPid)
+    peerPids.sub(i * 38u64, 38u64).copyFrom(tmpPid)
+  }
+  var targetHashes = Bytes.zeros(queries * 32u64)
+  var kh: Array<U8, 32> = [0u8; 32]
+  for (q in 0u64 until queries) {
+    makePeerIdBytes(1000u64 + q, tmpPid)
+    kadKeyHash(kh, tmpPid)
+    for (b in 0u64 until 32u64) { targetHashes[q * 32u64 + b] = kh[b] }
+  }
+
+  var samplesIns: Array<U64, 64> = [0u64; 64]
+  var samplesQ: Array<U64, 64> = [0u64; 64]
+  var sink = 0u64
+  var entries: Array<KadPeerEntry, 256> = [kadPeerEntryZero(); 256]
+  var outSlots: Array<U16, 20> = [0u16; 20]
+
+  for (r in 0u64 until rounds) {
+    var tbl = kadTableNew()
+    kadTableInit(tbl, entries, localPid)
+
+    val t0 = clk.now()
+    for (i in 0u64 until nPeers) {
+      val (st, sl) = kadTableUpsert(tbl, entries, peerPids.sub(i * 38u64, 38u64), i + 1u64)
+      sink = sink +% st +% sl
+    }
+    val dtIns = clk.now() -% t0
+    samplesIns[r] = (dtIns *% 10u64) / nPeers
+
+    val t1 = clk.now()
+    for (q in 0u64 until queries) {
+      for (b in 0u64 until 32u64) { kh[b] = targetHashes[q * 32u64 + b] }
+      val cnt = kadTableClosestK(tbl, entries, kh, outSlots)
+      sink = sink +% cnt +% outSlots[0].toU64()
+    }
+    val dtQ = clk.now() -% t1
+    samplesQ[r] = (dtQ *% 10u64) / queries
+  }
+  emitRow(out, b"kad_rt_insert_256", nPeers, 0u64, samplesIns, rounds, sink)
+  emitRow(out, b"kad_rt_closest20", queries, 0u64, samplesQ, rounds, sink)
+}
+
+private fun benchKadCodec(clk: &mut Clock, out: &mut Out, rounds: U64) {
+  val iters = 10_000u64
+  var arena = Bytes()
+  // Key (32 bytes of 0x42)
+  val keyOff = arena.len
+  for (i in 0u64 until 32u64) { arena.push(0x42u8) }
+  var msg = kadMessageNew()
+  msg.msgType = KAD_FIND_NODE
+  msg.present = KAD_MSG_HAS_KEY
+  msg.key = spanPack(keyOff, 32u64)
+  msg.closerCount = 20u32
+
+  var tmpPid = Bytes.zeros(38u64)
+  var ma = multiaddrEmpty()
+  var maBin = Bytes.zeros(64u64)
+  for (i in 0u64 until 20u64) {
+    makePeerIdBytes(i + 1u64, tmpPid)
+    val pidOff = arena.len
+    arena.append(tmpPid)
+    val _ = multiaddrParseText(b"/ip4/127.0.0.1/tcp/4001", ma)
+    val maLen = multiaddrEncodeBin(ma, maBin, 0u64)
+    val addrOff = arena.len
+    arena.append(maBin.sub(0u64, maLen))
+    var addrs: Array<U64, 8> = [0u64; 8]
+    addrs[0] = spanPack(addrOff, maLen)
+    msg.closerPeers[i] = KadPeer(KAD_CONN_CONNECTED, 1u32, spanPack(pidOff, 38u64), addrs)
+  }
+
+  var wire = Bytes.zeros(4096u64)
+  val wireLen = kadEncode(wire, arena, msg)
+  var dec = kadMessageNew()
+  var samples: Array<U64, 64> = [0u64; 64]
+  var sink = 0u64
+
+  for (r in 0u64 until rounds) {
+    val t0 = clk.now()
+    for (k in 0u64 until iters) {
+      val n = kadEncode(wire, arena, msg)
+      val rc = kadDecode(wire.sub(0u64, n), dec)
+      sink = sink +% n +% rc +% dec.closerCount.toU64()
+    }
+    val dt = clk.now() -% t0
+    samples[r] = (dt *% 10u64) / iters
+  }
+  emitRow(out, b"kad_wire_codec", iters, wireLen, samples, rounds, sink)
+}
+
+// ---- 6. GossipSub v1.2 RPC Codec + 10k Fanout + Peer Scoring + Heartbeat --------------------
+
+private fun benchGossipSubRpcCodec(clk: &mut Clock, out: &mut Out, rounds: U64) {
+  val iters = 10_000u64
+  var arena = Bytes()
+  val topicOff = arena.len
+  arena.append(b"eth2/beacon_block/ssz_snappy")
+  val topicSpan = spanPack(topicOff, 28u64)
+
+  var fromPid = Bytes.zeros(38u64)
+  makePeerIdBytes(9u64, fromPid)
+  val fromOff = arena.len
+  arena.append(fromPid)
+  val fromSpan = spanPack(fromOff, 38u64)
+
+  val dataOff = arena.len
+  for (i in 0u64 until 256u64) { arena.push(0x5Au8) }
+  val dataSpan = spanPack(dataOff, 256u64)
+
+  val seqOff = arena.len
+  arena.append(b"\x00\x00\x00\x00\x00\x00\x00\x01")
+  val seqSpan = spanPack(seqOff, 8u64)
+
+  val sigOff = arena.len
+  for (i in 0u64 until 64u64) { arena.push(0x11u8) }
+  val sigSpan = spanPack(sigOff, 64u64)
+
+  val id1Off = arena.len
+  for (i in 0u64 until 32u64) { arena.push(0xAAu8) }
+  val id2Off = arena.len
+  for (i in 0u64 until 32u64) { arena.push(0xBBu8) }
+  val id3Off = arena.len
+  for (i in 0u64 until 32u64) { arena.push(0xCCu8) }
+  val id4Off = arena.len
+  for (i in 0u64 until 32u64) { arena.push(0xDDu8) }
+  val id5Off = arena.len
+  for (i in 0u64 until 32u64) { arena.push(0xEEu8) }
+
+  var rpc = mkGsRpc()
+  rpc.subCount = 1u32
+  rpc.subs[0] = GsSubOpt(1u8, 1u8, 1u8, 0u8, 0u32, topicSpan)
+  rpc.pubCount = 1u32
+  rpc.publish[0] = GsWireMsg(
+    GS_MSG_HAS_FROM | GS_MSG_HAS_DATA | GS_MSG_HAS_SEQNO | GS_MSG_HAS_TOPIC | GS_MSG_HAS_SIG,
+    0u32, fromSpan, dataSpan, seqSpan, topicSpan, sigSpan, 0u64
+  )
+  rpc.hasControl = 1u32
+  rpc.ihaveCount = 1u32
+  rpc.ihave[0] = GsCtrlIHave(topicSpan, 0u32, 2u32)
+  rpc.ihaveIds[0] = spanPack(id1Off, 32u64)
+  rpc.ihaveIds[1] = spanPack(id2Off, 32u64)
+  rpc.ihaveIdCount = 2u32
+  rpc.iwantCount = 1u32
+  rpc.iwant[0] = GsCtrlIWant(0u32, 1u32)
+  rpc.iwantIds[0] = spanPack(id3Off, 32u64)
+  rpc.iwantIdCount = 1u32
+  rpc.graftCount = 1u32
+  rpc.graft[0] = GsCtrlGraft(topicSpan)
+  rpc.pruneCount = 1u32
+  rpc.prune[0] = GsCtrlPrune(1u8, 0u8, 0u16, 1u16, 0u16, topicSpan, 60u64)
+  rpc.prunePeers[0] = GsPeerInfo(GS_PEER_HAS_ID, 0u32, fromSpan, 0u64)
+  rpc.prunePeerCount = 1u32
+  rpc.idontwantCount = 1u32
+  rpc.idontwant[0] = GsCtrlIDontWant(0u32, 2u32)
+  rpc.idontwantIds[0] = spanPack(id4Off, 32u64)
+  rpc.idontwantIds[1] = spanPack(id5Off, 32u64)
+  rpc.idontwantIdCount = 2u32
+
+  var wire = Bytes.zeros(2048u64)
+  val wireLen = gsEncodeRpc(wire, arena, rpc)
+  var dec = mkGsRpc()
+  var samples: Array<U64, 64> = [0u64; 64]
+  var sink = 0u64
+
+  for (r in 0u64 until rounds) {
+    val t0 = clk.now()
+    for (k in 0u64 until iters) {
+      val n = gsEncodeRpc(wire, arena, rpc)
+      val rc = gsDecodeRpc(wire.sub(0u64, n), dec)
+      sink = sink +% n +% rc +% dec.pubCount.toU64() +% dec.idontwantCount.toU64()
+    }
+    val dt = clk.now() -% t0
+    samples[r] = (dt *% 10u64) / iters
+  }
+  emitRow(out, b"gossipsub_rpc_codec", iters, wireLen, samples, rounds, sink)
+}
+
+private fun benchGossipSubEngine(clk: &mut Clock, out: &mut Out, rounds: U64) {
+  val nMsgs = 10_000u64
+  val scoreIters = 10_000u64
+  val hbIters = 1_000u64
+  val nPeers = 6u64
+
+  var samplesFanout: Array<U64, 64> = [0u64; 64]
+  var samplesScore: Array<U64, 64> = [0u64; 64]
+  var samplesHb: Array<U64, 64> = [0u64; 64]
+  var sink = 0u64
+
+  var payload = Bytes.zeros(256u64)
+  for (i in 0u64 until 256u64) { payload[i] = 0x42u8 }
+  var msgId: Array<U8, 32> = [0u8; 32]
+  var ob = mkGsOutbox()
+  var subRpc = mkGsRpc()
+  var topicName = Bytes()
+  topicName.append(b"bench-topic")
+  subRpc.subCount = 1u32
+  subRpc.subs[0] = GsSubOpt(1u8, 1u8, 1u8, 0u8, 0u32, spanPack(0u64, topicName.len))
+
+  for (r in 0u64 until rounds) {
+    var eng = mkGsEngine()
+    var cfg = gsDefaultConfig()
+    gsInit(eng, cfg, 0x1234_5678u64 +% r)
+    val tIdx = gsSubscribe(eng, topicName, 1000u64, ob)
+    for (p in 0u64 until nPeers) {
+      val _a1 = gsAddPeer(eng, p, 1u8, 1u8)
+      gsOutboxReset(ob)
+      val _a2 = gsHandleRpc(eng, p, topicName, subRpc, 1000u64, ob)
+    }
+    gsOutboxReset(ob)
+    gsHeartbeat(eng, 2000u64, ob)
+
+    // 10,000 messages: SHA-256 msg-id + seen dedup + mcache + 6-peer mesh fanout
+    var seq = r *% 100_000u64
+    val t0 = clk.now()
+    for (m in 0u64 until nMsgs) {
+      seq = seq +% 1u64
+      payload.storeLe64(0u64, seq)
+      gsDefaultMsgId(msgId, topicName, payload)
+      gsOutboxReset(ob)
+      val rc = gsPublish(eng, tIdx, msgId, 256u64, 2000u64 +% m, ob)
+      sink = sink +% rc +% ob.count.toU64()
+    }
+    val dtFanout = clk.now() -% t0
+    samplesFanout[r] = (dtFanout *% 10u64) / nMsgs
+
+    // 10,000 peer score updates + evaluations
+    val t1 = clk.now()
+    for (k in 0u64 until scoreIters) {
+      val p = k % nPeers
+      scoreSetAppScore(eng.peers[p].score, ((k & 7u64) *% SCORE_SCALE_U).truncI64())
+      val sc = scoreCompute(eng.peers[p].score, eng.cfg.peerParams, eng.topicParams, 1u64)
+      sink = sink +% sc.truncU64()
+    }
+    val dtScore = clk.now() -% t1
+    samplesScore[r] = (dtScore *% 10u64) / scoreIters
+
+    // 1,000 full GossipSub heartbeats (score decay + mesh check + lazy IHAVE + mcache shift)
+    val t2 = clk.now()
+    for (h in 0u64 until hbIters) {
+      gsOutboxReset(ob)
+      gsHeartbeat(eng, 10_000u64 +% h *% 1000u64, ob)
+      sink = sink +% ob.count.toU64()
+    }
+    val dtHb = clk.now() -% t2
+    samplesHb[r] = (dtHb *% 10u64) / hbIters
+  }
+
+  emitRow(out, b"gossipsub_10k_fanout", nMsgs, 256u64, samplesFanout, rounds, sink)
+  emitRow(out, b"gossipsub_peer_score", scoreIters, 0u64, samplesScore, rounds, sink)
+  emitRow(out, b"gossipsub_heartbeat", hbIters, 0u64, samplesHb, rounds, sink)
+}
+
+fun main(io: Io) {
+  val (out0, _err, _inp, _fs, clk0, _rng, _net, args) = io
+  var out = out0
+  var clk = clk0
+  var row = Bytes()
+  row.append(b"all")
+  var rounds = 11u64
+
+  val argc = args.len()
+  var i = 0u64
+  while (i < argc) decreases (argc - i) {
+    val a = args.bytes(i)
+    if (bytesEq(a, b"--row") && i + 1u64 < argc) {
+      row = args.bytes(i + 1u64)
+      i = i + 2u64
+    } else if (bytesEq(a, b"--rounds") && i + 1u64 < argc) {
+      rounds = cliParseU64(args.bytes(i + 1u64), 11u64)
+      if (rounds > 64u64) { rounds = 64u64 }
+      if (rounds == 0u64) { rounds = 1u64 }
+      i = i + 2u64
+    } else {
+      i = i + 1u64
+    }
+  }
+
+  val all = bytesEq(row, b"all")
+  if (all || bytesEq(row, b"noise_handshake")) {
+    benchNoiseHandshake(clk, out, rounds)
+  }
+  if (all || bytesEq(row, b"noise_aead_64")) {
+    benchNoiseAead(clk, out, b"noise_aead_64", 64u64, 50_000u64, rounds)
+  }
+  if (all || bytesEq(row, b"noise_aead_1k")) {
+    benchNoiseAead(clk, out, b"noise_aead_1k", 1024u64, 20_000u64, rounds)
+  }
+  if (all || bytesEq(row, b"noise_aead_16k")) {
+    benchNoiseAead(clk, out, b"noise_aead_16k", 16384u64, 5_000u64, rounds)
+  }
+  if (all || bytesEq(row, b"noise_aead_64k")) {
+    benchNoiseAead(clk, out, b"noise_aead_64k", 65519u64, 1_000u64, rounds)
+  }
+  if (all || bytesEq(row, b"yamux_mux_demux")) {
+    benchYamuxMuxDemux(clk, out, rounds)
+  }
+  if (all || bytesEq(row, b"multiaddr_codec")) {
+    benchMultiaddr(clk, out, rounds)
+  }
+  if (all || bytesEq(row, b"peerid_ed25519")) {
+    benchPeerId(clk, out, rounds)
+  }
+  if (all || bytesEq(row, b"kad_routing")) {
+    benchKadRouting(clk, out, rounds)
+  }
+  if (all || bytesEq(row, b"kad_codec")) {
+    benchKadCodec(clk, out, rounds)
+  }
+  if (all || bytesEq(row, b"gossipsub_rpc_codec")) {
+    benchGossipSubRpcCodec(clk, out, rounds)
+  }
+  if (all || bytesEq(row, b"gossipsub_engine")) {
+    benchGossipSubEngine(clk, out, rounds)
+  }
+}

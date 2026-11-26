@@ -1,0 +1,230 @@
+package libp2p
+
+// Shared libp2p error encoding and strict canonical unsigned LEB128 varints (<= 63 bits,
+// max 9 bytes, rejecting non-minimal/overlong encodings and >9-byte DoS bombs per
+// multiformats/unsigned-varint).
+
+// ---- Shared Error Convention ----------------------------------------------------------------
+
+const LP_ERR_BIT: U64     = 0x8000_0000_0000_0000u64
+const LP_POS_MASK: U64    = 0x0000_FFFF_FFFF_FFFFu64
+
+const LP_OK: U64          = 0u64
+const LP_E_TRUNCATED: U64 = 1u64   // input truncated / incomplete
+const LP_E_OVERLONG: U64  = 2u64   // non-minimal varint or > 9 bytes / > 63 bits
+const LP_E_SPACE: U64     = 3u64   // output buffer too small
+const LP_E_ARG: U64       = 4u64   // bad argument or invalid state
+const LP_E_FORMAT: U64    = 5u64   // malformed wire format / syntax / UTF-8 / Base58
+const LP_E_LIMIT: U64     = 6u64   // DoS cap exceeded (length bomb, too many streams/items)
+const LP_E_PROTO: U64     = 7u64   // protocol violation (wrong version, bad stream ID, etc.)
+const LP_E_AUTH: U64      = 8u64   // AEAD tag / Ed25519 signature / X.509 identity failed
+const LP_E_FLOW: U64      = 9u64   // flow-control window overflow / underflow
+const LP_E_NA: U64        = 10u64  // multistream-select protocol not supported (/na)
+const LP_E_CLOSED: U64    = 11u64  // stream or session closed / reset / GoAway
+const LP_E_AGAIN: U64     = 12u64  // need more input bytes (incomplete frame)
+
+inline fun lpErr(code: U64, detail: U64): U64 =
+  LP_ERR_BIT | ((code & 0x7FFFu64) << 48) | (detail & LP_POS_MASK)
+
+inline fun lpIsErr(r: U64): Bool = r >= LP_ERR_BIT
+
+inline fun lpErrCode(r: U64): U64 =
+  if (r >= LP_ERR_BIT) { (r >> 48) & 0x7FFFu64 } else { 0u64 }
+
+inline fun lpErrDetail(r: U64): U64 = r & LP_POS_MASK
+
+// ---- Unsigned LEB128 Varint (<= 63 bits, max 9 bytes, minimal canonical) --------------------
+
+const UVARINT_MAX: U64       = 0x7FFF_FFFF_FFFF_FFFFu64
+const UVARINT_MAX_BYTES: U64 = 9u64
+
+// Encoded byte length of `v` (1..9), or 0 if `v > UVARINT_MAX` (bit 63 set).
+fun uvarintLen(v: U64): U64 =
+  if (v > UVARINT_MAX) { 0u64 }
+  else if (v < 0x80u64) { 1u64 }
+  else if (v < 0x4000u64) { 2u64 }
+  else if (v < 0x20_0000u64) { 3u64 }
+  else if (v < 0x1000_0000u64) { 4u64 }
+  else if (v < 0x0008_0000_0000u64) { 5u64 }
+  else if (v < 0x0400_0000_0000u64) { 6u64 }
+  else if (v < 0x0002_0000_0000_0000u64) { 7u64 }
+  else if (v < 0x0100_0000_0000_0000u64) { 8u64 }
+  else { 9u64 }
+
+// Encode `v <= UVARINT_MAX` at `dst[off..]`. Returns `off + written`, or `lpErr`.
+fun uvarintEncode(dst: &mut Bytes, off: U64, v: U64): U64 {
+  if (v > UVARINT_MAX) { return lpErr(LP_E_OVERLONG, off) }
+  val need = uvarintLen(v)
+  if (off > dst.len || need > dst.len - off) { return lpErr(LP_E_SPACE, off) }
+  var x = v
+  var p = off
+  for (i in 0u64 until 9u64) {
+    if (i < need) {
+      val b = if (i +% 1u64 < need) { (x & 0x7Fu64) | 0x80u64 } else { x & 0x7Fu64 }
+      if (p < dst.len) { dst[p] = b.truncU8() }
+      x = x >> 7
+      p = p +% 1u64
+    }
+  }
+  off +% need
+}
+
+// Decode a canonical unsigned varint at `src[off..]`.
+// Returns `(value, nextOff)` on success, or `(lpErr(code, off), off)` on error.
+// Rejects:
+//   - truncated inputs (LP_E_AGAIN)
+//   - > 9 bytes / > 63 bits (LP_E_OVERLONG)
+//   - non-minimal encodings with trailing zero byte when len > 1 (LP_E_OVERLONG)
+fun uvarintDecode(src: &Bytes, off: U64): (U64, U64) {
+  if (off >= src.len) { return (lpErr(LP_E_AGAIN, off), off) }
+  var acc = 0u64
+  for (i in 0u64 until 9u64) {
+    if (off > src.len || i >= src.len - off) { return (lpErr(LP_E_AGAIN, off), off) }
+    val b = src[off + i].toU64()
+    val lo = b & 0x7Fu64
+    val sh = (i *% 7u64) & 63u64
+    if ((b & 0x80u64) == 0u64) {
+      if (i > 0u64 && lo == 0u64) { return (lpErr(LP_E_OVERLONG, off), off) }
+      return (acc | (lo << sh), off + i + 1u64)
+    }
+    if (i == 8u64) { return (lpErr(LP_E_OVERLONG, off), off) }
+    acc = acc | (lo << sh)
+  }
+  (lpErr(LP_E_OVERLONG, off), off)
+}
+
+// ---- Length-Prefixed Framing (<uvarint len><payload>) ---------------------------------------
+
+// Encode `uvarint(payload.len) || payload` at `dst[off..]`, enforcing `payload.len <= maxLen`.
+// Returns `nextOff` or `lpErr`.
+fun lpFrameEncode(dst: &mut Bytes, off: U64, payload: &Bytes, maxLen: U64): U64 {
+  if (payload.len > maxLen || payload.len > UVARINT_MAX) { return lpErr(LP_E_LIMIT, payload.len) }
+  val p = uvarintEncode(dst, off, payload.len)
+  if (lpIsErr(p)) { return p }
+  if (p > dst.len || payload.len > dst.len - p) { return lpErr(LP_E_SPACE, off) }
+  if (payload.len > 0u64) {
+    dst.sub(p, payload.len).copyFrom(payload)
+  }
+  p + payload.len
+}
+
+// Decode `<uvarint len><payload>` at `src[off..]`, enforcing `len <= maxLen`.
+// Returns `(payloadOff, payloadLen, nextOff)`. On error, `lpIsErr(payloadOff)` is true.
+fun lpFrameDecode(src: &Bytes, off: U64, maxLen: U64): (U64, U64, U64) {
+  val (len, p) = uvarintDecode(src, off)
+  if (lpIsErr(len)) { return (len, 0u64, off) }
+  if (len > maxLen) { return (lpErr(LP_E_LIMIT, off), 0u64, off) }
+  if (p > src.len || len > src.len - p) { return (lpErr(LP_E_AGAIN, off), 0u64, off) }
+  (p, len, p + len)
+}
+
+// ---- Pure Word-Level Model & Kernel Laws (`clever prove`) -----------------------------------
+
+// Pure 9-byte canonical varint encoder into `(lo8, b8, len)` for formal verification.
+fun uvarintEncodeModel(v: U64): (U64, U64, U64) {
+  val n = uvarintLen(v)
+  if (n == 0u64) { return (0u64, 0u64, 0u64) }
+  val b0 = (v & 0x7Fu64) | (if (n > 1u64) { 0x80u64 } else { 0u64 })
+  val b1 = if (n >= 2u64) { ((v >> 7) & 0x7Fu64) | (if (n > 2u64) { 0x80u64 } else { 0u64 }) } else { 0u64 }
+  val b2 = if (n >= 3u64) { ((v >> 14) & 0x7Fu64) | (if (n > 3u64) { 0x80u64 } else { 0u64 }) } else { 0u64 }
+  val b3 = if (n >= 4u64) { ((v >> 21) & 0x7Fu64) | (if (n > 4u64) { 0x80u64 } else { 0u64 }) } else { 0u64 }
+  val b4 = if (n >= 5u64) { ((v >> 28) & 0x7Fu64) | (if (n > 5u64) { 0x80u64 } else { 0u64 }) } else { 0u64 }
+  val b5 = if (n >= 6u64) { ((v >> 35) & 0x7Fu64) | (if (n > 6u64) { 0x80u64 } else { 0u64 }) } else { 0u64 }
+  val b6 = if (n >= 7u64) { ((v >> 42) & 0x7Fu64) | (if (n > 7u64) { 0x80u64 } else { 0u64 }) } else { 0u64 }
+  val b7 = if (n >= 8u64) { ((v >> 49) & 0x7Fu64) | (if (n > 8u64) { 0x80u64 } else { 0u64 }) } else { 0u64 }
+  val b8 = if (n == 9u64) { (v >> 56) & 0x7Fu64 } else { 0u64 }
+  val lo = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+  (lo, b8, n)
+}
+
+// Pure 9-byte canonical varint decoder from `(lo8, b8)` -> `(value_or_err, consumed_len)`.
+fun uvarintDecodeModel(lo: U64, b8: U64): (U64, U64) {
+  val d0 = lo & 0xFFu64
+  if ((d0 & 0x80u64) == 0u64) { return (d0, 1u64) }
+  val a0 = d0 & 0x7Fu64
+  val d1 = (lo >> 8) & 0xFFu64
+  if ((d1 & 0x80u64) == 0u64) {
+    return if (d1 == 0u64) { (lpErr(LP_E_OVERLONG, 0u64), 0u64) } else { (a0 | (d1 << 7), 2u64) }
+  }
+  val a1 = a0 | ((d1 & 0x7Fu64) << 7)
+  val d2 = (lo >> 16) & 0xFFu64
+  if ((d2 & 0x80u64) == 0u64) {
+    return if (d2 == 0u64) { (lpErr(LP_E_OVERLONG, 0u64), 0u64) } else { (a1 | (d2 << 14), 3u64) }
+  }
+  val a2 = a1 | ((d2 & 0x7Fu64) << 14)
+  val d3 = (lo >> 24) & 0xFFu64
+  if ((d3 & 0x80u64) == 0u64) {
+    return if (d3 == 0u64) { (lpErr(LP_E_OVERLONG, 0u64), 0u64) } else { (a2 | (d3 << 21), 4u64) }
+  }
+  val a3 = a2 | ((d3 & 0x7Fu64) << 21)
+  val d4 = (lo >> 32) & 0xFFu64
+  if ((d4 & 0x80u64) == 0u64) {
+    return if (d4 == 0u64) { (lpErr(LP_E_OVERLONG, 0u64), 0u64) } else { (a3 | (d4 << 28), 5u64) }
+  }
+  val a4 = a3 | ((d4 & 0x7Fu64) << 28)
+  val d5 = (lo >> 40) & 0xFFu64
+  if ((d5 & 0x80u64) == 0u64) {
+    return if (d5 == 0u64) { (lpErr(LP_E_OVERLONG, 0u64), 0u64) } else { (a4 | (d5 << 35), 6u64) }
+  }
+  val a5 = a4 | ((d5 & 0x7Fu64) << 35)
+  val d6 = (lo >> 48) & 0xFFu64
+  if ((d6 & 0x80u64) == 0u64) {
+    return if (d6 == 0u64) { (lpErr(LP_E_OVERLONG, 0u64), 0u64) } else { (a5 | (d6 << 42), 7u64) }
+  }
+  val a6 = a5 | ((d6 & 0x7Fu64) << 42)
+  val d7 = (lo >> 56) & 0xFFu64
+  if ((d7 & 0x80u64) == 0u64) {
+    return if (d7 == 0u64) { (lpErr(LP_E_OVERLONG, 0u64), 0u64) } else { (a6 | (d7 << 49), 8u64) }
+  }
+  val a7 = a6 | ((d7 & 0x7Fu64) << 49)
+  val d8 = b8 & 0xFFu64
+  if ((d8 & 0x80u64) != 0u64 || d8 == 0u64) { (lpErr(LP_E_OVERLONG, 0u64), 0u64) }
+  else { (a7 | (d8 << 56), 9u64) }
+}
+
+// Law 1: Every valid <=63-bit value has encoded length in [1, 9], and >UVARINT_MAX has length 0.
+law uvarint_len_bounds(v: U64):
+  (v <= UVARINT_MAX && uvarintLen(v) >= 1u64 && uvarintLen(v) <= 9u64) ||
+  (v > UVARINT_MAX && uvarintLen(v) == 0u64)
+  proof by bv
+
+// Law 2: Exact encode -> decode round-trip for every 63-bit integer.
+private fun uvarintRoundTripOk(v: U64): Bool {
+  if (v > UVARINT_MAX) { return true }
+  val (lo, b8, n) = uvarintEncodeModel(v)
+  val (dv, dn) = uvarintDecodeModel(lo, b8)
+  dv == v && dn == n && !lpIsErr(dv)
+}
+law uvarint_roundtrip(v: U64): uvarintRoundTripOk(v)
+  proof by
+    simp
+    bv
+
+// Law 3: Every accepted decoding has minimal length == uvarintLen(value) and value <= UVARINT_MAX.
+private fun uvarintCanonicalOk(lo: U64, b8: U64): Bool {
+  val (dv, dn) = uvarintDecodeModel(lo, b8)
+  if (lpIsErr(dv)) { dn == 0u64 && lpErrCode(dv) == LP_E_OVERLONG }
+  else { dv <= UVARINT_MAX && dn >= 1u64 && dn <= 9u64 && dn == uvarintLen(dv) }
+}
+law uvarint_decode_canonical(lo: U64, b8: U64): uvarintCanonicalOk(lo, b8)
+  proof by
+    simp
+    bv
+
+// Law 4: A 10-byte / >63-bit DoS bomb (all 9 bytes have continuation bit set) is ALWAYS rejected.
+private fun uvarintRejectsTenByteBomb(lo: U64, b8: U64): Bool {
+  val cont8 = 0x8080_8080_8080_8080u64
+  val (dv, dn) = uvarintDecodeModel(lo | cont8, b8 | 0x80u64)
+  lpIsErr(dv) && lpErrCode(dv) == LP_E_OVERLONG && dn == 0u64
+}
+law uvarint_rejects_bomb(lo: U64, b8: U64): uvarintRejectsTenByteBomb(lo, b8)
+  proof by
+    simp
+    bv
+
+// Law 5: Error round-trip (code and detail preserved, never collides with values <= UVARINT_MAX).
+law lp_err_roundtrip(code: U64, detail: U64):
+  lpIsErr(lpErr(code, detail)) &&
+  lpErrCode(lpErr(code, detail)) == (code & 0x7FFFu64) &&
+  lpErrDetail(lpErr(code, detail)) == (detail & LP_POS_MASK)
+  proof by bv

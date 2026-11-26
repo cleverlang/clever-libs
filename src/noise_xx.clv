@@ -1,0 +1,621 @@
+package libp2p
+
+import crypto.{x25519, x25519_base}
+import tls13.{aeadSeal, aeadOpen, hmac, sha256Pub, ed25519PublicKey, ed25519Sign, ed25519Verify}
+import proto.{ld64, rdVar, skipValue, tagVal, tagLen, tagOk, tagField, tagWire, isError, WT_LEN, putTag, putVar, putSpanLong}
+
+// libp2p Noise XX (`Noise_XX_25519_ChaChaPoly_SHA256`) per Noise Protocol Framework Rev 34
+// and libp2p Noise specification:
+//   - Exact InitializeSymmetric, MixHash, MixKey (HKDF-SHA256), EncryptAndHash, DecryptAndHash, Split
+//   - Exact libp2p NoiseHandshakePayload Protobuf (identity_key, identity_sig over
+//     "noise-libp2p-static-key:" || static_pub, skipping optional extensions)
+//   - All private keys, DH shared secrets, chaining key, and AEAD cipher keys are `Secret<U8>`
+//   - 2-byte big-endian length-prefixed framing (max 65535 bytes ciphertext / 65519 bytes plaintext)
+
+const NOISE_MAX_FRAME: U64     = 65535u64
+const NOISE_TAG_LEN: U64       = 16u64
+const NOISE_MAX_PLAINTEXT: U64 = 65519u64
+const NOISE_MAX_PAYLOAD: U64   = 512u64
+const NOISE_NONCE_MAX: U64     = 0xFFFF_FFFF_FFFF_FFFFu64
+
+const NOISE_ROLE_INITIATOR: U64 = 0u64
+const NOISE_ROLE_RESPONDER: U64 = 1u64
+
+const NOISE_PH_INIT: U64      = 0u64
+const NOISE_PH_MSG1: U64      = 1u64
+const NOISE_PH_MSG2: U64      = 2u64
+const NOISE_PH_MSG3: U64      = 3u64
+const NOISE_PH_TRANSPORT: U64 = 4u64
+const NOISE_PH_FAILED: U64    = 5u64
+
+// "Noise_XX_25519_ChaChaPoly_SHA256" (exact 32 bytes == HASHLEN)
+private const NOISE_PROTO_NAME: Array<U8, 32> = [
+  78u8, 111u8, 105u8, 115u8, 101u8, 95u8, 88u8, 88u8,
+  95u8, 50u8, 53u8, 53u8, 49u8, 57u8, 95u8, 67u8,
+  104u8, 97u8, 67u8, 104u8, 97u8, 80u8, 111u8, 108u8,
+  121u8, 95u8, 83u8, 72u8, 65u8, 50u8, 53u8, 54u8
+]
+
+// "noise-libp2p-static-key:" (24 bytes)
+private const NOISE_SIG_PREFIX: Array<U8, 24> = [
+  110u8, 111u8, 105u8, 115u8, 101u8, 45u8, 108u8, 105u8,
+  98u8, 112u8, 50u8, 112u8, 45u8, 115u8, 116u8, 97u8,
+  116u8, 105u8, 99u8, 45u8, 107u8, 101u8, 121u8, 58u8
+]
+
+data NoiseState(
+  val role: U64,
+  val phase: U64,
+  val hasKey: Bool,
+  val hsNonce: U64,
+  val txNonce: U64,
+  val rxNonce: U64,
+  val h: Array<U8, 32>,
+  val ck: Array<Secret<U8>, 32>,
+  val k: Array<Secret<U8>, 32>,
+  val txKey: Array<Secret<U8>, 32>,
+  val rxKey: Array<Secret<U8>, 32>,
+  val idSeed: Array<Secret<U8>, 32>,
+  val idPub: Array<U8, 32>,
+  val sPriv: Array<Secret<U8>, 32>,
+  val sPub: Array<U8, 32>,
+  val ePriv: Array<Secret<U8>, 32>,
+  val ePub: Array<U8, 32>,
+  val rsPub: Array<U8, 32>,
+  val rePub: Array<U8, 32>,
+  val remotePeer: PeerId
+)
+
+fun noiseEmpty(): NoiseState =
+  NoiseState(
+    NOISE_ROLE_INITIATOR, NOISE_PH_INIT, false, 0u64, 0u64, 0u64,
+    [0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32],
+    [0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32],
+    [0u8; 32], [0u8; 32], peerIdZero()
+  )
+
+// ---- Noise Rev 34 Primitives ----------------------------------------------------------------
+
+// Noise Nonce: 4 zero bytes || little-endian 64-bit counter (12 bytes).
+private fun noiseMakeNonce(n: U64): Array<U8, 12> {
+  var nonce: Array<U8, 12> = [0u8; 12]
+  nonce.storeLe64(4u64, n)
+  nonce
+}
+
+// Noise MixHash: h = SHA-256(h || inp).
+private fun noiseMixHash(h: &mut Array<U8, 32>, inp: &Bytes) {
+  var next: Array<U8, 32> = [0u8; 32]
+  sha256Pub(next, h, inp)
+  for (i in 0u64 until 32u64) { h[i] = next[i] }
+}
+
+// Noise HKDF(ck, ikm, 2) over Secret<U8> (zero declassifies):
+//   temp_key = HMAC-SHA256(ck, ikm)
+//   out1     = HMAC-SHA256(temp_key, 0x01)
+//   out2     = HMAC-SHA256(temp_key, out1 || 0x02)
+private fun noiseHkdf2(
+  ck: &Array<Secret<U8>, 32>,
+  ikm: &Slice<Secret<U8>>,
+  out1: &mut Array<Secret<U8>, 32>,
+  out2: &mut Array<Secret<U8>, 32>
+) {
+  var tempKey: Array<Secret<U8>, 32> = [0u8; 32]
+  hmac(tempKey, ck.sub(0u64, 32u64), ikm)
+  val b1: Array<Secret<U8>, 1> = [1u8]
+  hmac(out1, tempKey.sub(0u64, 32u64), b1.sub(0u64, 1u64))
+  var in2: Array<Secret<U8>, 33> = [0u8; 33]
+  for (i in 0u64 until 32u64) { in2[i] = out1[i] }
+  in2[32] = 2u8
+  hmac(out2, tempKey.sub(0u64, 32u64), in2.sub(0u64, 33u64))
+}
+
+// Constant-time X25519 DH + RFC 7748 all-zero output check (only 1-bit validity verdict declassified).
+private fun noiseDh(out: &mut Array<Secret<U8>, 32>, priv: &Array<Secret<U8>, 32>, pub: &Array<U8, 32>): Bool {
+  var u: Array<Secret<U8>, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) { u[i] = pub[i] }
+  x25519(out, priv, u)
+  var acc: Secret<U8> = 0u8
+  for (i in 0u64 until 32u64) { acc = acc | out[i] }
+  !declassify(acc == 0u8)
+}
+
+// ---- libp2p NoiseHandshakePayload Protobuf --------------------------------------------------
+
+// Build libp2p NoiseHandshakePayload:
+//   field 1 (bytes): identity_key = 36-byte crypto.pb.PublicKey (Ed25519)
+//   field 2 (bytes): identity_sig = 64-byte Ed25519 sig over "noise-libp2p-static-key:" || static_pub
+// Returns payload byte length (104 bytes) or lpErr.
+private fun noiseBuildPayload(
+  idSeed: &Array<Secret<U8>, 32>,
+  idPub: &Array<U8, 32>,
+  staticPub: &Array<U8, 32>,
+  out: &mut Array<U8, 256>
+): U64 {
+  var idKeyBuf: Array<U8, 36> = [0u8; 36]
+  val r = peerIdPubKeyProtoEncode(idPub, idKeyBuf, 0u64)
+  if (lpIsErr(r) || r != 36u64) { return lpErr(LP_E_FORMAT, 0u64) }
+  var sigMsg: Array<U8, 56> = [0u8; 56]
+  for (i in 0u64 until 24u64) { sigMsg[i] = NOISE_SIG_PREFIX[i] }
+  for (i in 0u64 until 32u64) { sigMsg[24u64 + i] = staticPub[i] }
+  var sig: Array<U8, 64> = [0u8; 64]
+  ed25519Sign(sig, idSeed, idPub, sigMsg)
+
+  // Encode NoiseHandshakePayload directly (104 bytes: 0x0A 0x24 <36B> 0x12 0x40 <64B>)
+  out[0] = 0x0Au8 // field 1 (identity_key), WT_LEN
+  out[1] = 36u8
+  out.sub(2u64, 36u64).copyFrom(idKeyBuf)
+  out[38] = 0x12u8 // field 2 (identity_sig), WT_LEN
+  out[39] = 64u8
+  out.sub(40u64, 64u64).copyFrom(sig)
+  104u64
+}
+
+// Parse & verify libp2p NoiseHandshakePayload against remote static X25519 public key.
+// Skips optional field 4 (`extensions`) or unknown fields safely.
+private fun noiseVerifyPayload(
+  payload: &Bytes,
+  remoteStaticPub: &Array<U8, 32>,
+  outPeer: &mut PeerId
+): U64 {
+  if (payload.len == 0u64 || payload.len > NOISE_MAX_PAYLOAD) {
+    return lpErr(LP_E_FORMAT, payload.len)
+  }
+  var hasKey = false
+  var keyOff = 0u64
+  var keyLen = 0u64
+  var hasSig = false
+  var sigOff = 0u64
+  var sigLen = 0u64
+  var p = 0u64
+  val end = payload.len
+  while (p < end) decreases (end - p) {
+    val w = ld64(payload, p)
+    val t1 = w & 0xFFu64
+    val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
+    val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
+    if (tl == 0u64 || !tagOk(tag)) { return lpErr(LP_E_FORMAT, p) }
+    val q = p +% (tl & 7u64)
+    if (q <= p || q > end) { return lpErr(LP_E_TRUNCATED, p) }
+    val field = tagField(tag)
+    val wt = tagWire(tag)
+    if (field == 1u64 && wt == WT_LEN) {
+      val (n, np) = rdVar(payload, q, ld64(payload, q))
+      if (np <= p || np > end || n > end - np) { return lpErr(LP_E_TRUNCATED, q) }
+      val nextP = np + n
+      if (nextP <= p || nextP > end) { return lpErr(LP_E_FORMAT, q) }
+      hasKey = true
+      keyOff = np
+      keyLen = n
+      p = nextP
+    } else if (field == 2u64 && wt == WT_LEN) {
+      val (n, np) = rdVar(payload, q, ld64(payload, q))
+      if (np <= p || np > end || n > end - np) { return lpErr(LP_E_TRUNCATED, q) }
+      val nextP = np + n
+      if (nextP <= p || nextP > end) { return lpErr(LP_E_FORMAT, q) }
+      hasSig = true
+      sigOff = np
+      sigLen = n
+      p = nextP
+    } else {
+      val np = skipValue(payload, q, end, wt)
+      if (isError(np) || np <= p || np > end) { return lpErr(LP_E_FORMAT, q) }
+      p = np
+    }
+  }
+  if (!hasKey || !hasSig || sigLen != 64u64) { return lpErr(LP_E_AUTH, 0u64) }
+  if (keyOff > payload.len || keyLen > payload.len - keyOff) { return lpErr(LP_E_TRUNCATED, keyOff) }
+  if (sigOff > payload.len || 64u64 > payload.len - sigOff) { return lpErr(LP_E_TRUNCATED, sigOff) }
+  var remoteEdPub: Array<U8, 32> = [0u8; 32]
+  val dr = peerIdPubKeyProtoDecode(payload.sub(keyOff, keyLen), remoteEdPub)
+  if (lpIsErr(dr)) { return lpErr(LP_E_AUTH, 0u64) }
+  var sig: Array<U8, 64> = [0u8; 64]
+  for (i in 0u64 until 64u64) { sig[i] = payload[sigOff + i] }
+  var sigMsg: Array<U8, 56> = [0u8; 56]
+  for (i in 0u64 until 24u64) { sigMsg[i] = NOISE_SIG_PREFIX[i] }
+  for (i in 0u64 until 32u64) { sigMsg[24u64 + i] = remoteStaticPub[i] }
+  if (!ed25519Verify(remoteEdPub, sig, sigMsg)) {
+    return lpErr(LP_E_AUTH, 1u64)
+  }
+  outPeer = peerIdFromEd25519Pub(remoteEdPub)
+  LP_OK
+}
+
+// ---- Handshake Initialization ---------------------------------------------------------------
+
+// Initialize Noise_XX_25519_ChaChaPoly_SHA256 handshake state.
+// `idSeed`: 32-byte secret Ed25519 identity seed
+// `staticPriv`: 32-byte secret X25519 static private key
+// `ephPriv`: 32-byte secret X25519 ephemeral private key
+fun noiseInit(
+  st: &mut NoiseState,
+  role: U64,
+  idSeed: &Array<Secret<U8>, 32>,
+  staticPriv: &Array<Secret<U8>, 32>,
+  ephPriv: &Array<Secret<U8>, 32>
+) {
+  var h: Array<U8, 32> = [0u8; 32]
+  var ck: Array<Secret<U8>, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) {
+    h[i] = NOISE_PROTO_NAME[i]
+    ck[i] = NOISE_PROTO_NAME[i]
+  }
+  // Initialize calls MixHash(prologue = "")
+  val empty: Array<U8, 0> = []
+  noiseMixHash(h, empty)
+
+  var idPub: Array<U8, 32> = [0u8; 32]
+  ed25519PublicKey(idPub, idSeed)
+  var sPub: Array<U8, 32> = [0u8; 32]
+  x25519_base(sPub, staticPriv)
+  var ePub: Array<U8, 32> = [0u8; 32]
+  x25519_base(ePub, ephPriv)
+
+  var idS: Array<Secret<U8>, 32> = [0u8; 32]
+  var sP: Array<Secret<U8>, 32> = [0u8; 32]
+  var eP: Array<Secret<U8>, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) {
+    idS[i] = idSeed[i]
+    sP[i] = staticPriv[i]
+    eP[i] = ephPriv[i]
+  }
+  val startPhase = if (role == NOISE_ROLE_INITIATOR) { NOISE_PH_MSG1 } else { NOISE_PH_MSG1 }
+  st = NoiseState(
+    role, startPhase, false, 0u64, 0u64, 0u64,
+    h, ck, [0u8; 32], [0u8; 32], [0u8; 32],
+    idS, idPub, sP, sPub, eP, ePub,
+    [0u8; 32], [0u8; 32], peerIdZero()
+  )
+}
+
+fun noiseIsComplete(st: &NoiseState): Bool = st.phase == NOISE_PH_TRANSPORT
+
+fun noiseRemotePeerId(st: &NoiseState): PeerId = st.remotePeer
+
+// ---- Handshake Write / Read (2-byte BE length-prefixed frames) ------------------------------
+
+private fun putBe16(out: &mut Bytes, off: U64, v: U64): U64 {
+  if (off > out.len || 2u64 > out.len - off) { return lpErr(LP_E_SPACE, off) }
+  out[off] = ((v >> 8) & 0xFFu64).truncU8()
+  out[off + 1u64] = (v & 0xFFu64).truncU8()
+  off + 2u64
+}
+
+private fun encryptAndHash(
+  k: &Array<Secret<U8>, 32>,
+  hasKey: Bool,
+  nonce: &mut U64,
+  h: &mut Array<U8, 32>,
+  pt: &Bytes,
+  out: &mut Bytes,
+  off: U64
+): U64 {
+  if (!hasKey) {
+    if (off > out.len || pt.len > out.len - off) { return lpErr(LP_E_SPACE, off) }
+    if (pt.len > 0u64) { out.sub(off, pt.len).copyFrom(pt) }
+    noiseMixHash(h, pt)
+    return off + pt.len
+  }
+  if (nonce == NOISE_NONCE_MAX) { return lpErr(LP_E_LIMIT, off) }
+  val total = pt.len +% NOISE_TAG_LEN
+  if (total < pt.len || off > out.len || total > out.len - off) { return lpErr(LP_E_SPACE, off) }
+  val nv = noiseMakeNonce(nonce)
+  var tag: Array<U8, 16> = [0u8; 16]
+  aeadSeal(out.sub(off, pt.len), tag, k, nv, h, pt)
+  out.sub(off + pt.len, 16u64).copyFrom(tag)
+  nonce = nonce +% 1u64
+  noiseMixHash(h, out.sub(off, total))
+  off + total
+}
+
+private fun decryptAndHash(
+  k: &Array<Secret<U8>, 32>,
+  hasKey: Bool,
+  nonce: &mut U64,
+  h: &mut Array<U8, 32>,
+  ct: &Bytes,
+  outPt: &mut Bytes
+): U64 {
+  if (!hasKey) {
+    if (ct.len > outPt.len) { return lpErr(LP_E_SPACE, ct.len) }
+    if (ct.len > 0u64) { outPt.sub(0u64, ct.len).copyFrom(ct) }
+    noiseMixHash(h, ct)
+    return ct.len
+  }
+  if (nonce == NOISE_NONCE_MAX) { return lpErr(LP_E_LIMIT, 0u64) }
+  if (ct.len < NOISE_TAG_LEN) { return lpErr(LP_E_AUTH, 0u64) }
+  val ptLen = ct.len - NOISE_TAG_LEN
+  if (ptLen > outPt.len) { return lpErr(LP_E_SPACE, ptLen) }
+  val nv = noiseMakeNonce(nonce)
+  var tag: Array<U8, 16> = [0u8; 16]
+  for (i in 0u64 until 16u64) { tag[i] = ct[ptLen + i] }
+  if (!aeadOpen(outPt.sub(0u64, ptLen), tag, k, nv, h, ct.sub(0u64, ptLen))) {
+    return lpErr(LP_E_AUTH, 0u64)
+  }
+  nonce = nonce +% 1u64
+  noiseMixHash(h, ct)
+  ptLen
+}
+
+// Write the next Noise XX handshake message (with 2-byte BE length prefix) into `out[off..]`.
+//   - Initiator in MSG1: writes `-> e` (empty payload)
+//   - Responder in MSG2: writes `<- e, ee, s, es` + libp2p payload
+//   - Initiator in MSG3: writes `-> s, se` + libp2p payload, then Split() -> TRANSPORT
+// Returns `nextOff` or `lpErr`.
+fun noiseWriteMessage(st: &mut NoiseState, out: &mut Bytes, off: U64): U64 {
+  var h = st.h
+  var ck = st.ck
+  var k = st.k
+  var hasKey = st.hasKey
+  var n = st.hsNonce
+  var txKey = st.txKey
+  var rxKey = st.rxKey
+
+  if (st.role == NOISE_ROLE_INITIATOR && st.phase == NOISE_PH_MSG1) {
+    // Message 1: -> e (32B e_pub, empty payload -> frame length = 32)
+    val p0 = putBe16(out, off, 32u64)
+    if (lpIsErr(p0)) { return p0 }
+    if (p0 > out.len || 32u64 > out.len - p0) { return lpErr(LP_E_SPACE, off) }
+    out.sub(p0, 32u64).copyFrom(st.ePub)
+    noiseMixHash(h, st.ePub)
+    val empty: Array<U8, 0> = []
+    val p1 = encryptAndHash(k, hasKey, n, h, empty, out, p0 + 32u64)
+    if (lpIsErr(p1)) { return p1 }
+    st = NoiseState(
+      st.role, NOISE_PH_MSG2, hasKey, n, 0u64, 0u64,
+      h, ck, k, txKey, rxKey,
+      st.idSeed, st.idPub, st.sPriv, st.sPub, st.ePriv, st.ePub,
+      st.rsPub, st.rePub, st.remotePeer
+    )
+    return p1
+  }
+
+  if (st.role == NOISE_ROLE_RESPONDER && st.phase == NOISE_PH_MSG2) {
+    // Message 2: <- e, ee, s, es + payload
+    var payload: Array<U8, 256> = [0u8; 256]
+    val payLen = noiseBuildPayload(st.idSeed, st.idPub, st.sPub, payload)
+    if (lpIsErr(payLen) || payLen > 256u64) { return payLen }
+    val msgLen = 32u64 + 48u64 + payLen + NOISE_TAG_LEN
+    val p0 = putBe16(out, off, msgLen)
+    if (lpIsErr(p0)) { return p0 }
+    if (p0 > out.len || msgLen > out.len - p0) { return lpErr(LP_E_SPACE, off) }
+    // e
+    out.sub(p0, 32u64).copyFrom(st.ePub)
+    noiseMixHash(h, st.ePub)
+    // ee = DH(e_priv, re_pub)
+    var dhEe: Array<Secret<U8>, 32> = [0u8; 32]
+    if (!noiseDh(dhEe, st.ePriv, st.rePub)) { return lpErr(LP_E_AUTH, 0u64) }
+    var ck1: Array<Secret<U8>, 32> = [0u8; 32]
+    var k1: Array<Secret<U8>, 32> = [0u8; 32]
+    noiseHkdf2(ck, dhEe.sub(0u64, 32u64), ck1, k1)
+    ck = ck1; k = k1; hasKey = true; n = 0u64
+    // s (encrypted with k1, nonce 0)
+    val p1 = encryptAndHash(k, hasKey, n, h, st.sPub, out, p0 + 32u64)
+    if (lpIsErr(p1)) { return p1 }
+    // es = DH(s_priv, re_pub)
+    var dhEs: Array<Secret<U8>, 32> = [0u8; 32]
+    if (!noiseDh(dhEs, st.sPriv, st.rePub)) { return lpErr(LP_E_AUTH, 1u64) }
+    var ck2: Array<Secret<U8>, 32> = [0u8; 32]
+    var k2: Array<Secret<U8>, 32> = [0u8; 32]
+    noiseHkdf2(ck, dhEs.sub(0u64, 32u64), ck2, k2)
+    ck = ck2; k = k2; hasKey = true; n = 0u64
+    // payload (encrypted with k2, nonce 0)
+    val p2 = encryptAndHash(k, hasKey, n, h, payload.sub(0u64, payLen), out, p1)
+    if (lpIsErr(p2)) { return p2 }
+    st = NoiseState(
+      st.role, NOISE_PH_MSG3, hasKey, n, 0u64, 0u64,
+      h, ck, k, txKey, rxKey,
+      st.idSeed, st.idPub, st.sPriv, st.sPub, st.ePriv, st.ePub,
+      st.rsPub, st.rePub, st.remotePeer
+    )
+    return p2
+  }
+
+  if (st.role == NOISE_ROLE_INITIATOR && st.phase == NOISE_PH_MSG3) {
+    // Message 3: -> s, se + payload, then Split()
+    var payload: Array<U8, 256> = [0u8; 256]
+    val payLen = noiseBuildPayload(st.idSeed, st.idPub, st.sPub, payload)
+    if (lpIsErr(payLen) || payLen > 256u64) { return payLen }
+    val msgLen = 48u64 + payLen + NOISE_TAG_LEN
+    val p0 = putBe16(out, off, msgLen)
+    if (lpIsErr(p0)) { return p0 }
+    if (p0 > out.len || msgLen > out.len - p0) { return lpErr(LP_E_SPACE, off) }
+    // s
+    val p1 = encryptAndHash(k, hasKey, n, h, st.sPub, out, p0)
+    if (lpIsErr(p1)) { return p1 }
+    // se = DH(s_priv, re_pub)
+    var dhSe: Array<Secret<U8>, 32> = [0u8; 32]
+    if (!noiseDh(dhSe, st.sPriv, st.rePub)) { return lpErr(LP_E_AUTH, 2u64) }
+    var ck3: Array<Secret<U8>, 32> = [0u8; 32]
+    var k3: Array<Secret<U8>, 32> = [0u8; 32]
+    noiseHkdf2(ck, dhSe.sub(0u64, 32u64), ck3, k3)
+    ck = ck3; k = k3; hasKey = true; n = 0u64
+    // payload
+    val p2 = encryptAndHash(k, hasKey, n, h, payload.sub(0u64, payLen), out, p1)
+    if (lpIsErr(p2)) { return p2 }
+    // Split(): (k1, k2) = HKDF(ck, "", 2); Initiator tx=k1, rx=k2
+    val emptySec: Array<Secret<U8>, 0> = []
+    var kOut1: Array<Secret<U8>, 32> = [0u8; 32]
+    var kOut2: Array<Secret<U8>, 32> = [0u8; 32]
+    noiseHkdf2(ck, emptySec.sub(0u64, 0u64), kOut1, kOut2)
+    val zero32: Array<Secret<U8>, 32> = [0u8; 32]
+    st = NoiseState(
+      st.role, NOISE_PH_TRANSPORT, true, 0u64, 0u64, 0u64,
+      h, zero32, zero32, kOut1, kOut2,
+      st.idSeed, st.idPub, st.sPriv, st.sPub, zero32, st.ePub,
+      st.rsPub, st.rePub, st.remotePeer
+    )
+    return p2
+  }
+
+  lpErr(LP_E_ARG, st.phase)
+}
+
+// Read the next Noise XX handshake message (with 2-byte BE length prefix) from `src[off..]`.
+// Returns `nextOff` or `lpErr` (`LP_E_AGAIN` if incomplete frame, `LP_E_AUTH` on MAC/sig failure).
+fun noiseReadMessage(st: &mut NoiseState, src: &Bytes, off: U64): U64 {
+  if (off > src.len || 2u64 > src.len - off) { return lpErr(LP_E_AGAIN, off) }
+  val msgLen = (src[off].toU64() << 8) | src[off + 1u64].toU64()
+  val bodyOff = off + 2u64
+  if (msgLen > src.len - bodyOff) { return lpErr(LP_E_AGAIN, off) }
+
+  var h = st.h
+  var ck = st.ck
+  var k = st.k
+  var hasKey = st.hasKey
+  var n = st.hsNonce
+  var rePub = st.rePub
+  var rsPub = st.rsPub
+  var remotePeer = st.remotePeer
+
+  if (st.role == NOISE_ROLE_RESPONDER && st.phase == NOISE_PH_MSG1) {
+    // Message 1: -> e (+ optional unencrypted payload, empty in libp2p)
+    if (msgLen < 32u64 || msgLen > 32u64 + NOISE_MAX_PAYLOAD) { return lpErr(LP_E_FORMAT, off) }
+    for (i in 0u64 until 32u64) { rePub[i] = src[bodyOff + i] }
+    noiseMixHash(h, rePub)
+    var payBuf: Array<U8, 512> = [0u8; 512]
+    val pr = decryptAndHash(k, hasKey, n, h, src.sub(bodyOff + 32u64, msgLen - 32u64), payBuf)
+    if (lpIsErr(pr)) { return pr }
+    st = NoiseState(
+      st.role, NOISE_PH_MSG2, hasKey, n, 0u64, 0u64,
+      h, ck, k, st.txKey, st.rxKey,
+      st.idSeed, st.idPub, st.sPriv, st.sPub, st.ePriv, st.ePub,
+      rsPub, rePub, remotePeer
+    )
+    return bodyOff + msgLen
+  }
+
+  if (st.role == NOISE_ROLE_INITIATOR && st.phase == NOISE_PH_MSG2) {
+    // Message 2: <- e (32B), ee, s (48B), es, payload (>= 16B)
+    if (msgLen < 32u64 + 48u64 + NOISE_TAG_LEN || msgLen > 32u64 + 48u64 + NOISE_TAG_LEN + NOISE_MAX_PAYLOAD) {
+      return lpErr(LP_E_FORMAT, off)
+    }
+    for (i in 0u64 until 32u64) { rePub[i] = src[bodyOff + i] }
+    noiseMixHash(h, rePub)
+    // ee = DH(e_priv, re_pub)
+    var dhEe: Array<Secret<U8>, 32> = [0u8; 32]
+    if (!noiseDh(dhEe, st.ePriv, rePub)) { return lpErr(LP_E_AUTH, 0u64) }
+    var ck1: Array<Secret<U8>, 32> = [0u8; 32]
+    var k1: Array<Secret<U8>, 32> = [0u8; 32]
+    noiseHkdf2(ck, dhEe.sub(0u64, 32u64), ck1, k1)
+    ck = ck1; k = k1; hasKey = true; n = 0u64
+    // s (48B -> 32B rsPub)
+    val sr = decryptAndHash(k, hasKey, n, h, src.sub(bodyOff + 32u64, 48u64), rsPub)
+    if (lpIsErr(sr) || sr != 32u64) { return lpErr(LP_E_AUTH, 1u64) }
+    // es = DH(e_priv, rs_pub)
+    var dhEs: Array<Secret<U8>, 32> = [0u8; 32]
+    if (!noiseDh(dhEs, st.ePriv, rsPub)) { return lpErr(LP_E_AUTH, 2u64) }
+    var ck2: Array<Secret<U8>, 32> = [0u8; 32]
+    var k2: Array<Secret<U8>, 32> = [0u8; 32]
+    noiseHkdf2(ck, dhEs.sub(0u64, 32u64), ck2, k2)
+    ck = ck2; k = k2; hasKey = true; n = 0u64
+    // payload
+    var payBuf: Array<U8, 512> = [0u8; 512]
+    val payCtLen = msgLen - 80u64
+    val payLen = decryptAndHash(k, hasKey, n, h, src.sub(bodyOff + 80u64, payCtLen), payBuf)
+    if (lpIsErr(payLen) || payLen > 512u64) { return lpErr(LP_E_AUTH, 3u64) }
+    val vr = noiseVerifyPayload(payBuf.sub(0u64, payLen), rsPub, remotePeer)
+    if (lpIsErr(vr)) { return vr }
+    st = NoiseState(
+      st.role, NOISE_PH_MSG3, hasKey, n, 0u64, 0u64,
+      h, ck, k, st.txKey, st.rxKey,
+      st.idSeed, st.idPub, st.sPriv, st.sPub, st.ePriv, st.ePub,
+      rsPub, rePub, remotePeer
+    )
+    return bodyOff + msgLen
+  }
+
+  if (st.role == NOISE_ROLE_RESPONDER && st.phase == NOISE_PH_MSG3) {
+    // Message 3: -> s (48B), se, payload (>= 16B), then Split()
+    if (msgLen < 48u64 + NOISE_TAG_LEN || msgLen > 48u64 + NOISE_TAG_LEN + NOISE_MAX_PAYLOAD) {
+      return lpErr(LP_E_FORMAT, off)
+    }
+    // s
+    val sr = decryptAndHash(k, hasKey, n, h, src.sub(bodyOff, 48u64), rsPub)
+    if (lpIsErr(sr) || sr != 32u64) { return lpErr(LP_E_AUTH, 4u64) }
+    // se = DH(e_priv, rs_pub)
+    var dhSe: Array<Secret<U8>, 32> = [0u8; 32]
+    if (!noiseDh(dhSe, st.ePriv, rsPub)) { return lpErr(LP_E_AUTH, 5u64) }
+    var ck3: Array<Secret<U8>, 32> = [0u8; 32]
+    var k3: Array<Secret<U8>, 32> = [0u8; 32]
+    noiseHkdf2(ck, dhSe.sub(0u64, 32u64), ck3, k3)
+    ck = ck3; k = k3; hasKey = true; n = 0u64
+    // payload
+    var payBuf: Array<U8, 512> = [0u8; 512]
+    val payCtLen = msgLen - 48u64
+    val payLen = decryptAndHash(k, hasKey, n, h, src.sub(bodyOff + 48u64, payCtLen), payBuf)
+    if (lpIsErr(payLen) || payLen > 512u64) { return lpErr(LP_E_AUTH, 6u64) }
+    val vr = noiseVerifyPayload(payBuf.sub(0u64, payLen), rsPub, remotePeer)
+    if (lpIsErr(vr)) { return vr }
+    // Split(): (k1, k2) = HKDF(ck, "", 2); Responder rx=k1, tx=k2
+    val emptySec: Array<Secret<U8>, 0> = []
+    var kOut1: Array<Secret<U8>, 32> = [0u8; 32]
+    var kOut2: Array<Secret<U8>, 32> = [0u8; 32]
+    noiseHkdf2(ck, emptySec.sub(0u64, 0u64), kOut1, kOut2)
+    val zero32: Array<Secret<U8>, 32> = [0u8; 32]
+    st = NoiseState(
+      st.role, NOISE_PH_TRANSPORT, true, 0u64, 0u64, 0u64,
+      h, zero32, zero32, kOut2, kOut1,
+      st.idSeed, st.idPub, st.sPriv, st.sPub, zero32, st.ePub,
+      rsPub, rePub, remotePeer
+    )
+    return bodyOff + msgLen
+  }
+
+  lpErr(LP_E_ARG, st.phase)
+}
+
+// ---- Transport Encryption / Decryption (u16 BE length-prefixed, max 65535B) -----------------
+
+// Encrypt plaintext (`<= 65519` bytes) into a framed Noise transport message at `out[off..]`.
+// Returns `nextOff` (`off + 2 + pt.len + 16`) or `lpErr`.
+fun noiseEncryptFrame(st: &mut NoiseState, pt: &Bytes, out: &mut Bytes, off: U64): U64 {
+  if (st.phase != NOISE_PH_TRANSPORT) { return lpErr(LP_E_ARG, st.phase) }
+  if (pt.len > NOISE_MAX_PLAINTEXT) { return lpErr(LP_E_LIMIT, pt.len) }
+  if (st.txNonce == NOISE_NONCE_MAX) { return lpErr(LP_E_LIMIT, off) }
+  val frameLen = pt.len + NOISE_TAG_LEN
+  val p0 = putBe16(out, off, frameLen)
+  if (lpIsErr(p0)) { return p0 }
+  if (p0 > out.len || frameLen > out.len - p0) { return lpErr(LP_E_SPACE, off) }
+  val nv = noiseMakeNonce(st.txNonce)
+  val emptyAad: Array<U8, 0> = []
+  var tag: Array<U8, 16> = [0u8; 16]
+  aeadSeal(out.sub(p0, pt.len), tag, st.txKey, nv, emptyAad, pt)
+  out.sub(p0 + pt.len, 16u64).copyFrom(tag)
+  st = NoiseState(
+    st.role, st.phase, st.hasKey, st.hsNonce, st.txNonce +% 1u64, st.rxNonce,
+    st.h, st.ck, st.k, st.txKey, st.rxKey,
+    st.idSeed, st.idPub, st.sPriv, st.sPub, st.ePriv, st.ePub,
+    st.rsPub, st.rePub, st.remotePeer
+  )
+  p0 + frameLen
+}
+
+// Decrypt a framed Noise transport message at `src[off..]` into `out[outOff..]`.
+// Returns `(ptLen_or_err, nextSrcOff)`.
+// Note: Does NOT advance `rxNonce` on auth failure!
+fun noiseDecryptFrame(st: &mut NoiseState, src: &Bytes, off: U64, out: &mut Bytes, outOff: U64): (U64, U64) {
+  if (st.phase != NOISE_PH_TRANSPORT) { return (lpErr(LP_E_ARG, st.phase), off) }
+  if (st.rxNonce == NOISE_NONCE_MAX) { return (lpErr(LP_E_LIMIT, off), off) }
+  if (off > src.len || 2u64 > src.len - off) { return (lpErr(LP_E_AGAIN, off), off) }
+  val frameLen = (src[off].toU64() << 8) | src[off + 1u64].toU64()
+  val bodyOff = off + 2u64
+  if (frameLen < NOISE_TAG_LEN) { return (lpErr(LP_E_FORMAT, off), off) }
+  if (frameLen > src.len - bodyOff) { return (lpErr(LP_E_AGAIN, off), off) }
+  val ptLen = frameLen - NOISE_TAG_LEN
+  if (outOff > out.len || ptLen > out.len - outOff) { return (lpErr(LP_E_SPACE, outOff), off) }
+  val nv = noiseMakeNonce(st.rxNonce)
+  val emptyAad: Array<U8, 0> = []
+  var tag: Array<U8, 16> = [0u8; 16]
+  for (i in 0u64 until 16u64) { tag[i] = src[bodyOff + ptLen + i] }
+  if (!aeadOpen(out.sub(outOff, ptLen), tag, st.rxKey, nv, emptyAad, src.sub(bodyOff, ptLen))) {
+    return (lpErr(LP_E_AUTH, off), off)
+  }
+  st = NoiseState(
+    st.role, st.phase, st.hasKey, st.hsNonce, st.txNonce, st.rxNonce +% 1u64,
+    st.h, st.ck, st.k, st.txKey, st.rxKey,
+    st.idSeed, st.idPub, st.sPriv, st.sPub, st.ePriv, st.ePub,
+    st.rsPub, st.rePub, st.remotePeer
+  )
+  (ptLen, bodyOff + frameLen)
+}

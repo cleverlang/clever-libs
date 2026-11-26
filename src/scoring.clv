@@ -1,0 +1,435 @@
+package libp2p
+
+// GossipSub v1.1 Peer Scoring Engine — deterministic fixed-point integer arithmetic.
+//
+// Scale: SCORE_SCALE = 1_000_000 (1.0 == 1_000_000i64).
+// All values are clamped to [-SCORE_LIMIT, +SCORE_LIMIT] where SCORE_LIMIT = 1_000_000_000_000i64
+// (10^12 = 1_000_000.000000 score units). Every arithmetic primitive is overflow-free under
+// @noabort(strict) without floating-point non-determinism or 128-bit division helpers.
+
+const SCORE_SCALE: I64 = 1_000_000i64
+const SCORE_SCALE_U: U64 = 1_000_000u64
+const SCORE_LIMIT: I64 = 1_000_000_000_000i64      // +1_000_000.0
+const SCORE_LIMIT_U: U64 = 1_000_000_000_000u64
+const SCORE_NEG_LIMIT: I64 = -1_000_000_000_000i64 // -1_000_000.0
+
+// Max topics tracked per peer in fixed-size scoring state (matches GossipSub engine).
+const SCORE_MAX_TOPICS: U64 = 16u64
+
+// ---- Overflow-safe fixed-point primitives ---------------------------------------------------
+
+// Clamp any I64 into [-SCORE_LIMIT, +SCORE_LIMIT].
+inline fun scoreClamp(x: I64): I64 =
+  if (x > SCORE_LIMIT) { SCORE_LIMIT }
+  else if (x < SCORE_NEG_LIMIT) { SCORE_NEG_LIMIT }
+  else { x }
+
+// Clamp any I64 into [0, SCORE_LIMIT].
+inline fun scoreClampNonNeg(x: I64): I64 =
+  if (x <= 0i64) { 0i64 }
+  else if (x > SCORE_LIMIT) { SCORE_LIMIT }
+  else { x }
+
+// Magnitude of a clamped value (always <= SCORE_LIMIT_U).
+inline fun scoreAbsClamped(x: I64): U64 {
+  val c = scoreClamp(x)
+  if (c < 0i64) { (0i64 -% c).truncU64() } else { c.truncU64() }
+}
+
+// Saturating addition in [-SCORE_LIMIT, +SCORE_LIMIT].
+// Clamping inputs first guarantees c1 + c2 in [-2*10^12, +2*10^12], well within I64.
+fun scoreSatAdd(a: I64, b: I64): I64 {
+  val ca = scoreClamp(a)
+  val cb = scoreClamp(b)
+  scoreClamp(ca +% cb)
+}
+
+// Saturating subtraction in [-SCORE_LIMIT, +SCORE_LIMIT].
+fun scoreSatSub(a: I64, b: I64): I64 {
+  val ca = scoreClamp(a)
+  val cb = scoreClamp(b)
+  scoreClamp(ca -% cb)
+}
+
+// Fixed-point multiply: trunc((clamp(a) * clamp(b)) / SCORE_SCALE), clamped to [-SCORE_LIMIT, +SCORE_LIMIT].
+// Exact via base-10^6 decomposition: all intermediates stay <= 1.000003 * 10^18 < 2^63, zero overflow, zero U128 div.
+fun scoreMul(a: I64, b: I64): I64 {
+  val ca = scoreClamp(a)
+  val cb = scoreClamp(b)
+  val neg = (ca < 0i64) != (cb < 0i64)
+  val ua = if (ca < 0i64) { (0i64 -% ca).truncU64() } else { ca.truncU64() }
+  val ub = if (cb < 0i64) { (0i64 -% cb).truncU64() } else { cb.truncU64() }
+  // ua, ub <= 10^12 => aq, bq <= 10^6 and ar, br < 10^6
+  val aq = ua / SCORE_SCALE_U
+  val ar = ua % SCORE_SCALE_U
+  val bq = ub / SCORE_SCALE_U
+  val br = ub % SCORE_SCALE_U
+  val hi = aq *% bq
+  // If hi >= 1_000_000 (so hi * 10^6 >= 10^12 = SCORE_LIMIT_U), result saturates immediately.
+  if (hi >= SCORE_SCALE_U) {
+    return if (neg) { SCORE_NEG_LIMIT } else { SCORE_LIMIT }
+  }
+  val t0 = hi *% SCORE_SCALE_U
+  val t1 = aq *% br
+  val t2 = ar *% bq
+  val t3 = (ar *% br) / SCORE_SCALE_U
+  val mag = t0 +% t1 +% t2 +% t3
+  val clamped = if (mag > SCORE_LIMIT_U) { SCORE_LIMIT_U } else { mag }
+  if (neg) { 0i64 -% clamped.truncI64() } else { clamped.truncI64() }
+}
+
+// Fixed-point square: scoreMul(x, x), always in [0, SCORE_LIMIT].
+inline fun scoreSquare(x: I64): I64 = scoreMul(x, x)
+
+// Fixed-point decay: value = scoreMul(value, decayFactor); if |value| < decayToZero => 0.
+fun scoreDecay(v: I64, decayFactor: I64, decayToZero: I64): I64 {
+  val df = if (decayFactor <= 0i64) { 0i64 }
+           else if (decayFactor > SCORE_SCALE) { SCORE_SCALE }
+           else { decayFactor }
+  val nv = scoreMul(v, df)
+  val dz = scoreClampNonNeg(decayToZero)
+  val mag = scoreAbsClamped(nv)
+  if (mag < dz.truncU64()) { 0i64 } else { nv }
+}
+
+// ---- Scoring Parameters (GossipSub v1.1 Spec) -----------------------------------------------
+
+data TopicScoreParams(
+  val topicWeight: I64,                        // w_t (scaled)
+  // P1: Time in Mesh
+  val timeInMeshWeight: I64,                   // w_1 (scaled, >= 0)
+  val timeInMeshQuantumMs: U64,                // quantum in ms (> 0)
+  val timeInMeshCap: I64,                      // cap on P1 (scaled, >= 0)
+  // P2: First Message Deliveries
+  val firstMessageDeliveriesWeight: I64,       // w_2 (scaled, >= 0)
+  val firstMessageDeliveriesDecay: I64,        // decay in [0, SCORE_SCALE]
+  val firstMessageDeliveriesCap: I64,          // cap on P2 (scaled, >= 0)
+  // P3: Mesh Message Delivery Rate
+  val meshMessageDeliveriesWeight: I64,        // w_3 (scaled, <= 0)
+  val meshMessageDeliveriesDecay: I64,         // decay in [0, SCORE_SCALE]
+  val meshMessageDeliveriesCap: I64,           // cap on counter (scaled, >= 0)
+  val meshMessageDeliveriesThreshold: I64,     // threshold (scaled, >= 0)
+  val meshMessageDeliveriesWindowMs: U64,      // delivery window in ms
+  val meshMessageDeliveriesActivationMs: U64,  // activation delay in ms
+  // P3b: Mesh Message Delivery Failures
+  val meshFailurePenaltyWeight: I64,           // w_3b (scaled, <= 0)
+  val meshFailurePenaltyDecay: I64,            // decay in [0, SCORE_SCALE]
+  // P4: Invalid Messages
+  val invalidMessageDeliveriesWeight: I64,     // w_4 (scaled, <= 0)
+  val invalidMessageDeliveriesDecay: I64       // decay in [0, SCORE_SCALE]
+)
+
+data PeerScoreParams(
+  val topicScoreCap: I64,                      // > 0 caps sum of weighted topic scores
+  val appSpecificWeight: I64,                  // w_5 (scaled)
+  val ipColocationFactorWeight: I64,           // w_6 (scaled, <= 0)
+  val ipColocationFactorThreshold: U64,        // integer peer count threshold
+  val behaviourPenaltyWeight: I64,             // w_7 (scaled, <= 0)
+  val behaviourPenaltyThreshold: I64,          // threshold (scaled, >= 0)
+  val behaviourPenaltyDecay: I64,              // decay in [0, SCORE_SCALE]
+  val decayToZero: I64                         // clamp to 0 when |counter| < decayToZero
+)
+
+data PeerScoreThresholds(
+  val gossipThreshold: I64,                    // below => do not emit/accept gossip
+  val publishThreshold: I64,                   // below => do not publish messages to peer
+  val graylistThreshold: I64,                  // below => ignore all RPCs from peer
+  val acceptPXThreshold: I64,                  // below => ignore PX peers in PRUNE
+  val opportunisticGraftThreshold: I64         // median mesh score below => opportunistic graft
+)
+
+// Default sensible GossipSub v1.1 parameters (all scaled by SCORE_SCALE = 1_000_000).
+fun scoreDefaultTopicParams(): TopicScoreParams = TopicScoreParams(
+  1_000_000i64,   // topicWeight = 1.0
+  10_000i64,      // timeInMeshWeight = 0.01
+  1000u64,        // timeInMeshQuantumMs = 1000ms (1s)
+  3_600_000_000i64, // timeInMeshCap = 3600.0 (1 hour)
+  1_000_000i64,   // firstMessageDeliveriesWeight = 1.0
+  900_000i64,     // firstMessageDeliveriesDecay = 0.9
+  100_000_000i64, // firstMessageDeliveriesCap = 100.0
+  -1_000_000i64,  // meshMessageDeliveriesWeight = -1.0
+  900_000i64,     // meshMessageDeliveriesDecay = 0.9
+  100_000_000i64, // meshMessageDeliveriesCap = 100.0
+  20_000_000i64,  // meshMessageDeliveriesThreshold = 20.0
+  10u64,          // meshMessageDeliveriesWindowMs = 10ms
+  60_000u64,      // meshMessageDeliveriesActivationMs = 60s
+  -1_000_000i64,  // meshFailurePenaltyWeight = -1.0
+  900_000i64,     // meshFailurePenaltyDecay = 0.9
+  -100_000_000i64,// invalidMessageDeliveriesWeight = -100.0
+  900_000i64      // invalidMessageDeliveriesDecay = 0.9
+)
+
+fun scoreDefaultPeerParams(): PeerScoreParams = PeerScoreParams(
+  50_000_000i64,  // topicScoreCap = 50.0
+  1_000_000i64,   // appSpecificWeight = 1.0
+  -10_000_000i64, // ipColocationFactorWeight = -10.0
+  1u64,           // ipColocationFactorThreshold = 1
+  -10_000_000i64, // behaviourPenaltyWeight = -10.0
+  0i64,           // behaviourPenaltyThreshold = 0.0
+  900_000i64,     // behaviourPenaltyDecay = 0.9
+  10_000i64       // decayToZero = 0.01
+)
+
+fun scoreDefaultThresholds(): PeerScoreThresholds = PeerScoreThresholds(
+  -10_000_000i64, // gossipThreshold = -10.0
+  -50_000_000i64, // publishThreshold = -50.0
+  -80_000_000i64, // graylistThreshold = -80.0
+  10_000_000i64,  // acceptPXThreshold = +10.0
+  5_000_000i64    // opportunisticGraftThreshold = +5.0
+)
+
+// ---- Per-Peer / Per-Topic Counters ----------------------------------------------------------
+
+data TopicPeerCounters(
+  val active: U8,                // 1 if tracking this topic for this peer
+  val inMesh: U8,                // 1 if peer is currently in mesh for this topic
+  val pad0: U16,
+  val pad1: U32,
+  val graftTimeMs: U64,          // timestamp when peer was grafted into mesh
+  val meshTimeMs: U64,           // elapsed time in mesh (updated on tick)
+  val firstMessageDeliveries: I64,
+  val meshMessageDeliveries: I64,
+  val meshFailurePenalty: I64,
+  val invalidMessageDeliveries: I64
+)
+
+data PeerScoreState(
+  val appSpecificScore: I64,     // P5 raw value (scaled)
+  val behaviourPenalty: I64,     // P7 counter (scaled, >= 0)
+  val peersOnSameIp: U64,        // IP colocation count (>= 1)
+  val cachedScore: I64,          // last computed total score (scaled)
+  val topics: Array<TopicPeerCounters, 16>
+)
+
+fun topicCountersZero(): TopicPeerCounters = TopicPeerCounters(
+  0u8, 0u8, 0u16, 0u32, 0u64, 0u64, 0i64, 0i64, 0i64, 0i64
+)
+
+fun peerScoreStateNew(): PeerScoreState = PeerScoreState(
+  0i64, 0i64, 1u64, 0i64, [topicCountersZero(); 16]
+)
+
+fun peerScoreStateReset(st: &mut PeerScoreState) {
+  st.appSpecificScore = 0i64
+  st.behaviourPenalty = 0i64
+  st.peersOnSameIp = 1u64
+  st.cachedScore = 0i64
+  for (t in 0u64 until SCORE_MAX_TOPICS) {
+    st.topics[t] = topicCountersZero()
+  }
+}
+
+// ---- Individual Term Evaluators (pure functions, ideal for `clever prove`) ------------------
+
+// P1: Time in mesh = min(meshTimeMs * SCORE_SCALE / quantumMs, timeInMeshCap)
+fun scoreCalcP1(inMesh: U8, meshTimeMs: U64, quantumMs: U64, cap: I64): I64 {
+  if (inMesh == 0u8 || quantumMs == 0u64) { return 0i64 }
+  val c = scoreClampNonNeg(cap)
+  // Avoid overflow on meshTimeMs * SCORE_SCALE_U by splitting quotient + remainder
+  val q = meshTimeMs / quantumMs
+  val r = meshTimeMs % quantumMs
+  // Cap q at SCORE_LIMIT_U / SCORE_SCALE_U = 1_000_000
+  val maxQ = SCORE_LIMIT_U / SCORE_SCALE_U
+  if (q >= maxQ) { return c }
+  val frac = if (r <= SCORE_LIMIT_U / SCORE_SCALE_U) {
+    (r *% SCORE_SCALE_U) / quantumMs
+  } else {
+    // r < quantumMs; if quantumMs is huge, scale safely
+    val qScaled = quantumMs / SCORE_SCALE_U
+    if (qScaled == 0u64) { 0u64 } else { r / qScaled }
+  }
+  val total = q *% SCORE_SCALE_U +% frac
+  val v = if (total > SCORE_LIMIT_U) { SCORE_LIMIT } else { total.truncI64() }
+  if (v > c) { c } else { v }
+}
+
+// P2: First message deliveries (already capped at firstMessageDeliveriesCap)
+fun scoreCalcP2(deliveries: I64, cap: I64): I64 {
+  val d = scoreClampNonNeg(deliveries)
+  val c = scoreClampNonNeg(cap)
+  if (d > c) { c } else { d }
+}
+
+// P3: Mesh message delivery deficit squared (0 if not in mesh or not yet activated or deliveries >= threshold)
+fun scoreCalcP3(inMesh: U8, meshTimeMs: U64, activationMs: U64, deliveries: I64, threshold: I64): I64 {
+  if (inMesh == 0u8 || meshTimeMs < activationMs) { return 0i64 }
+  val th = scoreClampNonNeg(threshold)
+  val d = scoreClampNonNeg(deliveries)
+  if (d >= th) { return 0i64 }
+  val deficit = scoreSatSub(th, d)
+  scoreSquare(deficit)
+}
+
+// P3b: Mesh failure penalty counter (non-negative, weighted by negative w_3b)
+inline fun scoreCalcP3b(failurePenalty: I64): I64 = scoreClampNonNeg(failurePenalty)
+
+// P4: Invalid message deliveries squared (non-negative, weighted by negative w_4)
+fun scoreCalcP4(invalidDeliveries: I64): I64 {
+  val inv = scoreClampNonNeg(invalidDeliveries)
+  scoreSquare(inv)
+}
+
+// P6: IP colocation factor = (peersOnSameIp - threshold)^2 if peersOnSameIp > threshold else 0 (scaled)
+fun scoreCalcP6(peersOnSameIp: U64, threshold: U64): I64 {
+  if (peersOnSameIp <= threshold) { return 0i64 }
+  val excess = peersOnSameIp - threshold
+  val cappedExcess = if (excess > 1_000_000u64) { 1_000_000u64 } else { excess }
+  val scaled = (cappedExcess *% SCORE_SCALE_U).truncI64()
+  scoreSquare(scaled)
+}
+
+// P7: Behavioural penalty = (penalty - threshold)^2 if penalty > threshold else 0
+fun scoreCalcP7(penalty: I64, threshold: I64): I64 {
+  val p = scoreClampNonNeg(penalty)
+  val th = scoreClampNonNeg(threshold)
+  if (p <= th) { return 0i64 }
+  val excess = scoreSatSub(p, th)
+  scoreSquare(excess)
+}
+
+// Evaluate weighted score contribution of one topic.
+fun scoreEvalTopic(c: &TopicPeerCounters, tp: &TopicScoreParams): I64 {
+  if (c.active == 0u8) { return 0i64 }
+  val p1 = scoreCalcP1(c.inMesh, c.meshTimeMs, tp.timeInMeshQuantumMs, tp.timeInMeshCap)
+  val p2 = scoreCalcP2(c.firstMessageDeliveries, tp.firstMessageDeliveriesCap)
+  val p3 = scoreCalcP3(c.inMesh, c.meshTimeMs, tp.meshMessageDeliveriesActivationMs,
+                       c.meshMessageDeliveries, tp.meshMessageDeliveriesThreshold)
+  val p3b = scoreCalcP3b(c.meshFailurePenalty)
+  val p4 = scoreCalcP4(c.invalidMessageDeliveries)
+
+  var tScore = scoreMul(p1, tp.timeInMeshWeight)
+  tScore = scoreSatAdd(tScore, scoreMul(p2, tp.firstMessageDeliveriesWeight))
+  tScore = scoreSatAdd(tScore, scoreMul(p3, tp.meshMessageDeliveriesWeight))
+  tScore = scoreSatAdd(tScore, scoreMul(p3b, tp.meshFailurePenaltyWeight))
+  tScore = scoreSatAdd(tScore, scoreMul(p4, tp.invalidMessageDeliveriesWeight))
+  scoreMul(tScore, tp.topicWeight)
+}
+
+// Evaluate complete GossipSub v1.1 peer score across all topics + P5 + P6 + P7.
+fun scoreCompute(
+  st: &PeerScoreState,
+  pp: &PeerScoreParams,
+  topicParams: &Array<TopicScoreParams, 16>,
+  topicCount: U64
+): I64 {
+  val n = if (topicCount > SCORE_MAX_TOPICS) { SCORE_MAX_TOPICS } else { topicCount }
+  var topicSum = 0i64
+  for (i in 0u64 until n) {
+    topicSum = scoreSatAdd(topicSum, scoreEvalTopic(st.topics[i], topicParams[i]))
+  }
+  if (pp.topicScoreCap > 0i64 && topicSum > pp.topicScoreCap) {
+    topicSum = scoreClamp(pp.topicScoreCap)
+  }
+  val p5 = scoreMul(st.appSpecificScore, pp.appSpecificWeight)
+  val p6 = scoreMul(scoreCalcP6(st.peersOnSameIp, pp.ipColocationFactorThreshold), pp.ipColocationFactorWeight)
+  val p7 = scoreMul(scoreCalcP7(st.behaviourPenalty, pp.behaviourPenaltyThreshold), pp.behaviourPenaltyWeight)
+  var total = scoreSatAdd(topicSum, p5)
+  total = scoreSatAdd(total, p6)
+  total = scoreSatAdd(total, p7)
+  total
+}
+
+// ---- Counter Mutators -----------------------------------------------------------------------
+
+fun scoreOnGraft(st: &mut PeerScoreState, topicIdx: U64, nowMs: U64) {
+  if (topicIdx >= SCORE_MAX_TOPICS) { return }
+  st.topics[topicIdx].active = 1u8
+  st.topics[topicIdx].inMesh = 1u8
+  st.topics[topicIdx].graftTimeMs = nowMs
+  st.topics[topicIdx].meshTimeMs = 0u64
+}
+
+// Called on PRUNE / mesh leave: applies P3b mesh failure penalty if mesh delivery was active and below threshold.
+fun scoreOnPrune(st: &mut PeerScoreState, topicIdx: U64, tp: &TopicScoreParams) {
+  if (topicIdx >= SCORE_MAX_TOPICS) { return }
+  val c = st.topics[topicIdx]
+  if (c.inMesh != 0u8 && c.meshTimeMs >= tp.meshMessageDeliveriesActivationMs) {
+    val th = scoreClampNonNeg(tp.meshMessageDeliveriesThreshold)
+    val d = scoreClampNonNeg(c.meshMessageDeliveries)
+    if (d < th) {
+      val deficit = scoreSatSub(th, d)
+      val pen = scoreSquare(deficit)
+      st.topics[topicIdx].meshFailurePenalty = scoreSatAdd(c.meshFailurePenalty, pen)
+    }
+  }
+  st.topics[topicIdx].inMesh = 0u8
+  st.topics[topicIdx].meshTimeMs = 0u64
+}
+
+fun scoreOnFirstDelivery(st: &mut PeerScoreState, topicIdx: U64, tp: &TopicScoreParams) {
+  if (topicIdx >= SCORE_MAX_TOPICS) { return }
+  st.topics[topicIdx].active = 1u8
+  val cap2 = scoreClampNonNeg(tp.firstMessageDeliveriesCap)
+  val nf = scoreSatAdd(st.topics[topicIdx].firstMessageDeliveries, SCORE_SCALE)
+  st.topics[topicIdx].firstMessageDeliveries = if (nf > cap2) { cap2 } else { nf }
+  if (st.topics[topicIdx].inMesh != 0u8) {
+    val cap3 = scoreClampNonNeg(tp.meshMessageDeliveriesCap)
+    val nm = scoreSatAdd(st.topics[topicIdx].meshMessageDeliveries, SCORE_SCALE)
+    st.topics[topicIdx].meshMessageDeliveries = if (nm > cap3) { cap3 } else { nm }
+  }
+}
+
+// Duplicate delivery within meshMessageDeliveriesWindowMs still counts toward P3 mesh delivery rate.
+fun scoreOnDuplicateDelivery(st: &mut PeerScoreState, topicIdx: U64, elapsedSinceFirstMs: U64, tp: &TopicScoreParams) {
+  if (topicIdx >= SCORE_MAX_TOPICS) { return }
+  if (st.topics[topicIdx].inMesh != 0u8 && elapsedSinceFirstMs <= tp.meshMessageDeliveriesWindowMs) {
+    val cap3 = scoreClampNonNeg(tp.meshMessageDeliveriesCap)
+    val nm = scoreSatAdd(st.topics[topicIdx].meshMessageDeliveries, SCORE_SCALE)
+    st.topics[topicIdx].meshMessageDeliveries = if (nm > cap3) { cap3 } else { nm }
+  }
+}
+
+fun scoreOnInvalidMessage(st: &mut PeerScoreState, topicIdx: U64) {
+  if (topicIdx >= SCORE_MAX_TOPICS) { return }
+  st.topics[topicIdx].active = 1u8
+  st.topics[topicIdx].invalidMessageDeliveries = scoreSatAdd(st.topics[topicIdx].invalidMessageDeliveries, SCORE_SCALE)
+}
+
+fun scoreAddBehaviourPenalty(st: &mut PeerScoreState, delta: I64) {
+  val d = scoreClampNonNeg(delta)
+  st.behaviourPenalty = scoreSatAdd(st.behaviourPenalty, d)
+}
+
+fun scoreSetAppScore(st: &mut PeerScoreState, appScore: I64) {
+  st.appSpecificScore = scoreClamp(appScore)
+}
+
+fun scoreSetIpColocation(st: &mut PeerScoreState, count: U64) {
+  st.peersOnSameIp = if (count == 0u64) { 1u64 } else { count }
+}
+
+// Periodic decay tick: updates P1 meshTimeMs, decays P2, P3, P3b, P4, P7, and refreshes cachedScore.
+fun scoreDecayTick(
+  st: &mut PeerScoreState,
+  nowMs: U64,
+  pp: &PeerScoreParams,
+  topicParams: &Array<TopicScoreParams, 16>,
+  topicCount: U64
+): I64 {
+  val n = if (topicCount > SCORE_MAX_TOPICS) { SCORE_MAX_TOPICS } else { topicCount }
+  for (i in 0u64 until n) {
+    if (st.topics[i].active != 0u8) {
+      val tp = topicParams[i]
+      if (st.topics[i].inMesh != 0u8) {
+        val gt = st.topics[i].graftTimeMs
+        st.topics[i].meshTimeMs = if (nowMs >= gt) { nowMs - gt } else { 0u64 }
+      }
+      st.topics[i].firstMessageDeliveries = scoreDecay(st.topics[i].firstMessageDeliveries, tp.firstMessageDeliveriesDecay, pp.decayToZero)
+      st.topics[i].meshMessageDeliveries = scoreDecay(st.topics[i].meshMessageDeliveries, tp.meshMessageDeliveriesDecay, pp.decayToZero)
+      st.topics[i].meshFailurePenalty = scoreDecay(st.topics[i].meshFailurePenalty, tp.meshFailurePenaltyDecay, pp.decayToZero)
+      st.topics[i].invalidMessageDeliveries = scoreDecay(st.topics[i].invalidMessageDeliveries, tp.invalidMessageDeliveriesDecay, pp.decayToZero)
+    }
+  }
+  st.behaviourPenalty = scoreDecay(st.behaviourPenalty, pp.behaviourPenaltyDecay, pp.decayToZero)
+  val s = scoreCompute(st, pp, topicParams, n)
+  st.cachedScore = s
+  s
+}
+
+// ---- Threshold Predicates -------------------------------------------------------------------
+
+inline fun scoreAllowGossip(score: I64, th: &PeerScoreThresholds): Bool = score >= th.gossipThreshold
+inline fun scoreAllowPublish(score: I64, th: &PeerScoreThresholds): Bool = score >= th.publishThreshold
+inline fun scoreIsGraylisted(score: I64, th: &PeerScoreThresholds): Bool = score < th.graylistThreshold
+inline fun scoreAcceptPX(score: I64, th: &PeerScoreThresholds): Bool = score >= th.acceptPXThreshold
+inline fun scoreNeedsOppGraft(medianScore: I64, th: &PeerScoreThresholds): Bool = medianScore < th.opportunisticGraftThreshold

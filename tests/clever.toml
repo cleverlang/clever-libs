@@ -1,0 +1,8 @@
+[package]
+name = "libp2p_tests"
+
+[deps]
+libp2p = { path = "../src" }
+std    = { path = "../../cleverlang/lib/std" }
+tls13  = { path = "../../clever-tls13/src" }
+proto  = { path = "../../clever-proto/src" }

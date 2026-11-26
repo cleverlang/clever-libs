@@ -1,0 +1,283 @@
+package libp2p
+
+import proto.{ld64, rdVar, skipValue, tagVal, tagLen, tagOk, tagField, tagWire, isError, WT_VARINT, WT_LEN, putTag, putVar, putSpanLong, SLACK}
+import tls13.{ed25519PublicKey}
+
+// libp2p Ed25519 PeerId (Protobuf crypto.pb.PublicKey + identity multihash 0x00 0x24 ...
+// + Base58btc encoding matching rust-libp2p / go-libp2p byte-for-byte).
+
+const PEER_ID_ED25519_LEN: U64 = 38u64
+const PEER_ID_MAX_LEN: U64     = 64u64
+const PEER_ID_B58_MAX: U64     = 96u64
+
+const KEY_TYPE_ED25519: U64    = 1u64
+const MH_IDENTITY: U64         = 0x00u64
+
+private const B58_ALPHA: Array<U8, 58> = [
+  49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, // 1-9
+  65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8,       // A-H
+  74u8, 75u8, 76u8, 77u8, 78u8,                         // J-N
+  80u8, 81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, // P-Z
+  97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8, 107u8, // a-k
+  109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8 // m-z
+]
+
+private fun b58Val(c: U8): U64 {
+  val x = c.toU64()
+  if (x >= 49u64 && x <= 57u64) { return x - 49u64 }         // '1'..'9' -> 0..8
+  if (x >= 65u64 && x <= 72u64) { return x - 65u64 + 9u64 }  // 'A'..'H' -> 9..16
+  if (x >= 74u64 && x <= 78u64) { return x - 74u64 + 17u64 } // 'J'..'N' -> 17..21
+  if (x >= 80u64 && x <= 90u64) { return x - 80u64 + 22u64 } // 'P'..'Z' -> 22..32
+  if (x >= 97u64 && x <= 107u64) { return x - 97u64 + 33u64 } // 'a'..'k' -> 33..43
+  if (x >= 109u64 && x <= 122u64) { return x - 109u64 + 44u64 } // 'm'..'z' -> 44..57
+  255u64
+}
+
+// Base58btc encode (bounded to <= 128 input bytes). Returns `off + written` or `lpErr`.
+fun base58Encode(src: &Bytes, dst: &mut Bytes, off: U64): U64 {
+  if (src.len > 128u64) { return lpErr(LP_E_LIMIT, src.len) }
+  var zeros = 0u64
+  while (zeros < src.len) decreases (src.len - zeros) {
+    if (src[zeros] != 0u8) { break }
+    zeros = zeros + 1u64
+  }
+  var digits: Array<U8, 192> = [0u8; 192]
+  var dlen = 0u64
+  var i = zeros
+  while (i < src.len) decreases (src.len - i) {
+    var carry = src[i].toU64()
+    for (j in 0u64 until dlen) {
+      if (j < 192u64) {
+        val v = (digits[j].toU64() << 8) +% carry
+        digits[j] = (v % 58u64).truncU8()
+        carry = v / 58u64
+      }
+    }
+    while (carry > 0u64 && dlen < 192u64) decreases (192u64 - dlen) {
+      digits[dlen] = (carry % 58u64).truncU8()
+      carry = carry / 58u64
+      dlen = dlen + 1u64
+    }
+    if (carry > 0u64) { return lpErr(LP_E_LIMIT, i) }
+    i = i + 1u64
+  }
+  val outLen = zeros +% dlen
+  if (off > dst.len || outLen > dst.len - off) { return lpErr(LP_E_SPACE, off) }
+  for (z in 0u64 until zeros) {
+    if (off +% z < dst.len) { dst[off +% z] = 49u8 } // '1'
+  }
+  for (k in 0u64 until dlen) {
+    val idx = dlen -% 1u64 -% k
+    if (idx < 192u64) {
+      val dv = digits[idx].toU64()
+      if (dv < 58u64 && off +% zeros +% k < dst.len) {
+        dst[off +% zeros +% k] = B58_ALPHA[dv]
+      }
+    }
+  }
+  off + outLen
+}
+
+// Base58btc decode (bounded to <= 192 input chars and <= maxOut <= 128 output bytes).
+// Returns `off + written` or `lpErr`.
+fun base58Decode(src: &Bytes, dst: &mut Bytes, off: U64, maxOut: U64): U64 {
+  if (src.len == 0u64) { return lpErr(LP_E_FORMAT, 0u64) }
+  if (src.len > 192u64 || maxOut > 128u64) { return lpErr(LP_E_LIMIT, src.len) }
+  var zeros = 0u64
+  while (zeros < src.len) decreases (src.len - zeros) {
+    if (src[zeros] != 49u8) { break }
+    zeros = zeros + 1u64
+  }
+  var buf: Array<U8, 128> = [0u8; 128]
+  var blen = 0u64
+  for (i in 0u64 until src.len) {
+    val dv = b58Val(src[i])
+    if (dv >= 58u64) { return lpErr(LP_E_FORMAT, i) }
+    if (i >= zeros) {
+      var carry = dv
+      for (j in 0u64 until blen) {
+        if (j < 128u64) {
+          val v = buf[j].toU64() *% 58u64 +% carry
+          buf[j] = (v & 0xFFu64).truncU8()
+          carry = v >> 8
+        }
+      }
+      while (carry > 0u64 && blen < 128u64) decreases (128u64 - blen) {
+        buf[blen] = (carry & 0xFFu64).truncU8()
+        carry = carry >> 8
+        blen = blen + 1u64
+      }
+      if (carry > 0u64) { return lpErr(LP_E_LIMIT, i) }
+    }
+  }
+  val outLen = zeros +% blen
+  if (outLen > maxOut) { return lpErr(LP_E_LIMIT, outLen) }
+  if (off > dst.len || outLen > dst.len - off) { return lpErr(LP_E_SPACE, off) }
+  for (z in 0u64 until zeros) {
+    if (off +% z < dst.len) { dst[off +% z] = 0u8 }
+  }
+  for (k in 0u64 until blen) {
+    val idx = blen -% 1u64 -% k
+    if (idx < 128u64 && off +% zeros +% k < dst.len) {
+      dst[off +% zeros +% k] = buf[idx]
+    }
+  }
+  off + outLen
+}
+
+// ---- Protobuf crypto.pb.PublicKey (encoded/decoded via `proto`) -----------------------------
+
+// Encode Ed25519 PublicKey protobuf (36 bytes: 0x08 0x01 0x12 0x20 || pk).
+// Returns `off + 36` or `lpErr`.
+fun peerIdPubKeyProtoEncode(pk: &Array<U8, 32>, dst: &mut Bytes, off: U64): U64 {
+  if (off > dst.len || 36u64 > dst.len - off) { return lpErr(LP_E_SPACE, off) }
+  dst[off] = 0x08u8          // field 1 (Type), WT_VARINT
+  dst[off + 1u64] = 0x01u8   // KeyType.Ed25519 = 1
+  dst[off + 2u64] = 0x12u8   // field 2 (Data), WT_LEN
+  dst[off + 3u64] = 0x20u8   // length = 32
+  dst.sub(off + 4u64, 32u64).copyFrom(pk)
+  off + 36u64
+}
+
+// Decode Protobuf crypto.pb.PublicKey and extract 32-byte Ed25519 public key using `proto`.
+// Returns `LP_OK` or `lpErr`.
+fun peerIdPubKeyProtoDecode(src: &Bytes, outPk: &mut Array<U8, 32>): U64 {
+  if (src.len == 0u64 || src.len > 128u64) { return lpErr(LP_E_FORMAT, 0u64) }
+  var hasType = false
+  var keyType = 0u64
+  var hasData = false
+  var dataOff = 0u64
+  var dataLen = 0u64
+  var p = 0u64
+  val end = src.len
+  while (p < end) decreases (end - p) {
+    val w = ld64(src, p)
+    val t1 = w & 0xFFu64
+    val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
+    val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
+    if (tl == 0u64 || !tagOk(tag)) { return lpErr(LP_E_FORMAT, p) }
+    val q = p +% (tl & 7u64)
+    if (q <= p || q > end) { return lpErr(LP_E_TRUNCATED, p) }
+    val field = tagField(tag)
+    val wt = tagWire(tag)
+    if (field == 1u64 && wt == WT_VARINT) {
+      val (v, np) = rdVar(src, q, ld64(src, q))
+      if (np <= p || np > end) { return lpErr(LP_E_FORMAT, q) }
+      hasType = true
+      keyType = v
+      p = np
+    } else if (field == 2u64 && wt == WT_LEN) {
+      val (n, np) = rdVar(src, q, ld64(src, q))
+      if (np <= p || np > end || n > end - np) { return lpErr(LP_E_TRUNCATED, q) }
+      val nextP = np + n
+      if (nextP <= p || nextP > end) { return lpErr(LP_E_FORMAT, q) }
+      hasData = true
+      dataOff = np
+      dataLen = n
+      p = nextP
+    } else {
+      val np = skipValue(src, q, end, wt)
+      if (isError(np) || np <= p || np > end) { return lpErr(LP_E_FORMAT, q) }
+      p = np
+    }
+  }
+  if (!hasType || keyType != KEY_TYPE_ED25519 || !hasData || dataLen != 32u64) {
+    return lpErr(LP_E_FORMAT, 0u64)
+  }
+  if (dataOff > src.len || 32u64 > src.len - dataOff) { return lpErr(LP_E_TRUNCATED, dataOff) }
+  for (i in 0u64 until 32u64) { outPk[i] = src[dataOff + i] }
+  LP_OK
+}
+
+// ---- PeerId Type & Constructors -------------------------------------------------------------
+
+data PeerId(
+  val bytes: Array<U8, 64>,
+  val len: U64
+)
+
+fun peerIdZero(): PeerId = PeerId([0u8; 64], 0u64)
+
+// Build Ed25519 PeerId (identity multihash 0x00 0x24 || protobuf PublicKey = 38 bytes).
+fun peerIdFromEd25519Pub(pk: &Array<U8, 32>): PeerId {
+  var buf: Array<U8, 64> = [0u8; 64]
+  buf[0] = 0x00u8 // identity multihash code
+  buf[1] = 0x24u8 // 36 bytes
+  val r = peerIdPubKeyProtoEncode(pk, buf, 2u64)
+  if (lpIsErr(r) || r != PEER_ID_ED25519_LEN) { return peerIdZero() }
+  PeerId(buf, PEER_ID_ED25519_LEN)
+}
+
+// Build Ed25519 PeerId directly from 32-byte secret Ed25519 seed.
+fun peerIdFromEd25519Seed(seed: &Array<Secret<U8>, 32>): PeerId {
+  var pk: Array<U8, 32> = [0u8; 32]
+  ed25519PublicKey(pk, seed)
+  peerIdFromEd25519Pub(pk)
+}
+
+// Extract the 32-byte Ed25519 public key from an identity-multihash PeerId.
+fun peerIdExtractEd25519Pub(pid: &PeerId, outPk: &mut Array<U8, 32>): Bool {
+  if (pid.len != PEER_ID_ED25519_LEN) { return false }
+  if (pid.bytes[0] != 0x00u8 || pid.bytes[1] != 0x24u8) { return false }
+  val r = peerIdPubKeyProtoDecode(pid.bytes.sub(2u64, 36u64), outPk)
+  r == LP_OK
+}
+
+// Parse & validate raw multihash PeerId bytes (`code || len || digest`).
+fun peerIdFromBytes(src: &Bytes): (PeerId, U64) {
+  if (src.len < 2u64 || src.len > PEER_ID_MAX_LEN) {
+    return (peerIdZero(), lpErr(LP_E_FORMAT, src.len))
+  }
+  val (code, p1) = uvarintDecode(src, 0u64)
+  if (lpIsErr(code)) { return (peerIdZero(), code) }
+  val (dlen, p2) = uvarintDecode(src, p1)
+  if (lpIsErr(dlen)) { return (peerIdZero(), dlen) }
+  if (p2 > src.len || dlen != src.len - p2) {
+    return (peerIdZero(), lpErr(LP_E_FORMAT, p2))
+  }
+  // Identity multihash must be <= 42 bytes per libp2p spec; SHA2-256 (0x12) must be 32 bytes.
+  if (code == MH_IDENTITY && (dlen == 0u64 || dlen > 42u64)) {
+    return (peerIdZero(), lpErr(LP_E_FORMAT, p2))
+  }
+  if (code == 0x12u64 && dlen != 32u64) {
+    return (peerIdZero(), lpErr(LP_E_FORMAT, p2))
+  }
+  var buf: Array<U8, 64> = [0u8; 64]
+  for (i in 0u64 until src.len) { if (i < 64u64) { buf[i] = src[i] } }
+  (PeerId(buf, src.len), LP_OK)
+}
+
+fun peerIdToBytes(pid: &PeerId, dst: &mut Bytes, off: U64): U64 {
+  val n = pid.len
+  if (n == 0u64 || n > 64u64) { return lpErr(LP_E_ARG, off) }
+  if (off > dst.len || n > dst.len - off) { return lpErr(LP_E_SPACE, off) }
+  dst.sub(off, n).copyFrom(pid.bytes.sub(0u64, n))
+  off + n
+}
+
+fun peerIdEq(a: &PeerId, b: &PeerId): Bool {
+  val n = a.len
+  if (n != b.len || n > 64u64) { return false }
+  var diff = 0u8
+  for (i in 0u64 until n) {
+    if (i < 64u64) { diff = diff | (a.bytes[i] ^ b.bytes[i]) }
+  }
+  diff == 0u8
+}
+
+fun peerIdToBase58(pid: &PeerId, dst: &mut Bytes, off: U64): U64 {
+  val n = pid.len
+  if (n == 0u64 || n > 64u64) { return lpErr(LP_E_ARG, off) }
+  base58Encode(pid.bytes.sub(0u64, n), dst, off)
+}
+
+fun peerIdFromBase58(src: &Bytes): (PeerId, U64) {
+  if (src.len == 0u64 || src.len > PEER_ID_B58_MAX) {
+    return (peerIdZero(), lpErr(LP_E_FORMAT, src.len))
+  }
+  var raw: Array<U8, 64> = [0u8; 64]
+  val n = base58Decode(src, raw, 0u64, PEER_ID_MAX_LEN)
+  if (lpIsErr(n)) { return (peerIdZero(), n) }
+  if (n > 64u64) { return (peerIdZero(), lpErr(LP_E_LIMIT, n)) }
+  peerIdFromBytes(raw.sub(0u64, n))
+}

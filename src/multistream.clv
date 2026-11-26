@@ -1,0 +1,327 @@
+package libp2p
+
+// multistream-select 1.0.0 (/multistream/1.0.0, /na, ls):
+// Optimistic & interactive dialer + listener state machine, strict bounded line length,
+// exact consumed byte tracking so trailing upper-protocol bytes are preserved cleanly.
+
+const MS_MAX_MSG_LEN: U64  = 1024u64
+const MS_MAX_PROTOS: U64   = 16u64
+const MS_MAX_ATTEMPTS: U64 = 32u64
+
+const MS_ROLE_DIALER: U64   = 0u64
+const MS_ROLE_LISTENER: U64 = 1u64
+
+const MS_ST_HEADER: U64      = 0u64
+const MS_ST_NEGOTIATING: U64 = 1u64
+const MS_ST_DONE: U64        = 2u64
+const MS_ST_FAILED: U64      = 3u64
+
+const MS_HDR_PROTO: Array<U8, 18> = [
+  47u8, 109u8, 117u8, 108u8, 116u8, 105u8, 115u8, 116u8, 114u8,
+  101u8, 97u8, 109u8, 47u8, 49u8, 46u8, 48u8, 46u8, 48u8
+] // "/multistream/1.0.0"
+
+const MS_NA_PROTO: Array<U8, 2> = [110u8, 97u8] // "na"
+const MS_NA_SLASH: Array<U8, 3> = [47u8, 110u8, 97u8] // "/na"
+const MS_LS_PROTO: Array<U8, 2> = [108u8, 115u8] // "ls"
+
+// Encode `<uvarint(proto.len + 1)><proto>\n` at `dst[off..]`. Returns `nextOff` or `lpErr`.
+fun msEncodeMsg(dst: &mut Bytes, off: U64, proto: &Bytes): U64 {
+  if (proto.len == 0u64 || proto.len >= MS_MAX_MSG_LEN) { return lpErr(LP_E_LIMIT, proto.len) }
+  val total = proto.len + 1u64
+  val p = uvarintEncode(dst, off, total)
+  if (lpIsErr(p)) { return p }
+  if (p > dst.len || total > dst.len - p) { return lpErr(LP_E_SPACE, off) }
+  dst.sub(p, proto.len).copyFrom(proto)
+  dst[p + proto.len] = 10u8 // '\n'
+  p + total
+}
+
+// Decode `<uvarint(n)><proto>\n` at `src[off..]`.
+// Returns `(protoOff_or_err, protoLen, nextOff)`.
+// Note: returns `LP_E_AGAIN` when truncated, `LP_E_LIMIT` when length > MS_MAX_MSG_LEN,
+// `LP_E_FORMAT` when missing trailing '\n' or empty protocol name.
+fun msDecodeMsg(src: &Bytes, off: U64): (U64, U64, U64) {
+  val (poff, plen, nextOff) = lpFrameDecode(src, off, MS_MAX_MSG_LEN)
+  if (lpIsErr(poff)) { return (poff, 0u64, off) }
+  if (plen < 2u64) { return (lpErr(LP_E_FORMAT, off), 0u64, off) }
+  if (poff > src.len || plen > src.len - poff) { return (lpErr(LP_E_AGAIN, off), 0u64, off) }
+  if (src[poff + plen - 1u64] != 10u8) { return (lpErr(LP_E_FORMAT, off), 0u64, off) }
+  (poff, plen - 1u64, nextOff)
+}
+
+private fun msBytesEq(a: &Bytes, aOff: U64, aLen: U64, b: &Bytes, bOff: U64, bLen: U64): Bool {
+  if (aLen != bLen) { return false }
+  if (aOff > a.len || aLen > a.len - aOff || bOff > b.len || bLen > b.len - bOff) { return false }
+  for (i in 0u64 until aLen) {
+    if (a[aOff + i] != b[bOff + i]) { return false }
+  }
+  true
+}
+
+data MultistreamState(
+  val role: U64,
+  val optimistic: Bool,
+  val state: U64,
+  val headerSent: Bool,
+  val headerRecvd: Bool,
+  val currentIdx: U64,
+  val selectedIdx: U64,
+  val attempts: U64,
+  val protoCount: U64,
+  val protoBufLen: U64,
+  val protoBuf: Array<U8, 1024>,
+  val protoOff: Array<U64, 16>,
+  val protoLen: Array<U64, 16>
+)
+
+fun msEmpty(role: U64, optimistic: Bool): MultistreamState =
+  MultistreamState(
+    role, optimistic, MS_ST_HEADER, false, false,
+    0u64, 0xFFFF_FFFFu64, 0u64,
+    0u64, 0u64, [0u8; 1024], [0u64; 16], [0u64; 16]
+  )
+
+fun msInitDialer(st: &mut MultistreamState, optimistic: Bool) {
+  st = msEmpty(MS_ROLE_DIALER, optimistic)
+}
+
+fun msInitListener(st: &mut MultistreamState) {
+  st = msEmpty(MS_ROLE_LISTENER, false)
+}
+
+// Register a candidate (dialer) or supported (listener) protocol. Returns `LP_OK` or `lpErr`.
+fun msAddProto(st: &mut MultistreamState, proto: &Bytes): U64 {
+  if (proto.len == 0u64 || proto.len >= MS_MAX_MSG_LEN) { return lpErr(LP_E_ARG, proto.len) }
+  val idx = st.protoCount
+  val off = st.protoBufLen
+  if (idx >= 16u64) { return lpErr(LP_E_LIMIT, idx) }
+  if (off > 1024u64 || proto.len > 1024u64 - off) {
+    return lpErr(LP_E_LIMIT, off)
+  }
+  var buf = st.protoBuf
+  var offs = st.protoOff
+  var lens = st.protoLen
+  buf.sub(off, proto.len).copyFrom(proto)
+  offs[idx] = off
+  lens[idx] = proto.len
+  st = MultistreamState(
+    st.role, st.optimistic, st.state, st.headerSent, st.headerRecvd,
+    st.currentIdx, st.selectedIdx, st.attempts,
+    idx + 1u64, off + proto.len, buf, offs, lens
+  )
+  LP_OK
+}
+
+fun msIsDone(st: &MultistreamState): Bool = st.state == MS_ST_DONE
+
+fun msSelectedIdx(st: &MultistreamState): U64 = st.selectedIdx
+
+private fun msEncodeProtoAt(st: &MultistreamState, idx: U64, out: &mut Bytes, off: U64): U64 {
+  if (idx >= st.protoCount || idx >= MS_MAX_PROTOS) { return lpErr(LP_E_ARG, idx) }
+  val po = st.protoOff[idx]
+  val pl = st.protoLen[idx]
+  if (po > 1024u64 || pl > 1024u64 - po) { return lpErr(LP_E_ARG, idx) }
+  msEncodeMsg(out, off, st.protoBuf.sub(po, pl))
+}
+
+private fun msEncodeLsReply(st: &MultistreamState, out: &mut Bytes, off: U64): U64 {
+  // multistream-select 1.0.0 ls reply: <uvarint(bodyLen)><uvarint(count)><msg_0>...<msg_{n-1}>
+  var body: Array<U8, 1280> = [0u8; 1280]
+  var bp = uvarintEncode(body, 0u64, st.protoCount)
+  if (lpIsErr(bp)) { return bp }
+  for (i in 0u64 until st.protoCount) {
+    if (i < MS_MAX_PROTOS) {
+      bp = msEncodeProtoAt(st, i, body, bp)
+      if (lpIsErr(bp)) { return bp }
+    }
+  }
+  if (bp > 1280u64) { return lpErr(LP_E_LIMIT, bp) }
+  lpFrameEncode(out, off, body.sub(0u64, bp), 1280u64)
+}
+
+// Start negotiation: dialer writes `/multistream/1.0.0\n` (plus first protocol if optimistic).
+// Listener writes `/multistream/1.0.0\n` immediately (or can wait for dialer header).
+// Returns `nextOutOff` or `lpErr`.
+fun msStart(st: &mut MultistreamState, out: &mut Bytes, off: U64): U64 {
+  if (st.headerSent) { return off }
+  var p = msEncodeMsg(out, off, MS_HDR_PROTO)
+  if (lpIsErr(p)) { return p }
+  var nextState = st.state
+  if (st.role == MS_ROLE_DIALER && st.optimistic && st.protoCount > 0u64) {
+    p = msEncodeProtoAt(st, 0u64, out, p)
+    if (lpIsErr(p)) { return p }
+    nextState = MS_ST_NEGOTIATING
+  }
+  st = MultistreamState(
+    st.role, st.optimistic, nextState, true, st.headerRecvd,
+    st.currentIdx, st.selectedIdx, st.attempts,
+    st.protoCount, st.protoBufLen, st.protoBuf, st.protoOff, st.protoLen
+  )
+  p
+}
+
+// Feed incoming peer bytes `src[off..]`, writing any outgoing response bytes to `out[outOff..]`.
+// Returns `(nextSrcOff_or_err, nextOutOff)`.
+// Stops immediately once `MS_ST_DONE` is reached so trailing upper-protocol bytes stay unread!
+fun msFeed(st: &mut MultistreamState, src: &Bytes, off: U64, out: &mut Bytes, outOff: U64): (U64, U64) {
+  if (st.state == MS_ST_DONE) { return (off, outOff) }
+  if (st.state == MS_ST_FAILED) { return (lpErr(LP_E_PROTO, off), outOff) }
+  var sp = off
+  var op = outOff
+  var cur = st
+  while (sp < src.len && cur.state != MS_ST_DONE && cur.state != MS_ST_FAILED) decreases (src.len - sp) {
+    val (moff, mlen, nextSp) = msDecodeMsg(src, sp)
+    if (lpIsErr(moff)) {
+      if (lpErrCode(moff) == LP_E_AGAIN) {
+        st = cur
+        return (sp, op)
+      }
+      cur = MultistreamState(
+        cur.role, cur.optimistic, MS_ST_FAILED, cur.headerSent, cur.headerRecvd,
+        cur.currentIdx, cur.selectedIdx, cur.attempts,
+        cur.protoCount, cur.protoBufLen, cur.protoBuf, cur.protoOff, cur.protoLen
+      )
+      st = cur
+      return (moff, op)
+    }
+    if (nextSp <= sp || nextSp > src.len) {
+      st = cur
+      return (lpErr(LP_E_FORMAT, sp), op)
+    }
+    if (!cur.headerRecvd) {
+      if (!msBytesEq(src, moff, mlen, MS_HDR_PROTO, 0u64, 18u64)) {
+        cur = MultistreamState(
+          cur.role, cur.optimistic, MS_ST_FAILED, cur.headerSent, false,
+          cur.currentIdx, cur.selectedIdx, cur.attempts,
+          cur.protoCount, cur.protoBufLen, cur.protoBuf, cur.protoOff, cur.protoLen
+        )
+        st = cur
+        return (lpErr(LP_E_PROTO, sp), op)
+      }
+      var hSent = cur.headerSent
+      if (!hSent) {
+        val op2 = msEncodeMsg(out, op, MS_HDR_PROTO)
+        if (lpIsErr(op2)) { st = cur; return (op2, op) }
+        op = op2
+        hSent = true
+      }
+      // Interactive dialer sends first proposal once header is acknowledged
+      if (cur.role == MS_ROLE_DIALER && !cur.optimistic) {
+        if (cur.protoCount == 0u64) {
+          st = cur
+          return (lpErr(LP_E_NA, sp), op)
+        }
+        val op2 = msEncodeProtoAt(cur, 0u64, out, op)
+        if (lpIsErr(op2)) { st = cur; return (op2, op) }
+        op = op2
+      }
+      cur = MultistreamState(
+        cur.role, cur.optimistic, MS_ST_NEGOTIATING, hSent, true,
+        cur.currentIdx, cur.selectedIdx, cur.attempts,
+        cur.protoCount, cur.protoBufLen, cur.protoBuf, cur.protoOff, cur.protoLen
+      )
+      sp = nextSp
+    } else if (cur.role == MS_ROLE_DIALER) {
+      val idx = cur.currentIdx
+      if (idx >= cur.protoCount || idx >= MS_MAX_PROTOS) {
+        st = cur
+        return (lpErr(LP_E_NA, sp), op)
+      }
+      val po = cur.protoOff[idx]
+      val pl = cur.protoLen[idx]
+      if (msBytesEq(src, moff, mlen, cur.protoBuf, po, pl)) {
+        cur = MultistreamState(
+          cur.role, cur.optimistic, MS_ST_DONE, cur.headerSent, cur.headerRecvd,
+          idx, idx, cur.attempts +% 1u64,
+          cur.protoCount, cur.protoBufLen, cur.protoBuf, cur.protoOff, cur.protoLen
+        )
+        sp = nextSp
+      } else if (msBytesEq(src, moff, mlen, MS_NA_PROTO, 0u64, 2u64) ||
+                 msBytesEq(src, moff, mlen, MS_NA_SLASH, 0u64, 3u64)) {
+        val nextIdx = idx + 1u64
+        if (nextIdx >= cur.protoCount) {
+          cur = MultistreamState(
+            cur.role, cur.optimistic, MS_ST_FAILED, cur.headerSent, cur.headerRecvd,
+            nextIdx, 0xFFFF_FFFFu64, cur.attempts +% 1u64,
+            cur.protoCount, cur.protoBufLen, cur.protoBuf, cur.protoOff, cur.protoLen
+          )
+          st = cur
+          return (lpErr(LP_E_NA, sp), op)
+        }
+        val op2 = msEncodeProtoAt(cur, nextIdx, out, op)
+        if (lpIsErr(op2)) { st = cur; return (op2, op) }
+        op = op2
+        cur = MultistreamState(
+          cur.role, cur.optimistic, MS_ST_NEGOTIATING, cur.headerSent, cur.headerRecvd,
+          nextIdx, 0xFFFF_FFFFu64, cur.attempts +% 1u64,
+          cur.protoCount, cur.protoBufLen, cur.protoBuf, cur.protoOff, cur.protoLen
+        )
+        sp = nextSp
+      } else {
+        cur = MultistreamState(
+          cur.role, cur.optimistic, MS_ST_FAILED, cur.headerSent, cur.headerRecvd,
+          idx, 0xFFFF_FFFFu64, cur.attempts +% 1u64,
+          cur.protoCount, cur.protoBufLen, cur.protoBuf, cur.protoOff, cur.protoLen
+        )
+        st = cur
+        return (lpErr(LP_E_PROTO, sp), op)
+      }
+    } else {
+      // Listener: check attempts cap
+      if (cur.attempts >= MS_MAX_ATTEMPTS) {
+        cur = MultistreamState(
+          cur.role, cur.optimistic, MS_ST_FAILED, cur.headerSent, cur.headerRecvd,
+          cur.currentIdx, 0xFFFF_FFFFu64, cur.attempts,
+          cur.protoCount, cur.protoBufLen, cur.protoBuf, cur.protoOff, cur.protoLen
+        )
+        st = cur
+        return (lpErr(LP_E_LIMIT, sp), op)
+      }
+      if (msBytesEq(src, moff, mlen, MS_LS_PROTO, 0u64, 2u64)) {
+        val op2 = msEncodeLsReply(cur, out, op)
+        if (lpIsErr(op2)) { st = cur; return (op2, op) }
+        op = op2
+        cur = MultistreamState(
+          cur.role, cur.optimistic, MS_ST_NEGOTIATING, cur.headerSent, cur.headerRecvd,
+          cur.currentIdx, 0xFFFF_FFFFu64, cur.attempts +% 1u64,
+          cur.protoCount, cur.protoBufLen, cur.protoBuf, cur.protoOff, cur.protoLen
+        )
+        sp = nextSp
+      } else {
+        var found = 0xFFFF_FFFFu64
+        for (i in 0u64 until cur.protoCount) {
+          if (found == 0xFFFF_FFFFu64 && i < MS_MAX_PROTOS) {
+            if (msBytesEq(src, moff, mlen, cur.protoBuf, cur.protoOff[i], cur.protoLen[i])) {
+              found = i
+            }
+          }
+        }
+        if (found != 0xFFFF_FFFFu64) {
+          val op2 = msEncodeProtoAt(cur, found, out, op)
+          if (lpIsErr(op2)) { st = cur; return (op2, op) }
+          op = op2
+          cur = MultistreamState(
+            cur.role, cur.optimistic, MS_ST_DONE, cur.headerSent, cur.headerRecvd,
+            found, found, cur.attempts +% 1u64,
+            cur.protoCount, cur.protoBufLen, cur.protoBuf, cur.protoOff, cur.protoLen
+          )
+          sp = nextSp
+        } else {
+          // multistream-select 1.0.0 rejects with "na\n"
+          val op2 = msEncodeMsg(out, op, MS_NA_PROTO)
+          if (lpIsErr(op2)) { st = cur; return (op2, op) }
+          op = op2
+          cur = MultistreamState(
+            cur.role, cur.optimistic, MS_ST_NEGOTIATING, cur.headerSent, cur.headerRecvd,
+            cur.currentIdx, 0xFFFF_FFFFu64, cur.attempts +% 1u64,
+            cur.protoCount, cur.protoBufLen, cur.protoBuf, cur.protoOff, cur.protoLen
+          )
+          sp = nextSp
+        }
+      }
+    }
+  }
+  st = cur
+  (sp, op)
+}

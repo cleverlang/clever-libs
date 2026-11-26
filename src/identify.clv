@@ -1,0 +1,304 @@
+package libp2p
+
+import proto.{
+  ld64, rdVar, tagVal, tagLen, tagOk, tagField, tagWire, skipField,
+  varSize, varLo, varHi, tagPack, strOk, isError, err, errCode,
+  WT_LEN, MAX_LEN, MAX_DEPTH,
+  E_TRUNCATED, E_VARINT, E_TAG, E_UTF8, E_OUTPUT, E_TOO_LARGE
+}
+
+// /ipfs/id/1.0.0 — Full Protobuf encode/decode + unsigned-varint length-prefixed framing.
+//
+// Protobuf schema (specs/identify/README.md):
+//   message Identify {
+//     optional bytes  publicKey        = 1;
+//     repeated bytes  listenAddrs      = 2;
+//     repeated string protocols        = 3;
+//     optional bytes  observedAddr     = 4;
+//     optional string protocolVersion  = 5;
+//     optional string agentVersion     = 6;
+//     optional bytes  signedPeerRecord = 8;
+//   }
+//
+// All decoded fields are zero-copy spans (off | (len << 32)) into the caller's input buffer,
+// with strict DoS bounds (no heap allocation, @noabort(strict)).
+
+inline fun identifyProtoId(): Bytes = b"/ipfs/id/1.0.0"
+
+const ID_MAX_MSG_BYTES: U64     = 65536u64 // 64 KiB DoS frame cap
+const ID_MAX_LISTEN_ADDRS: U64  = 32u64
+const ID_MAX_PROTOCOLS: U64     = 64u64
+const ID_E_CAP: U64             = 12u64    // repeated field count or frame size cap exceeded
+
+// Span helper: packs (offset: U32, length: U32) into one U64 word.
+inline fun spanPack(off: U64, len: U64): U64 = (off & 0xFFFF_FFFFu64) | (len << 32)
+inline fun spanOff(s: U64): U64 = s & 0xFFFF_FFFFu64
+inline fun spanLen(s: U64): U64 = s >> 32
+
+// Presence bitmask flags in IdentifyMsg.present
+const ID_HAS_PUBLIC_KEY: U32        = 1u32 << 0
+const ID_HAS_OBSERVED_ADDR: U32     = 1u32 << 1
+const ID_HAS_PROTOCOL_VERSION: U32  = 1u32 << 2
+const ID_HAS_AGENT_VERSION: U32     = 1u32 << 3
+const ID_HAS_SIGNED_PEER_REC: U32   = 1u32 << 4
+
+// Decoded / encodable Identify message referencing byte spans in an external buffer.
+data IdentifyMsg(
+  val present: U32,
+  val listenAddrCount: U32,
+  val protocolCount: U32,
+  val pad0: U32,
+  val publicKey: U64,
+  val observedAddr: U64,
+  val protocolVersion: U64,
+  val agentVersion: U64,
+  val signedPeerRecord: U64,
+  val listenAddrs: Array<U64, 32>,
+  val protocols: Array<U64, 64>
+)
+
+fun identifyMsgNew(): IdentifyMsg = IdentifyMsg(
+  0u32, 0u32, 0u32, 0u32,
+  0u64, 0u64, 0u64, 0u64, 0u64,
+  [0u64; 32], [0u64; 64]
+)
+
+fun identifyMsgReset(m: &mut IdentifyMsg) {
+  m.present = 0u32
+  m.listenAddrCount = 0u32
+  m.protocolCount = 0u32
+  m.publicKey = 0u64
+  m.observedAddr = 0u64
+  m.protocolVersion = 0u64
+  m.agentVersion = 0u64
+  m.signedPeerRecord = 0u64
+  for (i in 0u64 until ID_MAX_LISTEN_ADDRS) { m.listenAddrs[i] = 0u64 }
+  for (i in 0u64 until ID_MAX_PROTOCOLS) { m.protocols[i] = 0u64 }
+}
+
+// ---- Tight-buffer backward protobuf write helpers (shared by package libp2p) ----------------
+
+// Write unsigned LEB128 varint ending at `o` (into dst[o - n .. o)), returns new `o` or proto error.
+// Works even on tight buffers without 32-byte leading slack.
+fun pbPutVarBack(dst: &mut Bytes, o: U64, v: U64): U64 {
+  if (isError(o)) { return o }
+  if (o > dst.len || dst.len > MAX_LEN) { return err(E_OUTPUT, 0u64) }
+  val n = varSize(v)
+  if (n > o) { return err(E_OUTPUT, 0u64) }
+  val start = o - n
+  if (n == 1u64) {
+    dst[start] = v.truncU8()
+    return start
+  }
+  val lo = varLo(v, n)
+  val loBytes = if (n <= 8u64) { n } else { 8u64 }
+  for (k in 0u64 until loBytes) {
+    dst[start + k] = ((lo >> ((k << 3) & 63u64)) & 0xFFu64).truncU8()
+  }
+  if (n > 8u64) {
+    val hi = varHi(v)
+    dst[start + 8u64] = (hi & 0xFFu64).truncU8()
+    if (n == 10u64) {
+      dst[start + 9u64] = ((hi >> 8) & 0xFFu64).truncU8()
+    }
+  }
+  start
+}
+
+// Write a protobuf tag `(field << 3) | wt` ending at `o`.
+inline fun pbPutTagBack(dst: &mut Bytes, o: U64, field: U64, wt: U64): U64 =
+  pbPutVarBack(dst, o, tagPack(field, wt))
+
+// Write raw bytes from `src[off .. off + len)` ending at `o`.
+fun pbPutBytesBack(dst: &mut Bytes, o: U64, src: &Bytes, off: U64, len: U64): U64 {
+  if (isError(o)) { return o }
+  if (o > dst.len || len > o) { return err(E_OUTPUT, 0u64) }
+  if (off > src.len || len > src.len - off) { return err(E_TRUNCATED, off) }
+  val start = o - len
+  if (len > 0u64) {
+    dst.sub(start, len).copyFrom(src.sub(off, len))
+  }
+  start
+}
+
+// Write a length-delimited field `(tag, varint len, payload)` ending at `o`.
+fun pbPutLenFieldBack(dst: &mut Bytes, o: U64, field: U64, src: &Bytes, span: U64): U64 {
+  val off = spanOff(span)
+  val len = spanLen(span)
+  val p1 = pbPutBytesBack(dst, o, src, off, len)
+  val p2 = pbPutVarBack(dst, p1, len)
+  pbPutTagBack(dst, p2, field, WT_LEN)
+}
+
+// Shift backward-written bytes `dst[start .. dst.len)` to `dst[0 .. written)` and return `written`.
+fun pbFinishForward(dst: &mut Bytes, start: U64): U64 {
+  if (isError(start)) { return start }
+  if (start > dst.len) { return err(E_OUTPUT, 0u64) }
+  val written = dst.len - start
+  if (start > 0u64 && written > 0u64) {
+    // Non-overlapping or forward-safe byte move (start > 0 => dst[i] comes from higher index start+i)
+    for (i in 0u64 until written) {
+      dst[i] = dst[start + i]
+    }
+  }
+  written
+}
+
+// ---- Identify Protobuf Decode ---------------------------------------------------------------
+
+// Decode raw Identify protobuf bytes `src[start .. end)` into `out`.
+// Returns `end` on success, or a `proto` error (`isError(r) == true`).
+fun identifyDecodeRange(src: &Bytes, start: U64, end: U64, out: &mut IdentifyMsg): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  val msgLen = end - start
+  if (msgLen > ID_MAX_MSG_BYTES) { return err(E_TOO_LARGE, start) }
+  identifyMsgReset(out)
+
+  var p = start
+  while (p < end) decreases (end - p) {
+    val w = ld64(src, p)
+    val t1 = w & 0xFFu64
+    val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
+    val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
+    if (tl == 0u64 || !tagOk(tag)) { return err(E_TAG, p) }
+    val q = p + (tl & 7u64)
+    if (q <= p || q > end) { return err(E_TRUNCATED, p) }
+    val field = tagField(tag)
+    val wt = tagWire(tag)
+
+    val isKnownLen = (field == 1u64 || field == 2u64 || field == 3u64 ||
+                      field == 4u64 || field == 5u64 || field == 6u64 || field == 8u64)
+    if (isKnownLen && wt == WT_LEN) {
+      val (n, np) = rdVar(src, q, ld64(src, q))
+      if (np == 0u64) { return err(E_VARINT, q) }
+      if (np > end) { return err(E_TRUNCATED, q) }
+      if (np -% q > 5u64) { return err(E_VARINT, q) }
+      if (n > end - np) { return err(E_TRUNCATED, q) }
+      val span = spanPack(np, n)
+
+      if (field == 1u64) {
+        out.publicKey = span
+        out.present = out.present | ID_HAS_PUBLIC_KEY
+      } else if (field == 2u64) {
+        val idx = out.listenAddrCount.toU64()
+        if (idx >= ID_MAX_LISTEN_ADDRS) { return err(ID_E_CAP, p) }
+        out.listenAddrs[idx] = span
+        out.listenAddrCount = out.listenAddrCount +% 1u32
+      } else if (field == 3u64) {
+        if (!strOk(src, np, n)) { return err(E_UTF8, np) }
+        val idx = out.protocolCount.toU64()
+        if (idx >= ID_MAX_PROTOCOLS) { return err(ID_E_CAP, p) }
+        out.protocols[idx] = span
+        out.protocolCount = out.protocolCount +% 1u32
+      } else if (field == 4u64) {
+        out.observedAddr = span
+        out.present = out.present | ID_HAS_OBSERVED_ADDR
+      } else if (field == 5u64) {
+        if (!strOk(src, np, n)) { return err(E_UTF8, np) }
+        out.protocolVersion = span
+        out.present = out.present | ID_HAS_PROTOCOL_VERSION
+      } else if (field == 6u64) {
+        if (!strOk(src, np, n)) { return err(E_UTF8, np) }
+        out.agentVersion = span
+        out.present = out.present | ID_HAS_AGENT_VERSION
+      } else {
+        // field == 8: signedPeerRecord
+        out.signedPeerRecord = span
+        out.present = out.present | ID_HAS_SIGNED_PEER_REC
+      }
+      val nextP = np + n
+      if (nextP <= p || nextP > end) { return err(E_TRUNCATED, p) }
+      p = nextP
+    } else {
+      val np = skipField(src, q, end, tag, MAX_DEPTH)
+      if (isError(np)) { return np }
+      if (np <= p || np > end) { return err(E_TRUNCATED, p) }
+      p = np
+    }
+  }
+  p
+}
+
+fun identifyDecode(src: &Bytes, out: &mut IdentifyMsg): U64 =
+  identifyDecodeRange(src, 0u64, src.len, out)
+
+// ---- Identify Protobuf Encode ---------------------------------------------------------------
+
+// Encode `msg` (whose spans reference `buf`) backwards ending at `o`, returning new start offset.
+fun identifyEncodeBack(dst: &mut Bytes, o0: U64, buf: &Bytes, msg: &IdentifyMsg): U64 {
+  if (msg.listenAddrCount.toU64() > ID_MAX_LISTEN_ADDRS || msg.protocolCount.toU64() > ID_MAX_PROTOCOLS) {
+    return err(ID_E_CAP, 0u64)
+  }
+  var o = o0
+  if ((msg.present & ID_HAS_SIGNED_PEER_REC) != 0u32) {
+    o = pbPutLenFieldBack(dst, o, 8u64, buf, msg.signedPeerRecord)
+  }
+  if ((msg.present & ID_HAS_AGENT_VERSION) != 0u32) {
+    o = pbPutLenFieldBack(dst, o, 6u64, buf, msg.agentVersion)
+  }
+  if ((msg.present & ID_HAS_PROTOCOL_VERSION) != 0u32) {
+    o = pbPutLenFieldBack(dst, o, 5u64, buf, msg.protocolVersion)
+  }
+  if ((msg.present & ID_HAS_OBSERVED_ADDR) != 0u32) {
+    o = pbPutLenFieldBack(dst, o, 4u64, buf, msg.observedAddr)
+  }
+  // Repeated fields written in reverse order so forward wire order preserves array order
+  val pc = msg.protocolCount.toU64()
+  for (i in 0u64 until pc) {
+    val idx = (pc - 1u64) - i
+    if (idx < ID_MAX_PROTOCOLS) {
+      o = pbPutLenFieldBack(dst, o, 3u64, buf, msg.protocols[idx])
+    }
+  }
+  val lc = msg.listenAddrCount.toU64()
+  for (i in 0u64 until lc) {
+    val idx = (lc - 1u64) - i
+    if (idx < ID_MAX_LISTEN_ADDRS) {
+      o = pbPutLenFieldBack(dst, o, 2u64, buf, msg.listenAddrs[idx])
+    }
+  }
+  if ((msg.present & ID_HAS_PUBLIC_KEY) != 0u32) {
+    o = pbPutLenFieldBack(dst, o, 1u64, buf, msg.publicKey)
+  }
+  o
+}
+
+// Encode `msg` into `dst[0 .. written)`, returning `written` or a `proto` error.
+fun identifyEncode(dst: &mut Bytes, buf: &Bytes, msg: &IdentifyMsg): U64 {
+  if (dst.len > MAX_LEN || buf.len > MAX_LEN) { return err(E_TOO_LARGE, 0u64) }
+  val start = identifyEncodeBack(dst, dst.len, buf, msg)
+  pbFinishForward(dst, start)
+}
+
+// ---- Unsigned-Varint Length-Prefixed Framing (/ipfs/id/1.0.0 wire stream) -------------------
+
+// Encode Identify message with leading unsigned LEB128 length prefix (as sent on /ipfs/id/1.0.0 stream).
+fun identifyEncodeFramed(dst: &mut Bytes, buf: &Bytes, msg: &IdentifyMsg): U64 {
+  if (dst.len > MAX_LEN || buf.len > MAX_LEN) { return err(E_TOO_LARGE, 0u64) }
+  val bodyStart = identifyEncodeBack(dst, dst.len, buf, msg)
+  if (isError(bodyStart)) { return bodyStart }
+  if (bodyStart > dst.len) { return err(E_OUTPUT, 0u64) }
+  val bodyLen = dst.len - bodyStart
+  if (bodyLen > ID_MAX_MSG_BYTES) { return err(ID_E_CAP, 0u64) }
+  val frameStart = pbPutVarBack(dst, bodyStart, bodyLen)
+  pbFinishForward(dst, frameStart)
+}
+
+// Decode a length-prefixed Identify frame from `src[0 .. src.len)`.
+// Enforces minimal canonical varint length <= ID_MAX_MSG_BYTES.
+// Returns total frame bytes consumed (`hdrLen + bodyLen`) on success, or a `proto` error.
+fun identifyDecodeFramed(src: &Bytes, out: &mut IdentifyMsg): U64 {
+  if (src.len == 0u64) { return err(E_TRUNCATED, 0u64) }
+  if (src.len > MAX_LEN) { return err(E_TOO_LARGE, 0u64) }
+  val (bodyLen, hdrLen) = rdVar(src, 0u64, ld64(src, 0u64))
+  if (hdrLen == 0u64 || hdrLen > 5u64) { return err(E_VARINT, 0u64) }
+  if (hdrLen > src.len) { return err(E_TRUNCATED, 0u64) }
+  // Canonical minimal varint check (reject overlong encodings like 0x80 0x00)
+  if (varSize(bodyLen) != hdrLen) { return err(E_VARINT, 0u64) }
+  if (bodyLen > ID_MAX_MSG_BYTES) { return err(ID_E_CAP, 0u64) }
+  if (bodyLen > src.len - hdrLen) { return err(E_TRUNCATED, hdrLen) }
+  val end = hdrLen + bodyLen
+  val r = identifyDecodeRange(src, hdrLen, end, out)
+  if (isError(r)) { return r }
+  end
+}
