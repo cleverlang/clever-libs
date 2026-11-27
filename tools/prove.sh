@@ -3,7 +3,7 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 src=$1
-out=${2:-$here/out/$(basename "$src" .clv).proofs.json}
+out=${2:-$here/out/$(basename "$src" .clvr).proofs.json}
 max_kb=$(( ${PROVE_MAX_MB:-6000} * 1024 ))
 mkdir -p "$here/out/prove-cache" "$(dirname "$out")"
 log=$(mktemp)

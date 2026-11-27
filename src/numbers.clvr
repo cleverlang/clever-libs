@@ -13,7 +13,7 @@ inline fun isOctal8(w: U64): Bool =
   (w & 0xF8F8_F8F8_F8F8_F8F8u64) == 0x3030_3030_3030_3030u64
 
 // Decode 8 little-endian ASCII octal digits (byte 0 = MSB, byte 7 = LSB) into a 24-bit U64.
-// Proved bit-exact against scalar Horner evaluation in src/laws.clv and TarProofs.Numbers.
+// Proved bit-exact against scalar Horner evaluation in src/laws.clvr and TarProofs.Numbers.
 inline fun decodeOctal8(w: U64): U64 {
   val d = w & 0x0707_0707_0707_0707u64
   val d0 = d & 0x0007_0007_0007_0007u64

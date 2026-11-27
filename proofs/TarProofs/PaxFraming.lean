@@ -60,7 +60,7 @@ theorem pow_le_of_decLen_gt_one (n : Nat) (h : 10 â‰¤ n) : 10 ^ (decLen n - 1) â
     omega
 termination_by n
 
-/-- Exact 2-step PAX record total length formula (matching `src/pax.clv:paxRecordTotalLen`). -/
+/-- Exact 2-step PAX record total length formula (matching `src/pax.clvr:paxRecordTotalLen`). -/
 def paxRecordTotalLen (keyLen valLen : Nat) : Nat :=
   let body := keyLen + valLen + 3
   let d1 := decLen (body + 1)
