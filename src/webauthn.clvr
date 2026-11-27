@@ -35,14 +35,14 @@ const WA_F_REQUIRE_SIGN_COUNT: U64 = 2u64  // Reject (stored == 0 && current == 
 const WA_F_ALLOW_CROSS_ORIGIN: U64 = 4u64  // Allow clientDataJSON crossOrigin: true
 const WA_F_ALLOW_RESERVED_BITS: U64 = 8u64 // Allow RFU1/RFU2 bits (for forward-compat testing)
 
-// Pure WebAuthn flag validation predicate (proved in src/laws.clv & AuthProofs)
+// Pure WebAuthn flag validation predicate (proved in src/laws.clvr & AuthProofs)
 inline fun webauthnFlagsValid(flagsByte: U8, requireUp: Bool, requireUv: Bool, allowReserved: Bool): Bool =
   (allowReserved || ((flagsByte & (WA_BIT_RFU1 | WA_BIT_RFU2)) == 0u8)) &&
   (((flagsByte & WA_BIT_BS) == 0u8) || ((flagsByte & WA_BIT_BE) != 0u8)) &&
   (!requireUp || ((flagsByte & WA_BIT_UP) != 0u8)) &&
   (!requireUv || ((flagsByte & WA_BIT_UV) != 0u8))
 
-// Pure WebAuthn sign-count monotonicity predicate (proved in src/laws.clv & AuthProofs)
+// Pure WebAuthn sign-count monotonicity predicate (proved in src/laws.clvr & AuthProofs)
 inline fun webauthnSignCountValid(stored: U32, current: U32, requireNonZero: Bool): Bool {
   if (stored == 0u32 && current == 0u32) { !requireNonZero }
   else { current > stored }

@@ -32,7 +32,7 @@ const JWT_HAS_IAT: U64 = 4u64
 const JWT_HAS_ISS: U64 = 8u64
 const JWT_HAS_AUD: U64 = 16u64
 
-// Pure algorithm/key confinement predicate (proved in src/laws.clv & AuthProofs)
+// Pure algorithm/key confinement predicate (proved in src/laws.clvr & AuthProofs)
 inline fun jwtAlgKeyAllowed(headerAlg: U64, expectedAlg: U64, keyKind: U64): Bool =
   headerAlg != JWT_ALG_NONE &&
   headerAlg == expectedAlg &&

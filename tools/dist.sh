@@ -5,9 +5,9 @@ cd "$(dirname "$0")/.."
 d=${1:-dist}
 mkdir -p "$d"
 export CLEVER_TV=strict
-tools/clever.sh c src/api.clv --require-noabort -o "$d/clever_auth.c" > /dev/null
-tools/clever.sh header src/api.clv -o "$d/clever_auth.h"
-tools/clever.sh wasm src/api.clv --direct --require-noabort -o "$d/clever_auth.wasm" > /dev/null
+tools/clever.sh c src/api.clvr --require-noabort -o "$d/clever_auth.c" > /dev/null
+tools/clever.sh header src/api.clvr -o "$d/clever_auth.h"
+tools/clever.sh wasm src/api.clvr --direct --require-noabort -o "$d/clever_auth.wasm" > /dev/null
 CLEVER_WASM_CFLAGS="-O3 -Wl,-z,stack-size=262144" \
-  tools/clever.sh wasm src/api.clv --require-noabort -o "$d/clever_auth.llvm.wasm" > /dev/null
+  tools/clever.sh wasm src/api.clvr --require-noabort -o "$d/clever_auth.llvm.wasm" > /dev/null
 echo "dist: $(wc -c < "$d/clever_auth.c" | tr -d ' ') B C, $(wc -c < "$d/clever_auth.wasm" | tr -d ' ') B direct wasm, $(wc -c < "$d/clever_auth.llvm.wasm" | tr -d ' ') B llvm wasm"

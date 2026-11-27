@@ -23,7 +23,7 @@ const COSE_F_REQUIRE_TAG: U64 = 1u64  // Require CBOR Tag 18 (COSE_Sign1_Tagged)
 const COSE_F_CTAP2_KEY: U64   = 2u64  // Enforce CTAP2 canonical CBOR key ordering on COSE_Key
 const COSE_F_DETACHED: U64    = 4u64  // Payload in COSE_Sign1 is CBOR null; verify detachedPayload
 
-// Pure algorithm/key-type confinement predicate (proved in src/laws.clv & AuthProofs)
+// Pure algorithm/key-type confinement predicate (proved in src/laws.clvr & AuthProofs)
 inline fun coseAlgMatchesKey(alg: U64, kty: U64): Bool =
   (alg == COSE_ALG_ES256 && kty == COSE_KTY_EC2) ||
   (alg == COSE_ALG_EDDSA && kty == COSE_KTY_OKP)
