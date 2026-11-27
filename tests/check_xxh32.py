@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""XXH32 (src/xxhash32.clv) against xxhsum's sanity vectors and a model.
+"""XXH32 (src/xxhash32.clvr) against xxhsum's sanity vectors and a model.
 
     python3 -I tests/check_xxh32.py TRIAGE
 

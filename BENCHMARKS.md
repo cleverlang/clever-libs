@@ -51,8 +51,8 @@ loss, in between a tie.
 
 **What changed in Round 2 (root causes & fixes).**
 
-- **4–16 MiB decompression cliff root-caused and eliminated (`src/block_dec.clv`,
-  `src/frame.clv`):** Hardware profiling and size sweeps showed Clever (and `lz4_flex`)
+- **4–16 MiB decompression cliff root-caused and eliminated (`src/block_dec.clvr`,
+  `src/frame.clvr`):** Hardware profiling and size sweeps showed Clever (and `lz4_flex`)
   dropped smoothly from 1 MiB to 4 MiB while `liblz4` stayed flat. Apple M5's TAGE branch
   predictor memorized `decShort`'s combined `ll == 15 || mc == 15` exit at 64 KiB–1 MiB
   (<100K sequences) but overflowed at 4–16 MiB (210K–1M+ sequences), where the exit,
@@ -60,16 +60,16 @@ loss, in between a tie.
   loop exit. Replacing `decShort`/`seqSlow` with a single unified `decFast` loop using
   separate `ll < 15` / `mc < 15` branches and 64-byte SIMD copies (`wildLits64`,
   `wildMatchFast`), together with cache-hot per-block incremental XXH32 hashing in
-  `src/frame.clv`, eliminated all 20 decompression losses at 4–16 MiB (+10% to +22% at
+  `src/frame.clvr`, eliminated all 20 decompression losses at 4–16 MiB (+10% to +22% at
   16 MiB) and raised peak throughput from 27.3 to **32.4 GB/s**.
-- **Fast compression (`src/block_enc.clv`, `src/frame_enc.clv`):** Specialized `FastTable`
+- **Fast compression (`src/block_enc.clvr`, `src/frame_enc.clvr`):** Specialized `FastTable`
   for `base == 0` (`Fast16`/`Fast32`) vs non-zero prefix (`Fast16P`/`Fast32P`), peeled
   iteration 0 with a `U32` skip counter (eliminating the inner step guard), matched
   `liblz4`'s compare-first probe order, simplified `countEqual` to a single loop bound
   check (`room - 8`), and added unconditional 16-byte SIMD literal copies for `ll < 15`.
   Fast block compression moved from `0W / 3T / 12L` to `0W / 13T / 2L` vs `liblz4`, and
   flipped 1–16 MiB `lz4_flex` rows to consistent wins.
-- **LZ4-HC (`src/hc_enc.clv`):** Changed `hcReset` to zero only the 128 KiB `hashTable`
+- **LZ4-HC (`src/hc_enc.clvr`):** Changed `hcReset` to zero only the 128 KiB `hashTable`
   (sound because every valid head `>= HC_IDX0 = 65536` was inserted along with its
   `chainTable` slot and chain diffs are capped at `65535 < 65536`; verified with dirty
   workspaces in `fcheck -w`), split forward-only `wider0` from backward `searchBack` and

@@ -44,9 +44,9 @@ LZ4=${LZ4:-/opt/homebrew/bin/lz4}
 [[ -f $LZ4_INC/lz4frame.h && -x $LZ4 ]] || fail "liblz4 and the lz4 CLI are needed (brew install lz4)"
 
 step "obligations"
-$C check src/api.clv > /dev/null
-for f in src/*.clv; do
-  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clv).proofs.json" > "$OUT/prove.log" 2>&1 \
+$C check src/api.clvr > /dev/null
+for f in src/*.clvr; do
+  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clvr).proofs.json" > "$OUT/prove.log" 2>&1 \
     || { cat "$OUT/prove.log"; fail "clever prove $f"; }
   if grep -Eq '^(FAILED|failed|unproven)' "$OUT/prove.log"; then cat "$OUT/prove.log"; fail "a law of $f is not proven"; fi
   grep -E '^noabort' "$OUT/prove.log" | grep -v proven && fail "a @noabort obligation of $f failed"
@@ -54,18 +54,18 @@ for f in src/*.clv; do
   [[ $laws == 0 ]] || echo "   $f: $laws laws proven"
 done
 # the obligations of the API, exactly: a dropped `@noabort` or a weakened one fails
-tools/heavy.sh tools/prove.sh src/api.clv "$OUT/api.proofs.json" > "$OUT/prove.log" 2>&1 || { cat "$OUT/prove.log"; fail "clever prove src/api.clv"; }
+tools/heavy.sh tools/prove.sh src/api.clvr "$OUT/api.proofs.json" > "$OUT/prove.log" 2>&1 || { cat "$OUT/prove.log"; fail "clever prove src/api.clvr"; }
 grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
-$C c src/api.clv --require-noabort -o "$OUT/lz4.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
+$C c src/api.clvr --require-noabort -o "$OUT/lz4.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
 for target in c wasm; do
-  sites=$(python3 tools/sites.py src/api.clv --target $target 2>&1 | grep -c '^src/' || true)
-  [[ $sites == 0 ]] || { python3 tools/sites.py src/api.clv --target $target; fail "trap sites left ($target)"; }
+  sites=$(python3 tools/sites.py src/api.clvr --target $target 2>&1 | grep -c '^src/' || true)
+  [[ $sites == 0 ]] || { python3 tools/sites.py src/api.clvr --target $target; fail "trap sites left ($target)"; }
 done
 echo "   every export @noabort(strict); no trap site left on C or wasm"
 
-$C header src/api.clv -o "$OUT/clever_lz4.h"
-$C c tests/unit/unit.clv -o "$OUT/unit.c" > /dev/null
-$C header tests/unit/unit.clv -o "$OUT/unit.h"
+$C header src/api.clvr -o "$OUT/clever_lz4.h"
+$C c tests/unit/unit.clvr -o "$OUT/unit.c" > /dev/null
+$C header tests/unit/unit.clvr -o "$OUT/unit.h"
 clang -O1 -g -w -I "$OUT" tests/c/triage.c "$OUT/unit.c" "$OUT/lz4.c" -o "$OUT/triage"
 
 step "XXH32"
@@ -113,8 +113,8 @@ for mode in block frame; do
 done
 
 step "wasm: the LLVM route and clever wasm --direct"
-$C wasm src/api.clv --require-noabort -o "$OUT/lz4.llvm.wasm"
-$C wasm src/api.clv --require-noabort --direct -o "$OUT/lz4.direct.wasm"
+$C wasm src/api.clvr --require-noabort -o "$OUT/lz4.llvm.wasm"
+$C wasm src/api.clvr --require-noabort --direct -o "$OUT/lz4.direct.wasm"
 command -v wasm-validate > /dev/null && wasm-validate "$OUT/lz4.direct.wasm"
 python3 -I tools/wasm_traps.py "$OUT/lz4.direct.wasm"
 clang -O2 -w tests/c/natenc.c "$OUT/lz4.c" -I "$OUT" -I "$LZ4_INC" -L "$LZ4_LIB" -llz4 -o "$OUT/natenc"

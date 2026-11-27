@@ -81,12 +81,12 @@ memory; a `&Bytes` parameter is an (i32 pointer, i64 length) pair into that memo
 
 | path | what |
 |---|---|
-| `src/block_dec.clv` | the block decoder: a fast loop of whole sequences with wide copies, a safe loop that applies liblz4's end-of-block rules exactly |
-| `src/block_enc.clv` | the fast compressor (`LZ4_compress_generic`'s search, catch-up, sequences; U16 and U32 tables) |
-| `src/hc_enc.clv` | LZ4-HC: hash chains (levels 3..9, pattern analysis from 9) and the optimal parser (10..12) |
-| `src/frame.clv`, `src/frame_enc.clv` | frames: decoding with LZ4F's checks; encoding as `LZ4F_compressFrame` |
-| `src/xxhash32.clv` | XXH32 and its laws |
-| `src/errors.clv`, `src/api.clv` | result encoding; the exports |
+| `src/block_dec.clvr` | the block decoder: a fast loop of whole sequences with wide copies, a safe loop that applies liblz4's end-of-block rules exactly |
+| `src/block_enc.clvr` | the fast compressor (`LZ4_compress_generic`'s search, catch-up, sequences; U16 and U32 tables) |
+| `src/hc_enc.clvr` | LZ4-HC: hash chains (levels 3..9, pattern analysis from 9) and the optimal parser (10..12) |
+| `src/frame.clvr`, `src/frame_enc.clvr` | frames: decoding with LZ4F's checks; encoding as `LZ4F_compressFrame` |
+| `src/xxhash32.clvr` | XXH32 and its laws |
+| `src/errors.clvr`, `src/api.clvr` | result encoding; the exports |
 | `tests/` | the gate (`tests/run.sh`), the C and wasm checkers, the corpus generator, the unit package and its `clever.lock` |
 | `bench/` | the corpus, the C, Rust and wasm harnesses, liblz4 from source, `run.sh`, `report.py`; `bench/results/` the raw logs |
 | `tools/` | `clever.sh` (which compiler), `heavy.sh` (the host lock), `prove.sh`, `sites.py` (trap sites), `dist.sh` |
@@ -95,9 +95,9 @@ memory; a `&Bytes` parameter is an (i32 pointer, i64 length) pair into that memo
 ## Build
 
 ```sh
-tools/clever.sh c src/api.clv --require-noabort -o clever_lz4.c   # C
-tools/clever.sh header src/api.clv -o clever_lz4.h
-tools/clever.sh wasm src/api.clv --require-noabort --direct -o clever_lz4.wasm  # Wasm 2.0, direct emitter
+tools/clever.sh c src/api.clvr --require-noabort -o clever_lz4.c   # C
+tools/clever.sh header src/api.clvr -o clever_lz4.h
+tools/clever.sh wasm src/api.clvr --require-noabort --direct -o clever_lz4.wasm  # Wasm 2.0, direct emitter
 tools/dist.sh                                                      # dist/: all three
 ```
 

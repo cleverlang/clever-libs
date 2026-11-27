@@ -33,7 +33,7 @@ static uint64_t le32(const uint8_t *p) { return (uint64_t)p[0] | (uint64_t)p[1] 
 
 /* the frames of z (as tests/c/dfuzz.c's frame mode keeps them: checksums and header
  * already valid, so only blocks can be what Clever rejects), each compressed block
- * decoded with unit_decode_block as src/frame.clv does: 1 if one fails with
+ * decoded with unit_decode_block as src/frame.clvr does: 1 if one fails with
  * ERR_OFFSET_ZERO, 0 if none does, -1 on a malformed walk */
 static int frame_offset_zero(const uint8_t *z, size_t zn, size_t cap) {
   uint8_t *d = malloc(cap + 1);
