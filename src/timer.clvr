@@ -4,7 +4,7 @@ package cleverio
 //
 // All deadline math, wheel slot mapping, and min-heap priority queue operations are
 // `@noabort(strict)` with 0 traps, 0 allocations, and kernel-proven `proof by bv` laws
-// in `laws.clv`.
+// in `laws.clvr`.
 //
 // Async wrappers (`sleepMs`, `sleepUntil`, `intervalStep`) connect directly to the
 // CleverLang runtime reactor (`Clock.sleepMs` in Phase 2 once `@lang-runtime` lands).
@@ -75,7 +75,7 @@ fun wheelBucket(now: U64, deadline: U64): U64 {
 //   `ids[0..len)`       — timer token / task id
 //
 // Heap invariant: for all 1 <= i < len, deadlines[parent(i)] <= deadlines[i].
-// Index helpers proven in `laws.clv`.
+// Index helpers proven in `laws.clvr`.
 
 const TIMER_HEAP_MAX_CAP: U64 = 1048576u64
 

@@ -4,7 +4,7 @@ package cleverio
 //
 // Every core function in this module is `@noabort(strict)` with 0 traps, 0 heap
 // allocations, and 0 `unsafe`: all state lives in scalar cursors and caller-owned buffers.
-// Core index/bounds/framing invariants are kernel-proven in `laws.clv` (`proof by bv`).
+// Core index/bounds/framing invariants are kernel-proven in `laws.clvr` (`proof by bv`).
 
 // ---- Status / Error codes (high bit 63 marks error/need-more) -----------------------------
 
@@ -145,7 +145,7 @@ fun be32Byte3(v: U64): U8 = (v & 0xFFu64).truncU8()
 // Wire format: [len: u32 big-endian][payload: len bytes]
 // Maximum allowed payload is bounded by `maxFrame` (<= 0x7FFFFFFF).
 //
-// `lenDelimCheckHeader` is the pure scalar decision step proven in `laws.clv`:
+// `lenDelimCheckHeader` is the pure scalar decision step proven in `laws.clvr`:
 // Given available bytes `avail`, decoded 32-bit header `frameLen`, and `maxFrame`, returns:
 //   - total frame size `4 + frameLen` when complete and valid
 //   - CODEC_NEED_MORE when `avail < 4` or `avail < 4 + frameLen`
@@ -239,7 +239,7 @@ fun linePayloadLen(packed: U64): U64 = packed & 0xFFFFFFFFu64
 @noabort(strict)
 fun lineConsumed(packed: U64): U64 = (packed >> 32u64) & 0x7FFFFFFFu64
 
-// Pure scalar line-end classification (proven in `laws.clv`):
+// Pure scalar line-end classification (proven in `laws.clvr`):
 // `lfRel` = index of `\n` relative to `off`; `hasCr` = whether byte `lfRel - 1` is `\r`.
 @noabort(strict)
 fun lineFinish(lfRel: U64, hasCr: Bool, maxLine: U64): U64 =

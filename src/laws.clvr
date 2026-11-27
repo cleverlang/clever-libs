@@ -3,9 +3,9 @@ package cleverio
 // Kernel-proven formal laws (`clever prove`, `proof by bv` with LRAT certificates).
 //
 // Zero `sorry`, zero `axiom`, zero shortcuts. Every law proves properties directly over
-// the shipped `@noabort(strict)` functions in `codec.clv`, `sync.clv`, and `timer.clv`.
+// the shipped `@noabort(strict)` functions in `codec.clvr`, `sync.clvr`, and `timer.clvr`.
 
-// ---- 1. Ring Buffer Laws (`codec.clv`) ----------------------------------------------------
+// ---- 1. Ring Buffer Laws (`codec.clvr`) ----------------------------------------------------
 
 // Power-of-two slot masking always lands strictly inside [0, cap).
 law ring_slot_in_bounds(cursor: U64, cap: U64):
@@ -43,7 +43,7 @@ law ring_write_read_roundtrip(head: U64, tail: U64, cap: U64, n: U64):
   }
   proof by bv
 
-// ---- 2. LengthDelimited & Big-Endian Framing Laws (`codec.clv`) ---------------------------
+// ---- 2. LengthDelimited & Big-Endian Framing Laws (`codec.clvr`) ---------------------------
 
 // Big-endian u32 pack/unpack is an exact bijection on all 32-bit values.
 law be32_roundtrip_bytes(b0: U8, b1: U8, b2: U8, b3: U8): {
@@ -77,7 +77,7 @@ law len_delim_rejects_oversize(avail: U64, frameLen: U64, maxFrame: U64):
   lenDelimCheck(avail, frameLen, maxFrame) == CODEC_TOO_BIG
   proof by bv
 
-// ---- 3. Lines Codec Laws (`codec.clv`) ----------------------------------------------------
+// ---- 3. Lines Codec Laws (`codec.clvr`) ----------------------------------------------------
 
 // Accepted line result always satisfies payloadLen < consumed <= maxLine + 2 and
 // CRLF strips exactly 1 byte relative to LF.
@@ -100,7 +100,7 @@ law line_pack_roundtrip(payloadLen: U64, consumed: U64):
   }
   proof by bv
 
-// ---- 4. Semaphore Permit Conservation Laws (`sync.clv`) -----------------------------------
+// ---- 4. Semaphore Permit Conservation Laws (`sync.clvr`) -----------------------------------
 
 // Acquiring `n` permits preserves `0 <= avail <= maxPermits` and exact conservation:
 // when granted, `newAvail + n == avail`; when denied, `newAvail == avail`.
@@ -131,7 +131,7 @@ law sem_acquire_release_roundtrip(avail: U64, maxPermits: U64, n: U64):
   }
   proof by bv
 
-// ---- 5. CancelToken Monotonicity Laws (`sync.clv`) ----------------------------------------
+// ---- 5. CancelToken Monotonicity Laws (`sync.clvr`) ----------------------------------------
 
 // Cancellation is strictly monotonic: once cancelled, no state transition can un-cancel it.
 law cancel_fire_sets_cancelled(st: U64):
@@ -155,7 +155,7 @@ law cancel_child_propagates(parent: U64, child: U64): {
 }
   proof by bv
 
-// ---- 6. Timer Wheel, Deadline & Min-Heap Laws (`timer.clv`) -------------------------------
+// ---- 6. Timer Wheel, Deadline & Min-Heap Laws (`timer.clvr`) -------------------------------
 
 // Saturating deadline addition never wraps backwards (`deadlineAfter(now, d) >= now`).
 law deadline_after_monotonic(now: U64, delta: U64):

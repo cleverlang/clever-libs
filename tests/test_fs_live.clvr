@@ -1,6 +1,6 @@
 import cleverio.*
 
-// Live integration test for `fs.clv` and `net.clv` (TCP + UDP + Fs read/write/copy/dir).
+// Live integration test for `fs.clvr` and `net.clvr` (TCP + UDP + Fs read/write/copy/dir).
 
 partial fun main(io: Io) {
   val (out, err, inp, fs, clock, rng, net, args) = io

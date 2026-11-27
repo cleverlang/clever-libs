@@ -23,7 +23,7 @@ export CLEVER_TV="${CLEVER_TV:-strict}"
 CC="${CC:-clang}"
 
 echo "== [1/5] @noabort(strict) & 0-trap C codegen (CLEVER_TV=$CLEVER_TV) =="
-./tools/clever.sh c src/lib.clv --require-noabort -o out/cleverio_core.c
+./tools/clever.sh c src/lib.clvr --require-noabort -o out/cleverio_core.c
 traps=$(grep -vE '^\s*(\*|//)' out/cleverio_core.c | grep -c '__builtin_trap' || true)
 if [[ "$traps" != "0" ]]; then
   echo "FAIL: found $traps __builtin_trap() calls in out/cleverio_core.c"
@@ -46,7 +46,7 @@ if grep -rnE '^\s*[^/].*\b(sorry|axiom|admit)\b' src/; then
   echo "FAIL: found sorry/axiom/admit in src/"
   exit 1
 fi
-prove_out=$(./tools/clever.sh prove src/laws.clv -o out/laws.proofs.json --cache out/prove-cache)
+prove_out=$(./tools/clever.sh prove src/laws.clvr -o out/laws.proofs.json --cache out/prove-cache)
 echo "$prove_out"
 if echo "$prove_out" | grep -q '^FAILED'; then
   echo "FAIL: one or more laws failed"
@@ -60,13 +60,13 @@ fi
 echo "ok: $proven_count/$proven_count laws kernel-proven"
 
 echo "== [3/5] Unit tests (interpreter, native -O2, ASan/UBSan, -DCLEVER_SIM) =="
-[[ $(./tools/clever.sh run tests/unit_core.clv testCoreAll) == "0" ]] || { echo "FAIL unit_core interp"; exit 1; }
-[[ $(./tools/clever.sh run tests/unit_async.clv testAsyncAll) == "0" ]] || { echo "FAIL unit_async interp"; exit 1; }
-[[ $(./tools/clever.sh run examples/chat_hub.clv runChatHub 20) == "584" ]] || { echo "FAIL chat_hub interp"; exit 1; }
+[[ $(./tools/clever.sh run tests/unit_core.clvr testCoreAll) == "0" ]] || { echo "FAIL unit_core interp"; exit 1; }
+[[ $(./tools/clever.sh run tests/unit_async.clvr testAsyncAll) == "0" ]] || { echo "FAIL unit_async interp"; exit 1; }
+[[ $(./tools/clever.sh run examples/chat_hub.clvr runChatHub 20) == "584" ]] || { echo "FAIL chat_hub interp"; exit 1; }
 
-./tools/clever.sh c tests/unit_core.clv -o out/unit_core.c
-./tools/clever.sh c tests/unit_async.clv -o out/unit_async.c
-./tools/clever.sh c examples/chat_hub.clv -o out/chat_hub.c
+./tools/clever.sh c tests/unit_core.clvr -o out/unit_core.c
+./tools/clever.sh c tests/unit_async.clvr -o out/unit_async.c
+./tools/clever.sh c examples/chat_hub.clvr -o out/chat_hub.c
 
 cat > out/test_unit_main.c <<'C'
 #include <stdint.h>
@@ -125,15 +125,15 @@ CLEVER_THREADS=4 ./out/chat_hub_bin
 echo "ok: unit_core, unit_async (1T/4T/ASan+UBSan/-DCLEVER_SIM), chat_hub all passed"
 
 echo "== [4/5] Deterministic simulation (clever sim + native -DCLEVER_SIM replay) =="
-safe_out=$(./tools/clever.sh sim examples/sim_chaos.clv --entry gatewaySafe 5 --seeds 500)
+safe_out=$(./tools/clever.sh sim examples/sim_chaos.clvr --entry gatewaySafe 5 --seeds 500)
 [[ "$safe_out" == "500 seeds passed (1 distinct result)" ]] || { echo "FAIL gatewaySafe: $safe_out"; exit 1; }
-pipe_out=$(./tools/clever.sh sim examples/sim_chaos.clv --entry simPipeline 5 --seeds 200)
+pipe_out=$(./tools/clever.sh sim examples/sim_chaos.clvr --entry simPipeline 5 --seeds 200)
 [[ "$pipe_out" == "200 seeds passed (1 distinct result)" ]] || { echo "FAIL simPipeline: $pipe_out"; exit 1; }
-if racy_out=$(./tools/clever.sh sim examples/sim_chaos.clv --entry gatewayRacy 5 --seeds 500 2>&1); then
+if racy_out=$(./tools/clever.sh sim examples/sim_chaos.clvr --entry gatewayRacy 5 --seeds 500 2>&1); then
   echo "FAIL: gatewayRacy should have found a failing seed"; exit 1
 fi
 bad_seed=$(echo "$racy_out" | sed -n 's/^seed \([0-9]*\):.*/\1/p')
-./tools/clever.sh c examples/sim_chaos.clv --seed "$bad_seed" -o out/sim_chaos_bad.c
+./tools/clever.sh c examples/sim_chaos.clvr --seed "$bad_seed" -o out/sim_chaos_bad.c
 cat > out/sim_bad_main.c <<'C'
 #include <stdint.h>
 extern uint64_t gatewayRacy(uint64_t);
@@ -147,15 +147,15 @@ echo "ok: gatewaySafe (500/500), simPipeline (200/200), gatewayRacy trapped dete
 
 echo "== [5/5] Live filesystem & networking tests =="
 rm -rf out/tmpfs && mkdir -p out/tmpfs
-./tools/clever.sh c tests/test_fs_live.clv --exe -o out/test_fs_live
+./tools/clever.sh c tests/test_fs_live.clvr --exe -o out/test_fs_live
 live_out=$(cd out/tmpfs && ../test_fs_live)
 [[ "$live_out" == "LIVE_FS_NET_OK" ]] || { echo "FAIL test_fs_live: $live_out"; exit 1; }
 echo "ok: live Fs + UDP + TCP + LengthDelimited passed"
 
-if [[ -f tests/test_async_net_live.clv ]]; then
+if [[ -f tests/test_async_net_live.clvr ]]; then
   echo "== [5b/5] Live M:N async reactor tests (1,000 TCP conns + 1,000 timers + SO_REUSEPORT + Fs.split + sendFile) =="
   rm -rf out/tmpasync && mkdir -p out/tmpasync
-  ./tools/clever.sh c tests/test_async_net_live.clv --exe -o out/test_async_net_live
+  ./tools/clever.sh c tests/test_async_net_live.clvr --exe -o out/test_async_net_live
   async_out=$(cd out/tmpasync && CLEVER_THREADS=4 ../test_async_net_live)
   [[ "$async_out" == "LIVE_ASYNC_NET_1000_OK" ]] || { echo "FAIL test_async_net_live: $async_out"; exit 1; }
   echo "ok: $async_out (CLEVER_THREADS=4)"

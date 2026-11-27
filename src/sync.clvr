@@ -4,7 +4,7 @@ package cleverio
 //
 // Design:
 //   - Pure `@noabort(strict)` state-machine cores for `Semaphore` permit conservation and
-//     `CancelToken` monotonicity (kernel-proven with `proof by bv` in `laws.clv`).
+//     `CancelToken` monotonicity (kernel-proven with `proof by bv` in `laws.clvr`).
 //   - Zero-spin async primitives built directly on CleverLang's `Channel<T>`, `actor class`,
 //     and `Atomic<U64>` — 100% data-race-free at compile time AND deterministic under
 //     `-DCLEVER_SIM`!
