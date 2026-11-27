@@ -9,19 +9,19 @@ proven and what is only tested, and the performance techniques.
 
 | File | What |
 |---|---|
-| `src/errors.clv` | results and errors: a value, or `0 - code` (`isError(r)` is `r > 2^64 - 64`) |
-| `src/checksum.clv` | CRC-32 (slice-by-8, four interleaved registers joined in GF(2)), Adler-32 (64 bytes a step: four independent `udotU8` streams) |
-| `src/huffdec.clv` | Huffman decoding tables (primary 11/9/7 bits + subtables, libdeflate's table doubling), up to three literals per entry |
-| `src/inflate.clv` | the inflater: fast loop, checked slow loop, stored/fixed/dynamic blocks, the zlib wrapper |
-| `src/huffenc.clv` | length-limited code lengths (radix sort, Moffat-Katajainen, miniz's repair), canonical codes |
-| `src/match.clv` | the encoder's workspace, hash chains, longest match |
-| `src/deflate.clv` | the encoder: zlib's greedy and lazy parsers and level table, block writer, zlib wrapper |
-| `src/chunks.clv` | the chunk walk, IHDR/PLTE/tRNS rules, the image geometry (row sizes, Adam7 passes) |
-| `src/filter.clv` | scanline reconstruction (decoder) and filtering with libpng's heuristic (encoder) |
-| `src/expand.clv` | RGBA8 conversion and the Adam7 scatter |
-| `src/decode.clv` | PNG decoding: the workspace layout and the pipeline |
-| `src/encode.clv` | PNG encoding |
-| `src/api.clv` | the C ABI exports (the only file passed to `clever c`, `clever header`, `clever wasm`) |
+| `src/errors.clvr` | results and errors: a value, or `0 - code` (`isError(r)` is `r > 2^64 - 64`) |
+| `src/checksum.clvr` | CRC-32 (slice-by-8, four interleaved registers joined in GF(2)), Adler-32 (64 bytes a step: four independent `udotU8` streams) |
+| `src/huffdec.clvr` | Huffman decoding tables (primary 11/9/7 bits + subtables, libdeflate's table doubling), up to three literals per entry |
+| `src/inflate.clvr` | the inflater: fast loop, checked slow loop, stored/fixed/dynamic blocks, the zlib wrapper |
+| `src/huffenc.clvr` | length-limited code lengths (radix sort, Moffat-Katajainen, miniz's repair), canonical codes |
+| `src/match.clvr` | the encoder's workspace, hash chains, longest match |
+| `src/deflate.clvr` | the encoder: zlib's greedy and lazy parsers and level table, block writer, zlib wrapper |
+| `src/chunks.clvr` | the chunk walk, IHDR/PLTE/tRNS rules, the image geometry (row sizes, Adam7 passes) |
+| `src/filter.clvr` | scanline reconstruction (decoder) and filtering with libpng's heuristic (encoder) |
+| `src/expand.clvr` | RGBA8 conversion and the Adam7 scatter |
+| `src/decode.clvr` | PNG decoding: the workspace layout and the pipeline |
+| `src/encode.clvr` | PNG encoding |
+| `src/api.clvr` | the C ABI exports (the only file passed to `clever c`, `clever header`, `clever wasm`) |
 
 ## Workspaces instead of allocation
 

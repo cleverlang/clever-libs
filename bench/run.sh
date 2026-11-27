@@ -22,10 +22,10 @@ PNGI=/opt/homebrew/opt/libpng/include
 PNGL=/opt/homebrew/opt/libpng/lib
 mkdir -p "$OUT/corpus"
 clang -O2 -w -I "$PNGI" bench/corpus.c -L "$PNGL" -lpng16 -lz -lm -o "$OUT/corpus_gen" && "$OUT/corpus_gen" "$OUT/corpus" > /dev/null
-CLEVER_TV=strict $C c src/api.clv -o "$OUT/png.c" > /dev/null
-$C header src/api.clv -o "$OUT/png_clever.h"
-CLEVER_TV=strict $C wasm src/api.clv -o "$OUT/png.llvm.wasm"
-CLEVER_TV=strict $C wasm src/api.clv --direct -o "$OUT/png.direct.wasm"
+CLEVER_TV=strict $C c src/api.clvr -o "$OUT/png.c" > /dev/null
+$C header src/api.clvr -o "$OUT/png_clever.h"
+CLEVER_TV=strict $C wasm src/api.clvr -o "$OUT/png.llvm.wasm"
+CLEVER_TV=strict $C wasm src/api.clvr --direct -o "$OUT/png.direct.wasm"
 (cd bench/rust && RUSTFLAGS="-C target-cpu=native" cargo build --release --offline -q)
 R=bench/rust/target/release/librustpng_bench.a
 sed 's/^int main(/static int pngcheck_main(/' tests/c/pngcheck.c > "$OUT/pngcheck_lib.c"

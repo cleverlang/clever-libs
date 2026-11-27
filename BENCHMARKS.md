@@ -166,7 +166,7 @@ image, against the same Round 1 C:
 
 ## Round 2: multi-row reconstruction of Average and Paeth rows
 
-One change: `waveRows` (`src/filter.clv`, docs/DESIGN.md, "Unfiltering") reconstructs R
+One change: `waveRows` (`src/filter.clvr`, docs/DESIGN.md, "Unfiltering") reconstructs R
 consecutive Average/Paeth rows together, row r one pixel behind row r − 1. Each step then
 advances R independent chains at once in one 16-byte vector, instead of one chain per row.
 R is 16 rows at 1 byte per pixel, 4 at 2–4 bytes, and 2 at 6 and 8 bytes.
@@ -308,7 +308,7 @@ Median over 16 images: libpng / Clever 1.641 (range 1.11-2.25); Rust png / Cleve
 
 ## Round 3: the palette-index check, 64 bytes a step
 
-One change: `badIndex` (`src/expand.clv`) checks a row of 8-bit indices against the
+One change: `badIndex` (`src/expand.clvr`) checks a row of 8-bit indices against the
 palette with `max` over 16-byte vectors and one `maxLane`, instead of one compare per byte.
 Strict rule 3 (docs/DESIGN.md) needs the check whenever PLTE has fewer than 256 entries.
 
@@ -496,7 +496,7 @@ So the native and direct-route changes below come from the sources, and the LLVM
 jump from the compiler.
 
 **Two changes:**
-- **Adler-32 with `udotU8`** (`src/checksum.clv`). Each 16-byte block is two byte dot
+- **Adler-32 with `udotU8`** (`src/checksum.clvr`). Each 16-byte block is two byte dot
   products, one with ones (the block sum) and one with the weights 16..1. On arm64 that is
   two `UDOT` instructions. Over 16 MiB it takes 0.56 ms, against 1.07 ms for Round 3's U16
   lanes and 0.75 ms for zlib.
@@ -509,7 +509,7 @@ jump from the compiler.
     `udot` in the assembly).
   - Adler-32 of 16 MiB in Node: LLVM route 1.15 → 1.29 ms (it was 5.88 with the old
     reference), direct route 5.66 → 4.77 ms.
-- **Match copies** (`src/inflate.clv`): a distance of 16 or more copies its first 32 bytes
+- **Match copies** (`src/inflate.clvr`): a distance of 16 or more copies its first 32 bytes
   as four 8-byte copies with no length test, then 16 at a time.
   - Most matches here are 32 bytes or shorter (BS220: 96%, ui: 65%), and the loop's exit
     branch was unpredictable.
@@ -669,8 +669,8 @@ keeping full Adler-32 + CRC-32 + palette bounds verification, eliminate the L6 p
 encode deficit against `libpng`, and enforce zero reachable wasm traps on both routes.
 
 What changed:
-- **Triple-literal Huffman table & spill-free `fastBlock`** (`src/huffdec.clv`,
-  `src/inflate.clv`):
+- **Triple-literal Huffman table & spill-free `fastBlock`** (`src/huffdec.clvr`,
+  `src/inflate.clvr`):
   - Packed up to three literals per 11-bit primary entry (`E_LIT_1`/`E_LIT_2`/`E_LIT_3` in
     bits 6..7, bytes in bits 8..31; proven by new law `multi_literal_entry`), covering
     88–89% of photograph/icon literals three at a time.
@@ -684,20 +684,20 @@ What changed:
     staying scalar 64-bit on direct wasm), specialized `dist == 1` RLE with
     `0x0101010101010101` multiplication, outlined `copyMatchSlow` (`dist == 2..15`), and
     kept `fastBlock` standalone (0 stack spills in the hot loop).
-- **4-way 64-byte `udotU8` Adler-32** (`src/checksum.clv`):
+- **4-way 64-byte `udotU8` Adler-32** (`src/checksum.clvr`):
   - `adlerChunk64` runs four independent 16-byte `udotU8` streams per 64 bytes (reducing once
     per 5,504 bytes; bounds proven in `adler_chunk_lanes`), breaking the loop-carried `udot`
     latency chain (~63 GB/s on M5 Max, cutting Adler-32 on `ui-1920` and `BS220` by ~3×).
-- **Direct-to-destination unfiltering & 8-row dual wavefronts** (`src/filter.clv`,
-  `src/expand.clv`, `src/decode.clv`):
+- **Direct-to-destination unfiltering & 8-row dual wavefronts** (`src/filter.clvr`,
+  `src/expand.clvr`, `src/decode.clvr`):
   - Non-interlaced `FMT_RAW` rows without bit padding reconstruct straight from `ws` into
     `dst` (no in-place write + per-row `memcpy`), with 64-byte unrolled `upRowTo`, explicit
     8-bit SIMD `predict16` in `paethRowTo` (3 and 4 bpp, avoiding clang's SLP lane-extract
     penalty), fused 64-byte SIMD `copyCheckIdx8` for indexed filter-None rows, and 8-row dual
     `Vec<U8, 16>` wavefronts (`wave8x4AvgTo`, `wave8x4PaethTo`) for 3- and 4-bpp Average/Paeth
     runs (covering `photo-1920`'s 1,079 3-bpp Average rows).
-- **Faster filtered L6/L9 match finding & 0-trap Wasm block writer** (`src/match.clv`,
-  `src/deflate.clv`):
+- **Faster filtered L6/L9 match finding & 0-trap Wasm block writer** (`src/match.clvr`,
+  `src/deflate.clvr`):
   - Inlined 8-byte XOR match comparison in `longestMatch` (0 per-iteration bounds checks).
   - For adaptive PNG-filtered streams (`filtered == true`, which discard matches ≤ 5 bytes),
     `parseLazy` hashes 4 bytes (`hash4`/`insertPos4`) and seeds `prevLen >= 5` in

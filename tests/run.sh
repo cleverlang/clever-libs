@@ -47,9 +47,9 @@ CC_PNG=(-I "$OUT" -I "$PNGI" -L "$PNGL" -lpng16 -lz)
 ASAN=(-O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all)
 
 step "obligations"
-$C check src/api.clv > /dev/null
-for f in src/*.clv; do
-  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clv).proofs.json" > "$OUT/prove.log" 2>&1 \
+$C check src/api.clvr > /dev/null
+for f in src/*.clvr; do
+  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clvr).proofs.json" > "$OUT/prove.log" 2>&1 \
     || { cat "$OUT/prove.log"; fail "clever prove $f"; }
   if grep -Eq '^(FAILED|failed)|^prove: killed' "$OUT/prove.log"; then cat "$OUT/prove.log"; fail "a proof of $f fails"; fi
   for law in $(grep -E '^unproven' "$OUT/prove.log" | awk '{print $2}'); do
@@ -58,16 +58,16 @@ for f in src/*.clv; do
   done
   laws=$(grep -c '^proven' "$OUT/prove.log" || true)
   tested=$(grep -c '^unproven' "$OUT/prove.log" || true)
-  [[ $f == src/api.clv ]] && grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' > "$OUT/noabort.txt"
+  [[ $f == src/api.clvr ]] && grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' > "$OUT/noabort.txt"
   echo "   $f: $laws laws proven$([[ $tested != 0 ]] && echo ", $tested tested")"
 done
 diff -u tests/noabort.expect "$OUT/noabort.txt" || fail "the @noabort obligations differ from tests/noabort.expect"
-$C c src/api.clv --require-noabort -o "$OUT/png.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
-$C header src/api.clv -o "$OUT/png_clever.h"
-sites=$(python3 tools/sites.py src/api.clv 2>&1 | grep -c '^src/' || true)
-[[ $sites == 0 ]] || { python3 tools/sites.py src/api.clv; fail "C trap sites left"; }
-wsites=$(python3 tools/sites.py src/api.clv --target wasm 2>&1 | grep -c '^src/' || true)
-[[ $wsites == 0 ]] || { python3 tools/sites.py src/api.clv --target wasm; fail "wasm trap sites left"; }
+$C c src/api.clvr --require-noabort -o "$OUT/png.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
+$C header src/api.clvr -o "$OUT/png_clever.h"
+sites=$(python3 tools/sites.py src/api.clvr 2>&1 | grep -c '^src/' || true)
+[[ $sites == 0 ]] || { python3 tools/sites.py src/api.clvr; fail "C trap sites left"; }
+wsites=$(python3 tools/sites.py src/api.clvr --target wasm 2>&1 | grep -c '^src/' || true)
+[[ $wsites == 0 ]] || { python3 tools/sites.py src/api.clvr --target wasm; fail "wasm trap sites left"; }
 echo "   $(wc -l < tests/noabort.expect | tr -d ' ') exports @noabort(strict), proven; no C or wasm trap site left"
 
 step "checksums, inflate, deflate (native and ASan/UBSan)"
@@ -107,8 +107,8 @@ tools/heavy.sh "$OUT/dfuzz" zlib "$seed" "$nz" "$fdir" $(cat "$OUT/fuzz-seeds.tx
 "$OUT/dfuzz" enc "$seed" "$ne" "$fdir" | tail -1
 
 step "wasm: the LLVM route and clever wasm --direct"
-$C wasm src/api.clv --require-noabort -o "$OUT/png.llvm.wasm"
-$C wasm src/api.clv --direct --require-noabort -o "$OUT/png.direct.wasm"
+$C wasm src/api.clvr --require-noabort -o "$OUT/png.llvm.wasm"
+$C wasm src/api.clvr --direct --require-noabort -o "$OUT/png.direct.wasm"
 command -v wasm-validate > /dev/null && wasm-validate "$OUT/png.direct.wasm" && wasm-validate "$OUT/png.llvm.wasm"
 command -v wasm2wat > /dev/null && python3 -I tools/wasm_traps.py "$OUT/png.direct.wasm" > /dev/null || { python3 -I tools/wasm_traps.py "$OUT/png.direct.wasm"; fail "reachable trap check in direct wasm"; }
 command -v wasm2wat > /dev/null && python3 -I tools/wasm_traps.py "$OUT/png.llvm.wasm" > /dev/null || { python3 -I tools/wasm_traps.py "$OUT/png.llvm.wasm"; fail "reachable trap check in llvm wasm"; }

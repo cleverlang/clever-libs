@@ -7,7 +7,7 @@ package png
 //    source when there is one IDAT, else from a copy of their data made contiguous. It must
 //    inflate to exactly the image's filtered size (ERR_IMAGE_SIZE), end exactly at the end
 //    of the last IDAT, and keep its distances inside the window CINFO declares.
-// 3. Each row is reconstructed in place in the inflated data (filter.clv), the row above
+// 3. Each row is reconstructed in place in the inflated data (filter.clvr), the row above
 //    being the previous row there, then copied to the destination (FMT_RAW), expanded
 //    (FMT_RGBA8), and for Adam7 scattered to its pixels' places.
 //

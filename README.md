@@ -44,7 +44,7 @@ with a C ABI and to WebAssembly 2.0, through LLVM or Clever's verified direct em
 
 | Path | What |
 |---|---|
-| `src/` | the Clever package `png` (`clever.toml`); docs/DESIGN.md has the module table. The exports: `src/api.clv` |
+| `src/` | the Clever package `png` (`clever.toml`); docs/DESIGN.md has the module table. The exports: `src/api.clvr` |
 | `tests/` | the gate (`tests/run.sh`), the corpus generator, the C harnesses (libpng/zlib comparisons, fuzzer), the wasm check, the trust-surface lock (`tests/unit/clever.lock`) |
 | `bench/` | the benchmark images (`bench/corpus.c`), the in-process benchmarks (`bench/run.sh`), the Rust comparison library (`bench/rust`), the wasm benchmark |
 | `tools/` | `clever.sh` (which compiler), `heavy.sh` (the host lock), `prove.sh` (a memory ceiling), `sites.py` (C and wasm trap sites by source line), `wasm_traps.py` (reachable wasm trap check), `dist.sh` |
@@ -83,7 +83,7 @@ uint64_t size = clever_png_encode(out, cap, px, px_len, w, h, ct, depth, pal, np
 | `clever_png_crc32(crc, buf, n)`, `clever_png_adler32(adler, buf, n)` | zlib's crc32 / adler32 |
 | `clever_png_is_error(r)`, `clever_png_error_code(r)` | results: a value, or an error encoded as `(uint64_t)-code` |
 
-**Error codes** (`src/errors.clv`):
+**Error codes** (`src/errors.clvr`):
 
 | Codes | Meaning |
 |---|---|
@@ -98,9 +98,9 @@ change (the inflater's copies overrun into room it keeps). Not supported: APNG f
 ## Build
 
 ```sh
-tools/clever.sh c src/api.clv --require-noabort -o png.c     # C
-tools/clever.sh header src/api.clv -o png.h
-tools/clever.sh wasm src/api.clv --direct --require-noabort -o png.wasm  # or without --direct: LLVM
+tools/clever.sh c src/api.clvr --require-noabort -o png.c     # C
+tools/clever.sh header src/api.clvr -o png.h
+tools/clever.sh wasm src/api.clvr --direct --require-noabort -o png.wasm  # or without --direct: LLVM
 tools/dist.sh                                                  # dist/: all three
 ```
 
