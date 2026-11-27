@@ -8,8 +8,8 @@
 #                           the tested laws with --n 20000
 #
 #  1. obligations: `clever check`; the vector tables agree three ways (tools/gen_tables.py);
-#     every law of src/laws.clv proven by the kernel (`clever prove`, none unproven); the
-#     tested laws of src/tested.clv pass `clever test` and are exactly tests/tested_laws.txt;
+#     every law of src/laws.clvr proven by the kernel (`clever prove`, none unproven); the
+#     tested laws of src/tested.clvr pass `clever test` and are exactly tests/tested_laws.txt;
 #     the @noabort obligations exactly as tests/noabort.expect has them (every export
 #     `@noabort(strict)`, proven); `clever c --require-noabort`; no trap site in C or Wasm
 #     (tools/sites.py) and no trap call in the emitted C; no `unsafe` in src/
@@ -36,29 +36,29 @@ step() { echo "== $*"; }
 [[ -x deps/clever/clever && -f deps/simdutf/simdutf.cpp ]] || fail "deps/ is missing: run tools/fetch_deps.sh"
 
 step "obligations"
-$C check src/api.clv > /dev/null
+$C check src/api.clvr > /dev/null
 python3 -I tools/gen_tables.py --check > "$OUT/tables.log" || { cat "$OUT/tables.log"; fail "the vector tables differ"; }
-tools/heavy.sh tools/prove.sh src/laws.clv "$OUT/laws.proofs.json" > "$OUT/laws.log" 2>&1 \
-  || { cat "$OUT/laws.log"; fail "clever prove src/laws.clv"; }
+tools/heavy.sh tools/prove.sh src/laws.clvr "$OUT/laws.proofs.json" > "$OUT/laws.log" 2>&1 \
+  || { cat "$OUT/laws.log"; fail "clever prove src/laws.clvr"; }
 grep -Eq '^(FAILED|failed|unproven)' "$OUT/laws.log" && { grep -E '^(FAILED|failed|unproven)' "$OUT/laws.log"; fail "a law is not proven"; }
 laws=$(grep -c '^proven' "$OUT/laws.log" || true)
-[[ $laws == $(grep -c '^law ' src/laws.clv) ]] || fail "$laws laws proven of $(grep -c '^law ' src/laws.clv)"
-grep -E '^law' src/tested.clv | sed -E 's/^law ([a-z0-9_]+).*/\1/' | diff -u tests/tested_laws.txt - || fail "tests/tested_laws.txt is not the laws of src/tested.clv"
+[[ $laws == $(grep -c '^law ' src/laws.clvr) ]] || fail "$laws laws proven of $(grep -c '^law ' src/laws.clvr)"
+grep -E '^law' src/tested.clvr | sed -E 's/^law ([a-z0-9_]+).*/\1/' | diff -u tests/tested_laws.txt - || fail "tests/tested_laws.txt is not the laws of src/tested.clvr"
 tn=$([[ $full == 1 ]] && echo 20000 || echo 2000)
-tools/heavy.sh $C test src/tested.clv --n $tn > "$OUT/tested.log" 2>&1 || { cat "$OUT/tested.log"; fail "a tested law fails"; }
+tools/heavy.sh $C test src/tested.clvr --n $tn > "$OUT/tested.log" 2>&1 || { cat "$OUT/tested.log"; fail "a tested law fails"; }
 grep -q ", 0 failed, 0 untested" "$OUT/tested.log" || { cat "$OUT/tested.log"; fail "a tested law fails"; }
-tools/heavy.sh tools/prove.sh src/api.clv "$OUT/api.proofs.json" > "$OUT/prove.log" 2>&1 \
-  || { cat "$OUT/prove.log"; fail "clever prove src/api.clv"; }
+tools/heavy.sh tools/prove.sh src/api.clvr "$OUT/api.proofs.json" > "$OUT/prove.log" 2>&1 \
+  || { cat "$OUT/prove.log"; fail "clever prove src/api.clvr"; }
 grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - \
   || fail "the @noabort obligations differ from tests/noabort.expect"
-[[ $(grep -c '^@noabort(strict)$' src/api.clv) == $(grep -c '^export fun' src/api.clv) ]] || fail "an export is not @noabort(strict)"
+[[ $(grep -c '^@noabort(strict)$' src/api.clvr) == $(grep -c '^export fun' src/api.clvr) ]] || fail "an export is not @noabort(strict)"
 for t in c wasm; do
-  s=$(tools/heavy.sh python3 -I tools/sites.py src/api.clv --target $t 2>&1 | grep -c '^src/' || true)
-  [[ $s == 0 ]] || { python3 -I tools/sites.py src/api.clv --target $t; fail "trap sites left ($t)"; }
+  s=$(tools/heavy.sh python3 -I tools/sites.py src/api.clvr --target $t 2>&1 | grep -c '^src/' || true)
+  [[ $s == 0 ]] || { python3 -I tools/sites.py src/api.clvr --target $t; fail "trap sites left ($t)"; }
 done
 tools/heavy.sh tools/build_test.sh > "$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; fail "build (clever c --require-noabort, drivers)"; }
 [[ $(grep -v '^ \*' out/c/clever_utf8.c | grep -c '__builtin_trap()' || true) == 0 ]] || fail "a trap call in the emitted C"
-if grep -nE '\bunsafe\b' src/*.clv | grep -vE '^[^:]+:[0-9]+:\s*//'; then fail "unsafe in src/"; fi
+if grep -nE '\bunsafe\b' src/*.clvr | grep -vE '^[^:]+:[0-9]+:\s*//'; then fail "unsafe in src/"; fi
 echo "   $laws laws proven, $(grep -c . tests/tested_laws.txt) tested (--n $tn); $(grep -c . tests/noabort.expect) exports @noabort(strict), proven; no trap site (C, Wasm)"
 
 step "wasm"

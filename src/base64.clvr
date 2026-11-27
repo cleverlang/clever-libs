@@ -6,7 +6,7 @@ package utf8
 inline fun b64Url(opt: U64): Bool = opt == 1u64 || opt == 3u64
 inline fun b64Padded(opt: U64): Bool = opt == 0u64 || opt == 3u64
 
-// ---- the alphabets (src/laws.clv proves each a bijection 0..63 ↔ its 64 characters) ------
+// ---- the alphabets (src/laws.clvr proves each a bijection 0..63 ↔ its 64 characters) ------
 
 fun b64Enc(v: U8, url: Bool): U8 =
   if (v < 26u8) { v + 65u8 }
@@ -87,7 +87,7 @@ inline fun b64DecTbls(url: Bool): (Vec<U8, 16>, Vec<U8, 16>, Vec<U8, 16>, Vec<U8
 
 // The 6-bit values of 16 characters, and a vector whose lanes are non-zero where a
 // character is outside the alphabet (Muła's nibble classes: the classes of the high nibble
-// as bits, the low nibbles each class rules out as bits; src/laws.clv proves both tables).
+// as bits, the low nibbles each class rules out as bits; src/laws.clvr proves both tables).
 inline fun b64DecodeLanesTbl(
   c: Vec<U8, 16>, hiT: Vec<U8, 16>, loT: Vec<U8, 16>, rollT: Vec<U8, 16>, special: Vec<U8, 16>
 ): (Vec<U8, 16>, Vec<U8, 16>) {

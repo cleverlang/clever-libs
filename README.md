@@ -57,12 +57,12 @@ only smoke-tests those other two builds (`-arch x86_64` under Rosetta 2, `-DCLEV
 
 | Path | What |
 |---|---|
-| `src/api.clv` | the exports |
-| `src/scalar.clv` | the scalar reference: decoders, encoders, error rules |
-| `src/validate.clv` | Keiser–Lemire UTF-8 validation |
-| `src/compact.clv`, `src/transcode.clv`, `src/tables.clv` | the vector transcoders and their compaction tables |
-| `src/base64.clv` | Base64 |
-| `src/laws.clv` | proven laws; `src/tested.clv`: tested laws |
+| `src/api.clvr` | the exports |
+| `src/scalar.clvr` | the scalar reference: decoders, encoders, error rules |
+| `src/validate.clvr` | Keiser–Lemire UTF-8 validation |
+| `src/compact.clvr`, `src/transcode.clvr`, `src/tables.clvr` | the vector transcoders and their compaction tables |
+| `src/base64.clvr` | Base64 |
+| `src/laws.clvr` | proven laws; `src/tested.clvr`: tested laws |
 | `tests/run.sh` | the gate (`--full`: 210,000 differential cases plus the full exhaustive run) |
 | `bench/` | native (`bench/run.sh`) and Wasm (`bench/wasm/run.sh`) benchmarks |
 

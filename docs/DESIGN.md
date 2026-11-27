@@ -87,7 +87,7 @@ lane weights and a multiply per 64-bit half (`mask16`).
   (checked once after the loop) and an inner 128-byte all-ASCII run loop. On an error the
   scalar validator runs from the start (or three bytes before an early block) to find the
   exact position: the vector code only says *whether*.
-- **UTF-8 → UTF-16 / UTF-32 / Latin-1** (`src/compact.clv`, `src/transcode.clv`): 16 bytes
+- **UTF-8 → UTF-16 / UTF-32 / Latin-1** (`src/compact.clvr`, `src/transcode.clvr`): 16 bytes
   a step, starting at a character boundary. All ASCII: zero-extend by shuffles with a zero
   vector, with out-of-line 64-byte (128-byte for Latin-1) ASCII run loops. Five 3-byte
   characters at lanes 0, 3, 6, 9, 12 (CJK): an out-of-line 2×-unrolled loop (30 bytes →
@@ -99,7 +99,7 @@ lane weights and a multiply per 64-bit half (`mask16`).
   three after it; for UTF-16 a 4-byte character puts its high surrogate in its lead's lane
   and its low surrogate in the next lane, and for UTF-32 (`utf8To32Win4Run`) start indices
   are compacted before gathering and decoding 4-byte code points in 32-bit lanes. Kept
-  lanes are packed by `lookup16` with a row of a 256-entry table (`src/tables.clv`, made by
+  lanes are packed by `lookup16` with a row of a 256-entry table (`src/tables.clvr`, made by
   `tools/gen_tables.py`) per half; each half is a 16-byte store at the running offset. A
   window that fails goes through the scalar decoder one character, which reports the error
   if there is one. Latin-1 takes windows of ASCII and C2/C3 pairs.
@@ -157,7 +157,7 @@ in every option, without exceptions on accept/reject.
 ## 5. What is proven, what is tested
 
 **Proven** by the Clever kernel (`clever prove`, `proof by bv`, LRAT-checked, no `sorry`
-and no trusted shortcut), in `src/laws.clv`:
+and no trusted shortcut), in `src/laws.clvr`:
 
 - RFC 3629: each well-formed 1–4-byte sequence decodes to a scalar in its length's range,
   never a surrogate and never above U+10FFFF; each scalar encodes to the well-formed

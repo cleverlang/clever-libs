@@ -2,7 +2,7 @@ package utf8
 
 // Laws `clever test` runs in the interpreter, where each vector primitive is its SPEC-v1 §7
 // meaning (VecPrim.eval): the vector code against the scalar code and the lane functions
-// src/laws.clv proves. The kernel does not translate vector code, so these are tested, not
+// src/laws.clvr proves. The kernel does not translate vector code, so these are tested, not
 // proven (tests/tested_laws.txt lists them; the gate runs each with --n 2000, --full 20000).
 
 // ---- inputs -----------------------------------------------------------------------------------
@@ -115,7 +115,7 @@ law t_utf16_to_utf8(seed: U64, n: U8, bad: U64, cut: U8):
 law t_utf16_validate(seed: U64, n: U8, bad: U64):
   utf16Validate(genUnits16(seed, n.toU64() * 2u64, bad)) == utf16ValidateFrom(genUnits16(seed, n.toU64() * 2u64, bad), 0u64)
 
-// ---- lanes: the vector kernels are the lane functions of src/laws.clv -------------------------
+// ---- lanes: the vector kernels are the lane functions of src/laws.clvr -------------------------
 
 inline fun byteOf(lo: U64, hi: U64, i: U64): U8 =
   if (i < 8u64) { (lo >> (8u64 * i)).truncU8() } else { (hi >> (8u64 * (i - 8u64))).truncU8() }

@@ -8,8 +8,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CLEVER_TV=strict
 mkdir -p out/c out/test out/ref
-tools/clever.sh c src/api.clv --require-noabort -o out/c/clever_utf8.c > /dev/null
-tools/clever.sh header src/api.clv -o out/c/clever_utf8.h
+tools/clever.sh c src/api.clvr --require-noabort -o out/c/clever_utf8.c > /dev/null
+tools/clever.sh header src/api.clvr -o out/c/clever_utf8.h
 CXX=${CXX:-clang++}; CC=${CC:-clang}
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
 [[ out/ref/simdutf.o -nt deps/simdutf/simdutf.cpp ]] || \

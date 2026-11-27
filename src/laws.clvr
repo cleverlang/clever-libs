@@ -6,7 +6,7 @@ package utf8
 //
 // The vector tables appear here as pairs of 64-bit words (byte i of the table is byte i of
 // lo ++ hi, little-endian); tools/gen_tables.py --check makes sure they are the bytes of the
-// `Vec<U8, 16>(..)` literals in src/validate.clv and src/base64.clv. A table lookup per lane
+// `Vec<U8, 16>(..)` literals in src/validate.clvr and src/base64.clvr. A table lookup per lane
 // is `lookup16`'s meaning (SPEC-v1 §7.1: lane j of the result is table[idx[j]] for idx[j] <
 // 16, else 0), written for one lane.
 
@@ -106,7 +106,7 @@ law utf8class_error_code(c0: U8, c1: U8, c2: U8, c3: U8, a: U64): a == 0u64
   || errCode(utf8Class(c0, c1, c2, c3, a)) == errSpec(c0, c1, c2, c3, a)
   proof by bv
 
-// ---- Keiser–Lemire: the lane function of src/validate.clv's klCheck16 ----------------------
+// ---- Keiser–Lemire: the lane function of src/validate.clvr's klCheck16 ----------------------
 
 // lane j: the three table lookups of the byte before (p1) and the byte (x), and the
 // continuation rule of the bytes two and three before (p2, p3)

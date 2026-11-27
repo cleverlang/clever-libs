@@ -10,7 +10,7 @@ inline fun isCont(c: U8): Bool = (c & 0xC0u8) == 0x80u8
 
 // One character from its first bytes (`avail` of them are there; the others are 0): its
 // code point | its length << 32, or err(code, 0), in simdutf's `validate_with_errors`
-// order: lead class, too few continuation bytes, then the value. src/laws.clv proves it
+// order: lead class, too few continuation bytes, then the value. src/laws.clvr proves it
 // against the RFC 3629 grammar.
 fun utf8Class(c0: U8, c1: U8, c2: U8, c3: U8, avail: U64): U64 =
   if (c0 < 0x80u8) { c0.toU64() | (1u64 << 32) }
@@ -174,7 +174,7 @@ fun utf8Put(dst: &mut Slice<U8>, o: U64, cp: U64): U64 {
 
 // ---- UTF-16 ---------------------------------------------------------------------------------
 
-// RFC 2781 §2: a scalar above U+FFFF as a high and a low surrogate, and back (src/laws.clv)
+// RFC 2781 §2: a scalar above U+FFFF as a high and a low surrogate, and back (src/laws.clvr)
 inline fun surHi(c: U64): U64 = 0xD800u64 + (((c -% 0x10000u64) >> 10) & 0x3FFu64)
 inline fun surLo(c: U64): U64 = 0xDC00u64 + (c & 0x3FFu64)
 inline fun surJoin(h: U64, l: U64): U64 = 0x10000u64 +% (((h -% 0xD800u64) & 0x3FFu64) << 10) +% ((l -% 0xDC00u64) & 0x3FFu64)

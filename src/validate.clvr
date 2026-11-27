@@ -2,7 +2,7 @@ package utf8
 
 // UTF-8 validation in vectors (docs/DESIGN.md §3): Keiser & Lemire, "Validating UTF-8 in
 // less than one instruction per byte" (2021). The three nibble tables are simdutf's (see
-// NOTICE); src/laws.clv proves their lane function against the RFC 3629 grammar.
+// NOTICE); src/laws.clvr proves their lane function against the RFC 3629 grammar.
 
 // The errors of the byte pairs (previous, current) and of the continuation rule, of the 16
 // bytes `x` that follow `previous` (the 16 bytes before them).

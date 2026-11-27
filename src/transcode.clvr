@@ -2,7 +2,7 @@ package utf8
 
 // The transcoders: vector fast paths with script-specialized inner loops and out-of-line
 // 4-byte / pure3 / surrogate SIMD loops (keeping hot loops spill-free and fact-engine clean),
-// and src/scalar.clv for tails and errors (docs/DESIGN.md §3).
+// and src/scalar.clvr for tails and errors (docs/DESIGN.md §3).
 
 inline fun zero16(): Vec<U8, 16> = Vec<U8, 16>.splat(0)
 
