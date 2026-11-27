@@ -8,8 +8,8 @@ package wg
 // Messages of at most 64 bytes use two scalar blocks (lower latency). Poly1305: radix 2^64
 // with three limbs (h2 < 8), r1 pre-scaled by 5/4 (OpenSSL style).
 //
-// Adapted from clever-tls13's src/aead.clv (itself cleverlang's lib/crypto/
-// chacha20poly1305.clv at 96856c7e made free of trap sites). Changed here: the associated
+// Adapted from clever-tls13's src/aead.clvr (itself cleverlang's lib/crypto/
+// chacha20poly1305.clvr at 96856c7e made free of trap sites). Changed here: the associated
 // data is `Secret<..>` (WireGuard's transcript hash stays secret-typed), `aeadSeal` pads
 // the plaintext with zeros to the ciphertext's length (transport padding, without a copy),
 // and XChaCha20 is new. The opened plaintext is public to the caller; keys, the keystream,

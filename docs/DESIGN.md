@@ -13,16 +13,16 @@ response, cookie reply or transport packet is for.
 
 | File | What |
 |---|---|
-| `src/blake2s.clv` | BLAKE2s (RFC 7693), the keyed 16-byte MAC, HMAC-BLAKE2s, KDF1/2/3 |
-| `src/x25519.clv`, `safegcd.clv` | X25519: Montgomery ladder on 4x64 limbs, Bernstein-Yang inversion |
-| `src/edbase.clv`, `fe51.clv` | public keys: a fixed-base comb on the Edwards form |
-| `src/chacha20poly1305.clv` | ChaCha20-Poly1305, HChaCha20, XChaCha20-Poly1305 |
-| `src/replay.clv` | the anti-replay window |
-| `src/noise.clv` | messages 1, 2 and 3, mac1/mac2, session keys |
-| `src/session.clv` | the session slots, transport packets, expiry |
-| `src/layout.clv` | the layout of `st` and `ks`, the error codes |
-| `src/api.clv` | the 32 exports |
-| `src/laws.clv` | the laws |
+| `src/blake2s.clvr` | BLAKE2s (RFC 7693), the keyed 16-byte MAC, HMAC-BLAKE2s, KDF1/2/3 |
+| `src/x25519.clvr`, `safegcd.clvr` | X25519: Montgomery ladder on 4x64 limbs, Bernstein-Yang inversion |
+| `src/edbase.clvr`, `fe51.clvr` | public keys: a fixed-base comb on the Edwards form |
+| `src/chacha20poly1305.clvr` | ChaCha20-Poly1305, HChaCha20, XChaCha20-Poly1305 |
+| `src/replay.clvr` | the anti-replay window |
+| `src/noise.clvr` | messages 1, 2 and 3, mac1/mac2, session keys |
+| `src/session.clvr` | the session slots, transport packets, expiry |
+| `src/layout.clvr` | the layout of `st` and `ks`, the error codes |
+| `src/api.clvr` | the 32 exports |
+| `src/laws.clvr` | the laws |
 
 X25519, safegcd, the comb, the radix-2^51 field and the ChaCha20-Poly1305 rounds are adapted
 from cleverlang's `lib/crypto` and from clever-tls13; each file says what changed. BLAKE2s's KDF,

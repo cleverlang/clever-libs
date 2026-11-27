@@ -5,7 +5,7 @@
 #   tests/run.sh --full     + the million X25519 iterations, 300,000 fuzz cases under
 #                             ASan/UBSan, 200 interop rounds, the mutation tests
 #
-#  1. obligations: no `unsafe` in src/; `clever check`; every law of src/laws.clv proven, none
+#  1. obligations: no `unsafe` in src/; `clever check`; every law of src/laws.clvr proven, none
 #     unproven; the @noabort obligations exactly as tests/noabort.expect; `--require-noabort`
 #     for C and both wasm routes under strict translation validation; no trap site in the
 #     package on either target (tools/sites.py)
@@ -33,18 +33,18 @@ SAN="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -w"
 RFW="-framework Security -framework CoreFoundation"
 
 step "obligations"
-if awk '{ sub(/\/\/.*/, ""); if (/(^|[^A-Za-z_])unsafe([^A-Za-z_]|$)/) { print FILENAME ":" FNR ": " $0; f = 1 } } END { exit !f }' src/*.clv; then fail "unsafe in src/"; fi
-$C check src/api.clv > /dev/null
-tools/heavy.sh tools/prove.sh src/laws.clv "$OUT/laws.proofs.json" > "$OUT/prove.log" 2>&1 || { cat "$OUT/prove.log"; fail "clever prove src/laws.clv"; }
+if awk '{ sub(/\/\/.*/, ""); if (/(^|[^A-Za-z_])unsafe([^A-Za-z_]|$)/) { print FILENAME ":" FNR ": " $0; f = 1 } } END { exit !f }' src/*.clvr; then fail "unsafe in src/"; fi
+$C check src/api.clvr > /dev/null
+tools/heavy.sh tools/prove.sh src/laws.clvr "$OUT/laws.proofs.json" > "$OUT/prove.log" 2>&1 || { cat "$OUT/prove.log"; fail "clever prove src/laws.clvr"; }
 grep -Eq '^(FAILED|failed|unproven|assumed|tested)' "$OUT/prove.log" && { cat "$OUT/prove.log"; fail "a law is not proven"; }
-laws=$(grep -c '^law ' src/laws.clv); kern=$(grep -c '^proven (clever kernel)' "$OUT/prove.log"); lean=$(grep '^proven ' "$OUT/prove.log" | grep -vc 'clever kernel' || true)
+laws=$(grep -c '^law ' src/laws.clvr); kern=$(grep -c '^proven (clever kernel)' "$OUT/prove.log"); lean=$(grep '^proven ' "$OUT/prove.log" | grep -vc 'clever kernel' || true)
 [[ $((kern + lean)) == "$laws" ]] || fail "$laws laws, $((kern + lean)) proven"
 echo "   $laws laws proven: $kern by Clever's kernel, $lean by Lean's"
-$C c src/api.clv --require-noabort -o "$OUT/wg.c" > "$OUT/noabort.log" 2>&1 || { grep -v proven "$OUT/noabort.log"; fail "--require-noabort (C)"; }
-$C prove src/api.clv -o "$OUT/api.json" > "$OUT/api.log" 2>&1 || { cat "$OUT/api.log"; fail "clever prove src/api.clv"; }
+$C c src/api.clvr --require-noabort -o "$OUT/wg.c" > "$OUT/noabort.log" 2>&1 || { grep -v proven "$OUT/noabort.log"; fail "--require-noabort (C)"; }
+$C prove src/api.clvr -o "$OUT/api.json" > "$OUT/api.log" 2>&1 || { cat "$OUT/api.log"; fail "clever prove src/api.clvr"; }
 grep '^noabort' "$OUT/api.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
 for target in c wasm; do
-  s=$(python3 -I tools/sites.py src/api.clv --target $target 2>&1); [[ $s == "no trap sites" ]] || { echo "$s"; fail "trap sites ($target)"; }
+  s=$(python3 -I tools/sites.py src/api.clvr --target $target 2>&1); [[ $s == "no trap sites" ]] || { echo "$s"; fail "trap sites ($target)"; }
 done
 echo "   $(wc -l < tests/noabort.expect | tr -d ' ') exports @noabort(strict): proven; 0 trap sites (C and wasm); 0 unsafe"
 
@@ -67,13 +67,13 @@ wat=$(wasm2wat dist/clever_wg.wasm)
 [[ $(grep -c '(export "wg_' <<< "$wat") == 32 ]] || fail "clever_wg.wasm does not have 32 wg_ exports"
 un=$(grep -c unreachable <<< "$wat" || true); im=$(grep -c '(import' <<< "$wat" || true)
 [[ $un == 0 && $im == 0 ]] || fail "dist/clever_wg.wasm: $un unreachable, $im imports"
-$C wasm src/api.clv --direct --require-noabort -o "$OUT/wg.direct.wasm" > "$OUT/direct.log" 2>&1 || { cat "$OUT/direct.log"; fail "wasm --direct"; }
+$C wasm src/api.clvr --direct --require-noabort -o "$OUT/wg.direct.wasm" > "$OUT/direct.log" 2>&1 || { cat "$OUT/direct.log"; fail "wasm --direct"; }
 python3 -I tools/wasm_traps.py "$OUT/wg.direct.wasm" > "$OUT/traps.log" || { cat "$OUT/traps.log"; fail "a trap check is reachable in the direct module"; }
 echo "   current; clever_wg.c: $traps trap tokens, $heap heap tokens, $brk trap instructions in its object; clever_wg.wasm: $un unreachable, $im imports; direct module: 0 reachable trap checks"
 
 step "secrets"
 python3 -I tools/declassify.py src | diff -u tests/declassify.expect - || fail "the declassifications differ from tests/declassify.expect"
-$C secrets src/api.clv > "$OUT/secrets.log" 2>&1 || { cat "$OUT/secrets.log"; fail "clever secrets"; }
+$C secrets src/api.clvr > "$OUT/secrets.log" 2>&1 || { cat "$OUT/secrets.log"; fail "clever secrets"; }
 echo "   $(wc -l < tests/declassify.expect | tr -d ' ') functions declassify, each listed"
 
 clang -O2 -w -c dist/clever_wg.c -o "$OUT/wg.o"

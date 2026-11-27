@@ -6,7 +6,7 @@ package wg
 // milliseconds) and timers. Every export is @noabort(strict): no input, buffer contents or
 // call sequence makes it trap, allocate, recurse or call the host.
 //
-// Results at or above WG_ERR (2^64 - 256) are errors (layout.clv). Output buffers and inputs
+// Results at or above WG_ERR (2^64 - 256) are errors (layout.clvr). Output buffers and inputs
 // must not overlap.
 
 private fun live(st: &Array<U64, 256>): Bool = st[ST_MAGIC] == WG_MAGIC

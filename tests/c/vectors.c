@@ -121,13 +121,13 @@ int main(int argc, char **argv) {
     wg_blake2s(ck, 32, none, 0, (const uint8_t *)c, strlen(c));
     memcpy(buf, ck, 32); memcpy(buf + 32, id, strlen(id));
     wg_blake2s(h, 32, none, 0, buf, 32 + strlen(id));
-    FILE *s = fopen("src/noise.clv", "r");
+    FILE *s = fopen("src/noise.clvr", "r");
     static char src[1 << 18]; size_t k = s ? fread(src, 1, sizeof src - 1, s) : 0; src[k] = 0;
     for (int which = 0; which < 2; which++) {
       char *p = strstr(src, which ? "INIT_HASH: Array<U8, 32> = [" : "INIT_CK: Array<U8, 32> = [");
       bool ok = p != NULL;
       if (ok) { p = strchr(p, '=') + 1; for (int i = 0; i < 32; i++) { while (*p < '0' || *p > '9') p++; ok &= strtoul(p, &p, 10) == (which ? h : ck)[i]; p += 2; } }
-      check("construction and identifier hashes in src/noise.clv", which, ok);
+      check("construction and identifier hashes in src/noise.clvr", which, ok);
     }
   }
   printf("vectors: %d checks, %d failed\n", total, fails);

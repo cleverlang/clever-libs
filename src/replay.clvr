@@ -9,7 +9,7 @@ package wg
 // Counters and bitmap are public (the counter is in the clear in every transport packet),
 // and the window is only updated after the packet authenticates.
 //
-// The decisions are the scalar functions below; laws.clv proves them over an arbitrary
+// The decisions are the scalar functions below; laws.clvr proves them over an arbitrary
 // tracked counter (duplicate and too-old rejection, acceptance exactly once, and that an
 // advance keeps every bit that stays in the window and clears every bit that enters it).
 

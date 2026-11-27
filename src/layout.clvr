@@ -36,7 +36,7 @@ const SL_REMOTE: U64 = 2u64
 const SL_TX: U64 = 3u64              // the next counter to send with
 const SL_TIME: U64 = 4u64            // when the session was made (ms)
 const SL_INITIATOR: U64 = 5u64       // 1: we initiated the handshake that made it
-const SL_WINDOW: U64 = 6u64          // 34 words: replay.clv
+const SL_WINDOW: U64 = 6u64          // 34 words: replay.clvr
 
 const NO_SLOT: U64 = 4u64
 const WG_MAGIC: U64 = 0x31307677635F6C63u64

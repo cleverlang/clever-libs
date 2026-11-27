@@ -43,10 +43,10 @@ n = wg_decap(st, ks, out, sizeof out, packet, packet_len, now_ms);
 wg_tick(st, ks, now_ms);                                 /* about once a second */
 ```
 
-A result at or above 2^64 - 256 is an error (`src/layout.clv`). Output buffers must not overlap
+A result at or above 2^64 - 256 is an error (`src/layout.clvr`). Output buffers must not overlap
 inputs. `now_ms` is a monotonic clock in milliseconds. Under load: `wg_cookie_secret`,
 `wg_under_load`, `wg_consume_cookie`. Several peers: one tunnel each, `wg_initiation_static` and
-`wg_receiver` to choose. The comments in `src/api.clv` are the reference.
+`wg_receiver` to choose. The comments in `src/api.clvr` are the reference.
 
 ## Numbers
 

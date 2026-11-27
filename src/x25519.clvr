@@ -12,8 +12,8 @@ package wg
 // The scalar and the shared secret are secret data (`Secret<..>`): the compiler checks that
 // nothing here branches, indexes memory, or traps on a secret. Arithmetic is wrapping or
 // carry arithmetic, choices are constant-time `select`, and inversion runs a fixed number of
-// steps (safegcd.clv). Adapted from cleverlang's lib/crypto/x25519.clv (commit 1e23a4d5);
-// public keys come from the fixed-base comb in edbase.clv instead of the ladder.
+// steps (safegcd.clvr). Adapted from cleverlang's lib/crypto/x25519.clvr (commit 1e23a4d5);
+// public keys come from the fixed-base comb in edbase.clvr instead of the ladder.
 
 // r + c * 2^256 mod p for small c (below 2^59), with a result below 2^255 + 2^64: split at
 // bit 255 (2^255 = 19 mod p), so h = 2 c + bit 255 and r' = (r mod 2^255) + 19 h, which is
@@ -183,7 +183,7 @@ private fun feToBytes(out: &mut Array<Secret<U8>, 32>, a: Array<Secret<U64>, 4>)
   out.storeLe64(24, c[3])
 }
 
-// Inversion by Bernstein-Yang "safegcd", constant time (lib/crypto/safegcd.clv).
+// Inversion by Bernstein-Yang "safegcd", constant time (lib/crypto/safegcd.clvr).
 instance Inv = Safegcd([0xFFFFFFFFFFFFFFED, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
   0x7FFFFFFFFFFFFFFF])
 

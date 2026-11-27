@@ -11,8 +11,8 @@ cd "$(dirname "$0")/.."
 d=${1:-dist}
 mkdir -p "$d"
 export CLEVER_TV=strict
-tools/clever.sh c src/api.clv --require-noabort -o "$d/clever_wg.c" > /dev/null
-tools/clever.sh header src/api.clv -o "$d/clever_wg.h"
+tools/clever.sh c src/api.clvr --require-noabort -o "$d/clever_wg.c" > /dev/null
+tools/clever.sh header src/api.clvr -o "$d/clever_wg.h"
 CLEVER_WASM_CFLAGS="-O3 -Wl,-z,stack-size=262144" \
-  tools/clever.sh wasm src/api.clv --require-noabort -o "$d/clever_wg.wasm" > /dev/null
+  tools/clever.sh wasm src/api.clvr --require-noabort -o "$d/clever_wg.wasm" > /dev/null
 echo "dist: $(wc -c < "$d/clever_wg.c" | tr -d ' ') B of C, $(wc -c < "$d/clever_wg.wasm" | tr -d ' ') B of wasm"

@@ -2,7 +2,7 @@ package wg
 
 // Constant-time field arithmetic mod p = 2^255 - 19 in radix 2^51 (five limbs), and the
 // complete twisted Edwards addition, over `Secret<..>` limbs; used by the fixed-base comb
-// (edbase.clv). Adapted from cleverlang's lib/crypto/ed25519.clv (commit 1e23a4d5).
+// (edbase.clvr). Adapted from cleverlang's lib/crypto/ed25519.clvr (commit 1e23a4d5).
 
 const MASK51: U64 = 0x7FFFFFFFFFFFF
 const ED_2D: Array<U64, 5> =

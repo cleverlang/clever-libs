@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Prints b2sCompress's ten unrolled rounds (RFC 7693 section 2.7's SIGMA as constant
-indices), the body of src/blake2s.clv between the `rounds` markers.
+indices), the body of src/blake2s.clvr between the `rounds` markers.
 Run: python3 -I tools/gen_blake2s.py"""
 SIGMA = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],

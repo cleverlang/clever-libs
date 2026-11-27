@@ -2,7 +2,7 @@ package wg
 
 // Modular inversion by Bernstein-Yang "safegcd" (https://eprint.iacr.org/2019/266), in the
 // constant-time form of libsecp256k1's modinv64, for any odd modulus m below 2^255.
-// Adapted from cleverlang's lib/crypto/safegcd.clv (commit 1e23a4d5): the `Secret<..>`
+// Adapted from cleverlang's lib/crypto/safegcd.clvr (commit 1e23a4d5): the `Secret<..>`
 // functions only (the public-input variants are not used here).
 //
 // `invSecret` runs 10 batches of 59 divsteps on the low words of (f, g), each batch giving a
