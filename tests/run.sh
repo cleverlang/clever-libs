@@ -5,8 +5,8 @@
 #   tests/run.sh --full     + 600,000 fuzz cases under ASan/UBSan, 20,000 interop rounds, the
 #                             mutation tests
 #
-#  1. obligations: no `unsafe` in src/; `clever check`; every law of src/laws.clv and
-#     src/huff_laws.clv proven, none unproven; the @noabort obligations exactly as
+#  1. obligations: no `unsafe` in src/; `clever check`; every law of src/laws.clvr and
+#     src/huff_laws.clvr proven, none unproven; the @noabort obligations exactly as
 #     tests/noabort.expect; `--require-noabort` for C and wasm under strict translation
 #     validation; no trap site in the package on either target (tools/sites.py)
 #  2. dist/: regenerates byte for byte; no trap or heap token in clever_quic.c outside comments,
@@ -36,20 +36,20 @@ SAN="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -w"
 RL="-lc++ -framework Security -framework CoreFoundation"
 
 step "obligations"
-if awk '{ sub(/\/\/.*/, ""); if (/(^|[^A-Za-z_])unsafe([^A-Za-z_]|$)/) { print FILENAME ":" FNR ": " $0; f = 1 } } END { exit !f }' src/*.clv; then fail "unsafe in src/"; fi
-$C check src/api.clv > /dev/null
+if awk '{ sub(/\/\/.*/, ""); if (/(^|[^A-Za-z_])unsafe([^A-Za-z_]|$)/) { print FILENAME ":" FNR ": " $0; f = 1 } } END { exit !f }' src/*.clvr; then fail "unsafe in src/"; fi
+$C check src/api.clvr > /dev/null
 for f in laws huff_laws; do
-  tools/heavy.sh tools/prove.sh src/$f.clv "$OUT/$f.proofs.json" > "$OUT/$f.log" 2>&1 || { cat "$OUT/$f.log"; fail "clever prove src/$f.clv"; }
+  tools/heavy.sh tools/prove.sh src/$f.clvr "$OUT/$f.proofs.json" > "$OUT/$f.log" 2>&1 || { cat "$OUT/$f.log"; fail "clever prove src/$f.clvr"; }
   grep -Eq '^(FAILED|failed|unproven|assumed|tested)' "$OUT/$f.log" && { cat "$OUT/$f.log"; fail "a law is not proven"; }
-  laws=$(grep -c '^law ' src/$f.clv); kern=$(grep -c '^proven (clever kernel)' "$OUT/$f.log")
-  [[ $kern == "$laws" ]] || fail "src/$f.clv: $laws laws, $kern proven"
-  echo "   src/$f.clv: $laws laws, all proven by Clever's kernel"
+  laws=$(grep -c '^law ' src/$f.clvr); kern=$(grep -c '^proven (clever kernel)' "$OUT/$f.log")
+  [[ $kern == "$laws" ]] || fail "src/$f.clvr: $laws laws, $kern proven"
+  echo "   src/$f.clvr: $laws laws, all proven by Clever's kernel"
 done
-$C c src/api.clv --require-noabort -o "$OUT/quic.c" > "$OUT/noabort.log" 2>&1 || { grep -v proven "$OUT/noabort.log"; fail "--require-noabort (C)"; }
-$C prove src/api.clv -o "$OUT/api.json" > "$OUT/api.log" 2>&1 || { cat "$OUT/api.log"; fail "clever prove src/api.clv"; }
+$C c src/api.clvr --require-noabort -o "$OUT/quic.c" > "$OUT/noabort.log" 2>&1 || { grep -v proven "$OUT/noabort.log"; fail "--require-noabort (C)"; }
+$C prove src/api.clvr -o "$OUT/api.json" > "$OUT/api.log" 2>&1 || { cat "$OUT/api.log"; fail "clever prove src/api.clvr"; }
 grep '^noabort' "$OUT/api.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
 for target in c wasm; do
-  s=$(python3 -I tools/sites.py src/api.clv --target $target 2>&1); [[ $s == "no trap sites" ]] || { echo "$s"; fail "trap sites ($target)"; }
+  s=$(python3 -I tools/sites.py src/api.clvr --target $target 2>&1); [[ $s == "no trap sites" ]] || { echo "$s"; fail "trap sites ($target)"; }
 done
 exports=$(wc -l < tests/noabort.expect | tr -d ' ')
 echo "   $exports exports @noabort(strict): proven; 0 trap sites (C and wasm); 0 unsafe"
@@ -75,13 +75,13 @@ echo "   current; clever_quic.c: $traps trap tokens, $heap heap tokens, $brk tra
 
 step "references and generated sources"
 tools/fetch_refs.sh quiche > "$OUT/refs.log" 2>&1 || { cat "$OUT/refs.log"; fail "tools/fetch_refs.sh"; }
-python3 -I tools/gen_qpack.py out/ref/rfc9204.txt | cmp -s - src/qpack_tables.clv || fail "src/qpack_tables.clv is stale"
+python3 -I tools/gen_qpack.py out/ref/rfc9204.txt | cmp -s - src/qpack_tables.clvr || fail "src/qpack_tables.clvr is stale"
 python3 -I tools/vectors.py out/ref/rfc9001.txt | cmp -s - tests/vectors/rfc9001.txt || fail "tests/vectors/rfc9001.txt is stale"
 echo "   the static table and the vectors come out again"
 
 step "secrets"
 python3 -I tools/declassify.py src | diff -u tests/declassify.expect - || fail "the declassifications differ from tests/declassify.expect"
-$C secrets src/api.clv > "$OUT/secrets.log" 2>&1 || { cat "$OUT/secrets.log"; fail "clever secrets"; }
+$C secrets src/api.clvr > "$OUT/secrets.log" 2>&1 || { cat "$OUT/secrets.log"; fail "clever secrets"; }
 echo "   $(wc -l < tests/declassify.expect | tr -d ' ') functions declassify, each listed"
 
 clang -O2 -w -c dist/clever_quic.c -o "$OUT/q.o"

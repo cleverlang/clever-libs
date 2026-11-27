@@ -3,7 +3,7 @@ package quic
 // Laws of the protocol core, proven by Clever's kernel: `proof by bv` bit-blasts the claim and
 // checks a SAT certificate, `proof by decide` evaluates a closed one. They speak about the word
 // functions the byte code calls. docs/DESIGN.md says what they cover and what they do not;
-// src/huff_laws.clv has the Huffman tables' laws.
+// src/huff_laws.clvr has the Huffman tables' laws.
 
 // ---- varints (RFC 9000 section 16) -------------------------------------------------------------
 
@@ -237,7 +237,7 @@ law sbox_2(): sboxOk(128u64, 192u64)
   proof by decide
 law sbox_3(): sboxOk(192u64, 256u64)
   proof by decide
-// the key schedule's Rcon recurrence (aes.clv) gives FIPS 197's ten constants
+// the key schedule's Rcon recurrence (aes.clvr) gives FIPS 197's ten constants
 fun rconAt(r: U64): U32 {
   var c = 1u32
   for (i in 1u64 until 10u64) { if (i < r) { c = rconNext(c) } }

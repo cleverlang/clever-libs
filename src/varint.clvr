@@ -3,7 +3,7 @@ package quic
 // Variable-length integers (RFC 9000 section 16). The two most significant bits of the first
 // byte give the length, 1, 2, 4 or 8 bytes; the rest is the value, big-endian. Both directions
 // work on a 64-bit word holding the encoding left-aligned (first byte in the top byte):
-// `viWord` and `viOfWord` are what src/laws.clv proves, and what the byte code calls.
+// `viWord` and `viOfWord` are what src/laws.clvr proves, and what the byte code calls.
 
 // the length of the shortest encoding of v; 0 for a value above 2^62 - 1
 inline fun viLen(v: U64): U64 =

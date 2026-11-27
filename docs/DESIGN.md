@@ -10,17 +10,17 @@ every buffer is the caller's.
 
 | File | What |
 |---|---|
-| `src/varint.clv` | variable-length integers (RFC 9000 §16) |
-| `src/packet.clv` | long and short headers, whole Retry and Version Negotiation packets; the Retry tag |
-| `src/header_prot.clv` | packet numbers, header protection, packet protection |
-| `src/keys.clv`, `sha256.clv` | Initial secrets, keys of a traffic secret, key updates; HKDF-SHA256 |
-| `src/aes.clv`, `gcm.clv` | AES-128 on the AES instructions, GCM |
-| `src/chacha20poly1305.clv` | ChaCha20-Poly1305, the ChaCha20 mask |
-| `src/frame.clv` | every frame of RFC 9000, 0x00 to 0x1e, decoded and encoded |
-| `src/recovery.clv` | RFC 9002 with NewReno or CUBIC (RFC 9438); received packet number ranges |
-| `src/h3_qpack.clv`, `qpack_tables.clv`, `huffman.clv`, `huff_tables.clv` | HTTP/3 frames; QPACK with the static table |
-| `src/api.clv`, `layout.clv` | the 38 exports; error codes and the key context |
-| `src/laws.clv`, `huff_laws.clv` | the laws |
+| `src/varint.clvr` | variable-length integers (RFC 9000 §16) |
+| `src/packet.clvr` | long and short headers, whole Retry and Version Negotiation packets; the Retry tag |
+| `src/header_prot.clvr` | packet numbers, header protection, packet protection |
+| `src/keys.clvr`, `sha256.clvr` | Initial secrets, keys of a traffic secret, key updates; HKDF-SHA256 |
+| `src/aes.clvr`, `gcm.clvr` | AES-128 on the AES instructions, GCM |
+| `src/chacha20poly1305.clvr` | ChaCha20-Poly1305, the ChaCha20 mask |
+| `src/frame.clvr` | every frame of RFC 9000, 0x00 to 0x1e, decoded and encoded |
+| `src/recovery.clvr` | RFC 9002 with NewReno or CUBIC (RFC 9438); received packet number ranges |
+| `src/h3_qpack.clvr`, `qpack_tables.clvr`, `huffman.clvr`, `huff_tables.clvr` | HTTP/3 frames; QPACK with the static table |
+| `src/api.clvr`, `layout.clvr` | the 38 exports; error codes and the key context |
+| `src/laws.clvr`, `huff_laws.clvr` | the laws |
 
 Where code comes from: ChaCha20-Poly1305 is adapted from clever-wg (cleverlang's `lib/crypto`); the
 Huffman tables, decoder and their laws, and the prefix-integer word functions, from clever-http; the
@@ -46,7 +46,7 @@ not here. RFC 9001 §6.6's limits on packets per key are the caller's to count.
 ## AES
 
 AES uses the compiler's AES intrinsics (`aesEncRound`, `aesEncLastRound`, their four-block forms,
-`aesSubWord`; cleverlang's `Clever/Prelude/hw.clv`). In the C file each is AESE and AESMC on Arm, or
+`aesSubWord`; cleverlang's `Clever/Prelude/hw.clvr`). In the C file each is AESE and AESMC on Arm, or
 AESENC on x86 with AES-NI, and the round key is folded into the next AESE. Where the target has no AES
 instruction (`-DCLEVER_NO_HW`, a CPU without the feature, wasm) the same call runs the intrinsic's
 reference body: a constant-time bitsliced S-box circuit (Boyar and Peralta), with no table and no branch.

@@ -2,7 +2,7 @@ package quic
 
 // Packet numbers (RFC 9000 section 17.1, appendix A), header protection (RFC 9001 section
 // 5.4) and packet protection (section 5.3). The word functions at the top are what
-// src/laws.clv proves about; the packet code calls them.
+// src/laws.clvr proves about; the packet code calls them.
 
 // ---- packet numbers --------------------------------------------------------------------------
 

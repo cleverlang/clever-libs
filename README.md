@@ -47,7 +47,7 @@ quic_h3_headers(out, cap, 0, text, text_len, fields, 4 * n, n); /* HEADERS with 
 quic_qpack_decode(section, len, out, cap, fields, nf, 1, used);
 ```
 
-A result at or above 2^64 - 256 is an error (`src/layout.clv`). Outputs must not overlap inputs. The
+A result at or above 2^64 - 256 is an error (`src/layout.clvr`). Outputs must not overlap inputs. The
 comments at each function in `src/` are the reference.
 
 ## Numbers

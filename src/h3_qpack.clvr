@@ -7,7 +7,7 @@ package quic
 // ---- prefix integers (RFC 9204 section 4.1.1, RFC 7541 section 5.1) --------------------------
 //
 // Below 2^32 both directions work on one word of up to 6 bytes, little-endian (the first byte
-// lowest), with no branch: src/laws.clv proves each length class. Longer integers (up to 2^62 -
+// lowest), with no branch: src/laws.clvr proves each length class. Longer integers (up to 2^62 -
 // 1, which a decoder must take) go byte by byte.
 
 inline fun prefixMask(n: U64): U64 =

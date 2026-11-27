@@ -1,6 +1,6 @@
 package quic
 
-// Laws of the Huffman tables (src/huff_tables.clv) against the code of RFC 7541 Appendix B,
+// Laws of the Huffman tables (src/huff_tables.clvr) against the code of RFC 7541 Appendix B,
 // proven by the Clever kernel (`proof by decide`: each evaluates a closed claim over the
 // tables). Together they say that huffDecode reads exactly the code: the fast table gives
 // only symbols whose codes the window starts with, and the slow path the one symbol whose

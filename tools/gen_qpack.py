@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""src/qpack_tables.clv: the QPACK static table (RFC 9204 Appendix A, all 99 entries), read
+"""src/qpack_tables.clvr: the QPACK static table (RFC 9204 Appendix A, all 99 entries), read
 from the RFC's text, with a perfect hash of its names.
 
-    python3 -I tools/gen_qpack.py out/ref/rfc9204.txt > src/qpack_tables.clv
+    python3 -I tools/gen_qpack.py out/ref/rfc9204.txt > src/qpack_tables.clvr
 """
 import random
 import re

@@ -1,6 +1,6 @@
 package quic
 
-// AES-128-GCM (NIST SP 800-38D) over the AES intrinsics (aes.clv) and a carry-less multiply
+// AES-128-GCM (NIST SP 800-38D) over the AES intrinsics (aes.clvr) and a carry-less multiply
 // GHASH: `clmulLo` and `clmulHi`, PMULL and PMULL2 on Arm, PCLMULQDQ on x86, a constant-time
 // shift-and-xor loop elsewhere. Both take secret operands (SPEC-v1 section 8.3).
 //
@@ -85,7 +85,7 @@ fun ghashBytes(y0: Secret<Vec<U64, 2>>, t: &Array<Secret<U64>, 32>, b: &Bytes): 
 }
 
 // The counter field of block `c` (SP 800-38D section 6.2: the last four bytes, big-endian)
-// as the high half of the block's second little-endian word. src/laws.clv proves that the
+// as the high half of the block's second little-endian word. src/laws.clvr proves that the
 // blocks of one packet (fewer than 2^32 of them) never repeat.
 inline fun ctrWord(c: U32): U64 = swap32(c.toU64()) << 32
 
