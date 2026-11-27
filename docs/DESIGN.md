@@ -7,22 +7,22 @@ pages, a logical write-ahead log, snapshots. Written in Clever without `unsafe`.
 
 | File | What |
 |---|---|
-| `src/bytes.clv` | guarded loads and stores, copies, result codes |
-| `src/crc32c.clv` | CRC32C, slice-by-8 |
-| `src/page.clv` | the slotted page: search, insert, remove, compact, validate |
-| `src/pager.clv` | the control block, the page cache (clock), page ids |
-| `src/btree.clv` | the B+tree: get, put, delete, cursors, the structure checker |
-| `src/wal.clv` | log records |
-| `src/mvcc.clv` | transactions, snapshots, checkpoints, the free-id scan |
-| `src/laws.clv` | the laws proven by the kernel |
-| `src/api.clv` | the core's C/wasm ABI |
-| `src/device.clv` | devices: `Fs` (real files) and `MemDev` (fault-injectable, in memory) |
-| `src/db.clv` | the device layer: page and log I/O, recovery, commit, the `Db` API |
-| `src/host.clv` | the C ABI of the database on files |
+| `src/bytes.clvr` | guarded loads and stores, copies, result codes |
+| `src/crc32c.clvr` | CRC32C, slice-by-8 |
+| `src/page.clvr` | the slotted page: search, insert, remove, compact, validate |
+| `src/pager.clvr` | the control block, the page cache (clock), page ids |
+| `src/btree.clvr` | the B+tree: get, put, delete, cursors, the structure checker |
+| `src/wal.clvr` | log records |
+| `src/mvcc.clvr` | transactions, snapshots, checkpoints, the free-id scan |
+| `src/laws.clvr` | the laws proven by the kernel |
+| `src/api.clvr` | the core's C/wasm ABI |
+| `src/device.clvr` | devices: `Fs` (real files) and `MemDev` (fault-injectable, in memory) |
+| `src/db.clvr` | the device layer: page and log I/O, recovery, commit, the `Db` API |
+| `src/host.clvr` | the C ABI of the database on files |
 
 ## The core does no I/O
 
-The modules up to `api.clv` are the **core**: a state machine over three buffers the caller
+The modules up to `api.clvr` are the **core**: a state machine over three buffers the caller
 owns (control block, page cache, log buffer). It allocates nothing, calls nothing, recurses
 nowhere, and has no trap site. An operation that needs something from a device answers
 before it has changed anything:
@@ -33,7 +33,7 @@ before it has changed anything:
 | `NEED_WRITE` | a dirty page must be written out to free a frame |
 | `NEED_WAL` | the log buffer is full |
 
-`db.clv` does the transfer and calls again. A `put` or `delete` reserves every frame and page
+`db.clvr` does the transfer and calls again. A `put` or `delete` reserves every frame and page
 id it could need (`roomForChange`) and reads every page it could touch (`btDelete` also the
 siblings a merge could need) before its first write to a page. Frames an unfinished operation
 has touched are stamped with its id, so the clock does not evict them and each retry gets
@@ -44,7 +44,7 @@ is the WebAssembly build.
 
 ## Pages
 
-The layout is at the top of `src/page.clv`. Two points:
+The layout is at the top of `src/page.clvr`. Two points:
 
 - **Heads.** A slot holds the key's offset, its length and its *head*: four key bytes after
   the prefix common to the whole page, big-endian and zero-padded. Comparing heads decides
@@ -116,7 +116,7 @@ record are lost, as in other write-ahead logs.)
 
 ## What is proven
 
-`src/laws.clv`: 47 laws proven by the Clever kernel (45 over machine words by bit-blasting,
+`src/laws.clvr`: 47 laws proven by the Clever kernel (45 over machine words by bit-blasting,
 the LRAT certificate checked by a checker proven in Lean, and two by evaluation; `clever prove`
 prints each) and 1 tested:
 

@@ -29,22 +29,22 @@ step() { echo "== $*"; }
 ASAN=(-O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all)
 
 step "obligations"
-for f in src/api.clv src/laws.clv src/db.clv src/host.clv tests/api/main.clv tests/unit/main.clv; do $C check "$f" > /dev/null || fail "check $f"; done
-! grep -nw unsafe src/*.clv || fail "unsafe in src/"
-tools/heavy.sh tools/prove.sh src/laws.clv "$OUT/laws.proofs.json" > "$OUT/prove.log" 2>&1 || { cut -c1-200 "$OUT/prove.log"; fail "clever prove"; }
+for f in src/api.clvr src/laws.clvr src/db.clvr src/host.clvr tests/api/main.clvr tests/unit/main.clvr; do $C check "$f" > /dev/null || fail "check $f"; done
+! grep -nw unsafe src/*.clvr || fail "unsafe in src/"
+tools/heavy.sh tools/prove.sh src/laws.clvr "$OUT/laws.proofs.json" > "$OUT/prove.log" 2>&1 || { cut -c1-200 "$OUT/prove.log"; fail "clever prove"; }
 if grep -Eq '^(FAILED|failed)|^prove: killed' "$OUT/prove.log"; then cut -c1-200 "$OUT/prove.log"; fail "a proof fails"; fi
 for law in $(grep -E '^unproven' "$OUT/prove.log" | awk '{print $2}'); do
-  grep -q "^src/laws.clv $law\$" tests/tested_laws.txt || fail "law $law is neither proven nor in tests/tested_laws.txt"
-  $C test src/laws.clv --law "$law" --n 20000 > "$OUT/test.log" 2>&1 || { cat "$OUT/test.log"; fail "law $law fails its test"; }
+  grep -q "^src/laws.clvr $law\$" tests/tested_laws.txt || fail "law $law is neither proven nor in tests/tested_laws.txt"
+  $C test src/laws.clvr --law "$law" --n 20000 > "$OUT/test.log" 2>&1 || { cat "$OUT/test.log"; fail "law $law fails its test"; }
 done
 laws=$(grep -c '^proven' "$OUT/prove.log"); tested=$(grep -c '^unproven' "$OUT/prove.log" || true)
 # the core modules as a package of their own: nothing may be left at all
 tools/core_src.sh "$OUT/core"
-$C c "$OUT/core/api.clv" --require-noabort -o "$OUT/core.c" > "$OUT/noabort.log" || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
-$C prove "$OUT/core/api.clv" -o "$OUT/api.proofs.json" --cache out/prove-cache | grep '^noabort' | sed -E 's/ +/ /g' > "$OUT/noabort.txt"
+$C c "$OUT/core/api.clvr" --require-noabort -o "$OUT/core.c" > "$OUT/noabort.log" || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
+$C prove "$OUT/core/api.clvr" -o "$OUT/api.proofs.json" --cache out/prove-cache | grep '^noabort' | sed -E 's/ +/ /g' > "$OUT/noabort.txt"
 diff -u tests/noabort.expect "$OUT/noabort.txt" || fail "the @noabort obligations differ from tests/noabort.expect"
 for t in c wasm; do
-  $C checks "$OUT/core/api.clv" --target $t > "$OUT/checks.$t" || fail "clever checks"
+  $C checks "$OUT/core/api.clvr" --target $t > "$OUT/checks.$t" || fail "clever checks"
   grep -q '^total: 0 sites' "$OUT/checks.$t" || { cat "$OUT/checks.$t"; fail "trap sites left in the core on --target $t"; }
 done
 echo "   $laws laws proven, $tested tested; $(wc -l < tests/noabort.expect | tr -d ' ') exports @noabort(strict), proven; 0 core trap sites (c, wasm); 0 unsafe"
@@ -80,15 +80,15 @@ else tools/heavy.sh "$OUT/crash" 1; fi
 echo "   ASan/UBSan:"; tools/heavy.sh "$OUT/crash_asan" 7
 
 step "the Clever API: memory, MemDev, files; hand-built trees"
-$C c tests/api/main.clv --exe -o "$OUT/apitest" > /dev/null
+$C c tests/api/main.clvr --exe -o "$OUT/apitest" > /dev/null
 (cd "$OUT" && ./apitest) || fail "apitest"
-$C c tests/unit/main.clv --exe -o "$OUT/unit" > /dev/null
+$C c tests/unit/main.clvr --exe -o "$OUT/unit" > /dev/null
 "$OUT/unit" || fail "unit"
 mkdir -p "$OUT/shim"
 printf '#!/bin/sh\nexec /usr/bin/clang -fsanitize=address,undefined -fno-sanitize-recover=all -g "$@"\n' > "$OUT/shim/cc"
 chmod +x "$OUT/shim/cc"
-CC="$PWD/$OUT/shim/cc" PATH="$PWD/$OUT/shim:$PATH" $C c tests/api/main.clv --exe -o "$OUT/apitest_asan" > /dev/null
-CC="$PWD/$OUT/shim/cc" PATH="$PWD/$OUT/shim:$PATH" $C c tests/unit/main.clv --exe -o "$OUT/unit_asan" > /dev/null
+CC="$PWD/$OUT/shim/cc" PATH="$PWD/$OUT/shim:$PATH" $C c tests/api/main.clvr --exe -o "$OUT/apitest_asan" > /dev/null
+CC="$PWD/$OUT/shim/cc" PATH="$PWD/$OUT/shim:$PATH" $C c tests/unit/main.clvr --exe -o "$OUT/unit_asan" > /dev/null
 "$OUT/unit_asan" > /dev/null || fail "unit under ASan/UBSan"
 for b in apitest_asan unit_asan; do [[ $(nm "$OUT/$b" | grep -c __asan) != 0 ]] || fail "$b is not instrumented"; done
 (cd "$OUT" && ./apitest_asan > apitest_asan.log) || { cat "$OUT/apitest_asan.log"; fail "apitest under ASan/UBSan"; }

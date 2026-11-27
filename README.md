@@ -51,7 +51,7 @@ it is 72 wins, 0 ties, 2 losses. Apple M5 Max, 100,000 records of 16 + 100 bytes
 
 ## Use
 
-From Clever (`src/db.clv`; a device is `Fs` or `MemDev`):
+From Clever (`src/db.clvr`; a device is `Fs` or `MemDev`):
 
 ```
 var db = dbOpen(fs, b"data", defaultOptions())!!     // data.db, data.wal

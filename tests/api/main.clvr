@@ -2,7 +2,7 @@ package apitest
 
 import cdb.*
 
-// The user API of src/db.clv from Clever: on files (`Fs`), on the fault-injectable device
+// The user API of src/db.clvr from Clever: on files (`Fs`), on the fault-injectable device
 // (`MemDev`), in memory; and a crash at every operation and at many torn bytes of a recorded
 // history, rebuilt from MemDev's log of operations.
 

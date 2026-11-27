@@ -4,5 +4,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 rm -rf "$1" && mkdir -p "$1"
-for f in bytes crc32c page pager btree wal mvcc api laws; do cp "src/$f.clv" "$1/"; done
+for f in bytes crc32c page pager btree wal mvcc api laws; do cp "src/$f.clvr" "$1/"; done
 cp src/clever.toml "$1/"

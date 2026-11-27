@@ -49,7 +49,7 @@ inline fun setFrag(m: &mut Bytes, p: U64, v: U64) { st16(m, p +% 30u64, v) }
 inline fun setLeft(m: &mut Bytes, p: U64, v: U64) { st32(m, p +% 32u64, v) }
 inline fun setPlen(m: &mut Bytes, p: U64, v: U64) { st16(m, p +% 36u64, v) }
 
-// ---- pure arithmetic of the layout (laws.clv) ----
+// ---- pure arithmetic of the layout (laws.clvr) ----
 
 inline fun slotOff(i: U64): U64 = HDR +% (i << 3)
 inline fun even(x: U64): U64 = (x +% 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64

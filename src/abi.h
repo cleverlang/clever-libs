@@ -6,7 +6,7 @@
 #define CLEVER_DB_ABI_H
 #define CDB_IS_ERROR(r) ((r) >= 0xFFFFFFFFFFFFFF00ull)
 #define CDB_NOT_FOUND    0xFFFFFFFFFFFFFF01ull
-#define CDB_NEED_READ    0xFFFFFFFFFFFFFF02ull /* core only: read page ctl[30], see src/pager.clv */
+#define CDB_NEED_READ    0xFFFFFFFFFFFFFF02ull /* core only: read page ctl[30], see src/pager.clvr */
 #define CDB_NEED_WRITE   0xFFFFFFFFFFFFFF03ull
 #define CDB_NEED_WAL     0xFFFFFFFFFFFFFF04ull
 #define CDB_CORRUPT      0xFFFFFFFFFFFFFF05ull

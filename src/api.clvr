@@ -8,7 +8,7 @@ package cdb
 //   wal    the log buffer, at least 4096 bytes
 //
 // An in-memory database needs nothing else. A database on a device answers CDB_NEED_READ,
-// CDB_NEED_WRITE and CDB_NEED_WAL; src/db.clv is the device layer.
+// CDB_NEED_WRITE and CDB_NEED_WAL; src/db.clvr is the device layer.
 
 @noabort(strict)
 export fun clever_db_ctl_words(maxPages: U64, frames: U64): U64 = ctlWords(maxPages, frames)

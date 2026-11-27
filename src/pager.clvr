@@ -10,7 +10,7 @@ package cdb
 //
 // The core does no I/O. An operation that needs a page that is not cached answers NEED_READ
 // (the id in c[REQ_PID]) before it changed anything; one that must evict a dirty page
-// answers NEED_WRITE. The device layer (db.clv) does the transfer and calls again.
+// answers NEED_WRITE. The device layer (db.clvr) does the transfer and calls again.
 
 // header words
 const C_MAGIC: U64 = 0u64
@@ -65,7 +65,7 @@ const C_STAT_EVICT: U64 = 48u64
 const C_STAT_SYNC: U64 = 49u64
 const C_STAT_CKPT: U64 = 50u64
 const C_STAT_REPLAY: U64 = 51u64    // transactions recovery replayed
-const C_DB_H: U64 = 52u64           // device handles (db.clv)
+const C_DB_H: U64 = 52u64           // device handles (db.clvr)
 const C_WAL_H: U64 = 53u64
 const C_SNAP: U64 = 64u64           // SNAPS snapshots of SNAP_W words: active, root, height, count, txid
 const SNAPS: U64 = 16u64
