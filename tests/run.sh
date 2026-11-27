@@ -44,9 +44,9 @@ tools/fetch_refs.sh > /dev/null
 LL=out/ref/llhttp
 
 step "obligations"
-$C check src/api.clv > /dev/null
-for f in src/laws.clv src/huff_laws.clv; do
-  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clv).proofs.json" > "$OUT/prove.log" 2>&1 \
+$C check src/api.clvr > /dev/null
+for f in src/laws.clvr src/huff_laws.clvr; do
+  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clvr).proofs.json" > "$OUT/prove.log" 2>&1 \
     || { cat "$OUT/prove.log"; fail "clever prove $f"; }
   grep -q '^FAILED' "$OUT/prove.log" && { grep '^FAILED' "$OUT/prove.log"; fail "a law of $f failed"; }
   for law in $(awk '/^unproven/ {print $2}' "$OUT/prove.log"); do
@@ -55,20 +55,20 @@ for f in src/laws.clv src/huff_laws.clv; do
   done
   echo "   $f: $(grep -c '^proven' "$OUT/prove.log") laws proven, $(grep -c '^unproven' "$OUT/prove.log" || true) tested"
 done
-tools/heavy.sh tools/prove.sh src/api.clv "$OUT/api.proofs.json" > "$OUT/prove.log" 2>&1 || { cat "$OUT/prove.log"; fail "clever prove src/api.clv"; }
+tools/heavy.sh tools/prove.sh src/api.clvr "$OUT/api.proofs.json" > "$OUT/prove.log" 2>&1 || { cat "$OUT/prove.log"; fail "clever prove src/api.clvr"; }
 grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
-$C c src/api.clv --require-noabort -o "$OUT/clever_http.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
+$C c src/api.clvr --require-noabort -o "$OUT/clever_http.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
 for target in c wasm; do
-  sites=$(python3 tools/sites.py src/api.clv --target $target 2>&1 | grep -c '^src/' || true)
-  [[ $sites == 0 ]] || { python3 tools/sites.py src/api.clv --target $target; fail "trap sites left ($target)"; }
+  sites=$(python3 tools/sites.py src/api.clvr --target $target 2>&1 | grep -c '^src/' || true)
+  [[ $sites == 0 ]] || { python3 tools/sites.py src/api.clvr --target $target; fail "trap sites left ($target)"; }
 done
-grep -n '^\s*unsafe\|unsafe {\|unsafe fun' src/*.clv && fail "unsafe in src/"
+grep -n '^\s*unsafe\|unsafe {\|unsafe fun' src/*.clvr && fail "unsafe in src/"
 echo "   every export @noabort(strict); no trap site on C or wasm; no unsafe"
-$C header src/api.clv -o "$OUT/clever_http.h"
+$C header src/api.clvr -o "$OUT/clever_http.h"
 
 step "tables and vectors from RFC 7541"
 if [[ -s out/rfc/rfc7541.txt ]]; then
-  python3 -I tools/gen_tables.py out/rfc/rfc7541.txt --check || fail "src/tables.clv or src/huff_tables.clv is not what tools/gen_tables.py makes"
+  python3 -I tools/gen_tables.py out/rfc/rfc7541.txt --check || fail "src/tables.clvr or src/huff_tables.clvr is not what tools/gen_tables.py makes"
   python3 -I tests/rfc_vectors.py out/rfc/rfc7541.txt --check || fail "tests/vectors/rfc7541_c.txt is not what tests/rfc_vectors.py makes"
   echo "   generated tables and vectors current"
 else
@@ -104,8 +104,8 @@ tools/heavy.sh "$OUT/dfuzz" hpack 1 "$conns" "$fdir/hpack" || { check_crash "$fd
 check_crash "$fdir/hpack"
 
 step "wasm: the LLVM route and clever wasm --direct"
-$C wasm src/api.clv --require-noabort -o "$OUT/http.llvm.wasm" > /dev/null
-$C wasm src/api.clv --require-noabort --direct -o "$OUT/http.direct.wasm" > /dev/null
+$C wasm src/api.clvr --require-noabort -o "$OUT/http.llvm.wasm" > /dev/null
+$C wasm src/api.clvr --require-noabort --direct -o "$OUT/http.direct.wasm" > /dev/null
 command -v wasm-validate > /dev/null && wasm-validate "$OUT/http.direct.wasm"
 clang -O2 -w -I "$OUT" tests/c/replay.c "$OUT/clever_http.c" -o "$OUT/replay"
 winputs=20000; [[ $full == 1 ]] && winputs=200000

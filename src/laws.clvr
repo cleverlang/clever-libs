@@ -4,7 +4,7 @@ package http
 // its definition, each guard against the bound it keeps, each codec against its inverse.
 // Proven by the Clever kernel (`clever prove`: `proof by bv` bit-blasts and checks a SAT
 // certificate; `proof by decide` evaluates a closed claim), with no `sorry`. The Huffman
-// laws are in src/huff_laws.clv. docs/DESIGN.md §5 says what each covers.
+// laws are in src/huff_laws.clvr. docs/DESIGN.md §5 says what each covers.
 
 // ---- the character classes (RFC 9110 §5.6.2, §5.5, §5.6.4; RFC 9112 §3.2; RFC 3986) -----
 

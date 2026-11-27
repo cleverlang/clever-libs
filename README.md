@@ -121,14 +121,14 @@ that memory above `__heap_base`, a `U64` an i64. `tests/wasm/wcheck.mjs` and
 
 | path | what |
 |---|---|
-| `src/chars.clv` | results, error codes, the vector scanners (`nibbles`, `scan`) |
-| `src/h1.clv` | request-line, status-line, field lines, framing and the smuggling rules |
-| `src/chunked.clv` | the streaming chunked decoder and its fast path |
-| `src/hpack.clv`, `src/hpack_dec.clv`, `src/hpack_enc.clv` | integers, the tables and the context; the decoder; the encoder |
-| `src/huffman.clv` | Huffman decoding (two symbols per 12-bit lookup) and encoding |
-| `src/tables.clv`, `src/huff_tables.clv` | generated from RFC 7541's text and the RFCs' grammars (`tools/gen_tables.py`) |
-| `src/laws.clv`, `src/huff_laws.clv` | the laws |
-| `src/api.clv`, `src/abi.h` | the exports; the layouts appended to the header |
+| `src/chars.clvr` | results, error codes, the vector scanners (`nibbles`, `scan`) |
+| `src/h1.clvr` | request-line, status-line, field lines, framing and the smuggling rules |
+| `src/chunked.clvr` | the streaming chunked decoder and its fast path |
+| `src/hpack.clvr`, `src/hpack_dec.clvr`, `src/hpack_enc.clvr` | integers, the tables and the context; the decoder; the encoder |
+| `src/huffman.clvr` | Huffman decoding (two symbols per 12-bit lookup) and encoding |
+| `src/tables.clvr`, `src/huff_tables.clvr` | generated from RFC 7541's text and the RFCs' grammars (`tools/gen_tables.py`) |
+| `src/laws.clvr`, `src/huff_laws.clvr` | the laws |
+| `src/api.clvr`, `src/abi.h` | the exports; the layouts appended to the header |
 | `tests/` | the gate (`tests/run.sh`), the cases, the C checkers and fuzzer, the model, the wasm checker |
 | `bench/` | the corpus, the C, Rust and wasm harnesses, `run.sh`, `report.py`; `bench/results/` the raw logs |
 | `tools/` | `clever.sh` (which compiler), `heavy.sh` (the host lock), `prove.sh`, `sites.py` (trap sites), `dist.sh`, `gen_tables.py`, `fetch_rfc.sh`, `fetch_refs.sh` |
@@ -137,8 +137,8 @@ that memory above `__heap_base`, a `U64` an i64. `tests/wasm/wcheck.mjs` and
 ## Build
 
 ```sh
-tools/clever.sh c src/api.clv --require-noabort -o clever_http.c   # C
-tools/clever.sh wasm src/api.clv --direct -o clever_http.wasm       # Wasm 2.0, direct emitter
+tools/clever.sh c src/api.clvr --require-noabort -o clever_http.c   # C
+tools/clever.sh wasm src/api.clvr --direct -o clever_http.wasm       # Wasm 2.0, direct emitter
 tools/dist.sh                                                       # dist/: C, header, wasm
 ```
 

@@ -2,8 +2,8 @@ package http
 
 // The HPACK Huffman code (RFC 7541 §5.2, Appendix B): decoding through a 12-bit table
 // that gives up to two symbols per lookup, canonical decoding for the codes longer than 12
-// bits, and encoding 32 bits at a time. The tables are src/huff_tables.clv, checked against
-// the code by the laws of src/huff_laws.clv.
+// bits, and encoding 32 bits at a time. The tables are src/huff_tables.clvr, checked against
+// the code by the laws of src/huff_laws.clvr.
 //
 // Decoding keeps the next bits of the string left-aligned in a 64-bit word `acc`, `nb` of
 // them valid. While 8 bytes of the string remain, a refill ORs the next 8 bytes in below the

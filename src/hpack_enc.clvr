@@ -10,7 +10,7 @@ package http
 // `if-none-match`, `location` and `set-cookie` are not indexed, nor an entry larger than
 // three quarters of the table; `authorization`, and a `cookie` under 20 bytes, are never
 // indexed. Fields are found in the static table by a collision-free hash of the name
-// (src/tables.clv), in the dynamic table through the index of the context.
+// (src/tables.clvr), in the dynamic table through the index of the context.
 
 const ST_PATH: U64 = 4
 const ST_AGE: U64 = 21

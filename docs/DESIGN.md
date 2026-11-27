@@ -330,7 +330,7 @@ its own bounds condition, which the optimizer folds, so no check is left.
 
 **Chunked bodies.** The fast path takes whole chunks (`HEX [chunk-ext] CRLF data CRLF`) in
 a tight loop. Chunk extensions are checked by a DFA (`EXT_CLASS`, `EXT_NEXT` in
-src/tables.clv: 9 byte classes, 9 states, two loads per byte), which laws `ext_dfa_*`
+src/tables.clvr: 9 byte classes, 9 states, two loads per byte), which laws `ext_dfa_*`
 prove equal to the grammar's state function `extStep` for every state and byte. Data of up
 to 64 bytes is copied 16 bytes at a time, longer data by `memcpy`. Anything else (an
 error, the last chunk, a chunk split across calls) goes through the state machine, which

@@ -16,7 +16,7 @@ const CRLF16: U16 = 0x0A0Du16   // CR LF as a little-endian 16-bit load
 const COLON_SP16: U16 = 0x203Au16 // ": "
 const BSLASH: U8 = 92
 
-// the bits of CLASS (src/tables.clv; src/laws.clv proves each against its definition)
+// the bits of CLASS (src/tables.clvr; src/laws.clvr proves each against its definition)
 const C_TCHAR: U8 = 1     // tchar (RFC 9110 §5.6.2)
 const C_VALUE: U8 = 2     // field-vchar, SP, HTAB (RFC 9110 §5.5): HTAB, 0x20..0x7E, 0x80..0xFF
 const C_VCHAR: U8 = 4     // VCHAR (0x21..0x7E): the request-target

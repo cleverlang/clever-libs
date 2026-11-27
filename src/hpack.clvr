@@ -125,7 +125,7 @@ fun loadHdr(ctx: &Bytes, h: &mut Array<U64, 16>): Bool {
 // it; else the prefix is all ones and r = v - mask follows in 7-bit groups, low group first,
 // each byte's top bit set when another follows. Both directions work on a word of up to 6
 // bytes, little-endian (the first byte is the low byte), with no branch: values below 2^32,
-// at most 5 continuation bytes (more is BAD_INTEGER). src/laws.clv proves, for each length
+// at most 5 continuation bytes (more is BAD_INTEGER). src/laws.clvr proves, for each length
 // class, that the encoder's word is the class's formula and that the decoder takes that
 // formula back to the value and the length.
 

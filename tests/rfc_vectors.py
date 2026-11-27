@@ -10,7 +10,7 @@ tests/vectors/rfc7541_c.txt, the line format tests/c/hpack_rfc.c reads:
     size N                                the dynamic table size after it
     end
 
-The encoder flags make clever_hpack_encode take the RFC's choices (src/hpack_enc.clv):
+The encoder flags make clever_hpack_encode take the RFC's choices (src/hpack_enc.clvr):
 C.2.2 and the never-indexed C.2.3 as nghttp2 would, the others indexing every field, with
 Huffman never (C.2, C.3, C.5) or always (C.4, C.6).
 

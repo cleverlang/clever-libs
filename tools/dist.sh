@@ -12,9 +12,9 @@ cd "$(dirname "$0")/.."
 d=${1:-dist}
 mkdir -p "$d"
 export CLEVER_TV=strict
-tools/clever.sh c src/api.clv --require-noabort -o "$d/clever_http.c" > /dev/null
-tools/clever.sh header src/api.clv -o "$d/clever_http.h.tmp"
+tools/clever.sh c src/api.clvr --require-noabort -o "$d/clever_http.c" > /dev/null
+tools/clever.sh header src/api.clvr -o "$d/clever_http.h.tmp"
 cat "$d/clever_http.h.tmp" src/abi.h > "$d/clever_http.h"
 rm -f "$d/clever_http.h.tmp"
-tools/clever.sh wasm src/api.clv --require-noabort --direct -o "$d/clever_http.wasm" > /dev/null
+tools/clever.sh wasm src/api.clvr --require-noabort --direct -o "$d/clever_http.wasm" > /dev/null
 echo "dist: $(wc -c < "$d/clever_http.c" | tr -d ' ') bytes of C, $(wc -c < "$d/clever_http.wasm" | tr -d ' ') bytes of wasm"

@@ -29,7 +29,7 @@ LL=out/ref/llhttp
 CF=(-O3 -mcpu=native -w)
 clang "${CF[@]}" -I dist -I out/ref -I "$LL/include" -I out/nghttp2/include bench/c/bench.c dist/clever_http.c \
   out/ref/picohttpparser.c "$LL/src/llhttp.c" "$LL/src/api.c" "$LL/src/http.c" out/rust/refshim.o out/nghttp2/libnghttp2.a -o "$OUT/bench"
-tools/clever.sh wasm src/api.clv --require-noabort -o "$OUT/http.llvm.wasm" > /dev/null
+tools/clever.sh wasm src/api.clvr --require-noabort -o "$OUT/http.llvm.wasm" > /dev/null
 cp dist/clever_http.wasm "$OUT/http.direct.wasm"
 {
   echo "# bench/run.sh $rounds rounds, $ms ms; $(date -u +%Y-%m-%dT%H:%MZ); $(sysctl -n machdep.cpu.brand_string); $(clang --version | head -1)"

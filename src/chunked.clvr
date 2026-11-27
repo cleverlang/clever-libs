@@ -66,7 +66,7 @@ fun chunkedInit(st: &mut Array<U64, 8>) {
 }
 
 // one byte of an extension in state x: the next state, or 99 for an error, 100 for its end
-// (CR). extStep is the specification; the decoder runs the DFA of src/tables.clv (EXT_CLASS,
+// (CR). extStep is the specification; the decoder runs the DFA of src/tables.clvr (EXT_CLASS,
 // EXT_NEXT), which law ext_dfa_* proves equal to it for every state and byte.
 const X_ERR: U64 = 99
 const X_END: U64 = 100
