@@ -68,7 +68,7 @@ uint64_t r = x509_verify(chain, chain_len, anchors, anchors_len,
 if (r == 0) { /* a valid path to one of the anchors, for example.com */ }
 ```
 
-Results are 0 or an error code (`src/cert.clv`, `src/chain.clv`: `E_EXPIRED` 20,
+Results are 0 or an error code (`src/cert.clvr`, `src/chain.clvr`: `E_EXPIRED` 20,
 `E_UNKNOWN_ISSUER` 28, `E_BAD_SIG` 29, `E_NAME_MISMATCH` 31, `E_NAME_CONSTRAINTS` 32, ...).
 With flag 4 (`X509_F_DEFER_PQ`), a path whose only unverified signatures are ML-DSA ends in
 64 (`E_PENDING_PQ`) and `pending` lists them (DESIGN.md §6.4): the caller verifies each

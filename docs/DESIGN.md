@@ -47,22 +47,22 @@ the tests and the differential harnesses are all checked against what is written
 
 ```
 src/
-  layout.clv   guarded byte access (rd8/wr8/rd64/bytesEq)
-  der.clv      the DER core: headers, lengths, tags, INTEGER, OID, BOOLEAN, BIT STRING,
+  layout.clvr   guarded byte access (rd8/wr8/rd64/bytesEq)
+  der.clvr      the DER core: headers, lengths, tags, INTEGER, OID, BOOLEAN, BIT STRING,
                Time; laws on canonicality and decoding soundness
-  hash.clv     SHA-256, SHA-384, SHA-512 over public data (ARMv8 SHA where present)
-  ed25519.clv  Ed25519 verification (RFC 8032), from clever-tls13
-  p256.clv     ECDSA P-256 verification, from clever-tls13 (crypto's Weierstrass curve)
-  p384.clv     ECDSA P-384 verification: p256.clv at six limbs
-  rsa.clv      RSA: 2048..8192-bit Montgomery exponentiation, PKCS#1 v1.5 and PSS
-  sig.clv      algorithm identifiers -> verification; the ML-DSA hook (§6.4)
-  cert.clv     one certificate -> a fixed record of offsets and decoded fields
-  names.clv    DNS ids, wildcards, IP addresses, name constraints; laws
-  chain.clv    path building and validation; the path-length law
-  api.clv      the C/wasm ABI
+  hash.clvr     SHA-256, SHA-384, SHA-512 over public data (ARMv8 SHA where present)
+  ed25519.clvr  Ed25519 verification (RFC 8032), from clever-tls13
+  p256.clvr     ECDSA P-256 verification, from clever-tls13 (crypto's Weierstrass curve)
+  p384.clvr     ECDSA P-384 verification: p256.clvr at six limbs
+  rsa.clvr      RSA: 2048..8192-bit Montgomery exponentiation, PKCS#1 v1.5 and PSS
+  sig.clvr      algorithm identifiers -> verification; the ML-DSA hook (§6.4)
+  cert.clvr     one certificate -> a fixed record of offsets and decoded fields
+  names.clvr    DNS ids, wildcards, IP addresses, name constraints; laws
+  chain.clvr    path building and validation; the path-length law
+  api.clvr      the C/wasm ABI
 ```
 
-## 3. DER (der.clv)
+## 3. DER (der.clvr)
 
 A *header* at offset `p` of a buffer, bounded by `end`, is decoded into one `U64`:
 `tag << 56 | header_len << 48 | content_len`, or `DER_BAD`. Accepted iff:
@@ -101,7 +101,7 @@ Element readers built on it:
 Every container is read with an explicit end: an element must end exactly where its
 parent ends (no trailing data at any level, including after the certificate).
 
-## 4. Certificate (cert.clv)
+## 4. Certificate (cert.clvr)
 
 `certParse(buf, at, len)` reads exactly one certificate occupying `buf[at, at+len)` and
 fills a record of offsets (into `buf`) and decoded values. Rules:
@@ -146,7 +146,7 @@ fills a record of offsets (into `buf`) and decoded values. Rules:
     constraints 8 or 32 octets with a contiguous mask (CIDR); a constraint is never
     allowed on a non-CA certificate.
 
-## 5. Path validation (chain.clv)
+## 5. Path validation (chain.clvr)
 
 ### 5.1 Inputs
 
@@ -196,7 +196,7 @@ The first path passing all three is accepted. Otherwise the search continues; if
 path fails, the error of the deepest failing attempt is returned (webpki's
 "most specific" rule, approximated).
 
-### 5.5 Names (names.clv)
+### 5.5 Names (names.clvr)
 
 - **DNS ids.** The mozilla::pkix rules webpki uses: labels of LDH plus `_`, 1..63
   octets, no leading/trailing hyphen, total at most 253, last label not all-numeric.
@@ -253,7 +253,7 @@ follows the CA/Browser Forum one. The rules most likely to refuse a certificate 
 verifier accepts are the leading-'.' constraint (common in private CAs, refused by RFC
 5280 and by limbo) and the end-entity EKU requirement.
 
-## 6. Signatures (sig.clv, rsa.clv, p256.clv, ed25519.clv)
+## 6. Signatures (sig.clvr, rsa.clvr, p256.clvr, ed25519.clvr)
 
 ### 6.1 Algorithms (exact AlgorithmIdentifier DER, as webpki matches them)
 

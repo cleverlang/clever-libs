@@ -40,7 +40,7 @@ O=${OSSL_PREFIX:-/opt/homebrew/opt/openssl@4}
 [[ -f out/suites/x509-limbo/limbo.json && -d out/suites/wycheproof ]] || fail "suites missing: tests/suites/fetch.sh"
 
 step "obligations"
-$C check src/api.clv > /dev/null
+$C check src/api.clvr > /dev/null
 tools/heavy.sh tools/prove-all.sh > "$OUT/prove-all.log" 2>&1 || { cat "$OUT/prove-all.log"; fail "clever prove (see out/test/prove-*.log)"; }
 grep -v '^heavy:' "$OUT/prove-all.log" | sed 's/^/   /'
 for f in "$OUT"/prove-*.log; do
@@ -55,10 +55,10 @@ traps=$(grep -v '^ \*' "$OUT/dist/clever_x509.c" | grep -c '__builtin_trap' || t
 python3 -I tools/wasm_traps.py "$OUT/dist/clever_x509.wasm" > "$OUT/traps.log" || { cat "$OUT/traps.log"; fail "a trap check is reachable (wasm --direct)"; }
 python3 -I tools/wasm_traps.py "$OUT/dist/clever_x509.llvm.wasm" > "$OUT/traps.log" || { cat "$OUT/traps.log"; fail "a trap check is reachable (wasm LLVM)"; }
 for target in c wasm; do
-  sites=$(python3 -I tools/sites.py src/api.clv --target $target 2>&1 | grep -c '^src/' || true)
-  [[ $sites == 0 ]] || { python3 -I tools/sites.py src/api.clv --target $target | grep '^src/'; fail "trap sites in src/ ($target)"; }
+  sites=$(python3 -I tools/sites.py src/api.clvr --target $target 2>&1 | grep -c '^src/' || true)
+  [[ $sites == 0 ]] || { python3 -I tools/sites.py src/api.clvr --target $target | grep '^src/'; fail "trap sites in src/ ($target)"; }
 done
-grep -rn 'unsafe' src/*.clv | grep -v '^\S*:\s*//' | grep -q . && fail "unsafe in src/"
+grep -rn 'unsafe' src/*.clvr | grep -v '^\S*:\s*//' | grep -q . && fail "unsafe in src/"
 echo "   $(wc -l < tests/noabort.expect | tr -d ' ') exports @noabort(strict); no unsafe; no trap instruction in the C, none reachable in either wasm, no trap site in src/"
 cp "$OUT/dist/clever_x509.h" "$OUT/x509.h"; cp "$OUT/dist/clever_x509.c" "$OUT/x509.c"
 

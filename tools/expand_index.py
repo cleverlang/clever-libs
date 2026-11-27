@@ -8,7 +8,7 @@ that contains a call (the call might, in general, write the array), so `t[ti(b, 
 the 64 KiB record table costs a 64 KiB copy and 64 KiB of stack. With plain arithmetic in
 the index there is no call and no copy. The helpers stay defined (for reading); only
 their uses are rewritten.
-    python3 -I tools/expand_index.py src/*.clv"""
+    python3 -I tools/expand_index.py src/*.clvr"""
 import re, sys
 
 RULES = {

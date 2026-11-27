@@ -113,7 +113,7 @@ fun noKey(): Key = Key(KEY_NONE, 0u64, 0u64, 0u64)
 
 // The SubjectPublicKeyInfo element at b[p, end) (header h): KEY_NONE when the algorithm
 // is not one of §6.1's, or the key is malformed for its algorithm; DER errors in the
-// SPKI's own structure are the caller's (cert.clv checks the SEQUENCE shape).
+// SPKI's own structure are the caller's (cert.clvr checks the SEQUENCE shape).
 fun spkiKey(b: &Bytes, p: U64, h: U64): Key {
   val end = derEnd(p, h)
   val ap = derBody(p, h)

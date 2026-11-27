@@ -2,7 +2,7 @@ package x509
 
 // Path building and validation (docs/DESIGN.md §5). The records of the chain's
 // certificates (the end entity, then the pool of intermediates) are in table slots 0..15
-// and the trust anchors' in 16..63 (cert.clv). The search is webpki's depth-first search
+// and the trust anchors' in 16..63 (cert.clvr). The search is webpki's depth-first search
 // with its order (anchors before intermediates at each level), budgets, depth limit and
 // error ranking, written as a loop over an explicit stack (`@noabort(strict)` admits no
 // recursion).

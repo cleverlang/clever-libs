@@ -3,7 +3,7 @@ package x509
 // The C / wasm ABI. Every export is @noabort(strict): no input makes it trap, allocate,
 // recurse or call the host. All memory is the caller's; nothing is kept between calls.
 //
-// Results: 0 (X509_OK) or an error code E_* (cert.clv, chain.clv); 64 (E_PENDING_PQ) means
+// Results: 0 (X509_OK) or an error code E_* (cert.clvr, chain.clvr); 64 (E_PENDING_PQ) means
 // "valid, once the caller has verified the ML-DSA signatures listed in `pending`".
 //
 // `work` is the caller's scratch table of parsed certificates, X509_WORK_LEN U64 (64 KiB;
@@ -21,7 +21,7 @@ export fun x509_work_len(): U64 = X509_WORK_LEN
 const INFO_LEN: U64 = 256u64          // 32 fields of 8 octets (little-endian)
 
 // Parse one DER certificate (exactly `cert`, in strict mode) and write its record's first
-// 32 fields (cert.clv C_*: offsets into `cert`, times as seconds since 0000-03-01 with
+// 32 fields (cert.clvr C_*: offsets into `cert`, times as seconds since 0000-03-01 with
 // x509_unix_epoch() at 1970) into `info` (INFO_LEN octets, when that large). X509_OK or E_*.
 @noabort(strict)
 export fun x509_parse(cert: &Bytes, info: &mut Bytes, work: &mut Array<U64, 8192>): U64 {
@@ -117,7 +117,7 @@ export fun x509_verify(chain: &Bytes, anchors: &Bytes, host: &Bytes, now: U64, f
 // ---- vectors ---------------------------------------------------------------------------------
 
 // Signature verification of one message under one SubjectPublicKeyInfo (DER) with one
-// signature AlgorithmIdentifier (its content octets): SV_* (sig.clv). For the vector tests.
+// signature AlgorithmIdentifier (its content octets): SV_* (sig.clvr). For the vector tests.
 @noabort(strict)
 export fun x509_sig_verify(spki: &Bytes, alg: &Bytes, sig: &Bytes, msg: &Bytes): U64 {
   val h = derExpectLast(spki, 0u64, spki.len, T_SEQUENCE)

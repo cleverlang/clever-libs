@@ -2,7 +2,7 @@ package x509
 
 // The DER core (docs/DESIGN.md §3): headers, lengths, tags, and the primitive elements a
 // certificate is made of, each accepted only in its one canonical encoding. Everything
-// reads through layout.clv's guarded rd8 with an explicit end, so no element can reach
+// reads through layout.clvr's guarded rd8 with an explicit end, so no element can reach
 // past its parent, and nothing here can trap.
 
 const DER_BAD: U64 = 0xFFFFFFFFFFFFFFFFu64

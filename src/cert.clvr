@@ -4,7 +4,7 @@ package x509
 // once, checks every structural rule, and writes a record of offsets (into b) and decoded
 // values into a table of records (RS fields each), so path building never re-parses.
 
-// ---- errors (shared with chain.clv and the API) ------------------------------------------
+// ---- errors (shared with chain.clvr and the API) ------------------------------------------
 
 const X509_OK: U64 = 0u64
 const E_BAD_DER: U64 = 1u64            // not DER, not the X.509 structure, trailing data
@@ -54,9 +54,9 @@ const C_SUB_AT: U64 = 6u64             // subject Name, with its header
 const C_SUB_LEN: U64 = 7u64
 const C_SPKI_AT: U64 = 8u64            // subjectPublicKeyInfo, with its header
 const C_SPKI_LEN: U64 = 9u64
-const C_NB: U64 = 10u64                // notBefore, notAfter: der.clv seconds
+const C_NB: U64 = 10u64                // notBefore, notAfter: der.clvr seconds
 const C_NA: U64 = 11u64
-const C_KEY_ALG: U64 = 12u64           // the key (sig.clv Key)
+const C_KEY_ALG: U64 = 12u64           // the key (sig.clvr Key)
 const C_KEY_AT: U64 = 13u64
 const C_KEY_LEN: U64 = 14u64
 const C_KEY_E: U64 = 15u64
@@ -674,7 +674,7 @@ fun certParse(b: &Bytes, at: U64, len: U64, t: &mut Array<U64, 8192>, base: U64,
   X509_OK
 }
 
-// The certificate's key as a sig.clv Key
+// The certificate's key as a sig.clvr Key
 fun recKey(t: &Array<U64, 8192>, base: U64): Key =
   Key(t[(((base) +% (C_KEY_ALG)) & 8191u64)], t[(((base) +% (C_KEY_AT)) & 8191u64)], t[(((base) +% (C_KEY_LEN)) & 8191u64)], t[(((base) +% (C_KEY_E)) & 8191u64)])
 

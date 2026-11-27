@@ -3,9 +3,9 @@ package x509
 import crypto.{P384, P384Fp, P384Fn}
 
 // ECDSA verification on P-384 (SEC 1 §4.1.4, FIPS 186-5), for certificate signatures by
-// P-384 keys: p256.clv (from clever-tls13) at six limbs. Public data only, variable time.
+// P-384 keys: p256.clvr (from clever-tls13) at six limbs. Public data only, variable time.
 // The curve, its fields, the point table and the constant-time lookup are crypto's
-// (lib/crypto/ecdsa.clv's ShortWeierstrass instance P384); this file repeats crypto's
+// (lib/crypto/ecdsa.clvr's ShortWeierstrass instance P384); this file repeats crypto's
 // `ecdsaVerify` with three parts of its own: the point decoding takes the
 // uncompressed form only (crypto's generic decode also carries the compressed form's
 // square root, whose generic Tonelli-Shanks branch leaves an underflow site for a field
