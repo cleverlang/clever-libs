@@ -6,8 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CLEVER_TV=strict
 mkdir -p out/c out/test
-tools/clever.sh c src/api.clv --require-noabort -o out/c/clever_dns.c > /dev/null
-tools/clever.sh header src/api.clv -o out/c/clever_dns.h
+tools/clever.sh c src/api.clvr --require-noabort -o out/c/clever_dns.c > /dev/null
+tools/clever.sh header src/api.clvr -o out/c/clever_dns.h
 CC=${CC:-clang}
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
 $CC -std=c11 -O2 -mcpu=native -c out/c/clever_dns.c -o out/test/clever_dns.o

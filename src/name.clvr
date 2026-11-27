@@ -5,7 +5,7 @@ package dns
 // A name is read in steps: one label, or one pointer. `nameStep` is the whole decision of
 // one step, on the two octets at the position and the decoder's state (position, the start
 // of the current fragment, the wire length so far); every loop over a name in this
-// package runs it, and src/laws.clv proves its termination measure and bounds on every
+// package runs it, and src/laws.clvr proves its termination measure and bounds on every
 // input. Positions are below 2^16 (a message is at most 65,535 bytes, checked by every
 // entry point), so a step's result packs into one word:
 //
@@ -175,7 +175,7 @@ const CMP_GT: U64 = 2u64
 // a comparison c (CMP_LT/EQ/GT) and the state goes st -> lexAcc(st, c); the first position
 // that differs decides. A position past an operand's end holds the sentinel 0 and every
 // present octet v holds v + 1, so a proper prefix sorts first (RFC 4034 §6.1, §6.3).
-// src/laws.clv proves the step keeps the order transitive and antisymmetric.
+// src/laws.clvr proves the step keeps the order transitive and antisymmetric.
 inline fun octetCmp(x: U64, y: U64): U64 = if (x < y) { CMP_LT } else if (x > y) { CMP_GT } else { CMP_EQ }
 inline fun lexAcc(st: U64, c: U64): U64 = if (st != CMP_EQ) { st } else { c }
 inline fun padAt(i: U64, n: U64, v: U64): U64 = if (i < n) { v +% 1u64 } else { 0u64 }

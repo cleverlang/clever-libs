@@ -6,7 +6,7 @@
 #                           both Wasm builds, with the reference libraries; more DNSSEC,
 #                           denial, chain and name cases
 #
-#  1. obligations: `clever check`; every law of src/laws.clv proven by the kernel (none
+#  1. obligations: `clever check`; every law of src/laws.clvr proven by the kernel (none
 #     unproven); the @noabort obligations exactly as tests/noabort.expect has them (every
 #     export `@noabort(strict)`, proven); `clever c --require-noabort`; no trap site in src/
 #     for C or Wasm (tools/sites.py), no trap call in the emitted C, no trap check reachable
@@ -35,22 +35,22 @@ step() { echo "== $*"; }
 [[ -x deps/clever/clever && -x $PY ]] || fail "deps/ is missing: run tools/fetch_deps.sh"
 
 step "obligations"
-$C check src/api.clv > /dev/null
-tools/heavy.sh tools/prove.sh src/laws.clv "$OUT/laws.proofs.json" > "$OUT/laws.log" 2>&1 \
-  || { tail -40 "$OUT/laws.log"; fail "clever prove src/laws.clv"; }
+$C check src/api.clvr > /dev/null
+tools/heavy.sh tools/prove.sh src/laws.clvr "$OUT/laws.proofs.json" > "$OUT/laws.log" 2>&1 \
+  || { tail -40 "$OUT/laws.log"; fail "clever prove src/laws.clvr"; }
 grep -Eq '^(FAILED|failed|unproven)' "$OUT/laws.log" && { grep -E '^(FAILED|failed|unproven)' "$OUT/laws.log" | cut -c1-200; fail "a law is not proven"; }
 laws=$(grep -c '^proven' "$OUT/laws.log" || true)
-[[ $laws == $(grep -c '^law ' src/laws.clv) ]] || fail "$laws laws proven of $(grep -c '^law ' src/laws.clv)"
+[[ $laws == $(grep -c '^law ' src/laws.clvr) ]] || fail "$laws laws proven of $(grep -c '^law ' src/laws.clvr)"
 tools/heavy.sh tools/build_test.sh > "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; fail "build (clever c --require-noabort, drivers)"; }
-$C prove src/api.clv -o "$OUT/api.proofs.json" --cache "$OUT/prove-cache" 2>&1 | grep '^noabort' | sed -E 's/ +/ /g' \
+$C prove src/api.clvr -o "$OUT/api.proofs.json" --cache "$OUT/prove-cache" 2>&1 | grep '^noabort' | sed -E 's/ +/ /g' \
   | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
-[[ $(grep -c '^@noabort(strict)$' src/api.clv) == $(grep -c '^export fun' src/api.clv) ]] || fail "an export is not @noabort(strict)"
+[[ $(grep -c '^@noabort(strict)$' src/api.clvr) == $(grep -c '^export fun' src/api.clvr) ]] || fail "an export is not @noabort(strict)"
 for t in c wasm; do
-  s=$(python3 -I tools/sites.py src/api.clv --target $t 2>&1 | grep -c '^src/' || true)
-  [[ $s == 0 ]] || { python3 -I tools/sites.py src/api.clv --target $t | grep '^src/'; fail "trap sites in src/ ($t)"; }
+  s=$(python3 -I tools/sites.py src/api.clvr --target $t 2>&1 | grep -c '^src/' || true)
+  [[ $s == 0 ]] || { python3 -I tools/sites.py src/api.clvr --target $t | grep '^src/'; fail "trap sites in src/ ($t)"; }
 done
 [[ $(grep -v '^ \*' out/c/clever_dns.c | grep -c '__builtin_trap()' || true) == 0 ]] || fail "a trap call in the emitted C"
-if grep -nE '\bunsafe\b' src/*.clv | grep -vE '^[^:]+:[0-9]+:\s*//'; then fail "unsafe in src/"; fi
+if grep -nE '\bunsafe\b' src/*.clvr | grep -vE '^[^:]+:[0-9]+:\s*//'; then fail "unsafe in src/"; fi
 echo "   $laws laws proven; $(grep -c . tests/noabort.expect) exports @noabort(strict), proven; no trap site in src/ (C, Wasm), none in the emitted C"
 
 step "wasm"

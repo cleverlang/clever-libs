@@ -11,8 +11,8 @@ cd "$(dirname "$0")/.."
 d=${1:-dist}
 mkdir -p "$d"
 export CLEVER_TV=strict
-tools/clever.sh c src/api.clv --require-noabort -o "$d/clever_dns.c" > /dev/null
-tools/clever.sh header src/api.clv -o "$d/clever_dns.h"
-tools/clever.sh wasm src/api.clv --direct --require-noabort -o "$d/clever_dns.wasm" > /dev/null
-tools/clever.sh wasm src/api.clv --require-noabort -o "$d/clever_dns.llvm.wasm" > /dev/null
+tools/clever.sh c src/api.clvr --require-noabort -o "$d/clever_dns.c" > /dev/null
+tools/clever.sh header src/api.clvr -o "$d/clever_dns.h"
+tools/clever.sh wasm src/api.clvr --direct --require-noabort -o "$d/clever_dns.wasm" > /dev/null
+tools/clever.sh wasm src/api.clvr --require-noabort -o "$d/clever_dns.llvm.wasm" > /dev/null
 echo "dist: $(wc -c < "$d/clever_dns.c" | tr -d ' ') bytes of C, $(wc -c < "$d/clever_dns.wasm" | tr -d ' ') + $(wc -c < "$d/clever_dns.llvm.wasm" | tr -d ' ') bytes of wasm"

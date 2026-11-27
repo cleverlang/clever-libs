@@ -4,7 +4,7 @@ import crypto.{sha256CompressHw, sha512CompressHw}
 
 // SHA-256, SHA-384 and SHA-512 over public data (FIPS 180-4) on crypto's compression
 // functions (the ARMv8 SHA instructions where the target has them): the to-be-signed
-// hashes, MGF1, and Ed25519's challenge hash. Adapted from clever-tls13's hash.clv. Written here rather than called from crypto because
+// hashes, MGF1, and Ed25519's challenge hash. Adapted from clever-tls13's hash.clvr. Written here rather than called from crypto because
 // crypto's streaming update and finish keep trap sites the `@noabort` prover cannot
 // discharge (a length counter that could overflow, an index past a buffer); here the
 // counters wrap (a message of 2^61 bytes is not a certificate) and every range is

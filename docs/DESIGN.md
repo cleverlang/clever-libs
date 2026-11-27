@@ -19,7 +19,7 @@ implementation is narrower than the RFCs this document says so.
    `CLEVER_TV=strict` (a function the translation validator rejects is a build error).
    The vendored crypto library (cleverlang `lib/crypto` at 96856c7e) keeps ten trap sites
    in generic P-256 helpers (`window`, `lookup`, `sqrt`, ...) that no export reaches:
-   `p256.clv` replaces exactly those, and the two reachability checks above confirm it on
+   `p256.clvr` replaces exactly those, and the two reachability checks above confirm it on
    the emitted C and Wasm.
 2. *Strict.* A message is accepted only when every byte of it is accounted for by the
    RFCs (§3). What a lenient parser would skip or repair is an error with a specific code.
@@ -53,22 +53,22 @@ implementation is narrower than the RFCs this document says so.
 
 ```
 src/
-  layout.clv   guarded byte access (rd8/rd16/rd32, bytesEq, copies; from clever-x509)
-  errors.clv   result encoding and the E_* / V_* codes
-  name.clv     wire names: the decompression step and loop, label/name bounds, case
+  layout.clvr   guarded byte access (rd8/rd16/rd32, bytesEq, copies; from clever-x509)
+  errors.clvr   result encoding and the E_* / V_* codes
+  name.clvr     wire names: the decompression step and loop, label/name bounds, case
                folding, the canonical comparison (RFC 4034 §6.1), label offsets, suffixes
-  wire.clv     header, questions, record framing, per-type RDATA forms, OPT, the index
-  encode.clv   the writer: queries, and whole messages from an index, compressed
-  hash.clv     SHA-256/384/512 (from clever-x509 / clever-tls13); sha1.clv: SHA-1
-  ed25519.clv  Ed25519 verification (RFC 8032, from clever-x509)
-  p256.clv     ECDSA P-256 verification (from clever-tls13, crypto's curve)
-  rsa.clv      RSA PKCS#1 v1.5 verification, 1024..4096-bit moduli (from clever-x509)
-  dnssec.clv   canonical RDATA and RRset order, the signed data, RRSIG/DNSKEY/DS checks,
+  wire.clvr     header, questions, record framing, per-type RDATA forms, OPT, the index
+  encode.clvr   the writer: queries, and whole messages from an index, compressed
+  hash.clvr     SHA-256/384/512 (from clever-x509 / clever-tls13); sha1.clvr: SHA-1
+  ed25519.clvr  Ed25519 verification (RFC 8032, from clever-x509)
+  p256.clvr     ECDSA P-256 verification (from clever-tls13, crypto's curve)
+  rsa.clvr      RSA PKCS#1 v1.5 verification, 1024..4096-bit moduli (from clever-x509)
+  dnssec.clvr   canonical RDATA and RRset order, the signed data, RRSIG/DNSKEY/DS checks,
                the algorithms, key tags
-  denial.clv   NSEC (RFC 4035 §5.4) and NSEC3 (RFC 5155 §8) proofs
-  chain.clv    chain validation from trust-anchor DS records
-  laws.clv     the kernel-proved laws (§7)
-  api.clv      the C / Wasm ABI
+  denial.clvr   NSEC (RFC 4035 §5.4) and NSEC3 (RFC 5155 §8) proofs
+  chain.clvr    chain validation from trust-anchor DS records
+  laws.clvr     the kernel-proved laws (§7)
+  api.clvr      the C / Wasm ABI
 ```
 
 ## 3. The wire format
@@ -130,7 +130,7 @@ and the encoder copies it verbatim.
 
 Case folding maps the ASCII letters A-Z to a-z and nothing else. Two names compare by
 their labels from the rightmost; labels compare as octet strings after folding, the
-shorter one first when one is a prefix of the other. `name.clv` implements this on wire
+shorter one first when one is a prefix of the other. `name.clvr` implements this on wire
 names without copying them (`nameCmp`), returning -1, 0 or 1.
 
 ### 3.4 RDATA (strict forms)
@@ -298,7 +298,7 @@ caller's to verify (`dns_verify_rrsig`).
 
 ## 7. Laws
 
-`src/laws.clv`, proven by Clever's kernel (`clever prove`; `proof by bv` bit-blasts the
+`src/laws.clvr`, proven by Clever's kernel (`clever prove`; `proof by bv` bit-blasts the
 claim, a SAT solver refutes its negation, and the kernel checks the LRAT certificate; no
 `sorry`, no trusted shortcut). The gate fails if one is unproven. Each law is about the
 function the shipped code calls (`nameStep`, `fold`, `octetCmp`, `lexAcc`, `padAt`,

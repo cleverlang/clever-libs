@@ -32,7 +32,7 @@ No allocation anywhere: the caller owns every buffer (`dns_index_len()`,
   trap, allocate, recurse or call the host. No `unsafe`. No trap site in `src/` for C or
   Wasm, none in the emitted C, none reachable from an export in either Wasm module.
   `CLEVER_TV=strict`.
-- **Laws** (`src/laws.clv`, kernel-checked `proof by bv`, no `sorry`), per family the brief
+- **Laws** (`src/laws.clvr`, kernel-checked `proof by bv`, no `sorry`), per family the brief
   named:
   - *compression-pointer termination and non-looping*: **proved** for the decoder's step
     (every step strictly decreases a measure, every pointer goes below its fragment's

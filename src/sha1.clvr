@@ -3,7 +3,7 @@ package dns
 // SHA-1 (FIPS 180-4 §6.1) over public data: NSEC3's owner hash (RFC 5155 §5, the only hash
 // it defines) and DS digest type 1. SHA-1 is broken for collisions; neither use relies on
 // collision resistance against the zone signer (the signer chooses the names it hashes).
-// Portable rounds (no SHA-1 intrinsic in the prelude); the counters wrap like hash.clv's.
+// Portable rounds (no SHA-1 intrinsic in the prelude); the counters wrap like hash.clvr's.
 
 private const H1: Array<U32, 5> = [0x67452301u32, 0xEFCDAB89u32, 0x98BADCFEu32, 0x10325476u32, 0xC3D2E1F0u32]
 

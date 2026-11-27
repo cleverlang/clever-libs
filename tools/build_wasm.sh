@@ -7,8 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CLEVER_TV=strict
 mkdir -p out/wasm
-tools/clever.sh wasm src/api.clv --direct --require-noabort -o out/wasm/clever_dns.wasm > /dev/null
-tools/clever.sh wasm src/api.clv --require-noabort -o out/wasm/clever_dns.llvm.wasm > /dev/null
+tools/clever.sh wasm src/api.clvr --direct --require-noabort -o out/wasm/clever_dns.wasm > /dev/null
+tools/clever.sh wasm src/api.clvr --require-noabort -o out/wasm/clever_dns.llvm.wasm > /dev/null
 for w in out/wasm/clever_dns.wasm out/wasm/clever_dns.llvm.wasm; do
   wasm-validate --enable-all "$w"
   python3 -I tools/wasm_traps.py "$w" | tail -1 | grep -q '^no trap check reachable from an export$' \
