@@ -10,8 +10,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 d=${1:-dist}
 mkdir -p "$d"
-CLEVER_TV=strict tools/clever.sh c src/api.clv --require-noabort -o "$d/clever_jpeg.c" > /dev/null
-CLEVER_TV=strict tools/clever.sh header src/api.clv -o "$d/clever_jpeg.h"
-CLEVER_TV=strict tools/clever.sh wasm src/api.clv --require-noabort -o "$d/clever_jpeg.wasm" > /dev/null
-CLEVER_TV=strict tools/clever.sh wasm src/api.clv --direct --require-noabort -o "$d/clever_jpeg.direct.wasm" > /dev/null
+CLEVER_TV=strict tools/clever.sh c src/api.clvr --require-noabort -o "$d/clever_jpeg.c" > /dev/null
+CLEVER_TV=strict tools/clever.sh header src/api.clvr -o "$d/clever_jpeg.h"
+CLEVER_TV=strict tools/clever.sh wasm src/api.clvr --require-noabort -o "$d/clever_jpeg.wasm" > /dev/null
+CLEVER_TV=strict tools/clever.sh wasm src/api.clvr --direct --require-noabort -o "$d/clever_jpeg.direct.wasm" > /dev/null
 echo "dist: $(wc -c < "$d/clever_jpeg.c" | tr -d ' ') bytes of C, $(wc -c < "$d/clever_jpeg.wasm" | tr -d ' ') and $(wc -c < "$d/clever_jpeg.direct.wasm" | tr -d ' ') bytes of wasm"

@@ -41,10 +41,10 @@ CC_J=(-I "$OUT" -I "$J/include" -L "$J/lib" -ljpeg -lm)
 ASAN=(-O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all)
 
 step "obligations"
-$C check src/api.clv > /dev/null
+$C check src/api.clvr > /dev/null
 total=0
-for f in src/*.clv; do
-  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clv).proofs.json" > "$OUT/prove.log" 2>&1 \
+for f in src/*.clvr; do
+  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clvr).proofs.json" > "$OUT/prove.log" 2>&1 \
     || { cat "$OUT/prove.log"; fail "clever prove $f"; }
   if grep -Eq '^(FAILED|failed)|^prove: killed' "$OUT/prove.log"; then cat "$OUT/prove.log"; fail "a proof of $f fails"; fi
   for law in $(grep -E '^unproven' "$OUT/prove.log" | awk '{print $2}'); do
@@ -54,17 +54,17 @@ for f in src/*.clv; do
   laws=$(grep -c '^proven' "$OUT/prove.log" || true)
   tested=$(grep -c '^unproven' "$OUT/prove.log" || true)
   total=$((total + laws))
-  [[ $f == src/api.clv ]] && grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' > "$OUT/noabort.txt"
+  [[ $f == src/api.clvr ]] && grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' > "$OUT/noabort.txt"
   echo "   $f: $laws laws proven$([[ $tested != 0 ]] && echo ", $tested tested")"
 done
 diff -u tests/noabort.expect "$OUT/noabort.txt" || fail "the @noabort obligations differ from tests/noabort.expect"
-$C c src/api.clv --require-noabort -o "$OUT/jpeg.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
-$C header src/api.clv -o "$OUT/clever_jpeg.h"
+$C c src/api.clvr --require-noabort -o "$OUT/jpeg.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
+$C header src/api.clvr -o "$OUT/clever_jpeg.h"
 for target in c wasm; do
-  sites=$(python3 tools/sites.py src/api.clv --target $target 2>&1 | grep -c '^src/' || true)
-  [[ $sites == 0 ]] || { python3 tools/sites.py src/api.clv --target $target; fail "trap sites left (target $target)"; }
+  sites=$(python3 tools/sites.py src/api.clvr --target $target 2>&1 | grep -c '^src/' || true)
+  [[ $sites == 0 ]] || { python3 tools/sites.py src/api.clvr --target $target; fail "trap sites left (target $target)"; }
 done
-grep -n 'unsafe' src/*.clv && fail "unsafe in src/"
+grep -n 'unsafe' src/*.clvr && fail "unsafe in src/"
 echo "   $total laws proven; $(wc -l < tests/noabort.expect | tr -d ' ') exports @noabort(strict), proven; no trap site left on the C or the wasm target; no unsafe"
 
 step "decoding against libjpeg-turbo"
@@ -108,8 +108,8 @@ fi
 rmdir "$fdir" 2> /dev/null || fail "fuzzing left failing inputs in $fdir"
 
 step "wasm: the LLVM route and clever wasm --direct"
-$C wasm src/api.clv --require-noabort -o "$OUT/jpeg.llvm.wasm" > "$OUT/wasm.log" 2>&1 || { cat "$OUT/wasm.log"; fail "clever wasm --require-noabort"; }
-$C wasm src/api.clv --direct --require-noabort -o "$OUT/jpeg.direct.wasm" > "$OUT/wasm.log" 2>&1 || { cat "$OUT/wasm.log"; fail "clever wasm --direct --require-noabort"; }
+$C wasm src/api.clvr --require-noabort -o "$OUT/jpeg.llvm.wasm" > "$OUT/wasm.log" 2>&1 || { cat "$OUT/wasm.log"; fail "clever wasm --require-noabort"; }
+$C wasm src/api.clvr --direct --require-noabort -o "$OUT/jpeg.direct.wasm" > "$OUT/wasm.log" 2>&1 || { cat "$OUT/wasm.log"; fail "clever wasm --direct --require-noabort"; }
 command -v wasm-validate > /dev/null && wasm-validate "$OUT/jpeg.direct.wasm" && wasm-validate "$OUT/jpeg.llvm.wasm"
 clang -O2 -w tests/c/expect.c "$OUT/jpeg.c" "${CC_J[@]}" -o "$OUT/expect"
 rm -rf "$OUT/wexp" && mkdir -p "$OUT/wexp"

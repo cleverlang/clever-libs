@@ -1,6 +1,6 @@
 package jpeg
 
-// Stored mode: scans decoded into the coefficient store (decode.clv), for progressive
+// Stored mode: scans decoded into the coefficient store (decode.clvr), for progressive
 // frames (Annex G) and for sequential frames with more than one scan. Coefficients are kept
 // as coded (not dequantized), 16 bits each, a block's 64 in row-major order.
 //

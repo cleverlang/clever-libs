@@ -2,7 +2,7 @@ package jpeg
 
 // JPEG decoding into a caller's buffer, with a caller's workspace (no allocation).
 //
-// The workspace after its fixed part (huffdec.clv):
+// The workspace after its fixed part (huffdec.clvr):
 //   per component   a strip: 8 v + 2 rows of `stride` bytes; a row's samples start 16 bytes
 //                   in and are followed by at least 32 bytes of room. Rows 0 and 1 hold the
 //                   last two sample rows of the MCU row above, rows 2.. the current MCU row.

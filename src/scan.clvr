@@ -5,7 +5,7 @@ package jpeg
 // their quantizers, then transformed straight into its component's strip.
 //
 // The decoder's state between MCU rows is an Array<U64, 16>:
-const ST_BB: U64 = 0u64         // the bit reader (bits.clv)
+const ST_BB: U64 = 0u64         // the bit reader (bits.clvr)
 const ST_NB: U64 = 1u64
 const ST_IP: U64 = 2u64
 const ST_OVER: U64 = 3u64

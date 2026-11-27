@@ -16,7 +16,7 @@ package jpeg
 //   markers    jcmarker.c: SOI, APP0 (JFIF 1.1), DQT per table, SOF0, DHT per table (the
 //              Annex K tables), DRI when asked, SOS, the data, EOI
 //
-// The workspace after its fixed part (fdct.clv): the Y strip (8 v rows of an MCU row), the
+// The workspace after its fixed part (fdct.clvr): the Y strip (8 v rows of an MCU row), the
 // Cb and Cr strips (8 rows), and for subsampled chroma v full-resolution rows of each.
 
 const EL_Y: U64 = 0u64          // the Y strip and its stride

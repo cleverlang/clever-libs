@@ -46,21 +46,21 @@ references.
 
 | File | What |
 |---|---|
-| `src/errors.clv` | results and errors: a value, or `0 - code` |
-| `src/tables.clv` | zig-zag orders, standard quantization and Huffman tables, the quality scaling |
-| `src/bits.clv` | the entropy-coded segment's bit reader: 64-bit MSB-first buffer, 0xFF stuffing, markers |
-| `src/huffdec.clv` | Huffman decoding tables from a DHT segment: canonical codes, the 10-bit fused lookup, the long-code path |
-| `src/markers.clv` | the marker walk: SOI, APPn/COM, DQT, DHT, SOF0/1/2, DRI, SOS, RSTn, EOI; frame geometry |
-| `src/scan.clv` | sequential MCU decoding with fused dequantization |
-| `src/prog.clv` | progressive scans: DC/AC first and refinement passes, EOB runs, the coefficient store |
-| `src/idct.clv` | the 8x8 IDCT in `Vec<U16, 8>` / `Vec<U32, 4>` lanes, with DC-only and sparse variants |
-| `src/upsample.clv` | the fancy and replicating upsamplers |
-| `src/color.clv` | YCbCr→RGB/RGBA/gray rows; RGB→YCbCr for the encoder |
-| `src/decode.clv` | the decoder: workspace layout, the strip pipeline, output |
-| `src/fdct.clv` | the forward DCT and quantization |
-| `src/huffenc.clv` | the encoder's bit writer and block coder |
-| `src/encode.clv` | the encoder: sampling, MCU assembly, markers |
-| `src/api.clv` | the C ABI exports (the only file passed to `clever c`, `clever header`, `clever wasm`) |
+| `src/errors.clvr` | results and errors: a value, or `0 - code` |
+| `src/tables.clvr` | zig-zag orders, standard quantization and Huffman tables, the quality scaling |
+| `src/bits.clvr` | the entropy-coded segment's bit reader: 64-bit MSB-first buffer, 0xFF stuffing, markers |
+| `src/huffdec.clvr` | Huffman decoding tables from a DHT segment: canonical codes, the 10-bit fused lookup, the long-code path |
+| `src/markers.clvr` | the marker walk: SOI, APPn/COM, DQT, DHT, SOF0/1/2, DRI, SOS, RSTn, EOI; frame geometry |
+| `src/scan.clvr` | sequential MCU decoding with fused dequantization |
+| `src/prog.clvr` | progressive scans: DC/AC first and refinement passes, EOB runs, the coefficient store |
+| `src/idct.clvr` | the 8x8 IDCT in `Vec<U16, 8>` / `Vec<U32, 4>` lanes, with DC-only and sparse variants |
+| `src/upsample.clvr` | the fancy and replicating upsamplers |
+| `src/color.clvr` | YCbCr→RGB/RGBA/gray rows; RGB→YCbCr for the encoder |
+| `src/decode.clvr` | the decoder: workspace layout, the strip pipeline, output |
+| `src/fdct.clvr` | the forward DCT and quantization |
+| `src/huffenc.clvr` | the encoder's bit writer and block coder |
+| `src/encode.clvr` | the encoder: sampling, MCU assembly, markers |
+| `src/api.clvr` | the C ABI exports (the only file passed to `clever c`, `clever header`, `clever wasm`) |
 
 ## Workspaces instead of allocation
 
@@ -112,7 +112,7 @@ Decoding has two modes, chosen from the headers:
 
 ### IDCT
 
-`idct.clv` is the reference arithmetic above, 8 columns at a time. Three variants compute
+`idct.clvr` is the reference arithmetic above, 8 columns at a time. Three variants compute
 the same function: full; **sparse**, when the last nonzero coefficient is among the first
 ten in zig-zag order, which keeps it in the top-left 4x4 (law `sparse_prefix`; about half
 the multiplies in each pass); and **DC-only**, a splat of one value. Dropping terms that

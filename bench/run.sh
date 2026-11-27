@@ -20,10 +20,10 @@ J=${JPEG_TURBO:-/opt/homebrew/opt/jpeg-turbo}
 T=${LJT:-out/third_party}
 mkdir -p "$OUT/corpus"
 clang -O2 -w -I "$J/include" bench/corpus.c -L "$J/lib" -ljpeg -lm -o "$OUT/corpus_gen" && "$OUT/corpus_gen" "$OUT/corpus" > /dev/null
-CLEVER_TV=strict $C c src/api.clv -o "$OUT/jpeg.c" > /dev/null
-$C header src/api.clv -o "$OUT/clever_jpeg.h"
-CLEVER_TV=strict $C wasm src/api.clv -o "$OUT/jpeg.llvm.wasm"
-CLEVER_TV=strict $C wasm src/api.clv --direct -o "$OUT/jpeg.direct.wasm"
+CLEVER_TV=strict $C c src/api.clvr -o "$OUT/jpeg.c" > /dev/null
+$C header src/api.clvr -o "$OUT/clever_jpeg.h"
+CLEVER_TV=strict $C wasm src/api.clvr -o "$OUT/jpeg.llvm.wasm"
+CLEVER_TV=strict $C wasm src/api.clvr --direct -o "$OUT/jpeg.direct.wasm"
 (cd bench/rust && RUSTFLAGS="-C target-cpu=native" cargo build --release -q)
 R=bench/rust/target/release/librustjpeg_bench.a
 FLAGS=(-O3 -mcpu=native -w -I "$OUT")

@@ -1,7 +1,7 @@
 package jpeg
 
 // The forward DCT and quantization of the encoder: libjpeg's "accurate integer" FDCT
-// (jfdctint.c, the transpose of idct.clv's transform) as libjpeg-turbo's NEON code arranges
+// (jfdctint.c, the transpose of idct.clvr's transform) as libjpeg-turbo's NEON code arranges
 // it (jfdctint-neon.c), and division by the quantizers with rounding (jcdctmgr.c).
 //
 //   pass 1, along rows: sums and differences in 16 bits; outputs 0 and 4 are sums << 2;
@@ -9,7 +9,7 @@ package jpeg
 //   pass 2, along columns: outputs 0 and 4 are (sum + 2) >> 2; the others (x + 2^14) >> 15
 //
 // Samples are 0..255 minus 128, so nothing wraps. Products are unsigned widening products
-// of biased inputs, as in idct.clv (law bias_product); the constants below are -32768 times
+// of biased inputs, as in idct.clvr (law bias_product); the constants below are -32768 times
 // the sum of each accumulator's signed constants (law fdct_bias).
 
 const FC_0_298: U16 = 2446u16
