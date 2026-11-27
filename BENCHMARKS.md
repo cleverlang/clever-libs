@@ -188,7 +188,7 @@ Verdicts before → now: tie → tie: 1, win → tie: 2, win → win: 52.
   literal rows at 0.69–0.89, `spans/heading` at 0.66–0.76 and `captures/email` at
   0.92–0.93.
 - **Corpora** (`bench/corpus.py`, SHA-256 in the log): `prose`, 1.5 MiB of the Markdown of
-  cleverlang `2dc97bc7`; `code`, 4 MiB of its `.clv` and `.lean` sources; `json`, 2 MiB of
+  cleverlang `2dc97bc7`; `code`, 4 MiB of its `.clvr` and `.lean` sources; `json`, 2 MiB of
   its JSON; `logs`, 4 MiB of seeded synthetic web-server logs; `random`, 4 MiB of seeded
   random bytes (all as in round 2). New: `uni`, 4 MiB of seeded synthetic multilingual text
   (sentences of common words of English, Russian, Greek, Chinese, Japanese, Hindi, Arabic

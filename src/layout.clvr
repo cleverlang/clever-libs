@@ -57,9 +57,9 @@ const H_ISTART: U64 = 112u64          // literal's prefilter section
 const H_ILOOKS: U64 = 116u64
 const H_IPFOFF: U64 = 120u64
 const H_IPFLEN: U64 = 124u64
-const H_OPOFF: U64 = 128u64           // the one-pass DFA (onepass.clv): its offset and states
+const H_OPOFF: U64 = 128u64           // the one-pass DFA (onepass.clvr): its offset and states
 const H_OPN: U64 = 132u64             // (0: the NFA is not one-pass)
-const H_RUNMIN: U64 = 136u64          // class runs (runs.clv): the repetition's bounds and its
+const H_RUNMIN: U64 = 136u64          // class runs (runs.clvr): the repetition's bounds and its
 const H_RUNMAX: U64 = 140u64          // set (a bitmap index, or RUN_BYTE | the byte)
 const H_RUNSET: U64 = 144u64
 const H_RUNREST: U64 = 148u64         // word runs: the set of the bytes after the first (or NONE32)
@@ -70,8 +70,8 @@ const H_IPOOL: U64 = 164u64           // ... the reverse inner prefix NFA's
 const H_AFLAGS: U64 = 168u64          // the API flags beyond the scope flags (AF_*)
 const H_UWBASE: U64 = 172u64          // PR_UWDFA: the byte classes; classes UWBASE and UWBASE + 1
                                       // are the word markers, UWBASE + 2 = H_NCLS the end of input
-const H_REQBYTE: U64 = 176u64         // a byte every match contains, + 1 (0: none; search.clv)
-const H_UROFF: U64 = 180u64           // PR_UCRUN: the class's membership section (runs.clv)
+const H_REQBYTE: U64 = 176u64         // a byte every match contains, + 1 (0: none; search.clvr)
+const H_UROFF: U64 = 180u64           // PR_UCRUN: the class's membership section (runs.clvr)
 const H_URN: U64 = 184u64             // ... its ranges past the BMP
 const HDR_SIZE: U64 = 192u64
 
@@ -83,18 +83,18 @@ const PR_ANCHOR_START: U64 = 1u64     // every match starts at 0 (`\A` on every 
 const PR_LITERAL: U64 = 2u64          // the pattern is exactly one literal (prefilter = match)
 const PR_HAS_CAPS: U64 = 4u64         // explicit capture groups exist
 const PR_ANCHOR_END: U64 = 8u64       // every match ends at the end (`\z` on every path)
-const PR_REV_INNER: U64 = 16u64       // the reverse inner strategy applies (inner.clv)
+const PR_REV_INNER: U64 = 16u64       // the reverse inner strategy applies (inner.clvr)
 const PR_LITSET: U64 = 32u64          // an alternation of literals: the prefilter's matches are the matches
-const PR_CLASSRUN: U64 = 64u64        // one byte class repeated greedily: matches are runs (runs.clv)
-const PR_WORDRUN: U64 = 128u64        // looks, a first byte, a greedy run (runs.clv)
+const PR_CLASSRUN: U64 = 64u64        // one byte class repeated greedily: matches are runs (runs.clvr)
+const PR_WORDRUN: U64 = 128u64        // looks, a first byte, a greedy run (runs.clvr)
 const PR_LINE_LED: U64 = 256u64       // every match starts at a line start ((?m)^ first) and has no \n
-const PR_RI_RUN: U64 = 512u64         // reverse inner whose prefix is one class repeated (inner.clv)
+const PR_RI_RUN: U64 = 512u64         // reverse inner whose prefix is one class repeated (inner.clvr)
 const PR_UTF8EMPTY: U64 = 1024u64     // UTF-8 mode and the empty string can match: no match may end
                                       // inside a scalar value's encoding (regex-automata's utf8empty)
 const PR_UWORD: U64 = 2048u64         // Unicode word boundaries (the lazy DFAs quit past ASCII...
-const PR_UWDFA: U64 = 4096u64         // ... unless, as here, they decide them on UTF-8: dfa.clv)
+const PR_UWDFA: U64 = 4096u64         // ... unless, as here, they decide them on UTF-8: dfa.clvr)
 const PR_REQBYTE: U64 = 8192u64       // H_REQBYTE holds a byte every match contains
-const PR_UCRUN: U64 = 16384u64        // a Unicode class repeated greedily: matches are runs (runs.clv)
+const PR_UCRUN: U64 = 16384u64        // a Unicode class repeated greedily: matches are runs (runs.clvr)
 
 const NONE32: U64 = 0xFFFFFFFFu64
 
@@ -122,9 +122,9 @@ const S_NAMES: U64 = S_CSTK + 256u64 * 96u64         // group names: (offset, le
 const S_CFRM: U64 = S_NAMES + MAX_GROUPS * 8u64      // compiler frames: 16 bytes each
 const S_CRES: U64 = S_CFRM + MAX_FRAMES * 16u64      // compiler results: (start, end) U32 pairs
 const S_MISC: U64 = S_CRES + MAX_NFA * 8u64          // folded-letter bitmaps: 256 U32 (index + 1)
-const S_LIT: U64 = S_MISC + 4096u64                  // literal extraction (prefilter.clv)
+const S_LIT: U64 = S_MISC + 4096u64                  // literal extraction (prefilter.clvr)
 const S_LIT_SIZE: U64 = 262144u64
-// Unicode (uset.clv, utf8_nfa.clv): the range-set arena of the class parser (U64 ranges,
+// Unicode (uset.clvr, utf8_nfa.clvr): the range-set arena of the class parser (U64 ranges,
 // lo << 32 | hi), the store of finished Unicode classes, the bytes of a \p{..} name, the
 // UTF-8 automaton compiler, the sparse transitions of the NFA being built
 const S_URS: U64 = S_LIT + S_LIT_SIZE
@@ -164,7 +164,7 @@ const SL_CSTART: U64 = 26u64          // first item of the concatenation being p
 const SL_BSTART: U64 = 27u64          // first branch of the alternation being parsed
 const SL_MAXCAP: U64 = 28u64          // highest capture index the forward NFA got
 const SL_RIPREFIX: U64 = 29u64        // the reverse inner prefix (set when buildReverseInner succeeds)
-const SL_UTOP: U64 = 30u64            // Unicode: the range-set arena's top (uset.clv)
+const SL_UTOP: U64 = 30u64            // Unicode: the range-set arena's top (uset.clvr)
 const SL_UCTOP: U64 = 31u64           // ... the class store's top
 const SL_UTF8: U64 = 32u64            // 1: UTF-8 mode (regex::Regex: nothing may match invalid UTF-8)
 const SL_UPERL: U64 = 33u64           // Unicode \d \D \s \S \w \W: store index + 1, count (6 pairs)
@@ -225,7 +225,7 @@ const W_RI: U64 = W_REV + CACHE_SIZE          // the reverse inner prefix DFA's
 const W_SS1: U64 = W_RI + CACHE_SIZE         // sparse set 1: dense then sparse, MAX_NFA U32 each
 const W_SS2: U64 = W_SS1 + MAX_NFA * 8u64
 const W_STK: U64 = W_SS2 + MAX_NFA * 8u64     // closure stack: 2 * MAX_NFA U32 (+ slot restores)
-const W_PIKE: U64 = W_STK + MAX_NFA * 16u64   // PikeVM (pikevm.clv): sized by the program
+const W_PIKE: U64 = W_STK + MAX_NFA * 16u64   // PikeVM (pikevm.clvr): sized by the program
 const WS_FIXED: U64 = W_PIKE
 
 // The largest program ends below the compile scratch, and the scratch ends at COMPILE_SIZE.

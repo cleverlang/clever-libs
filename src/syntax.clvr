@@ -1,6 +1,6 @@
 package regex
 
-// The parser: a pattern (UTF-8 bytes) to the syntax tree of hir.clv, with the syntax and
+// The parser: a pattern (UTF-8 bytes) to the syntax tree of hir.clvr, with the syntax and
 // meaning of Rust's regex-syntax 0.8 as `regex::bytes` uses it with Unicode mode off:
 // literals and escapes, `.`, classes (ranges, negation, nesting, `&&` `--` `~~`, [:ascii:]
 // names, \d \s \w and their negations), alternation, groups (capturing, named, `(?:..)`),
@@ -9,7 +9,7 @@ package regex
 // turned on) is rejected. regex-syntax's nest limit (250) applies.
 //
 // No recursion: open groups and classes are explicit stacks in the scratch. Every error
-// is a value (hir.clv, E_*), never a trap.
+// is a value (hir.clvr, E_*), never a trap.
 
 // Characters
 const CH_TAB: U64 = 9u64
@@ -844,7 +844,7 @@ fun closeGroup(p: &mut Bytes, pat: &Bytes): U64 {
 // +72 items in the operand, +76 their deepest AST depth, +80 the left side's depth.
 // In Unicode mode (a whole bracketed class is in one mode: flags cannot change inside it)
 // +0 and +4 instead locate the left side and the operand in the range-set arena
-// (syntax_uni.clv).
+// (syntax_uni.clvr).
 inline fun cAt(c: U64): U64 = S_CSTK +% (c & 255u64) *% 96u64
 
 fun classAddByte(p: &mut Bytes, c: U64, b: U64): U64 {

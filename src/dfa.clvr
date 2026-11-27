@@ -17,7 +17,7 @@ package regex
 //   - leftmost-first (forward): NFA states after the match state are dropped; all-matches
 //     (reverse, finding where a match starts): nothing is dropped.
 //
-// A cache (layout.clv, C_*) holds transitions (U32 per state and class, stride 2^stride2,
+// A cache (layout.clvr, C_*) holds transitions (U32 per state and class, stride 2^stride2,
 // unknown ones UNKNOWN), per-state info (16 bytes: set offset and length, flags, hash), the
 // NFA state sets, a hash table of states, counters, and the start states. A transition
 // value is the target's index << stride2, with tags in the top bits: TAG_MATCH (the

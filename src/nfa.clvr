@@ -9,7 +9,7 @@ package regex
 //   +2 K_RANGE: hi
 //   +4 next (K_UNION: the first alternative)
 //   +8 K_CLASS: bitmap index; K_UNION: the second alternative; K_CAP: slot
-//   K_SPARSE (utf8_nfa.clv): +4 the number of transitions, +8 the first of them in the NFA's
+//   K_SPARSE (utf8_nfa.clvr): +4 the number of transitions, +8 the first of them in the NFA's
 //   pool, which follows its states: 8 bytes each, lo, hi, -, next (U32). Forward they are
 //   sorted and disjoint (so at most 256); in the reverse NFA they may overlap (several
 //   targets for a byte) and be many more (a state's transitions are the edges into it).
@@ -580,7 +580,7 @@ fun byteClasses(p: &mut Bytes, base: U64, nf: U64, boff: U64, looks: U64, uw: Bo
   size[0] = 256u64
   var ncls = 1u64
   if ((looks & LOOK_UWORD_BITS) != 0u64) {
-    // the bytes past ASCII apart (a lazy DFA quits there: dfa.clv), and for Unicode word
+    // the bytes past ASCII apart (a lazy DFA quits there: dfa.clvr), and for Unicode word
     // boundaries decided on UTF-8 the kinds of bytes too: continuation, leading, never valid
     ncls = refine(p, cls, size, ncls, NONE32, 0x80u64, 0xFFu64)
     if (uw) {

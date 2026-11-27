@@ -4,7 +4,7 @@ package regex
 // starts with one of them (regex-syntax's literal::Extractor, simplified, with its default
 // limits: classes of at most 10 bytes, at most LIT_MAX literals of at most LIT_LEN bytes).
 // A literal is exact when the pattern can match it and nothing longer from there on that
-// path. The prefilter (prefilter.clv) searches for them.
+// path. The prefilter (prefilter.clvr) searches for them.
 //
 // Sets live on a stack in the compile scratch (S_LIT), SEQ_SIZE bytes each:
 //   +0 count  +4 1 when infinite (any string can start a match: no prefilter)

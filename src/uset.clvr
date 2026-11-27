@@ -4,11 +4,11 @@ package regex
 // regex-syntax's operations (hir::interval::IntervalSet over chars): union (push then
 // canonicalize), intersection, difference, symmetric difference, negation, simple case
 // folding; and the \p{..} queries of unicode.rs, resolved through the generated tables
-// (unicode_tables.clv).
+// (unicode_tables.clvr).
 //
 // Ranges are U64s, lo << 32 | hi (inclusive), so sorting the words sorts by start. They
 // live in an arena in the compile scratch (S_URS) used as a stack: the parser keeps, per
-// open class, its left side and its operand on top of each other (syntax.clv), and every
+// open class, its left side and its operand on top of each other (syntax.clvr), and every
 // operation writes its result above its inputs and moves it down. Surrogates (U+D800 to
 // U+DFFF) are not scalar values: a range may span them numerically (as regex-syntax's
 // generated tables do); every consumer (char counts, UTF-8 sequences) skips them, and
@@ -297,7 +297,7 @@ inline fun scalarUpTo(hi: U64): U64 = if (hi >= 0xD800u64 && hi <= 0xDFFFu64) { 
 
 // ---------------------------------------------------------------- the tables
 
-// Appends the ranges of table set `id` (unicode_tables.clv's varint deltas).
+// Appends the ranges of table set `id` (unicode_tables.clvr's varint deltas).
 fun urDecodeSet(p: &mut Bytes, id: U64): Bool {
   if (id >= U_NSETS) { return false }
   var at = tSetOff(id)
@@ -333,7 +333,7 @@ fun varintAt(at0: U64): (U64, U64) {
   (v, at)
 }
 
-// Appends the set a query result (unicode_tables.clv: kind << 12 | id) stands for, as a
+// Appends the set a query result (unicode_tables.clvr: kind << 12 | id) stands for, as a
 // canonical set at the top. false when the arena is full or the result is not a set.
 fun urResolve(p: &mut Bytes, r: U64): Bool {
   val kind = r >> 12

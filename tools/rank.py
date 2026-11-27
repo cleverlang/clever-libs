@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes src/rank.clv: the rank of each byte by its frequency in a corpus (0 = rarest,
+"""Writes src/rank.clvr: the rank of each byte by its frequency in a corpus (0 = rarest,
 255 = commonest), which the prefilter compiler uses to pick rare bytes of literals.
 
 The corpus is the text of a cleverlang checkout at a pinned commit (source code in several
@@ -64,5 +64,5 @@ const BYTE_RANK: Array<U8, 256> = [
 // of that script it is everywhere, while the continuation byte after it names the character.
 fun byteRank(b: U64): U64 = if (b >= 0xC2u64 && b <= 0xF4u64) {{ 255u64 }} else {{ BYTE_RANK[b & 255u64].toU64() }}
 """
-open(os.path.join(ROOT, "src", "rank.clv"), "w").write(out)
+open(os.path.join(ROOT, "src", "rank.clvr"), "w").write(out)
 print(f"{total} bytes; commonest: {[chr(b) for b in order[-8:]]}, ranks of a,e,space: {rank[97]}, {rank[101]}, {rank[32]}")

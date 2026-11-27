@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes src/unicode_tables.clv: the Unicode data of Rust's regex-syntax, as compact
+"""Writes src/unicode_tables.clvr: the Unicode data of Rust's regex-syntax, as compact
 constant tables for Clever.
 
 The data is not derived from the UCD here: it is read from the generated tables of the
@@ -363,7 +363,7 @@ cf_start.append(len(cf_val))
 
 
 def getter(name, n):
-    # a guarded read: out of range reads 0, so no bounds trap is left (mem.clv's rule)
+    # a guarded read: out of range reads 0, so no bounds trap is left (mem.clvr's rule)
     g = "t" + "".join(w.capitalize() for w in name[2:].lower().split("_"))
     return f"inline fun {g}(i: U64): U64 = if (i < {n}u64) {{ {name}[i].toU64() }} else {{ 0u64 }}\n\n"
 
@@ -436,7 +436,7 @@ for (a, b) in PERL_WORD:
 out.append(hexarr("U_WORD_BMP", "U64", bmp, 6))
 out.append(hexarr("U_WORD_LO", "U32", [a for a, _ in PERL_WORD]))
 out.append(hexarr("U_WORD_HI", "U32", [b for _, b in PERL_WORD]))
-open(os.path.join(ROOT, "src", "unicode_tables.clv"), "w").write("".join(out))
+open(os.path.join(ROOT, "src", "unicode_tables.clvr"), "w").write("".join(out))
 
 # a listing for the table checks (tests/oracle reads it): every query the tables resolve
 with open(os.path.join(ROOT, "tests", "cases", "uclass.lst"), "w") as f:

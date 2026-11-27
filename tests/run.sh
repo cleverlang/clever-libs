@@ -36,24 +36,24 @@ fail() { echo "FAIL: $*"; exit 1; }
 step() { echo "== $*"; }
 
 step "obligations"
-$C check src/api.clv > /dev/null
+$C check src/api.clvr > /dev/null
 total=0
-for f in src/*.clv; do
-  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clv).proofs.json" > "$OUT/prove.log" 2>&1 \
+for f in src/*.clvr; do
+  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clvr).proofs.json" > "$OUT/prove.log" 2>&1 \
     || { cat "$OUT/prove.log"; fail "clever prove $f"; }
   if grep -Eq '^(FAILED|failed|unproven)' "$OUT/prove.log"; then cat "$OUT/prove.log"; fail "a law of $f is not proven"; fi
   grep -E '^noabort' "$OUT/prove.log" | grep -v proven && fail "a @noabort obligation of $f failed"
   laws=$(grep -c '^proven' "$OUT/prove.log" || true)
   total=$((total + laws))
   [[ $laws != 0 ]] && echo "   $f: $laws laws proven"
-  [[ $f == src/api.clv ]] && cp "$OUT/prove.log" "$OUT/prove-api.log"
+  [[ $f == src/api.clvr ]] && cp "$OUT/prove.log" "$OUT/prove-api.log"
 done
 echo "   $total laws proven by the Clever kernel"
 grep '^noabort' "$OUT/prove-api.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
-$C c src/api.clv --require-noabort -o "$OUT/regex.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
-$C header src/api.clv -o "$OUT/clever_regex.h"
-sites=$(python3 tools/sites.py src/api.clv 2>&1 | grep -c '^src/' || true)
-[[ $sites == 0 ]] || { python3 tools/sites.py src/api.clv; fail "trap sites left"; }
+$C c src/api.clvr --require-noabort -o "$OUT/regex.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
+$C header src/api.clvr -o "$OUT/clever_regex.h"
+sites=$(python3 tools/sites.py src/api.clvr 2>&1 | grep -c '^src/' || true)
+[[ $sites == 0 ]] || { python3 tools/sites.py src/api.clvr; fail "trap sites left"; }
 echo "   every export @noabort(strict); no trap site left"
 
 step "oracle: Rust regex verdicts"
@@ -80,8 +80,8 @@ clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -I "$OUT"
 "$OUT/edges_asan"
 
 step "wasm: LLVM route and clever wasm --direct"
-$C wasm src/api.clv -o "$OUT/regex.llvm.wasm"
-$C wasm src/api.clv --direct -o "$OUT/regex.direct.wasm"
+$C wasm src/api.clvr -o "$OUT/regex.llvm.wasm"
+$C wasm src/api.clvr --direct -o "$OUT/regex.direct.wasm"
 command -v wasm-validate > /dev/null && wasm-validate "$OUT/regex.direct.wasm"
 if [[ $full == 1 ]]; then node tests/wasm/check.mjs "tests/known.txt,$PRIV" "$OUT/regex.llvm.wasm,$OUT/regex.direct.wasm" "$CASES"/*.tsv
 else node tests/wasm/check.mjs "tests/known.txt,$PRIV" "$OUT/regex.llvm.wasm,$OUT/regex.direct.wasm" "$CASES"/edge.tsv "$CASES"/gen-2.tsv "$CASES"/unicode.tsv "$CASES"/ugen-2.tsv; fi

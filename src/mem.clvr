@@ -2,7 +2,7 @@ package regex
 
 // Guarded reads and writes of a byte buffer. Every access outside the buffer reads 0 and
 // writes nothing, so code built on these never traps, whatever the offsets (a corrupted
-// program or workspace gives wrong answers, never a crash). The hot loops of dfa.clv do
+// program or workspace gives wrong answers, never a crash). The hot loops of dfa.clvr do
 // not use them: they mask their indices into regions the entry checks prove present.
 
 inline fun rd8(b: &Bytes, at: U64): U64 = if (at < b.len) { b[at].toU64() } else { 0u64 }
@@ -32,7 +32,7 @@ inline fun wr64(b: &mut Bytes, at: U64, v: U64) {
   if (at <= b.len && b.len - at >= 8u64) { b.storeLe64(at, v) }
 }
 
-// Compiler state slots (layout.clv, SL_*)
+// Compiler state slots (layout.clvr, SL_*)
 inline fun slot(p: &Bytes, k: U64): U64 = rd64(p, S_SLOTS +% (k & 63u64) *% 8u64)
 inline fun setSlot(p: &mut Bytes, k: U64, v: U64) { wr64(p, S_SLOTS +% (k & 63u64) *% 8u64, v) }
 

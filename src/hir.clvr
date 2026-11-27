@@ -29,7 +29,7 @@ const H_CAT: U64 = 8u64
 const H_ALT: U64 = 9u64
 const H_FLAGS: U64 = 10u64      // a `(?flags)` item of a concatenation (not a node of the tree)
 const H_UCLASS: U64 = 11u64     // a Unicode class with a non-ASCII member: a = its first range in
-                                // the class store (uset.clv), b = its number of ranges
+                                // the class store (uset.clvr), b = its number of ranges
 
 // Look-around kinds (regex-automata's Look, ASCII word boundaries, no CRLF mode)
 const LK_START: U64 = 0u64           // \A, ^

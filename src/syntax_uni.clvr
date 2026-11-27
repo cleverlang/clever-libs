@@ -3,11 +3,11 @@ package regex
 // The parser's Unicode mode (regex-syntax's translator with the `u` flag on): literals are
 // scalar values, case-insensitive ones the class of their simple case folding; `.`, \d \s
 // \w and \p{..} are classes of scalar values; bracketed classes are sets of scalar values
-// (uset.clv). And UTF-8 mode (regex::Regex): constructs of the `u`-off mode that could
+// (uset.clvr). And UTF-8 mode (regex::Regex): constructs of the `u`-off mode that could
 // match invalid UTF-8 are errors.
 //
 // A class of scalar values becomes (ucNode, Hir::class's rules): nothing (Hir::fail), one
-// scalar value (a literal), only ASCII (a byte class, the bitmaps of hir.clv: every byte
+// scalar value (a literal), only ASCII (a byte class, the bitmaps of hir.clvr: every byte
 // strategy applies), else an H_UCLASS node over the class store.
 
 inline fun isUni(p: &Bytes): Bool = (flags(p) & FL_UNI) != 0u64

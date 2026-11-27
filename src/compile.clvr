@@ -1,6 +1,6 @@
 package regex
 
-// Compilation: pattern -> program (layout.clv). Parse, NFAs in both directions, byte
+// Compilation: pattern -> program (layout.clvr). Parse, NFAs in both directions, byte
 // classes, prefilter, header, fingerprint.
 
 // FNV-1a over the program, the id field read as zero: the workspace remembers the id of
@@ -51,7 +51,7 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   val rpool = slot(p, SL_NPOOL)
   if (rpool > UPOOL_CAP) { return rxErr(E_TOO_BIG) }
   // Unicode word boundaries without ASCII ones: the lazy DFAs decide them on UTF-8, with two
-  // marker classes after the byte classes (dfa.clv)
+  // marker classes after the byte classes (dfa.clvr)
   val uwLooks = flooks | rlooks
   val uw0 = (uwLooks & LOOK_UWORD_BITS) != 0u64 && (uwLooks & LOOK_WORD_BITS) == 0u64
   val bcls = byteClasses(p, foff, nf, boff, flooks, uw0)
@@ -230,7 +230,7 @@ fun requiredByte(p: &Bytes, root: U64): U64 {
 // Header fields of a program, 0 when it is not one (callers check progOk first).
 // Does every match start at a line start ((?m)^ first in the top concatenation) and never
 // contain \n (no byte set of the tree has it)? Then a match's start is just after the last
-// \n before its end (or the search's start): search.clv needs no reverse DFA for it.
+// \n before its end (or the search's start): search.clvr needs no reverse DFA for it.
 fun lineLed(p: &Bytes, root: U64): Bool {
   val top = uncapture(p, root)
   if (hKind(p, top) != H_CAT || hB(p, top) == 0u64) { return false }

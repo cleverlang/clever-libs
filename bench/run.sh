@@ -17,10 +17,10 @@ PREFIX=${4:-}
 if [[ -z ${BENCH_LOCKED:-} ]]; then
   mkdir -p "$OUT"
   python3 -I bench/corpus.py "$OUT/corpus" "${CLEVERLANG:-../cleverlang}" > "$OUT/corpus.sha256"
-  CLEVER_TV=strict tools/clever.sh c src/api.clv --require-noabort -o "$OUT/regex.c" > /dev/null
-  tools/clever.sh header src/api.clv -o "$OUT/clever_regex.h"
-  CLEVER_TV=strict tools/clever.sh wasm src/api.clv -o "$OUT/regex.llvm.wasm"
-  CLEVER_TV=strict tools/clever.sh wasm src/api.clv --direct -o "$OUT/regex.direct.wasm"
+  CLEVER_TV=strict tools/clever.sh c src/api.clvr --require-noabort -o "$OUT/regex.c" > /dev/null
+  tools/clever.sh header src/api.clvr -o "$OUT/clever_regex.h"
+  CLEVER_TV=strict tools/clever.sh wasm src/api.clvr -o "$OUT/regex.llvm.wasm"
+  CLEVER_TV=strict tools/clever.sh wasm src/api.clvr --direct -o "$OUT/regex.direct.wasm"
   clang -O3 -mcpu=native -w -I "$OUT" -I /opt/homebrew/include bench/c/bench.c "$OUT/regex.c" \
     -L /opt/homebrew/lib -lpcre2-8 -o "$OUT/bench_c"
   (cd bench/rust && cargo build --release -q)

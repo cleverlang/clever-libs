@@ -13,7 +13,7 @@ package regex
 // haystack is then OR-ed with 0x20 before the fingerprint (a superset test) and the
 // verification folds exactly the literal's letters.
 //
-// Section (a prefilter section, prefilter.clv): +0 PF_TEDDY, +4 n, +8 the m fingerprint
+// Section (a prefilter section, prefilter.clvr): +0 PF_TEDDY, +4 n, +8 the m fingerprint
 // offsets (a byte each, increasing), +16 m, +20 1 when a literal is case-insensitive, +24
 // the length of the shortest literal, +28 PF_WSTART; +32 the eight
 // tables (lo0 hi0 .. lo3 hi3); +160 per bucket a U64 of its literals; +224 n entries of
@@ -56,7 +56,7 @@ fun stageAdd(p: &mut Bytes, len: U64): U64 {
   n
 }
 
-// The literals of set 0 (literals.clv) as the stage.
+// The literals of set 0 (literals.clvr) as the stage.
 fun stageFromSeq(p: &mut Bytes): Bool {
   stageReset(p)
   for (i in 0u64 until seqCount(p, 0u64)) {

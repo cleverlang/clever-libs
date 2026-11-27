@@ -1,6 +1,6 @@
 package regex
 
-// Prefilters: from the prefix literals (literals.clv), a fast search for the positions
+// Prefilters: from the prefix literals (literals.clvr), a fast search for the positions
 // where a match can start. The lazy DFA calls one whenever it is back in its start state,
 // and skips straight to the candidate it returns.
 //

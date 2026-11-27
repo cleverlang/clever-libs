@@ -5,7 +5,7 @@
     bench/corpus.py OUTDIR [CLEVERLANG] [COMMIT]
 
   prose   the Markdown files (English technical prose), sorted by path, 1.5 MiB
-  code    .clv and .lean sources, sorted by path, 4 MiB
+  code    .clvr and .lean sources, sorted by path, 4 MiB
   json    .json files, sorted by path, 2 MiB
   logs    4 MiB of synthetic web-server log lines (seed 1): timestamps, levels, IPv4
           addresses, e-mail addresses, URLs, hex ids, key=value pairs
@@ -115,7 +115,7 @@ def multilingual(seed, size, langs, weights):
 
 corpora = {
     "prose": from_repo((".md",), 3 * MiB // 2),
-    "code": from_repo((".clv", ".lean"), 4 * MiB),
+    "code": from_repo((".clvr", ".lean"), 4 * MiB),
     "json": from_repo((".json",), 2 * MiB),
     "logs": logs(4 * MiB),
     "random": random.Random(2).randbytes(4 * MiB),

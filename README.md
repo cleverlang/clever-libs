@@ -121,9 +121,9 @@ that an empty match never splits a scalar value.
 ## Build
 
 ```sh
-tools/clever.sh c src/api.clv --require-noabort -o regex.c    # C
-tools/clever.sh header src/api.clv -o clever_regex.h
-tools/clever.sh wasm src/api.clv --direct -o regex.wasm        # Wasm 2.0, direct emitter
+tools/clever.sh c src/api.clvr --require-noabort -o regex.c    # C
+tools/clever.sh header src/api.clvr -o clever_regex.h
+tools/clever.sh wasm src/api.clvr --direct -o regex.wasm        # Wasm 2.0, direct emitter
 tools/dist.sh                                                  # dist/: all three
 ```
 

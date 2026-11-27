@@ -5,7 +5,7 @@
 this maps each back to `file:line` and prints one line per site (deduplicated across the
 functions it was inlined into), grouped by file. Exit 2 when the package does not compile:
 
-    tools/sites.py src/api.clv [--target c|wasm]
+    tools/sites.py src/api.clvr [--target c|wasm]
 """
 import os
 import re
