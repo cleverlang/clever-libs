@@ -11,13 +11,13 @@ cd "$(dirname "$0")/.."
 d=${1:-dist}
 mkdir -p "$d"
 export CLEVER_TV=strict
-tools/clever.sh c src/api.clv --require-noabort -o "$d/clever_proto.c" > /dev/null
+tools/clever.sh c src/api.clvr --require-noabort -o "$d/clever_proto.c" > /dev/null
 # the generated banner explains the general trap model; this file has no trap site, and the
 # words are taken out of the comment so a plain grep says so too
 perl -0pi -e 's/\n \*   Traps \(overflow.*?__builtin_trap\(\): the process dies with SIGILL \/ SIGTRAP\.\n/\n *   No function of this file can trap: every one was built with --require-noabort.\n/s; s/ If a call traps, the memory behind its &mut pointers is unspecified\.//' "$d/clever_proto.c"
-tools/clever.sh header src/api.clv -o "$d/clever_proto.h"
+tools/clever.sh header src/api.clvr -o "$d/clever_proto.h"
 perl -0pi -e 's/ \*   a trap ends the process \(__builtin_trap\); `&mut` memory is then unspecified\n//g' "$d/clever_proto.h"
-tools/clever.sh wasm src/api.clv --require-noabort -o "$d/clever_proto.wasm" > /dev/null
+tools/clever.sh wasm src/api.clvr --require-noabort -o "$d/clever_proto.wasm" > /dev/null
 wasm-validate --enable-all "$d/clever_proto.wasm"
 n=$(wasm-objdump -d "$d/clever_proto.wasm" | grep -cw unreachable || true)
 i=$(wasm-objdump -x "$d/clever_proto.wasm" | grep -c '^Import' || true)

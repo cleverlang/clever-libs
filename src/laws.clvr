@@ -5,7 +5,7 @@ package proto
 // what a function the codec calls computes, against a definition written byte by byte.
 
 // The bit counts by definition (halving; the highest bit set); ctz(x) == tzRef(x) and clz(x) == lzRef(x) for x != 0
-// are what SPEC says of the primitives and are tested (src/tested.clv): the kernel does not
+// are what SPEC says of the primitives and are tested (src/tested.clvr): the kernel does not
 // bit-blast them. Every law below that involves a length takes it from these.
 fun tzRef(x: U64): U64 {
   val a = if ((x & 0xFFFF_FFFFu64) == 0u64) { 32u64 } else { 0u64 }
@@ -503,7 +503,7 @@ law short_ascii(w: U64, n: U64): n == 0u64 || n > 8u64
        && (n < 7u64 || (w & 0x80_0000_0000_0000u64) == 0u64) && (n < 8u64 || (w & 0x8000_0000_0000_0000u64) == 0u64)))
   proof by bv
 
-// The lane function of klErrors (utf8.clv), one lane, as scalar code over the same tables (as
+// The lane function of klErrors (utf8.clvr), one lane, as scalar code over the same tables (as
 // pairs of words; tests/run.sh checks they are the vectors' bytes). After clever-utf8.
 inline fun tbl(lo: U64, hi: U64, i: U8): U8 =
   if (i < 8u8) { (lo >> (8u64 * i.toU64())).truncU8() }

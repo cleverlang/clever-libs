@@ -7,7 +7,7 @@ sources hold no `unsafe`.
 
 ## 1. Interface
 
-`src/api.clv` is the package's entry: `src/api.in` (schema-independent, by hand) and, for each
+`src/api.clvr` is the package's entry: `src/api.in` (schema-independent, by hand) and, for each
 root message M, what `tools/protoc_clever.py` generates.
 
 | export | result |
@@ -21,7 +21,7 @@ root message M, what `tools/protoc_clever.py` generates.
 | `clever_proto_utf8_valid(src)` | UTF-8 (RFC 3629) |
 | `clever_proto_is_error(r)`, `_error_code(r)`, `_error_pos(r)` | read a result |
 
-A result below 2^63 is a value; an error is `2^63 | code << 48 | pos` (`src/errors.clv`):
+A result below 2^63 is a value; an error is `2^63 | code << 48 | pos` (`src/errors.clvr`):
 
 | code | name | |
 |---|---|---|
@@ -68,7 +68,7 @@ bits: -0.0 is written). One arena gives one byte string.
 Not supported (the schema compiler refuses them): proto2, editions, `map`, groups, extensions,
 `import`, services.
 
-## 3. Varints (`src/varint.clv`, `src/batch.clv`)
+## 3. Varints (`src/varint.clvr`, `src/batch.clvr`)
 
 A varint is read from the 8 bytes at its start: `~w & 0x80..80` has a bit for each byte that
 ends one; the lowest gives the length, `stop ^ (stop - 1)` keeps the varint's bytes, and three
@@ -81,7 +81,7 @@ varint gives every varint's position without waiting for the length of the one b
 one-byte values in a row are widened together. Each conversion (as is, 32 bits, ZigZag, bool)
 has its own copy of the loops (`module Pack`).
 
-## 4. Records and the arena (`src/wire.clv`)
+## 4. Records and the arena (`src/wire.clvr`)
 
 A decoded message is a *record*: consecutive 64-bit words in the caller's arena.
 
@@ -100,7 +100,7 @@ thing in it grows in place; otherwise it doubles and moves. Because arrays can m
 merged with a later occurrence of itself, and packed and unpacked pieces of a field with other
 fields between them, need no second pass.
 
-## 5. The generated code (`tools/protoc_clever.py` → `src/schemas.clv`)
+## 5. The generated code (`tools/protoc_clever.py` → `src/schemas.clvr`)
 
 `dec_M(b, a, p, end, rec, top, depth)` merges `b[p .. end)` into the record at `rec` and returns
 the new top of the arena. One loop: read the tag; for wire types 0 and 2 read the varint and
@@ -136,7 +136,7 @@ at the depth limit or the end of `dst`).
 
 ## 7. What is proven, what is tested
 
-**Proven** by the Clever kernel (`clever prove src/laws.clv`: bit-blasting, a SAT solver, an LRAT
+**Proven** by the Clever kernel (`clever prove src/laws.clvr`: bit-blasting, a SAT solver, an LRAT
 certificate the kernel checks):
 
 | laws | what |
@@ -155,7 +155,7 @@ certificate the kernel checks):
 | `short_ascii`, `utf8_pair_rules`, `utf8_two_conts`, `utf8_lane` | the short string test; the lane function of the UTF-8 tables against RFC 3629 |
 
 The bit-count primitives are outside the kernel's bit-blaster. The laws take them from
-definitions (`tzRef`, `lzRef`), and `src/tested.clv` tests that `ctz` and `clz` are those
+definitions (`tzRef`, `lzRef`), and `src/tested.clvr` tests that `ctz` and `clz` are those
 (`clever test`, `tests/tested_laws.txt`). The round trip of 1 to 8 bytes is in
 steps because the whole of it is too large to bit-blast. The little-endian laws are about the
 definition of `loadLe64`/`storeLe64`, which the compiler implements.

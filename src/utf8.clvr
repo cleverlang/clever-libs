@@ -3,7 +3,7 @@ package proto
 // UTF-8 validation of a span (RFC 3629) by Keiser & Lemire's lookup algorithm ("Validating
 // UTF-8 in less than one instruction per byte", 2021): three nibble lookups per 16 bytes flag
 // every pair of adjacent bytes no well-formed sequence has; bit 7 compares "a continuation
-// after a continuation" with "a 3- or 4-byte lead is two or three bytes back". src/laws.clv
+// after a continuation" with "a 3- or 4-byte lead is two or three bytes back". src/laws.clvr
 // proves the lane function against the grammar.
 
 inline fun klErrors(x: Vec<U8, 16>, prev: Vec<U8, 16>): Vec<U8, 16> {

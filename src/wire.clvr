@@ -2,7 +2,7 @@ package proto
 
 // The wire format (docs/DESIGN.md §2, §4): reading, skipping and writing fields. Everything
 // here is total: an index that may come from the input or from the caller's arena is compared
-// before it is used, and an error is a result (errors.clv).
+// before it is used, and an error is a result (errors.clvr).
 
 // ---- loads ----------------------------------------------------------------------------------
 

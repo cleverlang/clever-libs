@@ -1,7 +1,7 @@
 package proto
 
 // Laws outside the kernel's fragment, run by `clever test`: the bit-count primitives against
-// the definitions src/laws.clv proves everything from, the composed functions the codec calls,
+// the definitions src/laws.clvr proves everything from, the composed functions the codec calls,
 // and the vector and loop code against the scalar code.
 
 law t_ctz(x: U64): x == 0u64 || ctz(x).toU64() == tzRef(x)

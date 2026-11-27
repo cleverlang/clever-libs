@@ -34,7 +34,7 @@ a plain C ABI and to a WebAssembly module with no imports.
 ## Use
 
 ```sh
-tools/protoc_clever.py my.proto --clv src/schemas.clv --entry src/api.clv \
+tools/protoc_clever.py my.proto --clv src/schemas.clvr --entry src/api.clvr \
     --entry-base src/api.in --header my_schemas.h --roots MyMessage
 tools/dist.sh        # dist/clever_proto.c, .h, .wasm
 ```
@@ -69,9 +69,9 @@ fields are dropped, not kept; inputs below 2 GiB.
 
 | path | |
 |---|---|
-| `src/varint.clv` `wire.clv` `batch.clv` `utf8.clv` `errors.clv` | the runtime |
-| `src/schemas.clv`, `src/api.clv` | generated from `proto/` (and `src/api.in`) by `tools/gen.sh` |
-| `src/laws.clv`, `src/tested.clv` | proven laws; tested ones |
+| `src/varint.clvr` `wire.clvr` `batch.clvr` `utf8.clvr` `errors.clvr` | the runtime |
+| `src/schemas.clvr`, `src/api.clvr` | generated from `proto/` (and `src/api.in`) by `tools/gen.sh` |
+| `src/laws.clvr`, `src/tested.clvr` | proven laws; tested ones |
 | `tools/protoc_clever.py` | the schema compiler |
 | `proto/` | telemetry (OpenTelemetry-style), order book, address book, and a message of every type |
 | `dist/` | the drop-in C, headers and wasm |

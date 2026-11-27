@@ -2,7 +2,7 @@ package proto
 
 // Varints (LEB128), ZigZag and tags (docs/DESIGN.md §3), over words: a varint is read from
 // the 8 bytes at its start (`lo`, little-endian) and the 2 after them (`hi`), without a loop
-// and without a branch per byte. src/laws.clv proves every function of this file against
+// and without a branch per byte. src/laws.clvr proves every function of this file against
 // byte-by-byte definitions.
 
 const CONT8: U64 = 0x8080_8080_8080_8080u64
@@ -25,7 +25,7 @@ inline fun spread7(v: U64): U64 {
 
 // The bytes of the varint that starts `lo`, when it ends there (1..8); 8 for one that does not.
 // (`stopBits` has bit 8n - 1 as its lowest set bit, n the length; its count of trailing zeros
-// gives n. The laws take that count from a definition, src/laws.clv.)
+// gives n. The laws take that count from a definition, src/laws.clvr.)
 inline fun stopBits(lo: U64): U64 = (~lo & CONT8) | 0x8000_0000_0000_0000u64
 inline fun lenOfTz(z: U64): U64 = ((z >> 3) & 7u64) + 1u64
 inline fun varLen8(lo: U64): U64 = lenOfTz(ctz(stopBits(lo)).toU64())

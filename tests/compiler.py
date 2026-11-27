@@ -30,7 +30,7 @@ message Out { option deprecated = true; reserved 9, 20 to 30, 100 to max; reserv
 
 def run(text, *extra):
     with tempfile.TemporaryDirectory() as d:
-        p, o = os.path.join(d, "a.proto"), os.path.join(d, "o.clv")
+        p, o = os.path.join(d, "a.proto"), os.path.join(d, "o.clvr")
         open(p, "w").write(text)
         r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "protoc_clever.py"), p, "--clv", o, *extra], capture_output=True, text=True)
         return r, (open(o).read().replace(p, "a.proto") if os.path.exists(o) else None)
