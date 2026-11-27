@@ -26,17 +26,17 @@ LIB = os.environ.get("ZSTD_LIB", "/opt/homebrew/lib")
 # (file, the check's source text, the rule): the checks a valid frame never fails and
 # that only make Clever stricter than a decoder that does not enforce the rule
 ALLOWED = [
-    ("huffman.clv", "if (!bitDone(start, cons, ptr)) { return zerr(ERR_CORRUPTION) }",
+    ("huffman.clvr", "if (!bitDone(start, cons, ptr)) { return zerr(ERR_CORRUPTION) }",
      "§4.2.2: a Huffman stream must be consumed exactly"),
-    ("huffman.clv", "if (cons > 64u64) { return zerr(ERR_CORRUPTION) }",
+    ("huffman.clvr", "if (cons > 64u64) { return zerr(ERR_CORRUPTION) }",
      "§4.2.2: a Huffman stream read past its start"),
-    ("frame.clv", "if (btype != 2u64 && bsize > blockMax) { return (zerr(ERR_CORRUPTION), 0u64) }",
+    ("frame.clvr", "if (btype != 2u64 && bsize > blockMax) { return (zerr(ERR_CORRUPTION), 0u64) }",
      "§3.1.1.2.4: Block_Maximum_Size bounds a raw or RLE block"),
-    ("frame.clv", "if (n > blockMax) { return (zerr(ERR_CORRUPTION), 0u64) }",
+    ("frame.clvr", "if (n > blockMax) { return (zerr(ERR_CORRUPTION), 0u64) }",
      "§3.1.1.2.4: Block_Maximum_Size bounds a compressed block's content"),
-    ("sequences.clv", "if (!bitDone(start, c5, p5)) { return zerr(ERR_CORRUPTION) }",
+    ("sequences.clvr", "if (!bitDone(start, c5, p5)) { return zerr(ERR_CORRUPTION) }",
      "§3.1.1.3.2.1.2: the sequence bitstream must be entirely consumed"),
-    ("sequences.clv", "if (cons > 64u64) { return zerr(ERR_CORRUPTION) }",
+    ("sequences.clvr", "if (cons > 64u64) { return zerr(ERR_CORRUPTION) }",
      "§3.1.1.3.2.1.2: the sequence bitstream read past its start"),
 ]
 
@@ -65,14 +65,14 @@ def instrument():
     shutil.rmtree(OUT, ignore_errors=True)
     shutil.copytree(os.path.join(ROOT, "zstd"), os.path.join(OUT, "zstd"))
     codes, code = {}, 121          # above libzstd's codes; is_error treats them as values,
-    for p in sorted(glob.glob(os.path.join(OUT, "zstd", "*.clv"))):
+    for p in sorted(glob.glob(os.path.join(OUT, "zstd", "*.clvr"))):
         lines = open(p).read().split("\n")
         for i, line in enumerate(lines):
             if "zerr(ERR_CORRUPTION)" not in line:
                 continue
             text = line.strip()
             # the literals section's remap of the Huffman decoder's error: pass it through
-            if os.path.basename(p) == "literals.clv" and text.startswith("if (isError(r))"):
+            if os.path.basename(p) == "literals.clvr" and text.startswith("if (isError(r))"):
                 lines[i] = line.replace("(zerr(ERR_CORRUPTION), 0u64)", "(r, 0u64)")
                 continue
             while "zerr(ERR_CORRUPTION)" in lines[i]:
@@ -81,7 +81,7 @@ def instrument():
                 code += 1
         open(p, "w").write("\n".join(lines))
     # instrumented codes run past ERR_MAX_CODE: make every one of them an error
-    p = os.path.join(OUT, "zstd", "errors.clv")
+    p = os.path.join(OUT, "zstd", "errors.clvr")
     s = open(p).read().replace("const ERR_MAX_CODE: U64 = 120u64", f"const ERR_MAX_CODE: U64 = {code + 1}u64")
     open(p, "w").write(s)
     return codes
@@ -95,8 +95,8 @@ def main():
         return 0
     codes = instrument()
     env = dict(os.environ, CLEVER_TV="strict")
-    subprocess.run([CLEVER, "c", os.path.join(OUT, "zstd", "zstd.clv"), "-o", os.path.join(OUT, "zstd.c")], check=True, env=env)
-    subprocess.run([CLEVER, "header", os.path.join(OUT, "zstd", "zstd.clv"), "-o", os.path.join(OUT, "zstd_clever.h")], check=True, env=env)
+    subprocess.run([CLEVER, "c", os.path.join(OUT, "zstd", "zstd.clvr"), "-o", os.path.join(OUT, "zstd.c")], check=True, env=env)
+    subprocess.run([CLEVER, "header", os.path.join(OUT, "zstd", "zstd.clvr"), "-o", os.path.join(OUT, "zstd_clever.h")], check=True, env=env)
     with open(os.path.join(OUT, "drv.c"), "w") as f:
         f.write(DRIVER)
     exe = os.path.join(OUT, "drv")

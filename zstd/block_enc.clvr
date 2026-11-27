@@ -272,7 +272,7 @@ fun encodeBlockBody(cw: &mut Bytes, nLit: U64, nbSeq: U64, limit: U64): U64 {
 // The codes the encoder picks are the decoder's: a length lies in its code's range,
 // baseline <= value < baseline + 2^extra, so the extra bits written are exactly
 // value - baseline and the decoder rebuilds the value. Two steps each: the decoder's
-// tables (fse.clv: LL_BASE, LL_BITS, ML_BASE, ML_BITS) are these closed forms (proven,
+// tables (fse.clvr: LL_BASE, LL_BITS, ML_BASE, ML_BITS) are these closed forms (proven,
 // `decide` over every entry), and every length is covered by its code's closed form
 // (tested, below).
 inline fun llBaseF(c: U64): U64 =

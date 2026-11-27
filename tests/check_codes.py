@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """The encoder's sequence codes against an independent model, for every length.
 
-zstd/block_enc.clv's llCode / mlCode pick, for a literal length or a match length, the
+zstd/block_enc.clvr's llCode / mlCode pick, for a literal length or a match length, the
 code whose range [baseline, baseline + 2^extra) holds it, in the decoder's tables
-(RFC 8878 §3.1.1.3.2.1.1, the tables of zstd/fse.clv). This checks the claim for every
+(RFC 8878 §3.1.1.3.2.1.1, the tables of zstd/fse.clvr). This checks the claim for every
 literal length below 2^17 and every match length from 3 to 2^17 + 2, with the tables
-transcribed from the RFC and the code functions transcribed from block_enc.clv: the
+transcribed from the RFC and the code functions transcribed from block_enc.clvr: the
 laws `ll_code_covers` and `ml_code_covers` (tested in Clever, not proven).
 """
 LL_BASE = list(range(16)) + [16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096,

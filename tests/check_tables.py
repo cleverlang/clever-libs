@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The decoder builds RFC 8878's predefined FSE tables exactly: `buildPredefTable`, run by
-the interpreter (`clever run tests/unit/tables.clv predef KIND`), against
+the interpreter (`clever run tests/unit/tables.clvr predef KIND`), against
 tests/vectors/predefined_dtables.txt (zstd 1.5.7's precomputed tables)."""
 import os
 import re
@@ -16,7 +16,7 @@ for line in open(os.path.join(ROOT, "tests", "vectors", "predefined_dtables.txt"
     want.setdefault(t, []).append((int(ns), int(nb), int(ab), int(bv)))
 bad = 0
 for kind, tag in ((0, "LL"), (1, "OF"), (2, "ML")):
-    out = subprocess.run([os.path.join(ROOT, "tools", "clever.sh"), "run", "tests/unit/tables.clv", "predef", str(kind)],
+    out = subprocess.run([os.path.join(ROOT, "tools", "clever.sh"), "run", "tests/unit/tables.clvr", "predef", str(kind)],
                          cwd=ROOT, capture_output=True, text=True, check=True).stdout
     es = [int(x) for x in re.findall(r"\d+", out)]
     got = [(e & 0xFFFF, (e >> 16) & 0xFF, (e >> 24) & 0xFF, e >> 32) for e in es]

@@ -8,21 +8,21 @@ only tested, and which RFC 8878 rules the decoder checks exactly.
 
 | File | What |
 |---|---|
-| `zstd/errors.clv` | results and errors: libzstd's codes, encoded as `(size_t)-code` (`isError` is `ZSTD_isError`) |
-| `zstd/xxhash64.clv` | XXH64 (the content checksum) |
-| `zstd/bitstream.clv` | the backward bit reader (RFC §4.1), `highbit`, header field reads |
-| `zstd/bitwriter.clv` | the forward bit writer of the encoder |
-| `zstd/fse.clv` | FSE table descriptions (§4.1.1), decoding tables, predefined tables, Huffman weights |
-| `zstd/fse_enc.clv` | normalization, table descriptions and encoding tables for the encoder |
-| `zstd/huffman.clv` | Huffman tree descriptions (§4.2.1), the decoding table, 1 and 4 streams |
-| `zstd/huf_enc.clv` | code lengths (at most 11, completed), canonical codes, weights, streams, the literals section |
-| `zstd/literals.clv` | the literals section (§3.1.1.3.1) |
-| `zstd/sequences.clv` | the sequences section (§3.1.1.3.2): tables, decoding and execution |
-| `zstd/frame.clv` | frames and blocks (§3.1), skippable and multiple frames |
-| `zstd/block_enc.clv` | the encoder's sequences section and blocks |
-| `zstd/compress.clv` | the level table, the two match finders, frames |
-| `zstd/workspace.clv`, `zstd/enc_workspace.clv` | the layouts of the two workspaces |
-| `zstd/zstd.clv` | the C-ABI exports (the only file passed to `clever c` and `clever header`) |
+| `zstd/errors.clvr` | results and errors: libzstd's codes, encoded as `(size_t)-code` (`isError` is `ZSTD_isError`) |
+| `zstd/xxhash64.clvr` | XXH64 (the content checksum) |
+| `zstd/bitstream.clvr` | the backward bit reader (RFC §4.1), `highbit`, header field reads |
+| `zstd/bitwriter.clvr` | the forward bit writer of the encoder |
+| `zstd/fse.clvr` | FSE table descriptions (§4.1.1), decoding tables, predefined tables, Huffman weights |
+| `zstd/fse_enc.clvr` | normalization, table descriptions and encoding tables for the encoder |
+| `zstd/huffman.clvr` | Huffman tree descriptions (§4.2.1), the decoding table, 1 and 4 streams |
+| `zstd/huf_enc.clvr` | code lengths (at most 11, completed), canonical codes, weights, streams, the literals section |
+| `zstd/literals.clvr` | the literals section (§3.1.1.3.1) |
+| `zstd/sequences.clvr` | the sequences section (§3.1.1.3.2): tables, decoding and execution |
+| `zstd/frame.clvr` | frames and blocks (§3.1), skippable and multiple frames |
+| `zstd/block_enc.clvr` | the encoder's sequences section and blocks |
+| `zstd/compress.clvr` | the level table, the two match finders, frames |
+| `zstd/workspace.clvr`, `zstd/enc_workspace.clvr` | the layouts of the two workspaces |
+| `zstd/zstd.clvr` | the C-ABI exports (the only file passed to `clever c` and `clever header`) |
 
 ## Workspaces instead of allocation
 
@@ -164,7 +164,7 @@ and the reader zero-fills nothing. A stream shorter than 8 bytes is read byte by
     below 8 comes from `ctz`, and `matchLen` is called only past 8 equal bytes.
   - At the usual table logs (level 1: 2^14 and 6 bytes; level 3: 2^17, 2^16 and 5 bytes),
     `writeBlock` takes instances of the two parsers with the logs as constants.
-    `tools/gen_parsers.py` generates them into `parsers_fixed.clv`, and the gate checks
+    `tools/gen_parsers.py` generates them into `parsers_fixed.clvr`, and the gate checks
     that file is current. A constant-argument call to an `inline fun` does not specialize:
     Clever keeps one out-of-line body.
   - Levels 3–4 use two hash tables (libzstd's double-fast): an 8-byte hash finds long
@@ -188,16 +188,16 @@ Proven by the Clever kernel (`clever prove`, standard axioms only, no `sorry`), 
 
 | Law | File | Engine | Says |
 |---|---|---|---|
-| `zerr_is_error`, `error_code_roundtrip` | errors.clv | bv | every error code is an error, and its code reads back |
-| `highbit_spec` | bitstream.clv | bv | `highbit32` is floor(log2) |
-| `bit_top_field` | bitstream.clv | bv | a field of n bits on top of the window reads back as itself (both read forms) |
-| `bit_top_bounded` | bitstream.clv | bv | a read of n bits is below 2^n (the decoder's no-op masks) |
-| `bit_top_zero` | bitstream.clv | bv | a read of no bits is 0 |
-| `bit_top_fast` | bitstream.clv | bv | the one-shift read equals the two-shift one for 1 <= n <= 63 |
-| `bit_write_read` | bitwriter.clv | bv | what the encoder's writer appends, the decoder's first read returns |
-| `fse_state_in_range` | fse.clv | bv | an FSE state step stays in the table, and the table builder's wrapping subtraction never wraps |
-| `xxh_mix33_inv`, `xxh_mix29_inv`, `xxh_mix32_inv`, `xxh_p2_inv`, `xxh_p3_inv`, `xxh_avalanche_bijective` | xxhash64.clv | bv, ring, rewriting | XXH64's finalizer is a bijection (each step has a proven inverse) |
-| `ll_tables_closed_form`, `ml_tables_closed_form` | block_enc.clv | decide | the decoder's code tables equal closed forms, every entry |
+| `zerr_is_error`, `error_code_roundtrip` | errors.clvr | bv | every error code is an error, and its code reads back |
+| `highbit_spec` | bitstream.clvr | bv | `highbit32` is floor(log2) |
+| `bit_top_field` | bitstream.clvr | bv | a field of n bits on top of the window reads back as itself (both read forms) |
+| `bit_top_bounded` | bitstream.clvr | bv | a read of n bits is below 2^n (the decoder's no-op masks) |
+| `bit_top_zero` | bitstream.clvr | bv | a read of no bits is 0 |
+| `bit_top_fast` | bitstream.clvr | bv | the one-shift read equals the two-shift one for 1 <= n <= 63 |
+| `bit_write_read` | bitwriter.clvr | bv | what the encoder's writer appends, the decoder's first read returns |
+| `fse_state_in_range` | fse.clvr | bv | an FSE state step stays in the table, and the table builder's wrapping subtraction never wraps |
+| `xxh_mix33_inv`, `xxh_mix29_inv`, `xxh_mix32_inv`, `xxh_p2_inv`, `xxh_p3_inv`, `xxh_avalanche_bijective` | xxhash64.clvr | bv, ring, rewriting | XXH64's finalizer is a bijection (each step has a proven inverse) |
+| `ll_tables_closed_form`, `ml_tables_closed_form` | block_enc.clvr | decide | the decoder's code tables equal closed forms, every entry |
 
 Tested, not proven (`tests/tested_laws.txt`; the gate property-tests them):
 

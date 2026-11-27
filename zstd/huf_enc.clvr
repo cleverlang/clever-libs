@@ -183,7 +183,7 @@ fun hufLengths(cw: &mut Bytes, maxSym: U64): U64 {
   maxLen
 }
 
-// The canonical codes the decoder's table gives (huffman.clv, readHuffmanTree): weight
+// The canonical codes the decoder's table gives (huffman.clvr, readHuffmanTree): weight
 // w = tl + 1 - length, weight 1 first, symbols in order; a symbol at table position pos
 // has the code pos >> (w - 1). CW_HCODE's entries become code << 8 | length.
 fun hufCodes(cw: &mut Bytes, maxSym: U64, tl: U64) {

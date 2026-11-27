@@ -18,10 +18,10 @@ OUT=${3:-out/bench}
 C=tools/clever.sh
 mkdir -p "$OUT/frames"
 python3 -I bench/corpus.py "$OUT/corpus" "${CLEVERLANG:-../cleverlang}" > "$OUT/corpus.sha256"
-CLEVER_TV=strict $C c zstd/zstd.clv -o "$OUT/zstd.c"
-$C header zstd/zstd.clv -o "$OUT/zstd_clever.h"
-CLEVER_TV=strict $C wasm zstd/zstd.clv --require-noabort -o "$OUT/zstd.llvm.wasm"
-CLEVER_TV=strict $C wasm zstd/zstd.clv --direct --require-noabort -o "$OUT/zstd.direct.wasm"
+CLEVER_TV=strict $C c zstd/zstd.clvr -o "$OUT/zstd.c"
+$C header zstd/zstd.clvr -o "$OUT/zstd_clever.h"
+CLEVER_TV=strict $C wasm zstd/zstd.clvr --require-noabort -o "$OUT/zstd.llvm.wasm"
+CLEVER_TV=strict $C wasm zstd/zstd.clvr --direct --require-noabort -o "$OUT/zstd.direct.wasm"
 FLAGS=(-O3 -mcpu=native -w -I "$OUT" -I /opt/homebrew/include -L /opt/homebrew/lib -lzstd)
 clang bench/c/dbench.c "$OUT/zstd.c" "${FLAGS[@]}" -o "$OUT/dbench"
 clang bench/c/cbench.c "$OUT/zstd.c" "${FLAGS[@]}" -o "$OUT/cbench"

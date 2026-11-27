@@ -3,7 +3,7 @@ package zstd
 // FSE, finite state entropy (RFC 8878 §4.1): reading a table description (§4.1.1), building
 // decoding tables from it, and the two-state decoder of Huffman weights (§4.2.1.2).
 //
-// The decoder's scratch and tables live in its workspace (`ws`, layout in frame.clv).
+// The decoder's scratch and tables live in its workspace (`ws`, layout in frame.clvr).
 // Normalized counts are U16s at WS_NORM: the count, or 0xFFFF for the "less than 1"
 // probability (-1).
 

@@ -4,8 +4,8 @@
 #   tests/run.sh            the fast tier: about a minute once proofs are cached
 #   tests/run.sh --full     a larger corpus (every level, MiB inputs) and longer fuzzing
 #
-#  1. obligations: `clever check`; zstd/parsers_fixed.clv is what tools/gen_parsers.py makes
-#     of compress.clv; `clever prove` of every module (laws proven, cached in
+#  1. obligations: `clever check`; zstd/parsers_fixed.clvr is what tools/gen_parsers.py makes
+#     of compress.clvr; `clever prove` of every module (laws proven, cached in
 #     out/prove-cache) and of the API (`@noabort` on every decoder export, strict where
 #     it says so); `clever c --require-noabort`; no trap site left (tools/sites.py), on
 #     the C and the wasm target
@@ -46,10 +46,10 @@ have_zstd=1
 [[ -f $ZSTD_INC/zstd.h && -x ${ZSTD:-/opt/homebrew/bin/zstd} ]] || have_zstd=0
 
 step "obligations"
-$C check zstd/zstd.clv > /dev/null
-python3 -I tools/gen_parsers.py --check > /dev/null || fail "zstd/parsers_fixed.clv is stale: run tools/gen_parsers.py"
-for f in zstd/*.clv; do
-  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clv).proofs.json" > "$OUT/prove.log" 2>&1 \
+$C check zstd/zstd.clvr > /dev/null
+python3 -I tools/gen_parsers.py --check > /dev/null || fail "zstd/parsers_fixed.clvr is stale: run tools/gen_parsers.py"
+for f in zstd/*.clvr; do
+  tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clvr).proofs.json" > "$OUT/prove.log" 2>&1 \
     || { cat "$OUT/prove.log"; fail "clever prove $f"; }
   if grep -Eq '^(FAILED|failed)' "$OUT/prove.log"; then cat "$OUT/prove.log"; fail "a proof of $f fails"; fi
   # a law without a proof must be listed as tested, and its property test must pass
@@ -64,20 +64,20 @@ for f in zstd/*.clv; do
 done
 # the obligations of the API, exactly: a dropped `@noabort` or a weakened one fails
 grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
-$C c zstd/zstd.clv --require-noabort -o "$OUT/zstd.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
-sites=$(python3 tools/sites.py zstd/zstd.clv 2>&1 | grep -v '^?:0:0  out' | grep -c '^zstd/' || true)
-[[ $sites == 0 ]] || { python3 tools/sites.py zstd/zstd.clv; fail "trap sites left in the decoder"; }
+$C c zstd/zstd.clvr --require-noabort -o "$OUT/zstd.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
+sites=$(python3 tools/sites.py zstd/zstd.clvr 2>&1 | grep -v '^?:0:0  out' | grep -c '^zstd/' || true)
+[[ $sites == 0 ]] || { python3 tools/sites.py zstd/zstd.clvr; fail "trap sites left in the decoder"; }
 # the same on the wasm target: its optimizer differs, and a site kept there traps in
 # dist/clever_zstd.wasm (two such loads went unchecked before round 5)
-wsites=$(python3 tools/sites.py zstd/zstd.clv --target wasm 2>&1 | grep -v '^?:0:0  out' | grep -c '^zstd/' || true)
-[[ $wsites == 0 ]] || { python3 tools/sites.py zstd/zstd.clv --target wasm; fail "trap sites left on the wasm target"; }
+wsites=$(python3 tools/sites.py zstd/zstd.clvr --target wasm 2>&1 | grep -v '^?:0:0  out' | grep -c '^zstd/' || true)
+[[ $wsites == 0 ]] || { python3 tools/sites.py zstd/zstd.clvr --target wasm; fail "trap sites left on the wasm target"; }
 echo "   every decoder export @noabort (the workspace entry strict); no trap site left"
 
 step "predefined FSE tables"
 python3 -I tests/check_tables.py
 python3 -I tests/check_codes.py
 
-$C header zstd/zstd.clv -o "$OUT/zstd_clever.h"
+$C header zstd/zstd.clvr -o "$OUT/zstd_clever.h"
 if [[ $have_zstd == 0 ]]; then
   echo "== skipped: the C, fuzz and wasm sections need libzstd and the zstd CLI"; exit 0
 fi
@@ -119,10 +119,10 @@ python3 -I tests/window.py "$CORPUS/raw"
 if [[ $full == 1 ]]; then
   # the two-symbol path on every 4-stream section: the same outputs and verdicts
   X2="out/x2-forced-$(date +%s)"; mkdir -p "$X2"; cp -R zstd "$X2/"
-  sed -i '' -e 's/^const X2_MIN: U64 = [0-9]*u64/const X2_MIN: U64 = 0u64/' -e 's/^const X2_BITS: U64 = [0-9]*u64/const X2_BITS: U64 = 64u64/' "$X2/zstd/workspace.clv"
-  grep -q '^const X2_MIN: U64 = 0u64' "$X2/zstd/workspace.clv" || fail "cannot force the two-symbol path"
-  $C c "$X2/zstd/zstd.clv" -o "$X2/zstd.c" > /dev/null
-  $C header "$X2/zstd/zstd.clv" -o "$X2/zstd_clever.h"
+  sed -i '' -e 's/^const X2_MIN: U64 = [0-9]*u64/const X2_MIN: U64 = 0u64/' -e 's/^const X2_BITS: U64 = [0-9]*u64/const X2_BITS: U64 = 64u64/' "$X2/zstd/workspace.clvr"
+  grep -q '^const X2_MIN: U64 = 0u64' "$X2/zstd/workspace.clvr" || fail "cannot force the two-symbol path"
+  $C c "$X2/zstd/zstd.clvr" -o "$X2/zstd.c" > /dev/null
+  $C header "$X2/zstd/zstd.clvr" -o "$X2/zstd_clever.h"
   clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined -I "$X2" tests/c/dcheck.c "$X2/zstd.c" "${CC_ZSTD[@]}" -o "$X2/dcheck"
   clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined -I "$X2" tests/c/dfuzz.c "$X2/zstd.c" "${CC_ZSTD[@]}" -o "$X2/dfuzz"
   "$X2/dcheck" -q -e "$CORPUS/expect" "$CORPUS"/zst/*.zst | tail -1
@@ -134,8 +134,8 @@ if [[ $full == 1 ]]; then
 fi
 
 step "wasm: LLVM route and clever wasm --direct"
-$C wasm zstd/zstd.clv --require-noabort -o "$OUT/zstd.llvm.wasm"
-$C wasm zstd/zstd.clv --direct --require-noabort -o "$OUT/zstd.direct.wasm"
+$C wasm zstd/zstd.clvr --require-noabort -o "$OUT/zstd.llvm.wasm"
+$C wasm zstd/zstd.clvr --direct --require-noabort -o "$OUT/zstd.direct.wasm"
 command -v wasm-validate > /dev/null && wasm-validate "$OUT/zstd.direct.wasm"
 node --no-maglev tests/wasm/dcheck.mjs "$CORPUS/expect" "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm" "$CORPUS"/zst/*.zst
 # the encoder on wasm: the same bytes as native C (the frames of the encoder section)
