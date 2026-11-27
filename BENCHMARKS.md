@@ -1,6 +1,6 @@
 # clever-libp2p Benchmarks (M5 Max vs `rust-libp2p 0.57.1`)
 
-Head-to-head comparison between **clever-libp2p** (`bench/bench_libp2p.clv`, 100% pure CleverLang compiled to C11 via `clever c --exe` and `clang -O3 -mcpu=native -DNDEBUG`) and **rust-libp2p 0.57.1** (`interop/rust-libp2p/`, compiled with `RUSTFLAGS="-C target-cpu=native" cargo build --release`, `lto = "fat"`, `codegen-units = 1`).
+Head-to-head comparison between **clever-libp2p** (`bench/bench_libp2p.clvr`, 100% pure CleverLang compiled to C11 via `clever c --exe` and `clang -O3 -mcpu=native -DNDEBUG`) and **rust-libp2p 0.57.1** (`interop/rust-libp2p/`, compiled with `RUSTFLAGS="-C target-cpu=native" cargo build --release`, `lto = "fat"`, `codegen-units = 1`).
 
 Ratios are `rust_median_ns / clever_median_ns` (> `1.02×` = **WIN**, `0.98×`–`1.02×` = **TIE**, < `0.98×` = **LOSS**).
 
@@ -16,7 +16,7 @@ Ratios are `rust_median_ns / clever_median_ns` (> `1.02×` = **WIN**, `0.98×`�
 
 1. **Noise XX AEAD (`tls13` NEON vs pure-Rust `snow`)**: `clever-libp2p` runs `tls13.aeadSeal`/`aeadOpen` (NEON-vectorized ChaCha20-Poly1305 in CleverLang), while `rust-libp2p`'s `snow 0.10` default crypto resolver uses pure-Rust `chacha20poly1305`.
 2. **Yamux (`yamux_mux_demux_1k`) is NOT apples-to-apples I/O**: `clever-libp2p` is sans-I/O and executes `yamuxSendData`/`yamuxRecvFrame`/`yamuxSendWindowUpdate` over flat caller-owned `Bytes` buffers (`0` syscalls, `0` async tasks). `rust-libp2p`'s `yamux 0.14` is an async stream muxer driven over `tokio::io::duplex(256 KiB)` + spawned Tokio tasks, so its `1,407.7 ns` includes async task polling and `DuplexStream` ring-buffer copies.
-3. **`peer_id.clv` & `multiaddr.clv` optimizations**: After an initial run where `multiaddr_codec` (`0.42×`) and `peerid_ed25519` (`0.95×`) lost to `rust-libp2p`, `src/peer_id.clv` was upgraded to radix-`58^5` 4-byte-limb Base58 encode, a 128-byte LUT + radix-`58^5` Base58 decode, and a canonical 38-byte Ed25519 fast path, while `src/multiaddr.clv` was collapsed to single-pass `multiaddrDecodeBin` / `multiaddrParseText` with fast IPv4 parsing. Both rows flipped to **WIN** (`4.24×` and `13.86×`).
+3. **`peer_id.clvr` & `multiaddr.clvr` optimizations**: After an initial run where `multiaddr_codec` (`0.42×`) and `peerid_ed25519` (`0.95×`) lost to `rust-libp2p`, `src/peer_id.clvr` was upgraded to radix-`58^5` 4-byte-limb Base58 encode, a 128-byte LUT + radix-`58^5` Base58 decode, and a canonical 38-byte Ed25519 fast path, while `src/multiaddr.clvr` was collapsed to single-pass `multiaddrDecodeBin` / `multiaddrParseText` with fast IPv4 parsing. Both rows flipped to **WIN** (`4.24×` and `13.86×`).
 4. **GossipSub 10k fanout (`gossipsub_10k_fanout`)**: `clever-libp2p` runs `gsDefaultMsgId` (SHA-256) + `gsPublish` (seen dedup, `mcache`, 6-peer mesh fanout into fixed `GsOutbox`), whereas `rust-libp2p` runs `Behaviour::publish()` across 6 connected `MemoryTransport` peers (`ValidationMode::Anonymous`, custom SHA-256 `message_id_fn`, `connection_handler_queue_len = 16384`). Note that `clever-libp2p`'s `GsEngine` uses fixed compile-time capacities (`64` peers, `16` topics, `256`-entry seen ring, `160`-entry mcache), whereas `rust-libp2p` allocates dynamically (`87.25 MiB` Peak RSS vs `2.03 MiB`).
 5. **GossipSub Peer Scoring (`gossipsub_peer_score`)**: `clever-libp2p` uses deterministic `10^6` fixed-point `I64` arithmetic (`scoreSetAppScore` + `scoreCompute`); `rust-libp2p` uses IEEE-754 `f64`.
 
@@ -51,7 +51,7 @@ Ratios are `rust_median_ns / clever_median_ns` (> `1.02×` = **WIN**, `0.98×`�
 
 ```sh
 # 1. Build clever-libp2p native benchmark (-O3 -mcpu=native)
-clever c bench/bench_libp2p.clv --exe -o out/bench_libp2p
+clever c bench/bench_libp2p.clvr --exe -o out/bench_libp2p
 clang -O3 -mcpu=native -DNDEBUG out/bench_libp2p.c -o out/bench_libp2p_native
 
 # 2. Build rust-libp2p 0.57.1 benchmark

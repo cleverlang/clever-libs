@@ -1,6 +1,6 @@
 package libp2p
 
-// Formal Kernel Laws (`clever prove src/laws.clv`) for clever-libp2p:
+// Formal Kernel Laws (`clever prove src/laws.clvr`) for clever-libp2p:
 //   1. Varint canonical bounds, monotonicity, injectivity & overlong DoS rejection
 //   2. Multiaddr protocol classification & DoS cap bounds
 //   3. Yamux v1.0.0 stream ID parity, flow-control window overflow/underflow & header packing
