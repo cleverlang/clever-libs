@@ -10,14 +10,14 @@ packet, and the decision to trust a host key. Nothing allocates, recurses, or ca
 
 | File | What |
 |---|---|
-| `src/wire.clv` | RFC 4251 types, name-lists, mpints, the identification string, packet framing |
-| `src/cipher.clv`, `src/aes.clv` | the packet ciphers: chacha20-poly1305@openssh.com; AES-128 on the AES instructions, aes128-gcm@openssh.com |
-| `src/kex.clv` | strict kex state machine, KEXINIT and negotiation, both key exchanges, exchange hash, key derivation |
-| `src/session.clv` | the engine: receive, send, phases, NEWKEYS, re-exchange |
-| `src/auth_chan.clv` | publickey authentication, openssh-key-v1, channels and flow control |
-| `src/api.clv` | the exports |
-| `src/laws.clv` | the laws |
-| `x25519 fe51 safegcd edbase ed25519 sign mlkem mlkem_arith keccak hash sha2 .clv` | primitives, adapted from clever-wg, clever-tls13, clever-pq and cleverlang's lib/crypto |
+| `src/wire.clvr` | RFC 4251 types, name-lists, mpints, the identification string, packet framing |
+| `src/cipher.clvr`, `src/aes.clvr` | the packet ciphers: chacha20-poly1305@openssh.com; AES-128 on the AES instructions, aes128-gcm@openssh.com |
+| `src/kex.clvr` | strict kex state machine, KEXINIT and negotiation, both key exchanges, exchange hash, key derivation |
+| `src/session.clvr` | the engine: receive, send, phases, NEWKEYS, re-exchange |
+| `src/auth_chan.clvr` | publickey authentication, openssh-key-v1, channels and flow control |
+| `src/api.clvr` | the exports |
+| `src/laws.clvr` | the laws |
+| `x25519 fe51 safegcd edbase ed25519 sign mlkem mlkem_arith keccak hash sha2 .clvr` | primitives, adapted from clever-wg, clever-tls13, clever-pq and cleverlang's lib/crypto |
 
 ## Strict key exchange (Terrapin, CVE-2023-48795)
 
@@ -54,7 +54,7 @@ it is authenticated, as the cipher requires: it bounds how much to read and noth
 size than announced is refused.
 
 `aes128-gcm@openssh.com`: AES-128 is the compiler's AES intrinsics (`aesEncRound4`, `aesEncLastRound4`,
-`aesSubWord`; cleverlang's `Clever/Prelude/hw.clv`), eight counter blocks at a time: AESE and AESMC on Arm,
+`aesSubWord`; cleverlang's `Clever/Prelude/hw.clvr`), eight counter blocks at a time: AESE and AESMC on Arm,
 AES-NI on x86, and where the target has neither (`-DCLEVER_NO_HW`, wasm) the intrinsics' reference bodies,
 a constant-time bitsliced circuit (Boyar and Peralta's S-box) with no table and no branch. GHASH is
 `clmulLo` and `clmulHi` (PMULL and PMULL2, or PCLMULQDQ) in POLYVAL's convention, sixteen blocks per
@@ -86,7 +86,7 @@ is not a proof about the machine code, speculation, or erasure of registers and 
 ## What is proven
 
 94 laws, all by Clever's kernel (bit-blasted with the LRAT certificate checked, or closed claims evaluated):
-85 in `src/laws.clv`, 7 in `mlkem_arith.clv`, 2 in `keccak.clv`. About functions the engine runs:
+85 in `src/laws.clvr`, 7 in `mlkem_arith.clvr`, 2 in `keccak.clvr`. About functions the engine runs:
 
 - **mpint**: reading what is written gives the value back; what is written is canonical, the
   shortest, and the *only* canonical encoding of its value (so the two are inverse bijections). For
@@ -107,7 +107,7 @@ is not a proof about the machine code, speculation, or erasure of registers and 
   assumption), and the Rcon recurrence gives FIPS 197's ten constants.
 
 Lean was asked for a second opinion (`clever prove --via lean`): its automatic tactic reproves 54 of the 79
-laws of `laws.clv` at that time; for the other 25 it stops with "a potentially spurious counterexample", which is neither a proof nor a
+laws of `laws.clvr` at that time; for the other 25 it stops with "a potentially spurious counterexample", which is neither a proof nor a
 refutation. (Lean's side uses `bv_decide`, with its native axiom.) The gate requires Clever's kernel only.
 
 **Not proven**: that the engine as a whole implements SSH, that AES, GHASH, SHA-2, ML-KEM or Ed25519 compute

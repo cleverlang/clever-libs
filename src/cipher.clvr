@@ -1,6 +1,6 @@
 package ssh
 
-// The packet ciphers: chacha20-poly1305@openssh.com first, aes128-gcm@openssh.com (over aes.clv) after
+// The packet ciphers: chacha20-poly1305@openssh.com first, aes128-gcm@openssh.com (over aes.clvr) after
 // it. Each seals and opens one whole packet: length, padding length, payload, padding, tag.
 
 // chacha20-poly1305@openssh.com (OpenSSH PROTOCOL.chacha20poly1305), one packet at a time.
@@ -21,7 +21,7 @@ package ssh
 // the Poly1305 key block and two body blocks, under two different keys.
 // Poly1305: radix 2^64 with three limbs (h2 < 8), r1 pre-scaled by 5/4 (OpenSSL style).
 //
-// Adapted from clever-wg's src/chacha20poly1305.clv. The opened body is public to the caller;
+// Adapted from clever-wg's src/chacha20poly1305.clvr. The opened body is public to the caller;
 // keys, the keystream, the Poly1305 key and the expected tag are `Secret<..>`.
 
 // ---------------------------------------------------------------- ChaCha20, 4-way
@@ -1713,7 +1713,7 @@ fun cpOpen(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, pkt: &Bytes):
 // Arm, PCLMULQDQ on x86, branch-free masking elsewhere), which take secret operands and give
 // secret results (SPEC-v1 section 8.3): nothing here declassifies to reach them.
 //
-// A context (Secret<U8>, 1552 bytes): the key schedule (aes.clv: 176 bytes) at 0, zeros, the
+// A context (Secret<U8>, 1552 bytes): the key schedule (aes.clvr: 176 bytes) at 0, zeros, the
 // Karatsuba operands h0 ^ h1 of H^1 .. H^16 at GCM_HK, the powers H^9 .. H^16 at GCM_H16 and
 // H^1 .. H^8 at GCM_H (16 bytes each), then the 12-byte IV's fixed part and counter at GCM_IV.
 // Sixteen blocks share a reduction.

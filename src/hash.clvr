@@ -3,7 +3,7 @@ package ssh
 // SHA-256 and SHA-512 over public data (FIPS 180-4) on crypto's compression functions
 // (the ARMv8 SHA instructions where the target has them). The transcript hash, the
 // certificate and signature hashes and Ed25519's challenge hash use these; every secret
-// goes through sha2.clv instead. Written here rather than called from crypto because
+// goes through sha2.clvr instead. Written here rather than called from crypto because
 // crypto's streaming update and finish keep trap sites the `@noabort` prover cannot
 // discharge (a length counter that could overflow, an index past a buffer); here the
 // counters wrap (a message of 2^61 bytes is not a TLS transcript) and every range is
@@ -91,7 +91,7 @@ fun thFinal(c: &Array<U8, 104>, out: &mut Array<U8, 32>) {
 }
 
 // SHA-256 of everything absorbed and then the secret bytes t[0, n) (n <= 40): the last one or two
-// blocks go through the portable compression over `Secret<..>` (sha2.clv).
+// blocks go through the portable compression over `Secret<..>` (sha2.clvr).
 fun thFinalSecret(out: &mut Array<Secret<U8>, 32>, c: &Array<U8, 104>, t: &Array<Secret<U8>, 40>, n: U64) {
   out.fill(0u8)
   if (n > 40u64) { return }

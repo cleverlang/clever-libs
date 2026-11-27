@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""src/names.clv: the protocol's strings as byte arrays (Clever has no byte-string constants).
+"""src/names.clvr: the protocol's strings as byte arrays (Clever has no byte-string constants).
 
-    python3 -I tools/names.py > src/names.clv
+    python3 -I tools/names.py > src/names.clvr
 """
 KEX = "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org"
 NAMES = [

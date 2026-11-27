@@ -32,24 +32,24 @@ SAN="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -w"
 V="tests/vectors/openssh.txt tests/vectors/published.txt"
 
 step "obligations"
-if awk '{ sub(/\/\/.*/, ""); if (/(^|[^A-Za-z_])unsafe([^A-Za-z_]|$)/) { print FILENAME ":" FNR ": " $0; f = 1 } } END { exit !f }' src/*.clv; then fail "unsafe in src/"; fi
-$C check src/api.clv > /dev/null
+if awk '{ sub(/\/\/.*/, ""); if (/(^|[^A-Za-z_])unsafe([^A-Za-z_]|$)/) { print FILENAME ":" FNR ": " $0; f = 1 } } END { exit !f }' src/*.clvr; then fail "unsafe in src/"; fi
+$C check src/api.clvr > /dev/null
 laws=0
-for f in $(grep -l '^law ' src/*.clv); do
+for f in $(grep -l '^law ' src/*.clvr); do
   tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f").json" > "$OUT/prove.log" 2>&1 || { cat "$OUT/prove.log"; fail "clever prove $f"; }
   n=$(grep -c '^law ' "$f"); k=$(grep -c '^proven (clever kernel)' "$OUT/prove.log" || true)
   [[ $n == "$k" ]] || { cat "$OUT/prove.log"; fail "$f: $n laws, $k proven by the kernel"; }
   laws=$((laws + n))
 done
 echo "   $laws laws, all proven by Clever's kernel"
-$C c src/api.clv --require-noabort -o "$OUT/ssh.c" > "$OUT/noabort.log" 2>&1 || { grep -v proven "$OUT/noabort.log"; fail "--require-noabort (C)"; }
-$C prove src/api.clv -o "$OUT/api.json" > "$OUT/api.log" 2>&1 || { cat "$OUT/api.log"; fail "clever prove src/api.clv"; }
+$C c src/api.clvr --require-noabort -o "$OUT/ssh.c" > "$OUT/noabort.log" 2>&1 || { grep -v proven "$OUT/noabort.log"; fail "--require-noabort (C)"; }
+$C prove src/api.clvr -o "$OUT/api.json" > "$OUT/api.log" 2>&1 || { cat "$OUT/api.log"; fail "clever prove src/api.clvr"; }
 grep '^noabort' "$OUT/api.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
 for target in c wasm; do
-  s=$(python3 -I tools/sites.py src/api.clv --target $target 2>&1); [[ $s == "no trap sites" ]] || { echo "$s"; fail "trap sites ($target)"; }
+  s=$(python3 -I tools/sites.py src/api.clvr --target $target 2>&1); [[ $s == "no trap sites" ]] || { echo "$s"; fail "trap sites ($target)"; }
 done
 exports=$(wc -l < tests/noabort.expect | tr -d ' ')
-[[ $(grep -c '^export fun' src/api.clv) == "$exports" && $(grep -c '^@noabort(strict)' src/api.clv) == "$exports" ]] || fail "an export without @noabort(strict)"
+[[ $(grep -c '^export fun' src/api.clvr) == "$exports" && $(grep -c '^@noabort(strict)' src/api.clvr) == "$exports" ]] || fail "an export without @noabort(strict)"
 echo "   $exports exports @noabort(strict): proven; 0 trap sites (C and wasm); 0 unsafe"
 
 step "dist/"
@@ -69,14 +69,14 @@ wasm2wat dist/clever_ssh.wasm > "$OUT/ssh.wat"
 [[ $(grep -c '(export "ssh_' "$OUT/ssh.wat") == "$exports" ]] || fail "clever_ssh.wasm does not have $exports ssh_ exports"
 un=$(grep -c unreachable "$OUT/ssh.wat" || true); im=$(grep -c '(import' "$OUT/ssh.wat" || true)
 [[ $un == 0 && $im == 0 ]] || fail "dist/clever_ssh.wasm: $un unreachable, $im imports"
-$C wasm src/api.clv --direct --require-noabort -o "$OUT/ssh.direct.wasm" > "$OUT/direct.log" 2>&1 || { cat "$OUT/direct.log"; fail "wasm --direct"; }
+$C wasm src/api.clvr --direct --require-noabort -o "$OUT/ssh.direct.wasm" > "$OUT/direct.log" 2>&1 || { cat "$OUT/direct.log"; fail "wasm --direct"; }
 python3 -I tools/wasm_traps.py "$OUT/ssh.direct.wasm" > "$OUT/traps.log" || { cat "$OUT/traps.log"; fail "a trap check is reachable in the direct module"; }
 echo "   current; clever_ssh.c: $traps trap tokens, $heap heap tokens, $brk trap instructions in its object; clever_ssh.wasm: $un unreachable, $im imports; direct module: 0 reachable trap checks"
 
 step "secrets"
 python3 -I tools/declassify.py src | diff -u tests/declassify.expect - || fail "the declassifications differ from tests/declassify.expect"
-$C secrets src/api.clv > "$OUT/secrets.log" 2>&1 || { cat "$OUT/secrets.log"; fail "clever secrets"; }
-echo "   $(grep -vc '^laws.clv' tests/declassify.expect) functions of the engine declassify, each listed"
+$C secrets src/api.clvr > "$OUT/secrets.log" 2>&1 || { cat "$OUT/secrets.log"; fail "clever secrets"; }
+echo "   $(grep -vc '^laws.clvr' tests/declassify.expect) functions of the engine declassify, each listed"
 
 clang -O2 -w -c dist/clever_ssh.c -o "$OUT/ssh.o"
 clang $SAN -c dist/clever_ssh.c -o "$OUT/ssh.san.o"

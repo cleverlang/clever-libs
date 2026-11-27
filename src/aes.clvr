@@ -1,6 +1,6 @@
 package ssh
 
-// AES-128 (FIPS 197), encryption only, on the compiler's AES intrinsics (Clever/Prelude/hw.clv,
+// AES-128 (FIPS 197), encryption only, on the compiler's AES intrinsics (Clever/Prelude/hw.clvr,
 // SPEC-v1 section 8): `aesEncRound`, `aesEncLastRound`, their four-block forms and `aesSubWord`.
 // On the C target each is AESE/AESMC on Arm and AESENC on x86 where the target has the
 // instructions; everywhere else (no feature macro, wasm, the interpreter) it is the reference

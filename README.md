@@ -48,9 +48,9 @@ e = ssh_auth_check(st, pb, payload, n, key, ev);          /* server; then ssh_au
 n = ssh_channel_open(...);  e = ssh_channel_in(...);  n = ssh_channel_data(...);
 ```
 
-A result at or above 2^64 - 256 is an error (`src/wire.clv`); one from `ssh_recv`, `ssh_packet_length` or
+A result at or above 2^64 - 256 is an error (`src/wire.clvr`); one from `ssh_recv`, `ssh_packet_length` or
 `ssh_channel_in` ends the session and erases its keys (`SSH_ERR_SPACE` excepted). Output buffers must not overlap inputs.
-`tests/c/peer.c` is a small client and server; the comments in `src/api.clv` are the reference.
+`tests/c/peer.c` is a small client and server; the comments in `src/api.clvr` are the reference.
 
 ## Numbers
 

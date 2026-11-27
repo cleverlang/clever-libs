@@ -11,7 +11,7 @@ package ssh
 const ST_MAGIC: U64 = 0u64
 const ST_ROLE: U64 = 1u64                        // 0 client, 1 server
 const ST_DEAD: U64 = 2u64                        // 0, or the error that ended the session
-const ST_RX: U64 = 3u64                          // the phases (kex.clv)
+const ST_RX: U64 = 3u64                          // the phases (kex.clvr)
 const ST_TX: U64 = 4u64
 const ST_RX_INIT: U64 = 5u64                     // 1 until the first NEWKEYS of that direction
 const ST_TX_INIT: U64 = 6u64
@@ -41,7 +41,7 @@ const ST_QLEN: U64 = 29u64                       // the length of the peer's sha
 const ST_BYTES: U64 = 30u64                      // bytes under the current keys, both ways
 const ST_NEED: U64 = 31u64                       // the size announced for the next packet, 0 if none
 const ST_REFUSE: U64 = 32u64                     // the peer's number of a channel there is no room for
-const ST_CHAN: U64 = 64u64                       // the channels (auth_chan.clv)
+const ST_CHAN: U64 = 64u64                       // the channels (auth_chan.clvr)
 const ST_MAGIC_V: U64 = 0x7373682d636c7631u64
 
 const PB_VO: U64 = 0u64

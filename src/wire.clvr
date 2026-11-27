@@ -2,7 +2,7 @@ package ssh
 
 // The SSH wire format: RFC 4251 section 5 data types, the identification string (RFC 4253
 // section 4.2) and the binary packet's framing (section 6). The scalar functions here are the
-// ones the laws (laws.clv) speak about and the ones every parser and cipher uses.
+// ones the laws (laws.clvr) speak about and the ones every parser and cipher uses.
 //
 // A position or length result at or above SSH_ERR (2^64 - 256) is an error.
 

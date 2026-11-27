@@ -46,7 +46,7 @@ downloads are pinned by SHA-256.
 - **AES-128-GCM runs on the AES instructions on all three sides.** clever-ssh calls the compiler's AES
   and carry-less multiply intrinsics (AESE/AESMC, PMULL/PMULL2) from C the compiler wrote; russh
   (aws-lc) and OpenSSH (OpenSSL) use hand-written assembly. Until 2026-11-26 Clever had no AES
-  intrinsic and `src/aes.clv` was bitsliced software, 2 to 14 times slower on these rows (the
+  intrinsic and `src/aes.clvr` was bitsliced software, 2 to 14 times slower on these rows (the
   2026-11-25 logs below). Opening checks the tag before decrypting, in two passes; sealing stitches
   GHASH into the counter mode. Built with `-DCLEVER_NO_HW`, or as wasm, the same source runs the
   intrinsics' constant-time reference bodies; those builds are not timed here.
@@ -71,7 +71,7 @@ and end. Runs that miss it are repeated, and every log stays in `bench/results/`
 recorded from the first run on, and that it disqualifies a run was decided before that run's results
 were looked at; the load rule was added after seeing the second run, whose first row took twice as
 long for all three implementations, and before the third. The third met both rules and was the headline until
-the sources of the two ciphers were merged into `src/cipher.clv`, which renamed symbols in `dist/`; runs
+the sources of the two ciphers were merged into `src/cipher.clvr`, which renamed symbols in `dist/`; runs
 after it are of that file. Each log's header names the SHA-256 of the `dist/clever_ssh.c` it timed (the first
 logs' commit ids are from before the local history was tidied). The runs of 2026-11-26 time
 AES-128-GCM on the AES instructions (commit 16c901a); the first two missed the load rule and were

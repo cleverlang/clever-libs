@@ -555,7 +555,7 @@ law comb_recode(d: U64, carry: U64):
     (((d +% carry +% 8u64) >> 4) < 2u64 && ((d +% carry) -% (((d +% carry +% 8u64) >> 4) << 4)) +% 8u64 < 16u64)
   proof by bv
 
-// ---- AES (FIPS 197; aes.clv) --------------------------------------------------------------------
+// ---- AES (FIPS 197; aes.clvr) --------------------------------------------------------------------
 
 // GF(2^8) = GF(2)[x] / (x^8 + x^4 + x^3 + x + 1): times x, and a product by shift-and-add
 private fun gx(a: U64): U64 = ((a << 1) & 255u64) ^ (if ((a & 128u64) != 0u64) { 0x1Bu64 } else { 0u64 })
