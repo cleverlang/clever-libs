@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export clever_tar_is_error
@@ -97,6 +101,9 @@ uint64_t clever_tar_parse_number(const uint8_t *buf, uint64_t buf_len, uint64_t 
  */
 uint64_t clever_tar_parse_pax_record(const uint8_t *buf, uint64_t buf_len, uint64_t off, uint64_t end, uint64_t *out, uint64_t out_len);
 
+#ifdef __cplusplus
+}
+#endif
 
 /* ---- clever-tar: C ABI layouts and constants (src/abi.h, appended by tools/dist.sh) ---- */
 

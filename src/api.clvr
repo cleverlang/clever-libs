@@ -1,5 +1,9 @@
 package tar
 
+public import self.format.*
+public import self.reader.*
+public import self.writer.*
+
 // Public C & WebAssembly ABI for clever-tar.
 // Every export is `@noabort(strict)`: 0 trap sites on C & Wasm, 0 `unsafe`,
 // 0 recursion, and 0 heap allocations.

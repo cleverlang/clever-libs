@@ -1,5 +1,7 @@
 package tar
 
+import self.format.*
+
 // POSIX.1-1988 USTAR + automatic POSIX.1-2001 PAX ('x') tar archive writer.
 // Zero heap allocation: writes directly into caller-provided &mut Bytes.
 

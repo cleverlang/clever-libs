@@ -26,7 +26,7 @@ step() { echo "== $*"; }
 step "1. obligations, proofs, safety & zero traps"
 $C check src/api.clvr > /dev/null
 $C check src/laws.clvr > /dev/null
-unsafe_hits=$(awk '{ sub(/\/\/.*/, ""); if (/\bunsafe\b/) print FILENAME ":" NR ":" $0 }' src/*.clvr || true)
+unsafe_hits=$(awk '{ sub(/\/\/.*/, ""); if (/\bunsafe\b/) print FILENAME ":" NR ":" $0 }' $(find src -name '*.clvr' | sort) || true)
 [[ -z $unsafe_hits ]] || fail "unsafe found in src/: $unsafe_hits"
 
 tools/heavy.sh tools/prove.sh src/laws.clvr "$OUT/laws.proofs.json" > "$OUT/laws_prove.log" 2>&1 \
