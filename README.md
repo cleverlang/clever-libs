@@ -16,7 +16,7 @@ Formally verified, memory-safe, zero-allocation **OCI/Container Archive & POSIX.
     - `TarProofs/PaxFraming.lean` (12 theorems): exact 2-step `paxRecordTotalLen` fixed-point law (`total = decLen(total) + 1 + keyLen + 1 + valLen + 1`), minimum record length `>= 5`, exact encoded byte length & `\n` termination, strict cursor progress.
     - `TarProofs/PathConfinement.lean` (12 theorems): soundness of `isConfinedPath` (non-empty, not starting with `/`, no NUL, no `\`, no `..` component), SIMD fast-path soundness, USTAR `prefix + "/" + name` confinement soundness, and symlink depth-tracking soundness (every target prefix stays at depth `>= 0`).
     - `TarProofs/Padding.lean` (15 theorems): 512-byte alignment, tightness (`n <= paddedSize(n) < n + 512`), idempotence, monotonicity, archive total wire alignment, and entry header+payload+pad slicing roundtrip.
-  - **15 Clever kernel laws** (`src/laws.clv`, SAT-certified `proof by bv` & `proof by decide`) proving error-code bijection, 512-byte padding laws, bit-exact equivalence of the SWAR 8-digit octal decoder `decodeOctal8` against scalar Horner evaluation, signed-byte delta identity, and little-endian magic constants.
+  - **15 Clever kernel laws** (`src/laws.clvr`, SAT-certified `proof by bv` & `proof by decide`) proving error-code bijection, 512-byte padding laws, bit-exact equivalence of the SWAR 8-digit octal decoder `decodeOctal8` against scalar Horner evaluation, signed-byte delta identity, and little-endian magic constants.
 - **ASan/UBSan Differential Fuzzing & Interop Verification.**
   - **67/67 unit, spec, interop & anti-smuggling tests** pass at `-O3 -mcpu=native` and `-O1 -fsanitize=address,undefined`.
   - **255,000-archive ASan/UBSan differential fuzzing** (`tests/c/fuzz_diff.c`): 5,000/5,000 randomized valid USTAR/PAX/GNU archives match **byte-for-byte** (counts + 64-bit metadata digest) against both `libarchive 3.8.11` and Rust `tar 0.4.46`, plus 250,000 mutated/adversarial archives with 0 crashes, 0 ASan/UBSan errors, and 0 confinement violations.
@@ -64,14 +64,14 @@ if (clever_tar_is_error(r)) {
 
 | Path | Description |
 |---|---|
-| `src/constants.clv`, `src/abi.h` | Format constants, error codes, guarded zero-trap loads/stores, 64 B SIMD zero/copy |
-| `src/checksum.clv` | Dual-accumulator SIMD 512-byte header checksum & early-exit zero-block detector |
-| `src/numbers.clv` | Branchless SWAR octal reader/writer, GNU base-256 signed/unsigned decoder, PAX decimal codec |
-| `src/path.clv` | SIMD strict OCI path-confinement validator + symlink depth-tracking & hardlink validation |
-| `src/pax.clv` | POSIX.1-2001 PAX `len key=value\n` parser & writer (`x`/`g` extended headers) |
-| `src/parser.clv` | Streaming cursor (`tarNext`), whole-archive scanner (`tarScanAll`), indexer (`tarIndexAll`) |
-| `src/writer.clv` | POSIX.1-1988 USTAR + automatic prefix-split + automatic PAX `'x'` archive writer |
-| `src/laws.clv`, `src/api.clv` | 15 Clever kernel `proof by bv`/`decide` laws and 13 `@noabort(strict)` exports |
+| `src/constants.clvr`, `src/abi.h` | Format constants, error codes, guarded zero-trap loads/stores, 64 B SIMD zero/copy |
+| `src/checksum.clvr` | Dual-accumulator SIMD 512-byte header checksum & early-exit zero-block detector |
+| `src/numbers.clvr` | Branchless SWAR octal reader/writer, GNU base-256 signed/unsigned decoder, PAX decimal codec |
+| `src/path.clvr` | SIMD strict OCI path-confinement validator + symlink depth-tracking & hardlink validation |
+| `src/pax.clvr` | POSIX.1-2001 PAX `len key=value\n` parser & writer (`x`/`g` extended headers) |
+| `src/parser.clvr` | Streaming cursor (`tarNext`), whole-archive scanner (`tarScanAll`), indexer (`tarIndexAll`) |
+| `src/writer.clvr` | POSIX.1-1988 USTAR + automatic prefix-split + automatic PAX `'x'` archive writer |
+| `src/laws.clvr`, `src/api.clvr` | 15 Clever kernel `proof by bv`/`decide` laws and 13 `@noabort(strict)` exports |
 | `proofs/` | Standalone Lean 4 (`v4.34.0`) proof suite (69 audited theorems + `TarProofs/Audit.lean`) |
 | `dist/` | Drop-in `clever_tar.c`, `clever_tar.h`, `clever_tar.wasm`, `clever_tar.llvm.wasm` |
 | `tests/` | Full verification gate (`tests/run.sh`), C tests (`test_tar.c`), 255k ASan/UBSan fuzzer (`fuzz_diff.c`), Wasm tests |

@@ -1,5 +1,7 @@
 package tar
 
+import self.format.*
+
 // Streaming & batch tar archive parser/validator supporting:
 // - POSIX.1-2001 PAX ('x' per-entry & 'g' global extended headers)
 // - POSIX.1-1988 USTAR (including prefix + "/" + name synthesis)

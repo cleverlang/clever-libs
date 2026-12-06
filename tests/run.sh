@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Full verification gate for clever-tar:
-#  1. Obligations: clever check; 0 `unsafe` in src/; 15 Clever kernel laws (src/laws.clv);
+#  1. Obligations: clever check; 0 `unsafe` in src/; 15 Clever kernel laws (src/laws.clvr);
 #     13/13 @noabort(strict) exports matching tests/noabort.expect; 0 trap sites on BOTH C & Wasm;
 #     69 standalone Lean 4 kernel theorems + Axiom Audit (0 sorry/axiom/admit/native_decide).
 #  2. dist/ reproducibility & trap audit: tools/dist.sh regenerates all 4 dist/ artifacts
@@ -24,25 +24,25 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo "== $*"; }
 
 step "1. obligations, proofs, safety & zero traps"
-$C check src/api.clv > /dev/null
-$C check src/laws.clv > /dev/null
-unsafe_hits=$(awk '{ sub(/\/\/.*/, ""); if (/\bunsafe\b/) print FILENAME ":" NR ":" $0 }' src/*.clv || true)
+$C check src/api.clvr > /dev/null
+$C check src/laws.clvr > /dev/null
+unsafe_hits=$(awk '{ sub(/\/\/.*/, ""); if (/\bunsafe\b/) print FILENAME ":" NR ":" $0 }' $(find src -name '*.clvr' | sort) || true)
 [[ -z $unsafe_hits ]] || fail "unsafe found in src/: $unsafe_hits"
 
-tools/heavy.sh tools/prove.sh src/laws.clv "$OUT/laws.proofs.json" > "$OUT/laws_prove.log" 2>&1 \
-  || { cat "$OUT/laws_prove.log"; fail "clever prove src/laws.clv"; }
-if grep -Eq '^(FAILED|failed|unproven)' "$OUT/laws_prove.log"; then cat "$OUT/laws_prove.log"; fail "unproven law in src/laws.clv"; fi
-echo "   src/laws.clv: $(grep -c '^proven' "$OUT/laws_prove.log") Clever kernel laws proven"
+tools/heavy.sh tools/prove.sh src/laws.clvr "$OUT/laws.proofs.json" > "$OUT/laws_prove.log" 2>&1 \
+  || { cat "$OUT/laws_prove.log"; fail "clever prove src/laws.clvr"; }
+if grep -Eq '^(FAILED|failed|unproven)' "$OUT/laws_prove.log"; then cat "$OUT/laws_prove.log"; fail "unproven law in src/laws.clvr"; fi
+echo "   src/laws.clvr: $(grep -c '^proven' "$OUT/laws_prove.log") Clever kernel laws proven"
 
-tools/heavy.sh tools/prove.sh src/api.clv "$OUT/api.proofs.json" > "$OUT/api_prove.log" 2>&1 \
-  || { cat "$OUT/api_prove.log"; fail "clever prove src/api.clv"; }
+tools/heavy.sh tools/prove.sh src/api.clvr "$OUT/api.proofs.json" > "$OUT/api_prove.log" 2>&1 \
+  || { cat "$OUT/api_prove.log"; fail "clever prove src/api.clvr"; }
 grep '^noabort' "$OUT/api_prove.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - \
   || fail "@noabort obligations differ from tests/noabort.expect"
 echo "   $(wc -l < tests/noabort.expect | tr -d ' ')/13 exports @noabort(strict)"
 
 for target in c wasm; do
-  sites=$(python3 -I tools/sites.py src/api.clv --target "$target" 2>&1 | grep -c '^src/' || true)
-  [[ $sites == 0 ]] || { python3 -I tools/sites.py src/api.clv --target "$target"; fail "trap sites on $target"; }
+  sites=$(python3 -I tools/sites.py src/api.clvr --target "$target" 2>&1 | grep -c '^src/' || true)
+  [[ $sites == 0 ]] || { python3 -I tools/sites.py src/api.clvr --target "$target"; fail "trap sites on $target"; }
 done
 echo "   tools/sites.py: 0 trap sites on both C and Wasm"
 

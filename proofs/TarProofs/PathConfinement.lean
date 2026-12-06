@@ -36,7 +36,7 @@ def splitSlashAux (cur : List UInt8) : List UInt8 → List (List UInt8)
 def splitComponents (p : List UInt8) : List (List UInt8) :=
   splitSlashAux [] p
 
-/-- Strict path confinement predicate (matches `src/path.clv:validatePathSlice` in strict mode). -/
+/-- Strict path confinement predicate (matches `src/path.clvr:validatePathSlice` in strict mode). -/
 def isConfinedPath (p : List UInt8) : Bool :=
   match p with
   | [] => false
@@ -120,7 +120,7 @@ private theorem no_dot_in_components (cur rest : List UInt8)
           · exact hcur x hxc)
         (fun x hx => hrest x (List.mem_cons_of_mem c hx))
 
-/-- SIMD Fast-Path Soundness Theorem (proves `src/path.clv:scanHeaderNameFast` & `validatePathSlice`):
+/-- SIMD Fast-Path Soundness Theorem (proves `src/path.clvr:scanHeaderNameFast` & `validatePathSlice`):
     If a non-empty path does not start with `'/'` and contains no byte in `{0x00, '.', '\\'}`,
     it is GUARANTEED to satisfy `isConfinedPath` without running the component loop! -/
 theorem simd_fast_path_sound (c0 : UInt8) (cs : List UInt8)

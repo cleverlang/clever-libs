@@ -1,5 +1,9 @@
 package tar
 
+import self.format.*
+import self.reader.*
+import self.writer.*
+
 // Clever kernel laws (`clever prove`: SAT-certified `proof by bv` and `proof by decide`, 0 sorry).
 // Complemented by standalone Lean 4 kernel theorems in proofs/TarProofs/.
 
