@@ -28,15 +28,7 @@ fun relevantTable(ws: &mut Bytes, n: U64): U64 {
   letters
 }
 
-inline fun subSet(lo: U64, hi: U64, k: U64, letter: U64): (U64, U64) {
-  if (k < 16u64) {
-    val sh = (4u64 *% k) & 63u64
-    ((lo & ~(15u64 << sh)) | ((letter & 15u64) << sh), hi)
-  } else {
-    val sh = (4u64 *% (k -% 16u64)) & 63u64
-    (lo, (hi & ~(15u64 << sh)) | ((letter & 15u64) << sh))
-  }
-}
+inline fun subSet(lo: U64, hi: U64, k: U64, letter: U64): (U64, U64) = (setLo(lo, k, letter), setHi(hi, k, letter))
 
 inline fun pushNext(ws: &mut Bytes, cnt: U64, lo: U64, hi: U64): U64 {
   if (cnt >= MAXNEXT) { setHdr(ws, H_FULL, 1u64); return cnt }
@@ -126,7 +118,15 @@ fun l33tPass(ws: &mut Bytes, d: &Bytes, n: U64) {
 // Laws -------------------------------------------------------------------------------------
 
 // setting a char's letter changes that char only, and reads back
+fun setLo(lo: U64, k: U64, letter: U64): U64 =
+  if (k < 16u64) { (lo & ~(15u64 << ((4u64 *% k) & 63u64))) | ((letter & 15u64) << ((4u64 *% k) & 63u64)) } else { lo }
+fun setHi(hi: U64, k: U64, letter: U64): U64 =
+  if (k < 16u64) { hi } else { (hi & ~(15u64 << ((4u64 *% (k -% 16u64)) & 63u64))) | ((letter & 15u64) << ((4u64 *% (k -% 16u64)) & 63u64)) }
+fun setGetOk(lo: U64, hi: U64, k: U64, letter: U64, k2: U64): Bool {
+  val lo2 = setLo(lo, k, letter)
+  val hi2 = setHi(hi, k, letter)
+  subGet(lo2, hi2, k2) == (if (k2 == k) { letter } else { subGet(lo, hi, k2) })
+}
 law sub_set_get(lo: U64, hi: U64, k: U64, letter: U64, k2: U64): !(k < 20u64 && k2 < 20u64 && letter < 16u64) ||
-    (subGet(subSet(lo, hi, k, letter).0, subSet(lo, hi, k, letter).1, k2) ==
-      (if (k2 == k) { letter } else { subGet(lo, hi, k2) }))
+    setGetOk(lo, hi, k, letter, k2)
   proof by bv

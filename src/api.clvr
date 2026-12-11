@@ -9,6 +9,9 @@ package passwd
 //   clever_passwd_dict_ok(dict)                   is dict a dictionary from tools/gen.mjs?
 //   clever_passwd_estimate(out, pw, lower, user, dict, ref_year, ws)
 //                                                 0, or an error code (ws.clvr ERR_*)
+//   clever_passwd_dict_build_ws_size(len), clever_passwd_dict_build_bound(len)
+//   clever_passwd_dict_build(dict, text, ws)      the dictionary from the lists' text: its size,
+//                                                 or 2^63 | an error code
 //   clever_passwd_passphrase_bound(n)             the most bytes a passphrase of n words takes
 //   clever_passwd_passphrase(out, rnd, n, list, sep, flags)
 //                                                 its length, or 2^63 | an error code
@@ -86,6 +89,16 @@ export fun clever_passwd_estimate(out: &mut Bytes, pw: &Bytes, lower: &Bytes, us
   writeResult(ws, out, n, g, units > MAXN)
   0u64
 }
+
+// The trie from the lists' text (dist/clever_passwd_lists.txt): its size, or 2^63 | an error
+@noabort(strict)
+export fun clever_passwd_dict_build_ws_size(text_len: U64): U64 = buildWsSize(text_len)
+
+@noabort(strict)
+export fun clever_passwd_dict_build_bound(text_len: U64): U64 = buildOutBound(text_len)
+
+@noabort(strict)
+export fun clever_passwd_dict_build(dict: &mut Bytes, text: &Bytes, ws: &mut Bytes): U64 = buildDict(dict, text, ws)
 
 @noabort(strict)
 export fun clever_passwd_passphrase_bound(n: U32): U64 = passphraseBound(n.toU64())

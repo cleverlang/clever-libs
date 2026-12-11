@@ -1,7 +1,8 @@
 // Generates the package's data from its sources (run from the repository root):
 //
 //   dist/clever_passwd_dict.bin   the six zxcvbn frequency lists as one trie (the format is in
-//                                 docs/DATA.md; src/dict.clvr reads it)
+//                                 src/dict.clvr, which reads it)
+//   dist/clever_passwd_lists.txt  the same lists as text, from which src/build.clvr builds it
 //   src/tables.clvr               the keyboard adjacency graphs, the IEEE double tables
 //                                 (Math.pow and the factorials as V8 computes them, so every
 //                                 guess estimate is bit for bit zxcvbn's) and the two EFF word
@@ -74,6 +75,9 @@ for (let v = 0; v < N; v++) {
 }
 blob.writeUInt32LE(N, wOff + 4 * N); // sentinel: the end of the last node's children
 writeFileSync(join(distDir, "clever_passwd_dict.bin"), blob);
+// the same lists as text (one word a line in rank order, a blank line between lists): what a
+// page downloads; clever_passwd_dict_build turns it into the trie above, byte for byte
+writeFileSync(join(distDir, "clever_passwd_lists.txt"), DICTS.map((d) => freq[d].join("\n")).join("\n\n") + "\n");
 
 // ------------------------------------------------------------------ src/tables.clvr
 const bits = (x) => { const b = Buffer.alloc(8); b.writeDoubleLE(x); return "0x" + b.readBigUInt64LE().toString(16).padStart(16, "0"); };

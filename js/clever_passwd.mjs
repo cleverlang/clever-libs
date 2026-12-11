@@ -2,7 +2,9 @@
 // (dist/clever_passwd.wasm or dist/clever_passwd.direct.wasm) and its dictionary
 // (dist/clever_passwd_dict.bin), plus EFF passphrases from crypto.getRandomValues.
 //
-//   const zx = await createPasswd({ wasm, dict });   // wasm: bytes or a WebAssembly.Module
+//   const zx = await createPasswd({ wasm, lists });  // wasm: bytes or a WebAssembly.Module; lists:
+//                                                    // dist/clever_passwd_lists.txt (or dict:
+//                                                    // dist/clever_passwd_dict.bin, prebuilt)
 //   zx.estimate("Tr0ub4dour&3")                      // { score, guesses, guesses_log10,
 //                                                    //   crack_times_seconds, crack_times_display,
 //                                                    //   feedback, sequence, ... } as zxcvbn's
@@ -53,7 +55,7 @@ const SEQ_NAMES = ["lower", "upper", "digits", "unicode"];
 const MAXN = 256;
 const log10 = (n) => Math.log(n) / Math.log(10); // zxcvbn's own
 
-export async function createPasswd({ wasm, dict, refYear = new Date().getFullYear() }) {
+export async function createPasswd({ wasm, dict, lists, refYear = new Date().getFullYear() }) {
   const mod = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
   const imports = {};
   for (const imp of WebAssembly.Module.imports(mod)) {
@@ -62,16 +64,34 @@ export async function createPasswd({ wasm, dict, refYear = new Date().getFullYea
   }
   const ex = (await WebAssembly.instantiate(mod, imports)).exports;
   const wsSize = Number(ex.clever_passwd_ws_size()), outSize = Number(ex.clever_passwd_out_size());
-  const dictBytes = dict instanceof Uint8Array ? dict : new Uint8Array(dict);
-  // memory: heap base | dict | ws | out | pw (2 * 257) | lower | user (8 KiB) | passphrase out | random
   const al = (x) => Math.ceil(x / 16) * 16;
   const base = al(Number(ex.__heap_base.value));
-  const pDict = base, pWs = al(pDict + dictBytes.length), pOut = al(pWs + wsSize);
+  const grow = (end) => { const need = Math.ceil(end / 65536) - ex.memory.buffer.byteLength / 65536; if (need > 0) ex.memory.grow(need); };
+  // the dictionary: given (dist/clever_passwd_dict.bin), or built here from the lists' text
+  // (dist/clever_passwd_lists.txt, the smaller download), its workspace reused afterwards
+  const pDict = base;
+  let dictSize;
+  if (dict) {
+    const d = dict instanceof Uint8Array ? dict : new Uint8Array(dict);
+    grow(pDict + d.length);
+    new Uint8Array(ex.memory.buffer, pDict, d.length).set(d);
+    dictSize = d.length;
+  } else {
+    const t = typeof lists === "string" ? new TextEncoder().encode(lists) : lists instanceof Uint8Array ? lists : new Uint8Array(lists);
+    const n = BigInt(t.length), bound = Number(ex.clever_passwd_dict_build_bound(n)), bws = Number(ex.clever_passwd_dict_build_ws_size(n));
+    const pBws = al(pDict + bound), pText = al(pBws + bws);
+    grow(pText + t.length);
+    new Uint8Array(ex.memory.buffer, pText, t.length).set(t);
+    const r = BigInt.asUintN(64, ex.clever_passwd_dict_build(pDict, BigInt(bound), pText, n, pBws, BigInt(bws)));
+    if (r >= 1n << 63n) throw new Error(`clever-passwd: the word lists are malformed (error ${r & 0xffn})`);
+    dictSize = Number(r);
+  }
+  // memory: heap base | dict | ws | out | pw (2 * 257) | lower | user (16 KiB) | passphrase out | random
+  const pWs = al(pDict + dictSize), pOut = al(pWs + wsSize);
   const pPw = al(pOut + outSize), pLo = pPw + 1024, pUser = pLo + 1024, pPp = pUser + 16384, pRnd = pPp + 1024, end = pRnd + 1024;
-  const need = Math.ceil(end / 65536) - ex.memory.buffer.byteLength / 65536;
-  if (need > 0) ex.memory.grow(need);
-  new Uint8Array(ex.memory.buffer, pDict, dictBytes.length).set(dictBytes);
-  if (!ex.clever_passwd_dict_ok(pDict, BigInt(dictBytes.length))) throw new Error("clever-passwd: not a clever-passwd dictionary");
+  grow(end);
+  if (!ex.clever_passwd_dict_ok(pDict, BigInt(dictSize))) throw new Error("clever-passwd: not a clever-passwd dictionary");
+  const dictBytes = { length: dictSize };
   const dictLen = BigInt(dictBytes.length), wsLen = BigInt(wsSize), outLen = BigInt(outSize);
 
   // the core's result for password (first 257 units: 256 analysed, one more to flag truncation)
@@ -169,11 +189,11 @@ export async function createPasswd({ wasm, dict, refYear = new Date().getFullYea
   function passphrase({ words = 5, list = "large", sep = "-", caps = false, digit = false } = {}, random = (n) => crypto.getRandomValues(new Uint8Array(n))) {
     const flags = (caps ? 1 : 0) | (digit ? 2 : 0);
     const sepCode = sep === "" ? 256 : sep.charCodeAt(0);
-    if (sep.length > 1 || sepCode > 255) throw new Error("clever-passwd: the separator is one byte or none");
+    if (sep.length > 1 || (sep !== "" && sepCode > 255)) throw new Error("clever-passwd: the separator is one byte or none");
     for (let tries = 0; tries < 8; tries++) {
       const rnd = random(Math.min(1024, words * 4 + 32));
       new Uint8Array(ex.memory.buffer, pRnd, rnd.length).set(rnd);
-      const r = ex.clever_passwd_passphrase(pPp, 1024n, pRnd, BigInt(rnd.length), words, list === "short" ? 1 : 0, sepCode, flags);
+      const r = BigInt.asUintN(64, ex.clever_passwd_passphrase(pPp, 1024n, pRnd, BigInt(rnd.length), words, list === "short" ? 1 : 0, sepCode, flags));
       if (r < (1n << 63n)) return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, pPp, Number(r)));
       if ((r & 0xffn) !== 6n) throw new Error(`clever-passwd: error ${r & 0xffn}`);
     }

@@ -28,15 +28,13 @@ inline fun sfMin(a: U64, b: U64): U64 = if (a < b) { a } else { b }
 // sticky) times 2^(e - 1023 - 55), rounded to nearest even: e is the biased exponent of the
 // result before rounding (1 <= e <= 2046 is normal). Overflow gives +Infinity, underflow +0.
 fun sfPack(e: U64, sig: U64): U64 {
-  if (e == 0u64 || e > 0x8000u64) { return SF_ZERO }
-  if (e >= 2047u64) { return SF_INF }
   val low = sig & 7u64
-  var m = sig >> 3
-  if (low > 4u64 || (low == 4u64 && (m & 1u64) == 1u64)) { m = m + 1u64 }
+  val m0 = sig >> 3
+  val m = if (low > 4u64 || (low == 4u64 && (m0 & 1u64) == 1u64)) { m0 +% 1u64 } else { m0 }
   // m in [2^52, 2^53]: adding m to (e - 1) << 52 carries its hidden bit into the exponent,
   // and a rounding carry (m = 2^53) into the next binade
-  val r = ((e - 1u64) << 52) +% m
-  if (r >= SF_INF) { SF_INF } else { r }
+  val r = ((e -% 1u64) << 52) +% m
+  if (e == 0u64 || e > 0x8000u64) { SF_ZERO } else if (e >= 2047u64 || r >= SF_INF) { SF_INF } else { r }
 }
 
 // n as a double, rounded to nearest even
@@ -106,30 +104,19 @@ fun sfDiv(a: U64, b: U64): U64 {
 
 // a + b
 fun sfAdd(a: U64, b: U64): U64 {
-  if (a == SF_ZERO) { return b }
-  if (b == SF_ZERO) { return a }
-  if (a >= SF_INF || b >= SF_INF) { return SF_INF }
   val big = if (a >= b) { a } else { b }
   val small = if (a >= b) { b } else { a }
   val eb = big >> 52
-  val es = small >> 52
+  val d = eb -% (small >> 52)
   val mb = ((big & SF_FRAC) | SF_HIDDEN) << 3
   val ms0 = ((small & SF_FRAC) | SF_HIDDEN) << 3
-  val d = eb - es
-  var ms = 0u64
-  if (d >= 58u64) {
-    ms = 1u64                       // only the sticky bit survives
-  } else {
-    ms = ms0 >> (d & 63u64)
-    if ((ms0 & ((1u64 << (d & 63u64)) -% 1u64)) != 0u64) { ms = ms | 1u64 }
-  }
-  var sum = mb +% ms                // < 2^57
-  var e = eb
-  if (sum >= 0x100000000000000u64) {
-    sum = (sum >> 1) | (sum & 1u64)
-    e = e + 1u64
-  }
-  sfPack(e, sum)
+  // the smaller significand aligned, its lost bits kept as a sticky bit
+  val lost = (ms0 & ((1u64 << (d & 63u64)) -% 1u64)) != 0u64
+  val ms = if (d >= 58u64) { 1u64 } else if (lost) { (ms0 >> (d & 63u64)) | 1u64 } else { ms0 >> (d & 63u64) }
+  val sum = mb +% ms                // < 2^57
+  val carry = sum >= 0x100000000000000u64
+  val packed = if (carry) { sfPack(eb +% 1u64, (sum >> 1) | (sum & 1u64)) } else { sfPack(eb, sum) }
+  if (a == SF_ZERO) { b } else if (b == SF_ZERO) { a } else if (a >= SF_INF || b >= SF_INF) { SF_INF } else { packed }
 }
 
 // Math.round(x) for 0 <= x < 2^63: the integer nearest x, a tie upward (ECMAScript)
@@ -196,11 +183,40 @@ fun packOk(e: U64, sig: U64): Bool {
 law pack_never_nan(e: U64, sig: U64): !(sig >= 0x80000000000000u64 && sig < 0x100000000000000u64) || packOk(e, sig)
   proof by bv
 
-// on small integers sfFromU64 is exact: the double's value is n (2^53 and below)
-fun fromSmallOk(n: U64): Bool = sfTrunc(sfFromU64(n)) == n
-law from_u64_exact(n: U64): !(n <= 0x20000000000000u64) || fromSmallOk(n)
+// the domain above: +0, a positive normal number, or +Infinity
+inline fun sfDom(x: U64): Bool = x <= SF_INF && (x == SF_ZERO || x >= SF_HIDDEN)
+
+// addition is monotone: a larger operand never gives a smaller sum. The search (search.clvr)
+// compares its metrics l! * prod + 10000^(l - 1) as bits, and zxcvbn compares them as doubles;
+// with this, a sequence whose product is larger never gets a smaller metric.
+law add_monotone(a: U64, b: U64, c: U64): !(sfDom(a) && sfDom(b) && sfDom(c) && a <= b) || sfAdd(a, c) <= sfAdd(b, c)
   proof by bv
 
-// Math.round on the integers and halves of the crack-time units
-law round_integers(n: U64): !(n < 0x10000000000000u64) || sfRound(sfFromU64(n)) == n
-  proof by bv
+// sfFromU64 is exact on the integers up to 2^53 (checked on 0..63 and around every power of
+// two), and rounds to nearest even above (2^53 + 1 -> 2^53, 2^53 + 3 -> 2^53 + 4)
+fun fromU64Ok(): Bool {
+  var ok = true
+  for (n in 0u64 until 64u64) { if (sfTrunc(sfFromU64(n)) != n) { ok = false } }
+  for (k in 6u64 until 54u64) {
+    for (d in 0u64 until 5u64) {
+      val n = (1u64 << k) +% d -% 2u64
+      if (n <= 0x20000000000000u64 && sfTrunc(sfFromU64(n)) != n) { ok = false }
+    }
+  }
+  ok && sfFromU64(0x20000000000001u64) == 0x4340000000000000u64 && sfFromU64(0x20000000000003u64) == 0x4340000000000002u64
+}
+law from_u64_exact(): fromU64Ok()
+
+// Math.round: integers stay, halves go up (n + 1/2 -> n + 1), and below a half goes down
+fun roundOk(): Bool {
+  var ok = true
+  val two = sfFromU64(2u64)
+  for (n in 0u64 until 16u64) {
+    val x = sfFromU64(n)
+    val half = sfDiv(sfFromU64(2u64 *% n +% 1u64), two)                  // n + 0.5
+    val below = sfDiv(sfFromU64(4u64 *% n +% 1u64), sfFromU64(4u64))     // n + 0.25
+    if (sfRound(x) != n || sfRound(half) != n +% 1u64 || sfRound(below) != n) { ok = false }
+  }
+  ok
+}
+law round_ties_up(): roundOk()

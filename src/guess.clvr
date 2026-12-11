@@ -209,7 +209,6 @@ fun bruteAboveFloors(): Bool {
   ok
 }
 law brute_above_floor(): bruteAboveFloors()
-  proof by decide
 
 // nCk on small arguments is the exact binomial coefficient (Pascal's rule, in doubles)
 fun pascalOk(): Bool {
@@ -224,7 +223,6 @@ fun pascalOk(): Bool {
   ok
 }
 law nck_pascal(): pascalOk()
-  proof by decide
 
 // The factorial table is zxcvbn's loop in these doubles: FACT[n] = FACT[n - 1] * n
 fun factOk(): Bool {
@@ -233,7 +231,6 @@ fun factOk(): Bool {
   ok
 }
 law fact_table(): factOk()
-  proof by decide
 
 // The powers of ten that are exact doubles are the integers 10^k (k <= 22)
 fun pow10Ok(): Bool {
@@ -246,4 +243,3 @@ fun pow10Ok(): Bool {
   ok && POW1E4[1] == POW10[4] && POW1E4[2] == POW10[8]
 }
 law pow10_table(): pow10Ok()
-  proof by decide

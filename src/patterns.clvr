@@ -279,42 +279,29 @@ const DATE_MIN_YEAR: U64 = 1000u64
 const DATE_MAX_YEAR: U64 = 2050u64
 
 // map_ints_to_dm: (day, month) from (a, b) or (b, a), or none (0)
-fun intsToDm(a: U64, b: U64): U64 {
-  if (a >= 1u64 && a <= 31u64 && b >= 1u64 && b <= 12u64) { return a | (b << 8) }
-  if (b >= 1u64 && b <= 31u64 && a >= 1u64 && a <= 12u64) { return b | (a << 8) }
-  0u64
-}
+fun intsToDm(a: U64, b: U64): U64 =
+  if (a >= 1u64 && a <= 31u64 && b >= 1u64 && b <= 12u64) { a | (b << 8) }
+  else if (b >= 1u64 && b <= 31u64 && a >= 1u64 && a <= 12u64) { b | (a << 8) }
+  else { 0u64 }
 
 inline fun twoToFour(y: U64): U64 = if (y > 99u64) { y } else if (y > 50u64) { y +% 1900u64 } else { y +% 2000u64 }
+inline fun b2u(x: Bool): U64 = if (x) { 1u64 } else { 0u64 }
+inline fun outOfRange(x: U64): Bool = (x > 99u64 && x < DATE_MIN_YEAR) || x > DATE_MAX_YEAR
+inline fun isYear(x: U64): Bool = x >= DATE_MIN_YEAR && x <= DATE_MAX_YEAR
+inline fun withYear(dm: U64, y: U64): U64 = if (dm != 0u64) { dm | (y << 16) } else { 0u64 }
 
 // map_ints_to_dmy: day | month << 8 | year << 16, or 0 for none
 fun intsToDmy(a: U64, b: U64, c: U64): U64 {
-  if (b > 31u64 || b == 0u64) { return 0u64 }
-  var o12 = 0u64
-  var o31 = 0u64
-  var u1 = 0u64
-  for (t in 0u64 until 3u64) {
-    val x = if (t == 0u64) { a } else if (t == 1u64) { b } else { c }
-    if ((x > 99u64 && x < DATE_MIN_YEAR) || x > DATE_MAX_YEAR) { return 0u64 }
-    if (x > 31u64) { o31 = o31 +% 1u64 }
-    if (x > 12u64) { o12 = o12 +% 1u64 }
-    if (x == 0u64) { u1 = u1 +% 1u64 }
-  }
-  if (o31 >= 2u64 || o12 == 3u64 || u1 >= 2u64) { return 0u64 }
-  // a four-digit year last, then first
-  if (c >= DATE_MIN_YEAR && c <= DATE_MAX_YEAR) {
-    val dm = intsToDm(a, b)
-    return if (dm != 0u64) { dm | (c << 16) } else { 0u64 }
-  }
-  if (a >= DATE_MIN_YEAR && a <= DATE_MAX_YEAR) {
-    val dm = intsToDm(b, c)
-    return if (dm != 0u64) { dm | (a << 16) } else { 0u64 }
-  }
+  val o31 = b2u(a > 31u64) +% b2u(b > 31u64) +% b2u(c > 31u64)
+  val o12 = b2u(a > 12u64) +% b2u(b > 12u64) +% b2u(c > 12u64)
+  val u1 = b2u(a == 0u64) +% b2u(b == 0u64) +% b2u(c == 0u64)
   val dm1 = intsToDm(a, b)
-  if (dm1 != 0u64) { return dm1 | (twoToFour(c) << 16) }
   val dm2 = intsToDm(b, c)
-  if (dm2 != 0u64) { return dm2 | (twoToFour(a) << 16) }
-  0u64
+  if (b > 31u64 || b == 0u64 || outOfRange(a) || outOfRange(b) || outOfRange(c) || o31 >= 2u64 || o12 == 3u64 || u1 >= 2u64) { 0u64 }
+  else if (isYear(c)) { withYear(dm1, c) }          // a four-digit year last
+  else if (isYear(a)) { withYear(dm2, a) }          // then first
+  else if (dm1 != 0u64) { withYear(dm1, twoToFour(c)) }
+  else { withYear(dm2, twoToFour(a)) }
 }
 
 // the integer value of the digits [a, b)

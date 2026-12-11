@@ -5,9 +5,10 @@
 // surrogate pairs, line terminators), passphrases, and user inputs. Every field of zxcvbn's
 // result is compared; the expected values are zxcvbn's, never this package's.
 //
-//   node tests/diff.mjs WASM N [SEED] [--report]
+//   node tests/diff.mjs WASM N [SEED]
+// With COMMON=K in the environment the first K cases are zxcvbn's top K passwords verbatim.
 // Exit status 1 on any difference. The score agreement rate is printed.
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,13 +93,20 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 let scoreSame = 0, diffs = 0, logMax = 0, n = 0, maxLen = 0;
 const seen = new Set();
 const fails = [];
+const cases = []; // for tests/c/estimate.c: UTF-16LE hex, zxcvbn's guesses (bits), score
+const caseOut = process.env.CASES_OUT;
+const COMMON = Number(process.env.COMMON || 0);
 for (let t = 0; t < N; t++) {
-  let pw = gen();
-  if (seen.has(pw) && rnd() < 0.9) pw = gen() + gen();
+  let pw = t < COMMON ? freq.passwords[t] : gen();
+  if (t >= COMMON && seen.has(pw) && rnd() < 0.9) pw = gen() + gen();
   seen.add(pw);
   maxLen = Math.max(maxLen, pw.length);
-  const user = rnd() < 0.05 ? Array.from({ length: 1 + ri(4) }, () => pick([word(), pw.slice(0, 1 + ri(6)), year(), ri(100), true])) : [];
+  const user = t >= COMMON && rnd() < 0.05 ? Array.from({ length: 1 + ri(4) }, () => pick([word(), pw.slice(0, 1 + ri(6)), year(), ri(100), true])) : [];
   const want = zxcvbn(pw, user), got = zx.estimate(pw, user);
+  if (caseOut && !user.length && pw.length <= 256) {
+    const b = Buffer.alloc(8); b.writeDoubleLE(want.guesses);
+    cases.push(`${Buffer.from(pw, "utf16le").toString("hex") || "-"} ${b.readBigUInt64LE().toString(16)} ${want.score}`);
+  }
   n++;
   if (got.score === want.score) scoreSame++;
   const coreLog = got.raw;
@@ -124,5 +132,6 @@ for (let t = 0; t < N; t++) {
   if (why.length) { diffs++; if (fails.length < 25) fails.push(`${JSON.stringify(pw)} ${JSON.stringify(user)}: ${why.join("; ")}`); }
 }
 for (const f of fails) console.log("DIFF " + f);
+if (caseOut) writeFileSync(caseOut, cases.join("\n") + "\n");
 console.log(`diff: ${n} passwords (longest ${maxLen} units), ${n - diffs} identical in every field, ${diffs} differing; score agreement ${(100 * scoreSame / n).toFixed(3)}%`);
 process.exit(diffs ? 1 : 0);

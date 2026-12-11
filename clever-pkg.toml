@@ -1,0 +1,7 @@
+[package]
+name = "passwd"
+[registry]
+name = "passwd"
+version = "0.1.0"
+description = "zxcvbn-compatible password strength estimate (bit-identical to zxcvbn 4.4.2) and unbiased EFF passphrases in pure CleverLang"
+keywords = ["password", "zxcvbn", "strength", "passphrase", "diceware", "security"]
