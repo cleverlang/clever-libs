@@ -60,7 +60,7 @@ fun encodeWsSize(q: U64): U64 {
 // need be (4 header bytes and its bytes), the stream header and the final empty block.
 fun encodeBound(n: U64): U64 {
   if (n >= 0x1000000000000u64) { return 0u64 }
-  n + ((n >> 18) + 1u64) * 4u64 + 8u64
+  n +% ((n >> 18) +% 1u64) *% 4u64 +% 8u64
 }
 
 inline fun ew32(ew: &Bytes, at: U64): U64 = ld32(ew, at)
@@ -151,6 +151,30 @@ fun distSymbol(d: U64): U64 {
   val extra = v -% ((2u64 + prefix) << nbits)
   (sym & 255u64) | ((extra & 0xFFFFFFFFu64) << 8) | ((nbits & 31u64) << 40)
 }
+
+// The distance a distance symbol >= 16 and its extra bits stand for (NPOSTFIX = NDIRECT =
+// 0): the decoder's formula (RFC 7932 §4, decodeCommands), stated here for the laws.
+fun distOfSymbol(sym: U64, extra: U64): U64 {
+  val h = (sym -% 16u64) & 63u64
+  val nbits = (1u64 + (h >> 1)) & 31u64
+  val offset = ((2u64 + (h & 1u64)) << nbits) -% 4u64
+  offset +% extra +% 1u64
+}
+
+law log2_floor_brackets(x: U64): !(x >= 1u64 && x < 0x4000000000000000u64) ||
+    ((1u64 << log2Floor(x)) <= x && x < (2u64 << log2Floor(x)))
+  proof by bv
+
+// every distance the encoder writes decodes to itself, its extra bits fitting their count
+law dist_symbol_roundtrip(d: U64): !(d >= 1u64 && d < 0x1000000u64) ||
+    ((distSymbol(d) & 255u64) >= 16u64 && (distSymbol(d) & 255u64) < 64u64 &&
+     ((distSymbol(d) >> 8) & 0xFFFFFFFFu64) < (1u64 << ((distSymbol(d) >> 40) & 31u64)) &&
+     ((distSymbol(d) >> 40) & 31u64) == 1u64 +% ((((distSymbol(d) & 255u64) -% 16u64) >> 1)) &&
+     distOfSymbol(distSymbol(d) & 255u64, (distSymbol(d) >> 8) & 0xFFFFFFFFu64) == d)
+  proof by bv
+
+law encode_bound_covers(n: U64): !(n < 0x10000000000u64) || encodeBound(n) >= n +% 8u64
+  proof by bv
 
 // ---------------------------------------------------------------- storing a prefix code
 

@@ -1,7 +1,8 @@
 // The encoder against the reference: every input encoded by Clever at qualities 0..4 and a
 // set of windows, decoded by libbrotlidec (and by Clever) to the input, within
 // clever_brotli_encode_bound; the size next to libbrotlienc's at the same quality. One
-// byte less of destination than the stream needs fails with ERR_DST_TOO_SMALL.
+// byte less of destination than the stream needs fails with ERR_DST_TOO_SMALL, and the
+// stream does not depend on what the workspace held.
 //   echeck [-v] FILE...
 #include <brotli/encode.h>
 #include <brotli/decode.h>
@@ -47,6 +48,12 @@ int main(int argc, char **argv) {
           if (!clever_brotli_is_error(r2) || clever_brotli_error_code(r2) != 1) { printf("FAIL %s q%d w%d: one byte short gives %llu\n", argv[a], q, lg, (unsigned long long)r2); fails++; }
         }
         if (wi == 2) {
+          // the same stream whatever the workspace held
+          unsigned char *e2 = malloc(r + 16);
+          memset(ws, 0x5A ^ q, wsn);
+          uint64_t r3 = clever_brotli_encode(e2, r, src, n, q, lg, ws, wsn);
+          if (r3 != r || memcmp(e2, enc, r)) { printf("FAIL %s q%d w%d: the stream depends on the workspace's contents\n", argv[a], q, lg); fails++; }
+          free(e2);
           size_t rn = BrotliEncoderMaxCompressedSize(n) + 1024;
           BrotliEncoderCompress(q, lg, BROTLI_MODE_GENERIC, n, src, &rn, renc);
           ours[q] += r; refs[q] += rn;

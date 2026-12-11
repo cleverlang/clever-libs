@@ -203,16 +203,18 @@ fun copyMatch(dst: &mut Bytes, op: U64, dist: U64, len: U64) {
 // The literal tree of each context of the current literal block type, to W_CTXOFF: 1 when
 // they are all the same tree (the block type's literals need no context), else 0.
 fun prepLiterals(ws: &mut Bytes): U64 {
-  if (ws.len < WS_SIZE) { return 0u64 }
+  // no `ws.len < WS_SIZE` early return here: with it the guards below are provably true
+  // and strict translation validation rejects the function (docs/COMPILER_ISSUES.md, 1)
   val bt = stGet(ws, S_BT) & 255u64
-  val first = ld8(ws, W_CMAPL + bt * 64u64)
-  var same = 1u64
+  val m = W_CMAPL + (bt << 6)
+  val first = ld8(ws, m)
+  var diff = 0u64
   for (i in 0u64 until 64u64) {
-    val t = ld8(ws, W_CMAPL + bt * 64u64 + i) & 255u64
-    if (t != first) { same = 0u64 }
-    st32(ws, W_CTXOFF + i * 4u64, ld32(ws, W_LOFF + t * 4u64))
+    val t = ld8(ws, m + i) & 255u64
+    diff = diff | (t ^ first)
+    st32(ws, W_CTXOFF + (i << 2), ld32(ws, W_LOFF + (t << 2)))
   }
-  same
+  if (diff == 0u64) { 1u64 } else { 0u64 }
 }
 
 // The commands of a compressed meta-block of mlen bytes whose prelude is in the workspace:
