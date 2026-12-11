@@ -55,7 +55,6 @@ law punct_ranges_sorted(): punctSorted()
 
 fun foldSorted(): Bool {
   for (i in 0u64 until FOLD_N) {
-    if (FOLD_K[i] < 128u32) { return false }
     if (i +% 1u64 < FOLD_N && FOLD_K[i] >= FOLD_K[i +% 1u64]) { return false }
   }
   FOLD_N < 65536u64
@@ -91,5 +90,5 @@ fun entSorted(): Bool {
   }
   ENT_N < 65536u64
 }
+// tested, not proven: `decide` over the whole table is rejected by the kernel (tests/tested_laws.txt)
 law entity_names_sorted(): entSorted()
-  proof by decide

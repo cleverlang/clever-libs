@@ -90,7 +90,9 @@ docs/DESIGN.md describes the design, where it deviates from commonmark.js, and w
 `tests/run.sh` is the gate. It covers obligations and proofs, both wasm builds, the CommonMark
 spec against commonmark.js, the GFM spec, differential fuzzing, safe mode, pathological
 inputs, the buffer contract, native C under ASan/UBSan, and a check that dist/ is current.
-See the header of tests/run.sh. `tools/dist.sh` regenerates dist/.
+See the header of tests/run.sh. `tools/dist.sh` regenerates dist/. The gate takes the host lock
+for its proofs and timing steps; to hold it for the whole run:
+`$CLEVERLANG/tools/heavy.sh bash -c 'cd /path/to/clever-markdown && IN_HEAVY=1 tests/run.sh'`.
 
 Reference: commonmark@0.31.2 and commonmark-spec@0.31.2 from npm (in
 `$RIVALS`, default /Users/betterclever/projects/clever/bench-clevertools/rivals/node_modules).
