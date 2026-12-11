@@ -17,7 +17,7 @@ fun decodeStream(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 {
   if (isError(mb)) { return mb }
   stSet(ws, S_MAXBACK, mb)
   // every meta-block consumes at least 2 bits
-  for (it in 0u64 until src.len * 4u64 + 4u64) {
+  for (it in 0u64 until src.len *% 4u64 +% 64u64) {
     val h = readMetaHeader(src, ws)
     if (isError(h)) { return h }
     val o = overrun(ws)

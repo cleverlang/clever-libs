@@ -8,10 +8,10 @@ package brotli
 fun readWindow(src: &Bytes, ws: &mut Bytes): U64 {
   if (brBits(src, ws, 1u64) == 0u64) { return (1u64 << 16) - 16u64 }
   val n = brBits(src, ws, 3u64)
-  if (n != 0u64) { return (1u64 << (17u64 + n)) - 16u64 }
+  if (n != 0u64) { return (1u64 << (17u64 + (n & 7u64))) - 16u64 }
   val m = brBits(src, ws, 3u64)
   if (m == 1u64) { return perr(ERR_WINDOW_BITS) }
-  if (m != 0u64) { return (1u64 << (8u64 + m)) - 16u64 }
+  if (m != 0u64) { return (1u64 << (8u64 + (m & 7u64))) - 16u64 }
   (1u64 << 17) - 16u64
 }
 
@@ -38,10 +38,10 @@ fun readMetaHeader(src: &Bytes, ws: &mut Bytes): U64 {
       }
     }
     stSet(ws, S_KIND, K_METADATA)
-    stSet(ws, S_MLEN, if (nbytes == 0u64) { 0u64 } else { len + 1u64 })
+    stSet(ws, S_MLEN, if (nbytes == 0u64) { 0u64 } else { len +% 1u64 })
     return 0u64
   }
-  val nibbles = mn + 4u64
+  val nibbles = (mn & 3u64) + 4u64
   var len = 0u64
   for (i in 0u64 until 6u64) {
     if (i < nibbles) {
@@ -50,7 +50,7 @@ fun readMetaHeader(src: &Bytes, ws: &mut Bytes): U64 {
       len = len | (v << (i * 4u64))
     }
   }
-  stSet(ws, S_MLEN, len + 1u64)
+  stSet(ws, S_MLEN, len +% 1u64)
   if (last == 0u64 && brBits(src, ws, 1u64) == 1u64) { stSet(ws, S_KIND, K_UNCOMPRESSED) }
   else { stSet(ws, S_KIND, K_COMPRESSED) }
   0u64
@@ -61,13 +61,13 @@ fun readVarLen8(src: &Bytes, ws: &mut Bytes): U64 {
   if (brBits(src, ws, 1u64) == 0u64) { return 0u64 }
   val n = brBits(src, ws, 3u64)
   if (n == 0u64) { return 1u64 }
-  (1u64 << n) + brBits(src, ws, n)
+  (1u64 << (n & 7u64)) +% brBits(src, ws, n)
 }
 
 // A block count in the block count code of category cat (§6).
 fun readBlockLen(src: &Bytes, ws: &mut Bytes, cat: U64): U64 {
   val code = rdSym(src, ws, W_BL + (cat % 3u64) * 804u64) % 26u64
-  BLEN_BASE[code].toU64() + brBits(src, ws, BLEN_EXTRA[code].toU64())
+  BLEN_BASE[code].toU64() +% brBits(src, ws, BLEN_EXTRA[code].toU64())
 }
 
 // A block switch command of category cat (§6): the new block type and count into the state.
@@ -82,7 +82,7 @@ fun blockSwitch(src: &Bytes, ws: &mut Bytes, cat0: U64) {
   val len = readBlockLen(src, ws, cat)
   val cur = stGet(ws, S_BT + cat)
   val prev = stGet(ws, S_BTP + cat)
-  var t = if (sym == 0u64) { prev } else if (sym == 1u64) { cur + 1u64 } else { sym - 2u64 }
+  var t = if (sym == 0u64) { prev } else if (sym == 1u64) { cur +% 1u64 } else { sym -% 2u64 }
   if (t >= n) { t = t - n }
   stSet(ws, S_BTP + cat, cur)
   stSet(ws, S_BT + cat, t & 255u64)
@@ -92,7 +92,7 @@ fun blockSwitch(src: &Bytes, ws: &mut Bytes, cat0: U64) {
 // The block types and first block count of the three categories.
 fun readBlockTypes(src: &Bytes, ws: &mut Bytes): U64 {
   for (cat in 0u64 until 3u64) {
-    val n = readVarLen8(src, ws) + 1u64
+    val n = (readVarLen8(src, ws) +% 1u64) & 511u64
     stSet(ws, S_NBLT + cat, n)
     stSet(ws, S_BT + cat, 0u64)
     stSet(ws, S_BTP + cat, 1u64)
@@ -115,14 +115,14 @@ fun readBlockTypes(src: &Bytes, ws: &mut Bytes): U64 {
 // A context map of `size` entries at ws[at..] (§7.3): the number of trees, or an error.
 fun readContextMap(src: &Bytes, ws: &mut Bytes, size: U64, at: U64): U64 {
   if (size > 16384u64 || at > ws.len || size > ws.len - at) { return perr(ERR_ARGUMENT) }
-  val ntrees = readVarLen8(src, ws) + 1u64
+  val ntrees = (readVarLen8(src, ws) +% 1u64) & 511u64
   if (ntrees < 2u64) {
     for (i in 0u64 until size) { st8(ws, at + i, 0u64) }
     return ntrees
   }
   var rlemax = 0u64
-  if (brBits(src, ws, 1u64) == 1u64) { rlemax = brBits(src, ws, 4u64) + 1u64 }
-  val alpha = ntrees + rlemax
+  if (brBits(src, ws, 1u64) == 1u64) { rlemax = (brBits(src, ws, 4u64) & 15u64) + 1u64 }
+  val alpha = ntrees +% rlemax
   val r = readCode(src, ws, alpha, alpha, W_CMT, CM_TREE_MAX)
   if (isError(r)) { return r }
   var i = 0u64
@@ -136,9 +136,9 @@ fun readContextMap(src: &Bytes, ws: &mut Bytes, size: U64, at: U64): U64 {
       st8(ws, at + i, code - rlemax)
       i = i + 1u64
     } else {
-      val reps = (1u64 << (code & 31u64)) + brBits(src, ws, code & 31u64)
+      val reps = (1u64 << (code & 31u64)) +% brBits(src, ws, code & 31u64)
       if (reps > size - i) { return perr(ERR_CONTEXT_MAP_REPEAT) }
-      for (j in 0u64 until reps) { st8(ws, at + i + j, 0u64) }
+      for (j in 0u64 until reps) { st8(ws, at +% i +% j, 0u64) }
       i = i + reps
     }
     val o = overrun(ws)
@@ -153,16 +153,16 @@ fun inverseMtf(ws: &mut Bytes, size: U64, at: U64) {
   if (ws.len < WS_SIZE) { return }
   for (i in 0u64 until 256u64) { ws[W_MTF + i] = i.truncU8() }
   for (i in 0u64 until size) {
-    val x = ld8(ws, at + i) & 255u64
+    val x = ld8(ws, at +% i) & 255u64
     val v = ws[W_MTF + x]
     var k = x
     for (it in 0u64 until 256u64) {
       if (k == 0u64) { break }
-      ws[W_MTF + k] = ws[W_MTF + k - 1u64]
+      ws[W_MTF + (k & 255u64)] = ws[W_MTF + ((k -% 1u64) & 255u64)]
       k = k - 1u64
     }
     ws[W_MTF] = v
-    st8(ws, at + i, v.toU64())
+    st8(ws, at +% i, v.toU64())
   }
 }
 
@@ -172,11 +172,11 @@ fun readTreeGroup(src: &Bytes, ws: &mut Bytes, ntrees: U64, alpha: U64, region: 
   var cursor = 0u64
   for (i in 0u64 until 256u64) {
     if (i >= ntrees) { break }
-    if (cursor > mask + 1u64 - treeMax) { return perr(ERR_INTERNAL) }
-    val r = readCode(src, ws, alpha, alpha, region + cursor * 2u64, treeMax)
+    if (cursor > mask || mask - cursor < treeMax) { return perr(ERR_INTERNAL) }
+    val r = readCode(src, ws, alpha, alpha, region +% cursor *% 2u64, treeMax)
     if (isError(r)) { return r }
-    st32(ws, offs + i * 4u64, cursor)
-    cursor = cursor + r
+    st32(ws, offs +% i *% 4u64, cursor)
+    cursor = cursor +% r
     val o = overrun(ws)
     if (o != 0u64) { return o }
   }
@@ -188,7 +188,7 @@ fun readPrelude(src: &Bytes, ws: &mut Bytes): U64 {
   val r = readBlockTypes(src, ws)
   if (isError(r)) { return r }
   val npost = brBits(src, ws, 2u64)
-  val ndirect = brBits(src, ws, 4u64) << npost
+  val ndirect = (brBits(src, ws, 4u64) & 15u64) << (npost & 3u64)
   stSet(ws, S_NPOST, npost)
   stSet(ws, S_NDIRECT, ndirect)
   val nl = stGet(ws, S_NBLT) & 511u64
@@ -203,7 +203,7 @@ fun readPrelude(src: &Bytes, ws: &mut Bytes): U64 {
   val nd = stGet(ws, S_NBLT + 2u64) & 511u64
   val ntd = readContextMap(src, ws, nd * 4u64, W_CMAPD)
   if (isError(ntd)) { return ntd }
-  val dalpha = 16u64 + ndirect + (48u64 << npost)
+  val dalpha = 16u64 +% ndirect +% (48u64 << (npost & 3u64))
   stSet(ws, S_DALPHA, dalpha)
   val nc = stGet(ws, S_NBLT + 1u64) & 511u64
   val g1 = readTreeGroup(src, ws, ntl, 256u64, W_LIT, LIT_MASK, W_LOFF, LIT_TREE_MAX)

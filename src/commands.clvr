@@ -33,12 +33,32 @@ fun refillSlow(src: &Bytes, bb0: U64, nb0: U64, ip0: U64, over0: U64): (U64, U64
 // The symbol and bits used (sym << 8 | used) of the next codeword in the tree whose first
 // entry is `tab` in the region at `region` (entry index mask `mask`), from the bit buffer bb
 // (at least 15 valid bits).
-inline fun hdec(ws: &Bytes, region: U64, mask: U64, tab: U64, bb: U64): U64 {
+inline fun hdecLit(ws: &Bytes, tab: U64, bb: U64): U64 {
   if (ws.len < WS_SIZE) { return 0u64 }
-  val e = ws.loadLe16(region + ((tab +% (bb & 255u64)) & mask) * 2u64).toU64()
+  val e = ws.loadLe16(W_LIT + ((tab +% (bb & 255u64)) & LIT_MASK) * 2u64).toU64()
   if ((e & 15u64) > 8u64) {
     val sub = (bb >> 8) & ((1u64 << ((e & 15u64) - 8u64)) -% 1u64)
-    val e2 = ws.loadLe16(region + ((tab +% (e >> 4) +% sub) & mask) * 2u64).toU64()
+    val e2 = ws.loadLe16(W_LIT + ((tab +% (e >> 4) +% sub) & LIT_MASK) * 2u64).toU64()
+    ((e2 >> 4) << 8) | (8u64 + (e2 & 15u64))
+  } else { ((e >> 4) << 8) | (e & 15u64) }
+}
+
+inline fun hdecCmd(ws: &Bytes, tab: U64, bb: U64): U64 {
+  if (ws.len < WS_SIZE) { return 0u64 }
+  val e = ws.loadLe16(W_CMD + ((tab +% (bb & 255u64)) & CMD_MASK) * 2u64).toU64()
+  if ((e & 15u64) > 8u64) {
+    val sub = (bb >> 8) & ((1u64 << ((e & 15u64) - 8u64)) -% 1u64)
+    val e2 = ws.loadLe16(W_CMD + ((tab +% (e >> 4) +% sub) & CMD_MASK) * 2u64).toU64()
+    ((e2 >> 4) << 8) | (8u64 + (e2 & 15u64))
+  } else { ((e >> 4) << 8) | (e & 15u64) }
+}
+
+inline fun hdecDist(ws: &Bytes, tab: U64, bb: U64): U64 {
+  if (ws.len < WS_SIZE) { return 0u64 }
+  val e = ws.loadLe16(W_DIST + ((tab +% (bb & 255u64)) & DIST_MASK) * 2u64).toU64()
+  if ((e & 15u64) > 8u64) {
+    val sub = (bb >> 8) & ((1u64 << ((e & 15u64) - 8u64)) -% 1u64)
+    val e2 = ws.loadLe16(W_DIST + ((tab +% (e >> 4) +% sub) & DIST_MASK) * 2u64).toU64()
     ((e2 >> 4) << 8) | (8u64 + (e2 & 15u64))
   } else { ((e >> 4) << 8) | (e & 15u64) }
 }
@@ -56,10 +76,10 @@ fun dictWord(dst: &mut Bytes, ws: &mut Bytes, op: U64, end: U64, wid: U64, len: 
   if (len < 4u64 || len > 24u64) { return perr(ERR_DICTIONARY) }
   if (ws.len < WS_SIZE || end > dst.len || op > end) { return perr(ERR_ARGUMENT) }
   val nd = DICT_NDBITS[len].toU64()
-  val idx = wid & ((1u64 << nd) -% 1u64)
-  val t = wid >> nd
+  val idx = wid & ((1u64 << (nd & 15u64)) -% 1u64)
+  val t = wid >> (nd & 15u64)
   if (t >= 121u64) { return perr(ERR_TRANSFORM) }
-  val off = DICT_OFFSET[len].toU64() + idx * len
+  val off = DICT_OFFSET[len].toU64() +% (idx & 2047u64) *% len
   // prefix
   val pl = TR_PRELEN[t].toU64() & 7u64
   for (i in 0u64 until 8u64) { if (i < pl) { ws[W_WORD + i] = TR_PRE[t * 8u64 + i] } }
@@ -74,26 +94,26 @@ fun dictWord(dst: &mut Bytes, ws: &mut Bytes, op: U64, end: U64, wid: U64, len: 
   }
   for (i in 0u64 until 24u64) {
     if (i < wl) {
-      val at = off + skip + i
-      ws[W_WORD + w + i] = if (at < DICT_SIZE) { DICT[at] } else { 0u8 }
+      val at = off +% skip +% i
+      st8(ws, W_WORD +% w +% i, if (at < DICT_SIZE) { DICT[at].toU64() } else { 0u64 })
     }
   }
   // uppercasing (the reference decoder's ToUpperCase, bytes past the word included)
-  if (ty == 10u64 && wl > 0u64) { upperOne(ws, W_WORD + w) }
+  if (ty == 10u64 && wl > 0u64) { upperOne(ws, W_WORD +% w) }
   else if (ty == 11u64) {
     var k = 0u64
     for (it in 0u64 until 24u64) {
       if (k >= wl) { break }
-      k = k + upperOne(ws, W_WORD + w + k)
+      k = k +% upperOne(ws, W_WORD +% w +% k)
     }
   }
-  w = w + wl
+  w = (w +% wl) & 63u64
   val sl = TR_SUFLEN[t].toU64() & 15u64
-  for (i in 0u64 until 8u64) { if (i < sl) { ws[W_WORD + w + i] = TR_SUF[t * 8u64 + i] } }
-  w = w + sl
+  for (i in 0u64 until 8u64) { if (i < sl) { st8(ws, W_WORD +% w +% i, TR_SUF[t * 8u64 + i].toU64()) } }
+  w = (w +% sl) & 63u64
   if (w > end - op) { return perr(ERR_BLOCK_LENGTH) }
   for (i in 0u64 until 40u64) {
-    if (i < w) { dst[op + i] = ws[W_WORD + i] }
+    if (i < w && op + i < dst.len) { dst[op + i] = ld8(ws, W_WORD + i).truncU8() }
   }
   op + w
 }
@@ -160,7 +180,7 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
   var cmdTab = ld32(ws, W_COFF + (stGet(ws, S_BT + 1u64) & 255u64) * 4u64)
   var dcmapBase = W_CMAPD + (stGet(ws, S_BT + 2u64) & 255u64) * 4u64
   var status = 0u64
-  for (it in 0u64 until mlen + 1u64) {
+  for (it in 0u64 until mlen +% 1u64) {
     if (op >= end) { break }
     val (b1, n1, i1, o1) = refill(src, bb, nb, ip, over)
     bb = b1
@@ -184,7 +204,7 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
       over = o2
     }
     blen1 = blen1 -% 1u64
-    val cs = hdec(ws, W_CMD, CMD_MASK, cmdTab, bb)
+    val cs = hdecCmd(ws, cmdTab, bb)
     bb = bb >> (cs & 15u64)
     nb = (nb -% (cs & 15u64)) & 63u64
     val lut = CMD_LUT[(cs >> 8) % 704u64]
@@ -231,10 +251,10 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
         ip = i5
         over = o5
       }
-      val ctx = CTX_LUT[(lutBase + p1) & 2047u64].toU64() | CTX_LUT[(lutBase + 256u64 + p2) & 2047u64].toU64()
-      val tree = ld8(ws, cmapBase + ctx)
-      val tab = ld32(ws, W_LOFF + tree * 4u64)
-      val ls = hdec(ws, W_LIT, LIT_MASK, tab, bb)
+      val ctx = CTX_LUT[(lutBase +% p1) & 2047u64].toU64() | CTX_LUT[(lutBase +% 256u64 +% p2) & 2047u64].toU64()
+      val tree = ld8(ws, cmapBase +% ctx)
+      val tab = ld32(ws, W_LOFF +% tree *% 4u64)
+      val ls = hdecLit(ws, tab, bb)
       bb = bb >> (ls & 15u64)
       nb = (nb -% (ls & 15u64)) & 63u64
       val lit = (ls >> 8) & 255u64
@@ -265,10 +285,10 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
       nb = n6
       ip = i6
       over = o6
-      val dctx = if (cpLen > 4u64) { 3u64 } else { cpLen - 2u64 }
-      val dtree = ld8(ws, dcmapBase + dctx)
-      val dtab = ld32(ws, W_DOFF + dtree * 4u64)
-      val ds = hdec(ws, W_DIST, DIST_MASK, dtab, bb)
+      val dctx = if (cpLen > 4u64) { 3u64 } else { (cpLen -% 2u64) & 3u64 }
+      val dtree = ld8(ws, dcmapBase +% dctx)
+      val dtab = ld32(ws, W_DOFF +% dtree *% 4u64)
+      val ds = hdecDist(ws, dtab, bb)
       bb = bb >> (ds & 15u64)
       nb = (nb -% (ds & 15u64)) & 63u64
       val dcode = (ds >> 8) & 1023u64
@@ -279,20 +299,20 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
       else if (dcode == 3u64) { dist = d4 }
       else if (dcode < 16u64) {
         val base = if (dcode < 10u64) { d1 } else { d2 }
-        val kk = (dcode - 4u64) % 6u64
+        val kk = (dcode -% 4u64) % 6u64
         val delta = 1u64 + (kk >> 1)
-        if ((kk & 1u64) == 1u64) { dist = base + delta }
+        if ((kk & 1u64) == 1u64) { dist = base +% delta }
         else {
           if (base <= delta) { status = perr(ERR_DISTANCE); break }
           dist = base - delta
         }
       } else if (dcode < 16u64 + ndirect) { dist = dcode - 15u64 }
       else {
-        val x = dcode - ndirect - 16u64
+        val x = (dcode -% ndirect -% 16u64) & 1023u64
         val postfix = x & ((1u64 << npost) - 1u64)
         val h = (x >> npost) & 63u64
         val nbits = (1u64 + (h >> 1)) & 31u64
-        val offset = ((2u64 + (h & 1u64)) << nbits) - 4u64
+        val offset = ((2u64 + (h & 1u64)) << nbits) -% 4u64
         val (b7, n7, i7, o7) = refill(src, bb, nb, ip, over)
         bb = b7
         nb = n7
@@ -301,7 +321,7 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
         val extra = bb & ((1u64 << nbits) -% 1u64)
         bb = bb >> nbits
         nb = (nb -% nbits) & 63u64
-        dist = ((offset + extra) << npost) + postfix + ndirect + 1u64
+        dist = (((offset +% extra) & 0xFFFFFFFFu64) << npost) +% postfix +% ndirect +% 1u64
       }
     }
     val maxDist = if (op < maxBack) { op } else { maxBack }
