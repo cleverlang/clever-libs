@@ -49,17 +49,17 @@ fun outNum(ot: &mut Buf<U64>, order: &mut Buf<U64>, g: U64): U64 {
 
 // token d[s, e) after a space when both sides are regular characters
 fun putTok(o: &mut Buf<U8>, d: &Bytes, s: U64, e: U64) {
-  if (o.len > 0u64 && isReg(at(d, s)) && isReg(o[o.len - 1u64].toU64())) { o.push(32u8) }
+  if (o.len > 0u64 && isReg(at(d, s)) && isReg(lastByte(o))) { o.push(32u8) }
   pushRange(o, d, s, e)
 }
 
 fun putRef(o: &mut Buf<U8>, n: U64) {
-  if (o.len > 0u64 && isReg(o[o.len - 1u64].toU64())) { o.push(32u8) }
+  if (o.len > 0u64 && isReg(lastByte(o))) { o.push(32u8) }
   if (n == 0u64) { o.append(b"null") } else { pushDec(o, n); o.append(b" 0 R") }
 }
 
 fun putNum(o: &mut Buf<U8>, n: U64) {
-  if (o.len > 0u64 && isReg(o[o.len - 1u64].toU64())) { o.push(32u8) }
+  if (o.len > 0u64 && isReg(lastByte(o))) { o.push(32u8) }
   pushDec(o, n)
 }
 
@@ -263,17 +263,17 @@ fun writePdf(d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, root: U64, info: U64, 
   val encN = if (enc.on) { outNum(ot, order, enc.gid) } else { 0u64 }
   for (i in 0u64 until OBJ_LIMIT * 2u64) {
     if (i >= order.len) { break }
-    val g = order[i]
-    emitObject(o, osb, mem, xt, d, ot, dt, order, g, i + 1u64, flags, enc, ctr, ws)
+    val g = bg(order, i)
+    emitObject(o, osb, mem, xt, d, ot, dt, order, g, i +% 1u64, flags, enc, ctr, ws)
   }
-  var size = order.len + 1u64
+  var size = order.len +% 1u64
   if ((flags & W_OBJSTM) == 0u64) {
     val xo = o.len
     o.append(b"xref\n0 ")
     pushDec(o, size)
     o.append(b"\n0000000000 65535 f \n")
     for (i in 0u64 until order.len) {
-      val off = bg(xt, 3u64 * i + 1u64)
+      val off = bg(xt, 3u64 *% i +% 1u64)
       var digits = [48u8; 10]
       var x = off
       for (j in 0u64 until 10u64) { digits[9u64 - j] = (48u64 + x % 10u64).truncU8(); x = x / 10u64 }
@@ -293,7 +293,7 @@ fun writePdf(d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, root: U64, info: U64, 
   for (c in 0u64 until nstm) {
     val first = c * OBJSTM_N
     val last = minU(first + OBJSTM_N, nmem)
-    val stmN = size + c
+    val stmN = size +% c
     var hdr = Bytes()
     val b0 = bg(mem, 2u64 * first + 1u64)
     for (j in first until last) {
@@ -303,8 +303,8 @@ fun writePdf(d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, root: U64, info: U64, 
       pushDec(hdr, bg(mem, 2u64 * j + 1u64) -% b0)
       hdr.push(32u8)
       // the member's cross-reference entry: in stream stmN at index j - first
-      bset(xt, 3u64 * (num -% 1u64) + 1u64, stmN)
-      bset(xt, 3u64 * (num -% 1u64) + 2u64, j - first)
+      bset(xt, 3u64 *% (num -% 1u64) +% 1u64, stmN)
+      bset(xt, 3u64 *% (num -% 1u64) +% 2u64, j -% first)
     }
     val b1 = if (last < nmem) { bg(mem, 2u64 * last + 1u64) } else { osb.len }
     var body = Bytes()
@@ -316,7 +316,7 @@ fun writePdf(d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, root: U64, info: U64, 
     xt.push(0u64)
     pushDec(o, stmN)
     o.append(b" 0 obj\n<</Type/ObjStm/N ")
-    pushDec(o, last - first)
+    pushDec(o, last -% first)
     o.append(b"/First ")
     pushDec(o, hdr.len)
     o.append(b"/Filter/FlateDecode/Length ")
@@ -325,10 +325,10 @@ fun writePdf(d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, root: U64, info: U64, 
     o.append(z)
     o.append(b"\nendstream\nendobj\n")
   }
-  size = size + nstm
+  size = size +% nstm
   // the cross-reference stream (object `size`): W [1 4 2]
   val xn = size
-  size = size + 1u64
+  size = size +% 1u64
   xt.push(1u64)
   xt.push(o.len)
   xt.push(0u64)
@@ -337,9 +337,9 @@ fun writePdf(d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, root: U64, info: U64, 
   xb.pushBe32(0u32)
   xb.pushBe16(0xFFFFu16)
   for (i in 0u64 until xn) {
-    xb.push(bg(xt, 3u64 * i).truncU8())
-    xb.pushBe32(bg(xt, 3u64 * i + 1u64).truncU32())
-    xb.pushBe16(bg(xt, 3u64 * i + 2u64).truncU16())
+    xb.push(bg(xt, 3u64 *% i).truncU8())
+    xb.pushBe32(bg(xt, 3u64 *% i +% 1u64).truncU32())
+    xb.pushBe16(bg(xt, 3u64 *% i +% 2u64).truncU16())
   }
   val xz = zlibOf(xb, ws)
   val xo = o.len

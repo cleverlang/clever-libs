@@ -111,11 +111,11 @@ fun hash2B(pw: &Bytes, salt: &Bytes, udata: &Bytes, r6: Bool): Bytes {
     var e = Bytes()
     cbcEncInto(e, key, vload(k, 16u64), k1, 0u64, k1.len, false)
     var sum = 0u64
-    for (j in 0u64 until 16u64) { sum = sum + at(e, j) }
+    for (j in 0u64 until 16u64) { sum = sum +% at(e, j) }
     val sel = sum % 3u64
     k = if (sel == 0u64) { sha256Of(e) } else if (sel == 1u64) { sha512Of(e, true) } else { sha512Of(e, false) }
-    val last = if (e.len > 0u64) { at(e, e.len - 1u64) } else { 0u64 }
-    if (round >= 63u64 && last + 32u64 <= round) { break }
+    val last = at(e, e.len -% 1u64)
+    if (round >= 63u64 && last +% 32u64 <= round) { break }
   }
   prefix(k, 32u64)
 }
@@ -286,10 +286,9 @@ fun decryptInto(o: &mut Buf<U8>, ok: &Bytes, cm: U64, x: &Bytes, s: U64, e: U64)
   val start = o.len
   cbcDecInto(o, key, vload(x, s), x, s + 16u64, e)
   // PKCS#5 padding (lenient: kept when it is not valid)
-  if (o.len > start) {
-    val padn = o[o.len - 1u64].toU64()
-    if (padn >= 1u64 && padn <= 16u64 && padn <= o.len - start) { o.truncate(o.len - padn) }
-  }
+  val n = o.len
+  val padn = lastByte(o)
+  if (n > start && padn >= 1u64 && padn <= 16u64 && padn <= n - start) { o.truncate(n - padn) }
 }
 
 // does the value [vs, ve) hold a string token?

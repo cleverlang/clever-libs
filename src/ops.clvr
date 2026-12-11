@@ -48,17 +48,17 @@ fun copyEntries(o: &mut Buf<U8>, d: &Bytes, vs: U64, ve: U64, drop: &Bytes) {
 
 // is the name token d[ks, ke) ("/Key") one of the '/'-separated names of list?
 fun inList(d: &Bytes, ks: U64, ke: U64, list: &Bytes): Bool {
-  var start = 0u64
-  for (i in 0u64 until list.len + 1u64) {
-    if (i == list.len || (i > 0u64 && list[i] == 47u8)) {
-      if (i > start && ke >= ks && ke - ks == i - start) {
-        var same = true
-        for (j in 0u64 until i - start) {
-          if (at(d, ks +% j) != list[(start + j) % list.len].toU64()) { same = false; break }
-        }
-        if (same) { return true }
+  if (ke < ks) { return false }
+  val n = ke - ks
+  // each entry starts with '/': compare at every '/' of list
+  for (i in 0u64 until list.len) {
+    if (at(list, i) == 47u64 && n <= list.len - i) {
+      var same = true
+      for (j in 0u64 until n) {
+        if (at(d, ks +% j) != at(list, i +% j)) { same = false; break }
       }
-      start = i
+      val after = i +% n
+      if (same && (after == list.len || at(list, after) == 47u64)) { return true }
     }
   }
   false
@@ -86,9 +86,9 @@ fun setSynth(ot: &mut Buf<U64>, g: U64, k: U64, vs: U64, ve: U64) {
 // The new dictionary of page pi (pages list) under tree root `parent` (a global id),
 // rotated by `rot` more degrees: appended to d; its span
 fun synthPage(d: &mut Buf<U8>, ot: &Buf<U64>, dt: &Buf<U64>, pages: &Buf<U64>, pi: U64, parent: U64, rot: U64): (U64, U64) {
-  val b = pi * PGW
-  val g = bg(pages, b + PG_GID)
-  val k = bg(pages, b + PG_DOC)
+  val b = pi *% PGW
+  val g = bg(pages, b +% PG_GID)
+  val k = bg(pages, b +% PG_DOC)
   val vs = og(ot, g, O_A)
   val ve = og(ot, g, O_B)
   var o = Bytes()
@@ -97,22 +97,22 @@ fun synthPage(d: &mut Buf<U8>, ot: &Buf<U64>, dt: &Buf<U64>, pages: &Buf<U64>, p
   o.append(b" 0 R")
   val (r0, r1) = dictGet(d, vs, ve, b"Resources")
   if (r0 == NONE) {
-    val ix = bg(pages, b + PG_RES)
+    val ix = bg(pages, b +% PG_RES)
     o.append(b"/Resources")
-    if (ix != NONE) { o.push(32u8); pushRange(o, d, ix, bg(pages, b + PG_RES + 1u64)) } else { o.append(b"<<>>") }
+    if (ix != NONE) { o.push(32u8); pushRange(o, d, ix, bg(pages, b +% PG_RES +% 1u64)) } else { o.append(b"<<>>") }
   }
   val (m0, m1) = dictGet(d, vs, ve, b"MediaBox")
   if (m0 == NONE) {
-    val ix = bg(pages, b + PG_MB)
+    val ix = bg(pages, b +% PG_MB)
     o.append(b"/MediaBox")
-    if (ix != NONE) { o.push(32u8); pushRange(o, d, ix, bg(pages, b + PG_MB + 1u64)) } else { o.append(b"[0 0 612 792]") }
+    if (ix != NONE) { o.push(32u8); pushRange(o, d, ix, bg(pages, b +% PG_MB +% 1u64)) } else { o.append(b"[0 0 612 792]") }
   }
   val (c0, c1) = dictGet(d, vs, ve, b"CropBox")
-  if (c0 == NONE && bg(pages, b + PG_CB) != NONE) {
+  if (c0 == NONE && bg(pages, b +% PG_CB) != NONE) {
     o.append(b"/CropBox ")
-    pushRange(o, d, bg(pages, b + PG_CB), bg(pages, b + PG_CB + 1u64))
+    pushRange(o, d, bg(pages, b +% PG_CB), bg(pages, b +% PG_CB +% 1u64))
   }
-  val r = (rotOf(d, ot, dt, k, bg(pages, b + PG_ROT), bg(pages, b + PG_ROT + 1u64)) + (rot % 360u64)) % 360u64
+  val r = (rotOf(d, ot, dt, k, bg(pages, b +% PG_ROT), bg(pages, b +% PG_ROT +% 1u64)) +% (rot % 360u64)) % 360u64
   if (r != 0u64) { o.append(b"/Rotate "); pushDec(o, r) }
   copyEntries(o, d, vs, ve, b"/Type/Parent/Rotate")
   o.append(b">>")
@@ -128,14 +128,15 @@ fun assemble(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &mut Buf<U64>, ndocs: U64, 
   var pages = Buf<U64>()
   var nodes = Buf<U64>()
   var first = Buf<U64>()
-  for (k in 1u64 until ndocs + 1u64) {
+  for (k0 in 0u64 until ndocs) {
+    val k = k0 +% 1u64
     first.push(pages.len / PGW)
     val e = collectPages(d, ot, dt, k, pages, nodes)
     if (e != 0u64) { return perr(e) }
   }
   first.push(pages.len / PGW)
   val np = pages.len / PGW
-  for (i in 0u64 until np) { osetFlag(ot, bg(pages, i * PGW), F_DROP) }
+  for (i in 0u64 until np) { osetFlag(ot, bg(pages, i *% PGW), F_DROP) }
   for (i in 0u64 until nodes.len) { osetFlag(ot, nodes[i], F_DROP) }
   val keep = (flags & W_KEEPCAT) != 0u64 && ndocs == 1u64
   val cat1 = rootOf(d, ot, dt, 1u64)
@@ -154,11 +155,11 @@ fun assemble(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &mut Buf<U64>, ndocs: U64, 
     val f0 = bg(first, k - 1u64)
     val f1 = bg(first, k)
     if (p >= f1 -% f0) { return perr(ERR_PDF_ARGUMENT) }
-    val pi = f0 + p
-    val g = bg(pages, pi * PGW)
+    val pi = f0 +% p
+    val g = bg(pages, pi *% PGW)
     val (vs, ve) = synthPage(d, ot, dt, pages, pi, root, rot)
     var target = g
-    if (g < used.len && used[g] == 0u8) { used[g] = 1u8 } else { target = newEntry(ot, k) }
+    if (getB(used, g) == 0u64 && g < used.len) { putB(used, g, 1u8) } else { target = newEntry(ot, k) }
     setSynth(ot, target, k, vs, ve)
     if (i > 0u64) { kids.push(32u8) }
     pushDec(kids, target)

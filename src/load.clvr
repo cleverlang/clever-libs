@@ -5,7 +5,7 @@ package pdf
 // the offset of "%PDF-" in the first 1024 bytes of [s, e), or NONE
 fun findHeader(d: &Bytes, s: U64, e: U64): U64 {
   val lim = minU(e, minU(d.len, s +% 1024u64))
-  if (lim < s +% 5u64) { return NONE }
+  if (s > lim || lim - s < 5u64) { return NONE }
   for (i in s until lim - 4u64) {
     if (at(d, i) == 37u64 && spanEq(d, i, i +% 5u64, b"%PDF-")) { return i }
   }
@@ -49,7 +49,7 @@ fun loadDoc(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &mut Buf<U64>, s: U64, e: U6
     dset(dt, k, D_HDR, h)
     val c1 = at(d, h +% 5u64)
     val c3 = at(d, h +% 7u64)
-    if (isDigit(c1) && isDigit(c3)) { dset(dt, k, D_VER, (c1 - 48u64) * 10u64 + (c3 - 48u64)) }
+    if (isDigit(c1) && isDigit(c3)) { dset(dt, k, D_VER, (c1 -% 48u64) *% 10u64 +% (c3 -% 48u64)) }
   }
   val base = dg(dt, k, D_BASE)
   var scan = parseXrefChain(d, ot, dt, k) != 0u64 || dg(dt, k, D_TRS) == NONE
@@ -174,23 +174,23 @@ fun collectPages(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, pages: &mut Bu
     return 0u64
   }
   if (!pushFrame(d, ot, dt, root, inh, stack)) { return ERR_PDF_PAGES }
-  if (root < seen.len) { seen[root] = 1u8 }
+  putB(seen, root, 1u8)
   nodes.push(root)
   for (it in 0u64 until OBJ_LIMIT * 2u64) {
     if (stack.len < FRW) { break }
-    val top = stack.len - FRW
+    val top = stack.len -% FRW
     val node = bg(stack, top)
-    val cur = bg(stack, top + 1u64)
-    val kend = bg(stack, top + 2u64)
+    val cur = bg(stack, top +% 1u64)
+    val kend = bg(stack, top +% 2u64)
     val s = skipWs(d, cur, kend)
     val e = skipValue(d, s, kend)
     if (e == NONE) { stack.truncate(top) }
     else {
-      bset(stack, top + 1u64, e)
+      bset(stack, top +% 1u64, e)
       val kid = refTarget(d, ot, dt, og(ot, node, O_DOC), s, e)
-      if (kid != NONE && kid < seen.len && seen[kid] == 0u8 && valKind(d, og(ot, kid, O_A), og(ot, kid, O_B)) == K_DOPEN) {
-        seen[kid] = 1u8
-        for (j in 0u64 until 8u64) { inh[j] = bg(stack, top + 3u64 + j) }
+      if (kid != NONE && getB(seen, kid) == 0u64 && valKind(d, og(ot, kid, O_A), og(ot, kid, O_B)) == K_DOPEN) {
+        putB(seen, kid, 1u8)
+        for (j in 0u64 until 8u64) { inh[j] = bg(stack, top +% 3u64 +% j) }
         if (isPagesNode(d, ot, kid)) {
           if (stack.len / FRW >= PAGE_DEPTH) { return ERR_PDF_PAGES }
           pushFrame(d, ot, dt, kid, inh, stack)

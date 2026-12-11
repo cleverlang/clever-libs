@@ -336,7 +336,8 @@ fun fontsJson(src: &Bytes, pw: &Bytes): Bytes {
   if (lerr != 0u64) { return errBytes(lerr) }
   val np = pages.len / PGW
   var fonts = Buf<U64>()          // global ids, first seen order
-  var fidx = Map<U64, U64>()
+  var fidx = Buf<U64>()
+  fidx.resize(ocount(ot), NONE)
   var fpages = Buf<U64>()         // (font index, page) pairs
   var seenX = Bytes.zeros(ocount(ot))
   for (i in 0u64 until np) {
@@ -348,10 +349,10 @@ fun fontsJson(src: &Bytes, pw: &Bytes): Bytes {
     if (rs != NONE) { work.push(rs); work.push(re); work.push(k) }
     for (it in 0u64 until 100000u64) {
       if (work.len < 3u64) { break }
-      val wk = bg(work, work.len - 1u64)
-      val we = bg(work, work.len - 2u64)
-      val wsx = bg(work, work.len - 3u64)
-      work.truncate(work.len - 3u64)
+      val wk = bg(work, work.len -% 1u64)
+      val we = bg(work, work.len -% 2u64)
+      val wsx = bg(work, work.len -% 3u64)
+      work.truncate(work.len -% 3u64)
       val (f0, f1) = dictGet(d, wsx, we, b"Font")
       val (fs, fe) = resolve(d, ot, dt, wk, f0, f1)
       if (fs != NONE) {
@@ -360,8 +361,8 @@ fun fontsJson(src: &Bytes, pw: &Bytes): Bytes {
         for (j in 0u64 until ents.len / 4u64) {
           val g = refTarget(d, ot, dt, wk, bg(ents, 4u64 * j + 2u64), bg(ents, 4u64 * j + 3u64))
           if (g != NONE) {
-            var fi = fidx.get(g) ?: NONE
-            if (fi == NONE) { fi = fonts.len; fonts.push(g); fidx.set(g, fi) }
+            var fi = bg(fidx, g)
+            if (fi == NONE) { fi = fonts.len; fonts.push(g); bset(fidx, g, fi) }
             val pl = fpages.len
             if (pl < 2u64 || bg(fpages, pl - 2u64) != fi || bg(fpages, pl - 1u64) != i) {
               var dup = false
@@ -410,7 +411,7 @@ fun fontsJson(src: &Bytes, pw: &Bytes): Bytes {
     for (q in 0u64 until fpages.len / 2u64) {
       if (bg(fpages, 2u64 * q) == fi) {
         if (n > 0u64) { o.push(44u8) }
-        pushDec(o, bg(fpages, 2u64 * q + 1u64) + 1u64)
+        pushDec(o, bg(fpages, 2u64 * q + 1u64) +% 1u64)
         n = n + 1u64
       }
     }
@@ -436,9 +437,9 @@ fun attachList(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, pages: &Buf<U64>): Buf<U
     var seen = Bytes.zeros(ocount(ot))
     for (it in 0u64 until 100000u64) {
       if (work.len < 2u64) { break }
-      val we = bg(work, work.len - 1u64)
-      val wsx = bg(work, work.len - 2u64)
-      work.truncate(work.len - 2u64)
+      val we = bg(work, work.len -% 1u64)
+      val wsx = bg(work, work.len -% 2u64)
+      work.truncate(work.len -% 2u64)
       val (a0, a1) = dictGet(d, wsx, we, b"Names")
       val (as0, ae0) = resolve(d, ot, dt, 1u64, a0, a1)
       if (as0 != NONE && valKind(d, as0, ae0) == K_AOPEN) {
@@ -559,7 +560,7 @@ fun attachmentsJson(src: &Bytes, pw: &Bytes): Bytes {
     if (size == NONE && g != NONE && !hasFilter(d, ot, g)) { size = og(ot, g, O_DL) }
     if (size == NONE) { o.append(b"null") } else { pushDec(o, size) }
     o.append(b",\"page\":")
-    if (pg == NONE) { o.append(b"null") } else { pushDec(o, pg + 1u64) }
+    if (pg == NONE) { o.append(b"null") } else { pushDec(o, pg +% 1u64) }
     o.push(125u8)
   }
   o.push(93u8)

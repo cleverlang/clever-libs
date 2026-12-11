@@ -1,0 +1,20 @@
+# PDFs that ship with macOS, its developer tools and Homebrew (read in place when present;
+# never copied into this repository)
+/usr/share/doc/bash/bashref.pdf
+/usr/share/doc/bash/bash.pdf
+/usr/share/doc/bash/article.pdf
+/usr/share/doc/bash/rose94.pdf
+/usr/share/doc/bash/builtins.pdf
+/usr/share/doc/bash/bashbug.pdf
+/usr/share/doc/bash/rbash.pdf
+/usr/share/cups/ipptool/document-a4.pdf
+/usr/share/cups/ipptool/document-letter.pdf
+/usr/share/cups/ipptool/testfile.pdf
+/usr/share/cups/ipptool/onepage-a4.pdf
+/System/Library/ProductDocuments/ProductGuides/ENERGY STAR.pdf
+/Applications/Xcode.app/Contents/Resources/Acknowledgments.pdf
+/Applications/GarageBand.app/Contents/Resources/GarageBand Acknowledgments.pdf
+/Library/Developer/CommandLineTools/Library/Developer/Acknowledgments.pdf
+/opt/homebrew/Cellar/emscripten/7.0.0/libexec/test/poppler/emscripten_html5.pdf
+/Applications/Blackmagic Disk Speed Test.app/Contents/Resources/Disk Speed Test Manual.pdf
+/Applications/iMovie.app/Contents/Resources/License.pdf

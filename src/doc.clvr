@@ -368,9 +368,9 @@ fun parseXrefStream(d: &Bytes, ot: &mut Buf<U64>, dt: &mut Buf<U64>, k: U64, p: 
 // the offset after the last `startxref` in [s, e), or NONE
 fun findStartxref(d: &Bytes, s: U64, e: U64): U64 {
   val ee = minU(e, d.len)
-  if (ee < s +% 9u64) { return NONE }
+  if (s > ee || ee - s < 9u64) { return NONE }
   val lo = if (ee - s > 4096u64) { ee - 4096u64 } else { s }
-  for (j in 0u64 until ee - 8u64 - lo) {
+  for (j in 0u64 until ee -% 8u64 -% lo) {
     val i = ee - 9u64 - j
     if (i < lo) { break }
     if (at(d, i) == 115u64 && spanEq(d, i, i +% 9u64, b"startxref")) {
@@ -439,7 +439,7 @@ fun parseXrefChain(d: &Bytes, ot: &mut Buf<U64>, dt: &mut Buf<U64>, k: U64): U64
 fun scanObjects(d: &Bytes, s: U64, e: U64): Buf<U64> {
   var r = Buf<U64>()
   val ee = minU(e, d.len)
-  if (ee < s +% 8u64) { return r }
+  if (s > ee || ee - s < 8u64) { return r }
   var i = s +% 4u64
   for (it in 0u64 until ee - s) {
     if (i +% 3u64 > ee) { break }
@@ -456,7 +456,7 @@ fun scanObjects(d: &Bytes, s: U64, e: U64): Buf<U64> {
       var v = 0u64
       var mul = 1u64
       for (it2 in 0u64 until 10u64) {
-        if (j > s && isDigit(at(d, j -% 1u64))) { j = j - 1u64; v = v + (at(d, j) - 48u64) * mul; mul = mul * 10u64; nd = nd + 1u64 } else { break }
+        if (j > s && isDigit(at(d, j -% 1u64))) { j = j - 1u64; v = v +% (at(d, j) -% 48u64) *% mul; mul = mul *% 10u64; nd = nd +% 1u64 } else { break }
       }
       if (ok && gd > 0u64 && w > 0u64 && nd > 0u64 && (j == s || !isReg(at(d, j -% 1u64)))) {
         r.push(v)
@@ -471,7 +471,7 @@ fun scanObjects(d: &Bytes, s: U64, e: U64): Buf<U64> {
 // the last `trailer` dictionary in [s, e) that has /Root: its span, or (NONE, NONE)
 fun scanTrailer(d: &Bytes, s: U64, e: U64): (U64, U64) {
   val ee = minU(e, d.len)
-  if (ee < s +% 7u64) { return (NONE, NONE) }
+  if (s > ee || ee - s < 7u64) { return (NONE, NONE) }
   for (j in 0u64 until ee - 6u64 - s) {
     val i = ee - 7u64 - j
     if (at(d, i) == 116u64 && spanEq(d, i, i +% 7u64, b"trailer")) {
@@ -570,7 +570,7 @@ fun expandObjStm(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &mut Buf<U64>, k: U64, 
     q = nextTok(d, q, a +% first, t)
     if (t[T_K] != K_INT) { break }
     val off = t[T_V]
-    if (num != 0u64 && num < OBJ_LIMIT && off < end - a - first) {
+    if (num != 0u64 && num < OBJ_LIMIT && off < (end -% a) -% first) {
       val h = gidOf(dt, k, num)
       var mine = false
       if (h != NONE) {

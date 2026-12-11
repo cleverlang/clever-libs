@@ -318,6 +318,18 @@ fun pushDec(o: &mut Buf<U8>, v: U64) {
 
 fun pushLit(o: &mut Buf<U8>, lit: &Bytes) { o.append(lit) }
 
+// the last byte of o (0 when empty)
+fun lastByte(o: &Buf<U8>): U64 {
+  val n = o.len
+  if (n == 0u64) { return 0u64 }
+  val i = n - 1u64
+  if (i < o.len) { o[i].toU64() } else { 0u64 }
+}
+
+// b[i] = v when i is inside b
+fun putB(b: &mut Bytes, i: U64, v: U8) { if (i < b.len) { b[i] = v } }
+fun getB(b: &Bytes, i: U64): U64 = if (i < b.len) { b[i].toU64() } else { 0u64 }
+
 fun pushRange(o: &mut Buf<U8>, b: &Bytes, s: U64, e: U64) {
   if (s <= e && e <= b.len) { o.append(b.sub(s, e - s)) }
 }
@@ -341,7 +353,7 @@ inline fun hexVal(c: U64): U64 =
 // to o (§7.3.4.2: \n \r \t \b \f \( \) \\ \ddd, a backslash before an end of line joins
 // lines, and an unescaped CR or CRLF reads as LF)
 fun litBytes(o: &mut Buf<U8>, b: &Bytes, s: U64, e: U64) {
-  if (e < s +% 2u64 || e > b.len) { return }
+  if (s > e || e - s < 2u64 || e > b.len) { return }
   val end = e - 1u64
   var i = s + 1u64
   for (it in 0u64 until e - s) {
