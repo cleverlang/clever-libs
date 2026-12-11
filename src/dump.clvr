@@ -18,9 +18,9 @@ inline fun jsWs(c: U8): Bool = c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
 
 fun skipJsWs(s: &Bytes, p0: U64): U64 {
   var p = p0
-  for (it in 0u64 until s.len + 1u64) {
+  for (it in 0u64 until s.len +% 1u64) {
     if (p >= s.len || !jsWs(s[p])) { break }
-    p = p + 1u64
+    p = p +% 1u64
   }
   p
 }
@@ -32,7 +32,7 @@ fun jsonString(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, p0: U64): (U64, U
   val start = p0 +% 1u64
   var q = start
   var esc = false
-  for (it in 0u64 until n + 1u64) {
+  for (it in 0u64 until n +% 1u64) {
     if (q >= n) { return (E_JSON, 0u64, q) }
     val c = s[q]
     if (c == 34u8) { break }
@@ -41,7 +41,7 @@ fun jsonString(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, p0: U64): (U64, U
       esc = true
       break
     }
-    q = q + 1u64
+    q = q +% 1u64
   }
   if (!esc) {
     val nd = newNode(ws, K_STR, F_SRC, q -% start, start)
@@ -51,15 +51,15 @@ fun jsonString(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, p0: U64): (U64, U
   // with escapes: the text is built in sb
   sbNew(ws, wget(ws, H_SBTOP))
   var seg = start
-  for (it in 0u64 until n + 1u64) {
+  for (it in 0u64 until n +% 1u64) {
     if (q >= n) { return (E_JSON, 0u64, q) }
     val c = s[q]
     if (c == 34u8) { break }
     if (c < 32u8) { return (E_JSON, 0u64, q) }
     if (c == 92u8) {
       sbSeg(ws, sb, s, seg, q)
-      if (q + 1u64 >= n) { return (E_JSON, 0u64, q + 1u64) }
-      val e = s[q + 1u64]
+      if (q +% 1u64 >= n) { return (E_JSON, 0u64, q +% 1u64) }
+      val e = s[q +% 1u64]
       var u = NONE
       if (e == 34u8 || e == 92u8 || e == 47u8) { u = e.toU64() }
       else if (e == 98u8) { u = 8u64 }
@@ -69,23 +69,23 @@ fun jsonString(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, p0: U64): (U64, U
       else if (e == 116u8) { u = 9u64 }
       if (u != NONE) {
         sbUnit(ws, sb, s, u)
-        q = q + 2u64
+        q = q +% 2u64
       } else if (e == 117u8) {
-        if (n - q < 6u64) { return (E_JSON, 0u64, n) }
+        if (n -% q < 6u64) { return (E_JSON, 0u64, n) }
         var h = 0u64
         for (k in 0u64 until 4u64) {
-          val d = hexVal(s[q + 2u64 + k])
-          if (d == NONE) { return (E_JSON, 0u64, q + 2u64 + k) }
+          val d = hexVal(s[q +% 2u64 +% k])
+          if (d == NONE) { return (E_JSON, 0u64, q +% 2u64 +% k) }
           h = (h << 4) | d
         }
         sbUnit(ws, sb, s, h)
-        q = q + 6u64
+        q = q +% 6u64
       } else {
-        return (E_JSON, 0u64, q + 1u64)
+        return (E_JSON, 0u64, q +% 1u64)
       }
       seg = q
     } else {
-      q = q + 1u64
+      q = q +% 1u64
     }
   }
   sbSeg(ws, sb, s, seg, q)
@@ -103,38 +103,38 @@ fun jsonNumber(ws: &mut Slice<U64>, s: &Bytes, p0: U64): (U64, U64, U64) {
   var p = p0
   if (p >= n) { return (E_JSON, 0u64, p) }
   val neg = s[p] == 45u8
-  if (neg) { p = p + 1u64 }
+  if (neg) { p = p +% 1u64 }
   if (p >= n || !isDigit(s[p])) { return (E_JSON, 0u64, p) }
   val ds = p
   if (s[p] == 48u8) {
-    p = p + 1u64
+    p = p +% 1u64
   } else {
     for (it in 0u64 until n) {
       if (p >= n || !isDigit(s[p])) { break }
-      p = p + 1u64
+      p = p +% 1u64
     }
   }
-  val nint = p - ds
+  val nint = p -% ds
   var intEnd = p
   var simple = true
   if (p < n && s[p] == 46u8) {
     simple = false
-    p = p + 1u64
+    p = p +% 1u64
     if (p >= n || !isDigit(s[p])) { return (E_JSON, 0u64, p) }
     for (it in 0u64 until n) {
       if (p >= n || !isDigit(s[p])) { break }
-      p = p + 1u64
+      p = p +% 1u64
     }
   }
   val fracEnd = p
   if (p < n && (s[p] == 101u8 || s[p] == 69u8)) {
     simple = false
-    p = p + 1u64
-    if (p < n && (s[p] == 43u8 || s[p] == 45u8)) { p = p + 1u64 }
+    p = p +% 1u64
+    if (p < n && (s[p] == 43u8 || s[p] == 45u8)) { p = p +% 1u64 }
     if (p >= n || !isDigit(s[p])) { return (E_JSON, 0u64, p) }
     for (it in 0u64 until n) {
       if (p >= n || !isDigit(s[p])) { break }
-      p = p + 1u64
+      p = p +% 1u64
     }
   }
   if (simple) { intEnd = fracEnd }
@@ -142,11 +142,11 @@ fun jsonNumber(ws: &mut Slice<U64>, s: &Bytes, p0: U64): (U64, U64, U64) {
   var bits = 0u64
   if (simple && nint <= 15u64) {
     var v = 0u64
-    for (j in ds until fracEnd) { v = v *% 10u64 +% (s[j] -% 48u8).toU64() }
+    for (j in ds until fracEnd) { v = v *% 10u64 +% (getb(s, j) -% 48u8).toU64() }
     bits = v.toF64().toBits() | sign
   } else {
-    if (ws.len < NUMWS + 2u64 * BIG) { return (E_WS, 0u64, p) }
-    val (b, ok) = exactDouble(s, p0, p, if (simple) { fracEnd } else { intEnd }, fracEnd, ws.sub(NUMWS, 2u64 * BIG))
+    if (ws.len < NUMWS +% 2u64 *% BIG) { return (E_WS, 0u64, p) }
+    val (b, ok) = exactDouble(s, p0, p, if (simple) { fracEnd } else { intEnd }, fracEnd, ws.sub(NUMWS, 2u64 *% BIG))
     bits = if (ok) { b } else { sign | 0x7FF0_0000_0000_0000u64 }
   }
   val nd = newNode(ws, K_NUM, 0u64, 0u64, bits)
@@ -157,14 +157,14 @@ fun jsonNumber(ws: &mut Slice<U64>, s: &Bytes, p0: U64): (U64, U64, U64) {
 // true, false or null at s[p]: (error or 0, the node (0 for null), the position after it)
 fun jsonLiteral(ws: &mut Slice<U64>, s: &Bytes, p: U64): (U64, U64, U64) {
   val n = s.len
-  if (p < n && n - p >= 4u64) {
+  if (p < n && n -% p >= 4u64) {
     val w = s.loadLe32(p)
-    if (w == 0x6c6c_756eu32) { return (0u64, 0u64, p + 4u64) }
-    if (w == 0x6575_7274u32 || (w == 0x736c_6166u32 && n - p >= 5u64 && s[p + 4u64] == 101u8)) {
+    if (w == 0x6c6c_756eu32) { return (0u64, 0u64, p +% 4u64) }
+    if (w == 0x6575_7274u32 || (w == 0x736c_6166u32 && n -% p >= 5u64 && s[p +% 4u64] == 101u8)) {
       val t = w == 0x6575_7274u32
       val nd = newNode(ws, K_BOOL, 0u64, if (t) { 1u64 } else { 0u64 }, 0u64)
       if (nd == 0u64) { return (E_WS, 0u64, p) }
-      return (0u64, nd, p + if (t) { 4u64 } else { 5u64 })
+      return (0u64, nd, p +% if (t) { 4u64 } else { 5u64 })
     }
   }
   (E_JSON, 0u64, p)
@@ -184,8 +184,8 @@ fun jsonKey(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, f: U64, p0: U64): (U
   if (e != 0u64) { return (e, p1) }
   val p2 = skipJsWs(s, p1)
   if (p2 >= s.len || s[p2] != 58u8) { return (E_JSON, p2) }
-  wset(ws, f + J_KEY, k)
-  (0u64, skipJsWs(s, p2 + 1u64))
+  wset(ws, f +% J_KEY, k)
+  (0u64, skipJsWs(s, p2 +% 1u64))
 }
 
 // JSON.parse(s) into the tree: the root (0 for null) or an error (H_ERR_POS: its byte)
@@ -196,7 +196,7 @@ fun jsonParse(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes): U64 {
   var have = false
   var v = 0u64
   var err = 0u64
-  for (it in 0u64 until 4u64 * n + 16u64) {
+  for (it in 0u64 until 4u64 *% n +% 16u64) {
     if (!have) {
       if (p >= n) {
         err = E_JSON
@@ -214,18 +214,18 @@ fun jsonParse(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes): U64 {
           err = E_WS
           break
         }
-        val f = F_BASE + sp * FW
-        wset(ws, f + J_KIND, if (obj) { 2u64 } else { 1u64 })
-        wset(ws, f + J_BLD + B_NODE, node)
-        wset(ws, f + J_BLD + B_LAST, 0u64)
-        wset(ws, f + J_BLD + B_IDX, 0u64)
-        wset(ws, f + J_BLD + B_CAP, 0u64)
-        sp = sp + 1u64
-        p = skipJsWs(s, p + 1u64)
+        val f = F_BASE +% sp *% FW
+        wset(ws, f +% J_KIND, if (obj) { 2u64 } else { 1u64 })
+        wset(ws, f +% J_BLD +% B_NODE, node)
+        wset(ws, f +% J_BLD +% B_LAST, 0u64)
+        wset(ws, f +% J_BLD +% B_IDX, 0u64)
+        wset(ws, f +% J_BLD +% B_CAP, 0u64)
+        sp = sp +% 1u64
+        p = skipJsWs(s, p +% 1u64)
         if (p < n && s[p] == (if (obj) { 125u8 } else { 93u8 })) {
           // empty
-          p = p + 1u64
-          sp = sp - 1u64
+          p = p +% 1u64
+          sp = sp -% 1u64
           v = node
           have = true
         } else if (obj) {
@@ -270,15 +270,15 @@ fun jsonParse(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes): U64 {
         if (p != n) { err = E_JSON }
         break
       }
-      val f = F_BASE + (sp - 1u64) * FW
-      val obj = wget(ws, f + J_KIND) == 2u64
+      val f = F_BASE +% (sp -% 1u64) *% FW
+      val obj = wget(ws, f +% J_KIND) == 2u64
       if (obj) {
-        val e = mapStore(ws, s, sb, f + J_BLD, wget(ws, f + J_KEY), v, true)
+        val e = mapStore(ws, s, sb, f +% J_BLD, wget(ws, f +% J_KEY), v, true)
         if (e != 0u64) {
           err = e
           break
         }
-      } else if (!seqPush(ws, f + J_BLD, v)) {
+      } else if (!seqPush(ws, f +% J_BLD, v)) {
         err = E_WS
         break
       }
@@ -289,7 +289,7 @@ fun jsonParse(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes): U64 {
       }
       val c = s[p]
       if (c == 44u8) {
-        p = skipJsWs(s, p + 1u64)
+        p = skipJsWs(s, p +% 1u64)
         have = false
         if (obj) {
           val (e, p2) = jsonKey(ws, sb, s, f, p)
@@ -300,8 +300,8 @@ fun jsonParse(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes): U64 {
           }
         }
       } else if (c == (if (obj) { 125u8 } else { 93u8 })) {
-        p = p + 1u64
-        val node = wget(ws, f + J_BLD + B_NODE)
+        p = p +% 1u64
+        val node = wget(ws, f +% J_BLD +% B_NODE)
         if (obj) {
           val e = mapOrder(ws, s, sb, node)
           if (e != 0u64) {
@@ -309,7 +309,7 @@ fun jsonParse(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes): U64 {
             break
           }
         }
-        sp = sp - 1u64
+        sp = sp -% 1u64
         v = node
       } else {
         err = E_JSON
@@ -334,16 +334,16 @@ fun cpAt(x: &Bytes, p: U64, e: U64): (U64, U64) {
   val c = x[p]
   if (c < 0x80u8) { return (c.toU64(), 1u64) }
   if (c < 0xE0u8) {
-    if (e - p < 2u64) { return (c.toU64(), 1u64) }
-    return ((((c & 31u8).toU64()) << 6) | (x[p + 1u64] & 63u8).toU64(), 2u64)
+    if (e -% p < 2u64) { return (c.toU64(), 1u64) }
+    return ((((c & 31u8).toU64()) << 6) | (x[p +% 1u64] & 63u8).toU64(), 2u64)
   }
   if (c < 0xF0u8) {
-    if (e - p < 3u64) { return (c.toU64(), 1u64) }
-    return ((((c & 15u8).toU64()) << 12) | ((x[p + 1u64] & 63u8).toU64() << 6) | (x[p + 2u64] & 63u8).toU64(), 3u64)
+    if (e -% p < 3u64) { return (c.toU64(), 1u64) }
+    return ((((c & 15u8).toU64()) << 12) | ((x[p +% 1u64] & 63u8).toU64() << 6) | (x[p +% 2u64] & 63u8).toU64(), 3u64)
   }
-  if (e - p < 4u64) { return (c.toU64(), 1u64) }
-  ((((c & 7u8).toU64()) << 18) | ((x[p + 1u64] & 63u8).toU64() << 12) | ((x[p + 2u64] & 63u8).toU64() << 6)
-    | (x[p + 3u64] & 63u8).toU64(), 4u64)
+  if (e -% p < 4u64) { return (c.toU64(), 1u64) }
+  ((((c & 7u8).toU64()) << 18) | ((x[p +% 1u64] & 63u8).toU64() << 12) | ((x[p +% 2u64] & 63u8).toU64() << 6)
+    | (x[p +% 3u64] & 63u8).toU64(), 4u64)
 }
 
 // js-yaml's isPrintable
@@ -375,15 +375,15 @@ fun plainFirst(c: U64): Bool {
 // DEPRECATED_BOOLEANS_SYNTAX: y Y yes Yes YES on On ON n N no No NO off Off OFF
 fun deprecatedBool(x: &Bytes, a: U64, e: U64): Bool {
   if (e > x.len || a >= e) { return false }
-  val len = e - a
+  val len = e -% a
   val c0 = x[a]
   if (len == 1u64) { return c0 == 121u8 || c0 == 89u8 || c0 == 110u8 || c0 == 78u8 }
   if (len == 2u64) {
-    val w = c0.toU64() | (x[a + 1u64].toU64() << 8)
+    val w = c0.toU64() | (x[a +% 1u64].toU64() << 8)
     return w == 0x6e6fu64 || w == 0x6e4fu64 || w == 0x4e4fu64 || w == 0x6f6eu64 || w == 0x6f4eu64 || w == 0x4f4eu64
   }
   if (len == 3u64) {
-    val w = c0.toU64() | (x[a + 1u64].toU64() << 8) | (x[a + 2u64].toU64() << 16)
+    val w = c0.toU64() | (x[a +% 1u64].toU64() << 8) | (x[a +% 2u64].toU64() << 16)
     return w == 0x736579u64 || w == 0x736559u64 || w == 0x534559u64 || w == 0x66666fu64 || w == 0x66664fu64
       || w == 0x46464fu64
   }
@@ -394,29 +394,29 @@ fun deprecatedBool(x: &Bytes, a: U64, e: U64): Bool {
 fun base60(x: &Bytes, a: U64, e: U64): Bool {
   if (e > x.len || a >= e) { return false }
   var p = a
-  if (x[p] == 45u8 || x[p] == 43u8) { p = p + 1u64 }
+  if (x[p] == 45u8 || x[p] == 43u8) { p = p +% 1u64 }
   // runs of [0-9_] separated by ':', at least two runs
   var runs = 0u64
-  for (it in 0u64 until e - a + 1u64) {
+  for (it in 0u64 until e -% a +% 1u64) {
     val q0 = p
-    for (k in 0u64 until e - a + 1u64) {
+    for (k in 0u64 until e -% a +% 1u64) {
       if (p >= e || !(isDigit(x[p]) || x[p] == 95u8)) { break }
-      p = p + 1u64
+      p = p +% 1u64
     }
     if (p == q0) { return false }
-    runs = runs + 1u64
+    runs = runs +% 1u64
     if (p < e && x[p] == 58u8) {
-      p = p + 1u64
+      p = p +% 1u64
     } else {
       break
     }
   }
   if (runs < 2u64) { return false }
   if (p < e && x[p] == 46u8) {
-    p = p + 1u64
-    for (k in 0u64 until e - a + 1u64) {
+    p = p +% 1u64
+    for (k in 0u64 until e -% a +% 1u64) {
       if (p >= e || !(isDigit(x[p]) || x[p] == 95u8)) { break }
-      p = p + 1u64
+      p = p +% 1u64
     }
   }
   p == e
@@ -435,7 +435,7 @@ fun ambiguous(ws: &mut Slice<U64>, x: &Bytes, a: U64, e: U64): Bool {
   if (floatForm(x, a, e) != 0u64) { return true }
   val (isT, tb) = timestamp(x, a, e)
   if (isT) { return true }
-  e - a == 2u64 && c == 60u8 && x[a + 1u64] == 60u8
+  e -% a == 2u64 && c == 60u8 && x[a +% 1u64] == 60u8
 }
 
 // ---- scalar styles -----------------------------------------------------------------------
@@ -453,17 +453,17 @@ fun scalarStyle(ws: &mut Slice<U64>, x: &Bytes, a: U64, e: U64, iskey: Bool): U6
   if (deprecatedBool(x, a, e) || base60(x, a, e)) { return ST_RAWQ }
   val (c0, l0) = cpAt(x, a, e)
   // the last code point (a 4-byte character's low surrogate in js-yaml: the same test)
-  var lp = e - 1u64
+  var lp = e -% 1u64
   for (k in 0u64 until 3u64) {
     if (lp <= a || (x[lp] & 0xC0u8) != 0x80u8) { break }
-    lp = lp - 1u64
+    lp = lp -% 1u64
   }
   val (cl, ll) = cpAt(x, lp, e)
   var plain = plainFirst(c0) && !dWhite(cl) && cl != 58u64
   var hasLb = false
   var prev = NONE
   var p = a
-  for (it in 0u64 until e - a) {
+  for (it in 0u64 until e -% a) {
     if (p >= e) { break }
     val c = x[p]
     var cp = 0u64
@@ -482,7 +482,7 @@ fun scalarStyle(ws: &mut Slice<U64>, x: &Bytes, a: U64, e: U64, iskey: Bool): U6
     }
     if (plain) { plain = plainSafe(cp, prev) }
     prev = cp
-    p = p + l
+    p = p +% l
   }
   if (!hasLb) {
     if (plain && !ambiguous(ws, x, a, e)) { return ST_PLAIN }
@@ -496,32 +496,32 @@ fun dumpUnits(x: &Bytes, a: U64, e: U64, style: U64): U64 {
   if (style == ST_EMPTY) { return 2u64 }
   var u = 0u64
   var p = a
-  for (it in 0u64 until e - a) {
+  for (it in 0u64 until e -% a) {
     if (p >= e || p >= x.len) { break }
     val (cp, l) = cpAt(x, p, e)
     if (style == ST_DOUBLE) {
       if (cp == 0u64 || cp == 7u64 || cp == 8u64 || cp == 9u64 || cp == 10u64 || cp == 11u64 || cp == 12u64
           || cp == 13u64 || cp == 27u64 || cp == 34u64 || cp == 92u64 || cp == 0x85u64 || cp == 0xA0u64
           || cp == 0x2028u64 || cp == 0x2029u64) {
-        u = u + 2u64
+        u = u +% 2u64
       } else if (printable(cp)) {
-        u = u + if (cp >= 0x10000u64) { 2u64 } else { 1u64 }
+        u = u +% if (cp >= 0x10000u64) { 2u64 } else { 1u64 }
       } else {
-        u = u + if (cp <= 0xFFu64) { 4u64 } else if (cp <= 0xFFFFu64) { 6u64 } else { 10u64 }
+        u = u +% if (cp <= 0xFFu64) { 4u64 } else if (cp <= 0xFFFFu64) { 6u64 } else { 10u64 }
       }
     } else {
-      u = u + if (cp >= 0x10000u64) { 2u64 } else { 1u64 }
-      if (style == ST_SINGLE && cp == 39u64) { u = u + 1u64 }
+      u = u +% if (cp >= 0x10000u64) { 2u64 } else { 1u64 }
+      if (style == ST_SINGLE && cp == 39u64) { u = u +% 1u64 }
     }
-    p = p + l
+    p = p +% l
   }
-  if (style == ST_PLAIN) { u } else { u + 2u64 }
+  if (style == ST_PLAIN) { u } else { u +% 2u64 }
 }
 
 // ---- writing -----------------------------------------------------------------------------
 
 fun putBytes(out: &mut Bytes, o: U64, x: &Bytes, a: U64, len: U64): U64 {
-  if (a <= x.len && len <= x.len - a && o <= out.len && len <= out.len - o) { copyBytes(out, o, x, a, len) }
+  if (a <= x.len && len <= x.len -% a && o <= out.len && len <= out.len -% o) { copyBytes(out, o, x, a, len) }
   o +% len
 }
 
@@ -550,7 +550,7 @@ inline fun dumpEscape(c: U64): U64 {
 fun putDouble(out: &mut Bytes, o0: U64, x: &Bytes, a: U64, e: U64): U64 {
   var o = putc(out, o0, 34u8)
   var p = a
-  for (it in 0u64 until e - a) {
+  for (it in 0u64 until e -% a) {
     if (p >= e || p >= x.len) { break }
     val (cp, l) = cpAt(x, p, e)
     val es = dumpEscape(cp)
@@ -563,9 +563,9 @@ fun putDouble(out: &mut Bytes, o0: U64, x: &Bytes, a: U64, e: U64): U64 {
       o = putc(out, o, 92u8)
       val nd = if (cp <= 0xFFu64) { 2u64 } else if (cp <= 0xFFFFu64) { 4u64 } else { 8u64 }
       o = putc(out, o, if (nd == 2u64) { 120u8 } else if (nd == 4u64) { 117u8 } else { 85u8 })
-      for (k in 0u64 until nd) { o = putc(out, o, HEXU[(cp >> (4u64 * (nd - 1u64 - k))) & 15u64]) }
+      for (k in 0u64 until nd) { o = putc(out, o, HEXU[(cp >> ((4u64 *% (nd -% 1u64 -% k)) & 63u64)) & 15u64]) }
     }
-    p = p + l
+    p = p +% l
   }
   putc(out, o, 34u8)
 }
@@ -575,12 +575,12 @@ fun putSingle(out: &mut Bytes, o0: U64, x: &Bytes, a: U64, e: U64): U64 {
   var seg = a
   for (p in a until e) {
     if (p < x.len && x[p] == 39u8) {
-      o = putBytes(out, o, x, seg, p + 1u64 - seg)
+      o = putBytes(out, o, x, seg, p +% 1u64 -% seg)
       o = putc(out, o, 39u8)
-      seg = p + 1u64
+      seg = p +% 1u64
     }
   }
-  if (seg < e) { o = putBytes(out, o, x, seg, e - seg) }
+  if (seg < e) { o = putBytes(out, o, x, seg, e -% seg) }
   putc(out, o, 39u8)
 }
 
@@ -590,8 +590,8 @@ fun putPair(out: &mut Bytes, o: U64, c1: U8, c2: U8): U64 {
 }
 
 fun putSpaces(out: &mut Bytes, o: U64, k: U64): U64 {
-  if (o <= out.len && k <= out.len - o) {
-    for (i in 0u64 until k) { out[o + i] = 32u8 }
+  if (o <= out.len && k <= out.len -% o) {
+    for (i in 0u64 until k) { out[o +% i] = 32u8 }
   }
   o +% k
 }
@@ -602,31 +602,31 @@ fun putLiteral(out: &mut Bytes, o0: U64, x: &Bytes, a: U64, e: U64, level: U64):
   var o = putc(out, o0, 124u8)
   // needIndentIndicator: /^\n* /
   var q = a
-  for (it in 0u64 until e - a) {
+  for (it in 0u64 until e -% a) {
     if (q >= e || x[q] != 10u8) { break }
-    q = q + 1u64
+    q = q +% 1u64
   }
   if (q < e && x[q] == 32u8) { o = putc(out, o, 50u8) }
-  val clip = x[e - 1u64] == 10u8
-  val keep = clip && (e - a == 1u64 || x[e - 2u64] == 10u8)
+  val clip = x[e -% 1u64] == 10u8
+  val keep = clip && (e -% a == 1u64 || getb(x, e -% 2u64) == 10u8)
   if (keep) { o = putc(out, o, 43u8) } else if (!clip) { o = putc(out, o, 45u8) }
   o = putc(out, o, 10u8)
   val ind = 2u64 *% (if (level == 0u64) { 1u64 } else { level })
   var ls = a
-  for (it in 0u64 until e - a + 1u64) {
+  for (it in 0u64 until e -% a +% 1u64) {
     if (ls >= e) { break }
     var le = ls
-    for (k in 0u64 until e - ls) {
+    for (k in 0u64 until e -% ls) {
       if (le >= e || x[le] == 10u8) { break }
-      le = le + 1u64
+      le = le +% 1u64
     }
     val withLf = le < e
     // a line other than "\n" alone gets the indentation
     if (le > ls) { o = putSpaces(out, o, ind) }
-    o = putBytes(out, o, x, ls, le - ls)
+    o = putBytes(out, o, x, ls, le -% ls)
     // the line break, but for the text's last one (dropEndingNewline)
-    if (withLf && le + 1u64 < e) { o = putc(out, o, 10u8) }
-    ls = le + 1u64
+    if (withLf && le +% 1u64 < e) { o = putc(out, o, 10u8) }
+    ls = le +% 1u64
   }
   o
 }
@@ -634,10 +634,10 @@ fun putLiteral(out: &mut Bytes, o0: U64, x: &Bytes, a: U64, e: U64, level: U64):
 // a string scalar in its style
 fun putStrYaml(out: &mut Bytes, o: U64, x: &Bytes, a: U64, e: U64, style: U64, level: U64): U64 {
   if (style == ST_EMPTY) { return putPair(out, o, 39u8, 39u8) }
-  if (style == ST_PLAIN) { return putBytes(out, o, x, a, e - a) }
+  if (style == ST_PLAIN) { return putBytes(out, o, x, a, e -% a) }
   if (style == ST_RAWQ) {
     val o1 = putc(out, o, 39u8)
-    val o2 = putBytes(out, o1, x, a, e - a)
+    val o2 = putBytes(out, o1, x, a, e -% a)
     return putc(out, o2, 39u8)
   }
   if (style == ST_SINGLE) { return putSingle(out, o, x, a, e) }
@@ -648,27 +648,27 @@ fun putStrYaml(out: &mut Bytes, o: U64, x: &Bytes, a: U64, e: U64, style: U64, l
 // a number as js-yaml's int / float types represent it
 fun putNumYaml(out: &mut Bytes, o: U64, sb: &mut Bytes, t: U64, bits: U64): U64 {
   val mag = bits & 0x7FFF_FFFF_FFFF_FFFFu64
-  if (mag > 0x7FF0_0000_0000_0000u64) { return putBytes(out, o, b".nan", 0u64, 4u64) }
+  if (mag > 0x7FF0_0000_0000_0000u64) { return putTabOut(out, o, 0u64, 4u64) }
   if (mag == 0x7FF0_0000_0000_0000u64) {
-    if ((bits >> 63) != 0u64) { return putBytes(out, o, b"-.inf", 0u64, 5u64) }
-    return putBytes(out, o, b".inf", 0u64, 4u64)
+    if ((bits >> 63) != 0u64) { return putTabOut(out, o, 4u64, 5u64) }
+    return putTabOut(out, o, 5u64, 4u64)
   }
-  if (bits == 0x8000_0000_0000_0000u64) { return putBytes(out, o, b"-0.0", 0u64, 4u64) }
-  if (t > sb.len || sb.len - t < 40u64) { return o }
+  if (bits == 0x8000_0000_0000_0000u64) { return putTabOut(out, o, 9u64, 4u64) }
+  if (t > sb.len || sb.len -% t < 40u64) { return o }
   val k = jsNum(sb, t, bits)
   if (isJsInteger(bits)) { return putBytes(out, o, sb, t, k) }
   // SCIENTIFIC_WITHOUT_DOT (/^[-+]?[0-9]+e/): "5e-7" as "5.e-7"
   var p = t
-  if (p < t + k && sb[p] == 45u8) { p = p + 1u64 }
+  if (p < t +% k && sb[p] == 45u8) { p = p +% 1u64 }
   val d0 = p
   for (it in 0u64 until 25u64) {
-    if (p >= t + k || p >= sb.len || !isDigit(sb[p])) { break }
-    p = p + 1u64
+    if (p >= t +% k || p >= sb.len || !isDigit(sb[p])) { break }
+    p = p +% 1u64
   }
-  if (p > d0 && p < t + k && p < sb.len && sb[p] == 101u8) {
-    val o1 = putBytes(out, o, sb, t, p - t)
+  if (p > d0 && p < t +% k && p < sb.len && sb[p] == 101u8) {
+    val o1 = putBytes(out, o, sb, t, p -% t)
     val o2 = putc(out, o1, 46u8)
-    return putBytes(out, o2, sb, p, t + k - p)
+    return putBytes(out, o2, sb, p, t +% k -% p)
   }
   putBytes(out, o, sb, t, k)
 }
@@ -735,48 +735,54 @@ fun dumpYaml(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, out: &mut Bytes, ro
       if (count > limit) { return perr(E_EXPANSION) }
       if (bigColl(ws, v)) {
         if (sp >= ES_MAX / 2u64) { return perr(E_DEPTH) }
-        val f = ES_BASE + 4u64 * sp
+        val f = ES_BASE +% 4u64 *% sp
         wset(ws, f, v)
-        wset(ws, f + 1u64, nb(ws, v))
-        wset(ws, f + 2u64, lvl)
-        wset(ws, f + 3u64, if (compact) { 1u64 } else { 0u64 })
-        sp = sp + 1u64
+        wset(ws, f +% 1u64, nb(ws, v))
+        wset(ws, f +% 2u64, lvl)
+        wset(ws, f +% 3u64, if (compact) { 1u64 } else { 0u64 })
+        sp = sp +% 1u64
       } else {
         o = putScalarYaml(ws, s, sb, out, o, v, lvl)
       }
     } else {
       if (sp == 0u64) { break }
-      val f = ES_BASE + 4u64 * (sp - 1u64)
+      val f = ES_BASE +% 4u64 *% (sp -% 1u64)
       val node = wget(ws, f)
-      val cur = wget(ws, f + 1u64)
+      val cur = wget(ws, f +% 1u64)
       if (cur == 0u64) {
-        sp = sp - 1u64
+        sp = sp -% 1u64
       } else {
-        val level = wget(ws, f + 2u64)
-        val flags = wget(ws, f + 3u64)
+        val level = wget(ws, f +% 2u64)
+        val flags = wget(ws, f +% 3u64)
         // a line break before every element but a compact collection's first
         if ((flags & 1u64) == 0u64 || (flags & 2u64) != 0u64) { o = putIndent(out, o, 2u64, level) }
-        wset(ws, f + 3u64, flags | 2u64)
+        wset(ws, f +% 3u64, flags | 2u64)
         if (nkind(ws, node) == K_SEQ) {
           o = putc(out, o, 45u8)
           o = putc(out, o, 32u8)
           v = wget(ws, cur)
-          wset(ws, f + 1u64, wget(ws, cur + 1u64))
+          wset(ws, f +% 1u64, wget(ws, cur +% 1u64))
           compact = true
         } else {
-          val (o1, explicit) = putKeyYaml(ws, s, sb, out, o, wget(ws, cur + 2u64), level + 1u64)
+          val (o1, explicit) = putKeyYaml(ws, s, sb, out, o, wget(ws, cur +% 2u64), level +% 1u64)
           o = o1
           if (explicit) { o = putIndent(out, o, 2u64, level) }
           v = wget(ws, cur)
-          wset(ws, f + 1u64, wget(ws, cur + 1u64) & 0x7FFF_FFFF_FFFF_FFFFu64)
+          wset(ws, f +% 1u64, wget(ws, cur +% 1u64) & 0x7FFF_FFFF_FFFF_FFFFu64)
           o = putc(out, o, 58u8)
           if (explicit || !bigColl(ws, v)) { o = putc(out, o, 32u8) }
           compact = explicit
         }
-        lvl = level + 1u64
+        lvl = level +% 1u64
         have = true
       }
     }
   }
   putc(out, o, 10u8)
+}
+
+// putTab for out, which counts on past its end (the length a larger out would need)
+fun putTabOut(out: &mut Bytes, o: U64, a: U64, len: U64): U64 {
+  val r = putTab(out, o, a, len)
+  if (r == NONE) { o +% len } else { r }
 }

@@ -31,19 +31,19 @@ fun dateMs(bits: U64): (Bool, I64) {
   // the values made here are integers below 8.64e15 in magnitude
   val mag = bits & 0x7FFF_FFFF_FFFF_FFFFu64
   if (mag == 0u64) { return (true, 0i64) }
-  if (be < 1023u64 || be > 1075u64 + 10u64) { return (true, 0i64) }
+  if (be < 1023u64 || be > 1075u64 +% 10u64) { return (true, 0i64) }
   val m = (bits & 0xF_FFFF_FFFF_FFFFu64) | 0x10_0000_0000_0000u64
-  val v = if (be >= 1075u64) { m << ((be - 1075u64) & 63u64) } else { m >> ((1075u64 - be) & 63u64) }
+  val v = if (be >= 1075u64) { m << ((be -% 1075u64) & 63u64) } else { m >> ((1075u64 -% be) & 63u64) }
   val iv = v.truncI64()
   (true, if ((bits >> 63) == 1u64) { 0i64 -% iv } else { iv })
 }
 
 fun put2(v: &mut Bytes, p: U64, x: I64): U64 {
-  if (p > v.len || v.len - p < 2u64) { return p }
+  if (p > v.len || v.len -% p < 2u64) { return p }
   val u = (if (x < 0i64) { 0i64 } else { x }).truncU64() % 100u64
-  v[p] = (48u64 + u / 10u64).truncU8()
-  v[p + 1u64] = (48u64 + u % 10u64).truncU8()
-  p + 2u64
+  v[p] = (48u64 +% u / 10u64).truncU8()
+  v[p +% 1u64] = (48u64 +% u % 10u64).truncU8()
+  p +% 2u64
 }
 
 // (days, hours, minutes, seconds, ms) of a time value
@@ -55,33 +55,33 @@ fun dateParts(t: I64): (I64, I64, I64, I64, I64) {
 
 // toISOString of the time value t at v[p ..) (at least 32 bytes): the end
 fun dateIso(v: &mut Bytes, p0: U64, t: I64): U64 {
-  if (p0 > v.len || v.len - p0 < 32u64) { return p0 }
+  if (p0 > v.len || v.len -% p0 < 32u64) { return p0 }
   val (days, h, mi, sec, ms) = dateParts(t)
   val (y, m, d) = civil(days)
   var p = p0
   if (y < 0i64 || y > 9999i64) {
-    v[p] = if (y < 0i64) { 45u8 } else { 43u8 }
+    setb(v, p, if (y < 0i64) { 45u8 } else { 43u8 })
     val ay = (if (y < 0i64) { 0i64 -% y } else { y }).truncU64()
-    putDigits(v, p + 1u64, ay % 1000000u64, 6u64)
-    p = p + 7u64
+    putDigits(v, p +% 1u64, ay % 1000000u64, 6u64)
+    p = p +% 7u64
   } else {
     putDigits(v, p, y.truncU64(), 4u64)
-    p = p + 4u64
+    p = p +% 4u64
   }
-  v[p] = 45u8
-  p = put2(v, p + 1u64, m)
-  v[p] = 45u8
-  p = put2(v, p + 1u64, d)
-  v[p] = 84u8
-  p = put2(v, p + 1u64, h)
-  v[p] = 58u8
-  p = put2(v, p + 1u64, mi)
-  v[p] = 58u8
-  p = put2(v, p + 1u64, sec)
-  v[p] = 46u8
-  putDigits(v, p + 1u64, ms.truncU64() % 1000u64, 3u64)
-  v[p + 4u64] = 90u8
-  p + 5u64
+  setb(v, p, 45u8)
+  p = put2(v, p +% 1u64, m)
+  setb(v, p, 45u8)
+  p = put2(v, p +% 1u64, d)
+  setb(v, p, 84u8)
+  p = put2(v, p +% 1u64, h)
+  setb(v, p, 58u8)
+  p = put2(v, p +% 1u64, mi)
+  setb(v, p, 58u8)
+  p = put2(v, p +% 1u64, sec)
+  setb(v, p, 46u8)
+  putDigits(v, p +% 1u64, ms.truncU64() % 1000u64, 3u64)
+  setb(v, p +% 4u64, 90u8)
+  p +% 5u64
 }
 
 const WEEKDAYS: Array<U8, 21> = [83, 117, 110, 77, 111, 110, 84, 117, 101, 87, 101, 100, 84, 104, 117, 70, 114, 105, 83, 97, 116]
@@ -91,60 +91,57 @@ const MONTHS: Array<U8, 36> = [74, 97, 110, 70, 101, 98, 77, 97, 114, 65, 112, 1
 // Date.prototype.toString in UTC ("Fri Dec 14 2001 21:59:43 GMT+0000 (Coordinated Universal
 // Time)") at v[p ..) (at least 80 bytes): the end
 fun dateString(v: &mut Bytes, p0: U64, t: I64): U64 {
-  if (p0 > v.len || v.len - p0 < 80u64) { return p0 }
+  if (p0 > v.len || v.len -% p0 < 80u64) { return p0 }
   val (days, h, mi, sec, ms) = dateParts(t)
   val (y, m, d) = civil(days)
   val wd = ((days % 7i64 +% 11i64) % 7i64).truncU64() % 7u64
   var p = p0
-  for (i in 0u64 until 3u64) { v[p + i] = WEEKDAYS[(3u64 * wd + i) % 21u64] }
-  v[p + 3u64] = 32u8
+  for (i in 0u64 until 3u64) { setb(v, p +% i, WEEKDAYS[(3u64 *% wd +% i) % 21u64]) }
+  setb(v, p +% 3u64, 32u8)
   val mo = (m -% 1i64).truncU64() % 12u64
-  for (i in 0u64 until 3u64) { v[p + 4u64 + i] = MONTHS[(3u64 * mo + i) % 36u64] }
-  v[p + 7u64] = 32u8
-  p = put2(v, p + 8u64, d)
-  v[p] = 32u8
-  p = p + 1u64
+  for (i in 0u64 until 3u64) { setb(v, p +% 4u64 +% i, MONTHS[(3u64 *% mo +% i) % 36u64]) }
+  setb(v, p +% 7u64, 32u8)
+  p = put2(v, p +% 8u64, d)
+  setb(v, p, 32u8)
+  p = p +% 1u64
   if (y < 0i64) {
-    v[p] = 45u8
-    putDigits(v, p + 1u64, (0i64 -% y).truncU64() % 1000000u64, 6u64)
-    p = p + 7u64
+    setb(v, p, 45u8)
+    putDigits(v, p +% 1u64, (0i64 -% y).truncU64() % 1000000u64, 6u64)
+    p = p +% 7u64
   } else {
     val yd = digitCount(y.truncU64())
     val nd = if (yd < 4u64) { 4u64 } else { yd }
     putDigits(v, p, y.truncU64(), nd)
-    p = p + nd
+    p = p +% nd
   }
-  v[p] = 32u8
-  p = put2(v, p + 1u64, h)
-  v[p] = 58u8
-  p = put2(v, p + 1u64, mi)
-  v[p] = 58u8
-  p = put2(v, p + 1u64, sec)
+  setb(v, p, 32u8)
+  p = put2(v, p +% 1u64, h)
+  setb(v, p, 58u8)
+  p = put2(v, p +% 1u64, mi)
+  setb(v, p, 58u8)
+  p = put2(v, p +% 1u64, sec)
   // " GMT+0000 (Coordinated Universal Time)"
-  val tail = b" GMT+0000 (Coordinated Universal Time)"
-  for (i in 0u64 until tail.len) {
-    if (p + i < v.len) { v[p + i] = tail[i] }
-  }
-  p + tail.len
+  val r = putTab(v, p, 13u64, 38u64)
+  if (r == NONE) { p +% 38u64 } else { r }
 }
 
 // "[object Object]", "null", "true", "false", "Invalid Date"
 fun putLit(v: &mut Bytes, p: U64, which: U64): U64 {
-  val lit = if (which == 0u64) { b"[object Object]" } else if (which == 1u64) { b"null" }
-            else if (which == 2u64) { b"true" } else if (which == 3u64) { b"false" } else { b"Invalid Date" }
-  if (p > v.len || v.len - p < lit.len) { return NONE }
-  for (i in 0u64 until lit.len) { v[p + i] = lit[i] }
-  p + lit.len
+  if (which == 0u64) { return putTab(v, p, 51u64, 15u64) }
+  if (which == 1u64) { return putTab(v, p, 66u64, 4u64) }
+  if (which == 2u64) { return putTab(v, p, 70u64, 4u64) }
+  if (which == 3u64) { return putTab(v, p, 74u64, 5u64) }
+  putTab(v, p, 79u64, 12u64)
 }
 
 // String() of a node that is not a K_STR, K_SEQ or K_MAP, appended to sb at t: the end, or
 // NONE when sb is full. A K_STR is copied (for a joined array).
 fun strScalar(ws: &Slice<U64>, s: &Bytes, sb: &mut Bytes, t: U64, node: U64): U64 {
   val kind = nkind(ws, node)
-  if (t > sb.len || sb.len - t < 96u64) { return NONE }
+  if (t > sb.len || sb.len -% t < 96u64) { return NONE }
   if (node == 0u64) { return putLit(sb, t, 1u64) }
   if (kind == K_BOOL) { return putLit(sb, t, if (na(ws, node) != 0u64) { 2u64 } else { 3u64 }) }
-  if (kind == K_NUM) { return t + jsNum(sb, t, nb(ws, node)) }
+  if (kind == K_NUM) { return t +% jsNum(sb, t, nb(ws, node)) }
   if (kind == K_DATE) {
     val (ok, ms) = dateMs(nb(ws, node))
     if (!ok) { return putLit(sb, t, 4u64) }
@@ -153,9 +150,9 @@ fun strScalar(ws: &Slice<U64>, s: &Bytes, sb: &mut Bytes, t: U64, node: U64): U6
   if (kind == K_MAP) { return putLit(sb, t, 0u64) }
   if (kind == K_STR) {
     val (src, off, len) = strRef(ws, node)
-    if (sb.len - t < len) { return NONE }
+    if (sb.len -% t < len) { return NONE }
     if (src) { copyBytes(sb, t, s, off, len) } else { moveBytes(sb, t, off, len) }
-    return t + len
+    return t +% len
   }
   if (kind == K_BIN) {
     // "1,2,3"
@@ -163,15 +160,15 @@ fun strScalar(ws: &Slice<U64>, s: &Bytes, sb: &mut Bytes, t: U64, node: U64): U6
     val off = nb(ws, node)
     var o = t
     for (i in 0u64 until len) {
-      if (o > sb.len || sb.len - o < 8u64) { return NONE }
+      if (o > sb.len || sb.len -% o < 8u64) { return NONE }
       if (i > 0u64) {
         sb[o] = 44u8
-        o = o + 1u64
+        o = o +% 1u64
       }
-      val byte = if (off + i < sb.len) { sb[off + i] } else { 0u8 }
+      val byte = if (off +% i < sb.len) { sb[off +% i] } else { 0u8 }
       val nd = digitCount(byte.toU64())
       putDigits(sb, o, byte.toU64(), nd)
-      o = o + nd
+      o = o +% nd
     }
     return o
   }
@@ -195,21 +192,21 @@ fun keyStr(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, node: U64): (U64, U64
       if (i > 0u64) {
         if (t >= sb.len) { return (E_SB, 0u64) }
         sb[t] = 44u8
-        t = t + 1u64
+        t = t +% 1u64
       }
       // null and undefined elements join as ""
       if (el != 0u64) {
         t = strScalar(ws, s, sb, t, el)
         if (t == NONE) { return (E_SB, 0u64) }
       }
-      c = wget(ws, c + 1u64)
+      c = wget(ws, c +% 1u64)
     }
   } else {
     t = strScalar(ws, s, sb, t, node)
     if (t == NONE) { return (E_SB, 0u64) }
   }
   wset(ws, H_SBTOP, t)
-  val k = newNode(ws, K_STR, 0u64, t - t0, t0)
+  val k = newNode(ws, K_STR, 0u64, t -% t0, t0)
   if (k == 0u64) { return (E_WS, 0u64) }
   (0u64, k)
 }

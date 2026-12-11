@@ -41,17 +41,17 @@ fun digitCount(x: U64): U64 {
   for (it in 0u64 until 20u64) {
     if (y < 10u64) { break }
     y = y / 10u64
-    n = n + 1u64
+    n = n +% 1u64
   }
   n
 }
 
 // writes x as exactly nd digits at v[p ..) (zeros first); false if it does not fit
 fun putDigits(v: &mut Bytes, p: U64, x: U64, nd: U64): Bool {
-  if (p > v.len || nd > v.len - p || nd > 20u64) { return false }
+  if (p > v.len || nd > v.len -% p || nd > 20u64) { return false }
   var y = x
   for (i in 0u64 until nd) {
-    v[p + nd - 1u64 - i] = (48u64 + y % 10u64).truncU8()
+    v[p +% nd -% 1u64 -% i] = (48u64 +% y % 10u64).truncU8()
     y = y / 10u64
   }
   true
@@ -60,38 +60,38 @@ fun putDigits(v: &mut Bytes, p: U64, x: U64, nd: U64): Bool {
 // Number::toString of the double with bits b, written at v[p ..): the bytes written (at
 // most 25), or 0 when fewer than 32 bytes are left at p
 fun jsNum(v: &mut Bytes, p: U64, b: U64): U64 {
-  if (p > v.len || v.len - p < 32u64) { return 0u64 }
+  if (p > v.len || v.len -% p < 32u64) { return 0u64 }
   val mag = b & 0x7FFF_FFFF_FFFF_FFFFu64
   if (mag > 0x7FF0_0000_0000_0000u64) {
-    v[p] = 78u8
-    v[p + 1u64] = 97u8
-    v[p + 2u64] = 78u8
+    setb(v, p, 78u8)
+    setb(v, p +% 1u64, 97u8)
+    setb(v, p +% 2u64, 78u8)
     return 3u64
   }
   var o = p
   if ((b >> 63) == 1u64 && mag != 0u64) {
-    v[o] = 45u8
-    o = o + 1u64
+    setb(v, o, 45u8)
+    o = o +% 1u64
   }
   if (mag == 0x7FF0_0000_0000_0000u64) {
     // "Infinity"
     v.storeLe64(o, 0x7974_696e_6966_6e49u64)
-    return o + 8u64 - p
+    return o +% 8u64 -% p
   }
   if (mag == 0u64) {
-    v[o] = 48u8
-    return o + 1u64 - p
+    setb(v, o, 48u8)
+    return o +% 1u64 -% p
   }
   // an integer below 2^53: its digits are the shortest ones
   val be = mag >> 52
   if (be >= 1023u64 && be < 1075u64) {
-    val sh = 1075u64 - be
+    val sh = 1075u64 -% be
     val m = (mag & 0xF_FFFF_FFFF_FFFFu64) | 0x10_0000_0000_0000u64
     if ((m & ((1u64 << sh) -% 1u64)) == 0u64) {
       val iv = m >> sh
       val ni = digitCount(iv)
       putDigits(v, o, iv, ni)
-      return o + ni - p
+      return o +% ni -% p
     }
   }
   val (s, e) = shortest(mag)
@@ -101,45 +101,45 @@ fun jsNum(v: &mut Bytes, p: U64, b: U64): U64 {
   val k = nd.truncI64()
   if (k <= n && n <= 21i64) {
     putDigits(v, o, s, nd)
-    o = o + nd
-    val z = (n - k).truncU64()
-    for (i in 0u64 until z) { v[o + i] = 48u8 }
-    return o + z - p
+    o = o +% nd
+    val z = (n -% k).truncU64()
+    for (i in 0u64 until z) { setb(v, o +% i, 48u8) }
+    return o +% z -% p
   }
   if (0i64 < n && n <= 21i64) {
     val ip = n.truncU64()
     // the digits, then the fraction moved one place on over the point
     putDigits(v, o, s, nd)
-    for (t in 0u64 until nd - ip) {
-      val i = nd - 1u64 - t
-      v[o + i + 1u64] = v[o + i]
+    for (t in 0u64 until nd -% ip) {
+      val i = nd -% 1u64 -% t
+      setb(v, o +% i +% 1u64, getb(v, o +% i))
     }
-    v[o + ip] = 46u8
-    return o + nd + 1u64 - p
+    setb(v, o +% ip, 46u8)
+    return o +% nd +% 1u64 -% p
   }
   if (-6i64 < n && n <= 0i64) {
-    val z = (0i64 - n).truncU64()
-    v[o] = 48u8
-    v[o + 1u64] = 46u8
-    for (i in 0u64 until z) { v[o + 2u64 + i] = 48u8 }
-    putDigits(v, o + 2u64 + z, s, nd)
-    return o + 2u64 + z + nd - p
+    val z = (0i64 -% n).truncU64()
+    setb(v, o, 48u8)
+    setb(v, o +% 1u64, 46u8)
+    for (i in 0u64 until z) { setb(v, o +% 2u64 +% i, 48u8) }
+    putDigits(v, o +% 2u64 +% z, s, nd)
+    return o +% 2u64 +% z +% nd -% p
   }
   // d[.ddd]e+X
-  putDigits(v, o + 1u64, s, nd)
-  v[o] = v[o + 1u64]
-  var q = o + 1u64
+  putDigits(v, o +% 1u64, s, nd)
+  setb(v, o, getb(v, o +% 1u64))
+  var q = o +% 1u64
   if (nd > 1u64) {
-    v[o + 1u64] = 46u8
-    q = o + 1u64 + nd
+    setb(v, o +% 1u64, 46u8)
+    q = o +% 1u64 +% nd
   }
-  v[q] = 101u8
+  setb(v, q, 101u8)
   val x = n -% 1i64
-  v[q + 1u64] = if (x < 0i64) { 45u8 } else { 43u8 }
+  setb(v, q +% 1u64, if (x < 0i64) { 45u8 } else { 43u8 })
   val ax = if (x < 0i64) { (0i64 -% x).truncU64() } else { x.truncU64() }
   val xd = digitCount(ax)
-  putDigits(v, q + 2u64, ax, xd)
-  q + 2u64 + xd - p
+  putDigits(v, q +% 2u64, ax, xd)
+  q +% 2u64 +% xd -% p
 }
 
 // is the double with bits b an integer (finite, not -0)? js-yaml's isInteger predicate
@@ -151,6 +151,6 @@ fun isJsInteger(b: U64): Bool {
   if (be == 0u64) { return (b & 0x7FFF_FFFF_FFFF_FFFFu64) == 0u64 }
   if (be >= 1075u64) { return true }
   if (be < 1023u64) { return false }
-  val fracBits = 1075u64 - be
+  val fracBits = 1075u64 -% be
   ((b & 0xF_FFFF_FFFF_FFFFu64) & ((1u64 << (fracBits & 63u64)) -% 1u64)) == 0u64
 }

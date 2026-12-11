@@ -189,8 +189,8 @@ inline fun nset(ws: &mut Slice<U64>, n: U64, kind: U64, flags: U64, a: U64, b: U
 // k words of the arena, or 0 when it is full (E_WS)
 inline fun alloc(ws: &mut Slice<U64>, k: U64): U64 {
   val top = wget(ws, H_TOP)
-  if (top < ARENA || top > ws.len || ws.len - top < k) { return 0u64 }
-  wset(ws, H_TOP, top + k)
+  if (top < ARENA || top > ws.len || ws.len -% top < k) { return 0u64 }
+  wset(ws, H_TOP, top +% k)
   top
 }
 
@@ -220,9 +220,9 @@ inline fun isFlowInd(c: U8): Bool = c == 44u8 || c == 91u8 || c == 93u8 || c == 
 inline fun isDigit(c: U8): Bool = c >= 48u8 && c <= 57u8
 
 inline fun hexVal(c: U8): U64 {
-  if (c >= 48u8 && c <= 57u8) { return (c - 48u8).toU64() }
+  if (c >= 48u8 && c <= 57u8) { return (c -% 48u8).toU64() }
   val l = c | 32u8
-  if (l >= 97u8 && l <= 102u8) { return (l - 87u8).toU64() }
+  if (l >= 97u8 && l <= 102u8) { return (l -% 87u8).toU64() }
   NONE
 }
 
@@ -233,13 +233,35 @@ inline fun spanLen(s: U64): U64 = s >> 32
 
 // copy n bytes of src at s to dst at d (nothing if either is out of range)
 inline fun copyBytes(dst: &mut Bytes, d: U64, src: &Bytes, s: U64, n: U64) {
-  if (d <= dst.len && n <= dst.len - d && s <= src.len && n <= src.len - s) {
+  if (d <= dst.len && n <= dst.len -% d && s <= src.len && n <= src.len -% s) {
     dst.sub(d, n).copyFrom(src.sub(s, n))
   }
 }
 
 // within one buffer (non-overlapping or forward), byte by byte
 fun moveBytes(b: &mut Bytes, d: U64, s: U64, n: U64) {
-  if (d > b.len || n > b.len - d || s > b.len || n > b.len - s) { return }
-  for (i in 0u64 until n) { b[d + i] = b[s + i] }
+  if (d > b.len || n > b.len -% d || s > b.len || n > b.len -% s) { return }
+  for (i in 0u64 until n) { b[d +% i] = b[s +% i] }
+}
+
+// a store / load that is skipped / reads 0 past the end (the callers have checked the room
+// already; the checker cannot follow their offsets through the wrapping arithmetic)
+inline fun setb(v: &mut Bytes, i: U64, c: U8): Bool {
+  if (i < v.len) { v[i] = c }
+  true
+}
+inline fun getb(v: &Bytes, i: U64): U8 = if (i < v.len) { v[i] } else { 0u8 }
+
+// the fixed texts the writers copy (byte-string literals allocate in this compiler)
+const LITS: Array<U8, 91> = [46, 110, 97, 110, 45, 46, 105, 110, 102, 45, 48, 46, 48, 32, 71, 77, 84, 43, 48, 48, 48, 48, 32, 40, 67, 111, 111, 114, 100, 105, 110, 97, 116, 101, 100, 32, 85, 110, 105, 118, 101, 114, 115, 97, 108, 32, 84, 105, 109, 101, 41, 91, 111, 98, 106, 101, 99, 116, 32, 79, 98, 106, 101, 99, 116, 93, 110, 117, 108, 108, 116, 114, 117, 101, 102, 97, 108, 115, 101, 73, 110, 118, 97, 108, 105, 100, 32, 68, 97, 116, 101]
+
+// LITS[a, a + len) into v at p when it fits: p + len, or NONE
+fun putTab(v: &mut Bytes, p: U64, a: U64, len: U64): U64 {
+  if (p > v.len || v.len - p < len || a > 91u64 || len > 91u64 - a) { return NONE }
+  for (i in 0u64 until len) {
+    val q = p +% i
+    val k = a +% i
+    if (q < v.len && k < 91u64) { v[q] = LITS[k] }
+  }
+  p +% len
 }

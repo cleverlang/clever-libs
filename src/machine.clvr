@@ -97,7 +97,7 @@ fun call(ws: &mut Slice<U64>, back: U64, entry: U64): Bool {
     return false
   }
   if (sp > 0u64) { fput(ws, f, 0u64, back) }
-  wset(ws, R_SP, sp + 1u64)
+  wset(ws, R_SP, sp +% 1u64)
   wset(ws, R_PC, entry)
   true
 }
@@ -138,17 +138,17 @@ fun anchorTo(ws: &mut Slice<U64>, s: &Bytes, v: U64): Bool {
 // first two a1 and a2 (spans): 0 or an error (raised after the directive's line break)
 fun directive(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, na0: U64, ne: U64, argc: U64, a1: U64, a2: U64): U64 {
   if (ne > s.len || na0 > ne) { return 0u64 }
-  val len = ne - na0
+  val len = ne -% na0
   if (len == 4u64 && s.loadLe32(na0) == 0x4c4d4159u32) {
     if (wget(ws, H_VERSION) != 0u64) { return E_YAML_DUP }
     if (argc != 1u64) { return E_YAML_ARGS }
     // /^([0-9]+)\.([0-9]+)$/, major 1
     val o = spanOff(a1)
     val l = spanLen(a1)
-    if (o > s.len || l > s.len - o) { return E_YAML_ILL }
+    if (o > s.len || l > s.len -% o) { return E_YAML_ILL }
     var dot = NONE
     for (i in 0u64 until l) {
-      val c = s[o + i]
+      val c = s[o +% i]
       if (c == 46u8) {
         if (dot != NONE) { return E_YAML_ILL }
         dot = i
@@ -156,18 +156,18 @@ fun directive(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, na0: U64, ne: U64,
         return E_YAML_ILL
       }
     }
-    if (dot == NONE || dot == 0u64 || dot + 1u64 == l) { return E_YAML_ILL }
+    if (dot == NONE || dot == 0u64 || dot +% 1u64 == l) { return E_YAML_ILL }
     // parseInt(major) == 1: leading zeros, then "1"
     var major = 0u64
     for (i in 0u64 until dot) {
       if (major > 10u64) { break }
-      major = major * 10u64 + (s[o + i] - 48u8).toU64()
+      major = major *% 10u64 +% (getb(s, o +% i) -% 48u8).toU64()
     }
     if (major != 1u64) { return E_YAML_VERSION }
     wset(ws, H_VERSION, 1u64)
     return 0u64
   }
-  if (len == 3u64 && s[na0] == 84u8 && s[na0 + 1u64] == 65u8 && s[na0 + 2u64] == 71u8) {
+  if (len == 3u64 && s[na0] == 84u8 && s[na0 +% 1u64] == 65u8 && s[na0 +% 2u64] == 71u8) {
     if (argc != 2u64) { return E_TAG_ARGS }
     val ho = spanOff(a1)
     val hl = spanLen(a1)
@@ -181,11 +181,11 @@ fun directive(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, na0: U64, ne: U64,
     val t = wget(ws, H_SBTOP)
     val d = uriDecode(sb, t, s, po, po +% pl)
     if (d == NONE) { return E_TAG_PREFIX_URI }
-    if (d == NONE - 1u64) { return E_SB }
+    if (d == NONE -% 1u64) { return E_SB }
     wset(ws, H_SBTOP, d)
-    wset(ws, TAG_BASE + 2u64 * k, a1)
-    wset(ws, TAG_BASE + 2u64 * k + 1u64, span(t, d - t))
-    wset(ws, H_NTAGS, k + 1u64)
+    wset(ws, TAG_BASE +% 2u64 *% k, a1)
+    wset(ws, TAG_BASE +% 2u64 *% k +% 1u64, span(t, d -% t))
+    wset(ws, H_NTAGS, k +% 1u64)
     return 0u64
   }
   // unknown directives are a warning
@@ -194,11 +194,11 @@ fun directive(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, na0: U64, ne: U64,
 
 // readDocument up to its composeNode call (and the end of the stream)
 fun docStart(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
-  if (n == 0u64 || !(cpos(ws) < n - 1u64)) {
+  if (n == 0u64 || !(cpos(ws) < n -% 1u64)) {
     goto(ws, L_DONE)
     return
   }
-  wset(ws, H_DOCID, wget(ws, H_DOCID) + 1u64)
+  wset(ws, H_DOCID, wget(ws, H_DOCID) +% 1u64)
   wset(ws, H_VERSION, 0u64)
   wset(ws, H_NTAGS, 0u64)
   var hasDirectives = false
@@ -283,11 +283,11 @@ fun docAfter(ws: &mut Slice<U64>, s: &Bytes, n: U64) {
     return
   }
   wset(ws, cell, wget(ws, R_RESULT))
-  wset(ws, cell + 1u64, 0u64)
+  wset(ws, cell +% 1u64, 0u64)
   val last = wget(ws, H_DOCS_LAST)
-  if (last == 0u64) { wset(ws, H_DOCS, cell) } else { wset(ws, last + 1u64, cell) }
+  if (last == 0u64) { wset(ws, H_DOCS, cell) } else { wset(ws, last +% 1u64, cell) }
   wset(ws, H_DOCS_LAST, cell)
-  wset(ws, H_NDOCS, wget(ws, H_NDOCS) + 1u64)
+  wset(ws, H_NDOCS, wget(ws, H_NDOCS) +% 1u64)
   val p = cpos(ws)
   if (p == cls(ws) && docSep(s, n, p)) {
     if (at(s, n, p) == 46u8) {
@@ -659,8 +659,8 @@ fun seqEntry(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
     fail(ws, E_WS)
     return
   }
-  fput(ws, f, BLD + B_NODE, node)
-  fput(ws, f, BLD + B_LAST, 0u64)
+  fput(ws, f, BLD +% B_NODE, node)
+  fput(ws, f, BLD +% B_LAST, 0u64)
   if (!anchorTo(ws, s, node)) { return }
   seqLoop(ws, sb, s, n)
 }
@@ -681,7 +681,7 @@ fun seqLoop(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
     setPos(ws, p +% 1u64)
     val br = skipSep(ws, s, n, true)
     if (br != 0u64 && cli(ws) <= indent) {
-      if (!seqPush(ws, f + BLD, 0u64)) {
+      if (!seqPush(ws, f +% BLD, 0u64)) {
         fail(ws, E_WS)
         return
       }
@@ -691,7 +691,7 @@ fun seqLoop(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
       if (r == 0u64) {
         callCompose(ws, L_SEQ_ITEM, indent, CTX_BLOCK_IN, false, true)
       } else if (!failed(ws)) {
-        wset(ws, R_RET, r - 1u64)
+        wset(ws, R_RET, r -% 1u64)
         seqItem(ws, s, n)
       }
       return
@@ -702,7 +702,7 @@ fun seqLoop(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
 
 fun seqItem(ws: &mut Slice<U64>, s: &Bytes, n: U64) {
   val f = fb(ws)
-  if (!seqPush(ws, f + BLD, wget(ws, R_RESULT))) {
+  if (!seqPush(ws, f +% BLD, wget(ws, R_RESULT))) {
     fail(ws, E_WS)
     return
   }
@@ -726,7 +726,7 @@ fun seqEnd(ws: &mut Slice<U64>) {
     wset(ws, R_TAG, fget(ws, f, S_TAG))
     wset(ws, R_ANCHOR, fget(ws, f, S_ANCHOR))
     wset(ws, R_KIND, KD_SEQ)
-    wset(ws, R_RESULT, fget(ws, f, BLD + B_NODE))
+    wset(ws, R_RESULT, fget(ws, f, BLD +% B_NODE))
     ret(ws, true)
     return
   }
@@ -747,10 +747,10 @@ fun mapEntry(ws: &mut Slice<U64>, s: &Bytes, n: U64) {
   fput(ws, f, M_KLINE, 0u64)
   fput(ws, f, M_KLS, 0u64)
   fput(ws, f, M_KPOS, 0u64)
-  fput(ws, f, BLD + B_NODE, 0u64)
-  fput(ws, f, BLD + B_LAST, 0u64)
-  fput(ws, f, BLD + B_IDX, 0u64)
-  fput(ws, f, BLD + B_CAP, 0u64)
+  fput(ws, f, BLD +% B_NODE, 0u64)
+  fput(ws, f, BLD +% B_LAST, 0u64)
+  fput(ws, f, BLD +% B_IDX, 0u64)
+  fput(ws, f, BLD +% B_CAP, 0u64)
   if (cft(ws) != NONE) {
     ret(ws, false)
     return
@@ -758,7 +758,7 @@ fun mapEntry(ws: &mut Slice<U64>, s: &Bytes, n: U64) {
   // the mapping's node is made now only when an anchor names it (else once detected)
   if (wget(ws, R_ANCHOR) != NONE) {
     if (!mapNode(ws)) { return }
-    if (!anchorTo(ws, s, fget(ws, f, BLD + B_NODE))) { return }
+    if (!anchorTo(ws, s, fget(ws, f, BLD +% B_NODE))) { return }
   }
   goto(ws, L_MAP_LOOP)
 }
@@ -766,13 +766,13 @@ fun mapEntry(ws: &mut Slice<U64>, s: &Bytes, n: U64) {
 // the mapping's node, made when first needed; false (and E_WS) when the arena is full
 fun mapNode(ws: &mut Slice<U64>): Bool {
   val f = fb(ws)
-  if (fget(ws, f, BLD + B_NODE) != 0u64) { return true }
+  if (fget(ws, f, BLD +% B_NODE) != 0u64) { return true }
   val node = newNode(ws, K_MAP, 0u64, 0u64, 0u64)
   if (node == 0u64) {
     fail(ws, E_WS)
     return false
   }
-  fput(ws, f, BLD + B_NODE, node)
+  fput(ws, f, BLD +% B_NODE, node)
   true
 }
 
@@ -789,7 +789,7 @@ fun store(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, bld: U64, ktag: U64, k
         if (c == 0u64) { break }
         val r = mapMerge(ws, s, sb, bld, wget(ws, c))
         if (r != 0u64) { return r }
-        c = wget(ws, c + 1u64)
+        c = wget(ws, c +% 1u64)
       }
       return 0u64
     }
@@ -815,7 +815,7 @@ fun mapStoreF(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, withValue: Bool): 
   val f = fb(ws)
   if (!mapNode(ws)) { return false }
   val v = if (withValue) { fget(ws, f, M_VNODE) } else { 0u64 }
-  val e = store(ws, sb, s, f + BLD, fget(ws, f, M_KTAG), fget(ws, f, M_KNODE), v)
+  val e = store(ws, sb, s, f +% BLD, fget(ws, f, M_KTAG), fget(ws, f, M_KNODE), v)
   if (e != 0u64) {
     storeErr(ws, e, fget(ws, f, M_KLINE), fget(ws, f, M_KLS), fget(ws, f, M_KPOS))
     return false
@@ -869,7 +869,7 @@ fun mapLoop(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
   if (r == 0u64) {
     callCompose(ws, L_MAP_KEY, flowI, CTX_FLOW_OUT, false, true)
   } else if (!failed(ws)) {
-    wset(ws, R_RET, r - 1u64)
+    wset(ws, R_RET, r -% 1u64)
     mapKey(ws, sb, s, n)
   }
 }
@@ -935,7 +935,7 @@ fun mapCommon(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
     if (r == 0u64) {
       callCompose(ws, L_MAP_VALUE, indent, CTX_BLOCK_OUT, true, compact)
     } else if (!failed(ws)) {
-      wset(ws, R_RET, r - 1u64)
+      wset(ws, R_RET, r -% 1u64)
       mapValue(ws, sb, s, n)
     }
     return
@@ -977,7 +977,7 @@ fun mapFinish(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes) {
     if (!mapStoreF(ws, sb, s, false)) { return }
   }
   if (fget(ws, f, S_DETECTED) != 0u64) {
-    val node = fget(ws, f, BLD + B_NODE)
+    val node = fget(ws, f, BLD +% B_NODE)
     val e = mapOrder(ws, s, sb, node)
     if (e != 0u64) {
       fail(ws, e)
@@ -1008,10 +1008,10 @@ fun flowEntry(ws: &mut Slice<U64>, s: &Bytes, n: U64) {
     fail(ws, E_WS)
     return
   }
-  fput(ws, f, BLD + B_NODE, node)
-  fput(ws, f, BLD + B_LAST, 0u64)
-  fput(ws, f, BLD + B_IDX, 0u64)
-  fput(ws, f, BLD + B_CAP, 0u64)
+  fput(ws, f, BLD +% B_NODE, node)
+  fput(ws, f, BLD +% B_LAST, 0u64)
+  fput(ws, f, BLD +% B_IDX, 0u64)
+  fput(ws, f, BLD +% B_CAP, 0u64)
   if (!anchorTo(ws, s, node)) { return }
   setPos(ws, p +% 1u64)
   goto(ws, L_FLOW_LOOP)
@@ -1030,7 +1030,7 @@ fun flowLoop(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
   val mapping = fget(ws, f, W_MAPPING) != 0u64
   val term = if (mapping) { 125u8 } else { 93u8 }
   if (ch == term) {
-    val node = fget(ws, f, BLD + B_NODE)
+    val node = fget(ws, f, BLD +% B_NODE)
     if (mapping) {
       val e = mapOrder(ws, s, sb, node)
       if (e != 0u64) {
@@ -1105,7 +1105,7 @@ fun flowStore(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
   val kls = fget(ws, f, M_KLS)
   val kpos = fget(ws, f, M_KPOS)
   if (fget(ws, f, W_MAPPING) != 0u64) {
-    val e = store(ws, sb, s, f + BLD, fget(ws, f, M_KTAG), fget(ws, f, M_KNODE), fget(ws, f, M_VNODE))
+    val e = store(ws, sb, s, f +% BLD, fget(ws, f, M_KTAG), fget(ws, f, M_KNODE), fget(ws, f, M_VNODE))
     if (e != 0u64) {
       storeErr(ws, e, kline, kls, kpos)
       return
@@ -1117,11 +1117,11 @@ fun flowStore(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
       fail(ws, E_WS)
       return
     }
-    wset(ws, f + BLD2 + B_NODE, pm)
-    wset(ws, f + BLD2 + B_LAST, 0u64)
-    wset(ws, f + BLD2 + B_IDX, 0u64)
-    wset(ws, f + BLD2 + B_CAP, 0u64)
-    val e = store(ws, sb, s, f + BLD2, fget(ws, f, M_KTAG), fget(ws, f, M_KNODE), fget(ws, f, M_VNODE))
+    wset(ws, f +% BLD2 +% B_NODE, pm)
+    wset(ws, f +% BLD2 +% B_LAST, 0u64)
+    wset(ws, f +% BLD2 +% B_IDX, 0u64)
+    wset(ws, f +% BLD2 +% B_CAP, 0u64)
+    val e = store(ws, sb, s, f +% BLD2, fget(ws, f, M_KTAG), fget(ws, f, M_KNODE), fget(ws, f, M_VNODE))
     if (e != 0u64) {
       storeErr(ws, e, kline, kls, kpos)
       return
@@ -1131,12 +1131,12 @@ fun flowStore(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
       fail(ws, e2)
       return
     }
-    if (!seqPush(ws, f + BLD, pm)) {
+    if (!seqPush(ws, f +% BLD, pm)) {
       fail(ws, E_WS)
       return
     }
   } else {
-    if (!seqPush(ws, f + BLD, fget(ws, f, M_KNODE))) {
+    if (!seqPush(ws, f +% BLD, fget(ws, f, M_KNODE))) {
       fail(ws, E_WS)
       return
     }

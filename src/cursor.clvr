@@ -113,81 +113,81 @@ fun sbFlush(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes): U64 {
   if (seg == NONE || t == NONE) { return t }
   val len = spanLen(seg)
   wset(ws, SB_SEG, NONE)
-  if (t > sb.len || sb.len - t < len) {
+  if (t > sb.len || sb.len -% t < len) {
     wset(ws, SB_T, NONE)
     return NONE
   }
   copyBytes(sb, t, s, spanOff(seg), len)
-  wset(ws, SB_T, t + len)
-  t + len
+  wset(ws, SB_T, t +% len)
+  t +% len
 }
 
 // captureSegment's append of the input's [a, e)
 fun sbSeg(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, a: U64, e: U64) {
   if (a >= e) { return }
   if (wget(ws, SB_ARENA) == 0u64 && wget(ws, SB_SEG) == NONE) {
-    wset(ws, SB_SEG, span(a, e - a))
+    wset(ws, SB_SEG, span(a, e -% a))
     return
   }
   val t = sbFlush(ws, sb, s)
-  val len = e - a
-  if (t == NONE || t > sb.len || sb.len - t < len) {
+  val len = e -% a
+  if (t == NONE || t > sb.len || sb.len -% t < len) {
     wset(ws, SB_T, NONE)
     return
   }
   copyBytes(sb, t, s, a, len)
-  wset(ws, SB_T, t + len)
+  wset(ws, SB_T, t +% len)
 }
 
 // k copies of byte c
 fun sbRep(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, c: U8, k: U64) {
   if (k == 0u64) { return }
   val t = sbFlush(ws, sb, s)
-  if (t == NONE || t > sb.len || sb.len - t < k) {
+  if (t == NONE || t > sb.len || sb.len -% t < k) {
     wset(ws, SB_T, NONE)
     return
   }
-  for (i in 0u64 until k) { sb[t + i] = c }
-  wset(ws, SB_T, t + k)
+  for (i in 0u64 until k) { sb[t +% i] = c }
+  wset(ws, SB_T, t +% k)
 }
 
 // one UTF-16 code unit (an escape's), as WTF-8; a low surrogate right after a high one
 // joins it into one 4-byte character, as the two units form one in a JS string
 fun sbUnit(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, u: U64) {
   val t = sbFlush(ws, sb, s)
-  if (t == NONE || t > sb.len || sb.len - t < 4u64) {
+  if (t == NONE || t > sb.len || sb.len -% t < 4u64) {
     wset(ws, SB_T, NONE)
     return
   }
   if (u < 0x80u64) {
     sb[t] = u.truncU8()
-    wset(ws, SB_T, t + 1u64)
+    wset(ws, SB_T, t +% 1u64)
     return
   }
   if (u < 0x800u64) {
     sb[t] = (0xC0u64 | (u >> 6)).truncU8()
-    sb[t + 1u64] = (0x80u64 | (u & 63u64)).truncU8()
-    wset(ws, SB_T, t + 2u64)
+    sb[t +% 1u64] = (0x80u64 | (u & 63u64)).truncU8()
+    wset(ws, SB_T, t +% 2u64)
     return
   }
-  if (u >= 0xDC00u64 && u <= 0xDFFFu64 && t >= wget(ws, SB_T0) + 3u64 && t >= 3u64) {
-    val b0 = sb[t - 3u64]
-    val b1 = sb[t - 2u64]
+  if (u >= 0xDC00u64 && u <= 0xDFFFu64 && t >= wget(ws, SB_T0) +% 3u64 && t >= 3u64) {
+    val b0 = sb[t -% 3u64]
+    val b1 = sb[t -% 2u64]
     if (b0 == 0xEDu8 && b1 >= 0xA0u8 && b1 <= 0xAFu8) {
-      val hi = 0xD000u64 | ((b1 & 63u8).toU64() << 6) | (sb[t - 1u64] & 63u8).toU64()
-      val cp = 0x10000u64 + ((hi - 0xD800u64) << 10) + (u - 0xDC00u64)
-      sb[t - 3u64] = (0xF0u64 | (cp >> 18)).truncU8()
-      sb[t - 2u64] = (0x80u64 | ((cp >> 12) & 63u64)).truncU8()
-      sb[t - 1u64] = (0x80u64 | ((cp >> 6) & 63u64)).truncU8()
+      val hi = 0xD000u64 | ((b1 & 63u8).toU64() << 6) | (sb[t -% 1u64] & 63u8).toU64()
+      val cp = 0x10000u64 +% ((hi -% 0xD800u64) << 10) +% (u -% 0xDC00u64)
+      sb[t -% 3u64] = (0xF0u64 | (cp >> 18)).truncU8()
+      sb[t -% 2u64] = (0x80u64 | ((cp >> 12) & 63u64)).truncU8()
+      sb[t -% 1u64] = (0x80u64 | ((cp >> 6) & 63u64)).truncU8()
       sb[t] = (0x80u64 | (cp & 63u64)).truncU8()
-      wset(ws, SB_T, t + 1u64)
+      wset(ws, SB_T, t +% 1u64)
       return
     }
   }
   sb[t] = (0xE0u64 | (u >> 12)).truncU8()
-  sb[t + 1u64] = (0x80u64 | ((u >> 6) & 63u64)).truncU8()
-  sb[t + 2u64] = (0x80u64 | (u & 63u64)).truncU8()
-  wset(ws, SB_T, t + 3u64)
+  sb[t +% 1u64] = (0x80u64 | ((u >> 6) & 63u64)).truncU8()
+  sb[t +% 2u64] = (0x80u64 | (u & 63u64)).truncU8()
+  wset(ws, SB_T, t +% 3u64)
 }
 
 // a code point as JS's charFromCodepoint makes it: one unit below 0x10000 (ToUint16 of it),
@@ -198,9 +198,9 @@ fun sbCodepoint(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, c: U64) {
   } else if (c > 0xFFFF_FFFFu64) {
     sbUnit(ws, sb, s, c & 0xFFFFu64)
   } else {
-    val v = c - 0x10000u64
-    sbUnit(ws, sb, s, ((v >> 10) + 0xD800u64) & 0xFFFFu64)
-    sbUnit(ws, sb, s, ((v & 0x3FFu64) + 0xDC00u64) & 0xFFFFu64)
+    val v = c -% 0x10000u64
+    sbUnit(ws, sb, s, ((v >> 10) +% 0xD800u64) & 0xFFFFu64)
+    sbUnit(ws, sb, s, ((v & 0x3FFu64) +% 0xDC00u64) & 0xFFFFu64)
   }
 }
 

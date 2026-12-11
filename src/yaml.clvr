@@ -20,10 +20,10 @@ package yaml
 // ---- sizes and results ---------------------------------------------------------------------
 
 @noabort(strict)
-export fun clever_yaml_ws_size(len: U64): U64 = if (len < MAX_LEN) { ARENA + 128u64 + 2u64 * len + 1024u64 } else { 0u64 }
+export fun clever_yaml_ws_size(len: U64): U64 = if (len < MAX_LEN) { ARENA +% 128u64 +% 2u64 *% len +% 1024u64 } else { 0u64 }
 
 @noabort(strict)
-export fun clever_yaml_sb_size(len: U64): U64 = if (len < MAX_LEN) { 2u64 * len + 4096u64 } else { 0u64 }
+export fun clever_yaml_sb_size(len: U64): U64 = if (len < MAX_LEN) { 2u64 *% len +% 4096u64 } else { 0u64 }
 
 @noabort(strict)
 export fun clever_yaml_is_error(r: U64): Bool = isError(r)
@@ -47,11 +47,11 @@ fun units(s: &Bytes, a: U64, b: U64): U64 {
   if (a < e) {
     for (i in a until e) {
       val c = s[i]
-      if ((c & 0xC0u8) != 0x80u8) { u = u + 1u64 }
-      if (c >= 0xF0u8) { u = u + 1u64 }
+      if ((c & 0xC0u8) != 0x80u8) { u = u +% 1u64 }
+      if (c >= 0xF0u8) { u = u +% 1u64 }
     }
   }
-  if (b > s.len) { u = u + (b - s.len) }
+  if (b > s.len) { u = u +% (b -% s.len) }
   u
 }
 
@@ -79,10 +79,10 @@ fun scanInput(s: &Bytes): (U64, Bool) {
   val n = s.len
   var nul = NONE
   var ok = true
-  for (it in 0u64 until n + 1u64) {
+  for (it in 0u64 until n +% 1u64) {
     if (p >= n) { break }
     var fast = false
-    if (n - p >= 8u64) {
+    if (n -% p >= 8u64) {
       val w = s.loadLe64(p)
       // eight ASCII bytes, none of them 0
       val zero = (w -% 0x0101_0101_0101_0101u64) & ~w & 0x8080_8080_8080_8080u64
@@ -90,21 +90,21 @@ fun scanInput(s: &Bytes): (U64, Bool) {
     }
     val c = s[p]
     if (fast) {
-      p = p + 8u64
+      p = p +% 8u64
     } else if (c < 0x80u8) {
       if (c == 0u8 && nul == NONE) { nul = p }
-      p = p + 1u64
+      p = p +% 1u64
     } else {
       val k = if (c >= 0xC2u8 && c <= 0xDFu8) { 1u64 } else if (c >= 0xE0u8 && c <= 0xEFu8) { 2u64 }
               else if (c >= 0xF0u8 && c <= 0xF4u8) { 3u64 } else { 0u64 }
-      if (k == 0u64 || n - p <= k) { ok = false; break }
-      val c1 = s[p + 1u64]
+      if (k == 0u64 || n -% p <= k) { ok = false; break }
+      val c1 = s[p +% 1u64]
       if ((c1 & 0xC0u8) != 0x80u8) { ok = false; break }
       if ((c == 0xE0u8 && c1 < 0xA0u8) || (c == 0xEDu8 && c1 >= 0xA0u8) || (c == 0xF0u8 && c1 < 0x90u8)
           || (c == 0xF4u8 && c1 >= 0x90u8)) { ok = false; break }
-      if (k >= 2u64 && (s[p + 2u64] & 0xC0u8) != 0x80u8) { ok = false; break }
-      if (k == 3u64 && (s[p + 3u64] & 0xC0u8) != 0x80u8) { ok = false; break }
-      p = p + 1u64 + k
+      if (k >= 2u64 && (s[p +% 2u64] & 0xC0u8) != 0x80u8) { ok = false; break }
+      if (k == 3u64 && (s[p +% 3u64] & 0xC0u8) != 0x80u8) { ok = false; break }
+      p = p +% 1u64 +% k
     }
   }
   (nul, ok)
@@ -113,7 +113,7 @@ fun scanInput(s: &Bytes): (U64, Bool) {
 // loadDocuments(src): every document into the tree; the number of documents or an error
 fun load(src: &Bytes, ws: &mut Slice<U64>, sb: &mut Bytes): U64 {
   if (src.len >= MAX_LEN) { return perr(E_TOO_LARGE) }
-  if (ws.len < ARENA + 64u64) { return perr(E_WS) }
+  if (ws.len < ARENA +% 64u64) { return perr(E_WS) }
   for (i in 0u64 until HDR) { wset(ws, i, 0u64) }
   wset(ws, H_TOP, ARENA)
   wset(ws, H_SBTOP, 0u64)
@@ -128,8 +128,8 @@ fun load(src: &Bytes, ws: &mut Slice<U64>, sb: &mut Bytes): U64 {
     return perr(E_NULL_BYTE)
   }
   if (!utf8) { return perr(E_UTF8) }
-  val last = if (len > 0u64) { src[len - 1u64] } else { 10u8 }
-  val n = if (len > 0u64 && last != 10u8 && last != 13u8) { len + 1u64 } else { len }
+  val last = if (len > 0u64) { src[len -% 1u64] } else { 10u8 }
+  val n = if (len > 0u64 && last != 10u8 && last != 13u8) { len +% 1u64 } else { len }
   val e = loadAll(ws, sb, src, n, base)
   if (e != 0u64) { return perr(e) }
   wget(ws, H_NDOCS)
@@ -164,7 +164,7 @@ export fun clever_yaml_load(src: &Bytes, ws: &mut Slice<U64>, sb: &mut Bytes): U
 @noabort(strict)
 export fun clever_yaml_emit_json(src: &Bytes, ws: &mut Slice<U64>, sb: &mut Bytes, out: &mut Bytes,
   flags: U64, limit: U64): U64 {
-  if (ws.len < ARENA + 64u64) { return perr(E_WS) }
+  if (ws.len < ARENA +% 64u64) { return perr(E_WS) }
   val indent0 = flags & 15u64
   val indent = if (indent0 > 10u64) { 10u64 } else { indent0 }
   val top = wget(ws, H_TOP)
@@ -197,7 +197,7 @@ export fun clever_yaml_to_json(src: &Bytes, ws: &mut Slice<U64>, sb: &mut Bytes,
 @noabort(strict)
 export fun clever_yaml_json_to_yaml(src: &Bytes, ws: &mut Slice<U64>, sb: &mut Bytes, out: &mut Bytes): U64 {
   if (src.len >= MAX_LEN) { return perr(E_TOO_LARGE) }
-  if (ws.len < ARENA + 64u64) { return perr(E_WS) }
+  if (ws.len < ARENA +% 64u64) { return perr(E_WS) }
   if (sb.len < 128u64) { return perr(E_SB) }
   for (i in 0u64 until HDR) { wset(ws, i, 0u64) }
   wset(ws, H_TOP, ARENA)
@@ -206,7 +206,7 @@ export fun clever_yaml_json_to_yaml(src: &Bytes, ws: &mut Slice<U64>, sb: &mut B
   val root = jsonParse(ws, sb, src)
   if (isError(root)) { return root }
   val top = wget(ws, H_SBTOP)
-  if (top > sb.len || sb.len - top < 64u64) { return perr(E_SB) }
+  if (top > sb.len || sb.len -% top < 64u64) { return perr(E_SB) }
   val r = dumpYaml(ws, src, sb, out, root, 0xFFFF_FFFF_FFFFu64)
   if (isError(r)) { return r }
   if (r > out.len) {

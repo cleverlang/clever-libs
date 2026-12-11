@@ -30,26 +30,26 @@ fun numShape(x: &Bytes, a: U64, e: U64): (U64, U64) {
   if (e > x.len || a >= e) { return (0u64, 0u64) }
   var p = a
   val neg = x[p] == 45u8
-  if (neg) { p = p + 1u64 }
+  if (neg) { p = p +% 1u64 }
   val ds = p
-  for (it in 0u64 until e - a) {
+  for (it in 0u64 until e -% a) {
     if (p >= e || !isDigit(x[p])) { break }
-    p = p + 1u64
+    p = p +% 1u64
   }
-  val nd = p - ds
+  val nd = p -% ds
   if (nd == 0u64) { return (0u64, 0u64) }
   if (p == e) {
     if (nd > 15u64) { return (0u64, 0u64) }
-    if (x[ds] == 48u8 && (nd > 1u64 || neg)) { return (0u64, 0u64) }
+    if (getb(x, ds) == 48u8 && (nd > 1u64 || neg)) { return (0u64, 0u64) }
     return (1u64, 0u64)
   }
-  if (x[p] != 46u8) { return (0u64, 0u64) }
+  if (getb(x, p) != 46u8) { return (0u64, 0u64) }
   val dot = p
-  p = p + 1u64
+  p = p +% 1u64
   val fs = p
-  for (it in 0u64 until e - a) {
+  for (it in 0u64 until e -% a) {
     if (p >= e || !isDigit(x[p])) { break }
-    p = p + 1u64
+    p = p +% 1u64
   }
   if (p != e || p == fs) { return (0u64, 0u64) }
   (2u64, dot)
@@ -59,7 +59,7 @@ fun numShape(x: &Bytes, a: U64, e: U64): (U64, U64) {
 // (error, tag code, result) — tag TAG_Q and the node itself when none matches
 fun implicitText(ws: &mut Slice<U64>, x: &Bytes, a: U64, e: U64, str: U64): (U64, U64, U64) {
   if (e > x.len || a > e) { return (0u64, TAG_Q, str) }
-  val len = e - a
+  val len = e -% a
   if (len == 0u64) { return (0u64, TAG_Q, str) }
   val c = x[a]
   if (!implicitStart(c)) { return (0u64, TAG_Q, str) }
@@ -68,14 +68,14 @@ fun implicitText(ws: &mut Slice<U64>, x: &Bytes, a: U64, e: U64, str: U64): (U64
     if (shape == 1u64) {
       // [-]digits, at most 15, no leading zero (nor "-0"): exact as a double
       var v = 0u64
-      for (j in a until e) { if (isDigit(x[j])) { v = v *% 10u64 +% (x[j] - 48u8).toU64() } }
+      for (j in a until e) { if (isDigit(x[j])) { v = v *% 10u64 +% (x[j] -% 48u8).toU64() } }
       val bits = v.toF64().toBits() | (if (c == 45u8) { 0x8000_0000_0000_0000u64 } else { 0u64 })
       val n1 = mk(ws, K_NUM, 0u64, bits)
       return (if (n1 == 0u64) { E_WS } else { 0u64 }, TAG_INT, n1)
     }
-    if (shape == 2u64 && ws.len >= NUMWS + 2u64 * BIG) {
+    if (shape == 2u64 && ws.len >= NUMWS +% 2u64 *% BIG) {
       // [-]digits.digits: the float pattern's, and not an integer's
-      val (bits, ok) = exactDouble(x, a, e, dot, e, ws.sub(NUMWS, 2u64 * BIG))
+      val (bits, ok) = exactDouble(x, a, e, dot, e, ws.sub(NUMWS, 2u64 *% BIG))
       val n2 = mk(ws, K_NUM, 0u64, if (ok) { bits } else { (bits & 0x8000_0000_0000_0000u64) | 0x7FF0_0000_0000_0000u64 })
       return (if (n2 == 0u64) { E_WS } else { 0u64 }, TAG_FLOAT, n2)
     }
@@ -103,7 +103,7 @@ fun implicitText(ws: &mut Slice<U64>, x: &Bytes, a: U64, e: U64, str: U64): (U64
     val n = mk(ws, K_DATE, 0u64, tb)
     return (if (n == 0u64) { E_WS } else { 0u64 }, TAG_TIMESTAMP, n)
   }
-  if (len == 2u64 && c == 60u8 && x[a + 1u64] == 60u8) { return (0u64, TAG_MERGE, str) }
+  if (len == 2u64 && c == 60u8 && x[a +% 1u64] == 60u8) { return (0u64, TAG_MERGE, str) }
   (0u64, TAG_Q, str)
 }
 
@@ -157,7 +157,7 @@ fun textTest(ws: &mut Slice<U64>, x: &Bytes, a: U64, e: U64, which: U64): (Bool,
     return (true, mk(ws, K_DATE, 0u64, tb))
   }
   if (which == 5u64) {
-    return (e <= x.len && a + 2u64 == e && x[a] == 60u8 && x[a + 1u64] == 60u8, 0u64)
+    return (e <= x.len && a +% 2u64 == e && getb(x, a) == 60u8 && getb(x, a +% 1u64) == 60u8, 0u64)
   }
   (binaryOk(x, a, e), 0u64)
 }
@@ -206,7 +206,7 @@ fun explicitTag(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, tag: U64, kind: 
       val d = if (src) { binaryDecode(sb, t, s, a, e) } else { binaryDecodeSb(sb, t, a, e) }
       if (d == NONE) { return (E_SB, result) }
       wset(ws, H_SBTOP, d)
-      val n = mk(ws, K_BIN, d - t, t)
+      val n = mk(ws, K_BIN, d -% t, t)
       return (if (n == 0u64) { E_WS } else { 0u64 }, n)
     }
     return (if (node == 0u64) { E_WS } else { 0u64 }, node)
@@ -222,7 +222,7 @@ fun explicitTag(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, tag: U64, kind: 
     for (i in 0u64 until na(ws, result)) {
       if (en == 0u64) { break }
       if (wget(ws, en) != 0u64) { return (E_TAG_RESOLVE, result) }
-      en = wget(ws, en + 1u64) & 0x7FFF_FFFF_FFFF_FFFFu64
+      en = wget(ws, en +% 1u64) & 0x7FFF_FFFF_FFFF_FFFFu64
     }
     return (0u64, result)
   }
@@ -234,15 +234,15 @@ fun explicitTag(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, tag: U64, kind: 
     val el = wget(ws, c)
     if (el == 0u64 || nkind(ws, el) != K_MAP || na(ws, el) != 1u64) { return (E_TAG_RESOLVE, result) }
     if (tag == TAG_OMAP) {
-      val k = wget(ws, nb(ws, el) + 2u64)
+      val k = wget(ws, nb(ws, el) +% 2u64)
       var d = nb(ws, result)
       for (j in 0u64 until i) {
         if (d == 0u64) { break }
-        if (strEq(ws, s, sb, wget(ws, nb(ws, wget(ws, d)) + 2u64), k)) { return (E_TAG_RESOLVE, result) }
-        d = wget(ws, d + 1u64)
+        if (strEq(ws, s, sb, wget(ws, nb(ws, wget(ws, d)) +% 2u64), k)) { return (E_TAG_RESOLVE, result) }
+        d = wget(ws, d +% 1u64)
       }
     }
-    c = wget(ws, c + 1u64)
+    c = wget(ws, c +% 1u64)
   }
   if (tag == TAG_OMAP) { return (0u64, result) }
   // !!pairs: [[key, value], ...]
@@ -258,16 +258,16 @@ fun explicitTag(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, tag: U64, kind: 
     val c2 = alloc(ws, 2u64)
     val cell = alloc(ws, 2u64)
     if (pair == 0u64 || c1 == 0u64 || c2 == 0u64 || cell == 0u64) { return (E_WS, result) }
-    wset(ws, c1, wget(ws, en + 2u64))
-    wset(ws, c1 + 1u64, c2)
+    wset(ws, c1, wget(ws, en +% 2u64))
+    wset(ws, c1 +% 1u64, c2)
     wset(ws, c2, wget(ws, en))
-    wset(ws, c2 + 1u64, 0u64)
-    wset(ws, pair + 1u64, c1)
+    wset(ws, c2 +% 1u64, 0u64)
+    wset(ws, pair +% 1u64, c1)
     wset(ws, cell, pair)
-    wset(ws, cell + 1u64, 0u64)
-    if (last == 0u64) { wset(ws, out + 1u64, cell) } else { wset(ws, last + 1u64, cell) }
+    wset(ws, cell +% 1u64, 0u64)
+    if (last == 0u64) { wset(ws, out +% 1u64, cell) } else { wset(ws, last +% 1u64, cell) }
     last = cell
-    c = wget(ws, c + 1u64)
+    c = wget(ws, c +% 1u64)
   }
   (0u64, out)
 }

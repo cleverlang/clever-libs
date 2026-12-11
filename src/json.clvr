@@ -22,21 +22,22 @@ inline fun putc(out: &mut Bytes, o: U64, c: U8): U64 {
 
 fun putIndent(out: &mut Bytes, o0: U64, indent: U64, depth: U64): U64 {
   val k = indent *% depth
-  if (o0 < out.len && out.len - o0 > k +% 8u64 && k < 0x1_0000_0000u64) {
+  if (o0 < out.len && out.len -% o0 > k +% 8u64 && k < 0x1_0000_0000u64) {
     out[o0] = 10u8
-    val o = o0 + 1u64
+    val o = o0 +% 1u64
     // spaces 8 at a time (the last store may run past the indentation, inside out)
     var i = 0u64
-    for (it in 0u64 until k / 8u64 + 1u64) {
+    for (it in 0u64 until k / 8u64 +% 1u64) {
       if (i >= k) { break }
-      if (o + i + 8u64 <= out.len) { out.storeLe64(o + i, 0x2020_2020_2020_2020u64) }
-      i = i + 8u64
+      val q = o +% i
+      if (q < out.len && out.len - q >= 8u64) { out.storeLe64(q, 0x2020_2020_2020_2020u64) }
+      i = i +% 8u64
     }
-    return o + k
+    return o +% k
   }
   val o = putc(out, o0, 10u8)
-  if (o <= out.len && k <= out.len - o) {
-    for (i in 0u64 until k) { out[o + i] = 32u8 }
+  if (o <= out.len && k <= out.len -% o) {
+    for (i in 0u64 until k) { out[o +% i] = 32u8 }
   }
   o +% k
 }
@@ -56,15 +57,15 @@ fun putU(out: &mut Bytes, o: U64, u: U64): U64 {
 // the JSON string of x[a, a + len) (WTF-8) at out[o ..): the end
 fun putStr(out: &mut Bytes, o0: U64, x: &Bytes, a: U64, len: U64): U64 {
   var o = putc(out, o0, 34u8)
-  if (a > x.len || len > x.len - a) { return putc(out, o, 34u8) }
-  val e = a + len
+  if (a > x.len || len > x.len -% a) { return putc(out, o, 34u8) }
+  val e = a +% len
   var p = a
-  for (it in 0u64 until len + 1u64) {
+  for (it in 0u64 until len +% 1u64) {
     if (p >= e) { break }
     // a run of bytes that need no escape, 8 at a time: not < 0x20, '"', '\' or 0xED
     var q = p
     for (k in 0u64 until len) {
-      if (e - q < 8u64) { break }
+      if (e -% q < 8u64 || q >= x.len || x.len - q < 8u64) { break }
       val w = x.loadLe64(q)
       val ctl = (w -% 0x2020_2020_2020_2020u64) & ~w
       val qu = w ^ 0x2222_2222_2222_2222u64
@@ -73,17 +74,17 @@ fun putStr(out: &mut Bytes, o0: U64, x: &Bytes, a: U64, len: U64): U64 {
       val z = ((qu -% 0x0101_0101_0101_0101u64) & ~qu) | ((bs -% 0x0101_0101_0101_0101u64) & ~bs)
         | ((ed -% 0x0101_0101_0101_0101u64) & ~ed)
       if (((ctl | z) & 0x8080_8080_8080_8080u64) != 0u64) { break }
-      q = q + 8u64
+      q = q +% 8u64
     }
     for (k in 0u64 until 8u64) {
       if (q >= e) { break }
       val c = x[q]
       if (c < 32u8 || c == 34u8 || c == 92u8 || c == 0xEDu8) { break }
-      q = q + 1u64
+      q = q +% 1u64
     }
     if (q > p) {
-      val n = q - p
-      if (o <= out.len && n <= out.len - o) { copyBytes(out, o, x, p, n) }
+      val n = q -% p
+      if (o <= out.len && n <= out.len -% o) { copyBytes(out, o, x, p, n) }
       o = o +% n
       p = q
     } else {
@@ -91,7 +92,7 @@ fun putStr(out: &mut Bytes, o0: U64, x: &Bytes, a: U64, len: U64): U64 {
       if (c == 34u8 || c == 92u8) {
         o = putc(out, o, 92u8)
         o = putc(out, o, c)
-        p = p + 1u64
+        p = p +% 1u64
       } else if (c < 32u8) {
         val sh = if (c == 8u8) { 98u8 } else if (c == 9u8) { 116u8 } else if (c == 10u8) { 110u8 }
                  else if (c == 12u8) { 102u8 } else if (c == 13u8) { 114u8 } else { 0u8 }
@@ -101,16 +102,16 @@ fun putStr(out: &mut Bytes, o0: U64, x: &Bytes, a: U64, len: U64): U64 {
         } else {
           o = putU(out, o, c.toU64())
         }
-        p = p + 1u64
+        p = p +% 1u64
       } else {
         // 0xED: a surrogate (lone in WTF-8) when the next byte is 0xA0 .. 0xBF
-        if (e - p >= 3u64 && x[p + 1u64] >= 0xA0u8) {
-          val u = 0xD000u64 | ((x[p + 1u64] & 63u8).toU64() << 6) | (x[p + 2u64] & 63u8).toU64()
+        if (e -% p >= 3u64 && x[p +% 1u64] >= 0xA0u8) {
+          val u = 0xD000u64 | ((x[p +% 1u64] & 63u8).toU64() << 6) | (x[p +% 2u64] & 63u8).toU64()
           o = putU(out, o, u)
-          p = p + 3u64
+          p = p +% 3u64
         } else {
           o = putc(out, o, c)
-          p = p + 1u64
+          p = p +% 1u64
         }
       }
     }
@@ -126,23 +127,22 @@ fun putStrNode(ws: &Slice<U64>, s: &Bytes, sb: &Bytes, out: &mut Bytes, o: U64, 
 
 // Number::toString of bits (finite), through sb's scratch when out has no room for 32
 fun putNum(out: &mut Bytes, o: U64, sb: &mut Bytes, t: U64, bits: U64): U64 {
-  if (o <= out.len && out.len - o >= 32u64) { return o + jsNum(out, o, bits) }
+  if (o <= out.len && out.len -% o >= 32u64) { return o +% jsNum(out, o, bits) }
   val k = jsNum(sb, t, bits)
-  for (i in 0u64 until k) { if (o + i < out.len && t + i < sb.len) { out[o + i] = sb[t + i] } }
+  for (i in 0u64 until k) { if (o +% i < out.len && t +% i < sb.len) { out[o +% i] = sb[t +% i] } }
   o +% k
 }
 
 fun putLitOut(out: &mut Bytes, o: U64, which: U64): U64 {
   val len = if (which == 2u64) { 5u64 } else { 4u64 }
-  if (o < out.len && out.len - o >= 8u64) {
+  if (o < out.len && out.len -% o >= 8u64) {
     // "null", "true", "fals" + "e"
     out.storeLe32(o, if (which == 0u64) { 0x6c6c_756eu32 } else if (which == 1u64) { 0x6575_7274u32 } else { 0x736c_6166u32 })
-    out[o + 4u64] = 101u8
-    return o + len
+    out[o +% 4u64] = 101u8
+    return o +% len
   }
-  val lit = if (which == 0u64) { b"null" } else if (which == 1u64) { b"true" } else { b"false" }
-  for (i in 0u64 until lit.len) { if (o + i < out.len) { out[o + i] = lit[i] } }
-  o +% lit.len
+  val r = putTab(out, o, if (which == 0u64) { 66u64 } else if (which == 1u64) { 70u64 } else { 74u64 }, len)
+  if (r == NONE) { o +% len } else { r }
 }
 
 // a scalar value (anything but K_SEQ, K_MAP, K_BIN): the end
@@ -160,7 +160,7 @@ fun putScalar(ws: &Slice<U64>, s: &Bytes, sb: &mut Bytes, out: &mut Bytes, o: U6
   if (k == K_DATE) {
     val (ok, ms) = dateMs(nb(ws, v))
     if (!ok) { return putLitOut(out, o, 0u64) }
-    if (t > sb.len || sb.len - t < 40u64) { return o }
+    if (t > sb.len || sb.len -% t < 40u64) { return o }
     val e = dateIso(sb, t, ms)
     var p = putc(out, o, 34u8)
     for (i in t until e) {
@@ -191,7 +191,7 @@ fun emitJson(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, out: &mut Bytes, ro
         val open = if (k == K_SEQ) { 91u8 } else { 123u8 }
         if (cnt == 0u64) {
           o = putc(out, o, open)
-          o = putc(out, o, open + 2u8)
+          o = putc(out, o, open +% 2u8)
           v = NONE
         } else {
           if (k != K_BIN && (nflags(ws, v) & F_OPEN) != 0u64) { return perr(E_CIRCULAR) }
@@ -200,9 +200,9 @@ fun emitJson(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, out: &mut Bytes, ro
           o = putc(out, o, open)
           // the cursor: the first cell / entry, or for a K_BIN the index 0 (tagged)
           val c0 = if (k == K_BIN) { 0u64 } else { nb(ws, v) }
-          wset(ws, ES_BASE + 2u64 * sp, v)
-          wset(ws, ES_BASE + 2u64 * sp + 1u64, c0)
-          sp = sp + 1u64
+          wset(ws, ES_BASE +% 2u64 *% sp, v)
+          wset(ws, ES_BASE +% 2u64 *% sp +% 1u64, c0)
+          sp = sp +% 1u64
           v = NONE
           // the first element
           if (indent > 0u64) { o = putIndent(out, o, indent, sp) }
@@ -217,13 +217,13 @@ fun emitJson(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, out: &mut Bytes, ro
     } else {
       if (sp == 0u64) { break }
       // after an element of the top collection: the next one, or its close
-      val top = wget(ws, ES_BASE + 2u64 * (sp - 1u64))
-      val cur = wget(ws, ES_BASE + 2u64 * (sp - 1u64) + 1u64)
+      val top = wget(ws, ES_BASE +% 2u64 *% (sp -% 1u64))
+      val cur = wget(ws, ES_BASE +% 2u64 *% (sp -% 1u64) +% 1u64)
       val k = nkind(ws, top)
       val more = if (k == K_BIN) { cur < na(ws, top) } else { cur != 0u64 }
       if (!more) {
         if (k != K_BIN) { wset(ws, top, wget(ws, top) & ~(F_OPEN << 4)) }
-        sp = sp - 1u64
+        sp = sp -% 1u64
         if (indent > 0u64) { o = putIndent(out, o, indent, sp) }
         o = putc(out, o, if (k == K_SEQ) { 93u8 } else { 125u8 })
       } else {
@@ -241,34 +241,34 @@ fun emitJson(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, out: &mut Bytes, ro
 // the next element of the top collection (its cursor is not at the end): writes a map's
 // key, advances the cursor; (the end, the value to write)
 fun nextItem(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, out: &mut Bytes, o0: U64, sp: U64, indent: U64, first: Bool): (U64, U64) {
-  val slot = ES_BASE + 2u64 * (sp - 1u64)
+  val slot = ES_BASE +% 2u64 *% (sp -% 1u64)
   val top = wget(ws, slot)
-  val cur = wget(ws, slot + 1u64)
+  val cur = wget(ws, slot +% 1u64)
   val k = nkind(ws, top)
   var o = o0
   if (k == K_SEQ) {
-    wset(ws, slot + 1u64, wget(ws, cur + 1u64))
+    wset(ws, slot +% 1u64, wget(ws, cur +% 1u64))
     return (o, wget(ws, cur))
   }
   if (k == K_MAP) {
-    o = putStrNode(ws, s, sb, out, o, wget(ws, cur + 2u64))
+    o = putStrNode(ws, s, sb, out, o, wget(ws, cur +% 2u64))
     o = putc(out, o, 58u8)
     if (indent > 0u64) { o = putc(out, o, 32u8) }
-    wset(ws, slot + 1u64, wget(ws, cur + 1u64) & 0x7FFF_FFFF_FFFF_FFFFu64)
+    wset(ws, slot +% 1u64, wget(ws, cur +% 1u64) & 0x7FFF_FFFF_FFFF_FFFFu64)
     return (o, wget(ws, cur))
   }
   // K_BIN: "i": byte
   val off = nb(ws, top)
   o = putc(out, o, 34u8)
   val nd = digitCount(cur)
-  if (o <= out.len && out.len - o >= 24u64) { putDigits(out, o, cur, nd) }
+  if (o <= out.len && out.len -% o >= 24u64) { putDigits(out, o, cur, nd) }
   o = putc(out, o +% nd, 34u8)
   o = putc(out, o, 58u8)
   if (indent > 0u64) { o = putc(out, o, 32u8) }
-  val byte = if (off + cur < sb.len) { sb[off + cur] } else { 0u8 }
+  val byte = if (off +% cur < sb.len) { sb[off +% cur] } else { 0u8 }
   val bd = digitCount(byte.toU64())
-  if (o <= out.len && out.len - o >= 24u64) { putDigits(out, o, byte.toU64(), bd) }
+  if (o <= out.len && out.len -% o >= 24u64) { putDigits(out, o, byte.toU64(), bd) }
   o = o +% bd
-  wset(ws, slot + 1u64, cur + 1u64)
+  wset(ws, slot +% 1u64, cur +% 1u64)
   (o, NONE)
 }
