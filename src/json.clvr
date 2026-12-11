@@ -55,6 +55,18 @@ fun putU(out: &mut Bytes, o: U64, u: U64): U64 {
 }
 
 // the JSON string of x[a, a + len) (WTF-8) at out[o ..): the end
+// 0 when none of the 8 bytes of w (little-endian) needs an escape or a look of its own:
+// not < 0x20, '"', '\' or 0xED (law escape_mask_sound, src/laws.clvr)
+inline fun escMask(w: U64): U64 {
+  val ctl = (w -% 0x2020_2020_2020_2020u64) & ~w
+  val qu = w ^ 0x2222_2222_2222_2222u64
+  val bs = w ^ 0x5C5C_5C5C_5C5C_5C5Cu64
+  val ed = w ^ 0xEDED_EDED_EDED_EDEDu64
+  val z = ((qu -% 0x0101_0101_0101_0101u64) & ~qu) | ((bs -% 0x0101_0101_0101_0101u64) & ~bs)
+    | ((ed -% 0x0101_0101_0101_0101u64) & ~ed)
+  (ctl | z) & 0x8080_8080_8080_8080u64
+}
+
 fun putStr(out: &mut Bytes, o0: U64, x: &Bytes, a: U64, len: U64): U64 {
   var o = putc(out, o0, 34u8)
   if (a > x.len || len > x.len -% a) { return putc(out, o, 34u8) }
@@ -66,14 +78,7 @@ fun putStr(out: &mut Bytes, o0: U64, x: &Bytes, a: U64, len: U64): U64 {
     var q = p
     for (k in 0u64 until len) {
       if (e -% q < 8u64 || q >= x.len || x.len - q < 8u64) { break }
-      val w = x.loadLe64(q)
-      val ctl = (w -% 0x2020_2020_2020_2020u64) & ~w
-      val qu = w ^ 0x2222_2222_2222_2222u64
-      val bs = w ^ 0x5C5C_5C5C_5C5C_5C5Cu64
-      val ed = w ^ 0xEDED_EDED_EDED_EDEDu64
-      val z = ((qu -% 0x0101_0101_0101_0101u64) & ~qu) | ((bs -% 0x0101_0101_0101_0101u64) & ~bs)
-        | ((ed -% 0x0101_0101_0101_0101u64) & ~ed)
-      if (((ctl | z) & 0x8080_8080_8080_8080u64) != 0u64) { break }
+      if (escMask(x.loadLe64(q)) != 0u64) { break }
       q = q +% 8u64
     }
     for (k in 0u64 until 8u64) {

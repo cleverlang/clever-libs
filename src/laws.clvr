@@ -1,0 +1,59 @@
+package yaml
+
+// Laws: what the word-level tricks and the packed encodings compute, proven by the Clever
+// kernel (`clever prove`, bit-blasting with the standard axioms only).
+
+// ---- results ---------------------------------------------------------------------------------
+
+// every error code (1 .. ERR_MAX - 1; they stop at 69) comes back from its result, and the
+// result is an error
+law err_roundtrip(c: U64): !(c >= 1u64 && c < ERR_MAX) || (isError(perr(c)) && errCode(perr(c)) == c)
+  proof by bv
+
+// no size below 2^63 is an error (sizes are below 2^32 here)
+law size_not_error(r: U64): r >= 0x8000_0000_0000_0000u64 || !isError(r)
+  proof by bv
+
+// ---- spans -----------------------------------------------------------------------------------
+
+// a span gives back its offset and length (both below 2^32: inputs are below 2^31 bytes)
+law span_roundtrip(off: U64, len: U64): off >= 0x1_0000_0000u64 || len >= 0x1_0000_0000u64
+  || (spanOff(span(off, len)) == off && spanLen(span(off, len)) == len)
+  proof by bv
+
+// ---- the JSON writer's 8-byte run test -------------------------------------------------------
+
+inline fun byteAt(w: U64, i: U64): U64 = (w >> (8u64 *% i)) & 255u64
+inline fun plainByte(b: U64): Bool = b >= 32u64 && b != 34u64 && b != 92u64 && b != 0xEDu64
+
+// escMask(w) == 0: every byte of w is copied as it is by JSON.stringify's rules here (no
+// control byte, quote, backslash, or 0xED, the lead of a UTF-8 surrogate's three bytes)
+law escape_mask_sound(w: U64): escMask(w) != 0u64
+  || (plainByte(byteAt(w, 0u64)) && plainByte(byteAt(w, 1u64)) && plainByte(byteAt(w, 2u64))
+      && plainByte(byteAt(w, 3u64)) && plainByte(byteAt(w, 4u64)) && plainByte(byteAt(w, 5u64))
+      && plainByte(byteAt(w, 6u64)) && plainByte(byteAt(w, 7u64)))
+  proof by bv
+
+// and the lowest byte that needs a look is flagged: the mask is not 0 when byte 0 does
+// (the scan then goes byte by byte, so false alarms above it only cost time)
+law escape_mask_byte0(w: U64): plainByte(byteAt(w, 0u64)) || escMask(w) != 0u64
+  proof by bv
+
+// ---- UTF-8 -----------------------------------------------------------------------------------
+
+// a surrogate pair joins to a code point past the BMP, inside Unicode
+inline fun joinPair(hi: U64, lo: U64): U64 = 0x10000u64 +% (((hi -% 0xD800u64) << 10) | (lo -% 0xDC00u64))
+law surrogate_join(hi: U64, lo: U64): !(hi >= 0xD800u64 && hi <= 0xDBFFu64 && lo >= 0xDC00u64 && lo <= 0xDFFFu64)
+  || (joinPair(hi, lo) >= 0x10000u64 && joinPair(hi, lo) <= 0x10FFFFu64)
+  proof by bv
+
+// ---- integers to doubles ---------------------------------------------------------------------
+
+// u53Bits is the IEEE double of every integer below 2^53, and of 2^53 (the conversion the
+// direct wasm emitter lacks): checked against the hardware conversion. Tested, not proven:
+// the kernel has no integer-to-float conversion to check it against (tests/tested_laws.txt)
+law u53_bits(x: U64): u53Bits(x & 0x1F_FFFF_FFFF_FFFFu64) == (x & 0x1F_FFFF_FFFF_FFFFu64).toF64().toBits()
+  && u53Bits(0x20_0000_0000_0000u64) == 0x4340_0000_0000_0000u64
+
+// the same for small integers, where random tests rarely go
+law u53_bits_small(x: U64): u53Bits(x & 0xFFFFu64) == (x & 0xFFFFu64).toF64().toBits()

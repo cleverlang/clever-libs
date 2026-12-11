@@ -28,6 +28,8 @@ export function agree(ref, got) {
   const r = ref.error.reason;
   if (r === "RangeError") return got.error.code === 59;
   if (r === "circular") return got.error.code === 57;
+  // !!float on a node js-yaml already resolved to a number: its resolver throws a TypeError
+  if (r === "other: data.replace is not a function") return got.error.code === 69;
   const ours = REASONS[got.error.code] ?? "?";
   if (!r.startsWith(head(ours)) && head(r) !== head(ours)) return false;
   if (ref.error.line === undefined) return true;

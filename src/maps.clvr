@@ -234,7 +234,7 @@ fun mapMerge(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, fb: U64, src: U64):
       val k = indexStr(ws, sb, i)
       if (k == 0u64) { return E_WS }
       val byte = if (off +% i < sb.len) { sb[off +% i] } else { 0u8 }
-      val v = newNode(ws, K_NUM, 0u64, 0u64, byte.toU64().toF64().toBits())
+      val v = newNode(ws, K_NUM, 0u64, 0u64, u53Bits(byte.toU64()))
       if (v == 0u64) { return E_WS }
       val r = mapMergeOne(ws, s, sb, fb, k, v)
       if (r != 0u64) { return r }

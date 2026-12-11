@@ -24,8 +24,7 @@ fun civil(days: I64): (I64, I64, I64) {
 
 // the time value of a K_DATE as an integer (ms), or NONE for an invalid date
 fun dateMs(bits: U64): (Bool, I64) {
-  val f = F64.fromBits(bits)
-  if (!(f == f)) { return (false, 0i64) }
+  // (NaN and the infinities: the top exponent)
   val be = (bits >> 52) & 0x7FFu64
   if (be == 0x7FFu64) { return (false, 0i64) }
   // the values made here are integers below 8.64e15 in magnitude

@@ -69,7 +69,7 @@ fun implicitText(ws: &mut Slice<U64>, x: &Bytes, a: U64, e: U64, str: U64): (U64
       // [-]digits, at most 15, no leading zero (nor "-0"): exact as a double
       var v = 0u64
       for (j in a until e) { if (isDigit(x[j])) { v = v *% 10u64 +% (x[j] -% 48u8).toU64() } }
-      val bits = v.toF64().toBits() | (if (c == 45u8) { 0x8000_0000_0000_0000u64 } else { 0u64 })
+      val bits = u53Bits(v) | (if (c == 45u8) { 0x8000_0000_0000_0000u64 } else { 0u64 })
       val n1 = mk(ws, K_NUM, 0u64, bits)
       return (if (n1 == 0u64) { E_WS } else { 0u64 }, TAG_INT, n1)
     }

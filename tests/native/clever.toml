@@ -1,0 +1,9 @@
+[package]
+name = "yamltest"
+
+[deps]
+yaml = { path = "../../src" }
+
+[[bin]]
+name = "yj"
+entry = "main.clvr"

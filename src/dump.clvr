@@ -143,7 +143,7 @@ fun jsonNumber(ws: &mut Slice<U64>, s: &Bytes, p0: U64): (U64, U64, U64) {
   if (simple && nint <= 15u64) {
     var v = 0u64
     for (j in ds until fracEnd) { v = v *% 10u64 +% (getb(s, j) -% 48u8).toU64() }
-    bits = v.toF64().toBits() | sign
+    bits = u53Bits(v) | sign
   } else {
     if (ws.len < NUMWS +% 2u64 *% BIG) { return (E_WS, 0u64, p) }
     val (b, ok) = exactDouble(s, p0, p, if (simple) { fracEnd } else { intEnd }, fracEnd, ws.sub(NUMWS, 2u64 *% BIG))
