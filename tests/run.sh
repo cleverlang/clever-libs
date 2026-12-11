@@ -29,6 +29,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
 C=tools/clever.sh
+OLDPWD_ROOT=$(pwd)
 OUT=out/test
 mkdir -p "$OUT"
 full=0; [[ ${1:-} == --full ]] && full=1
@@ -48,9 +49,19 @@ for f in $(grep -l '^law ' src/*.clvr); do
   done
   echo "   $f: $(grep -c '^proven' "$OUT/prove.log" || true) laws proven, $(grep -c '^unproven' "$OUT/prove.log" || true) tested"
 done
-grep -B1 '^export fun' src/api.clvr | grep -A1 '^@noabort' | grep '^export' | sed -E 's/^export fun ([a-z_]+).*/\1/' > "$OUT/noabort.txt"
+awk '/^export fun/ { if (prev ~ /^@noabort/) { n = $3; sub(/\(.*/, "", n); print n, substr(prev, 2) } } { prev = $0 }' \
+  src/api.clvr > "$OUT/noabort.txt"
 diff -u tests/noabort.expect "$OUT/noabort.txt" || fail "the @noabort exports differ from tests/noabort.expect"
 [[ $(grep -c '^export fun' src/api.clvr) == $(wc -l < tests/noabort.expect | tr -d ' ') ]] || fail "an export is not @noabort"
+# the non-strict exports: build a copy with every export @noabort(strict) and require that
+# allocation is the only thing strict rejects (no recursion / stack check point, no host call)
+rm -rf "$OUT/strictprobe"; mkdir -p "$OUT/strictprobe"; cp -R src vendor "$OUT/strictprobe/"
+sed -i.bak -E 's/^@noabort$/@noabort(strict)/' "$OUT/strictprobe/src/api.clvr"
+(cd "$OUT/strictprobe/src" && "$OLDPWD_ROOT/tools/clever.sh" c api.clvr --require-noabort -o ../probe.c) > "$OUT/strict.log" 2>&1 || true
+nplain=$(grep -c ' noabort$' tests/noabort.expect)
+[[ $(grep -c 'FAILED (strict: allocates: yes, check points: 0, host calls: 0)' "$OUT/strict.log") == "$nplain" ]] \
+  && ! grep 'FAILED' "$OUT/strict.log" | grep -vq 'strict: allocates: yes, check points: 0, host calls: 0' \
+  || { cat "$OUT/strict.log"; fail "a non-strict export fails strict for a reason other than allocation"; }
 CLEVER_TV=strict $C c src/api.clvr --require-noabort -o "$OUT/pdf.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "C --require-noabort"; }
 $C header src/api.clvr -o "$OUT/pdf.h"
 CLEVER_WASM_CFLAGS="-O3 -msimd128" $C wasm src/api.clvr --require-noabort -o "$OUT/pdf.wasm" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "LLVM wasm --require-noabort"; }
@@ -60,7 +71,7 @@ for t in c wasm; do
   [[ $left == 0 ]] || { python3 tools/sites.py src/api.clvr --target $t; fail "$t trap sites left"; }
 done
 grep -c '^\s*unsafe' src/*.clvr | grep -v ':0$' && fail "unsafe code" || true
-echo "   $(wc -l < tests/noabort.expect | tr -d ' ') exports @noabort; C and both wasm builds --require-noabort; only the allocator's out-of-memory site left"
+echo "   $(wc -l < tests/noabort.expect | tr -d ' ') exports @noabort ($(grep -c 'strict' tests/noabort.expect) strict; the rest fail strict only on allocation); C and both wasm builds --require-noabort; only the allocator's out-of-memory site left"
 
 step "corpus (pdf-lib, @cantoo/pdf-lib, hand-written, pypdf)"
 rm -rf "$OUT/corpus"

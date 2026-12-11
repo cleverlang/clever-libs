@@ -12,6 +12,12 @@ package pdf
 // Write flags: 1 object streams + cross-reference stream, 2 Flate-compress unfiltered
 // streams, 4 strip metadata (/Info and the catalog's XMP), 8 keep the catalog's other
 // entries when pages are selected (outlines, names, forms ...).
+//
+// @noabort vs @noabort(strict): the Bytes-returning exports allocate (the input copy,
+// decoded streams, the output), so they cannot be strict; everything else that strict
+// demands holds for them and the gate checks it (no recursion: 0 stack check points, 0 host
+// calls; the only trap site left is the allocator's out of memory, bounded by @limits).
+// The two exports that do not allocate are @noabort(strict).
 
 @noabort
 export fun pdf_page_count(src: &Bytes, password: &Bytes): U64 = pageCount(src, password)
@@ -66,8 +72,8 @@ export fun pdf_encrypt(src: &Bytes, password: &Bytes, user_password: &Bytes, own
   runWrite(src, lens, password, e, flags.toU64(), true, true, user_password, owner_password, p, seed)
 }
 
-@noabort
+@noabort(strict)
 export fun pdf_is_error(r: U64): Bool = isError(r)
 
-@noabort
+@noabort(strict)
 export fun pdf_error_code(r: U64): U64 = errorCode(r)

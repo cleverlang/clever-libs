@@ -5,7 +5,16 @@ PDF structure reading and writing in pure CleverLang, for the PDF tools of cleve
 and sizes, fonts and attachments lists, compress/rewrite, unlock/lock) in place of pdf-lib
 1.17.1 and @cantoo/pdf-lib. Rendering is out of scope (that stays pdf.js).
 
-- every export `@noabort` (no trap except the allocator running out of memory), 0 `unsafe`
+- every export `@noabort` (no trap except the allocator running out of memory), 0 `unsafe`.
+  `pdf_is_error` and `pdf_error_code` are `@noabort(strict)`. The other nine are plain
+  `@noabort` because they return `Bytes` and so allocate, and `@noabort(strict)` forbids
+  allocation. Allocation is the only thing strict rejects for them: the gate builds a copy
+  with every export strict and requires each failure to read `allocates: yes, check
+  points: 0, host calls: 0` (no recursion, no host call). The heap is capped by
+  `@limits(heap = 3584 MiB)`. A PDF parser that does not allocate would need the caller to
+  size a workspace for every decoded object stream and for the output in advance, which
+  clevertools cannot know before parsing, so the Bytes API was chosen (the same shape as
+  the clevertools wasm cores, `&Bytes` in, `Bytes` out).
 - strict translation validation of the C; C, LLVM wasm and the verified `--direct` wasm all
   built with `--require-noabort`
 - differential tests against pdf.js and pdf-lib on a generated corpus and on PDFs found on
