@@ -7,7 +7,7 @@ package pdf
 // The exports. Every export takes the PDF bytes (and a password: empty for none; an
 // encrypted file whose user password is empty opens without one) and returns Bytes: a
 // PDF, JSON, or raw data; or an error as "!<code> <reason>" (pdferr.clvr). pdf_page_count
-// returns a count, or an error in errors.clvr's encoding (clever_png_is_error).
+// returns a count, or an error in errors.clvr's encoding (pdf_is_error, pdf_error_code).
 //
 // Write flags: 1 object streams + cross-reference stream, 2 Flate-compress unfiltered
 // streams, 4 strip metadata (/Info and the catalog's XMP), 8 keep the catalog's other

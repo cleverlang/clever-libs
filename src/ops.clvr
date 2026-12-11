@@ -69,8 +69,7 @@ fun rotOf(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, rs: U64, re: U64): U6
   val (vs, ve) = resolve(d, ot, dt, k, rs, re)
   val (m, neg) = sintVal(d, vs, ve)
   if (m == NONE) { return 0u64 }
-  val r = (m % 360u64) / 90u64 * 90u64
-  if (neg && r != 0u64) { 360u64 - r } else { r }
+  normRot(m, neg)
 }
 
 // a synthesized object of document k (F_SYNTH): the bytes d[vs, d.len) just appended
@@ -111,7 +110,7 @@ fun synthPage(d: &mut Buf<U8>, ot: &Buf<U64>, dt: &Buf<U64>, pages: &Buf<U64>, p
     o.append(b"/CropBox ")
     pushRange(o, d, bg(pages, b +% PG_CB), bg(pages, b +% PG_CB +% 1u64))
   }
-  val r = (rotOf(d, ot, dt, k, bg(pages, b +% PG_ROT), bg(pages, b +% PG_ROT +% 1u64)) +% (rot % 360u64)) % 360u64
+  val r = addRot(rotOf(d, ot, dt, k, bg(pages, b +% PG_ROT), bg(pages, b +% PG_ROT +% 1u64)), rot)
   if (r != 0u64) { o.append(b"/Rotate "); pushDec(o, r) }
   copyEntries(o, d, vs, ve, b"/Type/Parent/Rotate")
   o.append(b">>")

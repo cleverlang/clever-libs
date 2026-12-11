@@ -57,7 +57,19 @@ for (const [path, meta] of files) {
   const src = readFileSync(path);
   const pw = meta.user ?? "";
   let want;
-  try { want = await js(src, pw || undefined); } catch (e) { console.log(`skip ${f}: pdf.js cannot open it (${e.message})`); continue; }
+  try { want = await js(src, pw || undefined); } catch (e) {
+    // pdf.js cannot open it: when the manifest knows its page count, our page count and
+    // our repaired rewrite (which pdf.js must open) must have it
+    if (meta.pages === undefined) { console.log(`skip ${f}: pdf.js cannot open it (${e.message})`); continue; }
+    checks++;
+    if (P.pageCount(src, pw) !== meta.pages) { fail(f, "page count (pdf.js cannot open the input)", `${P.pageCount(src, pw)} != ${meta.pages}`); continue; }
+    const out = P.rewrite(src, 1, pw);
+    if (P.isErr(out)) { fail(f, "rewrite of an input pdf.js cannot open", Buffer.from(out).toString()); continue; }
+    try { const got = await js(out); if (got.length !== meta.pages) fail(f, "repaired rewrite", `pdf.js pages ${got.length}`); }
+    catch (e2) { fail(f, "repaired rewrite", "pdf.js: " + e2.message); }
+    console.log(`${f}: pdf.js cannot open the input; our repaired rewrite has its ${meta.pages} pages`);
+    continue;
+  }
   const n = want.length;
   try {
     checks++;
