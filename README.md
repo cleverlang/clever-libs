@@ -126,8 +126,9 @@ each candidate, with an explicit stack in the workspace and a budget of 10,000,0
 per candidate. Past either, the search functions return the error code 29 (`E_BACKTRACK`),
 never a wrong answer and never an unbounded run; the API, the workspace size and the
 `@noabort(strict)` guarantees are unchanged. `\w+(?=\(mut )` and `(\w+) == \1` run in
-about 1 ms and 4 ms on a 45.6 MB source file, against 80 ms and 376 ms for PCRE2's JIT
-(BENCHMARKS.md, "PCRE mode").
+about 1 ms and 4 ms on a 45.6 MB source file, against 83 ms and 376 ms for PCRE2's JIT;
+patterns whose regular part matches nearly everywhere (`\b(\w+)\s+\1\b`) are 3–7× slower
+than the JIT (BENCHMARKS.md, "Round 4").
 
 Differences from PCRE2: classes, `\b`, `^ $` (flag 2 for multi-line), `.` and the
 escapes are Rust regex's; a case-insensitive back-reference folds ASCII letters only;

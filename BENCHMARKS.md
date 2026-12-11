@@ -83,6 +83,68 @@ reproduces a run; `bench/report.py LOG [--vs EARLIER-LOG]` makes these tables fr
   vector operation: the literal rows are 6–24× slower than through LLVM, the rows bound by a
   DFA or the run tables 1.0–1.6× (up to 3.8× where a vector prefilter leads).
 
+## Round 4: bounded word runs and PCRE mode
+
+Raw logs: `bench/results/round4-2026-12-11.txt` (commit `a952847`, 3 rounds, all three
+suites) and `bench/results/round4-base-2026-12-11.txt` (the same harness on the commit
+before, `6d1b31c`, bytes and Unicode suites). The host was shared with other work (load 4–11
+during both runs), so differences under about 5% are noise here; the tables above are still
+round 3's.
+
+**Against Rust regex: bytes suite 55 wins, 2 ties, 0 losses (57 rows); Unicode suite 44
+wins, 4 ties, 0 losses (48 rows).** No row loses. Four rows went from a narrow win to a
+tie (`captures/email` 0.92 → 0.95, `u/extract/date` 0.94 → 0.95, `u/captures/pair` 0.94 →
+0.98, `u/captures/name` 0.93 → 1.01); clever-regex's own time on them moved by −2% to +4%.
+Run interleaved, base and new binary alternating on the same load, they and `alt/10` /
+`spans/alt` came out at 0.97–1.07 of the base time in a first run of 5 rounds and 1.03–1.05
+in a second of 6, inside a round-to-round spread of ±20% on this host: a change of a few
+percent on `alt/10` and `captures/email` (the count and captures exports gained a branch
+each) is not ruled out.
+
+**Bounded word runs** (`\b`, a class within the word bytes `{m,}` or `{m,n}`, `\b`; new rows):
+
+| row | pattern | before | now | Rust regex | PCRE2 JIT |
+|---|---|---:|---:|---:|---:|
+| extract/caps | `\b[A-Z]{4,}\b` on code | 4.68 ms | 735 us (0.15 of Rust) | 5.23 ms | 2.08 ms |
+| extract/caps-range | `\b[A-Z]{2,8}\b` on prose | 1.75 ms | 206 us (0.10) | 1.96 ms | 657 us |
+| u/extract/caps | `\b[A-Z]{4,}\b`, flags 96, on uni | 9.24 ms | 293 us (0.004) | 69.54 ms | 1.34 ms |
+
+On the 45.6 MB `big.txt` of clever-rg's benchmarks, in process: `\b[A-Z]{4,}\b` 55–57 ms →
+6.5 ms (flags 2, 34 and 98: same matches and checksums before and after), PCRE2's JIT
+20.4 ms.
+
+**PCRE mode** (flag 128; `bench/rows-pcre.tsv`, bytes mode; PCRE2 with its default
+optimizations; Rust regex has no such rows):
+
+| row | pattern | clever-regex | PCRE2 JIT | ratio | PCRE2 | ratio |
+|---|---|---:|---:|---|---:|---|
+| p/ahead/call | `\w+(?=\()` | 978 us | 11.47 ms | **0.09** | 166.38 ms | **0.01** |
+| p/ahead/none | `\w+(?=\(mut )` | 86 us | 11.61 ms | **0.01** | 173.75 ms | **0.00** |
+| p/ahead/ms | `\d+(?=ms)` | 1.58 ms | 4.95 ms | **0.33** | 55.24 ms | **0.03** |
+| p/behind/fun | `(?<=fun )\w+` | 338 us | 10.95 ms | **0.03** | 64.01 ms | **0.01** |
+| p/behind/both | `(?<=fun )\w+(?=\()` | 180 us | 11.50 ms | **0.02** | 64.84 ms | **0.00** |
+| p/behind/neg | `(?<!\d)\d{3}(?!\d)` | 15.72 ms | 4.92 ms | **3.00** | 34.61 ms | **0.46** |
+| p/backref/eq | `(\w+) == \1` | 552 us | 16.30 ms | **0.03** | 71.03 ms | **0.01** |
+| p/backref/double | `\b(\w+)\s+\1\b` | 25.01 ms | 6.26 ms | **3.87** | 23.27 ms | **1.06** |
+| p/backref/quote | `(["'])[^"']*\1` | 8.01 ms | 988 us | **7.46** | 3.53 ms | **2.47** |
+| p/atomic/assign | `(?>\w+)\s*:=` | 1.87 ms | 17.20 ms | **0.12** | 79.10 ms | **0.02** |
+| p/possessive/ident | `[A-Za-z_]\w*+\(` | 1.04 ms | 12.78 ms | **0.09** | 50.02 ms | **0.02** |
+| p/keep/value | `duration=\K\d+` (spans) | 1.91 ms | 468 us | **4.12** | 2.47 ms | **0.72** |
+
+Every row's count agrees with PCRE2's. Where the regular over-approximation of the pattern
+is rare in the text (a literal in a look-around, ` == `, `fun `), its prefilter and lazy
+DFA skip nearly everything and the backtracker runs a few thousand times: 10–100× faster
+than PCRE2's JIT. Where it matches nearly everywhere (`\b(\w+)\s+\w+\b`, every pair of
+words; `\d{3}` in logs; any quoted string), the search pays a forward and a reverse lazy-DFA
+pass and a backtracking attempt per candidate, and PCRE2's JIT, which runs the pattern
+directly, is 3–7× faster (below, "Where clever-regex does not win").
+
+On `big.txt` (45.6 MB, flags 162 = Unicode, multi-line and PCRE, the way clever-rg `-P`
+compiles): `\w+(?=\(mut )` 0.9 ms (0 matches; PCRE2 JIT 83 ms, 180 ms with UCP) and
+`(\w+) == \1` 3.6 ms (536 matches, the same checksum as PCRE2's; JIT 376 ms, 1,352 ms with
+UCP); ripgrep with PCRE2's JIT takes 139 ms and 220 ms on them as whole processes
+(clever-rg's RESULTS.md).
+
 ## Round 2 → round 3
 
 clever-regex's time and its ratio to Rust regex in each round, on the bytes rows
@@ -399,6 +461,14 @@ LLVM" is the paired ratio of the two.
 | u/redos/alt-30 | 42 ns | 28 ns | **1.45** (0/5) | 5 ns |
 
 ## Where clever-regex does not win, and why
+
+- **PCRE mode, patterns whose regular part matches nearly everywhere** (round 4:
+  `\b(\w+)\s+\1\b` 3.87, `(["'])[^"']*\1` 7.46, `(?<!\d)\d{3}(?!\d)` 3.00,
+  `duration=\K\d+` 4.12 against PCRE2's JIT): each candidate of the over-approximation
+  costs a forward and a reverse lazy-DFA search before the backtracker starts there, and
+  here nearly every candidate is one; PCRE2's JIT runs the pattern at each position
+  directly. Running the backtracker straight from the prefilter's candidates, without the
+  DFA passes, when the over-approximation is that dense would close most of it.
 
 - **`alt/10`** (`proof|kernel|…|memory` on prose, a tie at 0.96; 0.92 in round 2) and
   **`spans/alt`** (`Clever|Rust|Lean`, every span; 0.99, 0.95 in round 2): Teddy's scan over

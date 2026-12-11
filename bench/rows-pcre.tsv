@@ -1,0 +1,19 @@
+# The PCRE-mode rows: clever-regex with flag 128 (look-arounds, back-references, atomic
+# groups, \K) against PCRE2's JIT and interpreter, bytes mode; Rust regex has none of these
+# constructs and runs no row here. Columns as bench/rows.tsv.
+#
+# look-ahead and look-behind
+p/ahead/call	count	code	\w+(?=\()
+p/ahead/none	count	code	\w+(?=\(mut )
+p/ahead/ms	count	logs	\d+(?=ms)
+p/behind/fun	count	code	(?<=fun )\w+
+p/behind/both	count	code	(?<=fun )\w+(?=\()
+p/behind/neg	count	logs	(?<!\d)\d{3}(?!\d)
+# back-references
+p/backref/eq	count	code	(\w+) == \1
+p/backref/double	count	prose	\b(\w+)\s+\1\b
+p/backref/quote	count	logs	(["'])[^"']*\1
+# atomic groups, possessive repetitions and \K
+p/atomic/assign	count	code	(?>\w+)\s*:=
+p/possessive/ident	count	code	[A-Za-z_]\w*+\(
+p/keep/value	spans	logs	duration=\K\d+

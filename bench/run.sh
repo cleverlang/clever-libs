@@ -7,7 +7,8 @@
 # Rounds alternate the order of the C and Rust processes. Prints raw lines
 #   round \t row \t engine \t matches \t checksum \t best_ns \t median_ns \t bytes \t status
 # which bench/report.py turns into BENCHMARKS.md's tables.
-#   [SUITES="bytes unicode"] bench/run.sh [ROUNDS] [MS] [OUT] [ROW-PREFIX]
+#   [SUITES="bytes unicode pcre"] bench/run.sh [ROUNDS] [MS] [OUT] [ROW-PREFIX]
+# (the pcre suite, bench/rows-pcre.tsv, runs clever-regex with flag 128 and PCRE2 only)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROUNDS=${1:-5}
@@ -34,9 +35,14 @@ echo "# corpora:"; sed 's/^/#   /' "$OUT/corpus.sha256"
 echo "# load before: $(sysctl -n vm.loadavg)"
 # the suites: bytes (bench/rows.tsv) and Unicode (bench/rows-unicode.tsv, every engine with -u)
 for r in $(seq 1 "$ROUNDS"); do
-  for suite in ${SUITES:-bytes unicode}; do
+  for suite in ${SUITES:-bytes unicode pcre}; do
     rows=bench/rows.tsv; u=()
     [[ $suite == unicode ]] && { rows=bench/rows-unicode.tsv; u=(-u); }
+    if [[ $suite == pcre ]]; then
+      # (clever-regex in PCRE mode and PCRE2 only: Rust regex has no look-arounds)
+      "$OUT/bench_c" -P bench/rows-pcre.tsv "$OUT/corpus" "$MS" clever,pcre2-jit,pcre2 "$PREFIX" | sed "s/^/$r\t/"
+      continue
+    fi
     if (( r % 2 == 1 )); then
       "$OUT/bench_c" ${u[@]+"${u[@]}"} "$rows" "$OUT/corpus" "$MS" clever,pcre2-jit,pcre2 "$PREFIX" | sed "s/^/$r\t/"
       bench/rust/target/release/rxbench ${u[@]+"${u[@]}"} "$rows" "$OUT/corpus" "$MS" "$PREFIX" | sed "s/^/$r\t/"

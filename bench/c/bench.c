@@ -10,10 +10,12 @@
 // The checksum sums group spans for captures rows and start + end of every match for spans
 // rows (every match's span computed), so engines can be compared beyond the count.
 //
-//   bench [-u] ROWS CORPUSDIR MS ENGINE[,ENGINE...] [ROW-PREFIX]
+//   bench [-u] [-P] ROWS CORPUSDIR MS ENGINE[,ENGINE...] [ROW-PREFIX]
 // -u: every engine in its Unicode mode: clever-regex with flags 96 (Unicode, UTF-8 mode:
 // regex::Regex's semantics), PCRE2 with PCRE2_UTF | PCRE2_UCP (the subject's UTF-8 checked
 // once per corpus, as a Rust &str is; an empty match then moves on by a character).
+// -P: clever-regex in PCRE mode (flag 128; bench/rows-pcre.tsv: look-arounds and
+// back-references, which Rust regex does not have).
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
 #include <stdio.h>
@@ -28,6 +30,7 @@ typedef struct { uint8_t *data; size_t len; char name[64]; } corpus_t;
 static corpus_t corp[16]; static int ncorp;
 static const char *cdir;
 static int unicode;
+static uint32_t xflags;
 
 static corpus_t *load(const char *name) {
   for (int i = 0; i < ncorp; i++) if (!strcmp(corp[i].name, name)) return &corp[i];
@@ -63,7 +66,7 @@ static uint8_t *cbuf;
 static int clever_compile_only(clever_t *c, const char *pat) {
   uint64_t cs = clever_regex_compile_size();
   if (!cbuf) cbuf = malloc(cs);
-  uint64_t used = clever_regex_compile(cbuf, cs, (const uint8_t *)pat, strlen(pat), unicode ? 96 : 0);
+  uint64_t used = clever_regex_compile(cbuf, cs, (const uint8_t *)pat, strlen(pat), (unicode ? 96u : 0u) | xflags);
   if (clever_regex_is_error(used)) return 0;
   c->prog = malloc(used); memcpy(c->prog, cbuf, used); c->plen = used;
   c->ws = NULL;
@@ -168,7 +171,11 @@ static int cmpu64(const void *a, const void *b) {
 }
 
 int main(int argc, char **argv) {
-  if (argc > 1 && !strcmp(argv[1], "-u")) { unicode = 1; argv++; argc--; }
+  for (;;) {
+    if (argc > 1 && !strcmp(argv[1], "-u")) { unicode = 1; argv++; argc--; }
+    else if (argc > 1 && !strcmp(argv[1], "-P")) { xflags = 128; argv++; argc--; }
+    else break;
+  }
   if (argc < 5) { fprintf(stderr, "usage: bench [-u] ROWS CORPUSDIR MS ENGINES [PREFIX]\n"); return 2; }
   cdir = argv[2];
   double ms = atof(argv[3]);
