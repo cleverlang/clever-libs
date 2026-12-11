@@ -32,3 +32,29 @@ a.clvr: translation validation: f: the sides differ: ite on (ult.64 (add.64 (add
 With `20000u64` replaced by `5000u64` (the guard no longer provable) it validates.
 Workaround: `prepLiterals` (src/commands.clvr) has no early `ws.len < WS_SIZE` return, so its
 guards stay; they cost nothing measurable (64 iterations per literal block switch).
+
+## 2. `proof by bv` fails on a law that calls a function with an early `return`
+
+A law over a function whose body is `if (...) { return ... }` followed by a value is
+reported as `bv: not a claim over words the solver refutes`, although it holds; the same
+function written as one `if`/`else` expression proves.
+
+```kotlin
+fun f(n: U64): U64 {
+  if (n >= 100u64) { return 0u64 }
+  n +% 1u64
+}
+
+law f_grows(n: U64): !(n < 50u64) || f(n) >= n
+  proof by bv
+```
+
+```
+$ clever prove a.clvr
+FAILED         f_grows  bv: not a claim over words the solver refutes
+  show (if !(n < 50u64) then true else (n <= f(n)))
+```
+
+With `fun f(n: U64): U64 = if (n >= 100u64) { 0u64 } else { n +% 1u64 }` it is proven.
+The law `encode_bound_covers` (src/encode.clvr) proved with an earlier compiler build and
+regressed with the December 2026 one. Workaround: `encodeBound` is one expression.

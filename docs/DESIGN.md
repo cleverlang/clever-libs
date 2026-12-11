@@ -57,10 +57,14 @@ both decoders accept or reject the same inputs and produce the same output.
 ## Encoder
 
 `encodeStream` (src/encode.clvr) splits the input into meta-blocks of up to 256 KiB. For
-each, `parseBlock` produces commands with a greedy hash matcher over 4-byte hashes
-(`* 0x1E35A7BD`, 14..16 bits, 1..8 slots per bucket by quality): it tries the last distance
-first, then the bucket's candidates, takes the longest match (quality 4 also looks one byte
-ahead), and at qualities 0 and 1 skips faster through data that does not match. `emitCmd`
+each, `parseBlock` produces commands with a hash matcher: `findMatch` hashes the next six
+bytes (`hash6`, 14..16 bits, 1..8 slots per bucket by quality), tries the four last
+distances and then the bucket's candidates, and ranks them with the reference encoder's
+score (135 per matched byte, less 30 per bit of an explicit distance; a last distance
+costs almost nothing; an explicit distance must score above 2020, so a short match far
+away stays literals). From quality 2 it matches lazily: while the position one byte later
+scores at least 175 more, it moves there (up to 4 steps). Qualities 0 and 1 skip faster
+through data that does not match. `emitCmd`
 counts the histograms and maps each distance to the ring-buffer codes the decoder will see
 (code 0 for a repeat of the last distance, the implicit-distance command cells when
 possible). Prefix code lengths come from a package-merge style length-limited Huffman
@@ -69,6 +73,7 @@ complex codes with run-length coding of the lengths (the reference encoder's rul
 compressed meta-block would be larger than the data, it is stored uncompressed instead.
 
 Not done (compared with libbrotlienc at the same quality): block splitting, context
-modelling, the static dictionary, and quality 0/1's specialized fast paths; hence streams
-2..5% larger than libbrotlienc's on text at qualities 1..4 (and smaller at quality 0, where
-libbrotlienc uses fixed-ish codes).
+modelling, the static dictionary, and quality 0/1's specialized fast paths. The scored,
+lazy matcher makes up for them on the benchmark files: at qualities 2..4 the streams are
+smaller than libbrotlienc's at the same quality (BENCHMARKS.md); at 0 and 1 they are
+within a few percent either way.

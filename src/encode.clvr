@@ -13,6 +13,8 @@ package brotli
 const META: U64 = 262144u64          // the largest meta-block (2^18)
 const CMD_CAP: U64 = 65540u64        // commands of a meta-block: each copies >= 4 bytes, but the last
 const MIN_MATCH4: U64 = 4u64
+const HSHIFT: U64 = 16u64            // hash6 hashes the low 6 bytes of a load
+const LAZY_Q: U64 = 2u64             // lazy matching from this quality
 
 // workspace
 const E_ST: U64 = 0u64               // 32 U64 slots
@@ -58,10 +60,9 @@ fun encodeWsSize(q: U64): U64 {
 
 // The most bytes the encoding of n bytes takes: every meta-block stored uncompressed if
 // need be (4 header bytes and its bytes), the stream header and the final empty block.
-fun encodeBound(n: U64): U64 {
-  if (n >= 0x1000000000000u64) { return 0u64 }
-  n +% ((n >> 18) +% 1u64) *% 4u64 +% 8u64
-}
+// (One expression: `proof by bv` cannot see through an early `return`, docs/COMPILER_ISSUES.md 2.)
+fun encodeBound(n: U64): U64 =
+  if (n >= 0x1000000000000u64) { 0u64 } else { n +% ((n >> 18) +% 1u64) *% 4u64 +% 8u64 }
 
 inline fun ew32(ew: &Bytes, at: U64): U64 = ld32(ew, at)
 inline fun ewSt(ew: &Bytes, slot: U64): U64 =
@@ -347,14 +348,14 @@ fun matchLen(src: &Bytes, a: U64, b: U64, max: U64): U64 {
   k
 }
 
-inline fun hash4(src: &Bytes, p: U64, hbits: U64): U64 =
-  if (p <= src.len && src.len - p >= 4u64) {
-    ((src.loadLe32(p) *% 0x1E35A7BDu32) >> ((32u64 - (hbits & 31u64)) & 31u64).truncU32()).toU64() & 0xFFFFu64
+inline fun hash6(src: &Bytes, p: U64, hbits: U64): U64 =
+  if (p <= src.len && src.len - p >= 8u64) {
+    (((src.loadLe64(p) << HSHIFT) *% 0x1E35A7BD1E35A7BDu64) >> ((64u64 - (hbits & 31u64)) & 63u64)) & 0xFFFFu64
   } else { 0u64 }
 
 // Inserts position p (p + 4 <= src.len) into its bucket.
 inline fun hashInsert(ew: &mut Bytes, src: &Bytes, p: U64, hbits: U64, ways: U64) {
-  val h = hash4(src, p, hbits)
+  val h = hash6(src, p, hbits)
   val c = ld8(ew, E_HCNT + h)
   st8(ew, E_HCNT + h, (c + 1u64) & 255u64)
   st32(ew, E_FIXED +% (h *% ways +% (c & (ways -% 1u64))) *% 4u64, p +% 1u64)
@@ -424,12 +425,47 @@ fun emitCmd(ew: &mut Bytes, src: &Bytes, k: U64, lit: U64, ins: U64, copy: U64, 
   ew.storeLe32(at + 12u64, extra.truncU32())
 }
 
+// The best match at p (room bytes may match): (score, length, distance), score 0 for none.
+// Scores are the reference encoder's: 135 per byte, less 30 per bit of an explicit distance;
+// the four last distances cost almost nothing. An explicit distance must score above 2020.
+fun findMatch(ew: &Bytes, src: &Bytes, p: U64, room: U64, hbits: U64, ways: U64, maxDist: U64): (U64, U64, U64) {
+  if (p > src.len || room > src.len - p || room < 8u64) { return (0u64, 0u64, 0u64) }
+  var best = 0u64
+  var len = 0u64
+  var dist = 0u64
+  val cur = src.loadLe32(p)
+  for (ci in 0u64 until 4u64) {
+    val dc = ewSt(ew, E_D1 + ci)
+    if (dc >= 1u64 && dc <= p && dc <= maxDist && src.loadLe32(p - dc) == cur) {
+      val l = matchLen(src, p - dc, p, room)
+      val sc = l *% 135u64 +% 1960u64 -% (if (ci == 0u64) { 0u64 } else { 39u64 })
+      if (sc > best) { best = sc; len = l; dist = dc }
+    }
+  }
+  val h = hash6(src, p, hbits)
+  for (w in 0u64 until 8u64) {
+    if (w >= ways) { break }
+    val c1 = ld32(ew, E_FIXED +% (h *% ways +% w) *% 4u64)
+    if (c1 != 0u64 && c1 <= p) {
+      val c = c1 - 1u64
+      if (p - c <= maxDist && c + 4u64 <= src.len && src.loadLe32(c) == cur) {
+        val l = matchLen(src, c, p, room)
+        val sc = l *% 135u64 +% 1920u64 -% 30u64 *% log2Floor(p - c)
+        if (sc > best && sc > 2020u64) { best = sc; len = l; dist = p - c }
+      }
+    }
+  }
+  if (len < MIN_MATCH4) { return (0u64, 0u64, 0u64) }
+  (best, len, dist)
+}
+
 // Parses src[start, end) into commands (greedy, quality q): their count.
 fun parseBlock(ew: &mut Bytes, src: &Bytes, start: U64, end: U64, q: U64, maxDist: U64): U64 {
   if (end > src.len || start > end || ew.len < encodeWsSize(q)) { return 0u64 }
   val hbits = qHashBits(q)
   val ways = qWays(q)
   val skipShift = if (q == 0u64) { 4u64 } else if (q == 1u64) { 6u64 } else { 63u64 }
+  val lazy = if (q >= LAZY_Q) { 4u64 } else { 0u64 }
   for (i in 0u64 until 256u64) { st32(ew, E_LFREQ + i * 4u64, 0u64) }
   for (i in 0u64 until 704u64) { st32(ew, E_CFREQ + i * 4u64, 0u64) }
   for (i in 0u64 until 64u64) { st32(ew, E_DFREQ + i * 4u64, 0u64) }
@@ -439,56 +475,22 @@ fun parseBlock(ew: &mut Bytes, src: &Bytes, start: U64, end: U64, q: U64, maxDis
   var misses = 0u64
   for (it in 0u64 until end - start) {
     if (p >= end || end - p < 8u64 || k >= CMD_CAP - 2u64) { break }
-    val room = end - p
-    var len = 0u64
-    var dist = 0u64
-    // the last distance first
-    val d1 = ewSt(ew, E_D1)
-    if (d1 >= 1u64 && d1 <= p && d1 <= maxDist && src.loadLe32(p - d1) == src.loadLe32(p)) {
-      len = matchLen(src, p - d1, p, room)
-      dist = d1
-    }
-    val h = hash4(src, p, hbits)
-    val cur = src.loadLe32(p)
-    for (w in 0u64 until 8u64) {
-      if (w >= ways) { break }
-      val c1 = ld32(ew, E_FIXED +% (h *% ways +% w) *% 4u64)
-      if (c1 != 0u64 && c1 <= p) {
-        val c = c1 - 1u64
-        if (p - c <= maxDist && c + 4u64 <= src.len && src.loadLe32(c) == cur) {
-          val l = matchLen(src, c, p, room)
-          if (l > len +% 1u64 || (l > len && p - c < dist)) {
-            len = l
-            dist = p - c
-          }
-        }
-      }
-    }
+    val (sc0, len0, dist0) = findMatch(ew, src, p, end - p, hbits, ways, maxDist)
     hashInsert(ew, src, p, hbits, ways)
-    if (len >= MIN_MATCH4) {
-      // q4: one step of lazy matching
-      if (q >= 4u64 && len < 32u64 && room > len + 8u64) {
-        val p2 = p + 1u64
-        val h2 = hash4(src, p2, hbits)
-        val cur2 = src.loadLe32(p2)
-        var best2 = 0u64
-        var dist2 = 0u64
-        for (w in 0u64 until 8u64) {
-          val c1 = ld32(ew, E_FIXED +% (h2 *% ways +% w) *% 4u64)
-          if (c1 != 0u64 && c1 <= p2) {
-            val c = c1 - 1u64
-            if (p2 - c <= maxDist && c + 4u64 <= src.len && src.loadLe32(c) == cur2) {
-              val l = matchLen(src, c, p2, room - 1u64)
-              if (l > best2) { best2 = l; dist2 = p2 - c }
-            }
-          }
-        }
-        if (best2 > len + 1u64) {
-          hashInsert(ew, src, p2, hbits, ways)
-          p = p2
-          len = best2
-          dist = dist2
-        }
+    if (len0 >= MIN_MATCH4) {
+      var sc = sc0
+      var len = len0
+      var dist = dist0
+      // lazy matching: a match one byte later that scores 175 more wins
+      for (step in 0u64 until lazy) {
+        if (p +% 1u64 >= end || end - (p + 1u64) < len +% 8u64) { break }
+        val (sc2, len2, dist2) = findMatch(ew, src, p + 1u64, end - (p + 1u64), hbits, ways, maxDist)
+        if (sc2 < sc +% 175u64) { break }
+        p = p + 1u64
+        hashInsert(ew, src, p, hbits, ways)
+        sc = sc2
+        len = len2
+        dist = dist2
       }
       emitCmd(ew, src, k, lit, p -% lit, len, dist)
       k = k + 1u64

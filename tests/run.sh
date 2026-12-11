@@ -88,7 +88,7 @@ step "differential fuzzing (ASan/UBSan)"
 clang "${ASAN[@]}" tests/c/dfuzz.c "$OUT/brotli.c" "${CC_BR[@]}" -o "$OUT/dfuzz"
 fdir="$OUT/fuzz-$(date +%s)"; mkdir -p "$fdir"
 runs=30000; [[ $full == 1 ]] && runs=300000
-seeds=("$CORPUS"/json.txt "$CORPUS"/html.txt "$CORPUS"/utf8.txt "$CORPUS"/ls.bin "$CORPUS"/text1k.txt "$CORPUS"/period7.bin "$CORPUS"/rand1000.bin)
+seeds=("$CORPUS"/json.txt "$CORPUS"/html.txt "$CORPUS"/utf8.txt "$CORPUS"/ls.bin "$CORPUS"/text1k.txt "$CORPUS"/period3to15.bin "$CORPUS"/rand1000.bin)
 tools/heavy.sh "$OUT/dfuzz" "$(date +%s)" "$runs" "$fdir" "${seeds[@]}" | tail -1 | tee "$OUT/fuzz.log"
 grep -q ' 0 disagreements' "$OUT/fuzz.log" || fail "the fuzzer found disagreements (inputs in $fdir)"
 rmdir "$fdir" 2> /dev/null || true

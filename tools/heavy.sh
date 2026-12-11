@@ -5,6 +5,8 @@
 # never overlap). Without that checkout the command just runs.
 #   tools/heavy.sh CMD ARG...
 set -euo pipefail
+# already under the lock (IN_HEAVY=1 heavy.sh tests/run.sh): run directly
+[[ ${IN_HEAVY:-} == 1 ]] && exec "$@"
 here=$(cd "$(dirname "$0")/.." && pwd)
 lang=${CLEVERLANG:-$here/../cleverlang}
 if [[ -x $lang/tools/heavy.sh ]]; then

@@ -11,12 +11,14 @@ Brotli (RFC 7932) in pure CleverLang: a complete, strict decoder and a fast enco
   Strict: whatever libbrotlidec rejects is rejected (padding bits, exuberant nibbles,
   reserved bits, over-long blocks, invalid distances, incomplete prefix codes), and so are
   trailing bytes after the last meta-block.
-- **Encoder**: greedy LZ77 with a hash table (bucket sizes 1/1/1/4/8 for qualities 0..4,
-  repeat-distance checks first, one-step lazy matching at quality 4, skipping over
-  incompressible data at 0 and 1), one prefix code per meta-block for literals, commands and
-  distances (no block splitting, no context modelling), up to 256 KiB per meta-block, and a
-  stored meta-block whenever compression would not pay. Its streams are decoded by
-  libbrotlidec in the gate.
+- **Encoder**: LZ77 over a 6-byte hash table (bucket sizes 1/1/1/4/8 for qualities 0..4),
+  candidates ranked by the reference encoder's score (length against distance cost, the
+  four last distances first), lazy matching from quality 2, skipping over incompressible
+  data at 0 and 1; one prefix code per meta-block for literals, commands and distances (no
+  block splitting, no context modelling), up to 256 KiB per meta-block, and a stored
+  meta-block whenever compression would not pay. Its streams are decoded by libbrotlidec in
+  the gate. At qualities 2..4 they are smaller than libbrotlienc's at the same quality on
+  the benchmark files, and it is 2x to 6x faster than brotli-wasm (BENCHMARKS.md).
 - **No allocation**: the caller provides the destination and a workspace. Every export is
   `@noabort(strict)`, proven: no input traps, overflows or reads out of bounds. 0 `unsafe`.
 - **Fast**: in Node's V8, the wasm build decodes 1.1x to 2x faster than brotli-wasm and 3x to
