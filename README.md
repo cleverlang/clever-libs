@@ -11,8 +11,9 @@ YAML, tidy YAML, validators), which use js-yaml.
 - `dist/`: one C file with its header, and wasm by two routes (LLVM and Clever's own
   verified emitter), no imports; a JS wrapper with a js-yaml-like API
 - tested against the official yaml-test-suite and js-yaml itself (README "Tests")
-- 2.5x to 6.5x faster than js-yaml in Node on everything but tiny documents
-  (BENCHMARKS.md, losses included)
+- in Node, 3.3-5.3x faster than js-yaml for YAML -> JSON, JSON -> YAML, dump, validate and
+  tidy from 2 KB to 5 MB; 2.3-2.4x for load to a JS value (V8's JSON.parse is a third of
+  it); 2.5-3.9x on a 1 KB config, 1.4x for its load (BENCHMARKS.md, losses included)
 
 ## What it reads
 
