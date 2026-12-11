@@ -190,7 +190,7 @@ fun assemble(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &mut Buf<U64>, ndocs: U64, 
   d.append(c)
   val cg = newEntry(ot, 0u64)
   setSynth(ot, cg, 0u64, cs, d.len)
-  if (cat1 != NONE) { osetFlag(ot, cat1, F_DROP) }
+  if (cat1 != NONE && getB(used, cat1) == 0u64) { osetFlag(ot, cat1, F_DROP) }
   cg
 }
 

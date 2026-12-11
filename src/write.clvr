@@ -47,19 +47,26 @@ fun outNum(ot: &mut Buf<U64>, order: &mut Buf<U64>, g: U64): U64 {
   m
 }
 
-// token d[s, e) after a space when both sides are regular characters
+// does a token starting with a regular character need a space after what o ends with?
+// (a regular character, or the '/' of an empty name, would absorb it)
+inline fun joins(o: &Buf<U8>): Bool {
+  val c = lastByte(o)
+  o.len > 0u64 && (isReg(c) || c == 47u64)
+}
+
+// token d[s, e), after a space when it would otherwise run into the one before
 fun putTok(o: &mut Buf<U8>, d: &Bytes, s: U64, e: U64) {
-  if (o.len > 0u64 && isReg(at(d, s)) && isReg(lastByte(o))) { o.push(32u8) }
+  if (isReg(at(d, s)) && joins(o)) { o.push(32u8) }
   pushRange(o, d, s, e)
 }
 
 fun putRef(o: &mut Buf<U8>, n: U64) {
-  if (o.len > 0u64 && isReg(lastByte(o))) { o.push(32u8) }
+  if (joins(o)) { o.push(32u8) }
   if (n == 0u64) { o.append(b"null") } else { pushDec(o, n); o.append(b" 0 R") }
 }
 
 fun putNum(o: &mut Buf<U8>, n: U64) {
-  if (o.len > 0u64 && isReg(lastByte(o))) { o.push(32u8) }
+  if (joins(o)) { o.push(32u8) }
   pushDec(o, n)
 }
 

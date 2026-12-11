@@ -95,11 +95,15 @@ fun newEntry(ot: &mut Buf<U64>, k: U64): U64 {
   g
 }
 
-// grow document k (the last one) to n objects; false past OBJ_LIMIT
+// the most objects document k may have: OBJ_LIMIT, and no more than its length in bytes
+// plus 4096 (a dense table: a small hostile file cannot claim millions of objects)
+fun objCap(dt: &Buf<U64>, k: U64): U64 = minU(OBJ_LIMIT, (dg(dt, k, D_END) -% dg(dt, k, D_START)) +% 4096u64)
+
+// grow document k (the last one) to n objects; false past objCap or OBJ_LIMIT in all
 fun ensureSize(ot: &mut Buf<U64>, dt: &mut Buf<U64>, k: U64, n: U64): Bool {
   val size = dg(dt, k, D_SIZE)
   if (n <= size) { return true }
-  if (n > OBJ_LIMIT || ocount(ot) +% (n - size) > OBJ_LIMIT) { return false }
+  if (n > objCap(dt, k) || ocount(ot) +% (n - size) > OBJ_LIMIT) { return false }
   if (dg(dt, k, D_BASE) +% size != ocount(ot)) { return false }
   for (i in size until n) { newEntry(ot, k) }
   dset(dt, k, D_SIZE, n)
@@ -221,7 +225,8 @@ fun locateAt(d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, k: U64, g: U64, p: U64
 
 // set an entry of document k unless a newer section set it
 fun xrefSet(ot: &mut Buf<U64>, dt: &mut Buf<U64>, k: U64, n: U64, st: U64, a: U64, b: U64): Bool {
-  if (n >= OBJ_LIMIT) { return false }
+  // an entry past the cap is ignored (a reference to it reads as null)
+  if (n >= objCap(dt, k)) { return true }
   if (!ensureSize(ot, dt, k, n +% 1u64)) { return false }
   val g = gidOf(dt, k, n)
   if (g == NONE) { return false }

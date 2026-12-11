@@ -189,7 +189,8 @@ fun collectPages(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, pages: &mut Bu
           if (stack.len / FRW >= PAGE_DEPTH) { return ERR_PDF_PAGES }
           pushFrame(d, ot, dt, kid, inh, stack)
           nodes.push(kid)
-        } else {
+        } else if (nk[8] == NONE || valIsName(d, nk[8], nk[9], b"Page")) {
+          // a leaf: /Type /Page, or no /Type (lenient); anything else is not a page
           inheritFrom(nk, inh)
           pushPage(pages, kid, k, inh)
         }
