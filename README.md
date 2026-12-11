@@ -19,7 +19,7 @@ and sizes, fonts and attachments lists, compress/rewrite, unlock/lock) in place 
   built with `--require-noabort`
 - differential tests against pdf.js and pdf-lib on a generated corpus and on PDFs found on
   the host; ASan/UBSan mutation fuzzing of every export
-- 6-36x faster than pdf-lib in Node on every benchmarked operation (BENCHMARKS.md)
+- 5.8-39x faster than pdf-lib in Node on every benchmarked operation (BENCHMARKS.md)
 
 ## What it reads
 

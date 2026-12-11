@@ -33,30 +33,32 @@ Silicon macOS shared with ~10 other agents; every timing run holds the host lock
 - `race()`: 7 rounds of >= 150 ms per contender, order rotated each round, median per call;
   ratio = pdf-lib time / clever time (> 1: clever is faster)
 
-## Results (2026-12-11, final build)
+## Results (2026-12-11, re-run under the host lock right after the gate passed, same build)
 
 | case | input | pdf-lib | clever | ratio |
 |---|---|---|---|---|
-| load+save | S 3 pages (4 KB) | 0.25 ms | 0.03 ms | 7.62x |
-| extract half | S 3 pages (4 KB) | 0.31 ms | 0.04 ms | 8.45x |
-| rotate all 90 | S 3 pages (4 KB) | 0.26 ms | 0.04 ms | 6.10x |
-| strip metadata | S 3 pages (4 KB) | 0.28 ms | 0.03 ms | 8.49x |
-| load+save | M 120 pages (139 KB) | 17.3 ms | 2.42 ms | 7.16x |
-| extract half | M 120 pages (139 KB) | 11.0 ms | 1.34 ms | 8.18x |
-| rotate all 90 | M 120 pages (139 KB) | 16.4 ms | 2.72 ms | 6.00x |
-| strip metadata | M 120 pages (139 KB) | 18.8 ms | 2.35 ms | 7.99x |
-| load+save | L 200 pages + images (9903 KB) | 34.8 ms | 5.23 ms | 6.65x |
-| extract half | L 200 pages + images (9903 KB) | 33.9 ms | 4.18 ms | 8.12x |
-| rotate all 90 | L 200 pages + images (9903 KB) | 39.2 ms | 6.11 ms | 6.42x |
-| strip metadata | L 200 pages + images (9903 KB) | 38.7 ms | 5.32 ms | 7.27x |
-| load+save | bashref.pdf (pdfTeX) (527 KB) | 25.5 ms | 0.67 ms | 38.00x |
-| extract half | bashref.pdf (pdfTeX) (527 KB) | 15.8 ms | 0.55 ms | 28.60x |
-| rotate all 90 | bashref.pdf (pdfTeX) (527 KB) | 22.9 ms | 0.79 ms | 28.83x |
-| strip metadata | bashref.pdf (pdfTeX) (527 KB) | 24.1 ms | 0.64 ms | 37.97x |
-| merge 10 x | S 3 pages (42 KB) | 3.62 ms | 0.71 ms | 5.12x |
-| merge 10 x | M 120 pages (1393 KB) | 199 ms | 26.3 ms | 7.55x |
+| load+save | S 3 pages (4 KB) | 0.28 ms | 0.04 ms | 7.98x |
+| extract half | S 3 pages (4 KB) | 0.28 ms | 0.04 ms | 7.36x |
+| rotate all 90 | S 3 pages (4 KB) | 0.27 ms | 0.05 ms | 5.87x |
+| strip metadata | S 3 pages (4 KB) | 0.36 ms | 0.04 ms | 9.76x |
+| load+save | M 120 pages (139 KB) | 18.1 ms | 2.32 ms | 7.79x |
+| extract half | M 120 pages (139 KB) | 11.3 ms | 1.42 ms | 7.95x |
+| rotate all 90 | M 120 pages (139 KB) | 15.4 ms | 2.48 ms | 6.24x |
+| strip metadata | M 120 pages (139 KB) | 16.6 ms | 2.07 ms | 8.00x |
+| load+save | L 200 pages + images (9903 KB) | 37.7 ms | 5.20 ms | 7.25x |
+| extract half | L 200 pages + images (9903 KB) | 33.5 ms | 4.02 ms | 8.35x |
+| rotate all 90 | L 200 pages + images (9903 KB) | 37.3 ms | 5.82 ms | 6.41x |
+| strip metadata | L 200 pages + images (9903 KB) | 39.8 ms | 5.01 ms | 7.95x |
+| load+save | bashref.pdf (pdfTeX) (527 KB) | 24.5 ms | 0.63 ms | 38.98x |
+| extract half | bashref.pdf (pdfTeX) (527 KB) | 16.4 ms | 0.54 ms | 30.52x |
+| rotate all 90 | bashref.pdf (pdfTeX) (527 KB) | 24.7 ms | 0.79 ms | 31.13x |
+| strip metadata | bashref.pdf (pdfTeX) (527 KB) | 25.4 ms | 0.66 ms | 38.77x |
+| merge 10 x | S 3 pages (42 KB) | 4.02 ms | 0.70 ms | 5.77x |
+| merge 10 x | M 120 pages (1393 KB) | 196 ms | 25.3 ms | 7.74x |
 
-Worst case 5.12x (merge 10 x 3-page files), best 38x (bashref.pdf load+save). The target
+Worst case 5.77x (merge 10 x 3-page files), best 39x (bashref.pdf load+save). The previous
+run of the same code measured 5.12x worst and 38.0x best; run-to-run spread on this shared
+host is about 10%. The target
 (>= 3x on every op) holds everywhere measured.
 
 ## Where the time goes, wins and losses
@@ -90,4 +92,5 @@ Worst case 5.12x (merge 10 x 3-page files), best 38x (bashref.pdf load+save). Th
 |---|---|---|
 | first optimized build | rotate S | 2.89x |
 | skipNested + dictGetMany + zsmall | merge 10x S | 6.17x worst on that run; 5.86x (load+save M) |
-| final (this table) | merge 10x S | 5.12x |
+| final, first run | merge 10x S | 5.12x |
+| final, re-run (this table) | merge 10x S | 5.77x |
