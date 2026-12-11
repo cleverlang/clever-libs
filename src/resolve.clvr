@@ -1,0 +1,479 @@
+package yaml
+
+
+// js-yaml's DEFAULT_SCHEMA scalar types (lib/type/*.js): the resolve test and the
+// construction of null, bool, int, float, timestamp, merge and binary, on a text x[a, e).
+// Numbers are the doubles JS makes of them (parseInt, parseFloat: correctly rounded),
+// dates the time values Date.UTC makes (with its quirks: a year 0 .. 99 is 1900 + year,
+// fields roll over).
+
+// the big-integer workspace of exact.clvr, inside ws
+const NUMWS: U64 = 62528u64
+
+inline fun xat(x: &Bytes, e: U64, p: U64): U8 = if (p < e && p < x.len) { x[p] } else { 0u8 }
+
+// resolveYamlNull: ~, null, Null, NULL (and the empty text)
+fun isNullText(x: &Bytes, a: U64, e: U64): Bool {
+  if (e > x.len || a > e) { return false }
+  val len = e - a
+  if (len == 1u64) { return x[a] == 126u8 }
+  if (len != 4u64) { return false }
+  val w = x.loadLe32(a)
+  w == 0x6c6c756eu32 || w == 0x6c6c754eu32 || w == 0x4c4c554eu32
+}
+
+// resolveYamlBoolean: (is a bool, its value)
+fun boolText(x: &Bytes, a: U64, e: U64): (Bool, Bool) {
+  if (e > x.len || a > e) { return (false, false) }
+  val len = e - a
+  if (len == 4u64) {
+    val w = x.loadLe32(a)
+    if (w == 0x65757274u32 || w == 0x65757254u32 || w == 0x45555254u32) { return (true, true) }
+    return (false, false)
+  }
+  if (len == 5u64) {
+    val w = x.loadLe32(a)
+    val l = x[a + 4u64]
+    if ((w == 0x736c6166u32 && l == 101u8) || (w == 0x736c6146u32 && l == 101u8)
+        || (w == 0x534c4146u32 && l == 69u8)) { return (true, false) }
+  }
+  (false, false)
+}
+
+// resolveYamlInteger on x[a, e): 0 no, else the radix (2, 8, 10, 16) and where its digits
+// start (after the sign and prefix): (radix, digits start)
+fun intForm(x: &Bytes, a: U64, e: U64): (U64, U64) {
+  if (e > x.len || a >= e) { return (0u64, 0u64) }
+  var i = a
+  var ch = x[i]
+  if (ch == 45u8 || ch == 43u8) {
+    i = i + 1u64
+    ch = xat(x, e, i)
+  }
+  if (ch == 48u8) {
+    if (i + 1u64 == e) { return (10u64, i) }
+    i = i + 1u64
+    ch = xat(x, e, i)
+    if (ch == 98u8 || ch == 120u8 || ch == 111u8) {
+      val radix = if (ch == 98u8) { 2u64 } else if (ch == 120u8) { 16u64 } else { 8u64 }
+      val ds = i + 1u64
+      var has = false
+      var last = ch
+      for (j in ds until e) {
+        val c = x[j]
+        last = c
+        if (!(c == 95u8)) {
+          val d = hexVal(c)
+          if (d == NONE || d >= radix) { return (0u64, 0u64) }
+          has = true
+        }
+      }
+      if (has && last != 95u8) { return (radix, ds) }
+      return (0u64, 0u64)
+    }
+  }
+  if (ch == 95u8) { return (0u64, 0u64) }
+  var has = false
+  var last = ch
+  for (j in i until e) {
+    val c = x[j]
+    last = c
+    if (!(c == 95u8)) {
+      if (!isDigit(c)) { return (0u64, 0u64) }
+      has = true
+    }
+  }
+  if (!has || last == 95u8) { return (0u64, 0u64) }
+  (10u64, i)
+}
+
+// parseInt of the digits x[ds, e) (underscores dropped) in a power-of-two radix, as a
+// double: round to nearest, ties to even, Infinity past the doubles
+fun pow2Int(x: &Bytes, ds: U64, e: U64, radix: U64): U64 {
+  if (e > x.len || ds > e) { return 0u64 }
+  val bits = if (radix == 2u64) { 1u64 } else if (radix == 8u64) { 3u64 } else { 4u64 }
+  // m: the top bits (at most 64, left-aligned once they pass 60), x2: the binary exponent
+  // of m's lowest bit, sticky: a 1 dropped below m
+  var m = 0u64
+  var x2 = 0u64
+  var sticky = false
+  for (j in ds until e) {
+    val c = x[j]
+    if (!(c == 95u8)) {
+      val d = hexVal(c) & 15u64
+      if ((m >> 56) == 0u64) {
+        m = (m << bits) | d
+      } else {
+        // shift the new digit's bits in below the 64-bit window: they fall off
+        if (d != 0u64) { sticky = true }
+        x2 = x2 + bits
+      }
+    }
+  }
+  if (m == 0u64) { return 0u64 }
+  // normalize m to 64 bits: value = m 2^x2 (m < 2^64)
+  val lead = clz(m)
+  val top = m << (lead & 63u64)
+  // the exponent of the top bit: 63 - lead + x2
+  val e2 = 63u64 - lead + x2
+  if (e2 >= 1024u64) { return 0x7FF0_0000_0000_0000u64 }
+  // 53 bits of top, then round on the 11 below (and sticky)
+  val keep = top >> 11
+  val rest = top & 0x7FFu64
+  var r = keep
+  if (rest > 0x400u64 || (rest == 0x400u64 && (sticky || (keep & 1u64) == 1u64))) { r = keep + 1u64 }
+  var ex = e2
+  if (r == 0x20_0000_0000_0000u64) {
+    r = r >> 1
+    ex = ex + 1u64
+  }
+  if (ex >= 1024u64) { return 0x7FF0_0000_0000_0000u64 }
+  ((ex + 1023u64) << 52) | (r & 0xF_FFFF_FFFF_FFFFu64)
+}
+
+// constructYamlInteger: the double of x[a, e) (intForm's radix and digits start)
+fun intValue(ws: &mut Slice<U64>, x: &Bytes, a: U64, e: U64, radix: U64, ds: U64): U64 {
+  if (e > x.len || a >= e) { return 0u64 }
+  val neg = x[a] == 45u8
+  val sign = if (neg) { 0x8000_0000_0000_0000u64 } else { 0u64 }
+  if (radix != 10u64) {
+    val m = pow2Int(x, ds, e, radix)
+    return if (m == 0u64) { sign } else { m | sign }
+  }
+  // small integers: exact
+  var v = 0u64
+  var nd = 0u64
+  for (j in ds until e) {
+    val c = x[j]
+    if (!(c == 95u8)) {
+      if (nd < 19u64) {
+        v = v *% 10u64 +% (c -% 48u8).toU64()
+      }
+      nd = nd + 1u64
+    }
+  }
+  if (nd <= 15u64 || (nd <= 19u64 && v <= 0x20_0000_0000_0000u64)) {
+    // value === '0' after the sign is +0 ("-0"); "-00" is sign * 0
+    if (v == 0u64) { return if (neg && ds > a + 1u64) { sign } else { 0u64 } }
+    return v.toF64().toBits() | sign
+  }
+  if (ws.len < NUMWS + 2u64 * BIG) { return 0u64 }
+  val (bits, ok) = exactDouble(x, a, e, e, e, ws.sub(NUMWS, 2u64 * BIG))
+  if (!ok) { return sign | 0x7FF0_0000_0000_0000u64 }
+  bits
+}
+
+// YAML_FLOAT_PATTERN (and no "_" at the end): 0 no, 1 a number, 2 an infinity, 3 NaN
+fun floatForm(x: &Bytes, a: U64, e: U64): U64 {
+  if (e > x.len || a >= e) { return 0u64 }
+  if (x[e - 1u64] == 95u8) { return 0u64 }
+  var i = a
+  val c0 = x[a]
+  val signed = c0 == 45u8 || c0 == 43u8
+  if (signed) { i = i + 1u64 }
+  val len = e - i
+  // .inf / .nan
+  if (len == 4u64 && x[i] == 46u8) {
+    val w = (x[i + 1u64].toU64()) | (x[i + 2u64].toU64() << 8) | (x[i + 3u64].toU64() << 16)
+    if (w == 0x666e69u64 || w == 0x666e49u64 || w == 0x464e49u64) { return 2u64 }
+    if (!signed && (w == 0x6e616eu64 || w == 0x4e614eu64 || w == 0x4e414eu64)) { return 3u64 }
+  }
+  if (i >= e) { return 0u64 }
+  var p = i
+  if (isDigit(x[p])) {
+    // [0-9][0-9_]* (\.[0-9_]*)? ([eE][-+]?[0-9]+)?
+    p = p + 1u64
+    for (k in 0u64 until e - a) {
+      if (p >= e || !(isDigit(x[p]) || x[p] == 95u8)) { break }
+      p = p + 1u64
+    }
+    if (p < e && x[p] == 46u8) {
+      p = p + 1u64
+      for (k in 0u64 until e - a) {
+        if (p >= e || !(isDigit(x[p]) || x[p] == 95u8)) { break }
+        p = p + 1u64
+      }
+    }
+  } else if (x[p] == 46u8 && !signed) {
+    // \.[0-9_]+ ([eE][-+]?[0-9]+)?
+    p = p + 1u64
+    val s0 = p
+    for (k in 0u64 until e - a) {
+      if (p >= e || !(isDigit(x[p]) || x[p] == 95u8)) { break }
+      p = p + 1u64
+    }
+    if (p == s0) { return 0u64 }
+  } else {
+    return 0u64
+  }
+  if (p < e && (x[p] == 101u8 || x[p] == 69u8)) {
+    p = p + 1u64
+    if (p < e && (x[p] == 45u8 || x[p] == 43u8)) { p = p + 1u64 }
+    val s1 = p
+    for (k in 0u64 until e - a) {
+      if (p >= e || !isDigit(x[p])) { break }
+      p = p + 1u64
+    }
+    if (p == s1) { return 0u64 }
+  }
+  if (p == e) { 1u64 } else { 0u64 }
+}
+
+// constructYamlFloat on a text floatForm accepts
+fun floatValue(ws: &mut Slice<U64>, x: &Bytes, a: U64, e: U64, form: U64): U64 {
+  if (e > x.len || a >= e) { return 0u64 }
+  val neg = x[a] == 45u8
+  val sign = if (neg) { 0x8000_0000_0000_0000u64 } else { 0u64 }
+  if (form == 2u64) { return sign | 0x7FF0_0000_0000_0000u64 }
+  if (form == 3u64) { return 0x7FF8_0000_0000_0000u64 }
+  // the ends of the integer digits (at "." or the exponent) and of the fraction (at "e")
+  var intEnd = NONE
+  var fracEnd = NONE
+  for (j in a until e) {
+    val c = x[j]
+    if (c == 46u8 && intEnd == NONE) { intEnd = j }
+    if ((c == 101u8 || c == 69u8) && fracEnd == NONE) { fracEnd = j }
+  }
+  if (fracEnd == NONE) { fracEnd = e }
+  if (intEnd == NONE) { intEnd = fracEnd }
+  if (ws.len < NUMWS + 2u64 * BIG) { return 0u64 }
+  val (bits, ok) = exactDouble(x, a, e, intEnd, fracEnd, ws.sub(NUMWS, 2u64 * BIG))
+  if (!ok) { return sign | 0x7FF0_0000_0000_0000u64 }
+  bits
+}
+
+// ---- timestamps --------------------------------------------------------------------------
+
+// days from 1970-01-01 to the proleptic Gregorian y-m-d (m 1 .. 12)
+fun daysFromCivil(y0: I64, m: I64, d: I64): I64 {
+  val y = if (m <= 2i64) { y0 -% 1i64 } else { y0 }
+  val era = (if (y >= 0i64) { y } else { y -% 399i64 }) / 400i64
+  val yoe = y -% era *% 400i64
+  val mp = if (m > 2i64) { m -% 3i64 } else { m +% 9i64 }
+  val doy = (153i64 *% mp +% 2i64) / 5i64 +% d -% 1i64
+  val doe = yoe *% 365i64 +% yoe / 4i64 -% yoe / 100i64 +% doy
+  era *% 146097i64 +% doe -% 719468i64
+}
+
+// the value of the decimal digits x[a, e) (at most 4)
+inline fun dec(x: &Bytes, a: U64, e: U64): I64 {
+  var v = 0i64
+  if (e > x.len || a > e || e - a > 9u64) { return 0i64 }
+  for (j in a until e) { v = v *% 10i64 +% (x[j] -% 48u8).toU64().truncI64() }
+  v
+}
+
+// the run of at most `most` digits at p: its end
+inline fun digitsTo(x: &Bytes, e: U64, p: U64, most: U64): U64 {
+  var q = p
+  for (k in 0u64 until most) {
+    if (q >= e || q >= x.len || !isDigit(x[q])) { break }
+    q = q + 1u64
+  }
+  q
+}
+
+// resolveYamlTimestamp and constructYamlTimestamp: (matches, the time value's bits)
+fun timestamp(x: &Bytes, a: U64, e: U64): (Bool, U64) {
+  if (e > x.len || a >= e || e - a < 8u64) { return (false, 0u64) }
+  // YYYY-
+  val y1 = digitsTo(x, e, a, 4u64)
+  if (y1 != a + 4u64 || xat(x, e, y1) != 45u8) { return (false, 0u64) }
+  val year = dec(x, a, y1)
+  val m0 = y1 + 1u64
+  val m1 = digitsTo(x, e, m0, 2u64)
+  if (m1 == m0 || xat(x, e, m1) != 45u8) { return (false, 0u64) }
+  val d0 = m1 + 1u64
+  val d1 = digitsTo(x, e, d0, 2u64)
+  if (d1 == d0) { return (false, 0u64) }
+  val month = dec(x, m0, m1)
+  val day = dec(x, d0, d1)
+  var hour = 0i64
+  var minute = 0i64
+  var second = 0i64
+  var ms = 0i64
+  var delta = 0i64
+  if (d1 == e) {
+    // the date alone: YYYY-MM-DD with two digits each
+    if (m1 - m0 != 2u64 || d1 - d0 != 2u64) { return (false, 0u64) }
+  } else {
+    // [Tt] or [ \t]+
+    var p = d1
+    val c = xat(x, e, p)
+    if (c == 84u8 || c == 116u8) {
+      p = p + 1u64
+    } else if (isWhite(c)) {
+      for (k in 0u64 until e - a) {
+        if (!isWhite(xat(x, e, p))) { break }
+        p = p + 1u64
+      }
+    } else {
+      return (false, 0u64)
+    }
+    val h1 = digitsTo(x, e, p, 2u64)
+    if (h1 == p || xat(x, e, h1) != 58u8) { return (false, 0u64) }
+    hour = dec(x, p, h1)
+    val mi0 = h1 + 1u64
+    if (digitsTo(x, e, mi0, 2u64) != mi0 + 2u64 || xat(x, e, mi0 + 2u64) != 58u8) { return (false, 0u64) }
+    minute = dec(x, mi0, mi0 + 2u64)
+    val s0 = mi0 + 3u64
+    if (digitsTo(x, e, s0, 2u64) != s0 + 2u64) { return (false, 0u64) }
+    second = dec(x, s0, s0 + 2u64)
+    p = s0 + 2u64
+    if (xat(x, e, p) == 46u8) {
+      p = p + 1u64
+      val f0 = p
+      for (k in 0u64 until e - a) {
+        if (!isDigit(xat(x, e, p))) { break }
+        p = p + 1u64
+      }
+      // the first three digits, zero padded
+      var f = 0i64
+      for (k in 0u64 until 3u64) {
+        f = f *% 10i64
+        if (f0 + k < p) { f = f +% (xat(x, e, f0 + k) -% 48u8).toU64().truncI64() }
+      }
+      ms = f
+    }
+    // [ \t]* (Z | [-+]H[H] (:MM)?)
+    if (p < e) {
+      for (k in 0u64 until e - a) {
+        if (!isWhite(xat(x, e, p))) { break }
+        p = p + 1u64
+      }
+      val z = xat(x, e, p)
+      if (z == 90u8) {
+        p = p + 1u64
+      } else if (z == 45u8 || z == 43u8) {
+        val t0 = p + 1u64
+        val t1 = digitsTo(x, e, t0, 2u64)
+        if (t1 == t0) { return (false, 0u64) }
+        var tzm = 0i64
+        p = t1
+        if (xat(x, e, p) == 58u8) {
+          if (digitsTo(x, e, p + 1u64, 2u64) != p + 3u64) { return (false, 0u64) }
+          tzm = dec(x, p + 1u64, p + 3u64)
+          p = p + 3u64
+        }
+        delta = (dec(x, t0, t1) *% 60i64 +% tzm) *% 60000i64
+        if (z == 45u8) { delta = 0i64 -% delta }
+      } else {
+        return (false, 0u64)
+      }
+      if (p != e) { return (false, 0u64) }
+    }
+  }
+  // Date.UTC(year, month - 1, day, hour, minute, second, ms)
+  val yr = if (year <= 99i64) { 1900i64 +% year } else { year }
+  val mo = month -% 1i64
+  val ym = yr +% (if (mo >= 0i64) { mo / 12i64 } else { (mo -% 11i64) / 12i64 })
+  val mn = mo -% (ym -% yr) *% 12i64
+  val days = daysFromCivil(ym, mn +% 1i64, 1i64) +% day -% 1i64
+  val t = days *% 86400000i64 +% hour *% 3600000i64 +% minute *% 60000i64 +% second *% 1000i64 +% ms -% delta
+  if (t > 8640000000000000i64 || t < -8640000000000000i64) { return (true, 0x7FF8_0000_0000_0000u64) }
+  (true, t.toF64().toBits())
+}
+
+// ---- binary ------------------------------------------------------------------------------
+
+// BASE64_MAP.indexOf(c): 0 .. 63, 64 for "=", 65 / 66 for CR / LF, NONE otherwise
+inline fun b64(c: U8): U64 {
+  if (c >= 65u8 && c <= 90u8) { return (c - 65u8).toU64() }
+  if (c >= 97u8 && c <= 122u8) { return (c - 71u8).toU64() }
+  if (c >= 48u8 && c <= 57u8) { return (c + 4u8).toU64() }
+  if (c == 43u8) { return 62u64 }
+  if (c == 47u8) { return 63u64 }
+  if (c == 61u8) { return 64u64 }
+  if (c == 10u8) { return 65u64 }
+  if (c == 13u8) { return 66u64 }
+  NONE
+}
+
+// resolveYamlBinary
+fun binaryOk(x: &Bytes, a: U64, e: U64): Bool {
+  if (e > x.len || a > e) { return false }
+  var bits = 0u64
+  for (j in a until e) {
+    val c = b64(x[j])
+    if (c == NONE) { return false }
+    if (!(c > 64u64)) {
+      bits = bits + 6u64
+    }
+  }
+  bits % 8u64 == 0u64
+}
+
+// constructYamlBinary into sb at t: the end, or NONE when sb has no room
+fun binaryDecode(sb: &mut Bytes, t: U64, x: &Bytes, a: U64, e: U64): U64 {
+  if (e > x.len || a > e || t > sb.len || sb.len - t < e - a + 4u64) { return NONE }
+  var o = t
+  var bits = 0u64
+  var k = 0u64
+  for (j in a until e) {
+    val c = b64(x[j])
+    if (!(c >= 64u64)) {
+      if (k % 4u64 == 0u64 && k != 0u64 && o + 3u64 <= sb.len) {
+        sb[o] = ((bits >> 16) & 255u64).truncU8()
+        sb[o + 1u64] = ((bits >> 8) & 255u64).truncU8()
+        sb[o + 2u64] = (bits & 255u64).truncU8()
+        o = o + 3u64
+      }
+      bits = ((bits << 6) | c) & 0xFFFF_FFFFu64
+      k = k + 1u64
+    }
+  }
+  val tail = (k % 4u64) * 6u64
+  if (o + 3u64 > sb.len) { return NONE }
+  if (tail == 0u64) {
+    // (k = 0 pushes three zero bytes, as js-yaml's loop does)
+    sb[o] = ((bits >> 16) & 255u64).truncU8()
+    sb[o + 1u64] = ((bits >> 8) & 255u64).truncU8()
+    sb[o + 2u64] = (bits & 255u64).truncU8()
+    o = o + 3u64
+  } else if (tail == 18u64) {
+    sb[o] = ((bits >> 10) & 255u64).truncU8()
+    sb[o + 1u64] = ((bits >> 2) & 255u64).truncU8()
+    o = o + 2u64
+  } else if (tail == 12u64) {
+    sb[o] = ((bits >> 4) & 255u64).truncU8()
+    o = o + 1u64
+  }
+  o
+}
+
+// binaryDecode of sb's own [a, e) to sb at t (t >= e: the output never passes the input)
+fun binaryDecodeSb(sb: &mut Bytes, t: U64, a: U64, e: U64): U64 {
+  if (e > sb.len || a > e || t < e || t > sb.len || sb.len - t < e - a + 4u64) { return NONE }
+  var o = t
+  var bits = 0u64
+  var k = 0u64
+  for (j in a until e) {
+    val c = b64(sb[j])
+    if (!(c >= 64u64)) {
+      if (k % 4u64 == 0u64 && k != 0u64 && o + 3u64 <= sb.len) {
+        sb[o] = ((bits >> 16) & 255u64).truncU8()
+        sb[o + 1u64] = ((bits >> 8) & 255u64).truncU8()
+        sb[o + 2u64] = (bits & 255u64).truncU8()
+        o = o + 3u64
+      }
+      bits = ((bits << 6) | c) & 0xFFFF_FFFFu64
+      k = k + 1u64
+    }
+  }
+  val tail = (k % 4u64) * 6u64
+  if (o + 3u64 > sb.len) { return NONE }
+  if (tail == 0u64) {
+    sb[o] = ((bits >> 16) & 255u64).truncU8()
+    sb[o + 1u64] = ((bits >> 8) & 255u64).truncU8()
+    sb[o + 2u64] = (bits & 255u64).truncU8()
+    o = o + 3u64
+  } else if (tail == 18u64) {
+    sb[o] = ((bits >> 10) & 255u64).truncU8()
+    sb[o + 1u64] = ((bits >> 2) & 255u64).truncU8()
+    o = o + 2u64
+  } else if (tail == 12u64) {
+    sb[o] = ((bits >> 4) & 255u64).truncU8()
+    o = o + 1u64
+  }
+  o
+}

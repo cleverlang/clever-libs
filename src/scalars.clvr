@@ -1,0 +1,404 @@
+package yaml
+
+
+// js-yaml 4.1.0's scalar readers (loader.js readPlainScalar, readSingleQuotedScalar,
+// readDoubleQuotedScalar, readBlockScalar), ported line for line so that every document
+// reads to the same value and every error is raised at the same place. Each returns
+// (matched, error code or 0, the cursor, the text); on an error the cursor is js-yaml's
+// state at its throwError.
+
+// captureSegment's check of the input's [a, e): with `json` every character must be a tab
+// or at least U+0020 (quoted scalars); else none may be one of PATTERN_NON_PRINTABLE's:
+// C0 controls but tab, LF, CR; DEL; U+0080..U+0084, U+0086..U+009F; U+FFFE, U+FFFF.
+fun segBad(s: &Bytes, a: U64, e: U64, json: Bool): Bool {
+  if (e > s.len || a >= e) { return false }
+  var p = a
+  for (it in 0u64 until e - a) {
+    if (p >= e) { break }
+    // eight plain ASCII bytes (0x20 .. 0x7E) at a time
+    var skip = false
+    if (e - p >= 8u64) {
+      val x = s.loadLe64(p)
+      val bad = ((x -% 0x2020_2020_2020_2020u64) | x | (x +% 0x0101_0101_0101_0101u64)) & 0x8080_8080_8080_8080u64
+      if (bad == 0u64) {
+        p = p + 8u64
+        skip = true
+      }
+    }
+    if (!skip) {
+      val c = s[p]
+      if (c < 32u8) {
+        if (c != 9u8 && (json || (c != 10u8 && c != 13u8))) { return true }
+      } else if (!json) {
+        if (c == 127u8) { return true }
+        if (c == 0xC2u8 && p + 1u64 < e) {
+          val d = s[p + 1u64]
+          if (d >= 0x80u8 && d <= 0x9Fu8 && d != 0x85u8) { return true }
+        }
+        if (c == 0xEFu8 && p + 2u64 < e && s[p + 1u64] == 0xBFu8 && s[p + 2u64] >= 0xBEu8) { return true }
+      }
+      p = p + 1u64
+    }
+  }
+  false
+}
+
+// captureSegment
+inline fun capture(sb: &mut Bytes, s: &Bytes, b: Sb, a: U64, e: U64, json: Bool): (U64, Sb) {
+  if (a < e && segBad(s, a, e, json)) {
+    return (if (json) { E_JSON_CHAR } else { E_NONPRINTABLE }, b)
+  }
+  (0u64, sbSeg(sb, s, b, a, e))
+}
+
+// writeFoldedLines
+inline fun folded(sb: &mut Bytes, s: &Bytes, b: Sb, count: U64): Sb {
+  if (count == 1u64) { return sbRep(sb, s, b, 32u8, 1u64) }
+  if (count > 1u64) { return sbRep(sb, s, b, 10u8, count - 1u64) }
+  b
+}
+
+// can a plain scalar start with c (and the byte after it, f)?
+inline fun plainStart(c: U8, f: U8, flow: Bool): Bool {
+  if (isWsEol(c) || isFlowInd(c)) { return false }
+  if (c == 35u8 || c == 38u8 || c == 42u8 || c == 33u8 || c == 124u8 || c == 62u8 || c == 39u8
+      || c == 34u8 || c == 37u8 || c == 64u8 || c == 96u8) { return false }
+  if ((c == 63u8 || c == 45u8) && (isWsEol(f) || (flow && isFlowInd(f)))) { return false }
+  true
+}
+
+// the bytes a plain scalar's inner loop passes over without a test of their own: not ':',
+// '#', '\r', '\n', space, tab, a flow indicator or 0 (STOP[c] == 0)
+const PLAIN_STOP: Array<U8, 256> = [
+  1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+// readPlainScalar(nodeIndent, withinFlowCollection)
+fun readPlain(sb: &mut Bytes, s: &Bytes, n: U64, c0: Cur, top: U64, nodeIndent: I64, flow: Bool)
+  : (Bool, U64, Cur, Sb) {
+  var b = sbNew(top)
+  var pos = c0.pos
+  var line = c0.line
+  var ls = c0.ls
+  var li = c0.li
+  var ft = c0.ft
+  var ch = at(s, n, pos)
+  if (!plainStart(ch, at(s, n, pos +% 1u64), flow)) { return (false, 0u64, c0, b) }
+  var cs = pos
+  var ce = pos
+  var pending = false
+  var sLine = line
+  for (it in 0u64 until n +% 2u64) {
+    if (ch == 0u8) { break }
+    // the run of bytes that need no test of their own (none of them is at a line start:
+    // the byte before each is not a line break)
+    if (PLAIN_STOP[ch] == 0u8 && !(pos == ls) && !pending) {
+      var q = pos +% 1u64
+      val lim = if (n < s.len) { n } else { s.len }
+      for (k in 0u64 until lim) {
+        if (q >= lim || PLAIN_STOP[s[q]] != 0u8) { break }
+        q = q + 1u64
+      }
+      // [pos, q) has no space or tab: the capture's end moves to q
+      ce = q
+      pos = q
+      ch = at(s, n, pos)
+    } else {
+      var stop = false
+      var again = false
+      if (ch == 58u8) {
+        val f = at(s, n, pos +% 1u64)
+        if (isWsEol(f) || (flow && isFlowInd(f))) { stop = true }
+      } else if (ch == 35u8) {
+        val pr = if (pos == 0u64) { 0u8 } else { at(s, n, pos - 1u64) }
+        if (isWsEol(pr)) { stop = true }
+      } else if ((pos == ls && docSep(s, n, pos)) || (flow && isFlowInd(ch))) {
+        stop = true
+      } else if (isEol(ch)) {
+        val sl = line
+        val sls = ls
+        val sli = li
+        val (c1, br) = skipSep(s, n, Cur(pos, line, ls, li, ft), false)
+        pos = c1.pos
+        line = c1.line
+        ls = c1.ls
+        li = c1.li
+        ft = c1.ft
+        if (li >= nodeIndent) {
+          pending = true
+          sLine = sl
+          ch = at(s, n, pos)
+          again = true
+        } else {
+          pos = ce
+          line = sl
+          ls = sls
+          li = sli
+          stop = true
+        }
+      }
+      if (stop) { break }
+      if (!again) {
+        if (pending) {
+          val (e1, b1) = capture(sb, s, b, cs, ce, false)
+          if (e1 != 0u64) { return (false, e1, Cur(pos, line, ls, li, ft), b1) }
+          b = folded(sb, s, b1, line -% sLine)
+          cs = pos
+          ce = pos
+          pending = false
+        }
+        if (!isWhite(ch)) { ce = pos +% 1u64 }
+        pos = pos +% 1u64
+        ch = at(s, n, pos)
+      }
+    }
+  }
+  val (e2, b2) = capture(sb, s, b, cs, ce, false)
+  val cur = Cur(pos, line, ls, li, ft)
+  if (e2 != 0u64) { return (false, e2, cur, b2) }
+  if (!sbEmpty(b2)) { return (true, 0u64, cur, b2) }
+  // no text: js-yaml restores kind and result, not the position
+  (false, 0u64, cur, b2)
+}
+
+// readSingleQuotedScalar(nodeIndent)
+fun readSingle(sb: &mut Bytes, s: &Bytes, n: U64, c0: Cur, top: U64): (Bool, U64, Cur, Sb) {
+  var b = sbNew(top)
+  if (at(s, n, c0.pos) != 39u8) { return (false, 0u64, c0, b) }
+  var c = c0.copy(pos = c0.pos +% 1u64)
+  var cs = c.pos
+  var ce = c.pos
+  for (it in 0u64 until n +% 2u64) {
+    val ch = at(s, n, c.pos)
+    if (ch == 0u8) { break }
+    if (ch == 39u8) {
+      val (e1, b1) = capture(sb, s, b, cs, c.pos, true)
+      if (e1 != 0u64) { return (false, e1, c, b1) }
+      b = b1
+      c = c.copy(pos = c.pos +% 1u64)
+      if (at(s, n, c.pos) == 39u8) {
+        cs = c.pos
+        c = c.copy(pos = c.pos +% 1u64)
+        ce = c.pos
+      } else {
+        return (true, 0u64, c, b)
+      }
+    } else if (isEol(ch)) {
+      val (e1, b1) = capture(sb, s, b, cs, ce, true)
+      if (e1 != 0u64) { return (false, e1, c, b1) }
+      val (c1, br) = skipSep(s, n, c, false)
+      c = c1
+      b = folded(sb, s, b1, br)
+      cs = c.pos
+      ce = c.pos
+    } else if (c.pos == c.ls && docSep(s, n, c.pos)) {
+      return (false, E_SQ_DOC, c, b)
+    } else {
+      c = c.copy(pos = c.pos +% 1u64)
+      ce = c.pos
+    }
+  }
+  (false, E_SQ_STREAM, c, b)
+}
+
+// the character of a one-letter escape (simpleEscapeSequence), NONE if c is not one
+inline fun simpleEscape(c: U8): U64 {
+  if (c == 48u8) { return 0u64 }
+  if (c == 97u8) { return 7u64 }
+  if (c == 98u8) { return 8u64 }
+  if (c == 116u8 || c == 9u8) { return 9u64 }
+  if (c == 110u8) { return 10u64 }
+  if (c == 118u8) { return 11u64 }
+  if (c == 102u8) { return 12u64 }
+  if (c == 114u8) { return 13u64 }
+  if (c == 101u8) { return 27u64 }
+  if (c == 32u8) { return 32u64 }
+  if (c == 34u8) { return 34u64 }
+  if (c == 47u8) { return 47u64 }
+  if (c == 92u8) { return 92u64 }
+  if (c == 78u8) { return 0x85u64 }
+  if (c == 95u8) { return 0xA0u64 }
+  if (c == 76u8) { return 0x2028u64 }
+  if (c == 80u8) { return 0x2029u64 }
+  NONE
+}
+
+// readDoubleQuotedScalar(nodeIndent)
+fun readDouble(sb: &mut Bytes, s: &Bytes, n: U64, c0: Cur, top: U64): (Bool, U64, Cur, Sb) {
+  var b = sbNew(top)
+  if (at(s, n, c0.pos) != 34u8) { return (false, 0u64, c0, b) }
+  var c = c0.copy(pos = c0.pos +% 1u64)
+  var cs = c.pos
+  var ce = c.pos
+  for (it in 0u64 until n +% 2u64) {
+    val ch = at(s, n, c.pos)
+    if (ch == 0u8) { break }
+    if (ch == 34u8) {
+      val (e1, b1) = capture(sb, s, b, cs, c.pos, true)
+      if (e1 != 0u64) { return (false, e1, c, b1) }
+      return (true, 0u64, c.copy(pos = c.pos +% 1u64), b1)
+    } else if (ch == 92u8) {
+      val (e1, b1) = capture(sb, s, b, cs, c.pos, true)
+      if (e1 != 0u64) { return (false, e1, c, b1) }
+      b = b1
+      c = c.copy(pos = c.pos +% 1u64)
+      val e = at(s, n, c.pos)
+      if (isEol(e)) {
+        val (c1, br) = skipSep(s, n, c, false)
+        c = c1
+      } else if (simpleEscape(e) != NONE) {
+        b = sbCodepoint(sb, s, b, simpleEscape(e))
+        c = c.copy(pos = c.pos +% 1u64)
+      } else if (e == 120u8 || e == 117u8 || e == 85u8) {
+        val hl = if (e == 120u8) { 2u64 } else if (e == 117u8) { 4u64 } else { 8u64 }
+        // (hexResult << 4) + tmp in JS: the shift is an int32 one
+        var h = 0u64
+        for (k in 0u64 until hl) {
+          c = c.copy(pos = c.pos +% 1u64)
+          val d = hexVal(at(s, n, c.pos))
+          if (d == NONE) { return (false, E_HEX, c, b) }
+          h = ((h << 4) & 0xFFFF_FFFFu64) +% d
+        }
+        // h as JS sees it: an int32 shift result plus a digit; negative values come from
+        // a top bit set, and String.fromCharCode takes them mod 2^16
+        val js = if ((h & 0xFFFF_FFFFu64) >= 0x8000_0000u64 && hl == 8u64) { NONE } else { h }
+        b = if (js == NONE) { sbUnit(sb, s, b, h & 0xFFFFu64) } else { sbCodepoint(sb, s, b, js) }
+        c = c.copy(pos = c.pos +% 1u64)
+      } else {
+        return (false, E_ESCAPE, c, b)
+      }
+      cs = c.pos
+      ce = c.pos
+    } else if (isEol(ch)) {
+      val (e1, b1) = capture(sb, s, b, cs, ce, true)
+      if (e1 != 0u64) { return (false, e1, c, b1) }
+      val (c1, br) = skipSep(s, n, c, false)
+      c = c1
+      b = folded(sb, s, b1, br)
+      cs = c.pos
+      ce = c.pos
+    } else if (c.pos == c.ls && docSep(s, n, c.pos)) {
+      return (false, E_DQ_DOC, c, b)
+    } else {
+      c = c.copy(pos = c.pos +% 1u64)
+      ce = c.pos
+    }
+  }
+  (false, E_DQ_STREAM, c, b)
+}
+
+// readBlockScalar(nodeIndent)
+fun readBlock(sb: &mut Bytes, s: &Bytes, n: U64, c0: Cur, top: U64, nodeIndent: I64)
+  : (Bool, U64, Cur, Sb) {
+  var b = sbNew(top)
+  var ch = at(s, n, c0.pos)
+  if (ch != 124u8 && ch != 62u8) { return (false, 0u64, c0, b) }
+  val folding = ch == 62u8
+  // chomping: 1 clip, 2 strip, 3 keep
+  var chomp = 1u64
+  var didRead = false
+  var detected = false
+  var textIndent = nodeIndent
+  var empty = 0u64
+  var moreInd = false
+  var c = c0
+  for (it in 0u64 until n +% 2u64) {
+    if (ch == 0u8) { break }
+    c = c.copy(pos = c.pos +% 1u64)
+    ch = at(s, n, c.pos)
+    if (ch == 43u8 || ch == 45u8) {
+      if (chomp == 1u64) { chomp = if (ch == 43u8) { 3u64 } else { 2u64 } }
+      else { return (false, E_CHOMP_REPEAT, c, b) }
+    } else if (isDigit(ch)) {
+      val d = (ch - 48u8).toU64()
+      if (d == 0u64) { return (false, E_INDENT_ZERO, c, b) }
+      if (!detected) {
+        textIndent = nodeIndent +% d.truncI64() -% 1i64
+        detected = true
+      } else {
+        return (false, E_INDENT_REPEAT, c, b)
+      }
+    } else {
+      break
+    }
+  }
+  if (isWhite(ch)) {
+    for (k in 0u64 until n +% 2u64) {
+      c = c.copy(pos = c.pos +% 1u64)
+      ch = at(s, n, c.pos)
+      if (!isWhite(ch)) { break }
+    }
+    if (ch == 35u8) {
+      for (k in 0u64 until n +% 2u64) {
+        c = c.copy(pos = c.pos +% 1u64)
+        ch = at(s, n, c.pos)
+        if (isEol(ch) || ch == 0u8) { break }
+      }
+    }
+  }
+  for (it in 0u64 until n +% 2u64) {
+    if (ch == 0u8) { break }
+    if (!isEol(ch)) { return (false, E_LINE_BREAK, c, b) }
+    c = lineBreak(s, n, c).copy(li = 0i64)
+    ch = at(s, n, c.pos)
+    for (k in 0u64 until n +% 2u64) {
+      if (!((!detected || c.li < textIndent) && ch == 32u8)) { break }
+      c = c.copy(pos = c.pos +% 1u64, li = c.li +% 1i64)
+      ch = at(s, n, c.pos)
+    }
+    if (!detected && c.li > textIndent) { textIndent = c.li }
+    if (isEol(ch)) {
+      empty = empty +% 1u64
+    } else {
+      if (c.li < textIndent) {
+        if (chomp == 3u64) {
+          b = sbRep(sb, s, b, 10u8, if (didRead) { empty +% 1u64 } else { empty })
+        } else if (chomp == 1u64) {
+          if (didRead) { b = sbRep(sb, s, b, 10u8, 1u64) }
+        }
+        break
+      }
+      if (folding) {
+        if (isWhite(ch)) {
+          moreInd = true
+          b = sbRep(sb, s, b, 10u8, if (didRead) { empty +% 1u64 } else { empty })
+        } else if (moreInd) {
+          moreInd = false
+          b = sbRep(sb, s, b, 10u8, empty +% 1u64)
+        } else if (empty == 0u64) {
+          if (didRead) { b = sbRep(sb, s, b, 32u8, 1u64) }
+        } else {
+          b = sbRep(sb, s, b, 10u8, empty)
+        }
+      } else {
+        b = sbRep(sb, s, b, 10u8, if (didRead) { empty +% 1u64 } else { empty })
+      }
+      didRead = true
+      detected = true
+      empty = 0u64
+      val cs = c.pos
+      var p = c.pos
+      val lim = if (n < s.len) { n } else { s.len }
+      for (k in 0u64 until lim) {
+        if (p >= lim) { break }
+        val x = s[p]
+        if (x == 10u8 || x == 13u8 || x == 0u8) { break }
+        p = p + 1u64
+      }
+      c = c.copy(pos = p)
+      ch = at(s, n, p)
+      val (e1, b1) = capture(sb, s, b, cs, p, false)
+      if (e1 != 0u64) { return (false, e1, c, b1) }
+      // the block's lines always go to sb: a literal's text is never one input segment once
+      // a line break joins two lines, and a one-line block is copied as well for simplicity
+      b = sbFlush(sb, s, b1)
+    }
+  }
+  (true, 0u64, c, b)
+}

@@ -1,0 +1,190 @@
+package yaml
+
+
+// clever-yaml: YAML 1.2 to JSON and JSON to YAML, with js-yaml 4.1.0's results.
+//
+// The loader is js-yaml's own algorithm (loader.js) ported to a machine with an explicit
+// stack, so that every document reads to the value js-yaml reads and every error comes
+// with js-yaml's reason (a code) and mark (line, column); the JSON writer is
+// JSON.stringify's; the dumper (dump.clvr) is js-yaml's dump with clevertools' options.
+// Every export is @noabort(strict): no trap, no allocation, no recursion; the caller gives
+// every buffer (README.md):
+//
+//   ws  clever_yaml_ws_size(len) words  (the tree; E_WS: a document needing more)
+//   sb  clever_yaml_sb_size(len) bytes  (decoded strings; E_SB: more)
+//   out the output; E_OUT leaves the size needed in clever_yaml_needed(ws)
+//
+// C ABI: a &Bytes is a pointer and a length, a &mut Slice<U64> a pointer to uint64_t and a
+// count. Results are sizes or errors (clever_yaml_is_error, clever_yaml_error_code).
+
+// ---- sizes and results ---------------------------------------------------------------------
+
+@noabort(strict)
+export fun clever_yaml_ws_size(len: U64): U64 = if (len < MAX_LEN) { ARENA + 128u64 + 2u64 * len + 1024u64 } else { 0u64 }
+
+@noabort(strict)
+export fun clever_yaml_sb_size(len: U64): U64 = if (len < MAX_LEN) { 2u64 * len + 4096u64 } else { 0u64 }
+
+@noabort(strict)
+export fun clever_yaml_is_error(r: U64): Bool = isError(r)
+
+@noabort(strict)
+export fun clever_yaml_error_code(r: U64): U64 = if (isError(r)) { errCode(r) } else { 0u64 }
+
+// the output bytes the last emit needed (after E_OUT)
+@noabort(strict)
+export fun clever_yaml_needed(ws: &Slice<U64>): U64 = wget(ws, H_NEED)
+
+// the last error's line (0-based, as js-yaml's mark.line)
+@noabort(strict)
+export fun clever_yaml_error_line(ws: &Slice<U64>): U64 = wget(ws, H_ERR_LINE)
+
+// UTF-16 code units of src[a, b) (b may pass src.len by the virtual "\n": one more unit)
+fun units(s: &Bytes, a: U64, b: U64): U64 {
+  var u = 0u64
+  if (a >= b) { return 0u64 }
+  val e = if (b > s.len) { s.len } else { b }
+  if (a < e) {
+    for (i in a until e) {
+      val c = s[i]
+      if ((c & 0xC0u8) != 0x80u8) { u = u + 1u64 }
+      if (c >= 0xF0u8) { u = u + 1u64 }
+    }
+  }
+  if (b > s.len) { u = u + (b - s.len) }
+  u
+}
+
+// the last error's column (0-based, UTF-16 code units: js-yaml's mark.column, which can
+// be negative)
+@noabort(strict)
+export fun clever_yaml_error_column(ws: &Slice<U64>, src: &Bytes): I64 {
+  val ls = wget(ws, H_ERR_COL)
+  val pos = wget(ws, H_ERR_POS)
+  // js-yaml's column is position - lineStart: negative after a duplicate flow key's mark
+  if (pos >= ls) { return units(src, ls, pos).truncI64() }
+  0i64 -% units(src, pos, ls).truncI64()
+}
+
+// the last error's position (UTF-16 code units from the start, after a BOM: mark.position)
+@noabort(strict)
+export fun clever_yaml_error_position(ws: &Slice<U64>, src: &Bytes): U64 = units(src, wget(ws, H_BASE), wget(ws, H_ERR_POS))
+
+// ---- loading -------------------------------------------------------------------------------
+
+// the first NUL byte of s, or NONE; and whether s is UTF-8 (no surrogates, overlongs or
+// code points past U+10FFFF)
+fun scanInput(s: &Bytes): (U64, Bool) {
+  var p = 0u64
+  val n = s.len
+  var nul = NONE
+  var ok = true
+  for (it in 0u64 until n + 1u64) {
+    if (p >= n) { break }
+    var fast = false
+    if (n - p >= 8u64) {
+      val w = s.loadLe64(p)
+      // eight ASCII bytes, none of them 0
+      val zero = (w -% 0x0101_0101_0101_0101u64) & ~w & 0x8080_8080_8080_8080u64
+      fast = ((w & 0x8080_8080_8080_8080u64) | zero) == 0u64
+    }
+    val c = s[p]
+    if (fast) {
+      p = p + 8u64
+    } else if (c < 0x80u8) {
+      if (c == 0u8 && nul == NONE) { nul = p }
+      p = p + 1u64
+    } else {
+      val k = if (c >= 0xC2u8 && c <= 0xDFu8) { 1u64 } else if (c >= 0xE0u8 && c <= 0xEFu8) { 2u64 }
+              else if (c >= 0xF0u8 && c <= 0xF4u8) { 3u64 } else { 0u64 }
+      if (k == 0u64 || n - p <= k) { ok = false; break }
+      val c1 = s[p + 1u64]
+      if ((c1 & 0xC0u8) != 0x80u8) { ok = false; break }
+      if ((c == 0xE0u8 && c1 < 0xA0u8) || (c == 0xEDu8 && c1 >= 0xA0u8) || (c == 0xF0u8 && c1 < 0x90u8)
+          || (c == 0xF4u8 && c1 >= 0x90u8)) { ok = false; break }
+      if (k >= 2u64 && (s[p + 2u64] & 0xC0u8) != 0x80u8) { ok = false; break }
+      if (k == 3u64 && (s[p + 3u64] & 0xC0u8) != 0x80u8) { ok = false; break }
+      p = p + 1u64 + k
+    }
+  }
+  (nul, ok)
+}
+
+// loadDocuments(src): every document into the tree; the number of documents or an error
+fun load(src: &Bytes, ws: &mut Slice<U64>, sb: &mut Bytes): U64 {
+  if (src.len >= MAX_LEN) { return perr(E_TOO_LARGE) }
+  if (ws.len < ARENA + 64u64) { return perr(E_WS) }
+  for (i in 0u64 until HDR) { wset(ws, i, 0u64) }
+  wset(ws, H_TOP, ARENA)
+  wset(ws, H_SBTOP, 0u64)
+  val len = src.len
+  val base = if (len >= 3u64 && src[0] == 0xEFu8 && src[1] == 0xBBu8 && src[2] == 0xBFu8) { 3u64 } else { 0u64 }
+  wset(ws, H_BASE, base)
+  val (nul, utf8) = scanInput(src)
+  if (nul != NONE) {
+    wset(ws, H_ERR, E_NULL_BYTE)
+    wset(ws, H_ERR_POS, nul)
+    wset(ws, H_ERR_COL, base)
+    return perr(E_NULL_BYTE)
+  }
+  if (!utf8) { return perr(E_UTF8) }
+  val last = if (len > 0u64) { src[len - 1u64] } else { 10u8 }
+  val n = if (len > 0u64 && last != 10u8 && last != 13u8) { len + 1u64 } else { len }
+  val e = loadAll(ws, sb, src, n, base)
+  if (e != 0u64) { return perr(e) }
+  wget(ws, H_NDOCS)
+}
+
+// the root to write: the document (`all` false: exactly one) or every document as an array
+fun rootOf(ws: &mut Slice<U64>, all: Bool): U64 {
+  val nd = wget(ws, H_NDOCS)
+  if (!all) {
+    if (nd == 0u64) { return perr(E_NO_DOC) }
+    if (nd > 1u64) { return perr(E_MULTI_DOC) }
+    val d = wget(ws, H_DOCS)
+    return wget(ws, d)
+  }
+  // the documents' cells already form a sequence's list
+  val d1 = wget(ws, H_DOCS)
+  val r = newNode(ws, K_SEQ, 0u64, nd, d1)
+  if (r == 0u64) { return perr(E_WS) }
+  r
+}
+
+// Parses src (UTF-8; a BOM is skipped) into ws and sb: the number of documents, or an
+// error (js-yaml's reason as a code; clever_yaml_error_line / _column give its mark).
+@noabort(strict)
+export fun clever_yaml_load(src: &Bytes, ws: &mut Slice<U64>, sb: &mut Bytes): U64 = load(src, ws, sb)
+
+// After clever_yaml_load: the JSON text of the documents into out, as
+// JSON.stringify(yaml.load(src), null, indent) (flags & 15: indent 0 .. 10; flags & 16: all
+// the documents as one array, yaml.loadAll's). The length, or an error: E_OUT (out is
+// short: clever_yaml_needed(ws) is the length), E_NO_DOC / E_MULTI_DOC (load's), E_CIRCULAR,
+// E_EXPANSION (more than `limit` values written; 0: the default bound).
+@noabort(strict)
+export fun clever_yaml_emit_json(src: &Bytes, ws: &mut Slice<U64>, sb: &mut Bytes, out: &mut Bytes,
+  flags: U64, limit: U64): U64 {
+  if (ws.len < ARENA + 64u64) { return perr(E_WS) }
+  val indent0 = flags & 15u64
+  val indent = if (indent0 > 10u64) { 10u64 } else { indent0 }
+  val top = wget(ws, H_TOP)
+  val root = rootOf(ws, (flags & 16u64) != 0u64)
+  if (isError(root)) { return root }
+  val r = emitJson(ws, src, sb, out, root, indent, limit)
+  wset(ws, H_TOP, top)
+  if (isError(r)) { return r }
+  if (r > out.len) {
+    wset(ws, H_NEED, r)
+    return perr(E_OUT)
+  }
+  r
+}
+
+// clever_yaml_load, then clever_yaml_emit_json
+@noabort(strict)
+export fun clever_yaml_to_json(src: &Bytes, ws: &mut Slice<U64>, sb: &mut Bytes, out: &mut Bytes,
+  flags: U64, limit: U64): U64 {
+  val r = load(src, ws, sb)
+  if (isError(r)) { return r }
+  clever_yaml_emit_json(src, ws, sb, out, flags, limit)
+}

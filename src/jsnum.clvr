@@ -1,0 +1,144 @@
+package yaml
+
+
+// Numbers as JavaScript shows them: Number.prototype.toString (ECMA-262 Number::toString,
+// radix 10), which is what JSON.stringify writes for a finite number and String() makes of
+// a key. The digits are the shortest that read back to the same double (Schubfach), laid
+// out positionally for decimal exponents -7 < n <= 21 and as d.ddde+X otherwise.
+
+inline fun lz(x: U64): U64 = clz(x)
+
+// (the shortest digits s, the decimal exponent e: value = s 10^e) of the finite nonzero
+// double with bits b (sign ignored); s has no trailing zeros
+fun shortest(b: U64): (U64, I64) {
+  val be = (b >> 52) & 0x7FFu64
+  val frac = b & 0xF_FFFF_FFFF_FFFFu64
+  var s = 0u64
+  var k = 0i64
+  if (be == 0u64 && frac < 3u64) {
+    // the two smallest subnormals, which Schubfach does not take: 5e-324 and 1e-323
+    s = if (frac == 1u64) { 5u64 } else { 1u64 }
+    k = if (frac == 1u64) { -324i64 } else { -323i64 }
+  } else {
+    val c = if (be == 0u64) { frac } else { frac | 0x10_0000_0000_0000u64 }
+    val q = if (be == 0u64) { -1074i64 } else { be.truncI64() -% 1075i64 }
+    val (s1, kb) = schubfach(q, c)
+    s = s1
+    k = (kb & 1023u64).truncI64() -% 400i64
+  }
+  for (it in 0u64 until 20u64) {
+    if (s == 0u64 || s % 10u64 != 0u64) { break }
+    s = s / 10u64
+    k = k +% 1i64
+  }
+  (s, k)
+}
+
+// the number of decimal digits of x (1 for 0)
+fun digitCount(x: U64): U64 {
+  var n = 1u64
+  var y = x
+  for (it in 0u64 until 20u64) {
+    if (y < 10u64) { break }
+    y = y / 10u64
+    n = n + 1u64
+  }
+  n
+}
+
+// writes x as exactly nd digits at v[p ..) (zeros first); false if it does not fit
+fun putDigits(v: &mut Bytes, p: U64, x: U64, nd: U64): Bool {
+  if (p > v.len || nd > v.len - p || nd > 20u64) { return false }
+  var y = x
+  for (i in 0u64 until nd) {
+    v[p + nd - 1u64 - i] = (48u64 + y % 10u64).truncU8()
+    y = y / 10u64
+  }
+  true
+}
+
+// Number::toString of the double with bits b, written at v[p ..): the bytes written (at
+// most 25), or 0 when fewer than 32 bytes are left at p
+fun jsNum(v: &mut Bytes, p: U64, b: U64): U64 {
+  if (p > v.len || v.len - p < 32u64) { return 0u64 }
+  val mag = b & 0x7FFF_FFFF_FFFF_FFFFu64
+  if (mag > 0x7FF0_0000_0000_0000u64) {
+    v[p] = 78u8
+    v[p + 1u64] = 97u8
+    v[p + 2u64] = 78u8
+    return 3u64
+  }
+  var o = p
+  if ((b >> 63) == 1u64 && mag != 0u64) {
+    v[o] = 45u8
+    o = o + 1u64
+  }
+  if (mag == 0x7FF0_0000_0000_0000u64) {
+    // "Infinity"
+    v.storeLe64(o, 0x7974_696e_6966_6e49u64)
+    return o + 8u64 - p
+  }
+  if (mag == 0u64) {
+    v[o] = 48u8
+    return o + 1u64 - p
+  }
+  val (s, e) = shortest(mag)
+  val nd = digitCount(s)
+  // value = 0.D 10^n
+  val n = e +% nd.truncI64()
+  val k = nd.truncI64()
+  if (k <= n && n <= 21i64) {
+    putDigits(v, o, s, nd)
+    o = o + nd
+    val z = (n - k).truncU64()
+    for (i in 0u64 until z) { v[o + i] = 48u8 }
+    return o + z - p
+  }
+  if (0i64 < n && n <= 21i64) {
+    val ip = n.truncU64()
+    // the digits, then the fraction moved one place on over the point
+    putDigits(v, o, s, nd)
+    for (t in 0u64 until nd - ip) {
+      val i = nd - 1u64 - t
+      v[o + i + 1u64] = v[o + i]
+    }
+    v[o + ip] = 46u8
+    return o + nd + 1u64 - p
+  }
+  if (-6i64 < n && n <= 0i64) {
+    val z = (0i64 - n).truncU64()
+    v[o] = 48u8
+    v[o + 1u64] = 46u8
+    for (i in 0u64 until z) { v[o + 2u64 + i] = 48u8 }
+    putDigits(v, o + 2u64 + z, s, nd)
+    return o + 2u64 + z + nd - p
+  }
+  // d[.ddd]e+X
+  putDigits(v, o + 1u64, s, nd)
+  v[o] = v[o + 1u64]
+  var q = o + 1u64
+  if (nd > 1u64) {
+    v[o + 1u64] = 46u8
+    q = o + 1u64 + nd
+  }
+  v[q] = 101u8
+  val x = n -% 1i64
+  v[q + 1u64] = if (x < 0i64) { 45u8 } else { 43u8 }
+  val ax = if (x < 0i64) { (0i64 -% x).truncU64() } else { x.truncU64() }
+  val xd = digitCount(ax)
+  putDigits(v, q + 2u64, ax, xd)
+  q + 2u64 + xd - p
+}
+
+// is the double with bits b an integer (finite, not -0)? js-yaml's isInteger predicate
+// (object % 1 === 0 && !isNegativeZero)
+fun isJsInteger(b: U64): Bool {
+  if (b == 0x8000_0000_0000_0000u64) { return false }
+  val be = (b >> 52) & 0x7FFu64
+  if (be == 0x7FFu64) { return false }
+  if (be == 0u64) { return (b & 0x7FFF_FFFF_FFFF_FFFFu64) == 0u64 }
+  if (be >= 1075u64) { return true }
+  if (be < 1023u64) { return false }
+  val fracBits = 1075u64 - be
+  ((b & 0xF_FFFF_FFFF_FFFFu64) & ((1u64 << (fracBits & 63u64)) -% 1u64)) == 0u64
+}
