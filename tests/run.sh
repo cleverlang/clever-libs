@@ -18,8 +18,8 @@
 #     tests/c/edges.c: the C ABI's boundary cases
 #  4. PCRE (flag 128): every case again with the flag, which must change nothing for
 #     Rust's syntax; tests/pcre/check.c against PCRE2 (hand-written cases, the step budget,
-#     random patterns of look-arounds, back-references, atomic groups and \K) when
-#     pcre2-config finds PCRE2
+#     random patterns of look-arounds, back-references, atomic groups and \K; again under
+#     ASan/UBSan) when pcre2-config finds PCRE2
 #  5. wasm: the same cases through `clever wasm` (LLVM) and `clever wasm --direct`
 #  6. dist/ is what tools/dist.sh makes of the sources now
 #
@@ -91,6 +91,10 @@ if command -v pcre2-config > /dev/null; then
   "$OUT/pcheck" -b
   pn=5000; pseeds="1 2 3"; [[ $full == 1 ]] && { pn=20000; pseeds="1 2 3 4 5 6 7 8"; }
   for s in $pseeds; do "$OUT/pcheck" -g "$s" "$pn"; done
+  clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -I "$OUT" $(pcre2-config --cflags) tests/pcre/check.c "$OUT/regex.c" $(pcre2-config --libs8) -o "$OUT/pcheck_asan"
+  "$OUT/pcheck_asan" tests/pcre/cases.txt
+  "$OUT/pcheck_asan" -b
+  "$OUT/pcheck_asan" -g 9 2000
 else echo "   (no pcre2-config: PCRE2 comparison skipped)"; fi
 
 step "wasm: LLVM route and clever wasm --direct"

@@ -16,13 +16,14 @@ static int fails;
 static uint64_t cs;
 static uint8_t *cbuf;
 
-static uint64_t compile(const char *pat, uint8_t **prog) {
-  uint64_t u = clever_regex_compile(cbuf, cs, (const uint8_t *)pat, strlen(pat), 0);
+static uint64_t compile_flags(const char *pat, uint8_t **prog, uint32_t flags) {
+  uint64_t u = clever_regex_compile(cbuf, cs, (const uint8_t *)pat, strlen(pat), flags);
   if (clever_regex_is_error(u)) return u;
   *prog = malloc(u);
   memcpy(*prog, cbuf, u);
   return u;
 }
+static uint64_t compile(const char *pat, uint8_t **prog) { return compile_flags(pat, prog, 0); }
 
 static uint64_t count(uint8_t *prog, uint64_t plen, const char *hay, uint8_t *ws, uint64_t wlen) {
   return clever_regex_count(prog, plen, (const uint8_t *)hay, strlen(hay), ws, wlen);
@@ -92,16 +93,21 @@ int main(void) {
   CHECK(clever_regex_is_error(clever_regex_compile(cbuf, cs, (const uint8_t *)deep, (uint64_t)d, 0)));
   CHECK(clever_regex_is_error(clever_regex_compile(cbuf, cs, (const uint8_t *)"a{1000000}", 10, 0)));
   // corrupted programs: every byte position, several values; searches must return
-  const char *pats[] = {"(a|b)*c\\b", "[a-z]+@[a-z]+\\.com", "(?i)hello|world", "x{2,5}y", "\\d{4}-\\d{2}"};
+  // (the last two in PCRE mode: its section and its backtracking search, whose budget
+  // bounds each run however the program is corrupted)
+  const char *pats[] = {"(a|b)*c\\b", "[a-z]+@[a-z]+\\.com", "(?i)hello|world", "x{2,5}y", "\\d{4}-\\d{2}",
+                        "(\\w+)@(?=abc)\\w+\\.(?>c\\w+)", "(?<=[a-z] )(\\w)\\w*+(?!x)\\K\\1?"};
+  const uint32_t pflags[] = {0, 0, 0, 0, 0, 128, 162};
   const char *hay = "aabbc xyz@abc.com HELLO world 2026-11 xxxxy";
   long runs = 0;
-  for (int pi = 0; pi < 5; pi++) {
-    uint8_t *pp; uint64_t lp = compile(pats[pi], &pp);
+  for (int pi = 0; pi < 7; pi++) {
+    uint8_t *pp; uint64_t lp = compile_flags(pats[pi], &pp, pflags[pi]);
     CHECK(!clever_regex_is_error(lp));
     uint64_t wl = clever_regex_ws_size(pp, lp);
     uint8_t *w = calloc(1, wl + 4096);
     uint8_t *bad = malloc(lp);
-    for (uint64_t at = 24; at < lp; at += (lp > 4000 ? 7 : 1)) {
+    uint64_t stride = lp > 30000 ? lp / 4000 : lp > 4000 ? 7 : 1;
+    for (uint64_t at = 24; at < lp; at += stride) {
       for (int v = 0; v < 3; v++) {
         memcpy(bad, pp, lp);
         bad[at] = (uint8_t)(v == 0 ? 0xFF : v == 1 ? 0x00 : bad[at] ^ 0x5A);

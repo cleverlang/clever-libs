@@ -88,8 +88,8 @@ reproduces a run; `bench/report.py LOG [--vs EARLIER-LOG]` makes these tables fr
 Raw logs: `bench/results/round4-2026-12-11.txt` (commit `a952847`, 3 rounds, all three
 suites) and `bench/results/round4-base-2026-12-11.txt` (the same harness on the commit
 before, `6d1b31c`, bytes and Unicode suites). The host was shared with other work (load 4–11
-during both runs), so differences under about 5% are noise here; the tables above are still
-round 3's.
+during both runs), so differences under about 5% are noise here; the round 3 tables
+(below) are not redone.
 
 **Against Rust regex: bytes suite 55 wins, 2 ties, 0 losses (57 rows); Unicode suite 44
 wins, 4 ties, 0 losses (48 rows).** No row loses. Four rows went from a narrow win to a
@@ -97,9 +97,10 @@ tie (`captures/email` 0.92 → 0.95, `u/extract/date` 0.94 → 0.95, `u/captures
 0.98, `u/captures/name` 0.93 → 1.01); clever-regex's own time on them moved by −2% to +4%.
 Run interleaved, base and new binary alternating on the same load, they and `alt/10` /
 `spans/alt` came out at 0.97–1.07 of the base time in a first run of 5 rounds and 1.03–1.05
-in a second of 6, inside a round-to-round spread of ±20% on this host: a change of a few
-percent on `alt/10` and `captures/email` (the count and captures exports gained a branch
-each) is not ruled out.
+in a second of 6, inside a round-to-round spread of ±20% on this host. Counted in
+instructions retired instead (load-independent; per search, fixed costs subtracted), the
+new code does 0.17% more on `alt/10` (count) and 0.9% more on `captures/email` (captures,
+about 37 instructions per `captures_at` call: the PCRE dispatch and its error check).
 
 **Bounded word runs** (`\b`, a class within the word bytes `{m,}` or `{m,n}`, `\b`; new rows):
 
