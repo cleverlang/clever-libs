@@ -1,0 +1,12 @@
+# Laws that are tested, not proven (tests/run.sh runs `clever test --n 20000` on each).
+# FILE LAW    reason
+src/checksum.clvr crc_seg_shift       (clever-png's: no inputs, so the run is a complete check; the kernels exhaust memory on 14 unrolled products)
+src/checksum.clvr crc_seg2_shift      (the same, 11 products)
+src/laws.clvr dos_from_unix_valid     (64-bit divisions by 146097, 36524, 1460, 153: the bit-vector kernel refutes nothing and proves nothing)
+src/laws.clvr crc_ref                 (a loop over a byte string: outside the bit-vector fragment)
+src/laws.clvr crc_split               (a loop over a byte string)
+src/laws.clvr utf8_ref                (a loop over a byte string, against the prelude's validator)
+src/laws.clvr path_ref                (a loop over a byte string)
+src/laws.clvr path_ref_dots           (a loop over a generated name)
+src/laws.clvr zip_roundtrip           (the writer, the encoder, the reader and the inflater on a byte string)
+src/laws.clvr gzip_roundtrip          (the gzip writer and reader on a byte string)

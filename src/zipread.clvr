@@ -214,6 +214,7 @@ fun zipNext(src: &Bytes, st: &Bytes, pos: U64, flags: U64, info: &mut Bytes): U6
   if (cdEnd > src.len || cdOff > cdEnd || pos < cdOff || pos > cdEnd || cdEnd - pos < 46u64) { return perr(ERR_ZIP_CDIR) }
   if (rd32(src, pos) != SIG_CENTRAL) { return perr(ERR_ZIP_CDIR) }
   val madeBy = rd16(src, pos + 4u64)
+  val need = rd16(src, pos + 6u64) & 255u64
   val gp = rd16(src, pos + 8u64)
   val method = rd16(src, pos + 10u64)
   val dos = (rd16(src, pos + 14u64) << 16) | rd16(src, pos + 12u64)
@@ -231,6 +232,7 @@ fun zipNext(src: &Bytes, st: &Bytes, pos: U64, flags: U64, info: &mut Bytes): U6
   val (usize, csize, loc, ok) = zip64Fields(src, nameOff +% nlen, xlen, usize0, csize0, loc0, disk0)
   if (!ok) { return perr(ERR_ZIP_EXTRA) }
   if (disk0 != 0u64) { return perr(ERR_ZIP_EOCD) }
+  if (need > 63u64) { return perr(ERR_ZIP_VERSION) }
   if ((gp & GP_ENCRYPTED) != 0u64) { return perr(ERR_ZIP_ENCRYPTED) }
   if (method != 0u64 && method != 8u64) { return perr(ERR_ZIP_METHOD) }
   if (method == 0u64 && csize != usize) { return perr(ERR_ZIP_SIZE) }

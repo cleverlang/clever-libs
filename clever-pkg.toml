@@ -1,0 +1,5 @@
+[registry]
+name = "zip"
+version = "0.1.0"
+description = "zip reader/writer (zip64, data descriptors, strict path confinement) and gzip (RFC 1952) in pure CleverLang: caller workspaces, @noabort(strict), DEFLATE from clever-png"
+keywords = ["zip", "gzip", "deflate", "inflate", "archive", "compression"]

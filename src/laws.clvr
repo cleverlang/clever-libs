@@ -1,0 +1,152 @@
+package zip
+
+// Laws over the whole formats. The ones over byte strings run loops, which the bit-vector
+// kernel does not take: they are tested (`clever test`, generated inputs; listed in
+// tests/tested_laws.txt with the reason), the others proven.
+
+// ---------------------------------------------------------------- DOS dates
+
+fun dosFieldsValid(secs: U64): Bool {
+  val d = dosFromUnix(secs)
+  dosYear(d) >= 1980u64 && dosYear(d) <= 2107u64 && dosMonth(d) >= 1u64 && dosMonth(d) <= 12u64 &&
+    dosDay(d) >= 1u64 && dosDay(d) <= 31u64 && dosHour(d) <= 23u64 && dosMinute(d) <= 59u64 && dosSecond(d) <= 58u64
+}
+
+// every Unix time gives a valid DOS date and time
+law dos_from_unix_valid(secs: U64): dosFieldsValid(secs)
+
+// ---------------------------------------------------------------- CRC-32
+
+// The CRC-32 bit by bit (RFC 1952 §8): the reference the table-driven code must equal.
+fun crcBitwise(b: &Bytes): U32 {
+  var c = 0xFFFFFFFFu32
+  for (i in 0u64 until b.len) {
+    c = c ^ b[i].toU32()
+    for (k in 0u64 until 8u64) { c = crcBit(c) }
+  }
+  ~c
+}
+
+// the slice-by-8, 4 x 256 and 4 x 2048 tiers compute the bitwise CRC
+law crc_ref(b: Bytes): crc32Update(0u32, b, 0u64, b.len) == crcBitwise(b)
+
+fun crcSplits(b: &Bytes, k0: U64): Bool {
+  val k = if (b.len == 0u64) { 0u64 } else { k0 % (b.len + 1u64) }
+  crc32Update(crc32Update(0u32, b, 0u64, k), b, k, b.len - k) == crc32Update(0u32, b, 0u64, b.len)
+}
+
+// continuing a CRC over the rest gives the CRC of the whole (zip and gzip check entries in
+// one call, the C callers may chain)
+law crc_split(b: Bytes, k: U64): crcSplits(b, k)
+
+// ---------------------------------------------------------------- names
+
+fun utf8Agrees(b: &Bytes): Bool = utf8Valid(b, 0u64, b.len) == b.isUtf8()
+
+// the reader's UTF-8 check is the prelude's validator
+law utf8_ref(b: Bytes): utf8Agrees(b)
+
+// The path rule, written as its definition: split at '/', no component "..", no NUL or
+// '\', not empty, no leading '/', no drive letter.
+fun pathRef(b: &Bytes): Bool {
+  if (b.len == 0u64 || b[0] == 47u8) { return false }
+  if (b.len >= 2u64 && b[1] == 58u8 && isAlpha(b[0].toU64())) { return false }
+  var start = 0u64
+  for (i in 0u64 until b.len + 1u64) {
+    if (i == b.len || b[i] == 47u8) {
+      if (i - start == 2u64 && b[start] == 46u8 && b[start + 1u64] == 46u8) { return false }
+      start = i + 1u64
+    } else if (b[i] == 0u8 || b[i] == 92u8) { return false }
+  }
+  true
+}
+
+fun pathAgrees(b: &Bytes): Bool = (pathCheck(b, 0u64, b.len) == PATH_OK) == pathRef(b)
+
+// pathCheck is the path rule
+law path_ref(b: Bytes): pathAgrees(b)
+
+// The same on names built from the characters that matter ('.', '/', '\', ':', 'a', NUL),
+// which random bytes rarely hit: the name is the base-6 digits of `seed`.
+fun pathAgreesOn(seed: U64, len0: U8): Bool {
+  val len = len0.toU64() % 12u64
+  var b = Bytes.zeros(len)
+  var s = seed
+  for (i in 0u64 until len) {
+    val d = s % 6u64
+    s = s / 6u64
+    b[i] = if (d == 0u64) { 46u8 } else if (d == 1u64) { 47u8 } else if (d == 2u64) { 46u8 } else if (d == 3u64) { 97u8 }
+      else if (d == 4u64) { 58u8 } else { if (s % 7u64 == 0u64) { 92u8 } else { 47u8 } }
+  }
+  pathAgrees(b)
+}
+
+law path_ref_dots(seed: U64, len: U8): pathAgreesOn(seed, len)
+
+// ---------------------------------------------------------------- round trips
+
+// An archive of one entry, written then read: the reader gives back the bytes, the name,
+// the date, the CRC and the sizes the writer was given.
+fun zipRoundtrips(dat: &Bytes, seed: U64, level0: U8, dos0: U32): Bool {
+  val level = level0.toU64() % 4u64
+  // a short confined name from the seed
+  var name = Bytes.zeros(1u64 + seed % 9u64)
+  for (i in 0u64 until name.len) { name[i] = (97u64 + (seed >> (i & 63u64)) % 26u64).truncU8() }
+  val dos = dos0.toU64() & 0xFFFFFFFFu64
+  val cap = zipEntryBound(dat.len, name.len) + zipCentralBound(name.len) + zipEndBound(0u64)
+  var arc = Bytes.zeros(cap)
+  var info = Bytes.zeros(ZIP_INFO_SIZE)
+  var ws = Bytes.zeros(E_WS)
+  var tmp = Bytes.zeros(cap)
+  val n1 = zipWriteEntry(tmp, dat, name, level, dos, 0u64, 0u64, info, ws)
+  if (isError(n1) || n1 > cap) { return false }
+  var cen = Bytes.zeros(zipCentralBound(name.len))
+  val n2 = zipWriteCentral(cen, name, info)
+  if (isError(n2)) { return false }
+  var end = Bytes.zeros(zipEndBound(0u64))
+  val n3 = zipWriteEnd(end, 1u64, n1, n2, Bytes.zeros(0u64))
+  if (isError(n3)) { return false }
+  val total = n1 + n2 + n3
+  var z = Bytes.zeros(total)
+  for (i in 0u64 until n1) { z[i] = tmp[i] }
+  for (i in 0u64 until n2) { z[n1 + i] = cen[i] }
+  for (i in 0u64 until n3) { z[n1 + n2 + i] = end[i] }
+  var st = Bytes.zeros(ZIP_STATE_SIZE)
+  if (zipOpen(z, st) != 1u64) { return false }
+  var got = Bytes.zeros(ZIP_INFO_SIZE)
+  val next = zipNext(z, st, n1, 0u64, got)
+  if (next != n1 + n2) { return false }
+  var out = Bytes.zeros(dat.len)
+  var iws = Bytes.zeros(INF_WS)
+  if (zipExtract(out, z, got, iws) != dat.len) { return false }
+  for (i in 0u64 until dat.len) { if (out[i] != dat[i]) { return false } }
+  for (i in 0u64 until name.len) { if (z[rd64(got, I_NAME_OFF) + i] != name[i]) { return false } }
+  rd64(got, I_NAME_LEN) == name.len && rd64(got, I_DOS) == dos && rd64(got, I_USIZE) == dat.len &&
+    rd64(got, I_CRC) == crc32Update(0u32, dat, 0u64, dat.len).toU64() && rd64(got, I_CSIZE) == rd64(info, I_CSIZE) &&
+    rd64(got, I_CSIZE) <= dat.len
+}
+
+law zip_roundtrip(dat: Bytes, seed: U64, level: U8, dos: U32): zipRoundtrips(dat, seed, level, dos)
+
+// A gzip member, written then read, gives back the bytes; the header's fields are where
+// RFC 1952 puts them.
+fun gzipRoundtrips(dat: &Bytes, level0: U8, mtime: U32, hcrc: Bool): Bool {
+  val level = level0.toU64() % 4u64
+  val name = b"name.txt"
+  val comment = b"a comment"
+  val cap = gzipBound(dat.len, name.len, comment.len)
+  var g = Bytes.zeros(cap)
+  var ws = Bytes.zeros(E_WS)
+  val n = gzipWrite(g, dat, level, mtime.toU64(), name, comment, (if (hcrc) { GZ_HCRC } else { 0u64 }) | (3u64 << 8), ws)
+  if (isError(n) || n > cap) { return false }
+  var z = Bytes.zeros(n)
+  for (i in 0u64 until n) { z[i] = g[i] }
+  var out = Bytes.zeros(dat.len)
+  var iws = Bytes.zeros(INF_WS)
+  if (gunzip(out, z, iws) != dat.len) { return false }
+  for (i in 0u64 until dat.len) { if (out[i] != dat[i]) { return false } }
+  rd32(z, 4u64) == mtime.toU64() && rd8(z, 9u64) == 3u64 && rd32(z, n - 4u64) == (dat.len & 0xFFFFFFFFu64) &&
+    gzipHeader(z, 0u64) == 10u64 + name.len + 1u64 + comment.len + 1u64 + (if (hcrc) { 2u64 } else { 0u64 })
+}
+
+law gzip_roundtrip(dat: Bytes, level: U8, mtime: U32, hcrc: Bool): gzipRoundtrips(dat, level, mtime, hcrc)

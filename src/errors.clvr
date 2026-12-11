@@ -43,6 +43,7 @@ const ERR_ZIP_NAME: U64 = 49u64             // a name (or comment) over 65,535 b
 const ERR_ZIP_EXTRA: U64 = 50u64            // an extra field that is malformed, or a zip64 field that is missing
 const ERR_ZIP_DESCRIPTOR: U64 = 51u64       // the data descriptor is missing or differs from the central header
 const ERR_ZIP_COUNT: U64 = 52u64            // the entry count does not fit the central directory
+const ERR_ZIP_VERSION: U64 = 53u64          // the version needed to extract is above 6.3 (APPNOTE's own)
 const ERR_TOO_LARGE: U64 = 54u64            // a size that would not fit in 2^62 bytes
 
 // gzip (RFC 1952)
