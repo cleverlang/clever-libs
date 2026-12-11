@@ -40,6 +40,7 @@ u/extract/date	count	uni	\d{4}-\d{2}-\d{2}
 u/extract/ident	count	uni	\b\p{L}[\p{L}\p{N}_]*\b
 u/extract/suffix	count	ru	\w+ость\b
 u/extract/cap-name	count	uni	\b\p{Lu}\w+\b
+u/extract/caps	count	uni	\b[A-Z]{4,}\b
 # sparse and no matches
 u/sparse/emoji	count	uni	\p{Emoji_Presentation}
 u/none/words	count	uni	\w{40}

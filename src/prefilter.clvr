@@ -114,6 +114,15 @@ fun buildPrefilter(p: &mut Bytes, root: U64, off: U64): U64 {
     }
     return byteSetPrefilter(p, off, set, cnt)
   }
+  val (br, blooks, brep, bend) = boundedRunNode(p, root)
+  if (br) {
+    // a bounded word run: a search for its class's bytes after a non-word byte
+    var set = [0u64, 0u64, 0u64, 0u64]
+    val cnt = runSet(p, brep, set)
+    val len = byteSetPrefilter(p, off, set, cnt)
+    if (rd32(p, off) == PF_RANGES) { wr32(p, off +% PF_WSTART, 1u64) }
+    return len
+  }
   if (litAlternation(p, root)) {
     // an alternation of literals: the prefilter finds the matches themselves
     val len = litSetPrefilter(p, off)

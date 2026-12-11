@@ -18,6 +18,7 @@ fun prepare(prog: &Bytes, ws: &mut Bytes): U64 {
   if (prog.len >= P_DYN && ws.len >= W_HDR_SIZE) {
     val id = prog.loadLe64(H_ID)
     if (id != 0u64 && ws.loadLe64(W_ID) == id && ws.len >= ws.loadLe64(W_STATS) && prog.len >= prog.loadLe64(H_USED)) {
+      ws.storeLe64(W_PCERR, 0u64)
       return 0u64
     }
   }
@@ -33,6 +34,7 @@ fun prepare(prog: &Bytes, ws: &mut Bytes): U64 {
     if ((ph(prog, H_PROPS) & (PR_CLASSRUN | PR_WORDRUN | PR_RI_RUN)) != 0u64) { runFill(ws, prog) }
   }
   wr64(ws, W_STATS, need)
+  wr64(ws, W_PCERR, 0u64)
   0u64
 }
 
@@ -51,6 +53,14 @@ fun pikeFind(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64,
 // (A small inline dispatch, so each caller reaches findAtCore directly, as before Unicode
 // mode: an out-of-line wrapper cost every find_next call a few nanoseconds.)
 inline fun findAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) =
+  if ((ph(prog, H_PROPS) & (PR_UTF8EMPTY | PR_PCRE)) == 0u64) { findAtCore(prog, hay, start, ws) } else { findAtOther(prog, hay, start, ws) }
+
+// findAt for PCRE programs (pcre.clvr) and in UTF-8 mode when the empty string can match.
+fun findAtOther(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) =
+  if ((ph(prog, H_PROPS) & PR_PCRE) != 0u64) { pcreFind(prog, hay, start, ws) } else { findSkipSplits(prog, hay, start, ws) }
+
+// findAt of the ordinary program alone (a PCRE program's over-approximation).
+fun findAtPlain(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) =
   if ((ph(prog, H_PROPS) & PR_UTF8EMPTY) == 0u64) { findAtCore(prog, hay, start, ws) } else { findSkipSplits(prog, hay, start, ws) }
 
 // findAt in UTF-8 mode when the empty string can match (skip_splits_fwd).
@@ -138,6 +148,10 @@ fun findAtCore(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U6
 }
 
 fun isMatchAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): Bool {
+  if ((ph(prog, H_PROPS) & PR_PCRE) != 0u64) {
+    val (f, s, e) = pcreFind(prog, hay, start, ws)
+    return f
+  }
   if (start > hay.len || lacksRequired(prog, hay, start)) { return false }
   // (in UTF-8 mode, when the empty string can match, through findAt's rule: is_match then
   // agrees with find, also on haystacks that are not UTF-8, where regex-automata's answer
@@ -167,6 +181,14 @@ fun capturesAt(prog: &Bytes, hay: &Bytes, start: U64, slots: &mut Bytes, ws: &mu
   val ns = ph(prog, H_SLOTS)
   val nf = ph(prog, H_NF)
   if (start > hay.len || ns > 2u64 * MAX_GROUPS || slots.len < ns * 8u64) { return false }
+  if ((ph(prog, H_PROPS) & PR_PCRE) != 0u64) {
+    // the backtracker's slots (\K's start in slot 0)
+    val (f, s, e) = pcreFind(prog, hay, start, ws)
+    if (!f) { return false }
+    for (i in 0u64 until ns) { wr64(slots, i *% 8u64, rd64(ws, W_SS1 +% i *% 8u64)) }
+    wr64(slots, 0u64, s)
+    return true
+  }
   // the match by the DFAs, then the PikeVM anchored at its start, over its span only
   val (f, s, e) = findAt(prog, hay, start, ws)
   if (!f) { return false }
@@ -235,7 +257,7 @@ fun findEndAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64
 // match ends: each search starts where the last match ended.
 fun countMatches(prog: &Bytes, hay: &Bytes, ws: &mut Bytes): U64 {
   if (prog.len < P_DYN || lacksRequired(prog, hay, 0u64)) { return 0u64 }
-  val minLen = ph(prog, H_MINLEN)
+  val minLen = if ((ph(prog, H_PROPS) & PR_PCRE) != 0u64) { 0u64 } else { ph(prog, H_MINLEN) }
   // (NONE32: regex-syntax's None, which an alternation branch that never matches gives
   // even when other branches match the empty string)
   if (minLen > 0u64 && minLen != NONE32) {

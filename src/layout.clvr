@@ -73,6 +73,7 @@ const H_UWBASE: U64 = 172u64          // PR_UWDFA: the byte classes; classes UWB
 const H_REQBYTE: U64 = 176u64         // a byte every match contains, + 1 (0: none; search.clvr)
 const H_UROFF: U64 = 180u64           // PR_UCRUN: the class's membership section (runs.clvr)
 const H_URN: U64 = 184u64             // ... its ranges past the BMP
+const H_PCOFF: U64 = 188u64           // PR_PCRE: the PCRE section (pcre.clvr)
 const HDR_SIZE: U64 = 192u64
 
 const P_CLS: U64 = 192u64
@@ -95,6 +96,8 @@ const PR_UWORD: U64 = 2048u64         // Unicode word boundaries (the lazy DFAs 
 const PR_UWDFA: U64 = 4096u64         // ... unless, as here, they decide them on UTF-8: dfa.clvr)
 const PR_REQBYTE: U64 = 8192u64       // H_REQBYTE holds a byte every match contains
 const PR_UCRUN: U64 = 16384u64        // a Unicode class repeated greedily: matches are runs (runs.clvr)
+const PR_PCRE: U64 = 32768u64         // PCRE syntax with look-arounds, back-references, ...: the
+                                      // program finds candidates, a backtracker decides (pcre.clvr)
 
 const NONE32: U64 = 0xFFFFFFFFu64
 
@@ -171,6 +174,12 @@ const SL_UPERL: U64 = 33u64           // Unicode \d \D \s \S \w \W: store index 
 const SL_UDOT: U64 = 45u64            // Unicode `.` without and with (?s): store index + 1, count (2 pairs)
 const SL_NPOOL: U64 = 49u64           // the NFA being built: sparse transitions so far (S_UPOOL)
 const SL_UFLAGS: U64 = 50u64          // UF_* facts of the tree (H_UCLASS present, Unicode looks)
+const SL_PCRE: U64 = 51u64            // 1: PCRE syntax (AF_PCRE)
+const SL_LADEPTH: U64 = 52u64         // ... look-arounds open while parsing
+const SL_MAXREF: U64 = 53u64          // ... the highest group a back-reference names
+const SL_NPCRE: U64 = 54u64           // ... PCRE nodes in the tree (0: an ordinary program)
+const SL_PREGS: U64 = 55u64           // ... the PCRE NFA being built: loop registers so far
+const SL_PNFA: U64 = 56u64            // ... 1 while the PCRE NFA is built (nfa.clvr)
 
 // Translator flags
 const FL_I: U64 = 1u64
@@ -183,7 +192,9 @@ const FL_ALL: U64 = 63u64             // the flags a scope carries
 // API flags beyond the scope flags
 const AF_UTF8: U64 = 64u64            // UTF-8 mode: regex::Regex (a pattern must not match invalid
                                       // UTF-8; empty matches never split a scalar value)
-const AF_ALL: U64 = 127u64
+const AF_PCRE: U64 = 128u64           // PCRE syntax (pcre.clvr): look-arounds, back-references,
+                                      // atomic groups, possessive repetitions, \K
+const AF_ALL: U64 = 255u64
 
 // ---------------------------------------------------------------- search workspace
 
@@ -192,6 +203,7 @@ const W_HDR: U64 = 0u64
 const W_MAGIC: U64 = 0u64
 const W_ID: U64 = 8u64                // the program id the caches were built for
 const W_GIVEUP: U64 = 16u64           // set when a lazy DFA gave up in the last search
+const W_PCERR: U64 = 24u64            // PR_PCRE: set when the last search hit the backtracking limit
 const W_STATS: U64 = 64u64            // the workspace size the program needs (U64), then unused
 const W_CLS: U64 = 256u64             // the program's byte classes, copied: 256 bytes
 const W_RUNSET: U64 = 512u64          // class runs: 1 for each byte of the class, else 0

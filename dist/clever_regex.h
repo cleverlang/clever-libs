@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export clever_regex_compile_size
@@ -82,3 +86,6 @@ bool clever_regex_is_error(uint64_t r);
  */
 uint64_t clever_regex_error_code(uint64_t r);
 
+#ifdef __cplusplus
+}
+#endif

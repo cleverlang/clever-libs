@@ -7,6 +7,11 @@
 //   check -u FILE                         Unicode class checks (oracle uclass): each
 //                                         pattern's members over every scalar value
 //
+// -x FLAGS: or these compile flags into every case's (-x 128: the PCRE flag). Where the
+// program compiled with them is byte for byte the one compiled without, every field must
+// still be Rust's; a pattern they give another meaning (PCRE syntax: a look-around, a
+// back-reference, `x{2,}+` possessive) or that only they accept is counted, not compared.
+//
 // -k KNOWN: a file of `hex(pattern)` lines whose rejection differs for a documented reason
 // (README, "Differences"): such a case is counted, not failed.
 // -p PRIVATE: the same for differences under responsible disclosure (a suspected upstream
@@ -63,18 +68,21 @@ static int check_classes(const char *file);
 
 int main(int argc, char **argv) {
   int quiet = 0, verbose = 0, ai = 1;
+  uint32_t xflags = 0;
   if (argc == 3 && !strcmp(argv[1], "-u")) return check_classes(argv[2]);
   while (ai < argc && argv[ai][0] == '-') {
     if (!strcmp(argv[ai], "-q")) quiet = 1;
     else if (!strcmp(argv[ai], "-v")) verbose = 1;
     else if (!strcmp(argv[ai], "-k") && ai + 1 < argc) read_list(argv[++ai], &known, &nknown);
     else if (!strcmp(argv[ai], "-p") && ai + 1 < argc) read_list(argv[++ai], &priv, &npriv);
+    else if (!strcmp(argv[ai], "-x") && ai + 1 < argc) xflags = (uint32_t)atoi(argv[++ai]);
     ai++;
   }
   uint64_t csize = clever_regex_compile_size();
-  uint8_t *prog = malloc(csize);
+  uint8_t *prog = malloc(csize), *prog0 = xflags ? malloc(csize) : NULL;
   size_t wscap = 0; uint8_t *ws = NULL;
-  long cases = 0, bad = 0, rejected = 0, knownd = 0, matches = 0, sized = 0, privd = 0, unspec = 0;
+  long xmeaning = 0;
+  long cases = 0, bad = 0, rejected = 0, knownd = 0, matches = 0, sized = 0, privd = 0, unspec = 0, xacc = 0;
   static char line[1 << 20];
   static uint8_t pat[1 << 19], hay[1 << 19];
   static char got[1 << 16];
@@ -94,13 +102,26 @@ int main(int argc, char **argv) {
       if (nf < 4) continue;
       cases++;
       int plen = unhex(fld[0], strlen(fld[0]), pat);
-      uint32_t flags = (uint32_t)atoi(fld[1]);
+      uint32_t flags = (uint32_t)atoi(fld[1]) | xflags;
       int hlen = unhex(fld[2], strlen(fld[2]), hay);
       int want_big = !strcmp(fld[3], "BIG");
       int want_err = want_big || !strcmp(fld[3], "ERR");
+      // (with -x: first without the flags, the program kept, then with them in the same
+      // buffer, so that bytes neither compile writes are the same in both)
+      uint64_t used0 = 0;
+      if (xflags) {
+        memset(prog, 0xA5, 4096);
+        used0 = clever_regex_compile(prog, csize, pat, (uint64_t)plen, flags & ~xflags);
+        if (!clever_regex_is_error(used0)) memcpy(prog0, prog, used0);
+      }
       memset(prog, 0xA5, 4096);
       uint64_t used = clever_regex_compile(prog, csize, pat, (uint64_t)plen, flags);
       int got_err = clever_regex_is_error(used);
+      if (xflags && !got_err && (used0 != used || memcmp(prog, prog0, used))) {
+        if (want_err) xacc++; else xmeaning++;
+        if (getenv("XSHOW")) show(want_err ? "accepted with -x" : "another meaning with -x", pat, plen);
+        continue;
+      }
       int got_big = got_err && clever_regex_error_code(used) == 19;
       if (want_big && got_big) { rejected++; continue; }
       if (got_err != want_err || (want_err && (want_big != got_big))) {
@@ -196,6 +217,7 @@ int main(int argc, char **argv) {
     printf("%ld cases: %ld differences, %ld rejected by both, %ld known differences, %ld size-limit differences, %ld matches compared%s\n",
            cases, bad, rejected, knownd, sized, matches, "");
   if (privd) printf("  %ld differences under responsible disclosure (private list)\n", privd);
+  if (xflags) printf("  flags %u: %ld patterns Rust rejects accepted, %ld given another meaning (their programs differ); every other case compared\n", xflags, xacc, xmeaning);
   if (unspec) printf("  %ld cases whose searches Rust leaves unspecified (UTF-8 mode, not UTF-8, can match empty): compile and groups checked\n", unspec);
   return bad ? 1 : 0;
 }

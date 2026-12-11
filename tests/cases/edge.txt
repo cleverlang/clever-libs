@@ -229,3 +229,197 @@ ab\d	abababababababababababababababababababababababababababababababababababababa
 \bfoo\d	foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo3
 (?i)abc\d	ABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxaBc5
 ab\d	abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab
+
+# bounded word runs (runs.clvr): \b<class>{n,m}\b, ASCII and Unicode boundaries
+\b[A-Z]{4,}\b	ABCD
+\b[A-Z]{4,}\b	ABCD	34
+\b[A-Z]{4,}\b	ABCD	96
+\b[A-Z]{4,}\b	xABCD ABCD
+\b[A-Z]{4,}\b	xABCD ABCD	34
+\b[A-Z]{4,}\b	xABCD ABCD	96
+\b[A-Z]{4,}\b	\xc3\xa9ABCD ABCD
+\b[A-Z]{4,}\b	\xc3\xa9ABCD ABCD	34
+\b[A-Z]{4,}\b	\xc3\xa9ABCD ABCD	96
+\b[A-Z]{4,}\b	ABCD\xc3\xa9 ABCDE
+\b[A-Z]{4,}\b	ABCD\xc3\xa9 ABCDE	34
+\b[A-Z]{4,}\b	ABCD\xc3\xa9 ABCDE	96
+\b[A-Z]{4,}\b	\xffABCD\xff AB ABCDEFGH
+\b[A-Z]{4,}\b	\xffABCD\xff AB ABCDEFGH	34
+\b[A-Z]{4,}\b	\xffABCD\xff AB ABCDEFGH	96
+\b[A-Z]{4,}\b	ABCDEF
+\b[A-Z]{4,}\b	ABCDEF	34
+\b[A-Z]{4,}\b	ABCDEF	96
+\b[A-Z]{4,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\b[A-Z]{4,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\b[A-Z]{4,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\b[A-Z]{4,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD
+\b[A-Z]{4,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\b[A-Z]{4,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+\b[A-Z]{2,5}\b	ABCD
+\b[A-Z]{2,5}\b	ABCD	34
+\b[A-Z]{2,5}\b	ABCD	96
+\b[A-Z]{2,5}\b	xABCD ABCD
+\b[A-Z]{2,5}\b	xABCD ABCD	34
+\b[A-Z]{2,5}\b	xABCD ABCD	96
+\b[A-Z]{2,5}\b	\xc3\xa9ABCD ABCD
+\b[A-Z]{2,5}\b	\xc3\xa9ABCD ABCD	34
+\b[A-Z]{2,5}\b	\xc3\xa9ABCD ABCD	96
+\b[A-Z]{2,5}\b	ABCD\xc3\xa9 ABCDE
+\b[A-Z]{2,5}\b	ABCD\xc3\xa9 ABCDE	34
+\b[A-Z]{2,5}\b	ABCD\xc3\xa9 ABCDE	96
+\b[A-Z]{2,5}\b	\xffABCD\xff AB ABCDEFGH
+\b[A-Z]{2,5}\b	\xffABCD\xff AB ABCDEFGH	34
+\b[A-Z]{2,5}\b	\xffABCD\xff AB ABCDEFGH	96
+\b[A-Z]{2,5}\b	ABCDEF
+\b[A-Z]{2,5}\b	ABCDEF	34
+\b[A-Z]{2,5}\b	ABCDEF	96
+\b[A-Z]{2,5}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\b[A-Z]{2,5}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\b[A-Z]{2,5}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\b[A-Z]{2,5}\b	ABCD\xe2\x80\x8bABCD AB\nABCD
+\b[A-Z]{2,5}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\b[A-Z]{2,5}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+\b{start}[A-Z]{4}\b{end}	ABCD
+\b{start}[A-Z]{4}\b{end}	ABCD	34
+\b{start}[A-Z]{4}\b{end}	ABCD	96
+\b{start}[A-Z]{4}\b{end}	xABCD ABCD
+\b{start}[A-Z]{4}\b{end}	xABCD ABCD	34
+\b{start}[A-Z]{4}\b{end}	xABCD ABCD	96
+\b{start}[A-Z]{4}\b{end}	\xc3\xa9ABCD ABCD
+\b{start}[A-Z]{4}\b{end}	\xc3\xa9ABCD ABCD	34
+\b{start}[A-Z]{4}\b{end}	\xc3\xa9ABCD ABCD	96
+\b{start}[A-Z]{4}\b{end}	ABCD\xc3\xa9 ABCDE
+\b{start}[A-Z]{4}\b{end}	ABCD\xc3\xa9 ABCDE	34
+\b{start}[A-Z]{4}\b{end}	ABCD\xc3\xa9 ABCDE	96
+\b{start}[A-Z]{4}\b{end}	\xffABCD\xff AB ABCDEFGH
+\b{start}[A-Z]{4}\b{end}	\xffABCD\xff AB ABCDEFGH	34
+\b{start}[A-Z]{4}\b{end}	\xffABCD\xff AB ABCDEFGH	96
+\b{start}[A-Z]{4}\b{end}	ABCDEF
+\b{start}[A-Z]{4}\b{end}	ABCDEF	34
+\b{start}[A-Z]{4}\b{end}	ABCDEF	96
+\b{start}[A-Z]{4}\b{end}	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\b{start}[A-Z]{4}\b{end}	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\b{start}[A-Z]{4}\b{end}	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\b{start}[A-Z]{4}\b{end}	ABCD\xe2\x80\x8bABCD AB\nABCD
+\b{start}[A-Z]{4}\b{end}	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\b{start}[A-Z]{4}\b{end}	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD	34
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD	96
+\b{start-half}[A-Z]{3,}\b{end-half}	xABCD ABCD
+\b{start-half}[A-Z]{3,}\b{end-half}	xABCD ABCD	34
+\b{start-half}[A-Z]{3,}\b{end-half}	xABCD ABCD	96
+\b{start-half}[A-Z]{3,}\b{end-half}	\xc3\xa9ABCD ABCD
+\b{start-half}[A-Z]{3,}\b{end-half}	\xc3\xa9ABCD ABCD	34
+\b{start-half}[A-Z]{3,}\b{end-half}	\xc3\xa9ABCD ABCD	96
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD\xc3\xa9 ABCDE
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD\xc3\xa9 ABCDE	34
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD\xc3\xa9 ABCDE	96
+\b{start-half}[A-Z]{3,}\b{end-half}	\xffABCD\xff AB ABCDEFGH
+\b{start-half}[A-Z]{3,}\b{end-half}	\xffABCD\xff AB ABCDEFGH	34
+\b{start-half}[A-Z]{3,}\b{end-half}	\xffABCD\xff AB ABCDEFGH	96
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCDEF
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCDEF	34
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCDEF	96
+\b{start-half}[A-Z]{3,}\b{end-half}	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\b{start-half}[A-Z]{3,}\b{end-half}	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\b{start-half}[A-Z]{3,}\b{end-half}	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD\xe2\x80\x8bABCD AB\nABCD
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+\b[A-Z_]{4,}\b	ABCD
+\b[A-Z_]{4,}\b	ABCD	34
+\b[A-Z_]{4,}\b	ABCD	96
+\b[A-Z_]{4,}\b	xABCD ABCD
+\b[A-Z_]{4,}\b	xABCD ABCD	34
+\b[A-Z_]{4,}\b	xABCD ABCD	96
+\b[A-Z_]{4,}\b	\xc3\xa9ABCD ABCD
+\b[A-Z_]{4,}\b	\xc3\xa9ABCD ABCD	34
+\b[A-Z_]{4,}\b	\xc3\xa9ABCD ABCD	96
+\b[A-Z_]{4,}\b	ABCD\xc3\xa9 ABCDE
+\b[A-Z_]{4,}\b	ABCD\xc3\xa9 ABCDE	34
+\b[A-Z_]{4,}\b	ABCD\xc3\xa9 ABCDE	96
+\b[A-Z_]{4,}\b	\xffABCD\xff AB ABCDEFGH
+\b[A-Z_]{4,}\b	\xffABCD\xff AB ABCDEFGH	34
+\b[A-Z_]{4,}\b	\xffABCD\xff AB ABCDEFGH	96
+\b[A-Z_]{4,}\b	ABCDEF
+\b[A-Z_]{4,}\b	ABCDEF	34
+\b[A-Z_]{4,}\b	ABCDEF	96
+\b[A-Z_]{4,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\b[A-Z_]{4,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\b[A-Z_]{4,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\b[A-Z_]{4,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD
+\b[A-Z_]{4,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\b[A-Z_]{4,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+(?m)^\b[A-Z]{2,}\b	ABCD
+(?m)^\b[A-Z]{2,}\b	ABCD	34
+(?m)^\b[A-Z]{2,}\b	ABCD	96
+(?m)^\b[A-Z]{2,}\b	xABCD ABCD
+(?m)^\b[A-Z]{2,}\b	xABCD ABCD	34
+(?m)^\b[A-Z]{2,}\b	xABCD ABCD	96
+(?m)^\b[A-Z]{2,}\b	\xc3\xa9ABCD ABCD
+(?m)^\b[A-Z]{2,}\b	\xc3\xa9ABCD ABCD	34
+(?m)^\b[A-Z]{2,}\b	\xc3\xa9ABCD ABCD	96
+(?m)^\b[A-Z]{2,}\b	ABCD\xc3\xa9 ABCDE
+(?m)^\b[A-Z]{2,}\b	ABCD\xc3\xa9 ABCDE	34
+(?m)^\b[A-Z]{2,}\b	ABCD\xc3\xa9 ABCDE	96
+(?m)^\b[A-Z]{2,}\b	\xffABCD\xff AB ABCDEFGH
+(?m)^\b[A-Z]{2,}\b	\xffABCD\xff AB ABCDEFGH	34
+(?m)^\b[A-Z]{2,}\b	\xffABCD\xff AB ABCDEFGH	96
+(?m)^\b[A-Z]{2,}\b	ABCDEF
+(?m)^\b[A-Z]{2,}\b	ABCDEF	34
+(?m)^\b[A-Z]{2,}\b	ABCDEF	96
+(?m)^\b[A-Z]{2,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+(?m)^\b[A-Z]{2,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+(?m)^\b[A-Z]{2,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+(?m)^\b[A-Z]{2,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD
+(?m)^\b[A-Z]{2,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+(?m)^\b[A-Z]{2,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+\<[A-E]{2,4}\>	ABCD
+\<[A-E]{2,4}\>	ABCD	34
+\<[A-E]{2,4}\>	ABCD	96
+\<[A-E]{2,4}\>	xABCD ABCD
+\<[A-E]{2,4}\>	xABCD ABCD	34
+\<[A-E]{2,4}\>	xABCD ABCD	96
+\<[A-E]{2,4}\>	\xc3\xa9ABCD ABCD
+\<[A-E]{2,4}\>	\xc3\xa9ABCD ABCD	34
+\<[A-E]{2,4}\>	\xc3\xa9ABCD ABCD	96
+\<[A-E]{2,4}\>	ABCD\xc3\xa9 ABCDE
+\<[A-E]{2,4}\>	ABCD\xc3\xa9 ABCDE	34
+\<[A-E]{2,4}\>	ABCD\xc3\xa9 ABCDE	96
+\<[A-E]{2,4}\>	\xffABCD\xff AB ABCDEFGH
+\<[A-E]{2,4}\>	\xffABCD\xff AB ABCDEFGH	34
+\<[A-E]{2,4}\>	\xffABCD\xff AB ABCDEFGH	96
+\<[A-E]{2,4}\>	ABCDEF
+\<[A-E]{2,4}\>	ABCDEF	34
+\<[A-E]{2,4}\>	ABCDEF	96
+\<[A-E]{2,4}\>	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\<[A-E]{2,4}\>	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\<[A-E]{2,4}\>	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\<[A-E]{2,4}\>	ABCD\xe2\x80\x8bABCD AB\nABCD
+\<[A-E]{2,4}\>	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\<[A-E]{2,4}\>	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+\bA{2,}\b	ABCD
+\bA{2,}\b	ABCD	34
+\bA{2,}\b	ABCD	96
+\bA{2,}\b	xABCD ABCD
+\bA{2,}\b	xABCD ABCD	34
+\bA{2,}\b	xABCD ABCD	96
+\bA{2,}\b	\xc3\xa9ABCD ABCD
+\bA{2,}\b	\xc3\xa9ABCD ABCD	34
+\bA{2,}\b	\xc3\xa9ABCD ABCD	96
+\bA{2,}\b	ABCD\xc3\xa9 ABCDE
+\bA{2,}\b	ABCD\xc3\xa9 ABCDE	34
+\bA{2,}\b	ABCD\xc3\xa9 ABCDE	96
+\bA{2,}\b	\xffABCD\xff AB ABCDEFGH
+\bA{2,}\b	\xffABCD\xff AB ABCDEFGH	34
+\bA{2,}\b	\xffABCD\xff AB ABCDEFGH	96
+\bA{2,}\b	ABCDEF
+\bA{2,}\b	ABCDEF	34
+\bA{2,}\b	ABCDEF	96
+\bA{2,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\bA{2,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\bA{2,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\bA{2,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD
+\bA{2,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\bA{2,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	96

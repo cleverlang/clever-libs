@@ -8,7 +8,9 @@ ABI (`clever header`) and to WebAssembly, through LLVM or Clever's verified dire
 emitter.
 
 - **Linear time, no ReDoS.** No search backtracks without a bound: lazy DFAs, a one-pass
-  DFA, a bounded backtracker and a PikeVM, all O(haystack × pattern). `(a+)+b`,
+  DFA, a bounded backtracker and a PikeVM, all O(haystack × pattern) (with the opt-in PCRE
+  flag, 128, a pattern using look-arounds or back-references backtracks under a step
+  budget instead, and returns an error past it: "PCRE mode" below). `(a+)+b`,
   `(a|aa)+b` and `^(a?){n}a{n}$` take time linear in the haystack (BENCHMARKS.md, ReDoS
   rows; PCRE2 hits its match limit on the last from n = 25).
 - **Total on untrusted input.** Every export is `@noabort(strict)`: on every build the
@@ -79,7 +81,7 @@ if (clever_regex_find_at(prog, len, hay, hay_len, 0, (uint8_t *)span, 16, ws, wl
 `flags`: 1 `(?i)`, 2 `(?m)`, 4 `(?s)`, 8 `(?U)`, 16 `(?x)`, 32 Unicode (`(?u)`), 64 UTF-8
 mode (matches never split a scalar value; patterns that could match invalid UTF-8 are
 rejected, as `regex::Regex` does). 96 is `regex::Regex::new`, 32 `regex::bytes::Regex::new`,
-0 `regex::bytes::RegexBuilder::unicode(false)`. Haystacks are bytes; offsets are byte
+0 `regex::bytes::RegexBuilder::unicode(false)`; 128 PCRE mode (below). Haystacks are bytes; offsets are byte
 offsets. With flag 64 a haystack should be UTF-8 (Rust's `&str`); any other bytes are
 searched safely, and only the matches of patterns that can match the empty string are then
 unspecified, as in Rust (docs/DESIGN.md). A workspace serves one search at a time; it can be reused across
@@ -106,6 +108,33 @@ simple case folding (`k`, `K` and KELVIN SIGN; the three sigmas), alternation, g
 `\b \B \< \> \b{start} \b{end} \b{start-half} \b{end-half}`, flags `i m s U x u`.
 Leftmost-first matching; `find_iter`'s rule for empty matches, and in UTF-8 mode its rule
 that an empty match never splits a scalar value.
+
+## PCRE mode (flag 128)
+
+With flag 128 the parser also takes look-ahead and look-behind (`(?=..)` `(?!..)`
+`(?<=..)` `(?<!..)`), back-references (`\1`, `\g{1}`, `\g{-1}`, `\k<name>`), atomic groups
+`(?>..)`, possessive repetitions (`x*+` `x++` `x?+` `x{m,n}+`) and `\K`, with PCRE2's
+match semantics (backtracking, leftmost-first). Everything else stays Rust's syntax and
+meaning, and a pattern with none of these constructs compiles to exactly the program it
+does without the flag (the gate runs every oracle case again with 128 to check that).
+
+A pattern with them compiles to an ordinary program for a regular over-approximation of
+it (look-arounds dropped, a back-reference replaced by a copy of its group, a trailing
+look-ahead or leading fixed-length look-behind consumed), whose search (prefilters, Teddy,
+the lazy DFAs) finds candidate starts, and a backtracking search of the pattern itself at
+each candidate, with an explicit stack in the workspace and a budget of 10,000,000 steps
+per candidate. Past either, the search functions return the error code 29 (`E_BACKTRACK`),
+never a wrong answer and never an unbounded run; the API, the workspace size and the
+`@noabort(strict)` guarantees are unchanged. `\w+(?=\(mut )` and `(\w+) == \1` run in
+about 1 ms and 4 ms on a 45.6 MB source file, against 80 ms and 376 ms for PCRE2's JIT
+(BENCHMARKS.md, "PCRE mode").
+
+Differences from PCRE2: classes, `\b`, `^ $` (flag 2 for multi-line), `.` and the
+escapes are Rust regex's; a case-insensitive back-reference folds ASCII letters only;
+look-behinds may have variable length up to 255 bytes (PCRE2 10.43's rule) and `\K` is
+refused inside look-arounds; no `\0`/octal escapes, recursion, conditionals, callouts or
+backtracking verbs; a quantifier on a look-around, which PCRE2 refuses, is accepted. `tests/pcre/check.c` compares every match and group with
+PCRE2 10.49 on hand-written cases and random patterns of these constructs.
 
 ## Layout
 
@@ -143,8 +172,12 @@ everywhere):
    generated cases in the three modes, and regex-syntax's set for every Unicode class
    query; `tests/c/check.c` compares every field at -O2 and under ASan/UBSan;
    `tests/c/edges.c` checks the C ABI's boundary cases and runs corrupted programs.
-3. **Wasm.** The same cases through `clever wasm` (LLVM) and `clever wasm --direct`.
-4. **dist/** regenerates byte for byte.
+3. **PCRE mode.** Every case again with flag 128 (it must change nothing for Rust's
+   syntax); `tests/pcre/check.c` against PCRE2 (when `pcre2-config` finds it): every match
+   and group of `tests/pcre/cases.txt` and of random patterns of look-arounds,
+   back-references, atomic groups, possessive repetitions and `\K`, and the step budget.
+4. **Wasm.** The same cases through `clever wasm` (LLVM) and `clever wasm --direct`.
+5. **dist/** regenerates byte for byte.
 
 ## Benchmarks
 

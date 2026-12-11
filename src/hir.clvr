@@ -30,6 +30,11 @@ const H_ALT: U64 = 9u64
 const H_FLAGS: U64 = 10u64      // a `(?flags)` item of a concatenation (not a node of the tree)
 const H_UCLASS: U64 = 11u64     // a Unicode class with a non-ASCII member: a = its first range in
                                 // the class store (uset.clvr), b = its number of ranges
+// PCRE syntax only (AF_PCRE, pcre.clvr); never in the tree the ordinary compiler sees
+const H_LOOKAROUND: U64 = 12u64 // a: 0 (?=..), 1 (?!..), 2 (?<=..), 3 (?<!..); c: the body
+const H_BACKREF: U64 = 13u64    // a: the group; b: 1 when case-insensitive (ASCII)
+const H_ATOMIC: U64 = 14u64     // (?>..) and possessive repetitions; c: the body
+const H_KEEP: U64 = 15u64       // \K
 
 // Look-around kinds (regex-automata's Look, ASCII word boundaries, no CRLF mode)
 const LK_START: U64 = 0u64           // \A, ^
@@ -102,6 +107,7 @@ const E_GROUPS: U64 = 25u64
 const E_WORD_BOUNDARY: U64 = 26u64
 const E_UNICODE_CLASS: U64 = 27u64   // \p{..}: no such property or value
 const E_INVALID_UTF8: U64 = 28u64    // UTF-8 mode: the pattern could match invalid UTF-8
+const E_BACKTRACK: U64 = 29u64       // PCRE syntax: a search hit the backtracking limit (steps or stack)
 const E_MAX: U64 = 256u64
 
 inline fun rxErr(code: U64): U64 = 0u64 -% code
@@ -191,7 +197,10 @@ fun newCap(p: &mut Bytes, index: U64, child: U64): U64 {
 fun newRep(p: &mut Bytes, child: U64, min0: U64, max0: U64, greedy: Bool, depth: U64): U64 {
   var mn = min0
   var mx = max0
-  if (hMax(p, child) == 0u64) {
+  // (a zero-width child repeats at most once, as regex-syntax has it, but not once the
+  // pattern has PCRE constructs: an iteration's back-references see the one before,
+  // a((?!b\1)){2})
+  if (hMax(p, child) == 0u64 && (slot(p, SL_PCRE) == 0u64 || slot(p, SL_NPCRE) == 0u64)) {
     if (mn > 1u64) { mn = 1u64 }
     if (mx == NONE32 || mx > 1u64) { mx = 1u64 }
   }

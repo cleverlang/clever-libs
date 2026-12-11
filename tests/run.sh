@@ -16,8 +16,12 @@
 #  3. C: every case compared field by field (tests/c/check.c) at -O2, then under
 #     ASan/UBSan; every class's members over all scalar values (check -u);
 #     tests/c/edges.c: the C ABI's boundary cases
-#  4. wasm: the same cases through `clever wasm` (LLVM) and `clever wasm --direct`
-#  5. dist/ is what tools/dist.sh makes of the sources now
+#  4. PCRE (flag 128): every case again with the flag, which must change nothing for
+#     Rust's syntax; tests/pcre/check.c against PCRE2 (hand-written cases, the step budget,
+#     random patterns of look-arounds, back-references, atomic groups and \K) when
+#     pcre2-config finds PCRE2
+#  5. wasm: the same cases through `clever wasm` (LLVM) and `clever wasm --direct`
+#  6. dist/ is what tools/dist.sh makes of the sources now
 #
 # Expected verdicts never come from the code under test: they are Rust regex's.
 # Differences listed in tests/known.txt (README.md, "Differences") are counted, not failed,
@@ -78,6 +82,16 @@ if [[ $full == 1 ]]; then tools/heavy.sh "$OUT/check_asan" -k tests/known.txt -p
 else "$OUT/check_asan" -k tests/known.txt -p "$PRIV" "$CASES"/edge.tsv "$CASES"/gen-1.tsv "$CASES"/unicode.tsv "$CASES"/ugen-1.tsv; fi
 clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -I "$OUT" tests/c/edges.c "$OUT/regex.c" -o "$OUT/edges_asan"
 "$OUT/edges_asan"
+
+step "PCRE: the flag alone, and PCRE2's verdicts"
+"$OUT/check" -x 128 -k tests/known.txt -p "$PRIV" "$CASES"/*.tsv
+if command -v pcre2-config > /dev/null; then
+  clang -O2 -w -I "$OUT" $(pcre2-config --cflags) tests/pcre/check.c "$OUT/regex.c" $(pcre2-config --libs8) -o "$OUT/pcheck"
+  "$OUT/pcheck" tests/pcre/cases.txt
+  "$OUT/pcheck" -b
+  pn=5000; pseeds="1 2 3"; [[ $full == 1 ]] && { pn=20000; pseeds="1 2 3 4 5 6 7 8"; }
+  for s in $pseeds; do "$OUT/pcheck" -g "$s" "$pn"; done
+else echo "   (no pcre2-config: PCRE2 comparison skipped)"; fi
 
 step "wasm: LLVM route and clever wasm --direct"
 $C wasm src/api.clvr -o "$OUT/regex.llvm.wasm"

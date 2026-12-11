@@ -27,8 +27,19 @@ fun progHash(p: &Bytes, used: U64): U64 {
 fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   if (p.len < COMPILE_SIZE) { return rxErr(E_BUFFER) }
   u8Forget(p)
-  val root = parse(p, pat, flags0)
-  if (isErr(root)) { return root }
+  val root0 = parse(p, pat, flags0)
+  if (isErr(root0)) { return root0 }
+  // PCRE syntax with a construct beyond regular expressions: the ordinary program is built
+  // for the tree's regular over-approximation, the PCRE section last (pcre.clvr)
+  val pcre = slot(p, SL_NPCRE) != 0u64
+  var root = root0
+  var lead = 0u64
+  if (pcre) {
+    val (r, l) = relaxTree(p, root0)
+    if (isErr(r)) { return r }
+    root = r
+    lead = l
+  }
   for (k in H_IOFF until HDR_SIZE) { wr8(p, k, 0u64) }
   val nbmp = slot(p, SL_NBMP)
   if (nbmp > MAX_BMP) { return rxErr(E_TOO_BIG) }
@@ -96,6 +107,12 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
     if (wr) {
       props = props | PR_WORDRUN
       wordRunHeader(p, looks, first, rest)
+    } else {
+      val (br, blooks, brep, bend) = boundedRunNode(p, root)
+      if (br) {
+        props = props | PR_WORDRUN
+        brunHeader(p, blooks, brep, bend)
+      }
     }
   }
   if (lineLed(p, root)) { props = props | PR_LINE_LED }
@@ -142,8 +159,14 @@ fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
   wr32(p, H_RPOOL, rpool)
   wr32(p, H_AFLAGS, flags0 & AF_UTF8)
   wr32(p, H_UWBASE, if (uw) { bcls } else { 0u64 })
-  // the one-pass DFA for captures, last (its own limits keep it below FINAL_MAX)
-  if (ngroups > 1u64) {
+  // the one-pass DFA for captures, last (its own limits keep it below FINAL_MAX); not for a
+  // PCRE program, whose captures the backtracker gives
+  if (pcre) {
+    val r = buildPcreSection(p, root0, used, lead)
+    if (isErr(r)) { return r }
+    used = r
+    wr64(p, H_USED, used)
+  } else if (ngroups > 1u64) {
     val opn = buildOnePass(p, used, foff, nf, boff, ncls, stride2, fa, ngroups * 2u64, flooks)
     if (opn > 1u64) {
       wr32(p, H_OPOFF, used)
@@ -287,5 +310,6 @@ fun progOk(prog: &Bytes): Bool {
     if (ni == 0u64 || ni > MAX_NFA || ipool > UPOOL_CAP || ioff > used || ni * NFA_STATE + ipool * POOL_ENTRY > used - ioff || ph(prog, H_ISTART) >= ni) { return false }
     if (ipf > used || ipl > PF_MAX || ipl > used - ipf) { return false }
   }
+  if ((ph(prog, H_PROPS) & PR_PCRE) != 0u64 && !pcreSectionOk(prog, used)) { return false }
   ph(prog, H_FSTART_A) < nf && ph(prog, H_FSTART_U) < nf && ph(prog, H_RSTART) < nr
 }

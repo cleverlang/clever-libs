@@ -25,6 +25,8 @@ extract/date	count	logs	\d{4}-\d{2}-\d{2}
 extract/timestamp	count	logs	\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z
 extract/hex	count	logs	0x[0-9a-fA-F]+
 extract/ident	count	code	\b[A-Za-z_][A-Za-z0-9_]*\b
+extract/caps	count	code	\b[A-Z]{4,}\b
+extract/caps-range	count	prose	\b[A-Z]{2,8}\b
 extract/json-key	count	json	"[^"]*"\s*:
 extract/number	count	json	-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?
 # dense, sparse and no matches

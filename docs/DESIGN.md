@@ -59,6 +59,7 @@ them.
 | `backtrack.clvr` | the bounded backtracker |
 | `pikevm.clvr` | the PikeVM |
 | `search.clvr` | which engine answers which question; iteration (find_iter's rule for empty matches) |
+| `pcre.clvr` | PCRE mode (flag 128): its syntax, the regular over-approximation that finds candidates, the budgeted backtracking search of look-arounds, back-references, atomic groups and `\K` |
 | `api.clvr` | the exports (C ABI and wasm) |
 
 ## Memory
@@ -265,6 +266,18 @@ Two shapes need no automaton at all (`runs.clvr`, chosen at compile time):
 
 Neither can fail once started, so there is nothing to backtrack and no quadratic case: a
 byte-set prefilter finds the first byte, a table lookup per byte finds the end.
+
+A **bounded word run** is the shape a word run's final `\b` cannot be dropped from: start
+looks with a start-of-word `\b`, one class within the word bytes repeated `{m,}` or
+`{m,n}` (m ≥ 1), and a final end-of-word look (`\b[A-Z]{4,}\b`, `\b[a-z]{2,8}\b`). A
+candidate is a class byte with no word byte before it; the run of class bytes from it is
+measured by the table, and the match holds when the run is at least m long, at most n, and
+the byte after it is not a word byte (else the run cannot match from any later start
+either: the search resumes after it). Behind a byte-set prefilter the candidates of 32
+positions are found at once from 48 loaded bytes: class bytes, minus those after a word
+byte, ANDed with the class mask shifted by 1 to min(m, 16) - 1 (a run of m needs m class
+bytes), so most windows have no candidate. Unicode `\b` keeps this shape where the class is ASCII: a non-ASCII byte after the
+run is then checked by the Unicode word test.
 
 Unicode class runs: a Unicode class repeated greedily with a minimum of 1 to 3 (`\w+`,
 `\p{L}+`, `\s+`, `\S+`) whose members are dense in text (it has ASCII letters or the space)

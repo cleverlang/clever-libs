@@ -1,0 +1,719 @@
+package regex
+
+// PCRE syntax (compile flag AF_PCRE, 128): look-ahead and look-behind (?=..) (?!..) (?<=..)
+// (?<!..), back-references \1 \g{1} \g{-1} \k<name>, atomic groups (?>..), possessive
+// repetitions x*+ x++ x?+ x{m,n}+, and \K. Everything else keeps Rust regex's syntax and
+// meaning. A pattern with none of these compiles to the ordinary program (same answers,
+// same guarantees); one with any of them compiles to two parts:
+//
+//  - an ordinary program for a regular over-approximation of the pattern (relaxTree): every
+//    match of the pattern starts where one of it starts. Its search (prefilters, Teddy,
+//    the lazy DFAs, reverse inner) finds the candidate starts; and
+//  - a forward NFA of the pattern itself, with the PCRE states below, that a backtracking
+//    search (pcreAttempt) runs anchored at each candidate, in priority order (Perl's
+//    leftmost-first semantics), with a budget of PCRE_BUDGET steps per candidate and a
+//    stack in the workspace: past either, the search returns E_BACKTRACK, never a wrong
+//    answer and never an unbounded run.
+//
+// Over-approximation: a look-around becomes the empty string, an atomic group its body, \K
+// the empty string, a back-reference to group k a copy of group k's (relaxed) body when
+// that group closes before it and the reference is case-sensitive (the text it matches was
+// matched by that body), else (?s-u:.)*? ((?s:.)*? in UTF-8 mode). A positive look-ahead last in the top-level
+// concatenation is consumed instead (the pattern's match then ends where the look-ahead's
+// starts: the candidates are far fewer), and so is a fixed-length positive look-behind first
+// in it, whose length L the backtracking attempt then starts after the candidate (H_PCLEAD).
+//
+// Differences from PCRE2 (README.md): the syntax and classes are Rust regex's (\w, \d, \s,
+// \b Unicode in Unicode mode, as PCRE2 with UCP); a case-insensitive back-reference folds
+// ASCII letters only; look-behinds may be variable-length up to 255 bytes (PCRE2 10.43's
+// rule); \K is refused inside look-arounds (PCRE2's default); \0 and octal escapes are not
+// accepted; an iteration of an unbounded repetition that matches the empty string ends the
+// repetition (PCRE's rule); a repeated group that matches only the empty string repeats
+// as written once the pattern has a PCRE construct (Rust's syntax repeats it at most once);
+// a quantifier on a look-around, which PCRE2 refuses, is accepted.
+
+inline fun isPcre(p: &Bytes): Bool = slot(p, SL_PCRE) != 0u64
+
+// ---------------------------------------------------------------- parsing
+
+// \N... (the cursor on the first digit): a back-reference to group N.
+fun pcreBackrefNumber(p: &mut Bytes, pat: &Bytes): U64 {
+  var v = 0u64
+  var fuel = pat.len
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val c = at(pat, pos(p))
+    if (!isDigit(c)) { break }
+    if (v < 0x100000u64) { v = v *% 10u64 +% (c -% 48u64) }
+    bump(p, pat)
+  }
+  if (v == 0u64 || v >= MAX_GROUPS) { return rxErr(E_BACKREF) }
+  esc(ESC_PCRE, v)
+}
+
+// \g{N} \g{-N} \gN \g-N \g{name} \k<name> \k'name' \k{name} (the cursor on g or k).
+fun pcreBackrefNamed(p: &mut Bytes, pat: &Bytes, g: U64): U64 {
+  if (!bump(p, pat)) { return rxErr(E_BACKREF) }
+  val open = at(pat, pos(p))
+  var close = EOF
+  if (open == CH_LBRACE) { close = CH_RBRACE }
+  else if (g == 107u64 && open == CH_LT) { close = CH_GT }
+  else if (g == 107u64 && open == 39u64) { close = 39u64 }
+  else if (g == 103u64 && (isDigit(open) || open == CH_MINUS)) { close = EOF }
+  else { return rxErr(E_BACKREF) }
+  if (close != EOF && !bump(p, pat)) { return rxErr(E_BACKREF) }
+  val start = pos(p)
+  // a number (only after \g), relative when it starts with -
+  val neg = at(pat, start) == CH_MINUS
+  if (g == 103u64 && (neg || isDigit(at(pat, start)))) {
+    if (neg) { bump(p, pat) }
+    var v = 0u64
+    var n = 0u64
+    var fuel = pat.len
+    while (fuel > 0u64) decreases (fuel) {
+      fuel = fuel - 1u64
+      val c = at(pat, pos(p))
+      if (!isDigit(c)) { break }
+      if (v < 0x100000u64) { v = v *% 10u64 +% (c -% 48u64) }
+      n = n +% 1u64
+      bump(p, pat)
+    }
+    if (n == 0u64) { return rxErr(E_BACKREF) }
+    if (close != EOF) {
+      if (at(pat, pos(p)) != close) { return rxErr(E_BACKREF) }
+      bump(p, pat)
+    }
+    // \g{-1}: the group opened last
+    val opened = slot(p, SL_NCAP)
+    val idx = if (neg) { if (v == 0u64 || v > opened) { 0u64 } else { opened - v + 1u64 } } else { v }
+    if (idx == 0u64 || idx >= MAX_GROUPS) { return rxErr(E_BACKREF) }
+    return esc(ESC_PCRE, idx)
+  }
+  if (close == EOF) { return rxErr(E_BACKREF) }
+  // a name: the group of that name opened before
+  var fuel = pat.len
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val c = at(pat, pos(p))
+    if (c == close || c == EOF) { break }
+    bump(p, pat)
+  }
+  val end = pos(p)
+  if (at(pat, end) != close || end <= start) { return rxErr(E_BACKREF) }
+  bump(p, pat)
+  val len = end - start
+  val nn = slot(p, SL_NNAMES)
+  var k = 0u64
+  while (k < nn && k < MAX_GROUPS) decreases (MAX_GROUPS - k) {
+    val o = rd32(p, S_NAMES +% k *% 8u64)
+    val w = rd32(p, S_NAMES +% k *% 8u64 +% 4u64)
+    if ((w & 0xFFFFu64) == len) {
+      var same = true
+      for (j in 0u64 until len) { if (at(pat, o +% j) != at(pat, start +% j)) { same = false } }
+      if (same) { return esc(ESC_PCRE, w >> 16) }
+    }
+    k = k + 1u64
+  }
+  rxErr(E_BACKREF)
+}
+
+// The node of a PCRE escape: \K, or a back-reference.
+fun pcreEscNode(p: &mut Bytes, v: U64): U64 {
+  if (v == ESC_KEEP) {
+    if (slot(p, SL_LADEPTH) > 0u64) { return rxErr(E_LOOKAROUND) }
+    setSlot(p, SL_NPCRE, slot(p, SL_NPCRE) +% 1u64)
+    return newNode(p, H_KEEP, false, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+  }
+  if (v > slot(p, SL_MAXREF)) { setSlot(p, SL_MAXREF, v) }
+  setSlot(p, SL_NPCRE, slot(p, SL_NPCRE) +% 1u64)
+  newNode(p, H_BACKREF, false, v, if ((flags(p) & FL_I) != 0u64) { 1u64 } else { 0u64 }, 0u64, 0u64, NONE32, 0u64)
+}
+
+// An atomic group around n.
+fun newAtomic(p: &mut Bytes, n: U64): U64 {
+  setSlot(p, SL_NPCRE, slot(p, SL_NPCRE) +% 1u64)
+  val a = newNode(p, H_ATOMIC, false, 0u64, 0u64, n, hMin(p, n), hMax(p, n), hDepth(p, n) +% 1u64)
+  if (!isErr(a)) { hSetAnch(p, a, hAnch(p, n)) }
+  a
+}
+
+// `(?=` `(?!` `(?<=` `(?<!` `(?>` at ps (after the `(`): a group whose close builds the node.
+fun pcreOpenGroup(p: &mut Bytes, pat: &Bytes, ps: U64): U64 {
+  val c1 = at(pat, ps +% 1u64)
+  val c2 = at(pat, ps +% 2u64)
+  var kind = 4u64
+  var len = 2u64
+  if (c1 == CH_EQ) { kind = 0u64 }
+  else if (c1 == CH_BANG) { kind = 1u64 }
+  else if (c1 == CH_LT) {
+    kind = if (c2 == CH_EQ) { 2u64 } else { 3u64 }
+    len = 3u64
+  }
+  setPos(p, ps +% len)
+  val r = pushGroup(p, 0u64, flags(p))
+  if (isErr(r)) { return r }
+  val g = slot(p, SL_GTOP)
+  if (g == 0u64) { return rxErr(E_PROGRAM) }
+  wr32(p, gAt(g - 1u64) +% 16u64, kind +% 1u64)
+  if (kind < 4u64) { setSlot(p, SL_LADEPTH, slot(p, SL_LADEPTH) +% 1u64) }
+  0u64
+}
+
+// `)` of such a group (special: its kind + 1): its node.
+fun pcreCloseGroup(p: &mut Bytes, special: U64, body: U64, topAlt: Bool): U64 {
+  val kind = special -% 1u64
+  if (kind >= 4u64) { return newAtomic(p, body) }
+  val d = slot(p, SL_LADEPTH)
+  setSlot(p, SL_LADEPTH, if (d > 0u64) { d - 1u64 } else { 0u64 })
+  // a look-behind is tried from each start 0..255 bytes back: bounded
+  if (kind >= 2u64 && (hMax(p, body) == NONE32 || hMax(p, body) > 255u64 || hMin(p, body) == NONE32)) { return rxErr(E_LOOKAROUND) }
+  // (only the look-behind's own branches: a group inside, (?<=(?:a|bc)), is one branch
+  // tried from its farthest start, each of its alternatives there in turn)
+  if (kind >= 2u64 && topAlt && hKind(p, body) == H_ALT && hMin(p, body) != hMax(p, body)) { return pcreSplitBehind(p, kind, body) }
+  setSlot(p, SL_NPCRE, slot(p, SL_NPCRE) +% 1u64)
+  newNode(p, H_LOOKAROUND, false, kind, 0u64, body, 0u64, 0u64, hDepth(p, body) +% 1u64)
+}
+
+// A look-behind whose own branches have different lengths, as PCRE2 runs it: each branch in
+// turn, each from its farthest start: (?<=a|bc) as (?>(?<=a)|(?<=bc)), (?<!a|bc) as
+// (?<!a)(?<!bc).
+fun pcreSplitBehind(p: &mut Bytes, kind: U64, body: U64): U64 {
+  val cnt = hB(p, body)
+  if (cnt > 256u64) { return rxErr(E_TOO_BIG) }
+  val d = hDepth(p, body) +% 2u64
+  var i = 0u64
+  while (i < cnt) decreases (cnt - i) {
+    val b = hChild(p, body, i)
+    setSlot(p, SL_NPCRE, slot(p, SL_NPCRE) +% 1u64)
+    val n = newNode(p, H_LOOKAROUND, false, kind, 0u64, b, 0u64, 0u64, d)
+    if (isErr(n)) { return n }
+    wr32(p, S_LIT +% i *% 4u64, n)
+    i = i + 1u64
+  }
+  val first = slot(p, SL_NLIST)
+  for (j in 0u64 until cnt) { if (!listPush(p, rd32(p, S_LIT +% j *% 4u64))) { return rxErr(E_TOO_BIG) } }
+  if (kind == 3u64) {
+    val c = newNode(p, H_CAT, false, first, cnt, 0u64, 0u64, 0u64, d)
+    return c
+  }
+  val a = newNode(p, H_ALT, false, first, cnt, 0u64, 0u64, 0u64, d)
+  if (isErr(a)) { return a }
+  newAtomic(p, a)
+}
+
+// ---------------------------------------------------------------- the over-approximation
+
+// relaxTree's map, node -> its relaxed node (S_ISTK, free once parsed), its work stack
+// (S_BSTK) and the relaxed body of each group (S_CFRM, free until the NFAs are built).
+// A mapped node carries RX_LOOKS when its subtree has an assertion (^ $ \b .., a
+// look-around): a copy of such a group's body is no over-approximation of its text
+// elsewhere (the assertion would be checked again there), so a back-reference to it is
+// (?s-u:.)*?.
+const RX_LOOKS: U64 = 0x80000000u64
+inline fun rxMapAt(n: U64): U64 = S_ISTK +% (n & 0xFFFFu64) *% 4u64
+inline fun rxStkAt(i: U64): U64 = S_BSTK +% (i & 0xFFFFu64) *% 4u64
+inline fun rxGrpAt(g: U64): U64 = S_CFRM +% (g & 0xFFFu64) *% 4u64
+
+// The children of n in the tree (0 for leaves), and the i-th.
+fun rxChildren(p: &Bytes, n: U64): U64 {
+  val k = hKind(p, n)
+  if (k == H_CAT || k == H_ALT) { hB(p, n) }
+  else if (k == H_REP || k == H_CAP || k == H_LOOKAROUND || k == H_ATOMIC) { 1u64 }
+  else { 0u64 }
+}
+fun rxChild(p: &Bytes, n: U64, i: U64): U64 {
+  val k = hKind(p, n)
+  if (k == H_CAT || k == H_ALT) { hChild(p, n, i) } else { hC(p, n) }
+}
+inline fun rxMapped(p: &Bytes, n: U64): U64 = rd32(p, rxMapAt(n)) & ~RX_LOOKS
+inline fun rxLooks(p: &Bytes, n: U64): Bool = (rd32(p, rxMapAt(n)) & RX_LOOKS) != 0u64 && rd32(p, rxMapAt(n)) != NONE32
+
+// (?s-u:.)*?, made once (in slot SL_PREGS until the NFA build resets it); in UTF-8 mode
+// (?s:.)*?, as a capture there is whole scalar values (and a program there must not match
+// invalid UTF-8).
+fun rxAnyLazy(p: &mut Bytes): U64 {
+  val have = slot(p, SL_PREGS)
+  if (have != 0u64) { return have - 1u64 }
+  var c = 0u64
+  if (isUtf8Mode(p)) { c = cachedUClass(p, 7u64) }
+  else {
+    val bm = newBitmap(p)
+    if (isErr(bm)) { return bm }
+    bmAddRange(p, bmAt(bm), 0u64, 255u64)
+    c = newClass(p, bm, 0u64)
+  }
+  if (isErr(c)) { return c }
+  val r = newRep(p, c, 0u64, NONE32, false, 1u64)
+  if (isErr(r)) { return r }
+  setSlot(p, SL_PREGS, r +% 1u64)
+  r
+}
+
+// A concatenation of the nodes in the list area from `first` (cnt of them), empty ones
+// dropped (and their lengths and \A \z anchoring as the parser computes them).
+fun rxCat(p: &mut Bytes, items: U64, cnt: U64, depth: U64): U64 {
+  // items: S_LIT scratch, U32 each
+  var real = 0u64
+  var last = 0u64
+  for (i in 0u64 until cnt) {
+    val c = rd32(p, items +% i *% 4u64)
+    if (hKind(p, c) != H_EMPTY) { real = real + 1u64; last = c }
+  }
+  if (real == 0u64) { return newEmpty(p, depth) }
+  if (real == 1u64) { return last }
+  val first = slot(p, SL_NLIST)
+  var mn = 0u64
+  var mx = 0u64
+  for (i in 0u64 until cnt) {
+    val c = rd32(p, items +% i *% 4u64)
+    if (hKind(p, c) != H_EMPTY) {
+      if (!listPush(p, c)) { return rxErr(E_TOO_BIG) }
+      mn = lenAddMin(mn, hMin(p, c))
+      mx = lenAddMax(mx, hMax(p, c))
+    }
+  }
+  val n = newNode(p, H_CAT, false, first, real, 0u64, mn, mx, depth)
+  if (!isErr(n)) { hSetAnch(p, n, catAnch(p, n)) }
+  n
+}
+
+// An alternation of the relaxed children of alternation n.
+fun rxAlt(p: &mut Bytes, n: U64): U64 {
+  val cnt = hB(p, n)
+  val first = slot(p, SL_NLIST)
+  var mn = NONE32
+  var mx = 0u64
+  var poisonMin = false
+  var poisonMax = false
+  var i = 0u64
+  while (i < cnt) decreases (cnt - i) {
+    val c = rxMapped(p, hChild(p, n, i))
+    if (!listPush(p, c)) { return rxErr(E_TOO_BIG) }
+    val a = hMin(p, c)
+    val b = hMax(p, c)
+    if (a == NONE32) { poisonMin = true } else if (a < mn) { mn = a }
+    if (b == NONE32) { poisonMax = true } else if (b > mx) { mx = b }
+    i = i + 1u64
+  }
+  val r = newNode(p, H_ALT, false, first, cnt, 0u64, if (poisonMin) { NONE32 } else { mn },
+    if (poisonMax) { NONE32 } else { mx }, hDepth(p, n))
+  if (isErr(r)) { return r }
+  var a = 3u64
+  var j = 0u64
+  while (j < cnt) decreases (cnt - j) {
+    a = a & hAnch(p, hChild(p, r, j))
+    j = j + 1u64
+  }
+  hSetAnch(p, r, a)
+  r
+}
+
+// The relaxed node of n, its children's relaxed nodes known.
+fun rxNode(p: &mut Bytes, n: U64): U64 {
+  val k = hKind(p, n)
+  val d = hDepth(p, n)
+  if (k == H_KEEP || k == H_LOOKAROUND) { return newEmpty(p, d) }
+  if (k == H_BACKREF) {
+    val g = rd32(p, rxGrpAt(hA(p, n)))
+    if (hB(p, n) == 0u64 && hA(p, n) < MAX_GROUPS && g != NONE32 && (g & RX_LOOKS) == 0u64) { return g }
+    return rxAnyLazy(p)
+  }
+  if (k == H_ATOMIC) { return rxMapped(p, hC(p, n)) }
+  if (k == H_CAP) {
+    val c = rxMapped(p, hC(p, n))
+    if (hA(p, n) < MAX_GROUPS) { wr32(p, rxGrpAt(hA(p, n)), c | (if (rxLooks(p, hC(p, n))) { RX_LOOKS } else { 0u64 })) }
+    return if (c == hC(p, n)) { n } else { newCap(p, hA(p, n), c) }
+  }
+  if (k == H_REP) {
+    val c = rxMapped(p, hC(p, n))
+    return if (c == hC(p, n)) { n } else { newRep(p, c, hA(p, n), hB(p, n), hGreedy(p, n), d) }
+  }
+  if (k == H_CAT || k == H_ALT) {
+    val cnt = hB(p, n)
+    var same = true
+    var i = 0u64
+    while (i < cnt) decreases (cnt - i) {
+      if (rxMapped(p, hChild(p, n, i)) != hChild(p, n, i)) { same = false }
+      i = i + 1u64
+    }
+    if (same) { return n }
+    if (k == H_ALT) { return rxAlt(p, n) }
+    if (cnt > S_LIT_SIZE / 4u64) { return rxErr(E_TOO_BIG) }
+    for (j in 0u64 until cnt) { wr32(p, S_LIT +% j *% 4u64, rxMapped(p, hChild(p, n, j))) }
+    return rxCat(p, S_LIT, cnt, d)
+  }
+  n
+}
+
+// The over-approximation of the tree at root (see above): (its root, the look-behind lead
+// L), or an error in the first.
+fun relaxTree(p: &mut Bytes, root: U64): (U64, U64) {
+  val n0 = slot(p, SL_NHIR)
+  if (n0 > MAX_HIR || n0 > 0x10000u64) { return (rxErr(E_TOO_BIG), 0u64) }
+  setSlot(p, SL_PREGS, 0u64)
+  fillBytes(p, S_ISTK, n0 *% 4u64, 0xFFu8)
+  fillBytes(p, S_CFRM, MAX_GROUPS *% 4u64, 0xFFu8)
+  // post-order, children in their order (a group before the back-references after it)
+  wr32(p, rxStkAt(0u64), root)
+  var sp = 1u64
+  var fuel = n0 *% 3u64 +% 8u64
+  while (sp > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val n = rd32(p, rxStkAt(sp - 1u64))
+    if (n >= n0) { return (rxErr(E_PROGRAM), 0u64) }
+    if (rd32(p, rxMapAt(n)) != NONE32) { sp = sp - 1u64 }
+    else {
+      val cnt = rxChildren(p, n)
+      var pending = 0u64
+      var i = cnt
+      while (i > 0u64) decreases (i) {
+        i = i - 1u64
+        val c = rxChild(p, n, i)
+        if (c < n0 && rd32(p, rxMapAt(c)) == NONE32) {
+          if (sp >= MAX_HIR) { return (rxErr(E_TOO_BIG), 0u64) }
+          wr32(p, rxStkAt(sp), c)
+          sp = sp + 1u64
+          pending = pending +% 1u64
+        }
+      }
+      if (pending == 0u64) {
+        val r = rxNode(p, n)
+        if (isErr(r)) { return (r, 0u64) }
+        // does the subtree assert something?
+        var looks = hKind(p, n) == H_LOOK || hKind(p, n) == H_LOOKAROUND
+        var j = 0u64
+        while (j < cnt) decreases (cnt - j) {
+          if (rxLooks(p, rxChild(p, n, j))) { looks = true }
+          j = j + 1u64
+        }
+        wr32(p, rxMapAt(n), (r & 0xFFFFu64) | (if (looks) { RX_LOOKS } else { 0u64 }))
+        sp = sp - 1u64
+      }
+    }
+  }
+  if (sp != 0u64 || rd32(p, rxMapAt(root)) == NONE32) { return (rxErr(E_TOO_BIG), 0u64) }
+  // the top-level concatenation: a fixed-length look-behind first, a look-ahead last
+  if (hKind(p, root) != H_CAT) { return (rxMapped(p, root), 0u64) }
+  val cnt = hB(p, root)
+  if (cnt < 2u64 || cnt > S_LIT_SIZE / 4u64 - 2u64) { return (rxMapped(p, root), 0u64) }
+  val f = hChild(p, root, 0u64)
+  val l = hChild(p, root, cnt - 1u64)
+  val lb = hKind(p, f) == H_LOOKAROUND && hA(p, f) == 2u64 && hMin(p, hC(p, f)) == hMax(p, hC(p, f)) && hMin(p, hC(p, f)) <= 255u64
+  val la = hKind(p, l) == H_LOOKAROUND && hA(p, l) == 0u64
+  if (!lb && !la) { return (rxMapped(p, root), 0u64) }
+  var k = 0u64
+  for (i in 0u64 until cnt) {
+    val c = hChild(p, root, i)
+    val r = if ((i == 0u64 && lb) || (i == cnt - 1u64 && la)) { rxMapped(p, hC(p, c)) } else { rxMapped(p, c) }
+    wr32(p, S_LIT +% k *% 4u64, r)
+    k = k + 1u64
+  }
+  val top = rxCat(p, S_LIT, k, hDepth(p, root))
+  (top, if (lb) { hMin(p, hC(p, f)) } else { 0u64 })
+}
+
+// ---------------------------------------------------------------- the PCRE section
+
+// At H_PCOFF (8-aligned): a header of PC_HDR bytes, then the NFA's states and its pool.
+//   +0 PC_MAGIC  +4 states  +8 anchored start  +12 pool entries  +16 loop registers
+//   +20 the look-behind lead L (relaxTree)
+const PC_MAGIC: U64 = 0x45524350u64     // "PCRE"
+const PC_HDR: U64 = 32u64
+const PC_MAXREGS: U64 = 4096u64
+// steps of one anchored attempt (PCRE2's default match limit)
+const PCRE_BUDGET: U64 = 10000000u64
+
+// Builds the PCRE section of the tree at root (parsed with its PCRE nodes) after `used`:
+// the program's new length, or an error. Also marks the program PR_PCRE and gives it the
+// tree's groups.
+fun buildPcreSection(p: &mut Bytes, root: U64, used: U64, lead: U64): U64 {
+  val off = (used +% 7u64) & ~7u64
+  // the NFA is written as it is built: all of it must stay below the compile scratch
+  if (off > S_BASE || S_BASE - off < PC_HDR + MAX_NFA * NFA_STATE + UPOOL_CAP * POOL_ENTRY) { return rxErr(E_TOO_BIG) }
+  u8Forget(p)
+  setSlot(p, SL_PNFA, 1u64)
+  setSlot(p, SL_PREGS, 0u64)
+  val (n, a, u, looks) = buildNfa(p, root, off + PC_HDR, false)
+  setSlot(p, SL_PNFA, 0u64)
+  if (isErr(n)) { return n }
+  val pool = slot(p, SL_NPOOL)
+  val regs = slot(p, SL_PREGS)
+  if (n == 0u64 || n > MAX_NFA || pool > UPOOL_CAP || regs > PC_MAXREGS || a >= n) { return rxErr(E_TOO_BIG) }
+  val ngroups = slot(p, SL_MAXCAP) +% 1u64
+  if (ngroups > MAX_GROUPS) { return rxErr(E_TOO_BIG) }
+  wr32(p, off, PC_MAGIC)
+  wr32(p, off +% 4u64, n)
+  wr32(p, off +% 8u64, a)
+  wr32(p, off +% 12u64, pool)
+  wr32(p, off +% 16u64, regs)
+  wr32(p, off +% 20u64, lead)
+  wr32(p, off +% 24u64, 0u64)
+  wr32(p, off +% 28u64, 0u64)
+  wr32(p, H_PCOFF, off)
+  wr32(p, H_PROPS, ph(p, H_PROPS) | PR_PCRE)
+  wr32(p, H_NGROUPS, ngroups)
+  wr32(p, H_SLOTS, ngroups *% 2u64)
+  off + PC_HDR + n * NFA_STATE + pool * POOL_ENTRY
+}
+
+// Is the PCRE section of a program (used bytes) inside it and consistent?
+fun pcreSectionOk(prog: &Bytes, used: U64): Bool {
+  val off = ph(prog, H_PCOFF)
+  if (off > used || used - off < PC_HDR || rd32(prog, off) != PC_MAGIC) { return false }
+  val n = rd32(prog, off +% 4u64)
+  val pool = rd32(prog, off +% 12u64)
+  if (n == 0u64 || n > MAX_NFA || pool > UPOOL_CAP || rd32(prog, off +% 8u64) >= n) { return false }
+  if (rd32(prog, off +% 16u64) > PC_MAXREGS || rd32(prog, off +% 20u64) > 255u64) { return false }
+  n * NFA_STATE + pool * POOL_ENTRY <= used - off - PC_HDR
+}
+
+// ---------------------------------------------------------------- the backtracker
+
+// It runs in the workspace scratch of the lazy DFAs' determinization (free once the
+// candidate is found): at W_SS1 its variables, U64 each (NONE64 unset): the slots (H_SLOTS
+// of them), the start of each group being matched (a group's slots change when it closes,
+// as in PCRE: inside its own repetition \1 is the last iteration's text), and the loop
+// registers; then the stack up to W_PIKE, frames of 16 bytes:
+//   a choice   (state, position)
+//   a restore  (PF_RESTORE | variable, its old value)
+//   a barrier  (PF_BARRIER | kind << 32 | the state after the group, position | the
+//               previous barrier's index + 1 << 48): a K_SUB's entry
+// A K_SUBEND finds its K_SUB's barrier through the current barrier index. Leaving a
+// look-ahead, look-behind or atomic group drops the choices its body left (so the group is
+// never re-entered) but keeps the restores, which undo its captures if the search
+// backtracks past it; a negative look-around whose body matched undoes them at once and
+// fails; one whose body failed (its barrier popped) goes on after it.
+
+const PF_RESTORE: U64 = 0x8000000000000000u64
+const PF_BARRIER: U64 = 0x4000000000000000u64
+const PC_POS: U64 = 0xFFFFFFFFFFFFu64       // positions below 2^48
+const PC_FRAMES_MAX: U64 = 0xFFF0u64
+
+inline fun pcFrame(i: U64, stk: U64): U64 = stk +% (i & 0xFFFFu64) *% 16u64
+
+// One anchored attempt at `start`: (1, end) on a match (its slots at W_SS1), (0, 0) when
+// none starts there, (2, 0) past the step budget or the stack.
+fun pcreAttempt(ws: &mut Bytes, prog: &Bytes, hay: &Bytes, start: U64): (U64, U64) {
+  val off = ph(prog, H_PCOFF)
+  val n = rd32(prog, off +% 4u64)
+  val base = off +% PC_HDR
+  val pool = base +% n *% NFA_STATE
+  val boff = ph(prog, H_BOFF)
+  val ns = ph(prog, H_SLOTS)
+  val ng = ns / 2u64
+  val nv = ns +% ng +% rd32(prog, off +% 16u64)
+  if (ws.len < W_PIKE || nv > 4u64 * MAX_GROUPS || hay.len > PC_POS || start > hay.len) { return (2u64, 0u64) }
+  val vars = W_SS1
+  val stk = (vars +% nv *% 8u64 +% 15u64) & ~15u64
+  val room = (W_PIKE - stk) / 16u64
+  val cap = if (room > PC_FRAMES_MAX) { PC_FRAMES_MAX } else { room }
+  fillBytes(ws, vars, nv *% 8u64, 0xFFu8)
+  var sid = rd32(prog, off +% 8u64)
+  var at = start
+  var sp = 0u64
+  var bar = 0u64
+  var running = true
+  var fuel = PCRE_BUDGET
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (!running) {
+      // backtrack: the top frame
+      if (sp == 0u64) { return (0u64, 0u64) }
+      sp = sp - 1u64
+      val w0 = rd64(ws, pcFrame(sp, stk))
+      val w1 = rd64(ws, pcFrame(sp, stk) +% 8u64)
+      if ((w0 & PF_RESTORE) != 0u64) { wr64(ws, vars +% (w0 & 0xFFFFu64) *% 8u64, w1) }
+      else if ((w0 & PF_BARRIER) != 0u64) {
+        // the group's body failed
+        bar = w1 >> 48
+        val sk = (w0 >> 32) & 7u64
+        if (sk == 1u64 || sk == 3u64) {
+          sid = w0 & 0xFFFFFFFFu64
+          at = w1 & PC_POS
+          running = true
+        }
+      } else {
+        sid = w0 & 0xFFFFFFFFu64
+        at = w1
+        running = true
+      }
+    } else if (sid >= n || at > hay.len) { running = false }
+    else {
+      val sa = base +% sid *% NFA_STATE
+      val k = rd8(prog, sa)
+      val next = rd32(prog, sa +% 4u64)
+      val arg = rd32(prog, sa +% 8u64)
+      if (isByteState(k)) {
+        if (at >= hay.len) { running = false }
+        else {
+          val nx = nfaNext(prog, sa, boff, pool, hay[at].toU64())
+          if (nx == NONE32) { running = false } else { sid = nx; at = at + 1u64 }
+        }
+      } else if (k == K_UNION) {
+        if (sp >= cap) { return (2u64, 0u64) }
+        wr64(ws, pcFrame(sp, stk), arg)
+        wr64(ws, pcFrame(sp, stk) +% 8u64, at)
+        sp = sp + 1u64
+        sid = next
+      } else if (k == K_EMPTY) { sid = next }
+      else if (k == K_LOOK) {
+        if (lookHolds(hay, at, rd8(prog, sa +% 1u64))) { sid = next } else { running = false }
+      } else if (k == K_CAP || k == K_KEEP || k == K_MARK) {
+        // variables set (a group's start: its pending start; its end: both its slots, the
+        // start from the pending one), their old values restored on backtracking
+        val closing = k == K_CAP && (arg & 1u64) != 0u64
+        val v = if (k == K_CAP) { if (closing) { arg -% 1u64 } else { ns +% arg / 2u64 } }
+          else if (k == K_KEEP) { ns } else { ns +% ng +% arg }
+        if (v < nv && arg < 0xFFFFu64) {
+          if (sp +% 2u64 > cap) { return (2u64, 0u64) }
+          wr64(ws, pcFrame(sp, stk), PF_RESTORE | v)
+          wr64(ws, pcFrame(sp, stk) +% 8u64, rd64(ws, vars +% v *% 8u64))
+          sp = sp +% 1u64
+          if (closing) {
+            wr64(ws, pcFrame(sp, stk), PF_RESTORE | arg)
+            wr64(ws, pcFrame(sp, stk) +% 8u64, rd64(ws, vars +% arg *% 8u64))
+            sp = sp +% 1u64
+            wr64(ws, vars +% v *% 8u64, rd64(ws, vars +% (ns +% arg / 2u64) *% 8u64))
+            wr64(ws, vars +% arg *% 8u64, at)
+          } else { wr64(ws, vars +% v *% 8u64, at) }
+        }
+        sid = next
+      } else if (k == K_CHECK) {
+        val v = ns +% ng +% rd32(prog, sa +% 12u64)
+        sid = if (v < nv && rd64(ws, vars +% v *% 8u64) == at) { arg } else { next }
+      } else if (k == K_MATCH) {
+        return (1u64, at)
+      } else if (k == K_BACKREF) {
+        val g = arg *% 2u64
+        val s = if (g +% 1u64 < ns) { rd64(ws, vars +% g *% 8u64) } else { NONE64 }
+        val e = if (g +% 1u64 < ns) { rd64(ws, vars +% (g +% 1u64) *% 8u64) } else { NONE64 }
+        if (s == NONE64 || e == NONE64 || e < s || e > hay.len || hay.len - at < e - s) { running = false }
+        else if (sameText(hay, s, at, e - s, (rd8(prog, sa +% 1u64) & 1u64) != 0u64)) {
+          at = at + (e - s)
+          sid = next
+        } else { running = false }
+      } else if (k == K_SUB) {
+        val sk = rd8(prog, sa +% 1u64) & 7u64
+        if (sp >= cap || bar > 0xFFFFu64) { return (2u64, 0u64) }
+        wr64(ws, pcFrame(sp, stk), PF_BARRIER | (sk << 32) | next)
+        wr64(ws, pcFrame(sp, stk) +% 8u64, at | (bar << 48))
+        sp = sp + 1u64
+        bar = sp
+        if (sk == 2u64 || sk == 3u64) {
+          // a look-behind: its body from each start mn..mx bytes back, the nearest first
+          val mn = rd16(prog, sa +% 12u64)
+          val mx = rd16(prog, sa +% 14u64)
+          if (at < mn) {
+            // no start: as if the body failed
+            sp = sp - 1u64
+            bar = rd64(ws, pcFrame(sp, stk) +% 8u64) >> 48
+            if (sk == 3u64) { sid = next } else { running = false }
+          } else {
+            // (PCRE2's order: the farthest start first)
+            val hi = if (mx > at) { at } else { mx }
+            var l = mn
+            while (l < hi) decreases (hi - l) {
+              if (sp >= cap) { return (2u64, 0u64) }
+              wr64(ws, pcFrame(sp, stk), arg)
+              wr64(ws, pcFrame(sp, stk) +% 8u64, at -% l)
+              sp = sp + 1u64
+              l = l + 1u64
+            }
+            sid = arg
+            at = at -% hi
+          }
+        } else { sid = arg }
+      } else if (k == K_SUBEND) {
+        if (bar == 0u64 || bar > sp) { return (2u64, 0u64) }
+        val bi = bar - 1u64
+        val b0 = rd64(ws, pcFrame(bi, stk))
+        val b1 = rd64(ws, pcFrame(bi, stk) +% 8u64)
+        val sk = (b0 >> 32) & 7u64
+        val saved = b1 & PC_POS
+        if ((sk == 2u64 || sk == 3u64) && at != saved) { running = false }
+        else if (sk == 1u64 || sk == 3u64) {
+          // a negative look-around's body matched: undo its captures, and fail
+          while (sp > bi + 1u64) decreases (sp) {
+            sp = sp - 1u64
+            val w0 = rd64(ws, pcFrame(sp, stk))
+            if ((w0 & PF_RESTORE) != 0u64) { wr64(ws, vars +% (w0 & 0xFFFFu64) *% 8u64, rd64(ws, pcFrame(sp, stk) +% 8u64)) }
+          }
+          sp = bi
+          bar = b1 >> 48
+          running = false
+        } else {
+          // done with the group: its choices dropped, its restores kept
+          var j = bi
+          var i = bi + 1u64
+          while (i < sp) decreases (sp - i) {
+            val w0 = rd64(ws, pcFrame(i, stk))
+            if ((w0 & PF_RESTORE) != 0u64) {
+              wr64(ws, pcFrame(j, stk), w0)
+              wr64(ws, pcFrame(j, stk) +% 8u64, rd64(ws, pcFrame(i, stk) +% 8u64))
+              j = j +% 1u64
+            }
+            i = i + 1u64
+          }
+          sp = j
+          bar = b1 >> 48
+          sid = b0 & 0xFFFFFFFFu64
+          if (sk != 4u64) { at = saved }
+        }
+      } else { running = false }
+    }
+  }
+  (2u64, 0u64)
+}
+
+// Does hay[at, at + n) hold the text of hay[s, s + n) (ASCII letters folded when ci)?
+fun sameText(hay: &Bytes, s: U64, at: U64, n: U64, ci: Bool): Bool {
+  if (s > hay.len || n > hay.len - s || at > hay.len || n > hay.len - at) { return false }
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val a = hay[s + i].toU64()
+    val b = hay[at + i].toU64()
+    if (a != b) {
+      if (!ci || !isAsciiLetter(a) || (a | 32u64) != (b | 32u64)) { return false }
+    }
+    i = i + 1u64
+  }
+  true
+}
+
+// ---------------------------------------------------------------- the search
+
+// The leftmost-first match at or after `start`: (found, s, e); its slots at W_SS1. Past
+// the budget, W_PCERR is set and nothing is found.
+fun pcreFind(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) {
+  if (start > hay.len) { return (false, 0u64, 0u64) }
+  val lead = rd32(prog, ph(prog, H_PCOFF) +% 20u64)
+  // UTF-8 mode: a match starts on a character boundary (the over-approximation's may not:
+  // (?s-u:.)*? matches any bytes)
+  val utf8 = (ph(prog, H_AFLAGS) & AF_UTF8) != 0u64
+  var q = if (start >= lead) { start - lead } else { 0u64 }
+  var fuel = hay.len +% 2u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    // the leftmost start of the over-approximation from q
+    val (f, s1, e1) = findAtPlain(prog, hay, q, ws)
+    if (!f) { return (false, 0u64, 0u64) }
+    val cand = s1 +% lead
+    if (cand >= start && cand <= hay.len && (!utf8 || isCharBoundary(hay, cand))) {
+      val (st, e) = pcreAttempt(ws, prog, hay, cand)
+      if (st == 2u64) {
+        wr64(ws, W_PCERR, 1u64)
+        return (false, 0u64, 0u64)
+      }
+      if (st == 1u64) {
+        val s = rd64(ws, W_SS1)
+        return (true, if (s > e) { e } else { s }, e)
+      }
+    }
+    if (s1 >= hay.len) { return (false, 0u64, 0u64) }
+    q = s1 + 1u64
+  }
+  (false, 0u64, 0u64)
+}
+
+// Did the last search of a PCRE program hit the backtracking limit?
+inline fun pcreFailed(ws: &Bytes): Bool = rd64(ws, W_PCERR) != 0u64

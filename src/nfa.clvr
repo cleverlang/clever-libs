@@ -28,6 +28,15 @@ const K_LOOK: U64 = 6u64
 const K_MATCH: U64 = 7u64
 const K_FAIL: U64 = 8u64
 const K_SPARSE: U64 = 9u64
+// The PCRE NFA's own states (pcre.clvr; never in an ordinary program's NFAs):
+const K_SUB: U64 = 10u64      // +1 kind (0 (?=, 1 (?!, 2 (?<=, 3 (?<!, 4 (?>), +4 next (after the
+                              // group), +8 the body's start, +12 look-behinds: min, +14 max length
+const K_SUBEND: U64 = 11u64   // the end of the innermost open K_SUB's body
+const K_BACKREF: U64 = 12u64  // +1 bit 0: case-insensitive (ASCII), +4 next, +8 the group
+const K_KEEP: U64 = 13u64     // \K: +4 next
+const K_MARK: U64 = 14u64     // an unbounded repetition's iteration starts: +4 next, +8 its register
+const K_CHECK: U64 = 15u64    // ... ends: +4 next when it consumed something, +8 when not; +12
+                              // the register
 const POOL_ENTRY: U64 = 8u64
 
 const FR_NODE: U64 = 1u64
@@ -35,6 +44,7 @@ const FR_CAP_END: U64 = 2u64
 const FR_CAT: U64 = 3u64
 const FR_ALT: U64 = 4u64
 const FR_REP: U64 = 5u64
+const FR_SUB_END: U64 = 6u64
 
 // ---------------------------------------------------------------- states
 
@@ -102,7 +112,8 @@ fun patch(p: &mut Bytes, from: U64, to: U64) {
     val first = (count == 0u64) != lazy
     wr32(p, if (first) { at +% 4u64 } else { at +% 8u64 }, to)
     wr8(p, at +% 1u64, (aux & 1u64) | ((count + 1u64) << 1))
-  } else if (k == K_RANGE || k == K_CLASS || k == K_EMPTY || k == K_CAP || k == K_LOOK) {
+  } else if (k == K_RANGE || k == K_CLASS || k == K_EMPTY || k == K_CAP || k == K_LOOK ||
+             k == K_SUB || k == K_BACKREF || k == K_KEEP || k == K_MARK || k == K_CHECK) {
     wr32(p, at +% 4u64, to)
   }
 }
@@ -173,6 +184,22 @@ fun finishRep(p: &mut Bytes, node: U64, base: U64, k: U64): (U64, U64) {
     patch(p, e0, e)
     return (u, e)
   }
+  if (mx == NONE32 && slot(p, SL_PNFA) != 0u64 && hMin(p, hC(p, node)) == 0u64) {
+    // the PCRE NFA, a child that can match the empty string: an iteration that consumes
+    // nothing ends the repetition (pcreLoop)
+    if (mn <= 1u64) {
+      val (ls, le) = pcreLoop(p, greedy, s0, e0)
+      if (mn == 1u64) { return (ls, le) }
+      val q = emitUnion(p, greedy)
+      patch(p, q, ls)
+      patch(p, q, le)
+      return (q, le)
+    }
+    val (ps, pe) = chain(p, base, base +% k -% 1u64)
+    val (ls, le) = pcreLoop(p, greedy, resStart(p, base +% k -% 1u64), resEnd(p, base +% k -% 1u64))
+    patch(p, pe, ls)
+    return (ps, le)
+  }
   if (mx == NONE32) {
     if (mn == 0u64) {
       val cmin = hMin(p, hC(p, node))
@@ -224,6 +251,25 @@ fun finishRep(p: &mut Bytes, node: U64, base: U64, k: U64): (U64, U64) {
   }
   patch(p, prev, e)
   (ps, e)
+}
+
+// The PCRE NFA's unbounded loop of an iteration (s0, e0) that can match the empty string:
+// each iteration starts at a K_MARK of a new register and ends at its K_CHECK, which leaves
+// the loop when the iteration consumed nothing (PCRE's rule; the backtracker would otherwise
+// go round forever). (start, end) of the piece, x+ (the caller adds the ? of x*).
+fun pcreLoop(p: &mut Bytes, greedy: Bool, s0: U64, e0: U64): (U64, U64) {
+  val r = slot(p, SL_PREGS)
+  if (r >= PC_MAXREGS) { failCompile(p, E_TOO_BIG) }
+  setSlot(p, SL_PREGS, r +% 1u64)
+  val m = emit(p, K_MARK, 0u64, 0u64, s0, r)
+  val e = emitEmpty(p)
+  val u = emitUnion(p, greedy)
+  patch(p, u, m)
+  patch(p, u, e)
+  val c = emit(p, K_CHECK, 0u64, 0u64, u, e)
+  wr32(p, nAt(p, c) +% 12u64, r)
+  patch(p, e0, c)
+  (m, e)
 }
 
 // ---------------------------------------------------------------- the compiler
@@ -280,11 +326,34 @@ fun compileTree(p: &mut Bytes, root: U64, reverse: Bool): U64 {
         val k = repCopies(hA(p, node), hB(p, node))
         if (k > MAX_NFA) { return rxErr(E_TOO_BIG) }
         sp = pushFrame(p, sp, FR_REP, node, 0u64, rp)
+      } else if (slot(p, SL_PNFA) != 0u64 && !reverse && (kind == H_LOOKAROUND || kind == H_ATOMIC)) {
+        val s = emit(p, K_SUB, if (kind == H_ATOMIC) { 4u64 } else { hA(p, node) & 3u64 }, 0u64, NONE32, 0u64)
+        val body = hC(p, node)
+        wr16(p, nAt(p, s) +% 12u64, if (hMin(p, body) > 255u64) { 255u64 } else { hMin(p, body) })
+        wr16(p, nAt(p, s) +% 14u64, if (hMax(p, body) > 255u64) { 255u64 } else { hMax(p, body) })
+        sp = pushFrame(p, sp, FR_SUB_END, node, s, 0u64)
+        sp = pushFrame(p, sp, FR_NODE, body, 0u64, 0u64)
+      } else if (slot(p, SL_PNFA) != 0u64 && !reverse && kind == H_BACKREF) {
+        val s = emit(p, K_BACKREF, hB(p, node) & 1u64, 0u64, NONE32, hA(p, node))
+        rp = pushRes(p, rp, s, s)
+      } else if (slot(p, SL_PNFA) != 0u64 && !reverse && kind == H_KEEP) {
+        val s = emit(p, K_KEEP, 0u64, 0u64, NONE32, 0u64)
+        rp = pushRes(p, rp, s, s)
       } else {
         // H_FAIL (and anything else): never matches
         val f = emit(p, K_FAIL, 0u64, 0u64, NONE32, 0u64)
         rp = pushRes(p, rp, f, f)
       }
+    } else if (fk == FR_SUB_END) {
+      // the body compiled: it ends at a K_SUBEND; the piece is the K_SUB alone
+      if (rp == 0u64) { return rxErr(E_PROGRAM) }
+      val cs = resStart(p, rp - 1u64)
+      val ce = resEnd(p, rp - 1u64)
+      rp = rp - 1u64
+      val e = emit(p, K_SUBEND, 0u64, 0u64, NONE32, 0u64)
+      patch(p, ce, e)
+      wr32(p, nAt(p, x) +% 8u64, cs)
+      rp = pushRes(p, rp, x, x)
     } else if (fk == FR_CAP_END) {
       if (rp == 0u64) { return rxErr(E_PROGRAM) }
       val cs = resStart(p, rp - 1u64)
