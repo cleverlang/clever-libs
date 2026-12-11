@@ -1,0 +1,172 @@
+package passwd
+
+// Dictionary matching (zxcvbn's dictionary_match, reverse_dictionary_match and the dictionary
+// half of l33t_match) over the frequency lists as one trie (tools/gen.mjs, docs/DATA.md):
+//
+//   0     "ZXCV", version 1, N nodes, W offset (512), R offset, total size, longest word, words
+//   128   charmap: ASCII byte -> label 1..63 (0: in no word)
+//   256   the root's child for each label (U32; 0: none)
+//   W     N + 1 U32: first child (bits 0..17; children of v are first(v) .. first(v + 1) - 1, in
+//         label order) | label << 18 | dictionary (1..6, 0: no word ends here) << 24
+//   R     N U16: the word's rank in its list (from 1)
+//
+// zxcvbn tests every substring against every list; walking the trie from each start finds the
+// same matches (a word is in at most one list) in one pass of at most 23 steps per start.
+
+const DICT_HDR: U64 = 512u64
+const DICT_USER: U64 = 7u64        // user_inputs comes after zxcvbn's six lists
+
+// Is d a dictionary this code can read? (the header and the sizes; the contents are trusted
+// only in that a wrong one gives wrong estimates)
+fun dictOk(d: &Bytes): Bool {
+  if (d.len < DICT_HDR +% 8u64) { return false }
+  if (g32(d, 0u64) != 0x5643585au64 || g32(d, 4u64) != 1u64) { return false }
+  val n = g32(d, 8u64)
+  if (n == 0u64 || n >= 0x40000u64) { return false }
+  if (g32(d, 12u64) != DICT_HDR || g32(d, 16u64) != DICT_HDR +% 4u64 *% (n +% 1u64)) { return false }
+  g32(d, 16u64) +% 2u64 *% n <= d.len
+}
+
+inline fun nodeW(d: &Bytes, v: U64): U64 = g32(d, DICT_HDR +% 4u64 *% (v & 0x3ffffu64))
+inline fun nodeRank(d: &Bytes, rOff: U64, v: U64): U64 = g16(d, rOff +% 2u64 *% (v & 0x3ffffu64))
+
+// the child of node v along label lab (1..63), or 0
+fun child(d: &Bytes, v: U64, lab: U64): U64 {
+  if (v == 0u64) { return g32(d, 256u64 +% 4u64 *% (lab & 63u64)) & 0x3ffffu64 }
+  val lo = nodeW(d, v) & 0x3ffffu64
+  var hi = nodeW(d, v +% 1u64) & 0x3ffffu64
+  if (hi > lo +% 64u64) { hi = lo +% 64u64 }
+  var r = 0u64
+  for (c in lo until hi) {
+    val l = (nodeW(d, c) >> 18) & 63u64
+    if (l >= lab) {
+      if (l == lab) { r = c }
+      break
+    }
+  }
+  r
+}
+
+// The unit of the string being analysed at q as matched against the lists: its lower case,
+// with mode 1 reading the string reversed and mode 2 applying the l33t table (lo, hi).
+inline fun dictUnit(ws: &Bytes, n: U64, q: U64, mode: U64, lo: U64, hi: U64): U64 {
+  if (mode == 1u64) { return sr(ws, q) }
+  val c = sl(ws, q)
+  if (mode == 2u64) {
+    val k = l33tIndex(c)
+    if (k < 20u64) {
+      val letter = subGet(lo, hi, k)
+      if (letter != 0u64 && letter <= 12u64) { return LETTER[letter].toU64() }
+    }
+  }
+  c
+}
+
+// zxcvbn keeps a l33t match unless token.toLowerCase() equals the matched (substituted,
+// lower-cased) word: with no U+0130 about, unless the token has no substituted char
+fun l33tDiffers(ws: &Bytes, n: U64, i: U64, j: U64, lo: U64, hi: U64): Bool {
+  var p = i
+  var differs = false
+  for (q in i until j +% 1u64) {
+    if (q >= MAXN) { break }
+    val c = su(ws, q)
+    if (c == DOTTED_I) {
+      if (p > j || dictUnit(ws, n, p, 2u64, lo, hi) != 105u64) { differs = true; break }
+      p = p +% 1u64
+      if (p > j || dictUnit(ws, n, p, 2u64, lo, hi) != 0x307u64) { differs = true; break }
+      p = p +% 1u64
+    } else {
+      if (p > j || dictUnit(ws, n, p, 2u64, lo, hi) != suL(ws, q)) { differs = true; break }
+      p = p +% 1u64
+    }
+  }
+  differs || p != j +% 1u64
+}
+
+// Records a dictionary match found at [p, q] of the (possibly reversed) string: in mode 1 the
+// coordinates map back; in mode 2 only tokens of two or more units that use a substitution.
+fun emitDict(ws: &mut Bytes, n: U64, p: U64, q: U64, dict: U64, rank: U64, mode: U64, sub: U64, lo: U64, hi: U64) {
+  if (mode == 1u64) {
+    val i = n -% 1u64 -% q
+    val j = n -% 1u64 -% p
+    addMatch(ws, i, j, K_DICT, dict, F_REV, rank, 0u64, dictGuesses(ws, n, i, j, rank, true, false, 0u64, 0u64))
+  } else if (mode == 2u64) {
+    if (q > p && l33tDiffers(ws, n, p, q, lo, hi)) {
+      addMatch(ws, p, q, K_DICT, dict, F_L33T, rank, sub, dictGuesses(ws, n, p, q, rank, false, true, lo, hi))
+    }
+  } else {
+    addMatch(ws, p, q, K_DICT, dict, 0u64, rank, 0u64, dictGuesses(ws, n, p, q, rank, false, false, 0u64, 0u64))
+  }
+}
+
+// One pass of the six lists over the string being analysed (n units) in the given mode.
+fun trieMatch(ws: &mut Bytes, d: &Bytes, n: U64, mode: U64, sub: U64, lo: U64, hi: U64) {
+  val rOff = g32(d, 16u64)
+  for (p in 0u64 until n) {
+    var v = 0u64
+    for (q in p until n) {
+      if (q >= p +% 32u64) { break }
+      val c = dictUnit(ws, n, q, mode, lo, hi)
+      val lab = if (c < 128u64) { g8(d, 128u64 +% c) } else { 0u64 }
+      if (lab == 0u64) { break }
+      v = child(d, v, lab)
+      if (v == 0u64) { break }
+      val dict = (nodeW(d, v) >> 24) & 7u64
+      if (dict != 0u64) { emitDict(ws, n, p, q, dict, nodeRank(d, rOff, v), mode, sub, lo, hi) }
+    }
+  }
+}
+
+// user_inputs: zxcvbn's ranked dictionary of the (lower-cased) inputs, rank = position + 1, a
+// repeated input keeping its last rank. Every occurrence of every distinct input, as above.
+fun userWordEq(ws: &Bytes, a: U64, b: U64): Bool {
+  val sa = g16(ws, W_USER +% 4u64 *% a)
+  val la = g16(ws, W_USER +% 4u64 *% a +% 2u64)
+  val sb = g16(ws, W_USER +% 4u64 *% b)
+  val lb = g16(ws, W_USER +% 4u64 *% b +% 2u64)
+  if (la != lb) { return false }
+  var eq = true
+  for (t in 0u64 until la) {
+    if (t >= MAXUSERU) { break }
+    if (g16(ws, W_USERU +% 2u64 *% ((sa +% t) & 0xffffu64)) != g16(ws, W_USERU +% 2u64 *% ((sb +% t) & 0xffffu64))) { eq = false; break }
+  }
+  eq
+}
+
+fun userMatch(ws: &mut Bytes, n: U64, mode: U64, sub: U64, lo: U64, hi: U64) {
+  val nu = hdr(ws, H_NU)
+  for (w in 0u64 until nu) {
+    if (w >= MAXUSER) { break }
+    var last = true
+    for (w2 in w +% 1u64 until nu) {
+      if (w2 >= MAXUSER) { break }
+      if (userWordEq(ws, w, w2)) { last = false; break }
+    }
+    val st = g16(ws, W_USER +% 4u64 *% w)
+    val len = g16(ws, W_USER +% 4u64 *% w +% 2u64)
+    if (last && len >= 1u64 && len <= n) {
+      for (p in 0u64 until n -% len +% 1u64) {
+        var eq = true
+        for (t in 0u64 until len) {
+          if (t >= MAXN) { break }
+          if (dictUnit(ws, n, p +% t, mode, lo, hi) != g16(ws, W_USERU +% 2u64 *% ((st +% t) & 0xffffu64))) { eq = false; break }
+        }
+        if (eq) { emitDict(ws, n, p, p +% len -% 1u64, DICT_USER, w +% 1u64, mode, sub, lo, hi) }
+      }
+    }
+  }
+}
+
+// dictionary_match (mode 0) or reverse_dictionary_match (mode 1): the six lists, then the
+// user inputs
+fun dictionaryPass(ws: &mut Bytes, d: &Bytes, n: U64, mode: U64) {
+  trieMatch(ws, d, n, mode, 0u64, 0u64, 0u64)
+  userMatch(ws, n, mode, 0u64, 0u64, 0u64)
+}
+
+// Laws -------------------------------------------------------------------------------------
+
+// a reversed match maps back inside the string: [n-1-q, n-1-p] for p <= q < n
+law reverse_coords(n: U64, p: U64, q: U64): !(p <= q && q < n && n <= MAXN) ||
+    (n -% 1u64 -% q <= n -% 1u64 -% p && n -% 1u64 -% p < n)
+  proof by bv

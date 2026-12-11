@@ -1,0 +1,162 @@
+package passwd
+
+// The workspace: one caller-provided buffer of WS_SIZE bytes (clever_passwd_ws_size), nothing
+// allocated. Every access goes through the guarded accessors below, so a short buffer or a
+// corrupt dictionary can only give a wrong answer, never a trap (the exports check the sizes
+// first, so with the right sizes the guards always pass).
+
+const MAXN: U64 = 256u64          // UTF-16 units analysed (longer passwords are truncated)
+const MAXM: U64 = 16384u64        // candidate matches per (sub)string
+const MAXT: U64 = 512u64          // strings analysed: the password and its repeats' bases
+const MAXR: U64 = 512u64          // repeat matches over all strings
+const MAXSUB: U64 = 1024u64       // l33t substitution tables (zxcvbn's enumeration gives <= 736)
+const MAXNEXT: U64 = 8192u64      // candidates before deduplication (<= 4 * 736 * 2)
+const MAXDATE: U64 = 2560u64      // date candidates before the submatch filter
+const MAXUSER: U64 = 256u64       // user inputs
+const MAXUSERU: U64 = 4096u64     // their UTF-16 units in all
+
+// header words
+const H_NM: U64 = 0u64            // matches of the current string
+const H_FULL: U64 = 8u64          // nonzero: a capacity was exceeded
+const H_NSUB: U64 = 16u64         // l33t tables of the current string
+const H_NT: U64 = 24u64           // strings (tasks)
+const H_NR: U64 = 32u64           // repeat matches
+const H_NU: U64 = 40u64           // user inputs
+const H_ND: U64 = 48u64           // date candidates
+const H_NSEQ: U64 = 56u64         // length of the optimal sequence of the password
+
+// regions
+const W_HDR: U64 = 0u64
+const W_PW: U64 = 64u64                          // the password, UTF-16 units
+const W_LO: U64 = W_PW + 2u64 * MAXN             // each unit's lower case (U+0130 for itself)
+const W_S: U64 = W_LO + 2u64 * MAXN              // the string being analysed
+const W_SU: U64 = W_S + 2u64 * MAXN              // its units' lower cases
+const W_SL: U64 = W_SU + 2u64 * MAXN             // its toLowerCase(), first n units
+const W_RL: U64 = W_SL + 2u64 * MAXN             // the reversed string's toLowerCase(), first n units
+const W_USER: U64 = W_RL + 2u64 * MAXN           // user inputs: (start, len) U16 pairs
+const W_USERU: U64 = W_USER + 4u64 * MAXUSER     // their units
+const W_TASK: U64 = W_USERU + 2u64 * MAXUSERU    // tasks: 16 bytes (TASK_*)
+const W_REP: U64 = W_TASK + 16u64 * MAXT         // repeat matches: 16 bytes (REP_*)
+const W_M: U64 = W_REP + 16u64 * MAXR            // matches: 32 bytes (M_*)
+const W_IX1: U64 = W_M + 32u64 * MAXM            // match indices sorted by i
+const W_IX2: U64 = W_IX1 + 4u64 * MAXM           // ... then by j
+const W_CNT: U64 = W_IX2 + 4u64 * MAXM           // counting sort: 257 U32
+const W_BYJ: U64 = W_CNT + 4u64 * 260u64         // first sorted match of each j: 257 U32
+const W_MAXL: U64 = W_BYJ + 4u64 * 260u64        // DP: the largest l touched at k (U16)
+const W_DP: U64 = W_MAXL + 2u64 * MAXN           // DP entries (k, l), 24 bytes (DP_*)
+const DP_ENTRIES: U64 = MAXN * (MAXN + 1u64) / 2u64
+const W_SUB: U64 = W_DP + 24u64 * DP_ENTRIES     // l33t tables: 16 bytes
+const W_NEXT: U64 = W_SUB + 16u64 * MAXSUB       // enumeration scratch: 16 bytes
+const W_REL: U64 = W_NEXT + 16u64 * MAXNEXT      // relevant l33t chars per letter: 12 x 4 bytes
+const W_DATE: U64 = W_REL + 64u64                // date candidates: 16 bytes
+const W_SEQ: U64 = W_DATE + 16u64 * MAXDATE      // the optimal sequence: (match ref, k) U32 pairs
+const WS_SIZE: U64 = W_SEQ + 8u64 * MAXN + 64u64
+
+// match record (32 bytes)
+const M_I: U64 = 0u64             // U16 first unit
+const M_J: U64 = 2u64             // U16 last unit (inclusive)
+const M_KIND: U64 = 4u64          // U8 K_*
+const M_SUBK: U64 = 5u64          // U8 dictionary 1..7 / graph 0..3 / sequence name / date: separator present
+const M_FLAGS: U64 = 6u64         // U8 F_*
+const M_A: U64 = 8u64             // U32 rank / turns / repeat index / year / sequence space
+const M_B: U64 = 12u64            // U32 l33t table / shifted count / date: month | day << 8 | separator << 16
+const M_G: U64 = 16u64            // U64 guesses (a double's bits)
+
+const K_BRUTE: U64 = 0u64
+const K_DICT: U64 = 1u64
+const K_SPATIAL: U64 = 2u64
+const K_REPEAT: U64 = 3u64
+const K_SEQ: U64 = 4u64
+const K_REGEX: U64 = 5u64
+const K_DATE: U64 = 6u64
+
+const F_REV: U64 = 1u64
+const F_L33T: U64 = 2u64
+const F_ASC: U64 = 4u64
+
+// task record (16 bytes): offset and length of the string in the password, its repeat matches
+// [rep0, rep0 + nrep), and its guesses once analysed
+const T_OFF: U64 = 0u64
+const T_LEN: U64 = 2u64
+const T_REP0: U64 = 4u64
+const T_NREP: U64 = 6u64
+const T_G: U64 = 8u64
+
+// repeat record (16 bytes)
+const R_I: U64 = 0u64
+const R_J: U64 = 2u64
+const R_CHILD: U64 = 4u64         // the task of the base string
+const R_BLEN: U64 = 6u64          // base length
+const R_COUNT: U64 = 8u64         // repeat count
+
+// DP entry (24 bytes): g (0: absent), pi, the match (index, or BF_REF | i for bruteforce i..k)
+const DP_G: U64 = 0u64
+const DP_PI: U64 = 8u64
+const DP_M: U64 = 16u64
+const BF_REF: U64 = 0x80000000u64
+
+// error codes (the exports return 0 or one of these)
+const ERR_WS: U64 = 1u64          // the workspace is shorter than clever_passwd_ws_size()
+const ERR_OUT: U64 = 2u64         // the result buffer is too short
+const ERR_DICT: U64 = 3u64        // not a dictionary from tools/gen.mjs
+const ERR_COMPLEX: U64 = 4u64     // more candidate matches than the workspace holds
+const ERR_ARG: U64 = 5u64         // an argument out of range
+const ERR_RANDOM: U64 = 6u64      // not enough random bytes: call again with more
+
+// guarded accessors ------------------------------------------------------------------------
+
+inline fun g8(b: &Bytes, at: U64): U64 = if (at < b.len) { b[at].toU64() } else { 0u64 }
+inline fun g16(b: &Bytes, at: U64): U64 =
+  if (at <= b.len && b.len -% at >= 2u64) { b.loadLe16(at).toU64() } else { 0u64 }
+inline fun g32(b: &Bytes, at: U64): U64 =
+  if (at <= b.len && b.len -% at >= 4u64) { b.loadLe32(at).toU64() } else { 0u64 }
+inline fun g64(b: &Bytes, at: U64): U64 =
+  if (at <= b.len && b.len -% at >= 8u64) { b.loadLe64(at) } else { 0u64 }
+inline fun p8(b: &mut Bytes, at: U64, v: U64) { if (at < b.len) { b[at] = v.truncU8() } }
+inline fun p16(b: &mut Bytes, at: U64, v: U64) {
+  if (at <= b.len && b.len -% at >= 2u64) { b.storeLe16(at, v.truncU16()) }
+}
+inline fun p32(b: &mut Bytes, at: U64, v: U64) {
+  if (at <= b.len && b.len -% at >= 4u64) { b.storeLe32(at, v.truncU32()) }
+}
+inline fun p64(b: &mut Bytes, at: U64, v: U64) {
+  if (at <= b.len && b.len -% at >= 8u64) { b.storeLe64(at, v) }
+}
+
+// the string being analysed: unit q and its lower case
+inline fun su(ws: &Bytes, q: U64): U64 = g16(ws, W_S +% 2u64 *% (q & 1023u64))
+inline fun sl(ws: &Bytes, q: U64): U64 = g16(ws, W_SL +% 2u64 *% (q & 1023u64))
+inline fun sr(ws: &Bytes, q: U64): U64 = g16(ws, W_RL +% 2u64 *% (q & 1023u64))
+inline fun suL(ws: &Bytes, q: U64): U64 = g16(ws, W_SU +% 2u64 *% (q & 1023u64))
+
+// JavaScript's toLowerCase changes the length of one letter only: U+0130 (I with dot above)
+// becomes i U+0307. zxcvbn indexes the lower-cased string with the password's positions, so
+// after such a letter every lower-case unit it compares is shifted; so are these.
+const DOTTED_I: U64 = 0x130u64
+
+inline fun mAt(m: U64): U64 = W_M +% 32u64 *% (m & 0xffffu64)
+inline fun hdr(ws: &Bytes, h: U64): U64 = g64(ws, W_HDR +% h)
+inline fun setHdr(ws: &mut Bytes, h: U64, v: U64) { p64(ws, W_HDR +% h, v) }
+
+// Appends a match of the string being analysed (n units); sets H_FULL when there is no room.
+fun addMatch(ws: &mut Bytes, i: U64, j: U64, kind: U64, subk: U64, flags: U64, a: U64, b: U64, g: U64) {
+  val nm = hdr(ws, H_NM)
+  if (nm >= MAXM) { setHdr(ws, H_FULL, 1u64); return }
+  val at = mAt(nm)
+  p16(ws, at +% M_I, i)
+  p16(ws, at +% M_J, j)
+  p8(ws, at +% M_KIND, kind)
+  p8(ws, at +% M_SUBK, subk)
+  p8(ws, at +% M_FLAGS, flags)
+  p32(ws, at +% M_A, a)
+  p32(ws, at +% M_B, b)
+  p64(ws, at +% M_G, g)
+  setHdr(ws, H_NM, nm +% 1u64)
+}
+
+// Laws -------------------------------------------------------------------------------------
+
+// the regions are laid out in order and the workspace size covers the last one
+law ws_layout(): W_PW >= W_HDR + 64u64 && W_DP + 24u64 * DP_ENTRIES == W_SUB && WS_SIZE < 0x1000000u64 &&
+    DP_ENTRIES == 32896u64
+  proof by bv

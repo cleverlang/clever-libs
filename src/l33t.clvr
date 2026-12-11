@@ -1,0 +1,132 @@
+package passwd
+
+// l33t_match: zxcvbn's relevant_l33t_subtable and enumerate_l33t_subs, then a dictionary pass
+// per substitution table. A table maps substitute chars to letters (subGet); tables are compared
+// as sets of pairs, as zxcvbn's dedup does, so equal tables are equal (lo, hi) words.
+
+// W_REL holds, per letter 1..12, a bitmask of its chars (by position in its TAB_CH run) that
+// occur in the string being analysed.
+fun relevantTable(ws: &mut Bytes, n: U64): U64 {
+  var present = 0u64            // bit k: substitute char k occurs
+  for (q in 0u64 until n) {
+    if (q >= MAXN) { break }
+    val k = l33tIndex(su(ws, q))
+    if (k < 20u64) { present = present | (1u64 << k) }
+  }
+  var letters = 0u64
+  for (l in 1u64 until 13u64) {
+    var mask = 0u64
+    val a = TAB_AT[l].toU64()
+    val b = TAB_AT[l +% 1u64].toU64()
+    for (t in a until b) {
+      if (t >= 23u64) { break }
+      if (((present >> (TAB_CH[t].toU64() & 63u64)) & 1u64) == 1u64) { mask = mask | (1u64 << ((t -% a) & 63u64)) }
+    }
+    p8(ws, W_REL +% l, mask)
+    if (mask != 0u64) { letters = letters +% 1u64 }
+  }
+  letters
+}
+
+inline fun subSet(lo: U64, hi: U64, k: U64, letter: U64): (U64, U64) {
+  if (k < 16u64) {
+    val sh = (4u64 *% k) & 63u64
+    ((lo & ~(15u64 << sh)) | ((letter & 15u64) << sh), hi)
+  } else {
+    val sh = (4u64 *% (k -% 16u64)) & 63u64
+    (lo, (hi & ~(15u64 << sh)) | ((letter & 15u64) << sh))
+  }
+}
+
+inline fun pushNext(ws: &mut Bytes, cnt: U64, lo: U64, hi: U64): U64 {
+  if (cnt >= MAXNEXT) { setHdr(ws, H_FULL, 1u64); return cnt }
+  p64(ws, W_NEXT +% 16u64 *% cnt, lo)
+  p64(ws, W_NEXT +% 16u64 *% cnt +% 8u64, hi)
+  cnt +% 1u64
+}
+
+// One step of enumerate_l33t_subs' helper for letter l: next_subs, then dedup into W_SUB.
+fun enumStep(ws: &mut Bytes, l: U64) {
+  if (l == 0u64 || l > 12u64) { return }
+  val nsub = hdr(ws, H_NSUB)
+  val mask = g8(ws, W_REL +% l)
+  val a = TAB_AT[l].toU64()
+  val b = TAB_AT[l +% 1u64].toU64()
+  var cnt = 0u64
+  for (t in a until b) {
+    if (t >= 23u64) { break }
+    if (((mask >> ((t -% a) & 63u64)) & 1u64) == 1u64) {
+      val k = TAB_CH[t].toU64()
+      for (s in 0u64 until nsub) {
+        if (s >= MAXSUB) { break }
+        val lo = g64(ws, W_SUB +% 16u64 *% s)
+        val hi = g64(ws, W_SUB +% 16u64 *% s +% 8u64)
+        if (subGet(lo, hi, k) != 0u64) {
+          // the char is already substituted: keep the table, and add the alternative
+          cnt = pushNext(ws, cnt, lo, hi)
+          val (lo2, hi2) = subSet(lo, hi, k, l)
+          cnt = pushNext(ws, cnt, lo2, hi2)
+        } else {
+          val (lo2, hi2) = subSet(lo, hi, k, l)
+          cnt = pushNext(ws, cnt, lo2, hi2)
+        }
+      }
+    }
+  }
+  // dedup, first occurrence first
+  var out = 0u64
+  for (x in 0u64 until cnt) {
+    if (x >= MAXNEXT) { break }
+    val lo = g64(ws, W_NEXT +% 16u64 *% x)
+    val hi = g64(ws, W_NEXT +% 16u64 *% x +% 8u64)
+    var dup = false
+    for (y in 0u64 until out) {
+      if (y >= MAXSUB) { break }
+      if (g64(ws, W_SUB +% 16u64 *% y) == lo && g64(ws, W_SUB +% 16u64 *% y +% 8u64) == hi) { dup = true; break }
+    }
+    if (!dup) {
+      if (out >= MAXSUB) {
+        setHdr(ws, H_FULL, 1u64)
+      } else {
+        p64(ws, W_SUB +% 16u64 *% out, lo)
+        p64(ws, W_SUB +% 16u64 *% out +% 8u64, hi)
+        out = out +% 1u64
+      }
+    }
+  }
+  setHdr(ws, H_NSUB, out)
+}
+
+// The substitution tables of the string being analysed, in zxcvbn's order (H_NSUB of them;
+// 0 when no substitute char occurs)
+fun enumerateSubs(ws: &mut Bytes, n: U64) {
+  setHdr(ws, H_NSUB, 0u64)
+  if (relevantTable(ws, n) == 0u64) { return }
+  p64(ws, W_SUB, 0u64)
+  p64(ws, W_SUB +% 8u64, 0u64)
+  setHdr(ws, H_NSUB, 1u64)
+  for (l in 1u64 until 13u64) {
+    if (g8(ws, W_REL +% l) != 0u64) { enumStep(ws, l) }
+  }
+}
+
+// l33t_match
+fun l33tPass(ws: &mut Bytes, d: &Bytes, n: U64) {
+  enumerateSubs(ws, n)
+  val nsub = hdr(ws, H_NSUB)
+  for (s in 0u64 until nsub) {
+    if (s >= MAXSUB) { break }
+    val lo = g64(ws, W_SUB +% 16u64 *% s)
+    val hi = g64(ws, W_SUB +% 16u64 *% s +% 8u64)
+    trieMatch(ws, d, n, 2u64, s, lo, hi)
+    userMatch(ws, n, 2u64, s, lo, hi)
+  }
+}
+
+// Laws -------------------------------------------------------------------------------------
+
+// setting a char's letter changes that char only, and reads back
+law sub_set_get(lo: U64, hi: U64, k: U64, letter: U64, k2: U64): !(k < 20u64 && k2 < 20u64 && letter < 16u64) ||
+    (subGet(subSet(lo, hi, k, letter).0, subSet(lo, hi, k, letter).1, k2) ==
+      (if (k2 == k) { letter } else { subGet(lo, hi, k2) }))
+  proof by bv

@@ -1,0 +1,206 @@
+package passwd
+
+// IEEE 754 binary64 arithmetic on non-negative numbers, in integer operations (a double is
+// its bits in a U64). zxcvbn computes its estimates in JavaScript doubles; doing the same
+// operations in the same order with round-to-nearest-even gives the same bits on every target,
+// including `clever wasm --direct`, which has no float instructions.
+//
+// Domain: +0, the positive normal numbers and +Infinity (zxcvbn's estimates are products and
+// sums of counts >= 1, and the crack times are those over constants: never negative, NaN or
+// subnormal). A result below the least normal (2^-1022) would be flushed to +0; none of the
+// package's operations come within 2^900 of it. For non-negative doubles the IEEE order is the
+// order of the bits as unsigned integers, so comparisons are integer comparisons (sfLe).
+// Checked against the hardware's operations on random and edge operands by tests/c/sfcheck.c.
+
+const SF_ZERO: U64 = 0u64
+const SF_ONE: U64 = 0x3ff0000000000000u64
+const SF_INF: U64 = 0x7ff0000000000000u64
+const SF_MAX: U64 = 0x7fefffffffffffffu64   // Number.MAX_VALUE
+const SF_FRAC: U64 = 0x000fffffffffffffu64
+const SF_HIDDEN: U64 = 0x0010000000000000u64
+
+inline fun sfLe(a: U64, b: U64): Bool = a <= b
+inline fun sfLt(a: U64, b: U64): Bool = a < b
+inline fun sfMax(a: U64, b: U64): U64 = if (a < b) { b } else { a }
+inline fun sfMin(a: U64, b: U64): U64 = if (a < b) { a } else { b }
+
+// The double of significand sig in [2^55, 2^56) (3 bits below the 53 kept: guard, round,
+// sticky) times 2^(e - 1023 - 55), rounded to nearest even: e is the biased exponent of the
+// result before rounding (1 <= e <= 2046 is normal). Overflow gives +Infinity, underflow +0.
+fun sfPack(e: U64, sig: U64): U64 {
+  if (e == 0u64 || e > 0x8000u64) { return SF_ZERO }
+  if (e >= 2047u64) { return SF_INF }
+  val low = sig & 7u64
+  var m = sig >> 3
+  if (low > 4u64 || (low == 4u64 && (m & 1u64) == 1u64)) { m = m + 1u64 }
+  // m in [2^52, 2^53]: adding m to (e - 1) << 52 carries its hidden bit into the exponent,
+  // and a rounding carry (m = 2^53) into the next binade
+  val r = ((e - 1u64) << 52) +% m
+  if (r >= SF_INF) { SF_INF } else { r }
+}
+
+// n as a double, rounded to nearest even
+fun sfFromU64(n: U64): U64 {
+  if (n == 0u64) { return SF_ZERO }
+  val top = (63u64 -% clz(n)) & 63u64   // the leading bit's position (n != 0)
+  if (top <= 55u64) {
+    sfPack(top + 1023u64, n << ((55u64 - top) & 63u64))
+  } else {
+    val sh = top - 55u64            // 1..8
+    val lost = n & ((1u64 << (sh & 63u64)) -% 1u64)
+    sfPack(top + 1023u64, (n >> (sh & 63u64)) | (if (lost != 0u64) { 1u64 } else { 0u64 }))
+  }
+}
+
+// a * b
+fun sfMul(a: U64, b: U64): U64 {
+  if (a == SF_ZERO || b == SF_ZERO) { return SF_ZERO }
+  if (a >= SF_INF || b >= SF_INF) { return SF_INF }
+  val ea = a >> 52
+  val eb = b >> 52
+  val ma = (a & SF_FRAC) | SF_HIDDEN
+  val mb = (b & SF_FRAC) | SF_HIDDEN
+  val hi = mulHi(ma, mb)            // the product is in [2^104, 2^106): hi in [2^40, 2^42)
+  val lo = ma *% mb
+  var sig = 0u64
+  var e = ea + eb                   // biased: the result's exponent is e - 1023 (+1)
+  if (hi >= 0x20000000000u64) {
+    // [2^105, 2^106): keep bits 105..50
+    sig = (hi << 14) | (lo >> 50)
+    if ((lo & 0x3ffffffffffffu64) != 0u64) { sig = sig | 1u64 }
+    e = e + 1u64
+  } else {
+    sig = (hi << 15) | (lo >> 49)
+    if ((lo & 0x1ffffffffffffu64) != 0u64) { sig = sig | 1u64 }
+  }
+  if (e <= 1023u64) { return SF_ZERO }
+  sfPack(e - 1023u64, sig)
+}
+
+// a / b (b > 0)
+fun sfDiv(a: U64, b: U64): U64 {
+  if (a == SF_ZERO) { return SF_ZERO }
+  if (a >= SF_INF) { return SF_INF }
+  if (b >= SF_INF) { return SF_ZERO }
+  if (b == SF_ZERO) { return SF_INF }
+  val ea = a >> 52
+  val eb = b >> 52
+  val ma = (a & SF_FRAC) | SF_HIDDEN
+  val mb = (b & SF_FRAC) | SF_HIDDEN
+  // q = floor(ma 2^s / mb) in [2^55, 2^56): s = 55 when ma >= mb, else 56
+  var r = ma
+  var q = 0u64
+  var e = ea + 1023u64
+  if (r >= mb) { r = r - mb; q = 1u64 } else { e = e - 1u64 }
+  val steps = if (q == 1u64) { 55u64 } else { 56u64 }
+  for (t in 0u64 until 56u64) {
+    if (t >= steps) { break }
+    r = r << 1                      // r < mb < 2^53
+    q = q << 1
+    if (r >= mb) { r = r -% mb; q = q | 1u64 }
+  }
+  if (r != 0u64) { q = q | 1u64 }
+  if (e <= eb) { return SF_ZERO }
+  sfPack(e - eb, q)
+}
+
+// a + b
+fun sfAdd(a: U64, b: U64): U64 {
+  if (a == SF_ZERO) { return b }
+  if (b == SF_ZERO) { return a }
+  if (a >= SF_INF || b >= SF_INF) { return SF_INF }
+  val big = if (a >= b) { a } else { b }
+  val small = if (a >= b) { b } else { a }
+  val eb = big >> 52
+  val es = small >> 52
+  val mb = ((big & SF_FRAC) | SF_HIDDEN) << 3
+  val ms0 = ((small & SF_FRAC) | SF_HIDDEN) << 3
+  val d = eb - es
+  var ms = 0u64
+  if (d >= 58u64) {
+    ms = 1u64                       // only the sticky bit survives
+  } else {
+    ms = ms0 >> (d & 63u64)
+    if ((ms0 & ((1u64 << (d & 63u64)) -% 1u64)) != 0u64) { ms = ms | 1u64 }
+  }
+  var sum = mb +% ms                // < 2^57
+  var e = eb
+  if (sum >= 0x100000000000000u64) {
+    sum = (sum >> 1) | (sum & 1u64)
+    e = e + 1u64
+  }
+  sfPack(e, sum)
+}
+
+// Math.round(x) for 0 <= x < 2^63: the integer nearest x, a tie upward (ECMAScript)
+fun sfRound(x: U64): U64 {
+  if (x >= 0x43e0000000000000u64) { return 0x7fffffffffffffffu64 }
+  val e = x >> 52
+  if (e < 1022u64) { return 0u64 }  // x < 0.5
+  val m = (x & SF_FRAC) | SF_HIDDEN // x = m 2^(e - 1075)
+  if (e >= 1075u64) { return m << ((e - 1075u64) & 63u64) }
+  val sh = 1075u64 - e              // 1..53
+  val ip = m >> (sh & 63u64)
+  val half = 1u64 << ((sh - 1u64) & 63u64)
+  val frac = m & ((1u64 << (sh & 63u64)) -% 1u64)
+  if (frac >= half) { ip + 1u64 } else { ip }
+}
+
+// The integer part of x (0 <= x < 2^64), saturating
+fun sfTrunc(x: U64): U64 {
+  if (x >= 0x43f0000000000000u64) { return 0xffffffffffffffffu64 }
+  val e = x >> 52
+  if (e < 1023u64) { return 0u64 }
+  val m = (x & SF_FRAC) | SF_HIDDEN
+  if (e >= 1075u64) { m << ((e - 1075u64) & 63u64) } else { m >> ((1075u64 - e) & 63u64) }
+}
+
+// log10(x) for x >= 1, within a few units of 2^-52 (relative): log2 by repeated squaring of
+// the significand in fixed point, times log10(2). +Infinity for +Infinity. zxcvbn's own
+// guesses_log10 is Math.log(x) / Math.log(10); the JavaScript wrapper computes that one.
+fun sfLog10(x: U64): U64 {
+  if (x >= SF_INF) { return SF_INF }
+  if (x <= SF_ONE) { return SF_ZERO }
+  val e = (x >> 52) - 1023u64       // 0..1023
+  // y = significand in [1, 2) as Q2.62
+  var y = ((x & SF_FRAC) | SF_HIDDEN) << 10
+  var frac = 0u64                   // log2 of the significand, Q0.60
+  for (t in 0u64 until 60u64) {
+    // y^2 in Q4.124 -> Q2.62
+    val h = mulHi(y, y)
+    val l = y *% y
+    y = (h << 2) | (l >> 62)
+    frac = frac << 1
+    if (y >= 0x8000000000000000u64) {
+      y = y >> 1
+      frac = frac | 1u64
+    }
+  }
+  // L = e + frac in Q10.53 (frac >> 7), times log10(2) (Q0.64)
+  val l2 = (e << 53) | (frac >> 7)
+  val l10 = mulHi(l2, 0x4d104d427de7fbccu64)    // Q10.53 again
+  if (l10 == 0u64) { return SF_ZERO }
+  val f = sfFromU64(l10)
+  // divide by 2^53: exponent - 53 (f >= 1 here unless l10 < 2^53, still normal)
+  if (f > (53u64 << 52)) { f - (53u64 << 52) } else { SF_ZERO }
+}
+
+// Laws ---------------------------------------------------------------------------------
+
+// rounding a significand never leaves [2^52, 2^53] before the carry: the packed result of a
+// normal exponent is a normal double or +Infinity, and never NaN
+fun packOk(e: U64, sig: U64): Bool {
+  val r = sfPack(e, sig)
+  r <= SF_INF
+}
+law pack_never_nan(e: U64, sig: U64): !(sig >= 0x80000000000000u64 && sig < 0x100000000000000u64) || packOk(e, sig)
+  proof by bv
+
+// on small integers sfFromU64 is exact: the double's value is n (2^53 and below)
+fun fromSmallOk(n: U64): Bool = sfTrunc(sfFromU64(n)) == n
+law from_u64_exact(n: U64): !(n <= 0x20000000000000u64) || fromSmallOk(n)
+  proof by bv
+
+// Math.round on the integers and halves of the crack-time units
+law round_integers(n: U64): !(n < 0x10000000000000u64) || sfRound(sfFromU64(n)) == n
+  proof by bv
