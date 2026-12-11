@@ -31,11 +31,11 @@ with the losses and the method).
 |---|---|
 | `dist/clever_zip.c`, `dist/clever_zip.h` | one C translation unit (`clever c`) and its header |
 | `dist/clever_zip.wasm` | the LLVM route: `clever wasm --via-c`, clang -O3 -msimd128 (62 KB) |
-| `dist/clever_zip.direct.wasm` | `clever wasm --direct`, Clever's verified wasm emitter (137 KB) |
+| `dist/clever_zip.direct.wasm` | `clever wasm --direct`, Clever's verified wasm emitter (89 KB) |
 | `src/zipread.clvr`, `src/zipwrite.clvr`, `src/gzip.clvr` | the formats |
 | `src/fields.clvr` | header fields, zip64 sentinels, MS-DOS dates, the path rule, UTF-8 |
 | `src/inflate.clvr`, `src/huffdec.clvr`, `src/deflate.clvr`, `src/huffenc.clvr`, `src/match.clvr`, `src/checksum.clvr` | DEFLATE and CRC-32 (from clever-png) |
-| `src/laws.clvr` | laws over whole formats (round trips, reference CRC, path rule, UTF-8) |
+| `src/laws.clvr` | laws over whole formats (round trips, reference CRC, path rule); `tests/unit/laws.clvr`: UTF-8 against the prelude |
 | `tests/run.sh` | the gate |
 
 ## API (C ABI; every `&Bytes` is a pointer and a length)

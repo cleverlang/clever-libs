@@ -41,10 +41,9 @@ law crc_split(b: Bytes, k: U64): crcSplits(b, k)
 
 // ---------------------------------------------------------------- names
 
-fun utf8Agrees(b: &Bytes): Bool = utf8Valid(b, 0u64, b.len) == b.isUtf8()
-
-// the reader's UTF-8 check is the prelude's validator
-law utf8_ref(b: Bytes): utf8Agrees(b)
+// (utf8_ref, the reader's UTF-8 check against the prelude's validator, is in
+// tests/unit/laws.clvr: the prelude's validator has trap sites, and a law here would put
+// them into the package's program.)
 
 // The path rule, written as its definition: split at '/', no component "..", no NUL or
 // '\', not empty, no leading '/', no drive letter.

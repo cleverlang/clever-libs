@@ -21,7 +21,7 @@ strUtf8Run$impl: shift amount out of range at 222:15`. The prelude's validator k
 checks, so no `@noabort(strict)` export can validate UTF-8 with it.
 
 Workaround: `utf8Valid` in `src/fields.clvr` (scalar RFC 3629 validator, no trap sites); the
-tested law `utf8_ref` (`src/laws.clvr`) checks it equals `b.isUtf8()` on generated inputs.
+tested law `utf8_ref` (`tests/unit/laws.clvr`, outside src/: a law in src/ pulled the prelude validator and its trap sites into the direct wasm) checks it equals `b.isUtf8()` on generated inputs.
 
 ## 2. `proof by bv` neither proves nor refutes a claim with 64-bit divisions by constants
 

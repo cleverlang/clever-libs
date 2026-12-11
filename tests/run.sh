@@ -74,6 +74,8 @@ for f in src/*.clvr; do
   [[ $f == src/api.clvr ]] && grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' > "$OUT/noabort.txt"
   echo "   $f: $laws laws proven$([[ $tested != 0 ]] && echo ", $tested tested")"
 done
+$C test tests/unit/laws.clvr --law utf8_ref --n 20000 > "$OUT/test.log" 2>&1 || { cat "$OUT/test.log"; fail "tests/unit/laws.clvr: utf8_ref"; }
+echo "   tests/unit/laws.clvr: utf8_ref tested"
 diff -u tests/noabort.expect "$OUT/noabort.txt" || fail "the @noabort obligations differ from tests/noabort.expect"
 $C c src/api.clvr --require-noabort -o "$OUT/zip.c" > "$OUT/noabort.log" 2>&1 || { cat "$OUT/noabort.log"; fail "--require-noabort"; }
 $C header src/api.clvr -o "$OUT/clever_zip.h"
