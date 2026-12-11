@@ -89,6 +89,23 @@ const PLAIN_STOP: Array<U8, 256> = [
   0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
+// whether skipSeparationSpace (no comments) from the line break at p would stop on the
+// next line with a lineIndent below `indent`: that line's spaces, then content (not a
+// tab, space or line break); false when it cannot tell so cheaply
+fun nextIndentBelow(s: &Bytes, n: U64, p: U64, indent: I64): Bool {
+  var q = p +% 1u64
+  if (at(s, n, p) == 13u8 && at(s, n, q) == 10u8) { q = q +% 1u64 }
+  var k = 0i64
+  for (it in 0u64 until 64u64) {
+    if (at(s, n, q) != 32u8) { break }
+    k = k +% 1i64
+    q = q +% 1u64
+  }
+  val c = at(s, n, q)
+  if (c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8) { return false }
+  k < indent
+}
+
 // readPlainScalar(nodeIndent, withinFlowCollection)
 fun readPlain(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, top: U64, nodeIndent: I64, flow: Bool): (Bool, U64) {
   sbNew(ws, top)
@@ -129,6 +146,12 @@ fun readPlain(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, top: U64, 
         val pr = if (pos == 0u64) { 0u8 } else { at(s, n, pos -% 1u64) }
         if (isWsEol(pr)) { stop = true }
       } else if ((pos == ls && docSep(s, n, pos)) || (flow && isFlowInd(ch))) {
+        stop = true
+      } else if (isEol(ch) && nextIndentBelow(s, n, pos, nodeIndent)) {
+        // the next line starts less indented: skipSeparationSpace and its undo, at once
+        // (js-yaml's undo leaves firstTabInLine as the skip set it: -1 here)
+        pos = ce
+        ft = NONE
         stop = true
       } else if (isEol(ch)) {
         val sl = line
