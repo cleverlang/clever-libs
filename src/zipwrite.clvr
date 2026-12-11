@@ -42,7 +42,7 @@ fun nameRule(name: &Bytes, flags: U64): U64 {
 // position in the archive). ws: E_WS bytes (the encoder's workspace).
 fun zipWriteEntry(dst: &mut Bytes, src: &Bytes, name: &Bytes, level: U64, dos: U64, offset: U64, flags: U64,
     info: &mut Bytes, ws: &mut Bytes): U64 {
-  if (info.len < ZIP_INFO_SIZE || level > 9u64 || offset > SIZE_LIMIT) { return perr(ERR_ARGUMENT) }
+  if (info.len < ZIP_INFO_SIZE || level > MAX_LEVEL || offset > SIZE_LIMIT) { return perr(ERR_ARGUMENT) }
   if (ws.len < E_WS) { return perr(ERR_WS_TOO_SMALL) }
   val nr = nameRule(name, flags)
   if (nr != 0u64) { return perr(nr) }

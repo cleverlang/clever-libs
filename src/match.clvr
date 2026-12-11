@@ -7,30 +7,32 @@ package zip
 // one, candidates checked at the byte that would extend the best match first).
 //
 // Workspace (E_WS bytes, `clever_deflate_ws_size`):
-const E_HEAD: U64 = 0u64            // 2^15 U32 chain heads: position + 1, 0 for none
-const E_PREV: U64 = 131072u64       // 2^15 U32 links: position + 1 of the previous one
-const E_SYM: U64 = 262144u64        // SYM_CAP U32 symbols of the block being parsed
-const E_LFREQ: U64 = 327680u64      // 288 U32 literal/length frequencies
-const E_DFREQ: U64 = 328832u64      // 32 U32 distance frequencies
-const E_PFREQ: U64 = 328960u64      // 19 U32 code length code frequencies
-const E_LLEN: U64 = 329088u64       // 288 literal/length code lengths
-const E_DLEN: U64 = 329376u64       // 32 distance code lengths
-const E_PLEN: U64 = 329408u64       // 19 code length code lengths
-const E_LCODE: U64 = 329440u64      // 288 U16 literal/length codes (bit-reversed)
-const E_DCODE: U64 = 330016u64      // 32 U16 distance codes
-const E_PCODE: U64 = 330080u64      // 19 U16 code length codes
-const E_RLE: U64 = 330144u64        // 320 U16 code length code symbols (symbol | extra << 5)
-const E_SC: U64 = 330784u64         // SC_SIZE bytes of scratch for buildLengths
-const E_STATE: U64 = 335456u64      // 16 U64 state slots
-const E_WS: U64 = 335584u64
+const E_HEAD: U64 = 0u64            // 2^HASH_MAX U32 chain heads: position + 1, 0 for none (the first 2^hb used)
+const E_PREV: U64 = 524288u64       // 2^15 U32 links: position + 1 of the previous one
+const E_SYM: U64 = 655360u64        // SYM_CAP U32 symbols of the block being parsed
+const E_LFREQ: U64 = 786432u64      // 288 U32 literal/length frequencies
+const E_DFREQ: U64 = 787584u64      // 32 U32 distance frequencies
+const E_PFREQ: U64 = 787712u64      // 19 U32 code length code frequencies
+const E_LLEN: U64 = 787840u64       // 288 literal/length code lengths
+const E_DLEN: U64 = 788128u64       // 32 distance code lengths
+const E_PLEN: U64 = 788160u64       // 19 code length code lengths
+const E_LCODE: U64 = 788192u64      // 288 U16 literal/length codes (bit-reversed)
+const E_DCODE: U64 = 788768u64      // 32 U16 distance codes
+const E_PCODE: U64 = 788832u64      // 19 U16 code length codes
+const E_RLE: U64 = 788896u64        // 320 U16 code length code symbols (symbol | extra << 5)
+const E_SC: U64 = 789536u64         // SC_SIZE bytes of scratch for buildLengths
+const E_STATE: U64 = 794208u64      // 16 U64 state slots
+const E_WS: U64 = 794336u64
 
-const HASH_BITS: U64 = 15u64
+const HASH_MAX: U64 = 17u64         // hash bits for large inputs (clever-zip; zlib: 15)
+const HASH_MIN: U64 = 10u64         // and for small ones: the bits grow with the input
+const HMASK: U64 = 131071u64
 const WSIZE: U64 = 32768u64
 const WMASK: U64 = 32767u64
 const MIN_MATCH: U64 = 3u64
 const MAX_MATCH: U64 = 258u64
-const SYM_CAP: U64 = 16383u64       // zlib's lit_bufsize - 1 at memLevel 8: a block's symbols
-const TOO_FAR: U64 = 4096u64        // a match of 3 farther than this is a literal (zlib)
+const SYM_CAP: U64 = 32767u64       // a block's symbols (zlib's lit_bufsize - 1 at memLevel 9)
+const TOO_FAR: U64 = 4096u64        // before the first block: a match of 3 farther than this is a literal (zlib)
 
 // symbol encoding in E_SYM: a literal is its byte; a match is SYM_MATCH | (len - 3) |
 // (dist - 1) << 8
@@ -82,26 +84,43 @@ inline fun wsSet32(ew: &mut Bytes, at: U64, v: U64) {
   if (at <= ew.len && ew.len - at >= 4u64) { ew.storeLe32(at, v.truncU32()) }
 }
 
-// The hash of the 3 bytes at src[p..] (Fibonacci hashing of their little-endian word); 0
-// when fewer than 3 are left.
-inline fun hash3(src: &Bytes, p: U64): U64 {
+// The shift that takes a 32-bit product to its hash bits: 32 - hashBits(n), clamped.
+inline fun hashShift(n: U64): U64 {
+  val hb = hashBits(n)
+  if (hb > HASH_MAX || hb < HASH_MIN) { 32u64 - HASH_MAX } else { 32u64 - hb }
+}
+
+// The hash bits for an input of n bytes: enough to spread its positions, between HASH_MIN
+// and HASH_MAX (clever-zip: a small entry clears a small table).
+fun hashBits(n: U64): U64 {
+  var hb = HASH_MIN
+  for (k in 0u64 until HASH_MAX - HASH_MIN) {
+    if ((1u64 << hb) >= n) { break }
+    hb = hb + 1u64
+  }
+  hb
+}
+
+// The hash of the 3 bytes at src[p..] (Fibonacci hashing of their little-endian word, the
+// top 32 - hs bits); 0 when fewer than 3 are left.
+inline fun hash3(src: &Bytes, p: U64, hs: U64): U64 {
   if (p <= src.len && src.len - p >= 4u64) {
-    (((src.loadLe32(p) & 0xFFFFFFu32) *% 0x9E3779B1u32) >> 17).toU64()
+    (((src.loadLe32(p) & 0xFFFFFFu32) *% 0x9E3779B1u32) >> (hs & 31u64).truncU32()).toU64()
   } else if (p <= src.len && src.len - p == 3u64) {
     val w = src[p].toU32() | (src[p + 1u64].toU32() << 8) | (src[p + 2u64].toU32() << 16)
-    ((w *% 0x9E3779B1u32) >> 17).toU64()
+    ((w *% 0x9E3779B1u32) >> (hs & 31u64).truncU32()).toU64()
   } else { 0u64 }
 }
 
 // The hash of the 4 bytes at src[p..] (for Z_FILTERED, which drops matches <= 5 bytes).
-inline fun hash4(src: &Bytes, p: U64): U64 =
+inline fun hash4(src: &Bytes, p: U64, hs: U64): U64 =
   if (p <= src.len && src.len - p >= 4u64) {
-    ((src.loadLe32(p) *% 0x9E3779B1u32) >> 17).toU64()
+    ((src.loadLe32(p) *% 0x9E3779B1u32) >> (hs & 31u64).truncU32()).toU64()
   } else { 0u64 }
 
 // Inserts position p into its chain: the old head (position + 1, 0 for none).
-inline fun insertPos(ew: &mut Bytes, src: &Bytes, p: U64): U64 {
-  val h = hash3(src, p) & WMASK
+inline fun insertPos(ew: &mut Bytes, src: &Bytes, p: U64, hs: U64): U64 {
+  val h = hash3(src, p, hs) & HMASK
   val head = wsGet32(ew, E_HEAD + h * 4u64)
   wsSet32(ew, E_PREV + (p & WMASK) * 4u64, head)
   wsSet32(ew, E_HEAD + h * 4u64, p +% 1u64)
@@ -110,8 +129,8 @@ inline fun insertPos(ew: &mut Bytes, src: &Bytes, p: U64): U64 {
 
 // Inserts position p using a 4-byte hash (for Z_FILTERED: avoids 3-byte hash collisions
 // when matches of <= 5 bytes are discarded).
-inline fun insertPos4(ew: &mut Bytes, src: &Bytes, p: U64): U64 {
-  val h = hash4(src, p) & WMASK
+inline fun insertPos4(ew: &mut Bytes, src: &Bytes, p: U64, hs: U64): U64 {
+  val h = hash4(src, p, hs) & HMASK
   val head = wsGet32(ew, E_HEAD + h * 4u64)
   wsSet32(ew, E_PREV + (p & WMASK) * 4u64, head)
   wsSet32(ew, E_HEAD + h * 4u64, p +% 1u64)

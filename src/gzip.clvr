@@ -30,7 +30,7 @@ fun noNul(b: &Bytes): Bool {
 }
 
 // zlib's XFL: 2 for the slowest level, 4 for the fastest
-inline fun gzipXfl(level: U64): U64 = if (level == 9u64) { 2u64 } else if (level <= 1u64) { 4u64 } else { 0u64 }
+inline fun gzipXfl(level: U64): U64 = if (level >= 9u64) { 2u64 } else if (level <= 1u64) { 4u64 } else { 0u64 }
 
 // The gzip flag byte of a header with these fields.
 inline fun gzipFlg(hasName: Bool, hasComment: Bool, hcrc: Bool): U64 =
@@ -51,7 +51,7 @@ law gzip_flg_roundtrip(hasName: Bool, hasComment: Bool, hcrc: Bool): flgFieldsOk
 // flags: GZ_HCRC | os << 8 (the OS byte; 255 is "unknown", 3 Unix).
 fun gzipWrite(dst: &mut Bytes, src: &Bytes, level: U64, mtime: U64, name: &Bytes, comment: &Bytes, flags: U64,
     ws: &mut Bytes): U64 {
-  if (level > 9u64 || mtime > 0xFFFFFFFFu64) { return perr(ERR_ARGUMENT) }
+  if (level > MAX_LEVEL || mtime > 0xFFFFFFFFu64) { return perr(ERR_ARGUMENT) }
   if (ws.len < E_WS) { return perr(ERR_WS_TOO_SMALL) }
   if (!noNul(name) || !noNul(comment)) { return perr(ERR_ARGUMENT) }
   val n = src.len
