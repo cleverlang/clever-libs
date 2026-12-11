@@ -1,6 +1,7 @@
 // js-yaml 4.1.0 as the reference: what clevertools computes, and whether ours agrees.
 import { REASONS } from "./yaml.mjs";
 import yaml from "/Users/betterclever/projects/clever/bench-clevertools/rivals/node_modules/js-yaml/index.js";
+yaml.__path = "/Users/betterclever/projects/clever/bench-clevertools/rivals/node_modules/js-yaml/index.js";
 export { yaml };
 
 // clevertools' YAML -> JSON: JSON.stringify(yaml.load(text), null, 2) (all: loadAll's array)

@@ -21,8 +21,20 @@ inline fun putc(out: &mut Bytes, o: U64, c: U8): U64 {
 }
 
 fun putIndent(out: &mut Bytes, o0: U64, indent: U64, depth: U64): U64 {
-  var o = putc(out, o0, 10u8)
   val k = indent *% depth
+  if (o0 < out.len && out.len - o0 > k +% 8u64 && k < 0x1_0000_0000u64) {
+    out[o0] = 10u8
+    val o = o0 + 1u64
+    // spaces 8 at a time (the last store may run past the indentation, inside out)
+    var i = 0u64
+    for (it in 0u64 until k / 8u64 + 1u64) {
+      if (i >= k) { break }
+      if (o + i + 8u64 <= out.len) { out.storeLe64(o + i, 0x2020_2020_2020_2020u64) }
+      i = i + 8u64
+    }
+    return o + k
+  }
+  val o = putc(out, o0, 10u8)
   if (o <= out.len && k <= out.len - o) {
     for (i in 0u64 until k) { out[o + i] = 32u8 }
   }
@@ -121,6 +133,13 @@ fun putNum(out: &mut Bytes, o: U64, sb: &mut Bytes, t: U64, bits: U64): U64 {
 }
 
 fun putLitOut(out: &mut Bytes, o: U64, which: U64): U64 {
+  val len = if (which == 2u64) { 5u64 } else { 4u64 }
+  if (o < out.len && out.len - o >= 8u64) {
+    // "null", "true", "fals" + "e"
+    out.storeLe32(o, if (which == 0u64) { 0x6c6c_756eu32 } else if (which == 1u64) { 0x6575_7274u32 } else { 0x736c_6166u32 })
+    out[o + 4u64] = 101u8
+    return o + len
+  }
   val lit = if (which == 0u64) { b"null" } else if (which == 1u64) { b"true" } else { b"false" }
   for (i in 0u64 until lit.len) { if (o + i < out.len) { out[o + i] = lit[i] } }
   o +% lit.len

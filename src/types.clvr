@@ -24,6 +24,37 @@ inline fun implicitStart(c: U8): Bool =
   c == 126u8 || c == 110u8 || c == 78u8 || c == 116u8 || c == 84u8 || c == 102u8 || c == 70u8
     || isDigit(c) || c == 45u8 || c == 43u8 || c == 46u8 || c == 60u8
 
+// the shape of x[a, e) for the fast cases of implicitText: 1 an integer [-]?[1-9][0-9]{0,14}
+// or "0", 2 a float [-]?[0-9]+\.[0-9]+ (with the point's position), 0 anything else
+fun numShape(x: &Bytes, a: U64, e: U64): (U64, U64) {
+  if (e > x.len || a >= e) { return (0u64, 0u64) }
+  var p = a
+  val neg = x[p] == 45u8
+  if (neg) { p = p + 1u64 }
+  val ds = p
+  for (it in 0u64 until e - a) {
+    if (p >= e || !isDigit(x[p])) { break }
+    p = p + 1u64
+  }
+  val nd = p - ds
+  if (nd == 0u64) { return (0u64, 0u64) }
+  if (p == e) {
+    if (nd > 15u64) { return (0u64, 0u64) }
+    if (x[ds] == 48u8 && (nd > 1u64 || neg)) { return (0u64, 0u64) }
+    return (1u64, 0u64)
+  }
+  if (x[p] != 46u8) { return (0u64, 0u64) }
+  val dot = p
+  p = p + 1u64
+  val fs = p
+  for (it in 0u64 until e - a) {
+    if (p >= e || !isDigit(x[p])) { break }
+    p = p + 1u64
+  }
+  if (p != e || p == fs) { return (0u64, 0u64) }
+  (2u64, dot)
+}
+
 // resolve + construct of the implicit types on the text x[a, e) of node `str`:
 // (error, tag code, result) — tag TAG_Q and the node itself when none matches
 fun implicitText(ws: &mut Slice<U64>, x: &Bytes, a: U64, e: U64, str: U64): (U64, U64, U64) {
@@ -32,6 +63,23 @@ fun implicitText(ws: &mut Slice<U64>, x: &Bytes, a: U64, e: U64, str: U64): (U64
   if (len == 0u64) { return (0u64, TAG_Q, str) }
   val c = x[a]
   if (!implicitStart(c)) { return (0u64, TAG_Q, str) }
+  if (isDigit(c) || c == 45u8) {
+    val (shape, dot) = numShape(x, a, e)
+    if (shape == 1u64) {
+      // [-]digits, at most 15, no leading zero (nor "-0"): exact as a double
+      var v = 0u64
+      for (j in a until e) { if (isDigit(x[j])) { v = v *% 10u64 +% (x[j] - 48u8).toU64() } }
+      val bits = v.toF64().toBits() | (if (c == 45u8) { 0x8000_0000_0000_0000u64 } else { 0u64 })
+      val n1 = mk(ws, K_NUM, 0u64, bits)
+      return (if (n1 == 0u64) { E_WS } else { 0u64 }, TAG_INT, n1)
+    }
+    if (shape == 2u64 && ws.len >= NUMWS + 2u64 * BIG) {
+      // [-]digits.digits: the float pattern's, and not an integer's
+      val (bits, ok) = exactDouble(x, a, e, dot, e, ws.sub(NUMWS, 2u64 * BIG))
+      val n2 = mk(ws, K_NUM, 0u64, if (ok) { bits } else { (bits & 0x8000_0000_0000_0000u64) | 0x7FF0_0000_0000_0000u64 })
+      return (if (n2 == 0u64) { E_WS } else { 0u64 }, TAG_FLOAT, n2)
+    }
+  }
   if (isNullText(x, a, e)) { return (0u64, TAG_NULL, 0u64) }
   val (isB, bv) = boolText(x, a, e)
   if (isB) {

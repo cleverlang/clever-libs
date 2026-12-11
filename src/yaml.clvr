@@ -188,3 +188,34 @@ export fun clever_yaml_to_json(src: &Bytes, ws: &mut Slice<U64>, sb: &mut Bytes,
   if (isError(r)) { return r }
   clever_yaml_emit_json(src, ws, sb, out, flags, limit)
 }
+
+// ---- JSON to YAML ----------------------------------------------------------------------------
+
+// yaml.dump(JSON.parse(src), { lineWidth: -1, noRefs: true }) into out: the length, or an
+// error: E_JSON (not JSON; clever_yaml_json_error_pos(ws) is the byte where it fails),
+// E_UTF8, E_DEPTH, E_WS / E_SB / E_OUT (as clever_yaml_to_json's)
+@noabort(strict)
+export fun clever_yaml_json_to_yaml(src: &Bytes, ws: &mut Slice<U64>, sb: &mut Bytes, out: &mut Bytes): U64 {
+  if (src.len >= MAX_LEN) { return perr(E_TOO_LARGE) }
+  if (ws.len < ARENA + 64u64) { return perr(E_WS) }
+  if (sb.len < 128u64) { return perr(E_SB) }
+  for (i in 0u64 until HDR) { wset(ws, i, 0u64) }
+  wset(ws, H_TOP, ARENA)
+  val (nul, utf8) = scanInput(src)
+  if (!utf8) { return perr(E_UTF8) }
+  val root = jsonParse(ws, sb, src)
+  if (isError(root)) { return root }
+  val top = wget(ws, H_SBTOP)
+  if (top > sb.len || sb.len - top < 64u64) { return perr(E_SB) }
+  val r = dumpYaml(ws, src, sb, out, root, 0xFFFF_FFFF_FFFFu64)
+  if (isError(r)) { return r }
+  if (r > out.len) {
+    wset(ws, H_NEED, r)
+    return perr(E_OUT)
+  }
+  r
+}
+
+// after E_JSON: the byte offset where the JSON text stops being JSON
+@noabort(strict)
+export fun clever_yaml_json_error_pos(ws: &Slice<U64>): U64 = wget(ws, H_ERR_POS)

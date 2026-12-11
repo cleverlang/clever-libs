@@ -82,6 +82,18 @@ fun jsNum(v: &mut Bytes, p: U64, b: U64): U64 {
     v[o] = 48u8
     return o + 1u64 - p
   }
+  // an integer below 2^53: its digits are the shortest ones
+  val be = mag >> 52
+  if (be >= 1023u64 && be < 1075u64) {
+    val sh = 1075u64 - be
+    val m = (mag & 0xF_FFFF_FFFF_FFFFu64) | 0x10_0000_0000_0000u64
+    if ((m & ((1u64 << sh) -% 1u64)) == 0u64) {
+      val iv = m >> sh
+      val ni = digitCount(iv)
+      putDigits(v, o, iv, ni)
+      return o + ni - p
+    }
+  }
   val (s, e) = shortest(mag)
   val nd = digitCount(s)
   // value = 0.D 10^n
