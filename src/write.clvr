@@ -143,8 +143,10 @@ fun emitStreamDict(o: &mut Buf<U8>, d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>,
   o.append(b">>")
 }
 
-// zlib of x at level 6 (ws: E_WS bytes); empty on failure
-fun zlibOf(x: &Bytes, ws: &mut Bytes): Bytes {
+// zlib of x at level 6 (ws: E_WS bytes, allocated on first use); empty on failure
+fun zlibOf(x: &Bytes, ws: &mut Buf<U8>): Bytes {
+  if (x.len < ZSMALL_MAX) { return zlibSmall(x) }
+  if (ws.len < E_WS) { ws.resize(E_WS, 0u8) }
   var z = Bytes.zeros(zlibBound(x.len))
   val r = zlibInto(z, 0u64, x, 6u64, ws)
   if (isError(r)) { return Bytes() }
@@ -156,7 +158,7 @@ fun zlibOf(x: &Bytes, ws: &mut Bytes): Bytes {
 // into the object-stream body osb (its offset recorded in mem)
 fun emitObject(o: &mut Buf<U8>, osb: &mut Buf<U8>, mem: &mut Buf<U64>, xt: &mut Buf<U64>,
     d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, order: &mut Buf<U64>, g: U64, num: U64,
-    flags: U64, enc: &Enc, ctr: &mut U64, ws: &mut Bytes) {
+    flags: U64, enc: &Enc, ctr: &mut U64, ws: &mut Buf<U8>) {
   val k = og(ot, g, O_DOC)
   val synth = oflag(ot, g, F_SYNTH)
   val vs = og(ot, g, O_A)
@@ -257,7 +259,7 @@ fun writePdf(d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, root: U64, info: U64, 
   var mem = Buf<U64>()
   var xt = Buf<U64>()
   var ctr = 0u64
-  var ws = Bytes.zeros(E_WS)
+  var ws = Bytes()
   val rootN = outNum(ot, order, root)
   val infoN = outNum(ot, order, info)
   val encN = if (enc.on) { outNum(ot, order, enc.gid) } else { 0u64 }
@@ -341,10 +343,13 @@ fun writePdf(d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, root: U64, info: U64, 
     xb.pushBe32(bg(xt, 3u64 *% i +% 1u64).truncU32())
     xb.pushBe16(bg(xt, 3u64 *% i +% 2u64).truncU16())
   }
-  val xz = zlibOf(xb, ws)
+  // a small cross-reference stream is left unfiltered (compressing it saves little)
+  val small = xb.len < 256u64
+  val xz = if (small) { xb.share() } else { zlibOf(xb, ws) }
   val xo = o.len
   pushDec(o, xn)
-  o.append(b" 0 obj\n<</Type/XRef/W[1 4 2]/Filter/FlateDecode/Length ")
+  if (small) { o.append(b" 0 obj\n<</Type/XRef/W[1 4 2]/Length ") }
+  else { o.append(b" 0 obj\n<</Type/XRef/W[1 4 2]/Filter/FlateDecode/Length ") }
   pushDec(o, xz.len)
   trailerEntries(o, d, ot, dt, order, size, rootN, infoN, encN, idk, enc, ctr)
   o.append(b">>\nstream\n")

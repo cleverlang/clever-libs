@@ -131,29 +131,20 @@ inline fun bset(b: &mut Buf<U64>, i: U64, v: U64) { if (i < b.len) { b[i] = v } 
 // frame slots: node gid, kids cursor, kids end, then the 8 inherited spans
 const FRW: U64 = 11u64
 
-// the four inheritable attributes of node g over `inh` (8 spans)
-fun inheritFrom(d: &Bytes, ot: &Buf<U64>, g: U64, inh: &mut Array<U64, 8>) {
-  val vs = og(ot, g, O_A)
-  val ve = og(ot, g, O_B)
-  val (a, b) = dictGet(d, vs, ve, b"Resources")
-  if (a != NONE) { inh[0] = a; inh[1] = b }
-  val (c, e) = dictGet(d, vs, ve, b"MediaBox")
-  if (c != NONE) { inh[2] = c; inh[3] = e }
-  val (f, h) = dictGet(d, vs, ve, b"CropBox")
-  if (f != NONE) { inh[4] = f; inh[5] = h }
-  val (i, j) = dictGet(d, vs, ve, b"Rotate")
-  if (i != NONE) { inh[6] = i; inh[7] = j }
+// the keys a page tree node is read for, in one pass (dictGetMany)
+
+// the four inheritable attributes of a node (its dictGetMany spans nk) over `inh`
+fun inheritFrom(nk: &Array<U64, 16>, inh: &mut Array<U64, 8>) {
+  for (j in 0u64 until 8u64) {
+    if (nk[j & 6u64] != NONE) { inh[j] = nk[j] }
+  }
 }
 
-// is object g a page tree node (it has /Kids, or /Type /Pages)?
-fun isPagesNode(d: &Bytes, ot: &Buf<U64>, g: U64): Bool {
-  val vs = og(ot, g, O_A)
-  val ve = og(ot, g, O_B)
-  val (ts, te) = dictGet(d, vs, ve, b"Type")
-  if (valIsName(d, ts, te, b"Pages")) { return true }
-  if (valIsName(d, ts, te, b"Page")) { return false }
-  val (ks, ke) = dictGet(d, vs, ve, b"Kids")
-  ks != NONE
+// is a node (its spans nk) a page tree node (it has /Kids, or /Type /Pages)?
+fun isPagesNode(d: &Bytes, nk: &Array<U64, 16>): Bool {
+  if (valIsName(d, nk[8], nk[9], b"Pages")) { return true }
+  if (valIsName(d, nk[8], nk[9], b"Page")) { return false }
+  nk[10] != NONE
 }
 
 // Append document k's pages, in order, to pages; mark its tree nodes in `nodes` (global
@@ -167,9 +158,11 @@ fun collectPages(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, pages: &mut Bu
   var seen = Bytes.zeros(ocount(ot))
   var stack = Buf<U64>()
   var inh = [NONE; 8]
+  var nk = [NONE; 16]
+  dictGetMany(d, og(ot, root, O_A), og(ot, root, O_B), b"/Resources/MediaBox/CropBox/Rotate/Type/Kids", nk)
   // a root that is itself a page (seen in broken files)
-  if (!isPagesNode(d, ot, root)) {
-    inheritFrom(d, ot, root, inh)
+  if (!isPagesNode(d, nk)) {
+    inheritFrom(nk, inh)
     pushPage(pages, root, k, inh)
     return 0u64
   }
@@ -191,12 +184,13 @@ fun collectPages(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, pages: &mut Bu
       if (kid != NONE && getB(seen, kid) == 0u64 && valKind(d, og(ot, kid, O_A), og(ot, kid, O_B)) == K_DOPEN) {
         putB(seen, kid, 1u8)
         for (j in 0u64 until 8u64) { inh[j] = bg(stack, top +% 3u64 +% j) }
-        if (isPagesNode(d, ot, kid)) {
+        dictGetMany(d, og(ot, kid, O_A), og(ot, kid, O_B), b"/Resources/MediaBox/CropBox/Rotate/Type/Kids", nk)
+        if (isPagesNode(d, nk)) {
           if (stack.len / FRW >= PAGE_DEPTH) { return ERR_PDF_PAGES }
           pushFrame(d, ot, dt, kid, inh, stack)
           nodes.push(kid)
         } else {
-          inheritFrom(d, ot, kid, inh)
+          inheritFrom(nk, inh)
           pushPage(pages, kid, k, inh)
         }
       }
@@ -215,8 +209,10 @@ fun pushPage(pages: &mut Buf<U64>, g: U64, k: U64, inh: &Array<U64, 8>) {
 fun pushFrame(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, g: U64, inh0: &Array<U64, 8>, stack: &mut Buf<U64>): Bool {
   var inh = [NONE; 8]
   for (j in 0u64 until 8u64) { inh[j] = inh0[j] }
-  inheritFrom(d, ot, g, inh)
-  val (ks, ke) = objGet(d, ot, dt, g, b"Kids")
+  var nk = [NONE; 16]
+  dictGetMany(d, og(ot, g, O_A), og(ot, g, O_B), b"/Resources/MediaBox/CropBox/Rotate/Type/Kids", nk)
+  inheritFrom(nk, inh)
+  val (ks, ke) = resolve(d, ot, dt, og(ot, g, O_DOC), nk[10], nk[11])
   if (ks == NONE || valKind(d, ks, ke) != K_AOPEN) { return false }
   var t = [0u64; 5]
   val q = nextTok(d, ks, ke, t)

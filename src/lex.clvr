@@ -34,6 +34,9 @@ const INT_CAP: U64 = 0x0FFFFFFFFFFFFFFFu64
 
 const CLS: Array<U8, 256> = [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
+// bytes the nested-value scan stops at: ( < > [ ] %
+const NEST: Array<U8, 256> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
 inline fun at(b: &Bytes, i: U64): U64 = if (i < b.len) { b[i].toU64() } else { 0u64 }
 inline fun cls(c: U64): U64 = CLS[c & 255u64].toU64()
 inline fun isWs(c: U64): Bool = cls(c) == 1u64
@@ -212,21 +215,48 @@ fun skipValue(b: &Bytes, p: U64, e: U64): U64 {
 }
 
 // past the close of a dictionary or array whose open ends at p: the end, or NONE.
-// Brackets of the two kinds count together (a mismatched close still closes).
-fun skipNested(b: &Bytes, p: U64, e: U64): U64 {
+// Brackets of the two kinds count together (a mismatched close still closes). A byte scan:
+// strings, hexadecimal strings and comments are skipped whole; nothing else matters.
+fun skipNested(b: &Bytes, p: U64, e0: U64): U64 {
+  val e = minU(e0, b.len)
   if (p >= e) { return NONE }
   var depth = 1u64
   var i = p
-  var t = [0u64; 5]
   for (it in 0u64 until e - p) {
-    i = nextTok(b, i, e, t)
-    val k = t[T_K]
-    if (k == K_DOPEN || k == K_AOPEN) { depth = depth +% 1u64 }
-    else if (k == K_DCLOSE || k == K_ACLOSE) {
+    if (i >= e) { return NONE }
+    val c = b[i].toU64()
+    if (c == 40u64) {
+      val q = strEnd(b, i, e)
+      if (q == NONE) { return NONE }
+      i = q
+    } else if (c == 60u64) {
+      if (at(b, i +% 1u64) == 60u64) { depth = depth +% 1u64; i = i +% 2u64 }
+      else {
+        val q = hexEnd(b, i, e)
+        if (q == NONE) { return NONE }
+        i = q
+      }
+    } else if (c == 62u64) {
+      if (at(b, i +% 1u64) == 62u64) {
+        depth = depth -% 1u64
+        i = i +% 2u64
+        if (depth == 0u64) { return if (i <= e) { i } else { NONE } }
+      } else { i = i +% 1u64 }
+    } else if (c == 91u64) { depth = depth +% 1u64; i = i +% 1u64 }
+    else if (c == 93u64) {
       depth = depth -% 1u64
+      i = i +% 1u64
       if (depth == 0u64) { return i }
+    } else if (c == 37u64) { i = lineEnd(b, i, e) }
+    else {
+      // a run of bytes that matter to nothing here
+      var j = i +% 1u64
+      for (k in 0u64 until e - i) {
+        if (j >= e || NEST[at(b, j) & 255u64] != 0u8) { break }
+        j = j +% 1u64
+      }
+      i = j
     }
-    else if (k == K_EOF || k == K_BAD) { return NONE }
   }
   NONE
 }
@@ -248,6 +278,47 @@ fun dictGet(b: &Bytes, vs: U64, ve: U64, key: &Bytes): (U64, U64) {
     p = q
   }
   (NONE, NONE)
+}
+
+// The values of up to 8 keys of the dictionary at [vs, ve) in one pass: keys is the
+// '/'-separated list (b"/Type/Kids"), out[2i], out[2i + 1] the span of key i's value
+// (NONE when absent; the first occurrence wins).
+fun dictGetMany(b: &Bytes, vs: U64, ve: U64, keys: &Bytes, out: &mut Array<U64, 16>) {
+  for (i in 0u64 until 16u64) { out[i] = NONE }
+  var t = [0u64; 5]
+  var p = nextTok(b, vs, ve, t)
+  if (t[T_K] != K_DOPEN || p > ve) { return }
+  for (it in 0u64 until ve - p) {
+    p = nextTok(b, p, ve, t)
+    if (t[T_K] != K_NAME) { return }
+    val s = skipWs(b, p, ve)
+    val q = skipValue(b, s, ve)
+    if (q == NONE) { return }
+    val slot = keyIndex(b, t[T_S], t[T_E], keys)
+    if (slot < 8u64 && out[2u64 * slot] == NONE) { out[2u64 * slot] = s; out[2u64 * slot + 1u64] = q }
+    p = q
+  }
+}
+
+// the index of name token b[ks, ke) ("/Key") in the '/'-separated list keys, or NONE
+fun keyIndex(b: &Bytes, ks: U64, ke: U64, keys: &Bytes): U64 {
+  if (ke < ks) { return NONE }
+  val n = ke - ks
+  var idx = 0u64
+  for (i in 0u64 until keys.len) {
+    if (at(keys, i) == 47u64) {
+      if (n <= keys.len - i) {
+        var same = true
+        for (j in 0u64 until n) {
+          if (at(b, ks +% j) != at(keys, i +% j)) { same = false; break }
+        }
+        val after = i +% n
+        if (same && (after == keys.len || at(keys, after) == 47u64)) { return idx }
+      }
+      idx = idx +% 1u64
+    }
+  }
+  NONE
 }
 
 // the first token of the value [vs, ve)

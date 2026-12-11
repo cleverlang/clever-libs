@@ -1,0 +1,94 @@
+package pdf
+
+// A small-input zlib encoder (RFC 1950/1951): greedy LZ77 on a 4096-entry hash of three
+// bytes (one candidate, 32 KiB window) and the fixed Huffman code, one block. For the
+// object streams and cross-reference streams of small documents, where setting up the
+// full encoder (deflate.clvr's 335 KB workspace and 128 KB of hash heads) costs more
+// than compressing: zlibOf uses it below ZSMALL_MAX bytes.
+
+const ZSMALL_MAX: U64 = 16384u64
+
+const FIXED_LIT: Array<U16, 288> = [12, 140, 76, 204, 44, 172, 108, 236, 28, 156, 92, 220, 60, 188, 124, 252, 2, 130, 66, 194, 34, 162, 98, 226, 18, 146, 82, 210, 50, 178, 114, 242, 10, 138, 74, 202, 42, 170, 106, 234, 26, 154, 90, 218, 58, 186, 122, 250, 6, 134, 70, 198, 38, 166, 102, 230, 22, 150, 86, 214, 54, 182, 118, 246, 14, 142, 78, 206, 46, 174, 110, 238, 30, 158, 94, 222, 62, 190, 126, 254, 1, 129, 65, 193, 33, 161, 97, 225, 17, 145, 81, 209, 49, 177, 113, 241, 9, 137, 73, 201, 41, 169, 105, 233, 25, 153, 89, 217, 57, 185, 121, 249, 5, 133, 69, 197, 37, 165, 101, 229, 21, 149, 85, 213, 53, 181, 117, 245, 13, 141, 77, 205, 45, 173, 109, 237, 29, 157, 93, 221, 61, 189, 125, 253, 19, 275, 147, 403, 83, 339, 211, 467, 51, 307, 179, 435, 115, 371, 243, 499, 11, 267, 139, 395, 75, 331, 203, 459, 43, 299, 171, 427, 107, 363, 235, 491, 27, 283, 155, 411, 91, 347, 219, 475, 59, 315, 187, 443, 123, 379, 251, 507, 7, 263, 135, 391, 71, 327, 199, 455, 39, 295, 167, 423, 103, 359, 231, 487, 23, 279, 151, 407, 87, 343, 215, 471, 55, 311, 183, 439, 119, 375, 247, 503, 15, 271, 143, 399, 79, 335, 207, 463, 47, 303, 175, 431, 111, 367, 239, 495, 31, 287, 159, 415, 95, 351, 223, 479, 63, 319, 191, 447, 127, 383, 255, 511, 0, 64, 32, 96, 16, 80, 48, 112, 8, 72, 40, 104, 24, 88, 56, 120, 4, 68, 36, 100, 20, 84, 52, 116, 3, 131, 67, 195, 35, 163, 99, 227]
+const FIXED_DIST: Array<U8, 32> = [0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31]
+
+// literal/length symbol s's code length in the fixed code
+inline fun fixedLen(s: U64): U64 = if (s < 144u64) { 8u64 } else if (s < 256u64) { 9u64 } else if (s < 280u64) { 7u64 } else { 8u64 }
+
+inline fun zhash3(x: &Bytes, i: U64): U64 =
+  ((at(x, i) | (at(x, i +% 1u64) << 8) | (at(x, i +% 2u64) << 16)) *% 0x9E3779B1u64 >> 20) & 4095u64
+
+// append bits (at most 32 at a time) to o through the accumulator (acc, nb)
+inline fun putBits(o: &mut Buf<U8>, acc: &mut U64, nb: &mut U64, v: U64, n: U64) {
+  acc = acc | (v << (nb & 63u64))
+  nb = nb +% n
+  if (nb >= 32u64) {
+    o.pushLe32(acc.truncU32())
+    acc = acc >> 32
+    nb = nb -% 32u64
+  }
+}
+
+inline fun putSym(o: &mut Buf<U8>, acc: &mut U64, nb: &mut U64, s: U64) {
+  putBits(o, acc, nb, FIXED_LIT[s % 288u64].toU64(), fixedLen(s))
+}
+
+// the zlib stream of x[0, n)
+fun zlibSmall(x: &Bytes): Bytes {
+  var o = Bytes()
+  o.push(0x78u8)
+  o.push(0x01u8)
+  var acc = 0u64
+  var nb = 0u64
+  putBits(o, acc, nb, 3u64, 3u64)    // BFINAL, BTYPE 01
+  var head = [0u32; 4096]
+  val n = x.len
+  var i = 0u64
+  for (it in 0u64 until n) {
+    if (i >= n) { break }
+    var len = 0u64
+    var dist = 0u64
+    if (n - i >= 3u64) {
+      val h = zhash3(x, i)
+      val cand = head[h].toU64()
+      head[h] = (i +% 1u64).truncU32()
+      if (cand != 0u64 && cand - 1u64 < i && i - (cand - 1u64) <= 32768u64) {
+        val c = cand - 1u64
+        val maxl = minU(258u64, n - i)
+        var l = 0u64
+        for (k in 0u64 until maxl) {
+          if (at(x, c +% k) != at(x, i +% k)) { break }
+          l = k +% 1u64
+        }
+        if (l >= 3u64) { len = l; dist = i - c }
+      }
+    }
+    if (len >= 3u64) {
+      val ls = lenSym(len)
+      putSym(o, acc, nb, ls)
+      val li = (ls - 257u64) % 29u64
+      putBits(o, acc, nb, (len -% LEN_BASE[li].toU64()) & 31u64, LEN_EXTRA[li].toU64())
+      val ds = distSym(dist) % 30u64
+      putBits(o, acc, nb, FIXED_DIST[ds].toU64(), 5u64)
+      putBits(o, acc, nb, (dist -% DIST_BASE[ds].toU64()) & 8191u64, DIST_EXTRA[ds].toU64())
+      // hash the positions the match covers (the first few: enough for text)
+      for (k in 1u64 until minU(len, 4u64)) {
+        if (i +% k +% 3u64 <= n) { head[zhash3(x, i +% k)] = (i +% k +% 1u64).truncU32() }
+      }
+      i = i +% len
+    } else {
+      putSym(o, acc, nb, at(x, i))
+      i = i +% 1u64
+    }
+  }
+  putSym(o, acc, nb, 256u64)
+  // flush the accumulator
+  for (k in 0u64 until 8u64) {
+    if (nb > 0u64) {
+      o.push((acc & 255u64).truncU8())
+      acc = acc >> 8
+      nb = if (nb >= 8u64) { nb - 8u64 } else { 0u64 }
+    }
+  }
+  o.pushBe32(adler32Update(1u32, x, 0u64, x.len))
+  o
+}

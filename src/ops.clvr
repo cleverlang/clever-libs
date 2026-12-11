@@ -95,20 +95,19 @@ fun synthPage(d: &mut Buf<U8>, ot: &Buf<U64>, dt: &Buf<U64>, pages: &Buf<U64>, p
   o.append(b"<</Type/Page/Parent ")
   pushDec(o, parent -% dg(dt, k, D_BASE))
   o.append(b" 0 R")
-  val (r0, r1) = dictGet(d, vs, ve, b"Resources")
-  if (r0 == NONE) {
+  var own = [NONE; 16]
+  dictGetMany(d, vs, ve, b"/Resources/MediaBox/CropBox", own)
+  if (own[0] == NONE) {
     val ix = bg(pages, b +% PG_RES)
     o.append(b"/Resources")
     if (ix != NONE) { o.push(32u8); pushRange(o, d, ix, bg(pages, b +% PG_RES +% 1u64)) } else { o.append(b"<<>>") }
   }
-  val (m0, m1) = dictGet(d, vs, ve, b"MediaBox")
-  if (m0 == NONE) {
+  if (own[2] == NONE) {
     val ix = bg(pages, b +% PG_MB)
     o.append(b"/MediaBox")
     if (ix != NONE) { o.push(32u8); pushRange(o, d, ix, bg(pages, b +% PG_MB +% 1u64)) } else { o.append(b"[0 0 612 792]") }
   }
-  val (c0, c1) = dictGet(d, vs, ve, b"CropBox")
-  if (c0 == NONE && bg(pages, b +% PG_CB) != NONE) {
+  if (own[4] == NONE && bg(pages, b +% PG_CB) != NONE) {
     o.append(b"/CropBox ")
     pushRange(o, d, bg(pages, b +% PG_CB), bg(pages, b +% PG_CB +% 1u64))
   }
