@@ -1,0 +1,26 @@
+package brotli
+
+@noabort(strict)
+export fun clever_brotli_dictionary(dst: &mut Bytes): U64 {
+  if (dst.len < DICT_SIZE) { return 0u64 }
+  for (i in 0u64 until DICT_SIZE) { dst[i] = DICT[i] }
+  DICT_SIZE
+}
+
+// ---------------------------------------------------------------- decoding
+//
+//   clever_brotli_decode_ws_size()            workspace bytes of the decoder (fixed)
+//   clever_brotli_decode(dst, src, ws)        decodes the stream src: bytes written, or an
+//                                             error (ERR_DST_TOO_SMALL: dst is too small)
+
+@noabort(strict)
+export fun clever_brotli_decode_ws_size(): U64 = WS_SIZE
+
+@noabort(strict)
+export fun clever_brotli_decode(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 = decodeStream(dst, src, ws)
+
+@noabort(strict)
+export fun clever_brotli_is_error(r: U64): Bool = isError(r)
+
+@noabort(strict)
+export fun clever_brotli_error_code(r: U64): U64 = errorCode(r)

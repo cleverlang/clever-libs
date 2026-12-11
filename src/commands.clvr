@@ -1,0 +1,334 @@
+package brotli
+
+// The commands of a compressed meta-block (RFC 7932 §9.3): insert-and-copy symbols, their
+// literals in the literal context model (§7), distances (§4) and static dictionary
+// references (§8). The bit reader lives in locals here: a 64-bit buffer `bb` of `nb` valid
+// bits, refilled 8 bytes at a time while 8 input bytes remain and a byte at a time after
+// (zero bytes past the end, counted in `over`, as in bits.clvr).
+
+inline fun refill(src: &Bytes, bb: U64, nb0: U64, ip: U64, over: U64): (U64, U64, U64, U64) {
+  val nb = nb0 & 63u64
+  if (ip <= src.len && src.len - ip >= 8u64) {
+    (bb | (src.loadLe64(ip) << nb), nb | 56u64, ip + 7u64 - ((nb >> 3) & 7u64), over)
+  } else { refillSlow(src, bb, nb, ip, over) }
+}
+
+fun refillSlow(src: &Bytes, bb0: U64, nb0: U64, ip0: U64, over0: U64): (U64, U64, U64, U64) {
+  var bb = bb0
+  var nb = nb0 & 63u64
+  var ip = ip0
+  var over = over0
+  for (j in 0u64 until 8u64) {
+    if (nb < 56u64) {
+      if (ip < src.len) {
+        bb = bb | (src[ip].toU64() << nb)
+        ip = ip + 1u64
+      } else if (over < 256u64) { over = over + 1u64 }
+      nb = nb + 8u64
+    }
+  }
+  (bb, nb, ip, over)
+}
+
+// The symbol and bits used (sym << 8 | used) of the next codeword in the tree whose first
+// entry is `tab` in the region at `region` (entry index mask `mask`), from the bit buffer bb
+// (at least 15 valid bits).
+inline fun hdec(ws: &Bytes, region: U64, mask: U64, tab: U64, bb: U64): U64 {
+  if (ws.len < WS_SIZE) { return 0u64 }
+  val e = ws.loadLe16(region + ((tab +% (bb & 255u64)) & mask) * 2u64).toU64()
+  if ((e & 15u64) > 8u64) {
+    val sub = (bb >> 8) & ((1u64 << ((e & 15u64) - 8u64)) -% 1u64)
+    val e2 = ws.loadLe16(region + ((tab +% (e >> 4) +% sub) & mask) * 2u64).toU64()
+    ((e2 >> 4) << 8) | (8u64 + (e2 & 15u64))
+  } else { ((e >> 4) << 8) | (e & 15u64) }
+}
+
+fun saveBits(ws: &mut Bytes, bb: U64, nb: U64, ip: U64, over: U64) {
+  stSet(ws, S_BB, bb)
+  stSet(ws, S_NB, nb)
+  stSet(ws, S_IP, ip)
+  stSet(ws, S_OVER, over)
+}
+
+// A dictionary reference (§8): the word of length len with word id wid (the distance past
+// the window), transformed, written at dst[op..]; the new output position, or an error.
+fun dictWord(dst: &mut Bytes, ws: &mut Bytes, op: U64, end: U64, wid: U64, len: U64): U64 {
+  if (len < 4u64 || len > 24u64) { return perr(ERR_DICTIONARY) }
+  if (ws.len < WS_SIZE || end > dst.len || op > end) { return perr(ERR_ARGUMENT) }
+  val nd = DICT_NDBITS[len].toU64()
+  val idx = wid & ((1u64 << nd) -% 1u64)
+  val t = wid >> nd
+  if (t >= 121u64) { return perr(ERR_TRANSFORM) }
+  val off = DICT_OFFSET[len].toU64() + idx * len
+  // prefix
+  val pl = TR_PRELEN[t].toU64() & 7u64
+  for (i in 0u64 until 8u64) { if (i < pl) { ws[W_WORD + i] = TR_PRE[t * 8u64 + i] } }
+  var w = pl
+  val ty = TR_TYPE[t].toU64()
+  var skip = 0u64
+  var wl = len
+  if (ty >= 1u64 && ty <= 9u64) { wl = if (ty >= len) { 0u64 } else { len - ty } }
+  else if (ty >= 12u64 && ty <= 20u64) {
+    skip = ty - 11u64
+    wl = if (skip >= len) { 0u64 } else { len - skip }
+  }
+  for (i in 0u64 until 24u64) {
+    if (i < wl) {
+      val at = off + skip + i
+      ws[W_WORD + w + i] = if (at < DICT_SIZE) { DICT[at] } else { 0u8 }
+    }
+  }
+  // uppercasing (the reference decoder's ToUpperCase, bytes past the word included)
+  if (ty == 10u64 && wl > 0u64) { upperOne(ws, W_WORD + w) }
+  else if (ty == 11u64) {
+    var k = 0u64
+    for (it in 0u64 until 24u64) {
+      if (k >= wl) { break }
+      k = k + upperOne(ws, W_WORD + w + k)
+    }
+  }
+  w = w + wl
+  val sl = TR_SUFLEN[t].toU64() & 15u64
+  for (i in 0u64 until 8u64) { if (i < sl) { ws[W_WORD + w + i] = TR_SUF[t * 8u64 + i] } }
+  w = w + sl
+  if (w > end - op) { return perr(ERR_BLOCK_LENGTH) }
+  for (i in 0u64 until 40u64) {
+    if (i < w) { dst[op + i] = ws[W_WORD + i] }
+  }
+  op + w
+}
+
+// Uppercases the UTF-8 character at ws[at] the reference decoder's way; the bytes it spans.
+fun upperOne(ws: &mut Bytes, at: U64): U64 {
+  if (at > ws.len || ws.len - at < 3u64) { return 1u64 }
+  val c = ws[at]
+  if (c < 0xC0u8) {
+    if (c >= 97u8 && c <= 122u8) { ws[at] = c ^ 32u8 }
+    return 1u64
+  }
+  if (c < 0xE0u8) {
+    ws[at + 1u64] = ws[at + 1u64] ^ 32u8
+    return 2u64
+  }
+  ws[at + 2u64] = ws[at + 2u64] ^ 5u8
+  3u64
+}
+
+// Copies len bytes from distance dist (1 <= dist <= op) to dst[op..] (op + len <= dst.len).
+fun copyMatch(dst: &mut Bytes, op: U64, dist: U64, len: U64) {
+  if (dist == 0u64 || dist > op || op > dst.len || len > dst.len - op) { return }
+  val s = op - dist
+  if (dist >= 8u64 && dst.len - op - len >= 8u64) {
+    val n = (len + 7u64) >> 3
+    for (j in 0u64 until n) {
+      val at = op + j * 8u64
+      val from = s + j * 8u64
+      if (at <= dst.len && dst.len - at >= 8u64) { dst.storeLe64(at, dst.loadLe64(from)) }
+    }
+  } else {
+    for (j in 0u64 until len) {
+      val at = op + j
+      if (at < dst.len) { dst[at] = dst[s + j] }
+    }
+  }
+}
+
+// The commands of a compressed meta-block of mlen bytes whose prelude is in the workspace:
+// 0, or an error. The output position, distances and block state are left in the state.
+fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64 {
+  if (ws.len < WS_SIZE) { return perr(ERR_ARGUMENT) }
+  var bb = stGet(ws, S_BB)
+  var nb = stGet(ws, S_NB) & 63u64
+  var ip = stGet(ws, S_IP)
+  var over = stGet(ws, S_OVER)
+  var op = stGet(ws, S_OP)
+  if (op > dst.len || mlen > dst.len - op) { return perr(ERR_DST_TOO_SMALL) }
+  val end = op + mlen
+  var d1 = stGet(ws, S_D1)
+  var d2 = stGet(ws, S_D2)
+  var d3 = stGet(ws, S_D3)
+  var d4 = stGet(ws, S_D4)
+  val maxBack = stGet(ws, S_MAXBACK)
+  val npost = stGet(ws, S_NPOST) & 3u64
+  val ndirect = stGet(ws, S_NDIRECT) & 127u64
+  var blen0 = stGet(ws, S_BLEN)
+  var blen1 = stGet(ws, S_BLEN + 1u64)
+  var blen2 = stGet(ws, S_BLEN + 2u64)
+  var bt0 = stGet(ws, S_BT) & 255u64
+  var lutBase = (ld8(ws, W_MODES + bt0) & 3u64) * 512u64
+  var cmapBase = W_CMAPL + bt0 * 64u64
+  var cmdTab = ld32(ws, W_COFF + (stGet(ws, S_BT + 1u64) & 255u64) * 4u64)
+  var dcmapBase = W_CMAPD + (stGet(ws, S_BT + 2u64) & 255u64) * 4u64
+  var status = 0u64
+  for (it in 0u64 until mlen + 1u64) {
+    if (op >= end) { break }
+    val (b1, n1, i1, o1) = refill(src, bb, nb, ip, over)
+    bb = b1
+    nb = n1
+    ip = i1
+    over = o1
+    if (over > 8u64) { status = perr(ERR_TRUNCATED); break }
+    if (blen1 == 0u64) {
+      saveBits(ws, bb, nb, ip, over)
+      blockSwitch(src, ws, 1u64)
+      bb = stGet(ws, S_BB)
+      nb = stGet(ws, S_NB) & 63u64
+      ip = stGet(ws, S_IP)
+      over = stGet(ws, S_OVER)
+      blen1 = stGet(ws, S_BLEN + 1u64)
+      cmdTab = ld32(ws, W_COFF + (stGet(ws, S_BT + 1u64) & 255u64) * 4u64)
+      val (b2, n2, i2, o2) = refill(src, bb, nb, ip, over)
+      bb = b2
+      nb = n2
+      ip = i2
+      over = o2
+    }
+    blen1 = blen1 -% 1u64
+    val cs = hdec(ws, W_CMD, CMD_MASK, cmdTab, bb)
+    bb = bb >> (cs & 15u64)
+    nb = (nb -% (cs & 15u64)) & 63u64
+    val lut = CMD_LUT[(cs >> 8) % 704u64]
+    val (b3, n3, i3, o3) = refill(src, bb, nb, ip, over)
+    bb = b3
+    nb = n3
+    ip = i3
+    over = o3
+    val ie = (lut >> 24) & 31u64
+    val insLen = (lut & 0xFFFFFFu64) + (bb & ((1u64 << ie) -% 1u64))
+    bb = bb >> ie
+    nb = (nb -% ie) & 63u64
+    val (b4, n4, i4, o4) = refill(src, bb, nb, ip, over)
+    bb = b4
+    nb = n4
+    ip = i4
+    over = o4
+    val ce = (lut >> 56) & 31u64
+    val cpLen = ((lut >> 32) & 0xFFFFFFu64) + (bb & ((1u64 << ce) -% 1u64))
+    bb = bb >> ce
+    nb = (nb -% ce) & 63u64
+    if (insLen > end - op) { status = perr(ERR_BLOCK_LENGTH); break }
+    // the literals
+    var p1 = if (op >= 1u64 && op - 1u64 < dst.len) { dst[op - 1u64].toU64() } else { 0u64 }
+    var p2 = if (op >= 2u64 && op - 2u64 < dst.len) { dst[op - 2u64].toU64() } else { 0u64 }
+    for (k in 0u64 until insLen) {
+      if (blen0 == 0u64) {
+        saveBits(ws, bb, nb, ip, over)
+        blockSwitch(src, ws, 0u64)
+        bb = stGet(ws, S_BB)
+        nb = stGet(ws, S_NB) & 63u64
+        ip = stGet(ws, S_IP)
+        over = stGet(ws, S_OVER)
+        blen0 = stGet(ws, S_BLEN)
+        bt0 = stGet(ws, S_BT) & 255u64
+        lutBase = (ld8(ws, W_MODES + bt0) & 3u64) * 512u64
+        cmapBase = W_CMAPL + bt0 * 64u64
+      }
+      blen0 = blen0 -% 1u64
+      if (nb < 15u64) {
+        val (b5, n5, i5, o5) = refill(src, bb, nb, ip, over)
+        bb = b5
+        nb = n5
+        ip = i5
+        over = o5
+      }
+      val ctx = CTX_LUT[(lutBase + p1) & 2047u64].toU64() | CTX_LUT[(lutBase + 256u64 + p2) & 2047u64].toU64()
+      val tree = ld8(ws, cmapBase + ctx)
+      val tab = ld32(ws, W_LOFF + tree * 4u64)
+      val ls = hdec(ws, W_LIT, LIT_MASK, tab, bb)
+      bb = bb >> (ls & 15u64)
+      nb = (nb -% (ls & 15u64)) & 63u64
+      val lit = (ls >> 8) & 255u64
+      if (op < dst.len) { dst[op] = lit.truncU8() }
+      op = op + 1u64
+      p2 = p1
+      p1 = lit
+    }
+    if (over > 8u64) { status = perr(ERR_TRUNCATED); break }
+    if (op >= end) { break }
+    // the distance
+    var dist = d1
+    var push = false
+    if ((lut >> 63) == 0u64) {
+      if (blen2 == 0u64) {
+        saveBits(ws, bb, nb, ip, over)
+        blockSwitch(src, ws, 2u64)
+        bb = stGet(ws, S_BB)
+        nb = stGet(ws, S_NB) & 63u64
+        ip = stGet(ws, S_IP)
+        over = stGet(ws, S_OVER)
+        blen2 = stGet(ws, S_BLEN + 2u64)
+        dcmapBase = W_CMAPD + (stGet(ws, S_BT + 2u64) & 255u64) * 4u64
+      }
+      blen2 = blen2 -% 1u64
+      val (b6, n6, i6, o6) = refill(src, bb, nb, ip, over)
+      bb = b6
+      nb = n6
+      ip = i6
+      over = o6
+      val dctx = if (cpLen > 4u64) { 3u64 } else { cpLen - 2u64 }
+      val dtree = ld8(ws, dcmapBase + dctx)
+      val dtab = ld32(ws, W_DOFF + dtree * 4u64)
+      val ds = hdec(ws, W_DIST, DIST_MASK, dtab, bb)
+      bb = bb >> (ds & 15u64)
+      nb = (nb -% (ds & 15u64)) & 63u64
+      val dcode = (ds >> 8) & 1023u64
+      push = true
+      if (dcode == 0u64) { push = false }
+      else if (dcode == 1u64) { dist = d2 }
+      else if (dcode == 2u64) { dist = d3 }
+      else if (dcode == 3u64) { dist = d4 }
+      else if (dcode < 16u64) {
+        val base = if (dcode < 10u64) { d1 } else { d2 }
+        val kk = (dcode - 4u64) % 6u64
+        val delta = 1u64 + (kk >> 1)
+        if ((kk & 1u64) == 1u64) { dist = base + delta }
+        else {
+          if (base <= delta) { status = perr(ERR_DISTANCE); break }
+          dist = base - delta
+        }
+      } else if (dcode < 16u64 + ndirect) { dist = dcode - 15u64 }
+      else {
+        val x = dcode - ndirect - 16u64
+        val postfix = x & ((1u64 << npost) - 1u64)
+        val h = (x >> npost) & 63u64
+        val nbits = (1u64 + (h >> 1)) & 31u64
+        val offset = ((2u64 + (h & 1u64)) << nbits) - 4u64
+        val (b7, n7, i7, o7) = refill(src, bb, nb, ip, over)
+        bb = b7
+        nb = n7
+        ip = i7
+        over = o7
+        val extra = bb & ((1u64 << nbits) -% 1u64)
+        bb = bb >> nbits
+        nb = (nb -% nbits) & 63u64
+        dist = ((offset + extra) << npost) + postfix + ndirect + 1u64
+      }
+    }
+    val maxDist = if (op < maxBack) { op } else { maxBack }
+    if (dist > maxDist) {
+      val r = dictWord(dst, ws, op, end, dist - maxDist - 1u64, cpLen)
+      if (isError(r)) { status = r; break }
+      op = r
+    } else {
+      if (cpLen > end - op) { status = perr(ERR_BLOCK_LENGTH); break }
+      if (push) {
+        d4 = d3
+        d3 = d2
+        d2 = d1
+        d1 = dist
+      }
+      copyMatch(dst, op, dist, cpLen)
+      op = op + cpLen
+    }
+  }
+  saveBits(ws, bb, nb, ip, over)
+  stSet(ws, S_OP, op)
+  stSet(ws, S_D1, d1)
+  stSet(ws, S_D2, d2)
+  stSet(ws, S_D3, d3)
+  stSet(ws, S_D4, d4)
+  stSet(ws, S_BLEN, blen0)
+  stSet(ws, S_BLEN + 1u64, blen1)
+  stSet(ws, S_BLEN + 2u64, blen2)
+  status
+}

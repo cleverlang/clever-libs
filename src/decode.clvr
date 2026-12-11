@@ -1,0 +1,57 @@
+package brotli
+
+// Brotli stream decoding (RFC 7932), one shot: the whole stream in, the whole output to
+// one buffer. Verdicts are those of the reference decoder (Google's libbrotlidec), plus one
+// strict rule: no bytes may follow the stream.
+
+// Decodes the stream src into dst: the decoded size, or an error.
+fun decodeStream(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 {
+  if (ws.len < WS_SIZE) { return perr(ERR_WS_TOO_SMALL) }
+  brSeek(ws, 0u64)
+  stSet(ws, S_OP, 0u64)
+  stSet(ws, S_D1, 4u64)
+  stSet(ws, S_D2, 11u64)
+  stSet(ws, S_D3, 15u64)
+  stSet(ws, S_D4, 16u64)
+  val mb = readWindow(src, ws)
+  if (isError(mb)) { return mb }
+  stSet(ws, S_MAXBACK, mb)
+  // every meta-block consumes at least 2 bits
+  for (it in 0u64 until src.len * 4u64 + 4u64) {
+    val h = readMetaHeader(src, ws)
+    if (isError(h)) { return h }
+    val o = overrun(ws)
+    if (o != 0u64) { return o }
+    val kind = stGet(ws, S_KIND)
+    val mlen = stGet(ws, S_MLEN)
+    if (kind == K_METADATA || kind == K_UNCOMPRESSED) {
+      val a = brAlign(ws)
+      if (isError(a)) { return a }
+      val p = brBytePos(ws)
+      if (p > src.len || mlen > src.len - p) { return perr(ERR_TRUNCATED) }
+      if (kind == K_UNCOMPRESSED) {
+        val op = stGet(ws, S_OP)
+        if (op > dst.len || mlen > dst.len - op) { return perr(ERR_DST_TOO_SMALL) }
+        dst.sub(op, mlen).copyFrom(src.sub(p, mlen))
+        stSet(ws, S_OP, op + mlen)
+      }
+      brSeek(ws, p + mlen)
+    } else if (kind == K_COMPRESSED) {
+      val r = readPrelude(src, ws)
+      if (isError(r)) { return r }
+      val o2 = overrun(ws)
+      if (o2 != 0u64) { return o2 }
+      val c = decodeCommands(dst, src, ws, mlen)
+      if (isError(c)) { return c }
+    }
+    if (stGet(ws, S_LAST) == 1u64) {
+      val a = brAlign(ws)
+      if (isError(a)) { return a }
+      val p = brBytePos(ws)
+      if (p > src.len) { return perr(ERR_TRUNCATED) }
+      if (p < src.len) { return perr(ERR_TRAILING) }
+      return stGet(ws, S_OP)
+    }
+  }
+  perr(ERR_TRUNCATED)
+}
