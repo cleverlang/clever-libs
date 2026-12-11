@@ -1,0 +1,204 @@
+package zip
+
+// The encoder's workspace and its match finder: hash chains over the whole input
+// (positions are absolute; a chain link lives at prev[pos mod 32768], which holds pos's
+// link while pos is inside the 32 KiB window), and the longest match at a position
+// (zlib's longest_match: a chain budget, cut by four after a good match, a stop at a nice
+// one, candidates checked at the byte that would extend the best match first).
+//
+// Workspace (E_WS bytes, `clever_deflate_ws_size`):
+const E_HEAD: U64 = 0u64            // 2^15 U32 chain heads: position + 1, 0 for none
+const E_PREV: U64 = 131072u64       // 2^15 U32 links: position + 1 of the previous one
+const E_SYM: U64 = 262144u64        // SYM_CAP U32 symbols of the block being parsed
+const E_LFREQ: U64 = 327680u64      // 288 U32 literal/length frequencies
+const E_DFREQ: U64 = 328832u64      // 32 U32 distance frequencies
+const E_PFREQ: U64 = 328960u64      // 19 U32 code length code frequencies
+const E_LLEN: U64 = 329088u64       // 288 literal/length code lengths
+const E_DLEN: U64 = 329376u64       // 32 distance code lengths
+const E_PLEN: U64 = 329408u64       // 19 code length code lengths
+const E_LCODE: U64 = 329440u64      // 288 U16 literal/length codes (bit-reversed)
+const E_DCODE: U64 = 330016u64      // 32 U16 distance codes
+const E_PCODE: U64 = 330080u64      // 19 U16 code length codes
+const E_RLE: U64 = 330144u64        // 320 U16 code length code symbols (symbol | extra << 5)
+const E_SC: U64 = 330784u64         // SC_SIZE bytes of scratch for buildLengths
+const E_STATE: U64 = 335456u64      // 16 U64 state slots
+const E_WS: U64 = 335584u64
+
+const HASH_BITS: U64 = 15u64
+const WSIZE: U64 = 32768u64
+const WMASK: U64 = 32767u64
+const MIN_MATCH: U64 = 3u64
+const MAX_MATCH: U64 = 258u64
+const SYM_CAP: U64 = 16383u64       // zlib's lit_bufsize - 1 at memLevel 8: a block's symbols
+const TOO_FAR: U64 = 4096u64        // a match of 3 farther than this is a literal (zlib)
+
+// symbol encoding in E_SYM: a literal is its byte; a match is SYM_MATCH | (len - 3) |
+// (dist - 1) << 8
+const SYM_MATCH: U32 = 0x80000000u32
+
+const LEN_CODE: Array<U8, 256> = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+  16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19,
+  20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21,
+  22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+  24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+  25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+  26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+  27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 28]
+
+const DIST_CODE_LO: Array<U8, 256> = [
+  0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+  10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+  12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+  13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+  14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+  14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+  15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+  15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15]
+
+const DIST_CODE_HI: Array<U8, 256> = [
+  0, 14, 16, 17, 18, 18, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23,
+  24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+  26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+  27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+  28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+  28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+  29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+  29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29]
+
+// The literal/length symbol of a match length (3..258): 257 + LEN_CODE[len - 3].
+inline fun lenSym(len: U64): U64 = 257u64 + LEN_CODE[(len -% 3u64) & 255u64].toU64()
+
+// The distance symbol of a distance (1..32768).
+inline fun distSym(dist: U64): U64 {
+  val d = dist -% 1u64
+  if (d < 256u64) { DIST_CODE_LO[d].toU64() } else { DIST_CODE_HI[(d >> 7) & 255u64].toU64() }
+}
+
+inline fun wsGet32(ew: &Bytes, at: U64): U64 =
+  if (at <= ew.len && ew.len - at >= 4u64) { ew.loadLe32(at).toU64() } else { 0u64 }
+
+inline fun wsSet32(ew: &mut Bytes, at: U64, v: U64) {
+  if (at <= ew.len && ew.len - at >= 4u64) { ew.storeLe32(at, v.truncU32()) }
+}
+
+// The hash of the 3 bytes at src[p..] (Fibonacci hashing of their little-endian word); 0
+// when fewer than 3 are left.
+inline fun hash3(src: &Bytes, p: U64): U64 {
+  if (p <= src.len && src.len - p >= 4u64) {
+    (((src.loadLe32(p) & 0xFFFFFFu32) *% 0x9E3779B1u32) >> 17).toU64()
+  } else if (p <= src.len && src.len - p == 3u64) {
+    val w = src[p].toU32() | (src[p + 1u64].toU32() << 8) | (src[p + 2u64].toU32() << 16)
+    ((w *% 0x9E3779B1u32) >> 17).toU64()
+  } else { 0u64 }
+}
+
+// The hash of the 4 bytes at src[p..] (for Z_FILTERED, which drops matches <= 5 bytes).
+inline fun hash4(src: &Bytes, p: U64): U64 =
+  if (p <= src.len && src.len - p >= 4u64) {
+    ((src.loadLe32(p) *% 0x9E3779B1u32) >> 17).toU64()
+  } else { 0u64 }
+
+// Inserts position p into its chain: the old head (position + 1, 0 for none).
+inline fun insertPos(ew: &mut Bytes, src: &Bytes, p: U64): U64 {
+  val h = hash3(src, p) & WMASK
+  val head = wsGet32(ew, E_HEAD + h * 4u64)
+  wsSet32(ew, E_PREV + (p & WMASK) * 4u64, head)
+  wsSet32(ew, E_HEAD + h * 4u64, p +% 1u64)
+  head
+}
+
+// Inserts position p using a 4-byte hash (for Z_FILTERED: avoids 3-byte hash collisions
+// when matches of <= 5 bytes are discarded).
+inline fun insertPos4(ew: &mut Bytes, src: &Bytes, p: U64): U64 {
+  val h = hash4(src, p) & WMASK
+  val head = wsGet32(ew, E_HEAD + h * 4u64)
+  wsSet32(ew, E_PREV + (p & WMASK) * 4u64, head)
+  wsSet32(ew, E_HEAD + h * 4u64, p +% 1u64)
+  head
+}
+
+// How many bytes at src[a..] and src[b..] agree, at most max (a < b, b + max <= src.len).
+fun matchLen(src: &Bytes, a: U64, b: U64, max: U64): U64 {
+  if (a >= b || b > src.len || max > src.len - b) { return 0u64 }
+  var k = 0u64
+  while (k <= max && max - k >= 8u64) decreases (max - k) {
+    val x = src.loadLe64(a + k) ^ src.loadLe64(b + k)
+    if (x != 0u64) { return k + (ctz(x).toU64() >> 3) }
+    k = k + 8u64
+  }
+  for (j in 0u64 until 8u64) {
+    if (k >= max || src[a + k] != src[b + k]) { break }
+    k = k + 1u64
+  }
+  k
+}
+
+// The longest match for position cur among the chain from `head` (position + 1): (length,
+// distance), the length 0 unless it beats `prevLen` (zlib: strictly longer). At most
+// `chain` candidates (a quarter after a good one), stopping at `nice`; at most `max` bytes.
+// A candidate is measured only if the two bytes ending where it would beat the best, and
+// its first three bytes, agree (zlib's scan_end and scan_start, as words).
+fun longestMatch(ew: &Bytes, src: &Bytes, cur: U64, head: U64, prevLen: U64, chain0: U64, good: U64, nice0: U64,
+    max: U64): (U64, U64) {
+  var best = if (prevLen < 2u64) { 2u64 } else { prevLen }
+  var bestDist = 0u64
+  var cand = head
+  val chain = if (prevLen >= good) { chain0 >> 2 } else { chain0 }
+  val nice = if (nice0 > max) { max } else { nice0 }
+  if (cur > src.len || max > src.len - cur || max > MAX_MATCH || max < 3u64 || best < 2u64 || best >= max ||
+      src.len - cur < 4u64 || ew.len < E_WS) {
+    return (0u64, 0u64)
+  }
+  val minCand = if (cur > WSIZE) { cur - WSIZE + 1u64 } else { 1u64 }
+  val start3 = src.loadLe32(cur) & 0xFFFFFFu32
+  val has8 = max >= 8u64
+  val start8 = if (has8) { src.loadLe64(cur) } else { 0u64 }
+  var scanEnd = src.loadLe16(cur + (best - 1u64))
+  for (k in 0u64 until chain) {
+    if (cand < minCand || cand > cur) { break }
+    val c = cand - 1u64
+    // c < cur, best < max, cur + max <= src.len => c + best - 1 + 2 <= cur + max - 1 < src.len
+    if (best < max && best >= 2u64 && src.loadLe16(c + best - 1u64) == scanEnd) {
+      if (has8) {
+        val x0 = src.loadLe64(c) ^ start8
+        if ((x0 & 0xFFFFFFu64) == 0u64) {
+          var len = 8u64
+          if (x0 != 0u64) {
+            len = ctz(x0).toU64() >> 3
+          } else {
+            while (len <= max && max - len >= 8u64) decreases (max - len) {
+              val x = src.loadLe64(c + len) ^ src.loadLe64(cur + len)
+              if (x != 0u64) { len = len + (ctz(x).toU64() >> 3); break }
+              len = len + 8u64
+            }
+            if (len < max && max - len < 8u64) {
+              for (j in 0u64 until 8u64) {
+                if (len >= max || src[c + len] != src[cur + len]) { break }
+                len = len + 1u64
+              }
+            }
+          }
+          if (len > best) {
+            best = len
+            bestDist = cur - c
+            if (len >= nice || len >= max) { break }
+            scanEnd = src.loadLe16(cur + best - 1u64)
+          }
+        }
+      } else if ((src.loadLe32(c) & 0xFFFFFFu32) == start3) {
+        val len = matchLen(src, c, cur, max)
+        if (len > best) {
+          best = len
+          bestDist = cur - c
+          if (len >= nice || len >= max) { break }
+          scanEnd = src.loadLe16(cur + best - 1u64)
+        }
+      }
+    }
+    val nx = ew.loadLe32(E_PREV + (c & WMASK) * 4u64).toU64()
+    if (nx >= cand) { break }
+    cand = nx
+  }
+  if (bestDist == 0u64) { (0u64, 0u64) } else { (best, bestDist) }
+}

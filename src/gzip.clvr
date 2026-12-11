@@ -1,0 +1,168 @@
+package zip
+
+// gzip (RFC 1952): members of a header, a DEFLATE stream and a trailer of CRC-32 and size.
+//
+// Writing: one member, with MTIME, an optional FNAME and FCOMMENT (zero-terminated, so
+// without NUL bytes), an optional header CRC (FHCRC), XFL as zlib sets it and the OS byte
+// the caller chooses.
+//
+// Reading: every member of src in turn, their outputs one after the other in dst (gzip's
+// concatenation rule); no bytes may follow the last member. FTEXT is ignored, reserved flags
+// are rejected, FHCRC is checked, and each member's CRC-32 and size (mod 2^32).
+
+const FTEXT: U64 = 1u64
+const FHCRC: U64 = 2u64
+const FEXTRA: U64 = 4u64
+const FNAME: U64 = 8u64
+const FCOMMENT: U64 = 16u64
+
+const GZ_HCRC: U64 = 1u64           // gzipWrite flags: write a header CRC (FHCRC)
+
+// The most gzipWrite writes for n bytes, a name of nlen bytes and a comment of clen bytes.
+fun gzipBound(n: U64, nlen: U64, clen: U64): U64 =
+  if (n > SIZE_LIMIT || nlen > SIZE_LIMIT || clen > SIZE_LIMIT) { SIZE_LIMIT + 1u64 }
+  else { 10u64 + nlen + 1u64 + clen + 1u64 + 2u64 +% deflateBound(n) +% 8u64 }
+
+// Whether b has no NUL byte.
+fun noNul(b: &Bytes): Bool {
+  for (i in 0u64 until b.len) { if (b[i] == 0u8) { return false } }
+  true
+}
+
+// zlib's XFL: 2 for the slowest level, 4 for the fastest
+inline fun gzipXfl(level: U64): U64 = if (level == 9u64) { 2u64 } else if (level <= 1u64) { 4u64 } else { 0u64 }
+
+// The gzip flag byte of a header with these fields.
+inline fun gzipFlg(hasName: Bool, hasComment: Bool, hcrc: Bool): U64 =
+  (if (hasName) { FNAME } else { 0u64 }) | (if (hasComment) { FCOMMENT } else { 0u64 }) |
+    (if (hcrc) { FHCRC } else { 0u64 })
+
+fun flgFieldsOk(hasName: Bool, hasComment: Bool, hcrc: Bool): Bool {
+  val f = gzipFlg(hasName, hasComment, hcrc)
+  ((f & FNAME) != 0u64) == hasName && ((f & FCOMMENT) != 0u64) == hasComment && ((f & FHCRC) != 0u64) == hcrc &&
+    (f & 0xE5u64) == 0u64
+}
+
+// the flag byte gives back the fields it was built from and sets no reserved bit, FTEXT or FEXTRA
+law gzip_flg_roundtrip(hasName: Bool, hasComment: Bool, hcrc: Bool): flgFieldsOk(hasName, hasComment, hcrc)
+  proof by bv
+
+// One member: src deflated at `level` (0..9) into dst[0..]: the bytes written, or an error.
+// flags: GZ_HCRC | os << 8 (the OS byte; 255 is "unknown", 3 Unix).
+fun gzipWrite(dst: &mut Bytes, src: &Bytes, level: U64, mtime: U64, name: &Bytes, comment: &Bytes, flags: U64,
+    ws: &mut Bytes): U64 {
+  if (level > 9u64 || mtime > 0xFFFFFFFFu64) { return perr(ERR_ARGUMENT) }
+  if (ws.len < E_WS) { return perr(ERR_WS_TOO_SMALL) }
+  if (!noNul(name) || !noNul(comment)) { return perr(ERR_ARGUMENT) }
+  val n = src.len
+  val nlen = name.len
+  val clen = comment.len
+  if (n > SIZE_LIMIT || nlen > SIZE_LIMIT || clen > SIZE_LIMIT) { return perr(ERR_TOO_LARGE) }
+  val hcrc = (flags & GZ_HCRC) != 0u64
+  val hasName = nlen != 0u64
+  val hasComment = clen != 0u64
+  var p = 10u64 + (if (hasName) { nlen + 1u64 } else { 0u64 }) + (if (hasComment) { clen + 1u64 } else { 0u64 })
+  val hdr = p + (if (hcrc) { 2u64 } else { 0u64 })
+  if (hdr > dst.len) { return perr(ERR_DST_TOO_SMALL) }
+  wr8(dst, 0u64, 0x1Fu64)
+  wr8(dst, 1u64, 0x8Bu64)
+  wr8(dst, 2u64, 8u64)
+  wr8(dst, 3u64, gzipFlg(hasName, hasComment, hcrc))
+  wr32(dst, 4u64, mtime)
+  wr8(dst, 8u64, gzipXfl(level))
+  wr8(dst, 9u64, (flags >> 8) & 255u64)
+  var q = 10u64
+  if (hasName && q <= dst.len && nlen < dst.len - q) {
+    dst.sub(q, nlen).copyFrom(name)
+    wr8(dst, q + nlen, 0u64)
+    q = q + nlen + 1u64
+  }
+  if (hasComment && q <= dst.len && clen < dst.len - q) {
+    dst.sub(q, clen).copyFrom(comment)
+    wr8(dst, q + clen, 0u64)
+  }
+  if (hcrc) { wr16(dst, p, crc32Update(0u32, dst, 0u64, p).toU64() & 0xFFFFu64) }
+  val e = deflateInto(dst, hdr, src, level, ws)
+  if (isError(e)) { return e }
+  if (e > dst.len || dst.len - e < 8u64) { return perr(ERR_DST_TOO_SMALL) }
+  wr32(dst, e, crc32Update(0u32, src, 0u64, n).toU64())
+  wr32(dst, e + 4u64, n & 0xFFFFFFFFu64)
+  e + 8u64
+}
+
+// The member header at src[at..] (with 8 trailer bytes after it at least): the offset of
+// its DEFLATE stream, or an error.
+fun gzipHeader(src: &Bytes, at: U64): U64 {
+  if (at > src.len || src.len - at < 18u64) { return perr(ERR_TRUNCATED) }
+  if (rd8(src, at) != 0x1Fu64 || rd8(src, at + 1u64) != 0x8Bu64 || rd8(src, at + 2u64) != 8u64) { return perr(ERR_GZIP_HEADER) }
+  val flg = rd8(src, at + 3u64)
+  if ((flg & 0xE0u64) != 0u64) { return perr(ERR_GZIP_HEADER) }
+  var p = at + 10u64
+  val end = src.len - 8u64
+  if ((flg & FEXTRA) != 0u64) {
+    if (p > end || end - p < 2u64) { return perr(ERR_GZIP_HEADER) }
+    val xlen = rd16(src, p)
+    if (end - p - 2u64 < xlen) { return perr(ERR_GZIP_HEADER) }
+    p = p + 2u64 + xlen
+  }
+  // FNAME and FCOMMENT: zero-terminated
+  for (f in 0u64 until 2u64) {
+    val bit = if (f == 0u64) { FNAME } else { FCOMMENT }
+    if ((flg & bit) != 0u64) {
+      var found = false
+      if (p > end) { return perr(ERR_GZIP_HEADER) }
+      for (it in 0u64 until end - p) {
+        if (p >= end) { break }
+        val c = rd8(src, p)
+        p = p + 1u64
+        if (c == 0u64) { found = true; break }
+      }
+      if (!found) { return perr(ERR_GZIP_HEADER) }
+    }
+  }
+  if ((flg & FHCRC) != 0u64) {
+    if (p > end || p < at || end - p < 2u64) { return perr(ERR_GZIP_HEADER) }
+    if ((crc32Update(0u32, src, at, p - at).toU64() & 0xFFFFu64) != rd16(src, p)) { return perr(ERR_GZIP_CRC) }
+    p = p + 2u64
+  }
+  p
+}
+
+// The ISIZE of the last member (a hint for the output size of a one-member file: the size
+// mod 2^32; untrusted), or an error.
+fun gzipIsize(src: &Bytes): U64 {
+  if (src.len < 18u64) { return perr(ERR_TRUNCATED) }
+  rd32(src, src.len - 4u64)
+}
+
+// Every member of src into dst, one after the other: the bytes written, or an error.
+// ws: INF_WS bytes.
+fun gunzip(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 {
+  if (ws.len < INF_WS) { return perr(ERR_WS_TOO_SMALL) }
+  if (src.len > SIZE_LIMIT) { return perr(ERR_TOO_LARGE) }
+  if (src.len == 0u64) { return perr(ERR_TRUNCATED) }
+  var at = 0u64
+  var op = 0u64
+  // each member takes at least 18 bytes
+  for (m in 0u64 until src.len / 18u64 + 1u64) {
+    if (at >= src.len) { break }
+    // after the first member: another member, or bytes that are not one
+    if (at > 0u64 && (src.len - at < 2u64 || rd8(src, at) != 0x1Fu64 || rd8(src, at + 1u64) != 0x8Bu64)) {
+      return perr(ERR_TRAILING)
+    }
+    val h = gzipHeader(src, at)
+    if (isError(h)) { return h }
+    if (op > dst.len) { return perr(ERR_DST_TOO_SMALL) }
+    val n = inflateBlocks(dst.sub(op, dst.len - op), src, h, src.len, ws, 32768u64)
+    if (isError(n)) { return n }
+    val end = inflateEnd(ws)
+    if (end > src.len || src.len - end < 8u64) { return perr(ERR_TRUNCATED) }
+    if (n > dst.len - op) { return perr(ERR_DST_TOO_SMALL) }
+    if (crc32Update(0u32, dst, op, n).toU64() != rd32(src, end)) { return perr(ERR_GZIP_CRC) }
+    if ((n & 0xFFFFFFFFu64) != rd32(src, end + 4u64)) { return perr(ERR_GZIP_SIZE) }
+    op = op + n
+    at = end + 8u64
+  }
+  if (at != src.len) { return perr(ERR_TRAILING) }
+  op
+}

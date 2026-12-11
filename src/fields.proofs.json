@@ -1,0 +1,7 @@
+{ "version": 1, "lean": "4.34.0", "source": "src/fields.clvr", "source_sha256": "sha256:e4333e30a9d3ff0935d60daa0ca5b679262c64bed7b932dbd806d6b4aa6b798e",
+  "laws": [
+    { "name": "field32_roundtrip", "kind": "law", "key": "sha256:b28b854bdeff9316c71fbd9a81c6bc0a081bf259c177f7a98545dc3699947f7f", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "field32_fits", "kind": "law", "key": "sha256:b877f4c4152d59a30ebe72fd5e1bc56321264dedffd71ca857773f7a833b5742", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "le16_field_roundtrip", "kind": "law", "key": "sha256:6c476506da2563456f0f12fad5c07a7393d7faaaa32e1de79b569db77aed66aa", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "le32_field_roundtrip", "kind": "law", "key": "sha256:07039192460ca0cc1310ef842f34e6640de8f08e585a6dfadb9a100370ea399c", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "dos_roundtrip", "kind": "law", "key": "sha256:842b6750ead4f69fb559fc82a2b93031a55051a141708925f38886b4fb0993aa", "status": "proven (clever kernel)", "message": "bv" } ] }

@@ -1,0 +1,200 @@
+package zip
+
+// Little-endian header fields, MS-DOS dates and the path rule shared by the zip reader and
+// writer and the gzip member code.
+//
+// Every load and store goes through a guarded helper: out of range, a load gives 0 and a
+// store does nothing. The callers check their ranges first, so the guards never fire on a
+// well-formed call; they make every access provably in bounds (no trap site).
+
+inline fun rd8(b: &Bytes, p: U64): U64 = if (p < b.len) { b[p].toU64() } else { 0u64 }
+
+inline fun rd16(b: &Bytes, p: U64): U64 =
+  if (p <= b.len && b.len - p >= 2u64) { b.loadLe16(p).toU64() } else { 0u64 }
+
+inline fun rd32(b: &Bytes, p: U64): U64 =
+  if (p <= b.len && b.len - p >= 4u64) { b.loadLe32(p).toU64() } else { 0u64 }
+
+inline fun rd64(b: &Bytes, p: U64): U64 =
+  if (p <= b.len && b.len - p >= 8u64) { b.loadLe64(p) } else { 0u64 }
+
+inline fun wr8(b: &mut Bytes, p: U64, v: U64) { if (p < b.len) { b[p] = v.truncU8() } }
+
+inline fun wr16(b: &mut Bytes, p: U64, v: U64) {
+  if (p <= b.len && b.len - p >= 2u64) { b.storeLe16(p, v.truncU16()) }
+}
+
+inline fun wr32(b: &mut Bytes, p: U64, v: U64) {
+  if (p <= b.len && b.len - p >= 4u64) { b.storeLe32(p, v.truncU32()) }
+}
+
+inline fun wr64(b: &mut Bytes, p: U64, v: U64) {
+  if (p <= b.len && b.len - p >= 8u64) { b.storeLe64(p, v) }
+}
+
+// ---------------------------------------------------------------- zip32 fields and zip64
+//
+// A 32-bit size or offset field holds the value, or 0xFFFFFFFF when the value is in the
+// zip64 extra field (APPNOTE 4.4.8, 4.5.3). 0xFFFFFFFF itself must go to zip64 too: a
+// reader cannot tell it from the sentinel.
+const SENT32: U64 = 0xFFFFFFFFu64
+const SENT16: U64 = 0xFFFFu64
+
+inline fun needs64(v: U64): Bool = v >= SENT32
+
+inline fun field32(v: U64): U64 = if (needs64(v)) { SENT32 } else { v }
+
+// a field and its zip64 value give back the value
+law field32_roundtrip(v: U64): (if (field32(v) == SENT32) { v >= SENT32 } else { field32(v) == v })
+  proof by bv
+
+// the field is a 32-bit value
+law field32_fits(v: U64): field32(v) <= 0xFFFFFFFFu64
+  proof by bv
+
+// the 16-bit store of a field and its load agree with the field (header round-trip)
+law le16_field_roundtrip(v: U64): !(v <= 0xFFFFu64) || ((v.truncU16()).toU64() == v)
+  proof by bv
+
+law le32_field_roundtrip(v: U64): ((field32(v).truncU32()).toU64() == field32(v))
+  proof by bv
+
+// ---------------------------------------------------------------- MS-DOS date and time
+//
+// time = hour << 11 | minute << 5 | second / 2; date = (year - 1980) << 9 | month << 5 |
+// day. The packed value is date << 16 | time (the order of the two fields in a header).
+// Years 1980..2107, seconds rounded down to even.
+
+fun dosPack(year: U64, month: U64, day: U64, hour: U64, minute: U64, second: U64): U64 {
+  val y = if (year < 1980u64) { 0u64 } else if (year > 2107u64) { 127u64 } else { year - 1980u64 }
+  val date = (y << 9) | ((month & 15u64) << 5) | (day & 31u64)
+  val time = ((hour & 31u64) << 11) | ((minute & 63u64) << 5) | ((second & 63u64) >> 1)
+  (date << 16) | time
+}
+
+inline fun dosYear(d: U64): U64 = 1980u64 + ((d >> 25) & 127u64)
+inline fun dosMonth(d: U64): U64 = (d >> 21) & 15u64
+inline fun dosDay(d: U64): U64 = (d >> 16) & 31u64
+inline fun dosHour(d: U64): U64 = (d >> 11) & 31u64
+inline fun dosMinute(d: U64): U64 = (d >> 5) & 63u64
+inline fun dosSecond(d: U64): U64 = (d & 31u64) << 1
+
+fun dosRoundtrips(year: U64, month: U64, day: U64, hour: U64, minute: U64, second: U64): Bool {
+  val d = dosPack(year, month, day, hour, minute, second)
+  dosYear(d) == year && dosMonth(d) == month && dosDay(d) == day && dosHour(d) == hour &&
+    dosMinute(d) == minute && dosSecond(d) == (second & 62u64) && d <= 0xFFFFFFFFu64
+}
+
+// every representable date and time comes back field by field (seconds rounded down to even)
+law dos_roundtrip(year: U64, month: U64, day: U64, hour: U64, minute: U64, second: U64):
+    !(year >= 1980u64 && year <= 2107u64 && month <= 15u64 && day <= 31u64 && hour <= 31u64 &&
+      minute <= 63u64 && second <= 63u64) ||
+    dosRoundtrips(year, month, day, hour, minute, second)
+  proof by bv
+
+// Unix seconds (UTC) as a DOS date and time; before 1980 the earliest DOS time (1980-01-01
+// 00:00:00), after 2107 the latest. Civil date from days: Howard Hinnant's algorithm, in
+// unsigned arithmetic (days counted from 0000-03-01).
+fun dosFromUnix(secs: U64): U64 {
+  if (secs < 315532800u64) { return dosPack(1980u64, 1u64, 1u64, 0u64, 0u64, 0u64) }
+  if (secs >= 4354819200u64) { return dosPack(2107u64, 12u64, 31u64, 23u64, 59u64, 58u64) }
+  val days = secs / 86400u64
+  val rem = secs % 86400u64
+  val z = days + 719468u64                    // days since 0000-03-01
+  val era = z / 146097u64
+  val doe = z - era * 146097u64               // [0, 146096]
+  val yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+  val doy = doe -% (365u64 *% yoe +% yoe / 4u64 -% yoe / 100u64)
+  val mp = (5u64 *% doy +% 2u64) / 153u64       // [0, 11], March first
+  val d = doy -% (153u64 *% mp +% 2u64) / 5u64 +% 1u64
+  val m = if (mp < 10u64) { mp + 3u64 } else { mp -% 9u64 }
+  val y = yoe +% era *% 400u64 +% (if (m <= 2u64) { 1u64 } else { 0u64 })
+  dosPack(y, m, d, rem / 3600u64, (rem % 3600u64) / 60u64, rem % 60u64)
+}
+
+// ---------------------------------------------------------------- the path rule
+//
+// A name is confined (safe to join below an extraction directory) when it is not empty,
+// does not start with '/', has no NUL and no '\\', has no drive prefix ("C:"), and no
+// '/'-separated component is "..". Directory names end in '/'.
+
+const PATH_OK: U64 = 0u64
+
+inline fun isAlpha(c: U64): Bool = ((c | 0x20u64) >= 97u64) && ((c | 0x20u64) <= 122u64)
+
+// 0 when b[off, off + len) is a confined name, else ERR_ZIP_PATH.
+fun pathCheck(b: &Bytes, off: U64, len: U64): U64 {
+  if (off > b.len || len > b.len - off || len == 0u64) { return ERR_ZIP_PATH }
+  val c0 = rd8(b, off)
+  if (c0 == 47u64) { return ERR_ZIP_PATH }
+  if (len >= 2u64 && isAlpha(c0) && rd8(b, off + 1u64) == 58u64) { return ERR_ZIP_PATH }
+  // the length of the current component, and whether it is all dots so far (".." = 2 dots)
+  var comp = 0u64
+  var dots = 0u64
+  for (i in 0u64 until len) {
+    val c = rd8(b, off + i)
+    if (c == 0u64 || c == 92u64) { return ERR_ZIP_PATH }
+    if (c == 47u64) {
+      if (comp == 2u64 && dots == 2u64) { return ERR_ZIP_PATH }
+      comp = 0u64
+      dots = 0u64
+    } else {
+      comp = comp +% 1u64
+      if (c == 46u64) { dots = dots +% 1u64 }
+    }
+  }
+  if (comp == 2u64 && dots == 2u64) { return ERR_ZIP_PATH }
+  PATH_OK
+}
+
+// 1 when any byte of b[off, off + len) is not ASCII.
+fun hasHighBit(b: &Bytes, off: U64, len: U64): Bool {
+  if (off > b.len || len > b.len - off) { return false }
+  var acc = 0u64
+  var i = 0u64
+  while (i <= len && len - i >= 8u64) decreases (len - i) {
+    acc = acc | rd64(b, off + i)
+    i = i + 8u64
+  }
+  for (j in 0u64 until 8u64) {
+    if (i >= len) { break }
+    acc = acc | rd8(b, off + i)
+    i = i + 1u64
+  }
+  (acc & 0x8080808080808080u64) != 0u64
+}
+
+// Whether b[off, off + len) is UTF-8 (RFC 3629: no overlong forms, no surrogates, nothing
+// above U+10FFFF).
+fun utf8Valid(b: &Bytes, off: U64, len: U64): Bool {
+  if (off > b.len || len > b.len - off) { return false }
+  var i = 0u64
+  for (it in 0u64 until len) {
+    if (i >= len) { break }
+    val c = rd8(b, off + i)
+    if (c < 0x80u64) {
+      i = i + 1u64
+    } else {
+      var need = 0u64
+      var lo = 0x80u64
+      var hi = 0xBFu64
+      if (c >= 0xC2u64 && c <= 0xDFu64) { need = 1u64 }
+      else if (c >= 0xE0u64 && c <= 0xEFu64) {
+        need = 2u64
+        if (c == 0xE0u64) { lo = 0xA0u64 }
+        if (c == 0xEDu64) { hi = 0x9Fu64 }
+      } else if (c >= 0xF0u64 && c <= 0xF4u64) {
+        need = 3u64
+        if (c == 0xF0u64) { lo = 0x90u64 }
+        if (c == 0xF4u64) { hi = 0x8Fu64 }
+      } else { return false }
+      if (len - i - 1u64 < need) { return false }
+      val c1 = rd8(b, off + i + 1u64)
+      if (c1 < lo || c1 > hi) { return false }
+      if (need >= 2u64 && (rd8(b, off + i + 2u64) & 0xC0u64) != 0x80u64) { return false }
+      if (need >= 3u64 && (rd8(b, off + i + 3u64) & 0xC0u64) != 0x80u64) { return false }
+      i = i + need + 1u64
+    }
+  }
+  true
+}
