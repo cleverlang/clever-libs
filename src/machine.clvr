@@ -7,12 +7,8 @@ package yaml
 // read, store and check, and so every result and every error, is js-yaml's. Strict
 // @noabort code may not recurse; the depth is bounded by MAX_FRAMES (E_DEPTH).
 //
-// The registers (M) are js-yaml's state: the cursor, tag, anchor, kind, result, plus the
-// last call's return value, the stack depth and the label to run.
-
-data M(val pos: U64, val line: U64, val ls: U64, val li: I64, val ft: U64,
-       val tag: U64, val anchor: U64, val kind: U64, val result: U64,
-       val ret: Bool, val sp: U64, val pc: U64, val err: U64)
+// js-yaml's state is in the workspace header (R_*): the cursor, tag, anchor, kind, result,
+// plus the last call's return value, the stack depth, the label to run and the error.
 
 // node contexts
 const CTX_FLOW_IN: U64 = 1u64
@@ -76,43 +72,64 @@ const W_PAIR: U64 = 15u64
 const BLD: U64 = 20u64
 const BLD2: U64 = 16u64
 
-inline fun fb(m: M): U64 = F_BASE + (m.sp -% 1u64) *% FW
-inline fun fget(ws: &Slice<U64>, m: M, i: U64): U64 = wget(ws, fb(m) +% i)
-inline fun fput(ws: &mut Slice<U64>, m: M, i: U64, v: U64) { wset(ws, fb(m) +% i, v) }
+// the top frame's base: computed once per step (`f`), as the stack moves only at calls
+inline fun fb(ws: &Slice<U64>): U64 = F_BASE +% (wget(ws, R_SP) -% 1u64) *% FW
+inline fun fget(ws: &Slice<U64>, f: U64, i: U64): U64 = wget(ws, f +% i)
+inline fun fput(ws: &mut Slice<U64>, f: U64, i: U64, v: U64) { wset(ws, f +% i, v) }
 
-inline fun cur(m: M): Cur = Cur(m.pos, m.line, m.ls, m.li, m.ft)
-inline fun withCur(m: M, c: Cur): M = m.copy(pos = c.pos, line = c.line, ls = c.ls, li = c.li, ft = c.ft)
-inline fun fail(m: M, e: U64): M = m.copy(err = e, pc = L_DONE)
-inline fun failAt(m: M, c: Cur, e: U64): M = withCur(m, c).copy(err = e, pc = L_DONE)
+inline fun fail(ws: &mut Slice<U64>, e: U64) {
+  wset(ws, R_ERR, e)
+  wset(ws, R_PC, L_DONE)
+}
+inline fun failAt(ws: &mut Slice<U64>, pos: U64, e: U64) {
+  wset(ws, R_POS, pos)
+  fail(ws, e)
+}
+inline fun failed(ws: &Slice<U64>): Bool = wget(ws, R_ERR) != 0u64
+inline fun goto(ws: &mut Slice<U64>, pc: U64) { wset(ws, R_PC, pc) }
 
-// a call: the caller resumes at `back`; the callee's frame gets its label in word 0 later
-fun call(ws: &mut Slice<U64>, m: M, back: U64, entry: U64): M {
-  if (m.sp >= MAX_FRAMES) { return fail(m, E_DEPTH) }
-  fput(ws, m, 0u64, back)
-  m.copy(sp = m.sp + 1u64, pc = entry)
+// a call: the caller resumes at `back`; false (and E_DEPTH) when the stack is full
+fun call(ws: &mut Slice<U64>, back: U64, entry: U64): Bool {
+  val f = fb(ws)
+  val sp = wget(ws, R_SP)
+  if (sp >= MAX_FRAMES) {
+    fail(ws, E_DEPTH)
+    return false
+  }
+  if (sp > 0u64) { fput(ws, f, 0u64, back) }
+  wset(ws, R_SP, sp + 1u64)
+  wset(ws, R_PC, entry)
+  true
 }
 
-fun callCompose(ws: &mut Slice<U64>, m: M, back: U64, parent: I64, ctx: U64, seek: Bool, compact: Bool): M {
-  val m1 = call(ws, m, back, L_CMP)
-  if (m1.err != 0u64) { return m1 }
-  fput(ws, m1, C_PARENT, parent.truncU64())
-  fput(ws, m1, C_CTX, ctx)
-  fput(ws, m1, C_FLAGS, (if (seek) { CF_SEEK } else { 0u64 }) | (if (compact) { CF_COMPACT } else { 0u64 }))
-  m1
+fun callCompose(ws: &mut Slice<U64>, back: U64, parent: I64, ctx: U64, seek: Bool, compact: Bool) {
+  val f = fb(ws)
+  if (!call(ws, back, L_CMP)) { return }
+  fput(ws, f +% FW, C_PARENT, parent.truncU64())
+  fput(ws, f +% FW, C_CTX, ctx)
+  fput(ws, f +% FW, C_FLAGS, (if (seek) { CF_SEEK } else { 0u64 }) | (if (compact) { CF_COMPACT } else { 0u64 }))
 }
 
-fun ret(ws: &Slice<U64>, m: M, v: Bool): M {
-  val m1 = m.copy(sp = m.sp -% 1u64, ret = v)
-  if (m1.sp == 0u64) { return m1.copy(pc = L_DONE) }
-  m1.copy(pc = fget(ws, m1, 0u64))
+fun ret(ws: &mut Slice<U64>, v: Bool) {
+  val f = fb(ws)
+  val sp = wget(ws, R_SP) -% 1u64
+  wset(ws, R_SP, sp)
+  wset(ws, R_RET, if (v) { 1u64 } else { 0u64 })
+  if (sp == 0u64) { wset(ws, R_PC, L_DONE) } else { wset(ws, R_PC, fget(ws, f -% FW, 0u64)) }
 }
+
+inline fun retd(ws: &Slice<U64>): Bool = wget(ws, R_RET) != 0u64
 
 inline fun cmpI(li: I64, parent: I64): U64 = if (li > parent) { 1u64 } else if (li == parent) { 0u64 } else { 2u64 }
 
-// anchorMap[anchor] = result (when there is an anchor)
-fun setAnchor(ws: &mut Slice<U64>, s: &Bytes, m: M): M {
-  if (m.anchor != NONE && !anchorSet(ws, s, m.anchor, m.result)) { return fail(m, E_WS) }
-  m
+// anchorMap[anchor] = v (when there is an anchor); false (and E_WS) when the table is full
+fun anchorTo(ws: &mut Slice<U64>, s: &Bytes, v: U64): Bool {
+  val a = wget(ws, R_ANCHOR)
+  if (a != NONE && !anchorSet(ws, s, a, v)) {
+    fail(ws, E_WS)
+    return false
+  }
+  true
 }
 
 // ---- readDocument ------------------------------------------------------------------------
@@ -176,21 +193,22 @@ fun directive(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, na0: U64, ne: U64,
 }
 
 // readDocument up to its composeNode call (and the end of the stream)
-fun docStart(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m0: M): M {
-  var m = m0
-  if (!(m.pos < n -% 1u64) || n == 0u64) { return m.copy(pc = L_DONE) }
+fun docStart(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  if (n == 0u64 || !(cpos(ws) < n - 1u64)) {
+    goto(ws, L_DONE)
+    return
+  }
   wset(ws, H_DOCID, wget(ws, H_DOCID) + 1u64)
   wset(ws, H_VERSION, 0u64)
   wset(ws, H_NTAGS, 0u64)
   var hasDirectives = false
   for (it in 0u64 until n +% 2u64) {
-    if (at(s, n, m.pos) == 0u8) { break }
-    val (c1, br) = skipSep(s, n, cur(m), true)
-    m = withCur(m, c1)
-    var ch = at(s, n, m.pos)
-    if (m.li > 0i64 || ch != 37u8) { break }
+    if (at(s, n, cpos(ws)) == 0u8) { break }
+    val br = skipSep(ws, s, n, true)
+    var ch = at(s, n, cpos(ws))
+    if (cli(ws) > 0i64 || ch != 37u8) { break }
     hasDirectives = true
-    var pos = m.pos +% 1u64
+    var pos = cpos(ws) +% 1u64
     ch = at(s, n, pos)
     val nstart = pos
     for (k in 0u64 until n +% 2u64) {
@@ -199,7 +217,10 @@ fun docStart(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m0: M): M {
       ch = at(s, n, pos)
     }
     val nend = pos
-    if (nend == nstart) { return failAt(m, cur(m).copy(pos = pos), E_DIR_NAME) }
+    if (nend == nstart) {
+      failAt(ws, pos, E_DIR_NAME)
+      return
+    }
     var argc = 0u64
     var a1 = 0u64
     var a2 = 0u64
@@ -229,356 +250,534 @@ fun docStart(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m0: M): M {
       if (argc == 1u64) { a2 = span(astart, pos -% astart) }
       argc = argc +% 1u64
     }
-    var c2 = cur(m).copy(pos = pos)
-    if (ch != 0u8) { c2 = lineBreak(s, n, c2) }
-    m = withCur(m, c2)
+    setPos(ws, pos)
+    if (ch != 0u8) { lineBreak(ws, s, n) }
     val e = directive(ws, sb, s, nstart, nend, argc, a1, a2)
-    if (e != 0u64) { return fail(m, e) }
+    if (e != 0u64) {
+      fail(ws, e)
+      return
+    }
   }
-  val (c3, br3) = skipSep(s, n, cur(m), true)
-  m = withCur(m, c3)
-  if (m.li == 0i64 && at(s, n, m.pos) == 45u8 && at(s, n, m.pos +% 1u64) == 45u8 && at(s, n, m.pos +% 2u64) == 45u8) {
-    val (c4, br4) = skipSep(s, n, cur(m).copy(pos = m.pos +% 3u64), true)
-    m = withCur(m, c4)
+  val br3 = skipSep(ws, s, n, true)
+  val p = cpos(ws)
+  if (cli(ws) == 0i64 && at(s, n, p) == 45u8 && at(s, n, p +% 1u64) == 45u8 && at(s, n, p +% 2u64) == 45u8) {
+    setPos(ws, p +% 3u64)
+    val br4 = skipSep(ws, s, n, true)
   } else if (hasDirectives) {
-    return fail(m, E_DIR_END)
+    fail(ws, E_DIR_END)
+    return
   }
   // the document's frame is the stack's bottom: it calls composeNode
-  val m1 = m.copy(sp = 1u64)
-  callCompose(ws, m1, L_DOC_AFTER, m.li -% 1i64, CTX_BLOCK_OUT, false, true)
+  wset(ws, R_SP, 1u64)
+  callCompose(ws, L_DOC_AFTER, cli(ws) -% 1i64, CTX_BLOCK_OUT, false, true)
 }
 
 // readDocument after its composeNode
-fun docAfter(ws: &mut Slice<U64>, s: &Bytes, n: U64, m0: M): M {
-  val (c1, br) = skipSep(s, n, cur(m0), true)
-  var m = withCur(m0, c1).copy(sp = 0u64)
+fun docAfter(ws: &mut Slice<U64>, s: &Bytes, n: U64) {
+  val br = skipSep(ws, s, n, true)
+  wset(ws, R_SP, 0u64)
   // documents.push(state.result)
   val cell = alloc(ws, 2u64)
-  if (cell == 0u64) { return fail(m, E_WS) }
-  wset(ws, cell, m.result)
+  if (cell == 0u64) {
+    fail(ws, E_WS)
+    return
+  }
+  wset(ws, cell, wget(ws, R_RESULT))
   wset(ws, cell + 1u64, 0u64)
   val last = wget(ws, H_DOCS_LAST)
   if (last == 0u64) { wset(ws, H_DOCS, cell) } else { wset(ws, last + 1u64, cell) }
   wset(ws, H_DOCS_LAST, cell)
   wset(ws, H_NDOCS, wget(ws, H_NDOCS) + 1u64)
-  if (m.pos == m.ls && docSep(s, n, m.pos)) {
-    if (at(s, n, m.pos) == 46u8) {
-      val (c2, br2) = skipSep(s, n, cur(m).copy(pos = m.pos +% 3u64), true)
-      m = withCur(m, c2)
+  val p = cpos(ws)
+  if (p == cls(ws) && docSep(s, n, p)) {
+    if (at(s, n, p) == 46u8) {
+      setPos(ws, p +% 3u64)
+      val br2 = skipSep(ws, s, n, true)
     }
-    return m.copy(pc = L_DOC)
+    goto(ws, L_DOC)
+    return
   }
-  if (m.pos < n -% 1u64) { return fail(m, E_DOC_END) }
-  m.copy(pc = L_DOC)
+  if (p < n -% 1u64) {
+    fail(ws, E_DOC_END)
+    return
+  }
+  goto(ws, L_DOC)
 }
 
 // ---- composeNode -------------------------------------------------------------------------
 
-fun composeEntry(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m0: M): M {
-  var m = m0.copy(tag = TAG_NONE, anchor = NONE, kind = KD_NONE, result = 0u64)
-  val parent = fget(ws, m, C_PARENT).truncI64()
-  val ctx = fget(ws, m, C_CTX)
-  var flags = fget(ws, m, C_FLAGS)
+fun composeEntry(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  wset(ws, R_TAG, TAG_NONE)
+  wset(ws, R_ANCHOR, NONE)
+  wset(ws, R_KIND, KD_NONE)
+  wset(ws, R_RESULT, 0u64)
+  val parent = fget(ws, f, C_PARENT).truncI64()
+  val ctx = fget(ws, f, C_CTX)
+  var flags = fget(ws, f, C_FLAGS)
   val block = ctx == CTX_BLOCK_OUT || ctx == CTX_BLOCK_IN
   if (block) { flags = flags | CF_BSTYLES | CF_BCOLL }
   var status = 1u64
   if ((flags & CF_SEEK) != 0u64) {
-    val (c1, br) = skipSep(s, n, cur(m), true)
-    m = withCur(m, c1)
-    if (br != 0u64) {
+    if (skipSep(ws, s, n, true) != 0u64) {
       flags = flags | CF_NEWLINE
-      status = cmpI(m.li, parent)
+      status = cmpI(cli(ws), parent)
     }
   }
   if (status == 1u64) {
     for (it in 0u64 until n +% 2u64) {
-      val ch = at(s, n, m.pos)
+      val ch = at(s, n, cpos(ws))
       if (ch == 33u8) {
-        val (e, c1, t) = readTag(ws, sb, s, n, cur(m), m.tag)
-        if (e != 0u64) { return failAt(m, c1, e) }
-        m = withCur(m, c1).copy(tag = t)
+        val (e, t) = readTag(ws, sb, s, n, wget(ws, R_TAG))
+        if (e != 0u64) {
+          fail(ws, e)
+          return
+        }
+        wset(ws, R_TAG, t)
       } else if (ch == 38u8) {
-        val (e, c1, a) = readAnchor(s, n, cur(m), m.anchor)
-        if (e != 0u64) { return failAt(m, c1, e) }
-        m = withCur(m, c1).copy(anchor = a)
+        val (e, a) = readAnchor(ws, s, n, wget(ws, R_ANCHOR))
+        if (e != 0u64) {
+          fail(ws, e)
+          return
+        }
+        wset(ws, R_ANCHOR, a)
       } else {
         break
       }
-      val (c2, br) = skipSep(s, n, cur(m), true)
-      m = withCur(m, c2)
-      if (br != 0u64) {
+      if (skipSep(ws, s, n, true) != 0u64) {
         flags = flags | CF_NEWLINE
         flags = if ((flags & CF_BSTYLES) != 0u64) { flags | CF_BCOLL } else { flags & ~CF_BCOLL }
-        status = cmpI(m.li, parent)
+        status = cmpI(cli(ws), parent)
       } else {
         flags = flags & ~CF_BCOLL
       }
     }
   }
   if ((flags & CF_BCOLL) != 0u64 && (flags & (CF_NEWLINE | CF_COMPACT)) == 0u64) { flags = flags & ~CF_BCOLL }
-  fput(ws, m, C_FLAGS, flags)
+  fput(ws, f, C_FLAGS, flags)
   if (status == 1u64 || ctx == CTX_BLOCK_OUT) {
     val flowIndent = if (ctx == CTX_FLOW_IN || ctx == CTX_FLOW_OUT) { parent } else { parent +% 1i64 }
-    val blockIndent = (m.pos -% m.ls).truncI64()
-    fput(ws, m, C_FLOWI, flowIndent.truncU64())
-    fput(ws, m, C_BLOCKI, blockIndent.truncU64())
+    val blockIndent = (cpos(ws) -% cls(ws)).truncI64()
+    fput(ws, f, C_FLOWI, flowIndent.truncU64())
+    fput(ws, f, C_BLOCKI, blockIndent.truncU64())
     if (status == 1u64) {
-      if ((flags & CF_BCOLL) != 0u64) { return seqCall(ws, s, n, m, L_CMP_BSEQ1, blockIndent) }
-      return composeFlowOrScalar(ws, sb, s, n, m)
+      if ((flags & CF_BCOLL) != 0u64) {
+        seqCall(ws, s, n, L_CMP_BSEQ1, blockIndent)
+        return
+      }
+      composeFlowOrScalar(ws, sb, s, n)
+      return
     }
-    if (status == 0u64 && (flags & CF_BCOLL) != 0u64) { return seqCall(ws, s, n, m, L_CMP_BSEQ0, blockIndent) }
+    if (status == 0u64 && (flags & CF_BCOLL) != 0u64) {
+      seqCall(ws, s, n, L_CMP_BSEQ0, blockIndent)
+      return
+    }
   }
-  tagPhase(ws, sb, s, n, m)
+  tagPhase(ws, sb, s, n)
 }
 
 // readBlockSequence(blockIndent), with its sure "false" (no "- " here) taken without a call
-fun seqCall(ws: &mut Slice<U64>, s: &Bytes, n: U64, m: M, back: U64, indent: I64): M {
-  if (m.ft != NONE || !(at(s, n, m.pos) == 45u8 && isWsEol(at(s, n, m.pos +% 1u64)))) {
-    return m.copy(ret = false, pc = back)
+fun seqCall(ws: &mut Slice<U64>, s: &Bytes, n: U64, back: U64, indent: I64) {
+  val f = fb(ws)
+  val p = cpos(ws)
+  if (cft(ws) != NONE || !(at(s, n, p) == 45u8 && isWsEol(at(s, n, p +% 1u64)))) {
+    wset(ws, R_RET, 0u64)
+    goto(ws, back)
+    return
   }
-  val m1 = call(ws, m, back, L_SEQ)
-  if (m1.err != 0u64) { return m1 }
-  fput(ws, m1, S_INDENT, indent.truncU64())
-  m1
+  if (!call(ws, back, L_SEQ)) { return }
+  fput(ws, f +% FW, S_INDENT, indent.truncU64())
 }
 
-fun composeResume(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m: M): M {
-  val flags = fget(ws, m, C_FLAGS)
-  if (m.pc == L_CMP_BSEQ1) {
-    if (m.ret) {
-      fput(ws, m, C_FLAGS, flags | CF_CONTENT)
-      return tagPhase(ws, sb, s, n, m)
+fun composeResume(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  val flags = fget(ws, f, C_FLAGS)
+  val pc = wget(ws, R_PC)
+  if (pc == L_CMP_BSEQ1) {
+    if (retd(ws)) {
+      fput(ws, f, C_FLAGS, flags | CF_CONTENT)
+      tagPhase(ws, sb, s, n)
+      return
     }
-    if (m.ft != NONE) { return composeFlowOrScalar(ws, sb, s, n, m) }
-    val m1 = call(ws, m, L_CMP_BMAP, L_MAP)
-    if (m1.err != 0u64) { return m1 }
-    fput(ws, m1, S_INDENT, fget(ws, m, C_BLOCKI))
-    fput(ws, m1, M_FLOWI, fget(ws, m, C_FLOWI))
-    return m1
-  }
-  if (m.pc == L_CMP_BMAP) {
-    if (m.ret) {
-      fput(ws, m, C_FLAGS, flags | CF_CONTENT)
-      return tagPhase(ws, sb, s, n, m)
+    if (cft(ws) != NONE) {
+      composeFlowOrScalar(ws, sb, s, n)
+      return
     }
-    return composeFlowOrScalar(ws, sb, s, n, m)
+    val blockI = fget(ws, f, C_BLOCKI)
+    val flowI = fget(ws, f, C_FLOWI)
+    if (!call(ws, L_CMP_BMAP, L_MAP)) { return }
+    fput(ws, f +% FW, S_INDENT, blockI)
+    fput(ws, f +% FW, M_FLOWI, flowI)
+    return
   }
-  if (m.pc == L_CMP_FLOW) {
-    fput(ws, m, C_FLAGS, flags | CF_CONTENT)
-    return tagPhase(ws, sb, s, n, m)
+  if (pc == L_CMP_BMAP) {
+    if (retd(ws)) {
+      fput(ws, f, C_FLAGS, flags | CF_CONTENT)
+      tagPhase(ws, sb, s, n)
+      return
+    }
+    composeFlowOrScalar(ws, sb, s, n)
+    return
+  }
+  if (pc == L_CMP_FLOW) {
+    fput(ws, f, C_FLAGS, flags | CF_CONTENT)
+    tagPhase(ws, sb, s, n)
+    return
   }
   // L_CMP_BSEQ0: hasContent = readBlockSequence(..)
-  fput(ws, m, C_FLAGS, if (m.ret) { flags | CF_CONTENT } else { flags & ~CF_CONTENT })
-  tagPhase(ws, sb, s, n, m)
+  fput(ws, f, C_FLAGS, if (retd(ws)) { flags | CF_CONTENT } else { flags & ~CF_CONTENT })
+  tagPhase(ws, sb, s, n)
 }
 
 // a flow collection, else the scalars and the alias
-fun composeFlowOrScalar(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m: M): M {
-  val ch = at(s, n, m.pos)
+fun composeFlowOrScalar(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  val ch = at(s, n, cpos(ws))
   if (ch == 91u8 || ch == 123u8) {
-    val m1 = call(ws, m, L_CMP_FLOW, L_FLOW)
-    if (m1.err != 0u64) { return m1 }
-    fput(ws, m1, S_INDENT, fget(ws, m, C_FLOWI))
-    return m1
+    val flowI = fget(ws, f, C_FLOWI)
+    if (!call(ws, L_CMP_FLOW, L_FLOW)) { return }
+    fput(ws, f +% FW, S_INDENT, flowI)
+    return
   }
-  composeScalar(ws, sb, s, n, m)
+  composeScalar(ws, sb, s, n)
 }
 
-// a scalar's text as state.result: the K_STR of the builder's string
-fun strNode(ws: &mut Slice<U64>, b: Sb): U64 {
-  val (flags, len, off) = sbDone(b)
-  if (b.arena) { wset(ws, H_SBTOP, b.t) }
-  newNode(ws, K_STR, flags, len, off)
+// the builder's text as state.result (a K_STR); false (and E_SB / E_WS) when out of room
+fun takeStr(ws: &mut Slice<U64>): Bool {
+  if (sbFull(ws)) {
+    fail(ws, E_SB)
+    return false
+  }
+  val (flags, len, off) = sbDone(ws)
+  if (wget(ws, SB_ARENA) != 0u64) { wset(ws, H_SBTOP, wget(ws, SB_T)) }
+  val nd = newNode(ws, K_STR, flags, len, off)
+  if (nd == 0u64) {
+    fail(ws, E_WS)
+    return false
+  }
+  wset(ws, R_KIND, KD_SCALAR)
+  wset(ws, R_RESULT, nd)
+  true
 }
 
-fun composeScalar(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m0: M): M {
-  var m = m0
-  val flags = fget(ws, m, C_FLAGS)
-  val ctx = fget(ws, m, C_CTX)
-  val flowIndent = fget(ws, m, C_FLOWI).truncI64()
+fun composeScalar(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  val flags = fget(ws, f, C_FLAGS)
+  val ctx = fget(ws, f, C_CTX)
+  val flowIndent = fget(ws, f, C_FLOWI).truncI64()
   val top = wget(ws, H_SBTOP)
-  val ch = at(s, n, m.pos)
+  val ch = at(s, n, cpos(ws))
   var got = false
+  var quoted = false
+  var ok = false
+  var e = 0u64
   if (ch == 124u8 || ch == 62u8) {
     if ((flags & CF_BSTYLES) != 0u64) {
-      val (ok, e, c1, b) = readBlock(sb, s, n, cur(m), top, flowIndent)
-      if (e != 0u64) { return failAt(m, c1, e) }
-      if (b.t == NONE) { return fail(m, E_SB) }
-      if (ok) {
-        val nd = strNode(ws, b)
-        if (nd == 0u64) { return fail(m, E_WS) }
-        m = withCur(m, c1).copy(kind = KD_SCALAR, result = nd)
-        got = true
-      }
+      val (ok1, e1) = readBlock(ws, sb, s, n, top, flowIndent)
+      ok = ok1
+      e = e1
+      quoted = true
     }
   } else if (ch == 39u8) {
-    val (ok, e, c1, b) = readSingle(sb, s, n, cur(m), top)
-    if (e != 0u64) { return failAt(m, c1, e) }
-    if (b.t == NONE) { return fail(m, E_SB) }
-    val nd = strNode(ws, b)
-    if (nd == 0u64) { return fail(m, E_WS) }
-    m = withCur(m, c1).copy(kind = KD_SCALAR, result = nd)
-    got = true
+    val (ok1, e1) = readSingle(ws, sb, s, n, top)
+    ok = ok1
+    e = e1
+    quoted = true
   } else if (ch == 34u8) {
-    val (ok, e, c1, b) = readDouble(sb, s, n, cur(m), top)
-    if (e != 0u64) { return failAt(m, c1, e) }
-    if (b.t == NONE) { return fail(m, E_SB) }
-    val nd = strNode(ws, b)
-    if (nd == 0u64) { return fail(m, E_WS) }
-    m = withCur(m, c1).copy(kind = KD_SCALAR, result = nd)
+    val (ok1, e1) = readDouble(ws, sb, s, n, top)
+    ok = ok1
+    e = e1
+    quoted = true
+  }
+  if (e != 0u64) {
+    fail(ws, e)
+    return
+  }
+  if (quoted && ok) {
+    if (!takeStr(ws)) { return }
     got = true
   }
   if (!got) {
     if (ch == 42u8) {
-      val (e, c1, name) = aliasName(s, n, cur(m))
-      if (e != 0u64) { return failAt(m, c1, e) }
+      val (e2, name) = aliasName(ws, s, n)
+      if (e2 != 0u64) {
+        fail(ws, e2)
+        return
+      }
       val node = anchorGet(ws, s, name)
-      if (node == NONE) { return failAt(m, c1, E_ALIAS_UNKNOWN) }
-      val (c2, br) = skipSep(s, n, c1, true)
-      m = withCur(m, c2).copy(result = node)
-      if (m.tag != TAG_NONE || m.anchor != NONE) { return fail(m, E_ALIAS_PROPS) }
+      if (node == NONE) {
+        fail(ws, E_ALIAS_UNKNOWN)
+        return
+      }
+      val br = skipSep(ws, s, n, true)
+      wset(ws, R_RESULT, node)
+      if (wget(ws, R_TAG) != TAG_NONE || wget(ws, R_ANCHOR) != NONE) {
+        fail(ws, E_ALIAS_PROPS)
+        return
+      }
       got = true
     } else {
-      val (ok, e, c1, b) = readPlain(sb, s, n, cur(m), top, flowIndent, ctx == CTX_FLOW_IN)
-      if (e != 0u64) { return failAt(m, c1, e) }
-      if (b.t == NONE) { return fail(m, E_SB) }
-      m = withCur(m, c1)
-      if (ok) {
-        val nd = strNode(ws, b)
-        if (nd == 0u64) { return fail(m, E_WS) }
-        m = m.copy(kind = KD_SCALAR, result = nd)
-        if (m.tag == TAG_NONE) { m = m.copy(tag = TAG_Q) }
+      val (ok2, e2) = readPlain(ws, sb, s, n, top, flowIndent, ctx == CTX_FLOW_IN)
+      if (e2 != 0u64) {
+        fail(ws, e2)
+        return
+      }
+      if (ok2) {
+        if (!takeStr(ws)) { return }
+        if (wget(ws, R_TAG) == TAG_NONE) { wset(ws, R_TAG, TAG_Q) }
         got = true
       }
     }
   }
-  if (got) { fput(ws, m, C_FLAGS, flags | CF_CONTENT) }
-  m = setAnchor(ws, s, m)
-  if (m.err != 0u64) { return m }
-  tagPhase(ws, sb, s, n, m)
+  if (got) { fput(ws, f, C_FLAGS, flags | CF_CONTENT) }
+  if (!anchorTo(ws, s, wget(ws, R_RESULT))) { return }
+  tagPhase(ws, sb, s, n)
 }
 
 // composeNode's end: the tag, then the return value
-fun tagPhase(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m0: M): M {
-  var m = m0
-  val flags = fget(ws, m, C_FLAGS)
-  if (m.tag == TAG_NONE) {
-    m = setAnchor(ws, s, m)
-    if (m.err != 0u64) { return m }
-  } else if (m.tag == TAG_Q) {
-    if (m.result != 0u64 && m.kind != KD_SCALAR) { return fail(m, E_TAG_Q_KIND) }
-    val (e, t, r) = implicitResolve(ws, sb, s, m.result)
-    if (e != 0u64) { return fail(m, e) }
-    if (t != TAG_Q) {
-      m = setAnchor(ws, s, m.copy(tag = t, result = r))
-      if (m.err != 0u64) { return m }
+fun tagPhase(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  val flags = fget(ws, f, C_FLAGS)
+  val tag = wget(ws, R_TAG)
+  if (tag == TAG_NONE) {
+    if (!anchorTo(ws, s, wget(ws, R_RESULT))) { return }
+  } else if (tag == TAG_Q) {
+    val result = wget(ws, R_RESULT)
+    if (result != 0u64 && wget(ws, R_KIND) != KD_SCALAR) {
+      fail(ws, E_TAG_Q_KIND)
+      return
     }
-  } else if (m.tag != TAG_BANG) {
-    val (e, r) = explicitTag(ws, sb, s, m.tag, m.kind, m.result)
-    if (e != 0u64) { return fail(m, e) }
-    m = setAnchor(ws, s, m.copy(result = r))
-    if (m.err != 0u64) { return m }
+    val (e, t, r) = implicitResolve(ws, sb, s, result)
+    if (e != 0u64) {
+      fail(ws, e)
+      return
+    }
+    if (t != TAG_Q) {
+      wset(ws, R_TAG, t)
+      wset(ws, R_RESULT, r)
+      if (!anchorTo(ws, s, r)) { return }
+    }
+  } else if (tag != TAG_BANG) {
+    val (e, r) = explicitTag(ws, sb, s, tag, wget(ws, R_KIND), wget(ws, R_RESULT))
+    if (e != 0u64) {
+      fail(ws, e)
+      return
+    }
+    wset(ws, R_RESULT, r)
+    if (!anchorTo(ws, s, r)) { return }
   }
-  ret(ws, m, m.tag != TAG_NONE || m.anchor != NONE || (flags & CF_CONTENT) != 0u64)
+  ret(ws, wget(ws, R_TAG) != TAG_NONE || wget(ws, R_ANCHOR) != NONE || (flags & CF_CONTENT) != 0u64)
+}
+
+// ---- the fast path -----------------------------------------------------------------------
+//
+// composeNode(parent, ctx, seek, compact) for the common case, a plain scalar with no
+// property, read without a frame: 0 when the case does not apply (the cursor and the state
+// as they were, for the full composeNode), else 1 + composeNode's return value (an error
+// is raised as composeNode would raise it). A plain scalar is the node exactly when no
+// other branch of composeNode can take the text: no property, flow collection, quoted or
+// block scalar or alias at the cursor, and, in a block context, no block collection (one
+// is tried only at a new line or with allowCompact; a block-in item with allowCompact goes
+// through readBlockMapping, which reads the scalar as a key and keeps it when no ":"
+// follows on its line).
+fun fastPlain(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, parent: I64, ctx: U64, seek: Bool, compact: Bool): U64 {
+  val block = ctx == CTX_BLOCK_OUT || ctx == CTX_BLOCK_IN
+  if (block && compact && ctx != CTX_BLOCK_IN) { return 0u64 }
+  val pos0 = cpos(ws)
+  val line0 = cline(ws)
+  val ls0 = cls(ws)
+  val li0 = cli(ws)
+  val ft0 = cft(ws)
+  if (seek) {
+    if (skipSep(ws, s, n, true) != 0u64) {
+      setCur(ws, pos0, line0, ls0, li0, ft0)
+      return 0u64
+    }
+  }
+  val p = cpos(ws)
+  val ch = at(s, n, p)
+  val nx = at(s, n, p +% 1u64)
+  val flowIn = ctx == CTX_FLOW_IN
+  var no = ch == 33u8 || ch == 38u8 || ch == 91u8 || ch == 123u8 || ch == 39u8 || ch == 34u8 || ch == 42u8
+    || ch == 124u8 || ch == 62u8 || !plainStart(ch, nx, flowIn)
+  val viaMap = block && compact
+  if (viaMap && (cft(ws) != NONE || (ch == 45u8 && isWsEol(nx)))) { no = true }
+  if (no) {
+    setCur(ws, pos0, line0, ls0, li0, ft0)
+    return 0u64
+  }
+  val flowIndent = if (ctx == CTX_FLOW_IN || ctx == CTX_FLOW_OUT) { parent } else { parent +% 1i64 }
+  val line1 = cline(ws)
+  val (ok, e) = readPlain(ws, sb, s, n, wget(ws, H_SBTOP), flowIndent, flowIn)
+  if (e != 0u64) {
+    fail(ws, e)
+    return 1u64
+  }
+  if (!ok) {
+    setCur(ws, pos0, line0, ls0, li0, ft0)
+    return 0u64
+  }
+  if (viaMap && cline(ws) == line1) {
+    // readBlockMapping's test: whitespace, then ":" on the key's line makes it a mapping
+    var q = cpos(ws)
+    for (it in 0u64 until n +% 2u64) {
+      if (!isWhite(at(s, n, q))) { break }
+      q = q +% 1u64
+    }
+    if (at(s, n, q) == 58u8) {
+      setCur(ws, pos0, line0, ls0, li0, ft0)
+      return 0u64
+    }
+    setPos(ws, q)
+  }
+  wset(ws, R_ANCHOR, NONE)
+  wset(ws, R_TAG, TAG_Q)
+  if (!takeStr(ws)) { return 1u64 }
+  val (e2, t, r) = implicitResolve(ws, sb, s, wget(ws, R_RESULT))
+  if (e2 != 0u64) {
+    fail(ws, e2)
+    return 1u64
+  }
+  if (t != TAG_Q) {
+    wset(ws, R_TAG, t)
+    wset(ws, R_RESULT, r)
+  }
+  // via readBlockMapping, the outer composeNode sees its own tag: none
+  if (viaMap) { wset(ws, R_TAG, TAG_NONE) }
+  2u64
 }
 
 // ---- readBlockSequence -------------------------------------------------------------------
 
-fun seqEntry(ws: &mut Slice<U64>, s: &Bytes, n: U64, m: M): M {
-  fput(ws, m, S_TAG, m.tag)
-  fput(ws, m, S_ANCHOR, m.anchor)
-  fput(ws, m, S_DETECTED, 0u64)
+fun seqEntry(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  fput(ws, f, S_TAG, wget(ws, R_TAG))
+  fput(ws, f, S_ANCHOR, wget(ws, R_ANCHOR))
+  fput(ws, f, S_DETECTED, 0u64)
   val node = newNode(ws, K_SEQ, 0u64, 0u64, 0u64)
-  if (node == 0u64) { return fail(m, E_WS) }
-  fput(ws, m, BLD + B_NODE, node)
-  fput(ws, m, BLD + B_LAST, 0u64)
-  val m1 = setAnchor(ws, s, m.copy(result = node))
-  if (m1.err != 0u64) { return m1 }
-  seqLoop(ws, s, n, m1.copy(result = m.result))
+  if (node == 0u64) {
+    fail(ws, E_WS)
+    return
+  }
+  fput(ws, f, BLD + B_NODE, node)
+  fput(ws, f, BLD + B_LAST, 0u64)
+  if (!anchorTo(ws, s, node)) { return }
+  seqLoop(ws, sb, s, n)
 }
 
-fun seqLoop(ws: &mut Slice<U64>, s: &Bytes, n: U64, m0: M): M {
-  var m = m0
-  val indent = fget(ws, m, S_INDENT).truncI64()
+fun seqLoop(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  val indent = fget(ws, f, S_INDENT).truncI64()
   for (it in 0u64 until n +% 2u64) {
-    val ch = at(s, n, m.pos)
+    val p = cpos(ws)
+    val ch = at(s, n, p)
     if (ch == 0u8) { break }
-    if (m.ft != NONE) { return failAt(m, cur(m).copy(pos = m.ft), E_TAB_INDENT) }
-    if (ch != 45u8 || !isWsEol(at(s, n, m.pos +% 1u64))) { break }
-    fput(ws, m, S_DETECTED, 1u64)
-    val (c1, br) = skipSep(s, n, cur(m).copy(pos = m.pos +% 1u64), true)
-    m = withCur(m, c1)
-    if (br != 0u64 && m.li <= indent) {
-      if (!seqPush(ws, fb(m) + BLD, 0u64)) { return fail(m, E_WS) }
+    if (cft(ws) != NONE) {
+      failAt(ws, cft(ws), E_TAB_INDENT)
+      return
+    }
+    if (ch != 45u8 || !isWsEol(at(s, n, p +% 1u64))) { break }
+    fput(ws, f, S_DETECTED, 1u64)
+    setPos(ws, p +% 1u64)
+    val br = skipSep(ws, s, n, true)
+    if (br != 0u64 && cli(ws) <= indent) {
+      if (!seqPush(ws, f + BLD, 0u64)) {
+        fail(ws, E_WS)
+        return
+      }
     } else {
-      fput(ws, m, S_LINE, m.line)
-      return callCompose(ws, m, L_SEQ_ITEM, indent, CTX_BLOCK_IN, false, true)
+      fput(ws, f, S_LINE, cline(ws))
+      val r = fastPlain(ws, sb, s, n, indent, CTX_BLOCK_IN, false, true)
+      if (r == 0u64) {
+        callCompose(ws, L_SEQ_ITEM, indent, CTX_BLOCK_IN, false, true)
+      } else if (!failed(ws)) {
+        wset(ws, R_RET, r - 1u64)
+        seqItem(ws, s, n)
+      }
+      return
     }
   }
-  seqEnd(ws, m)
+  seqEnd(ws)
 }
 
-fun seqItem(ws: &mut Slice<U64>, s: &Bytes, n: U64, m0: M): M {
-  if (!seqPush(ws, fb(m0) + BLD, m0.result)) { return fail(m0, E_WS) }
-  val (c1, br) = skipSep(s, n, cur(m0), true)
-  val m = withCur(m0, c1)
-  val indent = fget(ws, m, S_INDENT).truncI64()
-  val ch = at(s, n, m.pos)
-  if ((m.line == fget(ws, m, S_LINE) || m.li > indent) && ch != 0u8) { return fail(m, E_SEQ_INDENT) }
-  if (m.li < indent) { return seqEnd(ws, m) }
-  seqLoop(ws, s, n, m)
-}
-
-fun seqEnd(ws: &mut Slice<U64>, m: M): M {
-  if (fget(ws, m, S_DETECTED) != 0u64) {
-    val m1 = m.copy(tag = fget(ws, m, S_TAG), anchor = fget(ws, m, S_ANCHOR), kind = KD_SEQ,
-                    result = fget(ws, m, BLD + B_NODE))
-    return ret(ws, m1, true)
+fun seqItem(ws: &mut Slice<U64>, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  if (!seqPush(ws, f + BLD, wget(ws, R_RESULT))) {
+    fail(ws, E_WS)
+    return
   }
-  ret(ws, m, false)
+  val br = skipSep(ws, s, n, true)
+  val indent = fget(ws, f, S_INDENT).truncI64()
+  val ch = at(s, n, cpos(ws))
+  if ((cline(ws) == fget(ws, f, S_LINE) || cli(ws) > indent) && ch != 0u8) {
+    fail(ws, E_SEQ_INDENT)
+    return
+  }
+  if (cli(ws) < indent) {
+    seqEnd(ws)
+    return
+  }
+  goto(ws, L_SEQ_LOOP)
+}
+
+fun seqEnd(ws: &mut Slice<U64>) {
+  val f = fb(ws)
+  if (fget(ws, f, S_DETECTED) != 0u64) {
+    wset(ws, R_TAG, fget(ws, f, S_TAG))
+    wset(ws, R_ANCHOR, fget(ws, f, S_ANCHOR))
+    wset(ws, R_KIND, KD_SEQ)
+    wset(ws, R_RESULT, fget(ws, f, BLD + B_NODE))
+    ret(ws, true)
+    return
+  }
+  ret(ws, false)
 }
 
 // ---- readBlockMapping --------------------------------------------------------------------
 
-fun mapEntry(ws: &mut Slice<U64>, s: &Bytes, n: U64, m: M): M {
-  fput(ws, m, S_TAG, m.tag)
-  fput(ws, m, S_ANCHOR, m.anchor)
-  fput(ws, m, M_KTAG, TAG_NONE)
-  fput(ws, m, M_KNODE, 0u64)
-  fput(ws, m, M_VNODE, 0u64)
-  fput(ws, m, M_EXPLICIT, 0u64)
-  fput(ws, m, S_DETECTED, 0u64)
-  fput(ws, m, M_KLINE, 0u64)
-  fput(ws, m, M_KLS, 0u64)
-  fput(ws, m, M_KPOS, 0u64)
-  fput(ws, m, BLD + B_NODE, 0u64)
-  fput(ws, m, BLD + B_LAST, 0u64)
-  fput(ws, m, BLD + B_IDX, 0u64)
-  fput(ws, m, BLD + B_CAP, 0u64)
-  if (m.ft != NONE) { return ret(ws, m, false) }
-  // the mapping's node is made now only when an anchor names it (else once detected)
-  if (m.anchor != NONE) {
-    val node = newNode(ws, K_MAP, 0u64, 0u64, 0u64)
-    if (node == 0u64) { return fail(m, E_WS) }
-    fput(ws, m, BLD + B_NODE, node)
-    val m1 = setAnchor(ws, s, m.copy(result = node))
-    if (m1.err != 0u64) { return m1 }
+fun mapEntry(ws: &mut Slice<U64>, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  fput(ws, f, S_TAG, wget(ws, R_TAG))
+  fput(ws, f, S_ANCHOR, wget(ws, R_ANCHOR))
+  fput(ws, f, M_KTAG, TAG_NONE)
+  fput(ws, f, M_KNODE, 0u64)
+  fput(ws, f, M_VNODE, 0u64)
+  fput(ws, f, M_EXPLICIT, 0u64)
+  fput(ws, f, S_DETECTED, 0u64)
+  fput(ws, f, M_KLINE, 0u64)
+  fput(ws, f, M_KLS, 0u64)
+  fput(ws, f, M_KPOS, 0u64)
+  fput(ws, f, BLD + B_NODE, 0u64)
+  fput(ws, f, BLD + B_LAST, 0u64)
+  fput(ws, f, BLD + B_IDX, 0u64)
+  fput(ws, f, BLD + B_CAP, 0u64)
+  if (cft(ws) != NONE) {
+    ret(ws, false)
+    return
   }
-  mapLoop(ws, s, n, m)
+  // the mapping's node is made now only when an anchor names it (else once detected)
+  if (wget(ws, R_ANCHOR) != NONE) {
+    if (!mapNode(ws)) { return }
+    if (!anchorTo(ws, s, fget(ws, f, BLD + B_NODE))) { return }
+  }
+  goto(ws, L_MAP_LOOP)
 }
 
-// the mapping's node, made when first needed
-fun mapNode(ws: &mut Slice<U64>, m: M): Bool {
-  if (fget(ws, m, BLD + B_NODE) != 0u64) { return true }
+// the mapping's node, made when first needed; false (and E_WS) when the arena is full
+fun mapNode(ws: &mut Slice<U64>): Bool {
+  val f = fb(ws)
+  if (fget(ws, f, BLD + B_NODE) != 0u64) { return true }
   val node = newNode(ws, K_MAP, 0u64, 0u64, 0u64)
-  if (node == 0u64) { return false }
-  fput(ws, m, BLD + B_NODE, node)
+  if (node == 0u64) {
+    fail(ws, E_WS)
+    return false
+  }
+  fput(ws, f, BLD + B_NODE, node)
   true
 }
 
-// storeMappingPair(_result, overridableKeys, keyTag, keyNode, valueNode, startLine,
-// startLineStart, startPos) on the builder at bld: 0 or an error, raised at (line, ls,
-// pos) for a duplicate key (js-yaml's `startLine || state.line` included)
+// storeMappingPair(_result, overridableKeys, keyTag, keyNode, valueNode, ..) on the builder
+// at bld: 0 or an error
 fun store(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, bld: U64, ktag: U64, knode: U64, v: U64): U64 {
   val (e, k) = keyStr(ws, s, sb, knode)
   if (e != 0u64) { return e }
@@ -599,294 +798,384 @@ fun store(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, bld: U64, ktag: U64, k
   mapStore(ws, s, sb, bld, k, v, false)
 }
 
-// store's error, with the duplicate key's position as js-yaml reports it
-fun storeErr(ws: &Slice<U64>, m: M, e: U64, kline: U64, kls: U64, kpos: U64): M {
-  if (e != E_DUP_KEY) { return fail(m, e) }
-  val base = wget(ws, H_BASE)
-  val line = if (kline != 0u64) { kline } else { m.line }
-  val ls = if (kls != base) { kls } else { m.ls }
-  val pos = if (kpos != base) { kpos } else { m.pos }
-  fail(m.copy(line = line, ls = ls, pos = pos), e)
+// store's error, with a duplicate key's position as js-yaml reports it (state.line =
+// startLine || state.line, and so on: a key at line 0 / position 0 keeps the current one)
+fun storeErr(ws: &mut Slice<U64>, e: U64, kline: U64, kls: U64, kpos: U64) {
+  if (e == E_DUP_KEY) {
+    val base = wget(ws, H_BASE)
+    if (kline != 0u64) { wset(ws, R_LINE, kline) }
+    if (kls != base) { wset(ws, R_LS, kls) }
+    if (kpos != base) { wset(ws, R_POS, kpos) }
+  }
+  fail(ws, e)
 }
 
-fun mapStoreF(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, m: M, withValue: Bool): M {
-  if (!mapNode(ws, m)) { return fail(m, E_WS) }
-  val v = if (withValue) { fget(ws, m, M_VNODE) } else { 0u64 }
-  val e = store(ws, sb, s, fb(m) + BLD, fget(ws, m, M_KTAG), fget(ws, m, M_KNODE), v)
-  if (e != 0u64) { return storeErr(ws, m, e, fget(ws, m, M_KLINE), fget(ws, m, M_KLS), fget(ws, m, M_KPOS)) }
-  fput(ws, m, M_KTAG, TAG_NONE)
-  fput(ws, m, M_KNODE, 0u64)
-  fput(ws, m, M_VNODE, 0u64)
-  m
+// the pending pair (M_KTAG, M_KNODE and, when withValue, M_VNODE) into the mapping
+fun mapStoreF(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, withValue: Bool): Bool {
+  val f = fb(ws)
+  if (!mapNode(ws)) { return false }
+  val v = if (withValue) { fget(ws, f, M_VNODE) } else { 0u64 }
+  val e = store(ws, sb, s, f + BLD, fget(ws, f, M_KTAG), fget(ws, f, M_KNODE), v)
+  if (e != 0u64) {
+    storeErr(ws, e, fget(ws, f, M_KLINE), fget(ws, f, M_KLS), fget(ws, f, M_KPOS))
+    return false
+  }
+  fput(ws, f, M_KTAG, TAG_NONE)
+  fput(ws, f, M_KNODE, 0u64)
+  fput(ws, f, M_VNODE, 0u64)
+  true
 }
 
-fun mapLoop(ws: &mut Slice<U64>, s: &Bytes, n: U64, m0: M): M {
-  var m = m0
-  val ch = at(s, n, m.pos)
-  if (ch == 0u8) { return mapEpilogue(ws, s, n, m) }
-  val explicit = fget(ws, m, M_EXPLICIT) != 0u64
-  if (!explicit && m.ft != NONE) { return failAt(m, cur(m).copy(pos = m.ft), E_TAB_INDENT) }
-  val following = at(s, n, m.pos +% 1u64)
-  fput(ws, m, S_LINE, m.line)
+fun mapLoop(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  val p = cpos(ws)
+  val ch = at(s, n, p)
+  if (ch == 0u8) {
+    mapFinish(ws, sb, s)
+    return
+  }
+  val explicit = fget(ws, f, M_EXPLICIT) != 0u64
+  if (!explicit && cft(ws) != NONE) {
+    failAt(ws, cft(ws), E_TAB_INDENT)
+    return
+  }
+  val following = at(s, n, p +% 1u64)
+  fput(ws, f, S_LINE, cline(ws))
   if ((ch == 63u8 || ch == 58u8) && isWsEol(following)) {
     if (ch == 63u8) {
       if (explicit) {
-        // (the sb argument: store needs it; mapLoop has none, so the store is deferred)
-        return m.copy(pc = L_MAP_LOOP + 100u64)
+        if (!mapStoreF(ws, sb, s, false)) { return }
       }
-      fput(ws, m, S_DETECTED, 1u64)
-      if (!mapNode(ws, m)) { return fail(m, E_WS) }
-      fput(ws, m, M_EXPLICIT, 1u64)
-      fput(ws, m, M_COMPACT, 1u64)
+      fput(ws, f, S_DETECTED, 1u64)
+      if (!mapNode(ws)) { return }
+      fput(ws, f, M_EXPLICIT, 1u64)
+      fput(ws, f, M_COMPACT, 1u64)
     } else if (explicit) {
-      fput(ws, m, M_EXPLICIT, 0u64)
-      fput(ws, m, M_COMPACT, 1u64)
+      fput(ws, f, M_EXPLICIT, 0u64)
+      fput(ws, f, M_COMPACT, 1u64)
     } else {
-      return fail(m, E_EXPLICIT_KEY)
+      fail(ws, E_EXPLICIT_KEY)
+      return
     }
-    m = m.copy(pos = m.pos +% 1u64)
-    return mapCommon(ws, s, n, m)
+    setPos(ws, p +% 1u64)
+    mapCommon(ws, sb, s, n)
+    return
   }
-  fput(ws, m, M_KLINE, m.line)
-  fput(ws, m, M_KLS, m.ls)
-  fput(ws, m, M_KPOS, m.pos)
-  callCompose(ws, m, L_MAP_KEY, fget(ws, m, M_FLOWI).truncI64(), CTX_FLOW_OUT, false, true)
+  fput(ws, f, M_KLINE, cline(ws))
+  fput(ws, f, M_KLS, cls(ws))
+  fput(ws, f, M_KPOS, p)
+  val flowI = fget(ws, f, M_FLOWI).truncI64()
+  val r = fastPlain(ws, sb, s, n, flowI, CTX_FLOW_OUT, false, true)
+  if (r == 0u64) {
+    callCompose(ws, L_MAP_KEY, flowI, CTX_FLOW_OUT, false, true)
+  } else if (!failed(ws)) {
+    wset(ws, R_RET, r - 1u64)
+    mapKey(ws, sb, s, n)
+  }
 }
 
-// "?" after an explicit key: store it with a null value, then on as for the first "?"
-fun mapQuestion(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m0: M): M {
-  val m = mapStoreF(ws, sb, s, m0, false)
-  if (m.err != 0u64) { return m }
-  fput(ws, m, S_DETECTED, 1u64)
-  fput(ws, m, M_EXPLICIT, 1u64)
-  fput(ws, m, M_COMPACT, 1u64)
-  mapCommon(ws, s, n, m.copy(pos = m.pos +% 1u64, pc = L_MAP_LOOP))
-}
-
-fun mapKey(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m0: M): M {
-  var m = m0
-  if (!m.ret) { return mapEpilogue(ws, s, n, m) }
-  val detected = fget(ws, m, S_DETECTED) != 0u64
-  if (m.line == fget(ws, m, S_LINE)) {
-    var pos = m.pos
+fun mapKey(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  if (!retd(ws)) {
+    mapFinish(ws, sb, s)
+    return
+  }
+  val detected = fget(ws, f, S_DETECTED) != 0u64
+  if (cline(ws) == fget(ws, f, S_LINE)) {
+    var pos = cpos(ws)
     for (it in 0u64 until n +% 2u64) {
       if (!isWhite(at(s, n, pos))) { break }
       pos = pos +% 1u64
     }
-    m = m.copy(pos = pos)
+    setPos(ws, pos)
     if (at(s, n, pos) == 58u8) {
-      m = m.copy(pos = pos +% 1u64)
-      if (!isWsEol(at(s, n, m.pos))) { return fail(m, E_COLON_SPACE) }
-      if (fget(ws, m, M_EXPLICIT) != 0u64) {
-        // the explicit key before this one, stored with a null value at this key's place
-        val tagNow = m.tag
-        val resNow = m.result
-        m = mapStoreF(ws, sb, s, m, false)
-        if (m.err != 0u64) { return m }
-        m = m.copy(tag = tagNow, result = resNow)
+      setPos(ws, pos +% 1u64)
+      if (!isWsEol(at(s, n, pos +% 1u64))) {
+        fail(ws, E_COLON_SPACE)
+        return
       }
-      fput(ws, m, S_DETECTED, 1u64)
-      if (!mapNode(ws, m)) { return fail(m, E_WS) }
-      fput(ws, m, M_EXPLICIT, 0u64)
-      fput(ws, m, M_COMPACT, 0u64)
-      fput(ws, m, M_KTAG, m.tag)
-      fput(ws, m, M_KNODE, m.result)
-      return mapCommon(ws, s, n, m)
+      if (fget(ws, f, M_EXPLICIT) != 0u64) {
+        // the explicit key before this one, stored with a null value
+        if (!mapStoreF(ws, sb, s, false)) { return }
+      }
+      fput(ws, f, S_DETECTED, 1u64)
+      if (!mapNode(ws)) { return }
+      fput(ws, f, M_EXPLICIT, 0u64)
+      fput(ws, f, M_COMPACT, 0u64)
+      fput(ws, f, M_KTAG, wget(ws, R_TAG))
+      fput(ws, f, M_KNODE, wget(ws, R_RESULT))
+      mapCommon(ws, sb, s, n)
+      return
     }
-    if (detected) { return fail(m, E_NO_COLON) }
-    return ret(ws, m.copy(tag = fget(ws, m, S_TAG), anchor = fget(ws, m, S_ANCHOR)), true)
+    if (detected) {
+      fail(ws, E_NO_COLON)
+      return
+    }
+  } else if (detected) {
+    fail(ws, E_MULTILINE_KEY)
+    return
   }
-  if (detected) { return fail(m, E_MULTILINE_KEY) }
-  ret(ws, m.copy(tag = fget(ws, m, S_TAG), anchor = fget(ws, m, S_ANCHOR)), true)
+  // not a mapping: state.tag and state.anchor as they were, the scalar as the result
+  wset(ws, R_TAG, fget(ws, f, S_TAG))
+  wset(ws, R_ANCHOR, fget(ws, f, S_ANCHOR))
+  ret(ws, true)
 }
 
-fun mapCommon(ws: &mut Slice<U64>, s: &Bytes, n: U64, m: M): M {
-  val indent = fget(ws, m, S_INDENT).truncI64()
-  if (m.line == fget(ws, m, S_LINE) || m.li > indent) {
-    if (fget(ws, m, M_EXPLICIT) != 0u64) {
-      fput(ws, m, M_KLINE, m.line)
-      fput(ws, m, M_KLS, m.ls)
-      fput(ws, m, M_KPOS, m.pos)
+fun mapCommon(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  val indent = fget(ws, f, S_INDENT).truncI64()
+  if (cline(ws) == fget(ws, f, S_LINE) || cli(ws) > indent) {
+    if (fget(ws, f, M_EXPLICIT) != 0u64) {
+      fput(ws, f, M_KLINE, cline(ws))
+      fput(ws, f, M_KLS, cls(ws))
+      fput(ws, f, M_KPOS, cpos(ws))
     }
-    return callCompose(ws, m, L_MAP_VALUE, indent, CTX_BLOCK_OUT, true, fget(ws, m, M_COMPACT) != 0u64)
+    val compact = fget(ws, f, M_COMPACT) != 0u64
+    val r = fastPlain(ws, sb, s, n, indent, CTX_BLOCK_OUT, true, compact)
+    if (r == 0u64) {
+      callCompose(ws, L_MAP_VALUE, indent, CTX_BLOCK_OUT, true, compact)
+    } else if (!failed(ws)) {
+      wset(ws, R_RET, r - 1u64)
+      mapValue(ws, sb, s, n)
+    }
+    return
   }
-  mapCheck(ws, s, n, m)
+  mapCheck(ws, sb, s, n)
 }
 
-fun mapValue(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m0: M): M {
-  var m = m0
-  val explicit = fget(ws, m, M_EXPLICIT) != 0u64
-  if (m.ret) {
-    if (explicit) { fput(ws, m, M_KNODE, m.result) } else { fput(ws, m, M_VNODE, m.result) }
+fun mapValue(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  val explicit = fget(ws, f, M_EXPLICIT) != 0u64
+  if (retd(ws)) {
+    if (explicit) { fput(ws, f, M_KNODE, wget(ws, R_RESULT)) } else { fput(ws, f, M_VNODE, wget(ws, R_RESULT)) }
   }
   if (!explicit) {
-    m = mapStoreF(ws, sb, s, m, true)
-    if (m.err != 0u64) { return m }
+    if (!mapStoreF(ws, sb, s, true)) { return }
   }
-  val (c1, br) = skipSep(s, n, cur(m), true)
-  mapCheck(ws, s, n, withCur(m, c1))
+  val br = skipSep(ws, s, n, true)
+  mapCheck(ws, sb, s, n)
 }
 
-fun mapCheck(ws: &Slice<U64>, s: &Bytes, n: U64, m: M): M {
-  val indent = fget(ws, m, S_INDENT).truncI64()
-  val ch = at(s, n, m.pos)
-  if ((m.line == fget(ws, m, S_LINE) || m.li > indent) && ch != 0u8) { return fail(m, E_MAP_INDENT) }
-  if (m.li < indent) { return mapEpilogue(ws, s, n, m) }
-  m.copy(pc = L_MAP_LOOP)
-}
-
-fun mapEpilogue(ws: &Slice<U64>, s: &Bytes, n: U64, m: M): M {
-  // (the explicit key's store needs sb: done by the dispatcher at L_MAP_LOOP + 200)
-  m.copy(pc = L_MAP_LOOP + 200u64)
-}
-
-fun mapFinish(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m0: M): M {
-  var m = m0
-  if (fget(ws, m, M_EXPLICIT) != 0u64) {
-    m = mapStoreF(ws, sb, s, m, false)
-    if (m.err != 0u64) { return m }
+fun mapCheck(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  val indent = fget(ws, f, S_INDENT).truncI64()
+  val ch = at(s, n, cpos(ws))
+  if ((cline(ws) == fget(ws, f, S_LINE) || cli(ws) > indent) && ch != 0u8) {
+    fail(ws, E_MAP_INDENT)
+    return
   }
-  if (fget(ws, m, S_DETECTED) != 0u64) {
-    val node = fget(ws, m, BLD + B_NODE)
+  if (cli(ws) < indent) {
+    mapFinish(ws, sb, s)
+    return
+  }
+  goto(ws, L_MAP_LOOP)
+}
+
+fun mapFinish(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes) {
+  val f = fb(ws)
+  if (fget(ws, f, M_EXPLICIT) != 0u64) {
+    if (!mapStoreF(ws, sb, s, false)) { return }
+  }
+  if (fget(ws, f, S_DETECTED) != 0u64) {
+    val node = fget(ws, f, BLD + B_NODE)
     val e = mapOrder(ws, s, sb, node)
-    if (e != 0u64) { return fail(m, e) }
-    val m1 = m.copy(tag = fget(ws, m, S_TAG), anchor = fget(ws, m, S_ANCHOR), kind = KD_MAP, result = node)
-    return ret(ws, m1, true)
+    if (e != 0u64) {
+      fail(ws, e)
+      return
+    }
+    wset(ws, R_TAG, fget(ws, f, S_TAG))
+    wset(ws, R_ANCHOR, fget(ws, f, S_ANCHOR))
+    wset(ws, R_KIND, KD_MAP)
+    wset(ws, R_RESULT, node)
+    ret(ws, true)
+    return
   }
-  ret(ws, m, false)
+  ret(ws, false)
 }
 
 // ---- readFlowCollection ------------------------------------------------------------------
 
-fun flowEntry(ws: &mut Slice<U64>, s: &Bytes, n: U64, m: M): M {
-  val mapping = at(s, n, m.pos) == 123u8
-  fput(ws, m, W_READNEXT, 1u64)
-  fput(ws, m, S_TAG, m.tag)
-  fput(ws, m, S_ANCHOR, m.anchor)
-  fput(ws, m, W_MAPPING, if (mapping) { 1u64 } else { 0u64 })
+fun flowEntry(ws: &mut Slice<U64>, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  val p = cpos(ws)
+  val mapping = at(s, n, p) == 123u8
+  fput(ws, f, W_READNEXT, 1u64)
+  fput(ws, f, S_TAG, wget(ws, R_TAG))
+  fput(ws, f, S_ANCHOR, wget(ws, R_ANCHOR))
+  fput(ws, f, W_MAPPING, if (mapping) { 1u64 } else { 0u64 })
   val node = newNode(ws, if (mapping) { K_MAP } else { K_SEQ }, 0u64, 0u64, 0u64)
-  if (node == 0u64) { return fail(m, E_WS) }
-  fput(ws, m, BLD + B_NODE, node)
-  fput(ws, m, BLD + B_LAST, 0u64)
-  fput(ws, m, BLD + B_IDX, 0u64)
-  fput(ws, m, BLD + B_CAP, 0u64)
-  val m1 = setAnchor(ws, s, m.copy(result = node))
-  if (m1.err != 0u64) { return m1 }
-  m.copy(pos = m.pos +% 1u64, pc = L_FLOW_LOOP)
+  if (node == 0u64) {
+    fail(ws, E_WS)
+    return
+  }
+  fput(ws, f, BLD + B_NODE, node)
+  fput(ws, f, BLD + B_LAST, 0u64)
+  fput(ws, f, BLD + B_IDX, 0u64)
+  fput(ws, f, BLD + B_CAP, 0u64)
+  if (!anchorTo(ws, s, node)) { return }
+  setPos(ws, p +% 1u64)
+  goto(ws, L_FLOW_LOOP)
 }
 
-fun flowLoop(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m0: M): M {
-  var m = m0
-  if (at(s, n, m.pos) == 0u8) { return fail(m, E_FLOW_END) }
-  val indent = fget(ws, m, S_INDENT).truncI64()
-  val (c1, br) = skipSep(s, n, cur(m), true)
-  m = withCur(m, c1)
-  val ch = at(s, n, m.pos)
-  val mapping = fget(ws, m, W_MAPPING) != 0u64
+fun flowLoop(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  if (at(s, n, cpos(ws)) == 0u8) {
+    fail(ws, E_FLOW_END)
+    return
+  }
+  val indent = fget(ws, f, S_INDENT).truncI64()
+  val br = skipSep(ws, s, n, true)
+  val p = cpos(ws)
+  val ch = at(s, n, p)
+  val mapping = fget(ws, f, W_MAPPING) != 0u64
   val term = if (mapping) { 125u8 } else { 93u8 }
   if (ch == term) {
-    val node = fget(ws, m, BLD + B_NODE)
+    val node = fget(ws, f, BLD + B_NODE)
     if (mapping) {
       val e = mapOrder(ws, s, sb, node)
-      if (e != 0u64) { return fail(m, e) }
+      if (e != 0u64) {
+        fail(ws, e)
+        return
+      }
     }
-    val m1 = m.copy(pos = m.pos +% 1u64, tag = fget(ws, m, S_TAG), anchor = fget(ws, m, S_ANCHOR),
-                    kind = if (mapping) { KD_MAP } else { KD_SEQ }, result = node)
-    return ret(ws, m1, true)
+    setPos(ws, p +% 1u64)
+    wset(ws, R_TAG, fget(ws, f, S_TAG))
+    wset(ws, R_ANCHOR, fget(ws, f, S_ANCHOR))
+    wset(ws, R_KIND, if (mapping) { KD_MAP } else { KD_SEQ })
+    wset(ws, R_RESULT, node)
+    ret(ws, true)
+    return
   }
-  if (fget(ws, m, W_READNEXT) == 0u64) { return fail(m, E_FLOW_COMMA) }
-  if (ch == 44u8) { return fail(m, E_FLOW_EMPTY) }
-  fput(ws, m, M_KTAG, TAG_NONE)
-  fput(ws, m, M_KNODE, 0u64)
-  fput(ws, m, M_VNODE, 0u64)
-  fput(ws, m, W_PAIR, 0u64)
-  fput(ws, m, M_EXPLICIT, 0u64)
-  if (ch == 63u8 && isWsEol(at(s, n, m.pos +% 1u64))) {
-    fput(ws, m, W_PAIR, 1u64)
-    fput(ws, m, M_EXPLICIT, 1u64)
-    val (c2, br2) = skipSep(s, n, cur(m).copy(pos = m.pos +% 1u64), true)
-    m = withCur(m, c2)
+  if (fget(ws, f, W_READNEXT) == 0u64) {
+    fail(ws, E_FLOW_COMMA)
+    return
   }
-  fput(ws, m, S_LINE, m.line)
-  fput(ws, m, M_KLS, m.ls)
-  fput(ws, m, M_KPOS, m.pos)
-  callCompose(ws, m, L_FLOW_KEY, indent, CTX_FLOW_IN, false, true)
+  if (ch == 44u8) {
+    fail(ws, E_FLOW_EMPTY)
+    return
+  }
+  fput(ws, f, M_KTAG, TAG_NONE)
+  fput(ws, f, M_KNODE, 0u64)
+  fput(ws, f, M_VNODE, 0u64)
+  fput(ws, f, W_PAIR, 0u64)
+  fput(ws, f, M_EXPLICIT, 0u64)
+  if (ch == 63u8 && isWsEol(at(s, n, p +% 1u64))) {
+    fput(ws, f, W_PAIR, 1u64)
+    fput(ws, f, M_EXPLICIT, 1u64)
+    setPos(ws, p +% 1u64)
+    val br2 = skipSep(ws, s, n, true)
+  }
+  fput(ws, f, S_LINE, cline(ws))
+  fput(ws, f, M_KLS, cls(ws))
+  fput(ws, f, M_KPOS, cpos(ws))
+  val r = fastPlain(ws, sb, s, n, indent, CTX_FLOW_IN, false, true)
+  if (r == 0u64) {
+    callCompose(ws, L_FLOW_KEY, indent, CTX_FLOW_IN, false, true)
+  } else if (!failed(ws)) {
+    flowKey(ws, sb, s, n)
+  }
 }
 
-fun flowKey(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m0: M): M {
-  fput(ws, m0, M_KTAG, m0.tag)
-  fput(ws, m0, M_KNODE, m0.result)
-  val (c1, br) = skipSep(s, n, cur(m0), true)
-  val m = withCur(m0, c1)
-  val indent = fget(ws, m, S_INDENT).truncI64()
-  if ((fget(ws, m, M_EXPLICIT) != 0u64 || m.line == fget(ws, m, S_LINE)) && at(s, n, m.pos) == 58u8) {
-    fput(ws, m, W_PAIR, 1u64)
-    val (c2, br2) = skipSep(s, n, cur(m).copy(pos = m.pos +% 1u64), true)
-    return callCompose(ws, withCur(m, c2), L_FLOW_VALUE, indent, CTX_FLOW_IN, false, true)
+fun flowKey(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  fput(ws, f, M_KTAG, wget(ws, R_TAG))
+  fput(ws, f, M_KNODE, wget(ws, R_RESULT))
+  val br = skipSep(ws, s, n, true)
+  val indent = fget(ws, f, S_INDENT).truncI64()
+  val p = cpos(ws)
+  if ((fget(ws, f, M_EXPLICIT) != 0u64 || cline(ws) == fget(ws, f, S_LINE)) && at(s, n, p) == 58u8) {
+    fput(ws, f, W_PAIR, 1u64)
+    setPos(ws, p +% 1u64)
+    val br2 = skipSep(ws, s, n, true)
+    val r = fastPlain(ws, sb, s, n, indent, CTX_FLOW_IN, false, true)
+    if (r == 0u64) {
+      callCompose(ws, L_FLOW_VALUE, indent, CTX_FLOW_IN, false, true)
+    } else if (!failed(ws)) {
+      fput(ws, f, M_VNODE, wget(ws, R_RESULT))
+      flowStore(ws, sb, s, n)
+    }
+    return
   }
-  flowStore(ws, sb, s, n, m)
+  flowStore(ws, sb, s, n)
 }
 
-fun flowStore(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m0: M): M {
-  var m = m0
-  val f = fb(m)
-  val kline = fget(ws, m, S_LINE)
-  val kls = fget(ws, m, M_KLS)
-  val kpos = fget(ws, m, M_KPOS)
-  if (fget(ws, m, W_MAPPING) != 0u64) {
-    val e = store(ws, sb, s, f + BLD, fget(ws, m, M_KTAG), fget(ws, m, M_KNODE), fget(ws, m, M_VNODE))
-    if (e != 0u64) { return storeErr(ws, m, e, kline, kls, kpos) }
-  } else if (fget(ws, m, W_PAIR) != 0u64) {
+fun flowStore(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  val kline = fget(ws, f, S_LINE)
+  val kls = fget(ws, f, M_KLS)
+  val kpos = fget(ws, f, M_KPOS)
+  if (fget(ws, f, W_MAPPING) != 0u64) {
+    val e = store(ws, sb, s, f + BLD, fget(ws, f, M_KTAG), fget(ws, f, M_KNODE), fget(ws, f, M_VNODE))
+    if (e != 0u64) {
+      storeErr(ws, e, kline, kls, kpos)
+      return
+    }
+  } else if (fget(ws, f, W_PAIR) != 0u64) {
     // a single pair in a flow sequence: a mapping of its own
     val pm = newNode(ws, K_MAP, 0u64, 0u64, 0u64)
-    if (pm == 0u64) { return fail(m, E_WS) }
+    if (pm == 0u64) {
+      fail(ws, E_WS)
+      return
+    }
     wset(ws, f + BLD2 + B_NODE, pm)
     wset(ws, f + BLD2 + B_LAST, 0u64)
     wset(ws, f + BLD2 + B_IDX, 0u64)
     wset(ws, f + BLD2 + B_CAP, 0u64)
-    val e = store(ws, sb, s, f + BLD2, fget(ws, m, M_KTAG), fget(ws, m, M_KNODE), fget(ws, m, M_VNODE))
-    if (e != 0u64) { return storeErr(ws, m, e, kline, kls, kpos) }
+    val e = store(ws, sb, s, f + BLD2, fget(ws, f, M_KTAG), fget(ws, f, M_KNODE), fget(ws, f, M_VNODE))
+    if (e != 0u64) {
+      storeErr(ws, e, kline, kls, kpos)
+      return
+    }
     val e2 = mapOrder(ws, s, sb, pm)
-    if (e2 != 0u64) { return fail(m, e2) }
-    if (!seqPush(ws, f + BLD, pm)) { return fail(m, E_WS) }
+    if (e2 != 0u64) {
+      fail(ws, e2)
+      return
+    }
+    if (!seqPush(ws, f + BLD, pm)) {
+      fail(ws, E_WS)
+      return
+    }
   } else {
-    if (!seqPush(ws, f + BLD, fget(ws, m, M_KNODE))) { return fail(m, E_WS) }
+    if (!seqPush(ws, f + BLD, fget(ws, f, M_KNODE))) {
+      fail(ws, E_WS)
+      return
+    }
   }
-  val (c1, br) = skipSep(s, n, cur(m), true)
-  m = withCur(m, c1)
-  if (at(s, n, m.pos) == 44u8) {
-    fput(ws, m, W_READNEXT, 1u64)
-    m = m.copy(pos = m.pos +% 1u64)
+  val br = skipSep(ws, s, n, true)
+  val p = cpos(ws)
+  if (at(s, n, p) == 44u8) {
+    fput(ws, f, W_READNEXT, 1u64)
+    setPos(ws, p +% 1u64)
   } else {
-    fput(ws, m, W_READNEXT, 0u64)
+    fput(ws, f, W_READNEXT, 0u64)
   }
-  m.copy(pc = L_FLOW_LOOP)
+  goto(ws, L_FLOW_LOOP)
 }
 
 // ---- the machine -------------------------------------------------------------------------
 
-fun step(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, m: M): M {
-  val pc = m.pc
-  if (pc == L_DOC) { return docStart(ws, sb, s, n, m) }
-  if (pc == L_DOC_AFTER) { return docAfter(ws, s, n, m) }
-  if (pc == L_CMP) { return composeEntry(ws, sb, s, n, m) }
-  if (pc >= L_CMP_BSEQ1 && pc <= L_CMP_BSEQ0) { return composeResume(ws, sb, s, n, m) }
-  if (pc == L_SEQ) { return seqEntry(ws, s, n, m) }
-  if (pc == L_SEQ_ITEM) { return seqItem(ws, s, n, m) }
-  if (pc == L_MAP) { return mapEntry(ws, s, n, m) }
-  if (pc == L_MAP_LOOP) { return mapLoop(ws, s, n, m) }
-  if (pc == L_MAP_LOOP + 100u64) { return mapQuestion(ws, sb, s, n, m) }
-  if (pc == L_MAP_LOOP + 200u64) { return mapFinish(ws, sb, s, n, m) }
-  if (pc == L_MAP_KEY) { return mapKey(ws, sb, s, n, m) }
-  if (pc == L_MAP_VALUE) { return mapValue(ws, sb, s, n, m) }
-  if (pc == L_FLOW) { return flowEntry(ws, s, n, m) }
-  if (pc == L_FLOW_LOOP) { return flowLoop(ws, sb, s, n, m) }
-  if (pc == L_FLOW_KEY) { return flowKey(ws, sb, s, n, m) }
-  if (pc == L_FLOW_VALUE) {
-    fput(ws, m, M_VNODE, m.result)
-    return flowStore(ws, sb, s, n, m)
+fun step(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
+  val f = fb(ws)
+  val pc = wget(ws, R_PC)
+  if (pc == L_CMP) { composeEntry(ws, sb, s, n) }
+  else if (pc == L_MAP_LOOP) { mapLoop(ws, sb, s, n) }
+  else if (pc == L_MAP_KEY) { mapKey(ws, sb, s, n) }
+  else if (pc == L_MAP_VALUE) { mapValue(ws, sb, s, n) }
+  else if (pc == L_SEQ_ITEM) { seqItem(ws, s, n) }
+  else if (pc == L_FLOW_LOOP) { flowLoop(ws, sb, s, n) }
+  else if (pc == L_FLOW_KEY) { flowKey(ws, sb, s, n) }
+  else if (pc == L_FLOW_VALUE) {
+    fput(ws, f, M_VNODE, wget(ws, R_RESULT))
+    flowStore(ws, sb, s, n)
   }
-  fail(m, E_INTERNAL)
+  else if (pc >= L_CMP_BSEQ1 && pc <= L_CMP_BSEQ0) { composeResume(ws, sb, s, n) }
+  else if (pc == L_SEQ) { seqEntry(ws, sb, s, n) }
+  else if (pc == L_SEQ_LOOP) { seqLoop(ws, sb, s, n) }
+  else if (pc == L_MAP) { mapEntry(ws, s, n) }
+  else if (pc == L_FLOW) { flowEntry(ws, s, n) }
+  else if (pc == L_DOC) { docStart(ws, sb, s, n) }
+  else if (pc == L_DOC_AFTER) { docAfter(ws, s, n) }
+  else { fail(ws, E_INTERNAL) }
 }
 
 // loadDocuments: every document of s[base ..) (n: js-yaml's input length, with its "\n")
@@ -899,19 +1188,28 @@ fun loadAll(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, base: U64): 
     li = li +% 1i64
     pos = pos +% 1u64
   }
-  var m = M(pos, 0u64, base, li, NONE, TAG_NONE, NONE, KD_NONE, 0u64, false, 0u64, L_DOC, 0u64)
+  setCur(ws, pos, 0u64, base, li, NONE)
+  wset(ws, R_TAG, TAG_NONE)
+  wset(ws, R_ANCHOR, NONE)
+  wset(ws, R_KIND, KD_NONE)
+  wset(ws, R_RESULT, 0u64)
+  wset(ws, R_RET, 0u64)
+  wset(ws, R_SP, 0u64)
+  wset(ws, R_PC, L_DOC)
+  wset(ws, R_ERR, 0u64)
   val fuel = 64u64 *% (n +% 64u64)
   for (it in 0u64 until fuel) {
-    if (m.pc == L_DONE) { break }
-    m = step(ws, sb, s, n, m)
+    if (wget(ws, R_PC) == L_DONE) { break }
+    step(ws, sb, s, n)
   }
-  if (m.err == 0u64 && m.pc != L_DONE) { m = fail(m, E_INTERNAL) }
-  if (m.err != 0u64) {
-    wset(ws, H_ERR, m.err)
-    wset(ws, H_ERR_LINE, m.line)
-    wset(ws, H_ERR_POS, m.pos)
-    wset(ws, H_ERR_COL, m.ls)
-    return m.err
+  if (wget(ws, R_ERR) == 0u64 && wget(ws, R_PC) != L_DONE) { fail(ws, E_INTERNAL) }
+  val err = wget(ws, R_ERR)
+  if (err != 0u64) {
+    wset(ws, H_ERR, err)
+    wset(ws, H_ERR_LINE, cline(ws))
+    wset(ws, H_ERR_POS, cpos(ws))
+    wset(ws, H_ERR_COL, cls(ws))
+    return err
   }
   0u64
 }

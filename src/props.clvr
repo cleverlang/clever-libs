@@ -193,11 +193,10 @@ fun tagPrefix(ws: &Slice<U64>, s: &Bytes, a: U64, e: U64): U64 {
   NONE
 }
 
-// readTagProperty at c (the caller saw "!"): (error or 0, cursor, tag code)
-fun readTag(ws: &Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, c0: Cur, tag: U64): (U64, Cur, U64) {
-  var c = c0
-  if (tag != TAG_NONE) { return (E_TAG_DUP, c, tag) }
-  var pos = c.pos +% 1u64
+// readTagProperty at the cursor (the caller saw "!"): (error or 0, tag code)
+fun readTag(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, tag: U64): (U64, U64) {
+  if (tag != TAG_NONE) { return (E_TAG_DUP, tag) }
+  var pos = cpos(ws) +% 1u64
   var ch = at(s, n, pos)
   var verbatim = false
   var named = false
@@ -228,7 +227,8 @@ fun readTag(ws: &Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, c0: Cur, tag: U6
       pos = pos +% 1u64
       ch = at(s, n, pos)
     } else {
-      return (E_VERBATIM_END, c.copy(pos = pos), tag)
+      setPos(ws, pos)
+    return (E_VERBATIM_END, tag)
     }
   } else {
     for (it in 0u64 until n +% 2u64) {
@@ -237,12 +237,14 @@ fun readTag(ws: &Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, c0: Cur, tag: U6
         if (!named) {
           ha = start -% 1u64
           he = pos +% 1u64
-          if (!tagHandleOk(s, ha, he)) { return (E_NAMED_HANDLE, c.copy(pos = pos), tag) }
+          if (!tagHandleOk(s, ha, he)) { setPos(ws, pos)
+    return (E_NAMED_HANDLE, tag) }
           named = true
           hk = 3u64
           start = pos +% 1u64
         } else {
-          return (E_SUFFIX_BANG, c.copy(pos = pos), tag)
+          setPos(ws, pos)
+    return (E_SUFFIX_BANG, tag)
         }
       }
       pos = pos +% 1u64
@@ -252,14 +254,15 @@ fun readTag(ws: &Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, c0: Cur, tag: U6
     if (nameEnd > s.len) { nameEnd = s.len }
     if (start < nameEnd) {
       for (i in start until nameEnd) {
-        if (isFlowInd(s[i])) { return (E_SUFFIX_FLOW, c.copy(pos = pos), tag) }
+        if (isFlowInd(s[i])) { setPos(ws, pos)
+    return (E_SUFFIX_FLOW, tag) }
       }
     }
   }
-  c = c.copy(pos = pos)
+  setPos(ws, pos)
   if (nameEnd > s.len) { nameEnd = s.len }
   if (start > nameEnd) { start = nameEnd }
-  if (start < nameEnd && !tagUriOk(s, start, nameEnd)) { return (E_TAG_CHARS, c, tag) }
+  if (start < nameEnd && !tagUriOk(s, start, nameEnd)) { return (E_TAG_CHARS, tag) }
   // the whole tag, built in sb above its top (not kept)
   val t0 = wget(ws, H_SBTOP)
   var t = t0
@@ -269,12 +272,12 @@ fun readTag(ws: &Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, c0: Cur, tag: U6
       if (pre == NONE) {
         // decodeURIComponent runs first: a malformed name is that error
         val d = uriDecode(sb, t0, s, start, nameEnd)
-        if (d == NONE) { return (E_TAG_URI, c, tag) }
-        return (E_TAG_UNDECLARED, c, tag)
+        if (d == NONE) { return (E_TAG_URI, tag) }
+        return (E_TAG_UNDECLARED, tag)
       }
       val pa = spanOff(pre)
       val pl = spanLen(pre)
-      if (t > sb.len || sb.len - t < pl || pa > t || pl > t - pa) { return (E_SB, c, tag) }
+      if (t > sb.len || sb.len - t < pl || pa > t || pl > t - pa) { return (E_SB, tag) }
       moveBytes(sb, t, pa, pl)
       t = t + pl
     } else {
@@ -282,15 +285,15 @@ fun readTag(ws: &Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, c0: Cur, tag: U6
       if (pre != NONE) {
         val pa = spanOff(pre)
         val pl = spanLen(pre)
-        if (t > sb.len || sb.len - t < pl || pa > t || pl > t - pa) { return (E_SB, c, tag) }
+        if (t > sb.len || sb.len - t < pl || pa > t || pl > t - pa) { return (E_SB, tag) }
         moveBytes(sb, t, pa, pl)
         t = t + pl
       } else if (hk == 1u64) {
-        if (t >= sb.len) { return (E_SB, c, tag) }
+        if (t >= sb.len) { return (E_SB, tag) }
         sb[t] = 33u8
         t = t + 1u64
       } else {
-        if (t > sb.len || sb.len - t < 18u64) { return (E_SB, c, tag) }
+        if (t > sb.len || sb.len - t < 18u64) { return (E_SB, tag) }
         sb.storeLe64(t, 0x6c6d_6179_3a67_6174u64)
         sb.storeLe64(t + 8u64, 0x3030_322c_6772_6f2eu64)
         sb[t + 16u64] = 50u8
@@ -300,37 +303,40 @@ fun readTag(ws: &Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, c0: Cur, tag: U6
     }
   }
   val d = uriDecode(sb, t, s, start, nameEnd)
-  if (d == NONE) { return (E_TAG_URI, c, tag) }
-  if (d == NONE - 1u64) { return (E_SB, c, tag) }
+  if (d == NONE) { return (E_TAG_URI, tag) }
+  if (d == NONE - 1u64) { return (E_SB, tag) }
   val code = if (isTimestampTag(sb, t0, d)) { TAG_TIMESTAMP } else { tagCode(sb, t0, d) }
-  (0u64, c, code)
+  (0u64, code)
 }
 
-// readAnchorProperty at c (the caller saw "&"): (error or 0, cursor, the name's span)
-fun readAnchor(s: &Bytes, n: U64, c: Cur, anchor: U64): (U64, Cur, U64) {
-  if (anchor != NONE) { return (E_ANCHOR_DUP, c, anchor) }
-  val start = c.pos +% 1u64
+// readAnchorProperty at the cursor (the caller saw "&"): (error or 0, the name's span)
+fun readAnchor(ws: &mut Slice<U64>, s: &Bytes, n: U64, anchor: U64): (U64, U64) {
+  if (anchor != NONE) { return (E_ANCHOR_DUP, anchor) }
+  val start = cpos(ws) +% 1u64
   var pos = start
   for (it in 0u64 until n +% 2u64) {
     val ch = at(s, n, pos)
     if (ch == 0u8 || isWsEol(ch) || isFlowInd(ch)) { break }
     pos = pos +% 1u64
   }
-  if (pos == start) { return (E_ANCHOR_EMPTY, c.copy(pos = pos), anchor) }
-  (0u64, c.copy(pos = pos), span(start, pos -% start))
+  setPos(ws, pos)
+  if (pos == start) { return (E_ANCHOR_EMPTY, anchor) }
+  (0u64, span(start, pos -% start))
 }
 
-// an alias's name at c (the caller saw "*"): (error or 0, cursor after it, its span)
-fun aliasName(s: &Bytes, n: U64, c: Cur): (U64, Cur, U64) {
-  val start = c.pos +% 1u64
+// an alias's name at the cursor (the caller saw "*"): (error or 0, its span); the cursor
+// moves past it
+fun aliasName(ws: &mut Slice<U64>, s: &Bytes, n: U64): (U64, U64) {
+  val start = cpos(ws) +% 1u64
   var pos = start
   for (it in 0u64 until n +% 2u64) {
     val ch = at(s, n, pos)
     if (ch == 0u8 || isWsEol(ch) || isFlowInd(ch)) { break }
     pos = pos +% 1u64
   }
-  if (pos == start) { return (E_ALIAS_EMPTY, c.copy(pos = pos), 0u64) }
-  (0u64, c.copy(pos = pos), span(start, pos -% start))
+  setPos(ws, pos)
+  if (pos == start) { return (E_ALIAS_EMPTY, 0u64) }
+  (0u64, span(start, pos -% start))
 }
 
 // ---- hashing -----------------------------------------------------------------------------

@@ -127,6 +127,28 @@ const H_NODES: U64 = 15u64     // nodes made (bounds the alias expansion)
 const H_NTAGS: U64 = 16u64     // %TAG directives of the current document
 const H_VERSION: U64 = 17u64   // a %YAML directive was seen in the current document
 const H_ROOT: U64 = 18u64      // the root node for the emitters
+// the reader's registers (header words): js-yaml's position, line, lineStart, lineIndent
+// (I64 bits) and firstTabInLine (NONE for -1); the machine's tag, anchor, kind, result,
+// last return value, stack depth, label and error; the string builder's segment (NONE:
+// none), start, end (NONE: sb is full) and whether the text is in sb
+const R_POS: U64 = 20u64
+const R_LINE: U64 = 21u64
+const R_LS: U64 = 22u64
+const R_LI: U64 = 23u64
+const R_FT: U64 = 24u64
+const R_TAG: U64 = 25u64
+const R_ANCHOR: U64 = 26u64
+const R_KIND: U64 = 27u64
+const R_RESULT: U64 = 28u64
+const R_RET: U64 = 29u64
+const R_SP: U64 = 30u64
+const R_PC: U64 = 31u64
+const R_ERR: U64 = 32u64
+const SB_SEG: U64 = 33u64
+const SB_T0: U64 = 34u64
+const SB_T: U64 = 35u64
+const SB_ARENA: U64 = 36u64
+
 const TAG_BASE: U64 = 64u64    // %TAG directive i: [handle span, prefix span (in sb)]
 const MAX_TAG_DIRECTIVES: U64 = 32u64
 
