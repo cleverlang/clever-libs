@@ -1,0 +1,904 @@
+package markdown
+
+// The block phase: commonmark.js's blocks.js, line by line, over a tree of nodes in the
+// workspace. Leaf content goes to the arena as commonmark.js's _string_content: the line
+// after its container prefixes (a partly consumed tab as spaces) and "\n"; NUL becomes
+// U+FFFD. Each line's continuation walk is the open chain from the document down; blank
+// lines skip the part of the chain that a blank line always continues (N_PBF, N_PMV), so
+// a deep chain costs nothing per blank line ("empty lines in deeply nested lists").
+
+// ---------------------------------------------------------------- lines
+
+inline fun lineEnd(ws: &Slice<U32>): U64 = sget(ws, S_LE)
+// the byte at p of the current line, 0 past its end
+inline fun lb(src: &Bytes, ws: &Slice<U32>, p: U64): U8 = if (p < sget(ws, S_LE)) { at(src, p) } else { 0u8 }
+
+fun findNextNonspace(src: &Bytes, ws: &mut Slice<U32>) {
+  val le = sget(ws, S_LE)
+  var i = sget(ws, S_OFF)
+  var cols = sget(ws, S_COL)
+  for (it in 0u64 until src.len +% 1u64) {
+    if (i >= le || i >= src.len) { break }
+    val c = src[i]
+    if (c == 32u8) { i = i +% 1u64; cols = cols +% 1u64 }
+    else if (c == 9u8) { i = i +% 1u64; cols = cols +% (4u64 -% (cols % 4u64)) }
+    else { break }
+  }
+  sset(ws, S_BLANK, if (i >= le) { 1u64 } else { 0u64 })
+  sset(ws, S_NNS, i)
+  sset(ws, S_NNSCOL, cols)
+  sset(ws, S_INDENT, cols -% sget(ws, S_COL))
+}
+
+inline fun isBlankLine(ws: &Slice<U32>): Bool = sget(ws, S_BLANK) != 0u64
+inline fun indented(ws: &Slice<U32>): Bool = sget(ws, S_INDENT) >= 4u64
+
+fun advanceOffset(src: &Bytes, ws: &mut Slice<U32>, count0: U64, columns: Bool) {
+  val le = sget(ws, S_LE)
+  var count = count0
+  var off = sget(ws, S_OFF)
+  var col = sget(ws, S_COL)
+  var ptab = sget(ws, S_PTAB)
+  for (it in 0u64 until count0 +% 1u64) {
+    if (count == 0u64 || off >= le) { break }
+    val c = at(src, off)
+    if (c == 9u8) {
+      val toTab = 4u64 -% (col % 4u64)
+      if (columns) {
+        val partial = toTab > count
+        ptab = if (partial) { 1u64 } else { 0u64 }
+        val adv = if (partial) { count } else { toTab }
+        col = col +% adv
+        if (!partial) { off = off +% 1u64 }
+        count = count -% adv
+      } else {
+        ptab = 0u64
+        col = col +% toTab
+        off = off +% 1u64
+        count = count -% 1u64
+      }
+    } else {
+      ptab = 0u64
+      off = off +% 1u64
+      col = col +% 1u64
+      count = count -% 1u64
+    }
+  }
+  sset(ws, S_OFF, off)
+  sset(ws, S_COL, col)
+  sset(ws, S_PTAB, ptab)
+}
+
+fun advanceNextNonspace(ws: &mut Slice<U32>) {
+  sset(ws, S_OFF, sget(ws, S_NNS))
+  sset(ws, S_COL, sget(ws, S_NNSCOL))
+  sset(ws, S_PTAB, 0u64)
+}
+
+fun advanceToEnd(ws: &mut Slice<U32>) {
+  sset(ws, S_OFF, sget(ws, S_LE))
+  sset(ws, S_PTAB, 0u64)
+}
+
+// ---------------------------------------------------------------- the arena
+
+// Append src[s, e) to the arena (NUL as U+FFFD); false when the arena is full.
+fun arenaAppend(arena: &mut Bytes, ws: &mut Slice<U32>, src: &Bytes, s: U64, e: U64): Bool {
+  if (e <= s) { return true }
+  val top = sget(ws, S_ATOP)
+  val lim = sget(ws, S_ABOT)
+  val n = e -% s
+  if (top > lim || lim -% top < n) { failWith(ws, ERR_ARENA); return false }
+  // copy, then patch NULs (rare) by a slower path
+  var hasNul = false
+  for (k in 0u64 until n) {
+    if (at(src, s +% k) == 0u8) { hasNul = true; break }
+  }
+  if (!hasNul) {
+    copyRange(arena, top, src, s, n)
+    sset(ws, S_ATOP, top +% n)
+    return true
+  }
+  var o = top
+  for (k in 0u64 until n) {
+    val c = at(src, s +% k)
+    if (c == 0u8) {
+      if (o > lim || lim -% o < 3u64) { failWith(ws, ERR_ARENA); return false }
+      put(arena, o, 0xefu8); put(arena, o +% 1u64, 0xbfu8); put(arena, o +% 2u64, 0xbdu8)
+      o = o +% 3u64
+    } else {
+      if (o >= lim) { failWith(ws, ERR_ARENA); return false }
+      put(arena, o, c)
+      o = o +% 1u64
+    }
+  }
+  sset(ws, S_ATOP, o)
+  true
+}
+
+fun arenaPutByte(arena: &mut Bytes, ws: &mut Slice<U32>, c: U8): Bool {
+  val top = sget(ws, S_ATOP)
+  if (top >= sget(ws, S_ABOT)) { failWith(ws, ERR_ARENA); return false }
+  put(arena, top, c)
+  sset(ws, S_ATOP, top +% 1u64)
+  true
+}
+
+// commonmark.js addLine: the rest of the current line (a partly consumed tab as spaces) and
+// "\n", to the tip's content.
+fun addLine(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>) {
+  var off = sget(ws, S_OFF)
+  if (sget(ws, S_PTAB) != 0u64) {
+    off = off +% 1u64
+    val col = sget(ws, S_COL)
+    val n = 4u64 -% (col % 4u64)
+    for (k in 0u64 until 4u64) {
+      if (k >= n) { break }
+      arenaPutByte(arena, ws, 32u8)
+    }
+  }
+  arenaAppend(arena, ws, src, off, sget(ws, S_LE))
+  arenaPutByte(arena, ws, 10u8)
+  nset64(ws, sget(ws, S_TIP).truncU32(), N_CE, sget(ws, S_ATOP))
+}
+
+// ---------------------------------------------------------------- the tree
+
+fun newNode(ws: &mut Slice<U32>, ty: U32, line: U64, cs: U64): U32 {
+  val n = sget(ws, S_NNODES) +% 1u64
+  if (n >= 0x7fffffffu64 || nb(n.truncU32()) +% NW > sget(ws, S_REFBOT)) { failWith(ws, ERR_WS); return 0u32 }
+  sset(ws, S_NNODES, n)
+  val id = n.truncU32()
+  val base = nb(id)
+  for (k in 0u64 until NW) { wr(ws, base +% k, 0u32) }
+  nset(ws, id, N_TYPE, ty | NF_OPEN)
+  nset64(ws, id, N_L0, line)
+  nset64(ws, id, N_CS, cs)
+  nset64(ws, id, N_CE, cs)
+  id
+}
+
+fun appendChild(ws: &mut Slice<U32>, parent: U32, child: U32) {
+  nset(ws, child, N_PARENT, parent)
+  val last = nget(ws, parent, N_LAST)
+  if (last != 0u32) {
+    nset(ws, last, N_NEXT, child)
+    nset(ws, child, N_PREV, last)
+  } else {
+    nset(ws, parent, N_FIRST, child)
+  }
+  nset(ws, parent, N_LAST, child)
+}
+
+fun unlinkNode(ws: &mut Slice<U32>, node: U32) {
+  val prev = nget(ws, node, N_PREV)
+  val next = nget(ws, node, N_NEXT)
+  val parent = nget(ws, node, N_PARENT)
+  if (prev != 0u32) { nset(ws, prev, N_NEXT, next) } else if (parent != 0u32) { nset(ws, parent, N_FIRST, next) }
+  if (next != 0u32) { nset(ws, next, N_PREV, prev) } else if (parent != 0u32) { nset(ws, parent, N_LAST, prev) }
+  nset(ws, node, N_PARENT, 0u32)
+  nset(ws, node, N_NEXT, 0u32)
+  nset(ws, node, N_PREV, 0u32)
+}
+
+fun insertAfter(ws: &mut Slice<U32>, node: U32, sib: U32) {
+  val next = nget(ws, node, N_NEXT)
+  val parent = nget(ws, node, N_PARENT)
+  nset(ws, sib, N_NEXT, next)
+  nset(ws, sib, N_PREV, node)
+  nset(ws, node, N_NEXT, sib)
+  nset(ws, sib, N_PARENT, parent)
+  if (next != 0u32) { nset(ws, next, N_PREV, sib) } else if (parent != 0u32) { nset(ws, parent, N_LAST, sib) }
+}
+
+// Does a blank line fail to continue this open node?
+fun blankFails(ws: &Slice<U32>, id: U32): Bool {
+  val t = ntype(ws, id)
+  if (t == T_BQ || t == T_PARA || t == T_HEADING || t == T_HR || t == T_TABLE) { return true }
+  if (t == T_ITEM) { return nget(ws, id, N_FIRST) == 0u32 }
+  if (t == T_HTML) { val h = nget(ws, id, N_A); return h == 6u32 || h == 7u32 }
+  false
+}
+
+// The open-chain summaries of a node from its parent's (N_DEPTH, N_PBF, N_PMV).
+fun chain(ws: &mut Slice<U32>, id: U32) {
+  val p = nget(ws, id, N_PARENT)
+  val d = nget64(ws, p, N_DEPTH) +% 1u64
+  nset64(ws, id, N_DEPTH, d)
+  nset(ws, id, N_PBF, if (blankFails(ws, id)) { d.truncU32() } else { nget(ws, p, N_PBF) })
+  nset(ws, id, N_PMV, if (ntype(ws, id) == T_ITEM) { d.truncU32() } else { nget(ws, p, N_PMV) })
+}
+
+fun canContain(parent: U32, child: U32): Bool {
+  if (parent == T_DOC || parent == T_BQ || parent == T_ITEM) { return child != T_ITEM }
+  if (parent == T_LIST) { return child == T_ITEM }
+  if (parent == T_TABLE) { return child == T_TROW }
+  false
+}
+
+inline fun acceptsLines(t: U32): Bool = t == T_CODE || t == T_HTML || t == T_PARA
+
+// commonmark.js addChild: close the tip until it can contain the new block, then append it.
+fun addChild(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>, ty: U32, aux: U32): U32 {
+  val line = sget(ws, S_LINE)
+  for (it in 0u64 until sget(ws, S_NNODES) +% 1u64) {
+    val tip = sget(ws, S_TIP).truncU32()
+    if (tip == 0u32 || canContain(ntype(ws, tip), ty)) { break }
+    finalize(src, arena, ws, tip, line -% 1u64)
+  }
+  val parent = sget(ws, S_TIP).truncU32()
+  val node = newNode(ws, ty, line, sget(ws, S_ATOP))
+  if (node == 0u32) { return 0u32 }
+  nset(ws, node, N_A, aux)
+  val hadChild = nget(ws, parent, N_FIRST) != 0u32
+  appendChild(ws, parent, node)
+  // an item's first child: a blank line now continues it
+  if (!hadChild && ntype(ws, parent) == T_ITEM) {
+    val gp = nget(ws, parent, N_PARENT)
+    nset(ws, parent, N_PBF, nget(ws, gp, N_PBF))
+  }
+  chain(ws, node)
+  sset(ws, S_TIP, node.toU64())
+  node
+}
+
+fun closeUnmatchedBlocks(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>) {
+  if (sget(ws, S_ALLCLOSED) != 0u64) { return }
+  val lmc = sget(ws, S_LMC).truncU32()
+  val line = sget(ws, S_LINE)
+  for (it in 0u64 until sget(ws, S_NNODES) +% 1u64) {
+    val old = sget(ws, S_OLDTIP).truncU32()
+    if (old == lmc || old == 0u32) { break }
+    val parent = nget(ws, old, N_PARENT)
+    finalize(src, arena, ws, old, line -% 1u64)
+    sset(ws, S_OLDTIP, parent.toU64())
+  }
+  sset(ws, S_ALLCLOSED, 1u64)
+}
+
+// ---------------------------------------------------------------- finalize
+
+fun endsWithBlankLine(ws: &Slice<U32>, b: U32): Bool {
+  val next = nget(ws, b, N_NEXT)
+  next != 0u32 && nget(ws, b, N_L1) != nget(ws, next, N_L0) -% 1u32
+}
+
+fun finalize(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>, block: U32, line: U64) {
+  val above = nget(ws, block, N_PARENT)
+  nsetflag(ws, block, NF_OPEN, false)
+  nset64(ws, block, N_L1, line)
+  val t = ntype(ws, block)
+  if (t == T_CODE) { finalizeCode(arena, ws, block) }
+  else if (t == T_HTML) {
+    val cs = nget64(ws, block, N_CS)
+    val ce = nget64(ws, block, N_CE)
+    if (ce > cs && at(arena, ce -% 1u64) == 10u8) { nset64(ws, block, N_CE, ce -% 1u64) }
+  }
+  else if (t == T_LIST) { finalizeList(ws, block) }
+  else if (t == T_ITEM) {
+    val last = nget(ws, block, N_LAST)
+    nset(ws, block, N_L1, if (last != 0u32) { nget(ws, last, N_L1) } else { nget(ws, block, N_L0) })
+  }
+  else if (t == T_DOC) { removeLinkReferenceDefinitions(arena, ws) }
+  sset(ws, S_TIP, above.toU64())
+}
+
+fun finalizeList(ws: &mut Slice<U32>, block: U32) {
+  var tight = true
+  var item = nget(ws, block, N_FIRST)
+  for (it in 0u64 until sget(ws, S_NNODES) +% 1u64) {
+    if (item == 0u32 || !tight) { break }
+    if (nget(ws, item, N_NEXT) != 0u32 && endsWithBlankLine(ws, item)) { tight = false; break }
+    var sub = nget(ws, item, N_FIRST)
+    for (j in 0u64 until sget(ws, S_NNODES) +% 1u64) {
+      if (sub == 0u32) { break }
+      if (nget(ws, sub, N_NEXT) != 0u32 && endsWithBlankLine(ws, sub)) { tight = false; break }
+      sub = nget(ws, sub, N_NEXT)
+    }
+    item = nget(ws, item, N_NEXT)
+  }
+  nsetflag(ws, block, NF_TIGHT, tight)
+  val last = nget(ws, block, N_LAST)
+  if (last != 0u32) { nset(ws, block, N_L1, nget(ws, last, N_L1)) }
+}
+
+fun finalizeCode(arena: &Bytes, ws: &mut Slice<U32>, block: U32) {
+  val cs = nget64(ws, block, N_CS)
+  val ce = nget64(ws, block, N_CE)
+  if (nflag(ws, block, NF_FENCED)) {
+    // the first line is the info string (trimmed; unescaped when rendered)
+    var p = cs
+    for (it in 0u64 until ce -% cs) {
+      if (p >= ce || at(arena, p) == 10u8) { break }
+      p = p +% 1u64
+    }
+    val (is0, ie0) = jsTrim(arena, cs, p)
+    nset64(ws, block, N_C, is0)
+    nset64(ws, block, N_D, ie0)
+    nset64(ws, block, N_CS, if (p < ce) { p +% 1u64 } else { ce })
+  } else {
+    // drop the trailing lines of spaces and tabs
+    var keep = cs
+    var ls = cs
+    var lines = 0u64
+    var kept = 0u64
+    var nonblank = false
+    for (k in 0u64 until ce -% cs) {
+      val p = cs +% k
+      if (p >= ce) { break }
+      val c = at(arena, p)
+      if (c == 10u8) {
+        lines = lines +% 1u64
+        if (nonblank) { keep = p +% 1u64; kept = lines }
+        nonblank = false
+        ls = p +% 1u64
+      } else if (c != 32u8 && c != 9u8) { nonblank = true }
+    }
+    nset64(ws, block, N_CE, keep)
+    val l0 = nget64(ws, block, N_L0)
+    if (kept > 0u64) { nset64(ws, block, N_L1, l0 +% kept -% 1u64) }
+  }
+}
+
+// commonmark.js's String.trim (JavaScript whitespace) of arena[s, e).
+fun jsTrim(b: &Bytes, s0: U64, e0: U64): (U64, U64) {
+  var s = s0
+  var e = e0
+  for (it in 0u64 until e0 -% s0 +% 1u64) {
+    if (s >= e) { break }
+    val n = jsSpaceLen(b, s, e)
+    if (n == 0u64) { break }
+    s = s +% n
+  }
+  for (it in 0u64 until e0 -% s0 +% 1u64) {
+    if (e <= s) { break }
+    val n = jsSpaceLenBefore(b, s, e)
+    if (n == 0u64) { break }
+    e = e -% n
+  }
+  if (s > e) { (e, e) } else { (s, e) }
+}
+
+// Is arena[s, e) all space, \t, \f, \v, \r, \n (commonmark.js isBlank)?
+fun isBlankRange(b: &Bytes, s: U64, e: U64): Bool {
+  for (k in 0u64 until e -% s) {
+    val c = at(b, s +% k)
+    if (c != 32u8 && c != 9u8 && c != 10u8 && c != 11u8 && c != 12u8 && c != 13u8) { return false }
+  }
+  true
+}
+
+// Parse link reference definitions at the start of the paragraph's content; returns
+// whether any was found.
+fun parseParaRefs(arena: &mut Bytes, ws: &mut Slice<U32>, para: U32): Bool {
+  var found = false
+  for (it in 0u64 until arena.len) {
+    val cs = nget64(ws, para, N_CS)
+    val ce = nget64(ws, para, N_CE)
+    if (cs >= ce || at(arena, cs) != 91u8) { break }
+    val n = parseReference(arena, ws, cs, ce)
+    if (n == 0u64) { break }
+    nset64(ws, para, N_CS, cs +% n)
+    found = true
+  }
+  found
+}
+
+// commonmark.js removeLinkReferenceDefinitions: every paragraph, in document order.
+// Paragraphs left blank are marked dead (the renderer skips them).
+fun removeLinkReferenceDefinitions(arena: &mut Bytes, ws: &mut Slice<U32>) {
+  var node = 1u32
+  val total = sget(ws, S_NNODES) +% 1u64
+  for (it in 0u64 until total *% 2u64 +% 2u64) {
+    if (node == 0u32) { break }
+    if (ntype(ws, node) == T_PARA) {
+      if (parseParaRefs(arena, ws, node)) {
+        if (isBlankRange(arena, nget64(ws, node, N_CS), nget64(ws, node, N_CE))) { nsetflag(ws, node, NF_DEAD, true) }
+      }
+    }
+    // pre-order successor
+    val first = nget(ws, node, N_FIRST)
+    if (first != 0u32) { node = first }
+    else {
+      var cur = node
+      var nxt = 0u32
+      for (j in 0u64 until total) {
+        if (cur == 0u32 || cur == 1u32) { break }
+        val sib = nget(ws, cur, N_NEXT)
+        if (sib != 0u32) { nxt = sib; break }
+        cur = nget(ws, cur, N_PARENT)
+      }
+      node = nxt
+    }
+  }
+}
+
+// ---------------------------------------------------------------- continuation
+
+// 0 matched, 1 not matched, 2 the line is done (closing fence)
+fun continueBlock(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>, c: U32): U64 {
+  val t = ntype(ws, c)
+  if (t == T_DOC || t == T_LIST) { return 0u64 }
+  val blank = isBlankLine(ws)
+  if (t == T_BQ) {
+    val nns = sget(ws, S_NNS)
+    if (!indented(ws) && lb(src, ws, nns) == 62u8) {
+      advanceNextNonspace(ws)
+      advanceOffset(src, ws, 1u64, false)
+      if (isSpaceTab(lb(src, ws, sget(ws, S_OFF)))) { advanceOffset(src, ws, 1u64, true) }
+      return 0u64
+    }
+    return 1u64
+  }
+  if (t == T_ITEM) {
+    if (blank) {
+      if (nget(ws, c, N_FIRST) == 0u32) { return 1u64 }
+      advanceNextNonspace(ws)
+      return 0u64
+    }
+    val a = nget64(ws, c, N_A)
+    val need = ((a >> 16) & 0xffu64) +% ((a >> 24) & 0xffu64)
+    if (sget(ws, S_INDENT) >= need) { advanceOffset(src, ws, need, true); return 0u64 }
+    return 1u64
+  }
+  if (t == T_HEADING || t == T_HR) { return 1u64 }
+  if (t == T_CODE) {
+    if (nflag(ws, c, NF_FENCED)) {
+      val nns = sget(ws, S_NNS)
+      val a = nget64(ws, c, N_A)
+      val fc = (a & 0xffu64).truncU8()
+      if (sget(ws, S_INDENT) <= 3u64 && lb(src, ws, nns) == fc) {
+        val n = closingFence(src, ws, nns, fc)
+        if (n != 0u64 && n >= nget64(ws, c, N_B)) {
+          finalize(src, arena, ws, c, sget(ws, S_LINE))
+          return 2u64
+        }
+      }
+      var i = (a >> 8) & 0xffu64
+      for (it in 0u64 until 4u64) {
+        if (i == 0u64 || !isSpaceTab(lb(src, ws, sget(ws, S_OFF)))) { break }
+        advanceOffset(src, ws, 1u64, true)
+        i = i -% 1u64
+      }
+      return 0u64
+    }
+    if (sget(ws, S_INDENT) >= 4u64) { advanceOffset(src, ws, 4u64, true); return 0u64 }
+    if (blank) { advanceNextNonspace(ws); return 0u64 }
+    return 1u64
+  }
+  if (t == T_HTML) {
+    val h = nget(ws, c, N_A)
+    return if (blank && (h == 6u32 || h == 7u32)) { 1u64 } else { 0u64 }
+  }
+  if (t == T_PARA) { return if (blank) { 1u64 } else { 0u64 } }
+  if (t == T_TABLE) {
+    if (blank) { return 1u64 }
+    return if (rowCells(src, sget(ws, S_NNS), sget(ws, S_LE)) == 0u64) { 1u64 } else { 0u64 }
+  }
+  1u64
+}
+
+// The length of a closing code fence of fc at p (a run of 3 or more fc, then only spaces
+// and tabs to the end of the line), or 0.
+fun closingFence(src: &Bytes, ws: &Slice<U32>, p: U64, fc: U8): U64 {
+  val le = sget(ws, S_LE)
+  var q = p
+  for (it in 0u64 until le -% p) {
+    if (q >= le || at(src, q) != fc) { break }
+    q = q +% 1u64
+  }
+  val n = q -% p
+  if (n < 3u64) { return 0u64 }
+  for (it in 0u64 until le -% q) {
+    if (q >= le) { break }
+    if (!isSpaceTab(at(src, q))) { return 0u64 }
+    q = q +% 1u64
+  }
+  n
+}
+
+// ---------------------------------------------------------------- block starts
+
+// 0 no match, 1 container, 2 leaf
+fun tryStarts(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>, container: U32): U64 {
+  val ind = indented(ws)
+  val nns = sget(ws, S_NNS)
+  val c = lb(src, ws, nns)
+  val ct = ntype(ws, container)
+  if (!ind) {
+    if (c == 62u8) {
+      advanceNextNonspace(ws)
+      advanceOffset(src, ws, 1u64, false)
+      if (isSpaceTab(lb(src, ws, sget(ws, S_OFF)))) { advanceOffset(src, ws, 1u64, true) }
+      closeUnmatchedBlocks(src, arena, ws)
+      addChild(src, arena, ws, T_BQ, 0u32)
+      return 1u64
+    }
+    if (c == 35u8) { if (startAtx(src, arena, ws)) { return 2u64 } }
+    if (c == 96u8 || c == 126u8) { if (startFence(src, arena, ws, c)) { return 2u64 } }
+    if (c == 60u8) {
+      val h = htmlBlockStart(src, ws, nns, sget(ws, S_LE))
+      if (h != 0u64) {
+        var ok = true
+        if (h == 7u64) {
+          val tip = sget(ws, S_TIP).truncU32()
+          val maybeLazy = sget(ws, S_ALLCLOSED) == 0u64 && !isBlankLine(ws) && ntype(ws, tip) == T_PARA
+          ok = ct != T_PARA && !maybeLazy
+        }
+        if (ok) {
+          closeUnmatchedBlocks(src, arena, ws)
+          addChild(src, arena, ws, T_HTML, h.truncU32())
+          return 2u64
+        }
+      }
+    }
+    if (ct == T_PARA && (c == 61u8 || c == 45u8)) {
+      val r = startSetext(src, arena, ws, container, c)
+      if (r != 0u64) { return r }
+    }
+    if (c == 42u8 || c == 95u8 || c == 45u8) {
+      if (isThematicBreak(src, ws, nns)) {
+        closeUnmatchedBlocks(src, arena, ws)
+        addChild(src, arena, ws, T_HR, 0u32)
+        advanceToEnd(ws)
+        return 2u64
+      }
+    }
+  }
+  if (!ind || ct == T_LIST) {
+    if (startListItem(src, arena, ws, container)) { return 1u64 }
+  }
+  if (ind) {
+    val tip = sget(ws, S_TIP).truncU32()
+    if (ntype(ws, tip) != T_PARA && !isBlankLine(ws)) {
+      advanceOffset(src, ws, 4u64, true)
+      closeUnmatchedBlocks(src, arena, ws)
+      addChild(src, arena, ws, T_CODE, 0u32)
+      return 2u64
+    }
+  }
+  if (!ind && ct == T_PARA && hasFlag(ws, F_GFM)) {
+    if (startTable(src, arena, ws, container)) { return 2u64 }
+  }
+  0u64
+}
+
+fun startAtx(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>): Bool {
+  val le = sget(ws, S_LE)
+  val nns = sget(ws, S_NNS)
+  var q = nns
+  for (it in 0u64 until 8u64) {
+    if (q >= le || at(src, q) != 35u8) { break }
+    q = q +% 1u64
+  }
+  val k = q -% nns
+  if (k < 1u64 || k > 6u64) { return false }
+  if (q < le && !isSpaceTab(at(src, q))) { return false }
+  var r = q
+  for (it in 0u64 until le -% q) {
+    if (r >= le || !isSpaceTab(at(src, r))) { break }
+    r = r +% 1u64
+  }
+  advanceNextNonspace(ws)
+  advanceOffset(src, ws, r -% nns, false)
+  closeUnmatchedBlocks(src, arena, ws)
+  val node = addChild(src, arena, ws, T_HEADING, k.truncU32())
+  // the content, without a closing sequence
+  val s = sget(ws, S_OFF)
+  var e = le
+  // /^[ \t]*#+[ \t]*$/ -> "" ; then /[ \t]+#+[ \t]*$/ -> ""
+  var p = e
+  for (it in 0u64 until le -% s) {
+    if (p <= s || !isSpaceTab(at(src, p -% 1u64))) { break }
+    p = p -% 1u64
+  }
+  var h = p
+  for (it in 0u64 until le -% s) {
+    if (h <= s || at(src, h -% 1u64) != 35u8) { break }
+    h = h -% 1u64
+  }
+  if (h < p) {
+    var w = h
+    for (it in 0u64 until le -% s) {
+      if (w <= s || !isSpaceTab(at(src, w -% 1u64))) { break }
+      w = w -% 1u64
+    }
+    if (w == s) { e = s }            // only spaces and #s
+    else if (w < h) { e = w }        // a closing sequence after spaces
+  }
+  arenaAppend(arena, ws, src, s, e)
+  nset64(ws, node, N_CE, sget(ws, S_ATOP))
+  advanceToEnd(ws)
+  true
+}
+
+fun startFence(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>, fc: U8): Bool {
+  val le = sget(ws, S_LE)
+  val nns = sget(ws, S_NNS)
+  var q = nns
+  for (it in 0u64 until le -% nns) {
+    if (q >= le || at(src, q) != fc) { break }
+    q = q +% 1u64
+  }
+  val n = q -% nns
+  if (n < 3u64) { return false }
+  if (fc == 96u8) {
+    for (k in 0u64 until le -% q) {
+      if (at(src, q +% k) == 96u8) { return false }
+    }
+  }
+  closeUnmatchedBlocks(src, arena, ws)
+  val node = addChild(src, arena, ws, T_CODE, fc.toU32() | (sget(ws, S_INDENT).truncU32() << 8))
+  nsetflag(ws, node, NF_FENCED, true)
+  nset64(ws, node, N_B, n)
+  advanceNextNonspace(ws)
+  advanceOffset(src, ws, n, false)
+  true
+}
+
+fun isThematicBreak(src: &Bytes, ws: &Slice<U32>, p: U64): Bool {
+  val le = sget(ws, S_LE)
+  val m = at(src, p)
+  var count = 0u64
+  for (k in 0u64 until le -% p) {
+    val c = at(src, p +% k)
+    if (c == m) { count = count +% 1u64 }
+    else if (!isSpaceTab(c)) { return false }
+  }
+  count >= 3u64
+}
+
+fun startSetext(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>, container: U32, m: U8): U64 {
+  val le = sget(ws, S_LE)
+  val nns = sget(ws, S_NNS)
+  var q = nns
+  for (it in 0u64 until le -% nns) {
+    if (q >= le || at(src, q) != m) { break }
+    q = q +% 1u64
+  }
+  for (it in 0u64 until le -% q) {
+    if (q >= le) { break }
+    if (!isSpaceTab(at(src, q))) { return 0u64 }
+    q = q +% 1u64
+  }
+  closeUnmatchedBlocks(src, arena, ws)
+  parseParaRefs(arena, ws, container)
+  val cs = nget64(ws, container, N_CS)
+  val ce = nget64(ws, container, N_CE)
+  if (ce <= cs) { return 0u64 }
+  val line0 = nget64(ws, container, N_L0)
+  val h = newNode(ws, T_HEADING, line0, cs)
+  if (h == 0u32) { return 0u64 }
+  nset64(ws, h, N_CE, ce)
+  nset(ws, h, N_A, if (m == 61u8) { 1u32 } else { 2u32 })
+  insertAfter(ws, container, h)
+  unlinkNode(ws, container)
+  chain(ws, h)
+  sset(ws, S_TIP, h.toU64())
+  advanceToEnd(ws)
+  2u64
+}
+
+// commonmark.js parseListMarker, then the list and item; false when no list item starts.
+fun startListItem(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>, container: U32): Bool {
+  if (sget(ws, S_INDENT) >= 4u64) { return false }
+  val le = sget(ws, S_LE)
+  val nns = sget(ws, S_NNS)
+  val ct = ntype(ws, container)
+  val c = lb(src, ws, nns)
+  var ordered = false
+  var bullet = 0u8
+  var delim = 0u8
+  var start = 0u64
+  var mlen = 0u64
+  if (c == 42u8 || c == 43u8 || c == 45u8) { bullet = c; mlen = 1u64 }
+  else if (isDigit(c)) {
+    var q = nns
+    var v = 0u64
+    for (it in 0u64 until 10u64) {
+      if (q >= le || !isDigit(at(src, q))) { break }
+      v = v *% 10u64 +% (at(src, q) -% 48u8).toU64()
+      q = q +% 1u64
+    }
+    val nd = q -% nns
+    if (nd < 1u64 || nd > 9u64) { return false }
+    val d = lb(src, ws, q)
+    if (d != 46u8 && d != 41u8) { return false }
+    if (ct == T_PARA && v != 1u64) { return false }
+    ordered = true
+    delim = d
+    start = v
+    mlen = nd +% 1u64
+  } else { return false }
+  val after = nns +% mlen
+  val nc = lb(src, ws, after)
+  if (!(after >= le || nc == 9u8 || nc == 32u8)) { return false }
+  if (ct == T_PARA) {
+    // interrupting a paragraph: not with an empty item
+    var nonspace = false
+    for (k in 0u64 until le -% after) {
+      val x = at(src, after +% k)
+      if (x != 32u8 && x != 9u8 && x != 12u8 && x != 11u8 && x != 13u8 && x != 10u8) { nonspace = true; break }
+    }
+    if (!nonspace) { return false }
+  }
+  val markerOffset = sget(ws, S_INDENT)
+  advanceNextNonspace(ws)
+  advanceOffset(src, ws, mlen, true)
+  val spacesStartCol = sget(ws, S_COL)
+  val spacesStartOffset = sget(ws, S_OFF)
+  for (it in 0u64 until le -% spacesStartOffset +% 2u64) {
+    advanceOffset(src, ws, 1u64, true)
+    val x = lb(src, ws, sget(ws, S_OFF))
+    if (!(sget(ws, S_COL) -% spacesStartCol < 5u64 && sget(ws, S_OFF) < le && isSpaceTab(x))) { break }
+  }
+  val blankItem = sget(ws, S_OFF) >= le
+  val spacesAfter = sget(ws, S_COL) -% spacesStartCol
+  var padding = 0u64
+  if (spacesAfter >= 5u64 || spacesAfter < 1u64 || blankItem) {
+    padding = mlen +% 1u64
+    sset(ws, S_COL, spacesStartCol)
+    sset(ws, S_OFF, spacesStartOffset)
+    if (isSpaceTab(lb(src, ws, spacesStartOffset))) { advanceOffset(src, ws, 1u64, true) }
+  } else {
+    padding = mlen +% spacesAfter
+  }
+  closeUnmatchedBlocks(src, arena, ws)
+  val a = bullet.toU32() | (delim.toU32() << 8) | ((markerOffset & 0xffu64).truncU32() << 16)
+    | ((padding & 0xffu64).truncU32() << 24)
+  val tip = sget(ws, S_TIP).truncU32()
+  var matches = false
+  if (ntype(ws, tip) == T_LIST) {
+    val la = nget(ws, tip, N_A)
+    matches = (la & 0xffffu32) == (a & 0xffffu32) && nflag(ws, tip, NF_ORDERED) == ordered
+  }
+  if (!matches) {
+    val list = addChild(src, arena, ws, T_LIST, a)
+    nsetflag(ws, list, NF_ORDERED, ordered)
+    nsetflag(ws, list, NF_TIGHT, true)
+    nset64(ws, list, N_B, start)
+  }
+  val item = addChild(src, arena, ws, T_ITEM, a)
+  nsetflag(ws, item, NF_ORDERED, ordered)
+  nset64(ws, item, N_B, start)
+  true
+}
+
+// GFM task list item marker right after a new item's marker: [ ], [x] or [X], then
+// whitespace or the end of the line.
+fun startTask(src: &Bytes, ws: &mut Slice<U32>, item: U32): Bool {
+  val le = sget(ws, S_LE)
+  val p = sget(ws, S_NNS)
+  if (sget(ws, S_INDENT) >= 4u64 || le -% p < 3u64 || p >= le) { return false }
+  if (at(src, p) != 91u8 || at(src, p +% 2u64) != 93u8) { return false }
+  val m = at(src, p +% 1u64)
+  if (m != 32u8 && m != 120u8 && m != 88u8) { return false }
+  val q = p +% 3u64
+  if (q < le) {
+    val x = at(src, q)
+    if (x != 32u8 && x != 9u8 && x != 11u8 && x != 12u8) { return false }
+  }
+  nsetflag(ws, item, NF_TASK, true)
+  nsetflag(ws, item, NF_CHECKED, m != 32u8)
+  advanceNextNonspace(ws)
+  advanceOffset(src, ws, 3u64, false)
+  true
+}
+
+// ---------------------------------------------------------------- lines into the tree
+
+fun incorporateLine(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>) {
+  var allMatched = true
+  var container = 1u32
+  val oldtip = sget(ws, S_TIP).truncU32()
+  sset(ws, S_OLDTIP, oldtip.toU64())
+  sset(ws, S_OFF, sget(ws, S_LS))
+  sset(ws, S_COL, 0u64)
+  sset(ws, S_BLANK, 0u64)
+  sset(ws, S_PTAB, 0u64)
+  sset(ws, S_LINE, sget(ws, S_LINE) +% 1u64)
+  val total = sget(ws, S_NNODES) +% 2u64
+  for (it in 0u64 until total) {
+    val last = nget(ws, container, N_LAST)
+    if (last == 0u32 || !nflag(ws, last, NF_OPEN)) { break }
+    findNextNonspace(src, ws)
+    // a blank line: skip the open nodes that a blank line continues, down to the tip
+    if (isBlankLine(ws) && last != oldtip && nget(ws, oldtip, N_PBF) < nget(ws, last, N_DEPTH)) {
+      val tp = nget(ws, oldtip, N_PARENT)
+      if (nget(ws, tp, N_PMV) >= nget(ws, last, N_DEPTH)) { advanceNextNonspace(ws) }
+      container = tp
+    } else {
+      val r = continueBlock(src, arena, ws, last)
+      if (r == 2u64) { return }
+      if (r == 1u64) { allMatched = false; break }
+      container = last
+    }
+  }
+  sset(ws, S_ALLCLOSED, if (container == oldtip) { 1u64 } else { 0u64 })
+  sset(ws, S_LMC, container.toU64())
+  val gfm = hasFlag(ws, F_GFM)
+  var matchedLeaf = ntype(ws, container) != T_PARA && acceptsLines(ntype(ws, container))
+  for (it in 0u64 until lineEnd(ws) -% sget(ws, S_LS) +% 2u64) {
+    if (matchedLeaf) { break }
+    findNextNonspace(src, ws)
+    var task = false
+    if (gfm && ntype(ws, container) == T_ITEM && nget(ws, container, N_FIRST) == 0u32
+        && nget64(ws, container, N_L0) == sget(ws, S_LINE) && !nflag(ws, container, NF_TASK)) {
+      task = startTask(src, ws, container)
+    }
+    if (!task) {
+      val c = lb(src, ws, sget(ws, S_NNS))
+      if (!indented(ws) && !maybeSpecial(c, gfm)) { advanceNextNonspace(ws); break }
+      val r = tryStarts(src, arena, ws, container)
+      if (r == 0u64) { advanceNextNonspace(ws); break }
+      container = sget(ws, S_TIP).truncU32()
+      if (r == 2u64) { matchedLeaf = true }
+    }
+  }
+  val tip = sget(ws, S_TIP).truncU32()
+  if (sget(ws, S_ALLCLOSED) == 0u64 && !isBlankLine(ws) && ntype(ws, tip) == T_PARA) {
+    addLine(src, arena, ws)
+    return
+  }
+  closeUnmatchedBlocks(src, arena, ws)
+  val t = ntype(ws, container)
+  if (acceptsLines(t)) {
+    addLine(src, arena, ws)
+    if (t == T_HTML) {
+      val h = nget64(ws, container, N_A)
+      if (h >= 1u64 && h <= 5u64 && htmlBlockEnds(src, sget(ws, S_OFF), sget(ws, S_LE), h)) {
+        finalize(src, arena, ws, container, sget(ws, S_LINE))
+      }
+    }
+  } else if (t == T_TABLE) {
+    if (sget(ws, S_OFF) < lineEnd(ws) && !isBlankLine(ws)) { addTableRow(src, arena, ws, container) }
+  } else if (sget(ws, S_OFF) < lineEnd(ws) && !isBlankLine(ws)) {
+    addChild(src, arena, ws, T_PARA, 0u32)
+    advanceNextNonspace(ws)
+    addLine(src, arena, ws)
+  }
+}
+
+// /^[#`~*+_=<>0-9-]/ (and | : for GFM table delimiter rows)
+fun maybeSpecial(c: U8, gfm: Bool): Bool {
+  if (c == 35u8 || c == 96u8 || c == 126u8 || c == 42u8 || c == 43u8 || c == 95u8 || c == 61u8
+      || c == 60u8 || c == 62u8 || c == 45u8 || isDigit(c)) { return true }
+  gfm && (c == 124u8 || c == 58u8)
+}
+
+// The block phase over all of src. Returns 0 or an error.
+fun parseBlocks(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>): U64 {
+  val n = src.len
+  val doc = newNode(ws, T_DOC, 1u64, 0u64)
+  if (doc == 0u32) { return perr(ERR_WS) }
+  nset(ws, doc, N_DEPTH, 1u32)
+  sset(ws, S_TIP, doc.toU64())
+  sset(ws, S_LINE, 0u64)
+  var p = 0u64
+  for (it in 0u64 until n +% 2u64) {
+    if (p > n) { break }
+    var e = p
+    for (j in 0u64 until n -% p) {
+      if (e >= n) { break }
+      val c = src[e]
+      if (c == 10u8 || c == 13u8) { break }
+      e = e +% 1u64
+    }
+    if (e >= n && p >= n && n > 0u64 && at(src, n -% 1u64) == 10u8) { break }
+    sset(ws, S_LS, p)
+    sset(ws, S_LE, e)
+    incorporateLine(src, arena, ws)
+    if (rd(ws, S_ERR) != 0u32) { return perr(sget(ws, S_ERR)) }
+    if (e >= n) { break }
+    p = e +% 1u64
+    if (at(src, e) == 13u8 && p < n && at(src, p) == 10u8) { p = p +% 1u64 }
+  }
+  val lines = sget(ws, S_LINE)
+  for (it in 0u64 until sget(ws, S_NNODES) +% 2u64) {
+    val tip = sget(ws, S_TIP).truncU32()
+    if (tip == 0u32) { break }
+    finalize(src, arena, ws, tip, lines)
+  }
+  if (rd(ws, S_ERR) != 0u32) { return perr(sget(ws, S_ERR)) }
+  0u64
+}

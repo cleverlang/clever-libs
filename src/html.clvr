@@ -1,0 +1,118 @@
+package markdown
+
+// HTML block start and end conditions (commonmark.js reHtmlBlockOpen / reHtmlBlockClose)
+// and the GFM tag filter. Names are compared lowercased, packed into two words.
+
+// b[s, e) lowercased and packed: (w0, w1, ok) (ok false when longer than 16 bytes)
+fun packName(b: &Bytes, s: U64, e: U64): (U64, U64, Bool) {
+  val n = e -% s
+  if (n > 16u64) { return (0u64, 0u64, false) }
+  var w0 = 0u64
+  var w1 = 0u64
+  for (k in 0u64 until n) {
+    val c = lower(at(b, s +% k)).toU64()
+    if (k < 8u64) { w0 = w0 | (c << (8u64 *% k)) } else { w1 = w1 | (c << (8u64 *% ((k -% 8u64) % 8u64))) }
+  }
+  (w0, w1, true)
+}
+
+fun isName1(b: &Bytes, s: U64, e: U64): Bool {
+  val (w0, w1, ok) = packName(b, s, e)
+  if (!ok) { return false }
+  for (i in 0u64 until NAMES1_N) {
+    if (NAMES1_LEN[i].toU64() == e -% s && NAMES1_W0[i] == w0 && NAMES1_W1[i] == w1) { return true }
+  }
+  false
+}
+
+fun isName6(b: &Bytes, s: U64, e: U64): Bool {
+  val (w0, w1, ok) = packName(b, s, e)
+  if (!ok) { return false }
+  for (i in 0u64 until NAMES6_N) {
+    if (NAMES6_LEN[i].toU64() == e -% s && NAMES6_W0[i] == w0 && NAMES6_W1[i] == w1) { return true }
+  }
+  false
+}
+
+fun isFilteredName(b: &Bytes, s: U64, e: U64): Bool {
+  val (w0, w1, ok) = packName(b, s, e)
+  if (!ok) { return false }
+  for (i in 0u64 until FILTERED_N) {
+    if (FILTERED_LEN[i].toU64() == e -% s && FILTERED_W0[i] == w0 && FILTERED_W1[i] == w1) { return true }
+  }
+  false
+}
+
+// HTML block start condition at p ('<') of b[p, e): the type 1..7, or 0
+fun htmlBlockStart(b: &Bytes, ws: &Slice<U32>, p: U64, e: U64): U64 {
+  if (e -% p < 2u64) { return 0u64 }
+  val c1 = at(b, p +% 1u64)
+  if (c1 == 33u8) {
+    if (e -% p >= 4u64 && at(b, p +% 2u64) == 45u8 && at(b, p +% 3u64) == 45u8) { return 2u64 }
+    if (p +% 2u64 < e && isAlpha(at(b, p +% 2u64))) { return 4u64 }
+    if (e -% p >= 9u64 && at(b, p +% 2u64) == 91u8 && at(b, p +% 3u64) == 67u8 && at(b, p +% 4u64) == 68u8
+        && at(b, p +% 5u64) == 65u8 && at(b, p +% 6u64) == 84u8 && at(b, p +% 7u64) == 65u8 && at(b, p +% 8u64) == 91u8) { return 5u64 }
+  }
+  if (c1 == 63u8) { return 3u64 }
+  // types 1 and 6: a name, then whitespace, '>' (or "/>" for 6), or the end of the line
+  val closing = c1 == 47u8
+  var k = if (closing) { p +% 2u64 } else { p +% 1u64 }
+  val ns = k
+  for (it in 0u64 until 17u64) {
+    if (k >= e || !isAlnum(at(b, k))) { break }
+    k = k +% 1u64
+  }
+  val ne = k
+  if (ne > ns) {
+    val term = k >= e || jsSpaceLen(b, k, e) != 0u64 || at(b, k) == 62u8
+    if (!closing && term && isName1(b, ns, ne)) { return 1u64 }
+    val term6 = term || (at(b, k) == 47u8 && k +% 1u64 < e && at(b, k +% 1u64) == 62u8)
+    if (term6 && isName6(b, ns, ne)) { return 6u64 }
+  }
+  // type 7: a whole open or closing tag, then only whitespace
+  val t = htmlOpenCloseTag(b, p, e)
+  if (t != NONE64 && skipJsSpace(b, t, e) >= e) { return 7u64 }
+  0u64
+}
+
+// Does b[s, e) contain the end condition of HTML block type t?
+fun htmlBlockEnds(b: &Bytes, s: U64, e: U64, t: U64): Bool {
+  for (k in 0u64 until e -% s) {
+    val p = s +% k
+    val c = at(b, p)
+    if (t == 1u64) {
+      if (c == 60u8 && p +% 2u64 < e && at(b, p +% 1u64) == 47u8) {
+        var q = p +% 2u64
+        for (it in 0u64 until 10u64) {
+          if (q >= e || !isAlpha(at(b, q))) { break }
+          q = q +% 1u64
+        }
+        if (q < e && at(b, q) == 62u8 && isName1(b, p +% 2u64, q)) { return true }
+      }
+    } else if (t == 2u64) {
+      if (c == 45u8 && p +% 2u64 < e && at(b, p +% 1u64) == 45u8 && at(b, p +% 2u64) == 62u8) { return true }
+    } else if (t == 3u64) {
+      if (c == 63u8 && p +% 1u64 < e && at(b, p +% 1u64) == 62u8) { return true }
+    } else if (t == 4u64) {
+      if (c == 62u8) { return true }
+    } else if (t == 5u64) {
+      if (c == 93u8 && p +% 2u64 < e && at(b, p +% 1u64) == 93u8 && at(b, p +% 2u64) == 62u8) { return true }
+    }
+  }
+  false
+}
+
+// GFM tagfilter (cmark-gfm is_tag): "<" or "</", a filtered name, then whitespace, '>' or "/>"
+fun filteredTag(b: &Bytes, p: U64, e: U64): Bool {
+  var k = p +% 1u64
+  if (k < e && at(b, k) == 47u8) { k = k +% 1u64 }
+  val ns = k
+  for (it in 0u64 until 10u64) {
+    if (k >= e || !isAlpha(at(b, k))) { break }
+    k = k +% 1u64
+  }
+  if (k >= e || !isFilteredName(b, ns, k)) { return false }
+  val c = at(b, k)
+  c == 32u8 || c == 9u8 || c == 10u8 || c == 11u8 || c == 12u8 || c == 13u8 || c == 62u8
+    || (c == 47u8 && k +% 1u64 < e && at(b, k +% 1u64) == 62u8)
+}

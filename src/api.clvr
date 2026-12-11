@@ -1,0 +1,133 @@
+package markdown
+
+// clever-markdown: CommonMark 0.31.2 (commonmark.js 0.31.2's output byte for byte) and the
+// GFM extensions, to HTML, in caller-provided buffers. Every export is @noabort(strict).
+//
+//   clever_md_ws_size(n), clever_md_arena_size(n)    buffer sizes for n bytes of input
+//                                                    (a suggestion: ERR_WS / ERR_ARENA ask
+//                                                    for more, and never corrupt anything)
+//   clever_md_to_html(src, out, arena, ws, flags)    the HTML's length, or an error
+//   clever_md_outline(src, out, arena, ws, flags)    the headings, one per line:
+//                                                    level, tab, plain text, newline
+//   clever_md_needed(ws)                             after ERR_OUT: the output size needed
+//   clever_md_is_error(r), clever_md_error_code(r)
+//
+// flags: 1 GFM (tables, strikethrough, task lists, extended autolinks, tag filter),
+// 2 safe (raw HTML escaped as text; javascript:, vbscript:, file:, data: links emptied),
+// 4 hard breaks (soft line breaks as <br />).
+
+const MIN_WS: U64 = 512u64
+
+fun mdInit(src: &Bytes, arena: &Bytes, ws: &mut Slice<U32>, flags: U32): U64 {
+  if (ws.len < MIN_WS || ws.len >= 0xfff00000u64) { return perr(ERR_WS) }
+  if (arena.len < 64u64 || arena.len >= 0xfff00000u64) { return perr(ERR_ARENA) }
+  if (src.len >= 0x7fff0000u64) { return perr(ERR_INPUT) }
+  for (i in 0u64 until NODE_BASE +% NW) { wr(ws, i, 0u32) }
+  sset(ws, S_FLAGS, (flags & 7u32).toU64())
+  sset(ws, S_REFBOT, ws.len)
+  sset(ws, S_ABOT, arena.len)
+  sset(ws, S_ATOP, 0u64)
+  0u64
+}
+
+// The block phase and the reference table; 0 or an error.
+fun mdParse(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>, flags: U32): U64 {
+  val r0 = mdInit(src, arena, ws, flags)
+  if (isErr(r0)) { return r0 }
+  val r = parseBlocks(src, arena, ws)
+  if (isErr(r)) { return r }
+  if (!buildRefTable(arena, ws)) { return perr(ERR_WS) }
+  sset(ws, S_SBASE, sget(ws, S_ATOP))
+  sset(ws, S_SBUMP, sget(ws, S_ATOP))
+  0u64
+}
+
+fun finish(out: &Bytes, ws: &mut Slice<U32>, o: U64): U64 {
+  if (rd(ws, S_ERR) != 0u32) { return perr(sget(ws, S_ERR)) }
+  if (o > out.len) {
+    sset(ws, S_NEED, o & 0xffffffffu64)
+    sset(ws, S_NEEDHI, o >> 32)
+    return perr(ERR_OUT)
+  }
+  o
+}
+
+@noabort(strict)
+export fun clever_md_ws_size(n: U64): U64 = if (n < 0x7fff0000u64) { 16384u64 +% n *% 3u64 } else { 0u64 }
+
+@noabort(strict)
+export fun clever_md_arena_size(n: U64): U64 = if (n < 0x7fff0000u64) { 65536u64 +% n *% 2u64 } else { 0u64 }
+
+@noabort(strict)
+export fun clever_md_is_error(r: U64): Bool = isErr(r)
+
+@noabort(strict)
+export fun clever_md_error_code(r: U64): U64 = if (isErr(r)) { 0u64 -% r } else { 0u64 }
+
+@noabort(strict)
+export fun clever_md_needed(ws: &Slice<U32>): U64 = rd64(ws, S_NEED) | (rd64(ws, S_NEEDHI) << 32)
+
+@noabort(strict)
+export fun clever_md_to_html(src: &Bytes, out: &mut Bytes, arena: &mut Bytes, ws: &mut Slice<U32>, flags: U32): U64 {
+  val r = mdParse(src, arena, ws, flags)
+  if (isErr(r)) { return r }
+  val o = renderDoc(out, arena, ws)
+  finish(out, ws, o)
+}
+
+// plain text of the current token list (outline): text as is, breaks as spaces
+fun plainTokens(out: &mut Bytes, o0: U64, arena: &Bytes, ws: &Slice<U32>): U64 {
+  var o = o0
+  var t = sget(ws, S_THEAD)
+  val bound = sget(ws, S_IBUMP) -% sget(ws, S_IBASE) +% 1u64
+  for (it in 0u64 until bound) {
+    if (t == 0u64) { break }
+    val k = tkind(ws, t)
+    if (k == TK_TEXT || k == TK_CODE || k == TK_AUTO) {
+      val s = ta(ws, t)
+      val n = tb(ws, t)
+      for (j in 0u64 until n) {
+        val c = at(arena, s +% j)
+        o = emitByte(out, o, if (c == 10u8 || c == 9u8) { 32u8 } else { c })
+      }
+    } else if (k == TK_SOFT || k == TK_HARD) {
+      o = emitByte(out, o, 32u8)
+    }
+    t = tnext(ws, t)
+  }
+  o
+}
+
+@noabort(strict)
+export fun clever_md_outline(src: &Bytes, out: &mut Bytes, arena: &mut Bytes, ws: &mut Slice<U32>, flags: U32): U64 {
+  val r = mdParse(src, arena, ws, flags)
+  if (isErr(r)) { return r }
+  var o = 0u64
+  var node = 1u32
+  val total = sget(ws, S_NNODES) +% 1u64
+  for (it in 0u64 until total *% 2u64 +% 2u64) {
+    if (node == 0u32) { break }
+    if (ntype(ws, node) == T_HEADING) {
+      o = emitByte(out, o, (48u64 +% nget64(ws, node, N_A) % 10u64).truncU8())
+      o = emitByte(out, o, 9u8)
+      sset(ws, S_SBUMP, sget(ws, S_SBASE))
+      parseInlines(arena, ws, nget64(ws, node, N_CS), nget64(ws, node, N_CE))
+      o = plainTokens(out, o, arena, ws)
+      o = emitByte(out, o, 10u8)
+    }
+    val first = nget(ws, node, N_FIRST)
+    if (first != 0u32 && ntype(ws, node) != T_TABLE) { node = first }
+    else {
+      var cur = node
+      var nxt = 0u32
+      for (j in 0u64 until total) {
+        if (cur == 0u32 || cur == 1u32) { break }
+        val sib = nget(ws, cur, N_NEXT)
+        if (sib != 0u32) { nxt = sib; break }
+        cur = nget(ws, cur, N_PARENT)
+      }
+      node = nxt
+    }
+  }
+  finish(out, ws, o)
+}

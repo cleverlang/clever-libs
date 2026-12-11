@@ -1,0 +1,192 @@
+package markdown
+
+// Bounds-safe accessors, character classes and UTF-8 helpers.
+//
+// Every access to a buffer goes through a guard next to it (the fact engine proves the index
+// in range there), so no function here can trap: an index past the end reads 0 and a write
+// past the end is dropped. The parser keeps its indices inside the buffers by construction;
+// the guards only make that unconditional.
+
+inline fun rd(w: &Slice<U32>, i: U64): U32 = if (i < w.len) { w[i] } else { 0u32 }
+inline fun rd64(w: &Slice<U32>, i: U64): U64 = if (i < w.len) { w[i].toU64() } else { 0u64 }
+inline fun wr(w: &mut Slice<U32>, i: U64, v: U32) { if (i < w.len) { w[i] = v } }
+inline fun wr64(w: &mut Slice<U32>, i: U64, v: U64) { if (i < w.len) { w[i] = v.truncU32() } }
+inline fun at(b: &Bytes, i: U64): U8 = if (i < b.len) { b[i] } else { 0u8 }
+inline fun at64(b: &Bytes, i: U64): U64 = if (i < b.len) { b[i].toU64() } else { 0u64 }
+inline fun put(b: &mut Bytes, i: U64, v: U8) { if (i < b.len) { b[i] = v } }
+
+// Character class bits (CC table).
+const K_SPECIAL: U8 = 1u8     // ends a run of plain text in the inline parser (reMain)
+const K_TILDE: U8 = 2u8       // '~': special in GFM only
+const K_PUNCT: U8 = 4u8       // ASCII punctuation (ESCAPABLE in commonmark.js)
+const K_SPACE: U8 = 8u8       // space, \t, \n, \v, \f, \r (reWhitespaceChar)
+const K_ALNUM: U8 = 16u8      // [A-Za-z0-9]
+const K_ESCSP: U8 = 32u8      // escaped in HTML text: & < > "
+const K_URLOK: U8 = 64u8      // kept by mdurl's encode (alphanumerics and ;/?:@&=+$,-_.!~*'()#)
+
+const CC: Array<U8, 256> = [
+  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 9u8, 8u8, 8u8, 8u8, 0u8, 0u8,
+  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+  // ' ' !  "  #  $  %  &  '  (  )  *  +  ,  -  .  /
+  8u8, 69u8, 37u8, 68u8, 68u8, 4u8, 101u8, 69u8, 68u8, 68u8, 69u8, 68u8, 68u8, 68u8, 68u8, 68u8,
+  // 0-9 : ; < = > ?
+  80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 68u8, 68u8, 37u8, 68u8, 36u8, 68u8,
+  // @ A-O
+  68u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8,
+  // P-Z [ \ ] ^ _
+  80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 5u8, 5u8, 5u8, 4u8, 69u8,
+  // ` a-o
+  5u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8,
+  // p-z { | } ~ DEL
+  80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 4u8, 4u8, 4u8, 70u8, 0u8,
+  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+]
+
+inline fun cls(c: U8): U8 = CC[c]
+inline fun isSpaceTab(c: U8): Bool = c == 32u8 || c == 9u8
+inline fun isAsciiPunct(c: U8): Bool = (CC[c] & K_PUNCT) != 0u8
+inline fun isWsChar(c: U8): Bool = (CC[c] & K_SPACE) != 0u8
+inline fun isAlnum(c: U8): Bool = (CC[c] & K_ALNUM) != 0u8
+inline fun isDigit(c: U8): Bool = c >= 48u8 && c <= 57u8
+inline fun isAlpha(c: U8): Bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+inline fun isHex(c: U8): Bool = isDigit(c) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+inline fun lower(c: U8): U8 = if (c >= 65u8 && c <= 90u8) { c +% 32u8 } else { c }
+inline fun hexVal(c: U8): U64 =
+  if (c <= 57u8) { (c -% 48u8).toU64() } else { ((c | 32u8) -% 87u8).toU64() }
+
+// Is cp a punctuation character (Unicode P or S, BMP only: commonmark.js classifies one
+// UTF-16 unit, and a lone surrogate is neither punctuation nor whitespace)?
+fun isPunctCp(cp: U64): Bool {
+  if (cp < 128u64) { return isAsciiPunct(cp.truncU8()) }
+  if (cp > 0xffffu64) { return false }
+  // binary search for the last range starting at or below cp
+  var lo = 0u64
+  var hi = PUNCT_N
+  for (it in 0u64 until 16u64) {
+    if (lo >= hi) { break }
+    val mid = (lo +% hi) / 2u64
+    if (mid >= PUNCT_N) { break }
+    if (PUNCT_LO[mid].toU64() <= cp) { lo = mid +% 1u64 } else { hi = mid }
+  }
+  if (lo == 0u64 || lo > PUNCT_N) { return false }
+  val k = lo -% 1u64
+  if (k >= PUNCT_N) { return false }
+  cp <= PUNCT_HI[k].toU64()
+}
+
+// Is cp whitespace as JavaScript's \s sees it?
+fun isJsSpaceCp(cp: U64): Bool {
+  if (cp < 128u64) { return cp == 32u64 || (cp >= 9u64 && cp <= 13u64) }
+  cp == 0xa0u64 || cp == 0x1680u64 || (cp >= 0x2000u64 && cp <= 0x200au64) || cp == 0x2028u64
+    || cp == 0x2029u64 || cp == 0x202fu64 || cp == 0x205fu64 || cp == 0x3000u64 || cp == 0xfeffu64
+}
+
+// The code point starting at b[i] and its length in bytes (lenient: an invalid lead byte
+// is one byte with code point 0xFFFD; no byte past `end` is read).
+fun cpAt(b: &Bytes, i: U64, end: U64): (U64, U64) {
+  val c = at64(b, i)
+  if (c < 0x80u64) { return (c, 1u64) }
+  if (c >= 0xc0u64 && c < 0xe0u64 && end > i && end -% i >= 2u64) {
+    return (((c & 0x1fu64) << 6) | (at64(b, i +% 1u64) & 0x3fu64), 2u64)
+  }
+  if (c >= 0xe0u64 && c < 0xf0u64 && end > i && end -% i >= 3u64) {
+    return (((c & 0x0fu64) << 12) | ((at64(b, i +% 1u64) & 0x3fu64) << 6) | (at64(b, i +% 2u64) & 0x3fu64), 3u64)
+  }
+  if (c >= 0xf0u64 && c < 0xf8u64 && end > i && end -% i >= 4u64) {
+    return (((c & 0x07u64) << 18) | ((at64(b, i +% 1u64) & 0x3fu64) << 12) | ((at64(b, i +% 2u64) & 0x3fu64) << 6)
+      | (at64(b, i +% 3u64) & 0x3fu64), 4u64)
+  }
+  (0xfffdu64, 1u64)
+}
+
+// The code point that ends just before b[i] (no byte before `start` is read).
+fun cpBefore(b: &Bytes, start: U64, i: U64): U64 {
+  if (i <= start) { return 10u64 }
+  val c = at64(b, i -% 1u64)
+  if (c < 0x80u64) { return c }
+  var k = i -% 1u64
+  for (it in 0u64 until 3u64) {
+    if (k <= start) { break }
+    if ((at64(b, k) & 0xc0u64) != 0x80u64) { break }
+    k = k -% 1u64
+  }
+  val (cp, n) = cpAt(b, k, i)
+  if (k +% n != i) { return 0xfffdu64 }
+  cp
+}
+
+// Flanking classes: 0 other, 1 whitespace, 2 punctuation (astral characters are other:
+// commonmark.js looks at one UTF-16 unit, half of a surrogate pair).
+fun flankClass(cp: U64): U64 {
+  if (cp > 0xffffu64) { return 0u64 }
+  if (isJsSpaceCp(cp)) { return 1u64 }
+  if (isPunctCp(cp)) { return 2u64 }
+  0u64
+}
+
+// The length of the JavaScript whitespace character at b[i] (0 if none).
+fun jsSpaceLen(b: &Bytes, i: U64, end: U64): U64 {
+  if (i >= end) { return 0u64 }
+  val c = at(b, i)
+  if (c < 0x80u8) { return if (c == 32u8 || (c >= 9u8 && c <= 13u8)) { 1u64 } else { 0u64 } }
+  if (c != 0xc2u8 && c != 0xe1u8 && c != 0xe2u8 && c != 0xe3u8 && c != 0xefu8) { return 0u64 }
+  val (cp, n) = cpAt(b, i, end)
+  if (isJsSpaceCp(cp)) { n } else { 0u64 }
+}
+
+// The length of the JavaScript whitespace character ending just before b[i] (0 if none).
+fun jsSpaceLenBefore(b: &Bytes, start: U64, i: U64): U64 {
+  if (i <= start) { return 0u64 }
+  val c = at(b, i -% 1u64)
+  if (c < 0x80u8) { return if (c == 32u8 || (c >= 9u8 && c <= 13u8)) { 1u64 } else { 0u64 } }
+  for (n in 2u64 until 4u64) {
+    if (i -% start >= n && jsSpaceLen(b, i -% n, i) == n) { return n }
+  }
+  0u64
+}
+
+// UTF-8 encoding of cp at b[o] (cp <= 0x10FFFF): the number of bytes (writes past the end
+// are dropped, the count is still returned).
+fun putUtf8(b: &mut Bytes, o: U64, cp: U64): U64 {
+  if (cp < 0x80u64) { put(b, o, cp.truncU8()); return 1u64 }
+  if (cp < 0x800u64) {
+    put(b, o, (0xc0u64 | (cp >> 6)).truncU8())
+    put(b, o +% 1u64, (0x80u64 | (cp & 0x3fu64)).truncU8())
+    return 2u64
+  }
+  if (cp < 0x10000u64) {
+    put(b, o, (0xe0u64 | (cp >> 12)).truncU8())
+    put(b, o +% 1u64, (0x80u64 | ((cp >> 6) & 0x3fu64)).truncU8())
+    put(b, o +% 2u64, (0x80u64 | (cp & 0x3fu64)).truncU8())
+    return 3u64
+  }
+  put(b, o, (0xf0u64 | ((cp >> 18) & 7u64)).truncU8())
+  put(b, o +% 1u64, (0x80u64 | ((cp >> 12) & 0x3fu64)).truncU8())
+  put(b, o +% 2u64, (0x80u64 | ((cp >> 6) & 0x3fu64)).truncU8())
+  put(b, o +% 3u64, (0x80u64 | (cp & 0x3fu64)).truncU8())
+  4u64
+}
+
+// Copy src[s, s + n) to dst[d, d + n) when both ranges are in bounds (else nothing).
+fun copyRange(dst: &mut Bytes, d: U64, src: &Bytes, s: U64, n: U64) {
+  if (n == 0u64) { return }
+  if (d > dst.len || dst.len -% d < n || s > src.len || src.len -% s < n) { return }
+  dst.sub(d, n).copyFrom(src.sub(s, n))
+}
+
+// Move arena bytes [s, s + n) to [d, d + n) with d <= s (overlap allowed).
+fun moveDown(b: &mut Bytes, d: U64, s: U64, n: U64) {
+  if (d > s || s > b.len || b.len -% s < n) { return }
+  if (d == s) { return }
+  for (k in 0u64 until n) {
+    val v = at(b, s +% k)
+    put(b, d +% k, v)
+  }
+}

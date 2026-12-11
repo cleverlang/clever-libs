@@ -1,0 +1,541 @@
+package markdown
+
+// HTML rendering: commonmark.js's render/html.js. Writes past the end of `out` are dropped
+// and counted, so a short buffer still yields the size needed. `cr` follows commonmark.js:
+// a newline unless the last string written was exactly "\n" (S_LASTNL); tags are not
+// written inside an image's alt text (S_DISABLE).
+
+fun emit(out: &mut Bytes, o: U64, src: &Bytes, s: U64, n: U64): U64 {
+  if (o <= out.len && out.len -% o >= n && s <= src.len && src.len -% s >= n && n > 0u64) {
+    out.sub(o, n).copyFrom(src.sub(s, n))
+  }
+  o +% n
+}
+
+inline fun emitByte(out: &mut Bytes, o: U64, c: U8): U64 {
+  put(out, o, c)
+  o +% 1u64
+}
+
+fun emitLit(out: &mut Bytes, o: U64, id: U64): U64 {
+  if (id >= LIT_N) { return o }
+  val s = LIT_OFF[id].toU64()
+  val n = LIT_LEN[id].toU64()
+  for (k in 0u64 until n) {
+    val i = s +% k
+    if (i < LIT_DATA.len) { put(out, o +% k, LIT_DATA[i]) }
+  }
+  o +% n
+}
+
+fun lit(out: &mut Bytes, o: U64, ws: &mut Slice<U32>, id: U64): U64 {
+  sset(ws, S_LASTNL, if (id == L_NL) { 1u64 } else { 0u64 })
+  emitLit(out, o, id)
+}
+
+fun tag(out: &mut Bytes, o: U64, ws: &mut Slice<U32>, id: U64): U64 {
+  if (sget(ws, S_DISABLE) != 0u64) { return o }
+  sset(ws, S_LASTNL, 0u64)
+  emitLit(out, o, id)
+}
+
+fun cr(out: &mut Bytes, o: U64, ws: &mut Slice<U32>): U64 {
+  if (sget(ws, S_LASTNL) != 0u64) { return o }
+  sset(ws, S_LASTNL, 1u64)
+  emitByte(out, o, 10u8)
+}
+
+// escapeXml of b[s, s + n): & < > " as entities
+fun emitEsc(out: &mut Bytes, o0: U64, b: &Bytes, s: U64, n: U64): U64 {
+  var o = o0
+  var run = s
+  val e = s +% n
+  var p = s
+  for (it in 0u64 until n) {
+    if (p >= e || p >= b.len) { break }
+    val c = b[p]
+    if ((CC[c] & K_ESCSP) != 0u8) {
+      o = emit(out, o, b, run, p -% run)
+      val id = if (c == 38u8) { L_AMP } else if (c == 60u8) { L_LT } else if (c == 62u8) { L_GTE } else { L_QUOT }
+      o = emitLit(out, o, id)
+      run = p +% 1u64
+    }
+    p = p +% 1u64
+  }
+  if (e > run) { o = emit(out, o, b, run, e -% run) }
+  o
+}
+
+// out(text): escaped, and S_LASTNL as commonmark.js's lastOut === "\n"
+fun outText(out: &mut Bytes, o: U64, arena: &Bytes, ws: &mut Slice<U32>, s: U64, n: U64): U64 {
+  sset(ws, S_LASTNL, if (n == 1u64 && at(arena, s) == 10u8) { 1u64 } else { 0u64 })
+  emitEsc(out, o, arena, s, n)
+}
+
+fun emitDecimal(out: &mut Bytes, o0: U64, v0: U64): U64 {
+  var digits: Array<U8, 20> = [0u8; 20]
+  var n = 0u64
+  var v = v0
+  for (it in 0u64 until 20u64) {
+    if (n < 20u64) { digits[n] = (48u64 +% v % 10u64).truncU8() }
+    n = n +% 1u64
+    v = v / 10u64
+    if (v == 0u64) { break }
+  }
+  var o = o0
+  for (k in 0u64 until n) {
+    val i = n -% 1u64 -% k
+    if (i < 20u64) { o = emitByte(out, o, digits[i]) }
+  }
+  o
+}
+
+// Does b[s, s + n) start with literal id?
+fun startsWithLit(b: &Bytes, s: U64, n: U64, id: U64): Bool {
+  if (id >= LIT_N) { return false }
+  val ls = LIT_OFF[id].toU64()
+  val ln = LIT_LEN[id].toU64()
+  if (n < ln) { return false }
+  for (k in 0u64 until ln) {
+    val i = ls +% k
+    val c = if (i < LIT_DATA.len) { LIT_DATA[i] } else { 0u8 }
+    if (at(b, s +% k) != c) { return false }
+  }
+  true
+}
+
+// ---------------------------------------------------------------- strings of links
+
+// unescapeString of arena[s, s + n) into the scratch: (start, length)
+fun unescapeTo(arena: &mut Bytes, ws: &mut Slice<U32>, s: U64, n: U64): (U64, U64) {
+  val d = salloc(arena, ws, n *% 2u64 +% 8u64)
+  if (d == NONE64) { return (0u64, 0u64) }
+  var o = d
+  var p = s
+  val e = s +% n
+  for (it in 0u64 until n +% 1u64) {
+    if (p >= e) { break }
+    val c = at(arena, p)
+    if (c == 92u8 && p +% 1u64 < e && isAsciiPunct(at(arena, p +% 1u64))) {
+      put(arena, o, at(arena, p +% 1u64))
+      o = o +% 1u64
+      p = p +% 2u64
+    } else if (c == 38u8) {
+      val (kind, q, cp0, cp1) = entityAt(arena, p, e)
+      if (kind == 1u64) {
+        o = o +% putUtf8(arena, o, cp0)
+        if (cp1 != 0u64) { o = o +% putUtf8(arena, o, cp1) }
+        p = q
+      } else {
+        put(arena, o, c)
+        o = o +% 1u64
+        p = p +% 1u64
+      }
+    } else {
+      put(arena, o, c)
+      o = o +% 1u64
+      p = p +% 1u64
+    }
+  }
+  sset(ws, S_SBUMP, o)
+  (d, o -% d)
+}
+
+const HEXD: Array<U8, 16> = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8]
+
+// mdurl encode (commonmark.js normalizeURI) of prefix ++ arena[s, s + n) into the scratch
+fun normalizeTo(arena: &mut Bytes, ws: &mut Slice<U32>, prefix: U64, s: U64, n: U64): (U64, U64) {
+  val d = salloc(arena, ws, n *% 3u64 +% 16u64)
+  if (d == NONE64) { return (0u64, 0u64) }
+  var o = d
+  if (prefix != 0u64) {
+    val ps = LIT_OFF[prefix % LIT_N].toU64()
+    val pn = LIT_LEN[prefix % LIT_N].toU64()
+    for (k in 0u64 until pn) {
+      val i = ps +% k
+      if (i < LIT_DATA.len) { put(arena, o, LIT_DATA[i]) }
+      o = o +% 1u64
+    }
+  }
+  var p = s
+  val e = s +% n
+  for (it in 0u64 until n +% 1u64) {
+    if (p >= e) { break }
+    val c = at(arena, p)
+    if (c == 37u8 && e -% p > 2u64 && isHex(at(arena, p +% 1u64)) && isHex(at(arena, p +% 2u64))) {
+      put(arena, o, c); put(arena, o +% 1u64, at(arena, p +% 1u64)); put(arena, o +% 2u64, at(arena, p +% 2u64))
+      o = o +% 3u64
+      p = p +% 3u64
+    } else if ((CC[c] & K_URLOK) != 0u8) {
+      put(arena, o, c)
+      o = o +% 1u64
+      p = p +% 1u64
+    } else {
+      put(arena, o, 37u8)
+      put(arena, o +% 1u64, HEXD[(c >> 4) & 15u8])
+      put(arena, o +% 2u64, HEXD[c & 15u8])
+      o = o +% 3u64
+      p = p +% 1u64
+    }
+  }
+  sset(ws, S_SBUMP, o)
+  (d, o -% d)
+}
+
+// Does arena[s, s + n) contain the ASCII word w (case-insensitive) at position i?
+fun wordAt(arena: &Bytes, i: U64, e: U64, w: U64, wn: U64): Bool {
+  if (e < i || e -% i < wn) { return false }
+  for (k in 0u64 until wn) {
+    val c = lower(at(arena, i +% k))
+    val x = ((w >> (8u64 *% (k % 8u64))) & 0xffu64).truncU8()
+    if (c != x) { return false }
+  }
+  true
+}
+
+// commonmark.js potentiallyUnsafe: /^javascript:|vbscript:|file:|data:/i and not
+// /^data:image\/(?:png|gif|jpeg|webp)/i
+fun potentiallyUnsafe(arena: &Bytes, s: U64, n: U64): Bool {
+  val e = s +% n
+  // "javascript" (10) then ':'
+  if (e -% s >= 11u64 && wordAt(arena, s, e, 0x7263736176616a, 7u64) && wordAt(arena, s +% 7u64, e, 0x3a747069u64, 4u64)) {
+    return true
+  }
+  var hit = false
+  for (k in 0u64 until n) {
+    val i = s +% k
+    if (wordAt(arena, i, e, 0x3a74706972637362u64, 8u64) && i > s && lower(at(arena, i -% 1u64)) == 118u8) { hit = true; break }
+    if (wordAt(arena, i, e, 0x3a656c6966u64, 5u64)) { hit = true; break }
+    if (wordAt(arena, i, e, 0x3a61746164u64, 5u64)) { hit = true; break }
+  }
+  if (!hit) { return false }
+  // safe data: image types
+  if (wordAt(arena, s, e, 0x616d693a61746164u64, 8u64) && wordAt(arena, s +% 8u64, e, 0x2f6567u64, 3u64)) {
+    val t = s +% 11u64
+    if (wordAt(arena, t, e, 0x676e70u64, 3u64) || wordAt(arena, t, e, 0x666967u64, 3u64)
+        || wordAt(arena, t, e, 0x6765706au64, 4u64) || wordAt(arena, t, e, 0x70626577u64, 4u64)) { return false }
+  }
+  true
+}
+
+// The destination of a link: 0 inline/reference (unescape, normalize), 1 autolink (normalize),
+// 2 email autolink ("mailto:"), 3 GFM www ("http://"). Returns (start, length, unsafe).
+fun linkDest(arena: &mut Bytes, ws: &mut Slice<U32>, s: U64, n: U64, mode: U64): (U64, U64, Bool) {
+  var ds = s
+  var dn = n
+  if (mode == 0u64) {
+    val (a, b) = unescapeTo(arena, ws, s, n)
+    ds = a
+    dn = b
+  }
+  val prefix = if (mode == 2u64) { L_MAILTO } else if (mode == 3u64) { L_HTTP } else { 0u64 }
+  val (ns, nn) = normalizeTo(arena, ws, prefix, ds, dn)
+  val unsafe = hasFlag(ws, F_SAFE) && potentiallyUnsafe(arena, ns, nn)
+  (ns, nn, unsafe)
+}
+
+// raw HTML: as is, escaped in safe mode, tag-filtered in GFM
+fun emitRawHtml(out: &mut Bytes, o0: U64, arena: &Bytes, ws: &mut Slice<U32>, s: U64, n: U64): U64 {
+  if (hasFlag(ws, F_SAFE)) { return emitEsc(out, o0, arena, s, n) }
+  if (!hasFlag(ws, F_GFM)) { return emit(out, o0, arena, s, n) }
+  var o = o0
+  var run = s
+  val e = s +% n
+  for (k in 0u64 until n) {
+    val p = s +% k
+    if (at(arena, p) == 60u8 && filteredTag(arena, p, e)) {
+      o = emit(out, o, arena, run, p -% run)
+      o = emitLit(out, o, L_LT)
+      run = p +% 1u64
+    }
+  }
+  if (e > run) { o = emit(out, o, arena, run, e -% run) }
+  o
+}
+
+// ---------------------------------------------------------------- inlines
+
+fun renderTokens(out: &mut Bytes, o0: U64, arena: &mut Bytes, ws: &mut Slice<U32>): U64 {
+  var o = o0
+  var t = sget(ws, S_THEAD)
+  val bound = sget(ws, S_IBUMP) -% sget(ws, S_IBASE) +% 1u64
+  for (it in 0u64 until bound) {
+    if (t == 0u64) { break }
+    val k = tkind(ws, t)
+    if (k == TK_TEXT) { o = outText(out, o, arena, ws, ta(ws, t), tb(ws, t)) }
+    else if (k == TK_SOFT) {
+      if (hasFlag(ws, F_HARDBREAKS)) {
+        o = tag(out, o, ws, L_BR)
+        o = cr(out, o, ws)
+      } else { o = lit(out, o, ws, L_NL) }
+    }
+    else if (k == TK_HARD) {
+      o = tag(out, o, ws, L_BR)
+      o = cr(out, o, ws)
+    }
+    else if (k == TK_CODE) {
+      o = tag(out, o, ws, L_CODE)
+      o = outText(out, o, arena, ws, ta(ws, t), tb(ws, t))
+      o = tag(out, o, ws, L_CODE_END)
+    }
+    else if (k == TK_HTML) {
+      sset(ws, S_LASTNL, 0u64)
+      o = emitRawHtml(out, o, arena, ws, ta(ws, t), tb(ws, t))
+    }
+    else if (k == TK_LINK) { o = renderLinkOpen(out, o, arena, ws, ta(ws, t)) }
+    else if (k == TK_LINK_END) { o = tag(out, o, ws, L_A_END) }
+    else if (k == TK_IMG) { o = renderImgOpen(out, o, arena, ws, ta(ws, t)) }
+    else if (k == TK_IMG_END) { o = renderImgClose(out, o, arena, ws, ta(ws, t)) }
+    else if (k == TK_EM) { o = tag(out, o, ws, L_EM) }
+    else if (k == TK_EM_END) { o = tag(out, o, ws, L_EM_END) }
+    else if (k == TK_STRONG) { o = tag(out, o, ws, L_STRONG) }
+    else if (k == TK_STRONG_END) { o = tag(out, o, ws, L_STRONG_END) }
+    else if (k == TK_DEL) { o = tag(out, o, ws, L_DEL) }
+    else if (k == TK_DEL_END) { o = tag(out, o, ws, L_DEL_END) }
+    else if (k == TK_AUTO) { o = renderAuto(out, o, arena, ws, t) }
+    t = tnext(ws, t)
+  }
+  o
+}
+
+fun renderLinkOpen(out: &mut Bytes, o0: U64, arena: &mut Bytes, ws: &mut Slice<U32>, lr: U64): U64 {
+  if (sget(ws, S_DISABLE) != 0u64) { return o0 }
+  val (ds, dn, unsafe) = linkDest(arena, ws, rd64(ws, lr), rd64(ws, lr +% 1u64), 0u64)
+  var o = o0
+  if (unsafe) { o = emitLit(out, o, L_A) }
+  else {
+    o = emitLit(out, o, L_A_HREF)
+    o = emitEsc(out, o, arena, ds, dn)
+    o = emitLit(out, o, L_Q)
+  }
+  val tl = rd64(ws, lr +% 3u64)
+  if (tl > 0u64) {
+    val (ts, tn) = unescapeTo(arena, ws, rd64(ws, lr +% 2u64), tl)
+    o = emitLit(out, o, L_TITLE)
+    o = emitEsc(out, o, arena, ts, tn)
+    o = emitLit(out, o, L_Q)
+  }
+  sset(ws, S_LASTNL, 0u64)
+  emitLit(out, o, L_GT)
+}
+
+fun renderImgOpen(out: &mut Bytes, o0: U64, arena: &mut Bytes, ws: &mut Slice<U32>, lr: U64): U64 {
+  var o = o0
+  if (sget(ws, S_DISABLE) == 0u64) {
+    val (ds, dn, unsafe) = linkDest(arena, ws, rd64(ws, lr), rd64(ws, lr +% 1u64), 0u64)
+    if (unsafe) { o = emitLit(out, o, L_IMG_NOSRC) }
+    else {
+      o = emitLit(out, o, L_IMG)
+      o = emitEsc(out, o, arena, ds, dn)
+      o = emitLit(out, o, L_ALT)
+    }
+    sset(ws, S_LASTNL, 0u64)
+  }
+  sset(ws, S_DISABLE, sget(ws, S_DISABLE) +% 1u64)
+  o
+}
+
+fun renderImgClose(out: &mut Bytes, o0: U64, arena: &mut Bytes, ws: &mut Slice<U32>, lr: U64): U64 {
+  var o = o0
+  val d = sget(ws, S_DISABLE) -% 1u64
+  sset(ws, S_DISABLE, d)
+  if (d == 0u64) {
+    val tl = rd64(ws, lr +% 3u64)
+    if (tl > 0u64) {
+      val (ts, tn) = unescapeTo(arena, ws, rd64(ws, lr +% 2u64), tl)
+      o = emitLit(out, o, L_QTITLE)
+      o = emitEsc(out, o, arena, ts, tn)
+    }
+    o = emitLit(out, o, L_IMG_END)
+    sset(ws, S_LASTNL, 0u64)
+  }
+  o
+}
+
+fun renderAuto(out: &mut Bytes, o0: U64, arena: &mut Bytes, ws: &mut Slice<U32>, t: U64): U64 {
+  var o = o0
+  val f = tflags(ws, t)
+  val s = ta(ws, t)
+  val n = tb(ws, t)
+  if (sget(ws, S_DISABLE) == 0u64) {
+    val mode = if ((f & AF_MAILTO) != 0u32) { 2u64 } else if ((f & AF_HTTP) != 0u32) { 3u64 } else { 1u64 }
+    val (ds, dn, unsafe) = linkDest(arena, ws, s, n, mode)
+    if (unsafe) { o = emitLit(out, o, L_A) }
+    else {
+      o = emitLit(out, o, L_A_HREF)
+      o = emitEsc(out, o, arena, ds, dn)
+      o = emitLit(out, o, L_Q)
+    }
+    o = emitLit(out, o, L_GT)
+  }
+  o = outText(out, o, arena, ws, s, n)
+  o = tag(out, o, ws, L_A_END)
+  o
+}
+
+// ---------------------------------------------------------------- blocks
+
+fun renderInlinesOf(out: &mut Bytes, o: U64, arena: &mut Bytes, ws: &mut Slice<U32>, s: U64, e: U64): U64 {
+  sset(ws, S_SBUMP, sget(ws, S_SBASE))
+  parseInlines(arena, ws, s, e)
+  renderTokens(out, o, arena, ws)
+}
+
+fun renderCode(out: &mut Bytes, o0: U64, arena: &mut Bytes, ws: &mut Slice<U32>, node: U32): U64 {
+  var o = cr(out, o0, ws)
+  sset(ws, S_SBUMP, sget(ws, S_SBASE))
+  var hasClass = false
+  var ws0 = 0u64
+  var wn = 0u64
+  if (nflag(ws, node, NF_FENCED)) {
+    val is0 = nget64(ws, node, N_C)
+    val ie0 = nget64(ws, node, N_D)
+    if (ie0 > is0) {
+      val (us, un) = unescapeTo(arena, ws, is0, ie0 -% is0)
+      // the first word (split on JavaScript whitespace)
+      var q = us
+      for (it in 0u64 until un +% 1u64) {
+        if (q >= us +% un || jsSpaceLen(arena, q, us +% un) != 0u64) { break }
+        q = q +% 1u64
+      }
+      ws0 = us
+      wn = q -% us
+      hasClass = wn > 0u64
+    }
+  }
+  if (hasClass) {
+    o = emitLit(out, o, L_PRE_CODE_CLASS)
+    if (!startsWithLit(arena, ws0, wn, L_LANG)) { o = emitLit(out, o, L_LANG) }
+    o = emitEsc(out, o, arena, ws0, wn)
+    o = emitLit(out, o, L_QGT)
+  } else {
+    o = emitLit(out, o, L_PRE_CODE)
+  }
+  val cs = nget64(ws, node, N_CS)
+  val ce = nget64(ws, node, N_CE)
+  o = emitEsc(out, o, arena, cs, ce -% cs)
+  o = emitLit(out, o, L_CODE_PRE_END)
+  sset(ws, S_LASTNL, 0u64)
+  cr(out, o, ws)
+}
+
+fun renderLeaf(out: &mut Bytes, o0: U64, arena: &mut Bytes, ws: &mut Slice<U32>, node: U32): U64 {
+  val t = ntype(ws, node)
+  var o = o0
+  if (t == T_PARA) {
+    val parent = nget(ws, node, N_PARENT)
+    val gp = nget(ws, parent, N_PARENT)
+    val tight = gp != 0u32 && ntype(ws, gp) == T_LIST && nflag(ws, gp, NF_TIGHT)
+    if (!tight) { o = cr(out, o, ws); o = tag(out, o, ws, L_P) }
+    o = renderInlinesOf(out, o, arena, ws, nget64(ws, node, N_CS), nget64(ws, node, N_CE))
+    if (!tight) { o = tag(out, o, ws, L_P_END); o = cr(out, o, ws) }
+  } else if (t == T_HEADING) {
+    val lv = nget64(ws, node, N_A) % 10u64
+    o = cr(out, o, ws)
+    o = emitLit(out, o, L_H)
+    o = emitByte(out, o, (48u64 +% lv).truncU8())
+    o = emitLit(out, o, L_GT)
+    sset(ws, S_LASTNL, 0u64)
+    o = renderInlinesOf(out, o, arena, ws, nget64(ws, node, N_CS), nget64(ws, node, N_CE))
+    o = emitLit(out, o, L_H_END)
+    o = emitByte(out, o, (48u64 +% lv).truncU8())
+    o = emitLit(out, o, L_GT)
+    sset(ws, S_LASTNL, 0u64)
+    o = cr(out, o, ws)
+  } else if (t == T_HR) {
+    o = cr(out, o, ws)
+    o = tag(out, o, ws, L_HR)
+    o = cr(out, o, ws)
+  } else if (t == T_CODE) {
+    o = renderCode(out, o, arena, ws, node)
+  } else if (t == T_HTML) {
+    o = cr(out, o, ws)
+    val cs = nget64(ws, node, N_CS)
+    val ce = nget64(ws, node, N_CE)
+    o = emitRawHtml(out, o, arena, ws, cs, ce -% cs)
+    sset(ws, S_LASTNL, if (ce -% cs == 1u64 && at(arena, cs) == 10u8) { 1u64 } else { 0u64 })
+    o = cr(out, o, ws)
+  } else if (t == T_TABLE) {
+    o = renderTable(out, o, arena, ws, node)
+  }
+  o
+}
+
+fun renderEnter(out: &mut Bytes, o0: U64, arena: &mut Bytes, ws: &mut Slice<U32>, node: U32): U64 {
+  val t = ntype(ws, node)
+  var o = o0
+  if (t == T_BQ) {
+    o = cr(out, o, ws); o = tag(out, o, ws, L_BQ); o = cr(out, o, ws)
+  } else if (t == T_LIST) {
+    o = cr(out, o, ws)
+    if (nflag(ws, node, NF_ORDERED)) {
+      val st = nget64(ws, node, N_B)
+      if (st != 1u64) {
+        o = emitLit(out, o, L_OL_START)
+        o = emitDecimal(out, o, st)
+        o = emitLit(out, o, L_QGT)
+        sset(ws, S_LASTNL, 0u64)
+      } else { o = tag(out, o, ws, L_OL) }
+    } else { o = tag(out, o, ws, L_UL) }
+    o = cr(out, o, ws)
+  } else if (t == T_ITEM) {
+    o = tag(out, o, ws, L_LI)
+    if (nflag(ws, node, NF_TASK)) {
+      o = lit(out, o, ws, if (nflag(ws, node, NF_CHECKED)) { L_TASK_X } else { L_TASK })
+    }
+  }
+  o
+}
+
+fun renderExit(out: &mut Bytes, o0: U64, ws: &mut Slice<U32>, node: U32): U64 {
+  val t = ntype(ws, node)
+  var o = o0
+  if (t == T_BQ) {
+    o = cr(out, o, ws); o = tag(out, o, ws, L_BQ_END); o = cr(out, o, ws)
+  } else if (t == T_LIST) {
+    o = cr(out, o, ws)
+    o = tag(out, o, ws, if (nflag(ws, node, NF_ORDERED)) { L_OL_END } else { L_UL_END })
+    o = cr(out, o, ws)
+  } else if (t == T_ITEM) {
+    o = tag(out, o, ws, L_LI_END)
+    o = cr(out, o, ws)
+  }
+  o
+}
+
+inline fun isContainer(t: U32): Bool = t == T_DOC || t == T_BQ || t == T_LIST || t == T_ITEM
+
+// The document, in pre-order (no recursion).
+fun renderDoc(out: &mut Bytes, arena: &mut Bytes, ws: &mut Slice<U32>): U64 {
+  var o = 0u64
+  sset(ws, S_LASTNL, 1u64)
+  sset(ws, S_DISABLE, 0u64)
+  var node = 1u32
+  var entering = true
+  val total = sget(ws, S_NNODES) +% 1u64
+  for (it in 0u64 until total *% 3u64 +% 4u64) {
+    if (node == 0u32) { break }
+    if (nflag(ws, node, NF_DEAD)) {
+      entering = false
+    } else if (entering) {
+      val t = ntype(ws, node)
+      if (isContainer(t)) {
+        o = renderEnter(out, o, arena, ws, node)
+        val first = nget(ws, node, N_FIRST)
+        if (first != 0u32) { node = first } else { entering = false }
+      } else {
+        o = renderLeaf(out, o, arena, ws, node)
+        entering = false
+      }
+    }
+    if (!entering) {
+      val t = ntype(ws, node)
+      if (isContainer(t) && !nflag(ws, node, NF_DEAD)) { o = renderExit(out, o, ws, node) }
+      if (node == 1u32) { break }
+      val next = nget(ws, node, N_NEXT)
+      if (next != 0u32) { node = next; entering = true }
+      else { node = nget(ws, node, N_PARENT); entering = false }
+    }
+  }
+  o
+}
