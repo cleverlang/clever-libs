@@ -636,14 +636,17 @@ fun startFence(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>, fc: U8): Boo
   true
 }
 
-fun isThematicBreak(src: &Bytes, ws: &Slice<U32>, p: U64): Bool {
+// A failed scan that stopped at k also fails from any later start before k on the line (the
+// run before k is one marker and spaces), so S_TBKILL keeps k: linear time on "- - - ... x".
+fun isThematicBreak(src: &Bytes, ws: &mut Slice<U32>, p: U64): Bool {
+  if (p < sget(ws, S_TBKILL)) { return false }
   val le = sget(ws, S_LE)
   val m = at(src, p)
   var count = 0u64
   for (k in 0u64 until le -% p) {
     val c = at(src, p +% k)
     if (c == m) { count = count +% 1u64 }
-    else if (!isSpaceTab(c)) { return false }
+    else if (!isSpaceTab(c)) { sset(ws, S_TBKILL, p +% k); return false }
   }
   count >= 3u64
 }

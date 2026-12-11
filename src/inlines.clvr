@@ -542,7 +542,9 @@ fun processEmphasis(ws: &mut Slice<U32>, bottom: U64) {
       var found = false
       val obv = sget(ws, S_OB +% idx)
       for (j in 0u64 until bound) {
-        if (opener == 0u64 || opener == bottom || opener == obv) { break }
+        // delimiter records are allocated in input order, so `<=` stays right when the record
+        // obv names has since been removed (commonmark.js compares identity and goes quadratic)
+        if (opener == 0u64 || opener == bottom || opener <= obv) { break }
         val ofl = rd(ws, opener +% D_FL)
         val oorig = rd64(ws, opener +% D_ORIG)
         val odd = cc != 126u32 && (cOpen || (ofl & DF_CLOSE) != 0u32) && corig % 3u64 != 0u64

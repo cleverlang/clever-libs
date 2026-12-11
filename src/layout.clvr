@@ -82,6 +82,7 @@ const S_TICKR: U64 = 47u64       // backtick runs: count
 const S_LINKS: U64 = 48u64       // ws: link records allocated (unused counter)
 const S_TABLECOLS: U64 = 49u64
 const S_OUTLINE: U64 = 50u64     // outline mode: count of headings
+const S_TBKILL: U64 = 51u64     // thematic break scans: first failure position
 const S_OB: U64 = 64u64          // openers_bottom[16]
 const HDR: U64 = 96u64
 const NODE_BASE: U64 = 96u64

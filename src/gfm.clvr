@@ -413,7 +413,7 @@ fun linkifyRun(arena: &mut Bytes, ws: &mut Slice<U32>, first: U64, last: U64, rs
       if (ls != NONE64 && ls >= done && le > ls && le <= re) {
         if (!any) {
           // the first token keeps the text before the link; the rest of the run is replaced
-          var x = tnext(ws, first)
+          var x = if (first == last) { 0u64 } else { tnext(ws, first) }
           for (j in 0u64 until re -% rs +% 1u64) {
             if (x == 0u64) { break }
             val nx = tnext(ws, x)
