@@ -1,0 +1,288 @@
+package pdf
+
+import crypto.{sha256CompressHw, sha512CompressHw}
+
+// The primitives of the standard security handler (ISO 32000-2 §7.6.4): MD5 (RFC 1321) and
+// RC4 for revisions 2..4, AES-128 and AES-256 in CBC mode (FIPS 197, SP 800-38A) for
+// AESV2 / AESV3, SHA-256/384/512 (FIPS 180-4) for revision 6's hash.
+//
+// SHA-2 runs on cleverlang lib/crypto's compression functions (the ARMv8 SHA instructions
+// where the target has them). AES runs on the prelude's AES round intrinsics, with the
+// key schedule of lib/crypto/aead/aes.clvr's aes128_expand, extended to AES-256 (which
+// lib/crypto does not have). MD5 and RC4 are not in lib/crypto and are written here.
+//
+// A PDF's keys protect documents the caller holds: nothing here is `Secret<..>` (a wrong
+// password is reported, and timing reveals nothing the file does not).
+
+// ---------------------------------------------------------------- SHA-2
+
+const SHA256_H: Array<U32, 8> = [0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+  0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32]
+const SHA512_H: Array<U64, 8> = [0x6a09e667f3bcc908u64, 0xbb67ae8584caa73bu64,
+  0x3c6ef372fe94f82bu64, 0xa54ff53a5f1d36f1u64, 0x510e527fade682d1u64, 0x9b05688c2b3e6c1fu64,
+  0x1f83d9abfb41bd6bu64, 0x5be0cd19137e2179u64]
+const SHA384_H: Array<U64, 8> = [0xcbbb9d5dc1059ed8u64, 0x629a292a367cd507u64,
+  0x9159015a3070dd17u64, 0x152fecd8f70e5939u64, 0x67332667ffc00b31u64, 0x8eb44a8768581511u64,
+  0xdb0c2e0d64f98fa7u64, 0x47b5481dbefa4fa4u64]
+
+fun sha256Of(m: &Bytes): Bytes {
+  var st = SHA256_H
+  var blk = [0u8; 64]
+  val full = m.len / 64u64
+  for (i in 0u64 until full) {
+    for (j in 0u64 until 64u64) { blk[j] = at(m, i *% 64u64 +% j).truncU8() }
+    sha256CompressHw(st, blk)
+  }
+  // the tail, 0x80, zeros and the bit length (one or two blocks)
+  val rest = m.len % 64u64
+  var tail = [0u8; 128]
+  for (j in 0u64 until 64u64) { if (j < rest) { tail[j] = at(m, full *% 64u64 +% j).truncU8() } }
+  tail[rest & 63u64] = 0x80u8
+  val nb = if (rest < 56u64) { 64u64 } else { 128u64 }
+  val bits = m.len *% 8u64
+  for (k in 0u64 until 8u64) { tail[(nb - 1u64 - k) & 127u64] = ((bits >> (8u64 * k)) & 255u64).truncU8() }
+  for (j in 0u64 until 64u64) { blk[j] = tail[j] }
+  sha256CompressHw(st, blk)
+  if (nb == 128u64) {
+    for (j in 0u64 until 64u64) { blk[j] = tail[64u64 + j] }
+    sha256CompressHw(st, blk)
+  }
+  var o = Bytes()
+  for (i in 0u64 until 8u64) { o.pushBe32(st[i]) }
+  o
+}
+
+// SHA-512, or SHA-384 (its own initial value, the first 48 bytes)
+fun sha512Of(m: &Bytes, is384: Bool): Bytes {
+  var st = if (is384) { SHA384_H } else { SHA512_H }
+  var blk = [0u8; 128]
+  val full = m.len / 128u64
+  for (i in 0u64 until full) {
+    for (j in 0u64 until 128u64) { blk[j] = at(m, i *% 128u64 +% j).truncU8() }
+    sha512CompressHw(st, blk)
+  }
+  val rest = m.len % 128u64
+  var tail = [0u8; 256]
+  for (j in 0u64 until 128u64) { if (j < rest) { tail[j] = at(m, full *% 128u64 +% j).truncU8() } }
+  tail[rest & 127u64] = 0x80u8
+  val nb = if (rest < 112u64) { 128u64 } else { 256u64 }
+  val bits = m.len *% 8u64
+  for (k in 0u64 until 8u64) { tail[(nb - 1u64 - k) & 255u64] = ((bits >> (8u64 * k)) & 255u64).truncU8() }
+  for (j in 0u64 until 128u64) { blk[j] = tail[j] }
+  sha512CompressHw(st, blk)
+  if (nb == 256u64) {
+    for (j in 0u64 until 128u64) { blk[j] = tail[128u64 + j] }
+    sha512CompressHw(st, blk)
+  }
+  var o = Bytes()
+  val words = if (is384) { 6u64 } else { 8u64 }
+  for (i in 0u64 until 8u64) { if (i < words) { o.pushBe64(st[i]) } }
+  o
+}
+
+// ---------------------------------------------------------------- MD5 (RFC 1321)
+
+const MD5_K: Array<U32, 64> = [
+  0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32, 0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+  0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32, 0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+  0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32, 0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+  0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32, 0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+  0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32, 0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+  0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32, 0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+  0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32, 0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+  0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32, 0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32]
+const MD5_S: Array<U8, 64> = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21]
+
+fun md5Block(st: &mut Array<U32, 4>, blk: &Array<U8, 64>) {
+  var a = st[0]
+  var b = st[1]
+  var c = st[2]
+  var d = st[3]
+  for (i in 0u64 until 64u64) {
+    var f = 0u32
+    var g = 0u64
+    if (i < 16u64) { f = (b & c) | (~b & d); g = i }
+    else if (i < 32u64) { f = (d & b) | (~d & c); g = (5u64 * i + 1u64) % 16u64 }
+    else if (i < 48u64) { f = b ^ c ^ d; g = (3u64 * i + 5u64) % 16u64 }
+    else { f = c ^ (b | ~d); g = (7u64 * i) % 16u64 }
+    val m = blk.loadLe32((g & 15u64) * 4u64)
+    val x = a +% f +% MD5_K[i] +% m
+    a = d
+    d = c
+    c = b
+    b = b +% rotl(x, MD5_S[i].toU32())
+  }
+  st[0] = st[0] +% a
+  st[1] = st[1] +% b
+  st[2] = st[2] +% c
+  st[3] = st[3] +% d
+}
+
+fun md5Of(m: &Bytes): Bytes {
+  var st = [0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32]
+  var blk = [0u8; 64]
+  val full = m.len / 64u64
+  for (i in 0u64 until full) {
+    for (j in 0u64 until 64u64) { blk[j] = at(m, i *% 64u64 +% j).truncU8() }
+    md5Block(st, blk)
+  }
+  val rest = m.len % 64u64
+  var tail = [0u8; 128]
+  for (j in 0u64 until 64u64) { if (j < rest) { tail[j] = at(m, full *% 64u64 +% j).truncU8() } }
+  tail[rest & 63u64] = 0x80u8
+  val nb = if (rest < 56u64) { 64u64 } else { 128u64 }
+  val bits = m.len *% 8u64
+  for (k in 0u64 until 8u64) { tail[(nb - 8u64 + k) & 127u64] = ((bits >> (8u64 * k)) & 255u64).truncU8() }
+  for (j in 0u64 until 64u64) { blk[j] = tail[j] }
+  md5Block(st, blk)
+  if (nb == 128u64) {
+    for (j in 0u64 until 64u64) { blk[j] = tail[64u64 + j] }
+    md5Block(st, blk)
+  }
+  var o = Bytes()
+  for (i in 0u64 until 4u64) { o.pushLe32(st[i]) }
+  o
+}
+
+// ---------------------------------------------------------------- RC4
+
+// data[s, e) of src xor RC4(key), appended to o
+fun rc4Into(o: &mut Buf<U8>, key: &Bytes, src: &Bytes, s: U64, e: U64) {
+  var S = [0u8; 256]
+  for (i in 0u64 until 256u64) { S[i] = i.truncU8() }
+  if (key.len > 0u64) {
+    var j = 0u64
+    for (i in 0u64 until 256u64) {
+      j = (j +% S[i].toU64() +% at(key, i % key.len)) & 255u64
+      val t = S[i]
+      S[i] = S[j]
+      S[j] = t
+    }
+  }
+  var x = 0u64
+  var y = 0u64
+  for (k in s until minU(e, src.len)) {
+    x = (x +% 1u64) & 255u64
+    y = (y +% S[x].toU64()) & 255u64
+    val t = S[x]
+    S[x] = S[y]
+    S[y] = t
+    val ks = S[(S[x].toU64() + S[y].toU64()) & 255u64]
+    o.push(src[k] ^ ks)
+  }
+}
+
+fun rc4(key: &Bytes, msg: &Bytes): Bytes {
+  var o = Bytes()
+  rc4Into(o, key, msg, 0u64, msg.len)
+  o
+}
+
+// ---------------------------------------------------------------- AES
+
+// Round keys: 16 bytes each, nr + 1 of them (nr = 10 for AES-128, 14 for AES-256).
+data AesKey(val rk: Array<U8, 240>, val dk: Array<U8, 240>, val nr: U64)
+
+inline fun rkAt(k: &Array<U8, 240>, r: U64): Vec<U8, 16> = Vec<U8, 16>.loadLe(k, 16u64 * (r % 15u64))
+
+// key: 16 or 32 bytes of kb at off
+fun aesExpand(kb: &Bytes, off: U64, klen: U64): AesKey {
+  var rk = [0u8; 240]
+  var dk = [0u8; 240]
+  val nk = if (klen == 32u64) { 8u64 } else { 4u64 }
+  val nr = if (klen == 32u64) { 14u64 } else { 10u64 }
+  var w = [0u32; 60]
+  for (i in 0u64 until 8u64) {
+    if (i < nk) {
+      val p = off +% 4u64 *% i
+      w[i] = if (p <= kb.len && kb.len - p >= 4u64) { kb.loadLe32(p) } else { 0u32 }
+    }
+  }
+  var rcon = 1u32
+  val total = 4u64 * (nr + 1u64)
+  for (i in 0u64 until 60u64) {
+    if (i >= nk && i < total) {
+      var t = w[(i -% 1u64) % 60u64]
+      if (i % nk == 0u64) {
+        t = aesSubWord(rotr(t, 8)) ^ rcon
+        rcon = ((rcon << 1) ^ (0x11Bu32 & (0u32 -% (rcon >> 7)))) & 0xFFu32
+      } else if (nk == 8u64 && i % nk == 4u64) {
+        t = aesSubWord(t)
+      }
+      w[i] = w[(i - nk) % 60u64] ^ t
+    }
+  }
+  for (i in 0u64 until 60u64) { rk.storeLe32(4u64 * i, w[i]) }
+  // the equivalent inverse cipher's keys: InvMixColumns of the middle ones
+  rkAt(rk, 0u64).storeLe(dk, 0u64)
+  for (r in 1u64 until 14u64) {
+    if (r < nr) { aesInvMixColumns(rkAt(rk, r)).storeLe(dk, 16u64 * r) }
+  }
+  rkAt(rk, nr).storeLe(dk, 16u64 * (nr % 15u64))
+  AesKey(rk, dk, nr)
+}
+
+fun aesEnc(k: &AesKey, x: Vec<U8, 16>): Vec<U8, 16> {
+  var s = x ^ rkAt(k.rk, 0u64)
+  for (r in 1u64 until 14u64) {
+    if (r < k.nr) { s = aesEncRound(s, rkAt(k.rk, r)) }
+  }
+  aesEncLastRound(s, rkAt(k.rk, k.nr))
+}
+
+fun aesDec(k: &AesKey, x: Vec<U8, 16>): Vec<U8, 16> {
+  var s = x ^ rkAt(k.dk, k.nr)
+  for (r in 1u64 until 14u64) {
+    if (r < k.nr) { s = aesDecRound(s, rkAt(k.dk, k.nr -% r)) }
+  }
+  aesDecLastRound(s, rkAt(k.dk, 0u64))
+}
+
+inline fun vload(b: &Bytes, off: U64): Vec<U8, 16> {
+  var t = [0u8; 16]
+  if (off <= b.len && b.len - off >= 16u64) { return Vec<U8, 16>.loadLe(b, off) }
+  for (i in 0u64 until 16u64) { t[i] = at(b, off +% i).truncU8() }
+  Vec<U8, 16>.loadLe(t, 0u64)
+}
+
+inline fun vpush(o: &mut Buf<U8>, v: Vec<U8, 16>) {
+  var t = [0u8; 16]
+  v.storeLe(t, 0u64)
+  for (i in 0u64 until 16u64) { o.push(t[i]) }
+}
+
+// CBC decryption of src[s, e) (whole blocks; a partial last block is dropped), IV iv,
+// appended to o
+fun cbcDecInto(o: &mut Buf<U8>, k: &AesKey, iv: Vec<U8, 16>, src: &Bytes, s: U64, e: U64) {
+  if (s > e || e > src.len) { return }
+  val n = (e - s) / 16u64
+  var prev = iv
+  for (i in 0u64 until n) {
+    val c = vload(src, s +% 16u64 *% i)
+    vpush(o, aesDec(k, c) ^ prev)
+    prev = c
+  }
+}
+
+// CBC encryption of src[s, e) with PKCS#7 padding when `pad` (else e - s must be whole
+// blocks; a partial tail is dropped), appended to o
+fun cbcEncInto(o: &mut Buf<U8>, k: &AesKey, iv: Vec<U8, 16>, src: &Bytes, s: U64, e: U64, pad: Bool) {
+  if (s > e || e > src.len) { return }
+  val n = (e - s) / 16u64
+  var prev = iv
+  for (i in 0u64 until n) {
+    prev = aesEnc(k, vload(src, s +% 16u64 *% i) ^ prev)
+    vpush(o, prev)
+  }
+  if (pad) {
+    val r = (e - s) % 16u64
+    var t = [0u8; 16]
+    for (i in 0u64 until 16u64) {
+      t[i] = if (i < r) { at(src, s +% 16u64 *% n +% i).truncU8() } else { (16u64 - r).truncU8() }
+    }
+    vpush(o, aesEnc(k, Vec<U8, 16>.loadLe(t, 0u64) ^ prev))
+  }
+}

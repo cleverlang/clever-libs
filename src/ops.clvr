@@ -1,0 +1,250 @@
+package pdf
+
+// Document operations over loaded documents: the page list of a new document (any pages
+// of any loaded documents, in any order, repeated, each with a rotation), the catalog and
+// the information dictionary, then writePdf.
+
+// Load the documents concatenated in src (lens: their lengths, U32 little-endian each)
+// into d, ot, dt: the number of documents, or an error (perr)
+fun loadAll(src: &Bytes, lens: &Bytes, pw: &Bytes, d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &mut Buf<U64>): U64 {
+  if (src.len > SIZE_CAP) { return perr(ERR_PDF_LIMIT) }
+  d.append(src)
+  initTables(ot, dt)
+  val n = lens.len / 4u64
+  if (n == 0u64) { return perr(ERR_PDF_ARGUMENT) }
+  var pos = 0u64
+  for (i in 0u64 until n) {
+    val l = lens.loadLe32(4u64 * i).toU64()
+    if (l > src.len - minU(pos, src.len)) { return perr(ERR_PDF_ARGUMENT) }
+    val r = loadDoc(d, ot, dt, pos, pos + l, pw)
+    if (isError(r)) { return r }
+    pos = pos + l
+  }
+  n
+}
+
+// the dictionary [vs, ve) with the keys in `drop` (names separated by '/', e.g.
+// b"/Type/Parent") left out: its entries appended to o (no << >>)
+fun copyEntries(o: &mut Buf<U8>, d: &Bytes, vs: U64, ve: U64, drop: &Bytes) {
+  var t = [0u64; 5]
+  var p = nextTok(d, vs, ve, t)
+  if (t[T_K] != K_DOPEN || p > ve) { return }
+  for (it in 0u64 until ve - p) {
+    p = nextTok(d, p, ve, t)
+    if (t[T_K] != K_NAME) { break }
+    val ks = t[T_S]
+    val ke = t[T_E]
+    val s = skipWs(d, p, ve)
+    val e = skipValue(d, s, ve)
+    if (e == NONE) { break }
+    if (!inList(d, ks, ke, drop)) {
+      pushRange(o, d, ks, ke)
+      o.push(32u8)
+      pushRange(o, d, s, e)
+    }
+    p = e
+  }
+}
+
+// is the name token d[ks, ke) ("/Key") one of the '/'-separated names of list?
+fun inList(d: &Bytes, ks: U64, ke: U64, list: &Bytes): Bool {
+  var start = 0u64
+  for (i in 0u64 until list.len + 1u64) {
+    if (i == list.len || (i > 0u64 && list[i] == 47u8)) {
+      if (i > start && ke >= ks && ke - ks == i - start) {
+        var same = true
+        for (j in 0u64 until i - start) {
+          if (at(d, ks +% j) != list[(start + j) % list.len].toU64()) { same = false; break }
+        }
+        if (same) { return true }
+      }
+      start = i
+    }
+  }
+  false
+}
+
+// the effective /Rotate of a page (its span), normalized to 0, 90, 180 or 270
+fun rotOf(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, rs: U64, re: U64): U64 {
+  val (vs, ve) = resolve(d, ot, dt, k, rs, re)
+  val (m, neg) = sintVal(d, vs, ve)
+  if (m == NONE) { return 0u64 }
+  val r = (m % 360u64) / 90u64 * 90u64
+  if (neg && r != 0u64) { 360u64 - r } else { r }
+}
+
+// a synthesized object of document k (F_SYNTH): the bytes d[vs, d.len) just appended
+fun setSynth(ot: &mut Buf<U64>, g: U64, k: U64, vs: U64, ve: U64) {
+  oset(ot, g, O_ST, S_OK | F_SYNTH | F_PLAIN)
+  oset(ot, g, O_A, vs)
+  oset(ot, g, O_B, ve)
+  oset(ot, g, O_DOC, k)
+  oset(ot, g, O_DS, 0u64)
+  oset(ot, g, O_DL, 0u64)
+}
+
+// The new dictionary of page pi (pages list) under tree root `parent` (a global id),
+// rotated by `rot` more degrees: appended to d; its span
+fun synthPage(d: &mut Buf<U8>, ot: &Buf<U64>, dt: &Buf<U64>, pages: &Buf<U64>, pi: U64, parent: U64, rot: U64): (U64, U64) {
+  val b = pi * PGW
+  val g = bg(pages, b + PG_GID)
+  val k = bg(pages, b + PG_DOC)
+  val vs = og(ot, g, O_A)
+  val ve = og(ot, g, O_B)
+  var o = Bytes()
+  o.append(b"<</Type/Page/Parent ")
+  pushDec(o, parent -% dg(dt, k, D_BASE))
+  o.append(b" 0 R")
+  val (r0, r1) = dictGet(d, vs, ve, b"Resources")
+  if (r0 == NONE) {
+    val ix = bg(pages, b + PG_RES)
+    o.append(b"/Resources")
+    if (ix != NONE) { o.push(32u8); pushRange(o, d, ix, bg(pages, b + PG_RES + 1u64)) } else { o.append(b"<<>>") }
+  }
+  val (m0, m1) = dictGet(d, vs, ve, b"MediaBox")
+  if (m0 == NONE) {
+    val ix = bg(pages, b + PG_MB)
+    o.append(b"/MediaBox")
+    if (ix != NONE) { o.push(32u8); pushRange(o, d, ix, bg(pages, b + PG_MB + 1u64)) } else { o.append(b"[0 0 612 792]") }
+  }
+  val (c0, c1) = dictGet(d, vs, ve, b"CropBox")
+  if (c0 == NONE && bg(pages, b + PG_CB) != NONE) {
+    o.append(b"/CropBox ")
+    pushRange(o, d, bg(pages, b + PG_CB), bg(pages, b + PG_CB + 1u64))
+  }
+  val r = (rotOf(d, ot, dt, k, bg(pages, b + PG_ROT), bg(pages, b + PG_ROT + 1u64)) + (rot % 360u64)) % 360u64
+  if (r != 0u64) { o.append(b"/Rotate "); pushDec(o, r) }
+  copyEntries(o, d, vs, ve, b"/Type/Parent/Rotate")
+  o.append(b">>")
+  val s = d.len
+  d.append(o)
+  (s, d.len)
+}
+
+// Build the new document: spec holds (document, page, rotation) as U32 little-endian
+// triples (documents from 1, pages from 0, rotation in degrees, a multiple of 90).
+// The catalog's global id, or an error (perr).
+fun assemble(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &mut Buf<U64>, ndocs: U64, spec: &Bytes, flags: U64): U64 {
+  var pages = Buf<U64>()
+  var nodes = Buf<U64>()
+  var first = Buf<U64>()
+  for (k in 1u64 until ndocs + 1u64) {
+    first.push(pages.len / PGW)
+    val e = collectPages(d, ot, dt, k, pages, nodes)
+    if (e != 0u64) { return perr(e) }
+  }
+  first.push(pages.len / PGW)
+  val np = pages.len / PGW
+  for (i in 0u64 until np) { osetFlag(ot, bg(pages, i * PGW), F_DROP) }
+  for (i in 0u64 until nodes.len) { osetFlag(ot, nodes[i], F_DROP) }
+  val keep = (flags & W_KEEPCAT) != 0u64 && ndocs == 1u64
+  val cat1 = rootOf(d, ot, dt, 1u64)
+  // the page tree root (document 0: its references are global ids)
+  val root = newEntry(ot, 0u64)
+  var kids = Bytes()
+  kids.append(b"<</Type/Pages/Kids[")
+  var used = Bytes.zeros(ocount(ot))
+  val ns = spec.len / 12u64
+  if (ns == 0u64) { return perr(ERR_PDF_ARGUMENT) }
+  for (i in 0u64 until ns) {
+    val k = spec.loadLe32(12u64 * i).toU64()
+    val p = spec.loadLe32(12u64 * i + 4u64).toU64()
+    val rot = spec.loadLe32(12u64 * i + 8u64).toU64()
+    if (k == 0u64 || k > ndocs || rot % 90u64 != 0u64) { return perr(ERR_PDF_ARGUMENT) }
+    val f0 = bg(first, k - 1u64)
+    val f1 = bg(first, k)
+    if (p >= f1 -% f0) { return perr(ERR_PDF_ARGUMENT) }
+    val pi = f0 + p
+    val g = bg(pages, pi * PGW)
+    val (vs, ve) = synthPage(d, ot, dt, pages, pi, root, rot)
+    var target = g
+    if (g < used.len && used[g] == 0u8) { used[g] = 1u8 } else { target = newEntry(ot, k) }
+    setSynth(ot, target, k, vs, ve)
+    if (i > 0u64) { kids.push(32u8) }
+    pushDec(kids, target)
+    kids.append(b" 0 R")
+  }
+  kids.append(b"]/Count ")
+  pushDec(kids, ns)
+  kids.append(b">>")
+  val rs = d.len
+  d.append(kids)
+  setSynth(ot, root, 0u64, rs, d.len)
+  // the catalog
+  var c = Bytes()
+  c.append(b"<</Type/Catalog/Pages ")
+  if (keep && cat1 != NONE) {
+    pushDec(c, root -% dg(dt, 1u64, D_BASE))
+    c.append(b" 0 R")
+    val drop = if ((flags & W_STRIP) != 0u64) { b"/Type/Pages/Metadata" } else { b"/Type/Pages" }
+    copyEntries(c, d, og(ot, cat1, O_A), og(ot, cat1, O_B), drop)
+    c.append(b">>")
+    val cs = d.len
+    d.append(c)
+    setSynth(ot, cat1, 1u64, cs, d.len)
+    return cat1
+  }
+  pushDec(c, root)
+  c.append(b" 0 R>>")
+  val cs = d.len
+  d.append(c)
+  val cg = newEntry(ot, 0u64)
+  setSynth(ot, cg, 0u64, cs, d.len)
+  if (cat1 != NONE) { osetFlag(ot, cat1, F_DROP) }
+  cg
+}
+
+// the information dictionary of document 1 (global id), or NONE
+fun infoOf(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64): U64 {
+  val (ix, ie) = dictGet(d, dg(dt, k, D_TRS), dg(dt, k, D_TRE), b"Info")
+  refTarget(d, ot, dt, k, ix, ie)
+}
+
+// The catalog to write for a rewrite of document 1: its own, or (W_STRIP) a copy
+// without /Metadata
+fun rewriteRoot(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &Buf<U64>, flags: U64): U64 {
+  val cat = rootOf(d, ot, dt, 1u64)
+  if ((flags & W_STRIP) == 0u64 || cat == NONE) { return cat }
+  var c = Bytes()
+  c.append(b"<<")
+  copyEntries(c, d, og(ot, cat, O_A), og(ot, cat, O_B), b"/Metadata")
+  c.append(b">>")
+  val cs = d.len
+  d.append(c)
+  setSynth(ot, cat, 1u64, cs, d.len)
+  cat
+}
+
+// The whole operation: load, build, write (encrypted with AES-256 when encOn).
+fun runWrite(src: &Bytes, lens: &Bytes, pw: &Bytes, spec: &Bytes, flags: U64, rewrite: Bool,
+    encOn: Bool, userPw: &Bytes, ownerPw: &Bytes, perms: U32, seed: &Bytes): Bytes {
+  var d = Bytes()
+  var ot = Buf<U64>()
+  var dt = Buf<U64>()
+  val n = loadAll(src, lens, pw, d, ot, dt)
+  if (isError(n)) { return errBytes(errorCode(n)) }
+  var root = NONE
+  if (rewrite) {
+    root = rewriteRoot(d, ot, dt, flags)
+  } else {
+    val r = assemble(d, ot, dt, n, spec, flags)
+    if (isError(r)) { return errBytes(errorCode(r)) }
+    root = r
+  }
+  if (root == NONE) { return errBytes(ERR_PDF_ROOT) }
+  val info = if ((flags & W_STRIP) != 0u64) { NONE } else { infoOf(d, ot, dt, 1u64) }
+  var egid = 0u64
+  var fk = Bytes()
+  if (encOn) {
+    val (edict, key) = makeEncrypt(userPw, ownerPw, perms, seed)
+    egid = newEntry(ot, 0u64)
+    val es = d.len
+    d.append(edict)
+    setSynth(ot, egid, 0u64, es, d.len)
+    fk = key
+  }
+  var sd = Bytes()
+  sd.append(seed)
+  val enc = Enc(encOn, aesExpand(fk, 0u64, 32u64), sd, egid)
+  writePdf(d, ot, dt, root, info, 1u64, flags, enc)
+}

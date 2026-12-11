@@ -1,0 +1,593 @@
+package pdf
+
+// Reading: document information (page count and boxes, the information dictionary,
+// whether there is XMP), fonts, attachments, XMP. Results are JSON (UTF-8): text strings
+// decoded from PDFDocEncoding, UTF-16BE (with BOM) or UTF-8 (with BOM).
+
+// PDFDocEncoding's code points for 0x18..0x1F and 0x80..0xA0 (others: Latin-1;
+// 0x7F, 0x9F and 0xAD are undefined: U+FFFD)
+const PDFDOC_18: Array<U16, 8> = [0x02D8, 0x02C7, 0x02C6, 0x02D9, 0x02DD, 0x02DB, 0x02DA, 0x02DC]
+const PDFDOC_80: Array<U16, 33> = [0x2022, 0x2020, 0x2021, 0x2026, 0x2014, 0x2013, 0x0192, 0x2044,
+  0x2039, 0x203A, 0x2212, 0x2030, 0x201E, 0x201C, 0x201D, 0x2018, 0x2019, 0x201A, 0x2122, 0xFB01,
+  0xFB02, 0x0141, 0x0152, 0x0160, 0x0178, 0x017D, 0x0131, 0x0142, 0x0153, 0x0161, 0x017E, 0xFFFD, 0x20AC]
+
+// code point cp as UTF-8, JSON-escaped (", \, controls)
+fun pushJsonCp(o: &mut Buf<U8>, cp: U64) {
+  if (cp == 34u64 || cp == 92u64) { o.push(92u8); o.push(cp.truncU8()) }
+  else if (cp < 32u64) {
+    o.append(b"\\u00")
+    pushHexByte(o, cp)
+  }
+  else if (cp < 0x80u64) { o.push(cp.truncU8()) }
+  else if (cp < 0x800u64) { o.push((0xC0u64 | (cp >> 6)).truncU8()); o.push((0x80u64 | (cp & 63u64)).truncU8()) }
+  else if (cp < 0x10000u64) {
+    val c = if (cp >= 0xD800u64 && cp < 0xE000u64) { 0xFFFDu64 } else { cp }
+    o.push((0xE0u64 | (c >> 12)).truncU8())
+    o.push((0x80u64 | ((c >> 6) & 63u64)).truncU8())
+    o.push((0x80u64 | (c & 63u64)).truncU8())
+  } else if (cp < 0x110000u64) {
+    o.push((0xF0u64 | (cp >> 18)).truncU8())
+    o.push((0x80u64 | ((cp >> 12) & 63u64)).truncU8())
+    o.push((0x80u64 | ((cp >> 6) & 63u64)).truncU8())
+    o.push((0x80u64 | (cp & 63u64)).truncU8())
+  } else { o.push(0xEFu8); o.push(0xBFu8); o.push(0xBDu8) }
+}
+
+fun pdfDocCp(c: U64): U64 {
+  if (c >= 0x18u64 && c < 0x20u64) { return PDFDOC_18[(c - 0x18u64) & 7u64].toU64() }
+  if (c >= 0x80u64 && c <= 0xA0u64) { return PDFDOC_80[(c - 0x80u64) % 33u64].toU64() }
+  if (c == 0x7Fu64 || c == 0xADu64) { return 0xFFFDu64 }
+  c
+}
+
+// a PDF text string's bytes as a JSON string
+fun pushJsonText(o: &mut Buf<U8>, x: &Bytes) {
+  o.push(34u8)
+  if (x.len >= 2u64 && x[0] == 0xFEu8 && x[1] == 0xFFu8) {
+    var i = 2u64
+    for (it in 0u64 until x.len) {
+      if (i +% 1u64 >= x.len) { break }
+      val u = at(x, i) * 256u64 + at(x, i +% 1u64)
+      i = i +% 2u64
+      if (u >= 0xD800u64 && u < 0xDC00u64 && i +% 1u64 < x.len) {
+        val l = at(x, i) * 256u64 + at(x, i +% 1u64)
+        if (l >= 0xDC00u64 && l < 0xE000u64) {
+          i = i +% 2u64
+          pushJsonCp(o, 0x10000u64 + ((u - 0xD800u64) << 10) + (l - 0xDC00u64))
+        } else { o.push(0xEFu8); o.push(0xBFu8); o.push(0xBDu8) }
+      } else { pushJsonCp(o, u) }
+    }
+  } else if (x.len >= 3u64 && x[0] == 0xEFu8 && x[1] == 0xBBu8 && x[2] == 0xBFu8) {
+    pushJsonUtf8(o, x, 3u64)
+  } else {
+    for (i in 0u64 until x.len) { pushJsonCp(o, pdfDocCp(x[i].toU64())) }
+  }
+  o.push(34u8)
+}
+
+// bytes x[from..] that should be UTF-8, escaped (an invalid byte reads as Latin-1)
+fun pushJsonUtf8(o: &mut Buf<U8>, x: &Bytes, from: U64) {
+  var i = from
+  for (it in 0u64 until x.len) {
+    if (i >= x.len) { break }
+    val c = at(x, i)
+    var n = 0u64
+    var cp = c
+    if (c >= 0xC2u64 && c < 0xE0u64) { n = 1u64; cp = c & 31u64 }
+    else if (c >= 0xE0u64 && c < 0xF0u64) { n = 2u64; cp = c & 15u64 }
+    else if (c >= 0xF0u64 && c < 0xF5u64) { n = 3u64; cp = c & 7u64 }
+    var ok = c < 0x80u64 || n > 0u64
+    for (j in 0u64 until 3u64) {
+      if (j < n) {
+        val cc = at(x, i +% 1u64 +% j)
+        if (i +% 1u64 +% j >= x.len || (cc & 0xC0u64) != 0x80u64) { ok = false } else { cp = (cp << 6) | (cc & 63u64) }
+      }
+    }
+    if (ok) { pushJsonCp(o, cp); i = i +% 1u64 +% n } else { pushJsonCp(o, c); i = i +% 1u64 }
+  }
+}
+
+// a name token d[s, e) (after the '/'; #xx resolved) as a JSON string
+fun pushJsonName(o: &mut Buf<U8>, d: &Bytes, s: U64, e: U64) {
+  var x = Bytes()
+  var i = s +% 1u64
+  for (it in 0u64 until e -% s) {
+    if (i >= e) { break }
+    val c = at(d, i)
+    if (c == 35u64 && i +% 2u64 < e && hexVal(at(d, i +% 1u64)) < 16u64 && hexVal(at(d, i +% 2u64)) < 16u64) {
+      x.push(((hexVal(at(d, i +% 1u64)) & 15u64) * 16u64 + (hexVal(at(d, i +% 2u64)) & 15u64)).truncU8())
+      i = i +% 3u64
+    } else { x.push(c.truncU8()); i = i +% 1u64 }
+  }
+  o.push(34u8)
+  pushJsonUtf8(o, x, 0u64)
+  o.push(34u8)
+}
+
+// a number token as a JSON number (".5" -> "0.5", "-.5" -> "-0.5", "5." -> "5", "+5" -> "5")
+fun pushJsonNum(o: &mut Buf<U8>, d: &Bytes, s: U64, e: U64) {
+  var i = s
+  if (at(d, i) == 43u64) { i = i +% 1u64 }
+  if (at(d, i) == 45u64) { o.push(45u8); i = i +% 1u64 }
+  if (at(d, i) == 46u64) { o.push(48u8) }
+  var digits = false
+  for (j in i until minU(e, d.len)) {
+    val c = at(d, j)
+    if (c == 46u64 && (j +% 1u64 >= e || !isDigit(at(d, j +% 1u64)))) { break }
+    o.push(c.truncU8())
+    if (isDigit(c)) { digits = true }
+  }
+  if (!digits) { o.push(48u8) }
+}
+
+// a direct value as JSON: strings as text, names as strings, numbers, true/false/null,
+// arrays element by element; dictionaries and references as null
+fun pushJsonValue(o: &mut Buf<U8>, d: &Bytes, vs: U64, ve: U64) {
+  var t = [0u64; 5]
+  if (vs == NONE) { o.append(b"null"); return }
+  val q = nextTok(d, vs, ve, t)
+  val k = t[T_K]
+  if (k == K_STR || k == K_HEX) { pushJsonText(o, stringBytes(d, vs, ve)) }
+  else if (k == K_NAME) { pushJsonName(o, d, t[T_S], t[T_E]) }
+  else if (k == K_INT || k == K_REAL) {
+    if (refNum(d, vs, ve) != NONE) { o.append(b"null") } else { pushJsonNum(o, d, t[T_S], t[T_E]) }
+  }
+  else if (isKw(d, t, b"true")) { o.append(b"true") }
+  else if (isKw(d, t, b"false")) { o.append(b"false") }
+  else if (k == K_AOPEN) {
+    o.push(91u8)
+    var p = q
+    for (i in 0u64 until 4096u64) {
+      val s = skipWs(d, p, ve)
+      val e = skipValue(d, s, ve)
+      if (e == NONE) { break }
+      if (i > 0u64) { o.push(44u8) }
+      pushJsonValue1(o, d, s, e)
+      p = e
+    }
+    o.push(93u8)
+  }
+  else { o.append(b"null") }
+}
+
+// an array element: as pushJsonValue without nesting further
+fun pushJsonValue1(o: &mut Buf<U8>, d: &Bytes, vs: U64, ve: U64) {
+  var t = [0u64; 5]
+  nextTok(d, vs, ve, t)
+  val k = t[T_K]
+  if (k == K_STR || k == K_HEX) { pushJsonText(o, stringBytes(d, vs, ve)) }
+  else if (k == K_NAME) { pushJsonName(o, d, t[T_S], t[T_E]) }
+  else if ((k == K_INT || k == K_REAL) && refNum(d, vs, ve) == NONE) { pushJsonNum(o, d, t[T_S], t[T_E]) }
+  else if (isKw(d, t, b"true")) { o.append(b"true") }
+  else if (isKw(d, t, b"false")) { o.append(b"false") }
+  else { o.append(b"null") }
+}
+
+// a box value (resolved) as a JSON array of 4 numbers, or null
+fun pushJsonBox(o: &mut Buf<U8>, d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, vs0: U64, ve0: U64) {
+  val (vs, ve) = resolve(d, ot, dt, k, vs0, ve0)
+  if (vs == NONE || valKind(d, vs, ve) != K_AOPEN) { o.append(b"null"); return }
+  o.push(91u8)
+  var t = [0u64; 5]
+  var p = nextTok(d, vs, ve, t)
+  var n = 0u64
+  for (i in 0u64 until 4u64) {
+    val s = skipWs(d, p, ve)
+    val e = skipValue(d, s, ve)
+    if (e == NONE) { break }
+    val (rs, re) = resolve(d, ot, dt, k, s, e)
+    nextTok(d, rs, re, t)
+    if (n > 0u64) { o.push(44u8) }
+    if (rs != NONE && (t[T_K] == K_INT || t[T_K] == K_REAL)) { pushJsonNum(o, d, t[T_S], t[T_E]) } else { o.push(48u8) }
+    n = n + 1u64
+    p = e
+  }
+  for (i in n until 4u64) { if (i > 0u64) { o.push(44u8) }; o.push(48u8) }
+  o.push(93u8)
+}
+
+// Load one document: (d, ot, dt, pages) or an error code
+data Loaded(val d: Bytes, val ot: Buf<U64>, val dt: Buf<U64>, val pages: Buf<U64>, val err: U64)
+
+fun loadOne(src: &Bytes, pw: &Bytes, wantPages: Bool): Loaded {
+  var d = Bytes()
+  var ot = Buf<U64>()
+  var dt = Buf<U64>()
+  var pages = Buf<U64>()
+  var lens = Bytes()
+  lens.pushLe32(src.len.truncU32())
+  if (src.len > 0xFFFFFFFFu64) { return Loaded(d, ot, dt, pages, ERR_PDF_LIMIT) }
+  val n = loadAll(src, lens, pw, d, ot, dt)
+  if (isError(n)) { return Loaded(d, ot, dt, pages, errorCode(n)) }
+  if (wantPages) {
+    var nodes = Buf<U64>()
+    val e = collectPages(d, ot, dt, 1u64, pages, nodes)
+    if (e != 0u64) { return Loaded(d, ot, dt, pages, e) }
+  }
+  Loaded(d, ot, dt, pages, 0u64)
+}
+
+// {"pages":N,"version":"1.7","encrypted":B,"recovered":B,"objects":N,"xmp":B,
+//  "info":{...},"boxes":[{"media":[..],"crop":[..]|null,"rotate":R},...]}
+fun infoJson(src: &Bytes, pw: &Bytes): Bytes {
+  val (d, ot, dt, pages, lerr) = loadOne(src, pw, true)
+  if (lerr != 0u64) { return errBytes(lerr) }
+  val np = pages.len / PGW
+  var o = Bytes()
+  o.append(b"{\"pages\":")
+  pushDec(o, np)
+  o.append(b",\"version\":\"")
+  val v = dg(dt, 1u64, D_VER)
+  pushDec(o, v / 10u64)
+  o.push(46u8)
+  pushDec(o, v % 10u64)
+  o.append(b"\",\"encrypted\":")
+  val (es, ee) = dictGet(d, dg(dt, 1u64, D_TRS), dg(dt, 1u64, D_TRE), b"Encrypt")
+  if (es != NONE) { o.append(b"true") } else { o.append(b"false") }
+  o.append(b",\"recovered\":")
+  if (dg(dt, 1u64, D_RECOVERED) != 0u64) { o.append(b"true") } else { o.append(b"false") }
+  o.append(b",\"objects\":")
+  pushDec(o, dg(dt, 1u64, D_SIZE))
+  val cat = rootOf(d, ot, dt, 1u64)
+  val (ms, me) = dictGet(d, og(ot, cat, O_A), og(ot, cat, O_B), b"Metadata")
+  o.append(b",\"xmp\":")
+  if (refTarget(d, ot, dt, 1u64, ms, me) != NONE) { o.append(b"true") } else { o.append(b"false") }
+  o.append(b",\"info\":{")
+  val ig = infoOf(d, ot, dt, 1u64)
+  if (ig != NONE) {
+    val vs = og(ot, ig, O_A)
+    val ve = og(ot, ig, O_B)
+    var t = [0u64; 5]
+    var p = nextTok(d, vs, ve, t)
+    var n = 0u64
+    if (t[T_K] == K_DOPEN && p <= ve) {
+      for (it in 0u64 until ve - p) {
+        p = nextTok(d, p, ve, t)
+        if (t[T_K] != K_NAME) { break }
+        val ks = t[T_S]
+        val ke = t[T_E]
+        val s = skipWs(d, p, ve)
+        val e = skipValue(d, s, ve)
+        if (e == NONE) { break }
+        if (n > 0u64) { o.push(44u8) }
+        pushJsonName(o, d, ks, ke)
+        o.push(58u8)
+        val (rs, re) = resolve(d, ot, dt, 1u64, s, e)
+        pushJsonValue(o, d, rs, re)
+        n = n + 1u64
+        p = e
+      }
+    }
+  }
+  o.append(b"},\"boxes\":[")
+  for (i in 0u64 until np) {
+    val b = i * PGW
+    val k = bg(pages, b + PG_DOC)
+    if (i > 0u64) { o.push(44u8) }
+    o.append(b"{\"media\":")
+    if (bg(pages, b + PG_MB) == NONE) { o.append(b"[0,0,612,792]") }
+    else { pushJsonBox(o, d, ot, dt, k, bg(pages, b + PG_MB), bg(pages, b + PG_MB + 1u64)) }
+    o.append(b",\"crop\":")
+    if (bg(pages, b + PG_CB) == NONE) { o.append(b"null") }
+    else { pushJsonBox(o, d, ot, dt, k, bg(pages, b + PG_CB), bg(pages, b + PG_CB + 1u64)) }
+    o.append(b",\"rotate\":")
+    pushDec(o, rotOf(d, ot, dt, k, bg(pages, b + PG_ROT), bg(pages, b + PG_ROT + 1u64)))
+    o.push(125u8)
+  }
+  o.append(b"]}")
+  o
+}
+
+fun pageCount(src: &Bytes, pw: &Bytes): U64 {
+  val (d, ot, dt, pages, lerr) = loadOne(src, pw, true)
+  if (lerr != 0u64) { return perr(lerr) }
+  pages.len / PGW
+}
+
+// ---------------------------------------------------------------- fonts
+
+// the dictionary entries of value [vs, ve) (resolved): (key start, key end, value start,
+// value end) quadruples appended to r
+fun dictEntries(d: &Bytes, vs: U64, ve: U64, r: &mut Buf<U64>) {
+  var t = [0u64; 5]
+  var p = nextTok(d, vs, ve, t)
+  if (t[T_K] != K_DOPEN || p > ve) { return }
+  for (it in 0u64 until ve - p) {
+    p = nextTok(d, p, ve, t)
+    if (t[T_K] != K_NAME) { break }
+    val ks = t[T_S]
+    val ke = t[T_E]
+    val s = skipWs(d, p, ve)
+    val e = skipValue(d, s, ve)
+    if (e == NONE) { break }
+    r.push(ks)
+    r.push(ke)
+    r.push(s)
+    r.push(e)
+    p = e
+  }
+}
+
+// is the font g embedded (a /FontFile* in its descriptor, or its descendant's)?
+fun fontEmbedded(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, g: U64): Bool {
+  val k = og(ot, g, O_DOC)
+  var fg = g
+  val (ds0, de0) = objGet(d, ot, dt, g, b"DescendantFonts")
+  if (ds0 != NONE && valKind(d, ds0, de0) == K_AOPEN) {
+    var t = [0u64; 5]
+    val q = nextTok(d, ds0, de0, t)
+    val s = skipWs(d, q, de0)
+    val e = skipValue(d, s, de0)
+    val h = refTarget(d, ot, dt, k, s, e)
+    if (h != NONE) { fg = h }
+  }
+  val (fs, fe) = objGet(d, ot, dt, fg, b"FontDescriptor")
+  if (fs == NONE) { return false }
+  val (a, b) = dictGet(d, fs, fe, b"FontFile")
+  val (c, e2) = dictGet(d, fs, fe, b"FontFile2")
+  val (f, h2) = dictGet(d, fs, fe, b"FontFile3")
+  a != NONE || c != NONE || f != NONE
+}
+
+// [{"name":..,"type":..,"embedded":B,"pages":[1-based page numbers]}]: the fonts of the
+// pages' resources and of the form XObjects they use
+fun fontsJson(src: &Bytes, pw: &Bytes): Bytes {
+  val (d, ot, dt, pages, lerr) = loadOne(src, pw, true)
+  if (lerr != 0u64) { return errBytes(lerr) }
+  val np = pages.len / PGW
+  var fonts = Buf<U64>()          // global ids, first seen order
+  var fidx = Map<U64, U64>()
+  var fpages = Buf<U64>()         // (font index, page) pairs
+  var seenX = Bytes.zeros(ocount(ot))
+  for (i in 0u64 until np) {
+    val b = i * PGW
+    val k = bg(pages, b + PG_DOC)
+    // a worklist of resource dictionaries: the page's, then its forms'
+    var work = Buf<U64>()
+    val (rs, re) = resolve(d, ot, dt, k, bg(pages, b + PG_RES), bg(pages, b + PG_RES + 1u64))
+    if (rs != NONE) { work.push(rs); work.push(re); work.push(k) }
+    for (it in 0u64 until 100000u64) {
+      if (work.len < 3u64) { break }
+      val wk = bg(work, work.len - 1u64)
+      val we = bg(work, work.len - 2u64)
+      val wsx = bg(work, work.len - 3u64)
+      work.truncate(work.len - 3u64)
+      val (f0, f1) = dictGet(d, wsx, we, b"Font")
+      val (fs, fe) = resolve(d, ot, dt, wk, f0, f1)
+      if (fs != NONE) {
+        var ents = Buf<U64>()
+        dictEntries(d, fs, fe, ents)
+        for (j in 0u64 until ents.len / 4u64) {
+          val g = refTarget(d, ot, dt, wk, bg(ents, 4u64 * j + 2u64), bg(ents, 4u64 * j + 3u64))
+          if (g != NONE) {
+            var fi = fidx.get(g) ?: NONE
+            if (fi == NONE) { fi = fonts.len; fonts.push(g); fidx.set(g, fi) }
+            val pl = fpages.len
+            if (pl < 2u64 || bg(fpages, pl - 2u64) != fi || bg(fpages, pl - 1u64) != i) {
+              var dup = false
+              for (q in 0u64 until pl / 2u64) {
+                if (bg(fpages, 2u64 * q) == fi && bg(fpages, 2u64 * q + 1u64) == i) { dup = true; break }
+              }
+              if (!dup) { fpages.push(fi); fpages.push(i) }
+            }
+          }
+        }
+      }
+      val (x0, x1) = dictGet(d, wsx, we, b"XObject")
+      val (xs, xe) = resolve(d, ot, dt, wk, x0, x1)
+      if (xs != NONE) {
+        var ents = Buf<U64>()
+        dictEntries(d, xs, xe, ents)
+        for (j in 0u64 until ents.len / 4u64) {
+          val g = refTarget(d, ot, dt, wk, bg(ents, 4u64 * j + 2u64), bg(ents, 4u64 * j + 3u64))
+          if (g != NONE && g < seenX.len && seenX[g] == 0u8) {
+            seenX[g] = 1u8
+            val (ss, se) = objGet(d, ot, dt, g, b"Subtype")
+            if (valIsName(d, ss, se, b"Form")) {
+              val (r0, r1) = objGet(d, ot, dt, g, b"Resources")
+              if (r0 != NONE) { work.push(r0); work.push(r1); work.push(og(ot, g, O_DOC)) }
+            }
+          }
+        }
+      }
+    }
+  }
+  var o = Bytes()
+  o.push(91u8)
+  for (fi in 0u64 until fonts.len) {
+    val g = fonts[fi]
+    if (fi > 0u64) { o.push(44u8) }
+    o.append(b"{\"name\":")
+    val (bs, be) = objGet(d, ot, dt, g, b"BaseFont")
+    pushJsonValue(o, d, bs, be)
+    o.append(b",\"type\":")
+    val (ss, se) = objGet(d, ot, dt, g, b"Subtype")
+    pushJsonValue(o, d, ss, se)
+    o.append(b",\"embedded\":")
+    if (fontEmbedded(d, ot, dt, g)) { o.append(b"true") } else { o.append(b"false") }
+    o.append(b",\"pages\":[")
+    var n = 0u64
+    for (q in 0u64 until fpages.len / 2u64) {
+      if (bg(fpages, 2u64 * q) == fi) {
+        if (n > 0u64) { o.push(44u8) }
+        pushDec(o, bg(fpages, 2u64 * q + 1u64) + 1u64)
+        n = n + 1u64
+      }
+    }
+    o.append(b"]}")
+  }
+  o.push(93u8)
+  o
+}
+
+// ---------------------------------------------------------------- attachments
+
+// the attachments: (file specification span, name span or NONE, page or NONE, doc) per
+// entry, from the catalog's /EmbeddedFiles name tree, then FileAttachment annotations
+fun attachList(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, pages: &Buf<U64>): Buf<U64> {
+  var r = Buf<U64>()
+  val cat = rootOf(d, ot, dt, 1u64)
+  val (n0, n1) = objGet(d, ot, dt, cat, b"Names")
+  if (n0 != NONE) {
+    val (e0, e1) = dictGet(d, n0, n1, b"EmbeddedFiles")
+    val (es, ee) = resolve(d, ot, dt, 1u64, e0, e1)
+    var work = Buf<U64>()
+    if (es != NONE) { work.push(es); work.push(ee) }
+    var seen = Bytes.zeros(ocount(ot))
+    for (it in 0u64 until 100000u64) {
+      if (work.len < 2u64) { break }
+      val we = bg(work, work.len - 1u64)
+      val wsx = bg(work, work.len - 2u64)
+      work.truncate(work.len - 2u64)
+      val (a0, a1) = dictGet(d, wsx, we, b"Names")
+      val (as0, ae0) = resolve(d, ot, dt, 1u64, a0, a1)
+      if (as0 != NONE && valKind(d, as0, ae0) == K_AOPEN) {
+        var t = [0u64; 5]
+        var p = nextTok(d, as0, ae0, t)
+        for (j in 0u64 until 100000u64) {
+          val ks = skipWs(d, p, ae0)
+          val ke = skipValue(d, ks, ae0)
+          if (ke == NONE) { break }
+          val vs = skipWs(d, ke, ae0)
+          val ve = skipValue(d, vs, ae0)
+          if (ve == NONE) { break }
+          val (fs, fe) = resolve(d, ot, dt, 1u64, vs, ve)
+          if (fs != NONE && valKind(d, fs, fe) == K_DOPEN) { r.push(fs); r.push(fe); r.push(ks); r.push(ke); r.push(NONE); r.push(1u64) }
+          p = ve
+        }
+      }
+      val (k0, k1) = dictGet(d, wsx, we, b"Kids")
+      val (ks0, ke0) = resolve(d, ot, dt, 1u64, k0, k1)
+      if (ks0 != NONE && valKind(d, ks0, ke0) == K_AOPEN) {
+        var t = [0u64; 5]
+        var p = nextTok(d, ks0, ke0, t)
+        for (j in 0u64 until 100000u64) {
+          val s = skipWs(d, p, ke0)
+          val e = skipValue(d, s, ke0)
+          if (e == NONE) { break }
+          val g = refTarget(d, ot, dt, 1u64, s, e)
+          if (g != NONE && g < seen.len && seen[g] == 0u8) {
+            seen[g] = 1u8
+            work.push(og(ot, g, O_A))
+            work.push(og(ot, g, O_B))
+          }
+          p = e
+        }
+      }
+    }
+  }
+  val np = pages.len / PGW
+  for (i in 0u64 until np) {
+    val g = bg(pages, i * PGW)
+    val k = bg(pages, i * PGW + PG_DOC)
+    val (a0, a1) = objGet(d, ot, dt, g, b"Annots")
+    if (a0 != NONE && valKind(d, a0, a1) == K_AOPEN) {
+      var t = [0u64; 5]
+      var p = nextTok(d, a0, a1, t)
+      for (j in 0u64 until 100000u64) {
+        val s = skipWs(d, p, a1)
+        val e = skipValue(d, s, a1)
+        if (e == NONE) { break }
+        val (as1, ae1) = resolve(d, ot, dt, k, s, e)
+        if (as1 != NONE) {
+          val (ss, se) = dictGet(d, as1, ae1, b"Subtype")
+          if (valIsName(d, ss, se, b"FileAttachment")) {
+            val (f0, f1) = dictGet(d, as1, ae1, b"FS")
+            val (fs, fe) = resolve(d, ot, dt, k, f0, f1)
+            if (fs != NONE && valKind(d, fs, fe) == K_DOPEN) { r.push(fs); r.push(fe); r.push(NONE); r.push(NONE); r.push(i); r.push(k) }
+          }
+        }
+        p = e
+      }
+    }
+  }
+  r
+}
+
+const ATW: U64 = 6u64
+
+// the embedded file stream of a file specification [fs, fe), or NONE
+fun efStream(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, fs: U64, fe: U64): U64 {
+  val (e0, e1) = dictGet(d, fs, fe, b"EF")
+  val (es, ee) = resolve(d, ot, dt, k, e0, e1)
+  if (es == NONE) { return NONE }
+  val (u0, u1) = dictGet(d, es, ee, b"UF")
+  val (f0, f1) = dictGet(d, es, ee, b"F")
+  val g = refTarget(d, ot, dt, k, f0, f1)
+  if (g != NONE) { return g }
+  refTarget(d, ot, dt, k, u0, u1)
+}
+
+// [{"name":..,"file":..,"desc":..,"mime":..,"size":N|null,"page":N|null}]
+fun attachmentsJson(src: &Bytes, pw: &Bytes): Bytes {
+  val (d, ot, dt, pages, lerr) = loadOne(src, pw, true)
+  if (lerr != 0u64) { return errBytes(lerr) }
+  val list = attachList(d, ot, dt, pages)
+  var o = Bytes()
+  o.push(91u8)
+  for (i in 0u64 until list.len / ATW) {
+    val fs = bg(list, ATW * i)
+    val fe = bg(list, ATW * i + 1u64)
+    val ns = bg(list, ATW * i + 2u64)
+    val ne = bg(list, ATW * i + 3u64)
+    val pg = bg(list, ATW * i + 4u64)
+    val k = bg(list, ATW * i + 5u64)
+    if (i > 0u64) { o.push(44u8) }
+    o.append(b"{\"name\":")
+    if (ns == NONE) { o.append(b"null") } else { pushJsonValue(o, d, ns, ne) }
+    o.append(b",\"file\":")
+    val (u0, u1) = dictGet(d, fs, fe, b"UF")
+    val (f0, f1) = dictGet(d, fs, fe, b"F")
+    if (u0 != NONE) { val (a, b) = resolve(d, ot, dt, k, u0, u1); pushJsonValue(o, d, a, b) }
+    else { val (a, b) = resolve(d, ot, dt, k, f0, f1); pushJsonValue(o, d, a, b) }
+    o.append(b",\"desc\":")
+    val (c0, c1) = dictGet(d, fs, fe, b"Desc")
+    val (cs, ce) = resolve(d, ot, dt, k, c0, c1)
+    pushJsonValue(o, d, cs, ce)
+    val g = efStream(d, ot, dt, k, fs, fe)
+    o.append(b",\"mime\":")
+    val (ms, me) = objGet(d, ot, dt, g, b"Subtype")
+    pushJsonValue(o, d, ms, me)
+    o.append(b",\"size\":")
+    val (p0, p1) = objGet(d, ot, dt, g, b"Params")
+    var size = NONE
+    if (p0 != NONE) {
+      val (z0, z1) = dictGet(d, p0, p1, b"Size")
+      val (zs, ze) = resolve(d, ot, dt, k, z0, z1)
+      size = intVal(d, zs, ze)
+    }
+    if (size == NONE && g != NONE && !hasFilter(d, ot, g)) { size = og(ot, g, O_DL) }
+    if (size == NONE) { o.append(b"null") } else { pushDec(o, size) }
+    o.append(b",\"page\":")
+    if (pg == NONE) { o.append(b"null") } else { pushDec(o, pg + 1u64) }
+    o.push(125u8)
+  }
+  o.push(93u8)
+  o
+}
+
+// attachment i's contents (decoded)
+fun attachmentData(src: &Bytes, pw: &Bytes, i: U64): Bytes {
+  val (d, ot, dt, pages, lerr) = loadOne(src, pw, true)
+  if (lerr != 0u64) { return errBytes(lerr) }
+  val list = attachList(d, ot, dt, pages)
+  if (i >= list.len / ATW) { return errBytes(ERR_PDF_NOT_FOUND) }
+  val g = efStream(d, ot, dt, bg(list, ATW * i + 5u64), bg(list, ATW * i), bg(list, ATW * i + 1u64))
+  if (g == NONE) { return errBytes(ERR_PDF_NOT_FOUND) }
+  val (x, err) = decodeStreamOf(d, ot, dt, g)
+  if (err != 0u64) { return errBytes(ERR_PDF_FILTER) }
+  x
+}
+
+// the catalog's XMP metadata stream, decoded (empty when there is none)
+fun xmpData(src: &Bytes, pw: &Bytes): Bytes {
+  val (d, ot, dt, pages, lerr) = loadOne(src, pw, false)
+  if (lerr != 0u64) { return errBytes(lerr) }
+  val cat = rootOf(d, ot, dt, 1u64)
+  val (ms, me) = dictGet(d, og(ot, cat, O_A), og(ot, cat, O_B), b"Metadata")
+  val g = refTarget(d, ot, dt, 1u64, ms, me)
+  if (g == NONE) { return Bytes() }
+  val (x, err) = decodeStreamOf(d, ot, dt, g)
+  if (err != 0u64) { return errBytes(ERR_PDF_FILTER) }
+  x
+}

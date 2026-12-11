@@ -1,0 +1,406 @@
+package pdf
+
+// PDF lexical conventions (ISO 32000-2 §7.2) and the object syntax (§7.3), over a byte
+// buffer: a token scanner, a value skipper and dictionary lookups. Nothing here builds a
+// tree: values are spans [vs, ve) of the buffer, read again when they are needed.
+//
+// Tokens fill an `Array<U64, 5>`: kind, start, end, the value of an integer (saturated at
+// INT_CAP) and 1 when it is negative. Whitespace is NUL, HT, LF, FF, CR and space; the
+// delimiters are ( ) < > [ ] { } / %; comments run from % to the end of the line.
+
+const NONE: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+const K_EOF: U64 = 0u64
+const K_INT: U64 = 1u64
+const K_REAL: U64 = 2u64
+const K_NAME: U64 = 3u64
+const K_STR: U64 = 4u64      // a literal string ( .. )
+const K_HEX: U64 = 5u64      // a hexadecimal string < .. >
+const K_DOPEN: U64 = 6u64    // <<
+const K_DCLOSE: U64 = 7u64   // >>
+const K_AOPEN: U64 = 8u64    // [
+const K_ACLOSE: U64 = 9u64   // ]
+const K_KW: U64 = 10u64      // a keyword: true false null obj endobj stream endstream R ...
+const K_BRACE: U64 = 11u64   // { or } (PostScript calculator functions)
+const K_BAD: U64 = 12u64     // an unterminated string, a lone '>'
+
+const T_K: U64 = 0u64
+const T_S: U64 = 1u64
+const T_E: U64 = 2u64
+const T_V: U64 = 3u64
+const T_NEG: U64 = 4u64
+
+const INT_CAP: U64 = 0x0FFFFFFFFFFFFFFFu64
+
+const CLS: Array<U8, 256> = [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+inline fun at(b: &Bytes, i: U64): U64 = if (i < b.len) { b[i].toU64() } else { 0u64 }
+inline fun cls(c: U64): U64 = CLS[c & 255u64].toU64()
+inline fun isWs(c: U64): Bool = cls(c) == 1u64
+inline fun isReg(c: U64): Bool = cls(c) == 0u64
+inline fun isDigit(c: U64): Bool = c >= 48u64 && c <= 57u64
+inline fun minU(a: U64, b: U64): U64 = if (a < b) { a } else { b }
+
+// the end of the line from p: the first CR or LF at or after p, or e
+fun lineEnd(b: &Bytes, p: U64, e: U64): U64 {
+  for (j in p until e) {
+    val c = at(b, j)
+    if (c == 10u64 || c == 13u64) { return j }
+  }
+  e
+}
+
+// the next token's start: p past whitespace and comments (at most e)
+fun skipWs(b: &Bytes, p: U64, e: U64): U64 {
+  if (p >= e) { return e }
+  var i = p
+  for (it in 0u64 until e - p) {
+    if (i >= e) { break }
+    val c = at(b, i)
+    if (c == 37u64) { i = lineEnd(b, i, e) }
+    else if (cls(c) == 1u64) { i = i + 1u64 }
+    else { break }
+  }
+  if (i > e) { e } else { i }
+}
+
+// the end of the run of regular characters from p
+fun regEnd(b: &Bytes, p: U64, e: U64): U64 {
+  for (j in p until e) {
+    if (cls(at(b, j)) != 0u64) { return j }
+  }
+  e
+}
+
+// the end of a literal string starting at its '(' (s): after the balancing ')', or NONE
+fun strEnd(b: &Bytes, s: U64, e: U64): U64 {
+  if (s >= e) { return NONE }
+  var depth = 0u64
+  var i = s + 1u64
+  for (it in 0u64 until e - s) {
+    if (i >= e) { return NONE }
+    val c = at(b, i)
+    if (c == 92u64) { i = i +% 2u64 }
+    else {
+      if (c == 40u64) { depth = depth +% 1u64 }
+      else if (c == 41u64) {
+        if (depth == 0u64) { return i + 1u64 }
+        depth = depth - 1u64
+      }
+      i = i + 1u64
+    }
+  }
+  NONE
+}
+
+// the end of a hexadecimal string starting at its '<' (s): after the '>', or NONE
+fun hexEnd(b: &Bytes, s: U64, e: U64): U64 {
+  for (j in s until e) {
+    if (at(b, j) == 62u64) { return j + 1u64 }
+  }
+  NONE
+}
+
+// a token of regular characters [s, r): an integer, a real or a keyword
+fun classify(b: &Bytes, s: U64, r: U64, t: &mut Array<U64, 5>) {
+  t[T_S] = s
+  t[T_E] = r
+  t[T_V] = 0u64
+  t[T_NEG] = 0u64
+  var i = s
+  val c0 = at(b, s)
+  if (c0 == 43u64 || c0 == 45u64) {
+    if (c0 == 45u64) { t[T_NEG] = 1u64 }
+    i = s +% 1u64
+  }
+  var v = 0u64
+  var digits = 0u64
+  var dot = 0u64
+  var bad = false
+  for (j in i until r) {
+    val c = at(b, j)
+    if (isDigit(c)) {
+      digits = digits +% 1u64
+      if (dot == 0u64) { v = if (v < INT_CAP / 10u64) { v * 10u64 + (c - 48u64) } else { INT_CAP } }
+    } else if (c == 46u64 && dot == 0u64) { dot = 1u64 }
+    else { bad = true; break }
+  }
+  if (bad || digits == 0u64) { t[T_K] = K_KW; t[T_NEG] = 0u64; return }
+  t[T_V] = v
+  t[T_K] = if (dot == 0u64) { K_INT } else { K_REAL }
+}
+
+// the token at p (after whitespace and comments) into t; returns its end
+fun nextTok(b: &Bytes, p: U64, e0: U64, t: &mut Array<U64, 5>): U64 {
+  val e = minU(e0, b.len)
+  val s = skipWs(b, p, e)
+  t[T_S] = s
+  t[T_V] = 0u64
+  t[T_NEG] = 0u64
+  if (s >= e) { t[T_K] = K_EOF; t[T_E] = e; return e }
+  val c = at(b, s)
+  var k = K_BAD
+  var end = s + 1u64
+  if (c == 47u64) { k = K_NAME; end = regEnd(b, s + 1u64, e) }
+  else if (c == 40u64) {
+    val q = strEnd(b, s, e)
+    if (q == NONE) { k = K_BAD; end = e } else { k = K_STR; end = q }
+  }
+  else if (c == 60u64) {
+    if (at(b, s + 1u64) == 60u64 && s + 1u64 < e) { k = K_DOPEN; end = s + 2u64 }
+    else {
+      val q = hexEnd(b, s, e)
+      if (q == NONE) { k = K_BAD; end = e } else { k = K_HEX; end = q }
+    }
+  }
+  else if (c == 62u64) {
+    if (at(b, s + 1u64) == 62u64 && s + 1u64 < e) { k = K_DCLOSE; end = s + 2u64 } else { k = K_BAD }
+  }
+  else if (c == 91u64) { k = K_AOPEN }
+  else if (c == 93u64) { k = K_ACLOSE }
+  else if (c == 123u64 || c == 125u64) { k = K_BRACE }
+  else if (c == 41u64) { k = K_BAD }
+  else {
+    classify(b, s, regEnd(b, s, e), t)
+    return t[T_E]
+  }
+  t[T_K] = k
+  t[T_E] = end
+  end
+}
+
+// is [s, e) the bytes of lit?
+fun spanEq(b: &Bytes, s: U64, e: U64, lit: &Bytes): Bool {
+  if (e < s || e - s != lit.len || e > b.len) { return false }
+  for (j in 0u64 until lit.len) {
+    if (at(b, s + j) != lit[j].toU64()) { return false }
+  }
+  true
+}
+
+inline fun tokIs(b: &Bytes, t: &Array<U64, 5>, kind: U64, lit: &Bytes): Bool =
+  t[T_K] == kind && spanEq(b, t[T_S], t[T_E], lit)
+
+// a keyword token t that is exactly lit
+inline fun isKw(b: &Bytes, t: &Array<U64, 5>, lit: &Bytes): Bool = tokIs(b, t, K_KW, lit)
+
+// a name token t whose name (after '/') is lit
+inline fun isName(b: &Bytes, t: &Array<U64, 5>, lit: &Bytes): Bool =
+  t[T_K] == K_NAME && spanEq(b, t[T_S] +% 1u64, t[T_E], lit)
+
+inline fun isR(b: &Bytes, t: &Array<U64, 5>): Bool =
+  t[T_K] == K_KW && t[T_E] == t[T_S] +% 1u64 && at(b, t[T_S]) == 82u64
+
+// the end of the value at p (one object: a reference `n g R` is one value), or NONE
+fun skipValue(b: &Bytes, p: U64, e: U64): U64 {
+  var t = [0u64; 5]
+  val q = nextTok(b, p, e, t)
+  val k = t[T_K]
+  if (k == K_INT) {
+    if (t[T_NEG] != 0u64) { return q }
+    var u = [0u64; 5]
+    val q2 = nextTok(b, q, e, u)
+    if (u[T_K] != K_INT || u[T_NEG] != 0u64) { return q }
+    var w = [0u64; 5]
+    val q3 = nextTok(b, q2, e, w)
+    if (isR(b, w)) { return q3 }
+    return q
+  }
+  if (k == K_DOPEN || k == K_AOPEN) { return skipNested(b, q, e) }
+  if (k == K_EOF || k == K_DCLOSE || k == K_ACLOSE || k == K_BAD) { return NONE }
+  q
+}
+
+// past the close of a dictionary or array whose open ends at p: the end, or NONE.
+// Brackets of the two kinds count together (a mismatched close still closes).
+fun skipNested(b: &Bytes, p: U64, e: U64): U64 {
+  if (p >= e) { return NONE }
+  var depth = 1u64
+  var i = p
+  var t = [0u64; 5]
+  for (it in 0u64 until e - p) {
+    i = nextTok(b, i, e, t)
+    val k = t[T_K]
+    if (k == K_DOPEN || k == K_AOPEN) { depth = depth +% 1u64 }
+    else if (k == K_DCLOSE || k == K_ACLOSE) {
+      depth = depth -% 1u64
+      if (depth == 0u64) { return i }
+    }
+    else if (k == K_EOF || k == K_BAD) { return NONE }
+  }
+  NONE
+}
+
+// The value of key `key` in the dictionary at [vs, ve): (start, end) of the value, or
+// (NONE, NONE). The last entry wins when a key repeats? No: the first (as pdf.js).
+fun dictGet(b: &Bytes, vs: U64, ve: U64, key: &Bytes): (U64, U64) {
+  var t = [0u64; 5]
+  var p = nextTok(b, vs, ve, t)
+  if (t[T_K] != K_DOPEN || p > ve) { return (NONE, NONE) }
+  for (it in 0u64 until ve - p) {
+    p = nextTok(b, p, ve, t)
+    if (t[T_K] != K_NAME) { return (NONE, NONE) }
+    val m = spanEq(b, t[T_S] +% 1u64, t[T_E], key)
+    val s = skipWs(b, p, ve)
+    val q = skipValue(b, s, ve)
+    if (q == NONE) { return (NONE, NONE) }
+    if (m) { return (s, q) }
+    p = q
+  }
+  (NONE, NONE)
+}
+
+// the first token of the value [vs, ve)
+fun firstTok(b: &Bytes, vs: U64, ve: U64, t: &mut Array<U64, 5>): U64 = nextTok(b, vs, ve, t)
+
+// the object number of a reference value `n g R` at [vs, ve), or NONE
+fun refNum(b: &Bytes, vs: U64, ve: U64): U64 {
+  if (vs == NONE) { return NONE }
+  var t = [0u64; 5]
+  val q = nextTok(b, vs, ve, t)
+  if (t[T_K] != K_INT || t[T_NEG] != 0u64) { return NONE }
+  var u = [0u64; 5]
+  val q2 = nextTok(b, q, ve, u)
+  if (u[T_K] != K_INT || u[T_NEG] != 0u64) { return NONE }
+  var w = [0u64; 5]
+  nextTok(b, q2, ve, w)
+  if (isR(b, w)) { t[T_V] } else { NONE }
+}
+
+// a non-negative integer value at [vs, ve), or NONE
+fun intVal(b: &Bytes, vs: U64, ve: U64): U64 {
+  if (vs == NONE) { return NONE }
+  var t = [0u64; 5]
+  nextTok(b, vs, ve, t)
+  if (t[T_K] != K_INT || t[T_NEG] != 0u64) { NONE } else { t[T_V] }
+}
+
+// an integer value as (magnitude, negative), or (NONE, false)
+fun sintVal(b: &Bytes, vs: U64, ve: U64): (U64, Bool) {
+  if (vs == NONE) { return (NONE, false) }
+  var t = [0u64; 5]
+  nextTok(b, vs, ve, t)
+  if (t[T_K] != K_INT) { (NONE, false) } else { (t[T_V], t[T_NEG] != 0u64) }
+}
+
+// does the value [vs, ve) start with the token kind k?
+fun valKind(b: &Bytes, vs: U64, ve: U64): U64 {
+  if (vs == NONE) { return K_EOF }
+  var t = [0u64; 5]
+  nextTok(b, vs, ve, t)
+  t[T_K]
+}
+
+// is the value [vs, ve) the name lit?
+fun valIsName(b: &Bytes, vs: U64, ve: U64, lit: &Bytes): Bool {
+  if (vs == NONE) { return false }
+  var t = [0u64; 5]
+  nextTok(b, vs, ve, t)
+  isName(b, t, lit)
+}
+
+// ---------------------------------------------------------------- output helpers
+
+fun pushDec(o: &mut Buf<U8>, v: U64) {
+  var tmp = [0u8; 20]
+  var n = 0u64
+  var x = v
+  for (i in 0u64 until 20u64) {
+    tmp[19u64 - i] = (48u64 + x % 10u64).truncU8()
+    n = i + 1u64
+    x = x / 10u64
+    if (x == 0u64) { break }
+  }
+  for (i in 0u64 until 20u64) {
+    if (i < n) { o.push(tmp[((20u64 -% n) +% i) % 20u64]) }
+  }
+}
+
+fun pushLit(o: &mut Buf<U8>, lit: &Bytes) { o.append(lit) }
+
+fun pushRange(o: &mut Buf<U8>, b: &Bytes, s: U64, e: U64) {
+  if (s <= e && e <= b.len) { o.append(b.sub(s, e - s)) }
+}
+
+const HEXD: Array<U8, 16> = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70]
+
+fun pushHexByte(o: &mut Buf<U8>, v: U64) {
+  o.push(HEXD[(v >> 4) & 15u64])
+  o.push(HEXD[v & 15u64])
+}
+
+inline fun hexVal(c: U64): U64 =
+  if (c >= 48u64 && c <= 57u64) { c - 48u64 }
+  else if (c >= 65u64 && c <= 70u64) { c - 55u64 }
+  else if (c >= 97u64 && c <= 102u64) { c - 87u64 }
+  else { 16u64 }
+
+// ---------------------------------------------------------------- string values
+
+// the bytes of the literal string token [s, e) ('(' .. ')'), escapes resolved, appended
+// to o (§7.3.4.2: \n \r \t \b \f \( \) \\ \ddd, a backslash before an end of line joins
+// lines, and an unescaped CR or CRLF reads as LF)
+fun litBytes(o: &mut Buf<U8>, b: &Bytes, s: U64, e: U64) {
+  if (e < s +% 2u64 || e > b.len) { return }
+  val end = e - 1u64
+  var i = s + 1u64
+  for (it in 0u64 until e - s) {
+    if (i >= end) { break }
+    val c = at(b, i)
+    if (c == 92u64) {
+      val n = at(b, i +% 1u64)
+      if (i +% 1u64 >= end) { break }
+      if (n == 110u64) { o.push(10u8); i = i +% 2u64 }
+      else if (n == 114u64) { o.push(13u8); i = i +% 2u64 }
+      else if (n == 116u64) { o.push(9u8); i = i +% 2u64 }
+      else if (n == 98u64) { o.push(8u8); i = i +% 2u64 }
+      else if (n == 102u64) { o.push(12u8); i = i +% 2u64 }
+      else if (n == 13u64) { i = if (at(b, i +% 2u64) == 10u64) { i +% 3u64 } else { i +% 2u64 } }
+      else if (n == 10u64) { i = i +% 2u64 }
+      else if (n >= 48u64 && n <= 55u64) {
+        var v = 0u64
+        var j = i +% 1u64
+        for (q in 0u64 until 3u64) {
+          val c2 = at(b, j)
+          if (j < end && c2 >= 48u64 && c2 <= 55u64) { v = v * 8u64 + (c2 - 48u64); j = j +% 1u64 } else { break }
+        }
+        o.push((v & 255u64).truncU8())
+        i = j
+      }
+      else { o.push(n.truncU8()); i = i +% 2u64 }
+    } else if (c == 13u64) {
+      o.push(10u8)
+      i = if (at(b, i +% 1u64) == 10u64 && i +% 1u64 < end) { i +% 2u64 } else { i +% 1u64 }
+    } else { o.push(c.truncU8()); i = i +% 1u64 }
+  }
+}
+
+// the bytes of the hexadecimal string token [s, e) appended to o
+fun hexBytes(o: &mut Buf<U8>, b: &Bytes, s: U64, e: U64) {
+  var hi = 16u64
+  for (i in s +% 1u64 until minU(e, b.len)) {
+    val v = hexVal(at(b, i))
+    if (v < 16u64) {
+      if (hi == 16u64) { hi = v } else { o.push(((hi & 15u64) * 16u64 +% v).truncU8()); hi = 16u64 }
+    }
+  }
+  if (hi != 16u64) { o.push(((hi & 15u64) * 16u64).truncU8()) }
+}
+
+// the bytes of the string value at [vs, ve) (literal or hexadecimal); empty otherwise
+fun stringBytes(b: &Bytes, vs: U64, ve: U64): Bytes {
+  var o = Bytes()
+  if (vs == NONE) { return o }
+  var t = [0u64; 5]
+  nextTok(b, vs, ve, t)
+  if (t[T_K] == K_STR) { litBytes(o, b, t[T_S], t[T_E]) }
+  else if (t[T_K] == K_HEX) { hexBytes(o, b, t[T_S], t[T_E]) }
+  o
+}
+
+// x as a hexadecimal string token
+fun pushHexString(o: &mut Buf<U8>, x: &Bytes) {
+  o.push(60u8)
+  for (i in 0u64 until x.len) { pushHexByte(o, x[i].toU64()) }
+  o.push(62u8)
+}

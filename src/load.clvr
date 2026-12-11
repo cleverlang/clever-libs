@@ -1,0 +1,228 @@
+package pdf
+
+// Loading a document (doc.clvr's pieces in order) and flattening its page tree.
+
+// the offset of "%PDF-" in the first 1024 bytes of [s, e), or NONE
+fun findHeader(d: &Bytes, s: U64, e: U64): U64 {
+  val lim = minU(e, minU(d.len, s +% 1024u64))
+  if (lim < s +% 5u64) { return NONE }
+  for (i in s until lim - 4u64) {
+    if (at(d, i) == 37u64 && spanEq(d, i, i +% 5u64, b"%PDF-")) { return i }
+  }
+  NONE
+}
+
+// a new document for d[s, e): its index
+fun newDoc(ot: &Buf<U64>, dt: &mut Buf<U64>, s: U64, e: U64): U64 {
+  val k = dt.len / DW
+  for (i in 0u64 until DW) { dt.push(0u64) }
+  dset(dt, k, D_BASE, ocount(ot))
+  dset(dt, k, D_START, s)
+  dset(dt, k, D_END, e)
+  dset(dt, k, D_TRS, NONE)
+  dset(dt, k, D_TRE, NONE)
+  dset(dt, k, D_ENCNUM, NONE)
+  dset(dt, k, D_HDR, s)
+  k
+}
+
+// the tables for a run: document 0 (the pseudo-document of synthesized objects) and
+// global id 0 (never an object)
+fun initTables(ot: &mut Buf<U64>, dt: &mut Buf<U64>) {
+  val k = newDoc(ot, dt, 0u64, 0u64)
+  newEntry(ot, 0u64)
+}
+
+// the trailer's /Root of document k: the catalog's global id, or NONE
+fun rootOf(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64): U64 {
+  val (rs, re) = dictGet(d, dg(dt, k, D_TRS), dg(dt, k, D_TRE), b"Root")
+  val g = refTarget(d, ot, dt, k, rs, re)
+  if (g == NONE || valKind(d, og(ot, g, O_A), og(ot, g, O_B)) != K_DOPEN) { NONE } else { g }
+}
+
+// Load d[s, e) as a new document (password pw): its index, or an error (perr)
+fun loadDoc(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &mut Buf<U64>, s: U64, e: U64, pw: &Bytes): U64 {
+  if (s > e || e > d.len) { return perr(ERR_ARGUMENT) }
+  val k = newDoc(ot, dt, s, e)
+  val h = findHeader(d, s, e)
+  if (h != NONE) {
+    dset(dt, k, D_HDR, h)
+    val c1 = at(d, h +% 5u64)
+    val c3 = at(d, h +% 7u64)
+    if (isDigit(c1) && isDigit(c3)) { dset(dt, k, D_VER, (c1 - 48u64) * 10u64 + (c3 - 48u64)) }
+  }
+  val base = dg(dt, k, D_BASE)
+  var scan = parseXrefChain(d, ot, dt, k) != 0u64 || dg(dt, k, D_TRS) == NONE
+  if (!scan) {
+    val (rs, re) = dictGet(d, dg(dt, k, D_TRS), dg(dt, k, D_TRE), b"Root")
+    if (rs == NONE) { scan = true }
+  }
+  if (!scan) {
+    for (n in 0u64 until dg(dt, k, D_SIZE)) {
+      val g = base +% n
+      if (ostate(ot, g) == S_XOFF) {
+        val off = og(ot, g, O_A)
+        if (!locateAt(d, ot, dt, k, g, s +% off, n)) {
+          if (!locateAt(d, ot, dt, k, g, h +% off, n)) { scan = true; break }
+        }
+      }
+    }
+  }
+  if (scan) {
+    val r = recover(d, ot, dt, k)
+    if (r != 0u64) { return perr(if (h == NONE) { ERR_PDF_HEADER } else { r }) }
+  }
+  // decryption, before object streams (their data is encrypted as a whole)
+  val ce = setupCrypt(d, ot, dt, k, pw)
+  if (ce != 0u64) { return perr(ce) }
+  if (dg(dt, k, D_CRYPT) != CM_NONE || dg(dt, k, D_STRM) != CM_NONE) {
+    val fk = fileKey(d, dt, k)
+    for (n in 0u64 until dg(dt, k, D_SIZE)) { decryptObject(d, ot, dt, k, base +% n, fk) }
+  }
+  // object streams
+  val recovered = dg(dt, k, D_RECOVERED) != 0u64
+  for (n in 0u64 until dg(dt, k, D_SIZE)) {
+    val g = base +% n
+    if (ostate(ot, g) == S_XSTM) {
+      val sg = gidOf(dt, k, og(ot, g, O_A))
+      if (sg != NONE) { expandObjStm(d, ot, dt, k, sg, recovered) }
+    } else if (recovered && ostate(ot, g) == S_OK && oflag(ot, g, F_STREAM)) {
+      val (ts, te) = dictGet(d, og(ot, g, O_A), og(ot, g, O_B), b"Type")
+      if (valIsName(d, ts, te, b"ObjStm")) { expandObjStm(d, ot, dt, k, g, true) }
+    }
+  }
+  for (n in 0u64 until dg(dt, k, D_SIZE)) {
+    val g = base +% n
+    val st = ostate(ot, g)
+    if (st == S_XSTM || st == S_XOFF) { osetState(ot, g, S_BAD) }
+    if (st == S_OK) { osetFlag(ot, g, F_PLAIN) }
+  }
+  if (recovered && rootOf(d, ot, dt, k) == NONE) {
+    // the catalog of a recovered file may be in an object stream
+    for (n in 0u64 until dg(dt, k, D_SIZE)) {
+      val g = base +% n
+      if (ostate(ot, g) == S_OK) {
+        val (ys, ye) = dictGet(d, og(ot, g, O_A), og(ot, g, O_B), b"Type")
+        if (valIsName(d, ys, ye, b"Catalog")) { synthTrailer(d, dt, k, n) }
+      }
+    }
+  }
+  if (rootOf(d, ot, dt, k) == NONE) { return perr(ERR_PDF_ROOT) }
+  k
+}
+
+// ---------------------------------------------------------------- the page tree
+
+// pages: PGW slots per page: its global id, then the effective (own or inherited) value
+// spans of /Resources, /MediaBox, /CropBox and /Rotate (NONE when absent)
+const PGW: U64 = 10u64
+const PG_GID: U64 = 0u64
+const PG_DOC: U64 = 1u64
+const PG_RES: U64 = 2u64
+const PG_MB: U64 = 4u64
+const PG_CB: U64 = 6u64
+const PG_ROT: U64 = 8u64
+
+const PAGE_DEPTH: U64 = 256u64
+
+inline fun bg(b: &Buf<U64>, i: U64): U64 = if (i < b.len) { b[i] } else { 0u64 }
+inline fun bset(b: &mut Buf<U64>, i: U64, v: U64) { if (i < b.len) { b[i] = v } }
+
+// frame slots: node gid, kids cursor, kids end, then the 8 inherited spans
+const FRW: U64 = 11u64
+
+// the four inheritable attributes of node g over `inh` (8 spans)
+fun inheritFrom(d: &Bytes, ot: &Buf<U64>, g: U64, inh: &mut Array<U64, 8>) {
+  val vs = og(ot, g, O_A)
+  val ve = og(ot, g, O_B)
+  val (a, b) = dictGet(d, vs, ve, b"Resources")
+  if (a != NONE) { inh[0] = a; inh[1] = b }
+  val (c, e) = dictGet(d, vs, ve, b"MediaBox")
+  if (c != NONE) { inh[2] = c; inh[3] = e }
+  val (f, h) = dictGet(d, vs, ve, b"CropBox")
+  if (f != NONE) { inh[4] = f; inh[5] = h }
+  val (i, j) = dictGet(d, vs, ve, b"Rotate")
+  if (i != NONE) { inh[6] = i; inh[7] = j }
+}
+
+// is object g a page tree node (it has /Kids, or /Type /Pages)?
+fun isPagesNode(d: &Bytes, ot: &Buf<U64>, g: U64): Bool {
+  val vs = og(ot, g, O_A)
+  val ve = og(ot, g, O_B)
+  val (ts, te) = dictGet(d, vs, ve, b"Type")
+  if (valIsName(d, ts, te, b"Pages")) { return true }
+  if (valIsName(d, ts, te, b"Page")) { return false }
+  val (ks, ke) = dictGet(d, vs, ve, b"Kids")
+  ks != NONE
+}
+
+// Append document k's pages, in order, to pages; mark its tree nodes in `nodes` (global
+// ids). 0, or ERR_PDF_PAGES.
+fun collectPages(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, pages: &mut Buf<U64>, nodes: &mut Buf<U64>): U64 {
+  val cat = rootOf(d, ot, dt, k)
+  if (cat == NONE) { return ERR_PDF_ROOT }
+  val (ps, pe) = dictGet(d, og(ot, cat, O_A), og(ot, cat, O_B), b"Pages")
+  val root = refTarget(d, ot, dt, k, ps, pe)
+  if (root == NONE) { return ERR_PDF_PAGES }
+  var seen = Bytes.zeros(ocount(ot))
+  var stack = Buf<U64>()
+  var inh = [NONE; 8]
+  // a root that is itself a page (seen in broken files)
+  if (!isPagesNode(d, ot, root)) {
+    inheritFrom(d, ot, root, inh)
+    pushPage(pages, root, k, inh)
+    return 0u64
+  }
+  if (!pushFrame(d, ot, dt, root, inh, stack)) { return ERR_PDF_PAGES }
+  if (root < seen.len) { seen[root] = 1u8 }
+  nodes.push(root)
+  for (it in 0u64 until OBJ_LIMIT * 2u64) {
+    if (stack.len < FRW) { break }
+    val top = stack.len - FRW
+    val node = bg(stack, top)
+    val cur = bg(stack, top + 1u64)
+    val kend = bg(stack, top + 2u64)
+    val s = skipWs(d, cur, kend)
+    val e = skipValue(d, s, kend)
+    if (e == NONE) { stack.truncate(top) }
+    else {
+      bset(stack, top + 1u64, e)
+      val kid = refTarget(d, ot, dt, og(ot, node, O_DOC), s, e)
+      if (kid != NONE && kid < seen.len && seen[kid] == 0u8 && valKind(d, og(ot, kid, O_A), og(ot, kid, O_B)) == K_DOPEN) {
+        seen[kid] = 1u8
+        for (j in 0u64 until 8u64) { inh[j] = bg(stack, top + 3u64 + j) }
+        if (isPagesNode(d, ot, kid)) {
+          if (stack.len / FRW >= PAGE_DEPTH) { return ERR_PDF_PAGES }
+          pushFrame(d, ot, dt, kid, inh, stack)
+          nodes.push(kid)
+        } else {
+          inheritFrom(d, ot, kid, inh)
+          pushPage(pages, kid, k, inh)
+        }
+      }
+    }
+  }
+  0u64
+}
+
+fun pushPage(pages: &mut Buf<U64>, g: U64, k: U64, inh: &Array<U64, 8>) {
+  pages.push(g)
+  pages.push(k)
+  for (j in 0u64 until 8u64) { pages.push(inh[j]) }
+}
+
+// a frame for tree node g with the attributes inherited so far: false without /Kids
+fun pushFrame(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, g: U64, inh0: &Array<U64, 8>, stack: &mut Buf<U64>): Bool {
+  var inh = [NONE; 8]
+  for (j in 0u64 until 8u64) { inh[j] = inh0[j] }
+  inheritFrom(d, ot, g, inh)
+  val (ks, ke) = objGet(d, ot, dt, g, b"Kids")
+  if (ks == NONE || valKind(d, ks, ke) != K_AOPEN) { return false }
+  var t = [0u64; 5]
+  val q = nextTok(d, ks, ke, t)
+  stack.push(g)
+  stack.push(q)
+  stack.push(ke)
+  for (j in 0u64 until 8u64) { stack.push(inh[j]) }
+  true
+}

@@ -1,0 +1,69 @@
+package pdf
+
+// The exports. Every export takes the PDF bytes (and a password: empty for none; an
+// encrypted file whose user password is empty opens without one) and returns Bytes: a
+// PDF, JSON, or raw data; or an error as "!<code> <reason>" (pdferr.clvr). pdf_page_count
+// returns a count, or an error in errors.clvr's encoding (clever_png_is_error).
+//
+// Write flags: 1 object streams + cross-reference stream, 2 Flate-compress unfiltered
+// streams, 4 strip metadata (/Info and the catalog's XMP), 8 keep the catalog's other
+// entries when pages are selected (outlines, names, forms ...).
+
+@noabort
+export fun pdf_page_count(src: &Bytes, password: &Bytes): U64 = pageCount(src, password)
+
+@noabort
+export fun pdf_info(src: &Bytes, password: &Bytes): Bytes = infoJson(src, password)
+
+@noabort
+export fun pdf_fonts(src: &Bytes, password: &Bytes): Bytes = fontsJson(src, password)
+
+@noabort
+export fun pdf_attachments(src: &Bytes, password: &Bytes): Bytes = attachmentsJson(src, password)
+
+@noabort
+export fun pdf_attachment(src: &Bytes, password: &Bytes, index: U32): Bytes = attachmentData(src, password, index.toU64())
+
+@noabort
+export fun pdf_xmp(src: &Bytes, password: &Bytes): Bytes = xmpData(src, password)
+
+// load and save: every object reachable from the catalog, renumbered; decrypted when the
+// input is encrypted (the password opens it)
+@noabort
+export fun pdf_rewrite(src: &Bytes, password: &Bytes, flags: U32): Bytes {
+  var lens = Bytes()
+  if (src.len > 0xFFFFFFFFu64) { return errBytes(ERR_PDF_LIMIT) }
+  lens.pushLe32(src.len.truncU32())
+  val e = Bytes()
+  runWrite(src, lens, password, e, flags.toU64(), true, false, e, e, 0u32, e)
+}
+
+// A new document of pages of one or more documents: srcs is the documents' bytes
+// concatenated, lens their lengths (U32 little-endian each), spec the pages as
+// (document from 1, page from 0, extra rotation in degrees) U32 little-endian triples.
+// Merge, split, select, reorder, delete, duplicate and rotate are all this.
+@noabort
+export fun pdf_assemble(srcs: &Bytes, lens: &Bytes, spec: &Bytes, password: &Bytes, flags: U32): Bytes {
+  val e = Bytes()
+  runWrite(srcs, lens, password, spec, flags.toU64(), false, false, e, e, 0u32, e)
+}
+
+// load and save encrypted with AES-256 (V5 R6): user and owner passwords, permission
+// bits p (/P as an unsigned 32-bit value, e.g. 0xFFFFFFFC for everything), and at
+// least 32 bytes of the caller's randomness (seed)
+@noabort
+export fun pdf_encrypt(src: &Bytes, password: &Bytes, user_password: &Bytes, owner_password: &Bytes,
+    p: U32, seed: &Bytes, flags: U32): Bytes {
+  if (seed.len < 32u64) { return errBytes(ERR_PDF_ARGUMENT) }
+  var lens = Bytes()
+  if (src.len > 0xFFFFFFFFu64) { return errBytes(ERR_PDF_LIMIT) }
+  lens.pushLe32(src.len.truncU32())
+  val e = Bytes()
+  runWrite(src, lens, password, e, flags.toU64(), true, true, user_password, owner_password, p, seed)
+}
+
+@noabort
+export fun pdf_is_error(r: U64): Bool = isError(r)
+
+@noabort
+export fun pdf_error_code(r: U64): U64 = errorCode(r)

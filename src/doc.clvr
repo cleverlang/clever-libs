@@ -1,0 +1,710 @@
+package pdf
+
+// Documents: the object table, cross-reference data and object location.
+//
+// All bytes live in one growable buffer `d`: the input documents first, then whatever
+// loading and editing produce (decoded object streams, decrypted objects, synthesized
+// dictionaries). An object is a span [vs, ve) of d (its value) and, for a stream, a data
+// span [ds, ds + dl).
+//
+// Objects of every loaded document share one table `ot` (OW U64 slots per entry), indexed
+// by a global id: document k's object n is base_k + n (n < size_k). `dt` holds DW slots
+// per document. Document 0 is a pseudo-document with base 0: synthesized objects that
+// refer to global ids directly belong to it.
+//
+// Loading (loadDoc): the header; the cross-reference chain from startxref (classic tables
+// and trailers, cross-reference streams, hybrid /XRefStm, /Prev chains: the newest entry
+// for a number wins); every in-use entry located (`n g obj` at its offset, its value
+// skipped, a stream's data from /Length, direct or indirect, or by searching endstream);
+// when the chain is unusable or offsets are wrong, a recovery scan for `n g obj` over
+// the whole file (the last definition of a number wins) and for a trailer or catalog;
+// then decryption (crypt.clvr) and the object streams, decoded and appended to d.
+
+const OW: U64 = 8u64
+const O_ST: U64 = 0u64     // state (low 4 bits) and flags
+const O_A: U64 = 1u64      // value start; before location: xref offset or object stream number
+const O_B: U64 = 2u64      // value end; before location: index in the object stream
+const O_DS: U64 = 3u64     // stream data start
+const O_DL: U64 = 4u64     // stream data length
+const O_DOC: U64 = 5u64    // the document (refs inside resolve against its base)
+const O_GEN: U64 = 6u64    // generation
+const O_NEW: U64 = 7u64    // the object number in the output being written (0: none)
+
+const S_NONE: U64 = 0u64   // no entry: a reference to it is null
+const S_FREE: U64 = 1u64   // free in the newest cross-reference section
+const S_XOFF: U64 = 2u64   // in use at offset O_A, not located yet
+const S_XSTM: U64 = 3u64   // in object stream O_A at index O_B, not located yet
+const S_OK: U64 = 4u64     // located
+const S_BAD: U64 = 5u64    // could not be located: null
+
+const F_STREAM: U64 = 0x10u64
+const F_SYNTH: U64 = 0x20u64     // refs inside may name any global id of its document's base
+const F_DROP: U64 = 0x40u64      // the writer writes references to it as null
+const F_EXPANDED: U64 = 0x80u64  // an object stream whose objects are located
+const F_PLAIN: U64 = 0x100u64    // decrypted (or never encrypted)
+
+const DW: U64 = 16u64
+const D_BASE: U64 = 0u64
+const D_SIZE: U64 = 1u64
+const D_START: U64 = 2u64
+const D_END: U64 = 3u64
+const D_TRS: U64 = 4u64      // trailer dictionary span
+const D_TRE: U64 = 5u64
+const D_HDR: U64 = 6u64      // offset of %PDF- (or D_START)
+const D_VER: U64 = 7u64      // header version x 10 (17 for 1.7)
+const D_CRYPT: U64 = 8u64    // 0 none, 1 RC4, 2 AESV2, 3 AESV3 (strings and streams), see crypt.clvr
+const D_KEYAT: U64 = 9u64    // the file key: offset in d and length
+const D_KEYLEN: U64 = 10u64
+const D_ENCNUM: U64 = 11u64  // the encryption dictionary's object number (NONE: direct)
+const D_CFLAGS: U64 = 12u64  // crypt.clvr's CF_ flags
+const D_STRM: U64 = 13u64    // stream crypt method (as D_CRYPT) when it differs from strings'
+const D_RECOVERED: U64 = 14u64
+
+const OBJ_LIMIT: U64 = 0x200000u64        // objects per document and in all
+const SIZE_CAP: U64 = 0x7FFFFFFFu64        // bytes in d
+
+inline fun og(ot: &Buf<U64>, g: U64, f: U64): U64 {
+  val i = g *% OW +% f
+  if (i < ot.len) { ot[i] } else { 0u64 }
+}
+inline fun oset(ot: &mut Buf<U64>, g: U64, f: U64, v: U64) {
+  val i = g *% OW +% f
+  if (i < ot.len) { ot[i] = v }
+}
+inline fun ostate(ot: &Buf<U64>, g: U64): U64 = og(ot, g, O_ST) & 15u64
+inline fun osetState(ot: &mut Buf<U64>, g: U64, s: U64) { oset(ot, g, O_ST, (og(ot, g, O_ST) & 0xFFFFFFF0u64) | s) }
+inline fun oflag(ot: &Buf<U64>, g: U64, f: U64): Bool = (og(ot, g, O_ST) & f) != 0u64
+inline fun osetFlag(ot: &mut Buf<U64>, g: U64, f: U64) { oset(ot, g, O_ST, og(ot, g, O_ST) | f) }
+inline fun oclearFlag(ot: &mut Buf<U64>, g: U64, f: U64) { oset(ot, g, O_ST, og(ot, g, O_ST) & ~f) }
+inline fun ocount(ot: &Buf<U64>): U64 = ot.len / OW
+
+inline fun dg(dt: &Buf<U64>, k: U64, f: U64): U64 {
+  val i = k *% DW +% f
+  if (i < dt.len) { dt[i] } else { 0u64 }
+}
+inline fun dset(dt: &mut Buf<U64>, k: U64, f: U64, v: U64) {
+  val i = k *% DW +% f
+  if (i < dt.len) { dt[i] = v }
+}
+
+// a new entry (state S_NONE) of document k; its global id
+fun newEntry(ot: &mut Buf<U64>, k: U64): U64 {
+  val g = ocount(ot)
+  for (f in 0u64 until OW) { ot.push(0u64) }
+  oset(ot, g, O_DOC, k)
+  g
+}
+
+// grow document k (the last one) to n objects; false past OBJ_LIMIT
+fun ensureSize(ot: &mut Buf<U64>, dt: &mut Buf<U64>, k: U64, n: U64): Bool {
+  val size = dg(dt, k, D_SIZE)
+  if (n <= size) { return true }
+  if (n > OBJ_LIMIT || ocount(ot) +% (n - size) > OBJ_LIMIT) { return false }
+  if (dg(dt, k, D_BASE) +% size != ocount(ot)) { return false }
+  for (i in size until n) { newEntry(ot, k) }
+  dset(dt, k, D_SIZE, n)
+  true
+}
+
+// the global id of document k's object n, or NONE
+inline fun gidOf(dt: &Buf<U64>, k: U64, n: U64): U64 =
+  if (n < dg(dt, k, D_SIZE)) { dg(dt, k, D_BASE) +% n } else { NONE }
+
+// ---------------------------------------------------------------- object headers
+
+// `n g obj` at p: (value start, gen) or (NONE, 0) when p does not hold object n's header
+// (n = NONE accepts any number)
+fun objHeader(d: &Bytes, p: U64, e: U64, n: U64): (U64, U64, U64) {
+  var t = [0u64; 5]
+  val q = nextTok(d, p, e, t)
+  if (t[T_K] != K_INT || t[T_NEG] != 0u64) { return (NONE, 0u64, 0u64) }
+  val num = t[T_V]
+  if (n != NONE && num != n) { return (NONE, 0u64, 0u64) }
+  val q2 = nextTok(d, q, e, t)
+  if (t[T_K] != K_INT || t[T_NEG] != 0u64) { return (NONE, 0u64, 0u64) }
+  val gen = t[T_V]
+  val q3 = nextTok(d, q2, e, t)
+  if (!isKw(d, t, b"obj")) { return (NONE, 0u64, 0u64) }
+  (skipWs(d, q3, e), gen, num)
+}
+
+// the data of a stream whose `stream` keyword ends at q: the data start (past CRLF or LF)
+fun streamDataStart(d: &Bytes, q: U64): U64 {
+  val c = at(d, q)
+  if (c == 13u64) { if (at(d, q +% 1u64) == 10u64) { q +% 2u64 } else { q +% 1u64 } }
+  else if (c == 10u64) { q +% 1u64 }
+  else { q }
+}
+
+// the first `endstream` at or after p (below e): its offset, or NONE
+fun findEndstream(d: &Bytes, p: U64, e: U64): U64 {
+  val ee = minU(e, d.len)
+  if (p >= ee || ee - p < 9u64) { return NONE }
+  for (i in p until ee - 8u64) {
+    if (at(d, i) == 101u64 && at(d, i +% 1u64) == 110u64 && at(d, i +% 2u64) == 100u64 && at(d, i +% 3u64) == 115u64
+        && spanEq(d, i, i +% 9u64, b"endstream")) { return i }
+  }
+  NONE
+}
+
+// the data length of a stream from ds to the endstream at es: without the EOL before it
+fun dataLenTo(d: &Bytes, ds: U64, es: U64): U64 {
+  if (es <= ds) { return 0u64 }
+  var n = es - ds
+  if (n >= 1u64 && at(d, ds +% n -% 1u64) == 10u64) { n = n - 1u64 }
+  if (n >= 1u64 && at(d, ds +% n -% 1u64) == 13u64) { n = n - 1u64 }
+  n
+}
+
+// Is there `endstream` (after optional whitespace) at p?
+fun endstreamAt(d: &Bytes, p: U64, e: U64): Bool {
+  val s = skipWs(d, p, e)
+  spanEq(d, s, minU(s +% 9u64, e), b"endstream")
+}
+
+// ---------------------------------------------------------------- locating objects
+
+// The /Length of the stream dictionary [vs, ve) of document k: a direct integer, or an
+// indirect one at a classic offset (located here without recursion), or NONE.
+fun streamLength(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, vs: U64, ve: U64): U64 {
+  val (ls, le) = dictGet(d, vs, ve, b"Length")
+  if (ls == NONE) { return NONE }
+  val v = intVal(d, ls, le)
+  val r = refNum(d, ls, le)
+  if (r == NONE) { return v }
+  val g = gidOf(dt, k, r)
+  if (g == NONE) { return NONE }
+  val st = ostate(ot, g)
+  if (st == S_OK) { return intVal(d, og(ot, g, O_A), og(ot, g, O_B)) }
+  if (st != S_XOFF) { return NONE }
+  val e = dg(dt, k, D_END)
+  val p = dg(dt, k, D_START) +% og(ot, g, O_A)
+  val (s, gen, num) = objHeader(d, p, e, r)
+  if (s == NONE) { return NONE }
+  intVal(d, s, skipValue(d, s, e))
+}
+
+// Locate document k's object g at absolute offset p: true when `n g obj` is there.
+fun locateAt(d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, k: U64, g: U64, p: U64, n: U64): Bool {
+  val e = dg(dt, k, D_END)
+  val (vs, gen, num) = objHeader(d, p, e, n)
+  if (vs == NONE) { return false }
+  val ve = skipValue(d, vs, e)
+  if (ve == NONE) { return false }
+  var t = [0u64; 5]
+  val q = nextTok(d, ve, e, t)
+  oset(ot, g, O_A, vs)
+  oset(ot, g, O_B, ve)
+  oset(ot, g, O_GEN, gen)
+  oset(ot, g, O_DS, 0u64)
+  oset(ot, g, O_DL, 0u64)
+  oclearFlag(ot, g, F_STREAM)
+  if (isKw(d, t, b"stream") && valKind(d, vs, ve) == K_DOPEN) {
+    val ds = streamDataStart(d, q)
+    val len = streamLength(d, ot, dt, k, vs, ve)
+    var dl = NONE
+    if (len != NONE && ds <= e && len <= e - ds && endstreamAt(d, ds + len, e)) { dl = len }
+    else {
+      val es = findEndstream(d, ds, e)
+      if (es == NONE) { return false }
+      dl = dataLenTo(d, ds, es)
+    }
+    oset(ot, g, O_DS, ds)
+    oset(ot, g, O_DL, dl)
+    osetFlag(ot, g, F_STREAM)
+  }
+  osetState(ot, g, S_OK)
+  true
+}
+
+// ---------------------------------------------------------------- cross-reference data
+
+// set an entry of document k unless a newer section set it
+fun xrefSet(ot: &mut Buf<U64>, dt: &mut Buf<U64>, k: U64, n: U64, st: U64, a: U64, b: U64): Bool {
+  if (n >= OBJ_LIMIT) { return false }
+  if (!ensureSize(ot, dt, k, n +% 1u64)) { return false }
+  val g = gidOf(dt, k, n)
+  if (g == NONE) { return false }
+  if (ostate(ot, g) != S_NONE) { return true }
+  osetState(ot, g, st)
+  oset(ot, g, O_A, a)
+  oset(ot, g, O_B, b)
+  true
+}
+
+// a classic table whose `xref` keyword ends at p; the trailer dictionary's span, or NONE
+fun parseTable(d: &Bytes, ot: &mut Buf<U64>, dt: &mut Buf<U64>, k: U64, p: U64): (U64, U64) {
+  val e = dg(dt, k, D_END)
+  var q = p
+  var t = [0u64; 5]
+  if (p >= e) { return (NONE, NONE) }
+  for (it in 0u64 until e - p) {
+    q = nextTok(d, q, e, t)
+    if (isKw(d, t, b"trailer")) {
+      val s = skipWs(d, q, e)
+      val ve = skipValue(d, s, e)
+      if (ve == NONE || valKind(d, s, ve) != K_DOPEN) { return (NONE, NONE) }
+      return (s, ve)
+    }
+    if (t[T_K] != K_INT) { return (NONE, NONE) }
+    val first = t[T_V]
+    q = nextTok(d, q, e, t)
+    if (t[T_K] != K_INT) { return (NONE, NONE) }
+    val count = t[T_V]
+    // each entry takes at least 18 bytes ("o g n" with separators): a bound on garbage counts
+    if (count > (e - minU(q, e)) / 5u64 + 1u64 || first >= OBJ_LIMIT || count > OBJ_LIMIT) { return (NONE, NONE) }
+    for (j in 0u64 until count) {
+      q = nextTok(d, q, e, t)
+      if (t[T_K] != K_INT) { return (NONE, NONE) }
+      val off = t[T_V]
+      q = nextTok(d, q, e, t)
+      if (t[T_K] != K_INT) { return (NONE, NONE) }
+      val gen = t[T_V]
+      q = nextTok(d, q, e, t)
+      val n = first + j
+      if (isKw(d, t, b"n")) {
+        if (n != 0u64) {
+          val st = if (off == 0u64) { S_FREE } else { S_XOFF }
+          if (!xrefSet(ot, dt, k, n, st, off, gen)) { return (NONE, NONE) }
+        }
+      } else if (isKw(d, t, b"f")) {
+        if (n != 0u64 && !xrefSet(ot, dt, k, n, S_FREE, 0u64, 0u64)) { return (NONE, NONE) }
+      } else { return (NONE, NONE) }
+    }
+  }
+  (NONE, NONE)
+}
+
+// a big-endian field of w bytes at x[p..]
+fun beField(x: &Bytes, p: U64, w: U64): U64 {
+  var v = 0u64
+  for (i in 0u64 until 8u64) {
+    if (i < w) { v = (v << 8) | at(x, p +% i) }
+  }
+  v
+}
+
+// the i-th integer element of the array value [vs, ve), or NONE
+fun arrInt(d: &Bytes, vs: U64, ve: U64, i: U64): U64 {
+  var t = [0u64; 5]
+  var q = nextTok(d, vs, ve, t)
+  if (t[T_K] != K_AOPEN) { return NONE }
+  for (j in 0u64 until 64u64) {
+    val s = skipWs(d, q, ve)
+    val e = skipValue(d, s, ve)
+    if (e == NONE) { return NONE }
+    if (j == i) { return intVal(d, s, e) }
+    q = e
+  }
+  NONE
+}
+
+// A cross-reference stream object at p (absolute): its entries set; the dictionary's span
+fun parseXrefStream(d: &Bytes, ot: &mut Buf<U64>, dt: &mut Buf<U64>, k: U64, p: U64): (U64, U64) {
+  val e = dg(dt, k, D_END)
+  val (vs, gen, num) = objHeader(d, p, e, NONE)
+  if (vs == NONE) { return (NONE, NONE) }
+  val ve = skipValue(d, vs, e)
+  if (ve == NONE || valKind(d, vs, ve) != K_DOPEN) { return (NONE, NONE) }
+  val (ts, te) = dictGet(d, vs, ve, b"Type")
+  if (!valIsName(d, ts, te, b"XRef")) { return (NONE, NONE) }
+  var t = [0u64; 5]
+  val q = nextTok(d, ve, e, t)
+  if (!isKw(d, t, b"stream")) { return (NONE, NONE) }
+  val ds = streamDataStart(d, q)
+  val (ls, le) = dictGet(d, vs, ve, b"Length")
+  val len0 = intVal(d, ls, le)
+  var dl = 0u64
+  if (len0 != NONE && ds <= e && len0 <= e - ds) { dl = len0 }
+  else {
+    val es = findEndstream(d, ds, e)
+    if (es == NONE) { return (NONE, NONE) }
+    dl = dataLenTo(d, ds, es)
+  }
+  val (x, err) = decodeFiltered(d, vs, ve, ds, ds +% dl)
+  if (err != 0u64) { return (NONE, NONE) }
+  val (ws, we) = dictGet(d, vs, ve, b"W")
+  val w0 = arrInt(d, ws, we, 0u64)
+  val w1 = arrInt(d, ws, we, 1u64)
+  val w2 = arrInt(d, ws, we, 2u64)
+  if (w0 > 8u64 || w1 > 8u64 || w2 > 8u64) { return (NONE, NONE) }
+  val wsum = w0 + w1 + w2
+  if (wsum == 0u64) { return (NONE, NONE) }
+  val (ss, se) = dictGet(d, vs, ve, b"Size")
+  val size = intVal(d, ss, se)
+  val (ixs, ixe) = dictGet(d, vs, ve, b"Index")
+  var pos = 0u64
+  for (sec in 0u64 until 1024u64) {
+    var first = 0u64
+    var count = 0u64
+    if (ixs == NONE) {
+      if (sec > 0u64 || size == NONE) { break }
+      count = size
+    } else {
+      first = arrInt(d, ixs, ixe, 2u64 * sec)
+      count = arrInt(d, ixs, ixe, 2u64 * sec + 1u64)
+      if (first == NONE || count == NONE) { break }
+    }
+    if (first >= OBJ_LIMIT || count > OBJ_LIMIT) { return (NONE, NONE) }
+    for (j in 0u64 until count) {
+      if (pos +% wsum > x.len) { break }
+      val ty = if (w0 == 0u64) { 1u64 } else { beField(x, pos, w0) }
+      val f2 = beField(x, pos +% w0, w1)
+      val f3 = beField(x, pos +% w0 +% w1, w2)
+      pos = pos +% wsum
+      val n = first + j
+      if (n != 0u64) {
+        var ok = true
+        if (ty == 0u64) { ok = xrefSet(ot, dt, k, n, S_FREE, 0u64, 0u64) }
+        else if (ty == 1u64) { ok = xrefSet(ot, dt, k, n, if (f2 == 0u64) { S_FREE } else { S_XOFF }, f2, f3) }
+        else if (ty == 2u64) { ok = xrefSet(ot, dt, k, n, S_XSTM, f2, f3) }
+        if (!ok) { return (NONE, NONE) }
+      }
+    }
+  }
+  (vs, ve)
+}
+
+// the offset after the last `startxref` in [s, e), or NONE
+fun findStartxref(d: &Bytes, s: U64, e: U64): U64 {
+  val ee = minU(e, d.len)
+  if (ee < s +% 9u64) { return NONE }
+  val lo = if (ee - s > 4096u64) { ee - 4096u64 } else { s }
+  for (j in 0u64 until ee - 8u64 - lo) {
+    val i = ee - 9u64 - j
+    if (i < lo) { break }
+    if (at(d, i) == 115u64 && spanEq(d, i, i +% 9u64, b"startxref")) {
+      var t = [0u64; 5]
+      nextTok(d, i +% 9u64, ee, t)
+      if (t[T_K] == K_INT && t[T_NEG] == 0u64) { return t[T_V] }
+      return NONE
+    }
+  }
+  NONE
+}
+
+// The chain from startxref: 0, or an error (the caller then scans)
+fun parseXrefChain(d: &Bytes, ot: &mut Buf<U64>, dt: &mut Buf<U64>, k: U64): U64 {
+  val s = dg(dt, k, D_START)
+  val e = dg(dt, k, D_END)
+  var off = findStartxref(d, s, e)
+  if (off == NONE) { return ERR_PDF_XREF }
+  var seen = Buf<U64>()
+  for (sec in 0u64 until 64u64) {
+    if (off == NONE) { break }
+    for (j in 0u64 until seen.len) { if (seen[j] == off) { return 0u64 } }
+    seen.push(off)
+    // offsets count from the file's start, or (files with bytes before %PDF-) from the header
+    var p = s +% off
+    var t = [0u64; 5]
+    if (p >= e) { p = dg(dt, k, D_HDR) +% off }
+    if (p >= e) { return if (sec == 0u64) { ERR_PDF_XREF } else { 0u64 } }
+    var q = nextTok(d, p, e, t)
+    if (!isKw(d, t, b"xref") && t[T_K] != K_INT) {
+      val p2 = dg(dt, k, D_HDR) +% off
+      if (p2 < e) { p = p2; q = nextTok(d, p, e, t) }
+    }
+    var trs = NONE
+    var tre = NONE
+    if (isKw(d, t, b"xref")) {
+      val (a, b) = parseTable(d, ot, dt, k, q)
+      trs = a
+      tre = b
+      if (trs != NONE) {
+        val (xs, xe) = dictGet(d, trs, tre, b"XRefStm")
+        val xo = intVal(d, xs, xe)
+        if (xo != NONE && s +% xo < e) { val (u1, u2) = parseXrefStream(d, ot, dt, k, s +% xo) }
+      }
+    } else if (t[T_K] == K_INT) {
+      val (a, b) = parseXrefStream(d, ot, dt, k, p)
+      trs = a
+      tre = b
+    }
+    if (trs == NONE) { return if (sec == 0u64) { ERR_PDF_XREF } else { 0u64 } }
+    if (dg(dt, k, D_TRS) == NONE) { dset(dt, k, D_TRS, trs); dset(dt, k, D_TRE, tre) }
+    else {
+      // an older trailer supplies /Root when the newest lacks it
+      val (rs, re) = dictGet(d, dg(dt, k, D_TRS), dg(dt, k, D_TRE), b"Root")
+      if (rs == NONE) { dset(dt, k, D_TRS, trs); dset(dt, k, D_TRE, tre) }
+    }
+    val (ps, pe) = dictGet(d, trs, tre, b"Prev")
+    off = intVal(d, ps, pe)
+  }
+  0u64
+}
+
+// ---------------------------------------------------------------- the recovery scan
+
+// every `n g obj` in [s, e) in file order: (n, offset of n) pairs
+fun scanObjects(d: &Bytes, s: U64, e: U64): Buf<U64> {
+  var r = Buf<U64>()
+  val ee = minU(e, d.len)
+  if (ee < s +% 8u64) { return r }
+  var i = s +% 4u64
+  for (it in 0u64 until ee - s) {
+    if (i +% 3u64 > ee) { break }
+    if (at(d, i) == 111u64 && at(d, i +% 1u64) == 98u64 && at(d, i +% 2u64) == 106u64 && !isReg(at(d, i +% 3u64))) {
+      // back over whitespace, the generation, whitespace, the number
+      var j = i
+      var ok = j > s && isWs(at(d, j -% 1u64))
+      for (it2 in 0u64 until 64u64) { if (j > s && isWs(at(d, j -% 1u64))) { j = j - 1u64 } else { break } }
+      var gd = 0u64
+      for (it2 in 0u64 until 6u64) { if (j > s && isDigit(at(d, j -% 1u64))) { j = j - 1u64; gd = gd + 1u64 } else { break } }
+      var w = 0u64
+      for (it2 in 0u64 until 64u64) { if (j > s && isWs(at(d, j -% 1u64))) { j = j - 1u64; w = w + 1u64 } else { break } }
+      var nd = 0u64
+      var v = 0u64
+      var mul = 1u64
+      for (it2 in 0u64 until 10u64) {
+        if (j > s && isDigit(at(d, j -% 1u64))) { j = j - 1u64; v = v + (at(d, j) - 48u64) * mul; mul = mul * 10u64; nd = nd + 1u64 } else { break }
+      }
+      if (ok && gd > 0u64 && w > 0u64 && nd > 0u64 && (j == s || !isReg(at(d, j -% 1u64)))) {
+        r.push(v)
+        r.push(j)
+      }
+      i = i +% 3u64
+    } else { i = i +% 1u64 }
+  }
+  r
+}
+
+// the last `trailer` dictionary in [s, e) that has /Root: its span, or (NONE, NONE)
+fun scanTrailer(d: &Bytes, s: U64, e: U64): (U64, U64) {
+  val ee = minU(e, d.len)
+  if (ee < s +% 7u64) { return (NONE, NONE) }
+  for (j in 0u64 until ee - 6u64 - s) {
+    val i = ee - 7u64 - j
+    if (at(d, i) == 116u64 && spanEq(d, i, i +% 7u64, b"trailer")) {
+      val vs = skipWs(d, i +% 7u64, ee)
+      val ve = skipValue(d, vs, ee)
+      if (ve != NONE && valKind(d, vs, ve) == K_DOPEN) {
+        val (rs, re) = dictGet(d, vs, ve, b"Root")
+        if (rs != NONE) { return (vs, ve) }
+      }
+    }
+  }
+  (NONE, NONE)
+}
+
+// Recovery: entries from a scan of the whole document (the last definition wins), then a
+// trailer: the last `trailer` with /Root, else a cross-reference stream's dictionary with
+// /Root, else a synthesized one naming the last /Type /Catalog object.
+fun recover(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &mut Buf<U64>, k: U64): U64 {
+  val s = dg(dt, k, D_START)
+  val e = dg(dt, k, D_END)
+  val found = scanObjects(d, s, e)
+  if (found.len == 0u64) { return ERR_PDF_XREF }
+  // forget the cross-reference data: the scan replaces it
+  val base = dg(dt, k, D_BASE)
+  for (n in 0u64 until dg(dt, k, D_SIZE)) { oset(ot, base +% n, O_ST, 0u64) }
+  for (i in 0u64 until found.len / 2u64) {
+    val n = if (2u64 * i < found.len) { found[2u64 * i] } else { 0u64 }
+    val off = if (2u64 * i + 1u64 < found.len) { found[2u64 * i + 1u64] } else { 0u64 }
+    if (n != 0u64 && n < OBJ_LIMIT && ensureSize(ot, dt, k, n + 1u64)) {
+      val g = gidOf(dt, k, n)
+      if (g != NONE && locateAt(d, ot, dt, k, g, off, n)) {
+        oset(ot, g, O_DOC, k)
+      }
+    }
+  }
+  dset(dt, k, D_RECOVERED, 1u64)
+  val (ts, te) = scanTrailer(d, s, e)
+  if (ts != NONE) { dset(dt, k, D_TRS, ts); dset(dt, k, D_TRE, te); return 0u64 }
+  // a cross-reference stream's dictionary, or the catalog
+  var cat = NONE
+  for (n in 0u64 until dg(dt, k, D_SIZE)) {
+    val g = base +% n
+    if (ostate(ot, g) == S_OK && valKind(d, og(ot, g, O_A), og(ot, g, O_B)) == K_DOPEN) {
+      val vs = og(ot, g, O_A)
+      val ve = og(ot, g, O_B)
+      val (ys, ye) = dictGet(d, vs, ve, b"Type")
+      if (valIsName(d, ys, ye, b"XRef")) {
+        val (rs, re) = dictGet(d, vs, ve, b"Root")
+        if (rs != NONE) { dset(dt, k, D_TRS, vs); dset(dt, k, D_TRE, ve) }
+      }
+      if (valIsName(d, ys, ye, b"Catalog")) { cat = n }
+    }
+  }
+  if (dg(dt, k, D_TRS) != NONE) { return 0u64 }
+  if (cat == NONE) { return 0u64 }   // the catalog may be in an object stream: see finishRecovery
+  synthTrailer(d, dt, k, cat)
+  0u64
+}
+
+fun synthTrailer(d: &mut Buf<U8>, dt: &mut Buf<U64>, k: U64, cat: U64) {
+  val ts = d.len
+  d.append(b"<</Root ")
+  pushDec(d, cat)
+  d.append(b" 0 R>>")
+  dset(dt, k, D_TRS, ts)
+  dset(dt, k, D_TRE, d.len)
+}
+
+// ---------------------------------------------------------------- object streams
+
+// Decode object stream g (document k) and locate the objects it holds that the table
+// assigns to it (`fill`: also any number without an entry, for recovery).
+fun expandObjStm(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &mut Buf<U64>, k: U64, g: U64, fill: Bool) {
+  if (oflag(ot, g, F_EXPANDED) || ostate(ot, g) != S_OK || !oflag(ot, g, F_STREAM)) { return }
+  osetFlag(ot, g, F_EXPANDED)
+  val vs = og(ot, g, O_A)
+  val ve = og(ot, g, O_B)
+  val stmNum = g -% dg(dt, k, D_BASE)
+  val (ns, ne) = dictGet(d, vs, ve, b"N")
+  val (fs, fe) = dictGet(d, vs, ve, b"First")
+  val n = intVal(d, ns, ne)
+  val first = intVal(d, fs, fe)
+  if (n == NONE || first == NONE || n > OBJ_LIMIT) { return }
+  val (x, err) = decodeStreamOf(d, ot, dt, g)
+  if (err != 0u64 || first > x.len) { return }
+  if (d.len +% x.len > SIZE_CAP) { return }
+  val a = d.len
+  d.append(x)
+  val end = d.len
+  var q = a
+  var t = [0u64; 5]
+  for (j in 0u64 until n) {
+    q = nextTok(d, q, a +% first, t)
+    if (t[T_K] != K_INT) { break }
+    val num = t[T_V]
+    q = nextTok(d, q, a +% first, t)
+    if (t[T_K] != K_INT) { break }
+    val off = t[T_V]
+    if (num != 0u64 && num < OBJ_LIMIT && off < end - a - first) {
+      val h = gidOf(dt, k, num)
+      var mine = false
+      if (h != NONE) {
+        val st = ostate(ot, h)
+        mine = (st == S_XSTM && og(ot, h, O_A) == stmNum) || (fill && st == S_NONE)
+      } else if (fill) {
+        mine = ensureSize(ot, dt, k, num +% 1u64)
+      }
+      val h2 = gidOf(dt, k, num)
+      if (mine && h2 != NONE) {
+        val s = skipWs(d, a +% first +% off, end)
+        val e2 = skipValue(d, s, end)
+        if (e2 != NONE) {
+          oset(ot, h2, O_A, s)
+          oset(ot, h2, O_B, e2)
+          oset(ot, h2, O_GEN, 0u64)
+          oset(ot, h2, O_ST, S_OK | F_PLAIN)
+          oset(ot, h2, O_DOC, k)
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- resolving values
+
+// the span of the object a value refers to (document k), or the value itself when direct
+fun resolve(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, vs: U64, ve: U64): (U64, U64) {
+  if (vs == NONE) { return (NONE, NONE) }
+  val r = refNum(d, vs, ve)
+  if (r == NONE) { return (vs, ve) }
+  val g = refGid(ot, dt, k, r)
+  if (g == NONE || ostate(ot, g) != S_OK) { return (NONE, NONE) }
+  (og(ot, g, O_A), og(ot, g, O_B))
+}
+
+// the global id a reference `r 0 R` inside an object of document k names, or NONE
+fun refGid(ot: &Buf<U64>, dt: &Buf<U64>, k: U64, r: U64): U64 {
+  val base = dg(dt, k, D_BASE)
+  if (k == 0u64) { return if (r < ocount(ot)) { r } else { NONE } }
+  gidOf(dt, k, r)
+}
+
+// the global id an object's value refers to, or NONE
+fun refTarget(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, vs: U64, ve: U64): U64 {
+  val r = refNum(d, vs, ve)
+  if (r == NONE) { return NONE }
+  val g = refGid(ot, dt, k, r)
+  if (g == NONE || ostate(ot, g) != S_OK) { NONE } else { g }
+}
+
+// dictionary entry `key` of object g, resolved
+fun objGet(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, g: U64, key: &Bytes): (U64, U64) {
+  if (ostate(ot, g) != S_OK) { return (NONE, NONE) }
+  val k = og(ot, g, O_DOC)
+  val (vs, ve) = dictGet(d, og(ot, g, O_A), og(ot, g, O_B), key)
+  resolve(d, ot, dt, k, vs, ve)
+}
+
+// ---------------------------------------------------------------- stream data
+
+// the filters of the stream dictionary [vs, ve) applied to d[s, e) (direct /Filter and
+// /DecodeParms only: cross-reference streams, before the table exists)
+fun decodeFiltered(d: &Bytes, vs: U64, ve: U64, s: U64, e: U64): (Bytes, U64) {
+  var x = Bytes()
+  pushRange(x, d, s, e)
+  val (fs, fe) = dictGet(d, vs, ve, b"Filter")
+  val (ps, pe) = dictGet(d, vs, ve, b"DecodeParms")
+  applyFilters(d, fs, fe, ps, pe, x)
+}
+
+// filter value [fs, fe) (a name or an array of names) with parameters [ps, pe) on x
+fun applyFilters(d: &Bytes, fs: U64, fe: U64, ps: U64, pe: U64, x0: Bytes): (Bytes, U64) {
+  var x = x0
+  if (fs == NONE) { return (x, 0u64) }
+  var t = [0u64; 5]
+  val q = nextTok(d, fs, fe, t)
+  if (t[T_K] == K_NAME) {
+    val fk = filterKind(d, t)
+    var pps = ps
+    var ppe = pe
+    if (ps != NONE && valKind(d, ps, pe) == K_AOPEN) {
+      var u = [0u64; 5]
+      val q1 = nextTok(d, ps, pe, u)
+      pps = skipWs(d, q1, pe)
+      ppe = skipValue(d, pps, pe)
+    }
+    return decodeOne(d, fk, pps, ppe, x)
+  }
+  if (t[T_K] != K_AOPEN) { return (x, 0u64) }
+  var fq = q
+  var pq = NONE
+  if (ps != NONE && valKind(d, ps, pe) == K_AOPEN) {
+    var u = [0u64; 5]
+    pq = nextTok(d, ps, pe, u)
+  }
+  for (i in 0u64 until 16u64) {
+    val s1 = skipWs(d, fq, fe)
+    nextTok(d, s1, fe, t)
+    if (t[T_K] != K_NAME) { break }
+    fq = t[T_E]
+    var pps = NONE
+    var ppe = NONE
+    if (pq != NONE) {
+      pps = skipWs(d, pq, pe)
+      ppe = skipValue(d, pps, pe)
+      if (ppe == NONE) { pq = NONE; pps = NONE } else { pq = ppe }
+    } else if (i == 0u64 && ps != NONE && valKind(d, ps, pe) == K_DOPEN) { pps = ps; ppe = pe }
+    val fk = filterKind(d, t)
+    val (y, err) = decodeOne(d, fk, pps, ppe, x)
+    if (err != 0u64) { return (y, err) }
+    x = y
+  }
+  (x, 0u64)
+}
+
+// object g's stream data, decoded through its filters (references resolved)
+fun decodeStreamOf(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, g: U64): (Bytes, U64) {
+  if (!oflag(ot, g, F_STREAM)) { return (Bytes(), ERR_PDF_OBJECT) }
+  val k = og(ot, g, O_DOC)
+  val vs = og(ot, g, O_A)
+  val ve = og(ot, g, O_B)
+  val ds = og(ot, g, O_DS)
+  var x = Bytes()
+  pushRange(x, d, ds, ds +% og(ot, g, O_DL))
+  val (f0, f1) = dictGet(d, vs, ve, b"Filter")
+  val (p0, p1) = dictGet(d, vs, ve, b"DecodeParms")
+  val (fs, fe) = resolve(d, ot, dt, k, f0, f1)
+  val (ps, pe) = resolve(d, ot, dt, k, p0, p1)
+  applyFilters(d, fs, fe, ps, pe, x)
+}
+
+// does the stream object g have a filter the writer cannot decode?
+fun hasFilter(d: &Bytes, ot: &Buf<U64>, g: U64): Bool {
+  val (fs, fe) = dictGet(d, og(ot, g, O_A), og(ot, g, O_B), b"Filter")
+  fs != NONE && valKind(d, fs, fe) != K_KW
+}
