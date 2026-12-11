@@ -73,11 +73,19 @@ Y.toJson("a: 1")                     // { json: '{\n  "a": 1\n}' }
 Y.toJson(text, { indent: 0, all: true, limit: 0 })
 Y.toJson("a: [")                     // { error: { code, reason, line, column, position } }
 Y.toYaml('{"a": 1}')                 // { yaml: "a: 1\n" }
+Y.validate("a: [")                   // null, or { code, reason, line, column, position }
+Y.validate(text, { all: true })      //   (yaml.load's verdict; all: yaml.loadAll's)
+Y.tidy("{a: 1, b: [x]}")             // { yaml: "a: 1\nb:\n  - x\n" }: toJson + toYaml inside the module
 Y.load(text)                         // a JS value, or throws (name "YAMLException", .reason, .line, .column)
 Y.dump(value)                        // YAML text
 ```
 
-`line` and `column` are 0-based, as js-yaml's `mark`. The wrapper carves its buffers from
+`line` and `column` are 0-based, as js-yaml's `mark`. `validate` runs the loader alone (no
+JSON written), so like `yaml.load` it accepts a node that contains itself. `tidy` equals
+`yaml.dump(yaml.load(text), { lineWidth: -1, noRefs: true })` whenever the loaded values
+are JSON's (a timestamp becomes its ISO string, binary its byte array, as in `toJson`).
+A JS string with a lone surrogate (which UTF-8 cannot carry) is passed on as js-yaml sees
+it: U+FFFE in YAML (non-printable at the same column), its `\u` escape in JSON text. The wrapper carves its buffers from
 the module's memory once and regrows them when the library reports one is short.
 
 ## The C ABI (dist/clever_yaml.h)

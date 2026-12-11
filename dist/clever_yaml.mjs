@@ -5,13 +5,15 @@
 //   const Y = createYaml(await (await fetch("clever_yaml.wasm")).arrayBuffer());
 //   Y.toJson("a: 1")            // { json: '{\n  "a": 1\n}' }
 //   Y.toYaml('{"a": 1}')        // { yaml: "a: 1\n" }
+//   Y.validate("a: [")          // null, or { code, reason, line, column, position }
+//   Y.tidy("{a: 1}")            // { yaml: "a: 1\n" } (YAML -> JSON -> YAML inside the module)
 //   Y.load(text), Y.dump(value) // JS values, or throw a YAMLException-like Error
 //
 // Every buffer is carved from the module's own memory once and regrown on demand (the
 // library itself never allocates: it reports "workspace / string buffer / output too
 // small" and the wrapper retries with more).
 
-export const ERR = { WS: 63, SB: 64, OUT: 65, JSON: 66 };
+export const ERR = { MULTI_DOC: 56, WS: 63, SB: 64, OUT: 65, JSON: 66 };
 
 // js-yaml's reasons by code ("..." marks a part js-yaml fills in); codes past 56 are ours
 export const REASONS = {
@@ -108,9 +110,18 @@ export function createYaml(wasm) {
   const enc = new TextEncoder(), dec = new TextDecoder();
   const isErr = (r) => r > 0xFFFFFFFFFFFF0000n;
   const code = (r) => Number(0n - r & 0xFFFFFFFFFFFFFFFFn);
+  // A string with a lone surrogate (not UTF-8-encodable; encodeInto would write U+FFFD): in
+  // YAML, js-yaml treats one exactly as U+FFFE (one UTF-16 unit, non-printable where it
+  // checks, skipped in comments), so it becomes U+FFFE; in JSON text, raw inside a string,
+  // JSON.parse reads it as its \u escape, which it becomes (outside a string both are errors).
+  const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+  const wellFormed = (t) => (t.isWellFormed ? t.isWellFormed() : !LONE.test(t) || (LONE.lastIndex = 0, false));
   // the input into src: strings are encoded in place (no copy of the bytes)
-  const put = (text) => {
+  const put = (text, json = false) => {
     if (typeof text === "string") {
+      if (!wellFormed(text)) {
+        text = text.replace(LONE, json ? (c) => "\\u" + c.charCodeAt(0).toString(16) : "\uFFFE");
+      }
       ensure({ src: 3 * text.length + 8 });
       return enc.encodeInto(text, new Uint8Array(ex.memory.buffer, at.src, cap.src)).written;
     }
@@ -119,6 +130,14 @@ export function createYaml(wasm) {
     return text.length;
   };
   const sizes = (n, out) => ({ ws: Number(ex.clever_yaml_ws_size(BigInt(n))), sb: Number(ex.clever_yaml_sb_size(BigInt(n))), out });
+  // the regions sized for inputs up to sized[k] bytes (ws and sb grow with the length, out by
+  // k's factor; caps only grow), so a smaller input skips the size calls
+  const sized = { 3: -1, 2: -1, 0: -1 };
+  const ensureFor = (n, k) => {
+    if (n <= sized[k]) return;
+    ensure(sizes(n, k * n + 64));
+    sized[k] = n;
+  };
   // a regrow moves the regions after src only: src keeps its place and bytes
   const regrow = (c) => {
     if (c === ERR.WS) return ensure({ ws: cap.ws * 2 }), true;
@@ -130,25 +149,32 @@ export function createYaml(wasm) {
     return false;
   };
 
+  // the error of the last load of the n bytes in src, with js-yaml's mark
+  const loadError = (c, n) => ({
+    code: c,
+    reason: REASONS[c] ?? "error " + c,
+    line: Number(ex.clever_yaml_error_line(at.ws, BigInt(cap.ws))),
+    column: Number(BigInt.asIntN(64, ex.clever_yaml_error_column(at.ws, BigInt(cap.ws), at.src, BigInt(n)))),
+    position: Number(ex.clever_yaml_error_position(at.ws, BigInt(cap.ws), at.src, BigInt(n))),
+  });
+
   // YAML text (string or UTF-8 bytes) -> { json } or { error: { code, reason, line, column, position } }
   // (indent: JSON.stringify's; all: every document, as an array (loadAll); limit: the most
   // nodes alias expansion may make, 0 for the default)
-  function toJson(text, { indent = 2, all = false, limit = 0 } = {}) {
-    const n = put(text);
-    ensure(sizes(n, 3 * n + 64));
+  function toJson(text, opts) {
+    const r = jsonOfSrc(put(text), opts);
+    return r.error ? r : { json: dec.decode(new Uint8Array(ex.memory.buffer, at.out, r.len)) };
+  }
+  // the JSON of the n bytes of YAML in src, into out: { len } or { error }
+  function jsonOfSrc(n, { indent = 2, all = false, limit = 0 } = {}) {
+    ensureFor(n, 3);
     const flags = BigInt((indent & 15) | (all ? 16 : 0));
     for (let tries = 0; tries < 40; tries++) {
       const r = BigInt.asUintN(64, ex.clever_yaml_to_json(at.src, BigInt(n), at.ws, BigInt(cap.ws), at.sb, BigInt(cap.sb), at.out, BigInt(cap.out), flags, BigInt(limit)));
-      if (!isErr(r)) return { json: dec.decode(new Uint8Array(ex.memory.buffer, at.out, Number(r))) };
+      if (!isErr(r)) return { len: Number(r) };
       const c = code(r);
       if (regrow(c)) continue;
-      return { error: {
-        code: c,
-        reason: REASONS[c] ?? "error " + c,
-        line: Number(ex.clever_yaml_error_line(at.ws, BigInt(cap.ws))),
-        column: Number(BigInt.asIntN(64, ex.clever_yaml_error_column(at.ws, BigInt(cap.ws), at.src, BigInt(n)))),
-        position: Number(ex.clever_yaml_error_position(at.ws, BigInt(cap.ws), at.src, BigInt(n))),
-      } };
+      return { error: loadError(c, n) };
     }
     throw new Error("clever-yaml: buffers kept growing");
   }
@@ -156,8 +182,11 @@ export function createYaml(wasm) {
   // JSON text -> YAML text (js-yaml's dump(JSON.parse(text), { lineWidth: -1, noRefs: true }))
   // or { error: { code, reason, position } }
   function toYaml(text) {
-    const n = put(text);
-    ensure(sizes(n, 2 * n + 64));
+    return yamlOfSrc(put(text, true));
+  }
+  // the YAML of the n bytes of JSON in src
+  function yamlOfSrc(n) {
+    ensureFor(n, 2);
     for (let tries = 0; tries < 40; tries++) {
       const r = BigInt.asUintN(64, ex.clever_yaml_json_to_yaml(at.src, BigInt(n), at.ws, BigInt(cap.ws), at.sb, BigInt(cap.sb), at.out, BigInt(cap.out)));
       if (!isErr(r)) return { yaml: dec.decode(new Uint8Array(ex.memory.buffer, at.out, Number(r))) };
@@ -166,6 +195,38 @@ export function createYaml(wasm) {
       return { error: { code: c, reason: REASONS[c] ?? "error " + c, position: Number(BigInt.asUintN(64, ex.clever_yaml_json_error_pos(at.ws, BigInt(cap.ws)))) } };
     }
     throw new Error("clever-yaml: buffers kept growing");
+  }
+
+  // YAML text -> null when yaml.load (all: yaml.loadAll) would accept it, else
+  // { code, reason, line, column, position }. Only the loader runs (no JSON is written), so
+  // a document that js-yaml loads but JSON.stringify rejects (a node containing itself)
+  // is valid here, as it is for js-yaml.
+  function validate(text, { all = false } = {}) {
+    const n = put(text);
+    ensureFor(n, 0);
+    for (let tries = 0; tries < 40; tries++) {
+      const r = BigInt.asUintN(64, ex.clever_yaml_load(at.src, BigInt(n), at.ws, BigInt(cap.ws), at.sb, BigInt(cap.sb)));
+      if (!isErr(r)) return !all && r > 1n ? loadError(ERR.MULTI_DOC, n) : null;
+      const c = code(r);
+      if (regrow(c)) continue;
+      return loadError(c, n);
+    }
+    throw new Error("clever-yaml: buffers kept growing");
+  }
+
+  // YAML text -> the same data as YAML in js-yaml's dump style: toJson then toYaml, the JSON
+  // never leaving the module's memory. Equal to yaml.dump(yaml.load(text), { lineWidth: -1,
+  // noRefs: true }) for every document whose values are JSON's (timestamps become ISO
+  // strings, binary arrays of bytes, NaN and infinities null, as in toJson).
+  // -> { yaml } or { error } (toJson's errors)
+  function tidy(text, { all = false, limit = 0 } = {}) {
+    const j = jsonOfSrc(put(text), { indent: 0, all, limit });
+    if (j.error) return j;
+    // the JSON becomes the input: out -> src (a grown src moves the regions after it, so
+    // copy the bytes out first then)
+    if (j.len <= cap.src) new Uint8Array(ex.memory.buffer).copyWithin(at.src, at.out, at.out + j.len);
+    else put(new Uint8Array(ex.memory.buffer, at.out, j.len).slice());
+    return yamlOfSrc(j.len);
   }
 
   const fail = (e) => {
@@ -177,5 +238,5 @@ export function createYaml(wasm) {
   // js-yaml-like conveniences
   const load = (text, opts) => { const r = toJson(text, { indent: 0, ...opts }); return r.error ? fail(r.error) : JSON.parse(r.json); };
   const dump = (value) => { const r = toYaml(JSON.stringify(value)); return r.error ? fail(r.error) : r.yaml; };
-  return { ex, toJson, toYaml, load, dump };
+  return { ex, toJson, toYaml, validate, tidy, load, dump };
 }

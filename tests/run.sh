@@ -17,6 +17,8 @@
 #     - smoke cases; differential fuzzing (mutated suite inputs and generated documents)
 #     - JSON -> YAML: generated JSON texts, byte for byte js-yaml's dump
 #     - large documents (100 KB, 4 MB, 5 MB) both ways
+#     - the wrapper's validate (yaml.load / loadAll's verdict and reason) and tidy
+#       (yaml.dump of the loaded data), lone surrogates in JS strings included
 #  4. the C build (clang -O2 and ASan/UBSan) against the wasm on every suite input
 #  5. a Clever program importing the package (tests/native) converts as the wasm does
 #  6. dist/ regenerates byte for byte
@@ -78,6 +80,7 @@ for w in "$OUT/dist/clever_yaml.wasm" "$OUT/dist/clever_yaml.direct.wasm"; do
   TZ=UTC node tests/fuzz.mjs "$NFUZZ" "$RANDOM" || fail "fuzz"
   node tests/dump.mjs "$NFUZZ" "$RANDOM" || fail "dump"
   node tests/big.mjs || fail "large documents"
+  TZ=UTC node tests/api.mjs || fail "validate / tidy"
   unset CLEVER_YAML_WASM
 done
 
