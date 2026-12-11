@@ -38,25 +38,38 @@ outputs equal to zxcvbn's on all 3200 passwords; node v24.14.1
 
 | set | passwords | zxcvbn µs/pw | clever (LLVM wasm, full result) | ratio | clever (direct wasm) | ratio | core call only (LLVM) | ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| common | 1000 | 56.8 | 2.97 | 19.14x | 5.15 | 11.01x | 2.58 | 22.00x |
-| typical | 1000 | 283 | 6.72 | 42.10x | 10.9 | 25.85x | 6.03 | 46.91x |
-| random | 1000 | 792 | 7.40 | 107.00x | 13.3 | 59.58x | 6.92 | 114.44x |
-| long | 200 | 281683 | 654 | 430.91x | 1076 | 261.86x | 654 | 430.49x |
+| common | 1000 | 54.2 | 2.88 | 18.79x | 5.25 | 10.33x | 2.69 | 20.15x |
+| typical | 1000 | 281 | 7.10 | 39.62x | 11.0 | 25.53x | 6.21 | 45.28x |
+| random | 1000 | 440 | 5.05 | 87.09x | 8.70 | 50.59x | 4.88 | 90.15x |
+| long | 200 | 370333 | 985 | 375.92x | 1698 | 218.09x | 974 | 380.36x |
 
-Geomean ratio: LLVM 78.07x, direct 45.90x, core 84.44x. The target was at least 5x, and every
-row beats it.
+Geomean ratio: LLVM 70.26x, direct 41.30x, core 74.78x. The target was at least 5x, and every
+row beats it. This run is commit `1645132`.
+
+An earlier run (commit `38d7ce2`, before the l33t-table report fix, under the same lock)
+measured these LLVM ratios:
+
+| set | LLVM ratio |
+|---|---:|
+| common | 19.14x |
+| typical | 42.10x |
+| random | 107.00x |
+| long | 430.91x |
+
+Its geomean was 78.07x. In both runs zxcvbn's times move more than ours, by up to 1.8x on
+`random` (792 against 440 µs). Read the ratios to about ±20%.
 
 - **Why the gap grows with length.** zxcvbn re-runs the dictionary matcher for every l33t
   substitution table (up to hundreds) and tests every substring against every list with
   JavaScript objects. clever-passwd walks one trie from each start (at most 23 steps) and
   does no allocation. On long passwords full of l33t characters, zxcvbn takes up to 1.8 s for
-  one password. clever-passwd stays under about 1.5 ms.
+  one password. clever-passwd takes about 1 ms on average.
 - **Ties.** None.
 
 ## Losses and costs
 
-- **direct wasm vs LLVM wasm.** The direct build is 1.6–1.7x slower than the LLVM build. It
-  is still 11–262x faster than zxcvbn.
+- **direct wasm vs LLVM wasm.** The direct build is 1.5–1.8x slower than the LLVM build. It
+  is still 10–218x faster than zxcvbn.
 - **Download size.**
 
   | asset | raw | gzip -9 | brotli -q 11 |

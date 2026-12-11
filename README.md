@@ -20,9 +20,9 @@ replace the zxcvbn JavaScript in clevertools' password tools.
   and the result buffer. Every export is `@noabort(strict)` and proven. There is no `unsafe`,
   and the wasm has no imports.
 - **Speed (Node 24, V8, LLVM wasm).** The full JavaScript result object costs 3–7 µs per
-  short password, against 57–792 µs for zxcvbn: 19–107x faster. On 60–200-unit passwords
-  it is 431x faster (0.65 ms against 282 ms), because zxcvbn's l33t enumeration explodes there.
-  The direct wasm is 11–262x faster. See BENCHMARKS.md.
+  short password, against 54–440 µs for zxcvbn: 19–87x faster. On 60–200-unit passwords it is
+  376x faster (1 ms against 370 ms), because zxcvbn's l33t enumeration explodes there. The
+  direct wasm is 10–218x faster. See BENCHMARKS.md.
 
 ## JavaScript
 
@@ -161,7 +161,11 @@ checks:
 10,000 passwords verbatim. The generated passwords cover common passwords and their mutations,
 words, names, years, dates, l33t, reversed words, keyboard walks, repeats, sequences, random
 strings up to 256 units, Unicode (U+0130, surrogate pairs, line terminators) and user inputs.
-Result: **100,000 / 100,000 identical, 100.000% score agreement.**
+Result (commit `1645132`): **100,000 / 100,000 identical in every field, 100.000% score
+agreement.** Four generated passwords were over 256 units. They were compared field by field
+on the 256 units the core analyses, and their scores also equal zxcvbn's on the whole password.
+An earlier run of the campaign found one real difference, a l33t `matched_word` after U+0130,
+which is now fixed.
 
 Needs: clang (Homebrew LLVM for wasm), node, python3, and zxcvbn 4.4.2 (`ZXCVBN_DIR`, which
 defaults to the bench harness's `rivals/`).
