@@ -19,41 +19,51 @@ inline fun revCode(code: U64, len: U64): U64 {
   r >> ((16u64 -% len) & 15u64)
 }
 
-// The table at ws[tab..] (at most cap entries) of the code whose n code lengths are
-// ws[W_LENS..]: its size in entries, or ERR_INTERNAL when it would pass cap. The code must
-// be complete (the callers check the Kraft sums); an incomplete one gives a table whose
-// unfilled entries consume no bits and decode symbol 0, never a write outside the table.
-fun buildTable(ws: &mut Bytes, n: U64, tab: U64, cap: U64): U64 {
-  if (ws.len < WS_SIZE || n > 704u64 || cap > 1080u64 || cap < 256u64 || tab > ws.len || cap * 2u64 > ws.len - tab) {
+// The symbols of the code being read, by code length, in W_SORT: for each length a list in
+// increasing symbol order (the canonical order), so building a table visits the used
+// symbols only, as the reference decoder's symbol lists do.
+const L_LINK: U64 = 0u64        // U16 per symbol: the next symbol of the same length
+const L_CNT: U64 = 1408u64      // U16 per length: how many
+const L_HEAD: U64 = 1440u64     // U16 per length: the first
+const L_TAIL: U64 = 1472u64     // U16 per length: the last
+
+fun listsReset(ws: &mut Bytes) {
+  if (ws.len < WS_SIZE) { return }
+  ws.sub(W_SORT + L_CNT, 32u64).fill(0u8)
+}
+
+// Appends symbol s (above every symbol added before) with code length l (1..15).
+inline fun listsAdd(ws: &mut Bytes, s: U64, l0: U64) {
+  val l = l0 & 15u64
+  val c = ld16(ws, W_SORT + L_CNT + l * 2u64)
+  if (c == 0u64) { st16(ws, W_SORT + L_HEAD + l * 2u64, s) }
+  else {
+    val t = ld16(ws, W_SORT + L_TAIL + l * 2u64)
+    st16(ws, W_SORT + L_LINK + (t % 704u64) * 2u64, s)
+  }
+  st16(ws, W_SORT + L_TAIL + l * 2u64, s)
+  st16(ws, W_SORT + L_CNT + l * 2u64, c +% 1u64)
+}
+
+// The table at ws[tab..] (at most cap entries) of the code in the symbol lists: its size in
+// entries, or ERR_INTERNAL when it would pass cap. The code must be complete (the callers
+// check the Kraft sums); an incomplete one gives a table whose unfilled entries consume no
+// bits and decode symbol 0, never a write outside the table.
+fun buildTable(ws: &mut Bytes, tab: U64, cap: U64): U64 {
+  if (ws.len < WS_SIZE || cap > 1080u64 || cap < 256u64 || tab > ws.len || ws.len - tab < 2160u64) {
     return perr(ERR_ARGUMENT)
   }
   var cnt = [0u64; 16]
-  for (s in 0u64 until n) {
-    val l = ld8(ws, W_LENS + s) & 15u64
-    cnt[l] = cnt[l] +% 1u64
-  }
-  var offs = [0u64; 17]
-  for (l in 1u64 until 16u64) { offs[l + 1u64] = offs[l] +% cnt[l] }
-  for (s in 0u64 until n) {
-    val l = ld8(ws, W_LENS + s) & 15u64
-    if (l != 0u64) {
-      val o = offs[l] % 704u64
-      st16(ws, W_SORT + o * 2u64, s)
-      offs[l] = o + 1u64
-    }
-  }
+  for (l in 1u64 until 16u64) { cnt[l] = ld16(ws, W_SORT + L_CNT + l * 2u64) }
   var rem = cnt
   var code = 0u64
-  var si = 0u64
   var total = 256u64
   var curPre = 0xFFFFu64
   var subAt = 0u64
   var subBits = 0u64
   for (len in 1u64 until 16u64) {
+    var s = ld16(ws, W_SORT + L_HEAD + len * 2u64) & 0xFFFu64
     for (k in 0u64 until cnt[len]) {
-      if (si >= 704u64) { break }
-      val s = ld16(ws, W_SORT + si * 2u64) & 0xFFFu64
-      si = si + 1u64
       val r = revCode(code & 0x7FFFu64, len)
       if (len <= 8u64) {
         val e = (s << 4) | len
@@ -92,6 +102,7 @@ fun buildTable(ws: &mut Bytes, n: U64, tab: U64, cap: U64): U64 {
       }
       rem[len] = rem[len] -% 1u64
       code = (code +% 1u64) & 0xFFFFu64
+      s = ld16(ws, W_SORT + L_LINK + (s % 704u64) * 2u64) & 0xFFFu64
     }
     code = (code << 1) & 0xFFFFu64
   }
@@ -161,54 +172,84 @@ fun readSimple(src: &Bytes, ws: &mut Bytes, alpha: U64, maxSym: U64, tab: U64, c
     }
   }
   if (nsym == 1u64) { return singleTable(ws, tab, sy[0]) }
-  for (i in 0u64 until maxSym) { st8(ws, W_LENS +% i, 0u64) }
-  if (nsym == 2u64) {
-    st8(ws, W_LENS +% sy[0], 1u64)
-    st8(ws, W_LENS +% sy[1], 1u64)
-  } else if (nsym == 3u64) {
-    st8(ws, W_LENS +% sy[0], 1u64)
-    st8(ws, W_LENS +% sy[1], 2u64)
-    st8(ws, W_LENS +% sy[2], 2u64)
-  } else if (brBits(src, ws, 1u64) == 0u64) {
-    for (i in 0u64 until 4u64) { st8(ws, W_LENS +% sy[i], 2u64) }
-  } else {
-    st8(ws, W_LENS +% sy[0], 1u64)
-    st8(ws, W_LENS +% sy[1], 2u64)
-    st8(ws, W_LENS +% sy[2], 3u64)
-    st8(ws, W_LENS +% sy[3], 3u64)
+  // the lengths by count (§3.4): 1 1 | 1 2 2 | 2 2 2 2 or, with the tree-select bit, 1 2 3 3
+  var ln = [1u64, 1u64, 2u64, 2u64]
+  if (nsym == 3u64) { ln[1] = 2u64 }
+  else if (nsym == 4u64) {
+    if (brBits(src, ws, 1u64) == 0u64) { ln[0] = 2u64; ln[1] = 2u64 }
+    else { ln[1] = 2u64; ln[2] = 3u64; ln[3] = 3u64 }
   }
-  buildTable(ws, maxSym, tab, cap)
+  // into the lists in increasing symbol order
+  listsReset(ws)
+  var lastAdded = 0u64
+  for (r in 0u64 until 4u64) {
+    var bi = 4u64
+    for (i in 0u64 until 4u64) {
+      if (i < nsym && (r == 0u64 || sy[i] > lastAdded) && (bi == 4u64 || sy[i] < sy[bi % 4u64])) { bi = i }
+    }
+    if (bi < 4u64) {
+      listsAdd(ws, sy[bi], ln[bi])
+      lastAdded = sy[bi]
+    }
+  }
+  buildTable(ws, tab, cap)
 }
 
 // A complex prefix code (§3.5): the code length code's lengths from index hskip of
-// CL_ORDER, then the symbols' code lengths in that code with repeat codes 16 and 17.
+// CL_ORDER, then the symbols' code lengths in that code with repeat codes 16 and 17. The
+// bit reader runs in locals here (commands.clvr's refill).
 fun readComplex(src: &Bytes, ws: &mut Bytes, hskip: U64, maxSym: U64, tab: U64, cap: U64): U64 {
-  for (i in 0u64 until 18u64) { st8(ws, W_LENS + i, 0u64) }
+  if (ws.len < WS_SIZE || maxSym > 704u64) { return perr(ERR_ARGUMENT) }
+  var bb = stGet(ws, S_BB)
+  var nb = stGet(ws, S_NB) & 63u64
+  var ip = stGet(ws, S_IP)
+  var over = stGet(ws, S_OVER)
+  ws.sub(W_LENS, 32u64).fill(0u8)
   var space = 32u64
   var numCodes = 0u64
   var lastSym = 0u64
+  val (b0, n0, i0, o0) = refill(src, bb, nb, ip, over)
+  bb = b0
+  nb = n0
+  ip = i0
+  over = o0
   for (i in 0u64 until 18u64) {
     if (i >= hskip) {
-      val ix = brPeek(src, ws) & 15u64
+      if (nb < 8u64) {
+        val (b1, n1, i1, o1) = refill(src, bb, nb, ip, over)
+        bb = b1
+        nb = n1
+        ip = i1
+        over = o1
+      }
+      val ix = bb & 15u64
       val v = CL_PVAL[ix].toU64()
-      brDrop(ws, CL_PLEN[ix].toU64())
-      val sym = CL_ORDER[i].toU64()
+      val used = CL_PLEN[ix].toU64() & 7u64
+      bb = bb >> used
+      nb = (nb -% used) & 63u64
+      val sym = CL_ORDER[i].toU64() & 31u64
       st8(ws, W_LENS + sym, v)
       if (v != 0u64) {
         space = (space -% (32u64 >> (v & 7u64))) & 0xFFFFFFFFu64
-        numCodes = numCodes + 1u64
+        numCodes = numCodes +% 1u64
         lastSym = sym
         if (((space -% 1u64) & 0xFFFFFFFFu64) >= 32u64) { break }
       }
     }
   }
+  saveBits(ws, bb, nb, ip, over)
   if (!(numCodes == 1u64 || space == 0u64)) { return perr(ERR_CL_SPACE) }
   if (numCodes == 1u64) { singleTable(ws, W_CLT, lastSym) }
   else {
-    val r = buildTable(ws, 18u64, W_CLT, 256u64)
+    listsReset(ws)
+    for (i in 0u64 until 18u64) {
+      val l = ld8(ws, W_LENS + i)
+      if (l != 0u64) { listsAdd(ws, i, l) }
+    }
+    val r = buildTable(ws, W_CLT, 256u64)
     if (isError(r)) { return r }
   }
-  for (i in 0u64 until maxSym) { st8(ws, W_LENS +% i, 0u64) }
+  listsReset(ws)
   var symbol = 0u64
   var prev = 8u64
   var repeat = 0u64
@@ -216,18 +257,32 @@ fun readComplex(src: &Bytes, ws: &mut Bytes, hskip: U64, maxSym: U64, tab: U64, 
   var sp = 32768u64
   for (it in 0u64 until 1024u64) {
     if (symbol >= maxSym || sp == 0u64) { break }
-    val p = rdSym(src, ws, W_CLT) & 31u64
+    if (nb < 16u64) {
+      val (b2, n2, i2, o2) = refill(src, bb, nb, ip, over)
+      bb = b2
+      nb = n2
+      ip = i2
+      over = o2
+    }
+    // the code length code has no codeword over 5 bits: root entries only
+    val e = ws.loadLe16(W_CLT + (bb & 255u64) * 2u64).toU64()
+    val used = e & 15u64
+    bb = bb >> used
+    nb = (nb -% used) & 63u64
+    val p = (e >> 4) & 31u64
     if (p < 16u64) {
       repeat = 0u64
       if (p != 0u64) {
-        st8(ws, W_LENS +% symbol, p)
+        listsAdd(ws, symbol, p)
         prev = p
         sp = (sp -% (32768u64 >> p)) & 0xFFFFFFFFu64
       }
       symbol = symbol + 1u64
     } else {
       val extra = if (p == 16u64) { 2u64 } else { 3u64 }
-      val delta = brBits(src, ws, extra)
+      val delta = bb & ((1u64 << extra) - 1u64)
+      bb = bb >> extra
+      nb = (nb -% extra) & 63u64
       val newLen = if (p == 16u64) { prev } else { 0u64 }
       if (repeatLen != newLen) {
         repeat = 0u64
@@ -237,14 +292,18 @@ fun readComplex(src: &Bytes, ws: &mut Bytes, hskip: U64, maxSym: U64, tab: U64, 
       if (repeat > 0u64) { repeat = (repeat -% 2u64) << extra }
       repeat = repeat +% delta +% 3u64
       val d = repeat -% old
-      if (d > maxSym - symbol) { return perr(ERR_HUFFMAN_SPACE) }
+      if (d > maxSym - symbol) {
+        saveBits(ws, bb, nb, ip, over)
+        return perr(ERR_HUFFMAN_SPACE)
+      }
       if (repeatLen != 0u64) {
-        for (j in 0u64 until d) { st8(ws, W_LENS +% symbol +% j, repeatLen) }
+        for (j in 0u64 until d) { listsAdd(ws, symbol +% j, repeatLen) }
         sp = (sp -% (d << (15u64 - (repeatLen & 15u64)))) & 0xFFFFFFFFu64
       }
       symbol = symbol + d
     }
   }
+  saveBits(ws, bb, nb, ip, over)
   if (sp != 0u64) { return perr(ERR_HUFFMAN_SPACE) }
-  buildTable(ws, maxSym, tab, cap)
+  buildTable(ws, tab, cap)
 }

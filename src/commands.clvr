@@ -134,16 +134,63 @@ fun upperOne(ws: &mut Bytes, at: U64): U64 {
   3u64
 }
 
+// For a period p < 8: PERIOD[16 p + i] = i mod p (the first 16 bytes of a run of the p
+// bytes before it) and PERIOD_NEXT[16 p + i] = (16 + i) mod p (the next 16 from those)
+// (clever-png's inflate).
+const PERIOD: Array<U8, 128> = [
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+  0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0,
+  0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3,
+  0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0,
+  0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3,
+  0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1]
+const PERIOD_NEXT: Array<U8, 128> = [
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+  1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1,
+  0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3,
+  1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1,
+  4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1,
+  2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3]
+
 // Copies len bytes from distance dist (1 <= dist <= op) to dst[op..] (op + len <= dst.len).
+// With 32 bytes of room past the copy it moves 16 bytes a step (from a 16-byte pattern of
+// the period when dist < 16) and may write up to 31 bytes past its end, which later output
+// overwrites; without, a byte at a time.
 fun copyMatch(dst: &mut Bytes, op: U64, dist: U64, len: U64) {
   if (dist == 0u64 || dist > op || op > dst.len || len > dst.len - op) { return }
   val s = op - dist
-  if (dist >= 8u64 && dst.len - op - len >= 8u64) {
-    val n = (len + 7u64) >> 3
-    for (j in 0u64 until n) {
-      val at = op + j * 8u64
-      val from = s + j * 8u64
-      if (at <= dst.len && dst.len - at >= 8u64) { dst.storeLe64(at, dst.loadLe64(from)) }
+  if (dst.len - op - len >= 32u64) {
+    val n = (len + 15u64) >> 4
+    if (dist >= 16u64) {
+      for (j in 0u64 until n) {
+        val at = op + j * 16u64
+        if (at <= dst.len && dst.len - at >= 16u64) { Vec<U8, 16>.loadLe(dst, s + j * 16u64).storeLe(dst, at) }
+      }
+    } else if (dist == 1u64) {
+      val v = Vec<U8, 16>.splat(dst[s])
+      for (j in 0u64 until n) {
+        val at = op + j * 16u64
+        if (at <= dst.len && dst.len - at >= 16u64) { v.storeLe(dst, at) }
+      }
+    } else if (dist >= 8u64) {
+      val n8 = (len + 7u64) >> 3
+      for (j in 0u64 until n8) {
+        val at = op + j * 8u64
+        if (at <= dst.len && dst.len - at >= 8u64) { dst.storeLe64(at, dst.loadLe64(s + j * 8u64)) }
+      }
+    } else {
+      val p = dist & 7u64
+      var v = lookup16(Vec<U8, 16>.loadLe(dst, s), Vec<U8, 16>.loadLe(PERIOD, p * 16u64))
+      val next = Vec<U8, 16>.loadLe(PERIOD_NEXT, p * 16u64)
+      for (j in 0u64 until n) {
+        val at = op + j * 16u64
+        if (at <= dst.len && dst.len - at >= 16u64) { v.storeLe(dst, at) }
+        v = lookup16(v, next)
+      }
     }
   } else {
     for (j in 0u64 until len) {
@@ -151,6 +198,21 @@ fun copyMatch(dst: &mut Bytes, op: U64, dist: U64, len: U64) {
       if (at < dst.len) { dst[at] = dst[s + j] }
     }
   }
+}
+
+// The literal tree of each context of the current literal block type, to W_CTXOFF: 1 when
+// they are all the same tree (the block type's literals need no context), else 0.
+fun prepLiterals(ws: &mut Bytes): U64 {
+  if (ws.len < WS_SIZE) { return 0u64 }
+  val bt = stGet(ws, S_BT) & 255u64
+  val first = ld8(ws, W_CMAPL + bt * 64u64)
+  var same = 1u64
+  for (i in 0u64 until 64u64) {
+    val t = ld8(ws, W_CMAPL + bt * 64u64 + i) & 255u64
+    if (t != first) { same = 0u64 }
+    st32(ws, W_CTXOFF + i * 4u64, ld32(ws, W_LOFF + t * 4u64))
+  }
+  same
 }
 
 // The commands of a compressed meta-block of mlen bytes whose prelude is in the workspace:
@@ -174,9 +236,9 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
   var blen0 = stGet(ws, S_BLEN)
   var blen1 = stGet(ws, S_BLEN + 1u64)
   var blen2 = stGet(ws, S_BLEN + 2u64)
-  var bt0 = stGet(ws, S_BT) & 255u64
-  var lutBase = (ld8(ws, W_MODES + bt0) & 3u64) * 512u64
-  var cmapBase = W_CMAPL + bt0 * 64u64
+  var lutBase = (ld8(ws, W_MODES + (stGet(ws, S_BT) & 255u64)) & 3u64) * 512u64
+  var trivial = prepLiterals(ws)
+  var litTab = ld32(ws, W_CTXOFF)
   var cmdTab = ld32(ws, W_COFF + (stGet(ws, S_BT + 1u64) & 255u64) * 4u64)
   var dcmapBase = W_CMAPD + (stGet(ws, S_BT + 2u64) & 255u64) * 4u64
   var status = 0u64
@@ -210,6 +272,7 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
     bb = bb >> (cs & 15u64)
     nb = (nb -% (cs & 15u64)) & 63u64
     val lut = CMD_LUT[(cs >> 8) % 704u64]
+    // the insert and copy extra bits: at most 24 + 24 after a refill to >= 56
     val (b3, n3, i3, o3) = refill(src, bb, nb, ip, over)
     bb = b3
     nb = n3
@@ -218,21 +281,17 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
     val ie = (lut >> 24) & 31u64
     val insLen = (lut & 0xFFFFFFu64) + (bb & ((1u64 << ie) -% 1u64))
     bb = bb >> ie
-    nb = (nb -% ie) & 63u64
-    val (b4, n4, i4, o4) = refill(src, bb, nb, ip, over)
-    bb = b4
-    nb = n4
-    ip = i4
-    over = o4
     val ce = (lut >> 56) & 31u64
     val cpLen = ((lut >> 32) & 0xFFFFFFu64) + (bb & ((1u64 << ce) -% 1u64))
     bb = bb >> ce
-    nb = (nb -% ce) & 63u64
+    nb = (nb -% ie -% ce) & 63u64
     if (insLen > end - op) { status = perr(ERR_BLOCK_LENGTH); break }
-    // the literals
+    // the literals, in runs within one literal block
     var p1 = if (op >= 1u64 && op - 1u64 < dst.len) { dst[op - 1u64].toU64() } else { 0u64 }
     var p2 = if (op >= 2u64 && op - 2u64 < dst.len) { dst[op - 2u64].toU64() } else { 0u64 }
-    for (k in 0u64 until insLen) {
+    var left = insLen
+    for (run in 0u64 until insLen + 1u64) {
+      if (left == 0u64) { break }
       if (blen0 == 0u64) {
         saveBits(ws, bb, nb, ip, over)
         blockSwitch(src, ws, 0u64)
@@ -241,30 +300,59 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
         ip = stGet(ws, S_IP)
         over = stGet(ws, S_OVER)
         blen0 = stGet(ws, S_BLEN)
-        bt0 = stGet(ws, S_BT) & 255u64
-        lutBase = (ld8(ws, W_MODES + bt0) & 3u64) * 512u64
-        cmapBase = W_CMAPL + bt0 * 64u64
+        lutBase = (ld8(ws, W_MODES + (stGet(ws, S_BT) & 255u64)) & 3u64) * 512u64
+        trivial = prepLiterals(ws)
+        litTab = ld32(ws, W_CTXOFF)
       }
-      blen0 = blen0 -% 1u64
-      if (nb < 15u64) {
-        val (b5, n5, i5, o5) = refill(src, bb, nb, ip, over)
-        bb = b5
-        nb = n5
-        ip = i5
-        over = o5
+      val n = if (left < blen0) { left } else { blen0 }
+      blen0 = blen0 - n
+      left = left - n
+      if (op > dst.len || n > dst.len - op) { break }
+      if (trivial == 1u64) {
+        // one tree: three literals a refill
+        var k = 0u64
+        for (g in 0u64 until (n +% 2u64) / 3u64) {
+          val (b5, n5, i5, o5) = refill(src, bb, nb, ip, over)
+          bb = b5
+          nb = n5
+          ip = i5
+          over = o5
+          for (u in 0u64 until 3u64) {
+            if (k < n) {
+              val ls = hdecLit(ws, litTab, bb)
+              bb = bb >> (ls & 15u64)
+              nb = (nb -% (ls & 15u64)) & 63u64
+              if (op + k < dst.len) { dst[op + k] = (ls >> 8).truncU8() }
+              k = k + 1u64
+            }
+          }
+        }
+        op = op + n
+        p1 = if (op >= 1u64 && op - 1u64 < dst.len) { dst[op - 1u64].toU64() } else { 0u64 }
+        p2 = if (op >= 2u64 && op - 2u64 < dst.len) { dst[op - 2u64].toU64() } else { 0u64 }
+      } else {
+        for (k in 0u64 until n) {
+          if (nb < 15u64) {
+            val (b6, n6, i6, o6) = refill(src, bb, nb, ip, over)
+            bb = b6
+            nb = n6
+            ip = i6
+            over = o6
+          }
+          val ctx = (CTX_LUT[(lutBase +% p1) & 2047u64] | CTX_LUT[(lutBase +% 256u64 +% p2) & 2047u64]).toU64() & 63u64
+          val tab = ws.loadLe32(W_CTXOFF + ctx * 4u64).toU64()
+          val ls = hdecLit(ws, tab, bb)
+          bb = bb >> (ls & 15u64)
+          nb = (nb -% (ls & 15u64)) & 63u64
+          val lit = (ls >> 8) & 255u64
+          if (op < dst.len) { dst[op] = lit.truncU8() }
+          op = op + 1u64
+          p2 = p1
+          p1 = lit
+        }
       }
-      val ctx = CTX_LUT[(lutBase +% p1) & 2047u64].toU64() | CTX_LUT[(lutBase +% 256u64 +% p2) & 2047u64].toU64()
-      val tree = ld8(ws, cmapBase +% ctx)
-      val tab = ld32(ws, W_LOFF +% tree *% 4u64)
-      val ls = hdecLit(ws, tab, bb)
-      bb = bb >> (ls & 15u64)
-      nb = (nb -% (ls & 15u64)) & 63u64
-      val lit = (ls >> 8) & 255u64
-      if (op < dst.len) { dst[op] = lit.truncU8() }
-      op = op + 1u64
-      p2 = p1
-      p1 = lit
     }
+    if (left != 0u64) { status = perr(ERR_INTERNAL); break }
     if (over > 8u64) { status = perr(ERR_TRUNCATED); break }
     if (op >= end) { break }
     // the distance
@@ -282,6 +370,7 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
         dcmapBase = W_CMAPD + (stGet(ws, S_BT + 2u64) & 255u64) * 4u64
       }
       blen2 = blen2 -% 1u64
+      // the symbol and its extra bits: at most 15 + 24 after a refill
       val (b6, n6, i6, o6) = refill(src, bb, nb, ip, over)
       bb = b6
       nb = n6
@@ -295,11 +384,22 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
       nb = (nb -% (ds & 15u64)) & 63u64
       val dcode = (ds >> 8) & 1023u64
       push = true
-      if (dcode == 0u64) { push = false }
+      if (dcode >= 16u64 + ndirect) {
+        val x = (dcode -% ndirect -% 16u64) & 1023u64
+        val postfix = x & ((1u64 << npost) - 1u64)
+        val h = (x >> npost) & 63u64
+        val nbits = (1u64 + (h >> 1)) & 31u64
+        val offset = ((2u64 + (h & 1u64)) << nbits) -% 4u64
+        val extra = bb & ((1u64 << nbits) -% 1u64)
+        bb = bb >> nbits
+        nb = (nb -% nbits) & 63u64
+        dist = (((offset +% extra) & 0xFFFFFFFFu64) << npost) +% postfix +% ndirect +% 1u64
+      } else if (dcode >= 16u64) { dist = dcode - 15u64 }
+      else if (dcode == 0u64) { push = false }
       else if (dcode == 1u64) { dist = d2 }
       else if (dcode == 2u64) { dist = d3 }
       else if (dcode == 3u64) { dist = d4 }
-      else if (dcode < 16u64) {
+      else {
         val base = if (dcode < 10u64) { d1 } else { d2 }
         val kk = (dcode -% 4u64) % 6u64
         val delta = 1u64 + (kk >> 1)
@@ -308,22 +408,6 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
           if (base <= delta) { status = perr(ERR_DISTANCE); break }
           dist = base - delta
         }
-      } else if (dcode < 16u64 + ndirect) { dist = dcode - 15u64 }
-      else {
-        val x = (dcode -% ndirect -% 16u64) & 1023u64
-        val postfix = x & ((1u64 << npost) - 1u64)
-        val h = (x >> npost) & 63u64
-        val nbits = (1u64 + (h >> 1)) & 31u64
-        val offset = ((2u64 + (h & 1u64)) << nbits) -% 4u64
-        val (b7, n7, i7, o7) = refill(src, bb, nb, ip, over)
-        bb = b7
-        nb = n7
-        ip = i7
-        over = o7
-        val extra = bb & ((1u64 << nbits) -% 1u64)
-        bb = bb >> nbits
-        nb = (nb -% nbits) & 63u64
-        dist = (((offset +% extra) & 0xFFFFFFFFu64) << npost) +% postfix +% ndirect +% 1u64
       }
     }
     val maxDist = if (op < maxBack) { op } else { maxBack }

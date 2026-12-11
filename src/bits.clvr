@@ -32,7 +32,8 @@ const W_SORT: U64 = 2129664u64       // U16: its symbols sorted by code length
 const W_WORD: U64 = 2131712u64       // a transformed dictionary word (<= 37 bytes)
 const W_MTF: U64 = 2131776u64        // the move-to-front list of the context map transform
 const W_ST: U64 = 2132032u64         // the state: 32 U64 slots
-const WS_SIZE: U64 = 2132288u64
+const W_CTXOFF: U64 = 2132288u64     // U32: the literal tree of each of the 64 contexts (current block type)
+const WS_SIZE: U64 = 2132544u64
 
 const LIT_TREE_MAX: U64 = 632u64
 const CMD_TREE_MAX: U64 = 1080u64
