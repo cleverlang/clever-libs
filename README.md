@@ -19,10 +19,10 @@ replace the zxcvbn JavaScript in clevertools' password tools.
 - **No allocation.** The caller provides the workspace (`clever_passwd_ws_size()`, about 1 MiB)
   and the result buffer. Every export is `@noabort(strict)` and proven. There is no `unsafe`,
   and the wasm has no imports.
-- **Speed (Node 25, V8).** The full JavaScript result object costs 6–17 µs per typical
-  password, against 70–760 µs for zxcvbn. That is 12–80x faster on short passwords and
-  up to thousands of times faster on long ones, where zxcvbn's l33t enumeration explodes.
-  See BENCHMARKS.md.
+- **Speed (Node 24, V8, LLVM wasm).** The full JavaScript result object costs 3–7 µs per
+  short password, against 57–792 µs for zxcvbn: 19–107x faster. On 60–200-unit passwords
+  it is 431x faster (0.65 ms against 282 ms), because zxcvbn's l33t enumeration explodes there.
+  The direct wasm is 11–262x faster. See BENCHMARKS.md.
 
 ## JavaScript
 

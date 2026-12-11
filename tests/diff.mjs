@@ -90,6 +90,7 @@ const keys = ["pattern", "i", "j", "token", "guesses", "rank", "dictionary_name"
   "uppercase_variations", "l33t_variations", "base_guesses", "graph", "turns", "shifted_count", "base_token", "repeat_count",
   "sequence_name", "sequence_space", "ascending", "regex_name", "separator", "year", "month", "day"];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+let nLong = 0, longScoreSame = 0;
 let scoreSame = 0, diffs = 0, logMax = 0, n = 0, maxLen = 0;
 const seen = new Set();
 const fails = [];
@@ -102,13 +103,18 @@ for (let t = 0; t < N; t++) {
   seen.add(pw);
   maxLen = Math.max(maxLen, pw.length);
   const user = t >= COMMON && rnd() < 0.05 ? Array.from({ length: 1 + ri(4) }, () => pick([word(), pw.slice(0, 1 + ri(6)), year(), ri(100), true])) : [];
-  const want = zxcvbn(pw, user), got = zx.estimate(pw, user);
+  // over 256 units the core analyses the first 256 (README.md): every field is compared with
+  // zxcvbn's on those, and the score also with zxcvbn's on the whole password (reported)
+  const long = pw.length > 256;
+  const want = zxcvbn(long ? pw.slice(0, 256) : pw, user), got = zx.estimate(pw, user);
+  const fullScore = long ? zxcvbn(pw, user).score : want.score;
+  if (long) { nLong++; if (fullScore === got.score) longScoreSame++; }
   if (caseOut && !user.length && pw.length <= 256) {
     const b = Buffer.alloc(8); b.writeDoubleLE(want.guesses);
     cases.push(`${Buffer.from(pw, "utf16le").toString("hex") || "-"} ${b.readBigUInt64LE().toString(16)} ${want.score}`);
   }
   n++;
-  if (got.score === want.score) scoreSame++;
+  if (got.score === fullScore) scoreSame++; // against zxcvbn on the whole password
   const coreLog = got.raw;
   const why = [];
   if (!Object.is(got.guesses, want.guesses)) why.push(`guesses ${got.guesses} vs ${want.guesses}`);
@@ -133,5 +139,6 @@ for (let t = 0; t < N; t++) {
 }
 for (const f of fails) console.log("DIFF " + f);
 if (caseOut) writeFileSync(caseOut, cases.join("\n") + "\n");
+if (nLong) console.log(`over 256 units: ${nLong} passwords (compared on their first 256 units); score equal to zxcvbn's on the whole password for ${longScoreSame}`);
 console.log(`diff: ${n} passwords (longest ${maxLen} units), ${n - diffs} identical in every field, ${diffs} differing; score agreement ${(100 * scoreSame / n).toFixed(3)}%`);
 process.exit(diffs ? 1 : 0);

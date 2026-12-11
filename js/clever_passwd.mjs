@@ -53,6 +53,8 @@ const DICTS = [null, "passwords", "english_wikipedia", "female_names", "surnames
 const GRAPHS = ["qwerty", "dvorak", "keypad", "mac_keypad"];
 const SEQ_NAMES = ["lower", "upper", "digits", "unicode"];
 const MAXN = 256;
+const L33T_CH = "4@8({[<3691!|70$5+%2"; // src/guess.clvr L33T_CH, LETTER
+const LETTERS = " abcegilostxz";
 const log10 = (n) => Math.log(n) / Math.log(10); // zxcvbn's own
 
 export async function createPasswd({ wasm, dict, lists, refYear = new Date().getFullYear() }) {
@@ -156,9 +158,15 @@ export async function createPasswd({ wasm, dict, lists, refYear = new Date().get
         if (m.reversed) {
           m.matched_word = [...pw].reverse().join("").toLowerCase().slice(n - 1 - j, n - i);
         } else if (m.l33t) {
+          // the whole table (20 nibbles); zxcvbn's sub: the pairs whose char is in the token
+          const table = {};
+          for (let k = 0; k < 20; k++) {
+            const l = (o.getUint8(at + 40 + (k >> 1)) >> (4 * (k & 1))) & 15;
+            if (l) table[L33T_CH[k]] = LETTERS[l];
+          }
           m.sub = {};
-          for (let p = 0; p < o.getUint8(at + 3); p++) m.sub[String.fromCharCode(o.getUint8(at + 40 + 2 * p))] = String.fromCharCode(o.getUint8(at + 41 + 2 * p));
-          m.matched_word = pw.split("").map((c) => m.sub[c] || c).join("").toLowerCase().slice(i, j + 1);
+          for (const [c, l] of Object.entries(table)) if (m.token.includes(c)) m.sub[c] = l;
+          m.matched_word = pw.split("").map((c) => table[c] || c).join("").toLowerCase().slice(i, j + 1);
           m.sub_display = Object.entries(m.sub).map(([k, v]) => `${k} -> ${v}`).join(", ");
         } else {
           m.matched_word = pw.toLowerCase().slice(i, j + 1);

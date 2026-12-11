@@ -15,10 +15,14 @@ package passwd
 //   128 the sequence: 64 bytes per match (OUT_ENTRY)
 //
 // A match: 0 U8 pattern (K_*), 1 U8 dictionary 1..7 / graph 0..3 / sequence name 0..3 /
-// date: 1 with a separator, 2 U8 flags (F_*), 3 U8 l33t pairs, 4 U16 i, 6 U16 j, 8 F64 guesses,
+// date: 1 with a separator, 2 U8 flags (F_*), 3 U8 0, 4 U16 i, 6 U16 j, 8 F64 guesses,
 // 16 U32 rank / turns / base length / sequence space / year, 20 U32 shifted count / repeat
 // count / month | day << 8, 24 F64 uppercase variations / base guesses / date separator (U16),
-// 32 F64 l33t variations, 40 the l33t pairs in use: (substitute, letter) bytes.
+// 32 F64 l33t variations, 40 the whole l33t table: 20 nibbles (byte 40 + k / 2, low nibble for
+// even k), the letter (1..12, LETTER) substitute char k (L33T_CH) stands for, 0 for none. zxcvbn
+// reports as `sub` the pairs whose char occurs in the token, but its matched_word translates the
+// whole password with the whole table (which differs when a U+0130 before the match shifts the
+// lower-cased string), so the host gets the whole table.
 
 const OUT_HDR: U64 = 128u64
 const OUT_ENTRY: U64 = 64u64
@@ -201,28 +205,15 @@ fun writeFeedback(ws: &Bytes, out: &mut Bytes, n: U64, score: U64) {
   }
 }
 
-// the l33t pairs of table s in use over [i, j], written at `at`; their count
-fun writePairs(ws: &Bytes, out: &mut Bytes, at: U64, s: U64, i: U64, j: U64): U64 {
+// l33t table s as 20 nibbles at `at` + 40
+fun writeTable(ws: &Bytes, out: &mut Bytes, at: U64, s: U64) {
   val lo = g64(ws, W_SUB +% 16u64 *% (s & 0x3ffu64))
   val hi = g64(ws, W_SUB +% 16u64 *% (s & 0x3ffu64) +% 8u64)
-  var cnt = 0u64
-  for (k in 0u64 until 20u64) {
-    val letter = subGet(lo, hi, k)
-    if (letter != 0u64 && letter <= 12u64 && cnt < 12u64) {
-      val ch = L33T_CH[k].toU64()
-      var used = false
-      for (q in i until j +% 1u64) {
-        if (q >= MAXN) { break }
-        if (su(ws, q) == ch) { used = true; break }
-      }
-      if (used) {
-        p8(out, at +% 40u64 +% 2u64 *% cnt, ch)
-        p8(out, at +% 41u64 +% 2u64 *% cnt, LETTER[letter].toU64())
-        cnt = cnt +% 1u64
-      }
-    }
+  for (b in 0u64 until 10u64) {
+    val l0 = subGet(lo, hi, 2u64 *% b)
+    val l1 = subGet(lo, hi, 2u64 *% b +% 1u64)
+    p8(out, at +% 40u64 +% b, (if (l0 <= 12u64) { l0 } else { 0u64 }) | ((if (l1 <= 12u64) { l1 } else { 0u64 }) << 4))
   }
-  cnt
 }
 
 fun writeSequence(ws: &Bytes, out: &mut Bytes, n: U64) {
@@ -265,8 +256,7 @@ fun writeSequence(ws: &Bytes, out: &mut Bytes, n: U64) {
           val lo = g64(ws, W_SUB +% 16u64 *% (s & 0x3ffu64))
           val hi = g64(ws, W_SUB +% 16u64 *% (s & 0x3ffu64) +% 8u64)
           p64(out, at +% 32u64, l33tVariations(ws, i, j, lo, hi))
-          val np = writePairs(ws, out, at, s, i, j)
-          p8(out, at +% 3u64, np)
+          writeTable(ws, out, at, s)
         } else {
           p64(out, at +% 32u64, SF_ONE)
         }
