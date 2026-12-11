@@ -180,7 +180,9 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
   var cmdTab = ld32(ws, W_COFF + (stGet(ws, S_BT + 1u64) & 255u64) * 4u64)
   var dcmapBase = W_CMAPD + (stGet(ws, S_BT + 2u64) & 255u64) * 4u64
   var status = 0u64
-  for (it in 0u64 until mlen +% 1u64) {
+  // Every command writes a byte or consumes a bit: one that writes nothing is a dictionary
+  // reference whose transform omits the whole word, and its distance has extra bits.
+  for (it in 0u64 until mlen +% (src.len +% 16u64) *% 8u64) {
     if (op >= end) { break }
     val (b1, n1, i1, o1) = refill(src, bb, nb, ip, over)
     bb = b1
@@ -341,6 +343,7 @@ fun decodeCommands(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, mlen: U64): U64
       op = op + cpLen
     }
   }
+  if (status == 0u64 && op < end) { status = perr(ERR_INTERNAL) }
   saveBits(ws, bb, nb, ip, over)
   stSet(ws, S_OP, op)
   stSet(ws, S_D1, d1)
