@@ -1,0 +1,669 @@
+package brotli
+
+// A Brotli encoder of the simple kind (the reference encoder's qualities 0..4 do without
+// context modelling too): greedy LZ77 over a hash table, one block type per category, one
+// literal tree, one distance tree, NPOSTFIX = NDIRECT = 0. The input goes in meta-blocks
+// of up to META bytes; each is parsed into commands, its three prefix codes are built from
+// the commands' histograms, and it is written, or stored uncompressed when that is
+// smaller. Distances reach back across meta-blocks, up to the window.
+//
+// Quality (0..4) chooses the match finder: hash bits, bucket ways, skipping over input
+// without matches (0, 1), lazy matching (4).
+
+const META: U64 = 262144u64          // the largest meta-block (2^18)
+const CMD_CAP: U64 = 65540u64        // commands of a meta-block: each copies >= 4 bytes, but the last
+const MIN_MATCH4: U64 = 4u64
+
+// workspace
+const E_ST: U64 = 0u64               // 32 U64 slots
+const E_LFREQ: U64 = 256u64          // 256 U32 literal frequencies
+const E_CFREQ: U64 = 1280u64         // 704 U32 insert-and-copy frequencies
+const E_DFREQ: U64 = 4096u64         // 64 U32 distance frequencies
+const E_PFREQ: U64 = 4352u64         // 18 U32 code length code frequencies
+const E_LLEN: U64 = 4480u64          // code lengths: literals
+const E_CLEN: U64 = 4736u64          // insert-and-copy
+const E_DLEN: U64 = 5440u64          // distances
+const E_PLEN: U64 = 5504u64          // code length code
+const E_LCODE: U64 = 5536u64         // U16 codes (bit-reversed)
+const E_CCODE: U64 = 6048u64
+const E_DCODE: U64 = 7456u64
+const E_PCODE: U64 = 7584u64
+const E_RLE: U64 = 7648u64           // U16 code length symbols: symbol | extra << 5
+const E_SC: U64 = 9088u64            // SC_SIZE bytes for buildLengths
+const E_LPK: U64 = 20480u64          // U32 code | length << 16: literals (256)
+const E_CPK: U64 = 21504u64          // insert-and-copy (704)
+const E_DPK: U64 = 24320u64          // distances (64)
+const E_CMDS: U64 = 24576u64         // CMD_CAP commands of 16 bytes (see emitCmd)
+const E_HCNT: U64 = 1073216u64       // 2^16 U8 bucket counters
+const E_FIXED: U64 = 1138752u64      // then the hash table: 2^hbits x ways U32 (position + 1)
+
+// state slots (the bit writer and the distance ring)
+const B_ACC: U64 = 0u64
+const B_N: U64 = 1u64
+const B_POS: U64 = 2u64
+const B_OVF: U64 = 3u64
+const E_D1: U64 = 4u64
+const E_D2: U64 = 5u64
+const E_D3: U64 = 6u64
+const E_D4: U64 = 7u64
+
+inline fun qHashBits(q: U64): U64 = if (q == 0u64) { 14u64 } else if (q == 1u64) { 15u64 } else { 16u64 }
+inline fun qWays(q: U64): U64 = if (q <= 2u64) { 1u64 } else if (q == 3u64) { 4u64 } else { 8u64 }
+
+// The encoder's workspace bytes at quality q.
+fun encodeWsSize(q: U64): U64 {
+  val qq = if (q > 4u64) { 4u64 } else { q }
+  E_FIXED + (1u64 << qHashBits(qq)) * qWays(qq) * 4u64
+}
+
+// The most bytes the encoding of n bytes takes: every meta-block stored uncompressed if
+// need be (4 header bytes and its bytes), the stream header and the final empty block.
+fun encodeBound(n: U64): U64 {
+  if (n >= 0x1000000000000u64) { return 0u64 }
+  n + ((n >> 18) + 1u64) * 4u64 + 8u64
+}
+
+inline fun ew32(ew: &Bytes, at: U64): U64 = ld32(ew, at)
+inline fun ewSt(ew: &Bytes, slot: U64): U64 =
+  if (ew.len >= E_FIXED) { ew.loadLe64(E_ST + (slot & 31u64) * 8u64) } else { 0u64 }
+inline fun ewSet(ew: &mut Bytes, slot: U64, v: U64) {
+  if (ew.len >= E_FIXED) { ew.storeLe64(E_ST + (slot & 31u64) * 8u64, v) }
+}
+
+// ---------------------------------------------------------------- the bit writer (headers)
+
+// Appends the n <= 32 low bits of v.
+fun bwPut(dst: &mut Bytes, ew: &mut Bytes, v: U64, n0: U64) {
+  val n = n0 & 63u64
+  var acc = ewSt(ew, B_ACC) | ((v & ((1u64 << n) -% 1u64)) << (ewSt(ew, B_N) & 63u64))
+  var nb = (ewSt(ew, B_N) & 63u64) + n
+  var pos = ewSt(ew, B_POS)
+  for (i in 0u64 until 8u64) {
+    if (nb >= 8u64) {
+      if (pos < dst.len) { dst[pos] = (acc & 255u64).truncU8() } else { ewSet(ew, B_OVF, 1u64) }
+      pos = pos +% 1u64
+      acc = acc >> 8
+      nb = nb - 8u64
+    }
+  }
+  ewSet(ew, B_ACC, acc)
+  ewSet(ew, B_N, nb & 63u64)
+  ewSet(ew, B_POS, pos)
+}
+
+// Pads with zero bits to a byte boundary and flushes: the position of the next byte.
+fun bwAlign(dst: &mut Bytes, ew: &mut Bytes): U64 {
+  val n = ewSt(ew, B_N) & 7u64
+  if (n != 0u64) { bwPut(dst, ew, 0u64, 8u64 - n) }
+  ewSt(ew, B_POS)
+}
+
+// ---------------------------------------------------------------- length codes
+
+inline fun log2Floor(x: U64): U64 = if (x == 0u64) { 0u64 } else { 63u64 - clz(x).toU64() }
+
+// The insert length code of an insert length (the reference encoder's GetInsertLengthCode).
+fun insCode(n: U64): U64 {
+  if (n < 6u64) { return n }
+  if (n < 130u64) {
+    val nbits = log2Floor(n - 2u64) - 1u64
+    return ((nbits << 1) + ((n - 2u64) >> (nbits & 63u64)) + 2u64) & 31u64
+  }
+  if (n < 2114u64) { return (log2Floor(n - 66u64) + 10u64) & 31u64 }
+  if (n < 6210u64) { return 21u64 }
+  if (n < 22594u64) { return 22u64 }
+  23u64
+}
+
+// The copy length code of a copy length >= 2 (GetCopyLengthCode).
+fun copyCode(n: U64): U64 {
+  if (n < 10u64) { return (n -% 2u64) & 31u64 }
+  if (n < 134u64) {
+    val nbits = log2Floor(n - 6u64) - 1u64
+    return ((nbits << 1) + ((n - 6u64) >> (nbits & 63u64)) + 4u64) & 31u64
+  }
+  if (n < 2118u64) { return (log2Floor(n - 70u64) + 12u64) & 31u64 }
+  23u64
+}
+
+// The insert-and-copy symbol of insert code ic and copy code cc, with the implicit last
+// distance (cells 0, 1) when `last` and the codes allow it.
+fun cmdSymbol(ic: U64, cc: U64, last: Bool): U64 {
+  val i = ic % 24u64
+  val c = cc % 24u64
+  val low = ((i & 7u64) << 3) | (c & 7u64)
+  if (last && i < 8u64 && c < 16u64) { return (if (c < 8u64) { 0u64 } else { 64u64 }) | low }
+  val ig = i >> 3
+  val cg = c >> 3
+  val cell = if (ig == 0u64) { if (cg == 0u64) { 2u64 } else if (cg == 1u64) { 3u64 } else { 6u64 } }
+    else if (ig == 1u64) { if (cg == 0u64) { 4u64 } else if (cg == 1u64) { 5u64 } else { 8u64 } }
+    else { if (cg == 0u64) { 7u64 } else if (cg == 1u64) { 9u64 } else { 10u64 } }
+  (cell << 6) | low
+}
+
+// The distance symbol (NPOSTFIX = NDIRECT = 0) of distance d >= 1, with its extra bits'
+// value and count: sym | extra << 8 | nbits << 40.
+fun distSymbol(d: U64): U64 {
+  val v = (d & 0xFFFFFFFu64) + 3u64
+  val nbits = log2Floor(v) - 1u64
+  val prefix = (v >> nbits) & 1u64
+  val sym = 16u64 + 2u64 * (nbits - 1u64) + prefix
+  val extra = v - ((2u64 + prefix) << nbits)
+  (sym & 255u64) | ((extra & 0xFFFFFFFFu64) << 8) | ((nbits & 31u64) << 40)
+}
+
+// ---------------------------------------------------------------- storing a prefix code
+
+const CLW_CODE: Array<U8, 6> = [0, 7, 3, 2, 1, 15]   // the fixed code of code length code lengths
+const CLW_BITS: Array<U8, 6> = [2, 4, 3, 2, 2, 4]
+
+// Appends one code length symbol (with its extra bits) to the RLE list at E_RLE: the new count.
+inline fun rlePush(ew: &mut Bytes, k: U64, sym: U64, extra: U64): U64 {
+  if (k < 704u64) { st16(ew, E_RLE + k * 2u64, (sym & 31u64) | ((extra & 7u64) << 5)) }
+  if (k < 704u64) { k + 1u64 } else { k }
+}
+
+// Reverses the RLE list's entries [a, b).
+fun rleReverse(ew: &mut Bytes, a: U64, b: U64) {
+  if (b <= a || b > 704u64) { return }
+  val n = b - a
+  for (i in 0u64 until n / 2u64) {
+    val x = ld16(ew, E_RLE + (a + i) * 2u64)
+    val y = ld16(ew, E_RLE + (b - 1u64 - i) * 2u64)
+    st16(ew, E_RLE + (a + i) * 2u64, y)
+    st16(ew, E_RLE + (b - 1u64 - i) * 2u64, x)
+  }
+}
+
+// The code lengths ew[lensAt, lensAt + last) as code length symbols (the reference
+// encoder's WriteHuffmanTree, always run-length coding): the number of symbols at E_RLE.
+fun rleLengths(ew: &mut Bytes, lensAt: U64, last: U64): U64 {
+  var k = 0u64
+  var prev = 8u64
+  var i = 0u64
+  for (it in 0u64 until 704u64) {
+    if (i >= last) { break }
+    val v = ld8(ew, lensAt +% i) & 15u64
+    var run = 1u64
+    for (j in 0u64 until 704u64) {
+      if (i + run >= last || (ld8(ew, lensAt +% i +% run) & 15u64) != v) { break }
+      run = run + 1u64
+    }
+    i = i + run
+    var r = run
+    if (v == 0u64) {
+      if (r == 11u64) { k = rlePush(ew, k, 0u64, 0u64); r = r - 1u64 }
+      if (r < 3u64) { for (j in 0u64 until r) { k = rlePush(ew, k, 0u64, 0u64) } }
+      else {
+        val start = k
+        r = r - 3u64
+        for (j in 0u64 until 16u64) {
+          k = rlePush(ew, k, 17u64, r & 7u64)
+          r = r >> 3
+          if (r == 0u64) { break }
+          r = r - 1u64
+        }
+        rleReverse(ew, start, k)
+      }
+    } else {
+      if (prev != v) { k = rlePush(ew, k, v, 0u64); r = r - 1u64 }
+      if (r == 7u64) { k = rlePush(ew, k, v, 0u64); r = r - 1u64 }
+      if (r < 3u64) { for (j in 0u64 until r) { k = rlePush(ew, k, v, 0u64) } }
+      else {
+        val start = k
+        r = r - 3u64
+        for (j in 0u64 until 16u64) {
+          k = rlePush(ew, k, 16u64, r & 3u64)
+          r = r >> 2
+          if (r == 0u64) { break }
+          r = r - 1u64
+        }
+        rleReverse(ew, start, k)
+      }
+      prev = v
+    }
+  }
+  k
+}
+
+// Builds and writes the prefix code of an alphabet of n symbols (bits: the bit length of
+// n - 1) from the U32 frequencies at ew[freqAt..]; its lengths go to ew[lensAt..] and its
+// packed codes (code | length << 16) to ew[packAt..]. A symbol of frequency 0 may get no code.
+fun storeCode(dst: &mut Bytes, ew: &mut Bytes, freqAt: U64, n0: U64, bits: U64, lensAt: U64, codesAt: U64, packAt: U64) {
+  val n = if (n0 > 704u64) { 704u64 } else { n0 }
+  var used = 0u64
+  var sy = [0u64; 4]
+  for (s in 0u64 until n) {
+    if (ld32(ew, freqAt +% s *% 4u64) != 0u64) {
+      if (used < 4u64) { sy[used] = s }
+      used = used + 1u64
+    }
+  }
+  for (s in 0u64 until n) { st32(ew, packAt +% s *% 4u64, 0u64) }
+  if (used <= 1u64) {
+    // one symbol (or none: any code will do): a simple code, 0 bits a symbol
+    bwPut(dst, ew, 1u64, 2u64)
+    bwPut(dst, ew, 0u64, 2u64)
+    bwPut(dst, ew, sy[0], bits)
+    return
+  }
+  buildLengths(ew, freqAt, n, lensAt, 15u64, E_SC)
+  buildCodes(ew, lensAt, n, codesAt)
+  for (s in 0u64 until n) {
+    val l = ld8(ew, lensAt +% s)
+    if (l != 0u64) { st32(ew, packAt +% s *% 4u64, ld16(ew, codesAt +% s *% 2u64) | (l << 16)) }
+  }
+  if (used <= 4u64) {
+    // a simple code: the decoder gives the listed symbols lengths by their count, and
+    // canonical codes in symbol order, as buildCodes does
+    bwPut(dst, ew, 1u64, 2u64)
+    bwPut(dst, ew, used - 1u64, 2u64)
+    // order: by length (the 1-bit symbol first, then 2, then 3)
+    for (l in 1u64 until 4u64) {
+      for (i in 0u64 until 4u64) {
+        if (i < used && ld8(ew, lensAt +% sy[i]) == l) { bwPut(dst, ew, sy[i], bits) }
+      }
+    }
+    if (used == 4u64) { bwPut(dst, ew, if (ld8(ew, lensAt +% sy[0]) == 2u64) { 0u64 } else { 1u64 }, 1u64) }
+    return
+  }
+  // a complex code: run-length coded lengths up to the last used symbol
+  var last = 0u64
+  for (s in 0u64 until n) { if (ld8(ew, lensAt +% s) != 0u64) { last = s + 1u64 } }
+  val k = rleLengths(ew, lensAt, last)
+  for (i in 0u64 until 18u64) { st32(ew, E_PFREQ + i * 4u64, 0u64) }
+  for (i in 0u64 until k) {
+    val sym = ld16(ew, E_RLE + i * 2u64) & 31u64
+    val at = E_PFREQ + (sym % 18u64) * 4u64
+    st32(ew, at, ld32(ew, at) +% 1u64)
+  }
+  buildLengths(ew, E_PFREQ, 18u64, E_PLEN, 5u64, E_SC)
+  buildCodes(ew, E_PLEN, 18u64, E_PCODE)
+  var hskip = 0u64
+  if (ld8(ew, E_PLEN + CL_ORDER[0].toU64()) == 0u64 && ld8(ew, E_PLEN + CL_ORDER[1].toU64()) == 0u64) {
+    hskip = 2u64
+    if (ld8(ew, E_PLEN + CL_ORDER[2].toU64()) == 0u64) { hskip = 3u64 }
+  }
+  var store = 18u64
+  for (i in 0u64 until 18u64) {
+    if (store > 0u64 && ld8(ew, E_PLEN + CL_ORDER[(store - 1u64) % 18u64].toU64()) == 0u64) { store = store - 1u64 }
+  }
+  bwPut(dst, ew, hskip, 2u64)
+  for (i in 0u64 until 18u64) {
+    if (i >= hskip && i < store) {
+      val v = ld8(ew, E_PLEN + CL_ORDER[i].toU64()) % 6u64
+      bwPut(dst, ew, CLW_CODE[v].toU64(), CLW_BITS[v].toU64())
+    }
+  }
+  for (i in 0u64 until k) {
+    val e = ld16(ew, E_RLE + i * 2u64)
+    val sym = e & 31u64
+    bwPut(dst, ew, ld16(ew, E_PCODE + (sym % 18u64) * 2u64), ld8(ew, E_PLEN + (sym % 18u64)))
+    if (sym == 16u64) { bwPut(dst, ew, e >> 5, 2u64) }
+    if (sym == 17u64) { bwPut(dst, ew, e >> 5, 3u64) }
+  }
+}
+
+// ---------------------------------------------------------------- parsing
+
+// How many bytes at src[a..] and src[b..] agree, at most max (a < b, b + max <= src.len).
+fun matchLen(src: &Bytes, a: U64, b: U64, max: U64): U64 {
+  if (a >= b || b > src.len || max > src.len - b) { return 0u64 }
+  var k = 0u64
+  for (it in 0u64 until (max >> 3) + 1u64) {
+    if (k > max || max - k < 8u64) { break }
+    val x = src.loadLe64(a + k) ^ src.loadLe64(b + k)
+    if (x != 0u64) { return k + (ctz(x).toU64() >> 3) }
+    k = k + 8u64
+  }
+  for (j in 0u64 until 8u64) {
+    if (k >= max || src[a + k] != src[b + k]) { break }
+    k = k + 1u64
+  }
+  k
+}
+
+inline fun hash4(src: &Bytes, p: U64, hbits: U64): U64 =
+  if (p <= src.len && src.len - p >= 4u64) {
+    ((src.loadLe32(p) *% 0x1E35A7BDu32) >> ((32u64 - (hbits & 31u64)) & 31u64).truncU32()).toU64() & 0xFFFFu64
+  } else { 0u64 }
+
+// Inserts position p (p + 4 <= src.len) into its bucket.
+inline fun hashInsert(ew: &mut Bytes, src: &Bytes, p: U64, hbits: U64, ways: U64) {
+  val h = hash4(src, p, hbits)
+  val c = ld8(ew, E_HCNT + h)
+  st8(ew, E_HCNT + h, (c + 1u64) & 255u64)
+  st32(ew, E_FIXED +% (h *% ways +% (c & (ways -% 1u64))) *% 4u64, p +% 1u64)
+}
+
+// Records a command (insert ins literals from src[lit..], then copy `copy` bytes from
+// distance dist; copy 0: the last command of a meta-block, literals only) at E_CMDS[k] and
+// counts its symbols. Distance codes 0..3 for the four last distances (the decoder's ring:
+// code 0 changes nothing, the others push), else the explicit code. A command record:
+// U32 insert length, U32 copy length, U32 symbol | distance symbol << 10 | extra bits << 16 |
+// has a distance << 31, U32 the distance's extra bits.
+fun emitCmd(ew: &mut Bytes, src: &Bytes, k: U64, lit: U64, ins: U64, copy: U64, dist: U64) {
+  if (k >= CMD_CAP || ew.len < E_FIXED) { return }
+  for (i in 0u64 until ins) {
+    val at = lit +% i
+    if (at < src.len) {
+      val f = E_LFREQ + src[at].toU64() * 4u64
+      st32(ew, f, ld32(ew, f) +% 1u64)
+    }
+  }
+  val ic = insCode(ins)
+  var sym = 0u64
+  var dsym = 0u64
+  var extra = 0u64
+  var nbits = 0u64
+  var hasDist = 0u64
+  if (copy == 0u64) {
+    sym = cmdSymbol(ic, 0u64, true)
+  } else {
+    val cc = copyCode(copy)
+    val d1 = ewSt(ew, E_D1)
+    val d2 = ewSt(ew, E_D2)
+    val d3 = ewSt(ew, E_D3)
+    if (dist == d1) {
+      sym = cmdSymbol(ic, cc, true)
+      if (sym >= 128u64) { hasDist = 1u64 }
+    } else {
+      sym = cmdSymbol(ic, cc, false)
+      hasDist = 1u64
+      if (dist == d2) { dsym = 1u64 }
+      else if (dist == d3) { dsym = 2u64 }
+      else if (dist == ewSt(ew, E_D4)) { dsym = 3u64 }
+      else {
+        val ds = distSymbol(dist)
+        dsym = ds & 255u64
+        extra = (ds >> 8) & 0xFFFFFFFFu64
+        nbits = (ds >> 40) & 31u64
+      }
+      ewSet(ew, E_D4, d3)
+      ewSet(ew, E_D3, d2)
+      ewSet(ew, E_D2, d1)
+      ewSet(ew, E_D1, dist)
+    }
+  }
+  sym = sym % 704u64
+  dsym = dsym & 63u64
+  val cf = E_CFREQ + sym * 4u64
+  st32(ew, cf, ld32(ew, cf) +% 1u64)
+  if (hasDist == 1u64) {
+    val df = E_DFREQ + dsym * 4u64
+    st32(ew, df, ld32(ew, df) +% 1u64)
+  }
+  val at = E_CMDS + k * 16u64
+  ew.storeLe32(at, ins.truncU32())
+  ew.storeLe32(at + 4u64, copy.truncU32())
+  ew.storeLe32(at + 8u64, (sym | (dsym << 10) | (nbits << 16) | (hasDist << 31)).truncU32())
+  ew.storeLe32(at + 12u64, extra.truncU32())
+}
+
+// Parses src[start, end) into commands (greedy, quality q): their count.
+fun parseBlock(ew: &mut Bytes, src: &Bytes, start: U64, end: U64, q: U64, maxDist: U64): U64 {
+  if (end > src.len || start > end || ew.len < encodeWsSize(q)) { return 0u64 }
+  val hbits = qHashBits(q)
+  val ways = qWays(q)
+  val skipShift = if (q == 0u64) { 4u64 } else if (q == 1u64) { 6u64 } else { 63u64 }
+  for (i in 0u64 until 256u64) { st32(ew, E_LFREQ + i * 4u64, 0u64) }
+  for (i in 0u64 until 704u64) { st32(ew, E_CFREQ + i * 4u64, 0u64) }
+  for (i in 0u64 until 64u64) { st32(ew, E_DFREQ + i * 4u64, 0u64) }
+  var k = 0u64
+  var p = start
+  var lit = start
+  var misses = 0u64
+  for (it in 0u64 until end - start) {
+    if (p >= end || end - p < 8u64 || k + 2u64 >= CMD_CAP) { break }
+    val room = end - p
+    var len = 0u64
+    var dist = 0u64
+    // the last distance first
+    val d1 = ewSt(ew, E_D1)
+    if (d1 >= 1u64 && d1 <= p && d1 <= maxDist && src.loadLe32(p - d1) == src.loadLe32(p)) {
+      len = matchLen(src, p - d1, p, room)
+      dist = d1
+    }
+    val h = hash4(src, p, hbits)
+    val cur = src.loadLe32(p)
+    for (w in 0u64 until 8u64) {
+      if (w >= ways) { break }
+      val c1 = ld32(ew, E_FIXED +% (h *% ways +% w) *% 4u64)
+      if (c1 != 0u64 && c1 <= p) {
+        val c = c1 - 1u64
+        if (p - c <= maxDist && c + 4u64 <= src.len && src.loadLe32(c) == cur) {
+          val l = matchLen(src, c, p, room)
+          if (l > len + 1u64 || (l > len && p - c < dist)) {
+            len = l
+            dist = p - c
+          }
+        }
+      }
+    }
+    hashInsert(ew, src, p, hbits, ways)
+    if (len >= MIN_MATCH4) {
+      // q4: one step of lazy matching
+      if (q >= 4u64 && len < 32u64 && room > len + 8u64) {
+        val p2 = p + 1u64
+        val h2 = hash4(src, p2, hbits)
+        val cur2 = src.loadLe32(p2)
+        var best2 = 0u64
+        var dist2 = 0u64
+        for (w in 0u64 until 8u64) {
+          val c1 = ld32(ew, E_FIXED +% (h2 *% ways +% w) *% 4u64)
+          if (c1 != 0u64 && c1 <= p2) {
+            val c = c1 - 1u64
+            if (p2 - c <= maxDist && c + 4u64 <= src.len && src.loadLe32(c) == cur2) {
+              val l = matchLen(src, c, p2, room - 1u64)
+              if (l > best2) { best2 = l; dist2 = p2 - c }
+            }
+          }
+        }
+        if (best2 > len + 1u64) {
+          hashInsert(ew, src, p2, hbits, ways)
+          p = p2
+          len = best2
+          dist = dist2
+        }
+      }
+      emitCmd(ew, src, k, lit, p - lit, len, dist)
+      k = k + 1u64
+      // index the matched positions (all at q >= 2, a few at q 0, 1)
+      val stop = p + len
+      if (q >= 2u64) {
+        for (j in 1u64 until len) {
+          val pj = p + j
+          if (pj + 8u64 > end) { break }
+          hashInsert(ew, src, pj, hbits, ways)
+        }
+      } else if (stop + 8u64 <= end && len > 2u64) {
+        hashInsert(ew, src, stop - 2u64, hbits, ways)
+      }
+      p = stop
+      lit = p
+      misses = 0u64
+    } else {
+      misses = misses + 1u64
+      p = p + 1u64 + (misses >> skipShift)
+    }
+  }
+  if (lit < end) {
+    emitCmd(ew, src, k, lit, end - lit, 0u64, 0u64)
+    k = k + 1u64
+  }
+  k
+}
+
+// ---------------------------------------------------------------- writing
+
+inline fun put(dst: &mut Bytes, acc0: U64, nb0: U64, pos: U64, v: U64, n: U64): (U64, U64, U64) {
+  val nb = nb0 & 31u64
+  val acc = acc0 | ((v & ((1u64 << (n & 31u64)) -% 1u64)) << nb)
+  val nb2 = nb + (n & 31u64)
+  if (nb2 >= 32u64) {
+    if (pos <= dst.len && dst.len - pos >= 4u64) { dst.storeLe32(pos, acc.truncU32()) }
+    (acc >> 32, nb2 - 32u64, pos +% 4u64)
+  } else { (acc, nb2, pos) }
+}
+
+// Writes the k commands of the meta-block of src[start..] with the codes in the workspace.
+fun writeCommands(dst: &mut Bytes, ew: &mut Bytes, src: &Bytes, start: U64, k: U64) {
+  if (ew.len < E_FIXED) { return }
+  // the header writer's state, with whole bytes flushed: continue with 32-bit stores
+  var acc = ewSt(ew, B_ACC)
+  var nb = ewSt(ew, B_N) & 7u64
+  var pos = ewSt(ew, B_POS)
+  var lit = start
+  for (i in 0u64 until k) {
+    if (i >= CMD_CAP) { break }
+    val at = E_CMDS + i * 16u64
+    val ins = ew.loadLe32(at).toU64()
+    val copy = ew.loadLe32(at + 4u64).toU64()
+    val w = ew.loadLe32(at + 8u64).toU64()
+    val extra = ew.loadLe32(at + 12u64).toU64()
+    val sym = (w & 1023u64) % 704u64
+    val cp = ew.loadLe32(E_CPK + sym * 4u64).toU64()
+    val (a1, n1, p1) = put(dst, acc, nb, pos, cp & 0xFFFFu64, (cp >> 16) & 31u64)
+    val lut = CMD_LUT[sym]
+    val (a2, n2, p2) = put(dst, a1, n1, p1, ins -% (lut & 0xFFFFFFu64), (lut >> 24) & 31u64)
+    val ccopy = if (copy == 0u64) { (lut >> 32) & 0xFFFFFFu64 } else { copy }
+    val (a3, n3, p3) = put(dst, a2, n2, p2, ccopy -% ((lut >> 32) & 0xFFFFFFu64), (lut >> 56) & 31u64)
+    acc = a3
+    nb = n3
+    pos = p3
+    for (j in 0u64 until ins) {
+      val b = if (lit < src.len) { src[lit].toU64() } else { 0u64 }
+      lit = lit +% 1u64
+      val lp = ew.loadLe32(E_LPK + b * 4u64).toU64()
+      val (a4, n4, p4) = put(dst, acc, nb, pos, lp & 0xFFFFu64, (lp >> 16) & 31u64)
+      acc = a4
+      nb = n4
+      pos = p4
+    }
+    if ((w >> 31) == 1u64) {
+      val dp = ew.loadLe32(E_DPK + ((w >> 10) & 63u64) * 4u64).toU64()
+      val (a5, n5, p5) = put(dst, acc, nb, pos, dp & 0xFFFFu64, (dp >> 16) & 31u64)
+      val (a6, n6, p6) = put(dst, a5, n5, p5, extra, (w >> 16) & 31u64)
+      acc = a6
+      nb = n6
+      pos = p6
+    }
+    lit = lit +% copy
+  }
+  // whole bytes back to the header writer's state
+  for (j in 0u64 until 4u64) {
+    if (nb >= 8u64) {
+      if (pos < dst.len) { dst[pos] = (acc & 255u64).truncU8() }
+      pos = pos +% 1u64
+      acc = acc >> 8
+      nb = nb - 8u64
+    }
+  }
+  ewSet(ew, B_ACC, acc)
+  ewSet(ew, B_N, nb)
+  ewSet(ew, B_POS, pos)
+  if (pos > dst.len) { ewSet(ew, B_OVF, 1u64) }
+}
+
+// The meta-block header of mlen >= 1 bytes, not the last, compressed or not.
+fun writeMetaHeader(dst: &mut Bytes, ew: &mut Bytes, mlen: U64, uncompressed: U64) {
+  val m = (mlen -% 1u64) & 0xFFFFFFu64
+  val nib = if (m < 65536u64) { 4u64 } else if (m < 1048576u64) { 5u64 } else { 6u64 }
+  bwPut(dst, ew, 0u64, 1u64)
+  bwPut(dst, ew, nib - 4u64, 2u64)
+  bwPut(dst, ew, m, nib * 4u64)
+  bwPut(dst, ew, uncompressed, 1u64)
+}
+
+// Encodes src[start, end) (at most META bytes) as one meta-block.
+fun encodeBlock(dst: &mut Bytes, ew: &mut Bytes, src: &Bytes, start: U64, end: U64, q: U64, maxDist: U64) {
+  if (end > src.len || start >= end) { return }
+  val mlen = end - start
+  // the state to return to if the block is stored uncompressed
+  val acc0 = ewSt(ew, B_ACC)
+  val n0 = ewSt(ew, B_N)
+  val pos0 = ewSt(ew, B_POS)
+  val ovf0 = ewSt(ew, B_OVF)
+  val r1 = ewSt(ew, E_D1)
+  val r2 = ewSt(ew, E_D2)
+  val r3 = ewSt(ew, E_D3)
+  val r4 = ewSt(ew, E_D4)
+  val k = parseBlock(ew, src, start, end, q, maxDist)
+  writeMetaHeader(dst, ew, mlen, 0u64)
+  bwPut(dst, ew, 0u64, 3u64)          // NBLTYPESL, NBLTYPESI, NBLTYPESD: 1
+  bwPut(dst, ew, 0u64, 6u64)          // NPOSTFIX 0, NDIRECT 0
+  bwPut(dst, ew, 0u64, 2u64)          // the literal context mode: LSB6
+  bwPut(dst, ew, 0u64, 2u64)          // NTREESL 1, NTREESD 1
+  storeCode(dst, ew, E_LFREQ, 256u64, 8u64, E_LLEN, E_LCODE, E_LPK)
+  storeCode(dst, ew, E_CFREQ, 704u64, 10u64, E_CLEN, E_CCODE, E_CPK)
+  storeCode(dst, ew, E_DFREQ, 64u64, 6u64, E_DLEN, E_DCODE, E_DPK)
+  writeCommands(dst, ew, src, start, k)
+  val bits = (ewSt(ew, B_POS) -% pos0) *% 8u64 +% (ewSt(ew, B_N) & 63u64) -% (n0 & 63u64)
+  if (bits > (mlen + 4u64) * 8u64) {
+    // stored is smaller: rewind and store the bytes
+    ewSet(ew, B_ACC, acc0)
+    ewSet(ew, B_N, n0)
+    ewSet(ew, B_POS, pos0)
+    ewSet(ew, B_OVF, ovf0)
+    ewSet(ew, E_D1, r1)
+    ewSet(ew, E_D2, r2)
+    ewSet(ew, E_D3, r3)
+    ewSet(ew, E_D4, r4)
+    writeMetaHeader(dst, ew, mlen, 1u64)
+    val p = bwAlign(dst, ew)
+    if (p > dst.len || mlen > dst.len - p) {
+      ewSet(ew, B_OVF, 1u64)
+      ewSet(ew, B_POS, p +% mlen)
+    } else {
+      dst.sub(p, mlen).copyFrom(src.sub(start, mlen))
+      ewSet(ew, B_POS, p + mlen)
+    }
+  }
+}
+
+// The window bits of an encoding of n bytes: the least that covers the input, 10..lgwin.
+fun chooseWindow(n: U64, lgwin: U64): U64 {
+  var w = 10u64
+  for (i in 0u64 until 14u64) {
+    if (w < lgwin && (1u64 << w) - 16u64 < n) { w = w + 1u64 }
+  }
+  w
+}
+
+// Encodes src at quality q (0..4) with a window of at most 2^lgwin (10..24) into dst:
+// the stream's size, or an error.
+fun encodeStream(dst: &mut Bytes, src: &Bytes, q: U64, lgwin: U64, ew: &mut Bytes): U64 {
+  if (q > 4u64 || lgwin < 10u64 || lgwin > 24u64) { return perr(ERR_ARGUMENT) }
+  if (ew.len < encodeWsSize(q)) { return perr(ERR_WS_TOO_SMALL) }
+  if (src.len >= 0xFFFFFFF0u64) { return perr(ERR_ARGUMENT) }
+  val hbits = qHashBits(q)
+  val ways = qWays(q)
+  for (i in 0u64 until 65536u64) { st8(ew, E_HCNT + i, 0u64) }
+  val hn = (1u64 << hbits) * ways
+  for (i in 0u64 until hn) { st32(ew, E_FIXED +% i *% 4u64, 0u64) }
+  ewSet(ew, B_ACC, 0u64)
+  ewSet(ew, B_N, 0u64)
+  ewSet(ew, B_POS, 0u64)
+  ewSet(ew, B_OVF, 0u64)
+  ewSet(ew, E_D1, 4u64)
+  ewSet(ew, E_D2, 11u64)
+  ewSet(ew, E_D3, 15u64)
+  ewSet(ew, E_D4, 16u64)
+  val w = chooseWindow(src.len, lgwin)
+  if (w == 16u64) { bwPut(dst, ew, 0u64, 1u64) }
+  else if (w > 17u64) { bwPut(dst, ew, 1u64 | ((w - 17u64) << 1), 4u64) }
+  else if (w == 17u64) { bwPut(dst, ew, 1u64, 7u64) }
+  else { bwPut(dst, ew, 1u64 | ((w - 8u64) << 4), 7u64) }
+  val maxDist = (1u64 << w) - 16u64
+  var start = 0u64
+  for (b in 0u64 until (src.len >> 18) + 1u64) {
+    if (start >= src.len) { break }
+    val end = if (src.len - start > META) { start + META } else { src.len }
+    encodeBlock(dst, ew, src, start, end, q, maxDist)
+    start = end
+  }
+  bwPut(dst, ew, 3u64, 2u64)          // ISLAST, ISLASTEMPTY
+  val n = bwAlign(dst, ew)
+  if (ewSt(ew, B_OVF) != 0u64 || n > dst.len) { return perr(ERR_DST_TOO_SMALL) }
+  n
+}
