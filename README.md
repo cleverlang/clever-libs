@@ -17,12 +17,14 @@ Brotli (RFC 7932) in pure CleverLang: a complete, strict decoder and a fast enco
   data at 0 and 1; one prefix code per meta-block for literals, commands and distances (no
   block splitting, no context modelling), up to 256 KiB per meta-block, and a stored
   meta-block whenever compression would not pay. Its streams are decoded by libbrotlidec in
-  the gate. At qualities 2..4 they are smaller than libbrotlienc's at the same quality on
-  the benchmark files, and it is 2x to 6x faster than brotli-wasm (BENCHMARKS.md).
+  the gate. On the benchmark files its streams at qualities 2..4 are smaller than
+  libbrotlienc's at the same quality, and it is 1.35x to 4.4x faster than brotli-wasm with
+  smaller streams (BENCHMARKS.md); over the gate's corpus of small files it is within 1%.
 - **No allocation**: the caller provides the destination and a workspace. Every export is
   `@noabort(strict)`, proven: no input traps, overflows or reads out of bounds. 0 `unsafe`.
 - **Fast**: in Node's V8, the wasm build decodes 1.1x to 2x faster than brotli-wasm and 3x to
-  13x faster than the pure-JS `brotli` decoder (BENCHMARKS.md).
+  12x faster than the pure-JS `brotli` decoder (BENCHMARKS.md). Natively, libbrotlidec is
+  still 5% to 20% faster than Clever's C.
 
 ## API
 
