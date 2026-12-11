@@ -1,0 +1,95 @@
+package markdown
+
+// Laws: the error encoding, the size hints, the character classes, and the sortedness the
+// binary searches over the generated tables rely on (tables.clvr).
+
+law perr_is_error(code: U64): !(code >= 1u64 && code < ERR_MAX) || isErr(perr(code))
+  proof by bv
+law error_code_roundtrip(code: U64): !(code >= 1u64 && code < ERR_MAX) || 0u64 -% perr(code) == code
+  proof by bv
+// output lengths (below 2^63) are never mistaken for errors
+law length_not_error(n: U64): !(n < 0x8000000000000000u64) || !isErr(n)
+  proof by bv
+law ws_size_ok(n: U64): !(n < 0x7fff0000u64) || (clever_md_ws_size(n) >= MIN_WS && clever_md_ws_size(n) < 0x700000000u64)
+  proof by bv
+law arena_size_ok(n: U64): !(n < 0x7fff0000u64) || (clever_md_arena_size(n) >= 64u64 && clever_md_arena_size(n) < 0x700000000u64)
+  proof by bv
+law lower_idem(c: U8): lower(lower(c)) == lower(c)
+  proof by bv
+law lower_only_upper(c: U8): lower(c) == c || (c >= 65u8 && c <= 90u8)
+  proof by bv
+law hex_digit_value(c: U8): !isHex(c) || hexVal(c) < 16u64
+  proof by bv
+
+// the class table agrees with its definitions on all 256 bytes
+fun ccTableOk(): Bool {
+  for (i in 0u64 until 256u64) {
+    val c = i.truncU8()
+    val k = CC[c]
+    val punct = (c >= 33u8 && c <= 47u8) || (c >= 58u8 && c <= 64u8) || (c >= 91u8 && c <= 96u8) || (c >= 123u8 && c <= 126u8)
+    val space = c == 32u8 || (c >= 9u8 && c <= 13u8)
+    val alnum = isDigit(c) || isAlpha(c)
+    val esc = c == 38u8 || c == 60u8 || c == 62u8 || c == 34u8
+    if (((k & K_PUNCT) != 0u8) != punct) { return false }
+    if (((k & K_SPACE) != 0u8) != space) { return false }
+    if (((k & K_ALNUM) != 0u8) != alnum) { return false }
+    if (((k & K_ESCSP) != 0u8) != esc) { return false }
+    if (((k & K_TILDE) != 0u8) != (c == 126u8)) { return false }
+  }
+  true
+}
+law cc_table(): ccTableOk()
+  proof by decide
+
+// the binary searches: keys strictly increasing, ranges disjoint and ordered, 16 halvings
+// enough for every table
+fun punctSorted(): Bool {
+  for (i in 0u64 until PUNCT_N) {
+    if (PUNCT_LO[i] > PUNCT_HI[i]) { return false }
+    if (i +% 1u64 < PUNCT_N && PUNCT_HI[i] >= PUNCT_LO[i +% 1u64]) { return false }
+  }
+  PUNCT_N < 65536u64
+}
+law punct_ranges_sorted(): punctSorted()
+  proof by decide
+
+fun foldSorted(): Bool {
+  for (i in 0u64 until FOLD_N) {
+    if (FOLD_K[i] < 128u32) { return false }
+    if (i +% 1u64 < FOLD_N && FOLD_K[i] >= FOLD_K[i +% 1u64]) { return false }
+  }
+  FOLD_N < 65536u64
+}
+law fold_keys_sorted(): foldSorted()
+  proof by decide
+
+// entity names: offsets increasing, names nonempty and strictly increasing bytewise
+fun entSorted(): Bool {
+  if (ENT_OFF[0u64] != 0u32 || ENT_OFF[ENT_N].toU64() != 14004u64) { return false }
+  for (i in 0u64 until ENT_N) {
+    val s = ENT_OFF[i].toU64()
+    val e = ENT_OFF[i +% 1u64].toU64()
+    if (e <= s || e > 14004u64 || e -% s > 40u64) { return false }
+    if (i +% 1u64 < ENT_N) {
+      val e2 = ENT_OFF[i +% 2u64].toU64()
+      if (e2 <= e || e2 > 14004u64) { return false }
+      var less = false
+      var decided = false
+      for (k in 0u64 until 40u64) {
+        if (!decided) {
+          if (s +% k >= e) { less = e2 > e; decided = true }
+          else if (e +% k >= e2) { decided = true }
+          else {
+            val a = ENT_NAMES[s +% k]
+            val b = ENT_NAMES[e +% k]
+            if (a < b) { less = true; decided = true } else if (a > b) { decided = true }
+          }
+        }
+      }
+      if (!less) { return false }
+    }
+  }
+  ENT_N < 65536u64
+}
+law entity_names_sorted(): entSorted()
+  proof by decide

@@ -24,7 +24,7 @@ const frags = [
   " ", "!", ".", ",", ";", "'", "\"", "=", "+", "0", "9", "\u0000", "javascript:alert(1)", "[x](javascript:y)",
 ];
 const p = new cm.Parser(), r = new cm.HtmlRenderer();
-let bad = 0;
+let bad = 0, gfmCompared = 0;
 const specSrc = spec.tests.map((t) => t.markdown.replace(/→/g, "\t"));
 for (let i = 0; i < count; i++) {
   let s = "";
@@ -36,6 +36,12 @@ for (let i = 0; i < count; i++) {
     if (bad < 8) console.log(`MISMATCH #${i}\n${JSON.stringify(s)}\nwant ${JSON.stringify(want)}\ngot  ${JSON.stringify(got)}`);
     bad++;
   }
+  // GFM mode adds nothing where no extension can apply
+  if (!/[|~@:]|www|\[[ xX]\]|<\/?(title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext)/i.test(s)) {
+    gfmCompared++;
+    const g = md.toHtml(s, { gfm: true });
+    if (g !== want) { if (bad < 8) console.log(`GFM MISMATCH #${i}\n${JSON.stringify(s)}\nwant ${JSON.stringify(want)}\ngot  ${JSON.stringify(g)}`); bad++; }
+  }
 }
-console.log(`fuzz: ${count - bad}/${count} equal to commonmark.js`);
+console.log(`fuzz: ${bad} mismatches; ${count} documents equal to commonmark.js, ${gfmCompared} without GFM triggers also equal in GFM mode`);
 process.exit(bad ? 1 : 0);
