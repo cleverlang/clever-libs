@@ -839,6 +839,7 @@ fun mapLoop(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
     failAt(ws, cft(ws), E_TAB_INDENT)
     return
   }
+  if (!explicit && simplePair(ws, sb, s, n, f)) { return }
   val following = at(s, n, p +% 1u64)
   fput(ws, f, S_LINE, cline(ws))
   if ((ch == 63u8 || ch == 58u8) && isWsEol(following)) {
@@ -872,6 +873,96 @@ fun mapLoop(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
     wset(ws, R_RET, r -% 1u64)
     mapKey(ws, sb, s, n)
   }
+}
+
+// a plain run [p, ..): its end when every byte needs no test of readPlain's own (no space,
+// ':', '#', flow indicator, control or byte that may start a non-printable character)
+fun plainRun(s: &Bytes, n: U64, p: U64): U64 {
+  val lim = if (n < s.len) { n } else { s.len }
+  var q = p
+  for (k in 0u64 until lim) {
+    if (q >= lim || q >= s.len || PLAIN_STOP[s[q]] != 0u8) { break }
+    q = q +% 1u64
+  }
+  q
+}
+
+inline fun simpleStart(c: U8, d: U8): Bool =
+  (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+  || (c == 45u8 && d >= 48u8 && d <= 57u8)
+
+// a plain scalar [a, e) of one segment (readPlain's result for it) as a resolved node, the
+// cursor at e: whether it went well, the node (0: null) and its tag (TAG_Q: a string)
+fun simpleScalar(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, a: U64, e: U64): (Bool, U64, U64) {
+  setPos(ws, e)
+  sbNew(ws, wget(ws, H_SBTOP))
+  sbSeg(ws, sb, s, a, e)
+  if (!takeStr(ws)) { return (false, 0u64, 0u64) }
+  val nd = wget(ws, R_RESULT)
+  val (e2, t, r) = implicitResolve(ws, sb, s, nd)
+  if (e2 != 0u64) {
+    fail(ws, e2)
+    return (false, 0u64, 0u64)
+  }
+  if (t != TAG_Q) { return (true, r, t) }
+  (true, nd, TAG_Q)
+}
+
+// readBlockMapping's round for the most common entry, "key: value" with a plain key and a
+// plain value of one line each, neither with a space or a byte readPlain looks at, and
+// a less indented next line: what mapLoop, mapKey, mapCommon, mapValue and their scalar
+// reads would do, without their frames and checks. False (nothing changed) for any other
+// entry; true when done (or failed)
+fun simplePair(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, f: U64): Bool {
+  if (cft(ws) != NONE) { return false }
+  val p = cpos(ws)
+  if (!simpleStart(at(s, n, p), at(s, n, p +% 1u64))) { return false }
+  val q = plainRun(s, n, p)
+  if (at(s, n, q) != 58u8 || at(s, n, q +% 1u64) != 32u8) { return false }
+  var v = q +% 2u64
+  for (it in 0u64 until 64u64) {
+    if (at(s, n, v) != 32u8) { break }
+    v = v +% 1u64
+  }
+  if (!simpleStart(at(s, n, v), at(s, n, v +% 1u64))) { return false }
+  val e = plainRun(s, n, v)
+  if (at(s, n, e) != 10u8) { return false }
+  val indent = fget(ws, f, S_INDENT).truncI64()
+  if (!nextIndentBelow(s, n, e, indent +% 1i64)) { return false }
+  val line = cline(ws)
+  val ls = cls(ws)
+  fput(ws, f, S_LINE, line)
+  fput(ws, f, M_KLINE, line)
+  fput(ws, f, M_KLS, ls)
+  fput(ws, f, M_KPOS, p)
+  val (kok, kn, kt) = simpleScalar(ws, sb, s, p, q)
+  if (!kok) { return true }
+  setPos(ws, q +% 1u64)
+  fput(ws, f, S_DETECTED, 1u64)
+  if (!mapNode(ws)) { return true }
+  fput(ws, f, M_EXPLICIT, 0u64)
+  fput(ws, f, M_COMPACT, 0u64)
+  val (vok, vn, vt) = simpleScalar(ws, sb, s, v, e)
+  if (!vok) { return true }
+  // the registers as the value's composeNode leaves them
+  wset(ws, R_ANCHOR, NONE)
+  wset(ws, R_TAG, vt)
+  wset(ws, R_KIND, KD_SCALAR)
+  wset(ws, R_RESULT, vn)
+  wset(ws, R_RET, 1u64)
+  val err = store(ws, sb, s, f +% BLD, kt, kn, vn)
+  if (err != 0u64) {
+    storeErr(ws, err, line, ls, p)
+    return true
+  }
+  fput(ws, f, M_KTAG, TAG_NONE)
+  fput(ws, f, M_KNODE, 0u64)
+  fput(ws, f, M_VNODE, 0u64)
+  // the value's readPlain looked past its line: firstTabInLine -1
+  wset(ws, R_FT, NONE)
+  val br = skipSep(ws, s, n, true)
+  mapCheck(ws, sb, s, n)
+  true
 }
 
 fun mapKey(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64) {
