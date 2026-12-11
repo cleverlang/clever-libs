@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The gate: everything that must hold before a commit (README.md, "Tests").
 #
+#   tools/heavy.sh env IN_HEAVY=1 tests/run.sh   the whole gate under one lock (preferred)
 #   tests/run.sh            the default tier (~10 minutes once proofs are cached)
 #   tests/run.sh --full     the long fuzzing campaign (200,000 runs instead of 20,000)
 #
