@@ -100,10 +100,13 @@ bytes encoding never fails for want of room.
 
 `tests/run.sh` (add `--full` for every window 10..24 and 300,000 fuzzing runs) is the gate:
 proofs of every module and of every export's `@noabort(strict)`, no trap site left on C and
-wasm, the dictionary's SHA-256, libbrotlienc's streams of a 45-file corpus at every quality
+wasm, the dictionary's SHA-256, libbrotlienc's streams of a 49-file corpus at every quality
 0..11, several windows and modes decoded exactly (and rejected one byte short and when
 truncated), the encoder's streams at qualities 0..4 and windows 10/16/22/24 decoded by
-libbrotlidec and Clever (also under ASan/UBSan), differential fuzzing against libbrotlidec
+libbrotlidec and Clever (also under ASan/UBSan), encoder fuzzing under ASan/UBSan (20,000
+random inputs, 200,000 with `--full`: small skewed alphabets that produce every simple
+prefix-code shape, runs and repeats, mutated slices of text; every quality, random windows
+10..24, each stream decoded by libbrotlidec and Clever), differential fuzzing against libbrotlidec
 for accept/reject and output agreement under ASan/UBSan, both wasm builds against Node's
 zlib, and dist/ regenerating byte for byte. Needs Homebrew `brotli`, clang, node, python3.
 

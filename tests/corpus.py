@@ -30,6 +30,10 @@ for n in [1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 64, 100, 255, 256, 1000]:
     put(f"rand{n}.bin", bytes(rng.getrandbits(8) for _ in range(n)))
     put(f"zero{n}.bin", bytes(n))
 put("rand64k.bin", rng.randbytes(65536))
+# 4-symbol simple prefix codes with lengths 1,2,3,3 where the lowest symbol is not the
+# 1-bit one (an encoder bug: the tree-select bit was taken from the lowest symbol)
+for i, s in enumerate([b"bbbbaabbcd", b"dcbddcaddaa", b"ccadbacccc", b"dccbccacac"]):
+    put(f"simple4-{i}.bin", s)
 put("zeros1m.bin", bytes(1 << 20))
 put("ab.bin", b"ab" * 50000)
 put("period3to15.bin", b"".join(bytes(rng.getrandbits(8) for _ in range(p)) * (4000 // p) for p in range(3, 16)))

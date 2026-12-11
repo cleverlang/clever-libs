@@ -14,6 +14,8 @@
 #     decoded exactly, one byte less of destination failing, every truncation rejected
 #  4. encoding: Clever's streams at qualities 0..4, windows 10/16/22/24, decoded by
 #     libbrotlidec and by Clever to the input, within the bound, one byte short failing
+#     encoder fuzzing (ASan/UBSan): random small-alphabet, run/repeat and mutated-slice inputs
+#     at every quality and random windows, decoded by libbrotlidec and Clever to the input
 #  5. differential fuzzing under ASan/UBSan: mutated streams, Clever and libbrotlidec agree
 #     on accept/reject and on the output
 #  6. wasm: `clever wasm` (LLVM) and `clever wasm --direct` against node's zlib
@@ -83,6 +85,11 @@ tools/heavy.sh "$OUT/echeck" "$CORPUS"/* | tail -1
 clang "${ASAN[@]}" tests/c/echeck.c "$OUT/brotli.c" "${CC_BR[@]}" -o "$OUT/echeck_asan"
 ls "$CORPUS"/* | awk 'NR % 3 == 0' > "$OUT/asan-files.txt"
 tools/heavy.sh "$OUT/echeck_asan" $(cat "$OUT/asan-files.txt") | tail -1
+
+step "encoder fuzzing"
+clang "${ASAN[@]}" tests/c/efuzz.c "$OUT/brotli.c" "${CC_BR[@]}" -o "$OUT/efuzz"
+eruns=20000; [[ $full == 1 ]] && eruns=200000
+tools/heavy.sh "$OUT/efuzz" "$(date +%s)" "$eruns" "$CORPUS"/json.txt "$CORPUS"/html.txt "$CORPUS"/utf8.txt "$CORPUS"/text100k.txt | tail -1
 
 step "differential fuzzing (ASan/UBSan)"
 clang "${ASAN[@]}" tests/c/dfuzz.c "$OUT/brotli.c" "${CC_BR[@]}" -o "$OUT/dfuzz"

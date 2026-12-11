@@ -289,7 +289,13 @@ fun storeCode(dst: &mut Bytes, ew: &mut Bytes, freqAt: U64, n0: U64, bits: U64, 
         if (i < used && ld8(ew, lensAt +% sy[i]) == l) { bwPut(dst, ew, sy[i], bits) }
       }
     }
-    if (used == 4u64) { bwPut(dst, ew, if (ld8(ew, lensAt +% sy[0]) == 2u64) { 0u64 } else { 1u64 }, 1u64) }
+    // tree-select: 1 when the lengths are 1,2,3,3 (some listed symbol has length 1), 0
+    // when they are 2,2,2,2; sy[0] is the lowest symbol, not the shortest
+    if (used == 4u64) {
+      var has1 = 0u64
+      for (i in 0u64 until 4u64) { if (ld8(ew, lensAt +% sy[i]) == 1u64) { has1 = 1u64 } }
+      bwPut(dst, ew, has1, 1u64)
+    }
     return
   }
   // a complex code: run-length coded lengths up to the last used symbol

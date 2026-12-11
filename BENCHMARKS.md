@@ -4,6 +4,17 @@ Every number here is from `bench/run.sh` at commit `ee01a30` (raw output:
 `bench/results/2026-12-11-ee01a30.txt`). Wins, ties and losses are all listed. Ratios are
 rival time / Clever time: above 1 means Clever is faster.
 
+**Rerun after the encoder fix** (4-symbol simple prefix codes wrote the wrong tree-select
+bit; see README "Tests"): the same `bench/run.sh`, raw output
+`bench/results/2026-12-11-encfix.txt`. The fix touches only 4-symbol simple codes, so every
+stream size in the tables below is unchanged. Decode ratios against brotli-wasm in that run:
+text 4 MB 1.20x (q5) / 1.09x (q11), C source 1.27x / 1.23x, JSON 3.9 MB 1.29x / 1.11x,
+JSON 64 KB 1.73x / 1.09x, JSON 8 KB 1.98x / 1.97x: the target still holds on every row.
+Encoding was slower in absolute terms in that run for every implementation (the host was
+busier: Clever text 4 MB q4 89.1 ms, brotli-wasm 114 ms), and Clever stayed faster than
+brotli-wasm on every row (1.13x to 3.80x). Native decode against libbrotlidec: 0.80 to 0.95,
+as before.
+
 ## Method
 
 - **Host:** Apple M5 Max (macOS), one thread, in process. Each harness ran under the host
@@ -82,9 +93,9 @@ input's size + 1 KB), so there is nothing to compare.
 Quality 4 on JSON 3.9 MB gives a slightly larger stream than quality 3 (491.6 against
 484.5 KB): the 8-way buckets find longer but farther matches that the score accepts.
 
-Over the gate's 45-file corpus (`tests/run.sh`, step "encoding", window 22), Clever's
+Over the gate's 49-file corpus (`tests/run.sh`, step "encoding", window 22), Clever's
 streams against libbrotlienc 1.2.1's at the same quality, total size: q0 0.91, q1 1.00,
-q2 1.00, q3 0.99, q4 0.99 (and 0.85 / 0.99 / 1.01 / 0.98 / 0.98 on the ASan subset). The
+q2 1.00, q3 0.99, q4 0.99 (and 0.88 / 0.97 / 1.02 / 1.02 / 1.03 on the ASan subset). The
 small files of that corpus are where libbrotlienc's static dictionary and block
 splitting help, and where Clever is up to 1% larger at q2.
 
