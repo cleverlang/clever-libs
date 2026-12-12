@@ -1,5 +1,2 @@
 [package]
 name = "pdf"
-
-[deps]
-crypto = { path = "vendor/crypto" }

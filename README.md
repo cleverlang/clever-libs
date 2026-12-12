@@ -127,7 +127,7 @@ are `clv_block *` handles (`clv_bytes_data`, `clv_bytes_len`, `clv_drop`).
 (security handler), doc (xref, object table, recovery), load (documents, page tree),
 write (serializer), ops (assemble), info (JSON reports), zsmall (small-input zlib encoder),
 laws, api (exports), pdferr; inflate/deflate/checksum/errors vendored from clever-png
-(VENDORED.md). `vendor/crypto`: SHA-256/512 from cleverlang lib/crypto.
+(VENDORED.md). src/sha256.clvr, src/sha512.clvr: SHA-256/512 from cleverlang lib/crypto, copied into the package so it has no dependencies.
 
 ## Tests
 

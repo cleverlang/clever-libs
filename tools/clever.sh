@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # Runs the Clever compiler: $CLEVER_BIN if set, else `clever` on PATH, else the build of a
 # cleverlang checkout next to this repository (../cleverlang/.lake/build/bin/clever).
-# Dependencies: `crypto` is a path dependency on vendor/crypto, a snapshot of cleverlang's
-# lib/crypto (src/clever.toml, VENDORED.md).
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 # `clever prove` finds the SAT solver beside the Lean toolchain (`lean --print-prefix`); the

@@ -1,6 +1,5 @@
 package pdf
 
-import crypto.{sha256CompressHw, sha512CompressHw}
 
 // The primitives of the standard security handler (ISO 32000-2 §7.6.4): MD5 (RFC 1321) and
 // RC4 for revisions 2..4, AES-128 and AES-256 in CBC mode (FIPS 197, SP 800-38A) for

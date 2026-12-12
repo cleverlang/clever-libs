@@ -55,7 +55,7 @@ diff -u tests/noabort.expect "$OUT/noabort.txt" || fail "the @noabort exports di
 [[ $(grep -c '^export fun' src/api.clvr) == $(wc -l < tests/noabort.expect | tr -d ' ') ]] || fail "an export is not @noabort"
 # the non-strict exports: build a copy with every export @noabort(strict) and require that
 # allocation is the only thing strict rejects (no recursion / stack check point, no host call)
-rm -rf "$OUT/strictprobe"; mkdir -p "$OUT/strictprobe"; cp -R src vendor "$OUT/strictprobe/"
+rm -rf "$OUT/strictprobe"; mkdir -p "$OUT/strictprobe"; cp -R src "$OUT/strictprobe/"
 sed -i.bak -E 's/^@noabort$/@noabort(strict)/' "$OUT/strictprobe/src/api.clvr"
 (cd "$OUT/strictprobe/src" && "$OLDPWD_ROOT/tools/clever.sh" c api.clvr --require-noabort -o ../probe.c) > "$OUT/strict.log" 2>&1 || true
 nplain=$(grep -c ' noabort$' tests/noabort.expect)

@@ -1,4 +1,4 @@
-package crypto
+package pdf
 
 // SHA-256 (FIPS 180-4). One-shot and streaming over byte slices.
 //

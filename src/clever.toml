@@ -1,6 +1,2 @@
 [package]
 name = "pdf"
-
-[deps]
-# cleverlang lib/crypto's SHA-256 and SHA-512 files (the commit is in VENDORED.md)
-crypto = { path = "../vendor/crypto" }
