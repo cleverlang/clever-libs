@@ -90,6 +90,11 @@ empty, start with `/`, start with a drive (`C:`), contain NUL or `\`, or have a 
 component (names such as `...`, `..a`, `./a` are fine). With the UTF-8 flag the name must be
 UTF-8 (`49`).
 
+**Data before the archive** (a self-extracting stub, or a zip appended to another file): offsets
+are read as absolute, as Info-ZIP and Python's zipfile do. A self-extracting zip whose offsets
+were adjusted for the stub (`zip -A`, which every common SFX tool does) opens; one whose
+offsets still count from the start of the zip part is rejected.
+
 Not checked: duplicate names, and entries whose data overlap (each entry's output is still
 bounded by its declared size and checked against its CRC).
 
