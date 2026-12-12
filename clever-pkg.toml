@@ -1,5 +1,5 @@
 [registry]
 name = "pdf"
-version = "0.1.0"
+version = "0.1.1"
 description = "PDF structure read/write in pure CleverLang: strict parser with xref streams, object streams, incremental updates and recovery; page select/reorder/rotate/merge, metadata, fonts, attachments; RC4/AES decryption and AES-256 encryption"
 keywords = ["pdf", "merge", "split", "encryption", "parser"]

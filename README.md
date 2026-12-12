@@ -32,6 +32,11 @@ and sizes, fonts and attachments lists, compress/rewrite, unlock/lock) in place 
 - a recovery scan when the xref is missing or broken (every `N G obj`, the last trailer or
   a synthesized one, the catalog found by `/Type /Catalog`), like pdf-lib's lenient load;
   `info.recovered` says when it ran
+- a trailer `/Root` that is not a usable catalog (missing, dangling, not a reference, or
+  naming the `/Pages` node or a page): the `/Type /Catalog` object with the highest number
+  whose `/Pages` is a dictionary, as pdf-lib's `maybeRecoverRoot`; with no catalog at all
+  but `/Root` naming a page tree node or a page, a catalog synthesized over it; otherwise
+  error 32. pdf.js 4 rejects most of these files (tests/js/corpus.mjs, `root-*`)
 - filters: FlateDecode (zlib or raw, lenient about truncated data), PNG predictors 10-15
   and TIFF predictor 2, ASCIIHexDecode, ASCII85Decode, RunLengthDecode, LZWDecode, and
   chains of them; image codecs (DCT, JPX, JBIG2, CCITT) are passed through untouched
@@ -128,6 +133,13 @@ are `clv_block *` handles (`clv_bytes_data`, `clv_bytes_len`, `clv_drop`).
 write (serializer), ops (assemble), info (JSON reports), zsmall (small-input zlib encoder),
 laws, api (exports), pdferr; inflate/deflate/checksum/errors vendored from clever-png
 (VENDORED.md). src/sha256.clvr, src/sha512.clvr: SHA-256/512 from cleverlang lib/crypto, copied into the package so it has no dependencies.
+
+## Changes
+
+- 0.1.1: a trailer `/Root` naming the `/Pages` node instead of the catalog (seen in
+  hand-repaired files without an xref) gave error 33 (bad page tree); now the catalog is
+  found or synthesized as above, and a dangling `/Root` with an intact xref opens too
+  (it gave error 32). 15 `root-*` corpus cases.
 
 ## Tests
 

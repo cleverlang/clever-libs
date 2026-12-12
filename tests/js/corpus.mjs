@@ -170,5 +170,49 @@ const text = (t) => `BT /F1 18 Tf 50 700 Td (${t}) Tj ET`;
     put("xrefstream-predictor.pdf", Buffer.concat([pre, o4, o5, o7]), { pages: 1 });
   }
 }
+// ---- a trailer /Root that is not a usable catalog (pdf-lib's PDFParser.maybeRecoverRoot
+// takes the last /Type /Catalog; pdf.js 4 rejects most of these: "Invalid PDF structure" /
+// "Invalid Root reference"). meta.pdflib: pdf-lib's page count, or "error"; meta.error: the
+// clever-pdf error code expected (pdf.js and pdf-lib both fail too).
+{
+  const doc = await textDoc(PL, 3, { title: "root" });
+  const s = Buffer.from(await doc.save({ useObjectStreams: false })).toString("latin1");
+  const body = s.slice(0, s.lastIndexOf("\nxref") + 1);
+  const num = (re) => re.exec(s)[1];
+  const pagesN = num(/(\d+) 0 obj\s*<<\s*\/Type \/Pages/), catN = num(/(\d+) 0 obj\s*<<\s*\/Type \/Catalog/);
+  const pageN = num(/(\d+) 0 obj\s*<<\s*\/Type \/Page\s/);
+  const tr = (root) => body + `trailer\n<< ${root} >>\n%%EOF\n`;
+  const rp = (n, text, meta) => put(`root-${n}.pdf`, enc(text), meta);
+  // no cross-reference table, /Root -> the /Pages node (pdf-lib output repaired by hand)
+  rp("pages-noxref", tr(`/Root ${pagesN} 0 R`), { pages: 3, pdflib: 3 });
+  // ... and no catalog anywhere: a catalog is synthesized over the /Pages node
+  const noCat = body.replace(new RegExp(`\n${catN} 0 obj\\s*<<\\s*/Type /Catalog[\\s\\S]*?endobj\n`), "\n");
+  rp("pages-nocatalog", noCat + `trailer\n<< /Root ${pagesN} 0 R >>\n%%EOF\n`, { pages: 3, pdflib: "error" });
+  // /Root -> a page (a leaf), no xref
+  rp("page-leaf", tr(`/Root ${pageN} 0 R`), { pages: 3, pdflib: 3 });
+  // /Root missing, not a reference, dangling; no trailer at all
+  rp("missing", tr("/Size 99"), { pages: 3, pdflib: 3 });
+  rp("not-ref", tr("/Root 5"), { pages: 3, pdflib: 3 });
+  rp("dangling", tr("/Root 999 0 R"), { pages: 3, pdflib: 3 });
+  rp("no-trailer", body + "%%EOF\n", { pages: 3, pdflib: 3 });
+  // a valid cross-reference table whose trailer's /Root dangles / names the /Pages node
+  rp("dangling-xref", s.replace(/\/Root \d+ 0 R/, "/Root 999 0 R"), { pages: 3, pdflib: 3 });
+  rp("pages-xref", s.replace(/\/Root \d+ 0 R/, `/Root ${pagesN} 0 R`), { pages: 3, pdflib: 3 });
+  // two catalogs: a later one (higher number) over a one-page tree
+  const kid1 = /\/Kids \[\s*(\d+ 0 R)/.exec(s)[1];
+  const two = body + `900 0 obj\n<< /Type /Pages /Kids [ ${kid1} ] /Count 1 >>\nendobj\n901 0 obj\n<< /Type /Catalog /Pages 900 0 R >>\nendobj\n`;
+  rp("two-catalogs-root-first", two + `trailer\n<< /Root ${catN} 0 R >>\n%%EOF\n`, { pages: 3, pdflib: 3 });   // /Root wins (pdf.js opens it)
+  rp("two-catalogs-root-pages", two + `trailer\n<< /Root ${pagesN} 0 R >>\n%%EOF\n`, { pages: 1, pdflib: 1 });
+  rp("two-catalogs-no-trailer", two + "%%EOF\n", { pages: 1, pdflib: 1 });
+  // the catalog in an object stream, /Root of the cross-reference stream -> /Pages
+  const o = Buffer.from(await doc.save({ useObjectStreams: true })).toString("latin1");
+  const xs = /\/Root (\d+) 0 R/.exec(o);
+  const pg2 = (await PL.PDFDocument.load(Buffer.from(o, "latin1"))).catalog.get(PL.PDFName.of("Pages")).objectNumber;
+  if (String(pg2).length === xs[1].length) rp("pages-objstm", o.replace(/\/Root \d+ 0 R/, `/Root ${pg2} 0 R`), { pages: 3, pdflib: 3 });
+  else throw new Error("root-pages-objstm: number widths differ");
+  // nothing like a catalog or a page tree: an error (32, no document catalog)
+  rp("nothing", "%PDF-1.4\n1 0 obj\n<< /Foo 1 >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n", { error: 32, pdflib: "error" });
+  rp("dangling-nocatalog", noCat + "trailer\n<< /Root 999 0 R >>\n%%EOF\n", { error: 32, pdflib: "error" });
+}
 writeFileSync(`${out}/manifest.json`, JSON.stringify(manifest, null, 1));
 console.log(`corpus: ${Object.keys(manifest).length} files in ${out}`);

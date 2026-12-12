@@ -40,6 +40,75 @@ fun rootOf(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64): U64 {
   if (g == NONE || valKind(d, og(ot, g, O_A), og(ot, g, O_B)) != K_DOPEN) { NONE } else { g }
 }
 
+// is g (a global id, or NONE) a usable catalog: a dictionary whose /Pages refers to a
+// dictionary (pdf.js's test of a trailer's /Root; collectPages needs exactly this)
+fun catalogOk(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, g: U64): Bool {
+  if (g == NONE || ostate(ot, g) != S_OK || valKind(d, og(ot, g, O_A), og(ot, g, O_B)) != K_DOPEN) { return false }
+  val (ps, pe) = dictGet(d, og(ot, g, O_A), og(ot, g, O_B), b"Pages")
+  val p = refTarget(d, ot, dt, og(ot, g, O_DOC), ps, pe)
+  p != NONE && valKind(d, og(ot, p, O_A), og(ot, p, O_B)) == K_DOPEN
+}
+
+// document k's trailer with /Root replaced by `n 0 R` (the other entries kept: /Info, /ID,
+// /Encrypt), appended to d; dictGet's first occurrence wins, so the new /Root goes first
+fun retargetRoot(d: &mut Buf<U8>, dt: &mut Buf<U64>, k: U64, n: U64) {
+  val os = dg(dt, k, D_TRS)
+  val oe = dg(dt, k, D_TRE)
+  var old = Bytes()
+  if (os != NONE && valKind(d, os, oe) == K_DOPEN && oe >= os +% 2u64) { pushRange(old, d, os +% 2u64, oe) }
+  else { old.append(b">>") }
+  val ts = d.len
+  d.append(b"<</Root ")
+  pushDec(d, n)
+  d.append(b" 0 R ")
+  d.append(old)
+  dset(dt, k, D_TRS, ts)
+  dset(dt, k, D_TRE, d.len)
+}
+
+// The trailer's /Root of document k is not a usable catalog (dangling, absent, not a
+// dictionary, or a dictionary without a page tree: seen in repaired and hand-edited files).
+// As pdf-lib (PDFParser.maybeRecoverRoot) and pdf.js (XRef.indexObjects' catalog
+// candidates) do: the /Type /Catalog object with the highest number whose /Pages is a
+// dictionary (in a recovered file the last definition of each number already won); else,
+// when /Root names a page tree node or a page (/Root -> /Pages written by mistake), a
+// catalog synthesized over it, as a new object. 0, or ERR_PDF_ROOT.
+fun repairRoot(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &mut Buf<U64>, k: U64): U64 {
+  val base = dg(dt, k, D_BASE)
+  val size = dg(dt, k, D_SIZE)
+  for (i in 0u64 until size) {
+    val n = size - 1u64 - i
+    val g = base +% n
+    if (n != 0u64 && ostate(ot, g) == S_OK) {
+      val (ys, ye) = dictGet(d, og(ot, g, O_A), og(ot, g, O_B), b"Type")
+      if (valIsName(d, ys, ye, b"Catalog") && catalogOk(d, ot, dt, g)) {
+        retargetRoot(d, dt, k, n)
+        return 0u64
+      }
+    }
+  }
+  val r = rootOf(d, ot, dt, k)
+  if (r == NONE) { return ERR_PDF_ROOT }
+  var nk = [NONE; 16]
+  dictGetMany(d, og(ot, r, O_A), og(ot, r, O_B), b"/Resources/MediaBox/CropBox/Rotate/Type/Kids", nk)
+  if (!isPagesNode(d, nk) && !valIsName(d, nk[8], nk[9], b"Page")) { return ERR_PDF_ROOT }
+  val n = size
+  if (!ensureSize(ot, dt, k, n +% 1u64)) { return ERR_PDF_LIMIT }
+  val g = gidOf(dt, k, n)
+  if (g == NONE) { return ERR_PDF_LIMIT }
+  val vs = d.len
+  d.append(b"<</Type/Catalog/Pages ")
+  pushDec(d, r -% base)
+  d.append(b" 0 R>>")
+  oset(ot, g, O_A, vs)
+  oset(ot, g, O_B, d.len)
+  oset(ot, g, O_GEN, 0u64)
+  oset(ot, g, O_ST, S_OK | F_PLAIN)
+  oset(ot, g, O_DOC, k)
+  retargetRoot(d, dt, k, n)
+  0u64
+}
+
 // Load d[s, e) as a new document (password pw): its index, or an error (perr)
 fun loadDoc(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &mut Buf<U64>, s: U64, e: U64, pw: &Bytes): U64 {
   if (s > e || e > d.len) { return perr(ERR_ARGUMENT) }
@@ -97,17 +166,10 @@ fun loadDoc(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &mut Buf<U64>, s: U64, e: U6
     if (st == S_XSTM || st == S_XOFF) { osetState(ot, g, S_BAD) }
     if (st == S_OK) { osetFlag(ot, g, F_PLAIN) }
   }
-  if (recovered && rootOf(d, ot, dt, k) == NONE) {
-    // the catalog of a recovered file may be in an object stream
-    for (n in 0u64 until dg(dt, k, D_SIZE)) {
-      val g = base +% n
-      if (ostate(ot, g) == S_OK) {
-        val (ys, ye) = dictGet(d, og(ot, g, O_A), og(ot, g, O_B), b"Type")
-        if (valIsName(d, ys, ye, b"Catalog")) { synthTrailer(d, dt, k, n) }
-      }
-    }
+  if (!catalogOk(d, ot, dt, rootOf(d, ot, dt, k))) {
+    val r = repairRoot(d, ot, dt, k)
+    if (r != 0u64) { return perr(r) }
   }
-  if (rootOf(d, ot, dt, k) == NONE) { return perr(ERR_PDF_ROOT) }
   k
 }
 

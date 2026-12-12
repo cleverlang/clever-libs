@@ -56,6 +56,24 @@ for (const [path, meta] of files) {
   const f = path.split("/").pop();
   const src = readFileSync(path);
   const pw = meta.user ?? "";
+  if (meta.pdflib !== undefined) {
+    // the corpus's note of what pdf-lib makes of the file still holds
+    checks++;
+    let got;
+    try { got = (await PL.PDFDocument.load(src, { updateMetadata: false })).getPageCount(); } catch { got = "error"; }
+    if (got !== meta.pdflib) fail(f, "pdf-lib's result", `${got} != ${meta.pdflib}`);
+  }
+  if (meta.error !== undefined) {
+    // an input every reader rejects: a clear error, the same from every entry point
+    checks++;
+    let got;
+    try { got = `${P.pageCount(src, pw)} pages`; } catch (e) { got = e.message; }
+    if (got !== `clever-pdf error ${meta.error}`) { fail(f, "expected error", `${got}, not error ${meta.error}`); continue; }
+    for (const [what, r] of [["rewrite", P.rewriteRaw(src, 1, pw)], ["info", P.raw("pdf_info", [src, pw], "bb", "b")]])
+      if (!Buffer.from(r).toString("latin1").startsWith(`!${meta.error} `)) fail(f, `${what}: expected error ${meta.error}`, Buffer.from(r.slice(0, 40)).toString("latin1"));
+    console.log(`${f}: error ${meta.error}, as expected`);
+    continue;
+  }
   let want;
   try { want = await js(src, pw || undefined); } catch (e) {
     // pdf.js cannot open it: when the manifest knows its page count, our page count and
