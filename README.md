@@ -76,7 +76,8 @@ The buffers are `(pointer, length)` pairs.
 - **`lower`:** each unit's lower case, or empty for ASCII lower-casing. JavaScript passes
   `toLowerCase()`.
 - **`user`:** zxcvbn's `user_inputs`, lower-cased. Each input is a U16 length followed by its
-  units.
+  units. At most 256 inputs and 4,096 units in total; more returns error 5 (zxcvbn has no
+  limit, so trim the list before calling).
 - **`ref_year`:** zxcvbn's reference year (`new Date().getFullYear()`).
 
 The result layout is documented at the top of `src/report.clvr`. It holds the score, guesses
@@ -89,7 +90,7 @@ codes are listed at the end of `src/ws.clvr`:
 | 2 | result too small |
 | 3 | not a dictionary |
 | 4 | more candidate matches than the workspace holds (never seen in testing) |
-| 5 | bad argument |
+| 5 | bad argument, including more than 256 user inputs or 4,096 user-input units |
 | 6 | out of random bytes (call again with more) |
 
 Passphrase `list` is 0 for large and 1 for short. `sep` is a byte, or 256 for none. `flags` is
