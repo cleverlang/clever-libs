@@ -2,7 +2,7 @@
 name = "yamltest"
 
 [deps]
-yaml = { path = "../../src" }
+yaml = { path = "../.." }
 
 [[bin]]
 name = "yj"
