@@ -1,6 +1,6 @@
 package cleverio
 
-// Public `@noabort(strict)` C / Wasm ABI exports for `cleverio`'s verified core kernels:
+// Public `@noabort(strict)` exports for `cleverio`'s verified core kernels:
 //   - RingBuf zero-copy power-of-two ring buffer
 //   - LengthDelimited (u32-BE) framed codec
 //   - Lines (CRLF/LF) framed codec

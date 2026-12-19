@@ -1,4 +1,4 @@
-import cleverio.*
+package bench
 
 // Apples-to-apples CleverLang (`cleverio`) sync/task/channel/actor benchmarks
 // matching `bench/tokio-ref/src/main.rs` bit-for-bit on checksums!

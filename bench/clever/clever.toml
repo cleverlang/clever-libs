@@ -1,2 +1,5 @@
+[package]
+name = "bench"
+
 [deps]
-cleverio = { path = "../../src" }
+cleverio = { path = "../.." }

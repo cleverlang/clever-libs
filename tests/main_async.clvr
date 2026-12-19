@@ -1,0 +1,7 @@
+package tests
+
+private suspend fun main(io: Io): U8 {
+  val result = testAsyncAll()
+  io.out.printU64(result)
+  if (result == 0u64) { 0u8 } else { 1u8 }
+}

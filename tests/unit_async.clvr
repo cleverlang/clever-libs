@@ -1,3 +1,4 @@
+package tests
 import cleverio.*
 
 // Unit tests for all async synchronization & structured concurrency primitives:

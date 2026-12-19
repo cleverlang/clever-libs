@@ -2,9 +2,7 @@ package cleverio
 
 // Capability-confined filesystem helpers & directory traversal over `Fs`.
 //
-// Phase 1: complete read/write/copy/directory-walk utilities on stock `cleverlang`.
-// Phase 2: once `@lang-runtime` lands `Fs.split()` and `sendFile`, adds concurrent
-// multi-task directory traversal (`walkDirParallel`) and zero-copy `sendFileToStream`!
+// `Fs.split()` supports concurrent directory walks; `fsSendFile` transfers a file range to TCP.
 
 // Read entire file `path` into `out` (returns bytes read, or `fsFail` on error).
 fun fsReadAll(fs: &mut Fs, path: &Bytes, out: &mut Buf<U8>): U64 {
@@ -115,24 +113,20 @@ fun fsSendFile(net: &mut Net, fs: &mut Fs, stream: &TcpStream, path: &Bytes, off
   sent
 }
 
-// Concurrent two-directory scan using `Fs.split()` across sibling tasks inside `scope`.
+// Scan one directory here and the other in a child task using `Fs.split()`.
 // Returns packed `((filesA + filesB) << 32) | ((bytesA + bytesB) & 0xFFFFFFFF)`.
 suspend fun fsConcurrentDirPair(fs: Fs, dirA: &Bytes, dirB: &Bytes): U64 {
   val (fsA, fsB) = fs.split()
-  val ch = Channel<U64>(2u64)
   scope {
-    spawn {
+    val first = spawn {
       var a = fsA
-      ch.send(fsDirSummary(a, dirA))
+      fsDirSummary(a, dirA)
     }
-    spawn {
-      var b = fsB
-      ch.send(fsDirSummary(b, dirB))
-    }
+    var b = fsB
+    val r2 = fsDirSummary(b, dirB)
+    val r1 = first.await()
+    val files = (r1 >> 32u64) +% (r2 >> 32u64)
+    val bytes = (r1 & 0xFFFFFFFFu64) +% (r2 & 0xFFFFFFFFu64)
+    (files << 32u64) | (bytes & 0xFFFFFFFFu64)
   }
-  val r1 = ch.receive()
-  val r2 = ch.receive()
-  val f = (r1 >> 32u64) +% (r2 >> 32u64)
-  val bytes = (r1 & 0xFFFFFFFFu64) +% (r2 & 0xFFFFFFFFu64)
-  (f << 32u64) | (bytes & 0xFFFFFFFFu64)
 }

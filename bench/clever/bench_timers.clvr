@@ -1,3 +1,4 @@
+package bench
 import cleverio.*
 
 // Apples-to-apples 10,000-timer storm benchmark matching `bench/tokio-ref/src/main.rs::bench_timer_storm`:
@@ -6,57 +7,13 @@ import cleverio.*
 //   - Accumulates exact checksum `sum(ms)` (255000 for N=10000)
 //   - Prints "timer_storm <N> <CHECKSUM> <SECS>" (using `Clock.now()` monotonic nanoseconds).
 
-fun parseDec(b: &Bytes): U64 {
-  var v = 0u64
-  for (i in 0u64 until b.len) {
-    if (b[i] >= 48u8 && b[i] <= 57u8) {
-      v = v *% 10u64 +% (b[i] -% 48u8).toU64()
-    }
-  }
-  v
-}
-
-fun pushU64Dec(buf: &mut Buf<U8>, v: U64) {
-  if (v == 0u64) {
-    buf.push(48u8)
-    return
-  }
-  var rev = [0u8; 24]
-  var k = 0u64
-  var x = v
-  while (x > 0u64 && k < 24u64) decreases (x) {
-    rev[k] = (48u64 +% (x % 10u64)).truncU8()
-    x = x / 10u64
-    k = k +% 1u64
-  }
-  var j = k
-  while (j > 0u64) decreases (j) {
-    j = j -% 1u64
-    buf.push(rev[j])
-  }
-}
-
-fun pushFixed6(buf: &mut Buf<U8>, ns: U64) {
-  val secs = ns / 1000000000u64
-  val micros = (ns % 1000000000u64) / 1000u64
-  pushU64Dec(buf, secs)
-  buf.push(46u8)
-  // 6 zero-padded digits
-  var d = 100000u64
-  for (i in 0u64 until 6u64) {
-    val digit = (micros / d) % 10u64
-    buf.push((48u64 +% digit).truncU8())
-    if (d > 1u64) { d = d / 10u64 }
-  }
-}
-
 suspend fun sleepOne(clk: Clock, ms: U64, sum: &Atomic<U64>) {
   var c = clk
   sleepMs(c, ms)
   val _ = sum.fetchAdd(ms)
 }
 
-suspend fun main(io: Io): U8 {
+private suspend fun main(io: Io): U8 {
   val (out, err, inp, fs, clk0, rng, net, args) = io
   var clk = clk0
   val n = if (args.len() >= 1u64) { parseDec(args.bytes(0u64)) } else { 10000u64 }
@@ -78,13 +35,6 @@ suspend fun main(io: Io): U8 {
   val t1 = clk.now()
   val elapsedNs = if (t1 >= t0) { t1 -% t0 } else { 0u64 }
 
-  var line = Bytes()
-  line.append(b"timer_storm ")
-  pushU64Dec(line, n)
-  line.push(32u8)
-  pushU64Dec(line, sum.load())
-  line.push(32u8)
-  pushFixed6(line, elapsedNs)
-  out.println(line)
+  out.println(benchResult("timer_storm", n, sum.load(), elapsedNs).utf8)
   0u8
 }

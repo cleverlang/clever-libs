@@ -1,14 +1,13 @@
+package examples
 import cleverio.*
 
-// Deterministic Simulation Demo (`clever sim` & `-DCLEVER_SIM`).
+// Deterministic simulation demo (`clever sim` and `clever run --seed`).
 //
 // Showcases CleverLang + `cleverio`'s built-in deterministic seeded concurrency runtime:
 //   1. `gatewayRacy(limit)`: a realistic check-then-act rate-limiter bug across concurrent
-//      async request handlers. `clever sim` deterministically finds a failing seed within
-//      1,000 seeds, and compiling with `-DCLEVER_SIM --seed S` reproduces the exact crash
-//      natively on every single run — zero external Turmoil/Loom harness needed!
+//      async request handlers. Replay the failing schedule with `clever run --seed S`.
 //   2. `gatewaySafe(limit)`: fixes the race using `cleverio`'s kernel-proven `SemTracker`
-//      permit conservation core — passes 1,000/1,000 seeds with 1 distinct result!
+//      permit conservation core — checked across 500 seeds with one distinct result.
 //   3. `simPipeline(n)`: exercises `Oneshot`, `Mpsc`, `Semaphore`, `Barrier`, `Watch`,
 //      `CancelToken`, and `LengthDelimited` framing under deterministic simulation.
 

@@ -4,7 +4,7 @@ package cleverio
 //
 // `TcpListener`, `TcpStream`, and `UdpSocket` hold typed socket handles and borrow `&mut Net`
 // (or consume a split `Net` capability per spawned task via `net.split()`), preserving
-// compile-time data-race freedom while running directly on `clv_tasks_run`'s kqueue/epoll
+// compile-time data-race freedom while running directly on the runtime's kqueue/epoll
 // M:N async reactor (`acceptAsync`, `connectAsync`, `recvAsync`, `sendAsync`, `send2Async`,
 // `sendAllAsync`, `listenReusePort`, `sendFile`).
 

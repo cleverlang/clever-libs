@@ -6,8 +6,7 @@ package cleverio
 // `@noabort(strict)` with 0 traps, 0 allocations, and kernel-proven `proof by bv` laws
 // in `laws.clvr`.
 //
-// Async wrappers (`sleepMs`, `sleepUntil`, `intervalStep`) connect directly to the
-// CleverLang runtime reactor (`Clock.sleepMs` in Phase 2 once `@lang-runtime` lands).
+// Async wrappers (`sleepMs`, `sleepUntil`, `intervalTick`) use the runtime's `Clock`.
 
 const TIMER_NONE: U64 = 0xFFFFFFFFFFFFFFFFu64
 const TIMER_NS_PER_MS: U64 = 1000000u64
@@ -193,7 +192,7 @@ fun timerHeapValid(deadlines: &Slice<U64>, len: U64): Bool {
   true
 }
 
-// ---- Async Timer Wrappers (wired directly to `clv_tasks_run` timer wheel) -----------------
+// ---- Async Timer Wrappers -----------------------------------------------------------------
 
 // Monotonic interval schedule helper: next tick deadline given period `periodNs`.
 @noabort(strict)
@@ -202,7 +201,7 @@ fun intervalNext(prevTick: U64, now: U64, periodNs: U64): U64 {
   if (next > now) { next } else { deadlineAfter(now, periodNs) }
 }
 
-// Suspend the current task for `ms` milliseconds on the M:N runtime timer wheel.
+// Suspend the current task for `ms` milliseconds.
 suspend fun sleepMs(clock: &mut Clock, ms: U64) {
   clock.sleepMs(ms)
 }

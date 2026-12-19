@@ -1,3 +1,4 @@
+package examples
 import cleverio.*
 
 // Tokio-style M:N async TCP echo server built on `cleverio`.

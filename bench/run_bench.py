@@ -2,7 +2,7 @@
 """Alternating-round head-to-head benchmark harness: cleverio vs Rust Tokio 1.x.
 
 Runs paired alternating rounds (A-B-B-A) for every workload, verifies identical
-checksums / payload integrity across both runtimes, and writes raw JSONL + markdown summary.
+checksums and echoed payloads, and writes a JSON report.
 """
 import argparse
 import json
@@ -10,8 +10,6 @@ import os
 import re
 import statistics
 import subprocess
-import sys
-import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOKIO_BENCH = os.path.join(ROOT, "bench", "tokio-ref", "target", "release", "tokio_bench")
@@ -21,11 +19,61 @@ CLEVER_TCP = os.path.join(ROOT, "out", "clever_tcp_echo")
 CLEVER_TIMERS = os.path.join(ROOT, "out", "clever_timers")
 
 
-def run_sync_once(cmd, env):
-    p = subprocess.run(cmd, capture_output=True, text=True, env=env, check=True)
-    parts = p.stdout.strip().split()
-    # format: NAME N CHECKSUM SECS
-    return parts[2], float(parts[3])
+def build():
+    os.makedirs(os.path.join(ROOT, "out"), exist_ok=True)
+    flags = ["--exe", "--llvm", "--cleverlibc", "--platform", "darwin-arm64", "--release"]
+    for source, binary in (
+        ("bench_main", CLEVER_BENCH),
+        ("bench_timers", CLEVER_TIMERS),
+        ("bench_tcp_echo", CLEVER_TCP),
+    ):
+        subprocess.run(
+            ["./tools/clever.sh", "c", f"bench/clever/{source}.clvr", *flags, "-o", binary],
+            cwd=ROOT, check=True,
+        )
+    subprocess.run(
+        ["cargo", "build", "--locked", "--release", "--manifest-path", "bench/tokio-ref/Cargo.toml"],
+        cwd=ROOT, check=True,
+    )
+
+
+def run_sync_once(binary, env, name, n):
+    cmd = [binary, str(n)] if binary == CLEVER_TIMERS else [binary, name, str(n), "1"]
+    output = subprocess.check_output(cmd, text=True, env=env, timeout=60)
+    label, size, checksum, secs = output.split()
+    if label != name or size != str(n) or not checksum.isdecimal() or not re.fullmatch(r"\d+\.\d{6}", secs):
+        raise RuntimeError(f"Invalid result from {cmd}: {output!r}")
+    return checksum, float(secs)
+
+
+def run_paired(label, name, n, rounds, clv_env, tok_env):
+    clever = CLEVER_TIMERS if name == "timer_storm" else CLEVER_BENCH
+    pair = [(clever, clv_env), (TOKIO_BENCH, tok_env)]
+    samples = {clever: [], TOKIO_BENCH: []}
+    checksum = None
+    for r in range(rounds + 1):
+        for binary, env in pair:
+            chk, secs = run_sync_once(binary, env, name, n)
+            if checksum is not None and chk != checksum:
+                raise RuntimeError(f"{label}: {binary} returned checksum {chk}, expected {checksum}")
+            checksum = chk
+            if r:  # the first pair is warmup only
+                samples[binary].append(secs * 1000.0)
+        pair.reverse()
+    c_ms = statistics.median(samples[clever])
+    t_ms = statistics.median(samples[TOKIO_BENCH])
+    ratio = t_ms / c_ms
+    print(f"{label:18s} | clever={c_ms:8.3f} ms | tokio={t_ms:8.3f} ms | ratio={ratio:5.2f}x | chk={checksum}")
+    return {
+        "label": label,
+        "n": n,
+        "checksum": checksum,
+        "clever_ms": c_ms,
+        "tokio_ms": t_ms,
+        "speedup": ratio,
+        "clever_samples_ms": samples[clever],
+        "tokio_samples_ms": samples[TOKIO_BENCH],
+    }
 
 
 def run_tcp_once(server_cmd, env, conns, payload, rounds):
@@ -54,7 +102,10 @@ def run_tcp_once(server_cmd, env, conns, payload, rounds):
         )
         line = lp.stdout.strip()
         kv = dict(tok.split("=") for tok in line.split()[1:])
-        srv.wait(timeout=15)
+        stdout, stderr = srv.communicate(timeout=15)
+        expected = conns * rounds * payload
+        if srv.returncode or stdout.strip() != f"ECHOED {expected}" or int(kv["total_msgs"]) != conns * rounds:
+            raise RuntimeError(f"{server_cmd}: expected {expected} echoed bytes, got {stdout!r}, {stderr!r}")
         return {
             "secs": float(kv["secs"]),
             "rps": float(kv["rps"]),
@@ -69,16 +120,21 @@ def run_tcp_once(server_cmd, env, conns, payload, rounds):
                 srv.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 srv.kill()
+                srv.wait()
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=7)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--quick", action="store_true", help="smaller workloads for release checks")
     ap.add_argument("--include-net", action="store_true")
     ap.add_argument("--include-timers", action="store_true")
     ap.add_argument("--out", default=os.path.join(ROOT, "out", "bench_results.json"))
     args = ap.parse_args()
+    if args.rounds < 1 or args.workers < 1:
+        ap.error("--rounds and --workers must be positive")
+    build()
 
     clv_env = dict(os.environ, CLEVER_THREADS=str(args.workers))
     tok_env = dict(os.environ, TOKIO_WORKERS=str(args.workers))
@@ -91,74 +147,21 @@ def main():
         ("actor_rpc_500k", "actor_rpc", 500_000),
     ]
 
+    if args.quick:
+        sync_cases = [
+            ("task_spawn_1k", "task_spawn", 1_000),
+            ("task_spawn_10k", "task_spawn", 10_000),
+            ("mpsc_1to1_100k", "mpsc_1to1", 100_000),
+            ("mpsc_8to1_100k", "mpsc_8to1", 100_000),
+            ("actor_rpc_5k", "actor_rpc", 5_000),
+        ]
     results = {"workers": args.workers, "rounds": args.rounds, "sync": [], "tcp": [], "timers": []}
-
     for label, name, n in sync_cases:
-        # Warmup
-        c_chk, _ = run_sync_once([CLEVER_BENCH, name, str(n), "1"], clv_env)
-        t_chk, _ = run_sync_once([TOKIO_BENCH, name, str(n), "1"], tok_env)
-        if c_chk != t_chk:
-            raise RuntimeError(f"Checksum mismatch on {label}: clever={c_chk} tokio={t_chk}")
-        clv_s, tok_s = [], []
-        for r in range(args.rounds):
-            if r % 2 == 0:
-                _, cs = run_sync_once([CLEVER_BENCH, name, str(n), "1"], clv_env)
-                _, ts = run_sync_once([TOKIO_BENCH, name, str(n), "1"], tok_env)
-            else:
-                _, ts = run_sync_once([TOKIO_BENCH, name, str(n), "1"], tok_env)
-                _, cs = run_sync_once([CLEVER_BENCH, name, str(n), "1"], clv_env)
-            clv_s.append(cs)
-            tok_s.append(ts)
-        c_med = statistics.median(clv_s)
-        t_med = statistics.median(tok_s)
-        ratio = t_med / c_med
-        rec = {
-            "label": label,
-            "n": n,
-            "checksum": c_chk,
-            "clever_ms": c_med * 1000.0,
-            "tokio_ms": t_med * 1000.0,
-            "speedup": ratio,
-            "clever_samples_ms": [x * 1000.0 for x in clv_s],
-            "tokio_samples_ms": [x * 1000.0 for x in tok_s],
-        }
-        results["sync"].append(rec)
-        print(
-            f"{label:18s} | clever={rec['clever_ms']:8.3f} ms | tokio={rec['tokio_ms']:8.3f} ms | "
-            f"ratio={ratio:5.2f}x | chk={c_chk}"
-        )
+        results["sync"].append(run_paired(label, name, n, args.rounds, clv_env, tok_env))
+    if args.include_timers:
+        results["timers"].append(run_paired("timer_storm_10k", "timer_storm", 10_000, args.rounds, clv_env, tok_env))
 
-    if args.include_timers and os.path.exists(CLEVER_TIMERS):
-        n = 10_000
-        clv_s, tok_s = [], []
-        for r in range(args.rounds):
-            if r % 2 == 0:
-                c_chk, cs = run_sync_once([CLEVER_TIMERS, str(n)], clv_env)
-                t_chk, ts = run_sync_once([TOKIO_BENCH, "timer_storm", str(n), "1"], tok_env)
-            else:
-                t_chk, ts = run_sync_once([TOKIO_BENCH, "timer_storm", str(n), "1"], tok_env)
-                c_chk, cs = run_sync_once([CLEVER_TIMERS, str(n)], clv_env)
-            if c_chk != t_chk:
-                raise RuntimeError(f"Timer storm checksum mismatch: clever={c_chk} tokio={t_chk}")
-            clv_s.append(cs)
-            tok_s.append(ts)
-        c_med = statistics.median(clv_s)
-        t_med = statistics.median(tok_s)
-        rec = {
-            "label": "timer_storm_10k",
-            "n": n,
-            "checksum": c_chk,
-            "clever_ms": c_med * 1000.0,
-            "tokio_ms": t_med * 1000.0,
-            "speedup": t_med / c_med,
-        }
-        results["timers"].append(rec)
-        print(
-            f"{rec['label']:18s} | clever={rec['clever_ms']:8.3f} ms | tokio={rec['tokio_ms']:8.3f} ms | "
-            f"ratio={rec['speedup']:5.2f}x"
-        )
-
-    if args.include_net and os.path.exists(CLEVER_TCP):
+    if args.include_net:
         tcp_cases = [
             (64, 64, 500),
             (64, 4096, 200),
@@ -167,6 +170,8 @@ def main():
             (1000, 64, 50),
             (1000, 4096, 30),
         ]
+        if args.quick:
+            tcp_cases = [(64, 64, 50), (64, 4096, 50)]
         for conns, payload, rds in tcp_cases:
             clv_runs, tok_runs = [], []
             for r in range(min(args.rounds, 5)):

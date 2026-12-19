@@ -1,8 +1,9 @@
+package tests
 import cleverio.*
 
 // Live integration test for `fs.clvr` and `net.clvr` (TCP + UDP + Fs read/write/copy/dir).
 
-partial fun main(io: Io) {
+private partial fun main(io: Io): U8 {
   val (out, err, inp, fs, clock, rng, net, args) = io
 
   // 1. Filesystem write / read / copy / dir summary
@@ -10,25 +11,25 @@ partial fun main(io: Io) {
   val w = fsWriteAll(fs, b"a.txt", payload)
   if (w != payload.len) {
     err.println(b"FAIL: fsWriteAll")
-    return
+    return 1u8
   }
   val cp = fsCopyFile(fs, b"a.txt", b"b.txt")
   if (cp != payload.len) {
     err.println(b"FAIL: fsCopyFile")
-    return
+    return 1u8
   }
   var rd = Bytes()
   val r = fsReadAll(fs, b"b.txt", rd)
   if (r != payload.len || rd[0u64] != 104u8 || rd[r -% 1u64] != 33u8) {
     err.println(b"FAIL: fsReadAll")
-    return
+    return 1u8
   }
   val summary = fsDirSummary(fs, b".")
   val fileCount = summary >> 32u64
   val totalBytes = summary & 0xFFFFFFFFu64
   if (fileCount != 2u64 || totalBytes != payload.len *% 2u64) {
     err.println(b"FAIL: fsDirSummary")
-    return
+    return 1u8
   }
 
   // 2. UDP loopback round-trip
@@ -36,19 +37,19 @@ partial fun main(io: Io) {
   val u2 = udpBind(net, b"127.0.0.1", 0u64)
   if (!u1.isValid() || !u2.isValid()) {
     err.println(b"FAIL: udpBind")
-    return
+    return 1u8
   }
   val sent = u1.sendTo(net, b"127.0.0.1", u2.boundPort, b"PING")
   if (sent != 4u64) {
     err.println(b"FAIL: udpSendTo")
-    return
+    return 1u8
   }
   var ubuf = Bytes.zeros(64u64)
   var peer = Bytes.zeros(64u64)
   val recvd = u2.recvFrom(net, ubuf, peer)
   if (recvd != 4u64 || ubuf[0u64] != 80u8 || ubuf[3u64] != 71u8) {
     err.println(b"FAIL: udpRecvFrom")
-    return
+    return 1u8
   }
   u1.close(net)
   u2.close(net)
@@ -57,13 +58,13 @@ partial fun main(io: Io) {
   val l = tcpBindLoopback(net, 0u64)
   if (!l.isValid()) {
     err.println(b"FAIL: tcpBind")
-    return
+    return 1u8
   }
   val cli = tcpConnect(net, b"127.0.0.1", l.boundPort)
   val srv = l.accept(net)
   if (!cli.isValid() || !srv.isValid()) {
     err.println(b"FAIL: tcpConnect/accept")
-    return
+    return 1u8
   }
   var frameHdr = Bytes.zeros(4u64)
   frameHdr[0u64] = be32Byte0(6u64)
@@ -73,17 +74,18 @@ partial fun main(io: Io) {
   val vw = cli.writeVectored(net, frameHdr, b"clever")
   if (vw != 10u64) {
     err.println(b"FAIL: writeVectored")
-    return
+    return 1u8
   }
   var rxBuf = Bytes.zeros(16u64)
   val got = srv.readExact(net, rxBuf, 10u64)
   if (got != 10u64 || lenDelimDecode(rxBuf, 0u64, got, 1024u64) != 10u64 || rxBuf[4u64] != 99u8) {
     err.println(b"FAIL: readExact/lenDelimDecode")
-    return
+    return 1u8
   }
   cli.close(net)
   srv.close(net)
   l.close(net)
 
   out.println(b"LIVE_FS_NET_OK")
+  0u8
 }

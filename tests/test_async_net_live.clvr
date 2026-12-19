@@ -1,7 +1,8 @@
+package tests
 import cleverio.*
 
-// Phase 2 Live M:N Async Reactor Stress & Integration Test:
-//   1. 1,000 concurrent async TCP connections using `LengthDelimited` framing + `send2Async`
+// Live async reactor stress and integration test:
+//   1. 1,000 async TCP connections in batches of 100 using `LengthDelimited` + `send2Async`
 //   2. 1,000 concurrent async `sleepMs` timers + `intervalTick`
 //   3. `SO_REUSEPORT` (`tcpBindReusePort`) dual-listener verification
 //   4. Concurrent `Fs.split()` directory traversal (`fsConcurrentDirPair`) + zero-copy `fsSendFile`
@@ -83,13 +84,13 @@ suspend fun timerTask(clk: Clock, ms: U64, okCount: &Atomic<U64>) {
   }
 }
 
-suspend fun main(io: Io): U8 {
+private suspend fun main(io: Io): U8 {
   val (out, err, inp, fs0, clk0, rng0, net0, args) = io
   var fs = fs0
   var clk = clk0
   var net = net0
 
-  // ---- 1. 1,000 concurrent async TCP connections (in waves of 100 to respect ulimit -n) ----
+  // Limit concurrent connections to respect ulimit -n.
   val totalConns = 1000u64
   val batchSize = 100u64
   val listener = tcpBindLoopback(net, 0u64)

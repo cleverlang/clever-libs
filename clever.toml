@@ -1,7 +1,2 @@
 [package]
 name = "cleverio"
-version = "0.1.0"
-description = "Tokio-equivalent async I/O & structured concurrency library for CleverLang"
-
-[deps]
-cleverio = { path = "src" }

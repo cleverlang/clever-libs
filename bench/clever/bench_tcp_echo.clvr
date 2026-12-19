@@ -1,3 +1,4 @@
+package bench
 import cleverio.*
 
 // Apples-to-apples async TCP echo server matching `bench/tokio-ref/src/main.rs::run_tcp_echo`:
@@ -6,16 +7,6 @@ import cleverio.*
 //   - Accepts `MAX_CONNS` connections concurrently via `acceptAsync` + `scope { spawn }`
 //   - Per-connection 4 KiB buffer, `TCP_NODELAY`, echoes all bytes until EOF via `readAsync`/`writeAllAsync`
 //   - Prints "ECHOED <total_bytes>" after all connections drain cleanly.
-
-fun parseDec(b: &Bytes): U64 {
-  var v = 0u64
-  for (i in 0u64 until b.len) {
-    if (b[i] >= 48u8 && b[i] <= 57u8) {
-      v = v *% 10u64 +% (b[i] -% 48u8).toU64()
-    }
-  }
-  v
-}
 
 suspend fun echoConn(net: Net, connFd: U64, totalBytes: &Atomic<U64>) {
   var myNet = net
@@ -55,7 +46,7 @@ suspend fun echoConn(net: Net, connFd: U64, totalBytes: &Atomic<U64>) {
   val _ = totalBytes.fetchAdd(echoed)
 }
 
-suspend fun main(io: Io): U8 {
+private suspend fun main(io: Io): U8 {
   val (out, err, inp, fs, clock, rng, net0, args) = io
   var net = net0
   val port = if (args.len() >= 1u64) { parseDec(args.bytes(0u64)) } else { 0u64 }
