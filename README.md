@@ -1,4 +1,4 @@
-# clever-passwd
+# clever-passcheck
 
 Estimate password strength with a zxcvbn-style model or generate passphrases from EFF word lists. The estimator considers dictionary matches, substitutions, keyboard patterns, repeats, sequences and dates, then selects a low-guess match sequence. The score is an estimate, not a security guarantee.
 
@@ -6,14 +6,14 @@ The [core](src/api.clvr) is pure CleverLang targeting **0.5** (`feat/05-monorepo
 
 ## Score a password with a small dictionary
 
-Create a `demo/` directory next to `clever-passwd/`. In `demo/clever.toml`:
+Create a `demo/` directory next to `clever-passcheck/`. In `demo/clever.toml`:
 
 ```toml
 [package]
 name = "demo"
 
 [deps]
-passwd = { path = "../clever-passwd" }
+passwd = { path = "../clever-passcheck" }
 ```
 
 In `demo/main.clvr`:
