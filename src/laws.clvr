@@ -1,0 +1,81 @@
+package zstd
+
+// The frame parser reads the descriptor before it knows the header length. Model
+// the exact sizes used by frameHeader, including an absent content size.
+fun frameHeaderBytes(fhd: U8): U64 {
+  val did = fhd.toU64() & 3u64
+  val single = (fhd & 32u8) != 0u8
+  val fcs = fhd.toU64() >> 6
+  val idBytes = if (did == 3u64) { 4u64 } else { did }
+  val sizeBytes = if (fcs == 0u64) { if (single) { 1u64 } else { 0u64 } } else { 1u64 << fcs }
+  5u64 +% (if (single) { 0u64 } else { 1u64 }) +% idBytes +% sizeBytes
+}
+
+law frame_header_span(fhd: U8): frameHeaderBytes(fhd) >= 6u64 && frameHeaderBytes(fhd) <= 18u64
+  proof by bv
+
+// writeFrameHeader uses the biased two-byte representation for this entire interval.
+law short_content_size_roundtrip(n: U64): !(n >= 256u64 && n < 65792u64) ||
+    (n -% 256u64).truncU16().toU64() + 256u64 == n
+  proof by bv
+
+fun descriptorWindow(wd: U64): U64 = (8u64 + (wd & 7u64)) << (((wd >> 3) +% 7u64) & 63u64)
+
+law window_descriptor_bounds(wd: U8): (wd.toU64() >> 3) + 10u64 > WINDOWLOG_MAX ||
+    (descriptorWindow(wd.toU64()) >= 1024u64 && descriptorWindow(wd.toU64()) < 0x100000000u64)
+  proof by bv
+
+law window_descriptor_roundtrip(log: U64): !(log >= 10u64 && log <= 30u64) ||
+    descriptorWindow(((log -% 10u64) << 3).truncU8().toU64()) == 1u64 << (log & 31u64)
+  proof by bv
+
+// writeBlock stores a little-endian U16 and a high byte; decodeFrame reconstructs
+// the word before splitting off Last_Block, Block_Type and Block_Size.
+fun blockHeaderFields(size: U64, kind: U64, last: Bool): Bool {
+  val h = (size << 3) | (kind << 1) | (if (last) { 1u64 } else { 0u64 })
+  val wire = h.truncU16().toU64() | ((h >> 16).truncU8().toU64() << 16)
+  (wire >> 3) == size && ((wire >> 1) & 3u64) == kind && ((wire & 1u64) == 1u64) == last
+}
+
+law block_header_roundtrip(size: U64, kind: U64, last: Bool): !(size <= LIT_CAP && kind <= 2u64) ||
+    blockHeaderFields(size, kind, last)
+  proof by bv
+
+// decodeFrame advances only after checking the remaining destination length.
+law block_end_in_bounds(op: U64, cap: U64, n: U64): !(op <= cap && n <= cap -% op) ||
+    (op +% n >= op && op +% n <= cap)
+  proof by bv
+
+// Short matches cannot exhaust putSeq's workspace in a block of at most LIT_CAP bytes.
+law sequence_slots(n: U32): n.toU64() * 3u64 > LIT_CAP ||
+    (n.toU64() < SEQ_CAP && CW_SEQ + n.toU64() * 12u64 <= CW_CODE)
+  proof by bv
+
+// The row parser's tags and heads follow the U32 hash entries in cwTables.
+law row_workspace(log: U64): !(log >= 4u64 && log <= 22u64) ||
+    cwTables(log, 0u64, 3u64) == (81u64 << ((log -% 4u64) & 31u64))
+  proof by bv
+
+// A nonempty accumulator contains an older field. Appending the next symbol
+// must not change its bits, even at the last legal bit position.
+law append_preserves_prefix(acc: U64, nb: U64, v: U64, n: U64): nb >= 64u64 ||
+    ((bwAcc(acc, nb, v, n) ^ acc) & ((1u64 << (nb & 63u64)) -% 1u64)) == 0u64
+  proof by bv
+
+// A backwards reader obtains the high field first. Two consecutive lookups
+// reconstruct the same value as the combined lookup, including zero-bit fields.
+law split_lookup(word: U64, a: U64, b: U64): !(a <= 31u64 && b <= 32u64) ||
+    ((bitLook(word, 0u64, a) << (b & 63u64)) | bitLook(word, a, b)) == bitTop(word, a +% b)
+  proof by bv
+
+// bwFlush commits the whole bytes. The pending low bits after the shift are
+// precisely the partial byte, including when the old count was byte-aligned.
+law flush_remainder(acc: U64, nb: U64): !(nb < 64u64 && acc < (1u64 << (nb & 63u64))) ||
+    (acc >> (((nb >> 3) & 7u64) * 8u64)) < (1u64 << (nb & 7u64))
+  proof by bv
+
+// bitReload moves back k whole bytes. ptr == start is reached without losing
+// any consumed bits even when fewer than k bytes remain before the old window.
+law reload_at_start(cons: U64, available: U64): !(cons <= 64u64 && available < (cons >> 3)) ||
+    ((cons & 7u64) +% ((cons >> 3) -% available) *% 8u64) == cons -% available *% 8u64
+  proof by bv
