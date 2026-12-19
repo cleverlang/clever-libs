@@ -85,7 +85,7 @@ def block(b, tally):
         else:
             lh, n, cn = 5, (lhc >> 4) & 0x3FFFF, (lhc >> 22) & 0x3FFFF
         tally["literals: huffman 1 stream" if sf == 0 else "literals: huffman 4 streams"] += 1
-        # the sections zstd/literals.clvr decodes with the two-symbol table (X2_MIN, X2_BITS)
+        # the sections src/literals.clvr decodes with the two-symbol table (X2_MIN, X2_BITS)
         if sf != 0 and n >= 16384 and cn < n * 7 // 8:
             tally["literals: two-symbol table"] += 1
         if t == 3:

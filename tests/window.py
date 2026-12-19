@@ -83,9 +83,10 @@ def instrument(src, dst):
 
 def main(argv):
     raw = argv[1]
-    src = argv[argv.index("--src") + 1] if "--src" in argv else os.path.join(ROOT, "zstd")
-    pkg = os.path.join(OUT, "zstd")
+    src = argv[argv.index("--src") + 1] if "--src" in argv else os.path.join(ROOT, "src")
+    pkg = os.path.join(OUT, "src")
     instrument(src, pkg)
+    shutil.copy(os.path.join(ROOT, "clever.toml"), OUT)
     env = dict(os.environ, CLEVER_TV=os.environ.get("CLEVER_TV", "strict"))
     subprocess.run([CLEVER, "c", os.path.join(pkg, "zstd.clvr"), "-o", os.path.join(OUT, "zstd.c")], check=True, env=env,
                    stdout=subprocess.DEVNULL)

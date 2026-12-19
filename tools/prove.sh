@@ -3,7 +3,7 @@
 # killed when their resident memory passes PROVE_MAX_MB (default 6000), so a law whose
 # bit-blasting explodes fails instead of exhausting the host. Proof results are cached in
 # out/prove-cache. Output: clever's report, then `prove: peak N MB` (or the kill).
-#   tools/prove.sh zstd/FILE.clvr [OUT.json]
+#   tools/prove.sh src/FILE.clvr [OUT.json]
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 src=$1

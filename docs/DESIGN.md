@@ -8,21 +8,21 @@ only tested, and which RFC 8878 rules the decoder checks exactly.
 
 | File | What |
 |---|---|
-| `zstd/errors.clvr` | results and errors: libzstd's codes, encoded as `(size_t)-code` (`isError` is `ZSTD_isError`) |
-| `zstd/xxhash64.clvr` | XXH64 (the content checksum) |
-| `zstd/bitstream.clvr` | the backward bit reader (RFC §4.1), `highbit`, header field reads |
-| `zstd/bitwriter.clvr` | the forward bit writer of the encoder |
-| `zstd/fse.clvr` | FSE table descriptions (§4.1.1), decoding tables, predefined tables, Huffman weights |
-| `zstd/fse_enc.clvr` | normalization, table descriptions and encoding tables for the encoder |
-| `zstd/huffman.clvr` | Huffman tree descriptions (§4.2.1), the decoding table, 1 and 4 streams |
-| `zstd/huf_enc.clvr` | code lengths (at most 11, completed), canonical codes, weights, streams, the literals section |
-| `zstd/literals.clvr` | the literals section (§3.1.1.3.1) |
-| `zstd/sequences.clvr` | the sequences section (§3.1.1.3.2): tables, decoding and execution |
-| `zstd/frame.clvr` | frames and blocks (§3.1), skippable and multiple frames |
-| `zstd/block_enc.clvr` | the encoder's sequences section and blocks |
-| `zstd/compress.clvr` | the level table, the two match finders, frames |
-| `zstd/workspace.clvr`, `zstd/enc_workspace.clvr` | the layouts of the two workspaces |
-| `zstd/zstd.clvr` | the C-ABI exports (the only file passed to `clever c` and `clever header`) |
+| `src/errors.clvr` | results and errors: libzstd's codes, encoded as `(size_t)-code` (`isError` is `ZSTD_isError`) |
+| `src/xxhash64.clvr` | XXH64 (the content checksum) |
+| `src/bitstream.clvr` | the backward bit reader (RFC §4.1), `highbit`, header field reads |
+| `src/bitwriter.clvr` | the forward bit writer of the encoder |
+| `src/fse.clvr` | FSE table descriptions (§4.1.1), decoding tables, predefined tables, Huffman weights |
+| `src/fse_enc.clvr` | normalization, table descriptions and encoding tables for the encoder |
+| `src/huffman.clvr` | Huffman tree descriptions (§4.2.1), the decoding table, 1 and 4 streams |
+| `src/huf_enc.clvr` | code lengths (at most 11, completed), canonical codes, weights, streams, the literals section |
+| `src/literals.clvr` | the literals section (§3.1.1.3.1) |
+| `src/sequences.clvr` | the sequences section (§3.1.1.3.2): tables, decoding and execution |
+| `src/frame.clvr` | frames and blocks (§3.1), skippable and multiple frames |
+| `src/block_enc.clvr` | the encoder's sequences section and blocks |
+| `src/compress.clvr` | the level table, the two match finders, frames |
+| `src/workspace.clvr`, `src/enc_workspace.clvr` | the layouts of the two workspaces |
+| `src/zstd.clvr` | the C-ABI exports (the only file passed to `clever c` and `clever header`) |
 
 ## Workspaces instead of allocation
 

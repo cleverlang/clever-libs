@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""zstd/parsers_fixed.clvr: the match finders at the levels' usual table logs, as constants.
+"""src/parsers_fixed.clvr: the match finders at the levels' usual table logs, as constants.
 
     python3 -I tools/gen_parsers.py [--check]
 
-Copies parseFast and parseDouble from zstd/compress.clvr with their table logs and minimum
+Copies parseFast and parseDouble from src/compress.clvr with their table logs and minimum
 match turned into constants (level 1: 2^14 heads, 6-byte hashes; level 3: 2^17 long and
 2^16 short heads, 5 bytes), so the masks and shifts are immediates and the loop holds fewer
 values: 3-7% at level 1. compress.clvr's writeBlock picks these when the logs match (small
@@ -14,8 +14,8 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = os.path.join(ROOT, "zstd", "compress.clvr")
-OUT = os.path.join(ROOT, "zstd", "parsers_fixed.clvr")
+SRC = os.path.join(ROOT, "src", "compress.clvr")
+OUT = os.path.join(ROOT, "src", "parsers_fixed.clvr")
 
 # (function, its constant parameters as they appear in the signature, the instance's name)
 INSTANCES = [
@@ -56,9 +56,9 @@ def main(argv):
     text = generate()
     if "--check" in argv:
         if not os.path.exists(OUT) or open(OUT).read() != text:
-            print("zstd/parsers_fixed.clvr is not what tools/gen_parsers.py makes of compress.clvr: run it")
+            print("src/parsers_fixed.clvr is not what tools/gen_parsers.py makes of compress.clvr: run it")
             return 1
-        print("zstd/parsers_fixed.clvr is current")
+        print("src/parsers_fixed.clvr is current")
         return 0
     open(OUT, "w").write(text)
     print(f"wrote {os.path.relpath(OUT, ROOT)}")

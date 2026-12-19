@@ -63,9 +63,10 @@ int main(int argc, char **argv) {
 
 def instrument():
     shutil.rmtree(OUT, ignore_errors=True)
-    shutil.copytree(os.path.join(ROOT, "zstd"), os.path.join(OUT, "zstd"))
+    shutil.copytree(os.path.join(ROOT, "src"), os.path.join(OUT, "src"))
+    shutil.copy(os.path.join(ROOT, "clever.toml"), OUT)
     codes, code = {}, 121          # above libzstd's codes; is_error treats them as values,
-    for p in sorted(glob.glob(os.path.join(OUT, "zstd", "*.clvr"))):
+    for p in sorted(glob.glob(os.path.join(OUT, "src", "*.clvr"))):
         lines = open(p).read().split("\n")
         for i, line in enumerate(lines):
             if "zerr(ERR_CORRUPTION)" not in line:
@@ -81,7 +82,7 @@ def instrument():
                 code += 1
         open(p, "w").write("\n".join(lines))
     # instrumented codes run past ERR_MAX_CODE: make every one of them an error
-    p = os.path.join(OUT, "zstd", "errors.clvr")
+    p = os.path.join(OUT, "src", "errors.clvr")
     s = open(p).read().replace("const ERR_MAX_CODE: U64 = 120u64", f"const ERR_MAX_CODE: U64 = {code + 1}u64")
     open(p, "w").write(s)
     return codes
@@ -95,8 +96,8 @@ def main():
         return 0
     codes = instrument()
     env = dict(os.environ, CLEVER_TV="strict")
-    subprocess.run([CLEVER, "c", os.path.join(OUT, "zstd", "zstd.clvr"), "-o", os.path.join(OUT, "zstd.c")], check=True, env=env)
-    subprocess.run([CLEVER, "header", os.path.join(OUT, "zstd", "zstd.clvr"), "-o", os.path.join(OUT, "zstd_clever.h")], check=True, env=env)
+    subprocess.run([CLEVER, "c", os.path.join(OUT, "src", "zstd.clvr"), "-o", os.path.join(OUT, "zstd.c")], check=True, env=env)
+    subprocess.run([CLEVER, "header", os.path.join(OUT, "src", "zstd.clvr"), "-o", os.path.join(OUT, "zstd_clever.h")], check=True, env=env)
     with open(os.path.join(OUT, "drv.c"), "w") as f:
         f.write(DRIVER)
     exe = os.path.join(OUT, "drv")
