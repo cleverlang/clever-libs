@@ -2,4 +2,4 @@
 name = "ziptest"
 
 [deps]
-zip = { path = "../../src" }
+zip = { path = "../.." }
