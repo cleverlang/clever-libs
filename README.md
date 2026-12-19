@@ -1,4 +1,4 @@
-# clever-tls13
+# clever-tls
 
 A sans-I/O TLS 1.3 client and server in pure CleverLang 0.5 (0 C implementation files, 0 `unsafe` in `src/`).
 
