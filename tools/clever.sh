@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 # Runs the Clever compiler: $CLEVER_BIN if set, else `clever` on PATH, else the build of a
 # cleverlang checkout next to this repository (../cleverlang/.lake/build/bin/clever).
-# Dependencies come from the package store in vendor/ (CLEVER_CACHE): `crypto` is a
-# content-addressed snapshot of cleverlang's lib/crypto, checked against its hash on every
-# build (src/clever.toml).
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 export CLEVER_CACHE="${CLEVER_CACHE:-$here/vendor}"

@@ -115,7 +115,7 @@ memory; a `&Bytes` is an (i32 pointer, i64 length) pair above `__heap_base`.
 | `src/x509.clvr` | DER and the certificate checks |
 | `src/sign.clvr`, `src/ed25519.clvr`, `src/p256.clvr`, `src/hash.clvr`, `src/aead.clvr`, `src/gcm.clvr` | Ed25519 signing and verification, ECDSA P-256 verification, public SHA-2, ChaCha20-Poly1305, AES-128-GCM |
 | `src/layout.clvr` | the buffers' layout |
-| `vendor/store/` | cleverlang's `lib/crypto` at 96856c7e, pinned by hash (`src/clever.toml`) |
+| `clever.toml` | local `crypto` dependency at `/private/tmp/clvr-04-monorepo/lib/crypto` |
 | `tests/` | the gate (`tests/run.sh`), the C tests, the fuzzers, interop, vectors, certificates |
 | `bench/` | the in-process benchmark (C, the OpenSSL and rustls shims), the wasm benchmark, `run.sh`, `report.py`, `results/` |
 | `tools/` | `clever.sh`, `heavy.sh` (the host lock), `prove.sh`, `sites.py`, `wasm_traps.py`, `declassify.py`, `dist.sh`, `edbase.py`, `tls_cli.c` |
@@ -123,7 +123,7 @@ memory; a `&Bytes` is an (i32 pointer, i64 length) pair above `__heap_base`.
 
 ### What comes from lib/crypto, and what does not
 
-The vendored `crypto` package provides X25519, the ML-KEM arithmetic (NTT, sampling,
+The `crypto` package provides X25519, the ML-KEM arithmetic (NTT, sampling,
 encodings), SHA-3 and Keccak, the P-256 curve and fields, the secret Ed25519 field and
 point arithmetic, and the hardware SHA-2 compression functions. Several of its exports
 keep trap sites the `@noabort` prover cannot discharge (ChaCha20-Poly1305, the SHA-2

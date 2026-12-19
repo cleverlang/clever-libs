@@ -2,7 +2,7 @@
 name = "gcmbench"
 
 [deps]
-tls13 = { path = "../../../src" }
+tls13 = { path = "../../.." }
 
 [[bin]]
 name = "gcmbench"
