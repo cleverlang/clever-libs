@@ -1,0 +1,93 @@
+package https
+
+import tls13.{REC_HDR, MAX_CIPHER, MAX_PLAIN, TAG_LEN, sealedLen, ST_IN, ST_OUT,
+  ST_SNI, ST_CR_CTX, SNI_MAX, TLS13_ERR}
+
+// TLSCiphertext.length is the big-endian payload length, not the size of the
+// entire record. Use the engine's actual seal calculation and buffer layout.
+private fun wire16(n: U64): U64 = (((n >> 8) & 255u64) << 8) | (n & 255u64)
+
+law record_length_roundtrip(n: U64): n > MAX_PLAIN ||
+  wire16(sealedLen(n)) -% TAG_LEN -% 1u64 == n
+  proof by bv
+
+law record_fits_input_slot(n: U64): n > MAX_CIPHER ||
+  (ST_IN +% REC_HDR +% n > ST_IN && ST_IN +% REC_HDR +% n <= ST_OUT)
+  proof by bv
+
+law record_header_not_payload(n: U64): n > MAX_PLAIN ||
+  REC_HDR +% sealedLen(n) == n +% 22u64
+  proof by bv
+
+// The guard before advancing Tls.inPos must preserve the unconsumed suffix,
+// even for a short feed. A short send uses the same subtraction-first guard.
+law feed_preserves_suffix(pos: U64, end: U64, used: U64):
+  pos > end || used > end -% pos ||
+  (pos +% used <= end && end -% (pos +% used) == (end -% pos) -% used)
+  proof by bv
+
+law partial_send_progress(put: U64, size: U64, n: U64):
+  put >= size || n == 0u64 || n > size -% put ||
+  (put +% n > put && size -% (put +% n) < size -% put)
+  proof by bv
+
+law recv_sentinels_outside_counts(n: U64): n >= TLS13_ERR || (n != tlsAgain && n != tlsFail)
+  proof by bv
+
+// tls13_status stores the peer bit above the alert byte. Only a local
+// unknown_ca warrants trying another issuer in tlsConnect.
+private fun statusAlert(s: U64): U64 = (s >> 8) & 0x1ffu64
+
+law peer_alert_never_retries(a: U8, flags: U8):
+  statusAlert(0x10000u64 | (a.toU64() << 8) | flags.toU64()) != 48u64
+  proof by bv
+
+law local_issuer_retry_exact(a: U8, flags: U8):
+  (statusAlert((a.toU64() << 8) | flags.toU64()) == 48u64) == (a == 48u8)
+  proof by bv
+
+// ClientHello: extension_data contains a two-byte list length, then a
+// one-byte name type, a two-byte host length, and the host bytes.
+private fun sendsName(n: U64): Bool = n > 0u64 && n <= SNI_MAX
+
+law sni_host_length_exact(n: U64): sendsName(n) == (n != 0u64 && n == (n & 255u64))
+  proof by bv
+
+law sni_stays_in_slot(n: U64): !sendsName(n) ||
+  (ST_SNI +% n > ST_SNI && ST_SNI +% n <= ST_CR_CTX)
+  proof by bv
+
+law sni_nested_lengths(n: U64): !sendsName(n) ||
+  (wire16(n +% 5u64) == wire16(n +% 3u64) +% 2u64 && wire16(n +% 3u64) -% 3u64 == n)
+  proof by bv
+
+// In the wildcard branch of dnsMatch the certificate begins with "*.".
+// The host prefix and suffix must both be nonempty, and the suffix includes the dot.
+law wildcard_suffix_bounds(host: U64, dot: U64, cert: U64):
+  !sendsName(host) || dot == 0u64 || dot >= host || cert < 3u64 || host -% dot != cert -% 1u64 ||
+  (dot +% 1u64 < host && cert <= host && dot +% (cert -% 1u64) == host)
+  proof by bv
+
+// Wire-format models only: this transport neither decodes HTTP chunks nor
+// negotiates ALPN. Check boundaries for clients framing bytes above the stream.
+private fun hexStep(size: U64, digit: U8): U64 = (size << 4) | (digit.toU64() & 15u64)
+
+law chunk_hex_overflow_exact(size: U64, digit: U8):
+  ((hexStep(size, digit) >> 4) == size) == (size <= 0x0fffffffffffffffu64)
+  proof by bv
+
+law chunk_trailing_crlf(start: U64, end: U64, size: U64):
+  start > end || end -% start < 2u64 || size > end -% start -% 2u64 ||
+  (start +% size >= start && start +% size +% 1u64 < end)
+  proof by bv
+
+// One ALPN ProtocolName adds a length byte; the enclosing ProtocolNameList
+// contributes two more bytes to the extension_data length.
+law alpn_single_name(n: U8): n == 0u8 ||
+  (wire16(n.toU64() +% 3u64) -% 2u64 == n.toU64() +% 1u64 && wire16(n.toU64() +% 1u64) >= 2u64)
+  proof by bv
+
+law alpn_append_fits(list: U16, n: U8): n == 0u8 ||
+  ((wire16(list.toU64() +% n.toU64() +% 3u64) == list.toU64() +% n.toU64() +% 3u64) ==
+    (list.toU64() <= 65532u64 -% n.toU64()))
+  proof by bv
