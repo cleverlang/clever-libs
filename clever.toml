@@ -2,4 +2,4 @@
 name = "https"
 
 [deps]
-tls13 = { path = "../clever-tls13", caps = [] }
+tls13 = { path = "../clever-tls", caps = [] }

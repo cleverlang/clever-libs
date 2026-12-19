@@ -64,7 +64,7 @@ or negotiate ALPN.
 ## Build and verify
 
 Use `clever` with Lean and `cadical` on `PATH`. The [manifest](clever.toml)
-expects `../clever-tls13` and its configured `crypto` dependency. From the
+expects `../clever-tls` and its configured `crypto` dependency. From the
 repository root, check the library, prove its own laws and build the included
 [GET client](examples/get/main.clvr) for Apple silicon:
 
