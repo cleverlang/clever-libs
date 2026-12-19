@@ -22,11 +22,11 @@ law norm_rot_examples(): normRot(90u64, true) == 270u64 && normRot(450u64, false
   normRot(0u64, true) == 0u64 && normRot(359u64, false) == 270u64
   proof by bv
 
-// turning a quarter turn by a multiple of 90 gives a quarter turn, and turning by 0 is
-// the identity on quarter turns
+// Generate all four normalized page angles directly. The extra rotation can still
+// be any U64 multiple of 90, including more than a full turn.
 law add_rot_quarter(r: U64, by: U64):
-  !(r < 360u64 && r % 90u64 == 0u64 && by % 90u64 == 0u64) ||
-  (addRot(r, by) < 360u64 && addRot(r, by) % 90u64 == 0u64)
+  by % 90u64 != 0u64 ||
+  (addRot((r & 3u64) * 90u64, by) < 360u64 && addRot((r & 3u64) * 90u64, by) % 90u64 == 0u64)
   proof by bv
 
 law add_rot_zero(r: U64): !(r < 360u64) || addRot(r, 0u64) == r
