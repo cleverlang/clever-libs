@@ -1,137 +1,104 @@
 # clever-png
 
-A PNG (ISO/IEC 15948) decoder and encoder and a DEFLATE/zlib (RFC 1951/1950) inflater and
-deflater, written in [Clever](../cleverlang) with no `unsafe`. It compiles to one C file
-with a C ABI and to WebAssembly 2.0, through LLVM or Clever's verified direct emitter.
+Decode PNGs to packed rows or RGBA8, including Adam7 interlacing, palettes and
+transparency. Encode non-interlaced images from their stored pixel layout. The
+package also exposes raw DEFLATE, zlib, CRC-32 and Adler-32 operations.
 
-- **Total on untrusted input.** All 17 exports are `@noabort(strict)`: no trap site, no
-  allocation, no stack check, no host call, checked on every build. Buffers come from the
-  caller, sized by functions of the input.
-- **libpng's pixels.** Decoding matches libpng 1.6.59 byte for byte in two formats:
-  - the stored layout (libpng's default output);
-  - RGBA8 (`png_set_expand` + `strip_16` + `gray_to_rgb` + `add_alpha`).
+The memory-safe implementation in [`src/`](src/) targets **CleverLang 0.5**:
+**0 C files, 0 `unsafe` blocks**. Generated C in `dist/` and external test
+harnesses are separate from the library source.
 
-  This holds on 1,688 generated PNGs (every color type, bit depth, filter, interlace, IDAT
-  split, tRNS/PLTE case and window size) and 19,999 of 20,000 real PNGs from macOS and its
-  applications (the other one has 97 KB after IEND, which Clever rejects: a strict rule).
-- **Strict.** Clever also rejects what the specifications forbid but libpng tolerates: bad
-  ancillary CRCs, misordered or invalid chunks, out-of-range palette indices, and a zlib
-  stream that is invalid, too long or carries a bad Adler-32 after the last row
-  (docs/DESIGN.md, "Strict rules").
-- **Differentially fuzzed.** 260,000 runs under ASan/UBSan with no failure:
-  - mutated PNGs against libpng, where every Clever-only rejection must be a strict rule;
-  - mutated zlib and raw DEFLATE streams against zlib;
-  - random images through the encoder and back through libpng.
-- **Proven laws.** 21 laws are proven by the Clever kernel and 1 is tested (`crc_seg_shift`):
-  Paeth (both the scalar and the 8-bit vector form equal the specification), the vector
-  Average, Adler-32's overflow bounds, the CRC tables, Huffman canonical order and 1–3
-  literal table packing, the RFC 1951 tables, the overflow-safe image geometry, and Adam7
-  coverage.
-- **Speed.** BENCHMARKS.md compares against libpng 1.6.59 + zlib 1.2.12, the Rust `png`
-  crate, `flate2` and `fdeflate`, and the two wasm routes, with every win and loss.
-  - **Decode (Round 5, Apple M5 Max):**
-    - faster than libpng on all 16 images: 1.43–6.04×, median 2.23× (Round 4: 1.77×;
-      Round 1: 1.13×, with 4 losses);
-    - against Rust `png` 0.18.1 (`fdeflate`, which skips the Adler-32 check): 15 faster
-      (1.05–2.61×), 0 ties, 1 slower (`BS220_Stickers_StepTwo.png` 0.92×); median 1.18×
-      (Round 4: 7W/2T/7L, median 1.02×).
-  - **Encode (Round 5):**
-    - level 1 is 1.47–5.59× libpng (all 14 images);
-    - level 6 is 1.06–4.02× libpng (all 14 images, including 3.50–3.87× on photographs and
-      the icon) and 0.99–1.72× Rust `png` Balanced (12 faster, 2 ties, 0 slower).
+## Try it
 
-## Layout
+Encode a black RGB pixel, then read the dimensions back from the PNG header.
+Create a `demo/` directory in this checkout with these two files.
 
-| Path | What |
-|---|---|
-| `src/` | the Clever package `png` (`clever.toml`); docs/DESIGN.md has the module table. The exports: `src/api.clvr` |
-| `tests/` | the gate (`tests/run.sh`), the corpus generator, the C harnesses (libpng/zlib comparisons, fuzzer), the wasm check, the trust-surface lock (`tests/unit/clever.lock`) |
-| `bench/` | the benchmark images (`bench/corpus.c`), the in-process benchmarks (`bench/run.sh`), the Rust comparison library (`bench/rust`), the wasm benchmark |
-| `tools/` | `clever.sh` (which compiler), `heavy.sh` (the host lock), `prove.sh` (a memory ceiling), `sites.py` (C and wasm trap sites by source line), `wasm_traps.py` (reachable wasm trap check), `dist.sh` |
-| `dist/` | the drop-in files: `clever_png.c`, `clever_png.h`, `clever_png.wasm` (`tools/dist.sh`; the gate checks they are current) |
+`demo/clever.toml`
 
-## Use from C
+```toml
+[package]
+name = "demo"
 
-Copy `dist/clever_png.c` and `dist/clever_png.h` into your project. They are one
-translation unit with no dependencies.
-
-```c
-#include "clever_png.h"
-
-/* decode: the stored layout (fmt 0) or RGBA8 (fmt 1) */
-uint8_t info[64];                                   /* width, height, depth, color type, */
-if (clever_png_is_error(clever_png_info(src, n, info, 64))) { /* not a PNG */ }  /* interlace, RAW size, RGBA8 size, ws size */
-uint64_t ws_size = clever_png_decode_ws_size(src, n, 1);
-uint64_t r = clever_png_decode(dst, dst_len, src, n, 1, ws, ws_size);
-if (clever_png_is_error(r)) { uint64_t code = clever_png_error_code(r); }
-
-/* encode an image in the stored layout (pal: RGBA entries for color type 3, else empty) */
-uint64_t cap = clever_png_encode_bound(w, h, ct, depth, npal);
-uint64_t ews = clever_png_encode_ws_size(w, h, ct, depth);
-uint64_t size = clever_png_encode(out, cap, px, px_len, w, h, ct, depth, pal, npal * 4, 6, ews_buf, ews);
+[deps]
+png = { path = ".." }
 ```
 
-| Export | What |
-|---|---|
-| `clever_png_info(src, n, info, 64)` | width, height, bit depth, color type, interlace, RAW size, RGBA8 size, workspace size (little-endian U64s) |
-| `clever_png_decode_ws_size(src, n, fmt)` | workspace bytes for decoding `src` in `fmt` |
-| `clever_png_decode(dst, .., src, .., fmt, ws, ..)` | decode: the bytes written, or an error |
-| `clever_png_encode_ws_size(w, h, ct, d)`, `clever_png_encode_bound(w, h, ct, d, npal)` | workspace bytes; the most a PNG of the image takes |
-| `clever_png_encode(dst, .., px, .., w, h, ct, d, pal, .., level, ws, ..)` | encode at level 0..9 (zlib's; libpng's filter heuristic): the PNG's size, or an error |
-| `clever_zlib_decompress(dst, .., src, .., ws, ..)`, `clever_deflate_decompress` | one-shot zlib / raw DEFLATE inflate (`clever_inflate_ws_size()` bytes of workspace) |
-| `clever_zlib_compress(dst, .., src, .., level, ws, ..)`, `clever_deflate_compress` | zlib / raw DEFLATE at level 0..9 (`clever_deflate_ws_size()`, `clever_deflate_bound(n)`) |
-| `clever_png_crc32(crc, buf, n)`, `clever_png_adler32(adler, buf, n)` | zlib's crc32 / adler32 |
-| `clever_png_is_error(r)`, `clever_png_error_code(r)` | results: a value, or an error encoded as `(uint64_t)-code` |
+`demo/main.clvr`
 
-**Error codes** (`src/errors.clvr`):
+```clever
+package demo
 
-| Codes | Meaning |
-|---|---|
-| 1, 2, 3 | destination too small, workspace too small, argument out of range |
-| 10–26 | zlib header, preset dictionary, block type, stored length, too many codes, invalid code length / literal / distance codes, invalid symbols, distance too far, window, truncated, Adler-32, trailing bytes |
-| 40–54 | signature, chunk truncated, chunk length, CRC, chunk type, IHDR, chunk order, PLTE, tRNS, no IDAT, no IEND / data after it, image data size, filter type, palette index, too large |
+import png.*
 
-A decode destination is written only within its length. Bytes past the decoded size may
-change (the inflater's copies overrun into room it keeps). Not supported: APNG frames
-(only the default image is decoded), interlaced encoding, and streaming.
+fun main(io: Io): U8 {
+  val pixels = Bytes.zeros(3u64)
+  var dst = Bytes.zeros(clever_png_encode_bound(1u32, 1u32, 2u32, 8u32, 0u32))
+  var ws = Bytes.zeros(clever_png_encode_ws_size(1u32, 1u32, 2u32, 8u32))
+  val n = clever_png_encode(dst, pixels, 1u32, 1u32, 2u32, 8u32, Bytes(), 6u32, ws)
+  if (clever_png_is_error(n)) { return 1u8 }
+  var info = Bytes.zeros(64u64)
+  val status = clever_png_info(dst.sub(0u64, n), info)
+  if (clever_png_is_error(status)) { return 2u8 }
+  if (info.loadLe64(0u64) == 1u64 && info.loadLe64(8u64) == 1u64) { 0u8 } else { 3u8 }
+}
+```
 
-## Build
+Build and run on Apple silicon from the repository root. Success exits silently
+with status `0`.
 
 ```sh
-tools/clever.sh c src/api.clvr --require-noabort -o png.c     # C
-tools/clever.sh header src/api.clvr -o png.h
-tools/clever.sh wasm src/api.clvr --direct --require-noabort -o png.wasm  # or without --direct: LLVM
-tools/dist.sh                                                  # dist/: all three
+cd demo
+clever check main.clvr
+clever c main.clvr --exe --platform darwin-arm64 --llvm --cleverlibc -o demo
+./demo
 ```
 
-`tools/clever.sh` runs `$CLEVER_BIN` if set, else `clever` from `PATH`, else
-`../cleverlang/.lake/build/bin/clever`. Since Round 4 the sources need a compiler with the
-`udotU8` intrinsic: cleverlang `caac42cb` (`feat/noabort-fact-engine`) or later. `dist/` and
-`tests/unit/clever.lock` were made with that build. `clever prove` needs the Lean toolchain pinned in
-`lean-toolchain` (elan).
+## Decoding untrusted input
 
-## Tests
+`clever_png_info(src, info)` writes 64 bytes: width, height, depth, color type,
+interlace, raw size, RGBA8 size and workspace size as little-endian `U64` fields.
+The metadata and workspace queries **skip CRC checks**. Cap pixel and workspace
+sizes before allocating; a readable header alone does not validate the image.
 
-`tests/run.sh` is the gate: a few minutes once proofs are cached. `--full` uses larger
-inputs and the 260,000-run fuzzing campaign.
+Choose `0u32` for raw rows or `1u32` for RGBA8. Pass that format to both
+`clever_png_decode_ws_size(src, fmt)` and `clever_png_decode(dst, src, fmt, ws)`.
+Full decoding checks chunk order, critical and ancillary CRCs, palette indices
+and the end of the image. Check `clever_png_is_error` before using any size;
+`clever_png_error_code` identifies the [failure](src/errors.clvr). Only the
+reported output prefix holds decoded pixels.
 
-1. **Obligations.**
-   - Every law is proven, or listed in `tests/tested_laws.txt` and passing `clever test`.
-   - The 17 `@noabort(strict)` lines are exactly `tests/noabort.expect`.
-   - `--require-noabort` builds, and `tools/sites.py` finds no trap site.
-2. **Checksums** agree with zlib's crc32 and adler32 at every length and offset.
-3. **Inflate**: zlib's streams at levels 0–9 with every strategy, raw and zlib-wrapped,
-   decode exactly and fail when the destination is one byte short.
-4. **Deflate**: every level's output decodes through zlib and Clever, fits the bound, fails
-   one byte short, and does not depend on the workspace's contents.
-5. **PNG decoding**: the corpus (`tests/corpus.py`) and the benchmark images match libpng
-   byte for byte in both formats, natively and under ASan/UBSan. Exact destination and
-   workspace sizes work, and one byte less fails.
-6. **PNG encoding**: every image re-encoded at levels 0, 1, 6 and 9 decodes to the same
-   pixels and palette through libpng and through Clever.
-7. **Differential fuzzing** under ASan/UBSan (`tests/c/dfuzz.c`).
-8. **Wasm**: both routes decode as libpng does and encode byte for byte as native C.
-9. **Pins**: `dist/` regenerates byte for byte, and `tests/unit/clever.lock` is current.
+## Proofs
 
-Expected outputs never come from the code under test. They are libpng's, zlib's, and the
-inputs themselves.
+**21 laws proven (16 by bit-vector reasoning), 0 failed, 0 vacuous.** **1 additional property was tested, not proved.**
+All 17 [exports](src/api.clvr) satisfy `@noabort(strict)`. The caller supplies
+the buffers and workspace.
+
+The laws cover capped image arithmetic, Adam7 coverage, Paeth and Average
+filters, Huffman table packing, checksums and error encoding. The CRC segment
+shift property is tested separately, not counted as a proof. These are local
+invariants, not a proof of whole-image fidelity.
+
+From the repository root, with the `feat/05-monorepo-ir` pre-release compiler
+on `PATH`, run the same checks in Bash. Export obligations are separate from
+the law count.
+
+```bash
+set -e
+proofs=$(mktemp -d)
+clever check src/api.clvr
+clever prove src/api.clvr -o "$proofs/api.clvr.json"
+for f in src/checksum.clvr src/chunks.clvr src/errors.clvr src/filter.clvr \
+         src/huffdec.clvr; do
+  clever check "$f"
+  clever prove "$f" -o "$proofs/${f//\//-}.json"
+  clever laws "$f" --vacuity
+done
+# Exercise the properties the prover reports as unproven.
+while read -r file law rest; do
+  case "$file" in src/*|tests/*) clever test "$file" --law "$law" --n 16 ;; esac
+done < tests/tested_laws.txt
+```
+
+## License
+
+[Apache License 2.0 with LLVM Exceptions](LICENSE) (`Apache-2.0 WITH LLVM-exception`).
