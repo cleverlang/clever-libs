@@ -289,9 +289,9 @@ law sparse_prefix(): sparsePrefixOk()
 // c x for a signed 16-bit x (as a word w) and a constant magnitude c, modulo 2^32, from the
 // unsigned product of the biased word.
 inline fun sx16(w: U32): U32 = ((w & 0xFFFFu32) ^ 0x8000u32) -% 0x8000u32
-law bias_product(w: U32, c: U32): !(c < 0x10000u32) ||
+law bias_product(w: U32, c: U32):
     sx16(w) *% c == (((w & 0xFFFFu32) ^ 0x8000u32) *% c) -% (32768u32 *% c)
-  proof by bv
+  proof by ring
 
 // The accumulators' constants: each biased sum equals the signed sum of jidctint-neon.c.
 law bias_even(a2: U32, a6: U32):
@@ -300,26 +300,30 @@ law bias_even(a2: U32, a6: U32):
     (K_E3 +% ((a2 & 0xFFFFu32) ^ 0x8000u32) *% 10703u32 +% ((a6 & 0xFFFFu32) ^ 0x8000u32) *% 4433u32 ==
        sx16(a2) *% 10703u32 +% sx16(a6) *% 4433u32) &&
     (K_E0 +% ((a2 & 0xFFFFu32) ^ 0x8000u32) *% 8192u32 == sx16(a2) << 13)
-  proof by bv
+  proof by
+    rewrite bias_product
+    bv
 
 // (the odd part: o0 and o3 from inputs 1 and 7 and the sums z3 = 7 + 3, z4 = 5 + 1)
 inline fun bw(w: U32): U32 = (w & 0xFFFFu32) ^ 0x8000u32
 law bias_odd_0(a1: U32, a7: U32, z3: U32, z4: U32):
     K_O0 +% (bw(z4) *% 9633u32 -% bw(z3) *% 6436u32) -% bw(a7) *% 4927u32 -% bw(a1) *% 7373u32 ==
       (sx16(z4) *% 9633u32 -% sx16(z3) *% 6436u32) -% sx16(a7) *% 4927u32 -% sx16(a1) *% 7373u32
-  proof by bv
+  proof by ring
 
 law bias_odd_3(a1: U32, a7: U32, z3: U32, z4: U32):
     K_O3 +% (bw(z3) *% 9633u32 +% bw(z4) *% 6437u32) +% bw(a1) *% 4926u32 -% bw(a7) *% 7373u32 ==
       (sx16(z3) *% 9633u32 +% sx16(z4) *% 6437u32) +% sx16(a1) *% 4926u32 -% sx16(a7) *% 7373u32
-  proof by bv
+  proof by ring
 
 law bias_odd_12(a3: U32, a5: U32, z3: U32, z4: U32):
     (K_O1 +% (bw(z3) *% 9633u32 +% bw(z4) *% 6437u32) -% bw(a5) *% 4176u32 -% bw(a3) *% 20995u32 ==
        (sx16(z3) *% 9633u32 +% sx16(z4) *% 6437u32) -% sx16(a5) *% 4176u32 -% sx16(a3) *% 20995u32) &&
     (K_O2 +% (bw(z4) *% 9633u32 -% bw(z3) *% 6436u32) +% bw(a3) *% 4177u32 -% bw(a5) *% 20995u32 ==
        (sx16(z4) *% 9633u32 -% sx16(z3) *% 6436u32) +% sx16(a3) *% 4177u32 -% sx16(a5) *% 20995u32)
-  proof by bv
+  proof by
+    rewrite bias_product
+    bv
 
 // The sparse constants: the full sums with inputs 4..7 zero (z3 = input 3, z4 = input 1).
 law bias_sparse(a1: U32, a2: U32, a3: U32):

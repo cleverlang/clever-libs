@@ -130,11 +130,30 @@ law rgb_ycc_range(r: U64, g: U64, b: U64): !(r < 256u64 && g < 256u64 && b < 256
 law rgb_ycc_gray(v: U64): !(v < 256u64) || (lumaOf(v, v, v) == v && cbOf(v, v, v) == 128u64 && crOf(v, v, v) == 128u64)
   proof by bv
 
-// The all-positive ~x form of Cb and Cr equals cbOf and crOf for every RGB byte triple.
-law rgb_ycc_pos_exact(r: U64, g: U64, b: U64): !(r < 256u64 && g < 256u64 && b < 256u64) ||
-    (((65535u64 +% 11059u64 *% (r ^ 255u64) +% 21709u64 *% (g ^ 255u64) +% 32768u64 *% b) >> 16) == cbOf(r, g, b) &&
-     ((65535u64 +% 32768u64 *% r +% 27439u64 *% (g ^ 255u64) +% 5329u64 *% (b ^ 255u64)) >> 16) == crOf(r, g, b))
+// Rewrite the complemented channels before the final shift. The two numerator
+// identities hold even for wrapping arithmetic, without any pixel range assumptions.
+law byte_complement(x: U64): ((x & 255u64) ^ 255u64) == 255u64 -% (x & 255u64)
   proof by bv
+
+law cb_positive(r: U64, g: U64, b: U64):
+  65535u64 +% 11059u64 *% (255u64 -% r) +% 21709u64 *% (255u64 -% g) +% 32768u64 *% b ==
+  8421375u64 -% 11059u64 *% r -% 21709u64 *% g +% 32768u64 *% b
+  proof by ring
+
+law cr_positive(r: U64, g: U64, b: U64):
+  65535u64 +% 32768u64 *% r +% 27439u64 *% (255u64 -% g) +% 5329u64 *% (255u64 -% b) ==
+  8421375u64 +% 32768u64 *% r -% 27439u64 *% g -% 5329u64 *% b
+  proof by ring
+
+// The low bytes range over every RGB triple, with no guard on the input words.
+law rgb_ycc_pos_exact(r: U64, g: U64, b: U64):
+    (((65535u64 +% 11059u64 *% ((r & 255u64) ^ 255u64) +% 21709u64 *% ((g & 255u64) ^ 255u64) +%
+       32768u64 *% (b & 255u64)) >> 16) == cbOf(r & 255u64, g & 255u64, b & 255u64) &&
+     ((65535u64 +% 32768u64 *% (r & 255u64) +% 27439u64 *% ((g & 255u64) ^ 255u64) +%
+       5329u64 *% ((b & 255u64) ^ 255u64)) >> 16) == crOf(r & 255u64, g & 255u64, b & 255u64))
+  proof by
+    rewrite byte_complement, cb_positive, cr_positive
+    bv
 
 // A row of w RGB (bpp 3) or RGBA (bpp 4) pixels at px[at..] to Y, Cb, Cr rows in ws (4:4:4).
 fun rgbRow(ws: &mut Bytes, oy: U64, ob: U64, or: U64, px: &Bytes, at: U64, w: U64, bpp: U64) {

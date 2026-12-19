@@ -298,40 +298,69 @@ fun fdctQuant(ws: &Bytes, off: U64, stride: U64, t: U64, blk: &mut Array<U16, 64
   (dc, ac)
 }
 
+// Factor the common bias out of a widening product before comparing accumulators.
+law fdct_unsigned_product(w: U32, c: U32): bw(w) *% c == sx16(w) *% c +% 32768u32 *% c
+  proof by ring
+
+// Negating a 16-bit lane complements its biased value to 65536, except
+// at -32768 where negation wraps back to the same value (biased zero).
+law fdct_negate(w: U32):
+  bw(0u32 -% w) == 65536u32 -% bw(w) -% (if ((w & 0xFFFFu32) == 0x8000u32) { 65536u32 } else { 0u32 })
+  proof by bv
+
+law fdct_neg_product(w: U32, c: U32):
+  bw(0u32 -% w) *% c == 65536u32 *% c -% bw(w) *% c -%
+    (if ((w & 0xFFFFu32) == 0x8000u32) { 65536u32 } else { 0u32 }) *% c
+  proof by
+    rewrite fdct_negate
+    ring
+
 // The accumulators' constants: each positive biased sum equals the signed sum of jfdctint.c
 // whenever the negated 16-bit inputs do not hit -32768 (all FDCT inputs stay within ±16384).
 law fdct_bias_even(t12: U32, t13: U32, s: U32): ((t12 & 0xFFFFu32) == 0x8000u32) ||
     ((FK_A2 +% bw(s) *% 4433u32 +% bw(t13) *% 6270u32 == sx16(s) *% 4433u32 +% sx16(t13) *% 6270u32) &&
      (FK_A6 +% bw(s) *% 4433u32 +% bw(0u32 -% t12) *% 15137u32 == sx16(s) *% 4433u32 -% sx16(t12) *% 15137u32))
-  proof by bv
+  proof by
+    rewrite fdct_neg_product, fdct_unsigned_product
+    bv
 
 // The odd part's accumulators, in pieces of two inputs: each output's product pair, z3, z4,
 // and the constants' sums.
 law fdct_bias_p7(x: U32, z: U32): ((z & 0xFFFFu32) == 0x8000u32) ||
     (0xECD28000u32 +% bw(x) *% 2446u32 +% bw(0u32 -% z) *% 7373u32 == sx16(x) *% 2446u32 -% sx16(z) *% 7373u32)
-  proof by bv
+  proof by
+    rewrite fdct_neg_product, fdct_unsigned_product
+    bv
 
 law fdct_bias_p5(x: U32, z: U32): ((z & 0xFFFFu32) == 0x8000u32) ||
     (0xB6250000u32 +% bw(x) *% 16819u32 +% bw(0u32 -% z) *% 20995u32 == sx16(x) *% 16819u32 -% sx16(z) *% 20995u32)
-  proof by bv
+  proof by
+    rewrite fdct_neg_product, fdct_unsigned_product
+    bv
 
 law fdct_bias_p3(x: U32, z: U32): ((z & 0xFFFFu32) == 0x8000u32) ||
     (0xA5D48000u32 +% bw(x) *% 25172u32 +% bw(0u32 -% z) *% 20995u32 == sx16(x) *% 25172u32 -% sx16(z) *% 20995u32)
-  proof by bv
+  proof by
+    rewrite fdct_neg_product, fdct_unsigned_product
+    bv
 
 law fdct_bias_p1(x: U32, z: U32): ((z & 0xFFFFu32) == 0x8000u32) ||
     (0xD9940000u32 +% bw(x) *% 12299u32 +% bw(0u32 -% z) *% 7373u32 == sx16(x) *% 12299u32 -% sx16(z) *% 7373u32)
-  proof by bv
+  proof by
+    rewrite fdct_neg_product, fdct_unsigned_product
+    bv
 
 law fdct_bias_z3(z3: U32, z4: U32): ((z3 & 0xFFFFu32) == 0x8000u32) ||
     (0xE09D8000u32 +% bw(z4) *% 9633u32 +% bw(0u32 -% z3) *% 6436u32 ==
      sx16(z4) *% 9633u32 -% sx16(z3) *% 6436u32)
-  proof by bv
+  proof by
+    rewrite fdct_neg_product, fdct_unsigned_product
+    bv
 
 law fdct_bias_z4(z3: U32, z4: U32):
     0xE09D0000u32 +% bw(z3) *% 9633u32 +% bw(z4) *% 6437u32 ==
      sx16(z3) *% 9633u32 +% sx16(z4) *% 6437u32
-  proof by bv
+  proof by ring
 
 law fdct_bias_constants(): FK_O7 == 0xECD28000u32 +% 0xE09D8000u32 && FK_O5 == 0xB6250000u32 +% 0xE09D0000u32 &&
     FK_O3 == 0xA5D48000u32 +% 0xE09D8000u32 && FK_O1 == 0xD9940000u32 +% 0xE09D0000u32 &&
