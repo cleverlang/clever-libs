@@ -1,52 +1,89 @@
-# `cleverio` — async I/O for CleverLang 0.4
+# cleverio
 
-`cleverio` provides structured concurrency, synchronization, framing, timers, TCP, UDP and filesystem helpers. The library, examples, native tests and benchmark drivers are pure CleverLang. Native builds use **LLVM and `cleverlibc`** directly: no C sources, headers, generated C, or separate runtime link step. The optional Tokio comparison uses Rust and a Python runner.
+Async TCP, UDP and file I/O with structured tasks, synchronization, timers and stream framing. The library and examples are pure CleverLang: **0 C sources and 0 `unsafe`**. Native builds use LLVM and `cleverlibc` directly. The package supports **CleverLang 0.4** and targets **0.5** (`feat/05-monorepo-ir` pre-release).
 
-## Getting started
+## Write a length-prefixed frame
 
-Use a CleverLang 0.4 toolchain with `--llvm --cleverlibc`. `tools/clever.sh` uses `CLEVER_BIN` if set, otherwise `clever` on `PATH`, then `../cleverlang/.lake/build/bin/clever`. The release commands target Apple Silicon macOS.
-
-To use the library from a neighboring package, add this to its `clever.toml`:
+Create a `demo/` directory next to `cleverio/`. In `demo/clever.toml`:
 
 ```toml
+[package]
+name = "demo"
+
 [deps]
 cleverio = { path = "../cleverio" }
 ```
 
-Use `import cleverio.*` or import individual names. The root manifest owns `src/`; the compiler supplies the matching standard library.
+In `demo/main.clvr`:
 
-To build and run the [echo server](examples/echo_server.clvr) from this checkout:
+```clever
+package demo
+import cleverio.*
 
-```bash
-mkdir -p out
-./tools/clever.sh c examples/echo_server.clvr --exe --llvm --cleverlibc \
-  --platform darwin-arm64 --release -o out/echo_server
-CLEVER_THREADS=4 ./out/echo_server 8080 64
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val payload = b"hello"
+  var frame = Bytes.zeros(64u64)
+  val n = cleverio_len_delim_encode(frame, payload, 60u64)
+  if (n != payload.len + 4u64) { return 1u8 }
+  out.println(frame.sub(4u64, payload.len))
+  0u8
+}
 ```
 
-The server listens on loopback, prints `READY 8080` to stderr, accepts 64 connections, and exits after the handlers finish. Each handler receives a split `Net` capability and runs inside the listener's task scope.
+From `demo/` on Apple Silicon macOS:
+
+```sh
+clever check main.clvr
+clever c main.clvr --exe --llvm --cleverlibc --platform darwin-arm64 -o demo
+./demo
+```
+
+This writes a big-endian length followed by the payload, then prints `hello`. The encoder returns the number of bytes written or a high-bit [codec status](src/codec.clvr).
+
+## Run a TCP echo server
+
+From this checkout on Apple Silicon macOS:
+
+```sh
+clever c examples/echo_server.clvr --exe --llvm --cleverlibc --platform darwin-arm64 --release -o echo_server
+./echo_server 0 1
+```
+
+The [server](examples/echo_server.clvr) writes `READY` and a loopback port to stderr, accepts one connection and exits when the handler finishes. The listener splits its `Net` capability for the handler; the `scope` waits for spawned tasks. See the [chat hub](examples/chat_hub.clvr) for broadcast and cancellation and [seeded simulation](examples/sim_chaos.clvr) for scheduling examples.
 
 ## Modules
 
-- [Synchronization](src/sync.clvr): oneshot, bounded MPSC, broadcast, watch, semaphore, reusable barrier and cancellation.
-- [Tasks](src/task.clvr): join, drain, worker-pool and graceful shutdown helpers over `scope` and `spawn`.
-- [Codecs](src/codec.clvr): power-of-two ring buffer, big-endian length-delimited frames, CRLF/LF lines and sliding buffer cursors.
-- [Timers](src/timer.clvr): saturating deadlines, hierarchical wheel indexing, min-heap queue, sleep, yield and interval ticks.
-- [Networking](src/net.clvr): TCP listeners and streams, asynchronous reads and writes, vectored I/O, `sendFile`, `SO_REUSEPORT` and UDP sockets.
-- [Files](src/fs.clvr): read, write, copy, directory summaries, concurrent `Fs.split()` traversal and file-to-stream transfer.
-
-See the [chat hub](examples/chat_hub.clvr) for framed broadcasts and cancellation, and the [simulation example](examples/sim_chaos.clvr) for a check-then-act race and its fix.
+- [Network](src/net.clvr) and [files](src/fs.clvr): TCP listeners and streams, vectored writes, UDP, file reads, copies and directory traversal.
+- [Tasks](src/task.clvr) and [synchronization](src/sync.clvr): scoped workers, joins, bounded channels, broadcast, semaphores and cancellation.
+- [Codecs](src/codec.clvr) and [timers](src/timer.clvr): ring buffers, length and line framing, deadlines, timer-wheel indexing and a heap queue.
 
 ## Verification
 
-```bash
-./tests/run.sh
+**25 kernel-proven bit-vector laws** with no failed proofs or vacuous guards. The [laws](src/laws.clvr) cover ring cursors, framing, semaphore permits, cancellation and timer arithmetic. The [core API](src/lib.clvr) has 15 `@noabort(strict)` exports. The proofs cover scalar state transitions, not all concurrent schedules.
+
+From the repository root, with `clever` and `lean` on `PATH`:
+
+```sh
+clever check src/lib.clvr
+proofs=$(mktemp -d)
+clever prove src/laws.clvr -o "$proofs/laws.json"
+clever laws src/laws.clvr --vacuity -n 32
 ```
 
-1. Check all CleverLang sources without warnings. Require the 15 [expected exports](tests/noabort.expect) to carry `@noabort(strict)`, compile with `--require-noabort`, and check the core LLVM IR for traps. Reject C sources or headers outside the Rust build directory.
-2. Prove all 25 [bit-vector laws](src/laws.clvr) with the Clever kernel, reject proof escapes, and check guarded laws for vacuity.
-3. Run the core, async and hub tests in the interpreter and as release executables with `CLEVER_THREADS=1` and `4`.
-4. Simulate `gatewaySafe` over 500 seeds and `simPipeline` over 200. Require `gatewayRacy` to fail and replay the same precondition trap with `clever run --seed`.
-5. Run live filesystem, UDP and TCP tests with both worker settings. This includes 1,000 framed TCP connections in batches of 100 alongside 1,000 timers, interval ticks, dual listeners, split directory scans and `sendFile`.
+The [release harness](tests/run.sh) also exercises native and interpreted code, seeded simulations and live I/O. See [design and proof scope](docs/DESIGN.md).
 
-[Design and proof scope](docs/DESIGN.md) · [Measured results and reproduction commands](BENCHMARKS.md)
+## Recorded performance
+
+The [existing comparison](BENCHMARKS.md) measures **CleverLang 0.4** (`--llvm --cleverlibc`) against **Tokio 1.54.1** on Apple M5 Max. Source data: [one worker](bench/results_1t.json) and [four workers](bench/results_4t.json). These are medians of five paired rounds, not 0.5 results.
+
+| Spawn and join 100,000 tasks | cleverio | Tokio |
+|---|---:|---:|
+| One worker | 3.670 ms | 33.622 ms |
+| Four workers | 28.499 ms | 40.471 ms |
+
+The programs check matching results but use different runtime primitives. These timings describe that workload, not TCP throughput or all async code.
+
+## License
+
+[Apache License 2.0 with LLVM Exceptions](LICENSE) (`Apache-2.0 WITH LLVM-exception`).
