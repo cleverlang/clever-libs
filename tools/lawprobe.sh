@@ -9,7 +9,7 @@ tmp=$(mktemp -d)
 for f in "${files[@]}"; do
   f=$(cd "$(dirname "$f")" && pwd)/$(basename "$f")
   for law in $(grep -oE '^law [a-z_0-9]+' "$f" | awk '{print $2}'); do
-    rm -rf "$tmp/src" && cp -R "$here/src" "$tmp/src"
+    rm -rf "$tmp/src" && cp -R "$here/src" "$here/clever.toml" "$tmp/"
     python3 - "$tmp/src" "$(basename "$f")" "$law" <<'PY'
 import os, re, sys
 d, target, keep = sys.argv[1:]
