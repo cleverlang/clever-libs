@@ -1185,58 +1185,7 @@ fun z512_t8_n32(out: &mut Array<Secret<U64>, 32>, mid: &Array<Secret<U64>, 8>, p
   Vec<U64, 8>.load(state, 24).store(out, 24)
 }
 
-@align(64)
-data Z512Blk16(val w: Array<Secret<U64>, 256>)
-
-@align(64)
-data Z512Out16(val s: Array<Secret<U64>, 128>)
-
-@noabort(strict)
-private inline fun z512PackH24(
-  blk: &mut Slice<Secret<U64>>, p: &Array<Secret<U64>, 80>, adr: &Slice<U64>, children: &Slice<Secret<U64>>
-) {
-  if (blk.len < 128u64 || adr.len < 8u64 || children.len < 48u64) { return }
-  blk.sub(0, 16).copyFrom(p.sub(64, 16))
-  ((Vec<U64, 8>.load(adr, 0) & Vec<U64, 8>.splat(0xffffffffffff0000u64)) | (Vec<U64, 8>.load(children, 0) >> 48)).store(blk, 16)
-  ((Vec<U64, 8>.load(children, 0) << 16) | (Vec<U64, 8>.load(children, 8) >> 48)).store(blk, 24)
-  ((Vec<U64, 8>.load(children, 8) << 16) | (Vec<U64, 8>.load(children, 16) >> 48)).store(blk, 32)
-  ((Vec<U64, 8>.load(children, 16) << 16) | (Vec<U64, 8>.load(children, 24) >> 48)).store(blk, 40)
-  ((Vec<U64, 8>.load(children, 24) << 16) | (Vec<U64, 8>.load(children, 32) >> 48)).store(blk, 48)
-  ((Vec<U64, 8>.load(children, 32) << 16) | (Vec<U64, 8>.load(children, 40) >> 48)).store(blk, 56)
-  ((Vec<U64, 8>.load(children, 40) << 16) | Vec<U64, 8>.splat(0x8000u64)).store(blk, 64)
-  val zero = Vec<U64, 8>.splat(0u64)
-  zero.store(blk, 72)
-  zero.store(blk, 80)
-  zero.store(blk, 88)
-  zero.store(blk, 96)
-  zero.store(blk, 104)
-  zero.store(blk, 112)
-  Vec<U64, 8>.splat(0x630u64).store(blk, 120)
-}
-
-@noabort(strict)
-private inline fun z512PackH32(
-  blk: &mut Slice<Secret<U64>>, p: &Array<Secret<U64>, 80>, adr: &Slice<U64>, children: &Slice<Secret<U64>>
-) {
-  if (blk.len < 128u64 || adr.len < 8u64 || children.len < 64u64) { return }
-  blk.sub(0, 16).copyFrom(p.sub(64, 16))
-  ((Vec<U64, 8>.load(adr, 0) & Vec<U64, 8>.splat(0xffffffffffff0000u64)) | (Vec<U64, 8>.load(children, 0) >> 48)).store(blk, 16)
-  ((Vec<U64, 8>.load(children, 0) << 16) | (Vec<U64, 8>.load(children, 8) >> 48)).store(blk, 24)
-  ((Vec<U64, 8>.load(children, 8) << 16) | (Vec<U64, 8>.load(children, 16) >> 48)).store(blk, 32)
-  ((Vec<U64, 8>.load(children, 16) << 16) | (Vec<U64, 8>.load(children, 24) >> 48)).store(blk, 40)
-  ((Vec<U64, 8>.load(children, 24) << 16) | (Vec<U64, 8>.load(children, 32) >> 48)).store(blk, 48)
-  ((Vec<U64, 8>.load(children, 32) << 16) | (Vec<U64, 8>.load(children, 40) >> 48)).store(blk, 56)
-  ((Vec<U64, 8>.load(children, 40) << 16) | (Vec<U64, 8>.load(children, 48) >> 48)).store(blk, 64)
-  ((Vec<U64, 8>.load(children, 48) << 16) | (Vec<U64, 8>.load(children, 56) >> 48)).store(blk, 72)
-  ((Vec<U64, 8>.load(children, 56) << 16) | Vec<U64, 8>.splat(0x8000u64)).store(blk, 80)
-  val zero = Vec<U64, 8>.splat(0u64)
-  zero.store(blk, 88)
-  zero.store(blk, 96)
-  zero.store(blk, 104)
-  zero.store(blk, 112)
-  Vec<U64, 8>.splat(0x6b0u64).store(blk, 120)
-}
-
+// A 16-lane batch stores two adjacent eight-lane tiles in each buffer.
 @noabort(strict)
 fun z512_h16_n24(
   out: &mut Array<Secret<U64>, 48>, mid: &Array<Secret<U64>, 8>,
@@ -1244,12 +1193,8 @@ fun z512_h16_n24(
   adr: &Array<U64, 16>, children: &Array<Secret<U64>, 96>
 ) {
   if (!PQ_SLH_ZEN5) { return }
-  var blk = Z512Blk16([0u64; 256])
-  var tail: Array<U64, 16> = [0u64; 16]
-  val mask = Vec<U64, 8>.splat(0xffffffffffff0000u64)
-  (Vec<U64, 8>.load(adr, 0) & mask).store(tail, 0)
-  (Vec<U64, 8>.load(adr, 8) & mask).store(tail, 8)
-  sha512x16StepN24(out, children, mid, p0, p1, tail, blk.w)
+  z512_h8_n24(out.sub(0, 24), mid, p0, adr.sub(0, 8), children.sub(0, 48))
+  z512_h8_n24(out.sub(24, 24), mid, p1, adr.sub(8, 8), children.sub(48, 48))
 }
 
 @noabort(strict)
@@ -1259,128 +1204,20 @@ fun z512_h16_n32(
   adr: &Array<U64, 16>, children: &Array<Secret<U64>, 128>
 ) {
   if (!PQ_SLH_ZEN5) { return }
-  var blk = Z512Blk16([0u64; 256])
-  var tail: Array<U64, 16> = [0u64; 16]
-  val mask = Vec<U64, 8>.splat(0xffffffffffff0000u64)
-  (Vec<U64, 8>.load(adr, 0) & mask).store(tail, 0)
-  (Vec<U64, 8>.load(adr, 8) & mask).store(tail, 8)
-  sha512x16StepN32(out, children, mid, p0, p1, tail, blk.w)
+  z512_h8_n32(out.sub(0, 32), mid, p0, adr.sub(0, 8), children.sub(0, 64))
+  z512_h8_n32(out.sub(32, 32), mid, p1, adr.sub(8, 8), children.sub(64, 64))
 }
 
 @noabort(strict)
 fun z512_t16_n24(out: &mut Array<Secret<U64>, 48>, mid: &Array<Secret<U64>, 8>, p: &Array<Secret<U64>, 160>, adr: &Array<U64, 16>, payload: &Array<Secret<U64>, 3216>, count: U64) {
   if (!PQ_SLH_ZEN5) { return }
-  if (count > 67u64) { return }
-  val used = count * 3u64
-  val bits = (150u64 +% count * 24u64) << 3
-  val wordEnd = used +% 2u64
-  val blocks = (wordEnd +% 18u64) / 16u64
-  var state = Z512Out16([0u64; 128])
-  var blk = Z512Blk16([0u64; 256])
-  for (block in 0u64 until blocks) {
-    if (block == 0u64) {
-      blk.w.sub(0, 16).copyFrom(p.sub(64, 16))
-      blk.w.sub(128, 16).copyFrom(p.sub(144, 16))
-    }
-    for (j in 0u64 until 16u64) {
-      val absolute = block *% 16u64 +% j
-      if (absolute >= 2u64) {
-        var value0: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0u64)
-        var value1: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0u64)
-        if (absolute == 2u64) {
-          value0 = Vec<U64, 8>.load(adr, 0) & Vec<U64, 8>.splat(0xffffffffffff0000u64)
-          value1 = Vec<U64, 8>.load(adr, 8) & Vec<U64, 8>.splat(0xffffffffffff0000u64)
-          if (used == 0u64) {
-            value0 = value0 | Vec<U64, 8>.splat(0x8000u64)
-            value1 = value1 | Vec<U64, 8>.splat(0x8000u64)
-          } else {
-            value0 = value0 | (Vec<U64, 8>.load(payload, 0) >> 48)
-            value1 = value1 | (Vec<U64, 8>.load(payload, 1608) >> 48)
-          }
-        } else if (absolute <= wordEnd) {
-          val idx = absolute -% 3u64
-          val off0 = (idx % 201u64) * 8u64
-          val off1 = ((idx +% 1u64) % 201u64) * 8u64
-          value0 = Vec<U64, 8>.load(payload, off0) << 16
-          value1 = Vec<U64, 8>.load(payload, 1608u64 + off0) << 16
-          if (absolute == wordEnd) {
-            value0 = value0 | Vec<U64, 8>.splat(0x8000u64)
-            value1 = value1 | Vec<U64, 8>.splat(0x8000u64)
-          } else {
-            value0 = value0 | (Vec<U64, 8>.load(payload, off1) >> 48)
-            value1 = value1 | (Vec<U64, 8>.load(payload, 1608u64 + off1) >> 48)
-          }
-        } else if (block +% 1u64 == blocks && j == 15u64) {
-          val bv = Vec<U64, 8>.splat(bits)
-          value0 = bv
-          value1 = bv
-        }
-        value0.store(blk.w, j * 8u64)
-        value1.store(blk.w, 128u64 + j * 8u64)
-      }
-    }
-    if (block == 0u64) { sha512x16Tail78(state.s, mid, p.sub(0, 64), p.sub(80, 64), blk.w) }
-    else { sha512x16Compress(state.s, blk.w) }
-  }
-  out.sub(0, 24).copyFrom(state.s.sub(0, 24))
-  out.sub(24, 24).copyFrom(state.s.sub(64, 24))
+  z512_t8_n24(out.sub(0, 24), mid, p.sub(0, 80), adr.sub(0, 8), payload.sub(0, 1608), count)
+  z512_t8_n24(out.sub(24, 24), mid, p.sub(80, 80), adr.sub(8, 8), payload.sub(1608, 1608), count)
 }
 
 @noabort(strict)
 fun z512_t16_n32(out: &mut Array<Secret<U64>, 64>, mid: &Array<Secret<U64>, 8>, p: &Array<Secret<U64>, 160>, adr: &Array<U64, 16>, payload: &Array<Secret<U64>, 4288>, count: U64) {
   if (!PQ_SLH_ZEN5) { return }
-  if (count > 67u64) { return }
-  val used = count * 4u64
-  val bits = (150u64 +% count * 32u64) << 3
-  val wordEnd = used +% 2u64
-  val blocks = (wordEnd +% 18u64) / 16u64
-  var state = Z512Out16([0u64; 128])
-  var blk = Z512Blk16([0u64; 256])
-  for (block in 0u64 until blocks) {
-    if (block == 0u64) {
-      blk.w.sub(0, 16).copyFrom(p.sub(64, 16))
-      blk.w.sub(128, 16).copyFrom(p.sub(144, 16))
-    }
-    for (j in 0u64 until 16u64) {
-      val absolute = block *% 16u64 +% j
-      if (absolute >= 2u64) {
-        var value0: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0u64)
-        var value1: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0u64)
-        if (absolute == 2u64) {
-          value0 = Vec<U64, 8>.load(adr, 0) & Vec<U64, 8>.splat(0xffffffffffff0000u64)
-          value1 = Vec<U64, 8>.load(adr, 8) & Vec<U64, 8>.splat(0xffffffffffff0000u64)
-          if (used == 0u64) {
-            value0 = value0 | Vec<U64, 8>.splat(0x8000u64)
-            value1 = value1 | Vec<U64, 8>.splat(0x8000u64)
-          } else {
-            value0 = value0 | (Vec<U64, 8>.load(payload, 0) >> 48)
-            value1 = value1 | (Vec<U64, 8>.load(payload, 2144) >> 48)
-          }
-        } else if (absolute <= wordEnd) {
-          val idx = absolute -% 3u64
-          val off0 = (idx % 268u64) * 8u64
-          val off1 = ((idx +% 1u64) % 268u64) * 8u64
-          value0 = Vec<U64, 8>.load(payload, off0) << 16
-          value1 = Vec<U64, 8>.load(payload, 2144u64 + off0) << 16
-          if (absolute == wordEnd) {
-            value0 = value0 | Vec<U64, 8>.splat(0x8000u64)
-            value1 = value1 | Vec<U64, 8>.splat(0x8000u64)
-          } else {
-            value0 = value0 | (Vec<U64, 8>.load(payload, off1) >> 48)
-            value1 = value1 | (Vec<U64, 8>.load(payload, 2144u64 + off1) >> 48)
-          }
-        } else if (block +% 1u64 == blocks && j == 15u64) {
-          val bv = Vec<U64, 8>.splat(bits)
-          value0 = bv
-          value1 = bv
-        }
-        value0.store(blk.w, j * 8u64)
-        value1.store(blk.w, 128u64 + j * 8u64)
-      }
-    }
-    if (block == 0u64) { sha512x16Tail78(state.s, mid, p.sub(0, 64), p.sub(80, 64), blk.w) }
-    else { sha512x16Compress(state.s, blk.w) }
-  }
-  out.sub(0, 32).copyFrom(state.s.sub(0, 32))
-  out.sub(32, 32).copyFrom(state.s.sub(64, 32))
+  z512_t8_n32(out.sub(0, 32), mid, p.sub(0, 80), adr.sub(0, 8), payload.sub(0, 2144), count)
+  z512_t8_n32(out.sub(32, 32), mid, p.sub(80, 80), adr.sub(8, 8), payload.sub(2144, 2144), count)
 }

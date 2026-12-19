@@ -10,6 +10,32 @@ data ZShakeState(val lanes: Array<Secret<U64>, 200>)
 @align(64)
 data ZShakeShort(val lanes: Array<Secret<U64>, 136>)
 
+// The four-way permutation stores one vector per Keccak word. Split each
+// eight-lane word into its low and high halves without mixing sponge lanes.
+@noabort(strict)
+fun keccakP1600x8(s: &mut Array<Secret<U64>, 200>) {
+  var tile: Array<Secret<U64>, 100> = [0u64; 100]
+  for (half in 0u64 until 2u64) {
+    for (w in 0u64 until 25u64) {
+      Vec<U64, 4>.load(s, 8u64 * w + 4u64 * half).store(tile, 4u64 * w)
+    }
+    keccakP1600x4(tile)
+    for (w in 0u64 until 25u64) {
+      Vec<U64, 4>.load(tile, 4u64 * w).store(s, 8u64 * w + 4u64 * half)
+    }
+  }
+}
+
+// Single-rate-block SHAKE starts with zero capacity and writes only the
+// first 32 bytes of each digest. Callers reuse the rest of the padded block.
+@noabort(strict)
+fun keccakP1600x8Short(s: &mut Array<Secret<U64>, 136>) {
+  var state = ZShakeState([0u64; 200])
+  state.lanes.sub(0, 136).copyFrom(s)
+  keccakP1600x8(state.lanes)
+  s.sub(0, 32).copyFrom(state.lanes.sub(0, 32))
+}
+
 @noabort(strict)
 fun zshake_chain8_n16(out: &mut Array<Secret<U64>, 16>, pk: &Array<Secret<U64>, 2>, head: &Array<U64, 2>, addr: &Array<U64, 16>, steps: U32) {
   var sponge = ZShakeShort([0u64; 136])
@@ -207,58 +233,14 @@ fun zshake_wots_leaves8_n16(out: &mut Array<Secret<U64>, 16>, pk: &Array<Secret<
   zshake_tinit8_n16(sponge.lanes, pos, pk, head, addr)
   keys.store(addr, 0)
   (keys | Vec<U64, 8>.splat(0x05000000u64)).store(prf, 0)
-  if (captureLane >= 8u64) {
-    var s0 = ZShakeShort([0u64; 136])
-    var s1 = ZShakeShort([0u64; 136])
-    val p0 = Vec<U64, 8>.splat(pk[0])
-    val p1 = Vec<U64, 8>.splat(pk[1])
-    val h0 = Vec<U64, 8>.splat(head[0])
-    val h1 = Vec<U64, 8>.splat(head[1])
-    val sk0 = Vec<U64, 8>.splat(seed[0])
-    val sk1 = Vec<U64, 8>.splat(seed[1])
-    val d0 = Vec<U64, 8>.splat(0x1fu64)
-    val d1 = Vec<U64, 8>.splat(0x8000000000000000u64)
-    val prfW = keys | Vec<U64, 8>.splat(0x05000000u64)
-    d0.store(s0.lanes, 64); d1.store(s0.lanes, 128)
-    d0.store(s1.lanes, 64); d1.store(s1.lanes, 128)
-    for (pair in 0u64 until 17u64) {
-      val c0 = 2u64 * pair
-      val c1 = c0 + 1u64
-      p0.store(s0.lanes, 0); p1.store(s0.lanes, 8); h0.store(s0.lanes, 16); h1.store(s0.lanes, 24)
-      prfW.store(s0.lanes, 32); Vec<U64, 8>.splat(c0 << 24).store(s0.lanes, 40)
-      sk0.store(s0.lanes, 48); sk1.store(s0.lanes, 56)
-      p0.store(s1.lanes, 0); p1.store(s1.lanes, 8); h0.store(s1.lanes, 16); h1.store(s1.lanes, 24)
-      prfW.store(s1.lanes, 32); Vec<U64, 8>.splat(c1 << 24).store(s1.lanes, 40)
-      sk0.store(s1.lanes, 48); sk1.store(s1.lanes, 56)
-      keccakP1600x8Short(s0.lanes)
-      keccakP1600x8Short(s1.lanes)
-      Vec<U64, 8>.load(s0.lanes, 0).store(s0.lanes, 48); Vec<U64, 8>.load(s0.lanes, 8).store(s0.lanes, 56)
-      Vec<U64, 8>.load(s1.lanes, 0).store(s1.lanes, 48); Vec<U64, 8>.load(s1.lanes, 8).store(s1.lanes, 56)
-      p0.store(s0.lanes, 0); p1.store(s0.lanes, 8); h0.store(s0.lanes, 16); h1.store(s0.lanes, 24)
-      keys.store(s0.lanes, 32)
-      p0.store(s1.lanes, 0); p1.store(s1.lanes, 8); h0.store(s1.lanes, 16); h1.store(s1.lanes, 24)
-      keys.store(s1.lanes, 32)
-      keccakP1600x8WotsPairN16(s0.lanes, s1.lanes)
-      nodes.copyFrom(s0.lanes.sub(48, 16))
-      zshake_tupdate8_n16(sponge.lanes, pos, nodes)
-      nodes.copyFrom(s1.lanes.sub(48, 16))
-      zshake_tupdate8_n16(sponge.lanes, pos, nodes)
-    }
-    val a3 = Vec<U64, 8>.splat(34u64 << 24)
-    a3.store(addr, 8); a3.store(prf, 8)
-    var unused: Array<Secret<U8>, 32> = [0u8; 32]
-    zshake_wots8_n16(nodes, pk, head, addr, prf, seed, 8u64, 0u32, unused)
+  for (chain in 0u64 until 35u64) {
+    val a3 = Vec<U64, 8>.splat(chain << 24)
+    a3.store(addr, 8)
+    a3.store(prf, 8)
+    var selected: Array<Secret<U8>, 32> = [0u8; 32]
+    zshake_wots8_n16(nodes, pk, head, addr, prf, seed, captureLane, capture.digits[chain].toU32(), selected)
+    if (captureLane < 8u64) { slhStoreNode(sig, capture.offset +% chain * 16u64, selected, 16u64) }
     zshake_tupdate8_n16(sponge.lanes, pos, nodes)
-  } else {
-    for (chain in 0u64 until 35u64) {
-      val a3 = Vec<U64, 8>.splat(chain << 24)
-      a3.store(addr, 8)
-      a3.store(prf, 8)
-      var selected: Array<Secret<U8>, 32> = [0u8; 32]
-      zshake_wots8_n16(nodes, pk, head, addr, prf, seed, captureLane, capture.digits[chain].toU32(), selected)
-      slhStoreNode(sig, capture.offset +% chain * 16u64, selected, 16u64)
-      zshake_tupdate8_n16(sponge.lanes, pos, nodes)
-    }
   }
   zshake_tfinal8_n16(out, sponge.lanes, pos[0])
 }
@@ -475,60 +457,14 @@ fun zshake_wots_leaves8_n24(out: &mut Array<Secret<U64>, 24>, pk: &Array<Secret<
   zshake_tinit8_n24(sponge.lanes, pos, pk, head, addr)
   keys.store(addr, 0)
   (keys | Vec<U64, 8>.splat(0x05000000u64)).store(prf, 0)
-  if (captureLane >= 8u64) {
-    var s0 = ZShakeShort([0u64; 136])
-    var s1 = ZShakeShort([0u64; 136])
-    val p0 = Vec<U64, 8>.splat(pk[0])
-    val p1 = Vec<U64, 8>.splat(pk[1])
-    val p2 = Vec<U64, 8>.splat(pk[2])
-    val h0 = Vec<U64, 8>.splat(head[0])
-    val h1 = Vec<U64, 8>.splat(head[1])
-    val sk0 = Vec<U64, 8>.splat(seed[0])
-    val sk1 = Vec<U64, 8>.splat(seed[1])
-    val sk2 = Vec<U64, 8>.splat(seed[2])
-    val d0 = Vec<U64, 8>.splat(0x1fu64)
-    val d1 = Vec<U64, 8>.splat(0x8000000000000000u64)
-    val prfW = keys | Vec<U64, 8>.splat(0x05000000u64)
-    h1.store(s0.lanes, 32); d0.store(s0.lanes, 80); d1.store(s0.lanes, 128)
-    h1.store(s1.lanes, 32); d0.store(s1.lanes, 80); d1.store(s1.lanes, 128)
-    for (pair in 0u64 until 25u64) {
-      val c0 = 2u64 * pair
-      val c1 = c0 + 1u64
-      p0.store(s0.lanes, 0); p1.store(s0.lanes, 8); p2.store(s0.lanes, 16); h0.store(s0.lanes, 24)
-      prfW.store(s0.lanes, 40); Vec<U64, 8>.splat(c0 << 24).store(s0.lanes, 48)
-      sk0.store(s0.lanes, 56); sk1.store(s0.lanes, 64); sk2.store(s0.lanes, 72)
-      p0.store(s1.lanes, 0); p1.store(s1.lanes, 8); p2.store(s1.lanes, 16); h0.store(s1.lanes, 24)
-      prfW.store(s1.lanes, 40); Vec<U64, 8>.splat(c1 << 24).store(s1.lanes, 48)
-      sk0.store(s1.lanes, 56); sk1.store(s1.lanes, 64); sk2.store(s1.lanes, 72)
-      keccakP1600x8Short(s0.lanes)
-      keccakP1600x8Short(s1.lanes)
-      Vec<U64, 8>.load(s0.lanes, 0).store(s0.lanes, 56); Vec<U64, 8>.load(s0.lanes, 8).store(s0.lanes, 64); Vec<U64, 8>.load(s0.lanes, 16).store(s0.lanes, 72)
-      Vec<U64, 8>.load(s1.lanes, 0).store(s1.lanes, 56); Vec<U64, 8>.load(s1.lanes, 8).store(s1.lanes, 64); Vec<U64, 8>.load(s1.lanes, 16).store(s1.lanes, 72)
-      p0.store(s0.lanes, 0); p1.store(s0.lanes, 8); p2.store(s0.lanes, 16); h0.store(s0.lanes, 24)
-      keys.store(s0.lanes, 40)
-      p0.store(s1.lanes, 0); p1.store(s1.lanes, 8); p2.store(s1.lanes, 16); h0.store(s1.lanes, 24)
-      keys.store(s1.lanes, 40)
-      keccakP1600x8WotsPairN24(s0.lanes, s1.lanes)
-      nodes.copyFrom(s0.lanes.sub(56, 24))
-      zshake_tupdate8_n24(sponge.lanes, pos, nodes)
-      nodes.copyFrom(s1.lanes.sub(56, 24))
-      zshake_tupdate8_n24(sponge.lanes, pos, nodes)
-    }
-    val a3 = Vec<U64, 8>.splat(50u64 << 24)
-    a3.store(addr, 8); a3.store(prf, 8)
-    var unused: Array<Secret<U8>, 32> = [0u8; 32]
-    zshake_wots8_n24(nodes, pk, head, addr, prf, seed, 8u64, 0u32, unused)
+  for (chain in 0u64 until 51u64) {
+    val a3 = Vec<U64, 8>.splat(chain << 24)
+    a3.store(addr, 8)
+    a3.store(prf, 8)
+    var selected: Array<Secret<U8>, 32> = [0u8; 32]
+    zshake_wots8_n24(nodes, pk, head, addr, prf, seed, captureLane, capture.digits[chain].toU32(), selected)
+    if (captureLane < 8u64) { slhStoreNode(sig, capture.offset +% chain * 24u64, selected, 24u64) }
     zshake_tupdate8_n24(sponge.lanes, pos, nodes)
-  } else {
-    for (chain in 0u64 until 51u64) {
-      val a3 = Vec<U64, 8>.splat(chain << 24)
-      a3.store(addr, 8)
-      a3.store(prf, 8)
-      var selected: Array<Secret<U8>, 32> = [0u8; 32]
-      zshake_wots8_n24(nodes, pk, head, addr, prf, seed, captureLane, capture.digits[chain].toU32(), selected)
-      slhStoreNode(sig, capture.offset +% chain * 24u64, selected, 24u64)
-      zshake_tupdate8_n24(sponge.lanes, pos, nodes)
-    }
   }
   zshake_tfinal8_n24(out, sponge.lanes, pos[0])
 }
@@ -771,64 +707,14 @@ fun zshake_wots_leaves8_n32(out: &mut Array<Secret<U64>, 32>, pk: &Array<Secret<
   zshake_tinit8_n32(sponge.lanes, pos, pk, head, addr)
   keys.store(addr, 0)
   (keys | Vec<U64, 8>.splat(0x05000000u64)).store(prf, 0)
-  if (captureLane >= 8u64) {
-    var s0 = ZShakeShort([0u64; 136])
-    var s1 = ZShakeShort([0u64; 136])
-    val p0 = Vec<U64, 8>.splat(pk[0])
-    val p1 = Vec<U64, 8>.splat(pk[1])
-    val p2 = Vec<U64, 8>.splat(pk[2])
-    val p3 = Vec<U64, 8>.splat(pk[3])
-    val h0 = Vec<U64, 8>.splat(head[0])
-    val h1 = Vec<U64, 8>.splat(head[1])
-    val sk0 = Vec<U64, 8>.splat(seed[0])
-    val sk1 = Vec<U64, 8>.splat(seed[1])
-    val sk2 = Vec<U64, 8>.splat(seed[2])
-    val sk3 = Vec<U64, 8>.splat(seed[3])
-    val d0 = Vec<U64, 8>.splat(0x1fu64)
-    val d1 = Vec<U64, 8>.splat(0x8000000000000000u64)
-    val prfW = keys | Vec<U64, 8>.splat(0x05000000u64)
-    h0.store(s0.lanes, 32); h1.store(s0.lanes, 40); d0.store(s0.lanes, 96); d1.store(s0.lanes, 128)
-    h0.store(s1.lanes, 32); h1.store(s1.lanes, 40); d0.store(s1.lanes, 96); d1.store(s1.lanes, 128)
-    for (pair in 0u64 until 33u64) {
-      val c0 = 2u64 * pair
-      val c1 = c0 + 1u64
-      p0.store(s0.lanes, 0); p1.store(s0.lanes, 8); p2.store(s0.lanes, 16); p3.store(s0.lanes, 24)
-      prfW.store(s0.lanes, 48); Vec<U64, 8>.splat(c0 << 24).store(s0.lanes, 56)
-      sk0.store(s0.lanes, 64); sk1.store(s0.lanes, 72); sk2.store(s0.lanes, 80); sk3.store(s0.lanes, 88)
-      p0.store(s1.lanes, 0); p1.store(s1.lanes, 8); p2.store(s1.lanes, 16); p3.store(s1.lanes, 24)
-      prfW.store(s1.lanes, 48); Vec<U64, 8>.splat(c1 << 24).store(s1.lanes, 56)
-      sk0.store(s1.lanes, 64); sk1.store(s1.lanes, 72); sk2.store(s1.lanes, 80); sk3.store(s1.lanes, 88)
-      keccakP1600x8Short(s0.lanes)
-      keccakP1600x8Short(s1.lanes)
-      Vec<U64, 8>.load(s0.lanes, 0).store(s0.lanes, 64); Vec<U64, 8>.load(s0.lanes, 8).store(s0.lanes, 72)
-      Vec<U64, 8>.load(s0.lanes, 16).store(s0.lanes, 80); Vec<U64, 8>.load(s0.lanes, 24).store(s0.lanes, 88)
-      Vec<U64, 8>.load(s1.lanes, 0).store(s1.lanes, 64); Vec<U64, 8>.load(s1.lanes, 8).store(s1.lanes, 72)
-      Vec<U64, 8>.load(s1.lanes, 16).store(s1.lanes, 80); Vec<U64, 8>.load(s1.lanes, 24).store(s1.lanes, 88)
-      p0.store(s0.lanes, 0); p1.store(s0.lanes, 8); p2.store(s0.lanes, 16); p3.store(s0.lanes, 24)
-      keys.store(s0.lanes, 48)
-      p0.store(s1.lanes, 0); p1.store(s1.lanes, 8); p2.store(s1.lanes, 16); p3.store(s1.lanes, 24)
-      keys.store(s1.lanes, 48)
-      keccakP1600x8WotsPairN32(s0.lanes, s1.lanes)
-      nodes.copyFrom(s0.lanes.sub(64, 32))
-      zshake_tupdate8_n32(sponge.lanes, pos, nodes)
-      nodes.copyFrom(s1.lanes.sub(64, 32))
-      zshake_tupdate8_n32(sponge.lanes, pos, nodes)
-    }
-    val a3 = Vec<U64, 8>.splat(66u64 << 24)
-    a3.store(addr, 8); a3.store(prf, 8)
-    var unused: Array<Secret<U8>, 32> = [0u8; 32]
-    zshake_wots8_n32(nodes, pk, head, addr, prf, seed, 8u64, 0u32, unused)
+  for (chain in 0u64 until 67u64) {
+    val a3 = Vec<U64, 8>.splat(chain << 24)
+    a3.store(addr, 8)
+    a3.store(prf, 8)
+    var selected: Array<Secret<U8>, 32> = [0u8; 32]
+    zshake_wots8_n32(nodes, pk, head, addr, prf, seed, captureLane, capture.digits[chain].toU32(), selected)
+    if (captureLane < 8u64) { slhStoreNode(sig, capture.offset +% chain * 32u64, selected, 32u64) }
     zshake_tupdate8_n32(sponge.lanes, pos, nodes)
-  } else {
-    for (chain in 0u64 until 67u64) {
-      val a3 = Vec<U64, 8>.splat(chain << 24)
-      a3.store(addr, 8)
-      a3.store(prf, 8)
-      var selected: Array<Secret<U8>, 32> = [0u8; 32]
-      zshake_wots8_n32(nodes, pk, head, addr, prf, seed, captureLane, capture.digits[chain].toU32(), selected)
-      slhStoreNode(sig, capture.offset +% chain * 32u64, selected, 32u64)
-      zshake_tupdate8_n32(sponge.lanes, pos, nodes)
-    }
   }
   zshake_tfinal8_n32(out, sponge.lanes, pos[0])
 }
