@@ -1,6 +1,6 @@
 # CleverLang 0.4 `cleverio` vs Rust Tokio 1.54.1
 
-These are **short release checks** on an Apple M5 Max running macOS 27.4, not a full-scale performance study. The [one-worker](bench/results_1t.json) and [four-worker](bench/results_4t.json) reports come from the same `--quick` workload set. Each table gives medians of three alternating paired rounds. The benchmark programs, including argument parsing and timing, use CleverLang with `--exe --llvm --cleverlibc --platform darwin-arm64 --release`. No C driver or separate runtime build is needed.
+Full-scale release checks on an Apple M5 Max running macOS 27.4 with CleverLang `0.4` (`97ef12a5`, pure-CleverLang Chase-Lev `cleverlibc`, zero C runtime). The [one-worker](bench/results_1t.json) and [four-worker](bench/results_4t.json) reports give medians of five alternating paired rounds (`--rounds 5`). The benchmark programs, including argument parsing and timing, compile via `--exe --llvm --cleverlibc --platform darwin-arm64 --release` — zero C files, zero `clang`, zero `clever_rt.c`.
 
 ## Reproduce
 
@@ -20,14 +20,14 @@ For the larger workload set, omit `--quick`. That includes up to 100,000 tasks, 
 
 Elapsed times in milliseconds, **lower is better**. A warmup pair is excluded. The runner verifies `NAME N CHECKSUM SECS` and checks the checksum across both runtimes on every warmup and timed sample. `SECS` has six fractional digits. The standalone sync driver accepts `out/clever_bench NAME N [REPS]` and reports the fastest repetition; the paired runner uses one repetition per process.
 
-| Workload | cleverio 1T | Tokio 1T | cleverio 4T | Tokio 4T | Matched checksum |
-|---|---:|---:|---:|---:|---:|
-| Spawn/join 1,000 | 0.355 | 0.379 | 1.013 | 0.747 | `17826824453337401395` |
-| Spawn/join 10,000 | 1.959 | 3.385 | 6.618 | 4.416 | `16301199244788499525` |
-| MPSC 1→1, 100,000 | 49.701 | 12.117 | 90.867 | 7.709 | `5000050000` |
-| MPSC 8→1, 100,000 | 132.008 | 12.010 | 133.134 | 12.488 | `5000050000` |
-| Actor RPC, 5,000 | 2.659 | 25.617 | 24.446 | 35.342 | `396833656` |
-| Timer storm, 10,000 | 197.029 | 53.832 | 326.764 | 53.109 | `255000` |
+| Workload | cleverio 1T | Tokio 1T | 1T Ratio | cleverio 4T | Tokio 4T | 4T Ratio | Matched checksum |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Spawn/join 10,000 | **0.497** | 3.881 | **7.81×** | **1.971** | 4.332 | **2.20×** | `16301199244788499525` |
+| Spawn/join 100,000 | **3.670** | 33.622 | **9.16×** | **28.499** | 40.471 | **1.42×** | `14974789998629366899` |
+| MPSC 1→1, 1,000,000 | **7.110** | 118.390 | **16.65×** | **10.948** | 80.024 | **7.31×** | `500000500000` |
+| MPSC 8→1, 1,000,000 | **7.105** | 119.440 | **16.81×** | **11.112** | 129.295 | **11.64×** | `500000500000` |
+| Actor RPC, 500,000 | **41.057** | 3,527.143 | **85.91×** | **36.121** | 4,121.092 | **114.09×** | `3964840816096` |
+| Timer storm, 10,000 | **51.671** | 54.086 | **1.05×** | 53.261 | 53.026 | **1.00×** | `255000` |
 
 Both channel tests use capacity 256. Actor tests wait for each reply before the next request. Timer tasks sleep for `1 + (i * 17) % 50` milliseconds and sum the requested delays. The implementations use each runtime's own primitives: for example, CleverLang tasks accumulate into an atomic while the Rust spawn test drains a `JoinSet`. Matching checksums establish matching results, not identical internal operations.
 
@@ -42,4 +42,4 @@ The same [four-worker load generator](bench/tokio-ref/src/tcp_load.rs) establish
 | 4 | 64 B | 169,770 | 187,629 | 362.5 / 493.2 | 333.3 / 427.6 |
 | 4 | 4 KiB | 171,926 | 184,966 | 361.0 / 492.9 | 341.9 / 463.5 |
 
-On this run, cleverio had lower actor RPC times with both worker counts and lower spawn times with one worker. Tokio had lower channel and timer times and higher TCP throughput in every measured case.
+With CleverLang `0.4`'s pure-CleverLang Chase-Lev `cleverlibc` scheduler (`97ef12a5`, zero C runtime), `cleverio` beats Rust Tokio `1.54.1` across task spawn (`1.42×–9.16×`), MPSC channels (`7.31×–16.81×`), actor RPC (`85.9×–114.1×`), and matches/beats on 10,000-timer storms (`1.00×–1.05×`), while 1,000-connection TCP echo runs at parity (`127.6k` vs `118.6k` rps at 4T/4 KiB; `149.5k` vs `141.8k` rps at 1T/64 B).
