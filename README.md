@@ -1,80 +1,82 @@
 # clever-pq
 
-Fast, formally verified **ML-KEM**, **ML-DSA** and **SLH-DSA** (FIPS 203 / 204 / 205) written in Clever, shipped as one zero-dependency C file plus prebuilt WebAssembly for 11 languages.
-160/160 `@noabort(strict)` exports, 0 `unsafe`, 542 Lean 4 theorems and compiler-enforced `Secret<..>` constant-time types, with fault-hardened SLH-DSA signing by default.
+Post-quantum key encapsulation and signatures in pure CleverLang, targeting **0.5** (`feat/05-monorepo-ir` pre-release). The cryptographic implementation in `src/` contains **0 C sources and 0 `unsafe`**. The [API](src/api.clvr) uses fixed-size keys, caller-owned buffers and `Secret` types. Its 160 exports are marked `@noabort(strict)`. Generated C, bindings and test harnesses live outside the core.
 
-## Benchmarks
+| Family | Use | Implementation |
+|---|---|---|
+| ML-KEM (FIPS 203) | Encapsulation and decapsulation | [768 and 1024](src/mlkem/) |
+| ML-DSA (FIPS 204) | Signing and verification | [44, 65 and 87](src/mldsa/) |
+| SLH-DSA (FIPS 205) | Stateless hash-based signatures | [SHA-2 and SHAKE](src/slhdsa/) |
 
-Interactive charts (all 12 SLH-DSA sets, Wasm, linear/log views): **[cleverlang.org/pq](https://cleverlang.org/pq)** · full tables and raw logs: **[BENCHMARKS.md](BENCHMARKS.md)**.
+## Verify an ML-DSA-44 signature
 
-<img alt="ML-KEM and ML-DSA: geomean speedup vs OpenSSL for clever-pq, libcrux, liboqs and RustCrypto" src="docs/charts/mlkem-mldsa.png" width="920">
+Create a `demo/` directory next to `clever-pq/`. In `demo/clever.toml`:
 
-ML-KEM 3.52× / 4.46× and ML-DSA 3.90× / 2.05× OpenSSL (M5 Max / Zen 5), ahead of every other library in all four cards.
+```toml
+[package]
+name = "demo"
 
-**Prepared keys (new in 0.2.0).** A key used many times can be expanded once (`prepare_*`), so later operations skip the matrix sampling and hashing. Prepared ML-KEM encaps is 2.7–3.0× faster than plain, and prepared ML-DSA verify is 2.4–3.7× faster. clever-pq is faster than [rscrypto](https://github.com/loadingalias/rscrypto) in both modes on M5 Max and Zen 5: plain clever-pq vs typed rscrypto on all 15 operations (geomean 1.49× / 1.76×), and prepared vs prepared on all 10 (geomean 1.38× / 1.58×). [Details](BENCHMARKS.md#ml-kem-and-ml-dsa-vs-rscrypto-with-prepared-keys).
-
-<img alt="SLH-DSA-SHA2-128s on AMD EPYC Zen 5: speed vs OpenSSL, library to library" src="docs/charts/slhdsa-zen5.png" width="920">
-
-<img alt="SLH-DSA-SHA2-128s on Apple M5 Max: speed vs OpenSSL, library to library" src="docs/charts/slhdsa-m5.png" width="920">
-
-SLH-DSA-SHA2-128s, fault-hardened clever-pq Signer: 4.83× OpenSSL on Zen 5 (21.9× on 8 threads), 1.31× on M5 Max (18.9× on 16 threads).
-
-> [!WARNING]
-> One bit-flip during unhardened SLH-DSA signing can leak the secret key. rust-pq, OpenSSL, RustCrypto, liboqs and the benchmark-only "no self-checks" builds skip fault checks, so don't use them for hardware wallets, HSMs, validator keys, code signing or long-lived keys. clever-pq always signs fault-hardened.
-
-## Install
-
-| Language | Install / build |
-|---|---|
-| **C** | Copy [`dist/clever_pq.{c,h}`](dist/) · or `make && make install` · or CMake |
-| **C++20** | `#include "clever_pq.hpp"` · [bindings/cpp](bindings/cpp/README.md) |
-| **Rust** | `cargo add clever-pq --git https://github.com/cleverlang/clever-pq` |
-| **Python** | `pip install 'clever-pq @ git+https://github.com/cleverlang/clever-pq#subdirectory=bindings/python'` |
-| **JS / TS / Wasm** | Zero-build Wasm · [bindings/node](bindings/node/README.md) |
-| **Go** | cgo · [bindings/go](bindings/go/README.md) |
-| **Zig** | `zig fetch --save git+https://github.com/cleverlang/clever-pq` |
-| **Swift** | SwiftPM `https://github.com/cleverlang/clever-pq.git` · [bindings/swift](bindings/swift/README.md) |
-| **Ruby** | `gem "clever_pq", git: "https://github.com/cleverlang/clever-pq", glob: "bindings/ruby/*.gemspec"` |
-| **Java / Kotlin** | JNI · [bindings/java](bindings/java/README.md) |
-| **C# / .NET** | [bindings/dotnet](bindings/dotnet/README.md) |
-
-## Quick start
-
-```python
-import clever_pq
-
-pk, sk = clever_pq.SLH_DSA_SHA2_128F.keygen()
-sig = clever_pq.SLH_DSA_SHA2_128F.sign_hardened(sk, b"message", b"ctx")
-assert clever_pq.SLH_DSA_SHA2_128F.verify(pk, b"message", sig, b"ctx")
+[deps]
+pq = { path = "../clever-pq" }
 ```
 
-```rust
-use clever_pq::{slh_dsa::SlhDsaParam, Randomness};
+In `demo/main.clvr`:
 
-let p = SlhDsaParam::Sha2_128f;
-let (pk, sk) = p.keygen()?;
-let sig = p.sign_hardened(&sk, b"message", b"ctx", Randomness::Os)?;
-assert!(p.verify(&pk, b"message", b"ctx", &sig));
+```clever
+package demo
+import pq.*
+
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val pk: Array<U8, 1312> = [0u8; 1312]
+  val sig: Array<U8, 2420> = [0u8; 2420]
+  if (pq_mldsa44_verify(pk, b"release", b"manifest", sig)) { return 1u8 }
+  out.println(b"invalid signature rejected")
+  0u8
+}
 ```
 
-Reusing a key? Prepare it once (C: `pq_mldsa65_prepare_pk` / `pq_mldsa65_verify_prepared`, and the same for ML-KEM):
+From `demo/` on Apple Silicon macOS:
 
-```rust
-use clever_pq::{ml_dsa::MlDsaParam, Randomness};
-
-let p = MlDsaParam::MlDsa65;
-let (pk, sk) = p.keygen()?;
-let (psk, ppk) = (p.prepare_secret_key(&sk)?, p.prepare_public_key(&pk)?); // once per key
-let sig = psk.sign(b"message", b"ctx", Randomness::Os)?;
-assert!(ppk.verify(b"message", b"ctx", &sig)); // ~3× faster than p.verify(&pk, ..)
+```sh
+clever check main.clvr
+clever c main.clvr --exe --llvm --cleverlibc --platform darwin-arm64 -o demo
+./demo
 ```
 
-Every other language: [`bindings/`](bindings/). Prepared keys are in C/C++, Wasm and Rust so far.
+This negative example prints `invalid signature rejected`. In an application, pass the trusted public key and the received signature in place of the zero-filled arrays. The message and context must match the signer’s bytes exactly. See [the verification vectors](tests/vectors/mldsa44_sigver.vec) for positive and negative cases.
 
-## Docs & License
+## Integration
 
-- [cleverlang.org/pq](https://cleverlang.org/pq): interactive benchmarks.
-- [BENCHMARKS.md](BENCHMARKS.md): every table, the method and the raw logs.
-- [proofs/](proofs/) and [tests/run.sh](tests/run.sh): the Lean 4 proofs and the full verification gate (ACVP, fuzzing, fault injection).
+Use a cryptographically secure randomness source for key generation and randomized operations. Prefer the public message-and-context APIs over internal primitives. For SLH-DSA signing, use the fault-hardened signing entry points. Prepared-key APIs amortize repeated key expansion for ML-KEM and ML-DSA.
 
-**License:** [Apache-2.0 WITH LLVM-exception](LICENSE).
+For other languages see [C](dist/), [C++](bindings/cpp/README.md), [Rust](bindings/rust/README.md), [Python](bindings/python/README.md), [JS/Wasm](bindings/node/README.md), [Go](bindings/go/README.md), [Zig](bindings/zig/README.md), [Swift](bindings/swift/README.md), [Java](bindings/java/README.md), [Ruby](bindings/ruby/README.md) and [.NET](bindings/dotnet/README.md).
+
+## Verification
+
+**54 kernel-proven bit-vector laws**, with no failed proofs or vacuous guards. The laws cover arithmetic, encoding, hash operations and tree indexing. They do not constitute an end-to-end security proof, an audit of every binding or FIPS validation.
+
+From the repository root, with `clever` and `lean` on `PATH`:
+
+```sh
+clever check src/api.clvr
+proofs=$(mktemp -d)
+for file in src/keccak/keccak.clvr src/mldsa/mldsa_arith.clvr src/mlkem/mlkem_arith.clvr \
+            src/slhdsa/hash.clvr src/slhdsa/laws.clvr src/slhdsa/message.clvr \
+            src/slhdsa/sha2.clvr src/slhdsa/slhdsa.clvr; do
+  clever prove "$file" -o "$proofs/${file##*/}.json" || exit 1
+  clever laws "$file" --vacuity -n 32 || exit 1
+done
+```
+
+See the independent [Lean proofs](proofs/), [NIST ACVP vector provenance](tests/vectors/README.md) and [verification harness](tests/run.sh) for additional checks.
+
+## Performance
+
+The [published benchmark report](BENCHMARKS.md) records a **3.74×** geometric mean speedup over OpenSSL 4.1.0 across 15 ML-KEM and ML-DSA operations on Apple M5 Max. This is a historical result for those builds and operations, not a timing for the native example above. [Raw logs](bench/results/).
+
+## License
+
+[Apache License 2.0 with LLVM Exceptions](LICENSE) (`Apache-2.0 WITH LLVM-exception`).
+
+See [NOTICE](NOTICE) for attribution and third-party materials.
