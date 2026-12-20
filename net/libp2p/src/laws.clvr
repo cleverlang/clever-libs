@@ -1,0 +1,327 @@
+package libp2p
+
+// Formal Kernel Laws (`clever prove src/laws.clvr`) for clever-libp2p:
+//   1. Varint canonical bounds, monotonicity, injectivity & overlong DoS rejection
+//   2. Multiaddr protocol classification & DoS cap bounds
+//   3. Yamux v1.0.0 stream ID parity, flow-control window overflow/underflow & header packing
+//   4. Kademlia XOR distance metric (symmetry, identity, involution, uniqueness) & CPL bucket bounds
+//   5. GossipSub v1.2 mesh bitmask popcount, zero-copy span bijection & DoS cap invariants
+//   6. Peer Scoring fixed-point saturation, clamping, commutativity & non-negativity invariants
+
+// ============================================================================================
+// 1. Varint Canonical Bounds & DoS Rejection
+// ============================================================================================
+
+// Monotonicity: larger valid 63-bit values never require fewer varint bytes.
+law lp_varint_len_monotone(a: U64, b: U64):
+  !(a <= b && b <= UVARINT_MAX) || uvarintLen(a) <= uvarintLen(b)
+  proof by bv
+
+// Exact 1-byte threshold: uvarintLen(v) == 1 iff v < 128.
+law lp_varint_one_byte(v: U64):
+  (uvarintLen(v) == 1u64) == (v < 0x80u64)
+  proof by bv
+
+// Overlong 2-byte zero-padded encoding (0x80..0xFF followed by 0x00) is always rejected.
+private fun overlong2Rejected(b0: U64): Bool {
+  val lo = (b0 & 0x7Fu64) | 0x80u64 // byte 0 has cont=1, byte 1 == 0x00
+  val (dv, dn) = uvarintDecodeModel(lo, 0u64)
+  lpIsErr(dv) && lpErrCode(dv) == LP_E_OVERLONG && dn == 0u64
+}
+law lp_varint_overlong2_rejected(b0: U64): overlong2Rejected(b0)
+  proof by
+    simp
+    bv
+
+// Distinct <=63-bit values never produce identical varint encodings (injectivity).
+private fun uvarintInjectiveOk(a: U64, b: U64): Bool {
+  if (a > UVARINT_MAX || b > UVARINT_MAX || a == b) { return true }
+  val (la, ha, na) = uvarintEncodeModel(a)
+  val (lb, hb, nb) = uvarintEncodeModel(b)
+  !(la == lb && ha == hb && na == nb)
+}
+law lp_varint_injective(a: U64, b: U64): uvarintInjectiveOk(a, b)
+  proof by
+    simp
+    bv
+
+// ============================================================================================
+// 2. Multiaddr Bounds & Protocol Classification
+// ============================================================================================
+
+// Every known multiaddr protocol code maps to a valid kind in 0..5, and unknown codes map to 255.
+law lp_ma_proto_kind_valid(code: U64):
+  maProtoKind(code) <= 5u64 || maProtoKind(code) == 255u64
+  proof by bv
+
+// Value-less protocols (/tls, /noise, /quic-v1, /yamux) map strictly to kind 0.
+law lp_ma_proto_valueless(code: U64):
+  (maProtoKind(code) == 0u64) ==
+    (code == MA_TLS || code == MA_NOISE || code == MA_QUIC_V1 || code == MA_YAMUX)
+  proof by bv
+
+// Fixed-width IP/port protocols map to their exact kind codes.
+law lp_ma_proto_fixed_kinds():
+  maProtoKind(MA_IP4) == 1u64 &&
+  maProtoKind(MA_IP6) == 2u64 &&
+  maProtoKind(MA_TCP) == 3u64 &&
+  maProtoKind(MA_UDP) == 3u64 &&
+  maProtoKind(MA_DNS) == 4u64 &&
+  maProtoKind(MA_DNS4) == 4u64 &&
+  maProtoKind(MA_DNS6) == 4u64 &&
+  maProtoKind(MA_P2P) == 5u64
+  proof by decide
+
+// Multiaddr DoS cap hierarchy prevents integer overflow when encoding/formatting.
+law lp_ma_dos_caps():
+  MA_MAX_COMPONENTS == 16u64 &&
+  MA_MAX_VAL_LEN < MA_MAX_BIN_LEN &&
+  MA_MAX_BIN_LEN <= MA_MAX_TEXT_LEN &&
+  MA_MAX_BIN_LEN <= UVARINT_MAX
+  proof by decide
+
+// ============================================================================================
+// 3. Yamux v1.0.0 Parity, Flow-Control & Header Invariants
+// ============================================================================================
+
+// Stream ID 0 is reserved for session-level frames and is NEVER accepted as a remote SYN.
+law lp_yamux_zero_stream_rejected(isClient: Bool):
+  !yamuxRemoteSynParityOk(isClient, 0u32)
+  proof by bv
+
+// Client and server remote SYN stream ID parities partition all nonzero stream IDs disjointly.
+law lp_yamux_parity_partition(sid: U32):
+  sid == 0u32 || (yamuxRemoteSynParityOk(true, sid) != yamuxRemoteSynParityOk(false, sid))
+  proof by bv
+
+// Accepted window updates NEVER overflow U64 and NEVER exceed YAMUX_MAX_WINDOW.
+law lp_yamux_window_add_no_overflow(cur: U64, delta: U64):
+  !yamuxWindowAddOk(cur, delta) ||
+    (cur +% delta >= cur && cur +% delta <= YAMUX_MAX_WINDOW)
+  proof by bv
+
+// Any delta exceeding YAMUX_MAX_WINDOW is unconditionally rejected (window bomb defense).
+law lp_yamux_window_bomb_rejected(cur: U64, delta: U64):
+  !(delta > YAMUX_MAX_WINDOW) || !yamuxWindowAddOk(cur, delta)
+  proof by bv
+
+// Accepted data consumption NEVER underflows the window and respects YAMUX_MAX_FRAME_LEN.
+law lp_yamux_window_consume_safe(cur: U64, len: U64):
+  !yamuxWindowConsumeOk(cur, len) ||
+    (len <= cur && cur -% len <= cur && len <= YAMUX_MAX_FRAME_LEN)
+  proof by bv
+
+// Yamux 12-byte big-endian header word pack/unpack round-trip (ver/type/flags/streamId/length).
+private fun yamuxHdrPackLo(ver: U8, ft: U8, flags: U16, sid: U32): U64 =
+  (ver.toU64() << 56) | (ft.toU64() << 48) | (flags.toU64() << 32) | sid.toU64()
+
+law lp_yamux_header_pack_roundtrip(ver: U8, ft: U8, flags: U16, sid: U32):
+  ((yamuxHdrPackLo(ver, ft, flags, sid) >> 56) & 0xFFu64) == ver.toU64() &&
+  ((yamuxHdrPackLo(ver, ft, flags, sid) >> 48) & 0xFFu64) == ft.toU64() &&
+  ((yamuxHdrPackLo(ver, ft, flags, sid) >> 32) & 0xFFFFu64) == flags.toU64() &&
+  (yamuxHdrPackLo(ver, ft, flags, sid) & 0xFFFF_FFFFu64) == sid.toU64()
+  proof by bv
+
+// ============================================================================================
+// 4. Kademlia XOR Distance Metric & CPL Bucket Bounds
+// ============================================================================================
+
+// XOR distance symmetry: d(a, b) == d(b, a).
+law lp_kad_xor_symmetric(a: U64, b: U64):
+  (a ^ b) == (b ^ a)
+  proof by bv
+
+// XOR distance identity & uniqueness: d(a, b) == 0 iff a == b.
+law lp_kad_xor_identity(a: U64, b: U64):
+  ((a ^ b) == 0u64) == (a == b)
+  proof by bv
+
+// XOR involution: (a ^ b) ^ b == a (moving by distance recovers peer).
+law lp_kad_xor_involution(a: U64, b: U64):
+  ((a ^ b) ^ b) == a
+  proof by bv
+
+// XOR ultrametric / triangle-like bound: every bit of (a ^ c) is present in (a ^ b) | (b ^ c).
+law lp_kad_xor_triangle_bits(a: U64, b: U64, c: U64):
+  ((a ^ c) & ~((a ^ b) | (b ^ c))) == 0u64
+  proof by bv
+
+// Byte CLZ is strictly bounded in [0, 8].
+law lp_kad_byte_clz_bounds(b: U8):
+  kadByteClz(b) <= 8u64
+  proof by bv
+
+// Byte CLZ exact characterization: 8 iff b == 0; 0 iff MSB set (b >= 128).
+law lp_kad_byte_clz_exact(b: U8):
+  (kadByteClz(b) == 8u64) == (b == 0u8) &&
+  (kadByteClz(b) == 0u64) == (b >= 128u8)
+  proof by bv
+
+// Byte CLZ is anti-monotonic: larger unsigned byte has <= leading zeros.
+law lp_kad_byte_clz_antitone(a: U8, b: U8):
+  !(a <= b) || kadByteClz(b) <= kadByteClz(a)
+  proof by bv
+
+// 32-bit word CPL symmetry & exact 0..32 bounds.
+private fun cplWord32(a: U32, b: U32): U64 {
+  val d = a ^ b
+  val b0 = ((d >> 24) & 0xFFu32).truncU8()
+  if (b0 != 0u8) { return kadByteClz(b0) }
+  val b1 = ((d >> 16) & 0xFFu32).truncU8()
+  if (b1 != 0u8) { return 8u64 +% kadByteClz(b1) }
+  val b2 = ((d >> 8) & 0xFFu32).truncU8()
+  if (b2 != 0u8) { return 16u64 +% kadByteClz(b2) }
+  val b3 = (d & 0xFFu32).truncU8()
+  if (b3 != 0u8) { return 24u64 +% kadByteClz(b3) }
+  32u64
+}
+
+law lp_kad_cpl32_sym_and_bounds(a: U32, b: U32):
+  cplWord32(a, b) == cplWord32(b, a) &&
+  cplWord32(a, b) <= 32u64 &&
+  (cplWord32(a, b) == 32u64) == (a == b)
+  proof by
+    simp
+    bv
+
+// Bucket index for any CPL is strictly in [0, 255] (< KAD_NUM_BUCKETS).
+law lp_kad_bucket_in_bounds(cpl: U64):
+  kadBucketOfCpl(cpl) < KAD_NUM_BUCKETS
+  proof by bv
+
+// ============================================================================================
+// 5. GossipSub v1.2 Mesh Bitmask, Span Bijection & DoS Cap Invariants
+// ============================================================================================
+
+// Zero-copy span pack/unpack is an exact bijection on 32-bit offsets and lengths.
+law lp_span_roundtrip(off: U64, len: U64):
+  !(off <= 0xFFFF_FFFFu64 && len <= 0xFFFF_FFFFu64) ||
+    (spanOff(spanPack(off, len)) == off && spanLen(spanPack(off, len)) == len)
+  proof by bv
+
+// SWAR 64-bit mesh popcount is always in [0, 64], zero iff mask == 0, 64 iff mask == ~0.
+law lp_gs_popcount_bounds(m: U64):
+  gsPopcount64(m) <= GS_MAX_PEERS &&
+  (gsPopcount64(m) == 0u64) == (m == 0u64) &&
+  (gsPopcount64(m) == 64u64) == (m == 0xFFFF_FFFF_FFFF_FFFFu64)
+  proof by bv
+
+// A single peer bit always has popcount == 1.
+law lp_gs_bit_popcount_one(i: U64):
+  gsPopcount64(gsBit(i)) == 1u64
+  proof by bv
+
+// GRAFTing a peer increases mesh count by 1 iff the peer was not already in the mesh.
+law lp_gs_graft_popcount(m: U64, i: U64):
+  gsPopcount64(m | gsBit(i)) ==
+    gsPopcount64(m) +% (if ((m & gsBit(i)) == 0u64) { 1u64 } else { 0u64 })
+  proof by bv
+
+// PRUNEing a peer decreases mesh count by 1 iff the peer was in the mesh.
+law lp_gs_prune_popcount(m: U64, i: U64):
+  gsPopcount64(m & ~gsBit(i)) ==
+    gsPopcount64(m) -% (if ((m & gsBit(i)) != 0u64) { 1u64 } else { 0u64 })
+  proof by bv
+
+// GossipSub v1.2 mesh degree & DoS cap ordering invariants.
+law lp_gs_mesh_and_dos_caps():
+  GS_D_OUT <= GS_D_LOW &&
+  GS_D_LOW <= GS_D &&
+  GS_D <= GS_D_HIGH &&
+  GS_D_HIGH <= GS_MAX_PEERS &&
+  GS_D_SCORE <= GS_D &&
+  GS_HISTORY_GOSSIP <= GS_HISTORY_LEN &&
+  GS_MCACHE_SLOTS == GS_HISTORY_LEN *% GS_MCACHE_PER_TICK &&
+  GS_MAX_RPC_BYTES <= 1048576u64
+  proof by decide
+
+// ============================================================================================
+// 6. GossipSub v1.1 Peer Scoring Saturation & Safety Invariants
+// ============================================================================================
+
+// Clamping always lands in [-SCORE_LIMIT, +SCORE_LIMIT] and is idempotent.
+law lp_score_clamp_range_and_idem(x: I64):
+  scoreClamp(x) >= SCORE_NEG_LIMIT &&
+  scoreClamp(x) <= SCORE_LIMIT &&
+  scoreClamp(scoreClamp(x)) == scoreClamp(x)
+  proof by
+    simp
+    bv
+
+// Non-negative clamp always lands in [0, SCORE_LIMIT].
+law lp_score_clamp_nonneg_range(x: I64):
+  scoreClampNonNeg(x) >= 0i64 &&
+  scoreClampNonNeg(x) <= SCORE_LIMIT
+  proof by
+    simp
+    bv
+
+// Saturating addition never escapes [-SCORE_LIMIT, +SCORE_LIMIT], is commutative, and has 0 identity (on clamped values).
+law lp_score_sat_add_safe(a: I64, b: I64):
+  scoreSatAdd(a, b) >= SCORE_NEG_LIMIT &&
+  scoreSatAdd(a, b) <= SCORE_LIMIT &&
+  scoreSatAdd(a, b) == scoreSatAdd(b, a) &&
+  scoreSatAdd(a, 0i64) == scoreClamp(a)
+  proof by
+    simp
+    bv
+
+// Saturating subtraction never escapes [-SCORE_LIMIT, +SCORE_LIMIT] and x - x == 0.
+law lp_score_sat_sub_safe(a: I64, b: I64):
+  scoreSatSub(a, b) >= SCORE_NEG_LIMIT &&
+  scoreSatSub(a, b) <= SCORE_LIMIT &&
+  scoreSatSub(a, a) == 0i64
+  proof by
+    simp
+    bv
+
+// P2 (first message deliveries) is always in [0, min(cap, SCORE_LIMIT)].
+law lp_score_p2_bounds(deliveries: I64, cap: I64):
+  scoreCalcP2(deliveries, cap) >= 0i64 &&
+  scoreCalcP2(deliveries, cap) <= scoreClampNonNeg(cap)
+  proof by
+    simp
+    bv
+
+// P3b (mesh failure penalty) is always in [0, SCORE_LIMIT].
+law lp_score_p3b_bounds(pen: I64):
+  scoreCalcP3b(pen) >= 0i64 &&
+  scoreCalcP3b(pen) <= SCORE_LIMIT
+  proof by
+    simp
+    bv
+
+// P3 returns 0 whenever peer is not in mesh or before activation window.
+law lp_score_p3_inactive_zero(meshTimeMs: U64, activationMs: U64, deliveries: I64, threshold: I64):
+  scoreCalcP3(0u8, meshTimeMs, activationMs, deliveries, threshold) == 0i64 &&
+  (!(meshTimeMs < activationMs) || scoreCalcP3(1u8, meshTimeMs, activationMs, deliveries, threshold) == 0i64)
+  proof by
+    simp
+    bv
+
+// P6 returns 0 whenever colocated peers <= threshold.
+law lp_score_p6_below_threshold_zero(peersOnIp: U64, threshold: U64):
+  !(peersOnIp <= threshold) || scoreCalcP6(peersOnIp, threshold) == 0i64
+  proof by
+    simp
+    bv
+
+// P7 returns 0 whenever behaviourPenalty <= threshold.
+law lp_score_p7_below_threshold_zero(pen: I64, threshold: I64):
+  !(scoreClampNonNeg(pen) <= scoreClampNonNeg(threshold)) || scoreCalcP7(pen, threshold) == 0i64
+  proof by
+    simp
+    bv
+
+// Exact fixed-point multiply identities & saturation boundary checks (closed-form kernel decide).
+law lp_score_mul_identities():
+  scoreMul(0i64, SCORE_LIMIT) == 0i64 &&
+  scoreMul(SCORE_SCALE, 123_456_789i64) == 123_456_789i64 &&
+  scoreMul(-SCORE_SCALE, 123_456_789i64) == -123_456_789i64 &&
+  scoreMul(SCORE_LIMIT, SCORE_LIMIT) == SCORE_LIMIT &&
+  scoreMul(SCORE_NEG_LIMIT, SCORE_LIMIT) == SCORE_NEG_LIMIT &&
+  scoreMul(SCORE_NEG_LIMIT, SCORE_NEG_LIMIT) == SCORE_LIMIT &&
+  scoreMul(2_500_000i64, -4_000_000i64) == -10_000_000i64 &&
+  scoreDecay(10_000_000i64, 900_000i64, 10_000i64) == 9_000_000i64 &&
+  scoreDecay(5_000i64, 900_000i64, 10_000i64) == 0i64
+  proof by decide

@@ -1,0 +1,564 @@
+package libp2p
+
+// Unified C11 & zero-import Wasm 2.0 @noabort(strict) sans-I/O API for clever-libp2p.
+// Covers: Varints, PeerId/Base58, Multiaddr, Multistream-select, Noise XX, Yamux,
+// QUIC-v1, Identify, Ping, Kademlia DHT, GossipSub v1.1 Peer Scoring, and GossipSub v1.2.
+
+// ---- Errors & Canonical Unsigned Varints ----------------------------------------------------
+
+@noabort(strict)
+export fun libp2p_is_error(r: U64): Bool = lpIsErr(r)
+
+@noabort(strict)
+export fun libp2p_error_code(r: U64): U64 = lpErrCode(r)
+
+@noabort(strict)
+export fun libp2p_uvarint_len(v: U64): U64 = uvarintLen(v)
+
+@noabort(strict)
+export fun libp2p_uvarint_encode(dst: &mut Bytes, off: U64, v: U64): U64 =
+  uvarintEncode(dst, off, v)
+
+@noabort(strict)
+export fun libp2p_uvarint_decode(src: &Bytes, off: U64, outVal: &mut Array<U64, 1>): U64 {
+  val (v, nextOff) = uvarintDecode(src, off)
+  if (lpIsErr(v)) { return v }
+  outVal[0] = v
+  nextOff
+}
+
+// ---- PeerId & Base58btc ---------------------------------------------------------------------
+
+@noabort(strict)
+export fun libp2p_base58_encode(src: &Bytes, dst: &mut Bytes, off: U64): U64 =
+  base58Encode(src, dst, off)
+
+@noabort(strict)
+export fun libp2p_base58_decode(src: &Bytes, dst: &mut Bytes, off: U64, maxOut: U64): U64 =
+  base58Decode(src, dst, off, maxOut)
+
+@noabort(strict)
+export fun libp2p_peer_id_pubkey_encode(pk: &Array<U8, 32>, dst: &mut Bytes, off: U64): U64 =
+  peerIdPubKeyProtoEncode(pk, dst, off)
+
+@noabort(strict)
+export fun libp2p_peer_id_pubkey_decode(src: &Bytes, outPk: &mut Array<U8, 32>): U64 =
+  peerIdPubKeyProtoDecode(src, outPk)
+
+@noabort(strict)
+export fun libp2p_peer_id_from_ed25519_pub(pk: &Array<U8, 32>, outPid: &mut PeerId): U64 {
+  outPid = peerIdFromEd25519Pub(pk)
+  outPid.len
+}
+
+@noabort(strict)
+export fun libp2p_peer_id_to_base58(pid: &PeerId, dst: &mut Bytes, off: U64): U64 =
+  peerIdToBase58(pid, dst, off)
+
+@noabort(strict)
+export fun libp2p_peer_id_from_base58(src: &Bytes, outPid: &mut PeerId): U64 {
+  val (pid, rc) = peerIdFromBase58(src)
+  if (lpIsErr(rc)) { return rc }
+  outPid = pid
+  pid.len
+}
+
+// ---- Multiaddr ------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun libp2p_multiaddr_validate_bin(src: &Bytes): U64 =
+  multiaddrValidateBin(src)
+
+@noabort(strict)
+export fun libp2p_multiaddr_decode_bin(src: &Bytes, outMa: &mut Multiaddr): U64 =
+  multiaddrDecodeBin(src, outMa)
+
+@noabort(strict)
+export fun libp2p_multiaddr_encode_bin(ma: &Multiaddr, dst: &mut Bytes, off: U64): U64 =
+  multiaddrEncodeBin(ma, dst, off)
+
+@noabort(strict)
+export fun libp2p_multiaddr_parse_text(text: &Bytes, outMa: &mut Multiaddr): U64 =
+  multiaddrParseText(text, outMa)
+
+@noabort(strict)
+export fun libp2p_multiaddr_format_text(ma: &Multiaddr, dst: &mut Bytes, off: U64): U64 =
+  multiaddrFormatText(ma, dst, off)
+
+// ---- Multistream-Select 1.0.0 ---------------------------------------------------------------
+
+@noabort(strict)
+export fun libp2p_ms_encode_msg(dst: &mut Bytes, off: U64, proto: &Bytes): U64 =
+  msEncodeMsg(dst, off, proto)
+
+@noabort(strict)
+export fun libp2p_ms_decode_msg(src: &Bytes, off: U64, outSpan: &mut Array<U64, 2>): U64 {
+  val (poff, plen, nextOff) = msDecodeMsg(src, off)
+  if (lpIsErr(poff)) { return poff }
+  outSpan[0] = poff
+  outSpan[1] = plen
+  nextOff
+}
+
+@noabort(strict)
+export fun libp2p_ms_init_dialer(st: &mut MultistreamState, optimistic: Bool): U64 {
+  msInitDialer(st, optimistic)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_ms_init_listener(st: &mut MultistreamState): U64 {
+  msInitListener(st)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_ms_add_proto(st: &mut MultistreamState, proto: &Bytes): U64 =
+  msAddProto(st, proto)
+
+@noabort(strict)
+export fun libp2p_ms_start(st: &mut MultistreamState, out: &mut Bytes, off: U64): U64 =
+  msStart(st, out, off)
+
+@noabort(strict)
+export fun libp2p_ms_feed(
+  st: &mut MultistreamState,
+  src: &Bytes,
+  off: U64,
+  out: &mut Bytes,
+  outOff: U64,
+  outWritten: &mut Array<U64, 1>
+): U64 {
+  val (nextSrc, nextOut) = msFeed(st, src, off, out, outOff)
+  outWritten[0] = nextOut
+  nextSrc
+}
+
+@noabort(strict)
+export fun libp2p_ms_is_done(st: &MultistreamState): Bool = msIsDone(st)
+
+// ---- Noise XX (Noise_XX_25519_ChaChaPoly_SHA256) --------------------------------------------
+
+@noabort(strict)
+export fun libp2p_noise_init(
+  st: &mut NoiseState,
+  role: U64,
+  idSeed: &Array<Secret<U8>, 32>,
+  staticPriv: &Array<Secret<U8>, 32>,
+  ephPriv: &Array<Secret<U8>, 32>
+): U64 {
+  noiseInit(st, role, idSeed, staticPriv, ephPriv)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_noise_write_msg(st: &mut NoiseState, out: &mut Bytes, off: U64): U64 =
+  noiseWriteMessage(st, out, off)
+
+@noabort(strict)
+export fun libp2p_noise_read_msg(st: &mut NoiseState, src: &Bytes, off: U64): U64 =
+  noiseReadMessage(st, src, off)
+
+@noabort(strict)
+export fun libp2p_noise_is_complete(st: &NoiseState): Bool =
+  noiseIsComplete(st)
+
+@noabort(strict)
+export fun libp2p_noise_encrypt_frame(st: &mut NoiseState, pt: &Bytes, out: &mut Bytes, off: U64): U64 =
+  noiseEncryptFrame(st, pt, out, off)
+
+@noabort(strict)
+export fun libp2p_noise_decrypt_frame(
+  st: &mut NoiseState,
+  src: &Bytes,
+  off: U64,
+  out: &mut Bytes,
+  outOff: U64,
+  outNextOff: &mut Array<U64, 1>
+): U64 {
+  val (ptLen, nextOff) = noiseDecryptFrame(st, src, off, out, outOff)
+  outNextOff[0] = nextOff
+  ptLen
+}
+
+// ---- Yamux v1.0.0 Stream Multiplexer --------------------------------------------------------
+
+@noabort(strict)
+export fun libp2p_yamux_header_encode(out: &mut Bytes, off: U64, h: &YamuxHeader): U64 =
+  yamuxEncodeHeader(out, off, h)
+
+@noabort(strict)
+export fun libp2p_yamux_header_decode(src: &Bytes, off: U64, outHdr: &mut YamuxHeader): U64 {
+  val (h, rc) = yamuxDecodeHeader(src, off)
+  if (lpIsErr(rc)) { return rc }
+  outHdr = h
+  rc
+}
+
+@noabort(strict)
+export fun libp2p_yamux_init(sess: &mut YamuxSession, isClient: Bool): U64 {
+  yamuxInit(sess, isClient)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_yamux_open_stream(
+  sess: &mut YamuxSession,
+  out: &mut Bytes,
+  off: U64,
+  outStreamId: &mut Array<U64, 1>
+): U64 {
+  val (sid, nextOff) = yamuxOpenStream(sess, out, off)
+  if (lpIsErr(sid)) { return sid }
+  outStreamId[0] = sid
+  nextOff
+}
+
+@noabort(strict)
+export fun libp2p_yamux_send_data(
+  sess: &mut YamuxSession,
+  streamId: U32,
+  payload: &Bytes,
+  fin: Bool,
+  out: &mut Bytes,
+  off: U64
+): U64 = yamuxSendData(sess, streamId, payload, fin, out, off)
+
+@noabort(strict)
+export fun libp2p_yamux_send_window_update(
+  sess: &mut YamuxSession,
+  streamId: U32,
+  delta: U64,
+  out: &mut Bytes,
+  off: U64
+): U64 = yamuxSendWindowUpdate(sess, streamId, delta, out, off)
+
+@noabort(strict)
+export fun libp2p_yamux_send_fin(sess: &mut YamuxSession, streamId: U32, out: &mut Bytes, off: U64): U64 =
+  yamuxSendFin(sess, streamId, out, off)
+
+@noabort(strict)
+export fun libp2p_yamux_send_rst(sess: &mut YamuxSession, streamId: U32, out: &mut Bytes, off: U64): U64 =
+  yamuxSendRst(sess, streamId, out, off)
+
+@noabort(strict)
+export fun libp2p_yamux_send_ping(sess: &mut YamuxSession, opaque: U32, isAck: Bool, out: &mut Bytes, off: U64): U64 =
+  yamuxSendPing(sess, opaque, isAck, out, off)
+
+@noabort(strict)
+export fun libp2p_yamux_send_go_away(sess: &mut YamuxSession, code: U32, out: &mut Bytes, off: U64): U64 =
+  yamuxSendGoAway(sess, code, out, off)
+
+@noabort(strict)
+export fun libp2p_yamux_recv_frame(sess: &mut YamuxSession, src: &Bytes, off: U64, ev: &mut YamuxEvent): U64 =
+  yamuxRecvFrame(sess, src, off, ev)
+
+// ---- QUIC-v1 Transport + X.509 libp2p Extension ---------------------------------------------
+
+@noabort(strict)
+export fun libp2p_quic_cert_build(
+  idSeed: &Array<Secret<U8>, 32>,
+  tlsSeed: &Array<Secret<U8>, 32>,
+  outDer: &mut Bytes,
+  off: U64
+): U64 = libp2pCertBuild(idSeed, tlsSeed, outDer, off)
+
+@noabort(strict)
+export fun libp2p_quic_cert_verify(certDer: &Bytes, outPeerId: &mut PeerId): U64 =
+  libp2pCertVerify(certDer, outPeerId)
+
+@noabort(strict)
+export fun libp2p_quic_init(
+  qt: &mut QuicTransport,
+  isClient: Bool,
+  dcid: &Bytes,
+  scid: &Bytes,
+  appAlg: U64
+): U64 = quicTransportInit(qt, isClient, dcid, scid, appAlg)
+
+@noabort(strict)
+export fun libp2p_quic_install_app_keys(
+  qt: &mut QuicTransport,
+  txSecret: &Array<Secret<U8>, 32>,
+  rxSecret: &Array<Secret<U8>, 32>,
+  peerCertDer: &Bytes
+): U64 = quicTransportInstallAppKeys(qt, txSecret, rxSecret, peerCertDer)
+
+@noabort(strict)
+export fun libp2p_quic_open_stream(qt: &mut QuicTransport): U64 =
+  quicTransportOpenStream(qt)
+
+@noabort(strict)
+export fun libp2p_quic_send_stream(
+  qt: &mut QuicTransport,
+  streamId: U64,
+  offset: U64,
+  payload: &Bytes,
+  fin: Bool,
+  outPkt: &mut Bytes
+): U64 = quicTransportSendStreamPacket(qt, streamId, offset, payload, fin, outPkt)
+
+@noabort(strict)
+export fun libp2p_quic_recv_packet(
+  qt: &mut QuicTransport,
+  pkt: &mut Bytes,
+  outPayload: &mut Bytes,
+  outRecs: &mut Slice<U64>,
+  outRanges: &mut Slice<U64>,
+  outStop: &mut Array<U64, 4>
+): U64 = quicTransportRecvPacket(qt, pkt, outPayload, outRecs, outRanges, outStop)
+
+// ---- Identify (/ipfs/id/1.0.0) --------------------------------------------------------------
+
+@noabort(strict)
+export fun libp2p_identify_decode(src: &Bytes, out: &mut IdentifyMsg): U64 =
+  identifyDecode(src, out)
+
+@noabort(strict)
+export fun libp2p_identify_encode(dst: &mut Bytes, buf: &Bytes, msg: &IdentifyMsg): U64 =
+  identifyEncode(dst, buf, msg)
+
+@noabort(strict)
+export fun libp2p_identify_decode_framed(src: &Bytes, out: &mut IdentifyMsg): U64 =
+  identifyDecodeFramed(src, out)
+
+@noabort(strict)
+export fun libp2p_identify_encode_framed(dst: &mut Bytes, buf: &Bytes, msg: &IdentifyMsg): U64 =
+  identifyEncodeFramed(dst, buf, msg)
+
+// ---- Ping (/ipfs/ping/1.0.0) ----------------------------------------------------------------
+
+@noabort(strict)
+export fun libp2p_ping_init_reset(st: &mut PingInitiator): U64 {
+  pingInitiatorReset(st)
+  PING_OK
+}
+
+@noabort(strict)
+export fun libp2p_ping_resp_reset(st: &mut PingResponder): U64 {
+  pingResponderReset(st)
+  PING_OK
+}
+
+@noabort(strict)
+export fun libp2p_ping_start(st: &mut PingInitiator, nonce: &Array<U8, 32>, nowNs: U64, out: &mut Bytes): U64 =
+  pingStart(st, nonce, nowNs, out)
+
+@noabort(strict)
+export fun libp2p_ping_on_echo(
+  st: &mut PingInitiator,
+  input: &Bytes,
+  nowNs: U64,
+  outConsumed: &mut Array<U64, 1>
+): U64 {
+  val (rc, consumed) = pingOnEcho(st, input, nowNs)
+  outConsumed[0] = consumed
+  rc
+}
+
+@noabort(strict)
+export fun libp2p_ping_respond(
+  st: &mut PingResponder,
+  input: &Bytes,
+  out: &mut Bytes,
+  outMeta: &mut Array<U64, 2>
+): U64 {
+  val (rc, consumed, written) = pingRespond(st, input, out)
+  outMeta[0] = consumed
+  outMeta[1] = written
+  rc
+}
+
+@noabort(strict)
+export fun libp2p_ping_avg_rtt_ns(st: &PingInitiator): U64 =
+  pingAvgRttNs(st)
+
+// ---- Kademlia DHT (/ipfs/kad/1.0.0) ---------------------------------------------------------
+
+@noabort(strict)
+export fun libp2p_kad_key_hash(out: &mut Array<U8, 32>, raw: &Bytes): U64 {
+  kadKeyHash(out, raw)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_kad_cpl(a: &Array<U8, 32>, b: &Array<U8, 32>): U64 =
+  kadCpl(a, b)
+
+@noabort(strict)
+export fun libp2p_kad_xor_cmp(target: &Array<U8, 32>, a: &Array<U8, 32>, b: &Array<U8, 32>): I32 =
+  kadXorCmp(target, a, b)
+
+@noabort(strict)
+export fun libp2p_kad_decode(src: &Bytes, out: &mut KadMessage): U64 =
+  kadDecode(src, out)
+
+@noabort(strict)
+export fun libp2p_kad_encode(dst: &mut Bytes, buf: &Bytes, msg: &KadMessage): U64 =
+  kadEncode(dst, buf, msg)
+
+@noabort(strict)
+export fun libp2p_kad_decode_framed(src: &Bytes, out: &mut KadMessage): U64 =
+  kadDecodeFramed(src, out)
+
+@noabort(strict)
+export fun libp2p_kad_encode_framed(dst: &mut Bytes, buf: &Bytes, msg: &KadMessage): U64 =
+  kadEncodeFramed(dst, buf, msg)
+
+@noabort(strict)
+export fun libp2p_kad_table_init(tbl: &mut KadTable, entries: &mut Slice<KadPeerEntry>, localPeerId: &Bytes): U64 {
+  kadTableInit(tbl, entries, localPeerId)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_kad_table_upsert(
+  tbl: &mut KadTable,
+  entries: &mut Slice<KadPeerEntry>,
+  peerId: &Bytes,
+  nowTick: U64,
+  outSlot: &mut Array<U64, 1>
+): U64 {
+  val (rc, slot) = kadTableUpsert(tbl, entries, peerId, nowTick)
+  outSlot[0] = slot
+  rc
+}
+
+@noabort(strict)
+export fun libp2p_kad_table_closest_k(
+  tbl: &KadTable,
+  entries: &Slice<KadPeerEntry>,
+  targetKey: &Array<U8, 32>,
+  outSlots: &mut Array<U16, 20>
+): U64 = kadTableClosestK(tbl, entries, targetKey, outSlots)
+
+@noabort(strict)
+export fun libp2p_kad_lookup_init(
+  lp: &mut KadLookup,
+  targetKey: &Array<U8, 32>,
+  tbl: &KadTable,
+  entries: &Slice<KadPeerEntry>
+): U64 {
+  kadLookupInit(lp, targetKey, tbl, entries)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_kad_lookup_next(lp: &mut KadLookup, outSlots: &mut Array<U16, 3>): U64 =
+  kadLookupNextQueries(lp, outSlots)
+
+@noabort(strict)
+export fun libp2p_kad_lookup_is_done(lp: &KadLookup): Bool =
+  kadLookupIsDone(lp)
+
+// ---- GossipSub v1.1 Peer Scoring ------------------------------------------------------------
+
+@noabort(strict)
+export fun libp2p_score_sat_add(a: I64, b: I64): I64 = scoreSatAdd(a, b)
+
+@noabort(strict)
+export fun libp2p_score_sat_sub(a: I64, b: I64): I64 = scoreSatSub(a, b)
+
+@noabort(strict)
+export fun libp2p_score_mul(a: I64, b: I64): I64 = scoreMul(a, b)
+
+@noabort(strict)
+export fun libp2p_score_decay(v: I64, decayFactor: I64, decayToZero: I64): I64 =
+  scoreDecay(v, decayFactor, decayToZero)
+
+@noabort(strict)
+export fun libp2p_score_compute(
+  st: &PeerScoreState,
+  pp: &PeerScoreParams,
+  topicParams: &Array<TopicScoreParams, 16>,
+  topicCount: U64
+): I64 = scoreCompute(st, pp, topicParams, topicCount)
+
+@noabort(strict)
+export fun libp2p_score_tick(
+  st: &mut PeerScoreState,
+  nowMs: U64,
+  pp: &PeerScoreParams,
+  topicParams: &Array<TopicScoreParams, 16>,
+  topicCount: U64
+): I64 = scoreDecayTick(st, nowMs, pp, topicParams, topicCount)
+
+// ---- GossipSub v1.1 & v1.2 (/meshsub/1.2.0) -------------------------------------------------
+
+@noabort(strict)
+export fun libp2p_gs_msg_id_default(out: &mut Array<U8, 32>, topic: &Bytes, payload: &Bytes): U64 {
+  gsDefaultMsgId(out, topic, payload)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_gs_decode_rpc(src: &Bytes, rpc: &mut GsRpc): U64 =
+  gsDecodeRpc(src, rpc)
+
+@noabort(strict)
+export fun libp2p_gs_encode_rpc(dst: &mut Bytes, buf: &Bytes, rpc: &GsRpc): U64 =
+  gsEncodeRpc(dst, buf, rpc)
+
+@noabort(strict)
+export fun libp2p_gs_decode_rpc_framed(src: &Bytes, maxBytes: U64, rpc: &mut GsRpc): U64 =
+  gsDecodeRpcFramed(src, maxBytes, rpc)
+
+@noabort(strict)
+export fun libp2p_gs_encode_rpc_framed(dst: &mut Bytes, buf: &Bytes, rpc: &GsRpc): U64 =
+  gsEncodeRpcFramed(dst, buf, rpc)
+
+@noabort(strict)
+export fun libp2p_gs_init(eng: &mut GsEngine, cfg: &GsConfig, seed: U64): U64 {
+  gsInit(eng, cfg, seed)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_gs_add_peer(eng: &mut GsEngine, peerIdx: U64, outbound: U8, isV12: U8): U64 =
+  gsAddPeer(eng, peerIdx, outbound, isV12)
+
+@noabort(strict)
+export fun libp2p_gs_remove_peer(eng: &mut GsEngine, peerIdx: U64): U64 {
+  gsRemovePeer(eng, peerIdx)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_gs_subscribe(eng: &mut GsEngine, name: &Bytes, nowMs: U64, ob: &mut GsOutbox): U64 =
+  gsSubscribe(eng, name, nowMs, ob)
+
+@noabort(strict)
+export fun libp2p_gs_unsubscribe(eng: &mut GsEngine, topicIdx: U64, ob: &mut GsOutbox): U64 {
+  gsUnsubscribe(eng, topicIdx, ob)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_gs_handle_rpc(
+  eng: &mut GsEngine,
+  peerIdx: U64,
+  src: &Bytes,
+  rpc: &GsRpc,
+  nowMs: U64,
+  ob: &mut GsOutbox
+): U64 = gsHandleRpc(eng, peerIdx, src, rpc, nowMs, ob)
+
+@noabort(strict)
+export fun libp2p_gs_publish(
+  eng: &mut GsEngine,
+  topicIdx: U64,
+  msgId: &Array<U8, 32>,
+  dataLen: U64,
+  nowMs: U64,
+  ob: &mut GsOutbox
+): U64 = gsPublish(eng, topicIdx, msgId, dataLen, nowMs, ob)
+
+@noabort(strict)
+export fun libp2p_gs_heartbeat(eng: &mut GsEngine, nowMs: U64, ob: &mut GsOutbox): U64 {
+  gsHeartbeat(eng, nowMs, ob)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_gs_peer_has_idontwant(eng: &GsEngine, peerIdx: U64, msgId: &Array<U8, 32>): Bool =
+  gsPeerHasIdontwant(eng, peerIdx, msgId)

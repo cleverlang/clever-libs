@@ -1,0 +1,955 @@
+package libp2p
+
+import crypto.{sha256CompressHw}
+import proto.{
+  ld64, rdVar, tagVal, tagLen, tagOk, tagField, tagWire, skipField,
+  varSize, tagPack, strOk, isError, err,
+  WT_VARINT, WT_LEN, MAX_LEN, MAX_DEPTH,
+  E_TRUNCATED, E_VARINT, E_TAG, E_UTF8, E_OUTPUT, E_TOO_LARGE
+}
+
+// /ipfs/kad/1.0.0 — Complete Kademlia DHT:
+//   1. @noabort(strict) hardware-accelerated SHA-256 over public bytes (shared with GossipSub)
+//   2. Full Protobuf Message / Record / Peer codec + unsigned-varint length-prefixed framing
+//   3. SHA-256 keyspace XOR distance metric + CPL (0..256)
+//   4. Bounded 256-bucket routing table (K=20) with LRU promotion & liveness eviction
+//   5. Closest-K query & iterative alpha=3 lookup state machine
+
+inline fun kadProtoId(): Bytes = b"/ipfs/kad/1.0.0"
+
+// ---- Shared @noabort(strict) SHA-256 (FIPS 180-4 over crypto.sha256CompressHw) --------------
+
+private const LIBP2P_H256: Array<U32, 8> = [
+  0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+  0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32
+]
+
+private fun lpAbsorb256(st: &mut Array<U32, 8>, p: &mut Array<U8, 64>, used: U64, m: &Bytes): U64 {
+  if (used >= 64u64) { return 0u64 }
+  var i = 0u64
+  var u = used
+  if (u > 0u64) {
+    val room = 64u64 - u
+    val take = if (m.len < room) { m.len } else { room }
+    for (j in 0u64 until take) {
+      if (u +% j < 64u64 && j < m.len) { p[u +% j] = m[j] }
+    }
+    u = u +% take
+    i = take
+    if (u < 64u64) { return u }
+    sha256CompressHw(st, p)
+    u = 0u64
+  }
+  if (i > m.len) { return 0u64 }
+  val whole = (m.len - i) / 64u64
+  for (k in 0u64 until whole) {
+    val at = i +% 64u64 *% k
+    if (at <= m.len && 64u64 <= m.len - at) {
+      sha256CompressHw(st, m.sub(at, 64u64))
+    }
+  }
+  val done = i +% 64u64 *% whole
+  if (done > m.len) { return 0u64 }
+  val rest = m.len - done
+  for (j in 0u64 until rest) {
+    if (j < 64u64 && done +% j < m.len) { p[j] = m[done +% j] }
+  }
+  rest
+}
+
+private fun lpPad256(st: &mut Array<U32, 8>, p: &mut Array<U8, 64>, used: U64, total: U64) {
+  if (used >= 64u64) { return }
+  p[used] = 0x80u8
+  for (j in used +% 1u64 until 64u64) { p[j] = 0u8 }
+  if (used >= 56u64) {
+    sha256CompressHw(st, p)
+    p.fill(0u8)
+  }
+  p.storeBe64(56u64, total << 3)
+  sha256CompressHw(st, p)
+}
+
+fun libp2pSha256(out: &mut Array<U8, 32>, msg: &Bytes) {
+  var st = LIBP2P_H256
+  var p: Array<U8, 64> = [0u8; 64]
+  val u = lpAbsorb256(st, p, 0u64, msg)
+  lpPad256(st, p, u, msg.len)
+  for (i in 0u64 until 8u64) { out.storeBe32(4u64 *% i, st[i]) }
+}
+
+fun libp2pSha256Two(out: &mut Array<U8, 32>, a: &Bytes, b: &Bytes) {
+  var st = LIBP2P_H256
+  var p: Array<U8, 64> = [0u8; 64]
+  val u = lpAbsorb256(st, p, 0u64, a)
+  val v = lpAbsorb256(st, p, u, b)
+  lpPad256(st, p, v, a.len +% b.len)
+  for (i in 0u64 until 8u64) { out.storeBe32(4u64 *% i, st[i]) }
+}
+
+// ---- Kademlia Protobuf Constants & Data Structures ------------------------------------------
+
+const KAD_PUT_VALUE: U32     = 0u32
+const KAD_GET_VALUE: U32     = 1u32
+const KAD_ADD_PROVIDER: U32  = 2u32
+const KAD_GET_PROVIDERS: U32 = 3u32
+const KAD_FIND_NODE: U32     = 4u32
+const KAD_PING: U32          = 5u32
+
+const KAD_CONN_NOT_CONNECTED: U32  = 0u32
+const KAD_CONN_CONNECTED: U32      = 1u32
+const KAD_CONN_CAN_CONNECT: U32    = 2u32
+const KAD_CONN_CANNOT_CONNECT: U32 = 3u32
+
+const KAD_MAX_MSG_BYTES: U64     = 65536u64
+const KAD_MAX_PEERS_PER_MSG: U64 = 20u64
+const KAD_MAX_ADDRS_PER_PEER: U64 = 8u64
+const KAD_E_CAP: U64             = 12u64
+const KAD_E_ENUM: U64            = 13u64
+
+const KAD_REC_HAS_KEY: U32   = 1u32 << 0
+const KAD_REC_HAS_VAL: U32   = 1u32 << 1
+const KAD_REC_HAS_TIME: U32  = 1u32 << 2
+
+const KAD_MSG_HAS_KEY: U32     = 1u32 << 0
+const KAD_MSG_HAS_RECORD: U32  = 1u32 << 1
+const KAD_MSG_HAS_CLUSTER: U32 = 1u32 << 2
+
+data KadRecord(
+  val present: U32,
+  val pad0: U32,
+  val key: U64,
+  val value: U64,
+  val timeReceived: U64
+)
+
+data KadPeer(
+  val connection: U32,
+  val addrCount: U32,
+  val id: U64,
+  val addrs: Array<U64, 8>
+)
+
+data KadMessage(
+  val msgType: U32,
+  val clusterLevelRaw: I32,
+  val present: U32,
+  val closerCount: U32,
+  val providerCount: U32,
+  val pad0: U32,
+  val key: U64,
+  val record: KadRecord,
+  val closerPeers: Array<KadPeer, 20>,
+  val providerPeers: Array<KadPeer, 20>
+)
+
+fun kadRecordZero(): KadRecord = KadRecord(0u32, 0u32, 0u64, 0u64, 0u64)
+fun kadPeerZero(): KadPeer = KadPeer(KAD_CONN_NOT_CONNECTED, 0u32, 0u64, [0u64; 8])
+
+fun kadMessageNew(): KadMessage = KadMessage(
+  KAD_PUT_VALUE, 0i32, 0u32, 0u32, 0u32, 0u32,
+  0u64, kadRecordZero(), [kadPeerZero(); 20], [kadPeerZero(); 20]
+)
+
+fun kadMessageReset(m: &mut KadMessage) {
+  m.msgType = KAD_PUT_VALUE
+  m.clusterLevelRaw = 0i32
+  m.present = 0u32
+  m.closerCount = 0u32
+  m.providerCount = 0u32
+  m.key = 0u64
+  m.record = kadRecordZero()
+  for (i in 0u64 until KAD_MAX_PEERS_PER_MSG) {
+    m.closerPeers[i] = kadPeerZero()
+    m.providerPeers[i] = kadPeerZero()
+  }
+}
+
+// ---- Kademlia Protobuf Decode ---------------------------------------------------------------
+
+private fun kadDecodeRecord(src: &Bytes, start: U64, end: U64, out: &mut KadRecord): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  out.present = 0u32
+  out.key = 0u64
+  out.value = 0u64
+  out.timeReceived = 0u64
+  var p = start
+  while (p < end) decreases (end - p) {
+    val w = ld64(src, p)
+    val t1 = w & 0xFFu64
+    val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
+    val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
+    if (tl == 0u64 || !tagOk(tag)) { return err(E_TAG, p) }
+    val q = p + (tl & 7u64)
+    if (q <= p || q > end) { return err(E_TRUNCATED, p) }
+    val field = tagField(tag)
+    val wt = tagWire(tag)
+    if ((field == 1u64 || field == 2u64 || field == 5u64) && wt == WT_LEN) {
+      val (n, np) = rdVar(src, q, ld64(src, q))
+      if (np == 0u64 || np -% q > 5u64) { return err(E_VARINT, q) }
+      if (np > end || n > end - np) { return err(E_TRUNCATED, q) }
+      val span = spanPack(np, n)
+      if (field == 1u64) {
+        out.key = span
+        out.present = out.present | KAD_REC_HAS_KEY
+      } else if (field == 2u64) {
+        out.value = span
+        out.present = out.present | KAD_REC_HAS_VAL
+      } else {
+        if (!strOk(src, np, n)) { return err(E_UTF8, np) }
+        out.timeReceived = span
+        out.present = out.present | KAD_REC_HAS_TIME
+      }
+      val nextP = np + n
+      if (nextP <= p || nextP > end) { return err(E_TRUNCATED, p) }
+      p = nextP
+    } else {
+      val np = skipField(src, q, end, tag, MAX_DEPTH)
+      if (isError(np)) { return np }
+      if (np <= p || np > end) { return err(E_TRUNCATED, p) }
+      p = np
+    }
+  }
+  p
+}
+
+private fun kadDecodePeer(src: &Bytes, start: U64, end: U64, out: &mut KadPeer): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  out.connection = KAD_CONN_NOT_CONNECTED
+  out.addrCount = 0u32
+  out.id = 0u64
+  for (i in 0u64 until KAD_MAX_ADDRS_PER_PEER) { out.addrs[i] = 0u64 }
+  var p = start
+  while (p < end) decreases (end - p) {
+    val w = ld64(src, p)
+    val t1 = w & 0xFFu64
+    val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
+    val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
+    if (tl == 0u64 || !tagOk(tag)) { return err(E_TAG, p) }
+    val q = p + (tl & 7u64)
+    if (q <= p || q > end) { return err(E_TRUNCATED, p) }
+    val field = tagField(tag)
+    val wt = tagWire(tag)
+    if ((field == 1u64 || field == 2u64) && wt == WT_LEN) {
+      val (n, np) = rdVar(src, q, ld64(src, q))
+      if (np == 0u64 || np -% q > 5u64) { return err(E_VARINT, q) }
+      if (np > end || n > end - np) { return err(E_TRUNCATED, q) }
+      val span = spanPack(np, n)
+      if (field == 1u64) {
+        out.id = span
+      } else {
+        val idx = out.addrCount.toU64()
+        if (idx >= KAD_MAX_ADDRS_PER_PEER) { return err(KAD_E_CAP, p) }
+        out.addrs[idx] = span
+        out.addrCount = out.addrCount +% 1u32
+      }
+      val nextP = np + n
+      if (nextP <= p || nextP > end) { return err(E_TRUNCATED, p) }
+      p = nextP
+    } else if (field == 3u64 && wt == WT_VARINT) {
+      val (v, np) = rdVar(src, q, ld64(src, q))
+      if (np == 0u64) { return err(E_VARINT, q) }
+      if (np <= p || np > end) { return err(E_TRUNCATED, q) }
+      if (v > 3u64) { return err(KAD_E_ENUM, q) }
+      out.connection = v.truncU32()
+      p = np
+    } else {
+      val np = skipField(src, q, end, tag, MAX_DEPTH)
+      if (isError(np)) { return np }
+      if (np <= p || np > end) { return err(E_TRUNCATED, p) }
+      p = np
+    }
+  }
+  p
+}
+
+fun kadDecodeRange(src: &Bytes, start: U64, end: U64, out: &mut KadMessage): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  if (end - start > KAD_MAX_MSG_BYTES) { return err(E_TOO_LARGE, start) }
+  kadMessageReset(out)
+
+  var p = start
+  while (p < end) decreases (end - p) {
+    val w = ld64(src, p)
+    val t1 = w & 0xFFu64
+    val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
+    val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
+    if (tl == 0u64 || !tagOk(tag)) { return err(E_TAG, p) }
+    val q = p + (tl & 7u64)
+    if (q <= p || q > end) { return err(E_TRUNCATED, p) }
+    val field = tagField(tag)
+    val wt = tagWire(tag)
+
+    if (field == 1u64 && wt == WT_VARINT) {
+      val (v, np) = rdVar(src, q, ld64(src, q))
+      if (np == 0u64) { return err(E_VARINT, q) }
+      if (np <= p || np > end) { return err(E_TRUNCATED, q) }
+      if (v > 5u64) { return err(KAD_E_ENUM, q) }
+      out.msgType = v.truncU32()
+      p = np
+    } else if (field == 10u64 && wt == WT_VARINT) {
+      val (v, np) = rdVar(src, q, ld64(src, q))
+      if (np == 0u64) { return err(E_VARINT, q) }
+      if (np <= p || np > end) { return err(E_TRUNCATED, q) }
+      out.clusterLevelRaw = v.truncU32().truncI32()
+      out.present = out.present | KAD_MSG_HAS_CLUSTER
+      p = np
+    } else if ((field == 2u64 || field == 3u64 || field == 8u64 || field == 9u64) && wt == WT_LEN) {
+      val (n, np) = rdVar(src, q, ld64(src, q))
+      if (np == 0u64 || np -% q > 5u64) { return err(E_VARINT, q) }
+      if (np > end || n > end - np) { return err(E_TRUNCATED, q) }
+      if (field == 2u64) {
+        out.key = spanPack(np, n)
+        out.present = out.present | KAD_MSG_HAS_KEY
+      } else if (field == 3u64) {
+        var rec = kadRecordZero()
+        val r = kadDecodeRecord(src, np, np + n, rec)
+        if (isError(r)) { return r }
+        out.record = rec
+        out.present = out.present | KAD_MSG_HAS_RECORD
+      } else if (field == 8u64) {
+        val idx = out.closerCount.toU64()
+        if (idx >= KAD_MAX_PEERS_PER_MSG) { return err(KAD_E_CAP, p) }
+        var peer = kadPeerZero()
+        val r = kadDecodePeer(src, np, np + n, peer)
+        if (isError(r)) { return r }
+        out.closerPeers[idx] = peer
+        out.closerCount = out.closerCount +% 1u32
+      } else {
+        val idx = out.providerCount.toU64()
+        if (idx >= KAD_MAX_PEERS_PER_MSG) { return err(KAD_E_CAP, p) }
+        var peer = kadPeerZero()
+        val r = kadDecodePeer(src, np, np + n, peer)
+        if (isError(r)) { return r }
+        out.providerPeers[idx] = peer
+        out.providerCount = out.providerCount +% 1u32
+      }
+      val nextP = np + n
+      if (nextP <= p || nextP > end) { return err(E_TRUNCATED, p) }
+      p = nextP
+    } else {
+      val np = skipField(src, q, end, tag, MAX_DEPTH)
+      if (isError(np)) { return np }
+      if (np <= p || np > end) { return err(E_TRUNCATED, p) }
+      p = np
+    }
+  }
+  p
+}
+
+fun kadDecode(src: &Bytes, out: &mut KadMessage): U64 =
+  kadDecodeRange(src, 0u64, src.len, out)
+
+// ---- Kademlia Protobuf Encode ---------------------------------------------------------------
+
+private fun kadEncodePeerBack(dst: &mut Bytes, o0: U64, field: U64, buf: &Bytes, peer: &KadPeer): U64 {
+  if (isError(o0)) { return o0 }
+  val ac = peer.addrCount.toU64()
+  if (ac > KAD_MAX_ADDRS_PER_PEER) { return err(KAD_E_CAP, 0u64) }
+  var o = o0
+  if (peer.connection != KAD_CONN_NOT_CONNECTED) {
+    o = pbPutVarBack(dst, o, peer.connection.toU64())
+    o = pbPutTagBack(dst, o, 3u64, WT_VARINT)
+  }
+  for (i in 0u64 until ac) {
+    val idx = (ac - 1u64) - i
+    if (idx < KAD_MAX_ADDRS_PER_PEER) {
+      o = pbPutLenFieldBack(dst, o, 2u64, buf, peer.addrs[idx])
+    }
+  }
+  if (spanLen(peer.id) > 0u64) {
+    o = pbPutLenFieldBack(dst, o, 1u64, buf, peer.id)
+  }
+  if (isError(o) || o > o0) { return if (isError(o)) { o } else { err(E_OUTPUT, 0u64) } }
+  val subLen = o0 - o
+  o = pbPutVarBack(dst, o, subLen)
+  pbPutTagBack(dst, o, field, WT_LEN)
+}
+
+private fun kadEncodeRecordBack(dst: &mut Bytes, o0: U64, buf: &Bytes, rec: &KadRecord): U64 {
+  if (isError(o0)) { return o0 }
+  var o = o0
+  if ((rec.present & KAD_REC_HAS_TIME) != 0u32) {
+    o = pbPutLenFieldBack(dst, o, 5u64, buf, rec.timeReceived)
+  }
+  if ((rec.present & KAD_REC_HAS_VAL) != 0u32) {
+    o = pbPutLenFieldBack(dst, o, 2u64, buf, rec.value)
+  }
+  if ((rec.present & KAD_REC_HAS_KEY) != 0u32) {
+    o = pbPutLenFieldBack(dst, o, 1u64, buf, rec.key)
+  }
+  if (isError(o) || o > o0) { return if (isError(o)) { o } else { err(E_OUTPUT, 0u64) } }
+  val subLen = o0 - o
+  o = pbPutVarBack(dst, o, subLen)
+  pbPutTagBack(dst, o, 3u64, WT_LEN)
+}
+
+fun kadEncodeBack(dst: &mut Bytes, o0: U64, buf: &Bytes, msg: &KadMessage): U64 {
+  val cc = msg.closerCount.toU64()
+  val pc = msg.providerCount.toU64()
+  if (cc > KAD_MAX_PEERS_PER_MSG || pc > KAD_MAX_PEERS_PER_MSG) { return err(KAD_E_CAP, 0u64) }
+  var o = o0
+  if ((msg.present & KAD_MSG_HAS_CLUSTER) != 0u32) {
+    // Sign-extend int32 to 64 bits for protobuf varint encoding
+    val v = msg.clusterLevelRaw.toI64().truncU64()
+    o = pbPutVarBack(dst, o, v)
+    o = pbPutTagBack(dst, o, 10u64, WT_VARINT)
+  }
+  for (i in 0u64 until pc) {
+    val idx = (pc - 1u64) - i
+    if (idx < KAD_MAX_PEERS_PER_MSG) {
+      o = kadEncodePeerBack(dst, o, 9u64, buf, msg.providerPeers[idx])
+    }
+  }
+  for (i in 0u64 until cc) {
+    val idx = (cc - 1u64) - i
+    if (idx < KAD_MAX_PEERS_PER_MSG) {
+      o = kadEncodePeerBack(dst, o, 8u64, buf, msg.closerPeers[idx])
+    }
+  }
+  if ((msg.present & KAD_MSG_HAS_RECORD) != 0u32) {
+    o = kadEncodeRecordBack(dst, o, buf, msg.record)
+  }
+  if ((msg.present & KAD_MSG_HAS_KEY) != 0u32) {
+    o = pbPutLenFieldBack(dst, o, 2u64, buf, msg.key)
+  }
+  if (msg.msgType != KAD_PUT_VALUE) {
+    o = pbPutVarBack(dst, o, msg.msgType.toU64())
+    o = pbPutTagBack(dst, o, 1u64, WT_VARINT)
+  }
+  o
+}
+
+fun kadEncode(dst: &mut Bytes, buf: &Bytes, msg: &KadMessage): U64 {
+  if (dst.len > MAX_LEN || buf.len > MAX_LEN) { return err(E_TOO_LARGE, 0u64) }
+  val start = kadEncodeBack(dst, dst.len, buf, msg)
+  pbFinishForward(dst, start)
+}
+
+fun kadEncodeFramed(dst: &mut Bytes, buf: &Bytes, msg: &KadMessage): U64 {
+  if (dst.len > MAX_LEN || buf.len > MAX_LEN) { return err(E_TOO_LARGE, 0u64) }
+  val bodyStart = kadEncodeBack(dst, dst.len, buf, msg)
+  if (isError(bodyStart)) { return bodyStart }
+  if (bodyStart > dst.len) { return err(E_OUTPUT, 0u64) }
+  val bodyLen = dst.len - bodyStart
+  if (bodyLen > KAD_MAX_MSG_BYTES) { return err(KAD_E_CAP, 0u64) }
+  val frameStart = pbPutVarBack(dst, bodyStart, bodyLen)
+  pbFinishForward(dst, frameStart)
+}
+
+fun kadDecodeFramed(src: &Bytes, out: &mut KadMessage): U64 {
+  if (src.len == 0u64) { return err(E_TRUNCATED, 0u64) }
+  if (src.len > MAX_LEN) { return err(E_TOO_LARGE, 0u64) }
+  val (bodyLen, hdrLen) = rdVar(src, 0u64, ld64(src, 0u64))
+  if (hdrLen == 0u64 || hdrLen > 5u64) { return err(E_VARINT, 0u64) }
+  if (hdrLen > src.len) { return err(E_TRUNCATED, 0u64) }
+  if (varSize(bodyLen) != hdrLen) { return err(E_VARINT, 0u64) }
+  if (bodyLen > KAD_MAX_MSG_BYTES) { return err(KAD_E_CAP, 0u64) }
+  if (bodyLen > src.len - hdrLen) { return err(E_TRUNCATED, hdrLen) }
+  val end = hdrLen + bodyLen
+  val r = kadDecodeRange(src, hdrLen, end, out)
+  if (isError(r)) { return r }
+  end
+}
+
+// ---- Keyspace XOR Metric & Common Prefix Length (CPL) ---------------------------------------
+
+// Kademlia keyspace ID = SHA-256(raw peerId or key bytes).
+fun kadKeyHash(out: &mut Array<U8, 32>, raw: &Bytes) {
+  libp2pSha256(out, raw)
+}
+
+// out = a XOR b (256-bit big-endian distance).
+fun kadXorDist(out: &mut Array<U8, 32>, a: &Array<U8, 32>, b: &Array<U8, 32>) {
+  for (i in 0u64 until 32u64) {
+    out[i] = a[i] ^ b[i]
+  }
+}
+
+// Compare XOR distance to `target`:
+// returns -1 if (target^a) < (target^b), 0 if equal, +1 if (target^a) > (target^b).
+fun kadXorCmp(target: &Array<U8, 32>, a: &Array<U8, 32>, b: &Array<U8, 32>): I32 {
+  for (i in 0u64 until 32u64) {
+    val da = target[i] ^ a[i]
+    val db = target[i] ^ b[i]
+    if (da < db) { return -1i32 }
+    if (da > db) { return 1i32 }
+  }
+  0i32
+}
+
+// Leading zero bits of one byte (0..8). Pure expression suitable for `clever prove`.
+inline fun kadByteClz(b: U8): U64 =
+  if ((b & 0x80u8) != 0u8) { 0u64 }
+  else if ((b & 0x40u8) != 0u8) { 1u64 }
+  else if ((b & 0x20u8) != 0u8) { 2u64 }
+  else if ((b & 0x10u8) != 0u8) { 3u64 }
+  else if ((b & 0x08u8) != 0u8) { 4u64 }
+  else if ((b & 0x04u8) != 0u8) { 5u64 }
+  else if ((b & 0x02u8) != 0u8) { 6u64 }
+  else if ((b & 0x01u8) != 0u8) { 7u64 }
+  else { 8u64 }
+
+// Common Prefix Length (0..256): count of leading equal bits of 256-bit keys `a` and `b`.
+// Returns 256 iff a == b.
+fun kadCpl(a: &Array<U8, 32>, b: &Array<U8, 32>): U64 {
+  for (i in 0u64 until 32u64) {
+    val d = a[i] ^ b[i]
+    if (d != 0u8) {
+      return i *% 8u64 +% kadByteClz(d)
+    }
+  }
+  256u64
+}
+
+// Bucket index in 0..255 (clamps 256 -> 255).
+inline fun kadBucketOfCpl(cpl: U64): U64 = if (cpl >= 256u64) { 255u64 } else { cpl }
+
+fun kadKeysEqual(a: &Array<U8, 32>, b: &Array<U8, 32>): Bool {
+  var diff = 0u8
+  for (i in 0u64 until 32u64) { diff = diff | (a[i] ^ b[i]) }
+  diff == 0u8
+}
+
+// ---- Bounded Routing Table (256 k-buckets, K=20, LRU + Liveness Eviction) -------------------
+
+const KAD_K: U64           = 20u64
+const KAD_NUM_BUCKETS: U64 = 256u64
+const KAD_NO_IDX: U16      = 0xFFFFu16
+const KAD_MAX_PEER_ID: U64 = 64u64
+
+const KAD_UPSERT_SELF: U64        = 0u64
+const KAD_UPSERT_INSERTED: U64    = 1u64
+const KAD_UPSERT_UPDATED: U64     = 2u64
+const KAD_UPSERT_EVICTED: U64     = 3u64
+const KAD_UPSERT_BUCKET_FULL: U64 = 4u64
+const KAD_UPSERT_NO_SPACE: U64    = 5u64
+const KAD_UPSERT_BAD_PEER: U64    = 6u64
+
+// One routing-table peer slot stored in a caller-owned Slice<KadPeerEntry>.
+// Doubly-linked inside its k-bucket: head = least-recently-seen (LRU), tail = most-recently-seen (MRU).
+data KadPeerEntry(
+  val used: U8,
+  val alive: U8,
+  val peerIdLen: U8,
+  val bucket: U8,
+  val prev: U16,
+  val next: U16,
+  val lastSeenTick: U64,
+  val keyHash: Array<U8, 32>,
+  val peerId: Array<U8, 64>
+)
+
+// Compact 256-bucket routing table metadata (~1.3 KiB, stack-safe).
+data KadTable(
+  val totalPeers: U32,
+  val pad0: U32,
+  val localKey: Array<U8, 32>,
+  val bucketLen: Array<U8, 256>,
+  val bucketHead: Array<U16, 256>,
+  val bucketTail: Array<U16, 256>
+)
+
+fun kadPeerEntryZero(): KadPeerEntry = KadPeerEntry(
+  0u8, 0u8, 0u8, 0u8, KAD_NO_IDX, KAD_NO_IDX, 0u64, [0u8; 32], [0u8; 64]
+)
+
+fun kadTableNew(): KadTable = KadTable(
+  0u32, 0u32, [0u8; 32], [0u8; 256], [KAD_NO_IDX; 256], [KAD_NO_IDX; 256]
+)
+
+fun kadTableInit(tbl: &mut KadTable, entries: &mut Slice<KadPeerEntry>, localPeerId: &Bytes) {
+  tbl.totalPeers = 0u32
+  var lk: Array<U8, 32> = [0u8; 32]
+  kadKeyHash(lk, localPeerId)
+  tbl.localKey = lk
+  for (b in 0u64 until KAD_NUM_BUCKETS) {
+    tbl.bucketLen[b] = 0u8
+    tbl.bucketHead[b] = KAD_NO_IDX
+    tbl.bucketTail[b] = KAD_NO_IDX
+  }
+  val cap = if (entries.len > 65534u64) { 65534u64 } else { entries.len }
+  for (i in 0u64 until cap) {
+    entries[i] = kadPeerEntryZero()
+  }
+}
+
+private fun kadBucketUnlink(tbl: &mut KadTable, entries: &mut Slice<KadPeerEntry>, b: U64, slot: U64) {
+  if (b >= KAD_NUM_BUCKETS || slot >= entries.len) { return }
+  val prev = entries[slot].prev
+  val next = entries[slot].next
+  if (prev != KAD_NO_IDX && prev.toU64() < entries.len) {
+    entries[prev.toU64()].next = next
+  } else {
+    tbl.bucketHead[b] = next
+  }
+  if (next != KAD_NO_IDX && next.toU64() < entries.len) {
+    entries[next.toU64()].prev = prev
+  } else {
+    tbl.bucketTail[b] = prev
+  }
+  entries[slot].prev = KAD_NO_IDX
+  entries[slot].next = KAD_NO_IDX
+  if (tbl.bucketLen[b] > 0u8) {
+    tbl.bucketLen[b] = tbl.bucketLen[b] -% 1u8
+  }
+}
+
+private fun kadBucketPushTail(tbl: &mut KadTable, entries: &mut Slice<KadPeerEntry>, b: U64, slot: U64) {
+  if (b >= KAD_NUM_BUCKETS || slot >= entries.len || slot >= 65535u64) { return }
+  val slot16 = slot.truncU16()
+  val tail = tbl.bucketTail[b]
+  entries[slot].prev = tail
+  entries[slot].next = KAD_NO_IDX
+  entries[slot].bucket = b.truncU8()
+  if (tail != KAD_NO_IDX && tail.toU64() < entries.len) {
+    entries[tail.toU64()].next = slot16
+  } else {
+    tbl.bucketHead[b] = slot16
+  }
+  tbl.bucketTail[b] = slot16
+  tbl.bucketLen[b] = tbl.bucketLen[b] +% 1u8
+}
+
+// Find peer in bucket by 256-bit keyHash; returns slot index or KAD_NO_IDX.toU64().
+fun kadTableFindInBucket(tbl: &KadTable, entries: &Slice<KadPeerEntry>, b: U64, keyHash: &Array<U8, 32>): U64 {
+  if (b >= KAD_NUM_BUCKETS) { return KAD_NO_IDX.toU64() }
+  var cur = tbl.bucketHead[b]
+  // Bounded traversal <= KAD_K steps (provably terminating even if corrupted)
+  for (step in 0u64 until KAD_K) {
+    if (cur == KAD_NO_IDX) { break }
+    val idx = cur.toU64()
+    if (idx >= entries.len) { break }
+    if (entries[idx].used != 0u8 && kadKeysEqual(entries[idx].keyHash, keyHash)) {
+      return idx
+    }
+    cur = entries[idx].next
+  }
+  KAD_NO_IDX.toU64()
+}
+
+private fun kadWriteEntry(e: &mut KadPeerEntry, peerId: &Bytes, keyHash: &Array<U8, 32>, b: U64, nowTick: U64) {
+  e.used = 1u8
+  e.alive = 1u8
+  e.bucket = b.truncU8()
+  e.lastSeenTick = nowTick
+  e.keyHash = [
+    keyHash[0], keyHash[1], keyHash[2], keyHash[3], keyHash[4], keyHash[5], keyHash[6], keyHash[7],
+    keyHash[8], keyHash[9], keyHash[10], keyHash[11], keyHash[12], keyHash[13], keyHash[14], keyHash[15],
+    keyHash[16], keyHash[17], keyHash[18], keyHash[19], keyHash[20], keyHash[21], keyHash[22], keyHash[23],
+    keyHash[24], keyHash[25], keyHash[26], keyHash[27], keyHash[28], keyHash[29], keyHash[30], keyHash[31]
+  ]
+  val plen = if (peerId.len > KAD_MAX_PEER_ID) { KAD_MAX_PEER_ID } else { peerId.len }
+  e.peerIdLen = plen.truncU8()
+  for (i in 0u64 until KAD_MAX_PEER_ID) {
+    e.peerId[i] = if (i < plen) { peerId[i] } else { 0u8 }
+  }
+}
+
+// Insert or refresh a peer in the routing table.
+// Returns `(status, slot)`:
+// - `KAD_UPSERT_UPDATED` / `KAD_UPSERT_INSERTED` / `KAD_UPSERT_EVICTED`: `slot` is the peer's entry index
+// - `KAD_UPSERT_BUCKET_FULL`: bucket has K live peers; `slot` is the LRU head candidate to ping
+fun kadTableUpsert(
+  tbl: &mut KadTable,
+  entries: &mut Slice<KadPeerEntry>,
+  peerId: &Bytes,
+  nowTick: U64
+): (U64, U64) {
+  if (peerId.len == 0u64 || peerId.len > KAD_MAX_PEER_ID) { return (KAD_UPSERT_BAD_PEER, KAD_NO_IDX.toU64()) }
+  var kh: Array<U8, 32> = [0u8; 32]
+  kadKeyHash(kh, peerId)
+  val cpl = kadCpl(tbl.localKey, kh)
+  if (cpl >= 256u64) { return (KAD_UPSERT_SELF, KAD_NO_IDX.toU64()) }
+  val b = kadBucketOfCpl(cpl)
+
+  // 1. Existing peer in bucket -> promote to MRU tail
+  val existing = kadTableFindInBucket(tbl, entries, b, kh)
+  if (existing != KAD_NO_IDX.toU64() && existing < entries.len) {
+    entries[existing].alive = 1u8
+    entries[existing].lastSeenTick = nowTick
+    kadBucketUnlink(tbl, entries, b, existing)
+    kadBucketPushTail(tbl, entries, b, existing)
+    return (KAD_UPSERT_UPDATED, existing)
+  }
+
+  // 2. Bucket full (K=20) -> check LRU head for dead eviction
+  if (tbl.bucketLen[b].toU64() >= KAD_K) {
+    val head = tbl.bucketHead[b]
+    if (head != KAD_NO_IDX && head.toU64() < entries.len) {
+      val hIdx = head.toU64()
+      if (entries[hIdx].alive == 0u8) {
+        // Evict dead LRU peer and reuse its slot at MRU tail
+        kadBucketUnlink(tbl, entries, b, hIdx)
+        kadWriteEntry(entries[hIdx], peerId, kh, b, nowTick)
+        kadBucketPushTail(tbl, entries, b, hIdx)
+        return (KAD_UPSERT_EVICTED, hIdx)
+      }
+      return (KAD_UPSERT_BUCKET_FULL, hIdx)
+    }
+    return (KAD_UPSERT_BUCKET_FULL, KAD_NO_IDX.toU64())
+  }
+
+  // 3. Allocate a free slot from entries
+  val cap = if (entries.len > 65534u64) { 65534u64 } else { entries.len }
+  var freeSlot = KAD_NO_IDX.toU64()
+  for (i in 0u64 until cap) {
+    if (entries[i].used == 0u8) {
+      freeSlot = i
+      break
+    }
+  }
+  if (freeSlot == KAD_NO_IDX.toU64() || freeSlot >= entries.len) {
+    return (KAD_UPSERT_NO_SPACE, KAD_NO_IDX.toU64())
+  }
+  kadWriteEntry(entries[freeSlot], peerId, kh, b, nowTick)
+  kadBucketPushTail(tbl, entries, b, freeSlot)
+  tbl.totalPeers = tbl.totalPeers +% 1u32
+  (KAD_UPSERT_INSERTED, freeSlot)
+}
+
+fun kadTableMarkDead(entries: &mut Slice<KadPeerEntry>, slot: U64) {
+  if (slot < entries.len && entries[slot].used != 0u8) {
+    entries[slot].alive = 0u8
+  }
+}
+
+fun kadTableRemove(tbl: &mut KadTable, entries: &mut Slice<KadPeerEntry>, slot: U64) {
+  if (slot >= entries.len || entries[slot].used == 0u8) { return }
+  val b = entries[slot].bucket.toU64()
+  kadBucketUnlink(tbl, entries, b, slot)
+  entries[slot] = kadPeerEntryZero()
+  if (tbl.totalPeers > 0u32) { tbl.totalPeers = tbl.totalPeers -% 1u32 }
+}
+
+// Find up to K=20 closest active peers to `targetKey` (sorted ascending by XOR distance).
+// Writes entry slot indices into `outSlots[0 .. count)` and returns `count`.
+fun kadTableClosestK(
+  tbl: &KadTable,
+  entries: &Slice<KadPeerEntry>,
+  targetKey: &Array<U8, 32>,
+  outSlots: &mut Array<U16, 20>
+): U64 {
+  for (i in 0u64 until KAD_K) { outSlots[i] = KAD_NO_IDX }
+  var count = 0u64
+  val cap = if (entries.len > 65534u64) { 65534u64 } else { entries.len }
+  for (i in 0u64 until cap) {
+    if (entries[i].used != 0u8) {
+      // Find insertion position in outSlots[0 .. count)
+      var pos = count
+      for (j in 0u64 until count) {
+        if (j < KAD_K) {
+          val curSlot = outSlots[j].toU64()
+          if (curSlot < entries.len && kadXorCmp(targetKey, entries[i].keyHash, entries[curSlot].keyHash) < 0i32) {
+            pos = j
+            break
+          }
+        }
+      }
+      if (pos < KAD_K) {
+        val newCount = if (count < KAD_K) { count +% 1u64 } else { KAD_K }
+        // Shift right from newCount-1 down to pos+1
+        if (newCount > pos +% 1u64) {
+          val shifts = newCount - 1u64 - pos
+          for (s in 0u64 until shifts) {
+            val dstIdx = (newCount - 1u64) - s
+            if (dstIdx > 0u64 && dstIdx < KAD_K) {
+              outSlots[dstIdx] = outSlots[dstIdx - 1u64]
+            }
+          }
+        }
+        outSlots[pos] = i.truncU16()
+        count = newCount
+      }
+    }
+  }
+  count
+}
+
+// ---- Iterative Lookup State Machine (alpha=3, K=20) -----------------------------------------
+
+const KAD_ALPHA: U64      = 3u64
+const KAD_LOOKUP_CAP: U64 = 64u64
+
+const KAD_LP_EMPTY: U8     = 0u8
+const KAD_LP_UNQUERIED: U8 = 1u8
+const KAD_LP_IN_FLIGHT: U8 = 2u8
+const KAD_LP_REPLIED: U8   = 3u8
+const KAD_LP_FAILED: U8    = 4u8
+
+data KadLookupPeer(
+  val status: U8,
+  val peerIdLen: U8,
+  val pad0: U16,
+  val pad1: U32,
+  val keyHash: Array<U8, 32>,
+  val peerId: Array<U8, 64>
+)
+
+data KadLookup(
+  val count: U32,
+  val inFlight: U32,
+  val alpha: U32,
+  val k: U32,
+  val targetKey: Array<U8, 32>,
+  val peers: Array<KadLookupPeer, 64>
+)
+
+fun kadLookupPeerZero(): KadLookupPeer = KadLookupPeer(
+  KAD_LP_EMPTY, 0u8, 0u16, 0u32, [0u8; 32], [0u8; 64]
+)
+
+fun kadLookupNew(): KadLookup = KadLookup(
+  0u32, 0u32, KAD_ALPHA.truncU32(), KAD_K.truncU32(), [0u8; 32], [kadLookupPeerZero(); 64]
+)
+
+// Insert a candidate peer into the XOR-sorted shortlist. Returns 1 if inserted, 0 if duplicate/not closer.
+fun kadLookupAddCandidate(lp: &mut KadLookup, peerId: &Bytes): U64 {
+  if (peerId.len == 0u64 || peerId.len > KAD_MAX_PEER_ID) { return 0u64 }
+  var kh: Array<U8, 32> = [0u8; 32]
+  kadKeyHash(kh, peerId)
+  val curCount = if (lp.count.toU64() > KAD_LOOKUP_CAP) { KAD_LOOKUP_CAP } else { lp.count.toU64() }
+
+  // Deduplicate by keyHash
+  for (i in 0u64 until curCount) {
+    if (i < KAD_LOOKUP_CAP && kadKeysEqual(lp.peers[i].keyHash, kh)) { return 0u64 }
+  }
+
+  // Find sorted insertion point by XOR distance to targetKey
+  var pos = curCount
+  for (i in 0u64 until curCount) {
+    if (i < KAD_LOOKUP_CAP && kadXorCmp(lp.targetKey, kh, lp.peers[i].keyHash) < 0i32) {
+      pos = i
+      break
+    }
+  }
+  if (pos >= KAD_LOOKUP_CAP) { return 0u64 }
+
+  val newCount = if (curCount < KAD_LOOKUP_CAP) { curCount +% 1u64 } else { KAD_LOOKUP_CAP }
+  // If dropping the tail slot and it was IN_FLIGHT, decrement inFlight safely
+  if (curCount == KAD_LOOKUP_CAP && lp.peers[KAD_LOOKUP_CAP - 1u64].status == KAD_LP_IN_FLIGHT) {
+    if (lp.inFlight > 0u32) { lp.inFlight = lp.inFlight -% 1u32 }
+  }
+  if (newCount > pos +% 1u64) {
+    val shifts = newCount - 1u64 - pos
+    for (s in 0u64 until shifts) {
+      val dstIdx = (newCount - 1u64) - s
+      if (dstIdx > 0u64 && dstIdx < KAD_LOOKUP_CAP) {
+        lp.peers[dstIdx] = lp.peers[dstIdx - 1u64]
+      }
+    }
+  }
+  var pid: Array<U8, 64> = [0u8; 64]
+  for (j in 0u64 until KAD_MAX_PEER_ID) {
+    pid[j] = if (j < peerId.len) { peerId[j] } else { 0u8 }
+  }
+  lp.peers[pos] = KadLookupPeer(KAD_LP_UNQUERIED, peerId.len.truncU8(), 0u16, 0u32, kh, pid)
+  lp.count = newCount.truncU32()
+  1u64
+}
+
+// Initialize lookup for `targetKey` seeded with closest-K peers from routing table.
+fun kadLookupInit(
+  lp: &mut KadLookup,
+  targetKey: &Array<U8, 32>,
+  tbl: &KadTable,
+  entries: &Slice<KadPeerEntry>
+) {
+  lp.count = 0u32
+  lp.inFlight = 0u32
+  lp.alpha = KAD_ALPHA.truncU32()
+  lp.k = KAD_K.truncU32()
+  for (i in 0u64 until 32u64) { lp.targetKey[i] = targetKey[i] }
+  for (i in 0u64 until KAD_LOOKUP_CAP) { lp.peers[i] = kadLookupPeerZero() }
+
+  var closest: Array<U16, 20> = [KAD_NO_IDX; 20]
+  val n = kadTableClosestK(tbl, entries, targetKey, closest)
+  for (i in 0u64 until n) {
+    if (i < KAD_K) {
+      val s = closest[i].toU64()
+      if (s < entries.len && entries[s].used != 0u8) {
+        val plen = entries[s].peerIdLen.toU64()
+        if (plen > 0u64 && plen <= KAD_MAX_PEER_ID) {
+          kadLookupAddCandidate(lp, entries[s].peerId.sub(0u64, plen))
+        }
+      }
+    }
+  }
+}
+
+// Pick up to `alpha - inFlight` closest UNQUERIED peers (within top-K active) to query next.
+// Marks chosen peers IN_FLIGHT, writes shortlist indices into `outSlots`, returns count selected.
+fun kadLookupNextQueries(lp: &mut KadLookup, outSlots: &mut Array<U16, 3>): U64 {
+  for (i in 0u64 until KAD_ALPHA) { outSlots[i] = KAD_NO_IDX }
+  val alpha = if (lp.alpha.toU64() > KAD_ALPHA) { KAD_ALPHA } else { lp.alpha.toU64() }
+  val curFlight = lp.inFlight.toU64()
+  if (curFlight >= alpha) { return 0u64 }
+  val budget = alpha - curFlight
+  val curCount = if (lp.count.toU64() > KAD_LOOKUP_CAP) { KAD_LOOKUP_CAP } else { lp.count.toU64() }
+  val kLim = if (lp.k.toU64() > KAD_K) { KAD_K } else { lp.k.toU64() }
+
+  var picked = 0u64
+  var activeSeen = 0u64
+  for (i in 0u64 until curCount) {
+    if (picked >= budget || activeSeen >= kLim || i >= KAD_LOOKUP_CAP) { break }
+    val st = lp.peers[i].status
+    if (st != KAD_LP_FAILED && st != KAD_LP_EMPTY) {
+      activeSeen = activeSeen +% 1u64
+      if (st == KAD_LP_UNQUERIED && picked < KAD_ALPHA) {
+        lp.peers[i].status = KAD_LP_IN_FLIGHT
+        lp.inFlight = lp.inFlight +% 1u32
+        outSlots[picked] = i.truncU16()
+        picked = picked +% 1u64
+      }
+    }
+  }
+  picked
+}
+
+fun kadLookupOnReply(lp: &mut KadLookup, slot: U64) {
+  if (slot >= KAD_LOOKUP_CAP) { return }
+  if (lp.peers[slot].status == KAD_LP_IN_FLIGHT) {
+    lp.peers[slot].status = KAD_LP_REPLIED
+    if (lp.inFlight > 0u32) { lp.inFlight = lp.inFlight -% 1u32 }
+  }
+}
+
+fun kadLookupOnFailure(lp: &mut KadLookup, slot: U64) {
+  if (slot >= KAD_LOOKUP_CAP) { return }
+  if (lp.peers[slot].status == KAD_LP_IN_FLIGHT) {
+    lp.peers[slot].status = KAD_LP_FAILED
+    if (lp.inFlight > 0u32) { lp.inFlight = lp.inFlight -% 1u32 }
+  }
+}
+
+// Lookup terminates when no queries are in flight and all top-K non-failed peers have replied.
+fun kadLookupIsDone(lp: &KadLookup): Bool {
+  if (lp.inFlight != 0u32) { return false }
+  val curCount = if (lp.count.toU64() > KAD_LOOKUP_CAP) { KAD_LOOKUP_CAP } else { lp.count.toU64() }
+  val kLim = if (lp.k.toU64() > KAD_K) { KAD_K } else { lp.k.toU64() }
+  var activeSeen = 0u64
+  for (i in 0u64 until curCount) {
+    if (activeSeen >= kLim || i >= KAD_LOOKUP_CAP) { break }
+    val st = lp.peers[i].status
+    if (st != KAD_LP_FAILED && st != KAD_LP_EMPTY) {
+      activeSeen = activeSeen +% 1u64
+      if (st == KAD_LP_UNQUERIED) { return false }
+    }
+  }
+  true
+}
+
+// Collect up to K=20 closest replied peers from the shortlist.
+fun kadLookupClosestReplied(lp: &KadLookup, outSlots: &mut Array<U16, 20>): U64 {
+  for (i in 0u64 until KAD_K) { outSlots[i] = KAD_NO_IDX }
+  val curCount = if (lp.count.toU64() > KAD_LOOKUP_CAP) { KAD_LOOKUP_CAP } else { lp.count.toU64() }
+  val kLim = if (lp.k.toU64() > KAD_K) { KAD_K } else { lp.k.toU64() }
+  var n = 0u64
+  for (i in 0u64 until curCount) {
+    if (n >= kLim) { break }
+    if (lp.peers[i].status == KAD_LP_REPLIED) {
+      outSlots[n] = i.truncU16()
+      n = n +% 1u64
+    }
+  }
+  n
+}

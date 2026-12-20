@@ -1,0 +1,208 @@
+package libp2p
+
+// /ipfs/ping/1.0.0 — 32-byte echo state machine + RTT tracking.
+// Sans-I/O, zero-heap, @noabort(strict).
+
+inline fun pingProtoId(): Bytes = b"/ipfs/ping/1.0.0"
+const PING_SIZE: U64 = 32u64
+
+// Ping initiator / responder states
+const PING_IDLE: U8          = 0u8
+const PING_AWAITING_ECHO: U8 = 1u8
+const PING_DONE: U8          = 2u8
+const PING_FAILED: U8        = 3u8
+
+// Status codes
+const PING_OK: U64            = 0u64
+const PING_NEED_MORE: U64     = 1u64
+const PING_ERR_STATE: U64     = 2u64
+const PING_ERR_MISMATCH: U64  = 3u64
+const PING_ERR_BUF: U64       = 4u64
+
+// Initiator state: sends 32-byte challenge, buffers incoming echo bytes across
+// arbitrary stream chunks, verifies exact 32-byte equality, and records RTT.
+data PingInitiator(
+  val state: U8,
+  val recvLen: U8,
+  val pad0: U8,
+  val pad1: U8,
+  val pad2: U32,
+  val sentAtNs: U64,
+  val lastRttNs: U64,
+  val minRttNs: U64,
+  val maxRttNs: U64,
+  val totalRttNs: U64,
+  val sentCount: U64,
+  val recvCount: U64,
+  val challenge: Array<U8, 32>,
+  val echoBuf: Array<U8, 32>
+)
+
+// Responder state: buffers up to 32 incoming bytes across arbitrary stream chunks
+// and echoes them verbatim once all 32 bytes have arrived.
+data PingResponder(
+  val recvLen: U8,
+  val pad0: U8,
+  val pad1: U8,
+  val pad2: U8,
+  val pad3: U32,
+  val echoCount: U64,
+  val buf: Array<U8, 32>
+)
+
+fun pingInitiatorNew(): PingInitiator = PingInitiator(
+  PING_IDLE, 0u8, 0u8, 0u8, 0u32,
+  0u64, 0u64, 0xFFFF_FFFF_FFFF_FFFFu64, 0u64, 0u64, 0u64, 0u64,
+  [0u8; 32], [0u8; 32]
+)
+
+fun pingResponderNew(): PingResponder = PingResponder(
+  0u8, 0u8, 0u8, 0u8, 0u32, 0u64, [0u8; 32]
+)
+
+fun pingInitiatorReset(st: &mut PingInitiator) {
+  st.state = PING_IDLE
+  st.recvLen = 0u8
+  st.sentAtNs = 0u64
+  st.lastRttNs = 0u64
+  st.minRttNs = 0xFFFF_FFFF_FFFF_FFFFu64
+  st.maxRttNs = 0u64
+  st.totalRttNs = 0u64
+  st.sentCount = 0u64
+  st.recvCount = 0u64
+  for (i in 0u64 until PING_SIZE) {
+    st.challenge[i] = 0u8
+    st.echoBuf[i] = 0u8
+  }
+}
+
+fun pingResponderReset(st: &mut PingResponder) {
+  st.recvLen = 0u8
+  st.echoCount = 0u64
+  for (i in 0u64 until PING_SIZE) {
+    st.buf[i] = 0u8
+  }
+}
+
+// Start a new ping round: copies the 32-byte `nonce` into `st.challenge` and `out[0..32)`,
+// records `nowNs`, transitions to `PING_AWAITING_ECHO`.
+// Returns `PING_OK` on success, `PING_ERR_STATE` if already awaiting echo, or `PING_ERR_BUF` if `out.len < 32`.
+fun pingStart(st: &mut PingInitiator, nonce: &Array<U8, 32>, nowNs: U64, out: &mut Bytes): U64 {
+  if (st.state == PING_AWAITING_ECHO) { return PING_ERR_STATE }
+  if (out.len < PING_SIZE) { return PING_ERR_BUF }
+  for (i in 0u64 until PING_SIZE) {
+    val b = nonce[i]
+    st.challenge[i] = b
+    st.echoBuf[i] = 0u8
+    out[i] = b
+  }
+  st.state = PING_AWAITING_ECHO
+  st.recvLen = 0u8
+  st.sentAtNs = nowNs
+  st.sentCount = st.sentCount +% 1u64
+  PING_OK
+}
+
+// Deterministic non-zero 32-byte challenge helper derived from `(seed, seq)` (for callers without OS RNG).
+fun pingMakeChallenge(seed: U64, seq: U64, out: &mut Array<U8, 32>) {
+  var x = seed ^ (seq *% 0x9E37_79B9_7F4A_7C15u64) ^ 0x5049_4E47_3130_3030u64
+  for (w in 0u64 until 4u64) {
+    x = x +% 0x9E37_79B9_7F4A_7C15u64
+    var z = x
+    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EBu64
+    z = z ^ (z >> 31)
+    out.storeLe64(w *% 8u64, z)
+  }
+}
+
+// Feed incoming stream bytes to the initiator.
+// Returns `(status, consumed)`:
+// - `PING_NEED_MORE`: partial echo buffered, waiting for remaining bytes
+// - `PING_OK`: complete 32-byte echo matched; RTT updated, state becomes `PING_DONE`
+// - `PING_ERR_MISMATCH`: 32 bytes received but did not match challenge; state becomes `PING_FAILED`
+// - `PING_ERR_STATE`: not currently awaiting echo
+fun pingOnEcho(st: &mut PingInitiator, input: &Bytes, nowNs: U64): (U64, U64) {
+  if (st.state != PING_AWAITING_ECHO) { return (PING_ERR_STATE, 0u64) }
+  val have = st.recvLen.toU64()
+  if (have >= PING_SIZE) { return (PING_ERR_STATE, 0u64) }
+  val need = PING_SIZE - have
+  val take = if (input.len < need) { input.len } else { need }
+  for (i in 0u64 until take) {
+    val dstIdx = have +% i
+    if (dstIdx < PING_SIZE && i < input.len) {
+      st.echoBuf[dstIdx] = input[i]
+    }
+  }
+  val newHave = have +% take
+  st.recvLen = newHave.truncU8()
+  if (newHave < PING_SIZE) {
+    return (PING_NEED_MORE, take)
+  }
+  // Constant-time 32-byte comparison
+  var diff = 0u8
+  for (i in 0u64 until PING_SIZE) {
+    diff = diff | (st.challenge[i] ^ st.echoBuf[i])
+  }
+  if (diff != 0u8) {
+    st.state = PING_FAILED
+    return (PING_ERR_MISMATCH, take)
+  }
+  // Saturating subtraction in case of monotonic clock jitter
+  val sentAt = st.sentAtNs
+  val rtt = if (nowNs >= sentAt) { nowNs - sentAt } else { 0u64 }
+  st.lastRttNs = rtt
+  if (rtt < st.minRttNs) { st.minRttNs = rtt }
+  if (rtt > st.maxRttNs) { st.maxRttNs = rtt }
+  // Saturating total RTT accumulation
+  val maxU64 = 0xFFFF_FFFF_FFFF_FFFFu64
+  val prevTot = st.totalRttNs
+  st.totalRttNs = if (maxU64 - prevTot < rtt) { maxU64 } else { prevTot + rtt }
+  st.recvCount = st.recvCount +% 1u64
+  st.state = PING_DONE
+  (PING_OK, take)
+}
+
+// Average RTT in nanoseconds (0 if no successful pings yet).
+fun pingAvgRttNs(st: &PingInitiator): U64 {
+  val c = st.recvCount
+  if (c == 0u64) { 0u64 } else { st.totalRttNs / c }
+}
+
+// Feed incoming stream bytes to the responder.
+// When 32 bytes have been buffered, copies all 32 bytes into `out[0..32)` and resets `recvLen`
+// for the next ping on the same stream.
+// Returns `(status, consumed, written)`:
+// - `PING_OK` with `written = 32` when a complete ping is echoed
+// - `PING_NEED_MORE` with `written = 0` when waiting for more bytes
+// - `PING_ERR_BUF` if `out.len < 32` when ready to emit
+fun pingRespond(st: &mut PingResponder, input: &Bytes, out: &mut Bytes): (U64, U64, U64) {
+  val have = st.recvLen.toU64()
+  if (have >= PING_SIZE) {
+    st.recvLen = 0u8
+    return (PING_ERR_STATE, 0u64, 0u64)
+  }
+  val need = PING_SIZE - have
+  val take = if (input.len < need) { input.len } else { need }
+  if (have +% take == PING_SIZE && out.len < PING_SIZE) {
+    return (PING_ERR_BUF, 0u64, 0u64)
+  }
+  for (i in 0u64 until take) {
+    val dstIdx = have +% i
+    if (dstIdx < PING_SIZE && i < input.len) {
+      st.buf[dstIdx] = input[i]
+    }
+  }
+  val newHave = have +% take
+  if (newHave < PING_SIZE) {
+    st.recvLen = newHave.truncU8()
+    return (PING_NEED_MORE, take, 0u64)
+  }
+  if (out.len < PING_SIZE) { return (PING_ERR_BUF, 0u64, 0u64) }
+  for (i in 0u64 until PING_SIZE) {
+    out[i] = st.buf[i]
+  }
+  st.recvLen = 0u8
+  st.echoCount = st.echoCount +% 1u64
+  (PING_OK, take, PING_SIZE)
+}

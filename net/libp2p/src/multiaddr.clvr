@@ -1,0 +1,728 @@
+package libp2p
+
+import proto.{utf8Ok}
+
+// Full binary & text multiaddr codec:
+//   /ip4 (4), /tcp (6), /ip6 (41), /dns (53), /dns4 (54), /dns6 (55),
+//   /udp (273), /p2p (421), /tls (448), /noise (454), /quic-v1 (461), /yamux (467)
+// Single-pass decode/parse, canonical varints, RFC 5952 IPv6, zero dynamic allocation.
+
+const MA_IP4: U64     = 4u64
+const MA_TCP: U64     = 6u64
+const MA_IP6: U64     = 41u64
+const MA_DNS: U64     = 53u64
+const MA_DNS4: U64    = 54u64
+const MA_DNS6: U64    = 55u64
+const MA_UDP: U64     = 273u64
+const MA_P2P: U64     = 421u64
+const MA_TLS: U64     = 448u64
+const MA_NOISE: U64   = 454u64
+const MA_QUIC_V1: U64 = 461u64
+const MA_YAMUX: U64   = 467u64
+
+const MA_MAX_COMPONENTS: U64 = 16u64
+const MA_MAX_BIN_LEN: U64    = 512u64
+const MA_MAX_TEXT_LEN: U64   = 1024u64
+const MA_MAX_VAL_LEN: U64    = 255u64
+
+// Protocol value kind:
+//   0 = no value, 1 = fixed 4B (ip4), 2 = fixed 16B (ip6), 3 = fixed 2B BE (tcp/udp),
+//   4 = len-prefixed DNS name (1..255), 5 = len-prefixed PeerId multihash (2..64), 255 = unknown
+fun maProtoKind(code: U64): U64 =
+  if (code == MA_TLS || code == MA_NOISE || code == MA_QUIC_V1 || code == MA_YAMUX) { 0u64 }
+  else if (code == MA_IP4) { 1u64 }
+  else if (code == MA_IP6) { 2u64 }
+  else if (code == MA_TCP || code == MA_UDP) { 3u64 }
+  else if (code == MA_DNS || code == MA_DNS4 || code == MA_DNS6) { 4u64 }
+  else if (code == MA_P2P) { 5u64 }
+  else { 255u64 }
+
+data Multiaddr(
+  val bin: Array<U8, 512>,
+  val binLen: U64,
+  val compCount: U64,
+  val compCodes: Array<U64, 16>,
+  val compValOff: Array<U64, 16>,
+  val compValLen: Array<U64, 16>
+)
+
+fun multiaddrEmpty(): Multiaddr =
+  Multiaddr([0u8; 512], 0u64, 0u64, [0u64; 16], [0u64; 16], [0u64; 16])
+
+// ---- Binary Multiaddr Decode & Validate (Single-Pass) ---------------------------------------
+
+private fun dnsBytesOk(src: &Bytes, off: U64, len: U64): Bool {
+  if (len == 0u64 || len > MA_MAX_VAL_LEN) { return false }
+  if (off > src.len || len > src.len - off) { return false }
+  if (!utf8Ok(src, off, len)) { return false }
+  for (i in 0u64 until len) {
+    val c = src[off + i]
+    if (c == 47u8 || c < 33u8 || c == 127u8) { return false }
+  }
+  true
+}
+
+// Validate binary multiaddr without copying. Returns LP_OK or lpErr.
+fun multiaddrValidateBin(src: &Bytes): U64 {
+  val slen = src.len
+  if (slen == 0u64) { return lpErr(LP_E_FORMAT, 0u64) }
+  if (slen > MA_MAX_BIN_LEN) { return lpErr(LP_E_LIMIT, slen) }
+  var p = 0u64
+  var comps = 0u64
+  while (p < slen) decreases (slen - p) {
+    if (comps >= MA_MAX_COMPONENTS) { return lpErr(LP_E_LIMIT, p) }
+    val (code, q) = uvarintDecode(src, p)
+    if (lpIsErr(code)) { return code }
+    val kind = maProtoKind(code)
+    if (kind == 255u64) { return lpErr(LP_E_PROTO, p) }
+    var nextP = q
+    if (kind == 1u64) {
+      if (q > slen || 4u64 > slen - q) { return lpErr(LP_E_TRUNCATED, q) }
+      nextP = q + 4u64
+    } else if (kind == 2u64) {
+      if (q > slen || 16u64 > slen - q) { return lpErr(LP_E_TRUNCATED, q) }
+      nextP = q + 16u64
+    } else if (kind == 3u64) {
+      if (q > slen || 2u64 > slen - q) { return lpErr(LP_E_TRUNCATED, q) }
+      nextP = q + 2u64
+    } else if (kind == 4u64) {
+      val (vlen, r) = uvarintDecode(src, q)
+      if (lpIsErr(vlen)) { return vlen }
+      if (vlen == 0u64 || vlen > MA_MAX_VAL_LEN) { return lpErr(LP_E_LIMIT, q) }
+      if (r > slen || vlen > slen - r) { return lpErr(LP_E_TRUNCATED, r) }
+      if (!dnsBytesOk(src, r, vlen)) { return lpErr(LP_E_FORMAT, r) }
+      nextP = r + vlen
+    } else if (kind == 5u64) {
+      val (vlen, r) = uvarintDecode(src, q)
+      if (lpIsErr(vlen)) { return vlen }
+      if (vlen < 2u64 || vlen > PEER_ID_MAX_LEN) { return lpErr(LP_E_LIMIT, q) }
+      if (r > slen || vlen > slen - r) { return lpErr(LP_E_TRUNCATED, r) }
+      val pr = peerIdValidateBytes(src.sub(r, vlen))
+      if (lpIsErr(pr)) { return pr }
+      nextP = r + vlen
+    }
+    if (nextP <= p) { return lpErr(LP_E_FORMAT, p) }
+    p = nextP
+    comps = comps + 1u64
+  }
+  LP_OK
+}
+
+// Single-pass validate + decode binary multiaddr into `out`. Returns `LP_OK` or `lpErr`.
+fun multiaddrDecodeBin(src: &Bytes, out: &mut Multiaddr): U64 {
+  val slen = src.len
+  if (slen == 0u64) { return lpErr(LP_E_FORMAT, 0u64) }
+  if (slen > 512u64) { return lpErr(LP_E_LIMIT, slen) }
+  var codes: Array<U64, 16> = [0u64; 16]
+  var voffs: Array<U64, 16> = [0u64; 16]
+  var vlens: Array<U64, 16> = [0u64; 16]
+  var p = 0u64
+  var comps = 0u64
+  while (p < slen) decreases (slen - p) {
+    if (comps >= 16u64) { return lpErr(LP_E_LIMIT, p) }
+    val (code, q) = uvarintDecode(src, p)
+    if (lpIsErr(code)) { return code }
+    val kind = maProtoKind(code)
+    if (kind == 255u64) { return lpErr(LP_E_PROTO, p) }
+    var vo = q
+    var vl = 0u64
+    var nextP = q
+    if (kind == 1u64) {
+      if (q > slen || 4u64 > slen - q) { return lpErr(LP_E_TRUNCATED, q) }
+      vl = 4u64; nextP = q + 4u64
+    } else if (kind == 2u64) {
+      if (q > slen || 16u64 > slen - q) { return lpErr(LP_E_TRUNCATED, q) }
+      vl = 16u64; nextP = q + 16u64
+    } else if (kind == 3u64) {
+      if (q > slen || 2u64 > slen - q) { return lpErr(LP_E_TRUNCATED, q) }
+      vl = 2u64; nextP = q + 2u64
+    } else if (kind == 4u64) {
+      val (vlen, r) = uvarintDecode(src, q)
+      if (lpIsErr(vlen)) { return vlen }
+      if (vlen == 0u64 || vlen > MA_MAX_VAL_LEN) { return lpErr(LP_E_LIMIT, q) }
+      if (r > slen || vlen > slen - r) { return lpErr(LP_E_TRUNCATED, r) }
+      if (!dnsBytesOk(src, r, vlen)) { return lpErr(LP_E_FORMAT, r) }
+      vo = r; vl = vlen; nextP = r + vlen
+    } else if (kind == 5u64) {
+      val (vlen, r) = uvarintDecode(src, q)
+      if (lpIsErr(vlen)) { return vlen }
+      if (vlen < 2u64 || vlen > PEER_ID_MAX_LEN) { return lpErr(LP_E_LIMIT, q) }
+      if (r > slen || vlen > slen - r) { return lpErr(LP_E_TRUNCATED, r) }
+      val pr = peerIdValidateBytes(src.sub(r, vlen))
+      if (lpIsErr(pr)) { return pr }
+      vo = r; vl = vlen; nextP = r + vlen
+    }
+    if (nextP <= p || nextP > slen) { return lpErr(LP_E_FORMAT, p) }
+    codes[comps] = code
+    voffs[comps] = vo
+    vlens[comps] = vl
+    p = nextP
+    comps = comps + 1u64
+  }
+  var bin: Array<U8, 512> = [0u8; 512]
+  bin.sub(0u64, slen).copyFrom(src)
+  out = Multiaddr(bin, slen, comps, codes, voffs, vlens)
+  LP_OK
+}
+
+fun multiaddrEncodeBin(ma: &Multiaddr, dst: &mut Bytes, off: U64): U64 {
+  val blen = ma.binLen
+  if (blen == 0u64 || blen > 512u64) { return lpErr(LP_E_ARG, off) }
+  if (off > dst.len || blen > dst.len - off) { return lpErr(LP_E_SPACE, off) }
+  dst.sub(off, blen).copyFrom(ma.bin.sub(0u64, blen))
+  off + blen
+}
+
+// ---- Text Helpers (IPv4, IPv6, u16, fast proto dispatch) ------------------------------------
+
+private const NAME_IP4: Array<U8, 3>     = [105u8, 112u8, 52u8]
+private const NAME_IP6: Array<U8, 3>     = [105u8, 112u8, 54u8]
+private const NAME_TCP: Array<U8, 3>     = [116u8, 99u8, 112u8]
+private const NAME_UDP: Array<U8, 3>     = [117u8, 100u8, 112u8]
+private const NAME_DNS: Array<U8, 3>     = [100u8, 110u8, 115u8]
+private const NAME_DNS4: Array<U8, 4>    = [100u8, 110u8, 115u8, 52u8]
+private const NAME_DNS6: Array<U8, 4>    = [100u8, 110u8, 115u8, 54u8]
+private const NAME_P2P: Array<U8, 3>     = [112u8, 50u8, 112u8]
+private const NAME_TLS: Array<U8, 3>     = [116u8, 108u8, 115u8]
+private const NAME_NOISE: Array<U8, 5>   = [110u8, 111u8, 105u8, 115u8, 101u8]
+private const NAME_QUIC_V1: Array<U8, 7> = [113u8, 117u8, 105u8, 99u8, 45u8, 118u8, 49u8]
+private const NAME_YAMUX: Array<U8, 5>   = [121u8, 97u8, 109u8, 117u8, 120u8]
+
+// Fast length + byte-dispatch protocol name lookup (0 = unknown).
+private fun maNameToCode(b: &Bytes, off: U64, len: U64): U64 {
+  if (off > b.len || len > b.len - off) { return 0u64 }
+  if (len == 3u64) {
+    val c0 = b[off]
+    val c1 = b[off + 1u64]
+    val c2 = b[off + 2u64]
+    if (c0 == 105u8 && c1 == 112u8) {
+      if (c2 == 52u8) { return MA_IP4 }
+      if (c2 == 54u8) { return MA_IP6 }
+      return 0u64
+    }
+    if (c0 == 116u8) {
+      if (c1 == 99u8 && c2 == 112u8) { return MA_TCP }
+      if (c1 == 108u8 && c2 == 115u8) { return MA_TLS }
+      return 0u64
+    }
+    if (c0 == 112u8 && c1 == 50u8 && c2 == 112u8) { return MA_P2P }
+    if (c0 == 117u8 && c1 == 100u8 && c2 == 112u8) { return MA_UDP }
+    if (c0 == 100u8 && c1 == 110u8 && c2 == 115u8) { return MA_DNS }
+    return 0u64
+  }
+  if (len == 4u64) {
+    val c0 = b[off]; val c1 = b[off + 1u64]; val c2 = b[off + 2u64]; val c3 = b[off + 3u64]
+    if (c0 == 100u8 && c1 == 110u8 && c2 == 115u8) {
+      if (c3 == 52u8) { return MA_DNS4 }
+      if (c3 == 54u8) { return MA_DNS6 }
+    }
+    if (c0 == 105u8 && c1 == 112u8 && c2 == 102u8 && c3 == 115u8) { return MA_P2P } // /ipfs alias
+    return 0u64
+  }
+  if (len == 5u64) {
+    val c0 = b[off]; val c1 = b[off + 1u64]; val c2 = b[off + 2u64]; val c3 = b[off + 3u64]; val c4 = b[off + 4u64]
+    if (c0 == 110u8 && c1 == 111u8 && c2 == 105u8 && c3 == 115u8 && c4 == 101u8) { return MA_NOISE }
+    if (c0 == 121u8 && c1 == 97u8 && c2 == 109u8 && c3 == 117u8 && c4 == 120u8) { return MA_YAMUX }
+    return 0u64
+  }
+  if (len == 7u64) {
+    if (b[off] == 113u8 && b[off + 1u64] == 117u8 && b[off + 2u64] == 105u8 &&
+        b[off + 3u64] == 99u8 && b[off + 4u64] == 45u8 && b[off + 5u64] == 118u8 && b[off + 6u64] == 49u8) {
+      return MA_QUIC_V1
+    }
+  }
+  0u64
+}
+
+private inline fun parseDecU64(b: &Bytes, off: U64, len: U64, maxVal: U64): (U64, Bool) {
+  if (len == 0u64 || len > 5u64 || off > b.len || len > b.len - off) { return (0u64, false) }
+  if (len > 1u64 && b[off] == 48u8) { return (0u64, false) }
+  var acc = 0u64
+  for (i in 0u64 until len) {
+    val c = b[off + i]
+    if (c < 48u8 || c > 57u8) { return (0u64, false) }
+    acc = acc *% 10u64 +% (c - 48u8).toU64()
+    if (acc > maxVal) { return (0u64, false) }
+  }
+  (acc, true)
+}
+
+private fun parseIpv4(b: &Bytes, off: U64, len: U64, out: &mut Array<U8, 4>): Bool {
+  if (len < 7u64 || len > 15u64 || off > b.len || len > b.len - off) { return false }
+  val end = off + len
+  var p = off
+  for (part in 0u64 until 4u64) {
+    if (p >= end) { return false }
+    val c0 = b[p]
+    if (c0 < 48u8 || c0 > 57u8) { return false }
+    var v = (c0 - 48u8).toU64()
+    p = p + 1u64
+    if (p < end && b[p] != 46u8) {
+      if (c0 == 48u8) { return false } // leading zero
+      val c1 = b[p]
+      if (c1 < 48u8 || c1 > 57u8) { return false }
+      v = v *% 10u64 +% (c1 - 48u8).toU64()
+      p = p + 1u64
+      if (p < end && b[p] != 46u8) {
+        val c2 = b[p]
+        if (c2 < 48u8 || c2 > 57u8) { return false }
+        v = v *% 10u64 +% (c2 - 48u8).toU64()
+        if (v > 255u64) { return false }
+        p = p + 1u64
+      }
+    }
+    out[part] = v.truncU8()
+    if (part < 3u64) {
+      if (p >= end || b[p] != 46u8) { return false }
+      p = p + 1u64
+    } else {
+      if (p != end) { return false }
+    }
+  }
+  true
+}
+
+private fun hexVal(c: U8): U64 {
+  val x = c.toU64()
+  if (x >= 48u64 && x <= 57u64) { return x - 48u64 }
+  if (x >= 97u64 && x <= 102u64) { return x - 97u64 + 10u64 }
+  if (x >= 65u64 && x <= 70u64) { return x - 65u64 + 10u64 }
+  255u64
+}
+
+private fun parseHex16(b: &Bytes, off: U64, len: U64): (U64, Bool) {
+  if (len == 0u64 || len > 4u64 || off > b.len || len > b.len - off) { return (0u64, false) }
+  var acc = 0u64
+  for (i in 0u64 until len) {
+    val h = hexVal(b[off + i])
+    if (h >= 16u64) { return (0u64, false) }
+    acc = (acc << 4) | h
+  }
+  (acc, true)
+}
+
+private fun parseIpv6(b: &Bytes, off: U64, len: U64, out: &mut Array<U8, 16>): Bool {
+  if (len < 2u64 || len > 45u64 || off > b.len || len > b.len - off) { return false }
+  val end = off + len
+  var head: Array<U16, 8> = [0u16; 8]
+  var tail: Array<U16, 8> = [0u16; 8]
+  var headN = 0u64
+  var tailN = 0u64
+  var hasEllipsis = false
+  var p = off
+  if (end - p >= 2u64 && b[p] == 58u8 && b[p + 1u64] == 58u8) {
+    hasEllipsis = true
+    p = p + 2u64
+  }
+  for (step in 0u64 until 8u64) {
+    if (p >= end) { break }
+    if (headN +% tailN >= 8u64) { return false }
+    var q = p
+    var hasDot = false
+    while (q < end) decreases (end - q) {
+      if (b[q] == 58u8) { break }
+      if (b[q] == 46u8) { hasDot = true }
+      q = q + 1u64
+    }
+    if (q <= p || q > end) { return false }
+    if (hasDot) {
+      if (q != end || headN +% tailN > 6u64) { return false }
+      var v4: Array<U8, 4> = [0u8; 4]
+      if (!parseIpv4(b, p, end - p, v4)) { return false }
+      val g0 = ((v4[0].toU64() << 8) | v4[1].toU64()).truncU16()
+      val g1 = ((v4[2].toU64() << 8) | v4[3].toU64()).truncU16()
+      if (!hasEllipsis) {
+        if (headN > 6u64) { return false }
+        head[headN] = g0; head[headN + 1u64] = g1; headN = headN +% 2u64
+      } else {
+        if (tailN > 6u64) { return false }
+        tail[tailN] = g0; tail[tailN + 1u64] = g1; tailN = tailN +% 2u64
+      }
+      p = end
+    } else {
+      val (v, ok) = parseHex16(b, p, q - p)
+      if (!ok) { return false }
+      if (!hasEllipsis) {
+        if (headN >= 8u64) { return false }
+        head[headN] = v.truncU16()
+        headN = headN +% 1u64
+      } else {
+        if (tailN >= 8u64) { return false }
+        tail[tailN] = v.truncU16()
+        tailN = tailN +% 1u64
+      }
+      if (q == end) {
+        p = end
+      } else if (end - q >= 2u64 && b[q +% 1u64] == 58u8) {
+        if (hasEllipsis) { return false }
+        hasEllipsis = true
+        p = q +% 2u64
+      } else {
+        p = q +% 1u64
+        if (p == end) { return false }
+      }
+    }
+  }
+  if (p < end) { return false }
+  if (hasEllipsis) {
+    if (headN +% tailN >= 8u64) { return false }
+  } else {
+    if (headN != 8u64) { return false }
+  }
+  var full: Array<U16, 8> = [0u16; 8]
+  for (i in 0u64 until headN) { if (i < 8u64) { full[i] = head[i] } }
+  val zCount = 8u64 -% headN -% tailN
+  for (i in 0u64 until tailN) {
+    val idx = headN +% zCount +% i
+    if (idx < 8u64 && i < 8u64) { full[idx] = tail[i] }
+  }
+  for (i in 0u64 until 8u64) {
+    out[2u64 * i] = (full[i] >> 8).truncU8()
+    out[2u64 * i + 1u64] = (full[i] & 0xFFu16).truncU8()
+  }
+  true
+}
+
+// ---- Single-Pass Text Multiaddr Parse -------------------------------------------------------
+
+private inline fun nextSeg(b: &Bytes, p: U64): (U64, U64) {
+  var q = p
+  while (q < b.len) decreases (b.len - q) {
+    if (b[q] == 47u8) { break }
+    q = q + 1u64
+  }
+  (p, q - p)
+}
+
+// Single-pass parse text multiaddr (e.g. `/ip4/127.0.0.1/tcp/4001/p2p/12D3KooW...`) into `out`.
+// Builds binary bytes + component offsets directly in one pass (no second decode pass).
+fun multiaddrParseText(text: &Bytes, out: &mut Multiaddr): U64 {
+  val tlen = text.len
+  if (tlen < 2u64 || text[0] != 47u8) { return lpErr(LP_E_FORMAT, 0u64) }
+  if (tlen > MA_MAX_TEXT_LEN) { return lpErr(LP_E_LIMIT, tlen) }
+  var bin: Array<U8, 512> = [0u8; 512]
+  var codes: Array<U64, 16> = [0u64; 16]
+  var voffs: Array<U64, 16> = [0u64; 16]
+  var vlens: Array<U64, 16> = [0u64; 16]
+  var bp = 0u64
+  var p = 0u64
+  var comps = 0u64
+  while (p < tlen) decreases (tlen - p) {
+    if (comps >= 16u64) { return lpErr(LP_E_LIMIT, p) }
+    if (text[p] != 47u8) { return lpErr(LP_E_FORMAT, p) }
+    val pName = p + 1u64
+    if (pName >= tlen) { return lpErr(LP_E_FORMAT, p) }
+    val (ns, nlen) = nextSeg(text, pName)
+    if (nlen == 0u64 || ns > tlen || nlen > tlen - ns) { return lpErr(LP_E_FORMAT, pName) }
+    val code = maNameToCode(text, ns, nlen)
+    if (code == 0u64) { return lpErr(LP_E_PROTO, pName) }
+    val kind = maProtoKind(code)
+    val bp1 = uvarintEncode(bin, bp, code)
+    if (lpIsErr(bp1) || bp1 > 512u64) { return bp1 }
+    bp = bp1
+    val afterName = ns + nlen
+    if (afterName <= p || afterName > tlen) { return lpErr(LP_E_FORMAT, p) }
+    p = afterName
+    codes[comps] = code
+    if (kind == 0u64) {
+      voffs[comps] = bp
+      vlens[comps] = 0u64
+    } else {
+      if (p >= tlen || text[p] != 47u8) { return lpErr(LP_E_TRUNCATED, p) }
+      val pVal = p + 1u64
+      val (vs, vlen) = nextSeg(text, pVal)
+      if (vlen == 0u64 || vs > tlen || vlen > tlen - vs) { return lpErr(LP_E_FORMAT, pVal) }
+      if (kind == 1u64) {
+        var v4: Array<U8, 4> = [0u8; 4]
+        if (!parseIpv4(text, vs, vlen, v4)) { return lpErr(LP_E_FORMAT, vs) }
+        if (bp > 512u64 || 4u64 > 512u64 - bp) { return lpErr(LP_E_LIMIT, bp) }
+        voffs[comps] = bp
+        vlens[comps] = 4u64
+        bin[bp] = v4[0]; bin[bp + 1u64] = v4[1]; bin[bp + 2u64] = v4[2]; bin[bp + 3u64] = v4[3]
+        bp = bp + 4u64
+      } else if (kind == 2u64) {
+        var v6: Array<U8, 16> = [0u8; 16]
+        if (!parseIpv6(text, vs, vlen, v6)) { return lpErr(LP_E_FORMAT, vs) }
+        if (bp > 512u64 || 16u64 > 512u64 - bp) { return lpErr(LP_E_LIMIT, bp) }
+        voffs[comps] = bp
+        vlens[comps] = 16u64
+        bin.sub(bp, 16u64).copyFrom(v6)
+        bp = bp + 16u64
+      } else if (kind == 3u64) {
+        val (port, ok) = parseDecU64(text, vs, vlen, 65535u64)
+        if (!ok) { return lpErr(LP_E_FORMAT, vs) }
+        if (bp > 512u64 || 2u64 > 512u64 - bp) { return lpErr(LP_E_LIMIT, bp) }
+        voffs[comps] = bp
+        vlens[comps] = 2u64
+        bin[bp] = (port >> 8).truncU8()
+        bin[bp + 1u64] = (port & 0xFFu64).truncU8()
+        bp = bp + 2u64
+      } else if (kind == 4u64) {
+        if (!dnsBytesOk(text, vs, vlen)) { return lpErr(LP_E_FORMAT, vs) }
+        val bp2 = uvarintEncode(bin, bp, vlen)
+        if (lpIsErr(bp2)) { return bp2 }
+        if (bp2 > 512u64 || vlen > 512u64 - bp2) { return lpErr(LP_E_LIMIT, bp2) }
+        voffs[comps] = bp2
+        vlens[comps] = vlen
+        bin.sub(bp2, vlen).copyFrom(text.sub(vs, vlen))
+        bp = bp2 + vlen
+      } else if (kind == 5u64) {
+        var rawPid: Array<U8, 64> = [0u8; 64]
+        val pidLen = base58Decode(text.sub(vs, vlen), rawPid, 0u64, PEER_ID_MAX_LEN)
+        if (lpIsErr(pidLen)) { return pidLen }
+        if (pidLen < 2u64 || pidLen > 64u64) { return lpErr(LP_E_FORMAT, vs) }
+        val pr = peerIdValidateBytes(rawPid.sub(0u64, pidLen))
+        if (lpIsErr(pr)) { return pr }
+        val bp2 = uvarintEncode(bin, bp, pidLen)
+        if (lpIsErr(bp2)) { return bp2 }
+        if (bp2 > 512u64 || pidLen > 512u64 - bp2) { return lpErr(LP_E_LIMIT, bp2) }
+        voffs[comps] = bp2
+        vlens[comps] = pidLen
+        bin.sub(bp2, pidLen).copyFrom(rawPid.sub(0u64, pidLen))
+        bp = bp2 + pidLen
+      }
+      val afterVal = vs + vlen
+      if (afterVal <= p || afterVal > tlen) { return lpErr(LP_E_FORMAT, p) }
+      p = afterVal
+    }
+    comps = comps + 1u64
+  }
+  if (comps == 0u64 || bp == 0u64 || bp > 512u64) { return lpErr(LP_E_FORMAT, bp) }
+  out = Multiaddr(bin, bp, comps, codes, voffs, vlens)
+  LP_OK
+}
+
+// ---- Text Multiaddr Format ------------------------------------------------------------------
+
+private inline fun putByteAt(dst: &mut Bytes, o: U64, b: U8): U64 {
+  if (lpIsErr(o)) { return o }
+  if (o >= dst.len) { return lpErr(LP_E_SPACE, o) }
+  dst[o] = b
+  o + 1u64
+}
+
+private inline fun putSliceAt(dst: &mut Bytes, o: U64, s: &Bytes): U64 {
+  if (lpIsErr(o)) { return o }
+  if (o > dst.len || s.len > dst.len - o) { return lpErr(LP_E_SPACE, o) }
+  dst.sub(o, s.len).copyFrom(s)
+  o + s.len
+}
+
+private inline fun putDecU8(dst: &mut Bytes, o: U64, v: U64): U64 {
+  if (lpIsErr(o)) { return o }
+  if (v < 10u64) {
+    if (o >= dst.len) { return lpErr(LP_E_SPACE, o) }
+    dst[o] = (48u64 +% v).truncU8()
+    return o + 1u64
+  }
+  if (v < 100u64) {
+    if (o > dst.len || 2u64 > dst.len - o) { return lpErr(LP_E_SPACE, o) }
+    val q = v / 10u64
+    dst[o] = (48u64 +% q).truncU8()
+    dst[o + 1u64] = (48u64 +% (v -% q *% 10u64)).truncU8()
+    return o + 2u64
+  }
+  if (o > dst.len || 3u64 > dst.len - o) { return lpErr(LP_E_SPACE, o) }
+  val h = v / 100u64
+  val rem = v -% h *% 100u64
+  val t = rem / 10u64
+  dst[o] = (48u64 +% h).truncU8()
+  dst[o + 1u64] = (48u64 +% t).truncU8()
+  dst[o + 2u64] = (48u64 +% (rem -% t *% 10u64)).truncU8()
+  o + 3u64
+}
+
+private fun putDecU64(dst: &mut Bytes, o: U64, v: U64): U64 {
+  if (lpIsErr(o)) { return o }
+  if (v < 256u64) { return putDecU8(dst, o, v) }
+  var tmp: Array<U8, 8> = [0u8; 8]
+  var n = 0u64
+  var x = v
+  while (x > 0u64 && n < 8u64) decreases (8u64 - n) {
+    val q = x / 10u64
+    tmp[n] = (48u64 +% (x -% q *% 10u64)).truncU8()
+    x = q
+    n = n + 1u64
+  }
+  var p = o
+  for (i in 0u64 until n) {
+    val idx = n -% 1u64 -% i
+    if (idx < 8u64) { p = putByteAt(dst, p, tmp[idx]) }
+  }
+  p
+}
+
+private const HEX_DIGITS: Array<U8, 16> = [
+  48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+  56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8
+]
+
+private fun putHex16(dst: &mut Bytes, o: U64, v: U16): U64 {
+  if (lpIsErr(o)) { return o }
+  if (v == 0u16) { return putByteAt(dst, o, 48u8) }
+  var tmp: Array<U8, 4> = [0u8; 4]
+  var n = 0u64
+  var x = v.toU64()
+  while (x > 0u64 && n < 4u64) decreases (4u64 - n) {
+    tmp[n] = HEX_DIGITS[x & 15u64]
+    x = x >> 4
+    n = n + 1u64
+  }
+  var p = o
+  for (i in 0u64 until n) {
+    val idx = n -% 1u64 -% i
+    if (idx < 4u64) { p = putByteAt(dst, p, tmp[idx]) }
+  }
+  p
+}
+
+// Format IPv6 according to RFC 5952 canonical compression.
+private fun formatIpv6(dst: &mut Bytes, o: U64, bin: &Bytes, vo: U64): U64 {
+  if (lpIsErr(o)) { return o }
+  if (vo > bin.len || 16u64 > bin.len - vo) { return lpErr(LP_E_ARG, o) }
+  var g: Array<U16, 8> = [0u16; 8]
+  for (i in 0u64 until 8u64) {
+    g[i] = ((bin[vo + 2u64 * i].toU64() << 8) | bin[vo + 2u64 * i + 1u64].toU64()).truncU16()
+  }
+  var bestStart = 8u64
+  var bestLen = 0u64
+  var curStart = 0u64
+  var curLen = 0u64
+  for (i in 0u64 until 8u64) {
+    if (g[i] == 0u16) {
+      if (curLen == 0u64) { curStart = i }
+      curLen = curLen +% 1u64
+      if (curLen > bestLen && curLen >= 2u64 && curLen <= 8u64) {
+        bestStart = curStart
+        bestLen = curLen
+      }
+    } else {
+      curLen = 0u64
+    }
+  }
+  var p = o
+  var i = 0u64
+  while (i < 8u64) decreases (8u64 - i) {
+    if (i == bestStart && bestLen >= 2u64 && bestLen <= 8u64 - i) {
+      p = putByteAt(dst, p, 58u8)
+      p = putByteAt(dst, p, 58u8)
+      i = i + bestLen
+    } else {
+      if (i > 0u64 && !(i == bestStart +% bestLen && bestLen >= 2u64)) {
+        p = putByteAt(dst, p, 58u8)
+      }
+      p = putHex16(dst, p, g[i])
+      i = i + 1u64
+    }
+  }
+  p
+}
+
+// Format a parsed `Multiaddr` into canonical text at `dst[off..]`. Returns `nextOff` or `lpErr`.
+fun multiaddrFormatText(ma: &Multiaddr, dst: &mut Bytes, off: U64): U64 {
+  val cnt = ma.compCount
+  val blen = ma.binLen
+  if (cnt == 0u64 || cnt > 16u64 || blen > 512u64) {
+    return lpErr(LP_E_ARG, off)
+  }
+  var p = off
+  for (i in 0u64 until cnt) {
+    if (i < 16u64) {
+      val code = ma.compCodes[i]
+      val vo = ma.compValOff[i]
+      val vl = ma.compValLen[i]
+      p = putByteAt(dst, p, 47u8) // '/'
+      if (code == MA_IP4) {
+        p = putSliceAt(dst, p, NAME_IP4)
+        p = putByteAt(dst, p, 47u8)
+        if (vo > 512u64 || 4u64 > 512u64 - vo || vo > blen || 4u64 > blen - vo) { return lpErr(LP_E_ARG, off) }
+        p = putDecU8(dst, p, ma.bin[vo].toU64())
+        p = putByteAt(dst, p, 46u8)
+        p = putDecU8(dst, p, ma.bin[vo + 1u64].toU64())
+        p = putByteAt(dst, p, 46u8)
+        p = putDecU8(dst, p, ma.bin[vo + 2u64].toU64())
+        p = putByteAt(dst, p, 46u8)
+        p = putDecU8(dst, p, ma.bin[vo + 3u64].toU64())
+      } else if (code == MA_IP6) {
+        p = putSliceAt(dst, p, NAME_IP6)
+        p = putByteAt(dst, p, 47u8)
+        p = formatIpv6(dst, p, ma.bin.sub(0u64, blen), vo)
+      } else if (code == MA_TCP || code == MA_UDP) {
+        if (code == MA_TCP) { p = putSliceAt(dst, p, NAME_TCP) } else { p = putSliceAt(dst, p, NAME_UDP) }
+        p = putByteAt(dst, p, 47u8)
+        if (vo > 512u64 || 2u64 > 512u64 - vo || vo > blen || 2u64 > blen - vo) { return lpErr(LP_E_ARG, off) }
+        val port = (ma.bin[vo].toU64() << 8) | ma.bin[vo + 1u64].toU64()
+        p = putDecU64(dst, p, port)
+      } else if (code == MA_DNS || code == MA_DNS4 || code == MA_DNS6) {
+        if (code == MA_DNS) { p = putSliceAt(dst, p, NAME_DNS) }
+        else if (code == MA_DNS4) { p = putSliceAt(dst, p, NAME_DNS4) }
+        else { p = putSliceAt(dst, p, NAME_DNS6) }
+        p = putByteAt(dst, p, 47u8)
+        if (vo > 512u64 || vl > 512u64 - vo || vo > blen || vl > blen - vo) { return lpErr(LP_E_ARG, off) }
+        p = putSliceAt(dst, p, ma.bin.sub(vo, vl))
+      } else if (code == MA_P2P) {
+        p = putSliceAt(dst, p, NAME_P2P)
+        p = putByteAt(dst, p, 47u8)
+        if (vo > 512u64 || vl > 512u64 - vo || vo > blen || vl > blen - vo) { return lpErr(LP_E_ARG, off) }
+        if (!lpIsErr(p)) {
+          p = base58Encode(ma.bin.sub(vo, vl), dst, p)
+        }
+      } else if (code == MA_TLS) {
+        p = putSliceAt(dst, p, NAME_TLS)
+      } else if (code == MA_NOISE) {
+        p = putSliceAt(dst, p, NAME_NOISE)
+      } else if (code == MA_QUIC_V1) {
+        p = putSliceAt(dst, p, NAME_QUIC_V1)
+      } else if (code == MA_YAMUX) {
+        p = putSliceAt(dst, p, NAME_YAMUX)
+      } else {
+        return lpErr(LP_E_PROTO, off)
+      }
+      if (lpIsErr(p)) { return p }
+    }
+  }
+  p
+}
+
+// ---- Query Helpers --------------------------------------------------------------------------
+
+fun multiaddrHasProto(ma: &Multiaddr, code: U64): Bool {
+  for (i in 0u64 until ma.compCount) {
+    if (i < 16u64 && ma.compCodes[i] == code) { return true }
+  }
+  false
+}
+
+fun multiaddrGetPeerId(ma: &Multiaddr, out: &mut PeerId): Bool {
+  val blen = ma.binLen
+  if (blen > 512u64) { return false }
+  for (i in 0u64 until ma.compCount) {
+    if (i < 16u64 && ma.compCodes[i] == MA_P2P) {
+      val vo = ma.compValOff[i]
+      val vl = ma.compValLen[i]
+      if (vo <= blen && vl <= blen - vo) {
+        val (pid, r) = peerIdFromBytes(ma.bin.sub(vo, vl))
+        if (r == LP_OK) {
+          out = pid
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+// Returns the first TCP or UDP port, or `0xFFFF_FFFFu64` if none.
+fun multiaddrGetPort(ma: &Multiaddr): U64 {
+  val blen = ma.binLen
+  if (blen > 512u64) { return 0xFFFF_FFFFu64 }
+  for (i in 0u64 until ma.compCount) {
+    if (i < 16u64 && (ma.compCodes[i] == MA_TCP || ma.compCodes[i] == MA_UDP)) {
+      val vo = ma.compValOff[i]
+      if (vo <= blen && 2u64 <= blen - vo) {
+        return (ma.bin[vo].toU64() << 8) | ma.bin[vo + 1u64].toU64()
+      }
+    }
+  }
+  0xFFFF_FFFFu64
+}

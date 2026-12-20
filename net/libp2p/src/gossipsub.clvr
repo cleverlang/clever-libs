@@ -1,0 +1,1842 @@
+package libp2p
+
+import proto.{
+  ld64, rdVar, tagVal, tagLen, tagOk, tagField, tagWire, skipField,
+  varSize, tagPack, strOk, isError, err,
+  WT_VARINT, WT_LEN, MAX_LEN, MAX_DEPTH,
+  E_TRUNCATED, E_VARINT, E_TAG, E_UTF8, E_OUTPUT, E_TOO_LARGE
+}
+
+// GossipSub v1.1 & v1.2 (/meshsub/1.1.0, /meshsub/1.2.0) — Complete sans-I/O protocol engine.
+//
+// Features:
+//   1. Full Protobuf RPC codec (SubOpts, Message, ControlMessage: IHAVE, IWANT, GRAFT,
+//      PRUNE with PeerInfo/backoff, and v1.2 IDONTWANT) + canonical varint framing
+//   2. Bounded sliding-window message cache (`mcache`, historyLength = 5, historyGossip = 3)
+//   3. Bounded `seen` message-ID dedup ring (SHA-256 or custom 32-byte IDs)
+//   4. Per-topic mesh (D=6, D_low=4, D_high=12, D_lazy=6, D_score=4, D_out=2) & fanout
+//   5. GossipSub v1.2 `IDONTWANT` suppression sets (emit on large msg receipt, suppress forwards)
+//   6. Full heartbeat maintenance (score decay, negative-score PRUNE, GRAFT/PRUNE/D_score/D_out,
+//      opportunistic grafting, fanout maintenance, lazy IHAVE gossip, mcache shift)
+//   7. Flood publish + strict DoS size/count caps (zero heap, @noabort(strict))
+
+inline fun gsProtoV11(): Bytes = b"/meshsub/1.1.0"
+inline fun gsProtoV12(): Bytes = b"/meshsub/1.2.0"
+
+// ---- Protocol Constants & DoS Caps ----------------------------------------------------------
+
+const GS_D: U64              = 6u64
+const GS_D_LOW: U64          = 4u64
+const GS_D_HIGH: U64         = 12u64
+const GS_D_LAZY: U64         = 6u64
+const GS_D_SCORE: U64        = 4u64
+const GS_D_OUT: U64          = 2u64
+const GS_HISTORY_LEN: U64    = 5u64
+const GS_HISTORY_GOSSIP: U64 = 3u64
+
+const GS_MAX_RPC_BYTES: U64        = 1048576u64 // 1 MiB max RPC frame
+const GS_MAX_SUBS_PER_RPC: U64     = 32u64
+const GS_MAX_PUBLISH_PER_RPC: U64  = 32u64
+const GS_MAX_CTRL_PER_RPC: U64     = 16u64
+const GS_MAX_IDS_PER_RPC: U64      = 64u64
+const GS_MAX_PRUNE_PEERS_RPC: U64  = 32u64
+const GS_E_CAP: U64                = 12u64
+
+// Wire message presence flags
+const GS_MSG_HAS_FROM: U32  = 1u32 << 0
+const GS_MSG_HAS_DATA: U32  = 1u32 << 1
+const GS_MSG_HAS_SEQNO: U32 = 1u32 << 2
+const GS_MSG_HAS_TOPIC: U32 = 1u32 << 3
+const GS_MSG_HAS_SIG: U32   = 1u32 << 4
+const GS_MSG_HAS_KEY: U32   = 1u32 << 5
+
+const GS_PEER_HAS_ID: U32   = 1u32 << 0
+const GS_PEER_HAS_SPR: U32  = 1u32 << 1
+
+// ---- Zero-Copy Span-Based Protobuf RPC Structs ----------------------------------------------
+
+data GsSubOpt(
+  val subscribe: U8,
+  val hasSubscribe: U8,
+  val hasTopic: U8,
+  val pad0: U8,
+  val pad1: U32,
+  val topic: U64
+)
+
+data GsWireMsg(
+  val present: U32,
+  val pad0: U32,
+  val from: U64,
+  val payload: U64,
+  val seqno: U64,
+  val topic: U64,
+  val signature: U64,
+  val key: U64
+)
+
+data GsCtrlIHave(
+  val topic: U64,
+  val idStart: U32,
+  val idCount: U32
+)
+
+data GsCtrlIWant(
+  val idStart: U32,
+  val idCount: U32
+)
+
+data GsCtrlGraft(
+  val topic: U64
+)
+
+data GsPeerInfo(
+  val present: U32,
+  val pad0: U32,
+  val peerId: U64,
+  val signedPeerRecord: U64
+)
+
+data GsCtrlPrune(
+  val hasBackoff: U8,
+  val pad0: U8,
+  val peerStart: U16,
+  val peerCount: U16,
+  val pad1: U16,
+  val topic: U64,
+  val backoff: U64
+)
+
+data GsCtrlIDontWant(
+  val idStart: U32,
+  val idCount: U32
+)
+
+data GsRpc(
+  val subCount: U32,
+  val pubCount: U32,
+  val ihaveCount: U32,
+  val ihaveIdCount: U32,
+  val iwantCount: U32,
+  val iwantIdCount: U32,
+  val graftCount: U32,
+  val pruneCount: U32,
+  val prunePeerCount: U32,
+  val idontwantCount: U32,
+  val idontwantIdCount: U32,
+  val hasControl: U32,
+  val subs: Array<GsSubOpt, 32>,
+  val publish: Array<GsWireMsg, 32>,
+  val ihave: Array<GsCtrlIHave, 16>,
+  val ihaveIds: Array<U64, 64>,
+  val iwant: Array<GsCtrlIWant, 16>,
+  val iwantIds: Array<U64, 64>,
+  val graft: Array<GsCtrlGraft, 16>,
+  val prune: Array<GsCtrlPrune, 16>,
+  val prunePeers: Array<GsPeerInfo, 32>,
+  val idontwant: Array<GsCtrlIDontWant, 16>,
+  val idontwantIds: Array<U64, 64>
+)
+
+fun gsSubOptZero(): GsSubOpt = GsSubOpt(0u8, 0u8, 0u8, 0u8, 0u32, 0u64)
+fun gsWireMsgZero(): GsWireMsg = GsWireMsg(0u32, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+fun gsCtrlIHaveZero(): GsCtrlIHave = GsCtrlIHave(0u64, 0u32, 0u32)
+fun gsCtrlIWantZero(): GsCtrlIWant = GsCtrlIWant(0u32, 0u32)
+fun gsCtrlGraftZero(): GsCtrlGraft = GsCtrlGraft(0u64)
+fun gsPeerInfoZero(): GsPeerInfo = GsPeerInfo(0u32, 0u32, 0u64, 0u64)
+fun gsCtrlPruneZero(): GsCtrlPrune = GsCtrlPrune(0u8, 0u8, 0u16, 0u16, 0u16, 0u64, 0u64)
+fun gsCtrlIDontWantZero(): GsCtrlIDontWant = GsCtrlIDontWant(0u32, 0u32)
+
+fun gsRpcReset(rpc: &mut GsRpc) {
+  rpc.subCount = 0u32
+  rpc.pubCount = 0u32
+  rpc.ihaveCount = 0u32
+  rpc.ihaveIdCount = 0u32
+  rpc.iwantCount = 0u32
+  rpc.iwantIdCount = 0u32
+  rpc.graftCount = 0u32
+  rpc.pruneCount = 0u32
+  rpc.prunePeerCount = 0u32
+  rpc.idontwantCount = 0u32
+  rpc.idontwantIdCount = 0u32
+  rpc.hasControl = 0u32
+}
+
+// An empty RPC (every count 0), for Clever-side callers; C/Wasm callers zero the memory.
+fun gsRpcNew(): GsRpc = GsRpc(
+  0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+  [gsSubOptZero(); 32], [gsWireMsgZero(); 32],
+  [gsCtrlIHaveZero(); 16], [0u64; 64],
+  [gsCtrlIWantZero(); 16], [0u64; 64],
+  [gsCtrlGraftZero(); 16], [gsCtrlPruneZero(); 16], [gsPeerInfoZero(); 32],
+  [gsCtrlIDontWantZero(); 16], [0u64; 64]
+)
+
+// ---- Protobuf RPC Decoder -------------------------------------------------------------------
+
+private fun gsDecodeSubOpt(src: &Bytes, start: U64, end: U64, out: &mut GsSubOpt): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  out.subscribe = 0u8
+  out.hasSubscribe = 0u8
+  out.hasTopic = 0u8
+  out.topic = 0u64
+  var p = start
+  while (p < end) decreases (end - p) {
+    val w = ld64(src, p)
+    val t1 = w & 0xFFu64
+    val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
+    val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
+    if (tl == 0u64 || !tagOk(tag)) { return err(E_TAG, p) }
+    val q = p + (tl & 7u64)
+    if (q <= p || q > end) { return err(E_TRUNCATED, p) }
+    val field = tagField(tag)
+    val wt = tagWire(tag)
+    if (field == 1u64 && wt == WT_VARINT) {
+      val (v, np) = rdVar(src, q, ld64(src, q))
+      if (np == 0u64) { return err(E_VARINT, q) }
+      if (np <= p || np > end) { return err(E_TRUNCATED, q) }
+      out.subscribe = if (v != 0u64) { 1u8 } else { 0u8 }
+      out.hasSubscribe = 1u8
+      p = np
+    } else if (field == 2u64 && wt == WT_LEN) {
+      val (n, np) = rdVar(src, q, ld64(src, q))
+      if (np == 0u64 || np -% q > 5u64) { return err(E_VARINT, q) }
+      if (np > end || n > end - np) { return err(E_TRUNCATED, q) }
+      if (!strOk(src, np, n)) { return err(E_UTF8, np) }
+      out.topic = spanPack(np, n)
+      out.hasTopic = 1u8
+      val nextP = np + n
+      if (nextP <= p || nextP > end) { return err(E_TRUNCATED, p) }
+      p = nextP
+    } else {
+      val np = skipField(src, q, end, tag, MAX_DEPTH)
+      if (isError(np)) { return np }
+      if (np <= p || np > end) { return err(E_TRUNCATED, p) }
+      p = np
+    }
+  }
+  p
+}
+
+private fun gsDecodeWireMsg(src: &Bytes, start: U64, end: U64, out: &mut GsWireMsg): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  out.present = 0u32
+  out.from = 0u64
+  out.payload = 0u64
+  out.seqno = 0u64
+  out.topic = 0u64
+  out.signature = 0u64
+  out.key = 0u64
+  var p = start
+  while (p < end) decreases (end - p) {
+    val w = ld64(src, p)
+    val t1 = w & 0xFFu64
+    val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
+    val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
+    if (tl == 0u64 || !tagOk(tag)) { return err(E_TAG, p) }
+    val q = p + (tl & 7u64)
+    if (q <= p || q > end) { return err(E_TRUNCATED, p) }
+    val field = tagField(tag)
+    val wt = tagWire(tag)
+    if (field >= 1u64 && field <= 6u64 && wt == WT_LEN) {
+      val (n, np) = rdVar(src, q, ld64(src, q))
+      if (np == 0u64 || np -% q > 5u64) { return err(E_VARINT, q) }
+      if (np > end || n > end - np) { return err(E_TRUNCATED, q) }
+      val span = spanPack(np, n)
+      if (field == 1u64) { out.from = span; out.present = out.present | GS_MSG_HAS_FROM }
+      else if (field == 2u64) { out.payload = span; out.present = out.present | GS_MSG_HAS_DATA }
+      else if (field == 3u64) { out.seqno = span; out.present = out.present | GS_MSG_HAS_SEQNO }
+      else if (field == 4u64) {
+        if (!strOk(src, np, n)) { return err(E_UTF8, np) }
+        out.topic = span
+        out.present = out.present | GS_MSG_HAS_TOPIC
+      }
+      else if (field == 5u64) { out.signature = span; out.present = out.present | GS_MSG_HAS_SIG }
+      else { out.key = span; out.present = out.present | GS_MSG_HAS_KEY }
+      val nextP = np + n
+      if (nextP <= p || nextP > end) { return err(E_TRUNCATED, p) }
+      p = nextP
+    } else {
+      val np = skipField(src, q, end, tag, MAX_DEPTH)
+      if (isError(np)) { return np }
+      if (np <= p || np > end) { return err(E_TRUNCATED, p) }
+      p = np
+    }
+  }
+  p
+}
+
+private fun gsDecodePeerInfo(src: &Bytes, start: U64, end: U64, out: &mut GsPeerInfo): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  out.present = 0u32
+  out.peerId = 0u64
+  out.signedPeerRecord = 0u64
+  var p = start
+  while (p < end) decreases (end - p) {
+    val w = ld64(src, p)
+    val t1 = w & 0xFFu64
+    val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
+    val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
+    if (tl == 0u64 || !tagOk(tag)) { return err(E_TAG, p) }
+    val q = p + (tl & 7u64)
+    if (q <= p || q > end) { return err(E_TRUNCATED, p) }
+    val field = tagField(tag)
+    val wt = tagWire(tag)
+    if ((field == 1u64 || field == 2u64) && wt == WT_LEN) {
+      val (n, np) = rdVar(src, q, ld64(src, q))
+      if (np == 0u64 || np -% q > 5u64) { return err(E_VARINT, q) }
+      if (np > end || n > end - np) { return err(E_TRUNCATED, q) }
+      if (field == 1u64) { out.peerId = spanPack(np, n); out.present = out.present | GS_PEER_HAS_ID }
+      else { out.signedPeerRecord = spanPack(np, n); out.present = out.present | GS_PEER_HAS_SPR }
+      val nextP = np + n
+      if (nextP <= p || nextP > end) { return err(E_TRUNCATED, p) }
+      p = nextP
+    } else {
+      val np = skipField(src, q, end, tag, MAX_DEPTH)
+      if (isError(np)) { return np }
+      if (np <= p || np > end) { return err(E_TRUNCATED, p) }
+      p = np
+    }
+  }
+  p
+}
+
+private fun gsDecodeCtrlIHave(src: &Bytes, start: U64, end: U64, rpc: &mut GsRpc): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  val ci = rpc.ihaveCount.toU64()
+  if (ci >= GS_MAX_CTRL_PER_RPC) { return err(GS_E_CAP, start) }
+  val idStart = rpc.ihaveIdCount
+  var topicSpan = 0u64
+  var sp = start
+  while (sp < end) decreases (end - sp) {
+    val sw = ld64(src, sp)
+    val st1 = sw & 0xFFu64
+    val stag = if (st1 < 128u64) { st1 } else { tagVal(sw) }
+    val stl = if (st1 < 128u64) { 1u64 } else { tagLen(sw) }
+    if (stl == 0u64 || !tagOk(stag)) { return err(E_TAG, sp) }
+    val sq = sp + (stl & 7u64)
+    if (sq <= sp || sq > end) { return err(E_TRUNCATED, sp) }
+    val sf = tagField(stag)
+    val swt = tagWire(stag)
+    if ((sf == 1u64 || sf == 2u64) && swt == WT_LEN) {
+      val (sn, snp) = rdVar(src, sq, ld64(src, sq))
+      if (snp == 0u64 || snp -% sq > 5u64) { return err(E_VARINT, sq) }
+      if (snp > end || sn > end - snp) { return err(E_TRUNCATED, sq) }
+      if (sf == 1u64) {
+        if (!strOk(src, snp, sn)) { return err(E_UTF8, snp) }
+        topicSpan = spanPack(snp, sn)
+      } else {
+        val idIdx = rpc.ihaveIdCount.toU64()
+        if (idIdx >= GS_MAX_IDS_PER_RPC) { return err(GS_E_CAP, sp) }
+        rpc.ihaveIds[idIdx] = spanPack(snp, sn)
+        rpc.ihaveIdCount = rpc.ihaveIdCount +% 1u32
+      }
+      val nextSp = snp + sn
+      if (nextSp <= sp || nextSp > end) { return err(E_TRUNCATED, sp) }
+      sp = nextSp
+    } else {
+      val snp = skipField(src, sq, end, stag, MAX_DEPTH)
+      if (isError(snp)) { return snp }
+      if (snp <= sp || snp > end) { return err(E_TRUNCATED, sp) }
+      sp = snp
+    }
+  }
+  rpc.ihave[ci] = GsCtrlIHave(topicSpan, idStart, rpc.ihaveIdCount -% idStart)
+  rpc.ihaveCount = rpc.ihaveCount +% 1u32
+  sp
+}
+
+private fun gsDecodeCtrlIWant(src: &Bytes, start: U64, end: U64, rpc: &mut GsRpc): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  val ci = rpc.iwantCount.toU64()
+  if (ci >= GS_MAX_CTRL_PER_RPC) { return err(GS_E_CAP, start) }
+  val idStart = rpc.iwantIdCount
+  var sp = start
+  while (sp < end) decreases (end - sp) {
+    val sw = ld64(src, sp)
+    val st1 = sw & 0xFFu64
+    val stag = if (st1 < 128u64) { st1 } else { tagVal(sw) }
+    val stl = if (st1 < 128u64) { 1u64 } else { tagLen(sw) }
+    if (stl == 0u64 || !tagOk(stag)) { return err(E_TAG, sp) }
+    val sq = sp + (stl & 7u64)
+    if (sq <= sp || sq > end) { return err(E_TRUNCATED, sp) }
+    if (tagField(stag) == 1u64 && tagWire(stag) == WT_LEN) {
+      val (sn, snp) = rdVar(src, sq, ld64(src, sq))
+      if (snp == 0u64 || snp -% sq > 5u64) { return err(E_VARINT, sq) }
+      if (snp > end || sn > end - snp) { return err(E_TRUNCATED, sq) }
+      val idIdx = rpc.iwantIdCount.toU64()
+      if (idIdx >= GS_MAX_IDS_PER_RPC) { return err(GS_E_CAP, sp) }
+      rpc.iwantIds[idIdx] = spanPack(snp, sn)
+      rpc.iwantIdCount = rpc.iwantIdCount +% 1u32
+      val nextSp = snp + sn
+      if (nextSp <= sp || nextSp > end) { return err(E_TRUNCATED, sp) }
+      sp = nextSp
+    } else {
+      val snp = skipField(src, sq, end, stag, MAX_DEPTH)
+      if (isError(snp)) { return snp }
+      if (snp <= sp || snp > end) { return err(E_TRUNCATED, sp) }
+      sp = snp
+    }
+  }
+  rpc.iwant[ci] = GsCtrlIWant(idStart, rpc.iwantIdCount -% idStart)
+  rpc.iwantCount = rpc.iwantCount +% 1u32
+  sp
+}
+
+private fun gsDecodeCtrlGraft(src: &Bytes, start: U64, end: U64, rpc: &mut GsRpc): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  val ci = rpc.graftCount.toU64()
+  if (ci >= GS_MAX_CTRL_PER_RPC) { return err(GS_E_CAP, start) }
+  var topicSpan = 0u64
+  var sp = start
+  while (sp < end) decreases (end - sp) {
+    val sw = ld64(src, sp)
+    val st1 = sw & 0xFFu64
+    val stag = if (st1 < 128u64) { st1 } else { tagVal(sw) }
+    val stl = if (st1 < 128u64) { 1u64 } else { tagLen(sw) }
+    if (stl == 0u64 || !tagOk(stag)) { return err(E_TAG, sp) }
+    val sq = sp + (stl & 7u64)
+    if (sq <= sp || sq > end) { return err(E_TRUNCATED, sp) }
+    if (tagField(stag) == 1u64 && tagWire(stag) == WT_LEN) {
+      val (sn, snp) = rdVar(src, sq, ld64(src, sq))
+      if (snp == 0u64 || snp -% sq > 5u64) { return err(E_VARINT, sq) }
+      if (snp > end || sn > end - snp) { return err(E_TRUNCATED, sq) }
+      if (!strOk(src, snp, sn)) { return err(E_UTF8, snp) }
+      topicSpan = spanPack(snp, sn)
+      val nextSp = snp + sn
+      if (nextSp <= sp || nextSp > end) { return err(E_TRUNCATED, sp) }
+      sp = nextSp
+    } else {
+      val snp = skipField(src, sq, end, stag, MAX_DEPTH)
+      if (isError(snp)) { return snp }
+      if (snp <= sp || snp > end) { return err(E_TRUNCATED, sp) }
+      sp = snp
+    }
+  }
+  rpc.graft[ci] = GsCtrlGraft(topicSpan)
+  rpc.graftCount = rpc.graftCount +% 1u32
+  sp
+}
+
+private fun gsDecodeCtrlPrune(src: &Bytes, start: U64, end: U64, rpc: &mut GsRpc): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  val ci = rpc.pruneCount.toU64()
+  if (ci >= GS_MAX_CTRL_PER_RPC) { return err(GS_E_CAP, start) }
+  val pStart = rpc.prunePeerCount
+  var topicSpan = 0u64
+  var backoff = 0u64
+  var hasBackoff = 0u8
+  var sp = start
+  while (sp < end) decreases (end - sp) {
+    val sw = ld64(src, sp)
+    val st1 = sw & 0xFFu64
+    val stag = if (st1 < 128u64) { st1 } else { tagVal(sw) }
+    val stl = if (st1 < 128u64) { 1u64 } else { tagLen(sw) }
+    if (stl == 0u64 || !tagOk(stag)) { return err(E_TAG, sp) }
+    val sq = sp + (stl & 7u64)
+    if (sq <= sp || sq > end) { return err(E_TRUNCATED, sp) }
+    val sf = tagField(stag)
+    val swt = tagWire(stag)
+    if ((sf == 1u64 || sf == 2u64) && swt == WT_LEN) {
+      val (sn, snp) = rdVar(src, sq, ld64(src, sq))
+      if (snp == 0u64 || snp -% sq > 5u64) { return err(E_VARINT, sq) }
+      if (snp > end || sn > end - snp) { return err(E_TRUNCATED, sq) }
+      if (sf == 1u64) {
+        if (!strOk(src, snp, sn)) { return err(E_UTF8, snp) }
+        topicSpan = spanPack(snp, sn)
+      } else {
+        val pi = rpc.prunePeerCount.toU64()
+        if (pi >= GS_MAX_PRUNE_PEERS_RPC) { return err(GS_E_CAP, sp) }
+        var pinfo = gsPeerInfoZero()
+        val r = gsDecodePeerInfo(src, snp, snp + sn, pinfo)
+        if (isError(r)) { return r }
+        rpc.prunePeers[pi] = pinfo
+        rpc.prunePeerCount = rpc.prunePeerCount +% 1u32
+      }
+      val nextSp = snp + sn
+      if (nextSp <= sp || nextSp > end) { return err(E_TRUNCATED, sp) }
+      sp = nextSp
+    } else if (sf == 3u64 && swt == WT_VARINT) {
+      val (v, snp) = rdVar(src, sq, ld64(src, sq))
+      if (snp == 0u64) { return err(E_VARINT, sq) }
+      if (snp <= sp || snp > end) { return err(E_TRUNCATED, sq) }
+      backoff = v
+      hasBackoff = 1u8
+      sp = snp
+    } else {
+      val snp = skipField(src, sq, end, stag, MAX_DEPTH)
+      if (isError(snp)) { return snp }
+      if (snp <= sp || snp > end) { return err(E_TRUNCATED, sp) }
+      sp = snp
+    }
+  }
+  rpc.prune[ci] = GsCtrlPrune(
+    hasBackoff, 0u8, pStart.truncU16(), (rpc.prunePeerCount -% pStart).truncU16(), 0u16,
+    topicSpan, backoff
+  )
+  rpc.pruneCount = rpc.pruneCount +% 1u32
+  sp
+}
+
+private fun gsDecodeCtrlIDontWant(src: &Bytes, start: U64, end: U64, rpc: &mut GsRpc): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  val ci = rpc.idontwantCount.toU64()
+  if (ci >= GS_MAX_CTRL_PER_RPC) { return err(GS_E_CAP, start) }
+  val idStart = rpc.idontwantIdCount
+  var sp = start
+  while (sp < end) decreases (end - sp) {
+    val sw = ld64(src, sp)
+    val st1 = sw & 0xFFu64
+    val stag = if (st1 < 128u64) { st1 } else { tagVal(sw) }
+    val stl = if (st1 < 128u64) { 1u64 } else { tagLen(sw) }
+    if (stl == 0u64 || !tagOk(stag)) { return err(E_TAG, sp) }
+    val sq = sp + (stl & 7u64)
+    if (sq <= sp || sq > end) { return err(E_TRUNCATED, sp) }
+    if (tagField(stag) == 1u64 && tagWire(stag) == WT_LEN) {
+      val (sn, snp) = rdVar(src, sq, ld64(src, sq))
+      if (snp == 0u64 || snp -% sq > 5u64) { return err(E_VARINT, sq) }
+      if (snp > end || sn > end - snp) { return err(E_TRUNCATED, sq) }
+      val idIdx = rpc.idontwantIdCount.toU64()
+      if (idIdx >= GS_MAX_IDS_PER_RPC) { return err(GS_E_CAP, sp) }
+      rpc.idontwantIds[idIdx] = spanPack(snp, sn)
+      rpc.idontwantIdCount = rpc.idontwantIdCount +% 1u32
+      val nextSp = snp + sn
+      if (nextSp <= sp || nextSp > end) { return err(E_TRUNCATED, sp) }
+      sp = nextSp
+    } else {
+      val snp = skipField(src, sq, end, stag, MAX_DEPTH)
+      if (isError(snp)) { return snp }
+      if (snp <= sp || snp > end) { return err(E_TRUNCATED, sp) }
+      sp = snp
+    }
+  }
+  rpc.idontwant[ci] = GsCtrlIDontWant(idStart, rpc.idontwantIdCount -% idStart)
+  rpc.idontwantCount = rpc.idontwantCount +% 1u32
+  sp
+}
+
+private fun gsDecodeControl(src: &Bytes, start: U64, end: U64, rpc: &mut GsRpc): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  rpc.hasControl = 1u32
+  var p = start
+  while (p < end) decreases (end - p) {
+    val w = ld64(src, p)
+    val t1 = w & 0xFFu64
+    val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
+    val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
+    if (tl == 0u64 || !tagOk(tag)) { return err(E_TAG, p) }
+    val q = p + (tl & 7u64)
+    if (q <= p || q > end) { return err(E_TRUNCATED, p) }
+    val field = tagField(tag)
+    val wt = tagWire(tag)
+
+    if (field >= 1u64 && field <= 5u64 && wt == WT_LEN) {
+      val (n, np) = rdVar(src, q, ld64(src, q))
+      if (np == 0u64 || np -% q > 5u64) { return err(E_VARINT, q) }
+      if (np > end || n > end - np) { return err(E_TRUNCATED, q) }
+      val subEnd = np + n
+      if (subEnd <= p || subEnd > end) { return err(E_TRUNCATED, p) }
+      val r = if (field == 1u64) { gsDecodeCtrlIHave(src, np, subEnd, rpc) }
+              else if (field == 2u64) { gsDecodeCtrlIWant(src, np, subEnd, rpc) }
+              else if (field == 3u64) { gsDecodeCtrlGraft(src, np, subEnd, rpc) }
+              else if (field == 4u64) { gsDecodeCtrlPrune(src, np, subEnd, rpc) }
+              else { gsDecodeCtrlIDontWant(src, np, subEnd, rpc) }
+      if (isError(r)) { return r }
+      p = subEnd
+    } else {
+      val np = skipField(src, q, end, tag, MAX_DEPTH)
+      if (isError(np)) { return np }
+      if (np <= p || np > end) { return err(E_TRUNCATED, p) }
+      p = np
+    }
+  }
+  p
+}
+
+fun gsDecodeRpcRange(src: &Bytes, start: U64, end: U64, rpc: &mut GsRpc): U64 {
+  if (end > src.len || start > end || src.len > MAX_LEN) { return err(E_TRUNCATED, start) }
+  if (end - start > GS_MAX_RPC_BYTES) { return err(E_TOO_LARGE, start) }
+  gsRpcReset(rpc)
+
+  var p = start
+  while (p < end) decreases (end - p) {
+    val w = ld64(src, p)
+    val t1 = w & 0xFFu64
+    val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
+    val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
+    if (tl == 0u64 || !tagOk(tag)) { return err(E_TAG, p) }
+    val q = p + (tl & 7u64)
+    if (q <= p || q > end) { return err(E_TRUNCATED, p) }
+    val field = tagField(tag)
+    val wt = tagWire(tag)
+
+    if ((field == 1u64 || field == 2u64 || field == 3u64) && wt == WT_LEN) {
+      val (n, np) = rdVar(src, q, ld64(src, q))
+      if (np == 0u64 || np -% q > 5u64) { return err(E_VARINT, q) }
+      if (np > end || n > end - np) { return err(E_TRUNCATED, q) }
+      if (field == 1u64) {
+        val idx = rpc.subCount.toU64()
+        if (idx >= GS_MAX_SUBS_PER_RPC) { return err(GS_E_CAP, p) }
+        var so = gsSubOptZero()
+        val r = gsDecodeSubOpt(src, np, np + n, so)
+        if (isError(r)) { return r }
+        rpc.subs[idx] = so
+        rpc.subCount = rpc.subCount +% 1u32
+      } else if (field == 2u64) {
+        val idx = rpc.pubCount.toU64()
+        if (idx >= GS_MAX_PUBLISH_PER_RPC) { return err(GS_E_CAP, p) }
+        var wm = gsWireMsgZero()
+        val r = gsDecodeWireMsg(src, np, np + n, wm)
+        if (isError(r)) { return r }
+        rpc.publish[idx] = wm
+        rpc.pubCount = rpc.pubCount +% 1u32
+      } else {
+        val r = gsDecodeControl(src, np, np + n, rpc)
+        if (isError(r)) { return r }
+      }
+      val nextP = np + n
+      if (nextP <= p || nextP > end) { return err(E_TRUNCATED, p) }
+      p = nextP
+    } else {
+      val np = skipField(src, q, end, tag, MAX_DEPTH)
+      if (isError(np)) { return np }
+      if (np <= p || np > end) { return err(E_TRUNCATED, p) }
+      p = np
+    }
+  }
+  p
+}
+
+fun gsDecodeRpc(src: &Bytes, rpc: &mut GsRpc): U64 =
+  gsDecodeRpcRange(src, 0u64, src.len, rpc)
+
+// Decode a length-prefixed GossipSub RPC frame using canonical unsigned varint (`lpFrameDecode`).
+fun gsDecodeRpcFramed(src: &Bytes, maxBytes: U64, rpc: &mut GsRpc): U64 {
+  val cap = if (maxBytes > GS_MAX_RPC_BYTES) { GS_MAX_RPC_BYTES } else { maxBytes }
+  val (off, len, nextOff) = lpFrameDecode(src, 0u64, cap)
+  if (lpIsErr(off)) { return off }
+  val r = gsDecodeRpcRange(src, off, off + len, rpc)
+  if (isError(r)) { return r }
+  nextOff
+}
+
+// ---- Protobuf RPC Encoder -------------------------------------------------------------------
+
+private fun gsEncodeControlBack(dst: &mut Bytes, o0: U64, buf: &Bytes, rpc: &GsRpc): U64 {
+  if (isError(o0)) { return o0 }
+  val idwc = rpc.idontwantCount.toU64()
+  val prc = rpc.pruneCount.toU64()
+  val grc = rpc.graftCount.toU64()
+  val iwc = rpc.iwantCount.toU64()
+  val ihc = rpc.ihaveCount.toU64()
+  if (idwc > GS_MAX_CTRL_PER_RPC || prc > GS_MAX_CTRL_PER_RPC ||
+      grc > GS_MAX_CTRL_PER_RPC || iwc > GS_MAX_CTRL_PER_RPC || ihc > GS_MAX_CTRL_PER_RPC) {
+    return err(GS_E_CAP, 0u64)
+  }
+  if (idwc == 0u64 && prc == 0u64 && grc == 0u64 && iwc == 0u64 && ihc == 0u64 && rpc.hasControl == 0u32) {
+    return o0
+  }
+  var o = o0
+
+  // 5: idontwant (v1.2)
+  for (i in 0u64 until idwc) {
+    val idx = (idwc - 1u64) - i
+    if (idx < GS_MAX_CTRL_PER_RPC) {
+      val item = rpc.idontwant[idx]
+      val subEnd = o
+      val cnt = item.idCount.toU64()
+      val st = item.idStart.toU64()
+      if (st > GS_MAX_IDS_PER_RPC || cnt > GS_MAX_IDS_PER_RPC - st) { return err(GS_E_CAP, 0u64) }
+      for (j in 0u64 until cnt) {
+        val k = st + (cnt - 1u64) - j
+        if (k < GS_MAX_IDS_PER_RPC) { o = pbPutLenFieldBack(dst, o, 1u64, buf, rpc.idontwantIds[k]) }
+      }
+      if (isError(o) || o > subEnd) { return if (isError(o)) { o } else { err(E_OUTPUT, 0u64) } }
+      o = pbPutVarBack(dst, o, subEnd - o)
+      o = pbPutTagBack(dst, o, 5u64, WT_LEN)
+    }
+  }
+
+  // 4: prune
+  for (i in 0u64 until prc) {
+    val idx = (prc - 1u64) - i
+    if (idx < GS_MAX_CTRL_PER_RPC) {
+      val item = rpc.prune[idx]
+      val subEnd = o
+      if (item.hasBackoff != 0u8) {
+        o = pbPutVarBack(dst, o, item.backoff)
+        o = pbPutTagBack(dst, o, 3u64, WT_VARINT)
+      }
+      val pcnt = item.peerCount.toU64()
+      val pst = item.peerStart.toU64()
+      if (pst > GS_MAX_PRUNE_PEERS_RPC || pcnt > GS_MAX_PRUNE_PEERS_RPC - pst) { return err(GS_E_CAP, 0u64) }
+      for (j in 0u64 until pcnt) {
+        val k = pst + (pcnt - 1u64) - j
+        if (k < GS_MAX_PRUNE_PEERS_RPC) {
+          val pi = rpc.prunePeers[k]
+          val pEnd = o
+          if ((pi.present & GS_PEER_HAS_SPR) != 0u32) {
+            o = pbPutLenFieldBack(dst, o, 2u64, buf, pi.signedPeerRecord)
+          }
+          if ((pi.present & GS_PEER_HAS_ID) != 0u32) {
+            o = pbPutLenFieldBack(dst, o, 1u64, buf, pi.peerId)
+          }
+          if (isError(o) || o > pEnd) { return if (isError(o)) { o } else { err(E_OUTPUT, 0u64) } }
+          o = pbPutVarBack(dst, o, pEnd - o)
+          o = pbPutTagBack(dst, o, 2u64, WT_LEN)
+        }
+      }
+      if (spanLen(item.topic) > 0u64) {
+        o = pbPutLenFieldBack(dst, o, 1u64, buf, item.topic)
+      }
+      if (isError(o) || o > subEnd) { return if (isError(o)) { o } else { err(E_OUTPUT, 0u64) } }
+      o = pbPutVarBack(dst, o, subEnd - o)
+      o = pbPutTagBack(dst, o, 4u64, WT_LEN)
+    }
+  }
+
+  // 3: graft
+  for (i in 0u64 until grc) {
+    val idx = (grc - 1u64) - i
+    if (idx < GS_MAX_CTRL_PER_RPC) {
+      val subEnd = o
+      o = pbPutLenFieldBack(dst, o, 1u64, buf, rpc.graft[idx].topic)
+      if (isError(o) || o > subEnd) { return if (isError(o)) { o } else { err(E_OUTPUT, 0u64) } }
+      o = pbPutVarBack(dst, o, subEnd - o)
+      o = pbPutTagBack(dst, o, 3u64, WT_LEN)
+    }
+  }
+
+  // 2: iwant
+  for (i in 0u64 until iwc) {
+    val idx = (iwc - 1u64) - i
+    if (idx < GS_MAX_CTRL_PER_RPC) {
+      val item = rpc.iwant[idx]
+      val subEnd = o
+      val cnt = item.idCount.toU64()
+      val st = item.idStart.toU64()
+      if (st > GS_MAX_IDS_PER_RPC || cnt > GS_MAX_IDS_PER_RPC - st) { return err(GS_E_CAP, 0u64) }
+      for (j in 0u64 until cnt) {
+        val k = st + (cnt - 1u64) - j
+        if (k < GS_MAX_IDS_PER_RPC) { o = pbPutLenFieldBack(dst, o, 1u64, buf, rpc.iwantIds[k]) }
+      }
+      if (isError(o) || o > subEnd) { return if (isError(o)) { o } else { err(E_OUTPUT, 0u64) } }
+      o = pbPutVarBack(dst, o, subEnd - o)
+      o = pbPutTagBack(dst, o, 2u64, WT_LEN)
+    }
+  }
+
+  // 1: ihave
+  for (i in 0u64 until ihc) {
+    val idx = (ihc - 1u64) - i
+    if (idx < GS_MAX_CTRL_PER_RPC) {
+      val item = rpc.ihave[idx]
+      val subEnd = o
+      val cnt = item.idCount.toU64()
+      val st = item.idStart.toU64()
+      if (st > GS_MAX_IDS_PER_RPC || cnt > GS_MAX_IDS_PER_RPC - st) { return err(GS_E_CAP, 0u64) }
+      for (j in 0u64 until cnt) {
+        val k = st + (cnt - 1u64) - j
+        if (k < GS_MAX_IDS_PER_RPC) { o = pbPutLenFieldBack(dst, o, 2u64, buf, rpc.ihaveIds[k]) }
+      }
+      if (spanLen(item.topic) > 0u64) {
+        o = pbPutLenFieldBack(dst, o, 1u64, buf, item.topic)
+      }
+      if (isError(o) || o > subEnd) { return if (isError(o)) { o } else { err(E_OUTPUT, 0u64) } }
+      o = pbPutVarBack(dst, o, subEnd - o)
+      o = pbPutTagBack(dst, o, 1u64, WT_LEN)
+    }
+  }
+
+  if (isError(o) || o > o0) { return if (isError(o)) { o } else { err(E_OUTPUT, 0u64) } }
+  val ctrlLen = o0 - o
+  o = pbPutVarBack(dst, o, ctrlLen)
+  pbPutTagBack(dst, o, 3u64, WT_LEN)
+}
+
+fun gsEncodeRpcBack(dst: &mut Bytes, o0: U64, buf: &Bytes, rpc: &GsRpc): U64 {
+  val sc = rpc.subCount.toU64()
+  val pc = rpc.pubCount.toU64()
+  if (sc > GS_MAX_SUBS_PER_RPC || pc > GS_MAX_PUBLISH_PER_RPC) { return err(GS_E_CAP, 0u64) }
+  var o = o0
+
+  // Field 3: control
+  o = gsEncodeControlBack(dst, o, buf, rpc)
+
+  // Field 2: publish messages (reverse order)
+  for (i in 0u64 until pc) {
+    val idx = (pc - 1u64) - i
+    if (idx < GS_MAX_PUBLISH_PER_RPC) {
+      val m = rpc.publish[idx]
+      val mEnd = o
+      if ((m.present & GS_MSG_HAS_KEY) != 0u32) { o = pbPutLenFieldBack(dst, o, 6u64, buf, m.key) }
+      if ((m.present & GS_MSG_HAS_SIG) != 0u32) { o = pbPutLenFieldBack(dst, o, 5u64, buf, m.signature) }
+      if ((m.present & GS_MSG_HAS_TOPIC) != 0u32) { o = pbPutLenFieldBack(dst, o, 4u64, buf, m.topic) }
+      if ((m.present & GS_MSG_HAS_SEQNO) != 0u32) { o = pbPutLenFieldBack(dst, o, 3u64, buf, m.seqno) }
+      if ((m.present & GS_MSG_HAS_DATA) != 0u32) { o = pbPutLenFieldBack(dst, o, 2u64, buf, m.payload) }
+      if ((m.present & GS_MSG_HAS_FROM) != 0u32) { o = pbPutLenFieldBack(dst, o, 1u64, buf, m.from) }
+      if (isError(o) || o > mEnd) { return if (isError(o)) { o } else { err(E_OUTPUT, 0u64) } }
+      o = pbPutVarBack(dst, o, mEnd - o)
+      o = pbPutTagBack(dst, o, 2u64, WT_LEN)
+    }
+  }
+
+  // Field 1: subscriptions (reverse order)
+  for (i in 0u64 until sc) {
+    val idx = (sc - 1u64) - i
+    if (idx < GS_MAX_SUBS_PER_RPC) {
+      val s = rpc.subs[idx]
+      val sEnd = o
+      if (s.hasTopic != 0u8) { o = pbPutLenFieldBack(dst, o, 2u64, buf, s.topic) }
+      if (s.hasSubscribe != 0u8) {
+        o = pbPutVarBack(dst, o, s.subscribe.toU64())
+        o = pbPutTagBack(dst, o, 1u64, WT_VARINT)
+      }
+      if (isError(o) || o > sEnd) { return if (isError(o)) { o } else { err(E_OUTPUT, 0u64) } }
+      o = pbPutVarBack(dst, o, sEnd - o)
+      o = pbPutTagBack(dst, o, 1u64, WT_LEN)
+    }
+  }
+  o
+}
+
+fun gsEncodeRpc(dst: &mut Bytes, buf: &Bytes, rpc: &GsRpc): U64 {
+  if (dst.len > MAX_LEN || buf.len > MAX_LEN) { return err(E_TOO_LARGE, 0u64) }
+  val start = gsEncodeRpcBack(dst, dst.len, buf, rpc)
+  pbFinishForward(dst, start)
+}
+
+fun gsEncodeRpcFramed(dst: &mut Bytes, buf: &Bytes, rpc: &GsRpc): U64 {
+  if (dst.len > MAX_LEN || buf.len > MAX_LEN) { return err(E_TOO_LARGE, 0u64) }
+  val bodyStart = gsEncodeRpcBack(dst, dst.len, buf, rpc)
+  if (isError(bodyStart)) { return bodyStart }
+  if (bodyStart > dst.len) { return err(E_OUTPUT, 0u64) }
+  val bodyLen = dst.len - bodyStart
+  if (bodyLen > GS_MAX_RPC_BYTES) { return err(GS_E_CAP, 0u64) }
+  val frameStart = pbPutVarBack(dst, bodyStart, bodyLen)
+  pbFinishForward(dst, frameStart)
+}
+
+// ---- Message ID Helpers (SHA-256 default or author||seqno) ----------------------------------
+
+fun gsDefaultMsgId(out: &mut Array<U8, 32>, topic: &Bytes, payload: &Bytes) {
+  libp2pSha256Two(out, topic, payload)
+}
+
+fun gsAuthorSeqMsgId(out: &mut Array<U8, 32>, from: &Bytes, seqno: &Bytes) {
+  libp2pSha256Two(out, from, seqno)
+}
+
+fun gsMsgIdEq(a: &Array<U8, 32>, b: &Array<U8, 32>): Bool = kadKeysEqual(a, b)
+
+// ---- GossipSub v1.1 / v1.2 Sans-I/O Protocol Engine -----------------------------------------
+
+const GS_MAX_PEERS: U64            = 64u64
+const GS_MAX_TOPICS: U64           = 16u64
+const GS_MAX_TOPIC_NAME: U64       = 64u64
+const GS_SEEN_CAP: U64             = 256u64
+const GS_MCACHE_SLOTS: U64         = 160u64 // 5 ticks * 32 msgs/tick
+const GS_MCACHE_PER_TICK: U64      = 32u64
+const GS_IDONTWANT_PER_PEER: U64   = 16u64
+const GS_OUTBOX_CAP: U64           = 128u64
+const GS_OPP_GRAFT_TICKS: U64      = 60u64 // GossipSub v1.1 opportunisticGraftTicks
+const GS_OPP_GRAFT_PEERS: U64      = 2u64  // GossipSub v1.1 opportunisticGraftPeers
+
+// Outbound sans-I/O action kinds emitted by `gsHandleRpc`, `gsPublish`, `gsHeartbeat`.
+const GS_ACT_NONE: U8           = 0u8
+const GS_ACT_FORWARD: U8        = 1u8 // forward published message (topicIdx, msgId) to peerIdx
+const GS_ACT_DELIVER_APP: U8    = 2u8 // deliver newly seen message (topicIdx, msgId) to local app
+const GS_ACT_SEND_GRAFT: U8     = 3u8 // send GRAFT(topicIdx) to peerIdx
+const GS_ACT_SEND_PRUNE: U8     = 4u8 // send PRUNE(topicIdx, param=backoffSec) to peerIdx
+const GS_ACT_SEND_IHAVE: U8     = 5u8 // send IHAVE(topicIdx, msgId) to peerIdx
+const GS_ACT_SEND_IWANT: U8     = 6u8 // send IWANT(msgId) to peerIdx
+const GS_ACT_SEND_IDONTWANT: U8 = 7u8 // v1.2: send IDONTWANT(msgId) to peerIdx
+const GS_ACT_SEND_SUB: U8       = 8u8 // send SubOpts(topicIdx, param=1 sub / 0 unsub) to peerIdx
+const GS_ACT_SEND_CACHED: U8    = 9u8 // respond to IWANT with cached message (topicIdx, msgId, param=mcacheSlot)
+
+data GsAction(
+  val kind: U8,
+  val peerIdx: U8,
+  val topicIdx: U8,
+  val pad0: U8,
+  val param: U32,
+  val msgId: Array<U8, 32>
+)
+
+data GsOutbox(
+  val count: U32,
+  val dropped: U32,
+  val items: Array<GsAction, 128>
+)
+
+fun gsActionZero(): GsAction = GsAction(GS_ACT_NONE, 0u8, 0u8, 0u8, 0u32, [0u8; 32])
+
+fun gsOutboxNew(): GsOutbox = GsOutbox(0u32, 0u32, [gsActionZero(); 128])
+
+fun gsOutboxReset(ob: &mut GsOutbox) {
+  ob.count = 0u32
+  ob.dropped = 0u32
+}
+
+private fun gsEmit(ob: &mut GsOutbox, kind: U8, peerIdx: U64, topicIdx: U64, param: U32, msgId: &Array<U8, 32>) {
+  val idx = ob.count.toU64()
+  if (idx >= GS_OUTBOX_CAP) {
+    ob.dropped = ob.dropped +% 1u32
+    return
+  }
+  ob.items[idx] = GsAction(kind, peerIdx.truncU8(), topicIdx.truncU8(), 0u8, param, [
+    msgId[0], msgId[1], msgId[2], msgId[3], msgId[4], msgId[5], msgId[6], msgId[7],
+    msgId[8], msgId[9], msgId[10], msgId[11], msgId[12], msgId[13], msgId[14], msgId[15],
+    msgId[16], msgId[17], msgId[18], msgId[19], msgId[20], msgId[21], msgId[22], msgId[23],
+    msgId[24], msgId[25], msgId[26], msgId[27], msgId[28], msgId[29], msgId[30], msgId[31]
+  ])
+  ob.count = ob.count +% 1u32
+}
+
+data GsConfig(
+  val d: U32,
+  val dLow: U32,
+  val dHigh: U32,
+  val dLazy: U32,
+  val dScore: U32,
+  val dOut: U32,
+  val historyLen: U32,
+  val historyGossip: U32,
+  val pruneBackoffSec: U32,
+  val fanoutTtlMs: U32,
+  val maxTransmitSize: U32,
+  val idontwantMinBytes: U32,
+  val floodPublish: U8,
+  val enableV12Idontwant: U8,
+  val maxIHavePerHeartbeat: U8,
+  val maxIWantPerHeartbeat: U8,
+  val peerParams: PeerScoreParams,
+  val thresholds: PeerScoreThresholds
+)
+
+fun gsDefaultConfig(): GsConfig = GsConfig(
+  GS_D.truncU32(), GS_D_LOW.truncU32(), GS_D_HIGH.truncU32(), GS_D_LAZY.truncU32(),
+  GS_D_SCORE.truncU32(), GS_D_OUT.truncU32(), GS_HISTORY_LEN.truncU32(), GS_HISTORY_GOSSIP.truncU32(),
+  60u32,         // pruneBackoffSec = 60s
+  60_000u32,     // fanoutTtlMs = 60s
+  GS_MAX_RPC_BYTES.truncU32(),
+  512u32,        // idontwantMinBytes = 512B (v1.2)
+  1u8,           // floodPublish = true
+  1u8,           // enableV12Idontwant = true
+  10u8,          // maxIHavePerHeartbeat
+  32u8,          // maxIWantPerHeartbeat
+  scoreDefaultPeerParams(),
+  scoreDefaultThresholds()
+)
+
+data GsTopicState(
+  val used: U8,
+  val subscribed: U8,       // 1 if local node is subscribed (uses mesh), 0 if fanout-only
+  val nameLen: U8,
+  val pad0: U8,
+  val pad1: U32,
+  val meshMask: U64,        // bit i set => peer i is in mesh for this topic
+  val fanoutMask: U64,      // bit i set => peer i is in fanout for this topic
+  val fanoutLastPubMs: U64,
+  val name: Array<U8, 64>
+)
+
+data GsPeerState(
+  val connected: U8,
+  val outbound: U8,
+  val isV12: U8,
+  val ihaveCountTick: U8,
+  val idwHead: U8,
+  val pad0: U8,
+  val pad1: U16,
+  val topicMask: U64,                   // bit t set => peer is subscribed to topic t
+  val backoffUntilMs: Array<U64, 16>,   // per-topic PRUNE backoff expiry timestamp (ms)
+  val idwExpiryTick: Array<U64, 16>,    // v1.2 IDONTWANT slot expiry heartbeat tick
+  val idwIds: Array<Array<U8, 32>, 16>, // v1.2 IDONTWANT suppressed msg IDs
+  val score: PeerScoreState
+)
+
+data GsSeenEntry(
+  val valid: U8,
+  val pad0: U8,
+  val pad1: U16,
+  val pad2: U32,
+  val firstSeenMs: U64,
+  val msgId: Array<U8, 32>
+)
+
+data GsMcacheEntry(
+  val valid: U8,
+  val topicIdx: U8,
+  val tickBucket: U8,
+  val pad0: U8,
+  val dataLen: U32,
+  val msgId: Array<U8, 32>
+)
+
+data GsEngine(
+  val cfg: GsConfig,
+  val heartbeatTick: U64,
+  val seenCursor: U32,
+  val mcacheCurTick: U32,
+  val prngState: U64,
+  val topicParams: Array<TopicScoreParams, 16>,
+  val topics: Array<GsTopicState, 16>,
+  val peers: Array<GsPeerState, 64>,
+  val seen: Array<GsSeenEntry, 256>,
+  val mcache: Array<GsMcacheEntry, 160>
+)
+
+// Count set bits in a 64-bit peer mask (SWAR popcount, @noabort(strict), provable by `bv`).
+inline fun gsPopcount64(x: U64): U64 {
+  val a = x -% ((x >> 1) & 0x5555_5555_5555_5555u64)
+  val b = (a & 0x3333_3333_3333_3333u64) +% ((a >> 2) & 0x3333_3333_3333_3333u64)
+  val c = (b +% (b >> 4)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+  (c *% 0x0101_0101_0101_0101u64) >> 56
+}
+
+inline fun gsBit(i: U64): U64 = 1u64 << (i & 63u64)
+
+private fun gsZeroId(): Array<U8, 32> = [0u8; 32]
+
+// Initialize a caller-owned `GsEngine` in place (zero stack bloat).
+fun gsInit(eng: &mut GsEngine, cfg: &GsConfig, seed: U64) {
+  eng.cfg = GsConfig(
+    cfg.d, cfg.dLow, cfg.dHigh, cfg.dLazy, cfg.dScore, cfg.dOut,
+    cfg.historyLen, cfg.historyGossip, cfg.pruneBackoffSec, cfg.fanoutTtlMs,
+    cfg.maxTransmitSize, cfg.idontwantMinBytes, cfg.floodPublish,
+    cfg.enableV12Idontwant, cfg.maxIHavePerHeartbeat, cfg.maxIWantPerHeartbeat,
+    cfg.peerParams, cfg.thresholds
+  )
+  eng.heartbeatTick = 0u64
+  eng.seenCursor = 0u32
+  eng.mcacheCurTick = 0u32
+  eng.prngState = if (seed == 0u64) { 0x676F_7373_6970_3132u64 } else { seed }
+  val defTp = scoreDefaultTopicParams()
+  for (t in 0u64 until GS_MAX_TOPICS) {
+    eng.topicParams[t] = defTp
+    eng.topics[t] = GsTopicState(0u8, 0u8, 0u8, 0u8, 0u32, 0u64, 0u64, 0u64, [0u8; 64])
+  }
+  for (p in 0u64 until GS_MAX_PEERS) {
+    eng.peers[p].connected = 0u8
+    eng.peers[p].outbound = 0u8
+    eng.peers[p].isV12 = 0u8
+    eng.peers[p].ihaveCountTick = 0u8
+    eng.peers[p].idwHead = 0u8
+    eng.peers[p].topicMask = 0u64
+    for (t in 0u64 until GS_MAX_TOPICS) {
+      eng.peers[p].backoffUntilMs[t] = 0u64
+      eng.peers[p].idwExpiryTick[t] = 0u64
+    }
+    peerScoreStateReset(eng.peers[p].score)
+  }
+  for (i in 0u64 until GS_SEEN_CAP) {
+    eng.seen[i].valid = 0u8
+    eng.seen[i].firstSeenMs = 0u64
+  }
+  for (i in 0u64 until GS_MCACHE_SLOTS) {
+    eng.mcache[i].valid = 0u8
+    eng.mcache[i].topicIdx = 0u8
+    eng.mcache[i].tickBucket = 0u8
+    eng.mcache[i].dataLen = 0u32
+  }
+}
+
+// A fresh engine value for Clever-side callers (C/Wasm callers zero the memory and call gsInit).
+fun gsEngineNew(cfg: &GsConfig, seed: U64): GsEngine {
+  val topic0 = GsTopicState(0u8, 0u8, 0u8, 0u8, 0u32, 0u64, 0u64, 0u64, [0u8; 64])
+  val peer0 = GsPeerState(0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u16, 0u64,
+    [0u64; 16], [0u64; 16], [[0u8; 32]; 16], peerScoreStateNew())
+  val seen0 = GsSeenEntry(0u8, 0u8, 0u16, 0u32, 0u64, [0u8; 32])
+  val mc0 = GsMcacheEntry(0u8, 0u8, 0u8, 0u8, 0u32, [0u8; 32])
+  var eng = GsEngine(gsDefaultConfig(), 0u64, 0u32, 0u32, 0u64,
+    [scoreDefaultTopicParams(); 16], [topic0; 16], [peer0; 64], [seen0; 256], [mc0; 160])
+  gsInit(eng, cfg, seed)
+  eng
+}
+
+// ---- Topic Lookup & Subscription Management -------------------------------------------------
+
+private fun gsTopicMatches(t: &GsTopicState, name: &Bytes): Bool {
+  if (t.used == 0u8 || t.nameLen.toU64() != name.len) { return false }
+  for (i in 0u64 until name.len) {
+    if (i < GS_MAX_TOPIC_NAME && t.name[i] != name[i]) { return false }
+  }
+  true
+}
+
+// Find topic index by name, or GS_MAX_TOPICS if not found.
+fun gsFindTopic(eng: &GsEngine, name: &Bytes): U64 {
+  if (name.len == 0u64 || name.len > GS_MAX_TOPIC_NAME) { return GS_MAX_TOPICS }
+  for (t in 0u64 until GS_MAX_TOPICS) {
+    if (gsTopicMatches(eng.topics[t], name)) { return t }
+  }
+  GS_MAX_TOPICS
+}
+
+// Find or allocate a topic slot; returns topic index or GS_MAX_TOPICS if full/invalid.
+fun gsGetOrAddTopic(eng: &mut GsEngine, name: &Bytes): U64 {
+  if (name.len == 0u64 || name.len > GS_MAX_TOPIC_NAME) { return GS_MAX_TOPICS }
+  val existing = gsFindTopic(eng, name)
+  if (existing < GS_MAX_TOPICS) { return existing }
+  for (t in 0u64 until GS_MAX_TOPICS) {
+    if (eng.topics[t].used == 0u8) {
+      eng.topics[t].used = 1u8
+      eng.topics[t].subscribed = 0u8
+      eng.topics[t].nameLen = name.len.truncU8()
+      eng.topics[t].meshMask = 0u64
+      eng.topics[t].fanoutMask = 0u64
+      eng.topics[t].fanoutLastPubMs = 0u64
+      for (i in 0u64 until GS_MAX_TOPIC_NAME) {
+        eng.topics[t].name[i] = if (i < name.len) { name[i] } else { 0u8 }
+      }
+      return t
+    }
+  }
+  GS_MAX_TOPICS
+}
+
+fun gsSetTopicParams(eng: &mut GsEngine, topicIdx: U64, tp: TopicScoreParams) {
+  if (topicIdx < GS_MAX_TOPICS) { eng.topicParams[topicIdx] = tp }
+}
+
+// Local peer subscribes to topic `name`. Moves fanout peers into mesh, emits SUB + GRAFT actions.
+fun gsSubscribe(eng: &mut GsEngine, name: &Bytes, nowMs: U64, ob: &mut GsOutbox): U64 {
+  val t = gsGetOrAddTopic(eng, name)
+  if (t >= GS_MAX_TOPICS) { return GS_MAX_TOPICS }
+  val z = gsZeroId()
+  if (eng.topics[t].subscribed == 0u8) {
+    eng.topics[t].subscribed = 1u8
+    // Announce subscription to all connected peers
+    for (p in 0u64 until GS_MAX_PEERS) {
+      if (eng.peers[p].connected != 0u8) {
+        gsEmit(ob, GS_ACT_SEND_SUB, p, t, 1u32, z)
+      }
+    }
+    // Promote eligible fanout peers into mesh
+    var fmask = eng.topics[t].fanoutMask
+    eng.topics[t].fanoutMask = 0u64
+    var added = 0u64
+    val dTarget = eng.cfg.d.toU64()
+    for (p in 0u64 until GS_MAX_PEERS) {
+      if (added >= dTarget) { break }
+      val bit = gsBit(p)
+      if ((fmask & bit) != 0u64 && eng.peers[p].connected != 0u8 &&
+          eng.peers[p].score.cachedScore >= 0i64 && nowMs >= eng.peers[p].backoffUntilMs[t]) {
+        eng.topics[t].meshMask = eng.topics[t].meshMask | bit
+        scoreOnGraft(eng.peers[p].score, t, nowMs)
+        gsEmit(ob, GS_ACT_SEND_GRAFT, p, t, 0u32, z)
+        added = added +% 1u64
+      }
+    }
+    // Fill up to D with other subscribed eligible peers
+    for (p in 0u64 until GS_MAX_PEERS) {
+      if (added >= dTarget) { break }
+      val bit = gsBit(p)
+      val tBit = gsBit(t)
+      if (eng.peers[p].connected != 0u8 && (eng.peers[p].topicMask & tBit) != 0u64 &&
+          (eng.topics[t].meshMask & bit) == 0u64 &&
+          eng.peers[p].score.cachedScore >= 0i64 && nowMs >= eng.peers[p].backoffUntilMs[t]) {
+        eng.topics[t].meshMask = eng.topics[t].meshMask | bit
+        scoreOnGraft(eng.peers[p].score, t, nowMs)
+        gsEmit(ob, GS_ACT_SEND_GRAFT, p, t, 0u32, z)
+        added = added +% 1u64
+      }
+    }
+  }
+  t
+}
+
+// Local peer unsubscribes from topic `t`. Emits PRUNE to mesh peers and UNSUB to connected peers.
+fun gsUnsubscribe(eng: &mut GsEngine, t: U64, ob: &mut GsOutbox) {
+  if (t >= GS_MAX_TOPICS || eng.topics[t].subscribed == 0u8) { return }
+  val z = gsZeroId()
+  val mask = eng.topics[t].meshMask
+  eng.topics[t].meshMask = 0u64
+  eng.topics[t].subscribed = 0u8
+  val tp = eng.topicParams[t]
+  for (p in 0u64 until GS_MAX_PEERS) {
+    val bit = gsBit(p)
+    if ((mask & bit) != 0u64 && eng.peers[p].connected != 0u8) {
+      scoreOnPrune(eng.peers[p].score, t, tp)
+      gsEmit(ob, GS_ACT_SEND_PRUNE, p, t, eng.cfg.pruneBackoffSec, z)
+    }
+    if (eng.peers[p].connected != 0u8) {
+      gsEmit(ob, GS_ACT_SEND_SUB, p, t, 0u32, z)
+    }
+  }
+}
+
+// ---- Peer Connection Lifecycle --------------------------------------------------------------
+
+fun gsAddPeer(eng: &mut GsEngine, peerIdx: U64, outbound: U8, isV12: U8): U64 {
+  if (peerIdx >= GS_MAX_PEERS) { return lpErr(LP_E_ARG, peerIdx) }
+  eng.peers[peerIdx].connected = 1u8
+  eng.peers[peerIdx].outbound = outbound
+  eng.peers[peerIdx].isV12 = isV12
+  eng.peers[peerIdx].ihaveCountTick = 0u8
+  eng.peers[peerIdx].idwHead = 0u8
+  eng.peers[peerIdx].topicMask = 0u64
+  for (t in 0u64 until GS_MAX_TOPICS) {
+    eng.peers[peerIdx].backoffUntilMs[t] = 0u64
+    eng.peers[peerIdx].idwExpiryTick[t] = 0u64
+  }
+  peerScoreStateReset(eng.peers[peerIdx].score)
+  LP_OK
+}
+
+fun gsRemovePeer(eng: &mut GsEngine, peerIdx: U64) {
+  if (peerIdx >= GS_MAX_PEERS) { return }
+  val bit = gsBit(peerIdx)
+  eng.peers[peerIdx].connected = 0u8
+  eng.peers[peerIdx].topicMask = 0u64
+  for (t in 0u64 until GS_MAX_TOPICS) {
+    if ((eng.topics[t].meshMask & bit) != 0u64) {
+      val tp = eng.topicParams[t]
+      scoreOnPrune(eng.peers[peerIdx].score, t, tp)
+      eng.topics[t].meshMask = eng.topics[t].meshMask & ~bit
+    }
+    eng.topics[t].fanoutMask = eng.topics[t].fanoutMask & ~bit
+  }
+}
+
+// ---- Seen Dedup Cache, MCache & v1.2 IDONTWANT Helpers --------------------------------------
+
+// Check if `msgId` is in `seen`. Returns `(found, firstSeenMs)`.
+fun gsSeenLookup(eng: &GsEngine, msgId: &Array<U8, 32>): (Bool, U64) {
+  for (i in 0u64 until GS_SEEN_CAP) {
+    if (eng.seen[i].valid != 0u8 && gsMsgIdEq(eng.seen[i].msgId, msgId)) {
+      return (true, eng.seen[i].firstSeenMs)
+    }
+  }
+  (false, 0u64)
+}
+
+private fun gsSeenInsert(eng: &mut GsEngine, msgId: &Array<U8, 32>, nowMs: U64) {
+  val slot = eng.seenCursor.toU64() & 255u64
+  eng.seen[slot] = GsSeenEntry(1u8, 0u8, 0u16, 0u32, nowMs, [
+    msgId[0], msgId[1], msgId[2], msgId[3], msgId[4], msgId[5], msgId[6], msgId[7],
+    msgId[8], msgId[9], msgId[10], msgId[11], msgId[12], msgId[13], msgId[14], msgId[15],
+    msgId[16], msgId[17], msgId[18], msgId[19], msgId[20], msgId[21], msgId[22], msgId[23],
+    msgId[24], msgId[25], msgId[26], msgId[27], msgId[28], msgId[29], msgId[30], msgId[31]
+  ])
+  eng.seenCursor = (eng.seenCursor +% 1u32) & 255u32
+}
+
+// Insert message metadata into current tick bucket of sliding `mcache`. Returns slot index (0..159).
+private fun gsMcachePut(eng: &mut GsEngine, topicIdx: U64, msgId: &Array<U8, 32>, dataLen: U64): U64 {
+  val tb = eng.mcacheCurTick.toU64() % GS_HISTORY_LEN
+  val base = tb *% GS_MCACHE_PER_TICK
+  // Pick first empty slot in current tick window, else overwrite slot 0 of bucket
+  var slot = base
+  for (i in 0u64 until GS_MCACHE_PER_TICK) {
+    val s = base +% i
+    if (s < GS_MCACHE_SLOTS && eng.mcache[s].valid == 0u8) {
+      slot = s
+      break
+    }
+  }
+  if (slot < GS_MCACHE_SLOTS) {
+    eng.mcache[slot] = GsMcacheEntry(1u8, topicIdx.truncU8(), tb.truncU8(), 0u8, dataLen.truncU32(), [
+      msgId[0], msgId[1], msgId[2], msgId[3], msgId[4], msgId[5], msgId[6], msgId[7],
+      msgId[8], msgId[9], msgId[10], msgId[11], msgId[12], msgId[13], msgId[14], msgId[15],
+      msgId[16], msgId[17], msgId[18], msgId[19], msgId[20], msgId[21], msgId[22], msgId[23],
+      msgId[24], msgId[25], msgId[26], msgId[27], msgId[28], msgId[29], msgId[30], msgId[31]
+    ])
+  }
+  slot
+}
+
+// Lookup message ID in `mcache`; returns slot index or GS_MCACHE_SLOTS if absent.
+fun gsMcacheFind(eng: &GsEngine, msgId: &Array<U8, 32>): U64 {
+  for (i in 0u64 until GS_MCACHE_SLOTS) {
+    if (eng.mcache[i].valid != 0u8 && gsMsgIdEq(eng.mcache[i].msgId, msgId)) {
+      return i
+    }
+  }
+  GS_MCACHE_SLOTS
+}
+
+// v1.2 IDONTWANT: record that `peerIdx` does not want `msgId` for the next 3 heartbeat ticks.
+fun gsPeerAddIdontwant(eng: &mut GsEngine, peerIdx: U64, msgId: &Array<U8, 32>) {
+  if (peerIdx >= GS_MAX_PEERS) { return }
+  val slot = eng.peers[peerIdx].idwHead.toU64() & 15u64
+  eng.peers[peerIdx].idwExpiryTick[slot] = eng.heartbeatTick +% 3u64
+  eng.peers[peerIdx].idwIds[slot] = [
+    msgId[0], msgId[1], msgId[2], msgId[3], msgId[4], msgId[5], msgId[6], msgId[7],
+    msgId[8], msgId[9], msgId[10], msgId[11], msgId[12], msgId[13], msgId[14], msgId[15],
+    msgId[16], msgId[17], msgId[18], msgId[19], msgId[20], msgId[21], msgId[22], msgId[23],
+    msgId[24], msgId[25], msgId[26], msgId[27], msgId[28], msgId[29], msgId[30], msgId[31]
+  ]
+  eng.peers[peerIdx].idwHead = ((slot +% 1u64) & 15u64).truncU8()
+}
+
+// v1.2 IDONTWANT: check whether `peerIdx` has an active IDONTWANT for `msgId`.
+fun gsPeerHasIdontwant(eng: &GsEngine, peerIdx: U64, msgId: &Array<U8, 32>): Bool {
+  if (peerIdx >= GS_MAX_PEERS) { return false }
+  val curTick = eng.heartbeatTick
+  for (i in 0u64 until GS_IDONTWANT_PER_PEER) {
+    if (eng.peers[peerIdx].idwExpiryTick[i] > curTick && gsMsgIdEq(eng.peers[peerIdx].idwIds[i], msgId)) {
+      return true
+    }
+  }
+  false
+}
+
+// Extract 32-byte normalized ID from a wire ID span (if 32 bytes, copy verbatim; else SHA-256 hash it).
+private fun gsNormWireId(out: &mut Array<U8, 32>, src: &Bytes, span: U64) {
+  val off = spanOff(span)
+  val len = spanLen(span)
+  if (off <= src.len && len <= src.len - off) {
+    if (len == 32u64) {
+      for (i in 0u64 until 32u64) { out[i] = src[off + i] }
+    } else {
+      libp2pSha256(out, src.sub(off, len))
+    }
+  } else {
+    for (i in 0u64 until 32u64) { out[i] = 0u8 }
+  }
+}
+
+// ---- Inbound RPC Handler (GossipSub v1.1 + v1.2) --------------------------------------------
+
+// Process a decoded RPC received from `peerIdx` (referencing payload buffer `src`) at `nowMs`.
+// Populates `ob` with all outbound actions (forwards, GRAFT, PRUNE, IWANT, IDONTWANT, app deliveries).
+fun gsHandleRpc(
+  eng: &mut GsEngine,
+  peerIdx: U64,
+  src: &Bytes,
+  rpc: &GsRpc,
+  nowMs: U64,
+  ob: &mut GsOutbox
+): U64 {
+  if (peerIdx >= GS_MAX_PEERS || eng.peers[peerIdx].connected == 0u8) {
+    return lpErr(LP_E_ARG, peerIdx)
+  }
+  // Graylist check: drop all RPCs from peers below graylistThreshold
+  if (scoreIsGraylisted(eng.peers[peerIdx].score.cachedScore, eng.cfg.thresholds)) {
+    return LP_OK
+  }
+  val pBit = gsBit(peerIdx)
+  val z = gsZeroId()
+
+  // 1. Subscriptions
+  val sc = if (rpc.subCount.toU64() > GS_MAX_SUBS_PER_RPC) { GS_MAX_SUBS_PER_RPC } else { rpc.subCount.toU64() }
+  for (i in 0u64 until sc) {
+    if (i >= GS_MAX_SUBS_PER_RPC) { break }
+    val so = rpc.subs[i]
+    if (so.hasTopic != 0u8) {
+      val off = spanOff(so.topic)
+      val len = spanLen(so.topic)
+      if (off <= src.len && len <= src.len - off) {
+        val t = gsGetOrAddTopic(eng, src.sub(off, len))
+        if (t < GS_MAX_TOPICS) {
+          val tBit = gsBit(t)
+          if (so.subscribe != 0u8) {
+            eng.peers[peerIdx].topicMask = eng.peers[peerIdx].topicMask | tBit
+          } else {
+            eng.peers[peerIdx].topicMask = eng.peers[peerIdx].topicMask & ~tBit
+            if ((eng.topics[t].meshMask & pBit) != 0u64) {
+              val tp = eng.topicParams[t]
+              scoreOnPrune(eng.peers[peerIdx].score, t, tp)
+              eng.topics[t].meshMask = eng.topics[t].meshMask & ~pBit
+            }
+            eng.topics[t].fanoutMask = eng.topics[t].fanoutMask & ~pBit
+          }
+        }
+      }
+    }
+  }
+
+  // 2. v1.2 IDONTWANT control (process before publish so suppression applies immediately)
+  if (eng.cfg.enableV12Idontwant != 0u8) {
+    val idwc = if (rpc.idontwantCount.toU64() > GS_MAX_CTRL_PER_RPC) { GS_MAX_CTRL_PER_RPC } else { rpc.idontwantCount.toU64() }
+    for (i in 0u64 until idwc) {
+      if (i >= GS_MAX_CTRL_PER_RPC) { break }
+      val item = rpc.idontwant[i]
+      val st = item.idStart.toU64()
+      val cnt = item.idCount.toU64()
+      for (j in 0u64 until cnt) {
+        val k = st +% j
+        if (k < GS_MAX_IDS_PER_RPC) {
+          var mid: Array<U8, 32> = [0u8; 32]
+          gsNormWireId(mid, src, rpc.idontwantIds[k])
+          gsPeerAddIdontwant(eng, peerIdx, mid)
+        }
+      }
+    }
+  }
+
+  // 3. Publish messages
+  val pc = if (rpc.pubCount.toU64() > GS_MAX_PUBLISH_PER_RPC) { GS_MAX_PUBLISH_PER_RPC } else { rpc.pubCount.toU64() }
+  for (i in 0u64 until pc) {
+    if (i >= GS_MAX_PUBLISH_PER_RPC) { break }
+    val wm = rpc.publish[i]
+    val tOff = spanOff(wm.topic)
+    val tLen = spanLen(wm.topic)
+    val dOff = spanOff(wm.payload)
+    val dLen = spanLen(wm.payload)
+    if ((wm.present & GS_MSG_HAS_TOPIC) != 0u32 && tOff <= src.len && tLen <= src.len - tOff &&
+        dOff <= src.len && dLen <= src.len - dOff) {
+      val t = gsFindTopic(eng, src.sub(tOff, tLen))
+      if (t < GS_MAX_TOPICS) {
+        if (dLen > eng.cfg.maxTransmitSize.toU64()) {
+          scoreOnInvalidMessage(eng.peers[peerIdx].score, t)
+        } else {
+          var mid: Array<U8, 32> = [0u8; 32]
+          gsDefaultMsgId(mid, src.sub(tOff, tLen), src.sub(dOff, dLen))
+
+          val (alreadySeen, firstSeenMs) = gsSeenLookup(eng, mid)
+          val tp = eng.topicParams[t]
+          if (alreadySeen) {
+            val elapsed = if (nowMs >= firstSeenMs) { nowMs - firstSeenMs } else { 0u64 }
+            scoreOnDuplicateDelivery(eng.peers[peerIdx].score, t, elapsed, tp)
+          } else {
+            gsSeenInsert(eng, mid, nowMs)
+            scoreOnFirstDelivery(eng.peers[peerIdx].score, t, tp)
+            gsMcachePut(eng, t, mid, dLen)
+            gsEmit(ob, GS_ACT_DELIVER_APP, peerIdx, t, dLen.truncU32(), mid)
+
+            // v1.2: proactively send IDONTWANT to other v1.2 mesh peers for large messages
+            val meshMask = eng.topics[t].meshMask
+            if (eng.cfg.enableV12Idontwant != 0u8 && dLen >= eng.cfg.idontwantMinBytes.toU64()) {
+              for (mp in 0u64 until GS_MAX_PEERS) {
+                val mBit = gsBit(mp)
+                if (mp != peerIdx && (meshMask & mBit) != 0u64 &&
+                    eng.peers[mp].connected != 0u8 && eng.peers[mp].isV12 != 0u8) {
+                  gsEmit(ob, GS_ACT_SEND_IDONTWANT, mp, t, 0u32, mid)
+                }
+              }
+            }
+
+            // Forward to mesh peers (skipping sender, peers below publishThreshold, and v1.2 IDONTWANT peers!)
+            for (mp in 0u64 until GS_MAX_PEERS) {
+              val mBit = gsBit(mp)
+              if (mp != peerIdx && (meshMask & mBit) != 0u64 && eng.peers[mp].connected != 0u8 &&
+                  scoreAllowPublish(eng.peers[mp].score.cachedScore, eng.cfg.thresholds) &&
+                  !gsPeerHasIdontwant(eng, mp, mid)) {
+                gsEmit(ob, GS_ACT_FORWARD, mp, t, dLen.truncU32(), mid)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Control: GRAFT
+  val grc = if (rpc.graftCount.toU64() > GS_MAX_CTRL_PER_RPC) { GS_MAX_CTRL_PER_RPC } else { rpc.graftCount.toU64() }
+  for (i in 0u64 until grc) {
+    if (i >= GS_MAX_CTRL_PER_RPC) { break }
+    val tSpan = rpc.graft[i].topic
+    val tOff = spanOff(tSpan)
+    val tLen = spanLen(tSpan)
+    if (tOff <= src.len && tLen <= src.len - tOff) {
+      val t = gsFindTopic(eng, src.sub(tOff, tLen))
+      if (t >= GS_MAX_TOPICS || eng.topics[t].subscribed == 0u8) {
+        if (t < GS_MAX_TOPICS) {
+          gsEmit(ob, GS_ACT_SEND_PRUNE, peerIdx, t, eng.cfg.pruneBackoffSec, z)
+        }
+      } else if ((eng.topics[t].meshMask & pBit) == 0u64) {
+        if (nowMs < eng.peers[peerIdx].backoffUntilMs[t]) {
+          scoreAddBehaviourPenalty(eng.peers[peerIdx].score, SCORE_SCALE)
+          gsEmit(ob, GS_ACT_SEND_PRUNE, peerIdx, t, eng.cfg.pruneBackoffSec, z)
+        } else if (eng.peers[peerIdx].score.cachedScore < 0i64) {
+          eng.peers[peerIdx].backoffUntilMs[t] = nowMs +% eng.cfg.pruneBackoffSec.toU64() *% 1000u64
+          gsEmit(ob, GS_ACT_SEND_PRUNE, peerIdx, t, eng.cfg.pruneBackoffSec, z)
+        } else if (gsPopcount64(eng.topics[t].meshMask) >= eng.cfg.dHigh.toU64() && eng.peers[peerIdx].outbound == 0u8) {
+          eng.peers[peerIdx].backoffUntilMs[t] = nowMs +% eng.cfg.pruneBackoffSec.toU64() *% 1000u64
+          gsEmit(ob, GS_ACT_SEND_PRUNE, peerIdx, t, eng.cfg.pruneBackoffSec, z)
+        } else {
+          eng.topics[t].meshMask = eng.topics[t].meshMask | pBit
+          scoreOnGraft(eng.peers[peerIdx].score, t, nowMs)
+        }
+      }
+    }
+  }
+
+  // 5. Control: PRUNE
+  val prc = if (rpc.pruneCount.toU64() > GS_MAX_CTRL_PER_RPC) { GS_MAX_CTRL_PER_RPC } else { rpc.pruneCount.toU64() }
+  for (i in 0u64 until prc) {
+    if (i >= GS_MAX_CTRL_PER_RPC) { break }
+    val pr = rpc.prune[i]
+    val tOff = spanOff(pr.topic)
+    val tLen = spanLen(pr.topic)
+    if (tOff <= src.len && tLen <= src.len - tOff) {
+      val t = gsFindTopic(eng, src.sub(tOff, tLen))
+      if (t < GS_MAX_TOPICS) {
+        if ((eng.topics[t].meshMask & pBit) != 0u64) {
+          val tp = eng.topicParams[t]
+          scoreOnPrune(eng.peers[peerIdx].score, t, tp)
+          eng.topics[t].meshMask = eng.topics[t].meshMask & ~pBit
+        }
+        val boSec = if (pr.hasBackoff != 0u8 && pr.backoff > 0u64) {
+          if (pr.backoff > 86400u64) { 86400u64 } else { pr.backoff }
+        } else {
+          eng.cfg.pruneBackoffSec.toU64()
+        }
+        val boUntil = nowMs +% boSec *% 1000u64
+        if (boUntil > eng.peers[peerIdx].backoffUntilMs[t]) {
+          eng.peers[peerIdx].backoffUntilMs[t] = boUntil
+        }
+      }
+    }
+  }
+
+  // 6. Control: IHAVE (only if score >= gossipThreshold and under per-heartbeat cap)
+  if (scoreAllowGossip(eng.peers[peerIdx].score.cachedScore, eng.cfg.thresholds)) {
+    val ihc = if (rpc.ihaveCount.toU64() > GS_MAX_CTRL_PER_RPC) { GS_MAX_CTRL_PER_RPC } else { rpc.ihaveCount.toU64() }
+    for (i in 0u64 until ihc) {
+      if (i >= GS_MAX_CTRL_PER_RPC || eng.peers[peerIdx].ihaveCountTick >= eng.cfg.maxIHavePerHeartbeat) { break }
+      eng.peers[peerIdx].ihaveCountTick = eng.peers[peerIdx].ihaveCountTick +% 1u8
+      val ih = rpc.ihave[i]
+      val st = ih.idStart.toU64()
+      val cnt = ih.idCount.toU64()
+      for (j in 0u64 until cnt) {
+        val k = st +% j
+        if (k < GS_MAX_IDS_PER_RPC) {
+          var mid: Array<U8, 32> = [0u8; 32]
+          gsNormWireId(mid, src, rpc.ihaveIds[k])
+          val (found, _) = gsSeenLookup(eng, mid)
+          if (!found) {
+            gsEmit(ob, GS_ACT_SEND_IWANT, peerIdx, 0u64, 0u32, mid)
+          }
+        }
+      }
+    }
+  }
+
+  // 7. Control: IWANT (only if score >= gossipThreshold)
+  if (scoreAllowGossip(eng.peers[peerIdx].score.cachedScore, eng.cfg.thresholds)) {
+    val iwc = if (rpc.iwantCount.toU64() > GS_MAX_CTRL_PER_RPC) { GS_MAX_CTRL_PER_RPC } else { rpc.iwantCount.toU64() }
+    var sent = 0u64
+    val maxSent = eng.cfg.maxIWantPerHeartbeat.toU64()
+    for (i in 0u64 until iwc) {
+      if (i >= GS_MAX_CTRL_PER_RPC) { break }
+      val iw = rpc.iwant[i]
+      val st = iw.idStart.toU64()
+      val cnt = iw.idCount.toU64()
+      for (j in 0u64 until cnt) {
+        if (sent >= maxSent) { break }
+        val k = st +% j
+        if (k < GS_MAX_IDS_PER_RPC) {
+          var mid: Array<U8, 32> = [0u8; 32]
+          gsNormWireId(mid, src, rpc.iwantIds[k])
+          val slot = gsMcacheFind(eng, mid)
+          if (slot < GS_MCACHE_SLOTS) {
+            gsEmit(ob, GS_ACT_SEND_CACHED, peerIdx, eng.mcache[slot].topicIdx.toU64(), slot.truncU32(), mid)
+            sent = sent +% 1u64
+          }
+        }
+      }
+    }
+  }
+
+  LP_OK
+}
+
+// ---- Local Publish (Flood Publish / Mesh / Fanout) ------------------------------------------
+
+fun gsPublish(
+  eng: &mut GsEngine,
+  topicIdx: U64,
+  msgId: &Array<U8, 32>,
+  dataLen: U64,
+  nowMs: U64,
+  ob: &mut GsOutbox
+): U64 {
+  if (topicIdx >= GS_MAX_TOPICS || eng.topics[topicIdx].used == 0u8) { return lpErr(LP_E_ARG, topicIdx) }
+  if (dataLen > eng.cfg.maxTransmitSize.toU64()) { return lpErr(LP_E_LIMIT, dataLen) }
+  gsSeenInsert(eng, msgId, nowMs)
+  gsMcachePut(eng, topicIdx, msgId, dataLen)
+
+  val tBit = gsBit(topicIdx)
+  var targetMask = 0u64
+
+  if (eng.cfg.floodPublish != 0u8) {
+    // Flood publish to every connected peer subscribed to topicIdx with score >= publishThreshold
+    for (p in 0u64 until GS_MAX_PEERS) {
+      if (eng.peers[p].connected != 0u8 && (eng.peers[p].topicMask & tBit) != 0u64 &&
+          scoreAllowPublish(eng.peers[p].score.cachedScore, eng.cfg.thresholds)) {
+        targetMask = targetMask | gsBit(p)
+      }
+    }
+  } else if (eng.topics[topicIdx].subscribed != 0u8) {
+    targetMask = eng.topics[topicIdx].meshMask
+  } else {
+    // Fanout publish: top up fanout to D if needed
+    eng.topics[topicIdx].fanoutLastPubMs = nowMs
+    var fmask = eng.topics[topicIdx].fanoutMask
+    var fcnt = gsPopcount64(fmask)
+    val dTarget = eng.cfg.d.toU64()
+    for (p in 0u64 until GS_MAX_PEERS) {
+      if (fcnt >= dTarget) { break }
+      val bit = gsBit(p)
+      if ((fmask & bit) == 0u64 && eng.peers[p].connected != 0u8 &&
+          (eng.peers[p].topicMask & tBit) != 0u64 &&
+          scoreAllowPublish(eng.peers[p].score.cachedScore, eng.cfg.thresholds)) {
+        fmask = fmask | bit
+        fcnt = fcnt +% 1u64
+      }
+    }
+    eng.topics[topicIdx].fanoutMask = fmask
+    targetMask = fmask
+  }
+
+  for (p in 0u64 until GS_MAX_PEERS) {
+    val bit = gsBit(p)
+    if ((targetMask & bit) != 0u64 && eng.peers[p].connected != 0u8 &&
+        !gsPeerHasIdontwant(eng, p, msgId)) {
+      gsEmit(ob, GS_ACT_FORWARD, p, topicIdx, dataLen.truncU32(), msgId)
+    }
+  }
+  LP_OK
+}
+
+// ---- Heartbeat Maintenance (GRAFT / PRUNE / D_score / D_out / Opp-Graft / Gossip IHAVE) -----
+
+// Compute median cachedScore among peers in `mask` (insertion sort on <= 64 scores, @noabort(strict)).
+private fun gsMedianMeshScore(eng: &GsEngine, mask: U64): I64 {
+  var vals: Array<I64, 64> = [0i64; 64]
+  var n = 0u64
+  for (p in 0u64 until GS_MAX_PEERS) {
+    if ((mask & gsBit(p)) != 0u64 && eng.peers[p].connected != 0u8) {
+      val s = eng.peers[p].score.cachedScore
+      // Insertion sort ascending
+      var pos = n
+      for (j in 0u64 until n) {
+        if (j < GS_MAX_PEERS && s < vals[j]) { pos = j; break }
+      }
+      if (n < GS_MAX_PEERS && pos < GS_MAX_PEERS) {
+        if (n > pos) {
+          val shifts = n - pos
+          for (k in 0u64 until shifts) {
+            val dstIdx = n - k
+            if (dstIdx > 0u64 && dstIdx < GS_MAX_PEERS) { vals[dstIdx] = vals[dstIdx - 1u64] }
+          }
+        }
+        vals[pos] = s
+        n = n +% 1u64
+      }
+    }
+  }
+  val mid = n >> 1
+  if (n == 0u64 || mid >= GS_MAX_PEERS) { 0i64 } else { vals[mid] }
+}
+
+// Execute one GossipSub heartbeat tick at `nowMs`.
+fun gsHeartbeat(eng: &mut GsEngine, nowMs: U64, ob: &mut GsOutbox) {
+  eng.heartbeatTick = eng.heartbeatTick +% 1u64
+  val z = gsZeroId()
+  val dTarget = eng.cfg.d.toU64()
+  val dLow = eng.cfg.dLow.toU64()
+  val dHigh = eng.cfg.dHigh.toU64()
+  val dLazy = eng.cfg.dLazy.toU64()
+  val dScore = eng.cfg.dScore.toU64()
+  val dOut = eng.cfg.dOut.toU64()
+
+  // 1. Update scores & reset per-tick IHAVE counters
+  val pp = eng.cfg.peerParams
+  val tps = eng.topicParams
+  for (p in 0u64 until GS_MAX_PEERS) {
+    if (eng.peers[p].connected != 0u8) {
+      eng.peers[p].ihaveCountTick = 0u8
+      scoreDecayTick(eng.peers[p].score, nowMs, pp, tps, GS_MAX_TOPICS)
+    }
+  }
+
+  // 2. Per-topic mesh maintenance
+  for (t in 0u64 until GS_MAX_TOPICS) {
+    val tBit = gsBit(t)
+
+    if (eng.topics[t].used != 0u8 && eng.topics[t].subscribed != 0u8) {
+      var mask = eng.topics[t].meshMask
+      val tp = eng.topicParams[t]
+
+      // 2a. Prune disconnected or negative-score peers from mesh
+      for (p in 0u64 until GS_MAX_PEERS) {
+        val bit = gsBit(p)
+        if ((mask & bit) != 0u64) {
+          if (eng.peers[p].connected == 0u8 || eng.peers[p].score.cachedScore < 0i64) {
+            mask = mask & ~bit
+            if (eng.peers[p].connected != 0u8) {
+              scoreOnPrune(eng.peers[p].score, t, tp)
+              eng.peers[p].backoffUntilMs[t] = nowMs +% eng.cfg.pruneBackoffSec.toU64() *% 1000u64
+              gsEmit(ob, GS_ACT_SEND_PRUNE, p, t, eng.cfg.pruneBackoffSec, z)
+            }
+          }
+        }
+      }
+
+      // 2b. Too few peers (< D_low): GRAFT eligible non-mesh peers up to D
+      var mcnt = gsPopcount64(mask)
+      if (mcnt < dLow) {
+        for (p in 0u64 until GS_MAX_PEERS) {
+          if (mcnt >= dTarget) { break }
+          val bit = gsBit(p)
+          if ((mask & bit) == 0u64 && eng.peers[p].connected != 0u8 &&
+              (eng.peers[p].topicMask & tBit) != 0u64 &&
+              eng.peers[p].score.cachedScore >= 0i64 &&
+              nowMs >= eng.peers[p].backoffUntilMs[t]) {
+            mask = mask | bit
+            scoreOnGraft(eng.peers[p].score, t, nowMs)
+            gsEmit(ob, GS_ACT_SEND_GRAFT, p, t, 0u32, z)
+            mcnt = mcnt +% 1u64
+          }
+        }
+      }
+
+      // 2c. Too many peers (> D_high): keep top D_score by score + >= D_out outbound, PRUNE rest to D
+      if (mcnt > dHigh) {
+        // Protect top D_score peers by score
+        var protectedMask = 0u64
+        for (s in 0u64 until dScore) {
+          var bestP = GS_MAX_PEERS
+          var bestS = SCORE_NEG_LIMIT -% 1i64
+          for (p in 0u64 until GS_MAX_PEERS) {
+            val bit = gsBit(p)
+            if ((mask & bit) != 0u64 && (protectedMask & bit) == 0u64) {
+              val sc = eng.peers[p].score.cachedScore
+              if (bestP == GS_MAX_PEERS || sc > bestS) { bestS = sc; bestP = p }
+            }
+          }
+          if (bestP < GS_MAX_PEERS) { protectedMask = protectedMask | gsBit(bestP) }
+        }
+        // Protect up to D_out outbound peers
+        var outProt = 0u64
+        for (p in 0u64 until GS_MAX_PEERS) {
+          val bit = gsBit(p)
+          if ((protectedMask & bit) != 0u64 && eng.peers[p].outbound != 0u8) { outProt = outProt +% 1u64 }
+        }
+        for (p in 0u64 until GS_MAX_PEERS) {
+          if (outProt >= dOut) { break }
+          val bit = gsBit(p)
+          if ((mask & bit) != 0u64 && (protectedMask & bit) == 0u64 && eng.peers[p].outbound != 0u8) {
+            protectedMask = protectedMask | bit
+            outProt = outProt +% 1u64
+          }
+        }
+        // Prune unprotected lowest-scoring peers until mcnt <= D
+        for (step in 0u64 until GS_MAX_PEERS) {
+          if (mcnt <= dTarget) { break }
+          var worstP = GS_MAX_PEERS
+          var worstS = SCORE_LIMIT +% 1i64
+          for (p in 0u64 until GS_MAX_PEERS) {
+            val bit = gsBit(p)
+            if ((mask & bit) != 0u64 && (protectedMask & bit) == 0u64) {
+              val sc = eng.peers[p].score.cachedScore
+              if (worstP == GS_MAX_PEERS || sc < worstS) { worstS = sc; worstP = p }
+            }
+          }
+          if (worstP < GS_MAX_PEERS) {
+            mask = mask & ~gsBit(worstP)
+            scoreOnPrune(eng.peers[worstP].score, t, tp)
+            eng.peers[worstP].backoffUntilMs[t] = nowMs +% eng.cfg.pruneBackoffSec.toU64() *% 1000u64
+            gsEmit(ob, GS_ACT_SEND_PRUNE, worstP, t, eng.cfg.pruneBackoffSec, z)
+            mcnt = mcnt -% 1u64
+          } else {
+            break
+          }
+        }
+      }
+
+      // 2d. Ensure at least D_out outbound peers in mesh
+      var outCnt = 0u64
+      for (p in 0u64 until GS_MAX_PEERS) {
+        if ((mask & gsBit(p)) != 0u64 && eng.peers[p].outbound != 0u8) { outCnt = outCnt +% 1u64 }
+      }
+      if (outCnt < dOut && mcnt < dHigh) {
+        for (p in 0u64 until GS_MAX_PEERS) {
+          if (outCnt >= dOut || mcnt >= dHigh) { break }
+          val bit = gsBit(p)
+          if ((mask & bit) == 0u64 && eng.peers[p].connected != 0u8 && eng.peers[p].outbound != 0u8 &&
+              (eng.peers[p].topicMask & tBit) != 0u64 &&
+              eng.peers[p].score.cachedScore >= 0i64 && nowMs >= eng.peers[p].backoffUntilMs[t]) {
+            mask = mask | bit
+            scoreOnGraft(eng.peers[p].score, t, nowMs)
+            gsEmit(ob, GS_ACT_SEND_GRAFT, p, t, 0u32, z)
+            outCnt = outCnt +% 1u64
+            mcnt = mcnt +% 1u64
+          }
+        }
+      }
+
+      // 2e. Opportunistic grafting (every GS_OPP_GRAFT_TICKS heartbeats) if median mesh score < threshold
+      if (mcnt > 0u64 && (eng.heartbeatTick % GS_OPP_GRAFT_TICKS) == 0u64) {
+        val med = gsMedianMeshScore(eng, mask)
+        if (scoreNeedsOppGraft(med, eng.cfg.thresholds)) {
+          var grafted = 0u64
+          for (p in 0u64 until GS_MAX_PEERS) {
+            if (grafted >= GS_OPP_GRAFT_PEERS) { break }
+            val bit = gsBit(p)
+            if ((mask & bit) == 0u64 && eng.peers[p].connected != 0u8 &&
+                (eng.peers[p].topicMask & tBit) != 0u64 &&
+                eng.peers[p].score.cachedScore > med &&
+                nowMs >= eng.peers[p].backoffUntilMs[t]) {
+              mask = mask | bit
+              scoreOnGraft(eng.peers[p].score, t, nowMs)
+              gsEmit(ob, GS_ACT_SEND_GRAFT, p, t, 0u32, z)
+              grafted = grafted +% 1u64
+            }
+          }
+        }
+      }
+
+      eng.topics[t].meshMask = mask
+
+      // 2f. Lazy gossip IHAVE to up to D_lazy non-mesh subscribed peers with score >= gossipThreshold
+      var gossipPeers = 0u64
+      for (p in 0u64 until GS_MAX_PEERS) {
+        if (gossipPeers >= dLazy) { break }
+        val bit = gsBit(p)
+        if ((mask & bit) == 0u64 && eng.peers[p].connected != 0u8 &&
+            (eng.peers[p].topicMask & tBit) != 0u64 &&
+            scoreAllowGossip(eng.peers[p].score.cachedScore, eng.cfg.thresholds)) {
+          var sentAny = 0u64
+          // Emit IHAVE for messages of topic `t` in the last `historyGossip` ticks of mcache
+          val hGossip = if (eng.cfg.historyGossip.toU64() > GS_HISTORY_LEN) { GS_HISTORY_LEN } else { eng.cfg.historyGossip.toU64() }
+          for (age in 0u64 until hGossip) {
+            val tb = (eng.mcacheCurTick.toU64() +% GS_HISTORY_LEN -% age) % GS_HISTORY_LEN
+            val base = tb *% GS_MCACHE_PER_TICK
+            for (s in 0u64 until GS_MCACHE_PER_TICK) {
+              val idx = base +% s
+              if (idx < GS_MCACHE_SLOTS && eng.mcache[idx].valid != 0u8 &&
+                  eng.mcache[idx].topicIdx.toU64() == t) {
+                gsEmit(ob, GS_ACT_SEND_IHAVE, p, t, 0u32, eng.mcache[idx].msgId)
+                sentAny = 1u64
+              }
+            }
+          }
+          if (sentAny != 0u64) { gossipPeers = gossipPeers +% 1u64 }
+        }
+      }
+    } else if (eng.topics[t].used != 0u8 && eng.topics[t].fanoutMask != 0u64) {
+      // 3. Fanout maintenance: expire stale fanout topics, else prune disconnected/negative-score peers
+      val lastPub = eng.topics[t].fanoutLastPubMs
+      val elapsed = if (nowMs >= lastPub) { nowMs - lastPub } else { 0u64 }
+      if (elapsed > eng.cfg.fanoutTtlMs.toU64()) {
+        eng.topics[t].fanoutMask = 0u64
+      } else {
+        var fmask = eng.topics[t].fanoutMask
+        for (p in 0u64 until GS_MAX_PEERS) {
+          val bit = gsBit(p)
+          if ((fmask & bit) != 0u64) {
+            if (eng.peers[p].connected == 0u8 || !scoreAllowPublish(eng.peers[p].score.cachedScore, eng.cfg.thresholds)) {
+              fmask = fmask & ~bit
+            }
+          }
+        }
+        eng.topics[t].fanoutMask = fmask
+      }
+    }
+  }
+
+  // 4. Advance mcache sliding window and clear the oldest tick bucket
+  val nextTick = (eng.mcacheCurTick.toU64() +% 1u64) % GS_HISTORY_LEN
+  eng.mcacheCurTick = nextTick.truncU32()
+  val clearBase = nextTick *% GS_MCACHE_PER_TICK
+  for (s in 0u64 until GS_MCACHE_PER_TICK) {
+    val idx = clearBase +% s
+    if (idx < GS_MCACHE_SLOTS) { eng.mcache[idx].valid = 0u8 }
+  }
+}
