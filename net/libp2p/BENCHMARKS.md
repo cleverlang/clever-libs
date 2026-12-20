@@ -4,7 +4,20 @@ Head-to-head comparison between **clever-libp2p** (`bench/bench_libp2p.clvr`, 10
 
 Ratios are `rust_median_ns / clever_median_ns` (> `1.02×` = **WIN**, `0.98×`–`1.02×` = **TIE**, < `0.98×` = **LOSS**).
 
-## Environment & Methodology
+## Full-duplex Yamux TCP loopback
+
+Each round uses a fresh IPv4 loopback TCP connection with TCP_NODELAY and a single thread driving both peers. Each peer opens two streams. Every stream carries 512 blocks of 1,024 bytes **in each direction**. A block includes the stream ID, sequence number and a direction-specific fill byte. Both receivers check every byte and EOF. One operation is one delivered KiB, giving 4,096 operations (4 MiB) per round.
+
+Timing starts with stream opening and ends when both sides have completed their reads and writes, including FIN. TCP setup, mux construction and connection teardown are outside the timer. Clever uses the nonblocking [loopback driver](loopback/duplex.clvr) and Rust uses Tokio’s current-thread runtime with `yamux` 0.14.1. Both have a ten-second timeout. Only the separate Clever stress test deliberately stalls a stream and injects Ping and RST.
+
+| Workload | Implementation | Rounds | Median ns/KiB | Min–max ns/KiB | MiB/s |
+|---|---|---:|---:|---:|---:|
+| `yamux_duplex_tcp_1k` | Clever | 11 | 1,435.7 | 1,159.6–2,172.1 | 680.19 |
+| `yamux_duplex_tcp_1k` | Rust | 11 | 3,964.1 | 3,731.9–8,767.0 | 246.35 |
+
+This run used Clever 0.3.0 (monorepo build), Apple clang 21.0.0 and rustc 1.100.1 with the release flags below. The Clever process ran first, followed by Rust. These measurements are separate from the historical suite below. The older `yamux_mux_demux_1k` row compares a Clever sans-I/O codec with Tokio’s in-memory duplex stream and has no TCP traffic.
+
+## Historical M5 Max environment and methodology
 
 - **Machine**: Apple M5 Max, 18 CPU cores, 48 GiB RAM, macOS 27.3 (`arm64-apple-darwin27.3.0`)
 - **CleverLang toolchain**: `clever` (`main @ ff689a47`) + Apple clang `21.0.0` (`-O3 -mcpu=native -DNDEBUG`)
@@ -12,7 +25,7 @@ Ratios are `rust_median_ns / clever_median_ns` (> `1.02×` = **WIN**, `0.98×`�
 - **Host load during measurement**: load average `14.15 14.12 12.75` at start → `11.77 13.59 12.59` at end (other background sessions active on the machine; not a quiescent single-job boot).
 - **Schedule**: **11 rounds** per row, alternating process order per row (`clever -> rust` on even rows, `rust -> clever` on odd rows), identical payloads and iteration counts. Peak RSS measured via macOS `/usr/bin/time -l` (`maximum resident set size`, in bytes).
 
-### Brutally Honest Methodology Disclosures
+### Methodology disclosures
 
 1. **Noise XX AEAD (`tls13` NEON vs pure-Rust `snow`)**: `clever-libp2p` runs `tls13.aeadSeal`/`aeadOpen` (NEON-vectorized ChaCha20-Poly1305 in CleverLang), while `rust-libp2p`'s `snow 0.10` default crypto resolver uses pure-Rust `chacha20poly1305`.
 2. **Yamux (`yamux_mux_demux_1k`) is NOT apples-to-apples I/O**: `clever-libp2p` is sans-I/O and executes `yamuxSendData`/`yamuxRecvFrame`/`yamuxSendWindowUpdate` over flat caller-owned `Bytes` buffers (`0` syscalls, `0` async tasks). `rust-libp2p`'s `yamux 0.14` is an async stream muxer driven over `tokio::io::duplex(256 KiB)` + spawned Tokio tasks, so its `1,407.7 ns` includes async task polling and `DuplexStream` ring-buffer copies.
@@ -20,9 +33,9 @@ Ratios are `rust_median_ns / clever_median_ns` (> `1.02×` = **WIN**, `0.98×`�
 4. **GossipSub 10k fanout (`gossipsub_10k_fanout`)**: `clever-libp2p` runs `gsDefaultMsgId` (SHA-256) + `gsPublish` (seen dedup, `mcache`, 6-peer mesh fanout into fixed `GsOutbox`), whereas `rust-libp2p` runs `Behaviour::publish()` across 6 connected `MemoryTransport` peers (`ValidationMode::Anonymous`, custom SHA-256 `message_id_fn`, `connection_handler_queue_len = 16384`). Note that `clever-libp2p`'s `GsEngine` uses fixed compile-time capacities (`64` peers, `16` topics, `256`-entry seen ring, `160`-entry mcache), whereas `rust-libp2p` allocates dynamically (`87.25 MiB` Peak RSS vs `2.03 MiB`).
 5. **GossipSub Peer Scoring (`gossipsub_peer_score`)**: `clever-libp2p` uses deterministic `10^6` fixed-point `I64` arithmetic (`scoreSetAppScore` + `scoreCompute`); `rust-libp2p` uses IEEE-754 `f64`.
 
-## Summary Tally
+## Historical summary
 
-- **Matched comparisons**: **14** rows → **14 WINS, 0 TIES, 0 LOSSES**
+- The original 14 paired rows included the unmatched Yamux microbenchmark. The historical whole-suite figures predate the TCP row.
 - **Whole-suite (`--row all --rounds 5`)**:
   - `clever-libp2p`: `1.29 s` wall (`0.94 s` user, `0.00 s` sys), **Peak RSS = `2,834,432 B` (`2.70 MiB`)**
   - `rust-libp2p`: `3.47 s` wall (`3.43 s` user, `0.07 s` sys), **Peak RSS = `93,093,888 B` (`88.78 MiB`)** (**32.8× lower Peak RSS**)
@@ -36,7 +49,7 @@ Ratios are `rust_median_ns / clever_median_ns` (> `1.02×` = **WIN**, `0.98×`�
 | `noise_aead_1k` (1 KiB seal+open) | clv→rust | 20,000 | **1,223.7 ns** | 798.04 MB/s · 2.05 MiB | 3,072.7 ns | 317.82 MB/s · 4.28 MiB | **2.51×** | **WIN** |
 | `noise_aead_16k` (16 KiB seal+open) | rust→clv | 5,000 | **10,653.0 ns** | 1,466.72 MB/s · 2.08 MiB | 46,604.6 ns | 335.27 MB/s · 4.36 MiB | **4.37×** | **WIN** |
 | `noise_aead_64k` (65,519 B seal+open) | clv→rust | 1,000 | **41,008.0 ns** | 1,523.69 MB/s · 2.28 MiB | 186,673.2 ns | 334.72 MB/s · 4.47 MiB | **4.55×** | **WIN** |
-| `yamux_mux_demux_1k` (256 × 1 KiB) | rust→clv | 256 | **50.7 ns** | 19,261.58 MB/s · 1.83 MiB | 1,407.7 ns | 693.72 MB/s · 4.94 MiB | **27.77×** *(sans-I/O vs duplex)* | **WIN** |
+| `yamux_mux_demux_1k` (256 × 1 KiB) | rust→clv | 256 | **50.7 ns** | 19,261.58 MB/s · 1.83 MiB | 1,407.7 ns | 693.72 MB/s · 4.94 MiB | *(sans-I/O vs in-memory duplex)* | Unmatched |
 | `multiaddr_codec` (text↔bin↔text) | clv→rust | 20,000 | **195.1 ns** | 391.05 MB/s · 1.92 MiB | 827.3 ns | 92.22 MB/s · 4.75 MiB | **4.24×** | **WIN** |
 | `peerid_ed25519` (pk→b58→pk) | rust→clv | 20,000 | **124.3 ns** | 291.54 MB/s · 1.92 MiB | 1,722.3 ns | 21.04 MB/s · 4.44 MiB | **13.86×** | **WIN** |
 | `kad_rt_insert_256` (256 peers) | clv→rust | 256 | **58.5 ns** | 17.09M ops/s · 2.03 MiB | 438.5 ns | 2.28M ops/s · 6.98 MiB | **7.50×** | **WIN** |
@@ -51,13 +64,20 @@ Ratios are `rust_median_ns / clever_median_ns` (> `1.02×` = **WIN**, `0.98×`�
 
 ```sh
 # 1. Build clever-libp2p native benchmark (-O3 -mcpu=native)
-clever c bench/bench_libp2p.clvr --exe -o out/bench_libp2p
+mkdir -p out
+clever c bench/bench_libp2p.clvr --exe --keep-c -o out/bench_libp2p
 clang -O3 -mcpu=native -DNDEBUG out/bench_libp2p.c -o out/bench_libp2p_native
 
 # 2. Build rust-libp2p 0.57.1 benchmark
 (cd interop/rust-libp2p && RUSTFLAGS="-C target-cpu=native" cargo build --release)
 
-# 3. Run matched rows (e.g. 11 rounds) with macOS Peak RSS
+# 3. Matched TCP workload, then the historical in-memory workload
+./out/bench_libp2p_native --row yamux_duplex_tcp_1k --rounds 11
+./interop/rust-libp2p/target/release/rust-libp2p-interop bench --row yamux_duplex_tcp_1k --rounds 11
+./out/bench_libp2p_native --row yamux_mux_demux_1k --rounds 11
+./interop/rust-libp2p/target/release/rust-libp2p-interop bench --row yamux_mux_demux_1k --rounds 11
+
+# 4. Current full suite (includes TCP and requires permission to bind)
 /usr/bin/time -l ./out/bench_libp2p_native --row all --rounds 11
 /usr/bin/time -l ./interop/rust-libp2p/target/release/rust-libp2p-interop bench --row all --rounds 11
 ```

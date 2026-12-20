@@ -76,7 +76,7 @@ private fun qBytesEq(a: &Bytes, aOff: U64, b: &Bytes, bOff: U64, len: U64): Bool
 // ---- libp2p Self-Signed X.509 Certificate (OID 1.3.6.1.4.1.53594.1.1) -----------------------
 
 // Build a valid DER-encoded self-signed X.509 v3 Ed25519 certificate containing the libp2p
-// SignedKey extension `1.3.6.1.4.1.53594.1.1` (exact total length = 335 bytes).
+// SignedKey extension `1.3.6.1.4.1.53594.1.1` (exact total length = 332 bytes).
 // `idSeed`: 32-byte secret Ed25519 libp2p identity seed
 // `tlsSeed`: 32-byte secret Ed25519 TLS host key seed
 // Returns `off + written` or `lpErr`.
@@ -421,12 +421,12 @@ fun quicTransportSendInitialCrypto(
   val rec: Array<U64, 8> = [6u64, 0u64, cryptoOffset, 0u64, cryptoData.len, 0u64, 0u64, 0u64]
   val payLen = quic_frame_encode(payload, 0u64, rec, cryptoData, emptyRanges)
   if (payLen >= QUIC_ERR || payLen > 1280u64) { return lpErr(LP_E_PROTO, payLen) }
-  // Ensure minimum 20-byte ciphertext+pn sample for RFC 9001 header protection
-  var paddedLen = payLen
-  if (paddedLen < 20u64) {
-    for (i in paddedLen until 20u64) { payload[i] = 0u8 }
-    paddedLen = 20u64
-  }
+  // Standalone ack-eliciting Initial datagrams must reach 1200 bytes.
+  // With a two-byte Length, two-byte PN, empty token and 16-byte tag,
+  // overhead is 28 bytes plus both CIDs. The array tail is zero PADDING.
+  if (qt.dcidLen > CID_MAX || qt.scidLen > CID_MAX) { return lpErr(LP_E_ARG, 0u64) }
+  val minimum = 1172u64 - qt.dcidLen - qt.scidLen
+  val paddedLen = if (payLen < minimum) { minimum } else { payLen }
   if (paddedLen > 1280u64) { return lpErr(LP_E_LIMIT, paddedLen) }
   var hdr: Array<U8, 96> = [0u8; 96]
   val emptyTok: Array<U8, 0> = []

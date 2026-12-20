@@ -3,6 +3,6 @@ name = "libp2p_bench"
 
 [deps]
 libp2p = { path = "../src" }
-std    = { path = "../../cleverlang/lib/std" }
-tls13  = { path = "../../clever-tls13/src" }
-proto  = { path = "../../clever-proto/src" }
+tls13  = { path = "../../../crypto/tls" }
+proto  = { path = "../../../formats/proto/src" }
+loopback = { path = "../loopback" }
