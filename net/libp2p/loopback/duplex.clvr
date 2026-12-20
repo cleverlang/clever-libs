@@ -1,0 +1,220 @@
+package loopback
+
+import libp2p.*
+
+// One event loop drives both nonblocking TCP endpoints. Each pass schedules
+// at most one frame per stream and drains reads even on a short/blocked write.
+const DUPLEX_BLOCKS: U64 = 512u64
+const DUPLEX_OPS: U64 = 4u64 * DUPLEX_BLOCKS * 2u64
+
+private data Side(
+  val mux: YamuxSession,
+  val sent: Array<U64, 5>,
+  val received: Array<U64, 5>,
+  val credit: Array<U64, 5>,
+  val tx: Array<U8, 4352>,
+  val written: U64,
+  val end: U64,
+  val rx: Array<U8, 8192>,
+  val used: U64,
+  val fins: U64,
+  val stalled: Bool,
+  val resumed: Bool,
+  val pingSent: Bool,
+  val pongDue: Bool,
+  val pongSeen: Bool,
+  val resetSeen: Bool
+)
+
+private fun side(client: Bool): Side =
+  Side(yamuxEmpty(client), [0u64; 5], [0u64; 5], [0u64; 5],
+    [0u8; 4352], 0u64, 0u64, [0u8; 8192], 0u64, 0u64,
+    false, false, false, false, false, false)
+
+private fun start(s: &mut Side): Bool {
+  var wire: Array<U8, 4352> = [0u8; 4352]
+  var mux = s.mux
+  for (i in 0u64 until 2u64) {
+    val (id, n) = yamuxOpenStream(mux, wire, s.end)
+    if (lpIsErr(id)) { return false }
+    s.end = n
+  }
+  s.tx = wire
+  s.mux = mux
+  true
+}
+
+private fun pattern(client: Bool, id: U64, seq: U64, block: &mut Bytes) {
+  block.fill(if (client) { 0xA5u8 } else { 0x5Au8 })
+  block.storeLe64(0u64, id)
+  block.storeLe64(8u64, seq)
+}
+
+private fun schedule(s: &mut Side, stress: Bool): Bool {
+  if (s.written < s.end) { return true }
+  var wire: Array<U8, 4352> = [0u8; 4352]
+  var mux = s.mux
+  s.written = 0u64
+  s.end = 0u64
+  if (s.pongDue) {
+    s.end = yamuxSendPing(mux, 12345u32, true, wire, s.end)
+    s.pongDue = false
+  }
+  if (stress && s.stalled && !s.pingSent) {
+    s.end = yamuxSendPing(mux, 12345u32, false, wire, s.end)
+    val (extra, n) = yamuxOpenStream(mux, wire, s.end)
+    if (lpIsErr(extra)) { return false }
+    s.end = yamuxSendRst(mux, extra.truncU32(), wire, n)
+    s.pingSent = true
+  }
+  var block: Array<U8, 1024> = [0u8; 1024]
+  for (i in 1u64 until 5u64) {
+    val id = i.truncU32()
+    // Withhold stream 1's credit until another stream crosses its initial
+    // window. The sender must skip the stalled stream to make progress.
+    val held = stress && i == 1u64 && (s.received[1] < 256u64 || s.received[2] < 320u64)
+    if (!held && s.credit[i] >= 131072u64 && s.received[i] < DUPLEX_BLOCKS) {
+      s.end = yamuxSendWindowUpdate(mux, id, s.credit[i], wire, s.end)
+      if (lpIsErr(s.end) || yamuxStreamRecvWindow(mux, id) != YAMUX_INIT_WINDOW) { return false }
+      s.credit[i] = 0u64
+    }
+    val seq = s.sent[i]
+    if (seq < DUPLEX_BLOCKS && yamuxStreamSendWindow(mux, id) < 1024u64) {
+      if (i == 1u64 && seq == 256u64) { s.stalled = true }
+    } else if (seq < DUPLEX_BLOCKS) {
+      if (i == 1u64 && s.stalled) { s.resumed = true }
+      pattern(mux.isClient, i, seq, block)
+      s.end = yamuxSendData(mux, id, block, false, wire, s.end)
+      if (lpIsErr(s.end)) { return false }
+      s.sent[i] = seq + 1u64
+      if (s.sent[i] == DUPLEX_BLOCKS) {
+        s.end = yamuxSendFin(mux, id, wire, s.end)
+        if (lpIsErr(s.end)) { return false }
+      }
+    }
+  }
+  s.tx = wire
+  s.mux = mux
+  s.end <= 4352u64
+}
+
+private fun consume(s: &mut Side, n: U64): Bool {
+  s.used = s.used + n
+  var mux = s.mux
+  var off = 0u64
+  var expected: Array<U8, 1024> = [0u8; 1024]
+  while (off < s.used) decreases (s.used - off) {
+    var ev = yamuxEventEmpty()
+    val next = yamuxRecvFrame(mux, s.rx.sub(0u64, s.used), off, ev)
+    if (lpIsErr(next)) {
+      if (lpErrCode(next) != LP_E_AGAIN) { return false }
+      break
+    }
+    off = next
+    val i = ev.streamId.toU64()
+    if (ev.ftype == YAMUX_TYPE_PING) {
+      if (ev.value != 12345u32) { return false }
+      if (ev.flags == YAMUX_FLAG_SYN) { s.pongDue = true }
+      else if (ev.flags == YAMUX_FLAG_ACK && s.pingSent) { s.pongSeen = true }
+      else { return false }
+    } else if (ev.ftype == YAMUX_TYPE_WINDOW_UPDATE) {
+      if (ev.flags == YAMUX_FLAG_RST) {
+        if (i != (if (s.mux.isClient) { 6u64 } else { 5u64 })) { return false }
+        s.resetSeen = true
+      }
+    } else if (ev.ftype == YAMUX_TYPE_DATA && i >= 1u64 && i <= 4u64) {
+      val seq = s.received[i]
+      if (ev.flags == YAMUX_FLAG_FIN) {
+        if (seq != DUPLEX_BLOCKS || ev.payloadLen != 0u64) { return false }
+        s.fins = s.fins + 1u64
+      } else {
+        if (seq >= DUPLEX_BLOCKS || ev.payloadLen != 1024u64) { return false }
+        pattern(!s.mux.isClient, i, seq, expected)
+        for (k in 0u64 until 1024u64) {
+          if (s.rx[ev.payloadOff + k] != expected[k]) { return false }
+        }
+        s.received[i] = seq + 1u64
+        s.credit[i] = s.credit[i] + 1024u64
+      }
+    } else { return false }
+  }
+  s.mux = mux
+  s.used = s.used - off
+  for (j in 0u64 until s.used) { s.rx[j] = s.rx[off + j] }
+  s.used < 8192u64
+}
+
+private fun complete(s: &Side, stress: Bool): Bool =
+  s.fins == 4u64 && yamuxStreamCount(s.mux) == 0u64 &&
+  s.used == 0u64 && s.written == s.end &&
+  (!stress || (s.resumed && s.pongSeen && s.resetSeen && !s.pongDue))
+
+private fun pump(net: &mut Net, fd: U64, s: &mut Side, stress: Bool): Bool {
+  if (!schedule(s, stress)) { return false }
+  if (s.written < s.end) {
+    val n = net.send(fd, s.tx.sub(s.written, s.end - s.written))
+    if (n != netAgain) {
+      if (n == 0u64 || n > s.end - s.written) { return false }
+      s.written = s.written + n
+    }
+  }
+  val got = net.recv(fd, s.rx.sub(s.used, 8192u64 - s.used))
+  if (got == netAgain) { return true }
+  if (got == 0u64 || got > 8192u64 - s.used) { return false }
+  consume(s, got)
+}
+
+// Same parser, scheduler and assertions with deliberate partial headers and
+// bodies. This path is only for unit tests and is never timed.
+private fun fragment(a: &mut Side, b: &mut Side): Bool {
+  if (!schedule(a, true)) { return false }
+  val left = a.end - a.written
+  val n = if (left < 509u64) { left } else { 509u64 }
+  if (n == 0u64) { return true }
+  b.rx.sub(b.used, n).copyFrom(a.tx.sub(a.written, n))
+  a.written = a.written + n
+  consume(b, n)
+}
+
+fun yamuxFragmentTest(): Bool {
+  var a = side(true)
+  var b = side(false)
+  if (!start(a) || !start(b)) { return false }
+  for (i in 0u64 until 20000u64) {
+    if (!fragment(a, b) || !fragment(b, a)) { return false }
+    if (complete(a, true) && complete(b, true)) { return true }
+  }
+  false
+}
+
+private fun drive(net: &mut Net, clk: &mut Clock, client: U64, server: U64, stress: Bool): U64 {
+  if (net.setNonBlock(client) == fsFail || net.setNonBlock(server) == fsFail ||
+      net.setNoDelay(client, 1u64) == fsFail || net.setNoDelay(server, 1u64) == fsFail) { return 0u64 }
+  var a = side(true)
+  var b = side(false)
+  val t0 = clk.now()
+  if (!start(a) || !start(b)) { return 0u64 }
+  for (i in 0u64 until 10000000u64) {
+    if (!pump(net, client, a, stress) || !pump(net, server, b, stress)) { return 0u64 }
+    if (complete(a, stress) && complete(b, stress)) { return clk.now() -% t0 }
+    if (i % 256u64 == 0u64 && clk.now() -% t0 > 10000000000u64) { return 0u64 }
+  }
+  0u64
+}
+
+// Return elapsed ns from stream open through both FINs, zero on failure.
+fun yamuxDuplexTcp(net: &mut Net, clk: &mut Clock, stress: Bool): U64 {
+  val listener = net.listenOn(b"127.0.0.1", 0u64)
+  if (listener == 0u64) { return 0u64 }
+  val port = net.port(listener)
+  val client = net.connectTimeout(b"127.0.0.1", port, 2000u64)
+  val server = if (client != 0u64) { net.accept(listener) } else { 0u64 }
+  net.close(listener)
+  var elapsed = 0u64
+  if (server != 0u64) {
+    elapsed = drive(net, clk, client, server, stress)
+    net.close(server)
+  }
+  if (client != 0u64) { net.close(client) }
+  elapsed
+}

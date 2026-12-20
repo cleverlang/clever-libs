@@ -1,6 +1,7 @@
 package libp2p_tests
 
 import libp2p.*
+import loopback.*
 import tls13.{ed25519PublicKey}
 import proto.{isError}
 
@@ -9,6 +10,8 @@ import proto.{isError}
 //
 // Modes (via io.args):
 //   (none) | unit                         : exhaustive unit + integration + DoS torture suite
+//   yamux-duplex-tcp                      : four concurrent TCP streams under backpressure
+//   interop-quic-loopback                 : mutual TLS 1.3 and STREAM echo over two UDP sockets
 //   interop-client <port> <peer_id_or_->  : live TCP Noise XX + Yamux + Identify + Ping + GossipSub v1.2 + Kad client
 //   interop-server <port> [ready_file]    : live TCP Noise XX + Yamux + Identify + Ping + GossipSub v1.2 + Kad server
 
@@ -485,6 +488,13 @@ private fun testQuicV1Transport(out: &mut Out, fails: &mut U64, passed: &mut U64
   var recs: Array<U64, 64> = [0u64; 64]
   var ranges: Array<U64, 64> = [0u64; 64]
   var stop: Array<U64, 4> = [0u64; 4]
+  if (pktLen > 20u64 && pktLen <= pkt.len) {
+    var damaged = Bytes.zeros(pktLen)
+    damaged.copyFrom(pkt.sub(0u64, pktLen))
+    damaged[pktLen - 1u64] = damaged[pktLen - 1u64] ^ 1u8
+    val bad = quicTransportRecvPacket(qtSrv, damaged, decPay, recs, ranges, stop)
+    check(out, fails, passed, lpIsErr(bad) && lpErrCode(bad) == LP_E_AUTH, b"quic altered 1-RTT packet rejected")
+  }
   val nf = quicTransportRecvPacket(qtSrv, pkt.sub(0u64, pktLen), decPay, recs, ranges, stop)
   check(out, fails, passed, !lpIsErr(nf) && nf >= 1u64, b"quic srv recv 1-RTT STREAM")
 }
@@ -676,7 +686,7 @@ private fun testGossipSubV12AndScoring(out: &mut Out, fails: &mut U64, passed: &
   check(out, fails, passed, isError(gsDecodeRpcFramed(bombRpc, GS_MAX_RPC_BYTES, decRpc)), b"gs >1MiB RPC frame bomb reject")
 }
 
-private fun runAllUnitTests(out: &mut Out): U64 {
+private fun runAllUnitTests(out: &mut Out, net: &mut Net, rng: &mut Rng): U64 {
   var fails = 0u64
   var passed = 0u64
   testVarintAndFraming(out, fails, passed)
@@ -684,7 +694,13 @@ private fun runAllUnitTests(out: &mut Out): U64 {
   testMultistream(out, fails, passed)
   testNoiseXXAndAdversarial(out, fails, passed)
   testYamuxAndAdversarial(out, fails, passed)
+  check(out, fails, passed, yamuxFragmentTest(), b"yamux fragmented duplex: stall, resume, ping, reset and FIN")
   testQuicV1Transport(out, fails, passed)
+  val stage = quicLoopback(net, rng, false)
+  var label = Bytes()
+  label.append(b"QUIC TLS 1.3 and stream echo, stage ")
+  pushU64(label, stage.toU64())
+  check(out, fails, passed, stage == 0u8, label)
   testIdentifyAndPing(out, fails, passed)
   testKademliaAndSaturation(out, fails, passed)
   testGossipSubV12AndScoring(out, fails, passed)
@@ -1520,15 +1536,16 @@ private fun runInteropPeer(
 }
 
 fun main(io: Io): U8 {
-  val (out0, err0, _inp, fs0, clk0, _rng, net0, args) = io
+  val (out0, err0, _inp, fs0, clk0, rng0, net0, args) = io
   var out = out0
   var err = err0
   var fs = fs0
   var clk = clk0
   var net = net0
+  var rng = rng0
   val argc = args.len()
   if (argc == 0u64 || bytesEq(args.bytes(0u64), b"unit")) {
-    val fails = runAllUnitTests(out)
+    val fails = runAllUnitTests(out, net, rng)
     if (fails != 0u64) {
       err.println(b"Unit tests failed!")
       return 1u8
@@ -1537,6 +1554,26 @@ fun main(io: Io): U8 {
   }
 
   val mode = args.bytes(0u64)
+  if (bytesEq(mode, b"interop-quic-loopback")) {
+    val rc = quicLoopback(net, rng, true)
+    if (rc != 0u8) {
+      var msg = Bytes()
+      msg.append(b"QUIC_LOOPBACK_FAIL stage=")
+      pushU64(msg, rc.toU64())
+      err.println(msg)
+      return rc
+    }
+    out.println(b"QUIC_LOOPBACK_PASS tls=1.3 stream=0 echo_bytes=1024")
+    return 0u8
+  }
+  if (bytesEq(mode, b"yamux-duplex-tcp")) {
+    if (yamuxDuplexTcp(net, clk, true) == 0u64) {
+      err.println(b"YAMUX_DUPLEX_TCP_FAIL")
+      return 1u8
+    }
+    out.println(b"YAMUX_DUPLEX_TCP_PASS streams=4 bytes_each_way=2097152")
+    return 0u8
+  }
   if (bytesEq(mode, b"interop-client") && argc >= 2u64) {
     val port = cliParseU64(args.bytes(1u64), 0u64)
     val expectPid = if (argc >= 3u64) { args.bytes(2u64) } else { Bytes() }
@@ -1553,6 +1590,6 @@ fun main(io: Io): U8 {
     return if (rc2 == 0u64) { 0u8 } else { rc2.truncU8() }
   }
 
-  err.println(b"Usage: test_libp2p [unit | interop-client <port> <peer_id_or_-> | interop-server <port> [ready_file]]")
+  err.println(b"Usage: test_libp2p [unit | yamux-duplex-tcp | interop-quic-loopback | interop-client <port> <peer_id_or_-> | interop-server <port> [ready_file]]")
   2u8
 }

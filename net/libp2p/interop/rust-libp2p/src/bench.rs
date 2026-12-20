@@ -279,11 +279,11 @@ fn bench_yamux_mux_demux(rounds: usize, frames_per_iter: usize) {
     summarize("yamux_mux_demux_1k", frames_per_iter, 1024, &mut samples);
 }
 
-struct TokioCompat(tokio::io::DuplexStream);
-fn futures_compat(s: tokio::io::DuplexStream) -> TokioCompat {
+struct TokioCompat<T>(T);
+fn futures_compat(s: tokio::io::DuplexStream) -> TokioCompat<tokio::io::DuplexStream> {
     TokioCompat(s)
 }
-impl futures::AsyncRead for TokioCompat {
+impl<T: tokio::io::AsyncRead + Unpin> futures::AsyncRead for TokioCompat<T> {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -297,7 +297,7 @@ impl futures::AsyncRead for TokioCompat {
         }
     }
 }
-impl futures::AsyncWrite for TokioCompat {
+impl<T: tokio::io::AsyncWrite + Unpin> futures::AsyncWrite for TokioCompat<T> {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -317,6 +317,87 @@ impl futures::AsyncWrite for TokioCompat {
     ) -> std::task::Poll<std::io::Result<()>> {
         tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.0), cx)
     }
+}
+
+// Match loopback/duplex.clvr: two streams opened by each peer, 512
+// individually written and checked blocks per direction on every stream.
+const BLOCKS: u64 = 512;
+
+fn duplex_block(client: bool, id: u64, seq: u64) -> [u8; 1024] {
+    let mut block = [if client { 0xa5 } else { 0x5a }; 1024];
+    block[..8].copy_from_slice(&id.to_le_bytes());
+    block[8..16].copy_from_slice(&seq.to_le_bytes());
+    block
+}
+
+async fn duplex_stream(stream: yamux::Stream, client: bool) {
+    let id = u64::from(stream.id().val());
+    let (mut rx, mut tx) = AsyncReadExt::split(stream);
+    let send = async {
+        for seq in 0..BLOCKS {
+            tx.write_all(&duplex_block(client, id, seq)).await.unwrap();
+        }
+        tx.close().await.unwrap();
+    };
+    let receive = async {
+        let mut block = [0u8; 1024];
+        for seq in 0..BLOCKS {
+            rx.read_exact(&mut block).await.unwrap();
+            assert_eq!(block, duplex_block(!client, id, seq));
+        }
+        assert_eq!(rx.read(&mut block).await.unwrap(), 0);
+    };
+    tokio::join!(send, receive);
+}
+
+type TcpMux = yamux::Connection<TokioCompat<tokio::net::TcpStream>>;
+
+async fn duplex_side(mut mux: TcpMux, client: bool) -> tokio::task::JoinHandle<()> {
+    use futures::future::poll_fn;
+    let mut streams = Vec::new();
+    for _ in 0..2 {
+        let stream = poll_fn(|cx| mux.poll_new_outbound(cx)).await.unwrap();
+        streams.push(tokio::spawn(duplex_stream(stream, client)));
+    }
+    for _ in 0..2 {
+        let stream = poll_fn(|cx| mux.poll_next_inbound(cx)).await.unwrap().unwrap();
+        streams.push(tokio::spawn(duplex_stream(stream, client)));
+    }
+    // Keep polling the connection until *both* sides have received every FIN.
+    let driver = tokio::spawn(async move {
+        while let Some(Ok(_)) = poll_fn(|cx| mux.poll_next_inbound(cx)).await {}
+    });
+    for stream in streams {
+        stream.await.unwrap();
+    }
+    driver
+}
+
+fn bench_yamux_duplex_tcp(rounds: usize) {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let ops = 8 * BLOCKS as usize;
+    let mut samples = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        samples.push(rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (b, _) = listener.accept().await.unwrap();
+            a.set_nodelay(true).unwrap();
+            b.set_nodelay(true).unwrap();
+            let client = TcpMux::new(TokioCompat(a), yamux::Config::default(), yamux::Mode::Client);
+            let server = TcpMux::new(TokioCompat(b), yamux::Config::default(), yamux::Mode::Server);
+            let start = Instant::now();
+            let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(duplex_side(client, true), duplex_side(server, false))
+            }).await.expect("Yamux TCP stalled");
+            let elapsed = start.elapsed();
+            a.abort();
+            b.abort();
+            let _ = tokio::join!(a, b);
+            elapsed.as_nanos() as f64 / ops as f64
+        }));
+    }
+    summarize("yamux_duplex_tcp_1k", ops, 1024, &mut samples);
 }
 
 fn bench_multiaddr_codec(rounds: usize, iters: usize) {
@@ -656,7 +737,10 @@ pub fn run_bench(row: &str, rounds: usize) -> i32 {
     if all || row == "noise_aead_64k" {
         bench_noise_aead("noise_aead_64k", 65519, rounds, 1_000);
     }
-    if all || row == "yamux_mux_demux" {
+    if all || row == "yamux_duplex_tcp_1k" {
+        bench_yamux_duplex_tcp(rounds);
+    }
+    if all || row == "yamux_mux_demux" || row == "yamux_mux_demux_1k" {
         bench_yamux_mux_demux(rounds, 256);
     }
     if all || row == "multiaddr_codec" {

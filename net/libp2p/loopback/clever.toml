@@ -1,0 +1,5 @@
+[package]
+name = "loopback"
+
+[deps]
+libp2p = { path = "../src" }

@@ -1,6 +1,7 @@
 package libp2p_bench
 
 import libp2p.*
+import loopback.*
 import tls13.{ed25519PublicKey}
 import proto.{isError}
 
@@ -638,8 +639,9 @@ private fun benchGossipSubEngine(clk: &mut Clock, out: &mut Out, rounds: U64) {
   emitRow(out, b"gossipsub_heartbeat", hbIters, 0u64, samplesHb, rounds, sink)
 }
 
-fun main(io: Io) {
-  val (out0, _err, _inp, _fs, clk0, _rng, _net, args) = io
+fun main(io: Io): U8 {
+  val (out0, _err, _inp, _fs, clk0, _rng, net0, args) = io
+  var net = net0
   var out = out0
   var clk = clk0
   var row = Bytes()
@@ -679,8 +681,20 @@ fun main(io: Io) {
   if (all || bytesEq(row, b"noise_aead_64k")) {
     benchNoiseAead(clk, out, b"noise_aead_64k", 65519u64, 1_000u64, rounds)
   }
-  if (all || bytesEq(row, b"yamux_mux_demux")) {
+  if (all || bytesEq(row, b"yamux_mux_demux") || bytesEq(row, b"yamux_mux_demux_1k")) {
     benchYamuxMuxDemux(clk, out, rounds)
+  }
+  if (all || bytesEq(row, b"yamux_duplex_tcp_1k")) {
+    var samples: Array<U64, 64> = [0u64; 64]
+    for (r in 0u64 until rounds) {
+      val dt = yamuxDuplexTcp(net, clk, false)
+      if (dt == 0u64) {
+        out.println(b"YAMUX_DUPLEX_TCP_FAIL")
+        return 1u8
+      }
+      samples[r] = dt * 10u64 / DUPLEX_OPS
+    }
+    emitRow(out, b"yamux_duplex_tcp_1k", DUPLEX_OPS, 1024u64, samples, rounds, DUPLEX_OPS)
   }
   if (all || bytesEq(row, b"multiaddr_codec")) {
     benchMultiaddr(clk, out, rounds)
@@ -700,4 +714,5 @@ fun main(io: Io) {
   if (all || bytesEq(row, b"gossipsub_engine")) {
     benchGossipSubEngine(clk, out, rounds)
   }
+  0u8
 }
