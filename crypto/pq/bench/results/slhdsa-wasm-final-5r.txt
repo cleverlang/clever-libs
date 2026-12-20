@@ -1,0 +1,45 @@
+SLH-DSA Wasm | Node v24.14.1 --no-maglev | 5 paired rounds
+direct=dist/clever_pq.wasm
+llvm=dist/clever_pq.llvm.wasm
+fast=/Users/betterclever/.gemini/antigravity/brain/60fac544-67f1-49cd-9449-889e0e327646/scratch/fastslhdsa/zig-out/dist/wasm32-freestanding/lib/fastslhdsa.wasm
+Clever Sign=hardened; fastslhdsa Sign=always hardened. 64-byte message, empty context, deterministic.
+fast Sign uses a prevalidated 1-thread, 0-cache-layer signer. One-shot includes key validation.
+Preflight passed for 12 set(s): pk, sk, deterministic signature, valid and tampered Verify.
+Median us/op. Ratios are median paired fast/direct and fast/LLVM (above 1 = Clever faster).
+Operation             iters       direct         LLVM         fast     one-shot       F/D       F/L
+sha2_128s KeyGen         1      29691.7      19583.9      52416.2            —     1.76x     2.67x
+sha2_128s Sign           1     398754.4     278482.2     732459.8     785480.4     1.84x     2.63x
+sha2_128s Verify        63        165.4        180.5        399.2            —     2.42x     2.22x
+sha2_128f KeyGen        31        446.1        302.7        801.7            —     1.80x     2.64x
+sha2_128f Sign           1      21365.8      15174.0      39147.0      40020.6     1.84x     2.58x
+sha2_128f Verify        22        440.9        493.3       1135.3            —     2.55x     2.29x
+sha2_192s KeyGen         1      26443.7      31038.6      75330.2            —     2.85x     2.43x
+sha2_192s Sign           1     532864.8     582817.6    1282144.7    1358259.0     2.39x     2.20x
+sha2_192s Verify        46        256.9        275.3        544.2            —     2.11x     1.97x
+sha2_192f KeyGen        22        413.0        487.0       1166.8            —     2.82x     2.39x
+sha2_192f Sign           1      25198.7      27935.1      62704.8      63824.8     2.49x     2.24x
+sha2_192f Verify        16        675.8        739.6       1627.9            —     2.41x     2.19x
+sha2_256s KeyGen         1      17567.2      20541.4      49120.8            —     2.80x     2.39x
+sha2_256s Sign           1     511898.6     544052.3    1148935.7    1196748.8     2.24x     2.11x
+sha2_256s Verify        30        376.0        401.0        831.8            —     2.20x     2.06x
+sha2_256f KeyGen         8       1102.6       1298.3       3134.9            —     2.84x     2.41x
+sha2_256f Sign           1      50230.5      55820.0     125939.3     128983.3     2.50x     2.26x
+sha2_256f Verify        15        709.1        770.5       1694.9            —     2.39x     2.20x
+shake_128s KeyGen        1      47624.6      43826.7      46186.6            —     0.97x     1.06x
+shake_128s Sign          1     679404.3     627117.8     660444.7     710567.2     0.97x     1.05x
+shake_128s Verify       64        388.3        355.3        361.0            —     0.93x     1.02x
+shake_128f KeyGen       34        748.4        688.0        724.7            —     0.97x     1.05x
+shake_128f Sign          1      36471.2      33510.7      35213.3      35892.8     0.96x     1.05x
+shake_128f Verify       24       1066.7        976.8       1066.4            —     1.00x     1.09x
+shake_192s KeyGen        1      69815.8      64367.5      68059.2            —     0.98x     1.06x
+shake_192s Sign          1    1359161.2    1191418.5    1272783.9    1366022.2     0.94x     1.05x
+shake_192s Verify       39        634.6        572.0        595.5            —     0.94x     1.04x
+shake_192f KeyGen       18       1282.0       1194.2       1253.8            —     0.96x     1.03x
+shake_192f Sign          1      72456.9      65895.4      68175.2      69565.5     0.97x     1.04x
+shake_192f Verify       13       1870.7       1757.2       1785.0            —     0.95x     1.01x
+shake_256s KeyGen        1      58834.3      53350.3      58126.5            —     1.00x     1.07x
+shake_256s Sign          1    1407199.5    1296653.6    1390592.1    1469343.9     0.99x     1.07x
+shake_256s Verify       25       1042.1        939.9       1004.6            —     0.96x     1.07x
+shake_256f KeyGen        7       3502.6       3233.1       3556.6            —     0.97x     1.09x
+shake_256f Sign          1     138561.2     126730.5     138397.5     143152.0     1.03x     1.10x
+shake_256f Verify       14       1750.5       1599.4       1726.0            —     0.99x     1.09x

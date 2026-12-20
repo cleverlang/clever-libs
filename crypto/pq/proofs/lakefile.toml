@@ -1,0 +1,6 @@
+name = "PqProofs"
+version = "0.1.0"
+defaultTargets = ["PqProofs"]
+
+[[lean_lib]]
+name = "PqProofs"

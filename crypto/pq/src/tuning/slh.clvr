@@ -1,0 +1,9 @@
+package pq
+
+// tools/dist.sh selects 0 for narrow C, 1 for AVX-512 + SHA-NI C,
+// and 2 for both WebAssembly SIMD128 emitters in a temporary source tree.
+const PQ_SLH_PROFILE: U32 = 0
+
+const PQ_SLH_M5: Bool = PQ_SLH_PROFILE == 0u32
+const PQ_SLH_ZEN5: Bool = PQ_SLH_PROFILE == 1u32
+const PQ_SLH_WASM: Bool = PQ_SLH_PROFILE == 2u32

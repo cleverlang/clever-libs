@@ -1,0 +1,32 @@
+ML-KEM (ratio > 1.00x = Clever faster) [15 rounds]
+Operation              | Clever      | OpenSSL 4.1.1 1 Dec 2026 | liboqs 0.16.0        | RustCrypto 0.3.4     | libcrux 0.0.11       | rscrypto 0.14.0      | rscrypto typed       | rscrypto prepared    | Clever prepared     
+ML-KEM-768 KeyGen      |     5.97 us | OpenSSL    32.61 us ( 5.46x) | liboqs     5.91 us ( 0.99x) | RustCrypto    51.98 us ( 8.70x) | libcrux     9.37 us ( 1.57x) | rscrypto    13.25 us ( 2.22x)
+ML-KEM-768 Encaps      |     6.54 us | OpenSSL    21.05 us ( 3.22x) | liboqs     6.52 us ( 1.00x) | RustCrypto    51.90 us ( 7.93x) | libcrux    10.04 us ( 1.53x) | rscrypto     8.90 us ( 1.36x) | rscrypto-typed     8.82 us ( 1.35x) | rscrypto-prep     3.33 us ( 0.51x) | Clever-prep     2.21 us ( 0.34x)
+ML-KEM-768 Decaps      |     7.15 us | OpenSSL    32.83 us ( 4.59x) | liboqs     8.72 us ( 1.22x) | RustCrypto    71.16 us ( 9.95x) | libcrux     8.75 us ( 1.22x) | rscrypto    12.45 us ( 1.74x) | rscrypto-typed    10.31 us ( 1.44x) | rscrypto-prep     6.47 us ( 0.91x) | Clever-prep     4.86 us ( 0.68x)
+ML-KEM-768 Exchange    |    19.85 us | rscrypto    36.00 us ( 1.81x) | rscrypto-prep    30.02 us ( 1.51x)
+ML-KEM-768 Prepare ek  |     4.32 us | rscrypto     5.48 us ( 1.27x)
+ML-KEM-768 Prepare dk  |     6.52 us | rscrypto     6.73 us ( 1.03x)
+ML-KEM-1024 KeyGen     |     7.78 us | OpenSSL    49.49 us ( 6.36x) | liboqs     7.97 us ( 1.02x) | RustCrypto    78.97 us (10.15x) | libcrux    12.59 us ( 1.62x) | rscrypto    20.14 us ( 2.59x)
+ML-KEM-1024 Encaps     |     8.63 us | OpenSSL    28.70 us ( 3.33x) | liboqs     8.88 us ( 1.03x) | RustCrypto    76.01 us ( 8.81x) | libcrux    13.64 us ( 1.58x) | rscrypto    12.20 us ( 1.41x) | rscrypto-typed    12.10 us ( 1.40x) | rscrypto-prep     4.23 us ( 0.49x) | Clever-prep     2.86 us ( 0.33x)
+ML-KEM-1024 Decaps     |     9.54 us | OpenSSL    43.79 us ( 4.59x) | liboqs    11.77 us ( 1.23x) | RustCrypto   100.96 us (10.58x) | libcrux    12.09 us ( 1.27x) | rscrypto    16.32 us ( 1.71x) | rscrypto-typed    13.37 us ( 1.40x) | rscrypto-prep     7.97 us ( 0.84x) | Clever-prep     6.57 us ( 0.69x)
+ML-KEM-1024 Exchange   |    26.31 us | rscrypto    54.06 us ( 2.05x) | rscrypto-prep    42.17 us ( 1.60x)
+ML-KEM-1024 Prepare ek |     5.71 us | rscrypto     7.94 us ( 1.39x)
+ML-KEM-1024 Prepare dk |     8.64 us | rscrypto     9.39 us ( 1.09x)
+
+ML-DSA (ratio > 1.00x = Clever faster, 64 deterministic messages) [15 rounds]
+Operation              | Clever      | OpenSSL 4.1.1 1 Dec 2026 | liboqs 0.16.0        | RustCrypto 0.1.2     | rscrypto 0.14.0      | rscrypto typed       | rscrypto prepared    | Clever prepared     
+ML-DSA-44 KeyGen       |    10.77 us | OpenSSL    26.19 us ( 2.43x) | liboqs    11.48 us ( 1.07x) | RustCrypto   162.12 us (15.05x) | rscrypto    26.19 us ( 2.43x)
+ML-DSA-44 Sign         |    39.16 us | OpenSSL    89.49 us ( 2.29x) | liboqs    41.87 us ( 1.07x) | RustCrypto   578.14 us (14.76x) | rscrypto    85.80 us ( 2.19x) | rscrypto-typed    69.81 us ( 1.78x) | rscrypto-prep    59.92 us ( 1.53x) | Clever-prep    32.55 us ( 0.83x)
+ML-DSA-44 Verify       |    12.32 us | OpenSSL    19.28 us ( 1.56x) | liboqs    13.10 us ( 1.06x) | RustCrypto   112.95 us ( 9.16x) | rscrypto    19.19 us ( 1.56x) | rscrypto-typed    19.23 us ( 1.56x) | rscrypto-prep     9.10 us ( 0.74x) | Clever-prep     5.12 us ( 0.42x)
+ML-DSA-44 Prepare pk   |     7.49 us | rscrypto     9.93 us ( 1.33x)
+ML-DSA-44 Prepare sk   |    11.32 us | rscrypto    28.99 us ( 2.56x)
+ML-DSA-65 KeyGen       |    19.95 us | OpenSSL    60.68 us ( 3.04x) | liboqs    20.37 us ( 1.02x) | RustCrypto   273.71 us (13.72x) | rscrypto    41.66 us ( 2.09x)
+ML-DSA-65 Sign         |    62.52 us | OpenSSL   140.56 us ( 2.25x) | liboqs    65.82 us ( 1.05x) | RustCrypto   900.62 us (14.41x) | rscrypto   132.39 us ( 2.12x) | rscrypto-typed   103.72 us ( 1.66x) | rscrypto-prep    82.71 us ( 1.32x) | Clever-prep    51.54 us ( 0.82x)
+ML-DSA-65 Verify       |    19.25 us | OpenSSL    28.77 us ( 1.49x) | liboqs    21.62 us ( 1.12x) | RustCrypto   174.78 us ( 9.08x) | rscrypto    30.27 us ( 1.57x) | rscrypto-typed    30.22 us ( 1.57x) | rscrypto-prep    10.77 us ( 0.56x) | Clever-prep     6.19 us ( 0.32x)
+ML-DSA-65 Prepare pk   |    13.68 us | rscrypto    17.85 us ( 1.30x)
+ML-DSA-65 Prepare sk   |    19.19 us | rscrypto    48.97 us ( 2.55x)
+ML-DSA-87 KeyGen       |    28.40 us | OpenSSL    61.23 us ( 2.16x) | liboqs    30.35 us ( 1.07x) | RustCrypto   400.03 us (14.08x) | rscrypto    62.57 us ( 2.20x)
+ML-DSA-87 Sign         |    66.63 us | OpenSSL   148.88 us ( 2.23x) | liboqs    70.53 us ( 1.06x) | RustCrypto   973.01 us (14.60x) | rscrypto   155.14 us ( 2.33x) | rscrypto-typed   109.05 us ( 1.64x) | rscrypto-prep    76.59 us ( 1.15x) | Clever-prep    45.89 us ( 0.69x)
+ML-DSA-87 Verify       |    29.22 us | OpenSSL    45.66 us ( 1.56x) | liboqs    31.76 us ( 1.09x) | RustCrypto   277.34 us ( 9.49x) | rscrypto    46.95 us ( 1.61x) | rscrypto-typed    46.67 us ( 1.60x) | rscrypto-prep    14.05 us ( 0.48x) | Clever-prep     8.13 us ( 0.28x)
+ML-DSA-87 Prepare pk   |    23.08 us | rscrypto    29.19 us ( 1.26x)
+ML-DSA-87 Prepare sk   |    30.50 us | rscrypto    79.72 us ( 2.61x)

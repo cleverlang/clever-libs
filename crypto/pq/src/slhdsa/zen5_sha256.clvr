@@ -1,0 +1,1069 @@
+package pq
+
+import pq.tuning.PQ_SLH_ZEN5
+
+// Wide SHA-256 uses two independent tiles of the transposed SHA-256 kernel.
+// Buffers use host-endian numerical words, transposed within each ZMM tile.
+
+@align(64)
+data Z256Blk16(val w: Array<Secret<U32>, 256>)
+
+@align(64)
+data Z256Out16(val s: Array<Secret<U32>, 128>)
+
+@align(64)
+data Z256Blk32(val w: Array<Secret<U32>, 512>)
+
+@align(64)
+data Z256Out32(val s: Array<Secret<U32>, 256>)
+
+@align(64)
+data Z256Buf128(val w: Array<Secret<U32>, 128>)
+
+@align(64)
+data Z256Buf192(val w: Array<Secret<U32>, 192>)
+
+@align(64)
+data Z256Tail32(val w: Array<U32, 32>)
+
+@align(64)
+data Z256ForsCol(val w: Array<Secret<U32>, 1024>)
+
+// Pre-shifted step words (step << 16) for unrolled 15-step WOTS chains (0..14).
+const Z256_STEP_TAILS: Array<Array<U32, 32>, 15> = [
+  [0x00000000u32; 32], [0x00010000u32; 32], [0x00020000u32; 32], [0x00030000u32; 32],
+  [0x00040000u32; 32], [0x00050000u32; 32], [0x00060000u32; 32], [0x00070000u32; 32],
+  [0x00080000u32; 32], [0x00090000u32; 32], [0x000a0000u32; 32], [0x000b0000u32; 32],
+  [0x000c0000u32; 32], [0x000d0000u32; 32], [0x000e0000u32; 32]
+]
+
+instance SlhZenSha256Full = FkWasmSha256(16, 0)
+instance SlhZenSha256After5 = FkWasmSha256(16, 5)
+
+// The address prefix supplies the working state after round 4. Feed forward
+// the original chaining value, not that partially advanced state.
+@noabort(strict)
+private fun sha256x16Tail59(
+  state: &mut Array<Secret<U32>, 128>, mid: &Array<Secret<U32>, 8>,
+  prefix: &Array<Secret<U32>, 128>, blk: &Array<Secret<U32>, 256>
+) {
+  for (w in 0u64 until 8u64) { Vec<U32, 16>.splat(mid[w]).store(state, 16u64 * w) }
+  SlhZenSha256After5.compress(state, blk, prefix)
+}
+
+@noabort(strict)
+private fun sha256x32Tail59(
+  state: &mut Array<Secret<U32>, 256>, mid: &Array<Secret<U32>, 8>,
+  prefix0: &Array<Secret<U32>, 128>, prefix1: &Array<Secret<U32>, 128>, blk: &Array<Secret<U32>, 512>
+) {
+  sha256x16Tail59(state.sub(0, 128), mid, prefix0, blk.sub(0, 256))
+  sha256x16Tail59(state.sub(128, 128), mid, prefix1, blk.sub(256, 256))
+}
+
+@noabort(strict)
+private fun sha256x32Compress(state: &mut Array<Secret<U32>, 256>, blk: &Array<Secret<U32>, 512>) {
+  val initial = state
+  SlhZenSha256Full.compress(state.sub(0, 128), blk.sub(0, 256), initial.sub(0, 128))
+  SlhZenSha256Full.compress(state.sub(128, 128), blk.sub(256, 256), initial.sub(128, 128))
+}
+
+@noabort(strict)
+fun z256_step32_n16(
+  out: &mut Array<Secret<U32>, 128>, src: &Array<Secret<U32>, 128>, mid: &Array<Secret<U32>, 8>,
+  p: &Array<Secret<U32>, 416>, tail: &Array<U32, 32>, blk: &mut Array<Secret<U32>, 512>
+) {
+  if (!PQ_SLH_ZEN5) { return }
+  for (half in 0u64 until 2u64) {
+    val base = half * 64u64
+    val prefix = half * 208u64
+    val block = half * 256u64
+    z256PackN16(blk.sub(block, 256), p.sub(prefix, 208), Vec<U32, 16>.load(tail, half * 16u64),
+      Vec<U32, 16>.load(src, base + 0u64), Vec<U32, 16>.load(src, base + 16u64),
+      Vec<U32, 16>.load(src, base + 32u64), Vec<U32, 16>.load(src, base + 48u64))
+    var state = Z256Out16([0u32; 128])
+    sha256x16Tail59(state.s, mid, p.sub(prefix, 128), blk.sub(block, 256))
+    out.sub(base, 64).copyFrom(state.s.sub(0, 64))
+  }
+}
+
+@noabort(strict)
+fun z256_step32_n24(
+  out: &mut Array<Secret<U32>, 192>, src: &Array<Secret<U32>, 192>, mid: &Array<Secret<U32>, 8>,
+  p: &Array<Secret<U32>, 416>, tail: &Array<U32, 32>, blk: &mut Array<Secret<U32>, 512>
+) {
+  if (!PQ_SLH_ZEN5) { return }
+  for (half in 0u64 until 2u64) {
+    val base = half * 96u64
+    val prefix = half * 208u64
+    val block = half * 256u64
+    z256PackN24(blk.sub(block, 256), p.sub(prefix, 208), Vec<U32, 16>.load(tail, half * 16u64),
+      Vec<U32, 16>.load(src, base + 0u64), Vec<U32, 16>.load(src, base + 16u64),
+      Vec<U32, 16>.load(src, base + 32u64), Vec<U32, 16>.load(src, base + 48u64),
+      Vec<U32, 16>.load(src, base + 64u64), Vec<U32, 16>.load(src, base + 80u64))
+    var state = Z256Out16([0u32; 128])
+    sha256x16Tail59(state.s, mid, p.sub(prefix, 128), blk.sub(block, 256))
+    out.sub(base, 96).copyFrom(state.s.sub(0, 96))
+  }
+}
+
+@noabort(strict)
+fun z256_step32_n32(
+  out: &mut Array<Secret<U32>, 256>, src: &Array<Secret<U32>, 256>, mid: &Array<Secret<U32>, 8>,
+  p: &Array<Secret<U32>, 416>, tail: &Array<U32, 32>, blk: &mut Array<Secret<U32>, 512>
+) {
+  if (!PQ_SLH_ZEN5) { return }
+  for (half in 0u64 until 2u64) {
+    val base = half * 128u64
+    val prefix = half * 208u64
+    val block = half * 256u64
+    z256PackN32(blk.sub(block, 256), p.sub(prefix, 208), Vec<U32, 16>.load(tail, half * 16u64),
+      Vec<U32, 16>.load(src, base + 0u64), Vec<U32, 16>.load(src, base + 16u64),
+      Vec<U32, 16>.load(src, base + 32u64), Vec<U32, 16>.load(src, base + 48u64),
+      Vec<U32, 16>.load(src, base + 64u64), Vec<U32, 16>.load(src, base + 80u64),
+      Vec<U32, 16>.load(src, base + 96u64), Vec<U32, 16>.load(src, base + 112u64))
+    sha256x16Tail59(out.sub(base, 128), mid, p.sub(prefix, 128), blk.sub(block, 256))
+  }
+}
+
+// PRF followed by 15 F steps. Alternating buffers leaves the endpoint in out.
+@noabort(strict)
+fun z256_wots32_n16(
+  out: &mut Array<Secret<U32>, 128>, seed: &Array<Secret<U32>, 128>, mid: &Array<Secret<U32>, 8>,
+  pPrf: &Array<Secret<U32>, 416>, pF: &Array<Secret<U32>, 416>,
+  blk: &mut Array<Secret<U32>, 512>
+) {
+  if (!PQ_SLH_ZEN5) { return }
+  var nxt: Array<Secret<U32>, 128> = [0u32; 128]
+  z256_step32_n16(nxt, seed, mid, pPrf, Z256_STEP_TAILS[0], blk)
+  for (step in 0u64 until 15u64) {
+    if ((step & 1u64) == 0u64) { z256_step32_n16(out, nxt, mid, pF, Z256_STEP_TAILS[step], blk) }
+    else { z256_step32_n16(nxt, out, mid, pF, Z256_STEP_TAILS[step], blk) }
+  }
+}
+
+@noabort(strict)
+fun z256_wots32_n24(
+  out: &mut Array<Secret<U32>, 192>, seed: &Array<Secret<U32>, 192>, mid: &Array<Secret<U32>, 8>,
+  pPrf: &Array<Secret<U32>, 416>, pF: &Array<Secret<U32>, 416>,
+  blk: &mut Array<Secret<U32>, 512>
+) {
+  if (!PQ_SLH_ZEN5) { return }
+  var nxt: Array<Secret<U32>, 192> = [0u32; 192]
+  z256_step32_n24(nxt, seed, mid, pPrf, Z256_STEP_TAILS[0], blk)
+  for (step in 0u64 until 15u64) {
+    if ((step & 1u64) == 0u64) { z256_step32_n24(out, nxt, mid, pF, Z256_STEP_TAILS[step], blk) }
+    else { z256_step32_n24(nxt, out, mid, pF, Z256_STEP_TAILS[step], blk) }
+  }
+}
+
+@noabort(strict)
+fun z256_wots32_n32(
+  out: &mut Array<Secret<U32>, 256>, seed: &Array<Secret<U32>, 256>, mid: &Array<Secret<U32>, 8>,
+  pPrf: &Array<Secret<U32>, 416>, pF: &Array<Secret<U32>, 416>,
+  blk: &mut Array<Secret<U32>, 512>
+) {
+  if (!PQ_SLH_ZEN5) { return }
+  var nxt: Array<Secret<U32>, 256> = [0u32; 256]
+  z256_step32_n32(nxt, seed, mid, pPrf, Z256_STEP_TAILS[0], blk)
+  for (step in 0u64 until 15u64) {
+    if ((step & 1u64) == 0u64) { z256_step32_n32(out, nxt, mid, pF, Z256_STEP_TAILS[step], blk) }
+    else { z256_step32_n32(nxt, out, mid, pF, Z256_STEP_TAILS[step], blk) }
+  }
+}
+
+@noabort(strict)
+inline fun z256Sigma2(x: Secret<Vec<U32, 16>>): Secret<Vec<U32, 16>> {
+  rotr(x, 2) ^ rotr(x, 13) ^ rotr(x, 22)
+}
+
+@noabort(strict)
+inline fun z256Sigma3(x: Secret<Vec<U32, 16>>): Secret<Vec<U32, 16>> {
+  rotr(x, 6) ^ rotr(x, 11) ^ rotr(x, 25)
+}
+
+// The first 5 message words and working state are reused by every block
+// sharing this address head. A broadcast head may be supplied for a homogeneous batch.
+@noabort(strict)
+fun z256_prefix16(p: &mut Array<Secret<U32>, 208>, mid: &Array<Secret<U32>, 8>, head: &Array<U32, 80>) {
+  val w0 = Vec<U32, 16>.load(head, 0)
+  w0.store(p, 128)
+  val w1 = Vec<U32, 16>.load(head, 16)
+  w1.store(p, 144)
+  val w2 = Vec<U32, 16>.load(head, 32)
+  w2.store(p, 160)
+  val w3 = Vec<U32, 16>.load(head, 48)
+  w3.store(p, 176)
+  val w4 = Vec<U32, 16>.load(head, 64)
+  w4.store(p, 192)
+  val s0 = Vec<U32, 16>.splat(mid[0])
+  val s1 = Vec<U32, 16>.splat(mid[1])
+  val s2 = Vec<U32, 16>.splat(mid[2])
+  val s3 = Vec<U32, 16>.splat(mid[3])
+  val s4 = Vec<U32, 16>.splat(mid[4])
+  val s5 = Vec<U32, 16>.splat(mid[5])
+  val s6 = Vec<U32, 16>.splat(mid[6])
+  val s7 = Vec<U32, 16>.splat(mid[7])
+  val t0 = ((w0 +% Vec<U32, 16>.splat(0x428a2f98u32)) +% s7) +% (z256Sigma3(s4) +% (s6 ^ (s4 & (s5 ^ s6))))
+  val e0 = s3 +% t0
+  val a0 = t0 +% (z256Sigma2(s0) +% (((s0 ^ s1) & (s2 ^ s1)) ^ s1))
+  val t1 = ((w1 +% Vec<U32, 16>.splat(0x71374491u32)) +% s6) +% (z256Sigma3(e0) +% (s5 ^ (e0 & (s4 ^ s5))))
+  val e1 = s2 +% t1
+  val a1 = t1 +% (z256Sigma2(a0) +% (((a0 ^ s0) & (s1 ^ s0)) ^ s0))
+  val t2 = ((w2 +% Vec<U32, 16>.splat(0xb5c0fbcfu32)) +% s5) +% (z256Sigma3(e1) +% (s4 ^ (e1 & (e0 ^ s4))))
+  val e2 = s1 +% t2
+  val a2 = t2 +% (z256Sigma2(a1) +% (((a1 ^ a0) & (s0 ^ a0)) ^ a0))
+  val t3 = ((w3 +% Vec<U32, 16>.splat(0xe9b5dba5u32)) +% s4) +% (z256Sigma3(e2) +% (e0 ^ (e2 & (e1 ^ e0))))
+  val e3 = s0 +% t3
+  val a3 = t3 +% (z256Sigma2(a2) +% (((a2 ^ a1) & (a0 ^ a1)) ^ a1))
+  val t4 = ((w4 +% Vec<U32, 16>.splat(0x3956c25bu32)) +% e0) +% (z256Sigma3(e3) +% (e1 ^ (e3 & (e2 ^ e1))))
+  val e4 = a0 +% t4
+  val a4 = t4 +% (z256Sigma2(a3) +% (((a3 ^ a2) & (a1 ^ a2)) ^ a2))
+  a4.store(p, 0)
+  a3.store(p, 16)
+  a2.store(p, 32)
+  a1.store(p, 48)
+  e4.store(p, 64)
+  e3.store(p, 80)
+  e2.store(p, 96)
+  e1.store(p, 112)
+}
+
+@noabort(strict)
+private inline fun z256PackN16(
+  blk: &mut Slice<Secret<U32>>, p: &Array<Secret<U32>, 208>, tail: Vec<U32, 16>,
+  x0: Secret<Vec<U32, 16>>, x1: Secret<Vec<U32, 16>>, x2: Secret<Vec<U32, 16>>, x3: Secret<Vec<U32, 16>>
+) {
+  if (blk.len < 256u64) { return }
+  blk.sub(0, 80).copyFrom(p.sub(128, 80))
+  (tail | (x0 >> 16)).store(blk, 80)
+  ((x0 << 16) | (x1 >> 16)).store(blk, 96)
+  ((x1 << 16) | (x2 >> 16)).store(blk, 112)
+  ((x2 << 16) | (x3 >> 16)).store(blk, 128)
+  ((x3 << 16) | Vec<U32, 16>.splat(0x8000u32)).store(blk, 144)
+  val zero = Vec<U32, 16>.splat(0u32)
+  zero.store(blk, 160)
+  zero.store(blk, 176)
+  zero.store(blk, 192)
+  zero.store(blk, 208)
+  zero.store(blk, 224)
+  Vec<U32, 16>.splat(0x330u32).store(blk, 240)
+}
+
+@noabort(strict)
+private inline fun z256PackN24(
+  blk: &mut Slice<Secret<U32>>, p: &Array<Secret<U32>, 208>, tail: Vec<U32, 16>,
+  x0: Secret<Vec<U32, 16>>, x1: Secret<Vec<U32, 16>>, x2: Secret<Vec<U32, 16>>,
+  x3: Secret<Vec<U32, 16>>, x4: Secret<Vec<U32, 16>>, x5: Secret<Vec<U32, 16>>
+) {
+  if (blk.len < 256u64) { return }
+  blk.sub(0, 80).copyFrom(p.sub(128, 80))
+  (tail | (x0 >> 16)).store(blk, 80)
+  ((x0 << 16) | (x1 >> 16)).store(blk, 96)
+  ((x1 << 16) | (x2 >> 16)).store(blk, 112)
+  ((x2 << 16) | (x3 >> 16)).store(blk, 128)
+  ((x3 << 16) | (x4 >> 16)).store(blk, 144)
+  ((x4 << 16) | (x5 >> 16)).store(blk, 160)
+  ((x5 << 16) | Vec<U32, 16>.splat(0x8000u32)).store(blk, 176)
+  val zero = Vec<U32, 16>.splat(0u32)
+  zero.store(blk, 192)
+  zero.store(blk, 208)
+  zero.store(blk, 224)
+  Vec<U32, 16>.splat(0x370u32).store(blk, 240)
+}
+
+@noabort(strict)
+private inline fun z256PackN32(
+  blk: &mut Slice<Secret<U32>>, p: &Array<Secret<U32>, 208>, tail: Vec<U32, 16>,
+  x0: Secret<Vec<U32, 16>>, x1: Secret<Vec<U32, 16>>, x2: Secret<Vec<U32, 16>>, x3: Secret<Vec<U32, 16>>,
+  x4: Secret<Vec<U32, 16>>, x5: Secret<Vec<U32, 16>>, x6: Secret<Vec<U32, 16>>, x7: Secret<Vec<U32, 16>>
+) {
+  if (blk.len < 256u64) { return }
+  blk.sub(0, 80).copyFrom(p.sub(128, 80))
+  (tail | (x0 >> 16)).store(blk, 80)
+  ((x0 << 16) | (x1 >> 16)).store(blk, 96)
+  ((x1 << 16) | (x2 >> 16)).store(blk, 112)
+  ((x2 << 16) | (x3 >> 16)).store(blk, 128)
+  ((x3 << 16) | (x4 >> 16)).store(blk, 144)
+  ((x4 << 16) | (x5 >> 16)).store(blk, 160)
+  ((x5 << 16) | (x6 >> 16)).store(blk, 176)
+  ((x6 << 16) | (x7 >> 16)).store(blk, 192)
+  ((x7 << 16) | Vec<U32, 16>.splat(0x8000u32)).store(blk, 208)
+  Vec<U32, 16>.splat(0u32).store(blk, 224)
+  Vec<U32, 16>.splat(0x3b0u32).store(blk, 240)
+}
+
+@noabort(strict)
+fun z256_chain16_n16(out: &mut Array<Secret<U32>, 64>, mid: &Array<Secret<U32>, 8>, p: &Array<Secret<U32>, 208>, tail: &Array<U32, 16>, steps: U32) {
+  if (!PQ_SLH_ZEN5) { return }
+  var blk = Z256Blk16([0u32; 256])
+  var res = Z256Out16([0u32; 128])
+  blk.w.sub(0, 80).copyFrom(p.sub(128, 80))
+  Vec<U32, 16>.splat(0x330u32).store(blk.w, 240)
+  var x0 = Vec<U32, 16>.load(out, 0)
+  var x1 = Vec<U32, 16>.load(out, 16)
+  var x2 = Vec<U32, 16>.load(out, 32)
+  var x3 = Vec<U32, 16>.load(out, 48)
+  val count = if (steps <= 15u32) { steps } else { 15u32 }
+  var t = Vec<U32, 16>.load(tail, 0) << 16
+  for (step in 0u32 until count) {
+    (t | (x0 >> 16)).store(blk.w, 80)
+    ((x0 << 16) | (x1 >> 16)).store(blk.w, 96)
+    ((x1 << 16) | (x2 >> 16)).store(blk.w, 112)
+    ((x2 << 16) | (x3 >> 16)).store(blk.w, 128)
+    ((x3 << 16) | Vec<U32, 16>.splat(0x8000u32)).store(blk.w, 144)
+    sha256x16Tail59(res.s, mid, p.sub(0, 128), blk.w)
+    x0 = Vec<U32, 16>.load(res.s, 0)
+    x1 = Vec<U32, 16>.load(res.s, 16)
+    x2 = Vec<U32, 16>.load(res.s, 32)
+    x3 = Vec<U32, 16>.load(res.s, 48)
+    t = t +% Vec<U32, 16>.splat(0x10000u32)
+  }
+  x0.store(out, 0)
+  x1.store(out, 16)
+  x2.store(out, 32)
+  x3.store(out, 48)
+}
+
+@noabort(strict)
+fun z256_chain16_n16_in(
+  out: &mut Array<Secret<U32>, 64>, mid: &Array<Secret<U32>, 8>, p: &Array<Secret<U32>, 208>,
+  tail: &Array<U32, 16>, steps: U32,
+  blk: &mut Array<Secret<U32>, 256>, res: &mut Array<Secret<U32>, 128>
+) {
+  if (!PQ_SLH_ZEN5) { return }
+  blk.sub(0, 80).copyFrom(p.sub(128, 80))
+  val zero = Vec<U32, 16>.splat(0u32)
+  zero.store(blk, 160); zero.store(blk, 176); zero.store(blk, 192); zero.store(blk, 208); zero.store(blk, 224)
+  Vec<U32, 16>.splat(0x330u32).store(blk, 240)
+  var x0 = Vec<U32, 16>.load(out, 0)
+  var x1 = Vec<U32, 16>.load(out, 16)
+  var x2 = Vec<U32, 16>.load(out, 32)
+  var x3 = Vec<U32, 16>.load(out, 48)
+  val count = if (steps <= 15u32) { steps } else { 15u32 }
+  var t = Vec<U32, 16>.load(tail, 0) << 16
+  for (step in 0u32 until count) {
+    (t | (x0 >> 16)).store(blk, 80)
+    ((x0 << 16) | (x1 >> 16)).store(blk, 96)
+    ((x1 << 16) | (x2 >> 16)).store(blk, 112)
+    ((x2 << 16) | (x3 >> 16)).store(blk, 128)
+    ((x3 << 16) | Vec<U32, 16>.splat(0x8000u32)).store(blk, 144)
+    sha256x16Tail59(res, mid, p.sub(0, 128), blk)
+    x0 = Vec<U32, 16>.load(res, 0)
+    x1 = Vec<U32, 16>.load(res, 16)
+    x2 = Vec<U32, 16>.load(res, 32)
+    x3 = Vec<U32, 16>.load(res, 48)
+    t = t +% Vec<U32, 16>.splat(0x10000u32)
+  }
+  x0.store(out, 0)
+  x1.store(out, 16)
+  x2.store(out, 32)
+  x3.store(out, 48)
+}
+
+@noabort(strict)
+fun z256_fors16_n16(out: &mut Array<Secret<U32>, 64>, mid: &Array<Secret<U32>, 8>, pPrf: &Array<Secret<U32>, 208>, pF: &Array<Secret<U32>, 208>, tailPrf: &Array<U32, 16>, tailF: &Array<U32, 16>, seed: &Array<Secret<U32>, 4>) {
+  if (!PQ_SLH_ZEN5) { return }
+  var blk = Z256Blk16([0u32; 256])
+  var res = Z256Out16([0u32; 128])
+  z256PackN16(blk.w, pPrf, Vec<U32, 16>.load(tailPrf, 0) << 16,
+    Vec<U32, 16>.splat(seed[0]), Vec<U32, 16>.splat(seed[1]),
+    Vec<U32, 16>.splat(seed[2]), Vec<U32, 16>.splat(seed[3]))
+  sha256x16Tail59(res.s, mid, pPrf.sub(0, 128), blk.w)
+  z256PackN16(blk.w, pF, Vec<U32, 16>.load(tailF, 0) << 16,
+    Vec<U32, 16>.load(res.s, 0), Vec<U32, 16>.load(res.s, 16),
+    Vec<U32, 16>.load(res.s, 32), Vec<U32, 16>.load(res.s, 48))
+  sha256x16Tail59(res.s, mid, pF.sub(0, 128), blk.w)
+  out.copyFrom(res.s.sub(0, 64))
+}
+
+@noabort(strict)
+fun z256_chain16_n24(out: &mut Array<Secret<U32>, 96>, mid: &Array<Secret<U32>, 8>, p: &Array<Secret<U32>, 208>, tail: &Array<U32, 16>, steps: U32) {
+  if (!PQ_SLH_ZEN5) { return }
+  var blk = Z256Blk16([0u32; 256])
+  var res = Z256Out16([0u32; 128])
+  blk.w.sub(0, 80).copyFrom(p.sub(128, 80))
+  Vec<U32, 16>.splat(0x370u32).store(blk.w, 240)
+  var x0 = Vec<U32, 16>.load(out, 0)
+  var x1 = Vec<U32, 16>.load(out, 16)
+  var x2 = Vec<U32, 16>.load(out, 32)
+  var x3 = Vec<U32, 16>.load(out, 48)
+  var x4 = Vec<U32, 16>.load(out, 64)
+  var x5 = Vec<U32, 16>.load(out, 80)
+  val count = if (steps <= 15u32) { steps } else { 15u32 }
+  var t = Vec<U32, 16>.load(tail, 0) << 16
+  for (step in 0u32 until count) {
+    (t | (x0 >> 16)).store(blk.w, 80)
+    ((x0 << 16) | (x1 >> 16)).store(blk.w, 96)
+    ((x1 << 16) | (x2 >> 16)).store(blk.w, 112)
+    ((x2 << 16) | (x3 >> 16)).store(blk.w, 128)
+    ((x3 << 16) | (x4 >> 16)).store(blk.w, 144)
+    ((x4 << 16) | (x5 >> 16)).store(blk.w, 160)
+    ((x5 << 16) | Vec<U32, 16>.splat(0x8000u32)).store(blk.w, 176)
+    sha256x16Tail59(res.s, mid, p.sub(0, 128), blk.w)
+    x0 = Vec<U32, 16>.load(res.s, 0)
+    x1 = Vec<U32, 16>.load(res.s, 16)
+    x2 = Vec<U32, 16>.load(res.s, 32)
+    x3 = Vec<U32, 16>.load(res.s, 48)
+    x4 = Vec<U32, 16>.load(res.s, 64)
+    x5 = Vec<U32, 16>.load(res.s, 80)
+    t = t +% Vec<U32, 16>.splat(0x10000u32)
+  }
+  x0.store(out, 0)
+  x1.store(out, 16)
+  x2.store(out, 32)
+  x3.store(out, 48)
+  x4.store(out, 64)
+  x5.store(out, 80)
+}
+
+@noabort(strict)
+fun z256_fors16_n24(out: &mut Array<Secret<U32>, 96>, mid: &Array<Secret<U32>, 8>, pPrf: &Array<Secret<U32>, 208>, pF: &Array<Secret<U32>, 208>, tailPrf: &Array<U32, 16>, tailF: &Array<U32, 16>, seed: &Array<Secret<U32>, 6>) {
+  if (!PQ_SLH_ZEN5) { return }
+  var blk = Z256Blk16([0u32; 256])
+  var res = Z256Out16([0u32; 128])
+  z256PackN24(blk.w, pPrf, Vec<U32, 16>.load(tailPrf, 0) << 16,
+    Vec<U32, 16>.splat(seed[0]), Vec<U32, 16>.splat(seed[1]), Vec<U32, 16>.splat(seed[2]),
+    Vec<U32, 16>.splat(seed[3]), Vec<U32, 16>.splat(seed[4]), Vec<U32, 16>.splat(seed[5]))
+  sha256x16Tail59(res.s, mid, pPrf.sub(0, 128), blk.w)
+  z256PackN24(blk.w, pF, Vec<U32, 16>.load(tailF, 0) << 16,
+    Vec<U32, 16>.load(res.s, 0), Vec<U32, 16>.load(res.s, 16), Vec<U32, 16>.load(res.s, 32),
+    Vec<U32, 16>.load(res.s, 48), Vec<U32, 16>.load(res.s, 64), Vec<U32, 16>.load(res.s, 80))
+  sha256x16Tail59(res.s, mid, pF.sub(0, 128), blk.w)
+  out.copyFrom(res.s.sub(0, 96))
+}
+
+@noabort(strict)
+fun z256_chain16_n32(out: &mut Array<Secret<U32>, 128>, mid: &Array<Secret<U32>, 8>, p: &Array<Secret<U32>, 208>, tail: &Array<U32, 16>, steps: U32) {
+  if (!PQ_SLH_ZEN5) { return }
+  var blk = Z256Blk16([0u32; 256])
+  var res = Z256Out16([0u32; 128])
+  blk.w.sub(0, 80).copyFrom(p.sub(128, 80))
+  Vec<U32, 16>.splat(0x3b0u32).store(blk.w, 240)
+  var x0 = Vec<U32, 16>.load(out, 0)
+  var x1 = Vec<U32, 16>.load(out, 16)
+  var x2 = Vec<U32, 16>.load(out, 32)
+  var x3 = Vec<U32, 16>.load(out, 48)
+  var x4 = Vec<U32, 16>.load(out, 64)
+  var x5 = Vec<U32, 16>.load(out, 80)
+  var x6 = Vec<U32, 16>.load(out, 96)
+  var x7 = Vec<U32, 16>.load(out, 112)
+  val count = if (steps <= 15u32) { steps } else { 15u32 }
+  var t = Vec<U32, 16>.load(tail, 0) << 16
+  for (step in 0u32 until count) {
+    (t | (x0 >> 16)).store(blk.w, 80)
+    ((x0 << 16) | (x1 >> 16)).store(blk.w, 96)
+    ((x1 << 16) | (x2 >> 16)).store(blk.w, 112)
+    ((x2 << 16) | (x3 >> 16)).store(blk.w, 128)
+    ((x3 << 16) | (x4 >> 16)).store(blk.w, 144)
+    ((x4 << 16) | (x5 >> 16)).store(blk.w, 160)
+    ((x5 << 16) | (x6 >> 16)).store(blk.w, 176)
+    ((x6 << 16) | (x7 >> 16)).store(blk.w, 192)
+    ((x7 << 16) | Vec<U32, 16>.splat(0x8000u32)).store(blk.w, 208)
+    sha256x16Tail59(res.s, mid, p.sub(0, 128), blk.w)
+    x0 = Vec<U32, 16>.load(res.s, 0)
+    x1 = Vec<U32, 16>.load(res.s, 16)
+    x2 = Vec<U32, 16>.load(res.s, 32)
+    x3 = Vec<U32, 16>.load(res.s, 48)
+    x4 = Vec<U32, 16>.load(res.s, 64)
+    x5 = Vec<U32, 16>.load(res.s, 80)
+    x6 = Vec<U32, 16>.load(res.s, 96)
+    x7 = Vec<U32, 16>.load(res.s, 112)
+    t = t +% Vec<U32, 16>.splat(0x10000u32)
+  }
+  x0.store(out, 0)
+  x1.store(out, 16)
+  x2.store(out, 32)
+  x3.store(out, 48)
+  x4.store(out, 64)
+  x5.store(out, 80)
+  x6.store(out, 96)
+  x7.store(out, 112)
+}
+
+@noabort(strict)
+fun z256_fors16_n32(out: &mut Array<Secret<U32>, 128>, mid: &Array<Secret<U32>, 8>, pPrf: &Array<Secret<U32>, 208>, pF: &Array<Secret<U32>, 208>, tailPrf: &Array<U32, 16>, tailF: &Array<U32, 16>, seed: &Array<Secret<U32>, 8>) {
+  if (!PQ_SLH_ZEN5) { return }
+  var blk = Z256Blk16([0u32; 256])
+  var res = Z256Out16([0u32; 128])
+  z256PackN32(blk.w, pPrf, Vec<U32, 16>.load(tailPrf, 0) << 16,
+    Vec<U32, 16>.splat(seed[0]), Vec<U32, 16>.splat(seed[1]), Vec<U32, 16>.splat(seed[2]), Vec<U32, 16>.splat(seed[3]),
+    Vec<U32, 16>.splat(seed[4]), Vec<U32, 16>.splat(seed[5]), Vec<U32, 16>.splat(seed[6]), Vec<U32, 16>.splat(seed[7]))
+  sha256x16Tail59(res.s, mid, pPrf.sub(0, 128), blk.w)
+  z256PackN32(blk.w, pF, Vec<U32, 16>.load(tailF, 0) << 16,
+    Vec<U32, 16>.load(res.s, 0), Vec<U32, 16>.load(res.s, 16), Vec<U32, 16>.load(res.s, 32), Vec<U32, 16>.load(res.s, 48),
+    Vec<U32, 16>.load(res.s, 64), Vec<U32, 16>.load(res.s, 80), Vec<U32, 16>.load(res.s, 96), Vec<U32, 16>.load(res.s, 112))
+  sha256x16Tail59(res.s, mid, pF.sub(0, 128), blk.w)
+  out.copyFrom(res.s)
+}
+
+@noabort(strict)
+fun z256_h16_n16(out: &mut Array<Secret<U32>, 64>, mid: &Array<Secret<U32>, 8>, p: &Array<Secret<U32>, 208>, adr: &Array<U32, 16>, children: &Array<Secret<U32>, 128>) {
+  if (!PQ_SLH_ZEN5) { return }
+  var blk = Z256Blk16([0u32; 256])
+  var res = Z256Out16([0u32; 128])
+  z256PackN32(blk.w, p, Vec<U32, 16>.load(adr, 0) & Vec<U32, 16>.splat(0xffff0000u32),
+    Vec<U32, 16>.load(children, 0), Vec<U32, 16>.load(children, 16), Vec<U32, 16>.load(children, 32), Vec<U32, 16>.load(children, 48),
+    Vec<U32, 16>.load(children, 64), Vec<U32, 16>.load(children, 80), Vec<U32, 16>.load(children, 96), Vec<U32, 16>.load(children, 112))
+  sha256x16Tail59(res.s, mid, p.sub(0, 128), blk.w)
+  out.copyFrom(res.s.sub(0, 64))
+}
+
+@noabort(strict)
+fun z256_h32_n16(
+  out: &mut Array<Secret<U32>, 128>, mid: &Array<Secret<U32>, 8>,
+  p: &Array<Secret<U32>, 416>, adr: &Array<U32, 32>,
+  children: &Array<Secret<U32>, 256>, blk: &mut Array<Secret<U32>, 512>
+) {
+  if (!PQ_SLH_ZEN5) { return }
+  var res = Z256Out32([0u32; 256])
+  var t = Z256Tail32([0u32; 32])
+  (Vec<U32, 16>.load(adr, 0) & Vec<U32, 16>.splat(0xffff0000u32)).store(t.w, 0)
+  (Vec<U32, 16>.load(adr, 16) & Vec<U32, 16>.splat(0xffff0000u32)).store(t.w, 16)
+  z256_step32_n32(res.s, children, mid, p, t.w, blk)
+  out.sub(0, 64).copyFrom(res.s.sub(0, 64))
+  out.sub(64, 64).copyFrom(res.s.sub(128, 64))
+}
+
+@noabort(strict)
+fun z256_t16_n16(out: &mut Array<Secret<U32>, 64>, mid: &Array<Secret<U32>, 8>, p: &Array<Secret<U32>, 208>, adr: &Array<U32, 16>, payload: &Array<Secret<U32>, 4288>, count: U64) {
+  if (!PQ_SLH_ZEN5) { return }
+  if (count > 67u64) { return }
+  val used = count * 4u64
+  val bits = (86u64 +% count * 16u64) << 3
+  val wordEnd = used +% 5u64
+  val blocks = (wordEnd +% 18u64) / 16u64
+  var state = Z256Out16([0u32; 128])
+  var blk = Z256Blk16([0u32; 256])
+  for (block in 0u64 until blocks) {
+    if (block == 0u64) { blk.w.sub(0, 80).copyFrom(p.sub(128, 80)) }
+    for (j in 0u64 until 16u64) {
+      val absolute = block *% 16u64 +% j
+      if (absolute >= 5u64) {
+        var value0: Secret<Vec<U32, 16>> = Vec<U32, 16>.splat(0u32)
+        if (absolute == 5u64) {
+          value0 = Vec<U32, 16>.load(adr, 0) & Vec<U32, 16>.splat(0xffff0000u32)
+          if (used == 0u64) { value0 = value0 | Vec<U32, 16>.splat(0x8000u32) }
+          else { value0 = value0 | (Vec<U32, 16>.load(payload, 0) >> 16) }
+        } else if (absolute <= wordEnd) {
+          val index0 = absolute -% 6u64
+          value0 = Vec<U32, 16>.load(payload, (index0 % 268u64) * 16u64) << 16
+          if (absolute == wordEnd) { value0 = value0 | Vec<U32, 16>.splat(0x8000u32) }
+          else { value0 = value0 | (Vec<U32, 16>.load(payload, ((index0 +% 1u64) % 268u64) * 16u64) >> 16) }
+        } else if (block +% 1u64 == blocks && j == 15u64) {
+          value0 = Vec<U32, 16>.splat(bits.truncU32())
+        }
+        value0.store(blk.w, j * 16u64)
+      }
+    }
+    if (block == 0u64) { sha256x16Tail59(state.s, mid, p.sub(0, 128), blk.w) }
+    else { val initial = state.s; SlhZenSha256Full.compress(state.s, blk.w, initial) }
+  }
+  out.copyFrom(state.s.sub(0, 64))
+}
+
+@noabort(strict)
+fun z256_fors32_n16(out: &mut Array<Secret<U32>, 128>, mid: &Array<Secret<U32>, 8>, pPrf: &Array<Secret<U32>, 416>, pF: &Array<Secret<U32>, 416>, tailPrf: &Array<U32, 32>, tailF: &Array<U32, 32>, seed: &Array<Secret<U32>, 4>) {
+  if (!PQ_SLH_ZEN5) { return }
+  var src = Z256Buf128([0u32; 128])
+  var tmp = Z256Buf128([0u32; 128])
+  var tPrf = Z256Tail32([0u32; 32])
+  var tF = Z256Tail32([0u32; 32])
+  var blk = Z256Blk32([0u32; 512])
+  for (w in 0u64 until 4u64) {
+    val sv = Vec<U32, 16>.splat(seed[w])
+    sv.store(src.w, 16u64 * w)
+    sv.store(src.w, 64u64 + 16u64 * w)
+  }
+  (Vec<U32, 16>.load(tailPrf, 0) << 16).store(tPrf.w, 0)
+  (Vec<U32, 16>.load(tailPrf, 16) << 16).store(tPrf.w, 16)
+  (Vec<U32, 16>.load(tailF, 0) << 16).store(tF.w, 0)
+  (Vec<U32, 16>.load(tailF, 16) << 16).store(tF.w, 16)
+  z256_step32_n16(tmp.w, src.w, mid, pPrf, tPrf.w, blk.w)
+  z256_step32_n16(out, tmp.w, mid, pF, tF.w, blk.w)
+}
+
+@noabort(strict)
+fun z256_fors32_n24(out: &mut Array<Secret<U32>, 192>, mid: &Array<Secret<U32>, 8>, pPrf: &Array<Secret<U32>, 416>, pF: &Array<Secret<U32>, 416>, tailPrf: &Array<U32, 32>, tailF: &Array<U32, 32>, seed: &Array<Secret<U32>, 6>) {
+  if (!PQ_SLH_ZEN5) { return }
+  var src = Z256Buf192([0u32; 192])
+  var tmp = Z256Buf192([0u32; 192])
+  var tPrf = Z256Tail32([0u32; 32])
+  var tF = Z256Tail32([0u32; 32])
+  var blk = Z256Blk32([0u32; 512])
+  for (w in 0u64 until 6u64) {
+    val sv = Vec<U32, 16>.splat(seed[w])
+    sv.store(src.w, 16u64 * w)
+    sv.store(src.w, 96u64 + 16u64 * w)
+  }
+  (Vec<U32, 16>.load(tailPrf, 0) << 16).store(tPrf.w, 0)
+  (Vec<U32, 16>.load(tailPrf, 16) << 16).store(tPrf.w, 16)
+  (Vec<U32, 16>.load(tailF, 0) << 16).store(tF.w, 0)
+  (Vec<U32, 16>.load(tailF, 16) << 16).store(tF.w, 16)
+  z256_step32_n24(tmp.w, src.w, mid, pPrf, tPrf.w, blk.w)
+  z256_step32_n24(out, tmp.w, mid, pF, tF.w, blk.w)
+}
+
+@noabort(strict)
+fun z256_fors32_n32(out: &mut Array<Secret<U32>, 256>, mid: &Array<Secret<U32>, 8>, pPrf: &Array<Secret<U32>, 416>, pF: &Array<Secret<U32>, 416>, tailPrf: &Array<U32, 32>, tailF: &Array<U32, 32>, seed: &Array<Secret<U32>, 8>) {
+  if (!PQ_SLH_ZEN5) { return }
+  var src = Z256Out32([0u32; 256])
+  var tmp = Z256Out32([0u32; 256])
+  var tPrf = Z256Tail32([0u32; 32])
+  var tF = Z256Tail32([0u32; 32])
+  var blk = Z256Blk32([0u32; 512])
+  for (w in 0u64 until 8u64) {
+    val sv = Vec<U32, 16>.splat(seed[w])
+    sv.store(src.s, 16u64 * w)
+    sv.store(src.s, 128u64 + 16u64 * w)
+  }
+  (Vec<U32, 16>.load(tailPrf, 0) << 16).store(tPrf.w, 0)
+  (Vec<U32, 16>.load(tailPrf, 16) << 16).store(tPrf.w, 16)
+  (Vec<U32, 16>.load(tailF, 0) << 16).store(tF.w, 0)
+  (Vec<U32, 16>.load(tailF, 16) << 16).store(tF.w, 16)
+  z256_step32_n32(tmp.s, src.s, mid, pPrf, tPrf.w, blk.w)
+  z256_step32_n32(out, tmp.s, mid, pF, tF.w, blk.w)
+}
+
+@noabort(strict)
+fun z256_t32_n16(out: &mut Array<Secret<U32>, 128>, mid: &Array<Secret<U32>, 8>, p: &Array<Secret<U32>, 416>, adr: &Array<U32, 32>, payload: &Array<Secret<U32>, 8576>, count: U64) {
+  if (!PQ_SLH_ZEN5) { return }
+  if (count > 67u64) { return }
+  var state = Z256Out32([0u32; 256])
+  var blk = Z256Blk32([0u32; 512])
+  if (count == 35u64) {
+    // Fast branchless/division-free path for WOTS T_35 (140 words = 10 SHA-256 blocks, 5168 bits).
+    blk.w.sub(0, 80).copyFrom(p.sub(128, 80))
+    blk.w.sub(256, 80).copyFrom(p.sub(336, 80))
+    val mask = Vec<U32, 16>.splat(0xffff0000u32)
+    ((Vec<U32, 16>.load(adr, 0) & mask) | (Vec<U32, 16>.load(payload, 0) >> 16)).store(blk.w, 80)
+    ((Vec<U32, 16>.load(adr, 16) & mask) | (Vec<U32, 16>.load(payload, 4288) >> 16)).store(blk.w, 336)
+    for (j in 0u64 until 10u64) {
+      val o0 = 16u64 * j
+      val o1 = 16u64 * (j + 1u64)
+      ((Vec<U32, 16>.load(payload, o0) << 16) | (Vec<U32, 16>.load(payload, o1) >> 16)).store(blk.w, 96u64 + o0)
+      ((Vec<U32, 16>.load(payload, 4288u64 + o0) << 16) | (Vec<U32, 16>.load(payload, 4288u64 + o1) >> 16)).store(blk.w, 352u64 + o0)
+    }
+    sha256x32Tail59(state.s, mid, p.sub(0, 128), p.sub(208, 128), blk.w)
+    for (block in 1u64 until 9u64) {
+      val base = 16u64 * block - 6u64
+      for (j in 0u64 until 16u64) {
+        val o0 = 16u64 * (base + j)
+        val o1 = 16u64 * (base + j + 1u64)
+        ((Vec<U32, 16>.load(payload, o0) << 16) | (Vec<U32, 16>.load(payload, o1) >> 16)).store(blk.w, 16u64 * j)
+        ((Vec<U32, 16>.load(payload, 4288u64 + o0) << 16) | (Vec<U32, 16>.load(payload, 4288u64 + o1) >> 16)).store(blk.w, 256u64 + 16u64 * j)
+      }
+      sha256x32Compress(state.s, blk.w)
+    }
+    val pad = Vec<U32, 16>.splat(0x8000u32)
+    ((Vec<U32, 16>.load(payload, 2208) << 16) | (Vec<U32, 16>.load(payload, 2224) >> 16)).store(blk.w, 0)
+    ((Vec<U32, 16>.load(payload, 6496) << 16) | (Vec<U32, 16>.load(payload, 6512) >> 16)).store(blk.w, 256)
+    ((Vec<U32, 16>.load(payload, 2224) << 16) | pad).store(blk.w, 16)
+    ((Vec<U32, 16>.load(payload, 6512) << 16) | pad).store(blk.w, 272)
+    val zero = Vec<U32, 16>.splat(0u32)
+    for (j in 2u64 until 15u64) {
+      zero.store(blk.w, 16u64 * j)
+      zero.store(blk.w, 256u64 + 16u64 * j)
+    }
+    val bits35 = Vec<U32, 16>.splat(5168u32)
+    bits35.store(blk.w, 240)
+    bits35.store(blk.w, 496)
+    sha256x32Compress(state.s, blk.w)
+    out.sub(0, 64).copyFrom(state.s.sub(0, 64))
+    out.sub(64, 64).copyFrom(state.s.sub(128, 64))
+    return
+  }
+  val used = count * 4u64
+  val bits = (86u64 +% count * 16u64) << 3
+  val wordEnd = used +% 5u64
+  val blocks = (wordEnd +% 18u64) / 16u64
+  for (block in 0u64 until blocks) {
+    if (block == 0u64) {
+      blk.w.sub(0, 80).copyFrom(p.sub(128, 80))
+      blk.w.sub(256, 80).copyFrom(p.sub(336, 80))
+    }
+    for (j in 0u64 until 16u64) {
+      val absolute = block *% 16u64 +% j
+      if (absolute >= 5u64) {
+        var value0: Secret<Vec<U32, 16>> = Vec<U32, 16>.splat(0u32)
+        var value1: Secret<Vec<U32, 16>> = Vec<U32, 16>.splat(0u32)
+        if (absolute == 5u64) {
+          value0 = Vec<U32, 16>.load(adr, 0) & Vec<U32, 16>.splat(0xffff0000u32)
+          value1 = Vec<U32, 16>.load(adr, 16) & Vec<U32, 16>.splat(0xffff0000u32)
+          if (used == 0u64) {
+            value0 = value0 | Vec<U32, 16>.splat(0x8000u32)
+            value1 = value1 | Vec<U32, 16>.splat(0x8000u32)
+          } else {
+            value0 = value0 | (Vec<U32, 16>.load(payload, 0) >> 16)
+            value1 = value1 | (Vec<U32, 16>.load(payload, 4288) >> 16)
+          }
+        } else if (absolute <= wordEnd) {
+          val idx = absolute -% 6u64
+          val off0 = (idx % 268u64) * 16u64
+          val off1 = ((idx +% 1u64) % 268u64) * 16u64
+          value0 = Vec<U32, 16>.load(payload, off0) << 16
+          value1 = Vec<U32, 16>.load(payload, 4288u64 + off0) << 16
+          if (absolute == wordEnd) {
+            value0 = value0 | Vec<U32, 16>.splat(0x8000u32)
+            value1 = value1 | Vec<U32, 16>.splat(0x8000u32)
+          } else {
+            value0 = value0 | (Vec<U32, 16>.load(payload, off1) >> 16)
+            value1 = value1 | (Vec<U32, 16>.load(payload, 4288u64 + off1) >> 16)
+          }
+        } else if (block +% 1u64 == blocks && j == 15u64) {
+          val bv = Vec<U32, 16>.splat(bits.truncU32())
+          value0 = bv
+          value1 = bv
+        }
+        value0.store(blk.w, j * 16u64)
+        value1.store(blk.w, 256u64 + j * 16u64)
+      }
+    }
+    if (block == 0u64) { sha256x32Tail59(state.s, mid, p.sub(0, 128), p.sub(208, 128), blk.w) }
+    else { sha256x32Compress(state.s, blk.w) }
+  }
+  out.sub(0, 64).copyFrom(state.s.sub(0, 64))
+  out.sub(64, 64).copyFrom(state.s.sub(128, 64))
+}
+
+// Specialize the round loop so the KeyGen and twin paths can discard capture state.
+module SlhZenSha256Wide(CAPTURE: Bool, MASK: Bool, SIGN: Bool) {
+  @noabort(strict)
+  fun z256_chain32_n16(out: &mut Array<Secret<U32>, 128>, mid: &Array<Secret<U32>, 8>, p: &Array<Secret<U32>, 416>, tail: &Array<U32, 32>, steps: U32, captureLane: U64, digit: Secret<U32>, selected: &mut Array<Secret<U8>, 32>, starts: &Array<Secret<U32>, 32>) {
+    if (!PQ_SLH_ZEN5) { return }
+    var nxt = Z256Buf128([0u32; 128])
+    var t = Z256Tail32([0u32; 32])
+    var blk = Z256Blk32([0u32; 512])
+    var tail0 = Vec<U32, 16>.load(tail, 0) << 16
+    var tail1 = Vec<U32, 16>.load(tail, 16) << 16
+    val count = if (steps <= 15u32) { steps } else { 15u32 }
+    val capture = CAPTURE && captureLane < 32u64
+    val capBase = if (captureLane < 16u64) { captureLane & 15u64 } else { 64u64 + (captureLane & 15u64) }
+    var saved: Array<Secret<U32>, 4> = [0u32; 4]
+    if (capture) {
+      for (w in 0u64 until 4u64) { saved[w] = out[capBase + 16u64 * w] }
+    }
+    if (!MASK) {
+      for (step in 0u32 until count) {
+        tail0.store(t.w, 0)
+        tail1.store(t.w, 16)
+        if ((step & 1u32) == 0u32) {
+          z256_step32_n16(nxt.w, out, mid, p, t.w, blk.w)
+          if (capture) {
+            val take = digit == step +% 1u32
+            for (w in 0u64 until 4u64) { saved[w] = select(take, nxt.w[capBase + 16u64 * w], saved[w]) }
+          }
+        } else {
+          z256_step32_n16(out, nxt.w, mid, p, t.w, blk.w)
+          if (capture) {
+            val take = digit == step +% 1u32
+            for (w in 0u64 until 4u64) { saved[w] = select(take, out[capBase + 16u64 * w], saved[w]) }
+          }
+        }
+        tail0 = tail0 +% Vec<U32, 16>.splat(0x10000u32)
+        tail1 = tail1 +% Vec<U32, 16>.splat(0x10000u32)
+      }
+      if ((count & 1u32) != 0u32) { out.copyFrom(nxt.w) }
+    } else {
+      val start0 = Vec<U32, 16>.load(starts, 0)
+      val start1 = Vec<U32, 16>.load(starts, 16)
+      for (step in 0u32 until count) {
+        tail0.store(t.w, 0)
+        tail1.store(t.w, 16)
+        z256_step32_n16(nxt.w, out, mid, p, t.w, blk.w)
+        val stepVec = Vec<U32, 16>.splat(step)
+        val before0 = stepVec.lt(start0)
+        val before1 = stepVec.lt(start1)
+        val take0 = if (SIGN) { before0 } else { ~before0 }
+        val take1 = if (SIGN) { before1 } else { ~before1 }
+        for (w in 0u64 until 4u64) {
+          val o0 = 16u64 * w
+          val o1 = 64u64 + 16u64 * w
+          blend(take0, Vec<U32, 16>.load(nxt.w, o0), Vec<U32, 16>.load(out, o0)).store(out, o0)
+          blend(take1, Vec<U32, 16>.load(nxt.w, o1), Vec<U32, 16>.load(out, o1)).store(out, o1)
+        }
+        if (capture) {
+          val take = digit == step +% 1u32
+          for (w in 0u64 until 4u64) { saved[w] = select(take, out[capBase + 16u64 * w], saved[w]) }
+        }
+        tail0 = tail0 +% Vec<U32, 16>.splat(0x10000u32)
+        tail1 = tail1 +% Vec<U32, 16>.splat(0x10000u32)
+      }
+    }
+    if (capture) {
+      for (w in 0u64 until 4u64) { selected.storeBe32(4u64 * w, saved[w]) }
+    }
+  }
+
+  @noabort(strict)
+  fun z256_chain32_n24(out: &mut Array<Secret<U32>, 192>, mid: &Array<Secret<U32>, 8>, p: &Array<Secret<U32>, 416>, tail: &Array<U32, 32>, steps: U32, captureLane: U64, digit: Secret<U32>, selected: &mut Array<Secret<U8>, 32>, starts: &Array<Secret<U32>, 32>) {
+    if (!PQ_SLH_ZEN5) { return }
+    var nxt = Z256Buf192([0u32; 192])
+    var t = Z256Tail32([0u32; 32])
+    var blk = Z256Blk32([0u32; 512])
+    var tail0 = Vec<U32, 16>.load(tail, 0) << 16
+    var tail1 = Vec<U32, 16>.load(tail, 16) << 16
+    val count = if (steps <= 15u32) { steps } else { 15u32 }
+    val capture = CAPTURE && captureLane < 32u64
+    val capBase = if (captureLane < 16u64) { captureLane & 15u64 } else { 96u64 + (captureLane & 15u64) }
+    var saved: Array<Secret<U32>, 6> = [0u32; 6]
+    if (capture) {
+      for (w in 0u64 until 6u64) { saved[w] = out[capBase + 16u64 * w] }
+    }
+    if (!MASK) {
+      for (step in 0u32 until count) {
+        tail0.store(t.w, 0)
+        tail1.store(t.w, 16)
+        if ((step & 1u32) == 0u32) {
+          z256_step32_n24(nxt.w, out, mid, p, t.w, blk.w)
+          if (capture) {
+            val take = digit == step +% 1u32
+            for (w in 0u64 until 6u64) { saved[w] = select(take, nxt.w[capBase + 16u64 * w], saved[w]) }
+          }
+        } else {
+          z256_step32_n24(out, nxt.w, mid, p, t.w, blk.w)
+          if (capture) {
+            val take = digit == step +% 1u32
+            for (w in 0u64 until 6u64) { saved[w] = select(take, out[capBase + 16u64 * w], saved[w]) }
+          }
+        }
+        tail0 = tail0 +% Vec<U32, 16>.splat(0x10000u32)
+        tail1 = tail1 +% Vec<U32, 16>.splat(0x10000u32)
+      }
+      if ((count & 1u32) != 0u32) { out.copyFrom(nxt.w) }
+    } else {
+      val start0 = Vec<U32, 16>.load(starts, 0)
+      val start1 = Vec<U32, 16>.load(starts, 16)
+      for (step in 0u32 until count) {
+        tail0.store(t.w, 0)
+        tail1.store(t.w, 16)
+        z256_step32_n24(nxt.w, out, mid, p, t.w, blk.w)
+        val stepVec = Vec<U32, 16>.splat(step)
+        val before0 = stepVec.lt(start0)
+        val before1 = stepVec.lt(start1)
+        val take0 = if (SIGN) { before0 } else { ~before0 }
+        val take1 = if (SIGN) { before1 } else { ~before1 }
+        for (w in 0u64 until 6u64) {
+          val o0 = 16u64 * w
+          val o1 = 96u64 + 16u64 * w
+          blend(take0, Vec<U32, 16>.load(nxt.w, o0), Vec<U32, 16>.load(out, o0)).store(out, o0)
+          blend(take1, Vec<U32, 16>.load(nxt.w, o1), Vec<U32, 16>.load(out, o1)).store(out, o1)
+        }
+        if (capture) {
+          val take = digit == step +% 1u32
+          for (w in 0u64 until 6u64) { saved[w] = select(take, out[capBase + 16u64 * w], saved[w]) }
+        }
+        tail0 = tail0 +% Vec<U32, 16>.splat(0x10000u32)
+        tail1 = tail1 +% Vec<U32, 16>.splat(0x10000u32)
+      }
+    }
+    if (capture) {
+      for (w in 0u64 until 6u64) { selected.storeBe32(4u64 * w, saved[w]) }
+    }
+  }
+
+  @noabort(strict)
+  fun z256_chain32_n32(out: &mut Array<Secret<U32>, 256>, mid: &Array<Secret<U32>, 8>, p: &Array<Secret<U32>, 416>, tail: &Array<U32, 32>, steps: U32, captureLane: U64, digit: Secret<U32>, selected: &mut Array<Secret<U8>, 32>, starts: &Array<Secret<U32>, 32>) {
+    if (!PQ_SLH_ZEN5) { return }
+    var nxt = Z256Out32([0u32; 256])
+    var t = Z256Tail32([0u32; 32])
+    var blk = Z256Blk32([0u32; 512])
+    var tail0 = Vec<U32, 16>.load(tail, 0) << 16
+    var tail1 = Vec<U32, 16>.load(tail, 16) << 16
+    val count = if (steps <= 15u32) { steps } else { 15u32 }
+    val capture = CAPTURE && captureLane < 32u64
+    val capBase = if (captureLane < 16u64) { captureLane & 15u64 } else { 128u64 + (captureLane & 15u64) }
+    var saved: Array<Secret<U32>, 8> = [0u32; 8]
+    if (capture) {
+      for (w in 0u64 until 8u64) { saved[w] = out[capBase + 16u64 * w] }
+    }
+    if (!MASK) {
+      for (step in 0u32 until count) {
+        tail0.store(t.w, 0)
+        tail1.store(t.w, 16)
+        if ((step & 1u32) == 0u32) {
+          z256_step32_n32(nxt.s, out, mid, p, t.w, blk.w)
+          if (capture) {
+            val take = digit == step +% 1u32
+            for (w in 0u64 until 8u64) { saved[w] = select(take, nxt.s[capBase + 16u64 * w], saved[w]) }
+          }
+        } else {
+          z256_step32_n32(out, nxt.s, mid, p, t.w, blk.w)
+          if (capture) {
+            val take = digit == step +% 1u32
+            for (w in 0u64 until 8u64) { saved[w] = select(take, out[capBase + 16u64 * w], saved[w]) }
+          }
+        }
+        tail0 = tail0 +% Vec<U32, 16>.splat(0x10000u32)
+        tail1 = tail1 +% Vec<U32, 16>.splat(0x10000u32)
+      }
+      if ((count & 1u32) != 0u32) { out.copyFrom(nxt.s) }
+    } else {
+      val start0 = Vec<U32, 16>.load(starts, 0)
+      val start1 = Vec<U32, 16>.load(starts, 16)
+      for (step in 0u32 until count) {
+        tail0.store(t.w, 0)
+        tail1.store(t.w, 16)
+        z256_step32_n32(nxt.s, out, mid, p, t.w, blk.w)
+        val stepVec = Vec<U32, 16>.splat(step)
+        val before0 = stepVec.lt(start0)
+        val before1 = stepVec.lt(start1)
+        val take0 = if (SIGN) { before0 } else { ~before0 }
+        val take1 = if (SIGN) { before1 } else { ~before1 }
+        for (w in 0u64 until 8u64) {
+          val o0 = 16u64 * w
+          val o1 = 128u64 + 16u64 * w
+          blend(take0, Vec<U32, 16>.load(nxt.s, o0), Vec<U32, 16>.load(out, o0)).store(out, o0)
+          blend(take1, Vec<U32, 16>.load(nxt.s, o1), Vec<U32, 16>.load(out, o1)).store(out, o1)
+        }
+        if (capture) {
+          val take = digit == step +% 1u32
+          for (w in 0u64 until 8u64) { saved[w] = select(take, out[capBase + 16u64 * w], saved[w]) }
+        }
+        tail0 = tail0 +% Vec<U32, 16>.splat(0x10000u32)
+        tail1 = tail1 +% Vec<U32, 16>.splat(0x10000u32)
+      }
+    }
+    if (capture) {
+      for (w in 0u64 until 8u64) { selected.storeBe32(4u64 * w, saved[w]) }
+    }
+  }
+}
+
+instance SlhZenPlain32 = SlhZenSha256Wide(false, false, false)
+instance SlhZenCapture32 = SlhZenSha256Wide(true, false, false)
+instance SlhZenRecover32 = SlhZenSha256Wide(false, true, false)
+instance SlhZenSign32 = SlhZenSha256Wide(false, true, true)
+
+// Inline constant-time WOTS+ signature capture during 32-lane leaf generation.
+// PRF writes step 0 into `nxt`; 15 ping-pong steps (0..14) leave step 15 in `out` with zero copy.
+module SlhZenWotsCap(N: U64) {
+  const WORDS: U64 = N / 4
+  const TILE: U64 = 16 * WORDS
+
+  @noabort(strict)
+  inline fun step32(
+    dst: &mut Array<Secret<U32>, 256>, src: &Array<Secret<U32>, 256>,
+    mid: &Array<Secret<U32>, 8>, p: &Array<Secret<U32>, 416>,
+    tail: &Array<U32, 32>, blk: &mut Array<Secret<U32>, 512>
+  ) {
+    if (N == 16u64) { z256_step32_n16(dst.sub(0, 128), src.sub(0, 128), mid, p, tail, blk) }
+    else if (N == 24u64) { z256_step32_n24(dst.sub(0, 192), src.sub(0, 192), mid, p, tail, blk) }
+    else { z256_step32_n32(dst, src, mid, p, tail, blk) }
+  }
+
+  // Capture 1 chain at `capLane` (0..31) for 32-leaf tiles.
+  @noabort(strict)
+  fun run1(
+    out: &mut Array<Secret<U32>, 256>, nxt: &mut Array<Secret<U32>, 256>,
+    seed: &Array<Secret<U32>, 256>, mid: &Array<Secret<U32>, 8>,
+    pPrf: &Array<Secret<U32>, 416>, pF: &Array<Secret<U32>, 416>,
+    blk: &mut Array<Secret<U32>, 512>, capLane: U64,
+    d0: Secret<U32>, s0: &mut Array<Secret<U32>, WORDS>
+  ) {
+    if (!PQ_SLH_ZEN5) { return }
+    val pos0 = if (capLane < 16u64) { capLane & 15u64 } else { TILE + (capLane & 15u64) }
+    step32(nxt, seed, mid, pPrf, Z256_STEP_TAILS[0], blk)
+    for (w in 0u64 until WORDS) { s0[w] = nxt[pos0 + 16u64 * w] }
+    for (step in 0u32 until 15u32) {
+      val take0 = d0 == step +% 1u32
+      if ((step & 1u32) == 0u32) {
+        step32(out, nxt, mid, pF, Z256_STEP_TAILS[step.toU64()], blk)
+        for (w in 0u64 until WORDS) { s0[w] = select(take0, out[pos0 + 16u64 * w], s0[w]) }
+      } else {
+        step32(nxt, out, mid, pF, Z256_STEP_TAILS[step.toU64()], blk)
+        for (w in 0u64 until WORDS) { s0[w] = select(take0, nxt[pos0 + 16u64 * w], s0[w]) }
+      }
+    }
+  }
+
+  // Capture 2 chains at `capLane` (0..15) across tiles 0 and 1 for 16-leaf tiles.
+  @noabort(strict)
+  fun run2(
+    out: &mut Array<Secret<U32>, 256>, nxt: &mut Array<Secret<U32>, 256>,
+    seed: &Array<Secret<U32>, 256>, mid: &Array<Secret<U32>, 8>,
+    pPrf: &Array<Secret<U32>, 416>, pF: &Array<Secret<U32>, 416>,
+    blk: &mut Array<Secret<U32>, 512>, capLane: U64,
+    d0: Secret<U32>, d1: Secret<U32>,
+    s0: &mut Array<Secret<U32>, WORDS>, s1: &mut Array<Secret<U32>, WORDS>
+  ) {
+    if (!PQ_SLH_ZEN5) { return }
+    val pos0 = capLane & 15u64
+    val pos1 = TILE + pos0
+    step32(nxt, seed, mid, pPrf, Z256_STEP_TAILS[0], blk)
+    for (w in 0u64 until WORDS) {
+      s0[w] = nxt[pos0 + 16u64 * w]
+      s1[w] = nxt[pos1 + 16u64 * w]
+    }
+    for (step in 0u32 until 15u32) {
+      val sNext = step +% 1u32
+      val take0 = d0 == sNext
+      val take1 = d1 == sNext
+      if ((step & 1u32) == 0u32) {
+        step32(out, nxt, mid, pF, Z256_STEP_TAILS[step.toU64()], blk)
+        for (w in 0u64 until WORDS) {
+          s0[w] = select(take0, out[pos0 + 16u64 * w], s0[w])
+          s1[w] = select(take1, out[pos1 + 16u64 * w], s1[w])
+        }
+      } else {
+        step32(nxt, out, mid, pF, Z256_STEP_TAILS[step.toU64()], blk)
+        for (w in 0u64 until WORDS) {
+          s0[w] = select(take0, nxt[pos0 + 16u64 * w], s0[w])
+          s1[w] = select(take1, nxt[pos1 + 16u64 * w], s1[w])
+        }
+      }
+    }
+  }
+
+  // Capture 4 chains at `capLane` (0..7) across halves of tiles 0 and 1 for 8-leaf tiles.
+  @noabort(strict)
+  fun run4(
+    out: &mut Array<Secret<U32>, 256>, nxt: &mut Array<Secret<U32>, 256>,
+    seed: &Array<Secret<U32>, 256>, mid: &Array<Secret<U32>, 8>,
+    pPrf: &Array<Secret<U32>, 416>, pF: &Array<Secret<U32>, 416>,
+    blk: &mut Array<Secret<U32>, 512>, capLane: U64,
+    d0: Secret<U32>, d1: Secret<U32>, d2: Secret<U32>, d3: Secret<U32>,
+    s0: &mut Array<Secret<U32>, WORDS>, s1: &mut Array<Secret<U32>, WORDS>,
+    s2: &mut Array<Secret<U32>, WORDS>, s3: &mut Array<Secret<U32>, WORDS>
+  ) {
+    if (!PQ_SLH_ZEN5) { return }
+    val pos0 = capLane & 7u64
+    val pos1 = 8u64 + pos0
+    val pos2 = TILE + pos0
+    val pos3 = TILE + 8u64 + pos0
+    step32(nxt, seed, mid, pPrf, Z256_STEP_TAILS[0], blk)
+    for (w in 0u64 until WORDS) {
+      s0[w] = nxt[pos0 + 16u64 * w]
+      s1[w] = nxt[pos1 + 16u64 * w]
+      s2[w] = nxt[pos2 + 16u64 * w]
+      s3[w] = nxt[pos3 + 16u64 * w]
+    }
+    for (step in 0u32 until 15u32) {
+      val sNext = step +% 1u32
+      val take0 = d0 == sNext
+      val take1 = d1 == sNext
+      val take2 = d2 == sNext
+      val take3 = d3 == sNext
+      if ((step & 1u32) == 0u32) {
+        step32(out, nxt, mid, pF, Z256_STEP_TAILS[step.toU64()], blk)
+        for (w in 0u64 until WORDS) {
+          s0[w] = select(take0, out[pos0 + 16u64 * w], s0[w])
+          s1[w] = select(take1, out[pos1 + 16u64 * w], s1[w])
+          s2[w] = select(take2, out[pos2 + 16u64 * w], s2[w])
+          s3[w] = select(take3, out[pos3 + 16u64 * w], s3[w])
+        }
+      } else {
+        step32(nxt, out, mid, pF, Z256_STEP_TAILS[step.toU64()], blk)
+        for (w in 0u64 until WORDS) {
+          s0[w] = select(take0, nxt[pos0 + 16u64 * w], s0[w])
+          s1[w] = select(take1, nxt[pos1 + 16u64 * w], s1[w])
+          s2[w] = select(take2, nxt[pos2 + 16u64 * w], s2[w])
+          s3[w] = select(take3, nxt[pos3 + 16u64 * w], s3[w])
+        }
+      }
+    }
+  }
+}
+
+instance SlhZenWotsCap16 = SlhZenWotsCap(16)
+instance SlhZenWotsCap24 = SlhZenWotsCap(24)
+instance SlhZenWotsCap32 = SlhZenWotsCap(32)

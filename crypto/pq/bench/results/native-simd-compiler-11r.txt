@@ -1,0 +1,22 @@
+ML-KEM (ratio > 1.00x = Clever faster) [11 rounds]:
+Operation              | Clever      | OpenSSL 4.1.0        | liboqs 0.16.0        | RustCrypto 0.3.4     | libcrux 0.0.11
+-----------------------+-------------+----------------------+----------------------+----------------------+---------------------
+ML-KEM-768 KeyGen      |     5.03 us |    22.38 us ( 4.45x) |     9.72 us ( 1.93x) |    23.76 us ( 4.72x) |     9.20 us ( 1.83x)
+ML-KEM-768 Encaps      |     5.57 us |    14.62 us ( 2.63x) |    10.87 us ( 1.95x) |    25.14 us ( 4.52x) |     7.61 us ( 1.37x)
+ML-KEM-768 Decaps      |     6.38 us |    22.98 us ( 3.60x) |    12.97 us ( 2.03x) |    34.01 us ( 5.33x) |     8.24 us ( 1.29x)
+ML-KEM-1024 KeyGen     |     7.92 us |    33.57 us ( 4.24x) |    14.78 us ( 1.86x) |    36.32 us ( 4.58x) |    13.35 us ( 1.68x)
+ML-KEM-1024 Encaps     |     8.75 us |    19.79 us ( 2.26x) |    16.24 us ( 1.86x) |    36.72 us ( 4.20x) |    10.86 us ( 1.24x)
+ML-KEM-1024 Decaps     |     9.85 us |    30.63 us ( 3.11x) |    20.34 us ( 2.07x) |    48.20 us ( 4.90x) |    11.56 us ( 1.17x)
+
+ML-DSA (ratio > 1.00x = Clever faster; 64-msg deterministic batch, byte-identical across all 4) [11 rounds]:
+Operation              | Clever      | OpenSSL 4.1.0        | liboqs 0.16.0        | RustCrypto 0.1.2
+-----------------------+-------------+----------------------+----------------------+---------------------
+ML-DSA-44 KeyGen       |    12.88 us |    37.61 us ( 2.92x) |    22.99 us ( 1.79x) |    78.21 us ( 6.07x)
+ML-DSA-44 Sign         |    41.41 us |   207.84 us ( 5.02x) |    58.59 us ( 1.41x) |   289.93 us ( 7.00x)
+ML-DSA-44 Verify       |    11.84 us |    39.22 us ( 3.31x) |    22.16 us ( 1.87x) |    51.47 us ( 4.35x)
+ML-DSA-65 KeyGen       |    28.44 us |    71.65 us ( 2.52x) |    40.55 us ( 1.43x) |   130.75 us ( 4.60x)
+ML-DSA-65 Sign         |    62.20 us |   325.54 us ( 5.23x) |    89.70 us ( 1.44x) |   455.82 us ( 7.33x)
+ML-DSA-65 Verify       |    17.53 us |    60.36 us ( 3.44x) |    37.61 us ( 2.15x) |    80.02 us ( 4.56x)
+ML-DSA-87 KeyGen       |    31.91 us |    95.70 us ( 3.00x) |    68.84 us ( 2.16x) |   180.95 us ( 5.67x)
+ML-DSA-87 Sign         |    74.00 us |   352.16 us ( 4.76x) |   117.44 us ( 1.59x) |   491.01 us ( 6.64x)
+ML-DSA-87 Verify       |    28.96 us |    96.65 us ( 3.34x) |    65.74 us ( 2.27x) |   126.20 us ( 4.36x)

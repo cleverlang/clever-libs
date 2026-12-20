@@ -1,0 +1,1223 @@
+package pq
+
+import pq.tuning.PQ_SLH_ZEN5
+
+// AVX-512 SHA-512 kernel. Run generate.py to regenerate the round bodies.
+// Buffers use host-endian numerical words, transposed within each ZMM tile.
+
+@noabort(strict)
+inline fun z512Sigma0(x: Secret<Vec<U64, 8>>): Secret<Vec<U64, 8>> {
+  rotr(x, 1) ^ rotr(x, 8) ^ (x >> 7)
+}
+
+@noabort(strict)
+inline fun z512Sigma1(x: Secret<Vec<U64, 8>>): Secret<Vec<U64, 8>> {
+  rotr(x, 19) ^ rotr(x, 61) ^ (x >> 6)
+}
+
+@noabort(strict)
+inline fun z512Sigma2(x: Secret<Vec<U64, 8>>): Secret<Vec<U64, 8>> {
+  rotr(x, 28) ^ rotr(x, 34) ^ rotr(x, 39)
+}
+
+@noabort(strict)
+inline fun z512Sigma3(x: Secret<Vec<U64, 8>>): Secret<Vec<U64, 8>> {
+  rotr(x, 14) ^ rotr(x, 18) ^ rotr(x, 41)
+}
+
+// The first 2 message words and working state are reused by every block
+// sharing this address head. A broadcast head may be supplied for a homogeneous batch.
+@noabort(strict)
+fun z512_prefix8(p: &mut Array<Secret<U64>, 80>, mid: &Array<Secret<U64>, 8>, head: &Array<U64, 16>) {
+  val w0 = Vec<U64, 8>.load(head, 0)
+  w0.store(p, 64)
+  val w1 = Vec<U64, 8>.load(head, 8)
+  w1.store(p, 72)
+  val s0 = Vec<U64, 8>.splat(mid[0])
+  val s1 = Vec<U64, 8>.splat(mid[1])
+  val s2 = Vec<U64, 8>.splat(mid[2])
+  val s3 = Vec<U64, 8>.splat(mid[3])
+  val s4 = Vec<U64, 8>.splat(mid[4])
+  val s5 = Vec<U64, 8>.splat(mid[5])
+  val s6 = Vec<U64, 8>.splat(mid[6])
+  val s7 = Vec<U64, 8>.splat(mid[7])
+  val t0 = ((w0 +% Vec<U64, 8>.splat(0x428a2f98d728ae22u64)) +% s7) +% (z512Sigma3(s4) +% (s6 ^ (s4 & (s5 ^ s6))))
+  val e0 = s3 +% t0
+  val a0 = t0 +% (z512Sigma2(s0) +% (((s0 ^ s1) & (s2 ^ s1)) ^ s1))
+  val t1 = ((w1 +% Vec<U64, 8>.splat(0x7137449123ef65cdu64)) +% s6) +% (z512Sigma3(e0) +% (s5 ^ (e0 & (s4 ^ s5))))
+  val e1 = s2 +% t1
+  val a1 = t1 +% (z512Sigma2(a0) +% (((a0 ^ s0) & (s1 ^ s0)) ^ s0))
+  a1.store(p, 0)
+  a0.store(p, 8)
+  s0.store(p, 16)
+  s1.store(p, 24)
+  e1.store(p, 32)
+  e0.store(p, 40)
+  s4.store(p, 48)
+  s5.store(p, 56)
+}
+
+@noabort(strict)
+fun z512HBody8N24(out: &mut Array<Secret<U64>, 24>, mid: &Array<Secret<U64>, 8>, p: &Array<Secret<U64>, 80>, block: &Array<Secret<U64>, 56>) {
+  if (!PQ_SLH_ZEN5) { return }
+  val s0 = Vec<U64, 8>.load(p, 0)
+  val s1 = Vec<U64, 8>.load(p, 8)
+  val s2 = Vec<U64, 8>.load(p, 16)
+  val s3 = Vec<U64, 8>.load(p, 24)
+  val s4 = Vec<U64, 8>.load(p, 32)
+  val s5 = Vec<U64, 8>.load(p, 40)
+  val s6 = Vec<U64, 8>.load(p, 48)
+  val s7 = Vec<U64, 8>.load(p, 56)
+  val w0 = Vec<U64, 8>.load(p, 64)
+  val w1 = Vec<U64, 8>.load(p, 72)
+  val w2 = Vec<U64, 8>.load(block, 0)
+  val w3 = Vec<U64, 8>.load(block, 8)
+  val w4 = Vec<U64, 8>.load(block, 16)
+  val w5 = Vec<U64, 8>.load(block, 24)
+  val w6 = Vec<U64, 8>.load(block, 32)
+  val w7 = Vec<U64, 8>.load(block, 40)
+  val w8 = Vec<U64, 8>.load(block, 48)
+  val w15 = Vec<U64, 8>.splat(0x630u64)
+  val e2 = (((w2 +% Vec<U64, 8>.splat(0xb5c0fbcfec4d3b2fu64)) +% s7) +% s3) +% (s6 ^ (s4 & (s5 ^ s6))) +% z512Sigma3(s4)
+  val a2 = (((e2 -% s3) +% ((s0 & s1) | ((s0 | s1) & s2))) +% z512Sigma2(s0))
+  val e3 = (((w3 +% Vec<U64, 8>.splat(0xe9b5dba58189dbbcu64)) +% s6) +% s2) +% (s5 ^ (e2 & (s4 ^ s5))) +% z512Sigma3(e2)
+  val a3 = (((e3 -% s2) +% ((a2 & s0) | ((a2 | s0) & s1))) +% z512Sigma2(a2))
+  val e4 = (((w4 +% Vec<U64, 8>.splat(0x3956c25bf348b538u64)) +% s5) +% s1) +% (s4 ^ (e3 & (e2 ^ s4))) +% z512Sigma3(e3)
+  val a4 = (((e4 -% s1) +% ((a3 & a2) | ((a3 | a2) & s0))) +% z512Sigma2(a3))
+  val e5 = (((w5 +% Vec<U64, 8>.splat(0x59f111f1b605d019u64)) +% s4) +% s0) +% (e2 ^ (e4 & (e3 ^ e2))) +% z512Sigma3(e4)
+  val a5 = (((e5 -% s0) +% ((a4 & a3) | ((a4 | a3) & a2))) +% z512Sigma2(a4))
+  val e6 = (((w6 +% Vec<U64, 8>.splat(0x923f82a4af194f9bu64)) +% e2) +% a2) +% (e3 ^ (e5 & (e4 ^ e3))) +% z512Sigma3(e5)
+  val a6 = (((e6 -% a2) +% ((a5 & a4) | ((a5 | a4) & a3))) +% z512Sigma2(a5))
+  val e7 = (((w7 +% Vec<U64, 8>.splat(0xab1c5ed5da6d8118u64)) +% e3) +% a3) +% (e4 ^ (e6 & (e5 ^ e4))) +% z512Sigma3(e6)
+  val a7 = (((e7 -% a3) +% ((a6 & a5) | ((a6 | a5) & a4))) +% z512Sigma2(a6))
+  val e8 = (((w8 +% Vec<U64, 8>.splat(0xd807aa98a3030242u64)) +% e4) +% a4) +% (e5 ^ (e7 & (e6 ^ e5))) +% z512Sigma3(e7)
+  val a8 = (((e8 -% a4) +% ((a7 & a6) | ((a7 | a6) & a5))) +% z512Sigma2(a7))
+  val e9 = ((Vec<U64, 8>.splat(0x12835b0145706fbeu64) +% e5) +% a5) +% (e6 ^ (e8 & (e7 ^ e6))) +% z512Sigma3(e8)
+  val a9 = (((e9 -% a5) +% ((a8 & a7) | ((a8 | a7) & a6))) +% z512Sigma2(a8))
+  val e10 = ((Vec<U64, 8>.splat(0x243185be4ee4b28cu64) +% e6) +% a6) +% (e7 ^ (e9 & (e8 ^ e7))) +% z512Sigma3(e9)
+  val a10 = (((e10 -% a6) +% ((a9 & a8) | ((a9 | a8) & a7))) +% z512Sigma2(a9))
+  val e11 = ((Vec<U64, 8>.splat(0x550c7dc3d5ffb4e2u64) +% e7) +% a7) +% (e8 ^ (e10 & (e9 ^ e8))) +% z512Sigma3(e10)
+  val a11 = (((e11 -% a7) +% ((a10 & a9) | ((a10 | a9) & a8))) +% z512Sigma2(a10))
+  val e12 = ((Vec<U64, 8>.splat(0x72be5d74f27b896fu64) +% e8) +% a8) +% (e9 ^ (e11 & (e10 ^ e9))) +% z512Sigma3(e11)
+  val a12 = (((e12 -% a8) +% ((a11 & a10) | ((a11 | a10) & a9))) +% z512Sigma2(a11))
+  val e13 = ((Vec<U64, 8>.splat(0x80deb1fe3b1696b1u64) +% e9) +% a9) +% (e10 ^ (e12 & (e11 ^ e10))) +% z512Sigma3(e12)
+  val a13 = (((e13 -% a9) +% ((a12 & a11) | ((a12 | a11) & a10))) +% z512Sigma2(a12))
+  val e14 = ((Vec<U64, 8>.splat(0x9bdc06a725c71235u64) +% e10) +% a10) +% (e11 ^ (e13 & (e12 ^ e11))) +% z512Sigma3(e13)
+  val a14 = (((e14 -% a10) +% ((a13 & a12) | ((a13 | a12) & a11))) +% z512Sigma2(a13))
+  val e15 = (((w15 +% Vec<U64, 8>.splat(0xc19bf174cf692694u64)) +% e11) +% a11) +% (e12 ^ (e14 & (e13 ^ e12))) +% z512Sigma3(e14)
+  val a15 = (((e15 -% a11) +% ((a14 & a13) | ((a14 | a13) & a12))) +% z512Sigma2(a14))
+  val w16 = z512Sigma0(w1) +% w0
+  val e16 = (((w16 +% Vec<U64, 8>.splat(0xe49b69c19ef14ad2u64)) +% e12) +% a12) +% (e13 ^ (e15 & (e14 ^ e13))) +% z512Sigma3(e15)
+  val a16 = (((e16 -% a12) +% ((a15 & a14) | ((a15 | a14) & a13))) +% z512Sigma2(a15))
+  val w17 = z512Sigma1(w15) +% z512Sigma0(w2) +% w1
+  val e17 = (((w17 +% Vec<U64, 8>.splat(0xefbe4786384f25e3u64)) +% e13) +% a13) +% (e14 ^ (e16 & (e15 ^ e14))) +% z512Sigma3(e16)
+  val a17 = (((e17 -% a13) +% ((a16 & a15) | ((a16 | a15) & a14))) +% z512Sigma2(a16))
+  val w18 = z512Sigma1(w16) +% z512Sigma0(w3) +% w2
+  val e18 = (((w18 +% Vec<U64, 8>.splat(0xfc19dc68b8cd5b5u64)) +% e14) +% a14) +% (e15 ^ (e17 & (e16 ^ e15))) +% z512Sigma3(e17)
+  val a18 = (((e18 -% a14) +% ((a17 & a16) | ((a17 | a16) & a15))) +% z512Sigma2(a17))
+  val w19 = z512Sigma1(w17) +% z512Sigma0(w4) +% w3
+  val e19 = (((w19 +% Vec<U64, 8>.splat(0x240ca1cc77ac9c65u64)) +% e15) +% a15) +% (e16 ^ (e18 & (e17 ^ e16))) +% z512Sigma3(e18)
+  val a19 = (((e19 -% a15) +% ((a18 & a17) | ((a18 | a17) & a16))) +% z512Sigma2(a18))
+  val w20 = z512Sigma1(w18) +% z512Sigma0(w5) +% w4
+  val e20 = (((w20 +% Vec<U64, 8>.splat(0x2de92c6f592b0275u64)) +% e16) +% a16) +% (e17 ^ (e19 & (e18 ^ e17))) +% z512Sigma3(e19)
+  val a20 = (((e20 -% a16) +% ((a19 & a18) | ((a19 | a18) & a17))) +% z512Sigma2(a19))
+  val w21 = z512Sigma1(w19) +% z512Sigma0(w6) +% w5
+  val e21 = (((w21 +% Vec<U64, 8>.splat(0x4a7484aa6ea6e483u64)) +% e17) +% a17) +% (e18 ^ (e20 & (e19 ^ e18))) +% z512Sigma3(e20)
+  val a21 = (((e21 -% a17) +% ((a20 & a19) | ((a20 | a19) & a18))) +% z512Sigma2(a20))
+  val w22 = z512Sigma1(w20) +% w15 +% z512Sigma0(w7) +% w6
+  val e22 = (((w22 +% Vec<U64, 8>.splat(0x5cb0a9dcbd41fbd4u64)) +% e18) +% a18) +% (e19 ^ (e21 & (e20 ^ e19))) +% z512Sigma3(e21)
+  val a22 = (((e22 -% a18) +% ((a21 & a20) | ((a21 | a20) & a19))) +% z512Sigma2(a21))
+  val w23 = z512Sigma1(w21) +% w16 +% z512Sigma0(w8) +% w7
+  val e23 = (((w23 +% Vec<U64, 8>.splat(0x76f988da831153b5u64)) +% e19) +% a19) +% (e20 ^ (e22 & (e21 ^ e20))) +% z512Sigma3(e22)
+  val a23 = (((e23 -% a19) +% ((a22 & a21) | ((a22 | a21) & a20))) +% z512Sigma2(a22))
+  val w24 = z512Sigma1(w22) +% w17 +% w8
+  val e24 = (((w24 +% Vec<U64, 8>.splat(0x983e5152ee66dfabu64)) +% e20) +% a20) +% (e21 ^ (e23 & (e22 ^ e21))) +% z512Sigma3(e23)
+  val a24 = (((e24 -% a20) +% ((a23 & a22) | ((a23 | a22) & a21))) +% z512Sigma2(a23))
+  val w25 = z512Sigma1(w23) +% w18
+  val e25 = (((w25 +% Vec<U64, 8>.splat(0xa831c66d2db43210u64)) +% e21) +% a21) +% (e22 ^ (e24 & (e23 ^ e22))) +% z512Sigma3(e24)
+  val a25 = (((e25 -% a21) +% ((a24 & a23) | ((a24 | a23) & a22))) +% z512Sigma2(a24))
+  val w26 = z512Sigma1(w24) +% w19
+  val e26 = (((w26 +% Vec<U64, 8>.splat(0xb00327c898fb213fu64)) +% e22) +% a22) +% (e23 ^ (e25 & (e24 ^ e23))) +% z512Sigma3(e25)
+  val a26 = (((e26 -% a22) +% ((a25 & a24) | ((a25 | a24) & a23))) +% z512Sigma2(a25))
+  val w27 = z512Sigma1(w25) +% w20
+  val e27 = (((w27 +% Vec<U64, 8>.splat(0xbf597fc7beef0ee4u64)) +% e23) +% a23) +% (e24 ^ (e26 & (e25 ^ e24))) +% z512Sigma3(e26)
+  val a27 = (((e27 -% a23) +% ((a26 & a25) | ((a26 | a25) & a24))) +% z512Sigma2(a26))
+  val w28 = z512Sigma1(w26) +% w21
+  val e28 = (((w28 +% Vec<U64, 8>.splat(0xc6e00bf33da88fc2u64)) +% e24) +% a24) +% (e25 ^ (e27 & (e26 ^ e25))) +% z512Sigma3(e27)
+  val a28 = (((e28 -% a24) +% ((a27 & a26) | ((a27 | a26) & a25))) +% z512Sigma2(a27))
+  val w29 = z512Sigma1(w27) +% w22
+  val e29 = (((w29 +% Vec<U64, 8>.splat(0xd5a79147930aa725u64)) +% e25) +% a25) +% (e26 ^ (e28 & (e27 ^ e26))) +% z512Sigma3(e28)
+  val a29 = (((e29 -% a25) +% ((a28 & a27) | ((a28 | a27) & a26))) +% z512Sigma2(a28))
+  val w30 = z512Sigma1(w28) +% w23 +% z512Sigma0(w15)
+  val e30 = (((w30 +% Vec<U64, 8>.splat(0x6ca6351e003826fu64)) +% e26) +% a26) +% (e27 ^ (e29 & (e28 ^ e27))) +% z512Sigma3(e29)
+  val a30 = (((e30 -% a26) +% ((a29 & a28) | ((a29 | a28) & a27))) +% z512Sigma2(a29))
+  val w31 = z512Sigma1(w29) +% w24 +% z512Sigma0(w16) +% w15
+  val e31 = (((w31 +% Vec<U64, 8>.splat(0x142929670a0e6e70u64)) +% e27) +% a27) +% (e28 ^ (e30 & (e29 ^ e28))) +% z512Sigma3(e30)
+  val a31 = (((e31 -% a27) +% ((a30 & a29) | ((a30 | a29) & a28))) +% z512Sigma2(a30))
+  val w32 = z512Sigma1(w30) +% w25 +% z512Sigma0(w17) +% w16
+  val e32 = (((w32 +% Vec<U64, 8>.splat(0x27b70a8546d22ffcu64)) +% e28) +% a28) +% (e29 ^ (e31 & (e30 ^ e29))) +% z512Sigma3(e31)
+  val a32 = (((e32 -% a28) +% ((a31 & a30) | ((a31 | a30) & a29))) +% z512Sigma2(a31))
+  val w33 = z512Sigma1(w31) +% w26 +% z512Sigma0(w18) +% w17
+  val e33 = (((w33 +% Vec<U64, 8>.splat(0x2e1b21385c26c926u64)) +% e29) +% a29) +% (e30 ^ (e32 & (e31 ^ e30))) +% z512Sigma3(e32)
+  val a33 = (((e33 -% a29) +% ((a32 & a31) | ((a32 | a31) & a30))) +% z512Sigma2(a32))
+  val w34 = z512Sigma1(w32) +% w27 +% z512Sigma0(w19) +% w18
+  val e34 = (((w34 +% Vec<U64, 8>.splat(0x4d2c6dfc5ac42aedu64)) +% e30) +% a30) +% (e31 ^ (e33 & (e32 ^ e31))) +% z512Sigma3(e33)
+  val a34 = (((e34 -% a30) +% ((a33 & a32) | ((a33 | a32) & a31))) +% z512Sigma2(a33))
+  val w35 = z512Sigma1(w33) +% w28 +% z512Sigma0(w20) +% w19
+  val e35 = (((w35 +% Vec<U64, 8>.splat(0x53380d139d95b3dfu64)) +% e31) +% a31) +% (e32 ^ (e34 & (e33 ^ e32))) +% z512Sigma3(e34)
+  val a35 = (((e35 -% a31) +% ((a34 & a33) | ((a34 | a33) & a32))) +% z512Sigma2(a34))
+  val w36 = z512Sigma1(w34) +% w29 +% z512Sigma0(w21) +% w20
+  val e36 = (((w36 +% Vec<U64, 8>.splat(0x650a73548baf63deu64)) +% e32) +% a32) +% (e33 ^ (e35 & (e34 ^ e33))) +% z512Sigma3(e35)
+  val a36 = (((e36 -% a32) +% ((a35 & a34) | ((a35 | a34) & a33))) +% z512Sigma2(a35))
+  val w37 = z512Sigma1(w35) +% w30 +% z512Sigma0(w22) +% w21
+  val e37 = (((w37 +% Vec<U64, 8>.splat(0x766a0abb3c77b2a8u64)) +% e33) +% a33) +% (e34 ^ (e36 & (e35 ^ e34))) +% z512Sigma3(e36)
+  val a37 = (((e37 -% a33) +% ((a36 & a35) | ((a36 | a35) & a34))) +% z512Sigma2(a36))
+  val w38 = z512Sigma1(w36) +% w31 +% z512Sigma0(w23) +% w22
+  val e38 = (((w38 +% Vec<U64, 8>.splat(0x81c2c92e47edaee6u64)) +% e34) +% a34) +% (e35 ^ (e37 & (e36 ^ e35))) +% z512Sigma3(e37)
+  val a38 = (((e38 -% a34) +% ((a37 & a36) | ((a37 | a36) & a35))) +% z512Sigma2(a37))
+  val w39 = z512Sigma1(w37) +% w32 +% z512Sigma0(w24) +% w23
+  val e39 = (((w39 +% Vec<U64, 8>.splat(0x92722c851482353bu64)) +% e35) +% a35) +% (e36 ^ (e38 & (e37 ^ e36))) +% z512Sigma3(e38)
+  val a39 = (((e39 -% a35) +% ((a38 & a37) | ((a38 | a37) & a36))) +% z512Sigma2(a38))
+  val w40 = z512Sigma1(w38) +% w33 +% z512Sigma0(w25) +% w24
+  val e40 = (((w40 +% Vec<U64, 8>.splat(0xa2bfe8a14cf10364u64)) +% e36) +% a36) +% (e37 ^ (e39 & (e38 ^ e37))) +% z512Sigma3(e39)
+  val a40 = (((e40 -% a36) +% ((a39 & a38) | ((a39 | a38) & a37))) +% z512Sigma2(a39))
+  val w41 = z512Sigma1(w39) +% w34 +% z512Sigma0(w26) +% w25
+  val e41 = (((w41 +% Vec<U64, 8>.splat(0xa81a664bbc423001u64)) +% e37) +% a37) +% (e38 ^ (e40 & (e39 ^ e38))) +% z512Sigma3(e40)
+  val a41 = (((e41 -% a37) +% ((a40 & a39) | ((a40 | a39) & a38))) +% z512Sigma2(a40))
+  val w42 = z512Sigma1(w40) +% w35 +% z512Sigma0(w27) +% w26
+  val e42 = (((w42 +% Vec<U64, 8>.splat(0xc24b8b70d0f89791u64)) +% e38) +% a38) +% (e39 ^ (e41 & (e40 ^ e39))) +% z512Sigma3(e41)
+  val a42 = (((e42 -% a38) +% ((a41 & a40) | ((a41 | a40) & a39))) +% z512Sigma2(a41))
+  val w43 = z512Sigma1(w41) +% w36 +% z512Sigma0(w28) +% w27
+  val e43 = (((w43 +% Vec<U64, 8>.splat(0xc76c51a30654be30u64)) +% e39) +% a39) +% (e40 ^ (e42 & (e41 ^ e40))) +% z512Sigma3(e42)
+  val a43 = (((e43 -% a39) +% ((a42 & a41) | ((a42 | a41) & a40))) +% z512Sigma2(a42))
+  val w44 = z512Sigma1(w42) +% w37 +% z512Sigma0(w29) +% w28
+  val e44 = (((w44 +% Vec<U64, 8>.splat(0xd192e819d6ef5218u64)) +% e40) +% a40) +% (e41 ^ (e43 & (e42 ^ e41))) +% z512Sigma3(e43)
+  val a44 = (((e44 -% a40) +% ((a43 & a42) | ((a43 | a42) & a41))) +% z512Sigma2(a43))
+  val w45 = z512Sigma1(w43) +% w38 +% z512Sigma0(w30) +% w29
+  val e45 = (((w45 +% Vec<U64, 8>.splat(0xd69906245565a910u64)) +% e41) +% a41) +% (e42 ^ (e44 & (e43 ^ e42))) +% z512Sigma3(e44)
+  val a45 = (((e45 -% a41) +% ((a44 & a43) | ((a44 | a43) & a42))) +% z512Sigma2(a44))
+  val w46 = z512Sigma1(w44) +% w39 +% z512Sigma0(w31) +% w30
+  val e46 = (((w46 +% Vec<U64, 8>.splat(0xf40e35855771202au64)) +% e42) +% a42) +% (e43 ^ (e45 & (e44 ^ e43))) +% z512Sigma3(e45)
+  val a46 = (((e46 -% a42) +% ((a45 & a44) | ((a45 | a44) & a43))) +% z512Sigma2(a45))
+  val w47 = z512Sigma1(w45) +% w40 +% z512Sigma0(w32) +% w31
+  val e47 = (((w47 +% Vec<U64, 8>.splat(0x106aa07032bbd1b8u64)) +% e43) +% a43) +% (e44 ^ (e46 & (e45 ^ e44))) +% z512Sigma3(e46)
+  val a47 = (((e47 -% a43) +% ((a46 & a45) | ((a46 | a45) & a44))) +% z512Sigma2(a46))
+  val w48 = z512Sigma1(w46) +% w41 +% z512Sigma0(w33) +% w32
+  val e48 = (((w48 +% Vec<U64, 8>.splat(0x19a4c116b8d2d0c8u64)) +% e44) +% a44) +% (e45 ^ (e47 & (e46 ^ e45))) +% z512Sigma3(e47)
+  val a48 = (((e48 -% a44) +% ((a47 & a46) | ((a47 | a46) & a45))) +% z512Sigma2(a47))
+  val w49 = z512Sigma1(w47) +% w42 +% z512Sigma0(w34) +% w33
+  val e49 = (((w49 +% Vec<U64, 8>.splat(0x1e376c085141ab53u64)) +% e45) +% a45) +% (e46 ^ (e48 & (e47 ^ e46))) +% z512Sigma3(e48)
+  val a49 = (((e49 -% a45) +% ((a48 & a47) | ((a48 | a47) & a46))) +% z512Sigma2(a48))
+  val w50 = z512Sigma1(w48) +% w43 +% z512Sigma0(w35) +% w34
+  val e50 = (((w50 +% Vec<U64, 8>.splat(0x2748774cdf8eeb99u64)) +% e46) +% a46) +% (e47 ^ (e49 & (e48 ^ e47))) +% z512Sigma3(e49)
+  val a50 = (((e50 -% a46) +% ((a49 & a48) | ((a49 | a48) & a47))) +% z512Sigma2(a49))
+  val w51 = z512Sigma1(w49) +% w44 +% z512Sigma0(w36) +% w35
+  val e51 = (((w51 +% Vec<U64, 8>.splat(0x34b0bcb5e19b48a8u64)) +% e47) +% a47) +% (e48 ^ (e50 & (e49 ^ e48))) +% z512Sigma3(e50)
+  val a51 = (((e51 -% a47) +% ((a50 & a49) | ((a50 | a49) & a48))) +% z512Sigma2(a50))
+  val w52 = z512Sigma1(w50) +% w45 +% z512Sigma0(w37) +% w36
+  val e52 = (((w52 +% Vec<U64, 8>.splat(0x391c0cb3c5c95a63u64)) +% e48) +% a48) +% (e49 ^ (e51 & (e50 ^ e49))) +% z512Sigma3(e51)
+  val a52 = (((e52 -% a48) +% ((a51 & a50) | ((a51 | a50) & a49))) +% z512Sigma2(a51))
+  val w53 = z512Sigma1(w51) +% w46 +% z512Sigma0(w38) +% w37
+  val e53 = (((w53 +% Vec<U64, 8>.splat(0x4ed8aa4ae3418acbu64)) +% e49) +% a49) +% (e50 ^ (e52 & (e51 ^ e50))) +% z512Sigma3(e52)
+  val a53 = (((e53 -% a49) +% ((a52 & a51) | ((a52 | a51) & a50))) +% z512Sigma2(a52))
+  val w54 = z512Sigma1(w52) +% w47 +% z512Sigma0(w39) +% w38
+  val e54 = (((w54 +% Vec<U64, 8>.splat(0x5b9cca4f7763e373u64)) +% e50) +% a50) +% (e51 ^ (e53 & (e52 ^ e51))) +% z512Sigma3(e53)
+  val a54 = (((e54 -% a50) +% ((a53 & a52) | ((a53 | a52) & a51))) +% z512Sigma2(a53))
+  val w55 = z512Sigma1(w53) +% w48 +% z512Sigma0(w40) +% w39
+  val e55 = (((w55 +% Vec<U64, 8>.splat(0x682e6ff3d6b2b8a3u64)) +% e51) +% a51) +% (e52 ^ (e54 & (e53 ^ e52))) +% z512Sigma3(e54)
+  val a55 = (((e55 -% a51) +% ((a54 & a53) | ((a54 | a53) & a52))) +% z512Sigma2(a54))
+  val w56 = z512Sigma1(w54) +% w49 +% z512Sigma0(w41) +% w40
+  val e56 = (((w56 +% Vec<U64, 8>.splat(0x748f82ee5defb2fcu64)) +% e52) +% a52) +% (e53 ^ (e55 & (e54 ^ e53))) +% z512Sigma3(e55)
+  val a56 = (((e56 -% a52) +% ((a55 & a54) | ((a55 | a54) & a53))) +% z512Sigma2(a55))
+  val w57 = z512Sigma1(w55) +% w50 +% z512Sigma0(w42) +% w41
+  val e57 = (((w57 +% Vec<U64, 8>.splat(0x78a5636f43172f60u64)) +% e53) +% a53) +% (e54 ^ (e56 & (e55 ^ e54))) +% z512Sigma3(e56)
+  val a57 = (((e57 -% a53) +% ((a56 & a55) | ((a56 | a55) & a54))) +% z512Sigma2(a56))
+  val w58 = z512Sigma1(w56) +% w51 +% z512Sigma0(w43) +% w42
+  val e58 = (((w58 +% Vec<U64, 8>.splat(0x84c87814a1f0ab72u64)) +% e54) +% a54) +% (e55 ^ (e57 & (e56 ^ e55))) +% z512Sigma3(e57)
+  val a58 = (((e58 -% a54) +% ((a57 & a56) | ((a57 | a56) & a55))) +% z512Sigma2(a57))
+  val w59 = z512Sigma1(w57) +% w52 +% z512Sigma0(w44) +% w43
+  val e59 = (((w59 +% Vec<U64, 8>.splat(0x8cc702081a6439ecu64)) +% e55) +% a55) +% (e56 ^ (e58 & (e57 ^ e56))) +% z512Sigma3(e58)
+  val a59 = (((e59 -% a55) +% ((a58 & a57) | ((a58 | a57) & a56))) +% z512Sigma2(a58))
+  val w60 = z512Sigma1(w58) +% w53 +% z512Sigma0(w45) +% w44
+  val e60 = (((w60 +% Vec<U64, 8>.splat(0x90befffa23631e28u64)) +% e56) +% a56) +% (e57 ^ (e59 & (e58 ^ e57))) +% z512Sigma3(e59)
+  val a60 = (((e60 -% a56) +% ((a59 & a58) | ((a59 | a58) & a57))) +% z512Sigma2(a59))
+  val w61 = z512Sigma1(w59) +% w54 +% z512Sigma0(w46) +% w45
+  val e61 = (((w61 +% Vec<U64, 8>.splat(0xa4506cebde82bde9u64)) +% e57) +% a57) +% (e58 ^ (e60 & (e59 ^ e58))) +% z512Sigma3(e60)
+  val a61 = (((e61 -% a57) +% ((a60 & a59) | ((a60 | a59) & a58))) +% z512Sigma2(a60))
+  val w62 = z512Sigma1(w60) +% w55 +% z512Sigma0(w47) +% w46
+  val e62 = (((w62 +% Vec<U64, 8>.splat(0xbef9a3f7b2c67915u64)) +% e58) +% a58) +% (e59 ^ (e61 & (e60 ^ e59))) +% z512Sigma3(e61)
+  val a62 = (((e62 -% a58) +% ((a61 & a60) | ((a61 | a60) & a59))) +% z512Sigma2(a61))
+  val w63 = z512Sigma1(w61) +% w56 +% z512Sigma0(w48) +% w47
+  val e63 = (((w63 +% Vec<U64, 8>.splat(0xc67178f2e372532bu64)) +% e59) +% a59) +% (e60 ^ (e62 & (e61 ^ e60))) +% z512Sigma3(e62)
+  val a63 = (((e63 -% a59) +% ((a62 & a61) | ((a62 | a61) & a60))) +% z512Sigma2(a62))
+  val w64 = z512Sigma1(w62) +% w57 +% z512Sigma0(w49) +% w48
+  val e64 = (((w64 +% Vec<U64, 8>.splat(0xca273eceea26619cu64)) +% e60) +% a60) +% (e61 ^ (e63 & (e62 ^ e61))) +% z512Sigma3(e63)
+  val a64 = (((e64 -% a60) +% ((a63 & a62) | ((a63 | a62) & a61))) +% z512Sigma2(a63))
+  val w65 = z512Sigma1(w63) +% w58 +% z512Sigma0(w50) +% w49
+  val e65 = (((w65 +% Vec<U64, 8>.splat(0xd186b8c721c0c207u64)) +% e61) +% a61) +% (e62 ^ (e64 & (e63 ^ e62))) +% z512Sigma3(e64)
+  val a65 = (((e65 -% a61) +% ((a64 & a63) | ((a64 | a63) & a62))) +% z512Sigma2(a64))
+  val w66 = z512Sigma1(w64) +% w59 +% z512Sigma0(w51) +% w50
+  val e66 = (((w66 +% Vec<U64, 8>.splat(0xeada7dd6cde0eb1eu64)) +% e62) +% a62) +% (e63 ^ (e65 & (e64 ^ e63))) +% z512Sigma3(e65)
+  val a66 = (((e66 -% a62) +% ((a65 & a64) | ((a65 | a64) & a63))) +% z512Sigma2(a65))
+  val w67 = z512Sigma1(w65) +% w60 +% z512Sigma0(w52) +% w51
+  val e67 = (((w67 +% Vec<U64, 8>.splat(0xf57d4f7fee6ed178u64)) +% e63) +% a63) +% (e64 ^ (e66 & (e65 ^ e64))) +% z512Sigma3(e66)
+  val a67 = (((e67 -% a63) +% ((a66 & a65) | ((a66 | a65) & a64))) +% z512Sigma2(a66))
+  val w68 = z512Sigma1(w66) +% w61 +% z512Sigma0(w53) +% w52
+  val e68 = (((w68 +% Vec<U64, 8>.splat(0x6f067aa72176fbau64)) +% e64) +% a64) +% (e65 ^ (e67 & (e66 ^ e65))) +% z512Sigma3(e67)
+  val a68 = (((e68 -% a64) +% ((a67 & a66) | ((a67 | a66) & a65))) +% z512Sigma2(a67))
+  val w69 = z512Sigma1(w67) +% w62 +% z512Sigma0(w54) +% w53
+  val e69 = (((w69 +% Vec<U64, 8>.splat(0xa637dc5a2c898a6u64)) +% e65) +% a65) +% (e66 ^ (e68 & (e67 ^ e66))) +% z512Sigma3(e68)
+  val a69 = (((e69 -% a65) +% ((a68 & a67) | ((a68 | a67) & a66))) +% z512Sigma2(a68))
+  val w70 = z512Sigma1(w68) +% w63 +% z512Sigma0(w55) +% w54
+  val e70 = (((w70 +% Vec<U64, 8>.splat(0x113f9804bef90daeu64)) +% e66) +% a66) +% (e67 ^ (e69 & (e68 ^ e67))) +% z512Sigma3(e69)
+  val a70 = (((e70 -% a66) +% ((a69 & a68) | ((a69 | a68) & a67))) +% z512Sigma2(a69))
+  val w71 = z512Sigma1(w69) +% w64 +% z512Sigma0(w56) +% w55
+  val e71 = (((w71 +% Vec<U64, 8>.splat(0x1b710b35131c471bu64)) +% e67) +% a67) +% (e68 ^ (e70 & (e69 ^ e68))) +% z512Sigma3(e70)
+  val a71 = (((e71 -% a67) +% ((a70 & a69) | ((a70 | a69) & a68))) +% z512Sigma2(a70))
+  val w72 = z512Sigma1(w70) +% w65 +% z512Sigma0(w57) +% w56
+  val e72 = (((w72 +% Vec<U64, 8>.splat(0x28db77f523047d84u64)) +% e68) +% a68) +% (e69 ^ (e71 & (e70 ^ e69))) +% z512Sigma3(e71)
+  val a72 = (((e72 -% a68) +% ((a71 & a70) | ((a71 | a70) & a69))) +% z512Sigma2(a71))
+  val w73 = z512Sigma1(w71) +% w66 +% z512Sigma0(w58) +% w57
+  val e73 = (((w73 +% Vec<U64, 8>.splat(0x32caab7b40c72493u64)) +% e69) +% a69) +% (e70 ^ (e72 & (e71 ^ e70))) +% z512Sigma3(e72)
+  val a73 = (((e73 -% a69) +% ((a72 & a71) | ((a72 | a71) & a70))) +% z512Sigma2(a72))
+  val w74 = z512Sigma1(w72) +% w67 +% z512Sigma0(w59) +% w58
+  val e74 = (((w74 +% Vec<U64, 8>.splat(0x3c9ebe0a15c9bebcu64)) +% e70) +% a70) +% (e71 ^ (e73 & (e72 ^ e71))) +% z512Sigma3(e73)
+  val a74 = (((e74 -% a70) +% ((a73 & a72) | ((a73 | a72) & a71))) +% z512Sigma2(a73))
+  val w75 = z512Sigma1(w73) +% w68 +% z512Sigma0(w60) +% w59
+  val e75 = (((w75 +% Vec<U64, 8>.splat(0x431d67c49c100d4cu64)) +% e71) +% a71) +% (e72 ^ (e74 & (e73 ^ e72))) +% z512Sigma3(e74)
+  val a75 = (((e75 -% a71) +% ((a74 & a73) | ((a74 | a73) & a72))) +% z512Sigma2(a74))
+  val w76 = z512Sigma1(w74) +% w69 +% z512Sigma0(w61) +% w60
+  val e76 = (((w76 +% Vec<U64, 8>.splat(0x4cc5d4becb3e42b6u64)) +% e72) +% a72) +% (e73 ^ (e75 & (e74 ^ e73))) +% z512Sigma3(e75)
+  val a76 = (((e76 -% a72) +% ((a75 & a74) | ((a75 | a74) & a73))) +% z512Sigma2(a75))
+  val w77 = z512Sigma1(w75) +% w70 +% z512Sigma0(w62) +% w61
+  val e77 = (((w77 +% Vec<U64, 8>.splat(0x597f299cfc657e2au64)) +% e73) +% a73) +% (e74 ^ (e76 & (e75 ^ e74))) +% z512Sigma3(e76)
+  val a77 = (((e77 -% a73) +% ((a76 & a75) | ((a76 | a75) & a74))) +% z512Sigma2(a76))
+  val w78 = z512Sigma1(w76) +% w71 +% z512Sigma0(w63) +% w62
+  val e78 = (((w78 +% Vec<U64, 8>.splat(0x5fcb6fab3ad6faecu64)) +% e74) +% a74) +% (e75 ^ (e77 & (e76 ^ e75))) +% z512Sigma3(e77)
+  val a78 = (((e78 -% a74) +% ((a77 & a76) | ((a77 | a76) & a75))) +% z512Sigma2(a77))
+  val w79 = z512Sigma1(w77) +% w72 +% z512Sigma0(w64) +% w63
+  val t79 = (w79 +% Vec<U64, 8>.splat(0x6c44198c4a475817u64)) +% e75 +% (e76 ^ (e78 & (e77 ^ e76))) +% z512Sigma3(e78)
+  val a79 = ((t79 +% ((a78 & a77) | ((a78 | a77) & a76))) +% z512Sigma2(a78))
+  (a79 +% Vec<U64, 8>.splat(mid[0])).store(out, 0)
+  (a78 +% Vec<U64, 8>.splat(mid[1])).store(out, 8)
+  (a77 +% Vec<U64, 8>.splat(mid[2])).store(out, 16)
+}
+
+@noabort(strict)
+fun z512_h8_n24(out: &mut Array<Secret<U64>, 24>, mid: &Array<Secret<U64>, 8>, p: &Array<Secret<U64>, 80>, adr: &Array<U64, 8>, children: &Array<Secret<U64>, 48>) {
+  var block: Array<Secret<U64>, 56> = [0u64; 56]
+  ((Vec<U64, 8>.load(adr, 0) & Vec<U64, 8>.splat(0xffffffffffff0000u64)) | (Vec<U64, 8>.load(children, 0) >> 48)).store(block, 0)
+  ((Vec<U64, 8>.load(children, 0) << 16) | (Vec<U64, 8>.load(children, 8) >> 48)).store(block, 8)
+  ((Vec<U64, 8>.load(children, 8) << 16) | (Vec<U64, 8>.load(children, 16) >> 48)).store(block, 16)
+  ((Vec<U64, 8>.load(children, 16) << 16) | (Vec<U64, 8>.load(children, 24) >> 48)).store(block, 24)
+  ((Vec<U64, 8>.load(children, 24) << 16) | (Vec<U64, 8>.load(children, 32) >> 48)).store(block, 32)
+  ((Vec<U64, 8>.load(children, 32) << 16) | (Vec<U64, 8>.load(children, 40) >> 48)).store(block, 40)
+  ((Vec<U64, 8>.load(children, 40) << 16) | Vec<U64, 8>.splat(0x8000u64)).store(block, 48)
+  z512HBody8N24(out, mid, p, block)
+}
+
+@noabort(strict)
+fun z512HBody8N32(out: &mut Array<Secret<U64>, 32>, mid: &Array<Secret<U64>, 8>, p: &Array<Secret<U64>, 80>, block: &Array<Secret<U64>, 72>) {
+  if (!PQ_SLH_ZEN5) { return }
+  val s0 = Vec<U64, 8>.load(p, 0)
+  val s1 = Vec<U64, 8>.load(p, 8)
+  val s2 = Vec<U64, 8>.load(p, 16)
+  val s3 = Vec<U64, 8>.load(p, 24)
+  val s4 = Vec<U64, 8>.load(p, 32)
+  val s5 = Vec<U64, 8>.load(p, 40)
+  val s6 = Vec<U64, 8>.load(p, 48)
+  val s7 = Vec<U64, 8>.load(p, 56)
+  val w0 = Vec<U64, 8>.load(p, 64)
+  val w1 = Vec<U64, 8>.load(p, 72)
+  val w2 = Vec<U64, 8>.load(block, 0)
+  val w3 = Vec<U64, 8>.load(block, 8)
+  val w4 = Vec<U64, 8>.load(block, 16)
+  val w5 = Vec<U64, 8>.load(block, 24)
+  val w6 = Vec<U64, 8>.load(block, 32)
+  val w7 = Vec<U64, 8>.load(block, 40)
+  val w8 = Vec<U64, 8>.load(block, 48)
+  val w9 = Vec<U64, 8>.load(block, 56)
+  val w10 = Vec<U64, 8>.load(block, 64)
+  val w15 = Vec<U64, 8>.splat(0x6b0u64)
+  val e2 = (((w2 +% Vec<U64, 8>.splat(0xb5c0fbcfec4d3b2fu64)) +% s7) +% s3) +% (s6 ^ (s4 & (s5 ^ s6))) +% z512Sigma3(s4)
+  val a2 = (((e2 -% s3) +% ((s0 & s1) | ((s0 | s1) & s2))) +% z512Sigma2(s0))
+  val e3 = (((w3 +% Vec<U64, 8>.splat(0xe9b5dba58189dbbcu64)) +% s6) +% s2) +% (s5 ^ (e2 & (s4 ^ s5))) +% z512Sigma3(e2)
+  val a3 = (((e3 -% s2) +% ((a2 & s0) | ((a2 | s0) & s1))) +% z512Sigma2(a2))
+  val e4 = (((w4 +% Vec<U64, 8>.splat(0x3956c25bf348b538u64)) +% s5) +% s1) +% (s4 ^ (e3 & (e2 ^ s4))) +% z512Sigma3(e3)
+  val a4 = (((e4 -% s1) +% ((a3 & a2) | ((a3 | a2) & s0))) +% z512Sigma2(a3))
+  val e5 = (((w5 +% Vec<U64, 8>.splat(0x59f111f1b605d019u64)) +% s4) +% s0) +% (e2 ^ (e4 & (e3 ^ e2))) +% z512Sigma3(e4)
+  val a5 = (((e5 -% s0) +% ((a4 & a3) | ((a4 | a3) & a2))) +% z512Sigma2(a4))
+  val e6 = (((w6 +% Vec<U64, 8>.splat(0x923f82a4af194f9bu64)) +% e2) +% a2) +% (e3 ^ (e5 & (e4 ^ e3))) +% z512Sigma3(e5)
+  val a6 = (((e6 -% a2) +% ((a5 & a4) | ((a5 | a4) & a3))) +% z512Sigma2(a5))
+  val e7 = (((w7 +% Vec<U64, 8>.splat(0xab1c5ed5da6d8118u64)) +% e3) +% a3) +% (e4 ^ (e6 & (e5 ^ e4))) +% z512Sigma3(e6)
+  val a7 = (((e7 -% a3) +% ((a6 & a5) | ((a6 | a5) & a4))) +% z512Sigma2(a6))
+  val e8 = (((w8 +% Vec<U64, 8>.splat(0xd807aa98a3030242u64)) +% e4) +% a4) +% (e5 ^ (e7 & (e6 ^ e5))) +% z512Sigma3(e7)
+  val a8 = (((e8 -% a4) +% ((a7 & a6) | ((a7 | a6) & a5))) +% z512Sigma2(a7))
+  val e9 = (((w9 +% Vec<U64, 8>.splat(0x12835b0145706fbeu64)) +% e5) +% a5) +% (e6 ^ (e8 & (e7 ^ e6))) +% z512Sigma3(e8)
+  val a9 = (((e9 -% a5) +% ((a8 & a7) | ((a8 | a7) & a6))) +% z512Sigma2(a8))
+  val e10 = (((w10 +% Vec<U64, 8>.splat(0x243185be4ee4b28cu64)) +% e6) +% a6) +% (e7 ^ (e9 & (e8 ^ e7))) +% z512Sigma3(e9)
+  val a10 = (((e10 -% a6) +% ((a9 & a8) | ((a9 | a8) & a7))) +% z512Sigma2(a9))
+  val e11 = ((Vec<U64, 8>.splat(0x550c7dc3d5ffb4e2u64) +% e7) +% a7) +% (e8 ^ (e10 & (e9 ^ e8))) +% z512Sigma3(e10)
+  val a11 = (((e11 -% a7) +% ((a10 & a9) | ((a10 | a9) & a8))) +% z512Sigma2(a10))
+  val e12 = ((Vec<U64, 8>.splat(0x72be5d74f27b896fu64) +% e8) +% a8) +% (e9 ^ (e11 & (e10 ^ e9))) +% z512Sigma3(e11)
+  val a12 = (((e12 -% a8) +% ((a11 & a10) | ((a11 | a10) & a9))) +% z512Sigma2(a11))
+  val e13 = ((Vec<U64, 8>.splat(0x80deb1fe3b1696b1u64) +% e9) +% a9) +% (e10 ^ (e12 & (e11 ^ e10))) +% z512Sigma3(e12)
+  val a13 = (((e13 -% a9) +% ((a12 & a11) | ((a12 | a11) & a10))) +% z512Sigma2(a12))
+  val e14 = ((Vec<U64, 8>.splat(0x9bdc06a725c71235u64) +% e10) +% a10) +% (e11 ^ (e13 & (e12 ^ e11))) +% z512Sigma3(e13)
+  val a14 = (((e14 -% a10) +% ((a13 & a12) | ((a13 | a12) & a11))) +% z512Sigma2(a13))
+  val e15 = (((w15 +% Vec<U64, 8>.splat(0xc19bf174cf692694u64)) +% e11) +% a11) +% (e12 ^ (e14 & (e13 ^ e12))) +% z512Sigma3(e14)
+  val a15 = (((e15 -% a11) +% ((a14 & a13) | ((a14 | a13) & a12))) +% z512Sigma2(a14))
+  val w16 = w9 +% z512Sigma0(w1) +% w0
+  val e16 = (((w16 +% Vec<U64, 8>.splat(0xe49b69c19ef14ad2u64)) +% e12) +% a12) +% (e13 ^ (e15 & (e14 ^ e13))) +% z512Sigma3(e15)
+  val a16 = (((e16 -% a12) +% ((a15 & a14) | ((a15 | a14) & a13))) +% z512Sigma2(a15))
+  val w17 = z512Sigma1(w15) +% w10 +% z512Sigma0(w2) +% w1
+  val e17 = (((w17 +% Vec<U64, 8>.splat(0xefbe4786384f25e3u64)) +% e13) +% a13) +% (e14 ^ (e16 & (e15 ^ e14))) +% z512Sigma3(e16)
+  val a17 = (((e17 -% a13) +% ((a16 & a15) | ((a16 | a15) & a14))) +% z512Sigma2(a16))
+  val w18 = z512Sigma1(w16) +% z512Sigma0(w3) +% w2
+  val e18 = (((w18 +% Vec<U64, 8>.splat(0xfc19dc68b8cd5b5u64)) +% e14) +% a14) +% (e15 ^ (e17 & (e16 ^ e15))) +% z512Sigma3(e17)
+  val a18 = (((e18 -% a14) +% ((a17 & a16) | ((a17 | a16) & a15))) +% z512Sigma2(a17))
+  val w19 = z512Sigma1(w17) +% z512Sigma0(w4) +% w3
+  val e19 = (((w19 +% Vec<U64, 8>.splat(0x240ca1cc77ac9c65u64)) +% e15) +% a15) +% (e16 ^ (e18 & (e17 ^ e16))) +% z512Sigma3(e18)
+  val a19 = (((e19 -% a15) +% ((a18 & a17) | ((a18 | a17) & a16))) +% z512Sigma2(a18))
+  val w20 = z512Sigma1(w18) +% z512Sigma0(w5) +% w4
+  val e20 = (((w20 +% Vec<U64, 8>.splat(0x2de92c6f592b0275u64)) +% e16) +% a16) +% (e17 ^ (e19 & (e18 ^ e17))) +% z512Sigma3(e19)
+  val a20 = (((e20 -% a16) +% ((a19 & a18) | ((a19 | a18) & a17))) +% z512Sigma2(a19))
+  val w21 = z512Sigma1(w19) +% z512Sigma0(w6) +% w5
+  val e21 = (((w21 +% Vec<U64, 8>.splat(0x4a7484aa6ea6e483u64)) +% e17) +% a17) +% (e18 ^ (e20 & (e19 ^ e18))) +% z512Sigma3(e20)
+  val a21 = (((e21 -% a17) +% ((a20 & a19) | ((a20 | a19) & a18))) +% z512Sigma2(a20))
+  val w22 = z512Sigma1(w20) +% w15 +% z512Sigma0(w7) +% w6
+  val e22 = (((w22 +% Vec<U64, 8>.splat(0x5cb0a9dcbd41fbd4u64)) +% e18) +% a18) +% (e19 ^ (e21 & (e20 ^ e19))) +% z512Sigma3(e21)
+  val a22 = (((e22 -% a18) +% ((a21 & a20) | ((a21 | a20) & a19))) +% z512Sigma2(a21))
+  val w23 = z512Sigma1(w21) +% w16 +% z512Sigma0(w8) +% w7
+  val e23 = (((w23 +% Vec<U64, 8>.splat(0x76f988da831153b5u64)) +% e19) +% a19) +% (e20 ^ (e22 & (e21 ^ e20))) +% z512Sigma3(e22)
+  val a23 = (((e23 -% a19) +% ((a22 & a21) | ((a22 | a21) & a20))) +% z512Sigma2(a22))
+  val w24 = z512Sigma1(w22) +% w17 +% z512Sigma0(w9) +% w8
+  val e24 = (((w24 +% Vec<U64, 8>.splat(0x983e5152ee66dfabu64)) +% e20) +% a20) +% (e21 ^ (e23 & (e22 ^ e21))) +% z512Sigma3(e23)
+  val a24 = (((e24 -% a20) +% ((a23 & a22) | ((a23 | a22) & a21))) +% z512Sigma2(a23))
+  val w25 = z512Sigma1(w23) +% w18 +% z512Sigma0(w10) +% w9
+  val e25 = (((w25 +% Vec<U64, 8>.splat(0xa831c66d2db43210u64)) +% e21) +% a21) +% (e22 ^ (e24 & (e23 ^ e22))) +% z512Sigma3(e24)
+  val a25 = (((e25 -% a21) +% ((a24 & a23) | ((a24 | a23) & a22))) +% z512Sigma2(a24))
+  val w26 = z512Sigma1(w24) +% w19 +% w10
+  val e26 = (((w26 +% Vec<U64, 8>.splat(0xb00327c898fb213fu64)) +% e22) +% a22) +% (e23 ^ (e25 & (e24 ^ e23))) +% z512Sigma3(e25)
+  val a26 = (((e26 -% a22) +% ((a25 & a24) | ((a25 | a24) & a23))) +% z512Sigma2(a25))
+  val w27 = z512Sigma1(w25) +% w20
+  val e27 = (((w27 +% Vec<U64, 8>.splat(0xbf597fc7beef0ee4u64)) +% e23) +% a23) +% (e24 ^ (e26 & (e25 ^ e24))) +% z512Sigma3(e26)
+  val a27 = (((e27 -% a23) +% ((a26 & a25) | ((a26 | a25) & a24))) +% z512Sigma2(a26))
+  val w28 = z512Sigma1(w26) +% w21
+  val e28 = (((w28 +% Vec<U64, 8>.splat(0xc6e00bf33da88fc2u64)) +% e24) +% a24) +% (e25 ^ (e27 & (e26 ^ e25))) +% z512Sigma3(e27)
+  val a28 = (((e28 -% a24) +% ((a27 & a26) | ((a27 | a26) & a25))) +% z512Sigma2(a27))
+  val w29 = z512Sigma1(w27) +% w22
+  val e29 = (((w29 +% Vec<U64, 8>.splat(0xd5a79147930aa725u64)) +% e25) +% a25) +% (e26 ^ (e28 & (e27 ^ e26))) +% z512Sigma3(e28)
+  val a29 = (((e29 -% a25) +% ((a28 & a27) | ((a28 | a27) & a26))) +% z512Sigma2(a28))
+  val w30 = z512Sigma1(w28) +% w23 +% z512Sigma0(w15)
+  val e30 = (((w30 +% Vec<U64, 8>.splat(0x6ca6351e003826fu64)) +% e26) +% a26) +% (e27 ^ (e29 & (e28 ^ e27))) +% z512Sigma3(e29)
+  val a30 = (((e30 -% a26) +% ((a29 & a28) | ((a29 | a28) & a27))) +% z512Sigma2(a29))
+  val w31 = z512Sigma1(w29) +% w24 +% z512Sigma0(w16) +% w15
+  val e31 = (((w31 +% Vec<U64, 8>.splat(0x142929670a0e6e70u64)) +% e27) +% a27) +% (e28 ^ (e30 & (e29 ^ e28))) +% z512Sigma3(e30)
+  val a31 = (((e31 -% a27) +% ((a30 & a29) | ((a30 | a29) & a28))) +% z512Sigma2(a30))
+  val w32 = z512Sigma1(w30) +% w25 +% z512Sigma0(w17) +% w16
+  val e32 = (((w32 +% Vec<U64, 8>.splat(0x27b70a8546d22ffcu64)) +% e28) +% a28) +% (e29 ^ (e31 & (e30 ^ e29))) +% z512Sigma3(e31)
+  val a32 = (((e32 -% a28) +% ((a31 & a30) | ((a31 | a30) & a29))) +% z512Sigma2(a31))
+  val w33 = z512Sigma1(w31) +% w26 +% z512Sigma0(w18) +% w17
+  val e33 = (((w33 +% Vec<U64, 8>.splat(0x2e1b21385c26c926u64)) +% e29) +% a29) +% (e30 ^ (e32 & (e31 ^ e30))) +% z512Sigma3(e32)
+  val a33 = (((e33 -% a29) +% ((a32 & a31) | ((a32 | a31) & a30))) +% z512Sigma2(a32))
+  val w34 = z512Sigma1(w32) +% w27 +% z512Sigma0(w19) +% w18
+  val e34 = (((w34 +% Vec<U64, 8>.splat(0x4d2c6dfc5ac42aedu64)) +% e30) +% a30) +% (e31 ^ (e33 & (e32 ^ e31))) +% z512Sigma3(e33)
+  val a34 = (((e34 -% a30) +% ((a33 & a32) | ((a33 | a32) & a31))) +% z512Sigma2(a33))
+  val w35 = z512Sigma1(w33) +% w28 +% z512Sigma0(w20) +% w19
+  val e35 = (((w35 +% Vec<U64, 8>.splat(0x53380d139d95b3dfu64)) +% e31) +% a31) +% (e32 ^ (e34 & (e33 ^ e32))) +% z512Sigma3(e34)
+  val a35 = (((e35 -% a31) +% ((a34 & a33) | ((a34 | a33) & a32))) +% z512Sigma2(a34))
+  val w36 = z512Sigma1(w34) +% w29 +% z512Sigma0(w21) +% w20
+  val e36 = (((w36 +% Vec<U64, 8>.splat(0x650a73548baf63deu64)) +% e32) +% a32) +% (e33 ^ (e35 & (e34 ^ e33))) +% z512Sigma3(e35)
+  val a36 = (((e36 -% a32) +% ((a35 & a34) | ((a35 | a34) & a33))) +% z512Sigma2(a35))
+  val w37 = z512Sigma1(w35) +% w30 +% z512Sigma0(w22) +% w21
+  val e37 = (((w37 +% Vec<U64, 8>.splat(0x766a0abb3c77b2a8u64)) +% e33) +% a33) +% (e34 ^ (e36 & (e35 ^ e34))) +% z512Sigma3(e36)
+  val a37 = (((e37 -% a33) +% ((a36 & a35) | ((a36 | a35) & a34))) +% z512Sigma2(a36))
+  val w38 = z512Sigma1(w36) +% w31 +% z512Sigma0(w23) +% w22
+  val e38 = (((w38 +% Vec<U64, 8>.splat(0x81c2c92e47edaee6u64)) +% e34) +% a34) +% (e35 ^ (e37 & (e36 ^ e35))) +% z512Sigma3(e37)
+  val a38 = (((e38 -% a34) +% ((a37 & a36) | ((a37 | a36) & a35))) +% z512Sigma2(a37))
+  val w39 = z512Sigma1(w37) +% w32 +% z512Sigma0(w24) +% w23
+  val e39 = (((w39 +% Vec<U64, 8>.splat(0x92722c851482353bu64)) +% e35) +% a35) +% (e36 ^ (e38 & (e37 ^ e36))) +% z512Sigma3(e38)
+  val a39 = (((e39 -% a35) +% ((a38 & a37) | ((a38 | a37) & a36))) +% z512Sigma2(a38))
+  val w40 = z512Sigma1(w38) +% w33 +% z512Sigma0(w25) +% w24
+  val e40 = (((w40 +% Vec<U64, 8>.splat(0xa2bfe8a14cf10364u64)) +% e36) +% a36) +% (e37 ^ (e39 & (e38 ^ e37))) +% z512Sigma3(e39)
+  val a40 = (((e40 -% a36) +% ((a39 & a38) | ((a39 | a38) & a37))) +% z512Sigma2(a39))
+  val w41 = z512Sigma1(w39) +% w34 +% z512Sigma0(w26) +% w25
+  val e41 = (((w41 +% Vec<U64, 8>.splat(0xa81a664bbc423001u64)) +% e37) +% a37) +% (e38 ^ (e40 & (e39 ^ e38))) +% z512Sigma3(e40)
+  val a41 = (((e41 -% a37) +% ((a40 & a39) | ((a40 | a39) & a38))) +% z512Sigma2(a40))
+  val w42 = z512Sigma1(w40) +% w35 +% z512Sigma0(w27) +% w26
+  val e42 = (((w42 +% Vec<U64, 8>.splat(0xc24b8b70d0f89791u64)) +% e38) +% a38) +% (e39 ^ (e41 & (e40 ^ e39))) +% z512Sigma3(e41)
+  val a42 = (((e42 -% a38) +% ((a41 & a40) | ((a41 | a40) & a39))) +% z512Sigma2(a41))
+  val w43 = z512Sigma1(w41) +% w36 +% z512Sigma0(w28) +% w27
+  val e43 = (((w43 +% Vec<U64, 8>.splat(0xc76c51a30654be30u64)) +% e39) +% a39) +% (e40 ^ (e42 & (e41 ^ e40))) +% z512Sigma3(e42)
+  val a43 = (((e43 -% a39) +% ((a42 & a41) | ((a42 | a41) & a40))) +% z512Sigma2(a42))
+  val w44 = z512Sigma1(w42) +% w37 +% z512Sigma0(w29) +% w28
+  val e44 = (((w44 +% Vec<U64, 8>.splat(0xd192e819d6ef5218u64)) +% e40) +% a40) +% (e41 ^ (e43 & (e42 ^ e41))) +% z512Sigma3(e43)
+  val a44 = (((e44 -% a40) +% ((a43 & a42) | ((a43 | a42) & a41))) +% z512Sigma2(a43))
+  val w45 = z512Sigma1(w43) +% w38 +% z512Sigma0(w30) +% w29
+  val e45 = (((w45 +% Vec<U64, 8>.splat(0xd69906245565a910u64)) +% e41) +% a41) +% (e42 ^ (e44 & (e43 ^ e42))) +% z512Sigma3(e44)
+  val a45 = (((e45 -% a41) +% ((a44 & a43) | ((a44 | a43) & a42))) +% z512Sigma2(a44))
+  val w46 = z512Sigma1(w44) +% w39 +% z512Sigma0(w31) +% w30
+  val e46 = (((w46 +% Vec<U64, 8>.splat(0xf40e35855771202au64)) +% e42) +% a42) +% (e43 ^ (e45 & (e44 ^ e43))) +% z512Sigma3(e45)
+  val a46 = (((e46 -% a42) +% ((a45 & a44) | ((a45 | a44) & a43))) +% z512Sigma2(a45))
+  val w47 = z512Sigma1(w45) +% w40 +% z512Sigma0(w32) +% w31
+  val e47 = (((w47 +% Vec<U64, 8>.splat(0x106aa07032bbd1b8u64)) +% e43) +% a43) +% (e44 ^ (e46 & (e45 ^ e44))) +% z512Sigma3(e46)
+  val a47 = (((e47 -% a43) +% ((a46 & a45) | ((a46 | a45) & a44))) +% z512Sigma2(a46))
+  val w48 = z512Sigma1(w46) +% w41 +% z512Sigma0(w33) +% w32
+  val e48 = (((w48 +% Vec<U64, 8>.splat(0x19a4c116b8d2d0c8u64)) +% e44) +% a44) +% (e45 ^ (e47 & (e46 ^ e45))) +% z512Sigma3(e47)
+  val a48 = (((e48 -% a44) +% ((a47 & a46) | ((a47 | a46) & a45))) +% z512Sigma2(a47))
+  val w49 = z512Sigma1(w47) +% w42 +% z512Sigma0(w34) +% w33
+  val e49 = (((w49 +% Vec<U64, 8>.splat(0x1e376c085141ab53u64)) +% e45) +% a45) +% (e46 ^ (e48 & (e47 ^ e46))) +% z512Sigma3(e48)
+  val a49 = (((e49 -% a45) +% ((a48 & a47) | ((a48 | a47) & a46))) +% z512Sigma2(a48))
+  val w50 = z512Sigma1(w48) +% w43 +% z512Sigma0(w35) +% w34
+  val e50 = (((w50 +% Vec<U64, 8>.splat(0x2748774cdf8eeb99u64)) +% e46) +% a46) +% (e47 ^ (e49 & (e48 ^ e47))) +% z512Sigma3(e49)
+  val a50 = (((e50 -% a46) +% ((a49 & a48) | ((a49 | a48) & a47))) +% z512Sigma2(a49))
+  val w51 = z512Sigma1(w49) +% w44 +% z512Sigma0(w36) +% w35
+  val e51 = (((w51 +% Vec<U64, 8>.splat(0x34b0bcb5e19b48a8u64)) +% e47) +% a47) +% (e48 ^ (e50 & (e49 ^ e48))) +% z512Sigma3(e50)
+  val a51 = (((e51 -% a47) +% ((a50 & a49) | ((a50 | a49) & a48))) +% z512Sigma2(a50))
+  val w52 = z512Sigma1(w50) +% w45 +% z512Sigma0(w37) +% w36
+  val e52 = (((w52 +% Vec<U64, 8>.splat(0x391c0cb3c5c95a63u64)) +% e48) +% a48) +% (e49 ^ (e51 & (e50 ^ e49))) +% z512Sigma3(e51)
+  val a52 = (((e52 -% a48) +% ((a51 & a50) | ((a51 | a50) & a49))) +% z512Sigma2(a51))
+  val w53 = z512Sigma1(w51) +% w46 +% z512Sigma0(w38) +% w37
+  val e53 = (((w53 +% Vec<U64, 8>.splat(0x4ed8aa4ae3418acbu64)) +% e49) +% a49) +% (e50 ^ (e52 & (e51 ^ e50))) +% z512Sigma3(e52)
+  val a53 = (((e53 -% a49) +% ((a52 & a51) | ((a52 | a51) & a50))) +% z512Sigma2(a52))
+  val w54 = z512Sigma1(w52) +% w47 +% z512Sigma0(w39) +% w38
+  val e54 = (((w54 +% Vec<U64, 8>.splat(0x5b9cca4f7763e373u64)) +% e50) +% a50) +% (e51 ^ (e53 & (e52 ^ e51))) +% z512Sigma3(e53)
+  val a54 = (((e54 -% a50) +% ((a53 & a52) | ((a53 | a52) & a51))) +% z512Sigma2(a53))
+  val w55 = z512Sigma1(w53) +% w48 +% z512Sigma0(w40) +% w39
+  val e55 = (((w55 +% Vec<U64, 8>.splat(0x682e6ff3d6b2b8a3u64)) +% e51) +% a51) +% (e52 ^ (e54 & (e53 ^ e52))) +% z512Sigma3(e54)
+  val a55 = (((e55 -% a51) +% ((a54 & a53) | ((a54 | a53) & a52))) +% z512Sigma2(a54))
+  val w56 = z512Sigma1(w54) +% w49 +% z512Sigma0(w41) +% w40
+  val e56 = (((w56 +% Vec<U64, 8>.splat(0x748f82ee5defb2fcu64)) +% e52) +% a52) +% (e53 ^ (e55 & (e54 ^ e53))) +% z512Sigma3(e55)
+  val a56 = (((e56 -% a52) +% ((a55 & a54) | ((a55 | a54) & a53))) +% z512Sigma2(a55))
+  val w57 = z512Sigma1(w55) +% w50 +% z512Sigma0(w42) +% w41
+  val e57 = (((w57 +% Vec<U64, 8>.splat(0x78a5636f43172f60u64)) +% e53) +% a53) +% (e54 ^ (e56 & (e55 ^ e54))) +% z512Sigma3(e56)
+  val a57 = (((e57 -% a53) +% ((a56 & a55) | ((a56 | a55) & a54))) +% z512Sigma2(a56))
+  val w58 = z512Sigma1(w56) +% w51 +% z512Sigma0(w43) +% w42
+  val e58 = (((w58 +% Vec<U64, 8>.splat(0x84c87814a1f0ab72u64)) +% e54) +% a54) +% (e55 ^ (e57 & (e56 ^ e55))) +% z512Sigma3(e57)
+  val a58 = (((e58 -% a54) +% ((a57 & a56) | ((a57 | a56) & a55))) +% z512Sigma2(a57))
+  val w59 = z512Sigma1(w57) +% w52 +% z512Sigma0(w44) +% w43
+  val e59 = (((w59 +% Vec<U64, 8>.splat(0x8cc702081a6439ecu64)) +% e55) +% a55) +% (e56 ^ (e58 & (e57 ^ e56))) +% z512Sigma3(e58)
+  val a59 = (((e59 -% a55) +% ((a58 & a57) | ((a58 | a57) & a56))) +% z512Sigma2(a58))
+  val w60 = z512Sigma1(w58) +% w53 +% z512Sigma0(w45) +% w44
+  val e60 = (((w60 +% Vec<U64, 8>.splat(0x90befffa23631e28u64)) +% e56) +% a56) +% (e57 ^ (e59 & (e58 ^ e57))) +% z512Sigma3(e59)
+  val a60 = (((e60 -% a56) +% ((a59 & a58) | ((a59 | a58) & a57))) +% z512Sigma2(a59))
+  val w61 = z512Sigma1(w59) +% w54 +% z512Sigma0(w46) +% w45
+  val e61 = (((w61 +% Vec<U64, 8>.splat(0xa4506cebde82bde9u64)) +% e57) +% a57) +% (e58 ^ (e60 & (e59 ^ e58))) +% z512Sigma3(e60)
+  val a61 = (((e61 -% a57) +% ((a60 & a59) | ((a60 | a59) & a58))) +% z512Sigma2(a60))
+  val w62 = z512Sigma1(w60) +% w55 +% z512Sigma0(w47) +% w46
+  val e62 = (((w62 +% Vec<U64, 8>.splat(0xbef9a3f7b2c67915u64)) +% e58) +% a58) +% (e59 ^ (e61 & (e60 ^ e59))) +% z512Sigma3(e61)
+  val a62 = (((e62 -% a58) +% ((a61 & a60) | ((a61 | a60) & a59))) +% z512Sigma2(a61))
+  val w63 = z512Sigma1(w61) +% w56 +% z512Sigma0(w48) +% w47
+  val e63 = (((w63 +% Vec<U64, 8>.splat(0xc67178f2e372532bu64)) +% e59) +% a59) +% (e60 ^ (e62 & (e61 ^ e60))) +% z512Sigma3(e62)
+  val a63 = (((e63 -% a59) +% ((a62 & a61) | ((a62 | a61) & a60))) +% z512Sigma2(a62))
+  val w64 = z512Sigma1(w62) +% w57 +% z512Sigma0(w49) +% w48
+  val e64 = (((w64 +% Vec<U64, 8>.splat(0xca273eceea26619cu64)) +% e60) +% a60) +% (e61 ^ (e63 & (e62 ^ e61))) +% z512Sigma3(e63)
+  val a64 = (((e64 -% a60) +% ((a63 & a62) | ((a63 | a62) & a61))) +% z512Sigma2(a63))
+  val w65 = z512Sigma1(w63) +% w58 +% z512Sigma0(w50) +% w49
+  val e65 = (((w65 +% Vec<U64, 8>.splat(0xd186b8c721c0c207u64)) +% e61) +% a61) +% (e62 ^ (e64 & (e63 ^ e62))) +% z512Sigma3(e64)
+  val a65 = (((e65 -% a61) +% ((a64 & a63) | ((a64 | a63) & a62))) +% z512Sigma2(a64))
+  val w66 = z512Sigma1(w64) +% w59 +% z512Sigma0(w51) +% w50
+  val e66 = (((w66 +% Vec<U64, 8>.splat(0xeada7dd6cde0eb1eu64)) +% e62) +% a62) +% (e63 ^ (e65 & (e64 ^ e63))) +% z512Sigma3(e65)
+  val a66 = (((e66 -% a62) +% ((a65 & a64) | ((a65 | a64) & a63))) +% z512Sigma2(a65))
+  val w67 = z512Sigma1(w65) +% w60 +% z512Sigma0(w52) +% w51
+  val e67 = (((w67 +% Vec<U64, 8>.splat(0xf57d4f7fee6ed178u64)) +% e63) +% a63) +% (e64 ^ (e66 & (e65 ^ e64))) +% z512Sigma3(e66)
+  val a67 = (((e67 -% a63) +% ((a66 & a65) | ((a66 | a65) & a64))) +% z512Sigma2(a66))
+  val w68 = z512Sigma1(w66) +% w61 +% z512Sigma0(w53) +% w52
+  val e68 = (((w68 +% Vec<U64, 8>.splat(0x6f067aa72176fbau64)) +% e64) +% a64) +% (e65 ^ (e67 & (e66 ^ e65))) +% z512Sigma3(e67)
+  val a68 = (((e68 -% a64) +% ((a67 & a66) | ((a67 | a66) & a65))) +% z512Sigma2(a67))
+  val w69 = z512Sigma1(w67) +% w62 +% z512Sigma0(w54) +% w53
+  val e69 = (((w69 +% Vec<U64, 8>.splat(0xa637dc5a2c898a6u64)) +% e65) +% a65) +% (e66 ^ (e68 & (e67 ^ e66))) +% z512Sigma3(e68)
+  val a69 = (((e69 -% a65) +% ((a68 & a67) | ((a68 | a67) & a66))) +% z512Sigma2(a68))
+  val w70 = z512Sigma1(w68) +% w63 +% z512Sigma0(w55) +% w54
+  val e70 = (((w70 +% Vec<U64, 8>.splat(0x113f9804bef90daeu64)) +% e66) +% a66) +% (e67 ^ (e69 & (e68 ^ e67))) +% z512Sigma3(e69)
+  val a70 = (((e70 -% a66) +% ((a69 & a68) | ((a69 | a68) & a67))) +% z512Sigma2(a69))
+  val w71 = z512Sigma1(w69) +% w64 +% z512Sigma0(w56) +% w55
+  val e71 = (((w71 +% Vec<U64, 8>.splat(0x1b710b35131c471bu64)) +% e67) +% a67) +% (e68 ^ (e70 & (e69 ^ e68))) +% z512Sigma3(e70)
+  val a71 = (((e71 -% a67) +% ((a70 & a69) | ((a70 | a69) & a68))) +% z512Sigma2(a70))
+  val w72 = z512Sigma1(w70) +% w65 +% z512Sigma0(w57) +% w56
+  val e72 = (((w72 +% Vec<U64, 8>.splat(0x28db77f523047d84u64)) +% e68) +% a68) +% (e69 ^ (e71 & (e70 ^ e69))) +% z512Sigma3(e71)
+  val a72 = (((e72 -% a68) +% ((a71 & a70) | ((a71 | a70) & a69))) +% z512Sigma2(a71))
+  val w73 = z512Sigma1(w71) +% w66 +% z512Sigma0(w58) +% w57
+  val e73 = (((w73 +% Vec<U64, 8>.splat(0x32caab7b40c72493u64)) +% e69) +% a69) +% (e70 ^ (e72 & (e71 ^ e70))) +% z512Sigma3(e72)
+  val a73 = (((e73 -% a69) +% ((a72 & a71) | ((a72 | a71) & a70))) +% z512Sigma2(a72))
+  val w74 = z512Sigma1(w72) +% w67 +% z512Sigma0(w59) +% w58
+  val e74 = (((w74 +% Vec<U64, 8>.splat(0x3c9ebe0a15c9bebcu64)) +% e70) +% a70) +% (e71 ^ (e73 & (e72 ^ e71))) +% z512Sigma3(e73)
+  val a74 = (((e74 -% a70) +% ((a73 & a72) | ((a73 | a72) & a71))) +% z512Sigma2(a73))
+  val w75 = z512Sigma1(w73) +% w68 +% z512Sigma0(w60) +% w59
+  val e75 = (((w75 +% Vec<U64, 8>.splat(0x431d67c49c100d4cu64)) +% e71) +% a71) +% (e72 ^ (e74 & (e73 ^ e72))) +% z512Sigma3(e74)
+  val a75 = (((e75 -% a71) +% ((a74 & a73) | ((a74 | a73) & a72))) +% z512Sigma2(a74))
+  val w76 = z512Sigma1(w74) +% w69 +% z512Sigma0(w61) +% w60
+  val e76 = (((w76 +% Vec<U64, 8>.splat(0x4cc5d4becb3e42b6u64)) +% e72) +% a72) +% (e73 ^ (e75 & (e74 ^ e73))) +% z512Sigma3(e75)
+  val a76 = (((e76 -% a72) +% ((a75 & a74) | ((a75 | a74) & a73))) +% z512Sigma2(a75))
+  val w77 = z512Sigma1(w75) +% w70 +% z512Sigma0(w62) +% w61
+  val e77 = (((w77 +% Vec<U64, 8>.splat(0x597f299cfc657e2au64)) +% e73) +% a73) +% (e74 ^ (e76 & (e75 ^ e74))) +% z512Sigma3(e76)
+  val a77 = (((e77 -% a73) +% ((a76 & a75) | ((a76 | a75) & a74))) +% z512Sigma2(a76))
+  val w78 = z512Sigma1(w76) +% w71 +% z512Sigma0(w63) +% w62
+  val e78 = (((w78 +% Vec<U64, 8>.splat(0x5fcb6fab3ad6faecu64)) +% e74) +% a74) +% (e75 ^ (e77 & (e76 ^ e75))) +% z512Sigma3(e77)
+  val a78 = (((e78 -% a74) +% ((a77 & a76) | ((a77 | a76) & a75))) +% z512Sigma2(a77))
+  val w79 = z512Sigma1(w77) +% w72 +% z512Sigma0(w64) +% w63
+  val t79 = (w79 +% Vec<U64, 8>.splat(0x6c44198c4a475817u64)) +% e75 +% (e76 ^ (e78 & (e77 ^ e76))) +% z512Sigma3(e78)
+  val a79 = ((t79 +% ((a78 & a77) | ((a78 | a77) & a76))) +% z512Sigma2(a78))
+  (a79 +% Vec<U64, 8>.splat(mid[0])).store(out, 0)
+  (a78 +% Vec<U64, 8>.splat(mid[1])).store(out, 8)
+  (a77 +% Vec<U64, 8>.splat(mid[2])).store(out, 16)
+  (a76 +% Vec<U64, 8>.splat(mid[3])).store(out, 24)
+}
+
+@noabort(strict)
+fun z512_h8_n32(out: &mut Array<Secret<U64>, 32>, mid: &Array<Secret<U64>, 8>, p: &Array<Secret<U64>, 80>, adr: &Array<U64, 8>, children: &Array<Secret<U64>, 64>) {
+  var block: Array<Secret<U64>, 72> = [0u64; 72]
+  ((Vec<U64, 8>.load(adr, 0) & Vec<U64, 8>.splat(0xffffffffffff0000u64)) | (Vec<U64, 8>.load(children, 0) >> 48)).store(block, 0)
+  ((Vec<U64, 8>.load(children, 0) << 16) | (Vec<U64, 8>.load(children, 8) >> 48)).store(block, 8)
+  ((Vec<U64, 8>.load(children, 8) << 16) | (Vec<U64, 8>.load(children, 16) >> 48)).store(block, 16)
+  ((Vec<U64, 8>.load(children, 16) << 16) | (Vec<U64, 8>.load(children, 24) >> 48)).store(block, 24)
+  ((Vec<U64, 8>.load(children, 24) << 16) | (Vec<U64, 8>.load(children, 32) >> 48)).store(block, 32)
+  ((Vec<U64, 8>.load(children, 32) << 16) | (Vec<U64, 8>.load(children, 40) >> 48)).store(block, 40)
+  ((Vec<U64, 8>.load(children, 40) << 16) | (Vec<U64, 8>.load(children, 48) >> 48)).store(block, 48)
+  ((Vec<U64, 8>.load(children, 48) << 16) | (Vec<U64, 8>.load(children, 56) >> 48)).store(block, 56)
+  ((Vec<U64, 8>.load(children, 56) << 16) | Vec<U64, 8>.splat(0x8000u64)).store(block, 64)
+  z512HBody8N32(out, mid, p, block)
+}
+
+@noabort(strict)
+fun z512TFirst8(out: &mut Array<Secret<U64>, 64>, mid: &Array<Secret<U64>, 8>, p: &Array<Secret<U64>, 80>, block: &Array<Secret<U64>, 112>) {
+  if (!PQ_SLH_ZEN5) { return }
+  val s0 = Vec<U64, 8>.load(p, 0)
+  val s1 = Vec<U64, 8>.load(p, 8)
+  val s2 = Vec<U64, 8>.load(p, 16)
+  val s3 = Vec<U64, 8>.load(p, 24)
+  val s4 = Vec<U64, 8>.load(p, 32)
+  val s5 = Vec<U64, 8>.load(p, 40)
+  val s6 = Vec<U64, 8>.load(p, 48)
+  val s7 = Vec<U64, 8>.load(p, 56)
+  val w0 = Vec<U64, 8>.load(p, 64)
+  val w1 = Vec<U64, 8>.load(p, 72)
+  val w2 = Vec<U64, 8>.load(block, 0)
+  val w3 = Vec<U64, 8>.load(block, 8)
+  val w4 = Vec<U64, 8>.load(block, 16)
+  val w5 = Vec<U64, 8>.load(block, 24)
+  val w6 = Vec<U64, 8>.load(block, 32)
+  val w7 = Vec<U64, 8>.load(block, 40)
+  val w8 = Vec<U64, 8>.load(block, 48)
+  val w9 = Vec<U64, 8>.load(block, 56)
+  val w10 = Vec<U64, 8>.load(block, 64)
+  val w11 = Vec<U64, 8>.load(block, 72)
+  val w12 = Vec<U64, 8>.load(block, 80)
+  val w13 = Vec<U64, 8>.load(block, 88)
+  val w14 = Vec<U64, 8>.load(block, 96)
+  val w15 = Vec<U64, 8>.load(block, 104)
+  val e2 = (((w2 +% Vec<U64, 8>.splat(0xb5c0fbcfec4d3b2fu64)) +% s7) +% s3) +% (s6 ^ (s4 & (s5 ^ s6))) +% z512Sigma3(s4)
+  val a2 = (((e2 -% s3) +% ((s0 & s1) | ((s0 | s1) & s2))) +% z512Sigma2(s0))
+  val e3 = (((w3 +% Vec<U64, 8>.splat(0xe9b5dba58189dbbcu64)) +% s6) +% s2) +% (s5 ^ (e2 & (s4 ^ s5))) +% z512Sigma3(e2)
+  val a3 = (((e3 -% s2) +% ((a2 & s0) | ((a2 | s0) & s1))) +% z512Sigma2(a2))
+  val e4 = (((w4 +% Vec<U64, 8>.splat(0x3956c25bf348b538u64)) +% s5) +% s1) +% (s4 ^ (e3 & (e2 ^ s4))) +% z512Sigma3(e3)
+  val a4 = (((e4 -% s1) +% ((a3 & a2) | ((a3 | a2) & s0))) +% z512Sigma2(a3))
+  val e5 = (((w5 +% Vec<U64, 8>.splat(0x59f111f1b605d019u64)) +% s4) +% s0) +% (e2 ^ (e4 & (e3 ^ e2))) +% z512Sigma3(e4)
+  val a5 = (((e5 -% s0) +% ((a4 & a3) | ((a4 | a3) & a2))) +% z512Sigma2(a4))
+  val e6 = (((w6 +% Vec<U64, 8>.splat(0x923f82a4af194f9bu64)) +% e2) +% a2) +% (e3 ^ (e5 & (e4 ^ e3))) +% z512Sigma3(e5)
+  val a6 = (((e6 -% a2) +% ((a5 & a4) | ((a5 | a4) & a3))) +% z512Sigma2(a5))
+  val e7 = (((w7 +% Vec<U64, 8>.splat(0xab1c5ed5da6d8118u64)) +% e3) +% a3) +% (e4 ^ (e6 & (e5 ^ e4))) +% z512Sigma3(e6)
+  val a7 = (((e7 -% a3) +% ((a6 & a5) | ((a6 | a5) & a4))) +% z512Sigma2(a6))
+  val e8 = (((w8 +% Vec<U64, 8>.splat(0xd807aa98a3030242u64)) +% e4) +% a4) +% (e5 ^ (e7 & (e6 ^ e5))) +% z512Sigma3(e7)
+  val a8 = (((e8 -% a4) +% ((a7 & a6) | ((a7 | a6) & a5))) +% z512Sigma2(a7))
+  val e9 = (((w9 +% Vec<U64, 8>.splat(0x12835b0145706fbeu64)) +% e5) +% a5) +% (e6 ^ (e8 & (e7 ^ e6))) +% z512Sigma3(e8)
+  val a9 = (((e9 -% a5) +% ((a8 & a7) | ((a8 | a7) & a6))) +% z512Sigma2(a8))
+  val e10 = (((w10 +% Vec<U64, 8>.splat(0x243185be4ee4b28cu64)) +% e6) +% a6) +% (e7 ^ (e9 & (e8 ^ e7))) +% z512Sigma3(e9)
+  val a10 = (((e10 -% a6) +% ((a9 & a8) | ((a9 | a8) & a7))) +% z512Sigma2(a9))
+  val e11 = (((w11 +% Vec<U64, 8>.splat(0x550c7dc3d5ffb4e2u64)) +% e7) +% a7) +% (e8 ^ (e10 & (e9 ^ e8))) +% z512Sigma3(e10)
+  val a11 = (((e11 -% a7) +% ((a10 & a9) | ((a10 | a9) & a8))) +% z512Sigma2(a10))
+  val e12 = (((w12 +% Vec<U64, 8>.splat(0x72be5d74f27b896fu64)) +% e8) +% a8) +% (e9 ^ (e11 & (e10 ^ e9))) +% z512Sigma3(e11)
+  val a12 = (((e12 -% a8) +% ((a11 & a10) | ((a11 | a10) & a9))) +% z512Sigma2(a11))
+  val e13 = (((w13 +% Vec<U64, 8>.splat(0x80deb1fe3b1696b1u64)) +% e9) +% a9) +% (e10 ^ (e12 & (e11 ^ e10))) +% z512Sigma3(e12)
+  val a13 = (((e13 -% a9) +% ((a12 & a11) | ((a12 | a11) & a10))) +% z512Sigma2(a12))
+  val e14 = (((w14 +% Vec<U64, 8>.splat(0x9bdc06a725c71235u64)) +% e10) +% a10) +% (e11 ^ (e13 & (e12 ^ e11))) +% z512Sigma3(e13)
+  val a14 = (((e14 -% a10) +% ((a13 & a12) | ((a13 | a12) & a11))) +% z512Sigma2(a13))
+  val e15 = (((w15 +% Vec<U64, 8>.splat(0xc19bf174cf692694u64)) +% e11) +% a11) +% (e12 ^ (e14 & (e13 ^ e12))) +% z512Sigma3(e14)
+  val a15 = (((e15 -% a11) +% ((a14 & a13) | ((a14 | a13) & a12))) +% z512Sigma2(a14))
+  val w16 = z512Sigma1(w14) +% w9 +% z512Sigma0(w1) +% w0
+  val e16 = (((w16 +% Vec<U64, 8>.splat(0xe49b69c19ef14ad2u64)) +% e12) +% a12) +% (e13 ^ (e15 & (e14 ^ e13))) +% z512Sigma3(e15)
+  val a16 = (((e16 -% a12) +% ((a15 & a14) | ((a15 | a14) & a13))) +% z512Sigma2(a15))
+  val w17 = z512Sigma1(w15) +% w10 +% z512Sigma0(w2) +% w1
+  val e17 = (((w17 +% Vec<U64, 8>.splat(0xefbe4786384f25e3u64)) +% e13) +% a13) +% (e14 ^ (e16 & (e15 ^ e14))) +% z512Sigma3(e16)
+  val a17 = (((e17 -% a13) +% ((a16 & a15) | ((a16 | a15) & a14))) +% z512Sigma2(a16))
+  val w18 = z512Sigma1(w16) +% w11 +% z512Sigma0(w3) +% w2
+  val e18 = (((w18 +% Vec<U64, 8>.splat(0xfc19dc68b8cd5b5u64)) +% e14) +% a14) +% (e15 ^ (e17 & (e16 ^ e15))) +% z512Sigma3(e17)
+  val a18 = (((e18 -% a14) +% ((a17 & a16) | ((a17 | a16) & a15))) +% z512Sigma2(a17))
+  val w19 = z512Sigma1(w17) +% w12 +% z512Sigma0(w4) +% w3
+  val e19 = (((w19 +% Vec<U64, 8>.splat(0x240ca1cc77ac9c65u64)) +% e15) +% a15) +% (e16 ^ (e18 & (e17 ^ e16))) +% z512Sigma3(e18)
+  val a19 = (((e19 -% a15) +% ((a18 & a17) | ((a18 | a17) & a16))) +% z512Sigma2(a18))
+  val w20 = z512Sigma1(w18) +% w13 +% z512Sigma0(w5) +% w4
+  val e20 = (((w20 +% Vec<U64, 8>.splat(0x2de92c6f592b0275u64)) +% e16) +% a16) +% (e17 ^ (e19 & (e18 ^ e17))) +% z512Sigma3(e19)
+  val a20 = (((e20 -% a16) +% ((a19 & a18) | ((a19 | a18) & a17))) +% z512Sigma2(a19))
+  val w21 = z512Sigma1(w19) +% w14 +% z512Sigma0(w6) +% w5
+  val e21 = (((w21 +% Vec<U64, 8>.splat(0x4a7484aa6ea6e483u64)) +% e17) +% a17) +% (e18 ^ (e20 & (e19 ^ e18))) +% z512Sigma3(e20)
+  val a21 = (((e21 -% a17) +% ((a20 & a19) | ((a20 | a19) & a18))) +% z512Sigma2(a20))
+  val w22 = z512Sigma1(w20) +% w15 +% z512Sigma0(w7) +% w6
+  val e22 = (((w22 +% Vec<U64, 8>.splat(0x5cb0a9dcbd41fbd4u64)) +% e18) +% a18) +% (e19 ^ (e21 & (e20 ^ e19))) +% z512Sigma3(e21)
+  val a22 = (((e22 -% a18) +% ((a21 & a20) | ((a21 | a20) & a19))) +% z512Sigma2(a21))
+  val w23 = z512Sigma1(w21) +% w16 +% z512Sigma0(w8) +% w7
+  val e23 = (((w23 +% Vec<U64, 8>.splat(0x76f988da831153b5u64)) +% e19) +% a19) +% (e20 ^ (e22 & (e21 ^ e20))) +% z512Sigma3(e22)
+  val a23 = (((e23 -% a19) +% ((a22 & a21) | ((a22 | a21) & a20))) +% z512Sigma2(a22))
+  val w24 = z512Sigma1(w22) +% w17 +% z512Sigma0(w9) +% w8
+  val e24 = (((w24 +% Vec<U64, 8>.splat(0x983e5152ee66dfabu64)) +% e20) +% a20) +% (e21 ^ (e23 & (e22 ^ e21))) +% z512Sigma3(e23)
+  val a24 = (((e24 -% a20) +% ((a23 & a22) | ((a23 | a22) & a21))) +% z512Sigma2(a23))
+  val w25 = z512Sigma1(w23) +% w18 +% z512Sigma0(w10) +% w9
+  val e25 = (((w25 +% Vec<U64, 8>.splat(0xa831c66d2db43210u64)) +% e21) +% a21) +% (e22 ^ (e24 & (e23 ^ e22))) +% z512Sigma3(e24)
+  val a25 = (((e25 -% a21) +% ((a24 & a23) | ((a24 | a23) & a22))) +% z512Sigma2(a24))
+  val w26 = z512Sigma1(w24) +% w19 +% z512Sigma0(w11) +% w10
+  val e26 = (((w26 +% Vec<U64, 8>.splat(0xb00327c898fb213fu64)) +% e22) +% a22) +% (e23 ^ (e25 & (e24 ^ e23))) +% z512Sigma3(e25)
+  val a26 = (((e26 -% a22) +% ((a25 & a24) | ((a25 | a24) & a23))) +% z512Sigma2(a25))
+  val w27 = z512Sigma1(w25) +% w20 +% z512Sigma0(w12) +% w11
+  val e27 = (((w27 +% Vec<U64, 8>.splat(0xbf597fc7beef0ee4u64)) +% e23) +% a23) +% (e24 ^ (e26 & (e25 ^ e24))) +% z512Sigma3(e26)
+  val a27 = (((e27 -% a23) +% ((a26 & a25) | ((a26 | a25) & a24))) +% z512Sigma2(a26))
+  val w28 = z512Sigma1(w26) +% w21 +% z512Sigma0(w13) +% w12
+  val e28 = (((w28 +% Vec<U64, 8>.splat(0xc6e00bf33da88fc2u64)) +% e24) +% a24) +% (e25 ^ (e27 & (e26 ^ e25))) +% z512Sigma3(e27)
+  val a28 = (((e28 -% a24) +% ((a27 & a26) | ((a27 | a26) & a25))) +% z512Sigma2(a27))
+  val w29 = z512Sigma1(w27) +% w22 +% z512Sigma0(w14) +% w13
+  val e29 = (((w29 +% Vec<U64, 8>.splat(0xd5a79147930aa725u64)) +% e25) +% a25) +% (e26 ^ (e28 & (e27 ^ e26))) +% z512Sigma3(e28)
+  val a29 = (((e29 -% a25) +% ((a28 & a27) | ((a28 | a27) & a26))) +% z512Sigma2(a28))
+  val w30 = z512Sigma1(w28) +% w23 +% z512Sigma0(w15) +% w14
+  val e30 = (((w30 +% Vec<U64, 8>.splat(0x6ca6351e003826fu64)) +% e26) +% a26) +% (e27 ^ (e29 & (e28 ^ e27))) +% z512Sigma3(e29)
+  val a30 = (((e30 -% a26) +% ((a29 & a28) | ((a29 | a28) & a27))) +% z512Sigma2(a29))
+  val w31 = z512Sigma1(w29) +% w24 +% z512Sigma0(w16) +% w15
+  val e31 = (((w31 +% Vec<U64, 8>.splat(0x142929670a0e6e70u64)) +% e27) +% a27) +% (e28 ^ (e30 & (e29 ^ e28))) +% z512Sigma3(e30)
+  val a31 = (((e31 -% a27) +% ((a30 & a29) | ((a30 | a29) & a28))) +% z512Sigma2(a30))
+  val w32 = z512Sigma1(w30) +% w25 +% z512Sigma0(w17) +% w16
+  val e32 = (((w32 +% Vec<U64, 8>.splat(0x27b70a8546d22ffcu64)) +% e28) +% a28) +% (e29 ^ (e31 & (e30 ^ e29))) +% z512Sigma3(e31)
+  val a32 = (((e32 -% a28) +% ((a31 & a30) | ((a31 | a30) & a29))) +% z512Sigma2(a31))
+  val w33 = z512Sigma1(w31) +% w26 +% z512Sigma0(w18) +% w17
+  val e33 = (((w33 +% Vec<U64, 8>.splat(0x2e1b21385c26c926u64)) +% e29) +% a29) +% (e30 ^ (e32 & (e31 ^ e30))) +% z512Sigma3(e32)
+  val a33 = (((e33 -% a29) +% ((a32 & a31) | ((a32 | a31) & a30))) +% z512Sigma2(a32))
+  val w34 = z512Sigma1(w32) +% w27 +% z512Sigma0(w19) +% w18
+  val e34 = (((w34 +% Vec<U64, 8>.splat(0x4d2c6dfc5ac42aedu64)) +% e30) +% a30) +% (e31 ^ (e33 & (e32 ^ e31))) +% z512Sigma3(e33)
+  val a34 = (((e34 -% a30) +% ((a33 & a32) | ((a33 | a32) & a31))) +% z512Sigma2(a33))
+  val w35 = z512Sigma1(w33) +% w28 +% z512Sigma0(w20) +% w19
+  val e35 = (((w35 +% Vec<U64, 8>.splat(0x53380d139d95b3dfu64)) +% e31) +% a31) +% (e32 ^ (e34 & (e33 ^ e32))) +% z512Sigma3(e34)
+  val a35 = (((e35 -% a31) +% ((a34 & a33) | ((a34 | a33) & a32))) +% z512Sigma2(a34))
+  val w36 = z512Sigma1(w34) +% w29 +% z512Sigma0(w21) +% w20
+  val e36 = (((w36 +% Vec<U64, 8>.splat(0x650a73548baf63deu64)) +% e32) +% a32) +% (e33 ^ (e35 & (e34 ^ e33))) +% z512Sigma3(e35)
+  val a36 = (((e36 -% a32) +% ((a35 & a34) | ((a35 | a34) & a33))) +% z512Sigma2(a35))
+  val w37 = z512Sigma1(w35) +% w30 +% z512Sigma0(w22) +% w21
+  val e37 = (((w37 +% Vec<U64, 8>.splat(0x766a0abb3c77b2a8u64)) +% e33) +% a33) +% (e34 ^ (e36 & (e35 ^ e34))) +% z512Sigma3(e36)
+  val a37 = (((e37 -% a33) +% ((a36 & a35) | ((a36 | a35) & a34))) +% z512Sigma2(a36))
+  val w38 = z512Sigma1(w36) +% w31 +% z512Sigma0(w23) +% w22
+  val e38 = (((w38 +% Vec<U64, 8>.splat(0x81c2c92e47edaee6u64)) +% e34) +% a34) +% (e35 ^ (e37 & (e36 ^ e35))) +% z512Sigma3(e37)
+  val a38 = (((e38 -% a34) +% ((a37 & a36) | ((a37 | a36) & a35))) +% z512Sigma2(a37))
+  val w39 = z512Sigma1(w37) +% w32 +% z512Sigma0(w24) +% w23
+  val e39 = (((w39 +% Vec<U64, 8>.splat(0x92722c851482353bu64)) +% e35) +% a35) +% (e36 ^ (e38 & (e37 ^ e36))) +% z512Sigma3(e38)
+  val a39 = (((e39 -% a35) +% ((a38 & a37) | ((a38 | a37) & a36))) +% z512Sigma2(a38))
+  val w40 = z512Sigma1(w38) +% w33 +% z512Sigma0(w25) +% w24
+  val e40 = (((w40 +% Vec<U64, 8>.splat(0xa2bfe8a14cf10364u64)) +% e36) +% a36) +% (e37 ^ (e39 & (e38 ^ e37))) +% z512Sigma3(e39)
+  val a40 = (((e40 -% a36) +% ((a39 & a38) | ((a39 | a38) & a37))) +% z512Sigma2(a39))
+  val w41 = z512Sigma1(w39) +% w34 +% z512Sigma0(w26) +% w25
+  val e41 = (((w41 +% Vec<U64, 8>.splat(0xa81a664bbc423001u64)) +% e37) +% a37) +% (e38 ^ (e40 & (e39 ^ e38))) +% z512Sigma3(e40)
+  val a41 = (((e41 -% a37) +% ((a40 & a39) | ((a40 | a39) & a38))) +% z512Sigma2(a40))
+  val w42 = z512Sigma1(w40) +% w35 +% z512Sigma0(w27) +% w26
+  val e42 = (((w42 +% Vec<U64, 8>.splat(0xc24b8b70d0f89791u64)) +% e38) +% a38) +% (e39 ^ (e41 & (e40 ^ e39))) +% z512Sigma3(e41)
+  val a42 = (((e42 -% a38) +% ((a41 & a40) | ((a41 | a40) & a39))) +% z512Sigma2(a41))
+  val w43 = z512Sigma1(w41) +% w36 +% z512Sigma0(w28) +% w27
+  val e43 = (((w43 +% Vec<U64, 8>.splat(0xc76c51a30654be30u64)) +% e39) +% a39) +% (e40 ^ (e42 & (e41 ^ e40))) +% z512Sigma3(e42)
+  val a43 = (((e43 -% a39) +% ((a42 & a41) | ((a42 | a41) & a40))) +% z512Sigma2(a42))
+  val w44 = z512Sigma1(w42) +% w37 +% z512Sigma0(w29) +% w28
+  val e44 = (((w44 +% Vec<U64, 8>.splat(0xd192e819d6ef5218u64)) +% e40) +% a40) +% (e41 ^ (e43 & (e42 ^ e41))) +% z512Sigma3(e43)
+  val a44 = (((e44 -% a40) +% ((a43 & a42) | ((a43 | a42) & a41))) +% z512Sigma2(a43))
+  val w45 = z512Sigma1(w43) +% w38 +% z512Sigma0(w30) +% w29
+  val e45 = (((w45 +% Vec<U64, 8>.splat(0xd69906245565a910u64)) +% e41) +% a41) +% (e42 ^ (e44 & (e43 ^ e42))) +% z512Sigma3(e44)
+  val a45 = (((e45 -% a41) +% ((a44 & a43) | ((a44 | a43) & a42))) +% z512Sigma2(a44))
+  val w46 = z512Sigma1(w44) +% w39 +% z512Sigma0(w31) +% w30
+  val e46 = (((w46 +% Vec<U64, 8>.splat(0xf40e35855771202au64)) +% e42) +% a42) +% (e43 ^ (e45 & (e44 ^ e43))) +% z512Sigma3(e45)
+  val a46 = (((e46 -% a42) +% ((a45 & a44) | ((a45 | a44) & a43))) +% z512Sigma2(a45))
+  val w47 = z512Sigma1(w45) +% w40 +% z512Sigma0(w32) +% w31
+  val e47 = (((w47 +% Vec<U64, 8>.splat(0x106aa07032bbd1b8u64)) +% e43) +% a43) +% (e44 ^ (e46 & (e45 ^ e44))) +% z512Sigma3(e46)
+  val a47 = (((e47 -% a43) +% ((a46 & a45) | ((a46 | a45) & a44))) +% z512Sigma2(a46))
+  val w48 = z512Sigma1(w46) +% w41 +% z512Sigma0(w33) +% w32
+  val e48 = (((w48 +% Vec<U64, 8>.splat(0x19a4c116b8d2d0c8u64)) +% e44) +% a44) +% (e45 ^ (e47 & (e46 ^ e45))) +% z512Sigma3(e47)
+  val a48 = (((e48 -% a44) +% ((a47 & a46) | ((a47 | a46) & a45))) +% z512Sigma2(a47))
+  val w49 = z512Sigma1(w47) +% w42 +% z512Sigma0(w34) +% w33
+  val e49 = (((w49 +% Vec<U64, 8>.splat(0x1e376c085141ab53u64)) +% e45) +% a45) +% (e46 ^ (e48 & (e47 ^ e46))) +% z512Sigma3(e48)
+  val a49 = (((e49 -% a45) +% ((a48 & a47) | ((a48 | a47) & a46))) +% z512Sigma2(a48))
+  val w50 = z512Sigma1(w48) +% w43 +% z512Sigma0(w35) +% w34
+  val e50 = (((w50 +% Vec<U64, 8>.splat(0x2748774cdf8eeb99u64)) +% e46) +% a46) +% (e47 ^ (e49 & (e48 ^ e47))) +% z512Sigma3(e49)
+  val a50 = (((e50 -% a46) +% ((a49 & a48) | ((a49 | a48) & a47))) +% z512Sigma2(a49))
+  val w51 = z512Sigma1(w49) +% w44 +% z512Sigma0(w36) +% w35
+  val e51 = (((w51 +% Vec<U64, 8>.splat(0x34b0bcb5e19b48a8u64)) +% e47) +% a47) +% (e48 ^ (e50 & (e49 ^ e48))) +% z512Sigma3(e50)
+  val a51 = (((e51 -% a47) +% ((a50 & a49) | ((a50 | a49) & a48))) +% z512Sigma2(a50))
+  val w52 = z512Sigma1(w50) +% w45 +% z512Sigma0(w37) +% w36
+  val e52 = (((w52 +% Vec<U64, 8>.splat(0x391c0cb3c5c95a63u64)) +% e48) +% a48) +% (e49 ^ (e51 & (e50 ^ e49))) +% z512Sigma3(e51)
+  val a52 = (((e52 -% a48) +% ((a51 & a50) | ((a51 | a50) & a49))) +% z512Sigma2(a51))
+  val w53 = z512Sigma1(w51) +% w46 +% z512Sigma0(w38) +% w37
+  val e53 = (((w53 +% Vec<U64, 8>.splat(0x4ed8aa4ae3418acbu64)) +% e49) +% a49) +% (e50 ^ (e52 & (e51 ^ e50))) +% z512Sigma3(e52)
+  val a53 = (((e53 -% a49) +% ((a52 & a51) | ((a52 | a51) & a50))) +% z512Sigma2(a52))
+  val w54 = z512Sigma1(w52) +% w47 +% z512Sigma0(w39) +% w38
+  val e54 = (((w54 +% Vec<U64, 8>.splat(0x5b9cca4f7763e373u64)) +% e50) +% a50) +% (e51 ^ (e53 & (e52 ^ e51))) +% z512Sigma3(e53)
+  val a54 = (((e54 -% a50) +% ((a53 & a52) | ((a53 | a52) & a51))) +% z512Sigma2(a53))
+  val w55 = z512Sigma1(w53) +% w48 +% z512Sigma0(w40) +% w39
+  val e55 = (((w55 +% Vec<U64, 8>.splat(0x682e6ff3d6b2b8a3u64)) +% e51) +% a51) +% (e52 ^ (e54 & (e53 ^ e52))) +% z512Sigma3(e54)
+  val a55 = (((e55 -% a51) +% ((a54 & a53) | ((a54 | a53) & a52))) +% z512Sigma2(a54))
+  val w56 = z512Sigma1(w54) +% w49 +% z512Sigma0(w41) +% w40
+  val e56 = (((w56 +% Vec<U64, 8>.splat(0x748f82ee5defb2fcu64)) +% e52) +% a52) +% (e53 ^ (e55 & (e54 ^ e53))) +% z512Sigma3(e55)
+  val a56 = (((e56 -% a52) +% ((a55 & a54) | ((a55 | a54) & a53))) +% z512Sigma2(a55))
+  val w57 = z512Sigma1(w55) +% w50 +% z512Sigma0(w42) +% w41
+  val e57 = (((w57 +% Vec<U64, 8>.splat(0x78a5636f43172f60u64)) +% e53) +% a53) +% (e54 ^ (e56 & (e55 ^ e54))) +% z512Sigma3(e56)
+  val a57 = (((e57 -% a53) +% ((a56 & a55) | ((a56 | a55) & a54))) +% z512Sigma2(a56))
+  val w58 = z512Sigma1(w56) +% w51 +% z512Sigma0(w43) +% w42
+  val e58 = (((w58 +% Vec<U64, 8>.splat(0x84c87814a1f0ab72u64)) +% e54) +% a54) +% (e55 ^ (e57 & (e56 ^ e55))) +% z512Sigma3(e57)
+  val a58 = (((e58 -% a54) +% ((a57 & a56) | ((a57 | a56) & a55))) +% z512Sigma2(a57))
+  val w59 = z512Sigma1(w57) +% w52 +% z512Sigma0(w44) +% w43
+  val e59 = (((w59 +% Vec<U64, 8>.splat(0x8cc702081a6439ecu64)) +% e55) +% a55) +% (e56 ^ (e58 & (e57 ^ e56))) +% z512Sigma3(e58)
+  val a59 = (((e59 -% a55) +% ((a58 & a57) | ((a58 | a57) & a56))) +% z512Sigma2(a58))
+  val w60 = z512Sigma1(w58) +% w53 +% z512Sigma0(w45) +% w44
+  val e60 = (((w60 +% Vec<U64, 8>.splat(0x90befffa23631e28u64)) +% e56) +% a56) +% (e57 ^ (e59 & (e58 ^ e57))) +% z512Sigma3(e59)
+  val a60 = (((e60 -% a56) +% ((a59 & a58) | ((a59 | a58) & a57))) +% z512Sigma2(a59))
+  val w61 = z512Sigma1(w59) +% w54 +% z512Sigma0(w46) +% w45
+  val e61 = (((w61 +% Vec<U64, 8>.splat(0xa4506cebde82bde9u64)) +% e57) +% a57) +% (e58 ^ (e60 & (e59 ^ e58))) +% z512Sigma3(e60)
+  val a61 = (((e61 -% a57) +% ((a60 & a59) | ((a60 | a59) & a58))) +% z512Sigma2(a60))
+  val w62 = z512Sigma1(w60) +% w55 +% z512Sigma0(w47) +% w46
+  val e62 = (((w62 +% Vec<U64, 8>.splat(0xbef9a3f7b2c67915u64)) +% e58) +% a58) +% (e59 ^ (e61 & (e60 ^ e59))) +% z512Sigma3(e61)
+  val a62 = (((e62 -% a58) +% ((a61 & a60) | ((a61 | a60) & a59))) +% z512Sigma2(a61))
+  val w63 = z512Sigma1(w61) +% w56 +% z512Sigma0(w48) +% w47
+  val e63 = (((w63 +% Vec<U64, 8>.splat(0xc67178f2e372532bu64)) +% e59) +% a59) +% (e60 ^ (e62 & (e61 ^ e60))) +% z512Sigma3(e62)
+  val a63 = (((e63 -% a59) +% ((a62 & a61) | ((a62 | a61) & a60))) +% z512Sigma2(a62))
+  val w64 = z512Sigma1(w62) +% w57 +% z512Sigma0(w49) +% w48
+  val e64 = (((w64 +% Vec<U64, 8>.splat(0xca273eceea26619cu64)) +% e60) +% a60) +% (e61 ^ (e63 & (e62 ^ e61))) +% z512Sigma3(e63)
+  val a64 = (((e64 -% a60) +% ((a63 & a62) | ((a63 | a62) & a61))) +% z512Sigma2(a63))
+  val w65 = z512Sigma1(w63) +% w58 +% z512Sigma0(w50) +% w49
+  val e65 = (((w65 +% Vec<U64, 8>.splat(0xd186b8c721c0c207u64)) +% e61) +% a61) +% (e62 ^ (e64 & (e63 ^ e62))) +% z512Sigma3(e64)
+  val a65 = (((e65 -% a61) +% ((a64 & a63) | ((a64 | a63) & a62))) +% z512Sigma2(a64))
+  val w66 = z512Sigma1(w64) +% w59 +% z512Sigma0(w51) +% w50
+  val e66 = (((w66 +% Vec<U64, 8>.splat(0xeada7dd6cde0eb1eu64)) +% e62) +% a62) +% (e63 ^ (e65 & (e64 ^ e63))) +% z512Sigma3(e65)
+  val a66 = (((e66 -% a62) +% ((a65 & a64) | ((a65 | a64) & a63))) +% z512Sigma2(a65))
+  val w67 = z512Sigma1(w65) +% w60 +% z512Sigma0(w52) +% w51
+  val e67 = (((w67 +% Vec<U64, 8>.splat(0xf57d4f7fee6ed178u64)) +% e63) +% a63) +% (e64 ^ (e66 & (e65 ^ e64))) +% z512Sigma3(e66)
+  val a67 = (((e67 -% a63) +% ((a66 & a65) | ((a66 | a65) & a64))) +% z512Sigma2(a66))
+  val w68 = z512Sigma1(w66) +% w61 +% z512Sigma0(w53) +% w52
+  val e68 = (((w68 +% Vec<U64, 8>.splat(0x6f067aa72176fbau64)) +% e64) +% a64) +% (e65 ^ (e67 & (e66 ^ e65))) +% z512Sigma3(e67)
+  val a68 = (((e68 -% a64) +% ((a67 & a66) | ((a67 | a66) & a65))) +% z512Sigma2(a67))
+  val w69 = z512Sigma1(w67) +% w62 +% z512Sigma0(w54) +% w53
+  val e69 = (((w69 +% Vec<U64, 8>.splat(0xa637dc5a2c898a6u64)) +% e65) +% a65) +% (e66 ^ (e68 & (e67 ^ e66))) +% z512Sigma3(e68)
+  val a69 = (((e69 -% a65) +% ((a68 & a67) | ((a68 | a67) & a66))) +% z512Sigma2(a68))
+  val w70 = z512Sigma1(w68) +% w63 +% z512Sigma0(w55) +% w54
+  val e70 = (((w70 +% Vec<U64, 8>.splat(0x113f9804bef90daeu64)) +% e66) +% a66) +% (e67 ^ (e69 & (e68 ^ e67))) +% z512Sigma3(e69)
+  val a70 = (((e70 -% a66) +% ((a69 & a68) | ((a69 | a68) & a67))) +% z512Sigma2(a69))
+  val w71 = z512Sigma1(w69) +% w64 +% z512Sigma0(w56) +% w55
+  val e71 = (((w71 +% Vec<U64, 8>.splat(0x1b710b35131c471bu64)) +% e67) +% a67) +% (e68 ^ (e70 & (e69 ^ e68))) +% z512Sigma3(e70)
+  val a71 = (((e71 -% a67) +% ((a70 & a69) | ((a70 | a69) & a68))) +% z512Sigma2(a70))
+  val w72 = z512Sigma1(w70) +% w65 +% z512Sigma0(w57) +% w56
+  val e72 = (((w72 +% Vec<U64, 8>.splat(0x28db77f523047d84u64)) +% e68) +% a68) +% (e69 ^ (e71 & (e70 ^ e69))) +% z512Sigma3(e71)
+  val a72 = (((e72 -% a68) +% ((a71 & a70) | ((a71 | a70) & a69))) +% z512Sigma2(a71))
+  val w73 = z512Sigma1(w71) +% w66 +% z512Sigma0(w58) +% w57
+  val e73 = (((w73 +% Vec<U64, 8>.splat(0x32caab7b40c72493u64)) +% e69) +% a69) +% (e70 ^ (e72 & (e71 ^ e70))) +% z512Sigma3(e72)
+  val a73 = (((e73 -% a69) +% ((a72 & a71) | ((a72 | a71) & a70))) +% z512Sigma2(a72))
+  val w74 = z512Sigma1(w72) +% w67 +% z512Sigma0(w59) +% w58
+  val e74 = (((w74 +% Vec<U64, 8>.splat(0x3c9ebe0a15c9bebcu64)) +% e70) +% a70) +% (e71 ^ (e73 & (e72 ^ e71))) +% z512Sigma3(e73)
+  val a74 = (((e74 -% a70) +% ((a73 & a72) | ((a73 | a72) & a71))) +% z512Sigma2(a73))
+  val w75 = z512Sigma1(w73) +% w68 +% z512Sigma0(w60) +% w59
+  val e75 = (((w75 +% Vec<U64, 8>.splat(0x431d67c49c100d4cu64)) +% e71) +% a71) +% (e72 ^ (e74 & (e73 ^ e72))) +% z512Sigma3(e74)
+  val a75 = (((e75 -% a71) +% ((a74 & a73) | ((a74 | a73) & a72))) +% z512Sigma2(a74))
+  val w76 = z512Sigma1(w74) +% w69 +% z512Sigma0(w61) +% w60
+  val e76 = (((w76 +% Vec<U64, 8>.splat(0x4cc5d4becb3e42b6u64)) +% e72) +% a72) +% (e73 ^ (e75 & (e74 ^ e73))) +% z512Sigma3(e75)
+  val a76 = (((e76 -% a72) +% ((a75 & a74) | ((a75 | a74) & a73))) +% z512Sigma2(a75))
+  val w77 = z512Sigma1(w75) +% w70 +% z512Sigma0(w62) +% w61
+  val e77 = (((w77 +% Vec<U64, 8>.splat(0x597f299cfc657e2au64)) +% e73) +% a73) +% (e74 ^ (e76 & (e75 ^ e74))) +% z512Sigma3(e76)
+  val a77 = (((e77 -% a73) +% ((a76 & a75) | ((a76 | a75) & a74))) +% z512Sigma2(a76))
+  val w78 = z512Sigma1(w76) +% w71 +% z512Sigma0(w63) +% w62
+  val e78 = (((w78 +% Vec<U64, 8>.splat(0x5fcb6fab3ad6faecu64)) +% e74) +% a74) +% (e75 ^ (e77 & (e76 ^ e75))) +% z512Sigma3(e77)
+  val a78 = (((e78 -% a74) +% ((a77 & a76) | ((a77 | a76) & a75))) +% z512Sigma2(a77))
+  val w79 = z512Sigma1(w77) +% w72 +% z512Sigma0(w64) +% w63
+  val e79 = (((w79 +% Vec<U64, 8>.splat(0x6c44198c4a475817u64)) +% e75) +% a75) +% (e76 ^ (e78 & (e77 ^ e76))) +% z512Sigma3(e78)
+  val a79 = (((e79 -% a75) +% ((a78 & a77) | ((a78 | a77) & a76))) +% z512Sigma2(a78))
+  (a79 +% Vec<U64, 8>.splat(mid[0])).store(out, 0)
+  (a78 +% Vec<U64, 8>.splat(mid[1])).store(out, 8)
+  (a77 +% Vec<U64, 8>.splat(mid[2])).store(out, 16)
+  (a76 +% Vec<U64, 8>.splat(mid[3])).store(out, 24)
+  (e79 +% Vec<U64, 8>.splat(mid[4])).store(out, 32)
+  (e78 +% Vec<U64, 8>.splat(mid[5])).store(out, 40)
+  (e77 +% Vec<U64, 8>.splat(mid[6])).store(out, 48)
+  (e76 +% Vec<U64, 8>.splat(mid[7])).store(out, 56)
+}
+
+@noabort(strict)
+fun z512TDense8(out: &mut Array<Secret<U64>, 64>, block: &Array<Secret<U64>, 128>) {
+  if (!PQ_SLH_ZEN5) { return }
+  val s0 = Vec<U64, 8>.load(out, 0)
+  val s1 = Vec<U64, 8>.load(out, 8)
+  val s2 = Vec<U64, 8>.load(out, 16)
+  val s3 = Vec<U64, 8>.load(out, 24)
+  val s4 = Vec<U64, 8>.load(out, 32)
+  val s5 = Vec<U64, 8>.load(out, 40)
+  val s6 = Vec<U64, 8>.load(out, 48)
+  val s7 = Vec<U64, 8>.load(out, 56)
+  val w0 = Vec<U64, 8>.load(block, 0)
+  val w1 = Vec<U64, 8>.load(block, 8)
+  val w2 = Vec<U64, 8>.load(block, 16)
+  val w3 = Vec<U64, 8>.load(block, 24)
+  val w4 = Vec<U64, 8>.load(block, 32)
+  val w5 = Vec<U64, 8>.load(block, 40)
+  val w6 = Vec<U64, 8>.load(block, 48)
+  val w7 = Vec<U64, 8>.load(block, 56)
+  val w8 = Vec<U64, 8>.load(block, 64)
+  val w9 = Vec<U64, 8>.load(block, 72)
+  val w10 = Vec<U64, 8>.load(block, 80)
+  val w11 = Vec<U64, 8>.load(block, 88)
+  val w12 = Vec<U64, 8>.load(block, 96)
+  val w13 = Vec<U64, 8>.load(block, 104)
+  val w14 = Vec<U64, 8>.load(block, 112)
+  val w15 = Vec<U64, 8>.load(block, 120)
+  val e0 = (((w0 +% Vec<U64, 8>.splat(0x428a2f98d728ae22u64)) +% s7) +% s3) +% (s6 ^ (s4 & (s5 ^ s6))) +% z512Sigma3(s4)
+  val a0 = (((e0 -% s3) +% ((s0 & s1) | ((s0 | s1) & s2))) +% z512Sigma2(s0))
+  val e1 = (((w1 +% Vec<U64, 8>.splat(0x7137449123ef65cdu64)) +% s6) +% s2) +% (s5 ^ (e0 & (s4 ^ s5))) +% z512Sigma3(e0)
+  val a1 = (((e1 -% s2) +% ((a0 & s0) | ((a0 | s0) & s1))) +% z512Sigma2(a0))
+  val e2 = (((w2 +% Vec<U64, 8>.splat(0xb5c0fbcfec4d3b2fu64)) +% s5) +% s1) +% (s4 ^ (e1 & (e0 ^ s4))) +% z512Sigma3(e1)
+  val a2 = (((e2 -% s1) +% ((a1 & a0) | ((a1 | a0) & s0))) +% z512Sigma2(a1))
+  val e3 = (((w3 +% Vec<U64, 8>.splat(0xe9b5dba58189dbbcu64)) +% s4) +% s0) +% (e0 ^ (e2 & (e1 ^ e0))) +% z512Sigma3(e2)
+  val a3 = (((e3 -% s0) +% ((a2 & a1) | ((a2 | a1) & a0))) +% z512Sigma2(a2))
+  val e4 = (((w4 +% Vec<U64, 8>.splat(0x3956c25bf348b538u64)) +% e0) +% a0) +% (e1 ^ (e3 & (e2 ^ e1))) +% z512Sigma3(e3)
+  val a4 = (((e4 -% a0) +% ((a3 & a2) | ((a3 | a2) & a1))) +% z512Sigma2(a3))
+  val e5 = (((w5 +% Vec<U64, 8>.splat(0x59f111f1b605d019u64)) +% e1) +% a1) +% (e2 ^ (e4 & (e3 ^ e2))) +% z512Sigma3(e4)
+  val a5 = (((e5 -% a1) +% ((a4 & a3) | ((a4 | a3) & a2))) +% z512Sigma2(a4))
+  val e6 = (((w6 +% Vec<U64, 8>.splat(0x923f82a4af194f9bu64)) +% e2) +% a2) +% (e3 ^ (e5 & (e4 ^ e3))) +% z512Sigma3(e5)
+  val a6 = (((e6 -% a2) +% ((a5 & a4) | ((a5 | a4) & a3))) +% z512Sigma2(a5))
+  val e7 = (((w7 +% Vec<U64, 8>.splat(0xab1c5ed5da6d8118u64)) +% e3) +% a3) +% (e4 ^ (e6 & (e5 ^ e4))) +% z512Sigma3(e6)
+  val a7 = (((e7 -% a3) +% ((a6 & a5) | ((a6 | a5) & a4))) +% z512Sigma2(a6))
+  val e8 = (((w8 +% Vec<U64, 8>.splat(0xd807aa98a3030242u64)) +% e4) +% a4) +% (e5 ^ (e7 & (e6 ^ e5))) +% z512Sigma3(e7)
+  val a8 = (((e8 -% a4) +% ((a7 & a6) | ((a7 | a6) & a5))) +% z512Sigma2(a7))
+  val e9 = (((w9 +% Vec<U64, 8>.splat(0x12835b0145706fbeu64)) +% e5) +% a5) +% (e6 ^ (e8 & (e7 ^ e6))) +% z512Sigma3(e8)
+  val a9 = (((e9 -% a5) +% ((a8 & a7) | ((a8 | a7) & a6))) +% z512Sigma2(a8))
+  val e10 = (((w10 +% Vec<U64, 8>.splat(0x243185be4ee4b28cu64)) +% e6) +% a6) +% (e7 ^ (e9 & (e8 ^ e7))) +% z512Sigma3(e9)
+  val a10 = (((e10 -% a6) +% ((a9 & a8) | ((a9 | a8) & a7))) +% z512Sigma2(a9))
+  val e11 = (((w11 +% Vec<U64, 8>.splat(0x550c7dc3d5ffb4e2u64)) +% e7) +% a7) +% (e8 ^ (e10 & (e9 ^ e8))) +% z512Sigma3(e10)
+  val a11 = (((e11 -% a7) +% ((a10 & a9) | ((a10 | a9) & a8))) +% z512Sigma2(a10))
+  val e12 = (((w12 +% Vec<U64, 8>.splat(0x72be5d74f27b896fu64)) +% e8) +% a8) +% (e9 ^ (e11 & (e10 ^ e9))) +% z512Sigma3(e11)
+  val a12 = (((e12 -% a8) +% ((a11 & a10) | ((a11 | a10) & a9))) +% z512Sigma2(a11))
+  val e13 = (((w13 +% Vec<U64, 8>.splat(0x80deb1fe3b1696b1u64)) +% e9) +% a9) +% (e10 ^ (e12 & (e11 ^ e10))) +% z512Sigma3(e12)
+  val a13 = (((e13 -% a9) +% ((a12 & a11) | ((a12 | a11) & a10))) +% z512Sigma2(a12))
+  val e14 = (((w14 +% Vec<U64, 8>.splat(0x9bdc06a725c71235u64)) +% e10) +% a10) +% (e11 ^ (e13 & (e12 ^ e11))) +% z512Sigma3(e13)
+  val a14 = (((e14 -% a10) +% ((a13 & a12) | ((a13 | a12) & a11))) +% z512Sigma2(a13))
+  val e15 = (((w15 +% Vec<U64, 8>.splat(0xc19bf174cf692694u64)) +% e11) +% a11) +% (e12 ^ (e14 & (e13 ^ e12))) +% z512Sigma3(e14)
+  val a15 = (((e15 -% a11) +% ((a14 & a13) | ((a14 | a13) & a12))) +% z512Sigma2(a14))
+  val w16 = z512Sigma1(w14) +% w9 +% z512Sigma0(w1) +% w0
+  val e16 = (((w16 +% Vec<U64, 8>.splat(0xe49b69c19ef14ad2u64)) +% e12) +% a12) +% (e13 ^ (e15 & (e14 ^ e13))) +% z512Sigma3(e15)
+  val a16 = (((e16 -% a12) +% ((a15 & a14) | ((a15 | a14) & a13))) +% z512Sigma2(a15))
+  val w17 = z512Sigma1(w15) +% w10 +% z512Sigma0(w2) +% w1
+  val e17 = (((w17 +% Vec<U64, 8>.splat(0xefbe4786384f25e3u64)) +% e13) +% a13) +% (e14 ^ (e16 & (e15 ^ e14))) +% z512Sigma3(e16)
+  val a17 = (((e17 -% a13) +% ((a16 & a15) | ((a16 | a15) & a14))) +% z512Sigma2(a16))
+  val w18 = z512Sigma1(w16) +% w11 +% z512Sigma0(w3) +% w2
+  val e18 = (((w18 +% Vec<U64, 8>.splat(0xfc19dc68b8cd5b5u64)) +% e14) +% a14) +% (e15 ^ (e17 & (e16 ^ e15))) +% z512Sigma3(e17)
+  val a18 = (((e18 -% a14) +% ((a17 & a16) | ((a17 | a16) & a15))) +% z512Sigma2(a17))
+  val w19 = z512Sigma1(w17) +% w12 +% z512Sigma0(w4) +% w3
+  val e19 = (((w19 +% Vec<U64, 8>.splat(0x240ca1cc77ac9c65u64)) +% e15) +% a15) +% (e16 ^ (e18 & (e17 ^ e16))) +% z512Sigma3(e18)
+  val a19 = (((e19 -% a15) +% ((a18 & a17) | ((a18 | a17) & a16))) +% z512Sigma2(a18))
+  val w20 = z512Sigma1(w18) +% w13 +% z512Sigma0(w5) +% w4
+  val e20 = (((w20 +% Vec<U64, 8>.splat(0x2de92c6f592b0275u64)) +% e16) +% a16) +% (e17 ^ (e19 & (e18 ^ e17))) +% z512Sigma3(e19)
+  val a20 = (((e20 -% a16) +% ((a19 & a18) | ((a19 | a18) & a17))) +% z512Sigma2(a19))
+  val w21 = z512Sigma1(w19) +% w14 +% z512Sigma0(w6) +% w5
+  val e21 = (((w21 +% Vec<U64, 8>.splat(0x4a7484aa6ea6e483u64)) +% e17) +% a17) +% (e18 ^ (e20 & (e19 ^ e18))) +% z512Sigma3(e20)
+  val a21 = (((e21 -% a17) +% ((a20 & a19) | ((a20 | a19) & a18))) +% z512Sigma2(a20))
+  val w22 = z512Sigma1(w20) +% w15 +% z512Sigma0(w7) +% w6
+  val e22 = (((w22 +% Vec<U64, 8>.splat(0x5cb0a9dcbd41fbd4u64)) +% e18) +% a18) +% (e19 ^ (e21 & (e20 ^ e19))) +% z512Sigma3(e21)
+  val a22 = (((e22 -% a18) +% ((a21 & a20) | ((a21 | a20) & a19))) +% z512Sigma2(a21))
+  val w23 = z512Sigma1(w21) +% w16 +% z512Sigma0(w8) +% w7
+  val e23 = (((w23 +% Vec<U64, 8>.splat(0x76f988da831153b5u64)) +% e19) +% a19) +% (e20 ^ (e22 & (e21 ^ e20))) +% z512Sigma3(e22)
+  val a23 = (((e23 -% a19) +% ((a22 & a21) | ((a22 | a21) & a20))) +% z512Sigma2(a22))
+  val w24 = z512Sigma1(w22) +% w17 +% z512Sigma0(w9) +% w8
+  val e24 = (((w24 +% Vec<U64, 8>.splat(0x983e5152ee66dfabu64)) +% e20) +% a20) +% (e21 ^ (e23 & (e22 ^ e21))) +% z512Sigma3(e23)
+  val a24 = (((e24 -% a20) +% ((a23 & a22) | ((a23 | a22) & a21))) +% z512Sigma2(a23))
+  val w25 = z512Sigma1(w23) +% w18 +% z512Sigma0(w10) +% w9
+  val e25 = (((w25 +% Vec<U64, 8>.splat(0xa831c66d2db43210u64)) +% e21) +% a21) +% (e22 ^ (e24 & (e23 ^ e22))) +% z512Sigma3(e24)
+  val a25 = (((e25 -% a21) +% ((a24 & a23) | ((a24 | a23) & a22))) +% z512Sigma2(a24))
+  val w26 = z512Sigma1(w24) +% w19 +% z512Sigma0(w11) +% w10
+  val e26 = (((w26 +% Vec<U64, 8>.splat(0xb00327c898fb213fu64)) +% e22) +% a22) +% (e23 ^ (e25 & (e24 ^ e23))) +% z512Sigma3(e25)
+  val a26 = (((e26 -% a22) +% ((a25 & a24) | ((a25 | a24) & a23))) +% z512Sigma2(a25))
+  val w27 = z512Sigma1(w25) +% w20 +% z512Sigma0(w12) +% w11
+  val e27 = (((w27 +% Vec<U64, 8>.splat(0xbf597fc7beef0ee4u64)) +% e23) +% a23) +% (e24 ^ (e26 & (e25 ^ e24))) +% z512Sigma3(e26)
+  val a27 = (((e27 -% a23) +% ((a26 & a25) | ((a26 | a25) & a24))) +% z512Sigma2(a26))
+  val w28 = z512Sigma1(w26) +% w21 +% z512Sigma0(w13) +% w12
+  val e28 = (((w28 +% Vec<U64, 8>.splat(0xc6e00bf33da88fc2u64)) +% e24) +% a24) +% (e25 ^ (e27 & (e26 ^ e25))) +% z512Sigma3(e27)
+  val a28 = (((e28 -% a24) +% ((a27 & a26) | ((a27 | a26) & a25))) +% z512Sigma2(a27))
+  val w29 = z512Sigma1(w27) +% w22 +% z512Sigma0(w14) +% w13
+  val e29 = (((w29 +% Vec<U64, 8>.splat(0xd5a79147930aa725u64)) +% e25) +% a25) +% (e26 ^ (e28 & (e27 ^ e26))) +% z512Sigma3(e28)
+  val a29 = (((e29 -% a25) +% ((a28 & a27) | ((a28 | a27) & a26))) +% z512Sigma2(a28))
+  val w30 = z512Sigma1(w28) +% w23 +% z512Sigma0(w15) +% w14
+  val e30 = (((w30 +% Vec<U64, 8>.splat(0x6ca6351e003826fu64)) +% e26) +% a26) +% (e27 ^ (e29 & (e28 ^ e27))) +% z512Sigma3(e29)
+  val a30 = (((e30 -% a26) +% ((a29 & a28) | ((a29 | a28) & a27))) +% z512Sigma2(a29))
+  val w31 = z512Sigma1(w29) +% w24 +% z512Sigma0(w16) +% w15
+  val e31 = (((w31 +% Vec<U64, 8>.splat(0x142929670a0e6e70u64)) +% e27) +% a27) +% (e28 ^ (e30 & (e29 ^ e28))) +% z512Sigma3(e30)
+  val a31 = (((e31 -% a27) +% ((a30 & a29) | ((a30 | a29) & a28))) +% z512Sigma2(a30))
+  val w32 = z512Sigma1(w30) +% w25 +% z512Sigma0(w17) +% w16
+  val e32 = (((w32 +% Vec<U64, 8>.splat(0x27b70a8546d22ffcu64)) +% e28) +% a28) +% (e29 ^ (e31 & (e30 ^ e29))) +% z512Sigma3(e31)
+  val a32 = (((e32 -% a28) +% ((a31 & a30) | ((a31 | a30) & a29))) +% z512Sigma2(a31))
+  val w33 = z512Sigma1(w31) +% w26 +% z512Sigma0(w18) +% w17
+  val e33 = (((w33 +% Vec<U64, 8>.splat(0x2e1b21385c26c926u64)) +% e29) +% a29) +% (e30 ^ (e32 & (e31 ^ e30))) +% z512Sigma3(e32)
+  val a33 = (((e33 -% a29) +% ((a32 & a31) | ((a32 | a31) & a30))) +% z512Sigma2(a32))
+  val w34 = z512Sigma1(w32) +% w27 +% z512Sigma0(w19) +% w18
+  val e34 = (((w34 +% Vec<U64, 8>.splat(0x4d2c6dfc5ac42aedu64)) +% e30) +% a30) +% (e31 ^ (e33 & (e32 ^ e31))) +% z512Sigma3(e33)
+  val a34 = (((e34 -% a30) +% ((a33 & a32) | ((a33 | a32) & a31))) +% z512Sigma2(a33))
+  val w35 = z512Sigma1(w33) +% w28 +% z512Sigma0(w20) +% w19
+  val e35 = (((w35 +% Vec<U64, 8>.splat(0x53380d139d95b3dfu64)) +% e31) +% a31) +% (e32 ^ (e34 & (e33 ^ e32))) +% z512Sigma3(e34)
+  val a35 = (((e35 -% a31) +% ((a34 & a33) | ((a34 | a33) & a32))) +% z512Sigma2(a34))
+  val w36 = z512Sigma1(w34) +% w29 +% z512Sigma0(w21) +% w20
+  val e36 = (((w36 +% Vec<U64, 8>.splat(0x650a73548baf63deu64)) +% e32) +% a32) +% (e33 ^ (e35 & (e34 ^ e33))) +% z512Sigma3(e35)
+  val a36 = (((e36 -% a32) +% ((a35 & a34) | ((a35 | a34) & a33))) +% z512Sigma2(a35))
+  val w37 = z512Sigma1(w35) +% w30 +% z512Sigma0(w22) +% w21
+  val e37 = (((w37 +% Vec<U64, 8>.splat(0x766a0abb3c77b2a8u64)) +% e33) +% a33) +% (e34 ^ (e36 & (e35 ^ e34))) +% z512Sigma3(e36)
+  val a37 = (((e37 -% a33) +% ((a36 & a35) | ((a36 | a35) & a34))) +% z512Sigma2(a36))
+  val w38 = z512Sigma1(w36) +% w31 +% z512Sigma0(w23) +% w22
+  val e38 = (((w38 +% Vec<U64, 8>.splat(0x81c2c92e47edaee6u64)) +% e34) +% a34) +% (e35 ^ (e37 & (e36 ^ e35))) +% z512Sigma3(e37)
+  val a38 = (((e38 -% a34) +% ((a37 & a36) | ((a37 | a36) & a35))) +% z512Sigma2(a37))
+  val w39 = z512Sigma1(w37) +% w32 +% z512Sigma0(w24) +% w23
+  val e39 = (((w39 +% Vec<U64, 8>.splat(0x92722c851482353bu64)) +% e35) +% a35) +% (e36 ^ (e38 & (e37 ^ e36))) +% z512Sigma3(e38)
+  val a39 = (((e39 -% a35) +% ((a38 & a37) | ((a38 | a37) & a36))) +% z512Sigma2(a38))
+  val w40 = z512Sigma1(w38) +% w33 +% z512Sigma0(w25) +% w24
+  val e40 = (((w40 +% Vec<U64, 8>.splat(0xa2bfe8a14cf10364u64)) +% e36) +% a36) +% (e37 ^ (e39 & (e38 ^ e37))) +% z512Sigma3(e39)
+  val a40 = (((e40 -% a36) +% ((a39 & a38) | ((a39 | a38) & a37))) +% z512Sigma2(a39))
+  val w41 = z512Sigma1(w39) +% w34 +% z512Sigma0(w26) +% w25
+  val e41 = (((w41 +% Vec<U64, 8>.splat(0xa81a664bbc423001u64)) +% e37) +% a37) +% (e38 ^ (e40 & (e39 ^ e38))) +% z512Sigma3(e40)
+  val a41 = (((e41 -% a37) +% ((a40 & a39) | ((a40 | a39) & a38))) +% z512Sigma2(a40))
+  val w42 = z512Sigma1(w40) +% w35 +% z512Sigma0(w27) +% w26
+  val e42 = (((w42 +% Vec<U64, 8>.splat(0xc24b8b70d0f89791u64)) +% e38) +% a38) +% (e39 ^ (e41 & (e40 ^ e39))) +% z512Sigma3(e41)
+  val a42 = (((e42 -% a38) +% ((a41 & a40) | ((a41 | a40) & a39))) +% z512Sigma2(a41))
+  val w43 = z512Sigma1(w41) +% w36 +% z512Sigma0(w28) +% w27
+  val e43 = (((w43 +% Vec<U64, 8>.splat(0xc76c51a30654be30u64)) +% e39) +% a39) +% (e40 ^ (e42 & (e41 ^ e40))) +% z512Sigma3(e42)
+  val a43 = (((e43 -% a39) +% ((a42 & a41) | ((a42 | a41) & a40))) +% z512Sigma2(a42))
+  val w44 = z512Sigma1(w42) +% w37 +% z512Sigma0(w29) +% w28
+  val e44 = (((w44 +% Vec<U64, 8>.splat(0xd192e819d6ef5218u64)) +% e40) +% a40) +% (e41 ^ (e43 & (e42 ^ e41))) +% z512Sigma3(e43)
+  val a44 = (((e44 -% a40) +% ((a43 & a42) | ((a43 | a42) & a41))) +% z512Sigma2(a43))
+  val w45 = z512Sigma1(w43) +% w38 +% z512Sigma0(w30) +% w29
+  val e45 = (((w45 +% Vec<U64, 8>.splat(0xd69906245565a910u64)) +% e41) +% a41) +% (e42 ^ (e44 & (e43 ^ e42))) +% z512Sigma3(e44)
+  val a45 = (((e45 -% a41) +% ((a44 & a43) | ((a44 | a43) & a42))) +% z512Sigma2(a44))
+  val w46 = z512Sigma1(w44) +% w39 +% z512Sigma0(w31) +% w30
+  val e46 = (((w46 +% Vec<U64, 8>.splat(0xf40e35855771202au64)) +% e42) +% a42) +% (e43 ^ (e45 & (e44 ^ e43))) +% z512Sigma3(e45)
+  val a46 = (((e46 -% a42) +% ((a45 & a44) | ((a45 | a44) & a43))) +% z512Sigma2(a45))
+  val w47 = z512Sigma1(w45) +% w40 +% z512Sigma0(w32) +% w31
+  val e47 = (((w47 +% Vec<U64, 8>.splat(0x106aa07032bbd1b8u64)) +% e43) +% a43) +% (e44 ^ (e46 & (e45 ^ e44))) +% z512Sigma3(e46)
+  val a47 = (((e47 -% a43) +% ((a46 & a45) | ((a46 | a45) & a44))) +% z512Sigma2(a46))
+  val w48 = z512Sigma1(w46) +% w41 +% z512Sigma0(w33) +% w32
+  val e48 = (((w48 +% Vec<U64, 8>.splat(0x19a4c116b8d2d0c8u64)) +% e44) +% a44) +% (e45 ^ (e47 & (e46 ^ e45))) +% z512Sigma3(e47)
+  val a48 = (((e48 -% a44) +% ((a47 & a46) | ((a47 | a46) & a45))) +% z512Sigma2(a47))
+  val w49 = z512Sigma1(w47) +% w42 +% z512Sigma0(w34) +% w33
+  val e49 = (((w49 +% Vec<U64, 8>.splat(0x1e376c085141ab53u64)) +% e45) +% a45) +% (e46 ^ (e48 & (e47 ^ e46))) +% z512Sigma3(e48)
+  val a49 = (((e49 -% a45) +% ((a48 & a47) | ((a48 | a47) & a46))) +% z512Sigma2(a48))
+  val w50 = z512Sigma1(w48) +% w43 +% z512Sigma0(w35) +% w34
+  val e50 = (((w50 +% Vec<U64, 8>.splat(0x2748774cdf8eeb99u64)) +% e46) +% a46) +% (e47 ^ (e49 & (e48 ^ e47))) +% z512Sigma3(e49)
+  val a50 = (((e50 -% a46) +% ((a49 & a48) | ((a49 | a48) & a47))) +% z512Sigma2(a49))
+  val w51 = z512Sigma1(w49) +% w44 +% z512Sigma0(w36) +% w35
+  val e51 = (((w51 +% Vec<U64, 8>.splat(0x34b0bcb5e19b48a8u64)) +% e47) +% a47) +% (e48 ^ (e50 & (e49 ^ e48))) +% z512Sigma3(e50)
+  val a51 = (((e51 -% a47) +% ((a50 & a49) | ((a50 | a49) & a48))) +% z512Sigma2(a50))
+  val w52 = z512Sigma1(w50) +% w45 +% z512Sigma0(w37) +% w36
+  val e52 = (((w52 +% Vec<U64, 8>.splat(0x391c0cb3c5c95a63u64)) +% e48) +% a48) +% (e49 ^ (e51 & (e50 ^ e49))) +% z512Sigma3(e51)
+  val a52 = (((e52 -% a48) +% ((a51 & a50) | ((a51 | a50) & a49))) +% z512Sigma2(a51))
+  val w53 = z512Sigma1(w51) +% w46 +% z512Sigma0(w38) +% w37
+  val e53 = (((w53 +% Vec<U64, 8>.splat(0x4ed8aa4ae3418acbu64)) +% e49) +% a49) +% (e50 ^ (e52 & (e51 ^ e50))) +% z512Sigma3(e52)
+  val a53 = (((e53 -% a49) +% ((a52 & a51) | ((a52 | a51) & a50))) +% z512Sigma2(a52))
+  val w54 = z512Sigma1(w52) +% w47 +% z512Sigma0(w39) +% w38
+  val e54 = (((w54 +% Vec<U64, 8>.splat(0x5b9cca4f7763e373u64)) +% e50) +% a50) +% (e51 ^ (e53 & (e52 ^ e51))) +% z512Sigma3(e53)
+  val a54 = (((e54 -% a50) +% ((a53 & a52) | ((a53 | a52) & a51))) +% z512Sigma2(a53))
+  val w55 = z512Sigma1(w53) +% w48 +% z512Sigma0(w40) +% w39
+  val e55 = (((w55 +% Vec<U64, 8>.splat(0x682e6ff3d6b2b8a3u64)) +% e51) +% a51) +% (e52 ^ (e54 & (e53 ^ e52))) +% z512Sigma3(e54)
+  val a55 = (((e55 -% a51) +% ((a54 & a53) | ((a54 | a53) & a52))) +% z512Sigma2(a54))
+  val w56 = z512Sigma1(w54) +% w49 +% z512Sigma0(w41) +% w40
+  val e56 = (((w56 +% Vec<U64, 8>.splat(0x748f82ee5defb2fcu64)) +% e52) +% a52) +% (e53 ^ (e55 & (e54 ^ e53))) +% z512Sigma3(e55)
+  val a56 = (((e56 -% a52) +% ((a55 & a54) | ((a55 | a54) & a53))) +% z512Sigma2(a55))
+  val w57 = z512Sigma1(w55) +% w50 +% z512Sigma0(w42) +% w41
+  val e57 = (((w57 +% Vec<U64, 8>.splat(0x78a5636f43172f60u64)) +% e53) +% a53) +% (e54 ^ (e56 & (e55 ^ e54))) +% z512Sigma3(e56)
+  val a57 = (((e57 -% a53) +% ((a56 & a55) | ((a56 | a55) & a54))) +% z512Sigma2(a56))
+  val w58 = z512Sigma1(w56) +% w51 +% z512Sigma0(w43) +% w42
+  val e58 = (((w58 +% Vec<U64, 8>.splat(0x84c87814a1f0ab72u64)) +% e54) +% a54) +% (e55 ^ (e57 & (e56 ^ e55))) +% z512Sigma3(e57)
+  val a58 = (((e58 -% a54) +% ((a57 & a56) | ((a57 | a56) & a55))) +% z512Sigma2(a57))
+  val w59 = z512Sigma1(w57) +% w52 +% z512Sigma0(w44) +% w43
+  val e59 = (((w59 +% Vec<U64, 8>.splat(0x8cc702081a6439ecu64)) +% e55) +% a55) +% (e56 ^ (e58 & (e57 ^ e56))) +% z512Sigma3(e58)
+  val a59 = (((e59 -% a55) +% ((a58 & a57) | ((a58 | a57) & a56))) +% z512Sigma2(a58))
+  val w60 = z512Sigma1(w58) +% w53 +% z512Sigma0(w45) +% w44
+  val e60 = (((w60 +% Vec<U64, 8>.splat(0x90befffa23631e28u64)) +% e56) +% a56) +% (e57 ^ (e59 & (e58 ^ e57))) +% z512Sigma3(e59)
+  val a60 = (((e60 -% a56) +% ((a59 & a58) | ((a59 | a58) & a57))) +% z512Sigma2(a59))
+  val w61 = z512Sigma1(w59) +% w54 +% z512Sigma0(w46) +% w45
+  val e61 = (((w61 +% Vec<U64, 8>.splat(0xa4506cebde82bde9u64)) +% e57) +% a57) +% (e58 ^ (e60 & (e59 ^ e58))) +% z512Sigma3(e60)
+  val a61 = (((e61 -% a57) +% ((a60 & a59) | ((a60 | a59) & a58))) +% z512Sigma2(a60))
+  val w62 = z512Sigma1(w60) +% w55 +% z512Sigma0(w47) +% w46
+  val e62 = (((w62 +% Vec<U64, 8>.splat(0xbef9a3f7b2c67915u64)) +% e58) +% a58) +% (e59 ^ (e61 & (e60 ^ e59))) +% z512Sigma3(e61)
+  val a62 = (((e62 -% a58) +% ((a61 & a60) | ((a61 | a60) & a59))) +% z512Sigma2(a61))
+  val w63 = z512Sigma1(w61) +% w56 +% z512Sigma0(w48) +% w47
+  val e63 = (((w63 +% Vec<U64, 8>.splat(0xc67178f2e372532bu64)) +% e59) +% a59) +% (e60 ^ (e62 & (e61 ^ e60))) +% z512Sigma3(e62)
+  val a63 = (((e63 -% a59) +% ((a62 & a61) | ((a62 | a61) & a60))) +% z512Sigma2(a62))
+  val w64 = z512Sigma1(w62) +% w57 +% z512Sigma0(w49) +% w48
+  val e64 = (((w64 +% Vec<U64, 8>.splat(0xca273eceea26619cu64)) +% e60) +% a60) +% (e61 ^ (e63 & (e62 ^ e61))) +% z512Sigma3(e63)
+  val a64 = (((e64 -% a60) +% ((a63 & a62) | ((a63 | a62) & a61))) +% z512Sigma2(a63))
+  val w65 = z512Sigma1(w63) +% w58 +% z512Sigma0(w50) +% w49
+  val e65 = (((w65 +% Vec<U64, 8>.splat(0xd186b8c721c0c207u64)) +% e61) +% a61) +% (e62 ^ (e64 & (e63 ^ e62))) +% z512Sigma3(e64)
+  val a65 = (((e65 -% a61) +% ((a64 & a63) | ((a64 | a63) & a62))) +% z512Sigma2(a64))
+  val w66 = z512Sigma1(w64) +% w59 +% z512Sigma0(w51) +% w50
+  val e66 = (((w66 +% Vec<U64, 8>.splat(0xeada7dd6cde0eb1eu64)) +% e62) +% a62) +% (e63 ^ (e65 & (e64 ^ e63))) +% z512Sigma3(e65)
+  val a66 = (((e66 -% a62) +% ((a65 & a64) | ((a65 | a64) & a63))) +% z512Sigma2(a65))
+  val w67 = z512Sigma1(w65) +% w60 +% z512Sigma0(w52) +% w51
+  val e67 = (((w67 +% Vec<U64, 8>.splat(0xf57d4f7fee6ed178u64)) +% e63) +% a63) +% (e64 ^ (e66 & (e65 ^ e64))) +% z512Sigma3(e66)
+  val a67 = (((e67 -% a63) +% ((a66 & a65) | ((a66 | a65) & a64))) +% z512Sigma2(a66))
+  val w68 = z512Sigma1(w66) +% w61 +% z512Sigma0(w53) +% w52
+  val e68 = (((w68 +% Vec<U64, 8>.splat(0x6f067aa72176fbau64)) +% e64) +% a64) +% (e65 ^ (e67 & (e66 ^ e65))) +% z512Sigma3(e67)
+  val a68 = (((e68 -% a64) +% ((a67 & a66) | ((a67 | a66) & a65))) +% z512Sigma2(a67))
+  val w69 = z512Sigma1(w67) +% w62 +% z512Sigma0(w54) +% w53
+  val e69 = (((w69 +% Vec<U64, 8>.splat(0xa637dc5a2c898a6u64)) +% e65) +% a65) +% (e66 ^ (e68 & (e67 ^ e66))) +% z512Sigma3(e68)
+  val a69 = (((e69 -% a65) +% ((a68 & a67) | ((a68 | a67) & a66))) +% z512Sigma2(a68))
+  val w70 = z512Sigma1(w68) +% w63 +% z512Sigma0(w55) +% w54
+  val e70 = (((w70 +% Vec<U64, 8>.splat(0x113f9804bef90daeu64)) +% e66) +% a66) +% (e67 ^ (e69 & (e68 ^ e67))) +% z512Sigma3(e69)
+  val a70 = (((e70 -% a66) +% ((a69 & a68) | ((a69 | a68) & a67))) +% z512Sigma2(a69))
+  val w71 = z512Sigma1(w69) +% w64 +% z512Sigma0(w56) +% w55
+  val e71 = (((w71 +% Vec<U64, 8>.splat(0x1b710b35131c471bu64)) +% e67) +% a67) +% (e68 ^ (e70 & (e69 ^ e68))) +% z512Sigma3(e70)
+  val a71 = (((e71 -% a67) +% ((a70 & a69) | ((a70 | a69) & a68))) +% z512Sigma2(a70))
+  val w72 = z512Sigma1(w70) +% w65 +% z512Sigma0(w57) +% w56
+  val e72 = (((w72 +% Vec<U64, 8>.splat(0x28db77f523047d84u64)) +% e68) +% a68) +% (e69 ^ (e71 & (e70 ^ e69))) +% z512Sigma3(e71)
+  val a72 = (((e72 -% a68) +% ((a71 & a70) | ((a71 | a70) & a69))) +% z512Sigma2(a71))
+  val w73 = z512Sigma1(w71) +% w66 +% z512Sigma0(w58) +% w57
+  val e73 = (((w73 +% Vec<U64, 8>.splat(0x32caab7b40c72493u64)) +% e69) +% a69) +% (e70 ^ (e72 & (e71 ^ e70))) +% z512Sigma3(e72)
+  val a73 = (((e73 -% a69) +% ((a72 & a71) | ((a72 | a71) & a70))) +% z512Sigma2(a72))
+  val w74 = z512Sigma1(w72) +% w67 +% z512Sigma0(w59) +% w58
+  val e74 = (((w74 +% Vec<U64, 8>.splat(0x3c9ebe0a15c9bebcu64)) +% e70) +% a70) +% (e71 ^ (e73 & (e72 ^ e71))) +% z512Sigma3(e73)
+  val a74 = (((e74 -% a70) +% ((a73 & a72) | ((a73 | a72) & a71))) +% z512Sigma2(a73))
+  val w75 = z512Sigma1(w73) +% w68 +% z512Sigma0(w60) +% w59
+  val e75 = (((w75 +% Vec<U64, 8>.splat(0x431d67c49c100d4cu64)) +% e71) +% a71) +% (e72 ^ (e74 & (e73 ^ e72))) +% z512Sigma3(e74)
+  val a75 = (((e75 -% a71) +% ((a74 & a73) | ((a74 | a73) & a72))) +% z512Sigma2(a74))
+  val w76 = z512Sigma1(w74) +% w69 +% z512Sigma0(w61) +% w60
+  val e76 = (((w76 +% Vec<U64, 8>.splat(0x4cc5d4becb3e42b6u64)) +% e72) +% a72) +% (e73 ^ (e75 & (e74 ^ e73))) +% z512Sigma3(e75)
+  val a76 = (((e76 -% a72) +% ((a75 & a74) | ((a75 | a74) & a73))) +% z512Sigma2(a75))
+  val w77 = z512Sigma1(w75) +% w70 +% z512Sigma0(w62) +% w61
+  val e77 = (((w77 +% Vec<U64, 8>.splat(0x597f299cfc657e2au64)) +% e73) +% a73) +% (e74 ^ (e76 & (e75 ^ e74))) +% z512Sigma3(e76)
+  val a77 = (((e77 -% a73) +% ((a76 & a75) | ((a76 | a75) & a74))) +% z512Sigma2(a76))
+  val w78 = z512Sigma1(w76) +% w71 +% z512Sigma0(w63) +% w62
+  val e78 = (((w78 +% Vec<U64, 8>.splat(0x5fcb6fab3ad6faecu64)) +% e74) +% a74) +% (e75 ^ (e77 & (e76 ^ e75))) +% z512Sigma3(e77)
+  val a78 = (((e78 -% a74) +% ((a77 & a76) | ((a77 | a76) & a75))) +% z512Sigma2(a77))
+  val w79 = z512Sigma1(w77) +% w72 +% z512Sigma0(w64) +% w63
+  val e79 = (((w79 +% Vec<U64, 8>.splat(0x6c44198c4a475817u64)) +% e75) +% a75) +% (e76 ^ (e78 & (e77 ^ e76))) +% z512Sigma3(e78)
+  val a79 = (((e79 -% a75) +% ((a78 & a77) | ((a78 | a77) & a76))) +% z512Sigma2(a78))
+  (a79 +% s0).store(out, 0)
+  (a78 +% s1).store(out, 8)
+  (a77 +% s2).store(out, 16)
+  (a76 +% s3).store(out, 24)
+  (e79 +% s4).store(out, 32)
+  (e78 +% s5).store(out, 40)
+  (e77 +% s6).store(out, 48)
+  (e76 +% s7).store(out, 56)
+}
+
+@noabort(strict)
+fun z512_t8_n24(out: &mut Array<Secret<U64>, 24>, mid: &Array<Secret<U64>, 8>, p: &Array<Secret<U64>, 80>, adr: &Array<U64, 8>, payload: &Array<Secret<U64>, 1608>, count: U64) {
+  if (count > 67u64) { return }
+  val used = count * 3u64
+  val bits = (150u64 +% count * 24u64) << 3
+  val wordEnd = used +% 2u64
+  val blocks = (wordEnd +% 18u64) / 16u64
+  var state: Array<Secret<U64>, 64> = [0u64; 64]
+  var first: Array<Secret<U64>, 112> = [0u64; 112]
+  var next: Array<Secret<U64>, 128> = [0u64; 128]
+  for (block in 0u64 until blocks) {
+    for (j in 0u64 until 16u64) {
+      val absolute = block *% 16u64 +% j
+      if (absolute >= 2u64) {
+        var value0: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0x0u64)
+        if (absolute < 2u64) {
+        } else if (absolute == 2u64) {
+          value0 = (Vec<U64, 8>.load(adr, 0) & Vec<U64, 8>.splat(0xffffffffffff0000u64))
+          if (used == 0u64) { value0 = value0 | Vec<U64, 8>.splat(0x8000u64) }
+          else { value0 = value0 | (Vec<U64, 8>.load(payload, 0) >> 48) }
+        } else if (absolute <= wordEnd) {
+          val index0 = absolute -% 3u64
+          value0 = Vec<U64, 8>.load(payload, 0u64 + (index0 % 201u64) * 8u64) << 16
+          if (absolute == wordEnd) { value0 = value0 | Vec<U64, 8>.splat(0x8000u64) }
+          else { value0 = value0 | (Vec<U64, 8>.load(payload, 0u64 + ((index0 +% 1u64) % 201u64) * 8u64) >> 48) }
+        } else if (block +% 1u64 == blocks && j == 15u64) {
+          value0 = Vec<U64, 8>.splat(bits)
+        }
+        if (block == 0u64) {
+          value0.store(first, 0u64 + ((j -% 2u64) % 14u64) * 8u64)
+        } else {
+          value0.store(next, 0u64 + j * 8u64)
+        }
+      }
+    }
+    if (block == 0u64) { z512TFirst8(state, mid, p, first) }
+    else { z512TDense8(state, next) }
+  }
+  Vec<U64, 8>.load(state, 0).store(out, 0)
+  Vec<U64, 8>.load(state, 8).store(out, 8)
+  Vec<U64, 8>.load(state, 16).store(out, 16)
+}
+
+@noabort(strict)
+fun z512_t8_n32(out: &mut Array<Secret<U64>, 32>, mid: &Array<Secret<U64>, 8>, p: &Array<Secret<U64>, 80>, adr: &Array<U64, 8>, payload: &Array<Secret<U64>, 2144>, count: U64) {
+  if (count > 67u64) { return }
+  val used = count * 4u64
+  val bits = (150u64 +% count * 32u64) << 3
+  val wordEnd = used +% 2u64
+  val blocks = (wordEnd +% 18u64) / 16u64
+  var state: Array<Secret<U64>, 64> = [0u64; 64]
+  var first: Array<Secret<U64>, 112> = [0u64; 112]
+  var next: Array<Secret<U64>, 128> = [0u64; 128]
+  for (block in 0u64 until blocks) {
+    for (j in 0u64 until 16u64) {
+      val absolute = block *% 16u64 +% j
+      if (absolute >= 2u64) {
+        var value0: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0x0u64)
+        if (absolute < 2u64) {
+        } else if (absolute == 2u64) {
+          value0 = (Vec<U64, 8>.load(adr, 0) & Vec<U64, 8>.splat(0xffffffffffff0000u64))
+          if (used == 0u64) { value0 = value0 | Vec<U64, 8>.splat(0x8000u64) }
+          else { value0 = value0 | (Vec<U64, 8>.load(payload, 0) >> 48) }
+        } else if (absolute <= wordEnd) {
+          val index0 = absolute -% 3u64
+          value0 = Vec<U64, 8>.load(payload, 0u64 + (index0 % 268u64) * 8u64) << 16
+          if (absolute == wordEnd) { value0 = value0 | Vec<U64, 8>.splat(0x8000u64) }
+          else { value0 = value0 | (Vec<U64, 8>.load(payload, 0u64 + ((index0 +% 1u64) % 268u64) * 8u64) >> 48) }
+        } else if (block +% 1u64 == blocks && j == 15u64) {
+          value0 = Vec<U64, 8>.splat(bits)
+        }
+        if (block == 0u64) {
+          value0.store(first, 0u64 + ((j -% 2u64) % 14u64) * 8u64)
+        } else {
+          value0.store(next, 0u64 + j * 8u64)
+        }
+      }
+    }
+    if (block == 0u64) { z512TFirst8(state, mid, p, first) }
+    else { z512TDense8(state, next) }
+  }
+  Vec<U64, 8>.load(state, 0).store(out, 0)
+  Vec<U64, 8>.load(state, 8).store(out, 8)
+  Vec<U64, 8>.load(state, 16).store(out, 16)
+  Vec<U64, 8>.load(state, 24).store(out, 24)
+}
+
+// A 16-lane batch stores two adjacent eight-lane tiles in each buffer.
+@noabort(strict)
+fun z512_h16_n24(
+  out: &mut Array<Secret<U64>, 48>, mid: &Array<Secret<U64>, 8>,
+  p0: &Array<Secret<U64>, 80>, p1: &Array<Secret<U64>, 80>,
+  adr: &Array<U64, 16>, children: &Array<Secret<U64>, 96>
+) {
+  if (!PQ_SLH_ZEN5) { return }
+  z512_h8_n24(out.sub(0, 24), mid, p0, adr.sub(0, 8), children.sub(0, 48))
+  z512_h8_n24(out.sub(24, 24), mid, p1, adr.sub(8, 8), children.sub(48, 48))
+}
+
+@noabort(strict)
+fun z512_h16_n32(
+  out: &mut Array<Secret<U64>, 64>, mid: &Array<Secret<U64>, 8>,
+  p0: &Array<Secret<U64>, 80>, p1: &Array<Secret<U64>, 80>,
+  adr: &Array<U64, 16>, children: &Array<Secret<U64>, 128>
+) {
+  if (!PQ_SLH_ZEN5) { return }
+  z512_h8_n32(out.sub(0, 32), mid, p0, adr.sub(0, 8), children.sub(0, 64))
+  z512_h8_n32(out.sub(32, 32), mid, p1, adr.sub(8, 8), children.sub(64, 64))
+}
+
+@noabort(strict)
+fun z512_t16_n24(out: &mut Array<Secret<U64>, 48>, mid: &Array<Secret<U64>, 8>, p: &Array<Secret<U64>, 160>, adr: &Array<U64, 16>, payload: &Array<Secret<U64>, 3216>, count: U64) {
+  if (!PQ_SLH_ZEN5) { return }
+  z512_t8_n24(out.sub(0, 24), mid, p.sub(0, 80), adr.sub(0, 8), payload.sub(0, 1608), count)
+  z512_t8_n24(out.sub(24, 24), mid, p.sub(80, 80), adr.sub(8, 8), payload.sub(1608, 1608), count)
+}
+
+@noabort(strict)
+fun z512_t16_n32(out: &mut Array<Secret<U64>, 64>, mid: &Array<Secret<U64>, 8>, p: &Array<Secret<U64>, 160>, adr: &Array<U64, 16>, payload: &Array<Secret<U64>, 4288>, count: U64) {
+  if (!PQ_SLH_ZEN5) { return }
+  z512_t8_n32(out.sub(0, 32), mid, p.sub(0, 80), adr.sub(0, 8), payload.sub(0, 2144), count)
+  z512_t8_n32(out.sub(32, 32), mid, p.sub(80, 80), adr.sub(8, 8), payload.sub(2144, 2144), count)
+}

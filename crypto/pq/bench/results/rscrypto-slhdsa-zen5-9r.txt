@@ -1,0 +1,6 @@
+SLH-DSA-SHA2-128s  KeyGen  | clever keygen     2014.4 us (1.00x) | rscrypto keygen    15054.5 us (7.47x)
+SLH-DSA-SHA2-128s  Sign    | clever sign_hardened    28989.0 us (1.00x) | clever sign    28957.6 us (1.00x) | rscrypto sign   114297.0 us (3.94x)
+SLH-DSA-SHA2-128s  Verify  | clever verify       27.1 us (1.00x) | rscrypto verify      116.6 us (4.31x)
+SLH-DSA-SHA2-128f  KeyGen  | clever keygen       35.6 us (1.00x) | rscrypto keygen      235.2 us (6.61x)
+SLH-DSA-SHA2-128f  Sign    | clever sign_hardened     1728.9 us (1.00x) | clever sign     1729.3 us (1.00x) | rscrypto sign     5829.3 us (3.37x)
+SLH-DSA-SHA2-128f  Verify  | clever verify       75.7 us (1.00x) | rscrypto verify      342.8 us (4.53x)

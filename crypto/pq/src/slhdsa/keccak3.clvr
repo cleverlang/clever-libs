@@ -1,0 +1,726 @@
+package pq
+
+// The same two-vector-lane plus one scalar permutation as keccakInterleaved3
+// in keccak/keccak.clvr, on secret states in the four-way lane layout.
+// Used for three-tree FORS tails.
+
+const SLH_KECCAK_RC: Array<U64, 24> = [
+  0x0000000000000001u64, 0x0000000000008082u64, 0x800000000000808au64,
+  0x8000000080008000u64, 0x000000000000808bu64, 0x0000000080000001u64,
+  0x8000000080008081u64, 0x8000000000008009u64, 0x000000000000008au64,
+  0x0000000000000088u64, 0x0000000080008009u64, 0x000000008000000au64,
+  0x000000008000808bu64, 0x800000000000008bu64, 0x8000000000008089u64,
+  0x8000000000008003u64, 0x8000000000008002u64, 0x8000000000000080u64,
+  0x000000000000800au64, 0x800000008000000au64, 0x8000000080008081u64,
+  0x8000000000008080u64, 0x0000000080000001u64, 0x8000000080008008u64
+]
+
+// Short SHAKE inputs keep the seed/address prefix and the previous digest
+// apart. Initialize each Keccak lane directly, including zero and pad lanes.
+private inline fun slhKeccakShortWord(
+  state: &Array<Secret<U64>, 100>, prefix: &Array<Secret<U64>, 32>,
+  words: U64, i: U64, lane: U64, kind: U64, step: U64
+): Secret<U64> {
+  if (i == 16u64) { return 0x8000000000000000u64 }
+  if (i == 4u64 +% 2u64 *% words) { return 0x1fu64 }
+  val pos = 4u64 *% i +% lane
+  if (i < words +% 4u64 && pos < 32u64) {
+    val tweak = if (i == words +% 2u64) { kind } else if (i == words +% 3u64) { step } else { 0u64 }
+    return prefix[pos & 31u64] ^ tweak
+  }
+  if (i >= words +% 4u64 && i < 2u64 *% words +% 4u64) {
+    val digest = 4u64 *% (i -% words -% 4u64) +% lane
+    if (digest < 16u64) { return state[digest & 15u64] }
+  }
+  0u64
+}
+
+private inline fun slhKeccak3Input(
+  s: &Array<Secret<U64>, 100>, prefix: &Array<Secret<U64>, 32>,
+  words: U64, i: U64, kind: U64, step: U64
+): (Secret<Vec<U64, 2>>, Secret<U64>) {
+  if (words == 0u64) {
+    val at = 4u64 *% (i % 25u64)
+    val scalar = (at +% 2u64) % 100u64
+    return (Vec<U64, 2>.load(s, at), s[scalar])
+  }
+  (Vec<U64, 2>(slhKeccakShortWord(s, prefix, words, i, 0u64, kind, step),
+      slhKeccakShortWord(s, prefix, words, i, 1u64, kind, step)),
+    slhKeccakShortWord(s, prefix, words, i, 2u64, kind, step))
+}
+
+private inline fun slhKeccak3Core(
+  s: &mut Array<Secret<U64>, 100>, prefix: &Array<Secret<U64>, 32>,
+  words: U64, kind: U64, step: U64
+) {
+  val (v0, scalar0) = slhKeccak3Input(s, prefix, words, 0u64, kind, step)
+  var a0 = v0
+  var as0 = scalar0
+  val (v1, scalar1) = slhKeccak3Input(s, prefix, words, 1u64, kind, step)
+  var a1 = v1
+  var as1 = scalar1
+  val (v2, scalar2) = slhKeccak3Input(s, prefix, words, 2u64, kind, step)
+  var a2 = v2
+  var as2 = scalar2
+  val (v3, scalar3) = slhKeccak3Input(s, prefix, words, 3u64, kind, step)
+  var a3 = v3
+  var as3 = scalar3
+  val (v4, scalar4) = slhKeccak3Input(s, prefix, words, 4u64, kind, step)
+  var a4 = v4
+  var as4 = scalar4
+  val (v5, scalar5) = slhKeccak3Input(s, prefix, words, 5u64, kind, step)
+  var a5 = v5
+  var as5 = scalar5
+  val (v6, scalar6) = slhKeccak3Input(s, prefix, words, 6u64, kind, step)
+  var a6 = v6
+  var as6 = scalar6
+  val (v7, scalar7) = slhKeccak3Input(s, prefix, words, 7u64, kind, step)
+  var a7 = v7
+  var as7 = scalar7
+  val (v8, scalar8) = slhKeccak3Input(s, prefix, words, 8u64, kind, step)
+  var a8 = v8
+  var as8 = scalar8
+  val (v9, scalar9) = slhKeccak3Input(s, prefix, words, 9u64, kind, step)
+  var a9 = v9
+  var as9 = scalar9
+  val (v10, scalar10) = slhKeccak3Input(s, prefix, words, 10u64, kind, step)
+  var a10 = v10
+  var as10 = scalar10
+  val (v11, scalar11) = slhKeccak3Input(s, prefix, words, 11u64, kind, step)
+  var a11 = v11
+  var as11 = scalar11
+  val (v12, scalar12) = slhKeccak3Input(s, prefix, words, 12u64, kind, step)
+  var a12 = v12
+  var as12 = scalar12
+  val (v13, scalar13) = slhKeccak3Input(s, prefix, words, 13u64, kind, step)
+  var a13 = v13
+  var as13 = scalar13
+  val (v14, scalar14) = slhKeccak3Input(s, prefix, words, 14u64, kind, step)
+  var a14 = v14
+  var as14 = scalar14
+  val (v15, scalar15) = slhKeccak3Input(s, prefix, words, 15u64, kind, step)
+  var a15 = v15
+  var as15 = scalar15
+  val (v16, scalar16) = slhKeccak3Input(s, prefix, words, 16u64, kind, step)
+  var a16 = v16
+  var as16 = scalar16
+  val (v17, scalar17) = slhKeccak3Input(s, prefix, words, 17u64, kind, step)
+  var a17 = v17
+  var as17 = scalar17
+  val (v18, scalar18) = slhKeccak3Input(s, prefix, words, 18u64, kind, step)
+  var a18 = v18
+  var as18 = scalar18
+  val (v19, scalar19) = slhKeccak3Input(s, prefix, words, 19u64, kind, step)
+  var a19 = v19
+  var as19 = scalar19
+  val (v20, scalar20) = slhKeccak3Input(s, prefix, words, 20u64, kind, step)
+  var a20 = v20
+  var as20 = scalar20
+  val (v21, scalar21) = slhKeccak3Input(s, prefix, words, 21u64, kind, step)
+  var a21 = v21
+  var as21 = scalar21
+  val (v22, scalar22) = slhKeccak3Input(s, prefix, words, 22u64, kind, step)
+  var a22 = v22
+  var as22 = scalar22
+  val (v23, scalar23) = slhKeccak3Input(s, prefix, words, 23u64, kind, step)
+  var a23 = v23
+  var as23 = scalar23
+  val (v24, scalar24) = slhKeccak3Input(s, prefix, words, 24u64, kind, step)
+  var a24 = v24
+  var as24 = scalar24
+  for (r in 0u32 until 24u32) {
+    // Theta.
+    val c0 = eor3(a0, a5, eor3(a10, a15, a20))
+    val cs0 = as0 ^ as5 ^ as10 ^ as15 ^ as20
+    val c1 = eor3(a1, a6, eor3(a11, a16, a21))
+    val cs1 = as1 ^ as6 ^ as11 ^ as16 ^ as21
+    val c2 = eor3(a2, a7, eor3(a12, a17, a22))
+    val cs2 = as2 ^ as7 ^ as12 ^ as17 ^ as22
+    val c3 = eor3(a3, a8, eor3(a13, a18, a23))
+    val cs3 = as3 ^ as8 ^ as13 ^ as18 ^ as23
+    val c4 = eor3(a4, a9, eor3(a14, a19, a24))
+    val cs4 = as4 ^ as9 ^ as14 ^ as19 ^ as24
+    val d0 = rax1(c4, c1)
+    val ds0 = cs4 ^ rotl(cs1, 1)
+    val d1 = rax1(c0, c2)
+    val ds1 = cs0 ^ rotl(cs2, 1)
+    val d2 = rax1(c1, c3)
+    val ds2 = cs1 ^ rotl(cs3, 1)
+    val d3 = rax1(c2, c4)
+    val ds3 = cs2 ^ rotl(cs4, 1)
+    val d4 = rax1(c3, c0)
+    val ds4 = cs3 ^ rotl(cs0, 1)
+
+    // Rho and pi.
+    val b0 = a0 ^ d0
+    val bs0 = as0 ^ ds0
+    val b1 = xar(a6, d1, 20)
+    val bs1 = rotl(as6 ^ ds1, 44)
+    val b2 = xar(a12, d2, 21)
+    val bs2 = rotl(as12 ^ ds2, 43)
+    val b3 = xar(a18, d3, 43)
+    val bs3 = rotl(as18 ^ ds3, 21)
+    val b4 = xar(a24, d4, 50)
+    val bs4 = rotl(as24 ^ ds4, 14)
+    val b5 = xar(a3, d3, 36)
+    val bs5 = rotl(as3 ^ ds3, 28)
+    val b6 = xar(a9, d4, 44)
+    val bs6 = rotl(as9 ^ ds4, 20)
+    val b7 = xar(a10, d0, 61)
+    val bs7 = rotl(as10 ^ ds0, 3)
+    val b8 = xar(a16, d1, 19)
+    val bs8 = rotl(as16 ^ ds1, 45)
+    val b9 = xar(a22, d2, 3)
+    val bs9 = rotl(as22 ^ ds2, 61)
+    val b10 = xar(a1, d1, 63)
+    val bs10 = rotl(as1 ^ ds1, 1)
+    val b11 = xar(a7, d2, 58)
+    val bs11 = rotl(as7 ^ ds2, 6)
+    val b12 = xar(a13, d3, 39)
+    val bs12 = rotl(as13 ^ ds3, 25)
+    val b13 = xar(a19, d4, 56)
+    val bs13 = rotl(as19 ^ ds4, 8)
+    val b14 = xar(a20, d0, 46)
+    val bs14 = rotl(as20 ^ ds0, 18)
+    val b15 = xar(a4, d4, 37)
+    val bs15 = rotl(as4 ^ ds4, 27)
+    val b16 = xar(a5, d0, 28)
+    val bs16 = rotl(as5 ^ ds0, 36)
+    val b17 = xar(a11, d1, 54)
+    val bs17 = rotl(as11 ^ ds1, 10)
+    val b18 = xar(a17, d2, 49)
+    val bs18 = rotl(as17 ^ ds2, 15)
+    val b19 = xar(a23, d3, 8)
+    val bs19 = rotl(as23 ^ ds3, 56)
+    val b20 = xar(a2, d2, 2)
+    val bs20 = rotl(as2 ^ ds2, 62)
+    val b21 = xar(a8, d3, 9)
+    val bs21 = rotl(as8 ^ ds3, 55)
+    val b22 = xar(a14, d4, 25)
+    val bs22 = rotl(as14 ^ ds4, 39)
+    val b23 = xar(a15, d0, 23)
+    val bs23 = rotl(as15 ^ ds0, 41)
+    val b24 = xar(a21, d1, 62)
+    val bs24 = rotl(as21 ^ ds1, 2)
+
+    // Chi and iota.
+    a0 = bcax(b0, b2, b1) ^ Vec<U64, 2>.splat(SLH_KECCAK_RC[r])
+    as0 = bs0 ^ (bs2 & ~bs1) ^ SLH_KECCAK_RC[r]
+    a1 = bcax(b1, b3, b2)
+    as1 = bs1 ^ (bs3 & ~bs2)
+    a2 = bcax(b2, b4, b3)
+    as2 = bs2 ^ (bs4 & ~bs3)
+    a3 = bcax(b3, b0, b4)
+    as3 = bs3 ^ (bs0 & ~bs4)
+    a4 = bcax(b4, b1, b0)
+    as4 = bs4 ^ (bs1 & ~bs0)
+    a5 = bcax(b5, b7, b6)
+    as5 = bs5 ^ (bs7 & ~bs6)
+    a6 = bcax(b6, b8, b7)
+    as6 = bs6 ^ (bs8 & ~bs7)
+    a7 = bcax(b7, b9, b8)
+    as7 = bs7 ^ (bs9 & ~bs8)
+    a8 = bcax(b8, b5, b9)
+    as8 = bs8 ^ (bs5 & ~bs9)
+    a9 = bcax(b9, b6, b5)
+    as9 = bs9 ^ (bs6 & ~bs5)
+    a10 = bcax(b10, b12, b11)
+    as10 = bs10 ^ (bs12 & ~bs11)
+    a11 = bcax(b11, b13, b12)
+    as11 = bs11 ^ (bs13 & ~bs12)
+    a12 = bcax(b12, b14, b13)
+    as12 = bs12 ^ (bs14 & ~bs13)
+    a13 = bcax(b13, b10, b14)
+    as13 = bs13 ^ (bs10 & ~bs14)
+    a14 = bcax(b14, b11, b10)
+    as14 = bs14 ^ (bs11 & ~bs10)
+    a15 = bcax(b15, b17, b16)
+    as15 = bs15 ^ (bs17 & ~bs16)
+    a16 = bcax(b16, b18, b17)
+    as16 = bs16 ^ (bs18 & ~bs17)
+    a17 = bcax(b17, b19, b18)
+    as17 = bs17 ^ (bs19 & ~bs18)
+    a18 = bcax(b18, b15, b19)
+    as18 = bs18 ^ (bs15 & ~bs19)
+    a19 = bcax(b19, b16, b15)
+    as19 = bs19 ^ (bs16 & ~bs15)
+    a20 = bcax(b20, b22, b21)
+    as20 = bs20 ^ (bs22 & ~bs21)
+    a21 = bcax(b21, b23, b22)
+    as21 = bs21 ^ (bs23 & ~bs22)
+    a22 = bcax(b22, b24, b23)
+    as22 = bs22 ^ (bs24 & ~bs23)
+    a23 = bcax(b23, b20, b24)
+    as23 = bs23 ^ (bs20 & ~bs24)
+    a24 = bcax(b24, b21, b20)
+    as24 = bs24 ^ (bs21 & ~bs20)
+  }
+  a0.store(s, 0)
+  s[2] = as0
+  a1.store(s, 4)
+  s[6] = as1
+  a2.store(s, 8)
+  s[10] = as2
+  a3.store(s, 12)
+  s[14] = as3
+  if (words == 0u64) {
+    a4.store(s, 16)
+    s[18] = as4
+    a5.store(s, 20)
+    s[22] = as5
+    a6.store(s, 24)
+    s[26] = as6
+    a7.store(s, 28)
+    s[30] = as7
+    a8.store(s, 32)
+    s[34] = as8
+    a9.store(s, 36)
+    s[38] = as9
+    a10.store(s, 40)
+    s[42] = as10
+    a11.store(s, 44)
+    s[46] = as11
+    a12.store(s, 48)
+    s[50] = as12
+    a13.store(s, 52)
+    s[54] = as13
+    a14.store(s, 56)
+    s[58] = as14
+    a15.store(s, 60)
+    s[62] = as15
+    a16.store(s, 64)
+    s[66] = as16
+    a17.store(s, 68)
+    s[70] = as17
+    a18.store(s, 72)
+    s[74] = as18
+    a19.store(s, 76)
+    s[78] = as19
+    a20.store(s, 80)
+    s[82] = as20
+    a21.store(s, 84)
+    s[86] = as21
+    a22.store(s, 88)
+    s[90] = as22
+    a23.store(s, 92)
+    s[94] = as23
+    a24.store(s, 96)
+    s[98] = as24
+  }
+}
+
+fun slhKeccak3(s: &mut Array<Secret<U64>, 100>) {
+  val empty: Array<Secret<U64>, 32> = [0u64; 32]
+  slhKeccak3Core(s, empty, 0u64, 0u64, 0u64)
+}
+
+fun slhKeccakShort3(
+  s: &mut Array<Secret<U64>, 100>, prefix: &Array<Secret<U64>, 32>,
+  words: U64, kind: U64, step: U64
+) {
+  if (words == 2u64) { slhKeccak3Core(s, prefix, 2u64, kind, step) }
+  else if (words == 3u64) { slhKeccak3Core(s, prefix, 3u64, kind, step) }
+  else { slhKeccak3Core(s, prefix, 4u64, kind, step) }
+}
+
+// Fable's interleaved Keccak for three states in consecutive lanes. Rate
+// inputs start with a zero capacity and only the first four output words
+// are consumed. Sponge updates use the full permutation.
+module SlhM5Keccak3(RATE: Bool) {
+  fun permute(s: &mut Array<Secret<U64>, 75>) {
+    var a0 = Vec<U64, 2>.load(s, 0)
+    var as0 = s[2]
+    var a1 = Vec<U64, 2>.load(s, 3)
+    var as1 = s[5]
+    var a2 = Vec<U64, 2>.load(s, 6)
+    var as2 = s[8]
+    var a3 = Vec<U64, 2>.load(s, 9)
+    var as3 = s[11]
+    var a4 = Vec<U64, 2>.load(s, 12)
+    var as4 = s[14]
+    var a5 = Vec<U64, 2>.load(s, 15)
+    var as5 = s[17]
+    var a6 = Vec<U64, 2>.load(s, 18)
+    var as6 = s[20]
+    var a7 = Vec<U64, 2>.load(s, 21)
+    var as7 = s[23]
+    var a8 = Vec<U64, 2>.load(s, 24)
+    var as8 = s[26]
+    var a9 = Vec<U64, 2>.load(s, 27)
+    var as9 = s[29]
+    var a10 = Vec<U64, 2>.load(s, 30)
+    var as10 = s[32]
+    var a11 = Vec<U64, 2>.load(s, 33)
+    var as11 = s[35]
+    var a12 = Vec<U64, 2>.load(s, 36)
+    var as12 = s[38]
+    var a13 = Vec<U64, 2>.load(s, 39)
+    var as13 = s[41]
+    var a14 = Vec<U64, 2>.load(s, 42)
+    var as14 = s[44]
+    var a15 = Vec<U64, 2>.load(s, 45)
+    var as15 = s[47]
+    var a16 = Vec<U64, 2>.load(s, 48)
+    var as16 = s[50]
+    var a17 = if (RATE) { Vec<U64, 2>.splat(0) } else { Vec<U64, 2>.load(s, 51) }
+    var as17 = if (RATE) { 0u64 } else { s[53] }
+    var a18 = if (RATE) { Vec<U64, 2>.splat(0) } else { Vec<U64, 2>.load(s, 54) }
+    var as18 = if (RATE) { 0u64 } else { s[56] }
+    var a19 = if (RATE) { Vec<U64, 2>.splat(0) } else { Vec<U64, 2>.load(s, 57) }
+    var as19 = if (RATE) { 0u64 } else { s[59] }
+    var a20 = if (RATE) { Vec<U64, 2>.splat(0) } else { Vec<U64, 2>.load(s, 60) }
+    var as20 = if (RATE) { 0u64 } else { s[62] }
+    var a21 = if (RATE) { Vec<U64, 2>.splat(0) } else { Vec<U64, 2>.load(s, 63) }
+    var as21 = if (RATE) { 0u64 } else { s[65] }
+    var a22 = if (RATE) { Vec<U64, 2>.splat(0) } else { Vec<U64, 2>.load(s, 66) }
+    var as22 = if (RATE) { 0u64 } else { s[68] }
+    var a23 = if (RATE) { Vec<U64, 2>.splat(0) } else { Vec<U64, 2>.load(s, 69) }
+    var as23 = if (RATE) { 0u64 } else { s[71] }
+    var a24 = if (RATE) { Vec<U64, 2>.splat(0) } else { Vec<U64, 2>.load(s, 72) }
+    var as24 = if (RATE) { 0u64 } else { s[74] }
+    if (RATE) {
+      // Theta, rho and pi, chi and iota on the vector pair, then on the scalar state.
+      val c0 = eor3(a0, a5, (a10 ^ a15))
+      val c1 = eor3(a1, a6, (a11 ^ a16))
+      val c2 = eor3(a2, a7, a12)
+      val c3 = eor3(a3, a8, a13)
+      val c4 = eor3(a4, a9, a14)
+      val d0 = rax1(c4, c1)
+      val d1 = rax1(c0, c2)
+      val d2 = rax1(c1, c3)
+      val d3 = rax1(c2, c4)
+      val d4 = rax1(c3, c0)
+      val b0 = a0 ^ d0
+      val b1 = xar(a6, d1, 20)
+      val b2 = xar(a12, d2, 21)
+      val b3 = rotr(d3, 43)
+      val b4 = rotr(d4, 50)
+      val b5 = xar(a3, d3, 36)
+      val b6 = xar(a9, d4, 44)
+      val b7 = xar(a10, d0, 61)
+      val b8 = xar(a16, d1, 19)
+      val b9 = rotr(d2, 3)
+      val b10 = xar(a1, d1, 63)
+      val b11 = xar(a7, d2, 58)
+      val b12 = xar(a13, d3, 39)
+      val b13 = rotr(d4, 56)
+      val b14 = rotr(d0, 46)
+      val b15 = xar(a4, d4, 37)
+      val b16 = xar(a5, d0, 28)
+      val b17 = xar(a11, d1, 54)
+      val b18 = rotr(d2, 49)
+      val b19 = rotr(d3, 8)
+      val b20 = xar(a2, d2, 2)
+      val b21 = xar(a8, d3, 9)
+      val b22 = xar(a14, d4, 25)
+      val b23 = xar(a15, d0, 23)
+      val b24 = rotr(d1, 62)
+      a0 = bcax(b0, b2, b1) ^ Vec<U64, 2>.splat(SLH_KECCAK_RC[0])
+      a1 = bcax(b1, b3, b2)
+      a2 = bcax(b2, b4, b3)
+      a3 = bcax(b3, b0, b4)
+      a4 = bcax(b4, b1, b0)
+      a5 = bcax(b5, b7, b6)
+      a6 = bcax(b6, b8, b7)
+      a7 = bcax(b7, b9, b8)
+      a8 = bcax(b8, b5, b9)
+      a9 = bcax(b9, b6, b5)
+      a10 = bcax(b10, b12, b11)
+      a11 = bcax(b11, b13, b12)
+      a12 = bcax(b12, b14, b13)
+      a13 = bcax(b13, b10, b14)
+      a14 = bcax(b14, b11, b10)
+      a15 = bcax(b15, b17, b16)
+      a16 = bcax(b16, b18, b17)
+      a17 = bcax(b17, b19, b18)
+      a18 = bcax(b18, b15, b19)
+      a19 = bcax(b19, b16, b15)
+      a20 = bcax(b20, b22, b21)
+      a21 = bcax(b21, b23, b22)
+      a22 = bcax(b22, b24, b23)
+      a23 = bcax(b23, b20, b24)
+      a24 = bcax(b24, b21, b20)
+      val cs0 = as0 ^ as5 ^ as10 ^ as15
+      val cs1 = as1 ^ as6 ^ as11 ^ as16
+      val cs2 = as2 ^ as7 ^ as12
+      val cs3 = as3 ^ as8 ^ as13
+      val cs4 = as4 ^ as9 ^ as14
+      val ds0 = cs4 ^ rotl(cs1, 1)
+      val ds1 = cs0 ^ rotl(cs2, 1)
+      val ds2 = cs1 ^ rotl(cs3, 1)
+      val ds3 = cs2 ^ rotl(cs4, 1)
+      val ds4 = cs3 ^ rotl(cs0, 1)
+      val bs0 = as0 ^ ds0
+      val bs1 = rotl(as6 ^ ds1, 44)
+      val bs2 = rotl(as12 ^ ds2, 43)
+      val bs3 = rotl(ds3, 21)
+      val bs4 = rotl(ds4, 14)
+      val bs5 = rotl(as3 ^ ds3, 28)
+      val bs6 = rotl(as9 ^ ds4, 20)
+      val bs7 = rotl(as10 ^ ds0, 3)
+      val bs8 = rotl(as16 ^ ds1, 45)
+      val bs9 = rotl(ds2, 61)
+      val bs10 = rotl(as1 ^ ds1, 1)
+      val bs11 = rotl(as7 ^ ds2, 6)
+      val bs12 = rotl(as13 ^ ds3, 25)
+      val bs13 = rotl(ds4, 8)
+      val bs14 = rotl(ds0, 18)
+      val bs15 = rotl(as4 ^ ds4, 27)
+      val bs16 = rotl(as5 ^ ds0, 36)
+      val bs17 = rotl(as11 ^ ds1, 10)
+      val bs18 = rotl(ds2, 15)
+      val bs19 = rotl(ds3, 56)
+      val bs20 = rotl(as2 ^ ds2, 62)
+      val bs21 = rotl(as8 ^ ds3, 55)
+      val bs22 = rotl(as14 ^ ds4, 39)
+      val bs23 = rotl(as15 ^ ds0, 41)
+      val bs24 = rotl(ds1, 2)
+      as0 = bs0 ^ (bs2 & ~bs1) ^ SLH_KECCAK_RC[0]
+      as1 = bs1 ^ (bs3 & ~bs2)
+      as2 = bs2 ^ (bs4 & ~bs3)
+      as3 = bs3 ^ (bs0 & ~bs4)
+      as4 = bs4 ^ (bs1 & ~bs0)
+      as5 = bs5 ^ (bs7 & ~bs6)
+      as6 = bs6 ^ (bs8 & ~bs7)
+      as7 = bs7 ^ (bs9 & ~bs8)
+      as8 = bs8 ^ (bs5 & ~bs9)
+      as9 = bs9 ^ (bs6 & ~bs5)
+      as10 = bs10 ^ (bs12 & ~bs11)
+      as11 = bs11 ^ (bs13 & ~bs12)
+      as12 = bs12 ^ (bs14 & ~bs13)
+      as13 = bs13 ^ (bs10 & ~bs14)
+      as14 = bs14 ^ (bs11 & ~bs10)
+      as15 = bs15 ^ (bs17 & ~bs16)
+      as16 = bs16 ^ (bs18 & ~bs17)
+      as17 = bs17 ^ (bs19 & ~bs18)
+      as18 = bs18 ^ (bs15 & ~bs19)
+      as19 = bs19 ^ (bs16 & ~bs15)
+      as20 = bs20 ^ (bs22 & ~bs21)
+      as21 = bs21 ^ (bs23 & ~bs22)
+      as22 = bs22 ^ (bs24 & ~bs23)
+      as23 = bs23 ^ (bs20 & ~bs24)
+      as24 = bs24 ^ (bs21 & ~bs20)
+    }
+    val first = if (RATE) { 1u32 } else { 0u32 }
+    val end = if (RATE) { 23u32 } else { 24u32 }
+    for (r in first until end) {
+      // Theta, rho and pi, chi and iota on the vector pair, then on the scalar state.
+      val c0 = eor3(a0, a5, eor3(a10, a15, a20))
+      val c1 = eor3(a1, a6, eor3(a11, a16, a21))
+      val c2 = eor3(a2, a7, eor3(a12, a17, a22))
+      val c3 = eor3(a3, a8, eor3(a13, a18, a23))
+      val c4 = eor3(a4, a9, eor3(a14, a19, a24))
+      val d0 = rax1(c4, c1)
+      val d1 = rax1(c0, c2)
+      val d2 = rax1(c1, c3)
+      val d3 = rax1(c2, c4)
+      val d4 = rax1(c3, c0)
+      val b0 = a0 ^ d0
+      val b1 = xar(a6, d1, 20)
+      val b2 = xar(a12, d2, 21)
+      val b3 = xar(a18, d3, 43)
+      val b4 = xar(a24, d4, 50)
+      val b5 = xar(a3, d3, 36)
+      val b6 = xar(a9, d4, 44)
+      val b7 = xar(a10, d0, 61)
+      val b8 = xar(a16, d1, 19)
+      val b9 = xar(a22, d2, 3)
+      val b10 = xar(a1, d1, 63)
+      val b11 = xar(a7, d2, 58)
+      val b12 = xar(a13, d3, 39)
+      val b13 = xar(a19, d4, 56)
+      val b14 = xar(a20, d0, 46)
+      val b15 = xar(a4, d4, 37)
+      val b16 = xar(a5, d0, 28)
+      val b17 = xar(a11, d1, 54)
+      val b18 = xar(a17, d2, 49)
+      val b19 = xar(a23, d3, 8)
+      val b20 = xar(a2, d2, 2)
+      val b21 = xar(a8, d3, 9)
+      val b22 = xar(a14, d4, 25)
+      val b23 = xar(a15, d0, 23)
+      val b24 = xar(a21, d1, 62)
+      a0 = bcax(b0, b2, b1) ^ Vec<U64, 2>.splat(SLH_KECCAK_RC[r])
+      a1 = bcax(b1, b3, b2)
+      a2 = bcax(b2, b4, b3)
+      a3 = bcax(b3, b0, b4)
+      a4 = bcax(b4, b1, b0)
+      a5 = bcax(b5, b7, b6)
+      a6 = bcax(b6, b8, b7)
+      a7 = bcax(b7, b9, b8)
+      a8 = bcax(b8, b5, b9)
+      a9 = bcax(b9, b6, b5)
+      a10 = bcax(b10, b12, b11)
+      a11 = bcax(b11, b13, b12)
+      a12 = bcax(b12, b14, b13)
+      a13 = bcax(b13, b10, b14)
+      a14 = bcax(b14, b11, b10)
+      a15 = bcax(b15, b17, b16)
+      a16 = bcax(b16, b18, b17)
+      a17 = bcax(b17, b19, b18)
+      a18 = bcax(b18, b15, b19)
+      a19 = bcax(b19, b16, b15)
+      a20 = bcax(b20, b22, b21)
+      a21 = bcax(b21, b23, b22)
+      a22 = bcax(b22, b24, b23)
+      a23 = bcax(b23, b20, b24)
+      a24 = bcax(b24, b21, b20)
+      val cs0 = as0 ^ as5 ^ as10 ^ as15 ^ as20
+      val cs1 = as1 ^ as6 ^ as11 ^ as16 ^ as21
+      val cs2 = as2 ^ as7 ^ as12 ^ as17 ^ as22
+      val cs3 = as3 ^ as8 ^ as13 ^ as18 ^ as23
+      val cs4 = as4 ^ as9 ^ as14 ^ as19 ^ as24
+      val ds0 = cs4 ^ rotl(cs1, 1)
+      val ds1 = cs0 ^ rotl(cs2, 1)
+      val ds2 = cs1 ^ rotl(cs3, 1)
+      val ds3 = cs2 ^ rotl(cs4, 1)
+      val ds4 = cs3 ^ rotl(cs0, 1)
+      val bs0 = as0 ^ ds0
+      val bs1 = rotl(as6 ^ ds1, 44)
+      val bs2 = rotl(as12 ^ ds2, 43)
+      val bs3 = rotl(as18 ^ ds3, 21)
+      val bs4 = rotl(as24 ^ ds4, 14)
+      val bs5 = rotl(as3 ^ ds3, 28)
+      val bs6 = rotl(as9 ^ ds4, 20)
+      val bs7 = rotl(as10 ^ ds0, 3)
+      val bs8 = rotl(as16 ^ ds1, 45)
+      val bs9 = rotl(as22 ^ ds2, 61)
+      val bs10 = rotl(as1 ^ ds1, 1)
+      val bs11 = rotl(as7 ^ ds2, 6)
+      val bs12 = rotl(as13 ^ ds3, 25)
+      val bs13 = rotl(as19 ^ ds4, 8)
+      val bs14 = rotl(as20 ^ ds0, 18)
+      val bs15 = rotl(as4 ^ ds4, 27)
+      val bs16 = rotl(as5 ^ ds0, 36)
+      val bs17 = rotl(as11 ^ ds1, 10)
+      val bs18 = rotl(as17 ^ ds2, 15)
+      val bs19 = rotl(as23 ^ ds3, 56)
+      val bs20 = rotl(as2 ^ ds2, 62)
+      val bs21 = rotl(as8 ^ ds3, 55)
+      val bs22 = rotl(as14 ^ ds4, 39)
+      val bs23 = rotl(as15 ^ ds0, 41)
+      val bs24 = rotl(as21 ^ ds1, 2)
+      as0 = bs0 ^ (bs2 & ~bs1) ^ SLH_KECCAK_RC[r]
+      as1 = bs1 ^ (bs3 & ~bs2)
+      as2 = bs2 ^ (bs4 & ~bs3)
+      as3 = bs3 ^ (bs0 & ~bs4)
+      as4 = bs4 ^ (bs1 & ~bs0)
+      as5 = bs5 ^ (bs7 & ~bs6)
+      as6 = bs6 ^ (bs8 & ~bs7)
+      as7 = bs7 ^ (bs9 & ~bs8)
+      as8 = bs8 ^ (bs5 & ~bs9)
+      as9 = bs9 ^ (bs6 & ~bs5)
+      as10 = bs10 ^ (bs12 & ~bs11)
+      as11 = bs11 ^ (bs13 & ~bs12)
+      as12 = bs12 ^ (bs14 & ~bs13)
+      as13 = bs13 ^ (bs10 & ~bs14)
+      as14 = bs14 ^ (bs11 & ~bs10)
+      as15 = bs15 ^ (bs17 & ~bs16)
+      as16 = bs16 ^ (bs18 & ~bs17)
+      as17 = bs17 ^ (bs19 & ~bs18)
+      as18 = bs18 ^ (bs15 & ~bs19)
+      as19 = bs19 ^ (bs16 & ~bs15)
+      as20 = bs20 ^ (bs22 & ~bs21)
+      as21 = bs21 ^ (bs23 & ~bs22)
+      as22 = bs22 ^ (bs24 & ~bs23)
+      as23 = bs23 ^ (bs20 & ~bs24)
+      as24 = bs24 ^ (bs21 & ~bs20)
+    }
+    if (RATE) {
+      // Theta, rho and pi, chi and iota on the vector pair, then on the scalar state.
+      val c0 = eor3(a0, a5, eor3(a10, a15, a20))
+      val c1 = eor3(a1, a6, eor3(a11, a16, a21))
+      val c2 = eor3(a2, a7, eor3(a12, a17, a22))
+      val c3 = eor3(a3, a8, eor3(a13, a18, a23))
+      val c4 = eor3(a4, a9, eor3(a14, a19, a24))
+      val d0 = rax1(c4, c1)
+      val d1 = rax1(c0, c2)
+      val d2 = rax1(c1, c3)
+      val d3 = rax1(c2, c4)
+      val d4 = rax1(c3, c0)
+      val b0 = a0 ^ d0
+      val b1 = xar(a6, d1, 20)
+      val b2 = xar(a12, d2, 21)
+      val b3 = xar(a18, d3, 43)
+      val b4 = xar(a24, d4, 50)
+      a0 = bcax(b0, b2, b1) ^ Vec<U64, 2>.splat(SLH_KECCAK_RC[23])
+      a1 = bcax(b1, b3, b2)
+      a2 = bcax(b2, b4, b3)
+      a3 = bcax(b3, b0, b4)
+      val cs0 = as0 ^ as5 ^ as10 ^ as15 ^ as20
+      val cs1 = as1 ^ as6 ^ as11 ^ as16 ^ as21
+      val cs2 = as2 ^ as7 ^ as12 ^ as17 ^ as22
+      val cs3 = as3 ^ as8 ^ as13 ^ as18 ^ as23
+      val cs4 = as4 ^ as9 ^ as14 ^ as19 ^ as24
+      val ds0 = cs4 ^ rotl(cs1, 1)
+      val ds1 = cs0 ^ rotl(cs2, 1)
+      val ds2 = cs1 ^ rotl(cs3, 1)
+      val ds3 = cs2 ^ rotl(cs4, 1)
+      val ds4 = cs3 ^ rotl(cs0, 1)
+      val bs0 = as0 ^ ds0
+      val bs1 = rotl(as6 ^ ds1, 44)
+      val bs2 = rotl(as12 ^ ds2, 43)
+      val bs3 = rotl(as18 ^ ds3, 21)
+      val bs4 = rotl(as24 ^ ds4, 14)
+      as0 = bs0 ^ (bs2 & ~bs1) ^ SLH_KECCAK_RC[23]
+      as1 = bs1 ^ (bs3 & ~bs2)
+      as2 = bs2 ^ (bs4 & ~bs3)
+      as3 = bs3 ^ (bs0 & ~bs4)
+    }
+    a0.store(s, 0)
+    s[2] = as0
+    a1.store(s, 3)
+    s[5] = as1
+    a2.store(s, 6)
+    s[8] = as2
+    a3.store(s, 9)
+    s[11] = as3
+    if (!RATE) {
+      a4.store(s, 12)
+      s[14] = as4
+      a5.store(s, 15)
+      s[17] = as5
+      a6.store(s, 18)
+      s[20] = as6
+      a7.store(s, 21)
+      s[23] = as7
+      a8.store(s, 24)
+      s[26] = as8
+      a9.store(s, 27)
+      s[29] = as9
+      a10.store(s, 30)
+      s[32] = as10
+      a11.store(s, 33)
+      s[35] = as11
+      a12.store(s, 36)
+      s[38] = as12
+      a13.store(s, 39)
+      s[41] = as13
+      a14.store(s, 42)
+      s[44] = as14
+      a15.store(s, 45)
+      s[47] = as15
+      a16.store(s, 48)
+      s[50] = as16
+      a17.store(s, 51)
+      s[53] = as17
+      a18.store(s, 54)
+      s[56] = as18
+      a19.store(s, 57)
+      s[59] = as19
+      a20.store(s, 60)
+      s[62] = as20
+      a21.store(s, 63)
+      s[65] = as21
+      a22.store(s, 66)
+      s[68] = as22
+      a23.store(s, 69)
+      s[71] = as23
+      a24.store(s, 72)
+      s[74] = as24
+    }
+  }
+}
+
+instance SlhM5Keccak3Full = SlhM5Keccak3(false)
+instance SlhM5Keccak3Rate = SlhM5Keccak3(true)

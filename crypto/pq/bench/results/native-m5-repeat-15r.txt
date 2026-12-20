@@ -1,0 +1,20 @@
+ML-KEM (ratio > 1.00x = Clever faster) [15 rounds]
+Operation              | Clever      | Baseline             | OpenSSL 4.1.0 23 Oct 2026 | liboqs 0.16.0        | RustCrypto 0.3.4     | libcrux 0.0.11
+ML-KEM-768 KeyGen      |     4.94 us |     5.26 us ( 1.06x) |    24.33 us ( 4.93x) |    10.06 us ( 2.04x) |    26.07 us ( 5.28x) |    10.17 us ( 2.06x) | paired baseline/candidate 1.0684x
+ML-KEM-768 Encaps      |     5.51 us |     5.67 us ( 1.03x) |    15.67 us ( 2.84x) |    11.84 us ( 2.15x) |    26.59 us ( 4.82x) |     7.91 us ( 1.43x) | paired baseline/candidate 1.0361x
+ML-KEM-768 Decaps      |     6.23 us |     6.53 us ( 1.05x) |    24.28 us ( 3.90x) |    14.01 us ( 2.25x) |    36.31 us ( 5.83x) |     8.45 us ( 1.36x) | paired baseline/candidate 1.0316x
+ML-KEM-1024 KeyGen     |     7.73 us |     7.73 us ( 1.00x) |    34.38 us ( 4.45x) |    14.95 us ( 1.93x) |    36.82 us ( 4.76x) |    13.78 us ( 1.78x) | paired baseline/candidate 1.0083x
+ML-KEM-1024 Encaps     |     8.63 us |     8.62 us ( 1.00x) |    20.96 us ( 2.43x) |    16.90 us ( 1.96x) |    38.74 us ( 4.49x) |    11.08 us ( 1.28x) | paired baseline/candidate 1.0098x
+ML-KEM-1024 Decaps     |     9.85 us |    10.37 us ( 1.05x) |    32.97 us ( 3.35x) |    20.37 us ( 2.07x) |    51.50 us ( 5.23x) |    12.07 us ( 1.22x) | paired baseline/candidate 1.0195x
+
+ML-DSA (ratio > 1.00x = Clever faster, 64 deterministic messages) [15 rounds]
+Operation              | Clever      | Baseline             | OpenSSL 4.1.0 23 Oct 2026 | liboqs 0.16.0        | RustCrypto 0.1.2
+ML-DSA-44 KeyGen       |    11.36 us |    12.95 us ( 1.14x) |    38.15 us ( 3.36x) |    23.38 us ( 2.06x) |    79.91 us ( 7.04x) | paired baseline/candidate 1.1408x
+ML-DSA-44 Sign         |    41.95 us |    42.99 us ( 1.02x) |   217.36 us ( 5.18x) |    60.13 us ( 1.43x) |   302.59 us ( 7.21x) | paired baseline/candidate 1.0112x
+ML-DSA-44 Verify       |    12.07 us |    12.11 us ( 1.00x) |    44.09 us ( 3.65x) |    23.09 us ( 1.91x) |    56.32 us ( 4.67x) | paired baseline/candidate 1.0125x
+ML-DSA-65 KeyGen       |    18.84 us |    29.17 us ( 1.55x) |    72.92 us ( 3.87x) |    41.11 us ( 2.18x) |   133.74 us ( 7.10x) | paired baseline/candidate 1.5523x
+ML-DSA-65 Sign         |    63.59 us |    64.35 us ( 1.01x) |   335.09 us ( 5.27x) |    93.02 us ( 1.46x) |   483.54 us ( 7.60x) | paired baseline/candidate 1.0089x
+ML-DSA-65 Verify       |    18.34 us |    18.26 us ( 1.00x) |    62.77 us ( 3.42x) |    39.61 us ( 2.16x) |    83.68 us ( 4.56x) | paired baseline/candidate 1.0008x
+ML-DSA-87 KeyGen       |    29.53 us |    32.49 us ( 1.10x) |    97.04 us ( 3.29x) |    69.85 us ( 2.37x) |   184.66 us ( 6.25x) | paired baseline/candidate 1.1098x
+ML-DSA-87 Sign         |    77.44 us |    77.95 us ( 1.01x) |   371.77 us ( 4.80x) |   123.52 us ( 1.60x) |   511.89 us ( 6.61x) | paired baseline/candidate 1.0143x
+ML-DSA-87 Verify       |    30.04 us |    29.70 us ( 0.99x) |   100.68 us ( 3.35x) |    67.86 us ( 2.26x) |   130.71 us ( 4.35x) | paired baseline/candidate 0.9976x

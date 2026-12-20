@@ -1,0 +1,19 @@
+# M5 Max, Wave 3 unified distribution, 20 paired rounds per configuration.
+# fastslhdsa 0.1.0 (sha3), 20 paired rounds, 4 distinct verified messages. All times in ms.
+# init includes allocation, pool startup, key validation and cache build. Bytes exclude OS thread stacks.
+# first is the first preflight sign; warm timings follow the full byte-for-byte preflight.
+# ratio is median(paired fast/Clever); CI is the paired percentile bootstrap 95% interval (>=20 rounds).
+set T L clever_bytes clever_init_ms clever_first_ms clever_median_ms clever_min_ms clever_p95_ms fast_bytes fast_init_ms fast_first_ms fast_median_ms fast_min_ms fast_p95_ms ratio ci_low ci_high
+sha2_128f 8 0 25856 0.307 0.612 0.544 0.530 0.623 4351 0.197 0.529 0.516 0.489 0.543 0.918 0.905 0.950
+sha2_128f 8 1 26112 0.331 0.633 0.558 0.544 0.618 4607 0.311 0.581 0.539 0.517 0.604 0.954 0.942 0.969
+sha2_128f 8 2 32384 0.589 0.543 0.540 0.522 0.583 11007 0.571 0.550 0.530 0.512 0.601 0.983 0.973 0.999
+sha2_192f 4 0 49408 0.231 2.204 2.234 2.134 2.386 5503 0.196 2.304 2.304 2.249 2.524 1.031 0.988 1.059
+sha2_192f 8 0 49408 0.261 1.108 1.105 1.055 1.220 5503 0.260 1.168 1.097 1.056 1.203 1.001 0.973 1.008
+sha2_192f 8 1 49792 0.426 1.166 1.094 1.035 1.149 5887 0.408 1.121 1.110 1.078 1.180 1.033 0.992 1.048
+sha2_192f 8 2 62336 0.812 1.074 1.115 1.071 1.213 18559 0.771 1.193 1.125 1.050 1.174 1.001 0.982 1.017
+sha2_192f 16 0 49408 0.353 0.765 0.764 0.674 0.838 5503 0.317 0.707 0.706 0.662 0.902 0.937 0.892 0.977
+sha2_192f 16 1 49792 0.507 0.707 0.734 0.646 0.848 5887 0.481 0.713 0.708 0.643 0.880 0.964 0.920 1.016
+sha2_192f 16 2 62336 0.664 0.744 0.748 0.692 0.951 18559 0.771 0.692 0.699 0.660 0.753 0.914 0.892 0.973
+sha2_256f 16 1 69888 1.052 1.399 1.317 1.230 1.546 7167 1.145 1.476 1.441 1.354 1.488 1.066 1.041 1.102
+sha2_128f 16 2 32384 0.736 0.497 0.462 0.390 0.560 11007 0.586 0.377 0.368 0.320 0.441 0.796 0.780 0.916
+sha2_128s 16 2 8713984 748.125 6.303 7.135 6.186 7.986 548479 1065.624 10.152 8.532 7.258 9.745 1.212 1.108 1.231

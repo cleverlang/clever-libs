@@ -1,0 +1,785 @@
+package pq
+
+// Interleave two vector Keccak states and one scalar state. The M5
+// three-leaf WOTS+ batches use this fused chain and T_len schedule.
+
+inline fun fkShakeAdrs0(layer: U32): U64 = byteSwap(layer).toU64()
+inline fun fkShakeAdrs1(tree: U64): U64 = byteSwap(tree)
+inline fun fkShakeAdrs2(kind: U32, keyPair: U32): U64 =
+  byteSwap(kind).toU64() | (byteSwap(keyPair).toU64() << 32)
+inline fun fkShakeAdrs3(chain: U32, hash: U32): U64 =
+  byteSwap(chain).toU64() | (byteSwap(hash).toU64() << 32)
+
+// All ones once iteration `it` has reached the secret start `start` (both at most 15).
+inline fun fkShakeHoldMask(start: Secret<U32>, it: U32): Secret<U64> =
+  ((it.toU64() -% start.toU64()) >> 63) -% 1u64
+
+const FK_SHAKE_NO_HOLD: Array<Secret<U32>, 3> = [0u32; 3]
+
+// Digests of N bytes (16, 24 or 32). Node slots are 32 bytes wide for every N; a digest is
+// the first N bytes of its slot, and the kernels write zeros above it.
+module FkShake(N: U64, SCALAR: Bool) {
+  const W: U64 = N / 8                          // lanes of a digest and of PK.seed
+  const LEN: U64 = 2 * N + 3                    // WOTS+ chains per leaf (w = 16)
+  const SEL: U64 = N * LEN                      // one captured chain value per chain
+  const MP: U64 = W + 4                         // first message lane
+  const PADF: U64 = 2 * W + 4                   // the lane after an N-byte message
+
+  // A chain of tweakable hashes for three streams, in registers from the first input to
+  // the last digest.
+  //
+  //   prf     the first iteration hashes SK.seed under type kindPrf (PRF, hash word hash0[s]);
+  //           otherwise slot s of `nodes` is the starting value.
+  //   steps   iterations of F under type kindF that follow. Iteration j (from 0) of stream s
+  //           uses the hash word hash0[s] + j * inc: inc = 1 for a WOTS+ chain (hash address),
+  //           inc = 0 for a FORS leaf (tree index).
+  //   chains  the chain address (WOTS+) or tree height (FORS) word of each stream.
+  // Slot s of `nodes` receives the last digest.
+  //
+  // Capture (with prf): when captureLane < 3, `sel` receives the value of that stream after
+  // `digit` F steps (0 = the PRF output), chosen by constant-time selects; `digit` must be
+  // at most `steps`. captureLane >= 3 leaves `sel` alone.
+  fun chains3(
+    nodes: &mut Array<Secret<U8>, 96>, sel: &mut Array<Secret<U8>, 32>,
+    pkSeed: &Array<Secret<U8>, 32>, skSeed: &Array<Secret<U8>, 32>,
+    layer: U32, tree: U64, kindPrf: U32, kindF: U32,
+    keyPairs: &Array<U32, 3>, chains: &Array<U32, 3>, hash0: &Array<U32, 3>,
+    prf: Bool, steps: U32, inc: U32, captureLane: U64, digit: Secret<U32>,
+    hold: Bool, starts: &Array<Secret<U32>, 3>
+  ) {
+    val zeroV: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0)
+    val zeroS: Secret<U64> = 0u64
+    var seedV: Array<Secret<Vec<U64, 2>>, 4> = [Vec<U64, 2>.splat(0); 4]
+    var seedS: Array<Secret<U64>, 4> = [0u64; 4]
+    var mV: Array<Secret<Vec<U64, 2>>, 4> = [Vec<U64, 2>.splat(0); 4]
+    var mS: Array<Secret<U64>, 4> = [0u64; 4]
+    var saved: Array<Secret<U64>, 4> = [0u64; 4]
+    for (i in 0u64 until W) {
+      val p = pkSeed.loadLe64(8 * i)
+      seedV[i] = Vec<U64, 2>.splat(p)
+      seedS[i] = p
+      if (prf) {
+        val k = skSeed.loadLe64(8 * i)
+        mV[i] = Vec<U64, 2>.splat(k)
+        mS[i] = k
+      } else {
+        mV[i] = Vec<U64, 2>(nodes.loadLe64(8 * i), nodes.loadLe64(32 + 8 * i))
+        mS[i] = nodes.loadLe64(64 + 8 * i)
+      }
+    }
+    val ad0V: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(fkShakeAdrs0(layer))
+    val ad0S: Secret<U64> = fkShakeAdrs0(layer)
+    val ad1V: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(fkShakeAdrs1(tree))
+    val ad1S: Secret<U64> = fkShakeAdrs1(tree)
+    val ad2pV: Secret<Vec<U64, 2>> =
+      Vec<U64, 2>(fkShakeAdrs2(kindPrf, keyPairs[0]), fkShakeAdrs2(kindPrf, keyPairs[1]))
+    val ad2pS: Secret<U64> = fkShakeAdrs2(kindPrf, keyPairs[2])
+    val ad2fV: Secret<Vec<U64, 2>> =
+      Vec<U64, 2>(fkShakeAdrs2(kindF, keyPairs[0]), fkShakeAdrs2(kindF, keyPairs[1]))
+    val ad2fS: Secret<U64> = fkShakeAdrs2(kindF, keyPairs[2])
+    val padV: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0x1fu64)
+    val endV: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0x8000000000000000u64)
+    var a0 = zeroV
+    var as0 = zeroS
+    var a1 = zeroV
+    var as1 = zeroS
+    var a2 = zeroV
+    var as2 = zeroS
+    var a3 = zeroV
+    var as3 = zeroS
+    var a4 = zeroV
+    var as4 = zeroS
+    var a5 = zeroV
+    var as5 = zeroS
+    var a6 = zeroV
+    var as6 = zeroS
+    var a7 = zeroV
+    var as7 = zeroS
+    var a8 = zeroV
+    var as8 = zeroS
+    var a9 = zeroV
+    var as9 = zeroS
+    var a10 = zeroV
+    var as10 = zeroS
+    var a11 = zeroV
+    var as11 = zeroS
+    var a12 = zeroV
+    var as12 = zeroS
+    var a13 = zeroV
+    var as13 = zeroS
+    var a14 = zeroV
+    var as14 = zeroS
+    var a15 = zeroV
+    var as15 = zeroS
+    var a16 = zeroV
+    var as16 = zeroS
+    var a17 = zeroV
+    var as17 = zeroS
+    var a18 = zeroV
+    var as18 = zeroS
+    var a19 = zeroV
+    var as19 = zeroS
+    var a20 = zeroV
+    var as20 = zeroS
+    var a21 = zeroV
+    var as21 = zeroS
+    var a22 = zeroV
+    var as22 = zeroS
+    var a23 = zeroV
+    var as23 = zeroS
+    var a24 = zeroV
+    var as24 = zeroS
+    val first = if (prf) { 1u32 } else { 0u32 }
+    for (it in 0u32 until steps +% first) {
+      val isPrf = prf && it == 0u32
+      val off = if (isPrf) { 0u32 } else { (it -% first) *% inc }
+      var inV: Array<Secret<Vec<U64, 2>>, 17> = [Vec<U64, 2>.splat(0); 17]
+      var inS: Array<Secret<U64>, 17> = [0u64; 17]
+      for (i in 0u64 until W) {
+        inV[i] = seedV[i]
+        inS[i] = seedS[i]
+        inV[MP + i] = mV[i]
+        inS[MP + i] = mS[i]
+      }
+      inV[W] = ad0V
+      inS[W] = ad0S
+      inV[W + 1] = ad1V
+      inS[W + 1] = ad1S
+      inV[W + 2] = if (isPrf) { ad2pV } else { ad2fV }
+      inS[W + 2] = if (isPrf) { ad2pS } else { ad2fS }
+      inV[W + 3] = Vec<U64, 2>(fkShakeAdrs3(chains[0], hash0[0] +% off),
+        fkShakeAdrs3(chains[1], hash0[1] +% off))
+      inS[W + 3] = fkShakeAdrs3(chains[2], hash0[2] +% off)
+      inV[PADF] = padV
+      inS[PADF] = 0x1fu64
+      inV[16] = endV
+      inS[16] = 0x8000000000000000u64
+      a0 = inV[0]
+      as0 = inS[0]
+      a1 = inV[1]
+      as1 = inS[1]
+      a2 = inV[2]
+      as2 = inS[2]
+      a3 = inV[3]
+      as3 = inS[3]
+      a4 = inV[4]
+      as4 = inS[4]
+      a5 = inV[5]
+      as5 = inS[5]
+      a6 = inV[6]
+      as6 = inS[6]
+      a7 = inV[7]
+      as7 = inS[7]
+      a8 = inV[8]
+      as8 = inS[8]
+      a9 = inV[9]
+      as9 = inS[9]
+      a10 = inV[10]
+      as10 = inS[10]
+      a11 = inV[11]
+      as11 = inS[11]
+      a12 = inV[12]
+      as12 = inS[12]
+      a13 = inV[13]
+      as13 = inS[13]
+      a14 = inV[14]
+      as14 = inS[14]
+      a15 = inV[15]
+      as15 = inS[15]
+      a16 = inV[16]
+      as16 = inS[16]
+      // The capacity lanes 17..24 are zero at the start of each F/PRF.
+      {
+        // Theta, rho and pi, chi and iota on the vector pair, then on the scalar state.
+        val c0 = eor3(a0, a5, (a10 ^ a15))
+        val c1 = eor3(a1, a6, (a11 ^ a16))
+        val c2 = eor3(a2, a7, a12)
+        val c3 = eor3(a3, a8, a13)
+        val c4 = eor3(a4, a9, a14)
+        val d0 = rax1(c4, c1)
+        val d1 = rax1(c0, c2)
+        val d2 = rax1(c1, c3)
+        val d3 = rax1(c2, c4)
+        val d4 = rax1(c3, c0)
+        val b0 = a0 ^ d0
+        val b1 = xar(a6, d1, 20)
+        val b2 = xar(a12, d2, 21)
+        val b3 = rotr(d3, 43)
+        val b4 = rotr(d4, 50)
+        val b5 = xar(a3, d3, 36)
+        val b6 = xar(a9, d4, 44)
+        val b7 = xar(a10, d0, 61)
+        val b8 = xar(a16, d1, 19)
+        val b9 = rotr(d2, 3)
+        val b10 = xar(a1, d1, 63)
+        val b11 = xar(a7, d2, 58)
+        val b12 = xar(a13, d3, 39)
+        val b13 = rotr(d4, 56)
+        val b14 = rotr(d0, 46)
+        val b15 = xar(a4, d4, 37)
+        val b16 = xar(a5, d0, 28)
+        val b17 = xar(a11, d1, 54)
+        val b18 = rotr(d2, 49)
+        val b19 = rotr(d3, 8)
+        val b20 = xar(a2, d2, 2)
+        val b21 = xar(a8, d3, 9)
+        val b22 = xar(a14, d4, 25)
+        val b23 = xar(a15, d0, 23)
+        val b24 = rotr(d1, 62)
+        a0 = bcax(b0, b2, b1) ^ Vec<U64, 2>.splat(SLH_KECCAK_RC[0])
+        a1 = bcax(b1, b3, b2)
+        a2 = bcax(b2, b4, b3)
+        a3 = bcax(b3, b0, b4)
+        a4 = bcax(b4, b1, b0)
+        a5 = bcax(b5, b7, b6)
+        a6 = bcax(b6, b8, b7)
+        a7 = bcax(b7, b9, b8)
+        a8 = bcax(b8, b5, b9)
+        a9 = bcax(b9, b6, b5)
+        a10 = bcax(b10, b12, b11)
+        a11 = bcax(b11, b13, b12)
+        a12 = bcax(b12, b14, b13)
+        a13 = bcax(b13, b10, b14)
+        a14 = bcax(b14, b11, b10)
+        a15 = bcax(b15, b17, b16)
+        a16 = bcax(b16, b18, b17)
+        a17 = bcax(b17, b19, b18)
+        a18 = bcax(b18, b15, b19)
+        a19 = bcax(b19, b16, b15)
+        a20 = bcax(b20, b22, b21)
+        a21 = bcax(b21, b23, b22)
+        a22 = bcax(b22, b24, b23)
+        a23 = bcax(b23, b20, b24)
+        a24 = bcax(b24, b21, b20)
+        val cs0 = as0 ^ as5 ^ as10 ^ as15
+        val cs1 = as1 ^ as6 ^ as11 ^ as16
+        val cs2 = as2 ^ as7 ^ as12
+        val cs3 = as3 ^ as8 ^ as13
+        val cs4 = as4 ^ as9 ^ as14
+        val ds0 = cs4 ^ rotl(cs1, 1)
+        val ds1 = cs0 ^ rotl(cs2, 1)
+        val ds2 = cs1 ^ rotl(cs3, 1)
+        val ds3 = cs2 ^ rotl(cs4, 1)
+        val ds4 = cs3 ^ rotl(cs0, 1)
+        val bs0 = as0 ^ ds0
+        val bs1 = rotl(as6 ^ ds1, 44)
+        val bs2 = rotl(as12 ^ ds2, 43)
+        val bs3 = rotl(ds3, 21)
+        val bs4 = rotl(ds4, 14)
+        val bs5 = rotl(as3 ^ ds3, 28)
+        val bs6 = rotl(as9 ^ ds4, 20)
+        val bs7 = rotl(as10 ^ ds0, 3)
+        val bs8 = rotl(as16 ^ ds1, 45)
+        val bs9 = rotl(ds2, 61)
+        val bs10 = rotl(as1 ^ ds1, 1)
+        val bs11 = rotl(as7 ^ ds2, 6)
+        val bs12 = rotl(as13 ^ ds3, 25)
+        val bs13 = rotl(ds4, 8)
+        val bs14 = rotl(ds0, 18)
+        val bs15 = rotl(as4 ^ ds4, 27)
+        val bs16 = rotl(as5 ^ ds0, 36)
+        val bs17 = rotl(as11 ^ ds1, 10)
+        val bs18 = rotl(ds2, 15)
+        val bs19 = rotl(ds3, 56)
+        val bs20 = rotl(as2 ^ ds2, 62)
+        val bs21 = rotl(as8 ^ ds3, 55)
+        val bs22 = rotl(as14 ^ ds4, 39)
+        val bs23 = rotl(as15 ^ ds0, 41)
+        val bs24 = rotl(ds1, 2)
+        as0 = bs0 ^ (bs2 & ~bs1) ^ SLH_KECCAK_RC[0]
+        as1 = bs1 ^ (bs3 & ~bs2)
+        as2 = bs2 ^ (bs4 & ~bs3)
+        as3 = bs3 ^ (bs0 & ~bs4)
+        as4 = bs4 ^ (bs1 & ~bs0)
+        as5 = bs5 ^ (bs7 & ~bs6)
+        as6 = bs6 ^ (bs8 & ~bs7)
+        as7 = bs7 ^ (bs9 & ~bs8)
+        as8 = bs8 ^ (bs5 & ~bs9)
+        as9 = bs9 ^ (bs6 & ~bs5)
+        as10 = bs10 ^ (bs12 & ~bs11)
+        as11 = bs11 ^ (bs13 & ~bs12)
+        as12 = bs12 ^ (bs14 & ~bs13)
+        as13 = bs13 ^ (bs10 & ~bs14)
+        as14 = bs14 ^ (bs11 & ~bs10)
+        as15 = bs15 ^ (bs17 & ~bs16)
+        as16 = bs16 ^ (bs18 & ~bs17)
+        as17 = bs17 ^ (bs19 & ~bs18)
+        as18 = bs18 ^ (bs15 & ~bs19)
+        as19 = bs19 ^ (bs16 & ~bs15)
+        as20 = bs20 ^ (bs22 & ~bs21)
+        as21 = bs21 ^ (bs23 & ~bs22)
+        as22 = bs22 ^ (bs24 & ~bs23)
+        as23 = bs23 ^ (bs20 & ~bs24)
+        as24 = bs24 ^ (bs21 & ~bs20)
+      }
+      for (r in 1u32 until 23u32) {
+        // Theta, rho and pi, chi and iota on the vector pair, then on the scalar state.
+        val c0 = eor3(a0, a5, eor3(a10, a15, a20))
+        val c1 = eor3(a1, a6, eor3(a11, a16, a21))
+        val c2 = eor3(a2, a7, eor3(a12, a17, a22))
+        val c3 = eor3(a3, a8, eor3(a13, a18, a23))
+        val c4 = eor3(a4, a9, eor3(a14, a19, a24))
+        val d0 = rax1(c4, c1)
+        val d1 = rax1(c0, c2)
+        val d2 = rax1(c1, c3)
+        val d3 = rax1(c2, c4)
+        val d4 = rax1(c3, c0)
+        val b0 = a0 ^ d0
+        val b1 = xar(a6, d1, 20)
+        val b2 = xar(a12, d2, 21)
+        val b3 = xar(a18, d3, 43)
+        val b4 = xar(a24, d4, 50)
+        val b5 = xar(a3, d3, 36)
+        val b6 = xar(a9, d4, 44)
+        val b7 = xar(a10, d0, 61)
+        val b8 = xar(a16, d1, 19)
+        val b9 = xar(a22, d2, 3)
+        val b10 = xar(a1, d1, 63)
+        val b11 = xar(a7, d2, 58)
+        val b12 = xar(a13, d3, 39)
+        val b13 = xar(a19, d4, 56)
+        val b14 = xar(a20, d0, 46)
+        val b15 = xar(a4, d4, 37)
+        val b16 = xar(a5, d0, 28)
+        val b17 = xar(a11, d1, 54)
+        val b18 = xar(a17, d2, 49)
+        val b19 = xar(a23, d3, 8)
+        val b20 = xar(a2, d2, 2)
+        val b21 = xar(a8, d3, 9)
+        val b22 = xar(a14, d4, 25)
+        val b23 = xar(a15, d0, 23)
+        val b24 = xar(a21, d1, 62)
+        a0 = bcax(b0, b2, b1) ^ Vec<U64, 2>.splat(SLH_KECCAK_RC[r])
+        a1 = bcax(b1, b3, b2)
+        a2 = bcax(b2, b4, b3)
+        a3 = bcax(b3, b0, b4)
+        a4 = bcax(b4, b1, b0)
+        a5 = bcax(b5, b7, b6)
+        a6 = bcax(b6, b8, b7)
+        a7 = bcax(b7, b9, b8)
+        a8 = bcax(b8, b5, b9)
+        a9 = bcax(b9, b6, b5)
+        a10 = bcax(b10, b12, b11)
+        a11 = bcax(b11, b13, b12)
+        a12 = bcax(b12, b14, b13)
+        a13 = bcax(b13, b10, b14)
+        a14 = bcax(b14, b11, b10)
+        a15 = bcax(b15, b17, b16)
+        a16 = bcax(b16, b18, b17)
+        a17 = bcax(b17, b19, b18)
+        a18 = bcax(b18, b15, b19)
+        a19 = bcax(b19, b16, b15)
+        a20 = bcax(b20, b22, b21)
+        a21 = bcax(b21, b23, b22)
+        a22 = bcax(b22, b24, b23)
+        a23 = bcax(b23, b20, b24)
+        a24 = bcax(b24, b21, b20)
+        val cs0 = as0 ^ as5 ^ as10 ^ as15 ^ as20
+        val cs1 = as1 ^ as6 ^ as11 ^ as16 ^ as21
+        val cs2 = as2 ^ as7 ^ as12 ^ as17 ^ as22
+        val cs3 = as3 ^ as8 ^ as13 ^ as18 ^ as23
+        val cs4 = as4 ^ as9 ^ as14 ^ as19 ^ as24
+        val ds0 = cs4 ^ rotl(cs1, 1)
+        val ds1 = cs0 ^ rotl(cs2, 1)
+        val ds2 = cs1 ^ rotl(cs3, 1)
+        val ds3 = cs2 ^ rotl(cs4, 1)
+        val ds4 = cs3 ^ rotl(cs0, 1)
+        val bs0 = as0 ^ ds0
+        val bs1 = rotl(as6 ^ ds1, 44)
+        val bs2 = rotl(as12 ^ ds2, 43)
+        val bs3 = rotl(as18 ^ ds3, 21)
+        val bs4 = rotl(as24 ^ ds4, 14)
+        val bs5 = rotl(as3 ^ ds3, 28)
+        val bs6 = rotl(as9 ^ ds4, 20)
+        val bs7 = rotl(as10 ^ ds0, 3)
+        val bs8 = rotl(as16 ^ ds1, 45)
+        val bs9 = rotl(as22 ^ ds2, 61)
+        val bs10 = rotl(as1 ^ ds1, 1)
+        val bs11 = rotl(as7 ^ ds2, 6)
+        val bs12 = rotl(as13 ^ ds3, 25)
+        val bs13 = rotl(as19 ^ ds4, 8)
+        val bs14 = rotl(as20 ^ ds0, 18)
+        val bs15 = rotl(as4 ^ ds4, 27)
+        val bs16 = rotl(as5 ^ ds0, 36)
+        val bs17 = rotl(as11 ^ ds1, 10)
+        val bs18 = rotl(as17 ^ ds2, 15)
+        val bs19 = rotl(as23 ^ ds3, 56)
+        val bs20 = rotl(as2 ^ ds2, 62)
+        val bs21 = rotl(as8 ^ ds3, 55)
+        val bs22 = rotl(as14 ^ ds4, 39)
+        val bs23 = rotl(as15 ^ ds0, 41)
+        val bs24 = rotl(as21 ^ ds1, 2)
+        as0 = bs0 ^ (bs2 & ~bs1) ^ SLH_KECCAK_RC[r]
+        as1 = bs1 ^ (bs3 & ~bs2)
+        as2 = bs2 ^ (bs4 & ~bs3)
+        as3 = bs3 ^ (bs0 & ~bs4)
+        as4 = bs4 ^ (bs1 & ~bs0)
+        as5 = bs5 ^ (bs7 & ~bs6)
+        as6 = bs6 ^ (bs8 & ~bs7)
+        as7 = bs7 ^ (bs9 & ~bs8)
+        as8 = bs8 ^ (bs5 & ~bs9)
+        as9 = bs9 ^ (bs6 & ~bs5)
+        as10 = bs10 ^ (bs12 & ~bs11)
+        as11 = bs11 ^ (bs13 & ~bs12)
+        as12 = bs12 ^ (bs14 & ~bs13)
+        as13 = bs13 ^ (bs10 & ~bs14)
+        as14 = bs14 ^ (bs11 & ~bs10)
+        as15 = bs15 ^ (bs17 & ~bs16)
+        as16 = bs16 ^ (bs18 & ~bs17)
+        as17 = bs17 ^ (bs19 & ~bs18)
+        as18 = bs18 ^ (bs15 & ~bs19)
+        as19 = bs19 ^ (bs16 & ~bs15)
+        as20 = bs20 ^ (bs22 & ~bs21)
+        as21 = bs21 ^ (bs23 & ~bs22)
+        as22 = bs22 ^ (bs24 & ~bs23)
+        as23 = bs23 ^ (bs20 & ~bs24)
+        as24 = bs24 ^ (bs21 & ~bs20)
+      }
+      // Only row zero is needed for the next chain step or the final digest.
+      {
+        // Theta, rho and pi, chi and iota on the vector pair, then on the scalar state.
+        val c0 = eor3(a0, a5, eor3(a10, a15, a20))
+        val c1 = eor3(a1, a6, eor3(a11, a16, a21))
+        val c2 = eor3(a2, a7, eor3(a12, a17, a22))
+        val c3 = eor3(a3, a8, eor3(a13, a18, a23))
+        val c4 = eor3(a4, a9, eor3(a14, a19, a24))
+        val d0 = rax1(c4, c1)
+        val d1 = rax1(c0, c2)
+        val d2 = rax1(c1, c3)
+        val d3 = rax1(c2, c4)
+        val d4 = rax1(c3, c0)
+        val b0 = a0 ^ d0
+        val b1 = xar(a6, d1, 20)
+        val b2 = xar(a12, d2, 21)
+        val b3 = xar(a18, d3, 43)
+        val b4 = xar(a24, d4, 50)
+        a0 = bcax(b0, b2, b1) ^ Vec<U64, 2>.splat(SLH_KECCAK_RC[23])
+        a1 = bcax(b1, b3, b2)
+        a2 = bcax(b2, b4, b3)
+        a3 = bcax(b3, b0, b4)
+        val cs0 = as0 ^ as5 ^ as10 ^ as15 ^ as20
+        val cs1 = as1 ^ as6 ^ as11 ^ as16 ^ as21
+        val cs2 = as2 ^ as7 ^ as12 ^ as17 ^ as22
+        val cs3 = as3 ^ as8 ^ as13 ^ as18 ^ as23
+        val cs4 = as4 ^ as9 ^ as14 ^ as19 ^ as24
+        val ds0 = cs4 ^ rotl(cs1, 1)
+        val ds1 = cs0 ^ rotl(cs2, 1)
+        val ds2 = cs1 ^ rotl(cs3, 1)
+        val ds3 = cs2 ^ rotl(cs4, 1)
+        val ds4 = cs3 ^ rotl(cs0, 1)
+        val bs0 = as0 ^ ds0
+        val bs1 = rotl(as6 ^ ds1, 44)
+        val bs2 = rotl(as12 ^ ds2, 43)
+        val bs3 = rotl(as18 ^ ds3, 21)
+        val bs4 = rotl(as24 ^ ds4, 14)
+        as0 = bs0 ^ (bs2 & ~bs1) ^ SLH_KECCAK_RC[23]
+        as1 = bs1 ^ (bs3 & ~bs2)
+        as2 = bs2 ^ (bs4 & ~bs3)
+        as3 = bs3 ^ (bs0 & ~bs4)
+      }
+      if (hold) {
+        // Stream s keeps its input until iteration starts[s] (WOTS+ recovery in constant time).
+        val kV: Secret<Vec<U64, 2>> = Vec<U64, 2>(fkShakeHoldMask(starts[0], it), fkShakeHoldMask(starts[1], it))
+        val kS = fkShakeHoldMask(starts[2], it)
+        mV[0] = blend(kV, a0, mV[0])
+        mS[0] = (as0 & kS) | (mS[0] & ~kS)
+        mV[1] = blend(kV, a1, mV[1])
+        mS[1] = (as1 & kS) | (mS[1] & ~kS)
+        if (W > 2) {
+          mV[2] = blend(kV, a2, mV[2])
+          mS[2] = (as2 & kS) | (mS[2] & ~kS)
+        }
+        if (W > 3) {
+          mV[3] = blend(kV, a3, mV[3])
+          mS[3] = (as3 & kS) | (mS[3] & ~kS)
+        }
+      } else {
+        mV[0] = a0
+        mS[0] = as0
+        mV[1] = a1
+        mS[1] = as1
+        if (W > 2) {
+          mV[2] = a2
+          mS[2] = as2
+        }
+        if (W > 3) {
+          mV[3] = a3
+          mS[3] = as3
+        }
+      }
+      if (captureLane < 3) {
+        val take = digit == it
+        for (i in 0u64 until W) {
+          val v = if (captureLane == 0) { mV[i].lane(0) } else if (!SCALAR || captureLane == 1) { mV[i].lane(1) } else { mS[i] }
+          saved[i] = select(take, v, saved[i])
+        }
+      }
+    }
+    // Lanes above the digest are still zero in mV / mS, so whole slots are written.
+    for (i in 0u64 until 4) {
+      nodes.storeLe64(8 * i, mV[i].lane(0))
+      nodes.storeLe64(32 + 8 * i, mV[i].lane(1))
+      if (SCALAR) { nodes.storeLe64(64 + 8 * i, mS[i]) }
+      if (captureLane < 3) { sel.storeLe64(8 * i, saved[i]) }
+    }
+  }
+
+  // PRF and F use different types with the same FORS index. Keep each
+  // secret leaf value in the digest lanes between the two permutations.
+  fun forsLeaves(
+    nodes: &mut Array<Secret<U8>, 96>, hash: &SlhHash, seed: &Array<Secret<U8>, 32>,
+    a: &SlhAddress, first: U32
+  ) {
+    var unused: Array<Secret<U8>, 32> = [0u8; 32]
+    val keys: Array<U32, 3> = [a.keyPair; 3]
+    val heights: Array<U32, 3> = [0u32; 3]
+    val indices: Array<U32, 3> = [first, first +% 1u32, first +% 2u32]
+    chains3(nodes, unused, hash.seed, seed, a.layer, a.tree, SLH_FORS_PRF, SLH_FORS_TREE,
+      keys, heights, indices, true, 1u32, 0u32, 3u64, 0u32, false, FK_SHAKE_NO_HOLD)
+  }
+
+  // WOTS+ public keys (FIPS 205 Algorithm 6) of three consecutive leaves: out slot s =
+  // wots_pkGen for key pair first + s. Streams are leaves; all three run the same chain.
+  // Per chain one `chains3` (PRF and 15 F); the three chain ends are xored into the three
+  // T_len sponges, which are permuted together whenever a rate block fills.
+  //
+  // Capture (WOTS+ signing, Algorithm 7): when captureLane < 3, `sel` receives for every
+  // chain c the value of stream captureLane after digits[c] F steps (digits[c] <= 15).
+  fun wotsLeaves3(
+    out: &mut Array<Secret<U8>, 96>, pkSeed: &Array<Secret<U8>, 32>, skSeed: &Array<Secret<U8>, 32>,
+    layer: U32, tree: U64, first: U32,
+    sel: &mut Array<Secret<U8>, SEL>, digits: &Array<Secret<U32>, LEN>, captureLane: U64
+  ) {
+    val keyPairs: Array<U32, 3> = [first, first +% 1u32, first +% 2u32]
+    val zeros: Array<U32, 3> = [0u32; 3]
+    var t: Array<Secret<U64>, 75> = [0u64; 75]
+    for (j in 0u64 until 3) {
+      for (i in 0u64 until W) { t[3 * i + j] = pkSeed.loadLe64(8 * i) }
+      t[3 * W + j] = fkShakeAdrs0(layer)
+      t[3 * (W + 1) + j] = fkShakeAdrs1(tree)
+      t[3 * (W + 2) + j] = fkShakeAdrs2(SLH_WOTS_PK, keyPairs[j])
+    }
+    var pos = W + 4
+    for (c in 0u64 until LEN) {
+      var nodes: Array<Secret<U8>, 96> = [0u8; 96]
+      var one: Array<Secret<U8>, 32> = [0u8; 32]
+      val cc = c.truncU32()
+      val chains: Array<U32, 3> = [cc, cc, cc]
+      chains3(nodes, one, pkSeed, skSeed, layer, tree, SLH_WOTS_PRF, SLH_WOTS_HASH,
+        keyPairs, chains, zeros, true, 15u32, 1u32, captureLane, digits[c], false, FK_SHAKE_NO_HOLD)
+      if (captureLane < 3) { sel.sub(N * c, N).copyFrom(one.sub(0, N)) }
+      for (i in 0u64 until W) {
+        val slot = 3 * (pos % 17)
+        for (j in 0u64 until 3) {
+          t[slot + j] = t[slot + j] ^ nodes.loadLe64(32 * j + 8 * i)
+        }
+        pos = pos % 17 + 1
+        if (pos == 17) {
+          SlhM5Keccak3Full.permute(t)
+          pos = 0
+        }
+      }
+    }
+    val slot = 3 * (pos % 17)
+    for (j in 0u64 until 3) {
+      t[slot + j] = t[slot + j] ^ 0x1fu64
+      t[48 + j] = t[48 + j] ^ 0x8000000000000000u64
+    }
+    SlhM5Keccak3Full.permute(t)
+    for (j in 0u64 until 3) {
+      for (i in 0u64 until 4) {
+        out.storeLe64(32 * j + 8 * i, if (i < W) { t[3 * i + j] } else { 0u64 })
+      }
+    }
+  }
+
+}
+
+instance FkShakeN16 = FkShake(16, true)
+instance FkShakeN24 = FkShake(24, true)
+instance FkShakeN32 = FkShake(32, true)
+
+// `steps` F steps of three WOTS+ chains of one key pair: slot s of `nodes` holds chain
+// chains[s] at step hash0[s]. With `hold`, all 15 steps run from hash0 = 0 and slot s
+// keeps its value until step starts[s] (constant-time recovery of a private start).
+fun slhM5ShakeChains3(
+  nodes: &mut Array<Secret<U8>, 96>, hash: &SlhHash, a: &SlhAddress,
+  chains: &Array<U32, 3>, hash0: &Array<U32, 3>, steps: U32, hold: Bool, starts: &Array<Secret<U32>, 3>
+) {
+  var one: Array<Secret<U8>, 32> = [0u8; 32]
+  val keyPairs: Array<U32, 3> = [a.keyPair; 3]
+  if (hash.n == 16u64) {
+    FkShakeN16.chains3(nodes, one, hash.seed, hash.seed, a.layer, a.tree, SLH_WOTS_HASH, SLH_WOTS_HASH,
+      keyPairs, chains, hash0, false, steps, 1u32, 3u64, 0u32, hold, starts)
+  } else if (hash.n == 24u64) {
+    FkShakeN24.chains3(nodes, one, hash.seed, hash.seed, a.layer, a.tree, SLH_WOTS_HASH, SLH_WOTS_HASH,
+      keyPairs, chains, hash0, false, steps, 1u32, 3u64, 0u32, hold, starts)
+  } else if (hash.n == 32u64) {
+    FkShakeN32.chains3(nodes, one, hash.seed, hash.seed, a.layer, a.tree, SLH_WOTS_HASH, SLH_WOTS_HASH,
+      keyPairs, chains, hash0, false, steps, 1u32, 3u64, 0u32, hold, starts)
+  }
+}
+
+// WOTS+ verification chains, longest first, three at a time (see slhWotsFromSig).
+fun slhM5ShakeWotsRefill3(
+  ends: &mut Array<Secret<U8>, 2144>, sig: &Slice<Secret<U8>>, off: U64, hash: &SlhHash,
+  address: &SlhAddress, count: U64, starts: &Array<U32, 67>, jobs: &Array<U32, 67>, total: U32
+) {
+  val n = hash.n
+  if (n > 32u64) { return }
+  var cursor = 0u32
+  var steps: Array<U32, 3> = [15u32; 3]
+  var chains: Array<U32, 3> = [0u32; 3]
+  var nodes: Array<Secret<U8>, 96> = [0u8; 96]
+  for (tick in 0u64 until count) {
+    var advance = 16u32
+    for (lane in 0u64 until 3u64) {
+      if (steps[lane] == 15u32 && cursor < total && cursor < 67u32) {
+        val chain = jobs[cursor.toU64()]
+        if (chain < 67u32) {
+          chains[lane] = chain
+          steps[lane] = starts[chain.toU64()]
+          slhReadNode(nodes.sub(32u64 * lane, 32), sig, off +% chain.toU64() *% n, n)
+        }
+        cursor = cursor +% 1u32
+      }
+      if (steps[lane] < 15u32) {
+        val remaining = 15u32 -% steps[lane]
+        if (remaining < advance) { advance = remaining }
+      }
+    }
+    if (advance == 16u32) { break }
+    slhM5ShakeChains3(nodes, hash, address, chains, steps, advance, false, FK_SHAKE_NO_HOLD)
+    for (lane in 0u64 until 3u64) {
+      if (steps[lane] < 15u32) {
+        steps[lane] = steps[lane] +% advance
+        val chain = chains[lane].toU64()
+        if (steps[lane] == 15u32 && chain < 67u64) {
+          slhStoreNode(ends, chain *% n, nodes.sub(32u64 * lane, 32), n)
+        }
+      }
+    }
+  }
+}
+
+// Constant-time WOTS+ chain ends from a signature and secret digits, three chains a batch.
+fun slhM5ShakeRecover3(
+  ends: &mut Array<Secret<U8>, 2144>, sig: &Slice<Secret<U8>>, off: U64, hash: &SlhHash,
+  address: &SlhAddress, digits: &Array<Secret<U8>, 67>, count: U64
+) {
+  val n = hash.n
+  if (n > 32u64 || count > 67u64) { return }
+  val zeros: Array<U32, 3> = [0u32; 3]
+  for (group in 0u64 until (count + 2u64) / 3u64) {
+    var nodes: Array<Secret<U8>, 96> = [0u8; 96]
+    var chains: Array<U32, 3> = [0u32; 3]
+    var starts: Array<Secret<U32>, 3> = [15u32; 3]
+    for (lane in 0u64 until 3u64) {
+      val chain = 3u64 * group + lane
+      chains[lane] = chain.truncU32()
+      if (chain < count) {
+        starts[lane] = digits[chain].toU32()
+        slhReadNode(nodes.sub(32u64 * lane, 32), sig, off +% chain *% n, n)
+      }
+    }
+    slhM5ShakeChains3(nodes, hash, address, chains, zeros, 15u32, true, starts)
+    for (lane in 0u64 until 3u64) {
+      val chain = 3u64 * group + lane
+      if (chain < count) { slhStoreNode(ends, chain *% n, nodes.sub(32u64 * lane, 32), n) }
+    }
+  }
+}
+
+// Three short tweaks with one rate block each. FORS uses this with either
+// the signature leaf value or a pair of children at the current height.
+fun slhM5ShakeTweak3(
+  nodes: &mut Array<Secret<U8>, 128>, hash: &SlhHash, a: &SlhBatchAddress,
+  right: &Array<Secret<U8>, 128>, pair: Bool
+) {
+  val words = hash.n / 8u64
+  if (words < 2u64 || words > 4u64) { return }
+  var t: Array<Secret<U64>, 75> = [0u64; 75]
+  val message = words + 4u64
+  val pad = slhShakePadLane(words, pair)
+  if (pad > 16u64) { return }
+  for (lane in 0u64 until 3u64) {
+    for (i in 0u64 until words) {
+      t[3u64 * i + lane] = hash.seed.loadLe64(8u64 * i)
+      val l = 3u64 *% (message +% i) +% lane
+      val r = 3u64 *% (message +% words +% i) +% lane
+      if (l < 75u64) { t[l] = nodes.loadLe64(32u64 * lane + 8u64 * i) }
+      if (pair && r < 75u64) { t[r] = right.loadLe64(32u64 * lane + 8u64 * i) }
+    }
+    t[3u64 * words + lane] = fkShakeAdrs0(a.base.layer)
+    t[3u64 * (words + 1u64) + lane] = fkShakeAdrs1(a.base.tree)
+    t[3u64 * (words + 2u64) + lane] = fkShakeAdrs2(a.base.kind, a.keys[lane])
+    t[3u64 * (words + 3u64) + lane] = fkShakeAdrs3(a.chains[lane], a.steps[lane])
+    val padIdx = 3u64 *% pad +% lane
+    if (padIdx < 75u64) { t[padIdx] = 0x1fu64 }
+    t[48u64 + lane] = t[48u64 + lane] | 0x8000000000000000u64
+  }
+  SlhM5Keccak3Rate.permute(t)
+  for (lane in 0u64 until 3u64) {
+    for (i in 0u64 until 4u64) {
+      nodes.storeLe64(32u64 * lane + 8u64 * i, if (i < words) { t[3u64 * i + lane] } else { 0u64 })
+    }
+  }
+}
+
+fun slhM5ShakeForsTile(
+  tile: &mut Array<Secret<U8>, 1024>, hash: &SlhHash, seed: &Array<Secret<U8>, 32>,
+  a: &SlhAddress, start: U32, leaves: U64
+) {
+  if (leaves > 32u64) { return }
+  for (group in 0u64 until (leaves + 2u64) / 3u64) {
+    val first = start +% (3u64 *% group).truncU32()
+    var nodes: Array<Secret<U8>, 96> = [0u8; 96]
+    if (hash.n == 16u64) { FkShakeN16.forsLeaves(nodes, hash, seed, a, first) }
+    else if (hash.n == 24u64) { FkShakeN24.forsLeaves(nodes, hash, seed, a, first) }
+    else { FkShakeN32.forsLeaves(nodes, hash, seed, a, first) }
+    for (lane in 0u64 until 3u64) {
+      val i = 3u64 *% group +% lane
+      if (i < 32u64 && i < leaves) {
+        tile.sub(32u64 * i, 32).copyFrom(nodes.sub(32u64 * lane, 32))
+      }
+    }
+  }
+}
+
+// For a 16-parent tile the 12 leading parents use full triples and the
+// last four use the four-way kernel. An eight-parent tile has one pad lane.
+fun slhM5ShakeTreeParents(
+  tile: &mut Array<Secret<U8>, 1024>, hash: &SlhHash, a: &SlhAddress, parents: U64
+) {
+  if (parents != 8u64 && parents != 16u64) { return }
+  val triples = if (parents == 16u64) { 4u64 } else { 3u64 }
+  for (group in 0u64 until triples) {
+    val first = 3u64 * group
+    var nodes: Array<Secret<U8>, 128> = [0u8; 128]
+    var right: Array<Secret<U8>, 128> = [0u8; 128]
+    for (lane in 0u64 until 3u64) {
+      val at = 64u64 * (first + lane)
+      nodes.sub(32u64 * lane, 32).copyFrom(tile.sub(at, 32))
+      right.sub(32u64 * lane, 32).copyFrom(tile.sub(at + 32u64, 32))
+    }
+    val addr = a.copy(indexOrStep = a.indexOrStep +% first.truncU32())
+    slhM5ShakeTweak3(nodes, hash, slhBatchAddresses(addr, SLH_BATCH_INDEX), right, true)
+    tile.sub(32u64 * first, 96).copyFrom(nodes.sub(0, 96))
+  }
+  if (parents == 16u64) {
+    var nodes: Array<Secret<U8>, 128> = [0u8; 128]
+    var right: Array<Secret<U8>, 128> = [0u8; 128]
+    for (lane in 0u64 until 4u64) {
+      val at = 768u64 + 64u64 * lane
+      nodes.sub(32u64 * lane, 32).copyFrom(tile.sub(at, 32))
+      right.sub(32u64 * lane, 32).copyFrom(tile.sub(at + 32u64, 32))
+    }
+    val addr = a.copy(indexOrStep = a.indexOrStep +% 12u32)
+    slhTweak4(nodes, hash, addr, SLH_BATCH_INDEX, right, true, false)
+    tile.sub(384, 128).copyFrom(nodes)
+  }
+}
+
+instance FkShakeX2N16 = FkShake(16, false)
+instance FkShakeX2N24 = FkShake(24, false)
+instance FkShakeX2N32 = FkShake(32, false)

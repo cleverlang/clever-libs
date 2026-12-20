@@ -1,0 +1,26 @@
+[package]
+name = "rust_pq"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "RustCrypto ml-kem / ml-dsa and libcrux-ml-kem C ABI staticlib for clever-pq benchmarking and differential testing"
+
+[workspace]
+
+[lib]
+name = "rust_pq"
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+ml-kem = { version = "=0.3.4", features = ["alloc", "getrandom", "hazmat"] }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "getrandom"] }
+libcrux-ml-kem = { version = "=0.0.11", default-features = false, features = ["mlkem768", "mlkem1024"] }
+getrandom = "=0.3.4"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false

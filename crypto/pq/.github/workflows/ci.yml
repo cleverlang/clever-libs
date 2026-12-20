@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  c-cmake-cpp:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & build via CMake (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCLEVER_PQ_NATIVE=OFF
+          cmake --build build --config Release --parallel
+      - name: Configure & build via CMake (Windows ClangCL)
+        if: runner.os == 'Windows'
+        run: |
+          cmake -S . -B build -T ClangCL -DCLEVER_PQ_NATIVE=OFF
+          cmake --build build --config Release --parallel
+      - name: Build & test C++20 wrapper (POSIX)
+        if: runner.os != 'Windows'
+        run: make test-cpp PORTABLE=1
+
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test Rust bindings (Linux)
+        if: runner.os != 'Windows'
+        run: cargo test --manifest-path bindings/rust/Cargo.toml --release
+      - name: Test Rust bindings (Windows clang-cl)
+        if: runner.os == 'Windows'
+        env:
+          CC: clang-cl
+        run: cargo test --manifest-path bindings/rust/Cargo.toml --release
+
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - run: cd bindings/go && go test ./...
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install --no-build-isolation -e bindings/python
+          cd bindings/python && python -m unittest discover -s tests -v
+
+  node-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: cd bindings/node && npm test
+
+  zig:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+      - run: |
+          zig build test -Doptimize=ReleaseFast
+          zig build lib -Doptimize=ReleaseFast
+
+  swift:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test -c release
+
+  ruby:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - run: |
+          cd bindings/ruby/ext/clever_pq
+          ruby extconf.rb
+          make -j
+          cd ../..
+          ruby -Ilib:ext test/test_clever_pq.rb
+
+  java:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: cd bindings/java && make test
+
+  dotnet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - run: |
+          make shared PORTABLE=1
+          LD_LIBRARY_PATH="$PWD/out/lib" dotnet run --project bindings/dotnet/tests/CleverPq.Tests

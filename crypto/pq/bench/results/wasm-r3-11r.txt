@@ -1,0 +1,18 @@
+Wasm Benchmark (--no-maglev, 11 rounds; direct/llvm ratio):
+Operation              |  Wasm direct |    Wasm LLVM | direct/LLVM
+-----------------------+--------------+--------------+------------
+ML-KEM-768 KeyGen      |      40.8 us |      17.7 us | 2.31x
+ML-KEM-768 Encaps      |      42.2 us |      18.1 us | 2.33x
+ML-KEM-768 Decaps      |      52.6 us |      23.5 us | 2.24x
+ML-KEM-1024 KeyGen     |      63.8 us |      29.3 us | 2.18x
+ML-KEM-1024 Encaps     |      63.4 us |      29.5 us | 2.15x
+ML-KEM-1024 Decaps     |      72.3 us |      31.1 us | 2.33x
+ML-DSA-44 KeyGen       |      37.3 us |      28.1 us | 1.33x
+ML-DSA-44 Sign         |     196.6 us |     127.1 us | 1.55x
+ML-DSA-44 Verify       |      38.5 us |      28.5 us | 1.35x
+ML-DSA-65 KeyGen       |      86.9 us |      40.6 us | 2.14x
+ML-DSA-65 Sign         |     466.5 us |     299.9 us | 1.56x
+ML-DSA-65 Verify       |      68.4 us |      36.7 us | 1.86x
+ML-DSA-87 KeyGen       |     102.4 us |      62.0 us | 1.65x
+ML-DSA-87 Sign         |     335.0 us |     198.3 us | 1.69x
+ML-DSA-87 Verify       |     106.9 us |      61.9 us | 1.73x

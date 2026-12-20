@@ -1,0 +1,63 @@
+package pq
+
+private inline fun slhWasmSha512Small0(x: Secret<U64>): Secret<U64> =
+  rotr(x, 1) ^ rotr(x, 8) ^ (x >> 7)
+
+private inline fun slhWasmSha512Small1(x: Secret<U64>): Secret<U64> =
+  rotr(x, 19) ^ rotr(x, 61) ^ (x >> 6)
+
+private inline fun slhWasmSha512Round(
+  a: Secret<U64>, b: Secret<U64>, c: Secret<U64>, d: Secret<U64>,
+  e: Secret<U64>, f: Secret<U64>, g: Secret<U64>, h: Secret<U64>,
+  kw: Secret<U64>
+): (Secret<U64>, Secret<U64>) {
+  val s0 = rotr(a, 28) ^ rotr(a, 34) ^ rotr(a, 39)
+  val s1 = rotr(e, 14) ^ rotr(e, 18) ^ rotr(e, 41)
+  val t = h +% kw +% s1 +% (g ^ (e & (f ^ g)))
+  (t +% s0 +% (((a ^ b) & (c ^ b)) ^ b), d +% t)
+}
+
+// Both input blocks are stream-major. Scalar i64.rotr lets each stream
+// run directly from its own block and eight working words. Snapshot the
+// input so both lanes can start from the same PK.seed midstate for H.
+@noabort(strict)
+fun slhWasmSha512Compress2(
+  state: &mut Array<Secret<U64>, 16>, block: &Array<Secret<U64>, 32>, shared: Bool
+) {
+  val initial = state
+  for (lane in 0u64 until 2u64) {
+    val pos = 8u64 * lane
+    val start = if (shared) { 0u64 } else { pos }
+    var w: Array<Secret<U64>, 16> = [0u64; 16]
+    for (i in 0u64 until 16) { w[i] = block[16 * lane + i] }
+    var a = initial[start]
+    var b = initial[start + 1]
+    var c = initial[start + 2]
+    var d = initial[start + 3]
+    var e = initial[start + 4]
+    var f = initial[start + 5]
+    var g = initial[start + 6]
+    var h = initial[start + 7]
+    for (i in 0u64 until 16u64) {
+      val (na, ne) = slhWasmSha512Round(a, b, c, d, e, f, g, h, w[i] +% SLH_SHA512_K[i])
+      h = g; g = f; f = e; e = ne; d = c; c = b; b = a; a = na
+    }
+    for (group in 1u64 until 5u64) {
+      for (i in 0u64 until 16u64) {
+        w[i] = w[i] +% slhWasmSha512Small0(w[(i + 1u64) & 15u64]) +% w[(i + 9u64) & 15u64] +%
+          slhWasmSha512Small1(w[(i + 14u64) & 15u64])
+        val k = SLH_SHA512_K[group * 16u64 + i]
+        val (na, ne) = slhWasmSha512Round(a, b, c, d, e, f, g, h, w[i] +% k)
+        h = g; g = f; f = e; e = ne; d = c; c = b; b = a; a = na
+      }
+    }
+    state[pos] = a +% initial[start]
+    state[pos + 1] = b +% initial[start + 1]
+    state[pos + 2] = c +% initial[start + 2]
+    state[pos + 3] = d +% initial[start + 3]
+    state[pos + 4] = e +% initial[start + 4]
+    state[pos + 5] = f +% initial[start + 5]
+    state[pos + 6] = g +% initial[start + 6]
+    state[pos + 7] = h +% initial[start + 7]
+  }
+}

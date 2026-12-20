@@ -1,0 +1,55 @@
+SLH-DSA (FIPS 205) single-thread: Clever vs fastslhdsa 0.1.0 (sha256 path: target) [5 paired rounds, ~100 ms per measurement]
+Sign: pure, empty ctx, deterministic, 64-byte messages. Clever = pq_slhdsa_<set>_sign_hardened (fault-hardened, like fastslhdsa).
+Columns: iterations | Clever median | fastslhdsa median, ratio of medians, p = median of paired ratios.
+Ratio > 1.00x = Clever faster. Sign rows: col 2 = fastslhdsa signer (1 thread, 0 cache layers, key
+validated once), col 3 = fastslhdsa one-shot (re-validates the key per call).
+
+Operation                   iters |          Clever |      fastslhdsa (signer for Sign) |        fastslhdsa one-shot (Sign) |
+SLH-DSA-SHA2-128s: pre-verified KeyGen pk/sk, 4 deterministic signatures x 4 signing paths, verify accept/reject (0.50 s)
+SHA2-128s KeyGen               48 |      1965.09 us |      2046.97 us   1.04x p  1.04x |                                 - |
+SHA2-128s Sign                  3 |     31413.68 us |     29774.89 us   0.95x p  0.95x |     31459.56 us   1.00x p  1.00x |
+SHA2-128s Verify             2000 |        30.47 us |        28.83 us   0.95x p  0.95x |                                 - |
+SLH-DSA-SHA2-128f: pre-verified KeyGen pk/sk, 8 deterministic signatures x 4 signing paths, verify accept/reject (0.07 s)
+SHA2-128f KeyGen             2666 |        35.31 us |        37.09 us   1.05x p  1.05x |                                 - |
+SHA2-128f Sign                 45 |      2178.43 us |      1939.78 us   0.89x p  0.89x |      1919.58 us   0.88x p  0.88x |
+SHA2-128f Verify              901 |        84.49 us |        78.98 us   0.93x p  0.94x |                                 - |
+SLH-DSA-SHA2-192s: pre-verified KeyGen pk/sk, 4 deterministic signatures x 4 signing paths, verify accept/reject (1.17 s)
+SHA2-192s KeyGen               29 |      3270.19 us |      3246.03 us   0.99x p  0.99x |                                 - |
+SHA2-192s Sign                  1 |     75778.18 us |     67891.90 us   0.90x p  0.90x |     70724.55 us   0.93x p  0.93x |
+SHA2-192s Verify             1111 |        71.91 us |        66.96 us   0.93x p  0.93x |                                 - |
+SLH-DSA-SHA2-192f: pre-verified KeyGen pk/sk, 8 deterministic signatures x 4 signing paths, verify accept/reject (0.13 s)
+SHA2-192f KeyGen             1685 |        54.39 us |        59.49 us   1.09x p  1.09x |                                 - |
+SHA2-192f Sign                 24 |      3996.40 us |      3642.26 us   0.91x p  0.91x |      3666.37 us   0.92x p  0.92x |
+SHA2-192f Verify              491 |       165.47 us |       149.49 us   0.90x p  0.90x |                                 - |
+SLH-DSA-SHA2-256s: pre-verified KeyGen pk/sk, 4 deterministic signatures x 4 signing paths, verify accept/reject (1.18 s)
+SHA2-256s KeyGen               45 |      2032.50 us |      2176.78 us   1.07x p  1.07x |                                 - |
+SHA2-256s Sign                  1 |     74251.43 us |     72335.36 us   0.97x p  0.98x |     73126.42 us   0.98x p  0.99x |
+SHA2-256s Verify              832 |        98.25 us |        91.60 us   0.93x p  0.93x |                                 - |
+SLH-DSA-SHA2-256f: pre-verified KeyGen pk/sk, 8 deterministic signatures x 4 signing paths, verify accept/reject (0.24 s)
+SHA2-256f KeyGen              686 |       130.89 us |       145.23 us   1.11x p  1.11x |                                 - |
+SHA2-256f Sign                 13 |      7628.13 us |      6984.71 us   0.92x p  0.92x |      7046.48 us   0.92x p  0.92x |
+SHA2-256f Verify              476 |       179.44 us |       164.77 us   0.92x p  0.92x |                                 - |
+SLH-DSA-SHAKE-128s: pre-verified KeyGen pk/sk, 4 deterministic signatures x 4 signing paths, verify accept/reject (1.72 s)
+SHAKE-128s KeyGen              13 |      7290.30 us |      7235.20 us   0.99x p  0.99x |                                 - |
+SHAKE-128s Sign                 1 |    104614.64 us |    103227.25 us   0.99x p  0.99x |    110274.13 us   1.05x p  1.05x |
+SHAKE-128s Verify            1072 |        80.11 us |        88.66 us   1.11x p  1.11x |                                 - |
+SLH-DSA-SHAKE-128f: pre-verified KeyGen pk/sk, 8 deterministic signatures x 4 signing paths, verify accept/reject (0.20 s)
+SHAKE-128f KeyGen             863 |       115.51 us |       113.51 us   0.98x p  0.98x |                                 - |
+SHAKE-128f Sign                16 |      6064.88 us |      5680.21 us   0.94x p  0.94x |      5591.48 us   0.92x p  0.92x |
+SHAKE-128f Verify             419 |       209.70 us |       239.15 us   1.14x p  1.14x |                                 - |
+SLH-DSA-SHAKE-192s: pre-verified KeyGen pk/sk, 4 deterministic signatures x 4 signing paths, verify accept/reject (3.00 s)
+SHAKE-192s KeyGen               9 |     10658.13 us |     10583.53 us   0.99x p  0.99x |                                 - |
+SHAKE-192s Sign                 1 |    185792.97 us |    179954.29 us   0.97x p  0.97x |    190112.26 us   1.02x p  1.02x |
+SHAKE-192s Verify             783 |       114.87 us |       121.84 us   1.06x p  1.06x |                                 - |
+SLH-DSA-SHAKE-192f: pre-verified KeyGen pk/sk, 8 deterministic signatures x 4 signing paths, verify accept/reject (0.32 s)
+SHAKE-192f KeyGen             590 |       168.09 us |       165.87 us   0.99x p  0.99x |                                 - |
+SHAKE-192f Sign                10 |      9674.80 us |      9047.93 us   0.94x p  0.94x |      8934.69 us   0.92x p  0.92x |
+SHAKE-192f Verify             297 |       306.92 us |       332.78 us   1.08x p  1.08x |                                 - |
+SLH-DSA-SHAKE-256s: pre-verified KeyGen pk/sk, 4 deterministic signatures x 4 signing paths, verify accept/reject (2.64 s)
+SHAKE-256s KeyGen              14 |      7009.97 us |      6785.63 us   0.97x p  0.97x |                                 - |
+SHAKE-256s Sign                 1 |    166482.12 us |    156823.99 us   0.94x p  0.94x |    163143.07 us   0.98x p  0.98x |
+SHAKE-256s Verify             503 |       166.79 us |       177.57 us   1.06x p  1.06x |                                 - |
+SLH-DSA-SHAKE-256f: pre-verified KeyGen pk/sk, 8 deterministic signatures x 4 signing paths, verify accept/reject (0.60 s)
+SHAKE-256f KeyGen             226 |       439.93 us |       425.40 us   0.97x p  0.97x |                                 - |
+SHAKE-256f Sign                 5 |     18596.50 us |     17366.58 us   0.93x p  0.93x |     17516.84 us   0.94x p  0.94x |
+SHAKE-256f Verify             285 |       324.79 us |       350.31 us   1.08x p  1.08x |                                 - |

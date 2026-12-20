@@ -1,0 +1,221 @@
+package pq
+
+import self.keccak.*
+
+const SLH_INTERNAL: U8 = 0
+const SLH_PURE: U8 = 1
+const SLH_PREHASH: U8 = 2
+
+// The ABI selector is independent of the final arc of the NIST hash OID.
+private const SLH_OID_ARC: Array<U8, 12> = [1, 3, 11, 12, 4, 2, 5, 6, 7, 8, 9, 10]
+private const SLH_DIGEST_BYTES: Array<U64, 12> = [32, 64, 32, 64, 28, 48, 28, 32, 28, 32, 48, 64]
+
+inline fun slhPrefixSize(ctxLen: U64, oidBytes: U64): U64 =
+  2u64 +% ctxLen +% oidBytes
+
+inline fun slhSpongePadLane(pos: U64): U64 = pos >> 3
+inline fun slhSpongePadShift(pos: U64): U32 = ((pos & 7u64) << 3).truncU32()
+
+fun slhMessagePrefix(prefix: &mut Array<U8, 268>, ctx: &Bytes, mode: U8, ph: U8): U64 {
+  if (mode == SLH_INTERNAL || ctx.len > 255u64) { return 0u64 }
+  val prehash = mode == SLH_PREHASH
+  prefix[0] = if (prehash) { 1u8 } else { 0u8 }
+  prefix[1] = ctx.len.truncU8()
+  for (i in 0u64 until ctx.len) { prefix[2u64 + i] = ctx[i] }
+  val start = slhPrefixSize(ctx.len, 0u64)
+  if (prehash && ph >= 1u8 && ph <= 12u8) {
+    val oid: Array<U8, 11> = [0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+      SLH_OID_ARC[ph.toU64() - 1u64]]
+    prefix.sub(start, 11).copyFrom(oid)
+    return slhPrefixSize(ctx.len, 11u64)
+  }
+  start
+}
+
+private fun slhPrehashSponge(
+  out: &mut Array<Secret<U8>, 64>, msg: &Bytes, rate: U64, domain: U64
+) {
+  if (rate == 0u64 || rate > 168u64) { return }
+  var state: Array<Secret<U64>, 25> = [0u64; 25]
+  var pos = 0u64
+  for (i in 0u64 until msg.len) {
+    if (pos < rate && pos < 168u64) {
+      val lane = slhSpongePadLane(pos)
+      val shift = slhSpongePadShift(pos)
+      state[lane] = state[lane] ^ (msg[i].toU64() << shift)
+    }
+    pos = pos +% 1u64
+    if (pos >= rate) {
+      keccakF1600Secret(state)
+      pos = 0u64
+    }
+  }
+  if (pos < 168u64) {
+    val lane = slhSpongePadLane(pos)
+    state[lane] = state[lane] ^ (domain << slhSpongePadShift(pos))
+  }
+  val end = slhSpongePadLane(rate - 1u64)
+  state[end] = state[end] ^ 0x8000000000000000u64
+  keccakF1600Secret(state)
+  for (i in 0u64 until 8u64) { out.storeLe64(8u64 * i, state[i]) }
+}
+
+fun slhPrehash(out: &mut Array<Secret<U8>, 64>, msg: &Bytes, ph: U8): U64 {
+  if (ph < 1u8 || ph > 12u8) { return 0u64 }
+  if (ph == 1u8 || ph == 5u8) {
+    val iv = if (ph == 1u8) { SLH_SHA256_IV } else { SLH_SHA224_IV }
+    var sha = slhSha256Init(iv, 0u128)
+    var digest: Array<Secret<U8>, 32> = [0u8; 32]
+    slhSha256Update(sha, msg)
+    slhSha256Final(sha, digest)
+    out.sub(0, 32).copyFrom(digest)
+  } else if (ph == 2u8 || (ph >= 6u8 && ph <= 8u8)) {
+    val iv = if (ph == 6u8) { SLH_SHA384_IV }
+      else if (ph == 7u8) { SLH_SHA512_224_IV }
+      else if (ph == 8u8) { SLH_SHA512_256_IV }
+      else { SLH_SHA512_IV }
+    var sha = slhSha512Init(iv, 0u128)
+    slhSha512Update(sha, msg)
+    slhSha512Final(sha, out)
+  } else {
+    val rate = if (ph == 3u8) { 168u64 }
+      else if (ph == 9u8) { 144u64 }
+      else if (ph == 11u8) { 104u64 }
+      else if (ph == 12u8) { 72u64 }
+      else { 136u64 }
+    slhPrehashSponge(out, msg, rate, if (ph <= 4u8) { 0x1fu64 } else { 0x06u64 })
+  }
+  SLH_DIGEST_BYTES[ph.toU64() - 1u64]
+}
+
+fun slhPrfMessage(
+  out: &mut Array<Secret<U8>, 32>, hash: &SlhHash,
+  key: &Slice<Secret<U8>>, optRand: &Slice<Secret<U8>>, prefix: &Bytes, msg: &Slice<Secret<U8>>
+) {
+  if (hash.shake) {
+    var s: Array<Secret<U64>, 25> = [0u64; 25]
+    var pos = shake256AbsorbSecret(s, 0u64, key)
+    pos = shake256AbsorbSecret(s, pos, optRand)
+    pos = shake256AbsorbSecret(s, pos, prefix)
+    pos = shake256AbsorbSecret(s, pos, msg)
+    shake256FinalSecret(s, pos)
+    keccakF1600Secret(s)
+    for (i in 0u64 until 4u64) { out.storeLe64(8u64 * i, s[i]) }
+  } else if (hash.n == 16u64) {
+    var pad: Array<Secret<U8>, 64> = [0x36u8; 64]
+    for (i in 0u64 until 32u64) {
+      if (i < key.len) { pad[i] = key[i] ^ 0x36u8 }
+    }
+    var inner = slhSha256Init(SLH_SHA256_IV, 64u128)
+    slhSha256Compress(inner.state, pad)
+    slhSha256Update(inner, optRand)
+    slhSha256Update(inner, prefix)
+    slhSha256Update(inner, msg)
+    var digest: Array<Secret<U8>, 32> = [0u8; 32]
+    slhSha256Final(inner, digest)
+
+    for (i in 0u64 until 64u64) { pad[i] = pad[i] ^ 0x6au8 }
+    var outer = slhSha256Init(SLH_SHA256_IV, 64u128)
+    slhSha256Compress(outer.state, pad)
+    slhSha256Update(outer, digest)
+    slhSha256Final(outer, out)
+  } else {
+    var pad: Array<Secret<U8>, 128> = [0x36u8; 128]
+    for (i in 0u64 until 32u64) {
+      if (i < key.len) { pad[i] = key[i] ^ 0x36u8 }
+    }
+    var inner = slhSha512Init(SLH_SHA512_IV, 128u128)
+    slhSha512Compress(inner.state, pad)
+    slhSha512Update(inner, optRand)
+    slhSha512Update(inner, prefix)
+    slhSha512Update(inner, msg)
+    var digest: Array<Secret<U8>, 64> = [0u8; 64]
+    slhSha512Final(inner, digest)
+
+    for (i in 0u64 until 128u64) { pad[i] = pad[i] ^ 0x6au8 }
+    var outer = slhSha512Init(SLH_SHA512_IV, 128u128)
+    slhSha512Compress(outer.state, pad)
+    slhSha512Update(outer, digest)
+    slhSha512Final(outer, digest)
+    out.copyFrom(digest.sub(0, 32))
+  }
+}
+
+fun slhHashMessage(
+  out: &mut Array<U8, 64>, hash: &SlhHash, m: U64,
+  r: &Slice<Secret<U8>>, root: &Slice<Secret<U8>>, prefix: &Bytes, msg: &Slice<Secret<U8>>
+) {
+  val n = hash.n
+  if (n > 32u64) { return }
+  // SHA2 first hashes R || PK.seed || PK.root || M', then expands
+  // R || PK.seed || that digest with the selected SHA2-based MGF1.
+  var result: Array<Secret<U8>, 64> = [0u8; 64]
+  if (hash.shake) {
+    var s: Array<Secret<U64>, 25> = [0u64; 25]
+    var pos = shake256AbsorbSecret(s, 0u64, r)
+    pos = shake256AbsorbSecret(s, pos, hash.seed.sub(0, n))
+    pos = shake256AbsorbSecret(s, pos, root)
+    pos = shake256AbsorbSecret(s, pos, prefix)
+    pos = shake256AbsorbSecret(s, pos, msg)
+    shake256FinalSecret(s, pos)
+    keccakF1600Secret(s)
+    for (i in 0u64 until 8u64) { result.storeLe64(8u64 * i, s[i]) }
+  } else if (n == 16u64) {
+    var sha = slhSha256Init(SLH_SHA256_IV, 0u128)
+    slhSha256Update(sha, r)
+    slhSha256Update(sha, hash.seed.sub(0, 16))
+    slhSha256Update(sha, root)
+    slhSha256Update(sha, prefix)
+    slhSha256Update(sha, msg)
+    var inner: Array<Secret<U8>, 32> = [0u8; 32]
+    slhSha256Final(sha, inner)
+
+    val blocks = if (m > 32u64) { 2u64 } else { 1u64 }
+    for (i in 0u64 until blocks) {
+      var counter: Array<U8, 4> = [0u8; 4]
+      counter.storeBe32(0, i.truncU32())
+      var mgf = slhSha256Init(SLH_SHA256_IV, 0u128)
+      slhSha256Update(mgf, r)
+      slhSha256Update(mgf, hash.seed.sub(0, 16))
+      slhSha256Update(mgf, inner)
+      slhSha256Update(mgf, counter)
+      slhSha256Final(mgf, result.sub(32u64 * i, 32))
+    }
+  } else {
+    var sha = slhSha512Init(SLH_SHA512_IV, 0u128)
+    slhSha512Update(sha, r)
+    slhSha512Update(sha, hash.seed.sub(0, n))
+    slhSha512Update(sha, root)
+    slhSha512Update(sha, prefix)
+    slhSha512Update(sha, msg)
+    var inner: Array<Secret<U8>, 64> = [0u8; 64]
+    slhSha512Final(sha, inner)
+
+    val counter: Array<U8, 4> = [0u8; 4]
+    var mgf = slhSha512Init(SLH_SHA512_IV, 0u128)
+    slhSha512Update(mgf, r)
+    slhSha512Update(mgf, hash.seed.sub(0, n))
+    slhSha512Update(mgf, inner)
+    slhSha512Update(mgf, counter)
+    slhSha512Final(mgf, result)
+  }
+  for (i in 0u64 until 64u64) {
+    if (i < m) { out[i] = declassify(result[i]) }
+  }
+}
+
+// Alg 22/23: |ctx| <= 255 fits one length byte, and M' header (2 + ctx + 11-byte OID) fits the buffer.
+law slh_prefix_fits(ctxLen: U64):
+  ctxLen > 255u64 || (slhPrefixSize(ctxLen, 11u64) <= 268u64 && ctxLen.truncU8().toU64() == ctxLen)
+  proof by bv
+
+// FIPS 202 padding for every rate used (message.clvr:52, :80): the last byte of the block is the top
+// byte of a lane inside the rate, and when pos == rate - 1 the suffix and 0x80 merge: 0x9f for
+// SHAKE128/256 (suffix 0x1f), 0x86 for SHA3-224/256/384/512 (suffix 0x06).
+law slh_sponge_pad_lane(rate: U64, pos: U64):
+  (rate != 168u64 && rate != 144u64 && rate != 136u64 && rate != 104u64 && rate != 72u64) || pos >= rate
+    || (slhSpongePadLane(rate - 1u64) < 21u64 && ((rate - 1u64) & 7u64) == 7u64 && slhSpongePadLane(pos) <= slhSpongePadLane(rate - 1u64)
+      && (pos != rate - 1u64
+        || (((0x1fu64 << slhSpongePadShift(pos)) ^ 0x8000000000000000u64) == 0x9f00000000000000u64
+          && ((0x06u64 << slhSpongePadShift(pos)) ^ 0x8000000000000000u64) == 0x8600000000000000u64)))
+  proof by bv

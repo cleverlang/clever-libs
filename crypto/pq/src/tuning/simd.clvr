@@ -1,0 +1,4 @@
+package pq
+
+// tools/dist.sh also emits C with this disabled for targets without AVX-512.
+const PQ_WIDE_SIMD: Bool = true

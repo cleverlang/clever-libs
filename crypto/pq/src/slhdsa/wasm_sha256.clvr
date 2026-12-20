@@ -1,0 +1,529 @@
+package pq
+
+// Transposed SHA-256 WOTS+ leaf kernel for targets without SHA instructions, written for
+// both WebAssembly SIMD128 emitters. The WOTS+ leaf specialization uses n = 16.
+//
+// Every vector holds the same word of L hash computations: lane l belongs to leaf
+// (key pair) first + l. All lanes run the same chain, so nothing is ever transposed: a
+// digest stays in four vectors and the next block is built from it with shifts and ors.
+// Each call processes four leaves, with one v128 per word.
+//
+// Work that is not executed per F (the block is ADRSc[0..21] || M || 0x80 || 0.. || 816):
+//   rounds 0..3    W0..W3 (layer, tree, type, key pair) are fixed for a leaf and type.
+//   round 4        W4 is the chain index: fixed for the 15 F of a chain.
+//   round 5        Every state word it reads is the per-chain constant above, so only the
+//                  two additions of W5 remain.
+//   schedule       W10..W14 are zero and W15 is the length, so their sigma terms vanish or
+//                  are constants; W17 and W19 are constants of the leaf and of the chain
+//                  (with their K + W and their later sigma0); W16 is W9 plus a constant.
+//                  Rounds 10..15 add a constant instead of K + W.
+// An F is 58 rounds (6..63) and 43 schedule words, 20 of them short.
+//
+// T_len rides along: the pending T_len block of the L leaves is sixteen more vectors, a
+// chain end is shifted into it at its half-word offset, and the block is compressed
+// whenever it is full. One call returns L WOTS+ public keys.
+//
+// Wasm has no vector rotate (a rotate is shift, shift, or) and no three-input logic except
+// `v128.bitselect`, which Ch uses. Maj is ((a ^ b) & (b ^ c)) ^ b: b ^ c is the a ^ b of the
+// round before, so it costs three operations.
+//
+// Loop expansion: the file uses no unroll hint (a hint is not honored in an imported
+// module). Every round loop has at most 16 literal iterations and indexes the constant
+// table or a local array with its variable, which the compiler's cost model expands
+// Each function holds one group of round loops to stay inside the expansion budget.
+//
+// Constant time: no branch, index or shift count depends on a Secret value.
+
+// The bit length of a tweak block's message: 64 (PK.seed block) + 22 + 16 bytes.
+private const FK_WASM_F_BITS: U32 = 816
+// The bit length of the T_len message: 64 + 22 + 35 * 16 bytes.
+private const FK_WASM_T_BITS: U32 = 5168
+
+inline fun fkWasmSmall0U(x: U32): U32 = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)
+
+inline fun fkWasmSmall1U(x: U32): U32 = rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10)
+
+// W2 of a tweak block: the last tree byte, the type and the high half of the key pair.
+inline fun fkWasmWord2(tree: U64, kind: U32, keyPair: U32): U32 =
+  (tree.truncU32() << 24) | ((kind & 0xff) << 16) | (keyPair >> 16)
+
+// START is zero for full blocks or five for an address prefix.
+module FkWasmSha256(L: U64, START: U64) {
+  const NODES: U64 = 32 * L                 // one 32-byte node slot per leaf
+  const SB: U64 = 8 * L                     // a transposed state: word j of lane l at L j + l
+  const BB: U64 = 16 * L                    // a transposed block, same layout
+  const WB: U64 = 4 * L                     // a transposed 16-byte value
+
+  // A rotation is written (x << (32 - n)) +% (x >> n): the two halves share no bit, so the
+  // sum is the rotation, and V8 selects shift-left plus shift-right-accumulate for
+  // add(shl, shr_u), one instruction fewer than for or(shl, shr_u).
+  inline fun big0(x: Secret<Vec<U32, L>>): Secret<Vec<U32, L>> =
+    ((x << 30) +% (x >> 2)) ^ ((x << 19) +% (x >> 13)) ^ ((x << 10) +% (x >> 22))
+
+  inline fun big1(x: Secret<Vec<U32, L>>): Secret<Vec<U32, L>> =
+    ((x << 26) +% (x >> 6)) ^ ((x << 21) +% (x >> 11)) ^ ((x << 7) +% (x >> 25))
+
+  inline fun small0(x: Secret<Vec<U32, L>>): Secret<Vec<U32, L>> =
+    ((x << 25) +% (x >> 7)) ^ ((x << 14) +% (x >> 18)) ^ (x >> 3)
+
+  inline fun small1(x: Secret<Vec<U32, L>>): Secret<Vec<U32, L>> =
+    ((x << 15) +% (x >> 17)) ^ ((x << 13) +% (x >> 19)) ^ (x >> 10)
+
+  inline fun maj(
+    a: Secret<Vec<U32, L>>, b: Secret<Vec<U32, L>>, c: Secret<Vec<U32, L>>
+  ): Secret<Vec<U32, L>> = ((a ^ b) & (b ^ c)) ^ b
+
+  // One round (FIPS 180-4 section 6.2.2 step 3) with kw = K[t] + W[t]. Returns
+  // (d + T1, T1 + T2): the new e and the new a; the callers move the other six. The sums
+  // are grouped so that the two values that arrive last, Sigma1(e) and Sigma0(a), are
+  // added last: the chain from one round's e or a to the next is the Sigma plus two or one
+  // additions.
+  inline fun round(
+    a: Secret<Vec<U32, L>>, b: Secret<Vec<U32, L>>, c: Secret<Vec<U32, L>>, d: Secret<Vec<U32, L>>,
+    e: Secret<Vec<U32, L>>, f: Secret<Vec<U32, L>>, g: Secret<Vec<U32, L>>, h: Secret<Vec<U32, L>>,
+    kw: Secret<Vec<U32, L>>
+  ): (Secret<Vec<U32, L>>, Secret<Vec<U32, L>>) {
+    val t1 = ((h +% kw) +% blend(e, f, g)) +% big1(e)
+    (d +% t1, (t1 +% maj(a, b, c)) +% big0(a))
+  }
+
+  // W0..W4 are fixed across the F steps of a chain. The PRF type changes W2.
+  fun prefix5(st: &mut Array<Secret<U32>, SB>, blk: &Array<Secret<U32>, BB>) {
+    var a = Vec<U32, L>.load(st, 0)
+    var b = Vec<U32, L>.load(st, L)
+    var c = Vec<U32, L>.load(st, 2 * L)
+    var d = Vec<U32, L>.load(st, 3 * L)
+    var e = Vec<U32, L>.load(st, 4 * L)
+    var f = Vec<U32, L>.load(st, 5 * L)
+    var g = Vec<U32, L>.load(st, 6 * L)
+    var h = Vec<U32, L>.load(st, 7 * L)
+    for (t in 0u64 until 5u64) {
+      val (ne, na) = round(a, b, c, d, e, f, g, h, Vec<U32, L>.load(blk, L * t) +% Vec<U32, L>.splat(SLH_SHA256_K[t]))
+      h = g; g = f; f = e; e = ne; d = c; c = b; b = a; a = na
+    }
+    a.store(st, 0)
+    b.store(st, L)
+    c.store(st, 2 * L)
+    d.store(st, 3 * L)
+    e.store(st, 4 * L)
+    f.store(st, 5 * L)
+    g.store(st, 6 * L)
+    h.store(st, 7 * L)
+  }
+
+  // The SHA-256 compression function on L lanes, state and block transposed in memory
+  // (word j of lane l at L*j + l). initial is the working state after START
+  // rounds. Add the result to st, the original chaining value.
+  fun compress(st: &mut Array<Secret<U32>, SB>, blk: &Array<Secret<U32>, BB>, initial: &Array<Secret<U32>, SB>) {
+    var w: Array<Secret<Vec<U32, L>>, 16> = [Vec<U32, L>.splat(0); 16]
+    for (i in 0u64 until 16) { w[i] = Vec<U32, L>.load(blk, L * i) }
+    var a = Vec<U32, L>.load(initial, 0)
+    var b = Vec<U32, L>.load(initial, L)
+    var c = Vec<U32, L>.load(initial, 2 * L)
+    var d = Vec<U32, L>.load(initial, 3 * L)
+    var e = Vec<U32, L>.load(initial, 4 * L)
+    var f = Vec<U32, L>.load(initial, 5 * L)
+    var g = Vec<U32, L>.load(initial, 6 * L)
+    var h = Vec<U32, L>.load(initial, 7 * L)
+    for (t in START until 16) {
+      val (ne, na) = round(a, b, c, d, e, f, g, h, w[t] +% Vec<U32, L>.splat(SLH_SHA256_K[t]))
+      h = g; g = f; f = e; e = ne; d = c; c = b; b = a; a = na
+    }
+    for (t in 16u64 until 32) {
+      w[t & 15] = w[t & 15] +% small0(w[(t + 1) & 15]) +% w[(t + 9) & 15] +% small1(w[(t + 14) & 15])
+      val (ne, na) = round(a, b, c, d, e, f, g, h, w[t & 15] +% Vec<U32, L>.splat(SLH_SHA256_K[t]))
+      h = g; g = f; f = e; e = ne; d = c; c = b; b = a; a = na
+    }
+    for (t in 32u64 until 48) {
+      w[t & 15] = w[t & 15] +% small0(w[(t + 1) & 15]) +% w[(t + 9) & 15] +% small1(w[(t + 14) & 15])
+      val (ne, na) = round(a, b, c, d, e, f, g, h, w[t & 15] +% Vec<U32, L>.splat(SLH_SHA256_K[t]))
+      h = g; g = f; f = e; e = ne; d = c; c = b; b = a; a = na
+    }
+    for (t in 48u64 until 64) {
+      w[t & 15] = w[t & 15] +% small0(w[(t + 1) & 15]) +% w[(t + 9) & 15] +% small1(w[(t + 14) & 15])
+      val (ne, na) = round(a, b, c, d, e, f, g, h, w[t & 15] +% Vec<U32, L>.splat(SLH_SHA256_K[t]))
+      h = g; g = f; f = e; e = ne; d = c; c = b; b = a; a = na
+    }
+    (a +% Vec<U32, L>.load(st, 0)).store(st, 0)
+    (b +% Vec<U32, L>.load(st, L)).store(st, L)
+    (c +% Vec<U32, L>.load(st, 2 * L)).store(st, 2 * L)
+    (d +% Vec<U32, L>.load(st, 3 * L)).store(st, 3 * L)
+    (e +% Vec<U32, L>.load(st, 4 * L)).store(st, 4 * L)
+    (f +% Vec<U32, L>.load(st, 5 * L)).store(st, 5 * L)
+    (g +% Vec<U32, L>.load(st, 6 * L)).store(st, 6 * L)
+    (h +% Vec<U32, L>.load(st, 7 * L)).store(st, 7 * L)
+  }
+
+  // WOTS+ public keys (FIPS 205 Algorithm 6) of L consecutive leaves: out slot l =
+  // wots_pkGen for key pair first + l (16 bytes, the other 16 bytes of the slot zero).
+  //
+  // Capture (WOTS+ signing, Algorithm 7): when captureLane < L, `sel` receives for every
+  // chain c the value of leaf captureLane after digits[c] F steps, chosen by a
+  // constant-time select over all 16 values. captureLane >= L captures nothing.
+  @noabort(strict)
+  fun wotsLeaves(
+    out: &mut Array<Secret<U8>, NODES>, mid: &Array<Secret<U32>, 8>, seed: &Array<Secret<U8>, 32>,
+    layer: U32, tree: U64, first: U32,
+    sel: &mut Array<Secret<U8>, 560>, digits: &Array<Secret<U32>, 35>, captureLane: U64
+  ) {
+    val w0u = ((layer & 0xff) << 24) | (tree >> 40).truncU32()
+    val w1u = (tree >> 8).truncU32()
+    val c16 = fkWasmSmall0U(w1u) +% w0u
+    val zero: Secret<Vec<U32, L>> = Vec<U32, L>.splat(0)
+    val pad: Secret<Vec<U32, L>> = Vec<U32, L>.splat(0x8000)
+    var m: Array<Secret<Vec<U32, L>>, 8> = [Vec<U32, L>.splat(0); 8]
+    for (i in 0u64 until 8) { m[i] = Vec<U32, L>.splat(mid[i]) }
+    var seedW: Array<Secret<U32>, 4> = [0u32; 4]
+    Vec<U32, 4>.loadBe(seed, 0).store(seedW, 0)
+
+    var w: Array<Secret<Vec<U32, L>>, 16> = [Vec<U32, L>.splat(0); 16]
+    var kq: Array<Secret<Vec<U32, L>>, 4> = [Vec<U32, L>.splat(0); 4]
+    var dg: Array<Secret<Vec<U32, L>>, 4> = [Vec<U32, L>.splat(0); 4]
+    // Per type (PRF, then F): the state after rounds 0..3, the leaf's schedule constants,
+    // and the chain's constants.
+    var pre4: Array<Secret<Vec<U32, L>>, 16> = [Vec<U32, L>.splat(0); 16]
+    var lc: Array<Secret<Vec<U32, L>>, 10> = [Vec<U32, L>.splat(0); 10]
+    var cc: Array<Secret<Vec<U32, L>>, 24> = [Vec<U32, L>.splat(0); 24]
+    // The constants of the type of the current hash.
+    var cu: Array<Secret<Vec<U32, L>>, 12> = [Vec<U32, L>.splat(0); 12]
+    var lu: Array<Secret<Vec<U32, L>>, 5> = [Vec<U32, L>.splat(0); 5]
+    // T_len: the pending block; the running state is in memory for `compress`.
+    var tw: Array<Secret<Vec<U32, L>>, 16> = [Vec<U32, L>.splat(0); 16]
+    var tst: Array<Secret<U32>, SB> = [0u32; SB]
+    var blk: Array<Secret<U32>, BB> = [0u32; BB]
+    var saved: Array<Secret<Vec<U32, L>>, 4> = [Vec<U32, L>.splat(0); 4]
+    var words: Array<Secret<U32>, WB> = [0u32; WB]
+    var lanes: Array<U32, L> = [0u32; L]
+
+    // Per leaf and type: the state after rounds 0..3 and the schedule constants.
+    for (l in 0u64 until L) { lanes[l] = (first +% l.truncU32()) << 16 }
+    val w3: Secret<Vec<U32, L>> = Vec<U32, L>.load(lanes, 0)
+    for (ty in 0u64 until 2) {
+      val kind = if (ty == 0) { SLH_WOTS_PRF } else { SLH_WOTS_HASH }
+      for (l in 0u64 until L) { lanes[l] = fkWasmWord2(tree, kind, first +% l.truncU32()) }
+      val w2: Secret<Vec<U32, L>> = Vec<U32, L>.load(lanes, 0)
+      val (e1, a1) = round(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+        Vec<U32, L>.splat(SLH_SHA256_K[0] +% w0u))
+      val (e2, a2) = round(a1, m[0], m[1], m[2], e1, m[4], m[5], m[6],
+        Vec<U32, L>.splat(SLH_SHA256_K[1] +% w1u))
+      val (e3, a3) = round(a2, a1, m[0], m[1], e2, e1, m[4], m[5],
+        w2 +% Vec<U32, L>.splat(SLH_SHA256_K[2]))
+      val (e4, a4) = round(a3, a2, a1, m[0], e3, e2, e1, m[4],
+        w3 +% Vec<U32, L>.splat(SLH_SHA256_K[3]))
+      val p = 8 * ty
+      pre4[p] = a4; pre4[p + 1] = a3; pre4[p + 2] = a2; pre4[p + 3] = a1
+      pre4[p + 4] = e4; pre4[p + 5] = e3; pre4[p + 6] = e2; pre4[p + 7] = e1
+      // W17 = sigma1(W15) + W10 + sigma0(W2) + W1, with W10 = 0
+      val c17 = small0(w2) +% Vec<U32, L>.splat(fkWasmSmall1U(FK_WASM_F_BITS) +% w1u)
+      val q = 5 * ty
+      lc[q] = c17
+      lc[q + 1] = c17 +% Vec<U32, L>.splat(SLH_SHA256_K[17])
+      lc[q + 2] = small0(w3) +% w2                  // W18 = sigma1(W16) + this
+      lc[q + 3] = small1(c17) +% w3                 // W19 = this + sigma0(W4)
+      lc[q + 4] = small0(c17)                       // in W32
+    }
+    // T_len starts from the PK.seed midstate with the WOTS_PK address.
+    for (i in 0u64 until 8) { m[i].store(tst, L * i) }
+    for (l in 0u64 until L) { lanes[l] = fkWasmWord2(tree, SLH_WOTS_PK, first +% l.truncU32()) }
+    tw[0] = Vec<U32, L>.splat(w0u)
+    tw[1] = Vec<U32, L>.splat(w1u)
+    tw[2] = Vec<U32, L>.load(lanes, 0)
+    tw[3] = w3
+
+    val capture = captureLane < L
+    // Chains 0..34, then one more pass that only pads and compresses the last T_len block.
+    for (c in 0u64 until 36) {
+      val phase = c & 3
+      if (c < 35) {
+        val w4 = c.truncU32() << 16
+        val w4v: Secret<Vec<U32, L>> = Vec<U32, L>.splat(w4)
+        // Per chain and type: round 4, the constant part of round 5, and W19.
+        for (ty in 0u64 until 2) {
+          val p = 8 * ty
+          val (e5, a5) = round(pre4[p], pre4[p + 1], pre4[p + 2], pre4[p + 3],
+            pre4[p + 4], pre4[p + 5], pre4[p + 6], pre4[p + 7],
+            Vec<U32, L>.splat(SLH_SHA256_K[4] +% w4))
+          // Before round 5: (a5, pre4[p], pre4[p+1], pre4[p+2], e5, pre4[p+4], pre4[p+5],
+          // pre4[p+6]). T1 = p5 + W5 and T2 are known up to W5.
+          val p5 = pre4[p + 6] +% big1(e5) +% blend(e5, pre4[p + 4], pre4[p + 5]) +%
+            Vec<U32, L>.splat(SLH_SHA256_K[5])
+          val o = 12 * ty
+          cc[o] = p5 +% big0(a5) +% maj(a5, pre4[p], pre4[p + 1])       // a - W5
+          cc[o + 1] = a5
+          cc[o + 2] = pre4[p]
+          cc[o + 3] = pre4[p + 1]
+          cc[o + 4] = pre4[p + 2] +% p5                                 // e - W5
+          cc[o + 5] = e5
+          cc[o + 6] = pre4[p + 4]
+          cc[o + 7] = pre4[p + 5]
+          val c19 = lc[5 * ty + 3] +% Vec<U32, L>.splat(fkWasmSmall0U(w4))
+          cc[o + 8] = c19
+          cc[o + 9] = c19 +% Vec<U32, L>.splat(SLH_SHA256_K[19])
+          cc[o + 10] = small1(c19)                  // in W21
+          cc[o + 11] = small0(c19)                  // in W34
+        }
+        // The PRF message is SK.seed in every lane.
+        for (j in 0u64 until 4) { dg[j] = Vec<U32, L>.splat(seedW[j]) }
+        for (it in 0u32 until 16u32) {
+          val prf = it == 0u32
+          val s5 = if (prf) { 0u32 } else { (it -% 1u32) << 16 }
+          val w5 = (dg[0] >> 16) | Vec<U32, L>.splat(s5)
+          val w6 = (dg[0] << 16) | (dg[1] >> 16)
+          val w7 = (dg[1] << 16) | (dg[2] >> 16)
+          val w8 = (dg[2] << 16) | (dg[3] >> 16)
+          val w9 = (dg[3] << 16) | pad
+          if (it < 2u32) {
+            for (i in 0u64 until 12) { cu[i] = if (prf) { cc[i] } else { cc[12 + i] } }
+            for (i in 0u64 until 5) { lu[i] = if (prf) { lc[i] } else { lc[5 + i] } }
+          }
+          w[5] = w5; w[6] = w6; w[7] = w7; w[8] = w8; w[9] = w9
+          // The state before round 6.
+          var a = cu[0] +% w5
+          var b = cu[1]
+          var c2 = cu[2]
+          var d = cu[3]
+          var e = cu[4] +% w5
+          var f = cu[5]
+          var g = cu[6]
+          var h = cu[7]
+          for (t in 6u64 until 10) {
+            val (ne, na) = round(a, b, c2, d, e, f, g, h, w[t] +% Vec<U32, L>.splat(SLH_SHA256_K[t]))
+            h = g; g = f; f = e; e = ne; d = c2; c2 = b; b = a; a = na
+          }
+          // W10..W14 are zero.
+          for (t in 10u64 until 15) {
+            val (ne, na) = round(a, b, c2, d, e, f, g, h, Vec<U32, L>.splat(SLH_SHA256_K[t]))
+            h = g; g = f; f = e; e = ne; d = c2; c2 = b; b = a; a = na
+          }
+          // Rounds 15..34 in groups of four: the folded schedule words of the group (the
+          // forms are derived in the file header; w[t mod 16] holds W[t]) and their
+          // K + W in kq, then the four rounds.
+          kq[0] = Vec<U32, L>.splat(SLH_SHA256_K[15] +% FK_WASM_F_BITS)
+          w[0] = w9 +% Vec<U32, L>.splat(c16)
+          kq[1] = w[0] +% Vec<U32, L>.splat(SLH_SHA256_K[16])
+          w[1] = lu[0]
+          kq[2] = lu[1]
+          w[2] = small1(w[0]) +% lu[2]
+          kq[3] = w[2] +% Vec<U32, L>.splat(SLH_SHA256_K[18])
+          for (i in 0u64 until 4) {
+            val (ne, na) = round(a, b, c2, d, e, f, g, h, kq[i])
+            h = g; g = f; f = e; e = ne; d = c2; c2 = b; b = a; a = na
+          }
+          w[3] = cu[8]
+          kq[0] = cu[9]
+          w[4] = small1(w[2]) +% small0(w[5]) +% w4v
+          kq[1] = w[4] +% Vec<U32, L>.splat(SLH_SHA256_K[20])
+          w[5] = cu[10] +% small0(w[6]) +% w[5]
+          kq[2] = w[5] +% Vec<U32, L>.splat(SLH_SHA256_K[21])
+          w[6] = small1(w[4]) +% small0(w[7]) +% w[6] +% Vec<U32, L>.splat(FK_WASM_F_BITS)
+          kq[3] = w[6] +% Vec<U32, L>.splat(SLH_SHA256_K[22])
+          for (i in 0u64 until 4) {
+            val (ne, na) = round(a, b, c2, d, e, f, g, h, kq[i])
+            h = g; g = f; f = e; e = ne; d = c2; c2 = b; b = a; a = na
+          }
+          w[7] = small1(w[5]) +% w[0] +% small0(w[8]) +% w[7]
+          kq[0] = w[7] +% Vec<U32, L>.splat(SLH_SHA256_K[23])
+          w[8] = small1(w[6]) +% w[1] +% small0(w[9]) +% w[8]
+          kq[1] = w[8] +% Vec<U32, L>.splat(SLH_SHA256_K[24])
+          w[9] = small1(w[7]) +% w[2] +% w[9]
+          kq[2] = w[9] +% Vec<U32, L>.splat(SLH_SHA256_K[25])
+          w[10] = small1(w[8]) +% w[3]
+          kq[3] = w[10] +% Vec<U32, L>.splat(SLH_SHA256_K[26])
+          for (i in 0u64 until 4) {
+            val (ne, na) = round(a, b, c2, d, e, f, g, h, kq[i])
+            h = g; g = f; f = e; e = ne; d = c2; c2 = b; b = a; a = na
+          }
+          w[11] = small1(w[9]) +% w[4]
+          kq[0] = w[11] +% Vec<U32, L>.splat(SLH_SHA256_K[27])
+          w[12] = small1(w[10]) +% w[5]
+          kq[1] = w[12] +% Vec<U32, L>.splat(SLH_SHA256_K[28])
+          w[13] = small1(w[11]) +% w[6]
+          kq[2] = w[13] +% Vec<U32, L>.splat(SLH_SHA256_K[29])
+          w[14] = small1(w[12]) +% w[7] +% Vec<U32, L>.splat(fkWasmSmall0U(FK_WASM_F_BITS))
+          kq[3] = w[14] +% Vec<U32, L>.splat(SLH_SHA256_K[30])
+          for (i in 0u64 until 4) {
+            val (ne, na) = round(a, b, c2, d, e, f, g, h, kq[i])
+            h = g; g = f; f = e; e = ne; d = c2; c2 = b; b = a; a = na
+          }
+          w[15] = small1(w[13]) +% w[8] +% small0(w[0]) +% Vec<U32, L>.splat(FK_WASM_F_BITS)
+          kq[0] = w[15] +% Vec<U32, L>.splat(SLH_SHA256_K[31])
+          w[0] = small1(w[14]) +% w[9] +% lu[4] +% w[0]
+          kq[1] = w[0] +% Vec<U32, L>.splat(SLH_SHA256_K[32])
+          w[1] = small1(w[15]) +% w[10] +% small0(w[2]) +% w[1]
+          kq[2] = w[1] +% Vec<U32, L>.splat(SLH_SHA256_K[33])
+          w[2] = small1(w[0]) +% w[11] +% cu[11] +% w[2]
+          kq[3] = w[2] +% Vec<U32, L>.splat(SLH_SHA256_K[34])
+          for (i in 0u64 until 4) {
+            val (ne, na) = round(a, b, c2, d, e, f, g, h, kq[i])
+            h = g; g = f; f = e; e = ne; d = c2; c2 = b; b = a; a = na
+          }
+          // From W35 on the schedule is the general one.
+          for (t in 35u64 until 51) {
+            w[t & 15] = w[t & 15] +% small0(w[(t + 1) & 15]) +% w[(t + 9) & 15] +% small1(w[(t + 14) & 15])
+            val (ne, na) = round(a, b, c2, d, e, f, g, h, w[t & 15] +% Vec<U32, L>.splat(SLH_SHA256_K[t]))
+            h = g; g = f; f = e; e = ne; d = c2; c2 = b; b = a; a = na
+          }
+          for (t in 51u64 until 64) {
+            w[t & 15] = w[t & 15] +% small0(w[(t + 1) & 15]) +% w[(t + 9) & 15] +% small1(w[(t + 14) & 15])
+            val (ne, na) = round(a, b, c2, d, e, f, g, h, w[t & 15] +% Vec<U32, L>.splat(SLH_SHA256_K[t]))
+            h = g; g = f; f = e; e = ne; d = c2; c2 = b; b = a; a = na
+          }
+          dg[0] = a +% m[0]
+          dg[1] = b +% m[1]
+          dg[2] = c2 +% m[2]
+          dg[3] = d +% m[3]
+          if (capture) {
+            val take = Vec<U32, L>.splat(slhDigitMask(digits[c], it))
+            for (j in 0u64 until 4) { saved[j] = blend(take, dg[j], saved[j]) }
+          }
+        }
+        if (capture) {
+          for (j in 0u64 until 4) { saved[j].store(words, L * j) }
+          for (j in 0u64 until 4) {
+            sel.storeBe32(16 * c + 4 * j, words[L * j + (captureLane & (L - 1))])
+          }
+        }
+        // The chain end into the pending T_len block. It starts at byte 22 + 16 c of the
+        // message, that is at byte 22, 38, 54 or 6 of a block: the low half of one word,
+        // three whole words and the high half of a fifth.
+        val m0 = dg[0] >> 16
+        val m1 = (dg[0] << 16) | (dg[1] >> 16)
+        val m2 = (dg[1] << 16) | (dg[2] >> 16)
+        val m3 = (dg[2] << 16) | (dg[3] >> 16)
+        val m4 = dg[3] << 16
+        if (phase == 0) {
+          tw[5] = tw[5] | m0
+          tw[6] = m1; tw[7] = m2; tw[8] = m3; tw[9] = m4
+        } else if (phase == 1) {
+          tw[9] = tw[9] | m0
+          tw[10] = m1; tw[11] = m2; tw[12] = m3; tw[13] = m4
+        } else if (phase == 2) {
+          tw[13] = tw[13] | m0
+          tw[14] = m1; tw[15] = m2
+        } else {
+          tw[1] = tw[1] | m0
+          tw[2] = m1; tw[3] = m2; tw[4] = m3; tw[5] = m4
+        }
+      } else {
+        // The last block: six bytes of chain 34, 0x80, zeros and the length.
+        tw[1] = tw[1] | pad
+        tw[15] = Vec<U32, L>.splat(FK_WASM_T_BITS)
+      }
+      if (phase == 2 || c == 35) {
+        for (i in 0u64 until 16) { tw[i].store(blk, L * i) }
+        val initial = tst
+        compress(tst, blk, initial)
+        // The next block starts with the six bytes of this chain end that did not fit.
+        tw[0] = (dg[2] << 16) | (dg[3] >> 16)
+        tw[1] = dg[3] << 16
+        for (i in 2u64 until 16) { tw[i] = zero }
+      }
+    }
+    for (l in 0u64 until L) {
+      for (j in 0u64 until 4) { out.storeBe32(32 * l + 4 * j, tst[L * j + l]) }
+      out.storeBe64(32 * l + 16, 0u64)
+      out.storeBe64(32 * l + 24, 0u64)
+    }
+  }
+}
+
+// Full T_len compression and an address-prefixed F/H compression.
+instance FkWasmSha256X1 = FkWasmSha256(4, 0)
+instance SlhWasmSha256After5 = FkWasmSha256(4, 5)
+
+// Four independent short tweaks, in word-major SIMD128 lanes. FORS and the
+// larger WOTS+ sets share this path. Pair tweaks here are SHA2-128 H.
+@noabort(strict)
+fun slhWasmSha256Chain4(
+  nodes: &mut Array<Secret<U8>, 128>, selected: &mut Array<Secret<U8>, 32>,
+  hash: &SlhHash, batch: &SlhBatchAddress, right: &Array<Secret<U8>, 128>,
+  pair: Bool, derive: Bool, run: U32, captureLane: U32, digit: Secret<U32>,
+  recover: Bool, starts: Secret<Vec<U32, 4>>
+) {
+  val n = hash.n
+  if (n != 16u64 && n != 24u64 && n != 32u64) { return }
+  if (pair && n != 16u64) { return }
+  val words = n / 4u64
+  val length = if (pair) { 8u64 } else { words }
+  var block: Array<Secret<U32>, 64> = [0u32; 64]
+  var mid: Array<Secret<U32>, 32> = [0u32; 32]
+  for (word in 0u64 until 8u64) { Vec<U32, 4>.splat(hash.sha256[word]).store(mid, 4u64 * word) }
+  var prefix = mid
+  var ends: Array<Secret<U32>, 32> = [0u32; 32]
+  var tail: Array<U32, 4> = [0u32; 4]
+  for (lane in 0u64 until 4u64) {
+    val a = slhBatchLane(batch, lane)
+    block[lane] = (a.layer << 24) | (a.tree >> 40).truncU32()
+    block[4u64 + lane] = (a.tree >> 8).truncU32()
+    block[8u64 + lane] = fkWasmWord2(a.tree, a.kind, a.keyPair)
+    block[12u64 + lane] = (a.keyPair << 16) | (a.heightOrChain >> 16)
+    block[16u64 + lane] = (a.heightOrChain << 16) | (a.indexOrStep >> 16)
+    tail[lane] = a.indexOrStep << 16
+    for (word in 0u64 until 8u64) {
+      if (word < words) { ends[4u64 * word + lane] = nodes.loadBe32(32u64 * lane + 4u64 * word) }
+      if (pair && word < 4u64) { ends[16u64 + 4u64 * (word & 3u64) + lane] = right.loadBe32(32u64 * lane + 4u64 * word) }
+    }
+  }
+  Vec<U32, 4>.splat((86u64 +% 4u64 *% length).truncU32() << 3).store(block, 60)
+  if (run > 15u32) { return }
+  val rounds = if (derive) { run +% 1u32 } else { run }
+  val kind = Vec<U32, 4>.load(block, 8)
+  val start = Vec<U32, 4>.load(tail, 0)
+  val prfKind = if (batch.base.kind == SLH_FORS_TREE) { SLH_FORS_PRF } else { SLH_WOTS_PRF }
+  for (i in 0u32 until rounds) {
+    val prf = derive && i == 0u32
+    val step = if (derive) { if (i == 0u32) { 0u32 } else { i -% 1u32 } } else { i }
+    val adr = start +% Vec<U32, 4>.splat(step << 16)
+    val kindWord = if (prf) {
+      (kind & Vec<U32, 4>.splat(0xff00ffffu32)) | Vec<U32, 4>.splat(prfKind << 16)
+    } else { kind }
+    kindWord.store(block, 8)
+    var upper: Secret<Vec<U32, 4>> = adr
+    for (word in 0u64 until 8u64) {
+      if (word < length) {
+        val value = Vec<U32, 4>.load(ends, 4u64 * word)
+        (upper | (value >> 16)).store(block, 20u64 + 4u64 * word)
+        upper = value << 16
+      }
+    }
+    val padding = if (length == 8u64) { 52u64 } else { 20u64 + 4u64 * (length & 7u64) }
+    (upper | Vec<U32, 4>.splat(0x8000u32)).store(block, padding)
+    if (i == 0u32 || (derive && i == 1u32)) {
+      prefix = mid
+      FkWasmSha256X1.prefix5(prefix, block)
+    }
+    var state = mid
+    SlhWasmSha256After5.compress(state, block, prefix)
+    if (recover) {
+      // step and the WOTS digits are in 0..15, so unsigned underflow means
+      // the corresponding lane has yet to reach its starting digit.
+      val keep = Vec<U32, 4>.splat(0u32) -% ((Vec<U32, 4>.splat(step) -% starts) >> 31)
+      for (j in 0u64 until 8) {
+        val pos = j * 4
+        blend(keep, Vec<U32, 4>.load(ends, pos), Vec<U32, 4>.load(state, pos)).store(ends, pos)
+      }
+    } else { ends = state }
+    if (derive && captureLane < 4u32) {
+      val take = slhDigitMask(digit, i)
+      for (word in 0u64 until 8u64) {
+        val offset = 4u64 * word
+        val value = ends[offset + (captureLane.toU64() & 3u64)]
+        selected.storeBe32(offset, (take & value) | (~take & selected.loadBe32(offset)))
+      }
+    }
+  }
+  for (lane in 0u64 until 4u64) {
+    for (word in 0u64 until 8u64) {
+      nodes.storeBe32(32u64 * lane + 4u64 * word, ends[4u64 * word + lane])
+    }
+  }
+}
+
+inline fun slhWasmSha256Tweak4(
+  nodes: &mut Array<Secret<U8>, 128>, selected: &mut Array<Secret<U8>, 32>,
+  hash: &SlhHash, batch: &SlhBatchAddress, right: &Array<Secret<U8>, 128>,
+  pair: Bool, derive: Bool, run: U32, captureLane: U32, digit: Secret<U32>
+) {
+  slhWasmSha256Chain4(nodes, selected, hash, batch, right, pair, derive, run, captureLane, digit,
+    false, Vec<U32, 4>.splat(0u32))
+}

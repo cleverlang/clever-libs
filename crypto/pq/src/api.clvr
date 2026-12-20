@@ -1,0 +1,1301 @@
+package pq
+
+public import self.keccak.*
+public import self.mlkem.*
+public import self.mldsa.*
+import self.slhdsa.*
+
+
+// Public C & WebAssembly ABI for clever-pq: NIST FIPS 203 (ML-KEM-768, ML-KEM-1024)
+// NIST FIPS 204 (ML-DSA-44, ML-DSA-65, ML-DSA-87), and all FIPS 205 SLH-DSA sets.
+//
+// Every export is `@noabort(strict)`: zero traps, zero heap allocation, zero `unsafe`,
+// caller-owned buffers, and compiler-enforced `Secret<..>` constant-time types.
+
+// ---- ML-KEM-768 (FIPS 203) ----
+
+@noabort(strict)
+export fun pq_mlkem768_keygen_internal(
+  ek: &mut Array<U8, 1184>,
+  dk: &mut Array<Secret<U8>, 2400>,
+  d: &Array<Secret<U8>, 32>,
+  z: &Array<Secret<U8>, 32>
+) {
+  mlkem768Keygen(ek, dk, d, z)
+}
+
+@noabort(strict)
+export fun pq_mlkem768_encaps_internal(
+  ct: &mut Array<U8, 1088>,
+  ss: &mut Array<Secret<U8>, 32>,
+  ek: &Array<U8, 1184>,
+  m: &Array<Secret<U8>, 32>
+) {
+  mlkem768Encaps(ct, ss, ek, m)
+}
+
+@noabort(strict)
+export fun pq_mlkem768_decaps(
+  ss: &mut Array<Secret<U8>, 32>,
+  dk: &Array<Secret<U8>, 2400>,
+  ct: &Array<U8, 1088>
+) {
+  mlkem768Decaps(ss, dk, ct)
+}
+
+@noabort(strict)
+export fun pq_mlkem768_check_ek(ek: &Array<U8, 1184>): Bool =
+  mlkem768CheckEk(ek)
+
+@noabort(strict)
+export fun pq_mlkem768_check_dk(dk: &Array<Secret<U8>, 2400>): Bool =
+  mlkem768CheckDk(dk)
+
+// ---- ML-KEM-1024 (FIPS 203) ----
+
+@noabort(strict)
+export fun pq_mlkem1024_keygen_internal(
+  ek: &mut Array<U8, 1568>,
+  dk: &mut Array<Secret<U8>, 3168>,
+  d: &Array<Secret<U8>, 32>,
+  z: &Array<Secret<U8>, 32>
+) {
+  mlkem1024Keygen(ek, dk, d, z)
+}
+
+@noabort(strict)
+export fun pq_mlkem1024_encaps_internal(
+  ct: &mut Array<U8, 1568>,
+  ss: &mut Array<Secret<U8>, 32>,
+  ek: &Array<U8, 1568>,
+  m: &Array<Secret<U8>, 32>
+) {
+  mlkem1024Encaps(ct, ss, ek, m)
+}
+
+@noabort(strict)
+export fun pq_mlkem1024_decaps(
+  ss: &mut Array<Secret<U8>, 32>,
+  dk: &Array<Secret<U8>, 3168>,
+  ct: &Array<U8, 1568>
+) {
+  mlkem1024Decaps(ss, dk, ct)
+}
+
+@noabort(strict)
+export fun pq_mlkem1024_check_ek(ek: &Array<U8, 1568>): Bool =
+  mlkem1024CheckEk(ek)
+
+@noabort(strict)
+export fun pq_mlkem1024_check_dk(dk: &Array<Secret<U8>, 3168>): Bool =
+  mlkem1024CheckDk(dk)
+
+// ---- ML-DSA-44 (FIPS 204) ----
+
+@noabort(strict)
+export fun pq_mldsa44_keygen_internal(
+  pk: &mut Array<U8, 1312>,
+  sk: &mut Array<Secret<U8>, 2560>,
+  xi: &Array<Secret<U8>, 32>
+) {
+  mldsa44Keygen(pk, sk, xi)
+}
+
+@noabort(strict)
+export fun pq_mldsa44_sign_internal(
+  sig: &mut Array<U8, 2420>,
+  sk: &Array<Secret<U8>, 2560>,
+  msg: &Bytes,
+  rnd: &Array<Secret<U8>, 32>
+): Bool = mldsa44SignInternal(sig, sk, msg, rnd)
+
+@noabort(strict)
+export fun pq_mldsa44_sign(
+  sig: &mut Array<U8, 2420>,
+  sk: &Array<Secret<U8>, 2560>,
+  msg: &Bytes,
+  ctx: &Bytes,
+  rnd: &Array<Secret<U8>, 32>
+): Bool = mldsa44SignPure(sig, sk, msg, ctx, rnd)
+
+@noabort(strict)
+export fun pq_mldsa44_sign_mu(
+  sig: &mut Array<U8, 2420>,
+  sk: &Array<Secret<U8>, 2560>,
+  mu: &Array<U8, 64>,
+  rnd: &Array<Secret<U8>, 32>
+): Bool = mldsa44SignMu(sig, sk, mu, rnd)
+
+@noabort(strict)
+export fun pq_mldsa44_verify_internal(
+  pk: &Array<U8, 1312>,
+  msg: &Bytes,
+  sig: &Array<U8, 2420>
+): Bool = mldsa44VerifyInternal(pk, msg, sig)
+
+@noabort(strict)
+export fun pq_mldsa44_verify(
+  pk: &Array<U8, 1312>,
+  msg: &Bytes,
+  ctx: &Bytes,
+  sig: &Array<U8, 2420>
+): Bool = mldsa44VerifyPure(pk, msg, ctx, sig)
+
+@noabort(strict)
+export fun pq_mldsa44_verify_mu(
+  pk: &Array<U8, 1312>,
+  mu: &Array<U8, 64>,
+  sig: &Array<U8, 2420>
+): Bool = mldsa44VerifyMu(pk, mu, sig)
+
+// ---- ML-DSA-65 (FIPS 204) ----
+
+@noabort(strict)
+export fun pq_mldsa65_keygen_internal(
+  pk: &mut Array<U8, 1952>,
+  sk: &mut Array<Secret<U8>, 4032>,
+  xi: &Array<Secret<U8>, 32>
+) {
+  mldsa65Keygen(pk, sk, xi)
+}
+
+@noabort(strict)
+export fun pq_mldsa65_sign_internal(
+  sig: &mut Array<U8, 3309>,
+  sk: &Array<Secret<U8>, 4032>,
+  msg: &Bytes,
+  rnd: &Array<Secret<U8>, 32>
+): Bool = mldsa65SignInternal(sig, sk, msg, rnd)
+
+@noabort(strict)
+export fun pq_mldsa65_sign(
+  sig: &mut Array<U8, 3309>,
+  sk: &Array<Secret<U8>, 4032>,
+  msg: &Bytes,
+  ctx: &Bytes,
+  rnd: &Array<Secret<U8>, 32>
+): Bool = mldsa65SignPure(sig, sk, msg, ctx, rnd)
+
+@noabort(strict)
+export fun pq_mldsa65_sign_mu(
+  sig: &mut Array<U8, 3309>,
+  sk: &Array<Secret<U8>, 4032>,
+  mu: &Array<U8, 64>,
+  rnd: &Array<Secret<U8>, 32>
+): Bool = mldsa65SignMu(sig, sk, mu, rnd)
+
+@noabort(strict)
+export fun pq_mldsa65_verify_internal(
+  pk: &Array<U8, 1952>,
+  msg: &Bytes,
+  sig: &Array<U8, 3309>
+): Bool = mldsa65VerifyInternal(pk, msg, sig)
+
+@noabort(strict)
+export fun pq_mldsa65_verify(
+  pk: &Array<U8, 1952>,
+  msg: &Bytes,
+  ctx: &Bytes,
+  sig: &Array<U8, 3309>
+): Bool = mldsa65VerifyPure(pk, msg, ctx, sig)
+
+@noabort(strict)
+export fun pq_mldsa65_verify_mu(
+  pk: &Array<U8, 1952>,
+  mu: &Array<U8, 64>,
+  sig: &Array<U8, 3309>
+): Bool = mldsa65VerifyMu(pk, mu, sig)
+
+// ---- ML-DSA-87 (FIPS 204) ----
+
+@noabort(strict)
+export fun pq_mldsa87_keygen_internal(
+  pk: &mut Array<U8, 2592>,
+  sk: &mut Array<Secret<U8>, 4896>,
+  xi: &Array<Secret<U8>, 32>
+) {
+  mldsa87Keygen(pk, sk, xi)
+}
+
+@noabort(strict)
+export fun pq_mldsa87_sign_internal(
+  sig: &mut Array<U8, 4627>,
+  sk: &Array<Secret<U8>, 4896>,
+  msg: &Bytes,
+  rnd: &Array<Secret<U8>, 32>
+): Bool = mldsa87SignInternal(sig, sk, msg, rnd)
+
+@noabort(strict)
+export fun pq_mldsa87_sign(
+  sig: &mut Array<U8, 4627>,
+  sk: &Array<Secret<U8>, 4896>,
+  msg: &Bytes,
+  ctx: &Bytes,
+  rnd: &Array<Secret<U8>, 32>
+): Bool = mldsa87SignPure(sig, sk, msg, ctx, rnd)
+
+@noabort(strict)
+export fun pq_mldsa87_sign_mu(
+  sig: &mut Array<U8, 4627>,
+  sk: &Array<Secret<U8>, 4896>,
+  mu: &Array<U8, 64>,
+  rnd: &Array<Secret<U8>, 32>
+): Bool = mldsa87SignMu(sig, sk, mu, rnd)
+
+@noabort(strict)
+export fun pq_mldsa87_verify_internal(
+  pk: &Array<U8, 2592>,
+  msg: &Bytes,
+  sig: &Array<U8, 4627>
+): Bool = mldsa87VerifyInternal(pk, msg, sig)
+
+@noabort(strict)
+export fun pq_mldsa87_verify(
+  pk: &Array<U8, 2592>,
+  msg: &Bytes,
+  ctx: &Bytes,
+  sig: &Array<U8, 4627>
+): Bool = mldsa87VerifyPure(pk, msg, ctx, sig)
+
+@noabort(strict)
+export fun pq_mldsa87_verify_mu(
+  pk: &Array<U8, 2592>,
+  mu: &Array<U8, 64>,
+  sig: &Array<U8, 4627>
+): Bool = mldsa87VerifyMu(pk, mu, sig)
+
+// The SLH-DSA C and WebAssembly ABI. All buffers are caller owned.
+private const SLH_NO_CONTEXT: Array<U8, 0> = []
+
+
+// SLH-DSA-SHA2-128s
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128s_keygen_internal(
+  pk: &mut Array<U8, 32>, sk: &mut Array<Secret<U8>, 64>,
+  sk_seed: &Array<Secret<U8>, 16>, sk_prf: &Array<Secret<U8>, 16>, pk_seed: &Array<U8, 16>
+) {
+  slhKeygen(pk, sk, sk_seed, sk_prf, pk_seed, SLH_128S, false)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128s_sign_internal(
+  sig: &mut Array<U8, 7856>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+) {
+  val _ = slhSign(sig, sk, msg, SLH_NO_CONTEXT, 0, addrnd, hedged, SLH_128S, false, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128s_sign(
+  sig: &mut Array<U8, 7856>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, 0, addrnd, hedged, SLH_128S, false, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128s_sign_hardened(
+  sig: &mut Array<U8, 7856>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+): Bool {
+  pq_slhdsa_sha2_128s_sign(sig, sk, msg, ctx, addrnd, hedged)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128s_sign_prehash(
+  sig: &mut Array<U8, 7856>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, ctx: &Bytes, ph_id: U8, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, ph_id, addrnd, hedged, SLH_128S, false, SLH_PREHASH)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128s_verify_internal(
+  pk: &Array<U8, 32>, msg: &Bytes, sig: &Array<U8, 7856>
+): Bool {
+  slhVerify(pk, msg, SLH_NO_CONTEXT, 0, sig, SLH_128S, false, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128s_verify(
+  pk: &Array<U8, 32>, msg: &Bytes, ctx: &Bytes, sig: &Array<U8, 7856>
+): Bool {
+  slhVerify(pk, msg, ctx, 0, sig, SLH_128S, false, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128s_verify_prehash(
+  pk: &Array<U8, 32>, msg: &Bytes, ctx: &Bytes, ph_id: U8, sig: &Array<U8, 7856>
+): Bool {
+  slhVerify(pk, msg, ctx, ph_id, sig, SLH_128S, false, SLH_PREHASH)
+}
+
+// SLH-DSA-SHA2-128f
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128f_keygen_internal(
+  pk: &mut Array<U8, 32>, sk: &mut Array<Secret<U8>, 64>,
+  sk_seed: &Array<Secret<U8>, 16>, sk_prf: &Array<Secret<U8>, 16>, pk_seed: &Array<U8, 16>
+) {
+  slhKeygen(pk, sk, sk_seed, sk_prf, pk_seed, SLH_128F, false)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128f_sign_internal(
+  sig: &mut Array<U8, 17088>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+) {
+  val _ = slhSign(sig, sk, msg, SLH_NO_CONTEXT, 0, addrnd, hedged, SLH_128F, false, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128f_sign(
+  sig: &mut Array<U8, 17088>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, 0, addrnd, hedged, SLH_128F, false, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128f_sign_hardened(
+  sig: &mut Array<U8, 17088>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+): Bool {
+  pq_slhdsa_sha2_128f_sign(sig, sk, msg, ctx, addrnd, hedged)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128f_sign_prehash(
+  sig: &mut Array<U8, 17088>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, ctx: &Bytes, ph_id: U8, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, ph_id, addrnd, hedged, SLH_128F, false, SLH_PREHASH)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128f_verify_internal(
+  pk: &Array<U8, 32>, msg: &Bytes, sig: &Array<U8, 17088>
+): Bool {
+  slhVerify(pk, msg, SLH_NO_CONTEXT, 0, sig, SLH_128F, false, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128f_verify(
+  pk: &Array<U8, 32>, msg: &Bytes, ctx: &Bytes, sig: &Array<U8, 17088>
+): Bool {
+  slhVerify(pk, msg, ctx, 0, sig, SLH_128F, false, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_128f_verify_prehash(
+  pk: &Array<U8, 32>, msg: &Bytes, ctx: &Bytes, ph_id: U8, sig: &Array<U8, 17088>
+): Bool {
+  slhVerify(pk, msg, ctx, ph_id, sig, SLH_128F, false, SLH_PREHASH)
+}
+
+// SLH-DSA-SHA2-192s
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192s_keygen_internal(
+  pk: &mut Array<U8, 48>, sk: &mut Array<Secret<U8>, 96>,
+  sk_seed: &Array<Secret<U8>, 24>, sk_prf: &Array<Secret<U8>, 24>, pk_seed: &Array<U8, 24>
+) {
+  slhKeygen(pk, sk, sk_seed, sk_prf, pk_seed, SLH_192S, false)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192s_sign_internal(
+  sig: &mut Array<U8, 16224>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+) {
+  val _ = slhSign(sig, sk, msg, SLH_NO_CONTEXT, 0, addrnd, hedged, SLH_192S, false, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192s_sign(
+  sig: &mut Array<U8, 16224>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, 0, addrnd, hedged, SLH_192S, false, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192s_sign_hardened(
+  sig: &mut Array<U8, 16224>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+): Bool {
+  pq_slhdsa_sha2_192s_sign(sig, sk, msg, ctx, addrnd, hedged)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192s_sign_prehash(
+  sig: &mut Array<U8, 16224>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, ctx: &Bytes, ph_id: U8, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, ph_id, addrnd, hedged, SLH_192S, false, SLH_PREHASH)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192s_verify_internal(
+  pk: &Array<U8, 48>, msg: &Bytes, sig: &Array<U8, 16224>
+): Bool {
+  slhVerify(pk, msg, SLH_NO_CONTEXT, 0, sig, SLH_192S, false, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192s_verify(
+  pk: &Array<U8, 48>, msg: &Bytes, ctx: &Bytes, sig: &Array<U8, 16224>
+): Bool {
+  slhVerify(pk, msg, ctx, 0, sig, SLH_192S, false, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192s_verify_prehash(
+  pk: &Array<U8, 48>, msg: &Bytes, ctx: &Bytes, ph_id: U8, sig: &Array<U8, 16224>
+): Bool {
+  slhVerify(pk, msg, ctx, ph_id, sig, SLH_192S, false, SLH_PREHASH)
+}
+
+// SLH-DSA-SHA2-192f
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192f_keygen_internal(
+  pk: &mut Array<U8, 48>, sk: &mut Array<Secret<U8>, 96>,
+  sk_seed: &Array<Secret<U8>, 24>, sk_prf: &Array<Secret<U8>, 24>, pk_seed: &Array<U8, 24>
+) {
+  slhKeygen(pk, sk, sk_seed, sk_prf, pk_seed, SLH_192F, false)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192f_sign_internal(
+  sig: &mut Array<U8, 35664>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+) {
+  val _ = slhSign(sig, sk, msg, SLH_NO_CONTEXT, 0, addrnd, hedged, SLH_192F, false, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192f_sign(
+  sig: &mut Array<U8, 35664>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, 0, addrnd, hedged, SLH_192F, false, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192f_sign_hardened(
+  sig: &mut Array<U8, 35664>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+): Bool {
+  pq_slhdsa_sha2_192f_sign(sig, sk, msg, ctx, addrnd, hedged)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192f_sign_prehash(
+  sig: &mut Array<U8, 35664>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, ctx: &Bytes, ph_id: U8, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, ph_id, addrnd, hedged, SLH_192F, false, SLH_PREHASH)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192f_verify_internal(
+  pk: &Array<U8, 48>, msg: &Bytes, sig: &Array<U8, 35664>
+): Bool {
+  slhVerify(pk, msg, SLH_NO_CONTEXT, 0, sig, SLH_192F, false, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192f_verify(
+  pk: &Array<U8, 48>, msg: &Bytes, ctx: &Bytes, sig: &Array<U8, 35664>
+): Bool {
+  slhVerify(pk, msg, ctx, 0, sig, SLH_192F, false, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_192f_verify_prehash(
+  pk: &Array<U8, 48>, msg: &Bytes, ctx: &Bytes, ph_id: U8, sig: &Array<U8, 35664>
+): Bool {
+  slhVerify(pk, msg, ctx, ph_id, sig, SLH_192F, false, SLH_PREHASH)
+}
+
+// SLH-DSA-SHA2-256s
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256s_keygen_internal(
+  pk: &mut Array<U8, 64>, sk: &mut Array<Secret<U8>, 128>,
+  sk_seed: &Array<Secret<U8>, 32>, sk_prf: &Array<Secret<U8>, 32>, pk_seed: &Array<U8, 32>
+) {
+  slhKeygen(pk, sk, sk_seed, sk_prf, pk_seed, SLH_256S, false)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256s_sign_internal(
+  sig: &mut Array<U8, 29792>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+) {
+  val _ = slhSign(sig, sk, msg, SLH_NO_CONTEXT, 0, addrnd, hedged, SLH_256S, false, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256s_sign(
+  sig: &mut Array<U8, 29792>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, 0, addrnd, hedged, SLH_256S, false, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256s_sign_hardened(
+  sig: &mut Array<U8, 29792>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+): Bool {
+  pq_slhdsa_sha2_256s_sign(sig, sk, msg, ctx, addrnd, hedged)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256s_sign_prehash(
+  sig: &mut Array<U8, 29792>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, ctx: &Bytes, ph_id: U8, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, ph_id, addrnd, hedged, SLH_256S, false, SLH_PREHASH)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256s_verify_internal(
+  pk: &Array<U8, 64>, msg: &Bytes, sig: &Array<U8, 29792>
+): Bool {
+  slhVerify(pk, msg, SLH_NO_CONTEXT, 0, sig, SLH_256S, false, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256s_verify(
+  pk: &Array<U8, 64>, msg: &Bytes, ctx: &Bytes, sig: &Array<U8, 29792>
+): Bool {
+  slhVerify(pk, msg, ctx, 0, sig, SLH_256S, false, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256s_verify_prehash(
+  pk: &Array<U8, 64>, msg: &Bytes, ctx: &Bytes, ph_id: U8, sig: &Array<U8, 29792>
+): Bool {
+  slhVerify(pk, msg, ctx, ph_id, sig, SLH_256S, false, SLH_PREHASH)
+}
+
+// SLH-DSA-SHA2-256f
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256f_keygen_internal(
+  pk: &mut Array<U8, 64>, sk: &mut Array<Secret<U8>, 128>,
+  sk_seed: &Array<Secret<U8>, 32>, sk_prf: &Array<Secret<U8>, 32>, pk_seed: &Array<U8, 32>
+) {
+  slhKeygen(pk, sk, sk_seed, sk_prf, pk_seed, SLH_256F, false)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256f_sign_internal(
+  sig: &mut Array<U8, 49856>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+) {
+  val _ = slhSign(sig, sk, msg, SLH_NO_CONTEXT, 0, addrnd, hedged, SLH_256F, false, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256f_sign(
+  sig: &mut Array<U8, 49856>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, 0, addrnd, hedged, SLH_256F, false, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256f_sign_hardened(
+  sig: &mut Array<U8, 49856>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+): Bool {
+  pq_slhdsa_sha2_256f_sign(sig, sk, msg, ctx, addrnd, hedged)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256f_sign_prehash(
+  sig: &mut Array<U8, 49856>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, ctx: &Bytes, ph_id: U8, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, ph_id, addrnd, hedged, SLH_256F, false, SLH_PREHASH)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256f_verify_internal(
+  pk: &Array<U8, 64>, msg: &Bytes, sig: &Array<U8, 49856>
+): Bool {
+  slhVerify(pk, msg, SLH_NO_CONTEXT, 0, sig, SLH_256F, false, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256f_verify(
+  pk: &Array<U8, 64>, msg: &Bytes, ctx: &Bytes, sig: &Array<U8, 49856>
+): Bool {
+  slhVerify(pk, msg, ctx, 0, sig, SLH_256F, false, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_sha2_256f_verify_prehash(
+  pk: &Array<U8, 64>, msg: &Bytes, ctx: &Bytes, ph_id: U8, sig: &Array<U8, 49856>
+): Bool {
+  slhVerify(pk, msg, ctx, ph_id, sig, SLH_256F, false, SLH_PREHASH)
+}
+
+// SLH-DSA-SHAKE-128s
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128s_keygen_internal(
+  pk: &mut Array<U8, 32>, sk: &mut Array<Secret<U8>, 64>,
+  sk_seed: &Array<Secret<U8>, 16>, sk_prf: &Array<Secret<U8>, 16>, pk_seed: &Array<U8, 16>
+) {
+  slhKeygen(pk, sk, sk_seed, sk_prf, pk_seed, SLH_128S, true)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128s_sign_internal(
+  sig: &mut Array<U8, 7856>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+) {
+  val _ = slhSign(sig, sk, msg, SLH_NO_CONTEXT, 0, addrnd, hedged, SLH_128S, true, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128s_sign(
+  sig: &mut Array<U8, 7856>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, 0, addrnd, hedged, SLH_128S, true, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128s_sign_hardened(
+  sig: &mut Array<U8, 7856>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+): Bool {
+  pq_slhdsa_shake_128s_sign(sig, sk, msg, ctx, addrnd, hedged)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128s_sign_prehash(
+  sig: &mut Array<U8, 7856>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, ctx: &Bytes, ph_id: U8, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, ph_id, addrnd, hedged, SLH_128S, true, SLH_PREHASH)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128s_verify_internal(
+  pk: &Array<U8, 32>, msg: &Bytes, sig: &Array<U8, 7856>
+): Bool {
+  slhVerify(pk, msg, SLH_NO_CONTEXT, 0, sig, SLH_128S, true, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128s_verify(
+  pk: &Array<U8, 32>, msg: &Bytes, ctx: &Bytes, sig: &Array<U8, 7856>
+): Bool {
+  slhVerify(pk, msg, ctx, 0, sig, SLH_128S, true, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128s_verify_prehash(
+  pk: &Array<U8, 32>, msg: &Bytes, ctx: &Bytes, ph_id: U8, sig: &Array<U8, 7856>
+): Bool {
+  slhVerify(pk, msg, ctx, ph_id, sig, SLH_128S, true, SLH_PREHASH)
+}
+
+// SLH-DSA-SHAKE-128f
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128f_keygen_internal(
+  pk: &mut Array<U8, 32>, sk: &mut Array<Secret<U8>, 64>,
+  sk_seed: &Array<Secret<U8>, 16>, sk_prf: &Array<Secret<U8>, 16>, pk_seed: &Array<U8, 16>
+) {
+  slhKeygen(pk, sk, sk_seed, sk_prf, pk_seed, SLH_128F, true)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128f_sign_internal(
+  sig: &mut Array<U8, 17088>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+) {
+  val _ = slhSign(sig, sk, msg, SLH_NO_CONTEXT, 0, addrnd, hedged, SLH_128F, true, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128f_sign(
+  sig: &mut Array<U8, 17088>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, 0, addrnd, hedged, SLH_128F, true, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128f_sign_hardened(
+  sig: &mut Array<U8, 17088>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+): Bool {
+  pq_slhdsa_shake_128f_sign(sig, sk, msg, ctx, addrnd, hedged)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128f_sign_prehash(
+  sig: &mut Array<U8, 17088>, sk: &Array<Secret<U8>, 64>,
+  msg: &Bytes, ctx: &Bytes, ph_id: U8, addrnd: &Array<Secret<U8>, 16>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, ph_id, addrnd, hedged, SLH_128F, true, SLH_PREHASH)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128f_verify_internal(
+  pk: &Array<U8, 32>, msg: &Bytes, sig: &Array<U8, 17088>
+): Bool {
+  slhVerify(pk, msg, SLH_NO_CONTEXT, 0, sig, SLH_128F, true, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128f_verify(
+  pk: &Array<U8, 32>, msg: &Bytes, ctx: &Bytes, sig: &Array<U8, 17088>
+): Bool {
+  slhVerify(pk, msg, ctx, 0, sig, SLH_128F, true, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_128f_verify_prehash(
+  pk: &Array<U8, 32>, msg: &Bytes, ctx: &Bytes, ph_id: U8, sig: &Array<U8, 17088>
+): Bool {
+  slhVerify(pk, msg, ctx, ph_id, sig, SLH_128F, true, SLH_PREHASH)
+}
+
+// SLH-DSA-SHAKE-192s
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192s_keygen_internal(
+  pk: &mut Array<U8, 48>, sk: &mut Array<Secret<U8>, 96>,
+  sk_seed: &Array<Secret<U8>, 24>, sk_prf: &Array<Secret<U8>, 24>, pk_seed: &Array<U8, 24>
+) {
+  slhKeygen(pk, sk, sk_seed, sk_prf, pk_seed, SLH_192S, true)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192s_sign_internal(
+  sig: &mut Array<U8, 16224>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+) {
+  val _ = slhSign(sig, sk, msg, SLH_NO_CONTEXT, 0, addrnd, hedged, SLH_192S, true, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192s_sign(
+  sig: &mut Array<U8, 16224>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, 0, addrnd, hedged, SLH_192S, true, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192s_sign_hardened(
+  sig: &mut Array<U8, 16224>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+): Bool {
+  pq_slhdsa_shake_192s_sign(sig, sk, msg, ctx, addrnd, hedged)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192s_sign_prehash(
+  sig: &mut Array<U8, 16224>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, ctx: &Bytes, ph_id: U8, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, ph_id, addrnd, hedged, SLH_192S, true, SLH_PREHASH)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192s_verify_internal(
+  pk: &Array<U8, 48>, msg: &Bytes, sig: &Array<U8, 16224>
+): Bool {
+  slhVerify(pk, msg, SLH_NO_CONTEXT, 0, sig, SLH_192S, true, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192s_verify(
+  pk: &Array<U8, 48>, msg: &Bytes, ctx: &Bytes, sig: &Array<U8, 16224>
+): Bool {
+  slhVerify(pk, msg, ctx, 0, sig, SLH_192S, true, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192s_verify_prehash(
+  pk: &Array<U8, 48>, msg: &Bytes, ctx: &Bytes, ph_id: U8, sig: &Array<U8, 16224>
+): Bool {
+  slhVerify(pk, msg, ctx, ph_id, sig, SLH_192S, true, SLH_PREHASH)
+}
+
+// SLH-DSA-SHAKE-192f
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192f_keygen_internal(
+  pk: &mut Array<U8, 48>, sk: &mut Array<Secret<U8>, 96>,
+  sk_seed: &Array<Secret<U8>, 24>, sk_prf: &Array<Secret<U8>, 24>, pk_seed: &Array<U8, 24>
+) {
+  slhKeygen(pk, sk, sk_seed, sk_prf, pk_seed, SLH_192F, true)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192f_sign_internal(
+  sig: &mut Array<U8, 35664>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+) {
+  val _ = slhSign(sig, sk, msg, SLH_NO_CONTEXT, 0, addrnd, hedged, SLH_192F, true, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192f_sign(
+  sig: &mut Array<U8, 35664>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, 0, addrnd, hedged, SLH_192F, true, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192f_sign_hardened(
+  sig: &mut Array<U8, 35664>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+): Bool {
+  pq_slhdsa_shake_192f_sign(sig, sk, msg, ctx, addrnd, hedged)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192f_sign_prehash(
+  sig: &mut Array<U8, 35664>, sk: &Array<Secret<U8>, 96>,
+  msg: &Bytes, ctx: &Bytes, ph_id: U8, addrnd: &Array<Secret<U8>, 24>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, ph_id, addrnd, hedged, SLH_192F, true, SLH_PREHASH)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192f_verify_internal(
+  pk: &Array<U8, 48>, msg: &Bytes, sig: &Array<U8, 35664>
+): Bool {
+  slhVerify(pk, msg, SLH_NO_CONTEXT, 0, sig, SLH_192F, true, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192f_verify(
+  pk: &Array<U8, 48>, msg: &Bytes, ctx: &Bytes, sig: &Array<U8, 35664>
+): Bool {
+  slhVerify(pk, msg, ctx, 0, sig, SLH_192F, true, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_192f_verify_prehash(
+  pk: &Array<U8, 48>, msg: &Bytes, ctx: &Bytes, ph_id: U8, sig: &Array<U8, 35664>
+): Bool {
+  slhVerify(pk, msg, ctx, ph_id, sig, SLH_192F, true, SLH_PREHASH)
+}
+
+// SLH-DSA-SHAKE-256s
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256s_keygen_internal(
+  pk: &mut Array<U8, 64>, sk: &mut Array<Secret<U8>, 128>,
+  sk_seed: &Array<Secret<U8>, 32>, sk_prf: &Array<Secret<U8>, 32>, pk_seed: &Array<U8, 32>
+) {
+  slhKeygen(pk, sk, sk_seed, sk_prf, pk_seed, SLH_256S, true)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256s_sign_internal(
+  sig: &mut Array<U8, 29792>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+) {
+  val _ = slhSign(sig, sk, msg, SLH_NO_CONTEXT, 0, addrnd, hedged, SLH_256S, true, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256s_sign(
+  sig: &mut Array<U8, 29792>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, 0, addrnd, hedged, SLH_256S, true, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256s_sign_hardened(
+  sig: &mut Array<U8, 29792>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+): Bool {
+  pq_slhdsa_shake_256s_sign(sig, sk, msg, ctx, addrnd, hedged)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256s_sign_prehash(
+  sig: &mut Array<U8, 29792>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, ctx: &Bytes, ph_id: U8, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, ph_id, addrnd, hedged, SLH_256S, true, SLH_PREHASH)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256s_verify_internal(
+  pk: &Array<U8, 64>, msg: &Bytes, sig: &Array<U8, 29792>
+): Bool {
+  slhVerify(pk, msg, SLH_NO_CONTEXT, 0, sig, SLH_256S, true, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256s_verify(
+  pk: &Array<U8, 64>, msg: &Bytes, ctx: &Bytes, sig: &Array<U8, 29792>
+): Bool {
+  slhVerify(pk, msg, ctx, 0, sig, SLH_256S, true, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256s_verify_prehash(
+  pk: &Array<U8, 64>, msg: &Bytes, ctx: &Bytes, ph_id: U8, sig: &Array<U8, 29792>
+): Bool {
+  slhVerify(pk, msg, ctx, ph_id, sig, SLH_256S, true, SLH_PREHASH)
+}
+
+// SLH-DSA-SHAKE-256f
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256f_keygen_internal(
+  pk: &mut Array<U8, 64>, sk: &mut Array<Secret<U8>, 128>,
+  sk_seed: &Array<Secret<U8>, 32>, sk_prf: &Array<Secret<U8>, 32>, pk_seed: &Array<U8, 32>
+) {
+  slhKeygen(pk, sk, sk_seed, sk_prf, pk_seed, SLH_256F, true)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256f_sign_internal(
+  sig: &mut Array<U8, 49856>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+) {
+  val _ = slhSign(sig, sk, msg, SLH_NO_CONTEXT, 0, addrnd, hedged, SLH_256F, true, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256f_sign(
+  sig: &mut Array<U8, 49856>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, 0, addrnd, hedged, SLH_256F, true, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256f_sign_hardened(
+  sig: &mut Array<U8, 49856>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, ctx: &Bytes, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+): Bool {
+  pq_slhdsa_shake_256f_sign(sig, sk, msg, ctx, addrnd, hedged)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256f_sign_prehash(
+  sig: &mut Array<U8, 49856>, sk: &Array<Secret<U8>, 128>,
+  msg: &Bytes, ctx: &Bytes, ph_id: U8, addrnd: &Array<Secret<U8>, 32>, hedged: Bool
+): Bool {
+  slhSign(sig, sk, msg, ctx, ph_id, addrnd, hedged, SLH_256F, true, SLH_PREHASH)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256f_verify_internal(
+  pk: &Array<U8, 64>, msg: &Bytes, sig: &Array<U8, 49856>
+): Bool {
+  slhVerify(pk, msg, SLH_NO_CONTEXT, 0, sig, SLH_256F, true, SLH_INTERNAL)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256f_verify(
+  pk: &Array<U8, 64>, msg: &Bytes, ctx: &Bytes, sig: &Array<U8, 49856>
+): Bool {
+  slhVerify(pk, msg, ctx, 0, sig, SLH_256F, true, SLH_PURE)
+}
+
+@noabort(strict)
+export fun pq_slhdsa_shake_256f_verify_prehash(
+  pk: &Array<U8, 64>, msg: &Bytes, ctx: &Bytes, ph_id: U8, sig: &Array<U8, 49856>
+): Bool {
+  slhVerify(pk, msg, ctx, ph_id, sig, SLH_256F, true, SLH_PREHASH)
+}
+
+// Private scheduler ABI. See jobs.clvr for the staged signing operations.
+
+@noabort(strict)
+export fun slhdsa_prepare(
+  set: U8, layers: U8, hedged: Bool, sk: &Slice<Secret<U8>>, msg: &Bytes, ctx: &Bytes,
+  addrnd: &Slice<Secret<U8>>, plan: &mut Bytes
+): Bool {
+  val ok = slhPrepareJob(set, layers, hedged, sk, msg, ctx, addrnd, plan)
+  if (!ok) { plan.fill(0u8) }
+  ok
+}
+
+@noabort(strict)
+export fun slhdsa_fors_job(
+  set: U8, sk: &Slice<Secret<U8>>, plan: &Bytes, tree: U32, part: U32,
+  row: &mut Slice<Secret<U8>>
+): Bool {
+  val ok = slhForsPartJob(set, sk, plan, tree, part, row)
+  if (!ok) { row.fill(0u8) }
+  ok
+}
+
+@noabort(strict)
+export fun slhdsa_xmss_job(
+  set: U8, phase: U8, sk: &Slice<Secret<U8>>, plan: &Bytes, layer: U32, part: U32,
+  wots_input: &Slice<Secret<U8>>, row: &mut Slice<Secret<U8>>
+): Bool {
+  val ok = slhXmssPartJob(set, phase, sk, plan, layer, part, wots_input, row)
+  if (!ok) { row.fill(0u8) }
+  ok
+}
+
+@noabort(strict)
+export fun slhdsa_cache_build_job(
+  set: U8, layers: U8, phase: U8, sk: &Slice<Secret<U8>>, entry: U32,
+  link_nodes: &Slice<Secret<U8>>, row: &mut Slice<Secret<U8>>
+): Bool {
+  val ok = slhCacheBuildJob(set, layers, phase, sk, entry, link_nodes, row)
+  if (!ok) { row.fill(0u8) }
+  ok
+}
+
+@noabort(strict)
+export fun slhdsa_join_hardened(
+  set: U8, phase: U8, hedged: Bool, sk: &Slice<Secret<U8>>, msg: &Bytes,
+  ctx: &Bytes, addrnd: &Slice<Secret<U8>>, plan: &Bytes, fors_rows: &Slice<Secret<U8>>,
+  xmss_rows: &Slice<Secret<U8>>, cache: &Slice<Secret<U8>>, inputs: &mut Slice<Secret<U8>>,
+  stage: &mut Slice<Secret<U8>>, sig: &mut Bytes
+): Bool {
+  val ok = slhJoinJob(set, phase, hedged, sk, msg, ctx, addrnd, plan, fors_rows, xmss_rows, cache, inputs, stage, sig)
+  if (!ok) {
+    inputs.fill(0u8)
+    stage.fill(0u8)
+    sig.fill(0u8)
+  }
+  ok
+}
+
+
+// Scheduler-only exports. The C Signer owns the private rows, stage, and
+// verdict bytes for the entire request and joins workers before releasing.
+@noabort(strict)
+export fun slhdsa_fors_tree_job(
+  set: U8, sk: &Slice<Secret<U8>>, plan: &Bytes, tree: U32, part: U32, twin: Bool,
+  root: &mut Slice<Secret<U8>>, payload: &mut Slice<Secret<U8>>
+): Bool = slhForsTreeJob(set, sk, plan, tree, part, twin, root, payload)
+
+@noabort(strict)
+export fun slhdsa_xmss_tree_job(
+  set: U8, sk: &Slice<Secret<U8>>, plan: &Bytes, layer: U32, part: U32, twin: Bool,
+  root: &mut Slice<Secret<U8>>, payload: &mut Slice<Secret<U8>>
+): Bool = slhXmssTreeJob(set, sk, plan, layer, part, twin, root, payload)
+
+@noabort(strict)
+export fun slhdsa_verify_prepare(
+  set: U8, hedged: Bool, sk: &Slice<Secret<U8>>, msg: &Bytes, ctx: &Bytes,
+  addrnd: &Slice<Secret<U8>>, plan: &Bytes, stage: &Slice<Secret<U8>>, digest: &mut Array<U8, 64>
+): Bool {
+  val ok = slhJobVerifyPrepare(set, hedged, sk, msg, ctx, addrnd, plan, stage, digest)
+  if (!ok) { digest.fill(0u8) }
+  ok
+}
+
+@noabort(strict)
+export fun slhdsa_verify_slot(
+  set: U8, slot: U32, sk: &Slice<Secret<U8>>, digest: &Array<U8, 64>,
+  stage: &Slice<Secret<U8>>, inputs: &Slice<Secret<U8>>, diff: &mut Array<Secret<U8>, 1>
+): Bool = slhJobVerifySlot(set, slot, sk, digest, stage, inputs, diff)
+
+@noabort(strict)
+export fun slhdsa_release(
+  set: U8, diffs: &Slice<Secret<U8>>, stage: &Slice<Secret<U8>>, sig: &mut Bytes
+): Bool = slhJobRelease(set, diffs, stage, sig)
+
+// The scheduler retains the private stage until every slot has joined.
+@noabort(strict)
+export fun slhdsa_packed_tree(
+  set: U8, fors: Bool, height: U32, index: U32, part: U32, twin: Bool, prefer_x4: Bool,
+  sk: &Slice<Secret<U8>>, plan: &Bytes, root: &mut Slice<Secret<U8>>, path: &mut Slice<Secret<U8>>
+): Bool = slhPackedTree(set, fors, height, index, part, twin, prefer_x4, sk, plan, root, path)
+
+@noabort(strict)
+export fun slhdsa_reduce_slot(
+  set: U8, slot: U32, height: U32, sk: &Slice<Secret<U8>>, plan: &Bytes, rows: &Slice<Secret<U8>>,
+  cache: &Slice<Secret<U8>>, root: &mut Slice<Secret<U8>>, stage: &mut Slice<Secret<U8>>
+): Bool = slhReduceSlot(set, slot, height, sk, plan, rows, cache, root, stage)
+
+@noabort(strict)
+export fun slhdsa_reduce_fors_tree(
+  set: U8, tree: U32, sk: &Slice<Secret<U8>>, plan: &Bytes, rows: &Slice<Secret<U8>>,
+  pair: &mut Slice<Secret<U8>>, path: &mut Slice<Secret<U8>>
+): Bool = slhReduceForsTree(set, tree, sk, plan, rows, pair, path)
+
+// ---- Prepared keys (opaque, same-build caches of the expanded key; not a wire format) ----
+//
+// A key used many times is expanded once into caller-owned buffers; later operations skip the
+// matrix sampling, hashing and key NTTs and give byte-identical results to the plain exports.
+// Public caches (pek / ppk) hold only public data. Secret caches (pdk / psk) hold the expanded
+// secret key: the caller must wipe them. prepare_dk / prepare_sk fill both caches and return the
+// FIPS key-check result (ML-DSA: recomputed t0 and tr must match). Sizes in words:
+//   ML-KEM-768  pek 3088 U16, pdk 784 U16    ML-KEM-1024 pek 5136 U16,  pdk 1040 U16
+//   ML-DSA-44   ppk 5136 U32, psk 3080 U32   ML-DSA-65   ppk 9232 U32,  psk 4360 U32
+//   ML-DSA-87   ppk 16400 U32, psk 5896 U32
+
+@noabort(strict)
+export fun pq_mldsa44_prepare_pk(ppk: &mut Array<U32, 5136>, pk: &Array<U8, 1312>) {
+  mldsa44PreparePk(ppk, pk)
+}
+
+@noabort(strict)
+export fun pq_mldsa44_prepare_sk(
+  ppk: &mut Array<U32, 5136>,
+  psk: &mut Array<Secret<U32>, 3080>,
+  sk: &Array<Secret<U8>, 2560>
+): Bool = mldsa44PrepareSk(ppk, psk, sk)
+
+@noabort(strict)
+export fun pq_mldsa44_sign_prepared(
+  sig: &mut Array<U8, 2420>,
+  ppk: &Array<U32, 5136>,
+  psk: &Array<Secret<U32>, 3080>,
+  msg: &Bytes,
+  ctx: &Bytes,
+  rnd: &Array<Secret<U8>, 32>
+): Bool = mldsa44SignPrepared(sig, ppk, psk, msg, ctx, rnd)
+
+@noabort(strict)
+export fun pq_mldsa44_verify_prepared(
+  ppk: &Array<U32, 5136>,
+  msg: &Bytes,
+  ctx: &Bytes,
+  sig: &Array<U8, 2420>
+): Bool = mldsa44VerifyPrepared(ppk, msg, ctx, sig)
+
+@noabort(strict)
+export fun pq_mldsa65_prepare_pk(ppk: &mut Array<U32, 9232>, pk: &Array<U8, 1952>) {
+  mldsa65PreparePk(ppk, pk)
+}
+
+@noabort(strict)
+export fun pq_mldsa65_prepare_sk(
+  ppk: &mut Array<U32, 9232>,
+  psk: &mut Array<Secret<U32>, 4360>,
+  sk: &Array<Secret<U8>, 4032>
+): Bool = mldsa65PrepareSk(ppk, psk, sk)
+
+@noabort(strict)
+export fun pq_mldsa65_sign_prepared(
+  sig: &mut Array<U8, 3309>,
+  ppk: &Array<U32, 9232>,
+  psk: &Array<Secret<U32>, 4360>,
+  msg: &Bytes,
+  ctx: &Bytes,
+  rnd: &Array<Secret<U8>, 32>
+): Bool = mldsa65SignPrepared(sig, ppk, psk, msg, ctx, rnd)
+
+@noabort(strict)
+export fun pq_mldsa65_verify_prepared(
+  ppk: &Array<U32, 9232>,
+  msg: &Bytes,
+  ctx: &Bytes,
+  sig: &Array<U8, 3309>
+): Bool = mldsa65VerifyPrepared(ppk, msg, ctx, sig)
+
+@noabort(strict)
+export fun pq_mldsa87_prepare_pk(ppk: &mut Array<U32, 16400>, pk: &Array<U8, 2592>) {
+  mldsa87PreparePk(ppk, pk)
+}
+
+@noabort(strict)
+export fun pq_mldsa87_prepare_sk(
+  ppk: &mut Array<U32, 16400>,
+  psk: &mut Array<Secret<U32>, 5896>,
+  sk: &Array<Secret<U8>, 4896>
+): Bool = mldsa87PrepareSk(ppk, psk, sk)
+
+@noabort(strict)
+export fun pq_mldsa87_sign_prepared(
+  sig: &mut Array<U8, 4627>,
+  ppk: &Array<U32, 16400>,
+  psk: &Array<Secret<U32>, 5896>,
+  msg: &Bytes,
+  ctx: &Bytes,
+  rnd: &Array<Secret<U8>, 32>
+): Bool = mldsa87SignPrepared(sig, ppk, psk, msg, ctx, rnd)
+
+@noabort(strict)
+export fun pq_mldsa87_verify_prepared(
+  ppk: &Array<U32, 16400>,
+  msg: &Bytes,
+  ctx: &Bytes,
+  sig: &Array<U8, 4627>
+): Bool = mldsa87VerifyPrepared(ppk, msg, ctx, sig)
+
+@noabort(strict)
+export fun pq_mlkem768_prepare_ek(pek: &mut Array<U16, 3088>, ek: &Array<U8, 1184>): Bool =
+  mlkem768PrepareEk(pek, ek)
+
+@noabort(strict)
+export fun pq_mlkem768_prepare_dk(
+  pek: &mut Array<U16, 3088>,
+  pdk: &mut Array<Secret<U16>, 784>,
+  dk: &Array<Secret<U8>, 2400>
+): Bool = mlkem768PrepareDk(pek, pdk, dk)
+
+@noabort(strict)
+export fun pq_mlkem768_encaps_prepared_internal(
+  ct: &mut Array<U8, 1088>,
+  ss: &mut Array<Secret<U8>, 32>,
+  pek: &Array<U16, 3088>,
+  m: &Array<Secret<U8>, 32>
+) {
+  mlkem768EncapsPrepared(ct, ss, pek, m)
+}
+
+@noabort(strict)
+export fun pq_mlkem768_decaps_prepared(
+  ss: &mut Array<Secret<U8>, 32>,
+  pek: &Array<U16, 3088>,
+  pdk: &Array<Secret<U16>, 784>,
+  ct: &Array<U8, 1088>
+) {
+  mlkem768DecapsPrepared(ss, pek, pdk, ct)
+}
+
+@noabort(strict)
+export fun pq_mlkem1024_prepare_ek(pek: &mut Array<U16, 5136>, ek: &Array<U8, 1568>): Bool =
+  mlkem1024PrepareEk(pek, ek)
+
+@noabort(strict)
+export fun pq_mlkem1024_prepare_dk(
+  pek: &mut Array<U16, 5136>,
+  pdk: &mut Array<Secret<U16>, 1040>,
+  dk: &Array<Secret<U8>, 3168>
+): Bool = mlkem1024PrepareDk(pek, pdk, dk)
+
+@noabort(strict)
+export fun pq_mlkem1024_encaps_prepared_internal(
+  ct: &mut Array<U8, 1568>,
+  ss: &mut Array<Secret<U8>, 32>,
+  pek: &Array<U16, 5136>,
+  m: &Array<Secret<U8>, 32>
+) {
+  mlkem1024EncapsPrepared(ct, ss, pek, m)
+}
+
+@noabort(strict)
+export fun pq_mlkem1024_decaps_prepared(
+  ss: &mut Array<Secret<U8>, 32>,
+  pek: &Array<U16, 5136>,
+  pdk: &Array<Secret<U16>, 1040>,
+  ct: &Array<U8, 1568>
+) {
+  mlkem1024DecapsPrepared(ss, pek, pdk, ct)
+}

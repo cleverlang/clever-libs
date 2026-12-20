@@ -1,0 +1,28 @@
+[package]
+name = "clever-pq"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.70"
+license = "Apache-2.0 WITH LLVM-exception"
+description = "Formally verified, constant-time FIPS 203/204/205 (ML-KEM, ML-DSA, SLH-DSA) built from the single-file clever-pq C amalgamation with only the system C compiler"
+keywords = ["post-quantum", "slh-dsa", "sphincs", "ml-kem", "ml-dsa"]
+categories = ["cryptography", "api-bindings"]
+links = "clever_pq"
+build = "build.rs"
+
+[features]
+default = ["slh-dsa", "ml-kem", "ml-dsa", "os-rng"]
+# FIPS 205 SLH-DSA, all 12 parameter sets.
+slh-dsa = []
+# FIPS 203 ML-KEM-768 / ML-KEM-1024.
+ml-kem = []
+# FIPS 204 ML-DSA-44 / ML-DSA-65 / ML-DSA-87.
+ml-dsa = []
+# `keygen()`, `Randomness::Os` and friends draw from the OS RNG.
+os-rng = ["dep:getrandom"]
+
+[dependencies]
+getrandom = { version = "0.2", optional = true }
+
+[build-dependencies]
+cc = "1.0.83"

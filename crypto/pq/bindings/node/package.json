@@ -1,0 +1,24 @@
+{
+  "name": "clever-pq",
+  "version": "0.2.0",
+  "description": "Formally verified, constant-time SLH-DSA (FIPS 205, all 12 sets), ML-KEM (FIPS 203) and ML-DSA (FIPS 204) in WebAssembly. Zero dependencies; Node.js, Deno, Bun and browsers.",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.mjs"
+    },
+    "./clever_pq.llvm.wasm": "./clever_pq.llvm.wasm"
+  },
+  "files": ["index.mjs", "index.d.ts", "clever_pq.llvm.wasm", "README.md"],
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "prepack": "cp ../../dist/clever_pq.llvm.wasm ./clever_pq.llvm.wasm"
+  },
+  "engines": { "node": ">=18" },
+  "keywords": ["post-quantum", "slh-dsa", "sphincs", "ml-kem", "ml-dsa", "fips-205", "webassembly"],
+  "license": "Apache-2.0 WITH LLVM-exception",
+  "sideEffects": false
+}

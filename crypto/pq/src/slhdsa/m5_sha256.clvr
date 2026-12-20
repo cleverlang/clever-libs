@@ -1,0 +1,381 @@
+package pq
+
+// Stream-major SHA-256 for WOTS+ on Apple M5. The first round quartet is
+// shared by each chain of a leaf. SHA2-128 also drops the final update to
+// the four state words it discards. Stream T_len from the chain endpoints.
+
+// W0..W3 of a tweak block: ADRSc bytes 0..15 = layer (1 byte), tree (8), type (1), key pair
+// (4) and the high half of the chain / tree-height word, which is 0 for every FIPS 205 set.
+inline fun fkSha256Head(layer: U32, tree: U64, kind: U32, keyPair: U32): Vec<U32, 4> {
+  Vec<U32, 4>(((layer & 0xff) << 24) | (tree >> 40).truncU32(), (tree >> 8).truncU32(),
+    (tree.truncU32() << 24) | ((kind & 0xff) << 16) | (keyPair >> 16), keyPair << 16)
+}
+
+// A 16-byte value d0..d3 (big-endian words) placed at a byte offset that is 2 mod 4, which is
+// where the message starts in a tweak block (offset 22) and where every chain end lands in a
+// T_len block (offsets 22, 38, 54, 6). The value then covers the low half of one word, three
+// whole words and the high half of a fifth:
+//   fkSha256Lo = (0, d0 >> 16, d0 << 16 | d1 >> 16, d1 << 16 | d2 >> 16)
+//   fkSha256Hi = (d2 << 16 | d3 >> 16, d3 << 16, 0, 0)
+// Byte numbering of the shuffles is little-endian within each word.
+inline fun fkSha256Lo(d: Secret<Vec<U32, 4>>): Secret<Vec<U32, 4>> {
+  Vec<U32, 4>.from(tbl16(Vec<U8, 16>.from(d),
+    Vec<U8, 16>(16, 16, 16, 16, 2, 3, 16, 16, 6, 7, 0, 1, 10, 11, 4, 5)))
+}
+
+inline fun fkSha256Hi(d: Secret<Vec<U32, 4>>): Secret<Vec<U32, 4>> {
+  Vec<U32, 4>.from(tbl16(Vec<U8, 16>.from(d),
+    Vec<U8, 16>(14, 15, 8, 9, 16, 16, 12, 13, 16, 16, 16, 16, 16, 16, 16, 16)))
+}
+
+inline fun fkSha256Mid(d: Secret<Vec<U32, 4>>, e: Secret<Vec<U32, 4>>): Secret<Vec<U32, 4>> {
+  Vec<U32, 4>.from(shuffle2(Vec<U8, 16>.from(d), Vec<U8, 16>.from(e),
+    14, 15, 8, 9, 18, 19, 12, 13, 22, 23, 16, 17, 26, 27, 20, 21))
+}
+
+module SlhM5Sha256(S: U64, N: U64) {
+  const LEN: U64 = 2 * N + 3
+  const NODES: U64 = 32 * S
+  const WS: U64 = 4 * S
+  const SEL: U64 = N * LEN
+  const PENDING: U64 = 160 * S
+  const STATES: U64 = 8 * S
+  const TAIL: U64 = (22 + N * LEN) % 128
+  const FBITS: U32 = (8 * (86 + N)).truncU32()
+
+  // W4..W15 of the block ADRSc[16..21] || M:
+  // W4 = c4, the high half of W5 = s5 >> 16, then M, 0x80, zeros and the bit length.
+  inline fun words1(dA: Secret<Vec<U32, 4>>, c4: U32, s5: U32): Secret<Vec<U32, 4>> {
+    fkSha256Lo(dA) | Vec<U32, 4>(c4, s5, 0, 0)
+  }
+
+  inline fun words2(dA: Secret<Vec<U32, 4>>, dE: Secret<Vec<U32, 4>>): Secret<Vec<U32, 4>> {
+    if (N == 16) { fkSha256Hi(dA) | Vec<U32, 4>(0, 0x8000, 0, 0) }
+    else if (N == 24) {
+      (fkSha256Mid(dA, dE) & Vec<U32, 4>(0xffffffff, 0xffffffff, 0xffffffff, 0xffff0000))
+        | Vec<U32, 4>(0, 0, 0, 0x8000)
+    } else { fkSha256Mid(dA, dE) }
+  }
+
+  inline fun words3(dE: Secret<Vec<U32, 4>>): Secret<Vec<U32, 4>> {
+    if (N == 32) { fkSha256Hi(dE) | Vec<U32, 4>(0, 0x8000, 0, FBITS) }
+    else { Vec<U32, 4>(0, 0, 0, FBITS) }
+  }
+
+  fun wotsLeaves(
+    out: &mut Array<Secret<U8>, NODES>, hash: &SlhHash, seed: &Array<Secret<U8>, 32>,
+    layer: U32, tree: U64, first: U32,
+    sel: &mut Array<Secret<U8>, SEL>, digits: &Array<Secret<U32>, LEN>, captureLane: U64
+  ) {
+    val midA = Vec<U32, 4>.load(hash.sha256, 0)
+    val midE = Vec<U32, 4>.load(hash.sha256, 4)
+    val seedA = Vec<U32, 4>.loadBe(seed, 0)
+    val seedE = Vec<U32, 4>.loadBe(seed, 16)
+    val k0 = Vec<U32, 4>.load(SLH_SHA256_K, 0)
+    val zero: Secret<Vec<U32, 4>> = Vec<U32, 4>.splat(0)
+    var ppA: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+    var ppE: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+    var ppW: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+    var pfA: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+    var pfE: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+    var pfW: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+    var abcd: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+    var efgh: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+    var dE: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+    var dA: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+    var w: Array<Secret<Vec<U32, 4>>, WS> = [Vec<U32, 4>.splat(0); WS]
+    // T_len: running state and pending block of every leaf.
+    var tA: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+    var tE: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+    var t: Array<Secret<Vec<U32, 4>>, WS> = [Vec<U32, 4>.splat(0); WS]
+    var block: Array<Secret<U8>, PENDING> = [0u8; PENDING]
+    var state: Array<Secret<U64>, STATES> = [0u64; STATES]
+    var pos = 22u64
+    for (s in 0u64 until S) {
+      val kp = first +% s.truncU32()
+      val hp: Secret<Vec<U32, 4>> = fkSha256Head(layer, tree, SLH_WOTS_PRF, kp)
+      val hf: Secret<Vec<U32, 4>> = fkSha256Head(layer, tree, SLH_WOTS_HASH, kp)
+      val (pa, pe) = sha256Rounds4(midA, midE, hp +% k0)
+      val (fa, fe) = sha256Rounds4(midA, midE, hf +% k0)
+      ppA[s] = pa; ppE[s] = pe; ppW[s] = hp
+      pfA[s] = fa; pfE[s] = fe; pfW[s] = hf
+      tA[s] = midA; tE[s] = midE
+      if (N == 16) {
+        t[4 * s] = fkSha256Head(layer, tree, SLH_WOTS_PK, kp)
+      } else {
+        fkSha256Head(layer, tree, SLH_WOTS_PK, kp).storeBe(block, 160 * s)
+        state.sub(8 * s, 8).copyFrom(hash.sha512)
+      }
+    }
+    val capture = captureLane < S
+    for (c in 0u64 until LEN) {
+      val c4 = c.truncU32() << 16
+      var saved = seedA
+      var savedE = seedE
+      for (s in 0u64 until S) { dA[s] = seedA; dE[s] = seedE }
+      for (it in 0u32 until 16u32) {
+        val prf = it == 0u32
+        val s5 = if (prf) { 0u32 } else { (it -% 1u32) << 16 }
+        for (s in 0u64 until S) {
+          val w1 = words1(dA[s], c4, s5)
+          val w2 = words2(dA[s], dE[s])
+          val w3 = words3(dE[s])
+          val w0 = if (prf) { ppW[s] } else { pfW[s] }
+          abcd[s] = if (prf) { ppA[s] } else { pfA[s] }
+          efgh[s] = if (prf) { ppE[s] } else { pfE[s] }
+          w[4 * s] = sha256Sched4(w0, w1, w2, w3)
+          w[4 * s + 1] = w1; w[4 * s + 2] = w2; w[4 * s + 3] = w3
+        }
+        for (q in 1u64 until 16) {
+          val k = Vec<U32, 4>.load(SLH_SHA256_K, 4 * q)
+          for (s in 0u64 until S) {
+            val (a, e) = sha256Rounds4(abcd[s], efgh[s], w[4 * s + (q & 3)] +% k)
+            abcd[s] = a; efgh[s] = e
+            if (q < 12) {
+              w[4 * s + (q & 3)] = sha256Sched4(w[4 * s + (q & 3)], w[4 * s + ((q + 1) & 3)],
+                w[4 * s + ((q + 2) & 3)], w[4 * s + ((q + 3) & 3)])
+            }
+          }
+        }
+        for (s in 0u64 until S) {
+          dA[s] = abcd[s] +% midA
+          if (N != 16) { dE[s] = efgh[s] +% midE }
+        }
+        if (capture) {
+          val take = Vec<U32, 4>.splat(slhDigitMask(digits[c], it))
+          for (s in 0u64 until S) {
+            if (captureLane == s) {
+              saved = blend(take, dA[s], saved)
+              if (N != 16) { savedE = blend(take, dE[s], savedE) }
+            }
+          }
+        }
+      }
+      if (capture) {
+        saved.storeBe(sel, N * c)
+        if (N == 24) {
+          sel.storeBe64(N * c + 16, savedE.lane(0).toU64() << 32 | savedE.lane(1).toU64())
+        } else if (N == 32) {
+          savedE.storeBe(sel, N * c + 16)
+        }
+      }
+      if (N == 16) {
+        // The chain end into the pending T_len block, and the block into the state when full.
+        val phase = c & 3
+        for (s in 0u64 until S) {
+          val lo = fkSha256Lo(dA[s])
+          val hi = fkSha256Hi(dA[s])
+          if (phase == 0) {
+            t[4 * s + 1] = t[4 * s + 1] | lo; t[4 * s + 2] = t[4 * s + 2] | hi
+          } else if (phase == 1) {
+            t[4 * s + 2] = t[4 * s + 2] | lo; t[4 * s + 3] = t[4 * s + 3] | hi
+          } else if (phase == 2) {
+            t[4 * s + 3] = t[4 * s + 3] | lo
+          } else {
+            t[4 * s] = t[4 * s] | lo; t[4 * s + 1] = t[4 * s + 1] | hi
+          }
+        }
+        if (phase == 2) {
+          for (s in 0u64 until S) {
+            abcd[s] = tA[s]; efgh[s] = tE[s]
+            w[4 * s] = t[4 * s]; w[4 * s + 1] = t[4 * s + 1]
+            w[4 * s + 2] = t[4 * s + 2]; w[4 * s + 3] = t[4 * s + 3]
+          }
+          for (q in 0u64 until 16) {
+            val k = Vec<U32, 4>.load(SLH_SHA256_K, 4 * q)
+            for (s in 0u64 until S) {
+              val (a, e) = sha256Rounds4(abcd[s], efgh[s], w[4 * s + (q & 3)] +% k)
+              abcd[s] = a; efgh[s] = e
+              if (q < 12) {
+                w[4 * s + (q & 3)] = sha256Sched4(w[4 * s + (q & 3)], w[4 * s + ((q + 1) & 3)],
+                  w[4 * s + ((q + 2) & 3)], w[4 * s + ((q + 3) & 3)])
+              }
+            }
+          }
+          for (s in 0u64 until S) {
+            tA[s] = tA[s] +% abcd[s]; tE[s] = tE[s] +% efgh[s]
+            // The six bytes of this chain end that belong to the next block.
+            t[4 * s] = fkSha256Hi(dA[s])
+            t[4 * s + 1] = zero; t[4 * s + 2] = zero; t[4 * s + 3] = zero
+          }
+        }
+      } else {
+        // Write the endpoint straight into the pending block. The extra
+        // bytes of an n=24 vector store are overwritten by the next input.
+        for (s in 0u64 until S) {
+          val at = 160 * s + pos % 128
+          dA[s].storeBe(block, at)
+          dE[s].storeBe(block, at + 16)
+        }
+        pos = pos % 128 + N
+        if (pos >= 128u64) {
+          for (pair in 0u64 until S / 2) {
+            slhM5Sha512Block2(state.sub(16 * pair, 16), block.sub(320 * pair, 320))
+          }
+          for (s in 0u64 until S) {
+            block.sub(160 * s, 32).copyFrom(block.sub(160 * s + 128, 32))
+          }
+          pos = pos -% 128u64
+        }
+      }
+    }
+    if (N == 16) {
+      // Last block: the six bytes left over, 0x80, zeros and the length of 64 + 582 bytes.
+      for (s in 0u64 until S) {
+        abcd[s] = tA[s]; efgh[s] = tE[s]
+        w[4 * s] = t[4 * s] | Vec<U32, 4>(0, 0x8000, 0, 0)
+        w[4 * s + 1] = zero; w[4 * s + 2] = zero
+        w[4 * s + 3] = Vec<U32, 4>(0, 0, 0, 5168)
+      }
+      for (q in 0u64 until 16) {
+        val k = Vec<U32, 4>.load(SLH_SHA256_K, 4 * q)
+        for (s in 0u64 until S) {
+          val (a, e) = sha256Rounds4(abcd[s], efgh[s], w[4 * s + (q & 3)] +% k)
+          abcd[s] = a; efgh[s] = e
+          if (q < 12) {
+            w[4 * s + (q & 3)] = sha256Sched4(w[4 * s + (q & 3)], w[4 * s + ((q + 1) & 3)],
+              w[4 * s + ((q + 2) & 3)], w[4 * s + ((q + 3) & 3)])
+          }
+        }
+      }
+      for (s in 0u64 until S) {
+        (tA[s] +% abcd[s]).storeBe(out, 32 * s)
+        zero.storeBe(out, 32 * s + 16)
+      }
+    } else {
+      for (s in 0u64 until S) {
+        val at = 160 * s
+        block.sub(at + TAIL, 128 - TAIL).fill(0u8)
+        block[at + TAIL] = 0x80u8
+      }
+      if (TAIL >= 112) {
+        for (pair in 0u64 until S / 2) {
+          slhM5Sha512Block2(state.sub(16 * pair, 16), block.sub(320 * pair, 320))
+        }
+        block.fill(0u8)
+      }
+      for (s in 0u64 until S) {
+        block.storeBe64(160 * s + 120, 8 * (150 + N * LEN))
+      }
+      for (pair in 0u64 until S / 2) {
+        slhM5Sha512Block2(state.sub(16 * pair, 16), block.sub(320 * pair, 320))
+      }
+      for (s in 0u64 until S) {
+        Vec<U64, 4>.load(state, 8 * s).storeBe(out, 32 * s)
+      }
+    }
+  }
+
+  // Private WOTS recovery runs the same 15 steps for every stream. A
+  // stream's digest stays in registers until the mask reaches its digit.
+  fun recover(
+    ends: &mut Array<Secret<U8>, 2144>, sig: &Slice<Secret<U8>>, off: U64,
+    hash: &SlhHash, address: &SlhAddress, digits: &Array<Secret<U8>, 67>
+  ) {
+    val midA = Vec<U32, 4>.load(hash.sha256, 0)
+    val midE = Vec<U32, 4>.load(hash.sha256, 4)
+    val head: Secret<Vec<U32, 4>> = fkSha256Head(address.layer, address.tree, address.kind, address.keyPair)
+    val (pA, pE) = sha256Rounds4(midA, midE, head +% Vec<U32, 4>.load(SLH_SHA256_K, 0))
+    for (group in 0u64 until (LEN + S - 1) / S) {
+      var dA: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+      var dE: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+      var digits32: Array<Secret<U32>, S> = [15u32; S]
+      for (s in 0u64 until S) {
+        val chain = group * S + s
+        if (chain < LEN) {
+          var node: Array<Secret<U8>, 32> = [0u8; 32]
+          slhReadNode(node, sig, off +% chain * N, N)
+          dA[s] = Vec<U32, 4>.loadBe(node, 0)
+          if (N != 16) { dE[s] = Vec<U32, 4>.loadBe(node, 16) }
+          digits32[s] = digits[chain].toU32()
+        }
+      }
+      for (it in 0u32 until 15u32) {
+        var abcd: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+        var efgh: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
+        var w: Array<Secret<Vec<U32, 4>>, WS> = [Vec<U32, 4>.splat(0); WS]
+        for (s in 0u64 until S) {
+          val chain = (group * S + s).truncU32()
+          val w1 = words1(dA[s], chain << 16, it << 16)
+          val w2 = words2(dA[s], dE[s])
+          val w3 = words3(dE[s])
+          abcd[s] = pA
+          efgh[s] = pE
+          w[4 * s] = sha256Sched4(head, w1, w2, w3)
+          w[4 * s + 1] = w1; w[4 * s + 2] = w2; w[4 * s + 3] = w3
+        }
+        for (q in 1u64 until 16) {
+          val k = Vec<U32, 4>.load(SLH_SHA256_K, 4 * q)
+          for (s in 0u64 until S) {
+            val (a, e) = sha256Rounds4(abcd[s], efgh[s], w[4 * s + (q & 3)] +% k)
+            abcd[s] = a; efgh[s] = e
+            if (q < 12) {
+              w[4 * s + (q & 3)] = sha256Sched4(w[4 * s + (q & 3)], w[4 * s + ((q + 1) & 3)],
+                w[4 * s + ((q + 2) & 3)], w[4 * s + ((q + 3) & 3)])
+            }
+          }
+        }
+        for (s in 0u64 until S) {
+          val take = Vec<U32, 4>.splat(((it -% digits32[s]) >> 31) -% 1u32)
+          dA[s] = blend(take, abcd[s] +% midA, dA[s])
+          if (N != 16) { dE[s] = blend(take, efgh[s] +% midE, dE[s]) }
+        }
+      }
+      for (s in 0u64 until S) {
+        val chain = group * S + s
+        if (chain < LEN) {
+          dA[s].storeBe(ends, chain * N)
+          if (N == 24) {
+            ends.storeBe64(chain * N + 16, (dE[s].lane(0).toU64() << 32) | dE[s].lane(1).toU64())
+          } else if (N == 32) {
+            dE[s].storeBe(ends, chain * N + 16)
+          }
+        }
+      }
+    }
+  }
+}
+
+instance SlhM5Sha256X8 = SlhM5Sha256(8, 16)
+instance SlhM5Sha256X8N24 = SlhM5Sha256(8, 24)
+instance SlhM5Sha256X8N32 = SlhM5Sha256(8, 32)
+
+instance SlhM5Sha256X4N24 = SlhM5Sha256(4, 24)
+instance SlhM5Sha256X4N32 = SlhM5Sha256(4, 32)
+
+fun slhM5Sha256Recover(
+  ends: &mut Array<Secret<U8>, 2144>, sig: &Slice<Secret<U8>>, off: U64,
+  hash: &SlhHash, address: &SlhAddress, digits: &Array<Secret<U8>, 67>
+) {
+  if (hash.n == 16u64) {
+    SlhM5Sha256X8.recover(ends, sig, off, hash, address, digits)
+  } else if (hash.n == 24u64) {
+    SlhM5Sha256X4N24.recover(ends, sig, off, hash, address, digits)
+  } else if (hash.n == 32u64) {
+    SlhM5Sha256X4N32.recover(ends, sig, off, hash, address, digits)
+  }
+}
+fun slhM5WideSha2WotsLeaves8(
+  out: &mut Array<Secret<U8>, 256>, hash: &SlhHash, seed: &Array<Secret<U8>, 32>,
+  address: &SlhAddress, first: U32, sig: &mut Slice<Secret<U8>>,
+  capture: &SlhWotsCapture, lane: U32
+) {
+  val n = hash.n
+  if (n > 32u64) { return }
+  var digits: Array<Secret<U32>, 67> = [0u32; 67]
+  var selected: Array<Secret<U8>, 2144> = [0u8; 2144]
+  if (lane < 8u32) {
+    for (i in 0u64 until 67u64) { digits[i] = capture.digits[i].toU32() }
+  }
+  if (n == 24u64) {
+    SlhM5Sha256X8N24.wotsLeaves(out, hash, seed, address.layer, address.tree, first,
+      selected.sub(0, 1224), digits.sub(0, 51), lane.toU64())
+  } else if (n == 32u64) {
+    SlhM5Sha256X8N32.wotsLeaves(out, hash, seed, address.layer, address.tree, first, selected, digits, lane.toU64())
+  }
+  val len = (2u64 *% n +% 3u64) *% n
+  val off = capture.offset
+  if (lane < 8u32 && off <= sig.len && len <= sig.len - off && len <= 2144u64) {
+    sig.sub(off, len).copyFrom(selected.sub(0, len))
+  }
+}
