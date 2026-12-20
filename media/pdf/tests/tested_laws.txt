@@ -1,0 +1,6 @@
+# Laws that are tested, not proven (tests/run.sh runs `clever test` on each; README.md, "Tests").
+# FILE LAW
+# crc_seg_shift (vendored from clever-png): a closed claim with no inputs, so the
+# interpreter's run is a complete check; both proof kernels exhaust memory on the 14
+# unrolled GF(2) products (clever-png lists it as tested for the same reason).
+src/checksum.clvr crc_seg_shift

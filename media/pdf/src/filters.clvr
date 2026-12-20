@@ -1,0 +1,299 @@
+package pdf
+
+// Stream filters (ISO 32000-2 §7.4): FlateDecode (zlib, or raw DEFLATE) with the PNG and
+// TIFF predictors (§7.4.4.4), LZWDecode (with EarlyChange), ASCIIHexDecode, ASCII85Decode
+// and RunLengthDecode. Each decoder reads src[s, e) and returns (output, 0) or
+// (empty, error code). Image codecs (DCT, JPX, JBIG2, CCITT) are never decoded: streams
+// are copied as they are.
+
+// The most any one stream may decode to (a bound on hostile compression ratios).
+const DECODE_CAP: U64 = 0x10000000u64     // 256 MiB
+
+// ---------------------------------------------------------------- FlateDecode
+
+// zlib or raw DEFLATE at src[s, e): the decoded bytes. Lenient as pdf.js and zlib-based
+// readers are: the Adler-32 and bytes after the final block are not checked.
+fun flateDecode(src: &Bytes, s: U64, e: U64): (Bytes, U64) {
+  if (s > e || e > src.len) { return (Bytes(), ERR_ARGUMENT) }
+  val n = e - s
+  if (n < 2u64) { return (Bytes(), ERR_TRUNCATED) }
+  val cmf = at(src, s)
+  val flg = at(src, s + 1u64)
+  val zl = (cmf & 15u64) == 8u64 && (cmf >> 4) <= 7u64 && (cmf * 256u64 + flg) % 31u64 == 0u64 && (flg & 32u64) == 0u64
+  val from = if (zl) { s + 2u64 } else { s }
+  var ws = Bytes.zeros(INF_WS)
+  var size = if (n < DECODE_CAP / 8u64) { n * 6u64 + 1024u64 } else { DECODE_CAP }
+  for (attempt in 0u64 until 16u64) {
+    var out = Bytes.zeros(size)
+    val r = inflateBlocks(out, src, from, e, ws, 32768u64)
+    if (!isError(r)) {
+      out.truncate(r)
+      return (out, 0u64)
+    }
+    val code = errorCode(r)
+    if (code != ERR_DST_TOO_SMALL || size >= DECODE_CAP) { return (Bytes(), code) }
+    size = if (size < DECODE_CAP / 4u64) { size * 4u64 } else { DECODE_CAP }
+  }
+  (Bytes(), ERR_PDF_LIMIT)
+}
+
+// ---------------------------------------------------------------- predictors
+
+inline fun paeth(a: U64, b: U64, c: U64): U64 {
+  // |p - a| = |b - c|, |p - b| = |a - c|, |p - c| = |a + b - 2c| for p = a + b - c
+  val da = if (b >= c) { b - c } else { c - b }
+  val db = if (a >= c) { a - c } else { c - a }
+  val dc = if (a +% b >= c +% c) { a +% b -% c -% c } else { c +% c -% a -% b }
+  if (da <= db && da <= dc) { a } else if (db <= dc) { b } else { c }
+}
+
+// PNG predictors (Predictor >= 10): rows of a filter byte and `rb` bytes of `bpp`-byte
+// pixels. The decoded rows; a short last row is kept as far as it goes.
+fun pngUnpredict(inp: &Bytes, rb: U64, bpp: U64): (Bytes, U64) {
+  if (rb == 0u64 || bpp == 0u64 || rb > DECODE_CAP || bpp > 32u64) { return (Bytes(), ERR_PDF_FILTER) }
+  val stride = rb + 1u64
+  val rows = (inp.len +% rb) / stride
+  var out = Bytes.zeros(rows *% rb)
+  var prev = Bytes.zeros(rb)
+  for (r in 0u64 until rows) {
+    val ib = r *% stride
+    val ob = r *% rb
+    val ft = at(inp, ib)
+    for (i in 0u64 until rb) {
+      val x = at(inp, ib +% 1u64 +% i)
+      val a = if (i >= bpp && ob +% i -% bpp < out.len) { out[ob +% i -% bpp].toU64() } else { 0u64 }
+      val b = if (i < prev.len) { prev[i].toU64() } else { 0u64 }
+      val c = if (i >= bpp && i -% bpp < prev.len) { prev[i -% bpp].toU64() } else { 0u64 }
+      var v = x
+      if (ft == 1u64) { v = x +% a }
+      else if (ft == 2u64) { v = x +% b }
+      else if (ft == 3u64) { v = x +% ((a + b) / 2u64) }
+      else if (ft == 4u64) { v = x +% paeth(a, b, c) }
+      if (ob +% i < out.len) { out[ob +% i] = v.truncU8() }
+    }
+    for (i in 0u64 until rb) {
+      if (i < prev.len && ob +% i < out.len) { prev[i] = out[ob +% i] }
+    }
+  }
+  (out, 0u64)
+}
+
+// TIFF predictor 2 at 8 bits per component: each byte adds the one `bpp` before it in its row
+fun tiffUnpredict(inp: &Bytes, rb: U64, bpp: U64): (Bytes, U64) {
+  if (rb == 0u64 || bpp == 0u64) { return (Bytes(), ERR_PDF_FILTER) }
+  var out = Bytes.zeros(inp.len)
+  for (i in 0u64 until inp.len) {
+    val col = i % rb
+    val prev = if (col >= bpp && i >= bpp && i -% bpp < out.len) { out[i -% bpp].toU64() } else { 0u64 }
+    if (i < out.len) { out[i] = (at(inp, i) +% prev).truncU8() }
+  }
+  (out, 0u64)
+}
+
+// ---------------------------------------------------------------- ASCIIHexDecode, ASCII85Decode, RunLengthDecode
+
+fun asciiHexDecode(src: &Bytes, s: U64, e: U64): (Bytes, U64) {
+  var o = Bytes()
+  var hi = 16u64
+  for (i in s until minU(e, src.len)) {
+    val c = at(src, i)
+    if (c == 62u64) { break }
+    val v = hexVal(c)
+    if (v < 16u64) {
+      if (hi == 16u64) { hi = v } else { o.push(((hi & 15u64) * 16u64 +% v).truncU8()); hi = 16u64 }
+    } else if (!isWs(c)) { return (Bytes(), ERR_PDF_FILTER) }
+  }
+  if (hi != 16u64) { o.push(((hi & 15u64) * 16u64).truncU8()) }
+  (o, 0u64)
+}
+
+fun ascii85Decode(src: &Bytes, s: U64, e: U64): (Bytes, U64) {
+  var o = Bytes()
+  var acc = 0u64
+  var n = 0u64
+  var i = s
+  val ee = minU(e, src.len)
+  if (i +% 1u64 < ee && at(src, i) == 60u64 && at(src, i +% 1u64) == 126u64) { i = i +% 2u64 }
+  for (j in i until ee) {
+    val c = at(src, j)
+    if (c == 126u64) { break }
+    if (isWs(c)) { }
+    else if (c == 122u64 && n == 0u64) { o.push(0u8); o.push(0u8); o.push(0u8); o.push(0u8) }
+    else {
+      if (c < 33u64 || c > 117u64) { return (Bytes(), ERR_PDF_FILTER) }
+      acc = acc *% 85u64 +% (c - 33u64)
+      n = n +% 1u64
+      if (n == 5u64) {
+        if (acc > 0xFFFFFFFFu64) { return (Bytes(), ERR_PDF_FILTER) }
+        o.pushBe32(acc.truncU32())
+        acc = 0u64
+        n = 0u64
+      }
+    }
+  }
+  if (n == 1u64) { return (Bytes(), ERR_PDF_FILTER) }
+  if (n > 1u64) {
+    for (k in n until 5u64) { acc = acc *% 85u64 +% 84u64 }
+    val w = acc & 0xFFFFFFFFu64
+    for (k in 0u64 until n - 1u64) { o.push(((w >> (24u64 - 8u64 * (k & 3u64))) & 255u64).truncU8()) }
+  }
+  (o, 0u64)
+}
+
+fun runLengthDecode(src: &Bytes, s: U64, e: U64): (Bytes, U64) {
+  var o = Bytes()
+  var i = s
+  val ee = minU(e, src.len)
+  if (i >= ee) { return (o, 0u64) }
+  for (it in 0u64 until ee - s) {
+    if (i >= ee) { break }
+    val l = at(src, i)
+    if (l == 128u64) { break }
+    if (l < 128u64) {
+      val n = l + 1u64
+      if (n > ee - i - 1u64) { return (Bytes(), ERR_PDF_FILTER) }
+      pushRange(o, src, i + 1u64, i + 1u64 + n)
+      i = i + 1u64 + n
+    } else {
+      if (i + 1u64 >= ee) { return (Bytes(), ERR_PDF_FILTER) }
+      val v = src[i + 1u64]
+      for (k in 0u64 until 257u64 - l) { o.push(v) }
+      i = i + 2u64
+    }
+    if (o.len > DECODE_CAP) { return (Bytes(), ERR_PDF_LIMIT) }
+  }
+  (o, 0u64)
+}
+
+// ---------------------------------------------------------------- LZWDecode
+
+// LZW (§7.4.4): 9..12-bit codes, 256 clear, 257 end; `early` is EarlyChange (default 1).
+// The table: prefix code and last byte per entry, and each entry's length; strings are
+// written backwards into the output.
+fun lzwDecode(src: &Bytes, s: U64, e: U64, early: U64): (Bytes, U64) {
+  var o = Bytes()
+  var pre = Buf<U64>()
+  var suf = Bytes()
+  var len = Buf<U64>()
+  pre.resize(4096u64, 0u64)
+  suf.resize(4096u64, 0u8)
+  len.resize(4096u64, 0u64)
+  for (k in 0u64 until 256u64) { if (k < suf.len && k < len.len) { suf[k] = k.truncU8(); len[k] = 1u64 } }
+  var next = 258u64
+  var width = 9u64
+  var prev = NONE
+  var bb = 0u64
+  var nb = 0u64
+  var i = s
+  val ee = minU(e, src.len)
+  for (it in 0u64 until (ee -% s) *% 2u64 +% 2u64) {
+    if (nb < width) {
+      if (i >= ee) { break }
+      bb = ((bb << 8) | at(src, i)) & 0xFFFFFFu64
+      i = i + 1u64
+      nb = nb +% 8u64
+    } else {
+    val code = (bb >> ((nb - width) & 63u64)) & ((1u64 << (width & 15u64)) -% 1u64)
+    nb = nb - width
+    bb = bb & ((1u64 << (nb & 63u64)) -% 1u64)
+    if (code == 257u64) { break }
+    if (code == 256u64) { next = 258u64; width = 9u64; prev = NONE } else {
+    if (code > next || (code == next && prev == NONE)) { return (Bytes(), ERR_PDF_FILTER) }
+    // the string of `code` (or, for code == next, prev's string and its first byte)
+    val c0 = if (code == next) { prev } else { code }
+    val l = if (c0 < len.len) { len[c0] } else { 0u64 }
+    if (l == 0u64 || l > 4096u64) { return (Bytes(), ERR_PDF_FILTER) }
+    val start = o.len
+    o.resize(start +% l, 0u8)
+    var cur = c0
+    var first = 0u8
+    for (k in 0u64 until l) {
+      val pos = start +% l -% 1u64 -% k
+      if (cur < suf.len && cur < pre.len && pos < o.len) { first = suf[cur]; o[pos] = first; cur = pre[cur] }
+    }
+    if (code == next) { o.push(first) }
+    if (prev != NONE && next < 4096u64 && next < pre.len && next < suf.len && next < len.len && prev < len.len) {
+      pre[next] = prev
+      suf[next] = first
+      len[next] = len[prev] +% 1u64
+      next = next + 1u64
+    }
+    prev = code
+    val lim = if (early != 0u64) { next +% 1u64 } else { next }
+    if (lim >= 512u64 && width == 9u64) { width = 10u64 }
+    if (lim >= 1024u64 && width == 10u64) { width = 11u64 }
+    if (lim >= 2048u64 && width == 11u64) { width = 12u64 }
+    if (o.len > DECODE_CAP) { return (Bytes(), ERR_PDF_LIMIT) }
+    }
+    }
+  }
+  (o, 0u64)
+}
+
+// ---------------------------------------------------------------- one filter, with its parameters
+
+const F_NONE: U64 = 0u64
+const F_FLATE: U64 = 1u64
+const F_LZW: U64 = 2u64
+const F_AHX: U64 = 3u64
+const F_A85: U64 = 4u64
+const F_RL: U64 = 5u64
+const F_CRYPT: U64 = 6u64
+const F_OTHER: U64 = 7u64   // an image codec or an unknown filter: not decoded
+
+fun filterKind(b: &Bytes, t: &Array<U64, 5>): U64 {
+  if (t[T_K] != K_NAME) { return F_OTHER }
+  if (isName(b, t, b"FlateDecode") || isName(b, t, b"Fl")) { return F_FLATE }
+  if (isName(b, t, b"LZWDecode") || isName(b, t, b"LZW")) { return F_LZW }
+  if (isName(b, t, b"ASCIIHexDecode") || isName(b, t, b"AHx")) { return F_AHX }
+  if (isName(b, t, b"ASCII85Decode") || isName(b, t, b"A85")) { return F_A85 }
+  if (isName(b, t, b"RunLengthDecode") || isName(b, t, b"RL")) { return F_RL }
+  if (isName(b, t, b"Crypt")) { return F_CRYPT }
+  F_OTHER
+}
+
+// a direct integer entry of the parameter dictionary [ps, pe), or dflt
+fun parmInt(b: &Bytes, ps: U64, pe: U64, key: &Bytes, dflt: U64): U64 {
+  if (ps == NONE) { return dflt }
+  if (valKind(b, ps, pe) != K_DOPEN) { return dflt }
+  val (vs, ve) = dictGet(b, ps, pe, key)
+  val v = intVal(b, vs, ve)
+  if (v == NONE) { dflt } else { v }
+}
+
+// the predictor of the parameters [ps, pe) applied to x
+fun unpredict(b: &Bytes, ps: U64, pe: U64, x: Bytes): (Bytes, U64) {
+  val pred = parmInt(b, ps, pe, b"Predictor", 1u64)
+  if (pred <= 1u64) { return (x, 0u64) }
+  val colors = parmInt(b, ps, pe, b"Colors", 1u64)
+  val bpc = parmInt(b, ps, pe, b"BitsPerComponent", 8u64)
+  val cols = parmInt(b, ps, pe, b"Columns", 1u64)
+  if (colors == 0u64 || colors > 32u64 || bpc == 0u64 || bpc > 16u64 || cols == 0u64 || cols > 0x1000000u64) {
+    return (Bytes(), ERR_PDF_FILTER)
+  }
+  val bits = colors *% bpc
+  val rb = (bits *% cols +% 7u64) / 8u64
+  val bpp = if (bits < 8u64) { 1u64 } else { bits / 8u64 }
+  if (pred >= 10u64) { return pngUnpredict(x, rb, bpp) }
+  if (pred == 2u64 && bpc == 8u64) { return tiffUnpredict(x, rb, bpp) }
+  (Bytes(), ERR_PDF_FILTER)
+}
+
+// one filter (kind fk, parameters [ps, pe) of b) on x
+fun decodeOne(b: &Bytes, fk: U64, ps: U64, pe: U64, x: Bytes): (Bytes, U64) {
+  if (fk == F_CRYPT) { return (x, 0u64) }
+  if (fk == F_FLATE) {
+    val (y, err) = flateDecode(x, 0u64, x.len)
+    if (err != 0u64) { return (y, err) }
+    return unpredict(b, ps, pe, y)
+  }
+  if (fk == F_LZW) {
+    val (y, err) = lzwDecode(x, 0u64, x.len, parmInt(b, ps, pe, b"EarlyChange", 1u64))
+    if (err != 0u64) { return (y, err) }
+    return unpredict(b, ps, pe, y)
+  }
+  if (fk == F_AHX) { return asciiHexDecode(x, 0u64, x.len) }
+  if (fk == F_A85) { return ascii85Decode(x, 0u64, x.len) }
+  if (fk == F_RL) { return runLengthDecode(x, 0u64, x.len) }
+  (Bytes(), ERR_PDF_FILTER)
+}

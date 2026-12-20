@@ -1,0 +1,440 @@
+package pdf
+
+// The standard security handler (ISO 32000-2 §7.6.4): RC4 40..128-bit (V1, V2; R2, R3),
+// crypt filters (V4, R4: /V2 RC4 and /AESV2 AES-128) and AES-256 (V5: R5 and R6,
+// /AESV3). Loading authenticates the password given (as the user password, then as the
+// owner password; the empty password first when none is given) and decrypts every
+// string and stream once (decryptDoc), so everything after loading sees plain objects.
+// Writing can encrypt with AES-256 (R6): makeEncrypt and encString / encStream.
+
+const CM_NONE: U64 = 0u64
+const CM_RC4: U64 = 1u64
+const CM_AESV2: U64 = 2u64
+const CM_AESV3: U64 = 3u64
+
+const CF_NOMETA: U64 = 1u64      // /EncryptMetadata false
+
+const PDF_PAD: Array<U8, 32> = [0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56,
+  0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE,
+  0x64, 0x53, 0x69, 0x7A]
+
+// the password padded or truncated to 32 bytes (Algorithm 2 step a)
+fun padPw(pw: &Bytes): Bytes {
+  var o = Bytes()
+  for (i in 0u64 until 32u64) {
+    if (i < pw.len) { o.push(pw[i]) } else { o.push(PDF_PAD[(i - minU(pw.len, i)) % 32u64]) }
+  }
+  o
+}
+
+fun prefix(x: &Bytes, n: U64): Bytes {
+  var o = Bytes()
+  pushRange(o, x, 0u64, minU(n, x.len))
+  o
+}
+
+fun slice(x: &Bytes, s: U64, e: U64): Bytes {
+  var o = Bytes()
+  pushRange(o, x, minU(s, x.len), minU(e, x.len))
+  o
+}
+
+fun bytesEq(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (i < b.len && a[i] != b[i]) { return false } }
+  true
+}
+
+// Algorithm 2: the file key from a padded password (R2..R4)
+fun rc4FileKey(ppw: &Bytes, o: &Bytes, p: U32, id: &Bytes, r: U64, n: U64, meta: Bool): Bytes {
+  var m = Bytes()
+  m.append(ppw)
+  pushRange(m, o, 0u64, minU(32u64, o.len))
+  m.pushLe32(p)
+  m.append(id)
+  if (r >= 4u64 && !meta) { m.pushLe32(0xFFFFFFFFu32) }
+  var h = md5Of(m)
+  if (r >= 3u64) {
+    for (i in 0u64 until 50u64) { h = md5Of(prefix(h, n)) }
+  }
+  prefix(h, n)
+}
+
+fun xorKey(key: &Bytes, v: U64): Bytes {
+  var o = Bytes()
+  for (i in 0u64 until key.len) { o.push(key[i] ^ v.truncU8()) }
+  o
+}
+
+// Algorithms 4 and 5: does the file key give /U?
+fun rc4CheckUser(key: &Bytes, u: &Bytes, id: &Bytes, r: U64): Bool {
+  var pad = Bytes()
+  for (i in 0u64 until 32u64) { pad.push(PDF_PAD[i]) }
+  if (r == 2u64) { return bytesEq(rc4(key, pad), prefix(u, 32u64)) }
+  var m = Bytes()
+  m.append(pad)
+  m.append(id)
+  var x = rc4(key, md5Of(m))
+  for (i in 1u64 until 20u64) { x = rc4(xorKey(key, i), x) }
+  bytesEq(x, prefix(u, 16u64))
+}
+
+// Algorithm 7: the padded user password from an owner password (R2..R4)
+fun rc4OwnerToUser(opw: &Bytes, o: &Bytes, r: U64, n: U64): Bytes {
+  var h = md5Of(padPw(opw))
+  if (r >= 3u64) {
+    for (i in 0u64 until 50u64) { h = md5Of(h) }
+  }
+  val key = prefix(h, n)
+  var x = prefix(o, 32u64)
+  if (r == 2u64) { return rc4(key, x) }
+  for (j in 0u64 until 20u64) { x = rc4(xorKey(key, 19u64 - j), x) }
+  x
+}
+
+// Algorithm 2.B (R6), or plain SHA-256 (R5): the hash of password, salt and user data
+fun hash2B(pw: &Bytes, salt: &Bytes, udata: &Bytes, r6: Bool): Bytes {
+  var m = Bytes()
+  m.append(pw)
+  m.append(salt)
+  m.append(udata)
+  var k = sha256Of(m)
+  if (!r6) { return k }
+  for (round in 0u64 until 1024u64) {
+    var k1 = Bytes()
+    for (j in 0u64 until 64u64) {
+      k1.append(pw)
+      k1.append(k)
+      k1.append(udata)
+    }
+    val key = aesExpand(k, 0u64, 16u64)
+    var e = Bytes()
+    cbcEncInto(e, key, vload(k, 16u64), k1, 0u64, k1.len, false)
+    var sum = 0u64
+    for (j in 0u64 until 16u64) { sum = sum +% at(e, j) }
+    val sel = sum % 3u64
+    k = if (sel == 0u64) { sha256Of(e) } else if (sel == 1u64) { sha512Of(e, true) } else { sha512Of(e, false) }
+    val last = at(e, e.len -% 1u64)
+    if (round >= 63u64 && last +% 32u64 <= round) { break }
+  }
+  prefix(k, 32u64)
+}
+
+// the 32-byte file key decrypted from /UE or /OE with the intermediate key ik
+fun aes256Unwrap(ik: &Bytes, wrapped: &Bytes): Bytes {
+  val key = aesExpand(ik, 0u64, 32u64)
+  var o = Bytes()
+  var zero = [0u8; 16]
+  cbcDecInto(o, key, Vec<U8, 16>.loadLe(zero, 0u64), wrapped, 0u64, minU(32u64, wrapped.len))
+  o
+}
+
+fun aes256Wrap(ik: &Bytes, fileKey: &Bytes): Bytes {
+  val key = aesExpand(ik, 0u64, 32u64)
+  var o = Bytes()
+  var zero = [0u8; 16]
+  cbcEncInto(o, key, Vec<U8, 16>.loadLe(zero, 0u64), fileKey, 0u64, 32u64, false)
+  o
+}
+
+// the crypt method a crypt filter name (/StmF or /StrF value) selects in /CF
+fun cfMethod(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, es: U64, ee: U64, key: &Bytes): U64 {
+  val (fs, fe) = dictGet(d, es, ee, key)
+  if (fs == NONE) { return CM_NONE }
+  if (valIsName(d, fs, fe, b"Identity")) { return CM_NONE }
+  var t = [0u64; 5]
+  nextTok(d, fs, fe, t)
+  if (t[T_K] != K_NAME) { return CM_NONE }
+  val (c0, c1) = dictGet(d, es, ee, b"CF")
+  val (cs, ce) = resolve(d, ot, dt, k, c0, c1)
+  if (cs == NONE) { return CM_NONE }
+  // the entry named t in /CF
+  var nm = Bytes()
+  pushRange(nm, d, t[T_S] +% 1u64, t[T_E])
+  val (x0, x1) = dictGet(d, cs, ce, nm)
+  val (xs, xe) = resolve(d, ot, dt, k, x0, x1)
+  if (xs == NONE) { return CM_NONE }
+  val (ms, me) = dictGet(d, xs, xe, b"CFM")
+  if (valIsName(d, ms, me, b"V2")) { CM_RC4 }
+  else if (valIsName(d, ms, me, b"AESV2")) { CM_AESV2 }
+  else if (valIsName(d, ms, me, b"AESV3")) { CM_AESV3 }
+  else { CM_NONE }
+}
+
+// Set up decryption of document k (when its trailer has /Encrypt) with password pw:
+// 0, ERR_PDF_PASSWORD or ERR_PDF_ENCRYPT.
+fun setupCrypt(d: &mut Buf<U8>, ot: &Buf<U64>, dt: &mut Buf<U64>, k: U64, pw: &Bytes): U64 {
+  val (e0, e1) = dictGet(d, dg(dt, k, D_TRS), dg(dt, k, D_TRE), b"Encrypt")
+  if (e0 == NONE || valKind(d, e0, e1) == K_KW) { return 0u64 }
+  dset(dt, k, D_ENCNUM, refNum(d, e0, e1))
+  val (es, ee) = resolve(d, ot, dt, k, e0, e1)
+  if (es == NONE || valKind(d, es, ee) != K_DOPEN) { return ERR_PDF_ENCRYPT }
+  val (fs, fe) = dictGet(d, es, ee, b"Filter")
+  if (!valIsName(d, fs, fe, b"Standard")) { return ERR_PDF_ENCRYPT }
+  val (vs0, ve0) = dictGet(d, es, ee, b"V")
+  val (rs0, re0) = dictGet(d, es, ee, b"R")
+  val (ls0, le0) = dictGet(d, es, ee, b"Length")
+  val (ps0, pe0) = dictGet(d, es, ee, b"P")
+  val (os0, oe0) = dictGet(d, es, ee, b"O")
+  val (us0, ue0) = dictGet(d, es, ee, b"U")
+  val (ms0, me0) = dictGet(d, es, ee, b"EncryptMetadata")
+  val v = intVal(d, vs0, ve0)
+  val r = intVal(d, rs0, re0)
+  val (pmag, pneg) = sintVal(d, ps0, pe0)
+  val p = if (pmag == NONE) { 0xFFFFFFFCu32 } else if (pneg) { (0u64 -% pmag).truncU32() } else { pmag.truncU32() }
+  val o = stringBytes(d, os0, oe0)
+  val u = stringBytes(d, us0, ue0)
+  var meta = true
+  if (ms0 != NONE) {
+    var t = [0u64; 5]
+    nextTok(d, ms0, me0, t)
+    if (isKw(d, t, b"false")) { meta = false }
+  }
+  if (!meta) { dset(dt, k, D_CFLAGS, CF_NOMETA) }
+  // the first /ID string
+  val (i0, i1) = dictGet(d, dg(dt, k, D_TRS), dg(dt, k, D_TRE), b"ID")
+  var id = Bytes()
+  if (i0 != NONE && valKind(d, i0, i1) == K_AOPEN) {
+    var t = [0u64; 5]
+    val q = nextTok(d, i0, i1, t)
+    val s1 = skipWs(d, q, i1)
+    id = stringBytes(d, s1, skipValue(d, s1, i1))
+  }
+  if (v == NONE || r == NONE) { return ERR_PDF_ENCRYPT }
+  var strm = CM_RC4
+  var stmm = CM_RC4
+  var n = 5u64
+  if (v == 2u64 || v == 3u64) {
+    val l = intVal(d, ls0, le0)
+    n = if (l == NONE) { 5u64 } else { l / 8u64 }
+  } else if (v == 4u64) {
+    strm = cfMethod(d, ot, dt, k, es, ee, b"StrF")
+    stmm = cfMethod(d, ot, dt, k, es, ee, b"StmF")
+    n = 16u64
+    val l = intVal(d, ls0, le0)
+    if (l != NONE && l >= 40u64 && l <= 128u64) { n = l / 8u64 }
+  } else if (v == 5u64) {
+    strm = CM_AESV3
+    stmm = CM_AESV3
+    n = 32u64
+  } else if (v != 1u64) { return ERR_PDF_ENCRYPT }
+  if (n < 5u64 || n > 32u64) { return ERR_PDF_ENCRYPT }
+  var key = Bytes()
+  if (v == 5u64) {
+    if (r != 5u64 && r != 6u64) { return ERR_PDF_ENCRYPT }
+    if (o.len < 48u64 || u.len < 48u64) { return ERR_PDF_ENCRYPT }
+    val (oes, oee) = dictGet(d, es, ee, b"OE")
+    val (ues, uee) = dictGet(d, es, ee, b"UE")
+    val oe = stringBytes(d, oes, oee)
+    val ue = stringBytes(d, ues, uee)
+    val p127 = prefix(pw, 127u64)
+    val r6 = r == 6u64
+    val u48 = prefix(u, 48u64)
+    val empty = Bytes()
+    if (bytesEq(hash2B(p127, slice(u, 32u64, 40u64), empty, r6), prefix(u, 32u64))) {
+      key = aes256Unwrap(hash2B(p127, slice(u, 40u64, 48u64), empty, r6), ue)
+    } else if (bytesEq(hash2B(p127, slice(o, 32u64, 40u64), u48, r6), prefix(o, 32u64))) {
+      key = aes256Unwrap(hash2B(p127, slice(o, 40u64, 48u64), u48, r6), oe)
+    } else { return ERR_PDF_PASSWORD }
+    if (key.len != 32u64) { return ERR_PDF_ENCRYPT }
+  } else {
+    if (r < 2u64 || r > 4u64) { return ERR_PDF_ENCRYPT }
+    val k1 = rc4FileKey(padPw(pw), o, p, id, r, n, meta)
+    if (rc4CheckUser(k1, u, id, r)) { key = k1 }
+    else {
+      val upw = rc4OwnerToUser(pw, o, r, n)
+      val k2 = rc4FileKey(upw, o, p, id, r, n, meta)
+      if (rc4CheckUser(k2, u, id, r)) { key = k2 } else { return ERR_PDF_PASSWORD }
+    }
+  }
+  dset(dt, k, D_KEYAT, d.len)
+  dset(dt, k, D_KEYLEN, key.len)
+  d.append(key)
+  dset(dt, k, D_CRYPT, strm)
+  dset(dt, k, D_STRM, stmm)
+  0u64
+}
+
+// document k's file key
+fun fileKey(d: &Bytes, dt: &Buf<U64>, k: U64): Bytes {
+  var o = Bytes()
+  val a = dg(dt, k, D_KEYAT)
+  pushRange(o, d, a, a +% dg(dt, k, D_KEYLEN))
+  o
+}
+
+// Algorithm 1: the key of object (num, gen) for method cm
+fun objKey(fk: &Bytes, num: U64, gen: U64, cm: U64): Bytes {
+  if (cm == CM_AESV3) { return prefix(fk, 32u64) }
+  var m = Bytes()
+  m.append(fk)
+  m.push(num.truncU8())
+  m.push((num >> 8).truncU8())
+  m.push((num >> 16).truncU8())
+  m.push(gen.truncU8())
+  m.push((gen >> 8).truncU8())
+  if (cm == CM_AESV2) { m.append(b"sAlT") }
+  prefix(md5Of(m), minU(fk.len +% 5u64, 16u64))
+}
+
+// x[s, e) decrypted with key ok and method cm, appended to o
+fun decryptInto(o: &mut Buf<U8>, ok: &Bytes, cm: U64, x: &Bytes, s: U64, e: U64) {
+  if (cm == CM_NONE) { pushRange(o, x, s, e); return }
+  if (cm == CM_RC4) { rc4Into(o, ok, x, s, e); return }
+  if (s > e || e > x.len || e - s < 16u64) { return }
+  val key = aesExpand(ok, 0u64, if (cm == CM_AESV3) { 32u64 } else { 16u64 })
+  val start = o.len
+  cbcDecInto(o, key, vload(x, s), x, s + 16u64, e)
+  // PKCS#5 padding (lenient: kept when it is not valid)
+  val n = o.len
+  val padn = lastByte(o)
+  if (n > start && padn >= 1u64 && padn <= 16u64 && padn <= n - start) { o.truncate(n - padn) }
+}
+
+// does the value [vs, ve) hold a string token?
+fun hasString(d: &Bytes, vs: U64, ve: U64): Bool {
+  var t = [0u64; 5]
+  var q = vs
+  if (vs >= ve) { return false }
+  for (it in 0u64 until ve - vs) {
+    q = nextTok(d, q, ve, t)
+    if (t[T_K] == K_EOF) { return false }
+    if (t[T_K] == K_STR || t[T_K] == K_HEX) { return true }
+  }
+  false
+}
+
+// Decrypt object g of document k in place: its strings (rewritten as hexadecimal strings
+// in a new copy of its value) and its stream data (a new copy).
+fun decryptObject(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &Buf<U64>, k: U64, g: U64, fk: &Bytes) {
+  if (ostate(ot, g) != S_OK || oflag(ot, g, F_PLAIN)) { return }
+  osetFlag(ot, g, F_PLAIN)
+  val num = g -% dg(dt, k, D_BASE)
+  if (num == dg(dt, k, D_ENCNUM)) { return }
+  val vs = og(ot, g, O_A)
+  val ve = og(ot, g, O_B)
+  val gen = og(ot, g, O_GEN)
+  val isDict = valKind(d, vs, ve) == K_DOPEN
+  var xref = false
+  var meta = false
+  var cryptF = false
+  if (isDict) {
+    val (ts, te) = dictGet(d, vs, ve, b"Type")
+    xref = valIsName(d, ts, te, b"XRef")
+    meta = valIsName(d, ts, te, b"Metadata")
+    val (fs, fe) = dictGet(d, vs, ve, b"Filter")
+    cryptF = fs != NONE && containsName(d, fs, fe, b"Crypt")
+  }
+  if (xref) { return }
+  val strm = dg(dt, k, D_CRYPT)
+  if (strm != CM_NONE && hasString(d, vs, ve)) {
+    val ok = objKey(fk, num, gen, strm)
+    val ns = d.len
+    var q = vs
+    var t = [0u64; 5]
+    var out = Bytes()
+    for (it in 0u64 until ve -% vs) {
+      val p0 = q
+      q = nextTok(d, q, ve, t)
+      if (t[T_K] == K_EOF) { break }
+      pushRange(out, d, p0, t[T_S])
+      if (t[T_K] == K_STR || t[T_K] == K_HEX) {
+        var raw = Bytes()
+        if (t[T_K] == K_STR) { litBytes(raw, d, t[T_S], t[T_E]) } else { hexBytes(raw, d, t[T_S], t[T_E]) }
+        var plain = Bytes()
+        decryptInto(plain, ok, strm, raw, 0u64, raw.len)
+        pushHexString(out, plain)
+      } else { pushRange(out, d, t[T_S], t[T_E]) }
+    }
+    d.append(out)
+    oset(ot, g, O_A, ns)
+    oset(ot, g, O_B, d.len)
+  }
+  val stmm = dg(dt, k, D_STRM)
+  if (oflag(ot, g, F_STREAM) && stmm != CM_NONE && !cryptF && !(meta && (dg(dt, k, D_CFLAGS) & CF_NOMETA) != 0u64)) {
+    val ok = objKey(fk, num, gen, stmm)
+    val ds = og(ot, g, O_DS)
+    val dl = og(ot, g, O_DL)
+    var plain = Bytes()
+    decryptInto(plain, ok, stmm, d, ds, ds +% dl)
+    oset(ot, g, O_DS, d.len)
+    oset(ot, g, O_DL, plain.len)
+    d.append(plain)
+  }
+}
+
+// does the name-or-array value [vs, ve) contain the name lit?
+fun containsName(d: &Bytes, vs: U64, ve: U64, lit: &Bytes): Bool {
+  var t = [0u64; 5]
+  var q = vs
+  if (vs >= ve) { return false }
+  for (it in 0u64 until ve - vs) {
+    q = nextTok(d, q, ve, t)
+    if (t[T_K] == K_EOF) { return false }
+    if (isName(d, t, lit)) { return true }
+  }
+  false
+}
+
+// ---------------------------------------------------------------- writing: AES-256 (R6)
+
+// 16 bytes of the caller's randomness: SHA-256 of the seed and a counter
+fun rand16(seed: &Bytes, ctr: U64): Bytes {
+  var m = Bytes()
+  m.append(seed)
+  m.pushLe64(ctr)
+  m.append(b"clever-pdf")
+  prefix(sha256Of(m), 16u64)
+}
+
+// The encryption dictionary for AES-256 (V5, R6) with the user and owner passwords and
+// permissions p, and the file key: (dictionary bytes, file key)
+fun makeEncrypt(userPw: &Bytes, ownerPw: &Bytes, p: U32, seed: &Bytes): (Bytes, Bytes) {
+  var fk = rand16(seed, 0x100000001u64)
+  fk.append(rand16(seed, 0x100000002u64))
+  val salts = rand16(seed, 0x100000003u64)
+  val salts2 = rand16(seed, 0x100000004u64)
+  val up = prefix(userPw, 127u64)
+  val op = prefix(ownerPw, 127u64)
+  val empty = Bytes()
+  var u = hash2B(up, slice(salts, 0u64, 8u64), empty, true)
+  u.append(salts)
+  val ue = aes256Wrap(hash2B(up, slice(salts, 8u64, 16u64), empty, true), fk)
+  var o = hash2B(op, slice(salts2, 0u64, 8u64), u, true)
+  o.append(salts2)
+  val oe = aes256Wrap(hash2B(op, slice(salts2, 8u64, 16u64), u, true), fk)
+  var pb = Bytes()
+  pb.pushLe32(p)
+  pb.pushLe32(0xFFFFFFFFu32)
+  pb.append(b"Tadb")
+  pb.append(prefix(rand16(seed, 0x100000005u64), 4u64))
+  val key = aesExpand(fk, 0u64, 32u64)
+  var perms = Bytes()
+  var zero = [0u8; 16]
+  cbcEncInto(perms, key, Vec<U8, 16>.loadLe(zero, 0u64), pb, 0u64, 16u64, false)
+  var e = Bytes()
+  e.append(b"<</Filter/Standard/V 5/R 6/Length 256/CF<</StdCF<</AuthEvent/DocOpen/CFM/AESV3/Length 32>>>>/StmF/StdCF/StrF/StdCF/O")
+  pushHexString(e, o)
+  e.append(b"/U")
+  pushHexString(e, u)
+  e.append(b"/OE")
+  pushHexString(e, oe)
+  e.append(b"/UE")
+  pushHexString(e, ue)
+  e.append(b"/P ")
+  if ((p & 0x80000000u32) != 0u32) {
+    e.push(45u8)
+    pushDec(e, (0x100000000u64 - p.toU64()))
+  } else { pushDec(e, p.toU64()) }
+  e.append(b"/Perms")
+  pushHexString(e, perms)
+  e.append(b"/EncryptMetadata true>>")
+  (e, fk)
+}
+
+// x[s, e) encrypted with AES-256 (a fresh IV first), appended to o
+fun aes256EncInto(o: &mut Buf<U8>, key: &AesKey, seed: &Bytes, ctr: U64, x: &Bytes, s: U64, e: U64) {
+  val iv = rand16(seed, ctr)
+  o.append(iv)
+  cbcEncInto(o, key, vload(iv, 0u64), x, s, e, true)
+}

@@ -1,0 +1,67 @@
+package pdf
+
+// Results and errors. A function that can fail returns a U64 that is either a value or an
+// error code `e`, encoded as `0 - e` (the `(size_t)-e` of zstd and libdeflate's callers), so
+// `isError(r)` is `r > 0 - ERR_MAX`. C callers test results with `clever_png_is_error` and
+// read the code with `clever_png_error_code` (the table is in README.md and clever_png.h).
+
+// arguments and buffers
+const ERR_DST_TOO_SMALL: U64 = 1u64         // the output does not fit the destination
+const ERR_WS_TOO_SMALL: U64 = 2u64          // the workspace is smaller than its size function says
+const ERR_ARGUMENT: U64 = 3u64              // an argument out of range (format, level, dimensions)
+
+// zlib (RFC 1950) and DEFLATE (RFC 1951)
+const ERR_ZLIB_HEADER: U64 = 10u64          // CM is not 8, CINFO above 7, or FCHECK wrong
+const ERR_ZLIB_DICT: U64 = 11u64            // FDICT set: a preset dictionary (PNG forbids it)
+const ERR_BLOCK_TYPE: U64 = 12u64           // BTYPE 3
+const ERR_STORED_LEN: U64 = 13u64           // LEN is not the complement of NLEN
+const ERR_TOO_MANY_CODES: U64 = 14u64       // HLIT above 286 or HDIST above 30 codes
+const ERR_PRECODE: U64 = 15u64              // the code length code is oversubscribed, incomplete or empty
+const ERR_REPEAT: U64 = 16u64               // code 16 with no previous length, or a repeat past HLIT + HDIST
+const ERR_NO_EOB: U64 = 17u64               // the literal/length code has no end-of-block code
+const ERR_LITLEN_CODE: U64 = 18u64          // the literal/length code is oversubscribed or incomplete
+const ERR_DIST_CODE: U64 = 19u64            // the distance code is oversubscribed or incomplete
+const ERR_BAD_LITLEN: U64 = 20u64           // a literal/length symbol that is not in the code (286, 287, an unused code)
+const ERR_BAD_DIST: U64 = 21u64             // a distance symbol that is not in the code (30, 31, an unused code)
+const ERR_DIST_TOO_FAR: U64 = 22u64         // a distance before the start of the output
+const ERR_WINDOW: U64 = 23u64               // a distance beyond the window CINFO declares (PNG streams)
+const ERR_TRUNCATED: U64 = 24u64            // the stream ends before its final block, or inside its check value
+const ERR_ADLER: U64 = 25u64                // the Adler-32 check value differs
+const ERR_TRAILING: U64 = 26u64             // bytes after the end of the stream
+
+// PNG (ISO/IEC 15948)
+const ERR_SIGNATURE: U64 = 40u64            // not the 8-byte PNG signature
+const ERR_CHUNK_TRUNCATED: U64 = 41u64      // a chunk runs past the end of the data
+const ERR_CHUNK_LENGTH: U64 = 42u64         // a chunk length above 2^31 - 1, or wrong for its type
+const ERR_CRC: U64 = 43u64                  // a chunk's CRC differs (any chunk, critical or ancillary)
+const ERR_CHUNK_TYPE: U64 = 44u64           // a chunk type byte that is not a letter, or an unknown critical chunk
+const ERR_IHDR: U64 = 45u64                 // IHDR missing, not first, repeated, or with invalid fields
+const ERR_CHUNK_ORDER: U64 = 46u64          // PLTE/tRNS/IDAT/IEND out of order, repeated, or IDATs not consecutive
+const ERR_PLTE: U64 = 47u64                 // PLTE missing for indexed color, present for gray, or bad length
+const ERR_TRNS: U64 = 48u64                 // tRNS for a type with alpha, bad length, or out-of-range samples
+const ERR_NO_IDAT: U64 = 49u64              // no IDAT chunk
+const ERR_NO_IEND: U64 = 50u64              // no IEND chunk, or data after it
+const ERR_IMAGE_SIZE: U64 = 51u64           // the image data inflates to more or fewer bytes than the image needs
+const ERR_FILTER_TYPE: U64 = 52u64          // a scanline filter type above 4
+const ERR_PALETTE_INDEX: U64 = 53u64        // a palette index at or past the PLTE entries
+const ERR_TOO_LARGE: U64 = 54u64            // dimensions whose buffers would not fit in 2^62 bytes
+
+const ERR_MAX: U64 = 64u64
+
+// the result that reports error `code`
+inline fun perr(code: U64): U64 = 0u64 -% code
+
+inline fun isError(r: U64): Bool = r > 0u64 -% ERR_MAX
+
+// the code of an error result, 0 for a value
+fun errorCode(r: U64): U64 = if (isError(r)) { 0u64 -% r } else { 0u64 }
+
+law perr_is_error(code: U64): !(code >= 1u64 && code < ERR_MAX) || isError(perr(code))
+  proof by bv
+
+law error_code_roundtrip(code: U64): !(code >= 1u64 && code < ERR_MAX) || errorCode(perr(code)) == code
+  proof by bv
+
+// every size a function returns is below 2^62 (ERR_TOO_LARGE), so no size is an error
+law size_not_error(n: U64): !(n < 0x4000000000000000u64) || !isError(n)
+  proof by bv

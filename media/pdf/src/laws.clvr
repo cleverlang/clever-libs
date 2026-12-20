@@ -1,0 +1,70 @@
+package pdf
+
+// Small pure functions the rest of the package relies on, and their laws (`clever prove`).
+
+// A /Rotate value (magnitude m, negative when neg) as one of 0, 90, 180, 270: rounded
+// down to a multiple of 90 (as pdf.js does), then taken modulo 360.
+fun normRot(m: U64, neg: Bool): U64 {
+  val r = (m % 360u64) / 90u64 * 90u64
+  if (neg && r != 0u64) { 360u64 - r } else { r }
+}
+
+// a page's rotation r (normalized) turned by a further `by` degrees (a multiple of 90)
+fun addRot(r: U64, by: U64): U64 = (r % 360u64 + by % 360u64) % 360u64
+
+// normRot's result is a quarter turn
+law norm_rot_quarter(m: U64, neg: Bool):
+  normRot(m, neg) < 360u64 && normRot(m, neg) % 90u64 == 0u64
+  proof by bv
+
+// -90 is 270, and 450 is 90
+law norm_rot_examples(): normRot(90u64, true) == 270u64 && normRot(450u64, false) == 90u64 &&
+  normRot(0u64, true) == 0u64 && normRot(359u64, false) == 270u64
+  proof by bv
+
+// Generate all four normalized page angles directly. The extra rotation can still
+// be any U64 multiple of 90, including more than a full turn.
+law add_rot_quarter(r: U64, by: U64):
+  by % 90u64 != 0u64 ||
+  (addRot((r & 3u64) * 90u64, by) < 360u64 && addRot((r & 3u64) * 90u64, by) % 90u64 == 0u64)
+  proof by bv
+
+law add_rot_zero(r: U64): !(r < 360u64) || addRot(r, 0u64) == r
+  proof by bv
+
+// four quarter turns are the identity
+law add_rot_full(r: U64): !(r < 360u64) ||
+  addRot(addRot(addRot(addRot(r, 90u64), 90u64), 90u64), 90u64) == r
+  proof by bv
+
+// hex digits: every byte maps to its value (< 16) or to 16, and the digits round-trip
+// through the encoder's digit table order (0-9, A-F)
+law hex_val_range(c: U64): hexVal(c) <= 16u64
+  proof by bv
+
+law hex_val_digits(c: U64): !(c < 16u64) ||
+  hexVal(if (c < 10u64) { 48u64 + c } else { 55u64 + c }) == c &&
+  hexVal(if (c < 10u64) { 48u64 + c } else { 87u64 + c }) == c
+  proof by bv
+
+// error results: perr(code) for 0 < code < ERR_MAX is an error with that code; a count
+// below 2^63 never is
+law perr_roundtrip(code: U64): !(code > 0u64 && code < ERR_MAX) ||
+  (isError(perr(code)) && errorCode(perr(code)) == code)
+  proof by bv
+
+law counts_not_errors(n: U64): !(n < 0x8000000000000000u64) || !isError(n)
+  proof by bv
+
+// the fixed Huffman code's lengths (RFC 1951 3.2.6) are 7, 8 or 9 bits
+law fixed_len_range(s: U64): fixedLen(s) >= 7u64 && fixedLen(s) <= 9u64
+  proof by bv
+
+// minU is the minimum
+law min_u(a: U64, b: U64): minU(a, b) <= a && minU(a, b) <= b && (minU(a, b) == a || minU(a, b) == b)
+  proof by bv
+
+// the PNG Paeth predictor picks one of its three neighbours
+law paeth_pick(a: U64, b: U64, c: U64): !(a < 256u64 && b < 256u64 && c < 256u64) ||
+  (paeth(a, b, c) == a || paeth(a, b, c) == b || paeth(a, b, c) == c)
+  proof by bv

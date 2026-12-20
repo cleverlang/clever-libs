@@ -1,0 +1,11 @@
+pdf_page_count noabort
+pdf_info noabort
+pdf_fonts noabort
+pdf_attachments noabort
+pdf_attachment noabort
+pdf_xmp noabort
+pdf_rewrite noabort
+pdf_assemble noabort
+pdf_encrypt noabort
+pdf_is_error noabort(strict)
+pdf_error_code noabort(strict)

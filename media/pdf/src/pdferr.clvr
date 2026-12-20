@@ -1,0 +1,46 @@
+package pdf
+
+// The PDF layer's errors, in the result encoding of errors.clvr (perr / isError): codes
+// below ERR_MAX that clever-png's codec does not use. Exports that return Bytes report an
+// error as "!<code> <reason>" (a PDF starts with '%', JSON with '{' or '[').
+
+const ERR_PDF_HEADER: U64 = 30u64      // no %PDF- header in the first 1024 bytes and no object found
+const ERR_PDF_XREF: U64 = 31u64        // no usable cross-reference data, and the recovery scan found no objects
+const ERR_PDF_ROOT: U64 = 32u64        // no document catalog (trailer /Root)
+const ERR_PDF_PAGES: U64 = 33u64       // the page tree is missing, cyclic or deeper than PAGE_DEPTH
+const ERR_PDF_FILTER: U64 = 34u64      // a stream filter that is not supported, or data it rejects
+const ERR_PDF_PASSWORD: U64 = 35u64    // encrypted: the password is neither the user nor the owner password
+const ERR_PDF_ENCRYPT: U64 = 36u64     // a security handler or revision that is not supported
+const ERR_PDF_ARGUMENT: U64 = 37u64    // a page spec or argument out of range
+const ERR_PDF_LIMIT: U64 = 38u64       // more objects than OBJ_LIMIT, or a size past SIZE_CAP
+const ERR_PDF_OBJECT: U64 = 39u64      // a malformed object where one is required
+const ERR_PDF_NOT_FOUND: U64 = 55u64   // no such attachment
+
+fun errText(code: U64): Bytes {
+  if (code == ERR_PDF_HEADER) { b"not a PDF" }
+  else if (code == ERR_PDF_XREF) { b"no cross-reference data or objects" }
+  else if (code == ERR_PDF_ROOT) { b"no document catalog" }
+  else if (code == ERR_PDF_PAGES) { b"bad page tree" }
+  else if (code == ERR_PDF_FILTER) { b"unsupported or corrupt stream filter" }
+  else if (code == ERR_PDF_PASSWORD) { b"password required or incorrect" }
+  else if (code == ERR_PDF_ENCRYPT) { b"unsupported encryption" }
+  else if (code == ERR_PDF_ARGUMENT) { b"argument out of range" }
+  else if (code == ERR_PDF_LIMIT) { b"too large" }
+  else if (code == ERR_PDF_OBJECT) { b"malformed object" }
+  else if (code == ERR_PDF_NOT_FOUND) { b"not found" }
+  else if (code == ERR_DST_TOO_SMALL) { b"output too large" }
+  else { b"corrupt data" }
+}
+
+// the Bytes result of error `code`: "!<code> <reason>"
+fun errBytes(code: U64): Bytes {
+  var o = Bytes()
+  o.push(33u8)
+  pushDec(o, code)
+  o.push(32u8)
+  o.append(errText(code))
+  o
+}
+
+// clever-png's chunks.clvr bound on sizes, which its deflate.clvr (vendored) uses
+const SIZE_LIMIT: U64 = 0x4000000000000000u64

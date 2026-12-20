@@ -1,0 +1,368 @@
+package pdf
+
+// The writer: a fresh, compact file holding exactly the objects reachable from a catalog
+// (and an information dictionary), renumbered from 1 in breadth-first order, generation 0.
+// References to objects that do not exist, are free, or are marked F_DROP become null.
+// Values are re-serialized token by token (comments dropped, one space only where two
+// tokens would otherwise run together); stream data is copied as it is unless asked:
+//
+//   W_OBJSTM     non-stream objects go into object streams (Flate), with a cross-reference
+//                stream (PDF 1.5); otherwise a classic table and trailer
+//   W_COMPRESS   streams without a filter are Flate-compressed (kept when smaller)
+//
+// With an encryption key (AES-256, R6), every string and stream is encrypted with a fresh
+// IV (strings in object streams are not encrypted on their own: the object stream is).
+
+const W_OBJSTM: U64 = 1u64
+const W_COMPRESS: U64 = 2u64
+const W_STRIP: U64 = 4u64        // ops.clvr: no /Info, no catalog /Metadata
+const W_KEEPCAT: U64 = 8u64      // ops.clvr: keep the first document's catalog entries
+
+const OBJSTM_N: U64 = 100u64     // objects per object stream
+
+// the encryption of the output: on, the AES-256 key, the caller's randomness
+data Enc(val on: Bool, val key: AesKey, val seed: Bytes, val gid: U64)
+
+// the global id a reference `r 0 R` in an object of document k names (F_SYNTH objects may
+// name ids past the document's own objects), or NONE
+fun wRefGid(ot: &Buf<U64>, dt: &Buf<U64>, k: U64, synth: Bool, r: U64): U64 {
+  if (k == 0u64) { return if (r < ocount(ot)) { r } else { NONE } }
+  val base = dg(dt, k, D_BASE)
+  if (r < dg(dt, k, D_SIZE) || synth) {
+    val g = base +% r
+    if (g >= base && g < ocount(ot)) { return g }
+  }
+  NONE
+}
+
+// the output number of global id g, assigned on first use; 0 for null
+fun outNum(ot: &mut Buf<U64>, order: &mut Buf<U64>, g: U64): U64 {
+  if (g == NONE || g >= ocount(ot)) { return 0u64 }
+  if (ostate(ot, g) != S_OK || oflag(ot, g, F_DROP)) { return 0u64 }
+  val n = og(ot, g, O_NEW)
+  if (n != 0u64) { return n }
+  order.push(g)
+  val m = order.len
+  oset(ot, g, O_NEW, m)
+  m
+}
+
+// does a token starting with a regular character need a space after what o ends with?
+// (a regular character, or the '/' of an empty name, would absorb it)
+inline fun joins(o: &Buf<U8>): Bool {
+  val c = lastByte(o)
+  o.len > 0u64 && (isReg(c) || c == 47u64)
+}
+
+// token d[s, e), after a space when it would otherwise run into the one before
+fun putTok(o: &mut Buf<U8>, d: &Bytes, s: U64, e: U64) {
+  if (isReg(at(d, s)) && joins(o)) { o.push(32u8) }
+  pushRange(o, d, s, e)
+}
+
+fun putRef(o: &mut Buf<U8>, n: U64) {
+  if (joins(o)) { o.push(32u8) }
+  if (n == 0u64) { o.append(b"null") } else { pushDec(o, n); o.append(b" 0 R") }
+}
+
+fun putNum(o: &mut Buf<U8>, n: U64) {
+  if (joins(o)) { o.push(32u8) }
+  pushDec(o, n)
+}
+
+// a string token d[s, e), encrypted when enc is on
+fun putString(o: &mut Buf<U8>, d: &Bytes, s: U64, e: U64, kind: U64, enc: &Enc, ctr: &mut U64) {
+  if (!enc.on) { pushRange(o, d, s, e); return }
+  var raw = Bytes()
+  if (kind == K_STR) { litBytes(raw, d, s, e) } else { hexBytes(raw, d, s, e) }
+  var c = Bytes()
+  ctr = ctr +% 1u64
+  aes256EncInto(c, enc.key, enc.seed, ctr, raw, 0u64, raw.len)
+  pushHexString(o, c)
+}
+
+// The value d[vs, ve) of an object of document k, references renumbered
+fun emitValue(o: &mut Buf<U8>, d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, order: &mut Buf<U64>,
+    k: U64, synth: Bool, vs: U64, ve: U64, enc: &Enc, ctr: &mut U64) {
+  if (vs == NONE || vs >= ve) { return }
+  var t = [0u64; 5]
+  var q = vs
+  var pc = 0u64
+  var a1s = 0u64
+  var a1e = 0u64
+  var a1v = 0u64
+  var a2s = 0u64
+  var a2e = 0u64
+  var a2v = 0u64
+  for (it in 0u64 until ve - vs) {
+    q = nextTok(d, q, ve, t)
+    val kind = t[T_K]
+    if (kind == K_EOF) { break }
+    if (kind == K_INT && t[T_NEG] == 0u64) {
+      if (pc == 2u64) { putTok(o, d, a1s, a1e); a1s = a2s; a1e = a2e; a1v = a2v; pc = 1u64 }
+      if (pc == 0u64) { a1s = t[T_S]; a1e = t[T_E]; a1v = t[T_V]; pc = 1u64 }
+      else { a2s = t[T_S]; a2e = t[T_E]; a2v = t[T_V]; pc = 2u64 }
+    } else if (pc == 2u64 && isR(d, t)) {
+      putRef(o, outNum(ot, order, wRefGid(ot, dt, k, synth, a1v)))
+      pc = 0u64
+    } else {
+      if (pc >= 1u64) { putTok(o, d, a1s, a1e) }
+      if (pc == 2u64) { putTok(o, d, a2s, a2e) }
+      pc = 0u64
+      if (kind == K_STR || kind == K_HEX) { putString(o, d, t[T_S], t[T_E], kind, enc, ctr) }
+      else { putTok(o, d, t[T_S], t[T_E]) }
+    }
+  }
+  if (pc >= 1u64) { putTok(o, d, a1s, a1e) }
+  if (pc == 2u64) { putTok(o, d, a2s, a2e) }
+}
+
+// the stream dictionary of object g with /Length n (and /Filter /FlateDecode when
+// `flate`), entries renumbered; skips the entries the new data invalidates
+fun emitStreamDict(o: &mut Buf<U8>, d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, order: &mut Buf<U64>,
+    g: U64, n: U64, flate: Bool, enc: &Enc, ctr: &mut U64) {
+  val k = og(ot, g, O_DOC)
+  val synth = oflag(ot, g, F_SYNTH)
+  val vs = og(ot, g, O_A)
+  val ve = og(ot, g, O_B)
+  o.append(b"<</Length ")
+  pushDec(o, n)
+  if (flate) { o.append(b"/Filter/FlateDecode") }
+  var t = [0u64; 5]
+  var p = nextTok(d, vs, ve, t)
+  if (t[T_K] == K_DOPEN && p <= ve) {
+    for (it in 0u64 until ve - p) {
+      p = nextTok(d, p, ve, t)
+      if (t[T_K] != K_NAME) { break }
+      val ks = t[T_S]
+      val ke = t[T_E]
+      val s = skipWs(d, p, ve)
+      val e = skipValue(d, s, ve)
+      if (e == NONE) { break }
+      val skip = isName(d, t, b"Length") || (flate && (isName(d, t, b"Filter") || isName(d, t, b"DecodeParms") || isName(d, t, b"DL")))
+      if (!skip) {
+        pushRange(o, d, ks, ke)
+        emitValue(o, d, ot, dt, order, k, synth, s, e, enc, ctr)
+      }
+      p = e
+    }
+  }
+  o.append(b">>")
+}
+
+// zlib of x at level 6 (ws: E_WS bytes, allocated on first use); empty on failure
+fun zlibOf(x: &Bytes, ws: &mut Buf<U8>): Bytes {
+  if (x.len < ZSMALL_MAX) { return zlibSmall(x) }
+  if (ws.len < E_WS) { ws.resize(E_WS, 0u8) }
+  var z = Bytes.zeros(zlibBound(x.len))
+  val r = zlibInto(z, 0u64, x, 6u64, ws)
+  if (isError(r)) { return Bytes() }
+  z.truncate(r)
+  z
+}
+
+// object g as output object `num`: into o (streams, and everything without W_OBJSTM) or
+// into the object-stream body osb (its offset recorded in mem)
+fun emitObject(o: &mut Buf<U8>, osb: &mut Buf<U8>, mem: &mut Buf<U64>, xt: &mut Buf<U64>,
+    d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, order: &mut Buf<U64>, g: U64, num: U64,
+    flags: U64, enc: &Enc, ctr: &mut U64, ws: &mut Buf<U8>) {
+  val k = og(ot, g, O_DOC)
+  val synth = oflag(ot, g, F_SYNTH)
+  val vs = og(ot, g, O_A)
+  val ve = og(ot, g, O_B)
+  val noEnc = Enc(false, enc.key, Bytes(), 0u64)
+  val isEncDict = enc.on && g == enc.gid
+  if (!oflag(ot, g, F_STREAM)) {
+    if ((flags & W_OBJSTM) != 0u64 && !isEncDict) {
+      mem.push(num)
+      mem.push(osb.len)
+      emitValue(osb, d, ot, dt, order, k, synth, vs, ve, noEnc, ctr)
+      osb.push(10u8)
+      xt.push(2u64)
+      xt.push(0u64)
+      xt.push(0u64)
+      return
+    }
+    xt.push(1u64)
+    xt.push(o.len)
+    xt.push(0u64)
+    pushDec(o, num)
+    o.append(b" 0 obj\n")
+    if (isEncDict) { emitValue(o, d, ot, dt, order, k, synth, vs, ve, noEnc, ctr) }
+    else { emitValue(o, d, ot, dt, order, k, synth, vs, ve, enc, ctr) }
+    o.append(b"\nendobj\n")
+    return
+  }
+  xt.push(1u64)
+  xt.push(o.len)
+  xt.push(0u64)
+  val ds = og(ot, g, O_DS)
+  val dl = og(ot, g, O_DL)
+  var flate = false
+  var buf = Bytes()
+  var own = false
+  if ((flags & W_COMPRESS) != 0u64 && !hasFilter(d, ot, g) && dl >= 64u64) {
+    var raw = Bytes()
+    pushRange(raw, d, ds, ds +% dl)
+    val z = zlibOf(raw, ws)
+    if (z.len > 0u64 && z.len < dl) { buf = z; flate = true; own = true }
+  }
+  if (enc.on) {
+    var c = Bytes()
+    ctr = ctr +% 1u64
+    if (own) { aes256EncInto(c, enc.key, enc.seed, ctr, buf, 0u64, buf.len) }
+    else { aes256EncInto(c, enc.key, enc.seed, ctr, d, ds, ds +% dl) }
+    buf = c
+    own = true
+  }
+  pushDec(o, num)
+  o.append(b" 0 obj\n")
+  emitStreamDict(o, d, ot, dt, order, g, if (own) { buf.len } else { dl }, flate, enc, ctr)
+  o.append(b"\nstream\n")
+  if (own) { o.append(buf) } else { pushRange(o, d, ds, ds +% dl) }
+  o.append(b"\nendstream\nendobj\n")
+}
+
+// the trailer entries (inside << >>): /Size, /Root, /Info, /ID, /Encrypt
+fun trailerEntries(o: &mut Buf<U8>, d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, order: &mut Buf<U64>, size: U64,
+    rootN: U64, infoN: U64, encN: U64, idk: U64, enc: &Enc, ctr: &mut U64) {
+  o.append(b"/Size ")
+  pushDec(o, size)
+  o.append(b"/Root ")
+  pushDec(o, rootN)
+  o.append(b" 0 R")
+  if (infoN != 0u64) { o.append(b"/Info "); pushDec(o, infoN); o.append(b" 0 R") }
+  if (encN != 0u64) {
+    o.append(b"/Encrypt ")
+    pushDec(o, encN)
+    o.append(b" 0 R/ID[")
+    pushHexString(o, rand16(enc.seed, 0x200000001u64))
+    pushHexString(o, rand16(enc.seed, 0x200000002u64))
+    o.append(b"]")
+  } else if (idk != NONE) {
+    val (is0, ie0) = dictGet(d, dg(dt, idk, D_TRS), dg(dt, idk, D_TRE), b"ID")
+    if (is0 != NONE && valKind(d, is0, ie0) == K_AOPEN) {
+      o.append(b"/ID")
+      val noEnc = Enc(false, enc.key, Bytes(), 0u64)
+      emitValue(o, d, ot, dt, order, idk, false, is0, ie0, noEnc, ctr)
+    }
+  }
+}
+
+// Write the file: root (catalog) and info (or NONE) global ids; idk the document whose
+// /ID is kept (NONE: none). The output bytes.
+fun writePdf(d: &Bytes, ot: &mut Buf<U64>, dt: &Buf<U64>, root: U64, info: U64, idk: U64, flags0: U64, enc: &Enc): Bytes {
+  val flags = if (enc.on) { flags0 & ~W_OBJSTM } else { flags0 }
+  var o = Bytes()
+  o.append(b"%PDF-1.7\n%")
+  o.push(0xE2u8)
+  o.push(0xE3u8)
+  o.push(0xCFu8)
+  o.push(0xD3u8)
+  o.push(10u8)
+  for (g in 0u64 until ocount(ot)) { oset(ot, g, O_NEW, 0u64) }
+  var order = Buf<U64>()
+  var osb = Bytes()
+  var mem = Buf<U64>()
+  var xt = Buf<U64>()
+  var ctr = 0u64
+  var ws = Bytes()
+  val rootN = outNum(ot, order, root)
+  val infoN = outNum(ot, order, info)
+  val encN = if (enc.on) { outNum(ot, order, enc.gid) } else { 0u64 }
+  for (i in 0u64 until OBJ_LIMIT * 2u64) {
+    if (i >= order.len) { break }
+    val g = bg(order, i)
+    emitObject(o, osb, mem, xt, d, ot, dt, order, g, i +% 1u64, flags, enc, ctr, ws)
+  }
+  var size = order.len +% 1u64
+  if ((flags & W_OBJSTM) == 0u64) {
+    val xo = o.len
+    o.append(b"xref\n0 ")
+    pushDec(o, size)
+    o.append(b"\n0000000000 65535 f \n")
+    for (i in 0u64 until order.len) {
+      val off = bg(xt, 3u64 *% i +% 1u64)
+      var digits = [48u8; 10]
+      var x = off
+      for (j in 0u64 until 10u64) { digits[9u64 - j] = (48u64 + x % 10u64).truncU8(); x = x / 10u64 }
+      for (j in 0u64 until 10u64) { o.push(digits[j]) }
+      o.append(b" 00000 n \n")
+    }
+    o.append(b"trailer\n<<")
+    trailerEntries(o, d, ot, dt, order, size, rootN, infoN, encN, idk, enc, ctr)
+    o.append(b">>\nstartxref\n")
+    pushDec(o, xo)
+    o.append(b"\n%%EOF\n")
+    return o
+  }
+  // object streams: OBJSTM_N members each, numbered after the objects
+  val nmem = mem.len / 2u64
+  val nstm = (nmem + OBJSTM_N - 1u64) / OBJSTM_N
+  for (c in 0u64 until nstm) {
+    val first = c * OBJSTM_N
+    val last = minU(first + OBJSTM_N, nmem)
+    val stmN = size +% c
+    var hdr = Bytes()
+    val b0 = bg(mem, 2u64 * first + 1u64)
+    for (j in first until last) {
+      val num = bg(mem, 2u64 * j)
+      pushDec(hdr, num)
+      hdr.push(32u8)
+      pushDec(hdr, bg(mem, 2u64 * j + 1u64) -% b0)
+      hdr.push(32u8)
+      // the member's cross-reference entry: in stream stmN at index j - first
+      bset(xt, 3u64 *% (num -% 1u64) +% 1u64, stmN)
+      bset(xt, 3u64 *% (num -% 1u64) +% 2u64, j -% first)
+    }
+    val b1 = if (last < nmem) { bg(mem, 2u64 * last + 1u64) } else { osb.len }
+    var body = Bytes()
+    body.append(hdr)
+    pushRange(body, osb, b0, b1)
+    val z = zlibOf(body, ws)
+    xt.push(1u64)
+    xt.push(o.len)
+    xt.push(0u64)
+    pushDec(o, stmN)
+    o.append(b" 0 obj\n<</Type/ObjStm/N ")
+    pushDec(o, last -% first)
+    o.append(b"/First ")
+    pushDec(o, hdr.len)
+    o.append(b"/Filter/FlateDecode/Length ")
+    pushDec(o, z.len)
+    o.append(b">>\nstream\n")
+    o.append(z)
+    o.append(b"\nendstream\nendobj\n")
+  }
+  size = size +% nstm
+  // the cross-reference stream (object `size`): W [1 4 2]
+  val xn = size
+  size = size +% 1u64
+  xt.push(1u64)
+  xt.push(o.len)
+  xt.push(0u64)
+  var xb = Bytes()
+  xb.push(0u8)
+  xb.pushBe32(0u32)
+  xb.pushBe16(0xFFFFu16)
+  for (i in 0u64 until xn) {
+    xb.push(bg(xt, 3u64 *% i).truncU8())
+    xb.pushBe32(bg(xt, 3u64 *% i +% 1u64).truncU32())
+    xb.pushBe16(bg(xt, 3u64 *% i +% 2u64).truncU16())
+  }
+  // a small cross-reference stream is left unfiltered (compressing it saves little)
+  val small = xb.len < 256u64
+  val xz = if (small) { xb.share() } else { zlibOf(xb, ws) }
+  val xo = o.len
+  pushDec(o, xn)
+  if (small) { o.append(b" 0 obj\n<</Type/XRef/W[1 4 2]/Length ") }
+  else { o.append(b" 0 obj\n<</Type/XRef/W[1 4 2]/Filter/FlateDecode/Length ") }
+  pushDec(o, xz.len)
+  trailerEntries(o, d, ot, dt, order, size, rootN, infoN, encN, idk, enc, ctr)
+  o.append(b">>\nstream\n")
+  o.append(xz)
+  o.append(b"\nendstream\nendobj\nstartxref\n")
+  pushDec(o, xo)
+  o.append(b"\n%%EOF\n")
+  o
+}
