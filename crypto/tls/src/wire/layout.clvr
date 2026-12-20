@@ -186,3 +186,22 @@ fun bytesEq(a: &Bytes, at: U64, b: &Bytes, from: U64, n: U64): Bool {
 // change after it), or an alert description (below 256)
 const OK: U64 = 1000u64
 const OK_BOUNDARY: U64 = 1001u64
+
+// Optional authentication uses a second DER object after the ordinary state.
+// Ticket metadata fits between the largest key share and the configured certificate.
+const ST_AUTH_LEN: U64 = 584u64
+const ST_AGE: U64 = 592u64
+const ST_TICKET: U64 = 3520u64
+const TICKET_MAX: U64 = 512u64
+const TICKET_HEADER: U64 = 64u64       // issued ms, lifetime s, age_add, length, context hash
+const ST_ID_LEN: U64 = ST_TICKET + 24u64
+const ST_ID: U64 = ST_TICKET + TICKET_HEADER
+const ST_NAME_HASH: U64 = 608u64       // server: hash of the offered server_name extension
+const KS_PSK: U64 = 2976u64
+const F_TICKETS: U64 = 512u64          // client enabled / server saw psk_dhe_ke
+const F_OFFER: U64 = 1024u64           // valid cache entry loaded
+const F_RESUMED: U64 = 2048u64
+const F_ISSUED: U64 = 4096u64
+const F_SAVED: U64 = 8192u64
+const F_CLIENT_KEY: U64 = 16384u64
+const F_REQUEST_ED: U64 = 32768u64

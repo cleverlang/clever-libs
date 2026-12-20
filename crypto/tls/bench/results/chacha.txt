@@ -1,0 +1,9 @@
+# 2026-12-20T11:36:25Z OpenSSL 4.1.0 23 Oct 2026 (Library: OpenSSL 4.1.0 23 Oct 2026); rustls 0.23.46 (aws-lc-rs 1.19.0)
+# input 4594c8ec4d06082cec08faf2d0981443b750d1161856dd706c7f4658a8449852  dist/clever_tls13.c
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever    108.1  openssl    231.9  rustls     99.8  us | openssl/clever 2.143 rustls/clever 0.923  (clever: client 69.0 us, server 37.4 us)
+handshake X25519MLKEM768    clever    134.0  openssl    310.5  rustls    126.5  us | openssl/clever 2.317 rustls/clever 0.945  (clever: client 85.6 us, server 46.7 us)
+records      64 B            clever      142  openssl       86  rustls      146  MB/s | openssl/clever 1.645 rustls/clever 0.967
+records    1024 B            clever      645  openssl      679  rustls      685  MB/s | openssl/clever 0.947 rustls/clever 0.939
+records   16384 B            clever     1367  openssl     1086  rustls      994  MB/s | openssl/clever 1.258 rustls/clever 1.375
+records 1048576 B            clever     1331  openssl     1071  rustls     1020  MB/s | openssl/clever 1.242 rustls/clever 1.303

@@ -1,7 +1,7 @@
 # clever.lock (SPEC-v3 §8.4): the trust surface of every dependency this package
 # uses. Written by `clever lock --accept`; `clever build` fails when it differs.
 version 1
-toolchain clever sha256:14827ffd6ff029d88fc290ca260709be486e96b17dd31baf76c6644ca59b1684
+toolchain clever sha256:bde5b1e325cfa94147fcf418a0b26e80fd8a5b73b386b3aea303ac5a8444aeff
 dep crypto
   def crypto::/hash::sha512::K const code=sha256:ca3bed1f6a85fa9c1f6c19b78f00dce7c6f68cbe2bd4f9b4bf55f4d96b7e7be9 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def crypto::/pq::mlkem768::fqBarrettSecret fun code=sha256:195aac78b8352f5915d0847ed7ee2324c76060174728ba688a3c61d42e19b76d spec=sha256:99d09be579a648e1516f4991b336857b4fd820d2fb408aea8bab36a40d099954 sig=(U16): U16
@@ -526,13 +526,13 @@ dep crypto
   intrinsic sha512Rounds2
   intrinsic sha512Sched2
   intrinsic smulWide
-  law crypto::compress10_spec proven law compress10_spec(x: U16): x >= MLKEM_Q || mlkemCompress10(x).toU32() == ((x.toU32() << 11) + 3329) / 6658 % 1024
-  law crypto::compress1_spec proven law compress1_spec(x: U16): x >= MLKEM_Q || mlkemCompress1(x).toU32() == ((x.toU32() << 2) + 3329) / 6658 % 2
-  law crypto::compress4_spec proven law compress4_spec(x: U16): x >= MLKEM_Q || mlkemCompress4(x).toU32() == ((x.toU32() << 5) + 3329) / 6658 % 16
-  law crypto::fqBarrett_spec proven law fqBarrett_spec(x: U16): fqBarrett(x) == x % MLKEM_Q
-  law crypto::fqCsub_spec proven law fqCsub_spec(x: U16): x >= MLKEM_2Q || fqCsub(x) == x % MLKEM_Q
-  law crypto::fqMontRed_spec proven law fqMontRed_spec(x: U32): x >= 3329u32 << 16 || (fqMontRed(x) < MLKEM_2Q && (fqMontRed(x).toU32() << 16) % 3329 == x % 3329)
-  law crypto::fqShoup_spec proven law fqShoup_spec( a: U16, w: U16, ws: U16 ): w >= MLKEM_Q || ws.toU32() != (w.toU32() << 16) / 3329 || (fqShoup( a, w, ws ) < MLKEM_2Q && fqShoup(a, w, ws).toU32() % 3329 == (a.toU32() * w.toU32()) % 3329)
+  law crypto::compress10_spec claimed law compress10_spec(x: U16): x >= MLKEM_Q || mlkemCompress10(x).toU32() == ((x.toU32() << 11) + 3329) / 6658 % 1024
+  law crypto::compress1_spec claimed law compress1_spec(x: U16): x >= MLKEM_Q || mlkemCompress1(x).toU32() == ((x.toU32() << 2) + 3329) / 6658 % 2
+  law crypto::compress4_spec claimed law compress4_spec(x: U16): x >= MLKEM_Q || mlkemCompress4(x).toU32() == ((x.toU32() << 5) + 3329) / 6658 % 16
+  law crypto::fqBarrett_spec claimed law fqBarrett_spec(x: U16): fqBarrett(x) == x % MLKEM_Q
+  law crypto::fqCsub_spec claimed law fqCsub_spec(x: U16): x >= MLKEM_2Q || fqCsub(x) == x % MLKEM_Q
+  law crypto::fqMontRed_spec claimed law fqMontRed_spec(x: U32): x >= 3329u32 << 16 || (fqMontRed(x) < MLKEM_2Q && (fqMontRed(x).toU32() << 16) % 3329 == x % 3329)
+  law crypto::fqShoup_spec claimed law fqShoup_spec( a: U16, w: U16, ws: U16 ): w >= MLKEM_Q || ws.toU32() != (w.toU32() << 16) / 3329 || (fqShoup( a, w, ws ) < MLKEM_2Q && fqShoup(a, w, ws).toU32() % 3329 == (a.toU32() * w.toU32()) % 3329)
   requires crypto::P256Fn.negInvWord#1 m0 & 1 == 1
   requires crypto::P256Fp.negInvWord#1 m0 & 1 == 1
 dep tls13
@@ -571,6 +571,13 @@ dep tls13
   def tls13::/crypto::edbase::EDB const code=sha256:e7ba81a6c21b79198c88190112c68273c9565db840e4dc40dfef6949de82a5e0 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::/crypto::edbase::addDigit fun code=sha256:40220730407dc9fead587d9569767af0c6c6de3a09de8a59021dee300af1de26 spec=sha256:2c1663b4228834acc4bbee76a93ac863dcd0713d19062181282626ea767a0ef3 sig=(crypto::P3Secret, U64, U64): crypto::P3Secret
   def tls13::/crypto::edbase::entry fun code=sha256:624ba5def70f5ecbbc186c91a747c51632d5334b9a975ebef90b1c351816d7a0 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U64, U64, U64): Array<U64, 5>
+  def tls13::/crypto::gcm::aesOne fun code=sha256:ec9538e3137bfbee7bf53d31587346d00c29cb65932dd6f151ae50c71542f5f3 spec=sha256:62eac15af5cce3bab72391105ddcbed3036342646a0ebf3b798069a788e6d154 sig=(&Array<U8, 176>, Vec<U8, 16>): Vec<U8, 16>
+  def tls13::/crypto::gcm::gMul fun code=sha256:f8d662a19bbbe8c0f7061ccbb9b180db55315b74d2db3d974eb06ca79d8a21c0 spec=sha256:711b80dd8e59582e30b6b138d35b49eafcc2296e0f599bdbb331fd008c4c27b5 sig=(Vec<U64, 2>, Vec<U64, 2>): Vec<U64, 2>
+  def tls13::/crypto::gcm::gPowers fun code=sha256:5005132061e331e0e512fd9d1dc4cb8a3c8638842fe454fe05171ceb559c0cb3 spec=sha256:e52f78928f64c79b2e528dc7d4bba075a82e7ea44846de85c938cac56e6c4487 sig=(&mut Array<U8, 128>, &mut Array<U8, 128>, Vec<U64, 2>): Unit
+  def tls13::/crypto::gcm::gReduce fun code=sha256:4850332a854369267ee941643059823af6fafcd609fe3f12310a5a5730c27d27 spec=sha256:eead0019174bd677acd9a7c1d82ad6ed36996c891a3327e4f82d4b17ff611f1b sig=(Vec<U64, 2>, Vec<U64, 2>, Vec<U64, 2>): Vec<U64, 2>
+  def tls13::/crypto::gcm::gRk fun code=sha256:cb010b83c94074a59aec310f93b76cabdb4195035c57f5b35c2dbdb70d8331ae spec=sha256:65f30334214b011300bd9204762dd68ddfdc202ee2b96bdfa8a7c0d0e08126c2 sig=(&Array<U8, 176>, U64): Vec<U8, 16>
+  def tls13::/crypto::gcm::rev16 fun code=sha256:7cae78dc2487d8a71b730f5e23807fcac2cd86daa71d9ed0e7e749270f30cadf spec=sha256:99d09be579a648e1516f4991b336857b4fd820d2fb408aea8bab36a40d099954 sig=(Vec<U8, 16>): Vec<U8, 16>
+  def tls13::/crypto::gcm::swapHalves fun code=sha256:a540dd89953bdf648a515793b54ae8a2d56e3f370e3c080323d83d1252372d95 spec=sha256:99d09be579a648e1516f4991b336857b4fd820d2fb408aea8bab36a40d099954 sig=(Vec<U64, 2>): Vec<U64, 2>
   def tls13::/crypto::hash::H256 const code=sha256:d45fbdc267b68baa4e674b5c6c40df78b20a8c12cf6be82de2a0c0b13b761278 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::/crypto::hash::H512 const code=sha256:9d19c3052ce5f30516c3553310c32775545168ecabb56cee2dfbc9a238cb03ab spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::/crypto::hash::absorb256 fun code=sha256:4e49c26fa56de217e6e6d85605b290e2341204253e7333e338e8c3104573905d spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Array<U32, 8>, &mut Array<U8, 64>, U64, &Slice<U8>): U64
@@ -619,6 +626,7 @@ dep tls13
   def tls13::/proto::keysched::DERIVED0_INNER const code=sha256:8103db20103f17dcdd4f9eedef4e9ee0968c13482b1ba7c8896fff1e3fb57f61 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::/proto::keysched::DERIVED0_OUTER const code=sha256:3fd23e3e8253bf9712a8fbc4b90016aa53056e41966845d1005c0884464eccef spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::/proto::keysched::EMPTY_HASH const code=sha256:6a8c1b295f10e4535d0589b47a4e86b1e0792f558ef0445db912619d72fb065f spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def tls13::/proto::keysched::earlySecret fun code=sha256:f2808be9ca7d42dbf5173355bd6b2a126a1e097878588d82f5a834b18386cbb4 spec=sha256:4d1865ee09a9ca4efa4250fa78d89b704c06dec6924fcf36be67527345593029 sig=(&mut Array<U8, 32>, &Array<U8, 3072>): Unit
   def tls13::/proto::keysched::ksGet fun code=sha256:3787965808bcb98277d9b8f1b07696cbc5e53067618c6f8950929ab4aead0d41 spec=sha256:883c9cb0be45f294e2a70f9ae2e6c4d4ed80527f03e3f05e2adaa9c280f7b25d sig=(&mut Array<U8, 32>, &Array<U8, 3072>, U64): Unit
   def tls13::/proto::keysched::ksPut fun code=sha256:8b9a5ce41658f7c7f5407e23e692bfb0aec2a5b73e86f9d8810c366b4391e1ef spec=sha256:12372118343d7fd61ccb506bbda0ce1c56a60ecf283f04757ab7e30b42ecb264 sig=(&mut Array<U8, 3072>, U64, &Array<U8, 32>): Unit
   def tls13::/proto::keysched::thLoad fun code=sha256:c427deb5e08d2331d7ee0d51c1669c408b83fa97a74cc8b284106269d1ea081e spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Array<U8, 104>, &Slice<U8>): Unit
@@ -629,6 +637,9 @@ dep tls13
   def tls13::ED_D const code=sha256:ad46909eb6b254cd9eaf72d798b73067975cfb6925bce692c619dd60fe3d028a spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::FE_ONE const code=sha256:4846377fd79fb8b82a58fd4a52b0f256b50b9aeb13fbb0c88b17e554fd0d9647 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::FE_ZERO const code=sha256:ce87558b1ea35d2f878848ea8d1c4b60875ba023def7cd0bbd6a2dec8e8bb4c0 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def tls13::F_OFFER const code=sha256:a5533f94dc4b1225b2226ec24958b1a4969578789e712a207e041d4074eb5dfa spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def tls13::F_RESUMED const code=sha256:73b622b11c3b51a1a8342116c266ec90d20c50976ea6dc2ac344eda4e754de37 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def tls13::GCM_SCHEDULE_LEN const code=sha256:b551583646a30a21f14b4a9f0e6cbbb8273d9dacf954815cdfbd4f3fe34777b3 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::HASH_LEN const code=sha256:8890c28bf2a53392962ebe5397e3866f391132bc0b7bad1f74f63395b6d990ae spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::HS_MAX const code=sha256:11f7087e906b876189b31b44d33ea3f7a232af5305d48b5009eba58ff7ebbbd7 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::HmacKey data code=sha256:f6361aafab4dcc63ad7a7109c8b09d9f9290857a6b20b71c7620ea42edff3b6f spec=sha256:55dedd5a7ee99b9af51c938a2d4b1a2cd1ba25ef37dda2f810c8f6105de1ee4c
@@ -637,9 +648,15 @@ dep tls13
   def tls13::KS_C_AP const code=sha256:367db849f790d3b99696fcf4bf915d0c5c50075135005ed96d0b4e4e843b8b31 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::KS_C_HS const code=sha256:c9a8881f5075a29b67c4fea3292b4757c60e5f3ae47ab73240af0d8400e70755 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::KS_MASTER const code=sha256:2ed0999c236e9493e680332fcd8a322d032ad160b58235ddbc20d334b24312e3 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def tls13::KS_MLKEM_DK const code=sha256:497ada170bb54b80d9b10df339ac3a1018cae71d2c078f7eed50f633594084c7 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def tls13::KS_PSK const code=sha256:08a837bbb1b4a3e01ee757e29c7302558c5cd9e63a5f4d22d3c0f3b3cdf3141e spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def tls13::KS_R_GCM const code=sha256:39b48402ca5757d07a406601d6b32294e2f67ea128a28ac25c8762b979da6ca0 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def tls13::KS_R_IV const code=sha256:12f996caf2838535455b9ec582fe549cc9ca0d4618178c50f952c1a0b8ece18d spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def tls13::KS_R_KEY const code=sha256:e969770cc12fe5fb1985f8ca94eb44c85c15120bd1effc03bce9314d1438dfb5 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::KS_SHARED const code=sha256:4bb5decfe8ac934c54b746373c909a08e593cc354c4aa43607751421e0149f3a spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::KS_S_AP const code=sha256:afbd075181e618ebbaab3d6cf0d4edae4caa69a0d7f1d9848d18c43b8d6e47e9 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::KS_S_HS const code=sha256:7b2ee5caa7589bb4098cbf7cc9aed5d52cbe0f92231fa8e445832d390b757665 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def tls13::KS_W_GCM const code=sha256:497ada170bb54b80d9b10df339ac3a1018cae71d2c078f7eed50f633594084c7 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::KS_W_IV const code=sha256:5b6fdf2b74a6f8bd0ff5b0fc5aeade2ec77fdd2d4c45d24ddf6ab89bf70d88a9 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::KS_W_KEY const code=sha256:320aab44573b7bf3aec0532aa71deba997e21d686f57ecd36e60e670c74144b0 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::L_C_AP const code=sha256:4666d0fb345d101b8c2002d2156c21512d456ce4f2a88c6c7988ed89a7b013de spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
@@ -659,6 +676,7 @@ dep tls13
   def tls13::SC_2L const code=sha256:f2bd07c3b8c115d3de01f677ea8d2420856127f56523ee4e4a193d399765f905 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::SC_L const code=sha256:caf26c4639d89e0c9fce345f2ea36bdecb29048d69eaff96127530fdbd29f420 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::SQRT_M1 const code=sha256:eeab9e71110241c5ccbd6eb7bc2d75f678e8359ee8d1a9257db9a7e4b5bf6bab spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def tls13::ST_FLAGS const code=sha256:8890c28bf2a53392962ebe5397e3866f391132bc0b7bad1f74f63395b6d990ae spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::ST_HS const code=sha256:ddab0914f23bdc56015a3714731f49e6fe304eebac41974d67d337ae129fe4d4 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::ST_IN const code=sha256:5041c4f10aee1b533548d4cef9ef849e0c121a57ddf555c286ff46adc29cfb0e spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::ST_OUT const code=sha256:4c9ab3c407b52aa7f329864d5bfeab5c40a29306a5eb3e2e0bef6a6f203aa197 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
@@ -668,6 +686,7 @@ dep tls13
   def tls13::TH_LEN const code=sha256:d8adc57137c6b3e9fa7ee6135fc14e3c7f1f803100b0d49d7933e79aa742ae9e spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def tls13::aeadOpen fun code=sha256:14e02b73b0b9df9863192cf1b366b429357a7b5cc4d1259fccad97ad16ac3c3e spec=sha256:ffd1e4dfcbfa60fa8c729aa942fae51eb962686b096356b1db80181328e08480 sig=(&mut Slice<U8>, &Array<U8, 16>, &Array<U8, 32>, &Array<U8, 12>, &Slice<U8>, &Slice<U8>): Bool
   def tls13::aeadSeal fun code=sha256:6ed89ee69bc836e1d92a5366e11be8bd770bf4331481f146ca7b1ba993e2e351 spec=sha256:7be75553e00f4b0fb9fb906ff506b1d6855667d132c8e6573fce1f6f8e34553c sig=(&mut Slice<U8>, &mut Array<U8, 16>, &Array<U8, 32>, &Array<U8, 12>, &Slice<U8>, &Slice<U8>): Unit
+  def tls13::deriveSecret fun code=sha256:86141dc5be323136ab505971f92ac57ab27720224451430aaccdcb07d3d9139b spec=sha256:d9c028d65858213f103f059dfadfdbecb2c83cfc69361760263c7f06f468729b sig=(&mut Array<U8, 32>, &Slice<U8>, &Slice<U8>, &Slice<U8>): Bool
   def tls13::deriveSecretWith fun code=sha256:5415a86ccfbfc251f1e3f955fe3de7aed397fd4b2e12014cc1e58f37964027dc spec=sha256:aa881fd59a66ca5ab9cf96f6d183bf12201147154e5163afdba4f4c61fafe053 sig=(&mut Array<U8, 32>, &tls13::HmacKey, &Slice<U8>, &Slice<U8>): Bool
   def tls13::ed25519PublicKey fun code=sha256:81db3b308202f3785f89781137462e3956ccfc13c9b1398fe417ffdb9b276f18 spec=sha256:0e324f470da662297abd36e91a8a13b2940e2394eed42e43b8197d4ee937b074 sig=(&mut Array<U8, 32>, &Array<U8, 32>): Unit
   def tls13::ed25519Sign fun code=sha256:b513f6eeeccecd388000103aa9b8e6e6ec6e5b4c0a241411856380e8ca51ce33 spec=sha256:6e9304c3b98ea5c315326ad50ea5d9064937b7877c0b7927cd68c17a20c02c73 sig=(&mut Array<U8, 64>, &Array<U8, 32>, &Array<U8, 32>, &Slice<U8>): Unit
@@ -694,6 +713,9 @@ dep tls13
   def tls13::feSubLazy fun code=sha256:78fa05bfa4f20839525a3f5feedd341415a2d3f9f07708a8106b6414815293bc spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(Array<U64, 5>, Array<U64, 5>): Array<U64, 5>
   def tls13::feWeak fun code=sha256:9a27d82ed3ca952f2ae9f421a6daf8235d2e75dabd188b7dfc9a6eb0f001a31b spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(Array<U64, 5>): Array<U64, 5>
   def tls13::finishedMac fun code=sha256:67373debfc2319fe4ed4c4760d528b426611817e7c24d8f737f10d29aceb1364 spec=sha256:936db83ffcc5dcbfd40e5eaae6992e4710b739efb0b8833f3f2f40a7beefab97 sig=(&mut Array<U8, 32>, &Array<U8, 3072>, U64, &Array<U8, 32>): Bool
+  def tls13::gcmExpand fun code=sha256:d094af4200c0839c79f4b914295c2f7aeba28eec8b22bf6b27e9f4f03de4674e spec=sha256:4fb930abd56bdce775d33ce3b1409786d8efd21f0c1a22933425195b59bec490 sig=(&mut Array<U8, 176>, &Array<U8, 16>): Unit
+  def tls13::gcmSchedule fun code=sha256:f2098d2a932ba1a668715879c981b1353c1e6cbe5cdaf2f8d6cbefaad9185afe spec=sha256:a859db981b0530f919953eb8d5b06b95cf761fed5279e0c39015cb1135a618a3 sig=(&mut Array<U8, 432>, &Array<U8, 16>): Unit
+  def tls13::hasFlag fun code=sha256:560768311680eab49abe264bb29bcbc3c87042c65e94c6ed1d5d428f3f4764fb spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): Bool
   def tls13::highByte fun code=sha256:ece6e1d49827dfa70f866fb73663d4e8d011320cfe090392c3a91331023dfcd4 spec=sha256:99d09be579a648e1516f4991b336857b4fd820d2fb408aea8bab36a40d099954 sig=(U64): U64
   def tls13::hkdfExpand fun code=sha256:caf7d8b6650a11180d42f4140b13334a84447351ca46b67cf3daa7d6969e8d14 spec=sha256:667c13d7a401638b19d633f78837eaa6bac89e54095ff24f16ef1d22d32d8e74 sig=(&mut Slice<U8>, &Slice<U8>, &Slice<U8>): Bool
   def tls13::hkdfExpandWith fun code=sha256:51d7c4d72dbe3aa584855c7b9da370dd3c1f1d2eed38d39f49319f7359469fa4 spec=sha256:dc0c7d3ba1b7b068d0369839ec4cdce2e613b7a316ea72316cfc40dfbf982ba6 sig=(&mut Slice<U8>, &tls13::HmacKey, &Slice<U8>): Bool
@@ -702,9 +724,9 @@ dep tls13
   def tls13::hmacKey fun code=sha256:3892fe437993656f3d56bcc9c2dab05e6d647291b9cf49df7a6584131263ec36 spec=sha256:8d8d90312437e8fdcbfd8ad4a3393efe9bb9cd2dde923e931e2b29d4cfffe7c4 sig=(&Slice<U8>): tls13::HmacKey
   def tls13::hmacWith fun code=sha256:5317410980c964383f5edcc867c3fa5db42e4b5ab8443f13dc5c53a84e0d1a95 spec=sha256:8e0cfa4ac38a649be068724b8138bb4e3e3d0647f61c4989a192f45ea08bec3c sig=(&mut Array<U8, 32>, &tls13::HmacKey, &Slice<U8>): Unit
   def tls13::innerEnd fun code=sha256:5c71f38132b326b9071f530b7cc620ba09e28fd3247bd83146008088af7dacca spec=sha256:85235317c728e5d82c16f58bfcfb20458264e5460c375a48d4cf3d8b171207dd sig=(&Slice<U8>): U64
-  def tls13::installKeys fun code=sha256:3d56823f8ea1a6a1b4483657135daebc1d9dff9073cb95c4674f4790708879bc spec=sha256:a8248b14ed05bccfdfc8522f253c6f197eb556ac4658e741fe47a13b14f75d55 sig=(&mut Array<U8, 3072>, U64, U64, U64, Bool): Bool
+  def tls13::installKeys fun code=sha256:35511a4886a9177810afabf01b37ba820cc15e96080fd8945f03f0f1bc01fbd3 spec=sha256:a8248b14ed05bccfdfc8522f253c6f197eb556ac4658e741fe47a13b14f75d55 sig=(&mut Array<U8, 3072>, U64, U64, U64, Bool): Bool
   def tls13::keyApplication fun code=sha256:b2187251ff0768cbe2e00e99392d80b7e86bcbaf61c2c945c95e6f4aaa41becc spec=sha256:66aeb4e84f5e6aa50e0773e66c498d447a3b99b98494dcaaa4ce7ea04e26aa1e sig=(&Slice<U8>, &mut Array<U8, 3072>): Bool
-  def tls13::keyHandshake fun code=sha256:edd201c2d55e196c68a1d6492cb560a9a77bb3969761ff4429f4027bfa842d52 spec=sha256:aba873c7b81c0db8cc811eb0bd2cc04a7c0851a9f2c160876750f607bb0e579f sig=(&Slice<U8>, &mut Array<U8, 3072>): Bool
+  def tls13::keyHandshake fun code=sha256:15b8ad83789179026d78da421a87f8d80d7f1d76421e74fdd7715f104efe7a2e spec=sha256:46c3a55306837e728ba346b00b3adef6bf17bca1682e80b66dde00ed28f96102 sig=(&Slice<U8>, &mut Array<U8, 3072>): Bool
   def tls13::mlkemDecaps fun code=sha256:f59ebfcebde799ecf0ada813e04737c552cca99f2b4e3fbcb208be82f9b2752f spec=sha256:d45d094d4cc7fd0d5da5795cedb269fcabe75dda22ce7fddd91fd04993734f6f sig=(&mut Array<U8, 32>, &Array<U8, 2400>, &Array<U8, 1088>): Unit
   def tls13::mlkemEncaps fun code=sha256:7ac3e3e142a7127ade2212a74f127e773e85b39ddb51f5a65a5002c85bb49adb spec=sha256:f735018590fe3739bbb498e4821d7ed8e62d8cc76bb08f1dc2093d2cf06145e2 sig=(&mut Array<U8, 1088>, &mut Array<U8, 32>, &Array<U8, 1184>, &Array<U8, 32>): Unit
   def tls13::mlkemKeygen fun code=sha256:fbf6ed1fecc0f20199b70d45bad3a39d27df690c67a9cef38b63fb76b4affc46 spec=sha256:2add3fd404e0992439345f2f9eef6f7f570df1a8576099287e3e49f688d2bf35 sig=(&mut Array<U8, 1184>, &mut Array<U8, 2400>, &Array<U8, 32>, &Array<U8, 32>): Unit
@@ -742,9 +764,15 @@ dep tls13
   def tls13::wr64 fun code=sha256:d63104afc2bf512257942160d84e6e1694f1cda64f74788f4e79fa8d59f33ba2 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut Slice<U8>, U64, U64): Unit
   def tls13::wr8 fun code=sha256:94696ecabb7da28c84501f6dc9904292fc3ada146036e4806ebb2b378543d871 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut Slice<U8>, U64, U64): Unit
   def tls13::x25519Base fun code=sha256:d5deeb39af1bba86fd54427136028779c5c3f88ecacab5d68705dd159d2f9a64 spec=sha256:0e324f470da662297abd36e91a8a13b2940e2394eed42e43b8197d4ee937b074 sig=(&mut Array<U8, 32>, &Array<U8, 32>): Unit
+  intrinsic aesEncLastRound
+  intrinsic aesEncRound
+  intrinsic aesSubWord
+  intrinsic clmulHi
+  intrinsic clmulLo
   intrinsic mulWide
   intrinsic prim.ct
   intrinsic prim.scalar
   intrinsic prim.vec
   intrinsic rotl
   intrinsic rotr
+  law tls13::gcm_slots_disjoint claimed law gcm_slots_disjoint(i: U64): i >= GCM_SCHEDULE_LEN || (KS_W_GCM +% i >= KS_MLKEM_DK && KS_W_GCM +% i < KS_R_GCM && KS_R_GCM +% i >= KS_R_GCM && KS_R_GCM +% i < KS_SHARED)

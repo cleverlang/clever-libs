@@ -3,7 +3,7 @@ package tls13
 import self.crypto.*
 import self.wire.*
 
-// The key schedule of RFC 8446 §7.1 for TLS_CHACHA20_POLY1305_SHA256 without a PSK, the
+// The key schedule of RFC 8446 §7.1 for SHA-256 suites, the
 // transcript hash (§4.4.1), and the Finished MACs (§4.4.4). Secrets move between the
 // connection's key store and local `Secret<..>` arrays (a call never reads and writes the
 // store through two arguments); hashes of the transcript are public.
@@ -98,7 +98,16 @@ fun keyHandshake(st: &Bytes, ks: &mut Array<Secret<U8>, 3072>): Bool {
   val salt = HmacKey([DERIVED0_INNER[0], DERIVED0_INNER[1], DERIVED0_INNER[2], DERIVED0_INNER[3], DERIVED0_INNER[4],
     DERIVED0_INNER[5], DERIVED0_INNER[6], DERIVED0_INNER[7]], [DERIVED0_OUTER[0], DERIVED0_OUTER[1], DERIVED0_OUTER[2],
     DERIVED0_OUTER[3], DERIVED0_OUTER[4], DERIVED0_OUTER[5], DERIVED0_OUTER[6], DERIVED0_OUTER[7]])
-  hmacWith(hs, salt, shared.sub(0u64, n))           // HKDF-Extract(DERIVED0, shared)
+  if (hasFlag(st, F_RESUMED)) {
+    var early: Array<Secret<U8>, 32> = [0; 32]
+    earlySecret(early, ks)
+    var derived: Array<Secret<U8>, 32> = [0; 32]
+    if (!deriveSecret(derived, early, L_DERIVED, EMPTY_HASH)) { return false }
+    hkdfExtract(hs, derived, shared.sub(0u64, if (n <= 64u64) { n } else { 0u64 }))
+  } else {
+    hmacWith(hs, salt, shared.sub(0u64, if (n <= 64u64) { n } else { 0u64 }))
+  }
+  if (hasFlag(st, F_OFFER)) { ks.sub(KS_PSK, 32u64).fill(0u8) }
   var h: Array<U8, 32> = [0; 32]
   thHash(h, st)
   val hk = hmacKey(hs)
@@ -143,4 +152,42 @@ fun finishedMac(out: &mut Array<Secret<U8>, 32>, ks: &Array<Secret<U8>, 3072>, b
   if (!expandLabel(fk, b, L_FINISHED, empty)) { return false }
   hmac(out, fk, h)
   true
+}
+
+private const L_RES_BINDER: Array<U8, 10> = [114u8, 101u8, 115u8, 32u8, 98u8, 105u8, 110u8, 100u8, 101u8, 114u8]
+private const L_RES_MASTER: Array<U8, 10> = [114u8, 101u8, 115u8, 32u8, 109u8, 97u8, 115u8, 116u8, 101u8, 114u8]
+private const L_RESUMPTION: Array<U8, 10> = [114u8, 101u8, 115u8, 117u8, 109u8, 112u8, 116u8, 105u8, 111u8, 110u8]
+private const L_EMPTY: Array<U8, 0> = []
+// RFC 8446 §§4.2.11.2, 7.1. Fork the transcript before adding Truncate(ClientHello).
+// On retry this includes message_hash and the complete HelloRetryRequest.
+private fun earlySecret(out: &mut Array<Secret<U8>, 32>, ks: &Array<Secret<U8>, 3072>) {
+  val zero: Array<U8, 32> = [0; 32]
+  hkdfExtract(out, zero, ks.sub(KS_PSK, 32u64))
+}
+
+fun resBinder(out: &mut Array<Secret<U8>, 32>, st: &Bytes, ks: &Array<Secret<U8>, 3072>,
+  msg: &Bytes, at: U64, n: U64): Bool {
+  if (at > msg.len || n > msg.len - at) { return false }
+  var c: Array<U8, 104> = [0; 104]
+  thLoad(c, st)
+  thUpdate(c, msg.sub(at, n))
+  var h: Array<U8, 32> = [0; 32]
+  thFinal(c, h)
+  var early: Array<Secret<U8>, 32> = [0; 32]
+  earlySecret(early, ks)
+  var binder: Array<Secret<U8>, 32> = [0; 32]
+  var fk: Array<Secret<U8>, 32> = [0; 32]
+  if (!deriveSecret(binder, early, L_RES_BINDER, EMPTY_HASH)) { return false }
+  if (!expandLabel(fk, binder, L_FINISHED, L_EMPTY)) { return false }
+  hmac(out, fk, h)
+  true
+}
+
+// The handshake transcript is frozen through client Finished. Derive only on demand.
+fun ticketKey(out: &mut Array<Secret<U8>, 32>, st: &Bytes, ks: &Array<Secret<U8>, 3072>, nonce: &Bytes): Bool {
+  var h: Array<U8, 32> = [0; 32]
+  thHash(h, st)
+  var rms: Array<Secret<U8>, 32> = [0; 32]
+  if (!deriveSecret(rms, ks.sub(KS_MASTER, 32u64), L_RES_MASTER, h)) { return false }
+  expandLabel(out, rms, L_RESUMPTION, nonce)
 }

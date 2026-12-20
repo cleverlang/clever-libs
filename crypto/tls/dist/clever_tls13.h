@@ -104,7 +104,7 @@ uint64_t tls13_key_update(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-uint64_t tls13_close(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk_len, const uint8_t *ks);
+uint64_t tls13_close(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk_len, uint8_t *ks);
 
 /* export tls13_status
  * host obligations:
@@ -112,6 +112,54 @@ uint64_t tls13_close(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk_len,
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
 uint64_t tls13_status(const uint8_t *st, uint64_t st_len, const uint8_t *wk, uint64_t wk_len);
+
+/* export tls13_client_identity
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t tls13_client_identity(uint8_t *st, uint64_t st_len, const uint8_t *wk, uint64_t wk_len, uint8_t *ks, const uint8_t *cert, uint64_t cert_len, const uint8_t *seed);
+
+/* export tls13_server_require_client
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t tls13_server_require_client(uint8_t *st, uint64_t st_len, const uint8_t *wk, uint64_t wk_len, const uint8_t *anchor, uint64_t anchor_len, uint64_t now);
+
+/* export tls13_session_size
+ * host obligations:
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t tls13_session_size(void);
+
+/* export tls13_client_session_new
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t tls13_client_session_new(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk_len, uint8_t *ks, const uint8_t *entropy, uint64_t entropy_len, const uint8_t *server_name, uint64_t server_name_len, const uint8_t *anchor, uint64_t anchor_len, uint64_t groups, uint64_t shares, uint64_t now, const uint8_t *session, uint64_t session_len, const uint8_t *psk, uint64_t now_ms);
+
+/* export tls13_server_session
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t tls13_server_session(uint8_t *st, uint64_t st_len, const uint8_t *wk, uint64_t wk_len, uint8_t *ks, const uint8_t *session, uint64_t session_len, const uint8_t *psk, uint64_t now_ms);
+
+/* export tls13_server_ticket
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t tls13_server_ticket(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk_len, const uint8_t *ks, const uint8_t *id, uint64_t id_len, uint64_t age_add, uint64_t life, uint64_t now_ms, uint8_t *session, uint64_t session_len, uint8_t *psk);
+
+/* export tls13_client_ticket
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t tls13_client_ticket(const uint8_t *st, uint64_t st_len, const uint8_t *wk, uint64_t wk_len, const uint8_t *ks, uint8_t *session, uint64_t session_len, uint8_t *psk);
 
 #ifdef __cplusplus
 }

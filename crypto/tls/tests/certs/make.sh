@@ -6,6 +6,7 @@
 #   ed25519.key.{pem,der}    its key (PKCS#8); ed25519.seed: the raw 32-byte private key
 #   p256.{pem,der}           server certificate, ECDSA P-256, the same names, by the CA
 #   p256.key.{pem,der}       its key (PKCS#8)
+#   client-{ed25519,p256}.der   clientAuth certificates using the test keys above
 #   ca-p256.{pem,der}, ca-p256.key.pem   a P-256 CA, and ed25519-by-p256.{pem,der}: the
 #                            Ed25519 server key certified by it (an ECDSA-signed certificate)
 set -euo pipefail
@@ -35,4 +36,11 @@ for c in ca ed25519 p256 ca-p256 ed25519-by-p256; do $O x509 -in $c.pem -outform
 for k in ed25519 p256; do $O pkey -in $k.key.pem -outform DER -out $k.key.der; done
 # the raw Ed25519 seed: the last 32 bytes of the 48-byte PKCS#8 encoding
 tail -c 32 ed25519.key.der > ed25519.seed
+# Client-purpose leaves using the corresponding test key pairs.
+for k in ed25519 p256; do
+  "$O" req -new -key "$k.key.pem" -subj "/CN=TLS test client" |
+    "$O" x509 -req -CA ca.pem -CAkey ca.key.pem -days 30000 -set_serial $([ "$k" = ed25519 ] && echo 51 || echo 52) \
+      -extfile <(printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n') \
+      -outform DER -out "client-$k.der"
+done
 echo "certs: $(ls *.der | tr '\n' ' ')"

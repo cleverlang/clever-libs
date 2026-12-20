@@ -409,11 +409,14 @@ int main(int argc, char **argv) {
     if (o.status & ST_HS_DONE) hs_done[s]++;
     if (df) {
       uint32_t hdr[2] = {(uint32_t)s, (uint32_t)n};
-      fwrite(hdr, 4, 2, df); fwrite(&cseed, 8, 1, df); fwrite(p, 1, n, df);
-      fwrite(&o, sizeof o, 1, df);
+      if (fwrite(hdr, 4, 2, df) != 2 || fwrite(&cseed, 8, 1, df) != 1 ||
+          fwrite(p, 1, n, df) != n || fwrite(&o, sizeof o, 1, df) != 1) {
+        perror(dump_path);
+        return 2;
+      }
     }
   }
-  if (df) fclose(df);
+  if (df && fclose(df)) { perror(dump_path); return 2; }
   for (int i = 0; i < ns; i++)
     printf("  %-28s %7ld cases, handshake completed in %ld\n", sc[i].name, done[i], hs_done[i]);
   printf("fuzz: %ld cases (seed %llu), %ld failures\n", cases, (unsigned long long)seed0, bad_total + failures);

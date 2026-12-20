@@ -27,7 +27,7 @@ pub fn group_by_name(name: &str) -> Option<&'static dyn SupportedKxGroup> {
     }
 }
 
-fn provider(groups: &[&'static dyn SupportedKxGroup]) -> Arc<CryptoProvider> {
+pub fn provider(groups: &[&'static dyn SupportedKxGroup]) -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
         cipher_suites: vec![if std::env::var("BENCH_SUITE").map_or(false, |v| v.eq_ignore_ascii_case("aes")) {
             aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256

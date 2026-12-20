@@ -1,7 +1,7 @@
-# 2026-11-23T10:52:31Z node v24.14.1
-handshake X25519             direct     340.4  llvm     310.7 us | llvm/direct 0.914
-handshake X25519MLKEM768     direct     425.9  llvm     359.5 us | llvm/direct 0.844
-records 64 B                 direct      74.9  llvm      78.2 MB/s | llvm/direct 0.951
-records 1024 B               direct     385.0  llvm     389.2 MB/s | llvm/direct 0.991
-records 16384 B              direct     717.3  llvm     683.6 MB/s | llvm/direct 1.050
-records 1048576 B            direct     739.9  llvm     697.1 MB/s | llvm/direct 1.057
+# 2026-12-20T11:37:06Z node v24.14.1
+handshake X25519             direct     346.4  llvm     328.0 us | llvm/direct 0.948
+handshake X25519MLKEM768     direct     430.2  llvm     379.6 us | llvm/direct 0.881
+records 64 B                 direct      71.2  llvm      25.7 MB/s | llvm/direct 2.773
+records 1024 B               direct     371.4  llvm     234.8 MB/s | llvm/direct 1.584
+records 16384 B              direct     720.8  llvm     645.8 MB/s | llvm/direct 1.115
+records 1048576 B            direct     744.6  llvm     672.5 MB/s | llvm/direct 1.108

@@ -41,8 +41,8 @@ private fun live(st: &Bytes, wk: &Bytes): Bool = sized(st, wk) && stGet(st, ST_M
 
 // a fresh state: zeros, the role, the entropy in the key store
 private fun reset(st: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, entropy: &Bytes, role: U64) {
-  for (i in 0u64 until 16384u64) { wr8(st, i, 0u64) }
-  for (i in 0u64 until 3072u64) { ks[i] = 0u8 }
+  if (st.len >= ST_IN) { st.sub(0u64, ST_IN).fill(0u8) }
+  ks.fill(0u8)
   for (i in 0u64 until 160u64) { ks[i] = rd8(entropy, i).truncU8() }
   stSet(st, ST_ROLE, role)
   thReset(st)
@@ -58,6 +58,13 @@ private fun reset(st: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, entropy: &By
 @noabort(strict)
 export fun tls13_client_new(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, entropy: &Bytes,
   server_name: &Bytes, anchor: &Bytes, groups: U64, shares: U64, now: U64): U64 {
+  val r = initClient(st, wk, ks, entropy, server_name, anchor, groups, shares, now)
+  if (r != 0u64) { return r }
+  startClient(st, wk, ks)
+}
+
+private fun initClient(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, entropy: &Bytes,
+  server_name: &Bytes, anchor: &Bytes, groups: U64, shares: U64, now: U64): U64 {
   if (!sized(st, wk) || entropy.len < ENTROPY_LEN || server_name.len > SNI_MAX || anchor.len > CERT_MAX) {
     return TLS13_ERR_ARG
   }
@@ -66,6 +73,7 @@ export fun tls13_client_new(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secre
   copyIn(st, ST_CERT, anchor, 0u64, anchor.len)
   stSet(st, ST_CERT_LEN, anchor.len)
   if (!certParse(st, ST_CERT, anchor.len).ok) {
+    ks.fill(0u8)
     stSet(st, ST_MAGIC, 0u64)
     return TLS13_ERR_CERT
   }
@@ -83,8 +91,13 @@ export fun tls13_client_new(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secre
   stSet(st, ST_SID_LEN, 32u64)
   kexClientX25519(st, ks)
   if ((shares & G_MLKEM) != 0u64) { kexClientMlkem(st, ks) }
+  0u64
+}
+
+private fun startClient(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>): U64 {
   val r = clientStart(st, wk, ks)
   if (r != OK) {
+    ks.fill(0u8)
     stSet(st, ST_MAGIC, 0u64)
     return TLS13_ERR_STATE
   }
@@ -123,6 +136,7 @@ export fun tls13_server_new(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secre
   for (i in 0u64 until 32u64) { pk[i] = declassify(key[32u64 + i]) }
   val c = certParse(st, ST_CERT, cert.len)
   if (!c.ok || c.keyAlg != KEY_ED25519 || !bytesEq(st, c.keyAt, pk, 0u64, 32u64)) {
+    ks.fill(0u8)
     stSet(st, ST_MAGIC, 0u64)
     return TLS13_ERR_CERT
   }
@@ -203,7 +217,7 @@ export fun tls13_close(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>
 // application data waiting to be read; bits 8..16 the alert (sent: its description;
 // received: 256 + it); bits 24..40 the negotiated group; bits 40..56 the server's
 // signature scheme (client); bit 56 the cipher suite is TLS_AES_128_GCM_SHA256 (else
-// TLS_CHACHA20_POLY1305_SHA256). An error when not a connection.
+// TLS_CHACHA20_POLY1305_SHA256), bit 57 PSK selected. An error when not a connection.
 @noabort(strict)
 export fun tls13_status(st: &Bytes, wk: &Bytes): U64 {
   if (!live(st, wk)) { return TLS13_ERR_STATE }
@@ -211,5 +225,128 @@ export fun tls13_status(st: &Bytes, wk: &Bytes): U64 {
   val waiting = stGet(st, ST_APP_LEN) > stGet(st, ST_APP_POS)
   (f & 31u64) | (if (waiting) { 32u64 } else { 0u64 }) | ((stGet(st, ST_ALERT) & 0x1FFu64) << 8) |
     ((stGet(st, ST_GROUP) & 0xFFFFu64) << 24) | ((stGet(st, ST_PEER_SIG) & 0xFFFFu64) << 40) |
+    (if (hasFlag(st, F_RESUMED)) { 1u64 << 57 } else { 0u64 }) |
     (if (suiteAes(st)) { 1u64 << 56 } else { 0u64 })
+}
+
+// Authentication configuration. Supply tls13_state_size() + DER length bytes of state.
+// Call immediately after construction. A server requiring a client certificate always
+// does a full handshake. A PSK cannot stand in for a fresh client signature.
+private fun fresh(st: &Bytes, wk: &Bytes, phase: U64): Bool =
+  live(st, wk) && stGet(st, ST_PHASE) == phase && stGet(st, ST_IN_LEN) == 0u64 &&
+  stGet(st, ST_HS_LEN) == 0u64 && !hasFlag(st, F_FAILED | F_CLOSED_SENT | F_CLOSED_RECV)
+
+@noabort(strict)
+export fun tls13_client_identity(st: &mut Bytes, wk: &Bytes, ks: &mut Array<Secret<U8>, 3072>,
+  cert: &Bytes, seed: &Array<Secret<U8>, 32>): U64 {
+  if (!fresh(st, wk, P_C_WAIT_SH) || hasFlag(st, F_TICKETS | F_CLIENT_KEY)) { return TLS13_ERR_STATE }
+  if (cert.len == 0u64 || cert.len > CERT_MAX || st.len < ST_SIZE +% cert.len) { return TLS13_ERR_ARG }
+  val c = certForRole(cert, 0u64, cert.len, true)
+  var pk: Array<U8, 32> = [0; 32]
+  ed25519PublicKey(pk, seed)
+  if (!c.ok || !c.usageOk || c.keyAlg != KEY_ED25519 || !bytesEq(cert, c.keyAt, pk, 0u64, 32u64)) {
+    return TLS13_ERR_CERT
+  }
+  copyIn(st, ST_SIZE, cert, 0u64, cert.len)
+  stSet(st, ST_AUTH_LEN, cert.len)
+  copyIn(st, ST_SIGN_PUB, pk, 0u64, 32u64)
+  for (i in 0u64 until 32u64) { ks[KS_SIGN + i] = seed[i] }
+  setFlag(st, F_CLIENT_KEY)
+  0u64
+}
+
+@noabort(strict)
+export fun tls13_server_require_client(st: &mut Bytes, wk: &Bytes, anchor: &Bytes, now: U64): U64 {
+  if (!fresh(st, wk, P_S_WAIT_CH) || hasFlag(st, F_OFFER | F_CERT_REQ)) { return TLS13_ERR_STATE }
+  if (anchor.len == 0u64 || anchor.len > CERT_MAX || st.len < ST_SIZE +% anchor.len) { return TLS13_ERR_ARG }
+  if (!certParse(anchor, 0u64, anchor.len).ok) { return TLS13_ERR_CERT }
+  copyIn(st, ST_SIZE, anchor, 0u64, anchor.len)
+  stSet(st, ST_AUTH_LEN, anchor.len)
+  stSet(st, ST_NOW, now)
+  setFlag(st, F_CERT_REQ)
+  0u64
+}
+
+// Trusted cache format shared by issue, save and import. Only the returned prefix is valid.
+@noabort(strict)
+export fun tls13_session_size(): U64 = TICKET_HEADER +% TICKET_MAX
+
+private fun loadSession(st: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, session: &Bytes,
+  psk: &Array<Secret<U8>, 32>, now_ms: U64): Bool {
+  val n = rd64(session, 24u64)
+  val life = rd64(session, 8u64)
+  val issued = rd64(session, 0u64)
+  if (n == 0u64 || n > TICKET_MAX || session.len != TICKET_HEADER +% n || life == 0u64 || life > WEEK ||
+      rd64(session, 16u64) > 0xffffffffu64 || now_ms < issued) { return false }
+  if (stGet(st, ST_ROLE) == ROLE_CLIENT) {
+    var h: Array<U8, 32> = [0; 32]
+    if (!sessionContext(h, st) || !bytesEq(session, 32u64, h, 0u64, 32u64)) { return false }
+  }
+  if (now_ms -% issued >= life *% 1000u64) { return true }  // expired: full handshake
+  copyIn(st, ST_TICKET, session, 0u64, session.len)
+  stSet(st, ST_AGE, now_ms -% issued)
+  for (i in 0u64 until 32u64) { ks[KS_PSK + i] = psk[i] }
+  setFlag(st, F_OFFER)
+  true
+}
+
+// Empty session: advertise psk_dhe_ke and collect tickets. Otherwise also offer the
+// cached session. The connection start time conservatively dates any replacement ticket.
+@noabort(strict)
+export fun tls13_client_session_new(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>,
+  entropy: &Bytes, server_name: &Bytes, anchor: &Bytes, groups: U64, shares: U64, now: U64,
+  session: &Bytes, psk: &Array<Secret<U8>, 32>, now_ms: U64): U64 {
+  val r = initClient(st, wk, ks, entropy, server_name, anchor, groups, shares, now)
+  if (r != 0u64) { return r }
+  if (session.len > 0u64 && !loadSession(st, ks, session, psk, now_ms)) {
+    ks.fill(0u8)
+    stSet(st, ST_MAGIC, 0u64)
+    return TLS13_ERR_ARG
+  }
+  stSet(st, ST_TICKET, now_ms)
+  setFlag(st, F_TICKETS)
+  startClient(st, wk, ks)
+}
+
+@noabort(strict)
+export fun tls13_server_session(st: &mut Bytes, wk: &Bytes, ks: &mut Array<Secret<U8>, 3072>,
+  session: &Bytes, psk: &Array<Secret<U8>, 32>, now_ms: U64): U64 {
+  if (!fresh(st, wk, P_S_WAIT_CH) || hasFlag(st, F_CERT_REQ | F_OFFER)) { return TLS13_ERR_STATE }
+  if (!loadSession(st, ks, session, psk, now_ms)) { return TLS13_ERR_ARG }
+  0u64
+}
+
+private fun connected(st: &Bytes, wk: &Bytes): Bool =
+  live(st, wk) && hasFlag(st, F_HS_DONE) && !hasFlag(st, F_FAILED | F_CLOSED_SENT | F_CLOSED_RECV)
+
+// id and age_add must both be fresh CSPRNG outputs. Returns cache record length.
+@noabort(strict)
+export fun tls13_server_ticket(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>,
+  id: &Bytes, age_add: U64, life: U64, now_ms: U64, session: &mut Bytes, psk: &mut Array<Secret<U8>, 32>): U64 {
+  if (!connected(st, wk) || stGet(st, ST_ROLE) != ROLE_SERVER || !hasFlag(st, F_TICKETS) ||
+      hasFlag(st, F_CERT_REQ | F_ISSUED) || stGet(st, ST_OUT_LEN) > OUT_MAX -% 1024u64) { return TLS13_ERR_STATE }
+  if (id.len == 0u64 || id.len > TICKET_MAX || session.len < TICKET_HEADER +% id.len ||
+      age_add > 0xffffffffu64 || life == 0u64 || life > WEEK) { return TLS13_ERR_ARG }
+  var ctx: Array<U8, 32> = [0; 32]
+  if (!sessionContext(ctx, st) || !issueTicket(st, wk, ks, id, age_add, life, psk)) { return TLS13_ERR_STATE }
+  wr64(session, 0u64, now_ms)
+  wr64(session, 8u64, life)
+  wr64(session, 16u64, age_add)
+  wr64(session, 24u64, id.len)
+  copyIn(session, 32u64, ctx, 0u64, 32u64)
+  copyIn(session, TICKET_HEADER, id, 0u64, id.len)
+  TICKET_HEADER +% id.len
+}
+
+// Latest received ticket, or zero when none has arrived.
+@noabort(strict)
+export fun tls13_client_ticket(st: &Bytes, wk: &Bytes, ks: &Array<Secret<U8>, 3072>,
+  session: &mut Bytes, psk: &mut Array<Secret<U8>, 32>): U64 {
+  if (!connected(st, wk) || stGet(st, ST_ROLE) != ROLE_CLIENT) { return TLS13_ERR_STATE }
+  if (!hasFlag(st, F_SAVED)) { return 0u64 }
+  val n = stGet(st, ST_ID_LEN)
+  if (n == 0u64 || n > TICKET_MAX || session.len < TICKET_HEADER +% n) { return TLS13_ERR_ARG }
+  copyIn(session, 0u64, st, ST_TICKET, TICKET_HEADER +% n)
+  for (i in 0u64 until 32u64) { psk[i] = ks[KS_PSK + i] }
+  TICKET_HEADER +% n
 }

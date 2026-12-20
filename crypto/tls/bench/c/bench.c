@@ -4,8 +4,7 @@
  * one cipher suite (BENCH_SUITE: aes, the default, TLS_AES_128_GCM_SHA256; or chacha,
  * TLS_CHACHA20_POLY1305_SHA256), one key exchange group, an Ed25519 server certificate
  * issued by an Ed25519 CA, the client verifying it for "localhost", no resumption.
- * Two Clever engines always agree on AES-128-GCM (the client lists it first and the server
- * takes the client's order), so with BENCH_SUITE=chacha the records workload is skipped.
+ * Check the negotiated suite in both workloads before accepting timings.
  *
  *   bench ROUNDS MS CERTDIR [handshake|records|all]
  *
@@ -61,6 +60,7 @@ static const char *names[K] = {"clever", "openssl", "rustls"};
 static conn hc, hs;                     /* handshake: reused buffers */
 static conn rc, rs;                     /* the records pair */
 static unsigned cl_groups;
+static int suite_aes;
 static uint8_t xfer[1 << 17];
 static double t_client, t_server;       /* thread time inside each side's calls */
 static long n_hs;
@@ -107,7 +107,7 @@ static int cl_handshake(void) {
     if (!a && !b) break;
   }
   n_hs++;
-  return !(conn_status(&hc) & conn_status(&hs) & ST_HS_DONE) || (conn_status(&hc) & ST_FAILED);
+  return ((conn_status(&hc) >> 56) & 1) != suite_aes || !(conn_status(&hc) & conn_status(&hs) & ST_HS_DONE) || (conn_status(&hc) & ST_FAILED);
 }
 
 static int cl_records_setup(void) {
@@ -119,7 +119,7 @@ static int cl_records_setup(void) {
   for (int i = 0; i < 8; i++) { move(&rc, &rs, NULL, NULL, 0, -1); move(&rs, &rc, NULL, NULL, 0, -1); }
   uint64_t s = conn_status(&rc);
   if (!(s & conn_status(&rs) & ST_HS_DONE)) return 1;
-  if (!((s >> 56) & 1)) { printf("records: the Clever pair did not negotiate AES-128-GCM\n"); return 1; }
+  if (((s >> 56) & 1) != suite_aes) { printf("records: unexpected suite\n"); return 1; }
   return 0;
 }
 
@@ -138,7 +138,6 @@ static int cl_records(const uint8_t *msg, size_t len, uint8_t *out) {
 
 /* ---- the workloads ---- */
 
-static int suite_aes;                  /* BENCH_SUITE */
 static int rounds, only = -1;          /* only: profile one implementation (BENCH_ONLY) */
 static double ms;
 
@@ -149,7 +148,7 @@ static double timed(int i, int (*f)(void *), void *arg) {
     long b = 1;
     for (;;) {
       double t0 = now();
-      for (long k = 0; k < b; k++) f(arg);
+      for (long k = 0; k < b; k++) if (f(arg)) exit(1);
       if (now() - t0 > 1e-3 || b > (1L << 24)) break;
       b *= 2;
     }
@@ -158,7 +157,7 @@ static double timed(int i, int (*f)(void *), void *arg) {
   long calls = 0;
   double t0 = now(), t1;
   do {
-    for (long k = 0; k < batch[i]; k++) f(arg);
+    for (long k = 0; k < batch[i]; k++) if (f(arg)) exit(1);
     calls += batch[i];
     t1 = now();
   } while ((t1 - t0) * 1e3 < ms);
@@ -175,10 +174,10 @@ static void bench_handshake(int group) {
   cl_groups = group ? 2 : 1;
   if (oss_setup(group, cert_pem, key_pem, ca_pem) || rls_setup(group, cert_der, cert_n, key_der, key_n, ca_der, ca_n)) {
     printf("handshake %-16s setup FAILED\n", gname);
-    return;
+    exit(1);
   }
   hs_fn f[K] = {cl_handshake, os_hs, rl_hs};
-  for (int i = 0; i < K; i++) if (f[i]()) { printf("handshake %-16s %s: FAILED (check)\n", gname, names[i]); return; }
+  for (int i = 0; i < K; i++) if (f[i]()) { printf("handshake %-16s %s: FAILED (check)\n", gname, names[i]); exit(1); }
   double t[K][64], ratio[K][64], tc[64], ts[64];
   memset(batch, 0, sizeof batch);
   for (int rd = 0; rd < rounds; rd++) {
@@ -214,7 +213,7 @@ static void bench_records(size_t n) {
   if (oss_setup(1, cert_pem, key_pem, ca_pem) || oss_records_setup() ||
       rls_setup(1, cert_der, cert_n, key_der, key_n, ca_der, ca_n) || rls_records_setup() || cl_records_setup()) {
     printf("records setup FAILED\n");
-    return;
+    exit(1);
   }
   int (*f[K])(const uint8_t *, size_t, uint8_t *) = {cl_records, oss_records, NULL};
   double t[K][64], ratio[K][64];
@@ -223,7 +222,7 @@ static void bench_records(size_t n) {
   for (int i = 0; i < K; i++) {
     memset(out, 0, n);
     int bad = i == 2 ? rls_records(msg, n, out) : f[i](msg, n, out);
-    if (bad || memcmp(msg, out, n) != 0) { printf("records %7zu %s: FAILED (check)\n", n, names[i]); return; }
+    if (bad || memcmp(msg, out, n) != 0) { printf("records %7zu %s: FAILED (check)\n", n, names[i]); exit(1); }
   }
   for (int rd = 0; rd < rounds; rd++) {
     double per[K] = {1, 1, 1};
@@ -271,7 +270,6 @@ int main(int argc, char **argv) {
     if (!g || atoi(g) == 1) bench_handshake(1);
   }
   if (!strcmp(what, "all") || !strcmp(what, "records")) {
-    if (!suite_aes) { printf("records: skipped (BENCH_SUITE=chacha; two Clever engines agree on AES-128-GCM)\n"); return 0; }
     size_t sizes[] = {64, 1024, 16384, 1 << 20};
     const char *one = getenv("BENCH_SIZE");      /* profiling: one size */
     for (int i = 0; i < 4; i++) if (!one || (size_t)atol(one) == sizes[i]) bench_records(sizes[i]);

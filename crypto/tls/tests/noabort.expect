@@ -13,3 +13,10 @@ noabort tls13_write: noabort: proven
 noabort tls13_key_update: noabort: proven
 noabort tls13_close: noabort: proven
 noabort tls13_status: noabort: proven
+noabort tls13_client_identity: noabort: proven
+noabort tls13_server_require_client: noabort: proven
+noabort tls13_session_size: noabort: proven
+noabort tls13_client_session_new: noabort: proven
+noabort tls13_server_session: noabort: proven
+noabort tls13_server_ticket: noabort: proven
+noabort tls13_client_ticket: noabort: proven

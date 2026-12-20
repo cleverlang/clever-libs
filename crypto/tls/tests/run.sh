@@ -17,7 +17,7 @@
 #  4. primitives (tests/c/crypto.c) against RFC 8439/8032 and OpenSSL's libcrypto
 #  5. the engine against itself (tests/c/loop.c), -O2 and ASan/UBSan, and with -DCLEVER_NO_HW
 #     (AES-GCM on its reference body: both sides must pick ChaCha20-Poly1305)
-#  6. live interop (tests/interop.sh) with OpenSSL 4.1.0 and rustls, both directions
+#  6. memory BIO and pipe interop (tests/sessions.sh), optional TCP (TLS_TCP=1) with OpenSSL 4.1.0 and rustls, both directions
 #  7. fuzzing (tests/c/fuzz.c under ASan/UBSan; cases from a -DCLEVER_NO_HW build replayed in
 #     both wasm modules, tests/wasm/fuzz.mjs)
 #  8. dist/ is what tools/dist.sh makes of the sources now; tests/unit/clever.lock is current
@@ -46,6 +46,7 @@ for f in $(grep -l '^law' $(find src -name '*.clvr' | sort)); do
   tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clvr).proofs.json" > "$OUT/prove.log" 2>&1 \
     || { cat "$OUT/prove.log"; fail "clever prove $f"; }
   if grep -Eq '^(FAILED|failed|unproven)' "$OUT/prove.log"; then cat "$OUT/prove.log"; fail "a law of $f is not proven"; fi
+  $C laws "$f" --vacuity -n 100 --seed 1 > "$OUT/$(basename "$f").vacuity.log"
   echo "   $f: $(grep -c '^proven' "$OUT/prove.log") laws proven"
 done
 tools/heavy.sh tools/prove.sh src/api.clvr "$OUT/api.proofs.json" > "$OUT/prove.log" 2>&1 || { cat "$OUT/prove.log"; fail "clever prove src/api.clvr"; }
@@ -92,11 +93,15 @@ clang -O2 -w -DCLEVER_NO_HW -I "$OUT" -I tests/c tests/c/loop.c "$OUT/tls13.c" -
 "$OUT/loop-nohw" tests/certs
 
 step "interop: OpenSSL 4.1.0 and rustls"
-tools/heavy.sh bench/rust/build.sh out/rust > /dev/null
-clang -O2 -w -I "$OUT" -I tests/c tools/tls_cli.c "$OUT/tls13.c" -o "$OUT/tls_cli"
-clang -O2 -w -DCLEVER_NO_HW -I "$OUT" -I tests/c tools/tls_cli.c "$OUT/tls13.c" -o "$OUT/tls_cli-nohw"
-OPENSSL=$OPENSSL tests/interop.sh "$OUT/tls_cli" out/rust/rustls_peer "$OUT/tls_cli-nohw" > "$OUT/interop.log" 2>&1 || { grep -E '^(FAIL|==)' "$OUT/interop.log"; fail "interop"; }
-tail -1 "$OUT/interop.log"
+SANITIZE=$full tools/heavy.sh tests/sessions.sh "$OUT"
+node tests/wasm/sessions.mjs "$OUT/tls13.direct.wasm" "$OUT/tls13.llvm.wasm"
+if [[ ${TLS_TCP:-0} == 1 ]]; then
+  tools/heavy.sh bench/rust/build.sh out/rust > /dev/null
+  clang -O2 -w -I "$OUT" -I tests/c tools/tls_cli.c "$OUT/tls13.c" -o "$OUT/tls_cli"
+  clang -O2 -w -DCLEVER_NO_HW -I "$OUT" -I tests/c tools/tls_cli.c "$OUT/tls13.c" -o "$OUT/tls_cli-nohw"
+  OPENSSL=$OPENSSL tests/interop.sh "$OUT/tls_cli" out/rust/rustls_peer "$OUT/tls_cli-nohw" > "$OUT/interop.log" 2>&1 || { grep -E '^(FAIL|==)' "$OUT/interop.log"; fail "interop"; }
+  tail -1 "$OUT/interop.log"
+fi
 
 step "fuzzing under ASan/UBSan, then the same cases in both wasm modules"
 clang -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -w -I "$OUT" -I tests/c tests/c/fuzz.c "$OUT/tls13.c" -o "$OUT/fuzz-asan"

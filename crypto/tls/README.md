@@ -57,32 +57,109 @@ or ECDSA P-256 certificates against one anchor, not a general chain. An
 empty server name disables SNI and hostname verification; zero time disables
 validity-period checks. Use fresh cryptographic entropy for every connection.
 
+## Opt-in authentication and resumption
+
+The ordinary constructors keep the original sizes (123,392 bytes of state,
+37,888 of work and 3,072 of secret storage). Both suites use SHA-256.
+AES-128-GCM caches separate read and write schedules in space previously
+used by the hybrid exchange. Each key installation refreshes its direction.
+Pass writable key storage to `tls13_close`. Half-close retires the closed
+direction and ticket material. Fatal alerts and completed closure wipe the
+key array. Wipe it yourself on abandonment, and erase caller-owned seeds,
+entropy, PSKs and cached sessions when retiring them. Treat configuration
+errors as fatal to setup and check every result before sending any bytes.
+
+### Session tickets
+
+This is [RFC 8446 PSK-DHE](https://www.rfc-editor.org/rfc/rfc8446#section-4.2.11)
+with one opaque identity and a trusted caller-side cache. There is no 0-RTT
+or PSK-only mode. Keep the cache private, integrity protected and scoped to
+one service and authentication policy. Never accept cache records or PSKs
+from the network. The ClientHello carries the opaque ID, obfuscated age and binder.
+Use a reliable millisecond clock for `now_ms` on each side. Certificate
+time `now` remains in Unix seconds.
+
+1. Allocate `tls13_session_size()` bytes (576) and a separate
+   `Array<Secret<U8>, 32>` for each endpoint's cache entry. Call
+   `tls13_client_session_new` with the ordinary client arguments followed
+   by an empty session slice, a zeroed PSK array and `now_ms`. This advertises
+   `psk_dhe_ke`. Start the server normally.
+2. After both Finished messages, call `tls13_server_ticket` with the three
+   connection buffers, a fresh random ID (use 32 bytes), an independent
+   random 32-bit `age_add`, lifetime in seconds (1–604800), `now_ms` and the
+   two cache outputs. Store the returned prefix and PSK together under the
+   ID. Drain the encrypted NewSessionTicket. Issuance requires the peer's
+   DHE mode and is limited to one per connection, with nonce 0.
+3. Continue feeding post-handshake records. Call `tls13_client_ticket` with
+   the three buffers and the two cache outputs before closing. Zero means
+   none saved. Otherwise retain exactly the returned prefix and PSK. The
+   latest usable ticket wins. IDs above 512 bytes are ignored. The client
+   dates tickets from connection start, so delayed issuance can shorten
+   their usable lifetime.
+4. On a fresh connection, pass the saved client prefix and PSK to
+   `tls13_client_session_new`. Immediately after `tls13_server_new`, call
+   `tls13_server_session` with the server's cached prefix, PSK and current
+   `now_ms` before feeding bytes. Preload one candidate per connection.
+   The server considers only the first identity. A cache miss or expiry
+   gives a full handshake. An invalid binder for a selected identity
+   produces `decrypt_error`. Check status bit 57 after handshake completion
+   for actual resumption.
+
+Cache entries bind the client name and trust anchor or the server's name
+extension and certificate. Discard tickets when authorization or trust
+changes, on certificate expiry, and after use. Resumption authenticates
+through the PSK and does not revalidate a certificate.
+
+### Mutual TLS
+
+Use ordinary constructors. Allocate extra state equal to the DER length
+on each configured side and keep passing that full buffer. Before any I/O,
+call `tls13_server_require_client(st, wk, anchor, now)` with a pinned client
+certificate or its direct issuer. Call
+`tls13_client_identity(st, wk, ks, cert, seed)` with the client's DER leaf
+and 32-byte Ed25519 seed. The seed must match the certificate.
+
+The server requests Ed25519 and ECDSA P-256 with SHA-256, checks the client
+purpose when extended key usage is present, and verifies CertificateVerify
+before accepting Finished. The Clever client signs with Ed25519 only.
+With no matching identity it sends an empty Certificate. A server requiring
+authentication rejects this with `certificate_required`. Use a dedicated
+client issuer or pin for the intended authorization boundary. Any valid
+client of that issuer can authenticate. Post-handshake authentication and
+resuming a connection configured for mutual TLS are unsupported.
+
 ## Architecture and verified invariants
 
-**21 laws proven: 20 bit-vector proofs and 1 Lean proof.** These concern
+**26 laws proven, including 25 bit-vector proofs and 1 Lean proof.** These concern
 specific operations, not a proof of the complete handshake or cipher suites.
 
 | Module | Proofs | Invariants |
 |---|---:|---|
-| [Record layer](src/wire/record.clvr) | 8 BV | Nonce encoding and XOR injectivity, sequence advancement, seal and open bounds, padding scan. |
-| [Handshake](src/proto/handshake.clvr) | 8 BV | Role and phase restrictions on messages, Finished and KeyUpdate gating, group masks. |
+| [Record layer](src/wire/record.clvr) | 9 BV | Disjoint schedule slots, nonce encoding and XOR injectivity, sequence advancement, seal and open bounds, padding scan. |
+| [Handshake](src/proto/handshake.clvr) | 12 BV | Role and phase restrictions, client authentication, binder and extension bounds, Finished and KeyUpdate gating, group masks. |
 | [X.509](src/wire/x509.clvr) | 2 BV | DER length minimality and element end offsets. |
 | [AEAD](src/crypto/aead.clvr) | 2 BV + 1 Lean | Poly1305 arithmetic identities and a byte shuffle equivalent to lane rotation. |
 
 ## Build and verify
 
-Use `clever` with Lean and `cadical` on `PATH`. Ensure the `crypto`
-standard library path referenced in [clever.toml](clever.toml) points to
-your local `cleverlang` checkout before checking the repository. Run each
-proof at its declaring module, not just the API entry point.
+Set `CLEVER_BIN` to the compiler or put `clever` on PATH. The package pins
+its vendored crypto dependency. Use the pinned Lean toolchain with CaDiCaL.
+The full gate also uses clang, Node, Python 3, wabt, OpenSSL 4.1.0 and the
+locked rustls 0.23.46 dependencies in Cargo's offline cache.
 
 ```sh
-clever check src/api.clvr
-for f in src/wire/record.clvr src/wire/x509.clvr src/proto/handshake.clvr src/crypto/aead.clvr; do
-  clever prove "$f" --cache out/prove-cache -o "/tmp/tls13-${f##*/}.proofs.json" || exit 1
-  clever laws "$f" --vacuity -n 100 --seed 1 || exit 1
-done
+tools/clever.sh check src/api.clvr
+tools/clever.sh secrets src/api.clvr
+tools/clever.sh lock tests/unit
+tools/dist.sh
+tests/run.sh --full
 ```
+
+The gate proves each declaring module, checks vacuity, compares the
+declassification list and strict export obligations, runs vector and
+sanitizer tests, and replays native cases in both Wasm builds. It uses
+OpenSSL memory BIOs and rustls pipes. Set `TLS_TCP=1` for the additional
+socket tests. See [benchmarks](BENCHMARKS.md) for timings and reproduction.
 
 Build the example from the **consumer** directory on Apple silicon:
 

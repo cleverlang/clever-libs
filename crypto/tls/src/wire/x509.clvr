@@ -12,7 +12,7 @@ import self.crypto.*
 // signature algorithms equal, the validity period (when the caller gives a time), the
 // server name against the subjectAltName dNSNames (exact, case-insensitive, or a
 // wildcard as the whole leftmost label), keyUsage (digitalSignature) and extKeyUsage
-// (serverAuth) when present, and no critical extension it does not know. Its key must be
+// (serverAuth or clientAuth for the respective role) when present, and no critical extension it does not know. Its key must be
 // Ed25519 or P-256 (uncompressed). Everything here is public data.
 
 const KEY_ED25519: U64 = 1u64
@@ -73,6 +73,7 @@ private const OID_BC: Array<U8, 3> = [0x55u8, 0x1du8, 0x13u8]               // 2
 private const OID_SKI: Array<U8, 3> = [0x55u8, 0x1du8, 0x0eu8]              // 2.5.29.14
 private const OID_AKI: Array<U8, 3> = [0x55u8, 0x1du8, 0x23u8]              // 2.5.29.35
 private const OID_SERVER_AUTH: Array<U8, 8> = [0x2bu8, 0x06u8, 0x01u8, 0x05u8, 0x05u8, 0x07u8, 0x03u8, 0x01u8]
+private const OID_CLIENT_AUTH: Array<U8, 8> = [0x2bu8, 0x06u8, 0x01u8, 0x05u8, 0x05u8, 0x07u8, 0x03u8, 0x02u8]
 private const OID_ANY_EKU: Array<U8, 4> = [0x55u8, 0x1du8, 0x25u8, 0x00u8]
 
 // b[p, p + n) == c
@@ -88,7 +89,7 @@ data Cert(
   val keyAlg: U64, val keyAt: U64,           // KEY_*, and the key: 32 bytes, or 65 (04 || x || y)
   val sigAlg: U64, val sigAt: U64, val sigLen: U64,   // KEY_* of the signature algorithm, its bytes
   val sanAt: U64, val sanLen: U64,           // the subjectAltName GeneralNames' content
-  val usageOk: Bool                          // keyUsage and extKeyUsage allow a TLS server
+  val usageOk: Bool                          // keyUsage and extKeyUsage allow the requested TLS role
 )
 
 private fun noCert(): Cert = Cert(false, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
@@ -160,8 +161,8 @@ private fun kuAllows(b: &Bytes, p: U64, end: U64): Bool {
   (rd8(b, p +% derHdr(h) +% 1u64) & 0x80u64) != 0u64
 }
 
-// extKeyUsage (a SEQUENCE OF OID): serverAuth or anyExtendedKeyUsage among them
-private fun ekuAllows(b: &Bytes, p: U64, end: U64): Bool {
+// extKeyUsage (a SEQUENCE OF OID): the requested purpose or anyExtendedKeyUsage among them
+private fun ekuAllows(client: Bool, b: &Bytes, p: U64, end: U64): Bool {
   val h = derAt(b, p, end)
   if (h == DER_BAD || derTag(h) != 0x30u64) { return false }
   var q = p +% derHdr(h)
@@ -173,14 +174,18 @@ private fun ekuAllows(b: &Bytes, p: U64, end: U64): Bool {
     val o = derAt(b, q, e)
     if (o == DER_BAD || derTag(o) != 0x06u64) { return false }
     val oc = q +% derHdr(o)
-    if (eqConst(b, oc, derLen(o), OID_SERVER_AUTH) || eqConst(b, oc, derLen(o), OID_ANY_EKU)) { found = true }
+    val allowed = if (client) { eqConst(b, oc, derLen(o), OID_CLIENT_AUTH) }
+      else { eqConst(b, oc, derLen(o), OID_SERVER_AUTH) }
+    if (allowed || eqConst(b, oc, derLen(o), OID_ANY_EKU)) { found = true }
     q = derEnd(q, o)
   }
   found && q == e
 }
 
 // The parts of the certificate b[c, c + n) (one DER element, nothing after it)
-fun certParse(b: &Bytes, c: U64, n: U64): Cert {
+fun certParse(b: &Bytes, c: U64, n: U64): Cert = certForRole(b, c, n, false)
+
+fun certForRole(b: &Bytes, c: U64, n: U64, client: Bool): Cert {
   val bad = noCert()
   if (c > b.len || n > b.len - c) { return bad }
   val end = c +% n
@@ -301,7 +306,7 @@ fun certParse(b: &Bytes, c: U64, n: U64): Cert {
         } else if (eqConst(b, oc, ol, OID_KU)) {
           if (!kuAllows(b, v, vEnd2)) { usageOk = false }
         } else if (eqConst(b, oc, ol, OID_EKU)) {
-          if (!ekuAllows(b, v, vEnd2)) { usageOk = false }
+          if (!ekuAllows(client, b, v, vEnd2)) { usageOk = false }
         } else if (eqConst(b, oc, ol, OID_BC) || eqConst(b, oc, ol, OID_SKI) || eqConst(b, oc, ol, OID_AKI)) {
           // known, nothing to check for an end-entity certificate pinned to its issuer
         } else if (critical) {

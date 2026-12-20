@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """BENCHMARKS.md's tables from bench/run.sh's logs.
 
-    python3 -I bench/report.py bench/results/native.txt bench/results/wasm.txt
+    python3 -I bench/report.py bench/results/aes.txt
+    python3 -I bench/report.py bench/results/chacha.txt bench/results/wasm.txt
 
-native.txt (bench/c/bench.c): per workload the median of each implementation (handshake:
+Native logs (bench/c/bench.c): per workload the median of each implementation (handshake:
 microseconds per handshake; records: MB/s of application data) and the median per-round
 ratio other time / Clever time. Above 1.05 Clever wins, below 0.95 it loses, between is a
 tie. wasm.txt (bench/wasm/bench.mjs): the two routes and llvm/direct (above 1: --direct
@@ -30,14 +31,17 @@ def size(n):
 def main():
     tally = {"openssl": collections.Counter(), "rustls": collections.Counter()}
     hs, rec = [], []
+    suite = "ChaCha20-Poly1305"
     for line in open(sys.argv[1]):
+        if line.startswith("# suite TLS_AES_128_GCM_SHA256"):
+            suite = "AES-128-GCM"
         m = HS.match(line)
         if m:
             hs.append(m.groups())
         m = REC.match(line)
         if m:
             rec.append(m.groups())
-    print("### Handshakes (one complete handshake in memory, both sides; microseconds, lower is better)\n")
+    print(f"### {suite} handshakes (both sides in microseconds, lower is better)\n")
     print("| group | Clever | OpenSSL 4.1.0 | OpenSSL / Clever | rustls 0.23.46 | rustls / Clever | Clever's client / server |")
     print("|---|---:|---:|---|---:|---|---|")
     for g, c, o, r, ro, rr, cc, cs in hs:
@@ -46,7 +50,7 @@ def main():
         tally["rustls"][verdict(rr)] += 1
         print(f"| {g} + Ed25519 | {float(c):.1f} | {float(o):.1f} | **{ro:.3f}** ({verdict(ro)}) | {float(r):.1f} | **{rr:.3f}** ({verdict(rr)}) | {float(cc):.1f} / {float(cs):.1f} |")
     print()
-    print("### Records (client writes, server reads; ChaCha20-Poly1305; MB/s of application data, higher is better)\n")
+    print(f"### {suite} records (application MB/s, higher is better)\n")
     print("| data | Clever | OpenSSL 4.1.0 | OpenSSL / Clever | rustls 0.23.46 | rustls / Clever |")
     print("|---|---:|---:|---|---:|---|")
     for n, c, o, r, ro, rr in rec:
