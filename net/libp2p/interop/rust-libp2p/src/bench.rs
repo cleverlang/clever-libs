@@ -48,30 +48,38 @@ fn summarize(row: &str, iters: usize, bytes_per_op: usize, samples_ns: &mut [f64
     let min = samples_ns[0];
     let max = samples_ns[samples_ns.len() - 1];
     let ops_sec = if median > 0.0 { 1e9 / median } else { 0.0 };
-    let mb_sec = if bytes_per_op > 0 && median > 0.0 {
+    let mib_sec = if bytes_per_op > 0 && median > 0.0 {
         (bytes_per_op as f64) / (median * 1e-9) / (1024.0 * 1024.0)
     } else {
         0.0
     };
     let rss = peak_rss_kib();
     println!(
-        "BENCH_ROW {row} iters={iters} median_ns={median:.1} min_ns={min:.1} max_ns={max:.1} ops_sec={ops_sec:.1} mb_sec={mb_sec:.2} rss_kib={rss}"
+        "BENCH_ROW {row} iters={iters} median_ns={median:.1} min_ns={min:.1} max_ns={max:.1} ops_sec={ops_sec:.1} mib_sec={mib_sec:.2} rss_kib={rss}"
     );
 }
 
-fn deterministic_ed25519(idx: u64) -> identity::Keypair {
+fn benchmark_seed(idx: u64) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(b"bench-peer-key:");
+    h.update(b"bench-peer-seed:");
     h.update(idx.to_le_bytes());
-    let mut raw = [0u8; 32];
-    raw.copy_from_slice(&h.finalize());
+    h.finalize().into()
+}
+
+fn deterministic_ed25519(idx: u64) -> identity::Keypair {
+    let mut raw = benchmark_seed(idx);
     let sk = identity::ed25519::SecretKey::try_from_bytes(&mut raw).unwrap();
     identity::Keypair::from(identity::ed25519::Keypair::from(sk))
 }
 
 fn bench_noise_handshake(rounds: usize, iters: usize) {
     let params: snow::params::NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap();
+    // Fixed fixtures for this benchmark only. Exclude seed preparation from timing.
+    let static_i = benchmark_seed(3);
+    let static_r = benchmark_seed(4);
+    let eph_i = benchmark_seed(5);
+    let eph_r = benchmark_seed(6);
     let id_i = deterministic_ed25519(1);
     let id_r = deterministic_ed25519(2);
     let id_i_pub_pb = id_i.public().encode_protobuf();
@@ -87,16 +95,13 @@ fn bench_noise_handshake(rounds: usize, iters: usize) {
         let t0 = Instant::now();
         let mut acc = 0usize;
         for _ in 0..iters {
-            let static_i = snow::Builder::new(params.clone()).generate_keypair().unwrap();
-            let static_r = snow::Builder::new(params.clone()).generate_keypair().unwrap();
-
             // Sign static keys per libp2p-noise spec ("noise-libp2p-static-key:" || static_pub)
             let mut to_sign_i = b"noise-libp2p-static-key:".to_vec();
-            to_sign_i.extend_from_slice(&static_i.public);
+            to_sign_i.extend_from_slice(&x25519_dalek::x25519(static_i, x25519_dalek::X25519_BASEPOINT_BYTES));
             let sig_i = id_i.sign(&to_sign_i).unwrap();
 
             let mut to_sign_r = b"noise-libp2p-static-key:".to_vec();
-            to_sign_r.extend_from_slice(&static_r.public);
+            to_sign_r.extend_from_slice(&x25519_dalek::x25519(static_r, x25519_dalek::X25519_BASEPOINT_BYTES));
             let sig_r = id_r.sign(&to_sign_r).unwrap();
 
             let payload_r = noise_pb::NoiseHandshakePayload {
@@ -113,12 +118,14 @@ fn bench_noise_handshake(rounds: usize, iters: usize) {
             .encode_to_vec();
 
             let mut init = snow::Builder::new(params.clone())
-                .local_private_key(&static_i.private)
+                .fixed_ephemeral_key_for_testing_only(&eph_i)
+                .local_private_key(&static_i)
                 .unwrap()
                 .build_initiator()
                 .unwrap();
             let mut resp = snow::Builder::new(params.clone())
-                .local_private_key(&static_r.private)
+                .fixed_ephemeral_key_for_testing_only(&eph_r)
+                .local_private_key(&static_r)
                 .unwrap()
                 .build_responder()
                 .unwrap();
@@ -453,8 +460,8 @@ fn bench_kad_routing(rounds: usize, queries: usize) {
             (pid, ma)
         })
         .collect();
-    let targets: Vec<PeerId> = (1000..1000 + queries as u64)
-        .map(|i| PeerId::from(deterministic_ed25519(i).public()))
+    let targets: Vec<_> = (1000..1000 + queries as u64)
+        .map(|i| kad::KBucketKey::from(PeerId::from(deterministic_ed25519(i).public())))
         .collect();
 
     let mut samples_insert = Vec::with_capacity(rounds);
@@ -471,10 +478,9 @@ fn bench_kad_routing(rounds: usize, queries: usize) {
 
         let t1 = Instant::now();
         let mut acc = 0usize;
-        for target in &targets {
-            let key = kad::KBucketKey::from(*target);
+        for key in &targets {
             let mut cnt = 0usize;
-            for p in kad.get_closest_local_peers(&key).take(20) {
+            for p in kad.get_closest_local_peers(key).take(20) {
                 acc = acc.wrapping_add(p.hashed_bytes()[0] as usize);
                 cnt += 1;
             }
@@ -492,7 +498,7 @@ fn bench_kad_codec(rounds: usize, iters: usize) {
     let mut closer = Vec::with_capacity(20);
     for i in 1..=20u64 {
         let pid = PeerId::from(deterministic_ed25519(i).public()).to_bytes();
-        let ma: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", 4000 + i).parse().unwrap();
+        let ma: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
         closer.push(dht_pb::Peer {
             id: pid,
             addrs: vec![ma.to_vec()],
@@ -616,6 +622,7 @@ fn bench_gossipsub_engine(rounds: usize) {
                     let cfg = gossipsub::ConfigBuilder::default()
                         .heartbeat_interval(Duration::from_millis(50))
                         .validation_mode(ValidationMode::Anonymous)
+                        .flood_publish(false)
                         .mesh_n(6)
                         .mesh_n_low(4)
                         .mesh_n_high(12)
@@ -624,6 +631,7 @@ fn bench_gossipsub_engine(rounds: usize) {
                         .message_id_fn(|msg: &gossipsub::Message| {
                             use sha2::{Digest, Sha256};
                             let mut h = Sha256::new();
+                            h.update(msg.topic.as_str().as_bytes());
                             h.update(&msg.data);
                             gossipsub::MessageId::from(h.finalize().as_slice())
                         })
@@ -668,7 +676,7 @@ fn bench_gossipsub_engine(rounds: usize) {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             assert!(
-                pub_swarm.behaviour().mesh_peers(&topic.hash()).count() >= 4,
+                pub_swarm.behaviour().mesh_peers(&topic.hash()).count() == n_peers,
                 "mesh failed to form: {}",
                 pub_swarm.behaviour().mesh_peers(&topic.hash()).count()
             );
@@ -721,45 +729,64 @@ fn bench_gossipsub_engine(rounds: usize) {
 use futures::FutureExt;
 
 pub fn run_bench(row: &str, rounds: usize) -> i32 {
+    if !(1..=64).contains(&rounds) {
+        eprintln!("rounds must be 1..64");
+        return 2;
+    }
+    let mut matched = false;
     let all = row == "all";
     if all || row == "noise_handshake" {
+        matched = true;
         bench_noise_handshake(rounds, 200);
     }
     if all || row == "noise_aead_64" {
+        matched = true;
         bench_noise_aead("noise_aead_64", 64, rounds, 50_000);
     }
     if all || row == "noise_aead_1k" {
+        matched = true;
         bench_noise_aead("noise_aead_1k", 1024, rounds, 20_000);
     }
     if all || row == "noise_aead_16k" {
+        matched = true;
         bench_noise_aead("noise_aead_16k", 16384, rounds, 5_000);
     }
     if all || row == "noise_aead_64k" {
+        matched = true;
         bench_noise_aead("noise_aead_64k", 65519, rounds, 1_000);
     }
     if all || row == "yamux_duplex_tcp_1k" {
+        matched = true;
         bench_yamux_duplex_tcp(rounds);
     }
     if all || row == "yamux_mux_demux" || row == "yamux_mux_demux_1k" {
+        matched = true;
         bench_yamux_mux_demux(rounds, 256);
     }
     if all || row == "multiaddr_codec" {
+        matched = true;
         bench_multiaddr_codec(rounds, 20_000);
     }
     if all || row == "peerid_ed25519" {
+        matched = true;
         bench_peerid_ed25519(rounds, 20_000);
     }
-    if all || row == "kad_routing" {
+    if all || row == "kad_routing" || row == "kad_rt_insert_256" || row == "kad_rt_closest20" {
+        matched = true;
         bench_kad_routing(rounds, 1_000);
     }
-    if all || row == "kad_codec" {
+    if all || row == "kad_codec" || row == "kad_wire_codec" {
+        matched = true;
         bench_kad_codec(rounds, 10_000);
     }
     if all || row == "gossipsub_rpc_codec" {
+        matched = true;
         bench_gossipsub_rpc_codec(rounds, 10_000);
     }
-    if all || row == "gossipsub_engine" {
+    if all || row == "gossipsub_engine" || row == "gossipsub_10k_fanout" || row == "gossipsub_peer_score" {
+        matched = true;
         bench_gossipsub_engine(rounds);
     }
+    if !matched { eprintln!("unknown benchmark row"); return 2; }
     0
 }

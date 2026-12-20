@@ -68,11 +68,19 @@ fn main() {
             rt.block_on(peer::run_dial(opts))
         }
         "bench" => {
-            let row = parse_arg(&args, "--row").unwrap_or_else(|| "all".to_string());
-            let rounds = parse_arg(&args, "--rounds")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(11);
-            bench::run_bench(&row, rounds)
+            let mut row = "all";
+            let mut rounds = 11;
+            for pair in args[2..].chunks(2) {
+                match pair {
+                    [flag, value] if flag == "--row" => row = value,
+                    [flag, value] if flag == "--rounds" => rounds = value.parse().unwrap_or(0),
+                    _ => {
+                        eprintln!("invalid benchmark arguments");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            bench::run_bench(row, rounds)
         }
         other => {
             eprintln!("Unknown subcommand: {other}");

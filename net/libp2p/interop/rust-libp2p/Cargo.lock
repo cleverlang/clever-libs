@@ -2645,6 +2645,7 @@ dependencies = [
  "sha2 0.10.9",
  "snow",
  "tokio",
+ "x25519-dalek",
  "yamux",
 ]
 

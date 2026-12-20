@@ -231,12 +231,26 @@ fun scoreCalcP1(inMesh: U8, meshTimeMs: U64, quantumMs: U64, cap: I64): I64 {
   // Cap q at SCORE_LIMIT_U / SCORE_SCALE_U = 1_000_000
   val maxQ = SCORE_LIMIT_U / SCORE_SCALE_U
   if (q >= maxQ) { return c }
-  val frac = if (r <= SCORE_LIMIT_U / SCORE_SCALE_U) {
-    (r *% SCORE_SCALE_U) / quantumMs
+  var frac = 0u64
+  if (r <= 0xffff_ffff_ffff_ffffu64 / SCORE_SCALE_U) {
+    frac = (r *% SCORE_SCALE_U) / quantumMs
   } else {
-    // r < quantumMs; if quantumMs is huge, scale safely
-    val qScaled = quantumMs / SCORE_SCALE_U
-    if (qScaled == 0u64) { 0u64 } else { r / qScaled }
+    // Long division of r * 1,000,000. For each bit of the scale,
+    // double the partial product then add r if set. Compare before adding.
+    var rem = 0u64
+    for (i in 0u64 until 20u64) {
+      frac = frac *% 2u64
+      if (rem >= quantumMs -% rem) {
+        rem = rem -% (quantumMs -% rem)
+        frac = frac +% 1u64
+      } else { rem = rem +% rem }
+      if (((SCORE_SCALE_U >> (19u64 - i)) & 1u64) != 0u64) {
+        if (rem >= quantumMs -% r) {
+          rem = rem -% (quantumMs -% r)
+          frac = frac +% 1u64
+        } else { rem = rem +% r }
+      }
+    }
   }
   val total = q *% SCORE_SCALE_U +% frac
   val v = if (total > SCORE_LIMIT_U) { SCORE_LIMIT } else { total.truncI64() }

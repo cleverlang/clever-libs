@@ -298,6 +298,7 @@ pub async fn run_dial(opts: DialOpts) -> i32 {
             && (!opts.expect_identify || got_identify)
             && (!opts.expect_ping || got_ping)
             && (!opts.expect_gossip || got_gossip)
+            && (opts.publish.is_none() || published)
             && got_kad;
         if done {
             flush_line("DIAL_INTEROP_PASS");
@@ -356,14 +357,13 @@ pub async fn run_dial(opts: DialOpts) -> i32 {
                                 flush_line(&format!("EVENT_GOSSIP_SUB {peer_id} topic={t}"));
                                 if !published {
                                     if let Some(ref msg) = opts.publish {
-                                        published = true;
-                                        let _ = swarm.behaviour_mut().gossipsub.publish(topic.clone(), msg.as_bytes());
+                                        published = swarm.behaviour_mut().gossipsub.publish(topic.clone(), msg.as_bytes()).is_ok();
                                         flush_line(&format!("EVENT_GOSSIP_PUBLISHED topic={} len={}", opts.topic, msg.len()));
                                     }
                                 }
                             }
                             gossipsub::Event::Message { propagation_source, message, .. } => {
-                                got_gossip = true;
+                                got_gossip |= message.topic == topic.hash() && message.data == b"hello-from-clever-server";
                                 flush_line(&format!(
                                     "EVENT_GOSSIP_MSG {} topic={} len={} data_hex={}",
                                     propagation_source,
@@ -379,7 +379,7 @@ pub async fn run_dial(opts: DialOpts) -> i32 {
                         if let kad::Event::OutboundQueryProgressed { result: kad::QueryResult::GetClosestPeers(res), .. } = ev {
                             match res {
                                 Ok(ok) => {
-                                    got_kad = true;
+                                    got_kad |= !ok.peers.is_empty();
                                     flush_line(&format!("EVENT_KAD_CLOSEST peers={}", ok.peers.len()));
                                 }
                                 Err(e) => {

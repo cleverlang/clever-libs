@@ -369,6 +369,7 @@ fun peerIdValidateBytes(src: &Bytes): U64 {
   val (dlen, p2) = uvarintDecode(src, p1)
   if (lpIsErr(dlen)) { return dlen }
   if (p2 > n || dlen != n - p2) { return lpErr(LP_E_FORMAT, p2) }
+  if (code != MH_IDENTITY && code != 0x12u64) { return lpErr(LP_E_FORMAT, 0u64) }
   if (code == MH_IDENTITY && (dlen == 0u64 || dlen > 42u64)) { return lpErr(LP_E_FORMAT, p2) }
   if (code == 0x12u64 && dlen != 32u64) { return lpErr(LP_E_FORMAT, p2) }
   LP_OK
