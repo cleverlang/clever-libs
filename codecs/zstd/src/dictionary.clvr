@@ -12,7 +12,7 @@ fun dictIdFromDict(dict: &Bytes): U64 =
 
 fun dictIdFromFrame(src: &Bytes): U64 {
   if (src.len < 5u64 || src.loadLe32(0u64).toU64() != ZSTD_MAGIC) { return 0u64 }
-  val (hs, fcs, window, id, check) = frameHeader(src, 0u64)
+  val (hs, fcs, window, id, check, hasFcs) = frameHeader(src, 0u64)
   if (isError(hs)) { 0u64 } else { id }
 }
 
@@ -27,9 +27,11 @@ fun loadDictionary(ws: &mut Bytes, dict: &Bytes): U64 {
   stSet(ws, ST_HUFLOG, 0u64)
   stSet(ws, ST_HUF2, 0u64)
   stSet(ws, ST_FSEOK, 0u64)
-  if (dict.len < 4u64 || dict.loadLe32(0u64).toU64() != DICT_MAGIC) { return 0u64 }
   val bad = zerr(ERR_DICTIONARY_CORRUPTED)
-  if (dict.len < 20u64) { return bad }
+  if (dict.len == 0u64) { return 0u64 }
+  if (dict.len < 8u64) { return bad }
+  if (dict.loadLe32(0u64).toU64() != DICT_MAGIC) { return 0u64 }
+  if (dict.len < 20u64 || dict.loadLe32(4u64) == 0u32) { return bad }
   val (h, log) = readHuffmanTree(ws, dict, 8u64, dict.len)
   if (isError(h) || h > dict.len - 8u64) { return bad }
   stSet(ws, ST_HUFLOG, log)

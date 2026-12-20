@@ -54,7 +54,7 @@ fun parsePrefix(cw: &mut Bytes, prefix: &Bytes, src: &Bytes, bs: U64, be: U64,
     for (k in 0u64 until 4u64) {
       val d = if (k == 0u64) { r0 } else if (k == 1u64) { r1 } else if (k == 2u64) { r2 }
         else if (head > 0u64 && head < here) { here - head } else { 0u64 }
-      if (d > 0u64 && d <= 524288u64 && ml < be - ip) {
+      if (d > 0u64 && d < C_WINDOW && ml < be - ip) {
         val n = prefixMatch(prefix, src, ip, d, be)
         if (n > ml) { off = d; ml = n }
       }

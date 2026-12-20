@@ -5,12 +5,10 @@ package zstd
 //
 // Table: 2^tableLog U16 entries at WS_HUF, entry = symbol << 8 | code length. A stream is
 // read tableLog bits at a time: the entry at those bits gives the symbol and how many of
-// them its code used. The table is always built with tableLog 12 (HUF_TABLELOG_MAX), each
-// entry repeated for the bits shorter trees leave unused (libzstd's fast decoder does the
-// same at 11), so the fast loops index it with the constant shift `w >> 52`.
+// them its code used. Repeat entries for shorter codes to fill an 11-bit lookup table.
 
 // Reads the tree description at src[start, end) and builds the table: (bytes read or an
-// error, the table's log: 12). Every rule is HUF_readStats's.
+// error, the table's log).
 fun readHuffmanTree(ws: &mut Bytes, src: &Bytes, start: U64, end: U64): (U64, U64) {
   if (ws.len < WS_SIZE || start >= end || end > src.len) { return (zerr(ERR_CORRUPTION), 0u64) }
   val hb = src[start].toU64()
@@ -37,30 +35,29 @@ fun readHuffmanTree(ws: &mut Bytes, src: &Bytes, start: U64, end: U64): (U64, U6
   var total = 0u64
   for (i in 0u64 until n) {
     val w = ws[WS_WGT + i].toU64()
-    if (w > 12u64) { return (zerr(ERR_CORRUPTION), 0u64) }
+    if (w > HUF_MAX_BITS) { return (zerr(ERR_CORRUPTION), 0u64) }
     ws.storeLe32(WS_RANK + w * 4u64, ws.loadLe32(WS_RANK + w * 4u64) +% 1u32)
     if (total > 0x100000u64) { return (zerr(ERR_CORRUPTION), 0u64) }
     total = total + ((1u64 << w) >> 1)
   }
   if (total == 0u64) { return (zerr(ERR_CORRUPTION), 0u64) }
   val tl = highbit(total) + 1u64
-  if (tl > 12u64 || total >= (1u64 << tl)) { return (zerr(ERR_CORRUPTION), 0u64) }
+  if (tl > HUF_MAX_BITS || total >= (1u64 << tl)) { return (zerr(ERR_CORRUPTION), 0u64) }
   val rest = (1u64 << tl) - total
   val hr = highbit(rest) & 63u64
   val lastW = hr + 1u64
-  if ((1u64 << hr) != rest || lastW > 12u64) { return (zerr(ERR_CORRUPTION), 0u64) }
+  if ((1u64 << hr) != rest || lastW > HUF_MAX_BITS) { return (zerr(ERR_CORRUPTION), 0u64) }
   ws[WS_WGT + n] = lastW.truncU8()
   ws.storeLe32(WS_RANK + lastW * 4u64, ws.loadLe32(WS_RANK + lastW * 4u64) +% 1u32)
   val r1 = ws.loadLe32(WS_RANK + 4u64)
   if (r1 < 2u32 || (r1 & 1u32) != 0u32) { return (zerr(ERR_CORRUPTION), 0u64) }
   // the table: weight-1 symbols first (longest codes), each symbol 2^(w-1) entries,
   // in symbol order within a weight (RFC 8878 §4.2.1.3); 2^(w-1+up) in the table of log tlog
-  // (11 when tl <= 11: 2048 entries, half the build cost and 5 steps per refill; 12 only for tl == 12)
-  val tlog = if (tl <= 11u64) { 11u64 } else { 12u64 }
+  val tlog = HUF_MAX_BITS
   val tsize = 1u64 << tlog
   val up = (tlog - tl) & 15u64
   var pos = 0u64
-  for (w in 1u64 until 13u64) {
+  for (w in 1u64 until HUF_MAX_BITS + 1u64) {
     val c = ws.loadLe32(WS_RANK + w * 4u64).toU64()
     ws.storeLe32(WS_RANK + w * 4u64, pos.truncU32())
     pos = pos +% (c << ((w - 1u64 + up) & 15u64))

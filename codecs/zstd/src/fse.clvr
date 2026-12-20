@@ -34,6 +34,7 @@ fun readNCount(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, maxSym: U64, m
   var threshold = 1u64 << al
   var nbBits = al + 1u64
   var sym = 0u64
+  var populated = 0u64
   var prev0 = false
   for (iter in 0u64 until 257u64) {
     // bounds no valid description reaches (at most 256 counts of at most 16 bits)
@@ -76,7 +77,9 @@ fun readNCount(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, maxSym: U64, m
       remaining = remaining - (count - 1u64)
     }
     sym = sym + 1u64
+    // Only encoded count 1 means zero. Encoded 0 represents probability -1.
     prev0 = count == 1u64
+    if (!prev0) { populated = populated +% 1u64 }
     if (remaining < threshold) {
       if (remaining <= 1u64) { break }
       nbBits = highbit(remaining) + 1u64
@@ -84,7 +87,7 @@ fun readNCount(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, maxSym: U64, m
     }
     if (sym > maxSym) { break }
   }
-  if (remaining != 1u64 || sym > maxSym + 1u64 || sym == 0u64 || pos > 8192u64) { return (zerr(ERR_CORRUPTION), 0u64, 0u64) }
+  if (populated < 2u64 || remaining != 1u64 || sym > maxSym + 1u64 || sym == 0u64 || pos > 8192u64) { return (zerr(ERR_CORRUPTION), 0u64, 0u64) }
   val used = (pos + 7u64) >> 3
   if (used > end - start) { return (zerr(ERR_CORRUPTION), 0u64, 0u64) }
   (used, al, sym - 1u64)
