@@ -107,6 +107,10 @@ step "dictionaries and streaming (ASan/UBSan)"
 clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all tests/c/stream.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/stream_asan"
 "$OUT/stream_asan"
 
+step "RFC conformance regressions (ASan/UBSan)"
+clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -I "$OUT" tests/c/conformance.c "$OUT/zstd.c" -o "$OUT/conformance_asan"
+"$OUT/conformance_asan"
+
 step "differential fuzzing against libzstd (ASan/UBSan)"
 clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/c/dfuzz.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/dfuzz"
 iters=20000; [[ $full == 1 ]] && iters=400000
@@ -151,6 +155,11 @@ node --no-maglev tests/wasm/dcheck.mjs "$CORPUS/expect" "$OUT/zstd.llvm.wasm,$OU
 node --no-maglev tests/wasm/ccheck.mjs "$CORPUS/raw" "$edir" 1,3,9,19 "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm"
 
 node --no-maglev tests/wasm/stream.mjs "$OUT/zstd.llvm.wasm" "$OUT/zstd.direct.wasm"
+
+# Use the identical vectors and assertions against both Wasm implementations.
+clang -target wasm32 -O1 -ffreestanding -nostdlib -I "$OUT" -c tests/c/conformance.c -o "$OUT/conformance.o"
+wasm-ld --no-entry --import-memory --allow-undefined --global-base=4194304 --export=conformance "$OUT/conformance.o" -o "$OUT/conformance.wasm"
+node --no-maglev tests/wasm/conformance.mjs "$OUT/conformance.wasm" "$OUT/zstd.llvm.wasm" "$OUT/zstd.direct.wasm"
 
 step "dist/ and clever.lock are current"
 tools/dist.sh "$OUT/dist" > /dev/null

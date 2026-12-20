@@ -11,9 +11,9 @@ const WINDOWLOG_MAX: U64 = 31u64
 
 // The frame header at src[at..] (the magic number checked by the caller): its size,
 // content size (CONTENTSIZE_UNKNOWN when absent), window size and dictionary ID, the
-// checksum flag; or an error in the first field. ZSTD_getFrameHeader's rules.
-fun frameHeader(src: &Bytes, at: U64): (U64, U64, U64, U64, Bool) {
-  if (at > src.len || src.len - at < 5u64) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64, 0u64, 0u64, false) }
+// checksum and FCS presence flags; or an error in the first field. ZSTD_getFrameHeader's rules.
+fun frameHeader(src: &Bytes, at: U64): (U64, U64, U64, U64, Bool, Bool) {
+  if (at > src.len || src.len - at < 5u64) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64, 0u64, 0u64, false, false) }
   val fhd = src[at + 4u64].toU64()
   val didCode = fhd & 3u64
   val checksum = ((fhd >> 2) & 1u64) == 1u64
@@ -22,8 +22,8 @@ fun frameHeader(src: &Bytes, at: U64): (U64, U64, U64, U64, Bool) {
   val didSize = if (didCode == 3u64) { 4u64 } else { didCode }
   val fcsSize = if (fcsCode == 0u64) { if (single) { 1u64 } else { 0u64 } } else { 1u64 << fcsCode }
   val hsize = 5u64 + (if (single) { 0u64 } else { 1u64 }) + didSize + fcsSize
-  if (src.len - at < hsize) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64, 0u64, 0u64, false) }
-  if ((fhd & 8u64) != 0u64) { return (zerr(ERR_FRAME_PARAMETER_UNSUPPORTED), 0u64, 0u64, 0u64, false) }
+  if (src.len - at < hsize) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64, 0u64, 0u64, false, false) }
+  if ((fhd & 8u64) != 0u64) { return (zerr(ERR_FRAME_PARAMETER_UNSUPPORTED), 0u64, 0u64, 0u64, false, false) }
   // the fields after the descriptor: window descriptor, dictionary ID, content size
   val dOff = if (single) { 5u64 } else { 6u64 }
   val fOff = dOff + didSize
@@ -31,7 +31,7 @@ fun frameHeader(src: &Bytes, at: U64): (U64, U64, U64, U64, Bool) {
   if (!single) {
     val wd = readLe(src, at, 5u64, 1u64) & 255u64
     val wlog = (wd >> 3) + 10u64
-    if (wlog > WINDOWLOG_MAX) { return (zerr(ERR_WINDOW_TOO_LARGE), 0u64, 0u64, 0u64, false) }
+    if (wlog > WINDOWLOG_MAX) { return (zerr(ERR_WINDOW_TOO_LARGE), 0u64, 0u64, 0u64, false, false) }
     // 2^wlog + 2^wlog / 8 * mantissa
     window = (8u64 + (wd & 7u64)) << (wlog - 3u64)
   }
@@ -41,14 +41,13 @@ fun frameHeader(src: &Bytes, at: U64): (U64, U64, U64, U64, Bool) {
   else if (fcsCode == 1u64) { fcs = (readLe(src, at, fOff, 2u64) & 0xFFFFu64) + 256u64 }
   else { fcs = readLe(src, at, fOff, fcsSize) }
   if (single) { window = fcs }
-  (hsize, fcs, window, dictId, checksum)
+  (hsize, fcs, window, dictId, checksum, single || fcsCode != 0u64)
 }
 
 // One block's content (§3.1.1.2) from src[start, end) to dst[op..]: the bytes written or an error.
-fun decodeCompressedBlock(prefix: &Bytes, dst: &mut Bytes, fStart: U64, op: U64, ws: &mut Bytes, src: &Bytes,
+fun decodeCompressedBlock(prefix: &Bytes, dst: &mut Bytes, fStart: U64, window: U64, op: U64, ws: &mut Bytes, src: &Bytes,
     start: U64, end: U64, blockMax: U64): U64 {
   if (op > dst.len || start > end || end > src.len) { return zerr(ERR_CORRUPTION) }
-  if (end - start > blockMax) { return zerr(ERR_SRC_SIZE_WRONG) }
   val cap = dst.len - op
   val (lc, nLit) = decodeLiterals(ws, src, start, end, cap, blockMax)
   if (isError(lc)) { return lc }
@@ -64,7 +63,7 @@ fun decodeCompressedBlock(prefix: &Bytes, dst: &mut Bytes, fStart: U64, op: U64,
     return nLit
   }
   stSet(ws, ST_FSEOK, 1u64)
-  val r = execSequences(prefix, dst, fStart, op, ws, src, start + lc + sh, end, nbSeq, nLit)
+  val r = execSequences(prefix, dst, fStart, window, op, ws, src, start + lc + sh, end, nbSeq, nLit)
   if (isError(r) || r < op) { return r }
   r - op
 }
@@ -82,7 +81,7 @@ fun decodeFrame(dict: &Bytes, prepared: Bool, dst: &mut Bytes, op0: U64, ws: &mu
     (if (fcsCode == 0u64) { if (single) { 1u64 } else { 0u64 } } else { 1u64 << fcsCode })
   if (src.len - at < hs0 + 3u64) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
   if (src.loadLe32(at).toU64() != ZSTD_MAGIC) { return (zerr(ERR_PREFIX_UNKNOWN), 0u64) }
-  val (hs, fcs, window, dictId, checksum) = frameHeader(src, at)
+  val (hs, fcs, window, dictId, checksum, hasFcs) = frameHeader(src, at)
   if (isError(hs)) { return (hs, 0u64) }
   if (hs > src.len - at) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
   val (dp, dn) = beginDictionary(ws, dict, prepared, dictId)
@@ -106,12 +105,11 @@ fun decodeFrame(dict: &Bytes, prepared: Bool, dst: &mut Bytes, op0: U64, ws: &mu
     val btype = (bh >> 1) & 3u64
     val bsize = bh >> 3
     if (btype == 3u64) { return (zerr(ERR_CORRUPTION), 0u64) }
+    if (bsize > blockMax) { return (zerr(ERR_CORRUPTION), 0u64) }
     val csize = if (btype == 1u64) { 1u64 } else { bsize }
     ip = ip + 3u64
     if (csize > src.len - ip) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
     if (op > dst.len) { return (zerr(ERR_GENERIC), 0u64) }
-    // RFC 8878 §3.1.1.2.4: Block_Maximum_Size bounds the decompressed size of every block
-    if (btype != 2u64 && bsize > blockMax) { return (zerr(ERR_CORRUPTION), 0u64) }
     var n = 0u64
     if (btype == 0u64) {
       // raw
@@ -125,8 +123,8 @@ fun decodeFrame(dict: &Bytes, prepared: Bool, dst: &mut Bytes, op0: U64, ws: &mu
       dst.sub(op, bsize).fill(src[ip])
       n = bsize
     } else {
-      val available = if (op >= op0 && op - op0 < window) { dn } else { 0u64 }
-      n = decodeCompressedBlock(dict.sub(dp, available), dst, op0, op, ws, src, ip, ip + csize, blockMax)
+      val available = if (op >= op0 && op - op0 <= window) { dn } else { 0u64 }
+      n = decodeCompressedBlock(dict.sub(dp, available), dst, op0, window, op, ws, src, ip, ip + csize, blockMax)
       if (isError(n)) { return (n, 0u64) }
       if (n > blockMax) { return (zerr(ERR_CORRUPTION), 0u64) }
     }
@@ -144,7 +142,7 @@ fun decodeFrame(dict: &Bytes, prepared: Bool, dst: &mut Bytes, op0: U64, ws: &mu
   }
   if (!done) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
   if (op < op0 || op > dst.len || ip < at || ip > src.len) { return (zerr(ERR_GENERIC), 0u64) }
-  if (fcs != CONTENTSIZE_UNKNOWN && op - op0 != fcs) { return (zerr(ERR_CORRUPTION), 0u64) }
+  if (hasFcs && op - op0 != fcs) { return (zerr(ERR_CORRUPTION), 0u64) }
   if (checksum) {
     if (ip > src.len || src.len - ip < 4u64 || hp < op0 || hp > op) { return (zerr(ERR_CHECKSUM), 0u64) }
     val h = xxhFinish(x1, x2, x3, x4, op - op0, dst.sub(hp, op - hp), 0u64) & 0xFFFFFFFFu64
@@ -169,9 +167,7 @@ fun decompressDict(dst: &mut Bytes, src: &Bytes, dict: &Bytes, prepared: Bool, w
     if ((magic & 0xFFFFFFF0u64) == SKIPPABLE_MAGIC) {
       if (src.len - ip < 8u64) { return zerr(ERR_SRC_SIZE_WRONG) }
       val sz = src.loadLe32(ip + 4u64).toU64()
-      if (sz > 0xFFFFFFF7u64) { return zerr(ERR_FRAME_PARAMETER_UNSUPPORTED) }
-      if (sz + 8u64 > src.len - ip) { return zerr(ERR_SRC_SIZE_WRONG) }
-      if (src.len - ip < 8u64 + sz) { return zerr(ERR_SRC_SIZE_WRONG) }
+      if (sz > src.len - ip - 8u64) { return zerr(ERR_SRC_SIZE_WRONG) }
       ip = ip + 8u64 + sz
     } else {
       if (op > dst.len) { return zerr(ERR_GENERIC) }
@@ -198,6 +194,6 @@ fun frameContentSize(src: &Bytes): U64 {
   val magic = src.loadLe32(0u64).toU64()
   if ((magic & 0xFFFFFFF0u64) == SKIPPABLE_MAGIC) { return if (src.len >= 8u64) { 0u64 } else { CONTENTSIZE_ERROR } }
   if (magic != ZSTD_MAGIC) { return CONTENTSIZE_ERROR }
-  val (hs, fcs, w, d, c) = frameHeader(src, 0u64)
+  val (hs, fcs, w, d, c, hasFcs) = frameHeader(src, 0u64)
   if (isError(hs)) { CONTENTSIZE_ERROR } else { fcs }
 }

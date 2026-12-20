@@ -3,6 +3,7 @@ package zstd
 // Stage precisely one header, payload or checksum. Decoded bytes remain
 // contiguous while draining. Extra space after the window amortizes slides.
 const D_TAG: U64 = 0x4453545201u64
+const D_HAS_FCS: U64 = 88u64
 const D_PHASE: U64 = 96u64
 const D_NEED: U64 = 104u64
 const D_HAVE: U64 = 112u64
@@ -64,10 +65,11 @@ fun dBlock(s: &mut Bytes, size: U64): U64 {
   } else if (kind == 1u64) {
     s.sub(out, n).fill(s[D_INPUT])
   } else {
-    val dn = if (total < window) { s.loadLe64(D_DICT + WS_SIZE + 16u64) } else { 0u64 }
+    val dn = if (total <= window) { s.loadLe64(D_DICT + WS_SIZE + 16u64) } else { 0u64 }
     if (dn > DD_SIZE - DD_CONTENT) { return zerr(ERR_DICTIONARY_CORRUPTED) }
-    val lo = if (pos > window) { pos - window } else { 0u64 }
-    n = decodeCompressedBlock(s.sub(D_DICT + DD_CONTENT, dn), s.sub(D_HISTORY, cap), lo, pos,
+    // While the dictionary is eligible no slide has occurred, so pos == total.
+    // After a slide we retain a full window and only frame matches are possible.
+    n = decodeCompressedBlock(s.sub(D_DICT + DD_CONTENT, dn), s.sub(D_HISTORY, cap), 0u64, window, pos,
       s.sub(D_WS, WS_SIZE), s.sub(D_INPUT, size), 0u64, size, smaller(window, LIT_CAP))
     if (isError(n)) { return n }
   }
@@ -78,7 +80,7 @@ fun dBlock(s: &mut Bytes, size: U64): U64 {
   if ((bh & 1u64) == 0u64) { dNext(s, D_BH, 3u64) }
   else {
     val fcs = s.loadLe64(D_FCS)
-    if (fcs != CONTENTSIZE_UNKNOWN && fcs != total +% n) { return zerr(ERR_CORRUPTION) }
+    if (s.loadLe64(D_HAS_FCS) != 0u64 && fcs != total +% n) { return zerr(ERR_CORRUPTION) }
     if (s.loadLe64(S_CHECK) != 0u64) { dNext(s, D_SUM, 4u64) }
     else { dNext(s, D_DONE, 0u64) }
   }
@@ -96,7 +98,7 @@ fun dAdvance(s: &mut Bytes, phase: U64, size: U64): U64 {
   } else if (phase == D_SKIP_SIZE) {
     dNext(s, D_SKIP, s.loadLe32(D_INPUT + 4u64).toU64())
   } else if (phase == D_HEADER) {
-    val (hs, fcs, w, id, check) = frameHeader(s.sub(D_INPUT, size), 0u64)
+    val (hs, fcs, w, id, check, hasFcs) = frameHeader(s.sub(D_INPUT, size), 0u64)
     if (isError(hs)) { return hs }
     if (w > s.len - D_HISTORY - LIT_CAP) { return zerr(ERR_WINDOW_TOO_LARGE) }
     val (dp, dn) = beginDictionary(s.sub(D_WS, WS_SIZE), s.sub(D_DICT, DD_SIZE), true, id)
@@ -104,6 +106,7 @@ fun dAdvance(s: &mut Bytes, phase: U64, size: U64): U64 {
     startHash(s, check)
     s.storeLe64(D_WINDOW, w)
     s.storeLe64(D_FCS, fcs)
+    s.storeLe64(D_HAS_FCS, if (hasFcs) { 1u64 } else { 0u64 })
     s.storeLe64(D_POS, 0u64)
     dNext(s, D_BH, 3u64)
   } else if (phase == D_BH) {

@@ -12,9 +12,9 @@ harnesses are separate from the library source.
 ## Try it
 
 Compress a string at level 3 and decode the resulting frame back into a fixed-size buffer.
-Create a `demo/` directory in this checkout with these two files.
+Create `codecs/zstd/demo/` in this checkout with these two files.
 
-`demo/clever.toml`
+`codecs/zstd/demo/clever.toml`
 
 ```toml
 [package]
@@ -24,7 +24,7 @@ name = "demo"
 zstd = { path = ".." }
 ```
 
-`demo/main.clvr`
+`codecs/zstd/demo/main.clvr`
 
 ```clever
 package demo
@@ -46,7 +46,7 @@ Build and run on Apple silicon from the repository root. Success exits silently
 with status `0`.
 
 ```sh
-cd demo
+cd codecs/zstd/demo
 clever check main.clvr
 clever c main.clvr --exe --platform darwin-arm64 --llvm --cleverlibc -o demo
 ./demo
@@ -58,6 +58,9 @@ The convenience calls allocate scratch space. For repeated operations use
 `clever_zstd_compress_ws` with `clever_zstd_cctx_size(level, n)` bytes or
 `clever_zstd_decompress_ws` with `clever_zstd_dctx_size()` bytes. The former
 also accepts a checksum flag. Both workspace calls are `@noabort(strict)`.
+One-shot compression rejects inputs of `0xFFFFFFF0` bytes or more with error 42.
+Both decoders reject window descriptors with a window log above 31 (error 16),
+regardless of available memory.
 
 Check codec results with `clever_zstd_is_error` and obtain the code with
 `clever_zstd_error_code`. The separate `clever_zstd_get_frame_content_size`
@@ -89,10 +92,11 @@ the one-shot calls.
   first frame. Zero means no readable ID. These queries do not validate tables.
 
 An empty dictionary selects ordinary decoding or compression. A dictionary
-starting with little-endian magic `0xEC30A437` supplies an ID, Huffman tree,
+starting with little-endian magic `0xEC30A437` supplies a nonzero ID, Huffman tree,
 offset, match-length and literal-length FSE tables, three repeat offsets
-and content. Other bytes are raw history. The decoder checks nonzero frame IDs
-(error 32 on mismatch). A malformed formatted dictionary gives error 30.
+and content. Raw dictionaries must contain at least eight bytes. A shorter
+nonempty dictionary or a malformed formatted dictionary gives error 30.
+The decoder checks nonzero frame IDs (error 32 on mismatch).
 Raw history and frames with no ID require the application to select the
 correct dictionary. Enable checksums to detect accidental mismatches.
 
@@ -122,9 +126,11 @@ wait for frame completion before committing data that requires verification.
 
 The decoder stages one block, slides its history within a frame and resets it
 at frame boundaries. It accepts absent content sizes and verifies any declared
-size and XXH64 checksum. The default supports an 8 MiB window and 1 MiB of
-dictionary content. For larger windows add the difference to the state size.
-A window beyond capacity gives error 16.
+size and XXH64 checksum. The default window capacity is 8 MiB. For larger
+windows add the difference to the state size. A window beyond capacity gives
+error 16. Streaming dictionary content has a fixed 1 MiB limit (error 66).
+Extra stream state increases only the window capacity. A prepared dictionary
+for one-shot decoding can grow beyond 1 MiB as described above.
 
 ### Encode
 
@@ -161,7 +167,7 @@ and error encoding. The two length-code coverage properties are tested separatel
 included in the proof count.
 
 Run `bash tests/run.sh` from this package with Clever 0.5, Python 3, Clang,
-Node, the zstd CLI and libzstd development files. This includes differential
+Node, `wasm-ld`, the zstd CLI and libzstd development files. This includes differential
 tests against libzstd 1.5.7, sanitizers, and LLVM and direct Wasm builds.
 The Wasm build needs a compiler that admits the existing Boolean checksum
 parameter under strict no-abort checking.

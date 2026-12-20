@@ -3,11 +3,10 @@
 
     python3 -I tests/window.py RAWDIR [--src DIR]
 
-A frame with a window descriptor promises that no offset exceeds Window_Size (RFC 8878
-§3.1.1.1.2), and a decoder that keeps only that much history depends on it; a one-shot
-decoder (libzstd's or Clever's) holds the whole output and does not notice. This builds an
-instrumented copy of the package (in out/window-build/) whose decoder rejects any offset
-above the frame's Window_Size with window_too_large, then compresses inputs larger than
+A frame with a window descriptor promises that every history offset is below Window_Size (RFC 8878
+§3.1.1.4). This builds an instrumented copy of the package (in out/window-build/) whose
+decoder reports offsets at or above the frame's Window_Size with window_too_large,
+then compresses inputs larger than
 the windows of the levels below with the copy's encoder (the sources' encoder, unchanged)
 and decodes them with that decoder. Inputs: every file of RAWDIR and their concatenation
 (long-range repeats past every window up to 4 MiB). --src checks another copy of the
@@ -52,13 +51,13 @@ int main(int argc, char **argv) {
       frames++;
       if (clever_zstd_is_error(d) || d != n || memcmp(back, src, n)) {
         printf("FAIL %s level %d: %s\n", argv[a], lv,
-               clever_zstd_is_error(d) && clever_zstd_error_code(d) == 16 ? "an offset beyond the window" : "does not decode");
+               clever_zstd_is_error(d) && clever_zstd_error_code(d) == 16 ? "an offset at or above the window" : "does not decode");
         bad++;
       }
     }
     free(src); free(back); free(z);
   }
-  printf("window: %d frames, %d with an offset beyond Window_Size or not decoding\n", frames, bad);
+  printf("window: %d frames, %d with an offset at or above Window_Size or not decoding\n", frames, bad);
   return bad != 0;
 }
 """
@@ -77,10 +76,10 @@ def instrument(src, dst):
     s = open(p).read()
     a = "  val opl = op + ll\n  if (off == 0u64) { return zerr(ERR_CORRUPTION) }\n"
     assert s.count(a) == 1, "sequences.clvr: the offset check is not where the instrumentation expects it"
-    s = s.replace(a, a + "  if (off > stGet(ws, 120u64)) { return zerr(ERR_WINDOW_TOO_LARGE) }\n")
+    s = s.replace(a, a + "  if (off >= stGet(ws, 120u64)) { return zerr(ERR_WINDOW_TOO_LARGE) }\n")
     a = "    val opl = op + ll\n"
     assert s.count(a) == 1, "sequences.clvr: expected fast path"
-    s = s.replace(a, a + "    if (off > stGet(ws, 120u64)) { return (zerr(ERR_WINDOW_TOO_LARGE), 0u64, 0u64) }\n")
+    s = s.replace(a, a + "    if (off >= stGet(ws, 120u64)) { return (zerr(ERR_WINDOW_TOO_LARGE), 0u64, 0u64) }\n")
     open(p, "w").write(s)
 
 
