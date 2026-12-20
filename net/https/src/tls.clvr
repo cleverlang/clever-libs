@@ -1,0 +1,268 @@
+package https
+
+public import self.anchors.*
+
+// TLS 1.3 client connections over `Net`, on the tls13 package's sans-I/O engine
+// (X25519MLKEM768 and X25519 key shares, TLS_CHACHA20_POLY1305_SHA256, Ed25519 and ECDSA
+// P-256 server certificates; see anchors.clvr for what is trusted).
+//
+//   var t = tlsConnect(io.net, io.rng, b"pkg.cleverlang.org", 443u64, defaultAnchors(), now, 15000u64)
+//   if (!t.ok()) { .. t.err .. }
+//   t.send(io.net, request)
+//   val n = t.recv(io.net, buf, 30000u64)     // plaintext bytes; 0: closed; tlsAgain: time out
+//   t.close(io.net)
+//
+// A `Tls` is a value: its methods take `&mut this` and the network capability. The engine's
+// buffers (120 KiB of state, 37 KiB of work, 3 KiB of keys) are allocated once per
+// connection and changed in place: each method takes them out of the record, works on them
+// and puts them back, so nothing is copied per call.
+
+import tls13.{tls13_state_size, tls13_work_size, tls13_entropy_size, tls13_client_new, tls13_feed,
+  tls13_output, tls13_read, tls13_write, tls13_close, tls13_status}
+
+// results at or above 2^64 - 256 are the engine's errors
+private const TLS_ERR: U64 = 18446744073709551360u64
+private const IN_BUF: U64 = 65536u64
+private const OUT_BUF: U64 = 20480u64     // a record and its header fit
+
+// what `recv` answers when no byte arrived in time
+const tlsAgain: U64 = 18446744073709551614u64
+// what `recv` answers when the connection failed (`err` says why)
+const tlsFail: U64 = 18446744073709551615u64
+
+// A connection: the TCP handle (0: none), the engine's state, work area and keys, the bytes
+// received and not yet fed to the engine (`inb[inPos, inLen)`), the output buffer, and why
+// it failed ("" while it works; `badCa`: the anchor did not issue the server's certificate).
+//
+// `tcpConnect` gives the same type over plain TCP (`plain`), so a caller handles one kind of
+// stream.
+data Tls(val h: U64, val st: Bytes, val wk: Bytes, val ks: Array<Secret<U8>, 3072>, val inb: Bytes,
+  val inPos: U64, val inLen: U64, val out: Bytes, val err: String, val badCa: Bool, val plain: Bool)
+
+fun Tls.ok(&this): Bool = this.h != 0u64 && this.err.utf8.len == 0u64
+
+private fun tlsDead(why: String, badCa: Bool): Tls =
+  Tls(0u64, Bytes(), Bytes(), [0; 3072], Bytes(), 0u64, 0u64, Bytes(), why, badCa, false)
+
+// no connection (a placeholder)
+fun tlsNone(): Tls = tlsDead("no connection", false)
+
+// A plain TCP connection with the same methods (no encryption, nothing checked)
+fun tcpConnect(net: &mut Net, host: &Bytes, port: U64, timeoutMs: U64): Tls {
+  val c = net.connectTimeout(host, port, timeoutMs)
+  if (c == 0u64) {
+    val hs = String.fromUtf8(host.toBuf()) ?: "?"
+    return tlsDead("cannot connect to $hs:$port", false)
+  }
+  net.setNoDelay(c, 1u64)
+  Tls(c, Bytes(), Bytes(), [0; 3072], Bytes(), 0u64, 0u64, Bytes(), "", false, true)
+}
+
+private fun sendAll(net: &mut Net, c: U64, src: &Bytes): Bool {
+  var put = 0u64
+  for (k in 0u64 until src.len + 1u64) {
+    if (put >= src.len) { break }
+    val n = net.send(c, src.sub(put, src.len - put))
+    if (n == 0u64 || n > src.len - put) { return false }
+    put = put + n
+  }
+  put == src.len
+}
+
+// the engine's output sent: false when the connection failed
+private fun drain(net: &mut Net, c: U64, st: &mut Bytes, wk: &Bytes, out: &mut Bytes): Bool {
+  for (k in 0u64 until 1048576u64) {
+    val n = tls13_output(st, wk, out)
+    if (n >= TLS_ERR) { return false }
+    if (n == 0u64) { return true }
+    if (!sendAll(net, c, out.sub(0u64, n))) { return false }
+  }
+  true
+}
+
+fun tlsAlertName(a: U64): String =
+  if (a == 0u64) { "close_notify" } else if (a == 10u64) { "unexpected_message" } else if (a == 20u64) { "bad_record_mac" }
+  else if (a == 40u64) { "handshake_failure" } else if (a == 42u64) { "bad_certificate" }
+  else if (a == 43u64) { "unsupported_certificate" } else if (a == 45u64) { "certificate_expired" }
+  else if (a == 46u64) { "certificate_unknown" } else if (a == 47u64) { "illegal_parameter" }
+  else if (a == 48u64) { "unknown_ca" } else if (a == 50u64) { "decode_error" } else if (a == 51u64) { "decrypt_error" }
+  else if (a == 70u64) { "protocol_version" } else if (a == 71u64) { "insufficient_security" }
+  else if (a == 80u64) { "internal_error" } else if (a == 109u64) { "missing_extension" }
+  else if (a == 110u64) { "unsupported_extension" } else if (a == 112u64) { "unrecognized_name" }
+  else { "alert $a" }
+
+// why the engine failed, from its status word: (message, the certificate's issuer unknown)
+private fun failure(host: &Bytes, s: U64): (String, Bool) {
+  val alert = (s >> 8) & 0x1FFu64
+  val a = if (alert >= 256u64) { alert - 256u64 } else { alert }
+  val hs = String.fromUtf8(host.toBuf()) ?: "?"
+  val who = if (alert >= 256u64) { "the server sent" } else { "refused:" }
+  ("TLS with $hs: $who ${tlsAlertName(a)}", alert == 48u64)
+}
+
+// One connection to host:port, its certificate checked against `anchor` (DER) and `now`
+// (Unix seconds; 0: the validity period is not checked); the handshake done or `err` set.
+fun tlsOpen(net: &mut Net, rng: &mut Rng, host: &Bytes, port: U64, anchor: &Bytes, now: U64, timeoutMs: U64): Tls {
+  var st = Bytes.zeros(tls13_state_size())
+  var wk = Bytes.zeros(tls13_work_size())
+  var ks: Array<Secret<U8>, 3072> = [0; 3072]
+  var ent = Bytes.zeros(tls13_entropy_size())
+  rng.fill(ent)
+  // both groups offered, both key shares sent: no HelloRetryRequest whichever the server picks
+  if (tls13_client_new(st, wk, ks, ent, host, anchor, 3u64, 3u64, now) != 0u64) {
+    return tlsDead("TLS: the client refused its settings (the anchor, or a host name over 255 bytes)", false)
+  }
+  val c = net.connectTimeout(host, port, timeoutMs)
+  val hs = String.fromUtf8(host.toBuf()) ?: "?"
+  if (c == 0u64) { return tlsDead("cannot connect to $hs:$port", false) }
+  net.setNoDelay(c, 1u64)
+  var out = Bytes.zeros(OUT_BUF)
+  var inb = Bytes.zeros(IN_BUF)
+  var pos = 0u64
+  var len = 0u64
+  if (!drain(net, c, st, wk, out)) { net.close(c); return tlsDead("the connection to $hs failed", false) }
+  for (k in 0u64 until 100000u64) {
+    val s = tls13_status(st, wk)
+    if (s >= TLS_ERR) { net.close(c); return tlsDead("TLS engine error", false) }
+    if ((s & 8u64) != 0u64) {
+      drain(net, c, st, wk, out)
+      net.close(c)
+      val (why, ca) = failure(host, s)
+      return tlsDead(why, ca)
+    }
+    if ((s & 1u64) != 0u64) { return Tls(c, st, wk, ks, inb, pos, len, out, "", false, false) }
+    if (pos >= len) {
+      val n = net.recvTimeout(c, inb, timeoutMs)
+      if (n == 0u64 || n == fsFail || n == netAgain) {
+        net.close(c)
+        val what = if (n == netAgain) { "timed out" } else { "closed" }
+        return tlsDead("TLS with $hs: the connection $what during the handshake", false)
+      }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= TLS_ERR || used > len - pos) { net.close(c); return tlsDead("TLS engine error", false) }
+    pos = pos + used
+    if (!drain(net, c, st, wk, out)) { net.close(c); return tlsDead("the connection to $hs failed", false) }
+    if (used == 0u64 && (tls13_status(st, wk) & 9u64) == 0u64) { net.close(c); return tlsDead("TLS with $hs: the handshake stalled", false) }
+  }
+  net.close(c)
+  tlsDead("TLS with $hs: the handshake did not finish", false)
+}
+
+// A connection whose certificate one of `anchors` issued: each is tried in turn while the
+// server's certificate turns out to be from another issuer (unknown_ca).
+fun tlsConnect(net: &mut Net, rng: &mut Rng, host: &Bytes, port: U64, anchors: &Buf<Bytes>, now: U64, timeoutMs: U64): Tls {
+  var last = tlsDead("TLS: no trust anchor", false)
+  for (i in 0u64 until anchors.len) {
+    val t = tlsOpen(net, rng, host, port, anchors[i], now, timeoutMs)
+    if (t.ok() || !t.badCa) { return t }
+    last = t
+  }
+  if (last.badCa) {
+    val e = "${last.err} (none of the ${anchors.len} trust anchors issued its certificate)"
+    return tlsDead(e, true)
+  }
+  last
+}
+
+// All of `data` as application data: false when the connection failed (`err` set)
+fun Tls.send(&mut this, net: &mut Net, msg: &Bytes): Bool {
+  if (!this.ok()) { return false }
+  if (this.plain) {
+    val sent = sendAll(net, this.h, msg)
+    if (!sent) { this = this.copy(err = "the connection failed while sending") }
+    return sent
+  }
+  var st = this.st.share()
+  var wk = this.wk.share()
+  var out = this.out.share()
+  this = this.copy(st = Bytes(), wk = Bytes(), out = Bytes())
+  val ks = this.ks
+  var put = 0u64
+  var why = ""
+  for (k in 0u64 until msg.len + 1u64) {
+    if (put >= msg.len) { break }
+    val w = tls13_write(st, wk, ks, msg.sub(put, msg.len - put))
+    if (w >= TLS_ERR || w > msg.len - put) { why = "TLS: the connection cannot send"; break }
+    put = put + w
+    if (!drain(net, this.h, st, wk, out)) { why = "the connection failed while sending"; break }
+  }
+  val good = why.utf8.len == 0u64
+  this = this.copy(st = st, wk = wk, out = out, err = why)
+  good
+}
+
+// Up to `buf.len` bytes of application data into `buf`: how many; 0 when the server closed
+// the connection (close_notify or the end of the stream); `tlsAgain` when nothing arrived
+// within `timeoutMs`; `tlsFail` when it failed (`err` says why).
+fun Tls.recv(&mut this, net: &mut Net, buf: &mut Bytes, timeoutMs: U64): U64 {
+  if (!this.ok()) { return tlsFail }
+  if (this.plain) {
+    val n = net.recvTimeout(this.h, buf, timeoutMs)
+    if (n == netAgain) { return tlsAgain }
+    if (n == fsFail || n > buf.len) { this = this.copy(err = "the connection failed"); return tlsFail }
+    return n
+  }
+  var st = this.st.share()
+  var wk = this.wk.share()
+  var out = this.out.share()
+  var inb = this.inb.share()
+  this = this.copy(st = Bytes(), wk = Bytes(), out = Bytes(), inb = Bytes())
+  var ks = this.ks
+  var pos = this.inPos
+  var len = this.inLen
+  var res = tlsFail
+  var why = ""
+  for (k in 0u64 until 1000000u64) {
+    val a = tls13_read(st, wk, buf)
+    if (a >= TLS_ERR) { why = "TLS engine error"; break }
+    if (a > 0u64) { res = a; break }
+    val s = tls13_status(st, wk)
+    if (s >= TLS_ERR) { why = "TLS engine error"; break }
+    if ((s & 8u64) != 0u64) {
+      val alert = (s >> 8) & 0x1FFu64
+      val a2 = if (alert >= 256u64) { alert - 256u64 } else { alert }
+      why = "TLS: ${tlsAlertName(a2)}"
+      break
+    }
+    if ((s & 2u64) != 0u64) { res = 0u64; break }           // close_notify
+    if (pos >= len) {
+      val n = net.recvTimeout(this.h, inb, timeoutMs)
+      if (n == netAgain) { res = tlsAgain; break }
+      if (n == 0u64) { res = 0u64; break }
+      if (n == fsFail) { why = "the connection failed"; break }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= TLS_ERR || used > len - pos) { why = "TLS engine error"; break }
+    pos = pos + used
+    if (!drain(net, this.h, st, wk, out)) { why = "the connection failed"; break }
+    if (used == 0u64 && (tls13_status(st, wk) & 32u64) == 0u64) {
+      // nothing taken and no data waiting: the engine needs its output drained (done) or
+      // has stopped; read again only if it took something before
+      val s2 = tls13_status(st, wk)
+      if ((s2 & 10u64) == 0u64) { why = "TLS: the connection stalled"; break }
+    }
+  }
+  val bad = why.utf8.len > 0u64
+  this = Tls(this.h, st, wk, ks, inb, pos, len, out, why, this.badCa, this.plain)
+  if (bad) { tlsFail } else { res }
+}
+
+// close_notify sent and the TCP connection closed
+fun Tls.close(&mut this, net: &mut Net) {
+  if (this.h == 0u64) { return }
+  if (this.err.utf8.len == 0u64 && !this.plain) {
+    var st = this.st.share()
+    var wk = this.wk.share()
+    var out = this.out.share()
+    this = this.copy(st = Bytes(), wk = Bytes(), out = Bytes())
+    val ks = this.ks
+    if (tls13_close(st, wk, ks) == 0u64) { drain(net, this.h, st, wk, out) }
+  }
+  net.close(this.h)
+  this = this.copy(h = 0u64, st = Bytes(), wk = Bytes(), inb = Bytes(), out = Bytes())
+}

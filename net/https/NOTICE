@@ -1,0 +1,11 @@
+clever-https, HTTPS connections for CleverLang (package `https`)
+Copyright 2026 betterclever
+
+Licensed under the Apache License, Version 2.0, with LLVM Exceptions
+(SPDX: Apache-2.0 WITH LLVM-exception). See LICENSE. The license applies to every
+version of this repository, including every commit made before LICENSE was added.
+
+Third-party material
+--------------------
+anchors.clvr embeds the public certificates of Google Trust Services' issuing CAs WE1 and
+WE2 (https://pki.goog/repository/) as trust anchors.

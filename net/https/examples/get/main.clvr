@@ -1,0 +1,28 @@
+package get
+
+// GET a path over TLS and print the response: `get HOST PATH`
+import https.{tlsConnect, defaultAnchors, tlsAgain}
+
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val host = args.bytes(0u64)
+  val path = args.bytes(1u64)
+  var t = tlsConnect(net, rng, host, 443u64, defaultAnchors(), clock.wallNow() / 1000000000u64, 15000u64)
+  if (!t.ok()) { err.println(t.err.utf8); return 1u8 }
+  var req = Bytes()
+  req.append(b"GET ")
+  req.append(path)
+  req.append(b" HTTP/1.1\r\nHost: ")
+  req.append(host)
+  req.append(b"\r\nConnection: close\r\n\r\n")
+  t.send(net, req)
+  var buf = Bytes.zeros(65536u64)
+  for (k in 0u64 until 100000u64) {
+    val n = t.recv(net, buf, 15000u64)
+    if (n == 0u64 || n == tlsAgain || n > buf.len) { break }
+    out.write(buf.sub(0u64, n))
+  }
+  if (!t.ok()) { err.println(t.err.utf8); return 1u8 }
+  t.close(net)
+  0u8
+}

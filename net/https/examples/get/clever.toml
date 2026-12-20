@@ -1,0 +1,9 @@
+[package]
+name = "get"
+
+[deps]
+https = { path = "../.." }
+
+[[bin]]
+name = "get"
+entry = "main.clvr"
