@@ -1,0 +1,290 @@
+package passwd
+
+// The result: zxcvbn's score, crack times (time_estimates.coffee) and feedback
+// (feedback.coffee) as codes, and the optimal match sequence. Layout (little endian):
+//
+//   0   U32 status (0)               4   U32 units analysed (<= 256)
+//   8   F64 guesses                  16  F64 log10(guesses) (within a few ulps; zxcvbn's own is
+//                                        Math.log(g) / Math.log(10): js/ computes that one)
+//   24  F64 x4 crack_times_seconds: online_throttling_100_per_hour, online_no_throttling_10_per
+//       _second, offline_slow_hashing_1e4_per_second, offline_fast_hashing_1e10_per_second
+//   56  U8 x4 their display units (TIME_*), 72 U16 x4 their display numbers
+//   60  U8 score 0..4                61  U8 warning (WARN_*)     62  U8 number of suggestions
+//   63  U8 1 when the password was truncated to 256 units
+//   64  U8 x6 suggestions (SUG_*)    80  U32 matches in the sequence
+//   128 the sequence: 64 bytes per match (OUT_ENTRY)
+//
+// A match: 0 U8 pattern (K_*), 1 U8 dictionary 1..7 / graph 0..3 / sequence name 0..3 /
+// date: 1 with a separator, 2 U8 flags (F_*), 3 U8 0, 4 U16 i, 6 U16 j, 8 F64 guesses,
+// 16 U32 rank / turns / base length / sequence space / year, 20 U32 shifted count / repeat
+// count / month | day << 8, 24 F64 uppercase variations / base guesses / date separator (U16),
+// 32 F64 l33t variations, 40 the whole l33t table: 20 nibbles (byte 40 + k / 2, low nibble for
+// even k), the letter (1..12, LETTER) substitute char k (L33T_CH) stands for, 0 for none. zxcvbn
+// reports as `sub` the pairs whose char occurs in the token, but its matched_word translates the
+// whole password with the whole table (which differs when a U+0130 before the match shifts the
+// lower-cased string), so the host gets the whole table.
+
+const OUT_HDR: U64 = 128u64
+const OUT_ENTRY: U64 = 64u64
+const OUT_SIZE: U64 = OUT_HDR + OUT_ENTRY * MAXN
+
+const TIME_LESS_THAN_A_SECOND: U64 = 0u64
+const TIME_CENTURIES: U64 = 7u64   // 1..6: second, minute, hour, day, month, year
+
+const WARN_NONE: U64 = 0u64
+const WARN_TOP10: U64 = 1u64
+const WARN_TOP100: U64 = 2u64
+const WARN_VERY_COMMON: U64 = 3u64
+const WARN_SIMILAR: U64 = 4u64
+const WARN_WORD: U64 = 5u64
+const WARN_NAMES_ALONE: U64 = 6u64
+const WARN_NAMES: U64 = 7u64
+const WARN_STRAIGHT_ROWS: U64 = 8u64
+const WARN_SHORT_KEYBOARD: U64 = 9u64
+const WARN_REPEAT_ONE: U64 = 10u64
+const WARN_REPEAT_MANY: U64 = 11u64
+const WARN_SEQUENCES: U64 = 12u64
+const WARN_RECENT_YEARS: U64 = 13u64
+const WARN_DATES: U64 = 14u64
+
+const SUG_FEW_WORDS: U64 = 1u64
+const SUG_NO_NEED_SYMBOLS: U64 = 2u64
+const SUG_ADD_WORD: U64 = 3u64
+const SUG_CAPITALIZATION: U64 = 4u64
+const SUG_ALL_UPPER: U64 = 5u64
+const SUG_REVERSED: U64 = 6u64
+const SUG_L33T: U64 = 7u64
+const SUG_LONGER_KEYBOARD: U64 = 8u64
+const SUG_AVOID_REPEATS: U64 = 9u64
+const SUG_AVOID_SEQUENCES: U64 = 10u64
+const SUG_AVOID_RECENT_YEARS: U64 = 11u64
+const SUG_AVOID_YEARS: U64 = 12u64
+const SUG_AVOID_DATES: U64 = 13u64
+
+// guesses_to_score
+fun scoreOf(g: U64): U64 =
+  if (g < 0x408f680000000000u64 /* 1005 */) { 0u64 }
+  else if (g < 0x412e848a00000000u64 /* 1000005 */) { 1u64 }
+  else if (g < 0x4197d78414000000u64 /* 100000005 */) { 2u64 }
+  else if (g < 0x4202a05f20280000u64 /* 10000000005 */) { 3u64 }
+  else { 4u64 }
+
+// display_time: (unit, number)
+fun displayTime(sec: U64): (U64, U64) {
+  if (sec < SF_ONE) { return (TIME_LESS_THAN_A_SECOND, 0u64) }
+  if (sec < 0x404e000000000000u64 /* 60 */) { return (1u64, sfRound(sec)) }
+  if (sec < 0x40ac200000000000u64 /* 3600 */) { return (2u64, sfRound(sfDiv(sec, 0x404e000000000000u64 /* 60 */))) }
+  if (sec < 0x40f5180000000000u64 /* 86400 */) { return (3u64, sfRound(sfDiv(sec, 0x40ac200000000000u64 /* 3600 */))) }
+  if (sec < 0x41446f4000000000u64 /* 2678400 */) { return (4u64, sfRound(sfDiv(sec, 0x40f5180000000000u64 /* 86400 */))) }
+  if (sec < 0x417ea6e000000000u64 /* 32140800 */) { return (5u64, sfRound(sfDiv(sec, 0x41446f4000000000u64 /* 2678400 */))) }
+  if (sec < 0x41e7f25f00000000u64 /* 3214080000 */) { return (6u64, sfRound(sfDiv(sec, 0x417ea6e000000000u64 /* 32140800 */))) }
+  (TIME_CENTURIES, 0u64)
+}
+
+// 100 / 3600 as a double (zxcvbn divides by it)
+const PER_HOUR_100: U64 = 0x3f9c71c71c71c71cu64
+
+fun writeTimes(out: &mut Bytes, g: U64) {
+  for (s in 0u64 until 4u64) {
+    val sec = if (s == 0u64) { sfDiv(g, PER_HOUR_100) }
+      else if (s == 1u64) { sfDiv(g, 0x4024000000000000u64 /* 10 */) }
+      else if (s == 2u64) { sfDiv(g, 0x40c3880000000000u64 /* 10000 */) }
+      else { sfDiv(g, 0x4202a05f20000000u64 /* 10000000000 */) }
+    p64(out, 24u64 +% 8u64 *% s, sec)
+    val (unit, num) = displayTime(sec)
+    p8(out, 56u64 +% s, unit)
+    p16(out, 72u64 +% 2u64 *% s, if (num > 0xffffu64) { 0xffffu64 } else { num })
+  }
+}
+
+// the sequence entry x of the password: (pattern, i, j, guesses, match index or 0xffffffff)
+fun seqEntry(ws: &Bytes, n: U64, x: U64): (U64, U64, U64, U64, U64) {
+  val ref = g32(ws, W_SEQ +% 8u64 *% x)
+  val k = g32(ws, W_SEQ +% 8u64 *% x +% 4u64)
+  if (ref >= BF_REF) {
+    val i = ref & 0xffffu64
+    (K_BRUTE, i, k, bruteGuesses(n, k -% i +% 1u64), 0xffffffffu64)
+  } else {
+    val at = mAt(ref)
+    (g8(ws, at +% M_KIND), g16(ws, at +% M_I), g16(ws, at +% M_J), g64(ws, at +% M_G), ref)
+  }
+}
+
+inline fun pushSug(out: &mut Bytes, s: U64) {
+  val c = g8(out, 62u64)
+  if (c < 6u64) { p8(out, 64u64 +% c, s); p8(out, 62u64, c +% 1u64) }
+}
+
+// The dictionary match's feedback (get_dictionary_match_feedback)
+fun dictFeedback(ws: &Bytes, out: &mut Bytes, m: U64, sole: Bool) {
+  val at = mAt(m)
+  val dict = g8(ws, at +% M_SUBK)
+  val flags = g8(ws, at +% M_FLAGS)
+  val rank = g32(ws, at +% M_A)
+  val i = g16(ws, at +% M_I)
+  val j = g16(ws, at +% M_J)
+  val l33t = (flags & F_L33T) != 0u64
+  val rev = (flags & F_REV) != 0u64
+  var w = WARN_NONE
+  if (dict == 1u64) {
+    if (sole && !l33t && !rev) {
+      w = if (rank <= 10u64) { WARN_TOP10 } else if (rank <= 100u64) { WARN_TOP100 } else { WARN_VERY_COMMON }
+    } else if (g64(ws, at +% M_G) <= 0x40c3880000000000u64 /* 10000 */) {
+      // guesses_log10 <= 4: the guesses are integers, and Math.log(10000) / Math.log(10) is 4
+      w = WARN_SIMILAR
+    }
+  } else if (dict == 2u64) {
+    if (sole) { w = WARN_WORD }
+  } else if (dict == 3u64 || dict == 4u64 || dict == 6u64) {
+    w = if (sole) { WARN_NAMES_ALONE } else { WARN_NAMES }
+  }
+  p8(out, 61u64, w)
+  // START_UPPER, else ALL_UPPER with a letter that lower-cases differently
+  var up = 0u64
+  var lo = 0u64
+  var changes = false
+  for (q in i until j +% 1u64) {
+    if (q >= MAXN) { break }
+    val c = su(ws, q)
+    if (isUpper(c)) { up = up +% 1u64 }
+    if (isLower(c)) { lo = lo +% 1u64 }
+    if (suL(ws, q) != c || c == DOTTED_I) { changes = true }
+  }
+  if (up == 1u64 && j > i && isUpper(su(ws, i))) {
+    pushSug(out, SUG_CAPITALIZATION)
+  } else if (lo == 0u64 && changes) {
+    pushSug(out, SUG_ALL_UPPER)
+  }
+  if (rev && j -% i +% 1u64 >= 4u64) { pushSug(out, SUG_REVERSED) }
+  if (l33t) { pushSug(out, SUG_L33T) }
+}
+
+// get_feedback
+fun writeFeedback(ws: &Bytes, out: &mut Bytes, n: U64, score: U64) {
+  p8(out, 61u64, WARN_NONE)
+  p8(out, 62u64, 0u64)
+  val ns = hdr(ws, H_NSEQ)
+  if (ns == 0u64) {
+    pushSug(out, SUG_FEW_WORDS)
+    pushSug(out, SUG_NO_NEED_SYMBOLS)
+    return
+  }
+  if (score > 2u64) { return }
+  // the longest match (the first of the longest)
+  var best = 0u64
+  var bestLen = 0u64
+  for (x in 0u64 until ns) {
+    if (x >= MAXN) { break }
+    val (kind, i, j, g, m) = seqEntry(ws, n, x)
+    val len = j -% i +% 1u64
+    if (x == 0u64 || len > bestLen) { best = x; bestLen = len }
+  }
+  val (kind, i, j, g, m) = seqEntry(ws, n, best)
+  pushSug(out, SUG_ADD_WORD)
+  val sole = ns == 1u64
+  if (kind == K_DICT) {
+    dictFeedback(ws, out, m, sole)
+  } else if (kind == K_SPATIAL) {
+    p8(out, 61u64, if (g32(ws, mAt(m) +% M_A) == 1u64) { WARN_STRAIGHT_ROWS } else { WARN_SHORT_KEYBOARD })
+    pushSug(out, SUG_LONGER_KEYBOARD)
+  } else if (kind == K_REPEAT) {
+    val r = g32(ws, mAt(m) +% M_A)
+    val blen = g16(ws, W_REP +% 16u64 *% (r & 0x3ffu64) +% R_BLEN)
+    p8(out, 61u64, if (blen == 1u64) { WARN_REPEAT_ONE } else { WARN_REPEAT_MANY })
+    pushSug(out, SUG_AVOID_REPEATS)
+  } else if (kind == K_SEQ) {
+    p8(out, 61u64, WARN_SEQUENCES)
+    pushSug(out, SUG_AVOID_SEQUENCES)
+  } else if (kind == K_REGEX) {
+    p8(out, 61u64, WARN_RECENT_YEARS)
+    pushSug(out, SUG_AVOID_RECENT_YEARS)
+    pushSug(out, SUG_AVOID_YEARS)
+  } else if (kind == K_DATE) {
+    p8(out, 61u64, WARN_DATES)
+    pushSug(out, SUG_AVOID_DATES)
+  }
+}
+
+// l33t table s as 20 nibbles at `at` + 40
+fun writeTable(ws: &Bytes, out: &mut Bytes, at: U64, s: U64) {
+  val lo = g64(ws, W_SUB +% 16u64 *% (s & 0x3ffu64))
+  val hi = g64(ws, W_SUB +% 16u64 *% (s & 0x3ffu64) +% 8u64)
+  for (b in 0u64 until 10u64) {
+    val l0 = subGet(lo, hi, 2u64 *% b)
+    val l1 = subGet(lo, hi, 2u64 *% b +% 1u64)
+    p8(out, at +% 40u64 +% b, (if (l0 <= 12u64) { l0 } else { 0u64 }) | ((if (l1 <= 12u64) { l1 } else { 0u64 }) << 4))
+  }
+}
+
+fun writeSequence(ws: &Bytes, out: &mut Bytes, n: U64) {
+  val ns = hdr(ws, H_NSEQ)
+  p32(out, 80u64, ns)
+  for (x in 0u64 until ns) {
+    if (x >= MAXN) { break }
+    val at = OUT_HDR +% OUT_ENTRY *% x
+    for (b in 0u64 until 8u64) { p64(out, at +% 8u64 *% b, 0u64) }
+    val (kind, i, j, g, m) = seqEntry(ws, n, x)
+    p8(out, at, kind)
+    p16(out, at +% 4u64, i)
+    p16(out, at +% 6u64, j)
+    p64(out, at +% 8u64, g)
+    if (kind != K_BRUTE) {
+      val ma = mAt(m)
+      val flags = g8(ws, ma +% M_FLAGS)
+      p8(out, at +% 1u64, g8(ws, ma +% M_SUBK))
+      p8(out, at +% 2u64, flags)
+      if (kind == K_REPEAT) {
+        val ra = W_REP +% 16u64 *% (g32(ws, ma +% M_A) & 0x3ffu64)
+        val child = g16(ws, ra +% R_CHILD)
+        p32(out, at +% 16u64, g16(ws, ra +% R_BLEN))
+        p32(out, at +% 20u64, g16(ws, ra +% R_COUNT))
+        p64(out, at +% 24u64, g64(ws, W_TASK +% 16u64 *% (child & 0x3ffu64) +% T_G))
+      } else if (kind == K_DATE) {
+        val b = g32(ws, ma +% M_B)
+        p32(out, at +% 16u64, g32(ws, ma +% M_A))
+        p32(out, at +% 20u64, b & 0xffffu64)
+        p64(out, at +% 24u64, b >> 16)
+      } else {
+        p32(out, at +% 16u64, g32(ws, ma +% M_A))
+        if (kind == K_SPATIAL) { p32(out, at +% 20u64, g32(ws, ma +% M_B)) }
+      }
+      if (kind == K_DICT) {
+        val l33t = (flags & F_L33T) != 0u64
+        val s = g32(ws, ma +% M_B)
+        p64(out, at +% 24u64, upperVariations(ws, i, j))
+        if (l33t) {
+          val lo = g64(ws, W_SUB +% 16u64 *% (s & 0x3ffu64))
+          val hi = g64(ws, W_SUB +% 16u64 *% (s & 0x3ffu64) +% 8u64)
+          p64(out, at +% 32u64, l33tVariations(ws, i, j, lo, hi))
+          writeTable(ws, out, at, s)
+        } else {
+          p64(out, at +% 32u64, SF_ONE)
+        }
+      }
+    }
+  }
+}
+
+// The whole result for the analysed password (n units, guesses g)
+fun writeResult(ws: &Bytes, out: &mut Bytes, n: U64, g: U64, truncated: Bool) {
+  for (b in 0u64 until 16u64) { p64(out, 8u64 *% b, 0u64) }
+  p32(out, 4u64, n)
+  p64(out, 8u64, g)
+  p64(out, 16u64, sfLog10(g))
+  writeTimes(out, g)
+  val score = scoreOf(g)
+  p8(out, 60u64, score)
+  p8(out, 63u64, if (truncated) { 1u64 } else { 0u64 })
+  writeFeedback(ws, out, n, score)
+  writeSequence(ws, out, n)
+}
+
+// Laws -------------------------------------------------------------------------------------
+
+// the score never decreases as the guesses grow (for non-negative doubles, bits order = value)
+law score_monotone(a: U64, b: U64): !(a <= b && b <= SF_INF) || scoreOf(a) <= scoreOf(b)
+  proof by bv
+
+// and is 0..4
+law score_range(a: U64): scoreOf(a) <= 4u64
+  proof by bv

@@ -1,0 +1,163 @@
+package passwd
+
+// Builds the dictionary trie (dict.clvr's format) from the frequency lists as text, so a page
+// downloads the lists (dist/clever_passwd_lists.txt: zxcvbn's six lists, one word a line in rank
+// order, a blank line between lists; 387 KB gzipped, as zxcvbn's own data) and builds the trie
+// once (~1.4 MB) instead of downloading it (843 KB gzipped). The result is byte for byte the
+// trie of tools/gen.mjs (tests/run.sh compares them).
+//
+// Workspace: a first-child / next-sibling trie (12 bytes a node: first child, next sibling,
+// label | dictionary << 8 | rank << 16) and a breadth-first queue (4 bytes a node). Sibling
+// lists are kept in label order, so the queue order is gen.mjs's numbering.
+
+const B_NODE: U64 = 12u64
+const B_MAXNODES: U64 = 0x3ffffu64     // node indices are 18 bits
+const B_MAXWORD: U64 = 32u64
+const B_MAXRANK: U64 = 32767u64
+
+// nodes a text of len bytes can need: one per letter, and the root
+inline fun buildNodes(len: U64): U64 = if (len >= B_MAXNODES) { B_MAXNODES } else { len +% 1u64 }
+
+// workspace bytes to build from a text of len bytes, and the most bytes of the trie
+fun buildWsSize(len: U64): U64 = buildNodes(len) *% (B_NODE +% 4u64) +% 256u64
+fun buildOutBound(len: U64): U64 = DICT_HDR +% 4u64 *% (buildNodes(len) +% 1u64) +% 2u64 *% buildNodes(len) +% 4u64
+
+inline fun bFirst(ws: &Bytes, v: U64): U64 = g32(ws, 256u64 +% B_NODE *% (v & 0x3ffffu64))
+inline fun bNext(ws: &Bytes, v: U64): U64 = g32(ws, 256u64 +% B_NODE *% (v & 0x3ffffu64) +% 4u64)
+inline fun bInfo(ws: &Bytes, v: U64): U64 = g32(ws, 256u64 +% B_NODE *% (v & 0x3ffffu64) +% 8u64)
+inline fun bSetFirst(ws: &mut Bytes, v: U64, x: U64) { p32(ws, 256u64 +% B_NODE *% (v & 0x3ffffu64), x) }
+inline fun bSetNext(ws: &mut Bytes, v: U64, x: U64) { p32(ws, 256u64 +% B_NODE *% (v & 0x3ffffu64) +% 4u64, x) }
+inline fun bSetInfo(ws: &mut Bytes, v: U64, x: U64) { p32(ws, 256u64 +% B_NODE *% (v & 0x3ffffu64) +% 8u64, x) }
+
+// The child of v with label lab, created in label order when missing (count: nodes so far).
+// (child, count), child 0 when the workspace is full.
+fun bChild(ws: &mut Bytes, v: U64, lab: U64, count: U64, cap: U64): (U64, U64) {
+  var prev = 0u64
+  var c = bFirst(ws, v)
+  for (it in 0u64 until 64u64) {
+    if (c == 0u64) { break }
+    val l = bInfo(ws, c) & 255u64
+    if (l == lab) { return (c, count) }
+    if (l > lab) { break }
+    prev = c
+    c = bNext(ws, c)
+  }
+  if (count >= cap) { return (0u64, count) }
+  val nw = count
+  bSetFirst(ws, nw, 0u64)
+  bSetNext(ws, nw, c)
+  bSetInfo(ws, nw, lab)
+  if (prev == 0u64) { bSetFirst(ws, v, nw) } else { bSetNext(ws, prev, nw) }
+  (nw, count +% 1u64)
+}
+
+// The trie of text src into out: its size, or 2^63 | ERR_DICT (a malformed text: a byte outside
+// 0x21..0x7e in a word, a word over 32 letters, a list over 32,767 words or past the sixth, a
+// word twice, over 2^18 trie nodes) or 2^63 | ERR_WS / ERR_OUT.
+fun buildDict(out: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 {
+  val e = 0x8000000000000000u64
+  val cap = buildNodes(src.len)
+  if (ws.len < buildWsSize(src.len)) { return e | ERR_WS }
+  if (out.len < buildOutBound(src.len)) { return e | ERR_OUT }
+  // the alphabet: ws[0..128) marks the bytes in use, then holds their labels
+  for (b in 0u64 until 128u64) { p8(ws, b, 0u64) }
+  for (x in 0u64 until src.len) {
+    val c = g8(src, x)
+    if (c != 10u64) {
+      if (c < 0x21u64 || c > 0x7eu64) { return e | ERR_DICT }
+      p8(ws, c, 1u64)
+    }
+  }
+  var lab = 0u64
+  for (b in 0u64 until 128u64) {
+    if (g8(ws, b) != 0u64) { lab = lab +% 1u64; p8(ws, b, lab) }
+  }
+  if (lab > 63u64) { return e | ERR_DICT }
+  // insert
+  bSetFirst(ws, 0u64, 0u64)
+  bSetNext(ws, 0u64, 0u64)
+  bSetInfo(ws, 0u64, 0u64)
+  var count = 1u64
+  var dict = 1u64
+  var rank = 0u64
+  var v = 0u64
+  var wl = 0u64
+  var maxLen = 0u64
+  var words = 0u64
+  for (x in 0u64 until src.len +% 1u64) {
+    val c = if (x < src.len) { g8(src, x) } else { 10u64 }
+    if (c == 10u64) {
+      if (wl == 0u64) {
+        // a blank line: the next list (none after the end)
+        if (x < src.len && x > 0u64) { dict = dict +% 1u64; rank = 0u64 }
+      } else {
+        rank = rank +% 1u64
+        val info = bInfo(ws, v)
+        if (dict > 6u64 || rank > B_MAXRANK || ((info >> 8) & 255u64) != 0u64) { return e | ERR_DICT }
+        bSetInfo(ws, v, (info & 255u64) | (dict << 8) | (rank << 16))
+        if (wl > maxLen) { maxLen = wl }
+        words = words +% 1u64
+      }
+      v = 0u64
+      wl = 0u64
+    } else {
+      wl = wl +% 1u64
+      if (wl > B_MAXWORD) { return e | ERR_DICT }
+      val (ch, cnt) = bChild(ws, v, g8(ws, c & 127u64), count, cap)
+      if (ch == 0u64) { return e | ERR_DICT }    // over 2^18 nodes
+      v = ch
+      count = cnt
+    }
+  }
+  bfsLayout(out, ws, count, maxLen, words)
+}
+
+// Numbers the nodes breadth first (the queue at ws[256 + 12 cap ..]) and writes the trie
+inline fun qAt(cap: U64, p: U64): U64 = 256u64 +% B_NODE *% cap +% 4u64 *% (p & 0x3ffffu64)
+
+fun bfsLayout(out: &mut Bytes, ws: &mut Bytes, n: U64, maxLen: U64, words: U64): U64 {
+  val cap = n
+  val rOff = DICT_HDR +% 4u64 *% (n +% 1u64)
+  val total = rOff +% 2u64 *% n +% (if ((2u64 *% n) % 4u64 != 0u64) { 2u64 } else { 0u64 })
+  for (b in 0u64 until DICT_HDR) { p8(out, b, 0u64) }
+  p32(out, 0u64, 0x5643585au64)
+  p32(out, 4u64, 1u64)
+  p32(out, 8u64, n)
+  p32(out, 12u64, DICT_HDR)
+  p32(out, 16u64, rOff)
+  p32(out, 20u64, total)
+  p32(out, 24u64, maxLen)
+  p32(out, 28u64, words)
+  for (b in 0u64 until 128u64) { p8(out, 128u64 +% b, g8(ws, b)) }
+  // the queue lives past the nodes; ws[0..128) still holds the labels
+  p32(ws, qAt(cap, 0u64), 0u64)
+  var qlen = 1u64
+  for (p in 0u64 until n) {
+    if (p >= qlen) { break }
+    val v = g32(ws, qAt(cap, p))
+    val info = bInfo(ws, v)
+    val label = info & 63u64
+    val d = (info >> 8) & 7u64
+    p32(out, DICT_HDR +% 4u64 *% p, (qlen & 0x3ffffu64) | (label << 18) | (d << 24))
+    p16(out, rOff +% 2u64 *% p, (info >> 16) & 0xffffu64)
+    var c = bFirst(ws, v)
+    for (it in 0u64 until 64u64) {
+      if (c == 0u64) { break }
+      if (p == 0u64) { p32(out, 256u64 +% 4u64 *% (bInfo(ws, c) & 63u64), qlen) }
+      p32(ws, qAt(cap, qlen), c)
+      qlen = qlen +% 1u64
+      c = bNext(ws, c)
+    }
+  }
+  p32(out, DICT_HDR +% 4u64 *% n, n)
+  if (total > rOff +% 2u64 *% n) { p16(out, rOff +% 2u64 *% n, 0u64) }
+  total
+}
+
+// Laws -------------------------------------------------------------------------------------
+
+// the workspace holds the nodes and the queue, the output the trie, for every text size
+law build_sizes(len: U64): !(len < B_MAXNODES) ||
+    (buildWsSize(len) == (len + 1u64) * 16u64 + 256u64 && buildOutBound(len) >= DICT_HDR + 4u64 * (len + 2u64) + 2u64 * (len + 1u64)) &&
+    buildWsSize(len) <= B_MAXNODES * 16u64 + 256u64
+  proof by bv

@@ -1,0 +1,13 @@
+# Laws that are tested, not proven (tests/run.sh runs `clever test` on each file; README.md,
+# "Proofs"). All six are closed claims about the soft-float routines (src/sf.clvr) on finite
+# input sets: `clever test` evaluates each exactly once, so the check is complete, but `proof by
+# decide` must evaluate the soft-float multiply/divide inside the Lean kernel, which did not
+# finish in 15 minutes (docs/COMPILER_ISSUES.md, issue 5). tests/c/sfcheck.c also compares the
+# soft-float routines with hardware doubles on 3,000,000 operand pairs.
+# FILE LAW
+src/sf.clvr from_u64_exact
+src/sf.clvr round_ties_up
+src/guess.clvr brute_above_floor
+src/guess.clvr nck_pascal
+src/guess.clvr fact_table
+src/guess.clvr pow10_table

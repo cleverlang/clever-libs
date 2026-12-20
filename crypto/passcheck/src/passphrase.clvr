@@ -1,0 +1,121 @@
+package passwd
+
+// Passphrases over the EFF dice word lists (list 0: the large list, 7,776 words; list 1: short
+// list 1, 1,296 words), from random bytes the caller supplies (crypto.getRandomValues): each
+// word is a 16-bit draw r, accepted when r < LIMIT (the largest multiple of the list size not
+// above 2^16) and mapped to r % size, so every word is equally likely (laws below); rejected
+// draws take the next two bytes. A final digit, when asked for, is a byte below 250, mod 10.
+
+const EFFL_N: U64 = 7776u64
+const EFFS_N: U64 = 1296u64
+const EFFL_LIMIT: U64 = 62208u64   // 8 * 7776
+const EFFS_LIMIT: U64 = 64800u64   // 50 * 1296
+const DIGIT_LIMIT: U64 = 250u64    // 25 * 10
+
+const PP_CAPS: U64 = 1u64          // flags: capitalise each word
+const PP_DIGIT: U64 = 2u64         // add a digit at the end (after the separator)
+const PP_MAXWORDS: U64 = 64u64
+
+inline fun listSize(list: U64): U64 = if (list == 0u64) { EFFL_N } else { EFFS_N }
+inline fun listLimit(list: U64): U64 = if (list == 0u64) { EFFL_LIMIT } else { EFFS_LIMIT }
+
+// the rejection rule: a draw r (16 bits) is accepted when r < limit; it picks r % size
+inline fun accept16(r: U64, limit: U64): Bool = r < limit
+inline fun pick(r: U64, size: U64): U64 = if (size == 0u64) { 0u64 } else { r % size }
+
+// the most bytes a passphrase of n words takes (9 letters a word, a 1-byte separator, a digit)
+fun passphraseBound(n: U64): U64 = if (n > PP_MAXWORDS) { 0u64 } else { n *% 10u64 +% 2u64 }
+
+inline fun wordStart(list: U64, w: U64): U64 =
+  if (list == 0u64) { if (w < 7777u64) { EFFL_OFF[w].toU64() } else { 0u64 } }
+  else { if (w < 1297u64) { EFFS_OFF[w].toU64() } else { 0u64 } }
+inline fun wordChar(list: U64, at: U64): U64 =
+  if (list == 0u64) { if (at < EFFL_CHN) { EFFL_CH[at].toU64() } else { 0u64 } }
+  else { if (at < EFFS_CHN) { EFFS_CH[at].toU64() } else { 0u64 } }
+
+// Writes the passphrase of n words from list (0 or 1) to out, the words separated by byte sep
+// (sep >= 256: nothing between them), flags PP_*. The bytes written (ASCII), or 2^63 | error:
+// ERR_RANDOM when rnd runs out (call again with more bytes), ERR_OUT, ERR_ARG.
+fun passphrase(out: &mut Bytes, rnd: &Bytes, n: U64, list: U64, sep: U64, flags: U64): U64 {
+  val e = 0x8000000000000000u64
+  if (n == 0u64 || n > PP_MAXWORDS || list > 1u64) { return e | ERR_ARG }
+  if (out.len < passphraseBound(n)) { return e | ERR_OUT }
+  val size = listSize(list)
+  val limit = listLimit(list)
+  var rp = 0u64
+  var op = 0u64
+  for (w in 0u64 until n) {
+    // draw until accepted
+    var word = size
+    for (it in 0u64 until 0x8000u64) {
+      if (rp > rnd.len || rnd.len -% rp < 2u64) { break }
+      val r = g16(rnd, rp)
+      rp = rp +% 2u64
+      if (accept16(r, limit)) { word = pick(r, size); break }
+    }
+    if (word >= size) { return e | ERR_RANDOM }
+    if (w > 0u64 && sep < 256u64) { p8(out, op, sep); op = op +% 1u64 }
+    val a = wordStart(list, word)
+    val b = wordStart(list, word +% 1u64)
+    for (at in a until b) {
+      if (at >= a +% 16u64) { break }
+      var c = wordChar(list, at)
+      if (at == a && (flags & PP_CAPS) != 0u64 && c >= 97u64 && c <= 122u64) { c = c -% 32u64 }
+      p8(out, op, c)
+      op = op +% 1u64
+    }
+  }
+  if ((flags & PP_DIGIT) != 0u64) {
+    var digit = 10u64
+    for (it in 0u64 until 0x10000u64) {
+      if (rp >= rnd.len) { break }
+      val r = g8(rnd, rp)
+      rp = rp +% 1u64
+      if (r < DIGIT_LIMIT) { digit = r % 10u64; break }
+    }
+    if (digit >= 10u64) { return e | ERR_RANDOM }
+    if (sep < 256u64) { p8(out, op, sep); op = op +% 1u64 }
+    p8(out, op, 48u64 +% digit)
+    op = op +% 1u64
+  }
+  op
+}
+
+// Laws: no modulo bias ----------------------------------------------------------------------
+//
+// For each list, the accepted draws [0, LIMIT) map onto the words as q * size + word <-> (q,
+// word) with q < LIMIT / size: every word has exactly LIMIT / size accepted draws (8 for the
+// large list, 50 for the short one), so each is picked with probability exactly 1 / size.
+
+// every accepted draw is a word, and decomposes as q * size + word with q < LIMIT / size
+law large_draw_decomposes(r: U64): !(r < 0x10000u64 && accept16(r, EFFL_LIMIT)) ||
+    (pick(r, EFFL_N) < EFFL_N && r / EFFL_N < 8u64 && (r / EFFL_N) * EFFL_N + pick(r, EFFL_N) == r)
+  proof by bv
+
+// and every (q, word) is the accepted draw q * size + word: the map is a bijection
+law large_draw_onto(q: U64, w: U64): !(q < 8u64 && w < EFFL_N) ||
+    (accept16(q * EFFL_N + w, EFFL_LIMIT) && pick(q * EFFL_N + w, EFFL_N) == w)
+  proof by bv
+
+law short_draw_decomposes(r: U64): !(r < 0x10000u64 && accept16(r, EFFS_LIMIT)) ||
+    (pick(r, EFFS_N) < EFFS_N && r / EFFS_N < 50u64 && (r / EFFS_N) * EFFS_N + pick(r, EFFS_N) == r)
+  proof by bv
+
+law short_draw_onto(q: U64, w: U64): !(q < 50u64 && w < EFFS_N) ||
+    (accept16(q * EFFS_N + w, EFFS_LIMIT) && pick(q * EFFS_N + w, EFFS_N) == w)
+  proof by bv
+
+law digit_draw_onto(q: U64, w: U64): !(q < 25u64 && w < 10u64) || (q * 10u64 + w < DIGIT_LIMIT && (q * 10u64 + w) % 10u64 == w)
+  proof by bv
+
+// the limits are the largest multiples that fit in the draw: one more list's worth would not
+law limits_maximal(): EFFL_LIMIT % EFFL_N == 0u64 && EFFL_LIMIT + EFFL_N > 0x10000u64 && EFFL_LIMIT <= 0x10000u64 &&
+    EFFS_LIMIT % EFFS_N == 0u64 && EFFS_LIMIT + EFFS_N > 0x10000u64 && EFFS_LIMIT <= 0x10000u64 &&
+    DIGIT_LIMIT % 10u64 == 0u64 && DIGIT_LIMIT + 10u64 > 256u64
+  proof by bv
+
+// the generated tables hold the lists' sizes
+fun effTablesOk(): Bool =
+  EFFL_OFF[0] == 0u16 && EFFS_OFF[0] == 0u16 && EFFL_OFF[7776].toU64() == EFFL_CHN && EFFS_OFF[1296].toU64() == EFFS_CHN
+law eff_tables(): effTablesOk()
+  proof by decide

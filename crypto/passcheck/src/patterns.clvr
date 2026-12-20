@@ -1,0 +1,455 @@
+package passwd
+
+// zxcvbn's other matchers over the string being analysed (n units): spatial_match,
+// sequence_match, regex_match (recent_year), date_match, and the search half of repeat_match
+// (the bases' estimates come from their own analyses, search.clvr).
+
+// spatial ---------------------------------------------------------------------------------
+
+// SHIFTED_RX = /[~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:"ZXCVBNM<>?]/ as a bitmask over 0..127
+const SHIFTED_LO: U64 = 0xd4000f7e00000000u64   // ! " # $ % & ( ) * + : < > ?
+const SHIFTED_HI: U64 = 0x78000000c7ffffffu64   // @ A..Z ^ _ { | } ~
+
+fun isShifted(c: U64): Bool {
+  if (c >= 128u64) { return false }
+  if (c < 64u64) { ((SHIFTED_LO >> c) & 1u64) == 1u64 } else { ((SHIFTED_HI >> (c -% 64u64)) & 1u64) == 1u64 }
+}
+
+// the index of c in adjacency entry e (unshifted 0, shifted 1), or 2
+inline fun adjIndex(e: U64, c: U64, graph: U64): U64 {
+  if (e == 0u64) { return 2u64 }
+  if ((e & 255u64) == c) { return 0u64 }
+  if (graph < 2u64 && (e >> 8) == c) { return 1u64 }
+  2u64
+}
+
+// The direction from key prev to key cur on the graph (and whether cur is shifted), or none:
+// (dir, idx) with dir = 255 for none.
+fun adjacent(graph: U64, prev: U64, cur: U64): (U64, U64) {
+  if (prev < 33u64 || prev > 126u64 || cur < 33u64 || cur > 126u64) { return (255u64, 0u64) }
+  val base = (graph & 3u64) *% 94u64 +% (prev -% 33u64)
+  if (base >= 376u64) { return (255u64, 0u64) }
+  val deg = ADJN[base].toU64()
+  var dir = 255u64
+  var idx = 0u64
+  for (dd in 0u64 until 8u64) {
+    if (dd >= deg) { break }
+    val e = ADJ[base *% 8u64 +% dd].toU64()
+    val ix = adjIndex(e, cur, graph)
+    if (ix < 2u64) { dir = dd; idx = ix; break }
+  }
+  (dir, idx)
+}
+
+fun spatialGraph(ws: &mut Bytes, n: U64, graph: U64) {
+  var i = 0u64
+  for (it in 0u64 until MAXN) {
+    if (i +% 1u64 >= n) { break }
+    var j = i +% 1u64
+    var last = 256u64
+    var turns = 0u64
+    var shifted = if (graph < 2u64 && isShifted(su(ws, i))) { 1u64 } else { 0u64 }
+    for (it2 in 0u64 until MAXN +% 1u64) {
+      var found = false
+      if (j < n) {
+        val (dir, ix) = adjacent(graph, su(ws, j -% 1u64), su(ws, j))
+        if (dir != 255u64) {
+          found = true
+          if (ix == 1u64) { shifted = shifted +% 1u64 }
+          if (last != dir) { turns = turns +% 1u64; last = dir }
+        }
+      }
+      if (found) {
+        j = j +% 1u64
+      } else {
+        if (j -% i > 2u64) {
+          val g = spatialGuesses(n, graph, j -% i, turns, shifted)
+          addMatch(ws, i, j -% 1u64, K_SPATIAL, graph, 0u64, turns, shifted, g)
+        }
+        break
+      }
+    }
+    i = j
+  }
+}
+
+fun spatialPass(ws: &mut Bytes, n: U64) {
+  for (graph in 0u64 until 4u64) { spatialGraph(ws, n, graph) }
+}
+
+// repeat (search) -------------------------------------------------------------------------
+
+// '.' in JavaScript: any unit but the line terminators
+inline fun isLineTerm(c: U64): Bool = c == 10u64 || c == 13u64 || c == 0x2028u64 || c == 0x2029u64
+
+// [a, a + len) == [b, b + len) in the string being analysed
+fun unitsEq(ws: &Bytes, a: U64, b: U64, len: U64): Bool {
+  var eq = true
+  for (t in 0u64 until len) {
+    if (t >= MAXN) { break }
+    if (su(ws, a +% t) != su(ws, b +% t)) { eq = false; break }
+  }
+  eq
+}
+
+// how many further copies of [s, s + l) follow it (at least as many as fit)
+fun copies(ws: &Bytes, n: U64, s: U64, l: U64): U64 {
+  var k = 0u64
+  var at = s +% l
+  for (it in 0u64 until MAXN) {
+    if (l == 0u64 || at > n || n -% at < l) { break }
+    if (!unitsEq(ws, s, at, l)) { break }
+    k = k +% 1u64
+    at = at +% l
+  }
+  k
+}
+
+// the longest group length starting at s that may be repeated (no line terminator in it)
+fun groupMax(ws: &Bytes, n: U64, s: U64): U64 {
+  var g = 0u64
+  for (q in s until n) {
+    if (q >= MAXN) { break }
+    if (isLineTerm(su(ws, q))) { break }
+    g = g +% 1u64
+  }
+  val half = (n -% s) / 2u64
+  if (g < half) { g } else { half }
+}
+
+// The repeat matches of task t (string [off, off + n) of the password): /(.+)\1+/g and
+// /(.+?)\1+/g as repeat_match runs them, appending repeat records and child tasks.
+fun repeatSearch(ws: &mut Bytes, t: U64, n: U64, off: U64) {
+  val rep0 = hdr(ws, H_NR)
+  var nrep = 0u64
+  var last = 0u64
+  for (it in 0u64 until MAXN) {
+    if (last >= n) { break }
+    // the leftmost start with a repeat
+    var s = n
+    var gl = 0u64
+    var ll = 0u64
+    for (p in last until n) {
+      val gm = groupMax(ws, n, p)
+      var big = 0u64
+      for (k in 0u64 until gm) {
+        val l = gm -% k
+        if (su(ws, p) == su(ws, p +% l) && unitsEq(ws, p, p +% l, l)) { big = l; break }
+      }
+      if (big != 0u64) {
+        var small = 0u64
+        for (l in 1u64 until big +% 1u64) {
+          if (su(ws, p) == su(ws, p +% l) && unitsEq(ws, p, p +% l, l)) { small = l; break }
+        }
+        s = p
+        gl = big
+        ll = small
+        break
+      }
+    }
+    if (s >= n || gl == 0u64 || ll == 0u64) { break }
+    val glen = gl *% (1u64 +% copies(ws, n, s, gl))
+    val llen = ll *% (1u64 +% copies(ws, n, s, ll))
+    var len = llen
+    var base = ll
+    if (glen > llen) {
+      // /^(.+?)\1+$/ on the greedy match: its shortest period that divides it
+      len = glen
+      base = glen
+      for (l in 1u64 until glen) {
+        if (glen % l == 0u64 && unitsEq(ws, s, s +% l, glen -% l)) { base = l; break }
+      }
+    }
+    val nr = hdr(ws, H_NR)
+    val nt = hdr(ws, H_NT)
+    if (nr >= MAXR || nt >= MAXT || base >= len) {
+      setHdr(ws, H_FULL, 1u64)
+      break
+    }
+    val ra = W_REP +% 16u64 *% nr
+    p16(ws, ra +% R_I, s)
+    p16(ws, ra +% R_J, s +% len -% 1u64)
+    p16(ws, ra +% R_CHILD, nt)
+    p16(ws, ra +% R_BLEN, base)
+    p16(ws, ra +% R_COUNT, if (base == 0u64) { 0u64 } else { len / base })
+    setHdr(ws, H_NR, nr +% 1u64)
+    val ta = W_TASK +% 16u64 *% nt
+    p16(ws, ta +% T_OFF, off +% s)
+    p16(ws, ta +% T_LEN, base)
+    p16(ws, ta +% T_REP0, 0u64)
+    p16(ws, ta +% T_NREP, 0u64)
+    p64(ws, ta +% T_G, 0u64)
+    setHdr(ws, H_NT, nt +% 1u64)
+    nrep = nrep +% 1u64
+    last = s +% len
+  }
+  val ta = W_TASK +% 16u64 *% (t & 0x3ffu64)
+  p16(ws, ta +% T_REP0, rep0)
+  p16(ws, ta +% T_NREP, nrep)
+}
+
+// The repeat matches of task t, with their bases' estimates (their tasks come later in the
+// task list, so they are analysed first)
+fun repeatPass(ws: &mut Bytes, n: U64, t: U64) {
+  val ta = W_TASK +% 16u64 *% (t & 0x3ffu64)
+  val rep0 = g16(ws, ta +% T_REP0)
+  val nrep = g16(ws, ta +% T_NREP)
+  for (r in rep0 until rep0 +% nrep) {
+    if (r >= MAXR) { break }
+    val ra = W_REP +% 16u64 *% r
+    val i = g16(ws, ra +% R_I)
+    val j = g16(ws, ra +% R_J)
+    val child = g16(ws, ra +% R_CHILD)
+    val count = g16(ws, ra +% R_COUNT)
+    val bg = g64(ws, W_TASK +% 16u64 *% (child & 0x3ffu64) +% T_G)
+    addMatch(ws, i, j, K_REPEAT, 0u64, 0u64, r, 0u64, repeatGuesses(n, j -% i +% 1u64, bg, count))
+  }
+}
+
+// sequence --------------------------------------------------------------------------------
+
+// a delta as 2 |d| + (d < 0)
+inline fun deltaOf(a: U64, b: U64): U64 = if (b >= a) { 2u64 *% (b -% a) } else { 2u64 *% (a -% b) +% 1u64 }
+
+fun seqUpdate(ws: &mut Bytes, n: U64, i: U64, j: U64, delta: U64) {
+  val ad = delta >> 1
+  if (j > i +% 1u64 || ad == 1u64) {
+    if (ad > 0u64 && ad <= 5u64) {
+      var lower = true
+      var upper = true
+      var digits = true
+      for (q in i until j +% 1u64) {
+        if (q >= MAXN) { break }
+        val c = su(ws, q)
+        if (!isLower(c)) { lower = false }
+        if (!isUpper(c)) { upper = false }
+        if (!isDigit(c)) { digits = false }
+      }
+      val name = if (lower) { 0u64 } else if (upper) { 1u64 } else if (digits) { 2u64 } else { 3u64 }
+      val space = if (digits) { 10u64 } else { 26u64 }
+      val asc = (delta & 1u64) == 0u64
+      addMatch(ws, i, j, K_SEQ, name, if (asc) { F_ASC } else { 0u64 }, space, 0u64,
+        sequenceGuesses(n, su(ws, i), asc, j -% i +% 1u64))
+    }
+  }
+}
+
+fun sequencePass(ws: &mut Bytes, n: U64) {
+  if (n < 2u64) { return }
+  var i = 0u64
+  var last = deltaOf(su(ws, 0u64), su(ws, 1u64))
+  for (k in 1u64 until n) {
+    if (k >= MAXN) { break }
+    val delta = deltaOf(su(ws, k -% 1u64), su(ws, k))
+    if (delta != last) {
+      val j = k -% 1u64
+      seqUpdate(ws, n, i, j, last)
+      i = j
+      last = delta
+    }
+  }
+  seqUpdate(ws, n, i, n -% 1u64, last)
+}
+
+// regex: recent_year = /19\d\d|200\d|201\d/g --------------------------------------------
+
+fun regexPass(ws: &mut Bytes, n: U64, ref: U64) {
+  var p = 0u64
+  for (it in 0u64 until MAXN) {
+    if (p +% 4u64 > n) { break }
+    val c0 = su(ws, p)
+    val c1 = su(ws, p +% 1u64)
+    val c2 = su(ws, p +% 2u64)
+    val c3 = su(ws, p +% 3u64)
+    val hit = (c0 == 49u64 && c1 == 57u64 && isDigit(c2) && isDigit(c3)) ||
+      (c0 == 50u64 && c1 == 48u64 && (c2 == 48u64 || c2 == 49u64) && isDigit(c3))
+    if (hit) {
+      val year = (c0 -% 48u64) *% 1000u64 +% (c1 -% 48u64) *% 100u64 +% (c2 -% 48u64) *% 10u64 +% (c3 -% 48u64)
+      addMatch(ws, p, p +% 3u64, K_REGEX, 0u64, 0u64, year, 0u64, yearGuesses(n, year, ref))
+      p = p +% 4u64
+    } else {
+      p = p +% 1u64
+    }
+  }
+}
+
+// date ------------------------------------------------------------------------------------
+
+const DATE_MIN_YEAR: U64 = 1000u64
+const DATE_MAX_YEAR: U64 = 2050u64
+
+// map_ints_to_dm: (day, month) from (a, b) or (b, a), or none (0)
+fun intsToDm(a: U64, b: U64): U64 =
+  if (a >= 1u64 && a <= 31u64 && b >= 1u64 && b <= 12u64) { a | (b << 8) }
+  else if (b >= 1u64 && b <= 31u64 && a >= 1u64 && a <= 12u64) { b | (a << 8) }
+  else { 0u64 }
+
+inline fun twoToFour(y: U64): U64 = if (y > 99u64) { y } else if (y > 50u64) { y +% 1900u64 } else { y +% 2000u64 }
+inline fun b2u(x: Bool): U64 = if (x) { 1u64 } else { 0u64 }
+inline fun outOfRange(x: U64): Bool = (x > 99u64 && x < DATE_MIN_YEAR) || x > DATE_MAX_YEAR
+inline fun isYear(x: U64): Bool = x >= DATE_MIN_YEAR && x <= DATE_MAX_YEAR
+inline fun withYear(dm: U64, y: U64): U64 = if (dm != 0u64) { dm | (y << 16) } else { 0u64 }
+
+// map_ints_to_dmy: day | month << 8 | year << 16, or 0 for none
+fun intsToDmy(a: U64, b: U64, c: U64): U64 {
+  val o31 = b2u(a > 31u64) +% b2u(b > 31u64) +% b2u(c > 31u64)
+  val o12 = b2u(a > 12u64) +% b2u(b > 12u64) +% b2u(c > 12u64)
+  val u1 = b2u(a == 0u64) +% b2u(b == 0u64) +% b2u(c == 0u64)
+  val dm1 = intsToDm(a, b)
+  val dm2 = intsToDm(b, c)
+  if (b > 31u64 || b == 0u64 || outOfRange(a) || outOfRange(b) || outOfRange(c) || o31 >= 2u64 || o12 == 3u64 || u1 >= 2u64) { 0u64 }
+  else if (isYear(c)) { withYear(dm1, c) }          // a four-digit year last
+  else if (isYear(a)) { withYear(dm2, a) }          // then first
+  else if (dm1 != 0u64) { withYear(dm1, twoToFour(c)) }
+  else { withYear(dm2, twoToFour(a)) }
+}
+
+// the integer value of the digits [a, b)
+fun digitsVal(ws: &Bytes, a: U64, b: U64): U64 {
+  var v = 0u64
+  for (q in a until b) {
+    if (q >= MAXN || v > 100000000u64) { break }
+    v = v *% 10u64 +% ((su(ws, q) -% 48u64) & 15u64)
+  }
+  v
+}
+
+// DATE_SPLITS: for token length 4..8, its splits (k, l) packed k | l << 4, two to four of them
+const SPLITS: Array<U8, 20> = [0x21, 0x32, 0, 0, 0x31, 0x32, 0, 0, 0x21, 0x42, 0x54, 0, 0x31, 0x32, 0x54, 0x64, 0x42, 0x64, 0, 0]
+
+inline fun dateDist(year: U64, ref: U64): U64 = if (year >= ref) { year -% ref } else { ref -% year }
+
+fun pushDate(ws: &mut Bytes, i: U64, j: U64, dmy: U64, sep: U64) {
+  val nd = hdr(ws, H_ND)
+  if (nd >= MAXDATE) { setHdr(ws, H_FULL, 1u64); return }
+  val at = W_DATE +% 16u64 *% nd
+  p16(ws, at, i)
+  p16(ws, at +% 2u64, j)
+  p32(ws, at +% 4u64, dmy)
+  p32(ws, at +% 8u64, sep)
+  setHdr(ws, H_ND, nd +% 1u64)
+}
+
+fun allDigits(ws: &Bytes, i: U64, j: U64): Bool {
+  var r = true
+  for (q in i until j +% 1u64) {
+    if (q >= MAXN) { break }
+    if (!isDigit(su(ws, q))) { r = false; break }
+  }
+  r
+}
+
+// [\s/\\_.-]: JavaScript's \s and / \ _ . -
+fun isDateSep(c: U64): Bool =
+  c == 47u64 || c == 92u64 || c == 95u64 || c == 46u64 || c == 45u64 ||
+  (c >= 9u64 && c <= 13u64) || c == 32u64 || c == 0xa0u64 || c == 0x1680u64 ||
+  (c >= 0x2000u64 && c <= 0x200au64) || c == 0x2028u64 || c == 0x2029u64 || c == 0x202fu64 ||
+  c == 0x205fu64 || c == 0x3000u64 || c == 0xfeffu64
+
+fun dateNoSep(ws: &mut Bytes, n: U64, ref: U64) {
+  if (n < 4u64) { return }
+  for (i in 0u64 until n -% 3u64) {
+    for (j in i +% 3u64 until i +% 8u64) {
+      if (j >= n) { break }
+      if (allDigits(ws, i, j)) {
+        val len = j -% i +% 1u64
+        var best = 0u64
+        var bestD = 0u64
+        for (s in 0u64 until 4u64) {
+          val sp = SPLITS[((len -% 4u64) *% 4u64 +% s) % 20u64].toU64()
+          if (sp != 0u64) {
+            val k = sp & 15u64
+            val l = sp >> 4
+            val dmy = intsToDmy(digitsVal(ws, i, i +% k), digitsVal(ws, i +% k, i +% l), digitsVal(ws, i +% l, j +% 1u64))
+            if (dmy != 0u64) {
+              val dist = dateDist(dmy >> 16, ref)
+              if (best == 0u64 || dist < bestD) { best = dmy; bestD = dist }
+            }
+          }
+        }
+        if (best != 0u64) { pushDate(ws, i, j, best, 0u64) }
+      }
+    }
+  }
+}
+
+// ^(\d{1,4})([\s/\\_.-])(\d{1,2})\2(\d{1,4})$ on [i, j]: the separator (0 for no match) and
+// the three numbers
+fun sepParse(ws: &Bytes, i: U64, j: U64): (U64, U64) {
+  var a = i
+  for (t in 0u64 until 5u64) {
+    if (a > j || !isDigit(su(ws, a))) { break }
+    a = a +% 1u64
+  }
+  if (a == i || a -% i > 4u64 || a > j) { return (0u64, 0u64) }
+  val sep = su(ws, a)
+  if (!isDateSep(sep)) { return (0u64, 0u64) }
+  var b = a +% 1u64
+  for (t in 0u64 until 3u64) {
+    if (b > j || !isDigit(su(ws, b))) { break }
+    b = b +% 1u64
+  }
+  if (b == a +% 1u64 || b -% a -% 1u64 > 2u64 || b > j || su(ws, b) != sep) { return (0u64, 0u64) }
+  val c = b +% 1u64
+  if (c > j || j -% c +% 1u64 > 4u64 || !allDigits(ws, c, j)) { return (0u64, 0u64) }
+  val dmy = intsToDmy(digitsVal(ws, i, a), digitsVal(ws, a +% 1u64, b), digitsVal(ws, c, j +% 1u64))
+  (if (dmy != 0u64) { sep | 0x10000u64 } else { 0u64 }, dmy)
+}
+
+fun dateSep(ws: &mut Bytes, n: U64) {
+  if (n < 6u64) { return }
+  for (i in 0u64 until n -% 5u64) {
+    for (j in i +% 5u64 until i +% 10u64) {
+      if (j >= n) { break }
+      val (sep, dmy) = sepParse(ws, i, j)
+      if (sep != 0u64) { pushDate(ws, i, j, dmy, sep) }
+    }
+  }
+}
+
+// date_match: the candidates, then those not inside another candidate
+fun datePass(ws: &mut Bytes, n: U64, ref: U64) {
+  setHdr(ws, H_ND, 0u64)
+  dateNoSep(ws, n, ref)
+  dateSep(ws, n)
+  val nd = hdr(ws, H_ND)
+  for (x in 0u64 until nd) {
+    if (x >= MAXDATE) { break }
+    val at = W_DATE +% 16u64 *% x
+    val i = g16(ws, at)
+    val j = g16(ws, at +% 2u64)
+    var sub = false
+    for (y in 0u64 until nd) {
+      if (y >= MAXDATE) { break }
+      if (y != x) {
+        val bt = W_DATE +% 16u64 *% y
+        if (g16(ws, bt) <= i && g16(ws, bt +% 2u64) >= j) { sub = true; break }
+      }
+    }
+    if (!sub) {
+      val dmy = g32(ws, at +% 4u64)
+      val sep = g32(ws, at +% 8u64)
+      val year = dmy >> 16
+      val g = dateGuesses(n, j -% i +% 1u64, year, sep != 0u64, ref)
+      addMatch(ws, i, j, K_DATE, if (sep != 0u64) { 1u64 } else { 0u64 }, 0u64, year,
+        (dmy & 0xffffu64) | ((sep & 0xffffu64) << 16), g)
+    }
+  }
+}
+
+// Laws -------------------------------------------------------------------------------------
+
+// map_ints_to_dmy only gives dates: a day 1..31, a month 1..12 and a year 1000..2050
+fun dmyOk(a: U64, b: U64, c: U64): Bool {
+  val r = intsToDmy(a, b, c)
+  r == 0u64 || ((r & 255u64) >= 1u64 && (r & 255u64) <= 31u64 && ((r >> 8) & 255u64) >= 1u64 &&
+    ((r >> 8) & 255u64) <= 12u64 && (r >> 16) >= 1000u64 && (r >> 16) <= 2050u64)
+}
+law dmy_valid(a: U64, b: U64, c: U64): !(a < 10000u64 && b < 100u64 && c < 10000u64) || dmyOk(a, b, c)
+  proof by bv
+
+// the sequence deltas: equal deltas are equal differences
+law delta_injective(a: U64, b: U64, c: U64, d: U64):
+    !(a < 0x10000u64 && b < 0x10000u64 && c < 0x10000u64 && d < 0x10000u64 && deltaOf(a, b) == deltaOf(c, d)) ||
+    (b +% c == d +% a)
+  proof by bv

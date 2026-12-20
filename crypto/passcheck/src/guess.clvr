@@ -1,0 +1,245 @@
+package passwd
+
+// Guess estimates per pattern: zxcvbn's scoring.coffee, operation for operation in IEEE
+// doubles (sf.clvr), so each estimate has zxcvbn's bits.
+
+const MIN_YEAR_SPACE: U64 = 20u64
+
+// nCk(n, k) as zxcvbn computes it: r = 1; for d in 1..k { r *= n; r /= d; n -= 1 }
+fun nCk(n0: U64, k: U64): U64 {
+  if (k > n0) { return SF_ZERO }
+  if (k == 0u64) { return SF_ONE }
+  var r = SF_ONE
+  var n = n0
+  for (d in 1u64 until k +% 1u64) {
+    if (d > 512u64) { break }
+    r = sfDiv(sfMul(r, sfFromU64(n)), sfFromU64(d))
+    n = n -% 1u64
+  }
+  r
+}
+
+// Sum of nCk(n, i) for i in 1..p (p >= 1)
+fun nCkSum(n: U64, p: U64): U64 {
+  var v = SF_ZERO
+  for (i in 1u64 until p +% 1u64) {
+    if (i > 512u64) { break }
+    v = sfAdd(v, nCk(n, i))
+  }
+  v
+}
+
+inline fun isUpper(c: U64): Bool = c >= 65u64 && c <= 90u64
+inline fun isLower(c: U64): Bool = c >= 97u64 && c <= 122u64
+inline fun isDigit(c: U64): Bool = c >= 48u64 && c <= 57u64
+
+// uppercase_variations of the token [i, j] of the string being analysed
+fun upperVariations(ws: &Bytes, i: U64, j: U64): U64 {
+  var u = 0u64
+  var l = 0u64
+  for (q in i until j +% 1u64) {
+    if (q >= MAXN) { break }
+    val c = su(ws, q)
+    if (isUpper(c)) { u = u +% 1u64 }
+    if (isLower(c)) { l = l +% 1u64 }
+  }
+  if (u == 0u64) { return SF_ONE }                                   // ALL_LOWER
+  val len = j -% i +% 1u64
+  if (u == 1u64 && len >= 2u64 && (isUpper(su(ws, i)) || isUpper(su(ws, j)))) {
+    return sfFromU64(2u64)                                          // START_UPPER, END_UPPER
+  }
+  if (l == 0u64) { return sfFromU64(2u64) }                          // ALL_UPPER
+  nCkSum(u +% l, if (u < l) { u } else { l })
+}
+
+// l33t ------------------------------------------------------------------------------------
+
+// zxcvbn's L33T_TABLE: 20 substitute chars (index 0..19) for 12 letters (1..12)
+const L33T_CH: Array<U8, 20> = [52, 64, 56, 40, 123, 91, 60, 51, 54, 57, 49, 33, 124, 55, 48, 36, 53, 43, 37, 50]
+//                              4   @   8   (   {    [   <   3   6   9   1   !   |    7   0   $   5   +   %   2
+const LETTER: Array<U8, 13> = [0, 97, 98, 99, 101, 103, 105, 108, 111, 115, 116, 120, 122]
+//                                a   b   c   e    g    i    l    o    s    t    x    z
+// the table: letter L's chars are TAB_CH[TAB_AT[L] .. TAB_AT[L + 1]] (char indices)
+const TAB_AT: Array<U8, 14> = [0, 0, 2, 3, 7, 8, 10, 13, 16, 17, 19, 21, 22, 23]
+const TAB_CH: Array<U8, 23> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 10, 12, 13, 14, 15, 16, 17, 13, 18, 19]
+//                             a:4 @ b:8 c:( { [ < e:3 g:6 9 i:1 ! | l:1 | 7 o:0 s:$ 5 t:+ 7 x:% z:2
+
+// the index of substitute char c, or 20
+fun l33tIndex(c: U64): U64 {
+  if (c >= 128u64) { return 20u64 }
+  var r = 20u64
+  for (k in 0u64 until 20u64) {
+    if (L33T_CH[k].toU64() == c) { r = k; break }
+  }
+  r
+}
+
+// A substitution table packs letter indices 4 bits per char: char k < 16 in lo, k >= 16 in hi.
+inline fun subGet(lo: U64, hi: U64, k: U64): U64 =
+  if (k < 16u64) { (lo >> ((4u64 *% k) & 63u64)) & 15u64 } else { (hi >> ((4u64 *% (k -% 16u64)) & 63u64)) & 15u64 }
+
+// l33t_variations of a match over [i, j] with table (lo, hi): for each substitution in use, S
+// subbed and U unsubbed chars: 2 when either is 0, else sum of nCk(U + S, k), k = 1..min(U, S).
+// (zxcvbn multiplies them in its object's key order; the factors are small integers, so the
+// product is exact in any order.)
+fun l33tVariations(ws: &Bytes, i: U64, j: U64, lo: U64, hi: U64): U64 {
+  var v = SF_ONE
+  for (k in 0u64 until 20u64) {
+    val letter = subGet(lo, hi, k)
+    if (letter != 0u64 && letter <= 12u64) {
+      val ch = L33T_CH[k].toU64()
+      val lc = LETTER[letter].toU64()
+      var s = 0u64
+      var u = 0u64
+      for (q in i until j +% 1u64) {
+        if (q >= MAXN) { break }
+        val c = su(ws, q)
+        val cl = suL(ws, q)
+        if (c == ch) { s = s +% 1u64 }
+        if (cl == lc || (c == DOTTED_I && lc == 105u64)) { u = u +% 1u64 }
+      }
+      if (s != 0u64) {
+        if (u == 0u64) {
+          v = sfMul(v, sfFromU64(2u64))
+        } else {
+          v = sfMul(v, nCkSum(u +% s, if (u < s) { u } else { s }))
+        }
+      }
+    }
+  }
+  v
+}
+
+// estimate_guesses' floor: 1 for a match over the whole string, else 10 (one unit) or 50
+inline fun minGuesses(len: U64, n: U64): U64 =
+  if (len >= n) { SF_ONE } else if (len == 1u64) { sfFromU64(10u64) } else { sfFromU64(50u64) }
+
+// dictionary_guesses with estimate_guesses' floor
+fun dictGuesses(ws: &Bytes, n: U64, i: U64, j: U64, rank: U64, rev: Bool, l33t: Bool, lo: U64, hi: U64): U64 {
+  val up = upperVariations(ws, i, j)
+  val lv = if (l33t) { l33tVariations(ws, i, j, lo, hi) } else { SF_ONE }
+  var g = sfMul(sfMul(sfFromU64(rank), up), lv)
+  if (rev) { g = sfMul(g, sfFromU64(2u64)) }
+  sfMax(g, minGuesses(j -% i +% 1u64, n))
+}
+
+// spatial_guesses: graph 0, 1 (qwerty, dvorak) or 2, 3 (keypads); L units, t turns, sc shifted
+fun spatialGuesses(n: U64, graph: U64, len: U64, t: U64, sc: U64): U64 {
+  val s = sfFromU64(if (graph < 2u64) { KB_STARTS } else { KP_STARTS })
+  var g = SF_ZERO
+  for (i in 2u64 until len +% 1u64) {
+    if (i > MAXN) { break }
+    val pt = if (t < i -% 1u64) { t } else { i -% 1u64 }
+    for (j in 1u64 until pt +% 1u64) {
+      if (j > 256u64) { break }
+      val pw = if (graph < 2u64) { POWKB[j] } else { POWKP[j] }
+      g = sfAdd(g, sfMul(sfMul(nCk(i -% 1u64, j -% 1u64), s), pw))
+    }
+  }
+  if (sc != 0u64) {
+    val u = len -% sc
+    if (u == 0u64 || sc >= len) {
+      g = sfMul(g, sfFromU64(2u64))
+    } else {
+      g = sfMul(g, nCkSum(sc +% u, if (sc < u) { sc } else { u }))
+    }
+  }
+  sfMax(g, minGuesses(len, n))
+}
+
+// sequence_guesses: first unit c, ascending or not, len units
+fun sequenceGuesses(n: U64, c: U64, asc: Bool, len: U64): U64 {
+  var base = 26u64
+  if (c == 97u64 || c == 65u64 || c == 122u64 || c == 90u64 || c == 48u64 || c == 49u64 || c == 57u64) {
+    base = 4u64
+  } else if (isDigit(c)) {
+    base = 10u64
+  }
+  if (!asc) { base = base *% 2u64 }
+  sfMax(sfFromU64(base *% (len & 0xffffu64)), minGuesses(len, n))
+}
+
+inline fun yearSpace(year: U64, ref: U64): U64 {
+  val d = if (year >= ref) { year -% ref } else { ref -% year }
+  if (d < MIN_YEAR_SPACE) { MIN_YEAR_SPACE } else { d }
+}
+
+// regex_guesses for recent_year (4 units)
+fun yearGuesses(n: U64, year: U64, ref: U64): U64 =
+  sfMax(sfFromU64(yearSpace(year & 0xffffu64, ref & 0xffffu64)), minGuesses(4u64, n))
+
+// date_guesses
+fun dateGuesses(n: U64, len: U64, year: U64, sep: Bool, ref: U64): U64 {
+  var g = yearSpace(year & 0xffffu64, ref & 0xffffu64) *% 365u64
+  if (sep) { g = g *% 4u64 }
+  sfMax(sfFromU64(g), minGuesses(len, n))
+}
+
+// repeat_guesses
+fun repeatGuesses(n: U64, len: U64, base: U64, count: U64): U64 =
+  sfMax(sfMul(base, sfFromU64(count)), minGuesses(len, n))
+
+// bruteforce_guesses (and the floor, which never binds: 11 and 51 are above 10 and 50)
+fun bruteGuesses(n: U64, len: U64): U64 {
+  var g = if (len <= 256u64) { POW10[len] } else { SF_INF }
+  if (g >= SF_INF) { g = SF_MAX }
+  g = sfMax(g, sfFromU64(if (len == 1u64) { 11u64 } else { 51u64 }))
+  sfMax(g, minGuesses(len, n))
+}
+
+// Laws -------------------------------------------------------------------------------------
+
+// The l33t table as zxcvbn's L33T_TABLE: every letter's chars are substitute chars, in order
+fun tableOk(): Bool {
+  var ok = TAB_AT[13].toU64() == 23u64
+  for (l in 1u64 until 13u64) { if (TAB_AT[l] > TAB_AT[l + 1u64]) { ok = false } }
+  for (k in 0u64 until 23u64) { if (TAB_CH[k] >= 20u8) { ok = false } }
+  ok
+}
+law l33t_table_shape(): tableOk()
+  proof by decide
+
+// Bruteforce over a span always takes more guesses than the floor of any other match over the
+// same span, so a pattern match there wins the search (zxcvbn's "at minimum one guess bigger")
+fun bruteAboveFloors(): Bool {
+  var ok = true
+  for (len in 1u64 until 257u64) {
+    if (!(bruteGuesses(len + 1u64, len) > minGuesses(len, len + 1u64))) { ok = false }
+  }
+  ok
+}
+law brute_above_floor(): bruteAboveFloors()
+
+// nCk on small arguments is the exact binomial coefficient (Pascal's rule, in doubles)
+fun pascalOk(): Bool {
+  var ok = true
+  for (n in 1u64 until 30u64) {
+    for (k in 1u64 until 30u64) {
+      if (k <= n) {
+        if (nCk(n, k) != sfAdd(nCk(n - 1u64, k - 1u64), nCk(n - 1u64, k))) { ok = false }
+      }
+    }
+  }
+  ok
+}
+law nck_pascal(): pascalOk()
+
+// The factorial table is zxcvbn's loop in these doubles: FACT[n] = FACT[n - 1] * n
+fun factOk(): Bool {
+  var ok = FACT[0] == SF_ONE && FACT[1] == SF_ONE
+  for (n in 2u64 until 258u64) { if (FACT[n] != sfMul(FACT[n - 1u64], sfFromU64(n))) { ok = false } }
+  ok
+}
+law fact_table(): factOk()
+
+// The powers of ten that are exact doubles are the integers 10^k (k <= 22)
+fun pow10Ok(): Bool {
+  var ok = true
+  var p = 1u64
+  for (k in 0u64 until 20u64) {
+    if (POW10[k] != sfFromU64(p)) { ok = false }
+    p = p *% 10u64
+  }
+  ok && POW1E4[1] == POW10[4] && POW1E4[2] == POW10[8]
+}
+law pow10_table(): pow10Ok()

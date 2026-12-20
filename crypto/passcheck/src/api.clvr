@@ -1,0 +1,116 @@
+package passwd
+
+// clever-passwd: zxcvbn's password strength estimate (zxcvbn 4.4.2, Dropbox, MIT) and EFF
+// passphrases. See README.md for the API and js/clever_passwd.mjs for the JavaScript wrapper
+// that turns the result codes into zxcvbn's result object.
+//
+//   clever_passwd_ws_size()                       workspace bytes (fixed)
+//   clever_passwd_out_size()                      result bytes (fixed: 128 + 64 per match)
+//   clever_passwd_dict_ok(dict)                   is dict a dictionary from tools/gen.mjs?
+//   clever_passwd_estimate(out, pw, lower, user, dict, ref_year, ws)
+//                                                 0, or an error code (ws.clvr ERR_*)
+//   clever_passwd_dict_build_ws_size(len), clever_passwd_dict_build_bound(len)
+//   clever_passwd_dict_build(dict, text, ws)      the dictionary from the lists' text: its size,
+//                                                 or 2^63 | an error code
+//   clever_passwd_passphrase_bound(n)             the most bytes a passphrase of n words takes
+//   clever_passwd_passphrase(out, rnd, n, list, sep, flags)
+//                                                 its length, or 2^63 | an error code
+//
+// pw: the password as UTF-16 code units, little endian (JavaScript's string; the first 256 are
+// analysed, as @zxcvbn-ts truncates). lower: each unit's lower case in the same form (each code
+// point's toLowerCase(), or pw.toLowerCase() when that has pw's length; U+0130 for itself), or
+// empty for ASCII lower-casing (only the dictionary's matching needs more). user: zxcvbn's user_inputs, already lower-cased: for each, a U16 length then its
+// units. ref_year: zxcvbn's REFERENCE_YEAR (new Date().getFullYear()).
+
+@noabort(strict)
+export fun clever_passwd_ws_size(): U64 = WS_SIZE
+
+@noabort(strict)
+export fun clever_passwd_out_size(): U64 = OUT_SIZE
+
+@noabort(strict)
+export fun clever_passwd_dict_ok(dict: &Bytes): Bool = dictOk(dict)
+
+// pw (and its units' lower cases, and the user inputs) into the workspace; 0, or ERR_ARG
+fun loadInputs(ws: &mut Bytes, pw: &Bytes, lower: &Bytes, user: &Bytes): U64 {
+  val units = pw.len / 2u64
+  val n = if (units > MAXN) { MAXN } else { units }
+  val useLower = lower.len == pw.len
+  for (q in 0u64 until n) {
+    val c = g16(pw, 2u64 *% q)
+    p16(ws, W_PW +% 2u64 *% q, c)
+    var lc = c
+    if (useLower) {
+      lc = g16(lower, 2u64 *% q)
+    } else if (c >= 65u64 && c <= 90u64) {
+      lc = c +% 32u64
+    } else if (c == 0x212au64) {
+      lc = 107u64          // KELVIN SIGN lower-cases to 'k'
+    }
+    if (c == DOTTED_I) { lc = DOTTED_I }
+    p16(ws, W_LO +% 2u64 *% q, lc)
+  }
+  // user inputs
+  var at = 0u64
+  var nu = 0u64
+  var nunits = 0u64
+  for (it in 0u64 until MAXUSER) {
+    if (at > user.len || user.len -% at < 2u64) { break }
+    val len = g16(user, at)
+    at = at +% 2u64
+    if (len > (user.len -% at) / 2u64 || nunits +% len > MAXUSERU) { return ERR_ARG }
+    p16(ws, W_USER +% 4u64 *% nu, nunits)
+    p16(ws, W_USER +% 4u64 *% nu +% 2u64, len)
+    for (t in 0u64 until len) {
+      if (t >= MAXUSERU) { break }
+      p16(ws, W_USERU +% 2u64 *% ((nunits +% t) & 0xfffu64), g16(user, at +% 2u64 *% t))
+    }
+    at = at +% 2u64 *% len
+    nunits = nunits +% len
+    nu = nu +% 1u64
+  }
+  if (at < user.len) { return ERR_ARG }
+  setHdr(ws, H_NU, nu)
+  0u64
+}
+
+@noabort(strict)
+export fun clever_passwd_estimate(out: &mut Bytes, pw: &Bytes, lower: &Bytes, user: &Bytes, dict: &Bytes,
+    ref_year: U32, ws: &mut Bytes): U64 {
+  if (ws.len < WS_SIZE) { return ERR_WS }
+  if (out.len < OUT_SIZE) { return ERR_OUT }
+  if (!dictOk(dict)) { return ERR_DICT }
+  val e = loadInputs(ws, pw, lower, user)
+  if (e != 0u64) { return e }
+  val units = pw.len / 2u64
+  val n = if (units > MAXN) { MAXN } else { units }
+  val g = analyse(ws, dict, n, ref_year.toU64())
+  if (hdr(ws, H_FULL) != 0u64) { return ERR_COMPLEX }
+  writeResult(ws, out, n, g, units > MAXN)
+  0u64
+}
+
+// The trie from the lists' text (dist/clever_passwd_lists.txt): its size, or 2^63 | an error
+@noabort(strict)
+export fun clever_passwd_dict_build_ws_size(text_len: U64): U64 = buildWsSize(text_len)
+
+@noabort(strict)
+export fun clever_passwd_dict_build_bound(text_len: U64): U64 = buildOutBound(text_len)
+
+@noabort(strict)
+export fun clever_passwd_dict_build(dict: &mut Bytes, text: &Bytes, ws: &mut Bytes): U64 = buildDict(dict, text, ws)
+
+@noabort(strict)
+export fun clever_passwd_passphrase_bound(n: U32): U64 = passphraseBound(n.toU64())
+
+@noabort(strict)
+export fun clever_passwd_passphrase(out: &mut Bytes, rnd: &Bytes, n: U32, list: U32, sep: U32, flags: U32): U64 =
+  passphrase(out, rnd, n.toU64(), list.toU64(), sep.toU64(), flags.toU64())
+
+// The soft doubles, for tests/c/sfcheck.c: op 0 mul, 1 div, 2 add, 3 from U64, 4 Math.round,
+// 5 trunc, 6 log10
+@noabort(strict)
+export fun clever_passwd_sf(op: U32, a: U64, b: U64): U64 {
+  if (op == 0u32) { sfMul(a, b) } else if (op == 1u32) { sfDiv(a, b) } else if (op == 2u32) { sfAdd(a, b) }
+  else if (op == 3u32) { sfFromU64(a) } else if (op == 4u32) { sfRound(a) } else if (op == 5u32) { sfTrunc(a) } else { sfLog10(a) }
+}
