@@ -12,6 +12,28 @@ law ring_slot_in_bounds(cursor: U64, cap: U64):
   !ringIsPow2(cap) || ringSlot(cursor, cap) < cap
   proof by bv
 
+// Both chunks fit the ring and the linear buffer, even at the U64 boundary.
+law ring_chunk_bounds(cursor: U64, cap: U64, n: U64, off: U64, len: U64):
+  !ringIsPow2(cap) || n > cap || off > len || n > len -% off || {
+    val slot = ringSlot(cursor, cap)
+    val first = ringFirstChunk(slot, cap, n)
+    val rest = n -% first
+    first <= n && first <= cap -% slot && rest <= slot &&
+    first <= len -% off && off +% first >= off && off +% first <= len &&
+    rest <= len -% (off +% first)
+  }
+  proof by bv
+
+// Each byte lands at the original masked index, including across cursor overflow.
+law ring_chunk_slot(cursor: U64, cap: U64, n: U64, i: U64):
+  !ringIsPow2(cap) || n > cap || i >= n || {
+    val slot = ringSlot(cursor, cap)
+    val first = ringFirstChunk(slot, cap, n)
+    val index = if (i < first) { slot +% i } else { i -% first }
+    index == ringSlot(cursor +% i, cap)
+  }
+  proof by bv
+
 // When used <= cap, length and free space sum to exact capacity (conservation law).
 law ring_len_free_conservation(head: U64, tail: U64, cap: U64):
   !ringIsPow2(cap) || ringLen(head, tail) > cap ||

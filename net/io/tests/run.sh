@@ -55,10 +55,10 @@ awk '
       if (proven[law] != 1 || witnessed[law] != 1) { print "Missing proof or witness:", law; exit 1 }
       count++
     }
-    if (count != 25) exit 1
+    if (count != 27) exit 1
   }
 ' out/prove.log out/vacuity.log || { cat out/prove.log out/vacuity.log; exit 1; }
-echo 'ok: 25/25 kernel-proven BV laws, 0 failed, 0 sorry/axiom, 0 vacuous'
+echo 'ok: 27/27 kernel-proven BV laws, 0 failed, 0 sorry/axiom, 0 vacuous'
 
 echo '== [3/5] Unit tests and chat hub (interpreter + LLVM/cleverlibc) =='
 expect 0 "$clever" run tests/unit_core.clvr testCoreAll

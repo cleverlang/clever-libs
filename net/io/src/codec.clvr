@@ -42,6 +42,21 @@ fun ringFree(head: U64, tail: U64, cap: U64): U64 {
 @noabort(strict)
 fun ringSlot(cursor: U64, cap: U64): U64 = cursor & (cap -% 1u64)
 
+// A transfer of at most cap bytes can cross the end of the ring only once.
+@noabort(strict)
+fun ringFirstChunk(slot: U64, cap: U64, n: U64): U64 {
+  val room = cap -% slot
+  if (n < room) { n } else { room }
+}
+
+// Expose both subrange bounds to the strict noabort checker once per chunk.
+@noabort(strict)
+private fun ringCopyChunk(dst: &mut Bytes, to: U64, src: &Bytes, from: U64, n: U64): Unit {
+  if (to <= dst.len && n <= dst.len -% to && from <= src.len && n <= src.len -% from) {
+    dst.sub(to, n).copyFrom(src.sub(from, n))
+  }
+}
+
 // Advance tail by `n` bytes (clamped to available free space); returns new tail.
 @noabort(strict)
 fun ringAdvanceTail(head: U64, tail: U64, cap: U64, n: U64): U64 {
@@ -78,16 +93,14 @@ fun ringWriteBytes(ring: &mut Bytes, st: &mut RingState, src: &Bytes, srcOff: U6
   val want = if (srcLen < availSrc) { srcLen } else { availSrc }
   val free = ringFree(st.head, st.tail, cap)
   val n = if (want < free) { want } else { free }
-  val mask = cap -% 1u64
-  var tail = st.tail
-  for (i in 0u64 until n) {
-    val dstIdx = (tail +% i) & mask
-    val sIdx = srcOff +% i
-    if (dstIdx < ring.len && sIdx < src.len) {
-      ring[dstIdx] = src[sIdx]
-    }
+  if (n == 0u64) { return 0u64 }
+  val slot = ringSlot(st.tail, cap)
+  val first = ringFirstChunk(slot, cap, n)
+  ringCopyChunk(ring, slot, src, srcOff, first)
+  if (first < n) {
+    ringCopyChunk(ring, 0u64, src, srcOff +% first, n -% first)
   }
-  st = RingState(st.head, tail +% n, cap)
+  st = RingState(st.head, st.tail +% n, cap)
   n
 }
 
@@ -102,14 +115,12 @@ fun ringPeekBytes(ring: &Bytes, st: &RingState, dst: &mut Bytes, dstOff: U64, ds
   val used = ringLen(st.head, st.tail)
   val clampedUsed = if (used < cap) { used } else { cap }
   val n = if (want < clampedUsed) { want } else { clampedUsed }
-  val mask = cap -% 1u64
-  val head = st.head
-  for (i in 0u64 until n) {
-    val srcIdx = (head +% i) & mask
-    val dIdx = dstOff +% i
-    if (srcIdx < ring.len && dIdx < dst.len) {
-      dst[dIdx] = ring[srcIdx]
-    }
+  if (n == 0u64) { return 0u64 }
+  val slot = ringSlot(st.head, cap)
+  val first = ringFirstChunk(slot, cap, n)
+  ringCopyChunk(dst, dstOff, ring, slot, first)
+  if (first < n) {
+    ringCopyChunk(dst, dstOff +% first, ring, 0u64, n -% first)
   }
   n
 }

@@ -1,0 +1,45 @@
+package bench
+import cleverio.*
+
+// Benchmark the public exports separately on a hot ring. Vary and observe one
+// byte per call, then check the entire result against a masked reference.
+private fun main(io: Io): U8 {
+  if (io.args.len() != 4u64) { return 2u8 }
+  val n = parseDec(io.args.bytes(0u64))
+  val start = parseDec(io.args.bytes(1u64))
+  val reps = parseDec(io.args.bytes(2u64))
+  val cap = parseDec(io.args.bytes(3u64))
+  if (!ringIsPow2(cap)) { return 2u8 }
+  if (n == 0u64 || n > cap || start >= cap || reps == 0u64) { return 2u8 }
+
+  var src = Bytes.zeros(n)
+  var dst = Bytes.zeros(n)
+  var ring = Bytes.zeros(cap)
+  var expected = Bytes.zeros(cap)
+  for (i in 0u64 until n) {
+    src[i] = (i *% 37u64 +% (i >> 8u64) +% 11u64).truncU8()
+    expected[(start +% i) & (cap -% 1u64)] = src[i]
+  }
+
+  val t0 = io.clock.now()
+  for (i in 0u64 until reps) {
+    src[0u64] = i.truncU8()
+    val w = cleverio_ring_write(ring, start, start, cap, src)
+    if (w != n || ring[start] != i.truncU8()) { return 3u8 }
+  }
+  val writeNs = io.clock.now() -% t0
+  expected[start] = (reps -% 1u64).truncU8()
+  if (ring != expected) { return 4u8 }
+
+  val t1 = io.clock.now()
+  for (i in 0u64 until reps) {
+    ring[start] = i.truncU8()
+    val r = cleverio_ring_read(ring, start, start +% n, cap, dst)
+    if (r != n || dst[0u64] != i.truncU8()) { return 5u8 }
+  }
+  val readNs = io.clock.now() -% t1
+  if (dst != src) { return 6u8 }
+  io.out.printU64(writeNs)
+  io.out.printU64(readNs)
+  0u8
+}

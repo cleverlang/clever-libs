@@ -4,7 +4,7 @@
 
 1. **Compile-Time Data-Race Freedom & Structured Concurrency:** Every spawned task lives strictly inside a lexical `scope { ... }`; tasks cannot outlive their scope (`Task<T>` cannot escape), mutable borrows and world capabilities (`Net`, `Fs`, `Clock`, `Rng`) cannot be aliased across sibling tasks, and messages sent over `Channel<T>` or to `actor class`es have uniqueness enforced statically.
 2. **Zero-Trap `@noabort(strict)` Core:** The 15 exports compile under `--require-noabort`; the release gate checks their LLVM IR for traps.
-3. **Kernel-Proven Formal Laws (`proof by bv`):** All 25 core safety invariants in `src/laws.clvr` are bit-blasted and checked by CleverLang's proof kernel with LRAT certificates (0 `sorry`, 0 `axiom`).
+3. **Kernel-Proven Formal Laws (`proof by bv`):** All 27 core safety invariants in `src/laws.clvr` are bit-blasted and checked by CleverLang's proof kernel with LRAT certificates (0 `sorry`, 0 `axiom`).
 4. **Deterministic seeded simulation:** `clever sim --seeds N` explores task interleavings. `clever run --seed S` replays a failing schedule in the interpreter.
 
 ## Module Architecture
@@ -17,7 +17,7 @@
 | `src/task.clvr` | Structured concurrency combinators (`joinSetCollectSum`, `joinSetCollectMax`, `poolFeedRange`, `poolFeedCancellable`, `tryJoinTasks2/3`, `gracefulShutdown`) | 0 `unsafe`, structured `scope` guarantees |
 | `src/net.clvr` | Capability-safe `TcpListener`, `TcpStream`, `UdpSocket` over `Net` (with M:N async reactor `acceptAsync`/`connectAsync`/`recvAsync`/`sendAsync`/`send2Async` + `SO_REUSEPORT`) | 0 `unsafe`, capability-safe |
 | `src/fs.clvr` | Capability-confined file & directory helpers (`fsReadAll`, `fsWriteAll`, `fsCopyFile`, `fsDirSummary`, concurrent `Fs.split()` traversal + `sendFile`) | 0 `unsafe`, directory-confined `Fs` |
-| `src/laws.clvr` | 25 kernel-proven `proof by bv` laws over shipped functions | 25/25 LRAT kernel-checked |
+| `src/laws.clvr` | 27 kernel-proven `proof by bv` laws over shipped functions | 27/27 LRAT kernel-checked |
 | `src/lib.clvr` | 15 `@noabort(strict)` exports | 0 LLVM traps, 0 `unsafe` |
 
 ## Capability-Safe Handle Design
@@ -30,9 +30,9 @@ CleverLang forbids storing world capabilities (`Net`, `Fs`, `Clock`, `Rng`) insi
 
 ## Formal Proof Scope
 
-All 25 laws in `src/laws.clvr` prove invariants directly over the shipped functions:
+All 27 laws in `src/laws.clvr` prove invariants directly over the shipped functions:
 
-- **RingBuffer (5 laws):** power-of-two slot bounds (`ring_slot_in_bounds`), length/free conservation (`ring_len_free_conservation`), 64-bit wrap-around tail/head monotonicity (`ring_advance_tail_bounded`, `ring_advance_head_bounded`), write-read roundtrip (`ring_write_read_roundtrip`).
+- **RingBuffer (7 laws):** power-of-two slot bounds (`ring_slot_in_bounds`), chunk bounds and byte indexing (`ring_chunk_bounds`, `ring_chunk_slot`), length/free conservation (`ring_len_free_conservation`), 64-bit wrap-around tail/head monotonicity (`ring_advance_tail_bounded`, `ring_advance_head_bounded`), write-read roundtrip (`ring_write_read_roundtrip`).
 - **LengthDelimited & BE32 (4 laws):** exact 32-bit big-endian bijection (`be32_roundtrip_bytes`, `be32_roundtrip_u32`), frame bounds & overflow safety (`len_delim_bounds`), mandatory rejection of oversized frames (`len_delim_rejects_oversize`).
 - **Lines Codec (2 laws):** payload/consumed bounds and CRLF stripping (`line_finish_bounds`), packed result bijection (`line_pack_roundtrip`).
 - **Semaphore Core (3 laws):** exact permit conservation (`sem_acquire_conservation`), bounded saturation on release (`sem_release_bounded`), acquire-release inverse (`sem_acquire_release_roundtrip`).
