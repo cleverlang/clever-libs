@@ -462,7 +462,7 @@ def ship_package(pkg_rel: str, targets: List[str], out_root: Path) -> None:
     llvm_dirs = ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
     opt_bin = find_tool("opt", llvm_dirs)
     llc_bin = find_tool("llc", llvm_dirs)
-    ar_bin = find_tool("ar", llvm_dirs)
+    ar_bin = find_tool("llvm-ar", llvm_dirs) or find_tool("ar", llvm_dirs)
     ld_lld = find_tool("ld.lld", ["/opt/homebrew/bin", "/usr/local/bin"] + llvm_dirs)
     if not opt_bin or not llc_bin or not ar_bin:
         raise SystemExit("error: need `opt`, `llc`, and `ar` on PATH (or /opt/homebrew/opt/llvm/bin)")
