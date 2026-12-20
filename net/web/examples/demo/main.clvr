@@ -1,0 +1,26 @@
+package demo
+
+import web.*
+import std.json.{jsonObject, jsonStr}
+
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  var http = webClient()
+  val r = http.send(net, rng, clock, get("https://pkg.cleverlang.org/v1/search").query("q", "json"))
+  if (r.failed()) { err.println(r.err.utf8); return 1u8 }
+  val first = r.json().get("hits")?.at(0u64)?.get("name")?.asStr() ?: "?"
+  val l1 = "search: ${r.status}, first hit: $first"
+  out.println(l1.utf8)
+  // the same connection again (keep-alive)
+  val t0 = clock.now()
+  val h = http.send(net, rng, clock, get("https://pkg.cleverlang.org/v1/health"))
+  val ms = (clock.now() - t0) / 1000000u64
+  val ct = h.header("content-type") ?: ""
+  val l2 = "health: ${h.status} in $ms ms on the pooled connection, $ct"
+  out.println(l2.utf8)
+  val p = http.send(net, rng, clock, post("https://pkg.cleverlang.org/v1/yank").json(jsonObject().with("name", jsonStr("x"))))
+  val l3 = "yank without a token: ${p.describe()}"
+  out.println(l3.utf8)
+  http.close(net)
+  0u8
+}

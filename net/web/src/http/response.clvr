@@ -1,0 +1,66 @@
+package web
+
+// Responses: the status, the header fields (names lowercased, in order), the body (de-chunked
+// and, when the server gzip'd it, unzipped) and the URL it came from after redirects. A
+// request that got no response (DNS, connect, TLS, a time out, a malformed answer) has
+// status 0 and `err` saying why.
+//
+//   if (r.ok()) { val hits = r.json().get("hits") }
+//   else if (r.failed()) { io.err.println(r.err.utf8) }
+//   else { .. r.status, r.text() .. }
+
+import std.json.{JsonValue, parseJsonBytes, jsonNull}
+
+data Response(val status: U64, val names: Buf<Bytes>, val values: Buf<Bytes>, val body: Bytes, val url: String,
+  val err: String)
+
+fun failedResponse(why: String, url: String): Response =
+  Response(0u64, Buf<Bytes>(), Buf<Bytes>(), Bytes(), url, why)
+
+// a 2xx status
+fun Response.ok(&this): Bool = this.status >= 200u64 && this.status < 300u64
+
+// no response at all (`err` says why)
+fun Response.failed(&this): Bool = this.status == 0u64
+
+// the first value of header `name` (any case), null if absent
+fun Response.header(&this, name: String): String? {
+  val n = lowerAll(name.utf8)
+  for (i in 0u64 until this.names.len) {
+    if (bytesEq(this.names[i], n)) { return String.fromUtf8(this.values[i].share()) }
+  }
+  null
+}
+
+fun Response.headerBytes(&this, lowerName: &Bytes): Bytes {
+  for (i in 0u64 until this.names.len) {
+    if (bytesEq(this.names[i], lowerName)) { return this.values[i].share() }
+  }
+  Bytes()
+}
+
+// the body as text (invalid UTF-8: "")
+fun Response.text(&this): String = String.fromUtf8(this.body.share()) ?: ""
+
+// the body as JSON (not JSON: JSON null)
+fun Response.json(&this): JsonValue {
+  val r = parseJsonBytes(this.body)
+  when (r) {
+    is Ok -> r.value.share()
+    is Err -> jsonNull()
+  }
+}
+
+// "200 OK"-style summary for messages: the status and, for an error JSON body, its `error`
+fun Response.describe(&this): String {
+  if (this.status == 0u64) { return this.err.share() }
+  val j = this.json()
+  val e = j.get("error")
+  if (e != null) {
+    val s = e.asStr() ?: ""
+    return ("${this.status} $s")
+  }
+  val n = if (this.body.len > 200u64) { 200u64 } else { this.body.len }
+  val head = this.body.sub(0u64, n).toBuf()
+  "${this.status} ${txt(head)}"
+}

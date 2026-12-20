@@ -1,0 +1,195 @@
+package webtest
+
+// Behaviour tests for web, against the local test server (bench/server: HTTP :8080, HTTPS
+// :8443, hand-written responses on :18081). `test [ca=cert.der]`; exits 1 if any check fails.
+import web.*
+
+data Tally(val pass: U64, val fail: U64)
+
+fun Tally.check(&mut this, out: &mut Out, name: String, cond: Bool, got: &Response) {
+  if (cond) {
+    this = this.copy(pass = this.pass + 1u64)
+    val l = "ok    $name"
+    out.println(l.utf8)
+  } else {
+    this = this.copy(fail = this.fail + 1u64)
+    val d = got.describe()
+    val l = "FAIL  $name: ${got.status} $d"
+    out.println(l.utf8)
+  }
+}
+
+fun has(r: &Response, s: String): Bool {
+  val b = r.body.share()
+  val p = s.utf8
+  if (p.len > b.len) { return false }
+  for (i in 0u64 until b.len - p.len + 1u64) {
+    var m = true
+    for (j in 0u64 until p.len) { if (b[i + j] != p[j]) { m = false; break } }
+    if (m) { return true }
+  }
+  false
+}
+
+fun failedWith(r: &Response, s: String): Bool {
+  val e = r.err.share()
+  val ee = e.utf8
+  val p = s.utf8
+  if (!r.failed() || p.len > ee.len) { return false }
+  for (i in 0u64 until ee.len - p.len + 1u64) {
+    var m = true
+    for (j in 0u64 until p.len) { if (ee[i + j] != p[j]) { m = false; break } }
+    if (m) { return true }
+  }
+  false
+}
+
+fun sleepMs(net: &mut Net, ms: U64) {
+  val p = net.poller()
+  var ev = Bytes.zeros(16u64)
+  if (p != 0u64) { net.wait(p, ev, ms); net.close(p) }
+}
+
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  var t = Tally(0u64, 0u64)
+  var http = webClient()
+  val H = "http://127.0.0.1:8080"
+  val R = "http://127.0.0.1:18081"
+
+  // redirects
+  var r = http.send(net, rng, clock, get("$H/redir?to=/echo"))
+  val c1 = r.status == 200u64 && has(r, "GET /echo") && r.url == "$H/echo"
+  t.check(out, "302 is followed; url is the final one", c1, r)
+  r = http.send(net, rng, clock, post("$H/redir?to=/echo&code=303").text("hi"))
+  val c2 = has(r, "GET /echo") && has(r, "body=\"\"") && has(r, "ct=\"\"")
+  t.check(out, "303 after POST becomes a GET without the body", c2, r)
+  r = http.send(net, rng, clock, post("$H/redir?to=/echo&code=307").text("hi"))
+  val c3 = has(r, "POST /echo") && has(r, "body=\"hi\"")
+  t.check(out, "307 keeps the method and body", c3, r)
+  r = http.send(net, rng, clock, get("$H/redir?to=/echo").bearer("tok"))
+  val c4 = has(r, "auth=\"Bearer tok\"")
+  t.check(out, "Authorization kept on the same host", c4, r)
+  r = http.send(net, rng, clock, get("$H/redir?to=http://localhost:8080/echo").bearer("tok"))
+  val c5 = has(r, "GET /echo") && has(r, "auth=\"\"")
+  t.check(out, "Authorization dropped when the host changes", c5, r)
+  r = http.send(net, rng, clock, get("$H/redir?to=/echo").noRedirects())
+  val c6 = r.status == 302u64 && (r.header("location") ?: "") == "/echo"
+  t.check(out, "noRedirects returns the 302", c6, r)
+  r = http.send(net, rng, clock, get("$H/loop"))
+  val c7 = failedWith(r, "too many redirects") || r.status == 302u64
+  t.check(out, "a redirect loop stops", c7, r)
+
+  // request building
+  r = http.send(net, rng, clock, get("$H/echo").query("q", "a b&c").header("X-A", "1"))
+  val c8 = has(r, "/echo?q=a%20b%26c")
+  t.check(out, "query is percent-encoded", c8, r)
+  r = http.send(net, rng, clock, put("$H/echo").body(b"raw", "application/octet-stream"))
+  val c9 = has(r, "PUT /echo") && has(r, "body=\"raw\"") && has(r, "application/octet-stream")
+  t.check(out, "PUT with a body and its Content-Type", c9, r)
+
+  // bodies
+  var gz = webClient().gzip(true)
+  r = gz.send(net, rng, clock, get("$H/gzip"))
+  val c10 = r.ok() && r.body.len == 7000u64 && has(r, "clever clever")
+  t.check(out, "a gzip body is unzipped", c10, r)
+  gz.close(net)
+  r = http.send(net, rng, clock, head("$H/small"))
+  val c11 = r.ok() && r.body.len == 0u64
+  t.check(out, "HEAD: no body", c11, r)
+  r = http.send(net, rng, clock, get("$H/nocontent"))
+  val c12 = r.status == 204u64 && r.body.len == 0u64
+  t.check(out, "204: no body", c12, r)
+  r = http.send(net, rng, clock, get("$H/notmod"))
+  val c13 = r.status == 304u64 && r.body.len == 0u64
+  t.check(out, "304: no body", c13, r)
+  r = http.send(net, rng, clock, get("$H/small"))
+  val c14 = r.ok() && (r.json().get("n")?.asF64() ?: 0.0) == 42.0
+  t.check(out, "the pooled connection still works after HEAD/204/304", c14, r)
+  r = http.send(net, rng, clock, get("$H/early"))
+  val c15 = r.status == 200u64 && has(r, "clever")
+  t.check(out, "a 103 interim response is skipped", c15, r)
+  r = http.send(net, rng, clock, get("$H/chunked"))
+  val c16 = r.ok() && r.body.len == 1048576u64
+  t.check(out, "a chunked body is joined", c16, r)
+  r = http.send(net, rng, clock, get("$R/toclose"))
+  val c17 = r.ok() && r.text() == "read to the end"
+  t.check(out, "a body read to the end of the stream", c17, r)
+
+  // a pooled connection the server closed is re-sent once
+  r = http.send(net, rng, clock, get("$R/once"))
+  val r2 = http.send(net, rng, clock, get("$R/once"))
+  val c18 = r.ok() && r2.ok() && r2.text() == "once"
+  t.check(out, "a stale pooled connection: the request is re-sent", c18, r2)
+
+  // a time out is not re-sent
+  r = http.send(net, rng, clock, get("$H/hits"))
+  val before = r.text()
+  r = http.send(net, rng, clock, post("$H/slow").text("x").timeout(300u64))
+  val c19 = failedWith(r, "timed out")
+  t.check(out, "a time out fails the request", c19, r)
+  sleepMs(net, 2000u64)
+  var fresh = webClient()
+  r = fresh.send(net, rng, clock, get("$H/hits"))
+  val after = r.text()
+  val once = (before == "0" && after == "1") || (before == "1" && after == "2")
+  val c20 = once
+  t.check(out, "... and was sent once (hits $before -> $after)", c20, r)
+  fresh.close(net)
+
+  // hostile responses: a failed Response, never a trap
+  var bad = Buf<String>()
+  bad.push("/hugechunk"); bad.push("/hugelen"); bad.push("/overlen"); bad.push("/cuthead"); bad.push("/cutchunk")
+  bad.push("/cutbody"); bad.push("/badgzip"); bad.push("/garbage"); bad.push("/twolens")
+  for (i in 0u64 until bad.len) {
+    val p = bad[i].share()
+    var c = webClient()
+    r = c.send(net, rng, clock, get("$R$p"))
+    val e = r.err.share()
+    val c21 = r.failed()
+    t.check(out, "hostile $p -> failed: $e", c21, r)
+    c.close(net)
+  }
+  var small = webClient().maxBody(1000u64)
+  r = small.send(net, rng, clock, get("$R/bigbody"))
+  val c22 = failedWith(r, "larger than 1000")
+  t.check(out, "maxBody(1000) refuses a 2000-byte body", c22, r)
+  r = small.send(net, rng, clock, get("$H/chunked"))
+  val c23 = failedWith(r, "larger than 1000")
+  t.check(out, "maxBody(1000) refuses a 1 MiB chunked body", c23, r)
+  small.close(net)
+  r = http.send(net, rng, clock, get("ftp://x/"))
+  val c24 = failedWith(r, "not an http")
+  t.check(out, "a bad URL fails", c24, r)
+  r = http.send(net, rng, clock, get("http://127.0.0.1:1/").timeout(500u64))
+  val c25 = r.failed()
+  t.check(out, "a refused connection fails", c25, r)
+
+  // HTTPS with a pinned certificate
+  if (args.len() > 0u64) {
+    val a = args.bytes(0u64)
+    val path = a.sub(3u64, a.len - 3u64).toBuf()
+    val h = fs.open(path, 0u64)
+    var der = Bytes.zeros(fs.size(path))
+    fs.read(h, der)
+    fs.close(h)
+    var only = Buf<Bytes>()
+    only.push(der.share())
+    var tls = webClient().trustOnly(only)
+    r = tls.send(net, rng, clock, post("https://localhost:8443/redir?to=/echo&code=307").bearer("k").text("s"))
+    val c26 = has(r, "POST /echo") && has(r, "auth=\"Bearer k\"") && has(r, "body=\"s\"")
+    t.check(out, "HTTPS: 307 redirect, body and token kept", c26, r)
+    r = tls.send(net, rng, clock, get("https://localhost:8443/chunked"))
+    val c27 = r.ok() && r.body.len == 1048576u64
+    t.check(out, "HTTPS: chunked 1 MiB on the pooled connection", c27, r)
+    tls.close(net)
+    var untrusted = webClient()
+    r = untrusted.send(net, rng, clock, get("https://localhost:8443/small"))
+    val c28 = r.failed()
+    t.check(out, "HTTPS: an untrusted certificate is refused", c28, r)
+  }
+  http.close(net)
+  val l = "${t.pass} passed, ${t.fail} failed"
+  out.println(l.utf8)
+  if (t.fail > 0u64) { 1u8 } else { 0u8 }
+}

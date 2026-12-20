@@ -1,0 +1,9 @@
+[package]
+name = "demo"
+
+[deps]
+web = { path = "../.." }
+
+[[bin]]
+name = "demo"
+entry = "main.clvr"

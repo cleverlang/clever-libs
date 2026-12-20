@@ -1,0 +1,93 @@
+package web
+
+// URLs: `https://host[:port][/path][?query]`, and `http://` (plain TCP). The host may be a
+// name, an IPv4 address or an IPv6 address in brackets. No user info, no fragment (dropped).
+
+data Url(val tls: Bool, val host: Bytes, val port: U64, val target: Bytes)
+
+fun Url.valid(&this): Bool = this.host.len > 0u64
+
+private fun badUrl(): Url = Url(false, Bytes(), 0u64, Bytes())
+
+fun parseUrl(s: &String): Url {
+  val u = s.utf8
+  var tls = true
+  var at = 0u64
+  if (startsWith(u, b"https://")) { at = 8u64 }
+  else if (startsWith(u, b"http://")) { tls = false; at = 7u64 }
+  else { return badUrl() }
+  var end = u.len
+  for (i in at until u.len) { if (u[i] == 35u8) { end = i; break } }          // '#'
+  var hostEnd = end
+  for (i in at until end) { if (u[i] == 47u8 || u[i] == 63u8) { hostEnd = i; break } }   // '/' '?'
+  val authority = u.sub(at, hostEnd - at).toBuf()
+  if (indexOf(authority, 64u8, 0u64) < authority.len) { return badUrl() }   // user info
+  var host = authority.share()
+  var port = if (tls) { 443u64 } else { 80u64 }
+  if (startsWith(authority, b"[")) {
+    val close = indexOf(authority, 93u8, 0u64)
+    if (close >= authority.len) { return badUrl() }
+    host = authority.sub(1u64, close - 1u64).toBuf()
+    if (close + 1u64 < authority.len) {
+      if (authority[close + 1u64] != 58u8) { return badUrl() }
+      port = parseDec(authority.sub(close + 2u64, authority.len - close - 2u64).toBuf()) ?: 0u64
+    }
+  } else {
+    val colon = lastIndexOf(authority, 58u8)
+    if (colon < authority.len) {
+      host = authority.sub(0u64, colon).toBuf()
+      port = parseDec(authority.sub(colon + 1u64, authority.len - colon - 1u64).toBuf()) ?: 0u64
+    }
+  }
+  if (host.len == 0u64 || port == 0u64 || port > 65535u64) { return badUrl() }
+  var target = u.sub(hostEnd, end - hostEnd).toBuf()
+  if (target.len == 0u64 || target[0u64] == 63u8) {
+    var t = Bytes()
+    t.push(47u8)
+    t.append(target)
+    target = t
+  }
+  Url(tls, lowerAll(host), port, target)
+}
+
+// the Host header's value: the host, and the port when it is not the scheme's
+fun Url.authority(&this): Bytes {
+  var a = Bytes()
+  val v6 = indexOf(this.host, 58u8, 0u64) < this.host.len
+  if (v6) { a.push(91u8) }
+  a.append(this.host)
+  if (v6) { a.push(93u8) }
+  if (this.port != (if (this.tls) { 443u64 } else { 80u64 })) {
+    a.push(58u8)
+    a.append(decBytes(this.port))
+  }
+  a
+}
+
+fun Url.text(&this): String {
+  var a = Bytes()
+  a.append(if (this.tls) { b"https://" } else { b"http://" })
+  a.append(this.authority())
+  a.append(this.target)
+  txt(a)
+}
+
+// where a redirect's `Location` points, from this URL
+fun Url.resolve(&this, loc: &Bytes): Url {
+  if (startsWith(loc, b"https://") || startsWith(loc, b"http://")) { return parseUrl(txt(loc)) }
+  if (startsWith(loc, b"//")) {
+    val scheme = if (this.tls) { "https:" } else { "http:" }
+    return parseUrl("$scheme${txt(loc)}")
+  }
+  var t = Bytes()
+  if (loc.len > 0u64 && loc[0u64] == 47u8) { t.append(loc) } else {
+    // relative to this target's directory
+    var q = indexOf(this.target, 63u8, 0u64)
+    val path = this.target.sub(0u64, q).toBuf()
+    val slash = lastIndexOf(path, 47u8)
+    t.append(path.sub(0u64, if (slash < path.len) { slash + 1u64 } else { 0u64 }).toBuf())
+    if (t.len == 0u64) { t.push(47u8) }
+    t.append(loc)
+  }
+  Url(this.tls, this.host.share(), this.port, t)
+}

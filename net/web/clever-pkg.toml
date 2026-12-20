@@ -1,0 +1,6 @@
+[registry]
+name = "web"
+version = "0.2.0"
+description = "HTTP client: pooled keep-alive, redirects, gzip, chunked bodies, size limits and a chained request builder (get(url).query(..).bearer(..).json(..)), over https"
+license = "Apache-2.0 WITH LLVM-exception"
+keywords = ["http", "client", "web", "requests", "https"]

@@ -1,0 +1,107 @@
+package web
+
+// Requests, built by chaining:
+//
+//   get("https://pkg.cleverlang.org/v1/search").query("q", "json").header("Accept", "application/json")
+//   post(url).json(jsonObject().with("name", jsonStr("x"))).bearer(token)
+//   put(url).body(bytes, "application/octet-stream").timeout(5000u64)
+//
+// Each step takes the request and gives the next one. Send it with a `Client` (pooled
+// keep-alive connections) or alone: `get(url).send(io.net, io.rng, io.clock)`.
+
+import std.json.{JsonValue}
+
+data Request(val method: Bytes, val url: String, val names: Buf<Bytes>, val values: Buf<Bytes>, val body: Bytes,
+  val hasBody: Bool, val timeoutMs: U64, val follow: Bool)
+
+fun request(method: String, url: String): Request =
+  Request(ub(method), url, Buf<Bytes>(), Buf<Bytes>(), Bytes(), false, 0u64, true)
+
+fun get(url: String): Request = request("GET", url)
+fun head(url: String): Request = request("HEAD", url)
+fun post(url: String): Request = request("POST", url)
+fun put(url: String): Request = request("PUT", url)
+fun patch(url: String): Request = request("PATCH", url)
+fun delete(url: String): Request = request("DELETE", url)
+
+// a header line (sent as given; a second one of the same name replaces the first)
+fun Request.header(this, name: String, value: String): Request {
+  val n = ub(name)
+  var names = Buf<Bytes>()
+  var values = Buf<Bytes>()
+  for (i in 0u64 until this.names.len) {
+    if (!eqIgnoreCase(this.names[i], n)) { names.push(this.names[i].share()); values.push(this.values[i].share()) }
+  }
+  names.push(n)
+  values.push(ub(value))
+  this.copy(names = names, values = values)
+}
+
+// `?key=value` (or `&key=value`) appended to the URL, both percent-encoded
+fun Request.query(this, key: String, value: String): Request {
+  val sep = if (indexOf(this.url.utf8, 63u8, 0u64) < this.url.utf8.len) { "&" } else { "?" }
+  val u = "${this.url}$sep${urlEncode(key)}=${urlEncode(value)}"
+  this.copy(url = u)
+}
+
+// `Authorization: Bearer TOKEN`
+fun Request.bearer(this, token: String): Request {
+  val v = "Bearer $token"
+  this.header("Authorization", v)
+}
+
+// the body and its Content-Type
+fun Request.body(this, b: Bytes, contentType: String): Request {
+  val r = this.header("Content-Type", contentType)
+  r.copy(body = b, hasBody = true)
+}
+
+fun Request.text(this, s: String): Request = this.body(ub(s), "text/plain; charset=utf-8")
+
+fun Request.json(this, v: JsonValue): Request {
+  val s = v.stringify()
+  this.body(ub(s), "application/json")
+}
+
+// how long to wait for each answer (milliseconds; 0: the client's default)
+fun Request.timeout(this, ms: U64): Request = this.copy(timeoutMs = ms)
+
+// do not follow redirects: a 3xx response is the answer
+fun Request.noRedirects(this): Request = this.copy(follow = false)
+
+fun Request.hasHeader(&this, name: &Bytes): Bool {
+  for (i in 0u64 until this.names.len) { if (eqIgnoreCase(this.names[i], name)) { return true } }
+  false
+}
+
+// One request on the wire: the request line, Host, the client's defaults that the request
+// does not set, the request's headers, Content-Length, the body.
+fun Request.wire(&this, u: &Url, userAgent: &Bytes, gzip: Bool): Bytes {
+  var w = Bytes.withCapacity(256u64 + this.body.len)
+  w.append(this.method)
+  w.push(32u8)
+  w.append(u.target)
+  w.append(b" HTTP/1.1\r\nHost: ")
+  w.append(u.authority())
+  w.append(b"\r\n")
+  if (!this.hasHeader(b"user-agent")) { w.append(b"User-Agent: "); w.append(userAgent); w.append(b"\r\n") }
+  if (!this.hasHeader(b"accept")) { w.append(b"Accept: */*\r\n") }
+  if (!this.hasHeader(b"accept-encoding")) {
+    w.append(if (gzip) { b"Accept-Encoding: gzip\r\n" } else { b"Accept-Encoding: identity\r\n" })
+  }
+  for (i in 0u64 until this.names.len) {
+    w.append(this.names[i])
+    w.append(b": ")
+    w.append(this.values[i])
+    w.append(b"\r\n")
+  }
+  val m = this.method.share()
+  if (this.hasBody || bytesEq(m, b"POST") || bytesEq(m, b"PUT") || bytesEq(m, b"PATCH")) {
+    w.append(b"Content-Length: ")
+    w.append(decBytes(this.body.len))
+    w.append(b"\r\n")
+  }
+  w.append(b"\r\n")
+  w.append(this.body)
+  w
+}

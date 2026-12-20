@@ -1,0 +1,44 @@
+package bench
+
+// bench URL N [fresh] [ca=FILE]: N sequential GETs; prints the time per request and the bytes
+import web.*
+
+@limits(heap = 1024 MiB)
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val url = String.fromUtf8(args.bytes(0u64)) ?: ""
+  var count = 0u64
+  val nb = args.bytes(1u64)
+  for (i in 0u64 until nb.len) { count = count * 10u64 + (nb[i] - 48u8).toU64() }
+  var fresh = false
+  var http = webClient().maxBody(268435456u64)
+  for (i in 2u64 until args.len()) {
+    val a = args.bytes(i)
+    if (a.len == 5u64 && a[0u64] == 102u8) { fresh = true }
+    if (a.len > 3u64 && a[0u64] == 99u8 && a[1u64] == 97u8 && a[2u64] == 61u8) {
+      val p = a.sub(3u64, a.len - 3u64).toBuf()
+      val h = fs.open(p, 0u64)
+      var d = Bytes.zeros(fs.size(p))
+      fs.read(h, d)
+      fs.close(h)
+      var only = Buf<Bytes>()
+      only.push(d)
+      http = http.trustOnly(only)
+    }
+  }
+  var bytes = 0u64
+  val t0 = clock.now()
+  for (i in 0u64 until count) {
+    val r = http.send(net, rng, clock, get(url.share()))
+    if (!r.ok()) { val d = r.describe(); err.println(d.utf8); return 1u8 }
+    bytes = bytes + r.body.len
+    if (fresh) { http.close(net) }
+  }
+  val dt = clock.now() - t0
+  val per = dt / count / 1000u64
+  val mbs = if (dt > 0u64) { bytes * 1000u64 / dt } else { 0u64 }
+  val line = "clever-web: $count requests, $per us each, $bytes bytes, $mbs MB/s"
+  out.println(line.utf8)
+  http.close(net)
+  0u8
+}

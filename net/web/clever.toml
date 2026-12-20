@@ -1,0 +1,6 @@
+[package]
+name = "web"
+
+[deps]
+https = { hash = "sha256:b76f51c1191a76db47ff219085bb742e5caba295b8d328869ab7c635fb21d3bd", caps = ["Net", "Rng"] }  # https@0.2.0 https://pkg.cleverlang.org/tarballs/https/https-0.2.0.tar.gz
+gzip = { hash = "sha256:5d4e400360857df1d0e41e4d6b98c0dfc7de0e4744b027eb44348c215e3ff375", caps = [] }  # gzip@0.2.0 https://pkg.cleverlang.org/tarballs/gzip/gzip-0.2.0.tar.gz

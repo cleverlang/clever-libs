@@ -1,0 +1,115 @@
+package web
+
+// Byte helpers (private to the package).
+
+internal fun startsWith(a: &Bytes, p: &Bytes): Bool {
+  if (a.len < p.len) { return false }
+  for (i in 0u64 until p.len) { if (a[i] != p[i]) { return false } }
+  true
+}
+
+internal fun bytesEq(a: &Bytes, b: &Bytes): Bool = a.len == b.len && startsWith(a, b)
+
+// equal, ignoring ASCII case
+internal fun eqIgnoreCase(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (lower(a[i]) != lower(b[i])) { return false } }
+  true
+}
+
+internal fun lower(c: U8): U8 = if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c }
+
+internal fun lowerAll(b: &Bytes): Bytes {
+  var o = Bytes.withCapacity(b.len)
+  for (i in 0u64 until b.len) { o.push(lower(b[i])) }
+  o
+}
+
+internal fun txt(b: &Bytes): String = (String.fromUtf8(b.toBuf()) ?: "")
+
+internal fun ub(s: &String): Bytes { var o = Bytes(); o.append(s.utf8); o }
+
+internal fun indexOf(b: &Bytes, c: U8, from: U64): U64 {
+  for (i in from until b.len) { if (b[i] == c) { return i } }
+  b.len
+}
+
+internal fun lastIndexOf(b: &Bytes, c: U8): U64 {
+  var i = b.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    if (b[i] == c) { return i }
+  }
+  b.len
+}
+
+// the first CRLF CRLF at or after `from` (b.len if none)
+internal fun headEnd(b: &Bytes, from: U64): U64 {
+  if (b.len < 4u64) { return b.len }
+  var i = from
+  while (i + 3u64 < b.len) decreases (b.len - i) {
+    val c = b[i + 3u64]
+    if (c != 10u8) { i = i + (if (c == 13u8) { 1u64 } else { 4u64 }) }
+    else if (b[i] == 13u8 && b[i + 1u64] == 10u8 && b[i + 2u64] == 13u8) { return i }
+    else { i = i + 1u64 }
+  }
+  b.len
+}
+
+// the first CRLF at or after `from` (b.len if none)
+internal fun lineEnd(b: &Bytes, from: U64): U64 {
+  var i = from
+  while (i + 1u64 < b.len) decreases (b.len - i) {
+    if (b[i] == 13u8 && b[i + 1u64] == 10u8) { return i }
+    i = i + 1u64
+  }
+  b.len
+}
+
+internal fun isWs(c: U8): Bool = c == 32u8 || c == 9u8
+
+internal fun trimWs(b: &Bytes): Bytes {
+  var s = 0u64
+  var e = b.len
+  while (s < e && isWs(b[s])) decreases (e - s) { s = s + 1u64 }
+  while (e > s && isWs(b[e - 1u64])) decreases (e) { e = e - 1u64 }
+  b.sub(s, e - s).toBuf()
+}
+
+internal fun parseDec(b: &Bytes): U64? {
+  if (b.len == 0u64 || b.len > 19u64) { return null }
+  var v = 0u64
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c < 48u8 || c > 57u8) { return null }
+    v = v * 10u64 + (c - 48u8).toU64()
+  }
+  v
+}
+
+internal fun hexVal(c: U8): U64 =
+  if (c >= 48u8 && c <= 57u8) { (c - 48u8).toU64() } else if (c >= 97u8 && c <= 102u8) { (c - 87u8).toU64() }
+  else if (c >= 65u8 && c <= 70u8) { (c - 55u8).toU64() } else { 16u64 }
+
+internal fun decBytes(n: U64): Bytes {
+  val s = "$n"
+  ub(s)
+}
+
+// percent-encoding (RFC 3986 unreserved characters kept)
+fun urlEncode(s: &String): String {
+  val digits = b"0123456789ABCDEF"
+  val b = s.utf8
+  var o = Bytes()
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    val keep = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+      c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+    if (keep) { o.push(c) } else {
+      o.push(37u8)
+      o.push(digits[(c >> 4).toU64()])
+      o.push(digits[(c & 15u8).toU64()])
+    }
+  }
+  txt(o)
+}

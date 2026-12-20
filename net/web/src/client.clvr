@@ -1,0 +1,384 @@
+package web
+
+public import self.http.*
+
+// The client: HTTP/1.1 over the https package's connections (TLS 1.3, or plain TCP for
+// `http://`), with keep-alive connections pooled by scheme, host and port.
+//
+//   var http = webClient()
+//   val r = http.send(io.net, io.rng, io.clock, get("https://pkg.cleverlang.org/v1/health"))
+//   ...
+//   http.close(io.net)
+//
+// A response is read as it arrives: the head is found by a scan that resumes where the last
+// one stopped, a Content-Length body is read into a buffer of that size, a chunked body is
+// checked chunk by chunk as it arrives and copied once at the end. A connection goes back
+// to the pool when the response was complete and the server keeps it open; a request on a
+// pooled connection that the server had closed is sent again once on a new one. Redirects
+// (301, 302, 303, 307, 308) are followed up to `redirects` times; 303, and 301 / 302 after
+// a POST, become a GET without the body, and Authorization is dropped on another host.
+
+import https.{Tls, tlsConnect, tcpConnect, tlsNone, tlsAgain, tlsFail, defaultAnchors}
+import gzip.{gunzip, gzipSize, gzipWorkspaceSize, gzipIsError}
+
+internal const READ_BUF: U64 = 65536u64
+internal const MAX_BODY: U64 = 16777216u64       // 16 MiB: a body (and its copies) must fit the program's heap (`@limits(heap = ..)`, default 64 MiB)
+internal const MAX_HEAD: U64 = 1048576u64        // 1 MiB of status line and fields
+
+data Client(val keys: Buf<Bytes>, val pool: Buf<Tls>, val anchors: Buf<Bytes>, val connectMs: U64, val readMs: U64,
+  val agent: Bytes, val maxRedirects: U64, val wantGzip: Bool, val maxIdle: U64, val buf: Bytes,
+  val maxBody: U64)
+
+fun webClient(): Client =
+  Client(Buf<Bytes>(), Buf<Tls>(), defaultAnchors(), 15000u64, 30000u64, ub("clever-web/0.1"), 5u64, false, 16u64,
+    Bytes.zeros(READ_BUF), MAX_BODY)
+
+// trust anchor `der` (an issuing CA or a pinned certificate, DER), tried before the others
+fun Client.trust(this, der: Bytes): Client {
+  var a = Buf<Bytes>()
+  a.push(der)
+  for (i in 0u64 until this.anchors.len) { a.push(this.anchors[i].share()) }
+  this.copy(anchors = a)
+}
+
+// only these anchors (the built-in ones dropped)
+fun Client.trustOnly(this, anchors: Buf<Bytes>): Client = this.copy(anchors = anchors)
+
+// the largest body accepted (bytes; after unzipping); default 16 MiB. Raise it together with
+// the program's heap: `@limits(heap = 1024 MiB)`
+fun Client.maxBody(this, n: U64): Client = this.copy(maxBody = n)
+
+fun Client.timeout(this, ms: U64): Client = this.copy(readMs = ms)
+fun Client.connectTimeout(this, ms: U64): Client = this.copy(connectMs = ms)
+fun Client.userAgent(this, ua: String): Client = this.copy(agent = ub(ua))
+fun Client.redirects(this, n: U64): Client = this.copy(maxRedirects = n)
+// ask for gzip'd bodies (they are unzipped either way)
+fun Client.gzip(this, on: Bool): Client = this.copy(wantGzip = on)
+// how many idle connections are kept
+fun Client.idle(this, n: U64): Client = this.copy(maxIdle = n)
+
+// every pooled connection closed
+fun Client.close(&mut this, net: &mut Net) {
+  var pool = this.pool.share()
+  this = this.copy(pool = Buf<Tls>(), keys = Buf<Bytes>())
+  for (i in 0u64 until pool.len) {
+    var t = pool.pop() ?: tlsNone()
+    t.close(net)
+  }
+}
+
+internal fun poolKey(u: &Url): Bytes {
+  var k = Bytes()
+  k.push(if (u.tls) { 115u8 } else { 112u8 })
+  k.append(decBytes(u.port))
+  k.push(32u8)
+  k.append(u.host)
+  k
+}
+
+// One request: sent, its response read, redirects followed.
+fun Client.send(&mut this, net: &mut Net, rng: &mut Rng, clock: &mut Clock, req: Request): Response {
+  val first = req.url.share()
+  var u = parseUrl(req.url)
+  if (!u.valid()) { return failedResponse("not an http:// or https:// URL: $first", first.share()) }
+  var r = req
+  for (hop in 0u64 until this.maxRedirects + 1u64) {
+    val resp = this.exchange(net, rng, clock, u, r)
+    val s = resp.status
+    val redirect = s == 301u64 || s == 302u64 || s == 303u64 || s == 307u64 || s == 308u64
+    if (!redirect || !r.follow || hop >= this.maxRedirects) { return resp }
+    val loc = resp.headerBytes(b"location")
+    if (loc.len == 0u64) { return resp }
+    val nu = u.resolve(loc)
+    if (!nu.valid()) { return resp }
+    if (s == 303u64 || ((s == 301u64 || s == 302u64) && bytesEq(r.method, b"POST"))) {
+      var names = Buf<Bytes>()
+      var values = Buf<Bytes>()
+      for (i in 0u64 until r.names.len) {
+        if (!eqIgnoreCase(r.names[i], b"content-type")) { names.push(r.names[i].share()); values.push(r.values[i].share()) }
+      }
+      val m = if (bytesEq(r.method, b"HEAD")) { ub("HEAD") } else { ub("GET") }
+      r = r.copy(method = m, body = Bytes(), hasBody = false, names = names, values = values)
+    }
+    if (!bytesEq(nu.host, u.host) || nu.port != u.port || nu.tls != u.tls) {
+      var names = Buf<Bytes>()
+      var values = Buf<Bytes>()
+      for (i in 0u64 until r.names.len) {
+        if (!eqIgnoreCase(r.names[i], b"authorization")) { names.push(r.names[i].share()); values.push(r.values[i].share()) }
+      }
+      r = r.copy(names = names, values = values)
+    }
+    u = nu
+  }
+  failedResponse("too many redirects", first)
+}
+
+// a connection to u's host: an idle pooled one (reused = true), else a new one
+fun Client.take(&mut this, net: &mut Net, rng: &mut Rng, clock: &mut Clock, u: &Url): (Tls, Bool) {
+  val key = poolKey(u)
+  for (i in 0u64 until this.keys.len) {
+    if (bytesEq(this.keys[i], key)) {
+      var pool = this.pool.share()
+      var keys = this.keys.share()
+      this = this.copy(pool = Buf<Tls>(), keys = Buf<Bytes>())
+      val t = pool.swapRemove(i) ?: tlsNone()
+      keys.swapRemove(i)
+      this = this.copy(pool = pool, keys = keys)
+      return (t, true)
+    }
+  }
+  val t = if (u.tls) { tlsConnect(net, rng, u.host, u.port, this.anchors, clock.wallNow() / 1000000000u64, this.connectMs) }
+    else { tcpConnect(net, u.host, u.port, this.connectMs) }
+  (t, false)
+}
+
+// a connection back into the pool (or closed when the pool is full)
+fun Client.give(&mut this, net: &mut Net, u: &Url, t: Tls) {
+  if (this.pool.len >= this.maxIdle) {
+    var c = t
+    c.close(net)
+    return
+  }
+  var pool = this.pool.share()
+  var keys = this.keys.share()
+  this = this.copy(pool = Buf<Tls>(), keys = Buf<Bytes>())
+  pool.push(t)
+  keys.push(poolKey(u))
+  this = this.copy(pool = pool, keys = keys)
+}
+
+// what reading a response gave: the response, whether the connection can be kept, and
+// whether any byte arrived (none on a pooled connection: send it again)
+data Got(val resp: Response, val keep: Bool, val any: Bool)
+
+fun Client.exchange(&mut this, net: &mut Net, rng: &mut Rng, clock: &mut Clock, u: &Url, req: &Request): Response {
+  val wire = req.wire(u, this.agent, this.wantGzip)
+  val isHead = bytesEq(req.method, b"HEAD")
+  val ms = if (req.timeoutMs > 0u64) { req.timeoutMs } else { this.readMs }
+  val urlText = u.text()
+  var buf = this.buf.share()
+  this = this.copy(buf = Bytes())
+  if (buf.len < READ_BUF) { buf = Bytes.zeros(READ_BUF) }
+  var result = failedResponse("no attempt", urlText.share())
+  for (attempt in 0u64 until 2u64) {
+    val (t0, reused) = this.take(net, rng, clock, u)
+    var t = t0
+    if (!t.ok()) { result = failedResponse(t.err.share(), urlText.share()); break }
+    if (!t.send(net, wire)) {
+      t.close(net)
+      if (!reused) {
+        result = failedResponse(t.err.share(), urlText.share())
+        break
+      }
+    } else {
+      val g = readResponse(net, t, buf, isHead, ms, urlText, this.maxBody)
+      if (!g.any && reused) { t.close(net) } else {
+        if (g.keep && t.ok()) { this.give(net, u, t) } else { t.close(net) }
+        result = g.resp.share()
+        break
+      }
+    }
+  }
+  this = this.copy(buf = buf)
+  result
+}
+
+// ---- reading a response -----------------------------------------------------------------
+
+internal fun tooBig(max: U64): String = "the body is larger than $max bytes"
+
+internal fun gotFail(why: String, url: &String, any: Bool): Got = Got(failedResponse(why, url.share()), false, any)
+
+// more bytes from the connection appended to `data`: false at the end of the stream or on
+// a failure (then `why` is set; empty: the stream ended)
+internal fun more(net: &mut Net, t: &mut Tls, buf: &mut Bytes, acc: &mut Buf<U8>, ms: U64, why: &mut Buf<U8>): Bool {
+  val n = t.recv(net, buf, ms)
+  if (n == tlsAgain) { why.append(b"timed out waiting for the server"); return false }
+  if (n == tlsFail) { why.append(t.err.utf8); return false }
+  if (n == 0u64 || n > buf.len) { return false }
+  acc.append(buf.sub(0u64, n))
+  true
+}
+
+// Where a chunked body that starts at `from` ends (past its last CRLF), as far as `b`
+// holds it: (end, 1) complete, (resume position, 0) more bytes needed, (_, 2) malformed.
+internal fun chunkScan(b: &Bytes, from: U64): (U64, U64) {
+  var pos = from
+  while (pos < b.len) decreases (b.len - pos) {
+    val le = lineEnd(b, pos)
+    if (le >= b.len) { return (pos, 0u64) }
+    var size = 0u64
+    var digits = 0u64
+    for (i in pos until le) {
+      val v = hexVal(b[i])
+      if (v == 16u64) { break }
+      if (digits >= 15u64) { return (pos, 2u64) }
+      size = size * 16u64 + v
+      digits = digits + 1u64
+    }
+    if (digits == 0u64) { return (pos, 2u64) }
+    if (size == 0u64) {
+      // the trailer: an empty line, or fields and then one
+      if (le + 4u64 <= b.len && b[le + 2u64] == 13u8 && b[le + 3u64] == 10u8) { return (le + 4u64, 1u64) }
+      val he = headEnd(b, le)
+      if (he < b.len) { return (he + 4u64, 1u64) }
+      return (pos, 0u64)
+    }
+    val next = le + 2u64 + size + 2u64
+    if (next > b.len) { return (pos, 0u64) }
+    if (b[next - 2u64] != 13u8 || b[next - 1u64] != 10u8) { return (pos, 2u64) }
+    pos = next
+  }
+  (pos, 0u64)
+}
+
+// the data of a complete chunked body in b[from, end)
+internal fun dechunk(b: &Bytes, from: U64, end: U64): Bytes {
+  var out = Bytes.withCapacity(end - from)
+  var pos = from
+  while (pos < end) decreases (end - pos) {
+    val le = lineEnd(b, pos)
+    var size = 0u64
+    for (i in pos until le) {
+      val v = hexVal(b[i])
+      if (v == 16u64) { break }
+      size = size * 16u64 + v
+    }
+    if (size == 0u64) { return out }
+    out.append(b.sub(le + 2u64, size))
+    pos = le + 2u64 + size + 2u64
+  }
+  out
+}
+
+internal fun readResponse(net: &mut Net, t: &mut Tls, buf: &mut Bytes, isHead: Bool, ms: U64, url: &String, maxBody: U64): Got {
+  var acc = Bytes.withCapacity(READ_BUF)
+  var why = Bytes()
+  var scanned = 0u64
+  var he = 0u64
+  // the head (1xx interim responses skipped)
+  for (k in 0u64 until 1000000u64) {
+    he = headEnd(acc, scanned)
+    if (he < acc.len) {
+      val interim = acc.len >= 12u64 && acc[9u64] == 49u8 && !(acc[10u64] == 48u8 && acc[11u64] == 49u8)
+      if (!interim) { break }
+      acc = acc.sub(he + 4u64, acc.len - he - 4u64).toBuf()
+      scanned = 0u64
+    } else {
+      scanned = if (acc.len > 3u64) { acc.len - 3u64 } else { 0u64 }
+      if (acc.len > MAX_HEAD) { return gotFail("the response head is larger than 1 MiB", url, true) }
+      if (!more(net, t, buf, acc, ms, why)) {
+        // a pooled connection the server closed is re-sent once; a time out never is (the
+        // server may be working on it)
+        if (why.len > 0u64) { return gotFail(txt(why), url, acc.len > 0u64 || startsWith(why, b"timed out")) }
+        return gotFail("the server closed the connection before answering", url, acc.len > 0u64)
+      }
+    }
+  }
+  if (acc.len < 12u64 || !startsWith(acc, b"HTTP/1.")) { return gotFail("not an HTTP/1.x response", url, true) }
+  val status = parseDec(acc.sub(9u64, 3u64).toBuf()) ?: 0u64
+  if (status < 100u64 || status > 999u64) { return gotFail("not an HTTP status", url, true) }
+  val http11 = acc[7u64] == 49u8
+  // the fields
+  var names = Buf<Bytes>()
+  var values = Buf<Bytes>()
+  var pos = lineEnd(acc, 0u64) + 2u64
+  var chunked = false
+  var clen = 0u64
+  var hasLen = false
+  var close = !http11
+  var gz = false
+  while (pos < he) decreases (he - pos) {
+    val le = lineEnd(acc, pos)
+    val line = acc.sub(pos, le - pos).toBuf()
+    val colon = indexOf(line, 58u8, 0u64)
+    if (colon < line.len) {
+      val n = lowerAll(line.sub(0u64, colon).toBuf())
+      val v = trimWs(line.sub(colon + 1u64, line.len - colon - 1u64).toBuf())
+      if (bytesEq(n, b"transfer-encoding")) { val lv = lowerAll(v)
+        chunked = lv.len >= 7u64 && bytesEq(lv.sub(lv.len - 7u64, 7u64).toBuf(), b"chunked") }
+      else if (bytesEq(n, b"content-length")) {
+        val cl = parseDec(v)
+        if (cl == null) { return gotFail("a bad Content-Length", url, true) }
+        if (hasLen && cl != clen) { return gotFail("two different Content-Lengths", url, true) }
+        clen = cl
+        hasLen = true
+      }
+      else if (bytesEq(n, b"connection")) { close = eqIgnoreCase(v, b"close") || (!http11 && !eqIgnoreCase(v, b"keep-alive")) }
+      else if (bytesEq(n, b"content-encoding")) { gz = eqIgnoreCase(v, b"gzip") }
+      names.push(n)
+      values.push(v)
+    }
+    pos = le + 2u64
+  }
+  val start = he + 4u64
+  var body = Bytes()
+  var keep = !close
+  if (isHead || status == 204u64 || status == 304u64 || (status >= 100u64 && status < 200u64)) {
+    // no body
+  } else if (chunked) {
+    var resume = start
+    var end = 0u64
+    for (k in 0u64 until 100000000u64) {
+      val (p, st) = chunkScan(acc, resume)
+      if (st == 2u64) { return gotFail("a malformed chunked body", url, true) }
+      if (st == 1u64) { end = p; break }
+      resume = p
+      if (acc.len - start > maxBody) { return gotFail(tooBig(maxBody), url, true) }
+      if (!more(net, t, buf, acc, ms, why)) {
+        val w = if (why.len > 0u64) { txt(why) } else { "the server closed the connection inside a chunked body" }
+        return gotFail(w, url, true)
+      }
+    }
+    body = dechunk(acc, start, end)
+    if (end < acc.len) { keep = false }
+  } else if (hasLen) {
+    if (clen > maxBody) { return gotFail(tooBig(maxBody), url, true) }
+    if (acc.len < start + clen) {
+      // the rest straight into a body of the right size
+      var b = Bytes.withCapacity(clen)
+      b.append(acc.sub(start, acc.len - start))
+      for (k in 0u64 until clen + 1u64) {
+        if (b.len >= clen) { break }
+        if (!more(net, t, buf, b, ms, why)) {
+          val w = if (why.len > 0u64) { txt(why) } else { "the body was cut off (${b.len} of $clen bytes)" }
+          return gotFail(w, url, true)
+        }
+      }
+      if (b.len > clen) { keep = false; b.truncate(clen) }
+      body = b
+    } else {
+      if (acc.len > start + clen) { keep = false }
+      body = acc.sub(start, clen).toBuf()
+    }
+  } else {
+    // to the end of the stream
+    keep = false
+    for (k in 0u64 until 100000000u64) {
+      if (acc.len - start > maxBody) { return gotFail(tooBig(maxBody), url, true) }
+      if (!more(net, t, buf, acc, ms, why)) {
+        if (why.len > 0u64) { return gotFail(txt(why), url, true) }
+        break
+      }
+    }
+    body = acc.sub(start, acc.len - start).toBuf()
+  }
+  if (gz && body.len > 0u64) {
+    val n = gzipSize(body)
+    if (gzipIsError(n) || n > maxBody) { return gotFail(if (gzipIsError(n)) { "a bad gzip body" } else { tooBig(maxBody) }, url, true) }
+    var o = Bytes.zeros(n)
+    var ws = Bytes.zeros(gzipWorkspaceSize())
+    val r = gunzip(o, body, ws)
+    if (gzipIsError(r)) { return gotFail("a bad gzip body", url, true) }
+    body = o.sub(0u64, r).toBuf()
+  }
+  Got(Response(status, names, values, body, url.share(), ""), keep, true)
+}
+
+// One request on a client of its own, closed afterwards
+fun Request.send(this, net: &mut Net, rng: &mut Rng, clock: &mut Clock): Response {
+  var c = webClient()
+  val r = c.send(net, rng, clock, this)
+  c.close(net)
+  r
+}
