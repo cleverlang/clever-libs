@@ -5,3 +5,25 @@ version = "0.4.0"
 entry = "src/api.clvr"
 description = "Post-quantum cryptography (ML-KEM, ML-DSA, SLH-DSA) in pure CleverLang (zero C)"
 wasm = true
+
+# 0 = M5, 1 = Zen 5, 2 = portable SIMD128. Direct LLVM currently
+# emits the portable SHA-256 reference body even on Apple silicon.
+[tuning.allowed]
+PQ_SLH_PROFILE = [0, 1, 2]
+
+[tuning.darwin-arm64]
+PQ_SLH_PROFILE = 2
+PQ_WIDE_SIMD = false
+
+[tuning.linux-arm64]
+PQ_SLH_PROFILE = 2
+PQ_WIDE_SIMD = false
+
+[tuning.linux-x86_64]
+PQ_SLH_PROFILE = 2
+PQ_WIDE_SIMD = false
+
+[tuning.wasm]
+PQ_SLH_PROFILE = 2
+PQ_WIDE_SIMD = false
+PQ_OUTLINE_SHA256 = false

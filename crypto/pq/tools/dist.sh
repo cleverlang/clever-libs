@@ -10,11 +10,13 @@ trap 'rm -rf "$work"' EXIT
 cp -R src clever.toml "$work/"
 entry="$work/src/api.clvr"
 select_profile() {
-  sed -E "s/^const PQ_SLH_PROFILE: U32 = [012]$/const PQ_SLH_PROFILE: U32 = $1/" \
+  sed -E -e "s/^const PQ_SLH_PROFILE: U32 = [012]$/const PQ_SLH_PROFILE: U32 = $1/" \
+    -e 's/^const PQ_OUTLINE_SHA256: Bool = true$/const PQ_OUTLINE_SHA256: Bool = false/' \
     src/tuning/slh.clvr > "$work/src/tuning/slh.clvr"
   sed -E "s/^const PQ_WIDE_SIMD: Bool = (true|false)$/const PQ_WIDE_SIMD: Bool = $2/" \
     src/tuning/simd.clvr > "$work/src/tuning/simd.clvr"
   grep -qx "const PQ_SLH_PROFILE: U32 = $1" "$work/src/tuning/slh.clvr"
+  grep -qx 'const PQ_OUTLINE_SHA256: Bool = false' "$work/src/tuning/slh.clvr"
   grep -qx "const PQ_WIDE_SIMD: Bool = $2" "$work/src/tuning/simd.clvr"
 }
 select_profile 1 true

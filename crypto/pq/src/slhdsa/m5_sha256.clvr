@@ -95,8 +95,8 @@ module SlhM5Sha256(S: U64, N: U64) {
       val kp = first +% s.truncU32()
       val hp: Secret<Vec<U32, 4>> = fkSha256Head(layer, tree, SLH_WOTS_PRF, kp)
       val hf: Secret<Vec<U32, 4>> = fkSha256Head(layer, tree, SLH_WOTS_HASH, kp)
-      val (pa, pe) = sha256Rounds4(midA, midE, hp +% k0)
-      val (fa, fe) = sha256Rounds4(midA, midE, hf +% k0)
+      val (pa, pe) = slhSha256Rounds4(midA, midE, hp +% k0)
+      val (fa, fe) = slhSha256Rounds4(midA, midE, hf +% k0)
       ppA[s] = pa; ppE[s] = pe; ppW[s] = hp
       pfA[s] = fa; pfE[s] = fe; pfW[s] = hf
       tA[s] = midA; tE[s] = midE
@@ -123,16 +123,16 @@ module SlhM5Sha256(S: U64, N: U64) {
           val w0 = if (prf) { ppW[s] } else { pfW[s] }
           abcd[s] = if (prf) { ppA[s] } else { pfA[s] }
           efgh[s] = if (prf) { ppE[s] } else { pfE[s] }
-          w[4 * s] = sha256Sched4(w0, w1, w2, w3)
+          w[4 * s] = slhSha256Sched4(w0, w1, w2, w3)
           w[4 * s + 1] = w1; w[4 * s + 2] = w2; w[4 * s + 3] = w3
         }
         for (q in 1u64 until 16) {
           val k = Vec<U32, 4>.load(SLH_SHA256_K, 4 * q)
           for (s in 0u64 until S) {
-            val (a, e) = sha256Rounds4(abcd[s], efgh[s], w[4 * s + (q & 3)] +% k)
+            val (a, e) = slhSha256Rounds4(abcd[s], efgh[s], w[4 * s + (q & 3)] +% k)
             abcd[s] = a; efgh[s] = e
             if (q < 12) {
-              w[4 * s + (q & 3)] = sha256Sched4(w[4 * s + (q & 3)], w[4 * s + ((q + 1) & 3)],
+              w[4 * s + (q & 3)] = slhSha256Sched4(w[4 * s + (q & 3)], w[4 * s + ((q + 1) & 3)],
                 w[4 * s + ((q + 2) & 3)], w[4 * s + ((q + 3) & 3)])
             }
           }
@@ -184,10 +184,10 @@ module SlhM5Sha256(S: U64, N: U64) {
           for (q in 0u64 until 16) {
             val k = Vec<U32, 4>.load(SLH_SHA256_K, 4 * q)
             for (s in 0u64 until S) {
-              val (a, e) = sha256Rounds4(abcd[s], efgh[s], w[4 * s + (q & 3)] +% k)
+              val (a, e) = slhSha256Rounds4(abcd[s], efgh[s], w[4 * s + (q & 3)] +% k)
               abcd[s] = a; efgh[s] = e
               if (q < 12) {
-                w[4 * s + (q & 3)] = sha256Sched4(w[4 * s + (q & 3)], w[4 * s + ((q + 1) & 3)],
+                w[4 * s + (q & 3)] = slhSha256Sched4(w[4 * s + (q & 3)], w[4 * s + ((q + 1) & 3)],
                   w[4 * s + ((q + 2) & 3)], w[4 * s + ((q + 3) & 3)])
               }
             }
@@ -230,10 +230,10 @@ module SlhM5Sha256(S: U64, N: U64) {
       for (q in 0u64 until 16) {
         val k = Vec<U32, 4>.load(SLH_SHA256_K, 4 * q)
         for (s in 0u64 until S) {
-          val (a, e) = sha256Rounds4(abcd[s], efgh[s], w[4 * s + (q & 3)] +% k)
+          val (a, e) = slhSha256Rounds4(abcd[s], efgh[s], w[4 * s + (q & 3)] +% k)
           abcd[s] = a; efgh[s] = e
           if (q < 12) {
-            w[4 * s + (q & 3)] = sha256Sched4(w[4 * s + (q & 3)], w[4 * s + ((q + 1) & 3)],
+            w[4 * s + (q & 3)] = slhSha256Sched4(w[4 * s + (q & 3)], w[4 * s + ((q + 1) & 3)],
               w[4 * s + ((q + 2) & 3)], w[4 * s + ((q + 3) & 3)])
           }
         }
@@ -275,7 +275,7 @@ module SlhM5Sha256(S: U64, N: U64) {
     val midA = Vec<U32, 4>.load(hash.sha256, 0)
     val midE = Vec<U32, 4>.load(hash.sha256, 4)
     val head: Secret<Vec<U32, 4>> = fkSha256Head(address.layer, address.tree, address.kind, address.keyPair)
-    val (pA, pE) = sha256Rounds4(midA, midE, head +% Vec<U32, 4>.load(SLH_SHA256_K, 0))
+    val (pA, pE) = slhSha256Rounds4(midA, midE, head +% Vec<U32, 4>.load(SLH_SHA256_K, 0))
     for (group in 0u64 until (LEN + S - 1) / S) {
       var dA: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
       var dE: Array<Secret<Vec<U32, 4>>, S> = [Vec<U32, 4>.splat(0); S]
@@ -301,16 +301,16 @@ module SlhM5Sha256(S: U64, N: U64) {
           val w3 = words3(dE[s])
           abcd[s] = pA
           efgh[s] = pE
-          w[4 * s] = sha256Sched4(head, w1, w2, w3)
+          w[4 * s] = slhSha256Sched4(head, w1, w2, w3)
           w[4 * s + 1] = w1; w[4 * s + 2] = w2; w[4 * s + 3] = w3
         }
         for (q in 1u64 until 16) {
           val k = Vec<U32, 4>.load(SLH_SHA256_K, 4 * q)
           for (s in 0u64 until S) {
-            val (a, e) = sha256Rounds4(abcd[s], efgh[s], w[4 * s + (q & 3)] +% k)
+            val (a, e) = slhSha256Rounds4(abcd[s], efgh[s], w[4 * s + (q & 3)] +% k)
             abcd[s] = a; efgh[s] = e
             if (q < 12) {
-              w[4 * s + (q & 3)] = sha256Sched4(w[4 * s + (q & 3)], w[4 * s + ((q + 1) & 3)],
+              w[4 * s + (q & 3)] = slhSha256Sched4(w[4 * s + (q & 3)], w[4 * s + ((q + 1) & 3)],
                 w[4 * s + ((q + 2) & 3)], w[4 * s + ((q + 3) & 3)])
             }
           }

@@ -40,17 +40,17 @@ fun slhSha256Compress(st: &mut Array<Secret<U32>, 8>, blk: &Array<Secret<U8>, 64
   var w3 = Vec<U32, 4>.loadBe(blk, 48)
   for (i in 0u64 until 4) {
     val t = 16 * i
-    val (abcd1, efgh1) = sha256Rounds4(abcd, efgh, w0 +% Vec<U32, 4>.load(SLH_SHA256_K, t))
-    val (abcd2, efgh2) = sha256Rounds4(abcd1, efgh1, w1 +% Vec<U32, 4>.load(SLH_SHA256_K, t + 4))
-    val (abcd3, efgh3) = sha256Rounds4(abcd2, efgh2, w2 +% Vec<U32, 4>.load(SLH_SHA256_K, t + 8))
-    val (abcd4, efgh4) = sha256Rounds4(abcd3, efgh3, w3 +% Vec<U32, 4>.load(SLH_SHA256_K, t + 12))
+    val (abcd1, efgh1) = slhSha256Rounds4(abcd, efgh, w0 +% Vec<U32, 4>.load(SLH_SHA256_K, t))
+    val (abcd2, efgh2) = slhSha256Rounds4(abcd1, efgh1, w1 +% Vec<U32, 4>.load(SLH_SHA256_K, t + 4))
+    val (abcd3, efgh3) = slhSha256Rounds4(abcd2, efgh2, w2 +% Vec<U32, 4>.load(SLH_SHA256_K, t + 8))
+    val (abcd4, efgh4) = slhSha256Rounds4(abcd3, efgh3, w3 +% Vec<U32, 4>.load(SLH_SHA256_K, t + 12))
     abcd = abcd4
     efgh = efgh4
     if (i < 3) {
-      w0 = sha256Sched4(w0, w1, w2, w3)
-      w1 = sha256Sched4(w1, w2, w3, w0)
-      w2 = sha256Sched4(w2, w3, w0, w1)
-      w3 = sha256Sched4(w3, w0, w1, w2)
+      w0 = slhSha256Sched4(w0, w1, w2, w3)
+      w1 = slhSha256Sched4(w1, w2, w3, w0)
+      w2 = slhSha256Sched4(w2, w3, w0, w1)
+      w3 = slhSha256Sched4(w3, w0, w1, w2)
     }
   }
   (abcd0 +% abcd).store(st, 0)
@@ -94,74 +94,74 @@ fun slhSha256Compress4(st: &mut Array<Secret<U32>, 32>, blk: &Array<Secret<U8>, 
   for (group in 0u64 until 4) {
     val t = 16u64 * group
     val k0 = Vec<U32, 4>.load(SLH_SHA256_K, t + 0u64)
-    val (abcd0Next0, efgh0Next0) = sha256Rounds4(abcd0, efgh0, w0_0 +% k0)
+    val (abcd0Next0, efgh0Next0) = slhSha256Rounds4(abcd0, efgh0, w0_0 +% k0)
     abcd0 = abcd0Next0
     efgh0 = efgh0Next0
-    val (abcd1Next0, efgh1Next0) = sha256Rounds4(abcd1, efgh1, w1_0 +% k0)
+    val (abcd1Next0, efgh1Next0) = slhSha256Rounds4(abcd1, efgh1, w1_0 +% k0)
     abcd1 = abcd1Next0
     efgh1 = efgh1Next0
-    val (abcd2Next0, efgh2Next0) = sha256Rounds4(abcd2, efgh2, w2_0 +% k0)
+    val (abcd2Next0, efgh2Next0) = slhSha256Rounds4(abcd2, efgh2, w2_0 +% k0)
     abcd2 = abcd2Next0
     efgh2 = efgh2Next0
-    val (abcd3Next0, efgh3Next0) = sha256Rounds4(abcd3, efgh3, w3_0 +% k0)
+    val (abcd3Next0, efgh3Next0) = slhSha256Rounds4(abcd3, efgh3, w3_0 +% k0)
     abcd3 = abcd3Next0
     efgh3 = efgh3Next0
     val k1 = Vec<U32, 4>.load(SLH_SHA256_K, t + 4u64)
-    val (abcd0Next1, efgh0Next1) = sha256Rounds4(abcd0, efgh0, w0_1 +% k1)
+    val (abcd0Next1, efgh0Next1) = slhSha256Rounds4(abcd0, efgh0, w0_1 +% k1)
     abcd0 = abcd0Next1
     efgh0 = efgh0Next1
-    val (abcd1Next1, efgh1Next1) = sha256Rounds4(abcd1, efgh1, w1_1 +% k1)
+    val (abcd1Next1, efgh1Next1) = slhSha256Rounds4(abcd1, efgh1, w1_1 +% k1)
     abcd1 = abcd1Next1
     efgh1 = efgh1Next1
-    val (abcd2Next1, efgh2Next1) = sha256Rounds4(abcd2, efgh2, w2_1 +% k1)
+    val (abcd2Next1, efgh2Next1) = slhSha256Rounds4(abcd2, efgh2, w2_1 +% k1)
     abcd2 = abcd2Next1
     efgh2 = efgh2Next1
-    val (abcd3Next1, efgh3Next1) = sha256Rounds4(abcd3, efgh3, w3_1 +% k1)
+    val (abcd3Next1, efgh3Next1) = slhSha256Rounds4(abcd3, efgh3, w3_1 +% k1)
     abcd3 = abcd3Next1
     efgh3 = efgh3Next1
     val k2 = Vec<U32, 4>.load(SLH_SHA256_K, t + 8u64)
-    val (abcd0Next2, efgh0Next2) = sha256Rounds4(abcd0, efgh0, w0_2 +% k2)
+    val (abcd0Next2, efgh0Next2) = slhSha256Rounds4(abcd0, efgh0, w0_2 +% k2)
     abcd0 = abcd0Next2
     efgh0 = efgh0Next2
-    val (abcd1Next2, efgh1Next2) = sha256Rounds4(abcd1, efgh1, w1_2 +% k2)
+    val (abcd1Next2, efgh1Next2) = slhSha256Rounds4(abcd1, efgh1, w1_2 +% k2)
     abcd1 = abcd1Next2
     efgh1 = efgh1Next2
-    val (abcd2Next2, efgh2Next2) = sha256Rounds4(abcd2, efgh2, w2_2 +% k2)
+    val (abcd2Next2, efgh2Next2) = slhSha256Rounds4(abcd2, efgh2, w2_2 +% k2)
     abcd2 = abcd2Next2
     efgh2 = efgh2Next2
-    val (abcd3Next2, efgh3Next2) = sha256Rounds4(abcd3, efgh3, w3_2 +% k2)
+    val (abcd3Next2, efgh3Next2) = slhSha256Rounds4(abcd3, efgh3, w3_2 +% k2)
     abcd3 = abcd3Next2
     efgh3 = efgh3Next2
     val k3 = Vec<U32, 4>.load(SLH_SHA256_K, t + 12u64)
-    val (abcd0Next3, efgh0Next3) = sha256Rounds4(abcd0, efgh0, w0_3 +% k3)
+    val (abcd0Next3, efgh0Next3) = slhSha256Rounds4(abcd0, efgh0, w0_3 +% k3)
     abcd0 = abcd0Next3
     efgh0 = efgh0Next3
-    val (abcd1Next3, efgh1Next3) = sha256Rounds4(abcd1, efgh1, w1_3 +% k3)
+    val (abcd1Next3, efgh1Next3) = slhSha256Rounds4(abcd1, efgh1, w1_3 +% k3)
     abcd1 = abcd1Next3
     efgh1 = efgh1Next3
-    val (abcd2Next3, efgh2Next3) = sha256Rounds4(abcd2, efgh2, w2_3 +% k3)
+    val (abcd2Next3, efgh2Next3) = slhSha256Rounds4(abcd2, efgh2, w2_3 +% k3)
     abcd2 = abcd2Next3
     efgh2 = efgh2Next3
-    val (abcd3Next3, efgh3Next3) = sha256Rounds4(abcd3, efgh3, w3_3 +% k3)
+    val (abcd3Next3, efgh3Next3) = slhSha256Rounds4(abcd3, efgh3, w3_3 +% k3)
     abcd3 = abcd3Next3
     efgh3 = efgh3Next3
     if (group < 3) {
-      w0_0 = sha256Sched4(w0_0, w0_1, w0_2, w0_3)
-      w1_0 = sha256Sched4(w1_0, w1_1, w1_2, w1_3)
-      w2_0 = sha256Sched4(w2_0, w2_1, w2_2, w2_3)
-      w3_0 = sha256Sched4(w3_0, w3_1, w3_2, w3_3)
-      w0_1 = sha256Sched4(w0_1, w0_2, w0_3, w0_0)
-      w1_1 = sha256Sched4(w1_1, w1_2, w1_3, w1_0)
-      w2_1 = sha256Sched4(w2_1, w2_2, w2_3, w2_0)
-      w3_1 = sha256Sched4(w3_1, w3_2, w3_3, w3_0)
-      w0_2 = sha256Sched4(w0_2, w0_3, w0_0, w0_1)
-      w1_2 = sha256Sched4(w1_2, w1_3, w1_0, w1_1)
-      w2_2 = sha256Sched4(w2_2, w2_3, w2_0, w2_1)
-      w3_2 = sha256Sched4(w3_2, w3_3, w3_0, w3_1)
-      w0_3 = sha256Sched4(w0_3, w0_0, w0_1, w0_2)
-      w1_3 = sha256Sched4(w1_3, w1_0, w1_1, w1_2)
-      w2_3 = sha256Sched4(w2_3, w2_0, w2_1, w2_2)
-      w3_3 = sha256Sched4(w3_3, w3_0, w3_1, w3_2)
+      w0_0 = slhSha256Sched4(w0_0, w0_1, w0_2, w0_3)
+      w1_0 = slhSha256Sched4(w1_0, w1_1, w1_2, w1_3)
+      w2_0 = slhSha256Sched4(w2_0, w2_1, w2_2, w2_3)
+      w3_0 = slhSha256Sched4(w3_0, w3_1, w3_2, w3_3)
+      w0_1 = slhSha256Sched4(w0_1, w0_2, w0_3, w0_0)
+      w1_1 = slhSha256Sched4(w1_1, w1_2, w1_3, w1_0)
+      w2_1 = slhSha256Sched4(w2_1, w2_2, w2_3, w2_0)
+      w3_1 = slhSha256Sched4(w3_1, w3_2, w3_3, w3_0)
+      w0_2 = slhSha256Sched4(w0_2, w0_3, w0_0, w0_1)
+      w1_2 = slhSha256Sched4(w1_2, w1_3, w1_0, w1_1)
+      w2_2 = slhSha256Sched4(w2_2, w2_3, w2_0, w2_1)
+      w3_2 = slhSha256Sched4(w3_2, w3_3, w3_0, w3_1)
+      w0_3 = slhSha256Sched4(w0_3, w0_0, w0_1, w0_2)
+      w1_3 = slhSha256Sched4(w1_3, w1_0, w1_1, w1_2)
+      w2_3 = slhSha256Sched4(w2_3, w2_0, w2_1, w2_2)
+      w3_3 = slhSha256Sched4(w3_3, w3_0, w3_1, w3_2)
     }
   }
   (abcd0Init +% abcd0).store(st, 0)
@@ -319,7 +319,7 @@ fun slhSha256Prefix(hash: &SlhHash, a: &SlhAddress, distinctKeys: Bool): SlhSha2
     if (lane == 0u64 || distinctKeys) {
       val key = a.keyPair +% lane.truncU32()
       val words = slhSha256FirstWords(a.copy(keyPair = key))
-      val (q0Abcd, q0Efgh) = sha256Rounds4(abcd, efgh, words +% k0)
+      val (q0Abcd, q0Efgh) = slhSha256Rounds4(abcd, efgh, words +% k0)
       words.store(prefix.words, 4u64 * lane)
       q0Abcd.store(prefix.state, 8u64 * lane)
       q0Efgh.store(prefix.state, 8u64 * lane + 4u64)
@@ -372,28 +372,28 @@ inline fun slhSha256Packed4(
     var w1_0 = slhSha256FunnelLo(abcd0, Vec<U32, 4>(suffix0 | (addr0 >> 16), addr0 << 16, 0, 0))
     var w2_0 = slhSha256FunnelHi(abcd0, efgh0, payload)
     var w3_0 = slhSha256LastWords(efgh0, payload)
-    var w0_0 = sha256Sched4(Vec<U32, 4>.load(prefix.words, 4u64 * prefix0), w1_0, w2_0, w3_0)
+    var w0_0 = slhSha256Sched4(Vec<U32, 4>.load(prefix.words, 4u64 * prefix0), w1_0, w2_0, w3_0)
     abcd0 = Vec<U32, 4>.load(prefix.state, 8u64 * prefix0)
     efgh0 = Vec<U32, 4>.load(prefix.state, 8u64 * prefix0 + 4u64)
     val addr1 = index1 +% step
     var w1_1 = slhSha256FunnelLo(abcd1, Vec<U32, 4>(suffix1 | (addr1 >> 16), addr1 << 16, 0, 0))
     var w2_1 = slhSha256FunnelHi(abcd1, efgh1, payload)
     var w3_1 = slhSha256LastWords(efgh1, payload)
-    var w0_1 = sha256Sched4(Vec<U32, 4>.load(prefix.words, 4u64 * prefix1), w1_1, w2_1, w3_1)
+    var w0_1 = slhSha256Sched4(Vec<U32, 4>.load(prefix.words, 4u64 * prefix1), w1_1, w2_1, w3_1)
     abcd1 = Vec<U32, 4>.load(prefix.state, 8u64 * prefix1)
     efgh1 = Vec<U32, 4>.load(prefix.state, 8u64 * prefix1 + 4u64)
     val addr2 = index2 +% step
     var w1_2 = slhSha256FunnelLo(abcd2, Vec<U32, 4>(suffix2 | (addr2 >> 16), addr2 << 16, 0, 0))
     var w2_2 = slhSha256FunnelHi(abcd2, efgh2, payload)
     var w3_2 = slhSha256LastWords(efgh2, payload)
-    var w0_2 = sha256Sched4(Vec<U32, 4>.load(prefix.words, 4u64 * prefix2), w1_2, w2_2, w3_2)
+    var w0_2 = slhSha256Sched4(Vec<U32, 4>.load(prefix.words, 4u64 * prefix2), w1_2, w2_2, w3_2)
     abcd2 = Vec<U32, 4>.load(prefix.state, 8u64 * prefix2)
     efgh2 = Vec<U32, 4>.load(prefix.state, 8u64 * prefix2 + 4u64)
     val addr3 = index3 +% step
     var w1_3 = slhSha256FunnelLo(abcd3, Vec<U32, 4>(suffix3 | (addr3 >> 16), addr3 << 16, 0, 0))
     var w2_3 = slhSha256FunnelHi(abcd3, efgh3, payload)
     var w3_3 = slhSha256LastWords(efgh3, payload)
-    var w0_3 = sha256Sched4(Vec<U32, 4>.load(prefix.words, 4u64 * prefix3), w1_3, w2_3, w3_3)
+    var w0_3 = slhSha256Sched4(Vec<U32, 4>.load(prefix.words, 4u64 * prefix3), w1_3, w2_3, w3_3)
     abcd3 = Vec<U32, 4>.load(prefix.state, 8u64 * prefix3)
     efgh3 = Vec<U32, 4>.load(prefix.state, 8u64 * prefix3 + 4u64)
 
@@ -402,95 +402,95 @@ inline fun slhSha256Packed4(
     for (group in 0u64 until 3u64) {
       val t = 16u64 * group + 4u64
       val k1 = Vec<U32, 4>.load(SLH_SHA256_K, t)
-      val (a1_0, e1_0) = sha256Rounds4(abcd0, efgh0, w1_0 +% k1)
+      val (a1_0, e1_0) = slhSha256Rounds4(abcd0, efgh0, w1_0 +% k1)
       abcd0 = a1_0; efgh0 = e1_0
-      val (a1_1, e1_1) = sha256Rounds4(abcd1, efgh1, w1_1 +% k1)
+      val (a1_1, e1_1) = slhSha256Rounds4(abcd1, efgh1, w1_1 +% k1)
       abcd1 = a1_1; efgh1 = e1_1
-      val (a1_2, e1_2) = sha256Rounds4(abcd2, efgh2, w1_2 +% k1)
+      val (a1_2, e1_2) = slhSha256Rounds4(abcd2, efgh2, w1_2 +% k1)
       abcd2 = a1_2; efgh2 = e1_2
-      val (a1_3, e1_3) = sha256Rounds4(abcd3, efgh3, w1_3 +% k1)
+      val (a1_3, e1_3) = slhSha256Rounds4(abcd3, efgh3, w1_3 +% k1)
       abcd3 = a1_3; efgh3 = e1_3
-      w1_0 = sha256Sched4(w1_0, w2_0, w3_0, w0_0)
-      w1_1 = sha256Sched4(w1_1, w2_1, w3_1, w0_1)
-      w1_2 = sha256Sched4(w1_2, w2_2, w3_2, w0_2)
-      w1_3 = sha256Sched4(w1_3, w2_3, w3_3, w0_3)
+      w1_0 = slhSha256Sched4(w1_0, w2_0, w3_0, w0_0)
+      w1_1 = slhSha256Sched4(w1_1, w2_1, w3_1, w0_1)
+      w1_2 = slhSha256Sched4(w1_2, w2_2, w3_2, w0_2)
+      w1_3 = slhSha256Sched4(w1_3, w2_3, w3_3, w0_3)
 
       val k2 = Vec<U32, 4>.load(SLH_SHA256_K, t + 4u64)
-      val (a2_0, e2_0) = sha256Rounds4(abcd0, efgh0, w2_0 +% k2)
+      val (a2_0, e2_0) = slhSha256Rounds4(abcd0, efgh0, w2_0 +% k2)
       abcd0 = a2_0; efgh0 = e2_0
-      val (a2_1, e2_1) = sha256Rounds4(abcd1, efgh1, w2_1 +% k2)
+      val (a2_1, e2_1) = slhSha256Rounds4(abcd1, efgh1, w2_1 +% k2)
       abcd1 = a2_1; efgh1 = e2_1
-      val (a2_2, e2_2) = sha256Rounds4(abcd2, efgh2, w2_2 +% k2)
+      val (a2_2, e2_2) = slhSha256Rounds4(abcd2, efgh2, w2_2 +% k2)
       abcd2 = a2_2; efgh2 = e2_2
-      val (a2_3, e2_3) = sha256Rounds4(abcd3, efgh3, w2_3 +% k2)
+      val (a2_3, e2_3) = slhSha256Rounds4(abcd3, efgh3, w2_3 +% k2)
       abcd3 = a2_3; efgh3 = e2_3
-      w2_0 = sha256Sched4(w2_0, w3_0, w0_0, w1_0)
-      w2_1 = sha256Sched4(w2_1, w3_1, w0_1, w1_1)
-      w2_2 = sha256Sched4(w2_2, w3_2, w0_2, w1_2)
-      w2_3 = sha256Sched4(w2_3, w3_3, w0_3, w1_3)
+      w2_0 = slhSha256Sched4(w2_0, w3_0, w0_0, w1_0)
+      w2_1 = slhSha256Sched4(w2_1, w3_1, w0_1, w1_1)
+      w2_2 = slhSha256Sched4(w2_2, w3_2, w0_2, w1_2)
+      w2_3 = slhSha256Sched4(w2_3, w3_3, w0_3, w1_3)
 
       val k3 = Vec<U32, 4>.load(SLH_SHA256_K, t + 8u64)
-      val (a3_0, e3_0) = sha256Rounds4(abcd0, efgh0, w3_0 +% k3)
+      val (a3_0, e3_0) = slhSha256Rounds4(abcd0, efgh0, w3_0 +% k3)
       abcd0 = a3_0; efgh0 = e3_0
-      val (a3_1, e3_1) = sha256Rounds4(abcd1, efgh1, w3_1 +% k3)
+      val (a3_1, e3_1) = slhSha256Rounds4(abcd1, efgh1, w3_1 +% k3)
       abcd1 = a3_1; efgh1 = e3_1
-      val (a3_2, e3_2) = sha256Rounds4(abcd2, efgh2, w3_2 +% k3)
+      val (a3_2, e3_2) = slhSha256Rounds4(abcd2, efgh2, w3_2 +% k3)
       abcd2 = a3_2; efgh2 = e3_2
-      val (a3_3, e3_3) = sha256Rounds4(abcd3, efgh3, w3_3 +% k3)
+      val (a3_3, e3_3) = slhSha256Rounds4(abcd3, efgh3, w3_3 +% k3)
       abcd3 = a3_3; efgh3 = e3_3
-      w3_0 = sha256Sched4(w3_0, w0_0, w1_0, w2_0)
-      w3_1 = sha256Sched4(w3_1, w0_1, w1_1, w2_1)
-      w3_2 = sha256Sched4(w3_2, w0_2, w1_2, w2_2)
-      w3_3 = sha256Sched4(w3_3, w0_3, w1_3, w2_3)
+      w3_0 = slhSha256Sched4(w3_0, w0_0, w1_0, w2_0)
+      w3_1 = slhSha256Sched4(w3_1, w0_1, w1_1, w2_1)
+      w3_2 = slhSha256Sched4(w3_2, w0_2, w1_2, w2_2)
+      w3_3 = slhSha256Sched4(w3_3, w0_3, w1_3, w2_3)
 
       val k4 = Vec<U32, 4>.load(SLH_SHA256_K, t + 12u64)
-      val (a4_0, e4_0) = sha256Rounds4(abcd0, efgh0, w0_0 +% k4)
+      val (a4_0, e4_0) = slhSha256Rounds4(abcd0, efgh0, w0_0 +% k4)
       abcd0 = a4_0; efgh0 = e4_0
-      val (a4_1, e4_1) = sha256Rounds4(abcd1, efgh1, w0_1 +% k4)
+      val (a4_1, e4_1) = slhSha256Rounds4(abcd1, efgh1, w0_1 +% k4)
       abcd1 = a4_1; efgh1 = e4_1
-      val (a4_2, e4_2) = sha256Rounds4(abcd2, efgh2, w0_2 +% k4)
+      val (a4_2, e4_2) = slhSha256Rounds4(abcd2, efgh2, w0_2 +% k4)
       abcd2 = a4_2; efgh2 = e4_2
-      val (a4_3, e4_3) = sha256Rounds4(abcd3, efgh3, w0_3 +% k4)
+      val (a4_3, e4_3) = slhSha256Rounds4(abcd3, efgh3, w0_3 +% k4)
       abcd3 = a4_3; efgh3 = e4_3
       if (group < 2u64) {
-        w0_0 = sha256Sched4(w0_0, w1_0, w2_0, w3_0)
-        w0_1 = sha256Sched4(w0_1, w1_1, w2_1, w3_1)
-        w0_2 = sha256Sched4(w0_2, w1_2, w2_2, w3_2)
-        w0_3 = sha256Sched4(w0_3, w1_3, w2_3, w3_3)
+        w0_0 = slhSha256Sched4(w0_0, w1_0, w2_0, w3_0)
+        w0_1 = slhSha256Sched4(w0_1, w1_1, w2_1, w3_1)
+        w0_2 = slhSha256Sched4(w0_2, w1_2, w2_2, w3_2)
+        w0_3 = slhSha256Sched4(w0_3, w1_3, w2_3, w3_3)
       }
     }
 
     val k13 = Vec<U32, 4>.load(SLH_SHA256_K, 52)
-    val (a13_0, e13_0) = sha256Rounds4(abcd0, efgh0, w1_0 +% k13)
+    val (a13_0, e13_0) = slhSha256Rounds4(abcd0, efgh0, w1_0 +% k13)
     abcd0 = a13_0; efgh0 = e13_0
-    val (a13_1, e13_1) = sha256Rounds4(abcd1, efgh1, w1_1 +% k13)
+    val (a13_1, e13_1) = slhSha256Rounds4(abcd1, efgh1, w1_1 +% k13)
     abcd1 = a13_1; efgh1 = e13_1
-    val (a13_2, e13_2) = sha256Rounds4(abcd2, efgh2, w1_2 +% k13)
+    val (a13_2, e13_2) = slhSha256Rounds4(abcd2, efgh2, w1_2 +% k13)
     abcd2 = a13_2; efgh2 = e13_2
-    val (a13_3, e13_3) = sha256Rounds4(abcd3, efgh3, w1_3 +% k13)
+    val (a13_3, e13_3) = slhSha256Rounds4(abcd3, efgh3, w1_3 +% k13)
     abcd3 = a13_3; efgh3 = e13_3
 
     val k14 = Vec<U32, 4>.load(SLH_SHA256_K, 56)
-    val (a14_0, e14_0) = sha256Rounds4(abcd0, efgh0, w2_0 +% k14)
+    val (a14_0, e14_0) = slhSha256Rounds4(abcd0, efgh0, w2_0 +% k14)
     abcd0 = a14_0; efgh0 = e14_0
-    val (a14_1, e14_1) = sha256Rounds4(abcd1, efgh1, w2_1 +% k14)
+    val (a14_1, e14_1) = slhSha256Rounds4(abcd1, efgh1, w2_1 +% k14)
     abcd1 = a14_1; efgh1 = e14_1
-    val (a14_2, e14_2) = sha256Rounds4(abcd2, efgh2, w2_2 +% k14)
+    val (a14_2, e14_2) = slhSha256Rounds4(abcd2, efgh2, w2_2 +% k14)
     abcd2 = a14_2; efgh2 = e14_2
-    val (a14_3, e14_3) = sha256Rounds4(abcd3, efgh3, w2_3 +% k14)
+    val (a14_3, e14_3) = slhSha256Rounds4(abcd3, efgh3, w2_3 +% k14)
     abcd3 = a14_3; efgh3 = e14_3
 
     val k15 = Vec<U32, 4>.load(SLH_SHA256_K, 60)
-    val (a15_0, e15_0) = sha256Rounds4(abcd0, efgh0, w3_0 +% k15)
+    val (a15_0, e15_0) = slhSha256Rounds4(abcd0, efgh0, w3_0 +% k15)
     abcd0 = a15_0
     if (!narrow) { efgh0 = e15_0 }
-    val (a15_1, e15_1) = sha256Rounds4(abcd1, efgh1, w3_1 +% k15)
+    val (a15_1, e15_1) = slhSha256Rounds4(abcd1, efgh1, w3_1 +% k15)
     abcd1 = a15_1
     if (!narrow) { efgh1 = e15_1 }
-    val (a15_2, e15_2) = sha256Rounds4(abcd2, efgh2, w3_2 +% k15)
+    val (a15_2, e15_2) = slhSha256Rounds4(abcd2, efgh2, w3_2 +% k15)
     abcd2 = a15_2
     if (!narrow) { efgh2 = e15_2 }
-    val (a15_3, e15_3) = sha256Rounds4(abcd3, efgh3, w3_3 +% k15)
+    val (a15_3, e15_3) = slhSha256Rounds4(abcd3, efgh3, w3_3 +% k15)
     abcd3 = a15_3
     if (!narrow) { efgh3 = e15_3 }
 
