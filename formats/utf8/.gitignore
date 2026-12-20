@@ -1,0 +1,9 @@
+out/
+bench/rust/target/
+bench/wasm/rust/target/
+deps/clever/clever
+deps/simdutf/*
+!deps/simdutf/SHA256
+__pycache__/
+*.pyc
+bench/rust/target-native/

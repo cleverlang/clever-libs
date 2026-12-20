@@ -1,0 +1,247 @@
+package utf8
+
+// Laws `clever test` runs in the interpreter, where each vector primitive is its SPEC-v1 §7
+// meaning (VecPrim.eval): the vector code against the scalar code and the lane functions
+// src/laws.clvr proves. The kernel does not translate vector code, so these are tested, not
+// proven (tests/tested_laws.txt lists them; the gate runs each with --n 2000, --full 20000).
+
+// ---- inputs -----------------------------------------------------------------------------------
+
+inline fun lcg(s: U64): U64 = s *% 6364136223846793005u64 +% 1442695040888963407u64
+
+// a scalar of the class picked by `r`: ASCII, 2-byte, 3-byte (CJK or any BMP), 4-byte
+fun pickScalar(r: U64, mix: U64): U64 {
+  val cls = (r >> 3) % (mix % 6u64 + 1u64)
+  val x = r >> 8
+  if (cls == 0u64) { return 0x20u64 + x % 95u64 }
+  if (cls == 1u64) { return 0x80u64 + x % 0x780u64 }
+  if (cls == 2u64) { return 0x4E00u64 + x % 0x5000u64 }
+  if (cls == 3u64) {
+    val c = 0x800u64 + x % 0xF800u64
+    return if (c >= 0xD800u64 && c <= 0xDFFFu64) { c + 0x800u64 } else { c }
+  }
+  if (cls == 4u64) { return 0x10000u64 + x % 0x100000u64 }
+  0x20u64 + x % 95u64
+}
+
+// valid UTF-8 of up to `n` characters from the seed; when `bad` is not 0, the byte at
+// bad % len is replaced by bad >> 8 (which may or may not break the text)
+fun genUtf8(seed: U64, n: U64, mix: U64, bad: U64): Bytes {
+  var tmp = Bytes.zeros(4u64 * n + 4u64)
+  var o = 0u64
+  var s = seed
+  for (k in 0u64 until n) {
+    s = lcg(s)
+    val o2 = utf8Put(tmp, o, pickScalar(s >> 16, mix))
+    if (isError(o2)) { break }
+    o = o2
+  }
+  var out = Bytes.zeros(o)
+  for (i in 0u64 until o) {
+    if (i < tmp.len) { out[i] = tmp[i] }
+  }
+  if (bad != 0u64 && o > 0u64) { out[bad % o] = (bad >> 8).truncU8() }
+  out
+}
+
+fun genUnits16(seed: U64, n: U64, bad: U64): Buf<U16> {
+  val b = genUtf8(seed, n, 5u64, 0u64)
+  var u = Buf<U16>.zeros(b.len)
+  val r = utf8To16From(u, b, 0u64, 0u64)
+  var out = Buf<U16>.zeros(if (isError(r)) { 0u64 } else { r })
+  for (i in 0u64 until out.len) {
+    if (i < u.len) { out[i] = u[i] }
+  }
+  if (bad != 0u64 && out.len > 0u64) { out[bad % out.len] = (bad >> 8).truncU16() }
+  out
+}
+
+// ---- the whole functions: vectors and scalar code agree -------------------------------------
+
+law t_validate(seed: U64, n: U8, mix: U8, bad: U64):
+  utf8Validate(genUtf8(seed, n.toU64() * 2u64, mix.toU64(), bad))
+    == utf8ValidateFrom(genUtf8(seed, n.toU64() * 2u64, mix.toU64(), bad), 0u64)
+
+fun to16Same(b: &Bytes, cap: U64): Bool {
+  var x = Buf<U16>.zeros(cap)
+  var y = Buf<U16>.zeros(cap)
+  val r = utf8To16(x, b)
+  val s = utf8To16From(y, b, 0u64, 0u64)
+  if (r != s) { return false }
+  if (isError(r)) { return true }
+  for (i in 0u64 until r) {
+    if (i < x.len && i < y.len && x[i] != y[i]) { return false }
+  }
+  true
+}
+
+law t_utf8_to_utf16(seed: U64, n: U8, mix: U8, bad: U64, cut: U8):
+  to16Same(genUtf8(seed, n.toU64() * 2u64, mix.toU64(), bad),
+    if (cut < 200u8) { 1000u64 } else { cut.toU64() % 64u64 })
+
+fun to32Same(b: &Bytes, cap: U64): Bool {
+  var x = Buf<U32>.zeros(cap)
+  var y = Buf<U32>.zeros(cap)
+  val r = utf8To32(x, b)
+  val s = utf8To32From(y, b, 0u64, 0u64)
+  if (r != s) { return false }
+  if (isError(r)) { return true }
+  for (i in 0u64 until r) {
+    if (i < x.len && i < y.len && x[i] != y[i]) { return false }
+  }
+  true
+}
+
+law t_utf8_to_utf32(seed: U64, n: U8, mix: U8, bad: U64, cut: U8):
+  to32Same(genUtf8(seed, n.toU64() * 2u64, mix.toU64(), bad),
+    if (cut < 200u8) { 1000u64 } else { cut.toU64() % 64u64 })
+
+fun from16Same(u: &Buf<U16>, cap: U64): Bool {
+  var x = Bytes.zeros(cap)
+  var y = Bytes.zeros(cap)
+  val r = utf16To8(x, u)
+  val s = utf16To8From(y, u, 0u64, 0u64)
+  if (r != s) { return false }
+  if (isError(r)) { return true }
+  for (i in 0u64 until r) {
+    if (i < x.len && i < y.len && x[i] != y[i]) { return false }
+  }
+  true
+}
+
+law t_utf16_to_utf8(seed: U64, n: U8, bad: U64, cut: U8):
+  from16Same(genUnits16(seed, n.toU64() * 2u64, bad), if (cut < 200u8) { 3000u64 } else { cut.toU64() % 64u64 })
+
+law t_utf16_validate(seed: U64, n: U8, bad: U64):
+  utf16Validate(genUnits16(seed, n.toU64() * 2u64, bad)) == utf16ValidateFrom(genUnits16(seed, n.toU64() * 2u64, bad), 0u64)
+
+// ---- lanes: the vector kernels are the lane functions of src/laws.clvr -------------------------
+
+inline fun byteOf(lo: U64, hi: U64, i: U64): U8 =
+  if (i < 8u64) { (lo >> (8u64 * i)).truncU8() } else { (hi >> (8u64 * (i - 8u64))).truncU8() }
+inline fun vecOf(lo: U64, hi: U64): Vec<U8, 16> = Vec<U8, 16>.from(Vec<U64, 2>(lo, hi))
+
+// byte k of `previous ++ x` (k = 16 + j for lane j of x)
+inline fun win(pl: U64, ph: U64, xl: U64, xh: U64, k: U64): U8 =
+  if (k < 16u64) { byteOf(pl, ph, k) } else { byteOf(xl, xh, k - 16u64) }
+
+fun klLanesAgree(pl: U64, ph: U64, xl: U64, xh: U64): Bool {
+  val e = Vec<U64, 2>.from(klCheck16(vecOf(xl, xh), vecOf(pl, ph)))
+  val el = e.lane(0)
+  val eh = e.lane(1)
+  for (j in 0u64 until 16u64) {
+    val k = 16u64 + j
+    val want = klLane(win(pl, ph, xl, xh, k - 3u64), win(pl, ph, xl, xh, k - 2u64), win(pl, ph, xl, xh, k - 1u64),
+      win(pl, ph, xl, xh, k))
+    if (byteOf(el, eh, j) != want) { return false }
+  }
+  true
+}
+
+law t_kl_lanes(pl: U64, ph: U64, xl: U64, xh: U64): klLanesAgree(pl, ph, xl, xh)
+
+// the same with bytes drawn from the interesting ones (leads, continuation edges, ASCII)
+inline fun edgeByte(r: U64): U8 {
+  val t = Vec<U64, 2>(0xF8F5F4F0EDE0C2C0u64, 0x7F00BFA09F908F80u64)
+  byteOf(t.lane(0), t.lane(1), r & 15u64)
+}
+fun edgeWord(s: U64): U64 {
+  var w = 0u64
+  for (k in 0u64 until 8u64) { w = w | (edgeByte(s >> (4u64 * k)).toU64() << (8u64 * k)) }
+  w
+}
+law t_kl_lanes_edges(a: U64, b: U64, c: U64, d: U64):
+  klLanesAgree(edgeWord(a), edgeWord(b), edgeWord(c), edgeWord(d))
+
+fun b64LanesAgree(lo: U64, hi: U64, url: Bool): Bool {
+  val v = vecOf(lo, hi) & Vec<U8, 16>.splat(63)
+  val ev = Vec<U64, 2>.from(b64EncodeLanes(v, url))
+  val (dv, bad) = b64DecodeLanes(vecOf(lo, hi), url)
+  val d = Vec<U64, 2>.from(dv)
+  val bd = Vec<U64, 2>.from(bad)
+  for (j in 0u64 until 16u64) {
+    val x = byteOf(lo, hi, j)
+    if (byteOf(ev.lane(0), ev.lane(1), j) != encLane(x & 63u8, url)) { return false }
+    if (byteOf(bd.lane(0), bd.lane(1), j) != decBad(x, url)) { return false }
+    if (decBad(x, url) == 0u8 && byteOf(d.lane(0), d.lane(1), j) != decVal(x, url)) { return false }
+  }
+  true
+}
+
+law t_b64_lanes(lo: U64, hi: U64, url: Bool): b64LanesAgree(lo, hi, url)
+
+// b64Encode12 / b64Pack16 are encSplit / decPack on each 3-byte group / 32-bit lane
+fun b64GroupsAgree(lo: U64, hi: U64): Bool {
+  val e = Vec<U32, 4>.from(b64Encode12(vecOf(lo, hi), false))
+  val p = Vec<U64, 2>.from(b64Pack16(vecOf(lo, hi) & Vec<U8, 16>.splat(63)))
+  val w = Vec<U32, 4>.from(vecOf(lo, hi) & Vec<U8, 16>.splat(63))
+  for (g in 0u64 until 4u64) {
+    val x = (byteOf(lo, hi, 3u64 * g).toU32() << 16) | (byteOf(lo, hi, 3u64 * g + 1u64).toU32() << 8)
+      | byteOf(lo, hi, 3u64 * g + 2u64).toU32()
+    val lane = if (g == 0u64) { e.lane(0) } else if (g == 1u64) { e.lane(1) } else if (g == 2u64) { e.lane(2) } else { e.lane(3) }
+    var want = 0u32
+    for (k in 0u64 until 4u64) {
+      want = want | (encLane(((encSplit(x) >> (8u32 * k.truncU32())) & 63u32).truncU8(), false).toU32() << (8u32 * k.truncU32()))
+    }
+    if (lane != want) { return false }
+    val wl = if (g == 0u64) { w.lane(0) } else if (g == 1u64) { w.lane(1) } else if (g == 2u64) { w.lane(2) } else { w.lane(3) }
+    val y = decPack(wl)
+    for (k in 0u64 until 3u64) {
+      if (byteOf(p.lane(0), p.lane(1), 3u64 * g + k) != (y >> (16u32 - 8u32 * k.truncU32())).truncU8()) { return false }
+    }
+  }
+  byteOf(p.lane(0), p.lane(1), 12u64) == 0u8 && byteOf(p.lane(0), p.lane(1), 15u64) == 0u8
+}
+
+law t_b64_groups(lo: U64, hi: U64): b64GroupsAgree(lo, hi)
+
+// ---- Base64 end to end ------------------------------------------------------------------------
+
+fun b64RoundTrip(seed: U64, n: U64, opt: U64): Bool {
+  var raw = Bytes.zeros(n)
+  var s = seed
+  for (i in 0u64 until n) {
+    s = lcg(s)
+    raw[i] = (s >> 56).truncU8()
+  }
+  var t = Bytes.zeros(b64EncodedLen(n, opt))
+  val k = b64Encode(t, raw, opt)
+  if (isError(k) || k != t.len) { return false }
+  var back = Bytes.zeros(n)
+  val m = b64Decode(back, t, opt)
+  if (m != n) { return false }
+  var y = Bytes.zeros(n)
+  if (b64DecodeTail(y, t, 0u64, 0u64, opt) != n) { return false }
+  for (i in 0u64 until n) {
+    if (back[i] != raw[i] || y[i] != raw[i]) { return false }
+  }
+  true
+}
+
+law t_b64_roundtrip(seed: U64, n: U8, opt: U8): b64RoundTrip(seed, n.toU64(), opt.toU64() & 3u64)
+
+// the vector decoder and the scalar one agree on any text (errors included)
+fun b64DecSame(seed: U64, n: U64, opt: U64, bad: U64): Bool {
+  var raw = Bytes.zeros(n)
+  var s = seed
+  for (i in 0u64 until n) {
+    s = lcg(s)
+    raw[i] = (s >> 56).truncU8()
+  }
+  var t = Bytes.zeros(b64EncodedLen(n, opt))
+  b64Encode(t, raw, opt)
+  if (bad != 0u64 && t.len > 0u64) { t[bad % t.len] = (bad >> 8).truncU8() }
+  var x = Bytes.zeros(n + 3u64)
+  var y = Bytes.zeros(n + 3u64)
+  val r = b64Decode(x, t, opt)
+  val q = if (y.len < b64DecodedLen(t, opt)) { err(OUTPUT_BUFFER_TOO_SMALL, 0u64) } else { b64DecodeTail(y, t, 0u64, 0u64, opt) }
+  if (r != q) { return false }
+  if (isError(r)) { return true }
+  for (i in 0u64 until r) {
+    if (i < x.len && i < y.len && x[i] != y[i]) { return false }
+  }
+  true
+}
+
+law t_b64_decode_vs_scalar(seed: U64, n: U8, opt: U8, bad: U64):
+  b64DecSame(seed, n.toU64(), opt.toU64() & 3u64, bad)

@@ -1,0 +1,16 @@
+clever-utf8 is written in Clever. Parts are adapted from other work:
+
+- The three Keiser-Lemire nibble tables of src/validate.clv (and their words in
+  src/laws.clv and tools/gen_tables.py) are those of simdutf
+  (https://github.com/simdutf/simdutf, Apache-2.0 OR MIT; Copyright the simdutf authors),
+  from J. Keiser and D. Lemire, "Validating UTF-8 in less than one instruction per byte",
+  Software: Practice and Experience 51(5), 2021.
+- The Base64 vector method (nibble classification, an offset table indexed by the high
+  nibble, the encoder's saturating-subtraction offset table) is W. Muła's and D. Lemire's
+  ("Faster Base64 Encoding and Decoding Using AVX2 Instructions", ACM TWEB 12(3), 2018); the
+  tables here are computed from the RFC 4648 alphabets by tools/gen_tables.py.
+- The error codes and their order are simdutf's `error_code` and the order of its scalar
+  `validate_with_errors`, so results compare field by field.
+
+simdutf 9.4.0 (deps/simdutf, fetched by tools/fetch_deps.sh) is used only by the tests and
+benchmarks, as are the Rust crates simdutf8, base64 and base64-simd (bench/rust).

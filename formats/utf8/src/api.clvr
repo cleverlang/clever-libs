@@ -1,0 +1,78 @@
+package utf8
+
+// The exports (docs/DESIGN.md §1). Every one is @noabort(strict): no input makes it trap,
+// and the gate (tests/run.sh) checks that none keeps a trap site in C or Wasm.
+
+// ---- results
+
+@noabort(strict)
+export fun clever_utf8_is_error(r: U64): Bool = isError(r)
+
+@noabort(strict)
+export fun clever_utf8_error_code(r: U64): U64 = errCode(r)
+
+@noabort(strict)
+export fun clever_utf8_error_pos(r: U64): U64 = errPos(r)
+
+// ---- validation
+
+@noabort(strict)
+export fun clever_utf8_validate(src: &Bytes): U64 = utf8Validate(src)
+
+@noabort(strict)
+export fun clever_utf16le_validate(src: &Slice<U16>): U64 = utf16Validate(src)
+
+@noabort(strict)
+export fun clever_utf32_validate(src: &Slice<U32>): U64 = utf32Validate(src)
+
+// ---- transcoding
+
+@noabort(strict)
+export fun clever_utf8_to_utf16le(dst: &mut Slice<U16>, src: &Bytes): U64 = utf8To16(dst, src)
+
+@noabort(strict)
+export fun clever_utf8_to_utf32(dst: &mut Slice<U32>, src: &Bytes): U64 = utf8To32(dst, src)
+
+@noabort(strict)
+export fun clever_utf16le_to_utf8(dst: &mut Slice<U8>, src: &Slice<U16>): U64 = utf16To8(dst, src)
+
+@noabort(strict)
+export fun clever_utf32_to_utf8(dst: &mut Slice<U8>, src: &Slice<U32>): U64 = utf32To8(dst, src)
+
+@noabort(strict)
+export fun clever_latin1_to_utf8(dst: &mut Slice<U8>, src: &Bytes): U64 = latin1To8(dst, src)
+
+@noabort(strict)
+export fun clever_utf8_to_latin1(dst: &mut Slice<U8>, src: &Bytes): U64 = utf8ToLatin1(dst, src)
+
+// ---- sizes (of the transcode of valid input)
+
+@noabort(strict)
+export fun clever_utf16_len_from_utf8(src: &Bytes): U64 = utf16LenFromUtf8(src)
+
+@noabort(strict)
+export fun clever_utf8_len_from_utf16le(src: &Slice<U16>): U64 = utf8LenFromUtf16(src)
+
+@noabort(strict)
+export fun clever_utf8_len_from_utf32(src: &Slice<U32>): U64 = utf8LenFromUtf32(src)
+
+@noabort(strict)
+export fun clever_utf8_len_from_latin1(src: &Bytes): U64 = utf8LenFromLatin1(src)
+
+// ---- Base64 (opt: 0 standard, 1 URL-safe unpadded, 2 standard unpadded, 3 URL-safe padded;
+// any other value is read as opt & 3)
+
+@noabort(strict)
+export fun clever_base64_encode(dst: &mut Slice<U8>, src: &Bytes, opt: U32): U64 =
+  b64Encode(dst, src, opt.toU64() & 3u64)
+
+@noabort(strict)
+export fun clever_base64_decode(dst: &mut Slice<U8>, src: &Bytes, opt: U32): U64 =
+  b64Decode(dst, src, opt.toU64() & 3u64)
+
+@noabort(strict)
+export fun clever_base64_encoded_len(n: U64, opt: U32): U64 =
+  if (n >= 0x3000_0000_0000_0000u64) { err(OUTPUT_BUFFER_TOO_SMALL, 0u64) } else { b64EncodedLen(n, opt.toU64() & 3u64) }
+
+@noabort(strict)
+export fun clever_base64_decoded_len(src: &Bytes, opt: U32): U64 = b64DecodedLen(src, opt.toU64() & 3u64)

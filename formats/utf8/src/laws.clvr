@@ -1,0 +1,237 @@
+package utf8
+
+// Laws, proven by the Clever kernel (`clever prove`: `proof by bv` bit-blasts the claim,
+// a SAT solver refutes its negation and the kernel checks the LRAT certificate; no `sorry`,
+// no trusted shortcut). docs/DESIGN.md §5 says what they cover and what is tested instead.
+//
+// The vector tables appear here as pairs of 64-bit words (byte i of the table is byte i of
+// lo ++ hi, little-endian); tools/gen_tables.py --check makes sure they are the bytes of the
+// `Vec<U8, 16>(..)` literals in src/validate.clvr and src/base64.clvr. A table lookup per lane
+// is `lookup16`'s meaning (SPEC-v1 §7.1: lane j of the result is table[idx[j]] for idx[j] <
+// 16, else 0), written for one lane.
+
+inline fun tbl(lo: U64, hi: U64, i: U8): U8 =
+  if (i < 8u8) { (lo >> (8u64 * i.toU64())).truncU8() }
+  else if (i < 16u8) { (hi >> (8u64 * (i.toU64() - 8u64))).truncU8() }
+  else { 0u8 }
+
+inline fun inR(x: U8, lo: U8, hi: U8): Bool = x >= lo && x <= hi
+
+// ---- RFC 3629 §4: the well-formed sequences, as the RFC's table writes them ------------------
+
+fun wf1(b0: U8): Bool = b0 <= 0x7Fu8
+fun wf2(b0: U8, b1: U8): Bool = inR(b0, 0xC2u8, 0xDFu8) && inR(b1, 0x80u8, 0xBFu8)
+fun wf3(b0: U8, b1: U8, b2: U8): Bool =
+  inR(b2, 0x80u8, 0xBFu8) && (
+    (b0 == 0xE0u8 && inR(b1, 0xA0u8, 0xBFu8))
+    || (inR(b0, 0xE1u8, 0xECu8) && inR(b1, 0x80u8, 0xBFu8))
+    || (b0 == 0xEDu8 && inR(b1, 0x80u8, 0x9Fu8))
+    || (inR(b0, 0xEEu8, 0xEFu8) && inR(b1, 0x80u8, 0xBFu8)))
+fun wf4(b0: U8, b1: U8, b2: U8, b3: U8): Bool =
+  inR(b2, 0x80u8, 0xBFu8) && inR(b3, 0x80u8, 0xBFu8) && (
+    (b0 == 0xF0u8 && inR(b1, 0x90u8, 0xBFu8))
+    || (inR(b0, 0xF1u8, 0xF3u8) && inR(b1, 0x80u8, 0xBFu8))
+    || (b0 == 0xF4u8 && inR(b1, 0x80u8, 0x8Fu8)))
+
+inline fun isScalar(c: U64): Bool = c <= 0x10FFFFu64 && (c < 0xD800u64 || c > 0xDFFFu64)
+
+// each well-formed sequence decodes to a scalar of its length's range
+law rfc3629_wf2_range(b0: U8, b1: U8): !wf2(b0, b1)
+  || (dec2(b0, b1) >= 0x80u64 && dec2(b0, b1) <= 0x7FFu64)
+  proof by bv
+
+law rfc3629_wf3_range(b0: U8, b1: U8, b2: U8): !wf3(b0, b1, b2)
+  || (dec3(b0, b1, b2) >= 0x800u64 && dec3(b0, b1, b2) <= 0xFFFFu64 && isScalar(dec3(b0, b1, b2)))
+  proof by bv
+
+law rfc3629_wf4_range(b0: U8, b1: U8, b2: U8, b3: U8): !wf4(b0, b1, b2, b3)
+  || (dec4(b0, b1, b2, b3) >= 0x10000u64 && dec4(b0, b1, b2, b3) <= 0x10FFFFu64)
+  proof by bv
+
+// the encoder's bytes (utf8Put's formulas) of every scalar are the well-formed sequence of
+// its length, and decode back
+inline fun e2a(c: U64): U8 = (0xC0u64 | (c >> 6)).truncU8()
+inline fun e3a(c: U64): U8 = (0xE0u64 | (c >> 12)).truncU8()
+inline fun e4a(c: U64): U8 = (0xF0u64 | ((c >> 18) & 0x07u64)).truncU8()
+inline fun ec(c: U64, s: U64): U8 = (0x80u64 | ((c >> s) & 0x3Fu64)).truncU8()
+
+law rfc3629_enc2(c: U64): c < 0x80u64 || c > 0x7FFu64
+  || (wf2(e2a(c), ec(c, 0u64)) && dec2(e2a(c), ec(c, 0u64)) == c)
+  proof by bv
+
+law rfc3629_enc3(c: U64): c < 0x800u64 || c > 0xFFFFu64 || !isScalar(c)
+  || (wf3(e3a(c), ec(c, 6u64), ec(c, 0u64)) && dec3(e3a(c), ec(c, 6u64), ec(c, 0u64)) == c)
+  proof by bv
+
+law rfc3629_enc4(c: U64): c < 0x10000u64 || c > 0x10FFFFu64
+  || (wf4(e4a(c), ec(c, 12u64), ec(c, 6u64), ec(c, 0u64))
+      && dec4(e4a(c), ec(c, 12u64), ec(c, 6u64), ec(c, 0u64)) == c)
+  proof by bv
+
+// The scalar decoder (utf8Class, which utf8Next and every scalar path call) accepts exactly
+// the well-formed sequences, with their length and value: for any first bytes and any
+// count `a` of bytes there.
+law utf8class_accepts_wf(c0: U8, c1: U8, c2: U8, c3: U8, a: U64): a == 0u64
+  || isError(utf8Class(c0, c1, c2, c3, a)) == !(
+    wf1(c0) || (a >= 2u64 && wf2(c0, c1)) || (a >= 3u64 && wf3(c0, c1, c2))
+    || (a >= 4u64 && wf4(c0, c1, c2, c3)))
+  proof by bv
+
+law utf8class_value(c0: U8, c1: U8, c2: U8, c3: U8, a: U64): a == 0u64 || isError(utf8Class(c0, c1, c2, c3, a))
+  || (if (wf1(c0)) { utf8Class(c0, c1, c2, c3, a) == (c0.toU64() | (1u64 << 32)) }
+      else if (wf2(c0, c1)) { utf8Class(c0, c1, c2, c3, a) == (dec2(c0, c1) | (2u64 << 32)) }
+      else if (wf3(c0, c1, c2)) { utf8Class(c0, c1, c2, c3, a) == (dec3(c0, c1, c2) | (3u64 << 32)) }
+      else { utf8Class(c0, c1, c2, c3, a) == (dec4(c0, c1, c2, c3) | (4u64 << 32)) })
+  proof by bv
+
+// and its error is the one docs/DESIGN.md §1 names, from the lead byte's class and the
+// decoded value: TOO_LONG, HEADER_BITS, TOO_SHORT, then OVERLONG, SURROGATE, TOO_LARGE
+inline fun needs(c0: U8): U64 = if (c0 < 0xE0u8) { 2u64 } else if (c0 < 0xF0u8) { 3u64 } else { 4u64 }
+inline fun contsOk(c0: U8, c1: U8, c2: U8, c3: U8, a: U64): Bool =
+  a >= needs(c0) && isCont(c1) && (needs(c0) < 3u64 || isCont(c2)) && (needs(c0) < 4u64 || isCont(c3))
+inline fun valueOf(c0: U8, c1: U8, c2: U8, c3: U8): U64 =
+  if (needs(c0) == 2u64) { dec2(c0, c1) } else if (needs(c0) == 3u64) { dec3(c0, c1, c2) } else { dec4(c0, c1, c2, c3) }
+inline fun minOf(c0: U8): U64 = if (needs(c0) == 2u64) { 0x80u64 } else if (needs(c0) == 3u64) { 0x800u64 } else { 0x10000u64 }
+fun errSpec(c0: U8, c1: U8, c2: U8, c3: U8, a: U64): U64 =
+  if (c0 < 0x80u8) { SUCCESS }
+  else if (c0 < 0xC0u8) { TOO_LONG }
+  else if (c0 >= 0xF8u8) { HEADER_BITS }
+  else if (!contsOk(c0, c1, c2, c3, a)) { TOO_SHORT }
+  else if (valueOf(c0, c1, c2, c3) < minOf(c0)) { OVERLONG }
+  else if (valueOf(c0, c1, c2, c3) >= 0xD800u64 && valueOf(c0, c1, c2, c3) <= 0xDFFFu64) { SURROGATE }
+  else if (valueOf(c0, c1, c2, c3) > 0x10FFFFu64) { TOO_LARGE }
+  else { SUCCESS }
+
+law utf8class_error_code(c0: U8, c1: U8, c2: U8, c3: U8, a: U64): a == 0u64
+  || errCode(utf8Class(c0, c1, c2, c3, a)) == errSpec(c0, c1, c2, c3, a)
+  proof by bv
+
+// ---- Keiser–Lemire: the lane function of src/validate.clvr's klCheck16 ----------------------
+
+// lane j: the three table lookups of the byte before (p1) and the byte (x), and the
+// continuation rule of the bytes two and three before (p2, p3)
+inline fun klPair(p1: U8, x: U8): U8 =
+  tbl(0x0202020202020202u64, 0x4915012180808080u64, p1 >> 4)
+  & tbl(0xCBCBCB8B8383A3E7u64, 0xCBCBDBCBCBCBCBCBu64, p1 & 15u8)
+  & tbl(0x0101010101010101u64, 0x01010101BABAAEE6u64, x >> 4)
+inline fun klRequired(p2: U8, p3: U8): U8 = if (p2 > 223u8 || p3 > 239u8) { 128u8 } else { 0u8 }
+fun klLane(p3: U8, p2: U8, p1: U8, x: U8): U8 = klPair(p1, x) ^ klRequired(p2, p3)
+
+// The RFC 3629 rules a pair of adjacent bytes can break: a lead not followed by a
+// continuation, a continuation after an ASCII byte, a lead that no well-formed sequence
+// has (C0, C1, F5..FF), and a second byte outside the range its lead allows.
+inline fun isLead(c: U8): Bool = c >= 0xC0u8
+fun pairBad(p1: U8, x: U8): Bool =
+  (isLead(p1) && !isCont(x)) || (p1 < 0x80u8 && isCont(x))
+  || p1 == 0xC0u8 || p1 == 0xC1u8 || p1 >= 0xF5u8
+  || (p1 == 0xE0u8 && inR(x, 0x80u8, 0x9Fu8)) || (p1 == 0xEDu8 && inR(x, 0xA0u8, 0xBFu8))
+  || (p1 == 0xF0u8 && inR(x, 0x80u8, 0x8Fu8)) || (p1 == 0xF4u8 && inR(x, 0x90u8, 0xBFu8))
+
+// the tables' bits 0..6 are exactly the pair rules ...
+law kl_pair_rules(p1: U8, x: U8): ((klPair(p1, x) & 0x7Fu8) != 0u8) == pairBad(p1, x)
+  proof by bv
+
+// ... bit 7 is "a continuation after a continuation" ...
+law kl_two_conts(p1: U8, x: U8): ((klPair(p1, x) & 0x80u8) != 0u8) == (isCont(p1) && isCont(x))
+  proof by bv
+
+// ... so a lane is non-zero exactly when the pair breaks a rule, or when "x is the third or
+// fourth byte of a character" (a continuation after a continuation) disagrees with "a 3- or
+// 4-byte lead is two or three bytes back", the rule of RFC 3629's 3- and 4-byte rows. (That
+// these per-position rules together with the end-of-input rule decide well-formedness is
+// Keiser and Lemire's theorem, not proven here; the exhaustive and differential tests check
+// the whole validator.)
+law kl_lane(p3: U8, p2: U8, p1: U8, x: U8): (klLane(p3, p2, p1, x) != 0u8)
+  == (pairBad(p1, x) || ((isCont(p1) && isCont(x)) != (p2 >= 0xE0u8 || p3 >= 0xF0u8)))
+  proof by bv
+
+// ---- RFC 2781: surrogate pairs ----------------------------------------------------------------
+
+law utf16_split_join(c: U64): c < 0x10000u64 || c > 0x10FFFFu64
+  || (inR16(surHi(c), 0xD800u64, 0xDBFFu64) && inR16(surLo(c), 0xDC00u64, 0xDFFFu64)
+      && surJoin(surHi(c), surLo(c)) == c)
+  proof by bv
+
+law utf16_join_split(h: U64, l: U64): !inR16(h, 0xD800u64, 0xDBFFu64) || !inR16(l, 0xDC00u64, 0xDFFFu64)
+  || (surJoin(h, l) >= 0x10000u64 && surJoin(h, l) <= 0x10FFFFu64
+      && surHi(surJoin(h, l)) == h && surLo(surJoin(h, l)) == l)
+  proof by bv
+
+inline fun inR16(x: U64, lo: U64, hi: U64): Bool = x >= lo && x <= hi
+
+// ---- RFC 4648: the alphabets and the vector lane functions ------------------------------------
+
+// each alphabet (standard §4, URL-safe §5) is a bijection 0..63 ↔ its 64 characters; every
+// other byte (`=` included) is invalid
+law b64_dec_enc(v: U8, url: Bool): v >= 64u8 || b64Dec(b64Enc(v, url), url) == v
+  proof by bv
+
+law b64_enc_dec(c: U8, url: Bool): b64Dec(c, url) == 255u8
+  || (b64Dec(c, url) < 64u8 && b64Enc(b64Dec(c, url), url) == c)
+  proof by bv
+
+law b64_alphabet_rfc4648(v: U8, url: Bool): v >= 64u8
+  || (if (v < 26u8) { b64Enc(v, url) == 65u8 + v }
+      else if (v < 52u8) { b64Enc(v, url) == 97u8 + (v - 26u8) }
+      else if (v < 62u8) { b64Enc(v, url) == 48u8 + (v - 52u8) }
+      else if (v == 62u8) { b64Enc(v, url) == (if (url) { 45u8 } else { 43u8 }) }
+      else { b64Enc(v, url) == (if (url) { 95u8 } else { 47u8 }) })
+  proof by bv
+
+// b64EncodeLanes for one lane: the offset table, indexed by subSat(v, 51) + (1 if v > 25 else 0)
+inline fun subSat8(a: U8, b: U8): U8 = if (a > b) { a - b } else { 0u8 }
+fun encLane(v: U8, url: Bool): U8 {
+  val r = subSat8(v, 51u8) +% (if (v > 25u8) { 1u8 } else { 0u8 })
+  val off = if (url) { tbl(0xFCFCFCFCFCFC4741u64, 0x000020EFFCFCFCFCu64, r) }
+    else { tbl(0xFCFCFCFCFCFC4741u64, 0x0000F0EDFCFCFCFCu64, r) }
+  v +% off
+}
+
+law b64_encode_lane(v: U8, url: Bool): v >= 64u8 || encLane(v, url) == b64Enc(v, url)
+  proof by bv
+
+// b64DecodeLanes for one lane: the class tables say "invalid" exactly for the bytes outside
+// the alphabet, and the offset table gives every valid character's value
+fun decBad(c: U8, url: Bool): U8 =
+  if (url) { tbl(0x2008100804020101u64, 0x0101010101010101u64, c >> 4) & tbl(0x030303030303030Bu64, 0x2737353737070303u64, c & 15u8) }
+  else { tbl(0x1008100804020101u64, 0x0101010101010101u64, c >> 4) & tbl(0x030303030303030Bu64, 0x1517171715070303u64, c & 15u8) }
+fun decVal(c: U8, url: Bool): U8 {
+  val special = if (url) { 95u8 } else { 47u8 }
+  val ix = if (c == special) { 1u8 } else { c >> 4 }
+  val roll = if (url) { tbl(0xB9B9BFBF0411E000u64, 0x0000000000000000u64, ix) }
+    else { tbl(0xB9B9BFBF04131000u64, 0x0000000000000000u64, ix) }
+  c +% roll
+}
+
+law b64_decode_class(c: U8, url: Bool): (decBad(c, url) == 0u8) == (b64Dec(c, url) != 255u8)
+  proof by bv
+
+law b64_decode_value(c: U8, url: Bool): decBad(c, url) != 0u8 || decVal(c, url) == b64Dec(c, url)
+  proof by bv
+
+// the regrouping of b64Encode12 and b64Pack16, per 32-bit lane: a 3-byte group (most
+// significant first) to its four 6-bit values in the lane's bytes, and back
+fun encSplit(g: U32): U32 =
+  (g >> 18) | (((g >> 12) & 0x3Fu32) << 8) | (((g >> 6) & 0x3Fu32) << 16) | ((g & 0x3Fu32) << 24)
+fun decPack(w: U32): U32 =
+  ((w & 0x3Fu32) << 18) | ((w & 0x3F00u32) << 4) | ((w & 0x3F0000u32) >> 10) | (w >> 24)
+
+law b64_split_pack(g: U32): g >= 0x100_0000u32 || decPack(encSplit(g)) == g
+  proof by bv
+
+law b64_split_sixbits(g: U32): g >= 0x100_0000u32 || (encSplit(g) & 0xC0C0C0C0u32) == 0u32
+  proof by bv
+
+law b64_pack_bits(w: U32): (w & 0xC0C0C0C0u32) != 0u32
+  || decPack(w) == (((w & 63u32) << 18) | (((w >> 8) & 63u32) << 12) | (((w >> 16) & 63u32) << 6) | ((w >> 24) & 63u32))
+  proof by bv
+
+// ---- sizes -------------------------------------------------------------------------------------
+
+// the encoded length is RFC 4648's: 4 characters per started group padded, the 2 or 3 of the
+// last group's bytes + 1 unpadded
+law b64_encoded_len_padded(n: U32): b64EncodedLen(n.toU64(), 0u64) == (n.toU64() + 2u64) / 3u64 * 4u64
+  proof by bv
+
+law b64_encoded_len_unpadded(n: U32): b64EncodedLen(n.toU64(), 1u64) == (n.toU64() * 4u64 + 2u64) / 3u64
+  proof by bv
