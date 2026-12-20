@@ -1,0 +1,215 @@
+package apitest
+
+import cdb.*
+
+// The user API of src/db.clvr from Clever: on files (`Fs`), on the fault-injectable device
+// (`MemDev`), in memory; and a crash at every operation and at many torn bytes of a recorded
+// history, rebuilt from MemDev's log of operations.
+
+fun bytesOf(x: U64, width: U64): Bytes {
+  var b = Bytes()
+  for (k in 0u64 until width) {
+    var d = x
+    for (j in k + 1u64 until width) { d = d / 10u64 }
+    b.push((48u64 + d % 10u64).truncU8())
+  }
+  b
+}
+
+fun valueOf(x: U64, n: U64): Bytes {
+  var b = Bytes()
+  for (k in 0u64 until n) { b.push(((x *% 31u64 +% k *% 7u64) & 255u64).truncU8()) }
+  b
+}
+
+fun ok(r: Result<U64, U64>): U64 = when (r) {
+  is Result.Ok -> r.value
+  is Result.Err -> r.error
+}
+
+fun same(a: &Bytes, b: &Bytes): Bool = a == b
+
+// Transactions 0 .. n - 1 on an open database: transaction t puts five records, removes one
+// of an earlier transaction; every fourth is rolled back.
+fun <D: Dev> work(db: &mut Db, d: &mut D, from: U64, to: U64): U64 {
+  var bad = 0u64
+  for (t in from until to) {
+    if (ok(db.beginWrite(d)) != 0u64) { bad = bad + 1u64 }
+    for (i in 0u64 until 5u64) {
+      if (ok(db.put(d, bytesOf(t * 100u64 + i, 12u64), valueOf(t + i, 20u64 + 13u64 * i))) > 1u64) { bad = bad + 1u64 }
+    }
+    if (t > 2u64) {
+      if (ok(db.delete(d, bytesOf((t - 3u64) * 100u64, 12u64))) > 1u64) { bad = bad + 1u64 }
+    }
+    if (t % 4u64 == 3u64) {
+      if (ok(db.abort()) != 0u64) { bad = bad + 1u64 }
+    } else if (ok(db.commit(d)) != 0u64) { bad = bad + 1u64 }
+    if (t % 7u64 == 6u64 && ok(db.checkpoint(d)) != 0u64) { bad = bad + 1u64 }
+  }
+  bad
+}
+
+// is record i of transaction u there after the transactions 0 .. n - 1?
+fun present(u: U64, i: U64, n: U64): Bool {
+  if (u >= n || u % 4u64 == 3u64) { return false }
+  if (i != 0u64) { return true }
+  // removed by transaction u + 3, unless that one was rolled back or did not run
+  val t = u + 3u64
+  t >= n || t % 4u64 == 3u64
+}
+
+// Does the database hold exactly the state after transactions 0 .. n - 1?
+fun <D: Dev> holds(db: &mut Db, d: &mut D, n: U64, max: U64): Bool {
+  var want = 0u64
+  for (u in 0u64 until max) {
+    for (i in 0u64 until 5u64) {
+      val v = db.get(d, 0u64, bytesOf(u * 100u64 + i, 12u64))!!
+      if (present(u, i, n)) {
+        want = want + 1u64
+        val x = v ?: return false
+        if (!same(x, valueOf(u + i, 20u64 + 13u64 * i))) { return false }
+      } else if (v != null) { return false }
+    }
+  }
+  // the scan sees the same records, in order
+  var s = db.scan(d, 0u64, b"", b"")!!
+  var rows = 0u64
+  var last = Bytes()
+  for (k in 0u64 until 100000u64) {
+    if (!(db.next(d, s)!!)) { break }
+    if (rows > 0u64 && cmpBytes(last, 0u64, last.len, s.key, 0u64, s.key.len) != 0u64) { return false }
+    last.truncate(0u64)
+    last.append(s.key)
+    rows = rows + 1u64
+  }
+  rows == want && db.count(0u64) == want && db.check(d) == want
+}
+
+fun opts(): Options = Options(512u64, 512u64, SYNC_FULL, 1u64, 1_048_576u64)
+
+fun say(out: &mut Out, what: &Bytes, good: Bool): U64 {
+  out.write(if (good) { b"ok   " } else { b"FAIL " })
+  out.println(what)
+  if (good) { 0u64 } else { 1u64 }
+}
+
+fun <D: Dev> session(db: &mut Db, d: &mut D, out: &mut Out): U64 {
+  var bad = 0u64
+  bad = bad + say(out, b"transactions", work(db, d, 0u64, 40u64) == 0u64)
+  bad = bad + say(out, b"state after 40 transactions", holds(db, d, 40u64, 45u64))
+  // a snapshot keeps its state while transactions commit
+  val snap = ok(db.beginRead())
+  val before = db.count(snap)
+  bad = bad + say(out, b"more transactions", work(db, d, 40u64, 60u64) == 0u64)
+  val g = db.get(d, snap, bytesOf(5501u64, 12u64))!!
+  bad = bad + say(out, b"a snapshot does not see later commits", db.count(snap) == before && g == null)
+  bad = bad + say(out, b"end of the snapshot", ok(db.endRead(snap)) == 0u64)
+  bad = bad + say(out, b"state after 60 transactions", holds(db, d, 60u64, 62u64))
+  bad = bad + say(out, b"put without a transaction is refused", ok(db.put(d, b"k", b"v")) == E_NO_TXN)
+  bad
+}
+
+// A crash after operation k of the history, operation k torn: open the files, count the
+// transactions that are there.
+fun crashes(out: &mut Out): U64 {
+  val n = 24u64
+  var d = memDev(true)
+  var marks = Buf<U64>()         // operations done when transaction t had returned
+  var db = dbOpen(d, b"t", opts())!!
+  var bad = 0u64
+  for (t in 0u64 until n) {
+    bad = bad + work(db, d, t, t + 1u64)
+    marks.push(d.opCount())
+  }
+  var images = 0u64
+  var lost = 0u64
+  var fdb = Bytes()
+  var fwal = Bytes()
+  for (k in 0u64 until d.opCount() + 1u64) {
+    // transactions that had returned before operation k
+    var acked = 0u64
+    for (t in 0u64 until n) {
+      if (marks[t] <= k) { acked = t + 1u64 }
+    }
+    val len = if (k < d.opCount() && d.ops[5u64 * k] == 1u64) { d.ops[5u64 * k + 4u64] } else { 0u64 }
+    val step = if (len > 400u64) { len / 7u64 + 1u64 } else { 5u64 }
+    var torn = 0u64
+    for (j in 0u64 until 1000u64) {
+      if (torn > len) { break }
+      var a = fdb.share()
+      var b = fwal.share()
+      if (torn > 0u64) { d.applyOp(k, torn, a, b) }
+      var e = memDevOf(a, b)
+      images = images + 1u64
+      var x = dbOpen(e, b"t", opts())!!
+      // the acknowledged state, or the one in flight
+      if (!holds(x, e, acked, n + 1u64) && !holds(x, e, acked + 1u64, n + 1u64)) { lost = lost + 1u64 }
+      torn = torn + step
+    }
+    if (k < d.opCount()) { d.applyOp(k, DEV_FAIL, fdb, fwal) }
+  }
+  out.write(b"     crash images: ")
+  out.printU64(images)
+  bad + say(out, b"every crash image of MemDev's history recovers", lost == 0u64)
+}
+
+// The device stops working after k calls, for every k: what was acknowledged is there after
+// it works again, and the handle that saw the failure refuses to write.
+fun failures(out: &mut Out): U64 {
+  var bad = 0u64
+  for (k in 0u64 until 60u64) {
+    var d = memDev(false)
+    var db = dbOpen(d, b"t", opts())!!
+    if (work(db, d, 0u64, 2u64) != 0u64) { bad = bad + 1u64 }
+    d.failAfter(k)
+    var acked = 2u64
+    var failed = false
+    for (t in 2u64 until 14u64) {
+      if (!failed) {
+        if (work(db, d, t, t + 1u64) == 0u64) { acked = t + 1u64 } else { failed = true }
+      }
+    }
+    if (failed) {
+      val again = ok(db.beginWrite(d))
+      if (again != E_IO) { bad = bad + 1u64 }
+    }
+    d.failAfter(DEV_FAIL)
+    var x = dbOpen(d, b"t", opts())!!
+    if (!holds(x, d, acked, 16u64) && !holds(x, d, acked + 1u64, 16u64)) { bad = bad + 1u64 }
+  }
+  say(out, b"the device failing after every number of calls", bad == 0u64)
+}
+
+fun main(io: Io): U8 {
+  val (out0, err, inp, fs0, clock, rng, net, args) = io
+  var out = out0
+  var fs = fs0
+  var bad = 0u64
+  out.println(b"-- in memory")
+  var none = memDev(false)
+  var dbm = dbMemory(4096u64)!!
+  bad = bad + session(dbm, none, out)
+  out.println(b"-- on MemDev")
+  var d = memDev(false)
+  var db1 = dbOpen(d, b"t", opts())!!
+  bad = bad + session(db1, d, out)
+  bad = bad + say(out, b"close", ok(db1.close(d)) == 0u64)
+  var db2 = dbOpen(d, b"t", opts())!!
+  bad = bad + say(out, b"state after close and open", holds(db2, d, 60u64, 62u64))
+  out.println(b"-- on files")
+  fs.remove(b"apitest.db")
+  fs.remove(b"apitest.wal")
+  var db3 = dbOpen(fs, b"apitest", opts())!!
+  bad = bad + session(db3, fs, out)
+  // no close: the log alone brings the last transactions back
+  bad = bad + work(db3, fs, 60u64, 62u64)
+  var db4 = dbOpen(fs, b"apitest", opts())!!
+  bad = bad + say(out, b"recovery from the log", db4.stat(C_STAT_REPLAY) > 0u64 && holds(db4, fs, 62u64, 64u64))
+  bad = bad + say(out, b"close", ok(db4.close(fs)) == 0u64)
+  fs.remove(b"apitest.db")
+  fs.remove(b"apitest.wal")
+  out.println(b"-- crashes")
+  bad = bad + crashes(out)
+  bad = bad + failures(out)
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,69 @@
+package cdb
+
+// The C ABI of the database on files (`clever c --caps=host`, linked with Clever's
+// runtime/clever_io.c): the caller owns every buffer, `Fs` is the process's file system.
+// In these calls a key or value view (a position in the cache) is valid until the next call.
+
+export fun cdb_open(
+  ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &mut Bytes, io: &mut Bytes, fs: &mut Fs, path: &Bytes,
+  maxPages: U64, frames: U64, sync: U64, group: U64, ckptBytes: U64
+): U64 = opOpen(ctl, cache, wal, io, fs, path, maxPages, frames, sync, group, ckptBytes)
+
+export fun cdb_ctl_words(maxPages: U64, frames: U64): U64 = ctlWords(maxPages, frames)
+export fun cdb_cache_bytes(frames: U64): U64 = cacheBytes(frames)
+
+export fun cdb_mem_open(ctl: &mut Slice<U64>, cache: &mut Bytes, maxPages: U64, frames: U64): U64 =
+  memOpen(ctl, cache, maxPages, frames)
+
+export fun cdb_get(
+  ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &Bytes, fs: &mut Fs, snap: U64, key: &Bytes
+): U64 = opGet(ctl, cache, wal, fs, snap, key)
+
+export fun cdb_begin_read(ctl: &mut Slice<U64>): U64 = snapBegin(ctl)
+export fun cdb_end_read(ctl: &mut Slice<U64>, snap: U64): U64 = snapEnd(ctl, snap)
+export fun cdb_count(ctl: &Slice<U64>, snap: U64): U64 = dbCount(ctl, snap)
+
+export fun cdb_begin_write(ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &mut Bytes, fs: &mut Fs): U64 =
+  opBegin(ctl, cache, wal, fs)
+
+export fun cdb_put(
+  ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &mut Bytes, fs: &mut Fs, key: &Bytes, value: &Bytes
+): U64 = opPut(ctl, cache, wal, fs, key, value)
+
+export fun cdb_delete(
+  ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &mut Bytes, fs: &mut Fs, key: &Bytes
+): U64 = opDelete(ctl, cache, wal, fs, key)
+
+export fun cdb_commit(
+  ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &mut Bytes, io: &mut Bytes, fs: &mut Fs
+): U64 = opCommit(ctl, cache, wal, io, fs)
+
+export fun cdb_rollback(ctl: &mut Slice<U64>): U64 = txnAbort(ctl)
+export fun cdb_sync(ctl: &mut Slice<U64>, wal: &Bytes, fs: &mut Fs): U64 = opSync(ctl, wal, fs)
+
+export fun cdb_checkpoint(
+  ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &mut Bytes, io: &mut Bytes, fs: &mut Fs
+): U64 = opCheckpoint(ctl, cache, wal, io, fs)
+
+export fun cdb_close(
+  ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &mut Bytes, io: &mut Bytes, fs: &mut Fs
+): U64 = opClose(ctl, cache, wal, io, fs)
+
+export fun cdb_scan_seek(
+  ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &Bytes, fs: &mut Fs, cur: &mut Slice<U64>, snap: U64, lo: &Bytes
+): U64 = opSeek(ctl, cache, wal, fs, cur, snap, lo)
+
+export fun cdb_scan_next(
+  ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &Bytes, fs: &mut Fs, cur: &mut Slice<U64>, hi: &Bytes
+): U64 = opNext(ctl, cache, wal, fs, cur, hi)
+
+export fun cdb_scan_batch(
+  ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &Bytes, fs: &mut Fs, cur: &mut Slice<U64>, hi: &Bytes,
+  out: &mut Slice<U64>
+): U64 = opBatch(ctl, cache, wal, fs, cur, hi, out)
+
+export fun cdb_stat(ctl: &Slice<U64>, i: U64): U64 = cg(ctl, i)
+
+export fun cdb_check(
+  ctl: &mut Slice<U64>, cache: &mut Bytes, wal: &Bytes, fs: &mut Fs, marks: &mut Slice<U64>
+): U64 = opCheck(ctl, cache, wal, fs, marks)

@@ -1,0 +1,66 @@
+package cdb
+
+// CRC32C (Castagnoli, reflected polynomial 0x82F63B78), the checksum of pages and log
+// records. Slice-by-8: CRC_T[256 k + b] is the register after byte b and k zero bytes.
+
+const CRC_POLY: U32 = 0x82F63B78u32
+
+// the definition: one bit, and the eight bits of a byte
+const fun crcShift(c: U32): U32 = if (c & 1u32 == 1u32) { (c >> 1u32) ^ CRC_POLY } else { c >> 1u32 }
+
+const fun crcByteSpec(state: U32): U32 {
+  var c = state
+  for (i in 0u64 until 8u64) { c = crcShift(c) }
+  c
+}
+
+private const fun makeCrcTable(): Array<U32, 2048> {
+  var t: Array<U32, 2048> = [0u32; 2048]
+  for (i in 0u64 until 256u64) { t[i] = crcByteSpec(i.truncU32()) }
+  for (k in 1u64 until 8u64) {
+    for (i in 0u64 until 256u64) {
+      val prior = t[(k - 1u64) * 256u64 + i]
+      t[k * 256u64 + i] = (prior >> 8) ^ t[(prior & 255u32).toU64()]
+    }
+  }
+  t
+}
+
+const CRC_T: Array<U32, 2048> = makeCrcTable()
+
+inline fun crcByte(state: U32): U32 = (state >> 8u32) ^ CRC_T[(state & 0xFFu32).toU64()]
+
+// the register after the eight bytes of `w` (little-endian)
+inline fun crcWord(c: U32, w: U64): U32 {
+  val x = w ^ c.toU64()
+  CRC_T[1792u64 + (x & 255u64)] ^
+    CRC_T[1536u64 + ((x >> 8) & 255u64)] ^
+    CRC_T[1280u64 + ((x >> 16) & 255u64)] ^
+    CRC_T[1024u64 + ((x >> 24) & 255u64)] ^
+    CRC_T[768u64 + ((x >> 32) & 255u64)] ^
+    CRC_T[512u64 + ((x >> 40) & 255u64)] ^
+    CRC_T[256u64 + ((x >> 48) & 255u64)] ^
+    CRC_T[x >> 56]
+}
+
+// the uncomplemented register after b[from .. from + n); unchanged when out of range
+fun crcUpdate(c0: U32, b: &Bytes, from: U64, n: U64): U32 {
+  if (from > b.len || b.len - from < n) { return c0 }
+  var c = c0
+  var i = 0u64
+  while (i <= n && n - i >= 8u64) decreases (n - i) {
+    c = crcWord(c, ld64(b, from +% i))
+    i = i + 8u64
+  }
+  while (i < n) decreases (n - i) {
+    c = crcByte(c ^ ld8(b, from +% i).truncU32())
+    i = i + 1u64
+  }
+  c
+}
+
+fun crc32c(b: &Bytes, from: U64, n: U64): U64 = (~crcUpdate(0xFFFF_FFFFu32, b, from, n)).toU64()
+
+// a CRC seeded with an earlier one (the log's chain, a page's id)
+fun crc32cSeeded(seed: U64, b: &Bytes, from: U64, n: U64): U64 =
+  (~crcUpdate(~seed.truncU32(), b, from, n)).toU64()

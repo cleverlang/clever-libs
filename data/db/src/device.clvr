@@ -1,0 +1,158 @@
+package cdb
+
+// The devices a database lives on: the real file system (`Fs`), and `MemDev`, files in
+// memory whose history can be cut or damaged at any point (crash tests, wasm, simulation).
+// Not part of the core: it allocates and calls the host.
+
+const DEV_FAIL: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+trait Dev {
+  // a file opened to read and write, created if missing: its handle, 0 on failure
+  fun devOpen(&mut this, path: &Bytes): U64
+  fun devSize(&mut this, path: &Bytes): U64
+  // bytes read (short at the end of the file), DEV_FAIL on failure
+  fun devRead(&mut this, h: U64, off: U64, buf: &mut Bytes): U64
+  // bytes written, DEV_FAIL on failure
+  fun devWrite(&mut this, h: U64, off: U64, src: &Bytes): U64
+  fun devTruncate(&mut this, h: U64, len: U64): U64
+  // 0 when everything written to the file is on the storage device
+  fun devSync(&mut this, h: U64): U64
+  fun devSyncDir(&mut this): U64
+  fun devClose(&mut this, h: U64): U64
+}
+
+impl Dev for Fs {
+  fun devOpen(&mut this, path: &Bytes): U64 = this.open(path, 3u64)
+  fun devSize(&mut this, path: &Bytes): U64 = this.size(path)
+  fun devRead(&mut this, h: U64, off: U64, buf: &mut Bytes): U64 = this.readAt(h, off, buf)
+  fun devWrite(&mut this, h: U64, off: U64, src: &Bytes): U64 = this.writeAt(h, off, src)
+  fun devTruncate(&mut this, h: U64, len: U64): U64 = this.truncate(h, len)
+  fun devSync(&mut this, h: U64): U64 = this.sync(h)
+  fun devSyncDir(&mut this): U64 = this.syncDir(b".")
+  fun devClose(&mut this, h: U64): U64 = this.close(h)
+}
+
+// Two files (handle 1: the database, handle 2: the log), told apart by the last byte of the
+// path (`b` / `l`), and the history of every change when `record` is on. `failAfter` counts
+// down the device calls that still succeed (DEV_FAIL: no limit).
+//
+// History entry: 5 words in `ops` - kind (1 write, 2 truncate, 3 sync), file, offset or
+// length, position and length of the written bytes in `blob`.
+data MemDev(
+  val db: Bytes,
+  val log: Bytes,
+  val ops: Buf<U64>,
+  val blob: Bytes,
+  val st: Buf<U64>
+)
+
+const MD_RECORD: U64 = 0u64
+const MD_FAIL: U64 = 1u64
+const MD_SYNCS: U64 = 2u64
+
+fun memDev(record: Bool): MemDev {
+  var st = Buf<U64>()
+  st.push(if (record) { 1u64 } else { 0u64 })
+  st.push(DEV_FAIL)
+  st.push(0u64)
+  MemDev(Bytes(), Bytes(), Buf<U64>(), Bytes(), st)
+}
+
+// the device works for `calls` more calls, then every one fails (DEV_FAIL: it works again)
+fun MemDev.failAfter(&mut this, calls: U64) { this.st[MD_FAIL] = calls }
+
+// a device whose files hold these bytes
+fun memDevOf(db: &Bytes, log: &Bytes): MemDev {
+  var d = memDev(false)
+  d.db.append(db)
+  d.log.append(log)
+  d
+}
+
+fun fileSet(f: &mut Buf<U8>, off: U64, src: &Bytes) {
+  if (src.len == 0u64) { return }
+  if (f.len < off + src.len) { f.resize(off + src.len, 0u8) }
+  f.sub(off, src.len).copyFrom(src)
+}
+
+fun fileCut(f: &mut Buf<U8>, len: U64) {
+  if (len <= f.len) { f.truncate(len) } else { f.resize(len, 0u8) }
+}
+
+fun MemDev.noteOp(&mut this, kind: U64, h: U64, off: U64, at: U64, n: U64) {
+  this.ops.push(kind)
+  this.ops.push(h)
+  this.ops.push(off)
+  this.ops.push(at)
+  this.ops.push(n)
+}
+
+// false: the device has failed
+fun MemDev.alive(&mut this): Bool {
+  val left = this.st[MD_FAIL]
+  if (left == DEV_FAIL) { return true }
+  if (left == 0u64) { return false }
+  this.st[MD_FAIL] = left - 1u64
+  true
+}
+
+impl Dev for MemDev {
+  fun devOpen(&mut this, path: &Bytes): U64 {
+    if (path.len == 0u64) { return 0u64 }
+    if (path[path.len - 1u64] == 98u8) { 1u64 } else { 2u64 }
+  }
+  fun devSize(&mut this, path: &Bytes): U64 {
+    if (path.len == 0u64) { return DEV_FAIL }
+    if (path[path.len - 1u64] == 98u8) { this.db.len } else { this.log.len }
+  }
+  fun devRead(&mut this, h: U64, off: U64, buf: &mut Bytes): U64 {
+    if (!this.alive()) { return DEV_FAIL }
+    val len = if (h == 1u64) { this.db.len } else { this.log.len }
+    if (off >= len) { return 0u64 }
+    val n = if (len - off < buf.len) { len - off } else { buf.len }
+    if (h == 1u64) { buf.sub(0u64, n).copyFrom(this.db.sub(off, n)) }
+    else { buf.sub(0u64, n).copyFrom(this.log.sub(off, n)) }
+    n
+  }
+  fun devWrite(&mut this, h: U64, off: U64, src: &Bytes): U64 {
+    if (!this.alive()) { return DEV_FAIL }
+    if (this.st[MD_RECORD] != 0u64) {
+      val at = this.blob.len
+      this.blob.append(src)
+      this.noteOp(1u64, h, off, at, src.len)
+    }
+    if (h == 1u64) { fileSet(this.db, off, src) } else { fileSet(this.log, off, src) }
+    src.len
+  }
+  fun devTruncate(&mut this, h: U64, len: U64): U64 {
+    if (!this.alive()) { return DEV_FAIL }
+    if (this.st[MD_RECORD] != 0u64) { this.noteOp(2u64, h, len, 0u64, 0u64) }
+    if (h == 1u64) { fileCut(this.db, len) } else { fileCut(this.log, len) }
+    0u64
+  }
+  fun devSync(&mut this, h: U64): U64 {
+    if (!this.alive()) { return DEV_FAIL }
+    if (this.st[MD_RECORD] != 0u64) { this.noteOp(3u64, h, 0u64, 0u64, 0u64) }
+    this.st[MD_SYNCS] = this.st[MD_SYNCS] + 1u64
+    0u64
+  }
+  fun devSyncDir(&mut this): U64 = 0u64
+  fun devClose(&mut this, h: U64): U64 = 0u64
+}
+
+// The number of recorded operations.
+fun MemDev.opCount(&this): U64 = this.ops.len / 5u64
+
+// Operation `k` of the history applied to files `db` and `log`; only the first `torn` bytes
+// of a write.
+fun MemDev.applyOp(&this, k: U64, torn: U64, db: &mut Buf<U8>, log: &mut Buf<U8>) {
+  val b = 5u64 * k
+  val h = this.ops[b + 1u64]
+  if (this.ops[b] == 1u64) {
+    val n = minU(this.ops[b + 4u64], torn)
+    if (h == 1u64) { fileSet(db, this.ops[b + 2u64], this.blob.sub(this.ops[b + 3u64], n)) }
+    else { fileSet(log, this.ops[b + 2u64], this.blob.sub(this.ops[b + 3u64], n)) }
+  } else if (this.ops[b] == 2u64) {
+    if (h == 1u64) { fileCut(db, this.ops[b + 2u64]) } else { fileCut(log, this.ops[b + 2u64]) }
+  }
+}

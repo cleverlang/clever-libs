@@ -1,0 +1,121 @@
+package cdb
+
+// Guarded memory access. Every load and store tests its range, so the core has no bounds
+// trap: an access outside the buffer reads zero or writes nothing. The engine never relies
+// on that (offsets are validated when a page enters the cache); it is what makes the core
+// total on any control block and any page bytes a host hands in.
+
+inline fun ld8(b: &Bytes, i: U64): U64 = if (i < b.len) { b[i].toU64() } else { 0u64 }
+
+inline fun ld16(b: &Bytes, i: U64): U64 =
+  if (i <= b.len && b.len - i >= 2u64) { b.loadLe16(i).toU64() } else { 0u64 }
+
+inline fun ld32(b: &Bytes, i: U64): U64 =
+  if (i <= b.len && b.len - i >= 4u64) { b.loadLe32(i).toU64() } else { 0u64 }
+
+inline fun ld64(b: &Bytes, i: U64): U64 =
+  if (i <= b.len && b.len - i >= 8u64) { b.loadLe64(i) } else { 0u64 }
+
+inline fun ldv(b: &Bytes, i: U64): Vec<U8, 16> =
+  if (i <= b.len && b.len - i >= 16u64) { Vec<U8, 16>.loadLe(b, i) } else { Vec<U8, 16>.splat(0u8) }
+
+inline fun st8(b: &mut Bytes, i: U64, v: U64) {
+  if (i < b.len) { b[i] = v.truncU8() }
+}
+
+inline fun st16(b: &mut Bytes, i: U64, v: U64) {
+  if (i <= b.len && b.len - i >= 2u64) { b.storeLe16(i, v.truncU16()) }
+}
+
+inline fun st32(b: &mut Bytes, i: U64, v: U64) {
+  if (i <= b.len && b.len - i >= 4u64) { b.storeLe32(i, v.truncU32()) }
+}
+
+inline fun st64(b: &mut Bytes, i: U64, v: U64) {
+  if (i <= b.len && b.len - i >= 8u64) { b.storeLe64(i, v) }
+}
+
+inline fun stv(b: &mut Bytes, i: U64, v: Vec<U8, 16>) {
+  if (i <= b.len && b.len - i >= 16u64) { v.storeLe(b, i) }
+}
+
+// the control block (a slice of words)
+inline fun cg(c: &Slice<U64>, i: U64): U64 = if (i < c.len) { c[i] } else { 0u64 }
+
+inline fun cs(c: &mut Slice<U64>, i: U64, v: U64) {
+  if (i < c.len) { c[i] = v }
+}
+
+inline fun minU(a: U64, b: U64): U64 = if (a < b) { a } else { b }
+
+// `n` bytes of `src` at `so` to `dst` at `d`
+fun copyIn(dst: &mut Bytes, d: U64, src: &Bytes, so: U64, n: U64) {
+  if (d <= dst.len && dst.len - d >= n && so <= src.len && src.len - so >= n) {
+    dst.sub(d, n).copyFrom(src.sub(so, n))
+  }
+}
+
+// `n` bytes inside one buffer, non-overlapping or moving down (d <= s)
+fun copyDown(m: &mut Bytes, d: U64, s: U64, n: U64) {
+  if (d > m.len || m.len - d < n || s > m.len || m.len - s < n) { return }
+  var i = 0u64
+  while (i <= n && n - i >= 16u64) decreases (n - i) {
+    stv(m, d +% i, ldv(m, s +% i))
+    i = i + 16u64
+  }
+  if (i <= n && n - i >= 8u64) {
+    st64(m, d +% i, ld64(m, s +% i))
+    i = i + 8u64
+  }
+  while (i < n) decreases (n - i) {
+    st8(m, d +% i, ld8(m, s +% i))
+    i = i + 1u64
+  }
+}
+
+// `n` words of 8 bytes moved up by 8 (from the last to the first)
+inline fun moveUp8(m: &mut Bytes, s: U64, n: U64) {
+  var k = n
+  while (k >= 2u64) decreases (k) {
+    k = k - 2u64
+    stv(m, s +% (k << 3) +% 8u64, ldv(m, s +% (k << 3)))
+  }
+  if (k == 1u64) { st64(m, s +% 8u64, ld64(m, s)) }
+}
+
+// one page
+fun copyPage(m: &mut Bytes, d: U64, s: U64) {
+  for (k in 0u64 until 64u64) {
+    val o = k << 6
+    stv(m, d +% o, ldv(m, s +% o))
+    stv(m, d +% o +% 16u64, ldv(m, s +% o +% 16u64))
+    stv(m, d +% o +% 32u64, ldv(m, s +% o +% 32u64))
+    stv(m, d +% o +% 48u64, ldv(m, s +% o +% 48u64))
+  }
+}
+
+// `n`, as a run-time bound: a loop over a constant small range would be unrolled, and the
+// bodies here are large. (The control block is longer than any such range.)
+inline fun upTo(c: &Slice<U64>, n: U64): U64 = minU(c.len, n)
+
+// ---- results ----
+// A result is a value below 2^63, or one of these codes.
+
+const ERR_BASE: U64 = 0xFFFF_FFFF_FFFF_FF00u64
+const E_NOT_FOUND: U64 = 0xFFFF_FFFF_FFFF_FF01u64    // no such key; end of a scan
+const NEED_READ: U64 = 0xFFFF_FFFF_FFFF_FF02u64      // page REQ_PID must be read in
+const NEED_WRITE: U64 = 0xFFFF_FFFF_FFFF_FF03u64     // dirty page REQ_PID must be written out
+const NEED_WAL: U64 = 0xFFFF_FFFF_FFFF_FF04u64       // the log buffer must be written out
+const E_CORRUPT: U64 = 0xFFFF_FFFF_FFFF_FF05u64      // a page or file failed validation
+const E_FULL: U64 = 0xFFFF_FFFF_FFFF_FF06u64         // the database reached its page limit
+const E_CACHE: U64 = 0xFFFF_FFFF_FFFF_FF07u64        // the page cache is too small
+const E_TOO_BIG: U64 = 0xFFFF_FFFF_FFFF_FF08u64      // key or value over the limit
+const E_NO_TXN: U64 = 0xFFFF_FFFF_FFFF_FF09u64       // no write transaction is open
+const E_TXN_OPEN: U64 = 0xFFFF_FFFF_FFFF_FF0Au64     // a write transaction is open already
+const E_SNAPSHOTS: U64 = 0xFFFF_FFFF_FFFF_FF0Bu64    // no free snapshot slot
+const E_BAD_SNAPSHOT: U64 = 0xFFFF_FFFF_FFFF_FF0Cu64
+const E_STALE: U64 = 0xFFFF_FFFF_FFFF_FF0Du64        // a cursor over a tree that was changed
+const E_IO: U64 = 0xFFFF_FFFF_FFFF_FF0Eu64           // the device failed; the handle is poisoned
+const E_ARGS: U64 = 0xFFFF_FFFF_FFFF_FF0Fu64         // buffers too small, bad parameters
+
+inline fun isErr(r: U64): Bool = r >= ERR_BASE

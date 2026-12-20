@@ -1,0 +1,4 @@
+[package]
+name = "unittest"
+[deps]
+cdb = { path = "../../src" }

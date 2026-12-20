@@ -1,0 +1,7 @@
+date 2026-11-25T03:57:47Z
+host Apple M5 Max, 48 GiB, macOS 27.3
+clang Apple clang version 21.0.0 (clang-2100.3.34.2)
+rustc rustc 1.98.1 (48a229cea 2026-09-01)
+clever-db sources sha256 880165e3f3b3042b, generated C sha256 42ae9eacb8982672
+flags clang -O3 -mcpu=native; cargo --release, -C target-cpu=native, lto=fat, codegen-units=1
+disk 61Gi free, 97% used

@@ -1,0 +1,4 @@
+[package]
+name = "apitest"
+[deps]
+cdb = { path = "../../src" }

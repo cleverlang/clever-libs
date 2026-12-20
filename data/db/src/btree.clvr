@@ -1,0 +1,842 @@
+package cdb
+
+// The B+tree. Pages of committed trees are immutable; the open transaction changes copies
+// it owns (`txid` of the page is the transaction's). Everything is iterative; a path is an
+// array of at most MAX_H levels.
+
+const MAX_H: U64 = 16u64
+
+// ---- point lookup ----
+
+// The value of `key` under `root`: its position in the cache shifted left 16, plus its
+// length; or E_NOT_FOUND, NEED_READ, E_CORRUPT.
+fun btGet(c: &mut Slice<U64>, m: &Bytes, root: U64, key: &Bytes): U64 {
+  var pid = root
+  for (lvl in 0u64 until upTo(c, MAX_H)) {
+    val b1 = pageAt(c, pid)
+    if (b1 == 0u64) { return needRead(c, pid) }
+    val p = b1 -% 1u64
+    val r = pageSearch(m, p, key)
+    if (pType(m, p) == T_LEAF) {
+      if (r >= FOUND) {
+        val s = slotAt(m, p, r & 0xFFFFu64)
+        opDone(c)
+        return (slotVpos(p, s) << 16) | slotVlen(m, p, s)
+      }
+      opDone(c)
+      return E_NOT_FOUND
+    }
+    pid = childAt(m, p, childIndex(r))
+  }
+  E_CORRUPT
+}
+
+// ---- copies of the open transaction ----
+
+// The open transaction's copy of page `pid`: the id of the copy (the page itself when it is
+// the transaction's own), 0 when no id or frame is left.
+fun shadow(c: &mut Slice<U64>, m: &mut Bytes, pid: U64): U64 {
+  val b = pageAt(c, pid)
+  if (b == 0u64) { return 0u64 }
+  val p = b -% 1u64
+  val born = pTxid(m, p)
+  val tx = cg(c, C_WTXID)
+  if (born == tx) {
+    setDirty(c, pid)
+    return pid
+  }
+  val np = allocPid(c)
+  if (np == 0u64) { return 0u64 }
+  val nb = takeFrame(c, np)
+  if (nb == 0u64) { return 0u64 }
+  val q = nb -% 1u64
+  copyPage(m, q, p)
+  st64(m, q +% 16u64, tx)
+  st32(m, q +% 24u64, np)
+  setLsn(m, q, cg(c, C_LSN))
+  setDirty(c, np)
+  freePid(c, pid, born)
+  np
+}
+
+// a new page of the open transaction: its id, 0 when none is left
+fun newPage(c: &mut Slice<U64>, m: &mut Bytes, type: U64, level: U64): U64 {
+  val np = allocPid(c)
+  if (np == 0u64) { return 0u64 }
+  val nb = takeFrame(c, np)
+  if (nb == 0u64) { return 0u64 }
+  pageInit(m, nb -% 1u64, type, level, np, cg(c, C_WTXID), cg(c, C_LSN))
+  setDirty(c, np)
+  np
+}
+
+// the cache offset of a page known to be cached
+inline fun at0(c: &Slice<U64>, pid: U64): U64 = ((ptGet(c, pid) & PT_FRAME) -% 1u64) << 12
+
+// ---- the path of a change ----
+
+// Descend to the leaf of `key`, noting each level's page and search result. Level 0 of the
+// arrays is the root. The answer is the number of levels, or NEED_READ / E_CORRUPT.
+fun findPath(
+  c: &mut Slice<U64>, m: &Bytes, key: &Bytes, pids: &mut Array<U64, 16>, pos: &mut Array<U64, 16>
+): U64 {
+  var pid = cg(c, C_WROOT)
+  for (lvl in 0u64 until upTo(c, MAX_H)) {
+    val b = pageAt(c, pid)
+    if (b == 0u64) { return needRead(c, pid) }
+    val p = b -% 1u64
+    val r = pageSearch(m, p, key)
+    pids[lvl & 15u64] = pid
+    if (pType(m, p) == T_LEAF) {
+      pos[lvl & 15u64] = r
+      return lvl +% 1u64
+    }
+    val ci = childIndex(r)
+    pos[lvl & 15u64] = ci
+    pid = childAt(m, p, ci)
+  }
+  E_CORRUPT
+}
+
+// Make every page of the path the open transaction's own.
+fun ownPath(
+  c: &mut Slice<U64>, m: &mut Bytes, h: U64, pids: &mut Array<U64, 16>, pos: &Array<U64, 16>
+): U64 {
+  val tx = cg(c, C_WTXID)
+  for (lvl in 0u64 until upTo(c, MAX_H)) {
+    if (lvl >= h) { break }
+    val old = pids[lvl]
+    if (pTxid(m, at0(c, old)) != tx) {
+      val np = shadow(c, m, old)
+      if (np == 0u64) { return E_CACHE }
+      pids[lvl] = np
+      if (lvl == 0u64) { cs(c, C_WROOT, np) }
+      else {
+        val up = pids[(lvl -% 1u64) & 15u64]
+        setChild(m, at0(c, up), pos[(lvl -% 1u64) & 15u64], np)
+      }
+    } else { setDirty(c, old) }
+  }
+  0u64
+}
+
+// ---- put ----
+
+// Split page `pid`, which has no room for a new cell of `size` bytes at slot `i`, into
+// itself and a new right sibling. The answer is the sibling's id; c[C_REQ_FRAME] is 0 when
+// the new cell belongs to the left page, else 1, and c[C_REQ_PID] its slot there.
+// `last`: the cell goes at the very end of the tree (the left page stays full).
+fun splitPage(c: &mut Slice<U64>, m: &mut Bytes, pid: U64, i: U64, size: U64, last: Bool): U64 {
+  val p = at0(c, pid)
+  val n = minU(pN(m, p), MAX_SLOTS)
+  val type = pType(m, p)
+  val rp = newPage(c, m, type, pLevel(m, p))
+  if (rp == 0u64) { return 0u64 }
+  val q = at0(c, rp)
+  // how many of the n + 1 cells (the new one included) stay on the left; an internal page's
+  // first right cell moves up, so at the right edge two go right
+  var left = if (type == T_LEAF) { n } else { n -% 1u64 }
+  if (!last) {
+    val half = (usedBytes(m, p) +% size +% 8u64) >> 1
+    var sum = 0u64
+    left = 0u64
+    for (j in 0u64 until n) {
+      if (sum >= half) { break }
+      sum = sum +% 8u64 +% (if (j == i) { size } else {
+        cellSizeOf(m, p, slotAt(m, p, if (j < i) { j } else { j -% 1u64 })) })
+      left = left +% 1u64
+    }
+  }
+  val from = if (i < left) { left -% 1u64 } else { left }     // first old slot that moves
+  for (j in from until n) { appendFrom(m, q, p, j) }
+  reprefix(m, q)
+  // drop the moved slots, then pack what stays
+  if (from < n) {
+    setN(m, p, from)
+    val sc = scratch(c, 0u64)
+    compact(m, p, sc)
+    reprefix(m, p)
+    if (from == 0u64) { setCell(m, p, PAGE) }
+  }
+  if (i < left) {
+    cs(c, C_REQ_FRAME, 0u64)
+    cs(c, C_REQ_PID, i)
+  } else {
+    cs(c, C_REQ_FRAME, 1u64)
+    cs(c, C_REQ_PID, i -% left)
+  }
+  rp
+}
+
+// The shortest key that is greater than the last key of leaf `p` and at most the first key
+// of leaf `q`, written to `to`: its length.
+fun separator(m: &mut Bytes, p: U64, q: U64, to: U64): U64 {
+  val n = pN(m, p)
+  val b = slotAt(m, q, 0u64)
+  val bn = slotKlen(b)
+  if (n == 0u64) {
+    copyDown(m, to, keyPos(q, b), bn)
+    return bn
+  }
+  val a = slotAt(m, p, n -% 1u64)
+  val l = lcp(m, keyPos(p, a), slotKlen(a), m, keyPos(q, b), bn, MAX_KEY)
+  val len = minU(l +% 1u64, bn)
+  copyDown(m, to, keyPos(q, b), len)
+  len
+}
+
+// Insert separators upward after a split: page pids[lvl] got the right sibling `right`, and
+// the separator is at `ko`, `kn` bytes. Ends with a new root when the root was split.
+fun insertUp(
+  c: &mut Slice<U64>, m: &mut Bytes, lvl0: U64, right0: U64, kn0: U64,
+  pids: &Array<U64, 16>, pos: &Array<U64, 16>
+): U64 {
+  val ka = scratch(c, 2u64)
+  val kb = ka +% 512u64
+  val sc = scratch(c, 0u64)
+  var right = right0
+  var kn = kn0
+  var lvl = lvl0
+  for (k in 0u64 until upTo(c, MAX_H)) {
+    if (lvl == 0u64) {
+      // the root was split
+      val h = cg(c, C_WHEIGHT)
+      if (h >= MAX_H) { return E_FULL }
+      val nr = newPage(c, m, T_INNER, h)
+      if (nr == 0u64) { return E_CACHE }
+      val p = at0(c, nr)
+      setLeft(m, p, cg(c, C_WROOT))
+      addInner(m, p, 0u64, ka, kn, right)
+      cs(c, C_WROOT, nr)
+      cs(c, C_WHEIGHT, h +% 1u64)
+      return 0u64
+    }
+    lvl = lvl -% 1u64
+    val pid = pids[lvl & 15u64]
+    val p = at0(c, pid)
+    val i = pos[lvl & 15u64]
+    val size = innerCell(kn)
+    if (makeRoom(m, p, size, sc)) {
+      addInner(m, p, i, ka, kn, right)
+      return 0u64
+    }
+    val n = pN(m, p)
+    val rp = splitPage(c, m, pid, i, size, i == n)
+    if (rp == 0u64) { return E_CACHE }
+    val q = at0(c, rp)
+    val at = cg(c, C_REQ_PID)
+    if (cg(c, C_REQ_FRAME) == 0u64) {
+      if (!makeRoom(m, p, size, sc)) { return E_CORRUPT }
+      addInner(m, p, at, ka, kn, right)
+    } else {
+      if (!makeRoom(m, q, size, sc)) { return E_CORRUPT }
+      addInner(m, q, at, ka, kn, right)
+    }
+    // the right page's first key moves up
+    val s = slotAt(m, q, 0u64)
+    kn = minU(slotKlen(s), MAX_KEY)
+    copyDown(m, kb, keyPos(q, s), kn)
+    setLeft(m, q, slotChild(m, q, s))
+    removeCell(m, q, 0u64)
+    if (pN(m, q) == 0u64) { setPlen(m, q, 0u64) }
+    copyDown(m, ka, kb, kn)
+    right = rp
+  }
+  E_CORRUPT
+}
+
+// Write the value of a leaf cell whose key is at `off` of page `p`.
+inline fun putValue(m: &mut Bytes, p: U64, off: U64, kn: U64, value: &Bytes) {
+  st16(m, p +% off -% 2u64, value.len)
+  copyIn(m, p +% off +% kn, value, 0u64, value.len)
+}
+
+// Frames and ids a change may need: the path copied, every level split, a new root, and for
+// a removal the siblings.
+inline fun changeCost(c: &Slice<U64>): U64 = 3u64 *% cg(c, C_WHEIGHT) +% 4u64
+
+// Room for a change, before anything is touched: 0, NEED_WRITE, E_CACHE or E_FULL.
+fun roomForChange(c: &mut Slice<U64>, m: &mut Bytes): U64 {
+  val cost = changeCost(c)
+  if (idsLeft(c) < cost) { return E_FULL }
+  if (cg(c, C_NFREEFR) < cost) { ensureFrames(c, m, cost) } else { 0u64 }
+}
+
+// is the path at the right edge of the tree on every level above the leaf?
+fun rightEdge(c: &Slice<U64>, m: &Bytes, leafLvl: U64, pids: &Array<U64, 16>, pos: &Array<U64, 16>): Bool {
+  for (k in 0u64 until upTo(c, MAX_H)) {
+    if (k >= leafLvl) { return true }
+    if (pos[k] != pN(m, at0(c, pids[k]))) { return false }
+  }
+  true
+}
+
+// A leaf cell for the key at scratch page 2, as slot `i` (room was made).
+fun addLeaf(m: &mut Bytes, p: U64, i: U64, ka: U64, kn: U64, value: &Bytes) {
+  val off = addCell(m, p, i, ka, kn, leafCell(kn, value.len))
+  putValue(m, p, off, kn, value)
+}
+
+// A key past the end of the rightmost leaf, which the transaction owns already (the finger):
+// true when the record was appended there.
+fun putAtFinger(c: &mut Slice<U64>, m: &mut Bytes, key: &Bytes, value: &Bytes, size: U64): Bool {
+  val fg = cg(c, C_FINGER)
+  if (fg == 0u64) { return false }
+  val fb = pageAt(c, fg)
+  if (fb == 0u64) { return false }
+  val p = fb -% 1u64
+  val n = pN(m, p)
+  if (n == 0u64 || gapOf(n, pCell(m, p)) < size +% 8u64) { return false }
+  val s = slotAt(m, p, n -% 1u64)
+  if (cmpBytes(m, keyPos(p, s), slotKlen(s), key, 0u64, key.len) != 0u64) { return false }
+  val ka = scratch(c, 2u64)
+  copyIn(m, ka, key, 0u64, key.len)
+  addLeaf(m, p, n, ka, key.len, value)
+  setLsn(m, p, cg(c, C_LSN))
+  setDirty(c, fg)
+  cs(c, C_WCOUNT, cg(c, C_WCOUNT) +% 1u64)
+  inc(c, C_MODSEQ)
+  true
+}
+
+// The leaf pids[leafLvl] has no room for the record at slot `i`: split it, and insert the
+// separator above.
+fun putSplit(
+  c: &mut Slice<U64>, m: &mut Bytes, leafLvl: U64, i: U64, kn: U64, value: &Bytes,
+  pids: &Array<U64, 16>, pos: &Array<U64, 16>
+): U64 {
+  val ka = scratch(c, 2u64)
+  val leaf = pids[leafLvl & 15u64]
+  val p = at0(c, leaf)
+  val size = leafCell(kn, value.len)
+  val last = i == pN(m, p) && rightEdge(c, m, leafLvl, pids, pos)
+  cs(c, C_FINGER, 0u64)
+  val rp = splitPage(c, m, leaf, i, size, last)
+  if (rp == 0u64) { return E_CACHE }
+  val q = at0(c, rp)
+  val at = cg(c, C_REQ_PID)
+  val t = if (cg(c, C_REQ_FRAME) == 0u64) { p } else { q }
+  if (!makeRoom(m, t, size, scratch(c, 0u64))) { return E_CORRUPT }
+  addLeaf(m, t, at, ka, kn, value)
+  if (last) { cs(c, C_FINGER, rp) }
+  val sn = separator(m, p, q, ka)
+  insertUp(c, m, leafLvl, rp, sn, pids, pos)
+}
+
+// Insert or replace in the open transaction's tree. Sizes were checked. The answer is 0
+// (inserted) or 1 (replaced); a NEED_* answer means nothing changed.
+fun btPut(c: &mut Slice<U64>, m: &mut Bytes, key: &Bytes, value: &Bytes): U64 {
+  val room = roomForChange(c, m)
+  if (room != 0u64) { return room }
+  val size = leafCell(key.len, value.len)
+  if (putAtFinger(c, m, key, value, size)) {
+    opDone(c)
+    return 0u64
+  }
+  var pids: Array<U64, 16> = [0u64; 16]
+  var pos: Array<U64, 16> = [0u64; 16]
+  val h = findPath(c, m, key, pids, pos)
+  if (isErr(h)) { return h }
+  val own = ownPath(c, m, h, pids, pos)
+  if (own != 0u64) { return own }
+  inc(c, C_MODSEQ)
+  val leafLvl = (h -% 1u64) & 15u64
+  val leaf = pids[leafLvl]
+  val p = at0(c, leaf)
+  val r = pos[leafLvl]
+  val i = r & 0xFFFFu64
+  setLsn(m, p, cg(c, C_LSN))
+  var replaced = 0u64
+  if (r >= FOUND) {
+    val s = slotAt(m, p, i)
+    if (leafCell(slotKlen(s), slotVlen(m, p, s)) == size) {
+      putValue(m, p, slotKeyOff(s), key.len, value)
+      opDone(c)
+      return 1u64
+    }
+    removeCell(m, p, i)
+    replaced = 1u64
+  }
+  val ka = scratch(c, 2u64)
+  copyIn(m, ka, key, 0u64, key.len)
+  cs(c, C_WCOUNT, cg(c, C_WCOUNT) +% 1u64 -% replaced)
+  if (makeRoom(m, p, size, scratch(c, 0u64))) {
+    addLeaf(m, p, i, ka, key.len, value)
+    if (i +% 1u64 == pN(m, p) && rightEdge(c, m, leafLvl, pids, pos)) { cs(c, C_FINGER, leaf) }
+    opDone(c)
+    return replaced
+  }
+  val up = putSplit(c, m, leafLvl, i, key.len, value, pids, pos)
+  opDone(c)
+  if (up != 0u64) { up } else { replaced }
+}
+
+// ---- delete ----
+
+// Bytes of the page after the removal of its largest possible cell: below MIN_FILL it may
+// have to be merged.
+inline fun mayUnderflow(m: &Bytes, p: U64): Bool = usedBytes(m, p) < MIN_FILL +% 1024u64
+
+// which child of the parent is the sibling of child `i`
+inline fun sibOf(i: U64): U64 = if (i > 0u64) { i -% 1u64 } else { 1u64 }
+
+// Merge or refill page pids[lvl] (below MIN_FILL) with a sibling. True when the parent lost
+// a cell.
+fun rebalance(
+  c: &mut Slice<U64>, m: &mut Bytes, lvl: U64, pids: &mut Array<U64, 16>, pos: &Array<U64, 16>
+): Bool {
+  val upL = (lvl -% 1u64) & 15u64
+  val up = at0(c, pids[upL])
+  val ci = pos[upL]
+  val un = pN(m, up)
+  if (un == 0u64 || ci > un) { return false }
+  val si = sibOf(ci)
+  val cur = pids[lvl & 15u64]
+  val sib = childAt(m, up, si)
+  if (ptGet(c, sib) & PT_FRAME == 0u64) { return false }
+  val li = if (si < ci) { si } else { ci }        // index of the left child; its separator is slot li
+  val a = at0(c, if (si < ci) { sib } else { cur })
+  val b = at0(c, if (si < ci) { cur } else { sib })
+  val sep = slotAt(m, up, li)
+  val leaf = pType(m, a) == T_LEAF
+  if (pType(m, b) != pType(m, a)) { return false }
+  val sepCell = innerCell(slotKlen(sep))
+  val total = usedBytes(m, a) +% usedBytes(m, b) +% (if (leaf) { 0u64 } else { sepCell +% 8u64 })
+  val na = minU(pN(m, a), MAX_SLOTS)
+  val nb = minU(pN(m, b), MAX_SLOTS)
+  val s0 = scratch(c, 0u64)
+  val s1 = scratch(c, 1u64)
+  val tx = cg(c, C_WTXID)
+  val lsn = cg(c, C_LSN)
+  val p = at0(c, cur)
+  val type = pType(m, a)
+  val level = pLevel(m, a)
+
+  if (total <= CAP) {
+    pageInit(m, s0, type, level, cur, tx, lsn)
+    for (j in 0u64 until na) { appendFrom(m, s0, a, j) }
+    if (!leaf) {
+      setLeft(m, s0, pLeft(m, a))
+      val n = pN(m, s0)
+      val top = (pCell(m, s0) -% sepCell) & 0xFFFEu64
+      copyDown(m, s0 +% top +% 4u64, keyPos(up, sep), slotKlen(sep))
+      st32(m, s0 +% top, pLeft(m, b))
+      setSlot(m, s0, n, makeSlot(top +% 4u64, slotKlen(sep), 0u64))
+      setN(m, s0, n +% 1u64)
+      setCell(m, s0, top)
+    }
+    for (j in 0u64 until nb) { appendFrom(m, s0, b, j) }
+    reprefix(m, s0)
+    val born = pTxid(m, at0(c, sib))
+    copyPage(m, p, s0)
+    removeCell(m, up, li)
+    setChild(m, up, li, cur)
+    freePid(c, sib, born)
+    setDirty(c, cur)
+    return true
+  }
+
+  // redistribute: the cells of both pages (and the separator between internal pages) split
+  // anew by bytes; only when the parent has room for the new separator
+  pageInit(m, s0, type, level, 0u64, tx, lsn)
+  pageInit(m, s1, type, level, 0u64, tx, lsn)
+  val half = total >> 1
+  val items = na +% nb +% (if (leaf) { 0u64 } else { 1u64 })
+  val ka = scratch(c, 2u64)
+  var kn = 0u64
+  var toLeft = true
+  var sum = 0u64
+  if (!leaf) { setLeft(m, s0, pLeft(m, a)) }
+  for (j in 0u64 until items) {
+    // item j: a cell of a, the separator, or a cell of b
+    val isSep = !leaf && j == na
+    val fromA = j < na
+    val bj = if (leaf) { j -% na } else { j -% na -% 1u64 }
+    val src = if (isSep) { up } else if (fromA) { a } else { b }
+    val idx = if (isSep) { li } else if (fromA) { j } else { bj }
+    val s = slotAt(m, src, idx)
+    val child = if (isSep) { pLeft(m, b) } else if (leaf) { 0u64 } else { slotChild(m, src, s) }
+    val sz = 8u64 +% cellSizeOf(m, src, s)
+    if (toLeft && sum >= half) {
+      toLeft = false
+      if (!leaf) {
+        // this item's key moves up, its child becomes the right page's leftmost
+        kn = minU(slotKlen(s), MAX_KEY)
+        copyDown(m, ka, keyPos(src, s), kn)
+        setLeft(m, s1, child)
+      } else { appendFrom(m, s1, src, idx) }
+    } else {
+      val dst = if (toLeft) { s0 } else { s1 }
+      if (leaf) { appendFrom(m, dst, src, idx) } else {
+        val n = pN(m, dst)
+        val csz = innerCell(slotKlen(s))
+        val top = (pCell(m, dst) -% csz) & 0xFFFEu64
+        copyDown(m, dst +% top +% 4u64, keyPos(src, s), slotKlen(s))
+        st32(m, dst +% top, child)
+        setSlot(m, dst, n, makeSlot(top +% 4u64, slotKlen(s), 0u64))
+        setN(m, dst, n +% 1u64)
+        setCell(m, dst, top)
+      }
+    }
+    sum = sum +% sz
+  }
+  if (toLeft) { return false }
+  if (leaf) { kn = separator(m, s0, s1, ka) }
+  // the parent's new separator cell
+  if (freeBytes(m, up) +% sepCell < innerCell(kn)) { return false }
+  val sib2 = shadow(c, m, sib)
+  if (sib2 == 0u64) { return false }
+  val lp = if (si < ci) { sib2 } else { cur }
+  val rp = if (si < ci) { cur } else { sib2 }
+  reprefix(m, s0)
+  reprefix(m, s1)
+  st32(m, s0 +% 24u64, lp)
+  st32(m, s1 +% 24u64, rp)
+  copyPage(m, at0(c, lp), s0)
+  copyPage(m, at0(c, rp), s1)
+  removeCell(m, up, li)
+  if (makeRoom(m, up, innerCell(kn), s0)) { addInner(m, up, li, ka, kn, rp) }
+  setChild(m, up, li, lp)
+  false
+}
+
+// Child `ci` leaves an internal page that has a key.
+fun removeChild(m: &mut Bytes, p: U64, ci: U64) {
+  if (ci == 0u64) {
+    setLeft(m, p, childAt(m, p, 1u64))
+    removeCell(m, p, 0u64)
+  } else { removeCell(m, p, ci -% 1u64) }
+}
+
+// The leaf of the path is empty and has no sibling: it and the pages above it that hold
+// nothing else leave the tree. The answer is the level that lost a child (0 when the whole
+// tree was that path: the leaf is the root then).
+fun unlinkPath(
+  c: &mut Slice<U64>, m: &mut Bytes, leafLvl: U64, pids: &Array<U64, 16>, pos: &Array<U64, 16>
+): U64 {
+  val tx = cg(c, C_WTXID)
+  var u = leafLvl -% 1u64
+  for (k in 0u64 until upTo(c, MAX_H)) {
+    if (u == 0u64 || pN(m, at0(c, pids[u & 15u64])) != 0u64) { break }
+    u = u -% 1u64
+  }
+  val up = at0(c, pids[u & 15u64])
+  if (pN(m, up) == 0u64) {
+    for (k in 0u64 until upTo(c, MAX_H)) {
+      if (k >= leafLvl) { break }
+      freePid(c, pids[k & 15u64], tx)
+    }
+    cs(c, C_WROOT, pids[leafLvl & 15u64])
+    cs(c, C_WHEIGHT, 1u64)
+    return 0u64
+  }
+  removeChild(m, up, pos[u & 15u64])
+  for (k in 0u64 until upTo(c, MAX_H)) {
+    if (k > leafLvl) { break }
+    if (k > u) { freePid(c, pids[k & 15u64], tx) }
+  }
+  u
+}
+
+// Remove `key` from the open transaction's tree: 1 removed, 0 not there; a NEED_* answer
+// means nothing changed.
+fun btDelete(c: &mut Slice<U64>, m: &mut Bytes, key: &Bytes): U64 {
+  val room = roomForChange(c, m)
+  if (room != 0u64) { return room }
+  var pids: Array<U64, 16> = [0u64; 16]
+  var pos: Array<U64, 16> = [0u64; 16]
+  val h = findPath(c, m, key, pids, pos)
+  if (isErr(h)) { return h }
+  val leafLvl = (h -% 1u64) & 15u64
+  val r = pos[leafLvl]
+  if (r < FOUND) {
+    opDone(c)
+    return 0u64
+  }
+  // the siblings a merge could need, bottom up, must be cached before anything changes
+  for (k in 0u64 until upTo(c, MAX_H)) {
+    if (k >= leafLvl) { break }
+    val lvl = (leafLvl -% k) & 15u64
+    if (!mayUnderflow(m, at0(c, pids[lvl]))) { break }
+    val upL = (lvl -% 1u64) & 15u64
+    val up = at0(c, pids[upL])
+    if (pN(m, up) > 0u64) {
+      val sib = childAt(m, up, sibOf(pos[upL]))
+      if (pageAt(c, sib) == 0u64) { return needRead(c, sib) }
+    }
+  }
+  val own = ownPath(c, m, h, pids, pos)
+  if (own != 0u64) { return own }
+  inc(c, C_MODSEQ)
+  cs(c, C_FINGER, 0u64)
+  val p = at0(c, pids[leafLvl])
+  removeCell(m, p, r & 0xFFFFu64)
+  setLsn(m, p, cg(c, C_LSN))
+  cs(c, C_WCOUNT, cg(c, C_WCOUNT) -% 1u64)
+  var lvl = leafLvl
+  if (leafLvl > 0u64 && pN(m, p) == 0u64 && pN(m, at0(c, pids[(leafLvl -% 1u64) & 15u64])) == 0u64) {
+    lvl = unlinkPath(c, m, leafLvl, pids, pos)
+  }
+  // merges, bottom up
+  for (k in 0u64 until upTo(c, MAX_H)) {
+    if (lvl == 0u64) { break }
+    val q = at0(c, pids[lvl & 15u64])
+    if (usedBytes(m, q) >= MIN_FILL) { break }
+    if (!rebalance(c, m, lvl, pids, pos)) { break }
+    lvl = lvl -% 1u64
+  }
+  // a root with one child
+  for (k in 0u64 until upTo(c, MAX_H)) {
+    val root = cg(c, C_WROOT)
+    val rp = at0(c, root)
+    if (pType(m, rp) != T_INNER || pN(m, rp) != 0u64) { break }
+    val child = pLeft(m, rp)
+    val born = pTxid(m, rp)
+    cs(c, C_WROOT, child)
+    cs(c, C_WHEIGHT, cg(c, C_WHEIGHT) -% 1u64)
+    freePid(c, root, born)
+    if (ptGet(c, child) & PT_FRAME == 0u64) { break }
+  }
+  opDone(c)
+  1u64
+}
+
+// ---- cursors ----
+//
+// A cursor is a slice of CUR_W words: the snapshot it reads (a slot + 1, 0 the open
+// transaction or the last commit), the tree's change counter, the depth, and per level the
+// page and the next index. After `cursorNext` answered 0, words CUR_KPOS.. hold the record.
+
+const CUR_W: U64 = 48u64
+const CUR_SEQ: U64 = 0u64
+const CUR_DEPTH: U64 = 1u64
+const CUR_SNAP: U64 = 2u64
+const CUR_ROOT: U64 = 3u64
+const CUR_KPOS: U64 = 4u64
+const CUR_KLEN: U64 = 5u64
+const CUR_VPOS: U64 = 6u64
+const CUR_VLEN: U64 = 7u64
+const CUR_PID: U64 = 8u64
+const CUR_IDX: U64 = 24u64
+
+// Position at the first key >= `key`.
+fun curSeek(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, root: U64, key: &Bytes): U64 {
+  if (cur.len < CUR_W) { return E_ARGS }
+  cs(cur, CUR_ROOT, root)
+  cs(cur, CUR_SEQ, cg(c, C_MODSEQ))
+  cs(cur, CUR_DEPTH, 0u64)
+  var pid = root
+  for (lvl in 0u64 until upTo(c, MAX_H)) {
+    val b = pageAt(c, pid)
+    if (b == 0u64) { return needRead(c, pid) }
+    val p = b -% 1u64
+    val r = pageSearch(m, p, key)
+    cs(cur, CUR_PID +% lvl, pid)
+    if (pType(m, p) == T_LEAF) {
+      cs(cur, CUR_IDX +% lvl, r & 0xFFFFu64)
+      cs(cur, CUR_DEPTH, lvl +% 1u64)
+      opDone(c)
+      return 0u64
+    }
+    val ci = childIndex(r)
+    cs(cur, CUR_IDX +% lvl, ci)
+    pid = childAt(m, p, ci)
+  }
+  E_CORRUPT
+}
+
+// Move to the next leaf: up to the first level with another child, down its left edge.
+// E_NOT_FOUND at the end of the tree. Nothing is stored before every page is cached.
+fun curAdvance(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>): U64 {
+  val depth = cg(cur, CUR_DEPTH)
+  var lvl = depth -% 1u64
+  var go = true
+  for (k in 0u64 until upTo(c, MAX_H)) {
+    if (!go) { break }
+    if (lvl == 0u64 || lvl >= MAX_H) { return E_NOT_FOUND }
+    lvl = lvl -% 1u64
+    val pid = cg(cur, CUR_PID +% lvl)
+    val b = pageAt(c, pid)
+    if (b == 0u64) { return needRead(c, pid) }
+    if (cg(cur, CUR_IDX +% lvl) < pN(m, b -% 1u64)) { go = false }
+  }
+  if (go) { return E_NOT_FOUND }
+  // the pages of the new path must be cached first
+  var pid = childAt(m, (pageAt(c, cg(cur, CUR_PID +% lvl))) -% 1u64, cg(cur, CUR_IDX +% lvl) +% 1u64)
+  var d = lvl +% 1u64
+  for (k in 0u64 until upTo(c, MAX_H)) {
+    if (d >= depth) { break }
+    val b = pageAt(c, pid)
+    if (b == 0u64) { return needRead(c, pid) }
+    pid = pLeft(m, b -% 1u64)
+    d = d +% 1u64
+  }
+  val i = cg(cur, CUR_IDX +% lvl) +% 1u64
+  cs(cur, CUR_IDX +% lvl, i)
+  pid = childAt(m, (pageAt(c, cg(cur, CUR_PID +% lvl))) -% 1u64, i)
+  d = lvl +% 1u64
+  for (k in 0u64 until upTo(c, MAX_H)) {
+    if (d >= depth) { break }
+    cs(cur, CUR_PID +% d, pid)
+    cs(cur, CUR_IDX +% d, 0u64)
+    val b = pageAt(c, pid)
+    if (b == 0u64) { return E_CORRUPT }
+    pid = pLeft(m, b -% 1u64)
+    d = d +% 1u64
+  }
+  opDone(c)
+  0u64
+}
+
+// The next record below `hi` (no bound when `hi` is empty): 0 with its position in the
+// cursor (valid until the next call), E_NOT_FOUND at the end.
+fun curNext(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, hi: &Bytes): U64 {
+  if (cur.len < CUR_W) { return E_ARGS }
+  val depth = cg(cur, CUR_DEPTH)
+  if (depth == 0u64 || depth > MAX_H) { return E_ARGS }
+  for (k in 0u64 until MAX_PAGES) {
+    val pid = cg(cur, CUR_PID +% depth -% 1u64)
+    val b = pageAt(c, pid)
+    if (b == 0u64) { return needRead(c, pid) }
+    val p = b -% 1u64
+    val i = cg(cur, CUR_IDX +% depth -% 1u64)
+    if (i < pN(m, p)) {
+      val s = slotAt(m, p, i)
+      val kp = keyPos(p, s)
+      val kn = slotKlen(s)
+      if (hi.len > 0u64 && cmpBytes(m, kp, kn, hi, 0u64, hi.len) != 0u64) {
+        opDone(c)
+        return E_NOT_FOUND
+      }
+      cs(cur, CUR_IDX +% depth -% 1u64, i +% 1u64)
+      cs(cur, CUR_KPOS, kp)
+      cs(cur, CUR_KLEN, kn)
+      cs(cur, CUR_VPOS, kp +% kn)
+      cs(cur, CUR_VLEN, slotVlen(m, p, s))
+      opDone(c)
+      return 0u64
+    }
+    val r = curAdvance(c, m, cur)
+    if (r != 0u64) { return r }
+  }
+  E_CORRUPT
+}
+
+// The next records below `hi`, all from one leaf, at most out.len / 2 of them: record j is
+// out[2 j] = key position << 16 | key length, out[2 j + 1] the same for the value (valid
+// until the next call). The answer is how many (at least one), or E_NOT_FOUND at the end.
+fun curBatch(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, hi: &Bytes, out: &mut Slice<U64>): U64 {
+  if (cur.len < CUR_W || out.len < 2u64) { return E_ARGS }
+  val depth = cg(cur, CUR_DEPTH)
+  if (depth == 0u64 || depth > MAX_H) { return E_ARGS }
+  val leafAt = CUR_PID +% depth -% 1u64
+  val idxAt = CUR_IDX +% depth -% 1u64
+  for (k in 0u64 until MAX_PAGES) {
+    val pid = cg(cur, leafAt)
+    val b = pageAt(c, pid)
+    if (b == 0u64) { return needRead(c, pid) }
+    val p = b -% 1u64
+    val n = minU(pN(m, p), MAX_SLOTS)
+    val i0 = cg(cur, idxAt)
+    if (i0 < n) {
+      val end = i0 +% minU(n -% i0, out.len >> 1)
+      // one comparison decides for the whole leaf, mostly
+      var bound = false
+      if (hi.len > 0u64) {
+        val l = slotAt(m, p, end -% 1u64)
+        bound = cmpBytes(m, keyPos(p, l), slotKlen(l), hi, 0u64, hi.len) != 0u64
+      }
+      var j = 0u64
+      for (i in i0 until end) {
+        val s = slotAt(m, p, i)
+        val kp = keyPos(p, s)
+        val kn = slotKlen(s)
+        if (bound && cmpBytes(m, kp, kn, hi, 0u64, hi.len) != 0u64) { break }
+        cs(out, j, (kp << 16) | kn)
+        cs(out, j +% 1u64, ((kp +% kn) << 16) | slotVlen(m, p, s))
+        j = j +% 2u64
+      }
+      opDone(c)
+      if (j == 0u64) { return E_NOT_FOUND }
+      cs(cur, idxAt, i0 +% (j >> 1))
+      return j >> 1
+    }
+    val r = curAdvance(c, m, cur)
+    if (r != 0u64) { return r }
+  }
+  E_CORRUPT
+}
+
+// ---- the structure, checked (tests) ----
+//
+// Walks the tree under `root` without recursion and checks every page: shape, levels, key
+// order across pages (each key inside the bounds its ancestors set), fill. Every page must
+// be cached. Answers the number of records, or E_CORRUPT. Needs `marks`, one word per id.
+
+fun btCheck(c: &mut Slice<U64>, m: &Bytes, root: U64, height: U64, marks: &mut Slice<U64>): U64 {
+  val maxp = cg(c, C_MAXPAGES)
+  if (marks.len < maxp) { return E_ARGS }
+  var pids: Array<U64, 16> = [0u64; 16]
+  var idx: Array<U64, 16> = [0u64; 16]
+  if (height == 0u64 || height > MAX_H) { return E_CORRUPT }
+  var count = 0u64
+  var lvl = 0u64
+  pids[0] = root
+  var enter = true
+  for (step in 0u64 until 0x4000_0000u64) {
+    val pid = pids[lvl & 15u64]
+    val b = pageAt(c, pid)
+    if (b == 0u64) { return needRead(c, pid) }
+    val p = b -% 1u64
+    if (enter) {
+      if (pid >= cg(c, C_NPAGES) || pid < 2u64 || cg(marks, pid) != 0u64) { return E_CORRUPT }
+      cs(marks, pid, 1u64)
+      if (pPid(m, p) != pid || !pageShape(m, p)) { return E_CORRUPT }
+      if (pLevel(m, p) != height -% 1u64 -% lvl) { return E_CORRUPT }
+      // only the root can be an empty leaf
+      if (pType(m, p) == T_LEAF && pN(m, p) == 0u64 && lvl > 0u64) { return E_CORRUPT }
+      // first and last key inside the nearest separators above
+      val n = pN(m, p)
+      if (n > 0u64) {
+        for (a in 0u64 until lvl) {
+          val up = at0(c, pids[a & 15u64])
+          val ci = idx[a & 15u64]
+          if (ci > 0u64) {
+            val s = slotAt(m, up, ci -% 1u64)
+            val f = slotAt(m, p, 0u64)
+            if (cmpBytes(m, keyPos(up, s), slotKlen(s), m, keyPos(p, f), slotKlen(f)) == 2u64) {
+              return E_CORRUPT
+            }
+          }
+          if (ci < pN(m, up)) {
+            val s = slotAt(m, up, ci)
+            val l = slotAt(m, p, n -% 1u64)
+            if (cmpBytes(m, keyPos(p, l), slotKlen(l), m, keyPos(up, s), slotKlen(s)) != 0u64) {
+              return E_CORRUPT
+            }
+          }
+        }
+      }
+      idx[lvl & 15u64] = 0u64
+    }
+    if (pType(m, p) == T_LEAF) {
+      count = count +% pN(m, p)
+      if (lvl == 0u64) { return count }
+      lvl = lvl -% 1u64
+      idx[lvl & 15u64] = idx[lvl & 15u64] +% 1u64
+      enter = false
+    } else if (idx[lvl & 15u64] <= pN(m, p)) {
+      if (lvl >= 15u64) { return E_CORRUPT }
+      val ch = childAt(m, p, idx[lvl & 15u64])
+      lvl = lvl +% 1u64
+      pids[lvl & 15u64] = ch
+      enter = true
+    } else {
+      if (lvl == 0u64) { return count }
+      lvl = lvl -% 1u64
+      idx[lvl & 15u64] = idx[lvl & 15u64] +% 1u64
+      enter = false
+    }
+  }
+  E_CORRUPT
+}

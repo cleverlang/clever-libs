@@ -1,0 +1,181 @@
+package unittest
+
+import cdb.*
+
+// White-box tests of states the random suites reach too rarely: trees with internal pages
+// that have a single child are built by hand, then changed through the engine and checked
+// with its structure checker (every page id accounted for).
+
+data Env(val bad: U64, val checks: U64)
+
+fun key(x: U64): Bytes {
+  var b = Bytes()
+  var d = 100_000u64
+  for (k in 0u64 until 6u64) {
+    b.push((48u64 + x / d % 10u64).truncU8())
+    d = if (d >= 10u64) { d / 10u64 } else { 1u64 }
+  }
+  b
+}
+
+// a leaf with records for keys lo, lo + 1, .. (n of them): its id
+fun mkLeaf(c: &mut Buf<U64>, m: &mut Bytes, lo: U64, n: U64, vlen: U64): U64 {
+  val pid = newPage(c, m, T_LEAF, 0u64)
+  val p = at0(c, pid)
+  val ka = scratch(c, 2u64)
+  val v = Bytes.zeros(vlen)
+  for (i in 0u64 until n) {
+    val k = key(lo + i)
+    copyIn(m, ka, k, 0u64, k.len)
+    if (makeRoom(m, p, leafCell(k.len, v.len), scratch(c, 0u64))) { addLeaf(m, p, i, ka, k.len, v) }
+  }
+  pid
+}
+
+fun mkInner(c: &mut Buf<U64>, m: &mut Bytes, level: U64, left: U64): U64 {
+  val pid = newPage(c, m, T_INNER, level)
+  setLeft(m, at0(c, pid), left)
+  pid
+}
+
+fun addSep(c: &mut Buf<U64>, m: &mut Bytes, pid: U64, sep: U64, child: U64) {
+  val p = at0(c, pid)
+  val ka = scratch(c, 2u64)
+  val k = key(sep)
+  copyIn(m, ka, k, 0u64, k.len)
+  addInner(m, p, pN(m, p), ka, k.len, child)
+}
+
+// Shape of the test tree: `path` internal pages with one child lead to a leaf with one
+// record (key 500); `where` 0: that is the whole tree; 1: the leftmost child of the root,
+// 2: the rightmost, 3: in the middle. The other children are complete subtrees.
+fun build(c: &mut Buf<U64>, m: &mut Bytes, path: U64, where: U64, full: Bool): U64 {
+  pagerInit(c, m, FLAG_MEM, 512u64, 512u64)
+  cs(c, C_WTXID, 1u64)
+  var count = 1u64
+  var t = mkLeaf(c, m, 500u64, 1u64, 100u64)
+  for (k in 0u64 until path) { t = mkInner(c, m, k + 1u64, t) }
+  var root = t
+  if (where != 0u64) {
+    // complete subtrees of the same height on the sides that `where` asks for
+    val lv = if (full) { 6u64 } else { 1u64 }
+    var before = 0u64
+    var after = 0u64
+    if (where != 1u64) {
+      before = mkLeaf(c, m, 100u64, lv, 500u64)
+      for (k in 0u64 until path) {
+        val x = mkInner(c, m, k + 1u64, before)
+        if (k == 0u64) {
+          val l = mkLeaf(c, m, 200u64, lv, 500u64)
+          addSep(c, m, x, 200u64, l)
+        }
+        before = x
+      }
+      count = count + 2u64 * lv
+    }
+    if (where != 2u64) {
+      after = mkLeaf(c, m, 600u64, lv, 500u64)
+      for (k in 0u64 until path) {
+        val x = mkInner(c, m, k + 1u64, after)
+        if (k == 0u64) {
+          val l = mkLeaf(c, m, 700u64, lv, 500u64)
+          addSep(c, m, x, 700u64, l)
+        }
+        after = x
+      }
+      count = count + 2u64 * lv
+    }
+    root = mkInner(c, m, path + 1u64, if (where == 1u64) { t } else { before })
+    if (where == 1u64) { addSep(c, m, root, 600u64, after) }
+    if (where == 2u64) { addSep(c, m, root, 500u64, t) }
+    if (where == 3u64) {
+      addSep(c, m, root, 500u64, t)
+      addSep(c, m, root, 600u64, after)
+    }
+  }
+  cs(c, C_ROOT, root)
+  cs(c, C_HEIGHT, path + 1u64 + (if (where == 0u64) { 0u64 } else { 1u64 }))
+  cs(c, C_COUNT, count)
+  cs(c, C_TXID, 1u64)
+  cs(c, C_NALLOC, 0u64)
+  count
+}
+
+fun checkCount(c: &mut Buf<U64>, m: &mut Bytes, marks: &mut Buf<U64>): U64 = dbCheck(c, m, marks)
+
+// every key is found exactly when it should be, and the cursor sees `count` records
+fun readsOk(c: &mut Buf<U64>, m: &mut Bytes, count: U64): Bool {
+  var cur: Array<U64, 48> = [0u64; 48]
+  if (scanSeek(c, m, cur, 0u64, b"") != 0u64) { return false }
+  var n = 0u64
+  for (k in 0u64 until 5000u64) {
+    if (scanNext(c, m, cur, b"") != 0u64) { break }
+    n = n + 1u64
+    var kb = Bytes()
+    kb.append(m.sub(cur[CUR_KPOS], cur[CUR_KLEN]))
+    if (isErr(dbGet(c, m, 0u64, kb))) { return false }
+  }
+  n == count
+}
+
+fun main(io: Io): U8 {
+  val (out0, err, inp, fs, clock, rng, net, args) = io
+  var out = out0
+  var c = Buf<U64>()
+  c.resize(ctlWords(512u64, 512u64), 0u64)
+  var m = Bytes.zeros(cacheBytes(512u64))
+  var w = Bytes.zeros(WAL_MIN)
+  var marks = Buf<U64>()
+  marks.resize(512u64, 0u64)
+  var bad = 0u64
+  var cases = 0u64
+  // run-time bounds: constant ones would unroll the whole test
+  val one = marks.len / 512u64
+  for (path in one until 5u64 * one) {
+    for (where in 0u64 until 4u64 * one) {
+      for (full in 0u64 until 2u64 * one) {
+        for (abort in 0u64 until 2u64 * one) {
+          cases = cases + 1u64
+          val count = build(c, m, path, where, full == 1u64)
+          if (checkCount(c, m, marks) != count) { bad = bad + 1u64 }
+          // the record whose leaf has no sibling goes
+          if (txnBegin(c, w) != 0u64) { bad = bad + 1u64 }
+          if (txnDelete(c, m, w, key(500u64)) != 1u64) { bad = bad + 1u64 }
+          if (!readsOk(c, m, count - 1u64)) { bad = bad + 1u64 }
+          if (!isErr(dbGet(c, m, 0u64, key(500u64)))) { bad = bad + 1u64 }
+          if (abort == 1u64) {
+            if (txnAbort(c) != 0u64) { bad = bad + 1u64 }
+            if (checkCount(c, m, marks) != count || !readsOk(c, m, count)) { bad = bad + 1u64 }
+          } else {
+            txnPrepare(c, w)
+            if (txnPublish(c) != 0u64) { bad = bad + 1u64 }
+            if (checkCount(c, m, marks) != count - 1u64) { bad = bad + 1u64 }
+            // and the tree goes on: insert across the gap, remove everything
+            txnBegin(c, w)
+            for (x in 0u64 until 300u64) {
+              if (txnPut(c, m, w, key(300u64 + x * 3u64), key(x)) > 1u64) { bad = bad + 1u64 }
+            }
+            txnPrepare(c, w)
+            txnPublish(c)
+            val now = dbCount(c, 0u64)
+            if (checkCount(c, m, marks) != now || !readsOk(c, m, now)) { bad = bad + 1u64 }
+            txnBegin(c, w)
+            var gone = 0u64
+            for (x in 0u64 until 2000u64) {
+              if (txnDelete(c, m, w, key(x)) == 1u64) { gone = gone + 1u64 }
+            }
+            txnPrepare(c, w)
+            txnPublish(c)
+            if (gone != now || checkCount(c, m, marks) != 0u64 || !readsOk(c, m, 0u64)) { bad = bad + 1u64 }
+            if (cg(c, C_HEIGHT) != 1u64) { bad = bad + 1u64 }
+          }
+        }
+      }
+    }
+  }
+  out.write(b"unit: ")
+  out.printU64(cases)
+  out.write(b"      hand-built trees with single-child pages, failures: ")
+  out.printU64(bad)
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

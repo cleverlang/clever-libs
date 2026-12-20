@@ -1,0 +1,394 @@
+package cdb
+
+// The 4 KiB slotted page. All functions take the cache `m` and the page's byte offset `p`.
+//
+//   0  crc   u32   CRC32C of bytes 4..4096, seeded with the page's id (stamped on write-out)
+//   4  type  u8    1 leaf, 2 internal
+//   5  level u8    0 for leaves
+//   6  n     u16   number of cells
+//   8  lsn   u64   log sequence number of the last change
+//  16  txid  u64   the transaction that created this copy of the page
+//  24  pid   u32   the page's own id
+//  28  cell  u16   start of the cell area (PAGE when empty)
+//  30  frag  u16   dead bytes inside the cell area
+//  32  left  u32   internal: the child below the first key
+//  36  plen  u16   every key of the page starts with the same plen bytes
+//  38  -     u16
+//  40  slots, 8 bytes each, sorted by key:  key offset u16, key length u16, head u32
+//      .. free space ..
+//  cell area, growing down: cells of even size at even offsets
+//      leaf      value length u16, key, value          (the slot points at the key)
+//      internal  child u32, key
+//
+// `head` is the key's four bytes after the common prefix, big-endian, zero-padded, so a
+// search compares slots and touches a cell only when heads are equal (laws `head_order`).
+
+const PAGE: U64 = 4096u64
+const HDR: U64 = 40u64
+const CAP: U64 = 4056u64           // PAGE - HDR
+const T_LEAF: U64 = 1u64
+const T_INNER: U64 = 2u64
+const MAX_KEY: U64 = 256u64
+const MAX_KV: U64 = 1000u64        // key and value together: four cells always fit a page
+const MAX_SLOTS: U64 = 400u64      // an internal cell takes at least 8 + 4 bytes, so at most 338
+const MIN_FILL: U64 = 1014u64      // CAP / 4: a page using less is merged or refilled
+
+inline fun pType(m: &Bytes, p: U64): U64 = ld8(m, p +% 4u64)
+inline fun pLevel(m: &Bytes, p: U64): U64 = ld8(m, p +% 5u64)
+inline fun pN(m: &Bytes, p: U64): U64 = ld16(m, p +% 6u64)
+inline fun pTxid(m: &Bytes, p: U64): U64 = ld64(m, p +% 16u64)
+inline fun pPid(m: &Bytes, p: U64): U64 = ld32(m, p +% 24u64)
+inline fun pCell(m: &Bytes, p: U64): U64 = ld16(m, p +% 28u64)
+inline fun pFrag(m: &Bytes, p: U64): U64 = ld16(m, p +% 30u64)
+inline fun pLeft(m: &Bytes, p: U64): U64 = ld32(m, p +% 32u64)
+inline fun pPlen(m: &Bytes, p: U64): U64 = ld16(m, p +% 36u64)
+inline fun setN(m: &mut Bytes, p: U64, v: U64) { st16(m, p +% 6u64, v) }
+inline fun setLsn(m: &mut Bytes, p: U64, v: U64) { st64(m, p +% 8u64, v) }
+inline fun setCell(m: &mut Bytes, p: U64, v: U64) { st16(m, p +% 28u64, v) }
+inline fun setFrag(m: &mut Bytes, p: U64, v: U64) { st16(m, p +% 30u64, v) }
+inline fun setLeft(m: &mut Bytes, p: U64, v: U64) { st32(m, p +% 32u64, v) }
+inline fun setPlen(m: &mut Bytes, p: U64, v: U64) { st16(m, p +% 36u64, v) }
+
+// ---- pure arithmetic of the layout (laws.clvr) ----
+
+inline fun slotOff(i: U64): U64 = HDR +% (i << 3)
+inline fun even(x: U64): U64 = (x +% 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64
+inline fun leafCell(klen: U64, vlen: U64): U64 = even(2u64 +% klen +% vlen)
+inline fun innerCell(klen: U64): U64 = even(4u64 +% klen)
+inline fun slotKeyOff(s: U64): U64 = s & 0xFFFFu64
+inline fun slotKlen(s: U64): U64 = (s >> 16) & 0xFFFFu64
+inline fun slotHead(s: U64): U64 = s >> 32
+inline fun makeSlot(off: U64, klen: U64, head: U64): U64 =
+  (off & 0xFFFFu64) | ((klen & 0xFFFFu64) << 16) | (head << 32)
+// free bytes between the slots and the cell area
+inline fun gapOf(n: U64, cell: U64): U64 =
+  if (cell >= slotOff(n)) { cell -% slotOff(n) } else { 0u64 }
+
+inline fun slotAt(m: &Bytes, p: U64, i: U64): U64 = ld64(m, p +% slotOff(i))
+inline fun setSlot(m: &mut Bytes, p: U64, i: U64, s: U64) { st64(m, p +% slotOff(i), s) }
+
+// the bytes before the key in a cell of this page
+inline fun keyHdr(m: &Bytes, p: U64): U64 = if (pType(m, p) == T_LEAF) { 2u64 } else { 4u64 }
+inline fun keyPos(p: U64, s: U64): U64 = p +% slotKeyOff(s)
+inline fun slotVlen(m: &Bytes, p: U64, s: U64): U64 = ld16(m, p +% slotKeyOff(s) -% 2u64)
+inline fun slotVpos(p: U64, s: U64): U64 = p +% slotKeyOff(s) +% slotKlen(s)
+inline fun slotChild(m: &Bytes, p: U64, s: U64): U64 = ld32(m, p +% slotKeyOff(s) -% 4u64)
+
+inline fun cellSizeOf(m: &Bytes, p: U64, s: U64): U64 =
+  if (pType(m, p) == T_LEAF) { leafCell(slotKlen(s), slotVlen(m, p, s)) }
+  else { innerCell(slotKlen(s)) }
+
+// child `i` of an internal page: 0 the leftmost, then one per cell
+inline fun childAt(m: &Bytes, p: U64, i: U64): U64 =
+  if (i == 0u64) { pLeft(m, p) } else { slotChild(m, p, slotAt(m, p, i -% 1u64)) }
+
+inline fun setChild(m: &mut Bytes, p: U64, i: U64, pid: U64) {
+  if (i == 0u64) { setLeft(m, p, pid) }
+  else { st32(m, p +% slotKeyOff(slotAt(m, p, i -% 1u64)) -% 4u64, pid) }
+}
+
+// bytes a page uses (slots and live cells); CAP - usedBytes is what an insertion can get
+inline fun usedBytes(m: &Bytes, p: U64): U64 {
+  val c = pCell(m, p)
+  val area = if (c <= PAGE) { PAGE -% c } else { 0u64 }
+  val f = pFrag(m, p)
+  (pN(m, p) << 3) +% (if (area >= f) { area -% f } else { 0u64 })
+}
+
+inline fun freeBytes(m: &Bytes, p: U64): U64 {
+  val u = usedBytes(m, p)
+  if (u <= CAP) { CAP -% u } else { 0u64 }
+}
+
+fun pageInit(m: &mut Bytes, p: U64, type: U64, level: U64, pid: U64, txid: U64, lsn: U64) {
+  st32(m, p, 0u64)
+  st8(m, p +% 4u64, type)
+  st8(m, p +% 5u64, level)
+  st16(m, p +% 6u64, 0u64)
+  st64(m, p +% 8u64, lsn)
+  st64(m, p +% 16u64, txid)
+  st32(m, p +% 24u64, pid)
+  st16(m, p +% 28u64, PAGE)
+  st16(m, p +% 30u64, 0u64)
+  st32(m, p +% 32u64, 0u64)
+  st32(m, p +% 36u64, 0u64)
+}
+
+// ---- key comparison ----
+
+// byte swaps, written out so that the laws cover them (compilers recognize the pattern)
+inline fun be32(w: U64): U64 =
+  ((w & 0xFFu64) << 24) | ((w & 0xFF00u64) << 8) | ((w >> 8) & 0xFF00u64) | ((w >> 24) & 0xFFu64)
+inline fun be64(w: U64): U64 {
+  val a = ((w & 0x00FF_00FF_00FF_00FFu64) << 8) | ((w >> 8) & 0x00FF_00FF_00FF_00FFu64)
+  val b = ((a & 0x0000_FFFF_0000_FFFFu64) << 16) | ((a >> 16) & 0x0000_FFFF_0000_FFFFu64)
+  (b << 32) | (b >> 32)
+}
+
+// the bytes x[xo .. xo + n) as a big-endian number in the high end of a word (n <= 8)
+inline fun tail8(x: &Bytes, xo: U64, n: U64): U64 {
+  var v = 0u64
+  for (k in 0u64 until 8u64) {
+    v = (v << 8) | (if (k < n) { ld8(x, xo +% k) } else { 0u64 })
+  }
+  v
+}
+
+// three-way comparison of a[ao .. ao + an) and b[bo .. bo + bn): 0 less, 1 equal, 2 greater
+fun cmpBytes(a: &Bytes, ao: U64, an: U64, b: &Bytes, bo: U64, bn: U64): U64 {
+  val n = minU(an, bn)
+  var i = 0u64
+  while (i <= n && n - i >= 8u64) decreases (n - i) {
+    val x = ld64(a, ao +% i)
+    val y = ld64(b, bo +% i)
+    if (x != y) { return if (be64(x) < be64(y)) { 0u64 } else { 2u64 } }
+    i = i + 8u64
+  }
+  while (i < n) decreases (n - i) {
+    val x = ld8(a, ao +% i)
+    val y = ld8(b, bo +% i)
+    if (x != y) { return if (x < y) { 0u64 } else { 2u64 } }
+    i = i + 1u64
+  }
+  if (an < bn) { 0u64 } else if (an == bn) { 1u64 } else { 2u64 }
+}
+
+// the length of the common prefix of two keys, at most `cap`
+fun lcp(m: &Bytes, ao: U64, an: U64, b: &Bytes, bo: U64, bn: U64, cap: U64): U64 {
+  val n = minU(minU(an, bn), cap)
+  var i = 0u64
+  while (i <= n && n - i >= 8u64) decreases (n - i) {
+    val x = ld64(m, ao +% i) ^ ld64(b, bo +% i)
+    if (x != 0u64) { return i +% (ctz(x).toU64() >> 3) }
+    i = i + 8u64
+  }
+  while (i < n) decreases (n - i) {
+    if (ld8(m, ao +% i) != ld8(b, bo +% i)) { return i }
+    i = i + 1u64
+  }
+  n
+}
+
+// the four key bytes after `from`, big-endian, zero-padded
+inline fun headOf(x: &Bytes, xo: U64, xn: U64, from: U64): U64 {
+  if (xn >= 4u64 && from <= xn -% 4u64) { be32(ld32(x, xo +% from)) }
+  else { headSlow(x, xo, xn, from) }
+}
+fun headSlow(x: &Bytes, xo: U64, xn: U64, from: U64): U64 {
+  var v = 0u64
+  for (k in 0u64 until 4u64) {
+    val i = from +% k
+    v = (v << 8) | (if (i < xn) { ld8(x, xo +% i) } else { 0u64 })
+  }
+  v
+}
+
+// recompute the common prefix length and every head
+fun rehead(m: &mut Bytes, p: U64, plen: U64) {
+  setPlen(m, p, plen)
+  val n = minU(pN(m, p), MAX_SLOTS)
+  for (i in 0u64 until n) {
+    val s = slotAt(m, p, i)
+    val h = headOf(m, keyPos(p, s), slotKlen(s), plen)
+    setSlot(m, p, i, (s & 0xFFFF_FFFFu64) | (h << 32))
+  }
+}
+
+fun reprefix(m: &mut Bytes, p: U64) {
+  val n = pN(m, p)
+  if (n == 0u64 || n > MAX_SLOTS) {
+    setPlen(m, p, 0u64)
+    return
+  }
+  val a = slotAt(m, p, 0u64)
+  val b = slotAt(m, p, n -% 1u64)
+  val l = lcp(m, keyPos(p, a), slotKlen(a), m, keyPos(p, b), slotKlen(b), MAX_KEY)
+  rehead(m, p, l)
+}
+
+// ---- search ----
+//
+// The first slot whose key is >= key[ko .. ko + kn), in the low 32 bits; bit 32 is set when
+// the keys are equal.
+
+const FOUND: U64 = 0x1_0000_0000u64
+
+fun pageSearch(m: &Bytes, p: U64, key: &Bytes): U64 {
+  val kn = key.len
+  val n = minU(pN(m, p), MAX_SLOTS)
+  if (n == 0u64) { return 0u64 }
+  val plen = pPlen(m, p)
+  if (plen > 0u64) {
+    val s0 = slotAt(m, p, 0u64)
+    val c = cmpBytes(m, keyPos(p, s0), plen, key, 0u64, minU(kn, plen))
+    if (c == 0u64) { return n }          // the prefix is smaller: every key is
+    if (c == 2u64) { return 0u64 }       // greater, or the key is a proper prefix of it
+  }
+  val h = headOf(key, 0u64, kn, plen)
+  var base = 0u64
+  var size = n
+  while (size > 1u64) decreases (size) {
+    val half = size >> 1
+    if (slotHead(slotAt(m, p, base +% half -% 1u64)) < h) { base = base +% half }
+    size = size -% half
+  }
+  if (base >= n) { return n }
+  var s = slotAt(m, p, base)
+  if (slotHead(s) < h) {
+    base = base +% 1u64
+    if (base >= n) { return n }
+    s = slotAt(m, p, base)
+  }
+  if (slotHead(s) > h) { return base }
+  // equal heads: compare keys. One candidate is the usual case.
+  val c0 = cmpBytes(m, keyPos(p, s), slotKlen(s), key, 0u64, kn)
+  if (c0 == 1u64) { return base | FOUND }
+  if (c0 == 2u64) { return base }
+  var lo = base +% 1u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1)
+    val t = slotAt(m, p, mid)
+    val c = if (slotHead(t) > h) { 2u64 } else {
+      cmpBytes(m, keyPos(p, t), slotKlen(t), key, 0u64, kn) }
+    if (c == 1u64) { return mid | FOUND }
+    if (c == 0u64) { lo = mid +% 1u64 } else { hi = mid }
+  }
+  lo
+}
+
+// the child to descend to: one past the last separator <= key
+inline fun childIndex(r: U64): U64 = (r & 0xFFFF_FFFFu64) +% (r >> 32)
+
+// ---- changes ----
+
+// Pack the cells against the page's end (`sc` is a scratch page).
+fun compact(m: &mut Bytes, p: U64, sc: U64) {
+  copyPage(m, sc, p)
+  val kh = keyHdr(m, p)
+  val n = minU(pN(m, p), MAX_SLOTS)
+  var top = PAGE
+  for (i in 0u64 until n) {
+    val s = slotAt(m, sc, i)
+    val size = cellSizeOf(m, sc, s)
+    if (top < size) { return }
+    top = top -% size
+    copyDown(m, p +% top, sc +% slotKeyOff(s) -% kh, size)
+    setSlot(m, p, i, makeSlot(top +% kh, slotKlen(s), slotHead(s)))
+  }
+  setCell(m, p, top)
+  setFrag(m, p, 0u64)
+}
+
+// Room for a cell of `size` bytes and its slot: false when the page must be split.
+fun makeRoom(m: &mut Bytes, p: U64, size: U64, sc: U64): Bool {
+  val need = size +% 8u64
+  if (gapOf(pN(m, p), pCell(m, p)) >= need) { return true }
+  if (freeBytes(m, p) < need) { return false }
+  compact(m, p, sc)
+  gapOf(pN(m, p), pCell(m, p)) >= need
+}
+
+// A cell of `size` bytes for the key m[ko .. ko + kn) as slot `i` (room was made): the key's
+// offset in the page. The caller writes the rest of the cell.
+fun addCell(m: &mut Bytes, p: U64, i: U64, ko: U64, kn: U64, size: U64): U64 {
+  val n = pN(m, p)
+  val kh = keyHdr(m, p)
+  // the common prefix can only shrink at the two ends
+  if (n == 0u64) { setPlen(m, p, kn) }
+  else if (i == 0u64 || i >= n) {
+    val s0 = slotAt(m, p, 0u64)
+    val plen = pPlen(m, p)
+    val l = lcp(m, keyPos(p, s0), slotKlen(s0), m, ko, kn, plen)
+    if (l < plen) { rehead(m, p, l) }
+  }
+  val top = (pCell(m, p) -% size) & 0xFFFEu64
+  val off = top +% kh
+  if (i < n && n <= MAX_SLOTS) { moveUp8(m, p +% slotOff(i), n -% i) }
+  copyDown(m, p +% off, ko, kn)
+  setSlot(m, p, i, makeSlot(off, kn, headOf(m, ko, kn, pPlen(m, p))))
+  setN(m, p, n +% 1u64)
+  setCell(m, p, top)
+  off
+}
+
+fun removeCell(m: &mut Bytes, p: U64, i: U64) {
+  val n = pN(m, p)
+  if (i >= n || n > MAX_SLOTS) { return }
+  val s = slotAt(m, p, i)
+  val size = cellSizeOf(m, p, s)
+  val start = slotKeyOff(s) -% keyHdr(m, p)
+  if (start == pCell(m, p)) { setCell(m, p, start +% size) }
+  else { setFrag(m, p, pFrag(m, p) +% size) }
+  copyDown(m, p +% slotOff(i), p +% slotOff(i +% 1u64), (n -% 1u64 -% i) << 3)
+  setN(m, p, n -% 1u64)
+  if (n == 1u64) {
+    setCell(m, p, PAGE)
+    setFrag(m, p, 0u64)
+    setPlen(m, p, 0u64)
+  }
+}
+
+// A key m[ko .. ko + kn) with `child` right of it, as slot `i` of an internal page.
+inline fun addInner(m: &mut Bytes, p: U64, i: U64, ko: U64, kn: U64, child: U64) {
+  val off = addCell(m, p, i, ko, kn, innerCell(kn))
+  st32(m, p +% off -% 4u64, child)
+}
+
+// slot `i` of page `src` appended to page `dst` (same type; room was made)
+fun appendFrom(m: &mut Bytes, dst: U64, src: U64, i: U64) {
+  val s = slotAt(m, src, i)
+  val kh = keyHdr(m, src)
+  val size = cellSizeOf(m, src, s)
+  val n = pN(m, dst)
+  val top = (pCell(m, dst) -% size) & 0xFFFEu64
+  copyDown(m, dst +% top, src +% slotKeyOff(s) -% kh, size)
+  setSlot(m, dst, n, makeSlot(top +% kh, slotKlen(s), 0u64))
+  setN(m, dst, n +% 1u64)
+  setCell(m, dst, top)
+}
+
+// ---- validation of a page read from the device ----
+
+fun pageStamp(m: &mut Bytes, p: U64, pid: U64) {
+  st32(m, p, crc32cSeeded(pid, m, p +% 4u64, PAGE -% 4u64))
+}
+
+// The checksum, identity and shape: every slot's cell lies in the cell area, the heads and
+// the key order hold.
+fun pageValid(m: &Bytes, p: U64, pid: U64): Bool {
+  if (p > m.len || m.len - p < PAGE) { return false }
+  if (ld32(m, p) != crc32cSeeded(pid, m, p +% 4u64, PAGE -% 4u64)) { return false }
+  pPid(m, p) == pid && pageShape(m, p)
+}
+
+fun pageShape(m: &Bytes, p: U64): Bool {
+  val t = pType(m, p)
+  val n = pN(m, p)
+  val cell = pCell(m, p)
+  if (t != T_LEAF && t != T_INNER) { return false }
+  if ((t == T_LEAF) != (pLevel(m, p) == 0u64) || pLevel(m, p) >= 16u64) { return false }
+  if (n > MAX_SLOTS || cell > PAGE || slotOff(n) > cell) { return false }
+  val kh = keyHdr(m, p)
+  val plen = pPlen(m, p)
+  var live = 0u64
+  for (i in 0u64 until n) {
+    val s = slotAt(m, p, i)
+    val off = slotKeyOff(s)
+    val kn = slotKlen(s)
+    if (off < kh || off -% kh < cell || kn > MAX_KEY || kn < plen) { return false }
+    if (off & 1u64 == 1u64) { return false }
+    val size = cellSizeOf(m, p, s)
+    if (size > PAGE || off -% kh > PAGE -% size) { return false }
+    live = live +% size
+    if (slotHead(s) != headOf(m, keyPos(p, s), kn, plen)) { return false }
+    if (i > 0u64) {
+      val q = slotAt(m, p, i -% 1u64)
+      if (cmpBytes(m, keyPos(p, q), slotKlen(q), m, keyPos(p, s), kn) != 0u64) { return false }
+      if (plen > 0u64 && lcp(m, keyPos(p, q), slotKlen(q), m, keyPos(p, s), kn, plen) < plen) {
+        return false
+      }
+    }
+  }
+  live +% pFrag(m, p) == PAGE -% cell
+}
