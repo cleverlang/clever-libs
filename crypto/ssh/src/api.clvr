@@ -1,0 +1,357 @@
+package ssh
+
+// The exports: an SSH transport with public key authentication and channels as a sans-I/O engine,
+// and its building blocks. The caller owns all memory (a session is st, 256 U64 words, pb, 12288
+// bytes, both public, and ks, 5728 secret bytes) and supplies bytes, randomness and the decision to
+// trust a host key. Every export is @noabort(strict): no input, buffer contents or call sequence
+// makes it trap, allocate, recurse or call the host.
+//
+// A result at or above SSH_ERR (2^64 - 256) is an error (wire.clvr). Output buffers and inputs must
+// not overlap. An error from ssh_recv, ssh_packet_length or ssh_version_read (other than
+// SSH_ERR_SPACE) ends the session and erases its keys.
+
+// ---- the session ------------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun ssh_session_init(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>,
+  ks: &mut Array<Secret<U8>, 5728>, server: Bool) { sessionInit(st, pb, ks, server) }
+
+// Erases a session.
+@noabort(strict)
+export fun ssh_session_wipe(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>,
+  ks: &mut Array<Secret<U8>, 5728>) {
+  st.fill(0u64)
+  pb.fill(0u8)
+  ks.fill(0u8)
+}
+
+// A server's host key, from its Ed25519 seed; before anything else.
+@noabort(strict)
+export fun ssh_set_host_key(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>,
+  ks: &mut Array<Secret<U8>, 5728>, seed: &Array<Secret<U8>, 32>): U64 = setHostSeed(st, pb, ks, seed)
+
+// The only host key a client accepts; before anything else. Or ssh_accept_host_key, later.
+@noabort(strict)
+export fun ssh_pin_host_key(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, pk: &Array<U8, 32>): U64 = pinHost(st, pb, pk)
+
+// Our identification line, CR LF included; its length.
+@noabort(strict)
+export fun ssh_version_write(st: &Array<U64, 256>, out: &mut Bytes): U64 = versionWrite(st, out)
+
+// Takes one line from the peer's first bytes; how many bytes were used, 0 for "give more". Until
+// ssh_version_done.
+@noabort(strict)
+export fun ssh_version_read(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>,
+  ks: &mut Array<Secret<U8>, 5728>, b: &Bytes): U64 = versionRead(st, pb, ks, b)
+
+@noabort(strict)
+export fun ssh_version_done(st: &Array<U64, 256>): Bool = st[ST_VP] != 0u64
+
+// The next packet the key exchange must send, sealed into out (at least 1536 bytes); 0 when there is
+// none. Call it after the versions, after every ssh_recv and after ssh_rekey, until it gives 0. e: 96
+// fresh random bytes, pad: 32. A client gets SSH_ERR_HOSTKEY here until it accepts the host key.
+@noabort(strict)
+export fun ssh_next(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>,
+  ks: &mut Array<Secret<U8>, 5728>, out: &mut Bytes, e: &Array<Secret<U8>, 96>, pad: &Array<U8, 32>): U64 = nextPacket(st, pb, ks, out, e, pad)
+
+// The size of the next packet, from its first 4 bytes (unauthenticated: only how much to read).
+@noabort(strict)
+export fun ssh_packet_length(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 5728>, hdr: &Array<U8, 4>): U64 = packetLength(st, ks, hdr)
+
+// Opens a whole packet; the payload goes to out[0 ..], its length is returned. out needs pkt's length.
+@noabort(strict)
+export fun ssh_recv(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>,
+  ks: &mut Array<Secret<U8>, 5728>, out: &mut Bytes, pkt: &Bytes): U64 = recv(st, pb, ks, out, pkt)
+
+// Seals a payload; out needs its length and 64 bytes more. SSH_ERR_STATE while a key exchange runs.
+@noabort(strict)
+export fun ssh_seal(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 5728>, out: &mut Bytes,
+  payload: &Bytes, pad: &Array<U8, 32>): U64 = seal(st, ks, out, payload, pad)
+
+// A client: the host key presented (0), and the decision to trust it.
+@noabort(strict)
+export fun ssh_host_key(st: &Array<U64, 256>, pb: &Array<U8, 12288>, pk: &mut Array<U8, 32>): U64 {
+  pk.copyFrom(pb.sub(PB_HOST, 32u64))
+  if (st[ST_HOST] == 0u64) { SSH_ERR_STATE } else { 0u64 }
+}
+
+@noabort(strict)
+export fun ssh_accept_host_key(st: &mut Array<U64, 256>): U64 {
+  if (st[ST_HOST] == 0u64) { return SSH_ERR_STATE }
+  st[ST_HOST] = 2u64
+  0u64
+}
+
+// Both directions are keyed and no key exchange is running.
+@noabort(strict)
+export fun ssh_open(st: &Array<U64, 256>): Bool = deadErr(st) == 0u64 && st[ST_RX] == PH_OPEN && st[ST_TX] == PH_OPEN
+
+// 0, or the error that ended the session.
+@noabort(strict)
+export fun ssh_dead(st: &Array<U64, 256>): U64 = if (st[ST_MAGIC] != ST_MAGIC_V) { SSH_ERR_STATE } else { st[ST_DEAD] }
+
+// Asks for a re-exchange: ssh_next starts it. ssh_rekey_due: one should be asked for.
+@noabort(strict)
+export fun ssh_rekey(st: &mut Array<U64, 256>) { st[ST_REKEY] = 1u64 }
+
+@noabort(strict)
+export fun ssh_rekey_due(st: &Array<U64, 256>): Bool = rekeyDue(st)
+
+@noabort(strict)
+export fun ssh_session_id(st: &Array<U64, 256>, pb: &Array<U8, 12288>, sid: &mut Array<U8, 32>): U64 {
+  sid.copyFrom(pb.sub(PB_SID, 32u64))
+  if (st[ST_SID] == 0u64) { SSH_ERR_STATE } else { 0u64 }
+}
+
+// What was negotiated: the kex (1 mlkem768x25519, 2 and 3 curve25519), the ciphers from client to
+// server and back (1 chacha20-poly1305, 2 aes128-gcm), and the sequence numbers, 4 values.
+@noabort(strict)
+export fun ssh_info(st: &Array<U64, 256>, v: &mut Array<U64, 8>) {
+  v.fill(0u64)
+  v[0] = st[ST_KEX]
+  v[1] = st[ST_CS]
+  v[2] = st[ST_SC]
+  v[3] = st[ST_RX_SEQ]
+  v[4] = st[ST_TX_SEQ]
+  v[5] = st[ST_RX]
+  v[6] = st[ST_TX]
+}
+
+// ---- authentication -----------------------------------------------------------------------------------
+
+// A client: the signed USERAUTH_REQUEST payload for user, bound to this session.
+@noabort(strict)
+export fun ssh_auth_request(st: &mut Array<U64, 256>, pb: &Array<U8, 12288>, out: &mut Bytes,
+  seed: &Array<Secret<U8>, 32>, user: &Bytes): U64 {
+  if (deadErr(st) != 0u64 || st[ST_SID] == 0u64 || st[ST_ROLE] != 0u64 || st[ST_AUTH] == 2u64) { return SSH_ERR_STATE }
+  var sid: Array<U8, 32> = [0u8; 32]
+  sid.copyFrom(pb.sub(PB_SID, 32u64))
+  val n = authSign(out, sid, seed, user)
+  if (!isErr(n)) { st[ST_AUTH] = 1u64 }
+  n
+}
+
+// A server: reads a USERAUTH_REQUEST payload (authRead).
+@noabort(strict)
+export fun ssh_auth_check(st: &Array<U64, 256>, pb: &Array<U8, 12288>, m: &Bytes,
+  pk: &mut Array<U8, 32>, ev: &mut Array<U64, 8>): U64 {
+  if (deadErr(st) != 0u64 || st[ST_SID] == 0u64) { return SSH_ERR_STATE }
+  var sid: Array<U8, 32> = [0u8; 32]
+  sid.copyFrom(pb.sub(PB_SID, 32u64))
+  authRead(m, sid, pk, ev)
+}
+
+// A server: the user is in; writes the USERAUTH_SUCCESS payload. Channels work from here on.
+@noabort(strict)
+export fun ssh_auth_accept(st: &mut Array<U64, 256>, out: &mut Bytes): U64 {
+  if (deadErr(st) != 0u64 || st[ST_ROLE] != 1u64 || st[ST_RX_INIT] != 0u64) { return SSH_ERR_STATE }
+  val n = put8(out, 0u64, 52u64)
+  if (!isErr(n)) { st[ST_AUTH] = 2u64 }
+  n
+}
+
+@noabort(strict)
+export fun ssh_authenticated(st: &Array<U64, 256>): Bool = st[ST_AUTH] == 2u64
+
+// The session-free forms: the signed request for a session id, and the check of one.
+@noabort(strict)
+export fun ssh_auth_sign(out: &mut Bytes, sid: &Array<U8, 32>, seed: &Array<Secret<U8>, 32>, user: &Bytes): U64 = authSign(out, sid, seed, user)
+
+@noabort(strict)
+export fun ssh_auth_read(m: &Bytes, sid: &Array<U8, 32>, pk: &mut Array<U8, 32>, ev: &mut Array<U64, 8>): U64 = authRead(m, sid, pk, ev)
+
+// An openssh-key-v1 private key file.
+@noabort(strict)
+export fun ssh_keyfile_parse(seed: &mut Array<Secret<U8>, 32>, pk: &mut Array<U8, 32>, text: &Slice<Secret<U8>>): U64 = keyfileParse(seed, pk, text)
+
+// ---- channels -------------------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun ssh_channel_open(st: &mut Array<U64, 256>, out: &mut Bytes, kind: &Bytes, win: U64, max: U64,
+  ev: &mut Array<U64, 8>): U64 = chanOpen(st, out, kind, win, max, ev)
+
+@noabort(strict)
+export fun ssh_channel_accept(st: &mut Array<U64, 256>, out: &mut Bytes, id: U64, win: U64, max: U64): U64 = chanAccept(st, out, id, win, max)
+
+@noabort(strict)
+export fun ssh_channel_refuse(st: &mut Array<U64, 256>, out: &mut Bytes, id: U64, reason: U64): U64 = chanRefuse(st, out, id, reason)
+
+@noabort(strict)
+export fun ssh_channel_data(st: &mut Array<U64, 256>, out: &mut Bytes, id: U64, body: &Bytes,
+  ev: &mut Array<U64, 8>): U64 = chanData(st, out, id, body, ev)
+
+@noabort(strict)
+export fun ssh_channel_adjust(st: &mut Array<U64, 256>, out: &mut Bytes, id: U64, n: U64): U64 = chanAdjust(st, out, id, n)
+
+@noabort(strict)
+export fun ssh_channel_signal(st: &mut Array<U64, 256>, out: &mut Bytes, id: U64, msg: U64): U64 = chanSignal(st, out, id, msg)
+
+@noabort(strict)
+export fun ssh_channel_request(st: &Array<U64, 256>, out: &mut Bytes, id: U64, kind: &Bytes, reply: Bool,
+  body: &Bytes): U64 = chanRequest(st, out, id, kind, reply, body)
+
+// Takes a channel message (90 .. 100); ev: chanIn. An error ends the session.
+@noabort(strict)
+export fun ssh_channel_in(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 5728>, m: &Bytes,
+  ev: &mut Array<U64, 8>): U64 {
+  val dead = deadErr(st)
+  if (dead != 0u64) { return dead }
+  val e = chanIn(st, m, ev)
+  if (e != 0u64) { return die(st, ks, e) }
+  0u64
+}
+
+// v: the window the peer has left to send, the window we have left to send, the largest data
+// message each way, the state, the flags, the peer's number.
+@noabort(strict)
+export fun ssh_channel_info(st: &Array<U64, 256>, id: U64, v: &mut Array<U64, 8>) { chanInfo(st, id, v) }
+
+// ---- the packet ciphers -----------------------------------------------------------------------------------
+
+// chacha20-poly1305@openssh.com: one packet under the 64-byte key as packet number seq.
+@noabort(strict)
+export fun ssh_cp_seal(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, payload: &Bytes, pad: &Array<U8, 32>): U64 = cpSeal(out, key, seq, payload, pad)
+
+@noabort(strict)
+export fun ssh_cp_length(key: &Array<Secret<U8>, 64>, seq: U32, hdr: &Array<U8, 4>): U64 = cpLength(key, seq, hdr)
+
+@noabort(strict)
+export fun ssh_cp_open(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, pkt: &Bytes): U64 = cpOpen(out, key, seq, pkt)
+
+// aes128-gcm@openssh.com: a context (key, derived IV), then one packet as packet number count.
+@noabort(strict)
+export fun ssh_gcm_init(ctx: &mut Array<Secret<U8>, 1552>, key: &Array<Secret<U8>, 16>, iv: &Array<Secret<U8>, 12>) {
+  gcmInit(ctx, key, iv)
+}
+
+@noabort(strict)
+export fun ssh_gcm_seal(out: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, count: U64, payload: &Bytes,
+  pad: &Array<U8, 32>): U64 = gcmSeal(out, ctx, count, payload, pad)
+
+@noabort(strict)
+export fun ssh_gcm_open(out: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, count: U64, pkt: &Bytes): U64 = gcmOpen(out, ctx, count, pkt)
+
+// ---- key exchange building blocks ----------------------------------------------------------------------------
+
+@noabort(strict)
+export fun ssh_kex_client_init(alg: U64, q: &mut Array<U8, 1216>, priv: &mut Array<Secret<U8>, 32>,
+  dk: &mut Array<Secret<U8>, 2400>, e: &Array<Secret<U8>, 96>): U64 = kexClientInit(alg, q, priv, dk, e)
+
+@noabort(strict)
+export fun ssh_kex_server(alg: U64, r: &mut Array<U8, 1120>, k: &mut Array<Secret<U8>, 40>, q: &Bytes,
+  e: &Array<Secret<U8>, 96>): U64 = kexServer(alg, r, k, q, e)
+
+@noabort(strict)
+export fun ssh_kex_client_finish(alg: U64, k: &mut Array<Secret<U8>, 40>, priv: &Array<Secret<U8>, 32>,
+  dk: &Array<Secret<U8>, 2400>, r: &Bytes): U64 = kexClientFinish(alg, k, priv, dk, r)
+
+// H over V_C, V_S, I_C, I_S, K_S, Q_C, Q_S, K (K encoded, kn bytes).
+@noabort(strict)
+export fun ssh_exchange_hash(h: &mut Array<U8, 32>, vc: &Bytes, vs: &Bytes, cinit: &Bytes, sinit: &Bytes, ks: &Bytes,
+  qc: &Bytes, qs: &Bytes, k: &Array<Secret<U8>, 40>, kn: U64) {
+  var c: Array<U8, 104> = [0u8; 104]
+  thInit(c)
+  thString(c, vc)
+  thString(c, vs)
+  thString(c, cinit)
+  thString(c, sinit)
+  thString(c, ks)
+  thString(c, qc)
+  thString(c, qs)
+  exchangeHash(h, c, k, kn)
+}
+
+@noabort(strict)
+export fun ssh_kdf(out: &mut Array<Secret<U8>, 64>, k: &Array<Secret<U8>, 40>, kn: U64, h: &Array<U8, 32>, letter: U8,
+  sid: &Array<U8, 32>) {
+  deriveKey(out, k, kn, h, letter, sid, 64u64)
+}
+
+@noabort(strict)
+export fun ssh_kexinit_write(out: &mut Bytes, server: Bool, cookie: &Array<Secret<U8>, 96>): U64 = kexinitWrite(out, server, cookie)
+
+@noabort(strict)
+export fun ssh_kexinit_parse(b: &Bytes, ki: &mut Array<U64, 128>): U64 = kexinitParse(b, ki)
+
+@noabort(strict)
+export fun ssh_negotiate(ki: &Array<U64, 128>, server: Bool, r: &mut Array<U64, 8>): U64 = negotiate(ki, server, r)
+
+// ---- primitives and wire types (for tests and hosts) -----------------------------------------------------------
+
+@noabort(strict)
+export fun ssh_x25519(out: &mut Array<Secret<U8>, 32>, k: &Array<Secret<U8>, 32>, u: &Array<U8, 32>) { x25519(out, k, u) }
+
+@noabort(strict)
+export fun ssh_x25519_base(out: &mut Array<U8, 32>, k: &Array<Secret<U8>, 32>) { x25519Base(out, k) }
+
+@noabort(strict)
+export fun ssh_ed25519_public(pk: &mut Array<U8, 32>, seed: &Array<Secret<U8>, 32>) { ed25519PublicKey(pk, seed) }
+
+// pk must be the public key of seed.
+@noabort(strict)
+export fun ssh_ed25519_sign(sig: &mut Array<U8, 64>, seed: &Array<Secret<U8>, 32>, pk: &Array<U8, 32>, msg: &Bytes) {
+  ed25519Sign(sig, seed, pk, msg)
+}
+
+@noabort(strict)
+export fun ssh_ed25519_verify(pk: &Array<U8, 32>, sig: &Array<U8, 64>, msg: &Bytes): Bool = ed25519Verify(pk, sig, msg)
+
+@noabort(strict)
+export fun ssh_mlkem768_keygen(ek: &mut Array<U8, 1184>, dk: &mut Array<Secret<U8>, 2400>, d: &Array<Secret<U8>, 32>,
+  z: &Array<Secret<U8>, 32>) { mlkem768Keygen(ek, dk, d, z) }
+
+@noabort(strict)
+export fun ssh_mlkem768_encaps(ct: &mut Array<U8, 1088>, ss: &mut Array<Secret<U8>, 32>, ek: &Array<U8, 1184>,
+  m: &Array<Secret<U8>, 32>) { mlkem768Encaps(ct, ss, ek, m) }
+
+@noabort(strict)
+export fun ssh_mlkem768_decaps(ss: &mut Array<Secret<U8>, 32>, dk: &Array<Secret<U8>, 2400>, ct: &Array<U8, 1088>) {
+  mlkem768Decaps(ss, dk, ct)
+}
+
+// SHA-256 and SHA-512 of public bytes.
+@noabort(strict)
+export fun ssh_sha256(out: &mut Array<U8, 32>, m: &Bytes) {
+  var c: Array<U8, 104> = [0u8; 104]
+  thInit(c)
+  thUpdate(c, m)
+  thFinal(c, out)
+}
+
+@noabort(strict)
+export fun ssh_sha512(out: &mut Array<U8, 64>, m: &Bytes) {
+  val none: Array<U8, 0> = []
+  sha512Pub(out, m, none, none)
+}
+
+@noabort(strict)
+export fun ssh_version_line(b: &Bytes): U64 = versionLine(b)
+
+@noabort(strict)
+export fun ssh_name_list_ok(b: &Bytes): Bool {
+  var first: Array<U64, 16> = [0u64; 16]
+  nameListOk(b, 0u64, b.len, first)
+}
+
+// The mpint of a magnitude (big-endian), of a U64; reading one back; is the string at 0 canonical?
+@noabort(strict)
+export fun ssh_put_mpint(out: &mut Bytes, m: &Bytes): U64 = putMpint(out, 0u64, m)
+
+@noabort(strict)
+export fun ssh_put_mpint_u64(out: &mut Bytes, x: U64): U64 = putMpint64(out, 0u64, x)
+
+@noabort(strict)
+export fun ssh_get_mpint_u64(b: &Bytes, v: &mut Array<U64, 1>): U64 = rdMpint64(b, 0u64, v)
+
+@noabort(strict)
+export fun ssh_check_mpint(b: &Bytes): U64 = rdMpint(b, 0u64)
+
+@noabort(strict)
+export fun ssh_mpint_secret(out: &mut Array<Secret<U8>, 40>, k: &Array<Secret<U8>, 32>): U64 = mpintSecret(out, k)
+
+@noabort(strict)
+export fun ssh_pad_len(n: U64, block: U64, hdr: U64): U64 = padLen(n, block, hdr)
+
+// The phase after a message (kex.clvr), for tests.
+@noabort(strict)
+export fun ssh_phase_next(phase: U64, initial: Bool, dh: U64, msg: U64): U64 = phaseNext(phase, initial, dh, msg)

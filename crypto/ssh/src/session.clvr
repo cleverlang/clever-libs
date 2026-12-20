@@ -1,0 +1,528 @@
+package ssh
+
+// The transport as a sans-I/O engine: versions, key exchange and re-exchange, packets both ways,
+// strict kex. The caller owns all memory: st (256 U64 words, public), pb (12288 public bytes) and
+// ks (5728 secret bytes), and brings bytes, entropy and the decision to trust a host key.
+//
+// Every rejected packet is fatal (RFC 4253 sections 6.4 and 11.1): the session is dead, its keys
+// erased. Strict kex is not optional: a peer that does not announce it is refused, so a
+// connection whose prefix an attacker could edit (Terrapin) never starts.
+
+const ST_MAGIC: U64 = 0u64
+const ST_ROLE: U64 = 1u64                        // 0 client, 1 server
+const ST_DEAD: U64 = 2u64                        // 0, or the error that ended the session
+const ST_RX: U64 = 3u64                          // the phases (kex.clvr)
+const ST_TX: U64 = 4u64
+const ST_RX_INIT: U64 = 5u64                     // 1 until the first NEWKEYS of that direction
+const ST_TX_INIT: U64 = 6u64
+const ST_RX_SEQ: U64 = 7u64
+const ST_TX_SEQ: U64 = 8u64
+const ST_RX_CIPHER: U64 = 9u64
+const ST_TX_CIPHER: U64 = 10u64
+const ST_RX_COUNT: U64 = 11u64                   // packets under the current keys (the GCM counter)
+const ST_TX_COUNT: U64 = 12u64
+const ST_KEX: U64 = 13u64                        // negotiated
+const ST_CS: U64 = 14u64                         // the next ciphers, client to server and back
+const ST_SC: U64 = 15u64
+const ST_VO: U64 = 16u64                         // lengths: own and peer version, own and peer KEXINIT
+const ST_VP: U64 = 17u64
+const ST_IO: U64 = 18u64
+const ST_IP: U64 = 19u64
+const ST_PEND_RX: U64 = 20u64                    // derived keys wait for NEWKEYS
+const ST_PEND_TX: U64 = 21u64
+const ST_HOST: U64 = 22u64                       // 0 unknown, 1 presented, 2 accepted; a server's: 2 = set
+const ST_PIN: U64 = 23u64                        // 1: the host key at PB_HOST is the only one accepted
+const ST_SKIP: U64 = 24u64                       // the peer's wrongly guessed packet is still to come
+const ST_SID: U64 = 25u64                        // 1: the session id is set
+const ST_AUTH: U64 = 26u64                       // 0, 1 asked, 2 done
+const ST_LINES: U64 = 27u64                      // lines before the server's version
+const ST_REKEY: U64 = 28u64                      // a re-exchange was asked for
+const ST_QLEN: U64 = 29u64                       // the length of the peer's share
+const ST_BYTES: U64 = 30u64                      // bytes under the current keys, both ways
+const ST_NEED: U64 = 31u64                       // the size announced for the next packet, 0 if none
+const ST_REFUSE: U64 = 32u64                     // the peer's number of a channel there is no room for
+const ST_CHAN: U64 = 64u64                       // the channels (auth_chan.clvr)
+const ST_MAGIC_V: U64 = 0x7373682d636c7631u64
+
+const PB_VO: U64 = 0u64
+const PB_VP: U64 = 256u64
+const PB_IO: U64 = 512u64
+const PB_IP: U64 = 1536u64
+const PB_IP_MAX: U64 = 8192u64
+const PB_Q: U64 = 9728u64                        // the client's share (own or received), 1216
+const PB_HOST: U64 = 10944u64                    // the host's public key, 32
+const PB_SID: U64 = 10976u64                     // the session id, 32
+
+const KS_SEED: U64 = 0u64                        // a server's host key seed
+const KS_PRIV: U64 = 32u64
+const KS_DK: U64 = 64u64
+const KS_PEND_TX: U64 = 2464u64                  // 80: key 64, IV 12
+const KS_PEND_RX: U64 = 2544u64
+const KS_TX: U64 = 2624u64                       // 1552: a chacha key at 0, or a GCM context
+const KS_RX: U64 = 4176u64
+
+// what ssh_packet_length may ever announce, and the largest packet there is
+const PACKET_MAX: U64 = 262164u64
+
+fun die(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 5728>, e: U64): U64 {
+  st[ST_DEAD] = e
+  ks.fill(0u8)
+  e
+}
+
+// A session error that is already fatal, or 0.
+inline fun deadErr(st: &Array<U64, 256>): U64 =
+  if (st[ST_MAGIC] != ST_MAGIC_V) { SSH_ERR_STATE } else if (st[ST_DEAD] != 0u64) { SSH_ERR_DEAD } else { 0u64 }
+
+fun sessionInit(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, ks: &mut Array<Secret<U8>, 5728>, server: Bool) {
+  st.fill(0u64)
+  pb.fill(0u8)
+  ks.fill(0u8)
+  st[ST_ROLE] = if (server) { 1u64 } else { 0u64 }
+  st[ST_RX_INIT] = 1u64
+  st[ST_TX_INIT] = 1u64
+  pb.sub(PB_VO, N_VERSION.len).copyFrom(N_VERSION)
+  st[ST_VO] = N_VERSION.len
+  st[ST_MAGIC] = ST_MAGIC_V
+}
+
+// ---- versions -------------------------------------------------------------------------------------
+
+// Our identification line, with CR LF; its length.
+fun versionWrite(st: &Array<U64, 256>, out: &mut Bytes): U64 {
+  var p = putBytes(out, 0u64, N_VERSION)
+  p = put8(out, p, 13u64)
+  put8(out, p, 10u64)
+}
+
+// Takes one line from the peer's first bytes: how many were used (0: give more bytes). A server's
+// client may send no line before its version; a client skips up to 1024. ssh_version_done tells
+// whether the version was among them.
+fun versionRead(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, ks: &mut Array<Secret<U8>, 5728>, b: &Bytes): U64 {
+  val dead = deadErr(st)
+  if (dead != 0u64) { return dead }
+  if (st[ST_VP] != 0u64) { return SSH_ERR_STATE }
+  val r = versionLine(b)
+  if (isErr(r)) { return die(st, ks, r) }
+  if (r == 0u64) { return 0u64 }
+  val used = r & 255u64
+  val line = if (used == 0u64) { 256u64 } else { used }        // (a line has at most 255 bytes)
+  if ((r & 256u64) == 0u64) {
+    if (st[ST_ROLE] == 1u64 || st[ST_LINES] >= 1024u64) { return die(st, ks, SSH_ERR_FORMAT) }
+    st[ST_LINES] = st[ST_LINES] +% 1u64
+    return line
+  }
+  val n = versionLen(b, line -% 1u64)
+  if (n > 255u64 || n > b.len || n == 0u64) { return die(st, ks, SSH_ERR_FORMAT) }
+  pb.sub(PB_VP, n).copyFrom(b.sub(0u64, n))
+  st[ST_VP] = n
+  line
+}
+
+// ---- packets ----------------------------------------------------------------------------------------
+
+private inline fun blockOf(c: U64): U64 = if (c == CIPHER_GCM) { 16u64 } else { 8u64 }
+
+// The whole size of the next packet, from its first 4 bytes: read that much, then recv.
+fun packetLength(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 5728>, hdr: &Array<U8, 4>): U64 {
+  val dead = deadErr(st)
+  if (dead != 0u64) { return dead }
+  val c = st[ST_RX_CIPHER]
+  val n = if (c == CIPHER_CHACHA) { cpLength(ks.sub(KS_RX, 64u64), st[ST_RX_SEQ].truncU32(), hdr) }
+    else { bswap32(hdr.loadLe32(0u64)).toU64() }
+  if (!frameLenOk(n, blockOf(c), if (c == CIPHER_NONE) { 4u64 } else { 0u64 })) { return die(st, ks, SSH_ERR_SIZE) }
+  val total = n +% (if (c == CIPHER_NONE) { 4u64 } else { 20u64 })
+  st[ST_NEED] = total
+  total
+}
+
+// a packet in the clear
+private fun plainOpen(out: &mut Bytes, pkt: &Bytes): U64 {
+  if (pkt.len < 10u64) { return SSH_ERR_SIZE }
+  val n = pkt.len - 4u64
+  if (rd32(pkt, 0u64) != n || !frameLenOk(n, 8u64, 4u64)) { return SSH_ERR_SIZE }
+  val p = rd8(pkt, 4u64)
+  if (!framePadOk(n, p)) { return SSH_ERR_FORMAT }
+  val m = framePayload(n, p)
+  if (m > out.len || m > pkt.len - 5u64) { return SSH_ERR_SPACE }
+  out.sub(0u64, m).copyFrom(pkt.sub(5u64, m))
+  m
+}
+
+private fun plainSeal(out: &mut Bytes, payload: &Bytes, pad: &Array<U8, 32>): U64 {
+  val m = payload.len
+  if (m == 0u64 || m > MAX_PAYLOAD) { return SSH_ERR_SIZE }
+  val p = padLen(m, 8u64, 4u64)
+  var at = put32(out, 0u64, m +% 1u64 +% p)
+  at = put8(out, at, p)
+  at = putBytes(out, at, payload)
+  for (i in 0u64 until 32u64) { if (i < p) { at = put8(out, at, pad[i].toU64()) } }
+  at
+}
+
+// Seals without any check on the message; the packet's length or an error (nothing changed).
+private fun sealRaw(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 5728>, out: &mut Bytes, payload: &Bytes,
+  pad: &Array<U8, 32>): U64 {
+  val seq = st[ST_TX_SEQ]
+  if (!seqUsable(seq) || !seqUsable(st[ST_TX_COUNT])) { return SSH_ERR_SEQ }
+  val c = st[ST_TX_CIPHER]
+  val n = if (c == CIPHER_CHACHA) { cpSeal(out, ks.sub(KS_TX, 64u64), seq.truncU32(), payload, pad) }
+    else if (c == CIPHER_GCM) { gcmSeal(out, ks.sub(KS_TX, 1552u64), st[ST_TX_COUNT], payload, pad) }
+    else { plainSeal(out, payload, pad) }
+  if (isErr(n)) { return n }
+  st[ST_TX_SEQ] = seqNext(seq, rd8(payload, 0u64))
+  st[ST_TX_COUNT] = st[ST_TX_COUNT] +% 1u64
+  st[ST_BYTES] = st[ST_BYTES] +% n
+  n
+}
+
+// Seals a message of the caller's (not one of the key exchange). SSH_ERR_STATE, harmless, when it
+// may not be sent now: during a key exchange (ask ssh_next), or before the first one is done.
+fun seal(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 5728>, out: &mut Bytes, payload: &Bytes,
+  pad: &Array<U8, 32>): U64 {
+  val dead = deadErr(st)
+  if (dead != 0u64) { return dead }
+  if (!maySend(st[ST_TX], st[ST_TX_INIT] == 1u64, rd8(payload, 0u64))) { return SSH_ERR_STATE }
+  sealRaw(st, ks, out, payload, pad)
+}
+
+// Opens the next packet (the whole of it) into out: the payload's length. Any failure ends the
+// session. Key exchange messages are acted on here; the caller then asks ssh_next what to send.
+fun recv(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, ks: &mut Array<Secret<U8>, 5728>, out: &mut Bytes,
+  pkt: &Bytes): U64 {
+  val dead = deadErr(st)
+  if (dead != 0u64) { return dead }
+  if (st[ST_VP] == 0u64) { return SSH_ERR_STATE }
+  val seq = st[ST_RX_SEQ]
+  if (!seqUsable(seq) || !seqUsable(st[ST_RX_COUNT])) { return die(st, ks, SSH_ERR_SEQ) }
+  // the size announced by packetLength binds what may be opened
+  if (st[ST_NEED] != 0u64 && st[ST_NEED] != pkt.len) { return die(st, ks, SSH_ERR_SIZE) }
+  st[ST_NEED] = 0u64
+  val c = st[ST_RX_CIPHER]
+  val n = if (c == CIPHER_CHACHA) { cpOpen(out, ks.sub(KS_RX, 64u64), seq.truncU32(), pkt) }
+    else if (c == CIPHER_GCM) { gcmOpen(out, ks.sub(KS_RX, 1552u64), st[ST_RX_COUNT], pkt) }
+    else { plainOpen(out, pkt) }
+  if (n == SSH_ERR_SPACE) { return n }
+  if (isErr(n)) { return die(st, ks, n) }
+  if (n > out.len) { return die(st, ks, SSH_ERR_SIZE) }
+  val e = dispatch(st, pb, ks, out.sub(0u64, n), seq)
+  if (e != 0u64) {
+    out.sub(0u64, n).fill(0u8)
+    return die(st, ks, e)
+  }
+  st[ST_RX_COUNT] = st[ST_RX_COUNT] +% 1u64
+  if (rd8(out, 0u64) == MSG_NEWKEYS) { st[ST_RX_COUNT] = 0u64 }
+  st[ST_BYTES] = st[ST_BYTES] +% pkt.len
+  n
+}
+
+// The state machine on one authenticated payload; 0 or the error that ends the session.
+private fun dispatch(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, ks: &mut Array<Secret<U8>, 5728>, m: &Bytes,
+  seq: U64): U64 {
+  val msg = rd8(m, 0u64)
+  if (msg == MSG_DISCONNECT) { return SSH_ERR_DISCONNECT }
+  val initial = st[ST_RX_INIT] == 1u64
+  val server = st[ST_ROLE] == 1u64
+  if (st[ST_SKIP] == 1u64 && msg >= 30u64 && msg < 50u64 && st[ST_RX] == PH_DH) {
+    st[ST_SKIP] = 0u64                           // the guessed packet; it still counts
+    st[ST_RX_SEQ] = seqNext(seq, msg)
+    return 0u64
+  }
+  val ph = phaseNext(st[ST_RX], initial, if (server) { MSG_KEX_INIT } else { MSG_KEX_REPLY }, msg)
+  if (ph == PH_BAD) { return SSH_ERR_STRICT }
+  if (msg >= 80u64 && st[ST_AUTH] != 2u64) { return SSH_ERR_STATE }
+  if (msg == 52u64 && !server) {
+    if (st[ST_AUTH] != 1u64) { return SSH_ERR_STATE }
+    st[ST_AUTH] = 2u64
+  }
+  var e = 0u64
+  if (msg == MSG_KEXINIT) { e = kexinitIn(st, pb, m) }
+  else if (msg == MSG_KEX_INIT && server) { e = initIn(st, pb, m) }
+  else if (msg == MSG_KEX_REPLY && !server) { e = replyIn(st, pb, ks, m) }
+  else if (msg == MSG_NEWKEYS) { e = newkeysIn(st, ks, m) }
+  if (e != 0u64) { return e }
+  st[ST_RX] = ph
+  st[ST_RX_SEQ] = seqNext(seq, msg)
+  0u64
+}
+
+// ---- receiving the key exchange -------------------------------------------------------------------------
+
+private fun kexinitIn(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, m: &Bytes): U64 {
+  // no new exchange while ours is past its KEXINIT (we owe NEWKEYS)
+  if (st[ST_TX] == PH_NEWKEYS) { return SSH_ERR_STATE }
+  if (m.len > PB_IP_MAX) { return SSH_ERR_SIZE }
+  var ki: Array<U64, 128> = [0u64; 128]
+  val e = kexinitParse(m, ki)
+  if (e != 0u64) { return e }
+  var r: Array<U64, 8> = [0u64; 8]
+  val f = negotiate(ki, st[ST_ROLE] == 1u64, r)
+  if (f != 0u64) { return f }
+  // strict kex is announced in the first KEXINIT, and that one must be the first packet
+  if (st[ST_RX_INIT] == 1u64 && (r[3] != 1u64 || st[ST_RX_SEQ] != 0u64)) { return SSH_ERR_STRICT }
+  st[ST_KEX] = r[0]
+  st[ST_CS] = r[1]
+  st[ST_SC] = r[2]
+  st[ST_SKIP] = r[4]
+  pb.sub(PB_IP, m.len).copyFrom(m)
+  st[ST_IP] = m.len
+  0u64
+}
+
+private fun initIn(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, m: &Bytes): U64 {
+  val next = rdStr(m, 1u64)
+  if (isErr(next) || next != m.len) { return SSH_ERR_FORMAT }
+  val n = rd32(m, 1u64)
+  if (n != (if (st[ST_KEX] == KEX_MLKEM) { 1216u64 } else { 32u64 })) { return SSH_ERR_KEX }
+  if (n > 1216u64 || 5u64 > m.len || n > m.len - 5u64) { return SSH_ERR_FORMAT }
+  pb.sub(PB_Q, n).copyFrom(m.sub(5u64, n))
+  st[ST_QLEN] = n
+  0u64
+}
+
+private inline fun atMost(x: U64, lim: U64): U64 = if (x <= lim) { x } else { 0u64 }
+
+// V_C, V_S, I_C, I_S, K_S, Q_C into a hash context
+private fun hashPrefix(c: &mut Array<U8, 104>, st: &Array<U64, 256>, pb: &Array<U8, 12288>, qn: U64) {
+  val server = st[ST_ROLE] == 1u64
+  val vo = st[ST_VO] & 255u64                    // (each is already below its mask)
+  val vp = st[ST_VP] & 255u64
+  val io = st[ST_IO] & 1023u64
+  val ip = atMost(st[ST_IP], PB_IP_MAX)
+  val q = if (qn <= 1216u64) { qn } else { 0u64 }
+  thInit(c)
+  if (server) {
+    thString(c, pb.sub(PB_VP, vp))
+    thString(c, pb.sub(PB_VO, vo))
+    thString(c, pb.sub(PB_IP, ip))
+    thString(c, pb.sub(PB_IO, io))
+  } else {
+    thString(c, pb.sub(PB_VO, vo))
+    thString(c, pb.sub(PB_VP, vp))
+    thString(c, pb.sub(PB_IO, io))
+    thString(c, pb.sub(PB_IP, ip))
+  }
+  var b: Array<U8, 51> = [0u8; 51]
+  keyBlob(b, pb.sub(PB_HOST, 32u64))
+  thString(c, b)
+  thString(c, pb.sub(PB_Q, q))
+}
+
+// The keys of both directions from K and H, kept until NEWKEYS; the session id on the first time.
+private fun derive(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, ks: &mut Array<Secret<U8>, 5728>,
+  k: &Array<Secret<U8>, 40>, kn: U64, h: &Array<U8, 32>) {
+  if (st[ST_SID] == 0u64) {
+    pb.sub(PB_SID, 32u64).copyFrom(h)
+    st[ST_SID] = 1u64
+  }
+  var sid: Array<U8, 32> = [0u8; 32]
+  sid.copyFrom(pb.sub(PB_SID, 32u64))
+  val server = st[ST_ROLE] == 1u64
+  var m: Array<Secret<U8>, 64> = [0u8; 64]
+  for (d in 0u64 until 2u64) {                   // 0: client to server
+    val cipher = if (d == 0u64) { st[ST_CS] } else { st[ST_SC] }
+    val rx = (d == 0u64) == server
+    val at = if (rx) { KS_PEND_RX } else { KS_PEND_TX }
+    deriveKey(m, k, kn, h, if (d == 0u64) { 67u8 } else { 68u8 }, sid, if (cipher == CIPHER_GCM) { 32u64 } else { 64u64 })
+    ks.sub(at, 64u64).copyFrom(m)
+    if (cipher == CIPHER_GCM) {
+      deriveKey(m, k, kn, h, if (d == 0u64) { 65u8 } else { 66u8 }, sid, 32u64)
+      ks.sub(at + 64u64, 12u64).copyFrom(m.sub(0u64, 12u64))
+    }
+  }
+  st[ST_PEND_RX] = 1u64
+  st[ST_PEND_TX] = 1u64
+}
+
+private fun replyIn(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, ks: &mut Array<Secret<U8>, 5728>, m: &Bytes): U64 {
+  if (st[ST_TX] != PH_NEWKEYS) { return SSH_ERR_STATE }        // we have not sent our share
+  val a1 = rdStr(m, 1u64)
+  val a2 = rdStr(m, a1)
+  val a3 = rdStr(m, a2)
+  if (isErr(a3) || a3 != m.len) { return SSH_ERR_FORMAT }
+  val rn = rd32(m, a1)
+  if (!keyBlobOk(m, 5u64, rd32(m, 1u64)) || !sigBlobOk(m, a2 +% 4u64, rd32(m, a2))) { return SSH_ERR_FORMAT }
+  val mlkem = st[ST_KEX] == KEX_MLKEM
+  if (rn != (if (mlkem) { 1120u64 } else { 32u64 })) { return SSH_ERR_KEX }
+  // m = 1 + (4 + 51) + (4 + rn) + (4 + 83)
+  if (m.len != rn +% 147u64 || m.len < 179u64) { return SSH_ERR_FORMAT }
+  var host: Array<U8, 32> = [0u8; 32]
+  host.copyFrom(m.sub(24u64, 32u64))
+  if (st[ST_PIN] == 1u64 || st[ST_HOST] != 0u64) {
+    if (!bytesAre(pb, PB_HOST, 32u64, host)) { return SSH_ERR_HOSTKEY }
+  }
+  pb.sub(PB_HOST, 32u64).copyFrom(host)
+  var k: Array<Secret<U8>, 40> = [0u8; 40]
+  if (rn > m.len - 60u64) { return SSH_ERR_FORMAT }
+  val kn = kexClientFinish(st[ST_KEX], k, ks.sub(KS_PRIV, 32u64), ks.sub(KS_DK, 2400u64), m.sub(60u64, rn))
+  if (isErr(kn)) { return kn }
+  var c: Array<U8, 104> = [0u8; 104]
+  hashPrefix(c, st, pb, if (mlkem) { 1216u64 } else { 32u64 })
+  thString(c, m.sub(60u64, rn))
+  var h: Array<U8, 32> = [0u8; 32]
+  exchangeHash(h, c, k, kn)
+  var sig: Array<U8, 64> = [0u8; 64]
+  sig.copyFrom(m.sub(m.len - 64u64, 64u64))
+  if (!ed25519Verify(host, sig, h)) { return SSH_ERR_SIG }
+  if (st[ST_HOST] == 0u64) { st[ST_HOST] = if (st[ST_PIN] == 1u64) { 2u64 } else { 1u64 } }
+  derive(st, pb, ks, k, kn, h)
+  ks.sub(KS_PRIV, 2432u64).fill(0u8)             // the ephemeral keys
+  0u64
+}
+
+// puts the pending key of one direction in use
+private fun install(ks: &mut Array<Secret<U8>, 5728>, pend: U64, cipher: U64, tx: Bool) {
+  val at = if (pend == KS_PEND_TX) { KS_PEND_TX } else { KS_PEND_RX }
+  var key: Array<Secret<U8>, 64> = [0u8; 64]
+  key.copyFrom(ks.sub(at, 64u64))
+  var iv: Array<Secret<U8>, 12> = [0u8; 12]
+  iv.copyFrom(ks.sub(at + 64u64, 12u64))
+  ks.sub(at, 80u64).fill(0u8)
+  var c: Array<Secret<U8>, 1552> = [0u8; 1552]
+  if (cipher == CIPHER_GCM) { gcmInit(c, key.sub(0u64, 16u64), iv) } else { c.sub(0u64, 64u64).copyFrom(key) }
+  if (tx) { ks.sub(KS_TX, 1552u64).copyFrom(c) } else { ks.sub(KS_RX, 1552u64).copyFrom(c) }
+}
+
+private fun newkeysIn(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 5728>, m: &Bytes): U64 {
+  if (m.len != 1u64) { return SSH_ERR_FORMAT }
+  if (st[ST_PEND_RX] != 1u64) { return SSH_ERR_STATE }
+  val cipher = if (st[ST_ROLE] == 1u64) { st[ST_CS] } else { st[ST_SC] }
+  install(ks, KS_PEND_RX, cipher, false)
+  st[ST_PEND_RX] = 0u64
+  st[ST_RX_CIPHER] = cipher
+  st[ST_RX_INIT] = 0u64
+  st[ST_BYTES] = 0u64
+  0u64
+}
+
+// ---- sending the key exchange --------------------------------------------------------------------------------
+
+// The next packet the key exchange has to send, sealed into out: its length, 0 when there is
+// nothing to send. Call it after the versions, after every recv and after ssh_rekey, until it
+// gives 0. e: 96 fresh random bytes, pad: 32 (both used at most once per call).
+fun nextPacket(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, ks: &mut Array<Secret<U8>, 5728>, out: &mut Bytes,
+  e: &Array<Secret<U8>, 96>, pad: &Array<U8, 32>): U64 {
+  val dead = deadErr(st)
+  if (dead != 0u64) { return dead }
+  val server = st[ST_ROLE] == 1u64
+  if (server && st[ST_HOST] != 2u64) { return SSH_ERR_STATE }  // no host key set
+  if (out.len < 1536u64) { return SSH_ERR_SPACE }
+  var m: Array<U8, 1400> = [0u8; 1400]
+  var n = 0u64
+  val tx = st[ST_TX]
+  val rx = st[ST_RX]
+  if (tx == PH_KEXINIT || (tx == PH_OPEN && (rx == PH_DH || (st[ST_REKEY] == 1u64 && rx == PH_OPEN)))) {
+    n = kexinitWrite(m, server, e)
+    if (n > 1023u64) { return SSH_ERR_SPACE }
+    keepOwn(pb, m, n)
+    st[ST_IO] = n
+    st[ST_REKEY] = 0u64
+  } else if (tx == PH_DH && !server && rx == PH_DH) {
+    n = initWrite(st, pb, ks, m, e)
+  } else if (tx == PH_DH && server && rx == PH_NEWKEYS) {
+    n = replyWrite(st, pb, ks, m, e)
+    if (isErr(n)) { return die(st, ks, n) }
+  } else if (tx == PH_NEWKEYS && st[ST_PEND_TX] == 1u64) {
+    if (!server && st[ST_HOST] != 2u64) { return SSH_ERR_HOSTKEY }
+    m[0] = 21u8
+    n = 1u64
+  } else {
+    return 0u64
+  }
+  if (n == 0u64 || n > 1400u64) { return SSH_ERR_SPACE }
+  val msg = rd8(m, 0u64)
+  val ph = phaseNext(tx, st[ST_TX_INIT] == 1u64, if (server) { MSG_KEX_REPLY } else { MSG_KEX_INIT }, msg)
+  if (ph == PH_BAD) { return SSH_ERR_STATE }
+  val len = sealRaw(st, ks, out, m.sub(0u64, n), pad)
+  if (isErr(len)) { return len }
+  st[ST_TX] = ph
+  if (msg == MSG_NEWKEYS) {
+    val cipher = if (server) { st[ST_SC] } else { st[ST_CS] }
+    install(ks, KS_PEND_TX, cipher, true)
+    st[ST_PEND_TX] = 0u64
+    st[ST_TX_CIPHER] = cipher
+    st[ST_TX_COUNT] = 0u64
+    st[ST_TX_INIT] = 0u64
+    st[ST_BYTES] = 0u64
+  }
+  len
+}
+
+// our KEXINIT, kept for the exchange hash
+private fun keepOwn(pb: &mut Array<U8, 12288>, m: &Array<U8, 1400>, n: U64) {
+  if (n <= 1024u64) { pb.sub(PB_IO, n).copyFrom(m.sub(0u64, n)) }
+}
+
+private fun initWrite(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, ks: &mut Array<Secret<U8>, 5728>,
+  m: &mut Array<U8, 1400>, e: &Array<Secret<U8>, 96>): U64 {
+  var q: Array<U8, 1216> = [0u8; 1216]
+  var priv: Array<Secret<U8>, 32> = [0u8; 32]
+  var dk: Array<Secret<U8>, 2400> = [0u8; 2400]
+  val n = kexClientInit(st[ST_KEX], q, priv, dk, e)
+  if (n > 1216u64) { return SSH_ERR_SPACE }
+  ks.sub(KS_PRIV, 32u64).copyFrom(priv)
+  ks.sub(KS_DK, 2400u64).copyFrom(dk)
+  pb.sub(PB_Q, n).copyFrom(q.sub(0u64, n))
+  st[ST_QLEN] = n
+  m[0] = 30u8
+  putStr(m, 1u64, q.sub(0u64, n))
+}
+
+private fun replyWrite(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, ks: &mut Array<Secret<U8>, 5728>,
+  m: &mut Array<U8, 1400>, e: &Array<Secret<U8>, 96>): U64 {
+  val mlkem = st[ST_KEX] == KEX_MLKEM
+  val qn = if (mlkem) { 1216u64 } else { 32u64 }
+  val rn = if (mlkem) { 1120u64 } else { 32u64 }
+  if (st[ST_QLEN] != qn) { return SSH_ERR_KEX }
+  var r: Array<U8, 1120> = [0u8; 1120]
+  var k: Array<Secret<U8>, 40> = [0u8; 40]
+  val kn = kexServer(st[ST_KEX], r, k, pb.sub(PB_Q, qn), e)
+  if (isErr(kn)) { return kn }
+  var c: Array<U8, 104> = [0u8; 104]
+  hashPrefix(c, st, pb, qn)
+  thString(c, r.sub(0u64, rn))
+  var h: Array<U8, 32> = [0u8; 32]
+  exchangeHash(h, c, k, kn)
+  var pk: Array<U8, 32> = [0u8; 32]
+  pk.copyFrom(pb.sub(PB_HOST, 32u64))
+  var sig: Array<U8, 64> = [0u8; 64]
+  ed25519Sign(sig, ks.sub(KS_SEED, 32u64), pk, h)
+  derive(st, pb, ks, k, kn, h)
+  var kb: Array<U8, 51> = [0u8; 51]
+  keyBlob(kb, pk)
+  var sb: Array<U8, 83> = [0u8; 83]
+  sigBlob(sb, sig)
+  m[0] = 31u8
+  var p = putStr(m, 1u64, kb)
+  p = putStr(m, p, r.sub(0u64, rn))
+  putStr(m, p, sb)
+}
+
+// The server's host key.
+fun setHostSeed(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, ks: &mut Array<Secret<U8>, 5728>,
+  seed: &Array<Secret<U8>, 32>): U64 {
+  val dead = deadErr(st)
+  if (dead != 0u64) { return dead }
+  if (st[ST_ROLE] != 1u64 || st[ST_TX] != PH_KEXINIT) { return SSH_ERR_STATE }
+  ks.sub(KS_SEED, 32u64).copyFrom(seed)
+  var pk: Array<U8, 32> = [0u8; 32]
+  ed25519PublicKey(pk, seed)
+  pb.sub(PB_HOST, 32u64).copyFrom(pk)
+  st[ST_HOST] = 2u64
+  0u64
+}
+
+// The only host key a client accepts; before the key exchange.
+fun pinHost(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>, pk: &Array<U8, 32>): U64 {
+  val dead = deadErr(st)
+  if (dead != 0u64) { return dead }
+  if (st[ST_ROLE] != 0u64 || st[ST_HOST] != 0u64 || st[ST_TX] != PH_KEXINIT) { return SSH_ERR_STATE }
+  pb.sub(PB_HOST, 32u64).copyFrom(pk)
+  st[ST_PIN] = 1u64
+  0u64
+}
+
+// Is a re-exchange due? After 2^30 bytes or 2^31 packets under one pair of keys (RFC 4253
+// section 9, RFC 4344 section 3).
+fun rekeyDue(st: &Array<U64, 256>): Bool =
+  st[ST_BYTES] >= 0x40000000u64 || st[ST_TX_COUNT] >= 0x80000000u64 || st[ST_RX_COUNT] >= 0x80000000u64

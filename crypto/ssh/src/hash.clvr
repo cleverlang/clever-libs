@@ -1,0 +1,247 @@
+package ssh
+
+// SHA-256 and SHA-512 over public data (FIPS 180-4) on crypto's compression functions
+// (the ARMv8 SHA instructions where the target has them). The transcript hash, the
+// certificate and signature hashes and Ed25519's challenge hash use these; every secret
+// goes through sha2.clvr instead. Written here rather than called from crypto because
+// crypto's streaming update and finish keep trap sites the `@noabort` prover cannot
+// discharge (a length counter that could overflow, an index past a buffer); here the
+// counters wrap (a message of 2^61 bytes is not a TLS transcript) and every range is
+// checked where the prover can see it.
+
+private const H256: Array<U32, 8> = [0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+  0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32]
+private const H512: Array<U64, 8> = [0x6a09e667f3bcc908u64, 0xbb67ae8584caa73bu64,
+  0x3c6ef372fe94f82bu64, 0xa54ff53a5f1d36f1u64, 0x510e527fade682d1u64, 0x9b05688c2b3e6c1fu64,
+  0x1f83d9abfb41bd6bu64, 0x5be0cd19137e2179u64]
+
+// ---- SHA-256, streaming ----------------------------------------------------------------
+//
+// A context is 104 bytes: the eight state words (little-endian), the message length so far
+// (U64), and the pending partial block.
+
+const TH_LEN: U64 = 104u64
+
+fun thInit(c: &mut Array<U8, 104>) {
+  for (i in 0u64 until 8u64) { c.storeLe32(4u64 *% i, H256[i]) }
+  c.storeLe64(32u64, 0u64)
+}
+
+// absorbs m into (st, the pending block p of `used` bytes); the new pending count
+private fun absorb256(st: &mut Array<U32, 8>, p: &mut Array<U8, 64>, used: U64, m: &Bytes): U64 {
+  if (used >= 64u64) { return 0u64 }
+  var i = 0u64
+  var u = used
+  if (u > 0u64) {
+    val room = 64u64 - u
+    val take = if (m.len < room) { m.len } else { room }
+    for (j in 0u64 until take) { if (u +% j < 64u64 && j < m.len) { p[u +% j] = m[j] } }
+    u = u +% take
+    i = take
+    if (u < 64u64) { return u }
+    sha256CompressHw(st, p)
+    u = 0u64
+  }
+  if (i > m.len) { return 0u64 }
+  val whole = (m.len - i) / 64u64
+  for (k in 0u64 until whole) {
+    val at = i +% 64u64 *% k
+    if (at <= m.len && 64u64 <= m.len - at) { sha256CompressHw(st, m.sub(at, 64u64)) }
+  }
+  val done = i +% 64u64 *% whole
+  if (done > m.len) { return 0u64 }
+  val rest = m.len - done
+  for (j in 0u64 until rest) { if (j < 64u64 && done +% j < m.len) { p[j] = m[done +% j] } }
+  rest
+}
+
+private fun pad256(st: &mut Array<U32, 8>, p: &mut Array<U8, 64>, used: U64, total: U64) {
+  if (used >= 64u64) { return }
+  p[used] = 0x80u8
+  for (j in used +% 1u64 until 64u64) { p[j] = 0u8 }
+  if (used >= 56u64) {
+    sha256CompressHw(st, p)
+    p.fill(0u8)
+  }
+  p.storeBe64(56u64, total << 3)
+  sha256CompressHw(st, p)
+}
+
+fun thUpdate(c: &mut Array<U8, 104>, m: &Bytes) {
+  var st: Array<U32, 8> = [0; 8]
+  for (i in 0u64 until 8u64) { st[i] = c.loadLe32(4u64 *% i) }
+  var p: Array<U8, 64> = [0; 64]
+  p.copyFrom(c.sub(40u64, 64u64))
+  val total = c.loadLe64(32u64)
+  absorb256(st, p, total & 63u64, m)
+  for (i in 0u64 until 8u64) { c.storeLe32(4u64 *% i, st[i]) }
+  c.storeLe64(32u64, total +% m.len)
+  c.sub(40u64, 64u64).copyFrom(p)
+}
+
+// the hash of everything absorbed so far (the context is unchanged)
+fun thFinal(c: &Array<U8, 104>, out: &mut Array<U8, 32>) {
+  var st: Array<U32, 8> = [0; 8]
+  for (i in 0u64 until 8u64) { st[i] = c.loadLe32(4u64 *% i) }
+  var p: Array<U8, 64> = [0; 64]
+  p.copyFrom(c.sub(40u64, 64u64))
+  val total = c.loadLe64(32u64)
+  pad256(st, p, total & 63u64, total)
+  for (i in 0u64 until 8u64) { out.storeBe32(4u64 *% i, st[i]) }
+}
+
+// SHA-256 of everything absorbed and then the secret bytes t[0, n) (n <= 40): the last one or two
+// blocks go through the portable compression over `Secret<..>` (sha2.clvr).
+fun thFinalSecret(out: &mut Array<Secret<U8>, 32>, c: &Array<U8, 104>, t: &Array<Secret<U8>, 40>, n: U64) {
+  out.fill(0u8)
+  if (n > 40u64) { return }
+  var st: Array<Secret<U32>, 8> = [0u32; 8]
+  for (i in 0u64 until 8u64) { st[i] = c.loadLe32(4u64 * i) }
+  val total = c.loadLe64(32u64)
+  val used = total & 63u64
+  var b: Array<Secret<U8>, 128> = [0u8; 128]
+  b.sub(0u64, 64u64).copyFrom(c.sub(40u64, 64u64))
+  for (i in used until 128u64) { b[i] = 0u8 }
+  b.sub(used, n).copyFrom(t.sub(0u64, n))
+  b[used + n] = 0x80u8
+  val bits = (total +% n) << 3
+  if (used + n < 56u64) {
+    b.storeBe64(56u64, bits)
+    sha256Compress(st, b.sub(0u64, 64u64))
+  } else {
+    b.storeBe64(120u64, bits)
+    sha256Compress(st, b.sub(0u64, 64u64))
+    sha256Compress(st, b.sub(64u64, 64u64))
+  }
+  sha256Digest(out, st)
+}
+
+// ---- SHA-512, one shot over three pieces ------------------------------------------------
+
+private fun absorb512(st: &mut Array<U64, 8>, p: &mut Array<U8, 128>, used: U64, m: &Bytes): U64 {
+  if (used >= 128u64) { return 0u64 }
+  var i = 0u64
+  var u = used
+  if (u > 0u64) {
+    val room = 128u64 - u
+    val take = if (m.len < room) { m.len } else { room }
+    for (j in 0u64 until take) { if (u +% j < 128u64 && j < m.len) { p[u +% j] = m[j] } }
+    u = u +% take
+    i = take
+    if (u < 128u64) { return u }
+    sha512CompressHw(st, p)
+    u = 0u64
+  }
+  if (i > m.len) { return 0u64 }
+  val whole = (m.len - i) / 128u64
+  for (k in 0u64 until whole) {
+    val at = i +% 128u64 *% k
+    if (at <= m.len && 128u64 <= m.len - at) { sha512CompressHw(st, m.sub(at, 128u64)) }
+  }
+  val done = i +% 128u64 *% whole
+  if (done > m.len) { return 0u64 }
+  val rest = m.len - done
+  for (j in 0u64 until rest) { if (j < 128u64 && done +% j < m.len) { p[j] = m[done +% j] } }
+  rest
+}
+
+// out = SHA-512(a || b || c)
+fun sha512Pub(out: &mut Array<U8, 64>, a: &Bytes, b: &Bytes, c: &Bytes) {
+  var st = H512
+  var p: Array<U8, 128> = [0; 128]
+  val u1 = absorb512(st, p, 0u64, a)
+  val u2 = absorb512(st, p, u1, b)
+  val used = absorb512(st, p, u2, c)
+  val total = a.len +% b.len +% c.len
+  if (used >= 128u64) { return }
+  p[used] = 0x80u8
+  for (j in used +% 1u64 until 128u64) { p[j] = 0u8 }
+  if (used >= 112u64) {
+    sha512CompressHw(st, p)
+    p.fill(0u8)
+  }
+  p.storeBe64(112u64, total >> 61)
+  p.storeBe64(120u64, total << 3)
+  sha512CompressHw(st, p)
+  for (i in 0u64 until 8u64) { out.storeBe64(8u64 *% i, st[i]) }
+}
+
+// ---- compression over public data (the ARMv8 SHA instructions where the target has them) ----
+
+fun sha256CompressHw(st: &mut Array<U32, 8>, blk: &Array<U8, 64>) {
+  val abcd0 = Vec<U32, 4>.load(st, 0)
+  val efgh0 = Vec<U32, 4>.load(st, 4)
+  var abcd = abcd0
+  var efgh = efgh0
+  // W[4i .. 4i+3] of the current sixteen rounds
+  var w0 = Vec<U32, 4>.loadBe(blk, 0)
+  var w1 = Vec<U32, 4>.loadBe(blk, 16)
+  var w2 = Vec<U32, 4>.loadBe(blk, 32)
+  var w3 = Vec<U32, 4>.loadBe(blk, 48)
+  for (i in 0u64 until 4) {
+    val t = 16 * i
+    val (abcd1, efgh1) = sha256Rounds4(abcd, efgh, w0 +% Vec<U32, 4>.load(K256, t))
+    val (abcd2, efgh2) = sha256Rounds4(abcd1, efgh1, w1 +% Vec<U32, 4>.load(K256, t + 4))
+    val (abcd3, efgh3) = sha256Rounds4(abcd2, efgh2, w2 +% Vec<U32, 4>.load(K256, t + 8))
+    val (abcd4, efgh4) = sha256Rounds4(abcd3, efgh3, w3 +% Vec<U32, 4>.load(K256, t + 12))
+    abcd = abcd4
+    efgh = efgh4
+    if (i < 3) {
+      w0 = sha256Sched4(w0, w1, w2, w3)
+      w1 = sha256Sched4(w1, w2, w3, w0)
+      w2 = sha256Sched4(w2, w3, w0, w1)
+      w3 = sha256Sched4(w3, w0, w1, w2)
+    }
+  }
+  (abcd0 +% abcd).store(st, 0)
+  (efgh0 +% efgh).store(st, 4)
+}
+
+fun sha512CompressHw(st: &mut Array<U64, 8>, blk: &Array<U8, 128>) {
+  val ab0 = Vec<U64, 2>.load(st, 0)
+  val cd0 = Vec<U64, 2>.load(st, 2)
+  val ef0 = Vec<U64, 2>.load(st, 4)
+  val gh0 = Vec<U64, 2>.load(st, 6)
+  var ab = ab0
+  var cd = cd0
+  var ef = ef0
+  var gh = gh0
+  // W[2i .. 2i+1] of the current sixteen rounds
+  var w0 = Vec<U64, 2>.loadBe(blk, 0)
+  var w1 = Vec<U64, 2>.loadBe(blk, 16)
+  var w2 = Vec<U64, 2>.loadBe(blk, 32)
+  var w3 = Vec<U64, 2>.loadBe(blk, 48)
+  var w4 = Vec<U64, 2>.loadBe(blk, 64)
+  var w5 = Vec<U64, 2>.loadBe(blk, 80)
+  var w6 = Vec<U64, 2>.loadBe(blk, 96)
+  var w7 = Vec<U64, 2>.loadBe(blk, 112)
+  for (i in 0u64 until 5) {
+    val t = 16 * i
+    val (ab1, cd1, ef1, gh1) = sha512Rounds2(ab, cd, ef, gh, w0 +% Vec<U64, 2>.load(K512, t))
+    val (ab2, cd2, ef2, gh2) = sha512Rounds2(ab1, cd1, ef1, gh1, w1 +% Vec<U64, 2>.load(K512, t + 2))
+    val (ab3, cd3, ef3, gh3) = sha512Rounds2(ab2, cd2, ef2, gh2, w2 +% Vec<U64, 2>.load(K512, t + 4))
+    val (ab4, cd4, ef4, gh4) = sha512Rounds2(ab3, cd3, ef3, gh3, w3 +% Vec<U64, 2>.load(K512, t + 6))
+    val (ab5, cd5, ef5, gh5) = sha512Rounds2(ab4, cd4, ef4, gh4, w4 +% Vec<U64, 2>.load(K512, t + 8))
+    val (ab6, cd6, ef6, gh6) = sha512Rounds2(ab5, cd5, ef5, gh5, w5 +% Vec<U64, 2>.load(K512, t + 10))
+    val (ab7, cd7, ef7, gh7) = sha512Rounds2(ab6, cd6, ef6, gh6, w6 +% Vec<U64, 2>.load(K512, t + 12))
+    val (ab8, cd8, ef8, gh8) = sha512Rounds2(ab7, cd7, ef7, gh7, w7 +% Vec<U64, 2>.load(K512, t + 14))
+    ab = ab8
+    cd = cd8
+    ef = ef8
+    gh = gh8
+    if (i < 4) {
+      w0 = sha512Sched2(w0, w1, w4, w5, w7)
+      w1 = sha512Sched2(w1, w2, w5, w6, w0)
+      w2 = sha512Sched2(w2, w3, w6, w7, w1)
+      w3 = sha512Sched2(w3, w4, w7, w0, w2)
+      w4 = sha512Sched2(w4, w5, w0, w1, w3)
+      w5 = sha512Sched2(w5, w6, w1, w2, w4)
+      w6 = sha512Sched2(w6, w7, w2, w3, w5)
+      w7 = sha512Sched2(w7, w0, w3, w4, w6)
+    }
+  }
+  (ab0 +% ab).store(st, 0)
+  (cd0 +% cd).store(st, 2)
+  (ef0 +% ef).store(st, 4)
+  (gh0 +% gh).store(st, 6)
+}

@@ -1,0 +1,86 @@
+package ssh
+
+// AES-128 (FIPS 197), encryption only, on the compiler's AES intrinsics (Clever/Prelude/hw.clvr,
+// SPEC-v1 section 8): `aesEncRound`, `aesEncLastRound`, their four-block forms and `aesSubWord`.
+// On the C target each is AESE/AESMC on Arm and AESENC on x86 where the target has the
+// instructions; everywhere else (no feature macro, wasm, the interpreter) it is the reference
+// body, a constant-time bitsliced circuit with no table and no branch. The intrinsics take
+// `Secret<..>` operands and give secret results (section 8.3): nothing here declassifies.
+//
+// A key schedule is the 11 round keys of FIPS 197 section 5.2, 16 bytes each (176 bytes), at
+// the start of a 1408-byte region (the rest is not read).
+
+// round key r (0 .. 10; a public round number, the last key above that)
+private inline fun rk(sch: &Array<Secret<U8>, 1408>, r: U64): Secret<Vec<U8, 16>> =
+  Vec<U8, 16>.loadLe(sch, if (r < 10u64) { 16u64 *% r } else { 160u64 })
+
+// The counter block IV || BE32(ctr) as two little-endian words, xor the first round key.
+private inline fun ctrBlock(k0: Secret<Vec<U8, 16>>, iv0: U64, iv1: U32, ctr: U32): Secret<Vec<U8, 16>> =
+  Vec<U8, 16>.from(Vec<U64, 2>(iv0, iv1.toU64() | (bswap32(ctr).toU64() << 32))) ^ k0
+
+// o = the keystream E(IV || ctr) .. E(IV || ctr + 7): two streams of four blocks, one round key
+// load per round.
+fun aesCtr8(o: &mut Array<Secret<U8>, 128>, sch: &Array<Secret<U8>, 1408>, iv0: U64, iv1: U32, ctr: U32) {
+  val k0 = rk(sch, 0u64)
+  var a0: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr)
+  var a1: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 1u32)
+  var a2: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 2u32)
+  var a3: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 3u32)
+  var b0: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 4u32)
+  var b1: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 5u32)
+  var b2: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 6u32)
+  var b3: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 7u32)
+  for (r in 1u64 until 10u64) {
+    val k = rk(sch, r)
+    val (c0, c1, c2, c3) = aesEncRound4(a0, a1, a2, a3, k)
+    val (d0, d1, d2, d3) = aesEncRound4(b0, b1, b2, b3, k)
+    a0 = c0; a1 = c1; a2 = c2; a3 = c3
+    b0 = d0; b1 = d1; b2 = d2; b3 = d3
+  }
+  val k10 = rk(sch, 10u64)
+  val (c0, c1, c2, c3) = aesEncLastRound4(a0, a1, a2, a3, k10)
+  val (d0, d1, d2, d3) = aesEncLastRound4(b0, b1, b2, b3, k10)
+  c0.storeLe(o, 0u64)
+  c1.storeLe(o, 16u64)
+  c2.storeLe(o, 32u64)
+  c3.storeLe(o, 48u64)
+  d0.storeLe(o, 64u64)
+  d1.storeLe(o, 80u64)
+  d2.storeLe(o, 96u64)
+  d3.storeLe(o, 112u64)
+}
+
+// FIPS 197 section 5.2: Rcon of the next round from this round's (xtime)
+inline fun rconNext(c: U32): U32 = (c << 1) ^ (0x11Bu32 & (0u32 -% (c >> 7)))
+
+// The key schedule (FIPS 197 section 5.2). Words are little-endian, so RotWord is a rotation to
+// the right by one byte and Rcon is in the low byte.
+fun aesExpand(sch: &mut Array<Secret<U8>, 1408>, key: &Array<Secret<U8>, 16>) {
+  var w0: Secret<U32> = key.loadLe32(0u64)
+  var w1: Secret<U32> = key.loadLe32(4u64)
+  var w2: Secret<U32> = key.loadLe32(8u64)
+  var w3: Secret<U32> = key.loadLe32(12u64)
+  sch.storeLe32(0u64, w0)
+  sch.storeLe32(4u64, w1)
+  sch.storeLe32(8u64, w2)
+  sch.storeLe32(12u64, w3)
+  var rcon = 1u32
+  for (r in 1u64 until 11u64) {
+    w0 = w0 ^ aesSubWord(rotr(w3, 8)) ^ rcon
+    w1 = w1 ^ w0
+    w2 = w2 ^ w1
+    w3 = w3 ^ w2
+    rcon = rconNext(rcon)
+    sch.storeLe32(16u64 * r, w0)
+    sch.storeLe32(16u64 * r + 4u64, w1)
+    sch.storeLe32(16u64 * r + 8u64, w2)
+    sch.storeLe32(16u64 * r + 12u64, w3)
+  }
+}
+
+// o = E(0), the GHASH key.
+fun aesZero(o: &mut Array<Secret<U8>, 16>, sch: &Array<Secret<U8>, 1408>) {
+  var s: Secret<Vec<U8, 16>> = rk(sch, 0u64)
+  for (r in 1u64 until 10u64) { s = aesEncRound(s, rk(sch, r)) }
+  aesEncLastRound(s, rk(sch, 10u64)).storeLe(o, 0u64)
+}

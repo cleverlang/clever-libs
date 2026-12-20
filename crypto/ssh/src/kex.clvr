@@ -1,0 +1,301 @@
+package ssh
+
+// The key exchange: mlkem768x25519-sha256 (draft-ietf-sshm-mlkem-hybrid-kex, OpenSSH's default:
+// ML-KEM-768 and X25519, K = SHA-256(K_PQ || K_CL) encoded as a string) and curve25519-sha256
+// (RFC 8731, K an mpint), the exchange hash and the key derivation (RFC 4253 sections 7.2 and 8),
+// KEXINIT (section 7.1), and the strict key exchange state machine (OpenSSH's
+// kex-strict-*-v00@openssh.com, the answer to Terrapin, CVE-2023-48795).
+
+const MSG_DISCONNECT: U64 = 1u64
+const MSG_UNIMPLEMENTED: U64 = 3u64
+const MSG_DEBUG: U64 = 4u64
+const MSG_SERVICE_REQUEST: U64 = 5u64
+const MSG_SERVICE_ACCEPT: U64 = 6u64
+const MSG_KEXINIT: U64 = 20u64
+const MSG_NEWKEYS: U64 = 21u64
+const MSG_KEX_INIT: U64 = 30u64
+const MSG_KEX_REPLY: U64 = 31u64
+
+const KEX_MLKEM: U64 = 1u64
+const KEX_C25519: U64 = 2u64
+const KEX_C25519_OLD: U64 = 3u64
+
+const CIPHER_NONE: U64 = 0u64
+const CIPHER_CHACHA: U64 = 1u64
+const CIPHER_GCM: U64 = 2u64
+
+// ---- strict key exchange ------------------------------------------------------------------------
+//
+// One direction's phase: the messages that may come next. The same function drives what we accept
+// and what we send. `initial`: the first key exchange of the connection, in which strict kex
+// allows exactly KEXINIT, the DH message and NEWKEYS, in that order, and nothing else.
+
+const PH_KEXINIT: U64 = 0u64                     // nothing yet: KEXINIT must be the first packet
+const PH_DH: U64 = 1u64                          // KEXINIT seen: the DH message must follow
+const PH_NEWKEYS: U64 = 2u64                     // then NEWKEYS
+const PH_OPEN: U64 = 3u64                        // keyed
+const PH_BAD: U64 = 255u64                       // disconnect
+
+// dh: 30 for what a client sends, 31 for what a server sends
+inline fun phaseNext(phase: U64, initial: Bool, dh: U64, msg: U64): U64 =
+  if (phase == PH_OPEN) {
+    if (msg == MSG_KEXINIT) { PH_DH } else if (msg == 0u64 || (msg > MSG_KEXINIT && msg < 50u64)) { PH_BAD } else { PH_OPEN }
+  }
+  else if (phase == PH_KEXINIT && msg == MSG_KEXINIT) { PH_DH }
+  else if (phase == PH_DH && msg == dh) { PH_NEWKEYS }
+  else if (phase == PH_NEWKEYS && msg == MSG_NEWKEYS) { PH_OPEN }
+  else if ((phase == PH_DH || phase == PH_NEWKEYS) && !initial && msg >= 1u64 && msg <= MSG_DEBUG) { phase }
+  else { PH_BAD }
+
+// The sequence number after a packet: 0 after NEWKEYS, always; else one more. 2^32 - 1 is never
+// used: the peer must rekey before it (seqUsable).
+inline fun seqNext(seq: U64, msg: U64): U64 = if (msg == MSG_NEWKEYS) { 0u64 } else { seq +% 1u64 }
+inline fun seqUsable(seq: U64): Bool = seq < 0xFFFFFFFFu64
+
+// May we send message msg (one of the caller's, not of the key exchange) in this phase?
+inline fun mayAlways(msg: U64): Bool = msg >= 1u64 && msg <= MSG_DEBUG
+inline fun maySend(phase: U64, initial: Bool, msg: U64): Bool =
+  msg != 0u64 && (msg < MSG_KEXINIT || msg >= 50u64) &&
+    (phase == PH_OPEN || (!initial && (phase == PH_DH || phase == PH_NEWKEYS) && mayAlways(msg)))
+
+// ---- KEXINIT ----------------------------------------------------------------------------------
+
+// Writes our KEXINIT payload; its length.
+fun kexinitWrite(o: &mut Bytes, server: Bool, cookie: &Array<Secret<U8>, 96>): U64 {
+  var p = put8(o, 0u64, MSG_KEXINIT)
+  for (i in 0u64 until 16u64) { p = put8(o, p, declassify(cookie[i]).toU64()) }
+  // kex algorithms and the strict-kex marker
+  p = put32(o, p, 97u64)
+  p = putBytes(o, p, N_KEX_MLKEM)
+  p = put8(o, p, 44u64)
+  p = putBytes(o, p, N_KEX_C25519)
+  p = put8(o, p, 44u64)
+  p = putBytes(o, p, N_KEX_C25519_OLD)
+  p = put8(o, p, 44u64)
+  p = if (server) { putBytes(o, p, N_STRICT_S) } else { putBytes(o, p, N_STRICT_C) }
+  p = putStr(o, p, N_ED25519)
+  for (k in 0u64 until 2u64) {
+    p = put32(o, p, 52u64)
+    p = putBytes(o, p, N_CHACHA)
+    p = put8(o, p, 44u64)
+    p = putBytes(o, p, N_GCM)
+  }
+  for (k in 0u64 until 2u64) { p = putStr(o, p, N_HMAC) }
+  for (k in 0u64 until 2u64) { p = putStr(o, p, N_NONE) }
+  for (k in 0u64 until 2u64) { p = put32(o, p, 0u64) }
+  p = put8(o, p, 0u64)
+  put32(o, p, 0u64)
+}
+
+// What a KEXINIT says: first[0 .. 10] where each known name first is in the kex list, and 16 words
+// on for each of host keys, the two cipher lists and the two compression lists.
+const KI_KEX: U64 = 0u64
+const KI_KEY: U64 = 16u64
+const KI_CS: U64 = 32u64
+const KI_SC: U64 = 48u64
+const KI_ZCS: U64 = 64u64
+const KI_ZSC: U64 = 80u64
+const KI_OTHER: U64 = 96u64                      // MACs and languages: checked, not used
+const KI_FOLLOWS: U64 = 112u64
+
+// which part of ki name-list i fills
+private inline fun kiSlot(i: U64): U64 =
+  if (i < 4u64) { 16u64 *% i } else if (i == 6u64) { KI_ZCS } else if (i == 7u64) { KI_ZSC } else { KI_OTHER }
+
+// Checks a KEXINIT payload's whole structure and finds the known names in its lists, into ki. 0, or
+// SSH_ERR_FORMAT.
+fun kexinitParse(b: &Bytes, ki: &mut Array<U64, 128>): U64 {
+  ki.fill(SSH_ERR_NEGOTIATE)
+  if (rd8(b, 0u64) != MSG_KEXINIT || b.len < 17u64) { return SSH_ERR_FORMAT }
+  var at = 17u64
+  for (i in 0u64 until 10u64) {
+    val next = rdStr(b, at)
+    if (isErr(next)) { return SSH_ERR_FORMAT }
+    val slot = kiSlot(i)
+    if (slot > 112u64) { return SSH_ERR_FORMAT }
+    if (!nameListOk(b, at +% 4u64, rd32(b, at), ki.sub(slot, 16u64))) { return SSH_ERR_FORMAT }
+    at = next
+  }
+  if (at > b.len || b.len - at != 5u64) { return SSH_ERR_FORMAT }
+  ki[KI_FOLLOWS] = rd8(b, at)
+  0u64
+}
+
+// What a parsed KEXINIT and ours agree on. server: we are. r[0] the kex algorithm, r[1] and r[2]
+// the ciphers client to server and back, r[3] 1 when the peer says strict kex, r[4] 1 when a wrongly
+// guessed DH packet follows and must be skipped. 0, or SSH_ERR_NEGOTIATE.
+fun negotiate(ki: &Array<U64, 128>, server: Bool, r: &mut Array<U64, 8>): U64 {
+  // the client's preference decides (RFC 4253 section 7.1): ours in order when we are the client
+  r[0] = pick3(ki[1], ki[2], ki[3], server)
+  r[1] = pick2(ki[39], ki[40], server)           // KI_CS + ID_CHACHA, ID_GCM
+  r[2] = pick2(ki[55], ki[56], server)           // KI_SC + ..
+  if (r[0] == 0u64 || r[1] == 0u64 || r[2] == 0u64) { return SSH_ERR_NEGOTIATE }
+  // the host key, and no compression either way (KI_KEY + ID_ED25519, KI_ZCS and KI_ZSC + ID_NONE)
+  if (isErr(ki[22]) || isErr(ki[73]) || isErr(ki[89])) { return SSH_ERR_NEGOTIATE }
+  val strict = if (server) { !isErr(ki[4]) } else { !isErr(ki[5]) }
+  r[3] = if (strict) { 1u64 } else { 0u64 }
+  // a guess is right when the first kex and host key algorithms of both sides agree
+  r[4] = if (ki[KI_FOLLOWS] != 0u64 && !(ki[1] == 0u64 && ki[22] == 0u64)) { 1u64 } else { 0u64 }
+  0u64
+}
+
+// 1, 2 or 3: which of three offsets (errors: not offered) wins, 0 for none. The client's order: by
+// the peer's offsets when we are the server, by ours otherwise.
+inline fun pick3(a: U64, b: U64, c: U64, server: Bool): U64 =
+  if (server) {
+    if (isErr(a) && isErr(b) && isErr(c)) { 0u64 } else if (a <= b && a <= c) { 1u64 } else if (b <= c) { 2u64 } else { 3u64 }
+  } else {
+    if (!isErr(a)) { 1u64 } else if (!isErr(b)) { 2u64 } else if (!isErr(c)) { 3u64 } else { 0u64 }
+  }
+
+inline fun pick2(a: U64, b: U64, server: Bool): U64 = pick3(a, b, SSH_ERR_NEGOTIATE, server)
+
+// ---- shares and the shared secret ---------------------------------------------------------------
+
+// x25519(k, u) into ss; false for the all-zero result (a low-order u)
+private fun dh(ss: &mut Array<Secret<U8>, 32>, k: &Array<Secret<U8>, 32>, u: &Array<U8, 32>): Bool {
+  x25519(ss, k, u)
+  val zero = (ss.loadLe64(0u64) | ss.loadLe64(8u64) | ss.loadLe64(16u64) | ss.loadLe64(24u64)) == 0u64
+  !declassify(zero)
+}
+
+// K = string SHA-256(K_PQ || K_CL)
+private fun hybridK(k: &mut Array<Secret<U8>, 40>, pq: &Array<Secret<U8>, 32>, cl: &Array<Secret<U8>, 32>): U64 {
+  var b: Array<Secret<U8>, 64> = [0u8; 64]
+  b.sub(0u64, 32u64).copyFrom(pq)
+  b.sub(32u64, 32u64).copyFrom(cl)
+  var h: Array<Secret<U8>, 32> = [0u8; 32]
+  sha256Secret(h, b)
+  k.fill(0u8)
+  k[3] = 32u8
+  k.sub(4u64, 32u64).copyFrom(h)
+  36u64
+}
+
+// The client's keys from entropy (d, z, x): priv = the X25519 key, dk; the share in q. Its length.
+fun kexClientInit(alg: U64, q: &mut Array<U8, 1216>, priv: &mut Array<Secret<U8>, 32>, dk: &mut Array<Secret<U8>, 2400>,
+  e: &Array<Secret<U8>, 96>): U64 {
+  priv.copyFrom(e.sub(64u64, 32u64))
+  var pub: Array<U8, 32> = [0u8; 32]
+  x25519Base(pub, priv)
+  if (alg == KEX_MLKEM) {
+    mlkem768Keygen(q.sub(0u64, 1184u64), dk, e.sub(0u64, 32u64), e.sub(32u64, 32u64))
+    q.sub(1184u64, 32u64).copyFrom(pub)
+    return 1216u64
+  }
+  q.sub(0u64, 32u64).copyFrom(pub)
+  32u64
+}
+
+// The server, from the client's share q and entropy (m or unused, x): its share in r, K encoded in
+// k. K's length, or SSH_ERR_KEX. The reply is 1120 or 32 bytes.
+fun kexServer(alg: U64, r: &mut Array<U8, 1120>, k: &mut Array<Secret<U8>, 40>, q: &Bytes, e: &Array<Secret<U8>, 96>): U64 {
+  var priv: Array<Secret<U8>, 32> = [0u8; 32]
+  priv.copyFrom(e.sub(64u64, 32u64))
+  var pub: Array<U8, 32> = [0u8; 32]
+  var u: Array<U8, 32> = [0u8; 32]
+  var cl: Array<Secret<U8>, 32> = [0u8; 32]
+  if (alg == KEX_MLKEM) {
+    if (q.len != 1216u64) { return SSH_ERR_KEX }
+    var ek: Array<U8, 1184> = [0u8; 1184]
+    ek.copyFrom(q.sub(0u64, 1184u64))
+    if (!mlkem768CheckEk(ek)) { return SSH_ERR_KEX }
+    u.copyFrom(q.sub(1184u64, 32u64))
+    if (!dh(cl, priv, u)) { return SSH_ERR_KEX }
+    var pq: Array<Secret<U8>, 32> = [0u8; 32]
+    mlkem768Encaps(r.sub(0u64, 1088u64), pq, ek, e.sub(0u64, 32u64))
+    x25519Base(pub, priv)
+    r.sub(1088u64, 32u64).copyFrom(pub)
+    return hybridK(k, pq, cl)
+  }
+  if (q.len != 32u64) { return SSH_ERR_KEX }
+  u.copyFrom(q)
+  if (!dh(cl, priv, u)) { return SSH_ERR_KEX }
+  x25519Base(pub, priv)
+  r.sub(0u64, 32u64).copyFrom(pub)
+  mpintSecret(k, cl)
+}
+
+// The client, from the server's share r: K encoded in k. Its length, or SSH_ERR_KEX.
+fun kexClientFinish(alg: U64, k: &mut Array<Secret<U8>, 40>, priv: &Array<Secret<U8>, 32>, dk: &Array<Secret<U8>, 2400>,
+  r: &Bytes): U64 {
+  var u: Array<U8, 32> = [0u8; 32]
+  var cl: Array<Secret<U8>, 32> = [0u8; 32]
+  if (alg == KEX_MLKEM) {
+    if (r.len != 1120u64) { return SSH_ERR_KEX }
+    u.copyFrom(r.sub(1088u64, 32u64))
+    if (!dh(cl, priv, u)) { return SSH_ERR_KEX }
+    var pq: Array<Secret<U8>, 32> = [0u8; 32]
+    var ct: Array<U8, 1088> = [0u8; 1088]
+    ct.copyFrom(r.sub(0u64, 1088u64))
+    mlkem768Decaps(pq, dk, ct)
+    return hybridK(k, pq, cl)
+  }
+  if (r.len != 32u64) { return SSH_ERR_KEX }
+  u.copyFrom(r)
+  if (!dh(cl, priv, u)) { return SSH_ERR_KEX }
+  mpintSecret(k, cl)
+}
+
+// ---- the exchange hash and the keys -------------------------------------------------------------------
+
+// absorbs a string with its length field
+fun thString(c: &mut Array<U8, 104>, s: &Bytes) {
+  var n: Array<U8, 4> = [0u8; 4]
+  n.storeBe32(0u64, s.len.truncU32())
+  thUpdate(c, n)
+  thUpdate(c, s)
+}
+
+// H: the public prefix is in c; K (kn bytes, encoded) goes last. H is sent to nobody but is what
+// the host key signs, so it is made public here.
+fun exchangeHash(h: &mut Array<U8, 32>, c: &Array<U8, 104>, k: &Array<Secret<U8>, 40>, kn: U64) {
+  var s: Array<Secret<U8>, 32> = [0u8; 32]
+  thFinalSecret(s, c, k, kn)
+  for (i in 0u64 until 32u64) { h[i] = declassify(s[i]) }
+}
+
+// Key material for one letter (RFC 4253 section 7.2), 64 bytes: K1 = HASH(K || H || X || id), K2 =
+// HASH(K || H || K1); n = 32 leaves out K2. K is encoded, kn bytes.
+fun deriveKey(out: &mut Array<Secret<U8>, 64>, k: &Array<Secret<U8>, 40>, kn: U64, h: &Array<U8, 32>, letter: U8,
+  sid: &Array<U8, 32>, n: U64) {
+  out.fill(0u8)
+  if (kn > 40u64) { return }
+  var b: Array<Secret<U8>, 128> = [0u8; 128]
+  b.sub(0u64, kn).copyFrom(k.sub(0u64, kn))
+  b.sub(kn, 32u64).copyFrom(h)
+  b[kn + 32u64] = letter
+  b.sub(kn + 33u64, 32u64).copyFrom(sid)
+  var d: Array<Secret<U8>, 32> = [0u8; 32]
+  sha256Secret(d, b.sub(0u64, kn + 65u64))
+  out.sub(0u64, 32u64).copyFrom(d)
+  if (n > 32u64) {
+    b.sub(kn + 32u64, 32u64).copyFrom(d)
+    sha256Secret(d, b.sub(0u64, kn + 64u64))
+    out.sub(32u64, 32u64).copyFrom(d)
+  }
+}
+
+// The host key's public blob and a signature's blob (RFC 8709).
+const KEYBLOB: U64 = 51u64
+const SIGBLOB: U64 = 83u64
+
+fun keyBlob(b: &mut Array<U8, 51>, pk: &Array<U8, 32>) {
+  b.storeBe32(0u64, 11u32)
+  b.sub(4u64, 11u64).copyFrom(N_ED25519)
+  b.storeBe32(15u64, 32u32)
+  b.sub(19u64, 32u64).copyFrom(pk)
+}
+
+fun sigBlob(b: &mut Array<U8, 83>, sig: &Array<U8, 64>) {
+  b.storeBe32(0u64, 11u32)
+  b.sub(4u64, 11u64).copyFrom(N_ED25519)
+  b.storeBe32(15u64, 64u32)
+  b.sub(19u64, 64u64).copyFrom(sig)
+}
+
+// The 32 key bytes of the key blob at b[at, at + 51) / the 64 of the signature blob at b[at, at + 83).
+fun keyBlobOk(b: &Bytes, at: U64, n: U64): Bool =
+  n == KEYBLOB && at <= b.len && n <= b.len - at && strIs(b, at, N_ED25519) && rd32(b, at +% 15u64) == 32u64
+fun sigBlobOk(b: &Bytes, at: U64, n: U64): Bool =
+  n == SIGBLOB && at <= b.len && n <= b.len - at && strIs(b, at, N_ED25519) && rd32(b, at +% 15u64) == 64u64

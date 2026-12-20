@@ -1,0 +1,147 @@
+package ssh
+
+// Ed25519 signing (RFC 8032 §5.1.5, §5.1.6) for the server's CertificateVerify. The seed,
+// its hash, the clamped scalar s, the prefix, the nonce r and the product k s are
+// `Secret<..>`; the points [s]B (the public key) and [r]B (R) are declassified once
+// encoded, as is S = r + k s mod L, all three being published. The scalar multiplications
+// are edbase.clvr's fixed-base comb (constant time: every table entry of a digit's row is
+// read, the digit's sign applied by selects); SHA-512 over the secrets is sha2.clvr's.
+
+// the encoding of [k]B (RFC 8032 §5.1.2), declassified: it is published
+private fun encodeMulB(out: &mut Array<U8, 32>, k: Array<Secret<U64>, 4>) {
+  val p = edMulBase(k)
+  val zi = feInvertSecret(p.z)
+  var xb: Array<Secret<U8>, 32> = [0; 32]
+  var yb: Array<Secret<U8>, 32> = [0; 32]
+  feToBytesSecret(xb, feMulSecret(p.x, zi))
+  feToBytesSecret(yb, feMulSecret(p.y, zi))
+  yb[31] = yb[31] | ((xb[0] & 1u8) << 7)
+  for (i in 0u64 until 32u64) { out[i] = declassify(yb[i]) }
+}
+
+// SHA-512(seed): the clamped scalar s (low half) and the prefix (high half)
+private fun expandSeed(s: &mut Array<Secret<U64>, 4>, prefix: &mut Array<Secret<U8>, 32>,
+  seed: &Array<Secret<U8>, 32>) {
+  var h: Array<Secret<U8>, 64> = [0; 64]
+  val empty: Array<U8, 0> = []
+  sha512Two(h, seed, empty)
+  h[0] = h[0] & 248u8
+  h[31] = (h[31] & 127u8) | 64u8
+  for (i in 0u64 until 4u64) { s[i] = h.loadLe64(8u64 * i) }
+  for (i in 0u64 until 32u64) { prefix[i] = h[32u64 + i] }
+}
+
+// the public key of a seed: the encoding of [s]B
+fun ed25519PublicKey(pk: &mut Array<U8, 32>, seed: &Array<Secret<U8>, 32>) {
+  var s: Array<Secret<U64>, 4> = [0; 4]
+  var prefix: Array<Secret<U8>, 32> = [0; 32]
+  expandSeed(s, prefix, seed)
+  encodeMulB(pk, [s[0], s[1], s[2], s[3]])
+}
+
+// the 512-bit product k s (k public, s secret), schoolbook over 64-bit limbs
+private fun mulScalars(k: &Array<U64, 4>, s: &Array<Secret<U64>, 4>): Array<Secret<U64>, 8> {
+  var t: Array<Secret<U64>, 8> = [0; 8]
+  for (i in 0u64 until 4u64) {
+    var carry: Secret<U64> = 0u64
+    for (j in 0u64 until 4u64) {
+      val p = mulWide(s[j], k[i]) +% t[(i +% j) & 7u64].toU128() +% carry.toU128()
+      t[(i +% j) & 7u64] = p.truncU64()
+      carry = (p >> 64).truncU64()
+    }
+    t[(i +% 4u64) & 7u64] = carry
+  }
+  t
+}
+
+// sig = R || S for msg under seed (whose public key is pk)
+fun ed25519Sign(sig: &mut Array<U8, 64>, seed: &Array<Secret<U8>, 32>, pk: &Array<U8, 32>, msg: &Bytes) {
+  var s: Array<Secret<U64>, 4> = [0; 4]
+  var prefix: Array<Secret<U8>, 32> = [0; 32]
+  expandSeed(s, prefix, seed)
+  // r = SHA-512(prefix || msg) mod L
+  var rh: Array<Secret<U8>, 64> = [0; 64]
+  sha512Two(rh, prefix, msg)
+  val r = scReduceSecret([rh.loadLe64(0u64), rh.loadLe64(8u64), rh.loadLe64(16u64), rh.loadLe64(24u64),
+    rh.loadLe64(32u64), rh.loadLe64(40u64), rh.loadLe64(48u64), rh.loadLe64(56u64)])
+  var rEnc: Array<U8, 32> = [0; 32]
+  encodeMulB(rEnc, r)
+  // k = SHA-512(R || A || msg) mod L (public)
+  var kh: Array<U8, 64> = [0; 64]
+  sha512Pub(kh, rEnc, pk, msg)
+  val k = scReduce([kh.loadLe64(0u64), kh.loadLe64(8u64), kh.loadLe64(16u64), kh.loadLe64(24u64),
+    kh.loadLe64(32u64), kh.loadLe64(40u64), kh.loadLe64(48u64), kh.loadLe64(56u64)])
+  // S = r + k s mod L: k s < 2^508 reduced, then one conditional subtraction (both < L)
+  val ks = scReduceSecret(mulScalars(k, s))
+  val sum = scCondSubLSecret(scAddSecret(r, ks))
+  for (i in 0u64 until 32u64) { sig[i] = rEnc[i] }
+  for (i in 0u64 until 4u64) { sig.storeLe64(32u64 + 8u64 * i, declassify(sum[i])) }
+}
+
+// Constant-time scalar arithmetic mod L (for secret nonces / signing scalars).
+fun scAddSecret(a: Array<Secret<U64>, 4>, b: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> {
+  val (r0, c0) = addCarry(a[0], b[0], false)
+  val (r1, c1) = addCarry(a[1], b[1], c0)
+  val (r2, c2) = addCarry(a[2], b[2], c1)
+  val (r3, _) = addCarry(a[3], b[3], c2)
+  [r0, r1, r2, r3]
+}
+
+fun scSubSecret(a: Array<Secret<U64>, 4>, b: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> {
+  val (r0, c0) = subBorrow(a[0], b[0], false)
+  val (r1, c1) = subBorrow(a[1], b[1], c0)
+  val (r2, c2) = subBorrow(a[2], b[2], c1)
+  val (r3, _) = subBorrow(a[3], b[3], c2)
+  [r0, r1, r2, r3]
+}
+
+fun scBelowLSecret(a: Array<Secret<U64>, 4>): Secret<Bool> {
+  val (_, c0) = subBorrow(a[0], SC_L[0], false)
+  val (_, c1) = subBorrow(a[1], SC_L[1], c0)
+  val (_, c2) = subBorrow(a[2], SC_L[2], c1)
+  val (_, c3) = subBorrow(a[3], SC_L[3], c2)
+  c3
+}
+
+fun scCondSubLSecret(a: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> {
+  val below = scBelowLSecret(a)
+  val sub = scSubSecret(a, SC_L)
+  [select(below, a[0], sub[0]), select(below, a[1], sub[1]),
+    select(below, a[2], sub[2]), select(below, a[3], sub[3])]
+}
+
+fun scLoSecret(x: Array<Secret<U64>, 8>): Array<Secret<U64>, 4> =
+  [x[0], x[1], x[2], x[3] & 0x0FFFFFFFFFFFFFFFu64]
+
+fun scHiSecret(x: Array<Secret<U64>, 8>): Array<Secret<U64>, 5> =
+  [(x[3] >> 60) | (x[4] << 4), (x[4] >> 60) | (x[5] << 4), (x[5] >> 60) | (x[6] << 4),
+    (x[6] >> 60) | (x[7] << 4), x[7] >> 60]
+
+fun scMulCSecret(h: Array<Secret<U64>, 5>): Array<Secret<U64>, 8> {
+  var r: Array<Secret<U64>, 8> = [0u64; 8]
+  var carry: Secret<U64> = 0u64
+  for (i in 0u32 until 5) {
+    val t = mulWide(h[i], SC_L[0]) +% carry.toU128()
+    r[i] = t.truncU64()
+    carry = (t >> 64).truncU64()
+  }
+  r[5] = carry
+  carry = 0u64
+  for (i in 0u32 until 5) {
+    val t = mulWide(h[i], SC_L[1]) +% r[i + 1].toU128() +% carry.toU128()
+    r[i + 1] = t.truncU64()
+    carry = (t >> 64).truncU64()
+  }
+  r[6] = carry
+  r
+}
+
+// Constant-time 512-bit -> 256-bit reduction mod L for secret nonces / signing scalars.
+fun scReduceSecret(x: Array<Secret<U64>, 8>): Array<Secret<U64>, 4> {
+  val y1 = scMulCSecret(scHiSecret(x))
+  val y2 = scMulCSecret(scHiSecret(y1))
+  val y3 = scMulCSecret(scHiSecret(y2))
+  val pos = scAddSecret(scAddSecret(scLoSecret(x), scLoSecret(y2)), SC_2L)
+  val v = scSubSecret(scSubSecret(pos, scLoSecret(y1)), scLoSecret(y3))
+  scCondSubLSecret(scCondSubLSecret(scCondSubLSecret(v)))
+}

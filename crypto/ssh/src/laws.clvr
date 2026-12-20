@@ -1,0 +1,616 @@
+package ssh
+
+// The laws, checked by `clever prove`: each is bit-blasted and the LRAT certificate checked by
+// Clever's kernel (`proof by bv`; `simp` first where the claim is about a function over
+// secret-typed arrays or tuples). A law that names a function of this package speaks about the one
+// the engine runs (aes_sbox_* speak about the compiler's `aesSubWord`, which the key schedule calls).
+// The few that do not (poly_clamp_s1, poly_top_no_wrap, poly_top_bound, comb_recode,
+// safegcd_mask_neg, gcm_counter_distinct) state the arithmetic of an expression in it.
+
+private fun implies(p: Bool, q: Bool): Bool = !p || q
+
+// ---- mpint (RFC 4251 section 5) -----------------------------------------------------------------
+
+// what rdMpint64 reads from the n bytes putMpint64 writes, the first byte first (mp64Byte counts from the
+// end), for each length there is
+private fun mp64Read1(x: U64): U64 =
+  mp64Step(0u64, mp64Byte(x, 0u64))
+private fun mp64Read2(x: U64): U64 =
+  mp64Step(mp64Step(0u64, mp64Byte(x, 1u64)), mp64Byte(x, 0u64))
+private fun mp64Read3(x: U64): U64 =
+  mp64Step(mp64Step(mp64Step(0u64, mp64Byte(x, 2u64)), mp64Byte(x, 1u64)), mp64Byte(x, 0u64))
+private fun mp64Read4(x: U64): U64 =
+  mp64Step(mp64Step(mp64Step(mp64Step(0u64, mp64Byte(x, 3u64)), mp64Byte(x, 2u64)), mp64Byte(x, 1u64)), mp64Byte(x, 0u64))
+private fun mp64Read5(x: U64): U64 =
+  mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(0u64, mp64Byte(x, 4u64)), mp64Byte(x, 3u64)), mp64Byte(x, 2u64)), mp64Byte(x, 1u64)), mp64Byte(x, 0u64))
+private fun mp64Read6(x: U64): U64 =
+  mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(0u64, mp64Byte(x, 5u64)), mp64Byte(x, 4u64)), mp64Byte(x, 3u64)), mp64Byte(x, 2u64)), mp64Byte(x, 1u64)), mp64Byte(x, 0u64))
+private fun mp64Read7(x: U64): U64 =
+  mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(0u64, mp64Byte(x, 6u64)), mp64Byte(x, 5u64)), mp64Byte(x, 4u64)), mp64Byte(x, 3u64)), mp64Byte(x, 2u64)), mp64Byte(x, 1u64)), mp64Byte(x, 0u64))
+private fun mp64Read8(x: U64): U64 =
+  mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(0u64, mp64Byte(x, 7u64)), mp64Byte(x, 6u64)), mp64Byte(x, 5u64)), mp64Byte(x, 4u64)), mp64Byte(x, 3u64)), mp64Byte(x, 2u64)), mp64Byte(x, 1u64)), mp64Byte(x, 0u64))
+private fun mp64Read9(x: U64): U64 =
+  mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(mp64Step(0u64, mp64Byte(x, 8u64)), mp64Byte(x, 7u64)), mp64Byte(x, 6u64)), mp64Byte(x, 5u64)), mp64Byte(x, 4u64)), mp64Byte(x, 3u64)), mp64Byte(x, 2u64)), mp64Byte(x, 1u64)), mp64Byte(x, 0u64))
+
+law mpint_roundtrip(x: U64):
+  implies(mp64Len(x) == 0u64, x == 0u64) && implies(mp64Len(x) == 1u64, mp64Read1(x) == x) &&
+    implies(mp64Len(x) == 2u64, mp64Read2(x) == x) &&
+    implies(mp64Len(x) == 3u64, mp64Read3(x) == x) &&
+    implies(mp64Len(x) == 4u64, mp64Read4(x) == x) &&
+    implies(mp64Len(x) == 5u64, mp64Read5(x) == x) &&
+    implies(mp64Len(x) == 6u64, mp64Read6(x) == x) &&
+    implies(mp64Len(x) == 7u64, mp64Read7(x) == x) &&
+    implies(mp64Len(x) == 8u64, mp64Read8(x) == x) &&
+    implies(mp64Len(x) == 9u64, mp64Read9(x) == x)
+  proof by bv
+
+// the encoding is canonical and nonnegative, at most 9 bytes
+law mpint_canonical(x: U64):
+  mpintOk(mp64Len(x), mp64Byte(x, mp64Len(x) -% 1u64), mp64Byte(x, mp64Len(x) -% 2u64)) &&
+    !mpintNegative(mp64Len(x), mp64Byte(x, mp64Len(x) -% 1u64)) && mp64Len(x) <= 9u64
+  proof by bv
+
+// and it is the only one: a canonical nonnegative encoding of n bytes whose value is y has exactly
+// mp64Len(y) bytes (so its bytes are mp64Byte's, and reading then writing gives it back)
+law mpint_unique(y: U64, n: U64):
+  !(n <= 9u64 && (n >= 8u64 || (y >> (8u64 *% (n & 7u64))) == 0u64) &&
+    mpintOk(n, mp64Byte(y, n -% 1u64), mp64Byte(y, n -% 2u64)) && !mpintNegative(n, mp64Byte(y, n -% 1u64))) ||
+    mp64Len(y) == n
+  proof by bv
+
+// nothing shorter works: below the length, the value does not fit with its sign bit clear
+law mpint_shortest(x: U64):
+  implies(mp64Len(x) >= 2u64 && mp64Len(x) <= 8u64, (x >> ((8u64 *% (mp64Len(x) -% 1u64) -% 1u64) & 63u64)) != 0u64) &&
+    implies(mp64Len(x) >= 1u64, x != 0u64)
+  proof by bv
+
+law mpint_monotone(x: U64, y: U64): implies(x <= y, mp64Len(x) <= mp64Len(y))
+  proof by bv
+
+// a leading zero or sign byte that could be dropped is refused, and zero has no bytes
+law mpint_leading_zero(n: U64, b: U64): implies(n >= 2u64 && b < 128u64, !mpintOk(n, 0u64, b)) && !mpintOk(1u64, 0u64, b)
+  proof by bv
+
+law mpint_leading_ff(n: U64, b: U64): implies(n >= 2u64 && b >= 128u64 && b < 256u64, !mpintOk(n, 255u64, b))
+  proof by bv
+
+law mpint_needed_zero(n: U64, b: U64): implies(n >= 2u64 && b >= 128u64, mpintOk(n, 0u64, b))
+  proof by bv
+
+// the magnitude form (K of curve25519-sha256): canonical, and at most one byte longer
+law mpint_magnitude(m: U64, top: U64, next: U64):
+  !(m >= 1u64 && m <= 32u64 && top >= 1u64 && top < 256u64 && next < 256u64) ||
+    (mpintLen(m, top) -% m <= 1u64 &&
+      (if (mpintLen(m, top) > m) { mpintOk(m +% 1u64, 0u64, top) } else { mpintOk(m, top, next) && !mpintNegative(m, top) }))
+  proof by bv
+
+law mpint_magnitude_exact(m: U64, top: U64):
+  mpintLen(0u64, top) == 0u64 && implies(m >= 1u64 && m <= 32u64, mpintLen(m, top) == (if (top >= 128u64) { m +% 1u64 } else { m }))
+  proof by bv
+
+// ---- strings and packets (RFC 4251 section 5, RFC 4253 section 6) -----------------------------------
+
+// a string's end never passes the buffer and never wraps
+law string_in_bounds(at: U64, end: U64, n: U64):
+  !(end < SSH_ERR) || strNext(at, end, n) == SSH_ERR_FORMAT ||
+    (strNext(at, end, n) <= end && strNext(at, end, n) >= 4u64 && strNext(at, end, n) -% at == n +% 4u64 && at <= end)
+  proof by bv
+
+law string_accepts(at: U64, n: U64, rest: U64):
+  !(at < 0x100000000u64 && n < 0x100000000u64 && rest < 0x100000000u64) ||
+    strNext(at, at +% 4u64 +% n +% rest, n) == at +% 4u64 +% n
+  proof by bv
+
+law string_refuses_overrun(at: U64, end: U64, n: U64):
+  !(at <= end && end < 0x100000000u64 && n > end -% at) || isErr(strNext(at, end, n))
+  proof by bv
+
+private fun blockOk(b: U64, h: U64): Bool = (b == 8u64 && (h == 0u64 || h == 4u64)) || (b == 16u64 && h == 0u64)
+
+// at least 4 bytes of padding, never more than a byte can say
+law pad_minimum(n: U64, b: U64, h: U64): implies(n <= MAX_PAYLOAD && blockOk(b, h), padLen(n, b, h) >= 4u64)
+  proof by bv
+
+law pad_maximum(n: U64, b: U64, h: U64): implies(n <= MAX_PAYLOAD && blockOk(b, h), padLen(n, b, h) <= 27u64)
+  proof by bv
+
+// the padded part is a whole number of blocks
+law pad_aligned(n: U64, b: U64, h: U64):
+  implies(n <= MAX_PAYLOAD && blockOk(b, h), ((h +% 1u64 +% n +% padLen(n, b, h)) & (b -% 1u64)) == 0u64)
+  proof by bv
+
+// the packet with its length field has at least 16 bytes
+law pad_min_packet(n: U64, b: U64, h: U64): implies(n <= MAX_PAYLOAD && blockOk(b, h), 5u64 +% n +% padLen(n, b, h) >= 16u64)
+  proof by bv
+
+// no longer than it has to be: a block less would break one of the three rules
+law pad_least(n: U64, b: U64, h: U64):
+  implies(n <= MAX_PAYLOAD && blockOk(b, h) && padLen(n, b, h) >= b +% 4u64, 5u64 +% n +% padLen(n, b, h) -% b < 16u64)
+  proof by bv
+
+// packet_length never overflows its uint32, and is one the receiver takes
+law frame_no_overflow(n: U64, b: U64, h: U64):
+  implies(n >= 1u64 && n <= MAX_PAYLOAD && blockOk(b, h),
+    1u64 +% n +% padLen(n, b, h) < 0x100000000u64 && frameLenOk(1u64 +% n +% padLen(n, b, h), b, h))
+  proof by bv
+
+// framing then unframing gives the payload's length back
+law frame_roundtrip(n: U64, b: U64, h: U64):
+  implies(n >= 1u64 && n <= MAX_PAYLOAD && blockOk(b, h),
+    framePadOk(1u64 +% n +% padLen(n, b, h), padLen(n, b, h)) &&
+      framePayload(1u64 +% n +% padLen(n, b, h), padLen(n, b, h)) == n)
+  proof by bv
+
+// whatever the length fields say, an accepted frame's payload is nonempty and lies in the packet
+law frame_payload_in_bounds(n: U64, p: U64, b: U64, h: U64):
+  implies(frameLenOk(n, b, h) && framePadOk(n, p),
+    framePayload(n, p) >= 1u64 && framePayload(n, p) +% p +% 1u64 == n && framePayload(n, p) < MAX_PACKET)
+  proof by bv
+
+law frame_length_bounds(n: U64, b: U64, h: U64):
+  implies(blockOk(b, h) && frameLenOk(n, b, h), n >= 6u64 && n <= 262144u64 && n +% 20u64 <= PACKET_MAX && ((n +% h) & 7u64) == 0u64)
+  proof by bv
+
+law frame_short_padding_refused(n: U64, p: U64): implies(p < 4u64 || p >= n, !framePadOk(n, p))
+  proof by bv
+
+// ---- strict key exchange (CVE-2023-48795) ---------------------------------------------------------------
+
+private fun dhOk(dh: U64): Bool = dh == MSG_KEX_INIT || dh == MSG_KEX_REPLY
+
+// in the first key exchange every phase takes exactly one message; anything else disconnects
+law strict_exact(ph: U64, dh: U64, m: U64):
+  implies(dhOk(dh) && ph < PH_OPEN,
+    (phaseNext(ph, true, dh, m) != PH_BAD) == (m == (if (ph == PH_KEXINIT) { MSG_KEXINIT } else if (ph == PH_DH) { dh } else { MSG_NEWKEYS })))
+  proof by bv
+
+// IGNORE, DEBUG, UNIMPLEMENTED, EXT_INFO: the messages Terrapin inserts, whatever the phase
+law strict_no_insertion(ph: U64, dh: U64, m: U64):
+  implies(dhOk(dh) && ph < PH_OPEN && (m == 2u64 || m == MSG_UNIMPLEMENTED || m == MSG_DEBUG || m == 7u64),
+    phaseNext(ph, true, dh, m) == PH_BAD)
+  proof by bv
+
+// the keyed phase is reached only by KEXINIT, the DH message and NEWKEYS, in that order, as the
+// first three packets: no prefix an attacker edits can get there
+law strict_three_packets(dh: U64, a: U64, b: U64, c: U64):
+  implies(dhOk(dh),
+    (phaseNext(phaseNext(phaseNext(PH_KEXINIT, true, dh, a), true, dh, b), true, dh, c) == PH_OPEN) ==
+      (a == MSG_KEXINIT && b == dh && c == MSG_NEWKEYS))
+  proof by bv
+
+law strict_not_sooner(dh: U64, a: U64, b: U64):
+  implies(dhOk(dh), phaseNext(PH_KEXINIT, true, dh, a) != PH_OPEN &&
+    phaseNext(phaseNext(PH_KEXINIT, true, dh, a), true, dh, b) != PH_OPEN)
+  proof by bv
+
+// and then the sequence number is 0, whatever it was before
+private fun seqAfter(s: U64, a: U64, b: U64, c: U64): U64 = seqNext(seqNext(seqNext(s, a), b), c)
+
+law strict_sequence_reset(dh: U64, s: U64, a: U64, b: U64, c: U64):
+  implies(dhOk(dh) && phaseNext(phaseNext(phaseNext(PH_KEXINIT, true, dh, a), true, dh, b), true, dh, c) == PH_OPEN,
+    seqAfter(s, a, b, c) == 0u64)
+  proof by bv
+
+law newkeys_resets(s: U64): seqNext(s, MSG_NEWKEYS) == 0u64
+  proof by bv
+
+// the keyed phase is entered by NEWKEYS alone, so entering it always resets the number
+law open_only_by_newkeys(ph: U64, i: Bool, dh: U64, m: U64):
+  implies(ph != PH_OPEN && phaseNext(ph, i, dh, m) == PH_OPEN, m == MSG_NEWKEYS && ph == PH_NEWKEYS && seqNext(7u64, m) == 0u64)
+  proof by bv
+
+// NEWKEYS is taken in its own phase and nowhere else, first exchange or not
+law newkeys_in_turn(ph: U64, i: Bool, dh: U64): implies(dhOk(dh), (phaseNext(ph, i, dh, MSG_NEWKEYS) != PH_BAD) == (ph == PH_NEWKEYS))
+  proof by bv
+
+// the DH message likewise, and the other side's DH message never
+law dh_in_turn(ph: U64, i: Bool, dh: U64, m: U64):
+  implies(dhOk(dh) && m >= 30u64 && m < 50u64, (phaseNext(ph, i, dh, m) != PH_BAD) == (ph == PH_DH && m == dh))
+  proof by bv
+
+// KEXINIT starts an exchange from the beginning or the keyed phase, never inside one
+law kexinit_in_turn(ph: U64, i: Bool, dh: U64):
+  implies(dhOk(dh), (phaseNext(ph, i, dh, MSG_KEXINIT) != PH_BAD) == (ph == PH_KEXINIT || ph == PH_OPEN))
+  proof by bv
+
+// in a re-exchange only the transport's own four messages may come between
+law rekey_filter(ph: U64, dh: U64, m: U64):
+  implies(dhOk(dh) && (ph == PH_DH || ph == PH_NEWKEYS) && phaseNext(ph, false, dh, m) == ph, m >= 1u64 && m <= 4u64)
+  proof by bv
+
+law bad_is_final(i: Bool, dh: U64, m: U64): phaseNext(PH_BAD, i, dh, m) == PH_BAD
+  proof by bv
+
+law phases_closed(ph: U64, i: Bool, dh: U64, m: U64): phaseNext(ph, i, dh, m) <= PH_OPEN || phaseNext(ph, i, dh, m) == PH_BAD
+  proof by bv
+
+// what the caller may send never moves the phase and never breaks the peer's rules
+law send_filter_sound(ph: U64, i: Bool, dh: U64, m: U64):
+  implies(dhOk(dh) && maySend(ph, i, m), phaseNext(ph, i, dh, m) == ph && ph <= PH_OPEN)
+  proof by bv
+
+law send_nothing_in_first_exchange(ph: U64, m: U64): implies(ph < PH_OPEN, !maySend(ph, true, m))
+  proof by bv
+
+law send_no_kex_messages(ph: U64, i: Bool, m: U64): implies(m >= 20u64 && m < 50u64, !maySend(ph, i, m))
+  proof by bv
+
+// without NEWKEYS the number only grows, and it never reaches 2^32: no nonce comes twice
+law sequence_advances(s: U64, m: U64):
+  implies(seqUsable(s) && m != MSG_NEWKEYS, seqNext(s, m) == s +% 1u64 && seqNext(s, m) > s && seqNext(s, m) <= 0xFFFFFFFFu64)
+  proof by bv
+
+law sequence_end(s: U64): implies(seqUsable(s), s < 0xFFFFFFFFu64) && seqUsable(0xFFFFFFFEu64) && !seqUsable(0xFFFFFFFFu64) && implies(s >= 0xFFFFFFFFu64, !seqUsable(s))
+  proof by bv
+
+// the choice of an algorithm: one that both offer, and ours first when we are the client
+law pick_offered(a: U64, b: U64, c: U64, s: Bool):
+  implies(pick3(a, b, c, s) == 1u64, !isErr(a)) && implies(pick3(a, b, c, s) == 2u64, !isErr(b)) &&
+    implies(pick3(a, b, c, s) == 3u64, !isErr(c)) && (pick3(a, b, c, s) == 0u64) == (isErr(a) && isErr(b) && isErr(c))
+  proof by bv
+
+law pick_client_order(a: U64, b: U64, c: U64): implies(!isErr(a), pick3(a, b, c, false) == 1u64) &&
+  implies(isErr(a) && !isErr(b), pick3(a, b, c, false) == 2u64)
+  proof by bv
+
+law pick_server_order(a: U64, b: U64, c: U64):
+  implies(pick3(a, b, c, true) == 2u64, b <= c && b < a) && implies(pick3(a, b, c, true) == 1u64, a <= b && a <= c)
+  proof by bv
+
+// ---- channels (RFC 4254 section 5.2) -----------------------------------------------------------------------
+
+// a window never passes 2^32 - 1: the adjustment is added whole or refused
+law window_add_no_overflow(w: U64, n: U64): winAdd(w, n) == WIN_BAD || (winAdd(w, n) <= WIN_MAX && winAdd(w, n) == w +% n && winAdd(w, n) >= w)
+  proof by bv
+
+law window_add_exact(w: U64, n: U64):
+  implies(w <= WIN_MAX && n <= WIN_MAX, (winAdd(w, n) == WIN_BAD) == (w +% n > WIN_MAX))
+  proof by bv
+
+// data beyond the window or the largest message is refused; else the window shrinks by just that
+law window_take(w: U64, max: U64, n: U64):
+  implies(w <= WIN_MAX, (winTake(w, max, n) != WIN_BAD) == (n <= w && n <= max)) &&
+    implies(winTake(w, max, n) != WIN_BAD, winTake(w, max, n) <= w && winTake(w, max, n) +% n == w)
+  proof by bv
+
+// giving back what was taken restores the window
+law window_take_add(w: U64, max: U64, n: U64): implies(winTake(w, max, n) != WIN_BAD, winAdd(winTake(w, max, n), n) == w)
+  proof by bv
+
+// what we send always fits the peer's window, its maximum and the data, and is as much as fits
+law window_room(w: U64, max: U64, n: U64):
+  winRoom(w, max, n) <= w && winRoom(w, max, n) <= max && winRoom(w, max, n) <= n &&
+    (winRoom(w, max, n) == w || winRoom(w, max, n) == max || winRoom(w, max, n) == n) &&
+    implies(w <= WIN_MAX, winTake(w, max, winRoom(w, max, n)) != WIN_BAD)
+  proof by bv
+
+// both ends of a channel keep the same window: what one sends the other may receive
+law window_agreement(w: U64, max: U64, n: U64, a: U64):
+  implies(w <= WIN_MAX, winTake(w, max, winRoom(w, max, n)) == w -% winRoom(w, max, n) &&
+    implies(winAdd(w, a) != WIN_BAD, winAdd(w, a) -% a == w))
+  proof by bv
+
+law channel_max_fits(m: U64): clampMax(m) <= m && clampMax(m) +% 9u64 <= MAX_PAYLOAD
+  proof by bv
+
+// the channels' words lie past the session's and do not overlap
+law channel_words(id: U64, f: U64): chWord(id, f) >= 64u64 && chWord(id, f) < 192u64 && (chWord(id, f) & 255u64) == chWord(id, f)
+  proof by bv
+
+law channel_words_distinct(a: U64, f: U64, b: U64, g: U64):
+  implies(a < 16u64 && b < 16u64 && f < 8u64 && g < 8u64 && (a != b || f != g), chWord(a, f) != chWord(b, g))
+  proof by bv
+
+// ---- names ------------------------------------------------------------------------------------------------
+
+law name_bytes(c: U64): nameByteOk(c) == (c >= 33u64 && c <= 126u64 && c != 44u64)
+  proof by bv
+
+law name_lengths(n: U64): nameLenOk(n) == (n >= 1u64 && n <= 64u64)
+  proof by bv
+
+// the errors are no lengths
+law errors_are_large(n: U64): implies(isErr(n), n > 0xFFFFFFFFu64) && isErr(SSH_ERR_SIZE) && isErr(SSH_ERR_DISCONNECT) && !isErr(PACKET_MAX)
+  proof by bv
+
+// ---- the length field of chacha20-poly1305@openssh.com ------------------------------------------------------
+
+private fun lenTrip(n: U32, kw: U32): Secret<Bool> = lenOpen(0u32 ^ declassify(lenSeal(n, kw)), kw) == n
+
+// decrypting the encrypted length gives the length, whatever the keystream
+law chacha_length_roundtrip(n: U32, kw: U32): lenTrip(n, kw)
+  proof by
+    simp
+    bv
+
+private fun lenBack(c: U32, kw: U32): Secret<Bool> = lenSeal(declassify(lenOpen(c, kw)), kw) == c
+
+// and the other way round: it is a bijection, so a changed field is a changed length
+law chacha_length_bijective(c: U32, kw: U32): lenBack(c, kw)
+  proof by
+    simp
+    bv
+
+private fun lenFlip(n: U32, d: U32, kw: U32): Secret<Bool> = lenOpen(declassify(lenSeal(n, kw)) ^ d, kw) == (n ^ bswap32(d))
+
+// flipping bits of the field flips the same bits of the length (why the MAC covers it)
+law chacha_length_malleable(n: U32, d: U32, kw: U32): lenFlip(n, d, kw)
+  proof by
+    simp
+    bv
+
+law bswap32_involution(x: U32): bswap32(bswap32(x)) == x
+  proof by bv
+
+law bswap64_involution(x: U64): bswap64(bswap64(x)) == x
+  proof by bv
+
+// distinct packets under one GCM key have distinct counters
+law gcm_counter_distinct(iv: U64, a: U64, b: U64): implies(a != b, iv +% a != iv +% b)
+  proof by bv
+
+// ---- openssh-key-v1 ------------------------------------------------------------------------------------------
+
+private fun b64Spec(c: U32): Secret<Bool> =
+  b64Value(c) == (if (c >= 65u32 && c <= 90u32) { c -% 65u32 } else if (c >= 97u32 && c <= 122u32) { c -% 71u32 }
+    else if (c >= 48u32 && c <= 57u32) { c +% 4u32 } else if (c == 43u32) { 62u32 } else if (c == 47u32) { 63u32 } else { 256u32 })
+
+// the branch-free base64 digit is the table's, for every byte
+law base64_digit(c: U32): (c >= 256u32) | b64Spec(c)
+  proof by
+    simp
+    bv
+
+// ---- ChaCha20 -------------------------------------------------------------------------------------------------
+
+private fun qrSpec(a0: U32, b0: U32, c0: U32, d0: U32): Secret<Bool> {
+  val (ra, rb, rc, rd) = qrs(a0, b0, c0, d0)
+  val a1 = a0 +% b0
+  val t1 = d0 ^ a1
+  val d1 = (t1 << 16) | (t1 >> 16)
+  val c1 = c0 +% d1
+  val t2 = b0 ^ c1
+  val b1 = (t2 << 12) | (t2 >> 20)
+  val a2 = a1 +% b1
+  val t3 = d1 ^ a2
+  val d2 = (t3 << 8) | (t3 >> 24)
+  val c2 = c1 +% d2
+  val t4 = b1 ^ c2
+  val b2 = (t4 << 7) | (t4 >> 25)
+  (ra == a2) & (rb == b2) & (rc == c2) & (rd == d2)
+}
+
+// the quarter round is RFC 8439 section 2.1's
+law chacha_qr_spec(a: U32, b: U32, c: U32, d: U32): qrSpec(a, b, c, d)
+  proof by
+    simp
+    bv
+
+private fun qrInverse(a0: U32, b0: U32, c0: U32, d0: U32): Secret<Bool> {
+  val (a2, b2, c2, d2) = qrs(a0, b0, c0, d0)
+  val b1 = rotr(b2, 7) ^ c2
+  val c1 = c2 -% d2
+  val d1 = rotr(d2, 8) ^ a2
+  val a1 = a2 -% b1
+  val b = rotr(b1, 12) ^ c1
+  val c = c1 -% d1
+  val d = rotr(d1, 16) ^ a1
+  val a = a1 -% b
+  (a == a0) & (b == b0) & (c == c0) & (d == d0)
+}
+
+law chacha_qr_invertible(a: U32, b: U32, c: U32, d: U32): qrInverse(a, b, c, d)
+  proof by
+    simp
+    bv
+
+// section 2.1.1's example
+private fun qrExample(a: U32): Secret<Bool> {
+  val (ra, rb, rc, rd) = qrs(0x11111111u32 ^ (a & 0u32), 0x01020304u32, 0x9b8d6f43u32, 0x01234567u32)
+  (ra == 0xea2a92f4u32) & (rb == 0xcb1cf8ceu32) & (rc == 0x4581472eu32) & (rd == 0x5881c4bbu32)
+}
+
+law chacha_qr_example(a: U32): qrExample(a)
+  proof by
+    simp
+    bv
+
+// the interleaved pair of quarter rounds is two quarter rounds
+private fun qrPair(a: U32, b: U32, c: U32, d: U32, e: U32, f: U32, g: U32, h: U32): Secret<Bool> {
+  val (pa, pb, pc, pd, pe, pf, pg, ph) = qrs2(a, b, c, d, e, f, g, h)
+  val (qa, qb, qc, qd) = qrs(a, b, c, d)
+  val (re, rf, rg, rh) = qrs(e, f, g, h)
+  (pa == qa) & (pb == qb) & (pc == qc) & (pd == qd) & (pe == re) & (pf == rf) & (pg == rg) & (ph == rh)
+}
+
+law chacha_qr_pair(a: U32, b: U32, c: U32, d: U32, e: U32, f: U32, g: U32, h: U32): qrPair(a, b, c, d, e, f, g, h)
+  proof by
+    simp
+    bv
+
+// ---- Poly1305 ---------------------------------------------------------------------------------------------------
+
+// folding 2^130 = 5 (mod p) adds exactly 5 times the bits above 2^130
+private fun foldIsFive(d: U64): Secret<Bool> = polyFold(d) == 5u64 *% (d >> 2)
+
+law poly_fold(d: U64): (d >= 0x3000000000000000u64) | foldIsFive(d)
+  proof by
+    simp
+    bv
+
+// a clamped r1 is a multiple of 4: s1 = r1 + r1 / 4 is exactly 5 r1 / 4
+law poly_clamp_s1(x: U64): (x & 0x0ffffffc0ffffffcu64) +% ((x & 0x0ffffffc0ffffffcu64) >> 2) ==
+  ((x & 0x0ffffffc0ffffffcu64) >> 2) *% 5u64
+  proof by bv
+
+// the top limb's products do not wrap: h2 < 8 makes a2 <= 9, r0 and s1 are below 2^60 and 2^61
+law poly_top_no_wrap(h2: U64, x: U64):
+  !(h2 < 8u64) ||
+    ((h2 +% 2u64) < 10u64 &&
+    ((x & 0x0ffffffc0ffffffcu64) +% ((x & 0x0ffffffc0ffffffcu64) >> 2)) <= 0xFFFFFFFFFFFFFFFFu64 / 10u64)
+  proof by bv
+
+// the partially reduced top limb is below 8 again
+law poly_top_bound(d: U64, carry: Bool): (d & 3u64) +% (if (carry) { 1u64 } else { 0u64 }) < 8u64
+  proof by bv
+
+// the final reduction: the low 128 bits of h if h < p, else of h - p (f2 < 8)
+private fun canonSpec(f0: U64, f1: U64, f2: U64): Secret<Bool> {
+  val (t0, t1) = polyCanon(f0, f1, f2)
+  // h >= p = 2^130 - 5
+  val ge = f2 > 3u64 || (f2 == 3u64 && f1 == 0xFFFFFFFFFFFFFFFFu64 && f0 >= 0xFFFFFFFFFFFFFFFBu64)
+  val u0 = f0 +% 5u64                            // h - p = h + 5 - 2^130
+  val k = if (u0 < f0) { 1u64 } else { 0u64 }
+  val u1 = f1 +% k
+  (t0 == (if (ge) { u0 } else { f0 })) & (t1 == (if (ge) { u1 } else { f1 }))
+}
+
+law poly_canon(f0: U64, f1: U64, f2: U64): (f2 >= 8u64) | canonSpec(f0, f1, f2)
+  proof by
+    simp
+    bv
+
+// ---- constant time ------------------------------------------------------------------------------------------------
+
+private fun selectSpec(c: Bool, x: U64, y: U64): Secret<Bool> = select(c, x, y) == (if (c) { x } else { y })
+
+law select_spec(c: Bool, x: U64, y: U64): selectSpec(c, x, y)
+  proof by
+    simp
+    bv
+
+private fun feSelectSpec(c: Bool, x0: U64, x1: U64, x2: U64, x3: U64, y0: U64, y1: U64, y2: U64, y3: U64): Secret<Bool> {
+  val r = feSelect(c, [x0, x1, x2, x3], [y0, y1, y2, y3])
+  (r[0] == (if (c) { x0 } else { y0 })) & (r[1] == (if (c) { x1 } else { y1 })) &
+    (r[2] == (if (c) { x2 } else { y2 })) & (r[3] == (if (c) { x3 } else { y3 }))
+}
+
+law x25519_select(c: Bool, x0: U64, x1: U64, x2: U64, x3: U64, y0: U64, y1: U64, y2: U64, y3: U64):
+  feSelectSpec(c, x0, x1, x2, x3, y0, y1, y2, y3)
+  proof by
+    simp
+    bv
+
+// ---- X25519 and the fixed-base comb ---------------------------------------------------------------------------------
+
+// feFold's result is below 2^255 + 2^64 (what feSub needs) for every carry below 2^58
+private fun foldBounded(r0: U64, r1: U64, r2: U64, r3: U64, c: U64): Secret<Bool> {
+  val f = feFold(r0, r1, r2, r3, c)
+  (f[3] < 0x8000000000000000u64) | ((f[3] == 0x8000000000000000u64) & (f[2] == 0u64) & (f[1] == 0u64))
+}
+
+law x25519_fold_bound(r0: U64, r1: U64, r2: U64, r3: U64, c: U64):
+  (c >= 0x0400000000000000u64) | foldBounded(r0, r1, r2, r3, c)
+  proof by
+    simp
+    bv
+
+// feCanon gives a representative below p = 2^255 - 19
+private fun canonBelowP(a0: U64, a1: U64, a2: U64, a3: U64): Secret<Bool> {
+  val r = feCanon([a0, a1, a2, a3])
+  val top = r[3] < 0x8000000000000000u64
+  val atP = (r[3] == 0x7FFFFFFFFFFFFFFFu64) & (r[2] == 0xFFFFFFFFFFFFFFFFu64) & (r[1] == 0xFFFFFFFFFFFFFFFFu64) &
+    (r[0] >= 0xFFFFFFFFFFFFFFEDu64)
+  top & !atP
+}
+
+law x25519_canon_below_p(a0: U64, a1: U64, a2: U64, a3: U64): canonBelowP(a0, a1, a2, a3)
+  proof by
+    simp
+    bv
+
+// feCanon leaves a canonical element as it is
+private fun canonFixes(a0: U64, a1: U64, a2: U64, a3: U64): Secret<Bool> {
+  val r = feCanon([a0, a1, a2, a3])
+  (r[0] == a0) & (r[1] == a1) & (r[2] == a2) & (r[3] == a3)
+}
+
+law x25519_canon_idempotent(a0: U64, a1: U64, a2: U64, a3: U64):
+  (a3 > 0x7FFFFFFFFFFFFFFFu64 || (a3 == 0x7FFFFFFFFFFFFFFFu64 && a2 == 0xFFFFFFFFFFFFFFFFu64 &&
+    a1 == 0xFFFFFFFFFFFFFFFFu64 && a0 >= 0xFFFFFFFFFFFFFFEDu64)) | canonFixes(a0, a1, a2, a3)
+  proof by
+    simp
+    bv
+
+// the signed 62-bit split that inversion starts from loses nothing
+private fun signed62Repacks(a0: U64, a1: U64, a2: U64, a3: U64): Secret<Bool> {
+  val r = signed62Secret([a0, a1, a2, a3])
+  ((r[0] | (r[1] << 62)).truncU64() == a0) & (((r[1] >> 2) | (r[2] << 60)).truncU64() == a1) &
+    (((r[2] >> 4) | (r[3] << 58)).truncU64() == a2) & (((r[3] >> 6) | (r[4] << 56)).truncU64() == a3)
+}
+
+law safegcd_split(a0: U64, a1: U64, a2: U64, a3: U64): signed62Repacks(a0, a1, a2, a3)
+  proof by
+    simp
+    bv
+
+// its branchless conditional negation
+law safegcd_mask_neg(x: I64, m: I64): ((x ^ (m >> 63)) -% (m >> 63)) == (if (m < 0i64) { 0i64 -% x } else { x })
+  proof by bv
+
+// the comb's signed radix-16 recoding: a digit plus carry less 16 times the carry out is in
+// [-8, 8), and the carry out is 0 or 1
+law comb_recode(d: U64, carry: U64):
+  !(d < 16u64 && carry < 2u64) ||
+    (((d +% carry +% 8u64) >> 4) < 2u64 && ((d +% carry) -% (((d +% carry +% 8u64) >> 4) << 4)) +% 8u64 < 16u64)
+  proof by bv
+
+// ---- AES (FIPS 197; aes.clvr) --------------------------------------------------------------------
+
+// GF(2^8) = GF(2)[x] / (x^8 + x^4 + x^3 + x + 1): times x, and a product by shift-and-add
+private fun gx(a: U64): U64 = ((a << 1) & 255u64) ^ (if ((a & 128u64) != 0u64) { 0x1Bu64 } else { 0u64 })
+private fun gbit(a: U64, b: U64, i: U64): U64 = a & (0u64 -% ((b >> i) & 1u64))
+private fun gmul(a: U64, b: U64): U64 {
+  val a1 = gx(a)
+  val a2 = gx(a1)
+  val a3 = gx(a2)
+  val a4 = gx(a3)
+  val a5 = gx(a4)
+  val a6 = gx(a5)
+  val a7 = gx(a6)
+  gbit(a, b, 0u64) ^ gbit(a1, b, 1u64) ^ gbit(a2, b, 2u64) ^ gbit(a3, b, 3u64)
+    ^ gbit(a4, b, 4u64) ^ gbit(a5, b, 5u64) ^ gbit(a6, b, 6u64) ^ gbit(a7, b, 7u64)
+}
+private fun rotl8(x: U64, k: U64): U64 = ((x << k) | (x >> (8u64 -% k))) & 255u64
+// the inverse of the S-box's affine map, without its constant 0x63
+private fun invAffine(y: U64): U64 = rotl8(y, 1u64) ^ rotl8(y, 3u64) ^ rotl8(y, 6u64)
+private fun sboxRight(a: U64, y: U64): Bool =
+  if (a == 0u64) { y == 0x63u64 } else { gmul(a, invAffine(y ^ 0x63u64)) == 1u64 }
+private fun byteOf(x: U64, k: U64): U64 = (x >> ((8u64 *% k) & 63u64)) & 255u64
+
+// SubWord of the key schedule is the `aesSubWord` intrinsic: the kernel evaluates its reference
+// body (that AESE computes the same is the compiler's tested assumption). Every byte value in every
+// lane maps to FIPS 197's S-box value: the inverse in GF(2^8) (0 for 0) once the affine map is undone.
+private fun sboxOk(lo: U64, hi: U64): Bool {
+  var ok = true
+  for (x in lo until hi) {
+    var w = 0u64
+    for (k in 0u64 until 4u64) { w = w | (((x +% 67u64 *% k) & 255u64) << ((8u64 *% k) & 63u64)) }
+    val y = aesSubWord(w.truncU32()).toU64()
+    for (k in 0u64 until 4u64) { if (!sboxRight((x +% 67u64 *% k) & 255u64, byteOf(y, k))) { ok = false } }
+  }
+  ok
+}
+law aes_sbox_0(): sboxOk(0u64, 64u64)
+  proof by decide
+law aes_sbox_1(): sboxOk(64u64, 128u64)
+  proof by decide
+law aes_sbox_2(): sboxOk(128u64, 192u64)
+  proof by decide
+law aes_sbox_3(): sboxOk(192u64, 256u64)
+  proof by decide
+
+// the key schedule's Rcon recurrence (rconNext) gives FIPS 197's ten constants, 1 .. 0x36
+private fun rconOk(): Bool {
+  var ok = true
+  var c = 1u32
+  var p = 1u64
+  for (r in 1u64 until 11u64) {
+    if (c.toU64() != p) { ok = false }
+    c = rconNext(c)
+    p = gx(p)
+  }
+  ok && p == 0x6Cu64
+}
+law aes_rcon_fips197(): rconOk()
+  proof by decide
