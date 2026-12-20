@@ -84,7 +84,7 @@ private fun schedule(s: &mut Side, stress: Bool): Bool {
       if (i == 1u64 && seq == 256u64) { s.stalled = true }
     } else if (seq < DUPLEX_BLOCKS) {
       if (i == 1u64 && s.stalled) { s.resumed = true }
-      pattern(mux.isClient, i, seq, block)
+      pattern(mux.isClient != 0u8, i, seq, block)
       s.end = yamuxSendData(mux, id, block, false, wire, s.end)
       if (lpIsErr(s.end)) { return false }
       s.sent[i] = seq + 1u64
@@ -120,7 +120,7 @@ private fun consume(s: &mut Side, n: U64): Bool {
       else { return false }
     } else if (ev.ftype == YAMUX_TYPE_WINDOW_UPDATE) {
       if (ev.flags == YAMUX_FLAG_RST) {
-        if (i != (if (s.mux.isClient) { 6u64 } else { 5u64 })) { return false }
+        if (i != (if (s.mux.isClient != 0u8) { 6u64 } else { 5u64 })) { return false }
         s.resetSeen = true
       }
     } else if (ev.ftype == YAMUX_TYPE_DATA && i >= 1u64 && i <= 4u64) {
@@ -130,7 +130,7 @@ private fun consume(s: &mut Side, n: U64): Bool {
         s.fins = s.fins + 1u64
       } else {
         if (seq >= DUPLEX_BLOCKS || ev.payloadLen != 1024u64) { return false }
-        pattern(!s.mux.isClient, i, seq, expected)
+        pattern(s.mux.isClient == 0u8, i, seq, expected)
         for (k in 0u64 until 1024u64) {
           if (s.rx[ev.payloadOff + k] != expected[k]) { return false }
         }

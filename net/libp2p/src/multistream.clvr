@@ -61,10 +61,10 @@ private fun msBytesEq(a: &Bytes, aOff: U64, aLen: U64, b: &Bytes, bOff: U64, bLe
 
 data MultistreamState(
   val role: U64,
-  val optimistic: Bool,
+  val optimistic: U8,
   val state: U64,
-  val headerSent: Bool,
-  val headerRecvd: Bool,
+  val headerSent: U8,
+  val headerRecvd: U8,
   val currentIdx: U64,
   val selectedIdx: U64,
   val attempts: U64,
@@ -77,7 +77,7 @@ data MultistreamState(
 
 fun msEmpty(role: U64, optimistic: Bool): MultistreamState =
   MultistreamState(
-    role, optimistic, MS_ST_HEADER, false, false,
+    role, lpFlag(optimistic), MS_ST_HEADER, 0u8, 0u8,
     0u64, 0xFFFF_FFFFu64, 0u64,
     0u64, 0u64, [0u8; 1024], [0u64; 16], [0u64; 16]
   )
@@ -145,17 +145,17 @@ private fun msEncodeLsReply(st: &MultistreamState, out: &mut Bytes, off: U64): U
 // Listener writes `/multistream/1.0.0\n` immediately (or can wait for dialer header).
 // Returns `nextOutOff` or `lpErr`.
 fun msStart(st: &mut MultistreamState, out: &mut Bytes, off: U64): U64 {
-  if (st.headerSent) { return off }
+  if (st.headerSent != 0u8) { return off }
   var p = msEncodeMsg(out, off, MS_HDR_PROTO)
   if (lpIsErr(p)) { return p }
   var nextState = st.state
-  if (st.role == MS_ROLE_DIALER && st.optimistic && st.protoCount > 0u64) {
+  if (st.role == MS_ROLE_DIALER && st.optimistic != 0u8 && st.protoCount > 0u64) {
     p = msEncodeProtoAt(st, 0u64, out, p)
     if (lpIsErr(p)) { return p }
     nextState = MS_ST_NEGOTIATING
   }
   st = MultistreamState(
-    st.role, st.optimistic, nextState, true, st.headerRecvd,
+    st.role, st.optimistic, nextState, 1u8, st.headerRecvd,
     st.currentIdx, st.selectedIdx, st.attempts,
     st.protoCount, st.protoBufLen, st.protoBuf, st.protoOff, st.protoLen
   )
@@ -197,10 +197,10 @@ fun msFeed(st: &mut MultistreamState, src: &Bytes, off: U64, out: &mut Bytes, ou
       st = cur
       return (lpErr(LP_E_FORMAT, sp), op)
     }
-    if (!cur.headerRecvd) {
+    if (cur.headerRecvd == 0u8) {
       if (!msBytesEq(src, moff, mlen, MS_HDR_PROTO, 0u64, 18u64)) {
         cur = MultistreamState(
-          cur.role, cur.optimistic, MS_ST_FAILED, cur.headerSent, false,
+          cur.role, cur.optimistic, MS_ST_FAILED, cur.headerSent, 0u8,
           cur.currentIdx, cur.selectedIdx, cur.attempts,
           cur.protoCount, cur.protoBufLen, cur.protoBuf, cur.protoOff, cur.protoLen
         )
@@ -208,14 +208,14 @@ fun msFeed(st: &mut MultistreamState, src: &Bytes, off: U64, out: &mut Bytes, ou
         return (lpErr(LP_E_PROTO, sp), op)
       }
       var hSent = cur.headerSent
-      if (!hSent) {
+      if (hSent == 0u8) {
         val op2 = msEncodeMsg(out, op, MS_HDR_PROTO)
         if (lpIsErr(op2)) { st = cur; return msWriteFailure(op2, off, sp, committed) }
         op = op2
-        hSent = true
+        hSent = 1u8
       }
       // Interactive dialer sends first proposal once header is acknowledged
-      if (cur.role == MS_ROLE_DIALER && !cur.optimistic) {
+      if (cur.role == MS_ROLE_DIALER && cur.optimistic == 0u8) {
         if (cur.protoCount == 0u64) {
           st = cur
           return (lpErr(LP_E_NA, sp), op)
@@ -225,7 +225,7 @@ fun msFeed(st: &mut MultistreamState, src: &Bytes, off: U64, out: &mut Bytes, ou
         op = op2
       }
       cur = MultistreamState(
-        cur.role, cur.optimistic, MS_ST_NEGOTIATING, hSent, true,
+        cur.role, cur.optimistic, MS_ST_NEGOTIATING, hSent, 1u8,
         cur.currentIdx, cur.selectedIdx, cur.attempts,
         cur.protoCount, cur.protoBufLen, cur.protoBuf, cur.protoOff, cur.protoLen
       )

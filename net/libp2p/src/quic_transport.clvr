@@ -346,13 +346,13 @@ fun libp2pCertVerify(certDer: &Bytes, outPeerId: &mut PeerId): U64 {
 // ---- QUIC-v1 Native Stream & Packet Transport Adapter (built on `quic` + `tls13`) -----------
 
 data QuicTransport(
-  val isClient: Bool,
+  val isClient: U8,
   val alg: U64,
   val dcidLen: U64,
   val scidLen: U64,
   val dcid: Array<U8, 20>,
   val scid: Array<U8, 20>,
-  val appKeysInstalled: Bool,
+  val appKeysInstalled: U8,
   val txInitPn: U64,
   val rxInitLargest: U64,
   val txAppPn: U64,
@@ -372,8 +372,8 @@ data QuicTransport(
 
 fun quicTransportEmpty(isClient: Bool): QuicTransport =
   QuicTransport(
-    isClient, ALG_CHACHA, 0u64, 0u64, [0u8; 20], [0u8; 20],
-    false, 0u64, NO_PN, 0u64, NO_PN,
+    lpFlag(isClient), ALG_CHACHA, 0u64, 0u64, [0u8; 20], [0u8; 20],
+    0u8, 0u64, NO_PN, 0u64, NO_PN,
     NO_PN, NO_PN, 0u64, 0u64, [NO_PN; 64],
     0u64, peerIdZero(),
     [0u64; 416], [0u64; 416], [0u64; 416], [0u64; 416]
@@ -411,8 +411,8 @@ fun quicTransportInit(
   for (i in 0u64 until dcid.len) { if (i < 20u64) { db[i] = dcid[i] } }
   for (i in 0u64 until scid.len) { if (i < 20u64) { sb[i] = scid[i] } }
   qt = QuicTransport(
-    isClient, appAlg, dcid.len, scid.len, db, sb,
-    false, 0u64, NO_PN, 0u64, NO_PN,
+    lpFlag(isClient), appAlg, dcid.len, scid.len, db, sb,
+    0u8, 0u64, NO_PN, 0u64, NO_PN,
     NO_PN, NO_PN, 0u64, 0u64, [NO_PN; 64],
     0u64, peerIdZero(),
     txKs, rxKs, [0u64; 416], [0u64; 416]
@@ -436,7 +436,7 @@ fun quicTransportInstallAppKeys(
       quic_keys_install(rxKs, qt.alg, rxSecret) >= QUIC_ERR) {
     return lpErr(LP_E_PROTO, 2u64)
   }
-  qt.appKeysInstalled = true
+  qt.appKeysInstalled = 1u8
   qt.remotePeer = peer
   qt.appTxKs = txKs
   qt.appRxKs = rxKs
@@ -458,11 +458,11 @@ fun quicTransportGrantBidi(qt: &mut QuicTransport, limit: U64): U64 {
 }
 
 fun quicTransportOpenStream(qt: &mut QuicTransport): U64 {
-  if (!qt.appKeysInstalled) { return lpErr(LP_E_ARG, 0u64) }
+  if (qt.appKeysInstalled == 0u8) { return lpErr(LP_E_ARG, 0u64) }
   if (qt.openedBidi >= qt.peerBidiLimit) { return lpErr(LP_E_FLOW, qt.openedBidi) }
   for (i in 0u64 until QUIC_MAX_STREAMS) {
     if (qt.localStreams[i] == NO_PN) {
-      val sid = qt.openedBidi *% 4u64 +% (if (qt.isClient) { 0u64 } else { 1u64 })
+      val sid = qt.openedBidi *% 4u64 +% (if (qt.isClient != 0u8) { 0u64 } else { 1u64 })
       qt.localStreams[i] = sid
       qt.openedBidi = qt.openedBidi +% 1u64
       qt.activeStreams = qt.activeStreams +% 1u64
@@ -545,9 +545,9 @@ fun quicTransportSendStreamPacket(
   fin: Bool,
   outPkt: &mut Bytes
 ): U64 {
-  if (!qt.appKeysInstalled) { return lpErr(LP_E_ARG, 0u64) }
+  if (qt.appKeysInstalled == 0u8) { return lpErr(LP_E_ARG, 0u64) }
   if (streamId >= (1u64 << 62) || (streamId & 2u64) != 0u64) { return lpErr(LP_E_ARG, streamId) }
-  if (((streamId & 1u64) == 0u64) == qt.isClient) {
+  if (((streamId & 1u64) == 0u64) == (qt.isClient != 0u8)) {
     var open = false
     for (i in 0u64 until QUIC_MAX_STREAMS) {
       if (qt.localStreams[i] == streamId) { open = true; break }
@@ -601,7 +601,7 @@ fun quicTransportRecvPacket(
   if (pktEnd > pkt.len) { return lpErr(LP_E_TRUNCATED, pktEnd) }
 
   if (pt != PT_INITIAL && pt != PT_1RTT) { return lpErr(LP_E_PROTO, pt) }
-  if (pt == PT_1RTT && !qt.appKeysInstalled) { return lpErr(LP_E_ARG, 1u64) }
+  if (pt == PT_1RTT && qt.appKeysInstalled == 0u8) { return lpErr(LP_E_ARG, 1u64) }
   // Header removal mutates its input. Keep the caller's datagram retryable.
   if (pktEnd > QUIC_MAX_PKT_LEN) { return lpErr(LP_E_LIMIT, pktEnd) }
   var wire: Array<U8, 1472> = [0u8; 1472]

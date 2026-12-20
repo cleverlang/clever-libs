@@ -46,7 +46,7 @@ private const NOISE_SIG_PREFIX: Array<U8, 24> = [
 data NoiseState(
   val role: U64,
   val phase: U64,
-  val hasKey: Bool,
+  val hasKey: U8,
   val hsNonce: U64,
   val txNonce: U64,
   val rxNonce: U64,
@@ -68,7 +68,7 @@ data NoiseState(
 
 fun noiseEmpty(): NoiseState =
   NoiseState(
-    NOISE_ROLE_INITIATOR, NOISE_PH_INIT, false, 0u64, 0u64, 0u64,
+    NOISE_ROLE_INITIATOR, NOISE_PH_INIT, 0u8, 0u64, 0u64, 0u64,
     [0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32],
     [0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32],
     [0u8; 32], [0u8; 32], peerIdZero()
@@ -261,7 +261,7 @@ fun noiseInit(
   }
   val startPhase = if (role == NOISE_ROLE_INITIATOR) { NOISE_PH_MSG1 } else { NOISE_PH_MSG1 }
   st = NoiseState(
-    role, startPhase, false, 0u64, 0u64, 0u64,
+    role, startPhase, 0u8, 0u64, 0u64, 0u64,
     h, ck, [0u8; 32], [0u8; 32], [0u8; 32],
     idS, idPub, sP, sPub, eP, ePub,
     [0u8; 32], [0u8; 32], peerIdZero()
@@ -346,7 +346,7 @@ fun noiseWriteMessage(st: &mut NoiseState, out: &mut Bytes, off: U64): U64 {
   var h = st.h
   var ck = st.ck
   var k = st.k
-  var hasKey = st.hasKey
+  var hasKey = st.hasKey != 0u8
   var n = st.hsNonce
   var txKey = st.txKey
   var rxKey = st.rxKey
@@ -362,7 +362,7 @@ fun noiseWriteMessage(st: &mut NoiseState, out: &mut Bytes, off: U64): U64 {
     val p1 = encryptAndHash(k, hasKey, n, h, empty, out, p0 + 32u64)
     if (lpIsErr(p1)) { return p1 }
     st = NoiseState(
-      st.role, NOISE_PH_MSG2, hasKey, n, 0u64, 0u64,
+      st.role, NOISE_PH_MSG2, lpFlag(hasKey), n, 0u64, 0u64,
       h, ck, k, txKey, rxKey,
       st.idSeed, st.idPub, st.sPriv, st.sPub, st.ePriv, st.ePub,
       st.rsPub, st.rePub, st.remotePeer
@@ -403,7 +403,7 @@ fun noiseWriteMessage(st: &mut NoiseState, out: &mut Bytes, off: U64): U64 {
     val p2 = encryptAndHash(k, hasKey, n, h, payload.sub(0u64, payLen), out, p1)
     if (lpIsErr(p2)) { return p2 }
     st = NoiseState(
-      st.role, NOISE_PH_MSG3, hasKey, n, 0u64, 0u64,
+      st.role, NOISE_PH_MSG3, lpFlag(hasKey), n, 0u64, 0u64,
       h, ck, k, txKey, rxKey,
       st.idSeed, st.idPub, st.sPriv, st.sPub, st.ePriv, st.ePub,
       st.rsPub, st.rePub, st.remotePeer
@@ -440,7 +440,7 @@ fun noiseWriteMessage(st: &mut NoiseState, out: &mut Bytes, off: U64): U64 {
     noiseHkdf2(ck, emptySec.sub(0u64, 0u64), kOut1, kOut2)
     val zero32: Array<Secret<U8>, 32> = [0u8; 32]
     st = NoiseState(
-      st.role, NOISE_PH_TRANSPORT, true, 0u64, 0u64, 0u64,
+      st.role, NOISE_PH_TRANSPORT, 1u8, 0u64, 0u64, 0u64,
       h, zero32, zero32, kOut1, kOut2,
       st.idSeed, st.idPub, st.sPriv, st.sPub, zero32, st.ePub,
       st.rsPub, st.rePub, st.remotePeer
@@ -462,7 +462,7 @@ fun noiseReadMessage(st: &mut NoiseState, src: &Bytes, off: U64): U64 {
   var h = st.h
   var ck = st.ck
   var k = st.k
-  var hasKey = st.hasKey
+  var hasKey = st.hasKey != 0u8
   var n = st.hsNonce
   var rePub = st.rePub
   var rsPub = st.rsPub
@@ -477,7 +477,7 @@ fun noiseReadMessage(st: &mut NoiseState, src: &Bytes, off: U64): U64 {
     val pr = decryptAndHash(k, hasKey, n, h, src.sub(bodyOff + 32u64, msgLen - 32u64), payBuf)
     if (lpIsErr(pr)) { return pr }
     st = NoiseState(
-      st.role, NOISE_PH_MSG2, hasKey, n, 0u64, 0u64,
+      st.role, NOISE_PH_MSG2, lpFlag(hasKey), n, 0u64, 0u64,
       h, ck, k, st.txKey, st.rxKey,
       st.idSeed, st.idPub, st.sPriv, st.sPub, st.ePriv, st.ePub,
       rsPub, rePub, remotePeer
@@ -517,7 +517,7 @@ fun noiseReadMessage(st: &mut NoiseState, src: &Bytes, off: U64): U64 {
     val vr = noiseVerifyPayload(payBuf.sub(0u64, payLen), rsPub, remotePeer)
     if (lpIsErr(vr)) { return vr }
     st = NoiseState(
-      st.role, NOISE_PH_MSG3, hasKey, n, 0u64, 0u64,
+      st.role, NOISE_PH_MSG3, lpFlag(hasKey), n, 0u64, 0u64,
       h, ck, k, st.txKey, st.rxKey,
       st.idSeed, st.idPub, st.sPriv, st.sPub, st.ePriv, st.ePub,
       rsPub, rePub, remotePeer
@@ -554,7 +554,7 @@ fun noiseReadMessage(st: &mut NoiseState, src: &Bytes, off: U64): U64 {
     noiseHkdf2(ck, emptySec.sub(0u64, 0u64), kOut1, kOut2)
     val zero32: Array<Secret<U8>, 32> = [0u8; 32]
     st = NoiseState(
-      st.role, NOISE_PH_TRANSPORT, true, 0u64, 0u64, 0u64,
+      st.role, NOISE_PH_TRANSPORT, 1u8, 0u64, 0u64, 0u64,
       h, zero32, zero32, kOut2, kOut1,
       st.idSeed, st.idPub, st.sPriv, st.sPub, zero32, st.ePub,
       rsPub, rePub, remotePeer

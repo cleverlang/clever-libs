@@ -23,6 +23,10 @@ const LP_E_NA: U64        = 10u64  // multistream-select protocol not supported 
 const LP_E_CLOSED: U64    = 11u64  // stream or session closed / reset / GoAway
 const LP_E_AGAIN: U64     = 12u64  // need more input bytes (incomplete frame)
 
+// Byte flags keep foreign-owned state valid for every input bit pattern.
+// Use Bool inside the protocol logic and store canonical 0/1 on writes.
+inline fun lpFlag(value: Bool): U8 = if (value) { 1u8 } else { 0u8 }
+
 inline fun lpErr(code: U64, detail: U64): U64 =
   LP_ERR_BIT | ((code & 0x7FFFu64) << 48) | (detail & LP_POS_MASK)
 

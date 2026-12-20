@@ -107,12 +107,12 @@ fun yamuxWindowConsumeOk(cur: U64, len: U64): Bool =
 // ---- Yamux Session State Machine ------------------------------------------------------------
 
 data YamuxSession(
-  val isClient: Bool,
-  val goAwaySent: Bool,
-  val goAwayRecvd: Bool,
+  val isClient: U8,
+  val goAwaySent: U8,
+  val goAwayRecvd: U8,
   val localGoAwayCode: U32,
   val remoteGoAwayCode: U32,
-  val ackPending: Array<Bool, 64>,
+  val ackPending: Array<U8, 64>,
   val nextStreamId: U32,
   val activeStreams: U64,
   val streamIds: Array<U32, 64>,
@@ -123,7 +123,7 @@ data YamuxSession(
 
 fun yamuxEmpty(isClient: Bool): YamuxSession =
   YamuxSession(
-    isClient, false, false, 0u32, 0u32, [false; 64],
+    lpFlag(isClient), 0u8, 0u8, 0u32, 0u32, [0u8; 64],
     if (isClient) { 1u32 } else { 2u32 },
     0u64,
     [0u32; 64], [0u8; 64], [0u64; 64], [0u64; 64]
@@ -162,7 +162,7 @@ fun yamuxStreamRecvWindow(sess: &YamuxSession, streamId: U32): U64 {
 // Open a new outbound stream (client: odd, server: even). Emits a 12-byte WindowUpdate(SYN, 0) frame.
 // Returns `(streamId_or_err, nextOutOff)`.
 fun yamuxOpenStream(sess: &mut YamuxSession, out: &mut Bytes, off: U64): (U64, U64) {
-  if (sess.goAwaySent || sess.goAwayRecvd) { return (lpErr(LP_E_CLOSED, 0u64), off) }
+  if (sess.goAwaySent != 0u8 || sess.goAwayRecvd != 0u8) { return (lpErr(LP_E_CLOSED, 0u64), off) }
   if (sess.nextStreamId >= 0xFFFF_FFFEu32) { return (lpErr(LP_E_LIMIT, 0u64), off) }
   val slot = yamuxFindFreeSlot(sess)
   if (slot >= YAMUX_MAX_STREAMS) { return (lpErr(LP_E_LIMIT, sess.activeStreams), off) }
@@ -170,7 +170,7 @@ fun yamuxOpenStream(sess: &mut YamuxSession, out: &mut Bytes, off: U64): (U64, U
   val hdr = YamuxHeader(YAMUX_VERSION, YAMUX_TYPE_WINDOW_UPDATE, YAMUX_FLAG_SYN, sid, 0u32)
   val nextOff = yamuxEncodeHeader(out, off, hdr)
   if (lpIsErr(nextOff)) { return (nextOff, off) }
-  sess.ackPending[slot] = false
+  sess.ackPending[slot] = 0u8
   sess.streamIds[slot] = sid
   sess.streamStates[slot] = YST_SYN_SENT
   sess.sendWins[slot] = YAMUX_INIT_WINDOW
@@ -191,7 +191,7 @@ fun yamuxSendData(sess: &mut YamuxSession, streamId: U32, payload: &Bytes, fin: 
   if (!yamuxWindowConsumeOk(sess.sendWins[slot], payload.len)) { return lpErr(LP_E_FLOW, payload.len) }
   var flags = 0u16
   var nextSt = st
-  if (sess.ackPending[slot]) {
+  if (sess.ackPending[slot] != 0u8) {
     flags = YAMUX_FLAG_ACK
     if (st == YST_SYN_RECV) { nextSt = YST_OPEN }
   }
@@ -206,7 +206,7 @@ fun yamuxSendData(sess: &mut YamuxSession, streamId: U32, payload: &Bytes, fin: 
   if (lpIsErr(p1)) { return p1 }
   if (p1 > out.len || payload.len > out.len - p1) { return lpErr(LP_E_SPACE, off) }
   if (payload.len > 0u64) { out.sub(p1, payload.len).copyFrom(payload) }
-  sess.ackPending[slot] = false
+  sess.ackPending[slot] = 0u8
   sess.sendWins[slot] = sess.sendWins[slot] -% payload.len
   if (nextSt == YST_CLOSED) {
     sess.streamStates[slot] = YST_FREE
@@ -224,7 +224,7 @@ fun yamuxSendWindowUpdate(sess: &mut YamuxSession, streamId: U32, delta: U64, ou
   if (!yamuxWindowAddOk(sess.recvWins[slot], delta)) { return lpErr(LP_E_FLOW, delta) }
   var flags = 0u16
   var nextSt = sess.streamStates[slot]
-  if (sess.ackPending[slot]) {
+  if (sess.ackPending[slot] != 0u8) {
     flags = YAMUX_FLAG_ACK
     if (nextSt == YST_SYN_RECV) { nextSt = YST_OPEN }
   }
@@ -232,7 +232,7 @@ fun yamuxSendWindowUpdate(sess: &mut YamuxSession, streamId: U32, delta: U64, ou
   val nextOff = yamuxEncodeHeader(out, off, hdr)
   if (lpIsErr(nextOff)) { return nextOff }
   sess.streamStates[slot] = nextSt
-  sess.ackPending[slot] = false
+  sess.ackPending[slot] = 0u8
   sess.recvWins[slot] = sess.recvWins[slot] +% delta
   nextOff
 }
@@ -251,7 +251,7 @@ fun yamuxSendRst(sess: &mut YamuxSession, streamId: U32, out: &mut Bytes, off: U
   val hdr = YamuxHeader(YAMUX_VERSION, YAMUX_TYPE_WINDOW_UPDATE, YAMUX_FLAG_RST, streamId, 0u32)
   val nextOff = yamuxEncodeHeader(out, off, hdr)
   if (lpIsErr(nextOff)) { return nextOff }
-  sess.ackPending[slot] = false
+  sess.ackPending[slot] = 0u8
   sess.streamStates[slot] = YST_FREE
   if (sess.activeStreams > 0u64) { sess.activeStreams = sess.activeStreams -% 1u64 }
   nextOff
@@ -267,7 +267,7 @@ fun yamuxSendGoAway(sess: &mut YamuxSession, code: U32, out: &mut Bytes, off: U6
   val hdr = YamuxHeader(YAMUX_VERSION, YAMUX_TYPE_GO_AWAY, 0u16, 0u32, code)
   val nextOff = yamuxEncodeHeader(out, off, hdr)
   if (lpIsErr(nextOff)) { return nextOff }
-  sess.goAwaySent = true
+  sess.goAwaySent = 1u8
   sess.localGoAwayCode = code
   nextOff
 }
@@ -291,7 +291,7 @@ fun yamuxRecvFrame(sess: &mut YamuxSession, src: &Bytes, off: U64, ev: &mut Yamu
   }
   if (h.ftype == YAMUX_TYPE_GO_AWAY) {
     if (h.streamId != 0u32) { return lpErr(LP_E_PROTO, off) }
-    sess.goAwayRecvd = true
+    sess.goAwayRecvd = 1u8
     sess.remoteGoAwayCode = h.length
     ev = YamuxEvent(h.ftype, h.flags, 0u32, h.length, 0u64, 0u64)
     return p1
@@ -314,7 +314,7 @@ fun yamuxRecvFrame(sess: &mut YamuxSession, src: &Bytes, off: U64, ev: &mut Yamu
 
   // Handle SYN (remote opening a new stream)
   if ((h.flags & YAMUX_FLAG_SYN) != 0u16) {
-    if (!yamuxRemoteSynParityOk(sess.isClient, h.streamId)) { return lpErr(LP_E_PROTO, off) }
+    if (!yamuxRemoteSynParityOk(sess.isClient != 0u8, h.streamId)) { return lpErr(LP_E_PROTO, off) }
     if (slot < YAMUX_MAX_STREAMS) { return lpErr(LP_E_PROTO, off) } // duplicate SYN
     slot = yamuxFindFreeSlot(sess)
     if (slot >= YAMUX_MAX_STREAMS) { return lpErr(LP_E_LIMIT, active) }
@@ -357,7 +357,7 @@ fun yamuxRecvFrame(sess: &mut YamuxSession, src: &Bytes, off: U64, ev: &mut Yamu
     sws[slot] = sws[slot] +% delta
   }
 
-  if ((h.flags & YAMUX_FLAG_SYN) != 0u16) { sess.ackPending[slot] = true }
+  if ((h.flags & YAMUX_FLAG_SYN) != 0u16) { sess.ackPending[slot] = 1u8 }
 
   // Handle FIN / RST
   if ((h.flags & YAMUX_FLAG_RST) != 0u16) {
@@ -372,7 +372,7 @@ fun yamuxRecvFrame(sess: &mut YamuxSession, src: &Bytes, off: U64, ev: &mut Yamu
     }
   }
 
-  if (sts[slot] == YST_FREE) { sess.ackPending[slot] = false }
+  if (sts[slot] == YST_FREE) { sess.ackPending[slot] = 0u8 }
   sess.activeStreams = active
   sess.streamIds = ids
   sess.streamStates = sts

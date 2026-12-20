@@ -309,7 +309,7 @@ private fun handshakePacket(net: &mut Net, clk: &mut Clock, path: &Path, tx: &Qu
                             remote: &Array<Secret<U8>, 3072>): Buf<U8> {
   var tk: Array<Secret<U64>, 416> = [0u64; 416]
   var rk: Array<Secret<U64>, 416> = [0u64; 416]
-  val base = if (tx.isClient) { KS_C_HS } else { KS_S_HS }
+  val base = if (tx.isClient != 0u8) { KS_C_HS } else { KS_S_HS }
   val send = traffic(local, base)
   val recv = traffic(remote, base)
   if (quic_keys_install(tk, ALG_CHACHA, send) >= QUIC_ERR ||
@@ -334,7 +334,7 @@ private fun handshakeAck(net: &mut Net, clk: &mut Clock, path: &Path, tx: &QuicT
                          local: &Array<Secret<U8>, 3072>, remote: &Array<Secret<U8>, 3072>): Bool {
   var tk: Array<Secret<U64>, 416> = [0u64; 416]
   var rk: Array<Secret<U64>, 416> = [0u64; 416]
-  val base = if (tx.isClient) { KS_C_HS } else { KS_S_HS }
+  val base = if (tx.isClient != 0u8) { KS_C_HS } else { KS_S_HS }
   val send = traffic(local, base)
   val recv = traffic(remote, base)
   if (quic_keys_install(tk, ALG_CHACHA, send) >= QUIC_ERR ||
