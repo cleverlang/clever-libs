@@ -157,30 +157,27 @@ const PERIOD_NEXT: Array<U8, 128> = [
   2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3]
 
 // Copies len bytes from distance dist (1 <= dist <= op) to dst[op..] (op + len <= dst.len).
-// With 32 bytes of room past the copy it moves 16 bytes a step (from a 16-byte pattern of
-// the period when dist < 16) and may write up to 31 bytes past its end, which later output
-// overwrites; without, a byte at a time.
+// Distance one repeats a single byte. Otherwise, 15 spare bytes let us round the
+// copy up to a whole 16-byte or 8-byte step. Later output overwrites any excess.
+// With less room, copy exactly len bytes in order so overlapping matches work.
 fun copyMatch(dst: &mut Bytes, op: U64, dist: U64, len: U64) {
   if (dist == 0u64 || dist > op || op > dst.len || len > dst.len - op) { return }
   val s = op - dist
-  if (dst.len - op - len >= 32u64) {
+  if (dist == 1u64) {
+    val byte = dst[s]
+    dst.sub(op, len).fill(byte)
+  } else if (dst.len - op - len >= 15u64) {
     val n = (len + 15u64) >> 4
     if (dist >= 16u64) {
       for (j in 0u64 until n) {
         val at = op + j * 16u64
-        if (at <= dst.len && dst.len - at >= 16u64) { Vec<U8, 16>.loadLe(dst, s + j * 16u64).storeLe(dst, at) }
-      }
-    } else if (dist == 1u64) {
-      val v = Vec<U8, 16>.splat(dst[s])
-      for (j in 0u64 until n) {
-        val at = op + j * 16u64
-        if (at <= dst.len && dst.len - at >= 16u64) { v.storeLe(dst, at) }
+        Vec<U8, 16>.loadLe(dst, s + j * 16u64).storeLe(dst, at)
       }
     } else if (dist >= 8u64) {
       val n8 = (len + 7u64) >> 3
       for (j in 0u64 until n8) {
         val at = op + j * 8u64
-        if (at <= dst.len && dst.len - at >= 8u64) { dst.storeLe64(at, dst.loadLe64(s + j * 8u64)) }
+        dst.storeLe64(at, dst.loadLe64(s + j * 8u64))
       }
     } else {
       val p = dist & 7u64
@@ -188,14 +185,13 @@ fun copyMatch(dst: &mut Bytes, op: U64, dist: U64, len: U64) {
       val next = Vec<U8, 16>.loadLe(PERIOD_NEXT, p * 16u64)
       for (j in 0u64 until n) {
         val at = op + j * 16u64
-        if (at <= dst.len && dst.len - at >= 16u64) { v.storeLe(dst, at) }
+        v.storeLe(dst, at)
         v = lookup16(v, next)
       }
     }
   } else {
     for (j in 0u64 until len) {
-      val at = op + j
-      if (at < dst.len) { dst[at] = dst[s + j] }
+      dst[op + j] = dst[s + j]
     }
   }
 }
