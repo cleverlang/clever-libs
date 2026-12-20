@@ -1,0 +1,205 @@
+package jpeg
+
+// Sequential (baseline and extended) scan decoding, F.2.2: one MCU row at a time, each
+// block decoded into a local 64-word block with its coefficients already multiplied by
+// their quantizers, then transformed straight into its component's strip.
+//
+// The decoder's state between MCU rows is an Array<U64, 16>:
+const ST_BB: U64 = 0u64         // the bit reader (bits.clvr)
+const ST_NB: U64 = 1u64
+const ST_IP: U64 = 2u64
+const ST_OVER: U64 = 3u64
+const ST_PRED: U64 = 4u64       // DC predictors of scan components 0..2 (4, 5, 6)
+const ST_RLEFT: U64 = 7u64      // MCUs before the next restart marker
+const ST_RNEXT: U64 = 8u64      // the next restart marker's number, 0..7
+const ST_EOBRUN: U64 = 9u64     // progressive: blocks left in an EOB run
+
+// The MCU's blocks, for the row decoder: 6 slots a block, at most 10 blocks.
+const BD_COMP: U64 = 0u64       // scan component index (its predictor)
+const BD_DC: U64 = 1u64         // its DC table (htIndex)
+const BD_AC: U64 = 2u64         // its AC table
+const BD_Q: U64 = 3u64          // its component, for the quantizers
+const BD_OFF: U64 = 4u64        // where the block's samples go for the row's first MCU
+const BD_STEP: U64 = 5u64       // and how far that moves per MCU; 0 with BD_OFF 0: not wanted
+
+// Quantizer k (zig-zag) of slot qc of W_QZ: components 0..2, and slot 3, which holds ones.
+inline fun quantZ(ws: &Bytes, qc: U64, k: U64): U64 =
+  if (ws.len >= W_FIXED) { ws.loadLe16(W_QZ + ((qc & 3u64) << 7) + ((k & 63u64) << 1)).toU64() } else { 1u64 }
+
+// A restart marker at the reader's position (B.2.1, F.2.2.5): the interval's data must be
+// used up to its last byte and RSTn with the expected n must follow (0xFF fill bytes may
+// precede it). Resets the reader. 0 or an error.
+fun takeRestart(src: &Bytes, st: &mut Array<U64, 16>): U64 {
+  val nb = st[ST_NB]
+  val over = st[ST_OVER]
+  var ip = st[ST_IP]
+  if (pastEnd(nb, over)) { return ERR_DATA_END }
+  if (leftover(nb, over) >= 8u64) { return ERR_EXTRA_DATA }
+  val n = src.len
+  for (f in 0u64 until n) {
+    if (ip < n && n - ip >= 3u64 && u8At(src, ip) == 0xFFu64 && u8At(src, ip +% 1u64) == 0xFFu64) { ip = ip + 1u64 } else { break }
+  }
+  if (ip > n || n - ip < 2u64 || u8At(src, ip) != 0xFFu64) { return ERR_RESTART }
+  if (u8At(src, ip +% 1u64) != 0xD0u64 + (st[ST_RNEXT] & 7u64)) { return ERR_RESTART }
+  st[ST_BB] = 0u64
+  st[ST_NB] = 0u64
+  st[ST_IP] = ip +% 2u64
+  st[ST_OVER] = 0u64
+  st[ST_PRED] = 0u64
+  st[ST_PRED + 1u64] = 0u64
+  st[ST_PRED + 2u64] = 0u64
+  st[ST_EOBRUN] = 0u64
+  st[ST_RNEXT] = (st[ST_RNEXT] +% 1u64) & 7u64
+  0u64
+}
+
+// The end of a scan's data: used up to its last byte, and a marker next. Leaves the
+// position of that marker's 0xFF in st[ST_IP]. 0 or an error.
+fun endScan(src: &Bytes, st: &mut Array<U64, 16>): U64 {
+  val nb = st[ST_NB]
+  val over = st[ST_OVER]
+  val ip = st[ST_IP]
+  if (st[ST_EOBRUN] != 0u64) { return ERR_RUN }
+  if (pastEnd(nb, over)) { return ERR_DATA_END }
+  if (leftover(nb, over) >= 8u64) { return ERR_EXTRA_DATA }
+  if (ip >= src.len) { return ERR_TRUNCATED }
+  if (u8At(src, ip) != 0xFFu64) { return ERR_EXTRA_DATA }
+  0u64
+}
+
+// One block: the DC difference and the AC coefficients, dequantized into blk (which holds
+// zeros). The zig-zag index of the last coefficient stored (0 for a DC-only block), or
+// 0x100 + an error code.
+inline fun decodeBlock(src: &Bytes, ws: &Bytes, dcb: U64, acb: U64, qb: U64, bb: &mut U64, nb: &mut U64, ip: &mut U64,
+    over: &mut U64, pred: &mut U64, blk: &mut Array<U16, 64>): U64 {
+  val end = src.len
+  // DC: a category s and s more bits (F.2.2.1)
+  refill(src, end, bb, nb, ip, over)
+  var e = htEntry(ws, dcb, bb >> 54)
+  if ((e & E_SPECIAL) != 0u32) {
+    val (sym, l) = longCode(ws, dcb, bb)
+    if (l == 0u64) { return 0x100u64 + ERR_HUFF_CODE }
+    e = ((l +% (sym & 15u64)) | ((sym & 15u64) << 8)).truncU32()
+  }
+  val t0 = (e & 63u32).toU64()
+  val s0 = ((e >> 8) & 15u32).toU64()
+  val diff = (e >> 16).toU64() +% extendTop(bb << ((t0 -% s0) & 63u64), s0)
+  bb = bb << t0
+  nb = nb -% t0
+  pred = (pred +% diff) & 0xFFFFu64
+  blk[0] = (pred *% quantZ(ws, qb, 0u64)).truncU16()
+  // AC: run/size symbols until EOB or coefficient 63 (F.2.2.2)
+  var k = 1u64
+  var last = 0u64
+  for (it in 0u64 until 63u64) {
+    if (k > 63u64) { break }
+    refill(src, end, bb, nb, ip, over)
+    var f = htEntry(ws, acb, bb >> 54)
+    if ((f & E_SPECIAL) != 0u32) {
+      if ((f & 63u32) != 0u32) {
+        // EOB; the EOBn of progressive scans are no symbols here
+        if (((f >> 12) & 15u32) != 0u32) { return 0x100u64 + ERR_HUFF_CODE }
+        val le = (f & 63u32).toU64()
+        bb = bb << le
+        nb = nb -% le
+        break
+      }
+      val (sym, l) = longCode(ws, acb, bb)
+      if (l == 0u64) { return 0x100u64 + ERR_HUFF_CODE }
+      if ((sym & 15u64) == 0u64 && (sym >> 4) != 15u64) {
+        if (sym != 0u64) { return 0x100u64 + ERR_HUFF_CODE }
+        bb = bb << (l & 31u64)
+        nb = nb -% l
+        break
+      }
+      f = ((l +% (sym & 15u64)) | ((sym & 15u64) << 8) | (((sym >> 4) & 15u64) << 12)).truncU32()
+    }
+    val t1 = (f & 63u32).toU64()
+    val s1 = ((f >> 8) & 15u32).toU64()
+    val v = (f >> 16).toU64() +% extendTop(bb << ((t1 -% s1) & 63u64), s1)
+    bb = bb << t1
+    nb = nb -% t1
+    k = k + ((f >> 12) & 15u32).toU64()
+    if (k > 63u64) { return 0x100u64 + ERR_RUN }
+    blk[zigzag(k)] = (v *% quantZ(ws, qb, k)).truncU16()
+    last = k
+    k = k + 1u64
+  }
+  if (pastEnd(nb, over)) { return 0x100u64 + ERR_DATA_END }
+  last
+}
+
+inline fun clearBlock(blk: &mut Array<U16, 64>) {
+  val z = Vec<U16, 8>.splat(0u16)
+  z.store(blk, 0u64)
+  z.store(blk, 8u64)
+  z.store(blk, 16u64)
+  z.store(blk, 24u64)
+  z.store(blk, 32u64)
+  z.store(blk, 40u64)
+  z.store(blk, 48u64)
+  z.store(blk, 56u64)
+}
+
+// One MCU row of a sequential scan: `mcus` MCUs of `nblk` blocks described by bd, with the
+// restart interval ri, decoded and transformed into the strips. 0 or an error.
+fun seqRow(src: &Bytes, ws: &mut Bytes, bd: &Array<U64, 64>, nblk: U64, mcus: U64, ri: U64,
+    strides: &Array<U64, 4>, st: &mut Array<U64, 16>): U64 {
+  if (ws.len < W_FIXED || nblk > 10u64) { return ERR_WS_TOO_SMALL }
+  var blk = [0u16; 64]
+  var bb = st[ST_BB]
+  var nb = st[ST_NB]
+  var ip = st[ST_IP]
+  var over = st[ST_OVER]
+  var p0 = st[ST_PRED]
+  var p1 = st[ST_PRED + 1u64]
+  var p2 = st[ST_PRED + 2u64]
+  var rleft = st[ST_RLEFT]
+  for (x in 0u64 until mcus) {
+    if (ri != 0u64) {
+      if (rleft == 0u64) {
+        st[ST_BB] = bb
+        st[ST_NB] = nb
+        st[ST_IP] = ip
+        st[ST_OVER] = over
+        val r = takeRestart(src, st)
+        if (r != 0u64) { return r }
+        bb = 0u64
+        nb = 0u64
+        ip = st[ST_IP]
+        over = 0u64
+        p0 = 0u64
+        p1 = 0u64
+        p2 = 0u64
+        rleft = ri
+      }
+      rleft = rleft - 1u64
+    }
+    for (j in 0u64 until nblk) {
+      val c = bd[j * 6u64 + BD_COMP]
+      var pred = if (c == 0u64) { p0 } else if (c == 1u64) { p1 } else { p2 }
+      val r = decodeBlock(src, ws, bd[j * 6u64 + BD_DC], bd[j * 6u64 + BD_AC], bd[j * 6u64 + BD_Q], bb, nb, ip, over,
+                          pred, blk)
+      if (r >= 0x100u64) { return r - 0x100u64 }
+      if (c == 0u64) { p0 = pred } else if (c == 1u64) { p1 = pred } else { p2 = pred }
+      val step = bd[j * 6u64 + BD_STEP]
+      if (step != 0u64) {
+        val off = bd[j * 6u64 + BD_OFF] +% x *% step
+        val stride = strides[c & 3u64]
+        if (r == 0u64) { idctDc(ws, off, stride, blk[0].toU64()) }
+        else if (r <= SPARSE_LAST) { idctSparse(ws, off, stride, blk) }
+        else { idctFull(ws, off, stride, blk) }
+      }
+      if (r == 0u64) { blk[0] = 0u16 } else { clearBlock(blk) }
+    }
+  }
+  st[ST_BB] = bb
+  st[ST_NB] = nb
+  st[ST_IP] = ip
+  st[ST_OVER] = over
+  st[ST_PRED] = p0
+  st[ST_PRED + 1u64] = p1
+  st[ST_PRED + 2u64] = p2
+  st[ST_RLEFT] = rleft
+  0u64
+}

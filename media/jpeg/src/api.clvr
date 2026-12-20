@@ -1,0 +1,50 @@
+package jpeg
+
+@noabort(strict)
+export fun clever_jpeg_is_error(r: U64): Bool = isError(r)
+
+@noabort(strict)
+export fun clever_jpeg_error_code(r: U64): U64 = errorCode(r)
+
+// ---------------------------------------------------------------- decoding
+//
+//   clever_jpeg_info(src, info[64])         width, height, components, progressive, max h,
+//                                           max v, workspace size, YCbCr (LE U64s)
+//   clever_jpeg_decode_ws_size(src)         workspace bytes to decode src
+//   clever_jpeg_decode(dst, src, fmt, ws)   decode: bytes written (w * h * bpp), or an error
+//
+// fmt 0 (RGB): 3 bytes a pixel; fmt 1 (RGBA): 4, alpha 255; fmt 2 (GRAY): 1, the luminance.
+
+@noabort(strict)
+export fun clever_jpeg_info(src: &Bytes, info: &mut Bytes): U64 = jpegInfo(src, info)
+
+@noabort(strict)
+export fun clever_jpeg_decode_ws_size(src: &Bytes): U64 = decodeWsSize(src)
+
+@noabort(strict)
+export fun clever_jpeg_decode(dst: &mut Bytes, src: &Bytes, fmt: U32, ws: &mut Bytes): U64 =
+  decodeJpeg(dst, src, fmt.toU64(), ws)
+
+// ---------------------------------------------------------------- encoding
+//
+//   clever_jpeg_encode_ws_size(w, h, fmt, subsamp)     workspace bytes
+//   clever_jpeg_encode_bound(w, h, fmt, subsamp)       a destination size that always suffices
+//   clever_jpeg_encode(dst, px, w, h, fmt, quality, subsamp, restart, ws)
+//                                                      the file's size, or an error
+// px: w * h pixels in fmt (0 RGB, 1 RGBA with alpha ignored, 2 GRAY); quality 1..100;
+// subsamp 0 (4:4:4), 1 (4:2:2), 2 (4:2:0), ignored for GRAY; restart: MCUs between restart
+// markers, 0 for none. Baseline, Annex K Huffman tables, JFIF header: the bytes
+// libjpeg-turbo writes for the same input and settings.
+
+@noabort(strict)
+export fun clever_jpeg_encode_ws_size(width: U32, height: U32, fmt: U32, subsamp: U32): U64 =
+  encodeWsSize(width.toU64(), height.toU64(), fmt.toU64(), subsamp.toU64())
+
+@noabort(strict)
+export fun clever_jpeg_encode_bound(width: U32, height: U32, fmt: U32, subsamp: U32): U64 =
+  encodeBound(width.toU64(), height.toU64(), fmt.toU64(), subsamp.toU64())
+
+@noabort(strict)
+export fun clever_jpeg_encode(dst: &mut Bytes, pixels: &Bytes, width: U32, height: U32, fmt: U32, quality: U32,
+    subsamp: U32, restart: U32, ws: &mut Bytes): U64 =
+  encodeJpeg(dst, pixels, width.toU64(), height.toU64(), fmt.toU64(), quality.toU64(), subsamp.toU64(), restart.toU64(), ws)

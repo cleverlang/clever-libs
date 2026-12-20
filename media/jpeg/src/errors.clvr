@@ -1,0 +1,57 @@
+package jpeg
+
+// Results and errors. A function that can fail returns a U64 that is either a value or an
+// error code `e`, encoded as `0 - e`, so `isError(r)` is `r > 0 - ERR_MAX`. C callers test
+// results with `clever_jpeg_is_error` and read the code with `clever_jpeg_error_code` (the
+// table is in README.md and clever_jpeg.h). Internal functions return the bare code (0 for
+// success) and the exports wrap it with `perr`.
+
+// arguments and buffers
+const ERR_DST_TOO_SMALL: U64 = 1u64         // the output does not fit the destination
+const ERR_WS_TOO_SMALL: U64 = 2u64          // the workspace is smaller than its size function says
+const ERR_ARGUMENT: U64 = 3u64              // an argument out of range (format, quality, dimensions)
+
+// marker framing (ISO/IEC 10918-1 Annex B)
+const ERR_NO_SOI: U64 = 10u64               // the data does not start with SOI
+const ERR_TRUNCATED: U64 = 11u64            // the data ends inside a segment or before EOI
+const ERR_SEGMENT_LENGTH: U64 = 12u64       // a segment length below 2, past the data, or wrong for its marker
+const ERR_MARKER: U64 = 13u64               // bytes that are not a marker where one must be, or a marker out of place
+const ERR_DQT: U64 = 14u64                  // a quantization table with a bad precision, id, or a zero entry
+const ERR_DHT: U64 = 15u64                  // a Huffman table with a bad class or id, too many symbols, or an invalid code
+const ERR_SOF: U64 = 16u64                  // a frame header with invalid fields, or a second frame header
+const ERR_SOS: U64 = 17u64                  // a scan header with invalid fields or before the frame header
+const ERR_DRI: U64 = 18u64                  // a restart interval segment of the wrong length
+const ERR_NO_TABLE: U64 = 19u64             // a scan names a quantization or Huffman table that was not defined
+const ERR_PROGRESSION: U64 = 20u64          // scans out of order, repeated, or missing (G.1.1.1; sequential coverage)
+const ERR_UNSUPPORTED: U64 = 21u64          // arithmetic coding, lossless, hierarchical, 12-bit, CMYK, DNL
+const ERR_SAMPLING: U64 = 22u64             // sampling factors outside 1..4, not integral ratios, or an MCU above 10 blocks
+const ERR_TOO_LARGE: U64 = 23u64            // a dimension above 65500
+
+// entropy-coded data (Annex F, G)
+const ERR_HUFF_CODE: U64 = 30u64            // bits that are no codeword of the table
+const ERR_RUN: U64 = 31u64                  // a zero run or EOB run past the end of its block, band or scan
+const ERR_DATA_END: U64 = 32u64             // the entropy-coded data ends before the scan does
+const ERR_EXTRA_DATA: U64 = 33u64           // bytes after the end of the scan's data and before the next marker
+const ERR_RESTART: U64 = 34u64              // a restart marker missing, misplaced or out of sequence
+const ERR_REFINE: U64 = 35u64               // a refinement scan codes a new coefficient that is not +-1
+
+const ERR_MAX: U64 = 64u64
+
+// the result that reports error `code`
+inline fun perr(code: U64): U64 = 0u64 -% code
+
+inline fun isError(r: U64): Bool = r > 0u64 -% ERR_MAX
+
+// the code of an error result, 0 for a value
+fun errorCode(r: U64): U64 = if (isError(r)) { 0u64 -% r } else { 0u64 }
+
+law perr_is_error(code: U64): !(code >= 1u64 && code < ERR_MAX) || isError(perr(code))
+  proof by bv
+
+law error_code_roundtrip(code: U64): !(code >= 1u64 && code < ERR_MAX) || errorCode(perr(code)) == code
+  proof by bv
+
+// every size a function returns is below 2^40 (dimensions are at most 65500, at most 4
+// bytes a pixel, and workspaces are a small multiple of the image), so no size is an error
+law size_not_error(n: U64): !(n < 0x10000000000u64) || !isError(n)
+  proof by bv

@@ -1,0 +1,232 @@
+package jpeg
+
+// The encoder's entropy coder (F.1.2): a bit writer and the block coder of libjpeg's
+// jchuff.c with the Annex K tables.
+//
+// Writing is in two steps, so that a symbol costs no branch. The block coder appends bits
+// to a small buffer `tmp` without stuffing: `acc` holds the pending bits in its low `cnt`
+// bits (cnt < 8 between puts; the bits above them are stale), and each put stores the
+// pending bits left-justified as 8 big-endian bytes at tmp[tp..] and advances tp by the
+// whole bytes among them. After each MCU, `stuffCopy` moves the buffer to the output, 16
+// bytes a step, adding a zero after each 0xFF (a step without one is a vector copy). The
+// last, partial byte stays in acc for the next MCU; `flushBits` pads it with ones at the end
+// of the data or before a restart marker.
+
+const TMP_SIZE: U64 = 4104u64       // an MCU's bits unstuffed: at most 10 blocks of 216 bytes, and 8 of overrun
+
+inline fun outByte(dst: &mut Bytes, op: &mut U64, b: U64) {
+  val o = op
+  if (o < dst.len) { dst[o] = b.truncU8() }
+  op = o +% 1u64
+}
+
+// Appends the low n bits of `bits` (n <= 32; the bits above them are 0) to ws[E_TMP..].
+inline fun putBits(ws: &mut Bytes, tp: &mut U64, acc: &mut U64, cnt: &mut U64, bits: U64, n: U64) {
+  val a = (acc << (n & 63u64)) | bits
+  val c = (cnt & 7u64) + (n & 63u64)
+  val t = tp
+  if (ws.len >= E_FIXED) {
+    ws.storeBe64(E_TMP + (t & 4095u64), a << ((64u64 -% c) & 63u64))
+  }
+  tp = t +% (c >> 3)
+  cnt = c & 7u64
+  acc = a
+}
+
+// Appends two symbols (n1 <= 26, n2 <= 26, cnt < 8 => c <= 59 < 64) with a single store.
+inline fun putBits2(ws: &mut Bytes, tp: &mut U64, acc: &mut U64, cnt: &mut U64, b1: U64, n1: U64, b2: U64, n2: U64) {
+  val a1 = (acc << (n1 & 31u64)) | b1
+  val a2 = (a1 << (n2 & 31u64)) | b2
+  val c = (cnt & 7u64) + (n1 & 31u64) + (n2 & 31u64)
+  val t = tp
+  if (ws.len >= E_FIXED) {
+    ws.storeBe64(E_TMP + (t & 4095u64), a2 << ((64u64 -% c) & 63u64))
+  }
+  tp = t +% (c >> 3)
+  cnt = c & 7u64
+  acc = a2
+}
+
+// Branchless 8-byte stuffing: writes each byte b of little-endian word w and a speculative
+// zero byte via storeLe16, advancing op by 2 when b == 0xFF and by 1 otherwise.
+inline fun stuffWord8(dst: &mut Bytes, op: &mut U64, w: U64) {
+  if ((w & 0x8080808080808080u64 & ~(w +% 0x0101010101010101u64)) == 0u64) {
+    val o = op
+    if (o <= dst.len && dst.len - o >= 8u64) { dst.storeLe64(o, w) }
+    op = o +% 8u64
+  } else {
+    var o = op
+    var x = w
+    for (k in 0u64 until 8u64) {
+      val b = x & 255u64
+      if (o <= dst.len && dst.len - o >= 2u64) { dst.storeLe16(o, b.truncU16()) }
+      o = o +% 1u64 +% (if (b == 255u64) { 1u64 } else { 0u64 })
+      x = x >> 8
+    }
+    op = o
+  }
+}
+
+// ws[E_TMP .. E_TMP + n) to dst[op..] with a zero after each 0xFF: the position after it.
+// Pure 64-bit SWAR 8-byte loop (zero NEON-to-GPR crossing; half the 0xFF rate of 16-byte chunks).
+fun stuffCopy(dst: &mut Bytes, op0: U64, ws: &Bytes, n0: U64): U64 {
+  if (ws.len < E_FIXED) { return op0 }
+  val n = if (n0 > 4096u64) { 4096u64 } else { n0 }
+  var op = op0
+  var i = 0u64
+  while (i <= n && n - i >= 8u64 && i <= 4088u64 && op <= dst.len && dst.len - op >= 16u64) decreases (n - i) {
+    val w = ws.loadLe64(E_TMP + i)
+    stuffWord8(dst, op, w)
+    i = i + 8u64
+  }
+  for (j in i until n) {
+    val b = ws[E_TMP + (j & 4095u64)].toU64()
+    outByte(dst, op, b)
+    if (b == 255u64) { outByte(dst, op, 0u64) }
+  }
+  op
+}
+
+// Pads the pending bits (fewer than 8) with ones to a byte and writes it (F.1.2.3).
+fun flushBits(dst: &mut Bytes, op0: U64, acc: U64, cnt0: U64): U64 {
+  var op = op0
+  val c = cnt0 & 7u64
+  if (c != 0u64) {
+    val pad = 8u64 - c
+    val b = ((acc << pad) | ((1u64 << pad) - 1u64)) & 255u64
+    outByte(dst, op, b)
+    if (b == 255u64) { outByte(dst, op, 0u64) }
+  }
+  op
+}
+
+// Pre-shifted code of symbol sym in table t: (code << nb) | ((len + nb) << 26).
+inline fun encCode2(t: U64, sym: U64): U64 = ENC_HUFF2[(((t & 3u64) << 8) | (sym & 255u64)) & 1023u64].toU64()
+
+// The category of the 16-bit two's-complement value v (F.1.2.1.1: the bits of |v|) and
+// the bits that follow its code: v for v > 0, v - 1 for v < 0, in `category` bits.
+inline fun valueBits(v: U64): (U64, U64) {
+  val neg = (v >> 15) & 1u64
+  val a = if (neg != 0u64) { (0u64 -% v) & 0xFFFFu64 } else { v & 0xFFFFu64 }
+  val nb = (64u64 -% clz(a)) & 31u64
+  val bits = (v -% neg) & ((1u64 << nb) -% 1u64)
+  (nb, bits)
+}
+
+// The value bits are the specification's: for a category n value, v itself when positive
+// and v - 1 = v + 2^n - 1 (mod 2^n) when negative, which EXTEND maps back to v.
+law value_bits_roundtrip(v: U64, n: U64): !(n >= 1u64 && n <= 15u64 && v >= (1u64 << (n - 1u64)) && v < (1u64 << n)) ||
+    (extendSpec(v, n) == v && (extendSpec((0u64 -% v -% 1u64) & ((1u64 << n) - 1u64), n) == 0u64 -% v))
+  proof by bv
+
+// One block (dc signed 16-bit; ac nonzero AC zig-zag mask with bit 0 = 0; blk[kk] packed as
+// (nb << 12) | bits in zig-zag order) with DC table tdc and AC table tac.
+inline fun encodeBlock(ws: &mut Bytes, op: &mut U64, acc: &mut U64, cnt: &mut U64, blk: &Array<U16, 64>, dc: U64, ac: U64,
+    pred: &mut U64, tdc: U64, tac: U64) {
+  val (dn, dbits) = valueBits((dc -% pred) & 0xFFFFu64)
+  pred = dc
+  val de = encCode2(tdc, dn)
+  val d_bits = (de & 0x03FFFFFFu64) | dbits
+  val d_len = de >> 26
+  if (ac == 0u64) {
+    val eob = encCode2(tac, 0u64)
+    putBits2(ws, op, acc, cnt, d_bits, d_len, eob & 0x03FFFFFFu64, eob >> 26)
+  } else {
+    var m = ac
+    var last = 0u64
+    // Fuse DC + first AC coefficient when run < 16 (common case: saves one putBits store).
+    val k0 = ctz(m) & 63u64
+    val r0 = (k0 -% 1u64) & 63u64
+    if (r0 < 16u64) {
+      val w0 = blk[k0].toU64()
+      val e0 = encCode2(tac, (r0 << 4) | (w0 >> 12))
+      val b0 = (e0 & 0x03FFFFFFu64) | (w0 & 0xFFFu64)
+      val l0 = e0 >> 26
+      m = m & (m -% 1u64)
+      if (m == 0u64 && k0 != 63u64) {
+        // Single-AC block: fuse DC + AC0 + EOB (<= 22 + 26 + 4 = 52 bits; +7 = 59 < 64) in ONE store!
+        val eob = encCode2(tac, 0u64)
+        val el = eob >> 26
+        val b0e = (b0 << (el & 31u64)) | (eob & 0x03FFFFFFu64)
+        putBits2(ws, op, acc, cnt, d_bits, d_len, b0e, l0 +% el)
+        last = 63u64
+      } else {
+        putBits2(ws, op, acc, cnt, d_bits, d_len, b0, l0)
+        last = k0
+      }
+    } else {
+      putBits(ws, op, acc, cnt, d_bits, d_len)
+    }
+    val zrl = encCode2(tac, 0xF0u64)
+    val zrl_bits = zrl & 0x03FFFFFFu64
+    val zrl_len = zrl >> 26
+    for (it in 0u64 until 63u64) {
+      if (m == 0u64) { break }
+      val kk1 = ctz(m) & 63u64
+      val m1 = m & (m -% 1u64)
+      val r1 = (kk1 -% last -% 1u64) & 63u64
+      if (m1 != 0u64) {
+        val kk2 = ctz(m1) & 63u64
+        val r2 = (kk2 -% kk1 -% 1u64) & 63u64
+        if ((r1 | r2) < 16u64) {
+          val w1 = blk[kk1].toU64()
+          val w2 = blk[kk2].toU64()
+          val e1 = encCode2(tac, (r1 << 4) | (w1 >> 12))
+          val e2 = encCode2(tac, (r2 << 4) | (w2 >> 12))
+          putBits2(ws, op, acc, cnt,
+            (e1 & 0x03FFFFFFu64) | (w1 & 0xFFFu64), e1 >> 26,
+            (e2 & 0x03FFFFFFu64) | (w2 & 0xFFFu64), e2 >> 26)
+          m = m1 & (m1 -% 1u64)
+          last = kk2
+        } else {
+          m = m1
+          var run = r1
+          last = kk1
+          for (z in 0u64 until 3u64) {
+            if (run >= 16u64) {
+              putBits(ws, op, acc, cnt, zrl_bits, zrl_len)
+              run = run - 16u64
+            }
+          }
+          val w1 = blk[kk1].toU64()
+          val e1 = encCode2(tac, ((run & 15u64) << 4) | (w1 >> 12))
+          putBits(ws, op, acc, cnt, (e1 & 0x03FFFFFFu64) | (w1 & 0xFFFu64), e1 >> 26)
+        }
+      } else {
+        m = 0u64
+        if (r1 < 16u64 && kk1 != 63u64) {
+          val w1 = blk[kk1].toU64()
+          val e1 = encCode2(tac, (r1 << 4) | (w1 >> 12))
+          val eob = encCode2(tac, 0u64)
+          putBits2(ws, op, acc, cnt,
+            (e1 & 0x03FFFFFFu64) | (w1 & 0xFFFu64), e1 >> 26,
+            eob & 0x03FFFFFFu64, eob >> 26)
+          last = 63u64
+        } else {
+          var run = r1
+          last = kk1
+          for (z in 0u64 until 3u64) {
+            if (run >= 16u64) {
+              putBits(ws, op, acc, cnt, zrl_bits, zrl_len)
+              run = run - 16u64
+            }
+          }
+          val w1 = blk[kk1].toU64()
+          val e1 = encCode2(tac, ((run & 15u64) << 4) | (w1 >> 12))
+          putBits(ws, op, acc, cnt, (e1 & 0x03FFFFFFu64) | (w1 & 0xFFFu64), e1 >> 26)
+        }
+      }
+    }
+    if (last != 63u64) {
+      val eob = encCode2(tac, 0u64)
+      putBits(ws, op, acc, cnt, eob & 0x03FFFFFFu64, eob >> 26)
+    }
+  }
+}
+
+// A dummy block (jccoefct.c): its DC is the predictor and it has no AC coefficient.
+inline fun encodeDummy(ws: &mut Bytes, op: &mut U64, acc: &mut U64, cnt: &mut U64, tdc: U64, tac: U64) {
+  val d = encCode2(tdc, 0u64)
+  val eob = encCode2(tac, 0u64)
+  putBits2(ws, op, acc, cnt, d & 0x03FFFFFFu64, d >> 26, eob & 0x03FFFFFFu64, eob >> 26)
+}

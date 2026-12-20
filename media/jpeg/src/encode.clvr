@@ -1,0 +1,734 @@
+package jpeg
+
+// Baseline JPEG encoding from a caller's pixels into a caller's buffer, with a caller's
+// workspace (no allocation). For the same pixels, quality, subsampling and restart interval
+// the output is byte for byte the file libjpeg-turbo writes with jpeg_set_defaults,
+// jpeg_set_quality(q, TRUE) and the sampling factors set (docs/DESIGN.md):
+//
+//   color      jccolor.c: Y = 0.299 R + 0.587 G + 0.114 B, Cb = -0.16874 R - 0.33126 G +
+//              0.5 B + 128, Cr = 0.5 R - 0.41869 G - 0.08131 B + 128 in 16.16 fixed point
+//   sampling   jcsample.c: averages of 2 (bias 0, 1, 0, 1, ..) or of 4 (bias 1, 2, 1, 2, ..)
+//   edges      jcprepct.c, jcsample.c, jccoefct.c: a row is extended to its component's
+//              block width with its last sample (before downsampling); rows below the image
+//              repeat the last row of a sampling group, then the last downsampled row;
+//              blocks an MCU has beyond its component's block grid code nothing: DC equal
+//              to the block before, no AC
+//   markers    jcmarker.c: SOI, APP0 (JFIF 1.1), DQT per table, SOF0, DHT per table (the
+//              Annex K tables), DRI when asked, SOS, the data, EOI
+//
+// The workspace after its fixed part (fdct.clvr): the Y strip (8 v rows of an MCU row), the
+// Cb and Cr strips (8 rows), and for subsampled chroma v full-resolution rows of each.
+
+const EL_Y: U64 = 0u64          // the Y strip and its stride
+const EL_SY: U64 = 1u64
+const EL_CB: U64 = 2u64         // the chroma strips and their stride
+const EL_CR: U64 = 3u64
+const EL_SC: U64 = 4u64
+const EL_END: U64 = 8u64
+const EL_HS: U64 = 9u64         // luminance sampling factors
+const EL_VS: U64 = 10u64
+const EL_MCUW: U64 = 11u64
+const EL_MCUH: U64 = 12u64
+
+const SUB_444: U64 = 0u64
+const SUB_422: U64 = 1u64
+const SUB_420: U64 = 2u64
+
+// The most bytes a block's entropy-coded data takes: 27 bits for DC and 63 x 26 for AC,
+// doubled for stuffing, rounded up.
+const BLOCK_MAX: U64 = 432u64
+const HEADER_MAX: U64 = 1024u64
+
+inline fun ceil8(x: U64): U64 = ((x +% 7u64) >> 3) << 3
+
+// The layout for a w x h image (1..65500 each). Every size is below 2^24.
+fun encodeLayout(w: U64, h: U64, fmt: U64, subsamp: U64, L: &mut Array<U64, 16>) {
+  val gray = fmt == FMT_GRAY
+  val hs = if (gray || subsamp == SUB_444) { 1u64 } else { 2u64 }
+  val vs = if (!gray && subsamp == SUB_420) { 2u64 } else { 1u64 }
+  val ww = if (w > MAX_DIM) { MAX_DIM } else { w }
+  val hh = if (h > MAX_DIM) { MAX_DIM } else { h }
+  val mcuw = (ww +% 8u64 *% hs -% 1u64) / (8u64 * hs)
+  val mcuh = (hh +% 8u64 *% vs -% 1u64) / (8u64 * vs)
+  val sY = mcuw *% hs *% 8u64 +% 32u64
+  val sC = mcuw *% 8u64 +% 32u64
+  var at = E_FIXED
+  L[EL_Y] = at
+  L[EL_SY] = sY
+  at = at +% 8u64 *% vs *% sY
+  L[EL_CB] = at
+  at = at +% 8u64 *% sC
+  L[EL_CR] = at
+  at = at +% 8u64 *% sC
+  L[EL_SC] = sC
+  L[EL_END] = at
+  L[EL_HS] = hs
+  L[EL_VS] = vs
+  L[EL_MCUW] = mcuw
+  L[EL_MCUH] = mcuh
+}
+
+fun encodeWsSize(w: U64, h: U64, fmt: U64, subsamp: U64): U64 {
+  if (w == 0u64 || w > MAX_DIM || h == 0u64 || h > MAX_DIM || fmt > FMT_GRAY || subsamp > SUB_420) { return perr(ERR_ARGUMENT) }
+  var L = [0u64; 16]
+  encodeLayout(w, h, fmt, subsamp, L)
+  L[EL_END]
+}
+
+// A destination size that always suffices: the headers, every block at its largest, and
+// (with a restart interval) a marker per MCU. Below 2^40.
+fun encodeBound(w: U64, h: U64, fmt: U64, subsamp: U64): U64 {
+  if (w == 0u64 || w > MAX_DIM || h == 0u64 || h > MAX_DIM || fmt > FMT_GRAY || subsamp > SUB_420) { return perr(ERR_ARGUMENT) }
+  var L = [0u64; 16]
+  encodeLayout(w, h, fmt, subsamp, L)
+  val nblk = if (fmt == FMT_GRAY) { 1u64 } else { (L[EL_HS] & 3u64) *% (L[EL_VS] & 3u64) +% 2u64 }
+  HEADER_MAX +% (L[EL_MCUW] & 0xFFFFu64) *% (L[EL_MCUH] & 0xFFFFu64) *% (nblk *% BLOCK_MAX +% 16u64)
+}
+
+// ---------------------------------------------------------------- color conversion
+
+// the high 16 bits of the eight 32-bit lanes of a and b
+inline fun high16(a: Vec<U32, 4>, b: Vec<U32, 4>): Vec<U16, 8> =
+  shuffle2(Vec<U16, 8>.from(a), Vec<U16, 8>.from(b), 1, 3, 5, 7, 9, 11, 13, 15)
+
+inline fun widenHiEnc(x: Vec<U8, 16>): Vec<U16, 8> =
+  Vec<U16, 8>.from(zipHi(x, Vec<U8, 16>.splat(0u8)))
+
+// Y, Cb, Cr of 8 pixels (R, G, B in 16-bit lanes). All 8 constants live in ONE Vec<U16, 8>
+// loaded from ws[E_YCONST..] so LLVM emits indexed-lane UMULL/UMLAL (v.h[i]).
+inline fun ycc8(r: Vec<U16, 8>, g: Vec<U16, 8>, b: Vec<U16, 8>, cv: Vec<U16, 8>): (Vec<U16, 8>, Vec<U16, 8>, Vec<U16, 8>) {
+  val half = k(32768u32)
+  val c65535 = k(65535u32)
+  val m255 = Vec<U16, 8>.splat(255u16)
+  val nr = r ^ m255
+  val ng = g ^ m255
+  val nb = b ^ m255
+  val yl = half +% mulWideLo(r, cv.shuffle(0, 0, 0, 0, 0, 0, 0, 0)) +% mulWideLo(g, cv.shuffle(1, 1, 1, 1, 1, 1, 1, 1)) +% mulWideLo(b, cv.shuffle(2, 2, 2, 2, 2, 2, 2, 2))
+  val yh = half +% mulWideHi(r, cv.shuffle(0, 0, 0, 0, 0, 0, 0, 0)) +% mulWideHi(g, cv.shuffle(1, 1, 1, 1, 1, 1, 1, 1)) +% mulWideHi(b, cv.shuffle(2, 2, 2, 2, 2, 2, 2, 2))
+  val bl = c65535 +% mulWideLo(nr, cv.shuffle(3, 3, 3, 3, 3, 3, 3, 3)) +% mulWideLo(ng, cv.shuffle(4, 4, 4, 4, 4, 4, 4, 4)) +% mulWideLo(b, cv.shuffle(7, 7, 7, 7, 7, 7, 7, 7))
+  val bh = c65535 +% mulWideHi(nr, cv.shuffle(3, 3, 3, 3, 3, 3, 3, 3)) +% mulWideHi(ng, cv.shuffle(4, 4, 4, 4, 4, 4, 4, 4)) +% mulWideHi(b, cv.shuffle(7, 7, 7, 7, 7, 7, 7, 7))
+  val rl = c65535 +% mulWideLo(r, cv.shuffle(7, 7, 7, 7, 7, 7, 7, 7)) +% mulWideLo(ng, cv.shuffle(5, 5, 5, 5, 5, 5, 5, 5)) +% mulWideLo(nb, cv.shuffle(6, 6, 6, 6, 6, 6, 6, 6))
+  val rh = c65535 +% mulWideHi(r, cv.shuffle(7, 7, 7, 7, 7, 7, 7, 7)) +% mulWideHi(ng, cv.shuffle(5, 5, 5, 5, 5, 5, 5, 5)) +% mulWideHi(nb, cv.shuffle(6, 6, 6, 6, 6, 6, 6, 6))
+  (high16(yl, yh), high16(bl, bh), high16(rl, rh))
+}
+
+// Horizontal pair sum of 16 samples in two Vec<U16, 8> halves: lane i is s[2i] + s[2i+1].
+inline fun pairSum16(lo: Vec<U16, 8>, hi: Vec<U16, 8>): Vec<U16, 8> =
+  shuffle2(lo, hi, 0, 2, 4, 6, 8, 10, 12, 14) +% shuffle2(lo, hi, 1, 3, 5, 7, 9, 11, 13, 15)
+
+// The specification of one pixel (jccolor.c's tables summed and shifted).
+inline fun lumaOf(r: U64, g: U64, b: U64): U64 = (19595u64 *% r +% 38470u64 *% g +% 7471u64 *% b +% 32768u64) >> 16
+inline fun cbOf(r: U64, g: U64, b: U64): U64 = (8421375u64 -% 11059u64 *% r -% 21709u64 *% g +% 32768u64 *% b) >> 16
+inline fun crOf(r: U64, g: U64, b: U64): U64 = (8421375u64 +% 32768u64 *% r -% 27439u64 *% g -% 5329u64 *% b) >> 16
+
+// The three are samples: the weights of each sum to 2^16 (Y) or to 0 around 128.5.
+law rgb_ycc_range(r: U64, g: U64, b: U64): !(r < 256u64 && g < 256u64 && b < 256u64) ||
+    (lumaOf(r, g, b) < 256u64 && cbOf(r, g, b) < 256u64 && crOf(r, g, b) < 256u64)
+  proof by bv
+
+// Gray is gray: equal R, G, B give Y equal to them and Cb = Cr = 128.
+law rgb_ycc_gray(v: U64): !(v < 256u64) || (lumaOf(v, v, v) == v && cbOf(v, v, v) == 128u64 && crOf(v, v, v) == 128u64)
+  proof by bv
+
+// Rewrite the complemented channels before the final shift. The two numerator
+// identities hold even for wrapping arithmetic, without any pixel range assumptions.
+law byte_complement(x: U64): ((x & 255u64) ^ 255u64) == 255u64 -% (x & 255u64)
+  proof by bv
+
+law cb_positive(r: U64, g: U64, b: U64):
+  65535u64 +% 11059u64 *% (255u64 -% r) +% 21709u64 *% (255u64 -% g) +% 32768u64 *% b ==
+  8421375u64 -% 11059u64 *% r -% 21709u64 *% g +% 32768u64 *% b
+  proof by ring
+
+law cr_positive(r: U64, g: U64, b: U64):
+  65535u64 +% 32768u64 *% r +% 27439u64 *% (255u64 -% g) +% 5329u64 *% (255u64 -% b) ==
+  8421375u64 +% 32768u64 *% r -% 27439u64 *% g -% 5329u64 *% b
+  proof by ring
+
+// The low bytes range over every RGB triple, with no guard on the input words.
+law rgb_ycc_pos_exact(r: U64, g: U64, b: U64):
+    (((65535u64 +% 11059u64 *% ((r & 255u64) ^ 255u64) +% 21709u64 *% ((g & 255u64) ^ 255u64) +%
+       32768u64 *% (b & 255u64)) >> 16) == cbOf(r & 255u64, g & 255u64, b & 255u64) &&
+     ((65535u64 +% 32768u64 *% (r & 255u64) +% 27439u64 *% ((g & 255u64) ^ 255u64) +%
+       5329u64 *% ((b & 255u64) ^ 255u64)) >> 16) == crOf(r & 255u64, g & 255u64, b & 255u64))
+  proof by
+    rewrite byte_complement, cb_positive, cr_positive
+    bv
+
+// A row of w RGB (bpp 3) or RGBA (bpp 4) pixels at px[at..] to Y, Cb, Cr rows in ws (4:4:4).
+fun rgbRow(ws: &mut Bytes, oy: U64, ob: U64, or: U64, px: &Bytes, at: U64, w: U64, bpp: U64) {
+  if (w == 0u64 || w > 0x10000u64 || ws.len < E_FIXED) { return }
+  val cv = Vec<U16, 8>.loadLe(ws, E_YCONST)
+  var x = 0u64
+  if (bpp == 4u64) {
+    while (x <= w && w - x >= 16u64 && at <= px.len && 4u64 * w <= px.len - at &&
+           oy <= ws.len && w <= ws.len - oy && ob <= ws.len && w <= ws.len - ob && or <= ws.len && w <= ws.len - or) decreases (w - x) {
+      val (r, g, b, a) = deinterleave4(Vec<U8, 64>.loadLe(px, at + 4u64 * x))
+      val (y0, b0, r0) = ycc8(widenLo(r), widenLo(g), widenLo(b), cv)
+      val (y1, b1, r1) = ycc8(widenHiEnc(r), widenHiEnc(g), widenHiEnc(b), cv)
+      narrow(y0, y1).storeLe(ws, oy + x)
+      narrow(b0, b1).storeLe(ws, ob + x)
+      narrow(r0, r1).storeLe(ws, or + x)
+      x = x + 16u64
+    }
+  } else {
+    while (x <= w && w - x >= 16u64 && at <= px.len && 3u64 * w <= px.len - at &&
+           oy <= ws.len && w <= ws.len - oy && ob <= ws.len && w <= ws.len - ob && or <= ws.len && w <= ws.len - or) decreases (w - x) {
+      val (r, g, b) = deinterleave3(Vec<U8, 48>.loadLe(px, at + 3u64 * x))
+      val (y0, b0, r0) = ycc8(widenLo(r), widenLo(g), widenLo(b), cv)
+      val (y1, b1, r1) = ycc8(widenHiEnc(r), widenHiEnc(g), widenHiEnc(b), cv)
+      narrow(y0, y1).storeLe(ws, oy + x)
+      narrow(b0, b1).storeLe(ws, ob + x)
+      narrow(r0, r1).storeLe(ws, or + x)
+      x = x + 16u64
+    }
+  }
+  val step = if (bpp == 4u64) { 4u64 } else { 3u64 }
+  for (j in x until w) {
+    val r = at8(px, at +% step *% j)
+    val g = at8(px, at +% step *% j +% 1u64)
+    val b = at8(px, at +% step *% j +% 2u64)
+    put8(ws, oy +% j, lumaOf(r, g, b))
+    put8(ws, ob +% j, cbOf(r, g, b))
+    put8(ws, or +% j, crOf(r, g, b))
+  }
+}
+
+// Fused 4:2:0: two rows of w RGB/RGBA pixels at px[at0..] and px[at1..] to Y rows oy0, oy1
+// and downsampled Cb/Cr rows ob, or (width wC, right-edge padded).
+fun rgbRows420(ws: &mut Bytes, oy0: U64, oy1: U64, ob: U64, or: U64, px: &Bytes, at0: U64, at1: U64, w: U64, wC: U64, bpp: U64) {
+  if (w == 0u64 || w > 0x10000u64 || wC > 0x10000u64 || ws.len < E_FIXED) { return }
+  val cv = Vec<U16, 8>.loadLe(ws, E_YCONST)
+  val bias = Vec<U16, 8>(1, 2, 1, 2, 1, 2, 1, 2)
+  val n16a = w >> 4
+  val n16b = wC >> 3
+  val n16 = if (n16a < n16b) { n16a } else { n16b }
+  var x = 0u64
+  var cx = 0u64
+  if (bpp == 4u64) {
+    if (n16 > 0u64 && 16u64 * n16 <= w && 8u64 * n16 <= wC &&
+        at0 <= px.len && 4u64 * w <= px.len - at0 && at1 <= px.len && 4u64 * w <= px.len - at1 &&
+        oy0 <= ws.len && w <= ws.len - oy0 && oy1 <= ws.len && w <= ws.len - oy1 &&
+        ob <= ws.len && wC <= ws.len - ob && or <= ws.len && wC <= ws.len - or) {
+      for (k in 0u64 until n16) {
+        val (r0, g0, b0, a0) = deinterleave4(Vec<U8, 64>.loadLe(px, at0 + 64u64 * k))
+        val (y0l, cb0l, cr0l) = ycc8(widenLo(r0), widenLo(g0), widenLo(b0), cv)
+        val (y0h, cb0h, cr0h) = ycc8(widenHiEnc(r0), widenHiEnc(g0), widenHiEnc(b0), cv)
+        narrow(y0l, y0h).storeLe(ws, oy0 + 16u64 * k)
+        val cb0p = pairSum16(cb0l, cb0h) +% bias
+        val cr0p = pairSum16(cr0l, cr0h) +% bias
+        val (r1, g1, b1, a1) = deinterleave4(Vec<U8, 64>.loadLe(px, at1 + 64u64 * k))
+        val (y1l, cb1l, cr1l) = ycc8(widenLo(r1), widenLo(g1), widenLo(b1), cv)
+        val (y1h, cb1h, cr1h) = ycc8(widenHiEnc(r1), widenHiEnc(g1), widenHiEnc(b1), cv)
+        narrow(y1l, y1h).storeLe(ws, oy1 + 16u64 * k)
+        val cba = (cb0p +% pairSum16(cb1l, cb1h)) >> 2
+        val cra = (cr0p +% pairSum16(cr1l, cr1h)) >> 2
+        val pk = Vec<U64, 2>.from(narrow(cba, cra))
+        ws.storeLe64(ob + 8u64 * k, pk.lane(0))
+        ws.storeLe64(or + 8u64 * k, pk.lane(1))
+      }
+      x = 16u64 * n16
+      cx = 8u64 * n16
+    }
+  } else {
+    if (n16 > 0u64 && 16u64 * n16 <= w && 8u64 * n16 <= wC &&
+        at0 <= px.len && 3u64 * w <= px.len - at0 && at1 <= px.len && 3u64 * w <= px.len - at1 &&
+        oy0 <= ws.len && w <= ws.len - oy0 && oy1 <= ws.len && w <= ws.len - oy1 &&
+        ob <= ws.len && wC <= ws.len - ob && or <= ws.len && wC <= ws.len - or) {
+      for (k in 0u64 until n16) {
+        val (r0, g0, b0) = deinterleave3(Vec<U8, 48>.loadLe(px, at0 + 48u64 * k))
+        val (y0l, cb0l, cr0l) = ycc8(widenLo(r0), widenLo(g0), widenLo(b0), cv)
+        val (y0h, cb0h, cr0h) = ycc8(widenHiEnc(r0), widenHiEnc(g0), widenHiEnc(b0), cv)
+        narrow(y0l, y0h).storeLe(ws, oy0 + 16u64 * k)
+        val cb0p = pairSum16(cb0l, cb0h) +% bias
+        val cr0p = pairSum16(cr0l, cr0h) +% bias
+        val (r1, g1, b1) = deinterleave3(Vec<U8, 48>.loadLe(px, at1 + 48u64 * k))
+        val (y1l, cb1l, cr1l) = ycc8(widenLo(r1), widenLo(g1), widenLo(b1), cv)
+        val (y1h, cb1h, cr1h) = ycc8(widenHiEnc(r1), widenHiEnc(g1), widenHiEnc(b1), cv)
+        narrow(y1l, y1h).storeLe(ws, oy1 + 16u64 * k)
+        val cba = (cb0p +% pairSum16(cb1l, cb1h)) >> 2
+        val cra = (cr0p +% pairSum16(cr1l, cr1h)) >> 2
+        val pk = Vec<U64, 2>.from(narrow(cba, cra))
+        ws.storeLe64(ob + 8u64 * k, pk.lane(0))
+        ws.storeLe64(or + 8u64 * k, pk.lane(1))
+      }
+      x = 16u64 * n16
+      cx = 8u64 * n16
+    }
+  }
+  val step = if (bpp == 4u64) { 4u64 } else { 3u64 }
+  for (j in x until w) {
+    val r0 = at8(px, at0 +% step *% j)
+    val g0 = at8(px, at0 +% step *% j +% 1u64)
+    val b0 = at8(px, at0 +% step *% j +% 2u64)
+    put8(ws, oy0 +% j, lumaOf(r0, g0, b0))
+    val r1 = at8(px, at1 +% step *% j)
+    val g1 = at8(px, at1 +% step *% j +% 1u64)
+    val b1 = at8(px, at1 +% step *% j +% 2u64)
+    put8(ws, oy1 +% j, lumaOf(r1, g1, b1))
+  }
+  val lastX = w -% 1u64
+  for (j in cx until wC) {
+    val x0 = if (2u64 *% j < w) { 2u64 *% j } else { lastX }
+    val x1 = if (2u64 *% j +% 1u64 < w) { 2u64 *% j +% 1u64 } else { lastX }
+    val p00 = at0 +% step *% x0
+    val p01 = at0 +% step *% x1
+    val p10 = at1 +% step *% x0
+    val p11 = at1 +% step *% x1
+    val cb = cbOf(at8(px, p00), at8(px, p00 +% 1u64), at8(px, p00 +% 2u64)) +%
+             cbOf(at8(px, p01), at8(px, p01 +% 1u64), at8(px, p01 +% 2u64)) +%
+             cbOf(at8(px, p10), at8(px, p10 +% 1u64), at8(px, p10 +% 2u64)) +%
+             cbOf(at8(px, p11), at8(px, p11 +% 1u64), at8(px, p11 +% 2u64))
+    val cr = crOf(at8(px, p00), at8(px, p00 +% 1u64), at8(px, p00 +% 2u64)) +%
+             crOf(at8(px, p01), at8(px, p01 +% 1u64), at8(px, p01 +% 2u64)) +%
+             crOf(at8(px, p10), at8(px, p10 +% 1u64), at8(px, p10 +% 2u64)) +%
+             crOf(at8(px, p11), at8(px, p11 +% 1u64), at8(px, p11 +% 2u64))
+    put8(ws, ob +% j, (cb +% 1u64 +% (j & 1u64)) >> 2)
+    put8(ws, or +% j, (cr +% 1u64 +% (j & 1u64)) >> 2)
+  }
+}
+
+// Fused 4:2:2: one row of w RGB/RGBA pixels at px[at..] to Y row oy and downsampled Cb/Cr
+// rows ob, or (width wC, right-edge padded).
+fun rgbRow422(ws: &mut Bytes, oy: U64, ob: U64, or: U64, px: &Bytes, at: U64, w: U64, wC: U64, bpp: U64) {
+  if (w == 0u64 || w > 0x10000u64 || wC > 0x10000u64 || ws.len < E_FIXED) { return }
+  val cv = Vec<U16, 8>.loadLe(ws, E_YCONST)
+  val bias = Vec<U16, 8>(0, 1, 0, 1, 0, 1, 0, 1)
+  val n16a = w >> 4
+  val n16b = wC >> 3
+  val n16 = if (n16a < n16b) { n16a } else { n16b }
+  var x = 0u64
+  var cx = 0u64
+  if (bpp == 4u64) {
+    if (n16 > 0u64 && 16u64 * n16 <= w && 8u64 * n16 <= wC &&
+        at <= px.len && 4u64 * w <= px.len - at &&
+        oy <= ws.len && w <= ws.len - oy && ob <= ws.len && wC <= ws.len - ob && or <= ws.len && wC <= ws.len - or) {
+      for (k in 0u64 until n16) {
+        val (r, g, b, a) = deinterleave4(Vec<U8, 64>.loadLe(px, at + 64u64 * k))
+        val (yl, cbl, crl) = ycc8(widenLo(r), widenLo(g), widenLo(b), cv)
+        val (yh, cbh, crh) = ycc8(widenHiEnc(r), widenHiEnc(g), widenHiEnc(b), cv)
+        narrow(yl, yh).storeLe(ws, oy + 16u64 * k)
+        val cba = (pairSum16(cbl, cbh) +% bias) >> 1
+        val cra = (pairSum16(crl, crh) +% bias) >> 1
+        val pk = Vec<U64, 2>.from(narrow(cba, cra))
+        ws.storeLe64(ob + 8u64 * k, pk.lane(0))
+        ws.storeLe64(or + 8u64 * k, pk.lane(1))
+      }
+      x = 16u64 * n16
+      cx = 8u64 * n16
+    }
+  } else {
+    if (n16 > 0u64 && 16u64 * n16 <= w && 8u64 * n16 <= wC &&
+        at <= px.len && 3u64 * w <= px.len - at &&
+        oy <= ws.len && w <= ws.len - oy && ob <= ws.len && wC <= ws.len - ob && or <= ws.len && wC <= ws.len - or) {
+      for (k in 0u64 until n16) {
+        val (r, g, b) = deinterleave3(Vec<U8, 48>.loadLe(px, at + 48u64 * k))
+        val (yl, cbl, crl) = ycc8(widenLo(r), widenLo(g), widenLo(b), cv)
+        val (yh, cbh, crh) = ycc8(widenHiEnc(r), widenHiEnc(g), widenHiEnc(b), cv)
+        narrow(yl, yh).storeLe(ws, oy + 16u64 * k)
+        val cba = (pairSum16(cbl, cbh) +% bias) >> 1
+        val cra = (pairSum16(crl, crh) +% bias) >> 1
+        val pk = Vec<U64, 2>.from(narrow(cba, cra))
+        ws.storeLe64(ob + 8u64 * k, pk.lane(0))
+        ws.storeLe64(or + 8u64 * k, pk.lane(1))
+      }
+      x = 16u64 * n16
+      cx = 8u64 * n16
+    }
+  }
+  val step = if (bpp == 4u64) { 4u64 } else { 3u64 }
+  for (j in x until w) {
+    val r = at8(px, at +% step *% j)
+    val g = at8(px, at +% step *% j +% 1u64)
+    val b = at8(px, at +% step *% j +% 2u64)
+    put8(ws, oy +% j, lumaOf(r, g, b))
+  }
+  val lastX = w -% 1u64
+  for (j in cx until wC) {
+    val x0 = if (2u64 *% j < w) { 2u64 *% j } else { lastX }
+    val x1 = if (2u64 *% j +% 1u64 < w) { 2u64 *% j +% 1u64 } else { lastX }
+    val p0 = at +% step *% x0
+    val p1 = at +% step *% x1
+    val cb = cbOf(at8(px, p0), at8(px, p0 +% 1u64), at8(px, p0 +% 2u64)) +%
+             cbOf(at8(px, p1), at8(px, p1 +% 1u64), at8(px, p1 +% 2u64))
+    val cr = crOf(at8(px, p0), at8(px, p0 +% 1u64), at8(px, p0 +% 2u64)) +%
+             crOf(at8(px, p1), at8(px, p1 +% 1u64), at8(px, p1 +% 2u64))
+    put8(ws, ob +% j, (cb +% (j & 1u64)) >> 1)
+    put8(ws, or +% j, (cr +% (j & 1u64)) >> 1)
+  }
+}
+
+// ---------------------------------------------------------------- rows
+
+// ws[o + from .. o + to) = ws[o + from - 1] (jcsample.c's expand_right_edge).
+fun padRight(ws: &mut Bytes, o: U64, from: U64, to: U64) {
+  if (from == 0u64 || to > 0x20000u64) { return }
+  val v = at8(ws, o +% from -% 1u64)
+  for (j in from until to) { put8(ws, o +% j, v) }
+}
+
+// The strips of MCU row m from the pixels (the module comment's edge rules).
+fun fillMcuRow(ws: &mut Bytes, px: &Bytes, L: &Array<U64, 16>, m: U64, w: U64, h: U64, fmt: U64) {
+  val hs = L[EL_HS]
+  val vs = L[EL_VS]
+  if (w == 0u64 || w > MAX_DIM || h > MAX_DIM || m > 0xFFFFu64 || hs == 0u64 || hs > 2u64 || vs == 0u64 || vs > 2u64) { return }
+  val gray = fmt == FMT_GRAY
+  val bpp = bytesPerPixel(fmt)
+  val oY = L[EL_Y]
+  val sY = L[EL_SY]
+  val oCb = L[EL_CB]
+  val oCr = L[EL_CR]
+  val sC = L[EL_SC]
+  val wY = ceil8(w)
+  val wC = ceil8((w +% hs -% 1u64) / hs)
+  if (!gray && hs == 2u64 && vs == 2u64) {
+    for (g in 0u64 until 8u64) {
+      val y0 = (m *% 8u64 +% g) *% 2u64
+      val y1 = y0 +% 1u64
+      val yrow0 = oY +% (g *% 2u64) *% sY
+      val yrow1 = yrow0 +% sY
+      if (y0 < h) {
+        val at0 = y0 *% w *% bpp
+        val at1 = if (y1 < h) { y1 *% w *% bpp } else { at0 }
+        rgbRows420(ws, yrow0, yrow1, oCb +% g *% sC, oCr +% g *% sC, px, at0, at1, w, wC, bpp)
+        padRight(ws, yrow0, w, wY)
+        padRight(ws, yrow1, w, wY)
+      } else {
+        copyWithin(ws, yrow0, yrow0 -% sY, wY)
+        copyWithin(ws, yrow1, yrow0, wY)
+        copyWithin(ws, oCb +% g *% sC, oCb +% (g -% 1u64) *% sC, wC)
+        copyWithin(ws, oCr +% g *% sC, oCr +% (g -% 1u64) *% sC, wC)
+      }
+    }
+    return
+  }
+  if (!gray && hs == 2u64) {
+    for (g in 0u64 until 8u64) {
+      val y = m *% 8u64 +% g
+      val yrow = oY +% g *% sY
+      if (y < h) {
+        val at = y *% w *% bpp
+        rgbRow422(ws, yrow, oCb +% g *% sC, oCr +% g *% sC, px, at, w, wC, bpp)
+        padRight(ws, yrow, w, wY)
+      } else {
+        copyWithin(ws, yrow, yrow -% sY, wY)
+        copyWithin(ws, oCb +% g *% sC, oCb +% (g -% 1u64) *% sC, wC)
+        copyWithin(ws, oCr +% g *% sC, oCr +% (g -% 1u64) *% sC, wC)
+      }
+    }
+    return
+  }
+  for (g in 0u64 until 8u64) {
+    val y = m *% 8u64 +% g
+    val yrow = oY +% g *% sY
+    if (y < h) {
+      val at = y *% w *% bpp
+      if (gray) {
+        if (at <= px.len && w <= px.len - at && yrow <= ws.len && w <= ws.len - yrow) { ws.sub(yrow, w).copyFrom(px.sub(at, w)) }
+      } else {
+        rgbRow(ws, yrow, oCb +% g *% sC, oCr +% g *% sC, px, at, w, bpp)
+        padRight(ws, oCb +% g *% sC, w, wC)
+        padRight(ws, oCr +% g *% sC, w, wC)
+      }
+      padRight(ws, yrow, w, wY)
+    } else {
+      copyWithin(ws, yrow, yrow -% sY, wY)
+      if (!gray) {
+        copyWithin(ws, oCb +% g *% sC, oCb +% (g -% 1u64) *% sC, wC)
+        copyWithin(ws, oCr +% g *% sC, oCr +% (g -% 1u64) *% sC, wC)
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- the stream
+
+// The encoder's state between MCU rows: an Array<U64, 10>.
+const ES_OP: U64 = 0u64
+const ES_ACC: U64 = 1u64
+const ES_CNT: U64 = 2u64
+const ES_PRED: U64 = 3u64       // Y, Cb, Cr predictors at 3, 4, 5
+const ES_RLEFT: U64 = 6u64      // MCUs before the next restart marker
+const ES_RNEXT: U64 = 7u64
+const ES_TP: U64 = 8u64         // pending unstuffed bytes in ws[E_TMP..]
+
+// MCU row m from the strips to dst. 0 or ERR_DST_TOO_SMALL.
+fun encodeMcuRow(dst: &mut Bytes, ws: &mut Bytes, L: &Array<U64, 16>, m: U64, w: U64, h: U64, fmt: U64, ri: U64, st: &mut Array<U64, 10>): U64 {
+  val hs = L[EL_HS]
+  val vs = L[EL_VS]
+  val mcuw = L[EL_MCUW]
+  if (ws.len < E_FIXED || hs == 0u64 || hs > 2u64 || vs == 0u64 || vs > 2u64 || mcuw > 0x10000u64 || m > 0xFFFFu64) { return ERR_ARGUMENT }
+  val gray = fmt == FMT_GRAY
+  val oY = L[EL_Y]
+  val sY = L[EL_SY]
+  val oCb = L[EL_CB]
+  val oCr = L[EL_CR]
+  val sC = L[EL_SC]
+  val bwY = (w +% 7u64) >> 3
+  val bhY = (h +% 7u64) >> 3
+  var blk = [0u16; 64]
+  var tp = st[ES_TP]
+  var op = st[ES_OP]
+  var acc = st[ES_ACC]
+  var cnt = st[ES_CNT]
+  var p0 = st[ES_PRED]
+  var p1 = st[ES_PRED + 1u64]
+  var p2 = st[ES_PRED + 2u64]
+  var rleft = st[ES_RLEFT]
+  var rnext = st[ES_RNEXT]
+  // Fast straight-line path for interior 4:2:0 rows without restart markers (handles even
+  // odd-width images via fullMcu = bwY >> 1 plus at most one right-edge MCU).
+  if (ri == 0u64 && !gray && hs == 2u64 && vs == 2u64 && m *% 2u64 +% 2u64 <= bhY) {
+    val oY1 = oY +% 8u64 *% sY
+    val fullMcu = if ((bwY >> 1) < mcuw) { bwY >> 1 } else { mcuw }
+    for (mx in 0u64 until fullMcu) {
+      val yx = mx *% 16u64
+      val cx = mx *% 8u64
+      val (dy0, ay0) = fdctQuant(ws, oY +% yx, sY, 0u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dy0, ay0, p0, 0u64, 1u64)
+      val (dy1, ay1) = fdctQuant(ws, oY +% yx +% 8u64, sY, 0u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dy1, ay1, p0, 0u64, 1u64)
+      val (dy2, ay2) = fdctQuant(ws, oY1 +% yx, sY, 0u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dy2, ay2, p0, 0u64, 1u64)
+      val (dy3, ay3) = fdctQuant(ws, oY1 +% yx +% 8u64, sY, 0u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dy3, ay3, p0, 0u64, 1u64)
+      val (dcb, acb) = fdctQuant(ws, oCb +% cx, sC, 1u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dcb, acb, p1, 2u64, 3u64)
+      val (dcr, acr) = fdctQuant(ws, oCr +% cx, sC, 1u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dcr, acr, p2, 2u64, 3u64)
+      if (tp >= 2560u64) {
+        op = stuffCopy(dst, op, ws, tp)
+        tp = 0u64
+        if (op > dst.len) { return ERR_DST_TOO_SMALL }
+      }
+    }
+    if (fullMcu < mcuw) {
+      val mx = fullMcu
+      val yx = mx *% 16u64
+      val cx = mx *% 8u64
+      val (dy0, ay0) = fdctQuant(ws, oY +% yx, sY, 0u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dy0, ay0, p0, 0u64, 1u64)
+      encodeDummy(ws, tp, acc, cnt, 0u64, 1u64)
+      val (dy2, ay2) = fdctQuant(ws, oY1 +% yx, sY, 0u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dy2, ay2, p0, 0u64, 1u64)
+      encodeDummy(ws, tp, acc, cnt, 0u64, 1u64)
+      val (dcb, acb) = fdctQuant(ws, oCb +% cx, sC, 1u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dcb, acb, p1, 2u64, 3u64)
+      val (dcr, acr) = fdctQuant(ws, oCr +% cx, sC, 1u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dcr, acr, p2, 2u64, 3u64)
+      if (tp >= 2560u64) {
+        op = stuffCopy(dst, op, ws, tp)
+        tp = 0u64
+        if (op > dst.len) { return ERR_DST_TOO_SMALL }
+      }
+    }
+    st[ES_OP] = op
+    st[ES_ACC] = acc
+    st[ES_CNT] = cnt
+    st[ES_PRED] = p0
+    st[ES_PRED + 1u64] = p1
+    st[ES_PRED + 2u64] = p2
+    st[ES_TP] = tp
+    return 0u64
+  }
+  // Fast straight-line path for 4:4:4 without restart markers (never has dummy blocks).
+  if (ri == 0u64 && !gray && hs == 1u64 && vs == 1u64 && m < bhY && mcuw <= bwY) {
+    for (mx in 0u64 until mcuw) {
+      val x8 = mx *% 8u64
+      val (dy, ay) = fdctQuant(ws, oY +% x8, sY, 0u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dy, ay, p0, 0u64, 1u64)
+      val (dcb, acb) = fdctQuant(ws, oCb +% x8, sC, 1u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dcb, acb, p1, 2u64, 3u64)
+      val (dcr, acr) = fdctQuant(ws, oCr +% x8, sC, 1u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dcr, acr, p2, 2u64, 3u64)
+      if (tp >= 2560u64) {
+        op = stuffCopy(dst, op, ws, tp)
+        tp = 0u64
+        if (op > dst.len) { return ERR_DST_TOO_SMALL }
+      }
+    }
+    st[ES_OP] = op
+    st[ES_ACC] = acc
+    st[ES_CNT] = cnt
+    st[ES_PRED] = p0
+    st[ES_PRED + 1u64] = p1
+    st[ES_PRED + 2u64] = p2
+    st[ES_TP] = tp
+    return 0u64
+  }
+  for (mx in 0u64 until mcuw) {
+    if (ri != 0u64) {
+      if (rleft == 0u64) {
+        if (tp != 0u64) {
+          op = stuffCopy(dst, op, ws, tp)
+          tp = 0u64
+          if (op > dst.len) { return ERR_DST_TOO_SMALL }
+        }
+        op = flushBits(dst, op, acc, cnt)
+        outByte(dst, op, 0xFFu64)
+        outByte(dst, op, 0xD0u64 + (rnext & 7u64))
+        if (op > dst.len) { return ERR_DST_TOO_SMALL }
+        acc = 0u64
+        cnt = 0u64
+        p0 = 0u64
+        p1 = 0u64
+        p2 = 0u64
+        rnext = (rnext +% 1u64) & 7u64
+        rleft = ri
+      }
+      rleft = rleft -% 1u64
+    }
+    for (by in 0u64 until vs) {
+      for (bx in 0u64 until hs) {
+        if (mx *% hs +% bx < bwY && m *% vs +% by < bhY) {
+          val (dc, ac) = fdctQuant(ws, oY +% by *% 8u64 *% sY +% (mx *% hs +% bx) *% 8u64, sY, 0u64, blk)
+          encodeBlock(ws, tp, acc, cnt, blk, dc, ac, p0, 0u64, 1u64)
+        } else { encodeDummy(ws, tp, acc, cnt, 0u64, 1u64) }
+      }
+    }
+    if (!gray) {
+      val (dcb, acb) = fdctQuant(ws, oCb +% mx *% 8u64, sC, 1u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dcb, acb, p1, 2u64, 3u64)
+      val (dcr, acr) = fdctQuant(ws, oCr +% mx *% 8u64, sC, 1u64, blk)
+      encodeBlock(ws, tp, acc, cnt, blk, dcr, acr, p2, 2u64, 3u64)
+    }
+    if (tp >= 2560u64) {
+      op = stuffCopy(dst, op, ws, tp)
+      tp = 0u64
+      if (op > dst.len) { return ERR_DST_TOO_SMALL }
+    }
+  }
+  st[ES_OP] = op
+  st[ES_ACC] = acc
+  st[ES_CNT] = cnt
+  st[ES_PRED] = p0
+  st[ES_PRED + 1u64] = p1
+  st[ES_PRED + 2u64] = p2
+  st[ES_RLEFT] = rleft
+  st[ES_RNEXT] = rnext
+  st[ES_TP] = tp
+  0u64
+}
+
+// libjpeg's quality scaling (jcparam.c): the Annex K tables times 5000 / q percent below 50,
+// 200 - 2 q percent from 50, rounded, clamped to 1..255. Into the workspace, with their
+// reciprocals.
+fun setQuality(ws: &mut Bytes, quality: U64) {
+  if (ws.len < E_FIXED || quality == 0u64 || quality > 100u64) { return }
+  val scale = if (quality < 50u64) { 5000u64 / quality } else { 200u64 - quality * 2u64 }
+  for (i in 0u64 until 128u64) {
+    val v = (STD_QUANT[i].toU64() *% scale +% 50u64) / 100u64
+    ws[E_QUANT + i] = (if (v < 1u64) { 1u64 } else if (v > 255u64) { 255u64 } else { v }).truncU8()
+  }
+  setReciprocals(ws, 0u64)
+  setReciprocals(ws, 1u64)
+  initEncConsts(ws)
+}
+
+// A scaled quantizer is 1..255 for every quality and table entry.
+law quality_scale_range(quality: U64, s: U64): !(quality >= 1u64 && quality <= 100u64 && s >= 1u64 && s <= 255u64) ||
+    ((if (quality < 50u64) { 5000u64 / quality } else { 200u64 - quality * 2u64 }) <= 5000u64 &&
+     (s * (if (quality < 50u64) { 5000u64 / quality } else { 200u64 - quality * 2u64 }) + 50u64) / 100u64 <= 12750u64)
+  proof by bv
+
+inline fun out16(dst: &mut Bytes, op: &mut U64, v: U64) {
+  outByte(dst, op, (v >> 8) & 255u64)
+  outByte(dst, op, v & 255u64)
+}
+
+// The headers up to the scan's data (jcmarker.c's order): the position after them.
+fun writeHeaders(dst: &mut Bytes, ws: &Bytes, w: U64, h: U64, fmt: U64, hs: U64, vs: U64, ri: U64): U64 {
+  var op = 0u64
+  val nc = if (fmt == FMT_GRAY) { 1u64 } else { 3u64 }
+  out16(dst, op, 0xFFD8u64)
+  // APP0: JFIF 1.1, no units, 1:1, no thumbnail
+  out16(dst, op, 0xFFE0u64)
+  out16(dst, op, 16u64)
+  outByte(dst, op, 0x4Au64)
+  outByte(dst, op, 0x46u64)
+  outByte(dst, op, 0x49u64)
+  outByte(dst, op, 0x46u64)
+  outByte(dst, op, 0u64)
+  out16(dst, op, 0x0101u64)
+  outByte(dst, op, 0u64)
+  out16(dst, op, 1u64)
+  out16(dst, op, 1u64)
+  out16(dst, op, 0u64)
+  // DQT: one segment a table, in zig-zag order
+  for (t in 0u64 until (if (nc == 1u64) { 1u64 } else { 2u64 })) {
+    out16(dst, op, 0xFFDBu64)
+    out16(dst, op, 67u64)
+    outByte(dst, op, t)
+    for (i in 0u64 until 64u64) { outByte(dst, op, at8(ws, E_QUANT +% (t << 6) +% zigzag(i))) }
+  }
+  // SOF0
+  out16(dst, op, 0xFFC0u64)
+  out16(dst, op, 8u64 + 3u64 * nc)
+  outByte(dst, op, 8u64)
+  out16(dst, op, h)
+  out16(dst, op, w)
+  outByte(dst, op, nc)
+  for (c in 0u64 until nc) {
+    outByte(dst, op, c + 1u64)
+    outByte(dst, op, if (c == 0u64) { ((hs & 15u64) << 4) | (vs & 15u64) } else { 0x11u64 })
+    outByte(dst, op, if (c == 0u64) { 0u64 } else { 1u64 })
+  }
+  // DHT: DC then AC for luminance, then for chrominance
+  for (t in 0u64 until (if (nc == 1u64) { 2u64 } else { 4u64 })) {
+    val at = STD_HUFF_AT[t & 3u64].toU64()
+    val n = STD_HUFF_N[t & 3u64].toU64()
+    out16(dst, op, 0xFFC4u64)
+    out16(dst, op, 19u64 +% n)
+    outByte(dst, op, ((t & 1u64) << 4) | (t >> 1))
+    for (i in 0u64 until 16u64 + n) { outByte(dst, op, STD_HUFF[(at +% i) % 412u64].toU64()) }
+  }
+  if (ri != 0u64) {
+    out16(dst, op, 0xFFDDu64)
+    out16(dst, op, 4u64)
+    out16(dst, op, ri)
+  }
+  // SOS
+  out16(dst, op, 0xFFDAu64)
+  out16(dst, op, 6u64 + 2u64 * nc)
+  outByte(dst, op, nc)
+  for (c in 0u64 until nc) {
+    outByte(dst, op, c + 1u64)
+    outByte(dst, op, if (c == 0u64) { 0u64 } else { 0x11u64 })
+  }
+  outByte(dst, op, 0u64)
+  outByte(dst, op, 63u64)
+  outByte(dst, op, 0u64)
+  op
+}
+
+// Encodes the w x h image px (fmt: RGB, RGBA with its alpha ignored, or GRAY) at `quality`
+// 1..100 with chroma subsampling `subsamp` (ignored for GRAY) and a restart marker every
+// `restart` MCUs (0: none): the bytes written, or an error.
+fun encodeJpeg(dst: &mut Bytes, px: &Bytes, w: U64, h: U64, fmt: U64, quality: U64, subsamp: U64, restart: U64, ws: &mut Bytes): U64 {
+  if (w == 0u64 || w > MAX_DIM || h == 0u64 || h > MAX_DIM || fmt > FMT_GRAY || quality == 0u64 || quality > 100u64 ||
+      subsamp > SUB_420 || restart > 65535u64) {
+    return perr(ERR_ARGUMENT)
+  }
+  if (px.len < w *% h *% bytesPerPixel(fmt)) { return perr(ERR_ARGUMENT) }
+  var L = [0u64; 16]
+  encodeLayout(w, h, fmt, subsamp, L)
+  if (ws.len < L[EL_END] || ws.len < E_FIXED) { return perr(ERR_WS_TOO_SMALL) }
+  if (dst.len < HEADER_MAX) { return perr(ERR_DST_TOO_SMALL) }
+  setQuality(ws, quality)
+  var st = [0u64; 10]
+  st[ES_OP] = writeHeaders(dst, ws, w, h, fmt, L[EL_HS], L[EL_VS], restart)
+  st[ES_RLEFT] = restart
+  val mcuh = L[EL_MCUH]
+  if (mcuh > 0x10000u64) { return perr(ERR_ARGUMENT) }
+  for (m in 0u64 until mcuh) {
+    fillMcuRow(ws, px, L, m, w, h, fmt)
+    val r = encodeMcuRow(dst, ws, L, m, w, h, fmt, restart, st)
+    if (r != 0u64) { return perr(r) }
+  }
+  var op = st[ES_OP]
+  if (st[ES_TP] != 0u64) { op = stuffCopy(dst, op, ws, st[ES_TP]) }
+  op = flushBits(dst, op, st[ES_ACC], st[ES_CNT])
+  out16(dst, op, 0xFFD9u64)
+  if (op > dst.len) { return perr(ERR_DST_TOO_SMALL) }
+  op
+}
