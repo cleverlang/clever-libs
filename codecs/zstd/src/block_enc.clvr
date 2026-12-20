@@ -1,0 +1,325 @@
+package zstd
+
+// Compressed blocks (RFC 8878 §3.1.1.2-3, the encoder's side): the sequences section (codes,
+// table modes, table descriptions, the bitstream), and the block from the literals and
+// sequences a match finder left in the workspace. Sequences are 12 bytes at CW_SEQ:
+// literal length U32, match length - 3 U32, offBase U32 (1..3 a repeat offset, else the
+// offset + 3).
+
+// The literal length code (§3.1.1.3.2.1.1): ll itself below 16, then from LL_BASE.
+inline fun llCode(ll: U64): U64 {
+  if (ll < 16u64) { ll }
+  else if (ll >= 64u64) { if (ll >= 65536u64) { 35u64 } else { highbit(ll) + 19u64 } }
+  else if (ll < 24u64) { 16u64 + ((ll - 16u64) >> 1) }
+  else if (ll < 32u64) { 20u64 + ((ll - 24u64) >> 2) }
+  else if (ll < 48u64) { 22u64 + ((ll - 32u64) >> 3) }
+  else { 24u64 }
+}
+
+// The match length code from mlBase = ml - 3: mlBase itself below 32, then from ML_BASE.
+inline fun mlCode(mb: U64): U64 {
+  if (mb < 32u64) { mb }
+  else if (mb >= 128u64) { if (mb >= 65536u64) { 52u64 } else { highbit(mb) + 36u64 } }
+  else if (mb < 40u64) { 32u64 + ((mb - 32u64) >> 1) }
+  else if (mb < 48u64) { 36u64 + ((mb - 40u64) >> 2) }
+  else if (mb < 64u64) { 38u64 + ((mb - 48u64) >> 3) }
+  else if (mb < 96u64) { 40u64 + ((mb - 64u64) >> 4) }
+  else { 42u64 }
+}
+
+// The extra bits of a code (the decoder's tables): literal length, match length.
+inline fun llExtra(c: U64): U64 = if (c < 36u64) { LL_BITS[c].toU64() } else { 0u64 }
+inline fun mlExtra(c: U64): U64 = if (c < 53u64) { ML_BITS[c].toU64() } else { 0u64 }
+
+// The predefined normalized count of symbol s of table `kind` (0xFFFF is -1), and the
+// largest symbol and accuracy log of the predefined table.
+inline fun predefCount(kind: U64, s: U64): U64 {
+  if (kind == KIND_LL) { if (s < 36u64) { LL_PREDEF[s].toU64() } else { 0u64 } }
+  else if (kind == KIND_ML) { if (s < 53u64) { ML_PREDEF[s].toU64() } else { 0u64 } }
+  else { if (s < 29u64) { OF_PREDEF[s].toU64() } else { 0u64 } }
+}
+inline fun predefMax(kind: U64): U64 = if (kind == KIND_LL) { 35u64 } else if (kind == KIND_ML) { 52u64 } else { 28u64 }
+inline fun predefLog(kind: U64): U64 = if (kind == KIND_OF) { 5u64 } else { 6u64 }
+
+// About -log2(c / 2^tl) in 1/16 bits, for a symbol of normalized count c (>= 1).
+inline fun bitCost16(c: U64, tl: U64): U64 {
+  val h = highbit(c)
+  val frac = if (h >= 4u64) { (c >> (h - 4u64)) & 15u64 } else { (c << (4u64 - h)) & 15u64 }
+  (tl << 4) -% ((h << 4) + frac)
+}
+
+// Chooses the mode of one code's table and prepares its encoding table: the code counts at
+// CW_FCNT (symbols 0..maxSym, `total` of them). Writes the description at cw[pos..] when
+// the mode needs one. Returns (mode, bytes written, accuracy log); BW_FULL in the second
+// when the description does not fit.
+fun chooseSeqTable(cw: &mut Bytes, kind: U64, maxSym: U64, total: U64, distinct: U64, pos: U64, cap: U64): (U64, U64, U64) {
+  val stAt = if (kind == KIND_LL) { CW_FSTATE } else if (kind == KIND_OF) { CW_FSTATE + 1024u64 } else { CW_FSTATE + 2048u64 }
+  val ttAt = if (kind == KIND_LL) { CW_FTT } else if (kind == KIND_OF) { CW_FTT + 512u64 } else { CW_FTT + 1024u64 }
+  if (cw.len < CW_FIXED || maxSym > 63u64 || pos > cap || cap > cw.len) { return (0u64, BW_FULL, 0u64) }
+  // one code only: RLE, a table of one state that reads no bits
+  if (distinct == 1u64) {
+    if (cap - pos < 1u64) { return (0u64, BW_FULL, 0u64) }
+    cwPut8(cw, pos, maxSym.truncU8())
+    return (1u64, 1u64, 0u64)
+  }
+  // the cost of the predefined table (when it has every code present), in 1/16 bits
+  var predef = 0xFFFFFFFFFFFFFFFFu64
+  if (maxSym <= predefMax(kind)) {
+    predef = 0u64
+    for (s in 0u64 until maxSym + 1u64) {
+      val c = cwGet32(cw, CW_FCNT + s * 4u64).toU64()
+      val p = predefCount(kind, s)
+      val q = if (p == 0xFFFFu64) { 1u64 } else { p }
+      if (c > 0u64) { predef = predef +% c *% bitCost16(q, predefLog(kind)) }
+    }
+  }
+  // a new table: its counts, description and cost
+  val maxLog = if (kind == KIND_OF) { 8u64 } else { 9u64 }
+  val tl = fseTableLog(total, distinct, maxLog)
+  // the counts are kept for the predefined fallback: normalization only reads them
+  if (isError(fseNormalize(cw, maxSym, total, tl))) { return (0u64, BW_FULL, 0u64) }
+  var fresh = 0u64
+  for (s in 0u64 until maxSym + 1u64) {
+    val c = cwGet32(cw, CW_FCNT + s * 4u64).toU64()
+    val q = cwGet16(cw, CW_FNORM + s * 2u64).toU64()
+    if (c > 0u64 && q > 0u64) { fresh = fresh +% c *% bitCost16(q, tl) }
+  }
+  val h = fseWriteNCount(cw, pos, cap, maxSym, tl)
+  if (h != BW_FULL && (fresh +% (h << 7)) < predef) {
+    fseBuildCTable(cw, stAt, ttAt, maxSym, tl)
+    return (2u64, h, tl)
+  }
+  if (predef == 0xFFFFFFFFFFFFFFFFu64) { return (0u64, BW_FULL, 0u64) }
+  // the predefined table
+  val pm = predefMax(kind) & 63u64
+  for (s in 0u64 until pm + 1u64) { cwPut16(cw, CW_FNORM + s * 2u64, predefCount(kind, s).truncU16()) }
+  fseBuildCTable(cw, stAt, ttAt, predefMax(kind), predefLog(kind))
+  (0u64, 0u64, predefLog(kind))
+}
+
+// Counts the codes of `kind` (at CW_CODE + kind * SEQ_CAP) to CW_FCNT: (largest, distinct).
+fun countCodes(cw: &mut Bytes, kind: U64, nbSeq: U64): (U64, U64) {
+  if (cw.len < CW_FIXED || nbSeq > SEQ_CAP || kind > 2u64) { return (0u64, 0u64) }
+  // four count tables at CW_HNODE (free once the literals are encoded), 4 codes at a time
+  for (s in 0u64 until 256u64) { cw.storeLe32(CW_HNODE + s * 4u64, 0u32) }
+  val base = CW_CODE + kind * SEQ_CAP
+  var i = 0u64
+  while (i < nbSeq && nbSeq - i >= 4u64 && cw.len >= CW_FIXED) decreases (nbSeq - i) {
+    val w = cwGet32(cw, base + i).toU64()
+    val a0 = CW_HNODE + (w & 63u64) * 4u64
+    cwPut32(cw, a0, cwGet32(cw, a0) +% 1u32)
+    val a1 = CW_HNODE + 256u64 + ((w >> 8) & 63u64) * 4u64
+    cwPut32(cw, a1, cwGet32(cw, a1) +% 1u32)
+    val a2 = CW_HNODE + 512u64 + ((w >> 16) & 63u64) * 4u64
+    cwPut32(cw, a2, cwGet32(cw, a2) +% 1u32)
+    val a3 = CW_HNODE + 768u64 + ((w >> 24) & 63u64) * 4u64
+    cwPut32(cw, a3, cwGet32(cw, a3) +% 1u32)
+    i = i + 4u64
+  }
+  while (i < nbSeq && cw.len >= CW_FIXED) decreases (nbSeq - i) {
+    val a0 = CW_HNODE + (cw[base + i].toU64() & 63u64) * 4u64
+    cwPut32(cw, a0, cwGet32(cw, a0) +% 1u32)
+    i = i + 1u64
+  }
+  for (s in 0u64 until 64u64) {
+    val t = CW_HNODE + s * 4u64
+    cw.storeLe32(CW_FCNT + s * 4u64, cw.loadLe32(t) +% cw.loadLe32(t + 256u64) +% cw.loadLe32(t + 512u64) +% cw.loadLe32(t + 768u64))
+  }
+  var maxSym = 0u64
+  var distinct = 0u64
+  for (s in 0u64 until 64u64) {
+    if (cwGet32(cw, CW_FCNT + s * 4u64) != 0u32) { maxSym = s; distinct = distinct + 1u64 }
+  }
+  (maxSym, distinct)
+}
+
+// One encoding step of `kind`'s table (none for RLE, tl == 0) into the writer.
+inline fun seqSym(cw: &Bytes, kind: U64, state: U64, sym: U64, tl: U64): (U64, U64, U64) {
+  if (tl == 0u64) { (0u64, 0u64, 0u64) }
+  else if (kind == KIND_LL) { fseStep(cw, CW_FSTATE, CW_FTT, state, sym, tl) }
+  else if (kind == KIND_OF) { fseStep(cw, CW_FSTATE + 1024u64, CW_FTT + 512u64, state, sym, tl) }
+  else { fseStep(cw, CW_FSTATE + 2048u64, CW_FTT + 1024u64, state, sym, tl) }
+}
+
+// The sequences section (§3.1.1.3.2) of the nbSeq sequences at CW_SEQ, at cw[pos..]: its
+// bytes, or BW_FULL.
+fun encodeSequences(cw: &mut Bytes, nbSeq: U64, pos: U64, cap: U64): U64 {
+  if (cw.len < CW_FIXED || nbSeq > SEQ_CAP || pos > cap || cap > cw.len || cap - pos < 8u64) { return BW_FULL }
+  // Number_of_Sequences
+  var p = pos
+  if (nbSeq < 128u64) {
+    cwPut8(cw, p, nbSeq.truncU8())
+    p = p + 1u64
+  } else if (nbSeq < 0x7F00u64) {
+    cwPut8(cw, p, ((nbSeq >> 8) + 128u64).truncU8())
+    cwPut8(cw, p + 1u64, (nbSeq & 255u64).truncU8())
+    p = p + 2u64
+  } else {
+    cwPut8(cw, p, 255u8)
+    cwPut16(cw, p + 1u64, ((nbSeq - 0x7F00u64) & 0xFFFFu64).truncU16())
+    p = p + 3u64
+  }
+  if (nbSeq == 0u64) { return p - pos }
+  // the codes
+  for (i in 0u64 until nbSeq) {
+    val at = CW_SEQ + i * 12u64
+    cwPut8(cw, CW_CODE + i, llCode(cwGet32(cw, at).toU64()).truncU8())
+    cwPut8(cw, CW_CODE + 2u64 * SEQ_CAP + i, mlCode(cwGet32(cw, at + 4u64).toU64()).truncU8())
+    cwPut8(cw, CW_CODE + SEQ_CAP + i, highbit(cwGet32(cw, at + 8u64).toU64() | 1u64).truncU8())
+  }
+  // the three tables: modes byte, then the descriptions in the order LL, OF, ML
+  val mpos = p
+  p = p + 1u64
+  if (p > cap) { return BW_FULL }
+  val (llMax, llD) = countCodes(cw, KIND_LL, nbSeq)
+  val (llMode, llH, llLog) = chooseSeqTable(cw, KIND_LL, llMax, nbSeq, llD, p, cap)
+  if (llH == BW_FULL || llH > cap - p) { return BW_FULL }
+  p = p + llH
+  val (ofMax, ofD) = countCodes(cw, KIND_OF, nbSeq)
+  val (ofMode, ofH, ofLog) = chooseSeqTable(cw, KIND_OF, ofMax, nbSeq, ofD, p, cap)
+  if (ofH == BW_FULL || ofH > cap - p) { return BW_FULL }
+  p = p + ofH
+  val (mlMax, mlD) = countCodes(cw, KIND_ML, nbSeq)
+  val (mlMode, mlH, mlLog) = chooseSeqTable(cw, KIND_ML, mlMax, nbSeq, mlD, p, cap)
+  if (mlH == BW_FULL || mlH > cap - p) { return BW_FULL }
+  p = p + mlH
+  cwPut8(cw, mpos, ((llMode << 6) | (ofMode << 4) | (mlMode << 2)).truncU8())
+  // the bitstream, last sequence first (ZSTD_encodeSequences)
+  val start = p
+  val last = nbSeq - 1u64
+  val lc = cwGet8(cw, CW_CODE + last).toU64()
+  val oc = cwGet8(cw, CW_CODE + SEQ_CAP + last).toU64()
+  val mc = cwGet8(cw, CW_CODE + 2u64 * SEQ_CAP + last).toU64()
+  var sML = if (mlLog == 0u64) { 0u64 } else { fseInitState(cw, CW_FSTATE + 2048u64, CW_FTT + 1024u64, mc, mlLog) }
+  var sOF = if (ofLog == 0u64) { 0u64 } else { fseInitState(cw, CW_FSTATE + 1024u64, CW_FTT + 512u64, oc, ofLog) }
+  var sLL = if (llLog == 0u64) { 0u64 } else { fseInitState(cw, CW_FSTATE, CW_FTT, lc, llLog) }
+  val la = CW_SEQ + last * 12u64
+  val (a1, n1) = bwAdd(0u64, 0u64, cwGet32(cw, la).toU64(), llExtra(lc))
+  val (a2, n2) = bwAdd(a1, n1, cwGet32(cw, la + 4u64).toU64(), mlExtra(mc))
+  val (a3, n3, p3) = bwFlush(cw, a2, n2, p, cap)
+  val (a4, n4) = bwAdd(a3, n3, cwGet32(cw, la + 8u64).toU64(), oc & 31u64)
+  val (a5, n5, p5) = bwFlush(cw, a4, n4, p3, cap)
+  var acc = a5
+  var nb = n5
+  var wp = p5
+  for (r in 0u64 until last) {
+    val i = last - 1u64 - r
+    val l = cwGet8(cw, CW_CODE + i).toU64()
+    val o = cwGet8(cw, CW_CODE + SEQ_CAP + i).toU64()
+    val m = cwGet8(cw, CW_CODE + 2u64 * SEQ_CAP + i).toU64()
+    val at = CW_SEQ + i * 12u64
+    // the states: offset, match length, literal length (at most 8 + 9 + 9 bits)
+    val (so, vo, ko) = seqSym(cw, KIND_OF, sOF, o, ofLog)
+    sOF = so
+    val (b1, c1) = bwAdd(acc, nb & 7u64, vo, ko)
+    val (sm, vm, km) = seqSym(cw, KIND_ML, sML, m, mlLog)
+    sML = sm
+    val (b2, c2) = bwAdd(b1, c1 & 63u64, vm, km)
+    val (sl, vl, kl) = seqSym(cw, KIND_LL, sLL, l, llLog)
+    sLL = sl
+    val (b3, c3) = bwAdd(b2, c2 & 63u64, vl, kl)
+    // the extra bits: literal length, match length (at most 16 each), then the offset
+    val el = llExtra(l)
+    val em = mlExtra(m)
+    val eo = o & 31u64
+    var f3a = 0u64
+    var f3n = 0u64
+    var f3p = 0u64
+    if (el + em + eo <= 23u64) {
+      // the usual case: fewer than 8 pending bits, at most 26 of states and 23 extra: one
+      // flush (the bits are the same whatever the flushes, so the stream is too)
+      val (b4, c4) = bwAdd(b3, c3 & 63u64, cwGet32(cw, at).toU64(), el)
+      val (b5, c5) = bwAdd(b4, c4 & 63u64, cwGet32(cw, at + 4u64).toU64(), em)
+      val (b6, c6) = bwAdd(b5, c5 & 63u64, cwGet32(cw, at + 8u64).toU64(), eo)
+      val (fa, fn, fp) = bwFlush(cw, b6, c6, wp, cap)
+      f3a = fa; f3n = fn; f3p = fp
+    } else {
+      val (f1a, f1n, f1p) = bwFlush(cw, b3, c3, wp, cap)
+      val (b4, c4) = bwAdd(f1a, f1n, cwGet32(cw, at).toU64(), el)
+      val (b5, c5) = bwAdd(b4, c4 & 63u64, cwGet32(cw, at + 4u64).toU64(), em)
+      val (f2a, f2n, f2p) = bwFlush(cw, b5, c5, f1p, cap)
+      val (b6, c6) = bwAdd(f2a, f2n, cwGet32(cw, at + 8u64).toU64(), eo)
+      val (fa, fn, fp) = bwFlush(cw, b6, c6, f2p, cap)
+      f3a = fa; f3n = fn; f3p = fp
+    }
+    acc = f3a; nb = f3n; wp = f3p
+    if (wp == BW_FULL) { return BW_FULL }
+  }
+  // the final states: match length, offset, literal length (the decoder reads LL first)
+  val (e1, m1) = bwAdd(acc, nb & 7u64, sML, mlLog)
+  val (e2, m2) = bwAdd(e1, m1 & 63u64, sOF, ofLog)
+  val (g1, g2, g3) = bwFlush(cw, e2, m2, wp, cap)
+  val (e3, m3) = bwAdd(g1, g2, sLL, llLog)
+  val sz = bwClose(cw, e3, m3, g3, cap, start)
+  if (sz == BW_FULL || start < pos || sz > OUT_CAP || start - pos > OUT_CAP) { BW_FULL } else { start - pos + sz }
+}
+
+// The content of a compressed block (literals and sequences sections) at cw[CW_OUT..] from
+// the block's nLit literals and nbSeq sequences: its size, or BW_FULL when it does not fit
+// (or is no smaller than `limit`, the block's raw size).
+fun encodeBlockBody(cw: &mut Bytes, nLit: U64, nbSeq: U64, limit: U64): U64 {
+  if (cw.len < CW_FIXED || nLit > LIT_CAP || nbSeq > SEQ_CAP) { return BW_FULL }
+  val cap = CW_OUT + OUT_CAP
+  val l = encodeLiterals(cw, nLit, CW_OUT, cap)
+  if (l == BW_FULL || l > OUT_CAP) { return BW_FULL }
+  val s = encodeSequences(cw, nbSeq, CW_OUT + l, cap)
+  if (s == BW_FULL || s > OUT_CAP - l || l + s >= limit) { return BW_FULL }
+  l + s
+}
+
+// ---------------------------------------------------------------- Laws
+
+// The codes the encoder picks are the decoder's: a length lies in its code's range,
+// baseline <= value < baseline + 2^extra, so the extra bits written are exactly
+// value - baseline and the decoder rebuilds the value. Two steps each: the decoder's
+// tables (fse.clvr: LL_BASE, LL_BITS, ML_BASE, ML_BITS) are these closed forms (proven,
+// `decide` over every entry), and every length is covered by its code's closed form
+// (tested, below).
+inline fun llBaseF(c: U64): U64 =
+  if (c < 16u64) { c } else if (c < 20u64) { 16u64 + 2u64 * (c - 16u64) } else if (c < 22u64) { 24u64 + 4u64 * (c - 20u64) }
+  else if (c < 24u64) { 32u64 + 8u64 * (c - 22u64) } else if (c == 24u64) { 48u64 } else { 1u64 << ((c - 19u64) & 31u64) }
+inline fun llBitsF(c: U64): U64 =
+  if (c < 16u64) { 0u64 } else if (c < 20u64) { 1u64 } else if (c < 22u64) { 2u64 } else if (c < 24u64) { 3u64 }
+  else if (c == 24u64) { 4u64 } else { (c - 19u64) & 31u64 }
+inline fun mlBaseF(c: U64): U64 =
+  if (c < 32u64) { c + 3u64 } else if (c < 36u64) { 35u64 + 2u64 * (c - 32u64) } else if (c < 38u64) { 43u64 + 4u64 * (c - 36u64) }
+  else if (c < 40u64) { 51u64 + 8u64 * (c - 38u64) } else if (c < 42u64) { 67u64 + 16u64 * (c - 40u64) } else if (c == 42u64) { 99u64 }
+  else { (1u64 << ((c - 36u64) & 31u64)) + 3u64 }
+inline fun mlBitsF(c: U64): U64 =
+  if (c < 32u64) { 0u64 } else if (c < 36u64) { 1u64 } else if (c < 38u64) { 2u64 } else if (c < 40u64) { 3u64 }
+  else if (c < 42u64) { 4u64 } else if (c == 42u64) { 5u64 } else { (c - 36u64) & 31u64 }
+
+fun llTablesOk(): Bool {
+  for (c in 0u64 until 36u64) {
+    if (LL_BASE[c].toU64() != llBaseF(c) || LL_BITS[c].toU64() != llBitsF(c)) { return false }
+  }
+  true
+}
+law ll_tables_closed_form(): llTablesOk()
+  proof by decide
+
+fun mlTablesOk(): Bool {
+  for (c in 0u64 until 53u64) {
+    if (ML_BASE[c].toU64() != mlBaseF(c) || ML_BITS[c].toU64() != mlBitsF(c)) { return false }
+  }
+  true
+}
+law ml_tables_closed_form(): mlTablesOk()
+  proof by decide
+
+fun llCodeOk(ll: U64): Bool {
+  val c = llCode(ll)
+  c < 36u64 && llBaseF(c) <= ll && ll - llBaseF(c) < (1u64 << llBitsF(c))
+}
+fun mlCodeOk(mb: U64): Bool {
+  val c = mlCode(mb)
+  c < 53u64 && mlBaseF(c) <= mb + 3u64 && mb + 3u64 - mlBaseF(c) < (1u64 << mlBitsF(c))
+}
+
+// Every length a block can hold is covered (literal lengths up to 2^17 - 1, match lengths up
+// to 2^17 + 2). Tested, not proven: `clever test` samples it in the gate and
+// tests/check_codes.py checks every value against an independent model; the kernel's
+// bit-blaster refuses the claim (its term exceeds 100000 nodes) and evaluating all 2^17
+// values exceeds the data kernel's budget.
+law ll_code_covers(ll: U64): ll >= 131072u64 || llCodeOk(ll)
+law ml_code_covers(mb: U64): mb >= 131072u64 || mlCodeOk(mb)

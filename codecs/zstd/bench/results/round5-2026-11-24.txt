@@ -1,0 +1,117 @@
+== host: Apple M5 Max, load 10.18 14.84 12.72
+== decompression (MB/s of output; ratio clever/libzstd-dctx speed, above 1: Clever faster)
+out/bench5b/frames/bin-1m.1.zst                1048576 B ratio 3.52:  clever    1774 MB/s  libzstd-dctx    1901 MB/s  libzstd-oneshot    1926 MB/s  clever/dctx 0.907
+out/bench5b/frames/bin-1m.3.zst                1048576 B ratio 3.88:  clever    1789 MB/s  libzstd-dctx    1839 MB/s  libzstd-oneshot    1853 MB/s  clever/dctx 0.981
+out/bench5b/frames/bin-1m.9.zst                1048576 B ratio 4.23:  clever    1880 MB/s  libzstd-dctx    2010 MB/s  libzstd-oneshot    2063 MB/s  clever/dctx 0.940
+out/bench5b/frames/bin-1m.19.zst               1048576 B ratio 4.75:  clever    1635 MB/s  libzstd-dctx    1583 MB/s  libzstd-oneshot    1611 MB/s  clever/dctx 1.032
+out/bench5b/frames/bin-4m.1.zst                4194304 B ratio 3.63:  clever    1678 MB/s  libzstd-dctx    1740 MB/s  libzstd-oneshot    1770 MB/s  clever/dctx 0.962
+out/bench5b/frames/bin-4m.3.zst                4194304 B ratio 4.08:  clever    1734 MB/s  libzstd-dctx    1699 MB/s  libzstd-oneshot    1721 MB/s  clever/dctx 1.026
+out/bench5b/frames/bin-4m.9.zst                4194304 B ratio 4.55:  clever    1831 MB/s  libzstd-dctx    1901 MB/s  libzstd-oneshot    1925 MB/s  clever/dctx 0.967
+out/bench5b/frames/bin-4m.19.zst               4194304 B ratio 5.14:  clever    1613 MB/s  libzstd-dctx    1530 MB/s  libzstd-oneshot    1548 MB/s  clever/dctx 1.050
+out/bench5b/frames/bin-64k.1.zst                 65536 B ratio 2.90:  clever    1676 MB/s  libzstd-dctx    1899 MB/s  libzstd-oneshot    1889 MB/s  clever/dctx 0.885
+out/bench5b/frames/bin-64k.3.zst                 65536 B ratio 2.99:  clever    1649 MB/s  libzstd-dctx    1880 MB/s  libzstd-oneshot    1876 MB/s  clever/dctx 0.879
+out/bench5b/frames/bin-64k.9.zst                 65536 B ratio 3.16:  clever    1624 MB/s  libzstd-dctx    1836 MB/s  libzstd-oneshot    1831 MB/s  clever/dctx 0.885
+out/bench5b/frames/bin-64k.19.zst                65536 B ratio 3.53:  clever    1373 MB/s  libzstd-dctx    1553 MB/s  libzstd-oneshot    1553 MB/s  clever/dctx 0.884
+out/bench5b/frames/json-1m.1.zst               1048576 B ratio 5.32:  clever    3658 MB/s  libzstd-dctx    4282 MB/s  libzstd-oneshot    4305 MB/s  clever/dctx 0.856
+out/bench5b/frames/json-1m.3.zst               1048576 B ratio 5.05:  clever    2916 MB/s  libzstd-dctx    3529 MB/s  libzstd-oneshot    3560 MB/s  clever/dctx 0.828
+out/bench5b/frames/json-1m.9.zst               1048576 B ratio 5.21:  clever    2935 MB/s  libzstd-dctx    3326 MB/s  libzstd-oneshot    3330 MB/s  clever/dctx 0.886
+out/bench5b/frames/json-1m.19.zst              1048576 B ratio 5.68:  clever    3869 MB/s  libzstd-dctx    5058 MB/s  libzstd-oneshot    5063 MB/s  clever/dctx 0.765
+out/bench5b/frames/json-4m.1.zst               2800724 B ratio 4.24:  clever    3131 MB/s  libzstd-dctx    3704 MB/s  libzstd-oneshot    3746 MB/s  clever/dctx 0.849
+out/bench5b/frames/json-4m.3.zst               2800724 B ratio 4.12:  clever    2295 MB/s  libzstd-dctx    2716 MB/s  libzstd-oneshot    2760 MB/s  clever/dctx 0.847
+out/bench5b/frames/json-4m.9.zst               2800724 B ratio 4.10:  clever    2224 MB/s  libzstd-dctx    2419 MB/s  libzstd-oneshot    2448 MB/s  clever/dctx 0.919
+out/bench5b/frames/json-4m.19.zst              2800724 B ratio 4.50:  clever    2880 MB/s  libzstd-dctx    3761 MB/s  libzstd-oneshot    3811 MB/s  clever/dctx 0.763
+out/bench5b/frames/json-64k.1.zst                65536 B ratio 5.49:  clever    2940 MB/s  libzstd-dctx    3554 MB/s  libzstd-oneshot    3532 MB/s  clever/dctx 0.828
+out/bench5b/frames/json-64k.3.zst                65536 B ratio 5.48:  clever    2893 MB/s  libzstd-dctx    3472 MB/s  libzstd-oneshot    3462 MB/s  clever/dctx 0.833
+out/bench5b/frames/json-64k.9.zst                65536 B ratio 5.55:  clever    2810 MB/s  libzstd-dctx    3208 MB/s  libzstd-oneshot    3195 MB/s  clever/dctx 0.876
+out/bench5b/frames/json-64k.19.zst               65536 B ratio 6.03:  clever    3007 MB/s  libzstd-dctx    3783 MB/s  libzstd-oneshot    3761 MB/s  clever/dctx 0.796
+out/bench5b/frames/mixed-1m.1.zst              1048576 B ratio 3.23:  clever    1695 MB/s  libzstd-dctx    1991 MB/s  libzstd-oneshot    2023 MB/s  clever/dctx 0.859
+out/bench5b/frames/mixed-1m.3.zst              1048576 B ratio 3.78:  clever    1637 MB/s  libzstd-dctx    1828 MB/s  libzstd-oneshot    1853 MB/s  clever/dctx 0.895
+out/bench5b/frames/mixed-1m.9.zst              1048576 B ratio 4.11:  clever    1716 MB/s  libzstd-dctx    1968 MB/s  libzstd-oneshot    2021 MB/s  clever/dctx 0.857
+out/bench5b/frames/mixed-1m.19.zst             1048576 B ratio 4.37:  clever    1453 MB/s  libzstd-dctx    1536 MB/s  libzstd-oneshot    1550 MB/s  clever/dctx 0.951
+out/bench5b/frames/mixed-4m.1.zst              4194304 B ratio 3.19:  clever    1577 MB/s  libzstd-dctx    1759 MB/s  libzstd-oneshot    1778 MB/s  clever/dctx 0.896
+out/bench5b/frames/mixed-4m.3.zst              4194304 B ratio 3.86:  clever    1467 MB/s  libzstd-dctx    1610 MB/s  libzstd-oneshot    1611 MB/s  clever/dctx 0.894
+out/bench5b/frames/mixed-4m.9.zst              4194304 B ratio 4.26:  clever    1553 MB/s  libzstd-dctx    1743 MB/s  libzstd-oneshot    1769 MB/s  clever/dctx 0.892
+out/bench5b/frames/mixed-4m.19.zst             4194304 B ratio 4.55:  clever    1477 MB/s  libzstd-dctx    1522 MB/s  libzstd-oneshot    1528 MB/s  clever/dctx 0.954
+out/bench5b/frames/mixed-64k.1.zst               65536 B ratio 2.46:  clever    1471 MB/s  libzstd-dctx    1859 MB/s  libzstd-oneshot    1848 MB/s  clever/dctx 0.792
+out/bench5b/frames/mixed-64k.3.zst               65536 B ratio 2.60:  clever    1345 MB/s  libzstd-dctx    1783 MB/s  libzstd-oneshot    1775 MB/s  clever/dctx 0.755
+out/bench5b/frames/mixed-64k.9.zst               65536 B ratio 2.78:  clever    1552 MB/s  libzstd-dctx    1704 MB/s  libzstd-oneshot    1695 MB/s  clever/dctx 0.910
+out/bench5b/frames/mixed-64k.19.zst              65536 B ratio 2.97:  clever    1320 MB/s  libzstd-dctx    1413 MB/s  libzstd-oneshot    1410 MB/s  clever/dctx 0.935
+out/bench5b/frames/src-1m.1.zst                1048576 B ratio 3.37:  clever    1749 MB/s  libzstd-dctx    1956 MB/s  libzstd-oneshot    1976 MB/s  clever/dctx 0.893
+out/bench5b/frames/src-1m.3.zst                1048576 B ratio 3.80:  clever    1680 MB/s  libzstd-dctx    1788 MB/s  libzstd-oneshot    1805 MB/s  clever/dctx 0.942
+out/bench5b/frames/src-1m.9.zst                1048576 B ratio 4.30:  clever    1775 MB/s  libzstd-dctx    1967 MB/s  libzstd-oneshot    1974 MB/s  clever/dctx 0.899
+out/bench5b/frames/src-1m.19.zst               1048576 B ratio 4.68:  clever    1670 MB/s  libzstd-dctx    1809 MB/s  libzstd-oneshot    1829 MB/s  clever/dctx 0.925
+out/bench5b/frames/src-4m.1.zst                4194304 B ratio 3.52:  clever    1741 MB/s  libzstd-dctx    1896 MB/s  libzstd-oneshot    1913 MB/s  clever/dctx 0.920
+out/bench5b/frames/src-4m.3.zst                4194304 B ratio 3.93:  clever    1666 MB/s  libzstd-dctx    1757 MB/s  libzstd-oneshot    1764 MB/s  clever/dctx 0.950
+out/bench5b/frames/src-4m.9.zst                4194304 B ratio 4.57:  clever    1798 MB/s  libzstd-dctx    1978 MB/s  libzstd-oneshot    1994 MB/s  clever/dctx 0.903
+out/bench5b/frames/src-4m.19.zst               4194304 B ratio 5.10:  clever    1753 MB/s  libzstd-dctx    1911 MB/s  libzstd-oneshot    1919 MB/s  clever/dctx 0.922
+out/bench5b/frames/src-64k.1.zst                 65536 B ratio 2.92:  clever    1552 MB/s  libzstd-dctx    1799 MB/s  libzstd-oneshot    1791 MB/s  clever/dctx 0.864
+out/bench5b/frames/src-64k.3.zst                 65536 B ratio 3.11:  clever    1514 MB/s  libzstd-dctx    1655 MB/s  libzstd-oneshot    1651 MB/s  clever/dctx 0.915
+out/bench5b/frames/src-64k.9.zst                 65536 B ratio 3.36:  clever    1483 MB/s  libzstd-dctx    1605 MB/s  libzstd-oneshot    1601 MB/s  clever/dctx 0.924
+out/bench5b/frames/src-64k.19.zst                65536 B ratio 3.48:  clever    1351 MB/s  libzstd-dctx    1451 MB/s  libzstd-oneshot    1442 MB/s  clever/dctx 0.934
+== compression
+out/bench5b/corpus/bin-1m            L1  clever   505.1 MB/s ratio 3.572 | libzstd   889.5 MB/s ratio 3.516 | clever/libzstd 0.564 | libzstd at >= ratio: L2 (3.775) 713.0 MB/s | clever/that 0.704
+out/bench5b/corpus/bin-1m            L3  clever   341.1 MB/s ratio 3.881 | libzstd   660.6 MB/s ratio 3.882 | clever/libzstd 0.512 | libzstd at >= ratio: L3 (3.882) 675.6 MB/s | clever/that 0.503
+out/bench5b/corpus/bin-1m            L9  clever   105.1 MB/s ratio 4.140 | libzstd   117.8 MB/s ratio 4.232 | clever/libzstd 0.871 | libzstd at >= ratio: L6 (4.148) 174.6 MB/s | clever/that 0.571
+out/bench5b/corpus/bin-1m            L19 clever    13.9 MB/s ratio 4.228 | libzstd     6.8 MB/s ratio 4.744 | clever/libzstd 2.041 | libzstd at >= ratio: L8 (4.229) 124.7 MB/s | clever/that 0.112
+out/bench5b/corpus/bin-4m            L1  clever   516.5 MB/s ratio 3.693 | libzstd   868.4 MB/s ratio 3.638 | clever/libzstd 0.595 | libzstd at >= ratio: L2 (3.923) 737.7 MB/s | clever/that 0.701
+out/bench5b/corpus/bin-4m            L3  clever   399.9 MB/s ratio 4.063 | libzstd   668.5 MB/s ratio 4.076 | clever/libzstd 0.599 | libzstd at >= ratio: L3 (4.076) 667.7 MB/s | clever/that 0.599
+out/bench5b/corpus/bin-4m            L9  clever   104.0 MB/s ratio 4.411 | libzstd   121.8 MB/s ratio 4.557 | clever/libzstd 0.853 | libzstd at >= ratio: L7 (4.446) 163.7 MB/s | clever/that 0.630
+out/bench5b/corpus/bin-4m            L19 clever     5.5 MB/s ratio 4.554 | libzstd     5.5 MB/s ratio 5.144 | clever/libzstd 0.989 | libzstd at >= ratio: L9 (4.557) 119.0 MB/s | clever/that 0.045
+out/bench5b/corpus/bin-64k           L1  clever   633.6 MB/s ratio 2.887 | libzstd  1081.9 MB/s ratio 2.898 | clever/libzstd 0.586 | libzstd at >= ratio: L1 (2.898) 1078.3 MB/s | clever/that 0.586
+out/bench5b/corpus/bin-64k           L3  clever   467.6 MB/s ratio 2.989 | libzstd   939.6 MB/s ratio 2.988 | clever/libzstd 0.501 | libzstd at >= ratio: L4 (3.033) 872.4 MB/s | clever/that 0.541
+out/bench5b/corpus/bin-64k           L9  clever   133.7 MB/s ratio 3.048 | libzstd   125.3 MB/s ratio 3.165 | clever/libzstd 1.086 | libzstd at >= ratio: L5 (3.104) 319.1 MB/s | clever/that 0.407
+out/bench5b/corpus/bin-64k           L19 clever    57.8 MB/s ratio 3.059 | libzstd     7.6 MB/s ratio 3.526 | clever/libzstd 7.617 | libzstd at >= ratio: L5 (3.104) 329.2 MB/s | clever/that 0.173
+out/bench5b/corpus/json-1m           L1  clever  1133.6 MB/s ratio 5.245 | libzstd  1986.5 MB/s ratio 5.319 | clever/libzstd 0.572 | libzstd at >= ratio: L1 (5.319) 1989.6 MB/s | clever/that 0.564
+out/bench5b/corpus/json-1m           L3  clever   386.5 MB/s ratio 5.030 | libzstd  1007.0 MB/s ratio 5.051 | clever/libzstd 0.385 | libzstd at >= ratio: L1 (5.319) 1955.1 MB/s | clever/that 0.198
+out/bench5b/corpus/json-1m           L9  clever   223.6 MB/s ratio 5.153 | libzstd   243.5 MB/s ratio 5.206 | clever/libzstd 0.913 | libzstd at >= ratio: L1 (5.319) 1968.6 MB/s | clever/that 0.113
+out/bench5b/corpus/json-1m           L19 clever    58.1 MB/s ratio 5.199 | libzstd     5.4 MB/s ratio 5.680 | clever/libzstd 10.705 | libzstd at >= ratio: L1 (5.319) 1978.8 MB/s | clever/that 0.029
+out/bench5b/corpus/json-4m           L1  clever  1070.6 MB/s ratio 4.164 | libzstd  1736.1 MB/s ratio 4.271 | clever/libzstd 0.616 | libzstd at >= ratio: L1 (4.271) 1759.7 MB/s | clever/that 0.606
+out/bench5b/corpus/json-4m           L3  clever   392.3 MB/s ratio 4.091 | libzstd   770.3 MB/s ratio 4.119 | clever/libzstd 0.508 | libzstd at >= ratio: L1 (4.271) 1725.9 MB/s | clever/that 0.227
+out/bench5b/corpus/json-4m           L9  clever   177.1 MB/s ratio 4.070 | libzstd   195.9 MB/s ratio 4.100 | clever/libzstd 0.909 | libzstd at >= ratio: L1 (4.271) 1721.6 MB/s | clever/that 0.103
+out/bench5b/corpus/json-4m           L19 clever    32.5 MB/s ratio 4.093 | libzstd     5.7 MB/s ratio 4.498 | clever/libzstd 5.779 | libzstd at >= ratio: L1 (4.271) 1726.9 MB/s | clever/that 0.019
+out/bench5b/corpus/json-64k          L1  clever  1103.3 MB/s ratio 5.434 | libzstd  1815.4 MB/s ratio 5.492 | clever/libzstd 0.609 | libzstd at >= ratio: L1 (5.492) 1817.2 MB/s | clever/that 0.607
+out/bench5b/corpus/json-64k          L3  clever   641.2 MB/s ratio 5.464 | libzstd  1322.0 MB/s ratio 5.477 | clever/libzstd 0.484 | libzstd at >= ratio: L1 (5.492) 1816.2 MB/s | clever/that 0.353
+out/bench5b/corpus/json-64k          L9  clever   252.2 MB/s ratio 5.763 | libzstd   242.2 MB/s ratio 5.548 | clever/libzstd 1.052 | libzstd at >= ratio: L15 (5.948) 17.8 MB/s | clever/that 14.192
+out/bench5b/corpus/json-64k          L19 clever    82.4 MB/s ratio 5.789 | libzstd     4.0 MB/s ratio 6.031 | clever/libzstd 20.777 | libzstd at >= ratio: L15 (5.948) 17.8 MB/s | clever/that 4.625
+out/bench5b/corpus/mixed-1m          L1  clever   540.7 MB/s ratio 3.292 | libzstd   923.1 MB/s ratio 3.225 | clever/libzstd 0.591 | libzstd at >= ratio: L2 (3.503) 694.1 MB/s | clever/that 0.781
+out/bench5b/corpus/mixed-1m          L3  clever   315.3 MB/s ratio 3.610 | libzstd   576.3 MB/s ratio 3.799 | clever/libzstd 0.542 | libzstd at >= ratio: L3 (3.799) 584.1 MB/s | clever/that 0.534
+out/bench5b/corpus/mixed-1m          L9  clever   121.7 MB/s ratio 3.871 | libzstd   119.4 MB/s ratio 4.147 | clever/libzstd 1.004 | libzstd at >= ratio: L5 (3.987) 258.6 MB/s | clever/that 0.480
+out/bench5b/corpus/mixed-1m          L19 clever    27.1 MB/s ratio 3.909 | libzstd     6.3 MB/s ratio 4.380 | clever/libzstd 4.300 | libzstd at >= ratio: L5 (3.987) 250.2 MB/s | clever/that 0.110
+out/bench5b/corpus/mixed-4m          L1  clever   543.5 MB/s ratio 3.273 | libzstd   871.4 MB/s ratio 3.190 | clever/libzstd 0.618 | libzstd at >= ratio: L2 (3.519) 706.7 MB/s | clever/that 0.769
+out/bench5b/corpus/mixed-4m          L3  clever   364.2 MB/s ratio 3.677 | libzstd   523.9 MB/s ratio 3.901 | clever/libzstd 0.696 | libzstd at >= ratio: L3 (3.901) 529.7 MB/s | clever/that 0.683
+out/bench5b/corpus/mixed-4m          L9  clever   117.3 MB/s ratio 4.012 | libzstd   123.0 MB/s ratio 4.315 | clever/libzstd 0.948 | libzstd at >= ratio: L5 (4.100) 252.1 MB/s | clever/that 0.467
+out/bench5b/corpus/mixed-4m          L19 clever    12.3 MB/s ratio 4.098 | libzstd     5.9 MB/s ratio 4.578 | clever/libzstd 2.119 | libzstd at >= ratio: L5 (4.100) 254.3 MB/s | clever/that 0.049
+out/bench5b/corpus/mixed-64k         L1  clever   592.7 MB/s ratio 2.470 | libzstd  1050.0 MB/s ratio 2.461 | clever/libzstd 0.568 | libzstd at >= ratio: L2 (2.543) 919.3 MB/s | clever/that 0.649
+out/bench5b/corpus/mixed-64k         L3  clever   397.5 MB/s ratio 2.592 | libzstd   804.1 MB/s ratio 2.596 | clever/libzstd 0.493 | libzstd at >= ratio: L3 (2.596) 805.5 MB/s | clever/that 0.493
+out/bench5b/corpus/mixed-64k         L9  clever   162.5 MB/s ratio 2.685 | libzstd   139.1 MB/s ratio 2.783 | clever/libzstd 1.166 | libzstd at >= ratio: L5 (2.729) 291.4 MB/s | clever/that 0.561
+out/bench5b/corpus/mixed-64k         L19 clever    86.8 MB/s ratio 2.688 | libzstd     8.0 MB/s ratio 2.975 | clever/libzstd 10.809 | libzstd at >= ratio: L5 (2.729) 290.8 MB/s | clever/that 0.299
+out/bench5b/corpus/src-1m            L1  clever   425.2 MB/s ratio 3.401 | libzstd   706.1 MB/s ratio 3.371 | clever/libzstd 0.606 | libzstd at >= ratio: L2 (3.579) 556.5 MB/s | clever/that 0.770
+out/bench5b/corpus/src-1m            L3  clever   326.7 MB/s ratio 3.773 | libzstd   512.7 MB/s ratio 3.805 | clever/libzstd 0.639 | libzstd at >= ratio: L3 (3.805) 513.3 MB/s | clever/that 0.627
+out/bench5b/corpus/src-1m            L9  clever   105.7 MB/s ratio 4.253 | libzstd   116.0 MB/s ratio 4.301 | clever/libzstd 0.913 | libzstd at >= ratio: L8 (4.299) 118.2 MB/s | clever/that 0.895
+out/bench5b/corpus/src-1m            L19 clever    16.6 MB/s ratio 4.327 | libzstd     7.7 MB/s ratio 4.682 | clever/libzstd 2.181 | libzstd at >= ratio: L10 (4.329) 89.8 MB/s | clever/that 0.185
+out/bench5b/corpus/src-4m            L1  clever   422.1 MB/s ratio 3.528 | libzstd   673.7 MB/s ratio 3.517 | clever/libzstd 0.624 | libzstd at >= ratio: L2 (3.696) 528.5 MB/s | clever/that 0.797
+out/bench5b/corpus/src-4m            L3  clever   326.3 MB/s ratio 3.890 | libzstd   463.8 MB/s ratio 3.927 | clever/libzstd 0.703 | libzstd at >= ratio: L3 (3.927) 462.5 MB/s | clever/that 0.706
+out/bench5b/corpus/src-4m            L9  clever    97.1 MB/s ratio 4.485 | libzstd   106.8 MB/s ratio 4.567 | clever/libzstd 0.906 | libzstd at >= ratio: L8 (4.547) 110.1 MB/s | clever/that 0.877
+out/bench5b/corpus/src-4m            L19 clever     5.6 MB/s ratio 4.645 | libzstd     5.8 MB/s ratio 5.100 | clever/libzstd 0.982 | libzstd at >= ratio: L11 (4.648) 58.3 MB/s | clever/that 0.097
+out/bench5b/corpus/src-64k           L1  clever   577.7 MB/s ratio 2.939 | libzstd   968.7 MB/s ratio 2.919 | clever/libzstd 0.606 | libzstd at >= ratio: L2 (2.995) 784.8 MB/s | clever/that 0.737
+out/bench5b/corpus/src-64k           L3  clever   417.7 MB/s ratio 3.106 | libzstd   769.7 MB/s ratio 3.111 | clever/libzstd 0.549 | libzstd at >= ratio: L3 (3.111) 770.5 MB/s | clever/that 0.551
+out/bench5b/corpus/src-64k           L9  clever   146.3 MB/s ratio 3.297 | libzstd   108.7 MB/s ratio 3.365 | clever/libzstd 1.335 | libzstd at >= ratio: L6 (3.314) 207.9 MB/s | clever/that 0.700
+out/bench5b/corpus/src-64k           L19 clever    95.0 MB/s ratio 3.309 | libzstd     8.1 MB/s ratio 3.479 | clever/libzstd 11.742 | libzstd at >= ratio: L6 (3.314) 208.2 MB/s | clever/that 0.462
+== wasm (Node v24.14.1)
+decompress src-1m.3.zst              direct    855 MB/s  llvm    926 MB/s  direct/llvm time 1.078
+decompress src-1m.19.zst             direct    446 MB/s  llvm    468 MB/s  direct/llvm time 1.073
+compress L1 src-1m                   direct    158 MB/s  llvm    211 MB/s  direct/llvm time 1.325
+compress L3 src-1m                   direct    161 MB/s  llvm    200 MB/s  direct/llvm time 1.234
+decompress json-1m.3.zst             direct   1093 MB/s  llvm   1336 MB/s  direct/llvm time 1.217
+decompress json-1m.19.zst            direct   1545 MB/s  llvm   2208 MB/s  direct/llvm time 1.461
+compress L1 json-1m                  direct     55 MB/s  llvm     41 MB/s  direct/llvm time 1.277
+compress L3 json-1m                  direct     86 MB/s  llvm    120 MB/s  direct/llvm time 1.450
+decompress bin-1m.3.zst              direct    300 MB/s  llvm    404 MB/s  direct/llvm time 1.547
+decompress bin-1m.19.zst             direct    353 MB/s  llvm    489 MB/s  direct/llvm time 1.348
+compress L1 bin-1m                   direct    124 MB/s  llvm    167 MB/s  direct/llvm time 1.374
+compress L3 bin-1m                   direct     96 MB/s  llvm    124 MB/s  direct/llvm time 1.285
+decompress mixed-4m.3.zst            direct    383 MB/s  llvm    473 MB/s  direct/llvm time 1.224
+decompress mixed-4m.19.zst           direct    623 MB/s  llvm    748 MB/s  direct/llvm time 1.171
+compress L1 mixed-4m                 direct    261 MB/s  llvm    366 MB/s  direct/llvm time 1.392
+compress L3 mixed-4m                 direct    208 MB/s  llvm    281 MB/s  direct/llvm time 1.335
+== load after: 16.02 10.43 9.51

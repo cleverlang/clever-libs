@@ -1,0 +1,448 @@
+package zstd
+
+// Huffman encoding of literals (RFC 8878 §4.2, the encoder's side): code lengths of at most
+// HUF_MAX_BITS for the byte counts, the canonical codes the decoder's table implies, the tree
+// description (weights, FSE-compressed or direct), and the streams.
+
+const HUF_MAX_BITS: U64 = 11u64
+
+// Byte counts of cw[at, at + n) to CW_HCNT: (largest symbol, distinct symbols, largest count).
+fun hufCount(cw: &mut Bytes, at: U64, n: U64): (U64, U64, U64) {
+  if (cw.len < CW_FIXED || at > cw.len || n > cw.len - at) { return (0u64, 0u64, 0u64) }
+  // four count tables at CW_HNODE (scratch until the tree is built), so that a run of one
+  // byte does not wait on its own count: 4 bytes at a time, one to each table
+  for (s in 0u64 until 1024u64) { cw.storeLe32(CW_HNODE + s * 4u64, 0u32) }
+  var i = 0u64
+  while (i < n && n - i >= 4u64 && cw.len >= CW_FIXED) decreases (n - i) {
+    val w = cwGet32(cw, at + i).toU64()
+    val a0 = CW_HNODE + (w & 255u64) * 4u64
+    cwPut32(cw, a0, cwGet32(cw, a0) +% 1u32)
+    val a1 = CW_HNODE + 1024u64 + ((w >> 8) & 255u64) * 4u64
+    cwPut32(cw, a1, cwGet32(cw, a1) +% 1u32)
+    val a2 = CW_HNODE + 2048u64 + ((w >> 16) & 255u64) * 4u64
+    cwPut32(cw, a2, cwGet32(cw, a2) +% 1u32)
+    val a3 = CW_HNODE + 3072u64 + ((w >> 24) & 255u64) * 4u64
+    cwPut32(cw, a3, cwGet32(cw, a3) +% 1u32)
+    i = i + 4u64
+  }
+  while (i < n && cw.len >= CW_FIXED) decreases (n - i) {
+    val a0 = CW_HNODE + cw[at + i].toU64() * 4u64
+    cwPut32(cw, a0, cwGet32(cw, a0) +% 1u32)
+    i = i + 1u64
+  }
+  for (s in 0u64 until 256u64) {
+    val t = CW_HNODE + s * 4u64
+    cw.storeLe32(CW_HCNT + s * 4u64, cw.loadLe32(t) +% cw.loadLe32(t + 1024u64) +% cw.loadLe32(t + 2048u64) +% cw.loadLe32(t + 3072u64))
+  }
+  var maxSym = 0u64
+  var distinct = 0u64
+  var largest = 0u64
+  for (s in 0u64 until 256u64) {
+    val c = cwGet32(cw, CW_HCNT + s * 4u64).toU64()
+    if (c > 0u64) {
+      maxSym = s
+      distinct = distinct + 1u64
+      if (c > largest) { largest = c }
+    }
+  }
+  (maxSym, distinct, largest)
+}
+
+// Sorts the `n` (<= 512) U64 keys at cw[CW_HTMP..] ascending (bottom-up merge sort through
+// CW_HNODE); the result is back at CW_HTMP.
+fun sortKeys(cw: &mut Bytes, n: U64) {
+  if (cw.len < CW_FIXED || n > 512u64) { return }
+  var width = 1u64
+  var inTmp = true
+  for (pass in 0u64 until 10u64) {
+    if (width >= n) { break }
+    val from = if (inTmp) { CW_HTMP } else { CW_HNODE }
+    val to = if (inTmp) { CW_HNODE } else { CW_HTMP }
+    var lo = 0u64
+    for (run in 0u64 until 512u64) {
+      if (lo >= n) { break }
+      val mid = if (n - lo > width) { lo + width } else { n }
+      val hi = if (n - mid > width) { mid + width } else { n }
+      var i = lo
+      var j = mid
+      for (k in lo until hi) {
+        if (i > 512u64 || j > 512u64) { break }
+        val takeI = i < mid && (j >= hi || cwGet64(cw, from + (i & 511u64) * 8u64) <= cwGet64(cw, from + (j & 511u64) * 8u64))
+        if (takeI) {
+          cwPut64(cw, to + (k & 511u64) * 8u64, cwGet64(cw, from + (i & 511u64) * 8u64))
+          i = i + 1u64
+        } else {
+          cwPut64(cw, to + (k & 511u64) * 8u64, cwGet64(cw, from + (j & 511u64) * 8u64))
+          j = j + 1u64
+        }
+      }
+      lo = hi
+    }
+    inTmp = !inTmp
+    width = width * 2u64
+  }
+  if (!inTmp) {
+    for (k in 0u64 until n) { cwPut64(cw, CW_HTMP + k * 8u64, cwGet64(cw, CW_HNODE + k * 8u64)) }
+  }
+}
+
+// Code lengths of the counts at CW_HCNT (symbols 0..maxSym, at least two of them present)
+// into the low byte of CW_HCODE's entries, at most HUF_MAX_BITS, the code complete (its
+// Kraft sum exactly 1, since the decoder infers the last weight). Returns the longest.
+fun hufLengths(cw: &mut Bytes, maxSym: U64): U64 {
+  if (cw.len < CW_FIXED || maxSym > 255u64) { return 0u64 }
+  // the present symbols sorted by count (then symbol): key count << 8 | symbol
+  var n = 0u64
+  for (s in 0u64 until maxSym + 1u64) {
+    cwPut32(cw, CW_HCODE + s * 4u64, 0u32)
+    val c = cwGet32(cw, CW_HCNT + s * 4u64).toU64()
+    if (c > 0u64 && n < 256u64) {
+      cwPut64(cw, CW_HTMP + n * 8u64, (c << 8) | s)
+      n = n + 1u64
+    }
+  }
+  for (s in maxSym + 1u64 until 256u64) { cwPut32(cw, CW_HCODE + s * 4u64, 0u32) }
+  if (n < 2u64) { return 0u64 }
+  sortKeys(cw, n)
+  // the tree (two queues): nodes 0..n-1 the sorted leaves, n.. the internal ones; a node is
+  // weight | parent << 40 at CW_HNODE (after the sort, which used it as scratch)
+  for (i in 0u64 until n) { cwPut64(cw, CW_HNODE + i * 8u64, cwGet64(cw, CW_HTMP + i * 8u64) >> 8) }
+  var leaf = 0u64
+  var inner = n
+  for (k in n until 2u64 * n - 1u64) {
+    // the two lightest of the next leaf and the next internal node, twice
+    var pick = 0u64
+    var w = 0u64
+    for (t in 0u64 until 2u64) {
+      if (leaf > 512u64 || inner > 512u64 || w > 0xFFFFFFFFFFu64) { return 0u64 }
+      val lw = if (leaf < n) { cwGet64(cw, CW_HNODE + (leaf & 511u64) * 8u64) & 0xFFFFFFFFFFu64 } else { 0xFFFFFFFFFFFFu64 }
+      val iw = if (inner < k) { cwGet64(cw, CW_HNODE + (inner & 511u64) * 8u64) & 0xFFFFFFFFFFu64 } else { 0xFFFFFFFFFFFFu64 }
+      if (lw <= iw) { pick = leaf; leaf = leaf + 1u64; w = w + (lw & 0xFFFFFFFFu64) }
+      else { pick = inner; inner = inner + 1u64; w = w + (iw & 0xFFFFFFFFu64) }
+      val old = cwGet64(cw, CW_HNODE + (pick & 511u64) * 8u64)
+      cwPut64(cw, CW_HNODE + (pick & 511u64) * 8u64, (old & 0xFFFFFFFFFFu64) | (k << 40))
+    }
+    cwPut64(cw, CW_HNODE + (k & 511u64) * 8u64, w & 0xFFFFFFFFFFu64)
+  }
+  // depths, from the root down (a parent's index is above its children's): kept in the
+  // weight field once a node's own weight is no longer needed
+  val root = 2u64 * n - 2u64
+  cwPut64(cw, CW_HNODE + (root & 511u64) * 8u64, 0u64)
+  for (r in 0u64 until 2u64 * n - 2u64) {
+    val x = root - 1u64 - r
+    val e = cwGet64(cw, CW_HNODE + (x & 511u64) * 8u64)
+    val parent = (e >> 40) & 511u64
+    val d = (cwGet64(cw, CW_HNODE + parent * 8u64) & 0xFFFFu64) + 1u64
+    cwPut64(cw, CW_HNODE + (x & 511u64) * 8u64, (e & 0xFFFFFF0000000000u64) | (d & 0xFFFFu64))
+  }
+  // the leaves' lengths, clamped; the Kraft sum K in units of 2^-HUF_MAX_BITS
+  val L = HUF_MAX_BITS
+  var K = 0u64
+  for (i in 0u64 until n) {
+    var d = cwGet64(cw, CW_HNODE + (i & 511u64) * 8u64) & 0xFFFFu64
+    if (d > L) { d = L }
+    if (d == 0u64) { d = 1u64 }
+    cwPut64(cw, CW_HNODE + (i & 511u64) * 8u64, d)
+    if (K > 0x100000u64) { return 0u64 }
+    K = K + (1u64 << (L - d))
+  }
+  // too long a code was clamped (K > 2^L): lengthen the least frequent codes
+  for (round in 0u64 until 64u64) {
+    if (K <= (1u64 << L)) { break }
+    for (i in 0u64 until n) {
+      val d = cwGet64(cw, CW_HNODE + (i & 511u64) * 8u64) & 15u64
+      if (K > (1u64 << L) && d < L && d >= 1u64 && K <= 0x100000u64) {
+        K = K - (1u64 << (L - d - 1u64))
+        cwPut64(cw, CW_HNODE + (i & 511u64) * 8u64, d + 1u64)
+      }
+    }
+  }
+  // room left (K < 2^L): shorten the most frequent codes, longest first, while it fits
+  for (round in 0u64 until 64u64) {
+    if (K >= (1u64 << L)) { break }
+    for (len in 0u64 until L) {
+      val d = L - len
+      for (r in 0u64 until n) {
+        val i = n - 1u64 - r
+        val cur = cwGet64(cw, CW_HNODE + (i & 511u64) * 8u64) & 15u64
+        if (cur == d && d > 1u64 && K <= 0x100000u64 && K + (1u64 << (L - d)) <= (1u64 << L)) {
+          K = K + (1u64 << (L - d))
+          cwPut64(cw, CW_HNODE + (i & 511u64) * 8u64, d - 1u64)
+        }
+      }
+    }
+  }
+  if (K != (1u64 << L)) { return 0u64 }
+  var maxLen = 0u64
+  for (i in 0u64 until n) {
+    val d = cwGet64(cw, CW_HNODE + (i & 511u64) * 8u64) & 15u64
+    val s = cwGet64(cw, CW_HTMP + (i & 511u64) * 8u64) & 255u64
+    cwPut32(cw, CW_HCODE + s * 4u64, d.truncU32())
+    if (d > maxLen) { maxLen = d }
+  }
+  maxLen
+}
+
+// The canonical codes the decoder's table gives (huffman.clvr, readHuffmanTree): weight
+// w = tl + 1 - length, weight 1 first, symbols in order; a symbol at table position pos
+// has the code pos >> (w - 1). CW_HCODE's entries become code << 8 | length.
+fun hufCodes(cw: &mut Bytes, maxSym: U64, tl: U64) {
+  if (cw.len < CW_FIXED || maxSym > 255u64 || tl > 12u64) { return }
+  var pos = 0u64
+  for (w in 1u64 until tl + 1u64) {
+    val len = tl + 1u64 - w
+    for (s in 0u64 until maxSym + 1u64) {
+      val e = cwGet32(cw, CW_HCODE + s * 4u64).toU64()
+      if ((e & 255u64) == len && pos <= 0x10000u64) {
+        cwPut32(cw, CW_HCODE + s * 4u64, (((pos >> (w - 1u64)) << 8) | len).truncU32())
+        pos = pos + (1u64 << (w - 1u64))
+      }
+    }
+  }
+}
+
+// The weights of symbols 0..maxSym - 1 (the last one is implied) to CW_WGT.
+fun hufWeights(cw: &mut Bytes, maxSym: U64, tl: U64) {
+  if (cw.len < CW_FIXED || maxSym > 255u64 || tl > 12u64) { return }
+  for (s in 0u64 until maxSym) {
+    val len = cwGet32(cw, CW_HCODE + s * 4u64).toU64() & 255u64
+    cwPut8(cw, CW_WGT + s, (if (len == 0u64 || len > tl) { 0u64 } else { tl + 1u64 - len }).truncU8())
+  }
+}
+
+// The tree description (§4.2.1) of symbols 0..maxSym at cw[pos..]: the FSE-compressed
+// weights when they fit in 127 bytes, else the direct form (at most 128 weights): the
+// bytes written, or BW_FULL when neither fits.
+fun hufWriteTree(cw: &mut Bytes, pos: U64, cap: U64, maxSym: U64, tl: U64): U64 {
+  if (cw.len < CW_FIXED || pos >= cap || cap > cw.len || maxSym > 255u64 || maxSym == 0u64) { return BW_FULL }
+  hufWeights(cw, maxSym, tl)
+  val n = maxSym
+  val f = fseWeights(cw, pos + 1u64, cap, n)
+  if (f != BW_FULL && f < 128u64 && f > 0u64 && pos < cap) {
+    cwPut8(cw, pos, f.truncU8())
+    return f + 1u64
+  }
+  if (n > 128u64 || pos > cap || cap - pos < 1u64 + (n + 1u64) / 2u64) { return BW_FULL }
+  cwPut8(cw, pos, (127u64 + n).truncU8())
+  for (i in 0u64 until (n + 1u64) / 2u64) {
+    val hi = cwGet8(cw, CW_WGT + 2u64 * i).toU64()
+    val lo = if (2u64 * i + 1u64 < n) { cwGet8(cw, CW_WGT + 2u64 * i + 1u64).toU64() } else { 0u64 }
+    cwPut8(cw, pos + 1u64 + i, ((hi << 4) | (lo & 15u64)).truncU8())
+  }
+  1u64 + (n + 1u64) / 2u64
+}
+
+// The n weights at CW_WGT FSE-compressed (accuracy log at most 6) at cw[pos..]: the bytes,
+// or BW_FULL (also when one weight value is all there is: its states would read no bits,
+// and the two-state decoder could not tell where to stop).
+fun fseWeights(cw: &mut Bytes, pos: U64, cap: U64, n: U64): U64 {
+  if (cw.len < CW_FIXED || n < 2u64 || n > 255u64 || pos > cap || cap > cw.len) { return BW_FULL }
+  for (s in 0u64 until 16u64) { cwPut32(cw, CW_FCNT + s * 4u64, 0u32) }
+  var maxW = 0u64
+  for (i in 0u64 until n) {
+    val w = cwGet8(cw, CW_WGT + i).toU64() & 15u64
+    cwPut32(cw, CW_FCNT + w * 4u64, cwGet32(cw, CW_FCNT + w * 4u64) +% 1u32)
+    if (w > maxW) { maxW = w }
+  }
+  var distinct = 0u64
+  for (s in 0u64 until 16u64) { if (cwGet32(cw, CW_FCNT + s * 4u64) != 0u32 && distinct < 16u64) { distinct = distinct + 1u64 } }
+  if (distinct < 2u64) { return BW_FULL }
+  val tl = fseTableLog(n, distinct, 6u64)
+  if (isError(fseNormalize(cw, maxW, n, tl))) { return BW_FULL }
+  val h = fseWriteNCount(cw, pos, cap, maxW, tl)
+  if (h == BW_FULL || h > cap - pos) { return BW_FULL }
+  val st = CW_FSTATE + 3u64 * 1024u64
+  val tt = CW_FTT + 3u64 * 512u64
+  fseBuildCTable(cw, st, tt, maxW, tl)
+  // two states, as FSE_compress_usingCTable: the weights from the last one back
+  val start = pos + h
+  var acc = 0u64
+  var nb = 0u64
+  var p = start
+  var i = n
+  var s1 = 0u64
+  var s2 = 0u64
+  if ((n & 1u64) == 1u64) {
+    s1 = fseInitState(cw, st, tt, cwGet8(cw, CW_WGT + i - 1u64).toU64(), tl)
+    s2 = fseInitState(cw, st, tt, cwGet8(cw, CW_WGT + i - 2u64).toU64(), tl)
+    i = i - 2u64
+    if (i >= 1u64) {
+      val (ns, v, k) = fseStep(cw, st, tt, s1, cwGet8(cw, CW_WGT + i - 1u64).toU64(), tl)
+      s1 = ns
+      val (a, b) = bwAdd(acc, nb, v, k)
+      acc = a; nb = b
+      i = i - 1u64
+      val (fa, fb, fp) = bwFlush(cw, acc, nb, p, cap)
+      acc = fa; nb = fb; p = fp
+    }
+  } else {
+    s2 = fseInitState(cw, st, tt, cwGet8(cw, CW_WGT + i - 1u64).toU64(), tl)
+    s1 = fseInitState(cw, st, tt, cwGet8(cw, CW_WGT + i - 2u64).toU64(), tl)
+    i = i - 2u64
+  }
+  // i is even now: pairs, the second state first
+  while (i >= 2u64) decreases (i) {
+    if (i > 255u64) { return BW_FULL }
+    val (n2, v2, k2) = fseStep(cw, st, tt, s2, cwGet8(cw, CW_WGT + i - 1u64).toU64(), tl)
+    s2 = n2
+    val (a, b) = bwAdd(acc, nb, v2, k2)
+    val (n1, v1, k1) = fseStep(cw, st, tt, s1, cwGet8(cw, CW_WGT + i - 2u64).toU64(), tl)
+    s1 = n1
+    val (a2, b2) = bwAdd(a, b, v1, k1)
+    val (fa, fb, fp) = bwFlush(cw, a2, b2, p, cap)
+    acc = fa; nb = fb; p = fp
+    i = i - 2u64
+  }
+  val (a, b) = bwAdd(acc, nb, s2, tl)
+  val (a2, b2) = bwAdd(a, b, s1, tl)
+  val (fa, fb, fp) = bwFlush(cw, a2, b2, p, cap)
+  val sz = bwClose(cw, fa, fb, fp, cap, start)
+  if (sz == BW_FULL || sz > OUT_CAP || h > OUT_CAP) { BW_FULL } else { h + sz }
+}
+
+// One Huffman stream of the literals cw[at, at + n) at cw[pos..]: the bytes, or BW_FULL.
+// Symbols are written last first, so the decoder reads them in order.
+fun hufStream(cw: &mut Bytes, at: U64, n: U64, pos: U64, cap: U64): U64 {
+  if (cw.len < CW_FIXED || at > cw.len || n > cw.len - at || pos > cap || cap > cw.len) { return BW_FULL }
+  var acc = 0u64
+  var nb = 0u64
+  var p = pos
+  var i = n
+  // five codes of at most 11 bits between flushes (fewer than 8 bits pending: at most 62)
+  while (i >= 5u64 && i <= n && cw.len >= CW_FIXED) decreases (i) {
+    val q = at + i - 5u64
+    val e0 = cw.loadLe32(CW_HCODE + cw[q + 4u64].toU64() * 4u64).toU64()
+    val e1 = cw.loadLe32(CW_HCODE + cw[q + 3u64].toU64() * 4u64).toU64()
+    val e2 = cw.loadLe32(CW_HCODE + cw[q + 2u64].toU64() * 4u64).toU64()
+    val e3 = cw.loadLe32(CW_HCODE + cw[q + 1u64].toU64() * 4u64).toU64()
+    val e4 = cw.loadLe32(CW_HCODE + cw[q].toU64() * 4u64).toU64()
+    val (a0, n0) = bwAdd(acc, nb & 7u64, e0 >> 8, e0 & 15u64)
+    val (a1, n1) = bwAdd(a0, n0, e1 >> 8, e1 & 15u64)
+    val (a2, n2) = bwAdd(a1, n1, e2 >> 8, e2 & 15u64)
+    val (a3, n3) = bwAdd(a2, n2, e3 >> 8, e3 & 15u64)
+    val (a4, n4) = bwAdd(a3, n3, e4 >> 8, e4 & 15u64)
+    i = i - 5u64
+    val (fa, fb, fp) = bwFlush(cw, a4, n4, p, cap)
+    acc = fa; nb = fb; p = fp
+    if (p == BW_FULL) { return BW_FULL }
+  }
+  while (i > 0u64) decreases (i) {
+    val e = cwGet32(cw, CW_HCODE + cwGet8(cw, at + i - 1u64).toU64() * 4u64).toU64()
+    val (a, b) = bwAdd(acc, nb & 63u64, e >> 8, e & 15u64)
+    i = i - 1u64
+    val (fa, fb, fp) = bwFlush(cw, a, b, p, cap)
+    acc = fa; nb = fb; p = fp
+    if (p == BW_FULL) { return BW_FULL }
+  }
+  bwClose(cw, acc, nb, p, cap, pos)
+}
+
+// The literals section (§3.1.1.3.1) of cw[CW_LIT, CW_LIT + n) at cw[pos..]: the bytes
+// written, or BW_FULL. Huffman-coded when that is smaller (1 stream below 256 literals, 4
+// streams from there), RLE when every literal is the same, raw otherwise.
+fun encodeLiterals(cw: &mut Bytes, n: U64, pos: U64, cap: U64): U64 {
+  if (cw.len < CW_FIXED || n > LIT_CAP || pos > cap || cap > cw.len) { return BW_FULL }
+  val (maxSym, distinct, largest) = hufCount(cw, CW_LIT, n)
+  if (distinct == 1u64 && n > 2u64) { return writeLitHeader(cw, pos, cap, 1u64, n, 0u64, true) }
+  // few literals, or nearly flat counts: raw (HUF_compress's thresholds)
+  val h = if (n < 64u64 || largest <= (n >> 7) + 4u64 || distinct < 2u64) { BW_FULL } else { hufLiterals(cw, n, pos, cap, maxSym) }
+  if (h != BW_FULL) { h } else { writeRawLiterals(cw, pos, cap, n) }
+}
+
+// The Huffman-coded literals section of the n literals (counts at CW_HCNT, largest symbol
+// maxSym) at cw[pos..]: its size when it is smaller than the raw section, else BW_FULL.
+fun hufLiterals(cw: &mut Bytes, n: U64, pos: U64, cap: U64, maxSym: U64): U64 {
+  if (cw.len < CW_FIXED || n > LIT_CAP || n < 6u64 || pos > cap || cap > cw.len) { return BW_FULL }
+  val raw = (if (n < 32u64) { 1u64 } else if (n < 4096u64) { 2u64 } else { 3u64 }) + n
+  val tl = hufLengths(cw, maxSym)
+  if (tl == 0u64) { return BW_FULL }
+  hufCodes(cw, maxSym, tl)
+  val single = n < 256u64
+  val hlen = (if (single) { 3u64 } else if (n < 1024u64) { 3u64 } else if (n < 16384u64) { 4u64 } else { 5u64 }) & 7u64
+  if (cap - pos < 16u64) { return BW_FULL }
+  val tpos = pos + hlen
+  val t = hufWriteTree(cw, tpos, cap, maxSym, tl)
+  if (t == BW_FULL || t > cap - tpos || t > OUT_CAP) { return BW_FULL }
+  val spos = tpos + t
+  var cn = 0u64
+  if (single) {
+    val s = hufStream(cw, CW_LIT, n, spos, cap)
+    if (s == BW_FULL || s > OUT_CAP) { return BW_FULL }
+    cn = t + s
+  } else {
+    if (cap - spos < 6u64) { return BW_FULL }
+    val seg = (n + 3u64) / 4u64
+    var p = spos + 6u64
+    for (k in 0u64 until 4u64) {
+      val len = if (k < 3u64) { seg } else { n - 3u64 * seg }
+      if (p > cap) { return BW_FULL }
+      val s = hufStream(cw, CW_LIT + k * seg, len, p, cap)
+      if (s == BW_FULL || s > 0xFFFFu64 || p > OUT_CAP + CW_OUT) { return BW_FULL }
+      if (k < 3u64) { cwPut16(cw, spos + 2u64 * k, s.truncU16()) }
+      p = p + s
+    }
+    cn = p - tpos
+  }
+  // only when it is smaller than the raw literals
+  if (cn >= (1u64 << 18) || hlen + cn >= raw || (single && cn >= 1024u64)) { return BW_FULL }
+  val sf = if (single) { 0u64 } else if (hlen == 3u64) { 1u64 } else if (hlen == 4u64) { 2u64 } else { 3u64 }
+  writeHufHeader(cw, pos, sf, n, cn)
+  hlen + cn
+}
+
+// The header of a raw (kind 0) or RLE (kind 1) literals section (1, 2 or 3 bytes for sizes
+// below 32, 4096, 2^20) and its content: its size, or BW_FULL.
+fun writeLitHeader(cw: &mut Bytes, pos: U64, cap: U64, kind: U64, n: U64, at: U64, rle: Bool): U64 {
+  if (n > LIT_CAP) { return BW_FULL }
+  val body = if (rle) { 1u64 } else { n }
+  // room for the header, the content and the header's 4-byte store
+  if (cw.len < CW_FIXED || pos > cap || cap > cw.len || cap - pos < 11u64 || cap - pos - 11u64 < body) { return BW_FULL }
+  if (n < 32u64) {
+    cwPut32(cw, pos, (kind | (n << 3)).truncU32())
+    litBody(cw, pos + 1u64, n, rle)
+    return 1u64 + body
+  }
+  if (n < 4096u64) {
+    cwPut32(cw, pos, (kind | (1u64 << 2) | (n << 4)).truncU32())
+    litBody(cw, pos + 2u64, n, rle)
+    return 2u64 + body
+  }
+  cwPut32(cw, pos, (kind | (3u64 << 2) | (n << 4)).truncU32())
+  litBody(cw, pos + 3u64, n, rle)
+  3u64 + body
+}
+
+// The content of a raw or RLE literals section at cw[at..]: the n literals, or the first.
+fun litBody(cw: &mut Bytes, at: U64, n: U64, rle: Bool) {
+  if (rle) {
+    cwPut8(cw, at, cwGet8(cw, CW_LIT))
+  } else if (n <= LIT_CAP && at >= CW_OUT && at <= cw.len && n <= cw.len - at) {
+    // 8 bytes at a time (the literals' region ends before CW_OUT), then the rest
+    var i = 0u64
+    while (i <= n && n - i >= 8u64) decreases (n - i) {
+      cwPut64(cw, at + i, cwGet64(cw, CW_LIT + i))
+      i = i + 8u64
+    }
+    while (i < n) decreases (n - i) {
+      cwPut8(cw, at + i, cwGet8(cw, CW_LIT + i))
+      i = i + 1u64
+    }
+  }
+}
+
+// A raw literals section: its size, or BW_FULL.
+fun writeRawLiterals(cw: &mut Bytes, pos: U64, cap: U64, n: U64): U64 = writeLitHeader(cw, pos, cap, 0u64, n, CW_LIT, false)
+
+// The header of a Huffman literals section (§3.1.1.3.1.1): size format sf, n literals,
+// cn compressed bytes (tree description and streams).
+fun writeHufHeader(cw: &mut Bytes, pos: U64, sf: U64, n: U64, cn: U64) {
+  if (cw.len < CW_FIXED || pos > CW_FIXED - 8u64) { return }
+  if (sf <= 1u64) {
+    cwPut32(cw, pos, (2u64 | (sf << 2) | ((n & 0x3FFu64) << 4) | ((cn & 0x3FFu64) << 14)).truncU32() | (cwGet32(cw, pos) & 0xFF000000u32))
+  } else if (sf == 2u64) {
+    cwPut32(cw, pos, (2u64 | (2u64 << 2) | ((n & 0x3FFFu64) << 4) | ((cn & 0x3FFFu64) << 18)).truncU32())
+  } else {
+    cwPut32(cw, pos, (2u64 | (3u64 << 2) | ((n & 0x3FFFFu64) << 4) | ((cn & 0x3FFu64) << 22)).truncU32())
+    cwPut8(cw, pos + 4u64, ((cn >> 10) & 255u64).truncU8())
+  }
+}

@@ -1,0 +1,13 @@
+package unit
+
+import zstd.*
+
+// The predefined table of `kind` (0 LL, 1 OF, 2 ML) as its entries.
+fun predef(kind: U64): Buf<U64> {
+  var ws = Bytes.zeros(WS_SIZE)
+  buildPredefTable(ws, WS_LLT, kind)
+  val n = if (kind == KIND_OF) { 32u64 } else { 64u64 }
+  var out = Buf<U64>()
+  for (i in 0u64 until n) { out.push(ws.loadLe64(WS_LLT + i * 8u64)) }
+  out
+}

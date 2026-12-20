@@ -1,0 +1,4 @@
+# Laws that are tested, not proven (tests/run.sh property-tests each; README.md, "Proofs").
+# FILE LAW
+src/block_enc.clvr ll_code_covers
+src/block_enc.clvr ml_code_covers

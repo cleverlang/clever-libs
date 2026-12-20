@@ -1,0 +1,48 @@
+package zstd
+
+// The encoder's workspace (ZSTD_CCtx's role): one caller-provided byte buffer. A fixed part
+// (one block's literals, sequences, codes and output; the entropy tables) is followed by
+// the match finder's hash and chain tables, sized from the level and the input. Offsets
+// in bytes.
+
+const CW_LIT: U64 = 0u64                  // the block's literals (+ 32 bytes of slack)
+const CW_SEQ: U64 = 131136u64             // the block's sequences: 12 bytes each
+const SEQ_CAP: U64 = 43712u64             // more than 2^17 / 3: a sequence covers 3 or more bytes
+const CW_CODE: U64 = 655680u64            // their LL, OF and ML codes: SEQ_CAP bytes each
+const CW_OUT: U64 = 786816u64             // the compressed block being built
+const OUT_CAP: U64 = 135168u64            // LIT_CAP + 4 KiB: headers and tables
+const CW_HCNT: U64 = 921984u64            // byte counts: 256 U32
+const CW_HCODE: U64 = 923008u64           // Huffman codes: 256 U32 (code << 8 | length)
+const CW_HNODE: U64 = 924032u64           // Huffman tree building: 512 U64
+const CW_HTMP: U64 = 928128u64            // sort scratch: 512 U64
+const CW_FCNT: U64 = 932224u64            // FSE counts: 64 U32
+const CW_FNORM: U64 = 932480u64           // FSE normalized counts: 64 U16 (0xFFFF for -1)
+const CW_FSTATE: U64 = 932608u64          // FSE state tables: 3 x 512 U16 (LL, OF, ML) + 64 (weights)
+const CW_FTT: U64 = 935808u64             // FSE symbol transforms: 4 x 64 U64
+const CW_WGT: U64 = 937856u64             // Huffman weights to describe: 256 bytes
+const CW_PREV: U64 = 938112u64            // the previous block's sequence tables: 3 x (log, mode)
+const CW_FIXED: U64 = 938176u64           // end of the fixed part: the match tables follow
+
+// Bytes of the match tables of a strategy: 2^hashLog U32 heads; with hash chains or the
+// double hash (1, 2) also 2^chainLog U32s; with rows of 16 (3) also a tag byte per entry
+// and a head byte per row.
+inline fun cwTables(hashLog: U64, chainLog: U64, strategy: U64): U64 =
+  (4u64 << (hashLog & 31u64)) +
+    (if (strategy == 1u64 || strategy == 2u64) { 4u64 << (chainLog & 31u64) }
+     else if (strategy == 3u64) { (1u64 << (hashLog & 31u64)) + (1u64 << ((hashLog -% 4u64) & 31u64)) }
+     else { 0u64 })
+
+// Workspace reads and writes for the encoder, each checked where it happens (an access
+// outside the workspace reads 0 and writes nothing; none is, every offset is a region's
+// base plus a masked or bounded index, and the checks give the fact engine what it needs).
+inline fun cwGet8(cw: &Bytes, at: U64): U8 = if (at < cw.len) { cw[at] } else { 0u8 }
+inline fun cwGet16(cw: &Bytes, at: U64): U16 =
+  if (at <= cw.len && cw.len - at >= 2u64) { cw.loadLe16(at) } else { 0u16 }
+inline fun cwGet32(cw: &Bytes, at: U64): U32 =
+  if (at <= cw.len && cw.len - at >= 4u64) { cw.loadLe32(at) } else { 0u32 }
+inline fun cwGet64(cw: &Bytes, at: U64): U64 =
+  if (at <= cw.len && cw.len - at >= 8u64) { cw.loadLe64(at) } else { 0u64 }
+inline fun cwPut8(cw: &mut Bytes, at: U64, v: U8) { if (at < cw.len) { cw[at] = v } }
+inline fun cwPut16(cw: &mut Bytes, at: U64, v: U16) { if (at <= cw.len && cw.len - at >= 2u64) { cw.storeLe16(at, v) } }
+inline fun cwPut32(cw: &mut Bytes, at: U64, v: U32) { if (at <= cw.len && cw.len - at >= 4u64) { cw.storeLe32(at, v) } }
+inline fun cwPut64(cw: &mut Bytes, at: U64, v: U64) { if (at <= cw.len && cw.len - at >= 8u64) { cw.storeLe64(at, v) } }

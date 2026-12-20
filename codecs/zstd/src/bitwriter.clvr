@@ -1,0 +1,48 @@
+package zstd
+
+// The forward bit writer of the encoder (the dual of bitstream.clvr's reader): bits are
+// appended at the low end of a U64 accumulator and flushed to the workspace 8 bytes at a
+// time (the bytes past the pending ones are rewritten by the next flush). A writer is
+// (acc, nb, pos): `nb` (< 64) pending bits, `pos` the next byte to write in cw[.., cap).
+// When a flush would pass `cap` the writer stops writing and sets pos = BW_FULL; the
+// caller then drops what it built (a raw block is emitted instead).
+
+const BW_FULL: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+// The low n bits of v (n <= 63) appended: the new (acc, nb). Callers keep nb + n <= 64.
+inline fun bwAdd(acc: U64, nb: U64, v: U64, n: U64): (U64, U64) = (bwAcc(acc, nb, v, n), (nb & 63u64) + (n & 63u64))
+inline fun bwAcc(acc: U64, nb: U64, v: U64, n: U64): U64 =
+  acc | ((v & ((1u64 << (n & 63u64)) - 1u64)) << (nb & 63u64))
+
+// Writes the whole pending bytes: the new (acc, nb, pos).
+inline fun bwFlush(cw: &mut Bytes, acc: U64, nb: U64, pos: U64, cap: U64): (U64, U64, U64) {
+  val k = (nb >> 3) & 7u64
+  if (pos <= cap && cap <= cw.len && cap - pos >= 8u64) {
+    cw.storeLe64(pos, acc)
+    (acc >> (k * 8u64), nb & 7u64, pos + k)
+  } else { (0u64, 0u64, BW_FULL) }
+}
+
+// Ends the stream: the 1 marker bit, the last bytes. The stream's size in bytes from
+// `start`, or BW_FULL.
+inline fun bwClose(cw: &mut Bytes, acc: U64, nb: U64, pos: U64, cap: U64, start: U64): U64 {
+  val (a, n) = bwAdd(acc, nb, 1u64, 1u64)
+  val (a2, n2, p2) = bwFlush(cw, a, n, pos, cap)
+  if (p2 == BW_FULL || p2 < start || p2 >= cw.len) { BW_FULL }
+  else if (n2 > 0u64) { p2 - start + 1u64 } else { p2 - start }
+}
+
+// ---------------------------------------------------------------- Laws
+
+// What the writer appends the reader reads back: a field v of n bits (1 <= n <= 32)
+// appended to an empty accumulator and closed with the marker bit sits right below the
+// marker, so the decoder's first read of n bits after the padding returns v (bitstream.clvr).
+fun writeReadOk(v: U64, n: U64): Bool {
+  val a = bwAcc(0u64, 0u64, v, n)
+  val a2 = bwAcc(a, n, 1u64, 1u64)
+  // the reader's window: the n + 1 written bits on top of a 64-bit word
+  val w = a2 << (63u64 - n)
+  bitTop(w << 1u64, n) == (v & ((1u64 << n) - 1u64))
+}
+law bit_write_read(v: U64, n: U64): !(n >= 1u64 && n <= 32u64) || writeReadOk(v, n)
+  proof by bv

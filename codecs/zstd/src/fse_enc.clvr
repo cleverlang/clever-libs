@@ -1,0 +1,220 @@
+package zstd
+
+// FSE encoding (RFC 8878 §4.1, the encoder's side): normalizing counts, writing the table
+// description, the encoding table, and the per-symbol state step. Counts are U32s at
+// CW_FCNT, normalized counts U16s at CW_FNORM (this encoder never writes -1, every symbol
+// present gets at least 1).
+
+// The accuracy log for `total` symbols of which `distinct` are different, at most maxLog
+// (FSE_optimalTableLog's shape: about log2(total) - 2, enough room for every symbol).
+fun fseTableLog(total: U64, distinct: U64, maxLog: U64): U64 {
+  val h = highbit(total)
+  var tl = if (h >= 7u64) { h - 2u64 } else { 5u64 }
+  val need = highbit(distinct) + 2u64
+  if (tl < need) { tl = need }
+  if (tl < 5u64) { tl = 5u64 }
+  if (tl > maxLog) { tl = maxLog }
+  tl
+}
+
+// Normalizes the counts of symbols 0..maxSym (summing to `total` > 0) to 2^tl: each present
+// symbol gets max(1, round(count * 2^tl / total)), and the difference goes to (or comes from)
+// the largest. 0, or an error when the symbols do not fit.
+fun fseNormalize(cw: &mut Bytes, maxSym: U64, total: U64, tl: U64): U64 {
+  if (cw.len < CW_FIXED || maxSym > 63u64 || total == 0u64 || total > 0xFFFFFFFFu64 || tl < 5u64 || tl > 9u64) {
+    return zerr(ERR_GENERIC)
+  }
+  val size = 1u64 << tl
+  var sum = 0u64
+  var big = 0u64
+  var bigN = 0u64
+  for (s in 0u64 until maxSym + 1u64) {
+    val c = cwGet32(cw, CW_FCNT + s * 4u64).toU64()
+    if (c > total || sum > 65536u64) { return zerr(ERR_GENERIC) }
+    var p = 0u64
+    if (c > 0u64) {
+      // c <= total < 2^32 and tl <= 9: the sum is below 2^42 and does not wrap
+      p = ((c << tl) +% (total >> 1)) / total
+      if (p == 0u64) { p = 1u64 }
+      if (p > bigN) { big = s; bigN = p }
+    }
+    cwPut16(cw, CW_FNORM + s * 2u64, (p & 0xFFFFu64).truncU16())
+    sum = sum + (p & 0xFFFFu64)
+  }
+  if (sum > 4096u64 || maxSym + 1u64 > 64u64) { return zerr(ERR_GENERIC) }
+  if (sum < size) {
+    val b = cwGet16(cw, CW_FNORM + (big & 63u64) * 2u64).toU64()
+    cwPut16(cw, CW_FNORM + (big & 63u64) * 2u64, ((b + (size - sum)) & 0xFFFFu64).truncU16())
+    return 0u64
+  }
+  // too many: take one at a time from the largest counts (never below 1)
+  var over = sum - size
+  for (round in 0u64 until 4096u64) {
+    if (over == 0u64) { break }
+    var best = 64u64
+    var bestN = 1u64
+    for (s in 0u64 until maxSym + 1u64) {
+      val v = cwGet16(cw, CW_FNORM + s * 2u64).toU64()
+      if (v > bestN) { best = s; bestN = v }
+    }
+    if (best >= 64u64 || bestN < 2u64) { return zerr(ERR_GENERIC) }
+    cwPut16(cw, CW_FNORM + best * 2u64, ((bestN - 1u64) & 0xFFFFu64).truncU16())
+    over = over - 1u64
+  }
+  if (over != 0u64) { zerr(ERR_GENERIC) } else { 0u64 }
+}
+
+// Writes the description of the normalized counts (§4.1.1, FSE_writeNCount) at cw[pos..]
+// (before cap): the bytes written, or BW_FULL.
+fun fseWriteNCount(cw: &mut Bytes, pos: U64, cap: U64, maxSym: U64, tl: U64): U64 {
+  if (cw.len < CW_FIXED || maxSym > 63u64 || tl < 5u64 || tl > 9u64 || pos > cap || cap > cw.len) { return BW_FULL }
+  val size = 1u64 << tl
+  val (a1, n1) = bwAdd(0u64, 0u64, tl - 5u64, 4u64)
+  var acc = a1
+  var nb = n1
+  var p = pos
+  var remaining = size + 1u64
+  var threshold = size
+  var nbBits = tl + 1u64
+  var prev0 = false
+  var s = 0u64
+  for (iter in 0u64 until 64u64) {
+    if (s > maxSym || remaining <= 1u64) { break }
+    if (prev0) {
+      var start = s
+      for (z in 0u64 until 64u64) {
+        if (s > maxSym || cwGet16(cw, CW_FNORM + s * 2u64) != 0u16) { break }
+        s = s + 1u64
+      }
+      if (s > maxSym) { return BW_FULL }
+      for (r in 0u64 until 32u64) {
+        if (s < start + 3u64) { break }
+        start = start + 3u64
+        val (a, n) = bwAdd(acc, nb, 3u64, 2u64)
+        acc = a; nb = n
+        val (fa, fn, fp) = bwFlush(cw, acc, nb, p, cap)
+        acc = fa; nb = fn; p = fp
+      }
+      val (a, n) = bwAdd(acc, nb, s - start, 2u64)
+      acc = a; nb = n
+    }
+    if (s > maxSym || threshold == 0u64 || threshold > 1024u64 || remaining > 1025u64) { return BW_FULL }
+    val c = cwGet16(cw, CW_FNORM + s * 2u64).toU64()
+    s = s + 1u64
+    if (c > remaining) { return BW_FULL }
+    val max = (2u64 * threshold - 1u64) -% remaining
+    remaining = remaining - c
+    var v = c + 1u64
+    if (v >= threshold) { v = v +% max }
+    val (a, n) = bwAdd(acc, nb, v, nbBits)
+    acc = a
+    nb = if (v < max && n > 0u64) { n - 1u64 } else { n }
+    prev0 = v == 1u64
+    if (remaining < 1u64) { return BW_FULL }
+    for (k in 0u64 until 16u64) {
+      if (remaining >= threshold || nbBits == 0u64) { break }
+      nbBits = nbBits - 1u64
+      threshold = threshold >> 1
+    }
+    val (fa, fn, fp) = bwFlush(cw, acc, nb, p, cap)
+    acc = fa; nb = fn; p = fp
+  }
+  if (remaining != 1u64) { return BW_FULL }
+  val (fa, fn, fp) = bwFlush(cw, acc, nb, p, cap)
+  if (fp == BW_FULL || fp < pos || fp >= cw.len) { return BW_FULL }
+  if (fn > 0u64) { fp - pos + 1u64 } else { fp - pos }
+}
+
+// The encoding table of the normalized counts (FSE_buildCTable): the next-state table,
+// 2^tl U16s at cw[stAt..] (values 2^tl + cell), and per symbol a U64 at cw[ttAt..]:
+// deltaFindState (low 32 bits, two's complement) | deltaNbBits << 32. A count of 0xFFFF
+// is the "less than 1" probability of the predefined tables: one cell, at the table's end.
+fun fseBuildCTable(cw: &mut Bytes, stAt: U64, ttAt: U64, maxSym: U64, tl: U64) {
+  if (cw.len < CW_FIXED || maxSym > 63u64 || tl < 5u64 || tl > 9u64 || stAt > CW_FIXED - 1024u64 ||
+      ttAt > CW_FIXED - 512u64) { return }
+  val size = 1u64 << tl
+  val mask = size - 1u64
+  val step = (size >> 1) + (size >> 3) + 3u64
+  // the spread, as the decoder builds it: the symbol of each cell, kept for now in the
+  // state table's slot of that cell; low-probability symbols take the last cells
+  var high = size - 1u64
+  for (s in 0u64 until maxSym + 1u64) {
+    if (cwGet16(cw, CW_FNORM + s * 2u64) == 0xFFFFu16) {
+      cwPut16(cw, stAt + (high & mask) * 2u64, (s & 0xFFu64).truncU16())
+      high = high -% 1u64
+    }
+  }
+  var p = 0u64
+  for (s in 0u64 until maxSym + 1u64) {
+    val c = cwGet16(cw, CW_FNORM + s * 2u64).toU64()
+    if (c != 0xFFFFu64) {
+      for (i in 0u64 until c) {
+        if (i < size && p < size) {
+          cwPut16(cw, stAt + p * 2u64, (s & 0xFFu64).truncU16())
+          p = (p + step) & mask
+          for (k in 0u64 until size) {
+            if (p <= high) { break }
+            p = (p + step) & mask
+          }
+        }
+      }
+    }
+  }
+  // cumulated counts: where each symbol's states start in the next-state table (CW_FCNT
+  // is reused: its counts are no longer needed); "less than 1" counts as 1
+  var total = 0u64
+  for (s in 0u64 until maxSym + 1u64) {
+    cwPut32(cw, CW_FCNT + s * 4u64, (total & 0xFFFFu64).truncU32())
+    val c = cwGet16(cw, CW_FNORM + s * 2u64).toU64()
+    if (total > 1024u64) { return }
+    total = total + (if (c == 0xFFFFu64) { 1u64 } else { c & 1023u64 })
+  }
+  // the symbols by cell into CW_HTMP (scratch), then the next-state table sorted by symbol
+  for (u in 0u64 until size) { cwPut8(cw, CW_HTMP + u, cwGet16(cw, stAt + u * 2u64).truncU8()) }
+  for (u in 0u64 until size) {
+    val s = cwGet8(cw, CW_HTMP + u).toU64() & 63u64
+    val at = cwGet32(cw, CW_FCNT + s * 4u64).toU64() & 1023u64
+    cwPut32(cw, CW_FCNT + s * 4u64, (at + 1u64).truncU32())
+    if (at < size) { cwPut16(cw, stAt + at * 2u64, ((size + u) & 0xFFFFu64).truncU16()) }
+  }
+  // the symbol transforms
+  var cum = 0u64
+  for (s in 0u64 until maxSym + 1u64) {
+    if (cum > 1024u64) { return }
+    val c0 = cwGet16(cw, CW_FNORM + s * 2u64).toU64()
+    val c = (if (c0 == 0xFFFFu64) { 1u64 } else { c0 }) & 1023u64
+    if (c == 0u64) {
+      cwPut64(cw, ttAt + s * 8u64, (((tl + 1u64) << 16) -% size) << 32)
+    } else if (c == 1u64) {
+      cwPut64(cw, ttAt + s * 8u64, (((tl << 16) -% size) << 32) | ((cum -% 1u64) & 0xFFFFFFFFu64))
+      cum = cum + 1u64
+    } else {
+      val maxBitsOut = tl -% highbit(c - 1u64)
+      val minStatePlus = c << (maxBitsOut & 31u64)
+      cwPut64(cw, ttAt + s * 8u64, ((((maxBitsOut << 16) -% minStatePlus) & 0xFFFFFFFFu64) << 32) |
+        ((cum -% c) & 0xFFFFFFFFu64))
+      cum = cum + c
+    }
+  }
+}
+
+// The first state of an encoder, from the symbol it ends with (FSE_initCState2).
+inline fun fseInitState(cw: &Bytes, stAt: U64, ttAt: U64, sym: U64, tl: U64): U64 {
+  if (cw.len < CW_FIXED || stAt > CW_FIXED - 1024u64 || ttAt > CW_FIXED - 512u64) { return 0u64 }
+  val tt = cwGet64(cw, ttAt + (((sym & 63u64) << 3) & 511u64))
+  val dnb = tt >> 32
+  val dfs = tt & 0xFFFFFFFFu64
+  val nbOut = ((dnb +% 32768u64) >> 16) & 31u64
+  val value = (nbOut << 16) -% dnb
+  val idx = (((value & 0xFFFFFFFFu64) >> nbOut) +% dfs) & ((1u64 << (tl & 15u64)) - 1u64) & 511u64
+  cwGet16(cw, stAt + ((idx << 1) & 1023u64)).toU64()
+}
+
+// One encoding step (FSE_encodeSymbol): (the new state, the bits to write, how many).
+inline fun fseStep(cw: &Bytes, stAt: U64, ttAt: U64, state: U64, sym: U64, tl: U64): (U64, U64, U64) {
+  if (cw.len < CW_FIXED || stAt > CW_FIXED - 1024u64 || ttAt > CW_FIXED - 512u64) { return (0u64, 0u64, 0u64) }
+  val tt = cwGet64(cw, ttAt + (((sym & 63u64) << 3) & 511u64))
+  val nbOut = (((state +% (tt >> 32)) & 0xFFFFFFFFu64) >> 16) & 31u64
+  val idx = ((state >> nbOut) +% (tt & 0xFFFFFFFFu64)) & ((1u64 << (tl & 15u64)) - 1u64) & 511u64
+  (cwGet16(cw, stAt + ((idx << 1) & 1023u64)).toU64(), state, nbOut)
+}

@@ -1,0 +1,27 @@
+# clever.lock (SPEC-v3 §8.4): the trust surface of every dependency this package
+# uses. Written by `clever lock --accept`; `clever build` fails when it differs.
+version 1
+toolchain clever sha256:a05edc3340a1e68cee509397f27bf976da2ecb59c38d7bb4d2ac26c0adc75514
+dep zstd
+  def zstd::KIND_LL const code=sha256:445db949fdd7ffab631864109db23d52386ce74eae69f03a08c9c68b2fbecf8a spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::KIND_ML const code=sha256:b0cd2d59c9bb5e8f138eb7250393e3b682500cb6c15fb1bedf9d993f077c5da1 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::KIND_OF const code=sha256:817241bed208e19337333f2a7e04e750490d3db84ebcfc88ca7c2c85673de39b spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::KIND_SYM const code=sha256:f368c4369c76a833c3cf8201cb4f6f6a542faf3acf23c1a965844473f8d6857c spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::LL_BASE const code=sha256:04abacee9f108b62383fa3bf7f274cd3178ecadf0337b5f15182f1d980d12a89 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::LL_BITS const code=sha256:df142da9ad0b1573684521992ab7a7050e74084e7c6f45af22a63868f679d3fa spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::LL_PREDEF const code=sha256:102ade9ededf401472c2fddda41529dd8e3268d577f0ced4fc6704b08cc3dce0 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ML_BASE const code=sha256:853ae2a9552a8fe149fb17bef72c73ace4e5b6bde696aa6a4eaa528403357d2f spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ML_BITS const code=sha256:eb4de598586ef7b0f686e69545ee86101b6f5e48fb39d6e774789f850cb1a72d spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ML_PREDEF const code=sha256:0580c141f17eff3834f528a48af37bc997ed1eea3981f5a52acf6ed203d4ed73 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::OF_PREDEF const code=sha256:4fa8602a8174e6402e20a39b1356b23234e3152c71abcc1e8d904ffabe4ed3a1 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_LLT const code=sha256:5041c4f10aee1b533548d4cef9ef849e0c121a57ddf555c286ff46adc29cfb0e spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_NEXT const code=sha256:87e67aedf7c54ec96304d436c4a5bfc8bba3aede0801b7f70995a03bd5cd528e spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_NORM const code=sha256:a60d86fb343e60a2da25a21e4f3a5fd9527a7b6c39bebf908c8aebac9c75161e spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_SIZE const code=sha256:a1298ce71167168a672709a7f5c8a9525edb1ee37d39cbc9bcf76794edcc3199 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::buildFseTable fun code=sha256:8c085e8408c4b81060a8c4d1858fd566a6b8a6de791f389916128c230205653c spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, U64, U64, U64, U64): Unit
+  def zstd::buildPredefTable fun code=sha256:40c337f961b575efcf9dcbdf01916c608a4d66f63bc3da6a58e886d9f83fba3c spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut Slice<U8>, U64, U64): Unit
+  def zstd::fseBase fun code=sha256:33a775a05c40f89c401b0e940c156c03d61bad9673256aeb5ffbeccfd5779054 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U16, U16): U16
+  def zstd::fseEntry fun code=sha256:f679865c9cf6766f4ab5945e1905a949fadf6c40369db194cfbfad1f16c05658 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(U64, U64, U64, U64): U64
+  def zstd::fseNb fun code=sha256:a38cce0f6711928f399cf047ef8630fc13c92a0d78e016a82e0403f4185bed7e spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U16, U16): U16
+  def zstd::highbit32 fun code=sha256:a5e46b81ecd9e86a8ae2fb25ddc9e871aa305574412c1b0983b6ab68737be087 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U32): U32
+  law zstd::highbit_spec proven law highbit_spec(x: U32): x == 0u32 || (x >> highbit32(x)) == 1u32
