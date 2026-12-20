@@ -17,11 +17,13 @@ public import self.proto.*
 //   TLS13_ERR_STATE  not a connection, or not in a state for this call (closed, failed,
 //                    handshake not done)
 //   TLS13_ERR_CERT   the configured certificate or key is unusable
+//   TLS13_ERR_LIMIT  rekey or close before sending more data (check failed bit)
 
 const TLS13_ERR: U64 = 0xFFFFFFFFFFFFFF00u64
 const TLS13_ERR_ARG: U64 = 0xFFFFFFFFFFFFFF01u64
 const TLS13_ERR_STATE: U64 = 0xFFFFFFFFFFFFFF02u64
 const TLS13_ERR_CERT: U64 = 0xFFFFFFFFFFFFFF03u64
+const TLS13_ERR_LIMIT: U64 = 0xFFFFFFFFFFFFFF04u64
 
 @noabort(strict)
 export fun tls13_state_size(): U64 = ST_SIZE
@@ -160,6 +162,17 @@ export fun tls13_feed(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>,
   connFeed(st, wk, ks, input)
 }
 
+// Sample the ticket clock at receipt, including the last fragment of a retry or ticket.
+// tls13_feed uses the most recent sample for callers with a fixed clock.
+@noabort(strict)
+export fun tls13_feed_at(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>,
+  input: &Bytes, now_ms: U64): U64 {
+  if (!live(st, wk)) { return TLS13_ERR_STATE }
+  if (now_ms < stGet(st, ST_CLOCK_MS)) { return TLS13_ERR_ARG }
+  stSet(st, ST_CLOCK_MS, now_ms)
+  connFeed(st, wk, ks, input)
+}
+
 // Bytes to send to the peer, as many as fit in out: the bytes given, or an error
 @noabort(strict)
 export fun tls13_output(st: &mut Bytes, wk: &Bytes, out: &mut Bytes): U64 {
@@ -182,12 +195,24 @@ export fun tls13_read(st: &mut Bytes, wk: &Bytes, out: &mut Bytes): U64 {
   connRead(st, wk, out)
 }
 
+// Application data and tickets leave the last record for KeyUpdate or close.
+// If even that record is unavailable, retire the connection permanently.
+private fun writeLimit(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, reserve: Bool): Bool {
+  val seq = stGet(st, ST_WSEQ)
+  if (seq >= recordLimit(st)) {
+    fail(st, wk, ks, A_INTERNAL_ERROR)
+    return true
+  }
+  reserve && seq == recordLimit(st) -% 1u64
+}
+
 // Application data to send, once the handshake is done: the bytes taken into records
 // (fewer than given when the output is full: drain it and write the rest), or an error
 @noabort(strict)
-export fun tls13_write(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, msg: &Bytes): U64 {
+export fun tls13_write(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, msg: &Bytes): U64 {
   if (!live(st, wk)) { return TLS13_ERR_STATE }
   if (!hasFlag(st, F_HS_DONE) || hasFlag(st, F_FAILED) || hasFlag(st, F_CLOSED_SENT)) { return TLS13_ERR_STATE }
+  if (msg.len > 0u64 && writeLimit(st, wk, ks, true)) { return TLS13_ERR_LIMIT }
   connWrite(st, wk, ks, msg)
 }
 
@@ -196,6 +221,7 @@ export fun tls13_write(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 30
 export fun tls13_key_update(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, request: U64): U64 {
   if (!live(st, wk) || request > 1u64) { return TLS13_ERR_ARG }
   if (!hasFlag(st, F_HS_DONE) || hasFlag(st, F_FAILED) || hasFlag(st, F_CLOSED_SENT)) { return TLS13_ERR_STATE }
+  if (writeLimit(st, wk, ks, false)) { return TLS13_ERR_LIMIT }
   if (OUT_MAX -% stGet(st, ST_OUT_LEN) < 64u64 || stGet(st, ST_OUT_LEN) > OUT_MAX) { return TLS13_ERR_STATE }
   if (!sendKeyUpdate(st, wk, ks, request)) { return TLS13_ERR_STATE }
   0u64
@@ -208,6 +234,7 @@ export fun tls13_key_update(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secre
 export fun tls13_close(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>): U64 {
   if (!live(st, wk)) { return TLS13_ERR_STATE }
   if (hasFlag(st, F_FAILED)) { return TLS13_ERR_STATE }
+  if (!hasFlag(st, F_CLOSED_SENT) && writeLimit(st, wk, ks, false)) { return TLS13_ERR_LIMIT }
   if (!connClose(st, wk, ks)) { return TLS13_ERR_STATE }
   0u64
 }
@@ -249,6 +276,7 @@ export fun tls13_client_identity(st: &mut Bytes, wk: &Bytes, ks: &mut Array<Secr
   }
   copyIn(st, ST_SIZE, cert, 0u64, cert.len)
   stSet(st, ST_AUTH_LEN, cert.len)
+  stSet(st, ST_AUTH_SIG, c.sigAlg)
   copyIn(st, ST_SIGN_PUB, pk, 0u64, 32u64)
   for (i in 0u64 until 32u64) { ks[KS_SIGN + i] = seed[i] }
   setFlag(st, F_CLIENT_KEY)
@@ -284,14 +312,13 @@ private fun loadSession(st: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, sessio
   }
   if (now_ms -% issued >= life *% 1000u64) { return true }  // expired: full handshake
   copyIn(st, ST_TICKET, session, 0u64, session.len)
-  stSet(st, ST_AGE, now_ms -% issued)
   for (i in 0u64 until 32u64) { ks[KS_PSK + i] = psk[i] }
   setFlag(st, F_OFFER)
   true
 }
 
 // Empty session: advertise psk_dhe_ke and collect tickets. Otherwise also offer the
-// cached session. The connection start time conservatively dates any replacement ticket.
+// cached session. Advance the ticket clock with tls13_feed_at.
 @noabort(strict)
 export fun tls13_client_session_new(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>,
   entropy: &Bytes, server_name: &Bytes, anchor: &Bytes, groups: U64, shares: U64, now: U64,
@@ -303,7 +330,7 @@ export fun tls13_client_session_new(st: &mut Bytes, wk: &mut Bytes, ks: &mut Arr
     stSet(st, ST_MAGIC, 0u64)
     return TLS13_ERR_ARG
   }
-  stSet(st, ST_TICKET, now_ms)
+  stSet(st, ST_CLOCK_MS, now_ms)
   setFlag(st, F_TICKETS)
   startClient(st, wk, ks)
 }
@@ -313,6 +340,7 @@ export fun tls13_server_session(st: &mut Bytes, wk: &Bytes, ks: &mut Array<Secre
   session: &Bytes, psk: &Array<Secret<U8>, 32>, now_ms: U64): U64 {
   if (!fresh(st, wk, P_S_WAIT_CH) || hasFlag(st, F_CERT_REQ | F_OFFER)) { return TLS13_ERR_STATE }
   if (!loadSession(st, ks, session, psk, now_ms)) { return TLS13_ERR_ARG }
+  stSet(st, ST_CLOCK_MS, now_ms)
   0u64
 }
 
@@ -321,14 +349,16 @@ private fun connected(st: &Bytes, wk: &Bytes): Bool =
 
 // id and age_add must both be fresh CSPRNG outputs. Returns cache record length.
 @noabort(strict)
-export fun tls13_server_ticket(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>,
+export fun tls13_server_ticket(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>,
   id: &Bytes, age_add: U64, life: U64, now_ms: U64, session: &mut Bytes, psk: &mut Array<Secret<U8>, 32>): U64 {
   if (!connected(st, wk) || stGet(st, ST_ROLE) != ROLE_SERVER || !hasFlag(st, F_TICKETS) ||
       hasFlag(st, F_CERT_REQ | F_ISSUED) || stGet(st, ST_OUT_LEN) > OUT_MAX -% 1024u64) { return TLS13_ERR_STATE }
   if (id.len == 0u64 || id.len > TICKET_MAX || session.len < TICKET_HEADER +% id.len ||
       age_add > 0xffffffffu64 || life == 0u64 || life > WEEK) { return TLS13_ERR_ARG }
+  if (writeLimit(st, wk, ks, true)) { return TLS13_ERR_LIMIT }
   var ctx: Array<U8, 32> = [0; 32]
   if (!sessionContext(ctx, st) || !issueTicket(st, wk, ks, id, age_add, life, psk)) { return TLS13_ERR_STATE }
+  ks.sub(KS_RMS, 32u64).fill(0u8)
   wr64(session, 0u64, now_ms)
   wr64(session, 8u64, life)
   wr64(session, 16u64, age_add)

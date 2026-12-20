@@ -1,5 +1,8 @@
 # TLS 1.3 benchmarks
 
+These measurements predate the TLS audit fixes. The native logs in
+`bench/results/` identify the measured C source by digest.
+
 On an Apple M5 Max, the cached AES-128-GCM implementation completed a full
 X25519 handshake in **110.1 µs** and a hybrid handshake in **135.9 µs**.
 Both beat OpenSSL 4.1.0 and trailed rustls 0.23.46. On AES records Clever
@@ -84,7 +87,11 @@ The ratio can differ from the quotient of the displayed medians.
 
 ### Default handshake comparison
 
-A separate test alternated the original and updated builds for 16 pairs,
+This comparison is an unpublished historical measurement. The paired data
+and runner are unavailable, so the reproduction steps below cover only the
+suite and Wasm tables.
+
+The separate test alternated the original and updated builds for 16 pairs,
 reversing their order on each pair. Both used the same AES benchmark driver,
 130 ms per group per build, with the ordinary constructors. Against C
 regenerated from `6e2dbf0`, the median paired time change was +0.093% on

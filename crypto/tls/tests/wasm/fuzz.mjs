@@ -24,7 +24,7 @@ const scenarios = [
   ["client, HelloRetryRequest", 1, 3, 1, 2, 0], ["server, HelloRetryRequest", 0, 3, 1, 2, 0],
   ["client, ECDSA P-256 chain", 1, 3, 3, 3, 1],
 ];
-const ERR = 0xFFFFFFFFFFFFFF00n, FAILED = 8n, CLOSED_RECV = 2n, M64 = (1n << 64n) - 1n;
+const FAILED = 8n, CLOSED_RECV = 2n, M64 = (1n << 64n) - 1n;
 
 // the cases
 const raw = readFileSync(casesPath);
@@ -108,18 +108,18 @@ for (const path of mods) {
         let chunk = (r & 7n) === 0n ? n - off : 1 + Number((r >> 8n) % 3000n);
         if (chunk > n - off) chunk = n - off;
         const u = ex.tls13_feed(at.st, BigInt(SL), at.wk, BigInt(WL), at.ks, at.in + off, BigInt(chunk));
-        if (u >= ERR) { err = "feed error"; break; }
+        if (u < 0n) { err = "feed error"; break; }
         off += Number(u); taken += u;
         let moved = u > 0n;
         for (;;) {
           const k = ex.tls13_output(at.st, BigInt(SL), at.wk, BigInt(WL), at.out, 65536n);
-          if (k >= ERR) { err = "output error"; break; }
+          if (k < 0n) { err = "output error"; break; }
           if (k === 0n) break;
           outN += k; outH = fnv(outH, u8().subarray(at.out, at.out + Number(k))); moved = true;
         }
         for (;;) {
           const k = ex.tls13_read(at.st, BigInt(SL), at.wk, BigInt(WL), at.app, 1n + (r >> 20n) % 5000n);
-          if (k >= ERR) { err = "read error"; break; }
+          if (k < 0n) { err = "read error"; break; }
           if (k === 0n) break;
           appN += k; appH = fnv(appH, u8().subarray(at.app, at.app + Number(k))); moved = true;
         }

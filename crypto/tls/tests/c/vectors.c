@@ -253,7 +253,45 @@ static void rfc8448_engine(const char *path) {
   printf("%s: the engine's key schedule over %zu messages: 7 secrets/MACs and 4 IVs\n", path, nm);
 }
 
+static void expect_number(const char *name, uint64_t got, uint64_t want) {
+  expect(name, (const uint8_t *)&got, (const uint8_t *)&want, sizeof got);
+}
+
+static void protocol_edges(void) {
+  static uint8_t state[123392], work[37888], leaf[4096];
+  static const struct { const char *date; uint64_t result; } dates[] = {
+    {"500101000000Z", 0}, {"691231235959Z", 631151999}, {"700101000000Z", 631152000},
+    {"240229000000Z", 2340316800ULL}, {"230229000000Z", UINT64_MAX},
+    {"240431000000Z", UINT64_MAX}, {"21000229000000Z", UINT64_MAX},
+    {"20000229000000Z", 1582934400}
+  };
+  for (size_t i = 0; i < sizeof dates / sizeof *dates; ++i) {
+    size_t n = strlen(dates[i].date);
+    uint8_t der[17] = {n == 13 ? 0x17 : 0x18, n};
+    memcpy(der + 2, dates[i].date, n);
+    expect_number(dates[i].date, unit_time(der, n + 2), dates[i].result);
+  }
+  expect_number("empty protected alert", unit_empty_alert(state, sizeof state, work, sizeof work), 10);
+  FILE *f = fopen("tests/certs/client-ed25519-by-p256.der", "rb");
+  if (!f) exit(2);
+  size_t n = fread(leaf, 1, sizeof leaf, f);
+  fclose(f);
+  uint8_t req[] = {13,0,0,19, 0,0,16, 0,13,0,4,0,2,8,7, 0,50,0,4,0,2,4,3};
+#define REQUEST(len) unit_request(state, sizeof state, work, sizeof work, leaf, n, req, len)
+  expect_number("explicit P-256 issuer", REQUEST(sizeof req), 1);
+  req[21] = 8; req[22] = 7;
+  expect_number("explicit issuer mismatch", REQUEST(sizeof req), 0);
+  req[20] = 1;
+  expect_number("malformed cert schemes", REQUEST(sizeof req), 50);
+  req[3] = 11; req[6] = 8;
+  expect_number("fallback issuer mismatch", REQUEST(15), 0);
+  req[3] = 13; req[6] = 10; req[10] = 6; req[12] = 4; req[15] = 4; req[16] = 3;
+  expect_number("fallback issuer match", REQUEST(17), 1);
+#undef REQUEST
+}
+
 int main(int argc, char **argv) {
+  protocol_edges();
   kat_sha_hmac_hkdf();
   for (int i = 1; i < argc; i++) rfc8448(argv[i]);
   for (int i = 1; i < argc; i++) rfc8448_engine(argv[i]);

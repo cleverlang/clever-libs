@@ -140,12 +140,60 @@ static void test_config(const char *what, const cfg *g, unsigned want_group, int
     CHECK(conn_close(&c) == 0, "%s: client close", what);
     pump(&c, &s);
     CHECK(conn_status(&s) & ST_CLOSED_RECV, "%s: server saw close_notify", what);
+    static const uint8_t zeros[432] = {0};
+    CHECK(!memcmp(c.ks + 192, zeros, 432) && !memcmp(s.ks + 624, zeros, 432) &&
+          !memcmp(c.ks + 2880, zeros, 44) && !memcmp(s.ks + 2928, zeros, 44) &&
+          !memcmp(c.ks + 2784, zeros, 32) && !memcmp(s.ks + 2784, zeros, 32),
+          "%s: closed direction retired", what);
+    CHECK(!conn_key_update(&s, 0) && !transfer(&s, &c, &ba, 0, 31),
+          "%s: open direction can rekey and send", what);
     CHECK(conn_write(&c, (const uint8_t *)"x", 1) >= TLS13_ERR, "%s: write after close", what);
     CHECK(conn_close(&s) == 0, "%s: server close", what);
     pump(&c, &s);
     CHECK(conn_status(&c) & ST_CLOSED_RECV, "%s: client saw close_notify", what);
     CHECK(!(conn_status(&c) & ST_FAILED) && !(conn_status(&s) & ST_FAILED), "%s: no failure", what);
   }
+  conn_free(&c); conn_free(&s);
+}
+
+/* Set the next record number in a test fixture (layout.clvr, little endian). */
+static void set_seq(conn *p, int writing, uint64_t seq) {
+  size_t at = writing ? 56 : 48;
+  for (int i = 0; i < 8; i++) p->st[at + i] = (uint8_t)(seq >> (8 * i));
+}
+
+static void record_edges(const cfg *g) {
+  conn c, s;
+  conn_alloc(&c); conn_alloc(&s);
+  CHECK(!handshake(&c, &s, g), "record limit handshake");
+  uint64_t limit = (conn_status(&c) >> 56 & 1) ? (1ull << 24) : UINT64_MAX - 1;
+  static const uint8_t msg[16385] = {1}, empty[] = {23, 3, 3, 0, 0};
+  static const uint8_t zeros[3072] = {0};
+  CHECK(!memcmp(c.ks, zeros, 192) && !memcmp(s.ks, zeros, 192) &&
+        !memcmp(c.ks + 1056, zeros, 1728) && !memcmp(s.ks + 1056, zeros, 1728) &&
+        !memcmp(s.ks + 2848, zeros, 32), "retired handshake material");
+  set_seq(&c, 1, limit - 2);
+  set_seq(&s, 0, limit - 2);
+  CHECK(conn_write(&c, msg, sizeof msg) == 16384, "partial write at per-key limit");
+  pump(&c, &s);
+  CHECK(ab.got == 16384 && conn_write(&c, msg, 1) == TLS13_ERR + 4, "rekey required");
+  CHECK(!conn_key_update(&c, 0), "final record reserved for key update");
+  pump(&c, &s);
+  CHECK(!transfer(&c, &s, &ab, 1, 20), "new key usable");
+  set_seq(&c, 1, limit);
+  CHECK(conn_write(&c, msg, 1) == TLS13_ERR + 4 && (conn_status(&c) & ST_FAILED) &&
+        !memcmp(c.ks, zeros, sizeof zeros), "hard limit terminal");
+  CHECK(conn_write(&s, msg, 4) == 4, "queued local data");
+  CHECK(conn_feed(&s, empty, sizeof empty) == sizeof empty && status_alert(conn_status(&s)) == 20,
+        "empty outer record rejected immediately");
+  CHECK(conn_output(&s, ba.buf, sizeof ba.buf) == 24, "only local fatal alert retained");
+
+  CHECK(!handshake(&c, &s, g), "read limit handshake");
+  set_seq(&s, 0, limit);
+  CHECK(conn_write(&c, msg, 1) == 1, "record for exhausted reader");
+  pump(&c, &s);
+  CHECK((conn_status(&s) & ST_FAILED) && status_alert(conn_status(&s)) == 80 &&
+        !memcmp(s.ks, zeros, sizeof zeros), "read limit terminal");
   conn_free(&c); conn_free(&s);
 }
 
@@ -172,6 +220,7 @@ int main(int argc, char **argv) {
   tls13_server_key(skey, seed);
 
   cfg base = {3, 3, 3, ca, ca_n, srv_cert, srv_n, "localhost", 0};
+  record_edges(&base);
   cfg g;
   g = base; test_config("both groups, both shares", &g, 0x11ec, 0);
   g = base; g.cgroups = 1; g.cshares = 1; g.sgroups = 1; test_config("X25519 only", &g, 0x001d, 0);

@@ -63,11 +63,29 @@ The ordinary constructors keep the original sizes (123,392 bytes of state,
 37,888 of work and 3,072 of secret storage). Both suites use SHA-256.
 AES-128-GCM caches separate read and write schedules in space previously
 used by the hybrid exchange. Each key installation refreshes its direction.
-Pass writable key storage to `tls13_close`. Half-close retires the closed
-direction and ticket material. Fatal alerts and completed closure wipe the
+Pass writable key storage to `tls13_write`, `tls13_server_ticket` and
+`tls13_close`. Half-close retires the closed direction and ticket material.
+Fatal alerts and completed closure wipe the
 key array. Wipe it yourself on abandonment, and erase caller-owned seeds,
 entropy, PSKs and cached sessions when retiring them. Treat configuration
 errors as fatal to setup and check every result before sending any bytes.
+
+Receiving a fatal alert discards all pending output. A local failure discards
+queued data and attempts to seal a single fatal alert. The engine never
+rewinds record numbers. If it discards sealed records, the peer may be
+unable to authenticate the alert. Stop application I/O whenever status
+bit 3 is set.
+
+### Record limits
+
+The engine caps AES-GCM at 2^24 records per directional key, counting every
+record at full cost ([RFC 8446 §5.5](https://www.rfc-editor.org/rfc/rfc8446#section-5.5)).
+ChaCha20-Poly1305 stops at 2^64 − 2 records. Rotate keys proactively with
+`tls13_key_update`. A write may return a partial count at the limit. Writes
+and ticket issuance return `TLS13_ERR_LIMIT` (`TLS13_ERR + 4`) with one
+record left. Drain pending output, update the key and retry the unsent
+suffix, or close. A fully exhausted key fails the connection. The same
+ceilings apply on receive. Zero on a nonempty write indicates backpressure.
 
 ### Session tickets
 
@@ -77,7 +95,16 @@ or PSK-only mode. Keep the cache private, integrity protected and scoped to
 one service and authentication policy. Never accept cache records or PSKs
 from the network. The ClientHello carries the opaque ID, obfuscated age and binder.
 Use a reliable millisecond clock for `now_ms` on each side. Certificate
-time `now` remains in Unix seconds.
+time `now` remains in Unix seconds. Use
+`tls13_feed_at(st, wk, ks, input, now_ms)` for each input on ticket-enabled
+connections. The clock must be nondecreasing. The final fragment dates
+each usable ticket and samples the age again for a retry. An expired
+identity is omitted from ClientHello2. Plain `tls13_feed` reuses the last
+clock sample, initially the constructor or cache import time.
+
+The server discards at most 65,536 wire bytes of rejected early data,
+including headers. During HelloRetryRequest this ends at the first
+handshake fragment of ClientHello2.
 
 1. Allocate `tls13_session_size()` bytes (576) and a separate
    `Array<Secret<U8>, 32>` for each endpoint's cache entry. Call
@@ -93,9 +120,9 @@ time `now` remains in Unix seconds.
 3. Continue feeding post-handshake records. Call `tls13_client_ticket` with
    the three buffers and the two cache outputs before closing. Zero means
    none saved. Otherwise retain exactly the returned prefix and PSK. The
-   latest usable ticket wins. IDs above 512 bytes are ignored. The client
-   dates tickets from connection start, so delayed issuance can shorten
-   their usable lifetime.
+   latest usable ticket wins. IDs above 512 bytes are ignored only when
+   the complete NewSessionTicket fits the 32,768-byte handshake message
+   limit (including its header). Larger messages fail with `illegal_parameter`.
 4. On a fresh connection, pass the saved client prefix and PSK to
    `tls13_client_session_new`. Immediately after `tls13_server_new`, call
    `tls13_server_session` with the server's cached prefix, PSK and current
@@ -122,8 +149,10 @@ and 32-byte Ed25519 seed. The seed must match the certificate.
 The server requests Ed25519 and ECDSA P-256 with SHA-256, checks the client
 purpose when extended key usage is present, and verifies CertificateVerify
 before accepting Finished. The Clever client signs with Ed25519 only.
-With no matching identity it sends an empty Certificate. A server requiring
-authentication rejects this with `certificate_required`. Use a dedicated
+The client checks the issuer signature against `signature_algorithms_cert`
+or, when absent, `signature_algorithms`. With no matching identity it
+sends an empty Certificate. A server requiring authentication rejects
+this with `certificate_required`. Use a dedicated
 client issuer or pin for the intended authorization boundary. Any valid
 client of that issuer can authenticate. Post-handshake authentication and
 resuming a connection configured for mutual TLS are unsupported.

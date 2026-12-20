@@ -64,6 +64,13 @@ uint64_t tls13_server_new(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk
  */
 uint64_t tls13_feed(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk_len, uint8_t *ks, const uint8_t *input, uint64_t input_len);
 
+/* export tls13_feed_at
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t tls13_feed_at(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk_len, uint8_t *ks, const uint8_t *input, uint64_t input_len, uint64_t now_ms);
+
 /* export tls13_output
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
@@ -90,7 +97,7 @@ uint64_t tls13_read(uint8_t *st, uint64_t st_len, const uint8_t *wk, uint64_t wk
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-uint64_t tls13_write(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk_len, const uint8_t *ks, const uint8_t *msg, uint64_t msg_len);
+uint64_t tls13_write(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk_len, uint8_t *ks, const uint8_t *msg, uint64_t msg_len);
 
 /* export tls13_key_update
  * host obligations:
@@ -152,7 +159,7 @@ uint64_t tls13_server_session(uint8_t *st, uint64_t st_len, const uint8_t *wk, u
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-uint64_t tls13_server_ticket(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk_len, const uint8_t *ks, const uint8_t *id, uint64_t id_len, uint64_t age_add, uint64_t life, uint64_t now_ms, uint8_t *session, uint64_t session_len, uint8_t *psk);
+uint64_t tls13_server_ticket(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk_len, uint8_t *ks, const uint8_t *id, uint64_t id_len, uint64_t age_add, uint64_t life, uint64_t now_ms, uint8_t *session, uint64_t session_len, uint8_t *psk);
 
 /* export tls13_client_ticket
  * host obligations:

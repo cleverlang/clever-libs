@@ -85,7 +85,7 @@ data Cert(
   val tbsAt: U64, val tbsLen: U64,           // tbsCertificate, with its header (the signed bytes)
   val issuerAt: U64, val issuerLen: U64,     // the issuer Name, with its header
   val subjectAt: U64, val subjectLen: U64,
-  val notBefore: U64, val notAfter: U64,     // Unix seconds
+  val notBefore: U64, val notAfter: U64,     // seconds since 1950-01-01 UTC
   val keyAlg: U64, val keyAt: U64,           // KEY_*, and the key: 32 bytes, or 65 (04 || x || y)
   val sigAlg: U64, val sigAt: U64, val sigLen: U64,   // KEY_* of the signature algorithm, its bytes
   val sanAt: U64, val sanLen: U64,           // the subjectAltName GeneralNames' content
@@ -103,7 +103,11 @@ private fun dig2(b: &Bytes, p: U64): U64 {
   (a - 48u64) *% 10u64 +% (c - 48u64)
 }
 
-// Days from 1970-01-01 to y-m-d (proleptic Gregorian; y >= 1970)
+// Use the start of the RFC 5280 UTCTime window so even 1969-12-31
+// 23:59:59 is representable and distinct from DER_BAD.
+const UNIX_EPOCH_OFFSET: U64 = 631152000u64
+
+// Days from 1950-01-01 to y-m-d (proleptic Gregorian; y >= 1950)
 private fun daysFromCivil(y0: U64, m: U64, d: U64): U64 {
   val y = if (m <= 2u64) { y0 -% 1u64 } else { y0 }
   val era = y / 400u64
@@ -111,12 +115,12 @@ private fun daysFromCivil(y0: U64, m: U64, d: U64): U64 {
   val mp = if (m > 2u64) { m -% 3u64 } else { m +% 9u64 }
   val doy = (153u64 *% mp +% 2u64) / 5u64 +% d -% 1u64
   val doe = yoe *% 365u64 +% yoe / 4u64 -% yoe / 100u64 +% doy
-  era *% 146097u64 +% doe -% 719468u64
+  era *% 146097u64 +% doe -% 712163u64
 }
 
 // A Time (UTCTime YYMMDDHHMMSSZ or GeneralizedTime YYYYMMDDHHMMSSZ, RFC 5280 §4.1.2.5)
-// in Unix seconds; DER_BAD when malformed or before 1970
-private fun derTime(b: &Bytes, p: U64, end: U64): U64 {
+// in seconds since 1950; DER_BAD when malformed or before 1950
+fun derTime(b: &Bytes, p: U64, end: U64): U64 {
   val h = derAt(b, p, end)
   if (h == DER_BAD) { return DER_BAD }
   val c = p +% derHdr(h)
@@ -142,7 +146,11 @@ private fun derTime(b: &Bytes, p: U64, end: U64): U64 {
   val mi = dig2(b, q +% 6u64)
   val ss = dig2(b, q +% 8u64)
   if (rd8(b, q +% 10u64) != 90u64) { return DER_BAD }   // 'Z'
-  if (y < 1970u64 || mo < 1u64 || mo > 12u64 || d < 1u64 || d > 31u64 || hh > 23u64 || mi > 59u64 || ss > 59u64) {
+  val leap = y % 4u64 == 0u64 && (y % 100u64 != 0u64 || y % 400u64 == 0u64)
+  var days = 31u64
+  if (mo == 2u64) { days = if (leap) { 29u64 } else { 28u64 } }
+  if (mo == 4u64 || mo == 6u64 || mo == 9u64 || mo == 11u64) { days = 30u64 }
+  if (y < 1950u64 || mo < 1u64 || mo > 12u64 || d < 1u64 || d > days || hh > 23u64 || mi > 59u64 || ss > 59u64) {
     return DER_BAD
   }
   daysFromCivil(y, mo, d) *% 86400u64 +% hh *% 3600u64 +% mi *% 60u64 +% ss
@@ -227,7 +235,7 @@ fun certForRole(b: &Bytes, c: U64, n: U64, client: Bool): Cert {
   val nbh = derAt(b, q +% derHdr(vd), vEnd)
   val naAt = derEnd(q +% derHdr(vd), nbh)
   val na = derTime(b, naAt, vEnd)
-  if (na == DER_BAD || derEnd(naAt, derAt(b, naAt, vEnd)) != vEnd) { return bad }
+  if (na == DER_BAD || na < nb || derEnd(naAt, derAt(b, naAt, vEnd)) != vEnd) { return bad }
   q = vEnd
   // subject
   val sh = derAt(b, q, tEnd)

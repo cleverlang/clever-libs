@@ -121,8 +121,9 @@ fun keyHandshake(st: &Bytes, ks: &mut Array<Secret<U8>, 3072>): Bool {
   var ms: Array<Secret<U8>, 32> = [0; 32]
   hkdfExtract(ms, t, zero)
   ksPut(ks, KS_MASTER, ms)
-  // the shared secret is no longer needed
-  for (i in 0u64 until 64u64) { if (KS_SHARED +% i < 3072u64) { ks[KS_SHARED +% i] = 0u8 } }
+  // Retire entropy, private exchange keys and shared secret before installing
+  // the first AES schedules in the former decapsulation buffer.
+  ks.sub(0u64, KS_MASTER).fill(0u8)
   true
 }
 
@@ -183,11 +184,29 @@ fun resBinder(out: &mut Array<Secret<U8>, 32>, st: &Bytes, ks: &Array<Secret<U8>
   true
 }
 
-// The handshake transcript is frozen through client Finished. Derive only on demand.
-fun ticketKey(out: &mut Array<Secret<U8>, 32>, st: &Bytes, ks: &Array<Secret<U8>, 3072>, nonce: &Bytes): Bool {
-  var h: Array<U8, 32> = [0; 32]
-  thHash(h, st)
-  var rms: Array<Secret<U8>, 32> = [0; 32]
-  if (!deriveSecret(rms, ks.sub(KS_MASTER, 32u64), L_RES_MASTER, h)) { return false }
-  expandLabel(out, rms, L_RESUMPTION, nonce)
+private fun needsTickets(st: &Bytes): Bool =
+  hasFlag(st, F_TICKETS) && (stGet(st, ST_ROLE) == ROLE_CLIENT || !hasFlag(st, F_CERT_REQ))
+
+// After server Finished, only ticket-capable connections still need the master.
+fun finishServerKeys(st: &Bytes, ks: &mut Array<Secret<U8>, 3072>) {
+  ks.sub(KS_S_HS, 32u64).fill(0u8)
+  if (!needsTickets(st)) { ks.sub(KS_MASTER, 32u64).fill(0u8) }
+}
+
+// The resumption transcript ends at client Finished, including client authentication.
+fun finishClientKeys(st: &Bytes, ks: &mut Array<Secret<U8>, 3072>): Bool {
+  ks.sub(KS_C_HS, 32u64).fill(0u8)
+  if (needsTickets(st)) {
+    var h: Array<U8, 32> = [0; 32]
+    thHash(h, st)
+    var rms: Array<Secret<U8>, 32> = [0; 32]
+    if (!deriveSecret(rms, ks.sub(KS_MASTER, 32u64), L_RES_MASTER, h)) { return false }
+    ksPut(ks, KS_RMS, rms)
+  }
+  ks.sub(KS_MASTER, 32u64).fill(0u8)
+  true
+}
+
+fun ticketKey(out: &mut Array<Secret<U8>, 32>, ks: &Array<Secret<U8>, 3072>, nonce: &Bytes): Bool {
+  expandLabel(out, ks.sub(KS_RMS, 32u64), L_RESUMPTION, nonce)
 }

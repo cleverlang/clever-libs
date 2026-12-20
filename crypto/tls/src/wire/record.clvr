@@ -169,10 +169,14 @@ fun innerEnd(p: &Slice<Secret<U8>>): U64 {
 // The payload of a protected record of n content bytes: content, type, tag
 fun sealedLen(n: U64): U64 = n +% 1u64 +% TAG_LEN
 
+// Exclusive per-key ceiling (§5.5). Count even short records at full cost.
+fun recordLimit(st: &Bytes): U64 =
+  if (suiteAes(st)) { 16777216u64 } else { SEQ_LAST -% 1u64 }
+
 // Appends one record holding wk[at, at + n) of content type ct to the output: plaintext
 // before keys, else protected (inner plaintext content || ct, no padding: wk[at + n] is
 // overwritten, and restored). False, with nothing appended, when it does not fit, n is
-// above MAX_PLAIN, or the sequence number would reach its last value.
+// above MAX_PLAIN, or the per-key record limit has been reached.
 fun sealRecord(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, at: U64, n: U64, ct: U64): Bool {
   if (n > MAX_PLAIN || at > wk.len || n >= wk.len - at) { return false }
   val ol = stGet(st, ST_OUT_LEN)
@@ -190,7 +194,7 @@ fun sealRecord(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, at:
   val len = sealedLen(n)
   if (OUT_MAX - ol < REC_HDR +% len) { return false }
   val seq = stGet(st, ST_WSEQ)
-  if (seq >= SEQ_LAST -% 1u64) { return false }
+  if (seq >= recordLimit(st)) { return false }
   var hdr: Array<U8, 5> = [23u8, 3u8, 3u8, 0u8, 0u8]
   hdr[3] = (len >> 8).truncU8()
   hdr[4] = len.truncU8()
@@ -229,7 +233,7 @@ fun openRecord(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, len
     return OPEN_BAD_MAC
   }
   val seq = stGet(st, ST_RSEQ)
-  if (seq >= SEQ_LAST -% 1u64) { return OPEN_SEQ }
+  if (seq >= recordLimit(st)) { return OPEN_SEQ }
   var hdr: Array<U8, 5> = [0; 5]
   for (j in 0u64 until 5u64) { hdr[j] = rd8(st, ST_IN +% j).truncU8() }
   var tag: Array<U8, 16> = [0; 16]

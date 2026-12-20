@@ -33,6 +33,7 @@ const EXT_PRE_SHARED_KEY: U64 = 41u64
 const EXT_EARLY_DATA: U64 = 42u64
 const EXT_SUPPORTED_VERSIONS: U64 = 43u64
 const EXT_COOKIE: U64 = 44u64
+const EXT_SIGNATURE_ALGORITHMS_CERT: U64 = 50u64
 const EXT_KEY_SHARE: U64 = 51u64
 
 const SIG_ED25519: U64 = 0x0807u64
@@ -181,6 +182,17 @@ fun sessionContext(out: &mut Array<U8, 32>, st: &Bytes): Bool {
   true
 }
 
+// A retry may cross the expiry boundary. Remove the identity before the
+// binder transcript is built, but keep advertising the DHE mode.
+private fun expireOffer(st: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>) {
+  if (!hasFlag(st, F_OFFER)) { return }
+  val age = stGet(st, ST_CLOCK_MS) -% stGet(st, ST_TICKET)
+  if (age >= stGet(st, ST_TICKET +% 8u64) *% 1000u64) {
+    stSet(st, ST_FLAGS, stGet(st, ST_FLAGS) & ~F_OFFER)
+    ks.sub(KS_PSK, 32u64).fill(0u8)
+  }
+}
+
 private fun putOffer(st: &Bytes, wk: &mut Bytes, at: U64): U64 {
   var p = put16(wk, at, EXT_PSK_MODES)
   p = put16(wk, p, 2u64)
@@ -193,7 +205,7 @@ private fun putOffer(st: &Bytes, wk: &mut Bytes, at: U64): U64 {
   p = put16(wk, p, n +% 6u64)
   p = put16(wk, p, n)
   p = putSt(wk, p, st, ST_ID, n)
-  p = put32(wk, p, stGet(st, ST_AGE) +% stGet(st, ST_TICKET +% 16u64))
+  p = put32(wk, p, stGet(st, ST_CLOCK_MS) -% stGet(st, ST_TICKET) +% stGet(st, ST_TICKET +% 16u64))
   p = put16(wk, p, 33u64)
   p = put8(wk, p, 32u64)
   p +% 32u64
@@ -263,9 +275,10 @@ private fun saveTicket(st: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, b: U64,
   var key: Array<Secret<U8>, 32> = [0; 32]
   val nonce = b +% 9u64
   if (nonce > st.len || nl > st.len - nonce) { return A_DECODE_ERROR }
-  if (!ticketKey(key, st, ks, st.sub(nonce, nl))) { return A_INTERNAL_ERROR }
+  if (!ticketKey(key, ks, st.sub(nonce, nl))) { return A_INTERNAL_ERROR }
   var ctx: Array<U8, 32> = [0; 32]
   if (!sessionContext(ctx, st)) { return A_INTERNAL_ERROR }
+  stSet(st, ST_TICKET, stGet(st, ST_CLOCK_MS))
   stSet(st, ST_TICKET +% 8u64, life)
   stSet(st, ST_TICKET +% 16u64, get32(st, b +% 4u64))
   stSet(st, ST_ID_LEN, n)
@@ -290,7 +303,7 @@ fun issueTicket(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, id
   val nonce: Array<U8, 1> = [0; 1]
   if (!sendFlight(st, wk, ks, p -% WK_MSG)) { return false }
   setFlag(st, F_ISSUED)
-  ticketKey(psk, st, ks, nonce)
+  ticketKey(psk, ks, nonce)
 }
 
 // ---- the client ----
@@ -480,6 +493,7 @@ private fun clientServerHello(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Sec
     thHrrRestart(st)
     thAddSt(st, m, ml +% 4u64)
     if (!sendCcs(st, wk, ks)) { return A_INTERNAL_ERROR }
+    expireOffer(st, ks)
     val n = buildClientHello(st, wk, ks)
     if (n == 0u64) { return A_INTERNAL_ERROR }
     thAddWk(st, wk, WK_MSG, n)
@@ -487,7 +501,7 @@ private fun clientServerHello(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Sec
     stSet(st, ST_PHASE, P_C_WAIT_SH2)
     return OK_BOUNDARY
   }
-  if (!seenKs) { return A_MISSING_EXTENSION }
+  if (!seenKs) { return if (hasFlag(st, F_RESUMED)) { A_ILLEGAL_PARAMETER } else { A_MISSING_EXTENSION } }
   val bit = groupBit(group)
   if (bit == 0u64 || (stGet(st, ST_SHARES) & bit) == 0u64) { return A_ILLEGAL_PARAMETER }
   if (phase == P_C_WAIT_SH2 && stGet(st, ST_PH_AUX) != 0u64 && group != stGet(st, ST_PH_AUX)) {
@@ -554,22 +568,40 @@ private fun clientCertificateRequest(st: &mut Bytes, m: U64, ml: U64): U64 {
   if (chk != OK) { return chk }
   var x = e +% 2u64
   var sigs = false
+  var canSign = false
+  var fallback = false
+  var explicitCert = false
+  var certOk = false
+  val issuer = stGet(st, ST_AUTH_SIG)
   var n = 0u64
   while (x < end && n < 256u64) decreases (256u64 - n) {
     n = n +% 1u64
     val nx = extNext(st, x, end)
     if (nx == EXT_BAD) { return A_DECODE_ERROR }
-    if (rd16(st, x) == EXT_SIGNATURE_ALGORITHMS) {
+    val t = rd16(st, x)
+    if (t == EXT_SIGNATURE_ALGORITHMS || t == EXT_SIGNATURE_ALGORITHMS_CERT) {
       val sl = rd16(st, x +% 4u64)
       if (sl < 2u64 || (sl & 1u64) != 0u64 || sl +% 6u64 != nx -% x) { return A_DECODE_ERROR }
+      var permitsLeaf = false
       for (i in 0u64 until sl / 2u64) {
-        if (rd16(st, x +% 6u64 +% 2u64 *% i) == SIG_ED25519) { setFlag(st, F_REQUEST_ED) }
+        val scheme = rd16(st, x +% 6u64 +% 2u64 *% i)
+        if (t == EXT_SIGNATURE_ALGORITHMS && scheme == SIG_ED25519) { canSign = true }
+        if ((issuer == KEY_ED25519 && scheme == SIG_ED25519) ||
+            (issuer == KEY_P256 && scheme == SIG_ECDSA_P256)) { permitsLeaf = true }
       }
-      sigs = true
+      if (t == EXT_SIGNATURE_ALGORITHMS) {
+        sigs = true
+        fallback = permitsLeaf
+      } else {
+        explicitCert = true
+        certOk = permitsLeaf
+      }
     }
     x = nx
   }
   if (!sigs) { return A_MISSING_EXTENSION }
+  if (!explicitCert) { certOk = fallback }
+  if (canSign && certOk) { setFlag(st, F_IDENTITY_OK) }
   moveWithin(st, ST_CR_CTX, b +% 1u64, cl)
   stSet(st, ST_CR_LEN, cl +% 1u64)
   setFlag(st, F_CERT_REQ)
@@ -624,7 +656,10 @@ private fun peerCertificate(st: &mut Bytes, m: U64, ml: U64): U64 {
     if (!certSignedBy(st, leaf, anchor)) { return A_BAD_CERTIFICATE }
   }
   val now = stGet(st, ST_NOW)
-  if (now != 0u64 && (now < leaf.notBefore || now > leaf.notAfter)) { return A_CERTIFICATE_EXPIRED }
+  val checkTime = now +% UNIX_EPOCH_OFFSET
+  if (now != 0u64 && (checkTime < now || checkTime < leaf.notBefore || checkTime > leaf.notAfter)) {
+    return A_CERTIFICATE_EXPIRED
+  }
   val sni = stGet(st, ST_SNI_LEN)
   if (!clientAuth && sni > 0u64 && !sanMatches(st, leaf.sanAt, leaf.sanLen, ST_SNI, sni)) { return A_BAD_CERTIFICATE }
   if (!leaf.usageOk || leaf.keyAlg == 0u64) { return A_UNSUPPORTED_CERTIFICATE }
@@ -749,7 +784,8 @@ private fun clientFinished(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret
   thAddSt(st, m, 36u64)
   if (!keyApplication(st, ks)) { return A_INTERNAL_ERROR }
   var p = WK_MSG
-  if (hasFlag(st, F_CERT_REQ) && hasFlag(st, F_CLIENT_KEY) && hasFlag(st, F_REQUEST_ED)) {
+  finishServerKeys(st, ks)
+  if (hasFlag(st, F_CERT_REQ) && hasFlag(st, F_CLIENT_KEY) && hasFlag(st, F_IDENTITY_OK)) {
     p = signedCertificate(st, wk, ks, p, false)
     if (p == 0u64) { return A_INTERNAL_ERROR }
   } else if (hasFlag(st, F_CERT_REQ)) {
@@ -774,6 +810,7 @@ private fun clientFinished(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret
   if (!installKeys(ks, KS_C_AP, KS_W_KEY, KS_W_IV, suiteAes(st))) { return A_INTERNAL_ERROR }
   stSet(st, ST_WEPOCH, EPOCH_AP)
   stSet(st, ST_WSEQ, 0u64)
+  if (!finishClientKeys(st, ks)) { return A_INTERNAL_ERROR }
   setFlag(st, F_HS_DONE)
   stSet(st, ST_PHASE, P_CONNECTED)
   OK_BOUNDARY
@@ -945,6 +982,7 @@ private fun serverClientHello(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Sec
     copyIn(st, ST_NAME_HASH, h, 0u64, 32u64)
   }
   if (offer != 0u64) {
+    expireOffer(st, ks)
     val check = checkOffer(st, ks, m, offer, end, dhe)
     if (check != OK) { return check }
   }
@@ -1055,6 +1093,7 @@ private fun serverFlight(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U
     p = signedCertificate(st, wk, ks, p, true)
     if (p == 0u64) { return A_INTERNAL_ERROR }
   }
+  ks.sub(KS_SIGN, 32u64).fill(0u8)
   // Finished
   val f = p
   p = putFinished(st, wk, ks, KS_S_HS, p)
@@ -1062,6 +1101,7 @@ private fun serverFlight(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U
   if (!sendFlight(st, wk, ks, p -% WK_MSG)) { return A_INTERNAL_ERROR }
   if (!keyApplication(st, ks)) { return A_INTERNAL_ERROR }
   if (!installKeys(ks, KS_S_AP, KS_W_KEY, KS_W_IV, suiteAes(st))) { return A_INTERNAL_ERROR }
+  finishServerKeys(st, ks)
   stSet(st, ST_WEPOCH, EPOCH_AP)
   stSet(st, ST_WSEQ, 0u64)
   stSet(st, ST_PHASE, if (hasFlag(st, F_CERT_REQ)) { P_S_WAIT_CERT } else { P_S_WAIT_FIN })
@@ -1077,6 +1117,7 @@ private fun serverFinished(st: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, m: 
   stSet(st, ST_REPOCH, EPOCH_AP)
   stSet(st, ST_RSEQ, 0u64)
   stSet(st, ST_SKIP_EARLY, 0u64)
+  if (!finishClientKeys(st, ks)) { return A_INTERNAL_ERROR }
   setFlag(st, F_HS_DONE)
   stSet(st, ST_PHASE, P_CONNECTED)
   OK_BOUNDARY
