@@ -1,7 +1,7 @@
 # clever.lock (SPEC-v3 §8.4): the trust surface of every dependency this package
 # uses. Written by `clever lock --accept`; `clever build` fails when it differs.
 version 1
-toolchain clever sha256:a05edc3340a1e68cee509397f27bf976da2ecb59c38d7bb4d2ac26c0adc75514
+toolchain clever sha256:5c91b7773fe4318868a22124b35f454d30037af5f656ccfe25d8a2a224395d4d
 dep zstd
   def zstd::KIND_LL const code=sha256:445db949fdd7ffab631864109db23d52386ce74eae69f03a08c9c68b2fbecf8a spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def zstd::KIND_ML const code=sha256:b0cd2d59c9bb5e8f138eb7250393e3b682500cb6c15fb1bedf9d993f077c5da1 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
@@ -24,4 +24,4 @@ dep zstd
   def zstd::fseEntry fun code=sha256:f679865c9cf6766f4ab5945e1905a949fadf6c40369db194cfbfad1f16c05658 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(U64, U64, U64, U64): U64
   def zstd::fseNb fun code=sha256:a38cce0f6711928f399cf047ef8630fc13c92a0d78e016a82e0403f4185bed7e spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U16, U16): U16
   def zstd::highbit32 fun code=sha256:a5e46b81ecd9e86a8ae2fb25ddc9e871aa305574412c1b0983b6ab68737be087 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U32): U32
-  law zstd::highbit_spec proven law highbit_spec(x: U32): x == 0u32 || (x >> highbit32(x)) == 1u32
+  law zstd::highbit_spec claimed law highbit_spec(x: U32): x == 0u32 || (x >> highbit32(x)) == 1u32

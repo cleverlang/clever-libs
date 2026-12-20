@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export clever_zstd_dctx_size
@@ -73,3 +77,115 @@ uint64_t clever_zstd_compress_ws(uint8_t *dst, uint64_t dst_len, const uint8_t *
  */
 uint64_t clever_zstd_compress(uint8_t *dst, uint64_t dst_len, const uint8_t *src, uint64_t src_len, int32_t level);
 
+/* export clever_zstd_get_dict_id_from_dict
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_get_dict_id_from_dict(const uint8_t *dict, uint64_t dict_len);
+
+/* export clever_zstd_get_dict_id_from_frame
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_get_dict_id_from_frame(const uint8_t *src, uint64_t src_len);
+
+/* export clever_zstd_ddict_size
+ * host obligations:
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_ddict_size(void);
+
+/* export clever_zstd_ddict_init
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_ddict_init(uint8_t *ddict, uint64_t ddict_len, const uint8_t *dict, uint64_t dict_len);
+
+/* export clever_zstd_decompress_using_dict
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_decompress_using_dict(uint8_t *dst, uint64_t dst_len, const uint8_t *src, uint64_t src_len, const uint8_t *dict, uint64_t dict_len, uint8_t *ws, uint64_t ws_len);
+
+/* export clever_zstd_decompress_using_ddict
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_decompress_using_ddict(uint8_t *dst, uint64_t dst_len, const uint8_t *src, uint64_t src_len, const uint8_t *ddict, uint64_t ddict_len, uint8_t *ws, uint64_t ws_len);
+
+/* export clever_zstd_compress_using_dict
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_compress_using_dict(uint8_t *dst, uint64_t dst_len, const uint8_t *src, uint64_t src_len, const uint8_t *dict, uint64_t dict_len, int32_t level, bool checksum, uint8_t *ws, uint64_t ws_len);
+
+/* export clever_zstd_dstream_size
+ * host obligations:
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_dstream_size(void);
+
+/* export clever_zstd_dstream_init
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_dstream_init(uint8_t *dstream, uint64_t dstream_len, const uint8_t *dict, uint64_t dict_len);
+
+/* export clever_zstd_decompress_stream
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_decompress_stream(uint8_t *dstream, uint64_t dstream_len, uint8_t *dst, uint64_t dst_len, const uint8_t *src, uint64_t src_len, uint64_t *consumed, uint64_t *produced);
+
+/* export clever_zstd_cstream_size
+ * host obligations:
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_cstream_size(int32_t level);
+
+/* export clever_zstd_cstream_init
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_cstream_init(uint8_t *cstream, uint64_t cstream_len, int32_t level, bool checksum);
+
+/* export clever_zstd_cstream_init_using_dict
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_cstream_init_using_dict(uint8_t *cstream, uint64_t cstream_len, int32_t level, bool checksum, const uint8_t *dict, uint64_t dict_len);
+
+/* export clever_zstd_compress_stream
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_compress_stream(uint8_t *cstream, uint64_t cstream_len, uint8_t *dst, uint64_t dst_len, const uint8_t *src, uint64_t src_len, uint64_t *consumed, uint64_t *produced);
+
+/* export clever_zstd_flush_stream
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_flush_stream(uint8_t *cstream, uint64_t cstream_len, uint8_t *dst, uint64_t dst_len, uint64_t *produced);
+
+/* export clever_zstd_end_stream
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_zstd_end_stream(uint8_t *cstream, uint64_t cstream_len, uint8_t *dst, uint64_t dst_len, uint64_t *produced);
+
+#ifdef __cplusplus
+}
+#endif

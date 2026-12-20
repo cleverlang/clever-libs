@@ -79,3 +79,47 @@ law flush_remainder(acc: U64, nb: U64): !(nb < 64u64 && acc < (1u64 << (nb & 63u
 law reload_at_start(cons: U64, available: U64): !(cons <= 64u64 && available < (cons >> 3)) ||
     ((cons & 7u64) +% ((cons >> 3) -% available) *% 8u64) == cons -% available *% 8u64
   proof by bv
+
+// A formatted dictionary starts with two little-endian words.
+fun dictHeaderWord(id: U32): U64 = (id.toU64() << 32) | DICT_MAGIC
+
+law dict_header_roundtrip(id: U32): dictHeaderWord(id).truncU32().toU64() == DICT_MAGIC &&
+    (dictHeaderWord(id) >> 32) == id.toU64()
+  proof by bv
+
+law dict_id_bounds(word: U64): (word >> 32) <= 0xFFFFFFFFu64 && !isError(word >> 32)
+  proof by bv
+
+law dict_id_check(id: U32, supplied: U32): !wrongDict(id.toU64(), supplied.toU64()) ==
+    (id == 0u32 || id == supplied)
+  proof by bv
+
+law dict_rep_index(rep: U32, size: U64): !validRep(rep.toU64(), size) ||
+    size -% rep.toU64() < size
+  proof by bv
+
+law dict_errors_distinct(): isError(zerr(ERR_DICTIONARY_WRONG)) && isError(zerr(ERR_DICTIONARY_CORRUPTED)) &&
+    zerr(ERR_DICTIONARY_WRONG) != zerr(ERR_DICTIONARY_CORRUPTED)
+  proof by bv
+
+// Staged reads and pending writes take exactly the smaller remainder.
+law stream_progress(need: U64, avail: U64): need == 0u64 || avail == 0u64 ||
+    (smaller(need, avail) > 0u64 && smaller(need, avail) <= need && smaller(need, avail) <= avail)
+  proof by bv
+
+law chunk_partition(need: U64, a: U32, b: U32):
+    smaller(need, a.toU64()) +% smaller(need -% smaller(need, a.toU64()), b.toU64()) ==
+    smaller(need, a.toU64() + b.toU64())
+  proof by bv
+
+law stripe_remainder(n: U64, add: U64): ((n +% add) & 31u64) == (((n & 31u64) +% add) & 31u64)
+  proof by bv
+
+// Compacting a sliding window preserves the position of every live offset.
+law window_slide(end: U64, keep: U64, off: U64): !(end >= keep && off > 0u64 && off <= keep) ||
+    (keep -% off < keep && (end -% keep) +% (keep -% off) == end -% off)
+  proof by bv
+
+law window_block_space(cap: U64, window: U64): !(cap >= LIT_CAP && window <= cap -% LIT_CAP) ||
+    (window +% LIT_CAP <= cap && window +% LIT_CAP >= window)
+  proof by bv

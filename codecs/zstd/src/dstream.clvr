@@ -1,0 +1,169 @@
+package zstd
+
+// Stage precisely one header, payload or checksum. Decoded bytes remain
+// contiguous while draining. Extra space after the window amortizes slides.
+const D_TAG: U64 = 0x4453545201u64
+const D_PHASE: U64 = 96u64
+const D_NEED: U64 = 104u64
+const D_HAVE: U64 = 112u64
+const D_WINDOW: U64 = 120u64
+const D_FCS: U64 = 128u64
+const D_BLOCK: U64 = 136u64
+const D_POS: U64 = 144u64
+const D_LEFT: U64 = 152u64
+const D_WS: U64 = 160u64
+const D_DICT: U64 = D_WS + WS_SIZE
+const D_INPUT: U64 = D_DICT + DD_SIZE
+const D_HISTORY: U64 = D_INPUT + LIT_CAP
+const D_SIZE: U64 = D_HISTORY + 8388608u64 + LIT_CAP
+
+const D_MAGIC: U64 = 0u64
+const D_HEADER: U64 = 1u64
+const D_SKIP_SIZE: U64 = 2u64
+const D_SKIP: U64 = 3u64
+const D_BH: U64 = 4u64
+const D_BODY: U64 = 5u64
+const D_SUM: U64 = 6u64
+const D_DONE: U64 = 7u64
+
+fun dNext(s: &mut Bytes, phase: U64, need: U64) {
+  cwPut64(s, D_PHASE, phase)
+  cwPut64(s, D_NEED, need)
+  cwPut64(s, D_HAVE, 0u64)
+}
+
+fun dInit(s: &mut Bytes, dict: &Bytes): U64 {
+  if (s.len < D_SIZE) { return zerr(ERR_WORKSPACE_TOO_SMALL) }
+  s.sub(0u64, D_WS).fill(0u8)
+  val r = prepareDict(s.sub(D_DICT, DD_SIZE), dict)
+  if (isError(r)) { return r }
+  s.storeLe64(S_TAG, D_TAG)
+  dNext(s, D_MAGIC, 5u64)
+  0u64
+}
+
+fun dBlock(s: &mut Bytes, size: U64): U64 {
+  if (s.len < D_SIZE || size > LIT_CAP) { return zerr(ERR_CORRUPTION) }
+  val bh = s.loadLe64(D_BLOCK)
+  val kind = (bh >> 1) & 3u64
+  val window = s.loadLe64(D_WINDOW)
+  val cap = s.len - D_HISTORY
+  val total = s.loadLe64(S_TOTAL)
+  var pos = s.loadLe64(D_POS)
+  if (pos > cap || window > cap - LIT_CAP) { return zerr(ERR_CORRUPTION) }
+  if (cap - pos < LIT_CAP) {
+    slideHistory(s.sub(D_HISTORY, cap), pos, window)
+    pos = window
+  }
+  if (pos > cap || cap - pos < LIT_CAP) { return zerr(ERR_CORRUPTION) }
+  val out = D_HISTORY + pos
+  var n = bh >> 3
+  if (n > LIT_CAP || n > window) { return zerr(ERR_CORRUPTION) }
+  if (kind == 0u64) {
+    s.sub(out, n).copyFrom(s.sub(D_INPUT, n))
+  } else if (kind == 1u64) {
+    s.sub(out, n).fill(s[D_INPUT])
+  } else {
+    val dn = if (total < window) { s.loadLe64(D_DICT + WS_SIZE + 16u64) } else { 0u64 }
+    if (dn > DD_SIZE - DD_CONTENT) { return zerr(ERR_DICTIONARY_CORRUPTED) }
+    val lo = if (pos > window) { pos - window } else { 0u64 }
+    n = decodeCompressedBlock(s.sub(D_DICT + DD_CONTENT, dn), s.sub(D_HISTORY, cap), lo, pos,
+      s.sub(D_WS, WS_SIZE), s.sub(D_INPUT, size), 0u64, size, smaller(window, LIT_CAP))
+    if (isError(n)) { return n }
+  }
+  if (n > LIT_CAP || n > window || n > cap - pos || total +% n < total) { return zerr(ERR_CORRUPTION) }
+  feedHash(s.sub(0u64, D_WS), s.sub(out, n))
+  s.storeLe64(D_LEFT, n)
+  s.storeLe64(D_POS, pos + n)
+  if ((bh & 1u64) == 0u64) { dNext(s, D_BH, 3u64) }
+  else {
+    val fcs = s.loadLe64(D_FCS)
+    if (fcs != CONTENTSIZE_UNKNOWN && fcs != total +% n) { return zerr(ERR_CORRUPTION) }
+    if (s.loadLe64(S_CHECK) != 0u64) { dNext(s, D_SUM, 4u64) }
+    else { dNext(s, D_DONE, 0u64) }
+  }
+  0u64
+}
+
+fun dAdvance(s: &mut Bytes, phase: U64, size: U64): U64 {
+  if (s.len < D_SIZE || size > LIT_CAP) { return zerr(ERR_CORRUPTION) }
+  if (phase == D_MAGIC) {
+    val magic = s.loadLe32(D_INPUT).toU64()
+    if ((magic & 0xFFFFFFF0u64) == SKIPPABLE_MAGIC) { dNext(s, D_SKIP_SIZE, 8u64) }
+    else if (magic == ZSTD_MAGIC) { dNext(s, D_HEADER, frameHeaderBytes(s[D_INPUT + 4u64])) }
+    else { return zerr(ERR_PREFIX_UNKNOWN) }
+    s.storeLe64(D_HAVE, 5u64)
+  } else if (phase == D_SKIP_SIZE) {
+    dNext(s, D_SKIP, s.loadLe32(D_INPUT + 4u64).toU64())
+  } else if (phase == D_HEADER) {
+    val (hs, fcs, w, id, check) = frameHeader(s.sub(D_INPUT, size), 0u64)
+    if (isError(hs)) { return hs }
+    if (w > s.len - D_HISTORY - LIT_CAP) { return zerr(ERR_WINDOW_TOO_LARGE) }
+    val (dp, dn) = beginDictionary(s.sub(D_WS, WS_SIZE), s.sub(D_DICT, DD_SIZE), true, id)
+    if (isError(dp)) { return dp }
+    startHash(s, check)
+    s.storeLe64(D_WINDOW, w)
+    s.storeLe64(D_FCS, fcs)
+    s.storeLe64(D_POS, 0u64)
+    dNext(s, D_BH, 3u64)
+  } else if (phase == D_BH) {
+    val bh = s.loadLe16(D_INPUT).toU64() | (s[D_INPUT + 2u64].toU64() << 16)
+    val kind = (bh >> 1) & 3u64
+    val n = bh >> 3
+    if (kind == 3u64 || n > LIT_CAP || n > s.loadLe64(D_WINDOW)) { return zerr(ERR_CORRUPTION) }
+    s.storeLe64(D_BLOCK, bh)
+    dNext(s, D_BODY, if (kind == 1u64) { 1u64 } else { n })
+  } else if (phase == D_BODY) { return dBlock(s, size) }
+  else if (phase == D_SUM) {
+    if (finishHash(s) != s.loadLe32(D_INPUT)) { return zerr(ERR_CHECKSUM) }
+    dNext(s, D_DONE, 0u64)
+  } else { return zerr(ERR_CORRUPTION) }
+  0u64
+}
+
+fun dPump(s: &mut Bytes, dst: &mut Bytes, src: &Bytes): (U64, U64, U64) {
+  if (s.len < D_SIZE) { return (0u64, 0u64, zerr(ERR_WORKSPACE_TOO_SMALL)) }
+  if (s.loadLe64(S_TAG) != D_TAG) { return (0u64, 0u64, zerr(ERR_GENERIC)) }
+  var ip = 0u64
+  var op = 0u64
+  // Each pair of nonterminal transitions takes at least one input byte,
+  // even for zero-length blocks. Include slack for already staged input.
+  for (step in 0u64 until src.len +% 16u64) {
+    if (ip > src.len || op > dst.len) { return (ip, op, zerr(ERR_GENERIC)) }
+    val left = s.loadLe64(D_LEFT)
+    if (left > 0u64) {
+      val pos = s.loadLe64(D_POS)
+      if (left > pos || pos > s.len - D_HISTORY) { return (ip, op, zerr(ERR_GENERIC)) }
+      val n = smaller(left, dst.len - op)
+      if (n > left || n > dst.len - op) { return (ip, op, zerr(ERR_GENERIC)) }
+      dst.sub(op, n).copyFrom(s.sub(D_HISTORY + pos - left, n))
+      op = op + n
+      s.storeLe64(D_LEFT, left - n)
+      if (n < left) { return (ip, op, left - n) }
+    }
+    val phase = s.loadLe64(D_PHASE)
+    val need = s.loadLe64(D_NEED)
+    val have = s.loadLe64(D_HAVE)
+    if (phase == D_SKIP) {
+      val skip = smaller(need, src.len - ip)
+      if (skip > need || skip > src.len - ip) { return (ip, op, zerr(ERR_GENERIC)) }
+      ip = ip + skip
+      s.storeLe64(D_NEED, need - skip)
+      if (skip < need) { return (ip, op, need - skip) }
+    }
+    if (phase == D_DONE || phase == D_SKIP) {
+      dNext(s, D_MAGIC, 5u64)
+      return (ip, op, 0u64)
+    }
+    if (have > need || need > LIT_CAP || ip > src.len) { return (ip, op, zerr(ERR_GENERIC)) }
+    val take = smaller(need - have, src.len - ip)
+    if (take > need - have || take > src.len - ip) { return (ip, op, zerr(ERR_GENERIC)) }
+    s.sub(D_INPUT + have, take).copyFrom(src.sub(ip, take))
+    ip = ip + take
+    s.storeLe64(D_HAVE, have + take)
+    if (take < need - have) { return (ip, op, need - have - take) }
+    val r = dAdvance(s, phase, need)
+    if (isError(r)) { return (ip, op, r) }
+  }
+  (ip, op, 1u64)
+}

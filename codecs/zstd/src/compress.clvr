@@ -578,7 +578,7 @@ fun parseLazy(cw: &mut Bytes, src: &Bytes, bs: U64, be: U64, lo: U64, hl: U64, c
 
 // The frame header (§3.1.1.1) for srcLen bytes at dst[0..]: its size, or an error. A
 // single segment when the content fits the window; the content size in the smallest field.
-fun writeFrameHeader(dst: &mut Bytes, srcLen: U64, wlog: U64, checksum: Bool): U64 {
+fun writeFrameHeader(dst: &mut Bytes, srcLen: U64, wlog: U64, checksum: Bool, id: U64): U64 {
   if (dst.len < 22u64 || wlog < 10u64 || wlog > 30u64) { return zerr(ERR_DST_TOO_SMALL) }
   val single = srcLen <= (1u64 << wlog)
   val fcsCode = if (single && srcLen < 256u64) { 0u64 } else if (srcLen >= 256u64 && srcLen < 65792u64) { 1u64 }
@@ -586,7 +586,12 @@ fun writeFrameHeader(dst: &mut Bytes, srcLen: U64, wlog: U64, checksum: Bool): U
   dst.storeLe32(0u64, ZSTD_MAGIC.truncU32())
   dst[4u64] = ((fcsCode << 6) | (if (single) { 32u64 } else { 0u64 }) | (if (checksum) { 4u64 } else { 0u64 })).truncU8()
   if (!single) { dst[5u64] = ((wlog - 10u64) << 3).truncU8() }
-  val p = if (single) { 5u64 } else { 6u64 }
+  var p = if (single) { 5u64 } else { 6u64 }
+  if (id != 0u64) {
+    dst[4u64] = dst[4u64] | 3u8
+    dst.storeLe32(p, id.truncU32())
+    p = p + 4u64
+  }
   if (fcsCode == 0u64) { dst[p] = (srcLen & 255u64).truncU8(); return p + 1u64 }
   if (fcsCode == 1u64) { dst.storeLe16(p, ((srcLen -% 256u64) & 0xFFFFu64).truncU16()); return p + 2u64 }
   if (fcsCode == 2u64) { dst.storeLe32(p, (srcLen & 0xFFFFFFFFu64).truncU32()); return p + 4u64 }
@@ -606,7 +611,7 @@ fun isRun(src: &Bytes, a: U64, b: U64): Bool {
 // offsets after it). RLE when one byte repeated, compressed when that is smaller, else raw;
 // the repeat offsets move only with a compressed block (the decoder sees no sequences in
 // the others).
-fun writeBlock(dst: &mut Bytes, src: &Bytes, cw: &mut Bytes, bs: U64, be: U64, last: Bool, lo: U64,
+fun writeBlock(prefix: &Bytes, dst: &mut Bytes, src: &Bytes, cw: &mut Bytes, bs: U64, be: U64, last: Bool, lo: U64,
     strategy: U64, hl: U64, cl: U64, depth: U64, mml: U64, lazy: U64, op: U64,
     r0: U64, r1: U64, r2: U64): (U64, U64, U64, U64) {
   if (bs > be || be > src.len || be - bs > LIT_CAP || op > dst.len || cw.len < CW_FIXED) {
@@ -624,7 +629,8 @@ fun writeBlock(dst: &mut Bytes, src: &Bytes, cw: &mut Bytes, bs: U64, be: U64, l
   }
   if (bl >= 16u64) {
     // the usual table logs take the instances with them as constants (parsers_fixed.clvr)
-    val (ns, nl, a, b, c) = if (strategy == 0u64 && hl == 14u64 && mml == 6u64) { parseFast14(cw, src, bs, be, lo, r0, r1, r2) }
+    val (ns, nl, a, b, c) = if (strategy == 4u64) { parsePrefix(cw, prefix, src, bs, be, hl, r0, r1, r2) }
+      else if (strategy == 0u64 && hl == 14u64 && mml == 6u64) { parseFast14(cw, src, bs, be, lo, r0, r1, r2) }
       else if (strategy == 0u64) { parseFast(cw, src, bs, be, lo, hl, mml, r0, r1, r2) }
       else if (strategy == 2u64 && hl == 17u64 && cl == 16u64 && mml == 5u64) { parseDouble17(cw, src, bs, be, lo, r0, r1, r2) }
       else if (strategy == 2u64) { parseDouble(cw, src, bs, be, lo, hl, cl, mml, r0, r1, r2) }
@@ -649,7 +655,10 @@ fun writeBlock(dst: &mut Bytes, src: &Bytes, cw: &mut Bytes, bs: U64, be: U64, l
 
 // Compresses src into dst as one frame (ZSTD_compressCCtx): the frame's size, or an error.
 // cw: at least cctxSize(level, src.len) bytes, contents irrelevant.
-fun compressWs(dst: &mut Bytes, src: &Bytes, level: I32, checksum: Bool, cw: &mut Bytes): U64 {
+fun compressWs(dst: &mut Bytes, src: &Bytes, level: I32, checksum: Bool, cw: &mut Bytes): U64 =
+  compressDict(dst, src, src.sub(0u64, 0u64), level, checksum, cw)
+
+fun compressDict(dst: &mut Bytes, src: &Bytes, dict: &Bytes, level: I32, checksum: Bool, cw: &mut Bytes): U64 {
   if (src.len >= 0xFFFFFFF0u64) { return zerr(ERR_PARAMETER_OUT_OF_BOUND) }
   val (strategy, wl, h, c, depth, mml, lazy) = levelParams(level, src.len)
   val hl = h & 31u64
@@ -658,13 +667,20 @@ fun compressWs(dst: &mut Bytes, src: &Bytes, level: I32, checksum: Bool, cw: &mu
   // empty match tables
   val tables = cwTables(hl, cl, strategy)
   if (cw.len < CW_FIXED || tables > cw.len - CW_FIXED) { return zerr(ERR_WORKSPACE_TOO_SMALL) }
-  cw.sub(CW_FIXED, tables).fill(0u8)
-  val hs = writeFrameHeader(dst, src.len, wl, checksum)
-  if (isError(hs)) { return hs }
-  var op = hs
   var r0 = 1u64
   var r1 = 4u64
   var r2 = 8u64
+  var dp = dict.len
+  if (dict.len > 0u64) {
+    val start = loadDictionary(cw, dict)
+    if (isError(start) || start > dict.len) { return zerr(ERR_DICTIONARY_CORRUPTED) }
+    r0 = stGet(cw, ST_REP0); r1 = stGet(cw, ST_REP1); r2 = stGet(cw, ST_REP2)
+    dp = if (dict.len - start > 524288u64) { dict.len - 524288u64 } else { start }
+    seedPrefix(cw, dict.sub(dp, dict.len - dp), hl)
+  } else { cw.sub(CW_FIXED, tables).fill(0u8) }
+  val hs = writeFrameHeader(dst, src.len, if (dict.len == 0u64) { wl } else { 19u64 }, checksum, dictIdFromDict(dict))
+  if (isError(hs)) { return hs }
+  var op = hs
   val window = 1u64 << wl
   // the blocks (one, empty, for an empty input)
   val nBlocks = if (src.len == 0u64) { 1u64 } else { (src.len + LIT_CAP - 1u64) / LIT_CAP }
@@ -675,7 +691,9 @@ fun compressWs(dst: &mut Bytes, src: &Bytes, level: I32, checksum: Bool, cw: &mu
     // history back to the window from the block's end, so that no offset exceeds the
     // window (frames with a window descriptor: decoders keep only that much)
     val lo = if (bs + bl > window) { bs + bl - window } else { 0u64 }
-    val (r, a, b, cc) = writeBlock(dst, src, cw, bs, bs + bl, k + 1u64 == nBlocks, lo, strategy, hl, cl, depth, mml,
+    if (dp > dict.len) { return zerr(ERR_GENERIC) }
+    val (r, a, b, cc) = writeBlock(dict.sub(dp, dict.len - dp), dst, src, cw, bs, bs + bl,
+      k + 1u64 == nBlocks, lo, if (dict.len == 0u64) { strategy } else { 4u64 }, hl, cl, depth, mml,
       lazy, op, r0, r1, r2)
     if (isError(r)) { return r }
     op = r

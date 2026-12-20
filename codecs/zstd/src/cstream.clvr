@@ -1,0 +1,148 @@
+package zstd
+
+// Rolling input history, a block under construction, pending wire bytes,
+// and the encoder workspace. The hash table is sized by level.
+const C_TAG: U64 = 0x4353545201u64
+const C_LOG: U64 = 96u64
+const C_R0: U64 = 104u64
+const C_R1: U64 = 112u64
+const C_R2: U64 = 120u64
+const C_KEEP: U64 = 128u64
+const C_USED: U64 = 136u64
+const C_SENT: U64 = 144u64
+const C_PENDING: U64 = 152u64
+const C_FINAL: U64 = 160u64
+const C_HISTORY: U64 = 168u64
+const C_WINDOW: U64 = 524288u64
+const C_INPUT: U64 = C_HISTORY + C_WINDOW
+const C_OUTPUT: U64 = C_INPUT + LIT_CAP
+const C_WS: U64 = C_OUTPUT + OUT_CAP
+
+fun streamLog(level: I32): U64 {
+  val (strategy, w, h, c, depth, mml, lazy) = levelTable(level)
+  smaller(h, 19u64)
+}
+
+fun cSize(level: I32): U64 = C_WS + CW_FIXED + (4u64 << (streamLog(level) & 31u64))
+
+fun cInit(s: &mut Bytes, level: I32, checksum: Bool, dict: &Bytes): U64 {
+  if (s.len < C_WS + CW_FIXED || s.len < cSize(level)) { return zerr(ERR_WORKSPACE_TOO_SMALL) }
+  s.sub(0u64, C_HISTORY).fill(0u8)
+  val dp = loadDictionary(s.sub(C_WS, CW_FIXED), dict)
+  if (isError(dp) || dp > dict.len) { return zerr(ERR_DICTIONARY_CORRUPTED) }
+  val keep = smaller(C_WINDOW, dict.len - dp)
+  if (keep > C_WINDOW || keep > dict.len) { return zerr(ERR_GENERIC) }
+  s.sub(C_INPUT - keep, keep).copyFrom(dict.sub(dict.len - keep, keep))
+  s.storeLe64(C_KEEP, keep)
+  s.storeLe64(C_R0, s.loadLe64(C_WS + WS_STATE + ST_REP0))
+  s.storeLe64(C_R1, s.loadLe64(C_WS + WS_STATE + ST_REP1))
+  s.storeLe64(C_R2, s.loadLe64(C_WS + WS_STATE + ST_REP2))
+  s.storeLe64(C_LOG, streamLog(level))
+  startHash(s, checksum)
+  // No single segment or FCS. Window descriptor 9 << 3 means 2^19.
+  val id = dictIdFromDict(dict)
+  s.storeLe32(C_OUTPUT, ZSTD_MAGIC.truncU32())
+  s[C_OUTPUT + 4u64] = (if (checksum) { 4u8 } else { 0u8 }) | (if (id == 0u64) { 0u8 } else { 3u8 })
+  s[C_OUTPUT + 5u64] = 72u8
+  s.storeLe32(C_OUTPUT + 6u64, id.truncU32())
+  s.storeLe64(C_PENDING, if (id == 0u64) { 6u64 } else { 10u64 })
+  s.storeLe64(S_TAG, C_TAG)
+  0u64
+}
+
+fun encodePending(hist: &Bytes, dst: &mut Bytes, src: &Bytes, cw: &mut Bytes,
+    last: Bool, keep: U64, hl: U64, a: U64, b: U64, c: U64): (U64, U64, U64, U64) {
+  if (keep > hist.len) { return (zerr(ERR_GENERIC), 0u64, 0u64, 0u64) }
+  val pos = hist.len - keep
+  seedPrefix(cw, hist.sub(pos, keep), hl)
+  writeBlock(hist.sub(pos, keep), dst, src, cw, 0u64, src.len, last, 0u64, 4u64, hl, 0u64, 0u64, 4u64, 0u64, 0u64, a, b, c)
+}
+
+fun retainHistory(s: &mut Bytes, n: U64, next: U64) {
+  if (s.len >= C_OUTPUT && next <= C_WINDOW && n <= LIT_CAP) {
+    slideHistory(s.sub(C_INPUT - next, next + n), next + n, next)
+  }
+}
+
+fun cWrite(s: &mut Bytes, cw: &mut Bytes, last: Bool, keep: U64, n: U64, hl: U64): (U64, U64, U64, U64) {
+  if (s.len < C_WS || n > LIT_CAP) { return (zerr(ERR_GENERIC), 0u64, 0u64, 0u64) }
+  val a = s.loadLe64(C_R0)
+  val b = s.loadLe64(C_R1)
+  val c = s.loadLe64(C_R2)
+  encodePending(s.sub(C_HISTORY, C_WINDOW), s.sub(C_OUTPUT, OUT_CAP),
+    s.sub(C_INPUT, n), cw, last, keep, hl, a, b, c)
+}
+
+fun cBlock(s: &mut Bytes, last: Bool): U64 {
+  if (s.len < C_WS + CW_FIXED) { return zerr(ERR_WORKSPACE_TOO_SMALL) }
+  val keep = s.loadLe64(C_KEEP)
+  val n = s.loadLe64(C_USED)
+  val hl = s.loadLe64(C_LOG)
+  val space = s.len - C_WS
+  if (n > LIT_CAP || keep > C_WINDOW || hl > 19u64 || (4u64 << hl) > space - CW_FIXED) {
+    return zerr(ERR_GENERIC)
+  }
+  feedHash(s.sub(0u64, C_HISTORY), s.sub(C_INPUT, n))
+  val (bytes, a, b, c) = cWrite(s.sub(0u64, C_WS), s.sub(C_WS, space), last, keep, n, hl)
+  if (isError(bytes)) { return bytes }
+  if (bytes > OUT_CAP - 4u64) { return zerr(ERR_GENERIC) }
+  s.storeLe64(C_R0, a); s.storeLe64(C_R1, b); s.storeLe64(C_R2, c)
+  s.storeLe64(C_PENDING, bytes)
+  s.storeLe64(C_SENT, 0u64)
+  s.storeLe64(C_USED, 0u64)
+  if (last) {
+    s.storeLe64(C_FINAL, 1u64)
+    if (s.loadLe64(S_CHECK) != 0u64) {
+      s.storeLe32(C_OUTPUT + bytes, finishHash(s))
+      s.storeLe64(C_PENDING, bytes + 4u64)
+    }
+  } else {
+    // Right-align history immediately before the next block.
+    val next = smaller(C_WINDOW, keep + n)
+    if (next > C_WINDOW) { return zerr(ERR_GENERIC) }
+    retainHistory(s, n, next)
+    s.storeLe64(C_KEEP, next)
+  }
+  0u64
+}
+
+// mode 0 accepts input, 1 flushes a partial block, 2 seals the frame.
+// Always drain before reusing the output area or emitting another block.
+fun cPump(s: &mut Bytes, dst: &mut Bytes, src: &Bytes, mode: U64): (U64, U64, U64) {
+  if (s.len < C_WS + CW_FIXED) { return (0u64, 0u64, zerr(ERR_WORKSPACE_TOO_SMALL)) }
+  if (s.loadLe64(S_TAG) != C_TAG || (mode != 2u64 && s.loadLe64(C_FINAL) != 0u64)) {
+    return (0u64, 0u64, zerr(ERR_GENERIC))
+  }
+  var ip = 0u64
+  var op = 0u64
+  for (step in 0u64 until (src.len >> 17) + 3u64) {
+    val sent = s.loadLe64(C_SENT)
+    val pending = s.loadLe64(C_PENDING)
+    if (ip > src.len || op > dst.len || sent > pending || pending > OUT_CAP) { return (ip, op, zerr(ERR_GENERIC)) }
+    val put = smaller(dst.len - op, pending - sent)
+    if (put > dst.len - op || put > pending - sent) { return (ip, op, zerr(ERR_GENERIC)) }
+    dst.sub(op, put).copyFrom(s.sub(C_OUTPUT + sent, put))
+    op = op + put
+    s.storeLe64(C_SENT, sent + put)
+    if (put < pending - sent) { return (ip, op, pending - sent - put) }
+    if (s.loadLe64(C_FINAL) != 0u64) { return (ip, op, 0u64) }
+    val used = s.loadLe64(C_USED)
+    if (used > LIT_CAP) { return (ip, op, zerr(ERR_GENERIC)) }
+    val take = smaller(src.len - ip, LIT_CAP - used)
+    if (take > src.len - ip || take > LIT_CAP - used) { return (ip, op, zerr(ERR_GENERIC)) }
+    s.sub(C_INPUT + used, take).copyFrom(src.sub(ip, take))
+    ip = ip + take
+    s.storeLe64(C_USED, used + take)
+    if (mode == 0u64 && used + take < LIT_CAP) { return (ip, op, LIT_CAP - used - take) }
+    if (mode == 1u64 && used + take == 0u64) { return (ip, op, 0u64) }
+    val r = cBlock(s, mode == 2u64)
+    if (isError(r)) { return (ip, op, r) }
+  }
+  (ip, op, zerr(ERR_GENERIC))
+}
+
+fun cDrain(s: &mut Bytes, dst: &mut Bytes, produced: &mut U64, mode: U64): U64 {
+  val (ip, op, r) = cPump(s.sub(0u64, s.len), dst, s.sub(s.len, 0u64), mode)
+  produced = op
+  r
+}

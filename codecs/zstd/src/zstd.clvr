@@ -65,3 +65,68 @@ export fun clever_zstd_compress(dst: &mut Bytes, src: &Bytes, level: I32): U64 {
   var ws = Bytes.zeros(cctxSize(level, src.len))
   compressWs(dst, src, level, false, ws)
 }
+
+@noabort(strict)
+export fun clever_zstd_get_dict_id_from_dict(dict: &Bytes): U64 = dictIdFromDict(dict)
+
+@noabort(strict)
+export fun clever_zstd_get_dict_id_from_frame(src: &Bytes): U64 = dictIdFromFrame(src)
+
+@noabort(strict)
+export fun clever_zstd_ddict_size(): U64 = DD_SIZE
+
+@noabort(strict)
+export fun clever_zstd_ddict_init(ddict: &mut Bytes, dict: &Bytes): U64 = prepareDict(ddict, dict)
+
+@noabort(strict)
+export fun clever_zstd_decompress_using_dict(dst: &mut Bytes, src: &Bytes, dict: &Bytes, ws: &mut Bytes): U64 =
+  decompressDict(dst, src, dict, false, ws)
+
+@noabort(strict)
+export fun clever_zstd_decompress_using_ddict(dst: &mut Bytes, src: &Bytes, ddict: &Bytes, ws: &mut Bytes): U64 =
+  decompressDict(dst, src, ddict, true, ws)
+
+@noabort(strict)
+export fun clever_zstd_compress_using_dict(dst: &mut Bytes, src: &Bytes, dict: &Bytes, level: I32, checksum: Bool, ws: &mut Bytes): U64 =
+  compressDict(dst, src, dict, level, checksum, ws)
+
+@noabort(strict)
+export fun clever_zstd_dstream_size(): U64 = D_SIZE
+
+@noabort(strict)
+export fun clever_zstd_dstream_init(dstream: &mut Bytes, dict: &Bytes): U64 = dInit(dstream, dict)
+
+@noabort(strict)
+export fun clever_zstd_decompress_stream(dstream: &mut Bytes, dst: &mut Bytes, src: &Bytes,
+    consumed: &mut U64, produced: &mut U64): U64 {
+  val (ip, op, r) = dPump(dstream, dst, src)
+  streamResult(consumed, produced, ip, op, r)
+}
+
+@noabort(strict)
+export fun clever_zstd_cstream_size(level: I32): U64 = cSize(level)
+
+@noabort(strict)
+export fun clever_zstd_cstream_init(cstream: &mut Bytes, level: I32, checksum: Bool): U64 {
+  if (cstream.len < C_WS) { return zerr(ERR_WORKSPACE_TOO_SMALL) }
+  cInit(cstream.sub(0u64, cstream.len), level, checksum, cstream.sub(cstream.len, 0u64))
+}
+
+@noabort(strict)
+export fun clever_zstd_cstream_init_using_dict(cstream: &mut Bytes, level: I32, checksum: Bool, dict: &Bytes): U64 =
+  cInit(cstream, level, checksum, dict)
+
+@noabort(strict)
+export fun clever_zstd_compress_stream(cstream: &mut Bytes, dst: &mut Bytes, src: &Bytes,
+    consumed: &mut U64, produced: &mut U64): U64 {
+  val (ip, op, r) = cPump(cstream, dst, src, 0u64)
+  streamResult(consumed, produced, ip, op, r)
+}
+
+@noabort(strict)
+export fun clever_zstd_flush_stream(cstream: &mut Bytes, dst: &mut Bytes, produced: &mut U64): U64 =
+  cDrain(cstream, dst, produced, 1u64)
+
+@noabort(strict)
+export fun clever_zstd_end_stream(cstream: &mut Bytes, dst: &mut Bytes, produced: &mut U64): U64 =
+  cDrain(cstream, dst, produced, 2u64)

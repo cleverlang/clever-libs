@@ -8,3 +8,19 @@ noabort clever_zstd_compress_bound: noabort: proven
 noabort clever_zstd_cctx_size: noabort: proven
 noabort clever_zstd_compress_ws: noabort: proven
 noabort clever_zstd_compress: noabort (excluding resource, boundary and host traps): proven (allocates: yes, check points: 0, host calls: 0)
+noabort clever_zstd_get_dict_id_from_dict: noabort: proven
+noabort clever_zstd_get_dict_id_from_frame: noabort: proven
+noabort clever_zstd_ddict_size: noabort: proven
+noabort clever_zstd_ddict_init: noabort: proven
+noabort clever_zstd_decompress_using_dict: noabort: proven
+noabort clever_zstd_decompress_using_ddict: noabort: proven
+noabort clever_zstd_compress_using_dict: noabort: proven
+noabort clever_zstd_dstream_size: noabort: proven
+noabort clever_zstd_dstream_init: noabort: proven
+noabort clever_zstd_decompress_stream: noabort: proven
+noabort clever_zstd_cstream_size: noabort: proven
+noabort clever_zstd_cstream_init: noabort: proven
+noabort clever_zstd_cstream_init_using_dict: noabort: proven
+noabort clever_zstd_compress_stream: noabort: proven
+noabort clever_zstd_flush_stream: noabort: proven
+noabort clever_zstd_end_stream: noabort: proven

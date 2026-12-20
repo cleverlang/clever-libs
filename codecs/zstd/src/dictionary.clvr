@@ -1,0 +1,83 @@
+package zstd
+
+// RFC 8878 section 5. A prepared dictionary owns a snapshot of the initial
+// decoder workspace and a copy of the content. Larger buffers can hold more.
+const DICT_MAGIC: U64 = 0xEC30A437u64
+const DD_TAG: U64 = 0x444449435401u64
+const DD_CONTENT: U64 = WS_SIZE + 24u64
+const DD_SIZE: U64 = DD_CONTENT + 1048576u64
+
+fun dictIdFromDict(dict: &Bytes): U64 =
+  if (dict.len >= 8u64 && dict.loadLe32(0u64).toU64() == DICT_MAGIC) { dict.loadLe32(4u64).toU64() } else { 0u64 }
+
+fun dictIdFromFrame(src: &Bytes): U64 {
+  if (src.len < 5u64 || src.loadLe32(0u64).toU64() != ZSTD_MAGIC) { return 0u64 }
+  val (hs, fcs, window, id, check) = frameHeader(src, 0u64)
+  if (isError(hs)) { 0u64 } else { id }
+}
+
+fun validRep(r: U64, size: U64): Bool = r != 0u64 && r <= size
+fun wrongDict(id: U64, supplied: U64): Bool = id != 0u64 && id != supplied
+
+// Return the content offset. Raw dictionaries start at zero.
+fun loadDictionary(ws: &mut Bytes, dict: &Bytes): U64 {
+  stSet(ws, ST_REP0, 1u64)
+  stSet(ws, ST_REP1, 4u64)
+  stSet(ws, ST_REP2, 8u64)
+  stSet(ws, ST_HUFLOG, 0u64)
+  stSet(ws, ST_HUF2, 0u64)
+  stSet(ws, ST_FSEOK, 0u64)
+  if (dict.len < 4u64 || dict.loadLe32(0u64).toU64() != DICT_MAGIC) { return 0u64 }
+  val bad = zerr(ERR_DICTIONARY_CORRUPTED)
+  if (dict.len < 20u64) { return bad }
+  val (h, log) = readHuffmanTree(ws, dict, 8u64, dict.len)
+  if (isError(h) || h > dict.len - 8u64) { return bad }
+  stSet(ws, ST_HUFLOG, log)
+  var p = 8u64 + h
+  for (i in 0u64 until 3u64) {
+    val kind = if (i == 0u64) { KIND_OF } else if (i == 1u64) { KIND_ML } else { KIND_LL }
+    val used = seqTable(ws, dict, p, dict.len, 2u64, kind)
+    if (isError(used) || p > dict.len || used > dict.len - p) { return bad }
+    p = p + used
+  }
+  if (p > dict.len || dict.len - p < 12u64) { return bad }
+  for (j in 0u64 until 3u64) {
+    val r = dict.loadLe32(p + j * 4u64).toU64()
+    if (!validRep(r, dict.len - p - 12u64)) { return bad }
+    stSet(ws, j * 8u64, r)
+  }
+  stSet(ws, ST_FSEOK, 1u64)
+  p + 12u64
+}
+
+fun prepareDict(dd: &mut Bytes, dict: &Bytes): U64 {
+  if (dd.len < DD_CONTENT) { return zerr(ERR_WORKSPACE_TOO_SMALL) }
+  dd.storeLe64(WS_SIZE, 0u64)
+  val start = loadDictionary(dd, dict)
+  if (isError(start) || start > dict.len) { return zerr(ERR_DICTIONARY_CORRUPTED) }
+  val n = dict.len - start
+  if (n > dd.len - DD_CONTENT) { return zerr(ERR_WORKSPACE_TOO_SMALL) }
+  dd.sub(DD_CONTENT, n).copyFrom(dict.sub(start, n))
+  dd.storeLe64(WS_SIZE + 8u64, dictIdFromDict(dict))
+  dd.storeLe64(WS_SIZE + 16u64, n)
+  dd.storeLe64(WS_SIZE, DD_TAG)
+  0u64
+}
+
+// Restore only the tables and state, never the literal scratch.
+fun beginDictionary(ws: &mut Bytes, dict: &Bytes, prepared: Bool, id: U64): (U64, U64) {
+  if (!prepared) {
+    val p = loadDictionary(ws, dict)
+    if (isError(p) || p > dict.len) { return (zerr(ERR_DICTIONARY_CORRUPTED), 0u64) }
+    if (wrongDict(id, dictIdFromDict(dict))) { return (zerr(ERR_DICTIONARY_WRONG), 0u64) }
+    return (p, dict.len - p)
+  }
+  if (dict.len < DD_CONTENT || ws.len < WS_SIZE || dict.loadLe64(WS_SIZE) != DD_TAG) {
+    return (zerr(ERR_DICTIONARY_CORRUPTED), 0u64)
+  }
+  val n = dict.loadLe64(WS_SIZE + 16u64)
+  if (n > dict.len - DD_CONTENT) { return (zerr(ERR_DICTIONARY_CORRUPTED), 0u64) }
+  if (wrongDict(id, dict.loadLe64(WS_SIZE + 8u64))) { return (zerr(ERR_DICTIONARY_WRONG), 0u64) }
+  ws.sub(0u64, WS_SEQ).copyFrom(dict.sub(0u64, WS_SEQ))
+  (DD_CONTENT, n)
+}

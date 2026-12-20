@@ -69,15 +69,18 @@ def instrument(src, dst):
     shutil.copytree(src, dst)
     p = os.path.join(dst, "frame.clvr")
     s = open(p).read()
-    a = "  stSet(ws, ST_FSEOK, 0u64)\n  var ip = at + hs\n"
+    a = "  var ip = at + hs\n"
     assert s.count(a) == 1, "frame.clvr: the frame's start is not where the instrumentation expects it"
-    s = s.replace(a, "  stSet(ws, ST_FSEOK, 0u64)\n  stSet(ws, 120u64, window)\n  var ip = at + hs\n")
+    s = s.replace(a, "  stSet(ws, 120u64, window)\n  var ip = at + hs\n")
     open(p, "w").write(s)
     p = os.path.join(dst, "sequences.clvr")
     s = open(p).read()
-    a = "  val opl = op + ll\n  if (off == 0u64 || off > opl - fStart) { return zerr(ERR_CORRUPTION) }\n"
+    a = "  val opl = op + ll\n  if (off == 0u64) { return zerr(ERR_CORRUPTION) }\n"
     assert s.count(a) == 1, "sequences.clvr: the offset check is not where the instrumentation expects it"
     s = s.replace(a, a + "  if (off > stGet(ws, 120u64)) { return zerr(ERR_WINDOW_TOO_LARGE) }\n")
+    a = "    val opl = op + ll\n"
+    assert s.count(a) == 1, "sequences.clvr: expected fast path"
+    s = s.replace(a, a + "    if (off > stGet(ws, 120u64)) { return (zerr(ERR_WINDOW_TOO_LARGE), 0u64, 0u64) }\n")
     open(p, "w").write(s)
 
 

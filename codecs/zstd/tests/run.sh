@@ -52,6 +52,11 @@ for f in src/*.clvr; do
   tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clvr).proofs.json" > "$OUT/prove.log" 2>&1 \
     || { cat "$OUT/prove.log"; fail "clever prove $f"; }
   if grep -Eq '^(FAILED|failed)' "$OUT/prove.log"; then cat "$OUT/prove.log"; fail "a proof of $f fails"; fi
+  # Dependency locks in 0.5 can record this imported law as claimed.
+  # Require the kernel result from the defining module directly.
+  if [[ $f == src/bitstream.clvr ]]; then
+    grep -Eq '^proven .*highbit_spec ' "$OUT/prove.log" || fail "highbit_spec proof missing"
+  fi
   # a law without a proof must be listed as tested, and its property test must pass
   for law in $(grep -E '^unproven' "$OUT/prove.log" | awk '{print $2}'); do
     grep -q "^$f $law\$" tests/tested_laws.txt || fail "$f: law $law is not proven and not in tests/tested_laws.txt"
@@ -98,6 +103,10 @@ clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined tes
 clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all tests/c/edges.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/edges_asan"
 "$OUT/edges_asan" | tail -1
 
+step "dictionaries and streaming (ASan/UBSan)"
+clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all tests/c/stream.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/stream_asan"
+"$OUT/stream_asan"
+
 step "differential fuzzing against libzstd (ASan/UBSan)"
 clang -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined tests/c/dfuzz.c "$OUT/zstd.c" "${CC_ZSTD[@]}" -o "$OUT/dfuzz"
 iters=20000; [[ $full == 1 ]] && iters=400000
@@ -140,6 +149,8 @@ command -v wasm-validate > /dev/null && wasm-validate "$OUT/zstd.direct.wasm"
 node --no-maglev tests/wasm/dcheck.mjs "$CORPUS/expect" "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm" "$CORPUS"/zst/*.zst
 # the encoder on wasm: the same bytes as native C (the frames of the encoder section)
 node --no-maglev tests/wasm/ccheck.mjs "$CORPUS/raw" "$edir" 1,3,9,19 "$OUT/zstd.llvm.wasm,$OUT/zstd.direct.wasm"
+
+node --no-maglev tests/wasm/stream.mjs "$OUT/zstd.llvm.wasm" "$OUT/zstd.direct.wasm"
 
 step "dist/ and clever.lock are current"
 tools/dist.sh "$OUT/dist" > /dev/null

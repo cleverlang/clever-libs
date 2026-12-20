@@ -170,7 +170,7 @@ fun wildMatch8(dst: &mut Bytes, to: U64, off: U64, n: U64) {
 // the new output position or an error; the checks and their order are libzstd's. With 32
 // bytes of room after the match, copies go 16 or 8 bytes at a time and may write past the
 // match (later sequences overwrite it); else byte by byte, exactly.
-inline fun execSeq(dst: &mut Bytes, ws: &Bytes, fStart: U64, op: U64, lp: U64, litEnd: U64,
+inline fun execSeq(prefix: &Bytes, dst: &mut Bytes, ws: &Bytes, fStart: U64, op: U64, lp: U64, litEnd: U64,
     ll: U64, ml: U64, off: U64): U64 {
   if (ws.len < WS_SIZE || litEnd > WS_LIT + LIT_CAP || lp > litEnd || op > dst.len || fStart > op) {
     return zerr(ERR_CORRUPTION)
@@ -178,7 +178,17 @@ inline fun execSeq(dst: &mut Bytes, ws: &Bytes, fStart: U64, op: U64, lp: U64, l
   if (ll > dst.len - op || ml > dst.len - op - ll) { return zerr(ERR_DST_TOO_SMALL) }
   if (ll > litEnd - lp) { return zerr(ERR_CORRUPTION) }
   val opl = op + ll
-  if (off == 0u64 || off > opl - fStart) { return zerr(ERR_CORRUPTION) }
+  if (off == 0u64) { return zerr(ERR_CORRUPTION) }
+  if (off > opl - fStart) {
+    // The match may cross position zero, then overlap its own output.
+    val back = off - (opl - fStart)
+    if (back > prefix.len) { return zerr(ERR_CORRUPTION) }
+    val n = if (back < ml) { back } else { ml }
+    dst.sub(op, ll).copyFrom(ws.sub(lp, ll))
+    dst.sub(opl, n).copyFrom(prefix.sub(prefix.len - back, n))
+    if (n == ml) { return opl + ml }
+    return copyMatchExact(dst, opl + n, off, ml - n)
+  }
   val m = opl - off
   if (dst.len - opl - ml < 32u64) {
     dst.sub(op, ll).copyFrom(ws.sub(lp, ll))
@@ -300,7 +310,7 @@ fun decodeSeqBatch(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, count: U64
 
 // Executes the `count` decoded sequences of ws[WS_SEQ..], the next literals at ws[lp..],
 // writing from dst[op0]: (the new output position or an error, the new literal position).
-fun execSeqBatch(dst: &mut Bytes, ws: &Bytes, fStart: U64, op0: U64, lp0: U64, litEnd: U64, count: U64): (U64, U64) {
+fun execSeqBatch(prefix: &Bytes, dst: &mut Bytes, ws: &Bytes, fStart: U64, op0: U64, lp0: U64, litEnd: U64, count: U64): (U64, U64) {
   if (ws.len < WS_SIZE || count > SEQ_BATCH) { return (zerr(ERR_CORRUPTION), 0u64) }
   var op = op0
   var lp = lp0
@@ -308,7 +318,7 @@ fun execSeqBatch(dst: &mut Bytes, ws: &Bytes, fStart: U64, op0: U64, lp0: U64, l
     if (ws.len < WS_SIZE || lp > litEnd) { return (zerr(ERR_CORRUPTION), 0u64) }
     val at = WS_SEQ + n * 16u64
     val ll = ws.loadLe32(at).toU64()
-    val r = execSeq(dst, ws, fStart, op, lp, litEnd, ll, ws.loadLe32(at + 4u64).toU64(), ws.loadLe64(at + 8u64))
+    val r = execSeq(prefix, dst, ws, fStart, op, lp, litEnd, ll, ws.loadLe32(at + 4u64).toU64(), ws.loadLe64(at + 8u64))
     if (isError(r)) { return (r, 0u64) }
     if (ll > litEnd - lp) { return (zerr(ERR_CORRUPTION), 0u64) }
     op = r
@@ -444,7 +454,7 @@ fun execSeqFast(dst: &mut Bytes, ws: &mut Bytes, src: &Bytes, fStart: U64, op0: 
   (op, lp, left)
 }
 
-fun execSequences(dst: &mut Bytes, fStart: U64, op0: U64, ws: &mut Bytes, src: &Bytes,
+fun execSequences(prefix: &Bytes, dst: &mut Bytes, fStart: U64, op0: U64, ws: &mut Bytes, src: &Bytes,
     start: U64, end: U64, nbSeq: U64, nLit: U64): U64 {
   if (ws.len < WS_SIZE || nLit > LIT_CAP || fStart > op0 || op0 > dst.len) { return zerr(ERR_CORRUPTION) }
   if (start >= end || end > src.len || src[end - 1u64] == 0u8) { return zerr(ERR_CORRUPTION) }
@@ -471,7 +481,9 @@ fun execSequences(dst: &mut Bytes, fStart: U64, op0: U64, ws: &mut Bytes, src: &
   stSet(ws, ST_CONS, c2)
   stSet(ws, ST_PTR, p2)
   val litEnd = WS_LIT + nLit
-  val (op1, lp1, left1) = execSeqFast(dst, ws, src, fStart, op0, WS_LIT, litEnd, start, end, nbSeq)
+  val (op1, lp1, left1) = if (prefix.len == 0u64) {
+    execSeqFast(dst, ws, src, fStart, op0, WS_LIT, litEnd, start, end, nbSeq)
+  } else { (op0, WS_LIT, nbSeq) }
   if (isError(op1)) { return op1 }
   var op = op1
   var lp = lp1
@@ -480,7 +492,7 @@ fun execSequences(dst: &mut Bytes, fStart: U64, op0: U64, ws: &mut Bytes, src: &
     val k = if (left < SEQ_BATCH) { left } else { SEQ_BATCH }
     val d = decodeSeqBatch(ws, src, start, end, k, k == left)
     if (isError(d)) { return d }
-    val (r, l) = execSeqBatch(dst, ws, fStart, op, lp, litEnd, k)
+    val (r, l) = execSeqBatch(prefix, dst, ws, fStart, op, lp, litEnd, k)
     if (isError(r)) { return r }
     op = r
     lp = l

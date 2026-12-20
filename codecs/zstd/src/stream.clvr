@@ -1,0 +1,71 @@
+package zstd
+
+// First 96 bytes of either stream: total length, four XXH64 lanes, up
+// to 31 bytes awaiting the next stripe, checksum flag, and stream tag.
+const S_TOTAL: U64 = 0u64
+const S_TAIL: U64 = 40u64
+const S_CHECK: U64 = 72u64
+const S_TAG: U64 = 80u64
+
+fun startHash(s: &mut Bytes, checksum: Bool) {
+  val (a, b, c, d) = xxhStart(0u64)
+  cwPut64(s, S_TOTAL, 0u64)
+  cwPut64(s, 8u64, a); cwPut64(s, 16u64, b)
+  cwPut64(s, 24u64, c); cwPut64(s, 32u64, d)
+  cwPut64(s, S_CHECK, if (checksum) { 1u64 } else { 0u64 })
+}
+
+fun feedStripes(s: &mut Bytes, chunk: &Bytes) {
+  val (a, b, c, d) = xxhStripes(chunk, wsLoad64(s, 8u64), wsLoad64(s, 16u64), wsLoad64(s, 24u64), wsLoad64(s, 32u64))
+  cwPut64(s, 8u64, a); cwPut64(s, 16u64, b)
+  cwPut64(s, 24u64, c); cwPut64(s, 32u64, d)
+}
+
+fun feedHash(s: &mut Bytes, chunk: &Bytes) {
+  if (s.len < 96u64) { return }
+  val total = s.loadLe64(S_TOTAL)
+  s.storeLe64(S_TOTAL, total +% chunk.len)
+  if (s.loadLe64(S_CHECK) == 0u64) { return }
+  val tail = total & 31u64
+  var p = 0u64
+  if (tail > 0u64) {
+    p = if (chunk.len < 32u64 - tail) { chunk.len } else { 32u64 - tail }
+    if (p > 32u64 - tail || p > chunk.len) { return }
+    for (i in 0u64 until p) { cwPut8(s, S_TAIL +% tail +% i, chunk[i]) }
+    if (p < 32u64 - tail) { return }
+    feedStripes(s.sub(0u64, S_TAIL), s.sub(S_TAIL, 32u64))
+  }
+  if (p > chunk.len) { return }
+  val n = chunk.len - p
+  val rem = n & 31u64
+  feedStripes(s, chunk.sub(p, n - rem))
+  s.sub(S_TAIL, rem).copyFrom(chunk.sub(chunk.len - rem, rem))
+}
+
+fun finishHash(s: &Bytes): U32 {
+  if (s.len < 96u64) { return 0u32 }
+  val n = s.loadLe64(S_TOTAL)
+  xxhFinish(s.loadLe64(8u64), s.loadLe64(16u64), s.loadLe64(24u64), s.loadLe64(32u64),
+    n, s.sub(S_TAIL, n & 31u64), 0u64).truncU32()
+}
+
+// Slide the last keep bytes to the front. Forward copies allow overlap.
+fun slideHistory(buf: &mut Bytes, end: U64, keep: U64) {
+  if (end > buf.len || keep >= end) { return }
+  val from = end - keep
+  var p = 0u64
+  while (p <= keep && keep - p >= 8u64) decreases (keep - p) {
+    buf.storeLe64(p, buf.loadLe64(from + p))
+    p = p + 8u64
+  }
+  while (p < keep) decreases (keep - p) {
+    buf[p] = buf[from + p]
+    p = p + 1u64
+  }
+}
+
+fun streamResult(consumed: &mut U64, produced: &mut U64, ip: U64, op: U64, result: U64): U64 {
+  consumed = ip
+  produced = op
+  result
+}

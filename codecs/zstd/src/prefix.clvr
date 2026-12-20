@@ -1,0 +1,74 @@
+package zstd
+
+// The dictionary and input form one logical address space. Keep positions
+// local to each block so streamed input doesn't need a 32-bit frame limit.
+fun prefixMatch(prefix: &Bytes, src: &Bytes, pos: U64, off: U64, end: U64): U64 {
+  if (pos >= end || end > src.len || off == 0u64) { return 0u64 }
+  if (off <= pos) { return matchLen(src, pos - off, pos, end - pos) }
+  val back = off - pos
+  if (back > prefix.len) { return 0u64 }
+  val p = prefix.len - back
+  val n = smaller(back, end - pos)
+  var i = 0u64
+  while (i < n && i < back && i < end - pos) decreases (n - i) {
+    if (prefix[p + i] != src[pos + i]) { return i }
+    i = i + 1u64
+  }
+  if (i == back && i < end - pos) { return i +% matchLen(src, 0u64, off, end - off) }
+  i
+}
+
+fun smaller(a: U64, b: U64): U64 = if (a < b) { a } else { b }
+
+// Hash dictionary positions once per one-shot frame, or the retained
+// history on each streaming block. New input gradually replaces them.
+fun seedPrefix(cw: &mut Bytes, prefix: &Bytes, hl: U64) {
+  val bytes = 4u64 << (hl & 31u64)
+  if (cw.len >= CW_FIXED && bytes <= cw.len - CW_FIXED) {
+    cw.sub(CW_FIXED, bytes).fill(0u8)
+    if (prefix.len >= 8u64) {
+      for (p in 0u64 until prefix.len - 7u64) {
+        tabSet(cw, CW_FIXED +% (hashAt(prefix, p, 4u64, hl) << 2), p + 1u64)
+      }
+    }
+  }
+}
+
+fun parsePrefix(cw: &mut Bytes, prefix: &Bytes, src: &Bytes, bs: U64, be: U64,
+    hl: U64, r0i: U64, r1i: U64, r2i: U64): (U64, U64, U64, U64, U64) {
+  var r0 = r0i
+  var r1 = r1i
+  var r2 = r2i
+  var ns = 0u64
+  var nl = 0u64
+  var anchor = bs
+  var ip = bs
+  while (ip <= be && be - ip >= 8u64 && anchor <= ip && ns < SEQ_CAP) decreases (be - ip) {
+    val before = ip
+    val at = CW_FIXED +% (hashAt(src, ip, 4u64, hl) << 2)
+    val head = tabGet(cw, at)
+    val here = prefix.len +% ip +% 1u64
+    tabSet(cw, at, here)
+    var off = 0u64
+    var ml = 0u64
+    for (k in 0u64 until 4u64) {
+      val d = if (k == 0u64) { r0 } else if (k == 1u64) { r1 } else if (k == 2u64) { r2 }
+        else if (head > 0u64 && head < here) { here - head } else { 0u64 }
+      if (d > 0u64 && d <= 524288u64 && ml < be - ip) {
+        val n = prefixMatch(prefix, src, ip, d, be)
+        if (n > ml) { off = d; ml = n }
+      }
+    }
+    if (ml >= 4u64 && ml <= be - ip) {
+      val ll = ip - anchor
+      val (a, b, c) = putSeq(cw, src, ns, nl, anchor, ll, ml, off, r0, r1, r2)
+      r0 = a; r1 = b; r2 = c
+      ns = ns + 1u64
+      nl = nl +% ll
+      ip = ip + ml
+      anchor = ip
+    } else { ip = ip + 1u64 }
+    if (ip <= before || ip > be) { break }
+  }
+  (ns, putLastLiterals(cw, src, anchor, be, nl), r0, r1, r2)
+}
