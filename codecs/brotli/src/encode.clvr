@@ -666,13 +666,11 @@ fun chooseWindow(n: U64, lgwin: U64): U64 {
 // the stream's size, or an error.
 fun encodeStream(dst: &mut Bytes, src: &Bytes, q: U64, lgwin: U64, ew: &mut Bytes): U64 {
   if (q > 4u64 || lgwin < 10u64 || lgwin > 24u64) { return perr(ERR_ARGUMENT) }
-  if (ew.len < encodeWsSize(q)) { return perr(ERR_WS_TOO_SMALL) }
+  val required = encodeWsSize(q)
+  if (required < E_HCNT || ew.len < required) { return perr(ERR_WS_TOO_SMALL) }
   if (src.len >= 0xFFFFFFF0u64) { return perr(ERR_ARGUMENT) }
-  val hbits = qHashBits(q)
-  val ways = qWays(q)
-  for (i in 0u64 until 65536u64) { st8(ew, E_HCNT + i, 0u64) }
-  val hn = (1u64 << (hbits & 31u64)) *% ways
-  for (i in 0u64 until hn) { st32(ew, E_FIXED +% i *% 4u64, 0u64) }
+  // The bucket counters and this quality's hash table are contiguous.
+  ew.sub(E_HCNT, required - E_HCNT).fill(0u8)
   ewSet(ew, B_ACC, 0u64)
   ewSet(ew, B_N, 0u64)
   ewSet(ew, B_POS, 0u64)

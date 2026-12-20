@@ -39,11 +39,12 @@ streams below quality 10, and many blocks above), literals are decoded three per
 no context computation; otherwise each literal computes its context from the two previous
 bytes through the 2048-entry context lookup table and indexes W_CTXOFF.
 
-Copies: with 32 bytes of room past the copy, 16 bytes a step: plain 16-byte moves for
-distances of 16 or more, a splat for distance 1, 8-byte moves for 8..15, and for 2..7 a
-16-byte pattern built with a byte shuffle (`lookup16`, the period tables of clever-png's
-inflate) that is advanced by a second shuffle. Overshoot is overwritten by later output.
-Near the end of the destination it copies a byte at a time.
+For a match at distance 1, `copyMatch` fills the exact output slice with the preceding
+byte. For other distances, 15 spare bytes in the destination allow rounding up to a
+whole step without checking each store. Distances of 16 or more use 16-byte moves,
+8..15 use 8-byte moves, and 2..7 use a 16-byte pattern built and advanced with byte
+shuffles (`lookup16`). Any excess falls in future output or unused capacity. With less
+room the decoder copies forward one byte at a time to preserve overlapping matches.
 
 Dictionary references (`dictWord`): a distance beyond the window (and the output so far)
 addresses word `(dist - maxDist - 1) mod 2^ndbits[len]` with transform `(...) >> ndbits`;
@@ -56,8 +57,10 @@ both decoders accept or reject the same inputs and produce the same output.
 
 ## Encoder
 
-`encodeStream` (src/encode.clvr) splits the input into meta-blocks of up to 256 KiB. For
-each, `parseBlock` produces commands with a hash matcher: `findMatch` hashes the next six
+`encodeStream` (src/encode.clvr) clears the adjacent bucket counters and hash table
+in one fill, ending at `encodeWsSize(q)` even if the caller supplied a larger buffer.
+The matcher retains this history across meta-blocks of up to 256 KiB. For each block,
+`parseBlock` produces commands with a hash matcher: `findMatch` hashes the next six
 bytes (`hash6`, 14..16 bits, 1..8 slots per bucket by quality), tries the four last
 distances and then the bucket's candidates, and ranks them with the reference encoder's
 score (135 per matched byte, less 30 per bit of an explicit distance; a last distance

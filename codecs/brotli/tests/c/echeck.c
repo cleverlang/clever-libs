@@ -17,7 +17,32 @@ static unsigned char *slurp(const char *p, size_t *n) {
   unsigned char *b = malloc(m + 1); if (m && fread(b, 1, m, f) != (size_t)m) exit(2); fclose(f); *n = m; return b;
 }
 
+// Reusing a larger workspace must not clear the bytes past this quality's table.
+static int check_workspace(void) {
+  uint8_t src[256] = {0};
+  uint64_t cap = clever_brotli_encode_bound(sizeof src);
+  uint64_t size = clever_brotli_encode_ws_size(4) + 64;
+  uint8_t *enc = malloc(cap), *ws = malloc(size);
+  for (int q = 0; q <= 4; q++) {
+    uint64_t need = clever_brotli_encode_ws_size(q);
+    uint64_t r = clever_brotli_encode(enc, cap, src, sizeof src, q, 22, ws, need - 1);
+    if (!clever_brotli_is_error(r) || clever_brotli_error_code(r) != 2) {
+      printf("FAIL q%d: expected ERR_WS_TOO_SMALL\n", q);
+      return 1;
+    }
+    memset(ws, 0xA5, size);
+    r = clever_brotli_encode(enc, cap, src, sizeof src, q, 22, ws, size);
+    if (clever_brotli_is_error(r)) { printf("FAIL q%d: oversized workspace\n", q); return 1; }
+    for (uint64_t i = need; i < size; i++) {
+      if (ws[i] != 0xA5) { printf("FAIL q%d: workspace changed past its required size\n", q); return 1; }
+    }
+  }
+  free(ws); free(enc);
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  if (check_workspace()) return 1;
   int a = 1, verbose = 0;
   if (a < argc && !strcmp(argv[a], "-v")) { verbose = 1; a++; }
   long streams = 0, fails = 0; double ours[5] = {0}, refs[5] = {0};
