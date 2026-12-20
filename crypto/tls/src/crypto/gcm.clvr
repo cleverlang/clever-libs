@@ -94,21 +94,21 @@ private fun gMul(a: Secret<Vec<U64, 2>>, b: Secret<Vec<U64, 2>>): Secret<Vec<U64
   gReduce(clmulLo(a, b), clmulLo(a, bs) ^ clmulHi(a, bs), clmulHi(a, b))
 }
 
-// H^1 .. H^8 (pw, two lanes each, H^k at 2(k - 1)) and the same with halves swapped (sw)
-private fun gPowers(pw: &mut Array<Secret<U64>, 16>, sw: &mut Array<Secret<U64>, 16>, h: Secret<Vec<U64, 2>>) {
+// H^1 .. H^8 (pw, H^k at byte 16(k - 1)) and the same with halves swapped (sw)
+private fun gPowers(pw: &mut Array<Secret<U8>, 128>, sw: &mut Array<Secret<U8>, 128>, h: Secret<Vec<U64, 2>>) {
   var p = h
   for (k in 0u64 until 8u64) {
-    p.store(pw, 2u64 *% k)
-    swapHalves(p).store(sw, 2u64 *% k)
+    p.storeLe(pw, 16u64 *% k)
+    swapHalves(p).storeLe(sw, 16u64 *% k)
     p = gMul(p, h)
   }
 }
 
-private inline fun gPow(pw: &Array<Secret<U64>, 16>, k: U64): Secret<Vec<U64, 2>> = Vec<U64, 2>.load(pw, 2u64 *% ((k -% 1u64) & 7u64))
+private inline fun gPow(pw: &Array<Secret<U8>, 128>, k: U64): Secret<Vec<U64, 2>> = Vec<U64, 2>.loadLe(pw, 16u64 *% ((k -% 1u64) & 7u64))
 
 // Y = (Y ^ X1) H^n ^ X2 H^(n-1) ^ .. ^ Xn H for the n (1..8) blocks of b[at, at + 16n)
-private fun gBlocks(y: Secret<Vec<U64, 2>>, b: &Bytes, at: U64, n: U64, pw: &Array<Secret<U64>, 16>,
-  sw: &Array<Secret<U64>, 16>): Secret<Vec<U64, 2>> {
+private fun gBlocks(y: Secret<Vec<U64, 2>>, b: &Bytes, at: U64, n: U64, pw: &Array<Secret<U8>, 128>,
+  sw: &Array<Secret<U8>, 128>): Secret<Vec<U64, 2>> {
   if (n == 0u64 || n > 8u64 || at > b.len || 16u64 *% n > b.len - at) { return y }
   var lo: Secret<Vec<U64, 2>> = Vec<U64, 2>(0u64, 0u64)
   var mid: Secret<Vec<U64, 2>> = Vec<U64, 2>(0u64, 0u64)
@@ -128,8 +128,8 @@ private fun gBlocks(y: Secret<Vec<U64, 2>>, b: &Bytes, at: U64, n: U64, pw: &Arr
 // One 128-byte chunk: o = i xor the key stream of counters c .. c+7, and GHASH over the
 // ciphertext (i when opening, o when sealing), the 8 blocks against H^8 .. H^1.
 private fun gChunk(o: &mut Bytes, oat: U64, i: &Bytes, iat: U64, rk: &Array<Secret<U8>, 176>,
-  base: Vec<U32, 4>, c: U32, y: Secret<Vec<U64, 2>>, pw: &Array<Secret<U64>, 16>,
-  sw: &Array<Secret<U64>, 16>, open: Bool): Secret<Vec<U64, 2>> {
+  base: Vec<U32, 4>, c: U32, y: Secret<Vec<U64, 2>>, pw: &Array<Secret<U8>, 128>,
+  sw: &Array<Secret<U8>, 128>, open: Bool): Secret<Vec<U64, 2>> {
   if (oat > o.len || 128u64 > o.len - oat || iat > i.len || 128u64 > i.len - iat) { return y }
   val k0 = gRk(rk, 0u64)
   var a0 = ctrBlock(base, c, k0)
@@ -167,7 +167,7 @@ private fun gChunk(o: &mut Bytes, oat: U64, i: &Bytes, iat: U64, rk: &Array<Secr
 // The whole message: out = inp xor the key stream from counter 2; returns GHASH's state
 // after the ciphertext (AAD already in y)
 private fun gCrypt(out: &mut Bytes, inp: &Bytes, rk: &Array<Secret<U8>, 176>, base: Vec<U32, 4>,
-  y0: Secret<Vec<U64, 2>>, pw: &Array<Secret<U64>, 16>, sw: &Array<Secret<U64>, 16>, open: Bool): Secret<Vec<U64, 2>> {
+  y0: Secret<Vec<U64, 2>>, pw: &Array<Secret<U8>, 128>, sw: &Array<Secret<U8>, 128>, open: Bool): Secret<Vec<U64, 2>> {
   var y = y0
   val n = inp.len
   if (out.len != n) { return y }
@@ -190,13 +190,20 @@ private fun gCrypt(out: &mut Bytes, inp: &Bytes, rk: &Array<Secret<U8>, 176>, ba
   gBlocks(y, gb, 0u64, (tail +% 15u64) / 16u64, pw, sw)
 }
 
-// H, the powers, the counter base and GHASH of the AAD (at most 16 bytes per block, any length)
-private fun gStart(rk: &mut Array<Secret<U8>, 176>, pw: &mut Array<Secret<U64>, 16>, sw: &mut Array<Secret<U64>, 16>,
-  key: &Array<Secret<U8>, 16>, nonce: &Array<U8, 12>, aad: &Bytes): (Vec<U32, 4>, Secret<Vec<U64, 2>>) {
-  gcmExpand(rk, key)
+// Only these values depend solely on the traffic key. Store both tables as
+// little-endian vectors so the schedule can be borrowed directly from ks.
+const GCM_SCHEDULE_LEN: U64 = 432u64  // round keys (176), powers (128), swapped powers (128)
+
+fun gcmSchedule(schedule: &mut Array<Secret<U8>, 432>, key: &Array<Secret<U8>, 16>) {
+  gcmExpand(schedule.sub(0u64, 176u64), key)
   val zero: Secret<Vec<U8, 16>> = Vec<U8, 16>.splat(0u8)
-  val h: Secret<Vec<U64, 2>> = Vec<U64, 2>.from(rev16(aesOne(rk, zero)))
-  gPowers(pw, sw, h)
+  val h = Vec<U64, 2>.from(rev16(aesOne(schedule.sub(0u64, 176u64), zero)))
+  gPowers(schedule.sub(176u64, 128u64), schedule.sub(304u64, 128u64), h)
+}
+
+// Each record starts with its own counter base and a fresh GHASH of the AAD.
+private fun gStart(pw: &Array<Secret<U8>, 128>, sw: &Array<Secret<U8>, 128>,
+  nonce: &Array<U8, 12>, aad: &Bytes): (Vec<U32, 4>, Secret<Vec<U64, 2>>) {
   var j0: Array<U8, 16> = [0; 16]
   for (i in 0u64 until 12u64) { j0[i] = nonce[i] }
   j0[15] = 1u8
@@ -216,7 +223,7 @@ private fun gStart(rk: &mut Array<Secret<U8>, 176>, pw: &mut Array<Secret<U64>, 
 
 // The tag: GHASH after the length block, xor AES(J0)
 private fun gTag(y: Secret<Vec<U64, 2>>, rk: &Array<Secret<U8>, 176>, base: Vec<U32, 4>, aadLen: U64, n: U64,
-  pw: &Array<Secret<U64>, 16>, sw: &Array<Secret<U64>, 16>): Secret<Vec<U8, 16>> {
+  pw: &Array<Secret<U8>, 128>, sw: &Array<Secret<U8>, 128>): Secret<Vec<U8, 16>> {
   val len: Vec<U64, 2> = Vec<U64, 2>(n *% 8u64, aadLen *% 8u64)
   val x = y ^ len
   val p = gPow(pw, 1u64)
@@ -226,28 +233,51 @@ private fun gTag(y: Secret<Vec<U64, 2>>, rk: &Array<Secret<U8>, 176>, base: Vec<
   rev16(Vec<U8, 16>.from(g)) ^ e
 }
 
+private fun gRecord(out: &mut Bytes, inp: &Bytes, rk: &Array<Secret<U8>, 176>,
+  pw: &Array<Secret<U8>, 128>, sw: &Array<Secret<U8>, 128>, nonce: &Array<U8, 12>,
+  aad: &Bytes, open: Bool): Secret<Vec<U8, 16>> {
+  val (base, y0) = gStart(pw, sw, nonce, aad)
+  val y = gCrypt(out, inp, rk, base, y0, pw, sw, open)
+  gTag(y, rk, base, aad.len, inp.len, pw, sw)
+}
+
+private fun gScheduled(out: &mut Bytes, inp: &Bytes, schedule: &Array<Secret<U8>, 432>,
+  nonce: &Array<U8, 12>, aad: &Bytes, open: Bool): Secret<Vec<U8, 16>> =
+  gRecord(out, inp, schedule.sub(0u64, 176u64), schedule.sub(176u64, 128u64),
+    schedule.sub(304u64, 128u64), nonce, aad, open)
+
+// Keep the temporary secret buffer confined to one-shot callers with a raw key.
+private fun gOneShot(out: &mut Bytes, inp: &Bytes, key: &Array<Secret<U8>, 16>,
+  nonce: &Array<U8, 12>, aad: &Bytes, open: Bool): Secret<Vec<U8, 16>> {
+  var schedule: Array<Secret<U8>, 432> = [0u8; 432]
+  gcmSchedule(schedule, key)
+  gScheduled(out, inp, schedule, nonce, aad, open)
+}
+
+// Both operations take a 16-byte key or a complete gcmSchedule for repeated use.
 // ct = pt xor AES-CTR(key, nonce || counter 2..); tag = GHASH(H, aad, ct) xor AES(nonce || 1)
-fun gcmSeal(ct: &mut Bytes, tag: &mut Array<U8, 16>, key: &Array<Secret<U8>, 16>, nonce: &Array<U8, 12>,
+fun gcmSeal(ct: &mut Bytes, tag: &mut Array<U8, 16>, key: &Slice<Secret<U8>>, nonce: &Array<U8, 12>,
   aad: &Bytes, pt: &Bytes) {
   if (ct.len != pt.len || pt.len > 0xffffffffu64 *% 16u64) { return }
-  var rk: Array<Secret<U8>, 176> = [0u8; 176]
-  var pw: Array<Secret<U64>, 16> = [0u64; 16]
-  var sw: Array<Secret<U64>, 16> = [0u64; 16]
-  val (base, y0) = gStart(rk, pw, sw, key, nonce, aad)
-  val y = gCrypt(ct, pt, rk, base, y0, pw, sw, false)
-  declassify(gTag(y, rk, base, aad.len, pt.len, pw, sw)).storeLe(tag, 0)
+  val t = if (key.len == GCM_SCHEDULE_LEN) {
+    gScheduled(ct, pt, key.sub(0u64, GCM_SCHEDULE_LEN), nonce, aad, false)
+  } else {
+    if (key.len != 16u64) { return }
+    gOneShot(ct, pt, key.sub(0u64, 16u64), nonce, aad, false)
+  }
+  declassify(t).storeLe(tag, 0)
 }
 
 // pt = ct xor the key stream, true when the tag matches; otherwise pt is cleared and false
-fun gcmOpen(pt: &mut Bytes, tag: &Array<U8, 16>, key: &Array<Secret<U8>, 16>, nonce: &Array<U8, 12>,
+fun gcmOpen(pt: &mut Bytes, tag: &Array<U8, 16>, key: &Slice<Secret<U8>>, nonce: &Array<U8, 12>,
   aad: &Bytes, ct: &Bytes): Bool {
   if (pt.len != ct.len || ct.len > 0xffffffffu64 *% 16u64) { return false }
-  var rk: Array<Secret<U8>, 176> = [0u8; 176]
-  var pw: Array<Secret<U64>, 16> = [0u64; 16]
-  var sw: Array<Secret<U64>, 16> = [0u64; 16]
-  val (base, y0) = gStart(rk, pw, sw, key, nonce, aad)
-  val y = gCrypt(pt, ct, rk, base, y0, pw, sw, true)
-  val t = gTag(y, rk, base, aad.len, ct.len, pw, sw)
+  val t = if (key.len == GCM_SCHEDULE_LEN) {
+    gScheduled(pt, ct, key.sub(0u64, GCM_SCHEDULE_LEN), nonce, aad, true)
+  } else {
+    if (key.len != 16u64) { return false }
+    gOneShot(pt, ct, key.sub(0u64, 16u64), nonce, aad, true)
+  }
   val d = Vec<U64, 2>.from(t ^ Vec<U8, 16>.loadLe(tag, 0))
   if (declassify((d.lane(0) | d.lane(1)) != 0u64)) {
     pt.fill(0u8)

@@ -1,4 +1,4 @@
 [package]
 name = "tls13"
 [deps]
-crypto = { path = "/private/tmp/clvr-04-monorepo/lib/crypto" }
+crypto = { path = "vendor/store/sha256-638a3a063fdc7f58702f1d75dfefb0c91a29ed7957553558733f9e8418c22b18" }

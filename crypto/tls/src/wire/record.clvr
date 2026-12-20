@@ -57,27 +57,33 @@ fun recordNonce(nonce: &mut Array<U8, 12>, iv: &Array<Secret<U8>, 12>, seq: U64)
   for (i in 0u64 until 12u64) { nonce[i] = declassify(iv[i] ^ nonceByte(seq, i).truncU8()) }
 }
 
-// key = HKDF-Expand-Label(secret, "key", "", 32), iv = HKDF-Expand-Label(secret, "iv", "",
-// 12) (§7.3) for the traffic secret at ks[sec], into ks[key] and ks[iv]
 // true when the negotiated suite is TLS_AES_128_GCM_SHA256 (16-byte keys), else ChaCha20-Poly1305
 fun suiteAes(st: &Bytes): Bool = stGet(st, ST_SUITE) == 0x1301u64
 
+// Install a traffic key and IV (§7.3) after key exchange. Handshake keys,
+// application keys and KeyUpdate all replace the same direction's schedule.
 fun installKeys(ks: &mut Array<Secret<U8>, 3072>, sec: U64, key: U64, iv: U64, aes: Bool): Bool {
-  if (sec > 3040u64 || key > 3040u64 || iv > 3060u64) { return false }
+  if (sec > 3040u64) { return false }
+  if (!(key == KS_W_KEY && iv == KS_W_IV) && !(key == KS_R_KEY && iv == KS_R_IV)) { return false }
   var s: Array<Secret<U8>, 32> = [0; 32]
   s.copyFrom(ks.sub(sec, 32u64))
   var k: Array<Secret<U8>, 32> = [0; 32]
   var v: Array<Secret<U8>, 12> = [0; 12]
   val empty: Array<U8, 0> = []
   val hk = hmacKey(s)
+  if (!expandLabelWith(v, hk, L_IV, empty)) { return false }
   if (aes) {
     var k16: Array<Secret<U8>, 16> = [0; 16]
     if (!expandLabelWith(k16, hk, L_KEY, empty)) { return false }
     k.sub(0u64, 16u64).copyFrom(k16)
+    if (key == KS_W_KEY) {
+      gcmSchedule(ks.sub(KS_W_GCM, GCM_SCHEDULE_LEN), k16)
+    } else {
+      gcmSchedule(ks.sub(KS_R_GCM, GCM_SCHEDULE_LEN), k16)
+    }
   } else {
     if (!expandLabelWith(k, hk, L_KEY, empty)) { return false }
   }
-  if (!expandLabelWith(v, hk, L_IV, empty)) { return false }
   ks.sub(key, 32u64).copyFrom(k)
   ks.sub(iv, 12u64).copyFrom(v)
   true
@@ -196,7 +202,7 @@ fun sealRecord(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, at:
   val saved = rd8(wk, at +% n)
   wr8(wk, at +% n, ct)
   if (suiteAes(st)) {
-    gcmSeal(st.sub(co, n +% 1u64), tag, ks.sub(KS_W_KEY, 16u64), nonce, hdr, wk.sub(at, n +% 1u64))
+    gcmSeal(st.sub(co, n +% 1u64), tag, ks.sub(KS_W_GCM, GCM_SCHEDULE_LEN), nonce, hdr, wk.sub(at, n +% 1u64))
   } else {
     aeadSeal(st.sub(co, n +% 1u64), tag, ks.sub(KS_W_KEY, 32u64), nonce, hdr,
       wk.sub(at, n +% 1u64))
@@ -232,7 +238,7 @@ fun openRecord(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, len
   var nonce: Array<U8, 12> = [0; 12]
   recordNonce(nonce, ks.sub(KS_R_IV, 12u64), seq)
   val authentic = if (suiteAes(st)) {
-    gcmOpen(wk.sub(WK_PT, m), tag, ks.sub(KS_R_KEY, 16u64), nonce, hdr, st.sub(ST_IN +% REC_HDR, m))
+    gcmOpen(wk.sub(WK_PT, m), tag, ks.sub(KS_R_GCM, GCM_SCHEDULE_LEN), nonce, hdr, st.sub(ST_IN +% REC_HDR, m))
   } else {
     aeadOpen(wk.sub(WK_PT, m), tag, ks.sub(KS_R_KEY, 32u64), nonce, hdr, st.sub(ST_IN +% REC_HDR, m))
   }
@@ -246,6 +252,12 @@ fun openRecord(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, len
 }
 
 // ---- laws ----
+
+// The two schedules fit entirely within the retired decapsulation key.
+law gcm_slots_disjoint(i: U64): i >= GCM_SCHEDULE_LEN ||
+  (KS_W_GCM +% i >= KS_MLKEM_DK && KS_W_GCM +% i < KS_R_GCM &&
+   KS_R_GCM +% i >= KS_R_GCM && KS_R_GCM +% i < KS_SHARED)
+  proof by bv
 
 // The padded sequence number is the sequence number: its eight low bytes, big-endian,
 // are seq, and its four high bytes zero. So distinct sequence numbers give distinct nonces

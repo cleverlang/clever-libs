@@ -17,13 +17,17 @@ import self.wire.*
 const OUT_ROOM: U64 = 20480u64
 
 // A fatal alert: sent once, and the connection is done
-fun fail(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, alert: U64) {
+fun fail(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, alert: U64) {
   if (hasFlag(st, F_FAILED)) { return }
   setFlag(st, F_FAILED)
   stSet(st, ST_ALERT, alert & 255u64)
-  wr8(wk, WK_MSG, 2u64)
-  wr8(wk, WK_MSG +% 1u64, alert & 255u64)
-  sealRecord(st, wk, ks, WK_MSG, 2u64, CT_ALERT)
+  // A local close already retired the writing key.
+  if (!hasFlag(st, F_CLOSED_SENT)) {
+    wr8(wk, WK_MSG, 2u64)
+    wr8(wk, WK_MSG +% 1u64, alert & 255u64)
+    sealRecord(st, wk, ks, WK_MSG, 2u64, CT_ALERT)
+  }
+  ks.fill(0u8)
 }
 
 // The complete handshake messages in st[ST_HS, +HS_LEN); OK or an alert
@@ -102,10 +106,17 @@ private fun processRecord(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<
     val desc = rd8(wk, WK_PT +% 1u64)
     if (desc == A_CLOSE_NOTIFY) {
       setFlag(st, F_CLOSED_RECV)
+      if (hasFlag(st, F_CLOSED_SENT)) {
+        ks.fill(0u8)
+      } else {
+        ks.sub(KS_R_GCM, GCM_SCHEDULE_LEN).fill(0u8)
+        ks.sub(KS_R_KEY, 44u64).fill(0u8)
+      }
       return OK
     }
     if (desc == A_USER_CANCELED) { return OK }
     setFlag(st, F_FAILED)
+    ks.fill(0u8)
     stSet(st, ST_ALERT, 256u64 | desc)                          // received: 256 + description
     return OK
   }
@@ -128,6 +139,8 @@ fun connFeed(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, i
   while (used < input.len && guard < 0xFFFFFFFFu64) decreases (0xFFFFFFFFu64 - guard) {
     guard = guard +% 1u64
     if (hasFlag(st, F_FAILED) || hasFlag(st, F_CLOSED_RECV)) { return used }
+    // Closing during the handshake aborts it. Do not install more keys.
+    if (hasFlag(st, F_CLOSED_SENT) && !hasFlag(st, F_HS_DONE)) { return used }
     if (stGet(st, ST_APP_LEN) > stGet(st, ST_APP_POS)) { return used }
     if (stGet(st, ST_OUT_LEN) > OUT_MAX -% OUT_ROOM) { return used }
     val have = stGet(st, ST_IN_LEN)
@@ -221,11 +234,18 @@ fun connWrite(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, msg:
 }
 
 // close_notify (§6.1), once
-fun connClose(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>): Bool {
+fun connClose(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>): Bool {
   if (hasFlag(st, F_CLOSED_SENT)) { return true }
   wr8(wk, WK_MSG, 1u64)
   wr8(wk, WK_MSG +% 1u64, A_CLOSE_NOTIFY)
   if (!sealRecord(st, wk, ks, WK_MSG, 2u64, CT_ALERT)) { return false }
   setFlag(st, F_CLOSED_SENT)
+  // Keep the peer's read direction live until its close_notify arrives.
+  if (hasFlag(st, F_CLOSED_RECV) || !hasFlag(st, F_HS_DONE)) {
+    ks.fill(0u8)
+  } else {
+    ks.sub(KS_W_GCM, GCM_SCHEDULE_LEN).fill(0u8)
+    ks.sub(KS_W_KEY, 44u64).fill(0u8)
+  }
   true
 }

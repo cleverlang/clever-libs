@@ -260,9 +260,9 @@ fun Tls.close(&mut this, net: &mut Net) {
     var wk = this.wk.share()
     var out = this.out.share()
     this = this.copy(st = Bytes(), wk = Bytes(), out = Bytes())
-    val ks = this.ks
+    var ks = this.ks
     if (tls13_close(st, wk, ks) == 0u64) { drain(net, this.h, st, wk, out) }
   }
   net.close(this.h)
-  this = this.copy(h = 0u64, st = Bytes(), wk = Bytes(), inb = Bytes(), out = Bytes())
+  this = this.copy(h = 0u64, st = Bytes(), wk = Bytes(), ks = [0u8; 3072], inb = Bytes(), out = Bytes())
 }
