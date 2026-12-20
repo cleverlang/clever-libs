@@ -43,4 +43,9 @@ for k in ed25519 p256; do
       -extfile <(printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n') \
       -outform DER -out "client-$k.der"
 done
+# Ed25519 CertificateVerify, ECDSA P-256 issuer signature.
+"$O" req -new -key ed25519.key.pem -subj "/CN=TLS test client" |
+  "$O" x509 -req -CA ca-p256.pem -CAkey ca-p256.key.pem -days 30000 -set_serial 53 \
+    -extfile <(printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n') \
+    -outform DER -out client-ed25519-by-p256.der
 echo "certs: $(ls *.der | tr '\n' ' ')"

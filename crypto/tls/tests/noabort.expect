@@ -6,6 +6,7 @@ noabort tls13_client_new: noabort: proven
 noabort tls13_server_key: noabort: proven
 noabort tls13_server_new: noabort: proven
 noabort tls13_feed: noabort: proven
+noabort tls13_feed_at: noabort: proven
 noabort tls13_output: noabort: proven
 noabort tls13_pending: noabort: proven
 noabort tls13_read: noabort: proven

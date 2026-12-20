@@ -5,7 +5,9 @@ import tls13.{hmac, hkdfExtract, hkdfExpand, expandLabel, sha512Two, sha256Secre
   mlkemDecaps, thInit, thUpdate, thFinal, sha256Pub, sha512Pub}
 import tls13.{thReset, thAddWk, thHrrRestart, thHash, keyHandshake, keyApplication, finishedMac, installKeys,
   stSet, ST_SHARED_LEN, ST_SIZE, KS_SHARED, KS_C_HS, KS_S_HS, KS_MASTER, KS_C_AP, KS_S_AP, KS_W_KEY, KS_W_IV}
-import tls13.{x25519Base}
+import tls13.{x25519Base, derTime, handleMessage, copyIn, ST_PHASE, ST_ROLE, ST_FLAGS, ST_AUTH_SIG,
+  ST_HS, P_C_WAIT_CERT_CR, ROLE_CLIENT, F_IDENTITY_OK, hasFlag, OK, certParse, sealRecord, connFeed,
+  connTake, EPOCH_AP, ST_WEPOCH, ST_REPOCH, ST_ALERT, stGet, CT_ALERT, WK_MSG}
 import crypto.pq.{mlkem768Keygen, mlkem768Encaps, mlkem768Decaps}
 import crypto.ec.x25519_base
 
@@ -154,3 +156,36 @@ export fun unit_schedule(out: &mut Array<Secret<U8>, 272>, st: &mut Bytes, msgs:
 export fun unit_x25519_base(own: &mut Array<U8, 32>, k: &Array<Secret<U8>, 32>) { x25519Base(own, k) }
 @noabort(strict)
 export fun ref_x25519_base(ref: &mut Array<U8, 32>, k: &Array<Secret<U8>, 32>) { x25519_base(ref, k) }
+
+@noabort(strict)
+export fun unit_time(der: &Bytes): U64 = derTime(der, 0u64, der.len)
+
+// Inject a CertificateRequest at the handshake dispatcher with the issuer
+// signature from a real DER leaf. Return selection (0/1) or an alert.
+@noabort(strict)
+export fun unit_request(st: &mut Bytes, wk: &mut Bytes, leaf: &Bytes, msg: &Bytes): U64 {
+  var ks: Array<Secret<U8>, 3072> = [0; 3072]
+  val c = certParse(leaf, 0u64, leaf.len)
+  if (!c.ok || msg.len < 4u64 || !copyIn(st, ST_HS, msg, 0u64, msg.len)) { return 255u64 }
+  stSet(st, ST_FLAGS, 0u64)
+  stSet(st, ST_PHASE, P_C_WAIT_CERT_CR)
+  stSet(st, ST_ROLE, ROLE_CLIENT)
+  stSet(st, ST_AUTH_SIG, c.sigAlg)
+  thReset(st)
+  val r = handleMessage(st, wk, ks, ST_HS, msg.len -% 4u64)
+  if (r != OK) { return r }
+  if (hasFlag(st, F_IDENTITY_OK)) { 1u64 } else { 0u64 }
+}
+
+// Matching test-only zero keys on a fresh state. Authenticate the inner type.
+@noabort(strict)
+export fun unit_empty_alert(st: &mut Bytes, wk: &mut Bytes): U64 {
+  var ks: Array<Secret<U8>, 3072> = [0; 3072]
+  var wire: Array<U8, 22> = [0; 22]
+  st.fill(0u8)
+  stSet(st, ST_WEPOCH, EPOCH_AP)
+  stSet(st, ST_REPOCH, EPOCH_AP)
+  if (!sealRecord(st, wk, ks, WK_MSG, 0u64, CT_ALERT)) { return 255u64 }
+  if (connTake(st, wire) != 22u64 || connFeed(st, wk, ks, wire) != 22u64) { return 255u64 }
+  stGet(st, ST_ALERT)
+}

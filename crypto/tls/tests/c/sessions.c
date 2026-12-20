@@ -124,7 +124,37 @@ static void pump(SSL *ssl) {
   CHECK(0);
 }
 
-static void openssl_test(int server, int group, int auth, int alert) {
+// Request optional client authentication. A P-256-issued Ed25519 leaf
+// must be withheld if signature_algorithms only permits Ed25519.
+static void issuer_selection(void) {
+  size_t n;
+  uint8_t *identity = read_file(C "client-ed25519-by-p256.der", &n);
+  SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+  CHECK(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION));
+  CHECK(SSL_CTX_use_certificate_file(ctx, C "ed25519.pem", SSL_FILETYPE_PEM));
+  CHECK(SSL_CTX_use_PrivateKey_file(ctx, C "ed25519.key.pem", SSL_FILETYPE_PEM));
+  CHECK(SSL_CTX_load_verify_locations(ctx, C "ca-p256.pem", NULL));
+  SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+  SSL_CTX_set_num_tickets(ctx, 0);
+  for (int allow = 0; allow <= 1; ++allow) {
+    CHECK(SSL_CTX_set1_client_sigalgs_list(ctx, allow ? "ed25519:ecdsa_secp256r1_sha256" : "ed25519"));
+    SSL *ssl = SSL_new(ctx);
+    CHECK(ssl);
+    SSL_set_bio(ssl, BIO_new(BIO_s_mem()), BIO_new(BIO_s_mem()));
+    SSL_set_accept_state(ssl);
+    init(&peer, 0, 1, NULL, 0);
+    CHECK(!tls13_client_identity(ALL(&peer), identity, n, seed));
+    pump(ssl);
+    CHECK((conn_status(&peer) & (ST_FAILED | ST_HS_DONE)) == ST_HS_DONE);
+    CHECK(!!SSL_get0_peer_certificate(ssl) == allow);
+    SSL_free(ssl);
+  }
+  SSL_CTX_free(ctx);
+  free(identity);
+  puts("PASS OpenSSL BIO client identity withheld or selected by issuer signature");
+}
+
+static void openssl_exchange(int server, int group, int auth, int alert, int early) {
   SSL_CTX *ctx = SSL_CTX_new(TLS_method());
   CHECK(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION));
   CHECK(SSL_CTX_set_ciphersuites(ctx, group == 1 ? "TLS_AES_128_GCM_SHA256" : "TLS_CHACHA20_POLY1305_SHA256"));
@@ -147,7 +177,17 @@ static void openssl_test(int server, int group, int auth, int alert) {
     if (server) {
       SSL_set_connect_state(ssl);
       CHECK(SSL_set_tlsext_host_name(ssl, "localhost") && X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), "localhost", 0));
+      if (session && early) {
+        // Test fixture only. Model a cached OpenSSL session that permits 0-RTT.
+        // Offer only the X25519 share initially to force a hybrid retry.
+        CHECK(SSL_SESSION_set_max_early_data(session, 16384));
+        CHECK(SSL_set1_groups_list(ssl, "*X25519:X25519MLKEM768"));
+      }
       if (session) CHECK(SSL_set_session(ssl, session));
+      if (session && early) {
+        size_t sent = 0;
+        CHECK(SSL_write_early_data(ssl, "discard", 7, &sent) && sent == 7);
+      }
       if (auth) {
         size_t n;
         uint8_t *anchor = read_file(alert == 48 ? C "ca-p256.der" : C "ca.der", &n);
@@ -159,6 +199,10 @@ static void openssl_test(int server, int group, int auth, int alert) {
       if (auth) CHECK(!tls13_client_identity(ALL(&peer), client, client_n, seed));
     }
     pump(ssl);
+    if (early && round) {
+      CHECK((conn_status(&peer) & ST_HRR) && SSL_get_early_data_status(ssl) == SSL_EARLY_DATA_REJECTED);
+      CHECK(!(conn_status(&peer) & ST_APP_WAITING));
+    }
     if (alert) {
       CHECK((conn_status(&peer) & ST_FAILED) && status_alert(conn_status(&peer)) == (unsigned)alert);
       erased(&peer);
@@ -187,7 +231,11 @@ static void openssl_test(int server, int group, int auth, int alert) {
   SSL_SESSION_free(session);
   SSL_CTX_free(ctx);
   printf("PASS OpenSSL BIO Clever %s group %d auth %d alert %d %s\n", server ? "server" : "client",
-         group, auth, alert, auth ? "" : "full + resumed");
+         group, auth, alert, auth ? "" : early ? "resumed HRR with rejected 0-RTT" : "full + resumed");
+}
+
+static void openssl_test(int server, int group, int auth, int alert) {
+  openssl_exchange(server, group, auth, alert, 0);
 }
 
 static void rustls_test(int server, int group, int auth) {
@@ -282,12 +330,14 @@ int main(void) {
   CHECK(tls13_state_size() == 123392 && tls13_work_size() == 37888 && tls13_keys_size() == 3072);
   self_test();
   bad_signature();
+  issuer_selection();
   for (int server = 0; server < 2; ++server)
     for (int g = 1; g <= 2; ++g)
       for (int auth = 0; auth <= 1; ++auth) {
         openssl_test(server, g, auth, 0);
         rustls_test(server, g, auth);
       }
+  openssl_exchange(1, 2, 0, 0, 1);
   openssl_test(1, 1, 2, 0);
   openssl_test(1, 1, 1, 116);
   openssl_test(1, 1, 1, 48);

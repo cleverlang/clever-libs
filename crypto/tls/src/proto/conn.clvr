@@ -21,6 +21,8 @@ fun fail(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, alert
   if (hasFlag(st, F_FAILED)) { return }
   setFlag(st, F_FAILED)
   stSet(st, ST_ALERT, alert & 255u64)
+  // Discard queued data. Never rewind the sequence to reuse a sealed nonce.
+  stSet(st, ST_OUT_LEN, 0u64)
   // A local close already retired the writing key.
   if (!hasFlag(st, F_CLOSED_SENT)) {
     wr8(wk, WK_MSG, 2u64)
@@ -64,6 +66,17 @@ private fun processRecord(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<
     stSet(st, ST_CCS_COUNT, stGet(st, ST_CCS_COUNT) +% 1u64)
     return OK
   }
+  // HRR rejection uses the outer type until the first fragment of CH2.
+  // Charge the entire wire record, including the header, to the discard budget.
+  if (phase == P_S_WAIT_CH2) {
+    if (outer == CT_APP) {
+      val budget = stGet(st, ST_SKIP_EARLY)
+      if (len <= TAG_LEN || len +% REC_HDR > budget) { return A_UNEXPECTED_MESSAGE }
+      stSet(st, ST_SKIP_EARLY, budget -% len -% REC_HDR)
+      return OK
+    }
+    if (outer == CT_HS) { stSet(st, ST_SKIP_EARLY, 0u64) }
+  }
   var ct = 0u64
   var n = 0u64
   val plainAlert = outer == CT_ALERT && !done
@@ -102,6 +115,7 @@ private fun processRecord(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<
     return processHandshake(st, wk, ks)
   }
   if (ct == CT_ALERT) {
+    if (n == 0u64) { return A_UNEXPECTED_MESSAGE }
     if (n != 2u64) { return A_DECODE_ERROR }
     val desc = rd8(wk, WK_PT +% 1u64)
     if (desc == A_CLOSE_NOTIFY) {
@@ -112,11 +126,17 @@ private fun processRecord(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<
       } else {
         ks.sub(KS_R_GCM, GCM_SCHEDULE_LEN).fill(0u8)
         ks.sub(KS_R_KEY, 44u64).fill(0u8)
+        if (stGet(st, ST_ROLE) == ROLE_CLIENT) {
+          ks.sub(KS_S_AP, 32u64).fill(0u8)
+        } else {
+          ks.sub(KS_C_AP, 32u64).fill(0u8)
+        }
       }
       return OK
     }
     if (desc == A_USER_CANCELED) { return OK }
     setFlag(st, F_FAILED)
+    stSet(st, ST_OUT_LEN, 0u64)
     ks.fill(0u8)
     stSet(st, ST_ALERT, 256u64 | desc)                          // received: 256 + description
     return OK
@@ -155,13 +175,16 @@ fun connFeed(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, i
       stSet(st, ST_IN_LEN, have +% take)
       if (have +% take < REC_HDR) { return used }
       val len = rd16(st, ST_IN +% 3u64)
-      val limit = if (stGet(st, ST_REPOCH) == EPOCH_PLAIN) { MAX_PLAIN } else { MAX_CIPHER }
+      val early = stGet(st, ST_PHASE) == P_S_WAIT_CH2 && stGet(st, ST_SKIP_EARLY) > 0u64 &&
+        rd8(st, ST_IN) == CT_APP
+      val limit = if (!early && stGet(st, ST_REPOCH) == EPOCH_PLAIN) { MAX_PLAIN } else { MAX_CIPHER }
       if (len > limit) {
         fail(st, wk, ks, A_RECORD_OVERFLOW)
         return used
       }
-      if (len == 0u64 && rd8(st, ST_IN) != CT_APP) {
-        fail(st, wk, ks, A_UNEXPECTED_MESSAGE)
+      if (len == 0u64) {
+        val protectedApp = rd8(st, ST_IN) == CT_APP && stGet(st, ST_REPOCH) != EPOCH_PLAIN
+        fail(st, wk, ks, if (protectedApp) { A_BAD_RECORD_MAC } else { A_UNEXPECTED_MESSAGE })
         return used
       }
     } else {
@@ -223,6 +246,9 @@ fun connWrite(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, msg:
   var guard = 0u64
   while (used < msg.len && guard < 0xFFFFFFFFu64) decreases (0xFFFFFFFFu64 - guard) {
     guard = guard +% 1u64
+    // Reserve one record for KeyUpdate or closure. Report a partial write
+    // first, then the caller receives TLS13_ERR_LIMIT on the next write.
+    if (stGet(st, ST_WSEQ) >= recordLimit(st) -% 1u64) { return used }
     val rest = msg.len -% used
     val n = if (rest > MAX_PLAIN) { MAX_PLAIN } else { rest }
     val room = OUT_MAX -% stGet(st, ST_OUT_LEN)
@@ -248,6 +274,11 @@ fun connClose(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>):
   } else {
     ks.sub(KS_W_GCM, GCM_SCHEDULE_LEN).fill(0u8)
     ks.sub(KS_W_KEY, 44u64).fill(0u8)
+    if (stGet(st, ST_ROLE) == ROLE_CLIENT) {
+      ks.sub(KS_C_AP, 32u64).fill(0u8)
+    } else {
+      ks.sub(KS_S_AP, 32u64).fill(0u8)
+    }
   }
   true
 }
@@ -257,4 +288,5 @@ private fun retireHandshake(ks: &mut Array<Secret<U8>, 3072>) {
   ks.sub(KS_MASTER, 96u64).fill(0u8)
   ks.sub(KS_SIGN, 32u64).fill(0u8)
   ks.sub(KS_PSK, 32u64).fill(0u8)
+  ks.sub(KS_RMS, 32u64).fill(0u8)
 }

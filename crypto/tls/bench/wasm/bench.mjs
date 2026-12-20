@@ -15,7 +15,12 @@ const [directPath, llvmPath, dir, roundsArg, msArg] = process.argv.slice(2);
 const rounds = Number(roundsArg ?? 15), ms = Number(msArg ?? 150);
 const file = (n) => readFileSync(`${dir}/${n}`);
 const ca = file("ca.der"), cert = file("ed25519.der"), seed = file("ed25519.seed");
-const ERR = 0xFFFFFFFFFFFFFF00n;
+// Wasm presents i64 to JS as a signed BigInt. Counts and status fit in
+// the positive range, while every TLS13_ERR result is negative.
+function checked(value, op) {
+  if (value < 0n) throw new Error(op + " failed (" + value + ")");
+  return value;
+}
 
 function load(path) {
   const mod = new WebAssembly.Module(readFileSync(path));
@@ -42,22 +47,22 @@ function load(path) {
   const msg = randomFillSync(Buffer.alloc(1 << 20));
   u8().set(msg, at.msg);
   const C = [at.cst, SL, at.cwk, WL], S = [at.sst, SL, at.swk, WL];
-  const status = (c) => ex.tls13_status(...c);
+  const status = (c) => checked(ex.tls13_status(...c), "status");
   // a's output to b; b's application data read into out (got counts it)
   function move(a, aks, b, bks, read) {
     let moved = false;
     for (;;) {
       const n = ex.tls13_output(...a, at.xfer, BigInt(1 << 17));
-      if (n === 0n || n >= ERR) return moved;
+      if (checked(n, "output") === 0n) return moved;
       moved = true;
       for (let off = 0n; off < n;) {
         const u = ex.tls13_feed(...b, bks, at.xfer + Number(off), n - off);
-        if (u >= ERR) throw new Error("feed");
+        if (checked(u, "feed") === 0n) throw new Error("feed stalled");
         off += u;
         if (read) {
           for (;;) {
             const k = ex.tls13_read(...b, at.out + read.got, BigInt(read.cap - read.got));
-            if (k === 0n || k >= ERR) break;
+            if (checked(k, "read") === 0n) break;
             read.got += Number(k);
           }
         }
@@ -78,8 +83,11 @@ function load(path) {
     const read = { got: 0, cap: n };
     let sent = 0n;
     while (read.got < n) {
-      if (sent < BigInt(n)) sent += ex.tls13_write(...C, at.cks, at.msg + Number(sent), BigInt(n) - sent);
-      move(C, at.cks, S, at.sks, read);
+      if (sent < BigInt(n)) {
+        const count = ex.tls13_write(...C, at.cks, at.msg + Number(sent), BigInt(n) - sent);
+        sent += checked(count, "write");
+      }
+      if (!move(C, at.cks, S, at.sks, read)) throw new Error("transfer stalled");
     }
     return Buffer.compare(Buffer.from(u8().subarray(at.out, at.out + n)), msg.subarray(0, n)) === 0;
   }
