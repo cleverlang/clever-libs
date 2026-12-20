@@ -1,0 +1,29 @@
+[package]
+name = "refshim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# C entry points to the Rust references of the benchmarks and the differential fuzzers:
+# httparse 1.10.1 (hyper's HTTP/1 parser) and h2 0.4.20's HPACK encoder and decoder (hyper's
+# HTTP/2), a static library linked into the C harnesses. h2 keeps its hpack module private,
+# so build.sh copies h2 0.4.20's own src/hpack from the cargo registry into src/h2hpack/
+# (two imports adjusted; see build.sh) and this crate compiles it as a module.
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+httparse = { version = "=1.10.1" }
+h2 = { version = "=0.4.20" }
+bytes = "1"
+http = "1"
+fnv = "1.0.5"
+tracing = { version = "0.1.35", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true
+panic = "abort"
+debug = false

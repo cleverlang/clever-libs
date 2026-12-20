@@ -1,0 +1,110 @@
+# Chunked bodies (RFC 9112 §7.1), with the verdicts of docs/DESIGN.md. One case is two lines:
+#
+#   VERDICT [data=ESCAPED] [rest=N]     ok (the body ends; data: the decoded bytes; rest: the
+#                                        bytes after the body), more (valid so far, not
+#                                        ended), or an error name
+#   BODY                                C escapes
+#
+# tests/c/cases.c decodes each body in one call, split in two at every offset, and one byte
+# at a time: the same verdict, data and rest every way.
+
+ok data=hello
+5\r\nhello\r\n0\r\n\r\n
+ok data=helloworld!
+5\r\nhello\r\n6\r\nworld!\r\n0\r\n\r\n
+ok data=
+0\r\n\r\n
+ok data=abcdefghij
+A\r\nabcdefghij\r\n0\r\n\r\n
+ok data=abcdefghij
+a\r\nabcdefghij\r\n0000\r\n\r\n
+ok data=x
+0000000000000001\r\nx\r\n0\r\n\r\n
+CHUNK_SIZE_OVERFLOW
+00000000000000001\r\nx\r\n0\r\n\r\n
+ok data=hello
+5;name\r\nhello\r\n0\r\n\r\n
+ok data=hello
+5;name=value\r\nhello\r\n0;last\r\n\r\n
+ok data=hello
+5 ; a = b ; c\r\nhello\r\n0\r\n\r\n
+ok data=hello
+5;a="quoted \\"x\\" ; ok"\r\nhello\r\n0\r\n\r\n
+ok data=hello
+5;a="t\tab \xff"\r\nhello\r\n0\r\n\r\n
+ok data=hello
+5\r\nhello\r\n0\r\nExpires: never\r\nX-Sum: \t abc \r\n\r\n
+ok data=hello rest=18
+5\r\nhello\r\n0\r\n\r\nGET / HTTP/1.1\r\n\r\n
+ok data=\r\n\r\n
+4\r\n\r\n\r\n\r\n0\r\n\r\n
+more data=hel
+5\r\nhel
+more data=
+7fffffffffffffff\r\n
+more data=hello
+5\r\nhello\r\n0\r\nX: y\r\n
+BAD_CHUNK_EXT
+5 \r\nhello\r\n0\r\n\r\n
+BAD_CHUNK_EXT
+5;\r\nhello\r\n0\r\n\r\n
+BAD_CHUNK_EXT
+5;a=\r\nhello\r\n0\r\n\r\n
+BAD_CHUNK_EXT
+5;a=b \r\nhello\r\n0\r\n\r\n
+BAD_CHUNK_EXT
+5;a =\r\nhello\r\n0\r\n\r\n
+BAD_CHUNK_EXT
+5;a="unterminated\r\nhello\r\n0\r\n\r\n
+BAD_CHUNK_EXT
+5;a="bad\x01"\r\nhello\r\n0\r\n\r\n
+BAD_CHUNK_EXT
+5;a(b)\r\nhello\r\n0\r\n\r\n
+BAD_CHUNK_EXT
+5;a=b=c\r\nhello\r\n0\r\n\r\n
+BAD_CHUNK_EXT
+5x\r\nhello\r\n0\r\n\r\n
+BARE_LF
+5;a=b\nhello\r\n0\r\n\r\n
+BARE_LF
+5\nhello\r\n0\r\n\r\n
+BARE_CR
+5\rhello\r\n0\r\n\r\n
+BARE_LF
+5;a="x\ny"\r\nhello\r\n0\r\n\r\n
+BAD_CHUNK_END
+5\r\nhello\n0\r\n\r\n
+BAD_CHUNK_END
+5\r\nhelloX\r\n0\r\n\r\n
+BAD_CHUNK_END
+5\r\nhello\rX0\r\n\r\n
+BAD_CHUNK_SIZE
+\r\nhello\r\n0\r\n\r\n
+BAD_CHUNK_SIZE
+g\r\nhello\r\n
+BAD_CHUNK_SIZE
+-5\r\nhello\r\n
+BAD_CHUNK_SIZE
+ 5\r\nhello\r\n
+BAD_CHUNK_SIZE
+;a\r\nhello\r\n
+CHUNK_SIZE_OVERFLOW
+8000000000000000\r\n
+CHUNK_SIZE_OVERFLOW
+ffffffffffffffffffff\r\n
+CHUNK_SIZE_OVERFLOW
+10000000000000005\r\nhello\r\n0\r\n\r\n
+BAD_TRAILER
+5\r\nhello\r\n0\r\nbad trailer\r\n\r\n
+BAD_TRAILER
+5\r\nhello\r\n0\r\nX: a\x00b\r\n\r\n
+BAD_TRAILER
+5\r\nhello\r\n0\r\n: x\r\n\r\n
+OBS_FOLD
+5\r\nhello\r\n0\r\nX: a\r\n b\r\n\r\n
+BARE_LF
+5\r\nhello\r\n0\r\nX: a\n\r\n
+BARE_CR
+5\r\nhello\r\n0\r\n\rX
+BARE_LF
+5\r\nhello\r\n0\r\n\n

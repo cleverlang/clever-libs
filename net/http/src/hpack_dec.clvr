@@ -1,0 +1,230 @@
+package http
+
+// The HPACK decoder (RFC 7541 §6): one header block into `out` (names and values) and
+// `hdrs` (4 words per field, the HTTP/1 layout; bit 31 of the name length marks a field
+// that was never indexed, §7.1.3: an intermediary must keep it so).
+
+const NEVER_BIT: U64 = 0x8000_0000u64
+const DEC_VALIDATE: U64 = 1      // flags: check every field as RFC 9113 §8.2.1 and §8.2.2 say
+
+// the source of entry `idx` (an HPACK index, 1-based): (0 static / 1 dynamic / 2 none,
+// name offset, name length, value offset, value length): offsets into ST_DATA, or into ctx
+fun entrySpan(ctx: &Bytes, h: &Array<U64, 16>, idx: U64): (U64, U64, U64, U64, U64) {
+  if (idx == 0) { return (2, 0, 0, 0, 0) }
+  if (idx <= 61) {
+    val (no, nl) = stName(idx)
+    val (vo, vl) = stValue(idx)
+    return (0, no, nl, vo, vl)
+  }
+  val d = idx - 62
+  if (d >= h[H_COUNT]) { return (2, 0, 0, 0, 0) }
+  val rb = recBase(h, slotOfAge(h, d))
+  val off = rd32(ctx, rb)
+  val nl = rd32(ctx, rb +% 4u64)
+  val vl = rd32(ctx, rb +% 8u64)
+  val base = dataBase(h) +% off
+  (1, base, nl, base +% nl, vl)
+}
+
+// copies n bytes of ST_DATA (kind 0) or ctx (kind 1) from `from` to out at o: the new end,
+// or an error
+fun copyEntryBytes(out: &mut Bytes, o: U64, ctx: &Bytes, kind: U64, from: U64, n: U64): U64 {
+  if (o > out.len || n > out.len - o) { return err(E_HPACK_CAPACITY) }
+  if (kind == 0) {
+    if (from > ST_DATA.len || n > ST_DATA.len - from) { return err(E_HPACK_BAD_INDEX) }
+    out.sub(o, n).copyFrom(ST_DATA.sub(from, n))
+  } else {
+    if (from > ctx.len || n > ctx.len - from) { return err(E_HPACK_BAD_CTX) }
+    out.sub(o, n).copyFrom(ctx.sub(from, n))
+  }
+  o + n
+}
+
+// a string literal (§5.2) at blk[p] decoded to out at o: (the offset after it in blk, the
+// new end in out), or (error, 0)
+fun readString(blk: &Bytes, p: U64, out: &mut Bytes, o: U64): (U64, U64) {
+  val huff = at(blk, p) >= 128u8
+  val (n, q) = readInt(blk, p, 7)
+  if (isFail(n)) { return (n, 0) }
+  if (q > blk.len || n > blk.len - q) { return (err(E_HPACK_TRUNCATED), 0) }
+  if (huff) {
+    val e = huffDecode(blk, q, n, out, o)
+    if (isFail(e)) { return (e, 0) }
+    return (q + n, e)
+  }
+  if (o > out.len || n > out.len - o) { return (err(E_HPACK_CAPACITY), 0) }
+  out.sub(o, n).copyFrom(blk.sub(q, n))
+  (q + n, o + n)
+}
+
+// ---- field validation (RFC 9113 §8.2.1, §8.2.2) ------------------------------------------
+
+const NAME_KEEP_ALIVE: Array<U8, 10> = [107, 101, 101, 112, 45, 97, 108, 105, 118, 101]
+const NAME_PROXY_CONNECTION: Array<U8, 16> = [112, 114, 111, 120, 121, 45, 99, 111, 110, 110, 101, 99, 116, 105, 111, 110]
+const NAME_TE: Array<U8, 2> = [116, 101]
+const TOK_TRAILERS: Array<U8, 8> = [116, 114, 97, 105, 108, 101, 114, 115]
+
+// b[i .. i + s.len) equals s exactly
+fun bytesEq(b: &Bytes, i: U64, s: &Slice<U8>): Bool {
+  if (i > b.len || b.len - i < s.len) { return false }
+  for (k in 0u64 until s.len) {
+    if (b[i + k] != s[k]) { return false }
+  }
+  true
+}
+
+// the lanes that are NUL, LF or CR
+inline fun nulCrLf(v: Vec<U8, 16>): Vec<U8, 16> =
+  v.eq(Vec<U8, 16>.splat(0)) | v.eq(Vec<U8, 16>.splat(10)) | v.eq(Vec<U8, 16>.splat(13))
+
+// 0, or BAD_FIELD: the name is lowercase tchar (after one ':' for a pseudo-header), the
+// value has no NUL, CR, LF and no SP or HTAB at either end, and the field is not one of the
+// connection-specific fields (TE only as "trailers")
+fun validField(b: &Bytes, no: U64, nl: U64, vo: U64, vl: U64): U64 {
+  if (no > b.len || nl > b.len - no || vo > b.len || vl > b.len - vo || nl == 0) { return E_HPACK_BAD_FIELD }
+  var i = no
+  if (b[no] == COLON) { i = no + 1 }
+  if (i >= no + nl) { return E_HPACK_BAD_FIELD }
+  for (k in i until no + nl) {
+    if ((CLASS[b[k]] & (C_TCHAR | C_UPPER)) != C_TCHAR) { return E_HPACK_BAD_FIELD }
+  }
+  if (vl != 0) {
+    if (isOws(b[vo]) || isOws(b[vo + vl - 1])) { return E_HPACK_BAD_FIELD }
+  }
+  var j = vo
+  val ve = vo + vl
+  for (k in 0u64 until vl / 16) {
+    if (j > b.len || b.len - j < 16) { break }
+    if (nibbles(nulCrLf(Vec<U8, 16>.loadLe(b, j))) != 0) { return E_HPACK_BAD_FIELD }
+    j = j + 16
+  }
+  for (k in j until ve) {
+    val c = b[k]
+    if (c == 0u8 || c == LF || c == CR) { return E_HPACK_BAD_FIELD }
+  }
+  // the connection-specific fields (§8.2.2)
+  if ((nl == 10 && (bytesEq(b, no, NAME_CONNECTION) || bytesEq(b, no, NAME_KEEP_ALIVE)))
+      || (nl == 16 && bytesEq(b, no, NAME_PROXY_CONNECTION))
+      || (nl == 17 && bytesEq(b, no, NAME_TRANSFER_ENCODING))
+      || (nl == 7 && bytesEq(b, no, NAME_UPGRADE))) {
+    return E_HPACK_BAD_FIELD
+  }
+  if (nl == 2 && bytesEq(b, no, NAME_TE) && !(vl == 8 && bytesEq(b, vo, TOK_TRAILERS))) {
+    return E_HPACK_BAD_FIELD
+  }
+  0
+}
+
+// ---- the decoder -------------------------------------------------------------------------
+
+// Decodes the header block blk: the number of fields, or an error. The table changes as the
+// block says; after an error the context is unspecified (an HPACK error ends the connection).
+fun hpackDecode(ctx: &mut Bytes, blk: &Bytes, out: &mut Bytes, hdrs: &mut Slice<U32>,
+  flags: U64): U64 {
+  var h: Array<U64, 16> = [0u64; 16]
+  if (!loadHdr(ctx, h)) { return err(E_HPACK_BAD_CTX) }
+  if (out.len >= INT_LIMIT || blk.len >= INT_LIMIT) { return err(E_TOO_LARGE) }
+  val validate = (flags & DEC_VALIDATE) != 0
+  var p = 0u64
+  var o = 0u64
+  var ho = 0u64
+  var nf = 0u64
+  var fieldsSeen = false
+  // every representation takes at least one byte
+  for (round in 0u64 until blk.len) {
+    if (p >= blk.len) { break }
+    val b = blk[p]
+    if (b >= 32u8 && b < 64u8) {
+      // a dynamic table size update (§6.3): only before the first field, within the limit
+      if (fieldsSeen) { return err(E_HPACK_BAD_SIZE_UPDATE) }
+      val (v, q) = readInt(blk, p, 5)
+      if (isFail(v)) { return v }
+      if (v > h[H_PROTO]) { return err(E_HPACK_BAD_SIZE_UPDATE) }
+      setMaxSize(ctx, h, v)
+      h[H_NEED_UPDATE] = 0
+      p = q
+    } else {
+      if (h[H_NEED_UPDATE] != 0) { return err(E_HPACK_BAD_SIZE_UPDATE) }
+      fieldsSeen = true
+      val nameStart = o
+      var nl = 0u64
+      var vl = 0u64
+      var never = 0u64
+      var incremental = false
+      if (b >= 128u8) {
+        // an indexed field (§6.1)
+        val (idx, q) = readInt(blk, p, 7)
+        if (isFail(idx)) { return idx }
+        p = q
+        val (kind, eno, enl, evo, evl) = entrySpan(ctx, h, idx)
+        if (kind == 2) { return err(E_HPACK_BAD_INDEX) }
+        val o1 = copyEntryBytes(out, o, ctx, kind, eno, enl)
+        if (isFail(o1)) { return o1 }
+        val o2 = copyEntryBytes(out, o1, ctx, kind, evo, evl)
+        if (isFail(o2)) { return o2 }
+        nl = enl
+        vl = evl
+        o = o2
+      } else {
+        // a literal (§6.2): with incremental indexing (01), without (0000), never (0001)
+        var prefix = 4u64
+        if (b >= 64u8) {
+          prefix = 6
+          incremental = true
+        } else if (b >= 16u8) {
+          never = NEVER_BIT
+        }
+        val (idx, q) = readInt(blk, p, prefix)
+        if (isFail(idx)) { return idx }
+        p = q
+        if (idx == 0) {
+          val (q2, o1) = readString(blk, p, out, o)
+          if (isFail(q2)) { return q2 }
+          p = q2
+          o = o1
+        } else {
+          val (kind, eno, enl, evo, evl) = entrySpan(ctx, h, idx)
+          if (kind == 2) { return err(E_HPACK_BAD_INDEX) }
+          val o1 = copyEntryBytes(out, o, ctx, kind, eno, enl)
+          if (isFail(o1)) { return o1 }
+          o = o1
+        }
+        nl = o -% nameStart
+        val (q3, o3) = readString(blk, p, out, o)
+        if (isFail(q3)) { return q3 }
+        p = q3
+        vl = o3 -% o
+        o = o3
+      }
+      val valueStart = nameStart +% nl
+      if (nl >= NEVER_BIT) { return err(E_HPACK_CAPACITY) }
+      if (validate) {
+        val r = validField(out, nameStart, nl, valueStart, vl)
+        if (r != 0) { return err(r) }
+      }
+      if (ho > hdrs.len || hdrs.len - ho < 4) { return err(E_HPACK_CAPACITY) }
+      putField(hdrs.sub(ho, 4), nameStart, nl | never, valueStart, vl)
+      ho = ho +% 4u64
+      nf = nf +% 1u64
+      if (incremental) {
+        val s = insertEntry(ctx, h, out, nameStart, nl, valueStart, vl, 0, 0)
+        if (isFail(s)) { return s }
+      }
+    }
+  }
+  if (h[H_NEED_UPDATE] != 0 && blk.len != 0) { return err(E_HPACK_BAD_SIZE_UPDATE) }
+  storeHdr(ctx, h)
+  nf
+}
+
+// SETTINGS_HEADER_TABLE_SIZE for a decoder: the largest size the encoder may use from now
+// on. A smaller size than the table's makes the next block start with a size update.
+fun decoderSetMax(ctx: &mut Bytes, size: U64): U64 {
+  var h: Array<U64, 16> = [0u64; 16]
+  if (!loadHdr(ctx, h)) { return err(E_HPACK_BAD_CTX) }
+  if (size > h[H_CAPMAX]) { return err(E_CAPACITY) }
+  h[H_PROTO] = size
+  if (h[H_MAX] > size) { h[H_NEED_UPDATE] = 1 }
+  storeHdr(ctx, h)
+  0
+}

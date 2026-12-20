@@ -1,0 +1,325 @@
+package http
+
+// The chunked transfer coding (RFC 9112 §7.1), decoded as a stream: each call takes the
+// next bytes of the body from `src`, writes the chunk data to `dst` and returns how many
+// bytes of `src` it consumed; the state carries everything across calls, so the input may
+// be split anywhere (inside a chunk-size, an extension, a CRLF, a trailer field).
+//
+//   chunked-body   = *chunk last-chunk trailer-section CRLF
+//   chunk          = chunk-size [ chunk-ext ] CRLF chunk-data CRLF
+//   chunk-size     = 1*HEXDIG                       (at most 16 digits, below 2^63: law
+//                                                    chunk_step_bound)
+//   chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+//   chunk-ext-val  = token / quoted-string
+//   trailer-section = *( field-line CRLF )          (checked like a head's field lines)
+//
+// Strict: CRLF only (a bare LF or CR is an error), the extension grammar exactly (no
+// whitespace before CRLF, no bare CR or LF inside a quoted string), no obs-fold in trailers.
+
+// the state words
+const CH_WORDS: U64 = 8
+const CH_PHASE: U64 = 0
+const CH_N: U64 = 1          // the chunk-size so far, then the chunk bytes left
+const CH_OUT: U64 = 2        // the bytes the last call wrote to dst
+const CH_DONE: U64 = 3       // 1 once the whole body has been read
+const CH_SUB: U64 = 4        // the state inside an extension or a trailer field
+const CH_DIGITS: U64 = 5     // the chunk-size's digits so far
+const CH_TOTAL: U64 = 6      // the data bytes of all calls
+const CH_MAGIC: U64 = 7
+const CH_MAGIC_VALUE: U64 = 0x4B4E_5548_4300_0001u64
+
+// phases
+const P_SIZE: U64 = 0
+const P_EXT: U64 = 1
+const P_SIZE_LF: U64 = 2
+const P_DATA: U64 = 3
+const P_DATA_CR: U64 = 4
+const P_DATA_LF: U64 = 5
+const P_TRAILER: U64 = 6
+const P_DONE: U64 = 7
+
+// inside an extension
+const X_START: U64 = 0      // after the size or a value: CR, ";", or BWS before ";"
+const X_SP: U64 = 1         // BWS seen: only ";" ends it
+const X_NAME0: U64 = 2      // after ";": BWS, then the name
+const X_NAME: U64 = 3
+const X_NAME_SP: U64 = 4    // BWS after the name: "=" or ";"
+const X_VAL0: U64 = 5       // after "=": BWS, then a token or a quoted-string
+const X_TOKEN: U64 = 6
+const X_QUOTED: U64 = 7
+const X_QESC: U64 = 8
+
+// inside the trailer section
+const T_LINE: U64 = 0       // the start of a line: CR (the end), or a name
+const T_NAME: U64 = 1
+const T_VALUE: U64 = 2
+const T_LINE_LF: U64 = 3
+const T_END_LF: U64 = 4
+
+// a chunk-size digit may be added while the size is below 2^59, so the size stays below
+// 2^63 (law chunk_step_bound)
+const CHUNK_GUARD: U64 = 0x0800_0000_0000_0000u64
+
+fun chunkedInit(st: &mut Array<U64, 8>) {
+  for (k in 0u64 until 8) { st[k] = 0 }
+  st[CH_MAGIC] = CH_MAGIC_VALUE
+}
+
+// one byte of an extension in state x: the next state, or 99 for an error, 100 for its end
+// (CR). extStep is the specification; the decoder runs the DFA of src/tables.clvr (EXT_CLASS,
+// EXT_NEXT), which law ext_dfa_* proves equal to it for every state and byte.
+const X_ERR: U64 = 99
+const X_END: U64 = 100
+const DFA_ERR: U64 = 9
+const DFA_END: U64 = 10
+
+// one step of the extension DFA: extStep(x, c), with 9 for X_ERR and 10 for X_END
+inline fun extNext(x: U64, c: U8): U64 =
+  EXT_NEXT[((x << 4) | EXT_CLASS[c].toU64()) & 255u64].toU64()
+
+fun extStep(x: U64, c: U8): U64 {
+  val k = CLASS[c]
+  val ows = (k & C_OWS) != 0
+  val tch = (k & C_TCHAR) != 0
+  if (x == X_START) {
+    if (c == CR) { return X_END }
+    if (c == SEMI) { return X_NAME0 }
+    return if (ows) { X_SP } else { X_ERR }
+  }
+  if (x == X_SP) {
+    if (c == SEMI) { return X_NAME0 }
+    return if (ows) { X_SP } else { X_ERR }
+  }
+  if (x == X_NAME0) {
+    if (tch) { return X_NAME }
+    return if (ows) { X_NAME0 } else { X_ERR }
+  }
+  if (x == X_NAME) {
+    if (tch) { return X_NAME }
+    if (c == CR) { return X_END }
+    if (c == SEMI) { return X_NAME0 }
+    if (c == 61u8) { return X_VAL0 }
+    return if (ows) { X_NAME_SP } else { X_ERR }
+  }
+  if (x == X_NAME_SP) {
+    if (c == SEMI) { return X_NAME0 }
+    if (c == 61u8) { return X_VAL0 }
+    return if (ows) { X_NAME_SP } else { X_ERR }
+  }
+  if (x == X_VAL0) {
+    if (tch) { return X_TOKEN }
+    if (c == DQUOTE) { return X_QUOTED }
+    return if (ows) { X_VAL0 } else { X_ERR }
+  }
+  if (x == X_TOKEN) {
+    if (tch) { return X_TOKEN }
+    if (c == CR) { return X_END }
+    if (c == SEMI) { return X_NAME0 }
+    return if (ows) { X_SP } else { X_ERR }
+  }
+  if (x == X_QUOTED) {
+    if (c == DQUOTE) { return X_START }
+    if (c == BSLASH) { return X_QESC }
+    return if ((k & C_QDTEXT) != 0) { X_QUOTED } else { X_ERR }
+  }
+  if (x == X_QESC) {
+    // quoted-pair: "\" ( HTAB / SP / VCHAR / obs-text ), the field-value bytes
+    return if ((k & C_VALUE) != 0) { X_QUOTED } else { X_ERR }
+  }
+  X_ERR
+}
+
+// one byte of the trailer section in state t: the next state, or 99 + an error code
+const T_ERR: U64 = 99
+const T_DONE: U64 = 98
+
+fun trailerStep(t: U64, c: U8): U64 {
+  val k = CLASS[c]
+  if (t == T_LINE) {
+    if (c == CR) { return T_END_LF }
+    if ((k & C_TCHAR) != 0) { return T_NAME }
+    if (c == LF) { return T_ERR + E_BARE_LF }
+    if ((k & C_OWS) != 0) { return T_ERR + E_OBS_FOLD }
+    return T_ERR + E_BAD_TRAILER
+  }
+  if (t == T_NAME) {
+    if ((k & C_TCHAR) != 0) { return T_NAME }
+    return if (c == COLON) { T_VALUE } else { T_ERR + E_BAD_TRAILER }
+  }
+  if (t == T_VALUE) {
+    if (c == CR) { return T_LINE_LF }
+    if ((k & C_VALUE) != 0) { return T_VALUE }
+    return if (c == LF) { T_ERR + E_BARE_LF } else { T_ERR + E_BAD_TRAILER }
+  }
+  if (t == T_LINE_LF) {
+    return if (c == LF) { T_LINE } else { T_ERR + E_BARE_CR }
+  }
+  if (t == T_END_LF) {
+    return if (c == LF) { T_DONE } else { T_ERR + E_BARE_CR }
+  }
+  T_ERR + E_BAD_TRAILER
+}
+
+// dst[o .. o + k) = src[i .. i + k)
+inline fun copyChunk(dst: &mut Bytes, o: U64, src: &Bytes, i: U64, k: U64) {
+  if (o <= dst.len && k <= dst.len - o && i <= src.len && k <= src.len - i) {
+    dst.sub(o, k).copyFrom(src.sub(i, k))
+  }
+}
+
+// dst[o .. o + k) = src[i .. i + k) for a short chunk: 16 bytes at a time, the last 16
+// bytes overlapping (k >= 16), byte by byte below 16; the caller has checked both ranges
+inline fun copyShort(dst: &mut Bytes, o: U64, src: &Bytes, i: U64, k: U64) {
+  if (o > dst.len || k > dst.len - o || i > src.len || k > src.len - i) { return }
+  if (k >= 16) {
+    var j = 0u64
+    for (r in 0u64 until k / 16) {
+      if (o +% j <= dst.len && dst.len - (o +% j) >= 16 && i +% j <= src.len && src.len - (i +% j) >= 16) {
+        Vec<U8, 16>.loadLe(src, i +% j).storeLe(dst, o +% j)
+      }
+      j = j +% 16u64
+    }
+    val t = k - 16
+    if (o +% t <= dst.len && dst.len - (o +% t) >= 16 && i +% t <= src.len && src.len - (i +% t) >= 16) {
+      Vec<U8, 16>.loadLe(src, i +% t).storeLe(dst, o +% t)
+    }
+  } else {
+    for (j in 0u64 until k) { dst[o + j] = src[i + j] }
+  }
+}
+
+// The fast path: whole chunks "HEXDIG.. [chunk-ext] CRLF data CRLF", each inside src, at
+// the start of a chunk-size line: (src offset, dst offset) after the last such chunk. An
+// extension is checked by the DFA of extNext. The fast path stops (consuming nothing more)
+// at anything else, the last chunk included, and the state machine of chunkedDecode takes
+// over there: the same bytes give the same result either way, as the state machine reaches
+// the same state after each whole chunk, and decides every error itself.
+fun fastChunks(src: &Bytes, i0: U64, dst: &mut Bytes, o0: U64): (U64, U64) {
+  var i = i0
+  var o = o0
+  for (round in 0u64 until src.len) {
+    if (i > src.len || src.len - i < 5) { break }
+    // the size: 1 .. 16 hex digits
+    var n = 0u64
+    var k = 0u64
+    for (d in 0u64 until 16) {
+      val x = HEXV[at(src, i +% d)]
+      if (x >= 16u8) { break }
+      n = (n << 4) | x.toU64()
+      k = d +% 1u64
+    }
+    // 16 digits may hold more than 2^63 - 1, and a 17th digit is the state machine's error
+    if (k == 0 || n == 0 || n >= 0x8000_0000_0000_0000u64 || (k == 16 && (HEXV[at(src, i +% 16u64)] < 16u8))) { break }
+    var j = i +% k
+    if (at(src, j) != CR) {
+      // an extension, up to its CR: anything else is left to the state machine
+      var x = X_START
+      for (r in j until src.len) {
+        x = extNext(x, src[r])
+        j = r
+        if (x >= DFA_ERR) { break }
+      }
+      if (x != DFA_END) { break }
+    }
+    if (ld16(src, j) != CRLF16) { break }
+    val d0 = j +% 2u64
+    if (d0 > src.len || n > src.len - d0 || src.len - d0 - n < 2) { break }
+    val end = d0 + n
+    if (ld16(src, end) != CRLF16) { break }
+    if (o > dst.len || n > dst.len - o) { break }
+    if (n <= 64) { copyShort(dst, o, src, d0, n) } else { copyChunk(dst, o, src, d0, n) }
+    o = o + n
+    i = end +% 2u64
+  }
+  (i, o)
+}
+
+// Decodes the next bytes of the body. Returns the bytes of src consumed (all of them, unless
+// the body ended inside src: the rest belongs to the next message), or an error; st[CH_OUT]
+// holds the bytes written to dst (dst needs src.len bytes), st[CH_DONE] is 1 at the end.
+fun chunkedDecode(st: &mut Array<U64, 8>, src: &Bytes, dst: &mut Bytes): U64 {
+  st[CH_OUT] = 0
+  if (st[CH_MAGIC] != CH_MAGIC_VALUE) { return err(E_CAPACITY) }
+  var phase = st[CH_PHASE]
+  var n = st[CH_N]
+  var sub = st[CH_SUB]
+  var digits = st[CH_DIGITS]
+  var i = 0u64
+  var o = 0u64
+  // every round consumes at least one byte, or copies data, or stops
+  for (round in 0u64 until src.len +% 1u64) {
+    if (i >= src.len || phase == P_DONE) { break }
+    if (phase == P_SIZE && digits == 0) {
+      val (i2, o2) = fastChunks(src, i, dst, o)
+      i = i2
+      o = o2
+      if (i >= src.len) { break }
+    }
+    if (phase == P_DATA) {
+      // as much of the chunk as src holds, in one copy
+      val avail = src.len - i
+      val k = if (n < avail) { n } else { avail }
+      if (o > dst.len || k > dst.len - o) { return err(E_CAPACITY) }
+      copyChunk(dst, o, src, i, k)
+      o = o +% k
+      i = i +% k
+      n = n -% k
+      if (n == 0) { phase = P_DATA_CR }
+    } else {
+      val c = src[i]
+      i = i + 1
+      if (phase == P_SIZE) {
+        val d = HEXV[c]
+        if (d < 16u8) {
+          // at most 16 digits, leading zeros too (as picohttpparser, httparse and llhttp
+          // read them), and the size below 2^63
+          if (n >= CHUNK_GUARD || digits >= 16) { return err(E_CHUNK_SIZE_OVERFLOW) }
+          n = n * 16u64 + d.toU64()
+          digits = digits +% 1u64
+        } else {
+          if (digits == 0) { return err(E_BAD_CHUNK_SIZE) }
+          // the extension (or the CR) starts with this byte
+          val x = extNext(X_START, c)
+          if (x == DFA_ERR) { return err(if (c == LF) { E_BARE_LF } else { E_BAD_CHUNK_EXT }) }
+          if (x == DFA_END) { phase = P_SIZE_LF } else {
+            phase = P_EXT
+            sub = x
+          }
+        }
+      } else if (phase == P_EXT) {
+        val x = extNext(sub, c)
+        if (x == DFA_ERR) { return err(if (c == LF) { E_BARE_LF } else { E_BAD_CHUNK_EXT }) }
+        if (x == DFA_END) { phase = P_SIZE_LF } else { sub = x }
+      } else if (phase == P_SIZE_LF) {
+        if (c != LF) { return err(E_BARE_CR) }
+        if (n == 0) {
+          phase = P_TRAILER
+          sub = T_LINE
+        } else {
+          phase = P_DATA
+        }
+      } else if (phase == P_DATA_CR) {
+        if (c != CR) { return err(E_BAD_CHUNK_END) }
+        phase = P_DATA_LF
+      } else if (phase == P_DATA_LF) {
+        if (c != LF) { return err(E_BAD_CHUNK_END) }
+        phase = P_SIZE
+        n = 0
+        digits = 0
+      } else if (phase == P_TRAILER) {
+        val t = trailerStep(sub, c)
+        if (t == T_DONE) { phase = P_DONE } else if (t >= T_ERR) { return err(t - T_ERR) } else { sub = t }
+      } else {
+        return err(E_CAPACITY)
+      }
+    }
+  }
+  st[CH_PHASE] = phase
+  st[CH_N] = n
+  st[CH_SUB] = sub
+  st[CH_DIGITS] = digits
+  st[CH_OUT] = o
+  st[CH_TOTAL] = st[CH_TOTAL] +% o
+  st[CH_DONE] = if (phase == P_DONE) { 1u64 } else { 0u64 }
+  i
+}

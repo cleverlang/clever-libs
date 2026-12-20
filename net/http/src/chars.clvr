@@ -1,0 +1,175 @@
+package http
+
+// Characters, results, error codes, and the vector scanners of the HTTP/1 parser.
+
+// ---- bytes -------------------------------------------------------------------------------
+
+const HTAB: U8 = 9
+const LF: U8 = 10
+const CR: U8 = 13
+const SP: U8 = 32
+const COLON: U8 = 58
+const COMMA: U8 = 44
+const SEMI: U8 = 59
+const DQUOTE: U8 = 34
+const CRLF16: U16 = 0x0A0Du16   // CR LF as a little-endian 16-bit load
+const COLON_SP16: U16 = 0x203Au16 // ": "
+const BSLASH: U8 = 92
+
+// the bits of CLASS (src/tables.clvr; src/laws.clvr proves each against its definition)
+const C_TCHAR: U8 = 1     // tchar (RFC 9110 §5.6.2)
+const C_VALUE: U8 = 2     // field-vchar, SP, HTAB (RFC 9110 §5.5): HTAB, 0x20..0x7E, 0x80..0xFF
+const C_VCHAR: U8 = 4     // VCHAR (0x21..0x7E): the request-target
+const C_HOST: U8 = 8      // uri-host [":" port] (RFC 3986 §3.2.2)
+const C_DIGIT: U8 = 16    // DIGIT
+const C_QDTEXT: U8 = 32   // qdtext (RFC 9110 §5.6.4)
+const C_OWS: U8 = 64      // SP, HTAB
+const C_UPPER: U8 = 128   // A..Z
+
+inline fun cls(c: U8): U8 = CLASS[c]
+inline fun isTchar(c: U8): Bool = (CLASS[c] & C_TCHAR) != 0
+inline fun isOws(c: U8): Bool = c == SP || c == HTAB
+
+// ---- results -----------------------------------------------------------------------------
+//
+// A result below 2^63 is a value. 2^64 - 1 is INCOMPLETE (the input so far is valid and more
+// is needed); 2^64 - code for 2 <= code <= 255 is an error.
+
+const INCOMPLETE: U64 = 0xFFFF_FFFF_FFFF_FFFF
+const FAIL_MIN: U64 = 0xFFFF_FFFF_FFFF_FF01
+
+inline fun err(code: U64): U64 = 0u64 -% code
+inline fun isFail(r: U64): Bool = r >= FAIL_MIN
+inline fun isError(r: U64): Bool = r >= FAIL_MIN && r != INCOMPLETE
+inline fun errCode(r: U64): U64 = if (r >= FAIL_MIN) { 0u64 -% r } else { 0u64 }
+
+const E_INCOMPLETE: U64 = 1
+const E_TOO_LARGE: U64 = 2
+const E_CAPACITY: U64 = 3
+const E_TOO_MANY_HEADERS: U64 = 4
+const E_BAD_METHOD: U64 = 5
+const E_BAD_TARGET: U64 = 6
+const E_BAD_VERSION: U64 = 7
+const E_BARE_LF: U64 = 8
+const E_BARE_CR: U64 = 9
+const E_BAD_HEADER_NAME: U64 = 10
+const E_BAD_HEADER_VALUE: U64 = 11
+const E_OBS_FOLD: U64 = 12
+const E_BAD_CONTENT_LENGTH: U64 = 13
+const E_CONFLICTING_CONTENT_LENGTH: U64 = 14
+const E_CL_AND_TE: U64 = 15
+const E_BAD_TRANSFER_ENCODING: U64 = 16
+const E_CHUNKED_NOT_FINAL: U64 = 17
+const E_TE_IN_HTTP10: U64 = 18
+const E_MISSING_HOST: U64 = 19
+const E_DUPLICATE_HOST: U64 = 20
+const E_BAD_HOST: U64 = 21
+const E_BAD_STATUS: U64 = 22
+const E_BODY_FORBIDDEN: U64 = 23
+const E_BAD_CHUNK_SIZE: U64 = 30
+const E_CHUNK_SIZE_OVERFLOW: U64 = 31
+const E_BAD_CHUNK_EXT: U64 = 32
+const E_BAD_CHUNK_END: U64 = 33
+const E_BAD_TRAILER: U64 = 34
+const E_HPACK_BAD_INDEX: U64 = 40
+const E_HPACK_BAD_INTEGER: U64 = 41
+const E_HPACK_TRUNCATED: U64 = 42
+const E_HPACK_BAD_HUFFMAN: U64 = 43
+const E_HPACK_BAD_SIZE_UPDATE: U64 = 44
+const E_HPACK_CAPACITY: U64 = 45
+const E_HPACK_BAD_FIELD: U64 = 46
+const E_HPACK_BAD_CTX: U64 = 47
+
+// ---- guarded reads -----------------------------------------------------------------------
+//
+// Each guard is the bounds check's own condition, so the check folds away; the else arm
+// is never taken where these are used (the callers have checked the room), and keeps
+// every export free of trap sites without a proof about the callers' arithmetic.
+
+inline fun at(b: &Bytes, i: U64): U8 = if (i < b.len) { b[i] } else { 0u8 }
+inline fun ld16(b: &Bytes, i: U64): U16 =
+  if (i <= b.len && b.len - i >= 2) { b.loadLe16(i) } else { 0u16 }
+inline fun ld32(b: &Bytes, i: U64): U32 =
+  if (i <= b.len && b.len - i >= 4) { b.loadLe32(i) } else { 0u32 }
+inline fun ld64(b: &Bytes, i: U64): U64 =
+  if (i <= b.len && b.len - i >= 8) { b.loadLe64(i) } else { 0u64 }
+
+// ---- the vector scanners -----------------------------------------------------------------
+//
+// Each returns the first index >= i (i <= buf.len) of a byte outside its class, or buf.len.
+// 16 bytes at a time while 16 remain: the bytes outside the class become lanes of all ones,
+// `nibbles` packs them four bits per lane into a word (one SHRN on NEON), `ctz` finds the
+// first. The last bytes go one at a time through CLASS.
+
+// Four bits per lane of a mask whose lanes are 0 or 0xFF: nibble k of the result is lane k.
+// Each 16-bit lane shifted right by 4 keeps the high nibble of its low byte and the low
+// nibble of its high byte in its low byte; the even bytes are those low bytes, in order.
+// LLVM makes this one SHRN (shift right narrow) on NEON.
+inline fun nibbles(m: Vec<U8, 16>): U64 {
+  val w = Vec<U8, 16>.from(Vec<U16, 8>.from(m) >> 4)
+  Vec<U64, 2>.from(w.shuffle(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15)).lane(0)
+}
+
+// the index of the first lane of a non-zero nibble mask
+inline fun firstLane(nb: U64): U64 = ctz(nb) >> 2
+
+// the lanes of `v` outside a class given by two nibble tables (lo[c & 15] & hi[c >> 4] is 0
+// exactly outside it: laws tchar_nibbles, ltchar_nibbles, host_nibbles)
+inline fun outside(v: Vec<U8, 16>, lo: Vec<U8, 16>, hi: Vec<U8, 16>): Vec<U8, 16> =
+  (lookup16(lo, v & Vec<U8, 16>.splat(15)) & lookup16(hi, v >> 4)).eq(Vec<U8, 16>.splat(0))
+
+inline fun notTchar(v: Vec<U8, 16>): Vec<U8, 16> = outside(v, tcharLoVec(), tcharHiVec())
+inline fun notHost(v: Vec<U8, 16>): Vec<U8, 16> = outside(v, hostLoVec(), hostHiVec())
+
+// the lanes of `v` that are not field-value bytes or are HTAB: the controls (below 0x20)
+// and DEL. HTAB stops the scan too; the caller steps over it (it is rare in values).
+inline fun notPlainValue(v: Vec<U8, 16>): Vec<U8, 16> =
+  v.lt(Vec<U8, 16>.splat(32)) | v.eq(Vec<U8, 16>.splat(127))
+
+// the lanes of `v` outside VCHAR (0x21..0x7E): v - 0x21 is above 0x5D
+inline fun notVchar(v: Vec<U8, 16>): Vec<U8, 16> =
+  Vec<U8, 16>.splat(0x5D).lt(v -% Vec<U8, 16>.splat(0x21))
+
+// The stop mask (nibbles) of the 16 bytes at `at`, for scanner `k` (0 tchar, 1 value, 2 vchar,
+// 3 host). The callers have checked that 16 bytes are there; the test here is the load's own
+// bounds condition, so its check folds (and after inlining LLVM drops the test).
+inline fun stops(buf: &Bytes, at: U64, k: U64): U64 {
+  if (at > buf.len || buf.len - at < 16) { return 0 }
+  val v = Vec<U8, 16>.loadLe(buf, at)
+  val m = if (k == 0) { notTchar(v) } else if (k == 1) { notPlainValue(v) } else if (k == 2) { notVchar(v) } else { notHost(v) }
+  nibbles(m)
+}
+
+// the scalar form of `stops` for one byte (buffers under 16 bytes)
+inline fun stopsAt(c: U8, k: U64): Bool =
+  if (k == 0) { (CLASS[c] & C_TCHAR) == 0 } else if (k == 1) { c < 32u8 || c == 127u8 }
+  else if (k == 2) { (CLASS[c] & C_VCHAR) == 0 } else { (CLASS[c] & C_HOST) == 0 }
+
+// The first index >= i0 (i0 <= buf.len) of a byte that scanner k stops at, or buf.len.
+// 16 bytes at a time; the last bytes by one more 16-byte load that ends at the end of the
+// buffer, with the lanes before i shifted out of its mask; byte by byte only when the whole
+// buffer is shorter than 16 bytes.
+inline fun scan(buf: &Bytes, i0: U64, k: U64): U64 {
+  var i = i0
+  while (i <= buf.len && buf.len - i >= 16) decreases (buf.len - i) {
+    val nb = stops(buf, i, k)
+    if (nb != 0) { return i +% firstLane(nb) }
+    i = i + 16
+  }
+  if (i >= buf.len) { return buf.len }
+  if (buf.len >= 16) {
+    val base = buf.len - 16
+    val nb = stops(buf, base, k) >> (((i -% base) << 2) & 63u64)
+    return if (nb != 0) { i +% firstLane(nb) } else { buf.len }
+  }
+  while (i < buf.len) decreases (buf.len - i) {
+    if (stopsAt(buf[i], k)) { return i }
+    i = i + 1
+  }
+  i
+}
+
+inline fun scanTchar(buf: &Bytes, i0: U64): U64 = scan(buf, i0, 0)
+inline fun scanValue(buf: &Bytes, i0: U64): U64 = scan(buf, i0, 1)
+inline fun scanVchar(buf: &Bytes, i0: U64): U64 = scan(buf, i0, 2)
+inline fun scanHost(buf: &Bytes, i0: U64): U64 = scan(buf, i0, 3)

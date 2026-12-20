@@ -1,0 +1,96 @@
+package http
+
+// clever-http: the exports (the C ABI of docs/DESIGN.md §1). Every one is
+// `@noabort(strict)`: no trap site is left, and none allocates, recurses or calls the host.
+
+@noabort(strict)
+export fun clever_http_is_error(r: U64): Bool = isError(r)
+
+@noabort(strict)
+export fun clever_http_is_incomplete(r: U64): Bool = r == INCOMPLETE
+
+@noabort(strict)
+export fun clever_http_error_code(r: U64): U64 = errCode(r)
+
+// ---- HTTP/1.1 heads ----------------------------------------------------------------------
+
+const MAX_BUF: U64 = 0x1_0000_0000u64
+
+@noabort(strict)
+export fun clever_http_parse_request(buf: &Bytes, info: &mut Slice<U64>, hdrs: &mut Slice<U32>): U64 {
+  if (buf.len >= MAX_BUF) { return err(E_TOO_LARGE) }
+  if (info.len < INFO_WORDS) { return err(E_CAPACITY) }
+  parseRequest(buf, info.sub(0, 16), hdrs)
+}
+
+@noabort(strict)
+export fun clever_http_parse_response(buf: &Bytes, info: &mut Slice<U64>, hdrs: &mut Slice<U32>): U64 {
+  if (buf.len >= MAX_BUF) { return err(E_TOO_LARGE) }
+  if (info.len < INFO_WORDS) { return err(E_CAPACITY) }
+  parseResponse(buf, info.sub(0, 16), hdrs)
+}
+
+@noabort(strict)
+export fun clever_http_parse_headers(buf: &Bytes, info: &mut Slice<U64>, hdrs: &mut Slice<U32>): U64 {
+  if (buf.len >= MAX_BUF) { return err(E_TOO_LARGE) }
+  if (info.len < INFO_WORDS) { return err(E_CAPACITY) }
+  parseFieldSection(buf, info.sub(0, 16), hdrs)
+}
+
+// ---- chunked bodies ----------------------------------------------------------------------
+
+@noabort(strict)
+export fun clever_http_chunked_size(): U64 = CH_WORDS
+
+@noabort(strict)
+export fun clever_http_chunked_init(st: &mut Slice<U64>): U64 {
+  if (st.len < CH_WORDS) { return err(E_CAPACITY) }
+  chunkedInit(st.sub(0, 8))
+  0
+}
+
+// the next bytes of a chunked body: the bytes of src consumed, or an error; st[2] the bytes
+// written to dst (which needs src.len bytes), st[3] 1 once the body has ended
+@noabort(strict)
+export fun clever_http_chunked_decode(st: &mut Slice<U64>, src: &Bytes, dst: &mut Bytes): U64 {
+  if (st.len < CH_WORDS) { return err(E_CAPACITY) }
+  chunkedDecode(st.sub(0, 8), src, dst)
+}
+
+// ---- HPACK -------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun clever_hpack_ctx_size(max_table: U64): U64 = ctxSize(max_table)
+
+@noabort(strict)
+export fun clever_hpack_init(ctx: &mut Bytes, max_table: U64): U64 = ctxInit(ctx, max_table)
+
+@noabort(strict)
+export fun clever_hpack_decode(ctx: &mut Bytes, block: &Bytes, out: &mut Bytes, hdrs: &mut Slice<U32>,
+  flags: U64): U64 = hpackDecode(ctx, block, out, hdrs, flags)
+
+@noabort(strict)
+export fun clever_hpack_encode(ctx: &mut Bytes, src: &Bytes, hdrs: &Slice<U32>, count: U64,
+  out: &mut Bytes, flags: U64): U64 = hpackEncode(ctx, src, hdrs, count, out, flags)
+
+// a decoder: the new SETTINGS_HEADER_TABLE_SIZE it announced (and the peer acknowledged)
+@noabort(strict)
+export fun clever_hpack_decoder_set_max(ctx: &mut Bytes, max_table: U64): U64 = decoderSetMax(ctx, max_table)
+
+// an encoder: a new maximum table size (the next block signals it)
+@noabort(strict)
+export fun clever_hpack_encoder_set_max(ctx: &mut Bytes, max_table: U64): U64 = encoderSetMax(ctx, max_table)
+
+@noabort(strict)
+export fun clever_hpack_table_size(ctx: &Bytes): U64 {
+  var h: Array<U64, 16> = [0u64; 16]
+  if (!loadHdr(ctx, h)) { return err(E_HPACK_BAD_CTX) }
+  h[H_SIZE]
+}
+
+@noabort(strict)
+export fun clever_hpack_table_count(ctx: &Bytes): U64 {
+  var h: Array<U64, 16> = [0u64; 16]
+  if (!loadHdr(ctx, h)) { return err(E_HPACK_BAD_CTX) }
+  h[H_COUNT]
+}

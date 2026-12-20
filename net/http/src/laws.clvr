@@ -1,0 +1,506 @@
+package http
+
+// Laws of the HTTP/1 parser, the chunked decoder and the HPACK integers: each table against
+// its definition, each guard against the bound it keeps, each codec against its inverse.
+// Proven by the Clever kernel (`clever prove`: `proof by bv` bit-blasts and checks a SAT
+// certificate; `proof by decide` evaluates a closed claim), with no `sorry`. The Huffman
+// laws are in src/huff_laws.clvr. docs/DESIGN.md §5 says what each covers.
+
+// ---- the character classes (RFC 9110 §5.6.2, §5.5, §5.6.4; RFC 9112 §3.2; RFC 3986) -----
+
+fun tcharSpec(c: U8): Bool =
+  (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+  || c == 33u8 || c == 35u8 || c == 36u8 || c == 37u8 || c == 38u8 || c == 39u8 || c == 42u8
+  || c == 43u8 || c == 45u8 || c == 46u8 || c == 94u8 || c == 95u8 || c == 96u8 || c == 124u8
+  || c == 126u8
+// field-vchar, SP, HTAB: VCHAR, obs-text (0x80 .. 0xFF), SP, HTAB
+fun valueSpec(c: U8): Bool = c == 9u8 || c == 32u8 || (c >= 33u8 && c <= 126u8) || c >= 128u8
+fun vcharSpec(c: U8): Bool = c >= 33u8 && c <= 126u8
+// uri-host [":" port]: unreserved, pct-encoded, sub-delims, ":" and the brackets of an IP-literal
+fun hostSpec(c: U8): Bool =
+  (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+  || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8 || c == 33u8 || c == 36u8 || c == 38u8
+  || c == 39u8 || c == 40u8 || c == 41u8 || c == 42u8 || c == 43u8 || c == 44u8 || c == 59u8
+  || c == 61u8 || c == 37u8 || c == 58u8 || c == 91u8 || c == 93u8
+fun digitSpec(c: U8): Bool = c >= 48u8 && c <= 57u8
+// qdtext = HTAB / SP / %x21 / %x23-5B / %x5D-7E / obs-text
+fun qdtextSpec(c: U8): Bool =
+  c == 9u8 || c == 32u8 || c == 33u8 || (c >= 35u8 && c <= 91u8) || (c >= 93u8 && c <= 126u8) || c >= 128u8
+fun owsSpec(c: U8): Bool = c == 32u8 || c == 9u8
+fun upperSpec(c: U8): Bool = c >= 65u8 && c <= 90u8
+
+inline fun has(c: U8, bit: U8): Bool = (CLASS[c] & bit) != 0
+
+fun classOk(bit: U8, which: U64): Bool {
+  var ok = true
+  for (i in 0u64 until 256) {
+    val c = i.truncU8()
+    val spec = if (which == 0) { tcharSpec(c) } else if (which == 1) { valueSpec(c) }
+      else if (which == 2) { vcharSpec(c) } else if (which == 3) { hostSpec(c) }
+      else if (which == 4) { digitSpec(c) } else if (which == 5) { qdtextSpec(c) }
+      else if (which == 6) { owsSpec(c) } else { upperSpec(c) }
+    if (has(c, bit) != spec) { ok = false }
+  }
+  ok
+}
+
+// each bit of CLASS is its class, for all 256 bytes
+law class_tchar(): classOk(C_TCHAR, 0)
+  proof by decide
+law class_value(): classOk(C_VALUE, 1)
+  proof by decide
+law class_vchar(): classOk(C_VCHAR, 2)
+  proof by decide
+law class_host(): classOk(C_HOST, 3)
+  proof by decide
+law class_digit(): classOk(C_DIGIT, 4)
+  proof by decide
+law class_qdtext(): classOk(C_QDTEXT, 5)
+  proof by decide
+law class_ows(): classOk(C_OWS, 6)
+  proof by decide
+law class_upper(): classOk(C_UPPER, 7)
+  proof by decide
+
+// the nibble tables of the vector scanner: (LO[c & 15] & HI[c >> 4]) != 0 exactly for tchar,
+// and exactly for lowercase tchar (HTTP/2 field names)
+fun nibblesOk(lower: Bool): Bool {
+  var ok = true
+  for (i in 0u64 until 256) {
+    val c = i.truncU8()
+    val lo = (i & 15u64)
+    val hi = (i >> 4)
+    val got = if (lower) { (LTCHAR_LO[lo] & LTCHAR_HI[hi]) != 0u8 } else { (TCHAR_LO[lo] & TCHAR_HI[hi]) != 0u8 }
+    val want = tcharSpec(c) && !(lower && upperSpec(c))
+    if (got != want) { ok = false }
+  }
+  ok
+}
+law tchar_nibbles(): nibblesOk(false)
+  proof by decide
+law ltchar_nibbles(): nibblesOk(true)
+  proof by decide
+fun hostNibblesOk(): Bool {
+  var ok = true
+  for (i in 0u64 until 256) {
+    if (((HOST_LO[i & 15u64] & HOST_HI[i >> 4]) != 0u8) != hostSpec(i.truncU8())) { ok = false }
+  }
+  ok
+}
+law host_nibbles(): hostNibblesOk()
+  proof by decide
+
+// the lanes the value scanner stops at (below 0x20, or DEL) are the bytes outside the
+// field-value class and HTAB (which the parser steps over)
+law value_stop(c: U8): (c < 32u8 || c == 127u8) == (!valueSpec(c) || c == 9u8)
+  proof by bv
+// the request-target scanner's test: c - 0x21 above 0x5D exactly outside VCHAR
+law vchar_stop(c: U8): ((c -% 0x21u8) > 0x5Du8) == !vcharSpec(c)
+  proof by bv
+
+// HEXV is the value of a hexadecimal digit, 16 for every other byte
+fun hexSpec(c: U8): U8 =
+  if (c >= 48u8 && c <= 57u8) { c - 48u8 }
+  else if (c >= 97u8 && c <= 102u8) { c - 87u8 }
+  else if (c >= 65u8 && c <= 70u8) { c - 55u8 }
+  else { 16u8 }
+fun hexOk(): Bool {
+  var ok = true
+  for (i in 0u64 until 256) { if (HEXV[i] != hexSpec(i.truncU8())) { ok = false } }
+  ok
+}
+law hex_table(): hexOk()
+  proof by decide
+
+// field names are compared by setting the 0x20 bit of each byte: for a tchar byte and a
+// lowercase letter, digit or '-', that is a case-insensitive comparison
+fun lowerSpec(c: U8): U8 = if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c }
+law fold_exact(c: U8, t: U8): !(tcharSpec(c) && ((t >= 97u8 && t <= 122u8) || (t >= 48u8 && t <= 57u8) || t == 45u8))
+  || (((c | 0x20u8) == t) == (lowerSpec(c) == t))
+  proof by bv
+
+// the folded names compared as words are the bytes of "host", "content-", "t-length",
+// "expect", "upgrade", "connecti", "nnection", "transfer", "-encodin", "keep-ali", "ep-alive",
+// "chunked", "clos" (and "HTTP/1.x")
+fun le32(a: U8, b: U8, c: U8, d: U8): U32 =
+  a.toU32() | (b.toU32() << 8) | (c.toU32() << 16) | (d.toU32() << 24)
+law name_words(): N_HOST == le32(104u8, 111u8, 115u8, 116u8)
+  && N_CONTENT_ == (le32(99u8, 111u8, 110u8, 116u8).toU64() | (le32(101u8, 110u8, 116u8, 45u8).toU64() << 32))
+  && N_T_LENGTH == (le32(116u8, 45u8, 108u8, 101u8).toU64() | (le32(110u8, 103u8, 116u8, 104u8).toU64() << 32))
+  && HTTP11 == (le32(72u8, 84u8, 84u8, 80u8).toU64() | (le32(47u8, 49u8, 46u8, 49u8).toU64() << 32))
+  && HTTP10 == (le32(72u8, 84u8, 84u8, 80u8).toU64() | (le32(47u8, 49u8, 46u8, 48u8).toU64() << 32))
+  && N_EXPECT == (le32(101u8, 120u8, 112u8, 101u8).toU64() | (le32(99u8, 116u8, 0u8, 0u8).toU64() << 32))
+  && N_UPGRADE == (le32(117u8, 112u8, 103u8, 114u8).toU64() | (le32(97u8, 100u8, 101u8, 0u8).toU64() << 32))
+  && N_CONNECTI == (le32(99u8, 111u8, 110u8, 110u8).toU64() | (le32(101u8, 99u8, 116u8, 105u8).toU64() << 32))
+  && N_NNECTION == (le32(110u8, 110u8, 101u8, 99u8).toU64() | (le32(116u8, 105u8, 111u8, 110u8).toU64() << 32))
+  && N_TRANSFER == (le32(116u8, 114u8, 97u8, 110u8).toU64() | (le32(115u8, 102u8, 101u8, 114u8).toU64() << 32))
+  && N_KEEP_ALI == (le32(107u8, 101u8, 101u8, 112u8).toU64() | (le32(45u8, 97u8, 108u8, 105u8).toU64() << 32))
+  && N_EP_ALIVE == (le32(101u8, 112u8, 45u8, 97u8).toU64() | (le32(108u8, 105u8, 118u8, 101u8).toU64() << 32))
+  && N_CHUNKED == (le32(99u8, 104u8, 117u8, 110u8).toU64() | (le32(107u8, 101u8, 100u8, 0u8).toU64() << 32))
+  && N_CLOS == le32(99u8, 108u8, 111u8, 115u8)
+  && N__ENCODIN == (le32(45u8, 101u8, 110u8, 99u8).toU64() | (le32(111u8, 100u8, 105u8, 110u8).toU64() << 32))
+  proof by decide
+
+// ---- the accumulators ----------------------------------------------------------------------
+
+// Content-Length: a digit is added while the value is below CL_GUARD, so it never passes
+// 2^63 (and never wraps); and the guard turns away only values within 8 of 2^63
+law cl_step_bound(acc: U64, d: U64): !(acc < CL_GUARD && d <= 9u64)
+  || acc.toU128() * 10u128 + d.toU128() < 0x8000_0000_0000_0000u128
+  proof by bv
+law cl_guard_tight(): CL_GUARD.toU128() * 10u128 <= 0x8000_0000_0000_0000u128
+  && (CL_GUARD.toU128() + 1u128) * 10u128 > 0x7FFF_FFFF_FFFF_FFFFu128
+  proof by decide
+
+// chunk-size: a hex digit is added while the size is below 2^59, so it stays below 2^63;
+// every size below 2^63 is accepted
+law chunk_step_bound(n: U64, d: U64): !(n < CHUNK_GUARD && d < 16u64)
+  || n.toU128() * 16u128 + d.toU128() < 0x8000_0000_0000_0000u128
+  proof by bv
+law chunk_guard_tight(): CHUNK_GUARD.toU128() * 16u128 == 0x8000_0000_0000_0000u128
+  proof by decide
+
+// ---- results -------------------------------------------------------------------------------
+
+// every error code comes back from its result; INCOMPLETE is not an error; no value below
+// 2^63 is a failure
+law err_roundtrip(c: U64): !(c >= 2u64 && c <= 255u64) || (isError(err(c)) && errCode(err(c)) == c && isFail(err(c)))
+  proof by bv
+law incomplete_code(): !isError(INCOMPLETE) && isFail(INCOMPLETE) && errCode(INCOMPLETE) == E_INCOMPLETE
+  proof by decide
+law value_not_fail(r: U64): r >= 0x8000_0000_0000_0000u64 || (!isFail(r) && errCode(r) == 0u64)
+  proof by bv
+
+// ---- the HPACK static table ----------------------------------------------------------------
+
+// the encoder's static lookup finds every entry of Appendix A: by its name the first entry
+// with that name, by its name and value the entry itself (the name hash is collision-free)
+fun firstWithName(i: U64): U64 {
+  var f = i
+  for (j in 1u64 until i) {
+    val (a, an) = stName(j)
+    val (b, bn) = stName(i)
+    if (f == i && eqStatic(ST_DATA, a, an, b, bn)) { f = j }
+  }
+  f
+}
+fun staticOk(): Bool {
+  var ok = true
+  for (i in 1u64 until 62) {
+    val (no, nl) = stName(i)
+    val (vo, vl) = stValue(i)
+    val (n1, f1) = staticFind(ST_DATA, no, nl, vo, vl)
+    val first = firstWithName(i)
+    if (n1 != first) { ok = false }
+    // an entry with the same name and value comes first (there is none in Appendix A)
+    if (f1 != i) { ok = false }
+  }
+  ok
+}
+law static_lookup(): staticOk()
+  proof by decide
+
+// ST_RUN[i] is the number of entries from i on with i's name: each of them has it, and the
+// entry after them has another
+fun runOk(): Bool {
+  var ok = true
+  for (i in 1u64 until 62) {
+    val r = ST_RUN[i].toU64()
+    if (r == 0 || i + r > 62) { ok = false } else {
+      val (a, an) = stName(i)
+      for (j in i until i + r) {
+        val (b, bn) = stName(j)
+        if (!eqStatic(ST_DATA, a, an, b, bn)) { ok = false }
+      }
+      if (i + r < 62) {
+        val (b, bn) = stName(i + r)
+        if (eqStatic(ST_DATA, a, an, b, bn)) { ok = false }
+      }
+    }
+  }
+  ok
+}
+law static_runs(): runOk()
+  proof by decide
+
+// ---- HPACK prefix integers (RFC 7541 §5.1) -------------------------------------------------
+//
+// For each prefix size HPACK uses (n = 7: indexed fields and string lengths; 6: literals with
+// indexing; 5: size updates; 4: literals without indexing or never indexed) and every value v
+// below 2^32, by the length K of its
+// encoding: v below the prefix's mask is the one byte v (K = 1); otherwise r = v - mask lies
+// in [2^(7(K-2)), 2^(7(K-1))) (K = 2 .. 6), and
+//   int_enc_K: the encoder's word is intWordK(v, n), the K bytes the RFC prescribes, and
+//              intLen says K;
+//   int_dec_K: the decoder reads intWordK(v, n) back as v, with length K.
+// Together: decoding the encoding gives the value and the length, for every v < 2^32 (the
+// composition, one substitution, is also checked whole by `clever test`: law
+// int_roundtrip, tests/tested_laws.txt; the kernel's bit-blaster runs out of memory on the
+// composed circuit).
+
+inline fun inClass(v: U64, n: U64, lo: U64, hi: U64): Bool =
+  v >= prefixMask(n) && (v -% prefixMask(n)) >= lo && (v -% prefixMask(n)) < hi && v < 0x1_0000_0000u64
+
+// the K-byte encodings the RFC prescribes (r = v - mask): the mask, then the 7-bit groups of
+// r, low group first, every byte but the last with its top bit set
+fun intWord2(v: U64, n: U64): U64 {
+  val r = v -% prefixMask(n)
+  prefixMask(n)
+    | ((r & 127u64) << 8)
+}
+fun intWord3(v: U64, n: U64): U64 {
+  val r = v -% prefixMask(n)
+  prefixMask(n)
+    | (((r & 127u64) | 128u64) << 8)
+    | (((r >> 7) & 127u64) << 16)
+}
+fun intWord4(v: U64, n: U64): U64 {
+  val r = v -% prefixMask(n)
+  prefixMask(n)
+    | (((r & 127u64) | 128u64) << 8)
+    | ((((r >> 7) & 127u64) | 128u64) << 16)
+    | (((r >> 14) & 127u64) << 24)
+}
+fun intWord5(v: U64, n: U64): U64 {
+  val r = v -% prefixMask(n)
+  prefixMask(n)
+    | (((r & 127u64) | 128u64) << 8)
+    | ((((r >> 7) & 127u64) | 128u64) << 16)
+    | ((((r >> 14) & 127u64) | 128u64) << 24)
+    | (((r >> 21) & 127u64) << 32)
+}
+fun intWord6(v: U64, n: U64): U64 {
+  val r = v -% prefixMask(n)
+  prefixMask(n)
+    | (((r & 127u64) | 128u64) << 8)
+    | ((((r >> 7) & 127u64) | 128u64) << 16)
+    | ((((r >> 14) & 127u64) | 128u64) << 24)
+    | ((((r >> 21) & 127u64) | 128u64) << 32)
+    | (((r >> 28) & 127u64) << 40)
+}
+
+law int_enc_7_1(v: U64): v >= prefixMask(7u64) || (intEncodeWord(v, 7u64) == v && intLen(v, 7u64) == 1u64)
+  proof by bv
+law int_dec_7_1(v: U64): v >= prefixMask(7u64) || intDecodeWord(v, 7u64) == (v | (1u64 << 56))
+  proof by bv
+law int_enc_7_2(v: U64): !inClass(v, 7u64, 0x0u64, 0x80u64)
+  || (intEncodeWord(v, 7u64) == intWord2(v, 7u64) && intLen(v, 7u64) == 2u64)
+  proof by bv
+law int_dec_7_2(v: U64): !inClass(v, 7u64, 0x0u64, 0x80u64)
+  || intDecodeWord(intWord2(v, 7u64), 7u64) == (v | (2u64 << 56))
+  proof by bv
+law int_enc_7_3(v: U64): !inClass(v, 7u64, 0x80u64, 0x4000u64)
+  || (intEncodeWord(v, 7u64) == intWord3(v, 7u64) && intLen(v, 7u64) == 3u64)
+  proof by bv
+law int_dec_7_3(v: U64): !inClass(v, 7u64, 0x80u64, 0x4000u64)
+  || intDecodeWord(intWord3(v, 7u64), 7u64) == (v | (3u64 << 56))
+  proof by bv
+law int_enc_7_4(v: U64): !inClass(v, 7u64, 0x4000u64, 0x200000u64)
+  || (intEncodeWord(v, 7u64) == intWord4(v, 7u64) && intLen(v, 7u64) == 4u64)
+  proof by bv
+law int_dec_7_4(v: U64): !inClass(v, 7u64, 0x4000u64, 0x200000u64)
+  || intDecodeWord(intWord4(v, 7u64), 7u64) == (v | (4u64 << 56))
+  proof by bv
+law int_enc_7_5(v: U64): !inClass(v, 7u64, 0x200000u64, 0x10000000u64)
+  || (intEncodeWord(v, 7u64) == intWord5(v, 7u64) && intLen(v, 7u64) == 5u64)
+  proof by bv
+law int_dec_7_5(v: U64): !inClass(v, 7u64, 0x200000u64, 0x10000000u64)
+  || intDecodeWord(intWord5(v, 7u64), 7u64) == (v | (5u64 << 56))
+  proof by bv
+law int_enc_7_6(v: U64): !inClass(v, 7u64, 0x10000000u64, 0x100000000u64)
+  || (intEncodeWord(v, 7u64) == intWord6(v, 7u64) && intLen(v, 7u64) == 6u64)
+  proof by bv
+law int_dec_7_6(v: U64): !inClass(v, 7u64, 0x10000000u64, 0x100000000u64)
+  || intDecodeWord(intWord6(v, 7u64), 7u64) == (v | (6u64 << 56))
+  proof by bv
+law int_enc_6_1(v: U64): v >= prefixMask(6u64) || (intEncodeWord(v, 6u64) == v && intLen(v, 6u64) == 1u64)
+  proof by bv
+law int_dec_6_1(v: U64): v >= prefixMask(6u64) || intDecodeWord(v, 6u64) == (v | (1u64 << 56))
+  proof by bv
+law int_enc_6_2(v: U64): !inClass(v, 6u64, 0x0u64, 0x80u64)
+  || (intEncodeWord(v, 6u64) == intWord2(v, 6u64) && intLen(v, 6u64) == 2u64)
+  proof by bv
+law int_dec_6_2(v: U64): !inClass(v, 6u64, 0x0u64, 0x80u64)
+  || intDecodeWord(intWord2(v, 6u64), 6u64) == (v | (2u64 << 56))
+  proof by bv
+law int_enc_6_3(v: U64): !inClass(v, 6u64, 0x80u64, 0x4000u64)
+  || (intEncodeWord(v, 6u64) == intWord3(v, 6u64) && intLen(v, 6u64) == 3u64)
+  proof by bv
+law int_dec_6_3(v: U64): !inClass(v, 6u64, 0x80u64, 0x4000u64)
+  || intDecodeWord(intWord3(v, 6u64), 6u64) == (v | (3u64 << 56))
+  proof by bv
+law int_enc_6_4(v: U64): !inClass(v, 6u64, 0x4000u64, 0x200000u64)
+  || (intEncodeWord(v, 6u64) == intWord4(v, 6u64) && intLen(v, 6u64) == 4u64)
+  proof by bv
+law int_dec_6_4(v: U64): !inClass(v, 6u64, 0x4000u64, 0x200000u64)
+  || intDecodeWord(intWord4(v, 6u64), 6u64) == (v | (4u64 << 56))
+  proof by bv
+law int_enc_6_5(v: U64): !inClass(v, 6u64, 0x200000u64, 0x10000000u64)
+  || (intEncodeWord(v, 6u64) == intWord5(v, 6u64) && intLen(v, 6u64) == 5u64)
+  proof by bv
+law int_dec_6_5(v: U64): !inClass(v, 6u64, 0x200000u64, 0x10000000u64)
+  || intDecodeWord(intWord5(v, 6u64), 6u64) == (v | (5u64 << 56))
+  proof by bv
+law int_enc_6_6(v: U64): !inClass(v, 6u64, 0x10000000u64, 0x100000000u64)
+  || (intEncodeWord(v, 6u64) == intWord6(v, 6u64) && intLen(v, 6u64) == 6u64)
+  proof by bv
+law int_dec_6_6(v: U64): !inClass(v, 6u64, 0x10000000u64, 0x100000000u64)
+  || intDecodeWord(intWord6(v, 6u64), 6u64) == (v | (6u64 << 56))
+  proof by bv
+law int_enc_5_1(v: U64): v >= prefixMask(5u64) || (intEncodeWord(v, 5u64) == v && intLen(v, 5u64) == 1u64)
+  proof by bv
+law int_dec_5_1(v: U64): v >= prefixMask(5u64) || intDecodeWord(v, 5u64) == (v | (1u64 << 56))
+  proof by bv
+law int_enc_5_2(v: U64): !inClass(v, 5u64, 0x0u64, 0x80u64)
+  || (intEncodeWord(v, 5u64) == intWord2(v, 5u64) && intLen(v, 5u64) == 2u64)
+  proof by bv
+law int_dec_5_2(v: U64): !inClass(v, 5u64, 0x0u64, 0x80u64)
+  || intDecodeWord(intWord2(v, 5u64), 5u64) == (v | (2u64 << 56))
+  proof by bv
+law int_enc_5_3(v: U64): !inClass(v, 5u64, 0x80u64, 0x4000u64)
+  || (intEncodeWord(v, 5u64) == intWord3(v, 5u64) && intLen(v, 5u64) == 3u64)
+  proof by bv
+law int_dec_5_3(v: U64): !inClass(v, 5u64, 0x80u64, 0x4000u64)
+  || intDecodeWord(intWord3(v, 5u64), 5u64) == (v | (3u64 << 56))
+  proof by bv
+law int_enc_5_4(v: U64): !inClass(v, 5u64, 0x4000u64, 0x200000u64)
+  || (intEncodeWord(v, 5u64) == intWord4(v, 5u64) && intLen(v, 5u64) == 4u64)
+  proof by bv
+law int_dec_5_4(v: U64): !inClass(v, 5u64, 0x4000u64, 0x200000u64)
+  || intDecodeWord(intWord4(v, 5u64), 5u64) == (v | (4u64 << 56))
+  proof by bv
+law int_enc_5_5(v: U64): !inClass(v, 5u64, 0x200000u64, 0x10000000u64)
+  || (intEncodeWord(v, 5u64) == intWord5(v, 5u64) && intLen(v, 5u64) == 5u64)
+  proof by bv
+law int_dec_5_5(v: U64): !inClass(v, 5u64, 0x200000u64, 0x10000000u64)
+  || intDecodeWord(intWord5(v, 5u64), 5u64) == (v | (5u64 << 56))
+  proof by bv
+law int_enc_5_6(v: U64): !inClass(v, 5u64, 0x10000000u64, 0x100000000u64)
+  || (intEncodeWord(v, 5u64) == intWord6(v, 5u64) && intLen(v, 5u64) == 6u64)
+  proof by bv
+law int_dec_5_6(v: U64): !inClass(v, 5u64, 0x10000000u64, 0x100000000u64)
+  || intDecodeWord(intWord6(v, 5u64), 5u64) == (v | (6u64 << 56))
+  proof by bv
+law int_enc_4_1(v: U64): v >= prefixMask(4u64) || (intEncodeWord(v, 4u64) == v && intLen(v, 4u64) == 1u64)
+  proof by bv
+law int_dec_4_1(v: U64): v >= prefixMask(4u64) || intDecodeWord(v, 4u64) == (v | (1u64 << 56))
+  proof by bv
+law int_enc_4_2(v: U64): !inClass(v, 4u64, 0x0u64, 0x80u64)
+  || (intEncodeWord(v, 4u64) == intWord2(v, 4u64) && intLen(v, 4u64) == 2u64)
+  proof by bv
+law int_dec_4_2(v: U64): !inClass(v, 4u64, 0x0u64, 0x80u64)
+  || intDecodeWord(intWord2(v, 4u64), 4u64) == (v | (2u64 << 56))
+  proof by bv
+law int_enc_4_3(v: U64): !inClass(v, 4u64, 0x80u64, 0x4000u64)
+  || (intEncodeWord(v, 4u64) == intWord3(v, 4u64) && intLen(v, 4u64) == 3u64)
+  proof by bv
+law int_dec_4_3(v: U64): !inClass(v, 4u64, 0x80u64, 0x4000u64)
+  || intDecodeWord(intWord3(v, 4u64), 4u64) == (v | (3u64 << 56))
+  proof by bv
+law int_enc_4_4(v: U64): !inClass(v, 4u64, 0x4000u64, 0x200000u64)
+  || (intEncodeWord(v, 4u64) == intWord4(v, 4u64) && intLen(v, 4u64) == 4u64)
+  proof by bv
+law int_dec_4_4(v: U64): !inClass(v, 4u64, 0x4000u64, 0x200000u64)
+  || intDecodeWord(intWord4(v, 4u64), 4u64) == (v | (4u64 << 56))
+  proof by bv
+law int_enc_4_5(v: U64): !inClass(v, 4u64, 0x200000u64, 0x10000000u64)
+  || (intEncodeWord(v, 4u64) == intWord5(v, 4u64) && intLen(v, 4u64) == 5u64)
+  proof by bv
+law int_dec_4_5(v: U64): !inClass(v, 4u64, 0x200000u64, 0x10000000u64)
+  || intDecodeWord(intWord5(v, 4u64), 4u64) == (v | (5u64 << 56))
+  proof by bv
+law int_enc_4_6(v: U64): !inClass(v, 4u64, 0x10000000u64, 0x100000000u64)
+  || (intEncodeWord(v, 4u64) == intWord6(v, 4u64) && intLen(v, 4u64) == 6u64)
+  proof by bv
+law int_dec_4_6(v: U64): !inClass(v, 4u64, 0x10000000u64, 0x100000000u64)
+  || intDecodeWord(intWord6(v, 4u64), 4u64) == (v | (6u64 << 56))
+  proof by bv
+
+// the composition, tested (tests/tested_laws.txt)
+law int_roundtrip(v: U64, n: U64): !(n >= 1 && n <= 8 && v < 0x1_0000_0000u64)
+  || intDecodeWord(intEncodeWord(v, n), n) == (v | (intLen(v, n) << 56))
+
+// ---- the vector forms (tested: the kernel does not translate vectors; tests/tested_laws.txt)
+
+// the vector tables give, lane by lane, the arrays the laws above prove
+law tchar_vec(c: U8): (lookup16(tcharLoVec(), Vec<U8, 16>.splat(c & 15u8)) & lookup16(tcharHiVec(), Vec<U8, 16>.splat(c >> 4))).lane(0)
+  == (TCHAR_LO[(c & 15u8).toU64()] & TCHAR_HI[(c >> 4).toU64()])
+law host_vec(c: U8): (lookup16(hostLoVec(), Vec<U8, 16>.splat(c & 15u8)) & lookup16(hostHiVec(), Vec<U8, 16>.splat(c >> 4))).lane(0)
+  == (HOST_LO[(c & 15u8).toU64()] & HOST_HI[(c >> 4).toU64()])
+law ltchar_vec(c: U8): (lookup16(ltcharLoVec(), Vec<U8, 16>.splat(c & 15u8)) & lookup16(ltcharHiVec(), Vec<U8, 16>.splat(c >> 4))).lane(0)
+  == (LTCHAR_LO[(c & 15u8).toU64()] & LTCHAR_HI[(c >> 4).toU64()])
+
+// the value and target stop lanes are the scalar tests value_stop and vchar_stop prove
+law value_vec(c: U8): (notPlainValue(Vec<U8, 16>.splat(c)).lane(0) != 0u8) == (c < 32u8 || c == 127u8)
+law vchar_vec(c: U8): (notVchar(Vec<U8, 16>.splat(c)).lane(0) != 0u8) == ((c -% 0x21u8) > 0x5Du8)
+
+// nibbles packs a 0 / 0xFF mask four bits per lane: lane k sets bits 4k .. 4k + 3, so the
+// first set lane is ctz / 4 (the mask built from the 16 bits of x)
+inline fun laneOf(x: U64, k: U64): U8 = if (((x >> k) & 1u64) != 0u64) { 255u8 } else { 0u8 }
+fun maskOf(x: U64): Vec<U8, 16> = Vec<U8, 16>(laneOf(x, 0), laneOf(x, 1), laneOf(x, 2), laneOf(x, 3), laneOf(x, 4),
+  laneOf(x, 5), laneOf(x, 6), laneOf(x, 7), laneOf(x, 8), laneOf(x, 9), laneOf(x, 10), laneOf(x, 11), laneOf(x, 12),
+  laneOf(x, 13), laneOf(x, 14), laneOf(x, 15))
+fun spread4(x: U64): U64 {
+  var r = 0u64
+  for (k in 0u64 until 16) { if (((x >> k) & 1u64) != 0u64) { r = r | (15u64 << (4u64 * k)) } }
+  r
+}
+law nibbles_spread(x: U64): nibbles(maskOf(x)) == spread4(x & 0xFFFFu64)
+
+// ---- the chunk-extension DFA ---------------------------------------------------------------
+
+// EXT_NEXT[16 x + EXT_CLASS[c]] is extStep(x, c) for every state x of the extension grammar
+// and every byte c (9 standing for X_ERR, 10 for X_END); rows 9 .. 15 are errors, and every
+// class is below 9, so the decoder's DFA is the grammar's state function
+fun extStepCode(x: U64, c: U8): U64 {
+  val r = extStep(x, c)
+  if (r == X_ERR) { 9u64 } else if (r == X_END) { 10u64 } else { r }
+}
+fun extDfaOk(lo: U64, hi: U64): Bool {
+  var ok = true
+  for (x in lo until hi) {
+    for (i in 0u64 until 256) {
+      if (EXT_NEXT[16u64 * x + EXT_CLASS[i].toU64()].toU64() != extStepCode(x, i.truncU8())) { ok = false }
+    }
+  }
+  ok
+}
+law ext_dfa_0(): extDfaOk(0, 3)
+  proof by decide
+law ext_dfa_1(): extDfaOk(3, 6)
+  proof by decide
+law ext_dfa_2(): extDfaOk(6, 9)
+  proof by decide
+fun extRowsOk(): Bool {
+  var ok = true
+  for (i in 0u64 until 256) { if (EXT_CLASS[i] >= 9u8) { ok = false } }
+  for (x in 9u64 until 16) {
+    for (k in 0u64 until 16) { if (EXT_NEXT[16u64 * x + k] != 9u8) { ok = false } }
+  }
+  ok
+}
+law ext_dfa_rows(): extRowsOk()
+  proof by decide
+
+// the length mask of fieldMeaning holds exactly the lengths special() compares; the 16-bit
+// and method words are the bytes they stand for
+fun lengthsOk(): Bool {
+  var ok = true
+  for (n in 0u64 until 64) {
+    val want = n == 4 || n == 6 || n == 7 || n == 10 || n == 14 || n == 17
+    if ((((SPECIAL_LENGTHS >> n) & 1u64) != 0) != want) { ok = false }
+  }
+  ok && CRLF16 == 0x0A0Du16 && COLON_SP16 == (58u16 | (32u16 << 8))
+    && W_GET_SP == le32(71u8, 69u8, 84u8, 32u8).toU64() && W_PUT_SP == le32(80u8, 85u8, 84u8, 32u8).toU64()
+    && W_POST_SP == (le32(80u8, 79u8, 83u8, 84u8).toU64() | (32u64 << 32))
+    && W_HEAD_SP == (le32(72u8, 69u8, 65u8, 68u8).toU64() | (32u64 << 32))
+    && N_HOST_COLON_SP == (le32(104u8, 111u8, 115u8, 116u8).toU64() | (58u64 << 32) | (32u64 << 40))
+}
+law special_lengths(): lengthsOk()
+  proof by decide
+
+// for any byte (not only tchar) and a lowercase letter, setting the 0x20 bit gives the letter
+// exactly for that letter in either case: the "Host: " fast path folds bytes before knowing
+// they are tchar
+law fold_letter(c: U8, t: U8): !(t >= 97u8 && t <= 122u8) || (((c | 0x20u8) == t) == (c == t || c == t - 32u8))
+  proof by bv

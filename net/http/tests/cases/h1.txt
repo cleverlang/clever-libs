@@ -1,0 +1,386 @@
+# HTTP/1.1 heads: RFC 9112 cases and request-smuggling vectors, with the verdict docs/DESIGN.md
+# (§2, §3) gives each. The expectations are written by hand from the RFCs, never taken from
+# the code under test. One case is two lines:
+#
+#   KIND VERDICT [key=value ...]          KIND: request, response, fields
+#   MESSAGE                               C escapes: \r \n \t \\ \xHH
+#
+# VERDICT is ok, incomplete, or an error name (docs/DESIGN.md §6). For ok: fields=N,
+# framing=length|chunked|until-close|none, cl=N, ka=0|1 (keep-alive), body=N (bytes after
+# the head; default 0), method=NAME, target=TEXT, status=N, form=origin|absolute|authority|
+# asterisk, cap=N (field slots; default 64), flag=expect|upgrade|conn-upgrade.
+# tests/c/cases.c also checks every proper prefix: INCOMPLETE, or the same error.
+
+# ---- requests that are fine -----------------------------------------------------------------
+request ok fields=1 framing=length cl=0 ka=1 method=GET target=/ form=origin
+GET / HTTP/1.1\r\nHost: example.com\r\n\r\n
+request ok fields=0 framing=length cl=0 ka=0
+GET / HTTP/1.0\r\n\r\n
+request ok fields=1 ka=1
+GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n
+request ok fields=2 ka=0
+GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n
+request ok fields=3 ka=1 flag=conn-upgrade flag=upgrade
+GET /chat HTTP/1.1\r\nHost: a\r\nConnection: Keep-Alive, Upgrade\r\nUpgrade: websocket\r\n\r\n
+request ok fields=2 ka=0
+GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive ,  CLOSE\r\n\r\n
+request ok fields=2 framing=length cl=5 body=5 method=POST
+POST /submit HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello
+request ok fields=2 framing=chunked body=15
+POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n
+request ok fields=2 framing=chunked
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n
+request ok fields=2 framing=chunked
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: CHUNKED\r\n\r\n
+request ok fields=2 framing=chunked
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:   chunked   \r\n\r\n
+request ok fields=3 framing=chunked
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n
+request ok fields=3 framing=chunked
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip ,deflate\r\nTransfer-Encoding: chunked\r\n\r\n
+request ok fields=3 framing=length cl=5
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n
+request ok fields=3 framing=length cl=5
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\ncontent-length: 005\r\n\r\n
+request ok fields=2 framing=length cl=7
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0000000000000000000000007\r\n\r\n
+request ok fields=2 framing=length cl=9223372036854775799
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9223372036854775799\r\n\r\n
+request ok fields=1 method=GET
+\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n
+request ok fields=1 method=OPTIONS target=* form=asterisk
+OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n
+request ok fields=1 method=CONNECT target=example.com:443 form=authority
+CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n
+request ok fields=1 form=absolute target=http://example.com/a?b
+GET http://example.com/a?b HTTP/1.1\r\nHost: example.com\r\n\r\n
+request ok fields=1 form=absolute
+GET coap+tcp.x-y://x HTTP/1.1\r\nHost: x\r\n\r\n
+request ok fields=2
+GET / HTTP/1.1\r\nHost: a\r\nX-Empty:\r\n\r\n
+request ok fields=2
+GET / HTTP/1.1\r\nHost: a\r\nX-Empty:   \t  \r\n\r\n
+request ok fields=2
+GET / HTTP/1.1\r\nHost: a\r\nX-Tabs:\tone\ttwo  three \t\r\n\r\n
+request ok fields=2
+GET / HTTP/1.1\r\nHost: a\r\nX-Utf8: caf\xc3\xa9 \xe2\x98\x83\r\n\r\n
+request ok fields=2
+GET / HTTP/1.1\r\nHost: a\r\nX-Obs: \x80\xff\r\n\r\n
+request ok fields=3 flag=expect framing=length cl=10
+PUT /f HTTP/1.1\r\nHost: a\r\nExpect: 100-Continue\r\nContent-Length: 10\r\n\r\n
+request ok fields=2
+GET / HTTP/1.1\r\nHost: a\r\n!#$%&'*+-.^_`|~09AZaz: tchar\r\n\r\n
+request ok fields=1
+GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n
+request ok fields=1
+GET / HTTP/1.1\r\nHost:\r\n\r\n
+request ok fields=1 method=get
+get / HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_TARGET
+M-SEARCH * HTTP/1.1\r\nHost: a\r\n\r\n
+request ok fields=1 target=/a%20b?c=d&e=f#frag
+GET /a%20b?c=d&e=f#frag HTTP/1.1\r\nHost: a\r\n\r\n
+request ok fields=2
+GET / HTTP/1.1\r\nHost: a\r\nTransfer_Encoding: chunked\r\n\r\n
+request ok fields=2
+GET / HTTP/1.1\r\nHost: a\r\nX-Value-With-Colon: a:b:c\r\n\r\n
+request ok fields=1 cap=1
+GET / HTTP/1.1\r\nHost: a\r\n\r\n
+
+# ---- line endings, whitespace, obs-fold -----------------------------------------------------
+request BARE_LF
+GET / HTTP/1.1\nHost: a\r\n\r\n
+request BARE_LF
+GET / HTTP/1.1\r\nHost: a\n\r\n
+request BARE_LF
+GET / HTTP/1.1\r\nHost: a\r\n\n
+request BARE_LF
+\nGET / HTTP/1.1\r\nHost: a\r\n\r\n
+request BARE_CR
+GET / HTTP/1.1\r\nHost: a\rX: b\r\n\r\n
+request BARE_CR
+GET / HTTP/1.1\r\r\nHost: a\r\n\r\n
+request BARE_CR
+GET / HTTP/1.1\r\nHost: a\r\n\rX\r\n
+request BARE_CR
+\rGET / HTTP/1.1\r\nHost: a\r\n\r\n
+request OBS_FOLD
+GET / HTTP/1.1\r\nHost: a\r\nX: one\r\n two\r\n\r\n
+request OBS_FOLD
+GET / HTTP/1.1\r\nHost: a\r\nX: one\r\n\ttwo\r\n\r\n
+request OBS_FOLD
+GET / HTTP/1.1\r\n Host: a\r\n\r\n
+request OBS_FOLD
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n ,chunked\r\n\r\n
+request BAD_HEADER_NAME
+GET / HTTP/1.1\r\nHost : a\r\n\r\n
+request BAD_HEADER_NAME
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n
+request BAD_HEADER_NAME
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length\t: 5\r\n\r\n
+request BAD_HEADER_NAME
+GET / HTTP/1.1\r\nHost: a\r\n: empty\r\n\r\n
+request BAD_HEADER_NAME
+GET / HTTP/1.1\r\nHost: a\r\nX(Y): z\r\n\r\n
+request BAD_HEADER_NAME
+GET / HTTP/1.1\r\nHost: a\r\nX@Y: z\r\n\r\n
+request BAD_HEADER_NAME
+GET / HTTP/1.1\r\nHost: a\r\nNoColon\r\n\r\n
+request BAD_HEADER_NAME
+GET / HTTP/1.1\r\nHost: a\r\nX\x00Y: z\r\n\r\n
+request BAD_HEADER_NAME
+GET / HTTP/1.1\r\nHost: a\r\nCaf\xc3\xa9: z\r\n\r\n
+request BAD_HEADER_VALUE
+GET / HTTP/1.1\r\nHost: a\r\nX: a\x00b\r\n\r\n
+request BAD_HEADER_VALUE
+GET / HTTP/1.1\r\nHost: a\r\nX: a\x01b\r\n\r\n
+request BAD_HEADER_VALUE
+GET / HTTP/1.1\r\nHost: a\r\nX: a\x7fb\r\n\r\n
+request BAD_HEADER_VALUE
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \x0bchunked\r\n\r\n
+request BAD_HEADER_VALUE
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\x0c\r\n\r\n
+request BAD_HEADER_VALUE
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: \x1b5\r\n\r\n
+
+# ---- framing: request smuggling (RFC 9112 §6) -----------------------------------------------
+request CL_AND_TE
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nG
+request CL_AND_TE
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n
+request CL_AND_TE
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nTransfer-Encoding: gzip, chunked\r\n\r\n
+request CHUNKED_NOT_FINAL
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, identity\r\n\r\n
+request CHUNKED_NOT_FINAL
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: identity\r\n\r\n
+request CHUNKED_NOT_FINAL
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n
+request CHUNKED_NOT_FINAL
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunkedx\r\n\r\n
+request CHUNKED_NOT_FINAL
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n
+request CHUNKED_NOT_FINAL
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: x-chunked\r\n\r\n
+request BAD_TRANSFER_ENCODING
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;q=1\r\n\r\n
+request BAD_TRANSFER_ENCODING
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked , chunked\r\n\r\n
+request BAD_TRANSFER_ENCODING
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n
+request BAD_TRANSFER_ENCODING
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: ,chunked\r\n\r\n
+request BAD_TRANSFER_ENCODING
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked,\r\n\r\n
+request BAD_TRANSFER_ENCODING
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, ,  ,chunked\r\n\r\n
+request BAD_TRANSFER_ENCODING
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:\r\n\r\n
+request BAD_TRANSFER_ENCODING
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: , ,\r\n\r\n
+request BAD_TRANSFER_ENCODING
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked,,gzip,\r\n\r\n
+request BAD_TRANSFER_ENCODING
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: "chunked"\r\n\r\n
+request BAD_TRANSFER_ENCODING
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chun ked\r\n\r\n
+request TE_IN_HTTP10
+POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n
+request TE_IN_HTTP10
+POST / HTTP/1.0\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n
+request BAD_CONTENT_LENGTH
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n
+request BAD_CONTENT_LENGTH
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\n
+request BAD_CONTENT_LENGTH
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\n
+request BAD_CONTENT_LENGTH
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5 5\r\n\r\n
+request BAD_CONTENT_LENGTH
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0x5\r\n\r\n
+request BAD_CONTENT_LENGTH
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5.0\r\n\r\n
+request BAD_CONTENT_LENGTH
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n\r\n
+request BAD_CONTENT_LENGTH
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\n
+request BAD_CONTENT_LENGTH
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551621\r\n\r\n
+request BAD_CONTENT_LENGTH
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9223372036854775800\r\n\r\n
+request BAD_CONTENT_LENGTH
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: \xd9\xa5\r\n\r\n
+request CONFLICTING_CONTENT_LENGTH
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n
+request CONFLICTING_CONTENT_LENGTH
+POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\nX
+request MISSING_HOST
+GET / HTTP/1.1\r\n\r\n
+request MISSING_HOST
+GET / HTTP/1.1\r\nHost-Name: a\r\n\r\n
+request DUPLICATE_HOST
+GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n
+request DUPLICATE_HOST
+GET / HTTP/1.0\r\nHost: a\r\nhost: a\r\n\r\n
+request BAD_HOST
+GET / HTTP/1.1\r\nHost: a b\r\n\r\n
+request BAD_HOST
+GET / HTTP/1.1\r\nHost: user@evil.com\r\n\r\n
+request BAD_HOST
+GET / HTTP/1.1\r\nHost: a/b\r\n\r\n
+request BAD_HOST
+GET / HTTP/1.1\r\nHost: a\tb\r\n\r\n
+request BAD_HOST
+GET / HTTP/1.1\r\nHost: caf\xc3\xa9.com\r\n\r\n
+
+# ---- request-line ---------------------------------------------------------------------------
+request BAD_METHOD
+ GET / HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_METHOD
+GET\t/ HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_METHOD
+GE(T / HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_METHOD
+G\x00ET / HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_TARGET
+GET  / HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_TARGET
+GET /a\x01b HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_TARGET
+GET /a\x7fb HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_TARGET
+GET /caf\xc3\xa9 HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_TARGET
+GET /a\tb HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_TARGET
+GET * HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_TARGET
+CONNECT / HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_TARGET
+CONNECT example.com HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_TARGET
+CONNECT example.com:x HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_TARGET
+GET example.com HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_TARGET
+GET 1http://a HTTP/1.1\r\nHost: a\r\n\r\n
+request BAD_VERSION
+GET / HTTP/1.2\r\nHost: a\r\n\r\n
+request BAD_VERSION
+GET / HTTP/2.0\r\nHost: a\r\n\r\n
+request BAD_VERSION
+GET / http/1.1\r\nHost: a\r\n\r\n
+request BAD_VERSION
+GET / HTTP/1.10\r\nHost: a\r\n\r\n
+request BAD_VERSION
+GET / HTTP/1.1 \r\nHost: a\r\n\r\n
+request BAD_VERSION
+GET /\r\n\r\n
+request BAD_VERSION
+GET / HTTP/1.1x
+request incomplete
+GET / HTTP/1.
+
+# ---- incomplete heads -----------------------------------------------------------------------
+request incomplete
+GET / HTTP/1.1\r\nHost: a\r\n
+request incomplete
+GET / HTTP/1.1\r\nHost: a\r\n\r
+request incomplete
+GET / HT
+request incomplete
+GET /very/long/target
+request incomplete
+GET
+request incomplete
+
+request incomplete
+\r\n\r\n
+request incomplete
+GET / HTTP/1.1\r\nHost: a\r\nX: unfinished value
+request TOO_MANY_HEADERS cap=1
+GET / HTTP/1.1\r\nHost: a\r\nX: b\r\n\r\n
+
+# ---- responses ------------------------------------------------------------------------------
+response ok fields=1 framing=length cl=5 body=5 status=200 ka=1
+HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello
+response ok fields=0 framing=until-close status=200
+HTTP/1.1 200 OK\r\n\r\n
+response ok fields=0 framing=none status=204
+HTTP/1.1 204 No Content\r\n\r\n
+response ok fields=1 framing=none status=304
+HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n
+response ok fields=1 framing=none status=304
+HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n
+response ok fields=0 framing=none status=100
+HTTP/1.1 100 Continue\r\n\r\n
+response ok fields=2 framing=none status=101 flag=upgrade flag=conn-upgrade
+HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n
+response ok fields=1 framing=chunked status=200
+HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n
+response ok fields=1 framing=until-close
+HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n
+response ok fields=1 framing=until-close
+HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n
+response BAD_TRANSFER_ENCODING
+HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked,\r\n\r\n
+response ok fields=0 status=200
+HTTP/1.1 200 \r\n\r\n
+response ok fields=0 status=404
+HTTP/1.1 404 Not \xc3\xa9 Found\t!\r\n\r\n
+response ok fields=1 ka=0
+HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n
+response ok fields=0 ka=0 status=200
+HTTP/1.0 200 OK\r\n\r\n
+response ok fields=0 status=599
+HTTP/1.1 599 Whatever\r\n\r\n
+response BODY_FORBIDDEN
+HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n
+response BODY_FORBIDDEN
+HTTP/1.1 101 Switching Protocols\r\nTransfer-Encoding: chunked\r\n\r\n
+response CL_AND_TE
+HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n
+response TE_IN_HTTP10
+HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n
+response CONFLICTING_CONTENT_LENGTH
+HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n
+response BAD_STATUS
+HTTP/1.1 200\r\n\r\n
+response BAD_STATUS
+HTTP/1.1 999 X\r\n\r\n
+response BAD_STATUS
+HTTP/1.1 099 X\r\n\r\n
+response BAD_STATUS
+HTTP/1.1 20 OK\r\n\r\n
+response BAD_STATUS
+HTTP/1.1 2000 OK\r\n\r\n
+response BAD_STATUS
+HTTP/1.1 2a0 OK\r\n\r\n
+response BAD_STATUS
+HTTP/1.1 200 O\x01K\r\n\r\n
+response BAD_STATUS
+HTTP/2 200 OK\r\n\r\n
+response BAD_STATUS
+HTTP/1.1  200 OK\r\n\r\n
+response BARE_LF
+HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n
+response OBS_FOLD
+HTTP/1.1 200 OK\r\nX: a\r\n b\r\n\r\n
+response incomplete
+HTTP/1.1 200 OK\r\nContent-Length: 5\r\n
+response incomplete
+HTTP/1.1 20
+response incomplete
+HTTP/1.1 200
+
+# ---- a field section alone ------------------------------------------------------------------
+fields ok fields=2
+Expires: never\r\nX-Checksum: abc\r\n\r\n
+fields ok fields=0
+\r\n
+fields incomplete
+X: y\r\n
+fields BAD_HEADER_NAME
+bad header\r\n\r\n
+fields OBS_FOLD
+ x: y\r\n\r\n
