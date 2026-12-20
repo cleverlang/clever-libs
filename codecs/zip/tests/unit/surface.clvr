@@ -1,0 +1,40 @@
+package ziptest
+
+import zip.*
+
+// A user of the zip package's public surface: an archive of one entry written and read
+// back, a gzip member written and read back. clever.lock pins the trust surface (code and
+// spec hashes, laws and their status) of every definition these reach, so a change to any
+// of them shows up as a lock difference (tests/run.sh).
+export fun roundtrip(): U64 {
+  val dat = b"hello, zip; hello, zip; hello, zip"
+  val name = b"a/hello.txt"
+  val n0 = zipEntryBound(dat.len, name.len)
+  var arc = Bytes.zeros(n0 + zipCentralBound(name.len) + zipEndBound(0u64))
+  var info = Bytes.zeros(ZIP_INFO_SIZE)
+  var ws = Bytes.zeros(E_WS)
+  val n1 = zipWriteEntry(arc, dat, name, 6u64, dosFromUnix(1700000000u64), 0u64, 0u64, info, ws)
+  if (isError(n1)) { return 1u64 }
+  var cen = Bytes.zeros(zipCentralBound(name.len))
+  val n2 = zipWriteCentral(cen, name, info)
+  var end = Bytes.zeros(zipEndBound(0u64))
+  val n3 = zipWriteEnd(end, 1u64, n1, n2, b"")
+  var z = Bytes.zeros(n1 + n2 + n3)
+  for (i in 0u64 until n1) { z[i] = arc[i] }
+  for (i in 0u64 until n2) { z[n1 + i] = cen[i] }
+  for (i in 0u64 until n3) { z[n1 + n2 + i] = end[i] }
+  var st = Bytes.zeros(ZIP_STATE_SIZE)
+  if (zipOpen(z, st) != 1u64) { return 2u64 }
+  var got = Bytes.zeros(ZIP_INFO_SIZE)
+  if (isError(zipNext(z, st, n1, 0u64, got))) { return 3u64 }
+  var out = Bytes.zeros(dat.len)
+  var iws = Bytes.zeros(INF_WS)
+  if (zipExtract(out, z, got, iws) != dat.len) { return 4u64 }
+  var g = Bytes.zeros(gzipBound(dat.len, 0u64, 0u64))
+  val gn = gzipWrite(g, dat, 9u64, 0u64, b"", b"", 0u64, ws)
+  if (isError(gn)) { return 5u64 }
+  var gz = Bytes.zeros(gn)
+  for (i in 0u64 until gn) { gz[i] = g[i] }
+  if (gunzip(out, gz, iws) != dat.len) { return 6u64 }
+  0u64
+}

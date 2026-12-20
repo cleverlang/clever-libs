@@ -1,0 +1,197 @@
+package zip
+
+// Zip writing: an archive is its entries (local header and data, each written by
+// zipWriteEntry at the offset the caller tracks), then one central header per entry
+// (zipWriteCentral, from the entry's info), then the end records (zipWriteEnd). The pieces
+// are independent, so a caller can stream them out in order.
+//
+//   per entry:  n = zipWriteEntry(dst, src, name, level, dos, offset, flags, info, ws)
+//               offset += n; keep info (ZIP_INFO_SIZE bytes) and the name
+//   then:       cdOff = offset; per entry: offset += zipWriteCentral(dst, name, info)
+//               zipWriteEnd(dst, count, cdOff, offset - cdOff, comment)
+//
+// An entry is deflated at level 1..9 (clever-png's encoder, zlib's levels) and stored when
+// deflate would not make it smaller, or at level 0, or when it is empty. Sizes, offsets and
+// the entry count go to zip64 fields exactly when they do not fit the 32- or 16-bit ones;
+// names with a byte above 0x7F must be UTF-8 and get the UTF-8 flag. Unix permissions: 0644
+// for files, 0755 for directories (a name ending in '/').
+
+const ZW_ALLOW_UNSAFE: U64 = 1u64   // flags: write names that break the path rule
+
+// The most zipWriteEntry writes for n bytes and a name of nlen bytes.
+fun zipEntryBound(n: U64, nlen: U64): U64 =
+  if (n > SIZE_LIMIT || nlen > 65535u64) { SIZE_LIMIT + 1u64 } else { 30u64 + nlen + 20u64 +% deflateBound(n) }
+
+// The most zipWriteCentral writes for a name of nlen bytes.
+fun zipCentralBound(nlen: U64): U64 = 46u64 + (nlen & 0xFFFFu64) + 28u64
+
+// The most zipWriteEnd writes for a comment of clen bytes.
+fun zipEndBound(clen: U64): U64 = 56u64 + 20u64 + 22u64 + (clen & 0xFFFFu64)
+
+// Whether name is a name the writer accepts: at most 65,535 bytes, UTF-8 if not ASCII, and
+// confined unless flags allows otherwise. 0, or the error code.
+fun nameRule(name: &Bytes, flags: U64): U64 {
+  if (name.len > 65535u64) { return ERR_ZIP_NAME }
+  if (hasHighBit(name, 0u64, name.len) && !utf8Valid(name, 0u64, name.len)) { return ERR_ZIP_NAME }
+  if ((flags & ZW_ALLOW_UNSAFE) == 0u64 && pathCheck(name, 0u64, name.len) != PATH_OK) { return ERR_ZIP_PATH }
+  0u64
+}
+
+// One entry (local header, then data) into dst[0..]: the bytes written, or an error. The
+// entry's fields go to info (the slots of zipread.clvr; I_LOCAL is `offset`, the entry's
+// position in the archive). ws: E_WS bytes (the encoder's workspace).
+fun zipWriteEntry(dst: &mut Bytes, src: &Bytes, name: &Bytes, level: U64, dos: U64, offset: U64, flags: U64,
+    info: &mut Bytes, ws: &mut Bytes): U64 {
+  if (info.len < ZIP_INFO_SIZE || level > MAX_LEVEL || offset > SIZE_LIMIT) { return perr(ERR_ARGUMENT) }
+  if (ws.len < E_WS) { return perr(ERR_WS_TOO_SMALL) }
+  val nr = nameRule(name, flags)
+  if (nr != 0u64) { return perr(nr) }
+  val n = src.len
+  if (n > SIZE_LIMIT) { return perr(ERR_TOO_LARGE) }
+  val nlen = name.len
+  if (nlen > 65535u64) { return perr(ERR_ZIP_NAME) }
+  val gp = if (hasHighBit(name, 0u64, nlen)) { GP_UTF8 } else { 0u64 }
+  val isDir = nlen > 0u64 && rd8(name, nlen - 1u64) == 47u64
+  if (isDir && n != 0u64) { return perr(ERR_ARGUMENT) }
+  var method = if (level == 0u64 || n == 0u64) { 0u64 } else { 8u64 }
+  val z64 = needs64(n) || (method == 8u64 && needs64(deflateBound(n)))
+  val xlen = if (z64) { 20u64 } else { 0u64 }
+  val hdr = 30u64 + nlen + xlen
+  if (hdr > dst.len) { return perr(ERR_DST_TOO_SMALL) }
+  val crc = crc32Update(0u32, src, 0u64, n).toU64()
+  var csize = n
+  if (method == 8u64) {
+    val e = deflateInto(dst, hdr, src, level, ws)
+    if (isError(e)) { return e }
+    if (e < hdr) { return perr(ERR_ARGUMENT) }
+    csize = e - hdr
+    if (csize >= n) { method = 0u64 }
+  }
+  if (method == 0u64) {
+    if (n > dst.len - hdr) { return perr(ERR_DST_TOO_SMALL) }
+    dst.sub(hdr, n).copyFrom(src)
+    csize = n
+  }
+  wr32(dst, 0u64, SIG_LOCAL)
+  wr16(dst, 4u64, if (z64) { 45u64 } else { 20u64 })
+  wr16(dst, 6u64, gp)
+  wr16(dst, 8u64, method)
+  wr16(dst, 10u64, dos & 0xFFFFu64)
+  wr16(dst, 12u64, (dos >> 16) & 0xFFFFu64)
+  wr32(dst, 14u64, crc)
+  wr32(dst, 18u64, if (z64) { SENT32 } else { csize })
+  wr32(dst, 22u64, if (z64) { SENT32 } else { n })
+  wr16(dst, 26u64, nlen)
+  wr16(dst, 28u64, xlen)
+  if (nlen <= dst.len - 30u64) { dst.sub(30u64, nlen).copyFrom(name) }
+  if (z64) {
+    val x = 30u64 + nlen
+    wr16(dst, x, 1u64)
+    wr16(dst, x +% 2u64, 16u64)
+    wr64(dst, x +% 4u64, n)
+    wr64(dst, x +% 12u64, csize)
+  }
+  wr64(info, I_NEXT, 0u64)
+  wr64(info, I_NAME_OFF, 30u64)
+  wr64(info, I_NAME_LEN, nlen)
+  wr64(info, I_METHOD, method)
+  wr64(info, I_FLAGS, gp)
+  wr64(info, I_CRC, crc)
+  wr64(info, I_CSIZE, csize)
+  wr64(info, I_USIZE, n)
+  wr64(info, I_LOCAL, offset)
+  wr64(info, I_DATA, offset +% hdr)
+  wr64(info, I_DOS, dos & 0xFFFFFFFFu64)
+  wr64(info, I_EXTATTR, if (isDir) { 0x41ED0010u64 } else { 0x81A40000u64 })
+  wr64(info, I_KIND, if (isDir) { 1u64 } else { 0u64 })
+  wr64(info, I_COMMENT_OFF, 0u64)
+  wr64(info, I_COMMENT_LEN, 0u64)
+  wr64(info, I_MADEBY, if (z64) { 0x032Du64 } else { 0x0314u64 })
+  hdr +% csize
+}
+
+// The central header of the entry info describes (as zipWriteEntry filled it, name its
+// name) into dst[0..]: the bytes written, or an error.
+fun zipWriteCentral(dst: &mut Bytes, name: &Bytes, info: &Bytes): U64 {
+  if (info.len < ZIP_INFO_SIZE) { return perr(ERR_ARGUMENT) }
+  val nlen = name.len
+  if (nlen > 65535u64 || nlen != rd64(info, I_NAME_LEN)) { return perr(ERR_ARGUMENT) }
+  val usize = rd64(info, I_USIZE)
+  val csize = rd64(info, I_CSIZE)
+  val loc = rd64(info, I_LOCAL)
+  val k = (if (needs64(usize)) { 1u64 } else { 0u64 }) + (if (needs64(csize)) { 1u64 } else { 0u64 }) +
+    (if (needs64(loc)) { 1u64 } else { 0u64 })
+  val xlen = if (k == 0u64) { 0u64 } else { 4u64 + 8u64 * k }
+  val size = 46u64 + nlen +% xlen
+  if (size > dst.len) { return perr(ERR_DST_TOO_SMALL) }
+  val ver = if (k == 0u64) { 20u64 } else { 45u64 }
+  val dos = rd64(info, I_DOS)
+  wr32(dst, 0u64, SIG_CENTRAL)
+  wr16(dst, 4u64, 0x0300u64 | ver)
+  wr16(dst, 6u64, ver)
+  wr16(dst, 8u64, rd64(info, I_FLAGS) & 0xFFFFu64)
+  wr16(dst, 10u64, rd64(info, I_METHOD) & 0xFFFFu64)
+  wr16(dst, 12u64, dos & 0xFFFFu64)
+  wr16(dst, 14u64, (dos >> 16) & 0xFFFFu64)
+  wr32(dst, 16u64, rd64(info, I_CRC) & 0xFFFFFFFFu64)
+  wr32(dst, 20u64, field32(csize))
+  wr32(dst, 24u64, field32(usize))
+  wr16(dst, 28u64, nlen)
+  wr16(dst, 30u64, xlen)
+  wr16(dst, 32u64, 0u64)
+  wr16(dst, 34u64, 0u64)
+  wr16(dst, 36u64, 0u64)
+  wr32(dst, 38u64, rd64(info, I_EXTATTR) & 0xFFFFFFFFu64)
+  wr32(dst, 42u64, field32(loc))
+  if (46u64 <= dst.len && nlen <= dst.len - 46u64) { dst.sub(46u64, nlen).copyFrom(name) }
+  if (k != 0u64) {
+    var x = 46u64 + nlen
+    wr16(dst, x, 1u64)
+    wr16(dst, x + 2u64, 8u64 * k)
+    x = x + 4u64
+    if (needs64(usize)) { wr64(dst, x, usize); x = x + 8u64 }
+    if (needs64(csize)) { wr64(dst, x, csize); x = x + 8u64 }
+    if (needs64(loc)) { wr64(dst, x, loc) }
+  }
+  size
+}
+
+// The end records for count entries whose central directory is cdSize bytes at cdOff, with
+// an archive comment, into dst[0..]: the bytes written, or an error. The zip64 end record and
+// its locator come first when the count, the size or the offset needs them.
+fun zipWriteEnd(dst: &mut Bytes, count: U64, cdOff: U64, cdSize: U64, comment: &Bytes): U64 {
+  val clen = comment.len
+  if (clen > 65535u64) { return perr(ERR_ZIP_NAME) }
+  if (cdOff > SIZE_LIMIT || cdSize > SIZE_LIMIT || count > SIZE_LIMIT) { return perr(ERR_ARGUMENT) }
+  val z64 = count >= SENT16 || needs64(cdOff) || needs64(cdSize)
+  val pre = if (z64) { 76u64 } else { 0u64 }
+  val size = pre + 22u64 + clen
+  if (size > dst.len) { return perr(ERR_DST_TOO_SMALL) }
+  if (z64) {
+    wr32(dst, 0u64, SIG_EOCD64)
+    wr64(dst, 4u64, 44u64)
+    wr16(dst, 12u64, 0x032Du64)
+    wr16(dst, 14u64, 45u64)
+    wr32(dst, 16u64, 0u64)
+    wr32(dst, 20u64, 0u64)
+    wr64(dst, 24u64, count)
+    wr64(dst, 32u64, count)
+    wr64(dst, 40u64, cdSize)
+    wr64(dst, 48u64, cdOff)
+    wr32(dst, 56u64, SIG_LOC64)
+    wr32(dst, 60u64, 0u64)
+    wr64(dst, 64u64, cdOff + cdSize)
+    wr32(dst, 72u64, 1u64)
+  }
+  val c16 = if (count >= SENT16) { SENT16 } else { count }
+  wr32(dst, pre, SIG_EOCD)
+  wr16(dst, pre + 4u64, 0u64)
+  wr16(dst, pre + 6u64, 0u64)
+  wr16(dst, pre + 8u64, c16)
+  wr16(dst, pre + 10u64, c16)
+  wr32(dst, pre + 12u64, field32(cdSize))
+  wr32(dst, pre + 16u64, field32(cdOff))
+  wr16(dst, pre + 20u64, clen)
+  if (pre + 22u64 <= dst.len && clen <= dst.len - pre - 22u64) { dst.sub(pre + 22u64, clen).copyFrom(comment) }
+  size
+}

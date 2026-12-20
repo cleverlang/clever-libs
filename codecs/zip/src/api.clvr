@@ -1,0 +1,135 @@
+package zip
+
+// The C ABI. Every export is @noabort(strict): it returns on every input, with a value or
+// an error result (clever_zip_is_error, clever_zip_error_code; the table is in README.md).
+// No export allocates: buffers and workspaces are the caller's.
+
+// ---------------------------------------------------------------- results and checksums
+
+@noabort(strict)
+export fun clever_zip_is_error(r: U64): Bool = isError(r)
+
+@noabort(strict)
+export fun clever_zip_error_code(r: U64): U64 = errorCode(r)
+
+@noabort(strict)
+export fun clever_zip_crc32(crc: U32, src: &Bytes): U32 = crc32Update(crc, src, 0u64, src.len)
+
+// 0 when name is confined (not empty, not absolute, no drive, NUL, '\' or ".." component),
+// else ERR_ZIP_PATH.
+@noabort(strict)
+export fun clever_zip_path_check(name: &Bytes): U64 = pathCheck(name, 0u64, name.len)
+
+// MS-DOS date << 16 | time of Unix seconds (UTC), clamped to 1980..2107.
+@noabort(strict)
+export fun clever_zip_dos_from_unix(secs: U64): U32 = dosFromUnix(secs).truncU32()
+
+@noabort(strict)
+export fun clever_zip_dos_pack(year: U32, month: U32, day: U32, hour: U32, minute: U32, second: U32): U32 =
+  dosPack(year.toU64(), month.toU64(), day.toU64(), hour.toU64(), minute.toU64(), second.toU64()).truncU32()
+
+// ---------------------------------------------------------------- reading
+//
+//   clever_zip_state_size()                      bytes of st (64)
+//   clever_zip_info_size()                       bytes of info (128: U64 LE slots, README.md)
+//   clever_zip_inflate_ws_size()                 bytes of ws for clever_zip_extract
+//   clever_zip_open(src, st)                     entry count, or an error
+//   clever_zip_first(st)                         the first central header's position
+//   clever_zip_next(src, st, pos, flags, info)   the next header's position, or an error
+//   clever_zip_extract(dst, src, info, ws)       the entry's size, or an error
+
+@noabort(strict)
+export fun clever_zip_state_size(): U64 = ZIP_STATE_SIZE
+
+@noabort(strict)
+export fun clever_zip_info_size(): U64 = ZIP_INFO_SIZE
+
+@noabort(strict)
+export fun clever_zip_inflate_ws_size(): U64 = INF_WS
+
+@noabort(strict)
+export fun clever_zip_open(src: &Bytes, st: &mut Bytes): U64 = zipOpen(src, st)
+
+@noabort(strict)
+export fun clever_zip_first(st: &Bytes): U64 = rd64(st, Z_CD_OFF)
+
+@noabort(strict)
+export fun clever_zip_next(src: &Bytes, st: &Bytes, pos: U64, flags: U32, info: &mut Bytes): U64 =
+  zipNext(src, st, pos, flags.toU64(), info)
+
+@noabort(strict)
+export fun clever_zip_extract(dst: &mut Bytes, src: &Bytes, info: &Bytes, ws: &mut Bytes): U64 =
+  zipExtract(dst, src, info, ws)
+
+// ---------------------------------------------------------------- writing
+//
+//   clever_zip_deflate_ws_size()                 bytes of ws for the writers
+//   clever_zip_entry_bound(n, name_len)          the most an entry of n bytes takes
+//   clever_zip_central_bound(name_len)           the most a central header takes
+//   clever_zip_end_bound(comment_len)            the most the end records take
+//   clever_zip_write_entry(dst, src, name, level, dos, offset, flags, info, ws)
+//   clever_zip_write_central(dst, name, info)
+//   clever_zip_write_end(dst, count, cd_offset, cd_size, comment)
+
+@noabort(strict)
+export fun clever_zip_deflate_ws_size(): U64 = E_WS
+
+@noabort(strict)
+export fun clever_zip_entry_bound(n: U64, name_len: U64): U64 = zipEntryBound(n, name_len)
+
+@noabort(strict)
+export fun clever_zip_central_bound(name_len: U64): U64 = zipCentralBound(name_len)
+
+@noabort(strict)
+export fun clever_zip_end_bound(comment_len: U64): U64 = zipEndBound(comment_len)
+
+@noabort(strict)
+export fun clever_zip_write_entry(dst: &mut Bytes, src: &Bytes, name: &Bytes, level: U32, dos: U32, offset: U64,
+    flags: U32, info: &mut Bytes, ws: &mut Bytes): U64 =
+  zipWriteEntry(dst, src, name, level.toU64(), dos.toU64(), offset, flags.toU64(), info, ws)
+
+@noabort(strict)
+export fun clever_zip_write_central(dst: &mut Bytes, name: &Bytes, info: &Bytes): U64 = zipWriteCentral(dst, name, info)
+
+@noabort(strict)
+export fun clever_zip_write_end(dst: &mut Bytes, count: U64, cd_offset: U64, cd_size: U64, comment: &Bytes): U64 =
+  zipWriteEnd(dst, count, cd_offset, cd_size, comment)
+
+// ---------------------------------------------------------------- gzip
+//
+//   clever_gzip_bound(n, name_len, comment_len)  the most a member takes
+//   clever_gzip_compress(dst, src, level, mtime, name, comment, flags, ws)
+//                                                one member (flags: 1 FHCRC | os << 8)
+//   clever_gzip_isize(src)                       the last member's ISIZE (a size hint)
+//   clever_gunzip(dst, src, ws)                  every member, concatenated
+
+@noabort(strict)
+export fun clever_gzip_bound(n: U64, name_len: U64, comment_len: U64): U64 = gzipBound(n, name_len, comment_len)
+
+@noabort(strict)
+export fun clever_gzip_compress(dst: &mut Bytes, src: &Bytes, level: U32, mtime: U32, name: &Bytes, comment: &Bytes,
+    flags: U32, ws: &mut Bytes): U64 =
+  gzipWrite(dst, src, level.toU64(), mtime.toU64(), name, comment, flags.toU64(), ws)
+
+@noabort(strict)
+export fun clever_gzip_isize(src: &Bytes): U64 = gzipIsize(src)
+
+@noabort(strict)
+export fun clever_gunzip(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 = gunzip(dst, src, ws)
+
+// ---------------------------------------------------------------- raw DEFLATE
+//
+// For callers with their own container: raw DEFLATE (RFC 1951) both ways.
+
+@noabort(strict)
+export fun clever_zip_deflate_bound(n: U64): U64 = deflateBound(n)
+
+@noabort(strict)
+export fun clever_zip_deflate(dst: &mut Bytes, src: &Bytes, level: U32, ws: &mut Bytes): U64 =
+  deflateInto(dst, 0u64, src, level.toU64(), ws)
+
+@noabort(strict)
+export fun clever_zip_inflate(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 {
+  if (ws.len < INF_WS) { return perr(ERR_WS_TOO_SMALL) }
+  inflateRaw(dst, src, 0u64, src.len, ws)
+}

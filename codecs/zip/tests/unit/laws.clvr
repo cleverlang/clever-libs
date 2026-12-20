@@ -1,0 +1,8 @@
+package ziptest
+
+import zip.*
+
+fun utf8Agrees(b: &Bytes): Bool = utf8Valid(b, 0u64, b.len) == b.isUtf8()
+
+// the reader's UTF-8 check (zip's utf8Valid) is the prelude's validator
+law utf8_ref(b: Bytes): utf8Agrees(b)

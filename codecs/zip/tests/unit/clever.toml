@@ -1,0 +1,5 @@
+[package]
+name = "ziptest"
+
+[deps]
+zip = { path = "../.." }

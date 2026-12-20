@@ -1,0 +1,294 @@
+package zip
+
+// Zip reading (PKWARE APPNOTE 6.3.10): the end of central directory record (and its zip64
+// record), then the central directory one header at a time, each checked against its local
+// header, then one entry's data, inflated (or copied) and checked against its CRC-32 and
+// size. One shot per entry: an entry's whole data in, its whole output to one buffer.
+//
+//   st: ZIP_STATE_SIZE bytes (zipOpen fills it), info: ZIP_INFO_SIZE bytes (U64 slots, below)
+//
+//   val count = zipOpen(src, st)                 // the entry count, or an error
+//   var pos = rd64(st, Z_CD_OFF)
+//   for each of count:  pos = zipNext(src, st, pos, flags, info)  // an error, or the next header
+//                       zipExtract(dst, src, info, ws)            // usize bytes, or an error
+//
+// Strict: the end record must end the data exactly (its comment reaching the last byte),
+// the central directory must end where the end record (or the zip64 one) starts, one disk
+// only, no encryption, methods 0 and 8, the local header's method, name and (without a data
+// descriptor) CRC and sizes equal to the central header's, a data descriptor equal to it,
+// data inside the area before the central directory, names confined (fields.clvr) unless
+// flags has Z_ALLOW_UNSAFE, names UTF-8 when the UTF-8 flag (bit 11) is set, a stored
+// entry's two sizes equal, a deflate stream ending at its compressed size exactly.
+
+// state slots (U64 at these offsets)
+const Z_COUNT: U64 = 0u64           // entries
+const Z_CD_OFF: U64 = 8u64          // the first central header
+const Z_CD_END: U64 = 16u64         // the end of the central directory
+const Z_COMMENT_OFF: U64 = 24u64    // the archive comment
+const Z_COMMENT_LEN: U64 = 32u64
+const Z_ZIP64: U64 = 40u64          // 1 when the zip64 end record was used
+const ZIP_STATE_SIZE: U64 = 64u64
+
+// entry info slots (U64 at these offsets)
+const I_NEXT: U64 = 0u64            // the next central header
+const I_NAME_OFF: U64 = 8u64        // the name (in the central header)
+const I_NAME_LEN: U64 = 16u64
+const I_METHOD: U64 = 24u64         // 0 stored, 8 deflate
+const I_FLAGS: U64 = 32u64          // general purpose bits
+const I_CRC: U64 = 40u64
+const I_CSIZE: U64 = 48u64
+const I_USIZE: U64 = 56u64
+const I_LOCAL: U64 = 64u64          // the local header
+const I_DATA: U64 = 72u64           // the entry's dpos
+const I_DOS: U64 = 80u64            // date << 16 | time (MS-DOS)
+const I_EXTATTR: U64 = 88u64        // external attributes
+const I_KIND: U64 = 96u64           // 0 file, 1 directory, 2 symbolic link (Unix mode)
+const I_COMMENT_OFF: U64 = 104u64   // the entry comment
+const I_COMMENT_LEN: U64 = 112u64
+const I_MADEBY: U64 = 120u64        // version made by (host << 8 | version)
+const ZIP_INFO_SIZE: U64 = 128u64
+
+const Z_ALLOW_UNSAFE: U64 = 1u64    // flags: skip the path rule (the caller confines names itself)
+
+const SIG_LOCAL: U64 = 0x04034b50u64
+const SIG_CENTRAL: U64 = 0x02014b50u64
+const SIG_EOCD: U64 = 0x06054b50u64
+const SIG_EOCD64: U64 = 0x06064b50u64
+const SIG_LOC64: U64 = 0x07064b50u64
+const SIG_DESC: U64 = 0x08074b50u64
+
+const GP_ENCRYPTED: U64 = 0x41u64   // bit 0 (encrypted), bit 6 (strong encryption)
+const GP_DESCRIPTOR: U64 = 8u64     // bit 3: CRC and sizes in a dpos descriptor after the dpos
+const GP_UTF8: U64 = 0x800u64       // bit 11: name and comment are UTF-8
+
+inline fun stRd(st: &Bytes, slot: U64): U64 = rd64(st, slot)
+
+// The end of central directory record: the entry count, or an error. Fills st.
+fun zipOpen(src: &Bytes, st: &mut Bytes): U64 {
+  if (st.len < ZIP_STATE_SIZE) { return perr(ERR_ARGUMENT) }
+  val n = src.len
+  if (n > SIZE_LIMIT) { return perr(ERR_TOO_LARGE) }
+  if (n < 22u64) { return perr(ERR_ZIP_NO_EOCD) }
+  // the last record whose comment reaches the end exactly
+  val lo = if (n - 22u64 > 65535u64) { n - 22u64 - 65535u64 } else { 0u64 }
+  var e = n - 22u64
+  var found = false
+  for (it in 0u64 until 65536u64) {
+    if (rd32(src, e) == SIG_EOCD && e +% 22u64 +% rd16(src, e +% 20u64) == n) { found = true; break }
+    if (e <= lo) { break }
+    e = e - 1u64
+  }
+  if (!found) { return perr(ERR_ZIP_NO_EOCD) }
+  var disk = rd16(src, e +% 4u64)
+  var cdDisk = rd16(src, e +% 6u64)
+  var onDisk = rd16(src, e +% 8u64)
+  var count = rd16(src, e +% 10u64)
+  var cdSize = rd32(src, e +% 12u64)
+  var cdOff = rd32(src, e +% 16u64)
+  var limit = e
+  var z64 = 0u64
+  // the zip64 locator just before the record
+  if (e >= 20u64 && rd32(src, e - 20u64) == SIG_LOC64) {
+    val l = e - 20u64
+    if (rd32(src, l + 4u64) != 0u64 || rd32(src, l + 16u64) > 1u64) { return perr(ERR_ZIP_EOCD) }
+    val r = rd64(src, l + 8u64)
+    if (r > l || l - r < 56u64 || rd32(src, r) != SIG_EOCD64) { return perr(ERR_ZIP_EOCD) }
+    val rs = rd64(src, r + 4u64)
+    if (rs < 44u64 || rs > l - r - 12u64) { return perr(ERR_ZIP_EOCD) }
+    disk = rd32(src, r + 16u64)
+    cdDisk = rd32(src, r + 20u64)
+    onDisk = rd64(src, r + 24u64)
+    count = rd64(src, r + 32u64)
+    cdSize = rd64(src, r + 40u64)
+    cdOff = rd64(src, r + 48u64)
+    limit = r
+    z64 = 1u64
+  }
+  if (disk != 0u64 || cdDisk != 0u64 || onDisk != count) { return perr(ERR_ZIP_EOCD) }
+  if (cdOff > limit || cdSize != limit - cdOff) { return perr(ERR_ZIP_EOCD) }
+  if (count > cdSize / 46u64) { return perr(ERR_ZIP_COUNT) }
+  wr64(st, Z_COUNT, count)
+  wr64(st, Z_CD_OFF, cdOff)
+  wr64(st, Z_CD_END, limit)
+  wr64(st, Z_COMMENT_OFF, e +% 22u64)
+  wr64(st, Z_COMMENT_LEN, rd16(src, e +% 20u64))
+  wr64(st, Z_ZIP64, z64)
+  count
+}
+
+// The zip64 extended information field in src[x, x + xlen): the values of the fields whose
+// 32-bit value is the sentinel, in APPNOTE order (uncompressed size, compressed size, local
+// header offset, disk). Results: (usize, csize, loc, ok).
+fun zip64Fields(src: &Bytes, x: U64, xlen: U64, usize0: U64, csize0: U64, loc0: U64, disk0: U64): (U64, U64, U64, Bool) {
+  var usize = usize0
+  var csize = csize0
+  var loc = loc0
+  if (x > src.len || xlen > src.len - x) { return (0u64, 0u64, 0u64, false) }
+  var p = x
+  val end = x + xlen
+  var seen = false
+  var ok = true
+  for (it in 0u64 until xlen / 4u64 + 1u64) {
+    if (p >= end) { break }
+    if (end - p < 4u64) { ok = false; break }
+    val id = rd16(src, p)
+    val sz = rd16(src, p + 2u64)
+    if (sz > end - p - 4u64) { ok = false; break }
+    if (id == 1u64 && !seen) {
+      seen = true
+      var q = p +% 4u64
+      var rem = sz
+      if (usize0 == SENT32) { if (rem < 8u64) { ok = false } else { usize = rd64(src, q); q = q +% 8u64; rem = rem - 8u64 } }
+      if (ok && csize0 == SENT32) { if (rem < 8u64) { ok = false } else { csize = rd64(src, q); q = q +% 8u64; rem = rem - 8u64 } }
+      if (ok && loc0 == SENT32) { if (rem < 8u64) { ok = false } else { loc = rd64(src, q); q = q +% 8u64; rem = rem - 8u64 } }
+      if (ok && disk0 == SENT16) { if (rem < 4u64) { ok = false } }
+    }
+    p = p + 4u64 + sz
+  }
+  if (!ok) { return (0u64, 0u64, 0u64, false) }
+  // a sentinel without its zip64 value
+  if ((usize0 == SENT32 || csize0 == SENT32 || loc0 == SENT32) && !seen) { return (0u64, 0u64, 0u64, false) }
+  (usize, csize, loc, true)
+}
+
+// Whether the n bytes at a and b agree.
+fun sameBytes(src: &Bytes, a: U64, b: U64, n: U64): Bool {
+  if (a > src.len || n > src.len - a || b > src.len || n > src.len - b) { return false }
+  var i = 0u64
+  while (i <= n && n - i >= 8u64) decreases (n - i) {
+    if (rd64(src, a + i) != rd64(src, b + i)) { return false }
+    i = i + 8u64
+  }
+  for (j in 0u64 until 8u64) {
+    if (i >= n) { break }
+    if (rd8(src, a + i) != rd8(src, b + i)) { return false }
+    i = i + 1u64
+  }
+  true
+}
+
+// The local header at loc for an entry with these central fields: the data offset, or an
+// error. `limit` is the start of the central directory: the header and data lie before it.
+fun checkLocal(src: &Bytes, loc: U64, limit: U64, gp: U64, method: U64, crc: U64, csize: U64, usize: U64,
+    nameOff: U64, nlen: U64): U64 {
+  if (limit > src.len || loc > limit || limit - loc < 30u64) { return perr(ERR_ZIP_LOCAL) }
+  if (rd32(src, loc) != SIG_LOCAL) { return perr(ERR_ZIP_LOCAL) }
+  val lgp = rd16(src, loc + 6u64)
+  if (rd16(src, loc + 8u64) != method || (lgp & GP_DESCRIPTOR) != (gp & GP_DESCRIPTOR)) { return perr(ERR_ZIP_LOCAL) }
+  val lnlen = rd16(src, loc + 26u64) & 0xFFFFu64
+  val lxlen = rd16(src, loc + 28u64) & 0xFFFFu64
+  if (lnlen != nlen || limit - loc - 30u64 < lnlen + lxlen) { return perr(ERR_ZIP_LOCAL) }
+  if (!sameBytes(src, loc + 30u64, nameOff, nlen)) { return perr(ERR_ZIP_LOCAL) }
+  val dpos = loc + 30u64 + lnlen + lxlen
+  if (csize > limit - dpos) { return perr(ERR_ZIP_LOCAL) }
+  if ((gp & GP_DESCRIPTOR) == 0u64) {
+    if (rd32(src, loc + 14u64) != crc) { return perr(ERR_ZIP_LOCAL) }
+    val lcs = rd32(src, loc + 18u64)
+    val lus = rd32(src, loc + 22u64)
+    if (lcs == SENT32 || lus == SENT32) {
+      val (u, c, _l, ok) = zip64Fields(src, loc + 30u64 + lnlen, lxlen, lus, lcs, 0u64, 0u64)
+      if (!ok || u != usize || c != csize) { return perr(ERR_ZIP_LOCAL) }
+    } else if (lcs != csize || lus != usize) { return perr(ERR_ZIP_LOCAL) }
+  } else {
+    // the data descriptor: an optional signature, the CRC, then 4- or 8-byte sizes
+    val d0 = dpos + csize
+    var ok = false
+    for (k in 0u64 until 2u64) {
+      val d = if (k == 0u64) { d0 +% 4u64 } else { d0 }
+      val sigOk = k == 1u64 || rd32(src, d0) == SIG_DESC
+      if (!ok && sigOk && d <= limit && limit - d >= 12u64 && rd32(src, d) == crc) {
+        if (rd32(src, d + 4u64) == csize && rd32(src, d + 8u64) == usize) { ok = true }
+        else if (limit - d >= 20u64 && rd64(src, d + 4u64) == csize && rd64(src, d + 12u64) == usize) { ok = true }
+      }
+    }
+    if (!ok) { return perr(ERR_ZIP_DESCRIPTOR) }
+  }
+  dpos
+}
+
+// The central header at pos into info: the next header's position, or an error.
+fun zipNext(src: &Bytes, st: &Bytes, pos: U64, flags: U64, info: &mut Bytes): U64 {
+  if (info.len < ZIP_INFO_SIZE || st.len < ZIP_STATE_SIZE) { return perr(ERR_ARGUMENT) }
+  val cdOff = stRd(st, Z_CD_OFF)
+  val cdEnd = stRd(st, Z_CD_END)
+  if (cdEnd > src.len || cdOff > cdEnd || pos < cdOff || pos > cdEnd || cdEnd - pos < 46u64) { return perr(ERR_ZIP_CDIR) }
+  if (rd32(src, pos) != SIG_CENTRAL) { return perr(ERR_ZIP_CDIR) }
+  val madeBy = rd16(src, pos + 4u64)
+  val need = rd16(src, pos + 6u64) & 255u64
+  val gp = rd16(src, pos + 8u64)
+  val method = rd16(src, pos + 10u64)
+  val dos = (rd16(src, pos + 14u64) << 16) | rd16(src, pos + 12u64)
+  val crc = rd32(src, pos + 16u64)
+  val csize0 = rd32(src, pos + 20u64)
+  val usize0 = rd32(src, pos + 24u64)
+  val nlen = rd16(src, pos + 28u64) & 0xFFFFu64
+  val xlen = rd16(src, pos + 30u64) & 0xFFFFu64
+  val clen = rd16(src, pos + 32u64) & 0xFFFFu64
+  val disk0 = rd16(src, pos + 34u64)
+  val extAttr = rd32(src, pos + 38u64)
+  val loc0 = rd32(src, pos + 42u64)
+  if (nlen + xlen + clen > cdEnd - pos - 46u64) { return perr(ERR_ZIP_CDIR) }
+  val nameOff = pos + 46u64
+  val (usize, csize, loc, ok) = zip64Fields(src, nameOff +% nlen, xlen, usize0, csize0, loc0, disk0)
+  if (!ok) { return perr(ERR_ZIP_EXTRA) }
+  if (disk0 != 0u64) { return perr(ERR_ZIP_EOCD) }
+  if (need > 63u64) { return perr(ERR_ZIP_VERSION) }
+  if ((gp & GP_ENCRYPTED) != 0u64) { return perr(ERR_ZIP_ENCRYPTED) }
+  if (method != 0u64 && method != 8u64) { return perr(ERR_ZIP_METHOD) }
+  if (method == 0u64 && csize != usize) { return perr(ERR_ZIP_SIZE) }
+  if (usize > SIZE_LIMIT) { return perr(ERR_TOO_LARGE) }
+  if ((flags & Z_ALLOW_UNSAFE) == 0u64 && pathCheck(src, nameOff, nlen) != PATH_OK) { return perr(ERR_ZIP_PATH) }
+  if ((gp & GP_UTF8) != 0u64 && !utf8Valid(src, nameOff, nlen)) { return perr(ERR_ZIP_NAME) }
+  val isDir = nlen > 0u64 && rd8(src, nameOff +% nlen -% 1u64) == 47u64
+  val unixMode = if ((madeBy >> 8) == 3u64) { (extAttr >> 16) & 0xF000u64 } else { 0u64 }
+  val kind = if (isDir) { 1u64 } else if (unixMode == 0xA000u64) { 2u64 } else { 0u64 }
+  if (isDir && usize != 0u64) { return perr(ERR_ZIP_SIZE) }
+  val dpos = checkLocal(src, loc, cdOff, gp, method, crc, csize, usize, nameOff, nlen)
+  if (isError(dpos)) { return dpos }
+  val next = pos +% 46u64 +% nlen +% xlen +% clen
+  wr64(info, I_NEXT, next)
+  wr64(info, I_NAME_OFF, nameOff)
+  wr64(info, I_NAME_LEN, nlen)
+  wr64(info, I_METHOD, method)
+  wr64(info, I_FLAGS, gp)
+  wr64(info, I_CRC, crc)
+  wr64(info, I_CSIZE, csize)
+  wr64(info, I_USIZE, usize)
+  wr64(info, I_LOCAL, loc)
+  wr64(info, I_DATA, dpos)
+  wr64(info, I_DOS, dos)
+  wr64(info, I_EXTATTR, extAttr)
+  wr64(info, I_KIND, kind)
+  wr64(info, I_COMMENT_OFF, nameOff +% nlen +% xlen)
+  wr64(info, I_COMMENT_LEN, clen)
+  wr64(info, I_MADEBY, madeBy)
+  next
+}
+
+// The entry info describes into dst (at least its uncompressed size; room past it lets the
+// inflater's fast loop run to the end): the uncompressed size, or an error. ws:
+// INF_WS bytes.
+fun zipExtract(dst: &mut Bytes, src: &Bytes, info: &Bytes, ws: &mut Bytes): U64 {
+  if (info.len < ZIP_INFO_SIZE) { return perr(ERR_ARGUMENT) }
+  if (ws.len < INF_WS) { return perr(ERR_WS_TOO_SMALL) }
+  val method = rd64(info, I_METHOD)
+  val dpos = rd64(info, I_DATA)
+  val csize = rd64(info, I_CSIZE)
+  val usize = rd64(info, I_USIZE)
+  val crc = rd64(info, I_CRC)
+  if (dpos > src.len || csize > src.len - dpos) { return perr(ERR_ARGUMENT) }
+  if (usize > dst.len) { return perr(ERR_DST_TOO_SMALL) }
+  if (method == 0u64) {
+    if (csize != usize) { return perr(ERR_ZIP_SIZE) }
+    dst.sub(0u64, usize).copyFrom(src.sub(dpos, usize))
+  } else if (method == 8u64) {
+    val n = inflateBlocks(dst, src, dpos, dpos + csize, ws, 32768u64)
+    if (isError(n)) {
+      if (errorCode(n) == ERR_DST_TOO_SMALL) { return perr(ERR_ZIP_SIZE) }
+      return n
+    }
+    if (n != usize || inflateEnd(ws) != dpos + csize) { return perr(ERR_ZIP_SIZE) }
+  } else { return perr(ERR_ZIP_METHOD) }
+  if (crc32Update(0u32, dst, 0u64, usize).toU64() != crc) { return perr(ERR_ZIP_CRC) }
+  usize
+}
