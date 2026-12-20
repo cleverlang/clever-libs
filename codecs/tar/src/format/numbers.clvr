@@ -1,0 +1,365 @@
+package tar
+
+// Tar numeric field parsers & formatters:
+// - SWAR fast path for 8-byte and 12-byte POSIX/USTAR octal fields
+// - General octal parser (leading spaces, trailing spaces/NULs, strict garbage rejection)
+// - GNU base-256 binary numeric extension (positive & negative two's complement)
+// - Strict decimal parser & formatter for PAX records
+// - Octal encoder for tar writer
+
+// SWAR check: all 8 bytes in w are ASCII octal digits '0'..'7' (0x30..0x37).
+// Exact iff (w & 0xF8F8_F8F8_F8F8_F8F8) == 0x3030_3030_3030_3030.
+inline fun isOctal8(w: U64): Bool =
+  (w & 0xF8F8_F8F8_F8F8_F8F8u64) == 0x3030_3030_3030_3030u64
+
+// Decode 8 little-endian ASCII octal digits (byte 0 = MSB, byte 7 = LSB) into a 24-bit U64.
+// Proved bit-exact against scalar Horner evaluation in src/laws.clvr and TarProofs.Numbers.
+inline fun decodeOctal8(w: U64): U64 {
+  val d = w & 0x0707_0707_0707_0707u64
+  val d0 = d & 0x0007_0007_0007_0007u64
+  val d1 = (d >> 8) & 0x0007_0007_0007_0007u64
+  val p = (d0 << 3) | d1
+  val q0 = p & 0x0000_003F_0000_003Fu64
+  val q1 = (p >> 16) & 0x0000_003F_0000_003Fu64
+  val q = (q0 << 6) | q1
+  ((q & 0x0FFFu64) << 12) | (q >> 32)
+}
+
+// Fast path for 12-byte fields (size, mtime): 11 octal digits + NUL/SP.
+// Falls back to parseTarFieldGeneral for spaces, short numbers, or base-256.
+fun parseTarField12(buf: &Bytes, off: U64, allowNeg: Bool): U64 {
+  if (off > buf.len || buf.len - off < 12u64) { return err(E_BAD_NUMBER) }
+  val w0 = ld64(buf, off)
+  val w1 = ld32(buf, off +% 8u64)
+  val b11 = (w1 >> 24).truncU8()
+  if (isOctal8(w0) && ((w1 & 0x00F8_F8F8u32) == 0x0030_3030u32) && (b11 == 0u8 || b11 == 32u8)) {
+    val hi = decodeOctal8(w0)
+    val d8 = (w1 & 7u32).toU64()
+    val d9 = ((w1 >> 8) & 7u32).toU64()
+    val d10 = ((w1 >> 16) & 7u32).toU64()
+    return (hi << 9) | (d8 << 6) | (d9 << 3) | d10
+  }
+  parseTarFieldGeneral(buf, off, 12u64, allowNeg, false)
+}
+
+// Fast path for 8-byte fields (mode, uid, gid, devmajor, devminor, chksum).
+fun parseTarField8(buf: &Bytes, off: U64, allowNeg: Bool, requireDigit: Bool): U64 {
+  if (off > buf.len || buf.len - off < 8u64) { return err(E_BAD_NUMBER) }
+  val w = ld64(buf, off)
+  val b7 = (w >> 56).truncU8()
+  val b6 = ((w >> 48) & 0xFFu64).truncU8()
+  // Common USTAR format: 7 octal digits + NUL/SP
+  if (((w & 0x00F8_F8F8_F8F8_F8F8u64) == 0x0030_3030_3030_3030u64) && (b7 == 0u8 || b7 == 32u8)) {
+    val w7 = (w & 0x00FF_FFFF_FFFF_FFFFu64) | 0x3000_0000_0000_0000u64
+    return decodeOctal8(w7) >> 3
+  }
+  // Common chksum format: 6 octal digits + NUL + SP (or SP/NUL)
+  if (((w & 0x0000_F8F8_F8F8_F8F8u64) == 0x0000_3030_3030_3030u64)
+      && (b6 == 0u8 || b6 == 32u8) && (b7 == 0u8 || b7 == 32u8)) {
+    val w6 = (w & 0x0000_FFFF_FFFF_FFFFu64) | 0x3030_0000_0000_0000u64
+    return decodeOctal8(w6) >> 6
+  }
+  parseTarFieldGeneral(buf, off, 8u64, allowNeg, requireDigit)
+}
+
+// General tar numeric field parser: supports octal and GNU base-256 binary encoding.
+// requireDigit=true is used for chksum (rejects all-NUL/space and rejects base-256).
+fun parseTarFieldGeneral(buf: &Bytes, off: U64, len: U64, allowNeg: Bool, requireDigit: Bool): U64 {
+  if (len == 0u64 || off > buf.len || buf.len - off < len) { return err(E_BAD_NUMBER) }
+  val first = at(buf, off)
+
+  // GNU base-256 binary encoding (high bit 0x80 set)
+  if ((first & 0x80u8) != 0u8) {
+    // Checksum field must strictly be ASCII octal (anti-forgery)
+    if (requireDigit) { return err(E_BAD_NUMBER) }
+    val isNeg = (first & 0x40u8) != 0u8
+    if (isNeg && !allowNeg) { return err(E_BAD_NUMBER) }
+    if (!isNeg) {
+      // Positive base-256: top bits beyond 63 bits must be 0
+      var acc = (first & 0x7Fu8).toU64()
+      for (i in 1u64 until len) {
+        if ((acc >> 56) != 0u64) { return err(E_BAD_NUMBER) }
+        acc = (acc << 8) | at(buf, off +% i).toU64()
+      }
+      if (acc >= 0x8000_0000_0000_0000u64) { return err(E_BAD_NUMBER) }
+      return acc
+    } else {
+      // Negative base-256 two's complement: sign-extend from 0xFF
+      var acc: U64 = 0xFFFF_FFFF_FFFF_FF00u64 | first.toU64()
+      for (i in 1u64 until len) {
+        // Check no signed underflow before shifting left by 8: top 9 bits must all be 1
+        if ((acc >> 55) != 0x1FFu64) { return err(E_BAD_NUMBER) }
+        acc = (acc << 8) | at(buf, off +% i).toU64()
+      }
+      return acc
+    }
+  }
+
+  // ASCII octal field: optional leading spaces, then octal digits, then trailing NUL/spaces
+  var i = 0u64
+  for (k in 0u64 until len) {
+    if (at(buf, off +% k) != 32u8) { break }
+    i = k +% 1u64
+  }
+  // All-zero / all-space field: valid 0 for non-checksum fields, error for checksum
+  if (i == len || at(buf, off +% i) == 0u8) {
+    if (requireDigit) { return err(E_BAD_NUMBER) }
+    // Ensure remaining bytes are NUL or space (reject garbage after leading NUL)
+    while (i < len) decreases (len - i) {
+      val c = at(buf, off +% i)
+      if (c != 0u8 && c != 32u8) { return err(E_BAD_NUMBER) }
+      i = i + 1u64
+    }
+    return 0u64
+  }
+
+  var acc = 0u64
+  var digits = 0u64
+  while (i < len) decreases (len - i) {
+    val c = at(buf, off +% i)
+    if (c == 0u8 || c == 32u8) { break }
+    if ((c & 0xF8u8) != 0x30u8) { return err(E_BAD_NUMBER) }
+    // Guard against overflow past 2^63 - 1
+    if (acc >= 0x1000_0000_0000_0000u64) { return err(E_BAD_NUMBER) }
+    acc = (acc << 3) | (c & 7u8).toU64()
+    digits = digits +% 1u64
+    i = i + 1u64
+  }
+  if (digits == 0u64) { return err(E_BAD_NUMBER) }
+
+  // After digits, only NUL or space padding is allowed
+  var sawNul = false
+  while (i < len) decreases (len - i) {
+    val c = at(buf, off +% i)
+    if (c == 0u8) {
+      sawNul = true
+    } else if (c == 32u8) {
+      // space padding ok
+    } else {
+      if (!sawNul) { return err(E_BAD_NUMBER) }
+      return err(E_BAD_NUMBER)
+    }
+    i = i + 1u64
+  }
+  acc
+}
+
+// Strict unsigned decimal integer parser for PAX size/uid/gid/record-length.
+// Rejects empty, non-digits, or overflow >= 2^63.
+const DEC_GUARD: U64 = 922337203685477580u64 // (2^63 - 1) / 10
+
+fun parseDecU64(buf: &Bytes, off: U64, end: U64): U64 {
+  if (off >= end || end > buf.len) { return err(E_BAD_PAX_VALUE) }
+  var acc = 0u64
+  for (i in off until end) {
+    val d = at(buf, i) -% 48u8
+    if (d > 9u8) { return err(E_BAD_PAX_VALUE) }
+    if (acc > DEC_GUARD) { return err(E_BAD_PAX_VALUE) }
+    if (acc == DEC_GUARD && d > 7u8) { return err(E_BAD_PAX_VALUE) }
+    acc = acc *% 10u64 +% d.toU64()
+  }
+  acc
+}
+
+// Parse a signed-capable 8-byte tar field into out[slot]; returns 0 on success or err(E_BAD_NUMBER).
+// Avoids any collision between negative two's-complement values (e.g. -1..-255) and error codes!
+fun parseTarField8Into(buf: &Bytes, off: U64, out: &mut Array<U64, 4>, slot: U64): U64 {
+  if (off > buf.len || buf.len - off < 8u64 || slot >= 4u64) { return err(E_BAD_NUMBER) }
+  val w = ld64(buf, off)
+  val b7 = (w >> 56).truncU8()
+  val b6 = ((w >> 48) & 0xFFu64).truncU8()
+  if (((w & 0x00F8_F8F8_F8F8_F8F8u64) == 0x0030_3030_3030_3030u64) && (b7 == 0u8 || b7 == 32u8)) {
+    val w7 = (w & 0x00FF_FFFF_FFFF_FFFFu64) | 0x3000_0000_0000_0000u64
+    out[slot] = decodeOctal8(w7) >> 3
+    return 0u64
+  }
+  if (((w & 0x0000_F8F8_F8F8_F8F8u64) == 0x0000_3030_3030_3030u64)
+      && (b6 == 0u8 || b6 == 32u8) && (b7 == 0u8 || b7 == 32u8)) {
+    val w6 = (w & 0x0000_FFFF_FFFF_FFFFu64) | 0x3030_0000_0000_0000u64
+    out[slot] = decodeOctal8(w6) >> 6
+    return 0u64
+  }
+  parseTarFieldGeneralInto(buf, off, 8u64, true, false, out, slot)
+}
+
+// Parse a signed-capable 12-byte tar field (e.g. mtime) into out[slot]; returns 0 or err(E_BAD_NUMBER).
+fun parseTarField12Into(buf: &Bytes, off: U64, out: &mut Array<U64, 4>, slot: U64): U64 {
+  if (off > buf.len || buf.len - off < 12u64 || slot >= 4u64) { return err(E_BAD_NUMBER) }
+  val w0 = ld64(buf, off)
+  val w1 = ld32(buf, off +% 8u64)
+  val b11 = (w1 >> 24).truncU8()
+  if (isOctal8(w0) && ((w1 & 0x00F8_F8F8u32) == 0x0030_3030u32) && (b11 == 0u8 || b11 == 32u8)) {
+    val hi = decodeOctal8(w0)
+    val d8 = (w1 & 7u32).toU64()
+    val d9 = ((w1 >> 8) & 7u32).toU64()
+    val d10 = ((w1 >> 16) & 7u32).toU64()
+    out[slot] = (hi << 9) | (d8 << 6) | (d9 << 3) | d10
+    return 0u64
+  }
+  parseTarFieldGeneralInto(buf, off, 12u64, true, false, out, slot)
+}
+
+fun parseTarFieldGeneralInto(
+  buf: &Bytes, off: U64, len: U64, allowNeg: Bool, requireDigit: Bool,
+  out: &mut Array<U64, 4>, slot: U64
+): U64 {
+  if (len == 0u64 || off > buf.len || buf.len - off < len || slot >= 4u64) { return err(E_BAD_NUMBER) }
+  val first = at(buf, off)
+  if ((first & 0x80u8) != 0u8 && (first & 0x40u8) != 0u8) {
+    if (requireDigit || !allowNeg) { return err(E_BAD_NUMBER) }
+    var acc: U64 = 0xFFFF_FFFF_FFFF_FF00u64 | first.toU64()
+    for (i in 1u64 until len) {
+      if ((acc >> 55) != 0x1FFu64) { return err(E_BAD_NUMBER) }
+      acc = (acc << 8) | at(buf, off +% i).toU64()
+    }
+    out[slot] = acc
+    return 0u64
+  }
+  val r = parseTarFieldGeneral(buf, off, len, false, requireDigit)
+  if (isError(r)) { return r }
+  out[slot] = r
+  0u64
+}
+
+// Parse PAX mtime into px[PX_MTIME]; returns 0 on success or err(E_BAD_PAX_VALUE).
+fun parsePaxMtimeInto(buf: &Bytes, off: U64, end: U64, px: &mut Array<U64, 16>): U64 {
+  if (off >= end || end > buf.len) { return err(E_BAD_PAX_VALUE) }
+  var i = off
+  var neg = false
+  if (at(buf, i) == 45u8) { // '-'
+    neg = true
+    i = i +% 1u64
+    if (i >= end) { return err(E_BAD_PAX_VALUE) }
+  }
+  var acc = 0u64
+  var intDigits = 0u64
+  while (i < end) decreases (end - i) {
+    val c = at(buf, i)
+    if (c == 46u8) { // '.'
+      i = i + 1u64
+      if (i >= end) { return err(E_BAD_PAX_VALUE) }
+      while (i < end) decreases (end - i) {
+        val fd = at(buf, i) -% 48u8
+        if (fd > 9u8) { return err(E_BAD_PAX_VALUE) }
+        i = i + 1u64
+      }
+      break
+    }
+    val d = c -% 48u8
+    if (d > 9u8) { return err(E_BAD_PAX_VALUE) }
+    if (acc > DEC_GUARD) { return err(E_BAD_PAX_VALUE) }
+    if (acc == DEC_GUARD && d > 7u8) { return err(E_BAD_PAX_VALUE) }
+    acc = acc *% 10u64 +% d.toU64()
+    intDigits = intDigits +% 1u64
+    i = i + 1u64
+  }
+  if (intDigits == 0u64) { return err(E_BAD_PAX_VALUE) }
+  px[PX_MTIME] = if (neg) { 0u64 -% acc } else { acc }
+  0u64
+}
+
+// Parse PAX mtime: optional '-', decimal seconds, optional '.' + decimal fractional digits.
+// Returns integer seconds (two's complement U64 if negative), validating all fractional digits.
+fun parsePaxMtime(buf: &Bytes, off: U64, end: U64): U64 {
+  if (off >= end || end > buf.len) { return err(E_BAD_PAX_VALUE) }
+  var i = off
+  var neg = false
+  if (at(buf, i) == 45u8) { // '-'
+    neg = true
+    i = i +% 1u64
+    if (i >= end) { return err(E_BAD_PAX_VALUE) }
+  }
+  var acc = 0u64
+  var intDigits = 0u64
+  while (i < end) decreases (end - i) {
+    val c = at(buf, i)
+    if (c == 46u8) { // '.'
+      i = i +% 1u64
+      // Must have at least 1 fractional digit, all '0'..'9'
+      if (i >= end) { return err(E_BAD_PAX_VALUE) }
+      while (i < end) decreases (end - i) {
+        val fd = at(buf, i) -% 48u8
+        if (fd > 9u8) { return err(E_BAD_PAX_VALUE) }
+        i = i +% 1u64
+      }
+      break
+    }
+    val d = c -% 48u8
+    if (d > 9u8) { return err(E_BAD_PAX_VALUE) }
+    if (acc > DEC_GUARD) { return err(E_BAD_PAX_VALUE) }
+    if (acc == DEC_GUARD && d > 7u8) { return err(E_BAD_PAX_VALUE) }
+    acc = acc *% 10u64 +% d.toU64()
+    intDigits = intDigits +% 1u64
+    i = i +% 1u64
+  }
+  if (intDigits == 0u64) { return err(E_BAD_PAX_VALUE) }
+  if (neg) { 0u64 -% acc } else { acc }
+}
+
+// SWAR 8-byte octal writer: 7 ASCII octal digits + NUL in a single 64-bit store.
+inline fun writeOctal8(dst: &mut Bytes, off: U64, v: U64) {
+  val w = 0x0030_3030_3030_3030u64
+    | ((v >> 18) & 7u64)
+    | (((v >> 15) & 7u64) << 8)
+    | (((v >> 12) & 7u64) << 16)
+    | (((v >> 9) & 7u64) << 24)
+    | (((v >> 6) & 7u64) << 32)
+    | (((v >> 3) & 7u64) << 40)
+    | ((v & 7u64) << 48)
+  st64(dst, off, w)
+}
+
+// SWAR 12-byte octal writer: 11 ASCII octal digits + NUL in one 64-bit + one 32-bit store.
+inline fun writeOctal12(dst: &mut Bytes, off: U64, v: U64) {
+  val w0 = 0x3030_3030_3030_3030u64
+    | ((v >> 30) & 7u64)
+    | (((v >> 27) & 7u64) << 8)
+    | (((v >> 24) & 7u64) << 16)
+    | (((v >> 21) & 7u64) << 24)
+    | (((v >> 18) & 7u64) << 32)
+    | (((v >> 15) & 7u64) << 40)
+    | (((v >> 12) & 7u64) << 48)
+    | (((v >> 9) & 7u64) << 56)
+  val w1 = (0x0030_3030u64
+    | ((v >> 6) & 7u64)
+    | (((v >> 3) & 7u64) << 8)
+    | ((v & 7u64) << 16)).truncU32()
+  st64(dst, off, w0)
+  st32(dst, off +% 8u64, w1)
+}
+
+// SWAR 6-digit octal checksum + '\0' + ' ' at dst[off .. off + 8) in a single 64-bit store.
+inline fun writeChecksumField(dst: &mut Bytes, off: U64, sum: U64) {
+  val w = 0x2000_3030_3030_3030u64
+    | ((sum >> 15) & 7u64)
+    | (((sum >> 12) & 7u64) << 8)
+    | (((sum >> 9) & 7u64) << 16)
+    | (((sum >> 6) & 7u64) << 24)
+    | (((sum >> 3) & 7u64) << 32)
+    | ((sum & 7u64) << 40)
+  st64(dst, off, w)
+}
+
+// Number of decimal digits of v (1 for v == 0).
+fun decLen(v: U64): U64 {
+  var x = v
+  var n = 1u64
+  for (k in 0u64 until 20u64) {
+    if (x < 10u64) { break }
+    x = x / 10u64
+    n = n +% 1u64
+  }
+  n
+}
+
+// Write decimal representation of v into dst[off .. off + len).
+fun writeDec(dst: &mut Bytes, off: U64, len: U64, v: U64) {
+  if (len == 0u64 || off > dst.len || dst.len - off < len) { return }
+  var x = v
+  var i = len
+  while (i > 0u64) decreases (i) {
+    i = i -% 1u64
+    put(dst, off +% i, (48u64 +% (x % 10u64)).truncU8())
+    x = x / 10u64
+  }
+}

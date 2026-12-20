@@ -1,0 +1,244 @@
+package tar
+
+// POSIX.1-2001 PAX extended header ('x' and 'g') record parser & writer.
+//
+// Record wire format:
+//   "%d %s=%s\n", <length>, <keyword>, <value>
+// where <length> is the total byte count of the record including the decimal digits
+// of <length>, the space, <keyword>, '=', <value>, and the terminating '\n'.
+//
+// Anti-smuggling protections:
+// - Rejects leading zeros in length, negative/non-decimal lengths, length < digits + 4,
+//   length exceeding payload end, missing space/'='/'\n', empty keyword, NUL in keyword
+//   or path/linkpath values.
+// - Rejects duplicate conflicting path/linkpath/size keys within a single 'x' header.
+
+const KEY_PATH_LE32: U32 = 0x6874_6170u32     // "path"
+const KEY_SIZE_LE32: U32 = 0x657A_6973u32     // "size"
+const KEY_LINKPATH_LE64: U64 = 0x6874_6170_6B6E_696Cu64 // "linkpath"
+
+// PAX parsed overrides packed into a 16-word scratch Array<U64, 16>:
+const PX_MASK: U64 = 0
+const PX_PATH_OFF: U64 = 1
+const PX_PATH_LEN: U64 = 2
+const PX_LINK_OFF: U64 = 3
+const PX_LINK_LEN: U64 = 4
+const PX_SIZE: U64 = 5
+const PX_UID: U64 = 6
+const PX_GID: U64 = 7
+const PX_MTIME: U64 = 8
+
+// Parse a single PAX record at buf[off .. end).
+// Writes [next_off, key_off, key_len, val_off, val_len] into rec[0..5).
+// Returns next_off (< 2^63) on success, or err(E_BAD_PAX_FRAMING / E_BAD_PAX_VALUE).
+fun parseOnePaxRecord(buf: &Bytes, off: U64, end: U64, rec: &mut Array<U64, 8>): U64 {
+  if (off >= end || end > buf.len) { return err(E_BAD_PAX_FRAMING) }
+  val avail = end - off
+  if (avail < 5u64) { return err(E_BAD_PAX_FRAMING) }
+
+  // Leading '0' in PAX length is invalid (POSIX.1-2001 positive decimal without leading zero)
+  val first = at(buf, off)
+  if (first < 49u8 || first > 57u8) { return err(E_BAD_PAX_FRAMING) }
+
+  // Scan decimal length up to ' ' (max 20 digits)
+  var recLen = 0u64
+  var i = off
+  var foundSpace = false
+  val maxScan = if (avail < 21u64) { off +% avail } else { off +% 21u64 }
+  while (i < maxScan) decreases (maxScan - i) {
+    val c = at(buf, i)
+    if (c == 32u8) {
+      foundSpace = true
+      break
+    }
+    val d = c -% 48u8
+    if (d > 9u8) { return err(E_BAD_PAX_FRAMING) }
+    if (recLen > DEC_GUARD) { return err(E_BAD_PAX_FRAMING) }
+    recLen = recLen *% 10u64 +% d.toU64()
+    i = i +% 1u64
+  }
+  if (!foundSpace) { return err(E_BAD_PAX_FRAMING) }
+  val digits = i -% off
+  // Minimum record: digits + ' ' + 1-byte key + '=' + '\n' = digits + 4
+  if (recLen < digits +% 4u64 || recLen > avail) { return err(E_BAD_PAX_FRAMING) }
+
+  val recEnd = off +% recLen
+  // Must end with '\n' (0x0A)
+  if (at(buf, recEnd -% 1u64) != 10u8) { return err(E_BAD_PAX_FRAMING) }
+
+  val keyOff = i +% 1u64
+  val valEnd = recEnd -% 1u64
+  // Find '=' in [keyOff .. valEnd) and reject any NUL in key
+  var eqPos = valEnd
+  var k = keyOff
+  while (k < valEnd) decreases (valEnd - k) {
+    val c = at(buf, k)
+    if (c == 0u8) { return err(E_BAD_PAX_VALUE) }
+    if (c == 61u8) { // '='
+      eqPos = k
+      break
+    }
+    k = k +% 1u64
+  }
+  if (eqPos == valEnd || eqPos == keyOff) { return err(E_BAD_PAX_FRAMING) }
+
+  val keyLen = eqPos -% keyOff
+  val valOff = eqPos +% 1u64
+  val valLen = valEnd -% valOff
+  rec[0] = recEnd
+  rec[1] = keyOff
+  rec[2] = keyLen
+  rec[3] = valOff
+  rec[4] = valLen
+  recEnd
+}
+
+inline fun hasNul(buf: &Bytes, off: U64, len: U64): Bool {
+  if (off > buf.len || buf.len - off < len) { return true }
+  val zero = Vec<U8, 16>.splat(0u8)
+  var i = 0u64
+  while (i <= len && len - i >= 16u64) decreases (len - i) {
+    if (nibbles(ldVec16(buf, off +% i).eq(zero)) != 0u64) { return true }
+    i = i +% 16u64
+  }
+  while (i < len) decreases (len - i) {
+    if (at(buf, off +% i) == 0u8) { return true }
+    i = i +% 1u64
+  }
+  false
+}
+
+// Parse an entire PAX payload buf[off .. off + len) into `px` (16-word array).
+// If `isGlobal == false` ('x' header), duplicate path/linkpath/size keys are rejected (E_PAX_CONFLICT).
+// If `isGlobal == true` ('g' header), keys update/override persistent global defaults.
+fun parsePaxPayload(buf: &Bytes, off: U64, len: U64, px: &mut Array<U64, 16>, isGlobal: Bool): U64 {
+  if (off > buf.len || buf.len - off < len) { return err(E_TRUNCATED) }
+  val end = off +% len
+  var pos = off
+  var rec: Array<U64, 8> = [0u64; 8]
+  while (pos < end) decreases (end - pos) {
+    val next = parseOnePaxRecord(buf, pos, end, rec)
+    if (isError(next)) { return next }
+    if (next <= pos || next > end) { return err(E_BAD_PAX_FRAMING) }
+    val keyOff = rec[1]
+    val keyLen = rec[2]
+    val valOff = rec[3]
+    val valLen = rec[4]
+
+    if (keyLen == 4u64) {
+      val kw = ld32(buf, keyOff)
+      if (kw == KEY_PATH_LE32) {
+        if (!isGlobal && (px[PX_MASK] & PAX_HAS_PATH) != 0u64) { return err(E_PAX_CONFLICT) }
+        if (hasNul(buf, valOff, valLen)) { return err(E_PATH_NUL) }
+        px[PX_MASK] = px[PX_MASK] | PAX_HAS_PATH
+        px[PX_PATH_OFF] = valOff
+        px[PX_PATH_LEN] = valLen
+      } else if (kw == KEY_SIZE_LE32) {
+        if (!isGlobal && (px[PX_MASK] & PAX_HAS_SIZE) != 0u64) { return err(E_PAX_CONFLICT) }
+        val sz = parseDecU64(buf, valOff, valOff +% valLen)
+        if (isError(sz)) { return sz }
+        if (sz > MAX_ENTRY_SIZE) { return err(E_SIZE_OVERFLOW) }
+        px[PX_MASK] = px[PX_MASK] | PAX_HAS_SIZE
+        px[PX_SIZE] = sz
+      }
+    } else if (keyLen == 8u64) {
+      if (ld64(buf, keyOff) == KEY_LINKPATH_LE64) {
+        if (!isGlobal && (px[PX_MASK] & PAX_HAS_LINK) != 0u64) { return err(E_PAX_CONFLICT) }
+        if (hasNul(buf, valOff, valLen)) { return err(E_PATH_NUL) }
+        px[PX_MASK] = px[PX_MASK] | PAX_HAS_LINK
+        px[PX_LINK_OFF] = valOff
+        px[PX_LINK_LEN] = valLen
+      }
+    } else if (keyLen == 3u64) {
+      val b0 = at(buf, keyOff)
+      val b1 = at(buf, keyOff +% 1u64)
+      val b2 = at(buf, keyOff +% 2u64)
+      if (b0 == 117u8 && b1 == 105u8 && b2 == 100u8) { // "uid"
+        val v = parseDecU64(buf, valOff, valOff +% valLen)
+        if (isError(v)) { return v }
+        px[PX_MASK] = px[PX_MASK] | PAX_HAS_UID
+        px[PX_UID] = v
+      } else if (b0 == 103u8 && b1 == 105u8 && b2 == 100u8) { // "gid"
+        val v = parseDecU64(buf, valOff, valOff +% valLen)
+        if (isError(v)) { return v }
+        px[PX_MASK] = px[PX_MASK] | PAX_HAS_GID
+        px[PX_GID] = v
+      }
+    } else if (keyLen == 5u64) {
+      // "mtime"
+      if (at(buf, keyOff) == 109u8 && at(buf, keyOff +% 1u64) == 116u8
+          && at(buf, keyOff +% 2u64) == 105u8 && at(buf, keyOff +% 3u64) == 109u8
+          && at(buf, keyOff +% 4u64) == 101u8) {
+        val mr = parsePaxMtimeInto(buf, valOff, valOff +% valLen, px)
+        if (isError(mr)) { return mr }
+        px[PX_MASK] = px[PX_MASK] | PAX_HAS_MTIME
+      }
+    }
+
+    pos = next
+  }
+  0u64
+}
+
+// Compute exact PAX record byte length for `<digits> <key>=<val>\n`.
+// Fixed point of total = decLen(total) + 1 + keyLen + 1 + valLen + 1 (converges in <= 2 steps).
+fun paxRecordTotalLen(keyLen: U64, valLen: U64): U64 {
+  val body = keyLen +% valLen +% 3u64 // ' ' + '=' + '\n'
+  val d1 = decLen(body +% 1u64)
+  val t1 = body +% d1
+  val d2 = decLen(t1)
+  body +% d2
+}
+
+// Write a PAX record `<len> <key>=<val>\n` where key is given by 1..8 ASCII bytes in `keyBytes`.
+// Returns new offset or err(E_CAPACITY).
+fun writePaxRecordBytes(
+  dst: &mut Bytes, off: U64,
+  key: &Bytes, kOff: U64, kLen: U64,
+  valBuf: &Bytes, vOff: U64, vLen: U64
+): U64 {
+  val total = paxRecordTotalLen(kLen, vLen)
+  if (off > dst.len || dst.len - off < total) { return err(E_CAPACITY) }
+  val dLen = decLen(total)
+  writeDec(dst, off, dLen, total)
+  var p = off +% dLen
+  put(dst, p, 32u8) // ' '
+  p = p +% 1u64
+  copyBytes(dst, p, key, kOff, kLen)
+  p = p +% kLen
+  put(dst, p, 61u8) // '='
+  p = p +% 1u64
+  copyBytes(dst, p, valBuf, vOff, vLen)
+  p = p +% vLen
+  put(dst, p, 10u8) // '\n'
+  off +% total
+}
+
+// Write a PAX numeric record `<len> <key>=<decVal>\n` (key: 0="size", 1="uid", 2="gid", 3="mtime").
+fun writePaxRecordNum(dst: &mut Bytes, off: U64, keyKind: U64, num: U64): U64 {
+  val kLen = if (keyKind == 0u64) { 4u64 } else if (keyKind == 3u64) { 5u64 } else { 3u64 }
+  val vLen = decLen(num)
+  val total = paxRecordTotalLen(kLen, vLen)
+  if (off > dst.len || dst.len - off < total) { return err(E_CAPACITY) }
+  val dLen = decLen(total)
+  writeDec(dst, off, dLen, total)
+  var p = off +% dLen
+  put(dst, p, 32u8)
+  p = p +% 1u64
+  if (keyKind == 0u64) {
+    put(dst, p, 115u8); put(dst, p +% 1u64, 105u8); put(dst, p +% 2u64, 122u8); put(dst, p +% 3u64, 101u8)
+  } else if (keyKind == 1u64) {
+    put(dst, p, 117u8); put(dst, p +% 1u64, 105u8); put(dst, p +% 2u64, 100u8)
+  } else if (keyKind == 2u64) {
+    put(dst, p, 103u8); put(dst, p +% 1u64, 105u8); put(dst, p +% 2u64, 100u8)
+  } else {
+    put(dst, p, 109u8); put(dst, p +% 1u64, 116u8); put(dst, p +% 2u64, 105u8); put(dst, p +% 3u64, 109u8); put(dst, p +% 4u64, 101u8)
+  }
+  p = p +% kLen
+  put(dst, p, 61u8)
+  p = p +% 1u64
+  writeDec(dst, p, vLen, num)
+  p = p +% vLen
+  put(dst, p, 10u8)
+  off +% total
+}

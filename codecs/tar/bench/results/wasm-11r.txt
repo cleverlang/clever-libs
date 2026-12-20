@@ -1,0 +1,5 @@
+Wasm Benchmark (--no-maglev, 11 rounds; direct vs LLVM SIMD128):
+Workload             |      Size |  Wasm direct |    Wasm LLVM | d/LLVM | Throughput
+---------------------+-----------+--------------+--------------+--------+-----------------
+scan-10k-small       |    9.8 MB |     951.7 us |     799.5 us |  1.19x | 12.81 GB/s (LLVM)
+scan-2k-mixed-pax    |    2.4 MB |     217.0 us |     189.9 us |  1.14x | 13.19 GB/s (LLVM)

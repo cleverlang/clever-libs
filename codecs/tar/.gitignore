@@ -1,0 +1,7 @@
+out/
+proofs/.lake/
+bench/rust/target/
+.DS_Store
+*.o
+*.a
+*.dSYM/

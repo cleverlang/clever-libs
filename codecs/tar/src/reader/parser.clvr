@@ -1,0 +1,480 @@
+package tar
+
+import self.format.*
+
+// Streaming & batch tar archive parser/validator supporting:
+// - POSIX.1-2001 PAX ('x' per-entry & 'g' global extended headers)
+// - POSIX.1-1988 USTAR (including prefix + "/" + name synthesis)
+// - GNU Tar ('L' longname, 'K' longlink, base-256 binary numbers)
+// - Legacy V7 Tar (optional signed checksum fallback)
+// - Strict OCI path confinement & anti-smuggling checks (0 heap allocation)
+
+// Determine archive header format from magic+version at off+257..off+265.
+inline fun detectFormat(buf: &Bytes, hdrOff: U64): U64 {
+  val mv = ld64(buf, hdrOff +% H_MAGIC_OFF)
+  if (mv == MAGIC_USTAR_LE64) { FMT_USTAR }
+  else if (mv == MAGIC_GNU_LE64) { FMT_GNU }
+  else { FMT_V7 }
+}
+
+// Verify header checksum at buf[hdrOff .. hdrOff + 512).
+// Returns 0 if unsigned matches, 1 if signed matches (when allowed), or err(E_BAD_CHECKSUM).
+fun verifyHeaderChecksum(buf: &Bytes, hdrOff: U64, flags: U64): U64 {
+  val stored = parseTarField8(buf, hdrOff +% H_CHKSUM_OFF, false, true)
+  if (isError(stored)) { return err(E_BAD_CHECKSUM) }
+  val usum = headerChecksumUnsigned(buf, hdrOff)
+  if (stored == usum) { return 0u64 }
+  if ((flags & F_ALLOW_SIGNED_CHKSUM) != 0u64) {
+    val ssum = headerChecksumSignedFromUnsigned(usum, buf, hdrOff)
+    if (stored == ssum) { return 1u64 }
+  }
+  err(E_BAD_CHECKSUM)
+}
+
+// Validate GNU LongName ('L') / LongLink ('K') payload: strips at most one trailing NUL
+// terminator and rejects any embedded NUL before the final byte.
+// Returns effective string length, or err(E_PATH_NUL / E_PATH_EMPTY).
+fun decodeGnuLongString(buf: &Bytes, off: U64, rawLen: U64, allowEmpty: Bool): U64 {
+  if (off > buf.len || buf.len - off < rawLen) { return err(E_TRUNCATED) }
+  if (rawLen == 0u64) {
+    return if (allowEmpty) { 0u64 } else { err(E_PATH_EMPTY) }
+  }
+  var effLen = rawLen
+  if (at(buf, off +% rawLen -% 1u64) == 0u8) {
+    effLen = rawLen -% 1u64
+  }
+  if (effLen == 0u64 && !allowEmpty) { return err(E_PATH_EMPTY) }
+  if (hasNul(buf, off, effLen)) { return err(E_PATH_NUL) }
+  effLen
+}
+
+// Initialize streaming reader state (24 x U64).
+fun tarReaderInit(state: &mut Slice<U64>, flags: U64): U64 {
+  if (state.len < STATE_WORDS) { return err(E_CAPACITY) }
+  for (i in 0u64 until STATE_WORDS) {
+    setU64(state, i, 0u64)
+  }
+  setU64(state, ST_FLAGS, flags)
+  0u64
+}
+
+// Check EOF condition when a zero block is encountered at `pos`.
+// Returns final consumed offset (<= buf.len) on clean EOF, or err(E_BAD_EOF / E_TRUNCATED).
+fun checkEofAtZeroBlock(buf: &Bytes, pos: U64, flags: U64): U64 {
+  if (pos > buf.len || buf.len - pos < BLOCK_SIZE) { return err(E_TRUNCATED) }
+  val allowSingle = (flags & F_ALLOW_SINGLE_EOF) != 0u64
+  val afterFirst = pos + BLOCK_SIZE
+  if (afterFirst == buf.len) {
+    return if (allowSingle) { afterFirst } else { err(E_BAD_EOF) }
+  }
+  if (buf.len - afterFirst < BLOCK_SIZE) {
+    return err(E_TRUNCATED)
+  }
+  if (isZeroBlock(buf, afterFirst)) {
+    return afterFirst +% BLOCK_SIZE
+  }
+  if (allowSingle) { return afterFirst }
+  err(E_BAD_EOF)
+}
+
+// Parse the next non-metadata tar entry from `buf` using `state`.
+// Writes 16 words into `entry` (and synthesized USTAR prefix+name into `scratch` if needed).
+// Returns:
+//   1 = entry parsed into `entry`
+//   0 = clean EOF
+//   err(code) = error / security violation
+fun tarNext(state: &mut Slice<U64>, buf: &Bytes, entry: &mut Slice<U64>, scratch: &mut Bytes): U64 {
+  if (state.len < STATE_WORDS || entry.len < ENTRY_WORDS) { return err(E_CAPACITY) }
+  if (getU64(state, ST_EOF) != 0u64) { return 0u64 }
+
+  val flags = getU64(state, ST_FLAGS)
+  val allowSingle = (flags & F_ALLOW_SINGLE_EOF) != 0u64
+  val allowMix = (flags & F_ALLOW_PAX_GNU_MIX) != 0u64
+  val relax = (flags & F_RELAX_PATHS) != 0u64
+
+  var pos = getU64(state, ST_POS)
+  if (pos > buf.len) { return err(E_TRUNCATED) }
+
+  // Per-entry pending metadata (PAX 'x', GNU 'L', GNU 'K')
+  var px: Array<U64, 16> = [0u64; 16]
+  var hasPaxX = false
+  var hasGnuL = false
+  var gnuLOff = 0u64
+  var gnuLLen = 0u64
+  var hasGnuK = false
+  var gnuKOff = 0u64
+  var gnuKLen = 0u64
+
+  while (pos < buf.len) decreases (buf.len - pos) {
+    if (buf.len - pos < BLOCK_SIZE) {
+      return err(E_TRUNCATED)
+    }
+
+    // Zero block -> EOF marker
+    if (isZeroBlock(buf, pos)) {
+      if (hasPaxX || hasGnuL || hasGnuK) {
+        return err(E_DANGLING_META)
+      }
+      val eofPos = checkEofAtZeroBlock(buf, pos, flags)
+      if (isError(eofPos)) { return eofPos }
+      setU64(state, ST_POS, eofPos)
+      setU64(state, ST_EOF, 1u64)
+      return 0u64
+    }
+
+    // Verify 512-byte header checksum
+    val cks = verifyHeaderChecksum(buf, pos, flags)
+    if (isError(cks)) { return cks }
+
+    val fmt = detectFormat(buf, pos)
+    val tf = at(buf, pos +% H_TYPEFLAG_OFF)
+    val hdrSize = parseTarField12(buf, pos +% H_SIZE_OFF, false)
+    if (isError(hdrSize)) { return hdrSize }
+    if (hdrSize > MAX_ENTRY_SIZE) { return err(E_SIZE_OVERFLOW) }
+
+    val dataOff = pos +% BLOCK_SIZE
+    val padSz = paddedSize(hdrSize)
+    if (padSz > buf.len - dataOff) {
+      return err(E_TRUNCATED)
+    }
+
+    // Handle metadata headers ('x', 'g', 'L', 'K')
+    if (tf == TF_PAX_EXT) {
+      if (hasPaxX) { return err(E_DANGLING_META) }
+      if (hdrSize > MAX_META_SIZE) { return err(E_DANGLING_META) }
+      val pr = parsePaxPayload(buf, dataOff, hdrSize, px, false)
+      if (isError(pr)) { return pr }
+      hasPaxX = true
+      pos = dataOff +% padSz
+    } else if (tf == TF_PAX_GLOBAL) {
+      if (hasPaxX || hasGnuL || hasGnuK) { return err(E_DANGLING_META) }
+      if (hdrSize > MAX_META_SIZE) { return err(E_DANGLING_META) }
+      // Load existing global PAX into a temp array, update it, write back to state
+      var gx: Array<U64, 16> = [0u64; 16]
+      gx[PX_MASK] = getU64(state, ST_G_MASK)
+      gx[PX_PATH_OFF] = getU64(state, ST_G_PATH_OFF)
+      gx[PX_PATH_LEN] = getU64(state, ST_G_PATH_LEN)
+      gx[PX_LINK_OFF] = getU64(state, ST_G_LINK_OFF)
+      gx[PX_LINK_LEN] = getU64(state, ST_G_LINK_LEN)
+      gx[PX_SIZE] = getU64(state, ST_G_SIZE)
+      gx[PX_UID] = getU64(state, ST_G_UID)
+      gx[PX_GID] = getU64(state, ST_G_GID)
+      gx[PX_MTIME] = getU64(state, ST_G_MTIME)
+      val pr = parsePaxPayload(buf, dataOff, hdrSize, gx, true)
+      if (isError(pr)) { return pr }
+      setU64(state, ST_G_MASK, gx[PX_MASK])
+      setU64(state, ST_G_PATH_OFF, gx[PX_PATH_OFF])
+      setU64(state, ST_G_PATH_LEN, gx[PX_PATH_LEN])
+      setU64(state, ST_G_LINK_OFF, gx[PX_LINK_OFF])
+      setU64(state, ST_G_LINK_LEN, gx[PX_LINK_LEN])
+      setU64(state, ST_G_SIZE, gx[PX_SIZE])
+      setU64(state, ST_G_UID, gx[PX_UID])
+      setU64(state, ST_G_GID, gx[PX_GID])
+      setU64(state, ST_G_MTIME, gx[PX_MTIME])
+      pos = dataOff +% padSz
+    } else if (tf == TF_GNU_LONGNAME) {
+      if (hasGnuL) { return err(E_DANGLING_META) }
+      if (hdrSize > MAX_META_SIZE) { return err(E_DANGLING_META) }
+      val effLen = decodeGnuLongString(buf, dataOff, hdrSize, false)
+      if (isError(effLen)) { return effLen }
+      hasGnuL = true
+      gnuLOff = dataOff
+      gnuLLen = effLen
+      pos = dataOff +% padSz
+    } else if (tf == TF_GNU_LONGLINK) {
+      if (hasGnuK) { return err(E_DANGLING_META) }
+      if (hdrSize > MAX_META_SIZE) { return err(E_DANGLING_META) }
+      val effLen = decodeGnuLongString(buf, dataOff, hdrSize, true)
+      if (isError(effLen)) { return effLen }
+      hasGnuK = true
+      gnuKOff = dataOff
+      gnuKLen = effLen
+      pos = dataOff +% padSz
+    } else {
+    // Anti-smuggling: reject simultaneous PAX 'x' and GNU 'L'/'K' on the same entry
+    if (!allowMix && hasPaxX && (hasGnuL || hasGnuK)) {
+      return err(E_PAX_CONFLICT)
+    }
+
+    // Parse remaining header numeric fields (uid/gid/mtime via signed-safe out array)
+    val mode = parseTarField8(buf, pos +% H_MODE_OFF, false, false)
+    if (isError(mode)) { return mode }
+    var sFields: Array<U64, 4> = [0u64; 4]
+    val rUid = parseTarField8Into(buf, pos +% H_UID_OFF, sFields, 0u64)
+    if (isError(rUid)) { return rUid }
+    val rGid = parseTarField8Into(buf, pos +% H_GID_OFF, sFields, 1u64)
+    if (isError(rGid)) { return rGid }
+    val rMtime = parseTarField12Into(buf, pos +% H_MTIME_OFF, sFields, 2u64)
+    if (isError(rMtime)) { return rMtime }
+    val uidHdr = sFields[0]
+    val gidHdr = sFields[1]
+    val mtimeHdr = sFields[2]
+
+    var devmajor = 0u64
+    var devminor = 0u64
+    if (fmt == FMT_USTAR && (tf == TF_CHR || tf == TF_BLK)) {
+      devmajor = parseTarField8(buf, pos +% H_DEVMAJOR_OFF, false, false)
+      if (isError(devmajor)) { return devmajor }
+      devminor = parseTarField8(buf, pos +% H_DEVMINOR_OFF, false, false)
+      if (isError(devminor)) { return devminor }
+    }
+
+    // Merge global PAX ('g') and per-entry PAX ('x') overrides
+    val gMask = getU64(state, ST_G_MASK)
+    val xMask = px[PX_MASK]
+
+    var effSize = hdrSize
+    if ((xMask & PAX_HAS_SIZE) != 0u64) {
+      val xSz = px[PX_SIZE]
+      // Anti-smuggling: if USTAR header size is non-zero and differs from PAX size, reject!
+      if (hdrSize != 0u64 && hdrSize != xSz) { return err(E_PAX_CONFLICT) }
+      effSize = xSz
+    } else if ((gMask & PAX_HAS_SIZE) != 0u64) {
+      val gSz = getU64(state, ST_G_SIZE)
+      if (hdrSize != 0u64 && hdrSize != gSz) { return err(E_PAX_CONFLICT) }
+      effSize = gSz
+    }
+    if (effSize > MAX_ENTRY_SIZE) { return err(E_SIZE_OVERFLOW) }
+    val effPad = paddedSize(effSize)
+    if (effPad > buf.len - dataOff) { return err(E_TRUNCATED) }
+
+    // Strict mode: non-regular special entries (dir, symlink, hardlink, chr, blk, fifo) must have size == 0
+    if (!relax && effSize != 0u64) {
+      if (tf == TF_DIR || tf == TF_SYMLINK || tf == TF_LINK
+          || tf == TF_CHR || tf == TF_BLK || tf == TF_FIFO) {
+        return err(E_NONZERO_SPECIAL)
+      }
+    }
+
+    val effUid = if ((xMask & PAX_HAS_UID) != 0u64) { px[PX_UID] }
+      else if ((gMask & PAX_HAS_UID) != 0u64) { getU64(state, ST_G_UID) }
+      else { uidHdr }
+    val effGid = if ((xMask & PAX_HAS_GID) != 0u64) { px[PX_GID] }
+      else if ((gMask & PAX_HAS_GID) != 0u64) { getU64(state, ST_G_GID) }
+      else { gidHdr }
+    val effMtime = if ((xMask & PAX_HAS_MTIME) != 0u64) { px[PX_MTIME] }
+      else if ((gMask & PAX_HAS_MTIME) != 0u64) { getU64(state, ST_G_MTIME) }
+      else { mtimeHdr }
+
+    // Resolve entry path and validate strict confinement
+    var pathOff = 0u64
+    var pathLen = 0u64
+    var pathInScratch = false
+
+    if ((xMask & PAX_HAS_PATH) != 0u64) {
+      pathOff = px[PX_PATH_OFF]
+      pathLen = px[PX_PATH_LEN]
+      val pv = validatePathSlice(buf, pathOff, pathLen, flags)
+      if (isError(pv)) { return pv }
+    } else if (hasGnuL) {
+      pathOff = gnuLOff
+      pathLen = gnuLLen
+      val pv = validatePathSlice(buf, pathOff, pathLen, flags)
+      if (isError(pv)) { return pv }
+    } else if ((gMask & PAX_HAS_PATH) != 0u64) {
+      pathOff = getU64(state, ST_G_PATH_OFF)
+      pathLen = getU64(state, ST_G_PATH_LEN)
+      val pv = validatePathSlice(buf, pathOff, pathLen, flags)
+      if (isError(pv)) { return pv }
+    } else if (fmt == FMT_USTAR && at(buf, pos +% H_PREFIX_OFF) != 0u8) {
+      // USTAR prefix + "/" + name synthesis into caller scratch buffer
+      val prefLen = cstrLen(buf, pos +% H_PREFIX_OFF, H_PREFIX_LEN)
+      val nameLen = cstrLen(buf, pos +% H_NAME_OFF, H_NAME_LEN)
+      if (nameLen == 0u64) { return err(E_PATH_EMPTY) }
+      val totalLen = prefLen +% 1u64 +% nameLen
+      if (scratch.len < totalLen) { return err(E_PATH_TOO_LONG) }
+      copyBytes(scratch, 0u64, buf, pos +% H_PREFIX_OFF, prefLen)
+      put(scratch, prefLen, CH_SLASH)
+      copyBytes(scratch, prefLen +% 1u64, buf, pos +% H_NAME_OFF, nameLen)
+      val pv = validatePathSlice(scratch, 0u64, totalLen, flags)
+      if (isError(pv)) { return pv }
+      pathOff = 0u64
+      pathLen = totalLen
+      pathInScratch = true
+    } else {
+      // Fast path: plain USTAR/V7/GNU name[0..100) — single-pass SIMD length + confinement!
+      val scan = scanHeaderNameFast(buf, pos +% H_NAME_OFF, H_NAME_LEN, flags)
+      if (isError(scan)) { return scan }
+      pathOff = pos +% H_NAME_OFF
+      pathLen = scan & 0xFFu64
+      if ((scan & 256u64) != 0u64) {
+        val dd = validateDotDotOnly(buf, pathOff, pathLen)
+        if (isError(dd)) { return dd }
+      }
+    }
+
+    // Resolve linkname / linkpath and validate symlink / hardlink confinement
+    var linkOff = 0u64
+    var linkLen = 0u64
+    if ((xMask & PAX_HAS_LINK) != 0u64) {
+      linkOff = px[PX_LINK_OFF]
+      linkLen = px[PX_LINK_LEN]
+    } else if (hasGnuK) {
+      linkOff = gnuKOff
+      linkLen = gnuKLen
+    } else if ((gMask & PAX_HAS_LINK) != 0u64) {
+      linkOff = getU64(state, ST_G_LINK_OFF)
+      linkLen = getU64(state, ST_G_LINK_LEN)
+    } else if (tf == TF_SYMLINK || tf == TF_LINK) {
+      linkOff = pos +% H_LINKNAME_OFF
+      linkLen = cstrLen(buf, linkOff, H_LINKNAME_LEN)
+    }
+
+    if (tf == TF_SYMLINK) {
+      val sv = if (pathInScratch) {
+        validateSymlinkTarget(scratch, pathOff, pathLen, buf, linkOff, linkLen, flags)
+      } else {
+        validateSymlinkTarget(buf, pathOff, pathLen, buf, linkOff, linkLen, flags)
+      }
+      if (isError(sv)) { return sv }
+    } else if (tf == TF_LINK) {
+      val hv = validateHardlinkTarget(buf, linkOff, linkLen, flags)
+      if (isError(hv)) { return hv }
+    }
+
+    // Build entry flags & format tag
+    var eFlags = 0u64
+    if (pathInScratch) { eFlags = eFlags | EF_PATH_IN_SCRATCH }
+    if (hasPaxX) { eFlags = eFlags | EF_HAS_PAX_X }
+    if (gMask != 0u64) { eFlags = eFlags | EF_HAS_PAX_G }
+    if (hasGnuL) { eFlags = eFlags | EF_HAS_GNU_L }
+    if (hasGnuK) { eFlags = eFlags | EF_HAS_GNU_K }
+    if (cks == 1u64) { eFlags = eFlags | EF_SIGNED_CHKSUM }
+
+    val effFmt = if (hasPaxX || gMask != 0u64) { FMT_PAX } else { fmt }
+
+    setU64(entry, EN_FORMAT, effFmt)
+    setU64(entry, EN_TYPEFLAG, tf.toU64())
+    setU64(entry, EN_MODE, mode)
+    setU64(entry, EN_UID, effUid)
+    setU64(entry, EN_GID, effGid)
+    setU64(entry, EN_SIZE, effSize)
+    setU64(entry, EN_MTIME, effMtime)
+    setU64(entry, EN_DEVMAJOR, devmajor)
+    setU64(entry, EN_DEVMINOR, devminor)
+    setU64(entry, EN_DATA_OFF, dataOff)
+    setU64(entry, EN_PATH_OFF, pathOff)
+    setU64(entry, EN_PATH_LEN, pathLen)
+    setU64(entry, EN_LINK_OFF, linkOff)
+    setU64(entry, EN_LINK_LEN, linkLen)
+    setU64(entry, EN_HDR_OFF, pos)
+    setU64(entry, EN_FLAGS, eFlags)
+
+    setU64(state, ST_POS, dataOff +% effPad)
+    setU64(state, ST_ENTRIES, getU64(state, ST_ENTRIES) +% 1u64)
+    return 1u64
+    }
+  }
+
+  // Reached exact end of buffer without zero blocks
+  if (hasPaxX || hasGnuL || hasGnuK) {
+    return err(E_DANGLING_META)
+  }
+  if (!allowSingle && buf.len > 0u64) {
+    return err(E_BAD_EOF)
+  }
+  setU64(state, ST_POS, pos)
+  setU64(state, ST_EOF, 1u64)
+  0u64
+}
+
+// Fast FNV-1a mix for cross-library metadata digest verification.
+inline fun fnvByte(h: U64, b: U8): U64 = (h ^ b.toU64()) *% 1099511628211u64
+
+inline fun fnvU64(h: U64, v: U64): U64 = (h ^ v) *% 1099511628211u64
+
+fun fnvSlice(h0: U64, buf: &Bytes, off: U64, len: U64): U64 {
+  var h = h0
+  if (off > buf.len || buf.len - off < len) { return h }
+  for (i in 0u64 until len) {
+    h = fnvByte(h, at(buf, off +% i))
+  }
+  h
+}
+
+// Normalize typeflag ('\0' -> '0') for consistent cross-library stats & digest.
+inline fun normTypeflag(tf: U64): U64 = if (tf == 0u64) { 48u64 } else { tf }
+
+// Scan & validate an entire archive in a single zero-alloc call (eliminating per-entry FFI overhead).
+// Writes 8 words into `stats` and returns total entry count (or err(code)).
+fun tarScanAll(buf: &Bytes, flags: U64, stats: &mut Slice<U64>, scratch: &mut Bytes): U64 {
+  if (stats.len < STATS_WORDS) { return err(E_CAPACITY) }
+  var stArr: Array<U64, 24> = [0u64; 24]
+  var enArr: Array<U64, 16> = [0u64; 16]
+  stArr[ST_FLAGS] = flags
+
+  var entries = 0u64
+  var files = 0u64
+  var dirs = 0u64
+  var links = 0u64
+  var dataBytes = 0u64
+  var pathBytes = 0u64
+  var digest: U64 = 14695981039346656037u64 // FNV-1a offset basis
+
+  val maxIters = (buf.len >> 9) +% 2u64
+  for (iter in 0u64 until maxIters) {
+    val r = tarNext(stArr.sub(0, 24), buf, enArr.sub(0, 16), scratch)
+    if (isError(r)) { return r }
+    if (r == 0u64) { break }
+    entries = entries +% 1u64
+    val tf = normTypeflag(enArr[EN_TYPEFLAG])
+    if (tf == 48u64 || tf == 55u64) { files = files +% 1u64 }
+    else if (tf == 53u64) { dirs = dirs +% 1u64 }
+    else if (tf == 49u64 || tf == 50u64) { links = links +% 1u64 }
+    val sz = enArr[EN_SIZE]
+    val pOff = enArr[EN_PATH_OFF]
+    val pLen = enArr[EN_PATH_LEN]
+    val lOff = enArr[EN_LINK_OFF]
+    val lLen = enArr[EN_LINK_LEN]
+    dataBytes = dataBytes +% sz
+    pathBytes = pathBytes +% pLen
+
+    digest = fnvU64(digest, tf)
+    digest = fnvU64(digest, enArr[EN_MODE] & 0xFFFu64)
+    digest = fnvU64(digest, sz)
+    digest = fnvU64(digest, pLen)
+    if ((enArr[EN_FLAGS] & EF_PATH_IN_SCRATCH) != 0u64) {
+      digest = fnvSlice(digest, scratch, pOff, pLen)
+    } else {
+      digest = fnvSlice(digest, buf, pOff, pLen)
+    }
+    digest = fnvU64(digest, lLen)
+    if (lLen > 0u64) {
+      digest = fnvSlice(digest, buf, lOff, lLen)
+    }
+  }
+
+  setU64(stats, S_ENTRIES, entries)
+  setU64(stats, S_FILES, files)
+  setU64(stats, S_DIRS, dirs)
+  setU64(stats, S_LINKS, links)
+  setU64(stats, S_DATA_BYTES, dataBytes)
+  setU64(stats, S_PATH_BYTES, pathBytes)
+  setU64(stats, S_DIGEST, digest)
+  setU64(stats, S_CONSUMED, stArr[ST_POS])
+  entries
+}
+
+// Fast single-call archive indexing: populates `entries[k * 16 .. (k + 1) * 16)` for all entries.
+// Returns entry count on success, or err(E_CAPACITY / parse error).
+fun tarIndexAll(buf: &Bytes, flags: U64, entriesOut: &mut Slice<U64>, scratch: &mut Bytes): U64 {
+  var stArr: Array<U64, 24> = [0u64; 24]
+  var enArr: Array<U64, 16> = [0u64; 16]
+  stArr[ST_FLAGS] = flags
+
+  var count = 0u64
+  val maxEntries = entriesOut.len >> 4
+  val maxIters = (buf.len >> 9) +% 2u64
+  for (iter in 0u64 until maxIters) {
+    val r = tarNext(stArr.sub(0, 24), buf, enArr.sub(0, 16), scratch)
+    if (isError(r)) { return r }
+    if (r == 0u64) { break }
+    if (count >= maxEntries) { return err(E_CAPACITY) }
+    val base = count << 4
+    for (j in 0u64 until 16u64) {
+      setU64(entriesOut, base +% j, enArr[j])
+    }
+    count = count +% 1u64
+  }
+  count
+}

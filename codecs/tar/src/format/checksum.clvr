@@ -1,0 +1,104 @@
+package tar
+
+// SIMD 512-byte tar header checksum (unsigned & legacy signed) and zero-block detector.
+//
+// Checksum specification (POSIX.1-1988 / POSIX.1-2001):
+//   Sum all 512 bytes of the header, treating the 8-byte checksum field at [148..156)
+//   as 8 ASCII spaces (0x20, sum = 256).
+//
+// SIMD widening accumulation:
+//   Each 16-byte vector v is reinterpreted as Vec<U16, 8>; even bytes (v & 0x00FF) and
+//   odd bytes (v >> 8) are accumulated into Vec<U16, 8>. Across 31 vectors, each lane
+//   reaches at most 31 * 510 = 15810 < 65535 (no U16 overflow). Vector 9 [144..160)
+//   straddles [148..156), so its 4 prefix bytes [144..148) and 4 suffix bytes [156..160)
+//   are added directly along with 256 (8 * 0x20).
+//
+// Signed checksum identity (proved in Lean 4 TarProofs.Checksum):
+//   signed_sum = unsigned_sum - 256 * highBitCount(hdr excluding [148..156))
+
+// Fast zero-block check on 512 bytes at buf[off .. off + 512).
+// Non-zero headers exit on the very first 64-bit load (name[0..8) != 0).
+inline fun isZeroBlock(buf: &Bytes, off: U64): Bool {
+  if (off > buf.len || buf.len - off < BLOCK_SIZE) { return false }
+  if (ld64(buf, off) != 0u64) { return false }
+  var acc0 = ldVec16(buf, off)
+  var acc1 = ldVec16(buf, off +% 16u64)
+  var acc2 = ldVec16(buf, off +% 32u64)
+  var acc3 = ldVec16(buf, off +% 48u64)
+  for (k in 1u64 until 8u64) {
+    val base = off +% (k << 6)
+    acc0 = acc0 | ldVec16(buf, base)
+    acc1 = acc1 | ldVec16(buf, base +% 16u64)
+    acc2 = acc2 | ldVec16(buf, base +% 32u64)
+    acc3 = acc3 | ldVec16(buf, base +% 48u64)
+  }
+  val merged = Vec<U64, 2>.from((acc0 | acc1) | (acc2 | acc3))
+  (merged.lane(0) | merged.lane(1)) == 0u64
+}
+
+inline fun hsumU16x8(v: Vec<U16, 8>): U64 =
+  v.lane(0).toU64() +% v.lane(1).toU64() +% v.lane(2).toU64() +% v.lane(3).toU64()
+  +% v.lane(4).toU64() +% v.lane(5).toU64() +% v.lane(6).toU64() +% v.lane(7).toU64()
+
+// Unsigned 512-byte tar header checksum (always in [256, 128776]).
+// Dual-accumulator SIMD widening loop hides NEON ADD latency.
+fun headerChecksumUnsigned(buf: &Bytes, off: U64): U64 {
+  if (off > buf.len || buf.len - off < BLOCK_SIZE) { return 0u64 }
+  val mask = Vec<U16, 8>.splat(0x00FFu16)
+  var acc0 = Vec<U16, 8>.splat(0u16)
+  var acc1 = Vec<U16, 8>.splat(0u16)
+  // Vectors 0..7 (4 pairs): bytes [0..128)
+  for (p in 0u64 until 4u64) {
+    val base = off +% (p << 5)
+    val u0 = Vec<U16, 8>.from(ldVec16(buf, base))
+    val u1 = Vec<U16, 8>.from(ldVec16(buf, base +% 16u64))
+    acc0 = acc0 +% (u0 & mask) +% (u0 >> 8)
+    acc1 = acc1 +% (u1 & mask) +% (u1 >> 8)
+  }
+  // Vector 8: bytes [128..144)
+  val u8v = Vec<U16, 8>.from(ldVec16(buf, off +% 128u64))
+  acc0 = acc0 +% (u8v & mask) +% (u8v >> 8)
+  // Vectors 10..31 (11 pairs): bytes [160..512)
+  for (p in 5u64 until 16u64) {
+    val base = off +% (p << 5)
+    val u0 = Vec<U16, 8>.from(ldVec16(buf, base))
+    val u1 = Vec<U16, 8>.from(ldVec16(buf, base +% 16u64))
+    acc0 = acc0 +% (u0 & mask) +% (u0 >> 8)
+    acc1 = acc1 +% (u1 & mask) +% (u1 >> 8)
+  }
+  // Vector 9 straddles chksum [148..156): add [144..148) + [156..160) + 8 * 0x20 (256)
+  val edge = at(buf, off +% 144u64).toU64() +% at(buf, off +% 145u64).toU64()
+    +% at(buf, off +% 146u64).toU64() +% at(buf, off +% 147u64).toU64()
+    +% at(buf, off +% 156u64).toU64() +% at(buf, off +% 157u64).toU64()
+    +% at(buf, off +% 158u64).toU64() +% at(buf, off +% 159u64).toU64()
+  hsumU16x8(acc0 +% acc1) +% edge +% 256u64
+}
+
+// Count bytes with high bit (>= 0x80) in header excluding [148..156).
+// Used only on legacy signed-checksum fallback (or standalone checksum export).
+fun headerHighBitCount(buf: &Bytes, off: U64): U64 {
+  if (off > buf.len || buf.len - off < BLOCK_SIZE) { return 0u64 }
+  val mask = Vec<U16, 8>.splat(0x00FFu16)
+  var acc = Vec<U16, 8>.splat(0u16)
+  for (k in 0u64 until 9u64) {
+    val hi = ldVec16(buf, off +% (k << 4)) >> 7
+    val u = Vec<U16, 8>.from(hi)
+    acc = acc +% (u & mask) +% (u >> 8)
+  }
+  for (k in 10u64 until 32u64) {
+    val hi = ldVec16(buf, off +% (k << 4)) >> 7
+    val u = Vec<U16, 8>.from(hi)
+    acc = acc +% (u & mask) +% (u >> 8)
+  }
+  val edge = (at(buf, off +% 144u64) >> 7).toU64() +% (at(buf, off +% 145u64) >> 7).toU64()
+    +% (at(buf, off +% 146u64) >> 7).toU64() +% (at(buf, off +% 147u64) >> 7).toU64()
+    +% (at(buf, off +% 156u64) >> 7).toU64() +% (at(buf, off +% 157u64) >> 7).toU64()
+    +% (at(buf, off +% 158u64) >> 7).toU64() +% (at(buf, off +% 159u64) >> 7).toU64()
+  hsumU16x8(acc) +% edge
+}
+
+// Signed 512-byte tar header checksum as two's-complement U64 (signed value in [-64512, 64264]).
+fun headerChecksumSignedFromUnsigned(unsignedSum: U64, buf: &Bytes, off: U64): U64 {
+  val hiCount = headerHighBitCount(buf, off)
+  unsignedSum -% (hiCount << 8)
+}
