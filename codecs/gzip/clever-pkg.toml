@@ -1,0 +1,5 @@
+[registry]
+name = "gzip"
+version = "0.2.0"
+description = "gzip (RFC 1952) decoder in pure CleverLang: strict header, CRC-32 and size checks; inflate from clever-png"
+keywords = ["gzip", "deflate", "inflate", "compression"]

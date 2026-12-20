@@ -1,0 +1,32 @@
+package gztest
+
+import gzip.*
+
+@limits(heap = 512 MiB)
+
+// gunzip FILE (relative to CLEVER_ROOT) to FILE.out; prints the size
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val name = args.bytes(0u64)
+  val sz = fs.size(name)
+  var src = Bytes.zeros(sz)
+  val h = fs.open(name, 0)
+  if (h == 0u64) { return 1u8 }
+  fs.read(h, src)
+  fs.close(h)
+  val t0 = clock.now()
+  var dst = Bytes.zeros(gzipSize(src))
+  var ws = Bytes.zeros(gzipWorkspaceSize())
+  val r = gunzip(dst, src, ws)
+  val t1 = clock.now()
+  if (gzipIsError(r)) { out.write(b"error "); out.printU64(gzipErrorCode(r)); return 2u8 }
+  val o = fs.open(b"out.bin", 1)
+  fs.write(o, dst)
+  fs.close(o)
+  out.write(b"bytes ")
+  out.printU64(r)
+  out.write(b" ms ")
+  out.printU64((t1 - t0) / 1000000u64)
+  out.println(b"")
+  0u8
+}

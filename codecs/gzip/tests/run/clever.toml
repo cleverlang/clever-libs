@@ -1,0 +1,8 @@
+[package]
+name = "gztest"
+
+[deps]
+gzip = { path = "../.." }
+[[bin]]
+name = "gzt"
+entry = "main.clvr"
