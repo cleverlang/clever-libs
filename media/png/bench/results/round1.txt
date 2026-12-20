@@ -1,0 +1,55 @@
+== host: Apple M5 Max, load 4.15 4.62 4.57
+== decode (MB/s of decoded bytes; libpng/clever and rust/clever: time ratios, above 1 Clever faster)
+adam7-1920x1080-rgb.png             1920x1080    6220800 B:  clever    481 MB/s  libpng    281 MB/s  rust-png    488 MB/s  libpng/clever 1.706  rust/clever 0.978
+gray16-1024x1024.png                1024x1024    2097152 B:  clever    234 MB/s  libpng    207 MB/s  rust-png    324 MB/s  libpng/clever 1.130  rust/clever 0.725
+icon-256x256-rgba.png                256x256      262144 B:  clever    653 MB/s  libpng    371 MB/s  rust-png    860 MB/s  libpng/clever 1.745  rust/clever 0.755
+photo-1920x1080-rgb.png             1920x1080    6220800 B:  clever    513 MB/s  libpng    433 MB/s  rust-png    663 MB/s  libpng/clever 1.195  rust/clever 0.783
+photo-3840x2160-rgba.png            3840x2160   33177600 B:  clever    479 MB/s  libpng    502 MB/s  rust-png    608 MB/s  libpng/clever 0.958  rust/clever 0.807
+sprite-512x512-pal8.png              512x512      262144 B:  clever   1905 MB/s  libpng    841 MB/s  rust-png   4787 MB/s  libpng/clever 2.281  rust/clever 0.397
+ui-1920x1080-rgba.png               1920x1080    8294400 B:  clever   3481 MB/s  libpng   2858 MB/s  rust-png   4560 MB/s  libpng/clever 1.198  rust/clever 0.744
+ui-2560x1440-rgb.png                2560x1440   11059200 B:  clever   2793 MB/s  libpng   2498 MB/s  rust-png   3835 MB/s  libpng/clever 1.126  rust/clever 0.732
+Folder_512x512@2x.png               1024x1024    4194304 B:  clever    668 MB/s  libpng    669 MB/s  rust-png    765 MB/s  libpng/clever 1.001  rust/clever 0.877
+beachball_albedo.png                4096x2048   25165824 B:  clever    756 MB/s  libpng    726 MB/s  rust-png    829 MB/s  libpng/clever 1.038  rust/clever 0.919
+tap_sheet_sdf_4k.png                5325x4096   21811200 B:  clever    923 MB/s  libpng   1045 MB/s  rust-png   1505 MB/s  libpng/clever 0.887  rust/clever 0.609
+Triangles.png                       3841x2161   33201604 B:  clever   1482 MB/s  libpng   1552 MB/s  rust-png   1796 MB/s  libpng/clever 0.962  rust/clever 0.825
+GluedPaper_Textures_03.png          3000x4500   54000000 B:  clever    626 MB/s  libpng    657 MB/s  rust-png    716 MB/s  libpng/clever 0.950  rust/clever 0.871
+Safari-Background_California-Dogface-Butterfly.661.png  6000x6000  144000000 B:  clever   2659 MB/s  libpng   2371 MB/s  rust-png   3456 MB/s  libpng/clever 1.116  rust/clever 0.767
+BS220_Stickers_StepTwo.png          2936x3962   11632432 B:  clever   1176 MB/s  libpng    863 MB/s  rust-png   2170 MB/s  libpng/clever 1.350  rust/clever 0.542
+2000011.png                         3840x2160   66355200 B:  clever    774 MB/s  libpng    774 MB/s  rust-png   1203 MB/s  libpng/clever 1.012  rust/clever 0.648
+== encode
+adam7-1920x1080-rgb.png          6220800 B:  clever-6 9.9 MB/s 2699591 B  libpng-6 13.0 MB/s 2703548 B  rust-balanced 31.0 MB/s 2981689 B  clever-1 163.6 MB/s 3195447 B  libpng-1 111.9 MB/s 3195573 B  rust-fast 979.5 MB/s 3039919 B  libpng6/clever6 0.763  libpng1/clever1 1.457  rustbal/clever6 0.320
+gray16-1024x1024.png             2097152 B:  clever-6 25.9 MB/s 1491108 B  libpng-6 24.6 MB/s 1493160 B  rust-balanced 44.9 MB/s 1527126 B  clever-1 122.0 MB/s 1525749 B  libpng-1 74.2 MB/s 1532501 B  rust-fast 681.3 MB/s 1694077 B  libpng6/clever6 1.053  libpng1/clever1 1.644  rustbal/clever6 0.578
+icon-256x256-rgba.png             262144 B:  clever-6 10.5 MB/s 115134 B  libpng-6 13.3 MB/s 115303 B  rust-balanced 31.2 MB/s 129138 B  clever-1 165.0 MB/s 136793 B  libpng-1 115.5 MB/s 136974 B  rust-fast 1155.7 MB/s 124538 B  libpng6/clever6 0.788  libpng1/clever1 1.426  rustbal/clever6 0.337
+photo-1920x1080-rgb.png          6220800 B:  clever-6 10.1 MB/s 2699591 B  libpng-6 13.2 MB/s 2703548 B  rust-balanced 31.4 MB/s 2981689 B  clever-1 163.9 MB/s 3195447 B  libpng-1 112.5 MB/s 3195573 B  rust-fast 988.2 MB/s 3039919 B  libpng6/clever6 0.770  libpng1/clever1 1.457  rustbal/clever6 0.323
+photo-3840x2160-rgba.png        33177600 B:  clever-6 8.9 MB/s 13965253 B  libpng-6 10.7 MB/s 13986854 B  rust-balanced 24.8 MB/s 15267623 B  clever-1 165.5 MB/s 16538946 B  libpng-1 110.8 MB/s 16563041 B  rust-fast 915.2 MB/s 15077147 B  libpng6/clever6 0.823  libpng1/clever1 1.497  rustbal/clever6 0.359
+out/bench/corpus/sprite-512x512-pal8.png: indexed images are skipped (the png crate's encoder needs its palette API)
+ui-1920x1080-rgba.png            8294400 B:  clever-6 130.8 MB/s 238203 B  libpng-6 95.2 MB/s 238553 B  rust-balanced 134.8 MB/s 254237 B  clever-1 730.7 MB/s 441253 B  libpng-1 241.9 MB/s 441889 B  rust-fast 1637.7 MB/s 1605857 B  libpng6/clever6 1.376  libpng1/clever1 2.997  rustbal/clever6 0.969
+ui-2560x1440-rgb.png            11059200 B:  clever-6 126.9 MB/s 388625 B  libpng-6 77.5 MB/s 389192 B  rust-balanced 110.3 MB/s 399354 B  clever-1 644.1 MB/s 690864 B  libpng-1 226.5 MB/s 691875 B  rust-fast 1342.3 MB/s 2722359 B  libpng6/clever6 1.626  libpng1/clever1 2.850  rustbal/clever6 1.152
+Folder_512x512@2x.png            4194304 B:  clever-6 34.4 MB/s 515936 B  libpng-6 24.8 MB/s 516683 B  rust-balanced 35.5 MB/s 520936 B  clever-1 322.0 MB/s 696894 B  libpng-1 146.6 MB/s 697860 B  rust-fast 908.3 MB/s 714528 B  libpng6/clever6 1.387  libpng1/clever1 2.201  rustbal/clever6 0.974
+beachball_albedo.png            25165824 B:  clever-6 78.6 MB/s 1674990 B  libpng-6 52.2 MB/s 1677397 B  rust-balanced 83.2 MB/s 1686356 B  clever-1 540.5 MB/s 2405203 B  libpng-1 196.4 MB/s 2408728 B  rust-fast 1147.6 MB/s 2223254 B  libpng6/clever6 1.489  libpng1/clever1 2.772  rustbal/clever6 0.934
+tap_sheet_sdf_4k.png            21811200 B:  clever-6 316.6 MB/s 576197 B  libpng-6 151.6 MB/s 577091 B  rust-balanced 397.3 MB/s 588740 B  clever-1 1013.2 MB/s 810522 B  libpng-1 242.1 MB/s 811044 B  rust-fast 3020.3 MB/s 1043549 B  libpng6/clever6 2.086  libpng1/clever1 4.199  rustbal/clever6 0.793
+Triangles.png                   33201604 B:  clever-6 514.9 MB/s 462438 B  libpng-6 164.2 MB/s 488160 B  rust-balanced 495.1 MB/s 455798 B  clever-1 1329.1 MB/s 719044 B  libpng-1 257.1 MB/s 781495 B  rust-fast 2141.1 MB/s 777796 B  libpng6/clever6 3.132  libpng1/clever1 5.159  rustbal/clever6 1.035
+GluedPaper_Textures_03.png      54000000 B:  clever-6 31.1 MB/s 8869933 B  libpng-6 32.3 MB/s 8883565 B  rust-balanced 29.6 MB/s 8612638 B  clever-1 290.1 MB/s 10767475 B  libpng-1 148.5 MB/s 10783431 B  rust-fast 827.3 MB/s 19429674 B  libpng6/clever6 0.963  libpng1/clever1 1.952  rustbal/clever6 1.046
+Safari-Background_California-Dogface-Butterfly.661.png 144000000 B:  clever-6 596.2 MB/s 1071789 B  libpng-6 217.3 MB/s 1073378 B  rust-balanced 675.2 MB/s 1033529 B  clever-1 1483.0 MB/s 2075824 B  libpng-1 307.8 MB/s 2078858 B  rust-fast 2262.3 MB/s 1952429 B  libpng6/clever6 2.735  libpng1/clever1 4.830  rustbal/clever6 0.882
+/Applications/iMovie.app/Contents/PlugIns/MediaProviders/MotionEffect.fxp/Contents/Resources/Templates.localized/Titles.localized/Styles.localized/Stickers.localized/Sidebar Title.localized/Media/BS220_Stickers_StepTwo.png: indexed images are skipped (the png crate's encoder needs its palette API)
+2000011.png                     66355200 B:  clever-6 124.0 MB/s 5771635 B  libpng-6 79.6 MB/s 5782860 B  rust-balanced 131.3 MB/s 5936127 B  clever-1 563.1 MB/s 6890530 B  libpng-1 188.9 MB/s 6887586 B  rust-fast 1465.9 MB/s 7018311 B  libpng6/clever6 1.556  libpng1/clever1 2.980  rustbal/clever6 0.945
+== zlib
+inflate photo-1920x1080-rgb.png        6221880 B: clever    721 MB/s  zlib    678  flate2    468  fdeflate    908  zlib/clever 1.064  flate2/clever 1.539  fdeflate/clever 0.792
+deflate photo-1920x1080-rgb.png      L1: clever  179.6 MB/s   3195390 B  zlib  171.7 MB/s   3190848 B  flate2  232.6 MB/s   3105283 B  fdeflate 1690.2 MB/s   3039862 B  zlib/clever 1.047
+deflate photo-1920x1080-rgb.png      L6: clever   17.5 MB/s   2974082 B  zlib   22.9 MB/s   2975222 B  flate2   31.9 MB/s   2981632 B  zlib/clever 0.766
+deflate photo-1920x1080-rgb.png      L9: clever   17.6 MB/s   2974082 B  zlib   22.9 MB/s   2975222 B  flate2   32.0 MB/s   2981632 B  zlib/clever 0.768
+inflate ui-1920x1080-rgba.png          8295480 B: clever   5995 MB/s  zlib   5507  flate2   4155  fdeflate   8055  zlib/clever 1.092  flate2/clever 1.443  fdeflate/clever 0.742
+deflate ui-1920x1080-rgba.png        L1: clever 1164.5 MB/s    441196 B  zlib  618.5 MB/s    441196 B  flate2 1632.4 MB/s    463514 B  fdeflate 2633.9 MB/s   1605519 B  zlib/clever 1.890
+deflate ui-1920x1080-rgba.png        L6: clever  144.4 MB/s    237757 B  zlib  127.8 MB/s    237757 B  flate2  142.6 MB/s    254201 B  zlib/clever 1.133
+deflate ui-1920x1080-rgba.png        L9: clever   11.9 MB/s    210565 B  zlib   11.9 MB/s    210571 B  flate2   46.9 MB/s    227658 B  zlib/clever 1.004
+inflate photo-3840x2160-rgba.png      33179760 B: clever    685 MB/s  zlib    709  flate2    454  fdeflate    836  zlib/clever 0.964  flate2/clever 1.506  fdeflate/clever 0.819
+deflate photo-3840x2160-rgba.png     L1: clever  180.1 MB/s  16538889 B  zlib  167.9 MB/s  16538768 B  flate2  221.7 MB/s  16171855 B  fdeflate 1462.7 MB/s  15077090 B  zlib/clever 1.072
+deflate photo-3840x2160-rgba.png     L6: clever   13.6 MB/s  15241554 B  zlib   16.6 MB/s  15246596 B  flate2   24.7 MB/s  15267566 B  zlib/clever 0.822
+deflate photo-3840x2160-rgba.png     L9: clever   12.8 MB/s  15231230 B  zlib   15.7 MB/s  15236784 B  flate2   22.9 MB/s  15256333 B  zlib/clever 0.823
+== wasm (Node v24.14.1)
+decode ui-1920x1080-rgba.png  direct 427 MB/s  llvm 675 MB/s  direct/llvm time 1.583
+encode L6 ui-1920x1080-rgba.png  direct 49 MB/s  llvm 108 MB/s  direct/llvm time 2.193
+decode photo-1920x1080-rgb.png  direct 352 MB/s  llvm 473 MB/s  direct/llvm time 1.342
+encode L6 photo-1920x1080-rgb.png  direct 7 MB/s  llvm 8 MB/s  direct/llvm time 1.142
+decode sprite-512x512-pal8.png  direct 586 MB/s  llvm 863 MB/s  direct/llvm time 1.473
+== load after: 3.06 3.10 3.41

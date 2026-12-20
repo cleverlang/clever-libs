@@ -1,0 +1,9 @@
+# Real PNGs shipped with macOS (not redistributed): bench/run.sh uses those present.
+/System/Library/CoreServices/IconsetResources.bundle/Contents/Resources/Folder_512x512@2x.png
+/Applications/Beachball.app/Contents/Resources/beachball_albedo.png
+/System/Library/PrivateFrameworks/VectorKit.framework/Versions/A/Resources/tap_sheet_sdf_4k.png
+/Applications/iMovie.app/Contents/PlugIns/MediaProviders/MotionEffect.fxp/Contents/Resources/Templates.localized/Generators.localized/Patterns.localized/Abstract.localized/Media/Triangles.png
+/Applications/iMovie.app/Contents/PlugIns/MediaProviders/MotionEffect.fxp/Contents/Resources/Templates.localized/Titles.localized/Styles.localized/Stickers.localized/Title Over Footage.localized/Media/GluedPaper_Textures_03.png
+/Library/Developer/CoreSimulator/Volumes/iOS_24A434/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.0.simruntime/Contents/Resources/RuntimeRoot/System/Cryptexes/OS/System/Library/PrivateFrameworks/MobileSafari.framework/Background Images/Safari-Background_California-Dogface-Butterfly.661.png
+/Applications/iMovie.app/Contents/PlugIns/MediaProviders/MotionEffect.fxp/Contents/Resources/Templates.localized/Titles.localized/Styles.localized/Stickers.localized/Sidebar Title.localized/Media/BS220_Stickers_StepTwo.png
+/Applications/iMovie.app/Contents/PlugIns/MediaProviders/MotionEffect.fxp/Contents/Resources/Templates.localized/Transitions.localized/Styles.localized/Dots Transition 02.localized/Media/2000011.png

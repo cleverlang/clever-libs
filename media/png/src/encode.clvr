@@ -1,0 +1,137 @@
+package png
+
+// PNG encoding: an image in the stored layout (FMT_RAW: rows of packed samples, 16-bit
+// samples big-endian, palette indices) to a PNG datastream with one IDAT chunk.
+//
+// - Filters as libpng chooses them by default: None for indexed images and bit depths
+//   below 8; otherwise, per row, the one of the five whose filtered bytes, read as signed,
+//   have the smallest sum of magnitudes (ties to the lower type). Level 0 filters nothing.
+// - The filtered rows are compressed as one zlib stream at the level given (0..9, zlib's
+//   meanings), straight into the destination after the IDAT chunk header; for the lazy
+//   levels with filtering on, matches of 5 bytes or less are dropped as libpng's
+//   Z_FILTERED strategy drops them.
+// - Indexed images take a palette of RGBA entries: PLTE gets their colors, tRNS their
+//   alphas up to the last that is not 255 (none if all are 255).
+//
+// Workspace (encodeWsSize): the deflate workspace, then the filtered rows.
+
+const ENC_F: U64 = 335616u64     // E_WS rounded up to 64
+
+// The filtered image's size for w x h at `bits` per pixel, or SIZE_LIMIT + 1.
+fun encFilteredSize(w: U64, h: U64, ct: U64, d: U64): U64 {
+  if (w == 0u64 || h == 0u64 || w > 0x7FFFFFFFu64 || h > 0x7FFFFFFFu64 || !validDepth(ct, d)) { return SIZE_LIMIT + 1u64 }
+  filteredSize(w, h, (channelsOf(ct) & 7u64) *% (d & 31u64))
+}
+
+// The workspace bytes encodePng needs, or an error.
+fun encodeWsSize(w: U64, h: U64, ct: U64, d: U64): U64 {
+  val f = encFilteredSize(w, h, ct, d)
+  if (f > SIZE_LIMIT) { return perr(ERR_ARGUMENT) }
+  ENC_F + f
+}
+
+// The most encodePng writes for such an image with n palette entries: signature, IHDR,
+// PLTE and tRNS, IDAT around the zlib bound of the filtered rows, IEND.
+fun encodeBound(w: U64, h: U64, ct: U64, d: U64, n: U64): U64 {
+  val f = encFilteredSize(w, h, ct, d)
+  if (f > SIZE_LIMIT || n > 256u64) { return perr(ERR_ARGUMENT) }
+  // f <= 2^62, so the zlib bound is below 2^63 and the sum does not wrap
+  81u64 +% 4u64 *% n +% zlibBound(f)
+}
+
+inline fun put8(b: &mut Bytes, at: U64, v: U64) { if (at < b.len) { b[at] = v.truncU8() } }
+
+// A chunk's 4-byte length, type and CRC around data dst[at + 8, at + 8 + len): its CRC
+// written at the end, the end returned.
+fun putChunk(dst: &mut Bytes, at: U64, typ: U32, len: U64): U64 {
+  if (at > dst.len || len > dst.len - at || dst.len - at - len < 12u64 || len > 0x7FFFFFFFu64) { return perr(ERR_DST_TOO_SMALL) }
+  dst.storeBe32(at, len.truncU32())
+  dst.storeBe32(at + 4u64, typ)
+  dst.storeBe32(at + 8u64 + len, crc32Update(0u32, dst, at + 4u64, len + 4u64))
+  at + 12u64 + len
+}
+
+// The filtered rows of the image px (rows of rb bytes) into fb[0, h (rb + 1)).
+fun filterImage(fb: &mut Bytes, px: &Bytes, h: U64, rb: U64, bpp: U64, adaptive: Bool) {
+  if (rb > 0x400000000u64 || h > 0x7FFFFFFFu64 || bpp == 0u64 || bpp > 8u64) { return }
+  var at = 0u64
+  var cur = 0u64
+  for (y in 0u64 until h) {
+    if (at >= fb.len || rb + 1u64 > fb.len - at || cur > px.len || rb > px.len - cur) { return }
+    val prev = if (y == 0u64 || cur < rb) { cur } else { cur - rb }
+    val first = y == 0u64
+    var best = 0u64
+    if (adaptive) {
+      var bestSum = filterRow(fb, at + 1u64, px, cur, prev, rb, bpp, 0u64, first, false)
+      for (ft in 1u64 until 5u64) {
+        val s = filterRow(fb, at + 1u64, px, cur, prev, rb, bpp, ft, first, false)
+        if (s < bestSum) { bestSum = s; best = ft }
+      }
+    }
+    fb[at] = best.truncU8()
+    val _w = filterRow(fb, at + 1u64, px, cur, prev, rb, bpp, best, first, true)
+    at = at + 1u64 + rb
+    cur = cur + rb
+  }
+}
+
+// Encodes the w x h image px (color type ct, bit depth d, the stored layout) with the
+// palette pal (RGBA entries; indexed images only) at `level` into dst: the PNG's size, or
+// an error.
+fun encodePng(dst: &mut Bytes, px: &Bytes, w: U64, h: U64, ct: U64, d: U64, pal: &Bytes, level: U64, ws: &mut Bytes): U64 {
+  if (w == 0u64 || h == 0u64 || w > 0x7FFFFFFFu64 || h > 0x7FFFFFFFu64 || !validDepth(ct, d) || level > 9u64) {
+    return perr(ERR_ARGUMENT)
+  }
+  val bits = (channelsOf(ct) & 7u64) *% (d & 31u64)
+  val rb = rowBytes(w, bits)
+  val raw = mulCapped(rb, h)
+  if (raw > px.len) { return perr(ERR_ARGUMENT) }
+  val n = pal.len / 4u64
+  if (ct == 3u64 && (pal.len % 4u64 != 0u64 || n == 0u64 || n > (1u64 << (d & 15u64)))) { return perr(ERR_ARGUMENT) }
+  if (ct != 3u64 && pal.len != 0u64) { return perr(ERR_ARGUMENT) }
+  val f = encFilteredSize(w, h, ct, d)
+  if (f > SIZE_LIMIT || ws.len < ENC_F || f > ws.len - ENC_F) { return perr(ERR_WS_TOO_SMALL) }
+  // signature and IHDR
+  if (dst.len < 33u64) { return perr(ERR_DST_TOO_SMALL) }
+  dst.storeBe64(0u64, PNG_SIG)
+  dst.storeBe32(16u64, w.truncU32())
+  dst.storeBe32(20u64, h.truncU32())
+  dst[24] = d.truncU8()
+  dst[25] = ct.truncU8()
+  dst[26] = 0u8
+  dst[27] = 0u8
+  dst[28] = 0u8
+  var at = putChunk(dst, 8u64, T_IHDR, 13u64)
+  if (isError(at)) { return at }
+  // PLTE and tRNS
+  if (ct == 3u64) {
+    if (at > dst.len || 3u64 * n > dst.len - at || dst.len - at - 3u64 * n < 8u64) { return perr(ERR_DST_TOO_SMALL) }
+    var nt = 0u64
+    for (i in 0u64 until n) {
+      put8(dst, at +% 8u64 +% 3u64 *% i, get8(pal, 4u64 *% i))
+      put8(dst, at +% 9u64 +% 3u64 *% i, get8(pal, 4u64 *% i +% 1u64))
+      put8(dst, at +% 10u64 +% 3u64 *% i, get8(pal, 4u64 *% i +% 2u64))
+      if (get8(pal, 4u64 *% i +% 3u64) != 255u64) { nt = i + 1u64 }
+    }
+    at = putChunk(dst, at, T_PLTE, 3u64 * n)
+    if (isError(at)) { return at }
+    if (nt > 0u64) {
+      if (at > dst.len || nt > dst.len - at || dst.len - at - nt < 8u64) { return perr(ERR_DST_TOO_SMALL) }
+      for (i in 0u64 until nt) { put8(dst, at +% 8u64 +% i, get8(pal, 4u64 *% i +% 3u64)) }
+      at = putChunk(dst, at, T_TRNS, nt)
+      if (isError(at)) { return at }
+    }
+  }
+  // the filtered rows, then the zlib stream straight into the IDAT chunk
+  val adaptive = level > 0u64 && ct != 3u64 && d >= 8u64
+  filterImage(ws.sub(ENC_F, f), px, h, rb, if (bits < 8u64) { 1u64 } else { bits / 8u64 }, adaptive)
+  if (at > dst.len || dst.len - at < 8u64) { return perr(ERR_DST_TOO_SMALL) }
+  val zend = zlibIntoS(dst, at + 8u64, ws.sub(ENC_F, f), level, adaptive, ws.sub(0u64, E_WS))
+  if (isError(zend)) { return zend }
+  if (zend < at + 8u64) { return perr(ERR_ARGUMENT) }
+  val zlen = zend - at - 8u64
+  if (zlen > 0x7FFFFFFFu64) { return perr(ERR_TOO_LARGE) }
+  at = putChunk(dst, at, T_IDAT, zlen)
+  if (isError(at)) { return at }
+  putChunk(dst, at, T_IEND, 0u64)
+}

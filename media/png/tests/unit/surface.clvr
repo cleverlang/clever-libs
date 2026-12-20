@@ -1,0 +1,20 @@
+package unit
+
+import png.*
+
+// A user of the png package's whole public surface: clever.lock pins the trust surface
+// (code and spec hashes, laws and their status, intrinsics) of every definition these
+// reach, so a change to any of them shows up as a lock difference (tests/run.sh).
+
+fun decodeRaw(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 = decodePng(dst, src, FMT_RAW, ws)
+
+fun decodeRgba(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 = decodePng(dst, src, FMT_RGBA8, ws)
+
+fun encode(dst: &mut Bytes, px: &Bytes, w: U64, h: U64, ct: U64, d: U64, pal: &Bytes, level: U64, ws: &mut Bytes): U64 =
+  encodePng(dst, px, w, h, ct, d, pal, level, ws)
+
+fun inflate(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 = inflateZlib(dst, src, 0u64, src.len, ws, false)
+
+fun deflate(dst: &mut Bytes, src: &Bytes, level: U64, ws: &mut Bytes): U64 = zlibInto(dst, 0u64, src, level, ws)
+
+fun checksums(src: &Bytes): U64 = (crc32Update(0u32, src, 0u64, src.len).toU64() << 32) | adler32Update(1u32, src, 0u64, src.len).toU64()

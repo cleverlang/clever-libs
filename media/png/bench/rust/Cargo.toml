@@ -1,0 +1,22 @@
+[package]
+name = "rustpng_bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The Rust implementations the benchmarks compare with, as a static library the C
+# harnesses link (bench/run.sh builds it with -C target-cpu=native).
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+png = "=0.18.1"
+flate2 = "=1.1.11"
+fdeflate = "=0.3.7"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

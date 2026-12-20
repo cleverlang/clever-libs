@@ -1,0 +1,1155 @@
+package png
+
+// Scanline filters (ISO/IEC 15948 §9): reconstruction for the decoder, the five filters for
+// the encoder. A row is reconstructed into `out` from its filtered bytes `raw` and the
+// reconstructed previous row `prev` (zeros above the first row); `bpp` is the filters'
+// bytes per pixel, max(1, bits per pixel / 8). With x the filtered byte, a the
+// reconstructed byte bpp to the left (0 before the row), b the one above and c the one
+// above a:
+//   0 None  x        1 Sub  x + a        2 Up  x + b
+//   3 Average  x + floor((a + b) / 2)    4 Paeth  x + paeth(a, b, c)
+// all modulo 256.
+//
+// - Up is a 16-byte vector add.
+// - Sub is a prefix sum: 16 bytes (15 for bpp 3, 12 for bpp 6) per step in a Vec<U8, 16>,
+//   shifted-and-added log2(pixels) times, plus the previous step's last pixel broadcast.
+// - Average and Paeth depend on the pixel just reconstructed. They run in scalar code, a
+//   pixel per step for bpp 3 and 4 with its channels as independent chains (the core
+//   overlaps them), and byte by byte otherwise (bpp apart, so also bpp chains).
+// - Paeth is the branch-free form of law paeth_spec: pa = |b - c|, pb = |a - c|,
+//   pc = |a + b - 2c|, compared without the signed p of the specification.
+
+// ---------------------------------------------------------------- Paeth
+
+// ISO/IEC 15948 §9.4, as written: p = a + b - c, then the nearest of a, b, c (ties in that
+// order). The specification of `paeth`. Every quantity is offset by 256 so that it stays
+// unsigned (the kernel's bit-blaster takes unsigned words): P = p + 256, and
+// |p - x| = |P - (x + 256)|.
+inline fun absDiff(x: U32, y: U32): U32 = if (x > y) { x - y } else { y - x }
+
+fun paethRef(a: U8, b: U8, c: U8): U8 {
+  val p = a.toU32() + b.toU32() + 256u32 - c.toU32()
+  val pa = absDiff(p, a.toU32() + 256u32)
+  val pb = absDiff(p, b.toU32() + 256u32)
+  val pc = absDiff(p, c.toU32() + 256u32)
+  if (pa <= pb && pa <= pc) { a } else if (pb <= pc) { b } else { c }
+}
+
+// The predictor on bytes held in U32s (a, b, c < 256): |p - a| = |b - c|, |p - b| = |a - c|,
+// |p - c| = |a + b - 2c|, each a difference of non-negative values.
+inline fun paeth(a: U32, b: U32, c: U32): U32 {
+  val pa = if (b > c) { b - c } else { c - b }
+  val pb = if (a > c) { a - c } else { c - a }
+  val s = a +% b      // inputs are bytes: no wrap (law paeth_spec)
+  val c2 = c +% c
+  val pc = if (s > c2) { s - c2 } else { c2 - s }
+  if (pa <= pb && pa <= pc) { a } else if (pb <= pc) { b } else { c }
+}
+
+law paeth_spec(a: U8, b: U8, c: U8): paeth(a.toU32(), b.toU32(), c.toU32()) == paethRef(a, b, c).toU32()
+  proof by bv
+
+// The predictor is one of its three inputs, so a reconstructed byte stays a byte.
+law paeth_is_input(a: U32, b: U32, c: U32): !(a < 256u32 && b < 256u32 && c < 256u32) ||
+    (paeth(a, b, c) == a || paeth(a, b, c) == b || paeth(a, b, c) == c)
+  proof by bv
+
+// ---------------------------------------------------------------- reconstruction
+//
+// Rows are reconstructed in place: b[cur, cur + n) holds the filtered bytes and receives
+// the reconstructed ones; b[prev, prev + n) is the reconstructed row above, unless `first`
+// (the first row of an image or pass, where b = c = 0: Up is None, Paeth is Sub, Average
+// adds a / 2). Every function checks its ranges against b and does nothing outside them.
+
+inline fun rowsOk(b: &Bytes, cur: U64, prev: U64, n: U64): Bool =
+  cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev
+
+// Sub for any bpp, from byte `from` on (the bytes before it already reconstructed).
+fun subTail(b: &mut Bytes, cur: U64, n: U64, from: U64, bpp: U64) {
+  if (cur > b.len || n > b.len - cur || bpp == 0u64) { return }
+  for (i in from until n) {
+    if (i >= bpp) { b[cur + i] = b[cur + i] +% b[cur + i - bpp] }
+  }
+}
+
+// Sub: a prefix sum per vector, 16 bytes a step for bpp 1, 2, 4 and 8, 15 for bpp 3 and 12
+// for bpp 6 (the lanes past them are stored back as they were loaded, unchanged).
+fun subRow(b: &mut Bytes, cur: U64, n: U64, bpp: U64) {
+  if (cur > b.len || n > b.len - cur) { return }
+  val z = Vec<U8, 16>.splat(0u8)
+  var carry = z
+  var i = 0u64
+  if (bpp == 4u64) {
+    while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur) decreases (n - i) {
+      var v = Vec<U8, 16>.loadLe(b, cur + i)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+      v = v +% carry
+      v.storeLe(b, cur + i)
+      carry = v.shuffle(12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15)
+      i = i + 16u64
+    }
+  } else if (bpp == 3u64) {
+    val keep = Vec<U8, 16>(255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0)
+    while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur) decreases (n - i) {
+      val x = Vec<U8, 16>.loadLe(b, cur + i)
+      var v = x +% shuffle2(x, z, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3)
+      v = blend(keep, v +% carry, x)
+      v.storeLe(b, cur + i)
+      carry = v.shuffle(12, 13, 14, 12, 13, 14, 12, 13, 14, 12, 13, 14, 12, 13, 14, 12)
+      i = i + 15u64
+    }
+  } else if (bpp == 1u64) {
+    while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur) decreases (n - i) {
+      var v = Vec<U8, 16>.loadLe(b, cur + i)
+      v = v +% shuffle2(v, z, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
+      v = v +% shuffle2(v, z, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+      v = v +% carry
+      v.storeLe(b, cur + i)
+      carry = v.shuffle(15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15)
+      i = i + 16u64
+    }
+  } else if (bpp == 2u64) {
+    while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur) decreases (n - i) {
+      var v = Vec<U8, 16>.loadLe(b, cur + i)
+      v = v +% shuffle2(v, z, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+      v = v +% carry
+      v.storeLe(b, cur + i)
+      carry = v.shuffle(14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15)
+      i = i + 16u64
+    }
+  } else if (bpp == 8u64) {
+    while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur) decreases (n - i) {
+      var v = Vec<U8, 16>.loadLe(b, cur + i)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+      v = v +% carry
+      v.storeLe(b, cur + i)
+      carry = v.shuffle(8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15)
+      i = i + 16u64
+    }
+  } else if (bpp == 6u64) {
+    val keep = Vec<U8, 16>(255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0)
+    while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur) decreases (n - i) {
+      val x = Vec<U8, 16>.loadLe(b, cur + i)
+      val v = blend(keep, x +% shuffle2(x, z, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9) +% carry, x)
+      v.storeLe(b, cur + i)
+      carry = v.shuffle(6, 7, 8, 9, 10, 11, 6, 7, 8, 9, 10, 11, 6, 7, 8, 9)
+      i = i + 12u64
+    }
+  }
+  subTail(b, cur, n, i, bpp)
+}
+
+// Up: 16 bytes a step, then the tail.
+fun upRow(b: &mut Bytes, cur: U64, prev: U64, n: U64) {
+  if (!rowsOk(b, cur, prev, n)) { return }
+  var i = 0u64
+  while (i <= n && n - i >= 16u64 && cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev) decreases (n - i) {
+    (Vec<U8, 16>.loadLe(b, cur + i) +% Vec<U8, 16>.loadLe(b, prev + i)).storeLe(b, cur + i)
+    i = i + 16u64
+  }
+  for (j in i until n) { b[cur + j] = b[cur + j] +% b[prev + j] }
+}
+
+// Average (first: the row above is zeros).
+fun avgRow(b: &mut Bytes, cur: U64, prev: U64, n: U64, bpp: U64, first: Bool) {
+  if (!rowsOk(b, cur, prev, n) || bpp == 0u64) { return }
+  if (first) {
+    for (i in bpp until n) { b[cur + i] = b[cur + i] +% (b[cur + i - bpp] >> 1) }
+    return
+  }
+  val m = if (bpp < n) { bpp } else { n }
+  for (i in 0u64 until m) { b[cur + i] = b[cur + i] +% (b[prev + i] >> 1) }
+  var i = m
+  if (bpp == 4u64 && n >= 4u64) {
+    // one pixel per step in the low 4 lanes of a vector: the floor average of a and b is
+    // (a & b) + ((a ^ b) >> 1)
+    var a = Vec<U8, 16>.from(Vec<U32, 4>(b.loadLe32(cur), 0u32, 0u32, 0u32))
+    while (i <= n && n - i >= 4u64 && cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev) decreases (n - i) {
+      val up = Vec<U8, 16>.from(Vec<U32, 4>(b.loadLe32(prev + i), 0u32, 0u32, 0u32))
+      val x = Vec<U8, 16>.from(Vec<U32, 4>(b.loadLe32(cur + i), 0u32, 0u32, 0u32))
+      a = x +% ((a & up) +% ((a ^ up) >> 1))
+      b.storeLe32(cur + i, Vec<U32, 4>.from(a).lane(0))
+      i = i + 4u64
+    }
+  } else if (bpp == 3u64 && n >= 3u64) {
+    var a0 = b[cur].toU32()
+    var a1 = b[cur + 1u64].toU32()
+    var a2 = b[cur + 2u64].toU32()
+    while (i <= n && n - i >= 3u64 && cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev) decreases (n - i) {
+      a0 = b[cur + i].toU32() +% (((a0 & 255u32) +% b[prev + i].toU32()) >> 1)
+      a1 = b[cur + i + 1u64].toU32() +% (((a1 & 255u32) +% b[prev + i + 1u64].toU32()) >> 1)
+      a2 = b[cur + i + 2u64].toU32() +% (((a2 & 255u32) +% b[prev + i + 2u64].toU32()) >> 1)
+      b[cur + i] = a0.truncU8()
+      b[cur + i + 1u64] = a1.truncU8()
+      b[cur + i + 2u64] = a2.truncU8()
+      i = i + 3u64
+    }
+  }
+  for (j in i until n) {
+    if (j >= bpp) { b[cur + j] = b[cur + j] +% ((b[cur + j - bpp].toU32() +% b[prev + j].toU32()) >> 1).truncU8() }
+  }
+}
+
+// Paeth (never called for a first row: there it is Sub).
+fun paethRow(b: &mut Bytes, cur: U64, prev: U64, n: U64, bpp: U64) {
+  if (!rowsOk(b, cur, prev, n) || bpp == 0u64) { return }
+  // the first pixel: a = c = 0, so the predictor is b
+  val m = if (bpp < n) { bpp } else { n }
+  for (i in 0u64 until m) { b[cur + i] = b[cur + i] +% b[prev + i] }
+  var i = m
+  if (bpp == 4u64 && n >= 4u64) {
+    var a0 = b[cur].toU32()
+    var a1 = b[cur + 1u64].toU32()
+    var a2 = b[cur + 2u64].toU32()
+    var a3 = b[cur + 3u64].toU32()
+    var c0 = b[prev].toU32()
+    var c1 = b[prev + 1u64].toU32()
+    var c2 = b[prev + 2u64].toU32()
+    var c3 = b[prev + 3u64].toU32()
+    while (i <= n && n - i >= 4u64 && cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev) decreases (n - i) {
+      val b0 = b[prev + i].toU32()
+      val b1 = b[prev + i + 1u64].toU32()
+      val b2 = b[prev + i + 2u64].toU32()
+      val b3 = b[prev + i + 3u64].toU32()
+      a0 = (b[cur + i].toU32() +% paeth(a0, b0, c0)) & 255u32
+      a1 = (b[cur + i + 1u64].toU32() +% paeth(a1, b1, c1)) & 255u32
+      a2 = (b[cur + i + 2u64].toU32() +% paeth(a2, b2, c2)) & 255u32
+      a3 = (b[cur + i + 3u64].toU32() +% paeth(a3, b3, c3)) & 255u32
+      b.storeLe32(cur + i, a0 | (a1 << 8) | (a2 << 16) | (a3 << 24))
+      c0 = b0
+      c1 = b1
+      c2 = b2
+      c3 = b3
+      i = i + 4u64
+    }
+  } else if (bpp == 3u64 && n >= 3u64) {
+    var a0 = b[cur].toU32()
+    var a1 = b[cur + 1u64].toU32()
+    var a2 = b[cur + 2u64].toU32()
+    var c0 = b[prev].toU32()
+    var c1 = b[prev + 1u64].toU32()
+    var c2 = b[prev + 2u64].toU32()
+    while (i <= n && n - i >= 3u64 && cur <= b.len && n <= b.len - cur && prev <= b.len && n <= b.len - prev) decreases (n - i) {
+      val b0 = b[prev + i].toU32()
+      val b1 = b[prev + i + 1u64].toU32()
+      val b2 = b[prev + i + 2u64].toU32()
+      a0 = (b[cur + i].toU32() +% paeth(a0, b0, c0)) & 255u32
+      a1 = (b[cur + i + 1u64].toU32() +% paeth(a1, b1, c1)) & 255u32
+      a2 = (b[cur + i + 2u64].toU32() +% paeth(a2, b2, c2)) & 255u32
+      b[cur + i] = a0.truncU8()
+      b[cur + i + 1u64] = a1.truncU8()
+      b[cur + i + 2u64] = a2.truncU8()
+      c0 = b0
+      c1 = b1
+      c2 = b2
+      i = i + 3u64
+    }
+  }
+  for (j in i until n) {
+    if (j >= bpp) {
+      b[cur + j] = b[cur + j] +% paeth(b[cur + j - bpp].toU32(), b[prev + j].toU32(), b[prev + j - bpp].toU32()).truncU8()
+    }
+  }
+}
+
+// Reconstructs the row b[cur, cur + n) filtered with type ft (0..4) in place.
+fun unfilterRow(b: &mut Bytes, cur: U64, prev: U64, n: U64, bpp: U64, ft: U64, first: Bool) {
+  if (ft == 1u64 || (first && ft == 4u64)) { subRow(b, cur, n, bpp) }
+  else if (ft == 2u64) { if (!first) { upRow(b, cur, prev, n) } }
+  else if (ft == 3u64) { avgRow(b, cur, prev, n, bpp, first) }
+  else if (ft == 4u64) { paethRow(b, cur, prev, n, bpp) }
+}
+
+// ---------------------------------------------------------------- several rows at once
+//
+// Average and Paeth take the byte just reconstructed, so a row is one chain of dependent
+// steps, and a vector of one row's pixels has to wait on itself. Different rows are
+// independent but for the row above: row r's pixel x needs row r - 1's pixels x - 1 and x.
+// waveRows runs R consecutive Average/Paeth rows together in one Vec<U8, 16>, each row one
+// pixel behind the row above (a wavefront).
+//
+// - Lanes [rG, rG + G) hold row r's pixel t - r at step t. G is the lane group: 1 byte for
+//   bpp 1 (R = 16 rows), 4 bytes for bpp 2..4 (R = 4) and 8 bytes for bpp 6 and 8 (R = 2).
+// - At step t, a is the previous step's result. b is the previous step's result moved up
+//   one group, with row 0's taken from the row above the group. c is the previous step's b.
+// - A group wider than the pixel (bpp 2, 3, 6) loads and stores G bytes. The lanes past the
+//   pixel compute nothing useful and are stored back as they were loaded: the start of the
+//   pixel to their right, not reconstructed yet. They only ever feed the same lanes of other
+//   groups.
+// - The R - 1 pixels the wavefront has not reached at the start, and those it leaves at the
+//   end, are reconstructed one at a time (wavePixel), in an order that respects the same
+//   dependencies.
+// The predictors are those of the encoder's predict16 (Paeth: law paeth8_spec lane by lane)
+// and avg16 (law avg_floor).
+
+inline fun avg16(a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U8, 16> = (a & b) +% ((a ^ b) >> 1)
+
+// The floor average without a carry out of the byte (avg16's lanes).
+law avg_floor(a: U8, b: U8): ((a & b) +% ((a ^ b) >> 1)).toU32() == (a.toU32() + b.toU32()) >> 1
+  proof by bv
+
+// mode 0: every row Average; 1: every row Paeth; else Paeth in the lanes of pm.
+inline fun wavePred(mode: U64, pm: Vec<U8, 16>, a: Vec<U8, 16>, b: Vec<U8, 16>, c: Vec<U8, 16>): Vec<U8, 16> =
+  if (mode == 0u64) { avg16(a, b) }
+  else if (mode == 1u64) { predict16(4u64, a, b, c) }
+  else { blend(pm, predict16(4u64, a, b, c), avg16(a, b)) }
+
+// Pixel x of the row at b[row..] (the row above at b[up..]), Average or Paeth, one byte at a
+// time. Bytes outside b are left alone (the callers' ranges are inside).
+fun wavePixel(b: &mut Bytes, row: U64, up: U64, x: U64, bpp: U64, isPaeth: Bool) {
+  for (k in 0u64 until bpp) {
+    val i = row +% x *% bpp +% k
+    val j = up +% x *% bpp +% k
+    if (i < b.len && j < b.len) {
+      val a = if (x > 0u64 && i -% bpp < b.len) { b[i -% bpp].toU32() } else { 0u32 }
+      val c = if (x > 0u64 && j -% bpp < b.len) { b[j -% bpp].toU32() } else { 0u32 }
+      val u = b[j].toU32()
+      val p = if (isPaeth) { paeth(a, u, c) } else { (a + u) >> 1 }
+      b[i] = b[i] +% p.truncU8()
+    }
+  }
+}
+
+// The R - 1 pixels before the wavefront (row r: pixels 0 .. R - 2 - r) and the R - 1 after it
+// (row r: the last r), rows in order. pm: bit r set when row r is Paeth.
+fun waveEdge(b: &mut Bytes, cur: U64, stride: U64, np: U64, bpp: U64, R: U64, pm: U64, after: Bool) {
+  if (R > 16u64 || cur < stride) { return }
+  for (r in 0u64 until R) {
+    val row = cur +% r *% stride
+    val up = row -% stride
+    val isP = ((pm >> (r & 15u64)) & 1u64) == 1u64
+    if (after) {
+      for (k in 0u64 until r) { wavePixel(b, row, up, np -% r +% k, bpp, isP) }
+    } else {
+      for (x in 0u64 until R - 1u64 - r) { wavePixel(b, row, up, x, bpp, isP) }
+    }
+  }
+}
+
+// G = 4: rows r = 0..3 at b[cur + r stride..], n = np bpp bytes each (bpp 2, 3 or 4).
+fun wave4(b: &mut Bytes, cur: U64, stride: U64, np: U64, bpp: U64, pm: U64) {
+  if (b.len < 4u64 || cur < stride || bpp < 2u64 || bpp > 4u64 || np < 4u64) { return }
+  waveEdge(b, cur, stride, np, bpp, 4u64, pm, false)
+  val lim = b.len - 4u64
+  val mode = if ((pm & 15u64) == 0u64) { 0u64 } else if ((pm & 15u64) == 15u64) { 1u64 } else { 2u64 }
+  val pmv = Vec<U8, 16>.from(Vec<U32, 4>(if ((pm & 1u64) != 0u64) { 0xFFFFFFFFu32 } else { 0u32 },
+    if ((pm & 2u64) != 0u64) { 0xFFFFFFFFu32 } else { 0u32 }, if ((pm & 4u64) != 0u64) { 0xFFFFFFFFu32 } else { 0u32 },
+    if ((pm & 8u64) != 0u64) { 0xFFFFFFFFu32 } else { 0u32 }))
+  // the lanes of a group that hold the pixel
+  val live = if (bpp == 4u64) { 0xFFFFFFFFu32 } else if (bpp == 3u64) { 0x00FFFFFFu32 } else { 0x0000FFFFu32 }
+  val keep = Vec<U8, 16>.from(Vec<U32, 4>(live, live, live, live))
+  // the state at t = 3: row r's pixel 2 - r (a) and the pixel above it (c); none for row 3
+  val x0 = 2u64 *% bpp
+  val x1 = bpp
+  var A = Vec<U8, 16>.from(Vec<U32, 4>(
+    if (cur +% x0 <= lim) { b.loadLe32(cur +% x0) } else { 0u32 },
+    if (cur +% stride +% x1 <= lim) { b.loadLe32(cur +% stride +% x1) } else { 0u32 },
+    if (cur +% 2u64 *% stride <= lim) { b.loadLe32(cur +% 2u64 *% stride) } else { 0u32 }, 0u32)) & keep
+  var C = Vec<U8, 16>.from(Vec<U32, 4>(
+    if (cur -% stride +% x0 <= lim) { b.loadLe32(cur -% stride +% x0) } else { 0u32 },
+    if (cur +% x1 <= lim) { b.loadLe32(cur +% x1) } else { 0u32 },
+    if (cur +% stride <= lim) { b.loadLe32(cur +% stride) } else { 0u32 }, 0u32)) & keep
+  // row r's pixel t - r is at p_r = cur + r stride + (t - r) bpp; the row above row 0's at pu
+  var t = 3u64
+  var p0 = cur +% 3u64 *% bpp
+  var p1 = cur +% stride +% 2u64 *% bpp
+  var p2 = cur +% 2u64 *% stride +% bpp
+  var p3 = cur +% 3u64 *% stride
+  var pu = p0 -% stride
+  while (t < np && p0 <= lim && p1 <= lim && p2 <= lim && p3 <= lim && pu <= lim) decreases (np - t) {
+    val X = Vec<U8, 16>.from(Vec<U32, 4>(b.loadLe32(p0), b.loadLe32(p1), b.loadLe32(p2), b.loadLe32(p3)))
+    val top = Vec<U8, 16>.from(Vec<U32, 4>(b.loadLe32(pu), 0u32, 0u32, 0u32))
+    val B = shuffle2(A, top, 16, 17, 18, 19, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+    val O = blend(keep, X +% wavePred(mode, pmv, A, B, C), X)
+    val o = Vec<U32, 4>.from(O)
+    b.storeLe32(p0, o.lane(0))
+    b.storeLe32(p1, o.lane(1))
+    b.storeLe32(p2, o.lane(2))
+    b.storeLe32(p3, o.lane(3))
+    A = O
+    C = B
+    p0 = p0 +% bpp
+    p1 = p1 +% bpp
+    p2 = p2 +% bpp
+    p3 = p3 +% bpp
+    pu = pu +% bpp
+    t = t + 1u64
+  }
+  waveEdge(b, cur, stride, np, bpp, 4u64, pm, true)
+}
+
+// G = 1: rows r = 0..15 at b[cur + r stride..], np bytes each (bpp 1). The lanes go through
+// a 16-byte local array: row r's byte t - r at b[cur + r stride + t - r].
+fun wave1(b: &mut Bytes, cur: U64, stride: U64, np: U64, pm: U64) {
+  if (cur < stride || np < 16u64) { return }
+  waveEdge(b, cur, stride, np, 1u64, 16u64, pm, false)
+  val mode = if ((pm & 0xFFFFu64) == 0u64) { 0u64 } else if ((pm & 0xFFFFu64) == 0xFFFFu64) { 1u64 } else { 2u64 }
+  var pa = [0u8; 16]
+  var aa = [0u8; 16]
+  var ca = [0u8; 16]
+  var base = [0u64; 16]
+  for (r in 0u64 until 16u64) {
+    pa[r] = if (((pm >> r) & 1u64) == 1u64) { 255u8 } else { 0u8 }
+    // row r's byte at t: base[r] + t
+    base[r] = cur +% r *% stride -% r
+    if (r < 15u64) {
+      val i = cur +% r *% stride +% 14u64 -% r
+      aa[r] = if (i < b.len) { b[i] } else { 0u8 }
+      ca[r] = if (i -% stride < b.len) { b[i -% stride] } else { 0u8 }
+    }
+  }
+  val pmv = Vec<U8, 16>.loadLe(pa, 0u64)
+  var A = Vec<U8, 16>.loadLe(aa, 0u64)
+  var C = Vec<U8, 16>.loadLe(ca, 0u64)
+  var xa = [0u8; 16]
+  var oa = [0u8; 16]
+  val up = cur -% stride
+  for (t in 15u64 until np) {
+    for (r in 0u64 until 16u64) {
+      val i = base[r] +% t
+      xa[r] = if (i < b.len) { b[i] } else { 0u8 }
+    }
+    val X = Vec<U8, 16>.loadLe(xa, 0u64)
+    val u = up +% t
+    val top = Vec<U8, 16>.splat(if (u < b.len) { b[u] } else { 0u8 })
+    val B = shuffle2(A, top, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
+    val O = X +% wavePred(mode, pmv, A, B, C)
+    O.storeLe(oa, 0u64)
+    for (r in 0u64 until 16u64) {
+      val i = base[r] +% t
+      if (i < b.len) { b[i] = oa[r] }
+    }
+    A = O
+    C = B
+  }
+  waveEdge(b, cur, stride, np, 1u64, 16u64, pm, true)
+}
+
+// G = 8: rows 0 and 1 at b[cur..] and b[cur + stride..], np bpp bytes each (bpp 6 or 8).
+fun wave8(b: &mut Bytes, cur: U64, stride: U64, np: U64, bpp: U64, pm: U64) {
+  if (b.len < 8u64 || cur < stride || (bpp != 6u64 && bpp != 8u64) || np < 2u64) { return }
+  waveEdge(b, cur, stride, np, bpp, 2u64, pm, false)
+  val lim = b.len - 8u64
+  val mode = if ((pm & 3u64) == 0u64) { 0u64 } else if ((pm & 3u64) == 3u64) { 1u64 } else { 2u64 }
+  val pmv = Vec<U8, 16>.from(Vec<U64, 2>(if ((pm & 1u64) != 0u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 },
+    if ((pm & 2u64) != 0u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }))
+  val live = if (bpp == 8u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0x0000FFFFFFFFFFFFu64 }
+  val keep = Vec<U8, 16>.from(Vec<U64, 2>(live, live))
+  // at t = 1: row 0's pixel 0 and the pixel above it; nothing for row 1
+  var A = Vec<U8, 16>.from(Vec<U64, 2>(if (cur <= lim) { b.loadLe64(cur) } else { 0u64 }, 0u64))
+  var C = Vec<U8, 16>.from(Vec<U64, 2>(if (cur -% stride <= lim) { b.loadLe64(cur -% stride) } else { 0u64 }, 0u64))
+  var t = 1u64
+  var p0 = cur +% bpp
+  var p1 = cur +% stride
+  var pu = p0 -% stride
+  while (t < np && p0 <= lim && p1 <= lim && pu <= lim) decreases (np - t) {
+    val X = Vec<U8, 16>.from(Vec<U64, 2>(b.loadLe64(p0), b.loadLe64(p1)))
+    val top = Vec<U8, 16>.from(Vec<U64, 2>(b.loadLe64(pu), 0u64))
+    val B = shuffle2(A, top, 16, 17, 18, 19, 20, 21, 22, 23, 0, 1, 2, 3, 4, 5, 6, 7)
+    val O = blend(keep, X +% wavePred(mode, pmv, A, B, C), X)
+    val o = Vec<U64, 2>.from(O)
+    b.storeLe64(p0, o.lane(0))
+    b.storeLe64(p1, o.lane(1))
+    A = O
+    C = B
+    p0 = p0 +% bpp
+    p1 = p1 +% bpp
+    pu = pu +% bpp
+    t = t + 1u64
+  }
+  waveEdge(b, cur, stride, np, bpp, 2u64, pm, true)
+}
+
+// Rows y.. of the plain image at b[cur..] (row y's first byte; rows `stride` apart, `rb`
+// bytes each, its row above at cur - stride), when the next R rows are all Average or Paeth
+// and the wavefront fits: they are reconstructed, and the number of rows done is returned
+// (0: nothing done, the caller goes row by row). `left` rows remain from y on.
+fun waveRows(b: &mut Bytes, cur: U64, stride: U64, rb: U64, bpp: U64, left: U64): U64 {
+  val R = if (bpp == 1u64) { 16u64 } else if (bpp >= 2u64 && bpp <= 4u64) { 4u64 } else if (bpp == 6u64 || bpp == 8u64) { 2u64 } else { 0u64 }
+  if (R == 0u64 || left < R || stride != rb +% 1u64 || rb > 0x100000000u64 || cur < stride || bpp == 0u64) { return 0u64 }
+  val np = rb / bpp
+  if (np < R || np *% bpp != rb) { return 0u64 }
+  // everything read or written: [cur - stride, cur + (R - 1) stride + rb + 8)
+  if (cur > b.len || (R - 1u64) *% stride +% rb +% 8u64 > b.len - cur) { return 0u64 }
+  var pm = 0u64
+  for (r in 0u64 until R) {
+    val i = cur +% r *% stride -% 1u64
+    val ft = if (i < b.len) { b[i] } else { 0u8 }
+    if (ft != 3u8 && ft != 4u8) { return 0u64 }
+    if (ft == 4u8) { pm = pm | (1u64 << (r & 15u64)) }
+  }
+  // at 3 bytes a pixel a lane group carries a wasted byte, and Average alone is cheap enough
+  // that the single-row loop wins (photo-1920x1080-rgb: 11% faster natively, 10-22% in wasm)
+  if (bpp == 3u64 && pm == 0u64) { return 0u64 }
+  if (R == 16u64) { wave1(b, cur, stride, np, pm) }
+  else if (R == 4u64) { wave4(b, cur, stride, np, bpp, pm) }
+  else { wave8(b, cur, stride, np, bpp, pm) }
+  R
+}
+
+// ---------------------------------------------------------------- direct-to-dst reconstruction
+//
+// For FMT_RAW rows without sub-byte padding masks, reconstructing directly from filtered
+// `src` (read-only in workspace) and the already-reconstructed previous row in `dst` into
+// `dst` eliminates both the in-place write to `ws` and the per-row memcpy to `dst`. For
+// bpp < 4, out-of-place wavefronts also avoid store-to-load forwarding stalls and lane
+// blending.
+
+// Up directly to dst: 64 bytes a step (four 16-byte vectors), then 16, then scalar tail.
+fun upRowTo(dst: &mut Bytes, cur: U64, prev: U64, src: &Bytes, srcAt: U64, n: U64) {
+  if (cur > dst.len || n > dst.len - cur || prev > dst.len || n > dst.len - prev ||
+      srcAt > src.len || n > src.len - srcAt) {
+    return
+  }
+  var i = 0u64
+  while (i <= n && n - i >= 64u64 && cur <= dst.len && n <= dst.len - cur && prev <= dst.len &&
+         n <= dst.len - prev && srcAt <= src.len && n <= src.len - srcAt) decreases (n - i) {
+    val x0 = Vec<U8, 16>.loadLe(src, srcAt + i)
+    val x1 = Vec<U8, 16>.loadLe(src, srcAt + i + 16u64)
+    val x2 = Vec<U8, 16>.loadLe(src, srcAt + i + 32u64)
+    val x3 = Vec<U8, 16>.loadLe(src, srcAt + i + 48u64)
+    val p0 = Vec<U8, 16>.loadLe(dst, prev + i)
+    val p1 = Vec<U8, 16>.loadLe(dst, prev + i + 16u64)
+    val p2 = Vec<U8, 16>.loadLe(dst, prev + i + 32u64)
+    val p3 = Vec<U8, 16>.loadLe(dst, prev + i + 48u64)
+    (x0 +% p0).storeLe(dst, cur + i)
+    (x1 +% p1).storeLe(dst, cur + i + 16u64)
+    (x2 +% p2).storeLe(dst, cur + i + 32u64)
+    (x3 +% p3).storeLe(dst, cur + i + 48u64)
+    i = i + 64u64
+  }
+  while (i <= n && n - i >= 16u64 && cur <= dst.len && n <= dst.len - cur && prev <= dst.len &&
+         n <= dst.len - prev && srcAt <= src.len && n <= src.len - srcAt) decreases (n - i) {
+    (Vec<U8, 16>.loadLe(src, srcAt + i) +% Vec<U8, 16>.loadLe(dst, prev + i)).storeLe(dst, cur + i)
+    i = i + 16u64
+  }
+  for (j in i until n) { dst[cur + j] = src[srcAt + j] +% dst[prev + j] }
+}
+
+// Sub directly from src into dst: same SIMD prefix sum as subRow without an extra copy.
+fun subRowTo(dst: &mut Bytes, cur: U64, src: &Bytes, srcAt: U64, n: U64, bpp: U64) {
+  if (cur > dst.len || n > dst.len - cur || srcAt > src.len || n > src.len - srcAt || bpp == 0u64) { return }
+  val z = Vec<U8, 16>.splat(0u8)
+  var carry = z
+  var i = 0u64
+  if (bpp == 4u64) {
+    while (i <= n && n - i >= 16u64 && cur <= dst.len && n <= dst.len - cur && srcAt <= src.len && n <= src.len - srcAt) decreases (n - i) {
+      var v = Vec<U8, 16>.loadLe(src, srcAt + i)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+      v = v +% carry
+      v.storeLe(dst, cur + i)
+      carry = v.shuffle(12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15)
+      i = i + 16u64
+    }
+  } else if (bpp == 3u64) {
+    while (i <= n && n - i >= 16u64 && cur <= dst.len && n <= dst.len - cur && srcAt <= src.len && n <= src.len - srcAt) decreases (n - i) {
+      val x = Vec<U8, 16>.loadLe(src, srcAt + i)
+      var v = x +% shuffle2(x, z, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3)
+      v = v +% carry
+      v.storeLe(dst, cur + i)
+      carry = v.shuffle(12, 13, 14, 12, 13, 14, 12, 13, 14, 12, 13, 14, 12, 13, 14, 12)
+      i = i + 15u64
+    }
+  } else if (bpp == 1u64) {
+    while (i <= n && n - i >= 16u64 && cur <= dst.len && n <= dst.len - cur && srcAt <= src.len && n <= src.len - srcAt) decreases (n - i) {
+      var v = Vec<U8, 16>.loadLe(src, srcAt + i)
+      v = v +% shuffle2(v, z, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
+      v = v +% shuffle2(v, z, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+      v = v +% carry
+      v.storeLe(dst, cur + i)
+      carry = v.shuffle(15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15)
+      i = i + 16u64
+    }
+  } else if (bpp == 2u64) {
+    while (i <= n && n - i >= 16u64 && cur <= dst.len && n <= dst.len - cur && srcAt <= src.len && n <= src.len - srcAt) decreases (n - i) {
+      var v = Vec<U8, 16>.loadLe(src, srcAt + i)
+      v = v +% shuffle2(v, z, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+      v = v +% carry
+      v.storeLe(dst, cur + i)
+      carry = v.shuffle(14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15)
+      i = i + 16u64
+    }
+  } else if (bpp == 8u64) {
+    while (i <= n && n - i >= 16u64 && cur <= dst.len && n <= dst.len - cur && srcAt <= src.len && n <= src.len - srcAt) decreases (n - i) {
+      var v = Vec<U8, 16>.loadLe(src, srcAt + i)
+      v = v +% shuffle2(v, z, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7)
+      v = v +% carry
+      v.storeLe(dst, cur + i)
+      carry = v.shuffle(8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15)
+      i = i + 16u64
+    }
+  } else if (bpp == 6u64) {
+    while (i <= n && n - i >= 16u64 && cur <= dst.len && n <= dst.len - cur && srcAt <= src.len && n <= src.len - srcAt) decreases (n - i) {
+      val x = Vec<U8, 16>.loadLe(src, srcAt + i)
+      val v = x +% shuffle2(x, z, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9) +% carry
+      v.storeLe(dst, cur + i)
+      carry = v.shuffle(6, 7, 8, 9, 10, 11, 6, 7, 8, 9, 10, 11, 6, 7, 8, 9)
+      i = i + 12u64
+    }
+  }
+  for (j in i until n) {
+    dst[cur + j] = if (j >= bpp) { src[srcAt + j] +% dst[cur + j - bpp] } else { src[srcAt + j] }
+  }
+}
+
+// Average directly from src into dst (previous row in dst[prev..]).
+fun avgRowTo(dst: &mut Bytes, cur: U64, prev: U64, src: &Bytes, srcAt: U64, n: U64, bpp: U64, first: Bool) {
+  if (cur > dst.len || n > dst.len - cur || prev > dst.len || n > dst.len - prev ||
+      srcAt > src.len || n > src.len - srcAt || bpp == 0u64) {
+    return
+  }
+  if (first) {
+    for (j in 0u64 until n) {
+      dst[cur + j] = if (j >= bpp) { src[srcAt + j] +% (dst[cur + j - bpp] >> 1) } else { src[srcAt + j] }
+    }
+    return
+  }
+  val m = if (bpp < n) { bpp } else { n }
+  for (j in 0u64 until m) { dst[cur + j] = src[srcAt + j] +% (dst[prev + j] >> 1) }
+  var i = m
+  if (bpp == 4u64 && n >= 4u64) {
+    var a = Vec<U8, 16>.from(Vec<U32, 4>(dst.loadLe32(cur), 0u32, 0u32, 0u32))
+    while (i <= n && n - i >= 4u64 && cur <= dst.len && n <= dst.len - cur && prev <= dst.len &&
+           n <= dst.len - prev && srcAt <= src.len && n <= src.len - srcAt) decreases (n - i) {
+      val up = Vec<U8, 16>.from(Vec<U32, 4>(dst.loadLe32(prev + i), 0u32, 0u32, 0u32))
+      val x = Vec<U8, 16>.from(Vec<U32, 4>(src.loadLe32(srcAt + i), 0u32, 0u32, 0u32))
+      a = x +% ((a & up) +% ((a ^ up) >> 1))
+      dst.storeLe32(cur + i, Vec<U32, 4>.from(a).lane(0))
+      i = i + 4u64
+    }
+  } else if (bpp == 3u64 && n >= 3u64) {
+    var a0 = dst[cur].toU32()
+    var a1 = dst[cur + 1u64].toU32()
+    var a2 = dst[cur + 2u64].toU32()
+    while (i <= n && n - i >= 3u64 && cur <= dst.len && n <= dst.len - cur && prev <= dst.len &&
+           n <= dst.len - prev && srcAt <= src.len && n <= src.len - srcAt) decreases (n - i) {
+      a0 = src[srcAt + i].toU32() +% (((a0 & 255u32) +% dst[prev + i].toU32()) >> 1)
+      a1 = src[srcAt + i + 1u64].toU32() +% (((a1 & 255u32) +% dst[prev + i + 1u64].toU32()) >> 1)
+      a2 = src[srcAt + i + 2u64].toU32() +% (((a2 & 255u32) +% dst[prev + i + 2u64].toU32()) >> 1)
+      dst[cur + i] = a0.truncU8()
+      dst[cur + i + 1u64] = a1.truncU8()
+      dst[cur + i + 2u64] = a2.truncU8()
+      i = i + 3u64
+    }
+  }
+  for (j in i until n) {
+    if (j >= bpp) { dst[cur + j] = src[srcAt + j] +% ((dst[cur + j - bpp].toU32() +% dst[prev + j].toU32()) >> 1).truncU8() }
+  }
+}
+
+// Paeth directly from src into dst (previous row in dst[prev..]; never called on first row).
+fun paethRowTo(dst: &mut Bytes, cur: U64, prev: U64, src: &Bytes, srcAt: U64, n: U64, bpp: U64) {
+  if (cur > dst.len || n > dst.len - cur || prev > dst.len || n > dst.len - prev ||
+      srcAt > src.len || n > src.len - srcAt || bpp == 0u64) {
+    return
+  }
+  val m = if (bpp < n) { bpp } else { n }
+  for (j in 0u64 until m) { dst[cur + j] = src[srcAt + j] +% dst[prev + j] }
+  var i = m
+  if (bpp == 4u64 && n >= 4u64) {
+    var a = Vec<U8, 16>.from(Vec<U32, 4>(dst.loadLe32(cur), 0u32, 0u32, 0u32))
+    var c = Vec<U8, 16>.from(Vec<U32, 4>(dst.loadLe32(prev), 0u32, 0u32, 0u32))
+    while (i <= n && n - i >= 4u64 && cur <= dst.len && n <= dst.len - cur && prev <= dst.len &&
+           n <= dst.len - prev && srcAt <= src.len && n <= src.len - srcAt) decreases (n - i) {
+      val up = Vec<U8, 16>.from(Vec<U32, 4>(dst.loadLe32(prev + i), 0u32, 0u32, 0u32))
+      val x = Vec<U8, 16>.from(Vec<U32, 4>(src.loadLe32(srcAt + i), 0u32, 0u32, 0u32))
+      a = x +% predict16(4u64, a, up, c)
+      dst.storeLe32(cur + i, Vec<U32, 4>.from(a).lane(0))
+      c = up
+      i = i + 4u64
+    }
+  } else if (bpp == 3u64 && n >= 4u64) {
+    val a0 = dst[cur].toU32() | (dst[cur + 1u64].toU32() << 8) | (dst[cur + 2u64].toU32() << 16)
+    var a = Vec<U8, 16>.from(Vec<U32, 4>(a0, 0u32, 0u32, 0u32))
+    var c = Vec<U8, 16>.from(Vec<U32, 4>(dst.loadLe32(prev), 0u32, 0u32, 0u32))
+    while (i <= n && n - i >= 4u64 && cur <= dst.len && n <= dst.len - cur && prev <= dst.len &&
+           n <= dst.len - prev && srcAt <= src.len && n <= src.len - srcAt) decreases (n - i) {
+      val up = Vec<U8, 16>.from(Vec<U32, 4>(dst.loadLe32(prev + i), 0u32, 0u32, 0u32))
+      val x = Vec<U8, 16>.from(Vec<U32, 4>(src.loadLe32(srcAt + i), 0u32, 0u32, 0u32))
+      a = x +% predict16(4u64, a, up, c)
+      dst.storeLe32(cur + i, Vec<U32, 4>.from(a).lane(0))
+      c = up
+      i = i + 3u64
+    }
+  }
+  for (j in i until n) {
+    if (j >= bpp) {
+      dst[cur + j] = src[srcAt + j] +% paeth(dst[cur + j - bpp].toU32(), dst[prev + j].toU32(), dst[prev + j - bpp].toU32()).truncU8()
+    }
+  }
+}
+
+fun unfilterRowTo(dst: &mut Bytes, cur: U64, prev: U64, src: &Bytes, srcAt: U64, n: U64, bpp: U64, ft: U64, first: Bool) {
+  if (ft == 0u64 || (first && ft == 2u64)) {
+    if (cur <= dst.len && n <= dst.len - cur && srcAt <= src.len && n <= src.len - srcAt) {
+      dst.sub(cur, n).copyFrom(src.sub(srcAt, n))
+    }
+  } else if (ft == 1u64 || (first && ft == 4u64)) { subRowTo(dst, cur, src, srcAt, n, bpp) }
+  else if (ft == 2u64) { upRowTo(dst, cur, prev, src, srcAt, n) }
+  else if (ft == 3u64) { avgRowTo(dst, cur, prev, src, srcAt, n, bpp, first) }
+  else if (ft == 4u64) { paethRowTo(dst, cur, prev, src, srcAt, n, bpp) }
+}
+
+// Single pixel x of row dst[dstRow..] (row above dst[dstUp..]) from filtered src[srcRow..].
+fun wavePixelTo(dst: &mut Bytes, dstRow: U64, dstUp: U64, src: &Bytes, srcRow: U64, x: U64, bpp: U64, isPaeth: Bool) {
+  for (k in 0u64 until bpp) {
+    val di = dstRow +% x *% bpp +% k
+    val dj = dstUp +% x *% bpp +% k
+    val si = srcRow +% x *% bpp +% k
+    if (di < dst.len && dj < dst.len && si < src.len) {
+      val a = if (x > 0u64 && di -% bpp < dst.len) { dst[di -% bpp].toU32() } else { 0u32 }
+      val c = if (x > 0u64 && dj -% bpp < dst.len) { dst[dj -% bpp].toU32() } else { 0u32 }
+      val u = dst[dj].toU32()
+      val p = if (isPaeth) { paeth(a, u, c) } else { (a + u) >> 1 }
+      dst[di] = src[si] +% p.truncU8()
+    }
+  }
+}
+
+// Leading (!after: x in 0..R-2-r) or trailing (after: x in (tEnd-r)..np) pixels of R rows.
+fun waveEdgeTo(dst: &mut Bytes, dstCur: U64, rb: U64, src: &Bytes, srcCur: U64, srcStride: U64,
+    np: U64, bpp: U64, R: U64, pm: U64, after: Bool, tEnd: U64) {
+  if (R == 0u64 || R > 16u64 || dstCur < rb || tEnd > np || tEnd < R - 1u64) { return }
+  for (r in 0u64 until R) {
+    val dRow = dstCur +% r *% rb
+    val dUp = dRow -% rb
+    val sRow = srcCur +% r *% srcStride
+    val isP = ((pm >> (r & 15u64)) & 1u64) == 1u64
+    if (after) {
+      val start = tEnd -% r
+      for (x in start until np) { wavePixelTo(dst, dRow, dUp, src, sRow, x, bpp, isP) }
+    } else {
+      for (x in 0u64 until R - 1u64 - r) { wavePixelTo(dst, dRow, dUp, src, sRow, x, bpp, isP) }
+    }
+  }
+}
+
+// Dual 4-row wavefront (8 rows at once, two independent Vec<U8, 16> chains) for all-Average
+// rows at bpp 3 or 4, writing directly to dst (no blend, no store-to-load stall).
+fun wave8x4AvgTo(dst: &mut Bytes, dstCur: U64, rb: U64, src: &Bytes, srcCur: U64, srcStride: U64, np: U64, bpp: U64) {
+  if (dst.len < 4u64 || src.len < 4u64 || dstCur < rb || (bpp != 3u64 && bpp != 4u64) || np < 9u64) { return }
+  val tEnd = if (bpp == 4u64) { np } else { np - 1u64 }
+  waveEdgeTo(dst, dstCur, rb, src, srcCur, srcStride, np, bpp, 8u64, 0u64, false, tEnd)
+  val dlim = dst.len - 4u64
+  val slim = src.len - 4u64
+  var A0 = Vec<U8, 16>.from(Vec<U32, 4>(
+    if (dstCur +% 6u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% 6u64 *% bpp) } else { 0u32 },
+    if (dstCur +% rb +% 5u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% rb +% 5u64 *% bpp) } else { 0u32 },
+    if (dstCur +% 2u64 *% rb +% 4u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% 2u64 *% rb +% 4u64 *% bpp) } else { 0u32 },
+    if (dstCur +% 3u64 *% rb +% 3u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% 3u64 *% rb +% 3u64 *% bpp) } else { 0u32 }))
+  var A1 = Vec<U8, 16>.from(Vec<U32, 4>(
+    if (dstCur +% 4u64 *% rb +% 2u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% 4u64 *% rb +% 2u64 *% bpp) } else { 0u32 },
+    if (dstCur +% 5u64 *% rb +% bpp <= dlim) { dst.loadLe32(dstCur +% 5u64 *% rb +% bpp) } else { 0u32 },
+    if (dstCur +% 6u64 *% rb <= dlim) { dst.loadLe32(dstCur +% 6u64 *% rb) } else { 0u32 }, 0u32))
+  var t = 7u64
+  var d0 = dstCur +% 7u64 *% bpp
+  var s0 = srcCur +% 7u64 *% bpp
+  if (rb <= bpp || srcStride <= bpp) { return }
+  val dStep = rb - bpp
+  val sStep = srcStride - bpp
+  val dOff7 = 7u64 *% dStep
+  val sOff7 = 7u64 *% sStep
+  if (dOff7 > dlim || sOff7 > slim || dStep > dlim / 7u64 || sStep > slim / 7u64) { return }
+  val dLim0 = dlim - dOff7
+  val sLim0 = slim - sOff7
+  while (t < tEnd && d0 >= rb && d0 <= dLim0 && s0 <= sLim0) decreases (tEnd - t) {
+    val d1 = d0 +% dStep; val d2 = d1 +% dStep; val d3 = d2 +% dStep
+    val d4 = d3 +% dStep; val d5 = d4 +% dStep; val d6 = d5 +% dStep; val d7 = d6 +% dStep
+    val s1 = s0 +% sStep; val s2 = s1 +% sStep; val s3 = s2 +% sStep
+    val s4 = s3 +% sStep; val s5 = s4 +% sStep; val s6 = s5 +% sStep; val s7 = s6 +% sStep
+    if (d1 > dlim || d2 > dlim || d3 > dlim || d4 > dlim || d5 > dlim || d6 > dlim || d7 > dlim ||
+        s1 > slim || s2 > slim || s3 > slim || s4 > slim || s5 > slim || s6 > slim || s7 > slim) { break }
+    val X0 = Vec<U8, 16>.from(Vec<U32, 4>(src.loadLe32(s0), src.loadLe32(s1), src.loadLe32(s2), src.loadLe32(s3)))
+    val X1 = Vec<U8, 16>.from(Vec<U32, 4>(src.loadLe32(s4), src.loadLe32(s5), src.loadLe32(s6), src.loadLe32(s7)))
+    val top = Vec<U8, 16>.from(Vec<U32, 4>(0u32, 0u32, 0u32, dst.loadLe32(d0 - rb)))
+    val B0 = shuffle2(top, A0, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27)
+    val B1 = shuffle2(A0, A1, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27)
+    val O0 = X0 +% avg16(A0, B0)
+    val O1 = X1 +% avg16(A1, B1)
+    val o0 = Vec<U32, 4>.from(O0)
+    val o1 = Vec<U32, 4>.from(O1)
+    dst.storeLe32(d0, o0.lane(0))
+    dst.storeLe32(d1, o0.lane(1))
+    dst.storeLe32(d2, o0.lane(2))
+    dst.storeLe32(d3, o0.lane(3))
+    dst.storeLe32(d4, o1.lane(0))
+    dst.storeLe32(d5, o1.lane(1))
+    dst.storeLe32(d6, o1.lane(2))
+    dst.storeLe32(d7, o1.lane(3))
+    A0 = O0
+    A1 = O1
+    d0 = d0 +% bpp
+    s0 = s0 +% bpp
+    t = t + 1u64
+  }
+  waveEdgeTo(dst, dstCur, rb, src, srcCur, srcStride, np, bpp, 8u64, 0u64, true, t)
+}
+
+// Dual 4-row wavefront (8 rows at once) for all-Paeth rows at bpp 3 or 4, directly to dst.
+fun wave8x4PaethTo(dst: &mut Bytes, dstCur: U64, rb: U64, src: &Bytes, srcCur: U64, srcStride: U64, np: U64, bpp: U64) {
+  if (dst.len < 4u64 || src.len < 4u64 || dstCur < rb || (bpp != 3u64 && bpp != 4u64) || np < 9u64) { return }
+  val tEnd = if (bpp == 4u64) { np } else { np - 1u64 }
+  waveEdgeTo(dst, dstCur, rb, src, srcCur, srcStride, np, bpp, 8u64, 255u64, false, tEnd)
+  val dlim = dst.len - 4u64
+  val slim = src.len - 4u64
+  var A0 = Vec<U8, 16>.from(Vec<U32, 4>(
+    if (dstCur +% 6u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% 6u64 *% bpp) } else { 0u32 },
+    if (dstCur +% rb +% 5u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% rb +% 5u64 *% bpp) } else { 0u32 },
+    if (dstCur +% 2u64 *% rb +% 4u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% 2u64 *% rb +% 4u64 *% bpp) } else { 0u32 },
+    if (dstCur +% 3u64 *% rb +% 3u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% 3u64 *% rb +% 3u64 *% bpp) } else { 0u32 }))
+  var A1 = Vec<U8, 16>.from(Vec<U32, 4>(
+    if (dstCur +% 4u64 *% rb +% 2u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% 4u64 *% rb +% 2u64 *% bpp) } else { 0u32 },
+    if (dstCur +% 5u64 *% rb +% bpp <= dlim) { dst.loadLe32(dstCur +% 5u64 *% rb +% bpp) } else { 0u32 },
+    if (dstCur +% 6u64 *% rb <= dlim) { dst.loadLe32(dstCur +% 6u64 *% rb) } else { 0u32 }, 0u32))
+  var C0 = Vec<U8, 16>.from(Vec<U32, 4>(
+    if (dstCur -% rb +% 6u64 *% bpp <= dlim) { dst.loadLe32(dstCur -% rb +% 6u64 *% bpp) } else { 0u32 },
+    if (dstCur +% 5u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% 5u64 *% bpp) } else { 0u32 },
+    if (dstCur +% rb +% 4u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% rb +% 4u64 *% bpp) } else { 0u32 },
+    if (dstCur +% 2u64 *% rb +% 3u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% 2u64 *% rb +% 3u64 *% bpp) } else { 0u32 }))
+  var C1 = Vec<U8, 16>.from(Vec<U32, 4>(
+    if (dstCur +% 3u64 *% rb +% 2u64 *% bpp <= dlim) { dst.loadLe32(dstCur +% 3u64 *% rb +% 2u64 *% bpp) } else { 0u32 },
+    if (dstCur +% 4u64 *% rb +% bpp <= dlim) { dst.loadLe32(dstCur +% 4u64 *% rb +% bpp) } else { 0u32 },
+    if (dstCur +% 5u64 *% rb <= dlim) { dst.loadLe32(dstCur +% 5u64 *% rb) } else { 0u32 }, 0u32))
+  var t = 7u64
+  var d0 = dstCur +% 7u64 *% bpp
+  var s0 = srcCur +% 7u64 *% bpp
+  if (rb <= bpp || srcStride <= bpp) { return }
+  val dStep = rb - bpp
+  val sStep = srcStride - bpp
+  val dOff7 = 7u64 *% dStep
+  val sOff7 = 7u64 *% sStep
+  if (dOff7 > dlim || sOff7 > slim || dStep > dlim / 7u64 || sStep > slim / 7u64) { return }
+  val dLim0 = dlim - dOff7
+  val sLim0 = slim - sOff7
+  while (t < tEnd && d0 >= rb && d0 <= dLim0 && s0 <= sLim0) decreases (tEnd - t) {
+    val d1 = d0 +% dStep; val d2 = d1 +% dStep; val d3 = d2 +% dStep
+    val d4 = d3 +% dStep; val d5 = d4 +% dStep; val d6 = d5 +% dStep; val d7 = d6 +% dStep
+    val s1 = s0 +% sStep; val s2 = s1 +% sStep; val s3 = s2 +% sStep
+    val s4 = s3 +% sStep; val s5 = s4 +% sStep; val s6 = s5 +% sStep; val s7 = s6 +% sStep
+    if (d1 > dlim || d2 > dlim || d3 > dlim || d4 > dlim || d5 > dlim || d6 > dlim || d7 > dlim ||
+        s1 > slim || s2 > slim || s3 > slim || s4 > slim || s5 > slim || s6 > slim || s7 > slim) { break }
+    val X0 = Vec<U8, 16>.from(Vec<U32, 4>(src.loadLe32(s0), src.loadLe32(s1), src.loadLe32(s2), src.loadLe32(s3)))
+    val X1 = Vec<U8, 16>.from(Vec<U32, 4>(src.loadLe32(s4), src.loadLe32(s5), src.loadLe32(s6), src.loadLe32(s7)))
+    val top = Vec<U8, 16>.from(Vec<U32, 4>(0u32, 0u32, 0u32, dst.loadLe32(d0 - rb)))
+    val B0 = shuffle2(top, A0, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27)
+    val B1 = shuffle2(A0, A1, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27)
+    val O0 = X0 +% predict16(4u64, A0, B0, C0)
+    val O1 = X1 +% predict16(4u64, A1, B1, C1)
+    val o0 = Vec<U32, 4>.from(O0)
+    val o1 = Vec<U32, 4>.from(O1)
+    dst.storeLe32(d0, o0.lane(0))
+    dst.storeLe32(d1, o0.lane(1))
+    dst.storeLe32(d2, o0.lane(2))
+    dst.storeLe32(d3, o0.lane(3))
+    dst.storeLe32(d4, o1.lane(0))
+    dst.storeLe32(d5, o1.lane(1))
+    dst.storeLe32(d6, o1.lane(2))
+    dst.storeLe32(d7, o1.lane(3))
+    A0 = O0
+    A1 = O1
+    C0 = B0
+    C1 = B1
+    d0 = d0 +% bpp
+    s0 = s0 +% bpp
+    t = t + 1u64
+  }
+  waveEdgeTo(dst, dstCur, rb, src, srcCur, srcStride, np, bpp, 8u64, 255u64, true, t)
+}
+
+// 4-row out-of-place wavefront for bpp 2, 3 or 4 (Average, Paeth, or mixed).
+fun wave4To(dst: &mut Bytes, dstCur: U64, rb: U64, src: &Bytes, srcCur: U64, srcStride: U64, np: U64, bpp: U64, pm: U64) {
+  if (dst.len < 4u64 || src.len < 4u64 || dstCur < rb || bpp < 2u64 || bpp > 4u64 || np < 5u64) { return }
+  val tEnd = if (bpp == 4u64) { np } else { np - 1u64 }
+  waveEdgeTo(dst, dstCur, rb, src, srcCur, srcStride, np, bpp, 4u64, pm, false, tEnd)
+  val dlim = dst.len - 4u64
+  val slim = src.len - 4u64
+  val mode = if ((pm & 15u64) == 0u64) { 0u64 } else if ((pm & 15u64) == 15u64) { 1u64 } else { 2u64 }
+  val pmv = Vec<U8, 16>.from(Vec<U32, 4>(if ((pm & 1u64) != 0u64) { 0xFFFFFFFFu32 } else { 0u32 },
+    if ((pm & 2u64) != 0u64) { 0xFFFFFFFFu32 } else { 0u32 }, if ((pm & 4u64) != 0u64) { 0xFFFFFFFFu32 } else { 0u32 },
+    if ((pm & 8u64) != 0u64) { 0xFFFFFFFFu32 } else { 0u32 }))
+  val x0 = 2u64 *% bpp
+  var A = Vec<U8, 16>.from(Vec<U32, 4>(
+    if (dstCur +% x0 <= dlim) { dst.loadLe32(dstCur +% x0) } else { 0u32 },
+    if (dstCur +% rb +% bpp <= dlim) { dst.loadLe32(dstCur +% rb +% bpp) } else { 0u32 },
+    if (dstCur +% 2u64 *% rb <= dlim) { dst.loadLe32(dstCur +% 2u64 *% rb) } else { 0u32 }, 0u32))
+  var C = Vec<U8, 16>.from(Vec<U32, 4>(
+    if (dstCur -% rb +% x0 <= dlim) { dst.loadLe32(dstCur -% rb +% x0) } else { 0u32 },
+    if (dstCur +% bpp <= dlim) { dst.loadLe32(dstCur +% bpp) } else { 0u32 },
+    if (dstCur +% rb <= dlim) { dst.loadLe32(dstCur +% rb) } else { 0u32 }, 0u32))
+  var t = 3u64
+  var d0 = dstCur +% 3u64 *% bpp
+  var d1 = dstCur +% rb +% 2u64 *% bpp
+  var d2 = dstCur +% 2u64 *% rb +% bpp
+  var d3 = dstCur +% 3u64 *% rb
+  var du = d0 -% rb
+  var s0 = srcCur +% 3u64 *% bpp
+  var s1 = srcCur +% srcStride +% 2u64 *% bpp
+  var s2 = srcCur +% 2u64 *% srcStride +% bpp
+  var s3 = srcCur +% 3u64 *% srcStride
+  while (t < tEnd && d0 <= dlim && d1 <= dlim && d2 <= dlim && d3 <= dlim && du <= dlim &&
+         s0 <= slim && s1 <= slim && s2 <= slim && s3 <= slim) decreases (tEnd - t) {
+    val X = Vec<U8, 16>.from(Vec<U32, 4>(src.loadLe32(s0), src.loadLe32(s1), src.loadLe32(s2), src.loadLe32(s3)))
+    val top = Vec<U8, 16>.from(Vec<U32, 4>(dst.loadLe32(du), 0u32, 0u32, 0u32))
+    val B = shuffle2(A, top, 16, 17, 18, 19, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+    val O = X +% wavePred(mode, pmv, A, B, C)
+    val o = Vec<U32, 4>.from(O)
+    dst.storeLe32(d0, o.lane(0))
+    dst.storeLe32(d1, o.lane(1))
+    dst.storeLe32(d2, o.lane(2))
+    dst.storeLe32(d3, o.lane(3))
+    A = O
+    C = B
+    d0 = d0 +% bpp; d1 = d1 +% bpp; d2 = d2 +% bpp; d3 = d3 +% bpp
+    du = du +% bpp
+    s0 = s0 +% bpp; s1 = s1 +% bpp; s2 = s2 +% bpp; s3 = s3 +% bpp
+    t = t + 1u64
+  }
+  waveEdgeTo(dst, dstCur, rb, src, srcCur, srcStride, np, bpp, 4u64, pm, true, t)
+}
+
+// 16-row out-of-place wavefront for bpp == 1.
+fun wave1To(dst: &mut Bytes, dstCur: U64, rb: U64, src: &Bytes, srcCur: U64, srcStride: U64, np: U64, pm: U64) {
+  if (dstCur < rb || np < 16u64) { return }
+  waveEdgeTo(dst, dstCur, rb, src, srcCur, srcStride, np, 1u64, 16u64, pm, false, np)
+  val mode = if ((pm & 0xFFFFu64) == 0u64) { 0u64 } else if ((pm & 0xFFFFu64) == 0xFFFFu64) { 1u64 } else { 2u64 }
+  var pa = [0u8; 16]
+  var aa = [0u8; 16]
+  var ca = [0u8; 16]
+  var dbase = [0u64; 16]
+  var sbase = [0u64; 16]
+  for (r in 0u64 until 16u64) {
+    pa[r] = if (((pm >> r) & 1u64) == 1u64) { 255u8 } else { 0u8 }
+    dbase[r] = dstCur +% r *% rb -% r
+    sbase[r] = srcCur +% r *% srcStride -% r
+    if (r < 15u64) {
+      val i = dstCur +% r *% rb +% 14u64 -% r
+      aa[r] = if (i < dst.len) { dst[i] } else { 0u8 }
+      ca[r] = if (i -% rb < dst.len) { dst[i -% rb] } else { 0u8 }
+    }
+  }
+  val pmv = Vec<U8, 16>.loadLe(pa, 0u64)
+  var A = Vec<U8, 16>.loadLe(aa, 0u64)
+  var C = Vec<U8, 16>.loadLe(ca, 0u64)
+  var xa = [0u8; 16]
+  var oa = [0u8; 16]
+  val up = dstCur -% rb
+  for (t in 15u64 until np) {
+    for (r in 0u64 until 16u64) {
+      val si = sbase[r] +% t
+      xa[r] = if (si < src.len) { src[si] } else { 0u8 }
+    }
+    val X = Vec<U8, 16>.loadLe(xa, 0u64)
+    val u = up +% t
+    val top = Vec<U8, 16>.splat(if (u < dst.len) { dst[u] } else { 0u8 })
+    val B = shuffle2(A, top, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
+    val O = X +% wavePred(mode, pmv, A, B, C)
+    O.storeLe(oa, 0u64)
+    for (r in 0u64 until 16u64) {
+      val di = dbase[r] +% t
+      if (di < dst.len) { dst[di] = oa[r] }
+    }
+    A = O
+    C = B
+  }
+  waveEdgeTo(dst, dstCur, rb, src, srcCur, srcStride, np, 1u64, 16u64, pm, true, np)
+}
+
+// 2-row out-of-place wavefront for bpp == 6 or 8.
+fun wave8To(dst: &mut Bytes, dstCur: U64, rb: U64, src: &Bytes, srcCur: U64, srcStride: U64, np: U64, bpp: U64, pm: U64) {
+  if (dst.len < 8u64 || src.len < 8u64 || dstCur < rb || (bpp != 6u64 && bpp != 8u64) || np < 3u64) { return }
+  val tEnd = if (bpp == 8u64) { np } else { np - 1u64 }
+  waveEdgeTo(dst, dstCur, rb, src, srcCur, srcStride, np, bpp, 2u64, pm, false, tEnd)
+  val dlim = dst.len - 8u64
+  val slim = src.len - 8u64
+  val mode = if ((pm & 3u64) == 0u64) { 0u64 } else if ((pm & 3u64) == 3u64) { 1u64 } else { 2u64 }
+  val pmv = Vec<U8, 16>.from(Vec<U64, 2>(if ((pm & 1u64) != 0u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 },
+    if ((pm & 2u64) != 0u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }))
+  var A = Vec<U8, 16>.from(Vec<U64, 2>(if (dstCur <= dlim) { dst.loadLe64(dstCur) } else { 0u64 }, 0u64))
+  var C = Vec<U8, 16>.from(Vec<U64, 2>(if (dstCur -% rb <= dlim) { dst.loadLe64(dstCur -% rb) } else { 0u64 }, 0u64))
+  var t = 1u64
+  var d0 = dstCur +% bpp
+  var d1 = dstCur +% rb
+  var du = d0 -% rb
+  var s0 = srcCur +% bpp
+  var s1 = srcCur +% srcStride
+  while (t < tEnd && d0 <= dlim && d1 <= dlim && du <= dlim && s0 <= slim && s1 <= slim) decreases (tEnd - t) {
+    val X = Vec<U8, 16>.from(Vec<U64, 2>(src.loadLe64(s0), src.loadLe64(s1)))
+    val top = Vec<U8, 16>.from(Vec<U64, 2>(dst.loadLe64(du), 0u64))
+    val B = shuffle2(A, top, 16, 17, 18, 19, 20, 21, 22, 23, 0, 1, 2, 3, 4, 5, 6, 7)
+    val O = X +% wavePred(mode, pmv, A, B, C)
+    val o = Vec<U64, 2>.from(O)
+    dst.storeLe64(d0, o.lane(0))
+    dst.storeLe64(d1, o.lane(1))
+    A = O
+    C = B
+    d0 = d0 +% bpp; d1 = d1 +% bpp; du = du +% bpp
+    s0 = s0 +% bpp; s1 = s1 +% bpp
+    t = t + 1u64
+  }
+  waveEdgeTo(dst, dstCur, rb, src, srcCur, srcStride, np, bpp, 2u64, pm, true, t)
+}
+
+// Reconstructs a run of consecutive Average/Paeth rows directly from filtered `src` into
+// `dst`, returning the number of rows done (8 for dual-wavefront bpp 3/4, else 16/4/2, or 0).
+fun waveRowsTo(dst: &mut Bytes, dstCur: U64, src: &Bytes, srcCur: U64, srcStride: U64, rb: U64, bpp: U64, left: U64): U64 {
+  if (srcStride != rb +% 1u64 || rb > 0x100000000u64 || dstCur < rb || srcCur < 1u64 || bpp == 0u64) { return 0u64 }
+  val np = rb / bpp
+  if (np *% bpp != rb) { return 0u64 }
+  // 8-row dual wavefront for homogeneous Average or Paeth runs at bpp 3 or 4
+  if ((bpp == 3u64 || bpp == 4u64) && left >= 8u64 && np >= 9u64 &&
+      dstCur <= dst.len && 8u64 *% rb <= dst.len - dstCur &&
+      srcCur <= src.len && 7u64 *% srcStride +% rb +% 8u64 <= src.len - srcCur) {
+    var pm8 = 0u64
+    var ok8 = true
+    for (r in 0u64 until 8u64) {
+      val i = srcCur +% r *% srcStride -% 1u64
+      val ft = if (i < src.len) { src[i] } else { 0u8 }
+      if (ft != 3u8 && ft != 4u8) { ok8 = false; break }
+      if (ft == 4u8) { pm8 = pm8 | (1u64 << r) }
+    }
+    if (ok8 && pm8 == 0u64) {
+      wave8x4AvgTo(dst, dstCur, rb, src, srcCur, srcStride, np, bpp)
+      return 8u64
+    }
+    if (ok8 && pm8 == 255u64) {
+      wave8x4PaethTo(dst, dstCur, rb, src, srcCur, srcStride, np, bpp)
+      return 8u64
+    }
+  }
+  val R = if (bpp == 1u64) { 16u64 } else if (bpp >= 2u64 && bpp <= 4u64) { 4u64 } else if (bpp == 6u64 || bpp == 8u64) { 2u64 } else { 0u64 }
+  if (R == 0u64 || left < R || np <= R) { return 0u64 }
+  if (dstCur > dst.len || R *% rb > dst.len - dstCur ||
+      srcCur > src.len || (R - 1u64) *% srcStride +% rb +% 8u64 > src.len - srcCur) {
+    return 0u64
+  }
+  var pm = 0u64
+  for (r in 0u64 until R) {
+    val i = srcCur +% r *% srcStride -% 1u64
+    val ft = if (i < src.len) { src[i] } else { 0u8 }
+    if (ft != 3u8 && ft != 4u8) { return 0u64 }
+    if (ft == 4u8) { pm = pm | (1u64 << (r & 15u64)) }
+  }
+  if (R == 16u64) { wave1To(dst, dstCur, rb, src, srcCur, srcStride, np, pm) }
+  else if (R == 4u64) { wave4To(dst, dstCur, rb, src, srcCur, srcStride, np, bpp, pm) }
+  else { wave8To(dst, dstCur, rb, src, srcCur, srcStride, np, bpp, pm) }
+  R
+}
+
+// ---------------------------------------------------------------- filtering (the encoder)
+//
+// The encoder knows every pixel, so all five filters are lanewise: 16 bytes a step, with
+// a = the row 16 bytes on shifted by bpp, b = the previous row, c = the previous row
+// shifted. Paeth runs in 8-bit lanes (paeth8, law paeth8_spec): pa = |b - c| and
+// pb = |a - c| are max - min, and pc = |(a - c) + (b - c)| is pa + pb (saturating: a
+// predictor compares pa and pb, both at most 255, with it, so 255 decides like any larger
+// value) when the two differences have the same sign, else |pa - pb|.
+
+// The 8-bit Paeth predictor in scalar form: what each vector lane computes.
+inline fun minU8(x: U32, y: U32): U32 = if (x < y) { x } else { y }
+inline fun maxU8(x: U32, y: U32): U32 = if (x < y) { y } else { x }
+fun paeth8(a: U32, b: U32, c: U32): U32 {
+  val pa = maxU8(b, c) - minU8(b, c)
+  val pb = maxU8(a, c) - minU8(a, c)
+  val same = (b < c) == (a < c)
+  val sum = pa + pb
+  val pc = if (same) { if (sum > 255u32) { 255u32 } else { sum } } else { maxU8(pa, pb) - minU8(pa, pb) }
+  if (pb >= pa && pc >= pa) { a } else if (pc >= pb) { b } else { c }
+}
+
+law paeth8_spec(a: U8, b: U8, c: U8): paeth8(a.toU32(), b.toU32(), c.toU32()) == paethRef(a, b, c).toU32()
+  proof by bv
+
+// The predictor of filter ft (1..4) for 16 bytes: x the bytes, a their left neighbours, b
+// the bytes above, c above-left.
+inline fun predict16(ft: U64, a: Vec<U8, 16>, b: Vec<U8, 16>, c: Vec<U8, 16>): Vec<U8, 16> {
+  if (ft == 1u64) { a }
+  else if (ft == 2u64) { b }
+  else if (ft == 3u64) { (a & b) +% ((a ^ b) >> 1) }
+  else {
+    val pa = max(b, c) -% min(b, c)
+    val pb = max(a, c) -% min(a, c)
+    val same = ~(b.lt(c) ^ a.lt(c))
+    val pc = blend(same, addSat(pa, pb), max(pa, pb) -% min(pa, pb))
+    val takeA = ~pb.lt(pa) & ~pc.lt(pa)
+    val takeB = ~pc.lt(pb)
+    blend(takeA, a, blend(takeB, b, c))
+  }
+}
+
+// The predictor of filter ft for byte i of the row px[cur, cur + n) (prev the row above,
+// none when first), scalar.
+inline fun predict1(px: &Bytes, cur: U64, prev: U64, i: U64, bpp: U64, ft: U64, first: Bool): U32 {
+  val ia = cur +% i -% bpp
+  val ib = prev +% i
+  val ic = prev +% i -% bpp
+  val a = if (i >= bpp && ia < px.len) { px[ia].toU32() } else { 0u32 }
+  val b = if (!first && ib < px.len) { px[ib].toU32() } else { 0u32 }
+  val c = if (!first && i >= bpp && ic < px.len) { px[ic].toU32() } else { 0u32 }
+  if (ft == 1u64) { a } else if (ft == 2u64) { b } else if (ft == 3u64) { (a + b) >> 1 } else if (ft == 4u64) { paeth(a, b, c) } else { 0u32 }
+}
+
+// Filters the row px[cur, cur + n) with ft (0..4) into out[at, at + n); prev is the row
+// above (ignored when first: zeros). Returns the sum of the filtered bytes read as signed
+// (libpng's heuristic), and writes them only when `write`.
+fun filterRow(out: &mut Bytes, at: U64, px: &Bytes, cur: U64, prev: U64, n: U64, bpp: U64, ft: U64, first: Bool,
+    write: Bool): U64 {
+  if (cur > px.len || n > px.len - cur || prev > px.len || n > px.len - prev || at > out.len || n > out.len - at ||
+      bpp == 0u64 || bpp > 8u64 || ft > 4u64) {
+    return 0xFFFFFFFFFFFFFFFFu64
+  }
+  var sum = 0u64
+  val head = if (n < 16u64) { n } else { 16u64 }
+  for (i in 0u64 until head) {
+    val d = (px[cur + i].toU32() -% predict1(px, cur, prev, i, bpp, ft, first)) & 255u32
+    if (write && at +% i < out.len) { out[at +% i] = d.truncU8() }
+    sum = sum +% (if (d < 128u32) { d } else { 256u32 - d }).toU64()
+  }
+  var i = head
+  val z = Vec<U8, 16>.splat(0u8)
+  val lo = Vec<U16, 8>.splat(255u16)
+  val lo32 = Vec<U32, 4>.splat(65535u32)
+  var acc = Vec<U32, 4>.splat(0u32)
+  var steps = 0u64
+  while (i >= 16u64 && i <= n && n - i >= 16u64 && cur <= px.len && n <= px.len - cur && prev <= px.len &&
+         n <= px.len - prev && at <= out.len && n <= out.len - at)
+    decreases (n - i) {
+    val x = Vec<U8, 16>.loadLe(px, cur + i)
+    val a = Vec<U8, 16>.loadLe(px, cur + i - bpp)
+    val b = if (first) { z } else { Vec<U8, 16>.loadLe(px, prev + i) }
+    val c = if (first) { z } else { Vec<U8, 16>.loadLe(px, prev + i - bpp) }
+    val d = if (ft == 0u64) { x } else { x -% predict16(ft, a, b, c) }
+    if (write) { d.storeLe(out, at + i) }
+    // |d| as a signed byte is min(d, -d); summed in U32 lanes, flushed every 2^16 steps
+    val w = Vec<U16, 8>.from(min(d, z -% d))
+    val q = Vec<U32, 4>.from((w & lo) +% (w >> 8))
+    acc = acc +% (q & lo32) +% (q >> 16)
+    steps = steps +% 1u64
+    if (steps >= 65536u64) {
+      sum = sum +% acc.lane(0).toU64() +% acc.lane(1).toU64() +% acc.lane(2).toU64() +% acc.lane(3).toU64()
+      acc = Vec<U32, 4>.splat(0u32)
+      steps = 0u64
+    }
+    i = i + 16u64
+  }
+  sum = sum +% acc.lane(0).toU64() +% acc.lane(1).toU64() +% acc.lane(2).toU64() +% acc.lane(3).toU64()
+  for (j in i until n) {
+    val d = (px[cur + j].toU32() -% predict1(px, cur, prev, j, bpp, ft, first)) & 255u32
+    if (write) { out[at + j] = d.truncU8() }
+    sum = sum +% (if (d < 128u32) { d } else { 256u32 - d }).toU64()
+  }
+  sum
+}
