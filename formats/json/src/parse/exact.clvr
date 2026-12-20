@@ -1,0 +1,274 @@
+package json
+
+import self.simd.*
+
+// The nearest double to any number text, however many digits it has (round to nearest,
+// ties to even), as fast_float and simdjson do it:
+//
+//  1. w = the first 19 significant digits, the text's value v = w' * 10^q with w' the whole
+//     significand. If there are at most 19 digits, w' = w and Eisel-Lemire on (w, q) is
+//     exact (Mushtak and Lemire, "Fast Number Parsing Without Fallback", 2023).
+//  2. Else w * 10^q <= v < (w + 1) * 10^q (q counts the dropped digits): when Eisel-Lemire
+//     gives the same double for w and for w + 1, every value between rounds to it too.
+//  3. Else the two are neighbours b and b+ (one ulp apart: (w + 1) / w - 1 < 2^-60), and v
+//     rounds to b+ exactly when it is above the halfway point h = (2m + 1) 2^(e - 1) between
+//     them (b = m 2^e), or equal to it with m odd. That comparison is exact, in big integers:
+//     the first MAX_DIGITS significant digits D (h has at most 767 significant decimal
+//     digits, so the digits after those only matter as "some nonzero digit follows") times
+//     10^k against h, both sides scaled to integers.
+//
+// The big integers are BIG limbs of 64 bits in the caller's workspace (two of them). The
+// bounds: D < 10^769 < 2^2555, and wherever the comparison is reached v is within a factor
+// 2 of a double, so both sides stay below 2^2560 times the scaling 2^|k - j| that keeps
+// them integers, at most 2^3300 in all (docs/DESIGN.md); 64 limbs are 4096 bits. A product
+// that would not fit makes the answer b; by the bound above it cannot happen, and no test
+// input reaches it.
+
+const BIG: U64 = 64
+const MAX_DIGITS: U64 = 769
+
+// 5^0 .. 5^27 (5^27 < 2^64), then zeros to 32 entries (indices are masked by 31)
+const POW5_SMALL: Array<U64, 32> = [
+  1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125, 9765625, 48828125, 244140625,
+  1220703125, 6103515625, 30517578125, 152587890625, 762939453125, 3814697265625,
+  19073486328125, 95367431640625, 476837158203125, 2384185791015625, 11920928955078125,
+  59604644775390625, 298023223876953125, 1490116119384765625, 7450580596923828125, 0, 0, 0, 0
+]
+
+// 10^0 .. 10^19, then zeros to 32 entries
+const POW10_32: Array<U64, 32> = [
+  1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000,
+  100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000,
+  10000000000000000, 100000000000000000, 1000000000000000000, 10000000000000000000,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+// The big integers live in one workspace `ws` of 2 BIG words: the one at `x` (0 or BIG)
+// is ws[x .. x + BIG), its limb i at ws[(x & 64) + (i & 63)], which is in range whatever
+// x and i are, once ws.len >= 2 BIG is known.
+inline fun limb(x: U64, i: U64): U64 = (x & 64) + (i & 63)
+
+// a := a * m + c for the number at `x` with `n` limbs; returns the new count, BIG + 1 if the
+// result does not fit.
+fun bigMulAdd(ws: &mut Slice<U64>, x: U64, n: U64, m: U64, c: U64): U64 {
+  if (ws.len < 2 * BIG || n > BIG) { return BIG + 1 }
+  var carry = c
+  for (i in 0u64 until n) {
+    val v = ws[limb(x, i)]
+    val lo = v *% m
+    val hi = mulHi(v, m)
+    val s = lo +% carry
+    ws[limb(x, i)] = s
+    carry = hi +% (if (s < lo) { 1u64 } else { 0u64 })
+  }
+  if (carry == 0) { return n }
+  if (n >= BIG) { return BIG + 1 }
+  ws[limb(x, n)] = carry
+  n + 1
+}
+
+// a := a << s (bits) for the number at `x`; returns the new count, BIG + 1 if it does not fit.
+fun bigShl(ws: &mut Slice<U64>, x: U64, n: U64, s: U64): U64 {
+  if (ws.len < 2 * BIG || n > BIG) { return BIG + 1 }
+  if (n == 0) { return 0 }
+  val q = s / 64
+  val r = s & 63
+  if (q >= BIG) { return BIG + 1 }
+  // the top limb of the result: n - 1 + q, plus one when bits move out of the top
+  val topOut = if (r == 0) { 0u64 } else { ws[limb(x, n - 1)] >> ((64 - r) & 63) }
+  val m = n + q + (if (topOut != 0) { 1u64 } else { 0u64 })
+  if (m > BIG) { return BIG + 1 }
+  if (topOut != 0) { ws[limb(x, n + q)] = topOut }
+  for (t in 0u64 until n) {
+    val i = n - 1 - t
+    val lowIn = if (r == 0 || i == 0) { 0u64 } else { ws[limb(x, i - 1)] >> ((64 - r) & 63) }
+    ws[limb(x, i + q)] = (ws[limb(x, i)] << r) | lowIn
+  }
+  for (i in 0u64 until q) { ws[limb(x, i)] = 0 }
+  m
+}
+
+// The number at 0 (n limbs) against the one at BIG (m limbs), neither with a leading zero
+// limb: 0, 1, 2 for less, equal, greater.
+fun bigCmp(ws: &Slice<U64>, n: U64, m: U64): U64 {
+  if (n != m) { return if (n < m) { 0u64 } else { 2u64 } }
+  if (ws.len < 2 * BIG || n > BIG) { return 1 }
+  var res = 1u64
+  for (t in 0u64 until n) {
+    if (res == 1) {
+      val i = n - 1 - t
+      val a = ws[limb(0, i)]
+      val b = ws[limb(BIG, i)]
+      if (a < b) { res = 0 } else if (a > b) { res = 2 }
+    }
+  }
+  res
+}
+
+// a := a * 5^k for the number at `x`; the new count (BIG + 1 if it does not fit)
+fun bigMulPow5(ws: &mut Slice<U64>, x: U64, n0: U64, k: U64): U64 {
+  var n = n0
+  var left = k
+  for (step in 0u64 until k / 27 + 1) {
+    if (left == 0 || n > BIG) { break }
+    val e = if (left >= 27) { 27u64 } else { left }
+    n = bigMulAdd(ws, x, n, POW5_SMALL[e & 31], 0)
+    left = left - e
+  }
+  n
+}
+
+// The significand digits of the number text buf[p .. e): (the first 19 of them as an
+// integer, their count L counted from the first nonzero digit, the number of digits after
+// the point F, whether a nonzero digit comes after the first 19, the exponent X saturated at
+// XMAX = 2^32 either way, as XBIAS + X). `intEnd` and `fracEnd` are numberEnd's. The
+// saturation changes no result: a text has fewer than 2^31 digits, so an exponent beyond
+// 2^32 puts every nonzero significand beyond 10^400 or below 10^-400 either way.
+const XMAX: U64 = 0x1_0000_0000
+const XBIAS: U64 = 0x100_0000_0000
+
+fun digitsOf(buf: &Bytes, p: U64, e: U64, intEnd: U64, fracEnd: U64): (U64, U64, U64, Bool, U64) {
+  var w = 0u64
+  var l = 0u64
+  var dropped = false
+  if (e > buf.len || p > intEnd || intEnd > fracEnd || fracEnd > e) { return (0, 0, 0, false, XBIAS) }
+  for (j in 0u64 until fracEnd - p) {
+    val i = p + j
+    val c = buf[i]
+    if (c >= 48 && c <= 57) {
+      val d = (c - 48).toU64()
+      if (l == 0 && d == 0) {
+        // a leading zero
+      } else if (l < 19) {
+        w = w *% 10 +% d
+        l = l +% 1
+      } else {
+        if (d != 0) { dropped = true }
+        l = l +% 1
+      }
+    }
+  }
+  val f = if (fracEnd > intEnd) { fracEnd - intEnd - 1 } else { 0u64 }
+  var x = 0u64
+  var xneg = false
+  if (fracEnd < e) {
+    var r = fracEnd + 1
+    if (r < e && buf[r] == 45) {
+      xneg = true
+      r = r + 1
+    } else if (r < e && buf[r] == 43) {
+      r = r + 1
+    }
+    for (j in 0u64 until e - r) {
+      val c = buf[r + j]
+      if (x < XMAX) { x = x * 10 + (c -% 48).toU64() }
+    }
+    if (x > XMAX) { x = XMAX }
+  }
+  (w, l, f, dropped, if (xneg) { XBIAS -% x } else { XBIAS +% x })
+}
+
+// The first `count` significant digits of buf[p .. fracEnd) as the big integer at 0, and
+// whether a nonzero digit follows them: (limbs, sticky).
+fun bigDigits(ws: &mut Slice<U64>, buf: &Bytes, p: U64, fracEnd: U64, count: U64): (U64, Bool) {
+  var n = 0u64
+  var chunk = 0u64
+  var inChunk = 0u64
+  var taken = 0u64
+  var sticky = false
+  if (fracEnd > buf.len || p > fracEnd) { return (0, false) }
+  for (j in 0u64 until fracEnd - p) {
+    val c = buf[p + j]
+    if (c >= 48 && c <= 57) {
+      val d = (c - 48).toU64()
+      if (taken == 0 && d == 0) {
+        // a leading zero
+      } else if (taken < count) {
+        chunk = chunk *% 10 +% d
+        inChunk = inChunk +% 1
+        taken = taken +% 1
+        if (inChunk == 19) {
+          n = bigMulAdd(ws, 0, n, 10_000_000_000_000_000_000u64, chunk)
+          chunk = 0
+          inChunk = 0
+        }
+      } else if (d != 0) {
+        sticky = true
+      }
+    }
+  }
+  if (inChunk > 0) { n = bigMulAdd(ws, 0, n, POW10_32[inChunk & 31], chunk) }
+  (n, sticky)
+}
+
+// The double nearest the number text buf[p .. e) (valid, as numberEnd found it), as its
+// bits with the sign; (bits, ok), ok false when it is beyond the doubles. `ws` is the
+// workspace: 2 BIG words.
+inline fun exactDouble(buf: &Bytes, p: U64, e: U64, intEnd: U64, fracEnd: U64, ws: &mut Slice<U64>)
+  : (U64, Bool) {
+  if (p >= e || e > buf.len) { return (0, true) }
+  val neg = buf[p] == 45
+  val sign = if (neg) { 0x8000_0000_0000_0000u64 } else { 0u64 }
+  val (w, l, f, dropped, xb) = digitsOf(buf, p, e, intEnd, fracEnd)
+  if (l == 0) { return (sign, true) }
+  // what digitsOf guarantees, restated for the checks (never taken)
+  if (e >= 0x1_0000_0000 || l > e || f > e || w >= 10_000_000_000_000_000_000u64
+      || xb > XBIAS + XMAX || xb < XBIAS - XMAX) {
+    return (sign, true)
+  }
+  // q = X - F + (L - 19 dropped digits), clamped to +-2000000 (beyond +-400 every value
+  // with a nonzero significand is 0 or beyond the doubles either way)
+  val drop = if (l > 19) { l - 19 } else { 0u64 }
+  val qb = xb + drop
+  val qc = if (qb < f || qb - f < XBIAS - 2000000) { XBIAS - 2000000 }
+    else if (qb - f > XBIAS + 2000000) { XBIAS + 2000000 } else { qb - f }
+  val q10 = qc + BIAS10 - XBIAS
+  val (b1, ok1) = eiselLemire(w, q10, neg)
+  if (drop == 0) { return (b1, ok1) }
+  val (b2, ok2) = eiselLemire(w + 1, q10, neg)
+  val inf = sign | 0x7FF0_0000_0000_0000u64
+  val lo = if (ok1) { b1 } else { inf }
+  val hi = if (ok2) { b2 } else { inf }
+  if (lo == hi) { return (lo, ok1) }
+  // the halfway point between b = lo and the next double up in magnitude
+  val mag = lo & 0x7FFF_FFFF_FFFF_FFFFu64
+  val be = mag >> 52
+  val m = if (be == 0) { mag & 0xF_FFFF_FFFF_FFFFu64 } else { (mag & 0xF_FFFF_FFFF_FFFFu64) | 0x10_0000_0000_0000u64 }
+  // b = m 2^e2 with e2 = max(be, 1) - 1075; h = (2m + 1) 2^j, j = e2 - 1, biased by 2048
+  val jb = (if (be == 0) { 1u64 } else { be }) + 2048 - 1076
+  // D * 10^k, k = X - F + (L - count) for the digits D taken, biased by XBIAS
+  val count = if (l < MAX_DIGITS) { l } else { MAX_DIGITS }
+  if (ws.len < 2 * BIG) { return (lo, true) }
+  for (i in 0u64 until 2 * BIG) { ws[i] = 0 }
+  val (na0, sticky) = bigDigits(ws, buf, p, fracEnd, count)
+  val kb0 = xb + (l - count)
+  // the comparison is only reached near a double: k is within -1200 .. 400
+  if (kb0 < f || kb0 - f < XBIAS - 1200 || kb0 - f > XBIAS + 400) { return (lo, true) }
+  val kb = kb0 - f
+  ws[BIG] = 2 * m + 1
+  var nh = 1u64
+  var na = na0
+  // D 10^k against H 2^j: for k >= 0, D 5^k 2^k vs H 2^j; for k < 0, D vs H 5^-k 2^(j-k)
+  // (j and k biased: jb = j + 2048, kb = k + XBIAS)
+  if (kb >= XBIAS) {
+    val k = kb - XBIAS
+    na = bigMulPow5(ws, 0, na, k)
+    // left: 2^k, right: 2^j; the side with the smaller exponent is shifted by the difference
+    val kj = k + 2048
+    if (kj >= jb) { na = bigShl(ws, 0, na, kj - jb) } else { nh = bigShl(ws, BIG, nh, jb - kj) }
+  } else {
+    val k = XBIAS - kb
+    nh = bigMulPow5(ws, BIG, nh, k)
+    // right: 2^(j + k); left: 2^0
+    val jk = jb + k
+    if (jk >= 2048) { nh = bigShl(ws, BIG, nh, jk - 2048) } else { na = bigShl(ws, 0, na, 2048 - jk) }
+  }
+  if (na > BIG || nh > BIG) { return (lo, true) }
+  val c = bigCmp(ws, na, nh)
+  val up = c == 2 || (c == 1 && (sticky || (m & 1) == 1))
+  // lo is below the infinity's bits: the add never wraps
+  val r = if (up) { lo +% 1 } else { lo }
+  val rmag = r & 0x7FFF_FFFF_FFFF_FFFFu64
+  if (rmag >= 0x7FF0_0000_0000_0000u64) { return (0, false) }
+  (r, true)
+}

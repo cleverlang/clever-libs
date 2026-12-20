@@ -1,0 +1,429 @@
+package json
+
+import self.simd.*
+
+// Fast zero-spill path for numeric arrays and nested arrays of numbers (GeoJSON, meshes,
+// matrices, ID lists). Called after stage2Tape has opened an array '[' at depth `d0`
+// (`d0 == dBase + 1`, `scope0 = tOpen`, bit 63 == 0). Parses arbitrary nesting of '[', ']',
+// ',', and fast numbers with zero string/object register pressure. Returns
+// `(status, i, t, d, scope)` where:
+//   status == 0: the starting array closed back to `dBase` (caller handles separator/close);
+//   status == 1: saw a non-numeric element or NUM_SLOW at `(i, t, d, scope)` (resume main loop);
+//   isError(status): hard syntax, depth, capacity, or number error.
+fun parseNumericTree(buf: &Bytes, len: U64, idx: &Slice<U32>, n: U64, iStart: U64,
+  tape: &mut Slice<U64>, tStart: U64, stack: &mut Slice<U64>,
+  dStart: U64, scopeStart: U64, dBase: U64): (U64, U64, U64, U64, U64) {
+  if (idx.len < 5 || n > idx.len - 5 || n >= MAX_LEN || len >= MAX_LEN || buf.len < 64
+      || buf.len - 64 < len || stack.len < STACK_SIZE || tape.len < 5 || tape.len > 0xFFFF_FFFEu64) {
+    return (err(JE_CAPACITY), iStart, tStart, dStart, scopeStart)
+  }
+  val tapeRoom = tape.len - 5
+  var i = iStart
+  var t = tStart
+  var d = dStart
+  var scope = scopeStart
+  while (i < n && d > dBase) decreases (n - i) {
+    val i0 = i
+    if (t > tapeRoom) { return (err(JE_CAPACITY), i, t, d, scope) }
+    val p = idx[i].toU64()
+    if (p >= len) { return (err(JE_SYNTAX), i, t, d, scope) }
+    val c = buf[p]
+    if (c == 45 || isDigit(c)) {
+      val (fe, f0, f1) = fastNumber(buf, len, p, c)
+      if (fe == NUM_BAD) { return (err(JE_NUMBER), i, t, d, scope) }
+      if (fe == NUM_RANGE) { return (err(JE_NUMBER_RANGE), i, t, d, scope) }
+      if (fe == NUM_SLOW) { return (1u64, i, t, d, scope) }
+      tape[t] = f0
+      tape[t + 1] = f1
+      t = t + 2
+      i = i + 1
+      scope = scope +% 0x1_0000_0000u64
+      val pc0 = idx[i].toU64()
+      if (pc0 >= len) { return (err(JE_SYNTAX), i, t, d, scope) }
+      var cc = buf[pc0].toU64()
+      i = i + 1
+      if (cc != 44) {
+        // Peel first ']' close (every open scope inside parseNumericTree is '[';
+        // t <= tapeRoom + 2 = tape.len - 3 < tape.len already proven above).
+        if (cc != 93) { return (err(JE_SYNTAX), i, t, d, scope) }
+        val open0 = scope & 0xFFFF_FFFFu64
+        val cnt0 = (scope >> 32) & 0x7FFF_FFFFu64
+        if (open0 >= tape.len) { return (err(JE_CAPACITY), i, t, d, scope) }
+        val c240 = if (cnt0 > 0xFF_FFFF) { 0xFF_FFFFu64 } else { cnt0 }
+        tape[open0] = (91u64 << 56) | (c240 << 32) | (t + 1)
+        tape[t] = (93u64 << 56) | open0
+        t = t + 1
+        d = d -% 1
+        scope = stack[d & 1023]
+        if (d <= dBase) { return (0u64, i, t, d, scope) }
+        val pc1 = idx[i].toU64()
+        if (pc1 >= len) { return (err(JE_SYNTAX), i, t, d, scope) }
+        cc = buf[pc1].toU64()
+        i = i + 1
+        if (cc != 44) {
+          var ic = i
+          for (q in 0u64 until MAX_DEPTH) {
+            if (t >= tape.len) { return (err(JE_CAPACITY), ic, t, d, scope) }
+            if (cc != 93) { return (err(JE_SYNTAX), ic, t, d, scope) }
+            val open = scope & 0xFFFF_FFFFu64
+            val cnt = (scope >> 32) & 0x7FFF_FFFFu64
+            if (open >= tape.len) { return (err(JE_CAPACITY), ic, t, d, scope) }
+            val c24 = if (cnt > 0xFF_FFFF) { 0xFF_FFFFu64 } else { cnt }
+            tape[open] = (91u64 << 56) | (c24 << 32) | (t + 1)
+            tape[t] = (93u64 << 56) | open
+            t = t + 1
+            d = d -% 1
+            scope = stack[d & 1023]
+            if (d <= dBase) { return (0u64, ic, t, d, scope) }
+            if (ic >= n) { return (err(JE_SYNTAX), ic, t, d, scope) }
+            val pc = idx[ic].toU64()
+            if (pc >= len) { return (err(JE_SYNTAX), ic, t, d, scope) }
+            cc = buf[pc].toU64()
+            ic = ic +% 1
+            if (cc == 44) { break }
+          }
+          if (ic > i) { i = ic }
+        }
+      }
+    } else if (c == 91) {
+      if (d >= MAX_DEPTH) { return (err(JE_DEPTH), i, t, d, scope) }
+      val pclose = idx[i + 1].toU64()
+      if (pclose < len && buf[pclose] == 93) {
+        return (1u64, i, t, d, scope)
+      }
+      scope = scope +% 0x1_0000_0000u64
+      stack[d & 1023] = scope
+      d = d +% 1
+      scope = t
+      t = t + 1
+      i = i + 1
+    } else {
+      return (1u64, i, t, d, scope)
+    }
+    if (i <= i0) { break }
+  }
+  (1u64, i, t, d, scope)
+}
+
+// Stage 2 with a tape (strings.clvr has the format): the grammar of `walk`. Returns the
+// number of tape words, or an error. `buf` holds the document in [0 .. len) followed by
+// 64 bytes of padding. `scope` packs `(isObj << 63) | (cnt << 32) | open` in one U64 word
+// (cnt < n < 2^31 so bit 62 never carries into bit 63; `open < 2^32`), so each open scope
+// takes one stack word and testing object vs array is a single `tbz`/`tbnz` on bit 63.
+fun stage2Tape(buf: &Bytes, len: U64, idx: &Slice<U32>, n: U64,
+  tape: &mut Slice<U64>, strs: &mut Bytes, stack: &mut Slice<U64>): U64 {
+  if (n == 0) { return err(JE_SYNTAX) }
+  if (idx.len < 5 || n > idx.len - 5 || n >= MAX_LEN || len >= MAX_LEN || buf.len < 64
+      || buf.len - 64 < len || stack.len < STACK_SIZE || tape.len < 5 || tape.len > 0xFFFF_FFFEu64
+      || strs.len < 64) {
+    return err(JE_CAPACITY)
+  }
+  val tapeRoom = tape.len - 5
+  val strsRoom = strs.len - 64
+  var d = 0u64
+  var scope = 0u64
+  var i = 0u64
+  var t = 1u64
+  var so = 0u64
+  while (i < n) decreases (n - i) {
+    val i0 = i
+    if (t > tapeRoom) { return err(JE_CAPACITY) }
+    var p = 0u64
+    var tKey = 0u64
+    var adv = 1u64
+    if ((scope >> 63) != 0) {
+      val q = idx[i].toU64()
+      val q2 = idx[i + 1].toU64()
+      if (q >= len || q2 >= len || ((buf[q] ^ QUOTE) | (buf[q2] ^ 58)) != 0) { return err(JE_SYNTAX) }
+      if (so > strsRoom) { return err(JE_CAPACITY) }
+      tape[t] = word(QUOTE, so)
+      val vk = Vec<U8, 32>.loadLe(buf, q + 1)
+      vk.storeLe(strs, so + 4)
+      val klen = q2 -% q -% 2
+      if (klen <= 31 && buf[q + 1 + klen] == QUOTE
+          && minLane(vk ^ Vec<U8, 32>.splat(BACKSLASH)) != 0) {
+        strs.storeLe32(so, klen.truncU32())
+        strs[so + 4 + klen] = 0
+        so = so + 5 + klen
+      } else {
+        val mk = laneMask(concat(vk.eq(Vec<U8, 32>.splat(BACKSLASH)), vk.eq(Vec<U8, 32>.splat(QUOTE))))
+        val bsk = mk & 0xFFFF_FFFFu64
+        val qk = mk >> 32
+        if (((bsk -% 1u64) & qk) != 0) {
+          val jk = tz(qk) & 31
+          strs.storeLe32(so, jk.truncU32())
+          strs[so + 4 + jk] = 0
+          so = so + 5 + jk
+        } else {
+          so = copyStringEscape(buf, len, q + 1, strs, so, so + 4, bsk, qk)
+          if (isError(so)) { return so }
+        }
+      }
+      tKey = 1
+      p = idx[i + 2].toU64()
+      adv = 3
+    } else {
+      p = idx[i].toU64()
+    }
+    i = i + (adv & 3)
+    val tv = t + (tKey & 1)
+    scope = scope +% 0x1_0000_0000u64
+    if (p >= len) { return err(JE_SYNTAX) }
+    val c = buf[p]
+    var scalar = true
+    if (c == QUOTE) {
+      if (so > strsRoom) { return err(JE_CAPACITY) }
+      val so0 = so
+      tape[tv] = word(QUOTE, so0)
+      val v0 = Vec<U8, 32>.loadLe(buf, p + 1)
+      v0.storeLe(strs, so0 + 4)
+      val pNext = idx[i].toU64()
+      val slen = pNext -% p -% 2
+      var doneStr = false
+      if (pNext <= len && slen <= 31 && buf[p + 1 + slen] == QUOTE
+          && minLane(v0 ^ Vec<U8, 32>.splat(BACKSLASH)) != 0) {
+        strs.storeLe32(so0, slen.truncU32())
+        strs[so0 + 4 + slen] = 0
+        so = so0 + 5 + slen
+        doneStr = true
+      } else if (pNext <= len && pNext >= p + 34 && buf[pNext - 1] == QUOTE
+          && minLane(v0 ^ Vec<U8, 32>.splat(BACKSLASH)) != 0 && pNext - p - 2 <= strsRoom - so0) {
+        val slenL = pNext - p - 2
+        var src = p + 33
+        var dst = so0 + 36
+        val chunks = (slenL - 1) / 32
+        var escHit = false
+        for (ck in 0u64 until chunks) {
+          val vs = Vec<U8, 32>.loadLe(buf, src)
+          vs.storeLe(strs, dst)
+          if (minLane(vs ^ Vec<U8, 32>.splat(BACKSLASH)) == 0) {
+            val ms = laneMask(concat(vs.eq(Vec<U8, 32>.splat(BACKSLASH)), vs.eq(Vec<U8, 32>.splat(QUOTE))))
+            val bss = ms & 0xFFFF_FFFFu64
+            val qs = ms >> 32
+            if (((bss -% 1u64) & qs) != 0) {
+              val js = tz(qs) & 31
+              val end = dst + js
+              strs.storeLe32(so0, (end -% so0 -% 4).truncU32())
+              strs[end] = 0
+              so = end + 1
+            } else {
+              so = copyStringEscape(buf, len, src, strs, so0, dst, bss, qs)
+              if (isError(so)) { return so }
+            }
+            escHit = true
+            break
+          }
+          src = src + 32
+          dst = dst + 32
+        }
+        if (!escHit) {
+          strs.storeLe32(so0, slenL.truncU32())
+          strs[so0 + 4 + slenL] = 0
+          so = so0 + 5 + slenL
+        }
+        doneStr = true
+      }
+      if (!doneStr) {
+        val m0 = laneMask(concat(v0.eq(Vec<U8, 32>.splat(BACKSLASH)), v0.eq(Vec<U8, 32>.splat(QUOTE))))
+        val bs0 = m0 & 0xFFFF_FFFFu64
+        val q0 = m0 >> 32
+        if (((bs0 -% 1u64) & q0) != 0) {
+          val j0 = tz(q0) & 31
+          strs.storeLe32(so0, j0.truncU32())
+          strs[so0 + 4 + j0] = 0
+          so = so0 + 5 + j0
+        } else if (bs0 != 0) {
+          so = copyStringEscape(buf, len, p + 1, strs, so0, so0 + 4, bs0, q0)
+          if (isError(so)) { return so }
+        } else {
+          var src = p + 33
+          var dst = so0 + 36
+          var closed = false
+          for (sstep in 0u64 until (len - p) / 32 + 2) {
+            if (src >= len) { return err(JE_UNCLOSED) }
+            if (dst > strsRoom) { return err(JE_CAPACITY) }
+            val vs = Vec<U8, 32>.loadLe(buf, src)
+            vs.storeLe(strs, dst)
+            val ms = laneMask(concat(vs.eq(Vec<U8, 32>.splat(BACKSLASH)), vs.eq(Vec<U8, 32>.splat(QUOTE))))
+            val bss = ms & 0xFFFF_FFFFu64
+            val qs = ms >> 32
+            if (((bss -% 1u64) & qs) != 0) {
+              val js = tz(qs) & 31
+              val end = dst + js
+              strs.storeLe32(so0, (end -% so0 -% 4).truncU32())
+              strs[end] = 0
+              so = end + 1
+              closed = true
+              break
+            }
+            if (bss != 0) {
+              so = copyStringEscape(buf, len, src, strs, so0, dst, bss, qs)
+              if (isError(so)) { return so }
+              closed = true
+              break
+            }
+            src = src + 32
+            dst = dst + 32
+          }
+          if (!closed) { return err(JE_UNCLOSED) }
+        }
+      }
+      t = tv + 1
+    } else if (c == 45 || isDigit(c)) {
+      val (fe, f0, f1) = fastInt(buf, len, p, c)
+      if (fe == NUM_BAD) { return err(JE_NUMBER) }
+      if (fe != NUM_SLOW) {
+        tape[tv] = f0
+        tape[tv + 1] = f1
+      } else {
+        val (st, w0, w1) = parseNumFallback(buf, len, p, c, stack.sub(2 * MAX_DEPTH, 2 * BIG))
+        if (st != JE_OK) { return err(st) }
+        tape[tv] = w0
+        tape[tv + 1] = w1
+      }
+      t = tv + 2
+    } else if (c == 123 || c == 91) {
+      if (d >= MAX_DEPTH) { return err(JE_DEPTH) }
+      val close = c +% 2
+      val pclose = idx[i].toU64()
+      if (pclose < len && buf[pclose] == close) {
+        i = i + 1
+        tape[tv] = word(c, tv + 2)
+        tape[tv + 1] = word(close, tv)
+        t = tv + 2
+      } else {
+        val dBase = d
+        stack[d & 1023] = scope
+        d = d +% 1
+        scope = (if (c == 123) { 0x8000_0000_0000_0000u64 } else { 0u64 }) | tv
+        t = tv + 1
+        scalar = false
+        if (c == 91 && pclose < len && i < n) {
+          val c1 = buf[pclose]
+          var enterNum = c1 == 91
+          if (!enterNum && (c1 == 45 || isDigit(c1))) {
+            val i1 = i +% 1
+            if (i1 < n) {
+              val p2 = idx[i1].toU64()
+              if (p2 < len && buf[p2] == 44) { enterNum = true }
+            }
+          }
+          if (enterNum) {
+            val (ns, ni, nt, nd, nsc) =
+              parseNumericTree(buf, len, idx, n, i, tape, t, stack, d, scope, dBase)
+            if (isError(ns)) { return ns }
+            if (ni > i) { i = ni }
+            t = nt
+            d = nd
+            scope = nsc
+            if (ns == 0) { scalar = true }
+          }
+        }
+      }
+    } else if (c == 102) {
+      // 'false': single 64-bit load covers all 5 bytes + following terminator byte (64B pad).
+      val w8 = buf.loadLe64(p)
+      val rem = len - p
+      if (rem < 5 || (w8 & 0xFF_FFFF_FFFFu64) != 0x65_736c_6166u64
+          || (rem > 5 && TERM[((w8 >> 40) & 255u64).truncU8()] == 0)) {
+        return err(JE_LITERAL)
+      }
+      tape[tv] = word(102, 0)
+      t = tv + 1
+    } else if (c == 116) {
+      val w8 = buf.loadLe64(p)
+      val rem = len - p
+      if (rem < 4 || (w8 & 0xFFFF_FFFFu64) != 0x6575_7274u64
+          || (rem > 4 && TERM[((w8 >> 32) & 255u64).truncU8()] == 0)) {
+        return err(JE_LITERAL)
+      }
+      tape[tv] = word(116, 0)
+      t = tv + 1
+    } else if (c == 110) {
+      val w8 = buf.loadLe64(p)
+      val rem = len - p
+      if (rem < 4 || (w8 & 0xFFFF_FFFFu64) != 0x6c6c_756eu64
+          || (rem > 4 && TERM[((w8 >> 32) & 255u64).truncU8()] == 0)) {
+        return err(JE_LITERAL)
+      }
+      tape[tv] = word(110, 0)
+      t = tv + 1
+    } else {
+      return err(JE_SYNTAX)
+    }
+    if (scalar) {
+      if ((scope & 0xFFFF_FFFFu64) == 0) {
+        if (t >= tape.len) { return err(JE_CAPACITY) }
+        if (i != n) { return err(JE_SYNTAX) }
+        tape[0] = word(114, t)
+        tape[t] = word(114, 0)
+        return t + 1
+      }
+      if (i >= n) { return err(JE_SYNTAX) }
+      val pc0 = idx[i].toU64()
+      if (pc0 >= len) { return err(JE_SYNTAX) }
+      var cc = buf[pc0].toU64()
+      i = i +% 1
+      if (cc != 44) {
+        // Peel first close (90%+ of closes exit on ',' right after 1 scope)
+        if (t >= tape.len) { return err(JE_CAPACITY) }
+        val k0 = 91u64 +% ((scope >> 58) & 32u64)
+        if (cc != k0 +% 2) { return err(JE_SYNTAX) }
+        val open0 = scope & 0xFFFF_FFFFu64
+        val cnt0 = (scope >> 32) & 0x7FFF_FFFFu64
+        if (open0 >= tape.len) { return err(JE_CAPACITY) }
+        val c240 = if (cnt0 > 0xFF_FFFF) { 0xFF_FFFFu64 } else { cnt0 }
+        tape[open0] = (k0 << 56) | (c240 << 32) | (t + 1)
+        tape[t] = (cc << 56) | open0
+        t = t + 1
+        d = d -% 1
+        scope = stack[d & 1023]
+        if ((scope & 0xFFFF_FFFFu64) == 0) {
+          if (t >= tape.len) { return err(JE_CAPACITY) }
+          if (i != n) { return err(JE_SYNTAX) }
+          tape[0] = word(114, t)
+          tape[t] = word(114, 0)
+          return t + 1
+        }
+        if (i >= n) { return err(JE_SYNTAX) }
+        val pc1 = idx[i].toU64()
+        if (pc1 >= len) { return err(JE_SYNTAX) }
+        cc = buf[pc1].toU64()
+        i = i +% 1
+        if (cc != 44) {
+          var ic = i
+          for (q in 0u64 until MAX_DEPTH) {
+            if (t >= tape.len) { return err(JE_CAPACITY) }
+            val k = 91u64 +% ((scope >> 58) & 32u64)
+            if (cc != k +% 2) { return err(JE_SYNTAX) }
+            val open = scope & 0xFFFF_FFFFu64
+            val cnt = (scope >> 32) & 0x7FFF_FFFFu64
+            if (open >= tape.len) { return err(JE_CAPACITY) }
+            val c24 = if (cnt > 0xFF_FFFF) { 0xFF_FFFFu64 } else { cnt }
+            tape[open] = (k << 56) | (c24 << 32) | (t + 1)
+            tape[t] = (cc << 56) | open
+            t = t + 1
+            d = d -% 1
+            scope = stack[d & 1023]
+            if (d == 0) {
+              if (t >= tape.len) { return err(JE_CAPACITY) }
+              if (ic != n) { return err(JE_SYNTAX) }
+              tape[0] = word(114, t)
+              tape[t] = word(114, 0)
+              return t + 1
+            }
+            if (ic >= n) { return err(JE_SYNTAX) }
+            val pc = idx[ic].toU64()
+            if (pc >= len) { return err(JE_SYNTAX) }
+            cc = buf[pc].toU64()
+            ic = ic +% 1
+            if (cc == 44) { break }
+          }
+          if (ic > i) { i = ic }
+        }
+      }
+    }
+    if (i <= i0) { break }
+  }
+  err(JE_SYNTAX)
+}

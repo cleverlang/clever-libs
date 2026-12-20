@@ -1,0 +1,81 @@
+twitter validate clever_json.wasm 4561371 0.138
+twitter validate clever_json.direct.wasm 2074058 0.304
+twitter parse clever_json.wasm 4426625 0.143
+twitter parse clever_json.direct.wasm 2594225 0.243
+twitter roundtrip clever_json.wasm 4553250 0.139
+twitter roundtrip clever_json.direct.wasm 3109475 0.203
+file:///Users/betterclever/projects/clever-json/bench/wasm/yy.mjs:10
+M.HEAPU8.set(doc, p);
+         ^
+
+TypeError: Cannot read properties of undefined (reading 'set')
+    at file:///Users/betterclever/projects/clever-json/bench/wasm/yy.mjs:10:10
+
+Node.js v24.14.1
+twitter parse yyjson.wasm 
+file:///Users/betterclever/projects/clever-json/bench/wasm/yy.mjs:10
+M.HEAPU8.set(doc, p);
+         ^
+
+TypeError: Cannot read properties of undefined (reading 'set')
+    at file:///Users/betterclever/projects/clever-json/bench/wasm/yy.mjs:10:10
+
+Node.js v24.14.1
+twitter roundtrip yyjson.wasm 
+twitter parse JSON.parse 549771 1.149
+canada validate clever_json.wasm 14846013 0.152
+canada validate clever_json.direct.wasm 8596321 0.262
+canada parse clever_json.wasm 16129196 0.140
+canada parse clever_json.direct.wasm 9907188 0.227
+canada roundtrip clever_json.wasm 20350354 0.111
+canada roundtrip clever_json.direct.wasm 13753658 0.164
+file:///Users/betterclever/projects/clever-json/bench/wasm/yy.mjs:10
+M.HEAPU8.set(doc, p);
+         ^
+
+TypeError: Cannot read properties of undefined (reading 'set')
+    at file:///Users/betterclever/projects/clever-json/bench/wasm/yy.mjs:10:10
+
+Node.js v24.14.1
+canada parse yyjson.wasm 
+file:///Users/betterclever/projects/clever-json/bench/wasm/yy.mjs:10
+M.HEAPU8.set(doc, p);
+         ^
+
+TypeError: Cannot read properties of undefined (reading 'set')
+    at file:///Users/betterclever/projects/clever-json/bench/wasm/yy.mjs:10:10
+
+Node.js v24.14.1
+canada roundtrip yyjson.wasm 
+canada parse JSON.parse 3200667 0.703
+citm_catalog validate clever_json.wasm 10217458 0.169
+citm_catalog validate clever_json.direct.wasm 5130250 0.337
+citm_catalog parse clever_json.wasm 10343071 0.167
+citm_catalog parse clever_json.direct.wasm 5804421 0.298
+citm_catalog roundtrip clever_json.wasm 10584838 0.163
+citm_catalog roundtrip clever_json.direct.wasm 6491217 0.266
+file:///Users/betterclever/projects/clever-json/bench/wasm/yy.mjs:10
+M.HEAPU8.set(doc, p);
+         ^
+
+TypeError: Cannot read properties of undefined (reading 'set')
+    at file:///Users/betterclever/projects/clever-json/bench/wasm/yy.mjs:10:10
+
+Node.js v24.14.1
+citm_catalog parse yyjson.wasm 
+file:///Users/betterclever/projects/clever-json/bench/wasm/yy.mjs:10
+M.HEAPU8.set(doc, p);
+         ^
+
+TypeError: Cannot read properties of undefined (reading 'set')
+    at file:///Users/betterclever/projects/clever-json/bench/wasm/yy.mjs:10:10
+
+Node.js v24.14.1
+citm_catalog roundtrip yyjson.wasm 
+citm_catalog parse JSON.parse 1247163 1.385
+twitter parse yyjson.wasm 342671 1.843
+twitter roundtrip yyjson.wasm 463413 1.363
+canada parse yyjson.wasm 1312271 1.715
+canada roundtrip yyjson.wasm 3231350 0.697
+citm_catalog parse yyjson.wasm 1075325 1.606
+citm_catalog roundtrip yyjson.wasm 1057142 1.634

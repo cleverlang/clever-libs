@@ -1,0 +1,12 @@
+package json
+
+// ---- what differs between targets ----------------------------------------------------------
+//
+// The wasm build replaces this file with wasm/target.clvr (tools/wasm_pkg.sh). Here: the
+// count instructions (one each on ARM64 and x86-64).
+
+// the number of trailing zero bits of x (64 for 0)
+inline fun tz(x: U64): U64 = ctz(x)
+
+// the number of leading zero bits of x (64 for 0)
+inline fun lz(x: U64): U64 = clz(x)

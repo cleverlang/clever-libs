@@ -1,0 +1,308 @@
+package json
+
+import self.parse.*
+
+// ---- stage 1 for wasm: masks of one block -----------------------------------------------
+//
+// The wasm build's copy of json/stage1.clvr (tools/wasm_pkg.sh puts it in place of that
+// file). Its masks use only what SIMD128 has: byte compares, and, or, and one bitmask per
+// 16 lanes. json/stage1.clvr's table lookups (`lookup16`) have no SIMD128 instruction that
+// clang's C reaches, and the LLVM route ran them lane by lane. The differences from
+// json/stage1.clvr: `spaces`, `classify` and `badEscapes` by compares, and `strings` and
+// `block` test any lane before a bitmask (several instructions each on ARM64 engines).
+// Everything else is the same and must stay so (the gate checks both builds against the
+// model).
+
+// Bit i of the result is the xor of bits 0 .. i of `x`, by six shifts (as json/stage1.clvr;
+// law prefix_xor).
+inline fun prefixXor(x0: U64): U64 {
+  var x = x0
+  x = x ^ (x << 1)
+  x = x ^ (x << 2)
+  x = x ^ (x << 4)
+  x = x ^ (x << 8)
+  x = x ^ (x << 16)
+  x ^ (x << 32)
+}
+
+// The population count, written so that LLVM recognizes it (one CNT on NEON).
+inline fun ones(x: U64): U64 {
+  val a = x -% ((x >> 1) & 0x5555_5555_5555_5555u64)
+  val b = (a & 0x3333_3333_3333_3333u64) +% ((a >> 2) & 0x3333_3333_3333_3333u64)
+  val c = (b +% (b >> 4)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+  (c *% 0x0101_0101_0101_0101u64) >> 56
+}
+
+// The whitespace of a block: space, tab, line feed, carriage return, by four compares.
+inline fun spaces(v: Vec<U8, 64>): U64 =
+  laneMask(v.eq(Vec<U8, 64>.splat(32)) | v.eq(Vec<U8, 64>.splat(9))
+    | v.eq(Vec<U8, 64>.splat(10)) | v.eq(Vec<U8, 64>.splat(13)))
+
+// The masks of one block of 64 bytes: (op, ws), where op holds , : [ ] { } and ws the
+// whitespace (`spaces`). With the 0x20 bit set, [ and ] become { and }, and no other byte
+// does. (Unlike json/stage1.clvr's table, this leaves 0x0C and 0x1A scalars; a control
+// character outside a string makes the text invalid either way, and stage 2 rejects it by
+// its byte.)
+inline fun classify(v: Vec<U8, 64>): (U64, U64) {
+  val y = v | Vec<U8, 64>.splat(32)
+  (laneMask(y.eq(Vec<U8, 64>.splat(123)) | y.eq(Vec<U8, 64>.splat(125))
+      | v.eq(Vec<U8, 64>.splat(44)) | v.eq(Vec<U8, 64>.splat(58))),
+    spaces(v))
+}
+
+// The escaped characters (those after a backslash that is not itself escaped) of a block
+// with backslashes `bs`; `carry` is 1 when the block's first byte is escaped by the last
+// one. Returns (escaped, carry for the next block). simdjson's subtraction form: a
+// backslash run starting on an even bit, minus its start, leaves the code that marks every
+// second byte of the run and the byte after an odd run.
+inline fun escapeCode(bs: U64, carry: U64): U64 {
+  val potential = bs & ~carry
+  (((potential << 1) | ODD_BITS) -% potential) ^ ODD_BITS
+}
+inline fun escapedOf(bs: U64, carry: U64): U64 = escapeCode(bs, carry) ^ (bs | carry)
+inline fun escCarryOf(bs: U64, carry: U64): U64 = (escapeCode(bs, carry) & bs) >> 63
+inline fun escapes(bs: U64, carry: U64): (U64, U64) = (escapedOf(bs, carry), escCarryOf(bs, carry))
+
+// The strings of a block: (escaped, quote, inside, escape carry, inside carry). `quote`
+// holds the quotes that are not escaped; `inside` is set from an opening quote up to the
+// byte before its closing quote (a prefix xor of the quotes), and all ones in a string
+// that started in an earlier block, whose state `prevInside` (all ones or 0) carries.
+inline fun strings(v: Vec<U8, 64>, escCarry: U64, prevInside: U64)
+  : (U64, U64, U64, U64, U64) {
+    // without a backslash only the carry is escaped (what the formula gives)
+    // (the any-lane test first: a bitmask costs several instructions on some engines)
+    val bsv = v.eq(Vec<U8, 64>.splat(BACKSLASH))
+    var esc = escCarry
+    var carry = 0u64
+    if (anyNonZero(bsv)) {
+      val (e, c) = escapes(laneMask(bsv), escCarry)
+      esc = e
+      carry = c
+    }
+    val quote = laneMask(v.eq(Vec<U8, 64>.splat(QUOTE))) & ~esc
+    val inside = prefixXor(quote) ^ prevInside
+    (esc, quote, inside, carry, 0u64 -% (inside >> 63))
+  }
+
+// The escaped bytes of a block that are not one of " \ / b f n r t u, by compares.
+fun badEscapes(v: Vec<U8, 64>, esc: U64): U64 {
+  val ok = v.eq(Vec<U8, 64>.splat(34)) | v.eq(Vec<U8, 64>.splat(92))
+    | v.eq(Vec<U8, 64>.splat(47)) | v.eq(Vec<U8, 64>.splat(98)) | v.eq(Vec<U8, 64>.splat(102))
+    | v.eq(Vec<U8, 64>.splat(110)) | v.eq(Vec<U8, 64>.splat(114))
+    | v.eq(Vec<U8, 64>.splat(116)) | v.eq(Vec<U8, 64>.splat(117))
+  esc & ~laneMask(ok)
+}
+
+// The surrogate state between `\u` escapes: NO_HIGH, or the position of the `u` that must
+// come next (a high surrogate's low half), or, for good, BAD_SURROGATE once a surrogate is
+// not half of a pair or BAD_ESCAPES once an escape is malformed.
+const NO_HIGH: U64 = 0xFFFF_FFFF_FFFF_FFFD
+const BAD_SURROGATE: U64 = 0xFFFF_FFFF_FFFF_FFFE
+const BAD_ESCAPES: U64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// The `\u` escapes among `esc` (bit i at byte `base + i` of `inp`), in order: each must be
+// followed by four hexadecimal digits, and a surrogate must be half of a pair (RFC 8259 §7
+// allows lone ones; docs/DESIGN.md rejects them, as all four reference libraries do): a
+// high one (D800..DBFF) followed at once by an escaped low one (DC00..DFFF), whose `u` is 6
+// bytes after its own. `pending` is the state before the block; returns the state after.
+fun badHex(inp: &Bytes, v: Vec<U8, 64>, esc: U64, base: U64, pending: U64): U64 {
+  var u = esc & laneMask(v.eq(Vec<U8, 64>.splat(117)))
+  var st = pending
+  for (j in 0u64 until ones(u)) {
+    val p = base +% tz(u)
+    u = u & (u -% 1u64)
+    if (st >= BAD_SURROGATE) {
+      // stays
+    } else if (p >= inp.len || inp.len - p <= 4) {
+      st = BAD_ESCAPES
+    } else if ((HEX[inp[p + 1]] | HEX[inp[p + 2]] | HEX[inp[p + 3]] | HEX[inp[p + 4]]) >= 16) {
+      st = BAD_ESCAPES
+    } else {
+      val x = hex4(inp, p + 1)
+      val low = x >= 0xDC00 && x < 0xE000
+      if (st != NO_HIGH) {
+        // a high one came last: this must be its low half
+        st = if (st == p && low) { NO_HIGH } else { BAD_SURROGATE }
+      } else if (low) {
+        st = BAD_SURROGATE
+      } else if (x >= 0xD800 && x < 0xDC00) {
+        st = p +% 6
+      }
+    }
+  }
+  st
+}
+
+// Eight positions `base + i` of the set bits `i` of `s`, from `out[o]` on; returns `s`
+// without them. Past its last set bit the positions are `base + 64` (overwritten later).
+inline fun eight(out: &mut Slice<U32>, o: U64, s0: U64, base: U32): U64 {
+  // flatten's view has 256 entries and o <= 56 (never taken)
+  if (out.len < 256 || o > 248) { return 0 }
+  var s = s0
+  out[o] = base +% tz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o + 1] = base +% tz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o + 2] = base +% tz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o + 3] = base +% tz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o + 4] = base +% tz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o + 5] = base +% tz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o + 6] = base +% tz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o + 7] = base +% tz(s).truncU32()
+  s & (s -% 1u64)
+}
+
+// The positions `base + i` of the set bits `i` of `bits` (`cnt` of them, at most 64), in
+// order, at `out[0 ..]`, as simdjson writes them: eight always, eight more past 8, the rest
+// past 16 (a branch that is rarely taken instead of a loop whose length changes with every
+// block). Entries up to the next multiple of 8 are written too (as `base + 64`) and
+// overwritten later. `out` is a 256-entry view, so with `cnt` below 256 every index is in
+// range by the bounds (no check is left).
+inline fun flatten(out: &mut Slice<U32>, bits: U64, base: U32, cnt: U64) {
+  val s1 = eight(out, 0, bits, base)
+  // past 8 (and past 16) as the bits left, not `cnt`: LLVM folds the compares of a
+  // popcount into the multiply and computes the count twice
+  if (s1 != 0) {
+    val s2 = eight(out, 8, s1, base)
+    if (s2 != 0) {
+      var s = s2
+      for (g in 2u64 until (cnt +% 7) / 8) { s = eight(out, 8 * g, s, base) }
+    }
+  }
+}
+
+// Stage 1 on one block `v` (= a, b, c, d) at byte `base`: writes the starts of its tokens
+// to `idx` from `n` on (`idx` is the caller's 256-entry view at `n`). Returns (count,
+// escape carry, inside carry, scalar carry, control characters in strings, bad escapes,
+// the surrogate state of `badHex`).
+inline fun block(inp: &Bytes, out: &mut Slice<U32>, v: Vec<U8, 64>, base: U64,
+  escCarry: U64, prevInside: U64, scalarCarry: U64, ctl0: U64, bad0: U64, high0: U64,
+  checkEscapes: Bool)
+  : (U64, U64, U64, U64, U64, U64, U64) {
+    val (esc, quote, inside, ec, ic) = strings(v, escCarry, prevInside)
+    val (op, ws) = classify(v)
+    // a token starts at a structural character or at a scalar byte (anything else) that
+    // does not follow one; nothing starts inside a string but its opening quote
+    val scalar = ~(op | ws)
+    val nonQuote = scalar & ~quote
+    val follows = (nonQuote << 1) | scalarCarry
+    val starts = (op | (scalar & ~follows)) & ~(inside ^ quote)
+    val low = v.lt(Vec<U8, 64>.splat(32))
+    var ctl = ctl0
+    if (anyNonZero(low)) { ctl = ctl | (laneMask(low) & inside) }
+    var bad = bad0
+    var high = high0
+    if (checkEscapes && esc != 0) {
+      bad = bad | badEscapes(v, esc)
+      high = badHex(inp, v, esc, base, high)
+    }
+    val cnt = ones(starts)
+    flatten(out, starts, base.truncU32(), cnt)
+    (cnt, ec, ic, nonQuote >> 63, ctl, bad, high)
+  }
+
+// Stage 1: the start of every token of `inp`, in order, in `idx`, then `inp.len`. Returns
+// the number of tokens, or an error (`err`): UTF8, CONTROL (in a string), ESCAPE (when
+// `checkEscapes`; the parse checks them as it copies), UNCLOSED. `idx` has at least
+// inp.len + 320 entries (the caller checks): a block has at most 64 starts, so `n` never
+// passes 64 k; the test before each block's 256-entry view restates that for the checks.
+fun stage1(inp: &Bytes, idx: &mut Slice<U32>, checkEscapes: Bool): U64 {
+  if (idx.len < 320) { return err(JE_CAPACITY) }
+  val room = idx.len - 256
+  var n = 0u64
+  var escCarry = 0u64
+  var inside = 0u64
+  var scalarCarry = 0u64
+  var ctl = 0u64
+  var bad = 0u64
+  var high = NO_HIGH
+  var previous = Vec<U8, 16>.splat(0)
+  var incomplete = Vec<U8, 16>.splat(0)
+  var utf8 = Vec<U8, 16>.splat(0)
+  if (!checkEscapes) {
+    for (k in 0u64 until inp.len / 64) {
+      if (n > room) { return err(JE_CAPACITY) }
+      val a = Vec<U8, 16>.loadLe(inp, 64 * k)
+      val b = Vec<U8, 16>.loadLe(inp, 64 * k + 16)
+      val cc = Vec<U8, 16>.loadLe(inp, 64 * k + 32)
+      val d = Vec<U8, 16>.loadLe(inp, 64 * k + 48)
+      val (c1, e1, i1, s1, t1, b1, h1) =
+        block(inp, idx.sub(n, 256), concat(concat(a, b), concat(cc, d)), 64 * k, escCarry,
+          inside, scalarCarry, ctl, 0u64, NO_HIGH, false)
+      val (p1, q1, u1) = utf8Block(a, b, cc, d, previous, incomplete, utf8)
+      n = n + c1
+      escCarry = e1
+      inside = i1
+      scalarCarry = s1
+      ctl = t1
+      previous = p1
+      incomplete = q1
+      utf8 = u1
+    }
+  } else {
+    for (k in 0u64 until inp.len / 64) {
+      if (n > room) { return err(JE_CAPACITY) }
+      val a = Vec<U8, 16>.loadLe(inp, 64 * k)
+      val b = Vec<U8, 16>.loadLe(inp, 64 * k + 16)
+      val cc = Vec<U8, 16>.loadLe(inp, 64 * k + 32)
+      val d = Vec<U8, 16>.loadLe(inp, 64 * k + 48)
+      val (c1, e1, i1, s1, t1, b1, h1) =
+        block(inp, idx.sub(n, 256), concat(concat(a, b), concat(cc, d)), 64 * k, escCarry,
+          inside, scalarCarry, ctl, bad, high, true)
+      val (p1, q1, u1) = utf8Block(a, b, cc, d, previous, incomplete, utf8)
+      n = n + c1
+      escCarry = e1
+      inside = i1
+      scalarCarry = s1
+      ctl = t1
+      bad = b1
+      high = h1
+      previous = p1
+      incomplete = q1
+      utf8 = u1
+    }
+  }
+  // the last bytes in a block of spaces: the spaces end a number or a literal, start no
+  // token, and expose a UTF-8 character cut off by the end
+  val off = (inp.len / 64) * 64
+  val count = inp.len - off
+  if (count == 0) {
+    utf8 = utf8 | incomplete
+  } else {
+    if (n > room) { return err(JE_CAPACITY) }
+    var tail: Array<U8, 64> = [32u8; 64]
+    tail.sub(0, count).copyFrom(inp.sub(off, count))
+    val a = Vec<U8, 16>.loadLe(tail, 0)
+    val b = Vec<U8, 16>.loadLe(tail, 16)
+    val cc = Vec<U8, 16>.loadLe(tail, 32)
+    val d = Vec<U8, 16>.loadLe(tail, 48)
+    val (c1, e1, i1, s1, t1, b1, h1) =
+      block(inp, idx.sub(n, 256), concat(concat(a, b), concat(cc, d)), off, escCarry, inside,
+        scalarCarry, ctl, bad, high, checkEscapes)
+    val (p1, q1, u1) = utf8Block(a, b, cc, d, previous, incomplete, utf8)
+    n = n + c1
+    inside = i1
+    ctl = t1
+    bad = b1
+    high = h1
+    utf8 = u1
+  }
+  if (idx.len < 5 || n > idx.len - 5) { return err(JE_CAPACITY) }
+  val end32 = inp.len.truncU32()
+  idx[n] = end32
+  idx[n + 1] = end32
+  idx[n + 2] = end32
+  idx[n + 3] = end32
+  idx[n + 4] = end32
+  if (anyNonZero(utf8)) { return err(JE_UTF8) }
+  if (ctl != 0) { return err(JE_CONTROL) }
+  if (bad != 0 || high == BAD_ESCAPES) { return err(JE_ESCAPE) }
+  if (high != NO_HIGH) { return err(JE_SURROGATE) }
+  if (inside != 0) { return err(JE_UNCLOSED) }
+  n
+}

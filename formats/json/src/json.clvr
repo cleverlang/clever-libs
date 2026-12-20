@@ -1,0 +1,164 @@
+package json
+
+public import self.simd.*
+public import self.parse.*
+public import self.write.*
+public import self.query.*
+
+// clever-json: a JSON (RFC 8259) validator, minifier and parser in the design of simdjson
+// (Langdale and Lemire, "Parsing Gigabytes of JSON per Second", VLDB Journal 28(6), 2019),
+// with no allocation and no trap: every export is `@noabort(strict)` (docs/DESIGN.md).
+//
+// Stage 1 (stage1.clvr) reads the input 64 bytes at a time with vector instructions and
+// makes 64-bit masks of the bytes' classes: structural characters, whitespace, quotes,
+// backslashes and control characters. From the backslashes it finds the escaped
+// characters, from the unescaped quotes the inside of strings (a prefix xor, one
+// carry-less multiplication by all ones), and from both the bytes where a token starts,
+// whose positions it writes to an index. It also validates UTF-8 (utf8.clvr). Stage 2 walks
+// the index: nesting, the value grammar, literals and numbers (validate.clvr), and for the
+// parse it writes the tape (tape.clvr). The minifier is stage 1's masks alone (minify.clvr).
+//
+// The C ABI (`clever header`): a `&Bytes` is a pointer and a length, a `&mut Slice<U32>` a
+// pointer to uint32_t and a count, and so on. Results that are sizes are errors when
+// clever_json_is_error says so, with clever_json_error_code giving the JE_ code (chars.clvr).
+//
+//   clever_json_validate(inp, idx, stack)       0 or the error code
+//   clever_json_minify(inp, out)                the length written to out, or an error
+//   clever_json_parse(buf, len, idx, tape, strs, stack)
+//                                               the number of tape words, or an error
+//   clever_json_idx_size(len), clever_json_stack_size(), clever_json_tape_size(len),
+//   clever_json_strs_size(len), clever_json_minify_size(len), clever_json_padding()
+//                                               the buffer sizes the calls need
+
+// ---- sizes ------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun clever_json_idx_size(len: U64): U64 = if (len < MAX_LEN) { len + 320 } else { 0 }
+
+@noabort(strict)
+export fun clever_json_stack_size(): U64 = STACK_SIZE
+
+@noabort(strict)
+export fun clever_json_minify_size(len: U64): U64 = if (len < MAX_LEN) { len + 320 } else { 0 }
+
+@noabort(strict)
+export fun clever_json_padding(): U64 = 64
+
+@noabort(strict)
+export fun clever_json_max_len(): U64 = MAX_LEN - 1
+
+@noabort(strict)
+export fun clever_json_is_error(r: U64): Bool = isError(r)
+
+@noabort(strict)
+export fun clever_json_error_code(r: U64): U64 = errCode(r)
+
+// ---- validate ---------------------------------------------------------------------------
+
+// Is `inp` one JSON text (RFC 8259) in UTF-8, as docs/DESIGN.md ("What is accepted") says?
+// Returns 0 or the first error's code. `idx` (clever_json_idx_size(len) entries) and
+// `stack` (clever_json_stack_size()) are scratch space.
+@noabort(strict)
+export fun clever_json_validate(inp: &Bytes, idx: &mut Slice<U32>, stack: &mut Slice<U64>): U64 {
+  if (inp.len >= MAX_LEN) { return JE_TOO_LARGE }
+  if (idx.len < inp.len + 320 || stack.len < STACK_SIZE) { return JE_CAPACITY }
+  val n = stage1(inp, idx, true)
+  if (isError(n)) { return errCode(n) }
+  walk(inp, idx, n, stack)
+}
+
+// ---- minify -----------------------------------------------------------------------------
+
+// `inp` without the whitespace outside strings, written to `out`
+// (clever_json_minify_size(len) bytes; the bytes after the result are unspecified): the
+// result's length, or an error (UNCLOSED: the input ends inside a string). Like simdjson's
+// minify it validates nothing else; strings are found as stage 1 finds them.
+@noabort(strict)
+export fun clever_json_minify(inp: &Bytes, out: &mut Bytes): U64 {
+  if (inp.len >= MAX_LEN) { return err(JE_TOO_LARGE) }
+  minify(inp, out)
+}
+
+// ---- parse ------------------------------------------------------------------------------
+@noabort(strict)
+export fun clever_json_tape_size(len: U64): U64 = if (len < MAX_LEN) { 2 * len + 4 } else { 0 }
+
+@noabort(strict)
+export fun clever_json_strs_size(len: U64): U64 = if (len < MAX_LEN) { 2 * len + 64 } else { 0 }
+
+// Parses the JSON text `buf[0 .. len)`; `buf` holds at least clever_json_padding() more
+// bytes (any values), like simdjson's padded input. Returns the number of tape words
+// (tape.clvr has the format), or an error.
+@noabort(strict)
+export fun clever_json_parse(buf: &Bytes, len: U64, idx: &mut Slice<U32>, tape: &mut Slice<U64>,
+  strs: &mut Bytes, stack: &mut Slice<U64>): U64 {
+  if (len >= MAX_LEN) { return err(JE_TOO_LARGE) }
+  if (buf.len < len + 64 || idx.len < len + 320 || tape.len < 2 * len + 4
+      || strs.len < 2 * len + 64 || stack.len < STACK_SIZE) {
+    return err(JE_CAPACITY)
+  }
+  val n = stage1(buf.sub(0, len), idx, false)
+  if (isError(n)) { return n }
+  stage2Tape(buf.sub(0, len + 64), len, idx, n, tape, strs, stack)
+}
+
+// Stage 1 alone, for measurements: the number of tokens, or an error.
+@noabort(strict)
+export fun clever_json_stage1(inp: &Bytes, idx: &mut Slice<U32>): U64 {
+  if (inp.len >= MAX_LEN) { return err(JE_TOO_LARGE) }
+  if (idx.len < inp.len + 320) { return err(JE_CAPACITY) }
+  stage1(inp, idx, true)
+}
+
+// ---- write ------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun clever_json_write_size(len: U64): U64 = if (len < MAX_LEN) { 5 * len + 128 } else { 0 }
+
+// The tape tape[0 .. words) (clever_json_parse's result) with its strings `strs`, written as
+// minified JSON at the start of `out` (clever_json_write_size(len) bytes for a document of
+// len bytes): the length, or an error (TAPE: not a tape clever_json_parse wrote; CAPACITY).
+// `stack` (clever_json_stack_size() words) is scratch space.
+@noabort(strict)
+export fun clever_json_write(tape: &Slice<U64>, words: U64, strs: &Bytes, out: &mut Bytes,
+  stack: &mut Slice<U64>): U64 = writeTape(tape, words, strs, out, stack)
+
+// ---- query ------------------------------------------------------------------------------
+//
+// A value is its tape index (1: the root). Results: an index, or err(JE_NOT_FOUND) (15),
+// or another error.
+
+// the tape index after the value at `at`
+@noabort(strict)
+export fun clever_json_skip(tape: &Slice<U64>, words: U64, at: U64): U64 = skipValue(tape, words, at)
+
+// the value of the member `key` of the object at `at` (the first, if the key repeats)
+@noabort(strict)
+export fun clever_json_find(tape: &Slice<U64>, words: U64, strs: &Bytes, at: U64, key: &Bytes): U64 =
+  findMember(tape, words, strs, at, key, 0, key.len)
+
+// element `i` of the array at `at`
+@noabort(strict)
+export fun clever_json_index(tape: &Slice<U64>, words: U64, at: U64, i: U64): U64 =
+  arrayElement(tape, words, at, i)
+
+// the value the JSON Pointer `ptr` (RFC 6901) names; `scratch` has at least ptr.len bytes
+@noabort(strict)
+export fun clever_json_pointer(tape: &Slice<U64>, words: U64, strs: &Bytes, ptr: &Bytes,
+  scratch: &mut Bytes): U64 = pointer(tape, words, strs, ptr, scratch)
+
+// ---- one string, one number ---------------------------------------------------------------
+
+// The contents of a JSON string (between its quotes) unescaped into `dst` (src.len bytes
+// suffice): the length, or an error.
+@noabort(strict)
+export fun clever_json_unescape(src: &Bytes, dst: &mut Bytes): U64 = unescape(src, dst)
+
+// One JSON number (all of `src`) as two tape words in out[0], out[1]: 0 or an error code.
+// `ws` is clever_json_number_ws_size() words.
+@noabort(strict)
+export fun clever_json_parse_number(src: &Bytes, out: &mut Slice<U64>, ws: &mut Slice<U64>): U64 =
+  parseNumber(src, out, ws)
+
+@noabort(strict)
+export fun clever_json_number_ws_size(): U64 = 2 * BIG

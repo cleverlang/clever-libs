@@ -1,0 +1,69 @@
+package json
+
+import self.simd.*
+
+// Stage 2 without a tape: is the token sequence one JSON text (RFC 8259 §2), with at most
+// MAX_DEPTH arrays and objects nested in one another (empty ones count)? Returns JE_OK or
+// the first error. States: 0 a value, 1 a key and its colon, 2 after a value. Per open
+// scope the stack holds 1 for an array, 2 for an object; its indices are taken modulo
+// 1024 (`depth` is below MAX_DEPTH = 1024 where it is used), which changes nothing and
+// leaves no check.
+fun walk(inp: &Bytes, idx: &Slice<U32>, n: U64, stack: &mut Slice<U64>): U64 {
+  if (n == 0) { return JE_SYNTAX }
+  if (n >= idx.len || n >= MAX_LEN || stack.len < STACK_SIZE) { return JE_CAPACITY }
+  var depth = 0u64
+  var i = 0u64
+  var state = 0u8
+  for (step in 0u64 until n + 1) {
+    if (state == 0) {
+      if (i >= n) { return JE_SYNTAX }
+      val p = idx[i].toU64()
+      val c = byteAt(inp, p)
+      i = i +% 1
+      if (c == 123 || c == 91) {
+        if (depth >= MAX_DEPTH) { return JE_DEPTH }
+        val close = if (c == 123) { 125u8 } else { 93u8 }
+        if (tok(inp, idx, n, i) == close) {
+          i = i +% 1
+          state = 2
+        } else {
+          stack[depth & 1023] = if (c == 123) { 2u64 } else { 1u64 }
+          depth = depth + 1
+          state = if (c == 123) { 1u8 } else { 0u8 }
+        }
+      } else if (c == QUOTE) {
+        state = 2
+      } else if (c == 116 || c == 102 || c == 110) {
+        if (!literal(inp, p, c)) { return JE_LITERAL }
+        state = 2
+      } else {
+        val e = numberSkip(inp, p)
+        if (e == NO_RESULT) { return if (c == 45 || isDigit(c)) { JE_NUMBER } else { JE_SYNTAX } }
+        if (e == NUM_CHECK) {
+          // rare: a long integer part or a large exponent; the exact conversion decides
+          val (e2, intEnd, fracEnd) = numberEnd(inp, p)
+          val (bits, ok) = exactDouble(inp, p, e2, intEnd, fracEnd, stack.sub(2 * MAX_DEPTH, 2 * BIG))
+          if (!ok) { return JE_NUMBER_RANGE }
+        }
+        state = 2
+      }
+    } else if (state == 1) {
+      if (tok(inp, idx, n, i) != QUOTE || tok(inp, idx, n, i +% 1) != 58) { return JE_SYNTAX }
+      i = i +% 2
+      state = 0
+    } else {
+      if (depth == 0) { return if (i == n) { JE_OK } else { JE_SYNTAX } }
+      val c = tok(inp, idx, n, i)
+      i = i +% 1
+      val obj = stack[(depth -% 1) & 1023] == 2
+      if (c == 44) {
+        state = if (obj) { 1u8 } else { 0u8 }
+      } else if (c == (if (obj) { 125u8 } else { 93u8 })) {
+        depth = depth - 1
+      } else {
+        return JE_SYNTAX
+      }
+    }
+  }
+  JE_SYNTAX
+}

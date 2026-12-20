@@ -1,0 +1,142 @@
+package json
+
+import self.simd.*
+import self.parse.*
+import self.write.*
+
+// Queries over a tape (strings.clvr has the format): the value after a value, an object's
+// member by key, an array's element by index, and JSON Pointer (RFC 6901). A value is named
+// by its tape index (1 is the root value). The tape is the caller's, so every index and link
+// is checked: a result is an index, NOT_FOUND, or an error (TAPE, POINTER).
+
+// no such member, element or value: the result err(JE_NOT_FOUND)
+const JE_NOT_FOUND: U64 = 15
+const NOT_FOUND: U64 = 0xFFFF_FFFF_FFFF_FFF1
+
+// The tape index after the value at `at` (its words, and a container's whole subtree), or
+// an error. A container's open word holds the index after its close.
+fun skipValue(tape: &Slice<U64>, words: U64, at: U64): U64 {
+  if (words > tape.len || at >= words || words - at < 2) { return err(JE_TAPE) }
+  val w = tape[at]
+  val kind = (w >> 56).truncU8()
+  if (kind == 123 || kind == 91) {
+    val end = w & 0xFFFF_FFFFu64
+    if (end <= at + 1 || end >= words) { return err(JE_TAPE) }
+    return end
+  }
+  if (kind == 108 || kind == 117 || kind == 100) {
+    return if (words - at > 2) { at + 2 } else { err(JE_TAPE) }
+  }
+  if (kind == QUOTE || kind == 116 || kind == 102 || kind == 110) { return at + 1 }
+  err(JE_TAPE)
+}
+
+// Does the string at `soff` of `strs` equal key[ko .. ko + kn)? (false for a bad offset)
+fun strEquals(strs: &Bytes, soff: U64, key: &Bytes, ko: U64, kn: U64): Bool {
+  if (soff >= strs.len || strs.len - soff < 5 || ko > key.len || key.len - ko < kn) { return false }
+  val n = strs.loadLe32(soff).toU64()
+  if (n != kn || strs.len - soff - 4 < n) { return false }
+  var same = true
+  for (j in 0u64 until n) {
+    if (strs[soff + 4 + j] != key[ko + j]) {
+      same = false
+      break
+    }
+  }
+  same
+}
+
+// The value of the member of the object at `at` whose key is key[ko .. ko + kn) (the first,
+// if several), NOT_FOUND, or an error.
+fun findMember(tape: &Slice<U64>, words: U64, strs: &Bytes, at: U64, key: &Bytes, ko: U64, kn: U64): U64 {
+  if (words > tape.len || at >= words) { return err(JE_TAPE) }
+  val w = tape[at]
+  if ((w >> 56) != 123) { return NOT_FOUND }
+  val end = w & 0xFFFF_FFFFu64
+  if (end <= at + 1 || end >= words) { return err(JE_TAPE) }
+  var j = at + 1
+  for (step in 0u64 until end - at) {
+    if (j >= end - 1) { break }
+    val kw = tape[j]
+    if ((kw >> 56) != 34) { return err(JE_TAPE) }
+    if (strEquals(strs, kw & 0xFF_FFFF_FFFF_FFFFu64, key, ko, kn)) { return j + 1 }
+    val nx = skipValue(tape, words, j + 1)
+    if (isError(nx) || nx <= j) { return err(JE_TAPE) }
+    j = nx
+  }
+  NOT_FOUND
+}
+
+// Element `i` of the array at `at`, NOT_FOUND, or an error.
+fun arrayElement(tape: &Slice<U64>, words: U64, at: U64, i: U64): U64 {
+  if (words > tape.len || at >= words) { return err(JE_TAPE) }
+  val w = tape[at]
+  if ((w >> 56) != 91) { return NOT_FOUND }
+  val end = w & 0xFFFF_FFFFu64
+  if (end <= at + 1 || end >= words) { return err(JE_TAPE) }
+  var j = at + 1
+  for (k in 0u64 until end - at) {
+    if (j >= end - 1) { break }
+    if (k == i) { return j }
+    val nx = skipValue(tape, words, j)
+    if (isError(nx) || nx <= j) { return err(JE_TAPE) }
+    j = nx
+  }
+  NOT_FOUND
+}
+
+// JSON Pointer (RFC 6901): the value `ptr` names (the root for ""), NOT_FOUND, or an error
+// (POINTER: not a pointer; TAPE). A reference token is unescaped (~1 is /, ~0 is ~, any
+// other ~ is an error) into `scratch` (at least ptr.len bytes); against an array it must be
+// an index: 0 or digits without a leading 0 (`-`, the element after the last, is never
+// found).
+fun pointer(tape: &Slice<U64>, words: U64, strs: &Bytes, ptr: &Bytes, scratch: &mut Bytes): U64 {
+  if (words < 3 || words > tape.len) { return err(JE_TAPE) }
+  if (ptr.len == 0) { return 1 }
+  if (ptr[0] != 47) { return err(JE_POINTER) }
+  if (scratch.len < ptr.len) { return err(JE_CAPACITY) }
+  if (ptr.len >= MAX_LEN) { return err(JE_POINTER) }
+  var at = 1u64
+  var i = 1u64
+  for (step in 0u64 until ptr.len) {
+    if (i > ptr.len) { break }
+    // the token ptr[i .. e), unescaped into scratch[0 .. n)
+    var n = 0u64
+    var e = i
+    var bad = false
+    for (k in 0u64 until ptr.len) {
+      if (e >= ptr.len || ptr[e] == 47) { break }
+      var c = ptr[e]
+      var used = 1u64
+      if (c == 126) {
+        val x = if (ptr.len - e > 1) { ptr[e + 1] } else { 0u8 }
+        if (x == 48) { c = 126 } else if (x == 49) { c = 47 } else { bad = true }
+        used = 2
+      }
+      if (n < scratch.len) { scratch[n] = c }
+      n = n +% 1
+      e = e + used
+    }
+    if (bad || n > scratch.len) { return err(JE_POINTER) }
+    if (at >= words) { return err(JE_TAPE) }
+    val kind = tape[at] >> 56
+    if (kind == 123) {
+      at = findMember(tape, words, strs, at, scratch, 0, n)
+    } else if (kind == 91) {
+      // an index: digits, no leading zero, below 2^32
+      var idx = 0u64
+      var ok = n > 0 && n <= 10 && (n == 1 || scratch[0] != 48)
+      for (k in 0u64 until n & 15) {
+        val c = if (k < scratch.len) { scratch[k] } else { 0u8 }
+        // at most 10 digits: below 2^34, no wrap
+        if (c < 48 || c > 57) { ok = false } else { idx = idx *% 10 +% (c -% 48).toU64() }
+      }
+      at = if (ok) { arrayElement(tape, words, at, idx) } else { NOT_FOUND }
+    } else {
+      at = NOT_FOUND
+    }
+    if (at == NOT_FOUND || isError(at)) { return at }
+    i = e +% 1
+  }
+  at
+}

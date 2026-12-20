@@ -1,0 +1,304 @@
+package json
+
+import self.parse.*
+
+// ---- stage 1: masks of one block --------------------------------------------------------
+
+inline fun prefixXor(x0: U64): U64 {
+  var x = x0
+  x = x ^ (x << 1)
+  x = x ^ (x << 2)
+  x = x ^ (x << 4)
+  x = x ^ (x << 8)
+  x = x ^ (x << 16)
+  x ^ (x << 32)
+}
+
+inline fun ones(x: U64): U64 {
+  val a = x -% ((x >> 1) & 0x5555_5555_5555_5555u64)
+  val b = (a & 0x3333_3333_3333_3333u64) +% ((a >> 2) & 0x3333_3333_3333_3333u64)
+  val c = (b +% (b >> 4)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+  (c *% 0x0101_0101_0101_0101u64) >> 56
+}
+
+inline fun spaces(v: Vec<U8, 64>): U64 =
+  maskBits(lookup16(Vec<U8, 16>(0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 255, 0, 0), v)
+      | v.eq(Vec<U8, 64>.splat(32)))
+
+inline fun classify(v: Vec<U8, 64>): (U64, U64) {
+  val ops = lookup16(Vec<U8, 16>(255, 0, 44, 58, 0, 91, 93, 123, 125, 0, 0, 0, 0, 0, 0, 0),
+    (v +% Vec<U8, 64>.splat(3)) >> 4)
+  (laneMask(ops.eq(v)), spaces(v))
+}
+
+inline fun escapeCode(bs: U64, carry: U64): U64 {
+  val potential = bs & ~carry
+  (((potential << 1) | ODD_BITS) -% potential) ^ ODD_BITS
+}
+inline fun escapedOf(bs: U64, carry: U64): U64 = escapeCode(bs, carry) ^ (bs | carry)
+inline fun escCarryOf(bs: U64, carry: U64): U64 = (escapeCode(bs, carry) & bs) >> 63
+inline fun escapes(bs: U64, carry: U64): (U64, U64) = (escapedOf(bs, carry), escCarryOf(bs, carry))
+
+// Branchless escapes (simdjson arm64 SIMDJSON_SKIP_BACKSLASH_SHORT_CIRCUIT): 6 ALU ops,
+// zero branch mispredictions on documents with scattered backslashes.
+inline fun strings(v: Vec<U8, 64>, escCarry: U64, prevInside: U64)
+  : (U64, U64, U64, U64, U64) {
+    val bs = laneMask(v.eq(Vec<U8, 64>.splat(BACKSLASH)))
+    val (esc, carry) = escapes(bs, escCarry)
+    val quote = laneMask(v.eq(Vec<U8, 64>.splat(QUOTE))) & ~esc
+    val inside = prefixXor(quote) ^ prevInside
+    (esc, quote, inside, carry, 0u64 -% (inside >> 63))
+  }
+
+fun badEscapes(v: Vec<U8, 64>, esc: U64): U64 {
+  val lo = lookup16(Vec<U8, 16>(0, 0, 13, 0, 8, 8, 4, 0, 0, 0, 0, 0, 2, 0, 4, 1),
+    v & Vec<U8, 64>.splat(15))
+  val hi = lookup16(Vec<U8, 16>(0, 0, 1, 0, 0, 2, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0), v >> 4)
+  esc & ~laneMask(Vec<U8, 64>.splat(0).lt(lo & hi))
+}
+
+const NO_HIGH: U64 = 0xFFFF_FFFF_FFFF_FFFD
+const BAD_SURROGATE: U64 = 0xFFFF_FFFF_FFFF_FFFE
+const BAD_ESCAPES: U64 = 0xFFFF_FFFF_FFFF_FFFF
+
+fun badHex(inp: &Bytes, v: Vec<U8, 64>, esc: U64, base: U64, pending: U64): U64 {
+  var u = esc & laneMask(v.eq(Vec<U8, 64>.splat(117)))
+  var st = pending
+  for (j in 0u64 until ones(u)) {
+    val p = base +% tz(u)
+    u = u & (u -% 1u64)
+    if (st >= BAD_SURROGATE) {
+      // stays
+    } else if (p >= inp.len || inp.len - p <= 4) {
+      st = BAD_ESCAPES
+    } else if ((HEX[inp[p + 1]] | HEX[inp[p + 2]] | HEX[inp[p + 3]] | HEX[inp[p + 4]]) >= 16) {
+      st = BAD_ESCAPES
+    } else {
+      val x = hex4(inp, p + 1)
+      val low = x >= 0xDC00 && x < 0xE000
+      if (st != NO_HIGH) {
+        st = if (st == p && low) { NO_HIGH } else { BAD_SURROGATE }
+      } else if (low) {
+        st = BAD_SURROGATE
+      } else if (x >= 0xD800 && x < 0xDC00) {
+        st = p +% 6
+      }
+    }
+  }
+  st
+}
+
+inline fun four(out: &mut Slice<U32>, o0: U64, s0: U64, base: U32): U64 {
+  if (out.len < 256 || o0 > 127) { return 0 }
+  val o = o0 & 127
+  var s = s0
+  out[o] = base +% tz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o +% 1] = base +% tz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o +% 2] = base +% tz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o +% 3] = base +% tz(s).truncU32()
+  s & (s -% 1u64)
+}
+
+inline fun two(out: &mut Slice<U32>, o0: U64, s0: U64, base: U32): U64 {
+  if (out.len < 256 || o0 > 127) { return 0 }
+  val o = o0 & 127
+  var s = s0
+  out[o] = base +% tz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o +% 1] = base +% tz(s).truncU32()
+  s & (s -% 1u64)
+}
+
+fun flattenTail(out: &mut Slice<U32>, o0: U64, s0: U64, base: U32) {
+  var s = s0
+  var o = o0 & 127
+  for (g in 0u64 until 16) {
+    if (s == 0) { break }
+    s = four(out, o, s, base)
+    o = (o +% 4) & 127
+  }
+}
+
+// Stepped 4 + 4 + 4 + out-of-line tail.
+inline fun flatten(out: &mut Slice<U32>, bits: U64, base: U32): U64 {
+  if (bits == 0) { return 0 }
+  val cnt = ones(bits)
+  var s = four(out, 0, bits, base)
+  if (s != 0) {
+    s = four(out, 4, s, base)
+    if (s != 0) {
+      s = four(out, 8, s, base)
+      if (s != 0) {
+        flattenTail(out, 12, s, base)
+      }
+    }
+  }
+  cnt
+}
+
+inline fun scanBlockParseAfterQ(v: Vec<U8, 64>, quoteRaw: U64,
+  escCarry: U64, prevInside: U64, scalarCarry: U64, ctl0: U64)
+  : (U64, U64, U64, U64, U64) {
+    val bs = laneMask(v.eq(Vec<U8, 64>.splat(BACKSLASH)))
+    val (esc, ec) = escapes(bs, escCarry)
+    val quote = quoteRaw & ~esc
+    val inside = prefixXor(quote) ^ prevInside
+    val ic = 0u64 -% (inside >> 63)
+    val (op, ws) = classify(v)
+    val scalar = ~(op | ws)
+    val nonQuote = scalar & ~quote
+    val follows = (nonQuote << 1) | scalarCarry
+    val starts = (op | (scalar & ~follows)) & ~(inside ^ quote)
+    var ctl = ctl0
+    if (inside != 0) { ctl = ctl | (laneMask(v.lt(Vec<U8, 64>.splat(32))) & inside) }
+    (starts, ec, ic, nonQuote >> 63, ctl)
+  }
+
+inline fun scanBlockVal(inp: &Bytes, v: Vec<U8, 64>, base: U64,
+  escCarry: U64, prevInside: U64, scalarCarry: U64, ctl0: U64, bad0: U64, high0: U64)
+  : (U64, U64, U64, U64, U64, U64, U64) {
+    val (esc, quote, inside, ec, ic) = strings(v, escCarry, prevInside)
+    val (op, ws) = classify(v)
+    val scalar = ~(op | ws)
+    val nonQuote = scalar & ~quote
+    val follows = (nonQuote << 1) | scalarCarry
+    val starts = (op | (scalar & ~follows)) & ~(inside ^ quote)
+    var ctl = ctl0
+    if (inside != 0) { ctl = ctl | (laneMask(v.lt(Vec<U8, 64>.splat(32))) & inside) }
+    var bad = bad0
+    var high = high0
+    if (esc != 0) {
+      bad = bad | badEscapes(v, esc)
+      high = badHex(inp, v, esc, base, high)
+    }
+    (starts, ec, ic, nonQuote >> 63, ctl, bad, high)
+  }
+
+// 64-byte pipelined stage1, split cleanly on `checkEscapes` before the loop so parse runs
+// a compact loop with zero escape-check branches or live `bad`/`high` registers.
+fun stage1(inp: &Bytes, idx: &mut Slice<U32>, checkEscapes: Bool): U64 {
+  if (idx.len < 320) { return err(JE_CAPACITY) }
+  val room = idx.len - 256
+  var n = 0u64
+  var escCarry = 0u64
+  var inside = 0u64
+  var scalarCarry = 0u64
+  var ctl = 0u64
+  var bad = 0u64
+  var high = NO_HIGH
+  var prevStarts = 0u64
+  var prevBase = 0u32
+  var previous = Vec<U8, 16>.splat(0)
+  var incomplete = Vec<U8, 16>.splat(0)
+  var utf8 = Vec<U8, 16>.splat(0)
+  val blocks = inp.len / 64
+  if (!checkEscapes) {
+    var ctlP = 0u64
+    for (k in 0u64 until blocks) {
+      val off = 64 * k
+      val a = Vec<U8, 16>.loadLe(inp, off)
+      val b = Vec<U8, 16>.loadLe(inp, off + 16)
+      val cc = Vec<U8, 16>.loadLe(inp, off + 32)
+      val d = Vec<U8, 16>.loadLe(inp, off + 48)
+      val v = concat(concat(a, b), concat(cc, d))
+      val quoteRaw = laneMask(v.eq(Vec<U8, 64>.splat(QUOTE)))
+      var st1 = 0u64
+      if ((inside & ~quoteRaw) == NO_RESULT && inp[off + 63] != BACKSLASH) {
+        if (minLane(v) < 32) { ctlP = 1 }
+        escCarry = 0
+        scalarCarry = 0
+      } else {
+        val (st, e1, i1, s1, t1) =
+          scanBlockParseAfterQ(v, quoteRaw, escCarry, inside, scalarCarry, ctlP)
+        st1 = st
+        escCarry = e1
+        inside = i1
+        scalarCarry = s1
+        ctlP = t1
+      }
+      val (p1, q1, u1) = utf8Block(a, b, cc, d, previous, incomplete, utf8)
+      if (prevStarts != 0) {
+        if (n > room) { return err(JE_CAPACITY) }
+        n = n +% flatten(idx.sub(n, 256), prevStarts, prevBase)
+      }
+      prevStarts = st1
+      prevBase = off.truncU32()
+      previous = p1
+      incomplete = q1
+      utf8 = u1
+    }
+    ctl = ctlP
+  } else {
+    for (k in 0u64 until blocks) {
+      val off = 64 * k
+      val a = Vec<U8, 16>.loadLe(inp, off)
+      val b = Vec<U8, 16>.loadLe(inp, off + 16)
+      val cc = Vec<U8, 16>.loadLe(inp, off + 32)
+      val d = Vec<U8, 16>.loadLe(inp, off + 48)
+      val (st1, e1, i1, s1, t1, b1, h1) =
+        scanBlockVal(inp, concat(concat(a, b), concat(cc, d)), off, escCarry,
+          inside, scalarCarry, ctl, bad, high)
+      val (p1, q1, u1) = utf8Block(a, b, cc, d, previous, incomplete, utf8)
+      if (prevStarts != 0) {
+        if (n > room) { return err(JE_CAPACITY) }
+        n = n +% flatten(idx.sub(n, 256), prevStarts, prevBase)
+      }
+      prevStarts = st1
+      prevBase = off.truncU32()
+      escCarry = e1
+      inside = i1
+      scalarCarry = s1
+      ctl = t1
+      bad = b1
+      high = h1
+      previous = p1
+      incomplete = q1
+      utf8 = u1
+    }
+  }
+  val off = blocks * 64
+  val count = inp.len - off
+  if (count == 0) {
+    utf8 = utf8 | incomplete
+  } else {
+    var tail: Array<U8, 64> = [32u8; 64]
+    tail.sub(0, count).copyFrom(inp.sub(off, count))
+    val a = Vec<U8, 16>.loadLe(tail, 0)
+    val b = Vec<U8, 16>.loadLe(tail, 16)
+    val cc = Vec<U8, 16>.loadLe(tail, 32)
+    val d = Vec<U8, 16>.loadLe(tail, 48)
+    val (st1, e1, i1, s1, t1, b1, h1) =
+      scanBlockVal(inp, concat(concat(a, b), concat(cc, d)), off, escCarry, inside,
+        scalarCarry, ctl, bad, high)
+    if (n > room) { return err(JE_CAPACITY) }
+    n = n +% flatten(idx.sub(n, 256), prevStarts, prevBase)
+    val (p1, q1, u1) = utf8Block(a, b, cc, d, previous, incomplete, utf8)
+    prevStarts = st1
+    prevBase = off.truncU32()
+    inside = i1
+    ctl = t1
+    if (checkEscapes) {
+      bad = b1
+      high = h1
+    }
+    utf8 = u1
+  }
+  if (n > room) { return err(JE_CAPACITY) }
+  n = n +% flatten(idx.sub(n, 256), prevStarts, prevBase)
+  if (idx.len < 5 || n > idx.len - 5) { return err(JE_CAPACITY) }
+  val end32 = inp.len.truncU32()
+  idx[n] = end32
+  idx[n + 1] = end32
+  idx[n + 2] = end32
+  idx[n + 3] = end32
+  idx[n + 4] = end32
+  if (anyNonZero(utf8)) { return err(JE_UTF8) }
+  if (ctl != 0) { return err(JE_CONTROL) }
+  if (bad != 0 || high == BAD_ESCAPES) { return err(JE_ESCAPE) }
+  if (high != NO_HIGH) { return err(JE_SURROGATE) }
+  if (inside != 0) { return err(JE_UNCLOSED) }
+  n
+}

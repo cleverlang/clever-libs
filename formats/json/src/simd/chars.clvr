@@ -1,0 +1,105 @@
+package json
+
+// Characters, the shared tables and constants.
+
+// ---- characters -------------------------------------------------------------------------
+
+const QUOTE: U8 = 34
+const BACKSLASH: U8 = 92
+const ODD_BITS: U64 = 0xAAAA_AAAA_AAAA_AAAA
+const NO_RESULT: U64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// 1 for the bytes that may follow a number or a literal: whitespace and , : [ ] { }
+const TERM: Array<U8, 256> = [
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+// the value of a hexadecimal digit, 16 for any other byte
+const HEX: Array<U8, 256> = [
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 16, 16, 16, 16, 16,
+  16, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  16, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16
+]
+
+inline fun isDigit(c: U8): Bool = c >= 48 && c <= 57
+
+// ---- results ----------------------------------------------------------------------------
+//
+// A result that is a size (tape words, bytes) is either that size or an error, encoded as
+// 2^64 - code (`isError`: above 2^64 - 64), as clever-zstd and libzstd do. The validator
+// returns 0 or the code. Stage 1 finds several kinds of error in one pass and reports the
+// first of UTF8, CONTROL, ESCAPE, UNCLOSED that applies; stage 2 the first one it meets.
+
+const JE_OK: U64 = 0
+// a buffer is smaller than the input needs (the `*_size` exports give the sizes)
+const JE_CAPACITY: U64 = 1
+// the input is 2 GiB - 64 bytes or longer
+const JE_TOO_LARGE: U64 = 2
+// the input is not UTF-8
+const JE_UTF8: U64 = 3
+// a control character (below 0x20) inside a string
+const JE_CONTROL: U64 = 4
+// a bad escape: not one of \" \\ \/ \b \f \n \r \t \uXXXX
+const JE_ESCAPE: U64 = 5
+// a `\u` escape of a surrogate that is not one half of a pair
+const JE_SURROGATE: U64 = 6
+// the input ends inside a string
+const JE_UNCLOSED: U64 = 7
+// not the JSON grammar: a token where another is needed, an empty text, trailing tokens
+const JE_SYNTAX: U64 = 8
+// a malformed number, or one not followed by whitespace, a structural character or the end
+const JE_NUMBER: U64 = 9
+// a number whose nearest double is beyond the doubles (`1e400`)
+const JE_NUMBER_RANGE: U64 = 10
+// a malformed `true`, `false` or `null`
+const JE_LITERAL: U64 = 11
+// more than MAX_DEPTH arrays and objects nested in one another
+const JE_DEPTH: U64 = 12
+// a JSON Pointer that does not parse (RFC 6901 §3), for the query exports
+const JE_POINTER: U64 = 13
+
+// the error `code` as a result
+inline fun err(code: U64): U64 = 0u64 -% code
+
+// is the result `r` an error?
+inline fun isError(r: U64): Bool = r > 0xFFFF_FFFF_FFFF_FFC0u64
+
+// the code of a result (0 when it is not an error)
+inline fun errCode(r: U64): U64 = if (isError(r)) { 0u64 -% r } else { 0u64 }
+
+// The input byte at `p`, or 0 past the end. Token starts are read from the index, which
+// stage 1 wrote: every one of them is below the length, but no fact says so at the read,
+// so the read checks it (one compare and a select; a 0 byte starts no token).
+inline fun byteAt(inp: &Bytes, p: U64): U8 = if (p < inp.len) { inp[p] } else { 0u8 }
+
+// The longest input: token offsets and the tape's 32-bit fields fit, with room for the
+// slack of the fixed-size views.
+const MAX_LEN: U64 = 0x7FFF_FF00

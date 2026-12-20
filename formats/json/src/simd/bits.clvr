@@ -1,0 +1,38 @@
+package json
+
+// ---- bit counts by multiply and table ------------------------------------------------------
+//
+// The trailing and leading zero bits of a word without a count instruction: the lowest (or,
+// after smearing, the highest) set bit alone, times a de Bruijn sequence, puts that bit's
+// position in a unique top 6 bits, which a 64-entry table maps back. The wasm build counts
+// with these (wasm/target.clvr): Clever's wasm legalization expands `ctz` and `clz` into a
+// six-step binary search, and this is four or five operations and a load. Laws tz_debruijn
+// and lz_debruijn (laws.clvr): they equal `ctz` and `clz` for every word, 0 included.
+
+const DEBRUIJN: U64 = 0x03F7_9D71_B4CB_0A89
+
+// the position of the bit b, at (b * DEBRUIJN) >> 58
+const DEBRUIJN_POS: Array<U8, 64> = [
+  0, 1, 48, 2, 57, 49, 28, 3, 61, 58, 50, 42, 38, 29, 17, 4,
+  62, 55, 59, 36, 53, 51, 43, 22, 45, 39, 33, 30, 24, 18, 12, 5,
+  63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21, 44, 32, 23, 11,
+  46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9, 13, 8, 7, 6
+]
+
+// the number of trailing zero bits of x (64 for 0)
+inline fun tzDeBruijn(x: U64): U64 =
+  if (x == 0) { 64u64 } else { DEBRUIJN_POS[((x & (0u64 -% x)) *% DEBRUIJN) >> 58].toU64() & 63 }
+
+// the number of leading zero bits of x (64 for 0)
+inline fun lzDeBruijn(x0: U64): U64 {
+  if (x0 == 0) { return 64 }
+  var x = x0
+  x = x | (x >> 1)
+  x = x | (x >> 2)
+  x = x | (x >> 4)
+  x = x | (x >> 8)
+  x = x | (x >> 16)
+  x = x | (x >> 32)
+  // (every entry is below 64: the `& 63` changes nothing and bounds the result)
+  63u64 - (DEBRUIJN_POS[((x ^ (x >> 1)) *% DEBRUIJN) >> 58].toU64() & 63)
+}

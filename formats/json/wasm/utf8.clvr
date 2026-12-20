@@ -1,0 +1,47 @@
+package json
+
+// ---- UTF-8 for wasm: by compares ----------------------------------------------------------
+//
+// The wasm build's copy of json/utf8.clvr (tools/wasm_pkg.sh puts it in place of that file).
+// json/utf8.clvr looks up three 16-entry tables per byte (simdutf's algorithm), and SIMD128
+// has no instruction for a lookup that clang's C reaches, so the LLVM route ran it lane by
+// lane. This is the range check that came before the lookup algorithm, written with
+// compares only. A byte is a continuation (80..BF) exactly when one is required: the byte
+// before it is a lead (C0..), or the byte two before a 3- or 4-byte lead (E0..), or the byte
+// three before a 4-byte lead (F0..). The rest are the leads that are never valid and the
+// second bytes that make a sequence overlong, a surrogate or past U+10FFFF:
+//   C0 C1 F5..FF anywhere; E0 then 80..9F; ED then A0..BF; F0 then 80..8F; F4 then 90..BF.
+// The differential test checks it against the model on every input, as json/utf8.clvr.
+
+inline fun utf8Check16(x: Vec<U8, 16>, previous: Vec<U8, 16>): Vec<U8, 16> {
+  val p1 = shuffle2(previous, x, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30)
+  val p2 = shuffle2(previous, x, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29)
+  val p3 = shuffle2(previous, x, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28)
+  val cont = Vec<U8, 16>.splat(127).lt(x) & x.lt(Vec<U8, 16>.splat(192))
+  val must = Vec<U8, 16>.splat(191).lt(p1) | Vec<U8, 16>.splat(223).lt(p2)
+    | Vec<U8, 16>.splat(239).lt(p3)
+  val leads = Vec<U8, 16>.splat(244).lt(x) | (x & Vec<U8, 16>.splat(254)).eq(Vec<U8, 16>.splat(192))
+  val low = x.lt(Vec<U8, 16>.splat(160))
+  val second = (p1.eq(Vec<U8, 16>.splat(224)) & low)
+    | (p1.eq(Vec<U8, 16>.splat(237)) & ~low)
+    | (p1.eq(Vec<U8, 16>.splat(240)) & x.lt(Vec<U8, 16>.splat(144)))
+    | (p1.eq(Vec<U8, 16>.splat(244)) & Vec<U8, 16>.splat(143).lt(x))
+  (cont ^ must) | leads | second
+}
+
+// The lanes of the last 16 bytes whose character the next bytes must finish.
+inline fun utf8Unfinished(x: Vec<U8, 16>): Vec<U8, 16> {
+  Vec<U8, 16>(255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 239, 223, 191).lt(x)
+}
+
+// One block of UTF-8: `previous` is the last 16 bytes of the last block that was not
+// ASCII and `incomplete` marks a character it left unfinished. Returns the new (previous,
+// incomplete, errors).
+inline fun utf8Block(a: Vec<U8, 16>, b: Vec<U8, 16>, c: Vec<U8, 16>, d: Vec<U8, 16>,
+  previous: Vec<U8, 16>, incomplete: Vec<U8, 16>, errors: Vec<U8, 16>)
+  : (Vec<U8, 16>, Vec<U8, 16>, Vec<U8, 16>) {
+    if (maxLane(a | b | c | d) < 128) { return (previous, incomplete, errors | incomplete) }
+    (d, utf8Unfinished(d),
+      errors | utf8Check16(a, previous) | utf8Check16(b, a) | utf8Check16(c, b)
+        | utf8Check16(d, c))
+  }
