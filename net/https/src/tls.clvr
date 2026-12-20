@@ -190,7 +190,8 @@ fun Tls.send(&mut this, net: &mut Net, msg: &Bytes): Bool {
     if (!drain(net, this.h, st, wk, out)) { why = "the connection failed while sending"; break }
   }
   val good = why.utf8.len == 0u64
-  this = Tls(this.h, st, wk, ks, this.inb, this.inPos, this.inLen, out, why, this.badCa, this.plain)
+  val inb = this.inb.share()
+  this = Tls(this.h, st, wk, ks, inb, this.inPos, this.inLen, out, why, this.badCa, this.plain)
   good
 }
 
