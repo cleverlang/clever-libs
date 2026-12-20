@@ -1,0 +1,181 @@
+package lz4
+
+// LZ4 frames: encoding, as lz4frame.c's (1.11.1) LZ4F_compressFrame lays them out. One
+// frame of the whole input: the header, then the input cut into blocks of the frame's
+// block size, each compressed into at most its size minus 1 bytes or else stored
+// uncompressed (LZ4F_makeBlock), each followed by its checksum when asked; the end mark;
+// the content checksum when asked.
+//
+// LZ4F_compressFrame's choices: the block size is the requested one (64 KiB by default)
+// lowered to the smallest that holds the input; a frame of one block has independent
+// blocks; the content size is recorded when asked and the input is not empty. Levels
+// below 3 use the fast compressor at acceleration 1 (level -k: k + 1), levels 3 to 12
+// LZ4-HC. Linked blocks keep the hash table across blocks, so a match may reach 64 KiB
+// back into earlier blocks (prefix mode).
+
+// what the caller asks of a frame (the bits of `opts`)
+const OPT_INDEPENDENT: U64 = 1u64
+const OPT_BLOCK_CHECKSUM: U64 = 2u64
+const OPT_CONTENT_CHECKSUM: U64 = 4u64
+const OPT_CONTENT_SIZE: U64 = 8u64
+
+// LZ4F_optimalBSID: the requested block size ID (0: 4, the default), lowered to the
+// smallest whose block size holds n bytes
+fun frameBlockSizeId(requested: U64, n: U64): U64 {
+  val req = if (requested == 0u64) { 4u64 } else { requested }
+  if (req <= 4u64 || n <= 0x10000u64) { 4u64 }
+  else if (req <= 5u64 || n <= 0x40000u64) { 5u64 }
+  else if (req <= 6u64 || n <= 0x100000u64) { 6u64 }
+  else { 7u64 }
+}
+
+// At least the most bytes compressFrame writes for n bytes of input (the header with a
+// content size, each block stored raw with its size and checksum, the end mark, the
+// content checksum); 0 for a block size ID other than 0 and 4..7 or an input above 2^62.
+fun frameBound(n: U64, id: U64, opts: U64): U64 {
+  if ((id != 0u64 && (id < 4u64 || id > 7u64)) || n > MAX_END) { return 0u64 }
+  // at most n / 64 KiB + 1 blocks (the smallest block size), 8 bytes of block size and
+  // checksum each
+  15u64 + n + ((n >> 16) + 1u64) * 8u64 + 8u64
+}
+
+// The workspace of compressFrame at `level`
+fun frameWsSize(level: I32): U64 = if (level >= HC_LEVEL_MIN) { HC_WS_SIZE } else { ENC_WS_SIZE }
+
+// Linked blocks: the U32 table's entries, positions minus the old base, made positions
+// minus a base `delta` higher; entries below it become 0 (empty: too far back anyway).
+fun rebaseTable(ws: &mut Bytes, delta: U64) {
+  if (ws.len < ENC_WS_SIZE || delta == 0u64) { return }
+  for (i in 0u64 until 4096u64) {
+    val e = ws.loadLe32(i * 4u64).toU64()
+    ws.storeLe32(i * 4u64, if (e >= delta) { ((e - delta) & 0xFFFFFFFFu64).truncU32() } else { 0u32 })
+  }
+}
+
+// One block src[start, end) at dst[op..] (its 4-byte size, the data, its checksum when
+// `crc`), compressed into at most end - start - 1 bytes or else stored: the output
+// position after it, or an error. `base` is the table's base for a linked block (the
+// table kept from the frame's earlier blocks), or start for an independent one (the
+// table zeroed here).
+fun frameBlock(dst: &mut Bytes, src: &Bytes, op: U64, start: U64, end: U64, base: U64, linked: Bool,
+    level: I32, crc: Bool, ws: &mut Bytes): U64 {
+  if (end > src.len || start >= end || base > start || ws.len < ENC_WS_SIZE) { return lzErr(ERR_GENERIC) }
+  if (op > dst.len || dst.len - op < 4u64) { return lzErr(ERR_DST_TOO_SMALL) }
+  val size = end - start
+  val room = dst.len - op - 4u64
+  val cap0 = if (size > 1u64) { size - 1u64 } else { 1u64 }
+  val cap = if (room < cap0) { room } else { cap0 }
+  var c = lzErr(ERR_DST_TOO_SMALL)
+  if (size >= MIN_LENGTH && cap <= dst.len - op - 4u64) {
+    if (level >= HC_LEVEL_MIN) {
+      c = compressHcBlock(dst.sub(op + 4u64, cap), src, start, end, base, if (linked) { base } else { start }, level, ws)
+    } else {
+      // (level >= -2^31: no wrap)
+      val accel = if (level < 0i32) { (0i64 -% level.toI64()).truncU64() +% 1u64 } else { 1u64 }
+      if (!linked) { ws.sub(0u64, ENC_WS_SIZE).fill(0u8) }
+      if (!linked && size < LIMIT_64K) {
+        c = if (start == 0u64) { Fast16.compress(dst.sub(op + 4u64, cap), src, start, end, 0u64, ws, clampAccel(accel)) }
+            else { Fast16P.compress(dst.sub(op + 4u64, cap), src, start, end, start, ws, clampAccel(accel)) }
+      } else {
+        c = if (base == 0u64) { Fast32.compress(dst.sub(op + 4u64, cap), src, start, end, 0u64, ws, clampAccel(accel)) }
+            else { Fast32P.compress(dst.sub(op + 4u64, cap), src, start, end, base, ws, clampAccel(accel)) }
+      }
+    }
+  }
+  var len = 0u64
+  if (!isError(c) && c < size && c <= room) {
+    dst.storeLe32(op, (c & 0x7FFFFFFFu64).truncU32())
+    len = c
+  } else {
+    if (size > room) { return lzErr(ERR_DST_TOO_SMALL) }
+    dst.storeLe32(op, ((size | BLOCK_UNCOMPRESSED) & 0xFFFFFFFFu64).truncU32())
+    dst.sub(op + 4u64, size).copyFrom(src.sub(start, size))
+    len = size
+  }
+  var o = op + 4u64 + len
+  if (crc) {
+    if (o > dst.len || dst.len - o < 4u64) { return lzErr(ERR_DST_TOO_SMALL) }
+    dst.storeLe32(o, xxh32Range(dst, op + 4u64, len, 0u32))
+    o = o + 4u64
+  }
+  o
+}
+
+// One frame of src into dst (compressFrame's choices in this file's header): its size,
+// or an error (ERR_DST_TOO_SMALL when dst holds fewer than frameBound bytes and the frame
+// does not fit). ws holds frameWsSize(level) bytes.
+fun compressFrame(dst: &mut Bytes, src: &Bytes, level: I32, id0: U64, opts: U64, ws: &mut Bytes): U64 {
+  val n = src.len
+  if (id0 != 0u64 && (id0 < 4u64 || id0 > 7u64)) { return lzErr(ERR_MAX_BLOCK_SIZE_INVALID) }
+  if (level > HC_LEVEL_MAX) { return lzErr(ERR_COMPRESSION_LEVEL_INVALID) }
+  if (ws.len < frameWsSize(level)) { return lzErr(ERR_PARAMETER_INVALID) }
+  if (n > MAX_END) { return lzErr(ERR_SRC_SIZE_TOO_LARGE) }
+  val id = frameBlockSizeId(id0, n)
+  val bsize = blockMaxSize(id)
+  val linked = (opts & OPT_INDEPENDENT) == 0u64 && n > bsize
+  val crc = (opts & OPT_BLOCK_CHECKSUM) != 0u64
+  val withSize = (opts & OPT_CONTENT_SIZE) != 0u64 && n > 0u64
+  val flg = 0x40u64 | (if (linked) { 0u64 } else { 0x20u64 }) | (if (crc) { 0x10u64 } else { 0u64 }) |
+            (if (withSize) { 0x08u64 } else { 0u64 }) | (if ((opts & OPT_CONTENT_CHECKSUM) != 0u64) { 0x04u64 } else { 0u64 })
+  val hsize = putHeader(dst, flg, id, withSize, n)
+  if (isError(hsize)) { return hsize }
+  var op = hsize
+  var start = 0u64
+  var base = 0u64
+  // the HC tables are kept across blocks (an independent block ignores what they hold
+  // of earlier ones), as are the fast table's for linked blocks
+  val kept = linked || level >= HC_LEVEL_MIN
+  if (kept) { prepareLinked(ws, level) }
+  while (start < n && op <= dst.len && base <= start) decreases (n - start) {
+    val end = if (n - start > bsize) { start + bsize } else { n }
+    if (end <= start) { return lzErr(ERR_GENERIC) }
+    // kept tables: their base follows 64 KiB behind the block
+    if (kept && start - base > 0x10000u64) {
+      val nb = start - 0x10000u64
+      rebaseLinked(ws, level, nb - base)
+      base = nb
+    }
+    val r = frameBlock(dst, src, op, start, end, if (kept) { base } else { start }, linked, level, crc, ws)
+    if (isError(r)) { return r }
+    if (r <= op || r > dst.len) { return lzErr(ERR_GENERIC) }
+    op = r
+    start = end
+  }
+  if (op > dst.len || dst.len - op < 4u64) { return lzErr(ERR_DST_TOO_SMALL) }
+  dst.storeLe32(op, 0u32)
+  op = op + 4u64
+  if ((opts & OPT_CONTENT_CHECKSUM) != 0u64) {
+    if (dst.len - op < 4u64) { return lzErr(ERR_DST_TOO_SMALL) }
+    dst.storeLe32(op, xxh32(src, 0u32))
+    op = op + 4u64
+  }
+  op
+}
+
+// The frame header at dst[0..] (magic, FLG, BD, the content size n when withSize, the
+// header checksum): its size, or ERR_DST_TOO_SMALL.
+fun putHeader(dst: &mut Bytes, flg: U64, id: U64, withSize: Bool, n: U64): U64 {
+  if (dst.len < 7u64) { return lzErr(ERR_DST_TOO_SMALL) }
+  dst.storeLe32(0u64, (LZ4F_MAGIC & 0xFFFFFFFFu64).truncU32())
+  dst[4u64] = (flg & 0xFFu64).truncU8()
+  dst[5u64] = ((id & 7u64) << 4).truncU8()
+  var h = 6u64
+  if (withSize) {
+    if (dst.len < 15u64) { return lzErr(ERR_DST_TOO_SMALL) }
+    dst.storeLe64(6u64, n)
+    h = 14u64
+  }
+  if (h >= dst.len) { return lzErr(ERR_DST_TOO_SMALL) }
+  dst[h] = (headerChecksum(dst, 4u64, h - 4u64) & 0xFFu64).truncU8()
+  h + 1u64
+}
+
+// the tables of a linked frame, empty at its start
+fun prepareLinked(ws: &mut Bytes, level: I32) {
+  if (level >= HC_LEVEL_MIN) { hcReset(ws) }
+  else if (ws.len >= ENC_WS_SIZE) { ws.sub(0u64, ENC_WS_SIZE).fill(0u8) }
+}
+
+fun rebaseLinked(ws: &mut Bytes, level: I32, delta: U64) {
+  if (level >= HC_LEVEL_MIN) { hcRebase(ws, delta) } else { rebaseTable(ws, delta) }
+}

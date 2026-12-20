@@ -1,0 +1,55 @@
+package lz4
+
+// Results and errors. A function that can fail returns a U64 that is either a value or an
+// error, encoded the way lz4frame.h encodes LZ4F errors: error `e` is `0 - e`
+// (`(size_t)-e`), so a C caller reads the results as LZ4F's (`LZ4F_isError`,
+// `LZ4F_getErrorCode`). The codes are LZ4F's (`LZ4F_errorCodes`), plus one internal code
+// that never leaves the package (ERR_OFFSET_ZERO, mapped to ERR_DECOMPRESSION_FAILED by
+// the exports).
+
+const ERR_GENERIC: U64 = 1u64
+const ERR_MAX_BLOCK_SIZE_INVALID: U64 = 2u64
+const ERR_BLOCK_MODE_INVALID: U64 = 3u64
+const ERR_PARAMETER_INVALID: U64 = 4u64
+const ERR_COMPRESSION_LEVEL_INVALID: U64 = 5u64
+const ERR_HEADER_VERSION_WRONG: U64 = 6u64
+const ERR_BLOCK_CHECKSUM_INVALID: U64 = 7u64
+const ERR_RESERVED_FLAG_SET: U64 = 8u64
+const ERR_SRC_SIZE_TOO_LARGE: U64 = 10u64
+const ERR_DST_TOO_SMALL: U64 = 11u64
+const ERR_FRAME_HEADER_INCOMPLETE: U64 = 12u64
+const ERR_FRAME_TYPE_UNKNOWN: U64 = 13u64
+const ERR_FRAME_SIZE_WRONG: U64 = 14u64
+const ERR_DECOMPRESSION_FAILED: U64 = 16u64
+const ERR_HEADER_CHECKSUM_INVALID: U64 = 17u64
+const ERR_CONTENT_CHECKSUM_INVALID: U64 = 18u64
+const ERR_MAX_CODE: U64 = 24u64
+
+// A block whose match has offset 0. The block format calls such a block invalid; the
+// reference decoder fills the match with zero bytes instead. Kept apart so the
+// differential tests can tell this rejection, the one place Clever is stricter than
+// liblz4, from every other.
+const ERR_OFFSET_ZERO: U64 = 32u64
+
+// codes 1..127 are errors (the internal one included)
+const ERR_LIMIT: U64 = 128u64
+
+// the result that reports error `code`
+inline fun lzErr(code: U64): U64 = 0u64 -% code
+
+inline fun isError(r: U64): Bool = r > 0u64 -% ERR_LIMIT
+
+// the code of an error result, 0 for a value
+fun errorCode(r: U64): U64 = if (isError(r)) { 0u64 -% r } else { 0u64 }
+
+// what an export returns for r: internal codes become LZ4F's decompressionFailed
+fun publicResult(r: U64): U64 = if (r == lzErr(ERR_OFFSET_ZERO)) { lzErr(ERR_DECOMPRESSION_FAILED) } else { r }
+
+law err_is_error(code: U64): !(code >= 1u64 && code < ERR_LIMIT) || isError(lzErr(code))
+  proof by bv
+
+law error_code_roundtrip(code: U64): !(code >= 1u64 && code < ERR_LIMIT) || errorCode(lzErr(code)) == code
+  proof by bv
+
+law value_is_not_error(v: U64): !(v < 0x8000000000000000u64) || !isError(v)
+  proof by bv

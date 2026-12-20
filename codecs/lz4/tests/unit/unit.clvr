@@ -1,0 +1,12 @@
+package unit
+
+import lz4.decodeBlock
+
+// Test entry point over the lz4 package, for the gate (tests/run.sh): the block decoder
+// with its internal error codes (the exports map ERR_OFFSET_ZERO to decompressionFailed),
+// which tests/c/triage.c reads, for whole blocks and for the blocks of a frame (output
+// position, history start and capacity as the frame decoder passes them). This
+// package's clever.lock records the trust surface of what it uses of the lz4 package.
+
+export fun unit_decode_block(src: &Bytes, dst: &mut Bytes, ib: U64, ie: U64, op0: U64, hist: U64, cend: U64): U64 =
+  decodeBlock(dst, src, ib, ie, op0, hist, cend)

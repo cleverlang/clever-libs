@@ -1,0 +1,277 @@
+package lz4
+
+const ENC_WS_SIZE: U64 = 16384u64
+const LIMIT_64K: U64 = 65547u64
+const MAX_INPUT: U64 = 0x7E000000u64
+const MIN_LENGTH: U64 = 13u64
+const MAX_DISTANCE: U64 = 65535u64
+const SKIP_TRIGGER: U64 = 6u64
+const ACCEL_MAX: U64 = 65537u64
+const MAX_END: U64 = 0x4000000000000000u64
+
+fun compressBound(n: U64): U64 = if (n > MAX_INPUT) { 0u64 } else { n + n / 255u64 + 16u64 }
+
+inline fun countEqual(src: &Bytes, a: U64, b: U64, limit: U64): U64 {
+  if (b >= a || a > limit || limit > src.len) { return 0u64 }
+  val room = limit - a
+  var k = 0u64
+  if (room >= 8u64) {
+    val room8 = room - 8u64
+    while (k <= room8) decreases (room - k) {
+      val x = src.loadLe64(a + k) ^ src.loadLe64(b + k)
+      if (x != 0u64) { return k + (ctz(x).toU64() >> 3) }
+      k = k + 8u64
+    }
+  }
+  if (k > room) { return room }
+  if (room - k >= 4u64 && src.loadLe32(a + k) == src.loadLe32(b + k)) { k = k + 4u64 }
+  if (k <= room && room - k >= 2u64 && src.loadLe16(a + k) == src.loadLe16(b + k)) { k = k + 2u64 }
+  if (k < room && src[a + k] == src[b + k]) { k = k + 1u64 }
+  k
+}
+
+fun extendBack(src: &Bytes, at: U64, mi: U64, anchor: U64, low: U64): U64 {
+  if (mi >= at || anchor > at || at > src.len || low > mi) { return 0u64 }
+  val most = if (mi - low < at - anchor) { mi - low } else { at - anchor }
+  var back = most
+  for (k in 0u64 until most) {
+    if (src[at - k - 1u64] != src[mi - k - 1u64]) {
+      back = k
+      break
+    }
+  }
+  back
+}
+
+fun putLength(dst: &mut Bytes, op: U64, rest: U64): U64 {
+  if (op >= dst.len) { return op }
+  if (rest < 255u64) {
+    dst[op] = rest.truncU8()
+    return op + 1u64
+  }
+  val k = rest / 255u64
+  if (k >= dst.len - op) { return op }
+  dst.sub(op, k).fill(255u8)
+  dst[op + k] = (rest - k * 255u64).truncU8()
+  op + k + 1u64
+}
+
+inline fun putLits(dst: &mut Bytes, src: &Bytes, op: U64, from: U64, n: U64): U64 {
+  if (op > dst.len || n > dst.len - op || from > src.len || n > src.len - from) { return op }
+  if (dst.len - op - n >= 8u64 && src.len - from - n >= 8u64) {
+    var k = 0u64
+    while (k < n) decreases (n - k) {
+      dst.storeLe64(op + k, src.loadLe64(from + k))
+      k = k + 8u64
+    }
+  } else {
+    dst.sub(op, n).copyFrom(src.sub(from, n))
+  }
+  op + n
+}
+
+fun putLastLits(dst: &mut Bytes, src: &Bytes, op: U64, anchor: U64, end: U64): U64 {
+  if (anchor > end || end > src.len || op > dst.len || end - anchor > MAX_INPUT) { return lzErr(ERR_GENERIC) }
+  val run = end - anchor
+  if (run + 1u64 + (run + 240u64) / 255u64 > dst.len - op) { return lzErr(ERR_DST_TOO_SMALL) }
+  var o = op
+  if (run >= 15u64) {
+    dst[o] = 0xF0u8
+    o = putLength(dst, o + 1u64, run - 15u64)
+  } else {
+    dst[o] = (run << 4).truncU8()
+    o = o + 1u64
+  }
+  if (o > dst.len || run > dst.len - o) { return lzErr(ERR_DST_TOO_SMALL) }
+  dst.sub(o, run).copyFrom(src.sub(anchor, run))
+  o + run
+}
+
+module FastTable(SMALL: U64, PREFIX: U64) {
+  const SH: U64 = if (SMALL == 1u64) { 32u64 } else { 24u64 }
+  const PRIME: U64 = if (SMALL == 1u64) { 2654435761u64 } else { 889523592379u64 }
+  const RS: U64 = if (SMALL == 1u64) { 51u64 } else { 52u64 }
+
+  inline fun hash(w: U64): U64 = ((w << SH) *% PRIME) >> RS
+
+  inline fun get(ws: &Bytes, h: U64): U64 =
+    if (ws.len < ENC_WS_SIZE) { 0u64 }
+    else if (SMALL == 1u64) { ws.loadLe16((h & 8191u64) * 2u64).toU64() }
+    else { ws.loadLe32((h & 4095u64) * 4u64).toU64() }
+
+  inline fun put(ws: &mut Bytes, h: U64, v: U64) {
+    if (ws.len >= ENC_WS_SIZE) {
+      if (SMALL == 1u64) { ws.storeLe16((h & 8191u64) * 2u64, (v & 0xFFFFu64).truncU16()) }
+      else { ws.storeLe32((h & 4095u64) * 4u64, (v & 0xFFFFFFFFu64).truncU32()) }
+    }
+  }
+
+  inline fun near(c: U64, p: U64): Bool = c < p && (SMALL == 1u64 || p - c <= MAX_DISTANCE)
+
+  fun compress(dst: &mut Bytes, src: &Bytes, start: U64, end: U64, base0: U64, ws: &mut Bytes, accel: U64): U64 {
+    val base = if (PREFIX == 0u64) { 0u64 } else { base0 }
+    if (end > src.len || end > MAX_END || start > end || base > start || end - start < MIN_LENGTH || end - base > MAX_INPUT ||
+        ws.len < ENC_WS_SIZE || accel == 0u64 || accel > ACCEL_MAX) { return lzErr(ERR_GENERIC) }
+    val n = end
+    val mflimit = n - MFLIMIT + 1u64
+    val matchlimit = n - LASTLITERALS
+    var op = 0u64
+    var anchor = start
+    put(ws, hash(src.loadLe64(start)), start - base)
+    var ip = start + 1u64
+    var fw = src.loadLe64(ip)
+    var fh = hash(fw)
+    val smn0 = ((accel - 1u64) << 6).truncU32()
+    while (ip < mflimit && anchor <= ip) decreases (n - ip) {
+      val first = ip
+      // peeled iteration 0: step = 1
+      var at = ip
+      var mi = get(ws, fh) + base
+      val nfip0 = ip + 1u64
+      var found = false
+      if (nfip0 > mflimit) { break }
+      val w0 = fw
+      val h0 = fh
+      fw = src.loadLe64(nfip0)
+      fh = hash(fw)
+      put(ws, h0, at -% base)
+      if (mi < at && src.loadLe32(mi) == (w0 & 0xFFFFFFFFu64).truncU32() && near(mi, at)) {
+        found = true
+      } else {
+        var fip = nfip0
+        var smn = smn0
+        while (fip <= mflimit) decreases (n - fip) {
+          val h = fh
+          val w = fw
+          mi = get(ws, h) + base
+          at = fip
+          val step = (smn >> 6).toU64() + 1u64
+          smn = smn +% 1u32
+          val nfip = fip + step
+          if (nfip > mflimit) { break }
+          fw = src.loadLe64(nfip)
+          fh = hash(fw)
+          put(ws, h, at -% base)
+          if (mi < at && src.loadLe32(mi) == (w & 0xFFFFFFFFu64).truncU32() && near(mi, at)) {
+            found = true
+            break
+          }
+          fip = nfip
+        }
+      }
+      if (!found || at >= mflimit || mi >= at || anchor >= at) { break }
+      var back = 0u64
+      if (mi > base && src[at - 1u64] == src[mi - 1u64]) { back = extendBack(src, at, mi, anchor, base) }
+      if (back > at - anchor || back > mi) { return lzErr(ERR_GENERIC) }
+      ip = at - back
+      var m = mi - back
+      val ll = ip - anchor
+      var token = op
+      if (ll < 15u64) {
+        if (op > dst.len || ll + 9u64 > dst.len - op) { return lzErr(ERR_DST_TOO_SMALL) }
+        dst[token] = (ll << 4).truncU8()
+        if (dst.len - op >= 17u64 && src.len - anchor >= 16u64) {
+          Vec<U8, 16>.loadLe(src, anchor).storeLe(dst, op + 1u64)
+        } else {
+          dst.storeLe64(op + 1u64, src.loadLe64(anchor))
+          if (ll > 8u64) { dst.storeLe64(op + 9u64, src.loadLe64(anchor + 8u64)) }
+        }
+        op = op + 1u64 + ll
+      } else {
+        if (op > dst.len || ll + 9u64 + ll / 255u64 > dst.len - op) { return lzErr(ERR_DST_TOO_SMALL) }
+        dst[token] = 0xF0u8
+        op = putLength(dst, op + 1u64, ll - 15u64)
+        op = putLits(dst, src, op, anchor, ll)
+      }
+      var last = false
+      while (m < ip && ip < mflimit && op <= dst.len && dst.len - op >= 3u64 && token < dst.len) decreases (n - ip) {
+        dst.storeLe16(op, (ip - m).truncU16())
+        op = op + 2u64
+        val mc = countEqual(src, ip + MINMATCH, m + MINMATCH, matchlimit)
+        if (mc > n) { return lzErr(ERR_GENERIC) }
+        val mend = ip + MINMATCH + mc
+        if (mend > n) { return lzErr(ERR_DST_TOO_SMALL) }
+        if (mc < 15u64) {
+          if (6u64 > dst.len - op) { return lzErr(ERR_DST_TOO_SMALL) }
+          dst[token] = dst[token] | mc.truncU8()
+        } else {
+          if (6u64 + (mc + 240u64) / 255u64 > dst.len - op) { return lzErr(ERR_DST_TOO_SMALL) }
+          dst[token] = dst[token] | 15u8
+          val rem = mc - 15u64
+          if (rem < 255u64) {
+            dst[op] = rem.truncU8()
+            op = op + 1u64
+          } else {
+            op = putLength(dst, op, rem)
+          }
+        }
+        ip = mend
+        anchor = mend
+        if (mend >= mflimit) {
+          last = true
+          break
+        }
+        val w = src.loadLe64(mend)
+        val h = hash(w)
+        val hp = hash(src.loadLe64(mend - 1u64))
+        val ctx = get(ws, hp) + base + 1u64
+        put(ws, hp, mend -% 1u64 -% base)
+        val cand = if (near(ctx, mend) && src.loadLe64(ctx) == w) { ctx } else { get(ws, h) + base }
+        put(ws, h, mend -% base)
+        if (!near(cand, mend) || src.loadLe32(cand) != (w & 0xFFFFFFFFu64).truncU32() || op >= dst.len) { break }
+        token = op
+        dst[op] = 0u8
+        op = op + 1u64
+        m = cand
+      }
+      if (last || ip >= mflimit) { break }
+      ip = ip + 1u64
+      fw = src.loadLe64(ip)
+      fh = hash(fw)
+      if (ip <= first) { return lzErr(ERR_GENERIC) }
+    }
+    putLastLits(dst, src, op, anchor, end)
+  }
+}
+
+instance Fast16 = FastTable(1u64, 0u64)
+instance Fast32 = FastTable(0u64, 0u64)
+instance Fast16P = FastTable(1u64, 1u64)
+instance Fast32P = FastTable(0u64, 1u64)
+
+fun compressFast(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, accel0: U64): U64 {
+  val n = src.len
+  if (n > MAX_INPUT) { return lzErr(ERR_SRC_SIZE_TOO_LARGE) }
+  if (ws.len < ENC_WS_SIZE) { return lzErr(ERR_GENERIC) }
+  if (n == 0u64) {
+    if (dst.len < 1u64) { return lzErr(ERR_DST_TOO_SMALL) }
+    dst[0u64] = 0u8
+    return 1u64
+  }
+  ws.sub(0u64, ENC_WS_SIZE).fill(0u8)
+  if (n < MIN_LENGTH) { return putLastLits(dst, src, 0u64, 0u64, n) }
+  val accel = clampAccel(accel0)
+  if (n < LIMIT_64K) { Fast16.compress(dst, src, 0u64, n, 0u64, ws, accel) } else { Fast32.compress(dst, src, 0u64, n, 0u64, ws, accel) }
+}
+
+fun clampAccel(a: U64): U64 = if (a == 0u64) { 1u64 } else if (a > ACCEL_MAX) { ACCEL_MAX } else { a }
+
+law hash4_from_64(w: U64): (((w & 0xFFFFFFFFu64).truncU32() *% 2654435761u32) >> 19).toU64() == ((w << 32) *% 2654435761u64) >> 51
+  proof by bv
+
+law hash4_index(w: U64): (((w << 32) *% 2654435761u64) >> 51) < 8192u64 &&
+    (((((w << 32) *% 2654435761u64) >> 51) << 1) & 16382u64) == ((((w << 32) *% 2654435761u64) >> 51) << 1)
+  proof by bv
+law hash5_index(w: U64): (((w << 24) *% 889523592379u64) >> 52) < 4096u64 &&
+    (((((w << 24) *% 889523592379u64) >> 52) << 2) & 16380u64) == ((((w << 24) *% 889523592379u64) >> 52) << 2)
+  proof by bv
+
+law skip_step(accel: U64, k: U64): accel == 0u64 || accel > ACCEL_MAX || k >= 0x80000000u64 ||
+    (((((accel - 1u64) << 6) + k) >> 6) & 0x7FFFFFFu64) + 1u64 == ((accel << 6) + k) >> 6
+  proof by bv
+
+law accel_clamped(a: U64): clampAccel(a) >= 1u64 && clampAccel(a) <= ACCEL_MAX
+  proof by bv
+
+law compress_bound_safe(n: U64): n > MAX_INPUT || (compressBound(n) >= n + 16u64 && compressBound(n) < 0x80000000u64)
+  proof by bv

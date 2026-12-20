@@ -1,0 +1,41 @@
+# bench/wasm/bench.mjs 15 rounds, 150 ms; node v24.14.1
+decompress block (accel 1)       src-64k    llvm   3370  direct   4097  MB/s | llvm/direct 1.210
+compress block (accel 1)         src-64k    llvm    716  direct    607  MB/s | llvm/direct 0.849
+compress block (HC 9)            src-64k    llvm     76  direct     55  MB/s | llvm/direct 0.722
+decompress frame (64K linked)    src-64k    llvm   2554  direct   2966  MB/s | llvm/direct 1.166
+compress frame (64K linked, 1)   src-64k    llvm    673  direct    565  MB/s | llvm/direct 0.840
+decompress block (accel 1)       json-64k   llvm   8133  direct   7047  MB/s | llvm/direct 0.860
+compress block (accel 1)         json-64k   llvm   1868  direct   1383  MB/s | llvm/direct 0.733
+compress block (HC 9)            json-64k   llvm    179  direct    117  MB/s | llvm/direct 0.655
+decompress frame (64K linked)    json-64k   llvm   4960  direct   4552  MB/s | llvm/direct 0.917
+compress frame (64K linked, 1)   json-64k   llvm   1681  direct   1262  MB/s | llvm/direct 0.744
+decompress block (accel 1)       bin-64k    llvm   5045  direct   5030  MB/s | llvm/direct 1.006
+compress block (accel 1)         bin-64k    llvm    924  direct    717  MB/s | llvm/direct 0.778
+compress block (HC 9)            bin-64k    llvm    103  direct     73  MB/s | llvm/direct 0.708
+decompress frame (64K linked)    bin-64k    llvm   3492  direct   3447  MB/s | llvm/direct 0.994
+compress frame (64K linked, 1)   bin-64k    llvm    871  direct    688  MB/s | llvm/direct 0.793
+decompress block (accel 1)       mixed-64k  llvm   4198  direct   4936  MB/s | llvm/direct 1.175
+compress block (accel 1)         mixed-64k  llvm    919  direct    716  MB/s | llvm/direct 0.779
+compress block (HC 9)            mixed-64k  llvm     96  direct     68  MB/s | llvm/direct 0.691
+decompress frame (64K linked)    mixed-64k  llvm   3163  direct   3562  MB/s | llvm/direct 1.127
+compress frame (64K linked, 1)   mixed-64k  llvm    852  direct    668  MB/s | llvm/direct 0.789
+decompress block (accel 1)       src-1m     llvm   4330  direct   4221  MB/s | llvm/direct 0.989
+compress block (accel 1)         src-1m     llvm    538  direct    459  MB/s | llvm/direct 0.844
+compress block (HC 9)            src-1m     llvm     43  direct     35  MB/s | llvm/direct 0.809
+decompress frame (64K linked)    src-1m     llvm   3150  direct   3127  MB/s | llvm/direct 0.991
+compress frame (64K linked, 1)   src-1m     llvm    519  direct    438  MB/s | llvm/direct 0.851
+decompress block (accel 1)       json-1m    llvm  19067  direct   9920  MB/s | llvm/direct 0.523
+compress block (accel 1)         json-1m    llvm   2236  direct   1489  MB/s | llvm/direct 0.661
+compress block (HC 9)            json-1m    llvm    125  direct     95  MB/s | llvm/direct 0.756
+decompress frame (64K linked)    json-1m    llvm   7410  direct   5366  MB/s | llvm/direct 0.731
+compress frame (64K linked, 1)   json-1m    llvm   1826  direct   1281  MB/s | llvm/direct 0.710
+decompress block (accel 1)       bin-1m     llvm   5800  direct   4349  MB/s | llvm/direct 0.758
+compress block (accel 1)         bin-1m     llvm    653  direct    521  MB/s | llvm/direct 0.792
+compress block (HC 9)            bin-1m     llvm     55  direct     43  MB/s | llvm/direct 0.788
+decompress frame (64K linked)    bin-1m     llvm   3895  direct   3181  MB/s | llvm/direct 0.822
+compress frame (64K linked, 1)   bin-1m     llvm    583  direct    487  MB/s | llvm/direct 0.821
+decompress block (accel 1)       mixed-1m   llvm   6575  direct   5154  MB/s | llvm/direct 0.787
+compress block (accel 1)         mixed-1m   llvm    819  direct    621  MB/s | llvm/direct 0.763
+compress block (HC 9)            mixed-1m   llvm     71  direct     55  MB/s | llvm/direct 0.779
+decompress frame (64K linked)    mixed-1m   llvm   4237  direct   3621  MB/s | llvm/direct 0.857
+compress frame (64K linked, 1)   mixed-1m   llvm    779  direct    613  MB/s | llvm/direct 0.783

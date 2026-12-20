@@ -1,0 +1,236 @@
+package lz4
+
+// LZ4 frames (doc/lz4_Frame_format.md, v1.6.4): decoding. A frame is the magic number, a
+// descriptor (FLG, BD, an optional content size and dictionary ID, a header checksum),
+// blocks (a 4-byte size whose top bit marks an uncompressed block, the data, an optional
+// block checksum), an end mark and an optional content checksum. Skippable frames
+// (magics 0x184D2A50 to 0x184D2A5F) carry user data the decoder skips. Any number of
+// frames may follow each other.
+//
+// The checks, their order and their error codes are lz4frame.c's (1.11.1) LZ4F_decompress
+// fed the whole input, with a destination that has room for every block (so it decodes in
+// place, linked blocks seeing the frame's earlier output as their prefix): reserved bits,
+// version, block size ID, header checksum; each block's size against the frame's block
+// size, its checksum before it is decoded, then the block itself against a capacity of
+// the block size (decodeBlock); the content size when the frame records a non-zero one;
+// the content checksum. Where LZ4F would wait for more input, this one-shot decoder
+// reports ERR_FRAME_HEADER_INCOMPLETE, and where the output does not fit,
+// ERR_DST_TOO_SMALL. A dictionary ID is read and otherwise ignored, as LZ4F does without
+// a dictionary.
+
+const LZ4F_MAGIC: U64 = 0x184D2204u64
+const SKIPPABLE_MAGIC: U64 = 0x184D2A50u64    // 16 magics: 0x184D2A50 to 0x184D2A5F
+const MIN_FH_SIZE: U64 = 7u64                 // magic, FLG, BD, header checksum
+const MAX_FH_SIZE: U64 = 19u64                // with the content size and dictionary ID
+const BLOCK_UNCOMPRESSED: U64 = 0x80000000u64
+
+// the frame descriptor's flags, as decodeFrame passes them on
+const FL_INDEPENDENT: U64 = 1u64
+const FL_BLOCK_CHECKSUM: U64 = 2u64
+const FL_CONTENT_CHECKSUM: U64 = 4u64
+const FL_CONTENT_SIZE: U64 = 8u64
+
+// the maximum block size of block size ID 4..7: 64 KiB, 256 KiB, 1 MiB, 4 MiB
+inline fun blockMaxSize(id: U64): U64 = 1u64 << (8u64 + 2u64 * (id & 7u64))
+
+// LZ4F_headerChecksum: the second byte of XXH32 of the descriptor fields b[at, at + n)
+fun headerChecksum(b: &Bytes, at: U64, n: U64): U64 = ((xxh32Range(b, at, n, 0u32) >> 8) & 0xFFu32).toU64()
+
+// The frame header at src[at..] (the magic number checked by the caller): (its size or an
+// error, its flags FL_*, its block size ID). LZ4F_decodeHeader's checks, in its order.
+fun frameHeader(src: &Bytes, at: U64): (U64, U64, U64) {
+  var r = 0u64
+  var flags = 0u64
+  var id = 0u64
+  if (at > src.len || src.len - at < MIN_FH_SIZE) { r = lzErr(ERR_FRAME_HEADER_INCOMPLETE) }
+  else {
+    val flg = src[at + 4u64].toU64()
+    val hsize = MIN_FH_SIZE + (if (((flg >> 3) & 1u64) == 1u64) { 8u64 } else { 0u64 }) + (if ((flg & 1u64) == 1u64) { 4u64 } else { 0u64 })
+    val bd = src[at + 5u64].toU64()
+    if (((flg >> 1) & 1u64) != 0u64) { r = lzErr(ERR_RESERVED_FLAG_SET) }
+    else if ((flg >> 6) != 1u64) { r = lzErr(ERR_HEADER_VERSION_WRONG) }
+    else if (src.len - at < hsize) { r = lzErr(ERR_FRAME_HEADER_INCOMPLETE) }
+    else if ((bd >> 7) != 0u64) { r = lzErr(ERR_RESERVED_FLAG_SET) }
+    else if (((bd >> 4) & 7u64) < 4u64) { r = lzErr(ERR_MAX_BLOCK_SIZE_INVALID) }
+    else if ((bd & 15u64) != 0u64) { r = lzErr(ERR_RESERVED_FLAG_SET) }
+    else if (headerChecksum(src, at + 4u64, hsize - 5u64) != src[at + hsize - 1u64].toU64()) { r = lzErr(ERR_HEADER_CHECKSUM_INVALID) }
+    else {
+      r = hsize
+      id = (bd >> 4) & 7u64
+      flags = (if (((flg >> 5) & 1u64) == 1u64) { FL_INDEPENDENT } else { 0u64 }) |
+              (if (((flg >> 4) & 1u64) == 1u64) { FL_BLOCK_CHECKSUM } else { 0u64 }) |
+              (if (((flg >> 2) & 1u64) == 1u64) { FL_CONTENT_CHECKSUM } else { 0u64 }) |
+              (if (((flg >> 3) & 1u64) == 1u64) { FL_CONTENT_SIZE } else { 0u64 })
+    }
+  }
+  (r, flags, id)
+}
+
+// The blocks of a frame from src[ip0..] into dst from op0 (the frame's first output byte,
+// the history of linked blocks), up to and including the end mark: (the end of the output
+// or an error, the input position after the end mark).
+fun frameBlocks(dst: &mut Bytes, src: &Bytes, ip0: U64, op0: U64, flags: U64, maxBlock: U64): (U64, U64, U32) {
+  var ip = ip0
+  var op = op0
+  var r = lzErr(ERR_GENERIC)
+  val bck = (flags & FL_BLOCK_CHECKSUM) != 0u64
+  val cck = (flags & FL_CONTENT_CHECKSUM) != 0u64
+  val crc = if (bck) { 4u64 } else { 0u64 }
+  val independent = (flags & FL_INDEPENDENT) != 0u64
+  val (s1, s2, s3, s4) = xxh32Start(0u32)
+  var v1 = s1
+  var v2 = s2
+  var v3 = s3
+  var v4 = s4
+  var hashed = op0
+  while (ip <= src.len && op <= dst.len && op0 <= op && hashed <= op && maxBlock <= 0x400000u64 && op < 0x8000000000000000u64) decreases (src.len - ip) {
+    if (src.len - ip < 4u64) {
+      r = lzErr(ERR_FRAME_HEADER_INCOMPLETE)
+      break
+    }
+    val bh = src.loadLe32(ip).toU64()
+    val size = bh & 0x7FFFFFFFu64
+    val at = ip + 4u64
+    if (bh == 0u64) {
+      // the end mark
+      r = op
+      ip = at
+      break
+    }
+    if (size > maxBlock) {
+      r = lzErr(ERR_MAX_BLOCK_SIZE_INVALID)
+      break
+    }
+    if (src.len - at < size) {
+      r = lzErr(ERR_FRAME_HEADER_INCOMPLETE)
+      break
+    }
+    if (bck) {
+      // the checksum of the block's bytes, checked before they are decoded
+      if (src.len - at - size < 4u64) {
+        r = lzErr(ERR_FRAME_HEADER_INCOMPLETE)
+        break
+      }
+      if (xxh32Range(src, at, size, 0u32) != src.loadLe32(at + size)) {
+        r = lzErr(ERR_BLOCK_CHECKSUM_INVALID)
+        break
+      }
+    }
+    if ((bh & BLOCK_UNCOMPRESSED) != 0u64) {
+      if (size > dst.len - op) {
+        r = lzErr(ERR_DST_TOO_SMALL)
+        break
+      }
+      dst.sub(op, size).copyFrom(src.sub(at, size))
+      op = op + size
+    } else {
+      // a block decodes against a capacity of the block size (LZ4F's dst or tmpOut)
+      val hist = if (independent) { op } else { op0 }
+      val e = decodeBlock(dst, src, at, at + size, op, hist, op + maxBlock)
+      if (isError(e) || e < op || e > dst.len) {
+        r = if (isError(e)) { e } else { lzErr(ERR_GENERIC) }
+        break
+      }
+      op = e
+    }
+    if (cck && op - hashed >= 16u64) {
+      val bulk = (op - hashed) - ((op - hashed) & 15u64)
+      val (nv1, nv2, nv3, nv4) = xxh32Stripes(dst.sub(hashed, bulk), v1, v2, v3, v4)
+      v1 = nv1
+      v2 = nv2
+      v3 = nv3
+      v4 = nv4
+      hashed = hashed + bulk
+    }
+    if (src.len - at - size < crc) { break }
+    ip = at + size + crc
+  }
+  val digest = if (cck && !isError(r) && op >= op0 && hashed <= op && op <= dst.len) {
+    xxh32Finish(v1, v2, v3, v4, op - op0, dst.sub(hashed, op - hashed), 0u32)
+  } else { 0u32 }
+  (r, ip, digest)
+}
+
+// One frame at src[at..] (its magic number read by the caller) into dst from op0:
+// (the end of the output or an error, the input position after the frame).
+fun decodeFrame(dst: &mut Bytes, src: &Bytes, at: U64, op0: U64): (U64, U64) {
+  val (hs, flags, id) = frameHeader(src, at)
+  var r = hs
+  var next = at
+  if (!isError(hs) && at <= src.len && hs <= src.len - at && hs >= MIN_FH_SIZE && op0 <= dst.len) {
+    val csize = if ((flags & FL_CONTENT_SIZE) != 0u64 && hs >= 15u64) { src.loadLe64(at + 6u64) } else { 0u64 }
+    val (e, ip, digest) = frameBlocks(dst, src, at + hs, op0, flags, blockMaxSize(id))
+    r = e
+    next = ip
+    if (!isError(e) && e >= op0 && e <= dst.len && ip <= src.len) {
+      if (csize != 0u64 && csize != e - op0) { r = lzErr(ERR_FRAME_SIZE_WRONG) }
+      else if ((flags & FL_CONTENT_CHECKSUM) != 0u64) {
+        if (src.len - ip < 4u64) { r = lzErr(ERR_FRAME_HEADER_INCOMPLETE) }
+        else if (digest != src.loadLe32(ip)) { r = lzErr(ERR_CONTENT_CHECKSUM_INVALID) }
+        else { next = ip + 4u64 }
+      }
+    }
+  }
+  (r, next)
+}
+
+// Every frame of src, skippable ones skipped, into dst: the size of the output, or an
+// error. An empty input has no frame and gives 0 bytes.
+fun decompressFrames(dst: &mut Bytes, src: &Bytes): U64 {
+  var ip = 0u64
+  var op = 0u64
+  var r = 0u64
+  while (ip < src.len && op <= dst.len) decreases (src.len - ip) {
+    if (src.len - ip < 4u64) {
+      r = lzErr(ERR_FRAME_HEADER_INCOMPLETE)
+      break
+    }
+    val magic = src.loadLe32(ip).toU64()
+    if ((magic & 0xFFFFFFF0u64) == SKIPPABLE_MAGIC) {
+      if (src.len - ip < 8u64) {
+        r = lzErr(ERR_FRAME_HEADER_INCOMPLETE)
+        break
+      }
+      val skip = src.loadLe32(ip + 4u64).toU64()
+      if (skip > src.len - ip - 8u64) {
+        r = lzErr(ERR_FRAME_HEADER_INCOMPLETE)
+        break
+      }
+      ip = ip + 8u64 + skip
+    } else if (magic != LZ4F_MAGIC) {
+      r = lzErr(ERR_FRAME_TYPE_UNKNOWN)
+      break
+    } else {
+      val (e, next) = decodeFrame(dst, src, ip, op)
+      if (isError(e) || e < op || e > dst.len || next <= ip || next > src.len) {
+        r = if (isError(e)) { e } else { lzErr(ERR_GENERIC) }
+        break
+      }
+      op = e
+      ip = next
+    }
+    r = op
+  }
+  r
+}
+
+// The content size the first frame of src records (LZ4F_getFrameInfo's contentSize): 0
+// when it records none (or 0), or an error when src does not start with a valid frame
+// header. A skippable frame first is an error too (ERR_FRAME_TYPE_UNKNOWN).
+fun frameContentSize(src: &Bytes): U64 {
+  if (src.len < 4u64) { return lzErr(ERR_FRAME_HEADER_INCOMPLETE) }
+  if (src.loadLe32(0u64).toU64() != LZ4F_MAGIC) { return lzErr(ERR_FRAME_TYPE_UNKNOWN) }
+  val (hs, flags, id) = frameHeader(src, 0u64)
+  if (isError(hs)) { return hs }
+  if ((flags & FL_CONTENT_SIZE) == 0u64 || src.len < 14u64) { return 0u64 }
+  // a recorded size that is not a size (above 2^63) is reported as unknown
+  val c = src.loadLe64(6u64)
+  if (c >= 0x8000000000000000u64) { 0u64 } else { c }
+}
+
+// ---------------------------------------------------------------- Laws
+
+// The block size IDs 4 to 7 are 64 KiB, 256 KiB, 1 MiB and 4 MiB.
+law block_sizes(id: U64): id < 4u64 || id > 7u64 ||
+    blockMaxSize(id) == (if (id == 4u64) { 65536u64 } else if (id == 5u64) { 262144u64 } else if (id == 6u64) { 1048576u64 } else { 4194304u64 })
+  proof by bv

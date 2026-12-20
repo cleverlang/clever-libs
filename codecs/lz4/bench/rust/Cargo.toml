@@ -1,0 +1,24 @@
+[package]
+name = "lz4flex_shim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# C entry points to lz4_flex (its defaults: safe decoder and encoder, frame format) for
+# the benchmarks and the differential fuzzer, a static library linked into the C
+# harnesses; unsafe/ builds the same source in lz4_flex's fastest mode (bench/rust/build.sh).
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[features]
+unsafe_mode = []   # unsafe/ turns it on: the lz4flexu_* names
+
+[dependencies]
+lz4_flex = { version = "=0.14.2" }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true
+panic = "abort"
