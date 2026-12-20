@@ -71,10 +71,10 @@ specific operations, not a proof of the complete handshake or cipher suites.
 
 ## Build and verify
 
-Use `clever` with Lean and `cadical` on `PATH`. The [manifest](clever.toml)
-points at `/private/tmp/clvr-04-monorepo/lib/crypto`; make that dependency
-available before checking the repository. Run each proof at its declaring
-module, not just the API entry point.
+Use `clever` with Lean and `cadical` on `PATH`. Ensure the `crypto`
+standard library path referenced in [clever.toml](clever.toml) points to
+your local `cleverlang` checkout before checking the repository. Run each
+proof at its declaring module, not just the API entry point.
 
 ```sh
 clever check src/api.clvr

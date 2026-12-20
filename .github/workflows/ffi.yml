@@ -1,0 +1,41 @@
+name: FFI Release Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Package path (e.g. crypto/pq) or 'all'"
+        required: true
+        default: "crypto/pq"
+  push:
+    tags:
+      - "*-v*"
+
+jobs:
+  build-ffi:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install LLVM & lld
+        run: brew install llvm lld
+      - name: Check out & install cleverlang
+        run: |
+          echo "Set CLEVER_BIN to your prebuilt clever 0.5 release binary (or add release download step)."
+      - name: Build multi-platform FFI artifacts
+        env:
+          CLEVER_BIN: ${{ env.CLEVER_BIN }}
+        run: |
+          PKG="${{ github.event.inputs.package }}"
+          if [ -z "$PKG" ] || [ "$PKG" = "all" ]; then
+            python3 tools/ffi/ship.py --all --targets darwin-arm64,linux-x86_64,linux-arm64
+          else
+            python3 tools/ffi/ship.py "$PKG" --targets darwin-arm64,linux-x86_64,linux-arm64
+          fi
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: clever-libs-ffi
+          path: dist/
