@@ -1,0 +1,332 @@
+package yaml
+
+
+// Collections as js-yaml builds them (storeMappingPair, mergeMappings) and as a JS object
+// holds them: a key is String(key node); a repeated key is "duplicated mapping key" unless
+// a merge put it there (overridableKeys); a merge adds only the keys that are not there yet;
+// keys that are array indices ("0" .. "4294967294" in canonical form) come first, in
+// numeric order (OrdinaryOwnPropertyKeys), the others in insertion order.
+//
+// A collection being built has its state in 4 words of its frame at `fb` (the builder):
+// B_NODE the node, B_LAST its last cell or entry, B_IDX / B_CAP a hash index of its
+// entries (maps from IDX_MIN entries on).
+
+const B_NODE: U64 = 0u64
+const B_LAST: U64 = 1u64
+const B_IDX: U64 = 2u64
+const B_CAP: U64 = 3u64
+const IDX_MIN: U64 = 8u64
+
+// a K_STR's bytes: (from the input, offset, length)
+inline fun strRef(ws: &Slice<U64>, k: U64): (Bool, U64, U64) {
+  val w = wget(ws, k)
+  ((((w >> 4) & 15u64) & F_SRC) != 0u64, wget(ws, k +% 1u64), w >> 8)
+}
+
+fun strHash(ws: &Slice<U64>, s: &Bytes, sb: &mut Bytes, k: U64): U64 {
+  val (src, off, len) = strRef(ws, k)
+  if (src) { hashBytes(s, off, len) } else { hashBytes(sb, off, len) }
+}
+
+fun strEq(ws: &Slice<U64>, s: &Bytes, sb: &mut Bytes, k1: U64, k2: U64): Bool {
+  if (k1 == k2) { return true }
+  val (s1, o1, l1) = strRef(ws, k1)
+  val (s2, o2, l2) = strRef(ws, k2)
+  if (l1 != l2) { return false }
+  if (s1 && s2) { return sameBytes(s, o1, s, o2, l1) }
+  if (s1) { return sameBytes(s, o1, sb, o2, l1) }
+  if (s2) { return sameBytes(sb, o1, s, o2, l1) }
+  sameBytes(sb, o1, sb, o2, l1)
+}
+
+// the array index a key names (canonical "0" or [1-9][0-9]* up to 4294967294), or NONE
+fun indexKey(ws: &Slice<U64>, s: &Bytes, sb: &mut Bytes, k: U64): U64 {
+  val (src, off, len) = strRef(ws, k)
+  if (len == 0u64 || len > 10u64) { return NONE }
+  var v = 0u64
+  for (i in 0u64 until len) {
+    val c = if (src) { if (off +% i < s.len) { s[off +% i] } else { 0u8 } }
+            else { if (off +% i < sb.len) { sb[off +% i] } else { 0u8 } }
+    if (!isDigit(c) || (i == 0u64 && c == 48u8 && len > 1u64)) { return NONE }
+    v = v *% 10u64 +% (c -% 48u8).toU64()
+  }
+  if (v > 4294967294u64) { NONE } else { v }
+}
+
+// ---- sequences ---------------------------------------------------------------------------
+
+// append value v to the sequence of the frame at fb; false when the arena is full
+fun seqPush(ws: &mut Slice<U64>, fb: U64, v: U64): Bool {
+  val node = wget(ws, fb +% B_NODE)
+  val cell = alloc(ws, 2u64)
+  if (cell == 0u64) { return false }
+  wset(ws, cell, v)
+  wset(ws, cell +% 1u64, 0u64)
+  val last = wget(ws, fb +% B_LAST)
+  if (last == 0u64) { wset(ws, node +% 1u64, cell) } else { wset(ws, last +% 1u64, cell) }
+  wset(ws, fb +% B_LAST, cell)
+  wset(ws, node, wget(ws, node) +% 256u64)
+  true
+}
+
+// a new sequence of the values in order (the cells after `first`), for !!pairs
+fun seqNew(ws: &mut Slice<U64>): U64 = newNode(ws, K_SEQ, 0u64, 0u64, 0u64)
+
+// ---- maps --------------------------------------------------------------------------------
+
+// the entry of key k in the map of the frame at fb, or 0
+fun mapFind(ws: &Slice<U64>, s: &Bytes, sb: &mut Bytes, fb: U64, k: U64): U64 {
+  val node = wget(ws, fb +% B_NODE)
+  val cap = wget(ws, fb +% B_CAP)
+  if (cap == 0u64) {
+    var e = wget(ws, node +% 1u64)
+    for (it in 0u64 until IDX_MIN +% 1u64) {
+      if (e == 0u64) { break }
+      if (strEq(ws, s, sb, wget(ws, e +% 2u64), k)) { return e }
+      e = wget(ws, e +% 1u64) & 0x7FFF_FFFF_FFFF_FFFFu64
+    }
+    return 0u64
+  }
+  val base = wget(ws, fb +% B_IDX)
+  val h = strHash(ws, s, sb, k)
+  val hk = h >> 32
+  var i = h & (cap -% 1u64)
+  for (it in 0u64 until cap) {
+    val w = wget(ws, base +% i)
+    if (w == 0u64) { return 0u64 }
+    if ((w >> 32) == hk) {
+      val e = w & 0xFFFF_FFFFu64
+      if (strEq(ws, s, sb, wget(ws, e +% 2u64), k)) { return e }
+    }
+    i = (i +% 1u64) & (cap -% 1u64)
+  }
+  0u64
+}
+
+// put entry e (key k) in the index at base (capacity cap)
+fun idxPut(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, base: U64, cap: U64, e: U64) {
+  if (cap == 0u64) { return }
+  val h = strHash(ws, s, sb, wget(ws, e +% 2u64))
+  var i = h & (cap -% 1u64)
+  for (it in 0u64 until cap) {
+    if (wget(ws, base +% i) == 0u64) {
+      wset(ws, base +% i, ((h >> 32) << 32) | (e & 0xFFFF_FFFFu64))
+      return
+    }
+    i = (i +% 1u64) & (cap -% 1u64)
+  }
+}
+
+// a new index for the map of the frame at fb, of 4 slots per entry; false when the arena
+// is full
+fun idxBuild(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, fb: U64): Bool {
+  val node = wget(ws, fb +% B_NODE)
+  val count = wget(ws, node) >> 8
+  var cap = 16u64
+  for (it in 0u64 until 40u64) {
+    if (cap >= 4u64 *% count) { break }
+    cap = cap *% 2u64
+  }
+  val base = alloc(ws, cap)
+  if (base == 0u64) { return false }
+  for (i in 0u64 until cap) { wset(ws, base +% i, 0u64) }
+  var e = wget(ws, node +% 1u64)
+  for (it in 0u64 until count) {
+    if (e == 0u64) { break }
+    idxPut(ws, s, sb, base, cap, e)
+    e = wget(ws, e +% 1u64) & 0x7FFF_FFFF_FFFF_FFFFu64
+  }
+  wset(ws, fb +% B_IDX, base)
+  wset(ws, fb +% B_CAP, cap)
+  true
+}
+
+// append entry (k, v) to the map of the frame at fb, overridable when `ovr`; 0 or E_WS
+fun mapAppend(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, fb: U64, k: U64, v: U64, ovr: Bool): U64 {
+  val node = wget(ws, fb +% B_NODE)
+  val e = alloc(ws, 3u64)
+  if (e == 0u64) { return E_WS }
+  wset(ws, e, v)
+  wset(ws, e +% 1u64, if (ovr) { 0x8000_0000_0000_0000u64 } else { 0u64 })
+  wset(ws, e +% 2u64, k)
+  val last = wget(ws, fb +% B_LAST)
+  if (last == 0u64) {
+    wset(ws, node +% 1u64, e)
+  } else {
+    wset(ws, last +% 1u64, (wget(ws, last +% 1u64) & 0x8000_0000_0000_0000u64) | e)
+  }
+  wset(ws, fb +% B_LAST, e)
+  val w = wget(ws, node) +% 256u64
+  val idx = if (indexKey(ws, s, sb, k) != NONE) { F_IDXKEY << 4 } else { 0u64 }
+  wset(ws, node, w | idx)
+  val count = w >> 8
+  val cap = wget(ws, fb +% B_CAP)
+  if (cap == 0u64) {
+    if (count >= IDX_MIN && !idxBuild(ws, s, sb, fb)) { return E_WS }
+  } else if (4u64 *% count > 2u64 *% cap) {
+    if (!idxBuild(ws, s, sb, fb)) { return E_WS }
+  } else {
+    idxPut(ws, s, sb, wget(ws, fb +% B_IDX), cap, e)
+  }
+  0u64
+}
+
+// storeMappingPair's store of (k, v) (not a merge): `json` replaces a repeated key's value
+// (JSON.parse) instead of the error. 0 or an error code.
+fun mapStore(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, fb: U64, k: U64, v: U64, json: Bool): U64 {
+  val e = mapFind(ws, s, sb, fb, k)
+  if (e == 0u64) { return mapAppend(ws, s, sb, fb, k, v, false) }
+  val nx = wget(ws, e +% 1u64)
+  if (!json && (nx >> 63) == 0u64) { return E_DUP_KEY }
+  // _result[key] = value keeps the key's place; delete overridableKeys[key]
+  wset(ws, e, v)
+  wset(ws, e +% 1u64, nx & 0x7FFF_FFFF_FFFF_FFFFu64)
+  0u64
+}
+
+// mergeMappings' add of (k, v): only when the key is not there, then overridable
+fun mapMergeOne(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, fb: U64, k: U64, v: U64): U64 {
+  if (mapFind(ws, s, sb, fb, k) != 0u64) { return 0u64 }
+  mapAppend(ws, s, sb, fb, k, v, true)
+}
+
+// the K_STR of the decimal i (an index key) in sb; 0 when sb or the arena is full
+fun indexStr(ws: &mut Slice<U64>, sb: &mut Bytes, i: U64): U64 {
+  val t = wget(ws, H_SBTOP)
+  val nd = digitCount(i)
+  if (!putDigits(sb, t, i, nd)) { return 0u64 }
+  wset(ws, H_SBTOP, t +% nd)
+  newNode(ws, K_STR, 0u64, nd, t)
+}
+
+// mergeMappings(destination = the map of the frame at fb, source = node src): 0 or an error
+fun mapMerge(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, fb: U64, src: U64): U64 {
+  val kind = nkind(ws, src)
+  if (kind == K_MAP) {
+    val count = na(ws, src)
+    var e = nb(ws, src)
+    for (it in 0u64 until count) {
+      if (e == 0u64) { break }
+      val r = mapMergeOne(ws, s, sb, fb, wget(ws, e +% 2u64), wget(ws, e))
+      if (r != 0u64) { return r }
+      e = wget(ws, e +% 1u64) & 0x7FFF_FFFF_FFFF_FFFFu64
+    }
+    return 0u64
+  }
+  if (kind == K_SEQ) {
+    // Object.keys of an array: its indices
+    val count = na(ws, src)
+    var c = nb(ws, src)
+    for (i in 0u64 until count) {
+      if (c == 0u64) { break }
+      val k = indexStr(ws, sb, i)
+      if (k == 0u64) { return E_WS }
+      val r = mapMergeOne(ws, s, sb, fb, k, wget(ws, c))
+      if (r != 0u64) { return r }
+      c = wget(ws, c +% 1u64)
+    }
+    return 0u64
+  }
+  if (kind == K_BIN) {
+    val len = na(ws, src)
+    val off = nb(ws, src)
+    for (i in 0u64 until len) {
+      val k = indexStr(ws, sb, i)
+      if (k == 0u64) { return E_WS }
+      val byte = if (off +% i < sb.len) { sb[off +% i] } else { 0u8 }
+      val v = newNode(ws, K_NUM, 0u64, 0u64, u53Bits(byte.toU64()))
+      if (v == 0u64) { return E_WS }
+      val r = mapMergeOne(ws, s, sb, fb, k, v)
+      if (r != 0u64) { return r }
+    }
+    return 0u64
+  }
+  // a Date has no own keys; anything else is not an object
+  if (kind == K_DATE) { return 0u64 }
+  E_MERGE
+}
+
+// ---- JS key order ------------------------------------------------------------------------
+
+// sort a[base, base + n) (words) ascending, with tmp[tb, tb + n) as scratch (bottom-up merge)
+fun sortWords(ws: &mut Slice<U64>, base: U64, tb: U64, n: U64) {
+  var width = 1u64
+  var src = base
+  var dst = tb
+  for (pass in 0u64 until 64u64) {
+    if (width >= n) { break }
+    var lo = 0u64
+    for (it in 0u64 until n) {
+      if (lo >= n) { break }
+      val mid = if (n -% lo > width) { lo +% width } else { n }
+      val hi = if (n -% mid > width) { mid +% width } else { n }
+      var i = lo
+      var j = mid
+      for (k in lo until hi) {
+        val a = wget(ws, src +% i)
+        val b = wget(ws, src +% j)
+        if (i < mid && (j >= hi || a <= b)) {
+          wset(ws, dst +% k, a)
+          i = i +% 1u64
+        } else {
+          wset(ws, dst +% k, b)
+          j = j +% 1u64
+        }
+      }
+      lo = hi
+    }
+    val t = src
+    src = dst
+    dst = t
+    width = width *% 2u64
+  }
+  if (src != base) {
+    for (i in 0u64 until n) { wset(ws, base +% i, wget(ws, src +% i)) }
+  }
+}
+
+// a finished map whose keys include array indices: relink its entries in JS order. 0 or
+// E_WS.
+fun mapOrder(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, node: U64): U64 {
+  if ((nflags(ws, node) & F_IDXKEY) == 0u64) { return 0u64 }
+  val count = na(ws, node)
+  if (count < 2u64) { return 0u64 }
+  // the index keys as (index << 32 | position), then the entries by position
+  val keys = alloc(ws, 2u64 *% count)
+  val ents = alloc(ws, count)
+  if (keys == 0u64 || ents == 0u64) { return E_WS }
+  var nIdx = 0u64
+  var e = nb(ws, node)
+  for (i in 0u64 until count) {
+    if (e == 0u64) { break }
+    wset(ws, ents +% i, e)
+    val ik = indexKey(ws, s, sb, wget(ws, e +% 2u64))
+    if (ik != NONE) {
+      wset(ws, keys +% nIdx, (ik << 32) | i)
+      nIdx = nIdx +% 1u64
+    }
+    e = wget(ws, e +% 1u64) & 0x7FFF_FFFF_FFFF_FFFFu64
+  }
+  sortWords(ws, keys, keys +% count, nIdx)
+  // relink: the sorted index entries, then the rest in order
+  var prev = 0u64
+  for (j in 0u64 until count +% nIdx) {
+    var ent = 0u64
+    if (j < nIdx) {
+      ent = wget(ws, ents +% (wget(ws, keys +% j) & 0xFFFF_FFFFu64))
+    } else {
+      val p = j -% nIdx
+      val en = wget(ws, ents +% p)
+      if (!(indexKey(ws, s, sb, wget(ws, en +% 2u64)) != NONE)) {
+        ent = en
+      }
+    }
+    if (ent != 0u64) {
+      if (prev == 0u64) { wset(ws, node +% 1u64, ent) }
+      else { wset(ws, prev +% 1u64, (wget(ws, prev +% 1u64) & 0x8000_0000_0000_0000u64) | ent) }
+      prev = ent
+    }
+  }
+  if (prev != 0u64) { wset(ws, prev +% 1u64, wget(ws, prev +% 1u64) & 0x8000_0000_0000_0000u64) }
+  0u64
+}

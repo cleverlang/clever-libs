@@ -1,0 +1,5 @@
+tests/third_party/
+.cache/
+*.proofs.json
+node_modules/
+out/

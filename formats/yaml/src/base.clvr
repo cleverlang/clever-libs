@@ -1,0 +1,284 @@
+package yaml
+
+// Results, error codes, the workspace layout and the byte classes every module shares.
+//
+// A function that can fail returns a U64 that is either a value or an error code `e`,
+// encoded as `0 - e` (zstd's and libdeflate's `(size_t)-e`), so `isError(r)` is
+// `r > 0 - ERR_MAX`. The codes mirror js-yaml 4.1.0's messages one to one (README.md has
+// the table); the export clever_yaml_error_code gives the code, and the workspace header
+// the line, column (UTF-16 code units, as js-yaml's `mark`) and position of the error.
+
+const ERR_MAX: U64 = 256u64
+
+inline fun perr(e: U64): U64 = 0u64 -% e
+inline fun isError(r: U64): Bool = r > 0u64 -% ERR_MAX
+inline fun errCode(r: U64): U64 = 0u64 -% r
+
+const NONE: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// ---- error codes (js-yaml's throwError sites, in loader.js order) -------------------------
+const E_NULL_BYTE: U64 = 1u64            // null byte is not allowed in input
+const E_LINE_BREAK: U64 = 2u64           // a line break is expected
+const E_DIR_NAME: U64 = 3u64             // directive name must not be less than one character in length
+const E_YAML_DUP: U64 = 4u64             // duplication of %YAML directive
+const E_YAML_ARGS: U64 = 5u64            // YAML directive accepts exactly one argument
+const E_YAML_ILL: U64 = 6u64             // ill-formed argument of the YAML directive
+const E_YAML_VERSION: U64 = 7u64         // unacceptable YAML version of the document
+const E_TAG_ARGS: U64 = 8u64             // TAG directive accepts exactly two arguments
+const E_TAG_HANDLE: U64 = 9u64           // ill-formed tag handle (first argument) of the TAG directive
+const E_TAG_HANDLE_DUP: U64 = 10u64      // there is a previously declared suffix for "..." tag handle
+const E_TAG_PREFIX: U64 = 11u64          // ill-formed tag prefix (second argument) of the TAG directive
+const E_TAG_PREFIX_URI: U64 = 12u64      // tag prefix is malformed: ...
+const E_DIR_END: U64 = 13u64             // directives end mark is expected
+const E_NONPRINTABLE: U64 = 14u64        // the stream contains non-printable characters
+const E_JSON_CHAR: U64 = 15u64           // expected valid JSON character
+const E_MERGE: U64 = 16u64               // cannot merge mappings; the provided source object is unacceptable
+const E_NESTED_KEY: U64 = 17u64          // nested arrays are not supported inside keys
+const E_DUP_KEY: U64 = 18u64             // duplicated mapping key
+const E_SQ_DOC: U64 = 19u64              // unexpected end of the document within a single quoted scalar
+const E_SQ_STREAM: U64 = 20u64           // unexpected end of the stream within a single quoted scalar
+const E_HEX: U64 = 21u64                 // expected hexadecimal character
+const E_ESCAPE: U64 = 22u64              // unknown escape sequence
+const E_DQ_DOC: U64 = 23u64              // unexpected end of the document within a double quoted scalar
+const E_DQ_STREAM: U64 = 24u64           // unexpected end of the stream within a double quoted scalar
+const E_FLOW_COMMA: U64 = 25u64          // missed comma between flow collection entries
+const E_FLOW_EMPTY: U64 = 26u64          // expected the node content, but found ','
+const E_FLOW_END: U64 = 27u64            // unexpected end of the stream within a flow collection
+const E_CHOMP_REPEAT: U64 = 28u64        // repeat of a chomping mode identifier
+const E_INDENT_ZERO: U64 = 29u64         // bad explicit indentation width of a block scalar; it cannot be less than one
+const E_INDENT_REPEAT: U64 = 30u64       // repeat of an indentation width identifier
+const E_TAB_INDENT: U64 = 31u64          // tab characters must not be used in indentation
+const E_SEQ_INDENT: U64 = 32u64          // bad indentation of a sequence entry
+const E_EXPLICIT_KEY: U64 = 33u64        // incomplete explicit mapping pair; a key node is missed; ...
+const E_COLON_SPACE: U64 = 34u64         // a whitespace character is expected after the key-value separator within a block mapping
+const E_NO_COLON: U64 = 35u64            // can not read an implicit mapping pair; a colon is missed
+const E_MULTILINE_KEY: U64 = 36u64       // can not read a block mapping entry; a multiline key may not be an implicit key
+const E_MAP_INDENT: U64 = 37u64          // bad indentation of a mapping entry
+const E_TAG_DUP: U64 = 38u64             // duplication of a tag property
+const E_VERBATIM_END: U64 = 39u64        // unexpected end of the stream within a verbatim tag
+const E_NAMED_HANDLE: U64 = 40u64        // named tag handle cannot contain such characters
+const E_SUFFIX_BANG: U64 = 41u64         // tag suffix cannot contain exclamation marks
+const E_SUFFIX_FLOW: U64 = 42u64         // tag suffix cannot contain flow indicator characters
+const E_TAG_CHARS: U64 = 43u64           // tag name cannot contain such characters: ...
+const E_TAG_URI: U64 = 44u64             // tag name is malformed: ...
+const E_TAG_UNDECLARED: U64 = 45u64      // undeclared tag handle "..."
+const E_ANCHOR_DUP: U64 = 46u64          // duplication of an anchor property
+const E_ANCHOR_EMPTY: U64 = 47u64        // name of an anchor node must contain at least one character
+const E_ALIAS_EMPTY: U64 = 48u64         // name of an alias node must contain at least one character
+const E_ALIAS_UNKNOWN: U64 = 49u64       // unidentified alias "..."
+const E_ALIAS_PROPS: U64 = 50u64         // alias node should not have any properties
+const E_TAG_Q_KIND: U64 = 51u64          // unacceptable node kind for !<?> tag; it should be "scalar", not "..."
+const E_TAG_UNKNOWN: U64 = 52u64         // unknown tag !<...>
+const E_TAG_KIND: U64 = 53u64            // unacceptable node kind for !<...> tag; it should be "...", not "..."
+const E_TAG_RESOLVE: U64 = 54u64         // cannot resolve a node with !<...> explicit tag
+const E_DOC_END: U64 = 55u64             // end of the stream or a document separator is expected
+const E_MULTI_DOC: U64 = 56u64           // expected a single document in the stream, but found more (load)
+// beyond js-yaml's own messages
+const E_CIRCULAR: U64 = 57u64            // a node contains itself (JSON.stringify: "Converting circular structure to JSON")
+const E_EXPANSION: U64 = 58u64           // aliases expand past the node limit (billion laughs)
+const E_DEPTH: U64 = 59u64               // nesting deeper than MAX_DEPTH (js-yaml: a RangeError at some depth)
+const E_NO_DOC: U64 = 60u64              // load of a stream with no document (js-yaml: undefined)
+const E_UTF8: U64 = 61u64                // the input is not UTF-8
+const E_TOO_LARGE: U64 = 62u64           // the input is 2^31 bytes or more
+const E_WS: U64 = 63u64                  // the workspace (words) is too small: retry with more
+const E_SB: U64 = 64u64                  // the string buffer is too small: retry with more
+const E_OUT: U64 = 65u64                 // the output buffer is too small (the header has the size needed)
+const E_JSON: U64 = 66u64                // the JSON text is not JSON (JSON.parse would throw)
+const E_INTERNAL: U64 = 67u64            // a step bound ran out (never seen; a bug if it is)
+const E_TAG_DIRECTIVES: U64 = 68u64      // more than MAX_TAG_DIRECTIVES %TAG directives in one document
+const E_FLOAT_TAG: U64 = 69u64           // !!float on a node that is not a string (js-yaml: a TypeError)
+
+// ---- the workspace -----------------------------------------------------------------------
+//
+// ws (words):
+//   [0, HDR)                 the header (H_* slots), and the %TAG directives at TAG_BASE
+//   [F_BASE, ARENA)          the parser's frame stack: MAX_FRAMES frames of FW words
+//   [ARENA, ws.len)          nodes, list cells, map entries, hash indexes (bump allocated)
+// sb (bytes): decoded strings that are not a slice of the input (bump allocated)
+//
+// A node is 2 words at its index i: ws[i] = kind | flags << 4 | a << 8, ws[i + 1] = b.
+// Index 0 is JS `null` (a node index is at least ARENA).
+//   K_NULL                       (a resolved null is index 0, not a node)
+//   K_BOOL   a = 0 / 1
+//   K_NUM    b = the double's bits
+//   K_STR    a = length, b = offset (in the input if F_SRC, else in sb)
+//   K_SEQ    a = count, b = first cell (0: none); a cell is [value, next]
+//   K_MAP    a = count, b = first entry (0: none); an entry is [value, next, key (a K_STR)]
+//   K_DATE   b = the time value's bits (ms since the epoch, a double; NaN: an invalid date)
+//   K_BIN    a = length, b = offset in sb (a Uint8Array: JSON {"0": .., "1": ..})
+
+const HDR: U64 = 128u64
+const H_ERR: U64 = 0u64
+const H_ERR_LINE: U64 = 1u64
+const H_ERR_COL: U64 = 2u64
+const H_ERR_POS: U64 = 3u64
+const H_NEED: U64 = 4u64       // the output bytes needed (after E_OUT)
+const H_TOP: U64 = 5u64        // the arena's top (a word index)
+const H_SBTOP: U64 = 6u64      // sb's top
+const H_NDOCS: U64 = 7u64
+const H_DOCS: U64 = 8u64       // the first document's cell
+const H_DOCS_LAST: U64 = 9u64
+const H_ANCH: U64 = 10u64      // the anchor table (word index), its capacity, its count
+const H_ANCH_CAP: U64 = 11u64
+const H_ANCH_N: U64 = 12u64
+const H_DOCID: U64 = 13u64
+const H_BASE: U64 = 14u64      // the first input byte (3 after a BOM)
+const H_NODES: U64 = 15u64     // nodes made (bounds the alias expansion)
+const H_NTAGS: U64 = 16u64     // %TAG directives of the current document
+const H_VERSION: U64 = 17u64   // a %YAML directive was seen in the current document
+const H_ROOT: U64 = 18u64      // the root node for the emitters
+// the reader's registers (header words): js-yaml's position, line, lineStart, lineIndent
+// (I64 bits) and firstTabInLine (NONE for -1); the machine's tag, anchor, kind, result,
+// last return value, stack depth, label and error; the string builder's segment (NONE:
+// none), start, end (NONE: sb is full) and whether the text is in sb
+const R_POS: U64 = 20u64
+const R_LINE: U64 = 21u64
+const R_LS: U64 = 22u64
+const R_LI: U64 = 23u64
+const R_FT: U64 = 24u64
+const R_TAG: U64 = 25u64
+const R_ANCHOR: U64 = 26u64
+const R_KIND: U64 = 27u64
+const R_RESULT: U64 = 28u64
+const R_RET: U64 = 29u64
+const R_SP: U64 = 30u64
+const R_PC: U64 = 31u64
+const R_ERR: U64 = 32u64
+const SB_SEG: U64 = 33u64
+const SB_T0: U64 = 34u64
+const SB_T: U64 = 35u64
+const SB_ARENA: U64 = 36u64
+
+const TAG_BASE: U64 = 64u64    // %TAG directive i: [handle span, prefix span (in sb)]
+const MAX_TAG_DIRECTIVES: U64 = 32u64
+
+const FW: U64 = 24u64
+const MAX_DEPTH: U64 = 1000u64
+const MAX_FRAMES: U64 = 2600u64
+const F_BASE: U64 = 128u64
+const ARENA: U64 = 62528u64    // F_BASE + MAX_FRAMES * FW
+
+const K_NULL: U64 = 0u64
+const K_BOOL: U64 = 1u64
+const K_NUM: U64 = 2u64
+const K_STR: U64 = 3u64
+const K_SEQ: U64 = 4u64
+const K_MAP: U64 = 5u64
+const K_DATE: U64 = 6u64
+const K_BIN: U64 = 7u64
+
+const F_SRC: U64 = 1u64        // a K_STR whose bytes are the input's
+const F_IDXKEY: U64 = 2u64     // a K_MAP with a key that is an array index (JS orders those first)
+const F_OPEN: U64 = 4u64       // a K_SEQ / K_MAP on the emitter's path (cycle check)
+
+// the input sizes the library takes
+const MAX_LEN: U64 = 0x7FFF_FFFFu64
+
+inline fun wget(ws: &Slice<U64>, i: U64): U64 = if (i < ws.len) { ws[i] } else { 0u64 }
+inline fun wset(ws: &mut Slice<U64>, i: U64, v: U64) { if (i < ws.len) { ws[i] = v } }
+
+inline fun nkind(ws: &Slice<U64>, n: U64): U64 = if (n == 0u64) { K_NULL } else { wget(ws, n) & 15u64 }
+inline fun nflags(ws: &Slice<U64>, n: U64): U64 = (wget(ws, n) >> 4) & 15u64
+inline fun na(ws: &Slice<U64>, n: U64): U64 = wget(ws, n) >> 8
+inline fun nb(ws: &Slice<U64>, n: U64): U64 = wget(ws, n +% 1u64)
+inline fun nset(ws: &mut Slice<U64>, n: U64, kind: U64, flags: U64, a: U64, b: U64) {
+  wset(ws, n, kind | (flags << 4) | (a << 8))
+  wset(ws, n +% 1u64, b)
+}
+
+// k words of the arena, or 0 when it is full (E_WS)
+inline fun alloc(ws: &mut Slice<U64>, k: U64): U64 {
+  val top = wget(ws, H_TOP)
+  if (top < ARENA || top > ws.len || ws.len -% top < k) { return 0u64 }
+  wset(ws, H_TOP, top +% k)
+  top
+}
+
+// a new node, or 0 when the arena is full
+inline fun newNode(ws: &mut Slice<U64>, kind: U64, flags: U64, a: U64, b: U64): U64 {
+  val n = alloc(ws, 2u64)
+  if (n != 0u64) {
+    nset(ws, n, kind, flags, a, b)
+    wset(ws, H_NODES, wget(ws, H_NODES) +% 1u64)
+  }
+  n
+}
+
+// ---- the input ---------------------------------------------------------------------------
+//
+// js-yaml reads the text with a "\n" appended when it does not end in a line break and a
+// "\0" after that. The loader reads src with a virtual length n (src.len or src.len + 1):
+// the byte at src.len is "\n" when n > src.len, and every byte from n on is 0.
+
+inline fun at(s: &Bytes, n: U64, p: U64): U8 =
+  if (p < s.len) { s[p] } else if (p < n) { 10u8 } else { 0u8 }
+
+inline fun isEol(c: U8): Bool = c == 10u8 || c == 13u8
+inline fun isWhite(c: U8): Bool = c == 32u8 || c == 9u8
+inline fun isWsEol(c: U8): Bool = c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+inline fun isFlowInd(c: U8): Bool = c == 44u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8
+inline fun isDigit(c: U8): Bool = c >= 48u8 && c <= 57u8
+
+inline fun hexVal(c: U8): U64 {
+  if (c >= 48u8 && c <= 57u8) { return (c -% 48u8).toU64() }
+  val l = c | 32u8
+  if (l >= 97u8 && l <= 102u8) { return (l -% 87u8).toU64() }
+  NONE
+}
+
+// spans of the input: offset | length << 32 (both below 2^31)
+inline fun span(off: U64, len: U64): U64 = (off & 0xFFFF_FFFFu64) | ((len & 0xFFFF_FFFFu64) << 32)
+inline fun spanOff(s: U64): U64 = s & 0xFFFF_FFFFu64
+inline fun spanLen(s: U64): U64 = s >> 32
+
+// copy n bytes of src at s to dst at d (nothing if either is out of range)
+inline fun copyBytes(dst: &mut Bytes, d: U64, src: &Bytes, s: U64, n: U64) {
+  if (d <= dst.len && n <= dst.len -% d && s <= src.len && n <= src.len -% s) {
+    dst.sub(d, n).copyFrom(src.sub(s, n))
+  }
+}
+
+// within one buffer (non-overlapping or forward), byte by byte
+fun moveBytes(b: &mut Bytes, d: U64, s: U64, n: U64) {
+  if (d > b.len || n > b.len -% d || s > b.len || n > b.len -% s) { return }
+  for (i in 0u64 until n) { b[d +% i] = b[s +% i] }
+}
+
+// a store / load that is skipped / reads 0 past the end (the callers have checked the room
+// already; the checker cannot follow their offsets through the wrapping arithmetic)
+inline fun setb(v: &mut Bytes, i: U64, c: U8): Bool {
+  if (i < v.len) { v[i] = c }
+  true
+}
+inline fun getb(v: &Bytes, i: U64): U8 = if (i < v.len) { v[i] } else { 0u8 }
+
+// the fixed texts the writers copy (byte-string literals allocate in this compiler)
+const LITS: Array<U8, 91> = [46, 110, 97, 110, 45, 46, 105, 110, 102, 45, 48, 46, 48, 32, 71, 77, 84, 43, 48, 48, 48, 48, 32, 40, 67, 111, 111, 114, 100, 105, 110, 97, 116, 101, 100, 32, 85, 110, 105, 118, 101, 114, 115, 97, 108, 32, 84, 105, 109, 101, 41, 91, 111, 98, 106, 101, 99, 116, 32, 79, 98, 106, 101, 99, 116, 93, 110, 117, 108, 108, 116, 114, 117, 101, 102, 97, 108, 115, 101, 73, 110, 118, 97, 108, 105, 100, 32, 68, 97, 116, 101]
+
+// LITS[a, a + len) into v at p when it fits: p + len, or NONE
+fun putTab(v: &mut Bytes, p: U64, a: U64, len: U64): U64 {
+  if (p > v.len || v.len - p < len || a > 91u64 || len > 91u64 - a) { return NONE }
+  for (i in 0u64 until len) {
+    val q = p +% i
+    val k = a +% i
+    if (q < v.len && k < 91u64) { v[q] = LITS[k] }
+  }
+  p +% len
+}
+
+// the double of v (exact: v <= 2^53) as its bits, built from v's highest bit (the direct wasm
+// emitter has no integer-to-float conversion); law u53_bits in src/laws.clvr
+fun u53Bits(v: U64): U64 {
+  if (v == 0u64) { return 0u64 }
+  var e = 0u64
+  var y = v
+  if ((y >> 32) != 0u64) { y = y >> 32; e = e +% 32u64 }
+  if ((y >> 16) != 0u64) { y = y >> 16; e = e +% 16u64 }
+  if ((y >> 8) != 0u64) { y = y >> 8; e = e +% 8u64 }
+  if ((y >> 4) != 0u64) { y = y >> 4; e = e +% 4u64 }
+  if ((y >> 2) != 0u64) { y = y >> 2; e = e +% 2u64 }
+  if ((y >> 1) != 0u64) { e = e +% 1u64 }
+  // v = 2^e + rest: the mantissa is v's bits under the top one, moved to 52 places
+  val m = if (e <= 52u64) { v << ((52u64 -% e) & 63u64) } else { v >> ((e -% 52u64) & 63u64) }
+  ((1023u64 +% e) << 52) | (m & 0xF_FFFF_FFFF_FFFFu64)
+}

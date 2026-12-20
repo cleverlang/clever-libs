@@ -1,0 +1,55 @@
+package yaml
+
+// Vendored from clever-json (src/write/write.clvr), unchanged but for the package name: Schubfach's shortest digits (Giulietti 2021)
+
+// ---- Schubfach ----------------------------------------------------------------------------
+
+// the 126-bit g = g1 2^63 + g0 times cp, scaled and rounded to odd (Schubfach §9.8.3)
+inline fun schRop(g1: U64, g0: U64, cp: U64): U64 {
+  val x1 = mulHi(g0, cp)
+  val y0 = g1 *% cp
+  val y1 = mulHi(g1, cp)
+  val z = (y0 >> 1) +% x1
+  val vbp = y1 +% (z >> 63)
+  vbp | (((z & 0x7fff_ffff_ffff_ffffu64) +% 0x7fff_ffff_ffff_ffffu64) >> 63)
+}
+
+// The shortest decimal s 10^k of the positive double c 2^q (c < 2^53; c >= 2^52 unless
+// q = -1074; c >= 3 when q = -1074), the closest such, a tie to the even s: (s, k + 400).
+// The arithmetic is Schubfach's; every intermediate is below 2^63 (c < 2^53 and the
+// products are scaled to 64 bits), so the adds never wrap, and the table index is in range
+// for every q (tools/gen_tables.py checks the exponent formulas for all of them).
+fun schubfach(q: I64, c: U64): (U64, U64) {
+  val out = c & 1u64
+  val cb = c << 2
+  val cbr = cb +% 2u64
+  val regular = c != 0x10_0000_0000_0000u64 || q == -1074i64
+  val cbl = if (regular) { cb -% 2u64 } else { cb -% 1u64 }
+  val k = if (regular) { (q *% 661971961083i64) >> 41 }
+          else { (q *% 661971961083i64 -% 274743187321i64) >> 41 }
+  val h = (q +% (((0i64 -% k) *% 913124641741i64) >> 38) +% 2i64).truncU64() & 63
+  val i0 = (2i64 *% (k +% 324i64)).truncU64()
+  val i = if (i0 > 1232) { 1232u64 } else { i0 }
+  val g1 = SCH_G[i]
+  val g0 = SCH_G[i + 1]
+  val vb = schRop(g1, g0, cb << h)
+  val vbl = schRop(g1, g0, cbl << h)
+  val vbr = schRop(g1, g0, cbr << h)
+  val s = vb >> 2
+  val kb = (k +% 400i64).truncU64()
+  // every candidate, then one choice by selects: which of them lies in the interval
+  // depends on the double and is a branch no predictor learns.
+  // One digit fewer: floor(s / 10) * 10 and the next multiple of 10 (for s >= 10)
+  val sp10 = 10u64 *% mulHi(s, 1844674407370955168u64)
+  val tp10 = sp10 +% 10u64
+  val upin = vbl +% out <= sp10 << 2
+  val wpin = (tp10 << 2) +% out <= vbr
+  val t = s +% 1u64
+  val uin = vbl +% out <= s << 2
+  val win = (t << 2) +% out <= vbr
+  val mid = (s +% t) << 1
+  val near = select(vb < mid || (vb == mid && (s & 1u64) == 0u64), s, t)
+  val one = select(uin != win, select(uin, s, t), near)
+  (select(s >= 10u64 && upin != wpin, select(upin, sp10, tp10), one), kb)
+}
+

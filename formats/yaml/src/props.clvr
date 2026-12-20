@@ -1,0 +1,455 @@
+package yaml
+
+
+// Node properties (js-yaml's readTagProperty, readAnchorProperty, readAlias) and the %TAG
+// directive's checks. A tag is kept as a code: the types of js-yaml's DEFAULT_SCHEMA, the
+// non-specific "!" and "?", and TAG_UNKNOWN for any other (an error once the node is
+// composed, as js-yaml's "unknown tag").
+
+const TAG_NONE: U64 = 0u64
+const TAG_Q: U64 = 1u64
+const TAG_BANG: U64 = 2u64
+const TAG_STR: U64 = 3u64
+const TAG_INT: U64 = 4u64
+const TAG_FLOAT: U64 = 5u64
+const TAG_BOOL: U64 = 6u64
+const TAG_NULL: U64 = 7u64
+const TAG_MAP: U64 = 8u64
+const TAG_SEQ: U64 = 9u64
+const TAG_SET: U64 = 10u64
+const TAG_OMAP: U64 = 11u64
+const TAG_PAIRS: U64 = 12u64
+const TAG_BINARY: U64 = 13u64
+const TAG_TIMESTAMP: U64 = 14u64
+const TAG_MERGE: U64 = 15u64
+const TAG_UNKNOWN: U64 = 16u64
+
+// /^(?:!|!!|![a-z\-]+!)$/i on s[a, e)
+fun tagHandleOk(s: &Bytes, a: U64, e: U64): Bool {
+  if (e > s.len || a >= e) { return false }
+  val len = e -% a
+  if (s[a] != 33u8) { return false }
+  if (len == 1u64) { return true }
+  if (s[e -% 1u64] != 33u8) { return false }
+  if (len == 2u64) { return true }
+  for (i in a +% 1u64 until e -% 1u64) {
+    val l = s[i] | 32u8
+    if (!((l >= 97u8 && l <= 122u8) || s[i] == 45u8)) { return false }
+  }
+  true
+}
+
+// the ASCII characters of PATTERN_TAG_URI's repeated class (besides "%xx")
+inline fun uriChar(c: U8): Bool {
+  val l = c | 32u8
+  if ((l >= 97u8 && l <= 122u8) || (c >= 48u8 && c <= 57u8)) { return true }
+  c == 45u8 || c == 35u8 || c == 59u8 || c == 47u8 || c == 63u8 || c == 58u8 || c == 64u8
+    || c == 38u8 || c == 61u8 || c == 43u8 || c == 36u8 || c == 44u8 || c == 95u8 || c == 46u8
+    || c == 33u8 || c == 126u8 || c == 42u8 || c == 39u8 || c == 40u8 || c == 41u8 || c == 91u8
+    || c == 93u8
+}
+
+// the length of the UTF-8 character starting with byte c (1 for a stray continuation byte)
+inline fun u8len(c: U8): U64 =
+  if (c < 0xC0u8) { 1u64 } else if (c < 0xE0u8) { 2u64 } else if (c < 0xF0u8) { 3u64 } else { 4u64 }
+
+// /^(?:!|[^,\[\]\{\}])(?:%[0-9a-f]{2}|[0-9a-z\-#;\/\?:@&=\+\$,_\.!~\*'\(\)\[\]])*$/i on s[a, e)
+// (the first "character" is one UTF-16 unit: a UTF-8 character of 4 bytes does not match)
+fun tagUriOk(s: &Bytes, a: U64, e: U64): Bool {
+  if (e > s.len || a >= e) { return false }
+  val c0 = s[a]
+  if (isFlowInd(c0)) { return false }
+  val l0 = u8len(c0)
+  if (l0 == 4u64) { return false }
+  var p = a +% l0
+  for (it in 0u64 until e -% a) {
+    if (p >= e) { break }
+    val c = s[p]
+    if (c == 37u8) {
+      if (e -% p < 3u64 || hexVal(s[p +% 1u64]) == NONE || hexVal(s[p +% 2u64]) == NONE) { return false }
+      p = p +% 3u64
+    } else if (uriChar(c)) {
+      p = p +% 1u64
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+// decodeURIComponent of s[a, e) appended to sb at t: the new top, or NONE when it throws
+// (a "%" not followed by two hex digits, escapes that are not one UTF-8 character each),
+// or NONE - 1 when sb is full
+fun uriDecode(sb: &mut Bytes, t0: U64, s: &Bytes, a: U64, e: U64): U64 {
+  if (e > s.len || a > e) { return NONE }
+  var t = t0
+  var p = a
+  for (it in 0u64 until e -% a +% 1u64) {
+    if (p >= e) { break }
+    if (t >= sb.len || sb.len -% t < 4u64) { return NONE -% 1u64 }
+    val c = s[p]
+    if (c != 37u8) {
+      sb[t] = c
+      t = t +% 1u64
+      p = p +% 1u64
+    } else {
+      if (e -% p < 3u64) { return NONE }
+      val h1 = hexVal(s[p +% 1u64])
+      val h2 = hexVal(s[p +% 2u64])
+      if (h1 == NONE || h2 == NONE) { return NONE }
+      val b0 = (h1 << 4) | h2
+      p = p +% 3u64
+      if (b0 < 0x80u64) {
+        sb[t] = b0.truncU8()
+        t = t +% 1u64
+      } else {
+        // a multi-byte character: its lead, then that many "%xx" continuation bytes
+        val k = if (b0 >= 0xC2u64 && b0 <= 0xDFu64) { 1u64 } else if (b0 >= 0xE0u64 && b0 <= 0xEFu64) { 2u64 }
+                else if (b0 >= 0xF0u64 && b0 <= 0xF4u64) { 3u64 } else { 0u64 }
+        if (k == 0u64) { return NONE }
+        var cp = b0 & (0x3Fu64 >> k)
+        sb[t] = b0.truncU8()
+        for (j in 0u64 until k) {
+          if (e -% p < 3u64 || p >= e || s[p] != 37u8) { return NONE }
+          val x1 = hexVal(getb(s, p +% 1u64))
+          val x2 = hexVal(getb(s, p +% 2u64))
+          if (x1 == NONE || x2 == NONE) { return NONE }
+          val bj = (x1 << 4) | x2
+          if ((bj & 0xC0u64) != 0x80u64) { return NONE }
+          cp = (cp << 6) | (bj & 0x3Fu64)
+          setb(sb, t +% 1u64 +% j, bj.truncU8())
+          p = p +% 3u64
+        }
+        // overlong forms, surrogates and code points past U+10FFFF throw
+        if ((k == 2u64 && (cp < 0x800u64 || (cp >= 0xD800u64 && cp <= 0xDFFFu64)))
+            || (k == 3u64 && (cp < 0x10000u64 || cp > 0x10FFFFu64))) { return NONE }
+        t = t +% 1u64 +% k
+      }
+    }
+  }
+  t
+}
+
+// the code of the tag text sb[a, e)
+fun tagCode(sb: &Bytes, a: U64, e: U64): U64 {
+  if (e > sb.len || a > e) { return TAG_UNKNOWN }
+  val len = e -% a
+  if (len == 1u64 && sb[a] == 33u8) { return TAG_BANG }
+  if (len == 1u64 && sb[a] == 63u8) { return TAG_Q }
+  // "tag:yaml.org,2002:" (18 bytes)
+  if (len < 19u64) { return TAG_UNKNOWN }
+  if (sb.loadLe64(a) != 0x6c6d_6179_3a67_6174u64 || sb.loadLe64(a +% 8u64) != 0x3030_322c_6772_6f2eu64
+      || sb[a +% 16u64] != 50u8 || sb[a +% 17u64] != 58u8) { return TAG_UNKNOWN }
+  val p = a +% 18u64
+  val k = len -% 18u64
+  var w = 0u64
+  if (k <= 8u64) {
+    for (i in 0u64 until k) { w = w | (sb[p +% i].toU64() << (8u64 *% i)) }
+  } else {
+    return TAG_UNKNOWN
+  }
+  if (k == 3u64 && w == 0x727473u64) { return TAG_STR }
+  if (k == 3u64 && w == 0x746e69u64) { return TAG_INT }
+  if (k == 5u64 && w == 0x74616f6c66u64) { return TAG_FLOAT }
+  if (k == 4u64 && w == 0x6c6f6f62u64) { return TAG_BOOL }
+  if (k == 4u64 && w == 0x6c6c756eu64) { return TAG_NULL }
+  if (k == 3u64 && w == 0x70616du64) { return TAG_MAP }
+  if (k == 3u64 && w == 0x716573u64) { return TAG_SEQ }
+  if (k == 3u64 && w == 0x746573u64) { return TAG_SET }
+  if (k == 4u64 && w == 0x70616d6fu64) { return TAG_OMAP }
+  if (k == 5u64 && w == 0x7372696170u64) { return TAG_PAIRS }
+  if (k == 6u64 && w == 0x7972616e6962u64) { return TAG_BINARY }
+  if (k == 5u64 && w == 0x656772656du64) { return TAG_MERGE }
+  // "timestamp" has 9 letters
+  TAG_UNKNOWN
+}
+
+// "timestamp" needs 9 bytes: checked on its own
+fun isTimestampTag(sb: &Bytes, a: U64, e: U64): Bool {
+  if (e > sb.len || a > e || e -% a != 27u64) { return false }
+  if (sb.loadLe64(a) != 0x6c6d_6179_3a67_6174u64 || sb.loadLe64(a +% 8u64) != 0x3030_322c_6772_6f2eu64
+      || sb[a +% 16u64] != 50u8 || sb[a +% 17u64] != 58u8) { return false }
+  sb.loadLe64(a +% 18u64) == 0x6d61_7473_656d_6974u64 && sb[a +% 26u64] == 112u8
+}
+
+// the %TAG handle s[a, e) among the current document's directives: its prefix's span in
+// sb, or NONE
+fun tagPrefix(ws: &Slice<U64>, s: &Bytes, a: U64, e: U64): U64 {
+  val k = wget(ws, H_NTAGS)
+  if (e > s.len || a > e) { return NONE }
+  for (i in 0u64 until MAX_TAG_DIRECTIVES) {
+    if (i >= k) { break }
+    val h = wget(ws, TAG_BASE +% 2u64 *% i)
+    val ha = spanOff(h)
+    val hl = spanLen(h)
+    if (hl == e -% a && ha <= s.len && hl <= s.len -% ha) {
+      var same = true
+      for (j in 0u64 until hl) {
+        if (s[ha +% j] != s[a +% j]) { same = false; break }
+      }
+      if (same) { return wget(ws, TAG_BASE +% 2u64 *% i +% 1u64) }
+    }
+  }
+  NONE
+}
+
+// readTagProperty at the cursor (the caller saw "!"): (error or 0, tag code)
+fun readTag(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, n: U64, tag: U64): (U64, U64) {
+  if (tag != TAG_NONE) { return (E_TAG_DUP, tag) }
+  var pos = cpos(ws) +% 1u64
+  var ch = at(s, n, pos)
+  var verbatim = false
+  var named = false
+  // the handle: 1 "!", 2 "!!", 3 the named handle s[ha, he)
+  var hk = 1u64
+  var ha = 0u64
+  var he = 0u64
+  if (ch == 60u8) {
+    verbatim = true
+    pos = pos +% 1u64
+    ch = at(s, n, pos)
+  } else if (ch == 33u8) {
+    named = true
+    hk = 2u64
+    pos = pos +% 1u64
+    ch = at(s, n, pos)
+  }
+  var start = pos
+  var nameEnd = pos
+  if (verbatim) {
+    for (it in 0u64 until n +% 2u64) {
+      pos = pos +% 1u64
+      ch = at(s, n, pos)
+      if (ch == 0u8 || ch == 62u8) { break }
+    }
+    if (pos < n) {
+      nameEnd = pos
+      pos = pos +% 1u64
+      ch = at(s, n, pos)
+    } else {
+      setPos(ws, pos)
+    return (E_VERBATIM_END, tag)
+    }
+  } else {
+    for (it in 0u64 until n +% 2u64) {
+      if (ch == 0u8 || isWsEol(ch)) { break }
+      if (ch == 33u8) {
+        if (!named) {
+          ha = start -% 1u64
+          he = pos +% 1u64
+          if (!tagHandleOk(s, ha, he)) { setPos(ws, pos)
+    return (E_NAMED_HANDLE, tag) }
+          named = true
+          hk = 3u64
+          start = pos +% 1u64
+        } else {
+          setPos(ws, pos)
+    return (E_SUFFIX_BANG, tag)
+        }
+      }
+      pos = pos +% 1u64
+      ch = at(s, n, pos)
+    }
+    nameEnd = pos
+    if (nameEnd > s.len) { nameEnd = s.len }
+    if (start < nameEnd) {
+      for (i in start until nameEnd) {
+        if (isFlowInd(s[i])) { setPos(ws, pos)
+    return (E_SUFFIX_FLOW, tag) }
+      }
+    }
+  }
+  setPos(ws, pos)
+  if (nameEnd > s.len) { nameEnd = s.len }
+  if (start > nameEnd) { start = nameEnd }
+  if (start < nameEnd && !tagUriOk(s, start, nameEnd)) { return (E_TAG_CHARS, tag) }
+  // the whole tag, built in sb above its top (not kept)
+  val t0 = wget(ws, H_SBTOP)
+  var t = t0
+  if (!verbatim) {
+    if (hk == 3u64) {
+      val pre = tagPrefix(ws, s, ha, he)
+      if (pre == NONE) {
+        // decodeURIComponent runs first: a malformed name is that error
+        val d = uriDecode(sb, t0, s, start, nameEnd)
+        if (d == NONE) { return (E_TAG_URI, tag) }
+        return (E_TAG_UNDECLARED, tag)
+      }
+      val pa = spanOff(pre)
+      val pl = spanLen(pre)
+      if (t > sb.len || sb.len -% t < pl || pa > t || pl > t -% pa) { return (E_SB, tag) }
+      moveBytes(sb, t, pa, pl)
+      t = t +% pl
+    } else {
+      val pre = tagPrefix(ws, s, if (hk == 1u64) { start -% 1u64 } else { start -% 2u64 }, start)
+      if (pre != NONE) {
+        val pa = spanOff(pre)
+        val pl = spanLen(pre)
+        if (t > sb.len || sb.len -% t < pl || pa > t || pl > t -% pa) { return (E_SB, tag) }
+        moveBytes(sb, t, pa, pl)
+        t = t +% pl
+      } else if (hk == 1u64) {
+        if (t >= sb.len) { return (E_SB, tag) }
+        sb[t] = 33u8
+        t = t +% 1u64
+      } else {
+        if (t > sb.len || sb.len -% t < 18u64) { return (E_SB, tag) }
+        sb.storeLe64(t, 0x6c6d_6179_3a67_6174u64)
+        sb.storeLe64(t +% 8u64, 0x3030_322c_6772_6f2eu64)
+        sb[t +% 16u64] = 50u8
+        sb[t +% 17u64] = 58u8
+        t = t +% 18u64
+      }
+    }
+  }
+  val d = uriDecode(sb, t, s, start, nameEnd)
+  if (d == NONE) { return (E_TAG_URI, tag) }
+  if (d == NONE -% 1u64) { return (E_SB, tag) }
+  val code = if (isTimestampTag(sb, t0, d)) { TAG_TIMESTAMP } else { tagCode(sb, t0, d) }
+  (0u64, code)
+}
+
+// readAnchorProperty at the cursor (the caller saw "&"): (error or 0, the name's span)
+fun readAnchor(ws: &mut Slice<U64>, s: &Bytes, n: U64, anchor: U64): (U64, U64) {
+  if (anchor != NONE) { return (E_ANCHOR_DUP, anchor) }
+  val start = cpos(ws) +% 1u64
+  var pos = start
+  for (it in 0u64 until n +% 2u64) {
+    val ch = at(s, n, pos)
+    if (ch == 0u8 || isWsEol(ch) || isFlowInd(ch)) { break }
+    pos = pos +% 1u64
+  }
+  setPos(ws, pos)
+  if (pos == start) { return (E_ANCHOR_EMPTY, anchor) }
+  (0u64, span(start, pos -% start))
+}
+
+// an alias's name at the cursor (the caller saw "*"): (error or 0, its span); the cursor
+// moves past it
+fun aliasName(ws: &mut Slice<U64>, s: &Bytes, n: U64): (U64, U64) {
+  val start = cpos(ws) +% 1u64
+  var pos = start
+  for (it in 0u64 until n +% 2u64) {
+    val ch = at(s, n, pos)
+    if (ch == 0u8 || isWsEol(ch) || isFlowInd(ch)) { break }
+    pos = pos +% 1u64
+  }
+  setPos(ws, pos)
+  if (pos == start) { return (E_ALIAS_EMPTY, 0u64) }
+  (0u64, span(start, pos -% start))
+}
+
+// ---- hashing -----------------------------------------------------------------------------
+
+// a 64-bit hash of s[a, a + len) (8 bytes at a time)
+fun hashBytes(s: &Bytes, a: U64, len: U64): U64 {
+  if (a > s.len || len > s.len -% a) { return 0u64 }
+  var h = 0x9E37_79B9_7F4A_7C15u64 ^ len
+  var p = a
+  val e = a +% len
+  for (it in 0u64 until len / 8u64 +% 1u64) {
+    if (e -% p < 8u64) { break }
+    h = (h ^ s.loadLe64(p)) *% 0xBF58_476D_1CE4_E5B9u64
+    h = h ^ (h >> 31)
+    p = p +% 8u64
+  }
+  var w = 0u64
+  var sh = 0u64
+  for (k in 0u64 until 8u64) {
+    if (p >= e) { break }
+    w = w | (s[p].toU64() << (sh & 63u64))
+    sh = sh +% 8u64
+    p = p +% 1u64
+  }
+  h = (h ^ w) *% 0x94D0_49BB_1331_11EBu64
+  h ^ (h >> 29)
+}
+
+// do a[0, len) of x and b[0, len) of y hold the same bytes?
+fun sameBytes(x: &Bytes, a: U64, y: &Bytes, b: U64, len: U64): Bool {
+  if (a > x.len || len > x.len -% a || b > y.len || len > y.len -% b) { return false }
+  var i = 0u64
+  for (it in 0u64 until len / 8u64 +% 1u64) {
+    if (len -% i < 8u64) { break }
+    if (x.loadLe64(a +% i) != y.loadLe64(b +% i)) { return false }
+    i = i +% 8u64
+  }
+  for (k in 0u64 until 8u64) {
+    if (i >= len) { break }
+    if (x[a +% i] != y[b +% i]) { return false }
+    i = i +% 1u64
+  }
+  true
+}
+
+// ---- anchors -----------------------------------------------------------------------------
+//
+// An open-addressing table in the arena (H_ANCH, capacity H_ANCH_CAP, a power of two), 3
+// words a slot: [docId << 32 | low 32 bits of the hash (0: empty), name span, node]. The
+// document id keeps documents' anchors apart without clearing the table (js-yaml makes a
+// new anchorMap per document).
+
+fun anchorSlot(ws: &Slice<U64>, s: &Bytes, name: U64, doc: U64): (U64, U64) {
+  val cap = wget(ws, H_ANCH_CAP)
+  val base = wget(ws, H_ANCH)
+  val h = hashBytes(s, spanOff(name), spanLen(name))
+  val key = (doc << 32) | (h & 0xFFFF_FFFFu64)
+  if (cap == 0u64) { return (NONE, key) }
+  var i = h & (cap -% 1u64)
+  for (it in 0u64 until cap) {
+    val w = wget(ws, base +% 3u64 *% i)
+    if (w == 0u64) { return (base +% 3u64 *% i, key) }
+    if (w == key) {
+      val o = wget(ws, base +% 3u64 *% i +% 1u64)
+      if (spanLen(o) == spanLen(name) && sameBytes(s, spanOff(o), s, spanOff(name), spanLen(name))) {
+        return (base +% 3u64 *% i, key)
+      }
+    }
+    i = (i +% 1u64) & (cap -% 1u64)
+  }
+  (NONE, key)
+}
+
+// anchorMap[name] = node; false when the arena is full
+fun anchorSet(ws: &mut Slice<U64>, s: &Bytes, name: U64, node: U64): Bool {
+  val doc = wget(ws, H_DOCID)
+  val cap = wget(ws, H_ANCH_CAP)
+  if (2u64 *% (wget(ws, H_ANCH_N) +% 1u64) > cap) {
+    // grow: a table twice as large, holding this document's anchors
+    val ncap = if (cap < 32u64) { 64u64 } else { 2u64 *% cap }
+    val nb = alloc(ws, 3u64 *% ncap)
+    if (nb == 0u64) { return false }
+    for (i in 0u64 until 3u64 *% ncap) { wset(ws, nb +% i, 0u64) }
+    val ob = wget(ws, H_ANCH)
+    wset(ws, H_ANCH, nb)
+    wset(ws, H_ANCH_CAP, ncap)
+    wset(ws, H_ANCH_N, 0u64)
+    for (i in 0u64 until cap) {
+      val w = wget(ws, ob +% 3u64 *% i)
+      if (w != 0u64 && (w >> 32) == doc) {
+        val nm = wget(ws, ob +% 3u64 *% i +% 1u64)
+        val (slot, key) = anchorSlot(ws, s, nm, doc)
+        if (slot != NONE) {
+          wset(ws, slot, key)
+          wset(ws, slot +% 1u64, nm)
+          wset(ws, slot +% 2u64, wget(ws, ob +% 3u64 *% i +% 2u64))
+          wset(ws, H_ANCH_N, wget(ws, H_ANCH_N) +% 1u64)
+        }
+      }
+    }
+  }
+  val (slot, key) = anchorSlot(ws, s, name, doc)
+  if (slot == NONE) { return false }
+  if (wget(ws, slot) == 0u64) { wset(ws, H_ANCH_N, wget(ws, H_ANCH_N) +% 1u64) }
+  wset(ws, slot, key)
+  wset(ws, slot +% 1u64, name)
+  wset(ws, slot +% 2u64, node)
+  true
+}
+
+// anchorMap[name]: the node, or NONE when there is no such anchor
+fun anchorGet(ws: &Slice<U64>, s: &Bytes, name: U64): U64 {
+  val (slot, key) = anchorSlot(ws, s, name, wget(ws, H_DOCID))
+  if (slot == NONE || wget(ws, slot) == 0u64) { return NONE }
+  wget(ws, slot +% 2u64)
+}

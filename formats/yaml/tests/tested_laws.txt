@@ -1,0 +1,2 @@
+src/laws.clvr u53_bits tested, not proven: the law compares with the hardware integer-to-double conversion, which the kernel's bit-vector model does not have
+src/laws.clvr u53_bits_small tested, not proven: as u53_bits (small inputs, which random tests rarely reach)

@@ -1,0 +1,182 @@
+package yaml
+
+// Laws: what the word-level tricks and the packed encodings compute, proven by the Clever
+// kernel (`clever prove`, bit-blasting with the standard axioms only).
+
+// ---- results ---------------------------------------------------------------------------------
+
+// every error code (1 .. ERR_MAX - 1; they stop at 69) comes back from its result, and the
+// result is an error
+law err_roundtrip(c: U64): !(c >= 1u64 && c < ERR_MAX) || (isError(perr(c)) && errCode(perr(c)) == c)
+  proof by bv
+
+// no size below 2^63 is an error (sizes are below 2^32 here)
+law size_not_error(r: U64): r >= 0x8000_0000_0000_0000u64 || !isError(r)
+  proof by bv
+
+// ---- spans -----------------------------------------------------------------------------------
+
+// a span gives back its offset and length (both below 2^32: inputs are below 2^31 bytes)
+law span_roundtrip(off: U64, len: U64): off >= 0x1_0000_0000u64 || len >= 0x1_0000_0000u64
+  || (spanOff(span(off, len)) == off && spanLen(span(off, len)) == len)
+  proof by bv
+
+// ---- the JSON writer's 8-byte run test -------------------------------------------------------
+
+inline fun byteAt(w: U64, i: U64): U64 = (w >> (8u64 *% i)) & 255u64
+inline fun plainByte(b: U64): Bool = b >= 32u64 && b != 34u64 && b != 92u64 && b != 0xEDu64
+
+// escMask(w) == 0: every byte of w is copied as it is by JSON.stringify's rules here (no
+// control byte, quote, backslash, or 0xED, the lead of a UTF-8 surrogate's three bytes)
+law escape_mask_sound(w: U64): escMask(w) != 0u64
+  || (plainByte(byteAt(w, 0u64)) && plainByte(byteAt(w, 1u64)) && plainByte(byteAt(w, 2u64))
+      && plainByte(byteAt(w, 3u64)) && plainByte(byteAt(w, 4u64)) && plainByte(byteAt(w, 5u64))
+      && plainByte(byteAt(w, 6u64)) && plainByte(byteAt(w, 7u64)))
+  proof by bv
+
+// and the lowest byte that needs a look is flagged: the mask is not 0 when byte 0 does
+// (the scan then goes byte by byte, so false alarms above it only cost time)
+law escape_mask_byte0(w: U64): plainByte(byteAt(w, 0u64)) || escMask(w) != 0u64
+  proof by bv
+
+// ---- UTF-8 -----------------------------------------------------------------------------------
+
+// a surrogate pair joins to a code point past the BMP, inside Unicode
+inline fun joinPair(hi: U64, lo: U64): U64 = 0x10000u64 +% (((hi -% 0xD800u64) << 10) | (lo -% 0xDC00u64))
+law surrogate_join(hi: U64, lo: U64): !(hi >= 0xD800u64 && hi <= 0xDBFFu64 && lo >= 0xDC00u64 && lo <= 0xDFFFu64)
+  || (joinPair(hi, lo) >= 0x10000u64 && joinPair(hi, lo) <= 0x10FFFFu64)
+  proof by bv
+
+// ---- indentation and compose frames (machine.clvr) --------------------------------------------
+
+// fb at stack depth sp. Frame 1 starts at F_BASE; callCompose writes the next frame at f+FW.
+inline fun frameAt(sp: U64): U64 = F_BASE +% (sp -% 1u64) *% FW
+
+law indent_frame_bounds(sp: U64):
+  !(sp > 0u64 && sp <= MAX_FRAMES) ||
+    (frameAt(sp) >= F_BASE && frameAt(sp) +% S_INDENT < ARENA && frameAt(sp) +% FW <= ARENA)
+  proof by bv
+
+law compose_push_disjoint(sp: U64):
+  !(sp > 0u64 && sp < MAX_FRAMES) ||
+    (frameAt(sp +% 1u64) == frameAt(sp) +% FW && frameAt(sp +% 1u64) +% C_PARENT > frameAt(sp) +% C_BLOCKI
+      && frameAt(sp +% 1u64) +% C_FLAGS < ARENA)
+  proof by bv
+
+law compose_pop_resume(sp: U64):
+  !(sp > 1u64 && sp <= MAX_FRAMES) ||
+    (frameAt(sp) -% FW == frameAt(sp -% 1u64) && frameAt(sp) -% FW >= F_BASE && frameAt(sp) -% FW < frameAt(sp))
+  proof by bv
+
+// composeNode stores blockIndent = position - lineStart; the signed interpretation
+// is nonnegative even at the virtual newline. In block contexts flowIndent adds one.
+law indent_column_exact(start: U64, pos: U64):
+  !(start <= pos && pos <= MAX_LEN) ||
+    (pos -% start <= 0x7FFF_FFFFu64 && start +% (pos -% start) == pos)
+  proof by bv
+
+law indent_block_flow(parent: U64):
+  !(parent == NONE || parent <= MAX_LEN) ||
+    ((parent +% 1u64 == 0u64) == (parent == NONE) && parent +% 1u64 <= 0x8000_0000u64)
+  proof by bv
+
+// ---- quoted scalars (json.clvr, scalars.clvr) -----------------------------------------------
+
+// The low byte of the word cannot borrow from a preceding byte. In particular,
+// a quote or a backslash is never allowed into a verbatim run.
+law escape_first_flag(w: U64):
+  ((escMask(w) & 128u64) != 0u64) == !plainByte(w & 255u64)
+  proof by bv
+
+// A quote or backslash in any of the eight lanes must stop the fast scan.
+law escape_quote_lane(w: U64, lane: U64):
+  !(lane < 8u64 && (byteAt(w, lane) == 34u64 || byteAt(w, lane) == 92u64)) || byteAt(escMask(w), lane) == 128u64
+  proof by bv
+
+// A single quote doubled inside a single-quoted scalar contributes just the
+// second quote to [cs,ce). Both reads and the resumed cursor stay in range.
+law single_quote_pair(pos: U64, end: U64):
+  !(pos < end && end <= MAX_LEN && end -% pos >= 2u64) || {
+    val cs = pos +% 1u64
+    val ce = cs +% 1u64
+    val segment = span(cs, ce -% cs)
+    cs < end && ce <= end && spanOff(segment) == pos +% 1u64 && spanLen(segment) == 1u64
+  }
+  proof by bv
+
+// readDouble accumulates hex digits with a JS int32 shift and a 4-bit digit.
+law escape_hex_accumulate(h: U64, digit: U64):
+  digit >= 16u64 || {
+    val next = ((h << 4) & 0xFFFF_FFFFu64) +% digit
+    (next >> 4) == (h & 0x0FFF_FFFFu64) && (next & 15u64) == digit
+  }
+  proof by bv
+
+// sbUnit's WTF-8 encoding of a lone surrogate, decoded by putStr before putU.
+law escape_surrogate_roundtrip(u: U64):
+  !(u >= 0xD800u64 && u <= 0xDFFFu64) || {
+    val second = 0x80u64 | ((u >> 6) & 63u64)
+    val third = 0x80u64 | (u & 63u64)
+    (0xE0u64 | (u >> 12)) == 0xEDu64 && second >= 0xA0u64 && second <= 0xBFu64
+      && (0xD000u64 | ((second & 63u64) << 6) | (third & 63u64)) == u
+  }
+  proof by bv
+
+// ---- document-local anchors and alias expansion (props.clvr, json.clvr) ---------------------
+
+inline fun anchorKey(doc: U64, hash: U64): U64 = (doc << 32) | (hash & 0xFFFF_FFFFu64)
+
+law anchor_document_isolation(a: U32, b: U32, h: U64, k: U64):
+  a == b || anchorKey(a.toU64(), h) != anchorKey(b.toU64(), k)
+  proof by bv
+
+law anchor_probe_in_table(i: U64, cap: U64):
+  !(cap > 0u64 && cap <= 0x1_0000_0000u64) ||
+    3u64 *% ((i +% 1u64) & (cap -% 1u64)) +% 2u64 < 3u64 *% cap
+  proof by bv
+
+// Two words per collection. At the cap the emitter returns E_DEPTH before writing either.
+law alias_stack_fits(sp: U64):
+  sp >= ES_MAX || (ES_BASE +% 2u64 *% sp >= F_BASE && ES_BASE +% 2u64 *% sp +% 1u64 < ARENA
+    && sp +% 1u64 <= ES_MAX)
+  proof by bv
+
+// F_OPEN marks collections on the current path, without changing kind, count or other flags.
+law alias_cycle_mark(node: U64):
+  ((node | (F_OPEN << 4)) & ~(F_OPEN << 4)) == (node & ~(F_OPEN << 4))
+    && ((node | (F_OPEN << 4)) >> 8) == (node >> 8) && ((node | (F_OPEN << 4)) & 15u64) == (node & 15u64)
+  proof by bv
+
+law alias_default_limit(nodes: U32):
+  (16u64 *% nodes.toU64() +% 1048576u64 -% 1048576u64) >> 4 == nodes.toU64()
+    && 16u64 *% nodes.toU64() +% 1048576u64 > nodes.toU64()
+  proof by bv
+
+// ---- scanner windows -----------------------------------------------------------------------
+
+// putStr validates [a,a+len) by subtraction before looking for a fast run.
+law scan_span_fits(a: U64, len: U64, size: U64):
+  !(a <= size && len <= size -% a) || (a <= a +% len && a +% len <= size)
+  proof by bv
+
+law scan_word_fits(q: U64, end: U64, size: U64):
+  !(q <= end && end <= size && end -% q >= 8u64) ||
+    (q +% 7u64 < size && q +% 8u64 <= end && end -% (q +% 8u64) < end -% q)
+  proof by bv
+
+// docSep reads through p+3 via at(), including virtual newline / NUL bytes.
+law scan_separator_no_wrap(p: U64, len: U64):
+  !(len < MAX_LEN && p <= len +% 1u64) ||
+    (p +% 3u64 > p && p +% 3u64 < 0x1_0000_0000u64 && (p +% 3u64 < len) == (len -% p > 3u64 && p < len))
+  proof by bv
+
+// ---- integers to doubles ---------------------------------------------------------------------
+
+// u53Bits is the IEEE double of every integer below 2^53, and of 2^53 (the conversion the
+// direct wasm emitter lacks): checked against the hardware conversion. Tested, not proven:
+// the kernel has no integer-to-float conversion to check it against (tests/tested_laws.txt)
+law u53_bits(x: U64): u53Bits(x & 0x1F_FFFF_FFFF_FFFFu64) == (x & 0x1F_FFFF_FFFF_FFFFu64).toF64().toBits()
+  && u53Bits(0x20_0000_0000_0000u64) == 0x4340_0000_0000_0000u64
+
+// the same for small integers, where random tests rarely go
+law u53_bits_small(x: U64): u53Bits(x & 0xFFFFu64) == (x & 0xFFFFu64).toF64().toBits()

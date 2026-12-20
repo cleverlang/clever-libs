@@ -1,0 +1,30 @@
+package yamltest
+
+import yaml.*
+
+@limits(heap = 1024 MiB)
+
+// yj FILE (relative to CLEVER_ROOT): its YAML as JSON (indent 2) on stdout, through the
+// package's exports from Clever (the consumer's side of the C ABI the wasm wrapper uses)
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val name = args.bytes(0u64)
+  val sz = fs.size(name)
+  var src = Bytes.zeros(sz)
+  val h = fs.open(name, 0)
+  if (h == 0u64) { return 1u8 }
+  fs.read(h, src)
+  fs.close(h)
+  var ws = Buf<U64>.zeros(clever_yaml_ws_size(sz))
+  var sb = Bytes.zeros(clever_yaml_sb_size(sz))
+  var dst = Bytes.zeros(3u64 * sz + 64u64)
+  val r = clever_yaml_to_json(src, ws, sb, dst, 2u64, 0u64)
+  if (clever_yaml_is_error(r)) {
+    out.write(b"error ")
+    out.printU64(clever_yaml_error_code(r))
+    return 2u8
+  }
+  out.write(dst.sub(0u64, r))
+  out.println(b"")
+  0u8
+}

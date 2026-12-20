@@ -1,0 +1,221 @@
+package yaml
+
+
+// The reader's position lives in the workspace header (R_POS .. R_FT): the readers load it
+// into locals, and store it back where js-yaml's state would be seen (a return, an error).
+
+inline fun cpos(ws: &Slice<U64>): U64 = wget(ws, R_POS)
+inline fun cline(ws: &Slice<U64>): U64 = wget(ws, R_LINE)
+inline fun cls(ws: &Slice<U64>): U64 = wget(ws, R_LS)
+inline fun cli(ws: &Slice<U64>): I64 = wget(ws, R_LI).truncI64()
+inline fun cft(ws: &Slice<U64>): U64 = wget(ws, R_FT)
+inline fun setPos(ws: &mut Slice<U64>, p: U64) { wset(ws, R_POS, p) }
+
+inline fun setCur(ws: &mut Slice<U64>, pos: U64, line: U64, ls: U64, li: I64, ft: U64) {
+  wset(ws, R_POS, pos)
+  wset(ws, R_LINE, line)
+  wset(ws, R_LS, ls)
+  wset(ws, R_LI, li.truncU64())
+  wset(ws, R_FT, ft)
+}
+
+// readLineBreak at a line break (the caller checked it): past "\n", "\r" or "\r\n"
+fun lineBreak(ws: &mut Slice<U64>, s: &Bytes, n: U64) {
+  val pos = cpos(ws)
+  var p = pos +% 1u64
+  if (at(s, n, pos) == 13u8 && at(s, n, p) == 10u8) { p = p +% 1u64 }
+  wset(ws, R_POS, p)
+  wset(ws, R_LINE, cline(ws) +% 1u64)
+  wset(ws, R_LS, p)
+  wset(ws, R_FT, NONE)
+}
+
+// skipSeparationSpace: whitespace, comments (when `comments`) and line breaks, counting
+// the indentation of the last line; the number of line breaks
+fun skipSep(ws: &mut Slice<U64>, s: &Bytes, n: U64, comments: Bool): U64 {
+  var pos = cpos(ws)
+  var ch = at(s, n, pos)
+  // the common case: nothing to skip
+  if (!(ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 || (comments && ch == 35u8)) || pos >= n) { return 0u64 }
+  var line = cline(ws)
+  var ls = cls(ws)
+  var li = cli(ws)
+  var ft = cft(ws)
+  var breaks = 0u64
+  for (it in 0u64 until n +% 2u64) {
+    if (ch == 0u8 || pos >= n) { break }
+    for (k in 0u64 until n) {
+      if (!isWhite(ch)) { break }
+      if (ch == 9u8 && ft == NONE) { ft = pos }
+      pos = pos +% 1u64
+      ch = at(s, n, pos)
+    }
+    if (comments && ch == 35u8) {
+      for (k in 0u64 until n) {
+        pos = pos +% 1u64
+        ch = at(s, n, pos)
+        if (ch == 10u8 || ch == 13u8 || ch == 0u8) { break }
+      }
+    }
+    if (isEol(ch)) {
+      val p1 = pos +% 1u64
+      pos = if (ch == 13u8 && at(s, n, p1) == 10u8) { p1 +% 1u64 } else { p1 }
+      line = line +% 1u64
+      ls = pos
+      ft = NONE
+      ch = at(s, n, pos)
+      breaks = breaks +% 1u64
+      li = 0i64
+      for (k in 0u64 until n) {
+        if (ch != 32u8) { break }
+        li = li +% 1i64
+        pos = pos +% 1u64
+        ch = at(s, n, pos)
+      }
+    } else {
+      break
+    }
+  }
+  setCur(ws, pos, line, ls, li, ft)
+  breaks
+}
+
+// testDocumentSeparator: "---" or "..." at p followed by whitespace, a line break or the end
+inline fun docSep(s: &Bytes, n: U64, p: U64): Bool {
+  val ch = at(s, n, p)
+  if ((ch == 45u8 || ch == 46u8) && at(s, n, p +% 1u64) == ch && at(s, n, p +% 2u64) == ch) {
+    val c3 = at(s, n, p +% 3u64)
+    return c3 == 0u8 || isWsEol(c3)
+  }
+  false
+}
+
+// ---- the string builder ------------------------------------------------------------------
+//
+// A scalar's text, as js-yaml's state.result: while it is one segment of the input it stays
+// that span (SB_SEG, NONE when empty or when the text is in sb); from the first fold, escape
+// or second segment on it is copied to sb at [SB_T0, SB_T). SB_T = NONE: sb is full.
+
+inline fun sbNew(ws: &mut Slice<U64>, top: U64) {
+  wset(ws, SB_SEG, NONE)
+  wset(ws, SB_T0, top)
+  wset(ws, SB_T, top)
+  wset(ws, SB_ARENA, 0u64)
+}
+
+inline fun sbFull(ws: &Slice<U64>): Bool = wget(ws, SB_T) == NONE
+
+// move a pending input segment to sb: SB_T after it (NONE: sb is full)
+fun sbFlush(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes): U64 {
+  val seg = wget(ws, SB_SEG)
+  val t = wget(ws, SB_T)
+  wset(ws, SB_ARENA, 1u64)
+  if (seg == NONE || t == NONE) { return t }
+  val len = spanLen(seg)
+  wset(ws, SB_SEG, NONE)
+  if (t > sb.len || sb.len -% t < len) {
+    wset(ws, SB_T, NONE)
+    return NONE
+  }
+  copyBytes(sb, t, s, spanOff(seg), len)
+  wset(ws, SB_T, t +% len)
+  t +% len
+}
+
+// captureSegment's append of the input's [a, e)
+fun sbSeg(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, a: U64, e: U64) {
+  if (a >= e) { return }
+  if (wget(ws, SB_ARENA) == 0u64 && wget(ws, SB_SEG) == NONE) {
+    wset(ws, SB_SEG, span(a, e -% a))
+    return
+  }
+  val t = sbFlush(ws, sb, s)
+  val len = e -% a
+  if (t == NONE || t > sb.len || sb.len -% t < len) {
+    wset(ws, SB_T, NONE)
+    return
+  }
+  copyBytes(sb, t, s, a, len)
+  wset(ws, SB_T, t +% len)
+}
+
+// k copies of byte c
+fun sbRep(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, c: U8, k: U64) {
+  if (k == 0u64) { return }
+  val t = sbFlush(ws, sb, s)
+  if (t == NONE || t > sb.len || sb.len -% t < k) {
+    wset(ws, SB_T, NONE)
+    return
+  }
+  for (i in 0u64 until k) { sb[t +% i] = c }
+  wset(ws, SB_T, t +% k)
+}
+
+// one UTF-16 code unit (an escape's), as WTF-8; a low surrogate right after a high one
+// joins it into one 4-byte character, as the two units form one in a JS string
+fun sbUnit(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, u: U64) {
+  val t = sbFlush(ws, sb, s)
+  if (t == NONE || t > sb.len || sb.len -% t < 4u64) {
+    wset(ws, SB_T, NONE)
+    return
+  }
+  if (u < 0x80u64) {
+    sb[t] = u.truncU8()
+    wset(ws, SB_T, t +% 1u64)
+    return
+  }
+  if (u < 0x800u64) {
+    sb[t] = (0xC0u64 | (u >> 6)).truncU8()
+    sb[t +% 1u64] = (0x80u64 | (u & 63u64)).truncU8()
+    wset(ws, SB_T, t +% 2u64)
+    return
+  }
+  if (u >= 0xDC00u64 && u <= 0xDFFFu64 && t >= wget(ws, SB_T0) +% 3u64 && t >= 3u64) {
+    val b0 = sb[t -% 3u64]
+    val b1 = sb[t -% 2u64]
+    if (b0 == 0xEDu8 && b1 >= 0xA0u8 && b1 <= 0xAFu8) {
+      val hi = 0xD000u64 | ((b1 & 63u8).toU64() << 6) | (sb[t -% 1u64] & 63u8).toU64()
+      val cp = 0x10000u64 +% ((hi -% 0xD800u64) << 10) +% (u -% 0xDC00u64)
+      sb[t -% 3u64] = (0xF0u64 | (cp >> 18)).truncU8()
+      sb[t -% 2u64] = (0x80u64 | ((cp >> 12) & 63u64)).truncU8()
+      sb[t -% 1u64] = (0x80u64 | ((cp >> 6) & 63u64)).truncU8()
+      sb[t] = (0x80u64 | (cp & 63u64)).truncU8()
+      wset(ws, SB_T, t +% 1u64)
+      return
+    }
+  }
+  sb[t] = (0xE0u64 | (u >> 12)).truncU8()
+  sb[t +% 1u64] = (0x80u64 | ((u >> 6) & 63u64)).truncU8()
+  sb[t +% 2u64] = (0x80u64 | (u & 63u64)).truncU8()
+  wset(ws, SB_T, t +% 3u64)
+}
+
+// a code point as JS's charFromCodepoint makes it: one unit below 0x10000 (ToUint16 of it),
+// else the two units of the surrogate formula (each ToUint16, as String.fromCharCode does)
+fun sbCodepoint(ws: &mut Slice<U64>, sb: &mut Bytes, s: &Bytes, c: U64) {
+  if (c <= 0xFFFFu64) {
+    sbUnit(ws, sb, s, c)
+  } else if (c > 0xFFFF_FFFFu64) {
+    sbUnit(ws, sb, s, c & 0xFFFFu64)
+  } else {
+    val v = c -% 0x10000u64
+    sbUnit(ws, sb, s, ((v >> 10) +% 0xD800u64) & 0xFFFFu64)
+    sbUnit(ws, sb, s, ((v & 0x3FFu64) +% 0xDC00u64) & 0xFFFFu64)
+  }
+}
+
+// the builder's string: (the K_STR's flags, length, offset)
+inline fun sbDone(ws: &Slice<U64>): (U64, U64, U64) {
+  val seg = wget(ws, SB_SEG)
+  val t0 = wget(ws, SB_T0)
+  if (wget(ws, SB_ARENA) == 0u64) {
+    if (seg == NONE) { return (0u64, 0u64, t0) }
+    return (F_SRC, spanLen(seg), spanOff(seg))
+  }
+  (0u64, wget(ws, SB_T) -% t0, t0)
+}
+
+inline fun sbEmpty(ws: &Slice<U64>): Bool {
+  if (wget(ws, SB_ARENA) == 0u64) { return wget(ws, SB_SEG) == NONE }
+  wget(ws, SB_T) == wget(ws, SB_T0)
+}

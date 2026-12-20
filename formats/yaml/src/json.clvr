@@ -1,0 +1,279 @@
+package yaml
+
+
+// The tree as JSON.stringify(value, null, indent) writes it: keys in the order the maps
+// hold (already JS order), numbers by Number::toString (non-finite ones as null), dates as
+// toISOString (null when invalid), a Uint8Array as {"0": .., ..}, strings with `"`, `\`
+// and the C0 controls escaped (\b \f \n \r \t, else \u00xx) and lone surrogates as \udxxx.
+//
+// Aliases make the tree a DAG: it is written expanded, with a cycle check (F_OPEN on the
+// path: JSON.stringify's TypeError) and a bound on the nodes written (billion laughs).
+// The output is counted on past the end of `out`: E_OUT then leaves the size needed in
+// the header (H_NEED), for one more call with a buffer that large.
+
+// the emitter's stack, in the parser's frame region: [node, cursor] per open collection
+const ES_BASE: U64 = 128u64
+const ES_MAX: U64 = 31000u64
+
+inline fun putc(out: &mut Bytes, o: U64, c: U8): U64 {
+  if (o < out.len) { out[o] = c }
+  o +% 1u64
+}
+
+fun putIndent(out: &mut Bytes, o0: U64, indent: U64, depth: U64): U64 {
+  val k = indent *% depth
+  if (o0 < out.len && out.len -% o0 > k +% 8u64 && k < 0x1_0000_0000u64) {
+    out[o0] = 10u8
+    val o = o0 +% 1u64
+    // spaces 8 at a time (the last store may run past the indentation, inside out)
+    var i = 0u64
+    for (it in 0u64 until k / 8u64 +% 1u64) {
+      if (i >= k) { break }
+      val q = o +% i
+      if (q < out.len && out.len - q >= 8u64) { out.storeLe64(q, 0x2020_2020_2020_2020u64) }
+      i = i +% 8u64
+    }
+    return o +% k
+  }
+  val o = putc(out, o0, 10u8)
+  if (o <= out.len && k <= out.len -% o) {
+    for (i in 0u64 until k) { out[o +% i] = 32u8 }
+  }
+  o +% k
+}
+
+const HEX: Array<U8, 16> = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+
+// "\u00xx" for byte c / "\udxxx" for unit u
+fun putU(out: &mut Bytes, o: U64, u: U64): U64 {
+  var p = putc(out, o, 92u8)
+  p = putc(out, p, 117u8)
+  p = putc(out, p, HEX[(u >> 12) & 15u64])
+  p = putc(out, p, HEX[(u >> 8) & 15u64])
+  p = putc(out, p, HEX[(u >> 4) & 15u64])
+  putc(out, p, HEX[u & 15u64])
+}
+
+// the JSON string of x[a, a + len) (WTF-8) at out[o ..): the end
+// 0 when none of the 8 bytes of w (little-endian) needs an escape or a look of its own:
+// not < 0x20, '"', '\' or 0xED (law escape_mask_sound, src/laws.clvr)
+inline fun escMask(w: U64): U64 {
+  val ctl = (w -% 0x2020_2020_2020_2020u64) & ~w
+  val qu = w ^ 0x2222_2222_2222_2222u64
+  val bs = w ^ 0x5C5C_5C5C_5C5C_5C5Cu64
+  val ed = w ^ 0xEDED_EDED_EDED_EDEDu64
+  val z = ((qu -% 0x0101_0101_0101_0101u64) & ~qu) | ((bs -% 0x0101_0101_0101_0101u64) & ~bs)
+    | ((ed -% 0x0101_0101_0101_0101u64) & ~ed)
+  (ctl | z) & 0x8080_8080_8080_8080u64
+}
+
+fun putStr(out: &mut Bytes, o0: U64, x: &Bytes, a: U64, len: U64): U64 {
+  var o = putc(out, o0, 34u8)
+  if (a > x.len || len > x.len -% a) { return putc(out, o, 34u8) }
+  val e = a +% len
+  var p = a
+  for (it in 0u64 until len +% 1u64) {
+    if (p >= e) { break }
+    // a run of bytes that need no escape, 8 at a time: not < 0x20, '"', '\' or 0xED
+    var q = p
+    for (k in 0u64 until len) {
+      if (e -% q < 8u64 || q >= x.len || x.len - q < 8u64) { break }
+      if (escMask(x.loadLe64(q)) != 0u64) { break }
+      q = q +% 8u64
+    }
+    for (k in 0u64 until 8u64) {
+      if (q >= e) { break }
+      val c = x[q]
+      if (c < 32u8 || c == 34u8 || c == 92u8 || c == 0xEDu8) { break }
+      q = q +% 1u64
+    }
+    if (q > p) {
+      val n = q -% p
+      if (o <= out.len && n <= out.len -% o) { copyBytes(out, o, x, p, n) }
+      o = o +% n
+      p = q
+    } else {
+      val c = x[p]
+      if (c == 34u8 || c == 92u8) {
+        o = putc(out, o, 92u8)
+        o = putc(out, o, c)
+        p = p +% 1u64
+      } else if (c < 32u8) {
+        val sh = if (c == 8u8) { 98u8 } else if (c == 9u8) { 116u8 } else if (c == 10u8) { 110u8 }
+                 else if (c == 12u8) { 102u8 } else if (c == 13u8) { 114u8 } else { 0u8 }
+        if (sh != 0u8) {
+          o = putc(out, o, 92u8)
+          o = putc(out, o, sh)
+        } else {
+          o = putU(out, o, c.toU64())
+        }
+        p = p +% 1u64
+      } else {
+        // 0xED: a surrogate (lone in WTF-8) when the next byte is 0xA0 .. 0xBF
+        if (e -% p >= 3u64 && x[p +% 1u64] >= 0xA0u8) {
+          val u = 0xD000u64 | ((x[p +% 1u64] & 63u8).toU64() << 6) | (x[p +% 2u64] & 63u8).toU64()
+          o = putU(out, o, u)
+          p = p +% 3u64
+        } else {
+          o = putc(out, o, c)
+          p = p +% 1u64
+        }
+      }
+    }
+  }
+  putc(out, o, 34u8)
+}
+
+// a K_STR's JSON string
+fun putStrNode(ws: &Slice<U64>, s: &Bytes, sb: &Bytes, out: &mut Bytes, o: U64, k: U64): U64 {
+  val (src, off, len) = strRef(ws, k)
+  if (src) { putStr(out, o, s, off, len) } else { putStr(out, o, sb, off, len) }
+}
+
+// Number::toString of bits (finite), through sb's scratch when out has no room for 32
+fun putNum(out: &mut Bytes, o: U64, sb: &mut Bytes, t: U64, bits: U64): U64 {
+  if (o <= out.len && out.len -% o >= 32u64) { return o +% jsNum(out, o, bits) }
+  val k = jsNum(sb, t, bits)
+  for (i in 0u64 until k) { if (o +% i < out.len && t +% i < sb.len) { out[o +% i] = sb[t +% i] } }
+  o +% k
+}
+
+fun putLitOut(out: &mut Bytes, o: U64, which: U64): U64 {
+  val len = if (which == 2u64) { 5u64 } else { 4u64 }
+  if (o < out.len && out.len -% o >= 8u64) {
+    // "null", "true", "fals" + "e"
+    out.storeLe32(o, if (which == 0u64) { 0x6c6c_756eu32 } else if (which == 1u64) { 0x6575_7274u32 } else { 0x736c_6166u32 })
+    out[o +% 4u64] = 101u8
+    return o +% len
+  }
+  val r = putTab(out, o, if (which == 0u64) { 66u64 } else if (which == 1u64) { 70u64 } else { 74u64 }, len)
+  if (r == NONE) { o +% len } else { r }
+}
+
+// a scalar value (anything but K_SEQ, K_MAP, K_BIN): the end
+fun putScalar(ws: &Slice<U64>, s: &Bytes, sb: &mut Bytes, out: &mut Bytes, o: U64, v: U64): U64 {
+  val t = wget(ws, H_SBTOP)
+  if (v == 0u64) { return putLitOut(out, o, 0u64) }
+  val k = nkind(ws, v)
+  if (k == K_BOOL) { return putLitOut(out, o, if (na(ws, v) != 0u64) { 1u64 } else { 2u64 }) }
+  if (k == K_NUM) {
+    val b = nb(ws, v)
+    if ((b & 0x7FF0_0000_0000_0000u64) == 0x7FF0_0000_0000_0000u64) { return putLitOut(out, o, 0u64) }
+    return putNum(out, o, sb, t, b)
+  }
+  if (k == K_STR) { return putStrNode(ws, s, sb, out, o, v) }
+  if (k == K_DATE) {
+    val (ok, ms) = dateMs(nb(ws, v))
+    if (!ok) { return putLitOut(out, o, 0u64) }
+    if (t > sb.len || sb.len -% t < 40u64) { return o }
+    val e = dateIso(sb, t, ms)
+    var p = putc(out, o, 34u8)
+    for (i in t until e) {
+      if (p < out.len && i < sb.len) { out[p] = sb[i] }
+      p = p +% 1u64
+    }
+    return putc(out, p, 34u8)
+  }
+  o
+}
+
+// JSON.stringify(root, null, indent): the length written, or an error; `limit` bounds the
+// values written (0: 16 per node made plus 2^20)
+fun emitJson(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, out: &mut Bytes, root: U64, indent: U64, limit0: U64): U64 {
+  val limit = if (limit0 != 0u64) { limit0 } else { 16u64 *% wget(ws, H_NODES) +% 1048576u64 }
+  var o = 0u64
+  var sp = 0u64
+  var count = 0u64
+  var v = root
+  // `v`: the value to write next (NONE: none, close or continue the top collection)
+  for (it in 0u64 until 0xFFFF_FFFF_FFFFu64) {
+    if (v != NONE) {
+      count = count +% 1u64
+      if (count > limit) { return perr(E_EXPANSION) }
+      val k = nkind(ws, v)
+      if (v != 0u64 && (k == K_SEQ || k == K_MAP || k == K_BIN)) {
+        val cnt = na(ws, v)
+        val open = if (k == K_SEQ) { 91u8 } else { 123u8 }
+        if (cnt == 0u64) {
+          o = putc(out, o, open)
+          o = putc(out, o, open +% 2u8)
+          v = NONE
+        } else {
+          if (k != K_BIN && (nflags(ws, v) & F_OPEN) != 0u64) { return perr(E_CIRCULAR) }
+          if (sp >= ES_MAX) { return perr(E_DEPTH) }
+          if (k != K_BIN) { wset(ws, v, wget(ws, v) | (F_OPEN << 4)) }
+          o = putc(out, o, open)
+          // the cursor: the first cell / entry, or for a K_BIN the index 0 (tagged)
+          val c0 = if (k == K_BIN) { 0u64 } else { nb(ws, v) }
+          wset(ws, ES_BASE +% 2u64 *% sp, v)
+          wset(ws, ES_BASE +% 2u64 *% sp +% 1u64, c0)
+          sp = sp +% 1u64
+          v = NONE
+          // the first element
+          if (indent > 0u64) { o = putIndent(out, o, indent, sp) }
+          val (o2, v2) = nextItem(ws, s, sb, out, o, sp, indent, true)
+          o = o2
+          v = v2
+        }
+      } else {
+        o = putScalar(ws, s, sb, out, o, v)
+        v = NONE
+      }
+    } else {
+      if (sp == 0u64) { break }
+      // after an element of the top collection: the next one, or its close
+      val top = wget(ws, ES_BASE +% 2u64 *% (sp -% 1u64))
+      val cur = wget(ws, ES_BASE +% 2u64 *% (sp -% 1u64) +% 1u64)
+      val k = nkind(ws, top)
+      val more = if (k == K_BIN) { cur < na(ws, top) } else { cur != 0u64 }
+      if (!more) {
+        if (k != K_BIN) { wset(ws, top, wget(ws, top) & ~(F_OPEN << 4)) }
+        sp = sp -% 1u64
+        if (indent > 0u64) { o = putIndent(out, o, indent, sp) }
+        o = putc(out, o, if (k == K_SEQ) { 93u8 } else { 125u8 })
+      } else {
+        o = putc(out, o, 44u8)
+        if (indent > 0u64) { o = putIndent(out, o, indent, sp) }
+        val (o2, v2) = nextItem(ws, s, sb, out, o, sp, indent, false)
+        o = o2
+        v = v2
+      }
+    }
+  }
+  o
+}
+
+// the next element of the top collection (its cursor is not at the end): writes a map's
+// key, advances the cursor; (the end, the value to write)
+fun nextItem(ws: &mut Slice<U64>, s: &Bytes, sb: &mut Bytes, out: &mut Bytes, o0: U64, sp: U64, indent: U64, first: Bool): (U64, U64) {
+  val slot = ES_BASE +% 2u64 *% (sp -% 1u64)
+  val top = wget(ws, slot)
+  val cur = wget(ws, slot +% 1u64)
+  val k = nkind(ws, top)
+  var o = o0
+  if (k == K_SEQ) {
+    wset(ws, slot +% 1u64, wget(ws, cur +% 1u64))
+    return (o, wget(ws, cur))
+  }
+  if (k == K_MAP) {
+    o = putStrNode(ws, s, sb, out, o, wget(ws, cur +% 2u64))
+    o = putc(out, o, 58u8)
+    if (indent > 0u64) { o = putc(out, o, 32u8) }
+    wset(ws, slot +% 1u64, wget(ws, cur +% 1u64) & 0x7FFF_FFFF_FFFF_FFFFu64)
+    return (o, wget(ws, cur))
+  }
+  // K_BIN: "i": byte
+  val off = nb(ws, top)
+  o = putc(out, o, 34u8)
+  val nd = digitCount(cur)
+  if (o <= out.len && out.len -% o >= 24u64) { putDigits(out, o, cur, nd) }
+  o = putc(out, o +% nd, 34u8)
+  o = putc(out, o, 58u8)
+  if (indent > 0u64) { o = putc(out, o, 32u8) }
+  val byte = if (off +% cur < sb.len) { sb[off +% cur] } else { 0u8 }
+  val bd = digitCount(byte.toU64())
+  if (o <= out.len && out.len -% o >= 24u64) { putDigits(out, o, byte.toU64(), bd) }
+  o = o +% bd
+  wset(ws, slot +% 1u64, cur +% 1u64)
+  (o, NONE)
+}

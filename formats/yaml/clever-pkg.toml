@@ -1,0 +1,5 @@
+[registry]
+name = "yaml"
+version = "0.1.0"
+description = "YAML 1.2 to JSON and JSON to YAML in pure CleverLang, with js-yaml 4.1.0's results: no allocation, no traps, every export @noabort(strict)"
+keywords = ["yaml", "json", "parser", "serialization", "js-yaml"]
