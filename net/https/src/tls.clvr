@@ -179,7 +179,7 @@ fun Tls.send(&mut this, net: &mut Net, msg: &Bytes): Bool {
   var wk = this.wk.share()
   var out = this.out.share()
   this = this.copy(st = Bytes(), wk = Bytes(), out = Bytes())
-  val ks = this.ks
+  var ks = this.ks
   var put = 0u64
   var why = ""
   for (k in 0u64 until msg.len + 1u64) {
@@ -190,7 +190,7 @@ fun Tls.send(&mut this, net: &mut Net, msg: &Bytes): Bool {
     if (!drain(net, this.h, st, wk, out)) { why = "the connection failed while sending"; break }
   }
   val good = why.utf8.len == 0u64
-  this = this.copy(st = st, wk = wk, out = out, err = why)
+  this = this.copy(st = st, wk = wk, ks = ks, out = out, err = why)
   good
 }
 
