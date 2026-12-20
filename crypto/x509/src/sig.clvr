@@ -1,0 +1,277 @@
+package x509
+
+// Algorithm identifiers, public keys and signature verification (docs/DESIGN.md §6).
+// Algorithms are recognised by the exact DER of their AlgorithmIdentifier's content, as
+// rustls-webpki and rustls-pki-types do: one encoding per algorithm, parameters included
+// (NULL for RSA PKCS#1, the full parameter block for PSS, absent for ECDSA, EdDSA, ML-DSA).
+
+// key algorithms (the SPKI)
+const KEY_NONE: U64 = 0u64        // not recognised
+const KEY_ED25519: U64 = 1u64
+const KEY_P256: U64 = 2u64
+const KEY_RSA: U64 = 3u64
+const KEY_MLDSA44: U64 = 4u64
+const KEY_MLDSA65: U64 = 5u64
+const KEY_MLDSA87: U64 = 6u64
+const KEY_P384: U64 = 7u64
+const KEY_P521: U64 = 8u64        // recognised, not supported
+
+// signature algorithms
+const SIG_NONE: U64 = 0u64
+const SIG_ED25519: U64 = 1u64
+const SIG_ECDSA_SHA256: U64 = 2u64
+const SIG_ECDSA_SHA384: U64 = 3u64
+const SIG_RSA_PKCS1_SHA256: U64 = 4u64
+const SIG_RSA_PKCS1_SHA384: U64 = 5u64
+const SIG_RSA_PKCS1_SHA512: U64 = 6u64
+const SIG_RSA_PSS_SHA256: U64 = 7u64
+const SIG_RSA_PSS_SHA384: U64 = 8u64
+const SIG_RSA_PSS_SHA512: U64 = 9u64
+const SIG_MLDSA44: U64 = 10u64
+const SIG_MLDSA65: U64 = 11u64
+const SIG_MLDSA87: U64 = 12u64
+const SIG_ECDSA_SHA512: U64 = 13u64
+
+// verification results
+const SV_OK: U64 = 0u64
+const SV_BAD: U64 = 1u64          // the signature does not verify
+const SV_UNSUPPORTED: U64 = 2u64  // the algorithm or key is not one this verifier supports
+const SV_MISMATCH: U64 = 3u64     // the key cannot make this kind of signature
+const SV_DEFER: U64 = 4u64        // ML-DSA: well-formed, left to the caller (§6.4)
+
+private const A_ED25519: Array<U8, 5> = [0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8]
+private const A_ECDSA_SHA256: Array<U8, 10> = [0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x04u8, 0x03u8, 0x02u8]
+private const A_ECDSA_SHA384: Array<U8, 10> = [0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x04u8, 0x03u8, 0x03u8]
+private const A_ECDSA_SHA512: Array<U8, 10> = [0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x04u8, 0x03u8, 0x04u8]
+private const A_RSA_SHA256: Array<U8, 13> = [0x06u8, 0x09u8, 0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x0bu8, 0x05u8, 0x00u8]
+private const A_RSA_SHA384: Array<U8, 13> = [0x06u8, 0x09u8, 0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x0cu8, 0x05u8, 0x00u8]
+private const A_RSA_SHA512: Array<U8, 13> = [0x06u8, 0x09u8, 0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x0du8, 0x05u8, 0x00u8]
+// RSASSA-PSS: the hash at octets 30 and 60 (01 SHA-256, 02 SHA-384, 03 SHA-512), the
+// salt length (20, 30, 40 hex: the hash length) last; everything else is common
+private const A_RSA_PSS: Array<U8, 65> = [0x06u8, 0x09u8, 0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8,
+  0x0au8, 0x30u8, 0x34u8, 0xa0u8, 0x0fu8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8,
+  0x03u8, 0x04u8, 0x02u8, 0x01u8, 0x05u8, 0x00u8, 0xa1u8, 0x1cu8, 0x30u8, 0x1au8, 0x06u8, 0x09u8, 0x2au8, 0x86u8,
+  0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x08u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8,
+  0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x01u8, 0x05u8, 0x00u8, 0xa2u8, 0x03u8, 0x02u8, 0x01u8, 0x20u8]
+// ML-DSA-44/65/87: the last octet 11, 12, 13
+private const A_MLDSA: Array<U8, 11> = [0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x03u8, 0x11u8]
+// SPKI algorithms
+private const A_EC_P256: Array<U8, 19> = [0x06u8, 0x07u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8,
+  0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8]
+private const A_EC_P384: Array<U8, 16> = [0x06u8, 0x07u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8,
+  0x06u8, 0x05u8, 0x2bu8, 0x81u8, 0x04u8, 0x00u8, 0x22u8]
+private const A_EC_P521: Array<U8, 16> = [0x06u8, 0x07u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8,
+  0x06u8, 0x05u8, 0x2bu8, 0x81u8, 0x04u8, 0x00u8, 0x23u8]
+private const A_RSA_ENC: Array<U8, 13> = [0x06u8, 0x09u8, 0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x01u8, 0x05u8, 0x00u8]
+
+// b[p, p + n) == c
+fun eqConst(b: &Bytes, p: U64, n: U64, c: &Bytes): Bool = n == c.len && bytesEq(b, p, c, 0u64, n)
+
+// b[p, p + n) is the PSS identifier for hash octet hv (1, 2, 3)
+private fun isPss(b: &Bytes, p: U64, n: U64, hv: U64): Bool {
+  if (n != 65u64 || p > b.len || 65u64 > b.len - p) { return false }
+  for (i in 0u64 until 65u64) {
+    val want = if (i == 27u64 || i == 57u64) { hv } else if (i == 64u64) { 0x10u64 *% (hv +% 1u64) } else { A_RSA_PSS[i].toU64() }
+    if (b[p +% i].toU64() != want) { return false }
+  }
+  true
+}
+
+// b[p, p + n) is the ML-DSA identifier with last octet `last`
+private fun isMldsa(b: &Bytes, p: U64, n: U64, last: U64): Bool =
+  n == 11u64 && bytesEq(b, p, A_MLDSA, 0u64, 10u64) && rd8(b, p +% 10u64) == last
+
+// sha*WithRSAEncryption with its parameters absent (RFC 4055 §5: NULL, and "implementations
+// MUST accept the parameters being absent as well as present"): the OID alone, last octet
+// `last`
+private fun rsaAbsent(b: &Bytes, p: U64, n: U64, last: U64): Bool =
+  n == 11u64 && bytesEq(b, p, A_RSA_SHA256, 0u64, 10u64) && rd8(b, p +% 10u64) == last
+
+// The signature algorithm whose AlgorithmIdentifier content is b[p, p + n)
+fun sigAlgOf(b: &Bytes, p: U64, n: U64): U64 =
+  if (eqConst(b, p, n, A_ED25519)) { SIG_ED25519 }
+  else if (eqConst(b, p, n, A_ECDSA_SHA256)) { SIG_ECDSA_SHA256 }
+  else if (eqConst(b, p, n, A_ECDSA_SHA384)) { SIG_ECDSA_SHA384 }
+  else if (eqConst(b, p, n, A_RSA_SHA256) || rsaAbsent(b, p, n, 0x0bu64)) { SIG_RSA_PKCS1_SHA256 }
+  else if (eqConst(b, p, n, A_RSA_SHA384) || rsaAbsent(b, p, n, 0x0cu64)) { SIG_RSA_PKCS1_SHA384 }
+  else if (eqConst(b, p, n, A_RSA_SHA512) || rsaAbsent(b, p, n, 0x0du64)) { SIG_RSA_PKCS1_SHA512 }
+  else if (isPss(b, p, n, 1u64)) { SIG_RSA_PSS_SHA256 }
+  else if (isPss(b, p, n, 2u64)) { SIG_RSA_PSS_SHA384 }
+  else if (isPss(b, p, n, 3u64)) { SIG_RSA_PSS_SHA512 }
+  else if (isMldsa(b, p, n, 0x11u64)) { SIG_MLDSA44 }
+  else if (isMldsa(b, p, n, 0x12u64)) { SIG_MLDSA65 }
+  else if (isMldsa(b, p, n, 0x13u64)) { SIG_MLDSA87 }
+  else if (eqConst(b, p, n, A_ECDSA_SHA512)) { SIG_ECDSA_SHA512 }
+  else { SIG_NONE }
+
+// A recognised public key: its algorithm, where its key material is (Ed25519: 32 octets;
+// P-256: 65 octets 04 x y; RSA: the modulus's significant octets; ML-DSA: the encoded
+// key) and, for RSA, the exponent
+data Key(val alg: U64, val at: U64, val len: U64, val e: U64)
+
+fun noKey(): Key = Key(KEY_NONE, 0u64, 0u64, 0u64)
+
+// The SubjectPublicKeyInfo element at b[p, end) (header h): KEY_NONE when the algorithm
+// is not one of §6.1's, or the key is malformed for its algorithm; DER errors in the
+// SPKI's own structure are the caller's (cert.clvr checks the SEQUENCE shape).
+fun spkiKey(b: &Bytes, p: U64, h: U64): Key {
+  val end = derEnd(p, h)
+  val ap = derBody(p, h)
+  val ah = derExpect(b, ap, end, T_SEQUENCE)
+  if (ah == DER_BAD) { return noKey() }
+  val kp = derEnd(ap, ah)
+  val kh = derExpectLast(b, kp, end, T_BITSTRING)
+  if (kh == DER_BAD || derLen(kh) < 1u64 || rd8(b, derBody(kp, kh)) != 0u64) { return noKey() }
+  val kc = derBody(kp, kh) +% 1u64               // the key octets
+  val kn = derLen(kh) -% 1u64
+  val ac = derBody(ap, ah)
+  val an = derLen(ah)
+  if (eqConst(b, ac, an, A_ED25519)) {
+    return if (kn == 32u64) { Key(KEY_ED25519, kc, 32u64, 0u64) } else { noKey() }
+  }
+  if (eqConst(b, ac, an, A_EC_P256)) {
+    if (kn != 65u64 || rd8(b, kc) != 4u64) { return noKey() }
+    var pub: Array<U8, 65> = [0; 65]
+    for (i in 0u64 until 65u64) { pub[i] = rd8(b, kc +% i).truncU8() }
+    return if (p256PointOk(pub)) { Key(KEY_P256, kc, 65u64, 0u64) } else { noKey() }
+  }
+  if (eqConst(b, ac, an, A_RSA_ENC)) {
+    var e: Array<U64, 1> = [0; 1]
+    val r = rsaKeyParse(b, kc, kc +% kn, e)
+    return if (r == DER_BAD) { noKey() } else { Key(KEY_RSA, r >> 32, r & 0xFFFFFFFFu64, e[0]) }
+  }
+  if (isMldsa(b, ac, an, 0x11u64)) { return if (kn == 1312u64) { Key(KEY_MLDSA44, kc, kn, 0u64) } else { noKey() } }
+  if (isMldsa(b, ac, an, 0x12u64)) { return if (kn == 1952u64) { Key(KEY_MLDSA65, kc, kn, 0u64) } else { noKey() } }
+  if (isMldsa(b, ac, an, 0x13u64)) { return if (kn == 2592u64) { Key(KEY_MLDSA87, kc, kn, 0u64) } else { noKey() } }
+  if (eqConst(b, ac, an, A_EC_P384)) {
+    if (kn != 97u64 || rd8(b, kc) != 4u64) { return noKey() }
+    var pub: Array<U8, 97> = [0; 97]
+    for (i in 0u64 until 97u64) { pub[i] = rd8(b, kc +% i).truncU8() }
+    return if (p384PointOk(pub)) { Key(KEY_P384, kc, 97u64, 0u64) } else { noKey() }
+  }
+  if (eqConst(b, ac, an, A_EC_P521)) { return Key(KEY_P521, kc, kn, 0u64) }
+  noKey()
+}
+
+// the ML-DSA signature length for a signature algorithm (FIPS 204 Table 2), 0 otherwise
+inline fun mldsaSigLen(alg: U64): U64 =
+  if (alg == SIG_MLDSA44) { 2420u64 } else if (alg == SIG_MLDSA65) { 3309u64 } else if (alg == SIG_MLDSA87) { 4627u64 } else { 0u64 }
+
+// An ECDSA-Sig-Value (SEQUENCE { r INTEGER, s INTEGER }, strict DER, both positive and
+// below 2^256) at b[p, p + n) into r and s, big-endian, left-padded
+fun ecdsaSigParse(r: &mut Array<U8, 32>, s: &mut Array<U8, 32>, b: &Bytes, p: U64, n: U64): Bool {
+  if (p > b.len || n > b.len - p) { return false }
+  val end = p +% n
+  val h = derExpectLast(b, p, end, T_SEQUENCE)
+  if (h == DER_BAD) { return false }
+  val ra = derBody(p, h)
+  val rh = derAt(b, ra, end)
+  if (rh == DER_BAD || !derInt32(r, b, ra, rh)) { return false }
+  val sa = derEnd(ra, rh)
+  val sh = derAt(b, sa, end)
+  if (sh == DER_BAD || derEnd(sa, sh) != end) { return false }
+  derInt32(s, b, sa, sh)
+}
+
+// ... the same for P-384: both below 2^384, 48 bytes each
+fun ecdsaSigParse48(r: &mut Array<U8, 48>, s: &mut Array<U8, 48>, b: &Bytes, p: U64, n: U64): Bool {
+  if (p > b.len || n > b.len - p) { return false }
+  val end = p +% n
+  val h = derExpectLast(b, p, end, T_SEQUENCE)
+  if (h == DER_BAD) { return false }
+  val ra = derBody(p, h)
+  val rh = derAt(b, ra, end)
+  if (rh == DER_BAD || !derInt48(r, b, ra, rh)) { return false }
+  val sa = derEnd(ra, rh)
+  val sh = derAt(b, sa, end)
+  if (sh == DER_BAD || derEnd(sa, sh) != end) { return false }
+  derInt48(s, b, sa, sh)
+}
+
+private fun derInt48(out: &mut Array<U8, 48>, b: &Bytes, p: U64, h: U64): Bool {
+  val n = derLen(h)
+  if (!derIntOk(b, p, h) || n > 49u64) { return false }
+  val c = derBody(p, h)
+  val first = rd8(b, c)
+  if ((first & 0x80u64) != 0u64) { return false }
+  if (n == 49u64 && first != 0u64) { return false }
+  out.fill(0u8)
+  for (i in 0u64 until 48u64) {
+    if (i < n) { out[47u64 - i] = rd8(b, c +% n -% 1u64 -% i).truncU8() }
+  }
+  true
+}
+
+private fun derInt32(out: &mut Array<U8, 32>, b: &Bytes, p: U64, h: U64): Bool {
+  val n = derLen(h)
+  if (!derIntOk(b, p, h) || n > 33u64) { return false }
+  val c = derBody(p, h)
+  val first = rd8(b, c)
+  if ((first & 0x80u64) != 0u64) { return false }                // negative
+  if (n == 33u64 && first != 0u64) { return false }
+  out.fill(0u8)
+  for (i in 0u64 until 32u64) {
+    if (i < n) { out[31u64 - i] = rd8(b, c +% n -% 1u64 -% i).truncU8() }
+  }
+  true
+}
+
+// Verify the signature sb[sAt, sAt + sLen) of `sigAlg` over msg (b[mAt, mAt + mLen)),
+// under the key `key` (offsets into kb). SV_*.
+fun sigVerify(kb: &Bytes, key: &Key, sigAlg: U64, sb: &Bytes, sAt: U64, sLen: U64, mb: &Bytes, mAt: U64, mLen: U64): U64 {
+  if (mAt > mb.len || mLen > mb.len - mAt || sAt > sb.len || sLen > sb.len - sAt) { return SV_BAD }
+  if (key.alg == KEY_NONE || key.alg == KEY_P521 || sigAlg == SIG_NONE) {
+    return SV_UNSUPPORTED
+  }
+  val none: Array<U8, 0> = []
+  if (sigAlg == SIG_ED25519) {
+    if (key.alg != KEY_ED25519) { return SV_MISMATCH }
+    if (sLen != 64u64) { return SV_BAD }
+    var pk: Array<U8, 32> = [0; 32]
+    var sig: Array<U8, 64> = [0; 64]
+    for (i in 0u64 until 32u64) { pk[i] = rd8(kb, key.at +% i).truncU8() }
+    for (i in 0u64 until 64u64) { sig[i] = rd8(sb, sAt +% i).truncU8() }
+    return if (ed25519Verify(pk, sig, mb.sub(mAt, mLen))) { SV_OK } else { SV_BAD }
+  }
+  if (sigAlg == SIG_ECDSA_SHA256 || sigAlg == SIG_ECDSA_SHA384 || sigAlg == SIG_ECDSA_SHA512) {
+    if (key.alg != KEY_P256 && key.alg != KEY_P384) { return SV_MISMATCH }
+    // the hash, of which the leftmost curve-size bits are used (SEC 1 §4.1.4 step 5)
+    var h: Array<U8, 64> = [0; 64]
+    val hl = if (sigAlg == SIG_ECDSA_SHA256) { 32u64 } else if (sigAlg == SIG_ECDSA_SHA384) { 48u64 } else { 64u64 }
+    hashTwo(h, if (sigAlg == SIG_ECDSA_SHA256) { HASH_SHA256 } else if (sigAlg == SIG_ECDSA_SHA384) { HASH_SHA384 } else { HASH_SHA512 },
+      mb.sub(mAt, mLen), none)
+    if (key.alg == KEY_P256) {
+      var r: Array<U8, 32> = [0; 32]
+      var s: Array<U8, 32> = [0; 32]
+      if (!ecdsaSigParse(r, s, sb, sAt, sLen)) { return SV_BAD }
+      var e: Array<U8, 32> = [0; 32]
+      for (i in 0u64 until 32u64) { e[i] = h[i] }
+      var pub: Array<U8, 65> = [0; 65]
+      for (i in 0u64 until 65u64) { pub[i] = rd8(kb, key.at +% i).truncU8() }
+      return if (p256Verify(pub, e, r, s)) { SV_OK } else { SV_BAD }
+    }
+    var r: Array<U8, 48> = [0; 48]
+    var s: Array<U8, 48> = [0; 48]
+    if (!ecdsaSigParse48(r, s, sb, sAt, sLen)) { return SV_BAD }
+    var e: Array<U8, 48> = [0; 48]
+    for (i in 0u64 until 48u64) { e[i] = h[i] }
+    var pub: Array<U8, 97> = [0; 97]
+    for (i in 0u64 until 97u64) { pub[i] = rd8(kb, key.at +% i).truncU8() }
+    return if (p384Verify(pub, e, if (hl < 48u64) { hl } else { 48u64 }, r, s)) { SV_OK } else { SV_BAD }
+  }
+  if (sigAlg >= SIG_RSA_PKCS1_SHA256 && sigAlg <= SIG_RSA_PSS_SHA512) {
+    if (key.alg != KEY_RSA) { return SV_MISMATCH }
+    val pss = sigAlg >= SIG_RSA_PSS_SHA256
+    val k = if (pss) { sigAlg -% SIG_RSA_PSS_SHA256 } else { sigAlg -% SIG_RSA_PKCS1_SHA256 }
+    val alg = k +% HASH_SHA256
+    var mh: Array<U8, 64> = [0; 64]
+    hashTwo(mh, alg, mb.sub(mAt, mLen), none)
+    val ok = rsaVerify(kb, key.at, key.len, key.e, sb, sAt, sLen, if (pss) { RSA_PSS } else { RSA_PKCS1 }, alg, mh)
+    return if (ok) { SV_OK } else { SV_BAD }
+  }
+  // ML-DSA: the key must be of the same parameter set; the signature its exact length
+  val want = if (sigAlg == SIG_MLDSA44) { KEY_MLDSA44 } else if (sigAlg == SIG_MLDSA65) { KEY_MLDSA65 } else { KEY_MLDSA87 }
+  if (key.alg != want) { return SV_MISMATCH }
+  if (sLen != mldsaSigLen(sigAlg)) { return SV_BAD }
+  SV_DEFER
+}

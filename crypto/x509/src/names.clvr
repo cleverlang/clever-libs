@@ -1,0 +1,531 @@
+package x509
+
+// Names (docs/DESIGN.md §5.5): DNS identifiers and their matching (the mozilla::pkix rules
+// rustls-webpki uses), IP addresses, and name constraints.
+//
+// The decisions a bypass would hide in are scalar functions the matching loops call, and
+// the laws at the end of this file are about those functions: case folding (`lower`,
+// `eqFold`), the wildcard's label skip (`wcStep`, run over every reference of up to eight
+// octets by `wcRun8`), the name-constraint suffix boundary (`ncStart`), the CIDR mask
+// (`prefixOctet`, `ipOctetMatch`).
+
+const ROLE_REFERENCE: U64 = 0u64     // the host the caller asked for
+const ROLE_PRESENTED: U64 = 1u64     // a dNSName in a certificate
+const ROLE_PERMITTED: U64 = 2u64     // a dNSName permitted subtree
+const ROLE_EXCLUDED: U64 = 3u64      // a dNSName excluded subtree
+
+inline fun isNC(role: U64): Bool = role == ROLE_PERMITTED || role == ROLE_EXCLUDED
+
+// ---- case folding ------------------------------------------------------------------------
+
+// ASCII lowercase (only A..Z change)
+fun lower(x: U64): U64 = if (x >= 65u64 && x <= 90u64) { x +% 32u64 } else { x }
+
+fun eqFold(a: U64, b: U64): Bool = lower(a) == lower(b)
+
+// ---- DNS identifier syntax ---------------------------------------------------------------
+
+// b[p, p + n) is a valid DNS id for `role` (webpki's is_valid_dns_id, stricter: no '_'
+// (RFC 5280 §4.2.1.6's preferred name syntax), no leading '.' in a constraint): LDH labels
+// of 1..63 octets, no hyphen at a label's start or end, at most 253 octets, the last label
+// not all digits; a wildcard (`allowWild`) only as a leftmost label "*" followed by two
+// labels or more; only a reference may be absolute (end in '.'); an empty name constraint
+// matches everything.
+fun dnsValid(b: &Bytes, p: U64, n: U64, role: U64, allowWild: Bool): Bool {
+  if (n > 253u64 || p > b.len || n > b.len - p) { return false }
+  if (isNC(role) && n == 0u64) { return true }
+  if (n == 0u64) { return false }
+  if (isNC(role) && rd8(b, p) == 46u64) { return false }        // RFC 5280 §4.2.1.10: no leading '.'
+  var i = 0u64
+  var dots = 0u64
+  var label = 0u64
+  var numeric = false
+  var hyphen = false
+  val wild = allowWild && rd8(b, p) == 42u64
+  var first = !wild
+  if (wild) {
+    if (n < 2u64 || rd8(b, p +% 1u64) != 46u64) { return false }
+    i = 2u64
+    dots = 1u64
+    if (i >= n) { return false }
+  }
+  while (i < n) decreases (n - i) {
+    val c = rd8(b, p +% i)
+    if (c == 45u64) {                                          // '-'
+      if (label == 0u64) { return false }
+      numeric = false
+      hyphen = true
+      label = label +% 1u64
+    } else if (c >= 48u64 && c <= 57u64) {                     // digit
+      if (label == 0u64) { numeric = true }
+      hyphen = false
+      label = label +% 1u64
+    } else if ((c >= 97u64 && c <= 122u64) || (c >= 65u64 && c <= 90u64)) {
+      numeric = false
+      hyphen = false
+      label = label +% 1u64
+    } else if (c == 46u64) {                                   // '.'
+      dots = dots +% 1u64
+      if (label == 0u64 && (!isNC(role) || !first)) { return false }
+      if (hyphen) { return false }
+      label = 0u64
+    } else {
+      return false
+    }
+    if (label > 63u64) { return false }
+    first = false
+    i = i +% 1u64
+  }
+  if (label == 0u64 && role != ROLE_REFERENCE) { return false }
+  if (hyphen || numeric) { return false }
+  if (wild) {
+    val labels = if (label == 0u64) { dots } else { dots +% 1u64 }
+    if (labels < 3u64) { return false }
+  }
+  true
+}
+
+// ---- matching ----------------------------------------------------------------------------
+
+const M_NO: U64 = 0u64
+const M_YES: U64 = 1u64
+const M_BAD_PRESENTED: U64 = 2u64
+const M_BAD_REFERENCE: U64 = 3u64     // the reference, or the name constraint, is malformed
+
+// The wildcard's skip over the reference, one octet c at a time from state s:
+//   0 nothing read yet, 1 inside the first label, 2 done (c, the next octet, is the '.'
+//   ending the first label: not consumed), 3 failed (the reference ended first, or begins
+//   with '.': an empty label)
+// `c` is 256 past the reference's end.
+fun wcStep(s: U64, c: U64): U64 =
+  if (s >= 2u64) { s }
+  else if (c >= 256u64) { 3u64 }
+  else if (c == 46u64) { if (s == 1u64) { 2u64 } else { 3u64 } }
+  else { 1u64 }
+
+// Where comparison starts in the presented id of length pn against a name constraint of
+// length cn whose first octet is c0, with po the presented octet just before the
+// constraint-length suffix: the suffix offset, NC_EXACT (compare whole), NC_ALL (the empty
+// constraint matches everything), or NC_NO (not at a label boundary)
+const NC_EXACT: U64 = 0xFFFFFFFFFFFFFFFDu64
+const NC_ALL: U64 = 0xFFFFFFFFFFFFFFFEu64
+const NC_NO: U64 = 0xFFFFFFFFFFFFFFFFu64
+fun ncStart(pn: U64, cn: U64, c0: U64, po: U64): U64 =
+  if (pn > 255u64 || cn > 255u64) { NC_NO }             // no DNS id is this long (dnsValid: 253)
+  else if (pn <= cn) { NC_EXACT }
+  else if (cn == 0u64) { NC_ALL }
+  else if (c0 == 46u64) { pn - cn }
+  else if (po == 46u64) { pn - cn }
+  else { NC_NO }
+
+// The presented id P = pb[pp, pp + pn) against the reference (or constraint) R =
+// rb[rp, rp + rn) in `role` (webpki's presented_id_matches_reference_id): M_*
+fun dnsMatch(pb: &Bytes, pp: U64, pn: U64, rb: &Bytes, rp: U64, rn: U64, role: U64): U64 {
+  if (!dnsValid(pb, pp, pn, ROLE_PRESENTED, true)) { return M_BAD_PRESENTED }
+  if (!dnsValid(rb, rp, rn, role, false)) { return M_BAD_REFERENCE }
+  var i = 0u64
+  var j = 0u64
+  if (isNC(role)) {
+    val st = ncStart(pn, rn, rd8(rb, rp), if (pn > rn) { rd8(pb, pp +% pn -% rn -% 1u64) } else { 0u64 })
+    if (st == NC_NO) { return M_NO }
+    if (st == NC_ALL) { return M_YES }
+    if (st != NC_EXACT) { i = st }
+  }
+  // a wildcard label (only at the presented id's start) stands for exactly one label of the
+  // reference; for a permitted subtree it is compared literally (it must be contained as
+  // written: no expansion of it may leave the subtree), for an excluded one expanded (any
+  // expansion inside the subtree excludes it: CVE-2025-61727)
+  if (i == 0u64 && rd8(pb, pp) == 42u64 && pn > 0u64 && role != ROLE_PERMITTED) {
+    i = 1u64
+    var s = 0u64
+    for (k in 0u64 until rn +% 1u64) {                  // rn <= 253 (dnsValid): one step per octet, then the end
+      if (s < 2u64) {
+        s = wcStep(s, if (j < rn) { rd8(rb, rp +% j) } else { 256u64 })
+        if (s == 1u64) { j = j +% 1u64 }
+      }
+    }
+    if (s != 2u64) { return M_NO }
+  }
+  var last = 0u64
+  while (i < pn) decreases (pn - i) {
+    if (j >= rn) { return M_NO }
+    val c = rd8(pb, pp +% i)
+    if (!eqFold(c, rd8(rb, rp +% j))) { return M_NO }
+    last = c
+    i = i +% 1u64
+    j = j +% 1u64
+  }
+  if (last == 46u64) { return M_BAD_PRESENTED }                 // presented ids are not absolute
+  if (j < rn) {
+    if (!isNC(role)) {
+      if (rd8(rb, rp +% j) != 46u64) { return M_NO }           // an absolute reference
+      j = j +% 1u64
+    }
+    if (j < rn) { return M_NO }
+  }
+  M_YES
+}
+
+// ---- IP addresses ------------------------------------------------------------------------
+
+// A decimal octet of 1..3 digits without a leading zero at b[p, p + n): its value, or 256
+fun decOctet(b: &Bytes, p: U64, n: U64): U64 {
+  if (n == 0u64 || n > 3u64 || (n > 1u64 && rd8(b, p) == 48u64)) { return 256u64 }
+  var v = 0u64
+  for (i in 0u64 until 3u64) {
+    if (i < n) {
+      val c = rd8(b, p +% i)
+      if (c < 48u64 || c > 57u64) { return 256u64 }
+      v = v *% 10u64 +% (c -% 48u64)
+    }
+  }
+  if (v > 255u64) { 256u64 } else { v }
+}
+
+// IPv4 dotted quad b[p, p + n) into out[at, at + 4); true when well formed
+fun ipv4Parse(b: &Bytes, p: U64, n: U64, out: &mut Array<U8, 16>, at: U64): Bool {
+  if (n < 7u64 || n > 15u64) { return false }
+  var start = 0u64
+  var k = 0u64
+  for (i in 0u64 until 16u64) {
+    if (i <= n) {
+      val c = if (i < n) { rd8(b, p +% i) } else { 46u64 }
+      if (c == 46u64) {
+        if (k >= 4u64) { return false }
+        val v = decOctet(b, p +% start, i -% start)
+        if (v > 255u64) { return false }
+        out[(at +% k) & 15u64] = v.truncU8()
+        k = k +% 1u64
+        start = i +% 1u64
+      }
+    }
+  }
+  k == 4u64
+}
+
+inline fun hexVal(c: U64): U64 =
+  if (c >= 48u64 && c <= 57u64) { c -% 48u64 }
+  else if (c >= 97u64 && c <= 102u64) { c -% 87u64 }
+  else if (c >= 65u64 && c <= 70u64) { c -% 55u64 }
+  else { 16u64 }
+
+// IPv6 text (RFC 4291 §2.2: groups of 1..4 hex digits, one "::", an IPv4 tail) into out
+fun ipv6Parse(b: &Bytes, p: U64, n: U64, out: &mut Array<U8, 16>): Bool {
+  if (n < 2u64 || n > 45u64) { return false }
+  var groups: Array<U64, 8> = [0; 8]
+  var ng = 0u64              // groups written
+  var gap = 9u64             // index in groups where "::" sits (9: none)
+  var i = 0u64
+  if (rd8(b, p) == 58u64) {
+    if (rd8(b, p +% 1u64) != 58u64) { return false }
+    gap = 0u64
+    i = 2u64
+    if (i == n) {
+      out.fill(0u8)
+      return true
+    }
+  }
+  var guard = 0u64
+  while (i < n && guard < 64u64) decreases (64u64 - guard) {
+    guard = guard +% 1u64
+    // one group, or an IPv4 tail
+    var j = i
+    var gv = 0u64
+    var more = true
+    for (k in 0u64 until 5u64) {
+      if (more && j < n && hexVal(rd8(b, p +% j)) < 16u64) {
+        gv = (gv << 4) | hexVal(rd8(b, p +% j))
+        j = j +% 1u64
+      } else {
+        more = false
+      }
+    }
+    if (j < n && rd8(b, p +% j) == 46u64) {
+      // the IPv4 tail: the rest of the text, two groups
+      if (ng > 6u64) { return false }
+      var t4: Array<U8, 16> = [0; 16]
+      if (!ipv4Parse(b, p +% i, n -% i, t4, 0u64)) { return false }
+      groups[ng & 7u64] = (t4[0].toU64() << 8) | t4[1].toU64()
+      groups[(ng +% 1u64) & 7u64] = (t4[2].toU64() << 8) | t4[3].toU64()
+      ng = ng +% 2u64
+      i = n
+      break
+    }
+    if (j == i || j > i +% 4u64 || ng >= 8u64) { return false }
+    groups[ng & 7u64] = gv
+    ng = ng +% 1u64
+    i = j
+    if (i == n) { break }
+    if (rd8(b, p +% i) != 58u64) { return false }
+    i = i +% 1u64
+    if (i < n && rd8(b, p +% i) == 58u64) {
+      if (gap != 9u64) { return false }
+      gap = ng
+      i = i +% 1u64
+      if (i == n) { break }
+    } else if (i == n) {
+      return false                                             // a trailing single ':'
+    }
+  }
+  if (i != n) { return false }
+  if (gap == 9u64) { if (ng != 8u64) { return false } } else { if (ng > 7u64) { return false } }
+  // expand
+  out.fill(0u8)
+  val tail = if (gap == 9u64) { 0u64 } else { ng -% gap }
+  for (k in 0u64 until 8u64) {
+    if (k < ng) {
+      val pos = if (gap != 9u64 && k >= gap) { 8u64 -% tail +% (k -% gap) } else { k }
+      out[(2u64 *% pos) & 15u64] = (groups[k] >> 8).truncU8()
+      out[(2u64 *% pos +% 1u64) & 15u64] = (groups[k] & 255u64).truncU8()
+    }
+  }
+  true
+}
+
+// The host text: 4 (IPv4) or 16 (IPv6) with the address in out, or 0
+fun ipParse(b: &Bytes, out: &mut Array<U8, 16>): U64 {
+  if (ipv4Parse(b, 0u64, b.len, out, 0u64)) { return 4u64 }
+  var colon = false
+  for (i in 0u64 until 64u64) { if (i < b.len && b[i] == 58u8) { colon = true } }
+  if (colon && ipv6Parse(b, 0u64, b.len, out)) { return 16u64 }
+  0u64
+}
+
+// One octet of an address inside a CIDR constraint (address, mask)
+fun ipOctetMatch(a: U64, base: U64, mask: U64): Bool = (a & mask) == (base & mask)
+
+// An address b[p, p + n) (4 or 16) is inside the constraint cb[c, c + 2n) (address || mask)
+fun ipInConstraint(b: &Bytes, p: U64, n: U64, cb: &Bytes, c: U64, cn: U64): Bool {
+  if (cn != 2u64 *% n || (n != 4u64 && n != 16u64)) { return false }
+  for (i in 0u64 until 16u64) {
+    if (i < n && !ipOctetMatch(rd8(b, p +% i), rd8(cb, c +% i), rd8(cb, c +% n +% i))) { return false }
+  }
+  true
+}
+
+// ---- directory names ---------------------------------------------------------------------
+
+// The constraint Name cb[c, c + cn) (with header) is a prefix, RDN by RDN (bytewise), of the
+// subject Name b[s, s + sn) (with header): RFC 5280 §4.2.1.10 directoryName
+fun dirPrefix(b: &Bytes, s: U64, sn: U64, cb: &Bytes, c: U64, cn: U64): Bool {
+  val sh = derAt(b, s, s +% sn)
+  val ch = derAt(cb, c, c +% cn)
+  if (sh == DER_BAD || ch == DER_BAD) { return false }
+  if (derLen(ch) > derLen(sh)) { return false }
+  // RDNs are whole elements: a constraint that is a prefix of the subject's content and
+  // ends at an RDN boundary of the subject
+  if (!bytesEq(b, derBody(s, sh), cb, derBody(c, ch), derLen(ch))) { return false }
+  val stop = derBody(s, sh) +% derLen(ch)
+  var q = derBody(s, sh)
+  val se = derEnd(s, sh)
+  var guard = 0u64
+  while (q < stop && guard < 4096u64) decreases (4096u64 - guard) {
+    guard = guard +% 1u64
+    val r = derAt(b, q, se)
+    if (r == DER_BAD) { return false }
+    q = derEnd(q, r)
+  }
+  q == stop
+}
+
+// ---- the end entity's name ---------------------------------------------------------------
+
+// The SAN content b[san, san + sl) holds a name matching the host (hb, a DNS reference id,
+// or ip[0, ipn) when ipn != 0): X509_OK or E_NAME_MISMATCH
+fun sanMatchesHost(b: &Bytes, san: U64, sl: U64, hb: &Bytes, ip: &Array<U8, 16>, ipn: U64): U64 {
+  if (san > b.len || sl > b.len - san) { return E_NAME_MISMATCH }
+  val end = san +% sl
+  var q = san
+  var guard = 0u64
+  while (q < end && guard < 4096u64) decreases (4096u64 - guard) {
+    guard = guard +% 1u64
+    val h = derAt(b, q, end)
+    if (h == DER_BAD) { return E_NAME_MISMATCH }
+    if (ipn == 0u64 && derTag(h) == GN_DNS) {
+      if (dnsMatch(b, derBody(q, h), derLen(h), hb, 0u64, hb.len, ROLE_REFERENCE) == M_YES) { return X509_OK }
+    }
+    if (ipn != 0u64 && derTag(h) == GN_IP && derLen(h) == ipn) {
+      var same = true
+      for (i in 0u64 until 16u64) { if (i < ipn && rd8(b, derBody(q, h) +% i) != ip[i].toU64()) { same = false } }
+      if (same) { return X509_OK }
+    }
+    q = derEnd(q, h)
+  }
+  E_NAME_MISMATCH
+}
+
+// ---- name constraints --------------------------------------------------------------------
+
+// One name (tag `nt`, content b[np, np + nl); for a directoryName the whole Name element)
+// against the subtrees cb[sAt, sAt + sLen) (GeneralSubtrees content). The result:
+// 0 none of this name's form, 1 one matches, 2 some of its form, none matching, or E_* + 16
+// for an error (malformed constraint or name, an unsupported form constrained, budget).
+private fun subtreesMatch(b: &Bytes, nt: U64, np: U64, nl: U64, cb: &Bytes, sAt: U64, sLen: U64, excluded: Bool,
+    budget: &mut Array<U64, 1>): U64 {
+  if (sAt > cb.len || sLen > cb.len - sAt) { return 16u64 +% E_NAME_CONSTRAINTS }
+  val end = sAt +% sLen
+  var q = sAt
+  var seen = false
+  var guard = 0u64
+  while (q < end && guard < 4096u64) decreases (4096u64 - guard) {
+    guard = guard +% 1u64
+    if (budget[0] == 0u64) { return 16u64 +% E_BUDGET }
+    budget[0] = budget[0] -% 1u64
+    val sh = derExpect(cb, q, end, T_SEQUENCE)
+    if (sh == DER_BAD) { return 16u64 +% E_NAME_CONSTRAINTS }
+    val gp = derBody(q, sh)
+    val gh = derAt(cb, gp, derEnd(q, sh))
+    if (gh == DER_BAD) { return 16u64 +% E_NAME_CONSTRAINTS }
+    q = derEnd(q, sh)
+    val ct = derTag(gh)
+    if (ct == nt) {
+      seen = true
+      val cp = derBody(gp, gh)
+      val cl = derLen(gh)
+      var hit = false
+      if (nt == GN_DNS) {
+        val m = dnsMatch(b, np, nl, cb, cp, cl, if (excluded) { ROLE_EXCLUDED } else { ROLE_PERMITTED })
+        if (m == M_BAD_PRESENTED || m == M_BAD_REFERENCE) { return 16u64 +% E_NAME_CONSTRAINTS }
+        hit = m == M_YES
+      } else if (nt == GN_IP) {
+        hit = ipInConstraint(b, np, nl, cb, cp, cl)
+      } else if (nt == GN_DIR) {
+        hit = dirPrefix(b, np, nl, cb, cp, cl)
+      } else {
+        // rfc822Name, URI, otherName, x400, ediParty, registeredID: not evaluated here, so
+        // constrained names of these forms are refused (webpki's choice)
+        return 16u64 +% E_NAME_CONSTRAINTS
+      }
+      if (hit) { return 1u64 }
+    }
+  }
+  if (seen) { 2u64 } else { 0u64 }
+}
+
+// One name against a CA's constraints: X509_OK or E_*
+private fun nameAllowed(b: &Bytes, nt: U64, np: U64, nl: U64, cb: &Bytes, t: &Array<U64, 8192>, ca: U64,
+    budget: &mut Array<U64, 1>): U64 {
+  val fl = t[(((ca) +% (C_FLAGS)) & 8191u64)]
+  if ((fl & F_NCP) != 0u64) {
+    val r = subtreesMatch(b, nt, np, nl, cb, t[(((ca) +% (C_NCP_AT)) & 8191u64)], t[(((ca) +% (C_NCP_LEN)) & 8191u64)], false, budget)
+    if (r >= 16u64) { return r -% 16u64 }
+    if (r == 2u64) { return E_NAME_CONSTRAINTS }
+  }
+  if ((fl & F_NCX) != 0u64) {
+    val r = subtreesMatch(b, nt, np, nl, cb, t[(((ca) +% (C_NCX_AT)) & 8191u64)], t[(((ca) +% (C_NCX_LEN)) & 8191u64)], true, budget)
+    if (r >= 16u64) { return r -% 16u64 }
+    if (r == 1u64) { return E_NAME_CONSTRAINTS }
+  }
+  X509_OK
+}
+
+// The certificate `sub` (in b) satisfies the name constraints of the CA `ca` (whose
+// subtrees are in cb): every SAN entry, and the subject DN when not empty
+fun ncAllows(b: &Bytes, t: &Array<U64, 8192>, sub: U64, cb: &Bytes, ca: U64, budget: &mut Array<U64, 1>): U64 {
+  if ((t[(((ca) +% (C_FLAGS)) & 8191u64)] & F_NC) == 0u64) { return X509_OK }
+  val sAt = t[(((sub) +% (C_SUB_AT)) & 8191u64)]
+  val sLen = t[(((sub) +% (C_SUB_LEN)) & 8191u64)]
+  val sh = derAt(b, sAt, sAt +% sLen)
+  if (sh != DER_BAD && derLen(sh) > 0u64) {
+    val r = nameAllowed(b, GN_DIR, sAt, sLen, cb, t, ca, budget)
+    if (r != X509_OK) { return r }
+  }
+  if ((t[(((sub) +% (C_FLAGS)) & 8191u64)] & F_SAN) == 0u64) { return X509_OK }
+  val san = t[(((sub) +% (C_SAN_AT)) & 8191u64)]
+  val end = san +% t[(((sub) +% (C_SAN_LEN)) & 8191u64)]
+  var q = san
+  var guard = 0u64
+  while (q < end && guard < 4096u64) decreases (4096u64 - guard) {
+    guard = guard +% 1u64
+    val h = derAt(b, q, end)
+    if (h == DER_BAD) { return E_NAME_CONSTRAINTS }
+    val nt = derTag(h)
+    val r = nameAllowed(b, nt, derBody(q, h), derLen(h), cb, t, ca, budget)
+    if (r != X509_OK) { return r }
+    q = derEnd(q, h)
+  }
+  X509_OK
+}
+
+// ---- laws --------------------------------------------------------------------------------
+
+// Case folding touches only ASCII letters, and is idempotent
+law dns_lower_ascii(x: U64): (lower(x) == x) || (x >= 65u64 && x <= 90u64 && lower(x) == x +% 32u64)
+  proof by bv
+law dns_lower_idem(x: U64): lower(lower(x)) == lower(x)
+  proof by bv
+// Two octets fold equal exactly when they are equal or the same letter in two cases
+law dns_eqfold_exact(a: U64, c: U64): a > 255u64 || c > 255u64 ||
+  eqFold(a, c) == (a == c || (a >= 65u64 && a <= 90u64 && c == a +% 32u64) || (c >= 65u64 && c <= 90u64 && a == c +% 32u64))
+  proof by bv
+// '.' and '*' fold only to themselves: a label boundary can never be matched by a letter
+law dns_dot_rigid(c: U64): c > 255u64 || eqFold(46u64, c) == (c == 46u64)
+  proof by bv
+
+// The wildcard's skip, step by step: an empty first label fails, a '.' after at least one
+// octet ends the skip without being consumed, any other octet continues it, the end of the
+// reference fails, and the end states stay put. By induction over the octets these give:
+// the skip succeeds at j exactly when octets 0..j-1 are one non-empty label (no '.') and
+// octet j is '.'.
+law wc_step_empty_label(c: U64): wcStep(0u64, 46u64) == 3u64 && (c >= 256u64 || c == 46u64 || wcStep(0u64, c) == 1u64)
+  proof by bv
+law wc_step_dot_ends(c: U64): wcStep(1u64, 46u64) == 2u64 && (c >= 256u64 || c == 46u64 || wcStep(1u64, c) == 1u64)
+  proof by bv
+law wc_step_end_fails(s: U64, c: U64): c < 256u64 || s >= 2u64 || wcStep(s, c) == 3u64
+  proof by bv
+law wc_step_final(s: U64, c: U64): s < 2u64 || s > 3u64 || wcStep(s, c) == s
+  proof by bv
+
+// ... and the composition itself, run exactly as dnsMatch runs it, over every reference of
+// up to four octets (the intermediate results r1..r5 named, so each step appears once)
+fun wcAt(i: U64, n: U64, c0: U64, c1: U64, c2: U64, c3: U64): U64 =
+  if (i >= n) { 256u64 } else if (i == 0u64) { c0 & 255u64 } else if (i == 1u64) { c1 & 255u64 }
+  else if (i == 2u64) { c2 & 255u64 } else { c3 & 255u64 }
+
+// one step of the run as dnsMatch takes it, on r = state << 8 | position: the position
+// advances when the new state is 1 (inside the label); finished runs stay put
+fun wcPack(s2: U64, j: U64): U64 = (s2 << 8) | (if (s2 == 1u64) { j +% 1u64 } else { j })
+fun wcAdv(r: U64, n: U64, c0: U64, c1: U64, c2: U64, c3: U64): U64 =
+  if ((r >> 8) >= 2u64) { r } else { wcPack(wcStep(r >> 8, wcAt(r & 255u64, n, c0, c1, c2, c3)), r & 255u64) }
+
+// the skip's result r (state << 8 | position) is either not a success, or a success at a
+// position j >= 1 where octet j is '.' and none before it is
+fun wcOneLabel(r: U64, n: U64, c0: U64, c1: U64, c2: U64, c3: U64): Bool =
+  (r >> 8) != 2u64 ||
+  ((r & 255u64) >= 1u64 && wcAt(r & 255u64, n, c0, c1, c2, c3) == 46u64 &&
+   ((r & 255u64) <= 0u64 || wcAt(0u64, n, c0, c1, c2, c3) != 46u64) &&
+   ((r & 255u64) <= 1u64 || wcAt(1u64, n, c0, c1, c2, c3) != 46u64) &&
+   ((r & 255u64) <= 2u64 || wcAt(2u64, n, c0, c1, c2, c3) != 46u64))
+
+law wildcard_one_label(n: U64, c0: U64, c1: U64, c2: U64, c3: U64, r1: U64, r2: U64, r3: U64, r4: U64, r5: U64):
+  n > 4u64 ||
+  r1 != wcAdv(0u64, n, c0, c1, c2, c3) || r2 != wcAdv(r1, n, c0, c1, c2, c3) || r3 != wcAdv(r2, n, c0, c1, c2, c3) ||
+  r4 != wcAdv(r3, n, c0, c1, c2, c3) || r5 != wcAdv(r4, n, c0, c1, c2, c3) ||
+  wcOneLabel(r5, n, c0, c1, c2, c3)
+  proof by bv(timeout = 600)
+
+// ... and it succeeds whenever the reference does have such a first label
+law wildcard_complete(n: U64, c0: U64, c1: U64, r1: U64, r2: U64, r3: U64): n < 3u64 || n > 4u64 || c0 > 255u64 ||
+  c0 == 46u64 || c1 != 46u64 ||
+  r1 != wcAdv(0u64, n, c0, c1, 0u64, 0u64) || r2 != wcAdv(r1, n, c0, c1, 0u64, 0u64) || r3 != wcAdv(r2, n, c0, c1, 0u64, 0u64) ||
+  (r2 == ((2u64 << 8) | 1u64) && r3 == r2)
+  proof by bv(timeout = 600)
+
+// A name-constraint match is anchored at a label boundary: comparison starts at the
+// presented id's start (exact), at a suffix the constraint itself begins with '.', or at a
+// suffix the presented id has a '.' just before; never in the middle of a label
+law nc_dns_boundary(pn: U64, cn: U64, c0: U64, po: U64): ncStart(pn, cn, c0, po) == NC_EXACT ||
+  ncStart(pn, cn, c0, po) == NC_NO || ncStart(pn, cn, c0, po) == NC_ALL ||
+  (ncStart(pn, cn, c0, po) == pn - cn && pn > cn && cn > 0u64 && (c0 == 46u64 || po == 46u64))
+  proof by bv
+// The empty constraint is the only one that matches everything
+law nc_dns_all_only_empty(pn: U64, cn: U64, c0: U64, po: U64): ncStart(pn, cn, c0, po) != NC_ALL || cn == 0u64
+  proof by bv
+
+// An IP constraint match is equality under the mask, octet by octet
+law ip_constraint_mask(a: U64, base: U64, mask: U64): ipOctetMatch(a, base, mask) == (((a ^ base) & mask) == 0u64)
+  proof by bv
+// A mask octet is accepted exactly when it is a prefix of ones: 0, 128, 192, ..., 255
+law ip_mask_prefix(o: U64): prefixOctet(o) == (o == 0u64 || o == 128u64 || o == 192u64 || o == 224u64 || o == 240u64 ||
+  o == 248u64 || o == 252u64 || o == 254u64 || o == 255u64)
+  proof by bv

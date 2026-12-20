@@ -1,0 +1,29 @@
+# x509-limbo cases where clever-x509 deliberately differs from limbo's expected result.
+# One per line: ID  CATEGORY  why. tests/limbo/check.py fails on any disagreement not
+# listed here, and on any entry here that no longer disagrees.
+#
+# conflict: limbo holds the same certificate to two profiles with opposite answers
+# (`conflicts_with`); clever-x509 follows the CA/Browser Forum one (docs/DESIGN.md §5.6).
+rfc5280::eku::ee-without-eku  conflict  CABF 7.1.2.7.6 requires extKeyUsage in the end entity (webpki::eku::ee-without-eku)
+rfc5280::nc::permitted-dns-match-noncritical  conflict  CABF allows non-critical nameConstraints (webpki::nc::permitted-dns-match-noncritical)
+# policy: webpki's choice, kept
+rfc5280::ca-as-leaf  policy  a CA certificate is not accepted as the end entity (webpki: CaUsedAsEndEntity)
+pathlen::validation-ignores-pathlen-in-leaf  policy  the leaf is a CA certificate (as above)
+# not implemented (docs/DESIGN.md §1 non-goals)
+webpki::san::public-suffix-multi-label-wildcard-san  unimplemented  needs the Public Suffix List
+webpki::san::public-suffix-private-namespace-wildcard-san  unimplemented  needs the Public Suffix List
+webpki::cn::ipv4-hex-mismatch  unimplemented  CABF 7.1.4.3 commonName-vs-SAN lint (the CN is not used for names)
+webpki::cn::ipv4-leading-zeros-mismatch  unimplemented  CABF 7.1.4.3 commonName-vs-SAN lint
+webpki::cn::ipv6-uppercase-mismatch  unimplemented  CABF 7.1.4.3 commonName-vs-SAN lint
+webpki::cn::ipv6-uncompressed-mismatch  unimplemented  CABF 7.1.4.3 commonName-vs-SAN lint
+webpki::cn::ipv6-non-rfc5952-mismatch  unimplemented  CABF 7.1.4.3 commonName-vs-SAN lint
+webpki::cn::punycode-not-in-san  unimplemented  CABF 7.1.4.3 commonName-vs-SAN lint
+webpki::cn::utf8-vs-punycode-mismatch  unimplemented  CABF 7.1.4.3 commonName-vs-SAN lint
+webpki::cn::not-in-san  unimplemented  CABF 7.1.4.3 commonName-vs-SAN lint
+webpki::cn::case-mismatch  unimplemented  CABF 7.1.4.3 commonName-vs-SAN lint
+rfc5280::aki::cross-signed-root-missing-aki  unimplemented  requiring AKI on cross-signed anchors breaks cve::cve-2024-0567's valid chain
+# ML-DSA: X509_F_DEFER_PQ hands the signatures to the caller; tests/c/limbo.c runs without
+# it (the differential driver verifies them with OpenSSL's ML-DSA)
+rfc9881::ml-dsa-44  deferred  ML-DSA verification is the caller's (docs/DESIGN.md §6.4)
+rfc9881::ml-dsa-65  deferred  as above
+rfc9881::ml-dsa-87  deferred  as above

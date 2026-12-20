@@ -1,0 +1,344 @@
+package x509
+
+// Path building and validation (docs/DESIGN.md §5). The records of the chain's
+// certificates (the end entity, then the pool of intermediates) are in table slots 0..15
+// and the trust anchors' in 16..63 (cert.clvr). The search is webpki's depth-first search
+// with its order (anchors before intermediates at each level), budgets, depth limit and
+// error ranking, written as a loop over an explicit stack (`@noabort(strict)` admits no
+// recursion).
+
+const MAX_CHAIN: U64 = 64u64           // end entity + 63 intermediates
+const MAX_ANCHORS: U64 = 64u64
+const MAX_SUB_CA: U64 = 6u64           // intermediates in one path (webpki)
+const SIG_BUDGET: U64 = 100u64
+const CALL_BUDGET: U64 = 200000u64
+const NC_BUDGET: U64 = 250000u64
+const E_DEPTH: U64 = 37u64             // every path would be longer than MAX_SUB_CA
+
+// purposes (flags & 3)
+const P_SERVER: U64 = 0u64
+const P_CLIENT: U64 = 1u64
+const P_ANY: U64 = 2u64
+const FLAG_DEFER_PQ: U64 = 4u64
+
+inline fun slot(i: U64): U64 = (i & 127u64) *% RS
+
+// webpki's ranking of errors (most specific wins)
+fun errRank(e: U64): U64 =
+  if (e == E_EXPIRED || e == E_NOT_YET_VALID) { 290u64 }
+  else if (e == E_NAME_MISMATCH) { 280u64 }
+  else if (e == E_BAD_SIG) { 260u64 }
+  else if (e == E_SIG_ALG_MISMATCH) { 250u64 }
+  else if (e == E_EKU) { 240u64 }
+  else if (e == E_NAME_CONSTRAINTS) { 230u64 }
+  else if (e == E_PATHLEN) { 220u64 }
+  else if (e == E_CA_AS_EE || e == E_EE_AS_CA) { 210u64 }
+  else if (e == E_KU_CERTSIGN) { 205u64 }
+  else if (e == E_VALIDITY_ORDER) { 190u64 }
+  else if (e == E_SERIAL) { 170u64 }
+  else if (e == E_SIG_KEY_MISMATCH) { 150u64 }
+  else if (e == E_UNSUPPORTED_SIG) { 140u64 }
+  else if (e == E_UNKNOWN_CRITICAL || e == E_VERSION) { 130u64 }
+  else if (e == E_DEPTH) { 61u64 }
+  else if (e == E_EMPTY_SUBJECT) { 45u64 }
+  else if (e == E_DUP_EXT) { 40u64 }
+  else if (e == E_BAD_KEY) { 145u64 }
+  else if (e == E_KEY_ID) { 35u64 }
+  else if (e == E_EXT_VALUE) { 30u64 }
+  else if (e == E_BAD_TIME) { 20u64 }
+  else if (e == E_BAD_NAME) { 15u64 }
+  else if (e == E_BAD_DER) { 10u64 }
+  else { 0u64 }
+
+fun moreSpecific(a: U64, b: U64): U64 = if (errRank(b) > errRank(a)) { b } else { a }
+
+// ---- path length (RFC 5280 §6.1.4 (l), (m)) -----------------------------------------------
+
+// The number of non-self-issued intermediates below a CA after one more certificate
+// (self-issued or not) is placed under it
+fun subCaNext(count: U64, selfIssued: Bool): U64 = if (selfIssued) { count } else { count +% 1u64 }
+
+// A CA with pathLenConstraint pl (NO_PATHLEN: none) admits `count` non-self-issued
+// intermediates below it
+fun pathLenOk(count: U64, pl: U64): Bool = pl == NO_PATHLEN || count <= pl
+
+// ---- the checks that do not depend on the issuer ------------------------------------------
+
+fun checkProps(t: &Array<U64, 8192>, r: U64, isEE: Bool, subCa: U64, now: U64, purpose: U64): U64 {
+  val nb = t[(((r) +% (C_NB)) & 8191u64)]
+  val na = t[(((r) +% (C_NA)) & 8191u64)]
+  if (nb > na) { return E_VALIDITY_ORDER }
+  if (now < nb) { return E_NOT_YET_VALID }
+  if (now > na) { return E_EXPIRED }
+  val fl = t[(((r) +% (C_FLAGS)) & 8191u64)]
+  val ca = (fl & F_CA) != 0u64
+  if (isEE && ca) { return E_CA_AS_EE }
+  if (!isEE && !ca) { return E_EE_AS_CA }
+  if (!isEE && !pathLenOk(subCa, t[(((r) +% (C_PATHLEN)) & 8191u64)])) { return E_PATHLEN }
+  if ((fl & F_EKU) != 0u64) {
+    if (purpose == P_SERVER && (fl & F_EKU_SERVER) == 0u64) { return E_EKU }
+    if (purpose == P_CLIENT && (fl & F_EKU_CLIENT) == 0u64) { return E_EKU }
+  }
+  if (isEE && purpose != P_ANY) {
+    // the subscriber profile (CABF 7.1.2.7.6, 7.1.2.7.10): extKeyUsage present, not
+    // critical, without anyExtendedKeyUsage
+    if ((fl & F_EKU) == 0u64 || (fl & (F_EKU_CRIT | F_EKU_ANY)) != 0u64) { return E_EKU }
+  }
+  // a CA's keyUsage is present and asserts keyCertSign (RFC 5280 §4.2.1.3, §6.1.4 (n))
+  if (!isEE && ((fl & F_KU) == 0u64 || (t[(((r) +% (C_KU)) & 8191u64)] & KU_KEY_CERT_SIGN) == 0u64)) { return E_KU_CERTSIGN }
+  if (!isEE && (fl & F_BC_CRIT) == 0u64) { return E_EXT_VALUE }        // a CA's basicConstraints is critical
+  if (isEE && t[(((r) +% (C_KEY_ALG)) & 8191u64)] == KEY_NONE) { return E_BAD_KEY }
+  // key identifiers (RFC 5280 §4.2.1.1, §4.2.1.2): a CA has a subjectKeyIdentifier, a
+  // certificate not self-issued an authorityKeyIdentifier with keyIdentifier
+  if (!isEE && (fl & F_SKI) == 0u64) { return E_KEY_ID }
+  if ((fl & F_SELF_ISSUED) == 0u64 && (fl & F_AKI_KI) == 0u64) { return E_KEY_ID }
+  X509_OK
+}
+
+// A trust anchor usable at `now`: valid then; a v3 anchor is a CA (critical
+// basicConstraints with cA, keyUsage with keyCertSign), has a subjectKeyIdentifier and no extKeyUsage (CABF
+// 7.1.2.1.2), and an authorityKeyIdentifier only with keyIdentifier alone, equal to the
+// subjectKeyIdentifier when self-issued (CABF 7.1.2.1.3)
+fun anchorOk(ab: &Bytes, t: &Array<U64, 8192>, a: U64, now: U64): U64 {
+  val nb = t[(((a) +% (C_NB)) & 8191u64)]
+  val na = t[(((a) +% (C_NA)) & 8191u64)]
+  if (nb > na) { return E_VALIDITY_ORDER }
+  if (now < nb) { return E_NOT_YET_VALID }
+  if (now > na) { return E_EXPIRED }
+  val fl = t[(((a) +% (C_FLAGS)) & 8191u64)]
+  if ((fl & F_V1) != 0u64) { return X509_OK }
+  if ((fl & F_CA) == 0u64) { return E_EE_AS_CA }
+  if ((fl & F_BC_CRIT) == 0u64) { return E_EXT_VALUE }
+  if ((fl & F_KU) == 0u64 || (t[(((a) +% (C_KU)) & 8191u64)] & KU_KEY_CERT_SIGN) == 0u64) { return E_KU_CERTSIGN }
+  if ((fl & F_EKU) != 0u64) { return E_EKU }
+  if ((fl & F_SKI) == 0u64) { return E_KEY_ID }
+  if ((fl & F_AKI) != 0u64) {
+    if ((fl & F_AKI_KI) == 0u64 || (fl & F_AKI_EXTRA) != 0u64) { return E_KEY_ID }
+    if ((fl & F_SELF_ISSUED) != 0u64) {
+      val n = t[(((a) +% (C_SKI_LEN)) & 8191u64)]
+      if (t[(((a) +% (C_AKI_LEN)) & 8191u64)] != n || !bytesEq(ab, t[(((a) +% (C_AKI_AT)) & 8191u64)], ab, t[(((a) +% (C_SKI_AT)) & 8191u64)], n)) { return E_KEY_ID }
+    }
+  }
+  X509_OK
+}
+
+// ---- one search ---------------------------------------------------------------------------
+
+// Everything one verification keeps, in one array: the stack, budgets, the signature
+// cache, the pending ML-DSA signatures of the path being tried
+const S_PATH: U64 = 0u64        // 8: slots; path[0] the end entity, path[k] the k-th intermediate up
+const S_CURSOR: U64 = 8u64      // 8: the next candidate issuer at each level
+const S_BEST: U64 = 16u64       // 8: the most specific error at each level
+const S_SIGS: U64 = 24u64       // signature verifications left
+const S_CALLS: U64 = 25u64      // search steps left
+const S_NPEND: U64 = 26u64      // pending ML-DSA signatures
+const S_PEND: U64 = 64u64       // 64: 8 per entry (alg, tbs at, tbs len, sig at, sig len, key buf, key at, key len)
+const S_OK: U64 = 128u64        // 128: bit (issuer slot & 63) of word 2 child + issuer / 64: verified
+const S_BAD: U64 = 256u64       // 128: ... failed
+const S_SIZE: U64 = 512u64
+
+inline fun sp(k: U64): U64 = k & 7u64
+inline fun sc(k: U64): U64 = (k & 7u64) + 8u64
+inline fun sb(k: U64): U64 = (k & 7u64) + 16u64
+
+// The signature on chain slot `c` by the key of slot `k` (an anchor when k >= 16): SV_*
+// as E_*, X509_OK, or E_PENDING_PQ (recorded)
+private fun pathSig(cb: &Bytes, ab: &Bytes, t: &Array<U64, 8192>, s: &mut Array<U64, 512>, c: U64, k: U64, flags: U64): U64 {
+  val w = ((c & 63u64) << 1) | ((k >> 6) & 1u64)   // the cache word of (child, issuer)
+  val ki = k & 63u64
+  if (((s[w + 128u64] >> ki) & 1u64) != 0u64) { return X509_OK }
+  if (((s[w + 256u64] >> ki) & 1u64) != 0u64) { return E_BAD_SIG }
+  if (s[S_SIGS] == 0u64) { return E_BUDGET }
+  s[S_SIGS] = s[S_SIGS] -% 1u64
+  val cs = (((c) & 127u64) *% 64u64)
+  val ks = (((k) & 127u64) *% 64u64)
+  val key = recKey(t, ks)
+  val alg = t[(((cs) +% (C_SIG_ALG)) & 8191u64)]
+  val r = if (k >= MAX_CHAIN) {
+    sigVerify(ab, key, alg, cb, t[(((cs) +% (C_SIG_AT)) & 8191u64)], t[(((cs) +% (C_SIG_LEN)) & 8191u64)], cb, t[(((cs) +% (C_TBS_AT)) & 8191u64)], t[(((cs) +% (C_TBS_LEN)) & 8191u64)])
+  } else {
+    sigVerify(cb, key, alg, cb, t[(((cs) +% (C_SIG_AT)) & 8191u64)], t[(((cs) +% (C_SIG_LEN)) & 8191u64)], cb, t[(((cs) +% (C_TBS_AT)) & 8191u64)], t[(((cs) +% (C_TBS_LEN)) & 8191u64)])
+  }
+  if (r == SV_OK) { s[w + 128u64] = s[w + 128u64] | (1u64 << ki); return X509_OK }
+  if (r == SV_DEFER) {
+    if ((flags & FLAG_DEFER_PQ) == 0u64) { return E_UNSUPPORTED_SIG }
+    s[S_SIGS] = s[S_SIGS] +% 1u64                       // not a verification
+    val e = (s[S_NPEND] & 7u64) *% 8u64
+    s[((e) & 63u64) + 64u64] = alg
+    s[(((e +% 1u64)) & 63u64) + 64u64] = t[(((cs) +% (C_TBS_AT)) & 8191u64)]
+    s[(((e +% 2u64)) & 63u64) + 64u64] = t[(((cs) +% (C_TBS_LEN)) & 8191u64)]
+    s[(((e +% 3u64)) & 63u64) + 64u64] = t[(((cs) +% (C_SIG_AT)) & 8191u64)]
+    s[(((e +% 4u64)) & 63u64) + 64u64] = t[(((cs) +% (C_SIG_LEN)) & 8191u64)]
+    s[(((e +% 5u64)) & 63u64) + 64u64] = if (k >= MAX_CHAIN) { 1u64 } else { 0u64 }
+    s[(((e +% 6u64)) & 63u64) + 64u64] = key.at
+    s[(((e +% 7u64)) & 63u64) + 64u64] = key.len
+    s[S_NPEND] = s[S_NPEND] +% 1u64
+    return E_PENDING_PQ
+  }
+  if (r == SV_BAD) { s[w + 256u64] = s[w + 256u64] | (1u64 << ki); return E_BAD_SIG }
+  if (r == SV_MISMATCH) { return E_SIG_KEY_MISMATCH }
+  E_UNSUPPORTED_SIG
+}
+
+// The path path[0..d] under anchor slot `a` (its subject already matched): every
+// signature from the anchor down, then the name constraints of the anchor and of every
+// intermediate over everything below it (self-issued intermediates exempt as subjects,
+// RFC 5280 §6.1.3 (b)). X509_OK, E_PENDING_PQ, or the error.
+private fun tryAnchor(cb: &Bytes, ab: &Bytes, t: &Array<U64, 8192>, s: &mut Array<U64, 512>, nc: &mut Array<U64, 1>, d: U64, a: U64, flags: U64): U64 {
+  s[S_NPEND] = 0u64
+  // the anchor's own pathLenConstraint bounds the non-self-issued intermediates under it
+  // (as OpenSSL and Go apply it; webpki ignores an anchor's basicConstraints)
+  if (!pathLenOk(subCaBelow(t, s, d +% 1u64), t[((((a & 127u64) *% 64u64) +% C_PATHLEN) & 8191u64)])) { return E_PATHLEN }
+  var pending = false
+  var key = a
+  for (kk in 0u64 until 8u64) {
+    if (kk <= d) {
+      val c = s[(((d -% kk)) & 7u64)]
+      val r = pathSig(cb, ab, t, s, c, key, flags)
+      if (r == E_PENDING_PQ) { pending = true } else if (r != X509_OK) { return r }
+      key = c
+    }
+  }
+  // name constraints: CA at level `top` (d + 1 is the anchor) over each certificate below
+  for (uu in 0u64 until 8u64) {
+    if (uu <= d) {
+      val top = d +% 1u64 -% uu                 // d + 1 (anchor) down to 1
+      val caSlot = if (top == d +% 1u64) { (((a) & 127u64) *% 64u64) } else { (((s[((top) & 7u64)]) & 127u64) *% 64u64) }
+      if ((t[(((caSlot) +% (C_FLAGS)) & 8191u64)] & F_NC) != 0u64) {
+        for (bb in 0u64 until 8u64) {
+          if (bb < top) {
+            val sub = s[((bb) & 7u64)]
+            val subSlot = (((sub) & 127u64) *% 64u64)
+            val exempt = bb > 0u64 && (t[(((subSlot) +% (C_FLAGS)) & 8191u64)] & F_SELF_ISSUED) != 0u64
+            if (!exempt) {
+              val r = if (top == d +% 1u64) { ncAllows(cb, t, subSlot, ab, caSlot, nc) } else { ncAllows(cb, t, subSlot, cb, caSlot, nc) }
+              if (r != X509_OK) { return r }
+            }
+          }
+        }
+      }
+    }
+  }
+  if (pending) { E_PENDING_PQ } else { X509_OK }
+}
+
+// The candidate slot `i` would repeat a (subject, SPKI) already on path[0..d]
+private fun onPath(cb: &Bytes, t: &Array<U64, 8192>, s: &Array<U64, 512>, d: U64, i: U64): Bool {
+  val ci = (((i) & 127u64) *% 64u64)
+  for (k in 0u64 until 8u64) {
+    if (k <= d) {
+      val pk = (((s[((k) & 7u64)]) & 127u64) *% 64u64)
+      if (t[(((pk) +% (C_SUB_LEN)) & 8191u64)] == t[(((ci) +% (C_SUB_LEN)) & 8191u64)] && t[(((pk) +% (C_SPKI_LEN)) & 8191u64)] == t[(((ci) +% (C_SPKI_LEN)) & 8191u64)] &&
+          bytesEq(cb, t[(((pk) +% (C_SUB_AT)) & 8191u64)], cb, t[(((ci) +% (C_SUB_AT)) & 8191u64)], t[(((ci) +% (C_SUB_LEN)) & 8191u64)]) &&
+          bytesEq(cb, t[(((pk) +% (C_SPKI_AT)) & 8191u64)], cb, t[(((ci) +% (C_SPKI_AT)) & 8191u64)], t[(((ci) +% (C_SPKI_LEN)) & 8191u64)])) { return true }
+    }
+  }
+  false
+}
+
+// The subject of slot `i` (in buffer sb) is the issuer of slot `c` (in cb)
+private fun issues(cb: &Bytes, sb: &Bytes, t: &Array<U64, 8192>, c: U64, i: U64): Bool {
+  val cs = (((c) & 127u64) *% 64u64)
+  val iss = (((i) & 127u64) *% 64u64)
+  t[(((cs) +% (C_ISS_LEN)) & 8191u64)] == t[(((iss) +% (C_SUB_LEN)) & 8191u64)] && bytesEq(cb, t[(((cs) +% (C_ISS_AT)) & 8191u64)], sb, t[(((iss) +% (C_SUB_AT)) & 8191u64)], t[(((iss) +% (C_SUB_LEN)) & 8191u64)])
+}
+
+// non-self-issued intermediates on path[1..d)
+private fun subCaBelow(t: &Array<U64, 8192>, s: &Array<U64, 512>, d: U64): U64 {
+  var n = 0u64
+  for (k in 1u64 until 8u64) {
+    if (k < d) { n = subCaNext(n, (t[((((((s[((k) & 7u64)]) & 127u64) *% 64u64)) +% (C_FLAGS)) & 8191u64)] & F_SELF_ISSUED) != 0u64) }
+  }
+  n
+}
+
+// Search for a path from the end entity (slot 0) to an anchor. `ncert`: chain slots
+// parsed (perr[i]: each one's parse error), `nanch`: anchor slots 16.. parsed (aerr).
+// X509_OK (the path is in s.path[0..*depth]), E_PENDING_PQ, or the most specific error.
+fun buildPath(cb: &Bytes, ab: &Bytes, t: &Array<U64, 8192>, s: &mut Array<U64, 512>, nc: &mut Array<U64, 1>, ncert: U64, perr: &Array<U64, 64>,
+    nanch: U64, aerr: &Array<U64, 64>, now: U64, flags: U64, depth: &mut Array<U64, 1>): U64 {
+  val purpose = flags & 3u64
+  val e0 = checkProps(t, 0u64, true, 0u64, now, purpose)
+  if (e0 != X509_OK) { return e0 }
+  s[((0) & 7u64)] = 0u64
+  s[(((0) & 7u64) + 8u64)] = 0u64
+  s[(((0) & 7u64) + 16u64)] = E_UNKNOWN_ISSUER
+  var d = 0u64
+  val ncand = nanch +% (if (ncert > 0u64) { ncert -% 1u64 } else { 0u64 })
+  var steps = 0u64
+  while (steps < 4000000u64) decreases (4000000u64 - steps) {
+    steps = steps +% 1u64
+    val di = d & 7u64
+    val cpos = di + 8u64
+    val c = if (cpos < 128u64) { s[cpos] } else { 0u64 }
+    if (cpos < 128u64) { s[cpos] = c +% 1u64 }
+    val head = s[((di) & 7u64)]
+    if (c < nanch) {
+      // a trust anchor
+      if (c < MAX_ANCHORS && aerr[c & 63u64] == X509_OK && issues(cb, ab, t, head, MAX_CHAIN +% c)) {
+        val ae = anchorOk(ab, t, (((MAX_CHAIN +% c) & 127u64) *% 64u64), now)
+        val r = if (ae != X509_OK) { ae } else { tryAnchor(cb, ab, t, s, nc, d, MAX_CHAIN +% c, flags) }
+        if (r == X509_OK || r == E_PENDING_PQ) { depth[0] = d; return r }
+        if (r == E_BUDGET) { return r }
+        s[(((di) & 7u64) + 16u64)] = moreSpecific(s[(((di) & 7u64) + 16u64)], r)
+      }
+    } else if (c < ncand) {
+      // an intermediate: slot 1 + (c - nanch)
+      val i = 1u64 +% (c -% nanch)
+      if (i < MAX_CHAIN) {
+        if (perr[i & 63u64] != X509_OK) {
+          s[(((di) & 7u64) + 16u64)] = moreSpecific(s[(((di) & 7u64) + 16u64)], perr[i & 63u64])
+        } else if (issues(cb, cb, t, head, i) && !onPath(cb, t, s, d, i)) {
+          if (d >= MAX_SUB_CA) {
+            s[(((di) & 7u64) + 16u64)] = moreSpecific(s[(((di) & 7u64) + 16u64)], E_DEPTH)
+          } else {
+            if (s[S_CALLS] == 0u64) { return E_BUDGET }
+            s[S_CALLS] = s[S_CALLS] -% 1u64
+            val nd = d +% 1u64
+            s[((nd) & 7u64)] = i
+            val e = checkProps(t, (((i) & 127u64) *% 64u64), false, subCaBelow(t, s, nd), now, purpose)
+            if (e != X509_OK) {
+              s[(((di) & 7u64) + 16u64)] = moreSpecific(s[(((di) & 7u64) + 16u64)], e)
+            } else {
+              d = nd
+              s[(((d) & 7u64) + 8u64)] = 0u64
+              s[(((d) & 7u64) + 16u64)] = E_UNKNOWN_ISSUER
+            }
+          }
+        }
+      }
+    } else {
+      // every candidate tried at this level
+      if (d == 0u64) { return s[(((0) & 7u64) + 16u64)] }
+      val e = s[(((di) & 7u64) + 16u64)]
+      d = d -% 1u64
+      s[(((d) & 7u64) + 16u64)] = moreSpecific(s[(((d) & 7u64) + 16u64)], e)
+    }
+  }
+  E_BUDGET
+}
+
+// ---- laws ---------------------------------------------------------------------------------
+
+// The count of intermediates below never decreases going up the path, and grows by one
+// exactly at a non-self-issued certificate
+law pathlen_count_step(c: U64, si: Bool): c >= 0xFFFFFFFFu64 ||
+  (subCaNext(c, si) >= c && (si || subCaNext(c, si) == c +% 1u64) && (!si || subCaNext(c, si) == c))
+  proof by bv
+
+// pathLen is anti-monotone in the count: a constraint met by a longer tail below is met by
+// every shorter one (so checking each CA where it stands checks every prefix)
+law pathlen_monotone(c: U64, c2: U64, pl: U64): !pathLenOk(c, pl) || c2 > c || pathLenOk(c2, pl)
+  proof by bv
+
+// A CA with pathLenConstraint 0 admits no non-self-issued intermediate below it, and one
+// with pathLen L admits exactly L
+law pathlen_zero(c: U64): !pathLenOk(c, 0u64) || c == 0u64
+  proof by bv
+law pathlen_exact(c: U64, pl: U64): pl == NO_PATHLEN || pathLenOk(c, pl) == (c <= pl)
+  proof by bv
+
+// The error kept is always one of the two, and never less specific than either
+law err_most_specific(a: U64, b: U64): (moreSpecific(a, b) == a || moreSpecific(a, b) == b) &&
+  errRank(moreSpecific(a, b)) >= errRank(a) && errRank(moreSpecific(a, b)) >= errRank(b)
+  proof by bv

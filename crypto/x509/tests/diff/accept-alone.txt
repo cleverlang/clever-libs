@@ -1,0 +1,2 @@
+# Cases clever-x509 accepts and OpenSSL 4.1.0, rustls-webpki and Go crypto/x509 all
+# reject, each with the reason it is right to accept (tests/diff/alone.py).

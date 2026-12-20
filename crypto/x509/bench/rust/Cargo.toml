@@ -1,0 +1,26 @@
+[package]
+name = "webpki_shim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "rustls-webpki (aws-lc-rs) as a C ABI staticlib: the differential tests' and benchmarks' webpki side for clever-x509"
+
+# Standalone package: never part of an enclosing workspace.
+[workspace]
+
+[lib]
+name = "webpki_shim"
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+# aws-lc-rs-unstable: webpki's ML-DSA algorithms
+webpki = { package = "rustls-webpki", version = "=0.103.16", default-features = false, features = ["std", "aws-lc-rs-unstable"] }
+pki-types = { package = "rustls-pki-types", version = "1", features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
