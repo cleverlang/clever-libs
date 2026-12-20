@@ -1,0 +1,73 @@
+package examples
+import cleverio.*
+
+// Tokio-style M:N async TCP echo server built on `cleverio`.
+//
+// Each accepted connection is handled by its own lightweight `suspend` task inside a
+// structured `scope { ... }` using `TcpListener.acceptAsync`, `Net.split()`,
+// `TcpStream.readAsync`, and `TcpStream.writeAllAsync` — zero manual state machines,
+// zero `unsafe`, compile-time data-race freedom!
+//
+// Usage: echo_server PORT MAX_CONNS
+
+fun parseDec(b: &Bytes): U64 {
+  var v = 0u64
+  for (i in 0u64 until b.len) {
+    if (b[i] >= 48u8 && b[i] <= 57u8) {
+      v = v *% 10u64 +% (b[i] -% 48u8).toU64()
+    }
+  }
+  v
+}
+
+suspend fun handleConnAsync(net: Net, connFd: U64, totalBytes: &Atomic<U64>) {
+  var myNet = net
+  val conn = TcpStream(connFd)
+  conn.setNoDelay(myNet, true)
+  var buf = Bytes.zeros(4096u64)
+  var echoed = 0u64
+  while (true) {
+    val n = conn.readAsync(myNet, buf)
+    if (n == 0u64 || n == fsFail) { break }
+    val w = conn.writeAllAsync(myNet, buf.sub(0u64, n))
+    if (w < n) { break }
+    echoed = echoed +% w
+  }
+  conn.close(myNet)
+  val _ = totalBytes.fetchAdd(echoed)
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net0, args) = io
+  var net = net0
+  val port = if (args.len() >= 1u64) { parseDec(args.bytes(0u64)) } else { 0u64 }
+  val maxConns = if (args.len() >= 2u64) { parseDec(args.bytes(1u64)) } else { 64u64 }
+
+  val listener = tcpBindLoopback(net, port)
+  if (!listener.isValid()) {
+    err.println(b"echo_server: bind failed")
+    return 1u8
+  }
+  err.write(b"READY ")
+  err.printU64(listener.boundPort)
+
+  val totalBytes = Atomic<U64>(0u64)
+  scope {
+    var accepted = 0u64
+    while (accepted < maxConns) {
+      val conn = listener.acceptAsync(net)
+      if (!conn.isValid()) { break }
+      val connFd = conn.handle
+      val (connNet, restNet) = net.split()
+      net = restNet
+      spawn {
+        handleConnAsync(connNet, connFd, totalBytes)
+      }
+      accepted = accepted +% 1u64
+    }
+  }
+  listener.close(net)
+  out.write(b"ECHOED ")
+  out.printU64(totalBytes.load())
+  0u8
+}

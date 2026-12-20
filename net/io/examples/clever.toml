@@ -1,0 +1,5 @@
+[package]
+name = "examples"
+
+[deps]
+cleverio = { path = ".." }

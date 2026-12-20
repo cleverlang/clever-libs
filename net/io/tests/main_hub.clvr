@@ -1,0 +1,8 @@
+package tests
+import examples.runChatHub
+
+private suspend fun main(io: Io): U8 {
+  val result = runChatHub(20u64)
+  io.out.printU64(result)
+  if (result == 584u64) { 0u8 } else { 1u8 }
+}

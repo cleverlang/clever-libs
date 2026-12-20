@@ -1,0 +1,22 @@
+[package]
+name = "cleverio_tokio_ref"
+version = "0.1.0"
+edition = "2021"
+description = "Apples-to-apples Rust Tokio 1.x benchmark harness for cleverio"
+
+[[bin]]
+name = "tokio_bench"
+path = "src/main.rs"
+
+[[bin]]
+name = "tcp_load"
+path = "src/tcp_load.rs"
+
+[dependencies]
+tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "net", "io-util", "time", "macros"] }
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "fat"
+codegen-units = 1

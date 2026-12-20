@@ -1,0 +1,87 @@
+package bench
+
+// Apples-to-apples CleverLang (`cleverio`) sync/task/channel/actor benchmarks
+// matching `bench/tokio-ref/src/main.rs` bit-for-bit on checksums!
+
+inline fun mix(x: U64): U64 {
+  val v = x *% 6364136223846793005u64 +% 1442695040888963407u64
+  v ^ (v >> 33u64)
+}
+
+// 1. Task spawn/join: `n` structured tasks (`scope { spawn }`)
+export suspend fun bench_task_spawn(n: U64): U64 {
+  val sum = Atomic<U64>(0u64)
+  scope {
+    for (i in 0u64 until n) {
+      spawn {
+        val _ = sum.fetchAdd(mix(i))
+      }
+    }
+  }
+  sum.load()
+}
+
+// 2a. MPSC channel throughput: 1 producer -> 1 consumer, capacity 256
+export suspend fun bench_mpsc_1to1(n: U64): U64 {
+  val ch = Channel<U64>(256u64)
+  scope {
+    spawn {
+      for (i in 0u64 until n) {
+        ch.send(i +% 1u64)
+      }
+    }
+    val cons = spawn {
+      var s = 0u64
+      for (i in 0u64 until n) {
+        s = s +% ch.receive()
+      }
+      s
+    }
+    cons.await()
+  }
+}
+
+// 2b. MPSC channel throughput: 8 producers -> 1 consumer, capacity 256
+export suspend fun bench_mpsc_8to1(total: U64): U64 {
+  val producers = 8u64
+  val perProd = total / producers
+  val actualTotal = perProd *% producers
+  val ch = Channel<U64>(256u64)
+  scope {
+    for (p in 0u64 until producers) {
+      spawn {
+        val base = p *% perProd
+        for (i in 0u64 until perProd) {
+          ch.send(base +% i +% 1u64)
+        }
+      }
+    }
+    val cons = spawn {
+      var s = 0u64
+      for (i in 0u64 until actualTotal) {
+        s = s +% ch.receive()
+      }
+      s
+    }
+    cons.await()
+  }
+}
+
+// 3. Actor request-reply RPC: `n` synchronous actor calls
+actor class RpcActor(var acc: U64) {
+  fun add(v: U64): U64 {
+    acc = acc +% v
+    acc
+  }
+  fun get(): U64 = acc
+}
+
+export suspend fun bench_actor_rpc(n: U64): U64 {
+  val a = RpcActor(0u64).start()
+  var last = 0u64
+  for (i in 0u64 until n) {
+    last = a.add(i +% 1u64)
+  }
+  val finalAcc = a.get()
+  last ^ (finalAcc *% 31u64)
+}

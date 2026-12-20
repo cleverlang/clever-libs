@@ -1,0 +1,132 @@
+package cleverio
+
+// Capability-confined filesystem helpers & directory traversal over `Fs`.
+//
+// `Fs.split()` supports concurrent directory walks; `fsSendFile` transfers a file range to TCP.
+
+// Read entire file `path` into `out` (returns bytes read, or `fsFail` on error).
+fun fsReadAll(fs: &mut Fs, path: &Bytes, out: &mut Buf<U8>): U64 {
+  val h = fs.open(path, 0u64)
+  if (h == 0u64) { return fsFail }
+  var chunk = Bytes.zeros(16384u64)
+  var total = 0u64
+  var steps = 1048576u64
+  while (steps > 0u64) decreases (steps) {
+    steps = steps -% 1u64
+    val n = fs.read(h, chunk)
+    if (n == 0u64) { break }
+    if (n == fsFail || n > chunk.len) {
+      fs.close(h)
+      return fsFail
+    }
+    out.append(chunk.sub(0u64, n))
+    total = total +% n
+  }
+  fs.close(h)
+  total
+}
+
+// Write all bytes of `payload` to `path` (creating or truncating). Returns bytes written or `fsFail`.
+fun fsWriteAll(fs: &mut Fs, path: &Bytes, payload: &Bytes): U64 {
+  val h = fs.open(path, 1u64)
+  if (h == 0u64) { return fsFail }
+  var written = 0u64
+  var ok = true
+  while (ok && written < payload.len) decreases (payload.len -% written) {
+    val n = fs.write(h, payload.sub(written, payload.len -% written))
+    if (n == 0u64 || n == fsFail || n > payload.len -% written) {
+      ok = false
+    } else {
+      written = written +% n
+    }
+  }
+  fs.close(h)
+  if (ok) { written } else { fsFail }
+}
+
+// Copy file `srcPath` to `dstPath` in 16 KiB chunks. Returns bytes copied or `fsFail`.
+fun fsCopyFile(fs: &mut Fs, srcPath: &Bytes, dstPath: &Bytes): U64 {
+  val rh = fs.open(srcPath, 0u64)
+  if (rh == 0u64) { return fsFail }
+  val wh = fs.open(dstPath, 1u64)
+  if (wh == 0u64) {
+    fs.close(rh)
+    return fsFail
+  }
+  var buf = Bytes.zeros(16384u64)
+  var total = 0u64
+  var failed = false
+  var steps = 1048576u64
+  while (steps > 0u64 && !failed) decreases (steps) {
+    steps = steps -% 1u64
+    val n = fs.read(rh, buf)
+    if (n == 0u64) { break }
+    if (n == fsFail || n > buf.len) { failed = true; break }
+    var off = 0u64
+    while (off < n) decreases (n -% off) {
+      val w = fs.write(wh, buf.sub(off, n -% off))
+      if (w == 0u64 || w == fsFail || w > n -% off) { failed = true; break }
+      off = off +% w
+    }
+    if (!failed) { total = total +% n }
+  }
+  fs.close(rh)
+  fs.close(wh)
+  if (failed) { fsFail } else { total }
+}
+
+// Count regular files and total bytes under `dir` (non-recursive).
+// Returns `(fileCount << 32) | (totalBytes & 0xFFFFFFFF)` or `fsFail`.
+fun fsDirSummary(fs: &mut Fs, dir: &Bytes): U64 {
+  var name = Bytes.zeros(256u64)
+  var files = 0u64
+  var totalBytes = 0u64
+  for (k in 0u64 until 65536u64) {
+    val nlen = fs.entry(dir, k, name)
+    if (nlen == fsFail) { break }
+    if (nlen > 0u64 && nlen <= name.len) {
+      var full = Bytes()
+      if (dir.len > 0u64 && !(dir.len == 1u64 && dir[0u64] == 46u8)) {
+        full.append(dir)
+        full.push(47u8)
+      }
+      full.append(name.sub(0u64, nlen))
+      if (fs.isDir(full) == 0u64) {
+        val sz = fs.size(full)
+        if (sz != fsFail) {
+          files = files +% 1u64
+          totalBytes = totalBytes +% sz
+        }
+      }
+    }
+  }
+  (files << 32u64) | (totalBytes & 0xFFFFFFFFu64)
+}
+
+// Zero-copy send of a file at `path` directly to a connected `TcpStream` via `Net.sendFile`.
+// Returns bytes sent, or `fsFail` on error.
+fun fsSendFile(net: &mut Net, fs: &mut Fs, stream: &TcpStream, path: &Bytes, off: U64, len: U64): U64 {
+  val fh = fs.open(path, 0u64)
+  if (fh == 0u64) { return fsFail }
+  val sent = stream.sendFile(net, fh, off, len)
+  fs.close(fh)
+  sent
+}
+
+// Scan one directory here and the other in a child task using `Fs.split()`.
+// Returns packed `((filesA + filesB) << 32) | ((bytesA + bytesB) & 0xFFFFFFFF)`.
+suspend fun fsConcurrentDirPair(fs: Fs, dirA: &Bytes, dirB: &Bytes): U64 {
+  val (fsA, fsB) = fs.split()
+  scope {
+    val first = spawn {
+      var a = fsA
+      fsDirSummary(a, dirA)
+    }
+    var b = fsB
+    val r2 = fsDirSummary(b, dirB)
+    val r1 = first.await()
+    val files = (r1 >> 32u64) +% (r2 >> 32u64)
+    val bytes = (r1 & 0xFFFFFFFFu64) +% (r2 & 0xFFFFFFFFu64)
+    (files << 32u64) | (bytes & 0xFFFFFFFFu64)
+  }
+}

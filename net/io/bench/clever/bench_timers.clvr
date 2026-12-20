@@ -1,0 +1,40 @@
+package bench
+import cleverio.*
+
+// Apples-to-apples 10,000-timer storm benchmark matching `bench/tokio-ref/src/main.rs::bench_timer_storm`:
+//   - Spawns `N` concurrent tasks inside `scope { ... }`
+//   - Task `i` sleeps `ms = 1 + (i * 17) % 50` ms via `Clock.sleepMs`
+//   - Accumulates exact checksum `sum(ms)` (255000 for N=10000)
+//   - Prints "timer_storm <N> <CHECKSUM> <SECS>" (using `Clock.now()` monotonic nanoseconds).
+
+suspend fun sleepOne(clk: Clock, ms: U64, sum: &Atomic<U64>) {
+  var c = clk
+  sleepMs(c, ms)
+  val _ = sum.fetchAdd(ms)
+}
+
+private suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clk0, rng, net, args) = io
+  var clk = clk0
+  val n = if (args.len() >= 1u64) { parseDec(args.bytes(0u64)) } else { 10000u64 }
+
+  val sum = Atomic<U64>(0u64)
+  val t0 = clk.now()
+  scope {
+    var i = 0u64
+    while (i < n) {
+      val (tClk, restClk) = clk.split()
+      clk = restClk
+      val ms = 1u64 +% ((i *% 17u64) % 50u64)
+      spawn {
+        sleepOne(tClk, ms, sum)
+      }
+      i = i +% 1u64
+    }
+  }
+  val t1 = clk.now()
+  val elapsedNs = if (t1 >= t0) { t1 -% t0 } else { 0u64 }
+
+  out.println(benchResult("timer_storm", n, sum.load(), elapsedNs).utf8)
+  0u8
+}

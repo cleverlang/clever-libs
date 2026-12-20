@@ -1,0 +1,82 @@
+package bench
+import cleverio.*
+
+// Apples-to-apples async TCP echo server matching `bench/tokio-ref/src/main.rs::run_tcp_echo`:
+//   - Binds 127.0.0.1:<PORT> (port 0 = ephemeral)
+//   - Prints "READY <local_port>"
+//   - Accepts `MAX_CONNS` connections concurrently via `acceptAsync` + `scope { spawn }`
+//   - Per-connection 4 KiB buffer, `TCP_NODELAY`, echoes all bytes until EOF via `readAsync`/`writeAllAsync`
+//   - Prints "ECHOED <total_bytes>" after all connections drain cleanly.
+
+suspend fun echoConn(net: Net, connFd: U64, totalBytes: &Atomic<U64>) {
+  var myNet = net
+  val conn = TcpStream(connFd)
+  conn.setNoDelay(myNet, true)
+  if (myNet.setNonBlock(connFd) == fsFail) {
+    conn.close(myNet)
+    return
+  }
+  var buf = Bytes.zeros(4096u64)
+  var echoed = 0u64
+  while (true) {
+    val n = conn.read(myNet, buf)
+    if (n == netAgain) {
+      clvWaitRead(connFd -% 1u64)
+    } else if (n == 0u64 || n == fsFail) {
+      break
+    } else {
+      val w = conn.write(myNet, buf.sub(0u64, n))
+      if (w == n) {
+        echoed = echoed +% w
+      } else if (w == netAgain) {
+        val w2 = conn.writeAllAsync(myNet, buf.sub(0u64, n))
+        if (w2 < n) { break }
+        echoed = echoed +% w2
+      } else if (w == 0u64 || w == fsFail) {
+        break
+      } else {
+        val rem = n -% w
+        val w2 = conn.writeAllAsync(myNet, buf.sub(w, rem))
+        if (w2 < rem) { break }
+        echoed = echoed +% w +% w2
+      }
+    }
+  }
+  conn.close(myNet)
+  val _ = totalBytes.fetchAdd(echoed)
+}
+
+private suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net0, args) = io
+  var net = net0
+  val port = if (args.len() >= 1u64) { parseDec(args.bytes(0u64)) } else { 0u64 }
+  val maxConns = if (args.len() >= 2u64) { parseDec(args.bytes(1u64)) } else { 1000u64 }
+
+  val listener = tcpBindLoopback(net, port)
+  if (!listener.isValid()) {
+    err.println(b"bench_tcp_echo: bind failed")
+    return 1u8
+  }
+  err.write(b"READY ")
+  err.printU64(listener.boundPort)
+
+  val totalBytes = Atomic<U64>(0u64)
+  scope {
+    var accepted = 0u64
+    while (accepted < maxConns) {
+      val conn = listener.acceptAsync(net)
+      if (!conn.isValid()) { break }
+      val connFd = conn.handle
+      val (cNet, restNet) = net.split()
+      net = restNet
+      spawn {
+        echoConn(cNet, connFd, totalBytes)
+      }
+      accepted = accepted +% 1u64
+    }
+  }
+  listener.close(net)
+  out.write(b"ECHOED ")
+  out.printU64(totalBytes.load())
+  0u8
+}

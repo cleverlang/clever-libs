@@ -1,0 +1,217 @@
+package tests
+import cleverio.*
+
+// Live async reactor stress and integration test:
+//   1. 1,000 async TCP connections in batches of 100 using `LengthDelimited` + `send2Async`
+//   2. 1,000 concurrent async `sleepMs` timers + `intervalTick`
+//   3. `SO_REUSEPORT` (`tcpBindReusePort`) dual-listener verification
+//   4. Concurrent `Fs.split()` directory traversal (`fsConcurrentDirPair`) + zero-copy `fsSendFile`
+
+suspend fun framedServerConn(net: Net, connFd: U64, okCount: &Atomic<U64>) {
+  var n = net
+  val conn = TcpStream(connFd)
+  var rx = Bytes.zeros(16u64)
+  val got = conn.readExactAsync(n, rx, 12u64)
+  if (got == 12u64 && lenDelimDecode(rx, 0u64, got, 1024u64) == 12u64) {
+    val sent = conn.writeVectoredAsync(n, rx.sub(0u64, 4u64), rx.sub(4u64, 8u64))
+    if (sent == 12u64) {
+      val _ = okCount.fetchAdd(1u64)
+    }
+  }
+  conn.close(n)
+}
+
+suspend fun framedClientConn(net: Net, port: U64, id: U64, okCount: &Atomic<U64>) {
+  var n = net
+  val conn = tcpConnectAsync(n, b"127.0.0.1", port)
+  if (!conn.isValid()) { return }
+  var payload = Bytes.zeros(8u64)
+  payload[0u64] = ((id >> 8u64) & 0xFFu64).truncU8()
+  payload[1u64] = (id & 0xFFu64).truncU8()
+  payload[2u64] = 0x43u8
+  payload[3u64] = 0x4Cu8
+  payload[4u64] = 0x56u8
+  payload[5u64] = 0x49u8
+  payload[6u64] = 0x4Fu8
+  payload[7u64] = 0x21u8
+  var wire = Bytes.zeros(12u64)
+  val enc = lenDelimEncode(wire, 0u64, payload, 0u64, 8u64, 1024u64)
+  if (enc == 12u64) {
+    val sent = conn.writeAllAsync(n, wire)
+    if (sent == 12u64) {
+      var reply = Bytes.zeros(12u64)
+      val got = conn.readExactAsync(n, reply, 12u64)
+      if (got == 12u64 &&
+          lenDelimDecode(reply, 0u64, got, 1024u64) == 12u64 &&
+          reply[4u64] == payload[0u64] &&
+          reply[5u64] == payload[1u64] &&
+          reply[11u64] == 0x21u8) {
+        val _ = okCount.fetchAdd(1u64)
+      }
+    }
+  }
+  conn.close(n)
+}
+
+suspend fun framedAcceptor(net: Net, listener: TcpListener, total: U64, srvOk: &Atomic<U64>) {
+  var cur = net
+  scope {
+    var accepted = 0u64
+    while (accepted < total) {
+      val conn = listener.acceptAsync(cur)
+      if (!conn.isValid()) { break }
+      val connFd = conn.handle
+      val (cNet, rest) = cur.split()
+      cur = rest
+      spawn {
+        framedServerConn(cNet, connFd, srvOk)
+      }
+      accepted = accepted +% 1u64
+    }
+  }
+  listener.close(cur)
+}
+
+suspend fun timerTask(clk: Clock, ms: U64, okCount: &Atomic<U64>) {
+  var c = clk
+  val t0 = c.now()
+  sleepMs(c, ms)
+  val t1 = c.now()
+  val elapsed = if (t1 >= t0) { t1 -% t0 } else { 0u64 }
+  // Allow slight OS timer slack (>= ms/2)
+  if (elapsed >= ms *% 500000u64) {
+    val _ = okCount.fetchAdd(1u64)
+  }
+}
+
+private suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs0, clk0, rng0, net0, args) = io
+  var fs = fs0
+  var clk = clk0
+  var net = net0
+
+  // Limit concurrent connections to respect ulimit -n.
+  val totalConns = 1000u64
+  val batchSize = 100u64
+  val listener = tcpBindLoopback(net, 0u64)
+  if (!listener.isValid()) {
+    err.println(b"FAIL: tcpBindLoopback")
+    return 1u8
+  }
+  val port = listener.boundPort
+  val srvOk = Atomic<U64>(0u64)
+  val cliOk = Atomic<U64>(0u64)
+  val (srvNet, cliNet0) = net.split()
+  var cliNet = cliNet0
+
+  // ---- 2. 1,000 concurrent async timers (2..21 ms) running simultaneously with TCP! ----
+  val totalTimers = 1000u64
+  val tmrOk = Atomic<U64>(0u64)
+
+  scope {
+    spawn {
+      framedAcceptor(srvNet, listener, totalConns, srvOk)
+    }
+
+    var ti = 0u64
+    while (ti < totalTimers) {
+      val (tClk, restClk) = clk.split()
+      clk = restClk
+      val ms = 2u64 +% (ti % 20u64)
+      spawn {
+        timerTask(tClk, ms, tmrOk)
+      }
+      ti = ti +% 1u64
+    }
+
+    var launched = 0u64
+    while (launched < totalConns) {
+      scope {
+        var b = 0u64
+        while (b < batchSize && launched +% b < totalConns) {
+          val (cNet, restNet) = cliNet.split()
+          cliNet = restNet
+          val id = launched +% b
+          spawn {
+            framedClientConn(cNet, port, id, cliOk)
+          }
+          b = b +% 1u64
+        }
+      }
+      launched = launched +% batchSize
+    }
+  }
+
+  if (srvOk.load() != totalConns || cliOk.load() != totalConns || tmrOk.load() != totalTimers) {
+    err.write(b"FAIL async_1000: srv=")
+    err.printU64(srvOk.load())
+    err.write(b" cli=")
+    err.printU64(cliOk.load())
+    err.write(b" tmr=")
+    err.printU64(tmrOk.load())
+    return 1u8
+  }
+
+  // ---- 3. Periodic intervalTick check (3 ticks × 5ms) ----
+  val ivStart = clk.now()
+  var tick = ivStart
+  tick = intervalTick(clk, tick, 5u64)
+  tick = intervalTick(clk, tick, 5u64)
+  tick = intervalTick(clk, tick, 5u64)
+  if (clk.now() < ivStart +% 8000000u64) {
+    err.println(b"FAIL: intervalTick elapsed too short")
+    return 1u8
+  }
+
+  // ---- 4. SO_REUSEPORT dual-listener check ----
+  val rp1 = tcpBindReusePort(cliNet, b"127.0.0.1", 0u64)
+  if (!rp1.isValid()) {
+    err.println(b"FAIL: tcpBindReusePort 1")
+    return 1u8
+  }
+  val rp2 = tcpBindReusePort(cliNet, b"127.0.0.1", rp1.boundPort)
+  if (!rp2.isValid()) {
+    err.println(b"FAIL: tcpBindReusePort 2")
+    return 1u8
+  }
+  rp1.close(cliNet)
+  rp2.close(cliNet)
+
+  // ---- 5. Concurrent Fs.split() traversal + zero-copy fsSendFile ----
+  fs.mkdir(b"dirA")
+  fs.mkdir(b"dirB")
+  val w1 = fsWriteAll(fs, b"dirA/f1.txt", b"hello_zero_copy!")
+  val w2 = fsWriteAll(fs, b"dirB/f2.txt", b"cleverio_fs_split!")
+  if (w1 != 16u64 || w2 != 18u64) {
+    err.println(b"FAIL: setup dirA/dirB")
+    return 1u8
+  }
+  val (fsWalk, fsSend) = fs.split()
+  val pairSummary = fsConcurrentDirPair(fsWalk, b"dirA", b"dirB")
+  val pFiles = pairSummary >> 32u64
+  val pBytes = pairSummary & 0xFFFFFFFFu64
+  if (pFiles != 2u64 || pBytes != 34u64) {
+    err.println(b"FAIL: fsConcurrentDirPair")
+    return 1u8
+  }
+
+  // Test zero-copy fsSendFile over TCP loopback
+  val sfL = tcpBindLoopback(cliNet, 0u64)
+  val sfCli = tcpConnect(cliNet, b"127.0.0.1", sfL.boundPort)
+  val sfSrv = sfL.accept(cliNet)
+  var fsSendMut = fsSend
+  val sfSent = fsSendFile(cliNet, fsSendMut, sfSrv, b"dirA/f1.txt", 6u64, 9u64)
+  var sfRx = Bytes.zeros(16u64)
+  val sfGot = sfCli.readExact(cliNet, sfRx, 9u64)
+  sfCli.close(cliNet)
+  sfSrv.close(cliNet)
+  sfL.close(cliNet)
+  // Expect "zero_copy" (offset 6, len 9)
+  if (sfSent != 9u64 || sfGot != 9u64 || sfRx[0u64] != 122u8 || sfRx[8u64] != 121u8) {
+    err.println(b"FAIL: fsSendFile")
+    return 1u8
+  }
+
+  out.println(b"LIVE_ASYNC_NET_1000_OK")
+  0u8
+}

@@ -1,0 +1,58 @@
+package bench
+import std.strings.*
+
+fun parseDec(b: &Bytes): U64 {
+  val parsed = parseU64In(b, 0u64, b.len, 10u32)
+  when (parsed) {
+    is Ok -> parsed.value
+    is Err -> 0u64
+  }
+}
+
+fun benchResult(name: &String, n: U64, checksum: U64, ns: U64): String {
+  var line = stringBuilder()
+  line.add(name)
+  line.add(" ")
+  line.addU64(n)
+  line.add(" ")
+  line.addU64(checksum)
+  line.add(" ")
+  line.addFixed(ns.toF64() / 1000000000.0, 6u32)
+  line.build()
+}
+
+private suspend fun main(io: Io): U8 {
+  if (io.args.len() < 2u64 || io.args.len() > 3u64) {
+    io.err.println(b"usage: clever_bench <bench> <n> [reps]")
+    return 2u8
+  }
+  val name = io.args.bytes(0u64)
+  val n = parseDec(io.args.bytes(1u64))
+  val reps = if (io.args.len() == 3u64) { parseDec(io.args.bytes(2u64)) } else { 1u64 }
+  if (n == 0u64 || reps == 0u64) {
+    io.err.println(b"n and reps must be positive integers")
+    return 2u8
+  }
+  var best = 0xFFFFFFFFFFFFFFFFu64
+  var checksum = 0u64
+  for (r in 0u64 until reps) {
+    val start = io.clock.now()
+    if (name == b"task_spawn") {
+      checksum = bench_task_spawn(n)
+    } else if (name == b"mpsc_1to1") {
+      checksum = bench_mpsc_1to1(n)
+    } else if (name == b"mpsc_8to1") {
+      checksum = bench_mpsc_8to1(n)
+    } else if (name == b"actor_rpc") {
+      checksum = bench_actor_rpc(n)
+    } else {
+      io.err.write(b"unknown bench: ")
+      io.err.println(name)
+      return 2u8
+    }
+    val elapsed = io.clock.now() -% start
+    if (elapsed < best) { best = elapsed }
+  }
+  io.out.println(benchResult(String(name), n, checksum, best).utf8)
+  0u8
+}
