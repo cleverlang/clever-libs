@@ -106,10 +106,10 @@ fun recSize(cap: U64): U64 =
 private inline fun live(st: &Slice<U64>): Bool =
   st.len >= REC_MIN && st[R_MAGIC] == REC_MAGIC && recSize(st[R_CAP]) != 0u64 && st.len >= recSize(st[R_CAP])
 
-private inline fun get(st: &Slice<U64>, i: U64): U64 = if (i < st.len) { st[i] } else { 0u64 }
-private inline fun put(st: &mut Slice<U64>, i: U64, v: U64) { if (i < st.len) { st[i] = v } }
+inline fun get(st: &Slice<U64>, i: U64): U64 = if (i < st.len) { st[i] } else { 0u64 }
+inline fun put(st: &mut Slice<U64>, i: U64, v: U64) { if (i < st.len) { st[i] = v } }
 
-private inline fun spaceAt(s: U64): U64 = 24u64 +% 8u64 *% s
+inline fun spaceAt(s: U64): U64 = 24u64 +% 8u64 *% s
 private inline fun slotBase(s: U64): U64 = if (s == 2u64) { SLOT0 } else { 64u64 +% 192u64 *% s }
 private inline fun slotCount(st: &Slice<U64>, s: U64): U64 = if (s == 2u64) { get(st, R_CAP) } else { 64u64 }
 // where packet pn's slot is
@@ -687,4 +687,25 @@ fun ackSetForget(rs: &mut Slice<U64>, pn: U64): U64 {
   rs[0] = m
   rs[1] = pn +% 1u64
   0u64
+}
+
+// Bounded connection scheduler only. A long run of ACK-only packets can
+// advance HI past an outstanding packet before its timer fires. At ring
+// pressure retire the oldest slot as lost, so a probe can still be sent.
+// The caller returns the associated frame to its ready queue.
+fun recMakeRoom(st: &mut Slice<U64>, s: U64, now: U64): U64 {
+  val sp = spaceAt(s)
+  val lo = get(st, sp +% RS_LO)
+  val hi = get(st, sp +% RS_HI)
+  if (hi -% lo != 64u64) { return NO_PN }
+  val at = slotOf(slotBase(s), 64u64, lo)
+  if (get(st, at) == lo +% 1u64) {
+    val fw = get(st, at +% 2u64)
+    put(st, at, 0u64)
+    unflight(st, sp, fw)
+    put(st, R_LOST, get(st, R_LOST) +% 1u64)
+    if (((fw >> 32) & SF_INFLIGHT) != 0u64) { ccEvent(st, get(st, at +% 1u64), now) }
+  }
+  trim(st, s)
+  lo
 }

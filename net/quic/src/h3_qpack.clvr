@@ -135,7 +135,7 @@ fun writeInt(out: &mut Bytes, o: U64, v: U64, n: U64, first: U64): U64 {
 
 // n bytes of QS_DATA (n is at most 64) at out[o]: the end, or E_SPACE. Where there is room,
 // whole 16-byte pieces (the bytes past n are written over later, or are past the result).
-private inline fun putStatic(out: &mut Bytes, o: U64, from: U64, n: U64): U64 {
+inline fun putStatic(out: &mut Bytes, o: U64, from: U64, n: U64): U64 {
   if (o <= out.len && out.len - o >= 64u64 && from <= 1344u64) {
     Vec<U8, 16>.loadLe(QS_DATA, from).storeLe(out, o)
     if (n > 16u64) {
@@ -265,7 +265,7 @@ private inline fun copyLit(out: &mut Bytes, o: U64, b: &Bytes, p: U64, n: U64): 
 
 // the string at b[p] whose first byte has an n-bit length prefix and the Huffman flag `h`:
 // (the offset after it, the end in out), or (error, 0)
-private fun readString(b: &Bytes, p: U64, n: U64, h: U64, out: &mut Bytes, o: U64): (U64, U64) {
+fun readString(b: &Bytes, p: U64, n: U64, h: U64, out: &mut Bytes, o: U64): (U64, U64) {
   val huff = (byteAt(b, p) & h) != 0u64
   val (len, q) = readInt(b, p, n)
   if (isErr(len)) { return (len, 0u64) }
@@ -356,7 +356,7 @@ fun qpackDecode(b: &Bytes, out: &mut Bytes, fields: &mut Slice<U32>, flags: U64,
 // ---- the encoder -----------------------------------------------------------------------------------
 
 // the string src[i .. i + n) with an n-bit length prefix, Huffman-coded unless that is longer
-private fun writeString(out: &mut Bytes, o: U64, src: &Bytes, i: U64, n: U64, prefix: U64, first: U64): U64 {
+fun writeString(out: &mut Bytes, o: U64, src: &Bytes, i: U64, n: U64, prefix: U64, first: U64): U64 {
   if (isErr(o)) { return o }
   val mask = prefixMask(prefix)
   if (n < mask && o < out.len) {

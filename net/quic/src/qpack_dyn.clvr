@@ -1,0 +1,369 @@
+package quic
+
+// RFC 9204. One table per direction. Entry descriptors wrap every 128
+// insertions, text every 4096 bytes. RFC occupancy includes 32 bytes per
+// entry, so any live set fits both rings. The encoder also keeps a FIFO
+// of up to 32 outstanding sections (stream, required count, lowest index).
+const Q_WORDS: U64 = 1024
+const Q_TAG: U64 = 0x515041434b000001u64
+const Q_MAX: U64 = 1
+const Q_CAP: U64 = 2
+const Q_SIZE: U64 = 3
+const Q_FIRST: U64 = 4
+const Q_COUNT: U64 = 5
+const Q_HEAD: U64 = 6
+const Q_SENDER: U64 = 7
+const Q_KNOWN: U64 = 8
+const Q_PENDING: U64 = 9
+const Q_BLOCKED: U64 = 10
+const E_BLOCKED: U64 = 0xffff_ffff_ffff_ff17u64
+
+inline fun qSlot(i: U64): U64 = 128u64 +% (i & 127u64) *% 3u64
+inline fun qSection(i: U64): U64 = 16u64 +% i *% 3u64
+inline fun qPresent(first: U64, count: U64, i: U64): Bool = first <= i && i < count
+inline fun qRelative(base: U64, i: U64): U64 = base -% i -% 1u64
+inline fun qPost(base: U64, i: U64): U64 = base +% i
+inline fun qFits(used: U64, extra: U64, cap: U64): Bool = used <= cap && extra <= cap -% used
+inline fun qLive(q: &Slice<U64>): Bool = q.len >= Q_WORDS && get(q, 0u64) == Q_TAG &&
+  get(q, Q_MAX) <= 4096u64 && get(q, Q_CAP) <= get(q, Q_MAX) && get(q, Q_SIZE) <= get(q, Q_CAP) &&
+  get(q, Q_COUNT) <= PN_MAX && get(q, Q_COUNT) -% get(q, Q_FIRST) <= 128u64 && get(q, Q_PENDING) <= 32u64
+
+fun qInit(q: &mut Slice<U64>, maximum: U64, sender: U64, blocked: U64): U64 {
+  if (q.len < Q_WORDS || maximum > 4096u64 || sender > 1u64 || blocked > PN_MAX) { return E_ARG }
+  for (i in 0u64 until Q_WORDS) { put(q, i, 0u64) }
+  put(q, 0u64, Q_TAG)
+  put(q, Q_MAX, maximum)
+  put(q, Q_SENDER, sender)
+  put(q, Q_BLOCKED, minU(blocked, 32u64))
+  0u64
+}
+
+// Compute the eviction frontier before committing any change. The local
+// encoder conservatively pins everything from its oldest reference on.
+fun qRoom(q: &mut Slice<U64>, cap: U64, extra: U64): U64 {
+  if (cap > get(q, Q_MAX) || extra > cap) { return E_QPACK }
+  var size = get(q, Q_SIZE)
+  var first = get(q, Q_FIRST)
+  var pin = get(q, Q_KNOWN)
+  for (i in 0u64 until get(q, Q_PENDING)) { pin = minU(pin, get(q, qSection(i) +% 2u64)) }
+  for (i in 0u64 until 128u64) {
+    if (qFits(size, extra, cap)) { break }
+    if (first >= get(q, Q_COUNT) || (get(q, Q_SENDER) != 0u64 && first >= pin)) { return E_QPACK }
+    val a = qSlot(first)
+    val cost = 32u64 +% get(q, a +% 1u64) +% get(q, a +% 2u64)
+    if (cost > size) { return E_STATE }
+    size = size -% cost
+    first = first +% 1u64
+  }
+  if (!qFits(size, extra, cap)) { return E_QPACK }
+  put(q, Q_FIRST, first)
+  put(q, Q_SIZE, size +% extra)
+  put(q, Q_CAP, cap)
+  0u64
+}
+
+// Copy a name or whole entry. Return the end offset and name length.
+fun qCopy(q: &Slice<U64>, idx: U64, stat: Bool, whole: Bool, out: &mut Bytes, o: U64): (U64, U64) {
+  if (stat) {
+    if (idx >= 99u64) { return (E_QPACK, 0u64) }
+    val n = QS_NLEN[idx].toU64()
+    val p = putStatic(out, o, QS_NOFF[idx].toU64(), n)
+    if (isErr(p) || !whole) { return (p, n) }
+    return (putStatic(out, p, QS_VOFF[idx].toU64(), QS_VLEN[idx].toU64()), n)
+  }
+  if (!qPresent(get(q, Q_FIRST), get(q, Q_COUNT), idx)) { return (E_QPACK, 0u64) }
+  val a = qSlot(idx)
+  val nl = get(q, a +% 1u64)
+  val vl = if (whole) { get(q, a +% 2u64) } else { 0u64 }
+  if (nl > 4096u64 || vl > 4096u64 || o > out.len || nl +% vl > out.len - o) { return (E_SPACE, 0u64) }
+  for (i in 0u64 until nl +% vl) {
+    val p = o +% i
+    if (p < out.len) { out[p] = packedRead(q, 512u64, (get(q, a) +% i) & 4095u64).truncU8() }
+  }
+  (o +% nl +% vl, nl)
+}
+
+// Apply one encoder instruction to either copy of the table. Stage the
+// complete entry first: even its referenced name can be evicted by insertion.
+fun qEncoder(q: &mut Slice<U64>, b: &Bytes, ws: &mut Bytes): U64 {
+  if (!qLive(q) || b.len == 0u64) { return E_QPACK }
+  val c = byteAt(b, 0u64)
+  val count = get(q, Q_COUNT)
+  if (c >= 32u64 && c < 64u64) {
+    val (cap, p) = readInt(b, 0u64, 5u64)
+    val e = qRoom(q, cap, 0u64)
+    return if (isErr(e)) { e } else { p }
+  }
+  if (count == PN_MAX) { return E_QPACK }
+  var p = 0u64
+  var nl = 0u64
+  var size = 0u64
+  if (c >= 64u64 && c < 128u64) {
+    val (end, len) = readString(b, 0u64, 5u64, 32u64, ws, 0u64)
+    if (isErr(end)) { return end }
+    nl = len
+    p = end
+  } else {
+    val stat = c >= 192u64
+    val (i, end) = readInt(b, 0u64, if (c < 32u64) { 5u64 } else { 6u64 })
+    if (isErr(i) || (!stat && i >= count)) { return E_QPACK }
+    val idx = if (stat) { i } else { qRelative(count, i) }
+    val (o, len) = qCopy(q, idx, stat, c < 32u64, ws, 0u64)
+    if (isErr(o)) { return o }
+    nl = len
+    size = o
+    p = end
+  }
+  if (c >= 64u64) {
+    val (end, len) = readString(b, p, 7u64, 128u64, ws, nl)
+    if (isErr(end)) { return end }
+    p = end
+    size = len
+  }
+  if (size > 4096u64 || size < nl) { return E_QPACK }
+  val e = qRoom(q, get(q, Q_CAP), size +% 32u64)
+  if (isErr(e)) { return e }
+  val a = qSlot(count)
+  val head = get(q, Q_HEAD)
+  put(q, a, head)
+  put(q, a +% 1u64, nl)
+  put(q, a +% 2u64, size -% nl)
+  for (j in 0u64 until size) { packedWrite(q, 512u64, (head +% j) & 4095u64, byteAt(ws, j)) }
+  put(q, Q_HEAD, (head +% size) & 4095u64)
+  put(q, Q_COUNT, count +% 1u64)
+  p
+}
+
+fun qDecoder(q: &mut Slice<U64>, b: &Bytes): U64 {
+  if (!qLive(q) || get(q, Q_SENDER) != 1u64 || b.len == 0u64) { return E_QPACK }
+  val c = byteAt(b, 0u64)
+  val (v, end) = readInt(b, 0u64, if (c >= 128u64) { 7u64 } else { 6u64 })
+  if (isErr(v)) { return v }
+  var known = get(q, Q_KNOWN)
+  if (c < 64u64) {
+    if (v == 0u64 || v > available(get(q, Q_COUNT), known)) { return E_QPACK }
+    known = known +% v
+  } else {
+    var found = false
+    var n = 0u64
+    for (i in 0u64 until get(q, Q_PENDING)) {
+      val a = qSection(i)
+      if (get(q, a) == v && (!found || c < 128u64)) {
+        if (c >= 128u64) { known = maxU(known, get(q, a +% 1u64)) }
+        found = true
+      } else {
+        for (j in 0u64 until 3u64) { put(q, qSection(n) +% j, get(q, a +% j)) }
+        n = n +% 1u64
+      }
+    }
+    if (!found && c >= 128u64) { return E_QPACK }
+    put(q, Q_PENDING, n)
+  }
+  put(q, Q_KNOWN, known)
+  end
+}
+
+// Prefix integers for stream IDs and Delta Base can exceed 32 bits.
+fun qInt(out: &mut Bytes, off: U64, v: U64, bits: U64, flags: U64): U64 {
+  if (v < INT32) { return writeInt(out, off, v, bits, flags) }
+  if (v > PN_MAX) { return E_RANGE }
+  val mask = prefixMask(bits)
+  var o = putByte(out, off, flags | mask)
+  var x = v -% mask
+  for (j in 0u64 until 9u64) {
+    if (x < 128u64) { return putByte(out, o, x) }
+    o = putByte(out, o, 128u64 | (x & 127u64))
+    x = x >> 7
+  }
+  E_RANGE
+}
+
+// 0 capacity, 1 literal insert, 2/3 static/dynamic name, 4 duplicate,
+// 5 section ACK, 6 cancellation, 7 increment.
+fun qInstruction(out: &mut Bytes, op: U64, v: U64, name: &Bytes, value: &Bytes): U64 {
+  if (op == 0u64) { return qInt(out, 0u64, v, 5u64, 32u64) }
+  if (op == 4u64) { return qInt(out, 0u64, v, 5u64, 0u64) }
+  if (op == 5u64) { return qInt(out, 0u64, v, 7u64, 128u64) }
+  if (op == 6u64) { return qInt(out, 0u64, v, 6u64, 64u64) }
+  if (op == 7u64 && v != 0u64) { return qInt(out, 0u64, v, 6u64, 0u64) }
+  if (op > 3u64 || name.len > 4096u64 || value.len > 4096u64) { return E_ARG }
+  val p = if (op == 1u64) { writeString(out, 0u64, name, 0u64, name.len, 5u64, 64u64) }
+    else { qInt(out, 0u64, v, 6u64, if (op == 2u64) { 192u64 } else { 128u64 }) }
+  writeString(out, p, value, 0u64, value.len, 7u64, 0u64)
+}
+
+// RFC 9204 section 4.5.1.1 uses the SETTINGS maximum, not current capacity.
+fun qRequired(q: &Slice<U64>, wire: U64): U64 {
+  if (wire == 0u64) { return 0u64 }
+  val entries = get(q, Q_MAX) >> 5
+  val span = entries << 1
+  if (span == 0u64 || wire > span) { return E_QPACK }
+  val top = get(q, Q_COUNT) +% entries
+  var ric = top -% (top % span) +% wire -% 1u64
+  if (ric > top) {
+    if (ric <= span) { return E_QPACK }
+    ric = ric -% span
+  }
+  if (ric == 0u64 || ric > PN_MAX) { return E_QPACK }
+  if (ric > get(q, Q_COUNT)) { E_BLOCKED } else { ric }
+}
+
+fun qDynDecode(q: &Slice<U64>, b: &Bytes, out: &mut Bytes, fields: &mut Slice<U32>, flags: U64,
+  used: &mut Array<U64, 3>): U64 {
+  used.fill(0u64)
+  if (!qLive(q) || get(q, Q_SENDER) != 0u64 || b.len > 0x1000_0000u64 || out.len > 0x1000_0000u64) { return E_ARG }
+  val (wire, d) = readInt(b, 0u64, 8u64)
+  val (delta, start) = readInt(b, d, 7u64)
+  if (isErr(wire) || isErr(delta)) { return E_QPACK }
+  val ric = qRequired(q, wire)
+  if (isErr(ric)) { return ric }
+  val neg = (byteAt(b, d) & 128u64) != 0u64
+  if ((neg && delta >= ric) || (!neg && delta +% ric > PN_MAX)) { return E_QPACK }
+  val base = if (neg) { qRelative(ric, delta) } else { ric +% delta }
+  var p = start
+  var o = 0u64
+  var nf = 0u64
+  var required = 0u64
+  for (j in 0u64 until b.len) {
+    if (p >= b.len) { break }
+    val c = byteAt(b, p)
+    val no = o
+    var nl = 0u64
+    var never = 0u64
+    val whole = c >= 128u64 || (c >= 16u64 && c < 32u64)
+    if (c >= 32u64 && c < 64u64) {
+      val (next, end) = readString(b, p, 3u64, 8u64, out, o)
+      if (isErr(next)) { return next }
+      p = next
+      nl = end -% o
+      o = end
+      if ((c & 16u64) != 0u64) { never = NEVER }
+    } else {
+      val post = c < 32u64
+      val stat = c >= 192u64 || (c >= 64u64 && c < 128u64 && (c & 16u64) != 0u64)
+      val bits = if (c >= 128u64) { 6u64 } else if (c < 16u64) { 3u64 } else { 4u64 }
+      val (v, next) = readInt(b, p, bits)
+      if (isErr(v)) { return v }
+      p = next
+      var idx = v
+      if (!stat) {
+        if (!post && v >= base) { return E_QPACK }
+        idx = if (post) { qPost(base, v) } else { qRelative(base, v) }
+        if (idx >= ric) { return E_QPACK }
+        required = maxU(required, idx +% 1u64)
+      }
+      if (!whole && (c & (if (post) { 8u64 } else { 32u64 })) != 0u64) { never = NEVER }
+      val (end, len) = qCopy(q, idx, stat, whole, out, o)
+      if (isErr(end)) { return end }
+      nl = len
+      o = end
+    }
+    if (!whole) {
+      val (next, end) = readString(b, p, 7u64, 128u64, out, o)
+      if (isErr(next)) { return next }
+      p = next
+      o = end
+    }
+    val vo = no +% nl
+    val vl = o -% vo
+    if ((flags & DEC_VALIDATE) != 0u64 && !fieldOk(out, no, nl, vo, vl)) { return E_QPACK_FIELD }
+    val f = nf *% 4u64
+    if (f > fields.len || fields.len - f < 4u64) { return E_SPACE }
+    fields[f] = no.truncU32()
+    fields[f + 1u64] = (nl | never).truncU32()
+    fields[f + 2u64] = vo.truncU32()
+    fields[f + 3u64] = vl.truncU32()
+    nf = nf +% 1u64
+  }
+  if (required != ric) { return E_QPACK }
+  used[0] = o
+  used[1] = o +% nf *% 32u64
+  used[2] = ric
+  nf
+}
+
+fun qMatch(q: &Slice<U64>, head: U64, b: &Bytes, off: U64, len: U64): Bool {
+  if (len > 4096u64) { return false }
+  for (i in 0u64 until len) {
+    if (packedRead(q, 512u64, (head +% i) & 4095u64) != byteAt(b, off +% i)) { return false }
+  }
+  true
+}
+
+// One absolute index per field. NO_PN selects the static/literal path.
+// An exact match can use an indexed line unless N is set. Otherwise only
+// the name is referenced. Pin the section only after successful encoding.
+fun qDynEncode(q: &mut Slice<U64>, stream: U64, base: U64, out: &mut Bytes, src: &Bytes,
+  fields: &Slice<U32>, refs: &Slice<U64>): U64 {
+  if (!qLive(q) || get(q, Q_SENDER) != 1u64 || stream > PN_MAX || base > PN_MAX ||
+      refs.len > fields.len / 4u64 || src.len > 0x1000_0000u64) { return E_ARG }
+  var ric = 0u64
+  var low = NO_PN
+  for (i in 0u64 until refs.len) {
+    val idx = refs[i]
+    if (idx != NO_PN) {
+      if (!qPresent(get(q, Q_FIRST), get(q, Q_COUNT), idx)) { return E_QPACK }
+      ric = maxU(ric, idx +% 1u64)
+      low = minU(low, idx)
+    }
+  }
+  if (ric == 0u64) { return qpackEncode(out, src, fields, refs.len) }
+  val span = (get(q, Q_MAX) >> 5) << 1
+  val n = get(q, Q_PENDING)
+  if (span == 0u64 || n >= 32u64) { return E_SPACE }
+  val known = get(q, Q_KNOWN)
+  if (ric > known) {
+    var blocked = 0u64
+    var same = false
+    for (i in 0u64 until n) {
+      if (get(q, qSection(i) +% 1u64) > known) {
+        blocked = blocked +% 1u64
+        if (get(q, qSection(i)) == stream) { same = true }
+      }
+    }
+    if (!same && blocked >= get(q, Q_BLOCKED)) { return E_BLOCKED }
+  }
+  val prefix = writeInt(out, 0u64, (ric % span) +% 1u64, 8u64, 0u64)
+  var o = if (base < ric) { qInt(out, prefix, qRelative(ric, base), 7u64, 128u64) }
+    else { qInt(out, prefix, base -% ric, 7u64, 0u64) }
+  for (i in 0u64 until refs.len) {
+    val f = 4u64 *% i
+    if (f > fields.len || fields.len - f < 4u64) { return E_ARG }
+    val no = fields[f].toU64()
+    val w = fields[f + 1u64].toU64()
+    val nl = w & 0x7fff_ffffu64
+    val never = w >> 31
+    val vo = fields[f + 2u64].toU64()
+    val vl = fields[f + 3u64].toU64()
+    if (no > src.len || nl > src.len - no || vo > src.len || vl > src.len - vo) { return E_ARG }
+    val idx = refs[i]
+    var literal = true
+    if (idx == NO_PN) {
+      val (st, exact) = staticFind(src, no, nl, vo, vl)
+      if (exact == 1u64 && never == 0u64) {
+        o = writeInt(out, o, st, 6u64, 192u64)
+        literal = false
+      } else if (st < 99u64) { o = writeInt(out, o, st, 4u64, 80u64 | (never << 5)) }
+      else { o = writeString(out, o, src, no, nl, 3u64, 32u64 | (never << 4)) }
+    } else {
+      val a = qSlot(idx)
+      val head = get(q, a)
+      if (nl != get(q, a +% 1u64) || !qMatch(q, head, src, no, nl)) { return E_QPACK }
+      literal = never != 0u64 || vl != get(q, a +% 2u64) || !qMatch(q, head +% nl, src, vo, vl)
+      if (idx < base) {
+        o = if (literal) { qInt(out, o, qRelative(base, idx), 4u64, 64u64 | (never << 5)) }
+          else { qInt(out, o, qRelative(base, idx), 6u64, 128u64) }
+      } else {
+        o = if (literal) { qInt(out, o, idx -% base, 3u64, never << 3) }
+          else { qInt(out, o, idx -% base, 4u64, 16u64) }
+      }
+    }
+    if (literal) { o = writeString(out, o, src, vo, vl, 7u64, 0u64) }
+    if (isErr(o)) { return o }
+  }
+  put(q, qSection(n), stream)
+  put(q, qSection(n) +% 1u64, ric)
+  put(q, qSection(n) +% 2u64, low)
+  put(q, Q_PENDING, n +% 1u64)
+  o
+}

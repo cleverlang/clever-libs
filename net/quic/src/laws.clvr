@@ -528,3 +528,46 @@ law int_enc_8_6(v: U64): !inClass(v, 8u64, 0x10000000u64, 0x100000000u64)
 law int_dec_8_6(v: U64, t: U64, f: U64): !inClass(v, 8u64, 0x10000000u64, 0x100000000u64)
   || intDecodeWord(intWord6(v, 8u64) | (t << 48u64) | 0u64, 8u64) == (v | (6u64 << 56))
   proof by bv
+
+// RFC 9000 sections 2 and 4. These word laws cover the arithmetic used
+// by the connection, independently of the queue and the packet scheduler.
+law stream_initiator(id: U64): localId(id, 0u64) != localId(id, 1u64)
+  proof by bv
+law stream_direction(id: U64): uniId(id) == (canSend(id, 0u64) != canSend(id, 1u64))
+  proof by bv
+law stream_bidi(id: U64): uniId(id) || (canSend(id, 0u64) && canSend(id, 1u64))
+  proof by bv
+law stream_next_class(id: U64): (localId(id, 0u64) == localId(id +% 4u64, 0u64)) &&
+  (uniId(id) == uniId(id +% 4u64))
+  proof by bv
+law flow_reserve(limit: U64, used: U64, n: U64): !(used <= limit && n <= available(limit, used)) ||
+  (advance(used, n) >= used && advance(used, n) <= limit)
+  proof by bv
+law flow_high_water(high: U64, end: U64): high +% available(end, high) == maxU(high, end)
+  proof by bv
+law flow_replenish(limit: U64, n: U64): !(limit <= PN_MAX && n <= PN_MAX) ||
+  (replenish(limit, n) >= limit && replenish(limit, n) <= PN_MAX)
+  proof by bv
+law flow_exact_credit(limit: U64, n: U64): !(limit <= PN_MAX && n <= PN_MAX -% limit) ||
+  replenish(limit, n) -% limit == n
+  proof by bv
+law crypto_stream_offset(off: U64, n: U64): !(off <= PN_MAX && n <= available(PN_MAX, off)) ||
+  (advance(off, n) <= PN_MAX && advance(off, n) >= off && advance(off, n) -% off == n)
+  proof by bv
+law receive_ring_distinct(a: U64, b: U64): !(a < b && b -% a < 4096u64) ||
+  (a & 4095u64) != (b & 4095u64)
+  proof by bv
+
+// Both forms of field reference round trip within the live range.
+law qpack_relative(base: U64, idx: U64): idx >= base ||
+  (qRelative(base, idx) < base && qRelative(base, qRelative(base, idx)) == idx)
+  proof by bv
+law qpack_post_base(base: U64, idx: U64): idx < base || qPost(base, idx -% base) == idx
+  proof by bv
+law qpack_evicted(first: U64, count: U64, idx: U64): idx >= first || !qPresent(first, count, idx)
+  proof by bv
+law qpack_entry_slots(a: U64, b: U64): !(a < b && b -% a < 128u64) || qSlot(a) != qSlot(b)
+  proof by bv
+law qpack_capacity(used: U64, extra: U64, cap: U64): !qFits(used, extra, cap) ||
+  (used +% extra >= used && used +% extra <= cap)
+  proof by bv

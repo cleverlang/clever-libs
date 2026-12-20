@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export quic_varint_len
@@ -270,3 +274,228 @@ uint64_t quic_h3_settings(uint8_t *out, uint64_t out_len, uint64_t o, const uint
  */
 uint64_t quic_h3_headers(uint8_t *out, uint64_t out_len, uint64_t o, const uint8_t *src, uint64_t src_len, const uint32_t *fields, uint64_t fields_len, uint64_t n);
 
+/* export quic_conn_size
+ * host obligations:
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_size(void);
+
+/* export quic_conn_init
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_init(uint64_t *c, uint64_t c_len, uint64_t role, const uint8_t *local_cid, uint64_t local_cid_len, const uint8_t *remote_cid, uint64_t remote_cid_len, const uint64_t *limits);
+
+/* export quic_tp_encode
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_tp_encode(uint8_t *out, uint64_t out_len, const uint64_t *limits);
+
+/* export quic_tp_decode
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_tp_decode(const uint8_t *b, uint64_t b_len, uint64_t *params);
+
+/* export quic_conn_peer_params
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_peer_params(uint64_t *c, uint64_t c_len, const uint8_t *b, uint64_t b_len);
+
+/* export quic_conn_open
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_open(uint64_t *c, uint64_t c_len, uint64_t uni);
+
+/* export quic_conn_write
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_write(uint64_t *c, uint64_t c_len, uint64_t id, const uint8_t *b, uint64_t b_len, uint64_t fin);
+
+/* export quic_conn_feed_crypto
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_feed_crypto(uint64_t *c, uint64_t c_len, uint64_t level, const uint8_t *b, uint64_t b_len);
+
+/* export quic_conn_take_crypto
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_take_crypto(uint64_t *c, uint64_t c_len, uint64_t level, uint8_t *out, uint64_t out_len);
+
+/* export quic_conn_read
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_read(uint64_t *c, uint64_t c_len, uint64_t id, uint8_t *out, uint64_t out_len, uint64_t *result);
+
+/* export quic_conn_reset
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_reset(uint64_t *c, uint64_t c_len, uint64_t id, uint64_t code);
+
+/* export quic_conn_stop
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_stop(uint64_t *c, uint64_t c_len, uint64_t id, uint64_t code);
+
+/* export quic_conn_provide_secret
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_provide_secret(uint64_t *c, uint64_t c_len, uint64_t *keys, uint64_t level, uint64_t rx, uint64_t alg, const uint8_t *secret);
+
+/* export quic_conn_discard
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_discard(uint64_t *c, uint64_t c_len, uint64_t *keys, uint64_t level);
+
+/* export quic_conn_confirm
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_confirm(uint64_t *c, uint64_t c_len);
+
+/* export quic_conn_send
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_send(uint64_t *c, uint64_t c_len, const uint64_t *keys, uint8_t *ws, uint64_t ws_len, uint64_t level, uint8_t *out, uint64_t out_len, uint64_t now);
+
+/* export quic_conn_recv
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_recv(uint64_t *c, uint64_t c_len, const uint64_t *keys, uint8_t *ws, uint64_t ws_len, uint8_t *pkt, uint64_t pkt_len, uint64_t now);
+
+/* export quic_conn_timer
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_timer(const uint64_t *c, uint64_t c_len, uint64_t now);
+
+/* export quic_conn_timeout
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_timeout(uint64_t *c, uint64_t c_len, uint64_t now);
+
+/* export quic_conn_close
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_close(uint64_t *c, uint64_t c_len, uint64_t code);
+
+/* export quic_conn_status
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_status(const uint64_t *c, uint64_t c_len, uint64_t *result);
+
+/* export quic_qpack_size
+ * host obligations:
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_qpack_size(void);
+
+/* export quic_qpack_init
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_qpack_init(uint64_t *q, uint64_t q_len, uint64_t maximum, uint64_t sender, uint64_t blocked);
+
+/* export quic_qpack_instruction
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_qpack_instruction(uint8_t *out, uint64_t out_len, uint64_t op, uint64_t v, const uint8_t *name, uint64_t name_len, const uint8_t *value, uint64_t value_len);
+
+/* export quic_qpack_encoder
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_qpack_encoder(uint64_t *q, uint64_t q_len, const uint8_t *b, uint64_t b_len, uint8_t *ws, uint64_t ws_len);
+
+/* export quic_qpack_decoder
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_qpack_decoder(uint64_t *q, uint64_t q_len, const uint8_t *b, uint64_t b_len);
+
+/* export quic_qpack_dyn_encode
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_qpack_dyn_encode(uint64_t *q, uint64_t q_len, uint64_t stream, uint64_t base, uint8_t *out, uint64_t out_len, const uint8_t *src, uint64_t src_len, const uint32_t *fields, uint64_t fields_len, const uint64_t *refs, uint64_t refs_len);
+
+/* export quic_qpack_dyn_decode
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_qpack_dyn_decode(const uint64_t *q, uint64_t q_len, const uint8_t *b, uint64_t b_len, uint8_t *out, uint64_t out_len, uint32_t *fields, uint64_t fields_len, uint64_t flags, uint64_t *used);
+
+/* export quic_conn_original_dcid
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_original_dcid(uint64_t *c, uint64_t c_len, const uint8_t *cid, uint64_t cid_len);
+
+/* export quic_tp_append
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_tp_append(uint8_t *out, uint64_t out_len, uint64_t off, uint64_t id, const uint8_t *value, uint64_t value_len);
+
+/* export quic_tp_next
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_tp_next(const uint8_t *b, uint64_t b_len, uint64_t off, uint64_t *rec);
+
+/* export quic_conn_stream_info
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t quic_conn_stream_info(const uint64_t *c, uint64_t c_len, uint64_t id, uint64_t *info);
+
+#ifdef __cplusplus
+}
+#endif

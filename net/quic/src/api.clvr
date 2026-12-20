@@ -146,3 +146,171 @@ export fun quic_h3_settings(out: &mut Bytes, o: U64, pairs: &Slice<U64>, n: U64)
 
 @noabort(strict)
 export fun quic_h3_headers(out: &mut Bytes, o: U64, src: &Bytes, fields: &Slice<U32>, n: U64): U64 = h3Headers(out, o, src, fields, n)
+
+// Connection state and secret schedules are distinct caller-owned allocations.
+@noabort(strict)
+export fun quic_conn_size(): U64 = CONN_WORDS
+
+@noabort(strict)
+export fun quic_conn_init(c: &mut Slice<U64>, role: U64, local_cid: &Bytes, remote_cid: &Bytes, limits: &Array<U64, 6>): U64 =
+  connInit(c, role, local_cid, remote_cid, limits)
+
+@noabort(strict)
+export fun quic_tp_encode(out: &mut Bytes, limits: &Array<U64, 6>): U64 = tpEncode(out, limits)
+
+@noabort(strict)
+export fun quic_tp_decode(b: &Bytes, params: &mut Array<U64, 8>): U64 = tpDecode(b, params)
+
+@noabort(strict)
+export fun quic_conn_peer_params(c: &mut Slice<U64>, b: &Bytes): U64 = connParams(c, b)
+
+@noabort(strict)
+export fun quic_conn_open(c: &mut Slice<U64>, uni: U64): U64 = connOpen(c, uni)
+
+@noabort(strict)
+export fun quic_conn_write(c: &mut Slice<U64>, id: U64, b: &Bytes, fin: U64): U64 = connWrite(c, id, b, fin)
+
+@noabort(strict)
+export fun quic_conn_feed_crypto(c: &mut Slice<U64>, level: U64, b: &Bytes): U64 =
+  if (!connLive(c) || level > 2u64 || get(c, C_PHASE) != 0u64 || get(c, spaceBase(level)) == NO_PN) { E_STATE }
+  else { queueData(c, cryptoAt(level), level, 0u64, b, 0u64, true) }
+
+@noabort(strict)
+export fun quic_conn_take_crypto(c: &mut Slice<U64>, level: U64, out: &mut Bytes): U64 =
+  if (!connLive(c) || level > 2u64) { E_STATE } else { takeBytes(c, cryptoAt(level), out) }
+
+@noabort(strict)
+export fun quic_conn_read(c: &mut Slice<U64>, id: U64, out: &mut Bytes, result: &mut Array<U64, 3>): U64 =
+  connRead(c, id, out, result)
+
+@noabort(strict)
+export fun quic_conn_reset(c: &mut Slice<U64>, id: U64, code: U64): U64 = connAbort(c, id, code, false)
+
+@noabort(strict)
+export fun quic_conn_stop(c: &mut Slice<U64>, id: U64, code: U64): U64 = connAbort(c, id, code, true)
+
+@noabort(strict)
+export fun quic_conn_provide_secret(c: &mut Slice<U64>, keys: &mut Array<Secret<U64>, 2496>, level: U64, rx: U64,
+  alg: U64, secret: &Array<Secret<U8>, 32>): U64 = connSecret(c, keys, level, rx, alg, secret)
+
+@noabort(strict)
+export fun quic_conn_discard(c: &mut Slice<U64>, keys: &mut Array<Secret<U64>, 2496>, level: U64): U64 =
+  connDiscard(c, keys, level)
+
+@noabort(strict)
+export fun quic_conn_confirm(c: &mut Slice<U64>): U64 =
+  connConfirm(c)
+
+@noabort(strict)
+export fun quic_conn_send(c: &mut Slice<U64>, keys: &Array<Secret<U64>, 2496>, ws: &mut Bytes, level: U64,
+  out: &mut Bytes, now: U64): U64 = connSend(c, keys, ws, level, out, now)
+
+@noabort(strict)
+export fun quic_conn_recv(c: &mut Slice<U64>, keys: &Array<Secret<U64>, 2496>, ws: &mut Bytes, pkt: &mut Bytes,
+  now: U64): U64 = connRecv(c, keys, ws, pkt, now)
+
+@noabort(strict)
+export fun quic_conn_timer(c: &Slice<U64>, now: U64): U64 =
+  if (connLive(c) && get(c, C_PHASE) == 0u64) { recTimer(c, now) } else { 0u64 }
+
+@noabort(strict)
+export fun quic_conn_timeout(c: &mut Slice<U64>, now: U64): U64 = connTimeout(c, now)
+
+@noabort(strict)
+export fun quic_conn_close(c: &mut Slice<U64>, code: U64): U64 {
+  if (!connLive(c) || code > PN_MAX || get(c, C_PHASE) != 0u64) { return E_STATE }
+  put(c, C_PHASE, 1u64)
+  put(c, C_CODE, code)
+  0u64
+}
+
+@noabort(strict)
+export fun quic_conn_status(c: &Slice<U64>, result: &mut Array<U64, 5>): U64 {
+  if (!connLive(c)) { return E_STATE }
+  result[0] = get(c, C_CODE)
+  for (i in 0u64 until 4u64) { result[i + 1u64] = get(c, C_NEXT +% i) }
+  get(c, C_PHASE)
+}
+
+// Dynamic QPACK, one table per direction. Instruction readers consume one
+// instruction and return its wire length.
+@noabort(strict)
+export fun quic_qpack_size(): U64 = Q_WORDS
+
+@noabort(strict)
+export fun quic_qpack_init(q: &mut Slice<U64>, maximum: U64, sender: U64, blocked: U64): U64 =
+  qInit(q, maximum, sender, blocked)
+
+@noabort(strict)
+export fun quic_qpack_instruction(out: &mut Bytes, op: U64, v: U64, name: &Bytes, value: &Bytes): U64 =
+  qInstruction(out, op, v, name, value)
+
+@noabort(strict)
+export fun quic_qpack_encoder(q: &mut Slice<U64>, b: &Bytes, ws: &mut Bytes): U64 = qEncoder(q, b, ws)
+
+@noabort(strict)
+export fun quic_qpack_decoder(q: &mut Slice<U64>, b: &Bytes): U64 = qDecoder(q, b)
+
+@noabort(strict)
+export fun quic_qpack_dyn_encode(q: &mut Slice<U64>, stream: U64, base: U64, out: &mut Bytes, src: &Bytes,
+  fields: &Slice<U32>, refs: &Slice<U64>): U64 = qDynEncode(q, stream, base, out, src, fields, refs)
+
+@noabort(strict)
+export fun quic_qpack_dyn_decode(q: &Slice<U64>, b: &Bytes, out: &mut Bytes, fields: &mut Slice<U32>,
+  flags: U64, used: &mut Array<U64, 3>): U64 = qDynDecode(q, b, out, fields, flags, used)
+
+// Server with a fresh source CID: also accept Initials to the original DCID.
+@noabort(strict)
+export fun quic_conn_original_dcid(c: &mut Slice<U64>, cid: &Bytes): U64 {
+  if (!connLive(c) || get(c, C_ROLE) != 1u64 || cid.len < 8u64 || cid.len > 20u64) { return E_ARG }
+  put(c, C_ORIGINAL, cid.len)
+  for (i in 0u64 until cid.len) { put(c, C_ORIGINAL +% 1u64 +% i, byteAt(cid, i)) }
+  0u64
+}
+
+// Raw TLVs for connection IDs, opaque tokens and extensions.
+@noabort(strict)
+export fun quic_tp_append(out: &mut Bytes, off: U64, id: U64, value: &Bytes): U64 {
+  val p = viWrite(out, off, id)
+  val q = viWrite(out, p, value.len)
+  putBytes(out, q, value)
+}
+
+@noabort(strict)
+export fun quic_tp_next(b: &Bytes, off: U64, rec: &mut Array<U64, 3>): U64 {
+  val (id, p) = viRead(b, off)
+  val (len, q) = viRead(b, p)
+  if (isErr(id) || isErr(len) || q > b.len || len > b.len - q) { return E_TRUNCATED }
+  rec[0] = id
+  rec[1] = q
+  rec[2] = len
+  q +% len
+}
+
+// Read-only inspection. READY counts contiguous bytes from the read offset.
+// Final size and stop/reset codes are stored plus one, reserving zero for none.
+@noabort(strict)
+export fun quic_conn_stream_info(c: &Slice<U64>, id: U64, info: &mut Array<U64, 8>): U64 {
+  val a = existingStream(c, id)
+  if (isErr(a)) { return a }
+  val read = get(c, a +% S_RX)
+  info[0] = get(c, a +% S_TX)
+  info[1] = read
+  info[2] = get(c, a +% S_FINAL)
+  info[3] = get(c, a +% S_RESET)
+  info[4] = get(c, a +% S_STOP)
+  info[5] = get(c, a +% S_END)
+  info[6] = if (info[5] != 0u64 || !canSend(id, get(c, C_ROLE))) { 0u64 }
+    else { minU(available(get(c, C_TX), get(c, C_SENT)), available(get(c, a +% S_SEND), info[0])) }
+  var ready = 0u64
+  if (info[3] == 0u64) {
+    for (j in 0u64 until 4096u64) {
+      val pos = read +% j
+      val mask = get(c, a +% 24u64 +% ((pos >> 6) & 63u64))
+      if (((mask >> (pos & 63u64)) & 1u64) == 0u64) { break }
+      ready = ready +% 1u64
+    }
+  }
+  info[7] = ready
+  0u64
+}

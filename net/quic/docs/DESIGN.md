@@ -2,11 +2,10 @@
 
 ## What it is
 
-The protocol core of QUIC v1 and HTTP/3, sans I/O: bytes in, bytes out. It is the layers below a
-connection: packets, keys, frames, loss recovery and congestion control, HTTP/3 frames and QPACK. It
-is not a connection: the TLS 1.3 handshake, streams and their reassembly, flow control, connection
-IDs, migration, timers and sockets belong to the host. Nothing here allocates or keeps global state;
-every buffer is the caller's.
+The QUIC v1 engine consumes and produces packets without socket I/O. The host drives the clock
+and TLS, supplies traffic secrets, and owns all buffers. The HTTP/3 frame and QPACK codecs operate
+on ordered stream bytes. See the [connection guide](../README.md#driving-a-connection) for the ABI
+and the limits of the single-path profile.
 
 | File | What |
 |---|---|
@@ -17,9 +16,11 @@ every buffer is the caller's.
 | `src/aes.clvr`, `gcm.clvr` | AES-128 on the AES instructions, GCM |
 | `src/chacha20poly1305.clvr` | ChaCha20-Poly1305, the ChaCha20 mask |
 | `src/frame.clvr` | every frame of RFC 9000, 0x00 to 0x1e, decoded and encoded |
+| `src/conn.clvr` | packet spaces, TLS hooks, transport parameters, streams and flow control |
+| `src/qpack_dyn.clvr` | dynamic field references, instruction streams and eviction |
 | `src/recovery.clvr` | RFC 9002 with NewReno or CUBIC (RFC 9438); received packet number ranges |
 | `src/h3_qpack.clvr`, `qpack_tables.clvr`, `huffman.clvr`, `huff_tables.clvr` | HTTP/3 frames; QPACK with the static table |
-| `src/api.clvr`, `layout.clvr` | the 38 exports; error codes and the key context |
+| `src/api.clvr`, `layout.clvr` | the 70 exports; error codes and the key context |
 | `src/laws.clvr`, `huff_laws.clvr` | the laws |
 
 Where code comes from: ChaCha20-Poly1305 is adapted from clever-wg (cleverlang's `lib/crypto`); the
@@ -100,12 +101,30 @@ ignored in the Initial space; CUBIC in integers with milliseconds, the Reno-frie
 convergence. There is no pacing, HyStart++, spurious-loss detection or ECN validation (the caller
 passes a CE count only if it trusts it).
 
+## Connection state
+
+Each of the four stream classes has an ordinal floor and eight slots. A high-water mark charges
+the aggregate receive window for gaps just once. FIN and RESET establish a final size. Each
+receive ring has a presence bitmap so a conflicting buffered overlap fails and only contiguous
+bytes reach the caller. Reading replenishes credit with saturation at the varint ceiling. Retire
+completed streams in order after delivery and send acknowledgments, then advertise new limits.
+
+The first 640 state words hold recovery. A separate queue retains frame contents until ACK.
+Loss makes a frame ready again and a probe resends outstanding data under a fresh packet number.
+At ring pressure the oldest tracked packet is conservatively treated as lost. The three CRYPTO
+levels share reassembly logic but have independent offsets, keys and packet numbers. TLS never
+runs inside the packet engine. The host installs directional secrets and discards old levels.
+
 ## HTTP/3 and QPACK
 
-QPACK uses the static table only: the encoder makes no dynamic entry, and the decoder is for an endpoint
-that leaves SETTINGS_QPACK_MAX_TABLE_CAPACITY at 0, so a reference to a dynamic entry, or a nonzero
-Required Insert Count, is an error. There are no encoder or decoder stream instructions to handle in
-that mode. The decoder optionally checks every field as RFC 9114 §4.2 says; pseudo-header rules
+The default static decoder rejects nonzero Required Insert Count and dynamic references.
+Opt-in dynamic tables use a descriptor ring and a byte ring. Capacity accounts for decoded
+name and value lengths plus 32 bytes per entry. Stage the new entry before evicting its source.
+The sender pins entries awaiting feedback and keeps outstanding sections in stream order.
+The decoder reconstructs Required Insert Count modulo twice the SETTINGS maximum entry count,
+resolves Base and checks the largest reference against the declared count.
+
+The decoder optionally checks every field as RFC 9114 §4.2 says; pseudo-header rules
 across a message are the caller's. `h3Decode` enforces which frame may come on which stream, SETTINGS
 first and once, reserved HTTP/2 types and settings, exact lengths.
 
@@ -113,11 +132,12 @@ first and once, reserved HTTP/2 types and settings, exact lengths.
 
 | Claim | By |
 |---|---|
-| 137 laws | Clever's kernel: bit-blasting with LRAT certificates, or evaluation of closed claims |
-| no input traps any export | `@noabort(strict)` on all 38, by the compiler's checks engine under `CLEVER_TV=strict`; the C and wasm backends are tested, not proven |
+| 152 laws | Clever's kernel: bit-blasting with LRAT certificates, or evaluation of closed claims |
+| no input traps any export | `@noabort(strict)` on all 70, by the compiler's checks engine under `CLEVER_TV=strict`; the C and wasm backends are tested, not proven |
 | no trap in what is shipped | the gate counts trap tokens in the C, trap instructions in its object, `unreachable` and imports in the wasm: 0 of each |
 | the packets are RFC 9001's | Appendix A, every value, read from the RFC's text; OpenSSL on random packets |
 | the RFCs' rules | `tests/c/rules.c`, inputs written by hand |
+| connection and dynamic QPACK | `tests/c/engine.c`, native sanitizers and the distributed Wasm module |
 | recovery | `tests/c/recovery.c` (RFC 9002 and 9438 in floating point); quiche on random traces |
 | interoperation | `tests/c/interop.c`: quiche 0.30.1, layer by layer and live |
 | memory safety of the C | ASan and UBSan, every buffer an exact heap block |
@@ -137,6 +157,9 @@ The laws:
   number; unprotecting, which learns the packet number's length from the byte it has just uncovered,
   undoes protecting; form bits and the bytes after the packet number do not change.
 - **Nonces**: two packet numbers never share one under an IV.
+- **Connection and dynamic QPACK** cover stream direction, offset and credit arithmetic, distinct
+  ring slots, eviction bounds and relative indexing. These word laws do not establish correctness
+  of the complete state machines, scheduling, TLS integration or generated machine code.
 - **ACK ranges**: an accepted range lies below the one before, at least one number apart, with nothing
   underflowed; exactly the ranges that would pass zero are refused; what is encoded decodes. For the
   receiver's set: growing and joining ranges add exactly the new number.

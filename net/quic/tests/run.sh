@@ -45,7 +45,7 @@ for f in laws huff_laws; do
   [[ $kern == "$laws" ]] || fail "src/$f.clvr: $laws laws, $kern proven"
   echo "   src/$f.clvr: $laws laws, all proven by Clever's kernel"
 done
-$C c src/api.clvr --require-noabort -o "$OUT/quic.c" > "$OUT/noabort.log" 2>&1 || { grep -v proven "$OUT/noabort.log"; fail "--require-noabort (C)"; }
+$C c src/api.clvr --freestanding --require-noabort -o "$OUT/quic.c" > "$OUT/noabort.log" 2>&1 || { grep -v proven "$OUT/noabort.log"; fail "--require-noabort (C)"; }
 $C prove src/api.clvr -o "$OUT/api.json" > "$OUT/api.log" 2>&1 || { cat "$OUT/api.log"; fail "clever prove src/api.clvr"; }
 grep '^noabort' "$OUT/api.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "the @noabort obligations differ from tests/noabort.expect"
 for target in c wasm; do
@@ -103,6 +103,16 @@ clang -O2 -w -Idist -Itests/c tests/c/rules.c "$OUT/q.o" -o "$OUT/rules"; "$OUT/
 clang $SAN -Idist -Itests/c tests/c/rules.c "$OUT/q.san.o" -o "$OUT/rules-san"; "$OUT/rules-san"
 clang -O2 -w -Idist -Itests/c tests/c/recovery.c "$OUT/q.o" -o "$OUT/recovery"; "$OUT/recovery"
 clang $SAN -Idist -Itests/c tests/c/recovery.c "$OUT/q.san.o" -o "$OUT/recovery-san"; "$OUT/recovery-san"
+
+step "connection and dynamic QPACK (native and wasm)"
+clang $SAN -Idist tests/c/engine.c "$OUT/q.san.o" -o "$OUT/engine-san"
+"$OUT/engine-san"
+# A separate freestanding client shares the distribution module's memory.
+# Only the client imports functions, and only the distribution is shipped.
+WASM_CC=${WASM_CC:-$(brew --prefix llvm)/bin/clang}
+"$WASM_CC" --target=wasm32 -ffreestanding -nostdlib -O2 -Idist tests/c/engine.c \
+  -Wl,--global-base=1048576,--allow-undefined,--import-memory,--no-entry,--export=run -o "$OUT/engine.wasm"
+node tests/wasm/engine.mjs dist/clever_quic.wasm "$OUT/engine.wasm"
 
 step "interop with quiche"
 tools/heavy.sh bench/rust/build.sh out/rust > "$OUT/rust.log" 2>&1 || { tail -20 "$OUT/rust.log"; fail "cargo build"; }
