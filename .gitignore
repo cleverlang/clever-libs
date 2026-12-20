@@ -1,0 +1,16 @@
+build/
+out/
+dist/
+target/
+.lake/
+node_modules/
+__pycache__/
+*.o
+*.a
+*.so
+*.dylib
+*.node
+*.natir
+*.natobj
+*.DS_Store
+.cjs-nat.*

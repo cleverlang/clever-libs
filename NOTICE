@@ -1,0 +1,11 @@
+clever-pq, NIST post-quantum cryptography in CleverLang
+Copyright 2026 betterclever
+
+Licensed under the Apache License, Version 2.0, with LLVM Exceptions
+(SPDX: Apache-2.0 WITH LLVM-exception). See LICENSE. The license applies to every
+version of this repository, including every commit made before LICENSE was added.
+
+Third-party material
+--------------------
+NIST ACVP-Server test vectors for FIPS 203 and FIPS 204 (U.S. Government work):
+  tests/vectors/ (used by the test suite only). Sources are in tests/vectors/README.md.
