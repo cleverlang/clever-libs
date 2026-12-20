@@ -7,3 +7,7 @@ const PQ_SLH_PROFILE: U32 = 0
 const PQ_SLH_M5: Bool = PQ_SLH_PROFILE == 0u32
 const PQ_SLH_ZEN5: Bool = PQ_SLH_PROFILE == 1u32
 const PQ_SLH_WASM: Bool = PQ_SLH_PROFILE == 2u32
+
+// Direct LLVM emits the portable SHA-256 bodies. The C hardware paths
+// should inline the intrinsics instead (see tools/dist.sh).
+const PQ_OUTLINE_SHA256: Bool = true

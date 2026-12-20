@@ -1,0 +1,37 @@
+package pq
+
+import pq.tuning.PQ_OUTLINE_SHA256
+
+// The prelude's @hw functions cannot themselves be marked noinline.
+// @cold gives the portable expansion a single call boundary even when
+// the surrounding WOTS+ loops are fully unrolled. Keep both halves of
+// the state and every schedule word secret across that boundary.
+@cold
+fun slhPortableRounds4(
+  abcd: Secret<Vec<U32, 4>>, efgh: Secret<Vec<U32, 4>>, wk: Secret<Vec<U32, 4>>
+): (Secret<Vec<U32, 4>>, Secret<Vec<U32, 4>>) {
+  sha256Rounds4(abcd, efgh, wk)
+}
+
+@cold
+fun slhPortableSched4(
+  w0: Secret<Vec<U32, 4>>, w1: Secret<Vec<U32, 4>>,
+  w2: Secret<Vec<U32, 4>>, w3: Secret<Vec<U32, 4>>
+): Secret<Vec<U32, 4>> {
+  sha256Sched4(w0, w1, w2, w3)
+}
+
+inline fun slhSha256Rounds4(
+  abcd: Secret<Vec<U32, 4>>, efgh: Secret<Vec<U32, 4>>, wk: Secret<Vec<U32, 4>>
+): (Secret<Vec<U32, 4>>, Secret<Vec<U32, 4>>) {
+  if (PQ_OUTLINE_SHA256) { slhPortableRounds4(abcd, efgh, wk) }
+  else { sha256Rounds4(abcd, efgh, wk) }
+}
+
+inline fun slhSha256Sched4(
+  w0: Secret<Vec<U32, 4>>, w1: Secret<Vec<U32, 4>>,
+  w2: Secret<Vec<U32, 4>>, w3: Secret<Vec<U32, 4>>
+): Secret<Vec<U32, 4>> {
+  if (PQ_OUTLINE_SHA256) { slhPortableSched4(w0, w1, w2, w3) }
+  else { sha256Sched4(w0, w1, w2, w3) }
+}

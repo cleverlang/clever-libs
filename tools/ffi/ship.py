@@ -29,16 +29,22 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, Iterator, List, Union
 
 ROOT = Path(__file__).resolve().parents[2]
+MACOS_MIN = "13.0"
 
 TARGET_TRIPLE = {
-    "darwin-arm64": "arm64-apple-darwin",
+    "darwin-arm64": f"arm64-apple-macos{MACOS_MIN}",
     "linux-x86_64": "x86_64-unknown-linux-gnu",
     "linux-arm64": "aarch64-unknown-linux-gnu",
 }
+
+DEFAULT_X86_CPU = "x86-64-v3"
+Profile = Dict[str, Union[bool, int]]
 
 NPM_OS_ARCH = {
     "darwin-arm64": ("darwin", "arm64", "darwin-arm64"),
@@ -87,8 +93,10 @@ def parse_simple_toml(path: Path) -> Dict[str, object]:
             section = data.setdefault(key, {})  # type: ignore[assignment]
             continue
         if "=" not in line:
-            continue
+            raise ValueError(f"{path}: expected key = value, got {line!r}")
         k, v = [p.strip() for p in line.split("=", 1)]
+        if k in section:
+            raise ValueError(f"{path}: duplicate key {k}")
         if v.startswith("[") and v.endswith("]"):
             inner = v[1:-1].strip()
             items = [x.strip().strip('"').strip("'") for x in inner.split(",") if x.strip()]
@@ -99,9 +107,67 @@ def parse_simple_toml(path: Path) -> Dict[str, object]:
             section[k] = v[1:-1]  # type: ignore[index]
         elif v in ("true", "false"):
             section[k] = v == "true"  # type: ignore[index]
+        elif re.fullmatch(r"0|[1-9][0-9]*", v):
+            section[k] = int(v)
         else:
             section[k] = v  # type: ignore[index]
     return data
+
+
+def tuning_profiles(cfg: Dict[str, object]) -> Dict[str, Profile]:
+    """Read literal overrides, optionally restricted by [tuning.allowed]."""
+    profiles = {}
+    allowed = cfg.get("tuning.allowed", {})
+    if not isinstance(allowed, dict):
+        raise ValueError("expected a [tuning.allowed] table")
+    for section, settings in cfg.items():
+        if not section.startswith("tuning.") or section == "tuning.allowed":
+            continue
+        target = section.removeprefix("tuning.")
+        if target not in (*TARGET_TRIPLE, "wasm") or not isinstance(settings, dict):
+            raise ValueError(f"unknown tuning target [{section}]")
+        profile = {}
+        for name, value in settings.items():
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                raise ValueError(f"invalid tuning constant {name!r}")
+            if type(value) not in (bool, int) or not 0 <= value <= 0xffffffff:
+                raise ValueError(f"{name}: expected a Bool or U32 literal")
+            literal = str(value).lower()
+            if name in allowed and (not isinstance(allowed[name], list) or literal not in allowed[name]):
+                raise ValueError(f"{name}: expected one of {allowed[name]}, got {literal}")
+            profile[name] = value
+        profiles[target] = profile
+    return profiles
+
+
+@contextmanager
+def tuned_entry(pkg_dir: Path, entry: Path, profile: Profile) -> Iterator[Path]:
+    """Compile each configured target from a fresh copy of the package source."""
+    if not profile:
+        yield entry
+        return
+    relative = entry.resolve().relative_to((pkg_dir / "src").resolve())
+    with tempfile.TemporaryDirectory(prefix="clever-ffi-") as tmp:
+        root = Path(tmp)
+        shutil.copy2(pkg_dir / "clever.toml", root)
+        src = root / "src"
+        shutil.copytree(pkg_dir / "src", src)
+        files = {p: p.read_text(encoding="utf-8") for p in (src / "tuning").glob("*.clvr")}
+        for name, value in profile.items():
+            kind, literal = ("Bool", r"true|false") if isinstance(value, bool) else ("U32", r"[0-9]+")
+            pattern = re.compile(
+                rf"^([ \t]*const[ \t]+{re.escape(name)}[ \t]*:[ \t]*{kind}[ \t]*=[ \t]*)"
+                rf"(?:{literal})(?=[ \t]*(?://.*)?$)", re.MULTILINE
+            )
+            count = 0
+            for path, source in files.items():
+                files[path], n = pattern.subn(r"\g<1>" + str(value).lower(), source)
+                count += n
+            if count != 1:
+                raise ValueError(f"expected one literal {kind} definition of {name} in src/tuning, found {count}")
+        for path, source in files.items():
+            path.write_text(source, encoding="utf-8")
+        yield src / relative
 
 
 def run(cmd: List[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -146,6 +212,8 @@ def build_native_target(
     libname: str,
     exports: List[str],
     out_dir: Path,
+    x86_cpu: str,
+    size: bool,
 ) -> Dict[str, str]:
     tdir = out_dir / "lib" / target
     tdir.mkdir(parents=True, exist_ok=True)
@@ -156,15 +224,22 @@ def build_native_target(
     artifacts: Dict[str, str] = {}
 
     run([clever, "c", str(entry), "--llvm", "--platform", target, "--release", "-o", str(ll)])
-    run([opt_bin, "-passes=default<O3>", str(ll), "-o", str(bc)])
-    llc_cmd = [llc_bin, "-O3", "-relocation-model=pic", "-filetype=obj"]
+    # LLVM 23 uses function attributes for size optimization.
+    level = "-O2" if size else "-O3"
+    cpu = [f"-mcpu={x86_cpu}"] if target == "linux-x86_64" else []
+    attrs = ["-force-attribute=optsize"] if size else []
+    run([opt_bin, level, *attrs, *cpu, str(ll), "-o", str(bc)])
+    llc_cmd = [llc_bin, level, *cpu, f"-mtriple={TARGET_TRIPLE[target]}", "-relocation-model=pic", "-filetype=obj"]
     if target.startswith("linux-"):
-        llc_cmd += [f"-mtriple={TARGET_TRIPLE[target]}"]
+        llc_cmd += ["-function-sections", "-data-sections"]
     llc_cmd += [str(bc), "-o", str(obj)]
     run(llc_cmd)
     if stat.exists():
         stat.unlink()
     run([ar_bin, "rcs", str(stat), str(obj)])
+    members = run([ar_bin, "t", str(stat)]).stdout.splitlines()
+    if members != [obj.name] or stat.stat().st_size <= obj.stat().st_size:
+        raise RuntimeError(f"{stat} does not contain the full {obj.name} object")
     artifacts["static"] = str(stat.relative_to(out_dir))
 
     if target == "darwin-arm64" and sys.platform == "darwin":
@@ -173,8 +248,8 @@ def build_native_target(
         exp_list = tdir / "exports.sym"
         exp_list.write_text("".join(f"_{s}\n" for s in exports), encoding="utf-8")
         cmd = [
-            "ld", "-dylib", "-arch", "arm64",
-            "-platform_version", "macos", "13.0", "13.0",
+            "ld", "-dylib", "-dead_strip", "-arch", "arm64",
+            "-platform_version", "macos", MACOS_MIN, MACOS_MIN,
             "-syslibroot", sdk, "-lSystem",
             "-install_name", f"@rpath/lib{libname}.dylib",
         ]
@@ -189,7 +264,7 @@ def build_native_target(
         if exports:
             body = "; ".join(exports)
             vscript.write_text(f"{{\n  global: {body};\n  local: *;\n}};\n", encoding="utf-8")
-        cmd = [ld_lld, "-shared", "-soname", f"lib{libname}.so"]
+        cmd = [ld_lld, "-shared", "--gc-sections", "-soname", f"lib{libname}.so"]
         if exports:
             cmd += ["--version-script", str(vscript)]
         cmd += [str(obj), "-o", str(so)]
@@ -441,12 +516,13 @@ def emit_scaffolds(
     )
 
 
-def ship_package(pkg_rel: str, targets: List[str], out_root: Path) -> None:
+def ship_package(pkg_rel: str, targets: List[str], out_root: Path, x86_cpu: str, size: bool) -> None:
     pkg_dir = ROOT / pkg_rel
     cfg_path = pkg_dir / "ffi.toml"
     if not cfg_path.is_file():
         raise SystemExit(f"error: missing {cfg_path}")
     cfg = parse_simple_toml(cfg_path)
+    profiles = tuning_profiles(cfg)
     ffi = cfg.get("ffi", {})
     if not isinstance(ffi, dict):
         raise SystemExit(f"error: invalid [ffi] section in {cfg_path}")
@@ -462,10 +538,10 @@ def ship_package(pkg_rel: str, targets: List[str], out_root: Path) -> None:
     llvm_dirs = ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
     opt_bin = find_tool("opt", llvm_dirs)
     llc_bin = find_tool("llc", llvm_dirs)
-    ar_bin = find_tool("llvm-ar", llvm_dirs) or find_tool("ar", llvm_dirs)
+    ar_bin = find_tool("llvm-ar", llvm_dirs)
     ld_lld = find_tool("ld.lld", ["/opt/homebrew/bin", "/usr/local/bin"] + llvm_dirs)
     if not opt_bin or not llc_bin or not ar_bin:
-        raise SystemExit("error: need `opt`, `llc`, and `ar` on PATH (or /opt/homebrew/opt/llvm/bin)")
+        raise SystemExit("error: need `opt`, `llc`, and `llvm-ar` on PATH (or /opt/homebrew/opt/llvm/bin)")
 
     out_dir = out_root / pkg_name
     if out_dir.exists():
@@ -483,16 +559,18 @@ def ship_package(pkg_rel: str, targets: List[str], out_root: Path) -> None:
         if target not in TARGET_TRIPLE:
             raise SystemExit(f"error: unknown target {target}")
         print(f"  building {target}...")
-        built_targets[target] = build_native_target(
-            clever, opt_bin, llc_bin, ar_bin, ld_lld, entry, target, libname, exports, out_dir
-        )
+        with tuned_entry(pkg_dir, entry, profiles.get(target, {})) as source:
+            built_targets[target] = build_native_target(
+                clever, opt_bin, llc_bin, ar_bin, ld_lld, source, target, libname, exports, out_dir, x86_cpu, size
+            )
 
     has_wasm = False
     if ffi.get("wasm", True):
         wdir = out_dir / "wasm"
         wdir.mkdir(parents=True, exist_ok=True)
         wpath = wdir / f"{pkg_name}.wasm"
-        wres = run([clever, "wasm", str(entry), "--direct", "-o", str(wpath)], check=False)
+        with tuned_entry(pkg_dir, entry, profiles.get("wasm", {})) as source:
+            wres = run([clever, "wasm", str(source), "--direct", "-o", str(wpath)], check=False)
         if wres.returncode == 0 and wpath.is_file() and wpath.stat().st_size > 0:
             wasm_opt = find_tool("wasm-opt", ["/opt/homebrew/bin", "/usr/local/bin"])
             if wasm_opt:
@@ -523,9 +601,13 @@ def ship_package(pkg_rel: str, targets: List[str], out_root: Path) -> None:
         "source": pkg_rel,
         "exports": len(exports),
         "targets": built_targets,
+        "optimization": "size" if size else "speed",
+        "tuning": {t: p for t, p in profiles.items() if t in built_targets or (t == "wasm" and has_wasm)},
         "wasm": has_wasm,
         "sha256": checksums,
     }
+    if "linux-x86_64" in targets:
+        manifest["x86_cpu"] = x86_cpu
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"  done -> {out_dir}")
 
@@ -535,6 +617,11 @@ def main() -> None:
     ap.add_argument("package", nargs="?", help="Relative package path, e.g. crypto/pq")
     ap.add_argument("--all", action="store_true", help="Ship every package containing ffi.toml")
     ap.add_argument("--targets", default="darwin-arm64,linux-x86_64,linux-arm64")
+    ap.add_argument(
+        "--x86-cpu", default=DEFAULT_X86_CPU, choices=["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4"],
+        help="minimum Linux x86-64 CPU level (default: %(default)s)",
+    )
+    ap.add_argument("--size", action="store_true", help="optimize native code for size with LLVM O2 + optsize")
     ap.add_argument("--out", default=str(ROOT / "dist"))
     args = ap.parse_args()
 
@@ -545,12 +632,15 @@ def main() -> None:
         if not pkgs:
             raise SystemExit("no packages with ffi.toml found")
         for p in pkgs:
-            ship_package(p, targets, out_root)
+            ship_package(p, targets, out_root, args.x86_cpu, args.size)
     elif args.package:
-        ship_package(args.package.rstrip("/"), targets, out_root)
+        ship_package(args.package.rstrip("/"), targets, out_root, args.x86_cpu, args.size)
     else:
         ap.error("provide a package path or --all")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}") from exc
