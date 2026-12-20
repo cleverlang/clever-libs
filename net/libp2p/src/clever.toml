@@ -2,7 +2,7 @@
 name = "libp2p"
 
 [deps]
-crypto = { path = "../../clever-tls13/vendor/store/sha256-02b64653e108619a08d5c542edc2bb6efffe326ac8e030dffb05468bb3736205", hash = "sha256:02b64653e108619a08d5c542edc2bb6efffe326ac8e030dffb05468bb3736205" }
-quic   = { path = "../../clever-quic/src" }
-tls13  = { path = "../../clever-tls13/src" }
-proto  = { path = "../../clever-proto/src" }
+crypto = { path = "../../../crypto/tls/vendor/store/sha256-638a3a063fdc7f58702f1d75dfefb0c91a29ed7957553558733f9e8418c22b18", hash = "sha256:638a3a063fdc7f58702f1d75dfefb0c91a29ed7957553558733f9e8418c22b18" }
+quic   = { path = "../../quic/src" }
+tls13  = { path = "../../../crypto/tls" }
+proto  = { path = "../../../formats/proto/src" }

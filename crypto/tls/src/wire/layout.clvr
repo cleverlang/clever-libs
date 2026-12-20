@@ -115,6 +115,10 @@ const GROUP_MLKEM: U64 = 0x11ecu64
 const KS_ENTROPY: U64 = 0u64          // the caller's random bytes (ENTROPY_LEN)
 const KS_X25519: U64 = 160u64         // our X25519 private key
 const KS_MLKEM_DK: U64 = 192u64       // our ML-KEM-768 decapsulation key (client, 2400)
+// Once key exchange has finished, neither role needs the decapsulation key.
+// Reuse its first 864 bytes for disjoint, direction-local AES-GCM schedules.
+const KS_W_GCM: U64 = KS_MLKEM_DK
+const KS_R_GCM: U64 = KS_W_GCM +% GCM_SCHEDULE_LEN
 const KS_SHARED: U64 = 2592u64        // the key exchange's shared secret (32 or 64)
 const KS_HS: U64 = 2656u64            // handshake secret
 const KS_MASTER: U64 = 2688u64        // master secret

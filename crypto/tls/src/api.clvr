@@ -187,9 +187,11 @@ export fun tls13_key_update(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secre
   0u64
 }
 
-// close_notify: 0, or an error
+// close_notify: 0, or an error. Retires the write keys after sealing the alert.
+// The read keys live until peer closure. Callers abandoning the connection
+// without receiving close_notify must clear their key store on disposal.
 @noabort(strict)
-export fun tls13_close(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>): U64 {
+export fun tls13_close(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>): U64 {
   if (!live(st, wk)) { return TLS13_ERR_STATE }
   if (hasFlag(st, F_FAILED)) { return TLS13_ERR_STATE }
   if (!connClose(st, wk, ks)) { return TLS13_ERR_STATE }
