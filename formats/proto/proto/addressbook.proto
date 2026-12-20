@@ -1,0 +1,58 @@
+// AddressBook / user profiles.
+syntax = "proto3";
+package cp.addressbook;
+
+message Timestamp {
+  int64 seconds = 1;
+  int32 nanos = 2;
+}
+
+message Address {
+  string street = 1;
+  string city = 2;
+  string region = 3;
+  string postal_code = 4;
+  string country = 5;
+  sint32 lat_e7 = 6;
+  sint32 lon_e7 = 7;
+}
+
+message Person {
+  string name = 1;
+  int32 id = 2;
+  string email = 3;
+  repeated PhoneNumber phones = 4;
+  Timestamp last_updated = 5;
+  Address home = 6;
+  Address work = 7;
+  repeated string tags = 8;
+  optional string nickname = 9;
+  bool verified = 10;
+  bytes avatar = 11;
+  string bio = 12;
+
+  enum PhoneType { PHONE_TYPE_MOBILE = 0; PHONE_TYPE_HOME = 1; PHONE_TYPE_WORK = 2; }
+  message PhoneNumber {
+    string number = 1;
+    PhoneType type = 2;
+  }
+}
+
+message AddressBook {
+  repeated Person people = 1;
+  string owner = 2;
+  uint64 revision = 3;
+}
+
+// What a reader of an older schema knows of a Person: every other field is unknown to it.
+message PersonLite {
+  string name = 1;
+  int32 id = 2;
+}
+
+message AddressBookLite {
+  repeated PersonLite people = 1;
+}
+
+// A reader that knows no field at all.
+message Nothing {}

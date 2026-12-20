@@ -1,0 +1,105 @@
+package proto
+
+// Varints (LEB128), ZigZag and tags (docs/DESIGN.md §3), over words: a varint is read from
+// the 8 bytes at its start (`lo`, little-endian) and the 2 after them (`hi`), without a loop
+// and without a branch per byte. src/laws.clvr proves every function of this file against
+// byte-by-byte definitions.
+
+const CONT8: U64 = 0x8080_8080_8080_8080u64
+
+// The low 7 bits of each byte of `w`, concatenated (56 bits).
+inline fun compact7(w: U64): U64 {
+  val a = (w & 0x007F_007F_007F_007Fu64) | ((w & 0x7F00_7F00_7F00_7F00u64) >> 1)
+  val b = (a & 0x0000_3FFF_0000_3FFFu64) | ((a & 0x3FFF_0000_3FFF_0000u64) >> 2)
+  (b & 0x0FFF_FFFFu64) | ((b & 0x0FFF_FFFF_0000_0000u64) >> 4)
+}
+
+// The inverse: the low 56 bits of `v`, 7 to a byte.
+inline fun spread7(v: U64): U64 {
+  val a = (v & 0x0FFF_FFFFu64) | ((v & 0x00FF_FFFF_F000_0000u64) << 4)
+  val b = (a & 0x0000_3FFF_0000_3FFFu64) | ((a & 0x0FFF_C000_0FFF_C000u64) << 2)
+  (b & 0x007F_007F_007F_007Fu64) | ((b & 0x3F80_3F80_3F80_3F80u64) << 1)
+}
+
+// ---- decoding -------------------------------------------------------------------------------
+
+// The bytes of the varint that starts `lo`, when it ends there (1..8); 8 for one that does not.
+// (`stopBits` has bit 8n - 1 as its lowest set bit, n the length; its count of trailing zeros
+// gives n. The laws take that count from a definition, src/laws.clvr.)
+inline fun stopBits(lo: U64): U64 = (~lo & CONT8) | 0x8000_0000_0000_0000u64
+inline fun lenOfTz(z: U64): U64 = ((z >> 3) & 7u64) + 1u64
+inline fun varLen8(lo: U64): U64 = lenOfTz(ctz(stopBits(lo)).toU64())
+
+// The value of a varint that ends in `lo`: its bytes are the ones up to the first without a
+// continuation bit, which `stop ^ (stop - 1)` keeps.
+inline fun varVal8(lo: U64): U64 {
+  val stop = ~lo & CONT8
+  compact7(lo & (stop ^ (stop -% 1u64)))
+}
+
+// The value of a varint of two bytes.
+inline fun varVal2(w: U64): U64 = (w & 0x7Fu64) | ((w >> 1) & 0x3F80u64)
+
+// A varint of 9 or 10 bytes (`lo` all continuation bytes, `hi` the next two): its value mod
+// 2^64, and its length, 0 when the tenth byte continues too (no varint is longer).
+inline fun varVal10(lo: U64, hi: U64): U64 =
+  compact7(lo) | ((hi & 0x7Fu64) << 56) | (if ((hi & 0x80u64) != 0u64) { ((hi >> 8) & 1u64) << 63 } else { 0u64 })
+inline fun varLen10(hi: U64): U64 =
+  if ((hi & 0x80u64) == 0u64) { 9u64 } else if ((hi & 0x8000u64) == 0u64) { 10u64 } else { 0u64 }
+
+// Any varint: its value, and its length (0: more than 10 bytes).
+inline fun varVal(lo: U64, hi: U64): U64 = if ((~lo & CONT8) != 0u64) { varVal8(lo) } else { varVal10(lo, hi) }
+inline fun varLenZ(lo: U64, hi: U64, z: U64): U64 = if ((~lo & CONT8) != 0u64) { lenOfTz(z) } else { varLen10(hi) }
+inline fun varLen(lo: U64, hi: U64): U64 = varLenZ(lo, hi, ctz(stopBits(lo)).toU64())
+
+// ---- encoding -------------------------------------------------------------------------------
+
+// The bytes of `v`'s shortest varint, 1..10: ceil(bits / 7), as (9 * bits + 64) / 64.
+// (z the count of leading zeros of v | 1, at most 63)
+inline fun sizeOfLz(z: U64): U64 = (640u64 -% (z +% (z << 3))) >> 6
+inline fun varSize(v: U64): U64 = sizeOfLz(clz(v | 1u64).toU64())
+
+// The first 8 bytes of `v`'s n-byte varint (the ones it has; 0 after them) ...
+inline fun varLo(v: U64, n: U64): U64 =
+  if (n <= 8u64) { spread7(v) | (CONT8 & ((1u64 << (((n -% 1u64) & 7u64) << 3)) -% 1u64)) } else { spread7(v) | CONT8 }
+// ... and the ninth and tenth.
+inline fun varHi(v: U64): U64 =
+  if (v < (1u64 << 63)) { v >> 56 } else { ((v >> 56) & 0x7Fu64) | 0x180u64 }
+
+// ---- ZigZag ---------------------------------------------------------------------------------
+
+inline fun zigzag32(x: U32): U32 = (x << 1) ^ (0u32 -% (x >> 31))
+inline fun unzigzag32(u: U32): U32 = (u >> 1) ^ (0u32 -% (u & 1u32))
+inline fun zigzag64(x: U64): U64 = (x << 1) ^ (0u64 -% (x >> 63))
+inline fun unzigzag64(u: U64): U64 = (u >> 1) ^ (0u64 -% (u & 1u64))
+
+// An int32 or enum as the 64 bits its varint carries (sign-extended).
+inline fun sext32(x: U64): U64 = (x & 0xFFFF_FFFFu64) | (0u64 -% ((x >> 31) & 1u64)) << 32
+
+// The low half of a word: a fixed32 from the 8 bytes read at it, a 32-bit field's word.
+inline fun lo32(w: U64): U64 = w & 0xFFFF_FFFFu64
+
+// ---- tags -----------------------------------------------------------------------------------
+
+const WT_VARINT: U64 = 0u64
+const WT_I64: U64 = 1u64
+const WT_LEN: U64 = 2u64
+const WT_SGROUP: U64 = 3u64
+const WT_EGROUP: U64 = 4u64
+const WT_I32: U64 = 5u64
+const MAX_FIELD: U64 = 0x1FFF_FFFFu64
+
+inline fun tagPack(field: U64, wt: U64): U64 = (field << 3) | wt
+inline fun tagField(tag: U64): U64 = tag >> 3
+inline fun tagWire(tag: U64): U64 = tag & 7u64
+// 32 bits, a field number, a wire type there is
+inline fun tagOk(tag: U64): Bool = tag <= 0xFFFF_FFFFu64 && tag >= 8u64 && (tag & 7u64) < 6u64
+
+// A tag of more than one byte, from the word it starts: its value, and its length (2..5), 0
+// when it is longer than 5 bytes or above 32 bits.
+inline fun tagVal(lo: U64): U64 = varVal8(lo)
+inline fun tagLen(lo: U64): U64 = tagLenZ(lo, ctz(stopBits(lo)).toU64())
+inline fun tagLenZ(lo: U64, z: U64): U64 {
+  val n = lenOfTz(z)
+  if (n > 5u64 || (n == 5u64 && ((lo >> 32) & 0xF0u64) != 0u64)) { 0u64 } else { n }
+}

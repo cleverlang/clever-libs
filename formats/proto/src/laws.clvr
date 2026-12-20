@@ -1,0 +1,541 @@
+package proto
+
+// Laws, proven by the Clever kernel (`clever prove`: `proof by bv` bit-blasts the claim, a
+// SAT solver refutes its negation and the kernel checks the LRAT certificate). Each states
+// what a function the codec calls computes, against a definition written byte by byte.
+
+// The bit counts by definition (halving; the highest bit set); ctz(x) == tzRef(x) and clz(x) == lzRef(x) for x != 0
+// are what SPEC says of the primitives and are tested (src/tested.clvr): the kernel does not
+// bit-blast them. Every law below that involves a length takes it from these.
+fun tzRef(x: U64): U64 {
+  val a = if ((x & 0xFFFF_FFFFu64) == 0u64) { 32u64 } else { 0u64 }
+  val xa = x >> a
+  val b = if ((xa & 0xFFFFu64) == 0u64) { 16u64 } else { 0u64 }
+  val xb = xa >> b
+  val c = if ((xb & 0xFFu64) == 0u64) { 8u64 } else { 0u64 }
+  val xc = xb >> c
+  val d = if ((xc & 0xFu64) == 0u64) { 4u64 } else { 0u64 }
+  val xd = xc >> d
+  val e = if ((xd & 3u64) == 0u64) { 2u64 } else { 0u64 }
+  val xe = xd >> e
+  val f = if ((xe & 1u64) == 0u64) { 1u64 } else { 0u64 }
+  a | b | c | d | e | f
+}
+fun lzRef(x: U64): U64 =
+  if ((x >> 63u64) != 0u64) { 0u64 }
+  else if ((x >> 62u64) != 0u64) { 1u64 }
+  else if ((x >> 61u64) != 0u64) { 2u64 }
+  else if ((x >> 60u64) != 0u64) { 3u64 }
+  else if ((x >> 59u64) != 0u64) { 4u64 }
+  else if ((x >> 58u64) != 0u64) { 5u64 }
+  else if ((x >> 57u64) != 0u64) { 6u64 }
+  else if ((x >> 56u64) != 0u64) { 7u64 }
+  else if ((x >> 55u64) != 0u64) { 8u64 }
+  else if ((x >> 54u64) != 0u64) { 9u64 }
+  else if ((x >> 53u64) != 0u64) { 10u64 }
+  else if ((x >> 52u64) != 0u64) { 11u64 }
+  else if ((x >> 51u64) != 0u64) { 12u64 }
+  else if ((x >> 50u64) != 0u64) { 13u64 }
+  else if ((x >> 49u64) != 0u64) { 14u64 }
+  else if ((x >> 48u64) != 0u64) { 15u64 }
+  else if ((x >> 47u64) != 0u64) { 16u64 }
+  else if ((x >> 46u64) != 0u64) { 17u64 }
+  else if ((x >> 45u64) != 0u64) { 18u64 }
+  else if ((x >> 44u64) != 0u64) { 19u64 }
+  else if ((x >> 43u64) != 0u64) { 20u64 }
+  else if ((x >> 42u64) != 0u64) { 21u64 }
+  else if ((x >> 41u64) != 0u64) { 22u64 }
+  else if ((x >> 40u64) != 0u64) { 23u64 }
+  else if ((x >> 39u64) != 0u64) { 24u64 }
+  else if ((x >> 38u64) != 0u64) { 25u64 }
+  else if ((x >> 37u64) != 0u64) { 26u64 }
+  else if ((x >> 36u64) != 0u64) { 27u64 }
+  else if ((x >> 35u64) != 0u64) { 28u64 }
+  else if ((x >> 34u64) != 0u64) { 29u64 }
+  else if ((x >> 33u64) != 0u64) { 30u64 }
+  else if ((x >> 32u64) != 0u64) { 31u64 }
+  else if ((x >> 31u64) != 0u64) { 32u64 }
+  else if ((x >> 30u64) != 0u64) { 33u64 }
+  else if ((x >> 29u64) != 0u64) { 34u64 }
+  else if ((x >> 28u64) != 0u64) { 35u64 }
+  else if ((x >> 27u64) != 0u64) { 36u64 }
+  else if ((x >> 26u64) != 0u64) { 37u64 }
+  else if ((x >> 25u64) != 0u64) { 38u64 }
+  else if ((x >> 24u64) != 0u64) { 39u64 }
+  else if ((x >> 23u64) != 0u64) { 40u64 }
+  else if ((x >> 22u64) != 0u64) { 41u64 }
+  else if ((x >> 21u64) != 0u64) { 42u64 }
+  else if ((x >> 20u64) != 0u64) { 43u64 }
+  else if ((x >> 19u64) != 0u64) { 44u64 }
+  else if ((x >> 18u64) != 0u64) { 45u64 }
+  else if ((x >> 17u64) != 0u64) { 46u64 }
+  else if ((x >> 16u64) != 0u64) { 47u64 }
+  else if ((x >> 15u64) != 0u64) { 48u64 }
+  else if ((x >> 14u64) != 0u64) { 49u64 }
+  else if ((x >> 13u64) != 0u64) { 50u64 }
+  else if ((x >> 12u64) != 0u64) { 51u64 }
+  else if ((x >> 11u64) != 0u64) { 52u64 }
+  else if ((x >> 10u64) != 0u64) { 53u64 }
+  else if ((x >> 9u64) != 0u64) { 54u64 }
+  else if ((x >> 8u64) != 0u64) { 55u64 }
+  else if ((x >> 7u64) != 0u64) { 56u64 }
+  else if ((x >> 6u64) != 0u64) { 57u64 }
+  else if ((x >> 5u64) != 0u64) { 58u64 }
+  else if ((x >> 4u64) != 0u64) { 59u64 }
+  else if ((x >> 3u64) != 0u64) { 60u64 }
+  else if ((x >> 2u64) != 0u64) { 61u64 }
+  else if ((x >> 1u64) != 0u64) { 62u64 }
+  else if ((x >> 0u64) != 0u64) { 63u64 }
+  else { 64u64 }
+inline fun rLen(lo: U64, hi: U64): U64 = varLenZ(lo, hi, tzRef(stopBits(lo)))
+inline fun rSize(v: U64): U64 = sizeOfLz(lzRef(v | 1u64))
+inline fun rTagLen(lo: U64): U64 = tagLenZ(lo, tzRef(stopBits(lo)))
+
+// ---- varints: the definition ----------------------------------------------------------------
+
+// byte i of the ten bytes lo ++ hi
+inline fun vb(lo: U64, hi: U64, i: U64): U64 =
+  if (i < 8u64) { (lo >> (8u64 * i)) & 0xFFu64 } else { (hi >> (8u64 * (i - 8u64))) & 0xFFu64 }
+
+// the length the encoding defines: one more than the number of leading bytes with bit 7 set;
+// 0 when all ten have it
+fun refLen(lo: U64, hi: U64): U64 =
+  if (vb(lo, hi, 0u64) < 128u64) { 1u64 } else if (vb(lo, hi, 1u64) < 128u64) { 2u64 }
+  else if (vb(lo, hi, 2u64) < 128u64) { 3u64 } else if (vb(lo, hi, 3u64) < 128u64) { 4u64 }
+  else if (vb(lo, hi, 4u64) < 128u64) { 5u64 } else if (vb(lo, hi, 5u64) < 128u64) { 6u64 }
+  else if (vb(lo, hi, 6u64) < 128u64) { 7u64 } else if (vb(lo, hi, 7u64) < 128u64) { 8u64 }
+  else if (vb(lo, hi, 8u64) < 128u64) { 9u64 } else if (vb(lo, hi, 9u64) < 128u64) { 10u64 }
+  else { 0u64 }
+
+// byte i's contribution to the value of an n-byte varint
+inline fun part(lo: U64, hi: U64, i: U64, n: U64): U64 =
+  if (i < n) { (vb(lo, hi, i) & 127u64) << (7u64 * i) } else { 0u64 }
+fun refVal(lo: U64, hi: U64, n: U64): U64 =
+  part(lo, hi, 0u64, n) | part(lo, hi, 1u64, n) | part(lo, hi, 2u64, n) | part(lo, hi, 3u64, n)
+  | part(lo, hi, 4u64, n) | part(lo, hi, 5u64, n) | part(lo, hi, 6u64, n) | part(lo, hi, 7u64, n)
+  | part(lo, hi, 8u64, n) | part(lo, hi, 9u64, n)
+
+// ---- varints: decoding is the definition ------------------------------------------------------
+
+law varint_decode_len(lo: U64, hi: U64): rLen(lo, hi) == refLen(lo, hi)
+  proof by bv
+
+law varint_decode_len_bounds(lo: U64, hi: U64): rLen(lo, hi) <= 10u64
+  proof by bv
+
+// One law per length n: bytes 0..n-2 continue and byte n-1 does not (refLen == n, by
+// varint_decode_len), and the value is the definition's.
+law varint_decode_value_1(lo: U64, hi: U64): (lo & 0x0000000000000080u64) != 0x0000000000000000u64
+  || varVal(lo, hi) == refVal(lo, hi, 1u64)
+  proof by bv
+
+law varint_decode_value_2(lo: U64, hi: U64): (lo & 0x0000000000008080u64) != 0x0000000000000080u64
+  || varVal(lo, hi) == refVal(lo, hi, 2u64)
+  proof by bv
+
+law varint_decode_value_3(lo: U64, hi: U64): (lo & 0x0000000000808080u64) != 0x0000000000008080u64
+  || varVal(lo, hi) == refVal(lo, hi, 3u64)
+  proof by bv
+
+law varint_decode_value_4(lo: U64, hi: U64): (lo & 0x0000000080808080u64) != 0x0000000000808080u64
+  || varVal(lo, hi) == refVal(lo, hi, 4u64)
+  proof by bv
+
+law varint_decode_value_5(lo: U64, hi: U64): (lo & 0x0000008080808080u64) != 0x0000000080808080u64
+  || varVal(lo, hi) == refVal(lo, hi, 5u64)
+  proof by bv
+
+law varint_decode_value_6(lo: U64, hi: U64): (lo & 0x0000808080808080u64) != 0x0000008080808080u64
+  || varVal(lo, hi) == refVal(lo, hi, 6u64)
+  proof by bv
+
+law varint_decode_value_7(lo: U64, hi: U64): (lo & 0x0080808080808080u64) != 0x0000808080808080u64
+  || varVal(lo, hi) == refVal(lo, hi, 7u64)
+  proof by bv
+
+law varint_decode_value_8(lo: U64, hi: U64): (lo & 0x8080808080808080u64) != 0x0080808080808080u64
+  || varVal(lo, hi) == refVal(lo, hi, 8u64)
+  proof by bv
+
+law varint_decode_value_9(lo: U64, hi: U64): (lo & CONT8) != CONT8 || (hi & 0x80u64) != 0u64
+  || varVal(lo, hi) == refVal(lo, hi, 9u64)
+  proof by bv
+
+law varint_decode_value_10(lo: U64, hi: U64): (lo & CONT8) != CONT8 || (hi & 0x8080u64) != 0x80u64
+  || varVal(lo, hi) == refVal(lo, hi, 10u64)
+  proof by bv
+
+// a run of ten continuation bytes is the only thing rejected
+law varint_overlong_rejected(lo: U64, hi: U64):
+  (rLen(lo, hi) == 0u64) == ((lo & CONT8) == CONT8 && (hi & 0x8080u64) == 0x8080u64)
+  proof by bv
+
+// ---- varints: encoding --------------------------------------------------------------------------
+
+law varint_size_bounds(v: U64): rSize(v) >= 1u64 && rSize(v) <= 10u64
+  proof by bv
+
+law varint_size_bounds32(v: U64): v > 0xFFFF_FFFFu64 || rSize(v) <= 5u64
+  proof by bv
+
+// For each n, 1..10, and the values 2^(7(n-1)) <= v < 2^(7n) (0 too, in n = 1):
+// - varint_size_n: the size is n, so it is the least that holds v;
+// - varint_encode_len_n: the bytes written are a varint of exactly n bytes, the last of them
+//   not zero unless v is (the encoding is minimal);
+law varint_size_1(v: U64): v >= (1u64 << 7u64) || rSize(v) == 1u64
+  proof by bv
+
+law varint_encode_len_1(v: U64): v >= (1u64 << 7u64) || (refLen(varLo(v, 1u64), varHi(v)) == 1u64
+  && (v == 0u64 || vb(varLo(v, 1u64), varHi(v), 0u64) != 0u64))
+  proof by bv
+
+law varint_size_2(v: U64): v < (1u64 << 7u64) || v >= (1u64 << 14u64) || rSize(v) == 2u64
+  proof by bv
+
+law varint_encode_len_2(v: U64): v < (1u64 << 7u64) || v >= (1u64 << 14u64) || (refLen(varLo(v, 2u64), varHi(v)) == 2u64
+  && (v == 0u64 || vb(varLo(v, 2u64), varHi(v), 1u64) != 0u64))
+  proof by bv
+
+law varint_size_3(v: U64): v < (1u64 << 14u64) || v >= (1u64 << 21u64) || rSize(v) == 3u64
+  proof by bv
+
+law varint_encode_len_3(v: U64): v < (1u64 << 14u64) || v >= (1u64 << 21u64) || (refLen(varLo(v, 3u64), varHi(v)) == 3u64
+  && (v == 0u64 || vb(varLo(v, 3u64), varHi(v), 2u64) != 0u64))
+  proof by bv
+
+law varint_size_4(v: U64): v < (1u64 << 21u64) || v >= (1u64 << 28u64) || rSize(v) == 4u64
+  proof by bv
+
+law varint_encode_len_4(v: U64): v < (1u64 << 21u64) || v >= (1u64 << 28u64) || (refLen(varLo(v, 4u64), varHi(v)) == 4u64
+  && (v == 0u64 || vb(varLo(v, 4u64), varHi(v), 3u64) != 0u64))
+  proof by bv
+
+law varint_size_5(v: U64): v < (1u64 << 28u64) || v >= (1u64 << 35u64) || rSize(v) == 5u64
+  proof by bv
+
+law varint_encode_len_5(v: U64): v < (1u64 << 28u64) || v >= (1u64 << 35u64) || (refLen(varLo(v, 5u64), varHi(v)) == 5u64
+  && (v == 0u64 || vb(varLo(v, 5u64), varHi(v), 4u64) != 0u64))
+  proof by bv
+
+law varint_size_6(v: U64): v < (1u64 << 35u64) || v >= (1u64 << 42u64) || rSize(v) == 6u64
+  proof by bv
+
+law varint_encode_len_6(v: U64): v < (1u64 << 35u64) || v >= (1u64 << 42u64) || (refLen(varLo(v, 6u64), varHi(v)) == 6u64
+  && (v == 0u64 || vb(varLo(v, 6u64), varHi(v), 5u64) != 0u64))
+  proof by bv
+
+law varint_size_7(v: U64): v < (1u64 << 42u64) || v >= (1u64 << 49u64) || rSize(v) == 7u64
+  proof by bv
+
+law varint_encode_len_7(v: U64): v < (1u64 << 42u64) || v >= (1u64 << 49u64) || (refLen(varLo(v, 7u64), varHi(v)) == 7u64
+  && (v == 0u64 || vb(varLo(v, 7u64), varHi(v), 6u64) != 0u64))
+  proof by bv
+
+law varint_size_8(v: U64): v < (1u64 << 49u64) || v >= (1u64 << 56u64) || rSize(v) == 8u64
+  proof by bv
+
+law varint_encode_len_8(v: U64): v < (1u64 << 49u64) || v >= (1u64 << 56u64) || (refLen(varLo(v, 8u64), varHi(v)) == 8u64
+  && (v == 0u64 || vb(varLo(v, 8u64), varHi(v), 7u64) != 0u64))
+  proof by bv
+
+law varint_size_9(v: U64): v < (1u64 << 56u64) || v >= (1u64 << 63u64) || rSize(v) == 9u64
+  proof by bv
+
+law varint_encode_len_9(v: U64): v < (1u64 << 56u64) || v >= (1u64 << 63u64) || (refLen(varLo(v, 9u64), varHi(v)) == 9u64
+  && (v == 0u64 || vb(varLo(v, 9u64), varHi(v), 8u64) != 0u64))
+  proof by bv
+
+law varint_size_10(v: U64): v < (1u64 << 63u64) || rSize(v) == 10u64
+  proof by bv
+
+law varint_encode_len_10(v: U64): v < (1u64 << 63u64) || (refLen(varLo(v, 10u64), varHi(v)) == 10u64
+  && (v == 0u64 || vb(varLo(v, 10u64), varHi(v), 9u64) != 0u64))
+  proof by bv
+
+// Byte i of the n bytes written is bits 7i .. 7i + 6 of v, with the continuation bit when
+// another byte follows.
+law varint_encode_byte_0(v: U64, n: U64): n <= 0u64 || n > 10u64
+  || vb(varLo(v, n), varHi(v), 0u64) == (((v >> 0u64) & 127u64) | (if (n > 1u64) { 128u64 } else { 0u64 }))
+  proof by bv
+
+law varint_encode_byte_1(v: U64, n: U64): n <= 1u64 || n > 10u64
+  || vb(varLo(v, n), varHi(v), 1u64) == (((v >> 7u64) & 127u64) | (if (n > 2u64) { 128u64 } else { 0u64 }))
+  proof by bv
+
+law varint_encode_byte_2(v: U64, n: U64): n <= 2u64 || n > 10u64
+  || vb(varLo(v, n), varHi(v), 2u64) == (((v >> 14u64) & 127u64) | (if (n > 3u64) { 128u64 } else { 0u64 }))
+  proof by bv
+
+law varint_encode_byte_3(v: U64, n: U64): n <= 3u64 || n > 10u64
+  || vb(varLo(v, n), varHi(v), 3u64) == (((v >> 21u64) & 127u64) | (if (n > 4u64) { 128u64 } else { 0u64 }))
+  proof by bv
+
+law varint_encode_byte_4(v: U64, n: U64): n <= 4u64 || n > 10u64
+  || vb(varLo(v, n), varHi(v), 4u64) == (((v >> 28u64) & 127u64) | (if (n > 5u64) { 128u64 } else { 0u64 }))
+  proof by bv
+
+law varint_encode_byte_5(v: U64, n: U64): n <= 5u64 || n > 10u64
+  || vb(varLo(v, n), varHi(v), 5u64) == (((v >> 35u64) & 127u64) | (if (n > 6u64) { 128u64 } else { 0u64 }))
+  proof by bv
+
+law varint_encode_byte_6(v: U64, n: U64): n <= 6u64 || n > 10u64
+  || vb(varLo(v, n), varHi(v), 6u64) == (((v >> 42u64) & 127u64) | (if (n > 7u64) { 128u64 } else { 0u64 }))
+  proof by bv
+
+law varint_encode_byte_7(v: U64, n: U64): n <= 7u64 || n > 10u64
+  || vb(varLo(v, n), varHi(v), 7u64) == (((v >> 49u64) & 127u64) | (if (n > 8u64) { 128u64 } else { 0u64 }))
+  proof by bv
+
+law varint_encode_byte_8(v: U64): vb(0u64, varHi(v), 8u64) == (((v >> 56) & 127u64) | (if (v >= (1u64 << 63)) { 128u64 } else { 0u64 }))
+  proof by bv
+
+law varint_encode_byte_9(v: U64): vb(0u64, varHi(v), 9u64) == (v >> 63)
+  proof by bv
+
+// Round trips. The value of the bytes written is v: for at most 8 bytes compact7 of the word
+// (varint_encode_len_n gives the word the shape of varint_decode_value_n's hypothesis, and
+// its bytes past the n-th are 0, so varVal8 is compact7 of it) ...
+law varint_roundtrip_short(v: U64, n: U64): n == 0u64 || n > 8u64 || v >= (1u64 << 56) || compact7(varLo(v, n)) == v
+  proof by bv
+
+law varint_tail_zero(v: U64, n: U64): n == 0u64 || n >= 8u64 || v >= (1u64 << ((7u64 *% n) & 63u64))
+  || (varLo(v, n) >> ((8u64 *% n) & 63u64)) == 0u64
+  proof by bv
+
+// ... for 9 and 10, the word and the two bytes after it
+law varint_roundtrip_long(v: U64, n: U64): n < 9u64 || n > 10u64 || varVal10(varLo(v, n), varHi(v)) == v
+  proof by bv
+
+law varint_roundtrip_long_len(v: U64): v < (1u64 << 56) || varLen10(varHi(v)) == (if (v < (1u64 << 63)) { 9u64 } else { 10u64 })
+  proof by bv
+
+law varint32_roundtrip(v: U32, n: U64): n == 0u64 || n > 5u64 || compact7(varLo(v.toU64(), n)).truncU32() == v
+  proof by bv
+
+// What the decoder keeps of a word that holds an n-byte varint is its first n bytes, so
+// varVal8 of it is compact7 of those. On the encoder's word (varint_encode_len_n: that shape;
+// varint_tail_zero: nothing after byte n, for v < 2^(7n)) that is compact7 of the word, which
+// is v (varint_roundtrip_short): decode(encode(v)) == v for 1..8 bytes, by substitution. For 9
+// and 10 bytes varint_roundtrip_long says it directly.
+inline fun kept(lo: U64): U64 = lo & ((~lo & CONT8) ^ ((~lo & CONT8) -% 1u64))
+law varval8_is_compact_kept(lo: U64): varVal8(lo) == compact7(kept(lo))
+  proof by bv
+
+law varint_kept_1(lo: U64): (lo & 0x0000000000000080u64) != 0x0000000000000000u64 || kept(lo) == (lo & 0x00000000000000FFu64)
+  proof by bv
+
+law varint_kept_2(lo: U64): (lo & 0x0000000000008080u64) != 0x0000000000000080u64 || kept(lo) == (lo & 0x000000000000FFFFu64)
+  proof by bv
+
+law varint_kept_3(lo: U64): (lo & 0x0000000000808080u64) != 0x0000000000008080u64 || kept(lo) == (lo & 0x0000000000FFFFFFu64)
+  proof by bv
+
+law varint_kept_4(lo: U64): (lo & 0x0000000080808080u64) != 0x0000000000808080u64 || kept(lo) == (lo & 0x00000000FFFFFFFFu64)
+  proof by bv
+
+law varint_kept_5(lo: U64): (lo & 0x0000008080808080u64) != 0x0000000080808080u64 || kept(lo) == (lo & 0x000000FFFFFFFFFFu64)
+  proof by bv
+
+law varint_kept_6(lo: U64): (lo & 0x0000808080808080u64) != 0x0000008080808080u64 || kept(lo) == (lo & 0x0000FFFFFFFFFFFFu64)
+  proof by bv
+
+law varint_kept_7(lo: U64): (lo & 0x0080808080808080u64) != 0x0000808080808080u64 || kept(lo) == (lo & 0x00FFFFFFFFFFFFFFu64)
+  proof by bv
+
+law varint_kept_8(lo: U64): (lo & 0x8080808080808080u64) != 0x0080808080808080u64 || kept(lo) == (lo & 0xFFFFFFFFFFFFFFFFu64)
+  proof by bv
+
+law varint_decode_two(lo: U64, hi: U64): (lo & 0x8080u64) != 0x80u64 || varVal2(lo) == refVal(lo, hi, 2u64)
+  proof by bv
+
+law spread_compact(v: U64): compact7(spread7(v)) == (v & 0x00FF_FFFF_FFFF_FFFFu64)
+  proof by bv
+
+law compact_spread(w: U64): spread7(compact7(w)) == (w & 0x7F7F_7F7F_7F7F_7F7Fu64)
+  proof by bv
+
+// ---- ZigZag -------------------------------------------------------------------------------------
+
+law zigzag32_roundtrip(x: U32): unzigzag32(zigzag32(x)) == x
+  proof by bv
+law zigzag32_inverse(u: U32): zigzag32(unzigzag32(u)) == u
+  proof by bv
+law zigzag64_roundtrip(x: U64): unzigzag64(zigzag64(x)) == x
+  proof by bv
+law zigzag64_inverse(u: U64): zigzag64(unzigzag64(u)) == u
+  proof by bv
+
+// the definition: 2x for x >= 0, -2x - 1 for x < 0 (two's complement)
+law zigzag32_definition(x: U32): zigzag32(x)
+  == (if (x < 0x8000_0000u32) { x +% x } else { (0u32 -% x) +% (0u32 -% x) -% 1u32 })
+  proof by bv
+law zigzag64_definition(x: U64): zigzag64(x)
+  == (if (x < 0x8000_0000_0000_0000u64) { x +% x } else { (0u64 -% x) +% (0u64 -% x) -% 1u64 })
+  proof by bv
+
+law sext32_roundtrip(x: U32): sext32(x.toU64()).truncU32() == x
+  && sext32(x.toU64()) == (if (x < 0x8000_0000u32) { x.toU64() } else { x.toU64() | 0xFFFF_FFFF_0000_0000u64 })
+  proof by bv
+// a negative int32 or enum takes ten bytes
+law sext32_negative_ten(x: U32): x < 0x8000_0000u32 || rSize(sext32(x.toU64())) == 10u64
+  proof by bv
+
+// ---- tags ---------------------------------------------------------------------------------------
+
+law tag_roundtrip(f: U64, w: U64): f > MAX_FIELD || w > 7u64
+  || (tagField(tagPack(f, w)) == f && tagWire(tagPack(f, w)) == w && tagPack(f, w) <= 0xFFFF_FFFFu64)
+  proof by bv
+
+law tag_repack(t: U64): t > 0xFFFF_FFFFu64 || tagPack(tagField(t), tagWire(t)) == t
+  proof by bv
+
+law tag_ok_definition(f: U64, w: U64): f > MAX_FIELD || w > 7u64
+  || tagOk(tagPack(f, w)) == (f != 0u64 && w != 6u64 && w != 7u64)
+  proof by bv
+
+law tag_field_zero_rejected(w: U64): w > 7u64 || !tagOk(tagPack(0u64, w))
+  proof by bv
+
+law tag_wire67_rejected(f: U64): f > MAX_FIELD || (!tagOk(tagPack(f, 6u64)) && !tagOk(tagPack(f, 7u64)))
+  proof by bv
+
+law tag_wide_rejected(t: U64): t <= 0xFFFF_FFFFu64 || !tagOk(t)
+  proof by bv
+
+// A tag is a varint of at most 5 bytes and 32 bits: its length is the definition's, 0 when
+// there are more bytes or the fifth holds more than bits 28..31 ...
+law tag_decode_len(lo: U64): rTagLen(lo)
+  == (if (vb(lo, 0u64, 0u64) < 128u64) { 1u64 } else if (vb(lo, 0u64, 1u64) < 128u64) { 2u64 }
+      else if (vb(lo, 0u64, 2u64) < 128u64) { 3u64 } else if (vb(lo, 0u64, 3u64) < 128u64) { 4u64 }
+      else if (vb(lo, 0u64, 4u64) < 16u64) { 5u64 } else { 0u64 })
+  proof by bv
+
+// ... which is when the value fits 32 bits ...
+law tag_five_bytes_fit(lo: U64): vb(lo, 0u64, 4u64) >= 128u64
+  || ((vb(lo, 0u64, 4u64) < 16u64) == (refVal(lo, 0u64, 5u64) <= 0xFFFF_FFFFu64))
+  proof by bv
+
+// ... and the value is the definition's, for each length
+law tag_decode_value_1(lo: U64): (lo & 0x0000000000000080u64) != 0x0000000000000000u64 || tagVal(lo) == refVal(lo, 0u64, 1u64)
+  proof by bv
+
+law tag_decode_value_2(lo: U64): (lo & 0x0000000000008080u64) != 0x0000000000000080u64 || tagVal(lo) == refVal(lo, 0u64, 2u64)
+  proof by bv
+
+law tag_decode_value_3(lo: U64): (lo & 0x0000000000808080u64) != 0x0000000000008080u64 || tagVal(lo) == refVal(lo, 0u64, 3u64)
+  proof by bv
+
+law tag_decode_value_4(lo: U64): (lo & 0x0000000080808080u64) != 0x0000000000808080u64 || tagVal(lo) == refVal(lo, 0u64, 4u64)
+  proof by bv
+
+law tag_decode_value_5(lo: U64): (lo & 0x0000008080808080u64) != 0x0000000080808080u64 || tagVal(lo) == refVal(lo, 0u64, 5u64)
+  proof by bv
+
+// ---- fixed-width values, little-endian ------------------------------------------------------
+
+// byte k of a word, as loadLe64 and storeLe64 order them (SPEC-v1 §3.3: Σ b[off + k] << 8k)
+inline fun leByte(v: U64, k: U64): U64 = (v >> (8u64 * k)) & 0xFFu64
+fun leJoin(b0: U64, b1: U64, b2: U64, b3: U64, b4: U64, b5: U64, b6: U64, b7: U64): U64 =
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+
+law fixed64_roundtrip(v: U64):
+  leJoin(leByte(v, 0u64), leByte(v, 1u64), leByte(v, 2u64), leByte(v, 3u64),
+         leByte(v, 4u64), leByte(v, 5u64), leByte(v, 6u64), leByte(v, 7u64)) == v
+  proof by bv
+
+law fixed64_bytes(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8, b5: U8, b6: U8, b7: U8):
+  leByte(leJoin(b0.toU64(), b1.toU64(), b2.toU64(), b3.toU64(), b4.toU64(), b5.toU64(), b6.toU64(), b7.toU64()), 5u64) == b5.toU64()
+  proof by bv
+
+// a fixed32 is the low half of the 8 bytes read at it, whatever follows
+law fixed32_roundtrip(v: U32, rest: U64): lo32(v.toU64() | ((rest & 0xFFFF_FFFFu64) << 32)) == v.toU64()
+  proof by bv
+
+// ---- cursors: positions never wrap, always advance, and stay inside ---------------------------
+
+law cursor_tag(p: U64, end: U64, tl: U64): end > MAX_LEN || p >= end || tl == 0u64 || tl > 5u64
+  || (p +% (tl & 7u64) > p && p +% (tl & 7u64) <= MAX_LEN +% 5u64)
+  proof by bv
+
+// a length-delimited value that passes the test `n <= end - q` lies in [q, end]
+law cursor_len(q: U64, n: U64, end: U64): end > MAX_LEN || q > end || n > end -% q
+  || (q +% n >= q && q +% n <= end)
+  proof by bv
+
+law cursor_fixed(vp: U64, end: U64): vp > MAX_LEN +% 5u64 || (vp +% 8u64 > vp && vp +% 4u64 > vp && vp +% 8u64 <= MAX_LEN +% 13u64)
+  proof by bv
+
+law cursor_varint(vp: U64, lo: U64, hi: U64, z: U64): vp > MAX_LEN +% 5u64 || varLenZ(lo, hi, z) == 0u64
+  || (vp +% varLenZ(lo, hi, z) > vp && vp +% varLenZ(lo, hi, z) <= vp +% 10u64)
+  proof by bv
+
+// the writer: one varint and one tag fit in the room every writer asks for
+law writer_room(o: U64, n: U64, tl: U64): o < SLACK || n > 10u64 || tl > 5u64
+  || (o -% n -% tl <= o && o -% n >= 22u64 && n +% tl <= SLACK)
+  proof by bv
+
+// ---- words of a record -----------------------------------------------------------------------
+
+law span_fields(off: U64, n: U64): off > MAX_LEN || n > MAX_LEN
+  || (((off | (n << 32)) & 0xFFFF_FFFFu64) == off && ((off | (n << 32)) >> 32) == n)
+  proof by bv
+
+// counting one more element up to the capacity leaves the capacity alone
+law header_push(n: U64, cap: U64): cap > MAX_LEN || n >= cap
+  || ((((n | (cap << 32)) +% 1u64) & 0xFFFF_FFFFu64) == n +% 1u64 && ((n | (cap << 32)) +% 1u64) >> 32 == cap)
+  proof by bv
+
+law err_roundtrip(c: U64, p: U64): c > 0x7FFFu64 || p > POS_MASK
+  || (isError(err(c, p)) && errCode(err(c, p)) == c && errPos(err(c, p)) == p)
+  proof by bv
+
+law count_not_error(n: U64): n > MAX_LEN || (!isError(n) && errCode(n) == 0u64)
+  proof by bv
+
+// ---- strings -----------------------------------------------------------------------------------
+
+// The in-line ASCII test of 1..8 bytes: no byte of the first n has its top bit set.
+law short_ascii(w: U64, n: U64): n == 0u64 || n > 8u64
+  || ((shortBits(w, n) == 0u64)
+      == ((n < 1u64 || (w & 0x80u64) == 0u64) && (n < 2u64 || (w & 0x8000u64) == 0u64)
+       && (n < 3u64 || (w & 0x80_0000u64) == 0u64) && (n < 4u64 || (w & 0x8000_0000u64) == 0u64)
+       && (n < 5u64 || (w & 0x80_0000_0000u64) == 0u64) && (n < 6u64 || (w & 0x8000_0000_0000u64) == 0u64)
+       && (n < 7u64 || (w & 0x80_0000_0000_0000u64) == 0u64) && (n < 8u64 || (w & 0x8000_0000_0000_0000u64) == 0u64)))
+  proof by bv
+
+// The lane function of klErrors (utf8.clvr), one lane, as scalar code over the same tables (as
+// pairs of words; tests/run.sh checks they are the vectors' bytes). After clever-utf8.
+inline fun tbl(lo: U64, hi: U64, i: U8): U8 =
+  if (i < 8u8) { (lo >> (8u64 * i.toU64())).truncU8() }
+  else if (i < 16u8) { (hi >> (8u64 * (i.toU64() - 8u64))).truncU8() }
+  else { 0u8 }
+const T1_LO: U64 = 0x0202020202020202u64
+const T1_HI: U64 = 0x4915012180808080u64
+const T2_LO: U64 = 0xCBCBCB8B8383A3E7u64
+const T2_HI: U64 = 0xCBCBDBCBCBCBCBCBu64
+const T3_LO: U64 = 0x0101010101010101u64
+const T3_HI: U64 = 0x01010101BABAAEE6u64
+inline fun klPair(p1: U8, x: U8): U8 = tbl(T1_LO, T1_HI, p1 >> 4) & tbl(T2_LO, T2_HI, p1 & 15u8) & tbl(T3_LO, T3_HI, x >> 4)
+inline fun klMust(p2: U8, p3: U8): U8 = if (p2 > 223u8 || p3 > 239u8) { 128u8 } else { 0u8 }
+inline fun isCont(x: U8): Bool = (x & 0xC0u8) == 0x80u8
+inline fun inR(x: U8, lo: U8, hi: U8): Bool = x >= lo && x <= hi
+
+// what RFC 3629 §4's table rules out in a pair of adjacent bytes
+fun pairBad(p1: U8, x: U8): Bool =
+  (p1 >= 0xC0u8 && !isCont(x)) || (p1 < 0x80u8 && isCont(x))
+  || p1 == 0xC0u8 || p1 == 0xC1u8 || p1 >= 0xF5u8
+  || (p1 == 0xE0u8 && inR(x, 0x80u8, 0x9Fu8)) || (p1 == 0xEDu8 && inR(x, 0xA0u8, 0xBFu8))
+  || (p1 == 0xF0u8 && inR(x, 0x80u8, 0x8Fu8)) || (p1 == 0xF4u8 && inR(x, 0x90u8, 0xBFu8))
+
+law utf8_pair_rules(p1: U8, x: U8): ((klPair(p1, x) & 0x7Fu8) != 0u8) == pairBad(p1, x)
+  proof by bv
+
+law utf8_two_conts(p1: U8, x: U8): ((klPair(p1, x) & 0x80u8) != 0u8) == (isCont(p1) && isCont(x))
+  proof by bv
+
+// A lane is flagged exactly when its pair breaks a rule, or "the third or fourth byte of a
+// character" disagrees with "a 3- or 4-byte lead is two or three bytes back". (That this, at
+// every position, is well-formedness is Keiser and Lemire's theorem: tested here.)
+law utf8_lane(p3: U8, p2: U8, p1: U8, x: U8): ((klPair(p1, x) ^ klMust(p2, p3)) != 0u8)
+  == (pairBad(p1, x) || ((isCont(p1) && isCont(x)) != (p2 >= 0xE0u8 || p3 >= 0xF0u8)))
+  proof by bv

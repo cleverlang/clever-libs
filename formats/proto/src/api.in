@@ -1,0 +1,40 @@
+package proto
+
+// The exports that do not depend on a schema (docs/DESIGN.md §1); the per-message ones are
+// generated (schemas.clv). Every export is @noabort(strict).
+
+@noabort(strict)
+export fun clever_proto_is_error(r: U64): Bool = isError(r)
+
+@noabort(strict)
+export fun clever_proto_error_code(r: U64): U64 = errCode(r)
+
+@noabort(strict)
+export fun clever_proto_error_pos(r: U64): U64 = errPos(r)
+
+@noabort(strict)
+export fun clever_proto_varint_size(v: U64): U64 = varSize(v)
+
+// `out.len` varints from the start of `src`: the bytes they take, or an error.
+@noabort(strict)
+export fun clever_proto_varint_decode(src: &Bytes, out: &mut Slice<U64>): U64 = varintsDecode(src, out)
+
+// The varints of `src`, one after the other: the bytes written. `dst` needs 10 bytes for each.
+@noabort(strict)
+export fun clever_proto_varint_encode(dst: &mut Bytes, src: &Slice<U64>): U64 = varintsEncode(dst, src)
+
+@noabort(strict)
+export fun clever_proto_zigzag32(x: U32): U32 = zigzag32(x)
+@noabort(strict)
+export fun clever_proto_unzigzag32(u: U32): U32 = unzigzag32(u)
+@noabort(strict)
+export fun clever_proto_zigzag64(x: U64): U64 = zigzag64(x)
+@noabort(strict)
+export fun clever_proto_unzigzag64(u: U64): U64 = unzigzag64(u)
+
+// Is it a well-formed message of some schema? src.len, or the error.
+@noabort(strict)
+export fun clever_proto_wire_validate(src: &Bytes): U64 = wireValidate(src, MAX_DEPTH)
+
+@noabort(strict)
+export fun clever_proto_utf8_valid(src: &Bytes): Bool = utf8Ok(src, 0u64, src.len)
