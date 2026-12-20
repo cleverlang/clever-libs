@@ -1,0 +1,161 @@
+package quic
+
+// Laws of the Huffman tables (src/huff_tables.clvr) against the code of RFC 7541 Appendix B,
+// proven by the Clever kernel (`proof by decide`: each evaluates a closed claim over the
+// tables). Together they say that huffDecode reads exactly the code: the fast table gives
+// only symbols whose codes the window starts with, and the slow path the one symbol whose
+// code the window starts with.
+
+// ---- the code ------------------------------------------------------------------------------
+
+// EOS is 30 ones (§5.2: padding is its prefix)
+law huff_eos(): HUFF_CODE[256] == 0x3FFF_FFFFu32 && HUFF_LEN[256] == 30u8
+  proof by decide
+
+// HUFF_SYMS lists every symbol once
+fun permOk(): Bool {
+  var seen: Array<U8, 257> = [0u8; 257]
+  var ok = true
+  for (k in 0u64 until 257) {
+    val s = HUFF_SYMS[k].toU64()
+    if (s >= 257) { ok = false } else {
+      if (seen[s] != 0u8) { ok = false }
+      seen[s] = 1
+    }
+  }
+  ok
+}
+law huff_syms_perm(): permOk()
+  proof by decide
+
+// canonical (§5.2 uses a canonical code): in HUFF_SYMS order the lengths never decrease,
+// the first code is 0, and each code is the one before it plus one, shifted to its length
+fun canonicalOk(): Bool {
+  var ok = HUFF_CODE[HUFF_SYMS[0].toU64()] == 0u32
+  for (k in 1u64 until 257) {
+    val a = HUFF_SYMS[k - 1].toU64()
+    val b = HUFF_SYMS[k].toU64()
+    if (a >= 257 || b >= 257) { ok = false } else {
+      val la = HUFF_LEN[a].toU64()
+      val lb = HUFF_LEN[b].toU64()
+      if (lb < la || lb > 30 || la < 5) { ok = false }
+      else if (HUFF_CODE[b].toU64() != (HUFF_CODE[a].toU64() + 1u64) << (lb - la)) { ok = false }
+    }
+  }
+  ok
+}
+law huff_canonical(): canonicalOk()
+  proof by decide
+
+// complete (Kraft sum 1): the code leaves no bit string undecodable except EOS's prefixes
+fun kraftOk(): Bool {
+  var sum = 0u64
+  for (s in 0u64 until 257) { sum = sum + (1u64 << (30u64 - HUFF_LEN[s].toU64())) }
+  sum == 0x4000_0000u64
+}
+law huff_kraft(): kraftOk()
+  proof by decide
+
+// prefix-free: the intervals of 32-bit windows that start with two different codes are
+// disjoint (i in [lo, hi), j > i), checked pairwise in eight parts
+inline fun ljOf(s: U64): U64 = HUFF_CODE[s].toU64() << (32u64 - HUFF_LEN[s].toU64())
+inline fun spanOf(s: U64): U64 = 1u64 << (32u64 - HUFF_LEN[s].toU64())
+fun disjointFrom(lo: U64, hi: U64): Bool {
+  var ok = true
+  for (i in lo until hi) {
+    val a = ljOf(i)
+    val ea = a + spanOf(i)
+    for (j in i + 1 until 257) {
+      val b = ljOf(j)
+      if (!(ea <= b || b + spanOf(j) <= a)) { ok = false }
+    }
+  }
+  ok
+}
+law huff_prefix_free_0(): disjointFrom(0, 32)
+  proof by decide
+law huff_prefix_free_1(): disjointFrom(32, 64)
+  proof by decide
+law huff_prefix_free_2(): disjointFrom(64, 96)
+  proof by decide
+law huff_prefix_free_3(): disjointFrom(96, 128)
+  proof by decide
+law huff_prefix_free_4(): disjointFrom(128, 160)
+  proof by decide
+law huff_prefix_free_5(): disjointFrom(160, 192)
+  proof by decide
+law huff_prefix_free_6(): disjointFrom(192, 224)
+  proof by decide
+law huff_prefix_free_7(): disjointFrom(224, 257)
+  proof by decide
+
+// ---- the 12-bit decode table ---------------------------------------------------------------
+
+// Entry w (the next 12 bits): when it gives one or two symbols, each symbol's length is the
+// one it states and its code is the bits of w at its place; when it gives none, w is beyond
+// every code of 12 bits or fewer (so the first code is longer, and the slow path reads it).
+fun decEntryOk(w: U64): Bool {
+  val e = HUFF_DEC[w & 4095u64].toU64()
+  val cnt = (e >> 26) & 3u64
+  val s1 = e & 255u64
+  val l1 = (e >> 16) & 31u64
+  val s2 = (e >> 8) & 255u64
+  val lt = (e >> 21) & 31u64
+  if (cnt == 0) { return w >= (HUFF_LIMIT[12] >> 20) }
+  if (cnt == 3 || l1 < 5 || l1 > 12) { return false }
+  if (HUFF_LEN[s1].toU64() != l1 || HUFF_CODE[s1].toU64() != (w >> (12u64 - l1))) { return false }
+  if (cnt == 1) { return true }
+  if (lt <= l1 || lt > 12) { return false }
+  val l2 = lt - l1
+  HUFF_LEN[s2].toU64() == l2 && HUFF_CODE[s2].toU64() == ((w >> (12u64 - lt)) & ((1u64 << l2) - 1u64))
+}
+fun decRangeOk(lo: U64, hi: U64): Bool {
+  var ok = true
+  for (w in lo until hi) { if (!decEntryOk(w)) { ok = false } }
+  ok
+}
+law huff_dec_0(): decRangeOk(0, 1024)
+  proof by decide
+law huff_dec_1(): decRangeOk(1024, 2048)
+  proof by decide
+law huff_dec_2(): decRangeOk(2048, 3072)
+  proof by decide
+law huff_dec_3(): decRangeOk(3072, 4096)
+  proof by decide
+
+// ---- the slow path -------------------------------------------------------------------------
+
+// The canonical limits: HUFF_LIMIT never decreases and ends at 2^32; each symbol's
+// left-justified code interval lies in [HUFF_LIMIT[L - 1], HUFF_LIMIT[L]) for its length L,
+// and HUFF_OFFSET / HUFF_FIRST lead from its code back to its place in HUFF_SYMS. So for a
+// window that starts with a code of length L >= 13, the first length whose limit is above
+// the window is L, and huffSlow returns that code's symbol.
+fun slowOk(): Bool {
+  var ok = HUFF_LIMIT[30] == 0x1_0000_0000u64 && HUFF_LIMIT[31] == 0x1_0000_0000u64
+  for (l in 1u64 until 32) { if (HUFF_LIMIT[l] < HUFF_LIMIT[l - 1]) { ok = false } }
+  for (k in 0u64 until 257) {
+    val s = HUFF_SYMS[k].toU64()
+    if (s >= 257) { ok = false } else {
+      val l = HUFF_LEN[s].toU64()
+      if (l < 5 || l > 30) { ok = false } else {
+        val lj = ljOf(s)
+        if (lj < HUFF_LIMIT[l - 1] || lj + spanOf(s) > HUFF_LIMIT[l]) { ok = false }
+        if (HUFF_OFFSET[l].toU64() + (HUFF_CODE[s].toU64() - HUFF_FIRST[l].toU64()) != k) { ok = false }
+      }
+    }
+  }
+  ok
+}
+law huff_slow(): slowOk()
+  proof by decide
+
+// the encoder's combined table
+fun encOk(): Bool {
+  var ok = true
+  for (c in 0u64 until 256) {
+    if (HUFF_ENC[c] != (HUFF_CODE[c].toU64() | (HUFF_LEN[c].toU64() << 32))) { ok = false }
+  }
+  ok
+}
+law huff_enc_table(): encOk()
+  proof by decide

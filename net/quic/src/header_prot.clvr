@@ -1,0 +1,180 @@
+package quic
+
+// Packet numbers (RFC 9000 section 17.1, appendix A), header protection (RFC 9001 section
+// 5.4) and packet protection (section 5.3). The word functions at the top are what
+// src/laws.clvr proves about; the packet code calls them.
+
+// ---- packet numbers --------------------------------------------------------------------------
+
+inline fun pnWin(n: U64): U64 = 1u64 << ((8u64 *% n) & 63u64)
+
+// The packet number (RFC 9000 A.3): `truncated` came in n bytes (1 .. 4), `largest` is the
+// largest one processed in its space (NO_PN: none, 0 is expected).
+inline fun decodePn(largest: U64, truncated: U64, n: U64): U64 {
+  val expected = largest +% 1u64
+  val win = pnWin(n)
+  val hwin = win >> 1
+  val candidate = (expected & ~(win -% 1u64)) | truncated
+  if (candidate +% hwin <= expected && candidate < 0x4000_0000_0000_0000u64 -% win) { candidate +% win }
+  else if (candidate > expected +% hwin && candidate >= win) { candidate -% win }
+  else { candidate }
+}
+
+// The bytes to encode pn in so that a peer that has processed `acked` or anything later up to
+// pn - 1 decodes it (A.2): 1 .. 4, or 0 when no length does (2^31 or more outstanding).
+inline fun pnBytes(pn: U64, acked: U64): U64 {
+  // unacked = pn - acked, or pn + 1; the window must be more than twice as large
+  val u = pn -% acked
+  if (u <= 0x80u64) { 1u64 } else if (u <= 0x8000u64) { 2u64 } else if (u <= 0x80_0000u64) { 3u64 }
+  else if (u <= 0x8000_0000u64) { 4u64 } else { 0u64 }
+}
+
+// the low n bytes of pn
+inline fun pnTruncate(pn: U64, n: U64): U64 = pn & (pnWin(n) -% 1u64)
+
+// ---- the mask ----------------------------------------------------------------------------------
+
+// the protected bits of a first byte: 4 of a long header's, 5 of a short header's
+inline fun hpFirst(b0: U64, mask: U64): U64 =
+  b0 ^ (mask & (if ((b0 & 0x80u64) != 0u64) { 0x0Fu64 } else { 0x1Fu64 }))
+
+// Four bytes at the packet number's place (a little-endian word w: the first byte is the low
+// one) with the first n of them masked by mask bytes 1 .. n (`mask`: its 5 bytes, little-endian)
+inline fun hpPn(w: U64, mask: U64, n: U64): U64 = w ^ ((mask >> 8) & (pnWin(n) -% 1u64))
+
+// the low four bytes of x reversed (and eight: the kernel has no byteSwap; clang sees a rev)
+inline fun swap32(x: U64): U64 =
+  ((x & 255u64) << 24) | ((x & 0xFF00u64) << 8) | ((x >> 8) & 0xFF00u64) | ((x >> 24) & 255u64)
+inline fun swap64(x: U64): U64 = (swap32(x) << 32) | swap32(x >> 32)
+
+// The n packet number bytes of w (little-endian word, first byte lowest) as a number
+inline fun pnOfWord(w: U64, n: U64): U64 =
+  swap32(w) >> ((32u64 -% 8u64 *% n) & 63u64)
+// and back: the n bytes of a truncated packet number, first byte lowest
+inline fun pnWordOf(t: U64, n: U64): U64 =
+  swap32(t << ((32u64 -% 8u64 *% n) & 63u64))
+
+// the AES-ECB or ChaCha20 mask of a 16-byte sample (two little-endian words): 5 bytes
+fun hpMask(ks: &Array<Secret<U64>, 416>, alg: U64, s0: U64, s1: U64): U64 {
+  if (alg == ALG_AES) {
+    val (m, _) = aesBlockWords(ks.sub(176u64, 22u64), s0, s1)
+    declassify(m & 0xFF_FFFF_FFFFu64)
+  } else {
+    declassify(chachaMask(ks.sub(390u64, 4u64), s0, s1) & 0xFF_FFFF_FFFFu64)
+  }
+}
+
+// ---- the nonce -----------------------------------------------------------------------------------
+
+// the IV's 12 bytes (two words) xor the packet number, right-aligned big-endian
+inline fun nonce0(iv0: Secret<U64>, pn: U64): Secret<U64> = iv0 ^ ((swap64(pn) & 0xFFFF_FFFFu64) << 32)
+inline fun nonce1(iv1: Secret<U64>, pn: U64): Secret<U64> = iv1 ^ (swap64(pn) >> 32)
+
+// ---- protect -------------------------------------------------------------------------------------
+
+// The four bytes b[i .. i + 4) as a little-endian word
+inline fun rd4(b: &Bytes, i: U64): U64 = if (i <= b.len && b.len - i >= 4u64) { b.loadLe32(i).toU64() } else { 0u64 }
+
+// hdr || payload as a protected packet: hdr ends with the packet number, in the length its
+// first byte states. Returns the packet's length, or an error.
+fun protect(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, hdr: &Bytes, pn: U64, payload: &Bytes): U64 {
+  val h = hdr.len
+  if (h < 2u64 || h > 65535u64 || payload.len > 65535u64 || pn > PN_MAX) { return E_ARG }
+  if (alg != ALG_AES && alg != ALG_CHACHA) { return E_ARG }
+  val b0 = hdr[0].toU64()
+  val n = (b0 & 3u64) + 1u64
+  // the sample starts 4 bytes after the packet number does: the payload must reach it
+  if (h < 1u64 + n || payload.len +% n < 4u64) { return E_ARG }
+  val p = payload.len
+  val total = h + p + 16u64
+  if (out.len < total) { return E_SPACE }
+  out.sub(0u64, h).copyFrom(hdr)
+  var tag: Array<U8, 16> = [0u8; 16]
+  val n0 = nonce0(ks[384], pn)
+  val n1 = nonce1(ks[385], pn)
+  if (alg == ALG_AES) {
+    gcmSeal(out.sub(h, p), tag, ks.sub(0u64, 22u64), ks.sub(352u64, 32u64), n0, n1, hdr, payload)
+  } else {
+    val st = chachaState(ks.sub(386u64, 4u64), n0, n1)
+    aeadSeal(out.sub(h, p), tag, st, hdr, payload)
+  }
+  out.sub(h + p, 16u64).copyFrom(tag)
+  val at = h -% n
+  val sm = at +% 4u64
+  if (sm > out.len || out.len - sm < 16u64 || at > out.len || out.len - at < 4u64) { return E_ARG }
+  val m = hpMask(ks, alg, out.loadLe64(sm), out.loadLe64(sm +% 8u64))
+  out[0] = hpFirst(b0, m).truncU8()
+  val w = hpPn(out.loadLe32(at).toU64(), m, n)
+  out.storeLe32(at, w.truncU32())
+  total
+}
+
+// ---- unprotect -----------------------------------------------------------------------------------
+
+// Removes header protection in place: pkt is one packet (a long header's Length says where it
+// ends), its packet number at pnOff. Returns the packet number's length n, or an error; then
+// pkt[0] and the n bytes are clear. `truncated` gets the packet number as sent.
+fun hpRemove(ks: &Array<Secret<U64>, 416>, alg: U64, pkt: &mut Bytes, pnOff: U64): (U64, U64) {
+  if (pkt.len > 65535u64 || pnOff < 1u64 || pnOff > pkt.len || pkt.len - pnOff < 20u64) { return (E_PACKET, 0u64) }
+  val m = hpMask(ks, alg, pkt.loadLe64(pnOff + 4u64), pkt.loadLe64(pnOff + 12u64))
+  val b0 = hpFirst(pkt[0].toU64(), m)
+  val n = (b0 & 3u64) + 1u64
+  val w = hpPn(pkt.loadLe32(pnOff).toU64(), m, n)
+  pkt[0] = b0.truncU8()
+  pkt.storeLe32(pnOff, w.truncU32())
+  (n, pnOfWord(w & (pnWin(n) -% 1u64), n))
+}
+
+// Puts header protection back (after a failed open): the sample is ciphertext, unchanged.
+fun hpRestore(ks: &Array<Secret<U64>, 416>, alg: U64, pkt: &mut Bytes, pnOff: U64, n: U64) {
+  if (pkt.len > 65535u64 || pnOff < 1u64 || pnOff > pkt.len || pkt.len - pnOff < 20u64) { return }
+  val m = hpMask(ks, alg, pkt.loadLe64(pnOff + 4u64), pkt.loadLe64(pnOff + 12u64))
+  pkt[0] = hpFirst(pkt[0].toU64(), m).truncU8()
+  pkt.storeLe32(pnOff, hpPn(pkt.loadLe32(pnOff).toU64(), m, n).truncU32())
+}
+
+// Opens a packet whose header protection is off, its header ending at h, into out: the
+// payload's length, or an error (out is then zeros up to that length).
+fun openAt(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, pkt: &Bytes, h: U64, pn: U64): U64 {
+  if (h > pkt.len || pkt.len - h < 16u64 || pn > PN_MAX) { return E_PACKET }
+  if (alg != ALG_AES && alg != ALG_CHACHA) { return E_ARG }
+  val p = pkt.len - h - 16u64
+  if (out.len < p) { return E_SPACE }
+  var tag: Array<U8, 16> = [0u8; 16]
+  tag.copyFrom(pkt.sub(h + p, 16u64))
+  val n0 = nonce0(ks[384], pn)
+  val n1 = nonce1(ks[385], pn)
+  val ok = if (alg == ALG_AES) {
+    gcmOpen(out.sub(0u64, p), tag, ks.sub(0u64, 22u64), ks.sub(352u64, 32u64), n0, n1, pkt.sub(0u64, h), pkt.sub(h, p))
+  } else {
+    val st = chachaState(ks.sub(386u64, 4u64), n0, n1)
+    aeadOpen(out.sub(0u64, p), tag, st, pkt.sub(0u64, h), pkt.sub(h, p))
+  }
+  if (ok) { p } else { E_AUTH }
+}
+
+// The whole of it: header protection off, the packet number reconstructed, the payload opened
+// and the reserved bits checked. res: packet number, its length, the clear first byte, the
+// header's length. On an error pkt is as it was (E_PROTOCOL: authentic, reserved bits set).
+fun unprotect(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, pkt: &mut Bytes, pnOff: U64,
+  largest: U64, res: &mut Array<U64, 4>): U64 {
+  if (alg != ALG_AES && alg != ALG_CHACHA) { return E_ARG }
+  if (largest != NO_PN && largest > PN_MAX) { return E_ARG }
+  val (n, t) = hpRemove(ks, alg, pkt, pnOff)
+  if (isErr(n)) { return n }
+  val pn = decodePn(largest, t, n)
+  val h = pnOff +% n
+  val r = openAt(ks, alg, out, pkt, h, pn)
+  if (isErr(r)) {
+    hpRestore(ks, alg, pkt, pnOff, n)
+    return r
+  }
+  val b0 = if (pkt.len > 0u64) { pkt[0].toU64() } else { 0u64 }
+  res[0] = pn
+  res[1] = n
+  res[2] = b0
+  res[3] = h
+  val reserved = if ((b0 & 0x80u64) != 0u64) { 0x0Cu64 } else { 0x18u64 }
+  if ((b0 & reserved) != 0u64) { return E_PROTOCOL }
+  r
+}

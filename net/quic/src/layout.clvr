@@ -1,0 +1,52 @@
+package quic
+
+// Results, error codes and the key context.
+//
+// A function that returns a length or an offset returns an error as a value at or above
+// QUIC_ERR = 2^64 - 256: lengths and offsets are far below. The low byte is the code.
+
+const QUIC_ERR: U64 = 0xFFFF_FFFF_FFFF_FF00u64
+const E_ARG: U64 = 0xFFFF_FFFF_FFFF_FF01u64          // a bad argument
+const E_SPACE: U64 = 0xFFFF_FFFF_FFFF_FF02u64        // the output buffer is too small
+const E_TRUNCATED: U64 = 0xFFFF_FFFF_FFFF_FF03u64    // the input ends early
+const E_PACKET: U64 = 0xFFFF_FFFF_FFFF_FF04u64       // not a QUIC v1 packet: drop it
+const E_VERSION: U64 = 0xFFFF_FFFF_FFFF_FF05u64      // a long header of another version
+const E_AUTH: U64 = 0xFFFF_FFFF_FFFF_FF06u64         // the packet does not authenticate: drop it
+const E_PROTOCOL: U64 = 0xFFFF_FFFF_FFFF_FF0Au64     // PROTOCOL_VIOLATION
+const E_FRAME: U64 = 0xFFFF_FFFF_FFFF_FF07u64        // FRAME_ENCODING_ERROR
+const E_RANGE: U64 = 0xFFFF_FFFF_FFFF_FF09u64        // a value above 2^62 - 1
+const E_H3_FRAME: U64 = 0xFFFF_FFFF_FFFF_FF10u64     // H3_FRAME_ERROR
+const E_H3_UNEXPECTED: U64 = 0xFFFF_FFFF_FFFF_FF11u64  // H3_FRAME_UNEXPECTED
+const E_H3_SETTINGS: U64 = 0xFFFF_FFFF_FFFF_FF12u64  // H3_SETTINGS_ERROR
+const E_H3_ID: U64 = 0xFFFF_FFFF_FFFF_FF13u64        // H3_ID_ERROR
+const E_QPACK: U64 = 0xFFFF_FFFF_FFFF_FF14u64        // QPACK_DECOMPRESSION_FAILED
+const E_QPACK_DYNAMIC: U64 = 0xFFFF_FFFF_FFFF_FF15u64  // a dynamic-table reference (its capacity here is 0)
+const E_QPACK_FIELD: U64 = 0xFFFF_FFFF_FFFF_FF16u64  // a malformed field (H3_MESSAGE_ERROR)
+const E_STATE: U64 = 0xFFFF_FFFF_FFFF_FF20u64        // not a state this package made
+
+inline fun isErr(r: U64): Bool = r >= QUIC_ERR
+
+const PN_MAX: U64 = 0x3FFF_FFFF_FFFF_FFFFu64         // 2^62 - 1, the largest varint too
+const NO_PN: U64 = 0xFFFF_FFFF_FFFF_FFFFu64          // no packet number (nothing acknowledged yet)
+
+// packet types (headerParse): 0 .. 3 are the long header's type bits
+const PT_INITIAL: U64 = 0u64
+const PT_0RTT: U64 = 1u64
+const PT_HANDSHAKE: U64 = 2u64
+const PT_RETRY: U64 = 3u64
+const PT_VN: U64 = 4u64
+const PT_1RTT: U64 = 5u64
+
+// ciphers
+const ALG_AES: U64 = 1u64            // AEAD_AES_128_GCM
+const ALG_CHACHA: U64 = 2u64         // AEAD_CHACHA20_POLY1305
+
+// The key context of one direction at one encryption level: 416 secret words.
+//   [0, 22)     the packet key's AES-128 round keys (aes.clvr); [22, 176) unused
+//   [176, 198)  the header protection key's; [198, 352) unused
+//   [352, 384)  GHASH powers
+//   [384, 386)  the IV (12 bytes, little-endian words)
+//   [386, 390)  the ChaCha20 packet key
+//   [390, 394)  the ChaCha20 header protection key
+//   [394, 398)  the traffic secret (for key updates)
+const KS_WORDS: U64 = 416u64

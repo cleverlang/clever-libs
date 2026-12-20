@@ -1,0 +1,690 @@
+package quic
+
+// Loss detection and congestion control (RFC 9002), with NewReno (its appendix B) or CUBIC
+// (RFC 9438, in integers), and the receiver's packet number ranges.
+//
+// A connection's state is a caller-owned array of words (recSize). Times are nanoseconds of a
+// monotonic clock, above 0 and below 2^62; every multiplication is by a small constant and
+// every value that multiplies is bounded where it is stored, so nothing wraps.
+//
+//   [0, 64)     the header (R_*); the three packet number spaces' words at 24, 32, 40
+//   [64, 256)   the Initial space's sent packets: 64 slots of 3 words, a ring by packet number
+//   [256, 448)  the Handshake space's
+//   [448, ..)   the application space's: cap slots
+//
+// A slot is (packet number + 1, or 0 when free; time sent; bytes | flags << 32). A space tracks
+// the numbers [lo, hi): hi - lo is at most its slots.
+
+const R_MAGIC: U64 = 0
+const R_CAP: U64 = 1
+const R_LATEST: U64 = 2
+const R_SRTT: U64 = 3
+const R_RTTVAR: U64 = 4
+const R_MIN_RTT: U64 = 5
+const R_FIRST: U64 = 6          // when the first sample was taken (0: no sample yet)
+const R_MAX_ACK_DELAY: U64 = 7
+const R_PTO_COUNT: U64 = 8
+const R_FLAGS: U64 = 9
+const R_CWND: U64 = 10
+const R_INFLIGHT: U64 = 11
+const R_SSTHRESH: U64 = 12
+const R_RECOVERY: U64 = 13      // when the recovery period started (0: none)
+const R_MDS: U64 = 14
+const R_CC: U64 = 15            // 0 NewReno, 1 CUBIC
+const R_ACKED_CA: U64 = 16      // bytes acknowledged towards the next increment
+const R_WMAX: U64 = 17
+const R_WEST: U64 = 18
+const R_EPOCH: U64 = 19         // when the congestion avoidance stage started (0: not yet)
+const R_K: U64 = 20             // milliseconds
+const R_PRIOR: U64 = 21         // cwnd before the last reduction
+const R_LOST: U64 = 48          // packets, so far
+const R_ACKED: U64 = 49
+const R_EVENTS: U64 = 50        // congestion events
+const R_PERSISTENT: U64 = 51
+
+const RS_LARGEST: U64 = 0       // the largest acknowledged (NO_PN: none)
+const RS_LAST: U64 = 1          // when the last ack-eliciting packet was sent
+const RS_LOSS: U64 = 2          // when the next packet is lost by time (0: none)
+const RS_LO: U64 = 3
+const RS_HI: U64 = 4
+const RS_ELICITING: U64 = 5     // ack-eliciting packets in flight
+const RS_CE: U64 = 6            // the peer's ECN-CE count
+
+const RF_SERVER: U64 = 1u64
+const RF_CONFIRMED: U64 = 2u64
+const RF_HS_KEYS: U64 = 4u64
+const RF_HS_ACKED: U64 = 8u64   // a Handshake ACK was received (client: the server validated us)
+const RF_AMP_LIMIT: U64 = 16u64
+const RF_APP_LIMITED: U64 = 32u64
+
+const SF_ELICITING: U64 = 1u64
+const SF_INFLIGHT: U64 = 2u64
+
+const REC_MAGIC: U64 = 0x5155_4943_5245_4301u64
+const REC_MIN: U64 = 640u64                 // words of the smallest state
+const SLOT0: U64 = 448u64
+const GRANULARITY: U64 = 1_000_000u64       // 1 ms
+const INITIAL_RTT: U64 = 333_000_000u64
+const TIME_MAX: U64 = 0x3FFF_FFFF_FFFF_FFFFu64
+const RTT_MAX: U64 = 0x0000_FFFF_FFFF_FFFFu64   // 2^48 ns, 78 hours
+const CWND_MAX: U64 = 0x3FFF_FFFFu64        // 1 GiB
+
+inline fun minU(a: U64, b: U64): U64 = if (a < b) { a } else { b }
+inline fun maxU(a: U64, b: U64): U64 = if (a < b) { b } else { a }
+
+// ---- RTT (section 5.3) -----------------------------------------------------------------------
+
+// smoothed_rtt and rttvar after a sample (values at most RTT_MAX)
+inline fun rttSmooth(srtt: U64, adjusted: U64): U64 = (srtt *% 7u64) / 8u64 +% adjusted / 8u64
+inline fun rttVar(rttvar: U64, srtt: U64, adjusted: U64): U64 {
+  val d = if (srtt > adjusted) { srtt -% adjusted } else { adjusted -% srtt }
+  (rttvar *% 3u64) / 4u64 +% d / 4u64
+}
+// the sample less the peer's delay, when that leaves at least min_rtt
+inline fun rttAdjust(latest: U64, minRtt: U64, delay: U64): U64 =
+  if (latest >= minRtt +% delay) { latest -% delay } else { latest }
+
+// kTimeThreshold (9/8) of the larger RTT, at least kGranularity
+inline fun lossDelay(latest: U64, srtt: U64): U64 {
+  val m = maxU(latest, srtt)
+  maxU(m +% m / 8u64, GRANULARITY)
+}
+
+// Is a packet sent at `sent` with number pn lost (section 6.1)? kPacketThreshold is 3.
+inline fun isLost(pn: U64, sent: U64, largest: U64, now: U64, delay: U64): Bool =
+  pn <= largest && (largest -% pn >= 3u64 || (now >= delay && sent <= now -% delay))
+
+// PTO without max_ack_delay (section 6.2.1)
+inline fun ptoBase(srtt: U64, rttvar: U64): U64 = srtt +% maxU(4u64 *% rttvar, GRANULARITY)
+
+// ---- the state ---------------------------------------------------------------------------------
+
+// words of a state with cap application packets outstanding (a power of two, 64 .. 2^20), else 0
+fun recSize(cap: U64): U64 =
+  if (cap < 64u64 || cap > 0x10_0000u64 || (cap & (cap -% 1u64)) != 0u64) { 0u64 } else { SLOT0 +% 3u64 *% cap }
+
+private inline fun live(st: &Slice<U64>): Bool =
+  st.len >= REC_MIN && st[R_MAGIC] == REC_MAGIC && recSize(st[R_CAP]) != 0u64 && st.len >= recSize(st[R_CAP])
+
+private inline fun get(st: &Slice<U64>, i: U64): U64 = if (i < st.len) { st[i] } else { 0u64 }
+private inline fun put(st: &mut Slice<U64>, i: U64, v: U64) { if (i < st.len) { st[i] = v } }
+
+private inline fun spaceAt(s: U64): U64 = 24u64 +% 8u64 *% s
+private inline fun slotBase(s: U64): U64 = if (s == 2u64) { SLOT0 } else { 64u64 +% 192u64 *% s }
+private inline fun slotCount(st: &Slice<U64>, s: U64): U64 = if (s == 2u64) { get(st, R_CAP) } else { 64u64 }
+// where packet pn's slot is
+private inline fun slotOf(base: U64, count: U64, pn: U64): U64 = base +% 3u64 *% (pn & (count -% 1u64))
+
+fun recInit(st: &mut Slice<U64>, cap: U64, mds: U64, cc: U64, maxAckDelay: U64, server: U64): U64 {
+  val n = recSize(cap)
+  if (n == 0u64 || mds < 1200u64 || mds > 65527u64 || cc > 1u64 || maxAckDelay > 16_384_000_000u64) { return E_ARG }
+  if (st.len < n || st.len < REC_MIN) { return E_SPACE }
+  for (i in 0u64 until n) { if (i < st.len) { st[i] = 0u64 } }
+  st[R_MAGIC] = REC_MAGIC
+  st[R_CAP] = cap
+  st[R_SRTT] = INITIAL_RTT
+  st[R_RTTVAR] = INITIAL_RTT / 2u64
+  st[R_MAX_ACK_DELAY] = maxAckDelay
+  st[R_FLAGS] = if (server != 0u64) { RF_SERVER } else { 0u64 }
+  st[R_MDS] = mds
+  st[R_CC] = cc
+  // kInitialWindow (section 7.2)
+  st[R_CWND] = minU(10u64 *% mds, maxU(14720u64, 2u64 *% mds))
+  st[R_SSTHRESH] = NO_PN
+  for (s in 0u64 until 3u64) { put(st, spaceAt(s) +% RS_LARGEST, NO_PN) }
+  0u64
+}
+
+// sets or clears flag bits (RF_*)
+fun recFlags(st: &mut Slice<U64>, set: U64, clear: U64): U64 {
+  if (!live(st)) { return E_STATE }
+  st[R_FLAGS] = (st[R_FLAGS] | set) & ~clear & 63u64
+  0u64
+}
+
+// ---- congestion control ------------------------------------------------------------------------
+
+// the integer cube root of x
+fun cbrt(x: U64): U64 {
+  // y = floor of the cube root of the bits taken so far (three more each round)
+  var y = 0u64
+  var rest = x
+  for (i in 0u64 until 22u64) {
+    val s = 63u64 -% 3u64 *% i
+    y = y *% 2u64
+    val b = (3u64 *% y *% (y +% 1u64) +% 1u64)
+    if ((rest >> (s & 63u64)) >= b) {
+      rest = rest -% (b << (s & 63u64))
+      y = y +% 1u64
+    }
+  }
+  y
+}
+
+// the bytes CUBIC's window lies above (below) W_max at dt milliseconds past (before) K:
+// C dt^3 segments, C = 0.4 (RFC 9438 section 4.2). dt is at most 100 000.
+inline fun cubicDelta(dt: U64, mds: U64): U64 = ((dt *% dt *% dt) / 1000u64) *% (4u64 *% mds) / 10_000_000u64
+
+// W_cubic at t milliseconds into the stage, in bytes
+inline fun cubicWindow(t: U64, k: U64, wmax: U64, mds: U64): U64 {
+  if (t >= k) { wmax +% cubicDelta(minU(t -% k, 100_000u64), mds) }
+  else {
+    val d = cubicDelta(minU(k -% t, 100_000u64), mds)
+    if (d >= wmax) { 0u64 } else { wmax -% d }
+  }
+}
+
+private inline fun inRecovery(st: &Slice<U64>, sent: U64): Bool = sent <= get(st, R_RECOVERY)
+
+// a packet of n bytes sent at `sent` was acknowledged
+private fun ccAcked(st: &mut Slice<U64>, n: U64, sent: U64, now: U64) {
+  if (st.len < REC_MIN) { return }
+  if ((st[R_FLAGS] & RF_APP_LIMITED) != 0u64 || sent <= st[R_RECOVERY]) { return }
+  val cwnd = minU(st[R_CWND], CWND_MAX)
+  val mds = minU(st[R_MDS], 65527u64)
+  if (cwnd < st[R_SSTHRESH]) {
+    st[R_CWND] = minU(cwnd +% n, CWND_MAX)
+    return
+  }
+  if (cwnd == 0u64) { return }
+  if (st[R_CC] == 0u64) {
+    // one datagram per window acknowledged (RFC 3465 section 2.1)
+    val a = st[R_ACKED_CA] +% n
+    if (a >= cwnd) {
+      st[R_ACKED_CA] = a -% cwnd
+      st[R_CWND] = minU(cwnd +% mds, CWND_MAX)
+    } else { st[R_ACKED_CA] = a }
+    return
+  }
+  if (st[R_EPOCH] == 0u64) {
+    st[R_EPOCH] = now
+    st[R_WEST] = cwnd
+    if (cwnd < st[R_WMAX]) {
+      st[R_K] = if (mds == 0u64) { 0u64 } else { cbrt(minU(st[R_WMAX] -% cwnd, CWND_MAX) *% 2_500_000_000u64 / mds) }
+    } else {
+      st[R_WMAX] = cwnd
+      st[R_K] = 0u64
+    }
+  }
+  val epoch = st[R_EPOCH]
+  val t = (if (now > epoch) { now -% epoch } else { 0u64 }) / 1_000_000u64
+  val wmax = minU(st[R_WMAX], CWND_MAX)
+  // the Reno-friendly estimate (section 4.3): alpha is 9/17, 1 once past the prior window
+  val inc = mds *% n / cwnd
+  val west = minU(st[R_WEST] +% (if (st[R_WEST] >= st[R_PRIOR]) { inc } else { inc *% 9u64 / 17u64 }), CWND_MAX)
+  st[R_WEST] = west
+  val wc = cubicWindow(t, st[R_K], wmax, mds)
+  if (wc < west) {
+    st[R_CWND] = minU(maxU(west, cwnd), CWND_MAX)
+  } else {
+    val ahead = cubicWindow(t +% minU(st[R_SRTT], RTT_MAX) / 1_000_000u64, st[R_K], wmax, mds)
+    val target = minU(maxU(ahead, cwnd), cwnd +% cwnd / 2u64)
+    // (target - cwnd) / cwnd per byte acknowledged; the remainder carries over
+    val a = minU(st[R_ACKED_CA], CWND_MAX) +% (target -% cwnd) *% minU(n, 65535u64)
+    st[R_CWND] = minU(cwnd +% a / cwnd, CWND_MAX)
+    st[R_ACKED_CA] = a % cwnd
+  }
+}
+
+// a congestion event from a packet sent at `sent` (section 7.3.2)
+private fun ccEvent(st: &mut Slice<U64>, sent: U64, now: U64) {
+  if (st.len < REC_MIN) { return }
+  if (sent <= st[R_RECOVERY]) { return }
+  val cwnd = minU(st[R_CWND], CWND_MAX)
+  st[R_RECOVERY] = now
+  st[R_EVENTS] = st[R_EVENTS] +% 1u64
+  st[R_PRIOR] = cwnd
+  st[R_ACKED_CA] = 0u64
+  st[R_EPOCH] = 0u64
+  if (st[R_CC] == 1u64) {
+    // fast convergence (RFC 9438 section 4.7), then beta = 0.7
+    st[R_WMAX] = if (cwnd < st[R_WMAX]) { cwnd *% 17u64 / 20u64 } else { cwnd }
+    st[R_SSTHRESH] = cwnd *% 7u64 / 10u64
+  } else {
+    st[R_SSTHRESH] = cwnd / 2u64
+  }
+  st[R_SSTHRESH] = maxU(st[R_SSTHRESH], 2u64 *% minU(st[R_MDS], 65527u64))
+  st[R_CWND] = st[R_SSTHRESH]
+}
+
+private fun ccPersistent(st: &mut Slice<U64>) {
+  if (st.len < REC_MIN) { return }
+  st[R_CWND] = 2u64 *% minU(st[R_MDS], 65527u64)
+  st[R_RECOVERY] = 0u64
+  st[R_EPOCH] = 0u64
+  st[R_ACKED_CA] = 0u64
+  st[R_PERSISTENT] = st[R_PERSISTENT] +% 1u64
+}
+
+// ---- sending -------------------------------------------------------------------------------------
+
+// Packet pn of n bytes was sent: flags SF_*. Numbers grow in a space; E_SPACE when its slots
+// are full (too much outstanding: wait for an acknowledgment or a timeout).
+fun recSent(st: &mut Slice<U64>, s: U64, pn: U64, n: U64, flags: U64, now: U64): U64 {
+  if (!live(st)) { return E_STATE }
+  if (s > 2u64 || pn > PN_MAX || n > 65535u64 || flags > 3u64 || now == 0u64 || now > TIME_MAX) { return E_ARG }
+  val sp = spaceAt(s)
+  val hi = get(st, sp +% RS_HI)
+  var lo = get(st, sp +% RS_LO)
+  if (pn < hi) { return E_ARG }
+  if (lo == hi) {
+    lo = pn
+    put(st, sp +% RS_LO, pn)
+  }
+  val count = slotCount(st, s)
+  if (pn -% lo >= count) { return E_SPACE }
+  val at = slotOf(slotBase(s), count, pn)
+  put(st, at, pn +% 1u64)
+  put(st, at +% 1u64, now)
+  put(st, at +% 2u64, n | (flags << 32))
+  // numbers skipped between hi and pn have no packet: their slots may hold an old one
+  if (pn != hi) {
+    for (k in 0u64 until pn -% maxU(hi, lo)) {
+      val q = slotOf(slotBase(s), count, maxU(hi, lo) +% k)
+      put(st, q, 0u64)
+    }
+  }
+  put(st, sp +% RS_HI, pn +% 1u64)
+  if ((flags & SF_INFLIGHT) != 0u64) {
+    if ((flags & SF_ELICITING) != 0u64) {
+      put(st, sp +% RS_LAST, now)
+      put(st, sp +% RS_ELICITING, get(st, sp +% RS_ELICITING) +% 1u64)
+    }
+    put(st, R_INFLIGHT, get(st, R_INFLIGHT) +% n)
+  }
+  0u64
+}
+
+// takes a packet with flags word w out of flight
+private inline fun unflight(st: &mut Slice<U64>, sp: U64, w: U64) {
+  if (((w >> 32) & SF_INFLIGHT) != 0u64) {
+    val n = w & 0xFFFF_FFFFu64
+    val f = get(st, R_INFLIGHT)
+    put(st, R_INFLIGHT, if (f >= n) { f -% n } else { 0u64 })
+    if (((w >> 32) & SF_ELICITING) != 0u64) {
+      val e = get(st, sp +% RS_ELICITING)
+      put(st, sp +% RS_ELICITING, if (e > 0u64) { e -% 1u64 } else { 0u64 })
+    }
+  }
+}
+
+// moves lo past the free slots
+private fun trim(st: &mut Slice<U64>, s: U64) {
+  val sp = spaceAt(s)
+  val base = slotBase(s)
+  val count = slotCount(st, s)
+  val hi = get(st, sp +% RS_HI)
+  var lo = get(st, sp +% RS_LO)
+  for (k in 0u64 until count) {
+    if (lo >= hi || get(st, slotOf(base, count, lo)) == lo +% 1u64) { break }
+    lo = lo +% 1u64
+  }
+  if (lo <= hi) { put(st, sp +% RS_LO, lo) }
+}
+
+// ---- losses ----------------------------------------------------------------------------------------
+
+// DetectAndRemoveLostPackets and OnPacketsLost (A.10, B.8): the lost packet numbers into lost,
+// how many returned. lost.len >= hi - lo (checked by the callers).
+private fun detectLost(st: &mut Slice<U64>, s: U64, now: U64, lost: &mut Slice<U64>): U64 {
+  if (st.len < REC_MIN) { return 0u64 }
+  val sp = spaceAt(s)
+  val base = slotBase(s)
+  val count = slotCount(st, s)
+  val largest = get(st, sp +% RS_LARGEST)
+  put(st, sp +% RS_LOSS, 0u64)
+  if (largest == NO_PN) { return 0u64 }
+  val delay = lossDelay(st[R_LATEST], st[R_SRTT])
+  val hi = get(st, sp +% RS_HI)
+  val lo = get(st, sp +% RS_LO)
+  val end = if (largest < hi) { largest +% 1u64 } else { hi }
+  var lossTime = 0u64
+  var n = 0u64
+  var lastSent = 0u64
+  // the run of consecutive lost numbers, all sent after the first RTT sample: for persistent
+  // congestion (section 7.6.2) its ack-eliciting packets' first and last sending times
+  var runNext = 0u64
+  var runFirst = 0u64
+  var span = 0u64
+  var pn = lo
+  for (k in 0u64 until count) {
+    if (pn >= end) { break }
+    val at = slotOf(base, count, pn)
+    if (get(st, at) == pn +% 1u64) {
+      val sent = get(st, at +% 1u64)
+      if (isLost(pn, sent, largest, now, delay)) {
+        val w = get(st, at +% 2u64)
+        put(st, at, 0u64)
+        unflight(st, sp, w)
+        if (((w >> 32) & SF_INFLIGHT) != 0u64) { lastSent = maxU(lastSent, sent) }
+        if (n < lost.len) { lost[n] = pn }
+        n = n +% 1u64
+        if (st[R_FIRST] != 0u64 && sent > st[R_FIRST]) {
+          if (pn != runNext) { runFirst = 0u64 }
+          runNext = pn +% 1u64
+          if (((w >> 32) & SF_ELICITING) != 0u64) {
+            if (runFirst == 0u64) { runFirst = sent }
+            if (sent > runFirst) { span = maxU(span, sent -% runFirst) }
+          }
+        }
+      } else {
+        val due = sent +% delay
+        if (lossTime == 0u64 || due < lossTime) { lossTime = due }
+      }
+    }
+    pn = pn +% 1u64
+  }
+  put(st, sp +% RS_LOSS, lossTime)
+  if (n == 0u64) { return 0u64 }
+  st[R_LOST] = st[R_LOST] +% n
+  if (lastSent != 0u64) { ccEvent(st, lastSent, now) }
+  // kPersistentCongestionThreshold is 3
+  val pto = ptoBase(st[R_SRTT], st[R_RTTVAR]) +% st[R_MAX_ACK_DELAY]
+  if (span > 3u64 *% pto) { ccPersistent(st) }
+  trim(st, s)
+  n
+}
+
+// ---- acknowledgments ---------------------------------------------------------------------------------
+
+// An ACK frame in space s: n ranges (smallest, largest) from ranges[2 ri], largest first
+// (frameDecode's); delay: the peer's, in nanoseconds; ce: its ECN-CE count (0: none). The newly
+// acknowledged numbers go to acked, those now lost to lost (each with room for every packet
+// outstanding: cap words always do). res: how many acked, how many lost, whether an RTT sample
+// was taken. Returns 0 or an error.
+fun recAck(st: &mut Slice<U64>, s: U64, ranges: &Slice<U64>, ri: U64, n: U64, delay: U64, ce: U64, now: U64,
+  acked: &mut Slice<U64>, lost: &mut Slice<U64>, res: &mut Array<U64, 4>): U64 {
+  res.fill(0u64)
+  if (!live(st)) { return E_STATE }
+  if (s > 2u64 || n < 1u64 || now == 0u64 || now > TIME_MAX || ri > 0x1000_0000u64) { return E_ARG }
+  val w0 = 2u64 *% ri
+  if (w0 >= ranges.len || (ranges.len - w0) / 2u64 < n) { return E_ARG }
+  val sp = spaceAt(s)
+  val hi = get(st, sp +% RS_HI)
+  val lo = get(st, sp +% RS_LO)
+  val count = slotCount(st, s)
+  if (hi < lo || hi -% lo > count) { return E_STATE }
+  if (acked.len < hi -% lo || lost.len < hi -% lo) { return E_SPACE }
+  val top = get(ranges, w0 +% 1u64)
+  // an acknowledgment of a packet never sent (RFC 9000 section 13.1)
+  if (top >= hi) { return E_PROTOCOL }
+  val was = get(st, sp +% RS_LARGEST)
+  if (was == NO_PN || top > was) { put(st, sp +% RS_LARGEST, top) }
+  val base = slotBase(s)
+  var na = 0u64
+  var eliciting = false
+  var topSent = 0u64
+  for (k in 0u64 until n) {
+    val w = w0 +% 2u64 *% k
+    val a = maxU(get(ranges, w), lo)
+    val b = minU(get(ranges, w +% 1u64), hi -% 1u64)
+    // every later range lies below the packets still tracked
+    if (get(ranges, w +% 1u64) < lo) { break }
+    if (a <= b) {
+      // newest first, so acked is in descending order
+      for (j in 0u64 until minU(b -% a +% 1u64, count)) {
+        val pn = b -% j
+        val at = slotOf(base, count, pn)
+        if (get(st, at) == pn +% 1u64) {
+          val sent = get(st, at +% 1u64)
+          val fw = get(st, at +% 2u64)
+          if (pn == top) { topSent = sent }
+          if (((fw >> 32) & SF_ELICITING) != 0u64) { eliciting = true }
+          if (na < acked.len) { acked[na] = pn }
+          na = na +% 1u64
+        }
+      }
+    }
+  }
+  if (na == 0u64) { return 0u64 }
+  if (topSent != 0u64 && eliciting) {
+    rttUpdate(st, s, minU(if (now > topSent) { now -% topSent } else { 0u64 }, RTT_MAX), minU(delay, RTT_MAX), now)
+    res[2] = 1u64
+  }
+  if (ce > get(st, sp +% RS_CE)) {
+    put(st, sp +% RS_CE, ce)
+    if (topSent != 0u64) { ccEvent(st, topSent, now) }
+  }
+  // the packets to be acknowledged are marked free before the losses are looked for, and
+  // counted by congestion control after (A.7's order)
+  for (j in 0u64 until na) {
+    val pn = get(acked, j)
+    val at = slotOf(base, count, pn)
+    put(st, at, 0u64)
+    unflight(st, sp, get(st, at +% 2u64))
+  }
+  val nl = detectLost(st, s, now, lost)
+  // oldest first
+  for (j in 0u64 until na) {
+    val pn = get(acked, na -% 1u64 -% j)
+    val at = slotOf(base, count, pn)
+    val fw = get(st, at +% 2u64)
+    if (((fw >> 32) & SF_INFLIGHT) != 0u64) { ccAcked(st, fw & 0xFFFFu64, get(st, at +% 1u64), now) }
+  }
+  trim(st, s)
+  if (s == 1u64) { put(st, R_FLAGS, get(st, R_FLAGS) | RF_HS_ACKED) }
+  if (validated(st)) { put(st, R_PTO_COUNT, 0u64) }
+  put(st, R_ACKED, get(st, R_ACKED) +% na)
+  res[0] = na
+  res[1] = nl
+  0u64
+}
+
+private fun rttUpdate(st: &mut Slice<U64>, s: U64, latest: U64, delay0: U64, now: U64) {
+  if (st.len < REC_MIN) { return }
+  st[R_LATEST] = latest
+  if (st[R_FIRST] == 0u64) {
+    st[R_MIN_RTT] = latest
+    st[R_SRTT] = latest
+    st[R_RTTVAR] = latest / 2u64
+    st[R_FIRST] = now
+    return
+  }
+  st[R_MIN_RTT] = minU(st[R_MIN_RTT], latest)
+  // Initial acknowledgments are not delayed (section 5.3); after the handshake is confirmed
+  // the delay is at most what the peer promised
+  val d0 = if (s == 0u64) { 0u64 } else { delay0 }
+  val d = if ((st[R_FLAGS] & RF_CONFIRMED) != 0u64) { minU(d0, st[R_MAX_ACK_DELAY]) } else { d0 }
+  val adjusted = rttAdjust(latest, st[R_MIN_RTT], d)
+  st[R_RTTVAR] = rttVar(st[R_RTTVAR], st[R_SRTT], adjusted)
+  st[R_SRTT] = rttSmooth(st[R_SRTT], adjusted)
+}
+
+// ---- timers --------------------------------------------------------------------------------------------
+
+// PeerCompletedAddressValidation
+private fun validated(st: &Slice<U64>): Bool =
+  (get(st, R_FLAGS) & (RF_SERVER | RF_CONFIRMED | RF_HS_ACKED)) != 0u64
+
+private fun elicitingInFlight(st: &Slice<U64>): Bool =
+  (get(st, 24u64 +% RS_ELICITING) | get(st, 32u64 +% RS_ELICITING) | get(st, 40u64 +% RS_ELICITING)) != 0u64
+
+// GetLossTimeAndSpace: (0, 0) when no packet is waiting to be lost by time
+private fun lossTimeSpace(st: &Slice<U64>): (U64, U64) {
+  var time = 0u64
+  var space = 0u64
+  for (s in 0u64 until 3u64) {
+    val t = get(st, spaceAt(s) +% RS_LOSS)
+    if (t != 0u64 && (time == 0u64 || t < time)) {
+      time = t
+      space = s
+    }
+  }
+  (time, space)
+}
+
+// GetPtoTimeAndSpace: (0, _) when there is none
+private fun ptoTimeSpace(st: &Slice<U64>, now: U64): (U64, U64) {
+  // 2^16 PTOs are longer than any idle timeout
+  val back = minU(get(st, R_PTO_COUNT), 16u64) & 31u64
+  var duration = minU(ptoBase(get(st, R_SRTT), get(st, R_RTTVAR)), RTT_MAX) << back
+  if (!elicitingInFlight(st)) {
+    return (now +% duration, if ((get(st, R_FLAGS) & RF_HS_KEYS) != 0u64) { 1u64 } else { 0u64 })
+  }
+  var time = 0u64
+  var space = 0u64
+  for (s in 0u64 until 3u64) {
+    val sp = spaceAt(s)
+    if (get(st, sp +% RS_ELICITING) != 0u64) {
+      if (s == 2u64) {
+        // no application data until the handshake is confirmed
+        if ((get(st, R_FLAGS) & RF_CONFIRMED) == 0u64) { return (time, space) }
+        duration = duration +% (minU(get(st, R_MAX_ACK_DELAY), RTT_MAX) << back)
+      }
+      val t = get(st, sp +% RS_LAST) +% duration
+      if (time == 0u64 || t < time) {
+        time = t
+        space = s
+      }
+    }
+  }
+  (time, space)
+}
+
+// When the loss detection timer fires (SetLossDetectionTimer), 0 when it is not set
+fun recTimer(st: &Slice<U64>, now: U64): U64 {
+  if (!live(st) || now > TIME_MAX) { return 0u64 }
+  val (lt, _) = lossTimeSpace(st)
+  if (lt != 0u64) { return lt }
+  if ((get(st, R_FLAGS) & RF_AMP_LIMIT) != 0u64) { return 0u64 }
+  if (!elicitingInFlight(st) && validated(st)) { return 0u64 }
+  val (t, _) = ptoTimeSpace(st, now)
+  t
+}
+
+// The timer fired (OnLossDetectionTimeout). res[0]: 1, packets were lost by time (their numbers
+// in lost, res[1] of them, in space res[2]); 2, a probe timeout: send one or two ack-eliciting
+// packets in space res[2]. Returns 0 or an error.
+fun recTimeout(st: &mut Slice<U64>, now: U64, lost: &mut Slice<U64>, res: &mut Array<U64, 4>): U64 {
+  res.fill(0u64)
+  if (!live(st)) { return E_STATE }
+  if (now == 0u64 || now > TIME_MAX) { return E_ARG }
+  val (lt, ls) = lossTimeSpace(st)
+  if (lt != 0u64) {
+    val sp = spaceAt(ls)
+    val hi = get(st, sp +% RS_HI)
+    val lo = get(st, sp +% RS_LO)
+    if (hi < lo || lost.len < hi -% lo) { return E_SPACE }
+    res[0] = 1u64
+    res[1] = detectLost(st, ls, now, lost)
+    res[2] = ls
+    return 0u64
+  }
+  val (_, ps) = ptoTimeSpace(st, now)
+  res[0] = 2u64
+  res[2] = ps
+  put(st, R_PTO_COUNT, minU(get(st, R_PTO_COUNT) +% 1u64, 32u64))
+  0u64
+}
+
+// The keys of a space (0 or 1) were discarded (A.11, B.9)
+fun recDiscard(st: &mut Slice<U64>, s: U64): U64 {
+  if (!live(st)) { return E_STATE }
+  if (s > 1u64) { return E_ARG }
+  val sp = spaceAt(s)
+  val base = slotBase(s)
+  for (k in 0u64 until 64u64) {
+    val at = base +% 3u64 *% k
+    if (get(st, at) != 0u64) {
+      put(st, at, 0u64)
+      unflight(st, sp, get(st, at +% 2u64))
+    }
+  }
+  put(st, sp +% RS_LO, get(st, sp +% RS_HI))
+  put(st, sp +% RS_LAST, 0u64)
+  put(st, sp +% RS_LOSS, 0u64)
+  put(st, sp +% RS_ELICITING, 0u64)
+  put(st, R_PTO_COUNT, 0u64)
+  0u64
+}
+
+// ---- received packet numbers -----------------------------------------------------------------------------
+
+// The numbers received in a space, for ACK frames and against duplicates: rs[0] ranges, rs[1]
+// the floor (numbers below it count as received), then the ranges (smallest, largest) from
+// rs[2], largest first, with a gap of one at least between them: what frameEncode takes at
+// range index 1. When the array is full the smallest range is dropped and the floor rises.
+
+// Where pn stands against the range [lo, hi]: inside, or touching it from above or below
+inline fun rangeHas(lo: U64, hi: U64, pn: U64): Bool = lo <= pn && pn <= hi
+inline fun rangeAbove(hi: U64, pn: U64): Bool = pn == hi +% 1u64
+inline fun rangeBelow(lo: U64, pn: U64): Bool = pn +% 1u64 == lo
+
+// pn was received: 1 when it is new, 0 a duplicate (or below the floor), or an error
+fun ackSetInsert(rs: &mut Slice<U64>, pn: U64): U64 {
+  if (rs.len < 8u64 || pn > PN_MAX) { return E_ARG }
+  val cap = (rs.len - 2u64) / 2u64
+  val n = rs[0]
+  if (n > cap) { return E_STATE }
+  if (pn < rs[1]) { return 0u64 }
+  // the first range that does not lie wholly above pn (and apart from it)
+  var k = 0u64
+  for (j in 0u64 until n) {
+    if (get(rs, 2u64 +% 2u64 *% j) <= pn +% 1u64) { break }
+    k = k +% 1u64
+  }
+  val at = 2u64 +% 2u64 *% k
+  if (k < n) {
+    val lo = get(rs, at)
+    val hi = get(rs, at +% 1u64)
+    if (rangeHas(lo, hi, pn)) { return 0u64 }
+    if (rangeAbove(hi, pn)) {
+      put(rs, at +% 1u64, pn)
+      return 1u64
+    }
+    if (rangeBelow(lo, pn)) {
+      // it may now touch the next range down
+      if (k +% 1u64 < n && rangeAbove(get(rs, at +% 3u64), pn)) {
+        put(rs, at, get(rs, at +% 2u64))
+        for (j in k +% 1u64 until n -% 1u64) {
+          val q = 2u64 +% 2u64 *% j
+          put(rs, q, get(rs, q +% 2u64))
+          put(rs, q +% 1u64, get(rs, q +% 3u64))
+        }
+        rs[0] = n -% 1u64
+      } else { put(rs, at, pn) }
+      return 1u64
+    }
+  }
+  // a range of its own before range k
+  var m = n
+  if (n == cap) {
+    // full: the smallest range goes, or pn itself would be it
+    if (k == n) {
+      rs[1] = pn +% 1u64
+      return 1u64
+    }
+    m = n -% 1u64
+    rs[1] = get(rs, 2u64 +% 2u64 *% m +% 1u64) +% 1u64
+  }
+  for (i in 0u64 until m -% k) {
+    val q = 2u64 +% 2u64 *% (m -% i)
+    put(rs, q, get(rs, q -% 2u64))
+    put(rs, q +% 1u64, get(rs, q -% 1u64))
+  }
+  put(rs, at, pn)
+  put(rs, at +% 1u64, pn)
+  rs[0] = m +% 1u64
+  1u64
+}
+
+// Forget the numbers up to pn (they are acknowledged, or will not be asked about): the floor
+// rises to pn + 1
+fun ackSetForget(rs: &mut Slice<U64>, pn: U64): U64 {
+  if (rs.len < 8u64 || pn > PN_MAX) { return E_ARG }
+  val n = rs[0]
+  if (n > (rs.len - 2u64) / 2u64) { return E_STATE }
+  if (pn < rs[1]) { return 0u64 }
+  var m = n
+  for (j in 0u64 until n) {
+    if (m == 0u64) { break }
+    val q = 2u64 +% 2u64 *% (m -% 1u64)
+    if (get(rs, q +% 1u64) <= pn) { m = m -% 1u64 } else {
+      if (get(rs, q) <= pn) { put(rs, q, pn +% 1u64) }
+      break
+    }
+  }
+  rs[0] = m
+  rs[1] = pn +% 1u64
+  0u64
+}

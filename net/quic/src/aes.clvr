@@ -1,0 +1,94 @@
+package quic
+
+// AES-128 (FIPS 197) on the compiler's AES intrinsics (Clever/Prelude/hw.clvr, SPEC-v1 section
+// 8): `aesEncRound`, `aesEncLastRound`, their four-block forms and `aesSubWord`. On the C
+// target each is AESE/AESMC on Arm and AESENC on x86 where the target has the instructions;
+// everywhere else (no feature macro, wasm, the interpreter, the kernel) it is the reference
+// body, a constant-time bitsliced circuit. The intrinsics take `Secret<..>` operands and give
+// secret results (section 8.3), so no `declassify` is needed here.
+//
+// A key schedule is the 11 round keys of FIPS 197 section 5.2, 16 bytes each, as 22 secret
+// little-endian words: round key r is words 2r and 2r + 1.
+
+// round key r (0 .. 10; a public round number, the last key above that) of a schedule
+inline fun roundKey(rk: &Array<Secret<U64>, 22>, r: U64): Secret<Vec<U8, 16>> =
+  Vec<U8, 16>.from(Vec<U64, 2>.load(rk, if (r < 10u64) { 2u64 *% r } else { 20u64 }))
+
+// FIPS 197 section 5.2: Rcon of the next round from this round's (xtime; src/laws.clvr)
+inline fun rconNext(c: U32): U32 = (c << 1) ^ (0x11Bu32 & (0u32 -% (c >> 7)))
+
+// KeyExpansion of a 16-byte key (four little-endian words). Words are little-endian, so
+// RotWord is a rotation to the right by one byte and Rcon is in the low byte.
+fun aesExpand(rk: &mut Array<Secret<U64>, 22>, key: &Array<Secret<U32>, 4>) {
+  var w0: Secret<U32> = key[0]
+  var w1: Secret<U32> = key[1]
+  var w2: Secret<U32> = key[2]
+  var w3: Secret<U32> = key[3]
+  rk[0] = w0.toU64() | (w1.toU64() << 32)
+  rk[1] = w2.toU64() | (w3.toU64() << 32)
+  var rcon = 1u32
+  for (r in 1u64 until 11u64) {
+    w0 = w0 ^ aesSubWord(rotr(w3, 8)) ^ rcon
+    w1 = w1 ^ w0
+    w2 = w2 ^ w1
+    w3 = w3 ^ w2
+    rcon = rconNext(rcon)
+    rk[2u64 * r] = w0.toU64() | (w1.toU64() << 32)
+    rk[2u64 * r + 1u64] = w2.toU64() | (w3.toU64() << 32)
+  }
+}
+
+// Cipher (FIPS 197 section 5.1) on one block
+fun aesBlock(rk: &Array<Secret<U64>, 22>, x: Secret<Vec<U8, 16>>): Secret<Vec<U8, 16>> {
+  var s: Secret<Vec<U8, 16>> = x ^ roundKey(rk, 0u64)
+  for (r in 1u64 until 10u64) { s = aesEncRound(s, roundKey(rk, r)) }
+  aesEncLastRound(s, roundKey(rk, 10u64))
+}
+
+// The same block as two little-endian words
+fun aesBlockWords(rk: &Array<Secret<U64>, 22>, w0: Secret<U64>, w1: Secret<U64>): (Secret<U64>, Secret<U64>) {
+  val y = Vec<U64, 2>.from(aesBlock(rk, Vec<U8, 16>.from(Vec<U64, 2>(w0, w1))))
+  (y.lane(0), y.lane(1))
+}
+
+// Four blocks, each already xor the first round key: the cipher's other ten rounds
+inline fun aes4(rk: &Array<Secret<U64>, 22>, x0: Secret<Vec<U8, 16>>, x1: Secret<Vec<U8, 16>>,
+  x2: Secret<Vec<U8, 16>>, x3: Secret<Vec<U8, 16>>)
+  : (Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>) {
+  var a0: Secret<Vec<U8, 16>> = x0
+  var a1: Secret<Vec<U8, 16>> = x1
+  var a2: Secret<Vec<U8, 16>> = x2
+  var a3: Secret<Vec<U8, 16>> = x3
+  for (r in 1u64 until 10u64) {
+    val (c0, c1, c2, c3) = aesEncRound4(a0, a1, a2, a3, roundKey(rk, r))
+    a0 = c0; a1 = c1; a2 = c2; a3 = c3
+  }
+  aesEncLastRound4(a0, a1, a2, a3, roundKey(rk, 10u64))
+}
+
+// Eight blocks, as aes4: two independent streams of four, one round key load per round
+inline fun aes8(rk: &Array<Secret<U64>, 22>, x0: Secret<Vec<U8, 16>>, x1: Secret<Vec<U8, 16>>,
+  x2: Secret<Vec<U8, 16>>, x3: Secret<Vec<U8, 16>>, x4: Secret<Vec<U8, 16>>, x5: Secret<Vec<U8, 16>>,
+  x6: Secret<Vec<U8, 16>>, x7: Secret<Vec<U8, 16>>)
+  : (Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>,
+     Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>) {
+  var a0: Secret<Vec<U8, 16>> = x0
+  var a1: Secret<Vec<U8, 16>> = x1
+  var a2: Secret<Vec<U8, 16>> = x2
+  var a3: Secret<Vec<U8, 16>> = x3
+  var b0: Secret<Vec<U8, 16>> = x4
+  var b1: Secret<Vec<U8, 16>> = x5
+  var b2: Secret<Vec<U8, 16>> = x6
+  var b3: Secret<Vec<U8, 16>> = x7
+  for (r in 1u64 until 10u64) {
+    val k = roundKey(rk, r)
+    val (c0, c1, c2, c3) = aesEncRound4(a0, a1, a2, a3, k)
+    val (d0, d1, d2, d3) = aesEncRound4(b0, b1, b2, b3, k)
+    a0 = c0; a1 = c1; a2 = c2; a3 = c3
+    b0 = d0; b1 = d1; b2 = d2; b3 = d3
+  }
+  val k10 = roundKey(rk, 10u64)
+  val (c0, c1, c2, c3) = aesEncLastRound4(a0, a1, a2, a3, k10)
+  val (d0, d1, d2, d3) = aesEncLastRound4(b0, b1, b2, b3, k10)
+  (c0, c1, c2, c3, d0, d1, d2, d3)
+}

@@ -1,0 +1,148 @@
+package quic
+
+// ---- varints ---------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun quic_varint_len(v: U64): U64 = viLen(v)
+
+// ---- keys ------------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun quic_initial_secrets(client: &mut Array<Secret<U8>, 32>, server: &mut Array<Secret<U8>, 32>, dcid: &Bytes): U64 =
+  if (initialSecrets(client, server, dcid)) { 0u64 } else { E_ARG }
+
+@noabort(strict)
+export fun quic_keys_install(ks: &mut Array<Secret<U64>, 416>, alg: U64, secret: &Array<Secret<U8>, 32>): U64 =
+  if (keysInstall(ks, alg, secret, false)) { 0u64 } else { E_ARG }
+
+@noabort(strict)
+export fun quic_keys_update(ks: &mut Array<Secret<U64>, 416>, alg: U64): U64 =
+  if (keysUpdate(ks, alg)) { 0u64 } else { E_ARG }
+
+// ---- packets ---------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun quic_header_parse(pkt: &Bytes, dcid_len: U64, h: &mut Array<U64, 12>): U64 = headerParse(pkt, dcid_len, h)
+
+@noabort(strict)
+export fun quic_short_header(out: &mut Bytes, dcid: &Bytes, spin: U64, phase: U64, pn: U64, pn_len: U64): U64 =
+  shortHeader(out, dcid, spin, phase, pn, pn_len)
+
+@noabort(strict)
+export fun quic_long_header(out: &mut Bytes, ty: U64, dcid: &Bytes, scid: &Bytes, token: &Bytes, payload_len: U64,
+  pn: U64, pn_len: U64, len_bytes: U64): U64 = longHeader(out, ty, dcid, scid, token, payload_len, pn, pn_len, len_bytes)
+
+@noabort(strict)
+export fun quic_protect(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, hdr: &Bytes, pn: U64, payload: &Bytes): U64 =
+  protect(ks, alg, out, hdr, pn, payload)
+
+@noabort(strict)
+export fun quic_unprotect(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, pkt: &mut Bytes, pn_off: U64,
+  largest: U64, res: &mut Array<U64, 4>): U64 = unprotect(ks, alg, out, pkt, pn_off, largest, res)
+
+@noabort(strict)
+export fun quic_retry_tag(tag: &mut Array<U8, 16>, odcid: &Bytes, retry: &Bytes): U64 =
+  if (retryTag(tag, odcid, retry)) { 0u64 } else { E_ARG }
+
+@noabort(strict)
+export fun quic_retry(out: &mut Bytes, odcid: &Bytes, dcid: &Bytes, scid: &Bytes, token: &Bytes, unused: U64): U64 =
+  retryPacket(out, odcid, dcid, scid, token, unused)
+
+@noabort(strict)
+export fun quic_retry_check(odcid: &Bytes, pkt: &Bytes): U64 = retryCheck(odcid, pkt)
+
+@noabort(strict)
+export fun quic_version_negotiation(out: &mut Bytes, dcid: &Bytes, scid: &Bytes, versions: &Slice<U32>, rnd: U64): U64 =
+  versionPacket(out, dcid, scid, versions, rnd)
+
+@noabort(strict)
+export fun quic_pn_len(pn: U64, acked: U64): U64 = pnBytes(pn, acked)
+
+@noabort(strict)
+export fun quic_pn_decode(largest: U64, truncated: U64, n: U64): U64 = decodePn(largest, truncated, n)
+
+// ---- frames ------------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun quic_frame_decode(b: &Bytes, i: U64, pt: U64, rec: &mut Array<U64, 8>, ranges: &mut Slice<U64>, ri: U64): U64 =
+  frameDecode(b, i, pt, rec, ranges, ri)
+
+@noabort(strict)
+export fun quic_frames_decode(b: &Bytes, pt: U64, recs: &mut Slice<U64>, ranges: &mut Slice<U64>, stop: &mut Array<U64, 4>): U64 =
+  framesDecode(b, pt, recs, ranges, stop)
+
+@noabort(strict)
+export fun quic_frame_encode(out: &mut Bytes, o: U64, rec: &Array<U64, 8>, src: &Bytes, ranges: &Slice<U64>): U64 =
+  frameEncode(out, o, rec, src, ranges)
+
+@noabort(strict)
+export fun quic_frames_encode(out: &mut Bytes, recs: &Slice<U64>, n: U64, src: &Bytes, ranges: &Slice<U64>): U64 =
+  framesEncode(out, recs, n, src, ranges)
+
+@noabort(strict)
+export fun quic_varints_decode(b: &Bytes, out: &mut Slice<U64>): U64 = varintsDecode(b, out)
+
+@noabort(strict)
+export fun quic_varints_encode(out: &mut Bytes, v: &Slice<U64>): U64 = varintsEncode(out, v)
+
+// ---- recovery ------------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun quic_rec_size(cap: U64): U64 = recSize(cap)
+
+@noabort(strict)
+export fun quic_rec_init(st: &mut Slice<U64>, cap: U64, mds: U64, cc: U64, max_ack_delay: U64, server: U64): U64 =
+  recInit(st, cap, mds, cc, max_ack_delay, server)
+
+@noabort(strict)
+export fun quic_rec_flags(st: &mut Slice<U64>, set: U64, clear: U64): U64 = recFlags(st, set, clear)
+
+@noabort(strict)
+export fun quic_rec_sent(st: &mut Slice<U64>, space: U64, pn: U64, n: U64, flags: U64, now: U64): U64 =
+  recSent(st, space, pn, n, flags, now)
+
+@noabort(strict)
+export fun quic_rec_ack(st: &mut Slice<U64>, space: U64, ranges: &Slice<U64>, ri: U64, n: U64, delay: U64, ce: U64, now: U64,
+  acked: &mut Slice<U64>, lost: &mut Slice<U64>, res: &mut Array<U64, 4>): U64 =
+  recAck(st, space, ranges, ri, n, delay, ce, now, acked, lost, res)
+
+@noabort(strict)
+export fun quic_rec_timer(st: &Slice<U64>, now: U64): U64 = recTimer(st, now)
+
+@noabort(strict)
+export fun quic_rec_timeout(st: &mut Slice<U64>, now: U64, lost: &mut Slice<U64>, res: &mut Array<U64, 4>): U64 =
+  recTimeout(st, now, lost, res)
+
+@noabort(strict)
+export fun quic_rec_discard(st: &mut Slice<U64>, space: U64): U64 = recDiscard(st, space)
+
+@noabort(strict)
+export fun quic_ackset_insert(rs: &mut Slice<U64>, pn: U64): U64 = ackSetInsert(rs, pn)
+
+@noabort(strict)
+export fun quic_ackset_forget(rs: &mut Slice<U64>, pn: U64): U64 = ackSetForget(rs, pn)
+
+// ---- HTTP/3 and QPACK ----------------------------------------------------------------------------
+
+@noabort(strict)
+export fun quic_qpack_decode(b: &Bytes, out: &mut Bytes, fields: &mut Slice<U32>, flags: U64, used: &mut Array<U64, 2>): U64 =
+  qpackDecode(b, out, fields, flags, used)
+
+@noabort(strict)
+export fun quic_qpack_encode(out: &mut Bytes, src: &Bytes, fields: &Slice<U32>, n: U64): U64 = qpackEncode(out, src, fields, n)
+
+@noabort(strict)
+export fun quic_h3_decode(b: &Bytes, i: U64, stream: U64, rec: &mut Array<U64, 8>, settings: &mut Slice<U64>): U64 =
+  h3Decode(b, i, stream, rec, settings)
+
+@noabort(strict)
+export fun quic_h3_header(out: &mut Bytes, o: U64, ty: U64, len: U64): U64 = h3Header(out, o, ty, len)
+
+@noabort(strict)
+export fun quic_h3_id_frame(out: &mut Bytes, o: U64, ty: U64, id: U64): U64 = h3IdFrame(out, o, ty, id)
+
+@noabort(strict)
+export fun quic_h3_settings(out: &mut Bytes, o: U64, pairs: &Slice<U64>, n: U64): U64 = h3SettingsFrame(out, o, pairs, n)
+
+@noabort(strict)
+export fun quic_h3_headers(out: &mut Bytes, o: U64, src: &Bytes, fields: &Slice<U32>, n: U64): U64 = h3Headers(out, o, src, fields, n)

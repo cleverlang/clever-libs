@@ -1,0 +1,249 @@
+package quic
+
+// Packet headers (RFC 9000 section 17, RFC 8999), parsed and written without keys; the Retry
+// integrity tag (RFC 9001 section 5.8).
+
+const VERSION_1: U64 = 1u64
+const CID_MAX: U64 = 20u64
+
+// Parses the header at the start of a datagram's remaining bytes. dcidLen: the length of our
+// connection IDs (a short header does not say). Into h:
+//   0  packet type (PT_*)          6   token offset (Initial, Retry)
+//   1  version                     7   token length
+//   2  destination CID offset      8   packet number offset (VN: the version list's)
+//   3  destination CID length      9   the Length field (VN: number of versions)
+//   4  source CID offset           10  where the packet ends in pkt
+//   5  source CID length           11  the first byte
+// Returns 0 or an error. E_VERSION: a long header of another version; type, version and CIDs
+// are set (RFC 8999), for a Version Negotiation packet.
+fun headerParse(pkt: &Bytes, dcidLen: U64, h: &mut Array<U64, 12>): U64 {
+  h.fill(0u64)
+  if (pkt.len > 65535u64) { return E_ARG }
+  if (pkt.len < 1u64) { return E_TRUNCATED }
+  val b0 = pkt[0].toU64()
+  h[11] = b0
+  if ((b0 & 0x80u64) == 0u64) {
+    // a short header: 1-RTT to the end of the datagram
+    h[0] = PT_1RTT
+    if (dcidLen > CID_MAX) { return E_ARG }
+    if ((b0 & 0x40u64) == 0u64) { return E_PACKET }
+    if (pkt.len < 1u64 + dcidLen) { return E_TRUNCATED }
+    h[2] = 1u64
+    h[3] = dcidLen
+    h[8] = 1u64 + dcidLen
+    h[9] = pkt.len - (1u64 + dcidLen)
+    h[10] = pkt.len
+    return 0u64
+  }
+  if (pkt.len < 6u64) { return E_TRUNCATED }
+  val version = pkt.loadBe32(1u64).toU64()
+  h[1] = version
+  val dl = byteAt(pkt, 5u64)
+  if (version == VERSION_1 && dl > CID_MAX) { return E_PACKET }
+  h[2] = 6u64
+  h[3] = dl
+  val so = 6u64 + dl
+  if (so >= pkt.len) { return E_TRUNCATED }
+  val sl = byteAt(pkt, so)
+  if (version == VERSION_1 && sl > CID_MAX) { return E_PACKET }
+  h[4] = so + 1u64
+  h[5] = sl
+  val p = so + 1u64 + sl
+  if (p > pkt.len) { return E_TRUNCATED }
+  if (version == 0u64) {
+    h[0] = PT_VN
+    h[8] = p
+    h[9] = (pkt.len - p) / 4u64
+    h[10] = pkt.len
+    // at least one whole version (RFC 8999 section 6)
+    if (pkt.len == p || (pkt.len - p) % 4u64 != 0u64) { return E_PACKET }
+    return 0u64
+  }
+  if (version != VERSION_1) { return E_VERSION }
+  if ((b0 & 0x40u64) == 0u64) { return E_PACKET }
+  val ty = (b0 >> 4) & 3u64
+  h[0] = ty
+  if (ty == PT_RETRY) {
+    if (pkt.len - p < 16u64) { return E_TRUNCATED }
+    h[6] = p
+    h[7] = pkt.len - p - 16u64
+    h[8] = pkt.len
+    h[10] = pkt.len
+    return 0u64
+  }
+  var q = p
+  if (ty == PT_INITIAL) {
+    val (tl, t) = viRead(pkt, p)
+    if (isErr(tl)) { return tl }
+    if (t > pkt.len || tl > pkt.len - t) { return E_TRUNCATED }
+    h[6] = t
+    h[7] = tl
+    q = t + tl
+  }
+  val (len, po) = viRead(pkt, q)
+  if (isErr(len)) { return len }
+  if (po > pkt.len || len > pkt.len - po) { return E_TRUNCATED }
+  // a packet number and a sample
+  if (len < 20u64) { return E_PACKET }
+  h[8] = po
+  h[9] = len
+  h[10] = po + len
+  0u64
+}
+
+// the bytes of x at out[o]: the offset after them, or an error (o may be an error)
+fun putBytes(out: &mut Bytes, o: U64, x: &Bytes): U64 {
+  if (isErr(o)) { return o }
+  if (o > out.len || out.len - o < x.len) { return E_SPACE }
+  out.sub(o, x.len).copyFrom(x)
+  o + x.len
+}
+
+fun putByte(out: &mut Bytes, o: U64, b: U64): U64 {
+  if (isErr(o)) { return o }
+  if (o >= out.len) { return E_SPACE }
+  out[o] = b.truncU8()
+  o + 1u64
+}
+
+fun putBe32(out: &mut Bytes, o: U64, v: U64): U64 {
+  if (isErr(o)) { return o }
+  if (o > out.len || out.len - o < 4u64) { return E_SPACE }
+  out.storeBe32(o, v.truncU32())
+  o + 4u64
+}
+
+// the low n bytes of v (n is 1 .. 4), big-endian
+fun putPn(out: &mut Bytes, o: U64, v: U64, n: U64): U64 {
+  if (isErr(o)) { return o }
+  if (n < 1u64 || n > 4u64) { return E_ARG }
+  if (o > out.len || out.len - o < n) { return E_SPACE }
+  if (out.len - o >= 4u64) {
+    out.storeLe32(o, pnWordOf(pnTruncate(v, n), n).truncU32())
+  } else {
+    for (k in 0u64 until n) {
+      if (o + k < out.len) { out[o + k] = (v >> ((8u64 *% (n -% 1u64 -% k)) & 63u64)).truncU8() }
+    }
+  }
+  o + n
+}
+
+// A 1-RTT header with an n-byte packet number: its length, or an error.
+fun shortHeader(out: &mut Bytes, dcid: &Bytes, spin: U64, phase: U64, pn: U64, n: U64): U64 {
+  if (dcid.len > CID_MAX || n < 1u64 || n > 4u64 || pn > PN_MAX) { return E_ARG }
+  val b0 = 0x40u64 | ((spin & 1u64) << 5) | ((phase & 1u64) << 2) | (n -% 1u64)
+  val o1 = putByte(out, 0u64, b0)
+  val o2 = putBytes(out, o1, dcid)
+  putPn(out, o2, pn, n)
+}
+
+// An Initial (with a token), 0-RTT or Handshake header for a payload of payloadLen bytes before
+// the AEAD tag; the Length field takes lenBytes bytes (0: the fewest). Its length, or an error.
+fun longHeader(out: &mut Bytes, ty: U64, dcid: &Bytes, scid: &Bytes, token: &Bytes, payloadLen: U64, pn: U64, n: U64,
+  lenBytes: U64): U64 {
+  if (ty > PT_HANDSHAKE || dcid.len > CID_MAX || scid.len > CID_MAX || n < 1u64 || n > 4u64 || pn > PN_MAX) { return E_ARG }
+  if (ty != PT_INITIAL && token.len != 0u64) { return E_ARG }
+  if (payloadLen > 65535u64) { return E_ARG }
+  val o1 = putByte(out, 0u64, 0xC0u64 | (ty << 4) | (n -% 1u64))
+  val o2 = putBe32(out, o1, VERSION_1)
+  val o3 = putByte(out, o2, dcid.len)
+  val o4 = putBytes(out, o3, dcid)
+  val o5 = putByte(out, o4, scid.len)
+  var o6 = putBytes(out, o5, scid)
+  if (ty == PT_INITIAL) {
+    val t = viWriteN(out, o6, token.len, viLen(token.len))
+    o6 = putBytes(out, t, token)
+  }
+  val len = n + payloadLen + 16u64
+  val o7 = viWriteN(out, o6, len, if (lenBytes == 0u64) { viLen(len) } else { lenBytes })
+  putPn(out, o7, pn, n)
+}
+
+// ---- Retry -----------------------------------------------------------------------------------------
+
+// RFC 9001 section 5.8: the fixed key, secret and nonce of AEAD_AES_128_GCM
+private const RETRY_KEY: Array<U8, 16> = [0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e]
+private const RETRY_NONCE: Array<U8, 16> = [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb, 0, 0, 0, 0]
+
+// the tag of a Retry packet (retry: all of it but the tag) to a client whose first
+// destination connection ID was odcid
+fun retryTag(tag: &mut Array<U8, 16>, odcid: &Bytes, retry: &Bytes): Bool {
+  if (odcid.len > CID_MAX || retry.len > 65535u64) { return false }
+  var a: Array<Secret<U32>, 4> = [0u32; 4]
+  for (j in 0u64 until 4u64) { a[j] = RETRY_KEY.loadLe32(4u64 * j) }
+  var rk: Array<Secret<U64>, 22> = [0u64; 22]
+  aesExpand(rk, a)
+  val (h0, h1) = aesBlockWords(rk, 0u64, 0u64)
+  val (m0, m1) = aesBlockWords(rk, RETRY_NONCE.loadLe64(0u64), RETRY_NONCE.loadLe64(8u64) | ctrWord(1u32))
+  var t: Array<Secret<U64>, 32> = [0u64; 32]
+  ghashInit(t, h0, h1)
+  // the pseudo-packet: odcid length, odcid, retry; absorbed a block at a time
+  var y: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+  var blk: Array<U8, 16> = [0u8; 16]
+  var fill = 0u64
+  val total = 1u64 + odcid.len + retry.len
+  for (i in 0u64 until total) {
+    val b = if (i == 0u64) { odcid.len } else if (i <= odcid.len) { byteAt(odcid, i - 1u64) } else { byteAt(retry, i -% 1u64 -% odcid.len) }
+    blk[fill & 15u64] = b.truncU8()
+    fill = fill +% 1u64
+    if (fill == 16u64) {
+      y = ghashBytes(y, t, blk)
+      fill = 0u64
+      blk.fill(0u8)
+    }
+  }
+  if (fill != 0u64) { y = ghashBytes(y, t, blk) }
+  val (t0, t1) = gcmFinish(y, t, total, 0u64, m0, m1)
+  tag.storeLe64(0u64, declassify(t0))
+  tag.storeLe64(8u64, declassify(t1))
+  true
+}
+
+// A whole Retry packet, its tag included, to a client whose first destination connection ID
+// was odcid: its length, or an error. unused: the first byte's 4 low bits.
+fun retryPacket(out: &mut Bytes, odcid: &Bytes, dcid: &Bytes, scid: &Bytes, token: &Bytes, unused: U64): U64 {
+  if (dcid.len > CID_MAX || scid.len > CID_MAX || odcid.len > CID_MAX) { return E_ARG }
+  // a client drops a Retry without a token (RFC 9000 section 17.2.5.2)
+  if (token.len == 0u64 || token.len > 65000u64) { return E_ARG }
+  val o1 = putByte(out, 0u64, 0xF0u64 | (unused & 15u64))
+  val o2 = putBe32(out, o1, VERSION_1)
+  val o3 = putByte(out, o2, dcid.len)
+  val o4 = putBytes(out, o3, dcid)
+  val o5 = putByte(out, o4, scid.len)
+  val o6 = putBytes(out, o5, scid)
+  val o7 = putBytes(out, o6, token)
+  if (isErr(o7)) { return o7 }
+  if (o7 > out.len || out.len - o7 < 16u64) { return E_SPACE }
+  var tag: Array<U8, 16> = [0u8; 16]
+  if (!retryTag(tag, odcid, out.sub(0u64, o7))) { return E_ARG }
+  out.sub(o7, 16u64).copyFrom(tag)
+  o7 + 16u64
+}
+
+// A client's check of a Retry packet (all of it): 0, or E_AUTH (drop it).
+fun retryCheck(odcid: &Bytes, pkt: &Bytes): U64 {
+  if (pkt.len < 23u64 || pkt.len > 65535u64) { return E_PACKET }
+  var tag: Array<U8, 16> = [0u8; 16]
+  if (!retryTag(tag, odcid, pkt.sub(0u64, pkt.len - 16u64))) { return E_ARG }
+  val d = (tag.loadLe64(0u64) ^ pkt.loadLe64(pkt.len - 16u64)) | (tag.loadLe64(8u64) ^ pkt.loadLe64(pkt.len - 8u64))
+  if (d == 0u64) { 0u64 } else { E_AUTH }
+}
+
+// A Version Negotiation packet (RFC 9000 section 17.2.1; dcid and scid as they go out, up to 255
+// bytes, RFC 8999) offering the versions: its length, or an error. rnd: the first byte's 7
+// unused bits.
+fun versionPacket(out: &mut Bytes, dcid: &Bytes, scid: &Bytes, versions: &Slice<U32>, rnd: U64): U64 {
+  if (dcid.len > 255u64 || scid.len > 255u64 || versions.len == 0u64) { return E_ARG }
+  // the fixed bit is set, so the packet is not taken for another protocol's (section 17.2.1)
+  val o1 = putByte(out, 0u64, 0xC0u64 | (rnd & 0x3Fu64))
+  val o2 = putBe32(out, o1, 0u64)
+  val o3 = putByte(out, o2, dcid.len)
+  val o4 = putBytes(out, o3, dcid)
+  val o5 = putByte(out, o4, scid.len)
+  var o = putBytes(out, o5, scid)
+  for (k in 0u64 until versions.len) {
+    if (isErr(o)) { return o }
+    o = putBe32(out, o, versions[k].toU64())
+  }
+  o
+}

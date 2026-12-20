@@ -1,0 +1,562 @@
+package quic
+
+// HTTP/3 frames (RFC 9114 section 7) and QPACK field sections (RFC 9204) with the static table:
+// the encoder makes no dynamic entry and the decoder advertises a dynamic table of capacity 0
+// (SETTINGS_QPACK_MAX_TABLE_CAPACITY, whose default is 0), so a reference to one is an error.
+
+// ---- prefix integers (RFC 9204 section 4.1.1, RFC 7541 section 5.1) --------------------------
+//
+// Below 2^32 both directions work on one word of up to 6 bytes, little-endian (the first byte
+// lowest), with no branch: src/laws.clvr proves each length class. Longer integers (up to 2^62 -
+// 1, which a decoder must take) go byte by byte.
+
+inline fun prefixMask(n: U64): U64 =
+  ((1u64 << (n & 7u64)) -% 1u64) | ((0u64 -% ((n >> 3) & 1u64)) & 255u64)
+
+// 1 when x is not 0 (x below 2^63)
+inline fun nz(x: U64): U64 = (0u64 -% x) >> 63
+
+// the integer in the bytes of w with an n-bit prefix: value | length << 56, or 0 (more than
+// 5 continuation bytes, or a value of 2^32 or more)
+fun intDecodeWord(w: U64, n: U64): U64 {
+  val mask = prefixMask(n)
+  val b0 = w & mask
+  val b1 = (w >> 8) & 255u64
+  val b2 = (w >> 16) & 255u64
+  val b3 = (w >> 24) & 255u64
+  val b4 = (w >> 32) & 255u64
+  val b5 = (w >> 40) & 255u64
+  // p_k: bytes 1 .. k all continue (their top bit set)
+  val p1 = b1 >> 7
+  val p2 = p1 & (b2 >> 7)
+  val p3 = p2 & (b3 >> 7)
+  val p4 = p3 & (b4 >> 7)
+  val p5 = p4 & (b5 >> 7)
+  val c = (b1 & 127u64) | (((b2 & 127u64) << 7) & (0u64 -% p1)) | (((b3 & 127u64) << 14) & (0u64 -% p2))
+    | (((b4 & 127u64) << 21) & (0u64 -% p3)) | (((b5 & 127u64) << 28) & (0u64 -% p4))
+  val big = mask +% c
+  val len = 2u64 +% p1 +% p2 +% p3 +% p4
+  val small = (b0 -% mask) >> 63
+  val bad = (1u64 -% small) & (p5 | nz(big >> 32))
+  val sm = 0u64 -% small
+  (((b0 | (1u64 << 56)) & sm) | ((big | (len << 56)) & ~sm)) & (bad -% 1u64)
+}
+
+// the bytes of v with an n-bit prefix (the prefix's other bits 0), little-endian (v below 2^32)
+fun intEncodeWord(v: U64, n: U64): U64 {
+  val mask = prefixMask(n)
+  val r = v -% mask
+  val w = mask
+    | (((r & 127u64) | (nz(r >> 7) << 7)) << 8)
+    | ((((r >> 7) & 127u64) | (nz(r >> 14) << 7)) << 16)
+    | ((((r >> 14) & 127u64) | (nz(r >> 21) << 7)) << 24)
+    | ((((r >> 21) & 127u64) | (nz(r >> 28) << 7)) << 32)
+    | (((r >> 28) & 127u64) << 40)
+  // v itself when it is below the mask (v below 2^63)
+  val sm = 0u64 -% ((v -% mask) >> 63)
+  (v & sm) | (w & ~sm)
+}
+
+// the number of bytes of intEncodeWord(v, n)
+fun intLen(v: U64, n: U64): U64 {
+  val r = v -% prefixMask(n)
+  val s = nz(r >> 7) +% nz(r >> 14) +% nz(r >> 21) +% nz(r >> 28)
+  (2u64 +% s) -% ((1u64 +% s) & (0u64 -% (r >> 63)))
+}
+
+const INT32: U64 = 0x1_0000_0000u64
+
+// any integer up to 2^62 - 1, byte by byte: (value, the offset after it), or (E_QPACK, 0)
+private fun readIntSlow(b: &Bytes, p: U64, n: U64): (U64, U64) {
+  if (p >= b.len) { return (E_QPACK, 0u64) }
+  val mask = prefixMask(n)
+  var v = b[p].toU64() & mask
+  if (v < mask) { return (v, p + 1u64) }
+  var i = p + 1u64
+  for (k in 0u64 until 10u64) {
+    if (i >= b.len) { return (E_QPACK, 0u64) }
+    val c = b[i].toU64()
+    val g = c & 127u64
+    val sh = 7u64 *% k
+    // the group's bits past 2^62 must be zero
+    if (g != 0u64) {
+      if (sh > 56u64 || (g << (sh & 63u64)) > PN_MAX) { return (E_QPACK, 0u64) }
+      v = v +% (g << (sh & 63u64))
+      if (v > PN_MAX) { return (E_QPACK, 0u64) }
+    }
+    i = i + 1u64
+    if (c < 128u64) { return (v, i) }
+  }
+  (E_QPACK, 0u64)
+}
+
+// the integer at b[p] with an n-bit prefix: (value, the offset after it), or (E_QPACK, 0)
+inline fun readInt(b: &Bytes, p: U64, n: U64): (U64, U64) {
+  if (p >= b.len) { (E_QPACK, 0u64) } else {
+    val mask = prefixMask(n)
+    val b0 = b[p].toU64() & mask
+    if (b0 < mask) { (b0, p + 1u64) } else { readIntMore(b, p, n) }
+  }
+}
+
+fun readIntMore(b: &Bytes, p: U64, n: U64): (U64, U64) {
+  if (p <= b.len && b.len - p >= 8u64) {
+    val r = intDecodeWord(b.loadLe64(p), n)
+    if (r != 0u64) { return (r & 0xFF_FFFF_FFFF_FFFFu64, p +% (r >> 56)) }
+  }
+  readIntSlow(b, p, n)
+}
+
+// writes v (below 2^32) with an n-bit prefix and the first byte's other bits `first` at
+// out[o]: the new end, or an error
+fun writeInt(out: &mut Bytes, o: U64, v: U64, n: U64, first: U64): U64 {
+  if (isErr(o)) { return o }
+  val mask = prefixMask(n)
+  if (v < mask) {
+    if (o >= out.len) { return E_SPACE }
+    out[o] = (first | v).truncU8()
+    return o + 1u64
+  }
+  if (v >= INT32) { return E_RANGE }
+  val w = intEncodeWord(v, n) | first
+  val len = intLen(v, n)
+  if (o <= out.len && out.len - o >= 8u64) {
+    out.storeLe64(o, w)
+    return o +% len
+  }
+  if (o > out.len || out.len - o < len) { return E_SPACE }
+  for (k in 0u64 until len) {
+    if (o + k < out.len) { out[o + k] = (w >> ((8u64 *% k) & 63u64)).truncU8() }
+  }
+  o +% len
+}
+
+// ---- the static table --------------------------------------------------------------------------
+
+// n bytes of QS_DATA (n is at most 64) at out[o]: the end, or E_SPACE. Where there is room,
+// whole 16-byte pieces (the bytes past n are written over later, or are past the result).
+private inline fun putStatic(out: &mut Bytes, o: U64, from: U64, n: U64): U64 {
+  if (o <= out.len && out.len - o >= 64u64 && from <= 1344u64) {
+    Vec<U8, 16>.loadLe(QS_DATA, from).storeLe(out, o)
+    if (n > 16u64) {
+      Vec<U8, 16>.loadLe(QS_DATA, from + 16u64).storeLe(out, o + 16u64)
+      if (n > 32u64) {
+        Vec<U8, 16>.loadLe(QS_DATA, from + 32u64).storeLe(out, o + 32u64)
+        Vec<U8, 16>.loadLe(QS_DATA, from + 48u64).storeLe(out, o + 48u64)
+      }
+    }
+    o +% n
+  } else { putStaticSlow(out, o, from, n) }
+}
+
+fun putStaticSlow(out: &mut Bytes, o: U64, from: U64, n: U64): U64 {
+  if (o > out.len || n > out.len - o) { return E_SPACE }
+  if (from > QS_DATA.len || n > QS_DATA.len - from) { return E_QPACK }
+  out.sub(o, n).copyFrom(QS_DATA.sub(from, n))
+  o + n
+}
+
+inline fun ld8(b: &Bytes, i: U64): U64 = if (i <= b.len && b.len - i >= 8u64) { b.loadLe64(i) } else { 0u64 }
+
+// src[i .. i + n) is QS_DATA[from .. from + m)
+private fun eqStatic(src: &Bytes, i: U64, n: U64, from: U64, m: U64): Bool {
+  if (n != m || i > src.len || n > src.len - i || from > QS_DATA.len || n > QS_DATA.len - from) { return false }
+  if (n < 8u64) {
+    for (k in 0u64 until n) { if (src[i + k] != QS_DATA[from + k]) { return false } }
+    return true
+  }
+  var k = 0u64
+  for (r in 0u64 until n / 8u64) {
+    if (ld8(src, i +% k) != ld8(QS_DATA, from +% k)) { return false }
+    k = k +% 8u64
+  }
+  ld8(src, i +% (n - 8u64)) == ld8(QS_DATA, from +% (n - 8u64))
+}
+
+// The static entry for a field: (index, 1: name and value match, 0: the name only), or (255, 0)
+fun staticFind(src: &Bytes, no: U64, nl: U64, vo: U64, vl: U64): (U64, U64) {
+  if (nl < 3u64 || no > src.len || nl > src.len - no) { return (255u64, 0u64) }
+  val x = nl.truncU32() *% QS_K0 +% src[no].toU32() *% QS_K1 +% src[no + nl - 1u64].toU32() *% QS_K2
+    +% src[no + nl - 3u64].toU32() *% QS_K3
+  val first = QS_SLOT[(x >> 24).toU64() & 255u64].toU64()
+  if (first >= 99u64) { return (255u64, 0u64) }
+  if (!eqStatic(src, no, nl, QS_NOFF[first].toU64(), QS_NLEN[first].toU64())) { return (255u64, 0u64) }
+  var i = first
+  for (k in 0u64 until 16u64) {
+    if (i >= 99u64) { break }
+    val n = QS_VLEN[i].toU64()
+    if (n == vl && eqStatic(src, vo, vl, QS_VOFF[i].toU64(), n)) { return (i, 1u64) }
+    i = QS_NEXT[i].toU64()
+  }
+  (first, 0u64)
+}
+
+// ---- field checks (RFC 9114 sections 4.2, 4.3; RFC 9110 section 5) -------------------------------
+
+// tchar less the capitals, as a bit set over the bytes 0 .. 127
+const NAME_BITS_LO: U64 = 0x03FF_6CFA_0000_0000u64
+const NAME_BITS_HI: U64 = 0x57FF_FFFF_C000_0000u64
+inline fun nameByte(c: U64): Bool =
+  if (c < 64u64) { ((NAME_BITS_LO >> (c & 63u64)) & 1u64) != 0u64 }
+  else if (c < 128u64) { ((NAME_BITS_HI >> (c & 63u64)) & 1u64) != 0u64 } else { false }
+
+// connection-specific fields, by length, as little-endian words of their first 8 bytes and the
+// rest: connection, keep-alive, proxy-connection, transfer-encoding, upgrade
+private fun connectionSpecific(b: &Bytes, o: U64, n: U64): Bool {
+  val w = ld8(b, o)
+  val z = if (n >= 8u64) { ld8(b, o +% (n -% 8u64)) } else { 0u64 }
+  if (n == 10u64) {
+    return (w == 0x697463656e6e6f63u64 && z == 0x6e6f697463656e6eu64) || (w == 0x696c612d7065656bu64 && z == 0x6576696c612d7065u64)
+  }
+  if (n == 16u64) { return w == 0x6f632d79786f7270u64 && z == 0x6e6f697463656e6eu64 }
+  if (n == 17u64) { return w == 0x726566736e617274u64 && z == 0x676e69646f636e65u64 && byteAt(b, o +% 8u64) == 45u64 }
+  if (n == 7u64) {
+    return o <= b.len && b.len - o >= 7u64 && b.loadLe32(o) == 0x72677075u32 && byteAt(b, o +% 4u64) == 97u64
+      && byteAt(b, o +% 5u64) == 100u64 && byteAt(b, o +% 6u64) == 101u64
+  }
+  false
+}
+
+// Is (b[no ..], b[vo ..]) a field HTTP/3 allows? A name of lowercase tokens (after one ':' for a
+// pseudo-header), a value with no NUL, CR or LF and no blank at either end, no
+// connection-specific field, `te` only as "trailers".
+fun fieldOk(b: &Bytes, no: U64, nl: U64, vo: U64, vl: U64): Bool {
+  if (nl == 0u64 || no > b.len || nl > b.len - no || vo > b.len || vl > b.len - vo) { return false }
+  val start = if (b[no] == 58u8) { 1u64 } else { 0u64 }
+  if (start == nl) { return false }
+  for (k in start until nl) { if (!nameByte(b[no + k].toU64())) { return false } }
+  if (vl != 0u64) {
+    val a = b[vo].toU64()
+    val z = b[vo + vl - 1u64].toU64()
+    if (a == 32u64 || a == 9u64 || z == 32u64 || z == 9u64) { return false }
+  }
+  for (k in 0u64 until vl) {
+    val c = b[vo + k].toU64()
+    if (c == 0u64 || c == 10u64 || c == 13u64) { return false }
+  }
+  if (connectionSpecific(b, no, nl)) { return false }
+  if (nl == 2u64 && b[no] == 116u8 && b[no + 1u64] == 101u8) {
+    return vl == 8u64 && ld8(b, vo) == 0x7372656c69617274u64
+  }
+  true
+}
+
+// ---- the decoder ---------------------------------------------------------------------------------
+//
+// A decoded field is 4 words of 32 bits: name offset, name length, value offset, value length
+// (offsets into `out`); bit 31 of the name length marks a field that must stay literal (N).
+
+const NEVER: U64 = 0x8000_0000u64
+const DEC_VALIDATE: U64 = 1u64
+
+// n bytes of b at p to out[o]: the end, or an error
+private inline fun copyLit(out: &mut Bytes, o: U64, b: &Bytes, p: U64, n: U64): U64 {
+  if (p > b.len || n > b.len - p) { E_QPACK }
+  else if (o > out.len || n > out.len - o) { E_SPACE }
+  else if (n <= 32u64 && b.len - p >= 32u64 && out.len - o >= 32u64) {
+    Vec<U8, 16>.loadLe(b, p).storeLe(out, o)
+    Vec<U8, 16>.loadLe(b, p + 16u64).storeLe(out, o + 16u64)
+    o +% n
+  } else {
+    out.sub(o, n).copyFrom(b.sub(p, n))
+    o +% n
+  }
+}
+
+// the string at b[p] whose first byte has an n-bit length prefix and the Huffman flag `h`:
+// (the offset after it, the end in out), or (error, 0)
+private fun readString(b: &Bytes, p: U64, n: U64, h: U64, out: &mut Bytes, o: U64): (U64, U64) {
+  val huff = (byteAt(b, p) & h) != 0u64
+  val (len, q) = readInt(b, p, n)
+  if (isErr(len)) { return (len, 0u64) }
+  if (q > b.len || len > b.len - q) { return (E_QPACK, 0u64) }
+  val e = if (huff) { huffDecode(b, q, len, out, o) } else { copyLit(out, o, b, q, len) }
+  if (isErr(e)) { return (e, 0u64) }
+  (q +% len, e)
+}
+
+// Decodes a field section: names and values into out, 4 words per field into fields. Returns
+// the number of fields, or an error. flags: DEC_VALIDATE checks every field (E_QPACK_FIELD).
+// used[0]: the bytes of out used, used[1]: the section's size (RFC 9114 section 4.2.2).
+fun qpackDecode(b: &Bytes, out: &mut Bytes, fields: &mut Slice<U32>, flags: U64, used: &mut Array<U64, 2>): U64 {
+  used.fill(0u64)
+  if (b.len > 0x1000_0000u64 || out.len > 0x1000_0000u64) { return E_ARG }
+  // the prefix (section 4.5.1): Required Insert Count, then the sign and Delta Base
+  val (ric, p0) = readInt(b, 0u64, 8u64)
+  if (isErr(ric)) { return ric }
+  if (ric != 0u64) { return E_QPACK_DYNAMIC }
+  val (_, p1) = readInt(b, p0, 7u64)
+  if (p1 == 0u64) { return E_QPACK }
+  // a negative Base is an error when nothing was inserted (section 4.5.1.2)
+  if ((byteAt(b, p0) & 0x80u64) != 0u64) { return E_QPACK }
+  var p = p1
+  var o = 0u64
+  var nf = 0u64
+  // every field line takes a byte or more
+  for (round in 0u64 until b.len) {
+    if (p >= b.len) { break }
+    val c = b[p].toU64()
+    val start = o
+    var nl = 0u64
+    var never = 0u64
+    if (c >= 0x80u64) {
+      // indexed (1 T index6)
+      if ((c & 0x40u64) == 0u64) { return E_QPACK_DYNAMIC }
+      val (i, q) = readInt(b, p, 6u64)
+      if (isErr(i)) { return i }
+      if (i >= 99u64) { return E_QPACK }
+      p = q
+      nl = QS_NLEN[i].toU64()
+      o = putStatic(out, o, QS_NOFF[i].toU64(), nl)
+      if (isErr(o)) { return o }
+      o = putStatic(out, o, QS_VOFF[i].toU64(), QS_VLEN[i].toU64())
+      if (isErr(o)) { return o }
+    } else {
+      if (c >= 0x40u64) {
+        // a name reference (01 N T index4)
+        if ((c & 0x10u64) == 0u64) { return E_QPACK_DYNAMIC }
+        if ((c & 0x20u64) != 0u64) { never = NEVER }
+        val (i, q) = readInt(b, p, 4u64)
+        if (isErr(i)) { return i }
+        if (i >= 99u64) { return E_QPACK }
+        p = q
+        nl = QS_NLEN[i].toU64()
+        o = putStatic(out, o, QS_NOFF[i].toU64(), nl)
+        if (isErr(o)) { return o }
+      } else if (c >= 0x20u64) {
+        // a literal name (001 N H len3)
+        if ((c & 0x10u64) != 0u64) { never = NEVER }
+        val (q, e) = readString(b, p, 3u64, 8u64, out, o)
+        if (isErr(q)) { return q }
+        p = q
+        nl = e -% o
+        o = e
+      } else { return E_QPACK_DYNAMIC }        // post-base references
+      val (q, e) = readString(b, p, 7u64, 0x80u64, out, o)
+      if (isErr(q)) { return q }
+      p = q
+      o = e
+    }
+    val vo = start +% nl
+    val vl = o -% vo
+    if ((flags & DEC_VALIDATE) != 0u64 && !fieldOk(out, start, nl, vo, vl)) { return E_QPACK_FIELD }
+    val f = 4u64 *% nf
+    if (f > fields.len || fields.len - f < 4u64) { return E_SPACE }
+    fields[f] = start.truncU32()
+    fields[f + 1u64] = (nl | never).truncU32()
+    fields[f + 2u64] = vo.truncU32()
+    fields[f + 3u64] = vl.truncU32()
+    nf = nf +% 1u64
+  }
+  used[0] = o
+  used[1] = o +% 32u64 *% nf
+  nf
+}
+
+// ---- the encoder -----------------------------------------------------------------------------------
+
+// the string src[i .. i + n) with an n-bit length prefix, Huffman-coded unless that is longer
+private fun writeString(out: &mut Bytes, o: U64, src: &Bytes, i: U64, n: U64, prefix: U64, first: U64): U64 {
+  if (isErr(o)) { return o }
+  val mask = prefixMask(prefix)
+  if (n < mask && o < out.len) {
+    // the length takes the first byte: code the string after it, and see
+    val e = huffEncode(src, i, n, out, o + 1u64)
+    if (!isErr(e) && e -% o -% 1u64 <= n) {
+      out[o] = (first | (1u64 << (prefix & 7u64)) | ((e -% o -% 1u64) & mask)).truncU8()
+      return e
+    }
+  }
+  val h = huffLen(src, i, n)
+  if (h <= n) {
+    val q = writeInt(out, o, h, prefix, first | (1u64 << (prefix & 7u64)))
+    if (isErr(q)) { return q }
+    return huffEncode(src, i, n, out, q)
+  }
+  val q = writeInt(out, o, n, prefix, first)
+  if (isErr(q)) { return q }
+  if (i > src.len || n > src.len - i) { return E_ARG }
+  putBytes(out, q, src.sub(i, n))
+}
+
+// Encodes n fields (4 words each, as qpackDecode's; names in lowercase; bit 31 of the name
+// length sends the field as never to be indexed) as a field section: its length, or an error.
+fun qpackEncode(out: &mut Bytes, src: &Bytes, fields: &Slice<U32>, n: U64): U64 {
+  if (src.len > 0x1000_0000u64) { return E_ARG }
+  if (out.len < 2u64) { return E_SPACE }
+  out[0] = 0u8
+  out[1] = 0u8
+  var o = 2u64
+  for (k in 0u64 until n) {
+    val f = 4u64 *% k
+    if (f > fields.len || fields.len - f < 4u64) { return E_ARG }
+    val no = fields[f].toU64()
+    val w = fields[f + 1u64].toU64()
+    val nl = w & 0x7FFF_FFFFu64
+    val never = w >> 31
+    val vo = fields[f + 2u64].toU64()
+    val vl = fields[f + 3u64].toU64()
+    if (no > src.len || nl > src.len - no || vo > src.len || vl > src.len - vo) { return E_ARG }
+    val (i, whole) = staticFind(src, no, nl, vo, vl)
+    if (whole == 1u64 && never == 0u64) {
+      o = writeInt(out, o, i, 6u64, 0xC0u64)
+    } else if (i < 99u64) {
+      val q = writeInt(out, o, i, 4u64, 0x50u64 | (never << 5))
+      o = writeString(out, q, src, vo, vl, 7u64, 0u64)
+    } else {
+      val q = writeString(out, o, src, no, nl, 3u64, 0x20u64 | (never << 4))
+      o = writeString(out, q, src, vo, vl, 7u64, 0u64)
+    }
+    if (isErr(o)) { return o }
+  }
+  o
+}
+
+// ---- HTTP/3 frames ------------------------------------------------------------------------------------
+
+const H3_DATA: U64 = 0u64
+const H3_HEADERS: U64 = 1u64
+const H3_CANCEL_PUSH: U64 = 3u64
+const H3_SETTINGS: U64 = 4u64
+const H3_PUSH_PROMISE: U64 = 5u64
+const H3_GOAWAY: U64 = 7u64
+const H3_MAX_PUSH_ID: U64 = 13u64
+
+// streams: 0 request, 1 push, 2 control (its first frame is still to come), 3 control
+const H3S_REQUEST: U64 = 0u64
+const H3S_PUSH: U64 = 1u64
+const H3S_CONTROL_START: U64 = 2u64
+const H3S_CONTROL: U64 = 3u64
+
+// the frame types of HTTP/2 that HTTP/3 reserves (section 7.2.8)
+inline fun h3Reserved(ty: U64): Bool = ty == 2u64 || ty == 6u64 || ty == 8u64 || ty == 9u64
+
+// May a frame of type ty come on this kind of stream (section 7.2, table 1)? Unknown types may
+// come anywhere but first on the control stream (section 6.2.1).
+fun h3Allowed(ty: U64, stream: U64): Bool =
+  if (h3Reserved(ty) || stream > H3S_CONTROL) { false }
+  else if (stream == H3S_CONTROL_START) { ty == H3_SETTINGS }
+  else if (ty == H3_DATA || ty == H3_HEADERS) { stream != H3S_CONTROL }
+  else if (ty == H3_PUSH_PROMISE) { stream == H3S_REQUEST }
+  else if (ty == H3_SETTINGS) { false }
+  else if (ty == H3_CANCEL_PUSH || ty == H3_GOAWAY || ty == H3_MAX_PUSH_ID) { stream == H3S_CONTROL }
+  else { true }
+
+// SETTINGS identifiers reserved from HTTP/2 (section 7.2.4.1)
+inline fun h3SettingReserved(id: U64): Bool = id >= 2u64 && id <= 5u64
+
+// The settings in b[i .. e): pairs (identifier, value) into out; how many, or an error.
+private fun h3Settings(b: &Bytes, i0: U64, e: U64, out: &mut Slice<U64>): U64 {
+  if (e > b.len || i0 > e) { return E_ARG }
+  var i = i0
+  var n = 0u64
+  for (round in 0u64 until b.len) {
+    if (i >= e) { break }
+    val (id, j) = viRead(b, i)
+    if (isErr(id) || j >= e) { return E_H3_FRAME }
+    val (v, q) = viRead(b, j)
+    if (isErr(v) || q > e) { return E_H3_FRAME }
+    if (h3SettingReserved(id)) { return E_H3_SETTINGS }
+    val w = 2u64 *% n
+    if (w >= out.len || out.len - w < 2u64) { return E_SPACE }
+    // an identifier may come once
+    for (k in 0u64 until n) {
+      val x = 2u64 *% k
+      if (x < out.len && out[x] == id) { return E_H3_SETTINGS }
+    }
+    out[w] = id
+    out[w + 1u64] = v
+    n = n +% 1u64
+    i = q
+  }
+  n
+}
+
+// The frame at b[i], on a stream of the given kind. rec: type, payload offset, payload length,
+// then the identifier of CANCEL_PUSH, GOAWAY, MAX_PUSH_ID or PUSH_PROMISE, the number of
+// settings (pairs in `settings`), and PUSH_PROMISE's field section (offset, length). Returns
+// the offset after the frame, or an error; E_TRUNCATED: more bytes are needed (rec[0 .. 3) are
+// set once the frame's header is there, so DATA need not be buffered: rec[2] != 0).
+fun h3Decode(b: &Bytes, i: U64, stream: U64, rec: &mut Array<U64, 8>, settings: &mut Slice<U64>): U64 {
+  rec.fill(0u64)
+  if (i > b.len) { return E_ARG }
+  val (ty, j) = viRead(b, i)
+  if (isErr(ty)) { return E_TRUNCATED }
+  if (!h3Allowed(ty, stream)) {
+    // a control stream that does not begin with SETTINGS is H3_MISSING_SETTINGS; both end the connection
+    return E_H3_UNEXPECTED
+  }
+  val (len, p) = viRead(b, j)
+  if (isErr(len)) { return E_TRUNCATED }
+  rec[0] = ty
+  rec[1] = p
+  rec[2] = len
+  if (p > b.len || len > b.len - p) { return E_TRUNCATED }
+  val e = p + len
+  if (ty == H3_SETTINGS) {
+    val n = h3Settings(b, p, e, settings)
+    if (isErr(n)) { return n }
+    rec[4] = n
+  } else if (ty == H3_CANCEL_PUSH || ty == H3_GOAWAY || ty == H3_MAX_PUSH_ID || ty == H3_PUSH_PROMISE) {
+    val (id, q) = viRead(b, p)
+    if (isErr(id) || q > e) { return E_H3_FRAME }
+    rec[3] = id
+    if (ty == H3_PUSH_PROMISE) {
+      rec[5] = q
+      rec[6] = e -% q
+    } else if (q != e) { return E_H3_FRAME }
+  }
+  e
+}
+
+// a frame header: type and length, at out[o]
+fun h3Header(out: &mut Bytes, o: U64, ty: U64, len: U64): U64 {
+  if (isErr(o)) { return o }
+  val p = viWrite(out, o, ty)
+  if (isErr(p)) { return p }
+  viWrite(out, p, len)
+}
+
+// CANCEL_PUSH, GOAWAY or MAX_PUSH_ID
+fun h3IdFrame(out: &mut Bytes, o: U64, ty: U64, id: U64): U64 {
+  if (ty != H3_CANCEL_PUSH && ty != H3_GOAWAY && ty != H3_MAX_PUSH_ID) { return E_ARG }
+  val p = h3Header(out, o, ty, viLen(id))
+  if (isErr(p)) { return p }
+  viWrite(out, p, id)
+}
+
+// SETTINGS of n pairs (identifier, value)
+fun h3SettingsFrame(out: &mut Bytes, o: U64, pairs: &Slice<U64>, n: U64): U64 {
+  if (n > pairs.len / 2u64) { return E_ARG }
+  var len = 0u64
+  for (k in 0u64 until 2u64 *% n) {
+    if (k < pairs.len) {
+      val l = viLen(pairs[k])
+      if (l == 0u64) { return E_RANGE }
+      if (k % 2u64 == 0u64 && h3SettingReserved(pairs[k])) { return E_ARG }
+      len = len +% l
+    }
+  }
+  val q = viWriteN(out, o, H3_SETTINGS, 1u64)
+  var p = viWriteN(out, q, len, viLen(len))
+  for (k in 0u64 until 2u64 *% n) {
+    if (isErr(p)) { return p }
+    if (k < pairs.len) { p = viWriteN(out, p, pairs[k], viLen(pairs[k])) }
+  }
+  p
+}
+
+// HEADERS with the field section of n fields: the length written from out[o], or an error.
+// The length field takes 2 bytes; a section of 2^14 bytes or more is E_SPACE (send it with
+// qpackEncode and h3Header).
+fun h3Headers(out: &mut Bytes, o: U64, src: &Bytes, fields: &Slice<U32>, n: U64): U64 {
+  if (o > out.len || out.len - o < 5u64) { return E_SPACE }
+  val at = o + 3u64
+  val e = qpackEncode(out.sub(at, out.len - at), src, fields, n)
+  if (isErr(e)) { return e }
+  if (e >= 16384u64) { return E_SPACE }
+  out[o] = 1u8
+  val r = viWriteN(out, o + 1u64, e, 2u64)
+  if (isErr(r)) { return r }
+  at +% e
+}
