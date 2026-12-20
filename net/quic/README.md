@@ -7,7 +7,7 @@ HTTP/3 frames and static or dynamic header compression. One C file with a plain 
 - **Cannot trap.** All 70 exports are `@noabort(strict)`: the compiler checks, on every build, that no
   Clever input makes them trap or allocate. `dist/clever_quic.c` has no trap or abort
   call and no heap call; `dist/clever_quic.wasm` has 0 `unreachable` and 0 imports. No `unsafe`.
-- **152 laws proven** by Clever's kernel: varints are a bijection, packet numbers reconstruct through
+- **155 laws proven** by Clever's kernel: varints are a bijection, packet numbers reconstruct through
   every wraparound, header protection undoes itself, nonces never repeat, ACK ranges never underflow,
   QPACK integers round-trip, and more. [docs/DESIGN.md](docs/DESIGN.md) says what they do not cover.
 - **Secrets are typed.** Keys, keystreams and tags are `Secret<..>`, kept out of branches and indexes
@@ -42,7 +42,8 @@ ABIs have the same argument order. See [the generated header](dist/clever_quic.h
    MAX_STREAM_DATA bidi local, bidi remote and uni, then MAX_STREAMS bidi and uni.
    Each stream window can be at most 4,096 bytes. Each of the four stream classes has eight slots.
    A server choosing a new local CID calls `quic_conn_original_dcid` with the client's first
-   destination CID. The client learns the server's source CID from its first authenticated Initial.
+   destination CID. A client must initialize with at least eight bytes of original destination CID.
+   It learns the server's source CID from the first authenticated, token-free server Initial.
 2. Use `quic_tp_encode` for the six limits, then `quic_tp_append` for CID parameters and other
    raw values. Pass this block to TLS. `quic_tp_next` reads a single TLV into ID, offset, length.
    `quic_tp_decode` checks the block (up to 64 parameters, no duplicate IDs) and returns the six
@@ -64,6 +65,9 @@ ABIs have the same argument order. See [the generated header](dist/clever_quic.h
    Supply positive monotonic times in nanoseconds below 2^62. Arm the host timer at the absolute
    `quic_conn_timer` deadline (zero disables it). On expiry call `quic_conn_timeout` and poll
    again, starting with the returned level. The host handles pacing and anti-amplification.
+   Reserve the datagram budget before polling, including 1,200 bytes for a PATH_RESPONSE.
+   Send it on the same path that delivered the challenge. The scheduler ignores ACK_ECN
+   counters because it does not mark packets or validate feedback.
 5. `quic_conn_open` returns the next local stream ID (uni flag 0 or 1).
    `quic_conn_status` writes the close code and four next stream ordinals by ID modulo four.
    `quic_conn_stream_info` reports TX and RX offsets, final size plus one, reset and stop codes
@@ -72,13 +76,15 @@ ABIs have the same argument order. See [the generated header](dist/clever_quic.h
    write. Zero means blocked for nonempty input. An empty FIN succeeds with zero. E_SPACE
    indicates exhausted slots. Poll sends and process ACKs before retrying.
    `quic_conn_read` returns ordered bytes and writes a status (0 open, 1 EOF, 2 reset),
-   the reset code and the peer's STOP_SENDING code plus one. Reading returns credit.
+   the reset code and the peer's STOP_SENDING code plus one. Reading queues credit.
+   Receive limits increase only when the matching MAX frame is sent.
    Consume terminal indications even for empty streams to release slots.
    `quic_conn_stop` asks the peer to reset. `quic_conn_reset` abandons the send half.
 6. Call `quic_conn_close` and poll the desired level for a transport CONNECTION_CLOSE.
    `quic_conn_status` returns 0 open, 1 close queued, 2 close sent or 3 peer closed.
-   The host manages close retransmission policy and draining time. Erase keys and application
-   buffers when finished.
+   For a local protocol error, the status code is the transport error sent on the wire.
+   The receive call separately returns an ABI error. The host manages close retransmission
+   policy and draining time. Erase keys and application buffers when finished.
 
 ### HTTP/3 and QPACK
 
@@ -103,15 +109,24 @@ It chooses relative or post-base references, falling back to name-only reference
 values or never-indexed fields. Prepend a HEADERS frame header with `quic_h3_header`.
 `quic_qpack_dyn_decode` writes the same fields as the static decoder plus Required Insert Count
 in used[2]. Acknowledge a successful section with nonzero count. Error byte 0x17 means blocked.
-Retain the compressed section and retry after insertion, or wait for feedback on the encoder.
+With a zero blocked-stream limit the decoder rejects a future count as a decompression failure.
+For a positive limit the decoder has no stream ID. The host must track the set of stream IDs
+with blocked sections. If adding a new ID would exceed SETTINGS_QPACK_BLOCKED_STREAMS,
+close with QPACK_DECOMPRESSION_FAILED (0x200). Otherwise retain the section and retry
+after insertion. Remove the ID once no section on that stream remains blocked or on cancellation.
+For the control stream's first frame, decoder error byte 0x18 maps to H3_MISSING_SETTINGS.
+Duplicate SETTINGS identifiers produce error byte 0x12 on encode and decode.
 The host owns HTTP/3 stream types, control stream sequencing, blocked-section storage, field
 semantics and message lifecycle. See `http3()` in the test client for a request over real streams.
 
 ### Limits
 
-This is a bounded single-path profile. It has 48 pending reliable frames, 64 recovery slots per
-space, 32 ACK ranges on transmit and 64 on receive. It emits one frame per packet plus any Initial
-padding. Each CRYPTO level and stream has a 4,096-byte receive window. Drain it promptly.
+This single-path profile has 48 shared reliable frame slots, a dedicated HANDSHAKE_DONE
+slot and 64 recovery slots per space. It sends up to 32 ACK ranges and validates every
+incoming range, retaining the largest and those covering tracked packets. It queues up to
+128 PATH_RESPONSE values and drops excess challenges. It emits one frame per packet
+plus padding for Initial packets and path responses. Each CRYPTO level and stream has a
+4,096-byte receive window. Drain it promptly.
 Slots retire in ordinal order within a class. Dynamic QPACK tracks 32 outstanding sections
 and may conservatively refuse an insertion or a blocked section. The host supplies TLS 1.3,
 certificate validation, timers, address validation, socket I/O and connection routing. There is

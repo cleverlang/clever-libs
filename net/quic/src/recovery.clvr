@@ -8,12 +8,12 @@ package quic
 // every value that multiplies is bounded where it is stored, so nothing wraps.
 //
 //   [0, 64)     the header (R_*); the three packet number spaces' words at 24, 32, 40
-//   [64, 256)   the Initial space's sent packets: 64 slots of 3 words, a ring by packet number
+//   [64, 256)   the Initial space's sent packets: 64 slots of 3 words, a ring in send order
 //   [256, 448)  the Handshake space's
 //   [448, ..)   the application space's: cap slots
 //
-// A slot is (packet number + 1, or 0 when free; time sent; bytes | flags << 32). A space tracks
-// the numbers [lo, hi): hi - lo is at most its slots.
+// A slot is (packet number + 1, or 0 when free; time sent; bytes | flags << 32). Ring cursors
+// [RS_LO, RS_TAIL) advance only for tracked packets. RS_HI includes untracked ACKs.
 
 const R_MAGIC: U64 = 0
 const R_CAP: U64 = 1
@@ -49,6 +49,8 @@ const RS_LO: U64 = 3
 const RS_HI: U64 = 4
 const RS_ELICITING: U64 = 5     // ack-eliciting packets in flight
 const RS_CE: U64 = 6            // the peer's ECN-CE count
+const RS_TAIL: U64 = 7
+const ACK_MARK: U64 = 0x8000_0000_0000_0000u64 // temporary during recAck
 
 const RF_SERVER: U64 = 1u64
 const RF_CONFIRMED: U64 = 2u64
@@ -110,10 +112,9 @@ inline fun get(st: &Slice<U64>, i: U64): U64 = if (i < st.len) { st[i] } else { 
 inline fun put(st: &mut Slice<U64>, i: U64, v: U64) { if (i < st.len) { st[i] = v } }
 
 inline fun spaceAt(s: U64): U64 = 24u64 +% 8u64 *% s
-private inline fun slotBase(s: U64): U64 = if (s == 2u64) { SLOT0 } else { 64u64 +% 192u64 *% s }
+inline fun slotBase(s: U64): U64 = if (s == 2u64) { SLOT0 } else { 64u64 +% 192u64 *% s }
 private inline fun slotCount(st: &Slice<U64>, s: U64): U64 = if (s == 2u64) { get(st, R_CAP) } else { 64u64 }
-// where packet pn's slot is
-private inline fun slotOf(base: U64, count: U64, pn: U64): U64 = base +% 3u64 *% (pn & (count -% 1u64))
+inline fun slotOf(base: U64, count: U64, index: U64): U64 = base +% 3u64 *% (index & (count -% 1u64))
 
 fun recInit(st: &mut Slice<U64>, cap: U64, mds: U64, cc: U64, maxAckDelay: U64, server: U64): U64 {
   val n = recSize(cap)
@@ -265,25 +266,15 @@ fun recSent(st: &mut Slice<U64>, s: U64, pn: U64, n: U64, flags: U64, now: U64):
   if (s > 2u64 || pn > PN_MAX || n > 65535u64 || flags > 3u64 || now == 0u64 || now > TIME_MAX) { return E_ARG }
   val sp = spaceAt(s)
   val hi = get(st, sp +% RS_HI)
-  var lo = get(st, sp +% RS_LO)
   if (pn < hi) { return E_ARG }
-  if (lo == hi) {
-    lo = pn
-    put(st, sp +% RS_LO, pn)
-  }
+  val tail = get(st, sp +% RS_TAIL)
   val count = slotCount(st, s)
-  if (pn -% lo >= count) { return E_SPACE }
-  val at = slotOf(slotBase(s), count, pn)
+  if (tail -% get(st, sp +% RS_LO) >= count) { return E_SPACE }
+  val at = slotOf(slotBase(s), count, tail)
   put(st, at, pn +% 1u64)
   put(st, at +% 1u64, now)
   put(st, at +% 2u64, n | (flags << 32))
-  // numbers skipped between hi and pn have no packet: their slots may hold an old one
-  if (pn != hi) {
-    for (k in 0u64 until pn -% maxU(hi, lo)) {
-      val q = slotOf(slotBase(s), count, maxU(hi, lo) +% k)
-      put(st, q, 0u64)
-    }
-  }
+  put(st, sp +% RS_TAIL, tail +% 1u64)
   put(st, sp +% RS_HI, pn +% 1u64)
   if ((flags & SF_INFLIGHT) != 0u64) {
     if ((flags & SF_ELICITING) != 0u64) {
@@ -313,10 +304,10 @@ private fun trim(st: &mut Slice<U64>, s: U64) {
   val sp = spaceAt(s)
   val base = slotBase(s)
   val count = slotCount(st, s)
-  val hi = get(st, sp +% RS_HI)
+  val hi = get(st, sp +% RS_TAIL)
   var lo = get(st, sp +% RS_LO)
   for (k in 0u64 until count) {
-    if (lo >= hi || get(st, slotOf(base, count, lo)) == lo +% 1u64) { break }
+    if (lo >= hi || get(st, slotOf(base, count, lo)) != 0u64) { break }
     lo = lo +% 1u64
   }
   if (lo <= hi) { put(st, sp +% RS_LO, lo) }
@@ -335,9 +326,8 @@ private fun detectLost(st: &mut Slice<U64>, s: U64, now: U64, lost: &mut Slice<U
   put(st, sp +% RS_LOSS, 0u64)
   if (largest == NO_PN) { return 0u64 }
   val delay = lossDelay(st[R_LATEST], st[R_SRTT])
-  val hi = get(st, sp +% RS_HI)
+  val hi = get(st, sp +% RS_TAIL)
   val lo = get(st, sp +% RS_LO)
-  val end = if (largest < hi) { largest +% 1u64 } else { hi }
   var lossTime = 0u64
   var n = 0u64
   var lastSent = 0u64
@@ -346,11 +336,12 @@ private fun detectLost(st: &mut Slice<U64>, s: U64, now: U64, lost: &mut Slice<U
   var runNext = 0u64
   var runFirst = 0u64
   var span = 0u64
-  var pn = lo
   for (k in 0u64 until count) {
-    if (pn >= end) { break }
-    val at = slotOf(base, count, pn)
-    if (get(st, at) == pn +% 1u64) {
+    if (lo +% k >= hi) { break }
+    val at = slotOf(base, count, lo +% k)
+    val pn = get(st, at) -% 1u64
+    // Free and temporarily acknowledged slots also compare above largest.
+    if (pn <= largest) {
       val sent = get(st, at +% 1u64)
       if (isLost(pn, sent, largest, now, delay)) {
         val w = get(st, at +% 2u64)
@@ -368,11 +359,10 @@ private fun detectLost(st: &mut Slice<U64>, s: U64, now: U64, lost: &mut Slice<U
           }
         }
       } else {
-        val due = sent +% delay
+        val due = timeAdd(sent, delay)
         if (lossTime == 0u64 || due < lossTime) { lossTime = due }
       }
     }
-    pn = pn +% 1u64
   }
   put(st, sp +% RS_LOSS, lossTime)
   if (n == 0u64) { return 0u64 }
@@ -400,43 +390,54 @@ fun recAck(st: &mut Slice<U64>, s: U64, ranges: &Slice<U64>, ri: U64, n: U64, de
   val w0 = 2u64 *% ri
   if (w0 >= ranges.len || (ranges.len - w0) / 2u64 < n) { return E_ARG }
   val sp = spaceAt(s)
-  val hi = get(st, sp +% RS_HI)
+  val hi = get(st, sp +% RS_TAIL)
   val lo = get(st, sp +% RS_LO)
   val count = slotCount(st, s)
   if (hi < lo || hi -% lo > count) { return E_STATE }
   if (acked.len < hi -% lo || lost.len < hi -% lo) { return E_SPACE }
   val top = get(ranges, w0 +% 1u64)
   // an acknowledgment of a packet never sent (RFC 9000 section 13.1)
-  if (top >= hi) { return E_PROTOCOL }
+  if (top >= get(st, sp +% RS_HI)) { return E_PROTOCOL }
+  var prev = NO_PN
+  for (k in 0u64 until n) {
+    val w = w0 +% 2u64 *% k
+    val a = get(ranges, w)
+    val b = get(ranges, w +% 1u64)
+    if (a > b || b >= prev || prev -% b < 2u64) { return E_ARG }
+    prev = a
+  }
   val was = get(st, sp +% RS_LARGEST)
   if (was == NO_PN || top > was) { put(st, sp +% RS_LARGEST, top) }
   val base = slotBase(s)
   var na = 0u64
   var eliciting = false
   var topSent = 0u64
+  // Merge descending ranges with the send ring. Use acked as scratch for
+  // physical addresses until congestion processing finishes, then return PNs.
+  var cursor = hi
   for (k in 0u64 until n) {
     val w = w0 +% 2u64 *% k
-    val a = maxU(get(ranges, w), lo)
-    val b = minU(get(ranges, w +% 1u64), hi -% 1u64)
-    // every later range lies below the packets still tracked
-    if (get(ranges, w +% 1u64) < lo) { break }
-    if (a <= b) {
-      // newest first, so acked is in descending order
-      for (j in 0u64 until minU(b -% a +% 1u64, count)) {
-        val pn = b -% j
-        val at = slotOf(base, count, pn)
-        if (get(st, at) == pn +% 1u64) {
-          val sent = get(st, at +% 1u64)
-          val fw = get(st, at +% 2u64)
-          if (pn == top) { topSent = sent }
-          if (((fw >> 32) & SF_ELICITING) != 0u64) { eliciting = true }
-          if (na < acked.len) { acked[na] = pn }
-          na = na +% 1u64
-        }
+    val a = get(ranges, w)
+    val b = get(ranges, w +% 1u64)
+    for (j in 0u64 until count) {
+      if (cursor <= lo) { break }
+      val at = slotOf(base, count, cursor -% 1u64)
+      val pn = get(st, at) -% 1u64
+      if (pn < a) { break }
+      cursor = cursor -% 1u64
+      if (pn <= b) {
+        if (pn == top) { topSent = get(st, at +% 1u64) }
+        if (((get(st, at +% 2u64) >> 32) & SF_ELICITING) != 0u64) { eliciting = true }
+        put(acked, na, at)
+        na = na +% 1u64
       }
     }
+    if (cursor <= lo) { break }
   }
-  if (na == 0u64) { return 0u64 }
+  if (na == 0u64) {
+    if (was == NO_PN || top > was) { res[1] = detectLost(st, s, now, lost) }
+    return 0u64
+  }
   if (topSent != 0u64 && eliciting) {
     rttUpdate(st, s, minU(if (now > topSent) { now -% topSent } else { 0u64 }, RTT_MAX), minU(delay, RTT_MAX), now)
     res[2] = 1u64
@@ -445,19 +446,20 @@ fun recAck(st: &mut Slice<U64>, s: U64, ranges: &Slice<U64>, ri: U64, n: U64, de
     put(st, sp +% RS_CE, ce)
     if (topSent != 0u64) { ccEvent(st, topSent, now) }
   }
-  // the packets to be acknowledged are marked free before the losses are looked for, and
-  // counted by congestion control after (A.7's order)
+  // Exclude acknowledged packets from loss detection, preserving their numbers until
+  // congestion control counts them after loss detection (A.7 order).
   for (j in 0u64 until na) {
-    val pn = get(acked, j)
-    val at = slotOf(base, count, pn)
-    put(st, at, 0u64)
+    val at = get(acked, j)
+    put(st, at, get(st, at) | ACK_MARK)
     unflight(st, sp, get(st, at +% 2u64))
   }
   val nl = detectLost(st, s, now, lost)
   // oldest first
   for (j in 0u64 until na) {
-    val pn = get(acked, na -% 1u64 -% j)
-    val at = slotOf(base, count, pn)
+    val index = na -% 1u64 -% j
+    val at = get(acked, index)
+    put(acked, index, (get(st, at) & ~ACK_MARK) -% 1u64)
+    put(st, at, 0u64)
     val fw = get(st, at +% 2u64)
     if (((fw >> 32) & SF_INFLIGHT) != 0u64) { ccAcked(st, fw & 0xFFFFu64, get(st, at +% 1u64), now) }
   }
@@ -513,13 +515,19 @@ private fun lossTimeSpace(st: &Slice<U64>): (U64, U64) {
   (time, space)
 }
 
+inline fun timeAdd(t: U64, delta: U64): U64 =
+  minU(t, TIME_MAX) +% minU(delta, TIME_MAX -% minU(t, TIME_MAX))
+
+inline fun backoff(t: U64, shift: U64): U64 =
+  if (t > (TIME_MAX >> (shift & 31u64))) { TIME_MAX } else { t << (shift & 31u64) }
+
 // GetPtoTimeAndSpace: (0, _) when there is none
 private fun ptoTimeSpace(st: &Slice<U64>, now: U64): (U64, U64) {
-  // 2^16 PTOs are longer than any idle timeout
+  // Cap exponential backoff at 16 doublings and saturate absolute deadlines.
   val back = minU(get(st, R_PTO_COUNT), 16u64) & 31u64
-  var duration = minU(ptoBase(get(st, R_SRTT), get(st, R_RTTVAR)), RTT_MAX) << back
+  var duration = backoff(ptoBase(get(st, R_SRTT), get(st, R_RTTVAR)), back)
   if (!elicitingInFlight(st)) {
-    return (now +% duration, if ((get(st, R_FLAGS) & RF_HS_KEYS) != 0u64) { 1u64 } else { 0u64 })
+    return (timeAdd(now, duration), if ((get(st, R_FLAGS) & RF_HS_KEYS) != 0u64) { 1u64 } else { 0u64 })
   }
   var time = 0u64
   var space = 0u64
@@ -529,9 +537,9 @@ private fun ptoTimeSpace(st: &Slice<U64>, now: U64): (U64, U64) {
       if (s == 2u64) {
         // no application data until the handshake is confirmed
         if ((get(st, R_FLAGS) & RF_CONFIRMED) == 0u64) { return (time, space) }
-        duration = duration +% (minU(get(st, R_MAX_ACK_DELAY), RTT_MAX) << back)
+        duration = timeAdd(duration, backoff(get(st, R_MAX_ACK_DELAY), back))
       }
-      val t = get(st, sp +% RS_LAST) +% duration
+      val t = timeAdd(get(st, sp +% RS_LAST), duration)
       if (time == 0u64 || t < time) {
         time = t
         space = s
@@ -562,7 +570,7 @@ fun recTimeout(st: &mut Slice<U64>, now: U64, lost: &mut Slice<U64>, res: &mut A
   val (lt, ls) = lossTimeSpace(st)
   if (lt != 0u64) {
     val sp = spaceAt(ls)
-    val hi = get(st, sp +% RS_HI)
+    val hi = get(st, sp +% RS_TAIL)
     val lo = get(st, sp +% RS_LO)
     if (hi < lo || lost.len < hi -% lo) { return E_SPACE }
     res[0] = 1u64
@@ -590,7 +598,7 @@ fun recDiscard(st: &mut Slice<U64>, s: U64): U64 {
       unflight(st, sp, get(st, at +% 2u64))
     }
   }
-  put(st, sp +% RS_LO, get(st, sp +% RS_HI))
+  put(st, sp +% RS_LO, get(st, sp +% RS_TAIL))
   put(st, sp +% RS_LAST, 0u64)
   put(st, sp +% RS_LOSS, 0u64)
   put(st, sp +% RS_ELICITING, 0u64)
@@ -687,25 +695,4 @@ fun ackSetForget(rs: &mut Slice<U64>, pn: U64): U64 {
   rs[0] = m
   rs[1] = pn +% 1u64
   0u64
-}
-
-// Bounded connection scheduler only. A long run of ACK-only packets can
-// advance HI past an outstanding packet before its timer fires. At ring
-// pressure retire the oldest slot as lost, so a probe can still be sent.
-// The caller returns the associated frame to its ready queue.
-fun recMakeRoom(st: &mut Slice<U64>, s: U64, now: U64): U64 {
-  val sp = spaceAt(s)
-  val lo = get(st, sp +% RS_LO)
-  val hi = get(st, sp +% RS_HI)
-  if (hi -% lo != 64u64) { return NO_PN }
-  val at = slotOf(slotBase(s), 64u64, lo)
-  if (get(st, at) == lo +% 1u64) {
-    val fw = get(st, at +% 2u64)
-    put(st, at, 0u64)
-    unflight(st, sp, fw)
-    put(st, R_LOST, get(st, R_LOST) +% 1u64)
-    if (((fw >> 32) & SF_INFLIGHT) != 0u64) { ccEvent(st, get(st, at +% 1u64), now) }
-  }
-  trim(st, s)
-  lo
 }

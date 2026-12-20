@@ -86,6 +86,7 @@ fun qCopy(q: &Slice<U64>, idx: U64, stat: Bool, whole: Bool, out: &mut Bytes, o:
 // Apply one encoder instruction to either copy of the table. Stage the
 // complete entry first: even its referenced name can be evicted by insertion.
 fun qEncoder(q: &mut Slice<U64>, b: &Bytes, ws: &mut Bytes): U64 {
+  if (get(q, Q_SENDER) != 0u64 && get(q, Q_MAX) == 0u64) { return E_QPACK }
   if (!qLive(q) || b.len == 0u64) { return E_QPACK }
   val c = byteAt(b, 0u64)
   val count = get(q, Q_COUNT)
@@ -205,7 +206,7 @@ fun qRequired(q: &Slice<U64>, wire: U64): U64 {
     ric = ric -% span
   }
   if (ric == 0u64 || ric > PN_MAX) { return E_QPACK }
-  if (ric > get(q, Q_COUNT)) { E_BLOCKED } else { ric }
+  ric
 }
 
 fun qDynDecode(q: &Slice<U64>, b: &Bytes, out: &mut Bytes, fields: &mut Slice<U32>, flags: U64,
@@ -220,6 +221,10 @@ fun qDynDecode(q: &Slice<U64>, b: &Bytes, out: &mut Bytes, fields: &mut Slice<U3
   val neg = (byteAt(b, d) & 128u64) != 0u64
   if ((neg && delta >= ric) || (!neg && delta +% ric > PN_MAX)) { return E_QPACK }
   val base = if (neg) { qRelative(ric, delta) } else { ric +% delta }
+  // The host tracks distinct blocked stream IDs for positive limits.
+  if (ric > get(q, Q_COUNT)) {
+    return if (get(q, Q_BLOCKED) == 0u64) { E_QPACK } else { E_BLOCKED }
+  }
   var p = start
   var o = 0u64
   var nf = 0u64
@@ -317,8 +322,16 @@ fun qDynEncode(q: &mut Slice<U64>, stream: U64, base: U64, out: &mut Bytes, src:
     var same = false
     for (i in 0u64 until n) {
       if (get(q, qSection(i) +% 1u64) > known) {
-        blocked = blocked +% 1u64
-        if (get(q, qSection(i)) == stream) { same = true }
+        val id = get(q, qSection(i))
+        if (id == stream) { same = true }
+        var seen = false
+        for (j in 0u64 until i) {
+          if (get(q, qSection(j)) == id && get(q, qSection(j) +% 1u64) > known) {
+            seen = true
+            break
+          }
+        }
+        if (!seen) { blocked = blocked +% 1u64 }
       }
     }
     if (!same && blocked >= get(q, Q_BLOCKED)) { return E_BLOCKED }

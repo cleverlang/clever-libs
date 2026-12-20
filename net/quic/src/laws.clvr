@@ -77,13 +77,15 @@ inline fun receiverMay(l: U64, acked: U64, pn: U64): Bool =
 law pn_sender_receiver(pn: U64, acked: U64, l: U64): !(pn <= PN_MAX && (acked == NO_PN || acked < pn) && receiverMay(l, acked, pn)
     && pnBytes(pn, acked) != 0u64) || decodePn(l, pnTruncate(pn, pnBytes(pn, acked)), pnBytes(pn, acked)) == pn
   proof by bv
-// the length is RFC 9000 A.2's: the window is at least twice the unacknowledged count, and no
+// the length is RFC 9000 §17.1 (erratum 9281): the window exceeds twice the unacknowledged count, and no
 // shorter one is
 law pn_bytes_enough(pn: U64, acked: U64): !(pn <= PN_MAX && (acked == NO_PN || acked < pn) && pnBytes(pn, acked) != 0u64)
-  || (pnWin(pnBytes(pn, acked)) >> 1) >= pn -% acked
+  || (pnWin(pnBytes(pn, acked)) >> 1) > pn -% acked
   proof by bv
 law pn_bytes_minimal(pn: U64, acked: U64): !(pn <= PN_MAX && (acked == NO_PN || acked < pn) && pnBytes(pn, acked) > 1u64)
-  || (pnWin(pnBytes(pn, acked) -% 1u64) >> 1) < pn -% acked
+  || (pnWin(pnBytes(pn, acked) -% 1u64) >> 1) <= pn -% acked
+  proof by bv
+law pn_bytes_exhausted(pn: U64, acked: U64): (pnBytes(pn, acked) == 0u64) == (pn -% acked >= 0x8000_0000u64)
   proof by bv
 // the bytes on the wire
 law pn_word_roundtrip(t: U64, n: U64): !(n >= 1u64 && n <= 4u64 && t < pnWin(n)) || pnOfWord(pnWordOf(t, n), n) == t
@@ -176,6 +178,12 @@ law rtt_adjust_bounds(l: U64, m: U64, d: U64): !(l <= RTT_MAX && d <= RTT_MAX &&
   proof by bv
 law loss_delay_bounds(l: U64, s: U64): !(l <= RTT_MAX && s <= RTT_MAX)
   || (lossDelay(l, s) >= GRANULARITY && lossDelay(l, s) >= l && lossDelay(l, s) >= s && lossDelay(l, s) <= 2u64 *% RTT_MAX)
+  proof by bv
+law deadline_saturates(t: U64, delta: U64): !(t <= TIME_MAX && delta <= TIME_MAX)
+  || timeAdd(t, delta) == minU(TIME_MAX, t +% delta)
+  proof by bv
+law backoff_saturates(t: U64, shift: U64): !(shift <= 16u64 && t <= RTT_MAX)
+  || backoff(t, shift) == minU(TIME_MAX, t << (shift & 31u64))
   proof by bv
 law pto_bounds(s: U64, v: U64): !(s <= RTT_MAX && v <= RTT_MAX)
   || (ptoBase(s, v) >= s +% GRANULARITY && ptoBase(s, v) >= s +% 4u64 *% v)

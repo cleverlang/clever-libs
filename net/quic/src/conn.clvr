@@ -6,7 +6,14 @@ package quic
 const CONN_WORDS: U64 = 29000
 const C_ORIGINAL: U64 = 28104   // optional original destination CID (server)
 const C_REPLIED: U64 = 28125
-const C_HSDONE: U64 = 28126
+const C_TRIGGER: U64 = 28126
+const C_PENDING: U64 = 28127   // six local limits including unadvertised credit
+const C_HSDONE: U64 = 28133    // dedicated eight-word frame slot
+const C_GEN: U64 = 28141       // one generation per slot, including HANDSHAKE_DONE
+const C_MAP: U64 = 28200       // 3 spaces x 64 (PN + 1, slot, generation)
+const C_PATH_HEAD: U64 = 28776
+const C_PATH_LEN: U64 = 28777
+const C_PATH: U64 = 28778      // 128 one-shot PATH_RESPONSE values
 const C_ROLE: U64 = 640
 const C_PHASE: U64 = 641       // open, closing, draining, peer close
 const C_CODE: U64 = 642
@@ -55,6 +62,9 @@ const S_DONE: U64 = 11
 const S_CANCEL: U64 = 12       // STOP_SENDING to send, error + 1
 const S_ID: U64 = 13
 const S_STOPPED: U64 = 14
+const S_PENDING: U64 = 15
+const S_FIN: U64 = 16          // with S_END=1: 0 queued, 1 sent, 2 acknowledged
+const S_OUT: U64 = 17          // unacknowledged STREAM frames
 
 inline fun packedRead(c: &Slice<U64>, a: U64, i: U64): U64 =
   (get(c, a +% (i >> 3)) >> ((i & 7u64) << 3)) & 255u64
@@ -67,7 +77,8 @@ inline fun packedWrite(c: &mut Slice<U64>, a: U64, i: U64, v: U64) {
 
 fun connInit(c: &mut Slice<U64>, role: U64, localCid: &Bytes, remoteCid: &Bytes, limits: &Array<U64, 6>): U64 {
   if (c.len < CONN_WORDS) { return E_SPACE }
-  if (role > 1u64 || localCid.len > 20u64 || remoteCid.len > 20u64 || limits[0] > PN_MAX ||
+  if (role > 1u64 || localCid.len > 20u64 || remoteCid.len > 20u64 ||
+      (role == 0u64 && remoteCid.len < 8u64) || limits[0] > PN_MAX ||
       limits[1] > 4096u64 || limits[2] > 4096u64 || limits[3] > 4096u64 ||
       limits[4] > 8u64 || limits[5] > 8u64) { return E_ARG }
   val e = recInit(c, 64u64, 1200u64, 0u64, 25000000u64, role)
@@ -80,7 +91,10 @@ fun connInit(c: &mut Slice<U64>, role: U64, localCid: &Bytes, remoteCid: &Bytes,
   put(c, C_REMOTE, remoteCid.len)
   for (i in 0u64 until localCid.len) { put(c, C_LOCAL +% 1u64 +% i, byteAt(localCid, i)) }
   for (i in 0u64 until remoteCid.len) { put(c, C_REMOTE +% 1u64 +% i, byteAt(remoteCid, i)) }
-  for (i in 0u64 until 6u64) { put(c, C_RX +% i, limits[i]) }
+  for (i in 0u64 until 6u64) {
+    put(c, C_RX +% i, limits[i])
+    put(c, C_PENDING +% i, limits[i])
+  }
   0u64
 }
 
@@ -164,6 +178,7 @@ fun ensureStream(c: &mut Slice<U64>, id: U64, opening: Bool): U64 {
     put(c, a +% S_ID, sid)
     put(c, a +% S_SEND, get(c, C_TX +% tx))
     put(c, a +% S_LIMIT, get(c, C_RX +% rx))
+    put(c, a +% S_PENDING, get(c, C_RX +% rx))
   }
   put(c, C_NEXT +% kind, n +% 1u64)
   streamAt(id)
@@ -177,7 +192,18 @@ fun connOpen(c: &mut Slice<U64>, uni: U64): U64 {
   if (isErr(a)) { a } else { id }
 }
 
-// Pending frame: type, level, packet number + 1 (zero means ready),
+inline fun generationAt(t: U64): U64 =
+  C_GEN +% (if (t == C_HSDONE) { 48u64 } else { (t -% txSlot(0u64)) >> 7 })
+
+fun initFrame(c: &mut Slice<U64>, t: U64, ty: U64, s: U64) {
+  for (i in 0u64 until 8u64) { put(c, t +% i, 0u64) }
+  val gen = generationAt(t)
+  put(c, gen, get(c, gen) +% 1u64)
+  put(c, t, ty)
+  put(c, t +% 1u64, s)
+}
+
+// Pending frame: type, level, latest outstanding packet number + 1 (zero means ready),
 // stream/limit, offset/code, final size, length, FIN, 960 payload bytes.
 fun freeFrame(c: &Slice<U64>): U64 {
   for (i in 0u64 until 48u64) {
@@ -199,9 +225,7 @@ fun queueData(c: &mut Slice<U64>, a: U64, s: U64, id: U64, b: &Bytes, fin: U64, 
   val t = freeFrame(c)
   if (t == 0u64) { return E_SPACE }
   val last = if (n == b.len) { fin } else { 0u64 }
-  put(c, t, if (crypto) { 6u64 } else { 14u64 })
-  put(c, t +% 1u64, s)
-  put(c, t +% 2u64, 0u64)
+  initFrame(c, t, if (crypto) { 6u64 } else { 14u64 }, s)
   put(c, t +% 3u64, id)
   put(c, t +% 4u64, off)
   put(c, t +% 6u64, n)
@@ -209,6 +233,7 @@ fun queueData(c: &mut Slice<U64>, a: U64, s: U64, id: U64, b: &Bytes, fin: U64, 
   for (i in 0u64 until n) { packedWrite(c, t +% 8u64, i, byteAt(b, i)) }
   put(c, a +% S_TX, advance(off, n))
   if (!crypto) {
+    put(c, a +% S_OUT, get(c, a +% S_OUT) +% 1u64)
     put(c, a +% S_END, last)
     put(c, C_SENT, get(c, C_SENT) +% n)
   }
@@ -217,6 +242,14 @@ fun queueData(c: &mut Slice<U64>, a: U64, s: U64, id: U64, b: &Bytes, fin: U64, 
 
 fun connWrite(c: &mut Slice<U64>, id: U64, b: &Bytes, fin: U64): U64 {
   if (!connLive(c) || get(c, C_PHASE) != 0u64 || !canSend(id, get(c, C_ROLE))) { return E_STATE }
+  if (fin > 1u64 || id > PN_MAX) { return E_STATE }
+  if ((id >> 2) >= get(c, C_NEXT +% (id & 3u64))) {
+    if (!localId(id, get(c, C_ROLE)) || get(c, C_PARAMS) == 0u64) { return E_STATE }
+    val limit = if (uniId(id)) { 3u64 } else { 2u64 }
+    if (b.len == 0u64 && fin == 0u64) { return 0u64 }
+    if (b.len != 0u64 && (get(c, C_SENT) >= get(c, C_TX) || get(c, C_TX +% limit) == 0u64)) { return 0u64 }
+    if (freeFrame(c) == 0u64) { return E_SPACE }
+  }
   val a = ensureStream(c, id, true)
   if (isErr(a) || a == 0u64) { return E_STATE }
   queueData(c, a, 2u64, id, b, fin, false)
@@ -226,8 +259,25 @@ fun connWrite(c: &mut Slice<U64>, id: U64, b: &Bytes, fin: U64): U64 {
 // remaining credit up to its final size even if the gap never arrives.
 fun connCredit(c: &mut Slice<U64>, n: U64) {
   if (n != 0u64) {
-    put(c, C_RX, replenish(get(c, C_RX), n))
+    put(c, C_PENDING, replenish(get(c, C_PENDING), n))
     put(c, C_DIRTY, 1u64)
+  }
+}
+
+// Keep the ABI result separate from the transport error in CONNECTION_CLOSE.
+fun transportError(c: &mut Slice<U64>, code: U64): U64 {
+  put(c, C_CODE, code)
+  E_PROTOCOL
+}
+
+// A completed receive half has no further need for STOP_SENDING or credit.
+fun finishReceive(c: &mut Slice<U64>, a: U64) {
+  put(c, a +% S_CANCEL, 0u64)
+  put(c, a +% S_DIRTY, 0u64)
+  for (i in 0u64 until 48u64) {
+    val t = txSlot(i)
+    val ty = get(c, t)
+    if ((ty == 5u64 || ty == 17u64) && get(c, t +% 3u64) == get(c, a +% S_ID)) { put(c, t, 0u64) }
   }
 }
 
@@ -237,20 +287,21 @@ fun receiveBytes(c: &mut Slice<U64>, a: U64, b: &Bytes, r: &Array<U64, 8>): U64 
   val reset = r[0] == 4u64
   val end = if (reset) { r[3] } else { advance(off, n) }
   val read = get(c, a +% S_RX)
-  if (end > PN_MAX || end > read +% 4096u64) { return E_PROTOCOL }
+  if (r[0] == 6u64 && end > read +% 4096u64) { return transportError(c, 13u64) }
   if (r[0] != 6u64) {
     val high = get(c, a +% S_HIGH)
     val final = get(c, a +% S_FINAL)
     val last = reset || r[5] != 0u64
-    if ((last && end < high) || (final != 0u64 && (end >= final || (last && end +% 1u64 != final)))) { return E_PROTOCOL }
+    if ((last && end < high) || (final != 0u64 && (end >= final || (last && end +% 1u64 != final)))) { return transportError(c, 6u64) }
     val delta = available(end, high)
     val total = get(c, C_RECV)
-    if (end > get(c, a +% S_LIMIT) || delta > available(get(c, C_RX), total)) { return E_PROTOCOL }
+    if (end > get(c, a +% S_LIMIT) || delta > available(get(c, C_RX), total)) { return transportError(c, 3u64) }
     put(c, C_RECV, total +% delta)
     put(c, a +% S_HIGH, maxU(high, end))
     if (last) { put(c, a +% S_FINAL, end +% 1u64) }
-    if (get(c, a +% S_RESET) != 0u64) { return 0u64 }
+    if (get(c, a +% S_RESET) != 0u64 || get(c, a +% S_DONE) != 0u64) { return 0u64 }
     if (reset) {
+      finishReceive(c, a)
       put(c, a +% S_RESET, r[2] +% 1u64)
       put(c, a +% S_RX, end)
       connCredit(c, end -% read)
@@ -316,7 +367,7 @@ fun retireStreams(c: &mut Slice<U64>, kind: U64) {
     put(c, a +% S_CANCEL, 0u64)
     if (!own) {
       val u = kind >> 1
-      val p = C_RX +% 4u64 +% u
+      val p = C_PENDING +% 4u64 +% u
       put(c, p, minU(C_LIMIT, get(c, p) +% 1u64))
       put(c, C_DIRTY +% 1u64 +% u, 1u64)
     }
@@ -334,28 +385,34 @@ fun connRead(c: &mut Slice<U64>, id: U64, out: &mut Bytes, result: &mut Array<U6
   if (get(c, a +% S_FINAL) == get(c, a +% S_RX) +% 1u64) {
     result[0] = if (reset == 0u64) { 1u64 } else { 2u64 }
     result[1] = if (reset == 0u64) { 0u64 } else { reset -% 1u64 }
+    if (reset == 0u64 && get(c, a +% S_DONE) == 0u64) { finishReceive(c, a) }
     put(c, a +% S_DONE, 1u64)
     retireStreams(c, id & 3u64)
   } else if (n != 0u64) {
-    put(c, a +% S_LIMIT, replenish(get(c, a +% S_LIMIT), n))
+    put(c, a +% S_PENDING, replenish(get(c, a +% S_PENDING), n))
     put(c, a +% S_DIRTY, 1u64)
   }
   n
 }
 
+inline fun sendFinished(c: &Slice<U64>, a: U64): Bool =
+  get(c, a +% S_END) == 2u64 || (get(c, a +% S_FIN) == 2u64 && get(c, a +% S_OUT) == 0u64)
+
 fun connAbort(c: &mut Slice<U64>, id: U64, code: U64, stop: Bool): U64 {
   val a = existingStream(c, id)
   if (isErr(a) || code > PN_MAX || get(c, C_PHASE) != 0u64) { return E_STATE }
   if (stop) {
-    if (!canSend(id, get(c, C_ROLE) ^ 1u64) || get(c, a +% S_DONE) != 0u64 || get(c, a +% S_STOPPED) != 0u64) { return E_STATE }
+    if (!canSend(id, get(c, C_ROLE) ^ 1u64) || get(c, a +% S_DONE) != 0u64 ||
+        get(c, a +% S_RESET) != 0u64 || get(c, a +% S_STOPPED) != 0u64) { return E_STATE }
     put(c, a +% S_CANCEL, code +% 1u64)
     put(c, a +% S_STOPPED, 1u64)
   } else {
-    if (!canSend(id, get(c, C_ROLE)) || get(c, a +% S_END) == 2u64) { return E_STATE }
+    if (!canSend(id, get(c, C_ROLE)) || sendFinished(c, a)) { return E_STATE }
     for (i in 0u64 until 48u64) {
       val t = txSlot(i)
       if (get(c, t) == 14u64 && get(c, t +% 3u64) == id) { put(c, t, 0u64) }
     }
+    put(c, a +% S_OUT, 0u64)
     put(c, a +% S_END, 2u64)
     put(c, a +% S_ABORT, code +% 1u64)
   }
@@ -386,7 +443,7 @@ fun pendingControl(c: &mut Slice<U64>, t: U64): U64 {
     }
     if (get(c, a +% S_DIRTY) != 0u64) {
       ty = 17u64
-      y = get(c, a +% S_LIMIT)
+      y = get(c, a +% S_PENDING)
       put(c, a +% S_DIRTY, 0u64)
       break
     }
@@ -395,25 +452,17 @@ fun pendingControl(c: &mut Slice<U64>, t: U64): U64 {
     for (j in 0u64 until 3u64) {
       if (get(c, C_DIRTY +% j) != 0u64) {
         ty = if (j == 0u64) { 16u64 } else { 17u64 +% j }
-        x = get(c, if (j == 0u64) { C_RX } else { C_RX +% 3u64 +% j })
+        x = get(c, if (j == 0u64) { C_PENDING } else { C_PENDING +% 3u64 +% j })
         put(c, C_DIRTY +% j, 0u64)
         break
       }
     }
   }
-  if (ty == 0u64 && get(c, C_HSDONE) != 0u64) {
-    ty = 30u64
-    put(c, C_HSDONE, 0u64)
-  }
   if (ty == 0u64) { return 0u64 }
-  put(c, t, ty)
-  put(c, t +% 1u64, 2u64)
-  put(c, t +% 2u64, 0u64)
+  initFrame(c, t, ty, 2u64)
   put(c, t +% 3u64, x)
   put(c, t +% 4u64, y)
   put(c, t +% 5u64, z)
-  put(c, t +% 6u64, 0u64)
-  put(c, t +% 7u64, 0u64)
   t
 }
 
@@ -444,13 +493,61 @@ fun connDiscard(c: &mut Slice<U64>, keys: &mut Array<Secret<U64>, 2496>, s: U64)
   recDiscard(c, s)
 }
 
+inline fun packetMap(s: U64, index: U64): U64 =
+  C_MAP +% 192u64 *% s +% 3u64 *% (index & 63u64)
+
+// The side table mirrors recovery slots. A probe adds another association.
+// A late result for a completed or abandoned generation cannot touch its successor.
+fun recordFrame(c: &mut Slice<U64>, s: U64, index: U64, pn: U64, t: U64) {
+  val m = packetMap(s, index)
+  put(c, m, pn +% 1u64)
+  put(c, m +% 1u64, t)
+  if (t == 0u64) { return }
+  put(c, m +% 2u64, get(c, generationAt(t)))
+  put(c, t +% 2u64, pn +% 1u64)
+  val ty = get(c, t)
+  val id = get(c, t +% 3u64)
+  // Commit only after successful emission. Older MAX retransmissions must
+  // never shrink limits or update a recycled stream slot.
+  if (ty == 17u64) {
+    val a = existingStream(c, id)
+    if (!isErr(a)) { put(c, a +% S_LIMIT, maxU(get(c, a +% S_LIMIT), get(c, t +% 4u64))) }
+  } else if (ty == 16u64 || ty == 18u64 || ty == 19u64) {
+    val at = if (ty == 16u64) { C_RX } else { C_RX +% ty -% 14u64 }
+    put(c, at, maxU(get(c, at), id))
+  } else if (ty == 14u64 && get(c, t +% 7u64) != 0u64) {
+    put(c, streamAt(id) +% S_FIN, 1u64)
+  }
+}
+
 fun resolvePackets(c: &mut Slice<U64>, s: U64, numbers: &Slice<U64>, n: U64, lost: Bool) {
-  for (i in 0u64 until 48u64) {
-    val t = txSlot(i)
-    if (get(c, t) != 0u64 && get(c, t +% 1u64) == s && get(c, t +% 2u64) != 0u64) {
+  if (n == 0u64) { return }
+  for (i in 0u64 until 64u64) {
+    val m = packetMap(s, i)
+    val t = get(c, m +% 1u64)
+    if (t != 0u64) {
       for (j in 0u64 until minU(n, 64u64)) {
-        if (get(c, t +% 2u64) == get(numbers, j) +% 1u64) {
-          if (lost) { put(c, t +% 2u64, 0u64) } else { put(c, t, 0u64) }
+        if (get(c, m) == get(numbers, j) +% 1u64) {
+          put(c, m +% 1u64, 0u64)
+          val gen = get(c, m +% 2u64)
+          if (get(c, t) == 0u64 || get(c, generationAt(t)) != gen) { break }
+          if (lost) {
+            var latest = 0u64
+            for (k in 0u64 until 64u64) {
+              val other = packetMap(s, k)
+              if (get(c, other +% 1u64) == t && get(c, other +% 2u64) == gen) {
+                latest = maxU(latest, get(c, other))
+              }
+            }
+            put(c, t +% 2u64, latest)
+          } else {
+            if (get(c, t) == 14u64) {
+              val a = streamAt(get(c, t +% 3u64))
+              put(c, a +% S_OUT, get(c, a +% S_OUT) -% 1u64)
+              if (get(c, t +% 7u64) != 0u64) { put(c, a +% S_FIN, 2u64) }
+            }
+            put(c, t, 0u64)
+          }
           break
         }
       }
@@ -468,7 +565,7 @@ fun connFrame(c: &mut Slice<U64>, s: U64, b: &Bytes, now: U64, r: &Array<U64, 8>
     var res: Array<U64, 4> = [0u64; 4]
     val sh = get(c, C_DELAY) & 31u64
     val delay = if (s == 2u64) { (minU(r[2], (RTT_MAX / 1000u64) >> sh) << sh) *% 1000u64 } else { 0u64 }
-    val e = recAck(c, s, ranges, 0u64, r[3], delay, r[7], now, acked, lost, res)
+    val e = recAck(c, s, ranges, 0u64, r[3], delay, 0u64, now, acked, lost, res)
     if (isErr(e)) { return e }
     resolvePackets(c, s, acked, res[0], false)
     resolvePackets(c, s, lost, res[1], true)
@@ -477,19 +574,29 @@ fun connFrame(c: &mut Slice<U64>, s: U64, b: &Bytes, now: U64, r: &Array<U64, 8>
     return receiveBytes(c, cryptoAt(s), b, r)
   } else if (ty == 4u64 || ty == 5u64 || (ty >= 8u64 && ty <= 15u64) || ty == 17u64 || ty == 21u64) {
     val tx = ty == 5u64 || ty == 17u64
-    if (!canSend(id, if (tx) { role } else { role ^ 1u64 })) { return E_PROTOCOL }
+    if (!canSend(id, if (tx) { role } else { role ^ 1u64 })) { return transportError(c, 5u64) }
     val a = ensureStream(c, id, false)
-    if (isErr(a)) { return E_PROTOCOL }
+    if (isErr(a)) { return transportError(c, if (a == E_SPACE) { 4u64 } else { 5u64 }) }
     if (a == 0u64) { return 0u64 }
     if (ty == 17u64) {
       put(c, a +% S_SEND, maxU(get(c, a +% S_SEND), r[2]))
     } else if (ty == 5u64) {
+      if (sendFinished(c, a)) { return 0u64 }
       put(c, a +% S_STOP, r[2] +% 1u64)
-      if (get(c, a +% S_END) != 2u64) { return connAbort(c, id, r[2], false) }
+      return connAbort(c, id, r[2], false)
     } else if (ty != 21u64) { return receiveBytes(c, a, b, r) }
   } else if (ty == 16u64 || ty == 18u64 || ty == 19u64) {
     val at = if (ty == 16u64) { C_TX } else { C_TX +% ty -% 14u64 }
     put(c, at, maxU(get(c, at), id))
+  } else if (ty == 26u64) {
+    val n = get(c, C_PATH_LEN)
+    if (n < 128u64) {
+      val index = (get(c, C_PATH_HEAD) +% n) & 127u64
+      for (j in 0u64 until 8u64) {
+        packedWrite(c, C_PATH +% index, j, byteAt(b, r[3] +% j))
+      }
+      put(c, C_PATH_LEN, n +% 1u64)
+    }
   } else if (ty == 28u64 || ty == 29u64) {
     put(c, C_CODE, id)
     put(c, C_PHASE, 3u64)
@@ -501,16 +608,24 @@ fun connFrame(c: &mut Slice<U64>, s: U64, b: &Bytes, now: U64, r: &Array<U64, 8>
 }
 
 fun connPayload(c: &mut Slice<U64>, s: U64, pt: U64, b: &Bytes, now: U64): U64 {
-  var ranges: Array<U64, 128> = [0u64; 128]
+  var ranges: Array<U64, 130> = [0u64; 130]
   var r: Array<U64, 8> = [0u64; 8]
   if (b.len == 0u64) { return E_PROTOCOL }
   var p = 0u64
   for (j in 0u64 until b.len) {
     if (p >= b.len) { break }
-    val q = frameDecode(b, p, pt, r, ranges, 0u64)
-    if (isErr(q)) { return q }
+    val q = decodeWithRecovery(b, p, pt, r, ranges, 0u64, c, s)
+    if (isErr(q)) {
+      val (ty, _) = viRead(b, p)
+      if (!isErr(ty)) { put(c, C_TRIGGER, ty) }
+      return q
+    }
     val e = connFrame(c, s, b, now, r, ranges)
-    if (isErr(e) || get(c, C_PHASE) != 0u64) { return e }
+    if (isErr(e)) {
+      put(c, C_TRIGGER, r[0])
+      return e
+    }
+    if (get(c, C_PHASE) != 0u64) { return e }
     if (ackEliciting(r[0])) { put(c, spaceBase(s) +% 2u64, 1u64) }
     p = q
   }
@@ -528,6 +643,7 @@ fun connRecv(c: &mut Slice<U64>, keys: &Array<Secret<U64>, 2496>, ws: &mut Bytes
   if (pt != PT_INITIAL && pt != PT_HANDSHAKE && pt != PT_1RTT) { return E_PACKET }
   val server = get(c, C_ROLE) == 1u64
   if (server && pt == PT_INITIAL && pkt.len < 1200u64) { return E_PACKET }
+  if (!server && pt == PT_INITIAL && h[7] != 0u64) { return E_PACKET }
   val original = server && pt == PT_INITIAL && get(c, C_ORIGINAL) != 0u64 &&
     cidMatch(c, C_ORIGINAL, pkt, h[2], h[3])
   if (!original && !cidMatch(c, C_LOCAL, pkt, h[2], h[3])) { return E_PACKET }
@@ -544,6 +660,10 @@ fun connRecv(c: &mut Slice<U64>, keys: &Array<Secret<U64>, 2496>, ws: &mut Bytes
   val len = h[10]
   if (len > pkt.len || k > 2080u64 || rs > c.len || c.len - rs < 66u64) { return E_PACKET }
   val n = unprotect(keys.sub(k, 416u64), alg, ws, pkt.sub(0u64, len), h[8], largest, res)
+  if (n == E_PROTOCOL) {
+    put(c, C_PHASE, 1u64)
+    put(c, C_CODE, 10u64)
+  }
   if (isErr(n)) { return n }
   if (n > ws.len) { return E_SPACE }
   if (learn) {
@@ -557,7 +677,7 @@ fun connRecv(c: &mut Slice<U64>, keys: &Array<Secret<U64>, 2496>, ws: &mut Bytes
   val result = connPayload(c, s, pt, ws.sub(0u64, n), now)
   if (isErr(result)) {
     put(c, C_PHASE, 1u64)
-    put(c, C_CODE, if (result == E_FRAME) { 7u64 } else { 10u64 })
+    if (get(c, C_CODE) == 0u64) { put(c, C_CODE, if (result == E_FRAME) { 7u64 } else { 10u64 }) }
     return result
   }
   len
@@ -566,6 +686,8 @@ fun connRecv(c: &mut Slice<U64>, keys: &Array<Secret<U64>, 2496>, ws: &mut Bytes
 // One ACK, retransmission or fresh frame per packet. PTO probes reuse the
 // frame but always get a new packet number and a fresh protection operation.
 fun chooseFrame(c: &mut Slice<U64>, s: U64, probe: Bool): U64 {
+  if (s == 2u64 && get(c, C_HSDONE) != 0u64 &&
+      (probe || get(c, C_HSDONE +% 2u64) == 0u64)) { return C_HSDONE }
   var candidate = 0u64
   var oldest = NO_PN
   for (i in 0u64 until 48u64) {
@@ -612,13 +734,13 @@ fun connSend(c: &mut Slice<U64>, keys: &Array<Secret<U64>, 2496>, ws: &mut Bytes
   val sp = spaceAt(s)
   val pn = get(c, sp +% RS_HI)
   if (pn > PN_MAX) { return E_RANGE }
-  if (phase == 0u64 && pn -% get(c, sp +% RS_LO) == 64u64) {
-    var expired: Array<U64, 1> = [0u64; 1]
-    expired[0] = recMakeRoom(c, s, now)
-    resolvePackets(c, s, expired, 1u64, true)
-  }
-  val ack = phase == 0u64 && get(c, p +% 2u64) != 0u64
-  val probe = get(c, C_PROBE) == s +% 1u64
+  val tail = get(c, sp +% RS_TAIL)
+  val full = tail -% get(c, sp +% RS_LO) >= 64u64
+  val probe = phase == 0u64 && get(c, C_PROBE) == s +% 1u64
+  // A padded response must not block an unpadded ACK or a PTO probe.
+  val path = phase == 0u64 && s == 2u64 && !probe && !full &&
+    get(c, C_PATH_LEN) != 0u64 && available(get(c, R_CWND), get(c, R_INFLIGHT)) >= 1200u64
+  val ack = phase == 0u64 && !probe && !path && get(c, p +% 2u64) != 0u64
   var r: Array<U64, 8> = [0u64; 8]
   var body: Array<U8, 960> = [0u8; 960]
   var t = 0u64
@@ -627,6 +749,12 @@ fun connSend(c: &mut Slice<U64>, keys: &Array<Secret<U64>, 2496>, ws: &mut Bytes
   if (phase == 1u64) {
     r[0] = 28u64
     r[1] = get(c, C_CODE)
+    r[2] = get(c, C_TRIGGER)
+  } else if (path) {
+    r[0] = 27u64
+    for (i in 0u64 until 8u64) {
+      body[i] = packedRead(c, C_PATH +% get(c, C_PATH_HEAD), i).truncU8()
+    }
   } else if (ack) {
     r[0] = 2u64
     r[1] = get(c, rs +% 3u64)
@@ -648,17 +776,18 @@ fun connSend(c: &mut Slice<U64>, keys: &Array<Secret<U64>, 2496>, ws: &mut Bytes
   }
   var n = frameEncode(ws, 0u64, r, body, c.sub(rs, 66u64))
   if (isErr(n)) { return n }
-  if (s == 0u64) {
-    val goal = 1170u64 -% get(c, C_REMOTE) -% get(c, C_LOCAL)
+  if (s == 0u64 || path) {
+    val goal = if (path) { 1179u64 -% get(c, C_REMOTE) }
+      else { 1170u64 -% get(c, C_REMOTE) -% get(c, C_LOCAL) }
     if (n > goal || goal > ws.len) { return E_SPACE }
     for (i in n until goal) { if (i < ws.len) { ws[i] = 0u8 } }
     n = goal
   }
   if (n > ws.len) { return E_SPACE }
   // Do not produce ciphertext for a PN that might later be reused.
-  val span = pn -% get(c, sp +% RS_LO)
-  if (phase == 0u64 && span >= 64u64) { return E_SPACE }
-  if (phase == 0u64 && !ack && !probe) {
+  val flight = phase == 0u64 && (!ack || s == 0u64)
+  if (flight && full) { return 0u64 }
+  if (flight && !probe) {
     val overhead = if (s == 2u64) { 21u64 +% get(c, C_REMOTE) }
       else { 30u64 -% s +% get(c, C_REMOTE) +% get(c, C_LOCAL) }
     if (n +% overhead > available(get(c, R_CWND), get(c, R_INFLIGHT))) { return 0u64 }
@@ -667,15 +796,20 @@ fun connSend(c: &mut Slice<U64>, keys: &Array<Secret<U64>, 2496>, ws: &mut Bytes
   if (isErr(len)) { return len }
   if (phase == 1u64) {
     put(c, C_PHASE, 2u64)
-  } else if (ack) {
-    // ACK-only packets need no recovery slot, but an ACK can cover them.
-    if (get(c, sp +% RS_LO) == pn) { put(c, sp +% RS_LO, pn +% 1u64) }
-    put(c, sp +% RS_HI, pn +% 1u64)
-    put(c, p +% 2u64, 0u64)
   } else {
-    val e = recSent(c, s, pn, len, 3u64, now)
-    if (isErr(e)) { return e }
-    if (t != 0u64) { put(c, t +% 2u64, pn +% 1u64) }
+    if (flight) {
+      val flags = if (ack) { SF_INFLIGHT } else { SF_INFLIGHT | SF_ELICITING }
+      val e = recSent(c, s, pn, len, flags, now)
+      if (isErr(e)) { return e }
+      recordFrame(c, s, tail, pn, t)
+    } else {
+      put(c, sp +% RS_HI, pn +% 1u64)
+    }
+    if (ack) { put(c, p +% 2u64, 0u64) }
+    if (path) {
+      put(c, C_PATH_HEAD, (get(c, C_PATH_HEAD) +% 1u64) & 127u64)
+      put(c, C_PATH_LEN, get(c, C_PATH_LEN) -% 1u64)
+    }
     if (probe) { put(c, C_PROBE, 0u64) }
   }
   len
@@ -703,7 +837,7 @@ fun cidMatch(c: &Slice<U64>, a: U64, b: &Bytes, off: U64, len: U64): Bool {
 fun connConfirm(c: &mut Slice<U64>): U64 {
   if (!connLive(c)) { return E_STATE }
   if (get(c, C_ROLE) == 1u64 && (get(c, R_FLAGS) & RF_CONFIRMED) == 0u64) {
-    put(c, C_HSDONE, 1u64)
+    initFrame(c, C_HSDONE, 30u64, 2u64)
   }
   recFlags(c, RF_CONFIRMED, 0u64)
 }

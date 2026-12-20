@@ -51,7 +51,10 @@ inline fun ackNextLo(small: U64, gap: U64, len: U64): U64 = small -% gap -% 2u64
 
 // The ranges after the first, n of them, at b[i]; pairs from ranges[2 ri] on. Returns the
 // offset after them, or an error.
-private fun ackRanges(b: &Bytes, i0: U64, n: U64, low: U64, ranges: &mut Slice<U64>, ri: U64): U64 {
+private fun ackRanges(b: &Bytes, i0: U64, n: U64, low: U64, ranges: &mut Slice<U64>, ri: U64,
+  rec: &mut Array<U64, 8>, state: &Slice<U64>, space: U64): U64 {
+  var cursor = get(state, spaceAt(space) +% RS_TAIL)
+  val floor = get(state, spaceAt(space) +% RS_LO)
   var i = i0
   var small = low
   var w = ri
@@ -73,11 +76,27 @@ private fun ackRanges(b: &Bytes, i0: U64, n: U64, low: U64, ranges: &mut Slice<U
       i = q
     }
     if (!ackNextOk(small, gap, len)) { return E_FRAME }
-    if (w >= ranges.len || ranges.len - w < 2u64) { return E_SPACE }
-    ranges[w] = ackNextLo(small, gap, len)
-    ranges[w + 1u64] = ackNextHi(small, gap)
+    val high = ackNextHi(small, gap)
     small = ackNextLo(small, gap, len)
-    w = w +% 2u64
+    // The scheduler retains the largest range and every range intersecting
+    // its send ring. Keep validating the wire even after exhausting the ring.
+    var keep = space > 2u64
+    if (!keep) {
+      for (j in 0u64 until 64u64) {
+        if (cursor <= floor) { break }
+        val pn = get(state, slotOf(slotBase(space), 64u64, cursor -% 1u64)) -% 1u64
+        if (pn < small) { break }
+        cursor = cursor -% 1u64
+        if (pn <= high) { keep = true }
+      }
+    }
+    if (keep) {
+      if (w >= ranges.len || ranges.len - w < 2u64) { return E_SPACE }
+      ranges[w] = small
+      ranges[w + 1u64] = high
+      w = w +% 2u64
+      rec[3] = rec[3] +% 1u64
+    }
   }
   i
 }
@@ -104,6 +123,12 @@ inline fun fits(b: &Bytes, i: U64, n: U64): Bool = i <= b.len && n <= b.len - i
 // The frame at b[i] of a packet of type pt into rec; ACK ranges from ranges[2 ri] on. Returns
 // the offset after it, or an error.
 fun frameDecode(b: &Bytes, i: U64, pt: U64, rec: &mut Array<U64, 8>, ranges: &mut Slice<U64>, ri: U64): U64 {
+  var empty: Array<U64, 1> = [0u64; 1]
+  decodeWithRecovery(b, i, pt, rec, ranges, ri, empty, 3u64)
+}
+
+fun decodeWithRecovery(b: &Bytes, i: U64, pt: U64, rec: &mut Array<U64, 8>, ranges: &mut Slice<U64>,
+  ri: U64, state: &Slice<U64>, space: U64): U64 {
   if (i >= b.len || ri > 0x1000_0000u64) { return E_ARG }
   val ty = b[i].toU64()
   if (ty > 0x1Eu64) {
@@ -159,11 +184,11 @@ fun frameDecode(b: &Bytes, i: U64, pt: U64, rec: &mut Array<U64, 8>, ranges: &mu
     ranges[w + 1u64] = largest
     // a range takes two bytes or more
     if (count > b.len) { return E_FRAME }
-    var q = ackRanges(b, q4, count, largest -% first, ranges, w +% 2u64)
+    rec[3] = 1u64
+    var q = ackRanges(b, q4, count, largest -% first, ranges, w +% 2u64, rec, state, space)
     if (isErr(q)) { return q }
     rec[1] = largest
     rec[2] = delay
-    rec[3] = count +% 1u64
     rec[4] = ri
     rec[5] = 0u64
     rec[6] = 0u64
@@ -270,7 +295,10 @@ fun framesDecode(b: &Bytes, pt: U64, recs: &mut Slice<U64>, ranges: &mut Slice<U
   for (round in 0u64 until b.len) {
     if (i >= b.len) { break }
     val o = 8u64 *% k
-    if (o > recs.len || recs.len - o < 8u64) { return E_SPACE }
+    if (o > recs.len || recs.len - o < 8u64) {
+      stop[0] = i
+      return E_SPACE
+    }
     val r = frameDecode(b, i, pt, recs.sub(o, 8u64), ranges, ri)
     if (isErr(r)) {
       stop[0] = i

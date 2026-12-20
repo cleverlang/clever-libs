@@ -31,15 +31,16 @@ changed.
 ## Packets
 
 `headerParse` reads a header without keys. It checks what RFC 8999 and RFC 9000 §17 let a receiver
-check there (fixed bit, connection ID lengths, lengths that fit, room for a sample) and gives where
-the packet ends, so coalesced packets are split by the caller.
+check there (fixed bit, connection ID lengths and declared lengths) and gives the packet end
+for splitting coalesced packets. For protected long headers it also checks room for a sample.
+For short headers the sample check happens in `unprotect`.
 
 `protect` takes a clear header that ends with its packet number, and the payload. `unprotect` removes
 header protection in place, reconstructs the packet number (RFC 9000 A.3), opens the payload into
-another buffer, and only then looks at the reserved bits. When the packet does not authenticate it
-puts header protection back, so the input is as it was, and the output holds no plaintext: it is
-cleared (the decryption is one pass). A caller with two key generations tries each context; the
-header protection key is the same.
+another buffer, and only then looks at the reserved bits. An authenticated reserved-bit error
+restores the protected header and makes the connection queue a protocol violation close.
+On authentication failure it restores header protection and clears the plaintext output.
+A caller with two key generations tries each context with the same header protection key.
 
 Two ciphers: AEAD_AES_128_GCM and AEAD_CHACHA20_POLY1305. AES-256-GCM (SHA-384) and AES-128-CCM are
 not here. RFC 9001 §6.6's limits on packets per key are the caller's to count.
@@ -99,21 +100,28 @@ congestion avoidance by RFC 3465 byte counting; persistent congestion over conse
 of one space found lost together (stricter than the RFC allows, never looser); acknowledgment delay
 ignored in the Initial space; CUBIC in integers with milliseconds, the Reno-friendly region and fast
 convergence. There is no pacing, HyStart++, spurious-loss detection or ECN validation (the caller
-passes a CE count only if it trusts it).
+passes a CE count only if it trusts it). The integrated scheduler always passes zero.
+Recovery slots follow send order. Unpadded ACKs advance the packet number without using
+a slot. Padded ACKs count against the congestion window without eliciting acknowledgments.
+The ACK API requires descending, non-overlapping ranges separated by at least one packet.
+An ACK advancing the largest number drives loss detection even when it covers no tracked packets.
 
 ## Connection state
 
 Each of the four stream classes has an ordinal floor and eight slots. A high-water mark charges
 the aggregate receive window for gaps just once. FIN and RESET establish a final size. Each
 receive ring has a presence bitmap so a conflicting buffered overlap fails and only contiguous
-bytes reach the caller. Reading replenishes credit with saturation at the varint ceiling. Retire
+bytes reach the caller. Reading replenishes pending credit with saturation at the varint ceiling.
+Only a successful send advances the corresponding advertised receive limit. Retire
 completed streams in order after delivery and send acknowledgments, then advertise new limits.
 
 The first 640 state words hold recovery. A separate queue retains frame contents until ACK.
-Loss makes a frame ready again and a probe resends outstanding data under a fresh packet number.
-At ring pressure the oldest tracked packet is conservatively treated as lost. The three CRYPTO
-levels share reassembly logic but have independent offsets, keys and packet numbers. TLS never
-runs inside the packet engine. The host installs directional secrets and discards old levels.
+Each recovery slot has a side record with its packet number, frame slot and slot generation.
+A probe creates another record for the same generation. Any matching ACK completes the frame.
+Loss makes it ready again when the last outstanding copy is lost. Full recovery storage applies
+backpressure without declaring loss. The three CRYPTO levels share reassembly logic but have
+independent offsets, keys and packet numbers. TLS runs outside the packet engine. The host
+installs directional secrets and discards old levels.
 
 ## HTTP/3 and QPACK
 
@@ -122,7 +130,9 @@ Opt-in dynamic tables use a descriptor ring and a byte ring. Capacity accounts f
 name and value lengths plus 32 bytes per entry. Stage the new entry before evicting its source.
 The sender pins entries awaiting feedback and keeps outstanding sections in stream order.
 The decoder reconstructs Required Insert Count modulo twice the SETTINGS maximum entry count,
-resolves Base and checks the largest reference against the declared count.
+validates Base before reporting blocking and checks the largest reference against the declared
+count on success. For positive blocked-stream limits the host counts distinct blocked decoder
+streams as described in the README. The encoder counts distinct IDs in its section queue.
 
 The decoder optionally checks every field as RFC 9114 §4.2 says; pseudo-header rules
 across a message are the caller's. `h3Decode` enforces which frame may come on which stream, SETTINGS
@@ -132,7 +142,7 @@ first and once, reserved HTTP/2 types and settings, exact lengths.
 
 | Claim | By |
 |---|---|
-| 152 laws | Clever's kernel: bit-blasting with LRAT certificates, or evaluation of closed claims |
+| 155 laws | Clever's kernel: bit-blasting with LRAT certificates, or evaluation of closed claims |
 | no input traps any export | `@noabort(strict)` on all 70, by the compiler's checks engine under `CLEVER_TV=strict`; the C and wasm backends are tested, not proven |
 | no trap in what is shipped | the gate counts trap tokens in the C, trap instructions in its object, `unreachable` and imports in the wasm: 0 of each |
 | the packets are RFC 9001's | Appendix A, every value, read from the RFC's text; OpenSSL on random packets |
@@ -142,7 +152,7 @@ first and once, reserved HTTP/2 types and settings, exact lengths.
 | interoperation | `tests/c/interop.c`: quiche 0.30.1, layer by layer and live |
 | memory safety of the C | ASan and UBSan, every buffer an exact heap block |
 | wasm equals native | the fuzzer's cases, outcome by outcome |
-| the tests notice | `tests/mutants.sh`: 33 planted bugs |
+| the tests notice | `tests/mutants.sh`: 37 planted bugs |
 
 The laws:
 
@@ -166,7 +176,9 @@ The laws:
 - **Frames, HTTP/3**: the packed tables are RFC 9000's table 3 and RFC 9110's tchar; SETTINGS first and
   once; reserved types never.
 - **Recovery**: RTT smoothing stays between its inputs (less 2 ns of rounding), the loss delay and PTO
-  respect their floors, loss detection is monotone and never early.
+  respect their floors. Deadline addition and backoff saturate. The `isLost` predicate is
+  monotone and cannot declare loss before either threshold is met. This law covers the
+  predicate alone. Scheduler behavior under storage pressure is exercised by the engine tests.
 - **AES**: `aesSubWord`, the key schedule's SubWord, is FIPS 197's S-box on every byte (by evaluation
   of the intrinsic's reference body, all 256 values in mixed lanes); the key schedule's Rcon recurrence
   gives FIPS 197's ten constants. The kernel evaluates the reference body: that AESE computes the same

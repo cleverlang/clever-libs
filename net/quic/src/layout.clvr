@@ -22,6 +22,7 @@ const E_H3_ID: U64 = 0xFFFF_FFFF_FFFF_FF13u64        // H3_ID_ERROR
 const E_QPACK: U64 = 0xFFFF_FFFF_FFFF_FF14u64        // QPACK_DECOMPRESSION_FAILED
 const E_QPACK_DYNAMIC: U64 = 0xFFFF_FFFF_FFFF_FF15u64  // a dynamic-table reference (its capacity here is 0)
 const E_QPACK_FIELD: U64 = 0xFFFF_FFFF_FFFF_FF16u64  // a malformed field (H3_MESSAGE_ERROR)
+const E_H3_MISSING_SETTINGS: U64 = 0xFFFF_FFFF_FFFF_FF18u64
 const E_STATE: U64 = 0xFFFF_FFFF_FFFF_FF20u64        // not a state this package made
 
 inline fun isErr(r: U64): Bool = r >= QUIC_ERR

@@ -25,8 +25,8 @@ inline fun decodePn(largest: U64, truncated: U64, n: U64): U64 {
 inline fun pnBytes(pn: U64, acked: U64): U64 {
   // unacked = pn - acked, or pn + 1; the window must be more than twice as large
   val u = pn -% acked
-  if (u <= 0x80u64) { 1u64 } else if (u <= 0x8000u64) { 2u64 } else if (u <= 0x80_0000u64) { 3u64 }
-  else if (u <= 0x8000_0000u64) { 4u64 } else { 0u64 }
+  if (u < 0x80u64) { 1u64 } else if (u < 0x8000u64) { 2u64 } else if (u < 0x80_0000u64) { 3u64 }
+  else if (u < 0x8000_0000u64) { 4u64 } else { 0u64 }
 }
 
 // the low n bytes of pn
@@ -175,6 +175,9 @@ fun unprotect(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, pkt: &mut
   res[2] = b0
   res[3] = h
   val reserved = if ((b0 & 0x80u64) != 0u64) { 0x0Cu64 } else { 0x18u64 }
-  if ((b0 & reserved) != 0u64) { return E_PROTOCOL }
+  if ((b0 & reserved) != 0u64) {
+    hpRestore(ks, alg, pkt, pnOff, n)
+    return E_PROTOCOL
+  }
   r
 }
