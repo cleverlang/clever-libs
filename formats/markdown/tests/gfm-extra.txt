@@ -1,0 +1,58 @@
+Regression examples for the GFM extensions (hand-checked against cmark-gfm's rules), in the
+GFM spec's format; tests/run.sh runs them with tests/js/spec.mjs --gfm-spec.
+
+An extended autolink in a text run that is a single token, followed by other inlines:
+
+```````````````````````````````` example autolink
+Autolinks: https://a.com/x, www.b.org/y, and <https://c.org>.
+.
+<p>Autolinks: <a href="https://a.com/x">https://a.com/x</a>, <a href="http://www.b.org/y">www.b.org/y</a>, and <a href="https://c.org">https://c.org</a>.</p>
+````````````````````````````````
+
+```````````````````````````````` example autolink
+see *www.x.com* and (https://y.org/a_(b)) then foo@bar.baz.
+.
+<p>see <em><a href="http://www.x.com">www.x.com</a></em> and (<a href="https://y.org/a_(b)">https://y.org/a_(b)</a>) then <a href="mailto:foo@bar.baz">foo@bar.baz</a>.</p>
+````````````````````````````````
+
+```````````````````````````````` example strikethrough
+~~a~~ ~b~ ~~~c~~~
+.
+<p><del>a</del> <del>b</del> ~~~c~~~</p>
+````````````````````````````````
+
+```````````````````````````````` example table
+| a | b |
+|:-:|--:|
+| 1 | 2 | 3 |
+| 4 |
+.
+<table>
+<thead>
+<tr>
+<th align="center">a</th>
+<th align="right">b</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td align="center">1</td>
+<td align="right">2</td>
+</tr>
+<tr>
+<td align="center">4</td>
+<td align="right"></td>
+</tr>
+</tbody>
+</table>
+````````````````````````````````
+
+```````````````````````````````` example disabled
+- [X] a
+- [ ] b
+.
+<ul>
+<li><input checked="" disabled="" type="checkbox"> a</li>
+<li><input disabled="" type="checkbox"> b</li>
+</ul>
+````````````````````````````````

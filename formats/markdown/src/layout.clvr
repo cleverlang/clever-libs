@@ -1,0 +1,159 @@
+package markdown
+
+// The workspace (`ws`, U32 words) and the arena (bytes), and the results.
+//
+// ws:
+//   [0, HDR)                  the parser's state (S_ slots) and small tables
+//   nodes                     block nodes, NW words each, from NODE_BASE upward
+//   hash table                after the block phase, above the nodes
+//   inline scratch            tokens, delimiters, brackets, backtick runs (per leaf)
+//   refs                      link reference definitions, RW words each, from the top down
+// arena:
+//   [0, content top)          the content of the leaf blocks (lines with their container
+//                             prefixes removed, as commonmark.js's _string_content)
+//   scratch                   per leaf: decoded entities, normalized labels, table cells
+//   labels                    normalized reference labels, from the top down
+//
+// Results are sizes or errors: an error e is 0 - e (isErr).
+
+const ERR_OUT: U64 = 1u64        // the output buffer is too small (S_NEED has the size needed)
+const ERR_WS: U64 = 2u64         // the workspace is too small
+const ERR_ARENA: U64 = 3u64      // the arena is too small
+const ERR_INPUT: U64 = 4u64      // the input is too large (2^31 bytes or more)
+const ERR_MAX: U64 = 16u64
+
+inline fun perr(e: U64): U64 = 0u64 -% e
+inline fun isErr(r: U64): Bool = r > 0u64 -% ERR_MAX
+
+// flags
+const F_GFM: U64 = 1u64          // tables, strikethrough, task lists, extended autolinks, tag filter
+const F_SAFE: U64 = 2u64         // raw HTML escaped as text; javascript:/vbscript:/file:/data: links emptied
+const F_HARDBREAKS: U64 = 4u64   // soft line breaks rendered as <br />
+
+// state slots
+const S_NNODES: U64 = 0u64
+const S_NODE_LIM: U64 = 1u64
+const S_TIP: U64 = 2u64
+const S_OLDTIP: U64 = 3u64
+const S_LMC: U64 = 4u64
+const S_ALLCLOSED: U64 = 5u64
+const S_LINE: U64 = 6u64
+const S_OFF: U64 = 7u64
+const S_COL: U64 = 8u64
+const S_NNS: U64 = 9u64
+const S_NNSCOL: U64 = 10u64
+const S_INDENT: U64 = 11u64
+const S_BLANK: U64 = 12u64
+const S_PTAB: U64 = 13u64
+const S_LS: U64 = 14u64          // the current line: src[LS, LE)
+const S_LE: U64 = 15u64
+const S_ATOP: U64 = 16u64        // arena: end of content
+const S_ABOT: U64 = 17u64        // arena: start of the label area (top-down)
+const S_NREFS: U64 = 18u64
+const S_REFBOT: U64 = 19u64      // ws: lowest ref record
+const S_FLAGS: U64 = 20u64
+const S_ERR: U64 = 21u64
+const S_LASTNL: U64 = 22u64      // renderer: the last output was exactly "\n"
+const S_DISABLE: U64 = 23u64     // renderer: image alt depth (tags disabled)
+const S_NEED: U64 = 24u64        // the output size needed (low 32 bits), when ERR_OUT
+const S_NEEDHI: U64 = 25u64
+const S_HASH: U64 = 26u64        // ws offset of the hash table
+const S_HMASK: U64 = 27u64
+const S_IBASE: U64 = 28u64       // inline scratch: base, bump, limit
+const S_IBUMP: U64 = 29u64
+const S_ILIM: U64 = 30u64
+const S_SBASE: U64 = 31u64       // arena scratch: base, bump (limit: S_ABOT)
+const S_SBUMP: U64 = 32u64
+const S_THEAD: U64 = 33u64       // tokens: first, last
+const S_TTAIL: U64 = 34u64
+const S_DELIMS: U64 = 35u64      // top of the delimiter stack (0: none)
+const S_BRACKETS: U64 = 36u64    // top of the bracket stack
+const S_BSEQ: U64 = 37u64        // bracket sequence counter
+const S_LINKSEQ: U64 = 38u64     // brackets with seq <= this are inactive (unless images)
+const S_TICKS: U64 = 39u64       // backtick runs index (0: not built)
+const S_TICKMAX: U64 = 40u64
+const S_SUBJ0: U64 = 41u64       // the inline subject: arena[SUBJ0, SUBJ1)
+const S_SUBJ1: U64 = 42u64
+const S_MEMO_CMT: U64 = 43u64    // inline HTML: earliest failed search start for "-->"
+const S_MEMO_PI: U64 = 44u64     // "?>"
+const S_MEMO_CDATA: U64 = 45u64  // "]]>"
+const S_MEMO_DECL: U64 = 46u64   // ">"
+const S_TICKR: U64 = 47u64       // backtick runs: count
+const S_LINKS: U64 = 48u64       // ws: link records allocated (unused counter)
+const S_TABLECOLS: U64 = 49u64
+const S_OUTLINE: U64 = 50u64     // outline mode: count of headings
+const S_TBKILL: U64 = 51u64     // thematic break scans: first failure position
+const S_OB: U64 = 64u64          // openers_bottom[16]
+const HDR: U64 = 96u64
+const NODE_BASE: U64 = 96u64
+
+// node fields
+const NW: U64 = 18u64
+const N_TYPE: U64 = 0u64         // type | flags
+const N_PARENT: U64 = 1u64
+const N_FIRST: U64 = 2u64
+const N_LAST: U64 = 3u64
+const N_NEXT: U64 = 4u64
+const N_PREV: U64 = 5u64
+const N_CS: U64 = 6u64           // content: arena[CS, CE)
+const N_CE: U64 = 7u64
+const N_L0: U64 = 8u64           // first and last line
+const N_L1: U64 = 9u64
+const N_A: U64 = 10u64           // list: bullet | delim << 8 | markerOffset << 16 | padding << 24;
+                                 // fence: char | offset << 8; heading: level; html: type; table: columns
+const N_B: U64 = 11u64           // list: start; fence: length
+const N_C: U64 = 12u64           // fence info: arena[C, D); table: delimiter row arena[C, D)
+const N_D: U64 = 13u64
+const N_DEPTH: U64 = 14u64
+const N_PBF: U64 = 15u64         // depth of the deepest open ancestor-or-self that a blank line does not continue
+const N_PMV: U64 = 16u64         // depth of the deepest open ancestor-or-self list item
+const N_X: U64 = 17u64
+
+// node types
+const T_DOC: U32 = 1u32
+const T_BQ: U32 = 2u32
+const T_LIST: U32 = 3u32
+const T_ITEM: U32 = 4u32
+const T_PARA: U32 = 5u32
+const T_HEADING: U32 = 6u32
+const T_HR: U32 = 7u32
+const T_CODE: U32 = 8u32
+const T_HTML: U32 = 9u32
+const T_TABLE: U32 = 10u32
+const T_TROW: U32 = 11u32
+
+// node flags (in N_TYPE above the low byte)
+const NF_OPEN: U32 = 0x100u32
+const NF_FENCED: U32 = 0x200u32
+const NF_TIGHT: U32 = 0x400u32
+const NF_ORDERED: U32 = 0x800u32
+const NF_TASK: U32 = 0x1000u32
+const NF_CHECKED: U32 = 0x2000u32
+const NF_HASSTART: U32 = 0x4000u32
+const NF_DEAD: U32 = 0x8000u32
+
+// ref records (from the top of ws down)
+const RW: U64 = 8u64
+const R_LS: U64 = 0u64           // normalized label: arena[LS, LS + LL)
+const R_LL: U64 = 1u64
+const R_HASH: U64 = 2u64
+const R_DS: U64 = 3u64           // raw destination
+const R_DL: U64 = 4u64
+const R_TS: U64 = 5u64           // raw title (TL 0: none)
+const R_TL: U64 = 6u64
+
+inline fun nb(id: U32): U64 = NODE_BASE +% (id.toU64() *% NW)
+inline fun nget(ws: &Slice<U32>, id: U32, f: U64): U32 = rd(ws, nb(id) +% f)
+inline fun nget64(ws: &Slice<U32>, id: U32, f: U64): U64 = rd64(ws, nb(id) +% f)
+inline fun nset(ws: &mut Slice<U32>, id: U32, f: U64, v: U32) { wr(ws, nb(id) +% f, v) }
+inline fun nset64(ws: &mut Slice<U32>, id: U32, f: U64, v: U64) { wr64(ws, nb(id) +% f, v) }
+inline fun ntype(ws: &Slice<U32>, id: U32): U32 = nget(ws, id, N_TYPE) & 0xffu32
+inline fun nflag(ws: &Slice<U32>, id: U32, f: U32): Bool = (nget(ws, id, N_TYPE) & f) != 0u32
+inline fun nsetflag(ws: &mut Slice<U32>, id: U32, f: U32, on: Bool) {
+  val t = nget(ws, id, N_TYPE)
+  nset(ws, id, N_TYPE, if (on) { t | f } else { t & ~f })
+}
+inline fun sget(ws: &Slice<U32>, s: U64): U64 = rd64(ws, s)
+inline fun sset(ws: &mut Slice<U32>, s: U64, v: U64) { wr64(ws, s, v) }
+inline fun failWith(ws: &mut Slice<U32>, e: U64) { if (rd(ws, S_ERR) == 0u32) { wr64(ws, S_ERR, e) } }
+inline fun hasFlag(ws: &Slice<U32>, f: U64): Bool = (sget(ws, S_FLAGS) & f) != 0u64

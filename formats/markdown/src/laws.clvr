@@ -1,0 +1,196 @@
+package markdown
+
+// Laws: the error encoding, the size hints, the character classes, and the sortedness the
+// binary searches over the generated tables rely on (tables.clvr).
+
+law perr_is_error(code: U64): !(code >= 1u64 && code < ERR_MAX) || isErr(perr(code))
+  proof by bv
+law error_code_roundtrip(code: U64): !(code >= 1u64 && code < ERR_MAX) || 0u64 -% perr(code) == code
+  proof by bv
+// output lengths (below 2^63) are never mistaken for errors
+law length_not_error(n: U64): !(n < 0x8000000000000000u64) || !isErr(n)
+  proof by bv
+law ws_size_ok(n: U64): !(n < 0x7fff0000u64) || (clever_md_ws_size(n) >= MIN_WS && clever_md_ws_size(n) < 0x700000000u64)
+  proof by bv
+law arena_size_ok(n: U64): !(n < 0x7fff0000u64) || (clever_md_arena_size(n) >= 64u64 && clever_md_arena_size(n) < 0x700000000u64)
+  proof by bv
+law lower_idem(c: U8): lower(lower(c)) == lower(c)
+  proof by bv
+law lower_only_upper(c: U8): lower(c) == c || (c >= 65u8 && c <= 90u8)
+  proof by bv
+law hex_digit_value(c: U8): !isHex(c) || hexVal(c) < 16u64
+  proof by bv
+
+// emitEsc's literal selection. LIT_N means a byte left in the plain run.
+// cc_table checks the dispatch against the renderer's actual character table.
+inline fun escapeId(c: U8): U64 =
+  if (c == 38u8) { L_AMP } else if (c == 60u8) { L_LT }
+  else if (c == 62u8) { L_GTE } else if (c == 34u8) { L_QUOT } else { LIT_N }
+
+law escape_exact_domain(c: U8):
+  (escapeId(c) < LIT_N) == (c == 34u8 || c == 38u8 || c == 60u8 || c == 62u8)
+  proof by bv
+
+law escape_distinct(a: U8, b: U8):
+  !(escapeId(a) < LIT_N && escapeId(a) == escapeId(b)) || a == b
+  proof by bv
+
+// The renderer flushes [run,p), emits an entity and resumes at p+1.
+// Every input byte is charged once, even on consecutive escapes.
+law escape_flush_partition(run: U64, p: U64, end: U64):
+  !(run <= p && p < end) ||
+    (p -% run +% 1u64 +% (end -% (p +% 1u64)) == end -% run && end -% (p +% 1u64) < end -% run)
+  proof by bv
+
+law escape_output_budget(n: U64, written: U64, width: U64):
+  !(n < 0xfff00000u64 && written <= n *% 6u64 && width >= 1u64 && width <= 6u64) ||
+    (written +% width > written && written +% width <= (n +% 1u64) *% 6u64 && !isErr(written +% width))
+  proof by bv
+
+// The generated literals, packed low byte first, must really spell &amp; &lt; &gt; &quot;.
+fun escapeWord(id: U64): U64 {
+  if (id >= LIT_N) { return 0u64 }
+  val n = LIT_LEN[id].toU64()
+  val s = LIT_OFF[id].toU64()
+  if (n > 6u64 || s +% n > LIT_DATA.len) { return 0u64 }
+  var word = n << 48
+  for (i in 0u64 until n) {
+    if (s +% i < LIT_DATA.len) { word = word | (LIT_DATA[s +% i].toU64() << (8u64 *% i)) }
+  }
+  word
+}
+law escape_spellings():
+  escapeWord(escapeId(38u8)) == 0x05003b706d6126u64 && escapeWord(escapeId(60u8)) == 0x0400003b746c26u64
+  && escapeWord(escapeId(62u8)) == 0x0400003b746726u64 && escapeWord(escapeId(34u8)) == 0x063b746f757126u64
+  proof by decide
+
+// startAtx rejects a run outside 1..6 rather than rendering a clamped invalid heading.
+// For accepted runs the clamp is the identity, including after the U32 node round trip.
+inline fun clampHeading(k: U64): U64 = if (k < 1u64) { 1u64 } else if (k > 6u64) { 6u64 } else { k }
+inline fun headingDigit(k: U32): U8 = (48u64 +% k.toU64() % 10u64).truncU8()
+
+law heading_clamp_range(k: U64):
+  clampHeading(k) >= 1u64 && clampHeading(k) <= 6u64 && clampHeading(clampHeading(k)) == clampHeading(k)
+  proof by bv
+
+law atx_accepts_exact_levels(k: U64):
+  (k < 1u64 || k > 6u64) == (clampHeading(k) != k)
+  proof by bv
+
+law heading_digit_roundtrip(k: U64):
+  !(k >= 1u64 && k <= 6u64) ||
+    (headingDigit(k.truncU32()).toU64() -% 48u64 == k && headingDigit(k.truncU32()) >= 49u8
+      && headingDigit(k.truncU32()) <= 54u8)
+  proof by bv
+
+law setext_heading_digit(m: U8):
+  !(m == 61u8 || m == 45u8) ||
+    headingDigit(if (m == 61u8) { 1u32 } else { 2u32 }) == (if (m == 45u8) { 50u8 } else { 49u8 })
+  proof by bv
+
+// Unescaped parentheses in linkDest. NONE64 denotes a stop (outer close or too deep).
+inline fun linkParen(d: U64, c: U8): U64 =
+  if (c == 40u8) { if (d +% 1u64 > 32u64) { NONE64 } else { d +% 1u64 } }
+  else if (c == 41u8) { if (d < 1u64) { NONE64 } else { d -% 1u64 } } else { d }
+
+law link_depth_preserved(d: U64, c: U8):
+  d > 32u64 || (linkParen(d, c) == NONE64 || linkParen(d, c) <= 32u64)
+  proof by bv
+
+law link_stop_boundaries(d: U64, c: U8):
+  d > 32u64 || (linkParen(d, c) == NONE64) == ((c == 40u8 && d == 32u64) || (c == 41u8 && d == 0u64))
+  proof by bv
+
+law link_balanced_pair(d: U64):
+  d >= 32u64 || (linkParen(d, 40u8) > d && linkParen(linkParen(d, 40u8), 41u8) == d)
+  proof by bv
+
+// Linear scan measures for link escapes, plain runs and the inline loop. A two-byte
+// token is consumed only after the lookahead succeeds, even at the word boundary.
+inline fun scanNext(p: U64, end: U64, pair: Bool): U64 =
+  if (pair && p +% 1u64 < end) { p +% 2u64 } else { p +% 1u64 }
+
+law scan_remaining_decreases(p: U64, end: U64, pair: Bool):
+  p >= end || (scanNext(p, end, pair) <= end && end -% scanNext(p, end, pair) < end -% p)
+  proof by bv
+
+law scan_no_partial_pair(p: U64, end: U64):
+  p >= end || scanNext(p, end, true) -% p == (if (end -% p >= 2u64) { 2u64 } else { 1u64 })
+  proof by bv
+
+law scan_run_charge(start: U64, p: U64, q: U64, end: U64):
+  !(start <= p && p < q && q <= end) ||
+    (p -% start +% (q -% p) == q -% start && q -% start <= end -% start && end -% q < end -% p)
+  proof by bv
+
+// the class table agrees with its definitions on all 256 bytes
+fun ccTableOk(): Bool {
+  for (i in 0u64 until 256u64) {
+    val c = i.truncU8()
+    val k = CC[c]
+    val punct = (c >= 33u8 && c <= 47u8) || (c >= 58u8 && c <= 64u8) || (c >= 91u8 && c <= 96u8) || (c >= 123u8 && c <= 126u8)
+    val space = c == 32u8 || (c >= 9u8 && c <= 13u8)
+    val alnum = isDigit(c) || isAlpha(c)
+    val esc = escapeId(c) < LIT_N
+    if (((k & K_PUNCT) != 0u8) != punct) { return false }
+    if (((k & K_SPACE) != 0u8) != space) { return false }
+    if (((k & K_ALNUM) != 0u8) != alnum) { return false }
+    if (((k & K_ESCSP) != 0u8) != esc) { return false }
+    if (((k & K_TILDE) != 0u8) != (c == 126u8)) { return false }
+  }
+  true
+}
+law cc_table(): ccTableOk()
+  proof by decide
+
+// the binary searches: keys strictly increasing, ranges disjoint and ordered, 16 halvings
+// enough for every table
+fun punctSorted(): Bool {
+  for (i in 0u64 until PUNCT_N) {
+    if (PUNCT_LO[i] > PUNCT_HI[i]) { return false }
+    if (i +% 1u64 < PUNCT_N && PUNCT_HI[i] >= PUNCT_LO[i +% 1u64]) { return false }
+  }
+  PUNCT_N < 65536u64
+}
+law punct_ranges_sorted(): punctSorted()
+  proof by decide
+
+fun foldSorted(): Bool {
+  for (i in 0u64 until FOLD_N) {
+    if (i +% 1u64 < FOLD_N && FOLD_K[i] >= FOLD_K[i +% 1u64]) { return false }
+  }
+  FOLD_N < 65536u64
+}
+law fold_keys_sorted(): foldSorted()
+  proof by decide
+
+// entity names: offsets increasing, names nonempty and strictly increasing bytewise
+fun entSorted(): Bool {
+  if (ENT_OFF[0u64] != 0u32 || ENT_OFF[ENT_N].toU64() != 14004u64) { return false }
+  for (i in 0u64 until ENT_N) {
+    val s = ENT_OFF[i].toU64()
+    val e = ENT_OFF[i +% 1u64].toU64()
+    if (e <= s || e > 14004u64 || e -% s > 40u64) { return false }
+    if (i +% 1u64 < ENT_N) {
+      val e2 = ENT_OFF[i +% 2u64].toU64()
+      if (e2 <= e || e2 > 14004u64) { return false }
+      var less = false
+      var decided = false
+      for (k in 0u64 until 40u64) {
+        if (!decided) {
+          if (s +% k >= e) { less = e2 > e; decided = true }
+          else if (e +% k >= e2) { decided = true }
+          else {
+            val a = ENT_NAMES[s +% k]
+            val b = ENT_NAMES[e +% k]
+            if (a < b) { less = true; decided = true } else if (a > b) { decided = true }
+          }
+        }
+      }
+      if (!less) { return false }
+    }
+  }
+  ENT_N < 65536u64
+}
+// tested, not proven: `decide` over the whole table is rejected by the kernel (tests/tested_laws.txt)
+law entity_names_sorted(): entSorted()

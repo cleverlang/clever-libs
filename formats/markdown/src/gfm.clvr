@@ -1,0 +1,448 @@
+package markdown
+
+// GFM extensions (cmark-gfm semantics): tables, extended autolinks. Strikethrough is in the
+// delimiter algorithm (inlines.clvr), task list items in the block phase, the tag filter in
+// html.clvr.
+
+// ---------------------------------------------------------------- tables
+
+inline fun isTableSpace(c: U8): Bool = c == 32u8 || c == 9u8 || c == 11u8 || c == 12u8
+
+// [|] table_spacechar* at p: its length (0: no pipe)
+fun cellEnd(b: &Bytes, p: U64, e: U64): U64 {
+  if (p >= e || at(b, p) != 124u8) { return 0u64 }
+  var q = p +% 1u64
+  for (it in 0u64 until e -% q +% 1u64) {
+    if (q >= e || !isTableSpace(at(b, q))) { break }
+    q = q +% 1u64
+  }
+  q -% p
+}
+
+// (escaped pipe | not a pipe)* at p: its length
+fun cellLen(b: &Bytes, p: U64, e: U64): U64 {
+  var q = p
+  for (it in 0u64 until e -% p +% 1u64) {
+    if (q >= e) { break }
+    val c = at(b, q)
+    if (c == 92u8 && q +% 1u64 < e && at(b, q +% 1u64) == 124u8) { q = q +% 2u64 }
+    else if (c == 124u8) { break }
+    else { q = q +% 1u64 }
+  }
+  q -% p
+}
+
+// The number of cells of the row b[s, e) (cmark-gfm row_from_string on one line), 0: none
+fun rowCells(b: &Bytes, s: U64, e: U64): U64 {
+  var off = s +% cellEnd(b, s, e)
+  var n = 0u64
+  for (it in 0u64 until e -% s +% 2u64) {
+    if (off >= e) { break }
+    val cm = cellLen(b, off, e)
+    val pm = cellEnd(b, off +% cm, e)
+    if (cm != 0u64 || pm != 0u64) { n = n +% 1u64 }
+    off = off +% cm +% pm
+    if (pm == 0u64) { break }
+  }
+  n
+}
+
+// scan_table_start: [|]? marker ([|] marker)* [|]? spaces, end; marker: spaces :? -+ :? spaces
+fun isDelimRow(b: &Bytes, s: U64, e: U64): Bool {
+  var p = s
+  if (p < e && at(b, p) == 124u8) { p = p +% 1u64 }
+  var markers = 0u64
+  for (it in 0u64 until e -% s +% 2u64) {
+    // a marker
+    var q = p
+    for (j in 0u64 until e -% q +% 1u64) { if (q >= e || !isTableSpace(at(b, q))) { break }; q = q +% 1u64 }
+    if (q < e && at(b, q) == 58u8) { q = q +% 1u64 }
+    val d0 = q
+    for (j in 0u64 until e -% q +% 1u64) { if (q >= e || at(b, q) != 45u8) { break }; q = q +% 1u64 }
+    if (q == d0) {
+      // no marker here: the end (after an optional trailing pipe) must follow
+      if (markers == 0u64) { return false }
+      var r = p
+      for (j in 0u64 until e -% r +% 1u64) { if (r >= e || !isTableSpace(at(b, r))) { break }; r = r +% 1u64 }
+      return r >= e
+    }
+    if (q < e && at(b, q) == 58u8) { q = q +% 1u64 }
+    for (j in 0u64 until e -% q +% 1u64) { if (q >= e || !isTableSpace(at(b, q))) { break }; q = q +% 1u64 }
+    markers = markers +% 1u64
+    if (q >= e) { return true }
+    if (at(b, q) != 124u8) { return false }
+    p = q +% 1u64
+  }
+  false
+}
+
+// A table interrupting the paragraph `para` at the current line (a delimiter row whose
+// cell count is that of the paragraph's last line).
+fun startTable(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>, para: U32): Bool {
+  val le = sget(ws, S_LE)
+  val p = sget(ws, S_NNS)
+  if (!isDelimRow(src, p, le)) { return false }
+  val dcols = rowCells(src, p, le)
+  val cs = nget64(ws, para, N_CS)
+  val ce = nget64(ws, para, N_CE)
+  if (ce <= cs) { return false }
+  // the last line of the paragraph (its content ends with "\n")
+  val he = ce -% 1u64
+  var hs = he
+  for (it in 0u64 until he -% cs +% 1u64) {
+    if (hs <= cs || at(arena, hs -% 1u64) == 10u8) { break }
+    hs = hs -% 1u64
+  }
+  val hcols = rowCells(arena, hs, he)
+  if (hcols == 0u64 || hcols != dcols) { return false }
+  val line = sget(ws, S_LINE)
+  if (hs > cs) {
+    nset64(ws, para, N_CE, hs)
+    finalize(src, arena, ws, para, line -% 1u64)
+  } else {
+    val parent = nget(ws, para, N_PARENT)
+    unlinkNode(ws, para)
+    sset(ws, S_TIP, parent.toU64())
+  }
+  val table = addChild(src, arena, ws, T_TABLE, dcols.truncU32())
+  nset64(ws, table, N_CS, hs)
+  nset64(ws, table, N_CE, he)
+  nset64(ws, table, N_L0, line -% 1u64)
+  val d0 = sget(ws, S_ATOP)
+  arenaAppend(arena, ws, src, p, le)
+  nset64(ws, table, N_C, d0)
+  nset64(ws, table, N_D, sget(ws, S_ATOP))
+  advanceToEnd(ws)
+  true
+}
+
+fun addTableRow(src: &Bytes, arena: &mut Bytes, ws: &mut Slice<U32>, table: U32) {
+  val row = newNode(ws, T_TROW, sget(ws, S_LINE), sget(ws, S_ATOP))
+  if (row == 0u32) { return }
+  arenaAppend(arena, ws, src, sget(ws, S_OFF), sget(ws, S_LE))
+  nset64(ws, row, N_CE, sget(ws, S_ATOP))
+  nsetflag(ws, row, NF_OPEN, false)
+  appendChild(ws, table, row)
+}
+
+// The alignment of delimiter cell i: 0 none, 1 left, 2 center, 3 right
+fun cellAlign(b: &Bytes, s: U64, e: U64, i: U64): U64 {
+  var off = s +% cellEnd(b, s, e)
+  var n = 0u64
+  for (it in 0u64 until e -% s +% 2u64) {
+    if (off >= e) { break }
+    val cm = cellLen(b, off, e)
+    val pm = cellEnd(b, off +% cm, e)
+    if (cm != 0u64 || pm != 0u64) {
+      if (n == i) {
+        var a = off
+        var z = off +% cm
+        for (j in 0u64 until cm +% 1u64) { if (a >= z || !isWsChar(at(b, a))) { break }; a = a +% 1u64 }
+        for (j in 0u64 until cm +% 1u64) { if (z <= a || !isWsChar(at(b, z -% 1u64))) { break }; z = z -% 1u64 }
+        if (z <= a) { return 0u64 }
+        val l = at(b, a) == 58u8
+        val r = at(b, z -% 1u64) == 58u8
+        return if (l && r) { 2u64 } else if (r) { 3u64 } else if (l) { 1u64 } else { 0u64 }
+      }
+      n = n +% 1u64
+    }
+    off = off +% cm +% pm
+    if (pm == 0u64) { break }
+  }
+  0u64
+}
+
+// Renders the cells of the row arena[s, e) as `th` or `td`, exactly `cols` of them.
+fun renderRow(out: &mut Bytes, o0: U64, arena: &mut Bytes, ws: &mut Slice<U32>, table: U32, s: U64, e: U64, head: Bool): U64 {
+  val cols = nget64(ws, table, N_A)
+  val ds = nget64(ws, table, N_C)
+  val de = nget64(ws, table, N_D)
+  var o = emitLit(out, o0, L_TR)
+  var off = s +% cellEnd(arena, s, e)
+  var n = 0u64
+  var more = true
+  for (it in 0u64 until e -% s +% cols +% 2u64) {
+    if (n >= cols) { break }
+    var cs = 0u64
+    var cm = 0u64
+    var have = false
+    if (more && off < e) {
+      cm = cellLen(arena, off, e)
+      val pm = cellEnd(arena, off +% cm, e)
+      if (cm != 0u64 || pm != 0u64) { have = true; cs = off }
+      off = off +% cm +% pm
+      if (pm == 0u64) { more = false }
+    } else { more = false }
+    if (have || !more) {
+      val al = cellAlign(arena, ds, de, n)
+      o = emitLit(out, o, if (head) { L_TH } else { L_TD })
+      if (al == 1u64) { o = emitLit(out, o, L_AL_LEFT) } else if (al == 2u64) { o = emitLit(out, o, L_AL_CENTER) }
+      else if (al == 3u64) { o = emitLit(out, o, L_AL_RIGHT) }
+      o = emitLit(out, o, L_GT)
+      if (have) {
+        // the cell, pipes unescaped, trimmed, as inlines
+        sset(ws, S_SBUMP, sget(ws, S_SBASE))
+        val d = salloc(arena, ws, cm +% 1u64)
+        if (d != NONE64) {
+          var w = d
+          var q = cs
+          for (j in 0u64 until cm +% 1u64) {
+            if (q >= cs +% cm) { break }
+            val c = at(arena, q)
+            if (c == 92u8 && q +% 1u64 < cs +% cm && at(arena, q +% 1u64) == 124u8) { put(arena, w, 124u8); q = q +% 2u64 }
+            else { put(arena, w, c); q = q +% 1u64 }
+            w = w +% 1u64
+          }
+          sset(ws, S_SBUMP, w)
+          parseInlines(arena, ws, d, w)
+          o = renderTokens(out, o, arena, ws)
+        }
+      }
+      o = emitLit(out, o, if (head) { L_TH_END } else { L_TD_END })
+      n = n +% 1u64
+    }
+  }
+  emitLit(out, o, L_TR_END)
+}
+
+fun renderTable(out: &mut Bytes, o0: U64, arena: &mut Bytes, ws: &mut Slice<U32>, table: U32): U64 {
+  var o = cr(out, o0, ws)
+  o = emitLit(out, o, L_TABLE)
+  o = emitLit(out, o, L_THEAD)
+  o = renderRow(out, o, arena, ws, table, nget64(ws, table, N_CS), nget64(ws, table, N_CE), true)
+  o = emitLit(out, o, L_THEAD_END)
+  var row = nget(ws, table, N_FIRST)
+  if (row != 0u32) { o = emitLit(out, o, L_TBODY) }
+  val hasBody = row != 0u32
+  for (it in 0u64 until sget(ws, S_NNODES) +% 1u64) {
+    if (row == 0u32) { break }
+    o = renderRow(out, o, arena, ws, table, nget64(ws, row, N_CS), nget64(ws, row, N_CE), false)
+    row = nget(ws, row, N_NEXT)
+  }
+  if (hasBody) { o = emitLit(out, o, L_TBODY_END) }
+  o = emitLit(out, o, L_TABLE_END)
+  sset(ws, S_LASTNL, 0u64)
+  cr(out, o, ws)
+}
+
+// ---------------------------------------------------------------- extended autolinks
+
+inline fun isHostChar(c: U8): Bool = isAlnum(c) || c >= 0x80u8
+
+// cmark-gfm check_domain over b[s, e): the length validated, 0 if not a domain
+fun checkDomain(b: &Bytes, s: U64, e: U64, allowShort: Bool): U64 {
+  val size = e -% s
+  if (size < 2u64) { return 0u64 }
+  var np = 0u64
+  var u1 = 0u64
+  var u2 = 0u64
+  var i = 1u64
+  for (it in 0u64 until size) {
+    if (i >= size -% 1u64) { break }
+    val c = at(b, s +% i)
+    if (c == 92u8 && i < size -% 2u64) { i = i +% 1u64 }
+    val d = at(b, s +% i)
+    if (d == 95u8) { u2 = u2 +% 1u64 }
+    else if (d == 46u8) { u1 = u2; u2 = 0u64; np = np +% 1u64 }
+    else if (!isHostChar(d) && d != 45u8) { break }
+    i = i +% 1u64
+  }
+  if (u1 > 0u64 || u2 > 0u64) { return 0u64 }
+  if (allowShort) { i } else if (np > 0u64) { i } else { 0u64 }
+}
+
+// cmark-gfm autolink_delim: the link's end after trimming b[s, s + n)
+fun autolinkDelim(b: &Bytes, s: U64, n0: U64): U64 {
+  var n = n0
+  for (k in 0u64 until n0) {
+    if (at(b, s +% k) == 60u8) { n = k; break }
+  }
+  var opening = 0u64
+  var closing = 0u64
+  for (k in 0u64 until n) {
+    val c = at(b, s +% k)
+    if (c == 40u8) { opening = opening +% 1u64 } else if (c == 41u8) { closing = closing +% 1u64 }
+  }
+  for (it in 0u64 until n0 +% 1u64) {
+    if (n == 0u64) { break }
+    val c = at(b, s +% n -% 1u64)
+    if (c == 63u8 || c == 33u8 || c == 46u8 || c == 44u8 || c == 58u8 || c == 42u8 || c == 95u8 || c == 126u8
+        || c == 39u8 || c == 34u8) {
+      n = n -% 1u64
+    } else if (c == 59u8) {
+      // an entity reference at the end: &[alpha]+;
+      var ne = n -% 2u64
+      for (j in 0u64 until n +% 1u64) {
+        if (ne == 0u64 || ne >= n || !isAlpha(at(b, s +% ne))) { break }
+        ne = ne -% 1u64
+      }
+      if (n >= 2u64 && ne < n -% 2u64 && at(b, s +% ne) == 38u8) { n = ne } else { n = n -% 1u64 }
+    } else if (c == 41u8) {
+      if (closing <= opening) { break }
+      closing = closing -% 1u64
+      n = n -% 1u64
+    } else { break }
+  }
+  n
+}
+
+// One extended autolink in the run arena[rs, re) found at i (a trigger): (start, end, flags)
+// or start NONE64.
+fun gfmLinkAt(arena: &Bytes, ws: &Slice<U32>, rs: U64, re: U64, i: U64): (U64, U64, U32) {
+  val c = at(arena, i)
+  val s0 = sget(ws, S_SUBJ0)
+  if (c == 119u8) {
+    // www.
+    if (i > s0) {
+      val pc = at(arena, i -% 1u64)
+      if (!(pc == 42u8 || pc == 95u8 || pc == 126u8 || pc == 40u8 || isWsChar(pc))) { return (NONE64, 0u64, 0u32) }
+    }
+    if (re -% i < 4u64 || at(arena, i +% 1u64) != 119u8 || at(arena, i +% 2u64) != 119u8 || at(arena, i +% 3u64) != 46u8) {
+      return (NONE64, 0u64, 0u32)
+    }
+    if (checkDomain(arena, i, re, false) == 0u64) { return (NONE64, 0u64, 0u32) }
+    var e = i
+    for (it in 0u64 until re -% i +% 1u64) {
+      if (e >= re || isWsChar(at(arena, e)) || at(arena, e) == 60u8) { break }
+      e = e +% 1u64
+    }
+    val n = autolinkDelim(arena, i, e -% i)
+    if (n == 0u64) { return (NONE64, 0u64, 0u32) }
+    return (i, i +% n, AF_HTTP)
+  }
+  if (c == 58u8) {
+    // scheme://
+    if (re -% i < 4u64 || at(arena, i +% 1u64) != 47u8 || at(arena, i +% 2u64) != 47u8) { return (NONE64, 0u64, 0u32) }
+    var st = i
+    for (it in 0u64 until 8u64) {
+      if (st <= rs || !isAlpha(at(arena, st -% 1u64))) { break }
+      st = st -% 1u64
+    }
+    val sl = i -% st
+    val ok = (sl == 4u64 && lower(at(arena, st)) == 104u8 && lower(at(arena, st +% 1u64)) == 116u8 && lower(at(arena, st +% 2u64)) == 116u8 && lower(at(arena, st +% 3u64)) == 112u8)
+      || (sl == 5u64 && lower(at(arena, st)) == 104u8 && lower(at(arena, st +% 1u64)) == 116u8 && lower(at(arena, st +% 2u64)) == 116u8 && lower(at(arena, st +% 3u64)) == 112u8 && lower(at(arena, st +% 4u64)) == 115u8)
+      || (sl == 3u64 && lower(at(arena, st)) == 102u8 && lower(at(arena, st +% 1u64)) == 116u8 && lower(at(arena, st +% 2u64)) == 112u8)
+    if (!ok || i +% 3u64 >= re || !isAlnum(at(arena, i +% 3u64))) { return (NONE64, 0u64, 0u32) }
+    val dl = checkDomain(arena, i +% 3u64, re, true)
+    if (dl == 0u64) { return (NONE64, 0u64, 0u32) }
+    var e = i +% 3u64 +% dl
+    for (it in 0u64 until re -% e +% 1u64) {
+      if (e >= re || isWsChar(at(arena, e)) || at(arena, e) == 60u8) { break }
+      e = e +% 1u64
+    }
+    val n = autolinkDelim(arena, st, e -% st)
+    if (n == 0u64) { return (NONE64, 0u64, 0u32) }
+    return (st, st +% n, 0u32)
+  }
+  if (c == 64u8) {
+    // email: the local part before, the domain after
+    var st = i
+    for (it in 0u64 until i -% rs +% 1u64) {
+      if (st <= rs) { break }
+      val d = at(arena, st -% 1u64)
+      if (isAlnum(d) || d == 46u8 || d == 43u8 || d == 45u8 || d == 95u8) { st = st -% 1u64 }
+      else if (d == 47u8) { return (NONE64, 0u64, 0u32) }
+      else { break }
+    }
+    if (st == i) { return (NONE64, 0u64, 0u32) }
+    var nb = 0u64
+    var np = 0u64
+    var k = 0u64
+    val size = re -% i
+    for (it in 0u64 until size +% 1u64) {
+      if (k >= size) { break }
+      val d = at(arena, i +% k)
+      if (isAlnum(d)) { }
+      else if (d == 64u8) { nb = nb +% 1u64 }
+      else if (d == 46u8 && k +% 1u64 < size && isAlnum(at(arena, i +% k +% 1u64))) { np = np +% 1u64 }
+      else if (d != 45u8 && d != 95u8) { break }
+      k = k +% 1u64
+    }
+    if (k < 2u64 || nb != 1u64 || np == 0u64) { return (NONE64, 0u64, 0u32) }
+    val lastc = at(arena, i +% k -% 1u64)
+    if (!isAlpha(lastc) && lastc != 46u8) { return (NONE64, 0u64, 0u32) }
+    val n = autolinkDelim(arena, i, k)
+    if (n == 0u64) { return (NONE64, 0u64, 0u32) }
+    return (st, i +% n, AF_MAILTO)
+  }
+  (NONE64, 0u64, 0u32)
+}
+
+// Extended autolinks in the text runs outside links (after emphasis, as cmark-gfm's
+// postprocessing sees merged text).
+fun gfmAutolinks(arena: &mut Bytes, ws: &mut Slice<U32>) {
+  var t = sget(ws, S_THEAD)
+  var inLink = 0u64
+  val s0 = sget(ws, S_SUBJ0)
+  val s1 = sget(ws, S_SUBJ1)
+  val bound = sget(ws, S_IBUMP) -% sget(ws, S_IBASE) +% 1u64
+  for (it in 0u64 until bound) {
+    if (t == 0u64) { break }
+    val k = tkind(ws, t)
+    if (k == TK_LINK) { inLink = inLink +% 1u64 }
+    if (k == TK_LINK_END && inLink > 0u64) { inLink = inLink -% 1u64 }
+    if (k == TK_TEXT && inLink == 0u64 && ta(ws, t) >= s0 && ta(ws, t) < s1) {
+      // the run of contiguous text tokens from t
+      val rs = ta(ws, t)
+      var re = rs +% tb(ws, t)
+      var last = t
+      for (j in 0u64 until bound) {
+        val nx = tnext(ws, last)
+        if (nx == 0u64 || tkind(ws, nx) != TK_TEXT || ta(ws, nx) != re) { break }
+        re = re +% tb(ws, nx)
+        last = nx
+      }
+      t = linkifyRun(arena, ws, t, last, rs, re)
+    }
+    t = tnext(ws, t)
+  }
+}
+
+// Linkify arena[rs, re) held by the tokens first..last; returns the last token of the run.
+fun linkifyRun(arena: &mut Bytes, ws: &mut Slice<U32>, first: U64, last: U64, rs: U64, re: U64): U64 {
+  var cur = first          // the token after which new tokens go
+  var done = rs            // text before this is emitted
+  var i = rs
+  var any = false
+  for (it in 0u64 until re -% rs +% 1u64) {
+    if (i >= re) { break }
+    val c = at(arena, i)
+    var step = 1u64
+    if (c == 119u8 || c == 58u8 || c == 64u8) {
+      val (ls, le, fl) = gfmLinkAt(arena, ws, done, re, i)
+      if (ls != NONE64 && ls >= done && le > ls && le <= re) {
+        if (!any) {
+          // the first token keeps the text before the link; the rest of the run is replaced
+          var x = if (first == last) { 0u64 } else { tnext(ws, first) }
+          for (j in 0u64 until re -% rs +% 1u64) {
+            if (x == 0u64) { break }
+            val nx = tnext(ws, x)
+            tsetkind(ws, x, TK_DEAD)
+            if (x == last) { break }
+            x = nx
+          }
+          tseta(ws, first, rs)
+          tsetb(ws, first, ls -% rs)
+          if (ls == rs) { tsetkind(ws, first, TK_DEAD) }
+          any = true
+        } else if (ls > done) {
+          cur = tokInsertAfter(ws, cur, TK_TEXT, done, ls -% done)
+        }
+        cur = tokInsertAfter(ws, cur, TK_AUTO | (fl << 8), ls, le -% ls)
+        done = le
+        step = le -% i
+      }
+    }
+    i = i +% step
+  }
+  if (!any) { return last }
+  if (re > done) { cur = tokInsertAfter(ws, cur, TK_TEXT, done, re -% done) }
+  // skip the dead remainder of the original run
+  var x = cur
+  for (j in 0u64 until re -% rs +% 2u64) {
+    val nx = tnext(ws, x)
+    if (nx == 0u64 || tkind(ws, nx) != TK_DEAD) { break }
+    x = nx
+  }
+  x
+}

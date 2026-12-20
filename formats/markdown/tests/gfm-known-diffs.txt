@@ -1,0 +1,23 @@
+# GFM spec examples (tests/gfm-spec.txt, cmark-gfm's 0.29.0.gfm spec) whose expected HTML we
+# do not produce in GFM mode, each checked by hand. Format: example number, reason.
+# The spec's CommonMark examples are run by cmark-gfm without the extensions; we run all of
+# them with every extension on, so the tag filter and extended autolinks change some.
+140 tagfilter: <script> block HTML is filtered with the extension on
+141 tagfilter: <style>
+142 tagfilter: <style>
+145 tagfilter: <style>
+147 tagfilter: <script>
+610 extended autolink inside a non-autolink <...> with the extension on
+614 extended (email) autolink with the extension on
+616 extended autolink with the extension on
+619 extended autolink with the extension on
+620 extended (email) autolink with the extension on
+398 CommonMark 0.30: nested strong (the rule against <strong> directly in <strong> was dropped)
+426 CommonMark 0.30: nested strong
+434 CommonMark 0.30: nested strong
+435 CommonMark 0.30: nested strong
+436 CommonMark 0.30: nested strong
+473 CommonMark 0.30: nested strong
+474 CommonMark 0.30: nested strong
+475 CommonMark 0.30: nested strong
+477 CommonMark 0.30: nested strong

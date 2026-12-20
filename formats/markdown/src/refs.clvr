@@ -1,0 +1,159 @@
+package markdown
+
+// Link reference definitions: normalized labels (commonmark.js normalizeReference:
+// trim, collapse [ \t\r\n]+ to one space, toLowerCase().toUpperCase()), recorded in the
+// order commonmark.js would try to add them, then put in an open-addressing hash table
+// (first definition of a label wins).
+
+// The case fold of cp (toLowerCase().toUpperCase()): up to three code points.
+fun foldCp(cp: U64): (U64, U64, U64) {
+  if (cp < 128u64) {
+    return if (cp >= 97u64 && cp <= 122u64) { (cp -% 32u64, 0u64, 0u64) } else { (cp, 0u64, 0u64) }
+  }
+  var lo = 0u64
+  var hi = FOLD_N
+  for (it in 0u64 until 16u64) {
+    if (lo >= hi) { break }
+    val mid = (lo +% hi) / 2u64
+    if (mid >= FOLD_N) { break }
+    val k = FOLD_K[mid].toU64()
+    if (k == cp) { return (FOLD_0[mid].toU64(), FOLD_1[mid].toU64(), FOLD_2[mid].toU64()) }
+    if (k < cp) { lo = mid +% 1u64 } else { hi = mid }
+  }
+  (cp, 0u64, 0u64)
+}
+
+inline fun fnv(h: U64, c: U8): U64 = (h ^ c.toU64()) *% 0x100000001b3u64
+
+// Normalize the label arena[s, e) into arena[dst, ...): (length, hash), or (NONE64, 0) when
+// it does not fit below `lim`.
+fun normalizeLabel(arena: &mut Bytes, s0: U64, e0: U64, dst: U64, lim: U64): (U64, U64) {
+  val (s, e) = jsTrim(arena, s0, e0)
+  var o = dst
+  var h = 0xcbf29ce484222325u64
+  var p = s
+  var inSpace = false
+  for (it in 0u64 until e -% s +% 1u64) {
+    if (p >= e) { break }
+    if (o > lim || lim -% o < 12u64) { return (NONE64, 0u64) }
+    val c = at(arena, p)
+    if (c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8) {
+      if (!inSpace) {
+        put(arena, o, 32u8)
+        h = fnv(h, 32u8)
+        o = o +% 1u64
+        inSpace = true
+      }
+      p = p +% 1u64
+    } else {
+      inSpace = false
+      if (c < 0x80u8) {
+        val u = if (c >= 97u8 && c <= 122u8) { c -% 32u8 } else { c }
+        put(arena, o, u)
+        h = fnv(h, u)
+        o = o +% 1u64
+        p = p +% 1u64
+      } else {
+        val (cp, n) = cpAt(arena, p, e)
+        val (f0, f1, f2) = foldCp(cp)
+        val st = o
+        o = o +% putUtf8(arena, o, f0)
+        if (f1 != 0u64) { o = o +% putUtf8(arena, o, f1) }
+        if (f2 != 0u64) { o = o +% putUtf8(arena, o, f2) }
+        for (k in 0u64 until o -% st) { h = fnv(h, at(arena, st +% k)) }
+        p = p +% n
+      }
+    }
+  }
+  (o -% dst, h)
+}
+
+// Normalize a definition's label into the label area (top down): (start, length, hash);
+// start is NONE64 when the arena is full.
+fun normalizeLabelToTop(arena: &mut Bytes, ws: &mut Slice<U32>, s: U64, e: U64): (U64, U64, U64) {
+  val tmp = sget(ws, S_ATOP)
+  val bot = sget(ws, S_ABOT)
+  val (n, h) = normalizeLabel(arena, s, e, tmp, bot)
+  if (n == NONE64 || tmp > bot || bot -% tmp < n *% 2u64) { failWith(ws, ERR_ARENA); return (NONE64, 0u64, 0u64) }
+  val d = bot -% n
+  for (k in 0u64 until n) { put(arena, d +% k, at(arena, tmp +% k)) }
+  sset(ws, S_ABOT, d)
+  (d, n, h)
+}
+
+fun addRef(ws: &mut Slice<U32>, ls: U64, ll: U64, h: U64, ds: U64, dl: U64, ts: U64, tl: U64) {
+  val bot = sget(ws, S_REFBOT)
+  val nodeTop = nb((sget(ws, S_NNODES) +% 1u64).truncU32()) +% NW
+  if (bot < RW || bot -% RW < nodeTop) { failWith(ws, ERR_WS); return }
+  val r = bot -% RW
+  wr64(ws, r +% R_LS, ls)
+  wr64(ws, r +% R_LL, ll)
+  wr64(ws, r +% R_HASH, h & 0xffffffffu64)
+  wr64(ws, r +% R_DS, ds)
+  wr64(ws, r +% R_DL, dl)
+  wr64(ws, r +% R_TS, ts)
+  wr64(ws, r +% R_TL, tl)
+  wr(ws, r +% 7u64, 0u32)
+  sset(ws, S_REFBOT, r)
+  sset(ws, S_NREFS, sget(ws, S_NREFS) +% 1u64)
+}
+
+fun labelsEqual(arena: &Bytes, a: U64, b: U64, n: U64): Bool {
+  for (k in 0u64 until n) {
+    if (at(arena, a +% k) != at(arena, b +% k)) { return false }
+  }
+  true
+}
+
+// After the block phase: the hash table above the nodes, then the inline scratch.
+fun buildRefTable(arena: &Bytes, ws: &mut Slice<U32>): Bool {
+  val nrefs = sget(ws, S_NREFS)
+  var size = 16u64
+  for (it in 0u64 until 40u64) {
+    if (size >= nrefs *% 2u64 +% 1u64) { break }
+    size = size *% 2u64
+  }
+  val h0 = nb((sget(ws, S_NNODES) +% 1u64).truncU32()) +% NW
+  val bot = sget(ws, S_REFBOT)
+  if (h0 > bot || bot -% h0 < size) { failWith(ws, ERR_WS); return false }
+  for (i in 0u64 until size) { wr(ws, h0 +% i, 0u32) }
+  sset(ws, S_HASH, h0)
+  sset(ws, S_HMASK, size -% 1u64)
+  val top = ws.len
+  for (i in 0u64 until nrefs) {
+    val r = top -% (i +% 1u64) *% RW
+    val h = rd64(ws, r +% R_HASH)
+    val ls = rd64(ws, r +% R_LS)
+    val ll = rd64(ws, r +% R_LL)
+    var slot = h & (size -% 1u64)
+    for (j in 0u64 until size) {
+      val e = rd64(ws, h0 +% slot)
+      if (e == 0u64) { wr64(ws, h0 +% slot, r); break }
+      if (rd64(ws, e +% R_HASH) == h && rd64(ws, e +% R_LL) == ll && labelsEqual(arena, rd64(ws, e +% R_LS), ls, ll)) { break }
+      slot = (slot +% 1u64) & (size -% 1u64)
+    }
+  }
+  sset(ws, S_IBASE, h0 +% size)
+  sset(ws, S_IBUMP, h0 +% size)
+  sset(ws, S_ILIM, bot)
+  true
+}
+
+// The definition of the label arena[s, e) (brackets excluded), or 0.
+fun lookupRef(arena: &mut Bytes, ws: &mut Slice<U32>, s: U64, e: U64): U64 {
+  if (sget(ws, S_NREFS) == 0u64 || e < s) { return 0u64 }
+  val tmp = sget(ws, S_SBUMP)
+  val (n, h0) = normalizeLabel(arena, s, e, tmp, sget(ws, S_ABOT))
+  if (n == NONE64) { failWith(ws, ERR_ARENA); return 0u64 }
+  val h = h0 & 0xffffffffu64
+  val tab = sget(ws, S_HASH)
+  val mask = sget(ws, S_HMASK)
+  var slot = h & mask
+  for (j in 0u64 until mask +% 1u64) {
+    val r = rd64(ws, tab +% slot)
+    if (r == 0u64) { return 0u64 }
+    if (rd64(ws, r +% R_HASH) == h && rd64(ws, r +% R_LL) == n && labelsEqual(arena, rd64(ws, r +% R_LS), tmp, n)) { return r }
+    slot = (slot +% 1u64) & mask
+  }
+  0u64
+}

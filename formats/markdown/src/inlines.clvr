@@ -1,0 +1,1095 @@
+package markdown
+
+// The inline phase: commonmark.js's inlines.js over the content of one leaf, into a flat
+// list of tokens instead of a tree. An emphasis match inserts an open token after the
+// opener's text and turns the closer's text token into the close token (its remaining
+// characters move to a new token after it); a link turns its `[` token into the link's open
+// token and appends the close token. The renderer walks the list in order, which is the
+// tree's pre-order.
+//
+// Linear time on the known pathological inputs: openers_bottom for emphasis, an index of the
+// backtick runs (each code span opener finds its closer by a cursor per run length), a
+// sequence number for link deactivation (no walk of the bracket stack), failure memos for
+// the inline HTML terminators, and a nesting limit of 32 parentheses in a link destination.
+
+// tokens: [kind | flags << 8, a, b, next]
+const TW: U64 = 4u64
+const TK_DEAD: U32 = 0u32
+const TK_TEXT: U32 = 1u32        // arena[a, a + b)
+const TK_SOFT: U32 = 2u32
+const TK_HARD: U32 = 3u32
+const TK_CODE: U32 = 4u32        // arena[a, a + b)
+const TK_HTML: U32 = 5u32        // arena[a, a + b)
+const TK_LINK: U32 = 6u32        // a: link record
+const TK_LINK_END: U32 = 7u32
+const TK_IMG: U32 = 8u32         // a: link record
+const TK_IMG_END: U32 = 9u32
+const TK_EM: U32 = 10u32
+const TK_EM_END: U32 = 11u32
+const TK_STRONG: U32 = 12u32
+const TK_STRONG_END: U32 = 13u32
+const TK_DEL: U32 = 14u32
+const TK_DEL_END: U32 = 15u32
+const TK_AUTO: U32 = 16u32       // arena[a, a + b) is the text and the destination; flags below
+const AF_MAILTO: U32 = 1u32      // destination "mailto:" + text
+const AF_HTTP: U32 = 2u32        // destination "http://" + text (GFM www.)
+
+// link records: [destStart, destLen, titleStart, titleLen]
+const LW: U64 = 4u64
+// delimiters: [cc, num, orig, token, prev, next, flags, -]
+const DW: U64 = 8u64
+const D_CC: U64 = 0u64
+const D_NUM: U64 = 1u64
+const D_ORIG: U64 = 2u64
+const D_TOK: U64 = 3u64
+const D_PREV: U64 = 4u64
+const D_NEXT: U64 = 5u64
+const D_FL: U64 = 6u64
+const DF_OPEN: U32 = 1u32
+const DF_CLOSE: U32 = 2u32
+// brackets: [token, prev, prevDelim, index, flags, seq]
+const BW: U64 = 6u64
+const B_TOK: U64 = 0u64
+const B_PREV: U64 = 1u64
+const B_PDELIM: U64 = 2u64
+const B_INDEX: U64 = 3u64
+const B_FL: U64 = 4u64
+const B_SEQ: U64 = 5u64
+const BF_IMAGE: U32 = 1u32
+const BF_AFTER: U32 = 2u32
+
+const NONE64: U64 = 0xffffffffu64
+
+// ---------------------------------------------------------------- allocation
+
+// n words of inline scratch (0 when full: the error is recorded)
+fun ialloc(ws: &mut Slice<U32>, n: U64): U64 {
+  val p = sget(ws, S_IBUMP)
+  val lim = sget(ws, S_ILIM)
+  if (p > lim || lim -% p < n || p == 0u64) { failWith(ws, ERR_WS); return 0u64 }
+  sset(ws, S_IBUMP, p +% n)
+  p
+}
+
+inline fun tkind(ws: &Slice<U32>, t: U64): U32 = rd(ws, t) & 0xffu32
+inline fun tflags(ws: &Slice<U32>, t: U64): U32 = rd(ws, t) >> 8
+inline fun ta(ws: &Slice<U32>, t: U64): U64 = rd64(ws, t +% 1u64)
+inline fun tb(ws: &Slice<U32>, t: U64): U64 = rd64(ws, t +% 2u64)
+inline fun tnext(ws: &Slice<U32>, t: U64): U64 = rd64(ws, t +% 3u64)
+inline fun tsetkind(ws: &mut Slice<U32>, t: U64, k: U32) { wr(ws, t, k) }
+inline fun tseta(ws: &mut Slice<U32>, t: U64, v: U64) { wr64(ws, t +% 1u64, v) }
+inline fun tsetb(ws: &mut Slice<U32>, t: U64, v: U64) { wr64(ws, t +% 2u64, v) }
+inline fun tsetnext(ws: &mut Slice<U32>, t: U64, v: U64) { wr64(ws, t +% 3u64, v) }
+
+fun tokAlloc(ws: &mut Slice<U32>, kind: U32, a: U64, b: U64): U64 {
+  val t = ialloc(ws, TW)
+  if (t == 0u64) { return 0u64 }
+  wr(ws, t, kind)
+  wr64(ws, t +% 1u64, a)
+  wr64(ws, t +% 2u64, b)
+  wr64(ws, t +% 3u64, 0u64)
+  t
+}
+
+// a new token at the end of the list
+fun tokAppend(ws: &mut Slice<U32>, kind: U32, a: U64, b: U64): U64 {
+  val t = tokAlloc(ws, kind, a, b)
+  if (t == 0u64) { return 0u64 }
+  val tail = sget(ws, S_TTAIL)
+  if (tail == 0u64) { sset(ws, S_THEAD, t) } else { tsetnext(ws, tail, t) }
+  sset(ws, S_TTAIL, t)
+  t
+}
+
+// a new token right after token `after`
+fun tokInsertAfter(ws: &mut Slice<U32>, after: U64, kind: U32, a: U64, b: U64): U64 {
+  val t = tokAlloc(ws, kind, a, b)
+  if (t == 0u64) { return 0u64 }
+  tsetnext(ws, t, tnext(ws, after))
+  tsetnext(ws, after, t)
+  if (sget(ws, S_TTAIL) == after) { sset(ws, S_TTAIL, t) }
+  t
+}
+
+// arena scratch: n bytes (NONE64 when full)
+fun salloc(arena: &Bytes, ws: &mut Slice<U32>, n: U64): U64 {
+  val p = sget(ws, S_SBUMP)
+  val lim = sget(ws, S_ABOT)
+  if (p > lim || lim -% p < n) { failWith(ws, ERR_ARENA); return NONE64 }
+  sset(ws, S_SBUMP, p +% n)
+  p
+}
+
+// ---------------------------------------------------------------- small scanners
+
+inline fun sj(ws: &Slice<U32>): U64 = sget(ws, S_SUBJ1)
+
+// spaces, at most one newline, spaces (reSpnl)
+fun skipSpnl(arena: &Bytes, p0: U64, end: U64): U64 {
+  var p = p0
+  for (it in 0u64 until end -% p0 +% 1u64) {
+    if (p >= end || at(arena, p) != 32u8) { break }
+    p = p +% 1u64
+  }
+  if (p < end && at(arena, p) == 10u8) {
+    p = p +% 1u64
+    for (it in 0u64 until end -% p +% 1u64) {
+      if (p >= end || at(arena, p) != 32u8) { break }
+      p = p +% 1u64
+    }
+  }
+  p
+}
+
+// UTF-16 units of the character whose UTF-8 byte is c (0 for a continuation byte)
+inline fun units(c: U8): U64 = if (c < 0x80u8) { 1u64 } else if (c < 0xc0u8) { 0u64 } else if (c < 0xf0u8) { 1u64 } else { 2u64 }
+
+// reLinkLabel at p: the label's length in bytes (0: none; more than 1001 UTF-16 units: none)
+fun linkLabelLen(arena: &Bytes, p: U64, end: U64): U64 {
+  if (p >= end || at(arena, p) != 91u8) { return 0u64 }
+  var k = p +% 1u64
+  var reps = 0u64
+  var u = 1u64
+  for (it in 0u64 until end -% p) {
+    if (k >= end) { return 0u64 }
+    val c = at(arena, k)
+    if (c == 93u8) {
+      u = u +% 1u64
+      if (u > 1001u64) { return 0u64 }
+      return k +% 1u64 -% p
+    }
+    if (c == 91u8) { return 0u64 }
+    if (c == 92u8) {
+      if (k +% 1u64 >= end) { return 0u64 }
+      u = u +% 1u64 +% units(at(arena, k +% 1u64))
+      // the escaped character, whole
+      var q = k +% 2u64
+      for (j in 0u64 until 3u64) {
+        if (q >= end || (at(arena, q) & 0xc0u8) != 0x80u8) { break }
+        q = q +% 1u64
+      }
+      k = q
+      reps = reps +% 1u64
+    } else {
+      u = u +% units(c)
+      // a non-BMP character is two repetitions of [^\\\[\]] (two UTF-16 units)
+      reps = reps +% units(c)
+      k = k +% 1u64
+    }
+    if (reps > 1000u64) { return 0u64 }
+  }
+  0u64
+}
+
+// parseLinkDestination at p: (ok, destStart, destLen, newPos)
+fun linkDestination(arena: &Bytes, p: U64, end: U64): (Bool, U64, U64, U64) {
+  if (p < end && at(arena, p) == 60u8) {
+    var k = p +% 1u64
+    for (it in 0u64 until end -% p) {
+      if (k >= end) { break }
+      val c = at(arena, k)
+      if (c == 62u8) { return (true, p +% 1u64, k -% p -% 1u64, k +% 1u64) }
+      if (c == 60u8 || c == 10u8 || c == 0u8) { break }
+      if (c == 92u8) {
+        // \\. : not before a line terminator (\n, U+2028, U+2029)
+        if (k +% 1u64 >= end) { break }
+        val d = at(arena, k +% 1u64)
+        if (d == 10u8 || d == 13u8) { break }
+        if (d == 0xe2u8 && at(arena, k +% 2u64) == 0x80u8 && (at(arena, k +% 3u64) == 0xa8u8 || at(arena, k +% 3u64) == 0xa9u8)) { break }
+        k = k +% 2u64
+      } else {
+        k = k +% 1u64
+      }
+    }
+    return (false, 0u64, 0u64, p)
+  }
+  var k = p
+  var depth = 0u64
+  var last = 0u8
+  var stopped = false
+  for (it in 0u64 until end -% p +% 1u64) {
+    if (k >= end) { break }
+    val c = at(arena, k)
+    last = c
+    if (c == 92u8 && k +% 1u64 < end && isAsciiPunct(at(arena, k +% 1u64))) {
+      k = k +% 2u64
+    } else if (c == 40u8) {
+      k = k +% 1u64
+      depth = depth +% 1u64
+      if (depth > 32u64) { return (false, 0u64, 0u64, p) }
+    } else if (c == 41u8) {
+      if (depth < 1u64) { stopped = true; break }
+      k = k +% 1u64
+      depth = depth -% 1u64
+    } else if (isWsChar(c)) {
+      stopped = true
+      break
+    } else {
+      k = k +% 1u64
+    }
+  }
+  val cAtStop = if (k < end) { at(arena, k) } else { 0u8 }
+  if (k == p && cAtStop != 41u8) { return (false, 0u64, 0u64, p) }
+  if (depth != 0u64) { return (false, 0u64, 0u64, p) }
+  (true, p, k -% p, k)
+}
+
+// parseLinkTitle at p: (ok, titleStart, titleLen, newPos)
+fun linkTitle(arena: &Bytes, p: U64, end: U64): (Bool, U64, U64, U64) {
+  if (p >= end) { return (false, 0u64, 0u64, p) }
+  val q = at(arena, p)
+  val close = if (q == 34u8) { 34u8 } else if (q == 39u8) { 39u8 } else if (q == 40u8) { 41u8 } else { 0u8 }
+  if (close == 0u8) { return (false, 0u64, 0u64, p) }
+  var k = p +% 1u64
+  for (it in 0u64 until end -% p) {
+    if (k >= end) { break }
+    val c = at(arena, k)
+    if (c == close) { return (true, p +% 1u64, k -% p -% 1u64, k +% 1u64) }
+    if (c == 92u8) {
+      if (k +% 1u64 >= end) { break }
+      k = k +% 2u64
+    } else {
+      if (q == 40u8 && c == 40u8) { break }
+      k = k +% 1u64
+    }
+  }
+  (false, 0u64, 0u64, p)
+}
+
+// / *(?:\n|$)/ at p: the position after it, or NONE64
+fun spaceAtEndOfLine(arena: &Bytes, p0: U64, end: U64): U64 {
+  var p = p0
+  for (it in 0u64 until end -% p0 +% 1u64) {
+    if (p >= end || at(arena, p) != 32u8) { break }
+    p = p +% 1u64
+  }
+  if (p >= end) { return p }
+  if (at(arena, p) == 10u8) { return p +% 1u64 }
+  NONE64
+}
+
+// commonmark.js parseReference over arena[s, e): the length consumed, or 0. A definition
+// is recorded (first definition of a label wins when the table is built).
+fun parseReference(arena: &mut Bytes, ws: &mut Slice<U32>, s: U64, e: U64): U64 {
+  val n = linkLabelLen(arena, s, e)
+  if (n == 0u64) { return 0u64 }
+  var p = s +% n
+  if (p >= e || at(arena, p) != 58u8) { return 0u64 }
+  p = p +% 1u64
+  p = skipSpnl(arena, p, e)
+  val (dok, ds, dl, dp) = linkDestination(arena, p, e)
+  if (!dok) { return 0u64 }
+  p = dp
+  val beforeTitle = p
+  p = skipSpnl(arena, p, e)
+  var ts = 0u64
+  var tl = 0u64
+  var hasTitle = false
+  if (p != beforeTitle) {
+    val (tok, t0, t1, tp) = linkTitle(arena, p, e)
+    if (tok) { ts = t0; tl = t1; hasTitle = true; p = tp } else { p = beforeTitle }
+  }
+  var endp = spaceAtEndOfLine(arena, p, e)
+  if (endp == NONE64) {
+    if (!hasTitle) { return 0u64 }
+    hasTitle = false
+    ts = 0u64
+    tl = 0u64
+    endp = spaceAtEndOfLine(arena, beforeTitle, e)
+    if (endp == NONE64) { return 0u64 }
+  }
+  // the normalized label, to the label area (top down)
+  val (ls, ll, h) = normalizeLabelToTop(arena, ws, s +% 1u64, s +% n -% 1u64)
+  if (ls == NONE64) { return 0u64 }
+  if (ll == 0u64) { return 0u64 }
+  addRef(ws, ls, ll, h, ds, dl, ts, if (hasTitle) { tl } else { 0u64 })
+  endp -% s
+}
+
+// ---------------------------------------------------------------- the inline parser
+
+fun handleNewline(arena: &mut Bytes, ws: &mut Slice<U32>, p: U64): U64 {
+  val end = sj(ws)
+  val last = sget(ws, S_TTAIL)
+  var hard = false
+  var space = false
+  if (last != 0u64 && tkind(ws, last) == TK_TEXT) {
+    val a = ta(ws, last)
+    var b = tb(ws, last)
+    if (b > 0u64 && at(arena, a +% b -% 1u64) == 32u8) {
+      space = true
+      hard = b >= 2u64 && at(arena, a +% b -% 2u64) == 32u8
+      for (it in 0u64 until b) {
+        if (b == 0u64 || at(arena, a +% b -% 1u64) != 32u8) { break }
+        b = b -% 1u64
+      }
+      tsetb(ws, last, b)
+    }
+  }
+  tokAppend(ws, if (hard) { TK_HARD } else { TK_SOFT }, 0u64, 0u64)
+  var q = p +% 1u64
+  for (it in 0u64 until end -% q +% 1u64) {
+    if (q >= end || at(arena, q) != 32u8) { break }
+    q = q +% 1u64
+  }
+  q
+}
+
+fun handleBackslash(arena: &Bytes, ws: &mut Slice<U32>, p: U64): U64 {
+  val end = sj(ws)
+  val q = p +% 1u64
+  if (q < end && at(arena, q) == 10u8) {
+    tokAppend(ws, TK_HARD, 0u64, 0u64)
+    return q +% 1u64
+  }
+  if (q < end && isAsciiPunct(at(arena, q))) {
+    tokAppend(ws, TK_TEXT, q, 1u64)
+    return q +% 1u64
+  }
+  tokAppend(ws, TK_TEXT, p, 1u64)
+  q
+}
+
+// The index of the subject's backtick runs: runs grouped by length (CSR), with a cursor
+// per length. Built once per leaf, at the first backtick.
+fun buildTicks(arena: &Bytes, ws: &mut Slice<U32>) {
+  val s0 = sget(ws, S_SUBJ0)
+  val s1 = sget(ws, S_SUBJ1)
+  var maxLen = 0u64
+  var runs = 0u64
+  var k = s0
+  for (it in 0u64 until s1 -% s0 +% 1u64) {
+    if (k >= s1) { break }
+    if (at(arena, k) == 96u8) {
+      val st = k
+      for (j in 0u64 until s1 -% k +% 1u64) {
+        if (k >= s1 || at(arena, k) != 96u8) { break }
+        k = k +% 1u64
+      }
+      val l = k -% st
+      if (l > maxLen) { maxLen = l }
+      runs = runs +% 1u64
+    } else { k = k +% 1u64 }
+  }
+  // start[0..maxLen+1], cursor[0..maxLen], pos[runs]
+  val m2 = maxLen +% 2u64
+  val start = ialloc(ws, m2)
+  val cur = ialloc(ws, m2)
+  val pos = ialloc(ws, runs +% 1u64)
+  if (start == 0u64 || cur == 0u64 || pos == 0u64) { return }
+  for (i in 0u64 until m2) { wr(ws, start +% i, 0u32); wr(ws, cur +% i, 0u32) }
+  // counts
+  k = s0
+  for (it in 0u64 until s1 -% s0 +% 1u64) {
+    if (k >= s1) { break }
+    if (at(arena, k) == 96u8) {
+      val st = k
+      for (j in 0u64 until s1 -% k +% 1u64) {
+        if (k >= s1 || at(arena, k) != 96u8) { break }
+        k = k +% 1u64
+      }
+      val l = k -% st
+      if (l +% 1u64 < m2) { wr64(ws, start +% l +% 1u64, rd64(ws, start +% l +% 1u64) +% 1u64) }
+    } else { k = k +% 1u64 }
+  }
+  for (i in 1u64 until m2) { wr64(ws, start +% i, rd64(ws, start +% i) +% rd64(ws, start +% i -% 1u64)) }
+  for (i in 0u64 until m2) { wr(ws, cur +% i, rd(ws, start +% i)) }
+  // fill (cur advances; then reset to start)
+  k = s0
+  for (it in 0u64 until s1 -% s0 +% 1u64) {
+    if (k >= s1) { break }
+    if (at(arena, k) == 96u8) {
+      val st = k
+      for (j in 0u64 until s1 -% k +% 1u64) {
+        if (k >= s1 || at(arena, k) != 96u8) { break }
+        k = k +% 1u64
+      }
+      val l = k -% st
+      val c = rd64(ws, cur +% l)
+      wr64(ws, pos +% c, st)
+      wr64(ws, cur +% l, c +% 1u64)
+    } else { k = k +% 1u64 }
+  }
+  for (i in 0u64 until m2) { wr(ws, cur +% i, rd(ws, start +% i)) }
+  sset(ws, S_TICKS, start)
+  sset(ws, S_TICKMAX, maxLen)
+  sset(ws, S_TICKR, pos)
+  wr64(ws, S_TICKR +% 1u64, cur)
+}
+
+// The first run of exactly n backticks starting at or after p, or NONE64.
+fun findTicks(ws: &mut Slice<U32>, n: U64, p: U64): U64 {
+  val maxLen = sget(ws, S_TICKMAX)
+  if (n > maxLen) { return NONE64 }
+  val start = sget(ws, S_TICKS)
+  val pos = sget(ws, S_TICKR)
+  val cur = sget(ws, S_TICKR +% 1u64)
+  if (start == 0u64) { return NONE64 }
+  val hi = rd64(ws, start +% n +% 1u64)
+  var i = rd64(ws, cur +% n)
+  for (it in 0u64 until hi -% i +% 1u64) {
+    if (i >= hi) { break }
+    if (rd64(ws, pos +% i) >= p) { break }
+    i = i +% 1u64
+  }
+  wr64(ws, cur +% n, i)
+  if (i < hi) { rd64(ws, pos +% i) } else { NONE64 }
+}
+
+fun handleBackticks(arena: &mut Bytes, ws: &mut Slice<U32>, p: U64): U64 {
+  val end = sj(ws)
+  var q = p
+  for (it in 0u64 until end -% p +% 1u64) {
+    if (q >= end || at(arena, q) != 96u8) { break }
+    q = q +% 1u64
+  }
+  val n = q -% p
+  if (sget(ws, S_TICKS) == 0u64) { buildTicks(arena, ws) }
+  val c = findTicks(ws, n, q)
+  if (c == NONE64 || c < q || c > end) {
+    tokAppend(ws, TK_TEXT, p, n)
+    return q
+  }
+  // contents: newlines as spaces; one space stripped from each end unless all spaces
+  var allSpace = true
+  for (k in 0u64 until c -% q) {
+    val x = at(arena, q +% k)
+    if (x == 10u8) { put(arena, q +% k, 32u8) } else if (x != 32u8) { allSpace = false }
+  }
+  var a = q
+  var b = c -% q
+  if (b > 0u64 && !allSpace && at(arena, a) == 32u8 && at(arena, a +% b -% 1u64) == 32u8) {
+    a = a +% 1u64
+    b = b -% 2u64
+  }
+  tokAppend(ws, TK_CODE, a, b)
+  c +% n
+}
+
+fun handleDelim(arena: &Bytes, ws: &mut Slice<U32>, p: U64, cc: U8): U64 {
+  val s0 = sget(ws, S_SUBJ0)
+  val end = sj(ws)
+  var q = p
+  for (it in 0u64 until end -% p +% 1u64) {
+    if (q >= end || at(arena, q) != cc) { break }
+    q = q +% 1u64
+  }
+  val n = q -% p
+  val before = flankClass(cpBefore(arena, s0, p))
+  val after = if (q >= end) { 1u64 } else { val (cp, l) = cpAt(arena, q, end); flankClass(cp) }
+  val afterWs = after == 1u64
+  val afterP = after == 2u64
+  val beforeWs = before == 1u64
+  val beforeP = before == 2u64
+  val left = !afterWs && (!afterP || beforeWs || beforeP)
+  val right = !beforeWs && (!beforeP || afterWs || afterP)
+  var canOpen = left
+  var canClose = right
+  if (cc == 95u8) {
+    canOpen = left && (!right || beforeP)
+    canClose = right && (!left || afterP)
+  }
+  val t = tokAppend(ws, TK_TEXT, p, n)
+  var push = canOpen || canClose
+  if (cc == 126u8 && n > 2u64) { push = false }
+  if (push && t != 0u64) {
+    val d = ialloc(ws, DW)
+    if (d != 0u64) {
+      val top = sget(ws, S_DELIMS)
+      wr(ws, d +% D_CC, cc.toU32())
+      wr64(ws, d +% D_NUM, n)
+      wr64(ws, d +% D_ORIG, n)
+      wr64(ws, d +% D_TOK, t)
+      wr64(ws, d +% D_PREV, top)
+      wr64(ws, d +% D_NEXT, 0u64)
+      wr(ws, d +% D_FL, (if (canOpen) { DF_OPEN } else { 0u32 }) | (if (canClose) { DF_CLOSE } else { 0u32 }))
+      wr(ws, d +% 7u64, 0u32)
+      if (top != 0u64) { wr64(ws, top +% D_NEXT, d) }
+      sset(ws, S_DELIMS, d)
+    }
+  }
+  q
+}
+
+fun removeDelimiter(ws: &mut Slice<U32>, d: U64) {
+  val prev = rd64(ws, d +% D_PREV)
+  val next = rd64(ws, d +% D_NEXT)
+  if (prev != 0u64) { wr64(ws, prev +% D_NEXT, next) }
+  if (next == 0u64) { sset(ws, S_DELIMS, prev) } else { wr64(ws, next +% D_PREV, prev) }
+}
+
+fun processEmphasis(ws: &mut Slice<U32>, bottom: U64) {
+  for (i in 0u64 until 16u64) { sset(ws, S_OB +% i, bottom) }
+  val bound = (sj(ws) -% sget(ws, S_SUBJ0)) *% 4u64 +% 8u64
+  var closer = sget(ws, S_DELIMS)
+  for (it in 0u64 until bound) {
+    if (closer == 0u64 || rd64(ws, closer +% D_PREV) == bottom) { break }
+    closer = rd64(ws, closer +% D_PREV)
+  }
+  for (it in 0u64 until bound) {
+    if (closer == 0u64) { break }
+    val cfl = rd(ws, closer +% D_FL)
+    if ((cfl & DF_CLOSE) == 0u32) {
+      closer = rd64(ws, closer +% D_NEXT)
+    } else {
+      val cc = rd(ws, closer +% D_CC)
+      val corig = rd64(ws, closer +% D_ORIG)
+      val cOpen = (cfl & DF_OPEN) != 0u32
+      val idx = if (cc == 95u32) { 2u64 +% (if (cOpen) { 3u64 } else { 0u64 }) +% corig % 3u64 }
+                else if (cc == 42u32) { 8u64 +% (if (cOpen) { 3u64 } else { 0u64 }) +% corig % 3u64 }
+                else { 14u64 +% (corig & 1u64) }
+      var opener = rd64(ws, closer +% D_PREV)
+      var found = false
+      val obv = sget(ws, S_OB +% idx)
+      for (j in 0u64 until bound) {
+        // delimiter records are allocated in input order, so `<=` stays right when the record
+        // obv names has since been removed (commonmark.js compares identity and goes quadratic)
+        if (opener == 0u64 || opener == bottom || opener <= obv) { break }
+        val ofl = rd(ws, opener +% D_FL)
+        val oorig = rd64(ws, opener +% D_ORIG)
+        val odd = cc != 126u32 && (cOpen || (ofl & DF_CLOSE) != 0u32) && corig % 3u64 != 0u64
+          && (oorig +% corig) % 3u64 == 0u64
+        if (rd(ws, opener +% D_CC) == cc && (ofl & DF_OPEN) != 0u32 && !odd) { found = true; break }
+        opener = rd64(ws, opener +% D_PREV)
+      }
+      val oldCloser = closer
+      if (cc == 42u32 || cc == 95u32) {
+        if (!found) {
+          closer = rd64(ws, closer +% D_NEXT)
+        } else {
+          val onum = rd64(ws, opener +% D_NUM)
+          val cnum = rd64(ws, closer +% D_NUM)
+          val use = if (cnum >= 2u64 && onum >= 2u64) { 2u64 } else { 1u64 }
+          val oTok = rd64(ws, opener +% D_TOK)
+          val cTok = rd64(ws, closer +% D_TOK)
+          wr64(ws, opener +% D_NUM, onum -% use)
+          wr64(ws, closer +% D_NUM, cnum -% use)
+          tsetb(ws, oTok, tb(ws, oTok) -% use)
+          tsetb(ws, cTok, tb(ws, cTok) -% use)
+          val openK = if (use == 1u64) { TK_EM } else { TK_STRONG }
+          tokInsertAfter(ws, oTok, openK, 0u64, 0u64)
+          // the closer's token becomes the close; its remaining text moves after it
+          val rest = tokInsertAfter(ws, cTok, TK_TEXT, ta(ws, cTok), tb(ws, cTok))
+          tsetkind(ws, cTok, openK +% 1u32)
+          tseta(ws, cTok, 0u64)
+          tsetb(ws, cTok, 0u64)
+          wr64(ws, closer +% D_TOK, rest)
+          // remove the delimiters between opener and closer
+          if (rd64(ws, opener +% D_NEXT) != closer) {
+            wr64(ws, opener +% D_NEXT, closer)
+            wr64(ws, closer +% D_PREV, opener)
+          }
+          if (onum -% use == 0u64) {
+            tsetkind(ws, oTok, TK_DEAD)
+            removeDelimiter(ws, opener)
+          }
+          if (cnum -% use == 0u64) {
+            tsetkind(ws, rest, TK_DEAD)
+            val tmp = rd64(ws, closer +% D_NEXT)
+            removeDelimiter(ws, closer)
+            closer = tmp
+          }
+        }
+      } else {
+        // GFM strikethrough: an opener of the same length
+        if (found && rd64(ws, opener +% D_NUM) == rd64(ws, closer +% D_NUM)) {
+          val oTok = rd64(ws, opener +% D_TOK)
+          val cTok = rd64(ws, closer +% D_TOK)
+          tsetkind(ws, oTok, TK_DEL)
+          tsetkind(ws, cTok, TK_DEL_END)
+          if (rd64(ws, opener +% D_NEXT) != closer) {
+            wr64(ws, opener +% D_NEXT, closer)
+            wr64(ws, closer +% D_PREV, opener)
+          }
+          removeDelimiter(ws, opener)
+          val tmp = rd64(ws, closer +% D_NEXT)
+          removeDelimiter(ws, closer)
+          closer = tmp
+        } else {
+          closer = rd64(ws, closer +% D_NEXT)
+        }
+      }
+      if (!found) {
+        sset(ws, S_OB +% idx, rd64(ws, oldCloser +% D_PREV))
+        if (!cOpen) { removeDelimiter(ws, oldCloser) }
+      }
+    }
+  }
+  for (it in 0u64 until bound) {
+    val top = sget(ws, S_DELIMS)
+    if (top == 0u64 || top == bottom) { break }
+    removeDelimiter(ws, top)
+  }
+}
+
+fun addBracket(ws: &mut Slice<U32>, tok: U64, index: U64, image: Bool) {
+  val top = sget(ws, S_BRACKETS)
+  if (top != 0u64) { wr(ws, top +% B_FL, rd(ws, top +% B_FL) | BF_AFTER) }
+  val b = ialloc(ws, BW)
+  if (b == 0u64) { return }
+  val seq = sget(ws, S_BSEQ) +% 1u64
+  sset(ws, S_BSEQ, seq)
+  wr64(ws, b +% B_TOK, tok)
+  wr64(ws, b +% B_PREV, top)
+  wr64(ws, b +% B_PDELIM, sget(ws, S_DELIMS))
+  wr64(ws, b +% B_INDEX, index)
+  wr(ws, b +% B_FL, if (image) { BF_IMAGE } else { 0u32 })
+  wr64(ws, b +% B_SEQ, seq)
+  sset(ws, S_BRACKETS, b)
+}
+
+fun handleCloseBracket(arena: &mut Bytes, ws: &mut Slice<U32>, p: U64): U64 {
+  val end = sj(ws)
+  val startpos = p +% 1u64
+  val opener = sget(ws, S_BRACKETS)
+  if (opener == 0u64) {
+    tokAppend(ws, TK_TEXT, p, 1u64)
+    return startpos
+  }
+  val ofl = rd(ws, opener +% B_FL)
+  val isImage = (ofl & BF_IMAGE) != 0u32
+  val active = isImage || rd64(ws, opener +% B_SEQ) > sget(ws, S_LINKSEQ)
+  if (!active) {
+    tokAppend(ws, TK_TEXT, p, 1u64)
+    sset(ws, S_BRACKETS, rd64(ws, opener +% B_PREV))
+    return startpos
+  }
+  var pos = startpos
+  var matched = false
+  var ds = 0u64
+  var dl = 0u64
+  var ts = 0u64
+  var tl = 0u64
+  // inline link
+  if (pos < end && at(arena, pos) == 40u8) {
+    var q = skipSpnl(arena, pos +% 1u64, end)
+    val (dok, d0, d1, dp) = linkDestination(arena, q, end)
+    if (dok) {
+      q = skipSpnl(arena, dp, end)
+      var t0 = 0u64
+      var t1 = 0u64
+      if (q > 0u64 && isWsChar(at(arena, q -% 1u64))) {
+        val (tok, a0, a1, tp) = linkTitle(arena, q, end)
+        if (tok) { t0 = a0; t1 = a1; q = tp }
+      }
+      q = skipSpnl(arena, q, end)
+      if (q < end && at(arena, q) == 41u8) {
+        pos = q +% 1u64
+        matched = true
+        ds = d0
+        dl = d1
+        ts = t0
+        tl = t1
+      }
+    }
+  }
+  if (!matched) {
+    val beforeLabel = pos
+    val n = linkLabelLen(arena, pos, end)
+    var ls = 0u64
+    var le = 0u64
+    var has = false
+    if (n > 2u64) { ls = beforeLabel; le = beforeLabel +% n; has = true }
+    else if ((ofl & BF_AFTER) == 0u32) { ls = rd64(ws, opener +% B_INDEX); le = startpos; has = true }
+    if (n != 0u64) { pos = beforeLabel +% n }
+    if (has) {
+      val r = lookupRef(arena, ws, ls +% 1u64, le -% 1u64)
+      if (r != 0u64) {
+        matched = true
+        ds = rd64(ws, r +% R_DS)
+        dl = rd64(ws, r +% R_DL)
+        ts = rd64(ws, r +% R_TS)
+        tl = rd64(ws, r +% R_TL)
+      }
+    }
+  }
+  if (!matched) {
+    sset(ws, S_BRACKETS, rd64(ws, opener +% B_PREV))
+    tokAppend(ws, TK_TEXT, p, 1u64)
+    return startpos
+  }
+  val lr = ialloc(ws, LW)
+  wr64(ws, lr, ds)
+  wr64(ws, lr +% 1u64, dl)
+  wr64(ws, lr +% 2u64, ts)
+  wr64(ws, lr +% 3u64, tl)
+  val otok = rd64(ws, opener +% B_TOK)
+  tsetkind(ws, otok, if (isImage) { TK_IMG } else { TK_LINK })
+  tseta(ws, otok, lr)
+  tsetb(ws, otok, 0u64)
+  tokAppend(ws, if (isImage) { TK_IMG_END } else { TK_LINK_END }, lr, 0u64)
+  processEmphasis(ws, rd64(ws, opener +% B_PDELIM))
+  sset(ws, S_BRACKETS, rd64(ws, opener +% B_PREV))
+  if (!isImage) { sset(ws, S_LINKSEQ, sget(ws, S_BSEQ)) }
+  pos
+}
+
+// ---------------------------------------------------------------- autolinks, HTML, entities
+
+// <scheme:...> or <email>: (kind, end) with kind 0 none, 1 URL, 2 email
+fun autolinkAt(arena: &Bytes, p: U64, end: U64): (U64, U64) {
+  // URL: <[A-Za-z][A-Za-z0-9.+-]{1,31}:[^<>\x00-\x20]*>
+  var k = p +% 1u64
+  if (k < end && isAlpha(at(arena, k))) {
+    k = k +% 1u64
+    var n = 1u64
+    for (it in 0u64 until 33u64) {
+      if (k >= end) { break }
+      val c = at(arena, k)
+      if (!(isAlnum(c) || c == 46u8 || c == 43u8 || c == 45u8)) { break }
+      k = k +% 1u64
+      n = n +% 1u64
+    }
+    if (n >= 2u64 && n <= 32u64 && k < end && at(arena, k) == 58u8) {
+      k = k +% 1u64
+      for (it in 0u64 until end -% k +% 1u64) {
+        if (k >= end) { break }
+        val c = at(arena, k)
+        if (c == 62u8) { return (1u64, k +% 1u64) }
+        if (c == 60u8 || c <= 32u8) { break }
+        k = k +% 1u64
+      }
+    }
+  }
+  // email
+  k = p +% 1u64
+  var local = 0u64
+  for (it in 0u64 until end -% k +% 1u64) {
+    if (k >= end) { break }
+    val c = at(arena, k)
+    val ok = isAlnum(c) || c == 46u8 || c == 33u8 || c == 35u8 || c == 36u8 || c == 37u8 || c == 38u8
+      || c == 39u8 || c == 42u8 || c == 43u8 || c == 47u8 || c == 61u8 || c == 63u8 || c == 94u8 || c == 95u8
+      || c == 96u8 || c == 123u8 || c == 124u8 || c == 125u8 || c == 126u8 || c == 45u8
+    if (!ok) { break }
+    k = k +% 1u64
+    local = local +% 1u64
+  }
+  if (local == 0u64 || k >= end || at(arena, k) != 64u8) { return (0u64, p) }
+  k = k +% 1u64
+  for (it in 0u64 until end -% k +% 1u64) {
+    // one label: [a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?
+    val ls = k
+    for (j in 0u64 until end -% k +% 1u64) {
+      if (k >= end) { break }
+      val c = at(arena, k)
+      if (!(isAlnum(c) || c == 45u8)) { break }
+      k = k +% 1u64
+    }
+    val ll = k -% ls
+    if (ll == 0u64 || ll > 63u64 || at(arena, ls) == 45u8 || at(arena, k -% 1u64) == 45u8) { return (0u64, p) }
+    if (k >= end) { return (0u64, p) }
+    val c = at(arena, k)
+    if (c == 62u8) { return (2u64, k +% 1u64) }
+    if (c != 46u8) { return (0u64, p) }
+    k = k +% 1u64
+  }
+  (0u64, p)
+}
+
+// A JavaScript-whitespace run at p (\s*): the position after it
+fun skipJsSpace(arena: &Bytes, p0: U64, end: U64): U64 {
+  var p = p0
+  for (it in 0u64 until end -% p0 +% 1u64) {
+    val n = jsSpaceLen(arena, p, end)
+    if (n == 0u64) { break }
+    p = p +% n
+  }
+  p
+}
+
+// OPENTAG or CLOSETAG of commonmark.js at p: the end, or NONE64
+fun htmlOpenCloseTag(arena: &Bytes, p: U64, end: U64): U64 {
+  if (p >= end || at(arena, p) != 60u8) { return NONE64 }
+  var k = p +% 1u64
+  if (k < end && at(arena, k) == 47u8) {
+    k = k +% 1u64
+    if (k >= end || !isAlpha(at(arena, k))) { return NONE64 }
+    for (it in 0u64 until end -% k +% 1u64) {
+      if (k >= end) { break }
+      val c = at(arena, k)
+      if (!(isAlnum(c) || c == 45u8)) { break }
+      k = k +% 1u64
+    }
+    k = skipJsSpace(arena, k, end)
+    if (k < end && at(arena, k) == 62u8) { return k +% 1u64 }
+    return NONE64
+  }
+  if (k >= end || !isAlpha(at(arena, k))) { return NONE64 }
+  for (it in 0u64 until end -% k +% 1u64) {
+    if (k >= end) { break }
+    val c = at(arena, k)
+    if (!(isAlnum(c) || c == 45u8)) { break }
+    k = k +% 1u64
+  }
+  // attributes
+  for (it in 0u64 until end -% k +% 1u64) {
+    val w = skipJsSpace(arena, k, end)
+    if (w == k || w >= end) { break }
+    val c = at(arena, w)
+    if (!(isAlpha(c) || c == 95u8 || c == 58u8)) { break }
+    var q = w +% 1u64
+    for (j in 0u64 until end -% q +% 1u64) {
+      if (q >= end) { break }
+      val d = at(arena, q)
+      if (!(isAlnum(d) || d == 58u8 || d == 46u8 || d == 95u8 || d == 45u8)) { break }
+      q = q +% 1u64
+    }
+    k = q
+    // optional value: \s*=\s*VALUE
+    val e0 = skipJsSpace(arena, q, end)
+    if (e0 < end && at(arena, e0) == 61u8) {
+      val v = skipJsSpace(arena, e0 +% 1u64, end)
+      if (v < end) {
+        val vc = at(arena, v)
+        if (vc == 34u8 || vc == 39u8) {
+          var r = v +% 1u64
+          var closed = false
+          for (j in 0u64 until end -% r +% 1u64) {
+            if (r >= end) { break }
+            if (at(arena, r) == vc) { closed = true; break }
+            r = r +% 1u64
+          }
+          if (closed) { k = r +% 1u64 }
+        } else {
+          var r = v
+          for (j in 0u64 until end -% r +% 1u64) {
+            if (r >= end) { break }
+            val d = at(arena, r)
+            if (d <= 32u8 || d == 34u8 || d == 39u8 || d == 61u8 || d == 60u8 || d == 62u8 || d == 96u8) { break }
+            r = r +% 1u64
+          }
+          if (r > v) { k = r }
+        }
+      }
+    }
+  }
+  k = skipJsSpace(arena, k, end)
+  if (k < end && at(arena, k) == 47u8) { k = k +% 1u64 }
+  if (k < end && at(arena, k) == 62u8) { return k +% 1u64 }
+  NONE64
+}
+
+// The first occurrence of the 1-3 byte terminator t (length tl) at or after p, or NONE64,
+// with a failure memo in slot `memo`.
+fun findTerm(arena: &Bytes, ws: &mut Slice<U32>, p: U64, end: U64, t0: U8, t1: U8, t2: U8, tl: U64, memo: U64): U64 {
+  if (p >= sget(ws, memo)) { return NONE64 }
+  var k = p
+  for (it in 0u64 until end -% p +% 1u64) {
+    if (k >= end || end -% k < tl) { break }
+    if (at(arena, k) == t0 && (tl < 2u64 || at(arena, k +% 1u64) == t1) && (tl < 3u64 || at(arena, k +% 2u64) == t2)) {
+      return k +% tl
+    }
+    k = k +% 1u64
+  }
+  sset(ws, memo, p)
+  NONE64
+}
+
+// reHtmlTag at p: the end, or NONE64
+fun htmlTagAt(arena: &Bytes, ws: &mut Slice<U32>, p: U64, end: U64): U64 {
+  val t = htmlOpenCloseTag(arena, p, end)
+  if (t != NONE64) { return t }
+  if (end -% p < 2u64) { return NONE64 }
+  val c1 = at(arena, p +% 1u64)
+  if (c1 == 33u8) {
+    // <!-->, <!--->, <!-- ... -->
+    if (end -% p >= 4u64 && at(arena, p +% 2u64) == 45u8 && at(arena, p +% 3u64) == 45u8) {
+      if (p +% 4u64 < end && at(arena, p +% 4u64) == 62u8) { return p +% 5u64 }
+      if (p +% 5u64 < end && at(arena, p +% 4u64) == 45u8 && at(arena, p +% 5u64) == 62u8) { return p +% 6u64 }
+      return findTerm(arena, ws, p +% 4u64, end, 45u8, 45u8, 62u8, 3u64, S_MEMO_CMT)
+    }
+    // <![A-Za-z]+[^>]*>
+    if (p +% 2u64 < end && isAlpha(at(arena, p +% 2u64))) {
+      return findTerm(arena, ws, p +% 3u64, end, 62u8, 0u8, 0u8, 1u64, S_MEMO_DECL)
+    }
+    // <![CDATA[ ... ]]>
+    if (end -% p >= 9u64 && at(arena, p +% 2u64) == 91u8 && at(arena, p +% 3u64) == 67u8 && at(arena, p +% 4u64) == 68u8
+        && at(arena, p +% 5u64) == 65u8 && at(arena, p +% 6u64) == 84u8 && at(arena, p +% 7u64) == 65u8 && at(arena, p +% 8u64) == 91u8) {
+      return findTerm(arena, ws, p +% 9u64, end, 93u8, 93u8, 62u8, 3u64, S_MEMO_CDATA)
+    }
+    return NONE64
+  }
+  if (c1 == 63u8) { return findTerm(arena, ws, p +% 2u64, end, 63u8, 62u8, 0u8, 2u64, S_MEMO_PI) }
+  NONE64
+}
+
+// decodeCodePoint of entities 3.0.1
+fun decodeCodePoint(cp: U64): U64 {
+  if ((cp >= 0xd800u64 && cp <= 0xdfffu64) || cp > 0x10ffffu64 || cp == 0u64) { return 0xfffdu64 }
+  if (cp >= 0x80u64 && cp <= 0x9fu64) {
+    val m = WIN1252[cp -% 0x80u64].toU64()
+    return if (m == 0u64) { cp } else { m }
+  }
+  cp
+}
+
+const WIN1252: Array<U32, 32> = [
+  8364u32, 0u32, 8218u32, 402u32, 8222u32, 8230u32, 8224u32, 8225u32, 710u32, 8240u32, 352u32, 8249u32, 338u32, 0u32, 381u32, 0u32,
+  0u32, 8216u32, 8217u32, 8220u32, 8221u32, 8226u32, 8211u32, 8212u32, 732u32, 8482u32, 353u32, 8250u32, 339u32, 0u32, 382u32, 376u32
+]
+
+// The named entity arena[s, e) (without & and ;): its table index, or ENT_N
+fun entityIndex(arena: &Bytes, s: U64, e: U64): U64 {
+  var lo = 0u64
+  var hi = ENT_N
+  for (it in 0u64 until 16u64) {
+    if (lo >= hi) { break }
+    val mid = (lo +% hi) / 2u64
+    if (mid >= ENT_N) { break }
+    val ns = ENT_OFF[mid].toU64()
+    val ne = if (mid +% 1u64 < ENT_N +% 1u64) { ENT_OFF[mid +% 1u64].toU64() } else { ns }
+    // compare name vs arena[s, e)
+    var cmp = 0u64        // 0 equal, 1 table < key, 2 table > key
+    val nl = ne -% ns
+    val kl = e -% s
+    for (k in 0u64 until 40u64) {
+      if (k >= nl || k >= kl) {
+        cmp = if (nl == kl) { 0u64 } else if (nl < kl) { 1u64 } else { 2u64 }
+        break
+      }
+      val i = ns +% k
+      val a = if (i < ENT_NAMES.len) { ENT_NAMES[i] } else { 0u8 }
+      val b = at(arena, s +% k)
+      if (a != b) { cmp = if (a < b) { 1u64 } else { 2u64 }; break }
+    }
+    if (cmp == 0u64) { return mid }
+    if (cmp == 1u64) { lo = mid +% 1u64 } else { hi = mid }
+  }
+  ENT_N
+}
+
+// reEntityHere at p ('&'): (kind, end, cp0, cp1) with kind 0 none, 1 decoded, 2 unknown name
+fun entityAt(arena: &Bytes, p: U64, end: U64): (U64, U64, U64, U64) {
+  var k = p +% 1u64
+  if (k < end && at(arena, k) == 35u8) {
+    k = k +% 1u64
+    if (k < end && (at(arena, k) | 32u8) == 120u8) {
+      val st = k +% 1u64
+      var q = st
+      var v = 0u64
+      for (it in 0u64 until 7u64) {
+        if (q >= end || !isHex(at(arena, q))) { break }
+        v = v *% 16u64 +% hexVal(at(arena, q))
+        q = q +% 1u64
+      }
+      val n = q -% st
+      if (n >= 1u64 && n <= 6u64 && q < end && at(arena, q) == 59u8) { return (1u64, q +% 1u64, decodeCodePoint(v), 0u64) }
+      return (0u64, p, 0u64, 0u64)
+    }
+    val st = k
+    var q = st
+    var v = 0u64
+    for (it in 0u64 until 8u64) {
+      if (q >= end || !isDigit(at(arena, q))) { break }
+      v = v *% 10u64 +% (at(arena, q) -% 48u8).toU64()
+      q = q +% 1u64
+    }
+    val n = q -% st
+    if (n >= 1u64 && n <= 7u64 && q < end && at(arena, q) == 59u8) { return (1u64, q +% 1u64, decodeCodePoint(v), 0u64) }
+    return (0u64, p, 0u64, 0u64)
+  }
+  if (k >= end || !isAlpha(at(arena, k))) { return (0u64, p, 0u64, 0u64) }
+  var q = k +% 1u64
+  for (it in 0u64 until 33u64) {
+    if (q >= end || !isAlnum(at(arena, q))) { break }
+    q = q +% 1u64
+  }
+  val n = q -% k
+  if (n < 2u64 || n > 32u64 || q >= end || at(arena, q) != 59u8) { return (0u64, p, 0u64, 0u64) }
+  val idx = entityIndex(arena, k, q)
+  if (idx >= ENT_N) { return (2u64, q +% 1u64, 0u64, 0u64) }
+  (1u64, q +% 1u64, ENT_CP0[idx].toU64(), ENT_CP1[idx].toU64())
+}
+
+fun handleEntity(arena: &mut Bytes, ws: &mut Slice<U32>, p: U64): U64 {
+  val end = sj(ws)
+  val (kind, e, cp0, cp1) = entityAt(arena, p, end)
+  if (kind == 0u64) { tokAppend(ws, TK_TEXT, p, 1u64); return p +% 1u64 }
+  if (kind == 2u64) { tokAppend(ws, TK_TEXT, p, e -% p); return e }
+  val s = salloc(arena, ws, 8u64)
+  if (s == NONE64) { return e }
+  var n = putUtf8(arena, s, cp0)
+  if (cp1 != 0u64) { n = n +% putUtf8(arena, s +% n, cp1) }
+  sset(ws, S_SBUMP, s +% n)
+  tokAppend(ws, TK_TEXT, s, n)
+  e
+}
+
+fun handleLt(arena: &Bytes, ws: &mut Slice<U32>, p: U64): U64 {
+  val end = sj(ws)
+  val (kind, e) = autolinkAt(arena, p, end)
+  if (kind != 0u64) {
+    tokAppend(ws, TK_AUTO | (if (kind == 2u64) { AF_MAILTO << 8 } else { 0u32 }), p +% 1u64, e -% p -% 2u64)
+    return e
+  }
+  val h = htmlTagAt(arena, ws, p, end)
+  if (h != NONE64 && h > p && h <= end) {
+    tokAppend(ws, TK_HTML, p, h -% p)
+    return h
+  }
+  tokAppend(ws, TK_TEXT, p, 1u64)
+  p +% 1u64
+}
+
+// Parse arena[s, e) (trimmed as commonmark.js does) into the token list.
+fun parseInlines(arena: &mut Bytes, ws: &mut Slice<U32>, s: U64, e: U64) {
+  val (s0, s1) = jsTrim(arena, s, e)
+  sset(ws, S_SUBJ0, s0)
+  sset(ws, S_SUBJ1, s1)
+  sset(ws, S_IBUMP, sget(ws, S_IBASE))
+  sset(ws, S_THEAD, 0u64)
+  sset(ws, S_TTAIL, 0u64)
+  sset(ws, S_DELIMS, 0u64)
+  sset(ws, S_BRACKETS, 0u64)
+  sset(ws, S_BSEQ, 0u64)
+  sset(ws, S_LINKSEQ, 0u64)
+  sset(ws, S_TICKS, 0u64)
+  sset(ws, S_TICKMAX, 0u64)
+  sset(ws, S_MEMO_CMT, NONE64)
+  sset(ws, S_MEMO_PI, NONE64)
+  sset(ws, S_MEMO_CDATA, NONE64)
+  sset(ws, S_MEMO_DECL, NONE64)
+  val gfm = hasFlag(ws, F_GFM)
+  val stop = if (gfm) { K_SPECIAL | K_TILDE } else { K_SPECIAL }
+  var p = s0
+  for (it in 0u64 until s1 -% s0 +% 1u64) {
+    if (p >= s1) { break }
+    val c = at(arena, p)
+    if ((cls(c) & stop) == 0u8) {
+      // a run of plain text
+      var q = p +% 1u64
+      for (j in 0u64 until s1 -% q +% 1u64) {
+        if (q >= s1 || q >= arena.len) { break }
+        if ((CC[arena[q]] & stop) != 0u8) { break }
+        q = q +% 1u64
+      }
+      tokAppend(ws, TK_TEXT, p, q -% p)
+      p = q
+    } else if (c == 10u8) { p = handleNewline(arena, ws, p) }
+    else if (c == 92u8) { p = handleBackslash(arena, ws, p) }
+    else if (c == 96u8) { p = handleBackticks(arena, ws, p) }
+    else if (c == 42u8 || c == 95u8 || c == 126u8) { p = handleDelim(arena, ws, p, c) }
+    else if (c == 91u8) {
+      val t = tokAppend(ws, TK_TEXT, p, 1u64)
+      addBracket(ws, t, p, false)
+      p = p +% 1u64
+    } else if (c == 33u8) {
+      if (p +% 1u64 < s1 && at(arena, p +% 1u64) == 91u8) {
+        val t = tokAppend(ws, TK_TEXT, p, 2u64)
+        addBracket(ws, t, p +% 1u64, true)
+        p = p +% 2u64
+      } else {
+        tokAppend(ws, TK_TEXT, p, 1u64)
+        p = p +% 1u64
+      }
+    } else if (c == 93u8) { p = handleCloseBracket(arena, ws, p) }
+    else if (c == 60u8) { p = handleLt(arena, ws, p) }
+    else if (c == 38u8) { p = handleEntity(arena, ws, p) }
+    else {
+      tokAppend(ws, TK_TEXT, p, 1u64)
+      p = p +% 1u64
+    }
+  }
+  processEmphasis(ws, 0u64)
+  if (gfm) { gfmAutolinks(arena, ws) }
+}
