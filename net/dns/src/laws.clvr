@@ -1,0 +1,176 @@
+package dns
+
+// Laws proven by the kernel (`clever prove`): `proof by bv` bit-blasts the claim, a SAT
+// solver refutes its negation and the kernel checks the LRAT certificate. No `sorry`, no
+// trusted shortcut. docs/DESIGN.md §7 says what each covers. Each is about the function the
+// shipped code calls (nameStep, fold, octetCmp, ...), not a copy of it.
+
+// ---- §3.2: the decoder step ------------------------------------------------------------------
+
+// a state the decoder can be in: positions inside a message of at most 65,535 bytes, a
+// wire length that leaves room for the root
+inline fun stepPre(pos: U64, frag: U64, wl: U64, avail: U64): Bool =
+  avail <= 65535u64 && pos < 65536u64 && frag <= 65535u64 && wl <= 254u64
+
+// the termination measure: the fragment start, then the room left in the name
+inline fun measure(frag: U64, wl: U64): U64 = frag *% 256u64 +% (255u64 -% wl)
+
+// 1. every step that does not end the name strictly decreases the measure: no input can
+// make the decoder come back to a state, so it terminates whatever the bytes are
+law name_step_decreases(b0: U8, b1: U8, pos: U64, frag: U64, wl: U64, avail: U64):
+  !stepPre(pos, frag, wl, avail) || {
+    val r = nameStep(b0.toU64(), b1.toU64(), pos, frag, wl, avail)
+    (stepKind(r) != K_LABEL && stepKind(r) != K_PTR) ||
+      (measure(stepFrag(r), stepWl(r)) < measure(frag, wl) && stepWl(r) <= 254u64)
+  }
+  proof by bv
+
+// 2. a pointer goes strictly below its fragment's start, and starts the next fragment there
+law name_ptr_backward(b0: U8, b1: U8, pos: U64, frag: U64, wl: U64, avail: U64):
+  !stepPre(pos, frag, wl, avail) || {
+    val r = nameStep(b0.toU64(), b1.toU64(), pos, frag, wl, avail)
+    stepKind(r) != K_PTR ||
+      (stepPos(r) < frag && stepFrag(r) == stepPos(r) && stepWl(r) == wl && pos +% 1u64 < avail)
+  }
+  proof by bv
+
+// 3. a label: at most 63 octets, all inside the buffer with the octet after them, the
+// fragment kept, the wire length at most 254 (room for the root); the root ends the name
+// at most 255; the label types 01 and 10 never are accepted
+law name_label_bounds(b0: U8, b1: U8, pos: U64, frag: U64, wl: U64, avail: U64):
+  !stepPre(pos, frag, wl, avail) || {
+    val r = nameStep(b0.toU64(), b1.toU64(), pos, frag, wl, avail)
+    (stepKind(r) != K_LABEL ||
+      (b0 <= 63u8 && stepWl(r) == wl +% 1u64 +% b0.toU64() && stepWl(r) <= 254u64 &&
+       stepPos(r) == pos +% 1u64 +% b0.toU64() && stepPos(r) < avail && stepFrag(r) == frag)) &&
+    (stepKind(r) != K_END || (b0 == 0u8 && stepWl(r) == wl +% 1u64 && stepWl(r) <= 255u64 && pos < avail))
+  }
+  proof by bv
+
+law name_label_types(b0: U8, b1: U8, pos: U64, frag: U64, wl: U64, avail: U64):
+  (b0 & 0xC0u8) != 0x40u8 && (b0 & 0xC0u8) != 0x80u8 ||
+    !stepOk(nameStep(b0.toU64(), b1.toU64(), pos, frag, wl, avail))
+  proof by bv
+
+// 4. the step's result fields read back what it packed (positions below 2^16)
+law name_step_pack(k: U64, pos: U64, frag: U64, wl: U64): k > 15u64 || pos > 65535u64 || frag > 65535u64 || wl > 511u64 || {
+    val r = packStep(k, pos, frag, wl)
+    stepKind(r) == k && stepPos(r) == pos && stepFrag(r) == frag && stepWl(r) == wl
+  }
+  proof by bv
+
+// ---- §3.3: case folding and the canonical order -------------------------------------------
+
+law fold_only_letters(c: U64): fold(c) == c || (c >= 65u64 && c <= 90u64 && fold(c) == c +% 32u64)
+  proof by bv
+law fold_idem(c: U64): fold(fold(c)) == fold(c)
+  proof by bv
+law fold_eq_iff(a: U64, b: U64): a > 255u64 || b > 255u64 ||
+  (fold(a) == fold(b)) == (a == b || (a >= 65u64 && a <= 90u64 && b == a +% 32u64) || (b >= 65u64 && b <= 90u64 && a == b +% 32u64))
+  proof by bv
+
+inline fun flip(c: U64): U64 = 2u64 -% c
+
+// the octet comparison every label and RDATA comparison is made of is a strict total order
+law cmp_antisym(x: U64, y: U64): octetCmp(x, y) == flip(octetCmp(y, x))
+  proof by bv
+law cmp_eq_iff(x: U64, y: U64): (octetCmp(x, y) == CMP_EQ) == (x == y)
+  proof by bv
+law cmp_trans(x: U64, y: U64, z: U64): octetCmp(x, y) != CMP_LT || octetCmp(y, z) != CMP_LT || octetCmp(x, z) == CMP_LT
+  proof by bv
+
+// ---- the comparisons as folds (labelCmp, nameCmp, rdataCmp) --------------------------------------
+//
+// Each comparison is st0 = CMP_EQ, st(i+1) = lexAcc(st(i), c(i)) over positions, c(i) the
+// comparison at position i. For three operands a, b, c the triple of states (a vs b, b vs c,
+// a vs c) satisfies `trip` at the start (all CMP_EQ), and `lex_step_trip` proves that one
+// step keeps `trip` whenever the position's own triple of comparisons satisfies it, which
+// `octet_trip` proves for octets (and so, by the same argument one level up, labelCmp's
+// results satisfy it for labels). By induction over the positions the final triple
+// satisfies `trip`: a < b and b < c give a < c. The step is kernel-proven for every value;
+// the induction over positions is the loop's structure, not a machine-checked proof.
+
+inline fun isCmp(c: U64): Bool = c <= 2u64
+inline fun trip(ab: U64, bc: U64, ac: U64): Bool =
+  (ab != CMP_EQ || ac == bc) && (bc != CMP_EQ || ac == ab) &&
+  (ab != CMP_LT || bc != CMP_LT || ac == CMP_LT) && (ab != CMP_GT || bc != CMP_GT || ac == CMP_GT)
+
+law lex_start_trip(): trip(CMP_EQ, CMP_EQ, CMP_EQ)
+  proof by bv
+
+law lex_step_trip(sab: U64, sbc: U64, sac: U64, cab: U64, cbc: U64, cac: U64):
+  !(isCmp(sab) && isCmp(sbc) && isCmp(sac) && isCmp(cab) && isCmp(cbc) && isCmp(cac)) ||
+  !trip(sab, sbc, sac) || !trip(cab, cbc, cac) ||
+  trip(lexAcc(sab, cab), lexAcc(sbc, cbc), lexAcc(sac, cac))
+  proof by bv
+
+// transitivity follows from trip
+law trip_transitive(ab: U64, bc: U64, ac: U64): !trip(ab, bc, ac) || ab != CMP_LT || bc != CMP_LT || ac == CMP_LT
+  proof by bv
+
+// every position's octet triple (padded or folded octets, any values) satisfies trip
+law octet_trip(x: U64, y: U64, z: U64): trip(octetCmp(x, y), octetCmp(y, z), octetCmp(x, z))
+  proof by bv
+
+// antisymmetry: the step commutes with swapping the operands
+law lex_step_antisym(s: U64, c: U64): !isCmp(s) || !isCmp(c) || lexAcc(flip(s), flip(c)) == flip(lexAcc(s, c))
+  proof by bv
+law flip_eq(): flip(CMP_EQ) == CMP_EQ
+  proof by bv
+
+// equality: the fold ends CMP_EQ exactly when every position compared CMP_EQ
+law lex_step_eq(s: U64, c: U64): (lexAcc(s, c) == CMP_EQ) == (s == CMP_EQ && c == CMP_EQ)
+  proof by bv
+
+// the early exits change nothing: a decided state absorbs every later position, and two
+// operands past their ends compare equal
+law lex_decided(s: U64, c: U64): s == CMP_EQ || lexAcc(s, c) == s
+  proof by bv
+law pad_both_past(i: U64, n: U64, m: U64, v: U64, u: U64): i < n || i < m || octetCmp(padAt(i, n, v), padAt(i, m, u)) == CMP_EQ
+  proof by bv
+
+// the padding: present octets keep their order, and every present octet sorts after the
+// end (a proper prefix first)
+law pad_order(i: U64, n: U64, m: U64, v: U64, u: U64): v > 255u64 || u > 255u64 || i >= n || i >= m ||
+  octetCmp(padAt(i, n, v), padAt(i, m, u)) == octetCmp(v, u)
+  proof by bv
+law pad_prefix_first(i: U64, n: U64, m: U64, v: U64, u: U64): u > 255u64 || i < n || i >= m ||
+  octetCmp(padAt(i, n, v), padAt(i, m, u)) == CMP_LT
+  proof by bv
+
+// ---- §5.2: RFC 1982 serial arithmetic and the validity window ------------------------------------
+
+law serial_irreflexive(a: U64): !serialLt(a, a)
+  proof by bv
+law serial_asymmetric(a: U64, b: U64): !(serialLt(a, b) && serialLt(b, a))
+  proof by bv
+// RFC 1982 §3.2 on 32-bit values, as the RFC writes it
+law serial_rfc1982(a: U32, b: U32): serialLt(a.toU64(), b.toU64()) ==
+  ((a < b && b -% a < 0x80000000u32) || (a > b && a -% b > 0x80000000u32))
+  proof by bv
+law sig_time_window(inc: U32, exp: U32, now: U32):
+  (sigTime(inc.toU64(), exp.toU64(), now.toU64()) == V_OK) ==
+    (serialLe(inc.toU64(), now.toU64()) && serialLe(now.toU64(), exp.toU64()))
+  proof by bv
+
+// ---- §5.4: the key tag (RFC 4034 Appendix B) ------------------------------------------------------
+
+// keyTag's two steps against the appendix's formula, on RDATA of four octets
+law key_tag_rfc4034(b0: U8, b1: U8, b2: U8, b3: U8): {
+    val ac = tagStep(tagStep(tagStep(tagStep(0u64, 0u64, b0.toU64()), 1u64, b1.toU64()), 2u64, b2.toU64()), 3u64, b3.toU64())
+    val spec = (b0.toU64() << 8) +% b1.toU64() +% (b2.toU64() << 8) +% b3.toU64()
+    tagFinish(ac) == ((spec +% ((spec >> 16) & 0xFFFFu64)) & 0xFFFFu64)
+  }
+  proof by bv
+
+// ---- §6: the encoder's pointers ---------------------------------------------------------------------
+
+// a pointer word the encoder writes (0xC000 | target, target < 0x4000) reads back, by the
+// decoder's step, as a pointer to `target`, accepted below any fragment start above it
+law encode_ptr_reads_back(t: U64, frag: U64, pos: U64, wl: U64, avail: U64):
+  t >= 0x4000u64 || t >= frag || !stepPre(pos, frag, wl, avail) || pos +% 2u64 > avail || {
+    val w = 0xC000u64 | t
+    val r = nameStep((w >> 8) & 0xFFu64, w & 0xFFu64, pos, frag, wl, avail)
+    stepKind(r) == K_PTR && stepPos(r) == t
+  }
+  proof by bv

@@ -1,0 +1,29 @@
+package dns
+
+// Guarded byte access over public buffers: an out-of-range read gives 0 and an
+// out-of-range write does nothing, so no access depends for its safety on a buffer being
+// as large as the caller promised. Every input here is public (messages, names, keys,
+// signatures), so comparisons may stop at the first difference. (From clever-x509.)
+
+inline fun rd8(b: &Bytes, at: U64): U64 = if (at < b.len) { b[at].toU64() } else { 0u64 }
+inline fun wr8(b: &mut Bytes, at: U64, v: U64) { if (at < b.len) { b[at] = v.truncU8() } }
+inline fun rd16(b: &Bytes, at: U64): U64 = if (at < b.len && b.len - at >= 2u64) { b.loadBe16(at).toU64() } else { 0u64 }
+inline fun rd32(b: &Bytes, at: U64): U64 = if (at < b.len && b.len - at >= 4u64) { b.loadBe32(at).toU64() } else { 0u64 }
+inline fun wr16(b: &mut Bytes, at: U64, v: U64) { if (at < b.len && b.len - at >= 2u64) { b.storeBe16(at, v.truncU16()) } }
+inline fun wr32(b: &mut Bytes, at: U64, v: U64) { if (at < b.len && b.len - at >= 4u64) { b.storeBe32(at, v.truncU32()) } }
+inline fun rd64(b: &Bytes, at: U64): U64 = if (at <= b.len && b.len - at >= 8u64) { b.loadLe64(at) } else { 0u64 }
+inline fun wr64(b: &mut Bytes, at: U64, v: U64) { if (at <= b.len && b.len - at >= 8u64) { b.storeLe64(at, v) } }
+
+// a[at, at + n) == b[from, from + n), both ranges inside their buffers
+fun bytesEq(a: &Bytes, at: U64, b: &Bytes, from: U64, n: U64): Bool {
+  if (at > a.len || n > a.len - at || from > b.len || n > b.len - from) { return false }
+  for (i in 0u64 until n) { if (a[at +% i] != b[from +% i]) { return false } }
+  true
+}
+
+// dst[at, at + n) = src[from, from + n) when both ranges are inside their buffers
+fun copyIn(dst: &mut Bytes, at: U64, src: &Bytes, from: U64, n: U64): Bool {
+  if (at > dst.len || n > dst.len - at || from > src.len || n > src.len - from) { return false }
+  dst.sub(at, n).copyFrom(src.sub(from, n))
+  true
+}

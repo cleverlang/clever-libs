@@ -1,0 +1,318 @@
+package dns
+
+// Denial of existence (docs/DESIGN.md §5.6): which proof the NSEC or NSEC3 records of a
+// response's authority section make for a name and type. Only the logic: the caller (or
+// dns_chain_verify) has verified the RRSIGs over those records.
+//
+// Names are handled uncompressed and lowercased in 256-octet arrays (nameCopyArr).
+
+const NSEC3_MAX_ITER: U64 = 150u64   // RFC 9276 §3.2: above this, treat as insecure
+
+// the bitmap m[p, end) (validated by the parser) has type t
+fun bitmapHas(m: &Bytes, p0: U64, end: U64, t: U64): Bool {
+  var p = p0
+  val win = (t >> 8) & 255u64
+  val bit = t & 255u64
+  for (step in 0u64 until 257u64) {
+    if (p >= end || end -% p < 2u64) { return false }
+    val w = rd8(m, p)
+    val l = rd8(m, p +% 1u64)
+    if (w == win) {
+      if ((bit >> 3) >= l) { return false }
+      return ((rd8(m, p +% 2u64 +% (bit >> 3)) >> (7u64 -% (bit & 7u64))) & 1u64) == 1u64
+    }
+    p = p +% 2u64 +% l
+  }
+  false
+}
+
+// the number of labels the uncompressed names a and b share from the right (folded)
+fun commonLabels(a: &Array<U8, 256>, b: &Array<U8, 256>): U64 {
+  var oa: Array<U8, 128> = [0; 128]
+  var ob: Array<U8, 128> = [0; 128]
+  val na = labelOffs(a, 0u64, oa)
+  val nb = labelOffs(b, 0u64, ob)
+  if (na > 127u64 || nb > 127u64) { return 0u64 }
+  var k = 0u64
+  for (i in 0u64 until 128u64) {
+    if (i >= na || i >= nb) { break }
+    val pa = oa[(na -% 1u64 -% i) & 127u64].toU64()
+    val pb = ob[(nb -% 1u64 -% i) & 127u64].toU64()
+    if (labelCmp(a, pa +% 1u64, a[pa & 255u64].toU64(), b, pb +% 1u64, b[pb & 255u64].toU64()) != CMP_EQ) { break }
+    k = k +% 1u64
+  }
+  k
+}
+
+// the rightmost k labels of the name a into o (returns its wire length); with star, as
+// *.<those labels>
+fun suffixOf(o: &mut Array<U8, 256>, a: &Array<U8, 256>, k: U64, star: Bool): U64 {
+  var oa: Array<U8, 128> = [0; 128]
+  val na = labelOffs(a, 0u64, oa)
+  val wl = nameLen(a, 0u64)
+  if (na > 127u64 || k > na || wl == 0u64) { return 0u64 }
+  val from = if (k == na) { 0u64 } else { oa[(na -% k) & 127u64].toU64() }
+  var d = 0u64
+  if (star) {
+    if (wl -% from > 253u64) { return 0u64 }
+    o[0] = 1u8
+    o[1] = 42u8
+    d = 2u64
+  }
+  for (i in 0u64 until 256u64) {
+    if (i >= wl -% from) { break }
+    o[(d +% i) & 255u64] = a[(from +% i) & 255u64]
+  }
+  d +% (wl -% from)
+}
+
+// a < x < b in the canonical order, or, when b <= a (the last record), x > a or x < b
+fun nsecCovers(a: &Array<U8, 256>, b: &Array<U8, 256>, x: &Array<U8, 256>): Bool {
+  val ab = nameCmp(a, 0u64, b, 0u64)
+  val ax = nameCmp(a, 0u64, x, 0u64)
+  val xb = nameCmp(x, 0u64, b, 0u64)
+  if (ab == CMP_LT) { return ax == CMP_LT && xb == CMP_LT }
+  ax == CMP_LT || xb == CMP_LT
+}
+
+// ---- NSEC (RFC 4035 §5.4, RFC 6840 §4.1) ----------------------------------------------------------
+
+// The proof the NSEC records of the authority section of (m, x) make for (q, qtype):
+// V_NODATA, V_NXDOMAIN or V_NO_PROOF
+fun nsecProof(m: &Bytes, x: &Bytes, q: &Array<U8, 256>, qtype: U64): U64 {
+  val n = ixRd16(x, 6u64) +% ixRd16(x, 8u64) +% ixRd16(x, 10u64)
+  var own: Array<U8, 256> = [0; 256]
+  var nxt: Array<U8, 256> = [0; 256]
+  var ce = 0u64          // the closest encloser's label count, from the covering record
+  var covered = false
+  val ql = labelCount(q, 0u64)
+  if (ql > 127u64) { return V_NO_PROOF }
+  // pass 1: a record at q (NODATA), or one covering q
+  for (i in 0u64 until MAX_RR) {
+    if (i >= n || i >= MAX_RR) { break }
+    if (recType(x, i) == T_NSEC && recSection(x, i) == 2u64) {
+      val ol = nameCopyArr(own, m, recOwner(x, i))
+      val rd = recRdata(x, i)
+      val end = rd +% recRdlen(x, i)
+      val nl = nameCopyArr(nxt, m, rd)
+      val bm = rd +% nameLen(nxt, 0u64)
+      if (ol != 0u64 && nl != 0u64) {
+        val c = nameCmp(own, 0u64, q, 0u64)
+        val deleg = bitmapHas(m, bm, end, T_NS) && !bitmapHas(m, bm, end, T_SOA)
+        if (c == CMP_EQ) {
+          if (bitmapHas(m, bm, end, qtype) || bitmapHas(m, bm, end, T_CNAME)) { return V_NO_PROOF }
+          if (deleg && qtype != T_DS) { return V_NO_PROOF }
+          return V_NODATA
+        }
+        // a delegation's NSEC at an ancestor of q proves nothing below it
+        val ancestor = commonLabels(own, q) == labelCount(own, 0u64)
+        val cut = deleg || bitmapHas(m, bm, end, T_DNAME)
+        if (nsecCovers(own, nxt, q) && !(cut && ancestor)) {
+          covered = true
+          val a1 = commonLabels(own, q)
+          val a2 = commonLabels(nxt, q)
+          val c2 = if (a1 > a2) { a1 } else { a2 }
+          if (c2 > ce) { ce = c2 }
+        }
+      }
+    }
+  }
+  if (!covered || ce >= ql) { return V_NO_PROOF }
+  // pass 2: the wildcard at the closest encloser is covered (NXDOMAIN), or exists without
+  // the type (wildcard NODATA)
+  var wc: Array<U8, 256> = [0; 256]
+  if (suffixOf(wc, q, ce, true) == 0u64) { return V_NO_PROOF }
+  for (i in 0u64 until MAX_RR) {
+    if (i >= n || i >= MAX_RR) { break }
+    if (recType(x, i) == T_NSEC && recSection(x, i) == 2u64) {
+      val ol = nameCopyArr(own, m, recOwner(x, i))
+      val rd = recRdata(x, i)
+      val end = rd +% recRdlen(x, i)
+      val nl = nameCopyArr(nxt, m, rd)
+      val bm = rd +% nameLen(nxt, 0u64)
+      if (ol != 0u64 && nl != 0u64) {
+        if (nameCmp(own, 0u64, wc, 0u64) == CMP_EQ) {
+          if (bitmapHas(m, bm, end, qtype) || bitmapHas(m, bm, end, T_CNAME)) { return V_NO_PROOF }
+          return V_NODATA
+        }
+        if (nsecCovers(own, nxt, wc)) { return V_NXDOMAIN }
+      }
+    }
+  }
+  V_NO_PROOF
+}
+
+// ---- NSEC3 (RFC 5155 §8) ------------------------------------------------------------------------
+
+// base32hex (RFC 4648 §7) value of a character, folded; 32 if none
+inline fun b32v(c: U64): U64 {
+  val f = fold(c)
+  if (f >= 48u64 && f <= 57u64) { f -% 48u64 } else if (f >= 97u64 && f <= 118u64) { f -% 87u64 } else { 32u64 }
+}
+
+// the hash in the first label of the NSEC3 owner o (32 characters: 20 octets) into h;
+// false when it is not one
+fun ownerHash(h: &mut Array<U8, 20>, o: &Array<U8, 256>): Bool {
+  if (o[0] != 32u8) { return false }
+  var acc = 0u64
+  var bits = 0u64
+  var k = 0u64
+  for (i in 0u64 until 32u64) {
+    val v = b32v(o[(1u64 +% i) & 255u64].toU64())
+    if (v >= 32u64) { return false }
+    acc = ((acc << 5) | v) & 0xFFFFu64
+    bits = bits +% 5u64
+    if (bits >= 8u64) {
+      bits = bits -% 8u64
+      h[k % 20u64] = (acc >> (bits & 7u64)).truncU8()
+      k = k +% 1u64
+    }
+  }
+  true
+}
+
+// IH(salt, x, k) (RFC 5155 §5): SHA-1 iterated k + 1 times
+fun nsec3Hash(h: &mut Array<U8, 20>, name: &Bytes, salt: &Bytes, iter: U64) {
+  sha1Two(h, name, salt)
+  for (i in 0u64 until NSEC3_MAX_ITER) {
+    if (i >= iter) { break }
+    var t: Array<U8, 20> = [0; 20]
+    sha1Two(t, h, salt)
+    h.copyFrom(t)
+  }
+}
+
+inline fun hashCmp(a: &Array<U8, 20>, b: &Bytes, bo: U64): U64 {
+  var c = CMP_EQ
+  for (i in 0u64 until 20u64) {
+    if (c == CMP_EQ) { c = octetCmp(a[i].toU64(), rd8(b, bo +% i)) }
+  }
+  c
+}
+
+// record i is an NSEC3 of the authority section with the first record's parameters
+// (algorithm 1, iterations, salt), a 20-octet hash, and an owner <hash>.<zone>; its owner
+// hash in oh
+fun nsec3Usable(m: &Bytes, x: &Bytes, i: U64, prd: U64, iter: U64, sl: U64, ownl: U64, zl: U64,
+    zone: &Array<U8, 256>, oh: &mut Array<U8, 20>): Bool {
+  if (recType(x, i) != T_NSEC3 || recSection(x, i) != 2u64) { return false }
+  val rd = recRdata(x, i)
+  if (rd8(m, rd) != 1u64 || rd16(m, rd +% 2u64) != iter || rd8(m, rd +% 4u64) != sl) { return false }
+  for (j in 0u64 until 256u64) {
+    if (j < sl && rd8(m, rd +% 5u64 +% j) != rd8(m, prd +% 5u64 +% j)) { return false }
+  }
+  if (rd8(m, rd +% 5u64 +% sl) != 20u64) { return false }
+  var own: Array<U8, 256> = [0; 256]
+  if (nameCopyArr(own, m, recOwner(x, i)) == 0u64 || !ownerHash(oh, own)) { return false }
+  var z2: Array<U8, 256> = [0; 256]
+  labelCount(own, 0u64) == ownl && suffixOf(z2, own, zl, false) != 0u64 && nameCmp(z2, 0u64, zone, 0u64) == CMP_EQ
+}
+
+// the hash h is covered by the NSEC3 whose owner hash is oh and next hash m[nh, nh + 20):
+// oh < h < next, or, for the last record (next <= oh), h > oh or h < next
+fun hashCovered(oh: &Array<U8, 20>, h: &Array<U8, 20>, m: &Bytes, nh: U64): Bool {
+  var hb = CMP_EQ
+  for (j in 0u64 until 20u64) { if (hb == CMP_EQ) { hb = octetCmp(oh[j].toU64(), h[j].toU64()) } }
+  val on = hashCmp(oh, m, nh)
+  val hn = hashCmp(h, m, nh)
+  if (on == CMP_LT) { hb == CMP_LT && hn == CMP_LT } else { hb == CMP_LT || hn == CMP_LT }
+}
+
+// The proof the NSEC3 records of (m, x)'s authority section make for (q, qtype). Only
+// records with the first record's hash parameters and zone are used (all of a zone's
+// NSEC3 share them, RFC 5155 §7.2), so each candidate name is hashed once.
+fun nsec3Proof(m: &Bytes, x: &Bytes, q: &Array<U8, 256>, qtype: U64): U64 {
+  val n = ixRd16(x, 6u64) +% ixRd16(x, 8u64) +% ixRd16(x, 10u64)
+  // the parameters: from the first NSEC3 of the authority section
+  var first = MAX_RR
+  for (i in 0u64 until MAX_RR) {
+    if (i >= n) { break }
+    if (first == MAX_RR && recType(x, i) == T_NSEC3 && recSection(x, i) == 2u64) { first = i }
+  }
+  if (first == MAX_RR) { return V_NO_PROOF }
+  val prd = recRdata(x, first)
+  if (rd8(m, prd) != 1u64) { return V_NO_PROOF }                    // hash algorithm
+  val iter = rd16(m, prd +% 2u64)
+  if (iter > NSEC3_MAX_ITER) { return V_INSECURE }
+  val sl = rd8(m, prd +% 4u64)
+  if (prd +% 5u64 > m.len || sl > m.len - (prd +% 5u64)) { return V_NO_PROOF }
+  var own: Array<U8, 256> = [0; 256]
+  var zone: Array<U8, 256> = [0; 256]
+  if (nameCopyArr(own, m, recOwner(x, first)) == 0u64) { return V_NO_PROOF }
+  val ownl = labelCount(own, 0u64)
+  if (ownl == 0u64 || ownl > 127u64 || suffixOf(zone, own, ownl -% 1u64, false) == 0u64) { return V_NO_PROOF }
+  val zl = ownl -% 1u64
+  val ql = labelCount(q, 0u64)
+  if (ql > 127u64 || ql < zl || commonLabels(q, zone) != zl) { return V_NO_PROOF }
+  // for each candidate (the suffixes of q from q itself up to the zone): matched? covered?
+  // ce = the longest matched suffix; nc = one label longer
+  var cand: Array<U8, 256> = [0; 256]
+  var h: Array<U8, 20> = [0; 20]
+  var oh: Array<U8, 20> = [0; 20]
+  var ce = 0u64
+  var ncCovered = false
+  var ncOptOut = false
+  var prevCovered = false
+  var prevOptOut = false
+  var found = false
+  for (s in 0u64 until 128u64) {
+    if (found) { break }
+    val k = ql -% s                       // the candidate's label count
+    if (k < zl || s > ql) { break }
+    val cl = suffixOf(cand, q, k, false)
+    if (cl == 0u64) { return V_NO_PROOF }
+    nsec3Hash(h, cand.sub(0u64, cl & 255u64), m.sub(prd +% 5u64, sl), iter)
+    var matched = false
+    var cov = false
+    var optOut = false
+    for (i in 0u64 until MAX_RR) {
+      if (i >= n) { break }
+      if (recType(x, i) == T_NSEC3 && recSection(x, i) == 2u64) {
+        val rd = recRdata(x, i)
+        val end = rd +% recRdlen(x, i)
+        val hp = rd +% 5u64 +% sl
+        if (nsec3Usable(m, x, i, prd, iter, sl, ownl, zl, zone, oh)) {
+          val bm = hp +% 21u64
+          var same = true
+          for (j in 0u64 until 20u64) { if (oh[j] != h[j]) { same = false } }
+          if (same) {
+            matched = true
+            // a delegation or DNAME at an ancestor: nothing below it is proven (RFC 6840 §4.1)
+            if (s > 0u64 && ((bitmapHas(m, bm, end, T_NS) && !bitmapHas(m, bm, end, T_SOA)) || bitmapHas(m, bm, end, T_DNAME))) {
+              return V_NO_PROOF
+            }
+            if (s == 0u64) {
+              // NODATA at q: the type and CNAME absent; a delegation's record only for DS
+              if (bitmapHas(m, bm, end, qtype) || bitmapHas(m, bm, end, T_CNAME)) { return V_NO_PROOF }
+              if (bitmapHas(m, bm, end, T_NS) && !bitmapHas(m, bm, end, T_SOA) && qtype != T_DS) { return V_NO_PROOF }
+              return V_NODATA
+            }
+          } else if (hashCovered(oh, h, m, hp +% 1u64)) {
+            cov = true
+            if ((rd8(m, rd +% 1u64) & 1u64) == 1u64) { optOut = true }
+          }
+        }
+      }
+    }
+    if (matched) {
+      ce = k
+      ncCovered = prevCovered
+      ncOptOut = prevOptOut
+      found = true
+    }
+    prevCovered = cov
+    prevOptOut = optOut
+  }
+  if (!found || ce >= ql || !ncCovered) { return V_NO_PROOF }
+  if (ncOptOut) { return V_INSECURE }
+  // NXDOMAIN: the wildcard at the closest encloser is covered too
+  var wc: Array<U8, 256> = [0; 256]
+  val wl = suffixOf(wc, q, ce, true)
+  if (wl == 0u64) { return V_NO_PROOF }
+  nsec3Hash(h, wc.sub(0u64, wl & 255u64), m.sub(prd +% 5u64, sl), iter)
+  for (i in 0u64 until MAX_RR) {
+    if (i >= n) { break }
+    if (nsec3Usable(m, x, i, prd, iter, sl, ownl, zl, zone, oh) && hashCovered(oh, h, m, recRdata(x, i) +% 6u64 +% sl)) { return V_NXDOMAIN }
+  }
+  V_NO_PROOF
+}

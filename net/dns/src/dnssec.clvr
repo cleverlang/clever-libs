@@ -1,0 +1,400 @@
+package dns
+
+// DNSSEC verification (docs/DESIGN.md §5): the canonical form of an RRset and the data an
+// RRSIG signs (RFC 4034 §3.1.8.1, §6), the RRSIG checks (RFC 4035 §5.3.1), the algorithms
+// (§5.3), key tags (RFC 4034 Appendix B) and DS digests (RFC 4034 §5.1.4). Everything is
+// built in the caller's work buffer; nothing is allocated.
+
+const WORK_LEN: U64 = 196608u64     // two 64 KiB halves and room for the signed data's head
+const MAX_SET: U64 = 512u64
+
+const A_RSASHA256: U64 = 8u64
+const A_RSASHA512: U64 = 10u64
+const A_ECDSAP256: U64 = 13u64
+const A_ED25519: U64 = 15u64
+
+// ---- RFC 1982 serial arithmetic on 32-bit values (§5.2) ----------------------------------------
+
+// s1 < s2 in serial arithmetic (undefined pairs, 2^31 apart, are not less either way)
+inline fun serialLt(s1: U64, s2: U64): Bool {
+  val a = s1 & 0xFFFFFFFFu64
+  val b = s2 & 0xFFFFFFFFu64
+  a != b && ((a < b && b -% a < 0x80000000u64) || (a > b && a -% b > 0x80000000u64))
+}
+inline fun serialLe(s1: U64, s2: U64): Bool = (s1 & 0xFFFFFFFFu64) == (s2 & 0xFFFFFFFFu64) || serialLt(s1, s2)
+
+// V_OK when inception <= now <= expiration
+inline fun sigTime(inc: U64, exp: U64, now: U64): U64 =
+  if (!serialLe(inc, now)) { V_NOT_YET } else if (!serialLe(now, exp)) { V_EXPIRED } else { V_OK }
+
+// ---- key tags (RFC 4034 Appendix B) ---------------------------------------------------------------
+
+// one step of the key tag sum: octet c at index i into the accumulator
+inline fun tagStep(ac: U64, i: U64, c: U64): U64 =
+  ac +% (if ((i & 1u64) == 0u64) { (c & 0xFFu64) << 8 } else { c & 0xFFu64 })
+inline fun tagFinish(ac: U64): U64 = (ac +% ((ac >> 16) & 0xFFFFu64)) & 0xFFFFu64
+
+// the key tag of the DNSKEY RDATA b[at, at + n)
+fun keyTag(b: &Bytes, at: U64, n: U64): U64 {
+  var ac = 0u64
+  for (i in 0u64 until 65536u64) {
+    if (i >= n) { break }
+    ac = tagStep(ac, i, rd8(b, at +% i))
+  }
+  tagFinish(ac)
+}
+
+// ---- canonical RDATA (§5.1) -----------------------------------------------------------------------
+
+// The canonical RDATA of a record of type t (RDATA m[p, p + n), validated by the parser)
+// at w[o, ..): names expanded, and lowercased for the types of RFC 4034 §6.2 as RFC 6840
+// §5.1 corrects it. Returns the offset after it, or an error (E_OUT: w too small).
+fun canonRdata(w: &mut Bytes, o: U64, m: &Bytes, t: U64, p: U64, n: U64): U64 = expandRdata(w, o, m, t, p, n, true)
+
+// the same with the case kept when !low (the encoder's round-trip check)
+fun expandRdata(w: &mut Bytes, o: U64, m: &Bytes, t: U64, p: U64, n: U64, low: Bool): U64 {
+  if (oneNameComp(t) || t == T_DNAME) { return nameCopy(w, o, m, p, low) }
+  if (t == T_SOA || t == T_MINFO) {
+    val a = nameScan(m, p, p +% n, true)
+    if (isErr(a)) { return a }
+    val o1 = nameCopy(w, o, m, p, low)
+    if (isErr(o1)) { return o1 }
+    val o2 = nameCopy(w, o1, m, scanEnd(a), low)
+    if (isErr(o2)) { return o2 }
+    if (t == T_MINFO) { return o2 }
+    val b = nameScan(m, scanEnd(a), p +% n, true)
+    if (isErr(b)) { return b }
+    if (!copyIn(w, o2, m, scanEnd(b), 20u64)) { return err(E_OUT, p) }
+    return o2 +% 20u64
+  }
+  if (t == T_MX || t == T_SRV) {
+    val k = if (t == T_MX) { 2u64 } else { 6u64 }
+    if (!copyIn(w, o, m, p, k)) { return err(E_OUT, p) }
+    return nameCopy(w, o +% k, m, p +% k, low)
+  }
+  if (t == T_RRSIG) {
+    if (!copyIn(w, o, m, p, 18u64)) { return err(E_OUT, p) }
+    val a = nameScan(m, p +% 18u64, p +% n, false)
+    if (isErr(a)) { return a }
+    val o1 = nameCopy(w, o +% 18u64, m, p +% 18u64, low)
+    if (isErr(o1)) { return o1 }
+    val rest = p +% n -% scanEnd(a)
+    if (!copyIn(w, o1, m, scanEnd(a), rest)) { return err(E_OUT, p) }
+    return o1 +% rest
+  }
+  if (!copyIn(w, o, m, p, n)) { return err(E_OUT, p) }
+  o +% n
+}
+
+// RDATA entries in w are [length: 2 octets big-endian][octets]; compare two as octet
+// strings, the shorter first on a common prefix (RFC 4034 §6.3)
+fun rdataCmp(w: &Bytes, a: U64, b: U64): U64 {
+  val la = rd16(w, a)
+  val lb = rd16(w, b)
+  var st = CMP_EQ
+  for (i in 0u64 until 65536u64) {
+    if (st != CMP_EQ || (i >= la && i >= lb)) { break }
+    st = lexAcc(st, octetCmp(padAt(i, la, rd8(w, a +% 2u64 +% i)), padAt(i, lb, rd8(w, b +% 2u64 +% i))))
+  }
+  st
+}
+
+// insertion sort of the entry offsets e[0, k) by rdataCmp; then exact duplicates removed.
+// Returns the number left.
+fun sortSet(w: &Bytes, e: &mut Array<U32, 512>, k: U64): U64 {
+  val n = if (k > MAX_SET) { MAX_SET } else { k }
+  for (i in 1u64 until n) {
+    val x = e[i & 511u64]
+    var j = i
+    for (step in 0u64 until 512u64) {
+      if (j == 0u64) { break }
+      val y = e[(j -% 1u64) & 511u64]
+      if (rdataCmp(w, y.toU64(), x.toU64()) != CMP_GT) { break }
+      e[j & 511u64] = y
+      j = j -% 1u64
+    }
+    e[j & 511u64] = x
+  }
+  var u = 0u64
+  for (i in 0u64 until n) {
+    if (u == 0u64 || rdataCmp(w, e[(u -% 1u64) & 511u64].toU64(), e[i & 511u64].toU64()) != CMP_EQ) {
+      e[u & 511u64] = e[i & 511u64]
+      u = u +% 1u64
+    }
+  }
+  u
+}
+
+// ---- owner names ---------------------------------------------------------------------------------
+
+// a name of m at `at` (accepted by the parser) uncompressed and lowercased into o
+fun nameCopyArr(o: &mut Array<U8, 256>, m: &Bytes, at: U64): U64 {
+  var pos = at
+  var frag = at
+  var wl = 0u64
+  var d = 0u64
+  for (step in 0u64 until NAME_STEPS) {
+    val b0 = rd8(m, pos)
+    val r = nameStep(b0, rd8(m, pos +% 1u64), pos, frag, wl, m.len)
+    val k = stepKind(r)
+    if (k == K_END) {
+      o[d & 255u64] = 0u8
+      return d +% 1u64
+    }
+    if (k == K_LABEL) {
+      o[d & 255u64] = b0.truncU8()
+      for (i in 0u64 until 64u64) {
+        if (i >= b0) { break }
+        o[(d +% 1u64 +% i) & 255u64] = fold(rd8(m, pos +% 1u64 +% i)).truncU8()
+      }
+      d = d +% 1u64 +% b0
+    } else if (k != K_PTR) {
+      return 0u64
+    }
+    pos = stepPos(r)
+    frag = stepFrag(r)
+    wl = stepWl(r)
+  }
+  0u64
+}
+
+inline fun sameName(a: &Array<U8, 256>, la: U64, b: &Array<U8, 256>, lb: U64): Bool {
+  if (la != lb || la == 0u64) { return false }
+  for (i in 0u64 until 256u64) {
+    if (i >= la) { break }
+    if (a[i] != b[i]) { return false }
+  }
+  true
+}
+
+// ---- the algorithms (§5.3) -------------------------------------------------------------------------
+
+// The signature s[sa, sa + sl) of the data d[da, da + dl) under the key k[ka, ka + kl) of
+// algorithm alg: V_OK, V_BAD_SIG, V_BAD_KEY or V_UNSUPPORTED
+fun algVerify(alg: U64, k: &Bytes, ka: U64, kl: U64, s: &Bytes, sa: U64, sl: U64, d: &Bytes, da: U64, dl: U64): U64 {
+  if (ka > k.len || kl > k.len - ka || sa > s.len || sl > s.len - sa || da > d.len || dl > d.len - da) { return V_BAD_KEY }
+  if (alg == A_ED25519) {
+    if (kl != 32u64) { return V_BAD_KEY }
+    if (sl != 64u64) { return V_BAD_SIG }
+    var pk: Array<U8, 32> = [0; 32]
+    var sg: Array<U8, 64> = [0; 64]
+    for (i in 0u64 until 32u64) { pk[i] = rd8(k, ka +% i).truncU8() }
+    for (i in 0u64 until 64u64) { sg[i] = rd8(s, sa +% i).truncU8() }
+    return if (ed25519Verify(pk, sg, d.sub(da, dl))) { V_OK } else { V_BAD_SIG }
+  }
+  if (alg == A_ECDSAP256) {
+    if (kl != 64u64) { return V_BAD_KEY }
+    if (sl != 64u64) { return V_BAD_SIG }
+    var q: Array<U8, 65> = [0; 65]
+    q[0] = 4u8
+    for (i in 0u64 until 64u64) { q[1u64 +% i] = rd8(k, ka +% i).truncU8() }
+    var r: Array<U8, 32> = [0; 32]
+    var ss: Array<U8, 32> = [0; 32]
+    for (i in 0u64 until 32u64) {
+      r[i] = rd8(s, sa +% i).truncU8()
+      ss[i] = rd8(s, sa +% 32u64 +% i).truncU8()
+    }
+    var e: Array<U8, 32> = [0; 32]
+    val none: Array<U8, 0> = []
+    sha256Pub(e, d.sub(da, dl), none)
+    return if (p256Verify(q, e, r, ss)) { V_OK } else { V_BAD_SIG }
+  }
+  if (alg == A_RSASHA256 || alg == A_RSASHA512) {
+    // RFC 3110 §2: exponent length (1 octet, or 0 and 2 octets), exponent, modulus
+    if (kl < 3u64) { return V_BAD_KEY }
+    var el = rd8(k, ka)
+    var ea = ka +% 1u64
+    if (el == 0u64) {
+      el = rd16(k, ka +% 1u64)
+      ea = ka +% 3u64
+    }
+    if (el == 0u64 || el > 5u64 || ea -% ka > kl || kl -% (ea -% ka) <= el) { return V_BAD_KEY }
+    var e = 0u64
+    for (i in 0u64 until 5u64) {
+      if (i < el) { e = (e << 8) | rd8(k, ea +% i) }
+    }
+    val na = ea +% el
+    val nl = kl -% (ea -% ka) -% el
+    if (rd8(k, na) == 0u64 || nl > 512u64) { return V_BAD_KEY }
+    val bits = 8u64 *% (nl -% 1u64) +% (64u64 -% clz(rd8(k, na)).toU64())
+    if (bits < RSA_MIN_BITS || bits > RSA_MAX_BITS) { return V_BAD_KEY }
+    if (e < 3u64 || e >= (1u64 << 33) || (e & 1u64) == 0u64 || (rd8(k, na +% nl -% 1u64) & 1u64) == 0u64) { return V_BAD_KEY }
+    val h = if (alg == A_RSASHA256) { HASH_SHA256 } else { HASH_SHA512 }
+    var mh: Array<U8, 64> = [0; 64]
+    val none: Array<U8, 0> = []
+    hashTwo(mh, h, d.sub(da, dl), none)
+    return if (rsaVerify(k, na, nl, e, s, sa, sl, RSA_PKCS1, h, mh)) { V_OK } else { V_BAD_SIG }
+  }
+  V_UNSUPPORTED
+}
+
+// ---- one RRSIG over one RRset (§5.1, §5.2) --------------------------------------------------------
+
+// Verify the RRSIG record si of the message m (index x) over the RRset it covers in m (the
+// records of m in the RRSIG's section with its owner, class and covered type), under the
+// DNSKEY record ki of the message km (index kx). `now`: seconds since 1970, mod 2^32.
+fun verifyRrsig(m: &Bytes, x: &Bytes, si: U64, km: &Bytes, kx: &Bytes, ki: U64, now: U64, w: &mut Bytes): U64 {
+  val n = ixRd16(x, 6u64) +% ixRd16(x, 8u64) +% ixRd16(x, 10u64)
+  val kn = ixRd16(kx, 6u64) +% ixRd16(kx, 8u64) +% ixRd16(kx, 10u64)
+  if (si >= n || ki >= kn || n > MAX_RR || kn > MAX_RR) { return V_EMPTY }
+  if (recType(x, si) != T_RRSIG || recType(kx, ki) != T_DNSKEY) { return V_TYPE }
+  val rd = recRdata(x, si)
+  val rl = recRdlen(x, si)
+  val covered = rd16(m, rd)
+  val alg = rd8(m, rd +% 2u64)
+  val labels = rd8(m, rd +% 3u64)
+  val ottl = rd32(m, rd +% 4u64)
+  val sexp = rd32(m, rd +% 8u64)
+  val sinc = rd32(m, rd +% 12u64)
+  val tag = rd16(m, rd +% 16u64)
+  val sn = nameScan(m, rd +% 18u64, rd +% rl, false)
+  if (isErr(sn)) { return V_MALFORMED }
+  val sigAt = scanEnd(sn)
+  val sigLen = rd +% rl -% sigAt
+  // the key
+  val kd = recRdata(kx, ki)
+  val kl = recRdlen(kx, ki)
+  val kflags = rd16(km, kd)
+  val kproto = rd8(km, kd +% 2u64)
+  val kalg = rd8(km, kd +% 3u64)
+  if (recClass(x, si) != recClass(kx, ki)) { return V_CLASS }
+  // names: the owner, the signer, the key's owner
+  var owner: Array<U8, 256> = [0; 256]
+  var signer: Array<U8, 256> = [0; 256]
+  var kown: Array<U8, 256> = [0; 256]
+  val ol = nameCopyArr(owner, m, recOwner(x, si))
+  val sl = nameCopyArr(signer, m, rd +% 18u64)
+  val kol = nameCopyArr(kown, km, recOwner(kx, ki))
+  if (ol == 0u64 || sl == 0u64 || kol == 0u64) { return V_MALFORMED }
+  if (!sameName(signer, sl, kown, kol)) { return V_SIGNER }
+  if (!isSubdomain(owner, 0u64, signer, 0u64)) { return V_SIGNER }
+  // Labels (RFC 4035 §5.3.2): the owner's labels, a leading '*' not counted
+  val olabels0 = labelCount(owner, 0u64)
+  val wild = owner[0] == 1u8 && owner[1] == 42u8
+  val olabels = if (wild) { olabels0 -% 1u64 } else { olabels0 }
+  if (labels > olabels) { return V_LABELS }
+  if (alg != kalg) { return V_ALG }
+  if ((kflags & 0x0100u64) == 0u64 || kproto != 3u64) { return V_NOT_ZONE_KEY }
+  if (keyTag(km, kd, kl) != tag) { return V_KEYTAG }
+  val tm = sigTime(sinc, sexp, now)
+  if (tm != V_OK) { return tm }
+  if (alg != A_ED25519 && alg != A_ECDSAP256 && alg != A_RSASHA256 && alg != A_RSASHA512) { return V_UNSUPPORTED }
+  // the canonical owner: the wildcard *.<rightmost labels> when Labels is fewer
+  var cown: Array<U8, 256> = [0; 256]
+  var col = 0u64
+  if (labels < olabels) {
+    var offs: Array<U8, 128> = [0; 128]
+    val nl = labelOffs(owner, 0u64, offs)
+    val from = offs[(nl -% labels) & 127u64].toU64()
+    val keep = if (labels == 0u64) { 1u64 } else { ol -% from }
+    val start = if (labels == 0u64) { ol -% 1u64 } else { from }
+    cown[0] = 1u8
+    cown[1] = 42u8
+    for (i in 0u64 until 254u64) {
+      if (i < keep) { cown[(2u64 +% i) & 255u64] = owner[(start +% i) & 255u64] }
+    }
+    col = 2u64 +% keep
+  } else {
+    cown = owner
+    col = ol
+  }
+  // the canonical RDATA of each record of the set, at w[0, ..)
+  var ent: Array<U32, 512> = [0; 512]
+  var k = 0u64
+  var o = 0u64
+  var cur: Array<U8, 256> = [0; 256]
+  val sec = recSection(x, si)
+  for (i in 0u64 until MAX_RR) {
+    if (i >= n) { break }
+    if (recType(x, i) == covered && recClass(x, i) == recClass(x, si) && recSection(x, i) == sec) {
+      val cl = nameCopyArr(cur, m, recOwner(x, i))
+      if (sameName(cur, cl, owner, ol)) {
+        if (o > 0xFFFF0000u64 || o +% 2u64 > w.len) { return V_WORK }
+        val e = canonRdata(w, o +% 2u64, m, covered, recRdata(x, i), recRdlen(x, i))
+        if (isErr(e)) { return if (errCode(e) == E_OUT) { V_WORK } else { V_MALFORMED } }
+        val len = e -% o -% 2u64
+        if (len > 65535u64) { return V_WORK }
+        wr16(w, o, len)
+        ent[k & 511u64] = o.truncU32()
+        k = k +% 1u64
+        o = e
+      }
+    }
+  }
+  if (k == 0u64) { return V_EMPTY }
+  val u = sortSet(w, ent, k)
+  // the signed data, after the entries: RRSIG RDATA head, signer (lowercased), then each
+  // record's owner | type | class | original TTL | RDLENGTH | RDATA
+  val sd = o
+  var p = sd
+  if (!copyIn(w, p, m, rd, 18u64)) { return V_WORK }
+  p = p +% 18u64
+  if (p > w.len || w.len - p < sl) { return V_WORK }
+  for (i in 0u64 until 256u64) { if (i < sl) { wr8(w, p +% i, signer[i].toU64()) } }
+  p = p +% sl
+  for (j in 0u64 until 512u64) {
+    if (j >= u) { break }
+    val ea = ent[j].toU64()
+    val len = rd16(w, ea)
+    if (p > w.len || w.len - p < col +% 10u64) { return V_WORK }
+    for (i in 0u64 until 256u64) { if (i < col) { wr8(w, p +% i, cown[i].toU64()) } }
+    p = p +% col
+    wr16(w, p, covered)
+    wr16(w, p +% 2u64, recClass(x, si))
+    wr32(w, p +% 4u64, ottl)
+    wr16(w, p +% 8u64, len)
+    p = p +% 10u64
+    if (p > w.len || w.len - p < len) { return V_WORK }
+    if (ea +% 2u64 +% len > p -% 10u64) { return V_WORK }
+    for (i in 0u64 until 65536u64) {
+      if (i >= len) { break }
+      wr8(w, p +% i, rd8(w, ea +% 2u64 +% i))
+    }
+    p = p +% len
+  }
+  algVerify(alg, km, kd +% 4u64, kl -% 4u64, m, sigAt, sigLen, w, sd, p -% sd)
+}
+
+// ---- DS (§5.4) ---------------------------------------------------------------------------------
+
+// The DS record di of message dm (index dx) matches the DNSKEY record ki of km (kx):
+// V_OK, V_DS_MISMATCH, V_NOT_ZONE_KEY or V_UNSUPPORTED (digest type)
+fun dsMatches(dm: &Bytes, dx: &Bytes, di: U64, km: &Bytes, kx: &Bytes, ki: U64, w: &mut Bytes): U64 {
+  if (recType(dx, di) != T_DS || recType(kx, ki) != T_DNSKEY) { return V_TYPE }
+  val dd = recRdata(dx, di)
+  val dl = recRdlen(dx, di)
+  val kd = recRdata(kx, ki)
+  val kl = recRdlen(kx, ki)
+  val dtype = rd8(dm, dd +% 3u64)
+  val hl = if (dtype == 1u64) { 20u64 } else if (dtype == 2u64) { 32u64 } else if (dtype == 4u64) { 48u64 } else { 0u64 }
+  if (hl == 0u64) { return V_UNSUPPORTED }
+  if (dl != 4u64 +% hl) { return V_DS_MISMATCH }
+  if ((rd16(km, kd) & 0x0100u64) == 0u64 || rd8(km, kd +% 2u64) != 3u64) { return V_NOT_ZONE_KEY }
+  if (rd16(dm, dd) != keyTag(km, kd, kl) || rd8(dm, dd +% 2u64) != rd8(km, kd +% 3u64)) { return V_DS_MISMATCH }
+  // the DS owner is the DNSKEY owner
+  var a: Array<U8, 256> = [0; 256]
+  var b: Array<U8, 256> = [0; 256]
+  val al = nameCopyArr(a, dm, recOwner(dx, di))
+  val bl = nameCopyArr(b, km, recOwner(kx, ki))
+  if (!sameName(a, al, b, bl)) { return V_DS_MISMATCH }
+  if (kd > km.len || kl > km.len - kd) { return V_MALFORMED }
+  var dig: Array<U8, 64> = [0; 64]
+  if (dtype == 1u64) {
+    var h: Array<U8, 20> = [0; 20]
+    sha1Two(h, b.sub(0u64, bl & 255u64), km.sub(kd, kl))
+    for (i in 0u64 until 20u64) { dig[i] = h[i] }
+  } else if (dtype == 2u64) {
+    var h: Array<U8, 32> = [0; 32]
+    sha256Pub(h, b.sub(0u64, bl & 255u64), km.sub(kd, kl))
+    for (i in 0u64 until 32u64) { dig[i] = h[i] }
+  } else {
+    var h: Array<U8, 48> = [0; 48]
+    sha384Pub(h, b.sub(0u64, bl & 255u64), km.sub(kd, kl))
+    for (i in 0u64 until 48u64) { dig[i] = h[i] }
+  }
+  var diff = 0u64
+  for (i in 0u64 until 48u64) {
+    if (i < hl) { diff = diff | (dig[i].toU64() ^ rd8(dm, dd +% 4u64 +% i)) }
+  }
+  if (diff == 0u64) { V_OK } else { V_DS_MISMATCH }
+}

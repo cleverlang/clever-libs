@@ -1,0 +1,320 @@
+package dns
+
+// The message parser (docs/DESIGN.md §3, §4): header, questions, records, the strict form
+// of each type's RDATA, OPT's rules, and the index of fixed-size records.
+
+const MAX_MSG: U64 = 65535u64
+const MAX_RR: U64 = 512u64
+const IDX_HEAD: U64 = 32u64
+const IDX_REC: U64 = 16u64
+const IDX_LEN: U64 = 8224u64          // IDX_HEAD + IDX_REC * MAX_RR
+
+const T_A: U64 = 1u64
+const T_NS: U64 = 2u64
+const T_MD: U64 = 3u64
+const T_MF: U64 = 4u64
+const T_CNAME: U64 = 5u64
+const T_SOA: U64 = 6u64
+const T_MB: U64 = 7u64
+const T_MG: U64 = 8u64
+const T_MR: U64 = 9u64
+const T_PTR: U64 = 12u64
+const T_MINFO: U64 = 14u64
+const T_MX: U64 = 15u64
+const T_TXT: U64 = 16u64
+const T_AAAA: U64 = 28u64
+const T_SRV: U64 = 33u64
+const T_DNAME: U64 = 39u64
+const T_OPT: U64 = 41u64
+const T_DS: U64 = 43u64
+const T_RRSIG: U64 = 46u64
+const T_NSEC: U64 = 47u64
+const T_DNSKEY: U64 = 48u64
+const T_NSEC3: U64 = 50u64
+const T_NSEC3PARAM: U64 = 51u64
+const T_SVCB: U64 = 64u64
+const T_HTTPS: U64 = 65u64
+const T_CAA: U64 = 257u64
+
+// ---- little-endian index fields ----------------------------------------------------------------
+
+inline fun ix16(b: &mut Bytes, at: U64, v: U64) {
+  if (at < b.len && b.len - at >= 2u64) { b.storeLe16(at, v.truncU16()) }
+}
+inline fun ix32(b: &mut Bytes, at: U64, v: U64) {
+  if (at < b.len && b.len - at >= 4u64) { b.storeLe32(at, v.truncU32()) }
+}
+inline fun ixRd16(b: &Bytes, at: U64): U64 = if (at < b.len && b.len - at >= 2u64) { b.loadLe16(at).toU64() } else { 0u64 }
+inline fun ixRd32(b: &Bytes, at: U64): U64 = if (at < b.len && b.len - at >= 4u64) { b.loadLe32(at).toU64() } else { 0u64 }
+
+// fields of record i of an index
+inline fun recAt(i: U64): U64 = IDX_HEAD +% IDX_REC *% (i & 1023u64)
+inline fun recOwner(x: &Bytes, i: U64): U64 = ixRd16(x, recAt(i))
+inline fun recType(x: &Bytes, i: U64): U64 = ixRd16(x, recAt(i) +% 2u64)
+inline fun recClass(x: &Bytes, i: U64): U64 = ixRd16(x, recAt(i) +% 4u64)
+inline fun recRdlen(x: &Bytes, i: U64): U64 = ixRd16(x, recAt(i) +% 6u64)
+inline fun recTtl(x: &Bytes, i: U64): U64 = ixRd32(x, recAt(i) +% 8u64)
+inline fun recRdata(x: &Bytes, i: U64): U64 = ixRd16(x, recAt(i) +% 12u64)
+inline fun recSection(x: &Bytes, i: U64): U64 = if (recAt(i) +% 14u64 < x.len) { x[recAt(i) +% 14u64].toU64() } else { 0u64 }
+inline fun recOwnerWl(x: &Bytes, i: U64): U64 = if (recAt(i) +% 15u64 < x.len) { x[recAt(i) +% 15u64].toU64() +% 1u64 } else { 0u64 }
+
+// ---- RDATA forms ---------------------------------------------------------------------------------
+
+// RFC 1035 types whose RDATA names may be compressed (RFC 3597 §4)
+inline fun oneNameComp(t: U64): Bool =
+  t == T_NS || t == T_MD || t == T_MF || t == T_CNAME || t == T_MB || t == T_MG || t == T_MR || t == T_PTR
+
+// a name filling m[p, end) exactly; Ok is 0
+fun nameFills(m: &Bytes, p: U64, end: U64, comp: Bool): U64 {
+  val r = nameScan(m, p, end, comp)
+  if (isErr(r)) { return r }
+  if (scanEnd(r) != end) { return err(E_RDATA, p) }
+  0u64
+}
+
+// a type bitmap filling m[p, end) (RFC 4034 §4.1.2)
+fun bitmapCheck(m: &Bytes, p0: U64, end: U64): U64 {
+  var p = p0
+  var prev = 0u64          // the last window + 1, 0 before the first
+  for (step in 0u64 until 257u64) {
+    if (p >= end) { return 0u64 }
+    if (end -% p < 2u64) { return err(E_BITMAP, p) }
+    val w = rd8(m, p)
+    val l = rd8(m, p +% 1u64)
+    if (w +% 1u64 <= prev) { return err(E_BITMAP, p) }
+    if (l == 0u64 || l > 32u64 || end -% p -% 2u64 < l) { return err(E_BITMAP, p) }
+    if (rd8(m, p +% 1u64 +% l) == 0u64) { return err(E_BITMAP, p) }
+    prev = w +% 1u64
+    p = p +% 2u64 +% l
+  }
+  err(E_BITMAP, p)
+}
+
+// character-strings filling m[p, end), at least `least` of them
+fun strings(m: &Bytes, p0: U64, end: U64, least: U64): U64 {
+  var p = p0
+  var n = 0u64
+  for (step in 0u64 until 65536u64) {
+    if (p >= end) { break }
+    val l = rd8(m, p)
+    if (end -% p -% 1u64 < l) { return err(E_RDATA, p) }
+    p = p +% 1u64 +% l
+    n = n +% 1u64
+  }
+  if (p != end || n < least) { return err(E_RDATA, p0) }
+  0u64
+}
+
+inline fun isAlnum(c: U64): Bool = (c >= 48u64 && c <= 57u64) || (c >= 65u64 && c <= 90u64) || (c >= 97u64 && c <= 122u64)
+
+// SVCB/HTTPS parameters (RFC 9460 §2.2, §7) filling m[p, end)
+fun svcParams(m: &Bytes, p0: U64, end: U64): U64 {
+  var p = p0
+  var prev = 0u64          // the last key + 1
+  for (step in 0u64 until 16384u64) {
+    if (p >= end) { return 0u64 }
+    if (end -% p < 4u64) { return err(E_RDATA, p) }
+    val key = rd16(m, p)
+    val l = rd16(m, p +% 2u64)
+    if (key +% 1u64 <= prev) { return err(E_RDATA, p) }
+    if (end -% p -% 4u64 < l) { return err(E_RDATA, p) }
+    val v = p +% 4u64
+    // the keys of RFC 9460 §7 with a fixed form
+    if (key == 0u64) {                                  // mandatory: keys, increasing, not 0
+      if (l == 0u64 || (l & 1u64) != 0u64) { return err(E_RDATA, p) }
+      var last = 0u64
+      for (i in 0u64 until 32768u64) {
+        if (2u64 *% i >= l) { break }
+        val k = rd16(m, v +% 2u64 *% i)
+        if (k == 0u64 || k +% 1u64 <= last) { return err(E_RDATA, p) }
+        last = k +% 1u64
+      }
+    } else if (key == 1u64) {                           // alpn: non-empty strings
+      if (l == 0u64) { return err(E_RDATA, p) }
+      var q = v
+      for (i in 0u64 until 65536u64) {
+        if (q >= v +% l) { break }
+        val sl = rd8(m, q)
+        if (sl == 0u64 || v +% l -% q -% 1u64 < sl) { return err(E_RDATA, p) }
+        q = q +% 1u64 +% sl
+      }
+    } else if (key == 2u64) {                           // no-default-alpn
+      if (l != 0u64) { return err(E_RDATA, p) }
+    } else if (key == 3u64) {                           // port
+      if (l != 2u64) { return err(E_RDATA, p) }
+    } else if (key == 4u64) {                           // ipv4hint
+      if (l == 0u64 || (l & 3u64) != 0u64) { return err(E_RDATA, p) }
+    } else if (key == 6u64) {                           // ipv6hint
+      if (l == 0u64 || (l & 15u64) != 0u64) { return err(E_RDATA, p) }
+    } else if (key == 65535u64) {                       // the invalid key
+      return err(E_RDATA, p)
+    }
+    prev = key +% 1u64
+    p = v +% l
+  }
+  err(E_RDATA, p)
+}
+
+// EDNS options filling m[p, end)
+fun optOptions(m: &Bytes, p0: U64, end: U64): U64 {
+  var p = p0
+  for (step in 0u64 until 16384u64) {
+    if (p >= end) { return 0u64 }
+    if (end -% p < 4u64) { return err(E_OPT, p) }
+    val l = rd16(m, p +% 2u64)
+    if (end -% p -% 4u64 < l) { return err(E_OPT, p) }
+    p = p +% 4u64 +% l
+  }
+  err(E_OPT, p)
+}
+
+// The RDATA m[p, p + n) of type t is of its form (§3.4): 0, or an error
+fun rdataCheck(m: &Bytes, t: U64, p: U64, n: U64): U64 {
+  val end = p +% n
+  if (t == T_A) { return if (n == 4u64) { 0u64 } else { err(E_RDATA, p) } }
+  if (t == T_AAAA) { return if (n == 16u64) { 0u64 } else { err(E_RDATA, p) } }
+  if (oneNameComp(t)) { return nameFills(m, p, end, true) }
+  if (t == T_DNAME) { return nameFills(m, p, end, false) }
+  if (t == T_SOA || t == T_MINFO) {
+    val a = nameScan(m, p, end, true)
+    if (isErr(a)) { return a }
+    val b = nameScan(m, scanEnd(a), end, true)
+    if (isErr(b)) { return b }
+    val rest = if (t == T_SOA) { 20u64 } else { 0u64 }
+    return if (end -% scanEnd(b) == rest && scanEnd(b) <= end) { 0u64 } else { err(E_RDATA, p) }
+  }
+  if (t == T_MX) {
+    if (n < 3u64) { return err(E_RDATA, p) }
+    return nameFills(m, p +% 2u64, end, true)
+  }
+  if (t == T_TXT) { return strings(m, p, end, 1u64) }
+  if (t == T_SRV) {
+    if (n < 7u64) { return err(E_RDATA, p) }
+    return nameFills(m, p +% 6u64, end, false)
+  }
+  if (t == T_DS || t == 59u64) { return if (n >= 5u64) { 0u64 } else { err(E_RDATA, p) } }          // DS, CDS
+  if (t == T_DNSKEY || t == 60u64) { return if (n >= 4u64) { 0u64 } else { err(E_RDATA, p) } }      // DNSKEY, CDNSKEY
+  if (t == T_RRSIG) {
+    if (n < 19u64) { return err(E_RDATA, p) }
+    val a = nameScan(m, p +% 18u64, end, false)
+    if (isErr(a)) { return a }
+    return 0u64
+  }
+  if (t == T_NSEC) {
+    val a = nameScan(m, p, end, false)
+    if (isErr(a)) { return a }
+    return bitmapCheck(m, scanEnd(a), end)
+  }
+  if (t == T_NSEC3 || t == T_NSEC3PARAM) {
+    if (n < 5u64) { return err(E_RDATA, p) }
+    val sl = rd8(m, p +% 4u64)
+    if (n -% 5u64 < sl) { return err(E_RDATA, p) }
+    val q = p +% 5u64 +% sl
+    if (t == T_NSEC3PARAM) { return if (q == end) { 0u64 } else { err(E_RDATA, p) } }
+    if (end -% q < 1u64) { return err(E_RDATA, p) }
+    val hl = rd8(m, q)
+    if (hl == 0u64 || end -% q -% 1u64 < hl) { return err(E_RDATA, p) }
+    return bitmapCheck(m, q +% 1u64 +% hl, end)
+  }
+  if (t == T_SVCB || t == T_HTTPS) {
+    if (n < 3u64) { return err(E_RDATA, p) }
+    val a = nameScan(m, p +% 2u64, end, false)
+    if (isErr(a)) { return a }
+    return svcParams(m, scanEnd(a), end)
+  }
+  if (t == T_CAA) {
+    if (n < 2u64) { return err(E_RDATA, p) }
+    val tl = rd8(m, p +% 1u64)
+    if (tl == 0u64 || n -% 2u64 < tl) { return err(E_RDATA, p) }
+    for (i in 0u64 until 256u64) {
+      if (i >= tl) { break }
+      if (!isAlnum(rd8(m, p +% 2u64 +% i))) { return err(E_RDATA, p) }
+    }
+    return 0u64
+  }
+  if (t == T_OPT) { return optOptions(m, p, end) }
+  0u64
+}
+
+// ---- the message ---------------------------------------------------------------------------------
+
+// Parse m into the index x (docs/DESIGN.md §4): the number of records, or an error.
+fun parseMsg(m: &Bytes, x: &mut Bytes): U64 {
+  if (m.len > MAX_MSG) { return err(E_TOO_BIG, 0u64) }
+  if (m.len < 12u64) { return err(E_SHORT, 0u64) }
+  if (x.len < IDX_HEAD) { return err(E_INDEX, 0u64) }
+  for (i in 0u64 until IDX_HEAD) { x[i] = 0u8 }
+  val flags = rd16(m, 2u64)
+  val qd = rd16(m, 4u64)
+  val an = rd16(m, 6u64)
+  val ns = rd16(m, 8u64)
+  val ar = rd16(m, 10u64)
+  ix16(x, 0u64, rd16(m, 0u64))
+  ix16(x, 2u64, flags)
+  ix16(x, 4u64, qd)
+  ix16(x, 6u64, an)
+  ix16(x, 8u64, ns)
+  ix16(x, 10u64, ar)
+  if (((flags >> 11) & 15u64) == 0u64 && qd > 1u64) { return err(E_QDCOUNT, 4u64) }
+  val total = an +% ns +% ar
+  if (total > MAX_RR) { return err(E_TOO_MANY, 6u64) }
+  if (x.len -% IDX_HEAD < IDX_REC *% total) { return err(E_INDEX, 0u64) }
+  var p = 12u64
+  // questions
+  for (q in 0u64 until 65536u64) {
+    if (q >= qd) { break }
+    val r = nameScan(m, p, m.len, true)
+    if (isErr(r)) { return r }
+    val e = scanEnd(r)
+    if (m.len -% e < 4u64 || e > m.len) { return err(E_SHORT, e) }
+    if (q == 0u64) {
+      ix16(x, 20u64, p)
+      ix16(x, 22u64, scanWl(r))
+      ix16(x, 24u64, rd16(m, e))
+      ix16(x, 26u64, rd16(m, e +% 2u64))
+    }
+    p = e +% 4u64
+  }
+  // records
+  var opt = 0u64
+  for (i in 0u64 until MAX_RR) {
+    if (i >= total) { break }
+    val r = nameScan(m, p, m.len, true)
+    if (isErr(r)) { return r }
+    val e = scanEnd(r)
+    if (e > m.len || m.len -% e < 10u64) { return err(E_SHORT, e) }
+    val t = rd16(m, e)
+    val cl = rd16(m, e +% 2u64)
+    val ttl = rd32(m, e +% 4u64)
+    val n = rd16(m, e +% 8u64)
+    val rd = e +% 10u64
+    if (m.len -% rd < n) { return err(E_SHORT, rd) }
+    val sec = if (i < an) { 1u64 } else if (i < an +% ns) { 2u64 } else { 3u64 }
+    if (t == 0u64 || (t >= 251u64 && t <= 255u64)) { return err(E_TYPE, e) }
+    if (t == T_OPT) {
+      if (sec != 3u64 || opt != 0u64 || scanWl(r) != 1u64) { return err(E_OPT, p) }
+      opt = i +% 1u64
+      ix16(x, 12u64, opt)
+      ix16(x, 14u64, cl)
+      if (16u64 < x.len) { x[16] = (ttl >> 24).truncU8() }
+      if (17u64 < x.len) { x[17] = (ttl >> 16).truncU8() }
+      if (18u64 < x.len) { x[18] = ((ttl >> 15) & 1u64).truncU8() }
+    }
+    val c = rdataCheck(m, t, rd, n)
+    if (c != 0u64) { return c }
+    val o = recAt(i)
+    ix16(x, o, p)
+    ix16(x, o +% 2u64, t)
+    ix16(x, o +% 4u64, cl)
+    ix16(x, o +% 6u64, n)
+    ix32(x, o +% 8u64, ttl)
+    ix16(x, o +% 12u64, rd)
+    if (o +% 15u64 < x.len) {
+      x[o +% 14u64] = sec.truncU8()
+      x[o +% 15u64] = (scanWl(r) -% 1u64).truncU8()
+    }
+    p = rd +% n
+  }
+  if (p != m.len) { return err(E_TRAILING, p) }
+  total
+}

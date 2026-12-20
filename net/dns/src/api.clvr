@@ -1,0 +1,109 @@
+package dns
+
+// The C / Wasm ABI (docs/DESIGN.md). Every export is @noabort(strict): no input makes it
+// trap, allocate, recurse or call the host. All memory is the caller's.
+
+@noabort(strict)
+export fun dns_index_len(): U64 = IDX_LEN
+
+// Parse a message into an index (§4): the record count, or an error (bit 63, code, offset)
+@noabort(strict)
+export fun dns_parse(msg: &Bytes, index: &mut Bytes): U64 = parseMsg(msg, index)
+
+// The name at `at` in msg written uncompressed (lowercased when low != 0) into out; its
+// wire length, or an error
+@noabort(strict)
+export fun dns_name_read(msg: &Bytes, at: U64, out: &mut Bytes, low: U32): U64 {
+  if (msg.len > MAX_MSG) { return err(E_TOO_BIG, 0u64) }
+  val r = nameScan(msg, at, msg.len, true)
+  if (isErr(r)) { return r }
+  nameCopy(out, 0u64, msg, at, low != 0u32)
+}
+
+// The canonical order (RFC 4034 §6.1) of two uncompressed wire names: 0 less, 1 equal,
+// 2 greater; 3 when either is not a well-formed uncompressed name filling its buffer
+@noabort(strict)
+export fun dns_name_cmp(a: &Bytes, b: &Bytes): U64 {
+  if (nameLen(a, 0u64) != a.len || nameLen(b, 0u64) != b.len) { return 3u64 }
+  nameCmp(a, 0u64, b, 0u64)
+}
+
+// ---- DNSSEC (§5) ------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun dns_work_len(): U64 = WORK_LEN
+
+// Verify the RRSIG record `sig` of the parsed message (msg, index) over the RRset it covers
+// in the same message, under the DNSKEY record `key` of the parsed message (kmsg, kindex).
+// now: seconds since 1970 (mod 2^32). work: WORK_LEN octets. V_OK (0) or a V_* code.
+@noabort(strict)
+export fun dns_verify_rrsig(msg: &Bytes, index: &Bytes, sig: U64, kmsg: &Bytes, kindex: &Bytes, key: U64, now: U64, work: &mut Bytes): U64 {
+  if (msg.len > MAX_MSG || kmsg.len > MAX_MSG) { return V_MALFORMED }
+  verifyRrsig(msg, index, sig, kmsg, kindex, key, now, work)
+}
+
+// The DS record `ds` of (dmsg, dindex) matches the DNSKEY record `key` of (kmsg, kindex)
+@noabort(strict)
+export fun dns_ds_match(dmsg: &Bytes, dindex: &Bytes, ds: U64, kmsg: &Bytes, kindex: &Bytes, key: U64, work: &mut Bytes): U64 {
+  if (dmsg.len > MAX_MSG || kmsg.len > MAX_MSG) { return V_MALFORMED }
+  dsMatches(dmsg, dindex, ds, kmsg, kindex, key, work)
+}
+
+// The key tag of a DNSKEY RDATA (RFC 4034 Appendix B)
+@noabort(strict)
+export fun dns_key_tag(rdata: &Bytes): U64 = keyTag(rdata, 0u64, rdata.len)
+
+// One signature check (the vectors): data, key, signature and algorithm as in §5.3
+@noabort(strict)
+export fun dns_alg_verify(alg: U32, key: &Bytes, sig: &Bytes, signed: &Bytes): U64 =
+  algVerify(alg.toU64(), key, 0u64, key.len, sig, 0u64, sig.len, signed, 0u64, signed.len)
+
+// The denial of existence the NSEC or NSEC3 records in the authority section of (msg,
+// index) prove for the uncompressed wire name qname and qtype: V_NXDOMAIN, V_NODATA,
+// V_INSECURE (opt-out, or NSEC3 iterations above 150) or V_NO_PROOF. Their RRSIGs are the
+// caller's to verify (dns_verify_rrsig).
+@noabort(strict)
+export fun dns_denial(msg: &Bytes, index: &Bytes, qname: &Bytes, qtype: U32): U64 {
+  if (msg.len > MAX_MSG || nameLen(qname, 0u64) != qname.len) { return V_MALFORMED }
+  var q: Array<U8, 256> = [0; 256]
+  for (i in 0u64 until 256u64) { if (i < qname.len) { q[i] = fold(qname[i].toU64()).truncU8() } }
+  // lowercase only label octets: lengths are below 64, never letters
+  val n = ixRd16(index, 6u64) +% ixRd16(index, 8u64) +% ixRd16(index, 10u64)
+  var nsec3 = false
+  for (i in 0u64 until MAX_RR) {
+    if (i >= n) { break }
+    if (recType(index, i) == T_NSEC3 && recSection(index, i) == 2u64) { nsec3 = true }
+  }
+  if (nsec3) { nsec3Proof(msg, index, q, qtype.toU64()) } else { nsecProof(msg, index, q, qtype.toU64()) }
+}
+
+// ---- encoding (§6) ------------------------------------------------------------------------------
+
+// A query for the uncompressed wire name qname, with an OPT record when udp != 0
+@noabort(strict)
+export fun dns_build_query(out: &mut Bytes, id: U32, flags: U32, qname: &Bytes, qtype: U32, qclass: U32, udp: U32, do_bit: U32): U64 =
+  buildQuery(out, id.toU64() & 0xFFFFu64, flags.toU64() & 0xFFFFu64, qname, qtype.toU64() & 0xFFFFu64,
+    qclass.toU64() & 0xFFFFu64, udp.toU64() & 0xFFFFu64, do_bit.toU64())
+
+// The parsed message (msg, index) written again, compressed: its length, or an error
+@noabort(strict)
+export fun dns_encode(out: &mut Bytes, msg: &Bytes, index: &Bytes): U64 = encodeMsg(out, msg, index)
+
+// The RDATA of record i of (msg, index) with its names expanded (lowercased when low != 0:
+// the canonical form of RFC 4034 §6.2) into out: its length, or an error
+@noabort(strict)
+export fun dns_rdata_expand(msg: &Bytes, index: &Bytes, i: U64, out: &mut Bytes, low: U32): U64 {
+  val n = ixRd16(index, 6u64) +% ixRd16(index, 8u64) +% ixRd16(index, 10u64)
+  if (msg.len > MAX_MSG || i >= n || n > MAX_RR) { return err(E_ARG, 0u64) }
+  expandRdata(out, 0u64, msg, recType(index, i), recRdata(index, i), recRdlen(index, i), low != 0u32)
+}
+
+// Validate a chain of responses from trust-anchor DS records (docs/DESIGN.md §5.5):
+// anchors is a message whose answer holds the anchor zone's DS records; chain the
+// length-prefixed responses (DNSKEY of the anchor zone, then DS and DNSKEY of each child,
+// then the final response). V_OK when the final answer verifies (V_NXDOMAIN / V_NODATA
+// when it is a proven denial, V_WILDCARD for a wildcard expansion), else a V_* code. work:
+// WORK_LEN octets; i0, i1, i2: IDX_LEN octets each.
+@noabort(strict)
+export fun dns_chain_verify(anchors: &Bytes, chain: &Bytes, now: U64, work: &mut Bytes, i0: &mut Bytes, i1: &mut Bytes, i2: &mut Bytes): U64 =
+  chainVerify(anchors, chain, now, work, i0, i1, i2)
