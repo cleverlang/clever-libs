@@ -1,0 +1,317 @@
+package regex
+
+// The search strategies behind the API: which engine answers which question.
+
+// Bytes of workspace a program needs.
+fun wsSize(prog: &Bytes): U64 {
+  if (!progOk(prog)) { return rxErr(E_PROGRAM) }
+  W_PIKE +% pikeSize(ph(prog, H_NF), ph(prog, H_SLOTS))
+}
+
+// Checks a program and its workspace; resets the workspace's caches when it was last used
+// with another program. 0 or an error.
+// The full check of the program runs when the workspace meets a program id for the first
+// time; the workspace keeps the id (a fingerprint of the program's bytes) only after that
+// check, so later the id, the program's length and the workspace's length suffice. (No
+// access depends on these checks for its safety: every one is bounds-checked or masked.)
+fun prepare(prog: &Bytes, ws: &mut Bytes): U64 {
+  if (prog.len >= P_DYN && ws.len >= W_HDR_SIZE) {
+    val id = prog.loadLe64(H_ID)
+    if (id != 0u64 && ws.loadLe64(W_ID) == id && ws.len >= ws.loadLe64(W_STATS) && prog.len >= prog.loadLe64(H_USED)) {
+      ws.storeLe64(W_PCERR, 0u64)
+      return 0u64
+    }
+  }
+  if (!progOk(prog)) { return rxErr(E_PROGRAM) }
+  val id = rd64(prog, H_ID)
+  val need = W_PIKE +% pikeSize(ph(prog, H_NF), ph(prog, H_SLOTS))
+  if (ws.len < W_PIKE || ws.len - W_PIKE < pikeSize(ph(prog, H_NF), ph(prog, H_SLOTS))) { return rxErr(E_WORKSPACE) }
+  if (rd64(ws, W_MAGIC) != WS_MAGIC || rd64(ws, W_ID) != id) {
+    wr64(ws, W_MAGIC, WS_MAGIC)
+    wr64(ws, W_ID, id)
+    copyBytes(ws, W_CLS, prog, P_CLS, 256u64)
+    cachesInit(ws, ph(prog, H_STRIDE2))
+    if ((ph(prog, H_PROPS) & (PR_CLASSRUN | PR_WORDRUN | PR_RI_RUN)) != 0u64) { runFill(ws, prog) }
+  }
+  wr64(ws, W_STATS, need)
+  wr64(ws, W_PCERR, 0u64)
+  0u64
+}
+
+// The leftmost-first match by the PikeVM: (found, s, e).
+fun pikeFind(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) {
+  val nf = ph(prog, H_NF)
+  if (!pikeSearch(ws, prog, hay, start, hay.len, false, 2u64, false)) { return (false, 0u64, 0u64) }
+  val r = pkResult(nf, 2u64)
+  (true, rd64(ws, r), rd64(ws, r +% 8u64))
+}
+
+// The leftmost-first match starting at or after `start`: (found, s, e). In UTF-8 mode, when
+// the empty string can match, a match that ends inside the encoding of a scalar value is
+// skipped: the search starts again one byte later, until a match ends on a boundary or
+// there is none (regex-automata's util/empty.rs, skip_splits_fwd).
+// (A small inline dispatch, so each caller reaches findAtCore directly, as before Unicode
+// mode: an out-of-line wrapper cost every find_next call a few nanoseconds.)
+inline fun findAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) =
+  if ((ph(prog, H_PROPS) & (PR_UTF8EMPTY | PR_PCRE)) == 0u64) { findAtCore(prog, hay, start, ws) } else { findAtOther(prog, hay, start, ws) }
+
+// findAt for PCRE programs (pcre.clvr) and in UTF-8 mode when the empty string can match.
+fun findAtOther(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) =
+  if ((ph(prog, H_PROPS) & PR_PCRE) != 0u64) { pcreFind(prog, hay, start, ws) } else { findSkipSplits(prog, hay, start, ws) }
+
+// findAt of the ordinary program alone (a PCRE program's over-approximation).
+fun findAtPlain(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) =
+  if ((ph(prog, H_PROPS) & PR_UTF8EMPTY) == 0u64) { findAtCore(prog, hay, start, ws) } else { findSkipSplits(prog, hay, start, ws) }
+
+// findAt in UTF-8 mode when the empty string can match (skip_splits_fwd).
+fun findSkipSplits(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) {
+  var at = start
+  var fuel = hay.len +% 2u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val (f, s, e) = findAtCore(prog, hay, at, ws)
+    if (!f) { return (false, 0u64, 0u64) }
+    if (isCharBoundary(hay, e)) { return (true, s, e) }
+    if (at >= hay.len) { return (false, 0u64, 0u64) }
+    at = at + 1u64
+  }
+  (false, 0u64, 0u64)
+}
+
+// Is a byte every match contains (H_REQBYTE) missing from hay[at..]? Then nothing matches
+// there. (One memchr; it stops at the first occurrence.)
+fun lacksRequired(prog: &Bytes, hay: &Bytes, at: U64): Bool {
+  if ((ph(prog, H_PROPS) & PR_REQBYTE) == 0u64) { return false }
+  val r = ph(prog, H_REQBYTE)
+  if (r == 0u64) { return false }
+  val b = ((r - 1u64) & 255u64).truncU8()
+  findBytes(hay, at, 1u64, b, b, b) == NO_MATCH
+}
+
+// The leftmost-first match starting at or after `start`: (found, s, e). The forward lazy
+// DFA finds its end, the reverse one (anchored there) its start; the PikeVM answers when a
+// lazy DFA gives up.
+fun findAtCore(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64, U64) {
+  if (start > hay.len) { return (false, 0u64, 0u64) }
+  val props = ph(prog, H_PROPS)
+  if ((props & PR_REQBYTE) != 0u64 && lacksRequired(prog, hay, start)) { return (false, 0u64, 0u64) }
+  if ((props & PR_CLASSRUN) != 0u64) { return runFind(ws, prog, hay, start) }
+  if ((props & PR_UCRUN) != 0u64) { return ucRunFind(prog, hay, start) }
+  if ((props & PR_WORDRUN) != 0u64) { return wordRunFind(ws, prog, hay, start) }
+  if ((props & PR_LITSET) != 0u64) {
+    // an alternation of literals: the leftmost position where one occurs, the first of
+    // them (in the pattern's order) that occurs there
+    val (q, l) = litSetFind(prog, hay, start)
+    if (q == NO_MATCH) { return (false, 0u64, 0u64) }
+    return (true, q, q +% l)
+  }
+  if ((props & PR_LITERAL) != 0u64) {
+    // the pattern is one literal: its occurrences are the matches
+    val off = ph(prog, H_PFOFF)
+    val n = rd32(prog, off +% 4u64)
+    val p = findNeedle(hay, start, prog, off +% PF_HDR, n, rd32(prog, off +% 8u64), rd32(prog, off +% 12u64), false)
+    if (p == NO_MATCH) { return (false, 0u64, 0u64) }
+    return (true, p, p +% n)
+  }
+  val anch = (props & PR_ANCHOR_START) != 0u64
+  if (anch && start > 0u64) { return (false, 0u64, 0u64) }
+  if (!anch && (props & PR_ANCHOR_END) != 0u64) {
+    // every match ends at the end (regex-automata's ReverseAnchored): the reverse DFA from
+    // the end gives the leftmost start, the forward DFA from there the end
+    val s = dfaRev(ws, prog, hay, start, hay.len)
+    if (s == NO_MATCH) { return (false, 0u64, 0u64) }
+    if (s != GIVE_UP) {
+      val e = dfaFwd(ws, prog, hay, s, true, false)
+      if (e != GIVE_UP && e != NO_MATCH) { return (true, s, e) }
+    }
+    return pikeFind(prog, hay, start, ws)
+  }
+  if ((props & PR_REV_INNER) != 0u64) {
+    val (st, s, e) = riFind(prog, hay, start, ws)
+    if (st != 2u64) { return (st == 1u64, s, e) }
+  }
+  val e = dfaFwd(ws, prog, hay, start, anch, false)
+  if (e == GIVE_UP) { return pikeFind(prog, hay, start, ws) }
+  if (e == NO_MATCH) { return (false, 0u64, 0u64) }
+  // anchored (start = 0): the match starts there, no reverse search (as regex-automata)
+  if (anch) { return (true, start, e) }
+  if ((props & PR_LINE_LED) != 0u64) {
+    // the match is one line's part from its start: just after the last \n before e, or
+    // `start` itself when it is a line start (lineLed)
+    val k = findLastByte(hay, start, e, CH_NL.truncU8())
+    if (k != NO_MATCH) { return (true, k +% 1u64, e) }
+    if (start == 0u64 || rd8(hay, start -% 1u64) == CH_NL) { return (true, start, e) }
+  }
+  val s = dfaRev(ws, prog, hay, start, e)
+  if (s == GIVE_UP || s == NO_MATCH) { return pikeFind(prog, hay, start, ws) }
+  (true, s, e)
+}
+
+fun isMatchAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): Bool {
+  if ((ph(prog, H_PROPS) & PR_PCRE) != 0u64) {
+    val (f, s, e) = pcreFind(prog, hay, start, ws)
+    return f
+  }
+  if (start > hay.len || lacksRequired(prog, hay, start)) { return false }
+  // (in UTF-8 mode, when the empty string can match, through findAt's rule: is_match then
+  // agrees with find, also on haystacks that are not UTF-8, where regex-automata's answer
+  // depends on which of its engines runs)
+  if ((ph(prog, H_PROPS) & (PR_LITERAL | PR_LITSET | PR_CLASSRUN | PR_WORDRUN | PR_UTF8EMPTY | PR_UCRUN)) != 0u64) {
+    val (f, s, e) = findAt(prog, hay, start, ws)
+    return f
+  }
+  val anch = (ph(prog, H_PROPS) & PR_ANCHOR_START) != 0u64
+  if (anch && start > 0u64) { return false }
+  if (!anch && (ph(prog, H_PROPS) & PR_ANCHOR_END) != 0u64) {
+    val (f, s, e) = findAt(prog, hay, start, ws)
+    return f
+  }
+  if ((ph(prog, H_PROPS) & PR_REV_INNER) != 0u64) {
+    val (st, s, e) = riFind(prog, hay, start, ws)
+    if (st != 2u64) { return st == 1u64 }
+  }
+  val e = dfaFwd(ws, prog, hay, start, anch, true)
+  if (e == GIVE_UP) { return pikeSearch(ws, prog, hay, start, hay.len, false, 2u64, true) }
+  e != NO_MATCH
+}
+
+// The captures of the leftmost-first match at or after `start` into slots (2 * groups
+// U64, NONE64 when unset): found?
+fun capturesAt(prog: &Bytes, hay: &Bytes, start: U64, slots: &mut Bytes, ws: &mut Bytes): Bool {
+  val ns = ph(prog, H_SLOTS)
+  val nf = ph(prog, H_NF)
+  if (start > hay.len || ns > 2u64 * MAX_GROUPS || slots.len < ns * 8u64) { return false }
+  if ((ph(prog, H_PROPS) & PR_PCRE) != 0u64) {
+    // the backtracker's slots (\K's start in slot 0)
+    val (f, s, e) = pcreFind(prog, hay, start, ws)
+    if (!f) { return false }
+    for (i in 0u64 until ns) { wr64(slots, i *% 8u64, rd64(ws, W_SS1 +% i *% 8u64)) }
+    wr64(slots, 0u64, s)
+    return true
+  }
+  // the match by the DFAs, then the PikeVM anchored at its start, over its span only
+  val (f, s, e) = findAt(prog, hay, start, ws)
+  if (!f) { return false }
+  if (ns == 2u64) {
+    slots.storeLe64(0u64, s)
+    slots.storeLe64(8u64, e)
+    return true
+  }
+  // the one-pass DFA when the pattern has one, else the bounded backtracker when its bits
+  // fit, else the PikeVM
+  if (!onePass(ws, prog, hay, s, e, ns)) {
+    if (backtrack(ws, prog, hay, s, e, ns) != 1u64) {
+      if (!pikeSearch(ws, prog, hay, s, e, true, ns, false)) { return false }
+    }
+  }
+  val r = pkResult(nf, ns)
+  for (i in 0u64 until ns) { wr64(slots, i *% 8u64, rd64(ws, r +% i *% 8u64)) }
+  true
+}
+
+// One step of regex-automata's Searcher (find_iter): from `at`, never an empty match
+// ending where the previous match ended. (found, s, e).
+fun findNext(prog: &Bytes, hay: &Bytes, at: U64, lastEnd: U64, ws: &mut Bytes): (Bool, U64, U64) {
+  val (f, s, e) = findAt(prog, hay, at, ws)
+  if (!f) { return (false, 0u64, 0u64) }
+  if (s == e && e == lastEnd) {
+    if (at >= hay.len) { return (false, 0u64, 0u64) }
+    return findAt(prog, hay, at + 1u64, ws)
+  }
+  (true, s, e)
+}
+
+// The end of the leftmost-first match at or after `start` when no match can be empty
+// (H_MINLEN > 0): the forward search alone. (found, end).
+// (Each strategy called directly, as findAtCore would: no match is empty here, so findAt's
+// UTF-8 rule never applies; a short search's cost is mostly these calls.)
+fun findEndAt(prog: &Bytes, hay: &Bytes, start: U64, ws: &mut Bytes): (Bool, U64) {
+  val props = ph(prog, H_PROPS)
+  if ((props & PR_CLASSRUN) != 0u64) {
+    val (f, s, e) = runFind(ws, prog, hay, start)
+    return (f, e)
+  }
+  if ((props & PR_UCRUN) != 0u64) {
+    val (f, s, e) = ucRunFind(prog, hay, start)
+    return (f, e)
+  }
+  if ((props & PR_WORDRUN) != 0u64) {
+    val (f, s, e) = wordRunFind(ws, prog, hay, start)
+    return (f, e)
+  }
+  val anch = (props & PR_ANCHOR_START) != 0u64
+  if ((props & (PR_LITERAL | PR_LITSET | PR_REV_INNER)) != 0u64 || (!anch && (props & PR_ANCHOR_END) != 0u64)) {
+    val (f, s, e) = findAtCore(prog, hay, start, ws)
+    return (f, e)
+  }
+  if (start > hay.len || (anch && start > 0u64)) { return (false, 0u64) }
+  val e = dfaFwd(ws, prog, hay, start, anch, false)
+  if (e == GIVE_UP) {
+    val (f, s, e2) = pikeFind(prog, hay, start, ws)
+    return (f, e2)
+  }
+  (e != NO_MATCH, e)
+}
+
+// The number of matches find_iter reports. Without empty matches the iteration needs only
+// match ends: each search starts where the last match ended.
+fun countMatches(prog: &Bytes, hay: &Bytes, ws: &mut Bytes): U64 {
+  if (prog.len < P_DYN || lacksRequired(prog, hay, 0u64)) { return 0u64 }
+  val minLen = if ((ph(prog, H_PROPS) & PR_PCRE) != 0u64) { 0u64 } else { ph(prog, H_MINLEN) }
+  // (NONE32: regex-syntax's None, which an alternation branch that never matches gives
+  // even when other branches match the empty string)
+  if (minLen > 0u64 && minLen != NONE32) {
+    var c = 0u64
+    var at = 0u64
+    val props = ph(prog, H_PROPS)
+    if ((props & PR_ANCHOR_START) != 0u64) {
+      // every match starts at 0: one match at most
+      val (f, e) = findEndAt(prog, hay, 0u64, ws)
+      return if (f) { 1u64 } else { 0u64 }
+    }
+    if ((props & PR_CLASSRUN) != 0u64) { return runCount(ws, prog, hay, 0u64) }
+    if ((props & PR_UCRUN) != 0u64) { return ucRunCount(prog, hay, 0u64) }
+    if ((props & PR_LITERAL) != 0u64) {
+      // one literal: its occurrences counted in one scan
+      val off = ph(prog, H_PFOFF)
+      return countNeedle(hay, 0u64, prog, off +% PF_HDR, rd32(prog, off +% 4u64), rd32(prog, off +% 8u64), rd32(prog, off +% 12u64), false)
+    }
+    if ((props & PR_WORDRUN) != 0u64) { return wordRunCount(ws, prog, hay, 0u64) }
+    if ((props & PR_LITSET) != 0u64) {
+      // an alternation of literals counted by Teddy in one scan
+      val off = ph(prog, H_PFOFF)
+      if (rd32(prog, off) == PF_TEDDY) { return teddyCount(hay, 0u64, prog, off) }
+    }
+    if ((props & (PR_LITERAL | PR_LITSET | PR_REV_INNER | PR_ANCHOR_START | PR_ANCHOR_END | PR_UWDFA)) == 0u64) {
+      // the forward DFA counts and restarts by itself; the loop below finishes after a
+      // give-up
+      val (n0, pos, gaveUp) = dfaCount(ws, prog, hay, 0u64)
+      if (!gaveUp) { return n0 }
+      c = n0
+      at = pos
+    }
+    var steps = hay.len +% 2u64
+    while (steps > 0u64) decreases (steps) {
+      steps = steps - 1u64
+      val (f, e) = findEndAt(prog, hay, at, ws)
+      // (a match is never empty here, so e > at; the test only guards the loop)
+      if (!f || e <= at) { break }
+      c = c +% 1u64
+      at = e
+    }
+    return c
+  }
+  var n = 0u64
+  var at = 0u64
+  var last = NONE64
+  var fuel = hay.len +% 2u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val (f, s, e) = findNext(prog, hay, at, last, ws)
+    if (!f) { break }
+    n = n +% 1u64
+    at = e
+    last = e
+  }
+  n
+}

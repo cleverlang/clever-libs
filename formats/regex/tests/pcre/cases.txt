@@ -1,0 +1,68 @@
+# PCRE cases (tests/pcre/check.c against PCRE2): pattern \t haystack [\t flags]
+# flags: 1 i, 2 m, 4 s, 8 U, 16 x, 32 Unicode (PCRE2 UTF + UCP); 128 is always added.
+# look-ahead
+\w+(?=\(mut )	fn f(mut x) g(mut y) foo(mutable)
+\w+(?=\(mut )	fn f(mut x) g(mut y) foo(mutable)	32
+foo(?!bar)	foobar foobaz foo
+(?=a)a	aaa
+a(?=b)	ab ac abb
+(?=(\w+))\w	hello world
+(?!a)\w+	abc bca
+(a)(?=(b))	abab
+x(?=y|z)\w	xy xz xw
+# look-behind
+(?<=fn )\w+	fn foo fnbar fn  baz
+(?<=fn )\w+	fn foo fnbar fn  baz	32
+(?<!fn )\b\w+	fn foo bar
+(?<=a|bc)d	ad bcd cd
+(?<=\bx)y	xy axy x y
+(?<=^|,)\w+	a,b,,c
+(?<=(a))b	ab cb
+(?<=ab?)c	ac abc bc
+(?<=static )\w+(?=\()	static foo( static bar = static baz()
+# back-references
+(\w+) == \1	x == x y == z abc == abc ab == abcd
+(\w+) == \1	x == x é == é é == e	32
+(a|b)\1	aa ab ba bb
+(?i)(a)\1	aA Aa ab
+(a)?b\1	ab aba b
+(?<w>\w+) \k<w>	the the cat cat dog
+(\w)(\w)\g{-1}\g{-2}	abba abab
+(\w)\g1	aa ab
+(.)\1+	aaab bbb c
+(a*)b\1	aabaa aab b
+# atomic and possessive
+(?>a+)b	aaab aaa
+(?>a+)ab	aaab
+a++b	aaab aa
+a*+a	aaa
+(?>x|xy)z	xyz xz
+\d++\.	12.3 45
+"(?>[^"\\]+|\\.)*"	say "hi \"you\"" ok
+# \K
+foo\Kbar	foobar foo bar
+a+\Kb	aaab ab b
+(a)\Kb	ab
+# empty iterations (each with a PCRE construct, so the backtracker runs: a regular pattern
+# keeps Rust regex's meaning, which differs from PCRE2's in the captures of empty iterations)
+(a?)*b(?=)	aab b
+(?:a|)*b(?=)	aab
+(?:(?=a))*a	aa
+(a*)+b(?=)	aab
+(\b)*a(?=)	a a
+(a|\K)+b	aab
+(?:(a)|b(?=a))*\1	abaa ba
+# Unicode
+(?<=é)\w	éa éb ea	32
+\w+(?=é)	abé xé	32
+# a group inside a look-behind is one branch, from its farthest start
+(?<=(?:([^a]?)|ba))\1*+\1	 ba\n acbacbb abbbb	2
+(?<=(?:a|bc))x	bcx ax	0
+(?<=a|bc)x	bcx ax	0
+# a back-reference inside its own group, in UTF-8 mode
+(([^a])b|\1)*	cb\xc3\xa9	96
+((c)b|\K\1)*	cb\xc3\xa9x	96
+# a repeated zero-width group whose back-reference sees the previous iteration
+a((?!b\1)){2}	ab ab	0
+a((?!a\1)){2}	aaa	0
+a((?!a(?<= ??)\1| \B)){2,}\K	aaaababbba\nc\n b  abacb	34

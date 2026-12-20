@@ -1,0 +1,319 @@
+package regex
+
+// The parser's Unicode mode (regex-syntax's translator with the `u` flag on): literals are
+// scalar values, case-insensitive ones the class of their simple case folding; `.`, \d \s
+// \w and \p{..} are classes of scalar values; bracketed classes are sets of scalar values
+// (uset.clvr). And UTF-8 mode (regex::Regex): constructs of the `u`-off mode that could
+// match invalid UTF-8 are errors.
+//
+// A class of scalar values becomes (ucNode, Hir::class's rules): nothing (Hir::fail), one
+// scalar value (a literal), only ASCII (a byte class, the bitmaps of hir.clvr: every byte
+// strategy applies), else an H_UCLASS node over the class store.
+
+inline fun isUni(p: &Bytes): Bool = (flags(p) & FL_UNI) != 0u64
+inline fun isUtf8Mode(p: &Bytes): Bool = slot(p, SL_UTF8) != 0u64
+
+// The scalar value encoded at pos (the pattern is valid UTF-8) and its length.
+fun cpAt(pat: &Bytes, ps: U64): (U64, U64) {
+  val (cp, n) = decodeAt(pat, ps, pat.len)
+  if (cp == CP_NONE) { (at(pat, ps), 1u64) } else { (cp, n) }
+}
+
+// ---------------------------------------------------------------- nodes
+
+// The HIR node of the canonical class [start, top) of the arena (the arena is popped back
+// to start).
+fun ucNode(p: &mut Bytes, start: U64, depth: U64): U64 {
+  val n = urCanon(p, start)
+  if (n == 0u64) {
+    urSetTop(p, start)
+    return newNode(p, H_FAIL, false, 0u64, 0u64, 0u64, NONE32, NONE32, depth)
+  }
+  val lo0 = scalarFrom(urLo(p, start))
+  val hiN = scalarUpTo(urHi(p, start +% n -% 1u64))
+  if (urChars(p, start, n, 2u64) == 1u64) {
+    urSetTop(p, start)
+    val l = if (lo0 < 0x80u64) { newLit(p, lo0) } else { codepointNode(p, lo0) }
+    if (!isErr(l) && depth > hDepth(p, l)) { hSetDepth(p, l, depth) }
+    return l
+  }
+  if (hiN < 0x80u64) {
+    // only ASCII: a byte class
+    val bm = newBitmap(p)
+    if (isErr(bm)) { return bm }
+    for (i in 0u64 until 128u64) {
+      if (i < n) { bmAddRange(p, bmAt(bm), urLo(p, start +% i), urHi(p, start +% i)) }
+    }
+    urSetTop(p, start)
+    return newClass(p, bm, depth)
+  }
+  val idx = ucStore(p, start, n)
+  urSetTop(p, start)
+  if (idx == UR_FULL) { return rxErr(E_TOO_BIG) }
+  ucClassNode(p, idx, n, depth)
+}
+
+// An H_UCLASS node over stored class (idx, n): lengths from its first and last members.
+fun ucClassNode(p: &mut Bytes, idx: U64, n: U64, depth: U64): U64 {
+  val mn = utf8Len(scalarFrom(ucLo(p, idx)))
+  val mx = utf8Len(scalarUpTo(ucHi(p, idx +% n -% 1u64)))
+  setSlot(p, SL_UFLAGS, slot(p, SL_UFLAGS) | 1u64)
+  newNode(p, H_UCLASS, false, idx, n, 0u64, mn, mx, depth)
+}
+
+// A literal scalar value: under (?i) in Unicode mode, the class of its case equivalents
+// (case_fold_char); ASCII letters other than k and s fold to their two cases (litNode's
+// byte class, as without Unicode).
+fun charNode(p: &mut Bytes, cp: U64): U64 {
+  val ci = (flags(p) & FL_I) != 0u64
+  if (isUni(p) && ci && cfHas(cp)) {
+    val ascii2 = cp < 0x80u64 && (cp | 32u64) != 107u64 && (cp | 32u64) != 115u64
+    if (!ascii2) {
+      val start = urTop(p)
+      if (!urPush(p, cp, cp) || !urFold(p, start)) { return rxErr(E_TOO_BIG) }
+      return ucNode(p, start, 0u64)
+    }
+  }
+  if (cp < 0x80u64) { litNode(p, cp) } else { codepointNode(p, cp) }
+}
+
+// A class cached in a pair of slots (store index + 1, count); `kind`: 0..5 \d \D \s \S \w \W,
+// 6 `.`, 7 `(?s).`.
+fun cachedUClass(p: &mut Bytes, kind: U64): U64 {
+  val sl = if (kind < 6u64) { SL_UPERL +% kind *% 2u64 } else { SL_UDOT +% (kind -% 6u64) *% 2u64 }
+  val have = slot(p, sl)
+  if (have != 0u64) { return ucClassNode(p, have -% 1u64, slot(p, sl +% 1u64), 0u64) }
+  val start = urTop(p)
+  if (kind < 6u64) {
+    val set = if (kind < 2u64) { U_SET_DIGIT } else if (kind < 4u64) { U_SET_SPACE } else { U_SET_WORD }
+    if (!urDecodeSet(p, set)) { return rxErr(E_TOO_BIG) }
+    if ((kind & 1u64) != 0u64 && !urNegate(p, start)) { return rxErr(E_TOO_BIG) }
+  } else {
+    if (kind == 6u64) {
+      if (!urPush(p, 0u64, 9u64) || !urPush(p, 11u64, CP_MAX)) { return rxErr(E_TOO_BIG) }
+    } else if (!urPush(p, 0u64, CP_MAX)) { return rxErr(E_TOO_BIG) }
+  }
+  val n = urCanon(p, start)
+  val idx = ucStore(p, start, n)
+  urSetTop(p, start)
+  if (idx == UR_FULL) { return rxErr(E_TOO_BIG) }
+  setSlot(p, sl, idx +% 1u64)
+  setSlot(p, sl +% 1u64, n)
+  ucClassNode(p, idx, n, 0u64)
+}
+
+// ---------------------------------------------------------------- \p{..}
+
+// \p or \P, the cursor on the p (parse_unicode_class, then hir_unicode_class): the class
+// at the arena's top (folded under (?i), negated for \P and !=), as esc(ESC_UCLASS, its
+// start), or an error.
+fun parseUnicodeClass(p: &mut Bytes, pat: &Bytes): U64 {
+  val negated = at(pat, pos(p)) == 80u64
+  if (!bumpSpace(p, pat)) { return rxErr(E_BAD_ESCAPE) }
+  val raw = S_UNAME
+  var rawLen = 0u64
+  var op = 0u64          // 0 a name, 1 `!=`, 2 `:`, 3 `=`
+  var split = 0u64       // the offset of the operator in raw
+  if (at(pat, pos(p)) == CH_LBRACE) {
+    var fuel = pat.len
+    while (fuel > 0u64) decreases (fuel) {
+      fuel = fuel - 1u64
+      if (!bumpSpace(p, pat) || at(pat, pos(p)) == CH_RBRACE) { break }
+      val n = charLen(at(pat, pos(p)))
+      for (i in 0u64 until 4u64) {
+        if (i < n && rawLen < 32768u64) {
+          wr8(p, raw +% rawLen, at(pat, pos(p) +% i))
+          rawLen = rawLen +% 1u64
+        }
+      }
+    }
+    if (pos(p) >= pat.len) { return rxErr(E_BAD_ESCAPE) }
+    bump(p, pat)
+    // name.find("!="), else ':', else '='
+    var i = 0u64
+    while (i < rawLen && op == 0u64) decreases (rawLen - i) {
+      if (rd8(p, raw +% i) == CH_BANG && i + 1u64 < rawLen && rd8(p, raw +% i +% 1u64) == CH_EQ) { op = 1u64; split = i }
+      i = i + 1u64
+    }
+    if (op == 0u64) {
+      i = 0u64
+      while (i < rawLen && op == 0u64) decreases (rawLen - i) {
+        if (rd8(p, raw +% i) == CH_COLON) { op = 2u64; split = i }
+        i = i + 1u64
+      }
+    }
+    if (op == 0u64) {
+      i = 0u64
+      while (i < rawLen && op == 0u64) decreases (rawLen - i) {
+        if (rd8(p, raw +% i) == CH_EQ) { op = 3u64; split = i }
+        i = i + 1u64
+      }
+    }
+  } else {
+    val c = at(pat, pos(p))
+    if (c == CH_BSLASH) { return rxErr(E_BAD_ESCAPE) }
+    val n = charLen(c)
+    for (i in 0u64 until 4u64) {
+      if (i < n) {
+        wr8(p, raw +% rawLen, at(pat, pos(p) +% i))
+        rawLen = rawLen +% 1u64
+      }
+    }
+    bumpSpace(p, pat)
+  }
+  if (!isUni(p)) { return rxErr(E_UNICODE) }
+  val out = S_UNAME + 32768u64
+  var r = 0u64
+  if (op == 0u64) {
+    val m = normalizeName(p, raw, rawLen, out)
+    r = lookupBinary(p, out, m)
+  } else {
+    val nameLen = split
+    val valFrom = split +% (if (op == 1u64) { 2u64 } else { 1u64 })
+    val valLen = if (valFrom <= rawLen) { rawLen - valFrom } else { 0u64 }
+    val m1 = normalizeName(p, raw, nameLen, out)
+    val prop = lookupProp(p, out, m1)
+    val out2 = S_UNAME + 65536u64
+    val m2 = normalizeName(p, raw +% valFrom, valLen, out2)
+    r = lookupValue(p, prop, out2, m2)
+  }
+  if (r == 0u64) { return rxErr(E_UNICODE_CLASS) }
+  val start = urTop(p)
+  if (!urResolve(p, r)) { return rxErr(E_TOO_BIG) }
+  urCanon(p, start)
+  if ((flags(p) & FL_I) != 0u64 && !urFold(p, start)) { return rxErr(E_TOO_BIG) }
+  if ((negated != (op == 1u64)) && !urNegate(p, start)) { return rxErr(E_TOO_BIG) }
+  esc(ESC_UCLASS, start)
+}
+
+// ---------------------------------------------------------------- bracketed classes
+
+// An open class in Unicode mode keeps its left side at arena index lstart (llen ranges)
+// and its operand (unsorted, the items as they come) from lstart + llen to the top.
+inline fun cLstart(p: &Bytes, c: U64): U64 = rd32(p, cAt(c))
+inline fun cLlen(p: &Bytes, c: U64): U64 = rd32(p, cAt(c) +% 4u64)
+
+fun uClassOpen(p: &mut Bytes, c: U64) {
+  wr32(p, cAt(c), urTop(p))
+  wr32(p, cAt(c) +% 4u64, 0u64)
+}
+
+// Pushes [lo, hi] onto the operand; false when the arena is full.
+fun uClassAdd(p: &mut Bytes, c: U64, lo: U64, hi: U64): Bool {
+  wr32(p, cAt(c) +% 72u64, rd32(p, cAt(c) +% 72u64) +% 1u64)
+  urPush(p, lo, hi)
+}
+
+// A Perl class item (perl 0..5) onto the operand (not folded: closed under folding).
+fun uClassPerl(p: &mut Bytes, c: U64, perl: U64): Bool {
+  wr32(p, cAt(c) +% 72u64, rd32(p, cAt(c) +% 72u64) +% 1u64)
+  val start = urTop(p)
+  val set = if (perl < 2u64) { U_SET_DIGIT } else if (perl < 4u64) { U_SET_SPACE } else { U_SET_WORD }
+  if (!urDecodeSet(p, set)) { return false }
+  if ((perl & 1u64) != 0u64) { return urNegate(p, start) }
+  true
+}
+
+// A [:name:] item (kind 0..13, 16 when negated), folded then negated, onto the operand.
+fun uClassAscii(p: &mut Bytes, c: U64, a: U64): Bool {
+  wr32(p, cAt(c) +% 72u64, rd32(p, cAt(c) +% 72u64) +% 1u64)
+  val start = urTop(p)
+  // the ASCII class as a bitmap, then its runs as ranges
+  val tmp = cAt(slot(p, SL_CTOP))
+  bmClear(p, tmp)
+  bmAddAscii(p, tmp, a & 15u64)
+  // its runs of bytes as ranges
+  var runFrom = NONE64
+  for (b in 0u64 until 129u64) {
+    val inSet = b < 128u64 && bmHas(p, tmp, b)
+    if (inSet && runFrom == NONE64) { runFrom = b }
+    if (!inSet && runFrom != NONE64) {
+      if (!urPush(p, runFrom, b -% 1u64)) { return false }
+      runFrom = NONE64
+    }
+  }
+  urCanon(p, start)
+  if ((flags(p) & FL_I) != 0u64 && !urFold(p, start)) { return false }
+  if ((a & 16u64) != 0u64) { return urNegate(p, start) }
+  true
+}
+
+// lhs op operand (both case folded first under (?i)): the result replaces both, at lstart.
+fun uClassCombine(p: &mut Bytes, c: U64): Bool {
+  val op = rd32(p, cAt(c) +% 64u64)
+  val ls = cLstart(p, c)
+  val ln0 = cLlen(p, c)
+  val ci = (flags(p) & FL_I) != 0u64
+  val ost = ls +% ln0
+  var on = urCanon(p, ost)
+  if (ci) {
+    if (!urFold(p, ost)) { return false }
+    on = urTop(p) -% ost
+  }
+  // a folded copy of the left side above the operand
+  val lc = urTop(p)
+  var i = 0u64
+  while (i < ln0 && i < URS_CAP) decreases (URS_CAP - i) {
+    if (!urPush(p, urLo(p, ls +% i), urHi(p, ls +% i))) { return false }
+    i = i + 1u64
+  }
+  if (ci && !urFold(p, lc)) { return false }
+  val ln = urTop(p) -% lc
+  val r = urOp(p, lc, ln, ost, on, if (op == 1u64) { 1u64 } else if (op == 2u64) { 2u64 } else { 3u64 })
+  if (r == UR_FULL) { return false }
+  urMoveDown(p, ls, lc +% ln, r)
+  urSetTop(p, ls +% r)
+  wr32(p, cAt(c) +% 4u64, r)
+  true
+}
+
+// `&&`, `--`, `~~` in Unicode mode: the left side becomes (lhs op operand) or the operand.
+fun uClassPushOp(p: &mut Bytes, c: U64): Bool {
+  if (rd32(p, cAt(c) +% 64u64) != 0u64) { return uClassCombine(p, c) }
+  val ls = cLstart(p, c)
+  val n = urCanon(p, ls)
+  wr32(p, cAt(c) +% 4u64, n)
+  true
+}
+
+// `]` in Unicode mode: the class's set, folded under (?i) and negated, at [lstart, top).
+fun uClassClose(p: &mut Bytes, c: U64): Bool {
+  if (rd32(p, cAt(c) +% 64u64) != 0u64) {
+    if (!uClassCombine(p, c)) { return false }
+  } else { urCanon(p, cLstart(p, c)) }
+  val ls = cLstart(p, c)
+  if ((flags(p) & FL_I) != 0u64 && !urFold(p, ls)) { return false }
+  if (rd32(p, cAt(c) +% 68u64) != 0u64 && !urNegate(p, ls)) { return false }
+  true
+}
+
+// ---------------------------------------------------------------- group names
+
+// regex-syntax's is_capture_char: `_`, or alphabetic (char::is_alphabetic) first; then also
+// `.`, `[`, `]` and alphanumerics (is_alphabetic or is_numeric: N*).
+fun isCaptureCp(cp: U64, first: Bool): Bool {
+  if (cp < 0x80u64) { return isCaptureChar(cp, first) }
+  if (tableHas(U_SET_ALPHA, cp)) { return true }
+  !first && tableHas(U_SET_NUMBER, cp)
+}
+
+// Is cp in table set `id`? (a scan of its deltas: group names only)
+fun tableHas(id: U64, cp: U64): Bool {
+  if (id >= U_NSETS) { return false }
+  var at = tSetOff(id)
+  val n = tSetLen(id)
+  var prev = 0u64
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val (d1, a1) = varintAt(at)
+    val (d2, a2) = varintAt(a1)
+    at = a2
+    val lo = prev +% d1
+    val hi = lo +% d2
+    if (cp >= lo && cp <= hi) { return true }
+    if (lo > cp) { return false }
+    prev = hi +% 1u64
+    i = i + 1u64
+  }
+  false
+}

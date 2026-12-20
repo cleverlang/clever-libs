@@ -1,0 +1,73 @@
+# The benchmark rows: name, kind, corpus, pattern (tab-separated; patterns verbatim).
+# kind: count (find_iter matches), spans (find_iter, every span read), captures
+#       (captures_iter, every group read), ismatch,
+#       compile (the pattern only). corpus: a file of bench/corpus.py, or a*N (N bytes 'a').
+# Every engine runs the same rows; bench/report.py flags rows whose counts disagree.
+#
+# literal search
+literal/common	count	prose	the
+literal/word	count	prose	Clever
+literal/rare	count	prose	PikeVM
+literal/phrase	count	prose	translation validation
+literal/none	count	prose	qzxjkwv
+literal/ci	count	prose	(?i)kernel
+literal/code	count	code	unsafe
+# multiple literals
+alt/3	count	prose	Clever|Rust|Lean
+alt/10	count	prose	proof|kernel|compiler|backend|optimizer|wasm|trap|bounds|overflow|memory
+alt/keywords	count	code	\b(?:fun|val|var|while|return|if|else|for|match|let|def|theorem)\b
+alt/ci	count	logs	(?i)(?:error|warn|denied)
+# structured extraction
+extract/email	count	logs	[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}
+extract/url	count	logs	https?://[^\s"<>]+
+extract/ipv4	count	logs	\b(?:\d{1,3}\.){3}\d{1,3}\b
+extract/date	count	logs	\d{4}-\d{2}-\d{2}
+extract/timestamp	count	logs	\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z
+extract/hex	count	logs	0x[0-9a-fA-F]+
+extract/ident	count	code	\b[A-Za-z_][A-Za-z0-9_]*\b
+extract/caps	count	code	\b[A-Z]{4,}\b
+extract/caps-range	count	prose	\b[A-Z]{2,8}\b
+extract/json-key	count	json	"[^"]*"\s*:
+extract/number	count	json	-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?
+# dense, sparse and no matches
+dense/word	count	prose	\w+
+dense/lower	count	prose	[a-z]+
+dense/space	count	prose	\s+
+sparse/year	count	prose	[0-9]{4}
+sparse/ing	count	prose	[a-z]+ing\b
+sparse/heading	count	prose	(?m)^#+ .*$
+none/digits	count	prose	\d{20}
+none/random	count	random	[a-z]{12}
+none/ismatch	ismatch	random	[a-z]{12}
+# every match with its span (find_iter / find_next): the same work in every engine (the
+# count rows let each engine skip what a count does not need: clever-regex skips match
+# starts when no match can be empty)
+spans/word	spans	prose	\w+
+spans/ident	spans	code	\b[A-Za-z_][A-Za-z0-9_]*\b
+spans/email	spans	logs	[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}
+spans/date	spans	logs	\d{4}-\d{2}-\d{2}
+spans/alt	spans	prose	Clever|Rust|Lean
+spans/heading	spans	prose	(?m)^#+ .*$
+# capture groups
+captures/date	captures	logs	(\d{4})-(\d{2})-(\d{2})
+captures/kv	captures	logs	(\w+)=(\w+)
+captures/email	captures	logs	([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+)
+# ReDoS adversarial scaling: no match exists; backtracking engines explode
+redos/nested-20	count	a*20	(a+)+b
+redos/nested-25	count	a*25	(a+)+b
+redos/nested-30	count	a*30	(a+)+b
+redos/nested-100	count	a*100	(a+)+b
+redos/nested-1000	count	a*1000	(a+)+b
+redos/nested-10000	count	a*10000	(a+)+b
+redos/alt-20	count	a*20	(a|aa)+b
+redos/alt-30	count	a*30	(a|aa)+b
+redos/alt-100	count	a*100	(a|aa)+b
+redos/alt-10000	count	a*10000	(a|aa)+b
+redos/optional-20	count	a*20	^(a?){20}a{20}$
+redos/optional-25	count	a*25	^(a?){25}a{25}$
+redos/optional-30	count	a*30	^(a?){30}a{30}$
+redos/optional-100	count	a*100	^(a?){100}a{100}$
+# compilation
+compile/literal	compile	-	Sherlock Holmes
+compile/email	compile	-	[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}
+compile/keywords	compile	-	\b(?:fun|val|var|while|return|if|else|for|match|let|def|theorem)\b

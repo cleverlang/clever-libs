@@ -1,0 +1,1001 @@
+# Hand-written cases: pattern \t haystack [\t flags] (tests/oracle `expect`).
+# Haystack escapes: \n \t \r \\ \xHH. Patterns are verbatim.
+# literals and escapes
+abc	xxabcxxabc
+a\.b	a.b axb
+\x41\x{42}C	ABC
+\xff	\xff\xfe
+\x{e9}	\xc3\xa9 \xe9
+é+	\xc3\xa9\xc3\xa9\xa9
+\n\t\r\f\v\a	\n\t\r\x0c\x0b\x07
+\%\ \#\!	% #!
+\e	x
+\0	x
+\8	x
+\Z	x
+\x	x
+\x{}	x
+\x{110000}	x
+\x{D800}	x
+\u{41}	A
+\U00000041	A
+\xZZ	x
+# anchors and boundaries
+^	abc
+$	abc
+^$	
+^abc$	abc
+^abc$	abc\n
+(?m)^abc$	x\nabc\ny
+(?m)^	a\nb\n
+(?m)$	a\nb\n
+(?m)^$	\n\n
+\Aa	aa
+a\z	aa
+\bfoo\b	foo foobar barfoo foo
+\Bo\B	foo boo o
+\<foo\>	foo foox xfoo
+\b{start}\w+\b{end}	ab cd_e
+\b{start-half}a	a ba _a
+a\b{end-half}	ab a a_
+\b	
+\B	
+\b	ab cd
+\B	ab cd
+^*	aa
+$*a	a
+(?:^)*	aa
+(^)*	aa
+\b{5}	ab
+\b{start	x
+\b{foo}	x
+# empty matches and iteration
+x*	axxb
+a*?	aa
+a??	aa
+(|a)	aa
+(a|)	aa
+()	ab
+(?:)	ab
+|	ab
+a|	ab
+|a	ab
+(a*)*	b
+(a*)+	b
+(a*|b)*	ab
+(a|b)*?c	abc
+(?:a*)*b	aab
+(a?)*	aa
+(a?){2,3}	a
+(a*?)*	aa
+((a)|b)+	ab
+(a)|b	b
+(?:(a)|(b))+	ab
+# greedy, lazy, swap greed
+a+	aaa
+a+?	aaa
+a{2,3}	aaaaaaa
+a{2,3}?	aaaaaaa
+a{2}	aaaaa
+a{2,}	aaaaa
+a{2,}?	aaaaa
+a{0}	aaa
+(a){0}	aaa
+(a){0}(b)	ab
+a{,3}	aaa
+a{1,0}	a
+a{ 1 , 2 }	aaa
+a{1, }	a
+a{1	a
+a{x}	a
+a{	a
+{1}	a
+a**	aa
+a*+	aa
+a*??	aa
+(?U)a+	aaa
+(?U)a+?	aaa
+a+	aaa	8
+# leftmost-first
+(a|ab)(c|bcd)(d*)	abcd
+foo|foobar	foobar
+foobar|foo	foobar
+a|ab|abc	abc
+(?:ab|a)(?:bc|c)	abc
+samwise|sam	samwise
+(a+)(b+)?	aaab
+(a+?)(a*)	aaa
+# classes
+[abc]+	xabcx
+[^abc]+	abcxyzabc
+[a-c]	b
+[c-a]	b
+[]]	]
+[]a]	a]
+[^]]	a]
+[-a]	-a
+[a-]	-a
+[a-\d]	1
+[\d-z]	1
+[a-z--b]+	abc
+[a-z&&b-y]+	abcz
+[a-z~~b-y]+	abcz
+[[a-c]&&[b-d]]+	abcd
+[[:alpha:]]+	ab12
+[[:^alpha:]]+	ab12
+[:alpha:]+	alpha:
+[[:foo:]]	f
+[[:alpha:]-z]	-
+[\w&&\D]+	a1_b
+[\x00-\x7f]+	ab\xff
+[\xff]	\xff
+[é]	\xc3\xa9
+[\x{e9}]	\xc3\xa9
+[\b]	x
+[\A]	x
+[a	a
+[	x
+[]	x
+[^]	x
+[[]	x
+[[]]	[]
+[a[bc]]+	abc
+[a&&]	a
+[&&a]	a
+[a-z&&]	a
+[--a]	-a
+[a--]	-a
+[~]	~
+[~~]	~
+[&]	&
+\d+	ab123cd
+\D+	ab123cd
+\w+	a_1-b
+\W+	a_1-b
+\s+	a \t\nb
+\S+	a \t\nb
+\pL	x
+\p{L}	x
+\PL	x
+# case insensitive
+(?i)abc	xABCx
+(?i)[a-c]+	xABCx
+(?i)[^a]	A
+(?i)[[:lower:]]+	ABC
+(?i)[[:^lower:]]+	ABC12
+(?i)\x61	A
+(?i)é	\xc3\x89
+(?i:a)b	AB Ab
+a(?i)b|c	aB C
+(?i)a(?-i)b	AB Ab
+(?i)[a-z&&[^b]]	B
+# dot and flags
+.	\n
+(?s).	\n
+.+	ab\ncd
+(?s:.+)	ab\ncd
+(?x) a b c	abc
+(?x) a\ b	a b
+(?x) a # comment\n b	ab
+(?x)[a b]	 
+(?x)a{ 2 }	aa
+(?i)(?i)a	a
+(?ii)a	a
+(?i-i)a	a
+(?-)a	a
+(?i-)a	a
+(?)a	a
+(?u)a	a
+(?-u)a	a
+(?R)a	a
+(?-R)a	a
+(?z)a	a
+(?	a
+(?i	a
+# groups
+(a)(b)(c)	abc
+(?P<x>a)(?P<y>b)	ab
+(?<x>a)	a
+(?P<x>a)(?P<x>b)	ab
+(?P<>a)	a
+(?P<1a>a)	a
+(?P<a1_.[]>a)	a
+(?P<a	a
+(?=a)	a
+(?!a)	a
+(?<=a)	a
+(?<!a)	a
+(a	a
+a)	a
+((a)	a
+(a))	a
+# ReDoS torture: linear time
+(a+)+b	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+(a|aa)+b	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+(a|a)+b	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+(.*)*b	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+(x+x+)+y	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+(\w+\s?)*$	an apparently harmless sentence that ends badly!
+^(([a-z])+.)+[A-Z]([a-z])+$	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!
+# nesting
+((((((((((a))))))))))	a
+(?:(?:(?:(?:(?:a)))))+	aa
+# a prefilter whose candidates come every few bytes and fail: the forward search pauses it
+# (32 calls skipping under 8 bytes on average) and finishes with the DFA alone
+ab\d	ababababababababababababababababababababababababababababababababababababababababab1 ab2
+(ab)(\d)	abxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxabxab7
+[xyz]q\d	xqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqxqzq9 yq
+\bfoo\d	foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo foo3
+(?i)abc\d	ABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxABCxaBc5
+ab\d	abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab
+
+# bounded word runs (runs.clvr): \b<class>{n,m}\b, ASCII and Unicode boundaries
+\b[A-Z]{4,}\b	ABCD
+\b[A-Z]{4,}\b	ABCD	34
+\b[A-Z]{4,}\b	ABCD	96
+\b[A-Z]{4,}\b	xABCD ABCD
+\b[A-Z]{4,}\b	xABCD ABCD	34
+\b[A-Z]{4,}\b	xABCD ABCD	96
+\b[A-Z]{4,}\b	\xc3\xa9ABCD ABCD
+\b[A-Z]{4,}\b	\xc3\xa9ABCD ABCD	34
+\b[A-Z]{4,}\b	\xc3\xa9ABCD ABCD	96
+\b[A-Z]{4,}\b	ABCD\xc3\xa9 ABCDE
+\b[A-Z]{4,}\b	ABCD\xc3\xa9 ABCDE	34
+\b[A-Z]{4,}\b	ABCD\xc3\xa9 ABCDE	96
+\b[A-Z]{4,}\b	\xffABCD\xff AB ABCDEFGH
+\b[A-Z]{4,}\b	\xffABCD\xff AB ABCDEFGH	34
+\b[A-Z]{4,}\b	\xffABCD\xff AB ABCDEFGH	96
+\b[A-Z]{4,}\b	ABCDEF
+\b[A-Z]{4,}\b	ABCDEF	34
+\b[A-Z]{4,}\b	ABCDEF	96
+\b[A-Z]{4,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\b[A-Z]{4,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\b[A-Z]{4,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\b[A-Z]{4,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD
+\b[A-Z]{4,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\b[A-Z]{4,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+\b[A-Z]{2,5}\b	ABCD
+\b[A-Z]{2,5}\b	ABCD	34
+\b[A-Z]{2,5}\b	ABCD	96
+\b[A-Z]{2,5}\b	xABCD ABCD
+\b[A-Z]{2,5}\b	xABCD ABCD	34
+\b[A-Z]{2,5}\b	xABCD ABCD	96
+\b[A-Z]{2,5}\b	\xc3\xa9ABCD ABCD
+\b[A-Z]{2,5}\b	\xc3\xa9ABCD ABCD	34
+\b[A-Z]{2,5}\b	\xc3\xa9ABCD ABCD	96
+\b[A-Z]{2,5}\b	ABCD\xc3\xa9 ABCDE
+\b[A-Z]{2,5}\b	ABCD\xc3\xa9 ABCDE	34
+\b[A-Z]{2,5}\b	ABCD\xc3\xa9 ABCDE	96
+\b[A-Z]{2,5}\b	\xffABCD\xff AB ABCDEFGH
+\b[A-Z]{2,5}\b	\xffABCD\xff AB ABCDEFGH	34
+\b[A-Z]{2,5}\b	\xffABCD\xff AB ABCDEFGH	96
+\b[A-Z]{2,5}\b	ABCDEF
+\b[A-Z]{2,5}\b	ABCDEF	34
+\b[A-Z]{2,5}\b	ABCDEF	96
+\b[A-Z]{2,5}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\b[A-Z]{2,5}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\b[A-Z]{2,5}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\b[A-Z]{2,5}\b	ABCD\xe2\x80\x8bABCD AB\nABCD
+\b[A-Z]{2,5}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\b[A-Z]{2,5}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+\b{start}[A-Z]{4}\b{end}	ABCD
+\b{start}[A-Z]{4}\b{end}	ABCD	34
+\b{start}[A-Z]{4}\b{end}	ABCD	96
+\b{start}[A-Z]{4}\b{end}	xABCD ABCD
+\b{start}[A-Z]{4}\b{end}	xABCD ABCD	34
+\b{start}[A-Z]{4}\b{end}	xABCD ABCD	96
+\b{start}[A-Z]{4}\b{end}	\xc3\xa9ABCD ABCD
+\b{start}[A-Z]{4}\b{end}	\xc3\xa9ABCD ABCD	34
+\b{start}[A-Z]{4}\b{end}	\xc3\xa9ABCD ABCD	96
+\b{start}[A-Z]{4}\b{end}	ABCD\xc3\xa9 ABCDE
+\b{start}[A-Z]{4}\b{end}	ABCD\xc3\xa9 ABCDE	34
+\b{start}[A-Z]{4}\b{end}	ABCD\xc3\xa9 ABCDE	96
+\b{start}[A-Z]{4}\b{end}	\xffABCD\xff AB ABCDEFGH
+\b{start}[A-Z]{4}\b{end}	\xffABCD\xff AB ABCDEFGH	34
+\b{start}[A-Z]{4}\b{end}	\xffABCD\xff AB ABCDEFGH	96
+\b{start}[A-Z]{4}\b{end}	ABCDEF
+\b{start}[A-Z]{4}\b{end}	ABCDEF	34
+\b{start}[A-Z]{4}\b{end}	ABCDEF	96
+\b{start}[A-Z]{4}\b{end}	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\b{start}[A-Z]{4}\b{end}	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\b{start}[A-Z]{4}\b{end}	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\b{start}[A-Z]{4}\b{end}	ABCD\xe2\x80\x8bABCD AB\nABCD
+\b{start}[A-Z]{4}\b{end}	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\b{start}[A-Z]{4}\b{end}	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD	34
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD	96
+\b{start-half}[A-Z]{3,}\b{end-half}	xABCD ABCD
+\b{start-half}[A-Z]{3,}\b{end-half}	xABCD ABCD	34
+\b{start-half}[A-Z]{3,}\b{end-half}	xABCD ABCD	96
+\b{start-half}[A-Z]{3,}\b{end-half}	\xc3\xa9ABCD ABCD
+\b{start-half}[A-Z]{3,}\b{end-half}	\xc3\xa9ABCD ABCD	34
+\b{start-half}[A-Z]{3,}\b{end-half}	\xc3\xa9ABCD ABCD	96
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD\xc3\xa9 ABCDE
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD\xc3\xa9 ABCDE	34
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD\xc3\xa9 ABCDE	96
+\b{start-half}[A-Z]{3,}\b{end-half}	\xffABCD\xff AB ABCDEFGH
+\b{start-half}[A-Z]{3,}\b{end-half}	\xffABCD\xff AB ABCDEFGH	34
+\b{start-half}[A-Z]{3,}\b{end-half}	\xffABCD\xff AB ABCDEFGH	96
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCDEF
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCDEF	34
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCDEF	96
+\b{start-half}[A-Z]{3,}\b{end-half}	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\b{start-half}[A-Z]{3,}\b{end-half}	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\b{start-half}[A-Z]{3,}\b{end-half}	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD\xe2\x80\x8bABCD AB\nABCD
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\b{start-half}[A-Z]{3,}\b{end-half}	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+\b[A-Z_]{4,}\b	ABCD
+\b[A-Z_]{4,}\b	ABCD	34
+\b[A-Z_]{4,}\b	ABCD	96
+\b[A-Z_]{4,}\b	xABCD ABCD
+\b[A-Z_]{4,}\b	xABCD ABCD	34
+\b[A-Z_]{4,}\b	xABCD ABCD	96
+\b[A-Z_]{4,}\b	\xc3\xa9ABCD ABCD
+\b[A-Z_]{4,}\b	\xc3\xa9ABCD ABCD	34
+\b[A-Z_]{4,}\b	\xc3\xa9ABCD ABCD	96
+\b[A-Z_]{4,}\b	ABCD\xc3\xa9 ABCDE
+\b[A-Z_]{4,}\b	ABCD\xc3\xa9 ABCDE	34
+\b[A-Z_]{4,}\b	ABCD\xc3\xa9 ABCDE	96
+\b[A-Z_]{4,}\b	\xffABCD\xff AB ABCDEFGH
+\b[A-Z_]{4,}\b	\xffABCD\xff AB ABCDEFGH	34
+\b[A-Z_]{4,}\b	\xffABCD\xff AB ABCDEFGH	96
+\b[A-Z_]{4,}\b	ABCDEF
+\b[A-Z_]{4,}\b	ABCDEF	34
+\b[A-Z_]{4,}\b	ABCDEF	96
+\b[A-Z_]{4,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\b[A-Z_]{4,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\b[A-Z_]{4,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\b[A-Z_]{4,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD
+\b[A-Z_]{4,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\b[A-Z_]{4,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+(?m)^\b[A-Z]{2,}\b	ABCD
+(?m)^\b[A-Z]{2,}\b	ABCD	34
+(?m)^\b[A-Z]{2,}\b	ABCD	96
+(?m)^\b[A-Z]{2,}\b	xABCD ABCD
+(?m)^\b[A-Z]{2,}\b	xABCD ABCD	34
+(?m)^\b[A-Z]{2,}\b	xABCD ABCD	96
+(?m)^\b[A-Z]{2,}\b	\xc3\xa9ABCD ABCD
+(?m)^\b[A-Z]{2,}\b	\xc3\xa9ABCD ABCD	34
+(?m)^\b[A-Z]{2,}\b	\xc3\xa9ABCD ABCD	96
+(?m)^\b[A-Z]{2,}\b	ABCD\xc3\xa9 ABCDE
+(?m)^\b[A-Z]{2,}\b	ABCD\xc3\xa9 ABCDE	34
+(?m)^\b[A-Z]{2,}\b	ABCD\xc3\xa9 ABCDE	96
+(?m)^\b[A-Z]{2,}\b	\xffABCD\xff AB ABCDEFGH
+(?m)^\b[A-Z]{2,}\b	\xffABCD\xff AB ABCDEFGH	34
+(?m)^\b[A-Z]{2,}\b	\xffABCD\xff AB ABCDEFGH	96
+(?m)^\b[A-Z]{2,}\b	ABCDEF
+(?m)^\b[A-Z]{2,}\b	ABCDEF	34
+(?m)^\b[A-Z]{2,}\b	ABCDEF	96
+(?m)^\b[A-Z]{2,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+(?m)^\b[A-Z]{2,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+(?m)^\b[A-Z]{2,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+(?m)^\b[A-Z]{2,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD
+(?m)^\b[A-Z]{2,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+(?m)^\b[A-Z]{2,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+\<[A-E]{2,4}\>	ABCD
+\<[A-E]{2,4}\>	ABCD	34
+\<[A-E]{2,4}\>	ABCD	96
+\<[A-E]{2,4}\>	xABCD ABCD
+\<[A-E]{2,4}\>	xABCD ABCD	34
+\<[A-E]{2,4}\>	xABCD ABCD	96
+\<[A-E]{2,4}\>	\xc3\xa9ABCD ABCD
+\<[A-E]{2,4}\>	\xc3\xa9ABCD ABCD	34
+\<[A-E]{2,4}\>	\xc3\xa9ABCD ABCD	96
+\<[A-E]{2,4}\>	ABCD\xc3\xa9 ABCDE
+\<[A-E]{2,4}\>	ABCD\xc3\xa9 ABCDE	34
+\<[A-E]{2,4}\>	ABCD\xc3\xa9 ABCDE	96
+\<[A-E]{2,4}\>	\xffABCD\xff AB ABCDEFGH
+\<[A-E]{2,4}\>	\xffABCD\xff AB ABCDEFGH	34
+\<[A-E]{2,4}\>	\xffABCD\xff AB ABCDEFGH	96
+\<[A-E]{2,4}\>	ABCDEF
+\<[A-E]{2,4}\>	ABCDEF	34
+\<[A-E]{2,4}\>	ABCDEF	96
+\<[A-E]{2,4}\>	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\<[A-E]{2,4}\>	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\<[A-E]{2,4}\>	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\<[A-E]{2,4}\>	ABCD\xe2\x80\x8bABCD AB\nABCD
+\<[A-E]{2,4}\>	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\<[A-E]{2,4}\>	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+\bA{2,}\b	ABCD
+\bA{2,}\b	ABCD	34
+\bA{2,}\b	ABCD	96
+\bA{2,}\b	xABCD ABCD
+\bA{2,}\b	xABCD ABCD	34
+\bA{2,}\b	xABCD ABCD	96
+\bA{2,}\b	\xc3\xa9ABCD ABCD
+\bA{2,}\b	\xc3\xa9ABCD ABCD	34
+\bA{2,}\b	\xc3\xa9ABCD ABCD	96
+\bA{2,}\b	ABCD\xc3\xa9 ABCDE
+\bA{2,}\b	ABCD\xc3\xa9 ABCDE	34
+\bA{2,}\b	ABCD\xc3\xa9 ABCDE	96
+\bA{2,}\b	\xffABCD\xff AB ABCDEFGH
+\bA{2,}\b	\xffABCD\xff AB ABCDEFGH	34
+\bA{2,}\b	\xffABCD\xff AB ABCDEFGH	96
+\bA{2,}\b	ABCDEF
+\bA{2,}\b	ABCDEF	34
+\bA{2,}\b	ABCDEF	96
+\bA{2,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE
+\bA{2,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	34
+\bA{2,}\b	ab ABCDEFGHIJ,ABC ABCD_ ABCDe 0ABCD 9ABCDE	96
+\bA{2,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD
+\bA{2,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	34
+\bA{2,}\b	ABCD\xe2\x80\x8bABCD AB\nABCD	96
+# bounded word runs, long haystacks: the vector search of 32 positions (runs straddling
+# offsets 16, 32 and 48, minimums past 16, a non-ASCII byte after a run)
+\b[A-Z]{4,}\b	..............ABCDE_ tail........................................
+\b[A-Z]{4,}\b	..............ABCDE_ tail........................................	34
+\b[A-Z]{4,}\b	..............ABCDE_ tail........................................	96
+\b[A-Z]{4,}\b	..............ABCDEFGHIJKLMNOPQRSTU tail........................................
+\b[A-Z]{4,}\b	..............ABCDEFGHIJKLMNOPQRSTU tail........................................	34
+\b[A-Z]{4,}\b	..............ABCDEFGHIJKLMNOPQRSTU tail........................................	96
+\b[A-Z]{4,}\b	..............................................ABCDEFGHIJKLMNOPQRSx tail........................................
+\b[A-Z]{4,}\b	..............................................ABCDEFGHIJKLMNOPQRSx tail........................................	34
+\b[A-Z]{4,}\b	..............................................ABCDEFGHIJKLMNOPQRSx tail........................................	96
+\b[A-Z]{4,}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[A-Z]{4,}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[A-Z]{4,}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[A-Z]{4,}\b	.............................ABCDEFGHIJKLMNOPQRS_ tail........................................
+\b[A-Z]{4,}\b	.............................ABCDEFGHIJKLMNOPQRS_ tail........................................	34
+\b[A-Z]{4,}\b	.............................ABCDEFGHIJKLMNOPQRS_ tail........................................	96
+\b[A-Z]{4,}\b	...............................ABCDEFGHIJKLMNOPQR tail........................................
+\b[A-Z]{4,}\b	...............................ABCDEFGHIJKLMNOPQR tail........................................	34
+\b[A-Z]{4,}\b	...............................ABCDEFGHIJKLMNOPQR tail........................................	96
+\b[A-Z]{4,}\b	................................................ABCx tail........................................
+\b[A-Z]{4,}\b	................................................ABCx tail........................................	34
+\b[A-Z]{4,}\b	................................................ABCx tail........................................	96
+\b[A-Z]{4,}\b	................ABCDEFGHIJKLMNOPQRS_ tail........................................
+\b[A-Z]{4,}\b	................ABCDEFGHIJKLMNOPQRS_ tail........................................	34
+\b[A-Z]{4,}\b	................ABCDEFGHIJKLMNOPQRS_ tail........................................	96
+\b[A-Z]{4,}\b	..............................ABCDEx tail........................................
+\b[A-Z]{4,}\b	..............................ABCDEx tail........................................	34
+\b[A-Z]{4,}\b	..............................ABCDEx tail........................................	96
+\b[A-Z]{4,}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[A-Z]{4,}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[A-Z]{4,}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[A-Z]{4,}\b	................ABCDEFGHIJKLMNOPQx tail........................................
+\b[A-Z]{4,}\b	................ABCDEFGHIJKLMNOPQx tail........................................	34
+\b[A-Z]{4,}\b	................ABCDEFGHIJKLMNOPQx tail........................................	96
+\b[A-Z]{4,}\b	...............ABCDEFGHIJKLMNOPQ tail........................................
+\b[A-Z]{4,}\b	...............ABCDEFGHIJKLMNOPQ tail........................................	34
+\b[A-Z]{4,}\b	...............ABCDEFGHIJKLMNOPQ tail........................................	96
+\b[A-Z]{4,}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................
+\b[A-Z]{4,}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................	34
+\b[A-Z]{4,}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................	96
+\b[A-Z]{4,}\b	...............................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................
+\b[A-Z]{4,}\b	...............................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	34
+\b[A-Z]{4,}\b	...............................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	96
+\b[A-Z]{4,}\b	................................................ABC\xc3\xa9 tail........................................
+\b[A-Z]{4,}\b	................................................ABC\xc3\xa9 tail........................................	34
+\b[A-Z]{4,}\b	................................................ABC\xc3\xa9 tail........................................	96
+\b[A-Z]{4,}\b	...............................ABC\xc3\xa9 tail........................................
+\b[A-Z]{4,}\b	...............................ABC\xc3\xa9 tail........................................	34
+\b[A-Z]{4,}\b	...............................ABC\xc3\xa9 tail........................................	96
+\b[A-Z]{4,}\b	..............................................ABCDEFGHIJKLMNOPQRSTU\xc3\xa9 tail........................................
+\b[A-Z]{4,}\b	..............................................ABCDEFGHIJKLMNOPQRSTU\xc3\xa9 tail........................................	34
+\b[A-Z]{4,}\b	..............................................ABCDEFGHIJKLMNOPQRSTU\xc3\xa9 tail........................................	96
+\b[A-Z]{4,}\b	.............................................ABCDEFGHIJKLMNOPQRx tail........................................
+\b[A-Z]{4,}\b	.............................................ABCDEFGHIJKLMNOPQRx tail........................................	34
+\b[A-Z]{4,}\b	.............................................ABCDEFGHIJKLMNOPQRx tail........................................	96
+\b[A-Z]{4,}\b	..............................................ABC tail........................................
+\b[A-Z]{4,}\b	..............................................ABC tail........................................	34
+\b[A-Z]{4,}\b	..............................................ABC tail........................................	96
+\b[A-Z]{4,}\b	010,grvcywmdhggdbbzyucyu_EDZYUGJKKNIALIJBWY-8749060681570893,fnaqgjyybalpdpwzfpsl_JGWHPFDUYCPZWRZDUKLD\xe2\x80\x8b16053446882637289 5827852774932573\xc3\xa9ywtex\n5985\ngixd\n
+\b[A-Z]{4,}\b	010,grvcywmdhggdbbzyucyu_EDZYUGJKKNIALIJBWY-8749060681570893,fnaqgjyybalpdpwzfpsl_JGWHPFDUYCPZWRZDUKLD\xe2\x80\x8b16053446882637289 5827852774932573\xc3\xa9ywtex\n5985\ngixd\n	34
+\b[A-Z]{4,}\b	010,grvcywmdhggdbbzyucyu_EDZYUGJKKNIALIJBWY-8749060681570893,fnaqgjyybalpdpwzfpsl_JGWHPFDUYCPZWRZDUKLD\xe2\x80\x8b16053446882637289 5827852774932573\xc3\xa9ywtex\n5985\ngixd\n	96
+\b[A-Z]{4,}\b	..............ABC  tail........................................
+\b[A-Z]{4,}\b	..............ABC  tail........................................	34
+\b[A-Z]{4,}\b	..............ABC  tail........................................	96
+\b[A-Z]{4,}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................
+\b[A-Z]{4,}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	34
+\b[A-Z]{4,}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	96
+\b[A-Z]{4,}\b	..............................ABCDEFGHIJKLMNOPQRS  tail........................................
+\b[A-Z]{4,}\b	..............................ABCDEFGHIJKLMNOPQRS  tail........................................	34
+\b[A-Z]{4,}\b	..............................ABCDEFGHIJKLMNOPQRS  tail........................................	96
+\b[A-Z]{4,}\b	...............................................ABCDEFGHIJKLMNOPQRx tail........................................
+\b[A-Z]{4,}\b	...............................................ABCDEFGHIJKLMNOPQRx tail........................................	34
+\b[A-Z]{4,}\b	...............................................ABCDEFGHIJKLMNOPQRx tail........................................	96
+\b[A-Z]{4,}\b	..............................ABC_ tail........................................
+\b[A-Z]{4,}\b	..............................ABC_ tail........................................	34
+\b[A-Z]{4,}\b	..............................ABC_ tail........................................	96
+\b[A-Z]{4,}\b	95\njfq\nMP\xc3\xa9BPKBT\xe2\x80\x8b92\xc3\xa9tgpfsgbmqfmldehxgbry dmtoruyjunjshnmvloqof 7\xffytyo\ndcelnlczoqqvbbuecx-BYQMUZEACTXWDGEPJZZ\n315942594724873949835-F\xe2\x80\x8b456\nYQBUL\xff9148654659255173290_
+\b[A-Z]{4,}\b	95\njfq\nMP\xc3\xa9BPKBT\xe2\x80\x8b92\xc3\xa9tgpfsgbmqfmldehxgbry dmtoruyjunjshnmvloqof 7\xffytyo\ndcelnlczoqqvbbuecx-BYQMUZEACTXWDGEPJZZ\n315942594724873949835-F\xe2\x80\x8b456\nYQBUL\xff9148654659255173290_	34
+\b[A-Z]{4,}\b	...............................................ABC_ tail........................................
+\b[A-Z]{4,}\b	...............................................ABC_ tail........................................	34
+\b[A-Z]{4,}\b	...............................................ABC_ tail........................................	96
+\b[A-Z]{4,}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................
+\b[A-Z]{4,}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................	34
+\b[A-Z]{4,}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................	96
+\b[A-Z]{4,}\b	...............................ABCDEFGHIJKLMNOPQx tail........................................
+\b[A-Z]{4,}\b	...............................ABCDEFGHIJKLMNOPQx tail........................................	34
+\b[A-Z]{4,}\b	...............................ABCDEFGHIJKLMNOPQx tail........................................	96
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQR_ tail........................................
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQR_ tail........................................	34
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQR_ tail........................................	96
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................	34
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................	96
+\b[A-Z]{4,}\b	................................ABC\xc3\xa9 tail........................................
+\b[A-Z]{4,}\b	................................ABC\xc3\xa9 tail........................................	34
+\b[A-Z]{4,}\b	................................ABC\xc3\xa9 tail........................................	96
+\b[A-Z]{4,}\b	..............................ABCDEFGHIJKLMNOPQx tail........................................
+\b[A-Z]{4,}\b	..............................ABCDEFGHIJKLMNOPQx tail........................................	34
+\b[A-Z]{4,}\b	..............................ABCDEFGHIJKLMNOPQx tail........................................	96
+\b[A-Z]{4,}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................
+\b[A-Z]{4,}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................	34
+\b[A-Z]{4,}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................	96
+\b[A-Z]{4,}\b	...............................................ABCDEFGHIJKLMNOPQR_ tail........................................
+\b[A-Z]{4,}\b	...............................................ABCDEFGHIJKLMNOPQR_ tail........................................	34
+\b[A-Z]{4,}\b	...............................................ABCDEFGHIJKLMNOPQR_ tail........................................	96
+\b[A-Z]{4,}\b	................ABCDEx tail........................................
+\b[A-Z]{4,}\b	................ABCDEx tail........................................	34
+\b[A-Z]{4,}\b	................ABCDEx tail........................................	96
+\b[A-Z]{4,}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................
+\b[A-Z]{4,}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................	34
+\b[A-Z]{4,}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................	96
+\b[A-Z]{4,}\b	.............................................ABCDE_ tail........................................
+\b[A-Z]{4,}\b	.............................................ABCDE_ tail........................................	34
+\b[A-Z]{4,}\b	.............................................ABCDE_ tail........................................	96
+\b[A-Z]{4,}\b	................................ABC  tail........................................
+\b[A-Z]{4,}\b	................................ABC  tail........................................	34
+\b[A-Z]{4,}\b	................................ABC  tail........................................	96
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................	34
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................	96
+\b[A-Z]{4,}\b	................................ABCx tail........................................
+\b[A-Z]{4,}\b	................................ABCx tail........................................	34
+\b[A-Z]{4,}\b	................................ABCx tail........................................	96
+\b[A-Z]{4,}\b	................................................ABCDEFGHIJKLMNOPQR tail........................................
+\b[A-Z]{4,}\b	................................................ABCDEFGHIJKLMNOPQR tail........................................	34
+\b[A-Z]{4,}\b	................................................ABCDEFGHIJKLMNOPQR tail........................................	96
+\b[A-Z]{4,}\b	................................ABCDE_ tail........................................
+\b[A-Z]{4,}\b	................................ABCDE_ tail........................................	34
+\b[A-Z]{4,}\b	................................ABCDE_ tail........................................	96
+\b[A-Z]{4,}\b	..............................ABCDEFGHIJKLMNOPQRSTU tail........................................
+\b[A-Z]{4,}\b	..............................ABCDEFGHIJKLMNOPQRSTU tail........................................	34
+\b[A-Z]{4,}\b	..............................ABCDEFGHIJKLMNOPQRSTU tail........................................	96
+\b[A-Z]{4,}\b	.............................ABCDEFGHIJKLMNOPQRS  tail........................................
+\b[A-Z]{4,}\b	.............................ABCDEFGHIJKLMNOPQRS  tail........................................	34
+\b[A-Z]{4,}\b	.............................ABCDEFGHIJKLMNOPQRS  tail........................................	96
+\b[A-Z]{4,}\b	.............................ABCDx tail........................................
+\b[A-Z]{4,}\b	.............................ABCDx tail........................................	34
+\b[A-Z]{4,}\b	.............................ABCDx tail........................................	96
+\b[A-Z]{4,}\b	..............ABCDEFGHIJKLMNOPQRSTU\xc3\xa9 tail........................................
+\b[A-Z]{4,}\b	..............ABCDEFGHIJKLMNOPQRSTU\xc3\xa9 tail........................................	34
+\b[A-Z]{4,}\b	..............ABCDEFGHIJKLMNOPQRSTU\xc3\xa9 tail........................................	96
+\b[A-Z]{4,}\b	.............................................ABCDx tail........................................
+\b[A-Z]{4,}\b	.............................................ABCDx tail........................................	34
+\b[A-Z]{4,}\b	.............................................ABCDx tail........................................	96
+\b[A-Z]{4,}\b	..............................ABCDE tail........................................
+\b[A-Z]{4,}\b	..............................ABCDE tail........................................	34
+\b[A-Z]{4,}\b	..............................ABCDE tail........................................	96
+\b[A-Z]{4,}\b	...............ABCD_ tail........................................
+\b[A-Z]{4,}\b	...............ABCD_ tail........................................	34
+\b[A-Z]{4,}\b	...............ABCD_ tail........................................	96
+\b[A-Z]{4,}\b	.............................ABCDEFGHIJKLMNOPQRSTU_ tail........................................
+\b[A-Z]{4,}\b	.............................ABCDEFGHIJKLMNOPQRSTU_ tail........................................	34
+\b[A-Z]{4,}\b	.............................ABCDEFGHIJKLMNOPQRSTU_ tail........................................	96
+\b[A-Z]{4,}\b	..............................................ABCDE\xc3\xa9 tail........................................
+\b[A-Z]{4,}\b	..............................................ABCDE\xc3\xa9 tail........................................	34
+\b[A-Z]{4,}\b	..............................................ABCDE\xc3\xa9 tail........................................	96
+\b[A-Z]{4,}\b	..............................................ABCDEFGHIJKLMNOPQR_ tail........................................
+\b[A-Z]{4,}\b	..............................................ABCDEFGHIJKLMNOPQR_ tail........................................	34
+\b[A-Z]{4,}\b	..............................................ABCDEFGHIJKLMNOPQR_ tail........................................	96
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQ_ tail........................................
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQ_ tail........................................	34
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQ_ tail........................................	96
+\b[A-Z]{4,}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................
+\b[A-Z]{4,}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................	34
+\b[A-Z]{4,}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................	96
+\b[A-Z]{4,}\b	19232\xffGMZRFTWTZCVRZUJG\xff1718,heppr ewphpfrtxafkowspvj\xffnvcfuluuaatbvxkz,pyebgwnuekdvlkpyqry\xc3\xa9knirb_pmkqi-7153-SUCZB\xe2\x80\x8brsbmjdabgptyvbzqrtm\n913072120610524844260-
+\b[A-Z]{4,}\b	19232\xffGMZRFTWTZCVRZUJG\xff1718,heppr ewphpfrtxafkowspvj\xffnvcfuluuaatbvxkz,pyebgwnuekdvlkpyqry\xc3\xa9knirb_pmkqi-7153-SUCZB\xe2\x80\x8brsbmjdabgptyvbzqrtm\n913072120610524844260-	34
+\b[A-Z]{4,}\b	................................ABCDEx tail........................................
+\b[A-Z]{4,}\b	................................ABCDEx tail........................................	34
+\b[A-Z]{4,}\b	................................ABCDEx tail........................................	96
+\b[A-Z]{4,}\b	................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[A-Z]{4,}\b	................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[A-Z]{4,}\b	................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[A-Z]{4,}\b	................................................ABCDEFGHIJKLMNOPQ_ tail........................................
+\b[A-Z]{4,}\b	................................................ABCDEFGHIJKLMNOPQ_ tail........................................	34
+\b[A-Z]{4,}\b	................................................ABCDEFGHIJKLMNOPQ_ tail........................................	96
+\b[A-Z]{4,}\b	.............ABCDx tail........................................
+\b[A-Z]{4,}\b	.............ABCDx tail........................................	34
+\b[A-Z]{4,}\b	.............ABCDx tail........................................	96
+\b[A-Z]{4,}\b	................................................ABCDEx tail........................................
+\b[A-Z]{4,}\b	................................................ABCDEx tail........................................	34
+\b[A-Z]{4,}\b	................................................ABCDEx tail........................................	96
+\b[A-Z]{4,}\b	..............ABCDEFGHIJKLMNOPQRS  tail........................................
+\b[A-Z]{4,}\b	..............ABCDEFGHIJKLMNOPQRS  tail........................................	34
+\b[A-Z]{4,}\b	..............ABCDEFGHIJKLMNOPQRS  tail........................................	96
+\b[A-Z]{4,}\b	.............ABCDEFGHIJKLMNOPQR  tail........................................
+\b[A-Z]{4,}\b	.............ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[A-Z]{4,}\b	.............ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	34
+\b[A-Z]{4,}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	96
+\b[A-Z]{4,}\b	.............................................ABCDE  tail........................................
+\b[A-Z]{4,}\b	.............................................ABCDE  tail........................................	34
+\b[A-Z]{4,}\b	.............................................ABCDE  tail........................................	96
+\b[A-Z]{4,}\b	................................ABCD tail........................................
+\b[A-Z]{4,}\b	................................ABCD tail........................................	34
+\b[A-Z]{4,}\b	................................ABCD tail........................................	96
+\b[A-Z]{4,}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................
+\b[A-Z]{4,}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................	34
+\b[A-Z]{4,}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................	96
+\b[A-Z]{4,}\b	.............................................ABCDEFGHIJKLMNOPQx tail........................................
+\b[A-Z]{4,}\b	.............................................ABCDEFGHIJKLMNOPQx tail........................................	34
+\b[A-Z]{4,}\b	.............................................ABCDEFGHIJKLMNOPQx tail........................................	96
+\b[A-Z]{4,}\b	..............................................ABCDE_ tail........................................
+\b[A-Z]{4,}\b	..............................................ABCDE_ tail........................................	34
+\b[A-Z]{4,}\b	..............................................ABCDE_ tail........................................	96
+\b[A-Z]{4,}\b	.............................................ABCD tail........................................
+\b[A-Z]{4,}\b	.............................................ABCD tail........................................	34
+\b[A-Z]{4,}\b	.............................................ABCD tail........................................	96
+\b[A-Z]{4,}\b	...............................ABCDE  tail........................................
+\b[A-Z]{4,}\b	...............................ABCDE  tail........................................	34
+\b[A-Z]{4,}\b	...............................ABCDE  tail........................................	96
+\b[A-Z]{4,}\b	.............ABCDE  tail........................................
+\b[A-Z]{4,}\b	.............ABCDE  tail........................................	34
+\b[A-Z]{4,}\b	.............ABCDE  tail........................................	96
+\b[A-Z]{2,5}\b	..............ABCDE_ tail........................................
+\b[A-Z]{2,5}\b	..............ABCDE_ tail........................................	34
+\b[A-Z]{2,5}\b	..............ABCDE_ tail........................................	96
+\b[A-Z]{2,5}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[A-Z]{2,5}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[A-Z]{2,5}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[A-Z]{2,5}\b	................................................ABCx tail........................................
+\b[A-Z]{2,5}\b	................................................ABCx tail........................................	34
+\b[A-Z]{2,5}\b	................................................ABCx tail........................................	96
+\b[A-Z]{2,5}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[A-Z]{2,5}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[A-Z]{2,5}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[A-Z]{2,5}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................
+\b[A-Z]{2,5}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................	34
+\b[A-Z]{2,5}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................	96
+\b[A-Z]{2,5}\b	...............................ABC\xc3\xa9 tail........................................
+\b[A-Z]{2,5}\b	...............................ABC\xc3\xa9 tail........................................	34
+\b[A-Z]{2,5}\b	...............................ABC\xc3\xa9 tail........................................	96
+\b[A-Z]{2,5}\b	..............................................ABC tail........................................
+\b[A-Z]{2,5}\b	..............................................ABC tail........................................	34
+\b[A-Z]{2,5}\b	..............................................ABC tail........................................	96
+\b[A-Z]{2,5}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................
+\b[A-Z]{2,5}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	34
+\b[A-Z]{2,5}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	96
+\b[A-Z]{2,5}\b	..............................ABC_ tail........................................
+\b[A-Z]{2,5}\b	..............................ABC_ tail........................................	34
+\b[A-Z]{2,5}\b	..............................ABC_ tail........................................	96
+\b[A-Z]{2,5}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................
+\b[A-Z]{2,5}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................	34
+\b[A-Z]{2,5}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................	96
+\b[A-Z]{2,5}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................
+\b[A-Z]{2,5}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................	34
+\b[A-Z]{2,5}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................	96
+\b[A-Z]{2,5}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................
+\b[A-Z]{2,5}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................	34
+\b[A-Z]{2,5}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................	96
+\b[A-Z]{2,5}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................
+\b[A-Z]{2,5}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................	34
+\b[A-Z]{2,5}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................	96
+\b[A-Z]{2,5}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................
+\b[A-Z]{2,5}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................	34
+\b[A-Z]{2,5}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................	96
+\b[A-Z]{2,5}\b	................................ABCDE_ tail........................................
+\b[A-Z]{2,5}\b	................................ABCDE_ tail........................................	34
+\b[A-Z]{2,5}\b	................................ABCDE_ tail........................................	96
+\b[A-Z]{2,5}\b	.............................ABCDx tail........................................
+\b[A-Z]{2,5}\b	.............................ABCDx tail........................................	34
+\b[A-Z]{2,5}\b	.............................ABCDx tail........................................	96
+\b[A-Z]{2,5}\b	..............................ABCDE tail........................................
+\b[A-Z]{2,5}\b	..............................ABCDE tail........................................	34
+\b[A-Z]{2,5}\b	..............................ABCDE tail........................................	96
+\b[A-Z]{2,5}\b	..............................................ABCDE\xc3\xa9 tail........................................
+\b[A-Z]{2,5}\b	..............................................ABCDE\xc3\xa9 tail........................................	34
+\b[A-Z]{2,5}\b	..............................................ABCDE\xc3\xa9 tail........................................	96
+\b[A-Z]{2,5}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................
+\b[A-Z]{2,5}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................	34
+\b[A-Z]{2,5}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................	96
+\b[A-Z]{2,5}\b	................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[A-Z]{2,5}\b	................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[A-Z]{2,5}\b	................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[A-Z]{2,5}\b	................................................ABCDEx tail........................................
+\b[A-Z]{2,5}\b	................................................ABCDEx tail........................................	34
+\b[A-Z]{2,5}\b	................................................ABCDEx tail........................................	96
+\b[A-Z]{2,5}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................
+\b[A-Z]{2,5}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	34
+\b[A-Z]{2,5}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	96
+\b[A-Z]{2,5}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................
+\b[A-Z]{2,5}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................	34
+\b[A-Z]{2,5}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................	96
+\b[A-Z]{2,5}\b	.............................................ABCD tail........................................
+\b[A-Z]{2,5}\b	.............................................ABCD tail........................................	34
+\b[A-Z]{2,5}\b	.............................................ABCD tail........................................	96
+\b[A-Z]{18,}\b	..............ABCDE_ tail........................................
+\b[A-Z]{18,}\b	..............ABCDE_ tail........................................	34
+\b[A-Z]{18,}\b	..............ABCDE_ tail........................................	96
+\b[A-Z]{18,}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[A-Z]{18,}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[A-Z]{18,}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[A-Z]{18,}\b	................................................ABCx tail........................................
+\b[A-Z]{18,}\b	................................................ABCx tail........................................	34
+\b[A-Z]{18,}\b	................................................ABCx tail........................................	96
+\b[A-Z]{18,}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[A-Z]{18,}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[A-Z]{18,}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[A-Z]{18,}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................
+\b[A-Z]{18,}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................	34
+\b[A-Z]{18,}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................	96
+\b[A-Z]{18,}\b	...............................ABC\xc3\xa9 tail........................................
+\b[A-Z]{18,}\b	...............................ABC\xc3\xa9 tail........................................	34
+\b[A-Z]{18,}\b	...............................ABC\xc3\xa9 tail........................................	96
+\b[A-Z]{18,}\b	..............................................ABC tail........................................
+\b[A-Z]{18,}\b	..............................................ABC tail........................................	34
+\b[A-Z]{18,}\b	..............................................ABC tail........................................	96
+\b[A-Z]{18,}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................
+\b[A-Z]{18,}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	34
+\b[A-Z]{18,}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	96
+\b[A-Z]{18,}\b	..............................ABC_ tail........................................
+\b[A-Z]{18,}\b	..............................ABC_ tail........................................	34
+\b[A-Z]{18,}\b	..............................ABC_ tail........................................	96
+\b[A-Z]{18,}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................
+\b[A-Z]{18,}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................	34
+\b[A-Z]{18,}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................	96
+\b[A-Z]{18,}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................
+\b[A-Z]{18,}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................	34
+\b[A-Z]{18,}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................	96
+\b[A-Z]{18,}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................
+\b[A-Z]{18,}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................	34
+\b[A-Z]{18,}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................	96
+\b[A-Z]{18,}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................
+\b[A-Z]{18,}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................	34
+\b[A-Z]{18,}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................	96
+\b[A-Z]{18,}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................
+\b[A-Z]{18,}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................	34
+\b[A-Z]{18,}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................	96
+\b[A-Z]{18,}\b	................................ABCDE_ tail........................................
+\b[A-Z]{18,}\b	................................ABCDE_ tail........................................	34
+\b[A-Z]{18,}\b	................................ABCDE_ tail........................................	96
+\b[A-Z]{18,}\b	.............................ABCDx tail........................................
+\b[A-Z]{18,}\b	.............................ABCDx tail........................................	34
+\b[A-Z]{18,}\b	.............................ABCDx tail........................................	96
+\b[A-Z]{18,}\b	..............................ABCDE tail........................................
+\b[A-Z]{18,}\b	..............................ABCDE tail........................................	34
+\b[A-Z]{18,}\b	..............................ABCDE tail........................................	96
+\b[A-Z]{18,}\b	..............................................ABCDE\xc3\xa9 tail........................................
+\b[A-Z]{18,}\b	..............................................ABCDE\xc3\xa9 tail........................................	34
+\b[A-Z]{18,}\b	..............................................ABCDE\xc3\xa9 tail........................................	96
+\b[A-Z]{18,}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................
+\b[A-Z]{18,}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................	34
+\b[A-Z]{18,}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................	96
+\b[A-Z]{18,}\b	................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[A-Z]{18,}\b	................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[A-Z]{18,}\b	................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[A-Z]{18,}\b	................................................ABCDEx tail........................................
+\b[A-Z]{18,}\b	................................................ABCDEx tail........................................	34
+\b[A-Z]{18,}\b	................................................ABCDEx tail........................................	96
+\b[A-Z]{18,}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................
+\b[A-Z]{18,}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	34
+\b[A-Z]{18,}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	96
+\b[A-Z]{18,}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................
+\b[A-Z]{18,}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................	34
+\b[A-Z]{18,}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................	96
+\b[A-Z]{18,}\b	.............................................ABCD tail........................................
+\b[A-Z]{18,}\b	.............................................ABCD tail........................................	34
+\b[A-Z]{18,}\b	.............................................ABCD tail........................................	96
+\b[a-z]{17,20}\b	..............ABCDE_ tail........................................
+\b[a-z]{17,20}\b	..............ABCDE_ tail........................................	34
+\b[a-z]{17,20}\b	..............ABCDE_ tail........................................	96
+\b[a-z]{17,20}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[a-z]{17,20}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[a-z]{17,20}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[a-z]{17,20}\b	................................................ABCx tail........................................
+\b[a-z]{17,20}\b	................................................ABCx tail........................................	34
+\b[a-z]{17,20}\b	................................................ABCx tail........................................	96
+\b[a-z]{17,20}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[a-z]{17,20}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[a-z]{17,20}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[a-z]{17,20}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................
+\b[a-z]{17,20}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................	34
+\b[a-z]{17,20}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................	96
+\b[a-z]{17,20}\b	...............................ABC\xc3\xa9 tail........................................
+\b[a-z]{17,20}\b	...............................ABC\xc3\xa9 tail........................................	34
+\b[a-z]{17,20}\b	...............................ABC\xc3\xa9 tail........................................	96
+\b[a-z]{17,20}\b	..............................................ABC tail........................................
+\b[a-z]{17,20}\b	..............................................ABC tail........................................	34
+\b[a-z]{17,20}\b	..............................................ABC tail........................................	96
+\b[a-z]{17,20}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................
+\b[a-z]{17,20}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	34
+\b[a-z]{17,20}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	96
+\b[a-z]{17,20}\b	..............................ABC_ tail........................................
+\b[a-z]{17,20}\b	..............................ABC_ tail........................................	34
+\b[a-z]{17,20}\b	..............................ABC_ tail........................................	96
+\b[a-z]{17,20}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................
+\b[a-z]{17,20}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................	34
+\b[a-z]{17,20}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................	96
+\b[a-z]{17,20}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................
+\b[a-z]{17,20}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................	34
+\b[a-z]{17,20}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................	96
+\b[a-z]{17,20}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................
+\b[a-z]{17,20}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................	34
+\b[a-z]{17,20}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................	96
+\b[a-z]{17,20}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................
+\b[a-z]{17,20}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................	34
+\b[a-z]{17,20}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................	96
+\b[a-z]{17,20}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................
+\b[a-z]{17,20}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................	34
+\b[a-z]{17,20}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................	96
+\b[a-z]{17,20}\b	................................ABCDE_ tail........................................
+\b[a-z]{17,20}\b	................................ABCDE_ tail........................................	34
+\b[a-z]{17,20}\b	................................ABCDE_ tail........................................	96
+\b[a-z]{17,20}\b	.............................ABCDx tail........................................
+\b[a-z]{17,20}\b	.............................ABCDx tail........................................	34
+\b[a-z]{17,20}\b	.............................ABCDx tail........................................	96
+\b[a-z]{17,20}\b	..............................ABCDE tail........................................
+\b[a-z]{17,20}\b	..............................ABCDE tail........................................	34
+\b[a-z]{17,20}\b	..............................ABCDE tail........................................	96
+\b[a-z]{17,20}\b	..............................................ABCDE\xc3\xa9 tail........................................
+\b[a-z]{17,20}\b	..............................................ABCDE\xc3\xa9 tail........................................	34
+\b[a-z]{17,20}\b	..............................................ABCDE\xc3\xa9 tail........................................	96
+\b[a-z]{17,20}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................
+\b[a-z]{17,20}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................	34
+\b[a-z]{17,20}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................	96
+\b[a-z]{17,20}\b	................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[a-z]{17,20}\b	................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[a-z]{17,20}\b	................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[a-z]{17,20}\b	................................................ABCDEx tail........................................
+\b[a-z]{17,20}\b	................................................ABCDEx tail........................................	34
+\b[a-z]{17,20}\b	................................................ABCDEx tail........................................	96
+\b[a-z]{17,20}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................
+\b[a-z]{17,20}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	34
+\b[a-z]{17,20}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	96
+\b[a-z]{17,20}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................
+\b[a-z]{17,20}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................	34
+\b[a-z]{17,20}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................	96
+\b[a-z]{17,20}\b	.............................................ABCD tail........................................
+\b[a-z]{17,20}\b	.............................................ABCD tail........................................	34
+\b[a-z]{17,20}\b	.............................................ABCD tail........................................	96
+\b[0-9]{3}\b	..............ABCDE_ tail........................................
+\b[0-9]{3}\b	..............ABCDE_ tail........................................	34
+\b[0-9]{3}\b	..............ABCDE_ tail........................................	96
+\b[0-9]{3}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[0-9]{3}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[0-9]{3}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[0-9]{3}\b	................................................ABCx tail........................................
+\b[0-9]{3}\b	................................................ABCx tail........................................	34
+\b[0-9]{3}\b	................................................ABCx tail........................................	96
+\b[0-9]{3}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[0-9]{3}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[0-9]{3}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[0-9]{3}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................
+\b[0-9]{3}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................	34
+\b[0-9]{3}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................	96
+\b[0-9]{3}\b	...............................ABC\xc3\xa9 tail........................................
+\b[0-9]{3}\b	...............................ABC\xc3\xa9 tail........................................	34
+\b[0-9]{3}\b	...............................ABC\xc3\xa9 tail........................................	96
+\b[0-9]{3}\b	..............................................ABC tail........................................
+\b[0-9]{3}\b	..............................................ABC tail........................................	34
+\b[0-9]{3}\b	..............................................ABC tail........................................	96
+\b[0-9]{3}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................
+\b[0-9]{3}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	34
+\b[0-9]{3}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	96
+\b[0-9]{3}\b	..............................ABC_ tail........................................
+\b[0-9]{3}\b	..............................ABC_ tail........................................	34
+\b[0-9]{3}\b	..............................ABC_ tail........................................	96
+\b[0-9]{3}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................
+\b[0-9]{3}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................	34
+\b[0-9]{3}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................	96
+\b[0-9]{3}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................
+\b[0-9]{3}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................	34
+\b[0-9]{3}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................	96
+\b[0-9]{3}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................
+\b[0-9]{3}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................	34
+\b[0-9]{3}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................	96
+\b[0-9]{3}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................
+\b[0-9]{3}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................	34
+\b[0-9]{3}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................	96
+\b[0-9]{3}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................
+\b[0-9]{3}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................	34
+\b[0-9]{3}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................	96
+\b[0-9]{3}\b	................................ABCDE_ tail........................................
+\b[0-9]{3}\b	................................ABCDE_ tail........................................	34
+\b[0-9]{3}\b	................................ABCDE_ tail........................................	96
+\b[0-9]{3}\b	.............................ABCDx tail........................................
+\b[0-9]{3}\b	.............................ABCDx tail........................................	34
+\b[0-9]{3}\b	.............................ABCDx tail........................................	96
+\b[0-9]{3}\b	..............................ABCDE tail........................................
+\b[0-9]{3}\b	..............................ABCDE tail........................................	34
+\b[0-9]{3}\b	..............................ABCDE tail........................................	96
+\b[0-9]{3}\b	..............................................ABCDE\xc3\xa9 tail........................................
+\b[0-9]{3}\b	..............................................ABCDE\xc3\xa9 tail........................................	34
+\b[0-9]{3}\b	..............................................ABCDE\xc3\xa9 tail........................................	96
+\b[0-9]{3}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................
+\b[0-9]{3}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................	34
+\b[0-9]{3}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................	96
+\b[0-9]{3}\b	................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[0-9]{3}\b	................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[0-9]{3}\b	................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[0-9]{3}\b	................................................ABCDEx tail........................................
+\b[0-9]{3}\b	................................................ABCDEx tail........................................	34
+\b[0-9]{3}\b	................................................ABCDEx tail........................................	96
+\b[0-9]{3}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................
+\b[0-9]{3}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	34
+\b[0-9]{3}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	96
+\b[0-9]{3}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................
+\b[0-9]{3}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................	34
+\b[0-9]{3}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................	96
+\b[0-9]{3}\b	.............................................ABCD tail........................................
+\b[0-9]{3}\b	.............................................ABCD tail........................................	34
+\b[0-9]{3}\b	.............................................ABCD tail........................................	96
+\b[A-Z]{1,}\b	..............ABCDE_ tail........................................
+\b[A-Z]{1,}\b	..............ABCDE_ tail........................................	34
+\b[A-Z]{1,}\b	..............ABCDE_ tail........................................	96
+\b[A-Z]{1,}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[A-Z]{1,}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[A-Z]{1,}\b	.............................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[A-Z]{1,}\b	................................................ABCx tail........................................
+\b[A-Z]{1,}\b	................................................ABCx tail........................................	34
+\b[A-Z]{1,}\b	................................................ABCx tail........................................	96
+\b[A-Z]{1,}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[A-Z]{1,}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[A-Z]{1,}\b	.............................................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[A-Z]{1,}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................
+\b[A-Z]{1,}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................	34
+\b[A-Z]{1,}\b	..............ABCDEFGHIJKLMNOPQRS tail........................................	96
+\b[A-Z]{1,}\b	...............................ABC\xc3\xa9 tail........................................
+\b[A-Z]{1,}\b	...............................ABC\xc3\xa9 tail........................................	34
+\b[A-Z]{1,}\b	...............................ABC\xc3\xa9 tail........................................	96
+\b[A-Z]{1,}\b	..............................................ABC tail........................................
+\b[A-Z]{1,}\b	..............................................ABC tail........................................	34
+\b[A-Z]{1,}\b	..............................................ABC tail........................................	96
+\b[A-Z]{1,}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................
+\b[A-Z]{1,}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	34
+\b[A-Z]{1,}\b	................................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	96
+\b[A-Z]{1,}\b	..............................ABC_ tail........................................
+\b[A-Z]{1,}\b	..............................ABC_ tail........................................	34
+\b[A-Z]{1,}\b	..............................ABC_ tail........................................	96
+\b[A-Z]{1,}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................
+\b[A-Z]{1,}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................	34
+\b[A-Z]{1,}\b	..............................ABCDEFGHIJKLMNOPQ  tail........................................	96
+\b[A-Z]{1,}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................
+\b[A-Z]{1,}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................	34
+\b[A-Z]{1,}\b	................................ABCDEFGHIJKLMNOPQRSTU  tail........................................	96
+\b[A-Z]{1,}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................
+\b[A-Z]{1,}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................	34
+\b[A-Z]{1,}\b	................................................ABCDEFGHIJKLMNOPQRx tail........................................	96
+\b[A-Z]{1,}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................
+\b[A-Z]{1,}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................	34
+\b[A-Z]{1,}\b	..............................................ABCDEFGHIJKLMNOPQx tail........................................	96
+\b[A-Z]{1,}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................
+\b[A-Z]{1,}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................	34
+\b[A-Z]{1,}\b	................................ABCDEFGHIJKLMNOPQRSTU tail........................................	96
+\b[A-Z]{1,}\b	................................ABCDE_ tail........................................
+\b[A-Z]{1,}\b	................................ABCDE_ tail........................................	34
+\b[A-Z]{1,}\b	................................ABCDE_ tail........................................	96
+\b[A-Z]{1,}\b	.............................ABCDx tail........................................
+\b[A-Z]{1,}\b	.............................ABCDx tail........................................	34
+\b[A-Z]{1,}\b	.............................ABCDx tail........................................	96
+\b[A-Z]{1,}\b	..............................ABCDE tail........................................
+\b[A-Z]{1,}\b	..............................ABCDE tail........................................	34
+\b[A-Z]{1,}\b	..............................ABCDE tail........................................	96
+\b[A-Z]{1,}\b	..............................................ABCDE\xc3\xa9 tail........................................
+\b[A-Z]{1,}\b	..............................................ABCDE\xc3\xa9 tail........................................	34
+\b[A-Z]{1,}\b	..............................................ABCDE\xc3\xa9 tail........................................	96
+\b[A-Z]{1,}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................
+\b[A-Z]{1,}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................	34
+\b[A-Z]{1,}\b	...............ABCDEFGHIJKLMNOPQ\xc3\xa9 tail........................................	96
+\b[A-Z]{1,}\b	................ABCDEFGHIJKLMNOPQR  tail........................................
+\b[A-Z]{1,}\b	................ABCDEFGHIJKLMNOPQR  tail........................................	34
+\b[A-Z]{1,}\b	................ABCDEFGHIJKLMNOPQR  tail........................................	96
+\b[A-Z]{1,}\b	................................................ABCDEx tail........................................
+\b[A-Z]{1,}\b	................................................ABCDEx tail........................................	34
+\b[A-Z]{1,}\b	................................................ABCDEx tail........................................	96
+\b[A-Z]{1,}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................
+\b[A-Z]{1,}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	34
+\b[A-Z]{1,}\b	................................ABCDEFGHIJKLMNOPQR\xc3\xa9 tail........................................	96
+\b[A-Z]{1,}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................
+\b[A-Z]{1,}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................	34
+\b[A-Z]{1,}\b	.............ABCDEFGHIJKLMNOPQRS\xc3\xa9 tail........................................	96
+\b[A-Z]{1,}\b	.............................................ABCD tail........................................
+\b[A-Z]{1,}\b	.............................................ABCD tail........................................	34
+\b[A-Z]{1,}\b	.............................................ABCD tail........................................	96

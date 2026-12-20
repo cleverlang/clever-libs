@@ -1,0 +1,1253 @@
+package regex
+
+// The parser: a pattern (UTF-8 bytes) to the syntax tree of hir.clvr, with the syntax and
+// meaning of Rust's regex-syntax 0.8 as `regex::bytes` uses it with Unicode mode off:
+// literals and escapes, `.`, classes (ranges, negation, nesting, `&&` `--` `~~`, [:ascii:]
+// names, \d \s \w and their negations), alternation, groups (capturing, named, `(?:..)`),
+// the repetitions `* + ? {m} {m,} {m,n}` and their lazy forms, anchors and word
+// boundaries, and the flags i m s U x. Unicode-only syntax (`\p`, the `u` and `R` flags
+// turned on) is rejected. regex-syntax's nest limit (250) applies.
+//
+// No recursion: open groups and classes are explicit stacks in the scratch. Every error
+// is a value (hir.clvr, E_*), never a trap.
+
+// Characters
+const CH_TAB: U64 = 9u64
+const CH_NL: U64 = 10u64
+const CH_BANG: U64 = 33u64
+const CH_HASH: U64 = 35u64
+const CH_DOLLAR: U64 = 36u64
+const CH_AMP: U64 = 38u64
+const CH_LPAREN: U64 = 40u64
+const CH_RPAREN: U64 = 41u64
+const CH_STAR: U64 = 42u64
+const CH_PLUS: U64 = 43u64
+const CH_COMMA: U64 = 44u64
+const CH_MINUS: U64 = 45u64
+const CH_DOT: U64 = 46u64
+const CH_COLON: U64 = 58u64
+const CH_LT: U64 = 60u64
+const CH_EQ: U64 = 61u64
+const CH_GT: U64 = 62u64
+const CH_QUEST: U64 = 63u64
+const CH_LBRACK: U64 = 91u64
+const CH_BSLASH: U64 = 92u64
+const CH_RBRACK: U64 = 93u64
+const CH_CARET: U64 = 94u64
+const CH_UNDER: U64 = 95u64
+const CH_LBRACE: U64 = 123u64
+const CH_PIPE: U64 = 124u64
+const CH_RBRACE: U64 = 125u64
+const CH_TILDE: U64 = 126u64
+const EOF: U64 = 256u64
+
+// Escape results (parseEscape): kind in bits 32.., value below
+const ESC_BYTE: U64 = 1u64        // a byte (an ASCII character, or \xHH)
+const ESC_CP: U64 = 2u64          // a code point >= 0x80 (\x{..}, \u, \U)
+const ESC_PERL: U64 = 3u64        // \d \D \s \S \w \W as 0..5
+const ESC_LOOK: U64 = 4u64        // LK_*
+const ESC_HEXBYTE: U64 = 5u64     // \xHH at or above 0x80: a byte without Unicode, a code point with it
+const ESC_UCLASS: U64 = 6u64      // \p{..}, \P{..}: the class at the arena's top, from this index
+const ESC_PCRE: U64 = 7u64        // PCRE syntax: a back-reference to group v, or \K (ESC_KEEP)
+const ESC_KEEP: U64 = 0x80000000u64
+const E_DEC_EMPTY: U64 = 40u64    // internal: no digits where a count was expected
+
+inline fun esc(kind: U64, v: U64): U64 = (kind << 32) | (v & 0xFFFFFFFFu64)
+inline fun escKind(r: U64): U64 = (r >> 32) & 15u64
+inline fun escVal(r: U64): U64 = r & 0xFFFFFFFFu64
+
+// ---------------------------------------------------------------- characters
+
+inline fun at(pat: &Bytes, pos: U64): U64 = if (pos < pat.len) { pat[pos].toU64() } else { EOF }
+inline fun pos(p: &Bytes): U64 = slot(p, SL_POS)
+inline fun setPos(p: &mut Bytes, v: U64) { setSlot(p, SL_POS, v) }
+inline fun flags(p: &Bytes): U64 = slot(p, SL_FLAGS)
+inline fun isX(p: &Bytes): Bool = (flags(p) & FL_X) != 0u64
+inline fun isDigit(c: U64): Bool = c >= 48u64 && c <= 57u64
+inline fun isAsciiLetter(c: U64): Bool = (c >= 65u64 && c <= 90u64) || (c >= 97u64 && c <= 122u64)
+fun hexVal(c: U64): U64 =
+  if (isDigit(c)) { c - 48u64 } else if (c >= 65u64 && c <= 70u64) { c - 55u64 }
+  else if (c >= 97u64 && c <= 102u64) { c - 87u64 } else { 16u64 }
+
+// Bytes in the UTF-8 encoding that starts with byte c (1 for anything else).
+fun charLen(c: U64): U64 =
+  if (c < 0xC0u64) { 1u64 } else if (c < 0xE0u64) { 2u64 } else if (c < 0xF0u64) { 3u64 } else { 4u64 }
+
+// Is the pattern well-formed UTF-8 (no overlong forms, surrogates or values past U+10FFFF)?
+fun validUtf8(pat: &Bytes): Bool {
+  var i = 0u64
+  while (i < pat.len) decreases (pat.len - i) {
+    val c = pat[i].toU64()
+    if (c < 0x80u64) { i = i + 1u64 }
+    else {
+      var n = 0u64
+      var lo = 0x80u64
+      var hi = 0xBFu64
+      if (c >= 0xC2u64 && c <= 0xDFu64) { n = 1u64 }
+      else if (c == 0xE0u64) { n = 2u64; lo = 0xA0u64 }
+      else if (c >= 0xE1u64 && c <= 0xECu64) { n = 2u64 }
+      else if (c == 0xEDu64) { n = 2u64; hi = 0x9Fu64 }
+      else if (c >= 0xEEu64 && c <= 0xEFu64) { n = 2u64 }
+      else if (c == 0xF0u64) { n = 3u64; lo = 0x90u64 }
+      else if (c >= 0xF1u64 && c <= 0xF3u64) { n = 3u64 }
+      else if (c == 0xF4u64) { n = 3u64; hi = 0x8Fu64 }
+      else { return false }
+      if (pat.len - i <= n) { return false }
+      val c1 = at(pat, i +% 1u64)
+      if (c1 < lo || c1 > hi) { return false }
+      for (k in 2u64 until n + 1u64) {
+        val ck = at(pat, i + k)
+        if (ck < 0x80u64 || ck > 0xBFu64) { return false }
+      }
+      i = i + n + 1u64
+    }
+  }
+  true
+}
+
+// The length of the White_Space character at pos (char::is_whitespace), 0 if none.
+fun spaceLen(pat: &Bytes, p: U64): U64 {
+  val c = at(pat, p)
+  if ((c >= 9u64 && c <= 13u64) || c == 32u64) { return 1u64 }
+  if (c == 0xC2u64) {
+    val c1 = at(pat, p +% 1u64)
+    return if (c1 == 0x85u64 || c1 == 0xA0u64) { 2u64 } else { 0u64 }
+  }
+  if (c == 0xE1u64) { return if (at(pat, p +% 1u64) == 0x9Au64 && at(pat, p +% 2u64) == 0x80u64) { 3u64 } else { 0u64 } }
+  if (c == 0xE2u64) {
+    val c1 = at(pat, p +% 1u64)
+    val c2 = at(pat, p +% 2u64)
+    if (c1 == 0x80u64 && (c2 <= 0x8Au64 && c2 >= 0x80u64 || c2 == 0xA8u64 || c2 == 0xA9u64 || c2 == 0xAFu64)) { return 3u64 }
+    if (c1 == 0x81u64 && c2 == 0x9Fu64) { return 3u64 }
+    return 0u64
+  }
+  if (c == 0xE3u64) { return if (at(pat, p +% 1u64) == 0x80u64 && at(pat, p +% 2u64) == 0x80u64) { 3u64 } else { 0u64 } }
+  0u64
+}
+
+// ---------------------------------------------------------------- cursor
+
+// bump: past the current character; true when not at the end afterwards
+fun bump(p: &mut Bytes, pat: &Bytes): Bool {
+  val ps = pos(p)
+  if (ps < pat.len) { setPos(p, ps +% charLen(pat[ps].toU64())) }
+  pos(p) < pat.len
+}
+
+// bump_space: in x mode, past whitespace and `#` comments
+fun skipSpace(p: &mut Bytes, pat: &Bytes) {
+  if (!isX(p)) { return }
+  var ps = pos(p)
+  var fuel = pat.len
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (ps >= pat.len) { break }
+    val n = spaceLen(pat, ps)
+    if (n > 0u64) { ps = ps +% n }
+    else if (pat[ps].toU64() == CH_HASH) {
+      ps = ps + 1u64
+      while (ps < pat.len) decreases (pat.len - ps) {
+        val c = pat[ps].toU64()
+        ps = ps + 1u64
+        if (c == CH_NL) { break }
+      }
+    } else { break }
+  }
+  setPos(p, if (ps > pat.len) { pat.len } else { ps })
+}
+
+// bump_and_bump_space
+fun bumpSpace(p: &mut Bytes, pat: &Bytes): Bool {
+  bump(p, pat)
+  skipSpace(p, pat)
+  pos(p) < pat.len
+}
+
+// peek_space: the character after the current one, past whitespace and comments in x mode
+// (with regex-syntax's exact scan, which stops at the first character of a comment).
+fun peekSpace(p: &Bytes, pat: &Bytes): U64 {
+  val ps = pos(p)
+  if (ps >= pat.len) { return EOF }
+  val start = ps +% charLen(pat[ps].toU64())
+  if (!isX(p)) { return at(pat, start) }
+  var i = start
+  var inComment = false
+  var fuel = pat.len
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (i >= pat.len) { break }
+    val n = spaceLen(pat, i)
+    val c = pat[i].toU64()
+    if (n > 0u64) { i = i +% n }
+    else if (!inComment && c == CH_HASH) { inComment = true; i = i + 1u64 }
+    else if (inComment && c == CH_NL) { inComment = false; i = i + 1u64 }
+    else { return c }
+  }
+  at(pat, start)
+}
+
+fun startsWith(pat: &Bytes, ps: U64, a: U64, b: U64, c: U64): Bool =
+  at(pat, ps) == a && (b == EOF || at(pat, ps +% 1u64) == b) && (c == EOF || at(pat, ps +% 2u64) == c)
+
+// ---------------------------------------------------------------- items and branches
+
+fun pushItem(p: &mut Bytes, n: U64): U64 {
+  val k = slot(p, SL_ITOP)
+  if (k >= MAX_HIR) { return rxErr(E_TOO_BIG) }
+  wr32(p, S_ISTK +% k *% 4u64, n)
+  setSlot(p, SL_ITOP, k + 1u64)
+  0u64
+}
+
+fun pushBranch(p: &mut Bytes, n: U64): U64 {
+  val k = slot(p, SL_BTOP)
+  if (k >= MAX_HIR) { return rxErr(E_TOO_BIG) }
+  wr32(p, S_BSTK +% k *% 4u64, n)
+  setSlot(p, SL_BTOP, k + 1u64)
+  0u64
+}
+
+// The items of the current concatenation as one node (Hir::concat: empty items dropped);
+// the AST depth counts every item, `(?flags)` ones too.
+fun finishConcat(p: &mut Bytes): U64 {
+  val cs = slot(p, SL_CSTART)
+  val top = slot(p, SL_ITOP)
+  if (cs > top) { return rxErr(E_PROGRAM) }
+  var maxd = 0u64
+  var real = 0u64
+  var last = 0u64
+  for (i in cs until top) {
+    val n = rd32(p, S_ISTK +% i *% 4u64)
+    val d = hDepth(p, n)
+    if (d > maxd) { maxd = d }
+    val k = hKind(p, n)
+    if (k != H_FLAGS && k != H_EMPTY) { real = real + 1u64; last = n }
+  }
+  val total = top - cs
+  val depth = if (total >= 2u64) { maxd +% 1u64 } else { maxd }
+  setSlot(p, SL_ITOP, cs)
+  if (real == 0u64) { return newEmpty(p, depth) }
+  if (real == 1u64) {
+    if (depth > hDepth(p, last)) { hSetDepth(p, last, depth) }
+    return last
+  }
+  val first = slot(p, SL_NLIST)
+  var mn = 0u64
+  var mx = 0u64
+  var count = 0u64
+  for (i in cs until top) {
+    val n = rd32(p, S_ISTK +% i *% 4u64)
+    val k = hKind(p, n)
+    if (k == H_CAT && isCharLit(p, n)) {
+      // a multi-byte character's bytes are spliced in (Hir::concat merges literals): a
+      // string of characters stays one run of literal bytes
+      val m = hB(p, n)
+      var j = 0u64
+      while (j < m && j < MAX_HIR) decreases (MAX_HIR - j) {
+        if (!listPush(p, hChild(p, n, j))) { return rxErr(E_TOO_BIG) }
+        count = count +% 1u64
+        j = j + 1u64
+      }
+      mn = lenAddMin(mn, hMin(p, n))
+      mx = lenAddMax(mx, hMax(p, n))
+    } else if (k != H_FLAGS && k != H_EMPTY) {
+      if (!listPush(p, n)) { return rxErr(E_TOO_BIG) }
+      count = count +% 1u64
+      mn = lenAddMin(mn, hMin(p, n))
+      mx = lenAddMax(mx, hMax(p, n))
+    }
+  }
+  val n = newNode(p, H_CAT, false, first, count, 0u64, mn, mx, depth)
+  if (!isErr(n)) { hSetAnch(p, n, catAnch(p, n)) }
+  n
+}
+
+// Is n the bytes of one scalar value (bytesNode: a concatenation of 2 to 4 literal bytes)?
+fun isCharLit(p: &Bytes, n: U64): Bool {
+  val m = hB(p, n)
+  if (hKind(p, n) != H_CAT || m < 2u64 || m > 4u64) { return false }
+  var all = true
+  for (j in 0u64 until 4u64) { if (j < m && hKind(p, hChild(p, n, j)) != H_LIT) { all = false } }
+  all
+}
+
+// look_set_prefix / suffix of a concatenation, for \A and \z: the union over the leading
+// (trailing) items up to and including the first one that can consume a byte.
+fun catAnch(p: &Bytes, n: U64): U64 {
+  val cnt = hB(p, n)
+  var pre = 0u64
+  var i = 0u64
+  while (i < cnt) decreases (cnt - i) {
+    val c = hChild(p, n, i)
+    pre = pre | (hAnch(p, c) & 1u64)
+    i = i + 1u64
+    if (hMax(p, c) != 0u64) { i = cnt }
+  }
+  var suf = 0u64
+  var j = cnt
+  while (j > 0u64) decreases (j) {
+    j = j - 1u64
+    val c = hChild(p, n, j)
+    suf = suf | (hAnch(p, c) & 2u64)
+    if (hMax(p, c) != 0u64) { j = 0u64 }
+  }
+  pre | suf
+}
+
+// The branches of the current alternation (two or more) as one node; Properties::union:
+// a branch that never matches makes both lengths None.
+fun finishAlt(p: &mut Bytes): U64 {
+  val bs = slot(p, SL_BSTART)
+  val top = slot(p, SL_BTOP)
+  if (bs > top || top - bs < 2u64) { return rxErr(E_PROGRAM) }
+  val first = slot(p, SL_NLIST)
+  var maxd = 0u64
+  var mn = NONE32
+  var mx = 0u64
+  var poisonMin = false
+  var poisonMax = false
+  for (i in bs until top) {
+    val n = rd32(p, S_BSTK +% i *% 4u64)
+    if (!listPush(p, n)) { return rxErr(E_TOO_BIG) }
+    val d = hDepth(p, n)
+    if (d > maxd) { maxd = d }
+    val a = hMin(p, n)
+    val b = hMax(p, n)
+    if (a == NONE32) { poisonMin = true } else if (a < mn) { mn = a }
+    if (b == NONE32) { poisonMax = true } else if (b > mx) { mx = b }
+  }
+  setSlot(p, SL_BTOP, bs)
+  val n = newNode(p, H_ALT, false, first, top - bs, 0u64,
+    if (poisonMin) { NONE32 } else { mn }, if (poisonMax) { NONE32 } else { mx }, maxd +% 1u64)
+  if (isErr(n)) { return n }
+  // the intersection over the branches
+  var a = 3u64
+  for (i in 0u64 until top - bs) { a = a & hAnch(p, hChild(p, n, i)) }
+  hSetAnch(p, n, a)
+  n
+}
+
+// ---------------------------------------------------------------- atoms
+
+// A cached class node bitmap (slots SL_DOT, SL_PERL hold index + 1)
+fun cachedBitmap(p: &mut Bytes, sl: U64, perl: U64): U64 {
+  val have = slot(p, sl)
+  if (have != 0u64) { return have - 1u64 }
+  val bm = newBitmap(p)
+  if (isErr(bm)) { return bm }
+  if (perl == 6u64) { bmAddRange(p, bmAt(bm), 0u64, 255u64); bmApply(p, bmAt(bm), bmAt(bm), 0u64) }
+  if (perl < 6u64) { bmAddPerl(p, bmAt(bm), perl) }
+  setSlot(p, sl, bm +% 1u64)
+  bm
+}
+
+// `.`: any byte but \n, or any byte with (?s); with Unicode, any scalar value but \n, or any
+fun dotNode(p: &mut Bytes): U64 {
+  val s = (flags(p) & FL_S) != 0u64
+  if (isUni(p)) { return cachedUClass(p, if (s) { 7u64 } else { 6u64 }) }
+  if (isUtf8Mode(p)) { return rxErr(E_INVALID_UTF8) }
+  val sl = if (s) { SL_DOT + 1u64 } else { SL_DOT }
+  val bm = cachedBitmap(p, sl, 6u64)
+  if (isErr(bm)) { return bm }
+  if (!s) { wr64(p, bmAt(bm), rd64(p, bmAt(bm)) & ~(1u64 << CH_NL)) }
+  newClass(p, bm, 0u64)
+}
+
+fun perlNode(p: &mut Bytes, perl: U64): U64 {
+  if (isUni(p)) { return cachedUClass(p, perl & 7u64) }
+  // a negated ASCII class matches bytes past ASCII (hir_perl_byte_class)
+  if ((perl & 1u64) != 0u64 && isUtf8Mode(p)) { return rxErr(E_INVALID_UTF8) }
+  val bm = cachedBitmap(p, SL_PERL + (perl & 7u64), perl)
+  if (isErr(bm)) { return bm }
+  newClass(p, bm, 0u64)
+}
+
+// One literal byte; under (?i) an ASCII letter is the class of both cases.
+fun litNode(p: &mut Bytes, c: U64): U64 {
+  if ((flags(p) & FL_I) == 0u64 || !isAsciiLetter(c)) { return newLit(p, c) }
+  val lower = c | 32u64
+  val have = rd32(p, S_MISC +% lower *% 4u64)
+  if (have != 0u64) { return newClass(p, have - 1u64, 0u64) }
+  val bm = newBitmap(p)
+  if (isErr(bm)) { return bm }
+  bmAdd(p, bmAt(bm), lower)
+  bmAdd(p, bmAt(bm), lower - 32u64)
+  wr32(p, S_MISC +% lower *% 4u64, bm +% 1u64)
+  newClass(p, bm, 0u64)
+}
+
+// A code point >= 0x80 as its UTF-8 bytes (Unicode mode off: no case folding).
+fun codepointNode(p: &mut Bytes, cp: U64): U64 {
+  var b = [0u64, 0u64, 0u64, 0u64]
+  var n = 0u64
+  if (cp < 0x800u64) { b[0] = 0xC0u64 | (cp >> 6); b[1] = 0x80u64 | (cp & 63u64); n = 2u64 }
+  else if (cp < 0x10000u64) {
+    b[0] = 0xE0u64 | (cp >> 12); b[1] = 0x80u64 | ((cp >> 6) & 63u64); b[2] = 0x80u64 | (cp & 63u64); n = 3u64
+  } else {
+    b[0] = 0xF0u64 | ((cp >> 18) & 7u64); b[1] = 0x80u64 | ((cp >> 12) & 63u64)
+    b[2] = 0x80u64 | ((cp >> 6) & 63u64); b[3] = 0x80u64 | (cp & 63u64); n = 4u64
+  }
+  bytesNode(p, b, n)
+}
+
+// The literal of bytes b[0..n), n in 2..4, as a concatenation (depth 0: one AST literal)
+fun bytesNode(p: &mut Bytes, b: &Array<U64, 4>, n: U64): U64 {
+  val first = slot(p, SL_NLIST)
+  for (i in 0u64 until 4u64) {
+    if (i < n) {
+      val l = newLit(p, b[i])
+      if (isErr(l)) { return l }
+      if (!listPush(p, l)) { return rxErr(E_TOO_BIG) }
+    }
+  }
+  newNode(p, H_CAT, false, first, n, 0u64, n, n, 0u64)
+}
+
+// A hexadecimal escape, the cursor on its x, u or U: ESC_BYTE below 0x80, ESC_HEXBYTE for
+// \xHH above (ast::Literal::byte), ESC_CP for the other forms.
+fun parseHex(p: &mut Bytes, pat: &Bytes): U64 {
+  val kind = at(pat, pos(p))
+  val digits = if (kind == 120u64) { 2u64 } else if (kind == 117u64) { 4u64 } else { 8u64 }
+  if (!bumpSpace(p, pat)) { return rxErr(E_HEX) }
+  var v = 0u64
+  var over = false
+  if (at(pat, pos(p)) == CH_LBRACE) {
+    var n = 0u64
+    var fuel = pat.len
+    while (fuel > 0u64) decreases (fuel) {
+      fuel = fuel - 1u64
+      if (!bumpSpace(p, pat) || at(pat, pos(p)) == CH_RBRACE) { break }
+      val h = hexVal(at(pat, pos(p)))
+      if (h >= 16u64) { return rxErr(E_HEX) }
+      if (v > 0xFFFFFFFu64) { over = true } else { v = v *% 16u64 +% h }
+      n = n +% 1u64
+    }
+    if (pos(p) >= pat.len) { return rxErr(E_HEX) }
+    bumpSpace(p, pat)
+    if (n == 0u64 || over || v > 0x10FFFFu64 || (v >= 0xD800u64 && v <= 0xDFFFu64)) { return rxErr(E_HEX) }
+    return if (v < 0x80u64) { esc(ESC_BYTE, v) } else { esc(ESC_CP, v) }
+  }
+  for (i in 0u64 until 8u64) {
+    if (i < digits) {
+      if (i > 0u64 && !bumpSpace(p, pat)) { return rxErr(E_HEX) }
+      val h = hexVal(at(pat, pos(p)))
+      if (h >= 16u64) { return rxErr(E_HEX) }
+      v = (v & 0xFFFFFFFu64) *% 16u64 +% h
+    }
+  }
+  bumpSpace(p, pat)
+  if (v > 0x10FFFFu64 || (v >= 0xD800u64 && v <= 0xDFFFu64)) { return rxErr(E_HEX) }
+  if (v < 0x80u64) { esc(ESC_BYTE, v) } else if (digits == 2u64) { esc(ESC_HEXBYTE, v) } else { esc(ESC_CP, v) }
+}
+
+// After `\b` with the cursor on `{`: \b{start}, \b{end}, \b{start-half}, \b{end-half};
+// a `{` not followed by a letter or `-` is left to the counted repetition parser.
+fun parseSpecialWord(p: &mut Bytes, pat: &Bytes): U64 {
+  val brace = pos(p)
+  if (!bumpSpace(p, pat)) { return rxErr(E_WORD_BOUNDARY) }
+  val c0 = at(pat, pos(p))
+  if (!isAsciiLetter(c0) && c0 != CH_MINUS) {
+    setPos(p, brace)
+    return esc(ESC_LOOK, LK_WORD)
+  }
+  // the name, up to 10 characters kept (longer names are not recognized)
+  var name = [0u64; 10]
+  var n = 0u64
+  var fuel = pat.len
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val c = at(pat, pos(p))
+    if (!isAsciiLetter(c) && c != CH_MINUS) { break }
+    if (n < 10u64) { name[n] = c }
+    n = n +% 1u64
+    bumpSpace(p, pat)
+  }
+  if (at(pat, pos(p)) != CH_RBRACE) { return rxErr(E_WORD_BOUNDARY) }
+  bump(p, pat)
+  // start: 115 116 97 114 116, end: 101 110 100, -half: 45 104 97 108 102
+  val isStart = n >= 5u64 && name[0] == 115u64 && name[1] == 116u64 && name[2] == 97u64 && name[3] == 114u64 && name[4] == 116u64
+  val isEnd = n >= 3u64 && name[0] == 101u64 && name[1] == 110u64 && name[2] == 100u64
+  val base = if (isStart) { 5u64 } else if (isEnd) { 3u64 } else { 0u64 }
+  if (base == 0u64) { return rxErr(E_WORD_BOUNDARY) }
+  if (n == base) { return esc(ESC_LOOK, if (isStart) { LK_WSTART } else { LK_WEND }) }
+  if (n == base + 5u64 && name[base] == 45u64 && name[base + 1u64] == 104u64 && name[base + 2u64] == 97u64 &&
+      name[base + 3u64] == 108u64 && name[base + 4u64] == 102u64) {
+    return esc(ESC_LOOK, if (isStart) { LK_WSTART_HALF } else { LK_WEND_HALF })
+  }
+  rxErr(E_WORD_BOUNDARY)
+}
+
+// regex-syntax's is_meta_character and is_escapeable_character (ASCII only)
+fun isMeta(c: U64): Bool =
+  c == CH_BSLASH || c == CH_DOT || c == CH_PLUS || c == CH_STAR || c == CH_QUEST || c == CH_LPAREN ||
+  c == CH_RPAREN || c == CH_PIPE || c == CH_LBRACK || c == CH_RBRACK || c == CH_LBRACE || c == CH_RBRACE ||
+  c == CH_CARET || c == CH_DOLLAR || c == CH_HASH || c == CH_AMP || c == CH_MINUS || c == CH_TILDE
+fun isEscapable(c: U64): Bool =
+  isMeta(c) || (c < 128u64 && !isDigit(c) && !isAsciiLetter(c) && c != CH_LT && c != CH_GT)
+
+// An escape, the cursor on its backslash (parse_escape).
+fun parseEscape(p: &mut Bytes, pat: &Bytes): U64 {
+  if (!bump(p, pat)) { return rxErr(E_BAD_ESCAPE) }
+  val c = at(pat, pos(p))
+  if (isDigit(c)) {
+    if (!isPcre(p)) { return rxErr(E_BACKREF) }
+    return pcreBackrefNumber(p, pat)
+  }
+  if (isPcre(p) && (c == 103u64 || c == 107u64)) { return pcreBackrefNamed(p, pat, c) }
+  if (isPcre(p) && c == 75u64) {
+    bump(p, pat)
+    return esc(ESC_PCRE, ESC_KEEP)
+  }
+  if (c == 120u64 || c == 117u64 || c == 85u64) { return parseHex(p, pat) }
+  if (c == 112u64 || c == 80u64) { return parseUnicodeClass(p, pat) }
+  val perl = if (c == 100u64) { 0u64 } else if (c == 68u64) { 1u64 } else if (c == 115u64) { 2u64 }
+    else if (c == 83u64) { 3u64 } else if (c == 119u64) { 4u64 } else if (c == 87u64) { 5u64 } else { 6u64 }
+  bump(p, pat)
+  if (perl < 6u64) { return esc(ESC_PERL, perl) }
+  if (isEscapable(c)) { return esc(ESC_BYTE, c) }
+  if (c == 97u64) { return esc(ESC_BYTE, 7u64) }
+  if (c == 102u64) { return esc(ESC_BYTE, 12u64) }
+  if (c == 116u64) { return esc(ESC_BYTE, 9u64) }
+  if (c == 110u64) { return esc(ESC_BYTE, 10u64) }
+  if (c == 114u64) { return esc(ESC_BYTE, 13u64) }
+  if (c == 118u64) { return esc(ESC_BYTE, 11u64) }
+  if (c == 65u64) { return esc(ESC_LOOK, LK_START) }
+  if (c == 122u64) { return esc(ESC_LOOK, LK_END) }
+  if (c == 66u64) { return esc(ESC_LOOK, LK_NWORD) }
+  if (c == CH_LT) { return esc(ESC_LOOK, LK_WSTART) }
+  if (c == CH_GT) { return esc(ESC_LOOK, LK_WEND) }
+  if (c == 98u64) {
+    if (at(pat, pos(p)) == CH_LBRACE) { return parseSpecialWord(p, pat) }
+    return esc(ESC_LOOK, LK_WORD)
+  }
+  rxErr(E_BAD_ESCAPE)
+}
+
+// A primitive outside a class: an escape, `.`, `^`, `$` or a literal character.
+fun parsePrimitive(p: &mut Bytes, pat: &Bytes): U64 {
+  val ps = pos(p)
+  val c = at(pat, ps)
+  if (c == CH_BSLASH) {
+    val e = parseEscape(p, pat)
+    if (isErr(e)) { return e }
+    val k = escKind(e)
+    val v = escVal(e)
+    if (k == ESC_BYTE) { return charNode(p, v) }
+    if (k == ESC_HEXBYTE) {
+      // ast_literal_to_scalar: a byte without Unicode (an error in UTF-8 mode)
+      if (isUni(p)) { return charNode(p, v) }
+      if (isUtf8Mode(p)) { return rxErr(E_INVALID_UTF8) }
+      return newLit(p, v)
+    }
+    if (k == ESC_CP) { return charNode(p, v) }
+    if (k == ESC_PERL) { return perlNode(p, v) }
+    if (k == ESC_UCLASS) { return ucNode(p, v, 0u64) }
+    if (k == ESC_PCRE) { return pcreEscNode(p, v) }
+    return newLook(p, uniLook(p, v))
+  }
+  if (c == CH_DOT) { setPos(p, ps +% 1u64); return dotNode(p) }
+  if (c == CH_CARET) {
+    setPos(p, ps +% 1u64)
+    return newLook(p, if ((flags(p) & FL_M) != 0u64) { LK_START_LF } else { LK_START })
+  }
+  if (c == CH_DOLLAR) {
+    setPos(p, ps +% 1u64)
+    return newLook(p, if ((flags(p) & FL_M) != 0u64) { LK_END_LF } else { LK_END })
+  }
+  if (c < 0x80u64) { setPos(p, ps +% 1u64); return charNode(p, c) }
+  // a multi-byte character (the pattern is valid UTF-8): one literal of its bytes, or its
+  // case equivalents under (?i) in Unicode mode
+  val (cp, n) = cpAt(pat, ps)
+  setPos(p, ps +% n)
+  charNode(p, cp)
+}
+
+// \b and the other word boundaries are Unicode ones in Unicode mode.
+fun uniLook(p: &Bytes, k: U64): U64 =
+  if (isUni(p) && k >= LK_WORD && k <= LK_WEND_HALF) { k + UNICODE_LOOK_SHIFT } else { k }
+
+// ---------------------------------------------------------------- repetition
+
+// Takes the last item of the current concatenation for a repetition operator.
+fun popRepeatable(p: &mut Bytes): U64 {
+  val cs = slot(p, SL_CSTART)
+  val top = slot(p, SL_ITOP)
+  if (top <= cs) { return rxErr(E_REPEAT_MISSING) }
+  val n = rd32(p, S_ISTK +% (top - 1u64) *% 4u64)
+  if (hKind(p, n) == H_FLAGS) { return rxErr(E_REPEAT_MISSING) }
+  setSlot(p, SL_ITOP, top - 1u64)
+  n
+}
+
+fun repeatOf(p: &mut Bytes, item: U64, mn: U64, mx: U64, greedy0: Bool): U64 {
+  val greedy = if ((flags(p) & FL_U) != 0u64) { !greedy0 } else { greedy0 }
+  val r = newRep(p, item, mn, mx, greedy, hDepth(p, item) +% 1u64)
+  if (isErr(r)) { return r }
+  pushItem(p, r)
+}
+
+// PCRE syntax: a `+` after a repetition makes it possessive, (?>x*) for x*+. The item on top
+// of the concatenation (the repetition just pushed) is wrapped.
+fun possessive(p: &mut Bytes, pat: &Bytes): U64 {
+  if (!isPcre(p) || at(pat, pos(p)) != CH_PLUS) { return 0u64 }
+  bump(p, pat)
+  val top = slot(p, SL_ITOP)
+  if (top <= slot(p, SL_CSTART)) { return rxErr(E_PROGRAM) }
+  val r = rd32(p, S_ISTK +% (top - 1u64) *% 4u64)
+  val a = newAtomic(p, r)
+  if (isErr(a)) { return a }
+  wr32(p, S_ISTK +% (top - 1u64) *% 4u64, a)
+  0u64
+}
+
+// `?`, `*`, `+` (cursor on the operator), and their lazy forms
+fun repeatUncounted(p: &mut Bytes, pat: &Bytes, mn: U64, mx: U64): U64 {
+  val item = popRepeatable(p)
+  if (isErr(item)) { return item }
+  var greedy = true
+  if (bump(p, pat) && at(pat, pos(p)) == CH_QUEST) {
+    greedy = false
+    bump(p, pat)
+  }
+  val r = repeatOf(p, item, mn, mx, greedy)
+  if (isErr(r) || !greedy) { return r }
+  possessive(p, pat)
+}
+
+// parse_decimal: a count (whitespace around it skipped even outside x mode)
+fun parseDecimal(p: &mut Bytes, pat: &Bytes): U64 {
+  var fuel = pat.len
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (pos(p) >= pat.len || spaceLen(pat, pos(p)) == 0u64) { break }
+    bump(p, pat)
+  }
+  var v = 0u64
+  var n = 0u64
+  var over = false
+  fuel = pat.len
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val c = at(pat, pos(p))
+    if (!isDigit(c)) { break }
+    if (v > 0xFFFFFFFFu64) { over = true } else { v = v *% 10u64 +% (c -% 48u64) }
+    n = n +% 1u64
+    bumpSpace(p, pat)
+  }
+  fuel = pat.len
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (pos(p) >= pat.len || spaceLen(pat, pos(p)) == 0u64) { break }
+    bumpSpace(p, pat)
+  }
+  if (n == 0u64) { return rxErr(E_DEC_EMPTY) }
+  if (over || v > 0xFFFFFFFFu64) { return rxErr(E_REPEAT_DECIMAL) }
+  v
+}
+
+// `{m}`, `{m,}`, `{m,n}` (cursor on `{`), greedy or lazy
+fun repeatCounted(p: &mut Bytes, pat: &Bytes): U64 {
+  val item = popRepeatable(p)
+  if (isErr(item)) { return item }
+  if (!bumpSpace(p, pat)) { return rxErr(E_REPEAT_UNCLOSED) }
+  val lo = parseDecimal(p, pat)
+  if (pos(p) >= pat.len) { return rxErr(E_REPEAT_UNCLOSED) }
+  var mn = 0u64
+  var mx = 0u64
+  var unbounded = false
+  if (at(pat, pos(p)) == CH_COMMA) {
+    if (!bumpSpace(p, pat)) { return rxErr(E_REPEAT_UNCLOSED) }
+    if (at(pat, pos(p)) != CH_RBRACE) {
+      if (isErr(lo)) { return lo }
+      val hi = parseDecimal(p, pat)
+      if (isErr(hi)) { return hi }
+      mn = lo
+      mx = hi
+    } else {
+      if (isErr(lo)) { return lo }
+      mn = lo
+      unbounded = true
+    }
+  } else {
+    if (isErr(lo)) { return lo }
+    mn = lo
+    mx = lo
+  }
+  if (at(pat, pos(p)) != CH_RBRACE) { return rxErr(E_REPEAT_UNCLOSED) }
+  var greedy = true
+  if (bumpSpace(p, pat) && at(pat, pos(p)) == CH_QUEST) {
+    greedy = false
+    bump(p, pat)
+  }
+  if (!unbounded && mn > mx) { return rxErr(E_REPEAT_RANGE) }
+  // Hir::repetition's clamp of a child that matches only the empty string first (so
+  // `(?:){0,4294967295}` stays valid); other counts of u32::MAX (NONE32 marks "no upper
+  // bound" in the tree) cannot compile, here as in Rust
+  // (not once the pattern has PCRE constructs: see newRep)
+  if (hMax(p, item) == 0u64 && (slot(p, SL_PCRE) == 0u64 || slot(p, SL_NPCRE) == 0u64)) {
+    if (mn > 1u64) { mn = 1u64 }
+    if (unbounded || mx > 1u64) { mx = 1u64; unbounded = false }
+  }
+  if (mn >= NONE32 || (!unbounded && mx >= NONE32)) { return rxErr(E_TOO_BIG) }
+  val r = repeatOf(p, item, mn, if (unbounded) { NONE32 } else { mx }, greedy)
+  if (isErr(r) || !greedy) { return r }
+  possessive(p, pat)
+}
+
+// ---------------------------------------------------------------- groups
+
+inline fun gAt(g: U64): U64 = S_GSTK +% (g & 255u64) *% 32u64
+
+fun isCaptureChar(c: U64, first: Bool): Bool =
+  if (first) { c == CH_UNDER || isAsciiLetter(c) }
+  else { c == CH_UNDER || c == CH_DOT || c == CH_LBRACK || c == CH_RBRACK || isAsciiLetter(c) || isDigit(c) }
+
+// A group name after `(?P<` or `(?<`, up to and past `>`; distinct from the earlier ones.
+fun parseCaptureName(p: &mut Bytes, pat: &Bytes): U64 {
+  if (pos(p) >= pat.len) { return rxErr(E_GROUP_NAME) }
+  val start = pos(p)
+  var fuel = pat.len
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val c = at(pat, pos(p))
+    if (c == CH_GT) { break }
+    val (cp, cn) = cpAt(pat, pos(p))
+    if (!isCaptureCp(cp, pos(p) == start)) { return rxErr(E_GROUP_NAME) }
+    if (!bump(p, pat)) { break }
+  }
+  val end = pos(p)
+  if (end >= pat.len) { return rxErr(E_GROUP_NAME) }
+  bump(p, pat)
+  if (end <= start) { return rxErr(E_GROUP_NAME) }
+  val len = end - start
+  val nn = slot(p, SL_NNAMES)
+  for (k in 0u64 until nn) {
+    val o = rd32(p, S_NAMES +% k *% 8u64)
+    val l = rd32(p, S_NAMES +% k *% 8u64 +% 4u64) & 0xFFFFu64
+    if (l == len) {
+      var same = true
+      for (j in 0u64 until len) { if (at(pat, o +% j) != at(pat, start +% j)) { same = false } }
+      if (same) { return rxErr(E_GROUP_NAME) }
+    }
+  }
+  if (nn >= MAX_GROUPS) { return rxErr(E_GROUPS) }
+  wr32(p, S_NAMES +% nn *% 8u64, start)
+  // (the length, below MAX_PATTERN, and the group's index above it: PCRE's named
+  // back-references)
+  wr32(p, S_NAMES +% nn *% 8u64 +% 4u64, (len & 0xFFFFu64) | (slot(p, SL_NCAP) << 16))
+  setSlot(p, SL_NNAMES, nn + 1u64)
+  0u64
+}
+
+// Flags up to `:` or `)` (the cursor on the first): on | off << 8 | (items present) << 16
+fun parseFlags(p: &mut Bytes, pat: &Bytes): U64 {
+  var on = 0u64
+  var off = 0u64
+  var seen = 0u64          // FL_* bits (32 is u), 64 for R, 128 for the negation
+  var negated = false
+  var lastNeg = false
+  var items = false
+  var fuel = pat.len
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val c = at(pat, pos(p))
+    if (c == CH_COLON || c == CH_RPAREN) { break }
+    items = true
+    if (c == CH_MINUS) {
+      if ((seen & 128u64) != 0u64) { return rxErr(E_FLAG) }
+      seen = seen | 128u64
+      negated = true
+      lastNeg = true
+    } else {
+      lastNeg = false
+      val bit = if (c == 105u64) { FL_I } else if (c == 109u64) { FL_M } else if (c == 115u64) { FL_S }
+        else if (c == 85u64) { FL_U } else if (c == 120u64) { FL_X } else if (c == 117u64) { FL_UNI }
+        else if (c == 82u64) { 64u64 } else { 0u64 }
+      if (bit == 0u64) { return rxErr(E_FLAG) }
+      if ((seen & bit) != 0u64) { return rxErr(E_FLAG) }
+      seen = seen | bit
+      if (bit == 64u64) {
+        // CRLF mode: off already; turning it on is not supported
+        if (!negated) { return rxErr(E_UNSUPPORTED) }
+      } else if (negated) { off = off | bit } else { on = on | bit }
+    }
+    if (!bump(p, pat)) { return rxErr(E_FLAG) }
+  }
+  if (lastNeg) { return rxErr(E_FLAG) }
+  on | (off << 8) | (if (items) { 1u64 << 16 } else { 0u64 })
+}
+
+fun pushGroup(p: &mut Bytes, capIndex: U64, newFlags: U64): U64 {
+  val g = slot(p, SL_GTOP)
+  if (g >= NEST_LIMIT) { return rxErr(E_NEST) }
+  wr32(p, gAt(g), slot(p, SL_CSTART))
+  wr32(p, gAt(g) +% 4u64, slot(p, SL_BSTART))
+  wr32(p, gAt(g) +% 8u64, flags(p))
+  wr32(p, gAt(g) +% 12u64, capIndex)
+  wr32(p, gAt(g) +% 16u64, 0u64)
+  setSlot(p, SL_GTOP, g + 1u64)
+  setSlot(p, SL_CSTART, slot(p, SL_ITOP))
+  setSlot(p, SL_BSTART, slot(p, SL_BTOP))
+  setSlot(p, SL_FLAGS, newFlags & FL_ALL)
+  0u64
+}
+
+fun nextCapture(p: &mut Bytes): U64 {
+  val n = slot(p, SL_NCAP) +% 1u64
+  if (n >= MAX_GROUPS) { return rxErr(E_GROUPS) }
+  setSlot(p, SL_NCAP, n)
+  n
+}
+
+// `(` (parse_group and push_group)
+fun openGroup(p: &mut Bytes, pat: &Bytes): U64 {
+  bump(p, pat)
+  skipSpace(p, pat)
+  val ps = pos(p)
+  if (startsWith(pat, ps, CH_QUEST, CH_EQ, EOF) || startsWith(pat, ps, CH_QUEST, CH_BANG, EOF) ||
+      startsWith(pat, ps, CH_QUEST, CH_LT, CH_EQ) || startsWith(pat, ps, CH_QUEST, CH_LT, CH_BANG) ||
+      startsWith(pat, ps, CH_QUEST, CH_GT, EOF)) {
+    if (!isPcre(p)) { return rxErr(E_LOOKAROUND) }
+    return pcreOpenGroup(p, pat, ps)
+  }
+  val named3 = startsWith(pat, ps, CH_QUEST, 80u64, CH_LT)
+  val named2 = startsWith(pat, ps, CH_QUEST, CH_LT, EOF)
+  if (named3 || named2) {
+    setPos(p, ps +% if (named3) { 3u64 } else { 2u64 })
+    val idx = nextCapture(p)
+    if (isErr(idx)) { return idx }
+    val r = parseCaptureName(p, pat)
+    if (isErr(r)) { return r }
+    return pushGroup(p, idx, flags(p))
+  }
+  if (at(pat, ps) == CH_QUEST) {
+    setPos(p, ps +% 1u64)
+    if (pos(p) >= pat.len) { return rxErr(E_UNCLOSED_GROUP) }
+    val f = parseFlags(p, pat)
+    if (isErr(f)) { return f }
+    val on = f & 255u64
+    val off = (f >> 8) & 255u64
+    val newFlags = (flags(p) | on) & ~off
+    val end = at(pat, pos(p))
+    bump(p, pat)
+    if (end == CH_RPAREN) {
+      if ((f >> 16) == 0u64) { return rxErr(E_REPEAT_MISSING) }
+      setSlot(p, SL_FLAGS, newFlags & FL_ALL)
+      val m = newNode(p, H_FLAGS, false, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+      if (isErr(m)) { return m }
+      return pushItem(p, m)
+    }
+    return pushGroup(p, 0u64, newFlags)
+  }
+  val idx = nextCapture(p)
+  if (isErr(idx)) { return idx }
+  pushGroup(p, idx, flags(p))
+}
+
+// `)` (pop_group)
+fun closeGroup(p: &mut Bytes, pat: &Bytes): U64 {
+  val g = slot(p, SL_GTOP)
+  if (g == 0u64) { return rxErr(E_UNOPENED_GROUP) }
+  var body = finishConcat(p)
+  if (isErr(body)) { return body }
+  val topAlt = slot(p, SL_BTOP) > slot(p, SL_BSTART)
+  if (topAlt) {
+    val r = pushBranch(p, body)
+    if (isErr(r)) { return r }
+    body = finishAlt(p)
+    if (isErr(body)) { return body }
+  }
+  val f = gAt(g - 1u64)
+  setSlot(p, SL_CSTART, rd32(p, f))
+  setSlot(p, SL_BSTART, rd32(p, f +% 4u64))
+  setSlot(p, SL_FLAGS, rd32(p, f +% 8u64))
+  val cap = rd32(p, f +% 12u64)
+  val special = rd32(p, f +% 16u64)
+  setSlot(p, SL_GTOP, g - 1u64)
+  bump(p, pat)
+  if (special != 0u64) {
+    val n = pcreCloseGroup(p, special, body, topAlt)
+    if (isErr(n)) { return n }
+    return pushItem(p, n)
+  }
+  if (cap == 0u64) {
+    hSetDepth(p, body, hDepth(p, body) +% 1u64)
+    return pushItem(p, body)
+  }
+  val n = newCap(p, cap, body)
+  if (isErr(n)) { return n }
+  pushItem(p, n)
+}
+
+// ---------------------------------------------------------------- classes
+
+// An open class (S_CSTK, 96 bytes): +0 the set of the current operand, +32 the left side
+// of a pending operator, +64 that operator (0 none, 1 &&, 2 --, 3 ~~), +68 negated,
+// +72 items in the operand, +76 their deepest AST depth, +80 the left side's depth.
+// In Unicode mode (a whole bracketed class is in one mode: flags cannot change inside it)
+// +0 and +4 instead locate the left side and the operand in the range-set arena
+// (syntax_uni.clvr).
+inline fun cAt(c: U64): U64 = S_CSTK +% (c & 255u64) *% 96u64
+
+fun classAddByte(p: &mut Bytes, c: U64, b: U64): U64 {
+  if (isUni(p)) { return if (uClassAdd(p, c, b, b)) { 0u64 } else { rxErr(E_TOO_BIG) } }
+  bmAdd(p, cAt(c), b)
+  wr32(p, cAt(c) +% 72u64, rd32(p, cAt(c) +% 72u64) +% 1u64)
+  0u64
+}
+
+// parse_set_class_open: the cursor on `[`
+fun classOpen(p: &mut Bytes, pat: &Bytes): U64 {
+  val c = slot(p, SL_CTOP)
+  if (c >= NEST_LIMIT) { return rxErr(E_NEST) }
+  if (!bumpSpace(p, pat)) { return rxErr(E_UNCLOSED_CLASS) }
+  var neg = 0u64
+  if (at(pat, pos(p)) == CH_CARET) {
+    neg = 1u64
+    if (!bumpSpace(p, pat)) { return rxErr(E_UNCLOSED_CLASS) }
+  }
+  bmClear(p, cAt(c))
+  bmClear(p, cAt(c) +% 32u64)
+  if (isUni(p)) { uClassOpen(p, c) }
+  wr32(p, cAt(c) +% 64u64, 0u64)
+  wr32(p, cAt(c) +% 68u64, neg)
+  wr32(p, cAt(c) +% 72u64, 0u64)
+  wr32(p, cAt(c) +% 76u64, 0u64)
+  wr32(p, cAt(c) +% 80u64, 0u64)
+  setSlot(p, SL_CTOP, c + 1u64)
+  var fuel = pat.len
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (at(pat, pos(p)) != CH_MINUS) { break }
+    val r = classAddByte(p, c, CH_MINUS)
+    if (isErr(r)) { return r }
+    if (!bumpSpace(p, pat)) { return rxErr(E_UNCLOSED_CLASS) }
+  }
+  if (rd32(p, cAt(c) +% 72u64) == 0u64 && at(pat, pos(p)) == CH_RBRACK) {
+    val r = classAddByte(p, c, CH_RBRACK)
+    if (isErr(r)) { return r }
+    if (!bumpSpace(p, pat)) { return rxErr(E_UNCLOSED_CLASS) }
+  }
+  0u64
+}
+
+inline fun unionDepth(count: U64, maxd: U64): U64 =
+  if (count >= 2u64) { maxd +% 1u64 } else if (count == 1u64) { maxd } else { 0u64 }
+
+// lhs op= operand, both case folded first under (?i)
+fun classCombine(p: &mut Bytes, c: U64): U64 {
+  if (isUni(p)) { return if (uClassCombine(p, c)) { 0u64 } else { rxErr(E_TOO_BIG) } }
+  val op = rd32(p, cAt(c) +% 64u64)
+  if ((flags(p) & FL_I) != 0u64) {
+    bmFold(p, cAt(c))
+    bmFold(p, cAt(c) +% 32u64)
+  }
+  bmApply(p, cAt(c) +% 32u64, cAt(c), op)
+  0u64
+}
+
+// `&&`, `--`, `~~` at the current level
+fun classPushOp(p: &mut Bytes, kind: U64): U64 {
+  val top = slot(p, SL_CTOP)
+  if (top == 0u64) { return 0u64 }
+  val c = top - 1u64
+  val ud = unionDepth(rd32(p, cAt(c) +% 72u64), rd32(p, cAt(c) +% 76u64))
+  if (rd32(p, cAt(c) +% 64u64) != 0u64) {
+    val r = classCombine(p, c)
+    if (isErr(r)) { return r }
+    val ld = rd32(p, cAt(c) +% 80u64)
+    wr32(p, cAt(c) +% 80u64, (if (ld > ud) { ld } else { ud }) +% 1u64)
+  } else {
+    if (isUni(p)) { if (!uClassPushOp(p, c)) { return rxErr(E_TOO_BIG) } }
+    else { bmCopy(p, cAt(c) +% 32u64, cAt(c)) }
+    wr32(p, cAt(c) +% 80u64, ud)
+  }
+  wr32(p, cAt(c) +% 64u64, kind)
+  // the operand starts empty (in Unicode mode: the arena's top is just past the left side)
+  if (!isUni(p)) { bmClear(p, cAt(c)) }
+  wr32(p, cAt(c) +% 72u64, 0u64)
+  wr32(p, cAt(c) +% 76u64, 0u64)
+  0u64
+}
+
+// Does the byte set at `at` hold a byte past ASCII? (UTF-8 mode refuses such byte classes:
+// bytes_fold_and_negate)
+fun bmPastAscii(p: &Bytes, at: U64): Bool = (rd64(p, at +% 16u64) | rd64(p, at +% 24u64)) != 0u64
+
+// `]`: closes the innermost class; its set ends up in its own operand area (cAt(c)), or in
+// Unicode mode at its arena start. Returns the class's AST depth, or an error.
+fun classClose(p: &mut Bytes): U64 {
+  val top = slot(p, SL_CTOP)
+  if (top == 0u64) { return 0u64 }
+  val c = top - 1u64
+  val ud = unionDepth(rd32(p, cAt(c) +% 72u64), rd32(p, cAt(c) +% 76u64))
+  var sd = ud
+  if (isUni(p)) {
+    if (rd32(p, cAt(c) +% 64u64) != 0u64) {
+      val ld = rd32(p, cAt(c) +% 80u64)
+      sd = (if (ld > ud) { ld } else { ud }) +% 1u64
+    }
+    if (!uClassClose(p, c)) { return rxErr(E_TOO_BIG) }
+    setSlot(p, SL_CTOP, c)
+    return sd +% 1u64
+  }
+  if (rd32(p, cAt(c) +% 64u64) != 0u64) {
+    classCombine(p, c)
+    bmCopy(p, cAt(c), cAt(c) +% 32u64)
+    val ld = rd32(p, cAt(c) +% 80u64)
+    sd = (if (ld > ud) { ld } else { ud }) +% 1u64
+  }
+  if ((flags(p) & FL_I) != 0u64) { bmFold(p, cAt(c)) }
+  if (rd32(p, cAt(c) +% 68u64) != 0u64) { bmNegate(p, cAt(c)) }
+  if (isUtf8Mode(p) && bmPastAscii(p, cAt(c))) { return rxErr(E_INVALID_UTF8) }
+  setSlot(p, SL_CTOP, c)
+  sd +% 1u64
+}
+
+// One class item (parse_set_class_item): ESC_BYTE (a byte without Unicode; any scalar
+// value below 0x80), ESC_CP (a scalar value, Unicode mode), ESC_PERL, ESC_UCLASS, or an
+// error.
+fun classItem(p: &mut Bytes, pat: &Bytes): U64 {
+  val c = at(pat, pos(p))
+  if (c == CH_BSLASH) {
+    val e = parseEscape(p, pat)
+    if (isErr(e)) { return e }
+    val k = escKind(e)
+    if (k == ESC_LOOK || k == ESC_PCRE) { return rxErr(E_CLASS_ESCAPE) }
+    if (isUni(p)) {
+      if (k == ESC_HEXBYTE) { return esc(ESC_CP, escVal(e)) }
+      return e
+    }
+    // without Unicode (class_literal_byte): \\xHH is a byte (not in UTF-8 mode), other
+    // escapes of a scalar value past ASCII are errors
+    if (k == ESC_CP) { return rxErr(E_UNICODE) }
+    if (k == ESC_HEXBYTE) {
+      if (isUtf8Mode(p)) { return rxErr(E_INVALID_UTF8) }
+      return esc(ESC_BYTE, escVal(e))
+    }
+    return e
+  }
+  if (c >= 0x80u64) {
+    if (!isUni(p)) { return rxErr(E_UNICODE) }
+    val (cp, n) = cpAt(pat, pos(p))
+    bump(p, pat)
+    return esc(ESC_CP, cp)
+  }
+  bump(p, pat)
+  esc(ESC_BYTE, c)
+}
+
+inline fun isLitEsc(k: U64): Bool = k == ESC_BYTE || k == ESC_CP
+
+// parse_set_class_range
+fun classRange(p: &mut Bytes, pat: &Bytes): U64 {
+  val top = slot(p, SL_CTOP)
+  if (top == 0u64) { return rxErr(E_PROGRAM) }
+  val c = top - 1u64
+  val a = classItem(p, pat)
+  if (isErr(a)) { return a }
+  skipSpace(p, pat)
+  if (pos(p) >= pat.len) { return rxErr(E_UNCLOSED_CLASS) }
+  val nx = peekSpace(p, pat)
+  if (at(pat, pos(p)) != CH_MINUS || nx == CH_RBRACK || nx == CH_MINUS) {
+    val k = escKind(a)
+    if (k == ESC_PERL) {
+      if (isUni(p)) { if (!uClassPerl(p, c, escVal(a))) { return rxErr(E_TOO_BIG) } }
+      else {
+        if ((escVal(a) & 1u64) != 0u64 && isUtf8Mode(p)) { return rxErr(E_INVALID_UTF8) }
+        bmAddPerl(p, cAt(c), escVal(a))
+        wr32(p, cAt(c) +% 72u64, rd32(p, cAt(c) +% 72u64) +% 1u64)
+      }
+    } else if (k == ESC_UCLASS) {
+      // already at the arena's top: part of the operand now
+      wr32(p, cAt(c) +% 72u64, rd32(p, cAt(c) +% 72u64) +% 1u64)
+    } else { return classAddByte(p, c, escVal(a)) }
+    return 0u64
+  }
+  if (!bumpSpace(p, pat)) { return rxErr(E_UNCLOSED_CLASS) }
+  val b = classItem(p, pat)
+  if (isErr(b)) { return b }
+  if (!isLitEsc(escKind(a)) || !isLitEsc(escKind(b))) { return rxErr(E_CLASS_RANGE) }
+  if (escVal(a) > escVal(b)) { return rxErr(E_CLASS_RANGE) }
+  if (isUni(p)) { return if (uClassAdd(p, c, escVal(a), escVal(b))) { 0u64 } else { rxErr(E_TOO_BIG) } }
+  bmAddRange(p, cAt(c), escVal(a), escVal(b))
+  wr32(p, cAt(c) +% 72u64, rd32(p, cAt(c) +% 72u64) +% 1u64)
+  0u64
+}
+
+// maybe_parse_ascii_class: `[:name:]` or `[:^name:]` at the cursor; the kind (0..13) and
+// 16 when negated, or 255 (cursor unchanged) when it is not one.
+fun maybeAsciiClass(p: &mut Bytes, pat: &Bytes): U64 {
+  val start = pos(p)
+  if (at(pat, start +% 1u64) != CH_COLON) { return 255u64 }
+  if (start >= pat.len) { return 255u64 }
+  var i = start +% 2u64
+  var neg = 0u64
+  if (at(pat, i) == CH_CARET) { neg = 16u64; i = i +% 1u64 }
+  if (i >= pat.len) { return 255u64 }
+  val nameStart = i
+  while (i < pat.len) decreases (pat.len - i) {
+    if (pat[i].toU64() == CH_COLON) { break }
+    i = i + 1u64
+  }
+  if (i >= pat.len || at(pat, i +% 1u64) != CH_RBRACK) { return 255u64 }
+  val n = i - nameStart
+  val kind = asciiClassKind(pat, nameStart, n)
+  if (kind == 255u64) { return 255u64 }
+  setPos(p, i +% 2u64)
+  kind | neg
+}
+
+// The ASCII class names, in bmAddAscii's order
+fun asciiClassKind(pat: &Bytes, s: U64, n: U64): U64 {
+  if (n < 4u64 || n > 6u64) { return 255u64 }
+  val w0 = at(pat, s) | (at(pat, s +% 1u64) << 8) | (at(pat, s +% 2u64) << 16) | (at(pat, s +% 3u64) << 24)
+  val w1 = if (n > 4u64) { at(pat, s +% 4u64) } else { 0u64 }
+  val w2 = if (n > 5u64) { at(pat, s +% 5u64) } else { 0u64 }
+  val key = w0 | (w1 << 32) | (w2 << 40)
+  // "alnum" "alpha" "ascii" "blank" "cntrl" "digit" "graph" "lower" "print" "punct"
+  // "space" "upper" "word" "xdigit"
+  if (key == 0x6D756E6C61u64) { 0u64 } else if (key == 0x6168706C61u64) { 1u64 }
+  else if (key == 0x6969637361u64) { 2u64 } else if (key == 0x6B6E616C62u64) { 3u64 }
+  else if (key == 0x6C72746E63u64) { 4u64 } else if (key == 0x7469676964u64) { 5u64 }
+  else if (key == 0x6870617267u64) { 6u64 } else if (key == 0x7265776F6Cu64) { 7u64 }
+  else if (key == 0x746E697270u64) { 8u64 } else if (key == 0x74636E7570u64) { 9u64 }
+  else if (key == 0x6563617073u64) { 10u64 } else if (key == 0x7265707075u64) { 11u64 }
+  else if (key == 0x64726F77u64) { 12u64 }
+  else if (n == 6u64 && w0 == 0x67696478u64 && w1 == 105u64 && w2 == 116u64) { 13u64 }
+  else { 255u64 }
+}
+
+// A bracketed class, the cursor on its `[` (parse_set_class): a class (or fail) node.
+fun parseClass(p: &mut Bytes, pat: &Bytes): U64 {
+  setSlot(p, SL_CTOP, 0u64)
+  val r = classOpen(p, pat)
+  if (isErr(r)) { return r }
+  var fuel = pat.len +% 1u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    skipSpace(p, pat)
+    if (pos(p) >= pat.len) { return rxErr(E_UNCLOSED_CLASS) }
+    val ch = at(pat, pos(p))
+    val nx = at(pat, pos(p) +% 1u64)
+    val top = slot(p, SL_CTOP)
+    if (top == 0u64) { return rxErr(E_PROGRAM) }
+    val c = top - 1u64
+    if (ch == CH_LBRACK) {
+      val a = maybeAsciiClass(p, pat)
+      if (a != 255u64) {
+        if (isUni(p)) { if (!uClassAscii(p, c, a)) { return rxErr(E_TOO_BIG) } }
+        else {
+          // [:name:] folded then negated, or-ed into the operand (cAt(top) as a temporary)
+          val tmp = cAt(top)
+          bmClear(p, tmp)
+          bmAddAscii(p, tmp, a & 15u64)
+          if ((flags(p) & FL_I) != 0u64) { bmFold(p, tmp) }
+          if ((a & 16u64) != 0u64) { bmNegate(p, tmp) }
+          if (isUtf8Mode(p) && bmPastAscii(p, tmp)) { return rxErr(E_INVALID_UTF8) }
+          bmApply(p, cAt(c), tmp, 0u64)
+          wr32(p, cAt(c) +% 72u64, rd32(p, cAt(c) +% 72u64) +% 1u64)
+        }
+      } else {
+        val o = classOpen(p, pat)
+        if (isErr(o)) { return o }
+      }
+    } else if (ch == CH_RBRACK) {
+      bump(p, pat)
+      val d = classClose(p)
+      if (isErr(d)) { return d }
+      if (c == 0u64) {
+        if (isUni(p)) { return ucNode(p, cLstart(p, 0u64), d) }
+        val bm = newBitmap(p)
+        if (isErr(bm)) { return bm }
+        bmCopy(p, bmAt(bm), cAt(0u64))
+        return newClass(p, bm, d)
+      }
+      // a nested class: one item of its parent's operand (in Unicode mode its set already
+      // lies at the end of the parent's operand)
+      val pc = c - 1u64
+      if (!isUni(p)) { bmApply(p, cAt(pc), cAt(c), 0u64) }
+      wr32(p, cAt(pc) +% 72u64, rd32(p, cAt(pc) +% 72u64) +% 1u64)
+      if (d > rd32(p, cAt(pc) +% 76u64)) { wr32(p, cAt(pc) +% 76u64, d) }
+    } else if (ch == CH_AMP && nx == CH_AMP) {
+      setPos(p, pos(p) +% 2u64)
+      val r = classPushOp(p, 1u64)
+      if (isErr(r)) { return r }
+    } else if (ch == CH_MINUS && nx == CH_MINUS) {
+      setPos(p, pos(p) +% 2u64)
+      val r = classPushOp(p, 2u64)
+      if (isErr(r)) { return r }
+    } else if (ch == CH_TILDE && nx == CH_TILDE) {
+      setPos(p, pos(p) +% 2u64)
+      val r = classPushOp(p, 3u64)
+      if (isErr(r)) { return r }
+    } else {
+      val e = classRange(p, pat)
+      if (isErr(e)) { return e }
+    }
+  }
+  rxErr(E_UNCLOSED_CLASS)
+}
+
+// ---------------------------------------------------------------- the parser
+
+// Parses `pat` with the initial flags (FL_*) into the scratch of `p`: the root node.
+fun parse(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
+  if (pat.len > MAX_PATTERN) { return rxErr(E_PATTERN_LONG) }
+  if (!validUtf8(pat)) { return rxErr(E_UTF8) }
+  for (k in 0u64 until 64u64) { setSlot(p, k, 0u64) }
+  setSlot(p, SL_FLAGS, flags0 & FL_ALL)
+  setSlot(p, SL_UTF8, if ((flags0 & AF_UTF8) != 0u64) { 1u64 } else { 0u64 })
+  setSlot(p, SL_PCRE, if ((flags0 & AF_PCRE) != 0u64) { 1u64 } else { 0u64 })
+  fillBytes(p, S_MISC, 1024u64, 0u8)
+  var fuel = pat.len +% 2u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    skipSpace(p, pat)
+    if (pos(p) >= pat.len) { break }
+    val c = at(pat, pos(p))
+    var r = 0u64
+    if (c == CH_LPAREN) { r = openGroup(p, pat) }
+    else if (c == CH_RPAREN) { r = closeGroup(p, pat) }
+    else if (c == CH_PIPE) {
+      val body = finishConcat(p)
+      r = if (isErr(body)) { body } else { pushBranch(p, body) }
+      bump(p, pat)
+    }
+    else if (c == CH_LBRACK) {
+      val n = parseClass(p, pat)
+      r = if (isErr(n)) { n } else { pushItem(p, n) }
+    }
+    else if (c == CH_QUEST) { r = repeatUncounted(p, pat, 0u64, 1u64) }
+    else if (c == CH_STAR) { r = repeatUncounted(p, pat, 0u64, NONE32) }
+    else if (c == CH_PLUS) { r = repeatUncounted(p, pat, 1u64, NONE32) }
+    else if (c == CH_LBRACE) { r = repeatCounted(p, pat) }
+    else {
+      val n = parsePrimitive(p, pat)
+      r = if (isErr(n)) { n } else { pushItem(p, n) }
+    }
+    if (isErr(r)) { return r }
+  }
+  if (pos(p) < pat.len) { return rxErr(E_PROGRAM) }
+  if (slot(p, SL_GTOP) > 0u64) { return rxErr(E_UNCLOSED_GROUP) }
+  var root = finishConcat(p)
+  if (isErr(root)) { return root }
+  if (slot(p, SL_BTOP) > slot(p, SL_BSTART)) {
+    val r = pushBranch(p, root)
+    if (isErr(r)) { return r }
+    root = finishAlt(p)
+    if (isErr(root)) { return root }
+  }
+  if (slot(p, SL_DEPTH) > NEST_LIMIT) { return rxErr(E_NEST) }
+  if (slot(p, SL_MAXREF) > slot(p, SL_NCAP)) { return rxErr(E_BACKREF) }
+  root
+}
+
+// ---------------------------------------------------------------- laws
+
+// ASCII case swapping is an involution on letters, and litNode's pair (c | 32, its upper
+// case (c | 32) - 32) is exactly a letter and its swap.
+law case_swap_involution(c: U64): !isAsciiLetter(c) ||
+  (isAsciiLetter(c ^ 32u64) && ((c ^ 32u64) ^ 32u64) == c && ((c | 32u64) == c || (c | 32u64) == (c ^ 32u64)) &&
+   (c | 32u64) - 32u64 == (c & ~32u64))
+  proof by bv

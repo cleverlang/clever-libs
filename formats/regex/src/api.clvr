@@ -1,0 +1,105 @@
+package regex
+
+// The public API: C functions (`clever header`), Wasm exports (`clever wasm`, both
+// routes). Nothing allocates: the caller provides the program buffer, the workspace and
+// the output buffers, so every entry is `@noabort(strict)`.
+//
+// A result is a value or an error encoded as `0 - code` (clever_regex_is_error).
+//
+//   clever_regex_compile_size()                 bytes the compiler needs
+//   clever_regex_compile(prog, pat, flags)      compile into prog: the bytes of the program
+//                                               (its prefix of prog; the rest is scratch)
+//   clever_regex_ws_size(prog)                  bytes of search workspace the program needs
+//   clever_regex_group_count(prog)              capture groups, group 0 (the match) included
+//   clever_regex_is_match(prog, hay, ws)        1 or 0
+//   clever_regex_find_at(prog, hay, at, span, ws)    1 and span = (start, end) as 2 LE U64, or 0
+//   clever_regex_find_next(prog, hay, iter, span, ws) find_iter: iter is 16 bytes of state
+//                                                    (zeroed to start), 1 per match then 0
+//   clever_regex_count(prog, hay, ws)           the number of find_iter matches
+//   clever_regex_captures_at(prog, hay, at, slots, ws) 1 and slots = 2 LE U64 per group
+//                                                    (all ones when a group did not take part)
+// flags: 1 (?i), 2 (?m), 4 (?s), 8 (?U), 16 (?x), 32 Unicode, 64 UTF-8 mode (regex::Regex),
+//   128 PCRE syntax (pcre.clvr: look-arounds, back-references, atomic groups, possessive
+//   repetitions, \K). With 128 a search may also return the error E_BACKTRACK (29): it hit
+//   the backtracking limit (10,000,000 steps at one start, or the workspace's stack).
+
+@noabort(strict)
+export fun clever_regex_compile_size(): U64 = COMPILE_SIZE
+
+@noabort(strict)
+export fun clever_regex_compile(prog: &mut Bytes, pattern: &Bytes, flags: U32): U64 =
+  compileProgram(prog, pattern, flags.toU64() & AF_ALL)
+
+@noabort(strict)
+export fun clever_regex_ws_size(prog: &Bytes): U64 = wsSize(prog)
+
+@noabort(strict)
+export fun clever_regex_group_count(prog: &Bytes): U64 =
+  if (progOk(prog)) { ph(prog, H_NGROUPS) } else { rxErr(E_PROGRAM) }
+
+@noabort(strict)
+export fun clever_regex_is_match(prog: &Bytes, hay: &Bytes, ws: &mut Bytes): U64 {
+  val r = prepare(prog, ws)
+  if (isErr(r)) { return r }
+  val m = isMatchAt(prog, hay, 0u64, ws)
+  if (pcreFailed(ws)) { return rxErr(E_BACKTRACK) }
+  if (m) { 1u64 } else { 0u64 }
+}
+
+@noabort(strict)
+export fun clever_regex_find_at(prog: &Bytes, hay: &Bytes, at: U64, span: &mut Bytes, ws: &mut Bytes): U64 {
+  val r = prepare(prog, ws)
+  if (isErr(r)) { return r }
+  if (span.len < 16u64) { return rxErr(E_BUFFER) }
+  val (f, s, e) = findAt(prog, hay, at, ws)
+  if (!f) { return if (pcreFailed(ws)) { rxErr(E_BACKTRACK) } else { 0u64 } }
+  span.storeLe64(0u64, s)
+  span.storeLe64(8u64, e)
+  1u64
+}
+
+@noabort(strict)
+export fun clever_regex_find_next(prog: &Bytes, hay: &Bytes, iter: &mut Bytes, span: &mut Bytes, ws: &mut Bytes): U64 {
+  val r = prepare(prog, ws)
+  if (isErr(r)) { return r }
+  if (span.len < 16u64 || iter.len < 16u64) { return rxErr(E_BUFFER) }
+  // iter: the next start, then the end of the last match + 1 (0: none yet)
+  val at = iter.loadLe64(0u64)
+  val last1 = iter.loadLe64(8u64)
+  if (at > hay.len) { return 0u64 }
+  val (f, s, e) = findNext(prog, hay, at, last1 -% 1u64, ws)
+  if (pcreFailed(ws)) { return rxErr(E_BACKTRACK) }
+  if (!f) {
+    iter.storeLe64(0u64, hay.len +% 1u64)
+    return 0u64
+  }
+  iter.storeLe64(0u64, e)
+  iter.storeLe64(8u64, e +% 1u64)
+  span.storeLe64(0u64, s)
+  span.storeLe64(8u64, e)
+  1u64
+}
+
+@noabort(strict)
+export fun clever_regex_count(prog: &Bytes, hay: &Bytes, ws: &mut Bytes): U64 {
+  val r = prepare(prog, ws)
+  if (isErr(r)) { return r }
+  val n = countMatches(prog, hay, ws)
+  if (pcreFailed(ws)) { rxErr(E_BACKTRACK) } else { n }
+}
+
+@noabort(strict)
+export fun clever_regex_captures_at(prog: &Bytes, hay: &Bytes, at: U64, slots: &mut Bytes, ws: &mut Bytes): U64 {
+  val r = prepare(prog, ws)
+  if (isErr(r)) { return r }
+  if (slots.len < ph(prog, H_SLOTS) * 8u64) { return rxErr(E_BUFFER) }
+  val m = capturesAt(prog, hay, at, slots, ws)
+  if (pcreFailed(ws)) { return rxErr(E_BACKTRACK) }
+  if (m) { 1u64 } else { 0u64 }
+}
+
+@noabort(strict)
+export fun clever_regex_is_error(r: U64): Bool = isErr(r)
+
+@noabort(strict)
+export fun clever_regex_error_code(r: U64): U64 = errCode(r)

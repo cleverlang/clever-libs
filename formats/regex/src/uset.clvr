@@ -1,0 +1,515 @@
+package regex
+
+// Unicode classes while parsing: sets of scalar values as sorted ranges, with
+// regex-syntax's operations (hir::interval::IntervalSet over chars): union (push then
+// canonicalize), intersection, difference, symmetric difference, negation, simple case
+// folding; and the \p{..} queries of unicode.rs, resolved through the generated tables
+// (unicode_tables.clvr).
+//
+// Ranges are U64s, lo << 32 | hi (inclusive), so sorting the words sorts by start. They
+// live in an arena in the compile scratch (S_URS) used as a stack: the parser keeps, per
+// open class, its left side and its operand on top of each other (syntax.clvr), and every
+// operation writes its result above its inputs and moves it down. Surrogates (U+D800 to
+// U+DFFF) are not scalar values: a range may span them numerically (as regex-syntax's
+// generated tables do); every consumer (char counts, UTF-8 sequences) skips them, and
+// negation never starts or ends a range inside them.
+//
+// Finished classes are copied into the class store (S_UCLS), where H_UCLASS nodes point.
+
+const UR_FULL: U64 = 0xFFFFFFFFFFFFFFFFu64   // "the arena is full" (an error at the caller)
+
+inline fun urAt(i: U64): U64 = S_URS +% (i % URS_CAP) *% 8u64
+inline fun urLo(p: &Bytes, i: U64): U64 = rd64(p, urAt(i)) >> 32
+inline fun urHi(p: &Bytes, i: U64): U64 = rd64(p, urAt(i)) & 0xFFFFFFFFu64
+inline fun urTop(p: &Bytes): U64 = slot(p, SL_UTOP)
+inline fun urSetTop(p: &mut Bytes, t: U64) { setSlot(p, SL_UTOP, t) }
+
+// A range as an arena word: sorting words sorts ranges by start, then end (law
+// range_word_order).
+inline fun rangeWord(lo: U64, hi: U64): U64 = ((lo & 0x1FFFFFu64) << 32) | (hi & 0x1FFFFFu64)
+
+// Appends [lo, hi] (lo <= hi <= U+10FFFF); false when the arena is full.
+fun urPush(p: &mut Bytes, lo: U64, hi: U64): Bool {
+  val t = urTop(p)
+  if (t >= URS_CAP) { return false }
+  wr64(p, urAt(t), rangeWord(lo, hi))
+  urSetTop(p, t + 1u64)
+  true
+}
+
+// Copies n ranges from arena index `from` down to `to` (to <= from).
+fun urMoveDown(p: &mut Bytes, to: U64, from: U64, n: U64) {
+  if (to >= from) { return }
+  for (i in 0u64 until n) {
+    if (i < URS_CAP) { wr64(p, urAt(to +% i), rd64(p, urAt(from +% i))) }
+  }
+}
+
+// Heapsort of the words [start, start + n) of the arena (no recursion, in place).
+fun urSort(p: &mut Bytes, start: U64, n: U64) {
+  if (n < 2u64 || n > URS_CAP) { return }
+  // build the heap: sift down every parent, last first
+  var k = n / 2u64
+  while (k > 0u64) decreases (k) {
+    k = k - 1u64
+    urSift(p, start, k, n)
+  }
+  var end = n
+  while (end > 1u64) decreases (end) {
+    end = end - 1u64
+    val a = urAt(start +% 0u64)
+    val b = urAt(start +% end)
+    val t = rd64(p, a)
+    wr64(p, a, rd64(p, b))
+    wr64(p, b, t)
+    urSift(p, start, 0u64, end)
+  }
+}
+
+fun urSift(p: &mut Bytes, start: U64, root0: U64, n: U64) {
+  var root = root0
+  var fuel = 64u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val l = root *% 2u64 +% 1u64
+    if (l >= n) { break }
+    var c = l
+    if (l + 1u64 < n && rd64(p, urAt(start +% l +% 1u64)) > rd64(p, urAt(start +% l))) { c = l + 1u64 }
+    val ra = urAt(start +% root)
+    val ca = urAt(start +% c)
+    val rv = rd64(p, ra)
+    val cv = rd64(p, ca)
+    if (cv <= rv) { break }
+    wr64(p, ra, cv)
+    wr64(p, ca, rv)
+    root = c
+  }
+}
+
+// IntervalSet::canonicalize of [start, top): sorted, overlapping and adjacent ranges merged.
+// The arena's top becomes start + the count, which is returned.
+fun urCanon(p: &mut Bytes, start: U64): U64 {
+  val top = urTop(p)
+  if (start >= top) {
+    urSetTop(p, start)
+    return 0u64
+  }
+  val n = top - start
+  // (already sorted, as a table's set is: no sort)
+  var sorted = true
+  var i = 1u64
+  while (i < n && sorted) decreases (n - i) {
+    if (rd64(p, urAt(start +% i -% 1u64)) > rd64(p, urAt(start +% i))) { sorted = false }
+    i = i + 1u64
+  }
+  if (!sorted) { urSort(p, start, n) }
+  var w = 0u64
+  var lo = urLo(p, start)
+  var hi = urHi(p, start)
+  for (i in 1u64 until n) {
+    val l2 = urLo(p, start +% i)
+    val h2 = urHi(p, start +% i)
+    if (l2 <= hi +% 1u64) { if (h2 > hi) { hi = h2 } }
+    else {
+      wr64(p, urAt(start +% w), (lo << 32) | hi)
+      w = w + 1u64
+      lo = l2
+      hi = h2
+    }
+  }
+  wr64(p, urAt(start +% w), (lo << 32) | hi)
+  w = w + 1u64
+  urSetTop(p, start +% w)
+  w
+}
+
+// The complement of the canonical set [start, top) among the scalar values; replaces it.
+// (A gap never begins or ends inside the surrogates: they are not scalar values.)
+fun urNegate(p: &mut Bytes, start: U64): Bool {
+  val top = urTop(p)
+  val n = if (top > start) { top - start } else { 0u64 }
+  // the gaps, written above the set, then moved down
+  var next = 0u64
+  for (i in 0u64 until n) {
+    val lo = urLo(p, start +% i)
+    if (lo > next) { if (!urPushScalar(p, next, lo - 1u64)) { return false } }
+    next = urHi(p, start +% i) +% 1u64
+  }
+  if (next <= CP_MAX) { if (!urPushScalar(p, next, CP_MAX)) { return false } }
+  val m = urTop(p) -% top
+  urMoveDown(p, start, top, m)
+  urSetTop(p, start +% m)
+  true
+}
+
+// Appends [lo, hi] clipped so it neither starts nor ends at a surrogate (nothing when only
+// surrogates are left).
+fun urPushScalar(p: &mut Bytes, lo0: U64, hi0: U64): Bool {
+  val lo = if (lo0 >= 0xD800u64 && lo0 <= 0xDFFFu64) { 0xE000u64 } else { lo0 }
+  val hi = if (hi0 >= 0xD800u64 && hi0 <= 0xDFFFu64) { 0xD7FFu64 } else { hi0 }
+  if (lo > hi) { return true }
+  urPush(p, lo, hi)
+}
+
+// Simple case folding of the canonical set [start, top) (ClassUnicode::try_case_fold_simple):
+// every member's equivalents (CASE_FOLDING_SIMPLE) added, then canonicalized.
+fun urFold(p: &mut Bytes, start: U64): Bool {
+  val top = urTop(p)
+  val n = if (top > start) { top - start } else { 0u64 }
+  for (i in 0u64 until n) {
+    val lo = urLo(p, start +% i)
+    val hi = urHi(p, start +% i)
+    var k = cfFirstAtLeast(lo)
+    var fuel = U_NCF
+    while (fuel > 0u64) decreases (fuel) {
+      fuel = fuel - 1u64
+      if (k >= U_NCF || tCfKey(k) > hi) { break }
+      val a = tCfStart(k)
+      val b = tCfStart(k +% 1u64)
+      var j = a
+      var f2 = 4u64
+      while (f2 > 0u64 && j < b) decreases (f2) {
+        f2 = f2 - 1u64
+        val v = tCfVal(j)
+        if (!urPush(p, v, v)) { return false }
+        j = j +% 1u64
+      }
+      k = k +% 1u64
+    }
+  }
+  urCanon(p, start)
+  true
+}
+
+// The first case folding key >= c (U_NCF when none).
+fun cfFirstAtLeast(c: U64): U64 {
+  var lo = 0u64
+  var hi = U_NCF
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + (hi - lo) / 2u64
+    if (tCfKey(mid) < c) { lo = mid + 1u64 } else { hi = mid }
+  }
+  lo
+}
+
+// SimpleCaseFolder::overlaps(c, c): does c have case equivalents?
+fun cfHas(c: U64): Bool {
+  val k = cfFirstAtLeast(c)
+  k < U_NCF && tCfKey(k) == c
+}
+
+// The canonical sets A = [a, a + na) and B = [b, b + nb): A op B (1 intersection,
+// 2 difference, 3 symmetric difference, 0 union) appended at the top. Its count, or
+// UR_FULL.
+fun urOp(p: &mut Bytes, a: U64, na: U64, b: U64, nb: U64, op: U64): U64 {
+  val start = urTop(p)
+  if (op == 1u64 || op == 2u64) { return urMeet(p, a, na, b, nb, op) }
+  {
+    // union: both, canonicalized; symmetric difference: the union minus the intersection
+    for (i in 0u64 until na) { if (!urPush(p, urLo(p, a +% i), urHi(p, a +% i))) { return UR_FULL } }
+    for (i in 0u64 until nb) { if (!urPush(p, urLo(p, b +% i), urHi(p, b +% i))) { return UR_FULL } }
+    val nu = urCanon(p, start)
+    if (op == 0u64) { return nu }
+    val ni = urMeet(p, a, na, b, nb, 1u64)
+    if (ni == UR_FULL) { return UR_FULL }
+    val nd = urMeet(p, start, nu, start +% nu, ni, 2u64)
+    if (nd == UR_FULL) { return UR_FULL }
+    urMoveDown(p, start, start +% nu +% ni, nd)
+    urSetTop(p, start +% nd)
+    nd
+  }
+}
+
+// Intersection (op 1) and difference (op 2) of canonical sets, appended at the top.
+fun urMeet(p: &mut Bytes, a: U64, na: U64, b: U64, nb: U64, op: U64): U64 {
+  val start = urTop(p)
+  var i = 0u64
+  var j = 0u64
+  var fuel = (na +% nb) *% 2u64 +% 4u64
+  if (op == 1u64) {
+    while (i < na && j < nb && fuel > 0u64) decreases (fuel) {
+      fuel = fuel - 1u64
+      val al = urLo(p, a +% i)
+      val ah = urHi(p, a +% i)
+      val bl = urLo(p, b +% j)
+      val bh = urHi(p, b +% j)
+      val lo = if (al > bl) { al } else { bl }
+      val hi = if (ah < bh) { ah } else { bh }
+      if (lo <= hi) { if (!urPush(p, lo, hi)) { return UR_FULL } }
+      if (ah < bh) { i = i +% 1u64 } else { j = j +% 1u64 }
+    }
+    return urTop(p) -% start
+  }
+  // difference: each range of A minus the ranges of B that overlap it
+  while (i < na && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    var lo = urLo(p, a +% i)
+    val hi = urHi(p, a +% i)
+    // skip ranges of B wholly before this one
+    var f1 = nb +% 1u64
+    while (f1 > 0u64) decreases (f1) {
+      f1 = f1 - 1u64
+      if (j >= nb || urHi(p, b +% j) >= lo) { break }
+      j = j +% 1u64
+    }
+    var k = j
+    var open = true
+    var f2 = nb +% 1u64
+    while (f2 > 0u64) decreases (f2) {
+      f2 = f2 - 1u64
+      if (!open || k >= nb || urLo(p, b +% k) > hi) { break }
+      val bl = urLo(p, b +% k)
+      val bh = urHi(p, b +% k)
+      if (bl > lo) { if (!urPush(p, lo, bl -% 1u64)) { return UR_FULL } }
+      if (bh >= hi) { open = false } else { lo = bh +% 1u64 }
+      k = k +% 1u64
+    }
+    if (open) { if (!urPush(p, lo, hi)) { return UR_FULL } }
+    i = i +% 1u64
+  }
+  urTop(p) -% start
+}
+
+// The number of scalar values in [start, start + n) (surrogates not counted), saturating
+// at `cap`.
+fun urChars(p: &Bytes, start: U64, n: U64, cap: U64): U64 {
+  var c = 0u64
+  for (i in 0u64 until n) {
+    if (c < cap) {
+      val lo = urLo(p, start +% i)
+      val hi = urHi(p, start +% i)
+      if (hi >= lo) {
+        var k = hi - lo + 1u64
+        // the surrogates inside
+        val sl = if (lo > 0xD800u64) { lo } else { 0xD800u64 }
+        val sh = if (hi < 0xDFFFu64) { hi } else { 0xDFFFu64 }
+        if (sl <= sh) { k = k - (sh - sl + 1u64) }
+        c = c +% k
+      }
+    }
+  }
+  if (c > cap) { cap } else { c }
+}
+
+// The first scalar value of a range at or after lo (lo itself unless it is a surrogate).
+inline fun scalarFrom(lo: U64): U64 = if (lo >= 0xD800u64 && lo <= 0xDFFFu64) { 0xE000u64 } else { lo }
+inline fun scalarUpTo(hi: U64): U64 = if (hi >= 0xD800u64 && hi <= 0xDFFFu64) { 0xD7FFu64 } else { hi }
+
+// ---------------------------------------------------------------- the tables
+
+// Appends the ranges of table set `id` (unicode_tables.clvr's varint deltas).
+fun urDecodeSet(p: &mut Bytes, id: U64): Bool {
+  if (id >= U_NSETS) { return false }
+  var at = tSetOff(id)
+  val n = tSetLen(id)
+  var prev = 0u64
+  for (i in 0u64 until n) {
+    val (d1, a1) = varintAt(at)
+    val (d2, a2) = varintAt(a1)
+    at = a2
+    val lo = prev +% d1
+    val hi = lo +% d2
+    if (lo > CP_MAX || hi > CP_MAX || hi < lo) { return false }
+    if (!urPush(p, lo, hi)) { return false }
+    prev = hi + 1u64
+  }
+  true
+}
+
+// A varint of U_RANGES at `at`: (value, the next offset).
+fun varintAt(at0: U64): (U64, U64) {
+  var at = at0
+  var v = 0u64
+  var shift = 0u64
+  var fuel = 4u64
+  while (fuel > 0u64 && at < U_RANGES_LEN) decreases (fuel) {
+    fuel = fuel - 1u64
+    val b = tRanges(at)
+    at = at + 1u64
+    v = v | ((b & 0x7Fu64) << (shift & 31u64))
+    shift = shift +% 7u64
+    if (b < 0x80u64) { return (v, at) }
+  }
+  (v, at)
+}
+
+// Appends the set a query result (unicode_tables.clvr: kind << 12 | id) stands for, as a
+// canonical set at the top. false when the arena is full or the result is not a set.
+fun urResolve(p: &mut Bytes, r: U64): Bool {
+  val kind = r >> 12
+  val id = r & 0xFFFu64
+  val start = urTop(p)
+  if (kind == UR_SET) { return urDecodeSet(p, id) }
+  if (kind == UR_ANY) { return urPush(p, 0u64, CP_MAX) }
+  if (kind == UR_ASCII) { return urPush(p, 0u64, 0x7Fu64) }
+  if (kind == UR_NEG) {
+    if (!urDecodeSet(p, id)) { return false }
+    return urNegate(p, start)
+  }
+  if (kind == UR_AGE) {
+    // the characters assigned in every version up to this one
+    for (k in 0u64 until 32u64) {
+      if (k <= id && k < U_NAGES) { if (!urDecodeSet(p, U_SET_AGE0 + k)) { return false } }
+    }
+    urCanon(p, start)
+    return true
+  }
+  false
+}
+
+// ---------------------------------------------------------------- names
+
+// symbolic_name_normalize (UAX44-LM3, regex-syntax's rules) of the n bytes at `from` in the
+// scratch, written at `to`: an "is" prefix dropped, spaces, `_` and `-` dropped, ASCII
+// upper case lowered, non-ASCII bytes dropped; "isc" kept as "isc". Its length.
+fun normalizeName(p: &mut Bytes, from: U64, n: U64, to: U64): U64 {
+  var start = 0u64
+  var isPrefix = false
+  if (n >= 2u64) {
+    val c0 = rd8(p, from)
+    val c1 = rd8(p, from +% 1u64)
+    isPrefix = (c0 == 105u64 || c0 == 73u64) && (c1 == 115u64 || c1 == 83u64)
+    if (isPrefix) { start = 2u64 }
+  }
+  var w = 0u64
+  var i = start
+  while (i < n) decreases (n - i) {
+    val b = rd8(p, from +% i)
+    if (b == 32u64 || b == 95u64 || b == 45u64) { }
+    else if (b >= 65u64 && b <= 90u64) { wr8(p, to +% w, b + 32u64); w = w +% 1u64 }
+    else if (b < 0x80u64) { wr8(p, to +% w, b); w = w +% 1u64 }
+    i = i + 1u64
+  }
+  if (isPrefix && w == 1u64 && rd8(p, to) == 99u64) {
+    wr8(p, to, 105u64)
+    wr8(p, to +% 1u64, 115u64)
+    wr8(p, to +% 2u64, 99u64)
+    w = 3u64
+  }
+  w
+}
+
+// Compares the n bytes at `at` in the scratch with table name `key` (offset << 8 | length):
+// -1, 0, 1 as 0, 1, 2.
+fun nameCmp(p: &Bytes, at: U64, n: U64, key: U64): U64 {
+  val off = key >> 8
+  val len = key & 255u64
+  val m = if (n < len) { n } else { len }
+  for (i in 0u64 until 256u64) {
+    if (i < m) {
+      val a = rd8(p, at +% i)
+      val b = tNames(off +% i)
+      if (a != b) { return if (a < b) { 0u64 } else { 2u64 } }
+    }
+  }
+  if (n < len) { 0u64 } else if (n > len) { 2u64 } else { 1u64 }
+}
+
+// The result of a binary query (\pL, \p{Greek}, \p{Alphabetic}; canonical_binary), 0 when
+// not found. The normalized name: n bytes at `at`.
+fun lookupBinary(p: &Bytes, at: U64, n: U64): U64 {
+  if (n > 255u64) { return 0u64 }
+  var lo = 0u64
+  var hi = U_NBIN
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + (hi - lo) / 2u64
+    val c = nameCmp(p, at, n, tBinKey(mid))
+    if (c == 1u64) { return tBinVal(mid) }
+    if (c == 2u64) { lo = mid + 1u64 } else { hi = mid }
+  }
+  0u64
+}
+
+// The property id (UP_*) of a normalized property name, 0 when none.
+fun lookupProp(p: &Bytes, at: U64, n: U64): U64 {
+  if (n > 255u64) { return 0u64 }
+  for (i in 0u64 until 64u64) {
+    if (i < U_NPROP && nameCmp(p, at, n, tPropKey(i)) == 1u64) { return tPropVal(i) }
+  }
+  0u64
+}
+
+// The result of \p{prop=value} for property id `prop` and a normalized value, 0 when none.
+fun lookupValue(p: &Bytes, prop: U64, at: U64, n: U64): U64 {
+  if (n > 255u64 || prop == 0u64) { return 0u64 }
+  var lo = 0u64
+  var hi = U_NVAL
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + (hi - lo) / 2u64
+    val mp = tValProp(mid)
+    val c = if (mp < prop) { 2u64 } else if (mp > prop) { 0u64 } else { nameCmp(p, at, n, tValKey(mid)) }
+    if (c == 1u64) { return tValVal(mid) }
+    if (c == 2u64) { lo = mid + 1u64 } else { hi = mid }
+  }
+  0u64
+}
+
+// ---------------------------------------------------------------- the class store
+
+inline fun ucAt(i: U64): U64 = S_UCLS +% (i % UCLS_CAP) *% 8u64
+inline fun ucLo(p: &Bytes, i: U64): U64 = rd64(p, ucAt(i)) >> 32
+inline fun ucHi(p: &Bytes, i: U64): U64 = rd64(p, ucAt(i)) & 0xFFFFFFFFu64
+
+// Copies the arena's [start, start + n) into the class store: its index, or UR_FULL.
+fun ucStore(p: &mut Bytes, start: U64, n: U64): U64 {
+  val t = slot(p, SL_UCTOP)
+  if (t > UCLS_CAP || n > UCLS_CAP - t) { return UR_FULL }
+  for (i in 0u64 until n) { wr64(p, ucAt(t +% i), rd64(p, urAt(start +% i))) }
+  setSlot(p, SL_UCTOP, t + n)
+  t
+}
+
+// Does the stored class (index a, n ranges) contain scalar value c?
+fun ucHas(p: &Bytes, a: U64, n: U64, c: U64): Bool {
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + (hi - lo) / 2u64
+    if (ucHi(p, a +% mid) < c) { lo = mid + 1u64 }
+    else if (ucLo(p, a +% mid) > c) { hi = mid }
+    else { return true }
+  }
+  false
+}
+
+// The number of scalar values of the stored class (index a, n ranges), saturating at cap.
+fun ucChars(p: &Bytes, a: U64, n: U64, cap: U64): U64 {
+  var c = 0u64
+  var i = 0u64
+  while (i < n && c < cap) decreases (n - i) {
+    val lo = ucLo(p, a +% i)
+    val hi = ucHi(p, a +% i)
+    if (hi >= lo) {
+      var k = hi - lo + 1u64
+      val sl = if (lo > 0xD800u64) { lo } else { 0xD800u64 }
+      val sh = if (hi < 0xDFFFu64) { hi } else { 0xDFFFu64 }
+      if (sl <= sh) { k = k - (sh - sl + 1u64) }
+      c = c +% k
+    }
+    i = i + 1u64
+  }
+  if (c > cap) { cap } else { c }
+}
+
+// Can the stored class's encodings hold byte b? (exact for ASCII bytes; for the others,
+// whenever the class has a member past ASCII: H_UCLASS classes always do)
+fun ucMayHaveByte(p: &Bytes, a: U64, n: U64, b: U64): Bool = if (b < 0x80u64) { ucHas(p, a, n, b) } else { true }
+
+// ---------------------------------------------------------------- laws
+
+// A range's word gives back its bounds, and words compare as (start, end) pairs do, so the
+// arena's sort orders ranges by start, then end.
+law range_word_order(a: U64, b: U64, c: U64, d: U64):
+  !(a <= CP_MAX && b <= CP_MAX && c <= CP_MAX && d <= CP_MAX) ||
+  ((rangeWord(a, b) >> 32) == a && (rangeWord(a, b) & 0xFFFFFFFFu64) == b &&
+   ((rangeWord(a, b) < rangeWord(c, d)) == (a < c || (a == c && b < d))))
+  proof by bv
+
+// Clipping at the surrogates: a bound moved by scalarFrom / scalarUpTo is a scalar value,
+// moves only inward, and only off a surrogate.
+law scalar_clip(x: U64):
+  !(x <= CP_MAX) ||
+  (!(scalarFrom(x) >= 0xD800u64 && scalarFrom(x) <= 0xDFFFu64) && !(scalarUpTo(x) >= 0xD800u64 && scalarUpTo(x) <= 0xDFFFu64) &&
+   scalarFrom(x) >= x && scalarUpTo(x) <= x && scalarFrom(x) <= CP_MAX &&
+   ((x >= 0xD800u64 && x <= 0xDFFFu64) || (scalarFrom(x) == x && scalarUpTo(x) == x)))
+  proof by bv

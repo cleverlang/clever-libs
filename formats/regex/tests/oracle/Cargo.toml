@@ -1,0 +1,19 @@
+[package]
+name = "oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The reference: Rust's regex crate 1.13.2: regex::bytes with Unicode off and on, and
+# regex::Regex (UTF-8 mode). Its engine regex-automata (the exact version regex uses) answers
+# for regex::Regex's semantics on haystacks that are not UTF-8, which &str cannot hold;
+# regex-syntax gives the exact Unicode classes for the table checks.
+# tests/oracle generates differential cases and their expected results.
+[dependencies]
+regex = "=1.13.2"
+regex-automata = { version = "=0.4.19", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "nfa-backtrack", "hybrid", "dfa-onepass", "unicode"] }
+regex-syntax = "=0.8.12"
+
+[profile.release]
+opt-level = 3
+debug = false

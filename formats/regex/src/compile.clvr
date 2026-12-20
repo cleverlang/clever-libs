@@ -1,0 +1,315 @@
+package regex
+
+// Compilation: pattern -> program (layout.clvr). Parse, NFAs in both directions, byte
+// classes, prefilter, header, fingerprint.
+
+// FNV-1a over the program, the id field read as zero: the workspace remembers the id of
+// the program its caches were built for.
+fun progHash(p: &Bytes, used: U64): U64 {
+  var h = 0xcbf29ce484222325u64
+  val n = if (used > p.len) { p.len } else { used }
+  var i = 0u64
+  while (i < n && n - i >= 8u64) decreases (n - i) {
+    val w = if (i == H_ID) { 0u64 } else { p.loadLe64(i) }
+    h = (h ^ w) *% 0x100000001b3u64
+    h = h ^ (h >> 29)
+    i = i + 8u64
+  }
+  while (i < n) decreases (n - i) {
+    h = (h ^ p[i].toU64()) *% 0x100000001b3u64
+    i = i + 1u64
+  }
+  if (h == 0u64) { 1u64 } else { h }
+}
+
+// Compiles `pat` with the initial flags into p (at least COMPILE_SIZE bytes): the bytes of
+// the program (its prefix of p), or an error.
+fun compileProgram(p: &mut Bytes, pat: &Bytes, flags0: U64): U64 {
+  if (p.len < COMPILE_SIZE) { return rxErr(E_BUFFER) }
+  u8Forget(p)
+  val root0 = parse(p, pat, flags0)
+  if (isErr(root0)) { return root0 }
+  // PCRE syntax with a construct beyond regular expressions: the ordinary program is built
+  // for the tree's regular over-approximation, the PCRE section last (pcre.clvr)
+  val pcre = slot(p, SL_NPCRE) != 0u64
+  var root = root0
+  var lead = 0u64
+  if (pcre) {
+    val (r, l) = relaxTree(p, root0)
+    if (isErr(r)) { return r }
+    root = r
+    lead = l
+  }
+  for (k in H_IOFF until HDR_SIZE) { wr8(p, k, 0u64) }
+  val nbmp = slot(p, SL_NBMP)
+  if (nbmp > MAX_BMP) { return rxErr(E_TOO_BIG) }
+  val boff = P_DYN
+  moveDown(p, boff, S_BMP, nbmp * BMP_SIZE)
+  val foff = boff + nbmp * BMP_SIZE
+  val (nf, fa, fu, flooks) = buildNfa(p, root, foff, false)
+  if (isErr(nf)) { return nf }
+  if (nf > MAX_NFA) { return rxErr(E_TOO_BIG) }
+  val fpool = slot(p, SL_NPOOL)
+  if (fpool > UPOOL_CAP) { return rxErr(E_TOO_BIG) }
+  // regex-automata's GroupInfo: groups up to the highest index the NFA has (a group under
+  // {0} is gone from the tree; a gap before a later group is still counted)
+  val ngroups = slot(p, SL_MAXCAP) +% 1u64
+  if (ngroups > MAX_GROUPS) { return rxErr(E_TOO_BIG) }
+  val roff = foff + nf * NFA_STATE + fpool * POOL_ENTRY
+  val (nr, rs, ru, rlooks) = buildNfa(p, root, roff, true)
+  if (isErr(nr)) { return nr }
+  if (nr > MAX_NFA || ru != rs) { return rxErr(E_TOO_BIG) }
+  val rpool = slot(p, SL_NPOOL)
+  if (rpool > UPOOL_CAP) { return rxErr(E_TOO_BIG) }
+  // Unicode word boundaries without ASCII ones: the lazy DFAs decide them on UTF-8, with two
+  // marker classes after the byte classes (dfa.clvr)
+  val uwLooks = flooks | rlooks
+  val uw0 = (uwLooks & LOOK_UWORD_BITS) != 0u64 && (uwLooks & LOOK_WORD_BITS) == 0u64
+  val bcls = byteClasses(p, foff, nf, boff, flooks, uw0)
+  val uw = uw0 && bcls <= 250u64
+  val ncls = if (uw) { bcls + 2u64 } else { bcls }
+  var stride2 = 0u64
+  while (stride2 < 9u64 && (1u64 << stride2) < ncls +% 1u64) decreases (9u64 - stride2) { stride2 = stride2 + 1u64 }
+  val pfoff = roff + nr * NFA_STATE + rpool * POOL_ENTRY
+  val pflen0 = buildPrefilter(p, root, pfoff)
+  if (isErr(pflen0)) { return pflen0 }
+  val pflen = padPrefilter(p, pfoff, pflen0)
+  if (pflen > PF_MAX) { return rxErr(E_TOO_BIG) }
+  var used = pfoff + pflen
+  var props = 0u64
+  if ((hAnch(p, root) & 1u64) != 0u64) { props = props | PR_ANCHOR_START }
+  else if (!pfFast(p, pfoff) && literalOnly(p, root) == 0u64) {
+    val ri = buildReverseInner(p, root, used)
+    if (ri > 0u64) {
+      props = props | PR_REV_INNER
+      used = used +% ri
+    }
+  }
+  if ((hAnch(p, root) & 2u64) != 0u64) { props = props | PR_ANCHOR_END }
+  if (ngroups > 1u64) { props = props | PR_HAS_CAPS }
+  if ((flags0 & AF_UTF8) != 0u64 && nfaHasEmpty(p, foff, nf, fa)) { props = props | PR_UTF8EMPTY }
+  if (((flooks | rlooks) & LOOK_UWORD_BITS) != 0u64) { props = props | PR_UWORD }
+  if (uw) { props = props | PR_UWDFA }
+  wr32(p, H_RUNREST, NONE32)
+  if (ucRunNode(p, root)) {
+    // a Unicode class repeated: its membership after the program's sections
+    val sz = ucRunBuild(p, root, used)
+    if (sz > 0u64) {
+      props = props | PR_UCRUN
+      wr32(p, H_UROFF, used)
+      used = used +% sz
+    }
+  } else if (classRunNode(p, root)) {
+    props = props | PR_CLASSRUN
+    runHeader(p, root)
+  } else {
+    val (wr, looks, first, rest) = wordRunNode(p, root)
+    if (wr) {
+      props = props | PR_WORDRUN
+      wordRunHeader(p, looks, first, rest)
+    } else {
+      val (br, blooks, brep, bend) = boundedRunNode(p, root)
+      if (br) {
+        props = props | PR_WORDRUN
+        brunHeader(p, blooks, brep, bend)
+      }
+    }
+  }
+  if (lineLed(p, root)) { props = props | PR_LINE_LED }
+  if ((props & PR_REV_INNER) != 0u64 && (props & (PR_CLASSRUN | PR_WORDRUN)) == 0u64) {
+    // a prefix that is one class repeated: its start is where the class's run ends
+    val pre = uncapture(p, slot(p, SL_RIPREFIX))
+    if (classRunNode(p, pre)) {
+      props = props | PR_RI_RUN
+      runHeader(p, pre)
+    }
+  }
+  props = props | prefilterProps(p, root, pfoff, pflen)
+  // without a fast prefilter: a byte every match contains, looked for once per search
+  // (not for one anchored attempt: a start-anchored pattern scans nothing it could skip)
+  if (!pfFast(p, pfoff) && (props & (PR_LITERAL | PR_LITSET | PR_CLASSRUN | PR_WORDRUN | PR_REV_INNER | PR_ANCHOR_START)) == 0u64) {
+    val rb = requiredByte(p, root)
+    wr32(p, H_REQBYTE, rb)
+    if (rb != 0u64) { props = props | PR_REQBYTE }
+  }
+  wr64(p, H_MAGIC, PROG_MAGIC)
+  wr64(p, H_USED, used)
+  wr64(p, H_ID, 0u64)
+  wr32(p, H_NGROUPS, ngroups)
+  wr32(p, H_NCLS, ncls)
+  wr32(p, H_STRIDE2, stride2)
+  wr32(p, H_NBMP, nbmp)
+  wr32(p, H_NF, nf)
+  wr32(p, H_NR, nr)
+  wr32(p, H_BOFF, boff)
+  wr32(p, H_FOFF, foff)
+  wr32(p, H_ROFF, roff)
+  wr32(p, H_PFOFF, pfoff)
+  wr32(p, H_FSTART_A, fa)
+  wr32(p, H_FSTART_U, fu)
+  wr32(p, H_RSTART, rs)
+  wr32(p, H_FLOOKS, flooks)
+  wr32(p, H_RLOOKS, rlooks)
+  wr32(p, H_PROPS, props)
+  wr32(p, H_MINLEN, hMin(p, root))
+  wr32(p, H_MAXLEN, hMax(p, root))
+  wr32(p, H_PFLEN, pflen)
+  wr32(p, H_SLOTS, ngroups * 2u64)
+  wr32(p, H_FPOOL, fpool)
+  wr32(p, H_RPOOL, rpool)
+  wr32(p, H_AFLAGS, flags0 & AF_UTF8)
+  wr32(p, H_UWBASE, if (uw) { bcls } else { 0u64 })
+  // the one-pass DFA for captures, last (its own limits keep it below FINAL_MAX); not for a
+  // PCRE program, whose captures the backtracker gives
+  if (pcre) {
+    val r = buildPcreSection(p, root0, used, lead)
+    if (isErr(r)) { return r }
+    used = r
+    wr64(p, H_USED, used)
+  } else if (ngroups > 1u64) {
+    val opn = buildOnePass(p, used, foff, nf, boff, ncls, stride2, fa, ngroups * 2u64, flooks)
+    if (opn > 1u64) {
+      wr32(p, H_OPOFF, used)
+      wr32(p, H_OPN, opn)
+      used = used +% opn *% (ncls +% 1u64) *% 8u64
+      wr64(p, H_USED, used)
+    }
+  }
+  wr64(p, H_ID, progHash(p, used))
+  used
+}
+
+// regex-automata's NFA::has_empty: is the match state reachable from the anchored start
+// without consuming a byte (look-arounds crossed whatever they say)? A walk over the
+// forward NFA (nf states at foff), its visited marks and stack in the UTF-8 compiler's
+// scratch (free once the NFAs are built).
+fun nfaHasEmpty(p: &mut Bytes, foff: U64, nf: U64, start: U64): Bool {
+  if (nf > MAX_NFA) { return true }
+  u8Forget(p)
+  val seen = U8_HASH
+  val stk = U8_DTRANS
+  fillBytes(p, seen, nf, 0u8)
+  var sp = 1u64
+  wr32(p, stk, start)
+  var fuel = nf *% 2u64 +% 4u64
+  while (sp > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    sp = sp - 1u64
+    val id = rd32(p, stk +% sp *% 4u64)
+    if (id < nf && rd8(p, seen +% id) == 0u64) {
+      wr8(p, seen +% id, 1u64)
+      val sa = foff +% id *% NFA_STATE
+      val k = rd8(p, sa)
+      if (k == K_MATCH) { return true }
+      if (k == K_EMPTY || k == K_CAP || k == K_LOOK || k == K_UNION) {
+        if (sp < 2u64 * MAX_NFA) {
+          wr32(p, stk +% sp *% 4u64, rd32(p, sa +% 4u64))
+          sp = sp + 1u64
+        }
+        if (k == K_UNION && sp < 2u64 * MAX_NFA) {
+          wr32(p, stk +% sp *% 4u64, rd32(p, sa +% 8u64))
+          sp = sp + 1u64
+        }
+      }
+    }
+  }
+  false
+}
+
+// A byte every match contains, + 1 (0: none): a literal byte of the top concatenation (or of
+// a literal string there, or of an element repeated at least once, through captures), the
+// rarest by byteRank. (Every element of a concatenation takes part in every match.)
+fun requiredByte(p: &Bytes, root: U64): U64 {
+  val top = uncapture(p, root)
+  val one = hKind(p, top) != H_CAT
+  val cnt = if (one) { 1u64 } else { hB(p, top) }
+  var best = 0u64
+  var bestRank = 256u64
+  var i = 0u64
+  while (i < cnt && i < 4096u64) decreases (4096u64 - i) {
+    var e = uncapture(p, if (one) { top } else { hChild(p, top, i) })
+    if (hKind(p, e) == H_REP && hA(p, e) > 0u64) { e = uncapture(p, hC(p, e)) }
+    val k = hKind(p, e)
+    if (k == H_LIT) {
+      val b = hA(p, e) & 255u64
+      if (byteRank(b) < bestRank) { best = b + 1u64; bestRank = byteRank(b) }
+    } else if (k == H_CAT) {
+      var j = 0u64
+      val m = hB(p, e)
+      while (j < m && j < 64u64) decreases (64u64 - j) {
+        val c = hChild(p, e, j)
+        if (hKind(p, c) == H_LIT) {
+          val b = hA(p, c) & 255u64
+          if (byteRank(b) < bestRank) { best = b + 1u64; bestRank = byteRank(b) }
+        }
+        j = j + 1u64
+      }
+    }
+    i = i + 1u64
+  }
+  best
+}
+
+// Header fields of a program, 0 when it is not one (callers check progOk first).
+// Does every match start at a line start ((?m)^ first in the top concatenation) and never
+// contain \n (no byte set of the tree has it)? Then a match's start is just after the last
+// \n before its end (or the search's start): search.clvr needs no reverse DFA for it.
+fun lineLed(p: &Bytes, root: U64): Bool {
+  val top = uncapture(p, root)
+  if (hKind(p, top) != H_CAT || hB(p, top) == 0u64) { return false }
+  val first = hChild(p, top, 0u64)
+  hKind(p, first) == H_LOOK && hA(p, first) == LK_START_LF && !canConsume(p, root, CH_NL)
+}
+
+inline fun ph(prog: &Bytes, f: U64): U64 = rd32(prog, f) & 0xFFFFFFFFu64
+
+// Is `prog` a program this code can run: magic, sizes and sections inside its bytes?
+fun progOk(prog: &Bytes): Bool {
+  if (prog.len < P_DYN || rd64(prog, H_MAGIC) != PROG_MAGIC) { return false }
+  val used = rd64(prog, H_USED)
+  if (used > prog.len || used < P_DYN) { return false }
+  val nf = ph(prog, H_NF)
+  val nr = ph(prog, H_NR)
+  val ncls = ph(prog, H_NCLS)
+  if (nf == 0u64 || nf > MAX_NFA || nr == 0u64 || nr > MAX_NFA || ncls == 0u64 || ncls > 256u64) { return false }
+  val s2 = ph(prog, H_STRIDE2)
+  if (s2 > 9u64 || (1u64 << s2) < ncls + 1u64) { return false }
+  val foff = ph(prog, H_FOFF)
+  val roff = ph(prog, H_ROFF)
+  val boff = ph(prog, H_BOFF)
+  val nbmp = ph(prog, H_NBMP)
+  val pfoff = ph(prog, H_PFOFF)
+  val pflen = ph(prog, H_PFLEN)
+  if (foff > used || roff > used || boff > used || pfoff > used || nbmp > MAX_BMP || pflen > PF_MAX) { return false }
+  val fpool = ph(prog, H_FPOOL)
+  val rpool = ph(prog, H_RPOOL)
+  if (fpool > UPOOL_CAP || rpool > UPOOL_CAP) { return false }
+  if (nf * NFA_STATE + fpool * POOL_ENTRY > used - foff || nr * NFA_STATE + rpool * POOL_ENTRY > used - roff) { return false }
+  if (nbmp * BMP_SIZE > used - boff || pflen > used - pfoff) { return false }
+  if (ph(prog, H_NGROUPS) == 0u64 || ph(prog, H_NGROUPS) > MAX_GROUPS) { return false }
+  val opn = ph(prog, H_OPN)
+  if (opn > 0u64) {
+    val opoff = ph(prog, H_OPOFF)
+    if (opn > OP_MAX_STATES || opoff > used || opn *% (ncls +% 1u64) *% 8u64 > used - opoff) { return false }
+  }
+  if ((ph(prog, H_PROPS) & PR_UCRUN) != 0u64) {
+    val uo = ph(prog, H_UROFF)
+    val un = ph(prog, H_URN)
+    if (un > UR_MAX || uo > used || UR_BMP + un *% 8u64 > used - uo) { return false }
+  }
+  if ((ph(prog, H_PROPS) & PR_UWDFA) != 0u64) {
+    val uwb = ph(prog, H_UWBASE)
+    if (uwb == 0u64 || uwb +% 2u64 != ncls) { return false }
+  }
+  if ((ph(prog, H_PROPS) & PR_REV_INNER) != 0u64) {
+    val ioff = ph(prog, H_IOFF)
+    val ni = ph(prog, H_NI)
+    val ipf = ph(prog, H_IPFOFF)
+    val ipl = ph(prog, H_IPFLEN)
+    val ipool = ph(prog, H_IPOOL)
+    if (ni == 0u64 || ni > MAX_NFA || ipool > UPOOL_CAP || ioff > used || ni * NFA_STATE + ipool * POOL_ENTRY > used - ioff || ph(prog, H_ISTART) >= ni) { return false }
+    if (ipf > used || ipl > PF_MAX || ipl > used - ipf) { return false }
+  }
+  if ((ph(prog, H_PROPS) & PR_PCRE) != 0u64 && !pcreSectionOk(prog, used)) { return false }
+  ph(prog, H_FSTART_A) < nf && ph(prog, H_FSTART_U) < nf && ph(prog, H_RSTART) < nr
+}

@@ -1,0 +1,1211 @@
+package regex
+
+// Prefilters: from the prefix literals (literals.clvr), a fast search for the positions
+// where a match can start. The lazy DFA calls one whenever it is back in its start state,
+// and skips straight to the candidate it returns.
+//
+//   PF_BYTES   one to three distinct bytes: memchr / memchr2 / memchr3, 64 bytes a step
+//   PF_SHUFTI  a set of single bytes: two TBL lookups per 16 bytes (low and high nibble
+//              tables whose AND is non-zero for members)
+//   PF_MEMMEM  one literal: the two rarest of its bytes (BYTE_RANK) compared 32 positions
+//              at a time, then the literal verified; ASCII case-insensitive when +20 is 1
+//              (the needle's letters in lower case, haystack bytes OR-ed with 0x20 there)
+//   PF_TEDDY   2 to 32 literals: Teddy's nibble tables over the first 1 to 3 bytes (8
+//              buckets), 16 positions a step, candidates verified
+//   PF_RANGES  a set of single bytes in up to three runs: range compares, 32 bytes a step
+//   PF_NEVER   no string can start a match
+// When the pattern is exactly one literal (PR_LITERAL) the PF_MEMMEM search is the whole
+// search.
+//
+// Section (H_PFOFF, H_PFLEN bytes):
+//   +0 kind  +4 n (bytes / needle length / literals)  +8 rare offset 1  +12 rare offset 2
+//   +16 Teddy mask length  +28 PF_WSTART (range sets and Teddy)
+//   +32 data: the bytes; the shufti tables (lo, hi: 16 bytes each); the needle; Teddy's
+//       6 tables (lo0 hi0 lo1 hi1 lo2 hi2) then 16 bytes per literal (+0 length, +8 bytes)
+
+const PF_NONE: U64 = 0u64
+const PF_BYTES: U64 = 1u64
+const PF_SHUFTI: U64 = 2u64
+const PF_MEMMEM: U64 = 3u64
+const PF_TEDDY: U64 = 4u64
+const PF_NEVER: U64 = 5u64
+const PF_RANGES: U64 = 6u64
+const PF_HDR: U64 = 32u64
+const PF_MIN: U64 = PF_HDR + 32u64   // every section's length at least (padPrefilter)
+const PF_WSTART: U64 = 28u64          // (U32) 1: candidates after a word byte are skipped (wordStartLed)
+const POISON_RANK: U64 = 250u64      // regex-syntax: a single byte this common is useless
+
+// ---------------------------------------------------------------- compile time
+
+// Is the tree one literal string (a byte, or a concatenation of bytes)? Its length.
+fun literalOnly(p: &Bytes, root: U64): U64 {
+  val k = hKind(p, root)
+  if (k == H_LIT) { return 1u64 }
+  if (k != H_CAT) { return 0u64 }
+  val n = hB(p, root)
+  for (i in 0u64 until n) { if (hKind(p, hChild(p, root, i)) != H_LIT) { return 0u64 } }
+  n
+}
+
+fun pfSet(p: &mut Bytes, off: U64, kind: U64, n: U64, r1: U64, r2: U64, m: U64) {
+  wr32(p, off, kind)
+  wr32(p, off +% 4u64, n)
+  wr32(p, off +% 8u64, r1)
+  wr32(p, off +% 12u64, r2)
+  wr32(p, off +% 16u64, m)
+  for (k in 20u64 until 32u64) { wr8(p, off +% k, 0u64) }
+}
+
+// The two rarest offsets of a needle of n bytes at `at` in p (distinct offsets; the
+// second also of a different byte when possible).
+fun rarePair(p: &Bytes, at: U64, n: U64): (U64, U64) {
+  var r1 = 0u64
+  for (i in 1u64 until n) {
+    if (byteRank(rd8(p, at +% i)) < byteRank(rd8(p, at +% r1))) { r1 = i }
+  }
+  var r2 = NONE64
+  for (i in 0u64 until n) {
+    if (i != r1) {
+      if (r2 == NONE64) { r2 = i }
+      else {
+        val bi = rd8(p, at +% i)
+        val b2 = rd8(p, at +% r2)
+        val b1 = rd8(p, at +% r1)
+        // prefer a byte other than the first one's, then the rarer
+        val betterKind = (bi != b1) && (b2 == b1)
+        val sameKind = (bi != b1) == (b2 != b1)
+        if (betterKind || (sameKind && byteRank(bi) < byteRank(b2))) { r2 = i }
+      }
+    }
+  }
+  if (r2 == NONE64) { r2 = r1 }
+  (r1, r2)
+}
+
+// Writes the prefilter section at `off` for the tree at `root`: its length in bytes.
+fun buildPrefilter(p: &mut Bytes, root: U64, off: U64): U64 {
+  val litn = literalOnly(p, root)
+  if (litn > 0u64 && litn <= PF_MAX - PF_HDR) {
+    // the needle: the bytes of the literal
+    if (hKind(p, root) == H_LIT) { wr8(p, off +% PF_HDR, hA(p, root)) }
+    else { for (i in 0u64 until litn) { wr8(p, off +% PF_HDR +% i, hA(p, hChild(p, root, i))) } }
+    val (r1, r2) = rarePair(p, off +% PF_HDR, litn)
+    pfSet(p, off, PF_MEMMEM, litn, r1, r2, 0u64)
+    return PF_HDR + litn
+  }
+  setSlot(p, SL_PFPROPS, 0u64)
+  if (classRunNode(p, root)) {
+    // a class run: a search for the class's bytes (exactly where runs can start)
+    var set = [0u64, 0u64, 0u64, 0u64]
+    val cnt = runSet(p, root, set)
+    return byteSetPrefilter(p, off, set, cnt)
+  }
+  val (wr, looks, first, rest) = wordRunNode(p, root)
+  if (wr) {
+    // a word run: a search for its first bytes
+    var set = [0u64, 0u64, 0u64, 0u64]
+    var cnt = 0u64
+    for (b in 0u64 until 256u64) {
+      val inSet = if (hKind(p, first) == H_LIT) { b == hA(p, first) } else { bmHas(p, bmAt(hA(p, first)), b) }
+      if (inSet) {
+        set[(b >> 6) & 3u64] = set[(b >> 6) & 3u64] | (1u64 << (b & 63u64))
+        cnt = cnt + 1u64
+      }
+    }
+    return byteSetPrefilter(p, off, set, cnt)
+  }
+  val (br, blooks, brep, bend) = boundedRunNode(p, root)
+  if (br) {
+    // a bounded word run: a search for its class's bytes after a non-word byte
+    var set = [0u64, 0u64, 0u64, 0u64]
+    val cnt = runSet(p, brep, set)
+    val len = byteSetPrefilter(p, off, set, cnt)
+    if (rd32(p, off) == PF_RANGES) { wr32(p, off +% PF_WSTART, 1u64) }
+    return len
+  }
+  if (litAlternation(p, root)) {
+    // an alternation of literals: the prefilter finds the matches themselves
+    val len = litSetPrefilter(p, off)
+    if (len > 0u64) {
+      setSlot(p, SL_PFPROPS, PR_LITSET)
+      return len
+    }
+  }
+  val ci = ciLeadPrefilter(p, root, off)
+  if (ci > 0u64) { return ci }
+  val cs = ciSkipPrefilter(p, root, off)
+  if (cs > 0u64) { return cs }
+  val len = buildLitPrefilter(p, root, off)
+  val k = rd32(p, off)
+  if ((k == PF_RANGES || k == PF_TEDDY) && wordStartLed(p, root)) { wr32(p, off +% PF_WSTART, 1u64) }
+  if (k == PF_NONE) {
+    val ll = leadPrefilter(p, root, off)
+    if (ll > 0u64) { return ll }
+  }
+  len
+}
+
+// A pattern led by a Unicode class too large for literals (`\p{Emoji_Presentation}`,
+// `\p{So}`) whose members all lie in U+2000..U+2FFF (punctuation and symbols) or past the
+// BMP: a search for their leading bytes (E2, F0..F4), which no script's text is dense in.
+// (Other three-byte leads are: E3..E9 in Chinese and Japanese text, EA..ED in Korean; there
+// the lazy DFA alone is faster.) Marked weak (+16): where they are dense after all (emoji
+// text), the count stops using it once it skips fewer than 8 bytes a call. Its length, 0
+// when the pattern has no such lead.
+fun leadPrefilter(p: &mut Bytes, root: U64, off: U64): U64 {
+  // the leading class: through captures, the first element of a concatenation, and a
+  // repetition taken at least once
+  var n = root
+  var fuel = 256u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val k = hKind(p, n)
+    if (k == H_CAP) { n = hC(p, n) }
+    else if (k == H_CAT && hB(p, n) > 0u64) { n = hChild(p, n, 0u64) }
+    else if (k == H_REP && hA(p, n) > 0u64) { n = hC(p, n) }
+    else { break }
+  }
+  if (hKind(p, n) != H_UCLASS) { return 0u64 }
+  val a = hA(p, n)
+  val cnt = hB(p, n)
+  var set = [0u64, 0u64, 0u64, 0u64]
+  var bytes = 0u64
+  var i = 0u64
+  while (i < cnt && i < UCLS_CAP) decreases (UCLS_CAP - i) {
+    val lo = scalarFrom(ucLo(p, a +% i))
+    val hi = scalarUpTo(ucHi(p, a +% i))
+    if (lo < 0x2000u64 || (lo < 0x10000u64 && hi > 0x2FFFu64)) { return 0u64 }
+    // the leading bytes of [lo, hi]: E2 within U+2000..U+2FFF, F0 | cp >> 18 past the BMP
+    var b0 = if (lo < 0x10000u64) { 0xE0u64 | (lo >> 12) } else { 0xF0u64 | ((lo >> 18) & 7u64) }
+    val b1 = if (hi < 0x10000u64) { 0xE0u64 | ((hi >> 12) & 15u64) } else { 0xF0u64 | ((hi >> 18) & 7u64) }
+    while (b0 <= b1 && b0 < 256u64) decreases (256u64 - b0) {
+      if (((set[(b0 >> 6) & 3u64] >> (b0 & 63u64)) & 1u64) == 0u64) {
+        set[(b0 >> 6) & 3u64] = set[(b0 >> 6) & 3u64] | (1u64 << (b0 & 63u64))
+        bytes = bytes +% 1u64
+      }
+      b0 = b0 + 1u64
+    }
+    i = i + 1u64
+  }
+  if (bytes == 0u64) { return 0u64 }
+  val len = byteSetPrefilter(p, off, set, bytes)
+  wr32(p, off +% 16u64, 1u64)
+  len
+}
+
+// A case-insensitive string leading every match (the first elements of the top
+// concatenation, at least 3 bytes with a case pair among them): a case-insensitive
+// memmem prefilter for it, which the expanded literal sets could not match. Its length,
+// or 0.
+fun ciLeadPrefilter(p: &mut Bytes, root: U64, off: U64): U64 {
+  val top = uncapture(p, root)
+  if (hKind(p, top) != H_CAT) { return 0u64 }
+  var n = 0u64
+  var pairs = 0u64
+  var letters = 0u64
+  val cnt = hB(p, top)
+  var i = 0u64
+  while (i < cnt && n < 64u64) decreases (cnt - i) {
+    val c = hChild(p, top, i)
+    var b = NONE64
+    if (hKind(p, c) == H_LIT) {
+      b = hA(p, c)
+      if (isAsciiLetter(b)) { letters = letters +% 1u64 }
+    } else {
+      b = casePair(p, c)
+      if (b != NONE64) { pairs = pairs +% 1u64 }
+    }
+    if (b == NONE64) { i = cnt } else {
+      wr8(p, off +% PF_HDR +% n, b)
+      n = n + 1u64
+      i = i + 1u64
+    }
+  }
+  if (n < 3u64 || pairs == 0u64 || letters > 0u64) { return 0u64 }
+  val (r1, r2) = rarePair(p, off +% PF_HDR, n)
+  pfSet(p, off, PF_MEMMEM, n, r1, r2, 0u64)
+  wr32(p, off +% 20u64, 1u64)
+  PF_HDR +% n
+}
+
+// A case-insensitive string after one or two leading elements of bounded length (Unicode
+// (?i)Sherlock: its S is {S, s, LONG S}, its k {K, k, KELVIN SIGN}): a case-insensitive
+// memmem for the string, at least 4 bytes, whose hits sit between the skipped elements'
+// minimum and maximum length into a match; the search starts that maximum before a hit
+// (every match starting at or after the search's start has its string there, so none is
+// skipped). Its length, or 0.
+fun ciSkipPrefilter(p: &mut Bytes, root: U64, off: U64): U64 {
+  val top = uncapture(p, root)
+  if (hKind(p, top) != H_CAT) { return 0u64 }
+  val cnt = hB(p, top)
+  var mnOff = 0u64
+  var mxOff = 0u64
+  for (j in 1u64 until 3u64) {
+    if (j < cnt) {
+      val e = hChild(p, top, j - 1u64)
+      val mn = hMin(p, e)
+      val mx = hMax(p, e)
+      if (mn == NONE32 || mx == NONE32 || mx > 4u64) { return 0u64 }
+      mnOff = mnOff +% mn
+      mxOff = mxOff +% mx
+      // the string from element j: literal bytes and case pairs, at least one pair
+      var n = 0u64
+      var pairs = 0u64
+      var letters = 0u64
+      var i = j
+      while (i < cnt && n < 64u64) decreases (cnt - i) {
+        val c = hChild(p, top, i)
+        var b = NONE64
+        if (hKind(p, c) == H_LIT) {
+          b = hA(p, c)
+          if (isAsciiLetter(b)) { letters = letters +% 1u64 }
+        } else {
+          b = casePair(p, c)
+          if (b != NONE64) { pairs = pairs +% 1u64 }
+        }
+        if (b == NONE64) { i = cnt } else {
+          wr8(p, off +% PF_HDR +% n, b)
+          n = n + 1u64
+          i = i + 1u64
+        }
+      }
+      if (n >= 4u64 && pairs > 0u64 && letters == 0u64) {
+        val (r1, r2) = rarePair(p, off +% PF_HDR, n)
+        pfSet(p, off, PF_MEMMEM, n, r1, r2, 0u64)
+        wr32(p, off +% 20u64, 1u64)
+        wr32(p, off +% 24u64, (mnOff & 0xFFFFu64) | ((mxOff & 0xFFFFu64) << 16))
+        return PF_HDR +% n
+      }
+    }
+  }
+  0u64
+}
+
+// The lower-case letter of a class that is exactly a letter in both cases, else NONE64
+fun casePair(p: &Bytes, n: U64): U64 {
+  if (hKind(p, n) != H_CLASS) { return NONE64 }
+  val bm = bmAt(hA(p, n))
+  val w1 = rd64(p, bm +% 8u64)
+  if (rd64(p, bm) != 0u64 || rd64(p, bm +% 16u64) != 0u64 || rd64(p, bm +% 24u64) != 0u64 || w1 == 0u64) { return NONE64 }
+  val lo = ctz(w1).toU64()
+  // A-Z are bits 1..26 of word 1, a-z bits 33..58
+  if (lo >= 1u64 && lo <= 26u64 && w1 == ((1u64 << lo) | (1u64 << (lo + 32u64)))) { lo + 96u64 } else { NONE64 }
+}
+
+// A string node: a literal byte, a case pair, or a concatenation of them. Returns its
+// length, and in bit 32 whether it is case-insensitive; 0 when it is neither all case
+// sensitive nor all case-insensitive in its letters.
+fun stringKind(p: &Bytes, n: U64): U64 {
+  val one = hKind(p, n) != H_CAT
+  val cnt = if (one) { 1u64 } else { hB(p, n) }
+  var pairs = 0u64
+  var letters = 0u64
+  for (i in 0u64 until cnt) {
+    val c = if (one) { n } else { hChild(p, n, i) }
+    if (hKind(p, c) == H_LIT) { if (isAsciiLetter(hA(p, c))) { letters = letters + 1u64 } }
+    else if (casePair(p, c) != NONE64) { pairs = pairs + 1u64 }
+    else { return 0u64 }
+  }
+  if (pairs > 0u64 && letters > 0u64) { return 0u64 }
+  cnt | (if (pairs > 0u64) { 1u64 << 32 } else { 0u64 })
+}
+
+// Stages a string node (stringKind != 0): false when the stage is full.
+fun stageString(p: &mut Bytes, n: U64, kind: U64): Bool {
+  val l = kind & 0xFFFFFFFFu64
+  val idx = stageAdd(p, l)
+  if (idx == NONE64) { return false }
+  val one = hKind(p, n) != H_CAT
+  for (j in 0u64 until l) {
+    val c = if (one) { n } else { hChild(p, n, j) }
+    val b = if (hKind(p, c) == H_LIT) { hA(p, c) } else { casePair(p, c) }
+    wr8(p, stageOff(p, idx) +% j, b)
+  }
+  if ((kind >> 32) != 0u64) { wr8(p, STAGE_CI +% idx, 1u64) }
+  true
+}
+
+// Is the tree an alternation of non-empty strings, or one case-insensitive string (nested
+// alternations flattened)? Stages them in priority order.
+fun litAlternation(p: &mut Bytes, root: U64): Bool {
+  stageReset(p)
+  if (hKind(p, root) != H_ALT) {
+    val k = stringKind(p, root)
+    if ((k >> 32) != 0u64) { return stageString(p, root, k) }
+    // one string with Unicode case variants (shorter ones go to ciSkipPrefilter's memmem)
+    val v = variantCount(p, root)
+    return v >= 2u64 && v <= TD_MAX && !hasCasePair(p, root) && stageVariants(p, root)
+  }
+  var stk = [0u64; 64]
+  var sp = 1u64
+  stk[0] = root
+  var fuel = 4096u64
+  while (sp > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    sp = sp - 1u64
+    val n = stk[sp & 63u64]
+    val k = hKind(p, n)
+    if (k == H_ALT) {
+      // push the branches in reverse so the first is staged first
+      val cnt = hB(p, n)
+      if (cnt > 64u64 || sp +% cnt > 64u64) { return false }
+      var i = cnt
+      while (i > 0u64) decreases (i) {
+        i = i - 1u64
+        stk[sp & 63u64] = hChild(p, n, i)
+        sp = sp +% 1u64
+      }
+    } else {
+      val sk = stringKind(p, n)
+      if (sk != 0u64) {
+        if (!stageString(p, n, sk)) { return false }
+      } else {
+        // a string with Unicode case variants: each variant staged
+        val v = variantCount(p, n)
+        if (v == 0u64 || v > TD_MAX || stageCount(p) +% v > TD_MAX || !stageVariants(p, n)) { return false }
+      }
+    }
+  }
+  sp == 0u64 && stageCount(p) > 0u64
+}
+
+// The case variants of a string node with Unicode case folding: a concatenation (or one
+// element) of literal bytes, ASCII case pairs, and small Unicode classes (at most 4 scalar
+// values: an ASCII case pair and the others, as (?i)k's {K, k, KELVIN SIGN}, or only other
+// values, as (?i)σ's {Σ, σ, ς}). A variant takes one option per element: the case pair as
+// one case-insensitive letter, or one of the other values' bytes. Its number of variants,
+// 0 when n is no such string (or a variant would mix exact and folded letters).
+fun variantCount(p: &Bytes, n: U64): U64 {
+  val one = hKind(p, n) != H_CAT
+  val cnt = if (one) { 1u64 } else { hB(p, n) }
+  if (cnt > 64u64) { return 0u64 }
+  var total = 1u64
+  var exactLetters = 0u64
+  var folded = 0u64
+  var uni = 0u64
+  for (i in 0u64 until 64u64) {
+    if (i < cnt) {
+      val c = if (one) { n } else { hChild(p, n, i) }
+      val k = hKind(p, c)
+      var opts = 0u64
+      if (k == H_LIT) {
+        opts = 1u64
+        if (isAsciiLetter(hA(p, c))) { exactLetters = exactLetters +% 1u64 }
+      } else if (casePair(p, c) != NONE64) {
+        opts = 1u64
+        folded = folded +% 1u64
+      } else if (k == H_UCLASS) {
+        val (o, pair) = uclassOptions(p, c)
+        opts = o
+        if (pair) { folded = folded +% 1u64 }
+        uni = uni +% 1u64
+      }
+      if (opts == 0u64) { return 0u64 }
+      total = total *% opts
+      if (total > TD_MAX) { return TD_MAX +% 1u64 }
+    }
+  }
+  if (uni == 0u64 || (exactLetters > 0u64 && folded > 0u64)) { 0u64 } else { total }
+}
+
+// Does the string node have an ASCII case pair (a folded letter)?
+fun hasCasePair(p: &Bytes, n: U64): Bool {
+  val one = hKind(p, n) != H_CAT
+  val cnt = if (one) { 1u64 } else { hB(p, n) }
+  for (i in 0u64 until 64u64) {
+    if (i < cnt) {
+      val c = if (one) { n } else { hChild(p, n, i) }
+      if (casePair(p, c) != NONE64) { return true }
+      if (hKind(p, c) == H_UCLASS) {
+        val (o, pair) = uclassOptions(p, c)
+        if (pair) { return true }
+      }
+    }
+  }
+  false
+}
+
+// The options of a small Unicode class in a string: (number, has an ASCII case pair);
+// (0, _) when it is not one (more than 4 scalar values, or ASCII members not one pair).
+fun uclassOptions(p: &Bytes, c: U64): (U64, Bool) {
+  val a = hA(p, c)
+  val m = hB(p, c)
+  if (ucChars(p, a, m, 5u64) > 4u64) { return (0u64, false) }
+  var ascii = 0u64
+  var lo = 0u64
+  var hi = 0u64
+  var other = 0u64
+  for (i in 0u64 until 4u64) {
+    if (i < m) {
+      var v = scalarFrom(ucLo(p, a +% i))
+      val e = scalarUpTo(ucHi(p, a +% i))
+      var f = 5u64
+      while (v <= e && f > 0u64) decreases (f) {
+        f = f - 1u64
+        if (v < 0x80u64) {
+          ascii = ascii +% 1u64
+          if (ascii == 1u64) { lo = v } else { hi = v }
+        } else { other = other +% 1u64 }
+        v = v +% 1u64
+      }
+    }
+  }
+  if (ascii == 0u64) { return (other, false) }
+  // the ASCII members: exactly an upper and a lower case letter
+  if (ascii != 2u64 || !isAsciiLetter(lo) || (lo | 32u64) != (hi | 32u64) || lo == hi) { return (0u64, false) }
+  (other +% 1u64, true)
+}
+
+// The option j of a string element: (its bytes as a little-endian word, its length, folded).
+fun stringOption(p: &Bytes, c: U64, j: U64): (U64, U64, Bool) {
+  val k = hKind(p, c)
+  if (k == H_LIT) { return (hA(p, c) & 255u64, 1u64, false) }
+  val cp = casePair(p, c)
+  if (cp != NONE64) { return (cp, 1u64, true) }
+  // a small Unicode class: its case pair first (as the lower case letter, folded), then
+  // the values past ASCII in order
+  val a = hA(p, c)
+  val m = hB(p, c)
+  val (o, pair) = uclassOptions(p, c)
+  var idx = 0u64
+  for (i in 0u64 until 4u64) {
+    if (i < m) {
+      var v = scalarFrom(ucLo(p, a +% i))
+      val e = scalarUpTo(ucHi(p, a +% i))
+      var f = 5u64
+      while (v <= e && f > 0u64) decreases (f) {
+        f = f - 1u64
+        if (v >= 0x80u64) {
+          val want = if (pair) { j -% 1u64 } else { j }
+          if (idx == want && !(pair && j == 0u64)) {
+            val (w, len) = utf8Word(v)
+            return (w, len, false)
+          }
+          idx = idx +% 1u64
+        } else if (pair && j == 0u64) { return (v | 32u64, 1u64, true) }
+        v = v +% 1u64
+      }
+    }
+  }
+  (0u64, 0u64, false)
+}
+
+// Stages every variant of a string node (variantCount): false when the stage is full.
+fun stageVariants(p: &mut Bytes, n: U64): Bool {
+  val total = variantCount(p, n)
+  if (total == 0u64 || total > TD_MAX) { return false }
+  val one = hKind(p, n) != H_CAT
+  val cnt = if (one) { 1u64 } else { hB(p, n) }
+  var v = 0u64
+  while (v < total) decreases (total - v) {
+    // the variant's option per element: v in mixed radix over the elements' option counts
+    var rest = v
+    var len = 0u64
+    for (i in 0u64 until 64u64) {
+      if (i < cnt) {
+        val c = if (one) { n } else { hChild(p, n, i) }
+        val o = elemOptions(p, c)
+        val j = if (o == 0u64) { 0u64 } else { rest % o }
+        rest = if (o == 0u64) { rest } else { rest / o }
+        val (w, l, f) = stringOption(p, c, j)
+        len = len +% l
+      }
+    }
+    if (len == 0u64 || len > 256u64) { return false }
+    val idx = stageAdd(p, len)
+    if (idx == NONE64) { return false }
+    rest = v
+    var at = 0u64
+    var ci = false
+    for (i in 0u64 until 64u64) {
+      if (i < cnt) {
+        val c = if (one) { n } else { hChild(p, n, i) }
+        val o = elemOptions(p, c)
+        val j = if (o == 0u64) { 0u64 } else { rest % o }
+        rest = if (o == 0u64) { rest } else { rest / o }
+        val (w, l, f) = stringOption(p, c, j)
+        if (f) { ci = true }
+        for (b in 0u64 until 4u64) { if (b < l) { wr8(p, stageOff(p, idx) +% at +% b, (w >> (b * 8u64)) & 255u64) } }
+        at = at +% l
+      }
+    }
+    if (ci) { wr8(p, STAGE_CI +% idx, 1u64) }
+    v = v +% 1u64
+  }
+  true
+}
+
+fun elemOptions(p: &Bytes, c: U64): U64 {
+  if (hKind(p, c) == H_UCLASS) {
+    val (o, pair) = uclassOptions(p, c)
+    return o
+  }
+  1u64
+}
+
+// The prefilter of a staged literal set used as the whole search: bytes or a shufti set
+// when every literal is one byte, else Teddy. Its length, 0 when it cannot be built.
+fun litSetPrefilter(p: &mut Bytes, off: U64): U64 {
+  val n = stageCount(p)
+  if (n == 1u64) {
+    // one string: memmem (case-insensitive or not)
+    val l = stageLen(p, 0u64)
+    if (l == 0u64 || l > PF_MAX - PF_HDR) { return 0u64 }
+    copyWithin(p, off +% PF_HDR, stageOff(p, 0u64), l)
+    val (r1, r2) = rarePair(p, off +% PF_HDR, l)
+    pfSet(p, off, PF_MEMMEM, l, r1, r2, 0u64)
+    wr32(p, off +% 20u64, if (stageCi(p, 0u64)) { 1u64 } else { 0u64 })
+    return PF_HDR +% l
+  }
+  var set = [0u64, 0u64, 0u64, 0u64]
+  var cnt = 0u64
+  for (i in 0u64 until n) {
+    if (stageLen(p, i) != 1u64 || stageCi(p, i)) { return teddyBuild(p, off) }
+    val b = stageByte(p, i, 0u64)
+    val w = (b >> 6) & 3u64
+    if ((set[w] & (1u64 << (b & 63u64))) == 0u64) {
+      set[w] = set[w] | (1u64 << (b & 63u64))
+      cnt = cnt + 1u64
+    }
+  }
+  byteSetPrefilter(p, off, set, cnt)
+}
+
+// The prefilter of a set of bytes (cnt of them): memchr for up to three, range compares
+// for up to three runs of consecutive bytes (no table lookups: fast on every target), else
+// shufti. Its length.
+fun byteSetPrefilter(p: &mut Bytes, off: U64, set: &Array<U64, 4>, cnt: U64): U64 {
+  if (cnt <= 3u64) {
+    var k = 0u64
+    for (b in 0u64 until 256u64) {
+      if ((set[(b >> 6) & 3u64] & (1u64 << (b & 63u64))) != 0u64) {
+        wr8(p, off +% PF_HDR +% k, b)
+        k = k + 1u64
+      }
+    }
+    pfSet(p, off, PF_BYTES, cnt, 0u64, 0u64, 0u64)
+    return PF_HDR + 4u64
+  }
+  // the runs: (first byte, length) pairs
+  var runs = 0u64
+  var b = 0u64
+  while (b < 256u64) decreases (256u64 - b) {
+    if ((set[(b >> 6) & 3u64] & (1u64 << (b & 63u64))) != 0u64) {
+      var e = b
+      while (e < 255u64) decreases (255u64 - e) {
+        val f = e + 1u64
+        if ((set[(f >> 6) & 3u64] & (1u64 << (f & 63u64))) == 0u64) { break }
+        e = f
+      }
+      if (runs < 3u64) {
+        wr8(p, off +% PF_HDR +% runs *% 2u64, b)
+        wr8(p, off +% PF_HDR +% runs *% 2u64 +% 1u64, e - b + 1u64)
+      }
+      runs = runs +% 1u64
+      b = e + 1u64
+    } else { b = b + 1u64 }
+  }
+  if (runs <= 3u64) {
+    pfSet(p, off, PF_RANGES, runs, 0u64, 0u64, 0u64)
+    return PF_HDR + 8u64
+  }
+  shuftiTables(p, off +% PF_HDR, set)
+  pfSet(p, off, PF_SHUFTI, cnt, 0u64, 0u64, 0u64)
+  PF_HDR + 32u64
+}
+
+// The first position >= from whose byte is in one of n (1..3) runs [lo, lo + len), a run of
+// length 0 being empty (lengths up to 255; a run of all 256 bytes never reaches here). With
+// wst, only a position at 0 or after a non-word byte counts (a pattern led by `\b`, `\<`,
+// whose first bytes are word bytes, starts nowhere else): the word bytes of a block, one
+// lane later, clear its candidates.
+fun findRanges(hay: &Bytes, from: U64, n: U64, lo0: U8, l0: U8, lo1: U8, l1: U8, lo2: U8, l2: U8, wst: Bool): U64 {
+  if (from > hay.len) { return NO_MATCH }
+  val a0 = Vec<U8, 16>.splat(lo0)
+  val a1 = Vec<U8, 16>.splat(lo1)
+  val a2 = Vec<U8, 16>.splat(lo2)
+  val n0 = Vec<U8, 16>.splat(l0)
+  val n1 = Vec<U8, 16>.splat(if (n >= 2u64) { l1 } else { 0u8 })
+  val n2 = Vec<U8, 16>.splat(if (n >= 3u64) { l2 } else { 0u8 })
+  var i = from
+  while (hay.len - i >= 32u64) decreases (hay.len - i) {
+    val x0 = Vec<U8, 16>.loadLe(hay, i)
+    val x1 = Vec<U8, 16>.loadLe(hay, i + 16u64)
+    val m0 = (x0 -% a0).lt(n0) | (x0 -% a1).lt(n1) | (x0 -% a2).lt(n2)
+    val m1 = (x1 -% a0).lt(n0) | (x1 -% a1).lt(n1) | (x1 -% a2).lt(n2)
+    if (maxLane(m0 | m1) != 0u8) {
+      var m = laneMask(m0) | (laneMask(m1) << 16)
+      if (wst) { m = m & ~(((wordLanes(x0) | (wordLanes(x1) << 16)) << 1) | wordBefore(hay, i)) }
+      if (m != 0u64) { return i +% ctz(m).toU64() }
+    }
+    i = i + 32u64
+  }
+  if (i < hay.len && hay.len >= 16u64) {
+    // the last bytes: a vector, then one ending at the end, its lanes before i shifted out
+    if (hay.len - i >= 16u64) {
+      val x = Vec<U8, 16>.loadLe(hay, i)
+      var m = laneMask((x -% a0).lt(n0) | (x -% a1).lt(n1) | (x -% a2).lt(n2))
+      if (wst) { m = m & ~((wordLanes(x) << 1) | wordBefore(hay, i)) }
+      if (m != 0u64) { return i +% ctz(m).toU64() }
+      i = i + 16u64
+    }
+    if (i >= hay.len) { return NO_MATCH }
+    val b = hay.len - 16u64
+    val x = Vec<U8, 16>.loadLe(hay, b)
+    var m = laneMask((x -% a0).lt(n0) | (x -% a1).lt(n1) | (x -% a2).lt(n2))
+    if (wst) { m = m & ~((wordLanes(x) << 1) | wordBefore(hay, b)) }
+    m = m >> ((i -% b) & 15u64)
+    if (m != 0u64) { return i +% ctz(m).toU64() }
+    return NO_MATCH
+  }
+  while (i < hay.len) decreases (hay.len - i) {
+    val x = hay[i]
+    if (((x -% lo0) < l0 || (n >= 2u64 && (x -% lo1) < l1) || (n >= 3u64 && (x -% lo2) < l2)) &&
+        (!wst || wordBefore(hay, i) == 0u64)) { return i }
+    i = i + 1u64
+  }
+  NO_MATCH
+}
+
+// The last position in [from, to) holding byte b, or NO_MATCH (memrchr: 16 bytes a step
+// back from `to`).
+fun findLastByte(hay: &Bytes, from: U64, to: U64, b: U8): U64 {
+  if (to > hay.len || from > to) { return NO_MATCH }
+  val v = Vec<U8, 16>.splat(b)
+  var e = to
+  while (e - from >= 16u64) decreases (e) {
+    val m = laneMask(Vec<U8, 16>.loadLe(hay, e - 16u64).eq(v))
+    if (m != 0u64) { return (e - 16u64) +% (63u64 -% clz(m).toU64()) }
+    e = e - 16u64
+  }
+  while (e > from) decreases (e) {
+    e = e - 1u64
+    if (hay[e] == b) { return e }
+  }
+  NO_MATCH
+}
+
+// The lanes of x holding word bytes ([0-9A-Za-z_]), as bits.
+inline fun wordLanes(x: Vec<U8, 16>): U64 =
+  laneMask((x -% Vec<U8, 16>.splat(48u8)).lt(Vec<U8, 16>.splat(10u8)) |
+    ((x | Vec<U8, 16>.splat(32u8)) -% Vec<U8, 16>.splat(97u8)).lt(Vec<U8, 16>.splat(26u8)) |
+    x.eq(Vec<U8, 16>.splat(95u8)))
+
+// 1 when the byte before position i is a word byte (0 at the start, where i - 1 wraps
+// out of range and reads 0).
+inline fun wordBefore(hay: &Bytes, i: U64): U64 = if (isWordByte(rd8(hay, i -% 1u64))) { 1u64 } else { 0u64 }
+
+// Does every match start with a look that, before a word byte, needs a non-word byte or
+// the start before it (`\b`, `\<`, `\b{start}`, `\b{start-half}` first in the top
+// concatenation), and does every prefix literal (set 0) start with a word byte? Then a
+// prefilter candidate after a word byte is no match start.
+fun wordStartLed(p: &Bytes, root: U64): Bool {
+  val top = uncapture(p, root)
+  if (hKind(p, top) != H_CAT || hB(p, top) == 0u64) { return false }
+  val first = hChild(p, top, 0u64)
+  val k = hA(p, first)
+  if (hKind(p, first) != H_LOOK || (k != LK_WORD && k != LK_WSTART && k != LK_WSTART_HALF)) { return false }
+  val n = seqCount(p, 0u64)
+  if (n == 0u64 || seqInf(p, 0u64)) { return false }
+  for (i in 0u64 until n) {
+    if (litLen(p, 0u64, i) == 0u64 || !isWordByte(litByte(p, 0u64, i, 0u64))) { return false }
+  }
+  true
+}
+
+// A match of a literal-set program at or after `from`: (start, length) or (NO_MATCH, 0).
+fun litSetFind(prog: &Bytes, hay: &Bytes, from: U64): (U64, U64) {
+  val off = ph(prog, H_PFOFF)
+  val kind = rd32(prog, off)
+  if (kind == PF_TEDDY) { return teddyFind(hay, from, prog, off) }
+  val q = pfFindAt(prog, off, hay, from)
+  if (q == NO_MATCH) { (NO_MATCH, 0u64) }
+  else if (kind == PF_MEMMEM) { (q, rd32(prog, off +% 4u64)) }
+  else { (q, 1u64) }
+}
+
+// The prefilter section at `off` for the prefix literals of the node: its length.
+fun buildLitPrefilter(p: &mut Bytes, root: U64, off: U64): U64 {
+  pfSet(p, off, PF_NONE, 0u64, 0u64, 0u64, 0u64)
+  if (!prefixLiterals(p, root)) { return PF_HDR }
+  if (seqInf(p, 0u64)) { return PF_HDR }
+  val n0 = seqCount(p, 0u64)
+  if (n0 == 0u64) {
+    pfSet(p, off, PF_NEVER, 0u64, 0u64, 0u64, 0u64)
+    return PF_HDR
+  }
+  // a literal that is a prefix of another makes the other redundant (keep the shorter)
+  var minLen = LIT_LEN
+  var allOne = true
+  for (i in 0u64 until n0) {
+    val l = litLen(p, 0u64, i)
+    if (l == 0u64) { return PF_HDR }
+    if (l == 1u64 && byteRank(litByte(p, 0u64, i, 0u64)) >= POISON_RANK) { return PF_HDR }
+    if (l < minLen) { minLen = l }
+    if (l != 1u64) { allOne = false }
+  }
+  seqMinimize(p)
+  val n = seqCount(p, 0u64)
+  if (allOne || minLen == 1u64 && n > 8u64) {
+    // a byte set: the first bytes of the literals
+    var set = [0u64, 0u64, 0u64, 0u64]
+    var cnt = 0u64
+    for (i in 0u64 until n) {
+      val b = litByte(p, 0u64, i, 0u64)
+      val w = (b >> 6) & 3u64
+      if ((set[w] & (1u64 << (b & 63u64))) == 0u64) {
+        set[w] = set[w] | (1u64 << (b & 63u64))
+        cnt = cnt + 1u64
+      }
+    }
+    return byteSetPrefilter(p, off, set, cnt)
+  }
+  // literals sharing a prefix of 3 bytes or more: memmem of that prefix
+  if (n > 1u64) {
+    var cp = LIT_LEN
+    for (i in 0u64 until n) { if (litLen(p, 0u64, i) < cp) { cp = litLen(p, 0u64, i) } }
+    for (i in 1u64 until n) {
+      var j = 0u64
+      while (j < cp) decreases (cp - j) {
+        if (litByte(p, 0u64, i, j) != litByte(p, 0u64, 0u64, j)) { cp = j }
+        else { j = j + 1u64 }
+      }
+    }
+    if (cp >= 3u64) {
+      for (j in 0u64 until 8u64) { if (j < cp) { wr8(p, off +% PF_HDR +% j, litByte(p, 0u64, 0u64, j)) } }
+      val (q1, q2) = rarePair(p, off +% PF_HDR, cp)
+      pfSet(p, off, PF_MEMMEM, cp, q1, q2, 0u64)
+      return PF_HDR +% cp
+    }
+  }
+  if (n == 1u64) {
+    val l = litLen(p, 0u64, 0u64)
+    for (j in 0u64 until 8u64) { if (j < l) { wr8(p, off +% PF_HDR +% j, litByte(p, 0u64, 0u64, j)) } }
+    val (r1, r2) = rarePair(p, off +% PF_HDR, l)
+    pfSet(p, off, PF_MEMMEM, l, r1, r2, 0u64)
+    return PF_HDR +% l
+  }
+  // Teddy over the first min(3, shortest) bytes
+  if (!stageFromSeq(p)) { return PF_HDR }
+  val len = teddyBuild(p, off)
+  if (len == 0u64) {
+    pfSet(p, off, PF_NONE, 0u64, 0u64, 0u64, 0u64)
+    return PF_HDR
+  }
+  len
+}
+
+// Drops every literal that has another one as a proper prefix (it adds no candidate).
+fun seqMinimize(p: &mut Bytes) {
+  val n = seqCount(p, 0u64)
+  seqSet(p, 2u64, 0u64, false)
+  for (i in 0u64 until n) {
+    val li = litLen(p, 0u64, i)
+    val wi = litWord(p, 0u64, i)
+    var covered = false
+    for (j in 0u64 until n) {
+      val lj = litLen(p, 0u64, j)
+      if (j != i && lj <= li && (lj < li || j < i)) {
+        val mask = if (lj >= 8u64) { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << ((lj * 8u64) & 63u64)) -% 1u64 }
+        if ((wi & mask) == (litWord(p, 0u64, j) & mask)) { covered = true }
+      }
+    }
+    if (!covered) { seqPush(p, 2u64, wi, li, false) }
+  }
+  seqCopy(p, 0u64, 2u64)
+}
+
+// Shufti tables of a byte set (4 words of bits): lo[b & 15] & hi[b >> 4] is non-zero
+// exactly for members, with one bucket per distinct low-nibble pattern (the ninth and
+// later patterns share bucket 7: members still pass, as can a few others).
+fun shuftiTables(p: &mut Bytes, at: U64, set: &Array<U64, 4>) {
+  var pats = [0u64; 8]
+  var npat = 0u64
+  fillBytes(p, at, 32u64, 0u8)
+  for (h in 0u64 until 16u64) {
+    var lows = 0u64
+    for (l in 0u64 until 16u64) {
+      val b = h * 16u64 + l
+      if ((set[(b >> 6) & 3u64] & (1u64 << (b & 63u64))) != 0u64) { lows = lows | (1u64 << l) }
+    }
+    if (lows != 0u64) {
+      var bucket = 8u64
+      for (k in 0u64 until 8u64) { if (k < npat && pats[k] == lows) { bucket = k } }
+      if (bucket == 8u64) {
+        if (npat < 8u64) { bucket = npat; pats[npat] = lows; npat = npat + 1u64 }
+        else { bucket = 7u64; pats[7] = pats[7] | lows }
+      }
+      wr8(p, at +% 16u64 +% h, rd8(p, at +% 16u64 +% h) | (1u64 << (bucket & 7u64)))
+    }
+  }
+  for (k in 0u64 until 8u64) {
+    if (k < npat) {
+      for (l in 0u64 until 16u64) {
+        if ((pats[k] & (1u64 << l)) != 0u64) { wr8(p, at +% l, rd8(p, at +% l) | (1u64 << k)) }
+      }
+    }
+  }
+}
+
+fun prefilterProps(p: &Bytes, root: U64, off: U64, len: U64): U64 =
+  if (literalOnly(p, root) > 0u64) { PR_LITERAL } else { slot(p, SL_PFPROPS) }
+
+// ---------------------------------------------------------------- run time
+
+// The first position >= from where one of the bytes a, b, c is (n of them: 1 to 3).
+fun findBytes(hay: &Bytes, from: U64, n: U64, a: U8, b: U8, c: U8): U64 {
+  if (from > hay.len) { return NO_MATCH }
+  val va = Vec<U8, 16>.splat(a)
+  val vb = Vec<U8, 16>.splat(if (n >= 2u64) { b } else { a })
+  val vc = Vec<U8, 16>.splat(if (n >= 3u64) { c } else { a })
+  var i = from
+  if (n == 1u64) {
+    // memchr: one compare per vector
+    while (hay.len - i >= 64u64) decreases (hay.len - i) {
+      val m0 = Vec<U8, 16>.loadLe(hay, i).eq(va)
+      val m1 = Vec<U8, 16>.loadLe(hay, i + 16u64).eq(va)
+      val m2 = Vec<U8, 16>.loadLe(hay, i + 32u64).eq(va)
+      val m3 = Vec<U8, 16>.loadLe(hay, i + 48u64).eq(va)
+      if (maxLane((m0 | m1) | (m2 | m3)) != 0u8) {
+        val m = laneMask(m0) | (laneMask(m1) << 16) | (laneMask(m2) << 32) | (laneMask(m3) << 48)
+        return i +% ctz(m).toU64()
+      }
+      i = i + 64u64
+    }
+  } else if (n == 2u64) {
+    while (hay.len - i >= 64u64) decreases (hay.len - i) {
+      val x0 = Vec<U8, 16>.loadLe(hay, i)
+      val x1 = Vec<U8, 16>.loadLe(hay, i + 16u64)
+      val x2 = Vec<U8, 16>.loadLe(hay, i + 32u64)
+      val x3 = Vec<U8, 16>.loadLe(hay, i + 48u64)
+      val m0 = x0.eq(va) | x0.eq(vb)
+      val m1 = x1.eq(va) | x1.eq(vb)
+      val m2 = x2.eq(va) | x2.eq(vb)
+      val m3 = x3.eq(va) | x3.eq(vb)
+      if (maxLane((m0 | m1) | (m2 | m3)) != 0u8) {
+        val m = laneMask(m0) | (laneMask(m1) << 16) | (laneMask(m2) << 32) | (laneMask(m3) << 48)
+        return i +% ctz(m).toU64()
+      }
+      i = i + 64u64
+    }
+  }
+  while (i <= hay.len && hay.len - i >= 64u64) decreases (hay.len - i) {
+    val x0 = Vec<U8, 16>.loadLe(hay, i)
+    val x1 = Vec<U8, 16>.loadLe(hay, i + 16u64)
+    val x2 = Vec<U8, 16>.loadLe(hay, i + 32u64)
+    val x3 = Vec<U8, 16>.loadLe(hay, i + 48u64)
+    val m0 = x0.eq(va) | x0.eq(vb) | x0.eq(vc)
+    val m1 = x1.eq(va) | x1.eq(vb) | x1.eq(vc)
+    val m2 = x2.eq(va) | x2.eq(vb) | x2.eq(vc)
+    val m3 = x3.eq(va) | x3.eq(vb) | x3.eq(vc)
+    if (maxLane((m0 | m1) | (m2 | m3)) != 0u8) {
+      val m = laneMask(m0) | (laneMask(m1) << 16) | (laneMask(m2) << 32) | (laneMask(m3) << 48)
+      return i +% ctz(m).toU64()
+    }
+    i = i + 64u64
+  }
+  while (i <= hay.len && hay.len - i >= 16u64) decreases (hay.len - i) {
+    val x = Vec<U8, 16>.loadLe(hay, i)
+    val m = laneMask(x.eq(va) | x.eq(vb) | x.eq(vc))
+    if (m != 0u64) { return i +% ctz(m).toU64() }
+    i = i + 16u64
+  }
+  if (i < hay.len && hay.len >= 16u64) {
+    // the last bytes: one vector ending at the end, its lanes before i shifted out
+    val b = hay.len - 16u64
+    val x = Vec<U8, 16>.loadLe(hay, b)
+    val m = laneMask(x.eq(va) | x.eq(vb) | x.eq(vc)) >> ((i -% b) & 15u64)
+    if (m != 0u64) { return i +% ctz(m).toU64() }
+    return NO_MATCH
+  }
+  while (i < hay.len) decreases (hay.len - i) {
+    val x = hay[i]
+    if (x == a || (n >= 2u64 && x == b) || (n >= 3u64 && x == c)) { return i }
+    i = i + 1u64
+  }
+  NO_MATCH
+}
+
+// The first position >= from whose byte is in the shufti set (tables lo, hi).
+fun findShufti(hay: &Bytes, from: U64, lo: Vec<U8, 16>, hi: Vec<U8, 16>): U64 {
+  if (from > hay.len) { return NO_MATCH }
+  val low4 = Vec<U8, 16>.splat(15u8)
+  val zero = Vec<U8, 16>.splat(0u8)
+  var i = from
+  while (hay.len - i >= 32u64) decreases (hay.len - i) {
+    val x0 = Vec<U8, 16>.loadLe(hay, i)
+    val x1 = Vec<U8, 16>.loadLe(hay, i + 16u64)
+    val t0 = lookup16(lo, x0 & low4) & lookup16(hi, x0 >> 4)
+    val t1 = lookup16(lo, x1 & low4) & lookup16(hi, x1 >> 4)
+    if (maxLane(t0 | t1) != 0u8) {
+      val m = (laneMask(t0.eq(zero)) | (laneMask(t1.eq(zero)) << 16)) ^ 0xFFFFFFFFu64
+      return i +% ctz(m).toU64()
+    }
+    i = i + 32u64
+  }
+  if (i < hay.len && hay.len >= 16u64) {
+    // the last bytes: a vector, then one ending at the end, its lanes before i shifted out
+    if (hay.len - i >= 16u64) {
+      val x = Vec<U8, 16>.loadLe(hay, i)
+      val t = lookup16(lo, x & low4) & lookup16(hi, x >> 4)
+      val m = laneMask(t.eq(zero)) ^ 0xFFFFu64
+      if (m != 0u64) { return i +% ctz(m).toU64() }
+      i = i + 16u64
+    }
+    if (i >= hay.len) { return NO_MATCH }
+    val b = hay.len - 16u64
+    val x = Vec<U8, 16>.loadLe(hay, b)
+    val t = lookup16(lo, x & low4) & lookup16(hi, x >> 4)
+    val m = (laneMask(t.eq(zero)) ^ 0xFFFFu64) >> ((i -% b) & 15u64)
+    if (m != 0u64) { return i +% ctz(m).toU64() }
+    return NO_MATCH
+  }
+  while (i < hay.len) decreases (hay.len - i) {
+    val b = hay[i].toU64()
+    if ((shuftiLane(lo, b & 15u64) & shuftiLane(hi, b >> 4)) != 0u64) { return i }
+    i = i + 1u64
+  }
+  NO_MATCH
+}
+
+// lane k (0..15) of a table, without a run-time lane index
+fun shuftiLane(t: Vec<U8, 16>, k: U64): U64 {
+  val idx = Vec<U8, 16>.splat(k.truncU8())
+  lookup16(t, idx).lane(0).toU64()
+}
+
+// Is the needle at hay[p..], its lower-case letters matching either case when ci?
+fun needleAtFold(hay: &Bytes, p: U64, prog: &Bytes, at: U64, n: U64, ci: Bool): Bool {
+  if (!ci) { return needleAt(hay, p, prog, at, n) }
+  if (p > hay.len || n > hay.len - p) { return false }
+  for (i in 0u64 until n) {
+    if (!foldMatches(hay[p + i].toU64(), rd8(prog, at +% i))) { return false }
+  }
+  true
+}
+
+// Is the needle (n bytes at prog[at..]) at hay[p..]?
+fun needleAt(hay: &Bytes, p: U64, prog: &Bytes, at: U64, n: U64): Bool {
+  if (p > hay.len || n > hay.len - p || at > prog.len || n > prog.len - at) { return false }
+  var i = 0u64
+  while (i < n && n - i >= 8u64) decreases (n - i) {
+    if (hay.loadLe64(p + i) != prog.loadLe64(at + i)) { return false }
+    i = i + 8u64
+  }
+  while (i < n) decreases (n - i) {
+    if (hay[p + i] != prog[at + i]) { return false }
+    i = i + 1u64
+  }
+  true
+}
+
+// The first occurrence at or after `from` of the needle (n bytes at prog[at..], with rare
+// offsets r1, r2): candidates where both rare bytes are in place, 32 positions a step.
+fun findNeedle(hay: &Bytes, from: U64, prog: &Bytes, at: U64, n: U64, r1: U64, r2: U64, ci: Bool): U64 {
+  if (n == 0u64 || n > hay.len || from > hay.len - n || r1 >= n || r2 >= n) {
+    return if (n == 0u64 && from <= hay.len) { from } else { NO_MATCH }
+  }
+  if (n == 1u64) {
+    val b = rd8(prog, at).truncU8()
+    if (ci && isLower(b.toU64())) { return findBytes(hay, from, 2u64, b, b - 32u8, b) }
+    return findBytes(hay, from, 1u64, b, b, b)
+  }
+  val b1 = rd8(prog, at +% r1).truncU8()
+  val b2 = rd8(prog, at +% r2).truncU8()
+  val f1 = if (ci && isLower(b1.toU64())) { 32u8 } else { 0u8 }
+  val f2 = if (ci && isLower(b2.toU64())) { 32u8 } else { 0u8 }
+  val v1 = Vec<U8, 16>.splat(b1)
+  val v2 = Vec<U8, 16>.splat(b2)
+  val g1 = Vec<U8, 16>.splat(f1)
+  val g2 = Vec<U8, 16>.splat(f2)
+  // the needle's first 8 bytes as a word, the case-folding bits, and the mask of its length:
+  // a candidate with 8 bytes of room is checked by one compare (then the rest, if longer)
+  var head = 0u64
+  var fold = 0u64
+  for (j in 0u64 until 8u64) {
+    if (j < n) {
+      val c = rd8(prog, at +% j)
+      head = head | (c << (j * 8u64))
+      if (ci && isLower(c)) { fold = fold | (32u64 << (j * 8u64)) }
+    }
+  }
+  val mask = if (n >= 8u64) { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << ((n * 8u64) & 63u64)) -% 1u64 }
+  scanNeedle(hay, from, prog, at, n, r1, r2, ci, b1, b2, f1, f2, v1, v2, g1, g2, head, fold, mask)
+}
+
+// findNeedle's scan, its needle's vectors and words given (countNeedle sets them up once).
+fun scanNeedle(hay: &Bytes, from: U64, prog: &Bytes, at: U64, n: U64, r1: U64, r2: U64, ci: Bool, b1: U8, b2: U8,
+    f1: U8, f2: U8, v1: Vec<U8, 16>, v2: Vec<U8, 16>, g1: Vec<U8, 16>, g2: Vec<U8, 16>, head: U64, fold: U64, mask: U64): U64 {
+  if (n == 0u64 || n > hay.len || from > hay.len - n || r1 >= n || r2 >= n) { return NO_MATCH }
+  val last = hay.len - n            // the last start position
+  var i = from
+  // block positions i .. i + 31 need hay[i + r + 31] for both rare offsets; the loop
+  // without case folding when neither rare byte folds
+  if (f1 == 0u8 && f2 == 0u8) {
+    while (last - i >= 32u64) decreases (last - i) {
+      val a0 = Vec<U8, 16>.loadLe(hay, i + r1).eq(v1) & Vec<U8, 16>.loadLe(hay, i + r2).eq(v2)
+      val a1 = Vec<U8, 16>.loadLe(hay, i + r1 + 16u64).eq(v1) & Vec<U8, 16>.loadLe(hay, i + r2 + 16u64).eq(v2)
+      if (maxLane(a0 | a1) != 0u8) {
+        var m = laneMask(a0) | (laneMask(a1) << 16)
+        while (m != 0u64) decreases (m) {
+          val p = i +% ctz(m).toU64()
+          if (p <= hay.len && hay.len - p >= 8u64) {
+            if (((hay.loadLe64(p) | fold) & mask) == head && (n <= 8u64 || needleAtFold(hay, p, prog, at, n, ci))) { return p }
+          } else if (needleAtFold(hay, p, prog, at, n, ci)) { return p }
+          m = m & (m - 1u64)
+        }
+      }
+      i = i + 32u64
+    }
+  } else {
+    while (last - i >= 32u64) decreases (last - i) {
+      val a0 = (Vec<U8, 16>.loadLe(hay, i + r1) | g1).eq(v1) & (Vec<U8, 16>.loadLe(hay, i + r2) | g2).eq(v2)
+      val a1 = (Vec<U8, 16>.loadLe(hay, i + r1 + 16u64) | g1).eq(v1) & (Vec<U8, 16>.loadLe(hay, i + r2 + 16u64) | g2).eq(v2)
+      if (maxLane(a0 | a1) != 0u8) {
+        var m = laneMask(a0) | (laneMask(a1) << 16)
+        while (m != 0u64) decreases (m) {
+          val p = i +% ctz(m).toU64()
+          if (p <= hay.len && hay.len - p >= 8u64) {
+            if (((hay.loadLe64(p) | fold) & mask) == head && (n <= 8u64 || needleAtFold(hay, p, prog, at, n, ci))) { return p }
+          } else if (needleAtFold(hay, p, prog, at, n, ci)) { return p }
+          m = m & (m - 1u64)
+        }
+      }
+      i = i + 32u64
+    }
+  }
+  while (i <= last) decreases (last + 1u64 - i) {
+    if ((hay[i + r1] | f1) == b1 && (hay[i + r2] | f2) == b2 && needleAtFold(hay, i, prog, at, n, ci)) { return i }
+    i = i + 1u64
+  }
+  NO_MATCH
+}
+
+
+// The number of non-overlapping occurrences from `from` (find_iter's count of a literal): the
+// needle set up once, then findNeedle's scan from each occurrence's end.
+fun countNeedle(hay: &Bytes, from: U64, prog: &Bytes, at: U64, n: U64, r1: U64, r2: U64, ci: Bool): U64 {
+  if (n < 2u64 || n > hay.len || r1 >= n || r2 >= n) {
+    var c = 0u64
+    var q = from
+    var fuel = hay.len +% 2u64
+    while (fuel > 0u64 && n > 0u64) decreases (fuel) {
+      fuel = fuel - 1u64
+      val p = findNeedle(hay, q, prog, at, n, r1, r2, ci)
+      if (p == NO_MATCH) { break }
+      c = c +% 1u64
+      q = p +% n
+    }
+    return c
+  }
+  val b1 = rd8(prog, at +% r1).truncU8()
+  val b2 = rd8(prog, at +% r2).truncU8()
+  val f1 = if (ci && isLower(b1.toU64())) { 32u8 } else { 0u8 }
+  val f2 = if (ci && isLower(b2.toU64())) { 32u8 } else { 0u8 }
+  val v1 = Vec<U8, 16>.splat(b1)
+  val v2 = Vec<U8, 16>.splat(b2)
+  val g1 = Vec<U8, 16>.splat(f1)
+  val g2 = Vec<U8, 16>.splat(f2)
+  // the needle's first 8 bytes as a word, the case-folding bits, and the mask of its length:
+  // a candidate with 8 bytes of room is checked by one compare (then the rest, if longer)
+  var head = 0u64
+  var fold = 0u64
+  for (j in 0u64 until 8u64) {
+    if (j < n) {
+      val c = rd8(prog, at +% j)
+      head = head | (c << (j * 8u64))
+      if (ci && isLower(c)) { fold = fold | (32u64 << (j * 8u64)) }
+    }
+  }
+  val mask = if (n >= 8u64) { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << ((n * 8u64) & 63u64)) -% 1u64 }
+  var c = 0u64
+  var q = from
+  var fuel = hay.len +% 2u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val p = scanNeedle(hay, q, prog, at, n, r1, r2, ci, b1, b2, f1, f2, v1, v2, g1, g2, head, fold, mask)
+    if (p == NO_MATCH) { break }
+    c = c +% 1u64
+    q = p +% n
+  }
+  c
+}
+
+// regex-automata's Prefilter::is_fast: memchr and memmem searches, Teddy over at least 3
+// bytes; a byte set is not (its candidates come too often).
+fun pfFast(p: &Bytes, off: U64): Bool {
+  val k = rd32(p, off)
+  k == PF_BYTES || k == PF_MEMMEM || (k == PF_TEDDY && rd32(p, off +% 24u64) >= 3u64)
+}
+
+// The program's prefilter: the first candidate position >= from, or NO_MATCH.
+fun pfFind(prog: &Bytes, hay: &Bytes, from: U64): U64 = pfFindAt(prog, ph(prog, H_PFOFF), hay, from)
+
+// The prefilter whose section is at `off`. Its fields are read after one length check
+// (sections are padded to PF_MIN bytes): a search calls this in its loop, where a check per
+// field would be paid on every entry.
+fun pfFindAt(prog: &Bytes, off: U64, hay: &Bytes, from: U64): U64 {
+  if (off > prog.len || prog.len - off < PF_MIN) { return from }
+  val kind = prog.loadLe32(off).toU64()
+  val n = prog.loadLe32(off + 4u64).toU64()
+  val d = off + PF_HDR
+  if (kind == PF_BYTES) { return findBytes(hay, from, n, prog[d], prog[d + 1u64], prog[d + 2u64]) }
+  if (kind == PF_MEMMEM) {
+    // (+24: the needle's offset in a match, between min and max: ciSkipPrefilter)
+    val so = prog.loadLe32(off + 24u64).toU64()
+    val mnOff = so & 0xFFFFu64
+    val mxOff = so >> 16
+    if (so == 0u64) {
+      return findNeedle(hay, from, prog, d, n, prog.loadLe32(off + 8u64).toU64(), prog.loadLe32(off + 12u64).toU64(),
+        prog.loadLe32(off + 20u64) != 0u32)
+    }
+    if (from > hay.len || hay.len - from < mnOff) { return NO_MATCH }
+    val q = findNeedle(hay, from + mnOff, prog, d, n, prog.loadLe32(off + 8u64).toU64(), prog.loadLe32(off + 12u64).toU64(),
+      prog.loadLe32(off + 20u64) != 0u32)
+    if (q == NO_MATCH) { return NO_MATCH }
+    return if (q >= from && q - from >= mxOff) { q - mxOff } else { from }
+  }
+  if (kind == PF_RANGES) {
+    return findRanges(hay, from, n, prog[d], prog[d + 1u64], prog[d + 2u64], prog[d + 3u64], prog[d + 4u64], prog[d + 5u64],
+      prog.loadLe32(off + PF_WSTART) != 0u32)
+  }
+  if (kind == PF_SHUFTI) { return findShufti(hay, from, Vec<U8, 16>.loadLe(prog, d), Vec<U8, 16>.loadLe(prog, d + 16u64)) }
+  if (kind == PF_TEDDY) {
+    val (q, l) = teddyFind(hay, from, prog, off)
+    return q
+  }
+  if (kind == PF_NEVER) { return NO_MATCH }
+  from
+}
+
+// A prefilter section of `len` bytes at `off` padded with zeros to PF_MIN: its length.
+fun padPrefilter(p: &mut Bytes, off: U64, len: U64): U64 {
+  if (len >= PF_MIN) { return len }
+  for (k in len until PF_MIN) { wr8(p, off +% k, 0u64) }
+  PF_MIN
+}
+
+fun pfKind(prog: &Bytes): U64 = rd32(prog, ph(prog, H_PFOFF))
+
+// ---------------------------------------------------------------- laws
+
+// The case-insensitive compares (needleAtFold, Teddy's verification, the CI memmem): for a
+// lower-case letter l, (h | 0x20) == l holds exactly for l and its upper case; any other
+// literal byte compares exactly. So folding finds every case variant and nothing else.
+fun foldMatches(h: U64, l: U64): Bool = if (isLower(l)) { (h | 32u64) == l } else { h == l }
+
+law fold_compare_exact(h: U64, l: U64): !(h < 256u64 && l < 256u64) ||
+  foldMatches(h, l) == (h == l || (isLower(l) && h == (l ^ 32u64)))
+  proof by bv
+
+// casePair's bit arithmetic: bit i (1..26) of word 1 is the upper-case letter 64 + i, and
+// bit i + 32 its lower case 96 + i.
+law case_pair_bits(i: U64): !(i >= 1u64 && i <= 26u64) ||
+  (isAsciiLetter(64u64 + i) && isLower(96u64 + i) && ((64u64 + i) | 32u64) == 96u64 + i)
+  proof by bv
+
+// wordLanes' test of a lane (byte arithmetic wrapping at 8 bits: digits, letters through
+// the 0x20 bit, the underscore) is exactly isWordByte.
+law word_test_exact(x: U64): !(x < 256u64) ||
+  ((((x -% 48u64) & 255u64) < 10u64 || (((x | 32u64) -% 97u64) & 255u64) < 26u64 || x == 95u64) == isWordByte(x))
+  proof by bv

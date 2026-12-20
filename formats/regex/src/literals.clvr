@@ -1,0 +1,300 @@
+package regex
+
+// Prefix literals: a finite set of byte strings such that every match of the pattern
+// starts with one of them (regex-syntax's literal::Extractor, simplified, with its default
+// limits: classes of at most 10 bytes, at most LIT_MAX literals of at most LIT_LEN bytes).
+// A literal is exact when the pattern can match it and nothing longer from there on that
+// path. The prefilter (prefilter.clvr) searches for them.
+//
+// Sets live on a stack in the compile scratch (S_LIT), SEQ_SIZE bytes each:
+//   +0 count  +4 1 when infinite (any string can start a match: no prefilter)
+//   +16 literals, 16 bytes each: +0 length, +1 exact, +8 up to 8 bytes
+// The tree is walked with an explicit stack of frames (no recursion), like the NFA
+// compiler.
+
+const LIT_MAX: U64 = 32u64
+const LIT_LEN: U64 = 8u64
+const LIT_CLASS_MAX: U64 = 10u64
+const SEQ_SIZE: U64 = 16u64 + LIT_MAX * 16u64
+const SEQ_STACK: U64 = 384u64                       // sets on the stack at most
+const LF_BASE: U64 = S_LIT + SEQ_STACK * SEQ_SIZE    // frames: 16 bytes each
+const LF_MAX: U64 = 1024u64
+const LT_FRAMES_END: U64 = LF_BASE + LF_MAX * 16u64  // (<= S_LIT + S_LIT_SIZE)
+
+inline fun seqAt(k: U64): U64 = S_LIT +% (k % SEQ_STACK) *% SEQ_SIZE
+inline fun litAt(k: U64, i: U64): U64 = seqAt(k) +% 16u64 +% (i & 31u64) *% 16u64
+fun seqCount(p: &Bytes, k: U64): U64 = rd32(p, seqAt(k))
+fun seqInf(p: &Bytes, k: U64): Bool = rd32(p, seqAt(k) +% 4u64) != 0u64
+fun litLen(p: &Bytes, k: U64, i: U64): U64 = rd8(p, litAt(k, i))
+fun litExact(p: &Bytes, k: U64, i: U64): Bool = rd8(p, litAt(k, i) +% 1u64) != 0u64
+fun litByte(p: &Bytes, k: U64, i: U64, j: U64): U64 = rd8(p, litAt(k, i) +% 8u64 +% (j & 7u64))
+
+fun seqSet(p: &mut Bytes, k: U64, count: U64, inf: Bool) {
+  wr32(p, seqAt(k), count)
+  wr32(p, seqAt(k) +% 4u64, if (inf) { 1u64 } else { 0u64 })
+}
+
+// Appends a literal (the first `len` bytes of word w) to set k; false when full.
+fun seqPush(p: &mut Bytes, k: U64, w: U64, len: U64, exact: Bool): Bool {
+  val n = seqCount(p, k)
+  if (n >= LIT_MAX) { return false }
+  val at = litAt(k, n)
+  wr8(p, at, len)
+  wr8(p, at +% 1u64, if (exact) { 1u64 } else { 0u64 })
+  wr64(p, at +% 8u64, w)
+  wr32(p, seqAt(k), n + 1u64)
+  true
+}
+
+fun litWord(p: &Bytes, k: U64, i: U64): U64 = rd64(p, litAt(k, i) +% 8u64)
+
+// Makes every literal of set k inexact.
+fun seqInexact(p: &mut Bytes, k: U64) {
+  val n = seqCount(p, k)
+  for (i in 0u64 until n) { wr8(p, litAt(k, i) +% 1u64, 0u64) }
+}
+
+// The set k := (set k) followed by (set k + 1) (Seq::cross_forward): exact literals are
+// extended by each literal of the right side; inexact ones stay as they are. When the
+// product would hold too many literals, set k is made inexact instead (still a correct
+// set of prefixes).
+fun seqCross(p: &mut Bytes, k: U64) {
+  val r = k +% 1u64
+  if (seqInf(p, k)) { return }
+  val n = seqCount(p, k)
+  val m = seqCount(p, r)
+  if (n > LIT_MAX || m > LIT_MAX) {
+    seqSet(p, k, 0u64, true)
+    return
+  }
+  var exacts = 0u64
+  for (i in 0u64 until n) { if (litExact(p, k, i)) { exacts = exacts + 1u64 } }
+  if (exacts == 0u64) { return }
+  if (seqInf(p, r)) {
+    seqInexact(p, k)
+    return
+  }
+  if ((n -% exacts) +% exacts *% m > LIT_MAX) {
+    seqInexact(p, k)
+    return
+  }
+  // build the product in set k + 2, then move it to k
+  val t = k +% 2u64
+  seqSet(p, t, 0u64, false)
+  for (i in 0u64 until n) {
+    val w = litWord(p, k, i)
+    val l = litLen(p, k, i)
+    if (!litExact(p, k, i)) { seqPush(p, t, w, l, false) }
+    else {
+      for (j in 0u64 until m) {
+        val w2 = litWord(p, r, j)
+        val l2 = litLen(p, r, j)
+        val total = l +% l2
+        val keep = if (total > LIT_LEN) { LIT_LEN } else { total }
+        // the bytes of the right literal after the l bytes of the left one
+        val shifted = if (l >= 8u64) { 0u64 } else { w2 << ((l * 8u64) & 63u64) }
+        val mask = if (l >= 8u64) { 0u64 } else { 0xFFFFFFFFFFFFFFFFu64 << ((l * 8u64) & 63u64) }
+        val joined = (w & ~mask) | (shifted & mask)
+        seqPush(p, t, joined, keep, litExact(p, r, j) && total <= LIT_LEN)
+      }
+    }
+  }
+  seqCopy(p, k, t)
+}
+
+fun seqCopy(p: &mut Bytes, dst: U64, src: U64) {
+  val n = seqCount(p, src)
+  seqSet(p, dst, n, seqInf(p, src))
+  for (i in 0u64 until n) {
+    wr64(p, litAt(dst, i), rd64(p, litAt(src, i)))
+    wr64(p, litAt(dst, i) +% 8u64, rd64(p, litAt(src, i) +% 8u64))
+  }
+}
+
+// Shortens every literal of set k to at most `len` bytes (inexact if cut), then drops
+// duplicates.
+fun seqTrim(p: &mut Bytes, k: U64, len: U64) {
+  val n = seqCount(p, k)
+  val t = k +% 2u64
+  seqSet(p, t, 0u64, seqInf(p, k))
+  for (i in 0u64 until n) {
+    val l = litLen(p, k, i)
+    val cut = l > len
+    val nl = if (cut) { len } else { l }
+    val mask = if (nl >= 8u64) { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << ((nl * 8u64) & 63u64)) -% 1u64 }
+    val w = litWord(p, k, i) & mask
+    val ex = litExact(p, k, i) && !cut
+    var dup = false
+    for (j in 0u64 until seqCount(p, t)) {
+      if (litLen(p, t, j) == nl && litWord(p, t, j) == w) {
+        dup = true
+        if (!ex) { wr8(p, litAt(t, j) +% 1u64, 0u64) }
+      }
+    }
+    if (!dup) { seqPush(p, t, w, nl, ex) }
+  }
+  seqCopy(p, k, t)
+}
+
+// Set k := (set k) or (set k + 1); over LIT_MAX literals, literals are shortened
+// (keeping prefixes), and the set becomes infinite if that does not help.
+fun seqUnion(p: &mut Bytes, k: U64) {
+  val r = k +% 1u64
+  if (seqInf(p, k)) { return }
+  if (seqInf(p, r)) {
+    seqSet(p, k, 0u64, true)
+    return
+  }
+  val n = seqCount(p, k)
+  val m = seqCount(p, r)
+  if (n +% m > LIT_MAX) {
+    // shorten both sides until they fit
+    var len = 4u64
+    var fits = false
+    while (len > 0u64 && !fits) decreases (len) {
+      seqTrim(p, k, len)
+      seqTrim(p, r, len)
+      if (seqCount(p, k) + seqCount(p, r) <= LIT_MAX) { fits = true } else { len = len - 1u64 }
+    }
+    if (!fits) {
+      seqSet(p, k, 0u64, true)
+      return
+    }
+  }
+  for (j in 0u64 until seqCount(p, r)) {
+    seqPush(p, k, litWord(p, r, j), litLen(p, r, j), litExact(p, r, j))
+  }
+  seqTrim(p, k, LIT_LEN)
+}
+
+fun pushLFrame(p: &mut Bytes, sp: U64, kind: U64, node: U64, x: U64): U64 {
+  if (sp >= LF_MAX) { return sp }
+  wr32(p, LF_BASE +% sp *% 16u64, kind)
+  wr32(p, LF_BASE +% sp *% 16u64 +% 4u64, node)
+  wr32(p, LF_BASE +% sp *% 16u64 +% 8u64, x)
+  sp + 1u64
+}
+
+// The prefix literals of the tree at `root`, as set 0 (S_LIT). false when the walk ran
+// out of room (then there are no usable literals).
+fun prefixLiterals(p: &mut Bytes, root: U64): Bool {
+  var sp = pushLFrame(p, 0u64, FR_NODE, root, 0u64)
+  var top = 0u64                      // sets on the stack
+  var fuel = 1u64 << 20
+  while (sp > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    if (top > SEQ_STACK - 4u64 || sp >= LF_MAX) { return false }
+    sp = sp - 1u64
+    val fk = rd32(p, LF_BASE +% sp *% 16u64)
+    val node = rd32(p, LF_BASE +% sp *% 16u64 +% 4u64)
+    val x = rd32(p, LF_BASE +% sp *% 16u64 +% 8u64)
+    if (fk == FR_NODE) {
+      val kind = hKind(p, node)
+      if (kind == H_LIT) {
+        seqSet(p, top, 0u64, false)
+        seqPush(p, top, hA(p, node), 1u64, true)
+        top = top + 1u64
+      } else if (kind == H_CLASS) {
+        val bm = bmAt(hA(p, node))
+        var cnt = 0u64
+        for (b in 0u64 until 256u64) { if (bmHas(p, bm, b)) { cnt = cnt + 1u64 } }
+        seqSet(p, top, 0u64, cnt > LIT_CLASS_MAX)
+        if (cnt <= LIT_CLASS_MAX) {
+          for (b in 0u64 until 256u64) { if (bmHas(p, bm, b)) { seqPush(p, top, b, 1u64, true) } }
+        }
+        top = top + 1u64
+      } else if (kind == H_UCLASS) {
+        // a Unicode class: the UTF-8 encodings of its members when there are at most 10
+        val a = hA(p, node)
+        val n = hB(p, node)
+        val cnt = ucChars(p, a, n, LIT_CLASS_MAX +% 1u64)
+        seqSet(p, top, 0u64, cnt > LIT_CLASS_MAX)
+        if (cnt <= LIT_CLASS_MAX) {
+          var i = 0u64
+          while (i < n && i < LIT_CLASS_MAX) decreases (LIT_CLASS_MAX - i) {
+            var c = scalarFrom(ucLo(p, a +% i))
+            val hi = scalarUpTo(ucHi(p, a +% i))
+            var k = 0u64
+            while (c <= hi && k <= LIT_CLASS_MAX) decreases (LIT_CLASS_MAX +% 1u64 -% k) {
+              if (!(c >= 0xD800u64 && c <= 0xDFFFu64)) {
+                val (w, len) = utf8Word(c)
+                seqPush(p, top, w, len, true)
+              }
+              c = c +% 1u64
+              k = k +% 1u64
+            }
+            i = i +% 1u64
+          }
+        }
+        top = top + 1u64
+      } else if (kind == H_EMPTY || kind == H_LOOK) {
+        seqSet(p, top, 0u64, false)
+        seqPush(p, top, 0u64, 0u64, true)
+        top = top + 1u64
+      } else if (kind == H_CAP) {
+        sp = pushLFrame(p, sp, FR_NODE, hC(p, node), 0u64)
+      } else if (kind == H_CAT) {
+        seqSet(p, top, 0u64, false)
+        seqPush(p, top, 0u64, 0u64, true)
+        top = top + 1u64
+        sp = pushLFrame(p, sp, FR_CAT, node, 0u64)
+      } else if (kind == H_ALT) {
+        seqSet(p, top, 0u64, false)
+        top = top + 1u64
+        sp = pushLFrame(p, sp, FR_ALT, node, 0u64)
+      } else if (kind == H_REP) {
+        sp = pushLFrame(p, sp, FR_REP, node, 0u64)
+        sp = pushLFrame(p, sp, FR_NODE, hC(p, node), 0u64)
+      } else {
+        // H_FAIL: no string at all
+        seqSet(p, top, 0u64, false)
+        top = top + 1u64
+      }
+    } else if (fk == FR_CAT || fk == FR_ALT) {
+      // the accumulator is set top - 1 (top - 2 once a child's set is above it)
+      if (top == 0u64) { return false }
+      if (x > 0u64) {
+        if (top < 2u64) { return false }
+        if (fk == FR_CAT) { seqCross(p, top - 2u64) } else { seqUnion(p, top - 2u64) }
+        top = top - 1u64
+      }
+      val acc = top - 1u64
+      val cnt = hB(p, node)
+      // a concatenation whose literals are all inexact gains nothing from its rest
+      var done = x >= cnt || seqInf(p, acc)
+      if (fk == FR_CAT && !done) {
+        var exacts = 0u64
+        for (i in 0u64 until seqCount(p, acc)) { if (litExact(p, acc, i)) { exacts = exacts + 1u64 } }
+        if (exacts == 0u64) { done = true }
+      }
+      if (!done) {
+        sp = pushLFrame(p, sp, fk, node, x +% 1u64)
+        sp = pushLFrame(p, sp, FR_NODE, hChild(p, node, x), 0u64)
+      }
+    } else if (fk == FR_REP) {
+      if (top == 0u64) { return false }
+      val k = top - 1u64
+      val mn = hA(p, node)
+      val mx = hB(p, node)
+      if (mn == 0u64) {
+        // x? or x*: x's literals (inexact unless at most once), or nothing
+        if (mx != 1u64) { seqInexact(p, k) }
+        seqSet(p, k + 1u64, 0u64, false)
+        seqPush(p, k + 1u64, 0u64, 0u64, true)
+        seqUnion(p, k)
+      } else {
+        // x{mn,..}: mn copies crossed (at most 8), inexact unless exactly mn of them;
+        // the child's set is kept at k + 3 (seqCross uses k + 1 and k + 2)
+        seqCopy(p, k + 3u64, k)
+        var i = 1u64
+        while (i < mn && i < 8u64) decreases (8u64 - i) {
+          seqCopy(p, k + 1u64, k + 3u64)
+          seqCross(p, k)
+          i = i + 1u64
+        }
+        if (mn > 8u64 || mx != mn) { seqInexact(p, k) }
+      }
+    } else { return false }
+  }
+  top == 1u64 && sp == 0u64
+}

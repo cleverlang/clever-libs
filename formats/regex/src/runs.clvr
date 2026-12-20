@@ -1,0 +1,584 @@
+package regex
+
+// Class runs: a pattern that is one byte class (or one byte) repeated greedily, c{m,n}
+// with m >= 1 (\w+, \d+, \s+, [^,]+, [a-z]{2,}, x{1,3}, ...). Its leftmost-first match from
+// a position is found without any automaton: the first run of class bytes there that is at
+// least m long; the match is its first min(run, n) bytes. (A shorter run cannot hold a
+// match: every start inside it sees fewer class bytes.) No look-arounds, no captures, no
+// empty matches, so find_iter's iteration needs nothing more.
+//
+// Word runs: look-arounds at the start, one byte of a class F, then greedily any number of
+// bytes of a class R, and possibly a word boundary at the end (\b, \b{end}, \>,
+// \b{end-half}) when it always holds there: R is exactly the word bytes and F word bytes,
+// so the run ends at a non-word byte or the end. (\b[A-Za-z_][A-Za-z0-9_]*\b, \b\w+\b,
+// (?m)^\w+, \b\d+.) Then every position whose byte is in F and where the looks hold starts
+// a match, which ends where the run of R does: the leftmost match starts at the first such
+// position. No automaton, and each byte is looked at once.
+//
+// Bounded word runs: look-arounds at the start, at least one of them a start-of-word
+// boundary (\b, \b{start}, \<, \b{start-half}, ASCII or Unicode), one byte class C within
+// the word bytes repeated greedily c{n,m} (n >= 1), and an end-of-word boundary (\b,
+// \b{end}, \>, \b{end-half}, ASCII or Unicode): \b[A-Z]{4,}\b, \b[a-z]{2,8}\b. Every byte
+// of C is a word byte (and ASCII, so the same character in Unicode mode), so between two
+// bytes of C neither boundary ever holds: a match is a whole maximal run [s, r) of C bytes
+// whose start looks hold at s, whose end look holds at r and whose length lies in [n, m];
+// when one of these fails, no match starts before r. (Without a start-of-word look a match
+// could start inside a run: such patterns are not taken.) These programs are word runs too
+// (PR_WORDRUN) with the end look + 1 in H_RUNLOOKS's bits 16 and up, and the bounds in
+// H_RUNMIN and H_RUNMAX. Their prefilter is the class's byte set (after a word byte no
+// candidate: PF_WSTART); when it is a range set, the search also requires the run's first
+// min(n, 16) bytes in the same vector step, so short runs cost no call at all.
+//
+// The program keeps the bounds and the sets (H_RUN*); a workspace keeps 256-byte
+// membership tables (W_RUNSET, W_RUNREST), filled when it meets the program. The first
+// byte is looked for byte by byte for a few bytes, then by the program's prefilter (a
+// byte-set search built from the class).
+
+const RUN_BYTE: U64 = 0x10000u64
+const RUN_SCALAR: U64 = 16u64       // bytes looked at one by one before the prefilter
+
+// Is the tree a class run (a greedy repetition, at least once, of a class or a byte)?
+fun classRunNode(p: &Bytes, root: U64): Bool {
+  if (hKind(p, root) != H_REP || !hGreedy(p, root) || hA(p, root) == 0u64) { return false }
+  val c = hKind(p, hC(p, root))
+  c == H_CLASS || c == H_LIT
+}
+
+// The class of a class-run tree as bitmap words (in set), and its size
+fun runSet(p: &Bytes, root: U64, set: &mut Array<U64, 4>): U64 {
+  val c = hC(p, root)
+  for (w in 0u64 until 4u64) { set[w] = 0u64 }
+  if (hKind(p, c) == H_LIT) {
+    val b = hA(p, c) & 255u64
+    set[(b >> 6) & 3u64] = 1u64 << (b & 63u64)
+    return 1u64
+  }
+  val bm = bmAt(hA(p, c))
+  var cnt = 0u64
+  for (w in 0u64 until 4u64) { set[w] = rd64(p, bm +% w *% 8u64) }
+  for (b in 0u64 until 256u64) { if ((set[(b >> 6) & 3u64] & (1u64 << (b & 63u64))) != 0u64) { cnt = cnt + 1u64 } }
+  cnt
+}
+
+// Writes the header fields of a class-run program.
+fun runHeader(p: &mut Bytes, root: U64) {
+  val c = hC(p, root)
+  wr32(p, H_RUNMIN, hA(p, root))
+  wr32(p, H_RUNMAX, hB(p, root))
+  wr32(p, H_RUNSET, if (hKind(p, c) == H_LIT) { RUN_BYTE | (hA(p, c) & 255u64) } else { hA(p, c) })
+}
+
+// Fills the workspace's membership tables from the program (prepare's slow path).
+fun runFill(ws: &mut Bytes, prog: &Bytes) {
+  val s = ph(prog, H_RUNSET)
+  val r = ph(prog, H_RUNREST)
+  val boff = ph(prog, H_BOFF)
+  for (b in 0u64 until 256u64) {
+    val inSet = if ((s & RUN_BYTE) != 0u64) { b == (s & 255u64) } else { bmHas(prog, boff +% s *% BMP_SIZE, b) }
+    wr8(ws, W_RUNSET +% b, if (inSet) { 1u64 } else { 0u64 })
+    val inRest = if (r == NONE32) { false } else if ((r & RUN_BYTE) != 0u64) { b == (r & 255u64) }
+      else { bmHas(prog, boff +% r *% BMP_SIZE, b) }
+    wr8(ws, W_RUNREST +% b, if (inRest) { 1u64 } else { 0u64 })
+  }
+}
+
+// The set of a class or byte node as a run set value (a bitmap index, or RUN_BYTE | byte)
+fun runSetOf(p: &Bytes, n: U64): U64 =
+  if (hKind(p, n) == H_LIT) { RUN_BYTE | (hA(p, n) & 255u64) } else { hA(p, n) }
+
+fun isClassOrByte(p: &Bytes, n: U64): Bool = hKind(p, n) == H_CLASS || hKind(p, n) == H_LIT
+
+// Is set (a class or byte node) exactly the word bytes? Within them?
+fun nodeWordness(p: &Bytes, n: U64): (Bool, Bool) {
+  var exact = true
+  var within = true
+  for (b in 0u64 until 256u64) {
+    val inSet = if (hKind(p, n) == H_LIT) { b == hA(p, n) } else { bmHas(p, bmAt(hA(p, n)), b) }
+    if (inSet != isWordByte(b)) { exact = false }
+    if (inSet && !isWordByte(b)) { within = false }
+  }
+  (exact, within)
+}
+
+// A word run (see above): (true, looks, F node, R node or NONE32), or (false, ..).
+fun wordRunNode(p: &Bytes, root: U64): (Bool, U64, U64, U64) {
+  if (hKind(p, root) != H_CAT) { return (false, 0u64, 0u64, 0u64) }
+  val cnt = hB(p, root)
+  var i = 0u64
+  var looks = 0u64
+  while (i < cnt) decreases (cnt - i) {
+    if (hKind(p, hChild(p, root, i)) != H_LOOK) { break }
+    looks = looks | (1u64 << (hA(p, hChild(p, root, i)) & 15u64))
+    i = i + 1u64
+  }
+  if (i >= cnt) { return (false, 0u64, 0u64, 0u64) }
+  val c = hChild(p, root, i)
+  var first = NONE32
+  var rest = NONE32
+  if (hKind(p, c) == H_REP && hGreedy(p, c) && hA(p, c) == 1u64 && hB(p, c) == NONE32 && isClassOrByte(p, hC(p, c))) {
+    first = hC(p, c)
+    rest = hC(p, c)
+    i = i + 1u64
+  } else if (isClassOrByte(p, c)) {
+    first = c
+    i = i + 1u64
+    if (i < cnt) {
+      val r = hChild(p, root, i)
+      if (hKind(p, r) == H_REP && hGreedy(p, r) && hA(p, r) == 0u64 && hB(p, r) == NONE32 && isClassOrByte(p, hC(p, r))) {
+        rest = hC(p, r)
+        i = i + 1u64
+      }
+    }
+  } else { return (false, 0u64, 0u64, 0u64) }
+  if (i == cnt - 1u64 && rest != NONE32) {
+    // a final word boundary, kept only when it always holds where the run ends
+    val e = hChild(p, root, i)
+    val k = hA(p, e)
+    if (hKind(p, e) == H_LOOK && (k == LK_WORD || k == LK_WEND || k == LK_WEND_HALF)) {
+      val (restExact, restWithin) = nodeWordness(p, rest)
+      val (firstExact, firstWithin) = nodeWordness(p, first)
+      if (restExact && firstWithin) { i = i + 1u64 }
+    }
+  }
+  if (i != cnt) { return (false, 0u64, 0u64, 0u64) }
+  (true, looks, first, rest)
+}
+
+// Writes the header fields of a word-run program.
+fun wordRunHeader(p: &mut Bytes, looks: U64, first: U64, rest: U64) {
+  wr32(p, H_RUNMIN, 1u64)
+  wr32(p, H_RUNMAX, NONE32)
+  wr32(p, H_RUNSET, runSetOf(p, first))
+  wr32(p, H_RUNREST, if (rest == NONE32) { NONE32 } else { runSetOf(p, rest) })
+  wr32(p, H_RUNLOOKS, looks)
+}
+
+// The leftmost-first match of a word-run program at or after `start`: (found, s, e).
+fun wordRunFind(ws: &Bytes, prog: &Bytes, hay: &Bytes, start: U64): (Bool, U64, U64) {
+  val looks = ph(prog, H_RUNLOOKS)
+  if (looks > 0xFFFFu64) { return brunFind(ws, prog, hay, start) }
+  var s = start
+  var fuel = hay.len +% 1u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    s = runStart(ws, prog, hay, s)
+    if (s == NO_MATCH || s >= hay.len) { return (false, 0u64, 0u64) }
+    if (looks == 0u64 || looksHold(hay, s, looks)) { return (true, s, restEnd(ws, hay, s + 1u64)) }
+    s = s + 1u64
+  }
+  (false, 0u64, 0u64)
+}
+
+// The end of the run of R bytes from `at` (no R: `at`).
+fun restEnd(ws: &Bytes, hay: &Bytes, at: U64): U64 {
+  if (ws.len < WS_FIXED) { return at }
+  var r = at
+  while (r < hay.len) decreases (hay.len - r) {
+    if (ws[W_RUNREST + hay[r].toU64()] == 0u8) { break }
+    r = r + 1u64
+  }
+  r
+}
+
+// The number of find_iter matches of a word-run program from `start`.
+fun wordRunCount(ws: &Bytes, prog: &Bytes, hay: &Bytes, start: U64): U64 {
+  val looks = ph(prog, H_RUNLOOKS)
+  if (looks > 0xFFFFu64) { return brunCount(ws, prog, hay, start) }
+  var c = 0u64
+  var s = start
+  var fuel = hay.len +% 1u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    s = runStart(ws, prog, hay, s)
+    if (s == NO_MATCH || s >= hay.len) { return c }
+    if (looks == 0u64 || looksHold(hay, s, looks)) {
+      c = c +% 1u64
+      s = restEnd(ws, hay, s + 1u64)
+    } else { s = s + 1u64 }
+  }
+  c
+}
+
+// The first position >= from holding a class byte, or NO_MATCH.
+fun runStart(ws: &Bytes, prog: &Bytes, hay: &Bytes, from: U64): U64 {
+  if (ws.len < WS_FIXED) { return NO_MATCH }
+  var i = from
+  var n = 0u64
+  while (i < hay.len && n < RUN_SCALAR) decreases (hay.len - i) {
+    if (ws[W_RUNSET + hay[i].toU64()] != 0u8) { return i }
+    i = i + 1u64
+    n = n + 1u64
+  }
+  if (i >= hay.len) { return NO_MATCH }
+  val k = pfKind(prog)
+  if (k == PF_BYTES || k == PF_RANGES || k == PF_SHUFTI) { return pfFind(prog, hay, i) }
+  while (i < hay.len) decreases (hay.len - i) {
+    if (ws[W_RUNSET + hay[i].toU64()] != 0u8) { return i }
+    i = i + 1u64
+  }
+  NO_MATCH
+}
+
+// The end of the run of class bytes that starts at s.
+fun runEnd(ws: &Bytes, hay: &Bytes, s: U64): U64 {
+  if (ws.len < WS_FIXED) { return s }
+  var r = s
+  while (r < hay.len) decreases (hay.len - r) {
+    if (ws[W_RUNSET + hay[r].toU64()] == 0u8) { break }
+    r = r + 1u64
+  }
+  r
+}
+
+// The leftmost-first match at or after `start`: (found, s, e).
+fun runFind(ws: &Bytes, prog: &Bytes, hay: &Bytes, start: U64): (Bool, U64, U64) {
+  val mn = ph(prog, H_RUNMIN)
+  val mx = ph(prog, H_RUNMAX)
+  var s = start
+  var fuel = hay.len +% 1u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    s = runStart(ws, prog, hay, s)
+    if (s == NO_MATCH || s >= hay.len) { return (false, 0u64, 0u64) }
+    val r = runEnd(ws, hay, s)
+    if (r <= s) { return (false, 0u64, 0u64) }
+    if (r - s >= mn) {
+      return (true, s, if (mx != NONE32 && r - s > mx) { s + mx } else { r })
+    }
+    s = r
+  }
+  (false, 0u64, 0u64)
+}
+
+// The number of find_iter matches from `start`.
+fun runCount(ws: &Bytes, prog: &Bytes, hay: &Bytes, start: U64): U64 {
+  val mn = ph(prog, H_RUNMIN)
+  val mx = ph(prog, H_RUNMAX)
+  var c = 0u64
+  var s = start
+  var fuel = hay.len +% 1u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    s = runStart(ws, prog, hay, s)
+    if (s == NO_MATCH || s >= hay.len) { return c }
+    val r = runEnd(ws, hay, s)
+    if (r <= s) { return c }
+    val len = r - s
+    if (len >= mn) {
+      // a run holds len / mx matches of mx bytes, then one more if the rest reaches mn
+      if (mx == NONE32 || len <= mx) { c = c +% 1u64 }
+      else if (mx == 0u64) { return c }
+      else {
+        val full = len / mx
+        val rest = len % mx
+        c = c +% full +% (if (rest >= mn) { 1u64 } else { 0u64 })
+      }
+    }
+    s = r
+  }
+  c
+}
+
+// ---------------------------------------------------------------- Unicode class runs
+
+// A Unicode class repeated greedily at least once (\w+, \p{L}+, \d{2,}, \S+ in Unicode
+// mode): a match is the first run of member characters at least `min` long, its first
+// `max` characters (bounds count characters). Membership: a bitmap of the BMP (8 KiB) and the
+// ranges past it, in the program (H_UROFF, H_URN of them). A byte that does not start the
+// encoding of a scalar value (invalid UTF-8) is never a member, as in the class's automaton.
+// No look-arounds, no captures, no empty matches.
+
+const UR_BMP: U64 = 8192u64
+const UR_MAX: U64 = 4096u64
+
+// (only for classes dense in text, with ASCII letters or the space: scanning character by
+// character beats a lazy DFA where most characters are members; for sparse classes such as
+// \p{Greek} or \d the DFA skips non-members faster)
+fun ucRunNode(p: &Bytes, root: U64): Bool {
+  // (and short minimums: a long required run, as \w{40}, matches rarely, and the DFA's scan
+  // between matches is the faster one)
+  if (hKind(p, root) != H_REP || !hGreedy(p, root) || hA(p, root) == 0u64 || hA(p, root) > 3u64 || hKind(p, hC(p, root)) != H_UCLASS) { return false }
+  val c = hC(p, root)
+  ucHas(p, hA(p, c), hB(p, c), 101u64) || ucHas(p, hA(p, c), hB(p, c), 32u64)
+}
+
+// Writes the membership section of the run class at `off`: its size (0 when the class has
+// more than UR_MAX ranges past the BMP).
+fun ucRunBuild(p: &mut Bytes, root: U64, off: U64): U64 {
+  val c = hC(p, root)
+  val a = hA(p, c)
+  val n = hB(p, c)
+  fillBytes(p, off, UR_BMP, 0u8)
+  var big = 0u64
+  var i = 0u64
+  while (i < n && i < UCLS_CAP) decreases (UCLS_CAP - i) {
+    val lo = scalarFrom(ucLo(p, a +% i))
+    val hi = scalarUpTo(ucHi(p, a +% i))
+    // the BMP part, word by word where whole words are in
+    var cp = lo
+    var fuel = 0x10000u64
+    while (cp <= hi && cp < 0x10000u64 && fuel > 0u64) decreases (fuel) {
+      fuel = fuel - 1u64
+      val w = off +% (cp >> 6) *% 8u64
+      if ((cp & 63u64) == 0u64 && hi >= cp +% 63u64) {
+        wr64(p, w, 0xFFFFFFFFFFFFFFFFu64)
+        cp = cp +% 64u64
+      } else {
+        wr64(p, w, rd64(p, w) | (1u64 << (cp & 63u64)))
+        cp = cp +% 1u64
+      }
+    }
+    if (hi >= 0x10000u64) {
+      if (big >= UR_MAX) { return 0u64 }
+      val l2 = if (lo < 0x10000u64) { 0x10000u64 } else { lo }
+      wr64(p, off +% UR_BMP +% big *% 8u64, (l2 << 32) | hi)
+      big = big +% 1u64
+    }
+    i = i + 1u64
+  }
+  wr32(p, H_URN, big)
+  wr32(p, H_RUNMIN, hA(p, root))
+  wr32(p, H_RUNMAX, hB(p, root))
+  UR_BMP +% big *% 8u64
+}
+
+// Is cp in the run class (section at off, nb ranges past the BMP)?
+inline fun ucRunHas(prog: &Bytes, off: U64, nb: U64, cp: U64): Bool {
+  if (cp < 0x10000u64) { return ((rd64(prog, off +% (cp >> 6) *% 8u64) >> (cp & 63u64)) & 1u64) != 0u64 }
+  var lo = 0u64
+  var hi = nb
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + (hi - lo) / 2u64
+    val e = rd64(prog, off +% UR_BMP +% mid *% 8u64)
+    if ((e & 0xFFFFFFFFu64) < cp) { lo = mid + 1u64 }
+    else if ((e >> 32) > cp) { hi = mid }
+    else { return true }
+  }
+  false
+}
+
+// The member character at hay[i..]: its length, 0 when there is none (a non-member, or a
+// byte that does not start a scalar value's encoding); the length to skip in the second.
+fun ucRunAt(prog: &Bytes, off: U64, nb: U64, a0: U64, a1: U64, hay: &Bytes, i: U64): (U64, U64) {
+  if (i >= hay.len) { return (0u64, 1u64) }
+  val b = hay[i].toU64()
+  if (b < 0x80u64) {
+    val w = if (b < 64u64) { a0 } else { a1 }
+    return (if (((w >> (b & 63u64)) & 1u64) != 0u64) { 1u64 } else { 0u64 }, 1u64)
+  }
+  val (cp, n) = decodeAt(hay, i, hay.len)
+  if (cp == CP_NONE) { return (0u64, 1u64) }
+  (if (ucRunHas(prog, off, nb, cp)) { n } else { 0u64 }, n)
+}
+
+// The leftmost-first match of a Unicode class run at or after `start`: (found, s, e).
+fun ucRunFind(prog: &Bytes, hay: &Bytes, start: U64): (Bool, U64, U64) {
+  val off = ph(prog, H_UROFF)
+  val nb = ph(prog, H_URN)
+  val mn = ph(prog, H_RUNMIN)
+  val mx = ph(prog, H_RUNMAX)
+  val a0 = rd64(prog, off)
+  val a1 = rd64(prog, off +% 8u64)
+  var i = start
+  var fuel = hay.len +% 1u64
+  while (fuel > 0u64 && i < hay.len) decreases (fuel) {
+    fuel = fuel - 1u64
+    val (m, skip) = ucRunAt(prog, off, nb, a0, a1, hay, i)
+    if (m == 0u64) { i = i +% skip }
+    else {
+      // the run from i: its characters, cut at max
+      val s = i
+      var e = i
+      var chars = 0u64
+      var f2 = hay.len +% 1u64
+      while (f2 > 0u64 && e < hay.len) decreases (f2) {
+        f2 = f2 - 1u64
+        if (mx != NONE32 && chars >= mx) { break }
+        val (m2, k2) = ucRunAt(prog, off, nb, a0, a1, hay, e)
+        if (m2 == 0u64) { break }
+        e = e +% m2
+        chars = chars +% 1u64
+      }
+      if (chars >= mn) { return (true, s, e) }
+      // too short: no match starts inside this run
+      i = if (e > i) { e } else { i +% 1u64 }
+    }
+  }
+  (false, 0u64, 0u64)
+}
+
+// find_iter's number of matches of a Unicode class run from `start`, in one scan.
+fun ucRunCount(prog: &Bytes, hay: &Bytes, start: U64): U64 {
+  val off = ph(prog, H_UROFF)
+  val nb = ph(prog, H_URN)
+  val mn = ph(prog, H_RUNMIN)
+  val mx = ph(prog, H_RUNMAX)
+  val a0 = rd64(prog, off)
+  val a1 = rd64(prog, off +% 8u64)
+  var c = 0u64
+  var i = start
+  var fuel = hay.len +% 1u64
+  while (fuel > 0u64 && i < hay.len) decreases (fuel) {
+    fuel = fuel - 1u64
+    val (m, skip) = ucRunAt(prog, off, nb, a0, a1, hay, i)
+    if (m == 0u64) { i = i +% skip }
+    else {
+      // the whole run's characters
+      var e = i
+      var chars = 0u64
+      var f2 = hay.len +% 1u64
+      while (f2 > 0u64 && e < hay.len) decreases (f2) {
+        f2 = f2 - 1u64
+        val (m2, k2) = ucRunAt(prog, off, nb, a0, a1, hay, e)
+        if (m2 == 0u64) { break }
+        e = e +% m2
+        chars = chars +% 1u64
+      }
+      if (chars >= mn) {
+        if (mx == NONE32 || chars <= mx) { c = c +% 1u64 }
+        else if (mx == 0u64) { return c }
+        else {
+          val full = chars / mx
+          val rest = chars % mx
+          c = c +% full +% (if (rest >= mn) { 1u64 } else { 0u64 })
+        }
+      }
+      i = if (e > i) { e } else { i +% 1u64 }
+    }
+  }
+  c
+}
+
+// ---------------------------------------------------------------- bounded word runs
+
+// the start-of-word looks (\b, \b{start}, \b{start-half}, ASCII and Unicode) and the
+// end-of-word ones (\b, \b{end}, \b{end-half}), as LK_* bits
+const BRUN_START_LOOKS: U64 = 0x5550u64
+const BRUN_END_LOOKS: U64 = 0xA690u64
+
+// A bounded word run (see above): (true, the start looks, the repetition, the end look).
+fun boundedRunNode(p: &Bytes, root: U64): (Bool, U64, U64, U64) {
+  if (hKind(p, root) != H_CAT) { return (false, 0u64, 0u64, 0u64) }
+  val cnt = hB(p, root)
+  var i = 0u64
+  var looks = 0u64
+  while (i < cnt) decreases (cnt - i) {
+    if (hKind(p, hChild(p, root, i)) != H_LOOK) { break }
+    looks = looks | (1u64 << (hA(p, hChild(p, root, i)) & 15u64))
+    i = i + 1u64
+  }
+  if ((looks & BRUN_START_LOOKS) == 0u64 || i >= cnt || cnt - i != 2u64) { return (false, 0u64, 0u64, 0u64) }
+  val r = hChild(p, root, i)
+  if (hKind(p, r) != H_REP || !hGreedy(p, r) || hA(p, r) == 0u64 || !isClassOrByte(p, hC(p, r))) { return (false, 0u64, 0u64, 0u64) }
+  val (exact, within) = nodeWordness(p, hC(p, r))
+  if (!within) { return (false, 0u64, 0u64, 0u64) }
+  val e = hChild(p, root, i + 1u64)
+  if (hKind(p, e) != H_LOOK || hA(p, e) > 15u64 || ((BRUN_END_LOOKS >> (hA(p, e) & 15u64)) & 1u64) == 0u64) { return (false, 0u64, 0u64, 0u64) }
+  (true, looks, r, hA(p, e))
+}
+
+// Writes the header fields of a bounded word-run program.
+fun brunHeader(p: &mut Bytes, looks: U64, rep: U64, endLook: U64) {
+  val c = hC(p, rep)
+  wr32(p, H_RUNMIN, hA(p, rep))
+  wr32(p, H_RUNMAX, hB(p, rep))
+  wr32(p, H_RUNSET, runSetOf(p, c))
+  wr32(p, H_RUNREST, runSetOf(p, c))
+  wr32(p, H_RUNLOOKS, (looks & 0xFFFFu64) | ((endLook +% 1u64) << 16))
+}
+
+// Is the maximal run [s, r) a match?
+fun brunOk(hay: &Bytes, s: U64, r: U64, looks: U64, endLook: U64, mn: U64, mx: U64): Bool =
+  r >= s && r - s >= mn && (mx == NONE32 || r - s <= mx) && looksHold(hay, s, looks) && lookHolds(hay, r, endLook)
+
+// The leftmost-first match of a bounded word-run program at or after `start`: (found, s, e).
+fun brunFind(ws: &Bytes, prog: &Bytes, hay: &Bytes, start: U64): (Bool, U64, U64) {
+  if (ws.len < WS_FIXED || start > hay.len) { return (false, 0u64, 0u64) }
+  val lk = ph(prog, H_RUNLOOKS)
+  val looks = lk & 0xFFFFu64
+  val endLook = ((lk >> 16) & 0xFFFFu64) -% 1u64
+  val mn = ph(prog, H_RUNMIN)
+  val mx = ph(prog, H_RUNMAX)
+  val off = ph(prog, H_PFOFF)
+  if (off <= prog.len && prog.len - off >= PF_MIN && rd32(prog, off) == PF_RANGES) {
+    return brunScan(ws, prog, hay, start, off, looks, endLook, mn, mx)
+  }
+  var s = start
+  var fuel = hay.len +% 1u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    s = runStart(ws, prog, hay, s)
+    if (s == NO_MATCH || s >= hay.len) { return (false, 0u64, 0u64) }
+    val r = runEnd(ws, hay, s)
+    if (r <= s) { return (false, 0u64, 0u64) }
+    if (brunOk(hay, s, r, looks, endLook, mn, mx)) { return (true, s, r) }
+    s = r
+  }
+  (false, 0u64, 0u64)
+}
+
+// brunFind with the class as up to three byte ranges (the prefilter section at off): 32
+// positions a step, a candidate being a class byte after a non-word byte (or the start)
+// followed by min(n, 16) - 1 more class bytes; then the scalar check of the whole run.
+// (ASCII word bytes decide the candidates in Unicode mode too: a byte below 0x80 is a whole
+// character, and a word one; a byte past ASCII leaves the decision to lookHolds.)
+fun brunScan(ws: &Bytes, prog: &Bytes, hay: &Bytes, start: U64, off: U64, looks: U64, endLook: U64, mn: U64, mx: U64): (Bool, U64, U64) {
+  val d = off +% PF_HDR
+  val nr = rd32(prog, off +% 4u64)
+  val a0 = Vec<U8, 16>.splat(rd8(prog, d).truncU8())
+  val n0 = Vec<U8, 16>.splat(rd8(prog, d +% 1u64).truncU8())
+  val a1 = Vec<U8, 16>.splat(rd8(prog, d +% 2u64).truncU8())
+  val n1 = Vec<U8, 16>.splat(if (nr >= 2u64) { rd8(prog, d +% 3u64).truncU8() } else { 0u8 })
+  val a2 = Vec<U8, 16>.splat(rd8(prog, d +% 4u64).truncU8())
+  val n2 = Vec<U8, 16>.splat(if (nr >= 3u64) { rd8(prog, d +% 5u64).truncU8() } else { 0u8 })
+  val k = if (mn > 16u64) { 16u64 } else { mn }
+  var i = start
+  while (i <= hay.len && hay.len - i >= 48u64) decreases (hay.len - i) {
+    val x0 = Vec<U8, 16>.loadLe(hay, i)
+    val x1 = Vec<U8, 16>.loadLe(hay, i + 16u64)
+    val m0 = (x0 -% a0).lt(n0) | (x0 -% a1).lt(n1) | (x0 -% a2).lt(n2)
+    val m1 = (x1 -% a0).lt(n0) | (x1 -% a1).lt(n1) | (x1 -% a2).lt(n2)
+    if (maxLane(m0 | m1) != 0u8) {
+      val x2 = Vec<U8, 16>.loadLe(hay, i + 32u64)
+      val m2 = (x2 -% a0).lt(n0) | (x2 -% a1).lt(n1) | (x2 -% a2).lt(n2)
+      val c = laneMask(m0) | (laneMask(m1) << 16) | (laneMask(m2) << 32)
+      var cand = c & ~(((wordLanes(x0) | (wordLanes(x1) << 16)) << 1) | wordBefore(hay, i)) & 0xFFFFFFFFu64
+      var j = 1u64
+      while (j < k) decreases (k - j) {
+        cand = cand & (c >> (j & 63u64))
+        j = j + 1u64
+      }
+      while (cand != 0u64) decreases (cand) {
+        val s = i +% ctz(cand).toU64()
+        val r = runEnd(ws, hay, s)
+        if (brunOk(hay, s, r, looks, endLook, mn, mx)) { return (true, s, r) }
+        cand = cand & (cand - 1u64)
+      }
+    }
+    i = i + 32u64
+  }
+  // the last bytes one by one
+  while (i < hay.len) decreases (hay.len - i) {
+    if (rd8(ws, W_RUNSET +% hay[i].toU64()) != 0u64 && wordBefore(hay, i) == 0u64) {
+      val r = runEnd(ws, hay, i)
+      if (brunOk(hay, i, r, looks, endLook, mn, mx)) { return (true, i, r) }
+      i = if (r > i) { r } else { i + 1u64 }
+    } else { i = i + 1u64 }
+  }
+  (false, 0u64, 0u64)
+}
+
+// The number of find_iter matches of a bounded word-run program from `start`.
+fun brunCount(ws: &Bytes, prog: &Bytes, hay: &Bytes, start: U64): U64 {
+  var c = 0u64
+  var at = start
+  var fuel = hay.len +% 1u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val (f, s, e) = brunFind(ws, prog, hay, at)
+    if (!f || e <= at) { return c }
+    c = c +% 1u64
+    at = e
+  }
+  c
+}

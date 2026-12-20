@@ -1,0 +1,16 @@
+[package]
+name = "rxbench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Rust's regex crate on the rows of bench/rows.tsv (bench/c/bench.c's output format).
+# Built with --release, -C target-cpu=native (.cargo/config.toml), LTO, one codegen unit.
+[dependencies]
+regex = "=1.13.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = false
