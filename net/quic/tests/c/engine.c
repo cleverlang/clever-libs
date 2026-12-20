@@ -296,11 +296,14 @@ static void invalid(void) {
         {2,0,0,0,0},        // ACK of unsent packet
         {4,0,1,5}           // excessive reset final size
     };
+    U codes[]={3,4,5,5,5,5,10,3};
     for (int i=0;i<8;i++) {
         setup(6,4,1);
         install(2);
         CHECK(ERR(inject(bad[i],8,0)));
-        CHECK(quic_conn_status(C(1),result)==1);
+        CHECK(quic_conn_status(C(1),result)==1 && result[0]==codes[i]);
+        CHECK(sendpkt(1,2,0));
+        CHECK(ws[0]==28 && ws[1]==codes[i] && ws[2]==bad[i][0]);
     }
     setup(6,4,1);
     install(2);
@@ -311,10 +314,12 @@ static void invalid(void) {
     install(2);
     CHECK(!ERR(inject((B[]){15,0,3,1,42},5,0)));
     CHECK(ERR(inject((B[]){4,0,1,3},4,1))); // inconsistent final size
+    CHECK(quic_conn_status(C(1),result)==1 && result[0]==6);
     setup(6,4,1);
     install(2);
     CHECK(!ERR(inject((B[]){14,0,3,1,42},5,0)));
     CHECK(ERR(inject((B[]){14,2,2,1,42},5,1))); // aggregate including gaps
+    CHECK(quic_conn_status(C(1),result)==1 && result[0]==3);
     setup(6,4,1);
     install(2);
     CHECK(!ERR(inject((B[]){10,0,1,7},4,0)));
@@ -381,6 +386,7 @@ static void pressure(void) {
     CHECK(quic_conn_open(C(1),0)==1);
     CHECK(quic_conn_write(C(1),1,msg,10,1)==10);
     CHECK(sendpkt(1,2,0));
+    U cwnd=c[1][10], losses=c[1][48];
     for (int i=0;i<70;i++) {
         CHECK(quic_conn_write(C(0),0,msg,1,0)==1);
         CHECK(sendpkt(0,2,1));
@@ -388,6 +394,12 @@ static void pressure(void) {
         CHECK(sendpkt(1,2,2));
         deliver(0,2);
     }
+    OK(sendpkt(1,2,3));
+    CHECK(c[1][10]==cwnd && c[1][48]==losses);
+    U due=quic_conn_timer(C(1),now);
+    CHECK(due>now);
+    now=due;
+    CHECK(quic_conn_timeout(C(1),now)==2);
     pump(2);
     OK(quic_conn_stream_info(C(0),1,result));
     CHECK(result[7]==10 && result[2]==11);
@@ -437,6 +449,301 @@ static void appendix(void) {
     CHECK(decode((B[]){6,0,128},3)==1 && equal(out,(B*)"custom-keycustom-value2",23));
 }
 
+// Recycle a RESET slot into both data types, including a full-size payload.
+static void reuse(void) {
+    for (int crypto=0;crypto<=1;crypto++) for (U n=3;n<=960;n+=957) {
+        setup(4096,4096,2);
+        install(2);
+        CHECK(quic_conn_write(C(0),0,msg,1,0)==1);
+        OK(quic_conn_reset(C(0),0,9));
+        pump(2);
+        B data[960];
+        for (U j=0;j<n;j++) data[j]=(B)(65+j);
+        CHECK((crypto ? quic_conn_feed_crypto(C(0),2,data,n) : quic_conn_write(C(0),4,data,n,0))==n);
+        pump(2);
+        CHECK((crypto ? quic_conn_take_crypto(C(1),2,out,n) : quic_conn_read(C(1),4,out,n,result))==n);
+        CHECK(equal(out,data,n));
+    }
+}
+
+static void probe(int i) {
+    U due=quic_conn_timer(C(i),now);
+    CHECK(due>now);
+    now=due;
+    CHECK(quic_conn_timeout(C(i),now)==2);
+    CHECK(sendpkt(i,2,1));
+}
+
+static void associations(void) {
+    setup(1024,1024,2);
+    install(2);
+    pump(2);
+    CHECK(quic_conn_write(C(1),3,msg,1,1)==1);
+    CHECK(sendpkt(1,2,0)); // PN 1
+    probe(1); // PN 2
+    CHECK(ws[0]==15 && ws[1]==3);
+    CHECK(!ERR(inject((B[]){2,1,0,0,0},5,1)));
+    CHECK(ERR(quic_conn_stream_info(C(1),3,result)));
+    probe(1);
+    CHECK(ws[0]==1); // no data remains
+    CHECK(quic_conn_write(C(1),7,msg,2,1)==2);
+    CHECK(sendpkt(1,2,0));
+    CHECK(!ERR(inject((B[]){2,2,0,0,0},5,2))); // delayed ACK of previous generation
+    OK(quic_conn_stream_info(C(1),7,result));
+    probe(1);
+    CHECK(ws[0]==15 && ws[1]==7);
+
+    // Lose the original while a probe for the same frame is still outstanding.
+    setup(1024,1024,2);
+    install(2);
+    pump(2);
+    CHECK(quic_conn_write(C(1),3,msg,1,1)==1 && sendpkt(1,2,0));
+    for (U i=1;i<=3;i++) {
+        CHECK(!ERR(inject((B[]){1},1,i)));
+        CHECK(sendpkt(1,2,2) && ws[0]==2);
+    }
+    probe(1); // PN 5
+    CHECK(!ERR(inject((B[]){2,4,0,0,0},5,4)));
+    CHECK(c[1][48]==1); // ACK of untracked PN 4 drove loss detection
+    OK(sendpkt(1,2,2));
+    CHECK(!ERR(inject((B[]){2,5,0,0,0},5,5)));
+    CHECK(ERR(quic_conn_stream_info(C(1),3,result)));
+}
+
+static void credit(void) {
+    for (int k=0;k<3;k++) {
+        setup(k==0?1:4,k==1?1:4,1);
+        install(2);
+        if (k==2) {
+            CHECK(!ERR(inject((B[]){11,2,0},3,0)));
+            OK(quic_conn_read(C(1),2,out,1,result));
+            CHECK(result[0]==1);
+            CHECK(ERR(inject((B[]){11,6,0},3,1)));
+        } else {
+            CHECK(!ERR(inject((B[]){10,0,1,65},4,0)));
+            CHECK(quic_conn_read(C(1),0,out,1,result)==1);
+            CHECK(sendpkt(1,2,0) && ws[0]==2); // ACK alone grants nothing
+            CHECK(ERR(inject((B[]){14,0,1,1,66},5,1)));
+        }
+        CHECK(quic_conn_status(C(1),result)==1 && result[0]==(k==2?4:3));
+    }
+}
+
+// Advertise one limit at a time. A failed poll cannot advance the next one.
+static void stagedCredit(void) {
+    for (int emit=0;emit<2;emit++) {
+        setup(1,1,1);
+        install(2);
+        pump(2);
+        CHECK(!ERR(inject((B[]){10,0,1,65},4,1)));
+        CHECK(quic_conn_read(C(1),0,out,1,result)==1);
+        CHECK(sendpkt(1,2,0) && ws[0]==2);
+        CHECK(sendpkt(1,2,0) && ws[0]==17 && ws[2]==2);
+        CHECK(ERR(quic_conn_send(C(1),keys[1],ws,sizeof ws,2,wire,1199,++now)));
+        if (emit) CHECK(sendpkt(1,2,0) && ws[0]==16 && ws[1]==2);
+        U received=inject((B[]){14,0,1,1,66},5,2);
+        if (emit) {
+            CHECK(!ERR(received));
+            CHECK(quic_conn_read(C(1),0,out,1,result)==1 && out[0]==66);
+        } else {
+            CHECK(ERR(received));
+            CHECK(quic_conn_status(C(1),result)==1 && result[0]==3);
+        }
+    }
+}
+
+static void terminal(void) {
+    setup(128,128,2);
+    install(2);
+    pump(2);
+    CHECK(quic_conn_write(C(1),1,msg,1,1)==1);
+    pump(2);
+    CHECK(ERR(quic_conn_reset(C(1),1,4)));
+    CHECK(!ERR(inject((B[]){5,1,4},3,10)));
+    CHECK(sendpkt(1,2,0) && ws[0]==2);
+    OK(sendpkt(1,2,0));
+    CHECK(!ERR(inject((B[]){4,0,3,0},4,11)));
+    CHECK(ERR(quic_conn_stop(C(1),0,4)));
+    CHECK(!ERR(inject((B[]){11,4,0},3,12)));
+    OK(quic_conn_read(C(1),4,out,1,result));
+    CHECK(result[0]==1);
+    CHECK(!ERR(inject((B[]){4,4,3,0},4,13)));
+    OK(quic_conn_read(C(1),4,out,1,result));
+    CHECK(result[0]==1);
+    CHECK(ERR(inject((B[]){4,4,3,1},4,14)));
+    CHECK(quic_conn_status(C(1),result)==1 && result[0]==6);
+}
+
+// FIN acknowledgment alone does not complete the send half if earlier data is missing.
+static void finGap(void) {
+    setup(64,64,1);
+    install(2);
+    pump(2);
+    CHECK(quic_conn_write(C(1),1,msg,1,0)==1 && sendpkt(1,2,0));
+    CHECK(quic_conn_write(C(1),1,msg,1,1)==1 && sendpkt(1,2,1));
+    CHECK(!ERR(inject((B[]){2,2,0,0,0},5,1)));
+    OK(quic_conn_reset(C(1),1,7));
+    CHECK(sendpkt(1,2,2) && ws[0]==4 && ws[3]==2);
+}
+
+static void scheduling(void) {
+    setup(4096,4096,2);
+    install(2);
+    CHECK(ERR(quic_conn_write(C(1),1,msg,1,2)));
+    CHECK(quic_conn_open(C(1),0)==1);
+    for (int i=0;i<48;i++) CHECK(quic_conn_write(C(1),1,msg,1,0)==1);
+    CHECK(ERR(quic_conn_write(C(1),5,msg,1,0)));
+    CHECK(quic_conn_open(C(1),0)==5);
+    CHECK(sendpkt(1,2,0) && ws[0]==30); // dedicated HANDSHAKE_DONE
+    CHECK(sendpkt(1,2,1) && ws[0]==14);
+    CHECK(!ERR(inject((B[]){3,1,0,0,1,0,0,1},8,0)));
+    CHECK(c[1][10]>=12000 && c[1][50]==0); // ignore unvalidated CE
+
+    setup(64,64,1);
+    install(2);
+    pump(2);
+    B path[]={26,0,1,2,3,4,5,6,255};
+    CHECK(!ERR(inject(path,9,1)));
+    CHECK(sendpkt(1,2,0)==1200 && ws[0]==27 && equal(ws+1,path+1,8));
+    CHECK(sendpkt(1,2,1) && ws[0]==2);
+    OK(sendpkt(1,2,2));
+    probe(1);
+    CHECK(ws[0]==1); // never replay a PATH_RESPONSE
+
+    setup(64,64,1);
+    install(2);
+    CHECK(sendpkt(1,2,0) && ws[0]==30);
+    for (U pn=1;pn<=128;pn++) {
+        CHECK(!ERR(inject((B[]){1},1,pn)));
+        CHECK(sendpkt(1,2,0) && ws[0]==2);
+    }
+    B ranges[135]={2,64,128,0,64,64,0};
+    CHECK(!ERR(inject(ranges,sizeof ranges,129)));
+    CHECK(c[1][49]==1 && !c[1][11]); // last range acknowledged PN 0
+    ranges[134]=1; // last range would underflow
+    CHECK(ERR(inject(ranges,sizeof ranges,130)));
+    CHECK(quic_conn_status(C(1),result)==1 && result[0]==7);
+}
+
+static void packetRules(void) {
+    U limits[]={10,4,4,4,1,1}, h[12];
+    CHECK(ERR(quic_conn_init(C(0),0,cid[0],8,cid[1],4,limits)));
+    setup(10,4,1);
+    install(0);
+    B header[64], ping[]={1};
+    U n=quic_long_header(header,64,0,cid[0],8,msg,4,msg,1,1,0,4,2);
+    CHECK(n<64);
+    U len=quic_protect(keys[1],1,wire,sizeof wire,header,n,0,ping,1);
+    CHECK(len==n+17);
+    CHECK(ERR(quic_conn_recv(C(0),keys[0],ws,sizeof ws,wire,len,++now)));
+    CHECK(quic_conn_feed_crypto(C(0),0,msg,1)==1);
+    CHECK(sendpkt(0,0,0)==1200);
+    OK(quic_header_parse(pkt[0].b,1200,8,h));
+    CHECK(h[3]==8 && equal(pkt[0].b+h[2],cid[1],8)); // no CID learning from token
+    deliver(1,0);
+    CHECK(sendpkt(1,0,0)==1200 && ws[0]==2);
+    CHECK(c[1][11]==1200 && !quic_conn_timer(C(1),now));
+    // Fill the server window with padded ACKs. A further ACK waits for room.
+    for (int i=1;i<=10;i++) {
+        CHECK(quic_conn_feed_crypto(C(0),0,msg,1)==1);
+        if (i==10) {
+            // Deliver the latest cumulative ACK to free client congestion credit.
+            deliver(0,0);
+        }
+        CHECK(sendpkt(0,0,1)==1200);
+        deliver(1,1);
+        CHECK(sendpkt(1,0,0)==(i==10?0:1200));
+    }
+    CHECK(c[1][11]==12000 && !quic_conn_timer(C(1),now));
+    OK(quic_conn_discard(C(1),keys[1],0));
+    CHECK(c[1][11]==0);
+
+    setup(10,4,1);
+    install(1);
+    B crypto[]={6,80,0,1,42}; // offset 4096
+    n=quic_long_header(header,64,2,cid[1],8,cid[0],8,msg,0,sizeof crypto,0,4,2);
+    CHECK(n<64);
+    len=quic_protect(keys[0]+832,1,wire,sizeof wire,header,n,0,crypto,sizeof crypto);
+    CHECK(len==n+sizeof crypto+16);
+    CHECK(ERR(quic_conn_recv(C(1),keys[1],ws,sizeof ws,wire,len,++now)));
+    CHECK(quic_conn_status(C(1),result)==1 && result[0]==13);
+    CHECK(sendpkt(1,1,0) && ws[0]==28 && ws[1]==13 && ws[2]==6);
+
+    setup(10,4,1);
+    install(2);
+    n=quic_short_header(header,64,cid[1],8,0,0,0,4);
+    header[0]|=8;
+    len=quic_protect(keys[0]+1664,2,wire,sizeof wire,header,n,0,ping,1);
+    CHECK(len==30);
+    for (U i=0;i<len;i++) out[i]=wire[i];
+    wire[len-1]^=1;
+    CHECK(ERR(quic_conn_recv(C(1),keys[1],ws,sizeof ws,wire,len,++now)));
+    OK(quic_conn_status(C(1),result));
+    wire[len-1]^=1;
+    CHECK(ERR(quic_conn_recv(C(1),keys[1],ws,sizeof ws,wire,len,++now)));
+    CHECK(quic_conn_status(C(1),result)==1 && result[0]==10 && equal(wire,out,len));
+    OK(quic_header_parse((B[]){64},1,0,h)); // short header parsing only
+    CHECK(ERR(quic_unprotect(keys[1]+2080,2,ws,sizeof ws,(B[]){64},1,h[8],UINT64_MAX,result)));
+    U rec[8], ranges[8];
+    CHECK(ERR(quic_frames_decode((B[]){1,1},2,5,rec,8,ranges,8,result)) && result[0]==1);
+    for (U i=1;i<=4;i++) {
+        U d=1ull<<(8*i-1);
+        CHECK(quic_pn_len(d-1,0)==i && quic_pn_len(d,0)==(i==4?0:i+1));
+    }
+}
+
+static void recoveryRules(void) {
+    U st[640], a[64], l[64], bad[][4]={{1,1,1,1},{2,1,0,0},{0,1,0,0},{1,1,0,0},{0,0,2,2}};
+    OK(quic_rec_init(st,640,64,1200,0,0,0));
+    for (U i=0;i<2;i++) OK(quic_rec_sent(st,640,2,i,1200,3,1+i));
+    for (int i=0;i<5;i++) {
+        CHECK(ERR(quic_rec_ack(st,640,2,bad[i],4,0,2,0,0,10,a,64,l,64,result)));
+        CHECK(st[11]==2400 && st[40]==UINT64_MAX && st[49]==0);
+    }
+    OK(quic_rec_init(st,640,64,1200,0,0,0));
+    U time=1;
+    for (U i=0;i<=16;i++) {
+        OK(quic_rec_sent(st,640,0,i,1200,3,time));
+        if (i==16) break;
+        time=quic_rec_timer(st,640,time);
+        OK(quic_rec_timeout(st,640,time,l,64,result));
+        CHECK(result[0]==2);
+    }
+    time+=100000000000000ull;
+    OK(quic_rec_ack(st,640,0,(U[]){0,16},2,0,1,0,0,time,a,64,l,64,result));
+    CHECK(quic_rec_timer(st,640,time)==(UINT64_MAX>>2));
+}
+
+#define CODE(n) ((UINT64_MAX-255)+(n))
+static void httpRules(void) {
+    OK(quic_qpack_init(Q(0),64,0,0));
+    CHECK(decode((B[]){2,0,128},3)==CODE(0x14));
+    OK(quic_qpack_init(Q(1),0,1,0));
+    CHECK(quic_qpack_encoder(Q(1),(B[]){32},1,ws,sizeof ws)==CODE(0x14));
+    for (int i=0;i<2;i++) OK(quic_qpack_init(Q(i),256,i,2));
+    INS(0,256);
+    instruct(1,0,msg,3,msg+3,3);
+    CHECK(decode((B[]){3,130,16},3)==CODE(0x14));
+    CHECK(decode((B[]){3,0,128},3)==CODE(0x17));
+    uint32_t fields[]={0,3,3,3};
+    U ids[]={0,0,4,8};
+    for (int i=0;i<4;i++) {
+        U n=quic_qpack_dyn_encode(Q(1),ids[i],1,wire,sizeof wire,msg,6,fields,4,(U[]){0},1);
+        CHECK(n==(i==3?CODE(0x17):3));
+    }
+    B field[]={0,0,33,97,3,65,1,66};
+    for (int v=0;v<=255;v++) {
+        field[6]=(B)v;
+        U expected=((v<32 && v!=9) || v==127)?CODE(0x16):1;
+        CHECK(quic_qpack_decode(field,8,out,sizeof out,decoded,32,1,result)==expected);
+        CHECK(decode(field,8)==expected);
+    }
+    U pairs[]={1,64,1,32};
+    wire[0]=255;
+    CHECK(quic_h3_settings(wire,sizeof wire,0,pairs,4,2)==CODE(0x12) && wire[0]==255);
+    CHECK(quic_h3_decode((B[]){7,1,0},3,0,2,result,pairs,4)==CODE(0x18));
+}
+
 int run(void) {
     CHECK(quic_conn_size()==29000 && quic_qpack_size()==1024);
     exchange();
@@ -446,6 +753,16 @@ int run(void) {
     invalid();
     http3();
     pressure();
+    reuse();
+    associations();
+    credit();
+    stagedCredit();
+    terminal();
+    finGap();
+    scheduling();
+    packetRules();
+    recoveryRules();
+    httpRules();
     return checks;
 }
 #ifndef __wasm__

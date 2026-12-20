@@ -69,10 +69,13 @@ int main(void) {
     CHECK(n == 5 + 1 + 200 + 1 + 3 + 8 && o[0] == 0xff && quic_header_parse(o, n, 0, h) == 0 && h[0] == 4 && h[3] == 200 && h[5] == 3 && h[9] == 2 && h[8] == n - 8);
     CHECK(!memcmp(o + n - 8, "\x1a\x2a\x3a\x4a\0\0\0\1", 8)); CHECK(quic_version_negotiation(o, n - 1, d, 200, d, 3, ver, 2, 0) == E_SPACE && quic_version_negotiation(o, 600, d, 200, d, 3, ver, 0, 0) == E_ARG);
     CHECK(quic_retry(o, 600, d, 8, d, 8, d, 8, d, 0, 0) == E_ARG && quic_retry(o, 600, d, 8, d, 21, d, 8, d, 3, 0) == E_ARG); }
-  // A.2: the shortest length whose window is twice what is unacknowledged, at the edges
-  CHECK(quic_pn_len(127, NO_PN) == 1 && quic_pn_len(128, NO_PN) == 2 && quic_pn_len(1128, 1000) == 1 && quic_pn_len(1129, 1000) == 2);
-  CHECK(quic_pn_len(1000 + 32768, 1000) == 2 && quic_pn_len(1000 + 32769, 1000) == 3 && quic_pn_len(1000 + (1 << 23), 1000) == 3 && quic_pn_len(1001 + (1 << 23), 1000) == 4);
-  CHECK(quic_pn_len(1000 + (1ull << 31), 1000) == 4 && quic_pn_len(1001 + (1ull << 31), 1000) == 0);
+  // RFC 9000 §17.1, erratum 9281. The window must exceed twice the distance.
+  CHECK(quic_pn_len(126, NO_PN) == 1 && quic_pn_len(127, NO_PN) == 2);
+  for (unsigned i = 1; i <= 4; i++) {
+    uint64_t edge = 1000 + (1ull << (8*i - 1));
+    CHECK(quic_pn_len(edge - 1, 1000) == i);
+    CHECK(quic_pn_len(edge, 1000) == (i == 4 ? 0 : i + 1));
+  }
   // reserved bits, authentic: a protocol violation (17.2, 17.3.1)
   for (int alg = 1; alg <= 2; alg++) {
     static uint64_t ks[KS]; uint8_t s[32] = {9}, hd[64], pk[256], pt[64]; uint64_t r4[4];
@@ -112,13 +115,13 @@ int main(void) {
     if (k == 10) { b[o - 1] = 'z'; CHECK(quic_qpack_decode(b, o, out, sizeof out, fl, 256, 1, used) == E_QPACK_FIELD); }
   }
   // RFC 9114 section 7: frames and streams. 0 request, 1 push, 2 control's first, 3 control
-  CHECK(h3("000161", 0) == 3 && h3("000161", 1) == 3 && h3("000161", 3) == E_H3_UNEXPECTED && h3("010161", 3) == E_H3_UNEXPECTED && h3("000161", 2) == E_H3_UNEXPECTED);
+  CHECK(h3("000161", 0) == 3 && h3("000161", 1) == 3 && h3("000161", 3) == E_H3_UNEXPECTED && h3("010161", 3) == E_H3_UNEXPECTED && h3("000161", 2) == E_H3_MISSING_SETTINGS);
   CHECK(h3("0400", 2) == 2 && h3("0400", 3) == E_H3_UNEXPECTED && h3("0400", 0) == E_H3_UNEXPECTED);
   CHECK(h3("070104", 3) == 3 && rec[3] == 4 && h3("070104", 0) == E_H3_UNEXPECTED && h3("0702040a", 3) == E_H3_FRAME && h3("0700", 3) == E_H3_FRAME && h3("070140", 3) == E_H3_FRAME);
   CHECK(h3("030104", 3) == 3 && h3("0d0104", 3) == 3 && h3("0d0104", 1) == E_H3_UNEXPECTED);
   CHECK(h3("05020461", 0) == 4 && rec[3] == 4 && rec[5] == 3 && rec[6] == 1 && h3("05020461", 1) == E_H3_UNEXPECTED);
   CHECK(h3("0200", 3) == E_H3_UNEXPECTED && h3("0600", 0) == E_H3_UNEXPECTED && h3("0800", 0) == E_H3_UNEXPECTED && h3("0900", 3) == E_H3_UNEXPECTED);
-  CHECK(h3("2101aa", 0) == 3 && h3("2101aa", 3) == 3 && h3("2101aa", 2) == E_H3_UNEXPECTED);      // unknown types pass, but not first
+  CHECK(h3("2101aa", 0) == 3 && h3("2101aa", 3) == 3 && h3("2101aa", 2) == E_H3_MISSING_SETTINGS);      // unknown types pass, but not first
   CHECK(h3("0005", 0) == E_TRUNCATED && rec[2] == 5); CHECK(h3("00", 0) == E_TRUNCATED && h3("", 0) == E_TRUNCATED);
   CHECK(h3("0404" "0124" "0600", 2) == 6 && rec[4] == 2 && set[0] == 1 && set[1] == 0x24 && set[2] == 6);
   CHECK(h3("0404" "01010102", 2) == E_H3_SETTINGS); for (int k = 2; k <= 5; k++) { char s[16]; snprintf(s, 16, "0402%02x01", k); CHECK(h3(s, 2) == E_H3_SETTINGS); }

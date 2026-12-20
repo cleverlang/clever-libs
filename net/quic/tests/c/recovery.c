@@ -56,6 +56,18 @@ int main(void) {
   CHECK(st[FL] == 6600); CHECK(quic_rec_discard(st, NW, 0) == 0 && st[FL] == 1800); CHECK(quic_rec_discard(st, NW, 2) == E_ARG);
   // the peer may not acknowledge what was not sent
   CHECK(acks(1, 0, 2, 0, 0, t + 50 * MS) == E_PROTOCOL); CHECK(acks(0, 0, 9, 0, 0, t) == E_PROTOCOL);
+  // Reject malformed public ACK ranges atomically, even below the tracked floor.
+  init(0, 1, 0);
+  CHECK(sent(2, 0, 1200, 3, t) == 0 && sent(2, 1024, 1200, 3, t+1) == 0);
+  uint64_t invalid[][4] = {{1024,1024,1024,1024}, {1024,1024,1,0}, {0,0,1,1}};
+  for (int i = 0; i < 3; i++) {
+    uint64_t before[NW];
+    memcpy(before, st, sizeof st);
+    CHECK(quic_rec_ack(st, NW, 2, invalid[i], 4, 0, 2, 0, 0, t+2, ack, CAP, lost, CAP, res) == E_ARG);
+    CHECK(!memcmp(before, st, sizeof st));
+  }
+  CHECK(acks(2, 1023, 1023, 0, 0, t+3) == 0 && !res[0] && res[1] == 1 && lost[0] == 0);
+  CHECK(st[FL] == 1200 && !res[2]);
   // the packet threshold, the time threshold and its timer
   init(0, 1, 0); quic_rec_flags(st, NW, 2, 0);
   for (int i = 0; i < 6; i++) sent(2, i, 1200, 3, t + i * MS);

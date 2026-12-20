@@ -44,7 +44,7 @@ mutant "the nonce drops the packet number's high half" header_prot.clvr 'iv1 ^ (
 mutant "long headers are masked with 5 bits" header_prot.clvr '{ 0x0Fu64 } else { 0x1Fu64 }))' '{ 0x1Fu64 } else { 0x1Fu64 }))'
 mutant "a refused packet stays unmasked" header_prot.clvr '    hpRestore(ks, alg, pkt, pnOff, n)' ''
 mutant "the packet number window is half as wide" header_prot.clvr 'if (candidate +% hwin <= expected &&' 'if (candidate +% (hwin >> 1) <= expected &&'
-mutant "packet number length one bit short" header_prot.clvr 'if (u <= 0x80u64) { 1u64 }' 'if (u <= 0x100u64) { 1u64 }'
+mutant "packet number length accepts equality" header_prot.clvr 'if (u < 0x80u64) { 1u64 }' 'if (u <= 0x80u64) { 1u64 }'
 mutant "the fixed bit is not checked" packet.clvr '  if ((b0 & 0x40u64) == 0u64) { return E_PACKET }
   val ty' '  val ty'
 mutant "connection IDs may be longer than 20" packet.clvr 'if (version == VERSION_1 && dl > CID_MAX) { return E_PACKET }' ''
@@ -59,7 +59,7 @@ mutant "8-byte varints lose their top bits" varint.clvr 'inline fun viOfWord8(w:
 mutant "reordering of two is loss" recovery.clvr 'largest -% pn >= 3u64' 'largest -% pn >= 2u64'
 mutant "the time threshold is 1 RTT" recovery.clvr 'maxU(m +% m / 8u64, GRANULARITY)' 'maxU(m, GRANULARITY)'
 mutant "rttvar forgets faster" recovery.clvr '(rttvar *% 3u64) / 4u64' '(rttvar *% 2u64) / 4u64'
-mutant "PTO leaves out max_ack_delay" recovery.clvr 'duration = duration +% (minU(get(st, R_MAX_ACK_DELAY), RTT_MAX) << back)' 'duration = duration +% 0u64'
+mutant "PTO leaves out max_ack_delay" recovery.clvr 'duration = timeAdd(duration, backoff(get(st, R_MAX_ACK_DELAY), back))' 'duration = duration +% 0u64'
 mutant "bytes in flight survive a loss" recovery.clvr '        unflight(st, sp, w)
         if (((w >> 32) & SF_INFLIGHT) != 0u64) { lastSent' '        if (((w >> 32) & SF_INFLIGHT) != 0u64) { lastSent'
 mutant "a recovery period reacts to every loss" recovery.clvr '  if (sent <= st[R_RECOVERY]) { return }
@@ -67,7 +67,7 @@ mutant "a recovery period reacts to every loss" recovery.clvr '  if (sent <= st[
   st[R_RECOVERY] = now' '  val cwnd = minU(st[R_CWND], CWND_MAX)
   st[R_RECOVERY] = now'
 mutant "CUBIC reduces by half" recovery.clvr 'st[R_SSTHRESH] = cwnd *% 7u64 / 10u64' 'st[R_SSTHRESH] = cwnd / 2u64'
-mutant "an unsent packet may be acknowledged" recovery.clvr 'if (top >= hi) { return E_PROTOCOL }' 'if (top >= hi +% 50u64) { return E_PROTOCOL }'
+mutant "an unsent packet may be acknowledged" recovery.clvr 'if (top >= get(st, sp +% RS_HI)) { return E_PROTOCOL }' 'if (top >= get(st, sp +% RS_HI) +% 50u64) { return E_PROTOCOL }'
 mutant "touching received ranges stay apart" recovery.clvr 'if (k +% 1u64 < n && rangeAbove(get(rs, at +% 3u64), pn)) {' 'if (false) {'
 mutant "Huffman padding may be any bits" huffman.clvr 'if (nb <= 7 && (acc & ones) == ones) { return o }' 'if (nb <= 7) { return o }'
 mutant "static index 99 is taken" h3_qpack.clvr 'if (i >= 99u64) { return E_QPACK }

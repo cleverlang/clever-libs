@@ -16,6 +16,7 @@
 #define E_RANGE (QUIC_ERR + 0x09)
 #define E_PROTOCOL (QUIC_ERR + 0x0A)
 #define E_H3_FRAME (QUIC_ERR + 0x10)
+#define E_H3_MISSING_SETTINGS (QUIC_ERR + 0x18)
 #define E_H3_UNEXPECTED (QUIC_ERR + 0x11)
 #define E_H3_SETTINGS (QUIC_ERR + 0x12)
 #define E_H3_ID (QUIC_ERR + 0x13)
