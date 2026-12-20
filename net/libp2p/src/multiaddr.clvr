@@ -18,7 +18,7 @@ const MA_P2P: U64     = 421u64
 const MA_TLS: U64     = 448u64
 const MA_NOISE: U64   = 454u64
 const MA_QUIC_V1: U64 = 461u64
-const MA_YAMUX: U64   = 467u64
+const MA_YAMUX: U64   = 467u64 // private extension, outside the multiaddr registry
 
 const MA_MAX_COMPONENTS: U64 = 16u64
 const MA_MAX_BIN_LEN: U64    = 512u64
@@ -583,6 +583,16 @@ private fun formatIpv6(dst: &mut Bytes, o: U64, bin: &Bytes, vo: U64): U64 {
   var g: Array<U16, 8> = [0u16; 8]
   for (i in 0u64 until 8u64) {
     g[i] = ((bin[vo + 2u64 * i].toU64() << 8) | bin[vo + 2u64 * i + 1u64].toU64()).truncU16()
+  }
+  if (g[0] == 0u16 && g[1] == 0u16 && g[2] == 0u16 && g[3] == 0u16 &&
+      g[4] == 0u16 && g[5] == 0xffffu16) {
+    val prefix: Array<U8, 7> = [58u8, 58u8, 102u8, 102u8, 102u8, 102u8, 58u8]
+    var mapped = putSliceAt(dst, o, prefix)
+    for (j in 12u64 until 16u64) {
+      if (j > 12u64) { mapped = putByteAt(dst, mapped, 46u8) }
+      mapped = putDecU8(dst, mapped, bin[vo + j].toU64())
+    }
+    return mapped
   }
   var bestStart = 8u64
   var bestLen = 0u64

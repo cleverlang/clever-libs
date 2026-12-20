@@ -1,5 +1,30 @@
 package libp2p
 
+import proto.{E_TRUNCATED, E_VARINT, E_ARENA, E_OUTPUT, E_TOO_LARGE, E_DEPTH, E_RECORD}
+
+// ABI: each mutable region (including state and metadata) must be disjoint
+// from every other argument. In-place framing is unsupported.
+// Identify, Kademlia and GossipSub all reserve protobuf code 12 for capacity limits.
+private fun lpCodecResult(rc: U64): U64 {
+  if (!lpIsErr(rc)) { return rc }
+  val code = lpErrCode(rc)
+  val pos = lpErrDetail(rc)
+  if (code == E_TRUNCATED) { return lpErr(LP_E_TRUNCATED, pos) }
+  if (code == E_VARINT) { return lpErr(LP_E_OVERLONG, pos) }
+  if (code == E_OUTPUT || code == E_ARENA) { return lpErr(LP_E_SPACE, pos) }
+  if (code == E_TOO_LARGE || code == E_DEPTH || code == GS_E_CAP) { return lpErr(LP_E_LIMIT, pos) }
+  if (code == E_RECORD) { return lpErr(LP_E_ARG, pos) }
+  lpErr(LP_E_FORMAT, pos)
+}
+
+private fun lpPingResult(rc: U64): U64 {
+  if (rc == PING_OK) { return LP_OK }
+  if (rc == PING_NEED_MORE) { return lpErr(LP_E_AGAIN, 0u64) }
+  if (rc == PING_ERR_BUF) { return lpErr(LP_E_SPACE, 0u64) }
+  if (rc == PING_ERR_MISMATCH) { return lpErr(LP_E_PROTO, 0u64) }
+  lpErr(LP_E_ARG, 0u64)
+}
+
 // Unified C11 & zero-import Wasm 2.0 @noabort(strict) sans-I/O API for clever-libp2p.
 // Covers: Varints, PeerId/Base58, Multiaddr, Multistream-select, Noise XX, Yamux,
 // QUIC-v1, Identify, Ping, Kademlia DHT, GossipSub v1.1 Peer Scoring, and GossipSub v1.2.
@@ -259,9 +284,10 @@ export fun libp2p_yamux_recv_frame(sess: &mut YamuxSession, src: &Bytes, off: U6
 export fun libp2p_quic_cert_build(
   idSeed: &Array<Secret<U8>, 32>,
   tlsSeed: &Array<Secret<U8>, 32>,
+  issued: U64, lifetime: U64,
   outDer: &mut Bytes,
   off: U64
-): U64 = libp2pCertBuild(idSeed, tlsSeed, outDer, off)
+): U64 = libp2pCertBuild(idSeed, tlsSeed, issued, lifetime, outDer, off)
 
 @noabort(strict)
 export fun libp2p_quic_cert_verify(certDer: &Bytes, outPeerId: &mut PeerId): U64 =
@@ -273,8 +299,25 @@ export fun libp2p_quic_init(
   isClient: Bool,
   dcid: &Bytes,
   scid: &Bytes,
+  original: &Bytes,
   appAlg: U64
-): U64 = quicTransportInit(qt, isClient, dcid, scid, appAlg)
+): U64 = quicTransportInit(qt, isClient, dcid, scid, original, appAlg)
+
+@noabort(strict)
+export fun libp2p_quic_adopt_peer_cid(qt: &mut QuicTransport, cid: &Bytes): U64 =
+  quicTransportAdoptPeerCid(qt, cid)
+
+@noabort(strict)
+export fun libp2p_quic_grant_bidi(qt: &mut QuicTransport, limit: U64): U64 =
+  quicTransportGrantBidi(qt, limit)
+
+@noabort(strict)
+export fun libp2p_quic_retire_stream(qt: &mut QuicTransport, sid: U64): U64 =
+  quicTransportRetireStream(qt, sid)
+
+@noabort(strict)
+export fun libp2p_quic_send_initial(qt: &mut QuicTransport, offset: U64, content: &Bytes, pkt: &mut Bytes): U64 =
+  quicTransportSendInitialCrypto(qt, offset, content, pkt)
 
 @noabort(strict)
 export fun libp2p_quic_install_app_keys(
@@ -301,7 +344,7 @@ export fun libp2p_quic_send_stream(
 @noabort(strict)
 export fun libp2p_quic_recv_packet(
   qt: &mut QuicTransport,
-  pkt: &mut Bytes,
+  pkt: &Bytes,
   outPayload: &mut Bytes,
   outRecs: &mut Slice<U64>,
   outRanges: &mut Slice<U64>,
@@ -312,19 +355,19 @@ export fun libp2p_quic_recv_packet(
 
 @noabort(strict)
 export fun libp2p_identify_decode(src: &Bytes, out: &mut IdentifyMsg): U64 =
-  identifyDecode(src, out)
+  lpCodecResult(identifyDecode(src, out))
 
 @noabort(strict)
 export fun libp2p_identify_encode(dst: &mut Bytes, buf: &Bytes, msg: &IdentifyMsg): U64 =
-  identifyEncode(dst, buf, msg)
+  lpCodecResult(identifyEncode(dst, buf, msg))
 
 @noabort(strict)
 export fun libp2p_identify_decode_framed(src: &Bytes, out: &mut IdentifyMsg): U64 =
-  identifyDecodeFramed(src, out)
+  lpCodecResult(identifyDecodeFramed(src, out))
 
 @noabort(strict)
 export fun libp2p_identify_encode_framed(dst: &mut Bytes, buf: &Bytes, msg: &IdentifyMsg): U64 =
-  identifyEncodeFramed(dst, buf, msg)
+  lpCodecResult(identifyEncodeFramed(dst, buf, msg))
 
 // ---- Ping (/ipfs/ping/1.0.0) ----------------------------------------------------------------
 
@@ -342,7 +385,7 @@ export fun libp2p_ping_resp_reset(st: &mut PingResponder): U64 {
 
 @noabort(strict)
 export fun libp2p_ping_start(st: &mut PingInitiator, nonce: &Array<U8, 32>, nowNs: U64, out: &mut Bytes): U64 =
-  pingStart(st, nonce, nowNs, out)
+  lpPingResult(pingStart(st, nonce, nowNs, out))
 
 @noabort(strict)
 export fun libp2p_ping_on_echo(
@@ -353,7 +396,7 @@ export fun libp2p_ping_on_echo(
 ): U64 {
   val (rc, consumed) = pingOnEcho(st, input, nowNs)
   outConsumed[0] = consumed
-  rc
+  lpPingResult(rc)
 }
 
 @noabort(strict)
@@ -366,7 +409,7 @@ export fun libp2p_ping_respond(
   val (rc, consumed, written) = pingRespond(st, input, out)
   outMeta[0] = consumed
   outMeta[1] = written
-  rc
+  lpPingResult(rc)
 }
 
 @noabort(strict)
@@ -391,19 +434,19 @@ export fun libp2p_kad_xor_cmp(target: &Array<U8, 32>, a: &Array<U8, 32>, b: &Arr
 
 @noabort(strict)
 export fun libp2p_kad_decode(src: &Bytes, out: &mut KadMessage): U64 =
-  kadDecode(src, out)
+  lpCodecResult(kadDecode(src, out))
 
 @noabort(strict)
 export fun libp2p_kad_encode(dst: &mut Bytes, buf: &Bytes, msg: &KadMessage): U64 =
-  kadEncode(dst, buf, msg)
+  lpCodecResult(kadEncode(dst, buf, msg))
 
 @noabort(strict)
 export fun libp2p_kad_decode_framed(src: &Bytes, out: &mut KadMessage): U64 =
-  kadDecodeFramed(src, out)
+  lpCodecResult(kadDecodeFramed(src, out))
 
 @noabort(strict)
 export fun libp2p_kad_encode_framed(dst: &mut Bytes, buf: &Bytes, msg: &KadMessage): U64 =
-  kadEncodeFramed(dst, buf, msg)
+  lpCodecResult(kadEncodeFramed(dst, buf, msg))
 
 @noabort(strict)
 export fun libp2p_kad_table_init(tbl: &mut KadTable, entries: &mut Slice<KadPeerEntry>, localPeerId: &Bytes): U64 {
@@ -421,6 +464,8 @@ export fun libp2p_kad_table_upsert(
 ): U64 {
   val (rc, slot) = kadTableUpsert(tbl, entries, peerId, nowTick)
   outSlot[0] = slot
+  if (rc == KAD_UPSERT_NO_SPACE) { return lpErr(LP_E_SPACE, 0u64) }
+  if (rc == KAD_UPSERT_BAD_PEER) { return lpErr(LP_E_ARG, peerId.len) }
   rc
 }
 
@@ -450,6 +495,37 @@ export fun libp2p_kad_lookup_next(lp: &mut KadLookup, outSlots: &mut Array<U16, 
 @noabort(strict)
 export fun libp2p_kad_lookup_is_done(lp: &KadLookup): Bool =
   kadLookupIsDone(lp)
+
+@noabort(strict)
+export fun libp2p_kad_lookup_add_candidate(lp: &mut KadLookup, peerId: &Bytes): U64 =
+  kadLookupAddCandidate(lp, peerId)
+
+@noabort(strict)
+export fun libp2p_kad_lookup_on_reply(lp: &mut KadLookup, slot: U64): U64 {
+  kadLookupOnReply(lp, slot)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_kad_lookup_on_failure(lp: &mut KadLookup, slot: U64): U64 {
+  kadLookupOnFailure(lp, slot)
+  LP_OK
+}
+
+@noabort(strict)
+export fun libp2p_kad_lookup_closest_replied(lp: &KadLookup, slots: &mut Array<U16, 20>): U64 =
+  kadLookupClosestReplied(lp, slots)
+
+// Copy out the peer for a query or result without exposing the struct layout.
+@noabort(strict)
+export fun libp2p_kad_lookup_peer(lp: &KadLookup, slot: U64, dst: &mut Bytes): U64 {
+  if (slot >= KAD_LOOKUP_CAP || slot >= lp.count.toU64()) { return lpErr(LP_E_ARG, slot) }
+  val len = lp.peers[slot].peerIdLen.toU64()
+  if (len > KAD_MAX_PEER_ID) { return lpErr(LP_E_ARG, slot) }
+  if (len > dst.len) { return lpErr(LP_E_SPACE, len) }
+  dst.sub(0u64, len).copyFrom(lp.peers[slot].peerId.sub(0u64, len))
+  len
+}
 
 // ---- GossipSub v1.1 Peer Scoring ------------------------------------------------------------
 
@@ -493,19 +569,19 @@ export fun libp2p_gs_msg_id_default(out: &mut Array<U8, 32>, topic: &Bytes, payl
 
 @noabort(strict)
 export fun libp2p_gs_decode_rpc(src: &Bytes, rpc: &mut GsRpc): U64 =
-  gsDecodeRpc(src, rpc)
+  lpCodecResult(gsDecodeRpc(src, rpc))
 
 @noabort(strict)
 export fun libp2p_gs_encode_rpc(dst: &mut Bytes, buf: &Bytes, rpc: &GsRpc): U64 =
-  gsEncodeRpc(dst, buf, rpc)
+  lpCodecResult(gsEncodeRpc(dst, buf, rpc))
 
 @noabort(strict)
 export fun libp2p_gs_decode_rpc_framed(src: &Bytes, maxBytes: U64, rpc: &mut GsRpc): U64 =
-  gsDecodeRpcFramed(src, maxBytes, rpc)
+  lpCodecResult(gsDecodeRpcFramed(src, maxBytes, rpc))
 
 @noabort(strict)
 export fun libp2p_gs_encode_rpc_framed(dst: &mut Bytes, buf: &Bytes, rpc: &GsRpc): U64 =
-  gsEncodeRpcFramed(dst, buf, rpc)
+  lpCodecResult(gsEncodeRpcFramed(dst, buf, rpc))
 
 @noabort(strict)
 export fun libp2p_gs_init(eng: &mut GsEngine, cfg: &GsConfig, seed: U64): U64 {
@@ -524,8 +600,11 @@ export fun libp2p_gs_remove_peer(eng: &mut GsEngine, peerIdx: U64): U64 {
 }
 
 @noabort(strict)
-export fun libp2p_gs_subscribe(eng: &mut GsEngine, name: &Bytes, nowMs: U64, ob: &mut GsOutbox): U64 =
-  gsSubscribe(eng, name, nowMs, ob)
+export fun libp2p_gs_subscribe(eng: &mut GsEngine, name: &Bytes, nowMs: U64, ob: &mut GsOutbox): U64 {
+  val t = gsSubscribe(eng, name, nowMs, ob)
+  if (t >= GS_MAX_TOPICS) { return lpErr(LP_E_LIMIT, name.len) }
+  t
+}
 
 @noabort(strict)
 export fun libp2p_gs_unsubscribe(eng: &mut GsEngine, topicIdx: U64, ob: &mut GsOutbox): U64 {

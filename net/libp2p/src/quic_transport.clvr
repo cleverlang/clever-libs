@@ -3,7 +3,7 @@ package libp2p
 import quic.{quic_initial_secrets, quic_keys_install, quic_keys_update, quic_header_parse,
   quic_short_header, quic_long_header, quic_protect, quic_unprotect, quic_frame_encode,
   quic_frames_decode, quic_rec_init, quic_rec_sent, quic_rec_ack,
-  QUIC_ERR, PT_INITIAL, PT_HANDSHAKE, PT_1RTT, ALG_AES, ALG_CHACHA, NO_PN, CID_MAX}
+  E_SPACE, QUIC_ERR, PT_INITIAL, PT_HANDSHAKE, PT_1RTT, ALG_AES, ALG_CHACHA, NO_PN, CID_MAX}
 import tls13.{derAt, derTag, derHdr, derLen, derEnd, DER_BAD, certParse, certSignedBy,
   ed25519PublicKey, ed25519Sign, ed25519Verify, tls13_client_new, tls13_server_new,
   tls13_feed, tls13_output, tls13_status, tls13_server_key}
@@ -34,9 +34,7 @@ private const LIBP2P_TLS_PREFIX: Array<U8, 21> = [
 ]
 
 // Static DER pieces for self-signed Ed25519 X.509 v3 cert
-// Version [0] v3 (5B) + Serial 1 (3B) + SigAlg Ed25519 (7B) + Issuer CN=l2p1 (17B) +
-// Validity 2025..2049 (32B) + Subject CN=l2p1 (17B) = 81 bytes
-private const CERT_TBS_PREFIX: Array<U8, 81> = [
+private const CERT_TBS_PREFIX: Array<U8, 32> = [
   // [0] EXPLICIT INTEGER 2 (v3)
   0xA0u8, 0x03u8, 0x02u8, 0x01u8, 0x02u8,
   // serialNumber INTEGER 1
@@ -45,15 +43,46 @@ private const CERT_TBS_PREFIX: Array<U8, 81> = [
   0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2Bu8, 0x65u8, 0x70u8,
   // issuer: SEQUENCE { SET { SEQUENCE { OID CN (2.5.4.3), UTF8String "l2p1" } } }
   0x30u8, 0x0Fu8, 0x31u8, 0x0Du8, 0x30u8, 0x0Bu8, 0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8,
-  0x0Cu8, 0x04u8, 0x6Cu8, 0x32u8, 0x70u8, 0x31u8,
-  // validity: UTCTime "250101000000Z" .. "491231235959Z"
-  0x30u8, 0x1Eu8,
-  0x17u8, 0x0Du8, 50u8, 53u8, 48u8, 49u8, 48u8, 49u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 90u8,
-  0x17u8, 0x0Du8, 52u8, 57u8, 49u8, 50u8, 51u8, 49u8, 50u8, 51u8, 53u8, 57u8, 53u8, 57u8, 90u8,
-  // subject: same CN=l2p1
-  0x30u8, 0x0Fu8, 0x31u8, 0x0Du8, 0x30u8, 0x0Bu8, 0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8,
   0x0Cu8, 0x04u8, 0x6Cu8, 0x32u8, 0x70u8, 0x31u8
 ]
+
+// UTC seconds since 1970, bounded to the last second of year 9999.
+// RFC 5280 requires GeneralizedTime starting in 2050.
+private fun certTime(dst: &mut Array<U8, 17>, seconds: U64): U64 {
+  var days = seconds / 86400u64
+  var year = 1970u64
+  var leap = false
+  for (i in 0u64 until 8030u64) {
+    leap = year % 4u64 == 0u64 && (year % 100u64 != 0u64 || year % 400u64 == 0u64)
+    val n = if (leap) { 366u64 } else { 365u64 }
+    if (days < n) { break }
+    days = days -% n
+    year = year +% 1u64
+  }
+  val months: Array<U64, 12> = [31u64, 28u64, 31u64, 30u64, 31u64, 30u64, 31u64, 31u64, 30u64, 31u64, 30u64, 31u64]
+  var month = 1u64
+  for (i in 0u64 until 12u64) {
+    val n = if (leap && i == 1u64) { 29u64 } else { months[i] }
+    if (days < n) { break }
+    days = days -% n
+    month = month +% 1u64
+  }
+  val pairs: Array<U64, 7> = [year / 100u64, year % 100u64, month, days +% 1u64,
+    seconds / 3600u64 % 24u64, seconds / 60u64 % 60u64, seconds % 60u64]
+  val skip = if (year < 2050u64) { 1u64 } else { 0u64 }
+  dst[0] = if (year < 2050u64) { 0x17u8 } else { 0x18u8 }
+  dst[1] = if (year < 2050u64) { 13u8 } else { 15u8 }
+  for (i in skip until 7u64) {
+    val pos = 2u64 +% 2u64 *% (i -% skip)
+    if (pos < 16u64 && i < 7u64) {
+      dst[pos] = (48u64 +% pairs[i] / 10u64).truncU8()
+      dst[pos + 1u64] = (48u64 +% pairs[i] % 10u64).truncU8()
+    }
+  }
+  if (year < 2050u64) { dst[14] = 90u8; return 15u64 }
+  dst[16] = 90u8
+  17u64
+}
 
 // SubjectPublicKeyInfo header for Ed25519 (12 bytes + 32-byte key = 44 bytes total)
 private const SPKI_ED25519_HDR: Array<U8, 12> = [
@@ -76,22 +105,39 @@ private fun qBytesEq(a: &Bytes, aOff: U64, b: &Bytes, bOff: U64, len: U64): Bool
 // ---- libp2p Self-Signed X.509 Certificate (OID 1.3.6.1.4.1.53594.1.1) -----------------------
 
 // Build a valid DER-encoded self-signed X.509 v3 Ed25519 certificate containing the libp2p
-// SignedKey extension `1.3.6.1.4.1.53594.1.1` (exact total length = 332 bytes).
+// SignedKey extension `1.3.6.1.4.1.53594.1.1` (332 to 336 bytes).
 // `idSeed`: 32-byte secret Ed25519 libp2p identity seed
 // `tlsSeed`: 32-byte secret Ed25519 TLS host key seed
 // Returns `off + written` or `lpErr`.
 fun libp2pCertBuild(
   idSeed: &Array<Secret<U8>, 32>,
   tlsSeed: &Array<Secret<U8>, 32>,
+  issued: U64, lifetime: U64,
   outDer: &mut Bytes,
   off: U64
 ): U64 {
-  // Layout sizes:
-  //   tbs content = 81 (prefix) + 44 (SPKI) + 126 ([3] ext) = 251 bytes (0xFB -> DER len 0x81 0xFB)
-  //   tbs total   = 3 + 251 = 254 bytes
-  //   outer seq content = 254 (tbs) + 7 (alg) + 67 (bitstring sig) = 328 bytes (0x0148 -> DER len 0x82 0x01 0x48)
-  //   total cert  = 4 + 328 = 332 bytes
-  val totalLen = 332u64
+  if (issued > 253402300799u64 || lifetime == 0u64 || lifetime > 253402300799u64 - issued) {
+    return lpErr(LP_E_ARG, issued)
+  }
+  var start: Array<U8, 17> = [0u8; 17]
+  var end: Array<U8, 17> = [0u8; 17]
+  val a = certTime(start, issued)
+  val b = certTime(end, issued +% lifetime)
+  var validity: Array<U8, 34> = [0u8; 34]
+  if (a > 17u64 || b > 17u64) { return lpErr(LP_E_ARG, issued) }
+  validity.sub(0u64, a).copyFrom(start.sub(0u64, a))
+  validity.sub(a, b).copyFrom(end.sub(0u64, b))
+  certAssemble(idSeed, tlsSeed, validity, a + b, outDer, off)
+}
+
+private fun certAssemble(
+  idSeed: &Array<Secret<U8>, 32>, tlsSeed: &Array<Secret<U8>, 32>,
+  validity: &Array<U8, 34>, len: U64,
+  outDer: &mut Bytes, off: U64
+): U64 {
+  if (len < 30u64 || len > 34u64) { return lpErr(LP_E_ARG, off) }
+  val tbsLen = 224u64 + len
+  val totalLen = 78u64 + tbsLen
   if (off > outDer.len || totalLen > outDer.len - off) { return lpErr(LP_E_SPACE, off) }
 
   var idPub: Array<U8, 32> = [0u8; 32]
@@ -116,15 +162,20 @@ fun libp2pCertBuild(
   val pr = peerIdPubKeyProtoEncode(idPub, idKeyPb, 0u64)
   if (lpIsErr(pr) || pr != 36u64) { return lpErr(LP_E_FORMAT, off) }
 
-  // Assemble tbsCertificate (254 bytes)
-  var tbs: Array<U8, 254> = [0u8; 254]
+  // The TBS content stays within 251..255 bytes, so its length has one octet after 0x81.
+  var tbs: Array<U8, 258> = [0u8; 258]
   tbs[0] = 0x30u8
   tbs[1] = 0x81u8
-  tbs[2] = 251u8
-  var p = 3u64
-  for (i in 0u64 until 81u64) { tbs[p + i] = CERT_TBS_PREFIX[i] }
-  p = p + 81u64
-  for (i in 0u64 until 44u64) { tbs[p + i] = spki[i] }
+  tbs[2] = (tbsLen - 3u64).truncU8()
+  for (i in 0u64 until 32u64) { tbs[3u64 + i] = CERT_TBS_PREFIX[i] }
+  tbs[35] = 0x30u8
+  tbs[36] = len.truncU8()
+  tbs.sub(37u64, len).copyFrom(validity.sub(0u64, len))
+  var p = 37u64 + len
+  // Self-signed subject matches the issuer.
+  tbs.sub(p, 17u64).copyFrom(CERT_TBS_PREFIX.sub(15u64, 17u64))
+  p = p + 17u64
+  tbs.sub(p, 44u64).copyFrom(spki)
   p = p + 44u64
   // [3] EXPLICIT (124B) -> SEQUENCE (122B) -> Extension SEQUENCE (120B)
   tbs[p] = 0xA3u8; tbs[p + 1u64] = 124u8
@@ -132,32 +183,33 @@ fun libp2pCertBuild(
   tbs[p + 4u64] = 0x30u8; tbs[p + 5u64] = 120u8
   // OID 1.3.6.1.4.1.53594.1.1 (12B)
   tbs[p + 6u64] = 0x06u8; tbs[p + 7u64] = 10u8
-  for (i in 0u64 until 10u64) { tbs[p + 8u64 + i] = OID_LIBP2P_TLS[i] }
+  tbs.sub(p + 8u64, 10u64).copyFrom(OID_LIBP2P_TLS)
   // extnValue OCTET STRING (106B) -> SignedKey SEQUENCE (104B)
   tbs[p + 18u64] = 0x04u8; tbs[p + 19u64] = 106u8
   tbs[p + 20u64] = 0x30u8; tbs[p + 21u64] = 104u8
   // publicKey OCTET STRING (36B)
   tbs[p + 22u64] = 0x04u8; tbs[p + 23u64] = 36u8
-  for (i in 0u64 until 36u64) { tbs[p + 24u64 + i] = idKeyPb[i] }
+  tbs.sub(p + 24u64, 36u64).copyFrom(idKeyPb)
   // signature OCTET STRING (64B)
   tbs[p + 60u64] = 0x04u8; tbs[p + 61u64] = 64u8
-  for (i in 0u64 until 64u64) { tbs[p + 62u64 + i] = extSig[i] }
+  tbs.sub(p + 62u64, 64u64).copyFrom(extSig)
 
   // Self-sign tbsCertificate with tlsSeed
   var certSig: Array<U8, 64> = [0u8; 64]
-  ed25519Sign(certSig, tlsSeed, tlsPub, tbs)
+  ed25519Sign(certSig, tlsSeed, tlsPub, tbs.sub(0u64, tbsLen))
 
   // Write outer Certificate SEQUENCE
   outDer[off] = 0x30u8
   outDer[off + 1u64] = 0x82u8
   outDer[off + 2u64] = 0x01u8
-  outDer[off + 3u64] = 0x48u8 // 328
-  outDer.sub(off + 4u64, 254u64).copyFrom(tbs)
-  outDer.sub(off + 258u64, 7u64).copyFrom(ALG_ED25519_DER)
-  outDer[off + 265u64] = 0x03u8 // BIT STRING
-  outDer[off + 266u64] = 65u8
-  outDer[off + 267u64] = 0x00u8 // 0 unused bits
-  outDer.sub(off + 268u64, 64u64).copyFrom(certSig)
+  outDer[off + 3u64] = (totalLen - 4u64).truncU8()
+  outDer.sub(off + 4u64, tbsLen).copyFrom(tbs.sub(0u64, tbsLen))
+  val sigAt = off + 4u64 + tbsLen
+  outDer.sub(sigAt, 7u64).copyFrom(ALG_ED25519_DER)
+  outDer[sigAt + 7u64] = 0x03u8
+  outDer[sigAt + 8u64] = 65u8
+  outDer[sigAt + 9u64] = 0u8
+  outDer.sub(sigAt + 10u64, 64u64).copyFrom(certSig)
   off + totalLen
 }
 
@@ -305,7 +357,11 @@ data QuicTransport(
   val rxInitLargest: U64,
   val txAppPn: U64,
   val rxAppLargest: U64,
-  val nextBidiStreamId: U64,
+  val initAcked: U64,
+  val appAcked: U64,
+  val peerBidiLimit: U64,
+  val openedBidi: U64,
+  val localStreams: Array<U64, 64>,
   val activeStreams: U64,
   val remotePeer: PeerId,
   val initTxKs: Array<Secret<U64>, 416>,
@@ -318,7 +374,7 @@ fun quicTransportEmpty(isClient: Bool): QuicTransport =
   QuicTransport(
     isClient, ALG_CHACHA, 0u64, 0u64, [0u8; 20], [0u8; 20],
     false, 0u64, NO_PN, 0u64, NO_PN,
-    if (isClient) { 0u64 } else { 1u64 },
+    NO_PN, NO_PN, 0u64, 0u64, [NO_PN; 64],
     0u64, peerIdZero(),
     [0u64; 416], [0u64; 416], [0u64; 416], [0u64; 416]
   )
@@ -330,9 +386,11 @@ fun quicTransportInit(
   isClient: Bool,
   dcid: &Bytes,
   scid: &Bytes,
+  original: &Bytes,
   appAlg: U64
 ): U64 {
-  if (dcid.len == 0u64 || dcid.len > CID_MAX || scid.len > CID_MAX) {
+  if (original.len < 8u64 || original.len > CID_MAX || dcid.len > CID_MAX || scid.len > CID_MAX ||
+      (isClient && (dcid.len != original.len || !qBytesEq(dcid, 0u64, original, 0u64, dcid.len)))) {
     return lpErr(LP_E_ARG, dcid.len)
   }
   if (appAlg != ALG_AES && appAlg != ALG_CHACHA) { return lpErr(LP_E_ARG, appAlg) }
@@ -340,12 +398,7 @@ fun quicTransportInit(
   // Client's initial DCID determines RFC 9001 initial secrets for both endpoints
   var cSec: Array<Secret<U8>, 32> = [0u8; 32]
   var sSec: Array<Secret<U8>, 32> = [0u8; 32]
-  val ir = if (isClient) {
-    quic_initial_secrets(cSec, sSec, dcid)
-  } else {
-    if (scid.len == 0u64) { return lpErr(LP_E_ARG, 0u64) }
-    quic_initial_secrets(cSec, sSec, scid)
-  }
+  val ir = quic_initial_secrets(cSec, sSec, original)
   if (ir >= QUIC_ERR) { return lpErr(LP_E_PROTO, 0u64) }
   var txKs: Array<Secret<U64>, 416> = [0u64; 416]
   var rxKs: Array<Secret<U64>, 416> = [0u64; 416]
@@ -360,7 +413,7 @@ fun quicTransportInit(
   qt = QuicTransport(
     isClient, appAlg, dcid.len, scid.len, db, sb,
     false, 0u64, NO_PN, 0u64, NO_PN,
-    if (isClient) { 0u64 } else { 1u64 },
+    NO_PN, NO_PN, 0u64, 0u64, [NO_PN; 64],
     0u64, peerIdZero(),
     txKs, rxKs, [0u64; 416], [0u64; 416]
   )
@@ -383,28 +436,63 @@ fun quicTransportInstallAppKeys(
       quic_keys_install(rxKs, qt.alg, rxSecret) >= QUIC_ERR) {
     return lpErr(LP_E_PROTO, 2u64)
   }
-  qt = QuicTransport(
-    qt.isClient, qt.alg, qt.dcidLen, qt.scidLen, qt.dcid, qt.scid,
-    true, qt.txInitPn, qt.rxInitLargest, 0u64, NO_PN,
-    qt.nextBidiStreamId, qt.activeStreams, peer,
-    qt.initTxKs, qt.initRxKs, txKs, rxKs
-  )
+  qt.appKeysInstalled = true
+  qt.remotePeer = peer
+  qt.appTxKs = txKs
+  qt.appRxKs = rxKs
   LP_OK
 }
 
-// Allocate the next native QUIC-v1 bidirectional stream ID (client: 0,4,8,...; server: 1,5,9,...).
-// Returns streamId or `lpErr(LP_E_LIMIT, ...)`.
+fun quicTransportAdoptPeerCid(qt: &mut QuicTransport, cid: &Bytes): U64 {
+  if (cid.len > CID_MAX) { return lpErr(LP_E_ARG, cid.len) }
+  for (i in 0u64 until CID_MAX) { qt.dcid[i] = if (i < cid.len) { cid[i] } else { 0u8 } }
+  qt.dcidLen = cid.len
+  LP_OK
+}
+
+// Apply initial_max_streams_bidi or a cumulative MAX_STREAMS grant.
+fun quicTransportGrantBidi(qt: &mut QuicTransport, limit: U64): U64 {
+  if (limit > (1u64 << 60)) { return lpErr(LP_E_PROTO, limit) }
+  if (limit > qt.peerBidiLimit) { qt.peerBidiLimit = limit }
+  LP_OK
+}
+
 fun quicTransportOpenStream(qt: &mut QuicTransport): U64 {
   if (!qt.appKeysInstalled) { return lpErr(LP_E_ARG, 0u64) }
-  if (qt.activeStreams >= QUIC_MAX_STREAMS) { return lpErr(LP_E_LIMIT, qt.activeStreams) }
-  val sid = qt.nextBidiStreamId
-  qt = QuicTransport(
-    qt.isClient, qt.alg, qt.dcidLen, qt.scidLen, qt.dcid, qt.scid,
-    qt.appKeysInstalled, qt.txInitPn, qt.rxInitLargest, qt.txAppPn, qt.rxAppLargest,
-    sid +% 4u64, qt.activeStreams +% 1u64, qt.remotePeer,
-    qt.initTxKs, qt.initRxKs, qt.appTxKs, qt.appRxKs
-  )
-  sid
+  if (qt.openedBidi >= qt.peerBidiLimit) { return lpErr(LP_E_FLOW, qt.openedBidi) }
+  for (i in 0u64 until QUIC_MAX_STREAMS) {
+    if (qt.localStreams[i] == NO_PN) {
+      val sid = qt.openedBidi *% 4u64 +% (if (qt.isClient) { 0u64 } else { 1u64 })
+      qt.localStreams[i] = sid
+      qt.openedBidi = qt.openedBidi +% 1u64
+      qt.activeStreams = qt.activeStreams +% 1u64
+      return sid
+    }
+  }
+  lpErr(LP_E_LIMIT, qt.activeStreams)
+}
+
+// The caller retires a local stream once both halves have closed.
+fun quicTransportRetireStream(qt: &mut QuicTransport, sid: U64): U64 {
+  for (i in 0u64 until QUIC_MAX_STREAMS) {
+    if (sid != NO_PN && qt.localStreams[i] == sid) {
+      qt.localStreams[i] = NO_PN
+      qt.activeStreams = qt.activeStreams -% 1u64
+      return LP_OK
+    }
+  }
+  lpErr(LP_E_CLOSED, sid)
+}
+
+// RFC 9000 section 17.1 requires a range strictly larger than twice the gap.
+fun quicPnWidth(pn: U64, acked: U64): U64 {
+  if (pn >= (1u64 << 62) || (acked != NO_PN && acked >= pn)) { return lpErr(LP_E_LIMIT, pn) }
+  val gap = if (acked == NO_PN) { pn +% 1u64 } else { pn -% acked }
+  if (gap < 128u64) { return 1u64 }
+  if (gap < 32768u64) { return 2u64 }
+  if (gap < 8388608u64) { return 3u64 }
+  if (gap < 2147483648u64) { return 4u64 }
+  lpErr(LP_E_LIMIT, gap)
 }
 
 // Encode and AEAD+HP protect an Initial packet carrying a CRYPTO frame via `quic`.
@@ -422,10 +510,11 @@ fun quicTransportSendInitialCrypto(
   val payLen = quic_frame_encode(payload, 0u64, rec, cryptoData, emptyRanges)
   if (payLen >= QUIC_ERR || payLen > 1280u64) { return lpErr(LP_E_PROTO, payLen) }
   // Standalone ack-eliciting Initial datagrams must reach 1200 bytes.
-  // With a two-byte Length, two-byte PN, empty token and 16-byte tag,
-  // overhead is 28 bytes plus both CIDs. The array tail is zero PADDING.
+  // Fixed fields, empty token, two-byte Length and tag cost 26 bytes.
   if (qt.dcidLen > CID_MAX || qt.scidLen > CID_MAX) { return lpErr(LP_E_ARG, 0u64) }
-  val minimum = 1172u64 - qt.dcidLen - qt.scidLen
+  val width = quicPnWidth(qt.txInitPn, qt.initAcked)
+  if (width > 4u64) { return width }
+  val minimum = 1174u64 -% width -% qt.dcidLen -% qt.scidLen
   val paddedLen = if (payLen < minimum) { minimum } else { payLen }
   if (paddedLen > 1280u64) { return lpErr(LP_E_LIMIT, paddedLen) }
   var hdr: Array<U8, 96> = [0u8; 96]
@@ -438,16 +527,11 @@ fun quicTransportSendInitialCrypto(
   val scidArr = qt.scid
   val pn = qt.txInitPn
   val hdrLen = quic_long_header(hdr, PT_INITIAL, dcidArr.sub(0u64, dlen), scidArr.sub(0u64, slen),
-    emptyTok, paddedLen, pn, 2u64, 0u64)
+    emptyTok, paddedLen, pn, width, 0u64)
   if (hdrLen >= QUIC_ERR || hdrLen > 96u64) { return lpErr(LP_E_PROTO, hdrLen) }
   val pktLen = quic_protect(qt.initTxKs, ALG_AES, outPkt, hdr.sub(0u64, hdrLen), pn, payload.sub(0u64, paddedLen))
   if (pktLen >= QUIC_ERR) { return lpErr(LP_E_SPACE, pktLen) }
-  qt = QuicTransport(
-    qt.isClient, qt.alg, qt.dcidLen, qt.scidLen, qt.dcid, qt.scid,
-    qt.appKeysInstalled, pn +% 1u64, qt.rxInitLargest, qt.txAppPn, qt.rxAppLargest,
-    qt.nextBidiStreamId, qt.activeStreams, qt.remotePeer,
-    qt.initTxKs, qt.initRxKs, qt.appTxKs, qt.appRxKs
-  )
+  qt.txInitPn = pn +% 1u64
   pktLen
 }
 
@@ -462,6 +546,14 @@ fun quicTransportSendStreamPacket(
   outPkt: &mut Bytes
 ): U64 {
   if (!qt.appKeysInstalled) { return lpErr(LP_E_ARG, 0u64) }
+  if (streamId >= (1u64 << 62) || (streamId & 2u64) != 0u64) { return lpErr(LP_E_ARG, streamId) }
+  if (((streamId & 1u64) == 0u64) == qt.isClient) {
+    var open = false
+    for (i in 0u64 until QUIC_MAX_STREAMS) {
+      if (qt.localStreams[i] == streamId) { open = true; break }
+    }
+    if (!open) { return lpErr(LP_E_CLOSED, streamId) }
+  }
   if (payloadBytes.len > 1350u64) { return lpErr(LP_E_LIMIT, payloadBytes.len) }
   var payload: Array<U8, 1408> = [0u8; 1408]
   val emptyRanges: Array<U64, 0> = []
@@ -480,16 +572,13 @@ fun quicTransportSendStreamPacket(
   val dlen = if (rawD <= 20u64) { rawD } else { 20u64 }
   val dcidArr = qt.dcid
   val pn = qt.txAppPn
-  val hdrLen = quic_short_header(hdr, dcidArr.sub(0u64, dlen), 0u64, 0u64, pn, 2u64)
+  val width = quicPnWidth(pn, qt.appAcked)
+  if (width > 4u64) { return width }
+  val hdrLen = quic_short_header(hdr, dcidArr.sub(0u64, dlen), 0u64, 0u64, pn, width)
   if (hdrLen >= QUIC_ERR || hdrLen > 64u64) { return lpErr(LP_E_PROTO, hdrLen) }
   val pktLen = quic_protect(qt.appTxKs, qt.alg, outPkt, hdr.sub(0u64, hdrLen), pn, payload.sub(0u64, paddedLen))
   if (pktLen >= QUIC_ERR) { return lpErr(LP_E_SPACE, pktLen) }
-  qt = QuicTransport(
-    qt.isClient, qt.alg, qt.dcidLen, qt.scidLen, qt.dcid, qt.scid,
-    qt.appKeysInstalled, qt.txInitPn, qt.rxInitLargest, pn +% 1u64, qt.rxAppLargest,
-    qt.nextBidiStreamId, qt.activeStreams, qt.remotePeer,
-    qt.initTxKs, qt.initRxKs, qt.appTxKs, qt.appRxKs
-  )
+  qt.txAppPn = pn +% 1u64
   pktLen
 }
 
@@ -497,7 +586,7 @@ fun quicTransportSendStreamPacket(
 // Returns number of decoded frames (stored 8 U64s each in `outRecs`) or `lpErr`.
 fun quicTransportRecvPacket(
   qt: &mut QuicTransport,
-  pkt: &mut Bytes,
+  pkt: &Bytes,
   outPayload: &mut Bytes,
   outRecs: &mut Slice<U64>,
   outRanges: &mut Slice<U64>,
@@ -511,46 +600,57 @@ fun quicTransportRecvPacket(
   val pktEnd = h[10]
   if (pktEnd > pkt.len) { return lpErr(LP_E_TRUNCATED, pktEnd) }
 
+  if (pt != PT_INITIAL && pt != PT_1RTT) { return lpErr(LP_E_PROTO, pt) }
+  if (pt == PT_1RTT && !qt.appKeysInstalled) { return lpErr(LP_E_ARG, 1u64) }
+  // Header removal mutates its input. Keep the caller's datagram retryable.
+  if (pktEnd > QUIC_MAX_PKT_LEN) { return lpErr(LP_E_LIMIT, pktEnd) }
+  var wire: Array<U8, 1472> = [0u8; 1472]
+  wire.sub(0u64, pktEnd).copyFrom(pkt.sub(0u64, pktEnd))
   var res: Array<U64, 4> = [0u64; 4]
-  if (pt == PT_INITIAL) {
-    val payLen = quic_unprotect(qt.initRxKs, ALG_AES, outPayload, pkt.sub(0u64, pktEnd), h[8], qt.rxInitLargest, res)
-    if (payLen >= QUIC_ERR || payLen > outPayload.len) { return lpErr(LP_E_AUTH, payLen & 0xFFu64) }
-    val pn = res[0]
-    val newLargest = if (qt.rxInitLargest == NO_PN || pn > qt.rxInitLargest) { pn } else { qt.rxInitLargest }
-    qt = QuicTransport(
-      qt.isClient, qt.alg, qt.dcidLen, qt.scidLen, qt.dcid, qt.scid,
-      qt.appKeysInstalled, qt.txInitPn, newLargest, qt.txAppPn, qt.rxAppLargest,
-      qt.nextBidiStreamId, qt.activeStreams, qt.remotePeer,
-      qt.initTxKs, qt.initRxKs, qt.appTxKs, qt.appRxKs
-    )
-    val nf = quic_frames_decode(outPayload.sub(0u64, payLen), PT_INITIAL, outRecs, outRanges, outStop)
-    if (nf >= QUIC_ERR) { return lpErr(LP_E_PROTO, nf & 0xFFu64) }
-    return nf
+  val initial = pt == PT_INITIAL
+  val largest = if (initial) { qt.rxInitLargest } else { qt.rxAppLargest }
+  val payLen = if (initial) {
+    quic_unprotect(qt.initRxKs, ALG_AES, outPayload, wire.sub(0u64, pktEnd), h[8], largest, res)
+  } else {
+    quic_unprotect(qt.appRxKs, qt.alg, outPayload, wire.sub(0u64, pktEnd), h[8], largest, res)
   }
+  if (payLen == E_SPACE) { return lpErr(LP_E_SPACE, 0u64) }
+  if (payLen >= QUIC_ERR || payLen > outPayload.len) { return lpErr(LP_E_AUTH, payLen & 0xFFu64) }
+  val nf = quic_frames_decode(outPayload.sub(0u64, payLen), pt, outRecs, outRanges, outStop)
+  if (nf == E_SPACE) { return lpErr(LP_E_SPACE, 1u64) }
+  if (nf >= QUIC_ERR) { return lpErr(LP_E_PROTO, nf & 0xFFu64) }
 
-  if (pt == PT_1RTT) {
-    if (!qt.appKeysInstalled) { return lpErr(LP_E_ARG, 1u64) }
-    val payLen = quic_unprotect(qt.appRxKs, qt.alg, outPayload, pkt.sub(0u64, pktEnd), h[8], qt.rxAppLargest, res)
-    if (payLen >= QUIC_ERR || payLen > outPayload.len) { return lpErr(LP_E_AUTH, payLen & 0xFFu64) }
-    val pn = res[0]
-    val newLargest = if (qt.rxAppLargest == NO_PN || pn > qt.rxAppLargest) { pn } else { qt.rxAppLargest }
-    qt = QuicTransport(
-      qt.isClient, qt.alg, qt.dcidLen, qt.scidLen, qt.dcid, qt.scid,
-      qt.appKeysInstalled, qt.txInitPn, qt.rxInitLargest, qt.txAppPn, newLargest,
-      qt.nextBidiStreamId, qt.activeStreams, qt.remotePeer,
-      qt.initTxKs, qt.initRxKs, qt.appTxKs, qt.appRxKs
-    )
-    val nf = quic_frames_decode(outPayload.sub(0u64, payLen), PT_1RTT, outRecs, outRanges, outStop)
-    if (nf >= QUIC_ERR) { return lpErr(LP_E_PROTO, nf & 0xFFu64) }
-    return nf
+  var acked = if (initial) { qt.initAcked } else { qt.appAcked }
+  val nextPn = if (initial) { qt.txInitPn } else { qt.txAppPn }
+  var limit = qt.peerBidiLimit
+  for (i in 0u64 until nf) {
+    val at = i *% 8u64
+    if (at >= outRecs.len || outRecs.len - at < 8u64) { return lpErr(LP_E_SPACE, at) }
+    val ty = outRecs[at]
+    val v = outRecs[at + 1u64]
+    if (ty == 2u64 || ty == 3u64) {
+      if (v >= nextPn) { return lpErr(LP_E_PROTO, v) }
+      if (acked == NO_PN || v > acked) { acked = v }
+    } else if (ty == 0x12u64) {
+      if (v > (1u64 << 60)) { return lpErr(LP_E_PROTO, v) }
+      if (v > limit) { limit = v }
+    }
   }
-
-  lpErr(LP_E_PROTO, pt)
+  val updated = if (largest == NO_PN || res[0] > largest) { res[0] } else { largest }
+  if (initial) {
+    qt.rxInitLargest = updated
+    qt.initAcked = acked
+  } else {
+    qt.rxAppLargest = updated
+    qt.appAcked = acked
+    qt.peerBidiLimit = limit
+  }
+  nf
 }
 
-// Run a complete sans-I/O TLS 1.3 handshake via our GOLD `tls13` package using libp2p self-signed
-// X.509 certificates (pinned anchor) and verify the peer's `1.3.6.1.4.1.53594.1.1` PeerId binding.
-fun quicTlsVerifySelfSignedCert(
+// Verify the supplied peer binding and initialize a pinned TLS client.
+// The caller drives the handshake and checks establishment separately.
+fun quicTlsVerifyAndInitClient(
   clientSt: &mut Bytes,
   clientWk: &mut Bytes,
   clientKs: &mut Array<Secret<U8>, 3072>,

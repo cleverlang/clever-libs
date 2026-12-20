@@ -5,7 +5,7 @@ import tls13.{thReset, thAddWk, thHash, keyHandshake, keyApplication, finishedMa
   ST_KS_PUB, KS_X25519, KS_C_HS, KS_S_HS, KS_C_AP, KS_S_AP, GROUP_X25519, OK,
   x25519Base, kexClientFinish, CV_SERVER, CV_CLIENT, certParse, KEY_ED25519,
   ed25519PublicKey, ed25519Sign, ed25519Verify}
-import quic.{quic_keys_install, quic_header_parse, quic_long_header, quic_short_header,
+import quic.{quic_tp_decode, quic_keys_install, quic_header_parse, quic_long_header, quic_short_header,
   quic_protect, quic_unprotect, quic_frames_decode, quic_frame_encode, QUIC_ERR, ALG_CHACHA, ALG_AES,
   NO_PN, PT_INITIAL, PT_HANDSHAKE, PT_1RTT}
 
@@ -134,7 +134,7 @@ private fun signFlight(rng: &mut Rng, st: &mut Bytes, ks: &Array<Secret<U8>, 307
   for (i in 0u64 until 32u64) { identity[i] = seed[i]; key[i] = seed[32u64 + i] }
   id = peerIdFromEd25519Seed(identity)
   var der: Array<U8, 332> = [0u8; 332]
-  if (libp2pCertBuild(identity, key, der, 0u64) != 332u64) { return Bytes() }
+  if (libp2pCertBuild(identity, key, 1797724800u64, 86400u64, der, 0u64) != 332u64) { return Bytes() }
   var msg = authPrefix(server, cid, original)
   msg.append(der)
   msg.append(b"\x00\x00")
@@ -190,17 +190,24 @@ private fun verifyFlight(st: &mut Bytes, ks: &Array<Secret<U8>, 3072>, server: B
 // datagram length, header type, CIDs and authentication at each hop.
 private data Path(val tx: U64, val rx: U64)
 
-private fun deliver(net: &mut Net, path: &Path, pkt: &Bytes, dst: &mut Bytes): Bool {
+private fun deliver(net: &mut Net, clk: &mut Clock, path: &Path, pkt: &Bytes, dst: &mut Bytes): Bool {
   if (pkt.len == 0u64 || pkt.len >= dst.len) { return false }
   if (path.tx == 0u64 && path.rx == 0u64) {
     dst.sub(0u64, pkt.len).copyFrom(pkt)
     return true
   }
   val port = net.udpPort(path.rx)
-  if (net.udpSendTo(path.tx, b"127.0.0.1", port, pkt) != pkt.len) { return false }
+  val start = clk.now()
+  var sent = false
   var addr: Array<U8, 64> = [0u8; 64]
-  for (attempt in 0u64 until 100000u64) {
-    val n = net.udpRecvFrom(path.rx, dst, addr)
+  for (attempt in 0u64 until 0xffff_ffff_ffff_ffffu64) {
+    if (clk.now() -% start >= 2000000000u64) { return false }
+    if (!sent) {
+      val written = net.udpSendTo(path.tx, b"127.0.0.1", port, pkt)
+      if (written != netAgain && written != pkt.len) { return false }
+      sent = written == pkt.len
+    }
+    val n = if (sent) { net.udpRecvFrom(path.rx, dst, addr) } else { netAgain }
     if (n != netAgain) {
       if (n != pkt.len || !same(addr.sub(0u64, 10u64), b"127.0.0.1:")) { return false }
       var src = 0u64
@@ -209,7 +216,7 @@ private fun deliver(net: &mut Net, path: &Path, pkt: &Bytes, dst: &mut Bytes): B
         if (addr[i] < 48u8 || addr[i] > 57u8) { return false }
         src = src * 10u64 + (addr[i] - 48u8).toU64()
       }
-      return src == net.udpPort(path.tx)
+      return src == net.udpPort(path.tx) && clk.now() -% start < 2000000000u64
     }
   }
   false
@@ -235,16 +242,16 @@ private fun extract(pay: &Bytes, r: &Array<U64, 24>, count: U64, stream: Bool): 
   result
 }
 
-private fun transportPacket(net: &mut Net, path: &Path, tx: &mut QuicTransport,
+private fun transportPacket(net: &mut Net, clk: &mut Clock, path: &Path, tx: &mut QuicTransport,
                             rx: &mut QuicTransport, content: &Bytes, stream: Bool): Buf<U8> {
   var pkt: Array<U8, 1472> = [0u8; 1472]
   val n = if (stream) { quicTransportSendStreamPacket(tx, 0u64, 0u64, content, true, pkt) }
           else { quicTransportSendInitialCrypto(tx, 0u64, content, pkt) }
   var wire: Array<U8, 1473> = [0u8; 1473]
   if (n > 1472u64 || (!stream && n != 1200u64) ||
-      !deliver(net, path, pkt.sub(0u64, n), wire)) { return Bytes() }
+      !deliver(net, clk, path, pkt.sub(0u64, n), wire)) { return Bytes() }
   val pt = if (stream) { PT_1RTT } else { PT_INITIAL }
-  if (header(wire.sub(0u64, n), pt, rx.scid.sub(0u64, 8u64), tx.scid.sub(0u64, 8u64)) == 0u64) {
+  if (header(wire.sub(0u64, n), pt, tx.dcid.sub(0u64, tx.dcidLen), tx.scid.sub(0u64, tx.scidLen)) == 0u64) {
     return Bytes()
   }
   var pay: Array<U8, 1472> = [0u8; 1472]
@@ -265,7 +272,7 @@ private fun traffic(ks: &Array<Secret<U8>, 3072>, at: U64): Array<Secret<U8>, 32
 
 // The core transport handles Initial and STREAM. Use the same QUIC packet
 // codec directly for Handshake CRYPTO and the small ACK/HANDSHAKE_DONE packets.
-private fun protectedPacket(net: &mut Net, path: &Path, pt: U64, pn: U64,
+private fun protectedPacket(net: &mut Net, clk: &mut Clock, path: &Path, pt: U64, pn: U64,
                             dcid: &Bytes, scid: &Bytes, body: &Bytes,
                             sendKeys: &Array<Secret<U64>, 416>, recvKeys: &Array<Secret<U64>, 416>,
                             plain: &mut Bytes): U64 {
@@ -278,7 +285,7 @@ private fun protectedPacket(net: &mut Net, path: &Path, pt: U64, pn: U64,
   var pkt: Array<U8, 1472> = [0u8; 1472]
   val n = quic_protect(sendKeys, alg, pkt, hdr.sub(0u64, h), pn, body)
   var wire: Array<U8, 1473> = [0u8; 1473]
-  if (n > 1472u64 || !deliver(net, path, pkt.sub(0u64, n), wire)) { return 0u64 }
+  if (n > 1472u64 || !deliver(net, clk, path, pkt.sub(0u64, n), wire)) { return 0u64 }
   val off = header(wire.sub(0u64, n), pt, dcid, scid)
   if (off == 0u64) { return 0u64 }
   var res: Array<U64, 4> = [0u64; 4]
@@ -288,16 +295,16 @@ private fun protectedPacket(net: &mut Net, path: &Path, pt: U64, pn: U64,
   size
 }
 
-private fun control(net: &mut Net, path: &Path, pt: U64, pn: U64, tx: &QuicTransport,
+private fun control(net: &mut Net, clk: &mut Clock, path: &Path, pt: U64, pn: U64, tx: &QuicTransport,
                     body: &Bytes, sendKeys: &Array<Secret<U64>, 416>,
                     recvKeys: &Array<Secret<U64>, 416>): Bool {
   var plain: Array<U8, 1280> = [0u8; 1280]
-  val n = protectedPacket(net, path, pt, pn, tx.dcid.sub(0u64, 8u64), tx.scid.sub(0u64, 8u64),
+  val n = protectedPacket(net, clk, path, pt, pn, tx.dcid.sub(0u64, 8u64), tx.scid.sub(0u64, 8u64),
                           body, sendKeys, recvKeys, plain)
   n == body.len && same(plain.sub(0u64, n), body)
 }
 
-private fun handshakePacket(net: &mut Net, path: &Path, tx: &QuicTransport, rx: &QuicTransport,
+private fun handshakePacket(net: &mut Net, clk: &mut Clock, path: &Path, tx: &QuicTransport, rx: &QuicTransport,
                             sent: &Bytes, local: &Array<Secret<U8>, 3072>,
                             remote: &Array<Secret<U8>, 3072>): Buf<U8> {
   var tk: Array<Secret<U64>, 416> = [0u64; 416]
@@ -313,7 +320,7 @@ private fun handshakePacket(net: &mut Net, path: &Path, tx: &QuicTransport, rx: 
   val len = quic_frame_encode(body, 0u64, rec, sent, empty)
   if (len > 1280u64) { return Bytes() }
   var plain: Array<U8, 1280> = [0u8; 1280]
-  val n = protectedPacket(net, path, PT_HANDSHAKE, 0u64, rx.scid.sub(0u64, 8u64),
+  val n = protectedPacket(net, clk, path, PT_HANDSHAKE, 0u64, rx.scid.sub(0u64, 8u64),
                           tx.scid.sub(0u64, 8u64), body.sub(0u64, len), tk, rk, plain)
   if (n == 0u64) { return Bytes() }
   var records: Array<U64, 24> = [0u64; 24]
@@ -323,7 +330,7 @@ private fun handshakePacket(net: &mut Net, path: &Path, tx: &QuicTransport, rx: 
   extract(plain.sub(0u64, n), records, count, false)
 }
 
-private fun handshakeAck(net: &mut Net, path: &Path, tx: &QuicTransport,
+private fun handshakeAck(net: &mut Net, clk: &mut Clock, path: &Path, tx: &QuicTransport,
                          local: &Array<Secret<U8>, 3072>, remote: &Array<Secret<U8>, 3072>): Bool {
   var tk: Array<Secret<U64>, 416> = [0u64; 416]
   var rk: Array<Secret<U64>, 416> = [0u64; 416]
@@ -332,11 +339,11 @@ private fun handshakeAck(net: &mut Net, path: &Path, tx: &QuicTransport,
   val recv = traffic(remote, base)
   if (quic_keys_install(tk, ALG_CHACHA, send) >= QUIC_ERR ||
       quic_keys_install(rk, ALG_CHACHA, recv) >= QUIC_ERR) { return false }
-  control(net, path, PT_HANDSHAKE, 1u64, tx, b"\x02\x00\x00\x00\x00", tk, rk)
+  control(net, clk, path, PT_HANDSHAKE, 1u64, tx, b"\x02\x00\x00\x00\x00", tk, rk)
 }
 
 // Each return code identifies the first failed flight, including authentication.
-private fun exchange(net: &mut Net, rng: &mut Rng, up: &Path, down: &Path): U8 {
+private fun exchange(net: &mut Net, clk: &mut Clock, rng: &mut Rng, up: &Path, down: &Path): U8 {
   var original: Array<U8, 8> = [0u8; 8]
   var clientId: Array<U8, 8> = [0u8; 8]
   var serverId: Array<U8, 8> = [0u8; 8]
@@ -345,8 +352,8 @@ private fun exchange(net: &mut Net, rng: &mut Rng, up: &Path, down: &Path): U8 {
   rng.fill(serverId)
   var c = quicTransportEmpty(true)
   var s = quicTransportEmpty(false)
-  if (quicTransportInit(c, true, original, clientId, ALG_CHACHA) != LP_OK ||
-      quicTransportInit(s, false, clientId, original, ALG_CHACHA) != LP_OK) { return 10u8 }
+  if (quicTransportInit(c, true, original, clientId, original, ALG_CHACHA) != LP_OK ||
+      quicTransportInit(s, false, clientId, serverId, original, ALG_CHACHA) != LP_OK) { return 10u8 }
   var ck: Array<Secret<U8>, 3072> = [0u8; 3072]
   var sk: Array<Secret<U8>, 3072> = [0u8; 3072]
   var cs = Bytes.zeros(ST_KS_PUB + 32u64)
@@ -355,20 +362,19 @@ private fun exchange(net: &mut Net, rng: &mut Rng, up: &Path, down: &Path): U8 {
   thReset(ss)
   val ch = makeHello(rng, true, ck, clientId)
   thAddWk(cs, ch, 0u64, ch.len)
-  val gotCh = transportPacket(net, up, c, s, ch, false)
+  val gotCh = transportPacket(net, clk, up, c, s, ch, false)
   // Generate the server key share before processing the client share.
   val sh = makeHello(rng, false, sk, serverId)
   if (!acceptHello(ss, sk, gotCh, true, clientId)) { return 11u8 }
   // The server chooses its own SCID. Initial keys retain the original DCID.
-  s.scid.sub(0u64, 8u64).copyFrom(serverId)
   thAddWk(ss, sh, 0u64, sh.len)
-  val gotSh = transportPacket(net, down, s, c, sh, false)
+  val gotSh = transportPacket(net, clk, down, s, c, sh, false)
   if (!acceptHello(cs, ck, gotSh, false, serverId)) { return 12u8 }
-  c.dcid.sub(0u64, 8u64).copyFrom(serverId)
+  if (quicTransportAdoptPeerCid(c, serverId) != LP_OK) { return 12u8 }
   var ack: Array<U8, 1156> = [0u8; 1156]
   ack[0] = 2u8
-  if (!control(net, down, PT_INITIAL, 1u64, s, ack, s.initTxKs, c.initRxKs) ||
-      !control(net, up, PT_INITIAL, 1u64, c, ack, c.initTxKs, s.initRxKs)) { return 13u8 }
+  if (!control(net, clk, down, PT_INITIAL, 1u64, s, ack, s.initTxKs, c.initRxKs) ||
+      !control(net, clk, up, PT_INITIAL, 1u64, c, ack, c.initTxKs, s.initRxKs)) { return 13u8 }
   if (!keyHandshake(cs, ck) || !keyHandshake(ss, sk)) { return 14u8 }
 
   var serverPeer = peerIdZero()
@@ -376,7 +382,7 @@ private fun exchange(net: &mut Net, rng: &mut Rng, up: &Path, down: &Path): U8 {
   var serverDer: Array<U8, 332> = [0u8; 332]
   var clientDer: Array<U8, 332> = [0u8; 332]
   val sf = signFlight(rng, ss, sk, true, serverId, original, serverPeer)
-  val gotSf = handshakePacket(net, down, s, c, sf, sk, ck)
+  val gotSf = handshakePacket(net, clk, down, s, c, sf, sk, ck)
   // Unit-only negative checks use fresh transcript copies. Corrupt the
   // received CertificateVerify and Finished individually before acceptance.
   if (up.tx == 0u64) {
@@ -395,8 +401,8 @@ private fun exchange(net: &mut Net, rng: &mut Rng, up: &Path, down: &Path): U8 {
   // Application traffic secrets use the transcript through server Finished.
   if (!keyApplication(cs, ck) || !keyApplication(ss, sk)) { return 16u8 }
   val cf = signFlight(rng, cs, ck, false, clientId, original, clientPeer)
-  val gotCf = handshakePacket(net, up, c, s, cf, ck, sk)
-  if (!handshakeAck(net, up, c, ck, sk) || !handshakeAck(net, down, s, sk, ck)) { return 17u8 }
+  val gotCf = handshakePacket(net, clk, up, c, s, cf, ck, sk)
+  if (!handshakeAck(net, clk, up, c, ck, sk) || !handshakeAck(net, clk, down, s, sk, ck)) { return 17u8 }
   if (!verifyFlight(ss, sk, false, clientId, original, gotCf, clientDer)) { return 18u8 }
   val ctx = traffic(ck, KS_C_AP)
   val crx = traffic(ck, KS_S_AP)
@@ -407,33 +413,87 @@ private fun exchange(net: &mut Net, rng: &mut Rng, up: &Path, down: &Path): U8 {
       !peerIdEq(c.remotePeer, serverPeer) || !peerIdEq(s.remotePeer, clientPeer)) { return 19u8 }
 
   // Server HANDSHAKE_DONE, then bidirectional stream 0 with FIN on each half.
-  if (!control(net, down, PT_1RTT, 0u64, s, b"\x1e\x00", s.appTxKs, c.appRxKs)) { return 20u8 }
+  if (!control(net, clk, down, PT_1RTT, 0u64, s, b"\x1e\x00", s.appTxKs, c.appRxKs)) { return 20u8 }
   s.txAppPn = 1u64
   c.rxAppLargest = 0u64
-  if (quicTransportOpenStream(c) != 0u64) { return 21u8 }
+  // In this fixed EncryptedExtensions profile the QUIC parameter bytes
+  // follow the six-byte TLS prefix, 13-byte ALPN and four-byte TP header.
+  var params: Array<U64, 8> = [0u64; 8]
+  if (gotSf.len < 23u64 || gotSf[22].toU64() > gotSf.len - 23u64 ||
+      quic_tp_decode(gotSf.sub(23u64, gotSf[22].toU64()), params) != 0u64 ||
+      quicTransportGrantBidi(c, params[4]) != LP_OK || quicTransportOpenStream(c) != 0u64 ||
+      lpErrCode(quicTransportOpenStream(c)) != LP_E_FLOW) { return 21u8 }
   var request: Array<U8, 1024> = [0u8; 1024]
   rng.fill(request)
-  val incoming = transportPacket(net, up, c, s, request, true)
+  val incoming = transportPacket(net, clk, up, c, s, request, true)
   if (!same(incoming, request)) { return 22u8 }
-  val echo = transportPacket(net, down, s, c, incoming, true)
+  val echo = transportPacket(net, clk, down, s, c, incoming, true)
   if (!same(echo, request)) { return 23u8 }
-  if (!control(net, down, PT_1RTT, 2u64, s, b"\x02\x00\x00\x00\x00", s.appTxKs, c.appRxKs) ||
-      !control(net, up, PT_1RTT, 1u64, c, b"\x02\x01\x00\x00\x01", c.appTxKs, s.appRxKs)) { return 24u8 }
+  if (!control(net, clk, down, PT_1RTT, 2u64, s, b"\x02\x00\x00\x00\x00", s.appTxKs, c.appRxKs) ||
+      !control(net, clk, up, PT_1RTT, 1u64, c, b"\x02\x01\x00\x00\x01", c.appTxKs, s.appRxKs)) { return 24u8 }
   0u8
 }
 
-fun quicLoopback(net: &mut Net, rng: &mut Rng, live: Bool): U8 {
-  if (!live) { return exchange(net, rng, Path(0u64, 0u64), Path(0u64, 0u64)) }
+fun quicLoopback(net: &mut Net, clk: &mut Clock, rng: &mut Rng, live: Bool): U8 {
+  if (!live) { return exchange(net, clk, rng, Path(0u64, 0u64), Path(0u64, 0u64)) }
   val a = net.udpBind(b"127.0.0.1", 0u64)
   if (a == 0u64) { return 1u8 }
   val b = net.udpBind(b"127.0.0.1", 0u64)
   var rc = 2u8
   if (b != 0u64) {
     if (net.setNonBlock(a) != fsFail && net.setNonBlock(b) != fsFail) {
-      rc = exchange(net, rng, Path(a, b), Path(b, a))
+      rc = exchange(net, clk, rng, Path(a, b), Path(b, a))
     }
     net.udpClose(b)
   }
   net.udpClose(a)
   rc
+}
+
+// Independent from the fixed TLS exchange. Deliver packet 1 before packet 0,
+// and assemble the two non-overlapping CRYPTO fragments by decoded offset.
+fun quicReorderedCryptoTest(): Bool {
+  var tx = quicTransportEmpty(true)
+  var rx = quicTransportEmpty(false)
+  val original = b"original-id"
+  val client = b"cli"
+  val server = b"server"
+  if (quicTransportInit(tx, true, original, client, original, ALG_CHACHA) != LP_OK ||
+      quicTransportInit(rx, false, client, server, original, ALG_CHACHA) != LP_OK) { return false }
+  var packets: Array<U8, 2400> = [0u8; 2400]
+  if (quicTransportSendInitialCrypto(tx, 0u64, b"head", packets.sub(0u64, 1200u64)) != 1200u64 ||
+      quicTransportSendInitialCrypto(tx, 4u64, b"tail", packets.sub(1200u64, 1200u64)) != 1200u64) { return false }
+  var assembled: Array<U8, 8> = [0u8; 8]
+  var plain: Array<U8, 1200> = [0u8; 1200]
+  var rec: Array<U64, 16> = [0u64; 16]
+  var ranges: Array<U64, 8> = [0u64; 8]
+  var stop: Array<U64, 4> = [0u64; 4]
+  for (i in 0u64 until 2u64) {
+    val off = 1200u64 - i * 1200u64
+    if (quicTransportRecvPacket(rx, packets.sub(off, 1200u64), plain, rec, ranges, stop) != 2u64 ||
+        rec[0] != 6u64 || rec[2] > 4u64 || rec[4] != 4u64 || rx.rxInitLargest != 1u64 ||
+        rx.rxAppLargest != NO_PN) { return false }
+    assembled.sub(rec[2], 4u64).copyFrom(plain.sub(rec[3], 4u64))
+  }
+  same(assembled, b"headtail")
+}
+
+// Authenticate MAX_STREAMS and ACK using the opposite endpoint's keys.
+// An undersized ACK range buffer must leave both updates uncommitted.
+fun quicCreditTest(server: &QuicTransport, client: &mut QuicTransport): Bool {
+  var hdr: Array<U8, 64> = [0u8; 64]
+  val h = quic_short_header(hdr, server.dcid.sub(0u64, server.dcidLen), 0u64, 0u64, 0u64, 1u64)
+  if (h > 64u64) { return false }
+  var pkt: Array<U8, 128> = [0u8; 128]
+  val n = quic_protect(server.appTxKs, server.alg, pkt, hdr.sub(0u64, h), 0u64, b"\x12\x02\x02\x00\x00\x00\x00")
+  if (n > 128u64) { return false }
+  var plain: Array<U8, 128> = [0u8; 128]
+  var rec: Array<U64, 16> = [0u64; 16]
+  var ranges: Array<U64, 2> = [0u64; 2]
+  var empty: Array<U64, 0> = []
+  var stop: Array<U64, 4> = [0u64; 4]
+  val failed = quicTransportRecvPacket(client, pkt.sub(0u64, n), plain, rec, empty, stop)
+  if (lpErrCode(failed) != LP_E_SPACE || client.appAcked != NO_PN || client.peerBidiLimit != 1u64) { return false }
+  quicTransportRecvPacket(client, pkt.sub(0u64, n), plain, rec, ranges, stop) == 2u64 &&
+    client.appAcked == 0u64 && client.initAcked == NO_PN && client.peerBidiLimit == 2u64
 }

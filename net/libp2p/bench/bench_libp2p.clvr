@@ -6,8 +6,8 @@ import tls13.{ed25519PublicKey}
 import proto.{isError}
 
 // Pure CleverLang benchmark harness for clever-libp2p (ZERO Python, ZERO Shell).
-// Matches interop/rust-libp2p/src/bench.rs payloads, iteration counts, and output format:
-//   BENCH_ROW <name> iters=<N> median_ns=<ns> min_ns=<ns> max_ns=<ns> ops_sec=<ops> mb_sec=<mb>
+// See BENCHMARKS.md for workloads and limits of the Rust comparisons.
+//   BENCH_ROW <name> iters=<N> median_ns=<ns> min_ns=<ns> max_ns=<ns> ops_sec=<ops> mib_sec=<MiB/s>
 
 // ---- Formatting & CLI helpers ---------------------------------------------------------------
 
@@ -25,6 +25,7 @@ private fun cliParseU64(s: &Bytes, fallback: U64): U64 {
   for (i in 0u64 until s.len) {
     val c = s[i]
     if (c < 48u8 || c > 57u8) { return fallback }
+    if (v > 64u64) { return fallback }
     v = v *% 10u64 +% (c - 48u8).toU64()
   }
   v
@@ -91,9 +92,9 @@ private fun emitRow(
   val mx = samplesTenths[rounds - 1u64]
   // ops_sec * 10 = (10^10 * 10) / med = 10^11 / med
   val opsTenths = if (med > 0u64) { 100_000_000_000u64 / med } else { 0u64 }
-  // mb_sec * 100 = bytesPerOp * 10^12 / (med * 1048576)
-  // Avoid overflow: (bytesPerOp * 953674316u64) / (med * 1000u64) -> exact to 0.01 MB/s
-  val mbHundredths = if (bytesPerOp > 0u64 && med > 0u64) {
+  // mib_sec * 100 = bytesPerOp * 10^12 / (med * 1048576)
+  // Avoid overflow: (bytesPerOp * 953674316u64) / (med * 1000u64) -> exact to 0.01 MiB/s
+  val mibHundredths = if (bytesPerOp > 0u64 && med > 0u64) {
     // 10^12 / 1048576 = 953674.3164...
     // Split bytesPerOp * 953674 + (bytesPerOp * 316) / 1000
     val num = bytesPerOp *% 953674u64 +% (bytesPerOp *% 316u64) / 1000u64
@@ -113,8 +114,8 @@ private fun emitRow(
   pushTenths(line, mx)
   line.append(b" ops_sec=")
   pushTenths(line, opsTenths)
-  line.append(b" mb_sec=")
-  pushHundredths(line, mbHundredths)
+  line.append(b" mib_sec=")
+  pushHundredths(line, mibHundredths)
   line.append(b" sink=")
   pushU64(line, sink & 0xFFFFu64)
   out.println(line)
@@ -564,7 +565,7 @@ private fun benchGossipSubRpcCodec(clk: &mut Clock, out: &mut Out, rounds: U64) 
   emitRow(out, b"gossipsub_rpc_codec", iters, wireLen, samples, rounds, sink)
 }
 
-private fun benchGossipSubEngine(clk: &mut Clock, out: &mut Out, rounds: U64) {
+private fun benchGossipSubEngine(clk: &mut Clock, out: &mut Out, rounds: U64): Bool {
   val nMsgs = 10_000u64
   val scoreIters = 10_000u64
   val hbIters = 1_000u64
@@ -588,6 +589,7 @@ private fun benchGossipSubEngine(clk: &mut Clock, out: &mut Out, rounds: U64) {
   for (r in 0u64 until rounds) {
     var eng = mkGsEngine()
     var cfg = gsDefaultConfig()
+    cfg.floodPublish = 0u8
     gsInit(eng, cfg, 0x1234_5678u64 +% r)
     val tIdx = gsSubscribe(eng, topicName, 1000u64, ob)
     for (p in 0u64 until nPeers) {
@@ -598,15 +600,19 @@ private fun benchGossipSubEngine(clk: &mut Clock, out: &mut Out, rounds: U64) {
     gsOutboxReset(ob)
     gsHeartbeat(eng, 2000u64, ob)
 
-    // 10,000 messages: SHA-256 msg-id + seen dedup + mcache + 6-peer mesh fanout
+    if (gsPopcount64(eng.topics[tIdx].meshMask) != nPeers) { return false }
+    // Publish/enqueue only. Receiver processing is outside this workload.
     var seq = r *% 100_000u64
     val t0 = clk.now()
     for (m in 0u64 until nMsgs) {
       seq = seq +% 1u64
       payload.storeLe64(0u64, seq)
       gsDefaultMsgId(msgId, topicName, payload)
+      val (duplicate, _) = gsSeenLookup(eng, msgId)
+      if (duplicate) { return false }
       gsOutboxReset(ob)
       val rc = gsPublish(eng, tIdx, msgId, 256u64, 2000u64 +% m, ob)
+      if (rc != LP_OK || ob.count.toU64() != nPeers) { return false }
       sink = sink +% rc +% ob.count.toU64()
     }
     val dtFanout = clk.now() -% t0
@@ -637,6 +643,7 @@ private fun benchGossipSubEngine(clk: &mut Clock, out: &mut Out, rounds: U64) {
   emitRow(out, b"gossipsub_10k_fanout", nMsgs, 256u64, samplesFanout, rounds, sink)
   emitRow(out, b"gossipsub_peer_score", scoreIters, 0u64, samplesScore, rounds, sink)
   emitRow(out, b"gossipsub_heartbeat", hbIters, 0u64, samplesHb, rounds, sink)
+  true
 }
 
 fun main(io: Io): U8 {
@@ -656,35 +663,40 @@ fun main(io: Io): U8 {
       row = args.bytes(i + 1u64)
       i = i + 2u64
     } else if (bytesEq(a, b"--rounds") && i + 1u64 < argc) {
-      rounds = cliParseU64(args.bytes(i + 1u64), 11u64)
-      if (rounds > 64u64) { rounds = 64u64 }
-      if (rounds == 0u64) { rounds = 1u64 }
+      rounds = cliParseU64(args.bytes(i + 1u64), 0u64)
+      if (rounds == 0u64 || rounds > 64u64) { out.println(b"rounds must be 1..64"); return 2u8 }
       i = i + 2u64
-    } else {
-      i = i + 1u64
-    }
+    } else { out.println(b"invalid benchmark arguments"); return 2u8 }
   }
 
+  var matched = false
   val all = bytesEq(row, b"all")
   if (all || bytesEq(row, b"noise_handshake")) {
+    matched = true
     benchNoiseHandshake(clk, out, rounds)
   }
   if (all || bytesEq(row, b"noise_aead_64")) {
+    matched = true
     benchNoiseAead(clk, out, b"noise_aead_64", 64u64, 50_000u64, rounds)
   }
   if (all || bytesEq(row, b"noise_aead_1k")) {
+    matched = true
     benchNoiseAead(clk, out, b"noise_aead_1k", 1024u64, 20_000u64, rounds)
   }
   if (all || bytesEq(row, b"noise_aead_16k")) {
+    matched = true
     benchNoiseAead(clk, out, b"noise_aead_16k", 16384u64, 5_000u64, rounds)
   }
   if (all || bytesEq(row, b"noise_aead_64k")) {
+    matched = true
     benchNoiseAead(clk, out, b"noise_aead_64k", 65519u64, 1_000u64, rounds)
   }
   if (all || bytesEq(row, b"yamux_mux_demux") || bytesEq(row, b"yamux_mux_demux_1k")) {
+    matched = true
     benchYamuxMuxDemux(clk, out, rounds)
   }
   if (all || bytesEq(row, b"yamux_duplex_tcp_1k")) {
+    matched = true
     var samples: Array<U64, 64> = [0u64; 64]
     for (r in 0u64 until rounds) {
       val dt = yamuxDuplexTcp(net, clk, false)
@@ -697,22 +709,29 @@ fun main(io: Io): U8 {
     emitRow(out, b"yamux_duplex_tcp_1k", DUPLEX_OPS, 1024u64, samples, rounds, DUPLEX_OPS)
   }
   if (all || bytesEq(row, b"multiaddr_codec")) {
+    matched = true
     benchMultiaddr(clk, out, rounds)
   }
   if (all || bytesEq(row, b"peerid_ed25519")) {
+    matched = true
     benchPeerId(clk, out, rounds)
   }
-  if (all || bytesEq(row, b"kad_routing")) {
+  if (all || bytesEq(row, b"kad_routing") || bytesEq(row, b"kad_rt_insert_256") || bytesEq(row, b"kad_rt_closest20")) {
+    matched = true
     benchKadRouting(clk, out, rounds)
   }
-  if (all || bytesEq(row, b"kad_codec")) {
+  if (all || bytesEq(row, b"kad_codec") || bytesEq(row, b"kad_wire_codec")) {
+    matched = true
     benchKadCodec(clk, out, rounds)
   }
   if (all || bytesEq(row, b"gossipsub_rpc_codec")) {
+    matched = true
     benchGossipSubRpcCodec(clk, out, rounds)
   }
-  if (all || bytesEq(row, b"gossipsub_engine")) {
-    benchGossipSubEngine(clk, out, rounds)
+  if (all || bytesEq(row, b"gossipsub_engine") || bytesEq(row, b"gossipsub_10k_fanout") || bytesEq(row, b"gossipsub_peer_score") || bytesEq(row, b"gossipsub_heartbeat")) {
+    matched = true
+    if (!benchGossipSubEngine(clk, out, rounds)) { return 1u8 }
   }
+  if (!matched) { out.println(b"unknown benchmark row"); return 2u8 }
   0u8
 }

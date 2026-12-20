@@ -849,7 +849,7 @@ const GS_ACT_DELIVER_APP: U8    = 2u8 // deliver newly seen message (topicIdx, m
 const GS_ACT_SEND_GRAFT: U8     = 3u8 // send GRAFT(topicIdx) to peerIdx
 const GS_ACT_SEND_PRUNE: U8     = 4u8 // send PRUNE(topicIdx, param=backoffSec) to peerIdx
 const GS_ACT_SEND_IHAVE: U8     = 5u8 // send IHAVE(topicIdx, msgId) to peerIdx
-const GS_ACT_SEND_IWANT: U8     = 6u8 // send IWANT(msgId) to peerIdx
+const GS_ACT_SEND_IWANT: U8     = 6u8 // send IWANT(src[wireId]) to peerIdx
 const GS_ACT_SEND_IDONTWANT: U8 = 7u8 // v1.2: send IDONTWANT(msgId) to peerIdx
 const GS_ACT_SEND_SUB: U8       = 8u8 // send SubOpts(topicIdx, param=1 sub / 0 unsub) to peerIdx
 const GS_ACT_SEND_CACHED: U8    = 9u8 // respond to IWANT with cached message (topicIdx, msgId, param=mcacheSlot)
@@ -860,6 +860,7 @@ data GsAction(
   val topicIdx: U8,
   val pad0: U8,
   val param: U32,
+  val wireId: U64, // IWANT only: original span in gsHandleRpc src, valid until src is released
   val msgId: Array<U8, 32>
 )
 
@@ -869,7 +870,7 @@ data GsOutbox(
   val items: Array<GsAction, 128>
 )
 
-fun gsActionZero(): GsAction = GsAction(GS_ACT_NONE, 0u8, 0u8, 0u8, 0u32, [0u8; 32])
+fun gsActionZero(): GsAction = GsAction(GS_ACT_NONE, 0u8, 0u8, 0u8, 0u32, 0u64, [0u8; 32])
 
 fun gsOutboxNew(): GsOutbox = GsOutbox(0u32, 0u32, [gsActionZero(); 128])
 
@@ -884,7 +885,7 @@ private fun gsEmit(ob: &mut GsOutbox, kind: U8, peerIdx: U64, topicIdx: U64, par
     ob.dropped = ob.dropped +% 1u32
     return
   }
-  ob.items[idx] = GsAction(kind, peerIdx.truncU8(), topicIdx.truncU8(), 0u8, param, [
+  ob.items[idx] = GsAction(kind, peerIdx.truncU8(), topicIdx.truncU8(), 0u8, param, 0u64, [
     msgId[0], msgId[1], msgId[2], msgId[3], msgId[4], msgId[5], msgId[6], msgId[7],
     msgId[8], msgId[9], msgId[10], msgId[11], msgId[12], msgId[13], msgId[14], msgId[15],
     msgId[16], msgId[17], msgId[18], msgId[19], msgId[20], msgId[21], msgId[22], msgId[23],
@@ -1000,10 +1001,17 @@ inline fun gsBit(i: U64): U64 = 1u64 << (i & 63u64)
 private fun gsZeroId(): Array<U8, 32> = [0u8; 32]
 
 // Initialize a caller-owned `GsEngine` in place (zero stack bloat).
+private fun gsHistoryLen(cfg: &GsConfig): U64 {
+  val n = cfg.historyLen.toU64()
+  if (n < 1u64) { return 1u64 }
+  if (n > GS_HISTORY_LEN) { return GS_HISTORY_LEN }
+  n
+}
+
 fun gsInit(eng: &mut GsEngine, cfg: &GsConfig, seed: U64) {
   eng.cfg = GsConfig(
     cfg.d, cfg.dLow, cfg.dHigh, cfg.dLazy, cfg.dScore, cfg.dOut,
-    cfg.historyLen, cfg.historyGossip, cfg.pruneBackoffSec, cfg.fanoutTtlMs,
+    gsHistoryLen(cfg).truncU32(), cfg.historyGossip, cfg.pruneBackoffSec, cfg.fanoutTtlMs,
     cfg.maxTransmitSize, cfg.idontwantMinBytes, cfg.floodPublish,
     cfg.enableV12Idontwant, cfg.maxIHavePerHeartbeat, cfg.maxIWantPerHeartbeat,
     cfg.peerParams, cfg.thresholds
@@ -1225,7 +1233,9 @@ private fun gsSeenInsert(eng: &mut GsEngine, msgId: &Array<U8, 32>, nowMs: U64) 
 
 // Insert message metadata into current tick bucket of sliding `mcache`. Returns slot index (0..159).
 private fun gsMcachePut(eng: &mut GsEngine, topicIdx: U64, msgId: &Array<U8, 32>, dataLen: U64): U64 {
-  val tb = eng.mcacheCurTick.toU64() % GS_HISTORY_LEN
+  val history = gsHistoryLen(eng.cfg)
+  if (history == 0u64) { return GS_MCACHE_SLOTS }
+  val tb = eng.mcacheCurTick.toU64() % history
   val base = tb *% GS_MCACHE_PER_TICK
   // Pick first empty slot in current tick window, else overwrite slot 0 of bucket
   var slot = base
@@ -1395,7 +1405,9 @@ fun gsHandleRpc(
             gsSeenInsert(eng, mid, nowMs)
             scoreOnFirstDelivery(eng.peers[peerIdx].score, t, tp)
             gsMcachePut(eng, t, mid, dLen)
-            gsEmit(ob, GS_ACT_DELIVER_APP, peerIdx, t, dLen.truncU32(), mid)
+            if (eng.topics[t].subscribed != 0u8) {
+              gsEmit(ob, GS_ACT_DELIVER_APP, peerIdx, t, dLen.truncU32(), mid)
+            }
 
             // v1.2: proactively send IDONTWANT to other v1.2 mesh peers for large messages
             val meshMask = eng.topics[t].meshMask
@@ -1499,7 +1511,12 @@ fun gsHandleRpc(
           gsNormWireId(mid, src, rpc.ihaveIds[k])
           val (found, _) = gsSeenLookup(eng, mid)
           if (!found) {
-            gsEmit(ob, GS_ACT_SEND_IWANT, peerIdx, 0u64, 0u32, mid)
+            val wire = rpc.ihaveIds[k]
+            val index = ob.count.toU64()
+            if (spanOff(wire) <= src.len && spanLen(wire) <= src.len - spanOff(wire)) {
+              gsEmit(ob, GS_ACT_SEND_IWANT, peerIdx, 0u64, 0u32, mid)
+              if (index < GS_OUTBOX_CAP) { ob.items[index].wireId = wire }
+            }
           }
         }
       }
@@ -1632,6 +1649,8 @@ fun gsHeartbeat(eng: &mut GsEngine, nowMs: U64, ob: &mut GsOutbox) {
   val dLow = eng.cfg.dLow.toU64()
   val dHigh = eng.cfg.dHigh.toU64()
   val dLazy = eng.cfg.dLazy.toU64()
+  val history = gsHistoryLen(eng.cfg)
+  if (history == 0u64) { return }
   val dScore = eng.cfg.dScore.toU64()
   val dOut = eng.cfg.dOut.toU64()
 
@@ -1784,30 +1803,44 @@ fun gsHeartbeat(eng: &mut GsEngine, nowMs: U64, ob: &mut GsOutbox) {
 
       eng.topics[t].meshMask = mask
 
-      // 2f. Lazy gossip IHAVE to up to D_lazy non-mesh subscribed peers with score >= gossipThreshold
-      var gossipPeers = 0u64
+      // Sample max(D_lazy, ceil(0.25 * eligible)) without replacement.
+      var eligible: Array<U8, 64> = [0u8; 64]
+      var count = 0u64
       for (p in 0u64 until GS_MAX_PEERS) {
-        if (gossipPeers >= dLazy) { break }
-        val bit = gsBit(p)
-        if ((mask & bit) == 0u64 && eng.peers[p].connected != 0u8 &&
+        if (count < GS_MAX_PEERS && (mask & gsBit(p)) == 0u64 && eng.peers[p].connected != 0u8 &&
             (eng.peers[p].topicMask & tBit) != 0u64 &&
             scoreAllowGossip(eng.peers[p].score.cachedScore, eng.cfg.thresholds)) {
-          var sentAny = 0u64
+          eligible[count] = p.truncU8()
+          count = count +% 1u64
+        }
+      }
+      val adaptive = (count +% 3u64) / 4u64
+      val target = if (adaptive > dLazy) { adaptive } else { dLazy }
+      for (j in 0u64 until count) {
+        if (j >= target || j >= count) { break }
+        var x = eng.prngState
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        eng.prngState = x
+        val pick = x % (count - j)
+        val last = count -% j -% 1u64
+        if (pick < GS_MAX_PEERS && last < GS_MAX_PEERS) {
+          val p = eligible[pick].toU64()
+          eligible[pick] = eligible[last]
           // Emit IHAVE for messages of topic `t` in the last `historyGossip` ticks of mcache
-          val hGossip = if (eng.cfg.historyGossip.toU64() > GS_HISTORY_LEN) { GS_HISTORY_LEN } else { eng.cfg.historyGossip.toU64() }
+          val hGossip = if (eng.cfg.historyGossip.toU64() > history) { history } else { eng.cfg.historyGossip.toU64() }
           for (age in 0u64 until hGossip) {
-            val tb = (eng.mcacheCurTick.toU64() +% GS_HISTORY_LEN -% age) % GS_HISTORY_LEN
+            val tb = (eng.mcacheCurTick.toU64() +% history -% age) % history
             val base = tb *% GS_MCACHE_PER_TICK
             for (s in 0u64 until GS_MCACHE_PER_TICK) {
               val idx = base +% s
               if (idx < GS_MCACHE_SLOTS && eng.mcache[idx].valid != 0u8 &&
                   eng.mcache[idx].topicIdx.toU64() == t) {
                 gsEmit(ob, GS_ACT_SEND_IHAVE, p, t, 0u32, eng.mcache[idx].msgId)
-                sentAny = 1u64
               }
             }
           }
-          if (sentAny != 0u64) { gossipPeers = gossipPeers +% 1u64 }
         }
       }
     } else if (eng.topics[t].used != 0u8 && eng.topics[t].fanoutMask != 0u64) {
@@ -1832,7 +1865,7 @@ fun gsHeartbeat(eng: &mut GsEngine, nowMs: U64, ob: &mut GsOutbox) {
   }
 
   // 4. Advance mcache sliding window and clear the oldest tick bucket
-  val nextTick = (eng.mcacheCurTick.toU64() +% 1u64) % GS_HISTORY_LEN
+  val nextTick = (eng.mcacheCurTick.toU64() +% 1u64) % history
   eng.mcacheCurTick = nextTick.truncU32()
   val clearBase = nextTick *% GS_MCACHE_PER_TICK
   for (s in 0u64 until GS_MCACHE_PER_TICK) {

@@ -733,7 +733,7 @@ fun kadTableClosestK(
   var count = 0u64
   val cap = if (entries.len > 65534u64) { 65534u64 } else { entries.len }
   for (i in 0u64 until cap) {
-    if (entries[i].used != 0u8) {
+    if (entries[i].used != 0u8 && entries[i].alive != 0u8) {
       // Find insertion position in outSlots[0 .. count)
       var pos = count
       for (j in 0u64 until count) {
@@ -791,6 +791,7 @@ data KadLookup(
   val alpha: U32,
   val k: U32,
   val targetKey: Array<U8, 32>,
+  val order: Array<U16, 64>,
   val peers: Array<KadLookupPeer, 64>
 )
 
@@ -799,7 +800,7 @@ fun kadLookupPeerZero(): KadLookupPeer = KadLookupPeer(
 )
 
 fun kadLookupNew(): KadLookup = KadLookup(
-  0u32, 0u32, KAD_ALPHA.truncU32(), KAD_K.truncU32(), [0u8; 32], [kadLookupPeerZero(); 64]
+  0u32, 0u32, KAD_ALPHA.truncU32(), KAD_K.truncU32(), [0u8; 32], [0u16; 64], [kadLookupPeerZero(); 64]
 )
 
 // Insert a candidate peer into the XOR-sorted shortlist. Returns 1 if inserted, 0 if duplicate/not closer.
@@ -817,7 +818,9 @@ fun kadLookupAddCandidate(lp: &mut KadLookup, peerId: &Bytes): U64 {
   // Find sorted insertion point by XOR distance to targetKey
   var pos = curCount
   for (i in 0u64 until curCount) {
-    if (i < KAD_LOOKUP_CAP && kadXorCmp(lp.targetKey, kh, lp.peers[i].keyHash) < 0i32) {
+    if (i >= KAD_LOOKUP_CAP) { break }
+    val ranked = lp.order[i].toU64()
+    if (ranked < KAD_LOOKUP_CAP && kadXorCmp(lp.targetKey, kh, lp.peers[ranked].keyHash) < 0i32) {
       pos = i
       break
     }
@@ -825,24 +828,29 @@ fun kadLookupAddCandidate(lp: &mut KadLookup, peerId: &Bytes): U64 {
   if (pos >= KAD_LOOKUP_CAP) { return 0u64 }
 
   val newCount = if (curCount < KAD_LOOKUP_CAP) { curCount +% 1u64 } else { KAD_LOOKUP_CAP }
-  // If dropping the tail slot and it was IN_FLIGHT, decrement inFlight safely
-  if (curCount == KAD_LOOKUP_CAP && lp.peers[KAD_LOOKUP_CAP - 1u64].status == KAD_LP_IN_FLIGHT) {
-    if (lp.inFlight > 0u32) { lp.inFlight = lp.inFlight -% 1u32 }
-  }
-  if (newCount > pos +% 1u64) {
-    val shifts = newCount - 1u64 - pos
-    for (s in 0u64 until shifts) {
-      val dstIdx = (newCount - 1u64) - s
-      if (dstIdx > 0u64 && dstIdx < KAD_LOOKUP_CAP) {
-        lp.peers[dstIdx] = lp.peers[dstIdx - 1u64]
-      }
+  // Move only ranks. A selected slot stays pinned until completion.
+  var tail = newCount -% 1u64
+  var slot = curCount
+  if (curCount == KAD_LOOKUP_CAP) {
+    for (j in 0u64 until KAD_LOOKUP_CAP) {
+      tail = KAD_LOOKUP_CAP - 1u64 - j
+      if (tail < pos) { return 0u64 }
+      slot = lp.order[tail].toU64()
+      if (slot < KAD_LOOKUP_CAP && lp.peers[slot].status != KAD_LP_IN_FLIGHT) { break }
+      slot = KAD_LOOKUP_CAP
     }
   }
+  if (slot >= KAD_LOOKUP_CAP || tail >= KAD_LOOKUP_CAP || tail < pos) { return 0u64 }
+  for (j in 0u64 until tail - pos) {
+    val dst = tail - j
+    if (dst > 0u64 && dst < KAD_LOOKUP_CAP) { lp.order[dst] = lp.order[dst - 1u64] }
+  }
+  lp.order[pos] = slot.truncU16()
   var pid: Array<U8, 64> = [0u8; 64]
   for (j in 0u64 until KAD_MAX_PEER_ID) {
     pid[j] = if (j < peerId.len) { peerId[j] } else { 0u8 }
   }
-  lp.peers[pos] = KadLookupPeer(KAD_LP_UNQUERIED, peerId.len.truncU8(), 0u16, 0u32, kh, pid)
+  lp.peers[slot] = KadLookupPeer(KAD_LP_UNQUERIED, peerId.len.truncU8(), 0u16, 0u32, kh, pid)
   lp.count = newCount.truncU32()
   1u64
 }
@@ -877,7 +885,7 @@ fun kadLookupInit(
 }
 
 // Pick up to `alpha - inFlight` closest UNQUERIED peers (within top-K active) to query next.
-// Marks chosen peers IN_FLIGHT, writes shortlist indices into `outSlots`, returns count selected.
+// Marks chosen peers IN_FLIGHT, writes stable peer slots into `outSlots`, returns count selected.
 fun kadLookupNextQueries(lp: &mut KadLookup, outSlots: &mut Array<U16, 3>): U64 {
   for (i in 0u64 until KAD_ALPHA) { outSlots[i] = KAD_NO_IDX }
   val alpha = if (lp.alpha.toU64() > KAD_ALPHA) { KAD_ALPHA } else { lp.alpha.toU64() }
@@ -891,13 +899,15 @@ fun kadLookupNextQueries(lp: &mut KadLookup, outSlots: &mut Array<U16, 3>): U64 
   var activeSeen = 0u64
   for (i in 0u64 until curCount) {
     if (picked >= budget || activeSeen >= kLim || i >= KAD_LOOKUP_CAP) { break }
-    val st = lp.peers[i].status
+    val slot = lp.order[i].toU64()
+    if (slot >= KAD_LOOKUP_CAP) { break }
+    val st = lp.peers[slot].status
     if (st != KAD_LP_FAILED && st != KAD_LP_EMPTY) {
       activeSeen = activeSeen +% 1u64
       if (st == KAD_LP_UNQUERIED && picked < KAD_ALPHA) {
-        lp.peers[i].status = KAD_LP_IN_FLIGHT
+        lp.peers[slot].status = KAD_LP_IN_FLIGHT
         lp.inFlight = lp.inFlight +% 1u32
-        outSlots[picked] = i.truncU16()
+        outSlots[picked] = slot.truncU16()
         picked = picked +% 1u64
       }
     }
@@ -929,7 +939,9 @@ fun kadLookupIsDone(lp: &KadLookup): Bool {
   var activeSeen = 0u64
   for (i in 0u64 until curCount) {
     if (activeSeen >= kLim || i >= KAD_LOOKUP_CAP) { break }
-    val st = lp.peers[i].status
+    val slot = lp.order[i].toU64()
+    if (slot >= KAD_LOOKUP_CAP) { break }
+    val st = lp.peers[slot].status
     if (st != KAD_LP_FAILED && st != KAD_LP_EMPTY) {
       activeSeen = activeSeen +% 1u64
       if (st == KAD_LP_UNQUERIED) { return false }
@@ -945,9 +957,10 @@ fun kadLookupClosestReplied(lp: &KadLookup, outSlots: &mut Array<U16, 20>): U64 
   val kLim = if (lp.k.toU64() > KAD_K) { KAD_K } else { lp.k.toU64() }
   var n = 0u64
   for (i in 0u64 until curCount) {
-    if (n >= kLim) { break }
-    if (lp.peers[i].status == KAD_LP_REPLIED) {
-      outSlots[n] = i.truncU16()
+    if (n >= kLim || n >= KAD_K || i >= KAD_LOOKUP_CAP) { break }
+    val slot = lp.order[i].toU64()
+    if (slot < KAD_LOOKUP_CAP && lp.peers[slot].status == KAD_LP_REPLIED) {
+      outSlots[n] = slot.truncU16()
       n = n +% 1u64
     }
   }

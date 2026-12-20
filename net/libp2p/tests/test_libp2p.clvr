@@ -251,7 +251,13 @@ private fun testPeerIdAndMultiaddr(out: &mut Out, fails: &mut U64, passed: &mut 
   check(out, fails, passed, !lpIsErr(multiaddrParseText(maQuic, ma)), b"multiaddr parse ip6+udp+quic-v1")
   check(out, fails, passed, multiaddrHasProto(ma, MA_QUIC_V1) && multiaddrGetPort(ma) == 4001u64, b"multiaddr quic-v1")
 
-  // DNS4 + TLS + Yamux
+  val mapped = b"/ip6/::ffff:192.0.2.1"
+  val parsed = multiaddrParseText(mapped, ma)
+  val mappedEnd = multiaddrFormatText(ma, txt, 0u64)
+  check(out, fails, passed, !lpIsErr(parsed) && !lpIsErr(mappedEnd) && bytesEq(txt.sub(0u64, mappedEnd), mapped), b"mapped address dotted suffix")
+  check(out, fails, passed, lpIsErr(peerIdValidateBytes(b"\x11\x14abcdefghijklmnopqrst")), b"unsupported SHA1 peer ID")
+
+  // DNS4 + TLS + private Yamux
   check(out, fails, passed, !lpIsErr(multiaddrParseText(b"/dns4/example.com/tcp/443/tls/yamux", ma)), b"multiaddr parse dns4+tls+yamux")
 
   // Adversarial multiaddr: truncated binary, >16 components DoS, bad port
@@ -263,6 +269,33 @@ private fun testPeerIdAndMultiaddr(out: &mut Out, fails: &mut U64, passed: &mut 
 }
 
 private fun testMultistream(out: &mut Out, fails: &mut U64, passed: &mut U64) {
+  var tx = Bytes.zeros(256u64)
+  val header = b"\x13/multistream/1.0.0\n"
+  val offer = b"\x13/multistream/1.0.0\n\x03/x\n"
+  for (n in 0u64 until 3u64) {
+    var ls = msEmpty(MS_ROLE_LISTENER, false)
+    if (n >= 1u64) { msAddProto(ls, b"/x") }
+    if (n >= 2u64) { msAddProto(ls, b"/y") }
+    val (_, _) = msFeed(ls, header, 0u64, tx, 0u64)
+    val (used, written) = msFeed(ls, b"\x03ls\n", 0u64, tx, 0u64)
+    val golden = if (n == 0u64) { b"\x01\n" } else if (n == 1u64) { b"\x05\x03/x\n\n" } else { b"\x09\x03/x\n\x03/y\n\n" }
+    check(out, fails, passed, used == 4u64 && bytesEq(tx.sub(0u64, written), golden), b"ms ls golden")
+  }
+  var retry = msEmpty(MS_ROLE_LISTENER, false)
+  msAddProto(retry, b"/x")
+  val (progress, w) = msFeed(retry, offer, 0u64, tx.sub(0u64, header.len), 0u64)
+  val (space, w2) = msFeed(retry, offer, progress, tx.sub(0u64, 2u64), 0u64)
+  val (done, w3) = msFeed(retry, offer, progress, tx, 0u64)
+  check(out, fails, passed, progress == header.len && w == header.len && lpErrCode(space) == LP_E_SPACE &&
+    w2 == 0u64 && done == offer.len && w3 == 4u64 && msIsDone(retry), b"ms retry consumes only committed messages")
+  var frag = msEmpty(MS_ROLE_LISTENER, false)
+  msAddProto(frag, b"/x")
+  var tail = MsTail(0u64, [0u8; 1033])
+  val (_, _) = feedStream(frag, tail, b"\x13/multi", tx)
+  val (_, _) = feedStream(frag, tail, b"stream/1.0.0\n\x03/", tx)
+  val (app, _) = feedStream(frag, tail, b"x\npayload", tx)
+  check(out, fails, passed, msIsDone(frag) && app == 2u64 && tail.len == 0u64, b"fragmented header and proposal with application suffix")
+
   var dialer = msEmpty(MS_ROLE_DIALER, false)
   var listener = msEmpty(MS_ROLE_LISTENER, false)
   msInitDialer(dialer, false)
@@ -397,6 +430,31 @@ private fun testYamuxAndAdversarial(out: &mut Out, fails: &mut U64, passed: &mut
   var wire = Bytes.zeros(70000u64)
   var ev = yamuxEventEmpty()
 
+  for (mode in 0u64 until 2u64) {
+    var a = yamuxEmpty(true)
+    var b = yamuxEmpty(false)
+    val (_, _) = yamuxOpenStream(a, wire, 0u64)
+    yamuxRecvFrame(b, wire, 0u64, ev)
+    yamuxSendData(a, 1u32, b"request", true, wire, 0u64)
+    yamuxRecvFrame(b, wire, 0u64, ev)
+    val short = yamuxSendData(b, 1u32, b"reply", false, wire.sub(0u64, 11u64), 0u64)
+    val n = if (mode == 0u64) { yamuxSendData(b, 1u32, b"reply", false, wire, 0u64) }
+            else { yamuxSendWindowUpdate(b, 1u32, 7u64, wire, 0u64) }
+    val (first, _) = yamuxDecodeHeader(wire, 0u64)
+    yamuxSendFin(b, 1u32, wire, 0u64)
+    val (last, _) = yamuxDecodeHeader(wire, 0u64)
+    check(out, fails, passed, lpErrCode(short) == LP_E_SPACE && !lpIsErr(n) && first.flags == YAMUX_FLAG_ACK &&
+      last.flags == YAMUX_FLAG_FIN && b.activeStreams == 0u64, b"pending SYN ACK survives FIN and short output exactly once")
+    val zero = yamuxSendRst(a, 0u32, wire, 0u64)
+    val rst = yamuxSendRst(a, 1u32, wire, 0u64)
+    val again = yamuxSendRst(a, 1u32, wire, 0u64)
+    check(out, fails, passed, lpErrCode(zero) == LP_E_PROTO && rst == 12u64 && lpErrCode(again) == LP_E_CLOSED, b"reject reset zero and duplicate")
+    yamuxSendGoAway(a, 1u32, wire, 0u64)
+    yamuxSendGoAway(b, 2u32, wire, 0u64)
+    yamuxRecvFrame(a, wire, 0u64, ev)
+    check(out, fails, passed, a.localGoAwayCode == 1u32 && a.remoteGoAwayCode == 2u32, b"crossed GoAway")
+  }
+
   val (sid1, n1) = yamuxOpenStream(cli, wire, 0u64)
   check(out, fails, passed, !lpIsErr(sid1) && sid1 == 1u64, b"yamux client stream 1 odd")
   check(out, fails, passed, !lpIsErr(yamuxRecvFrame(srv, wire.sub(0u64, n1), 0u64, ev)), b"yamux srv recv SYN")
@@ -452,13 +510,19 @@ private fun testQuicV1Transport(out: &mut Out, fails: &mut U64, passed: &mut U64
   val expectedPid = peerIdFromEd25519Seed(idSeed)
 
   var certDer = Bytes.zeros(2048u64)
-  val certEnd = libp2pCertBuild(idSeed, tlsSeed, certDer, 0u64)
+  val certEnd = libp2pCertBuild(idSeed, tlsSeed, 2524608000u64, 86400u64, certDer, 0u64)
   check(out, fails, passed, !lpIsErr(certEnd) && certEnd > 100u64, b"quic libp2p X.509 cert build")
 
   var verifiedPid = peerIdZero()
   val vrc = libp2pCertVerify(certDer.sub(0u64, certEnd), verifiedPid)
   check(out, fails, passed, !lpIsErr(vrc) && peerIdEq(verifiedPid, expectedPid), b"quic libp2p X.509 OID 1.3.6.1.4.1.53594.1.1 verify")
 
+  check(out, fails, passed, certEnd == 336u64 && bytesContains(certDer, b"20500101000000Z") &&
+    bytesContains(certDer, b"20500102000000Z"), b"GeneralizedTime certificate in 2050")
+  var crossing = Bytes.zeros(336u64)
+  val mixed = libp2pCertBuild(idSeed, tlsSeed, 2524607999u64, 1u64, crossing, 0u64)
+  check(out, fails, passed, mixed == 334u64 && bytesContains(crossing, b"491231235959Z") &&
+    libp2pCertVerify(crossing.sub(0u64, mixed), verifiedPid) == LP_OK, b"certificate crosses UTC time boundary")
   // Adversarial: flip 1 bit in cert signature -> must fail LP_E_AUTH
   certDer[certEnd - 2u64] = certDer[certEnd - 2u64] ^ 0x01u8
   val badCert = libp2pCertVerify(certDer.sub(0u64, certEnd), verifiedPid)
@@ -470,8 +534,13 @@ private fun testQuicV1Transport(out: &mut Out, fails: &mut U64, passed: &mut U64
   val scid = b"\x11\x12\x13\x14\x15\x16\x17\x18"
   var qtCli = quicTransportEmpty(true)
   var qtSrv = quicTransportEmpty(false)
-  check(out, fails, passed, quicTransportInit(qtCli, true, dcid, scid, 1u64) == LP_OK, b"quic cli init")
-  check(out, fails, passed, quicTransportInit(qtSrv, false, scid, dcid, 1u64) == LP_OK, b"quic srv init")
+  check(out, fails, passed, lpIsErr(quicTransportInit(qtCli, true, b"short", scid, b"short", 1u64)) &&
+    quicTransportInit(qtSrv, false, b"", b"server", dcid, 1u64) == LP_OK, b"initial destination minimum and empty peer source")
+  check(out, fails, passed, quicPnWidth(127u64, 0u64) == 1u64 && quicPnWidth(128u64, 0u64) == 2u64 &&
+    quicPnWidth(32769u64, 0u64) == 3u64 && quicPnWidth(8388608u64, 0u64) == 4u64 &&
+    lpIsErr(quicPnWidth(2147483648u64, 0u64)), b"QUIC packet number width follows acknowledgement gap")
+  check(out, fails, passed, quicTransportInit(qtCli, true, dcid, scid, dcid, 1u64) == LP_OK, b"quic cli init")
+  check(out, fails, passed, quicTransportInit(qtSrv, false, scid, b"server-cid", dcid, 1u64) == LP_OK, b"quic srv init")
 
   var txSec: Array<Secret<U8>, 32> = [0u8; 32]
   var rxSec: Array<Secret<U8>, 32> = [0u8; 32]
@@ -479,6 +548,8 @@ private fun testQuicV1Transport(out: &mut Out, fails: &mut U64, passed: &mut U64
   check(out, fails, passed, quicTransportInstallAppKeys(qtCli, txSec, rxSec, certDer.sub(0u64, certEnd)) == LP_OK, b"quic cli app keys")
   check(out, fails, passed, quicTransportInstallAppKeys(qtSrv, rxSec, txSec, certDer.sub(0u64, certEnd)) == LP_OK, b"quic srv app keys")
 
+  check(out, fails, passed, quicTransportAdoptPeerCid(qtCli, b"server-cid") == LP_OK && qtCli.dcidLen == 10u64, b"QUIC adopts peer CID length")
+  check(out, fails, passed, quicTransportGrantBidi(qtCli, 1u64) == LP_OK, b"QUIC negotiated credit")
   val qsid = quicTransportOpenStream(qtCli)
   check(out, fails, passed, !lpIsErr(qsid) && qsid == 0u64, b"quic open bidi stream 0")
   var pkt = Bytes.zeros(1472u64)
@@ -495,8 +566,33 @@ private fun testQuicV1Transport(out: &mut Out, fails: &mut U64, passed: &mut U64
     val bad = quicTransportRecvPacket(qtSrv, damaged, decPay, recs, ranges, stop)
     check(out, fails, passed, lpIsErr(bad) && lpErrCode(bad) == LP_E_AUTH, b"quic altered 1-RTT packet rejected")
   }
+  val before = qtSrv.rxAppLargest
+  val noPlain = quicTransportRecvPacket(qtSrv, pkt.sub(0u64, pktLen), decPay.sub(0u64, 1u64), recs, ranges, stop)
+  var noRecords: Array<U64, 0> = []
+  val noFrames = quicTransportRecvPacket(qtSrv, pkt.sub(0u64, pktLen), decPay, noRecords, ranges, stop)
+  check(out, fails, passed, lpErrCode(noPlain) == LP_E_SPACE && lpErrCode(noFrames) == LP_E_SPACE &&
+    before == qtSrv.rxAppLargest, b"QUIC retry preserves encrypted packet and receive state")
   val nf = quicTransportRecvPacket(qtSrv, pkt.sub(0u64, pktLen), decPay, recs, ranges, stop)
   check(out, fails, passed, !lpIsErr(nf) && nf >= 1u64, b"quic srv recv 1-RTT STREAM")
+  val initial = quicTransportSendInitialCrypto(qtCli, 0u64, b"hello", pkt)
+  val decoded = quicTransportRecvPacket(qtSrv, pkt.sub(0u64, initial), decPay, recs, ranges, stop)
+  check(out, fails, passed, initial == 1200u64 && !lpIsErr(decoded) && qtSrv.rxInitLargest == 0u64 &&
+    qtSrv.rxAppLargest == 0u64, b"distinct original and adopted CID with separate PN spaces")
+  check(out, fails, passed, lpErrCode(quicTransportOpenStream(qtCli)) == LP_E_FLOW &&
+    quicTransportRetireStream(qtCli, 0u64) == LP_OK && lpErrCode(quicTransportOpenStream(qtCli)) == LP_E_FLOW,
+    b"QUIC retirement does not grant cumulative credit")
+  check(out, fails, passed, lpErrCode(quicTransportSendStreamPacket(qtCli, 0u64, 0u64, b"x", false, pkt)) == LP_E_CLOSED,
+    b"retired QUIC local stream cannot send")
+  check(out, fails, passed, quicReorderedCryptoTest(), b"QUIC reordered CRYPTO reassembly by offset")
+  check(out, fails, passed, quicCreditTest(qtSrv, qtCli), b"QUIC protected MAX_STREAMS and ACK range retry")
+  quicTransportGrantBidi(qtCli, 70u64)
+  quicTransportGrantBidi(qtCli, 1u64)
+  var recycled = true
+  for (i in 1u64 until 70u64) {
+    val sid = quicTransportOpenStream(qtCli)
+    if (sid != i * 4u64 || quicTransportRetireStream(qtCli, sid) != LP_OK) { recycled = false }
+  }
+  check(out, fails, passed, recycled && qtCli.activeStreams == 0u64, b"QUIC slot reuse beyond 64 lifetime opens")
 }
 
 private fun testIdentifyAndPing(out: &mut Out, fails: &mut U64, passed: &mut U64) {
@@ -548,6 +644,42 @@ private fun testIdentifyAndPing(out: &mut Out, fails: &mut U64, passed: &mut U64
 }
 
 private fun testKademliaAndSaturation(out: &mut Out, fails: &mut U64, passed: &mut U64) {
+  var table = kadTableNew()
+  var pool: Array<KadPeerEntry, 4> = [kadPeerEntryZero(); 4]
+  var target: Array<U8, 32> = [0u8; 32]
+  var request: Array<U16, 3> = [0u16; 3]
+  var result: Array<U16, 20> = [0u16; 20]
+  var entry: Array<U64, 1> = [0u64; 1]
+  var lookup = kadLookupNew()
+  libp2p_kad_table_init(table, pool, b"local")
+  libp2p_kad_table_upsert(table, pool, b"A", 0u64, entry)
+  libp2p_kad_key_hash(target, b"B")
+  libp2p_kad_lookup_init(lookup, target, table, pool)
+  val selected = libp2p_kad_lookup_next(lookup, request)
+  val aSlot = request[0].toU64()
+  libp2p_kad_lookup_add_candidate(lookup, b"B")
+  libp2p_kad_lookup_on_reply(lookup, aSlot)
+  val second = libp2p_kad_lookup_next(lookup, request)
+  libp2p_kad_lookup_on_failure(lookup, request[0].toU64())
+  val replies = libp2p_kad_lookup_closest_replied(lookup, result)
+  var peer = Bytes.zeros(64u64)
+  check(out, fails, passed, selected == 1u64 && second == 1u64 && libp2p_kad_lookup_is_done(lookup) &&
+    replies == 1u64 && result[0].toU64() == aSlot && libp2p_kad_lookup_peer(lookup, aSlot, peer) == 1u64 && peer[0] == 65u8, b"ABI lookup pins A through closer B insertion")
+  // Fill and replace ranks while the original request remains outstanding.
+  libp2p_kad_lookup_init(lookup, target, table, pool)
+  libp2p_kad_lookup_next(lookup, request)
+  var candidate = Bytes.zeros(8u64)
+  for (i in 0u64 until 192u64) {
+    candidate.storeLe64(0u64, i)
+    libp2p_kad_lookup_add_candidate(lookup, candidate)
+  }
+  check(out, fails, passed, libp2p_kad_lookup_peer(lookup, request[0].toU64(), peer) == 1u64 &&
+    peer[0] == 65u8 && lookup.inFlight == 1u32, b"full shortlist never evicts an outstanding peer")
+  kadTableMarkDead(pool, entry[0])
+  libp2p_kad_lookup_init(lookup, target, table, pool)
+  check(out, fails, passed, libp2p_kad_table_closest_k(table, pool, target, result) == 0u64 &&
+    libp2p_kad_lookup_is_done(lookup), b"dead table entries excluded from both searches")
+
   // Codec roundtrip
   var arena = Bytes()
   val kOff = arena.len; arena.append(b"clever-test-key")
@@ -559,6 +691,8 @@ private fun testKademliaAndSaturation(out: &mut Out, fails: &mut U64, passed: &m
   msg.record = KadRecord(KAD_REC_HAS_KEY | KAD_REC_HAS_VAL, 0u32, spanPack(kOff, 15u64), spanPack(vOff, 17u64), 0u64)
 
   var wire = Bytes.zeros(1024u64)
+  val short = libp2p_kad_encode(wire.sub(0u64, 0u64), arena, msg)
+  check(out, fails, passed, libp2p_is_error(short) && libp2p_error_code(short) == LP_E_SPACE, b"ABI protobuf output error")
   val n = kadEncodeFramed(wire, arena, msg)
   check(out, fails, passed, !isError(n), b"kad encode framed PUT_VALUE")
   var dec = kadMessageNew()
@@ -612,6 +746,19 @@ private fun testKademliaAndSaturation(out: &mut Out, fails: &mut U64, passed: &m
 }
 
 private fun testGossipSubV12AndScoring(out: &mut Out, fails: &mut U64, passed: &mut U64) {
+  val cap = 2000000i64
+  check(out, fails, passed, scoreCalcP1(1u8, 1200000u64, 1500000u64, cap) == 800000i64 &&
+    scoreCalcP1(1u8, 1499999u64, 1500000u64, cap) == 999999i64 &&
+    scoreCalcP1(1u8, 1500000u64, 1500000u64, cap) == 1000000i64, b"P1 exact fractional quantum")
+  var monotone = true
+  for (i in 1u64 until 65u64) {
+    val quantum = 0xffff_ffff_ffff_ffffu64 >> (64u64 - i)
+    val mid = scoreCalcP1(1u8, quantum / 2u64, quantum, cap)
+    val prev = scoreCalcP1(1u8, quantum - 1u64, quantum, cap)
+    if (mid > prev || prev >= 1000000i64 || scoreCalcP1(1u8, quantum, quantum, cap) != 1000000i64 ||
+        (i >= 21u64 && prev != 999999i64)) { monotone = false }
+  }
+  check(out, fails, passed, monotone, b"P1 monotone through quantum boundaries across 64 bits")
   var eng = mkGsEngine()
   var cfg = gsDefaultConfig()
   gsInit(eng, cfg, 999u64)
@@ -663,6 +810,30 @@ private fun testGossipSubV12AndScoring(out: &mut Out, fails: &mut U64, passed: &
   }
   check(out, fails, passed, !sentToP0 && fwdCount >= 5u64, b"gs v1.2 IDONTWANT suppressed peer 0 & forwarded to others")
 
+  var have = mkGsRpc()
+  have.hasControl = 1u32
+  have.ihaveCount = 1u32
+  have.ihaveIdCount = 1u32
+  have.ihave[0] = GsCtrlIHave(0u64, 0u32, 1u32)
+  have.ihaveIds[0] = spanPack(2u64, 46u64)
+  val ids = b"xx0123456789012345678901234567890123456789012345"
+  gsOutboxReset(ob)
+  gsHandleRpc(eng, 2u64, ids, have, 2300u64, ob)
+  check(out, fails, passed, ob.count == 1u32 && ob.items[0].kind == GS_ACT_SEND_IWANT &&
+    ob.items[0].wireId == have.ihaveIds[0], b"IWANT preserves original 46 byte ID")
+  var want = mkGsRpc()
+  want.hasControl = 1u32
+  want.iwantCount = 1u32
+  want.iwantIdCount = 1u32
+  want.iwant[0] = GsCtrlIWant(0u32, 1u32)
+  want.iwantIds[0] = ob.items[0].wireId
+  var rpcWire = Bytes.zeros(128u64)
+  val wantLen = gsEncodeRpc(rpcWire, ids, want)
+  var decodedWant = mkGsRpc()
+  val wantRc = gsDecodeRpc(rpcWire.sub(0u64, wantLen), decodedWant)
+  val span = decodedWant.iwantIds[0]
+  check(out, fails, passed, !isError(wantRc) && bytesEq(rpcWire.sub(spanOff(span), spanLen(span)), ids.sub(2u64, 46u64)),
+    b"IHAVE to encoded IWANT byte exact")
   // Scoring P4 invalid message penalty -> graylist drop test!
   for (k in 0u64 until 10u64) {
     scoreOnInvalidMessage(eng.peers[1].score, 0u64)
@@ -680,13 +851,47 @@ private fun testGossipSubV12AndScoring(out: &mut Out, fails: &mut U64, passed: &
   check(out, fails, passed, gsHandleRpc(eng, 1u64, topic, graftRpc, 2300u64, ob) == LP_OK && ob.count == 0u32, b"gs graylisted peer RPC dropped")
 
   // Adversarial RPC frame > 1 MiB DoS bomb
+  cfg.historyLen = 1u32
+  gsInit(eng, cfg, 123u64)
+  gsSubscribe(eng, topic, 0u64, ob)
+  for (p in 0u64 until 38u64) {
+    gsAddPeer(eng, p, 1u8, 1u8)
+    gsHandleRpc(eng, p, topic, subRpc, 1u64, ob)
+  }
+  var sampled = 0u64
+  var adaptive = true
+  for (tick in 1u64 until 6u64) {
+    mid1[0] = tick.truncU8()
+    gsPublish(eng, 0u64, mid1, 10u64, tick, ob)
+    gsOutboxReset(ob)
+    gsHeartbeat(eng, tick * 1000u64, ob)
+    var recipients = 0u64
+    for (i in 0u64 until ob.count.toU64()) {
+      if (ob.items[i].kind == GS_ACT_SEND_IHAVE) { recipients = recipients | (1u64 << ob.items[i].peerIdx.toU64()) }
+    }
+    if (gsPopcount64(recipients) != 8u64 || gsMcacheFind(eng, mid1) != GS_MCACHE_SLOTS) { adaptive = false }
+    sampled = sampled | recipients
+  }
+  check(out, fails, passed, adaptive && gsPopcount64(sampled) > 8u64, b"adaptive sampling without replacement and one-tick history")
+  gsUnsubscribe(eng, 0u64, ob)
+  gsOutboxReset(ob)
+  var delayed = mkGsRpc()
+  delayed.pubCount = 1u32
+  delayed.publish[0].present = GS_MSG_HAS_TOPIC | GS_MSG_HAS_DATA
+  delayed.publish[0].topic = spanPack(0u64, topic.len)
+  delayed.publish[0].payload = spanPack(0u64, 3u64)
+  gsHandleRpc(eng, 0u64, topic, delayed, 6000u64, ob)
+  check(out, fails, passed, ob.count == 0u32, b"no delayed delivery after unsubscribe")
+  delayed.pubCount = 33u32
+  var dst = Bytes.zeros(64u64)
+  check(out, fails, passed, lpErrCode(libp2p_gs_encode_rpc(dst, topic, delayed)) == LP_E_LIMIT, b"ABI gossip cap")
   var bombRpc = Bytes()
   bombRpc.push(0x81u8); bombRpc.push(0x80u8); bombRpc.push(0x80u8); bombRpc.push(0x01u8) // > 1 MiB
   var decRpc = mkGsRpc()
   check(out, fails, passed, isError(gsDecodeRpcFramed(bombRpc, GS_MAX_RPC_BYTES, decRpc)), b"gs >1MiB RPC frame bomb reject")
 }
 
-private fun runAllUnitTests(out: &mut Out, net: &mut Net, rng: &mut Rng): U64 {
+private fun runAllUnitTests(out: &mut Out, net: &mut Net, clk: &mut Clock, rng: &mut Rng): U64 {
   var fails = 0u64
   var passed = 0u64
   testVarintAndFraming(out, fails, passed)
@@ -696,11 +901,16 @@ private fun runAllUnitTests(out: &mut Out, net: &mut Net, rng: &mut Rng): U64 {
   testYamuxAndAdversarial(out, fails, passed)
   check(out, fails, passed, yamuxFragmentTest(), b"yamux fragmented duplex: stall, resume, ping, reset and FIN")
   testQuicV1Transport(out, fails, passed)
-  val stage = quicLoopback(net, rng, false)
+  check(out, fails, passed, yamuxAsymmetricTest(), b"yamux asymmetric delayed write")
+  val stage = quicLoopback(net, clk, rng, false)
   var label = Bytes()
   label.append(b"QUIC TLS 1.3 and stream echo, stage ")
   pushU64(label, stage.toU64())
   check(out, fails, passed, stage == 0u8, label)
+  var challenge: Array<U8, 32> = [0u8; 32]
+  var initiator = pingInitiatorNew()
+  var small = Bytes.zeros(31u64)
+  check(out, fails, passed, lpErrCode(libp2p_ping_start(initiator, challenge, 0u64, small)) == LP_E_SPACE, b"ABI ping short output")
   testIdentifyAndPing(out, fails, passed)
   testKademliaAndSaturation(out, fails, passed)
   testGossipSubV12AndScoring(out, fails, passed)
@@ -983,6 +1193,27 @@ private fun encodeGossipSubRpcFramed(
   gsEncodeRpcFramed(out, arena, rpc)
 }
 
+// At most one incomplete multistream message survives a Data boundary.
+private data MsTail(val len: U64, val bytes: Array<U8, 1033>)
+
+private fun feedStream(st: &mut MultistreamState, tail: &mut MsTail, chunk: &Bytes, tx: &mut Bytes): (U64, U64) {
+  var input = Bytes()
+  input.append(tail.bytes.sub(0u64, tail.len))
+  input.append(chunk)
+  val (used, written) = msFeed(st, input, 0u64, tx, 0u64)
+  if (lpIsErr(used)) { return (used, 0u64) }
+  if (msIsDone(st)) {
+    val off = used - tail.len
+    tail.len = 0u64
+    return (off, written)
+  }
+  val left = input.len - used
+  if (left > 1033u64) { return (lpErr(LP_E_LIMIT, left), 0u64) }
+  tail.bytes.sub(0u64, left).copyFrom(input.sub(used, left))
+  tail.len = left
+  (chunk.len, written)
+}
+
 private fun ymxSendDataOverNoise(
   net: &mut Net,
   fd: U64,
@@ -1150,6 +1381,7 @@ private fun runInteropPeer(
   var pingDone = false
   var gsOutSent = false
   var gsRecvMsg = false
+  var gsRecvPong = false
   var gsRecvSub = false
   var kadSent = false
   var kadDone = false
@@ -1160,6 +1392,7 @@ private fun runInteropPeer(
   // Inbound streams table (up to 16 concurrent inbound streams from rust-libp2p)
   var inSids: Array<U32, 16> = [0u32; 16]
   var inProtos: Array<U8, 16> = [0u8; 16]
+  var tails: Array<MsTail, 20> = [MsTail(0u64, [0u8; 1033]); 20]
   var inMs: Array<MultistreamState, 16> = [msEmpty(MS_ROLE_LISTENER, false); 16]
   var inPingResp: Array<PingResponder, 16> = [pingResponderNew(); 16]
   var inCount = 0u64
@@ -1206,9 +1439,9 @@ private fun runInteropPeer(
   var peerClosed = false
 
   for (loopIter in 0u64 until 400u64) {
-    if (isClient && pingDone && idDone && gsRecvMsg && kadDone) { break }
+    if (isClient && pingDone && idDone && gsRecvMsg && gsRecvPong && kadDone) { break }
     if (!isClient && peerClosed) { break }
-    if (!isClient && srvSentId && srvEchoedPing && gsOutSent && gsRecvSub && srvHandledKad) {
+    if (!isClient && srvSentId && srvEchoedPing && gsOutSent && gsRecvSub && gsRecvMsg && srvHandledKad) {
       // Give rust-libp2p a brief moment to receive our final frames and finish cleanly
       if (loopIter > 200u64) { break }
     }
@@ -1270,7 +1503,7 @@ private fun runInteropPeer(
         if (sid == sidPing) {
           var off = 0u64
           if (!msIsDone(msPing)) {
-            val (c, w) = msFeed(msPing, plainRx.sub(payOff, payLen), 0u64, txTmp, 0u64)
+            val (c, w) = feedStream(msPing, tails[16u64], plainRx.sub(payOff, payLen), txTmp)
             if (!lpIsErr(c)) { off = c }
             if (!lpIsErr(w) && w > 0u64) {
               val _ = ymxSendDataOverNoise(net, fd, nst, ymx, sidPing, txTmp.sub(0u64, w), false)
@@ -1297,7 +1530,7 @@ private fun runInteropPeer(
         } else if (sid == sidId) {
           var off = 0u64
           if (!msIsDone(msId)) {
-            val (c, w) = msFeed(msId, plainRx.sub(payOff, payLen), 0u64, txTmp, 0u64)
+            val (c, w) = feedStream(msId, tails[17u64], plainRx.sub(payOff, payLen), txTmp)
             if (!lpIsErr(c)) { off = c }
             if (!lpIsErr(w) && w > 0u64) {
               val _ = ymxSendDataOverNoise(net, fd, nst, ymx, sidId, txTmp.sub(0u64, w), false)
@@ -1321,16 +1554,15 @@ private fun runInteropPeer(
           }
         } else if (sid == sidGsOut) {
           if (!msIsDone(msGsOut)) {
-            val (_, w) = msFeed(msGsOut, plainRx.sub(payOff, payLen), 0u64, txTmp, 0u64)
+            val (_, w) = feedStream(msGsOut, tails[18u64], plainRx.sub(payOff, payLen), txTmp)
             if (!lpIsErr(w) && w > 0u64) {
               val _ = ymxSendDataOverNoise(net, fd, nst, ymx, sidGsOut, txTmp.sub(0u64, w), false)
             }
             if (msIsDone(msGsOut) && !gsOutSent) {
-              gsOutSent = true
               val pubText = if (isClient) { b"ping:from-clever" } else { b"hello-from-clever-server" }
               val gLen = encodeGossipSubRpcFramed(topic, true, pubText, localPid, 1u64, txTmp)
               if (!isError(gLen)) {
-                val _ = ymxSendDataOverNoise(net, fd, nst, ymx, sidGsOut, txTmp.sub(0u64, gLen), false)
+                gsOutSent = ymxSendDataOverNoise(net, fd, nst, ymx, sidGsOut, txTmp.sub(0u64, gLen), false)
                 out.println(b"INTEROP_GOSSIP_SENT")
               }
             }
@@ -1338,7 +1570,7 @@ private fun runInteropPeer(
         } else if (sid == sidKad) {
           var off = 0u64
           if (!msIsDone(msKad)) {
-            val (c, w) = msFeed(msKad, plainRx.sub(payOff, payLen), 0u64, txTmp, 0u64)
+            val (c, w) = feedStream(msKad, tails[19u64], plainRx.sub(payOff, payLen), txTmp)
             if (!lpIsErr(c)) { off = c }
             if (!lpIsErr(w) && w > 0u64) {
               val _ = ymxSendDataOverNoise(net, fd, nst, ymx, sidKad, txTmp.sub(0u64, w), false)
@@ -1361,14 +1593,12 @@ private fun runInteropPeer(
             kadRxBuf.append(plainRx.sub(payOff + off, payLen - off))
             var kDec = kadMessageNew()
             val krc = kadDecodeFramed(kadRxBuf, kDec)
-            if (!isError(krc)) {
+            if (!isError(krc) && kDec.msgType == KAD_GET_VALUE && (kDec.present & KAD_MSG_HAS_RECORD) != 0u32 &&
+                (kDec.record.present & KAD_REC_HAS_VAL) != 0u32 &&
+                bytesEq(kadRxBuf.sub(spanOff(kDec.record.key), spanLen(kDec.record.key)), b"clever-test-key") &&
+                bytesEq(kadRxBuf.sub(spanOff(kDec.record.value), spanLen(kDec.record.value)), b"rust-libp2p-value")) {
               kadDone = true
-              var kl = Bytes()
-              kl.append(b"INTEROP_KAD_OK value=")
-              if ((kDec.present & KAD_MSG_HAS_RECORD) != 0u32 && (kDec.record.present & KAD_REC_HAS_VAL) != 0u32) {
-                kl.append(kadRxBuf.sub(spanOff(kDec.record.value), spanLen(kDec.record.value)))
-              }
-              out.println(kl)
+              out.println(b"INTEROP_KAD_OK value=rust-libp2p-value")
             }
           }
         } else {
@@ -1380,7 +1610,7 @@ private fun runInteropPeer(
           if (slot < 16u64) {
             var off = 0u64
             if (inProtos[slot] == IN_PROTO_NONE) {
-              val (c, w) = msFeed(inMs[slot], plainRx.sub(payOff, payLen), 0u64, txTmp, 0u64)
+              val (c, w) = feedStream(inMs[slot], tails[slot], plainRx.sub(payOff, payLen), txTmp)
               if (!lpIsErr(c)) { off = c }
               if (!lpIsErr(w) && w > 0u64) {
                 val _ = ymxSendDataOverNoise(net, fd, nst, ymx, sid, txTmp.sub(0u64, w), false)
@@ -1392,8 +1622,7 @@ private fun runInteropPeer(
                   // Immediately send our Identify message + FIN!
                   val idLen = encodeSelfIdentifyFramed(idPub, listenPort, txTmp)
                   if (!isError(idLen)) {
-                    val _ = ymxSendDataOverNoise(net, fd, nst, ymx, sid, txTmp.sub(0u64, idLen), true)
-                    srvSentId = true
+                    srvSentId = ymxSendDataOverNoise(net, fd, nst, ymx, sid, txTmp.sub(0u64, idLen), true)
                     out.println(b"INTEROP_IDENTIFY_SENT")
                   }
                 } else if (sel == 1u64) {
@@ -1411,8 +1640,7 @@ private fun runInteropPeer(
                 var pEcho = Bytes.zeros(32u64)
                 val (pst, _, pw) = pingRespond(inPingResp[slot], plainRx.sub(payOff + off, payLen - off), pEcho)
                 if (pst == PING_OK && pw == 32u64) {
-                  val _ = ymxSendDataOverNoise(net, fd, nst, ymx, sid, pEcho, false)
-                  srvEchoedPing = true
+                  srvEchoedPing = ymxSendDataOverNoise(net, fd, nst, ymx, sid, pEcho, false)
                   out.println(b"INTEROP_PING_ECHOED")
                 }
               } else if (p == IN_PROTO_GS) {
@@ -1427,7 +1655,14 @@ private fun runInteropPeer(
                     var gRpc = mkGsRpc()
                     val grc = gsDecodeRpc(inGsBuf.sub(fOff, fLen), gRpc)
                     if (!isError(grc)) {
-                      if (gRpc.subCount > 0u32) {
+                      var subscribed = false
+                      for (j in 0u64 until gRpc.subCount.toU64()) {
+                        val sub = gRpc.subs[j]
+                        if (sub.subscribe != 0u8 && bytesEq(inGsBuf.sub(fOff + spanOff(sub.topic), spanLen(sub.topic)), topic)) {
+                          subscribed = true
+                        }
+                      }
+                      if (subscribed) {
                         gsRecvSub = true
                         out.println(b"INTEROP_GOSSIP_SUB_RECV")
                         if (!isClient && gsOutSent) {
@@ -1438,15 +1673,20 @@ private fun runInteropPeer(
                           }
                         }
                       }
-                      if (gRpc.pubCount > 0u32) {
-                        gsRecvMsg = true
-                        var gl = Bytes()
-                        gl.append(b"INTEROP_GOSSIP_MSG_OK data=")
-                        val wm = gRpc.publish[0]
-                        if ((wm.present & GS_MSG_HAS_DATA) != 0u32) {
-                          gl.append(inGsBuf.sub(fOff + spanOff(wm.payload), spanLen(wm.payload)))
+                      for (j in 0u64 until gRpc.pubCount.toU64()) {
+                        val wm = gRpc.publish[j]
+                        if (bytesEq(inGsBuf.sub(fOff + spanOff(wm.topic), spanLen(wm.topic)), topic)) {
+                          var pubData = Bytes(); pubData.append(inGsBuf.sub(fOff + spanOff(wm.payload), spanLen(wm.payload)))
+                          val expected = if (isClient) { b"hello-from-rust-server" } else { b"ping:from-rust" }
+                          if (bytesEq(pubData, expected)) { gsRecvMsg = true }
+                          if (isClient && bytesEq(pubData, b"pong:from-clever")) { gsRecvPong = true }
+                          if (bytesEq(pubData, expected) || bytesEq(pubData, b"pong:from-clever")) {
+                            var gl = Bytes()
+                            gl.append(b"INTEROP_GOSSIP_MSG_OK data=")
+                            gl.append(pubData)
+                            out.println(gl)
+                          }
                         }
-                        out.println(gl)
                       }
                     }
                     dropPrefix(inGsBuf, fNext)
@@ -1458,7 +1698,7 @@ private fun runInteropPeer(
                 if (!lpIsErr(fOff)) {
                   var kReq = kadMessageNew()
                   val krc = kadDecode(inKadBuf.sub(fOff, fLen), kReq)
-                  if (!isError(krc)) {
+                  if (!isError(krc) && kReq.msgType == KAD_FIND_NODE) {
                     // Reply to FIND_NODE with ourselves as closer peer
                     var rArena = Bytes()
                     var selfBytes = Bytes.zeros(64u64)
@@ -1481,8 +1721,7 @@ private fun runInteropPeer(
                     kResp.closerPeers[0] = KadPeer(KAD_CONN_CONNECTED, 1u32, spanPack(pOff, sLen), addrs)
                     val rLen = kadEncodeFramed(txTmp, rArena, kResp)
                     if (!isError(rLen)) {
-                      val _ = ymxSendDataOverNoise(net, fd, nst, ymx, sid, txTmp.sub(0u64, rLen), true)
-                      srvHandledKad = true
+                      srvHandledKad = ymxSendDataOverNoise(net, fd, nst, ymx, sid, txTmp.sub(0u64, rLen), true)
                       out.println(b"INTEROP_KAD_REPLIED")
                     }
                   }
@@ -1509,7 +1748,7 @@ private fun runInteropPeer(
   if (listenerFd != 0u64) { val _cl = net.close(listenerFd) }
 
   if (isClient) {
-    if (pingDone && idDone && gsRecvMsg && kadDone) {
+    if (pingDone && idDone && gsRecvMsg && gsRecvPong && kadDone) {
       out.println(b"INTEROP_CLIENT_PASS")
       return 0u64
     }
@@ -1521,7 +1760,7 @@ private fun runInteropPeer(
     out.println(err)
     return 10u64
   } else {
-    if (srvSentId && srvEchoedPing && gsOutSent) {
+    if (srvSentId && srvEchoedPing && gsOutSent && gsRecvSub && gsRecvMsg && srvHandledKad) {
       out.println(b"INTEROP_SERVER_PASS")
       return 0u64
     }
@@ -1545,7 +1784,7 @@ fun main(io: Io): U8 {
   var rng = rng0
   val argc = args.len()
   if (argc == 0u64 || bytesEq(args.bytes(0u64), b"unit")) {
-    val fails = runAllUnitTests(out, net, rng)
+    val fails = runAllUnitTests(out, net, clk, rng)
     if (fails != 0u64) {
       err.println(b"Unit tests failed!")
       return 1u8
@@ -1555,7 +1794,7 @@ fun main(io: Io): U8 {
 
   val mode = args.bytes(0u64)
   if (bytesEq(mode, b"interop-quic-loopback")) {
-    val rc = quicLoopback(net, rng, true)
+    val rc = quicLoopback(net, clk, rng, true)
     if (rc != 0u8) {
       var msg = Bytes()
       msg.append(b"QUIC_LOOPBACK_FAIL stage=")

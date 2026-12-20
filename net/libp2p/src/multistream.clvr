@@ -126,17 +126,18 @@ private fun msEncodeProtoAt(st: &MultistreamState, idx: U64, out: &mut Bytes, of
 }
 
 private fun msEncodeLsReply(st: &MultistreamState, out: &mut Bytes, off: U64): U64 {
-  // multistream-select 1.0.0 ls reply: <uvarint(bodyLen)><uvarint(count)><msg_0>...<msg_{n-1}>
+  // multistream-select 1.0.0 ls reply: <uvarint(bodyLen)><msg_0>...<msg_{n-1}><LF>
   var body: Array<U8, 1280> = [0u8; 1280]
-  var bp = uvarintEncode(body, 0u64, st.protoCount)
-  if (lpIsErr(bp)) { return bp }
+  var bp = 0u64
   for (i in 0u64 until st.protoCount) {
     if (i < MS_MAX_PROTOS) {
       bp = msEncodeProtoAt(st, i, body, bp)
       if (lpIsErr(bp)) { return bp }
     }
   }
-  if (bp > 1280u64) { return lpErr(LP_E_LIMIT, bp) }
+  if (bp >= 1280u64) { return lpErr(LP_E_LIMIT, bp) }
+  body[bp] = 10u8
+  bp = bp + 1u64
   lpFrameEncode(out, off, body.sub(0u64, bp), 1280u64)
 }
 
@@ -161,6 +162,12 @@ fun msStart(st: &mut MultistreamState, out: &mut Bytes, off: U64): U64 {
   p
 }
 
+// Only commit complete messages, even if a dialer writes two frames for one header.
+private fun msWriteFailure(rc: U64, start: U64, cursor: U64, written: U64): (U64, U64) {
+  if (lpErrCode(rc) == LP_E_SPACE && cursor > start) { return (cursor, written) }
+  (rc, written)
+}
+
 // Feed incoming peer bytes `src[off..]`, writing any outgoing response bytes to `out[outOff..]`.
 // Returns `(nextSrcOff_or_err, nextOutOff)`.
 // Stops immediately once `MS_ST_DONE` is reached so trailing upper-protocol bytes stay unread!
@@ -171,6 +178,7 @@ fun msFeed(st: &mut MultistreamState, src: &Bytes, off: U64, out: &mut Bytes, ou
   var op = outOff
   var cur = st
   while (sp < src.len && cur.state != MS_ST_DONE && cur.state != MS_ST_FAILED) decreases (src.len - sp) {
+    val committed = op
     val (moff, mlen, nextSp) = msDecodeMsg(src, sp)
     if (lpIsErr(moff)) {
       if (lpErrCode(moff) == LP_E_AGAIN) {
@@ -202,7 +210,7 @@ fun msFeed(st: &mut MultistreamState, src: &Bytes, off: U64, out: &mut Bytes, ou
       var hSent = cur.headerSent
       if (!hSent) {
         val op2 = msEncodeMsg(out, op, MS_HDR_PROTO)
-        if (lpIsErr(op2)) { st = cur; return (op2, op) }
+        if (lpIsErr(op2)) { st = cur; return msWriteFailure(op2, off, sp, committed) }
         op = op2
         hSent = true
       }
@@ -213,7 +221,7 @@ fun msFeed(st: &mut MultistreamState, src: &Bytes, off: U64, out: &mut Bytes, ou
           return (lpErr(LP_E_NA, sp), op)
         }
         val op2 = msEncodeProtoAt(cur, 0u64, out, op)
-        if (lpIsErr(op2)) { st = cur; return (op2, op) }
+        if (lpIsErr(op2)) { st = cur; return msWriteFailure(op2, off, sp, committed) }
         op = op2
       }
       cur = MultistreamState(
@@ -250,7 +258,7 @@ fun msFeed(st: &mut MultistreamState, src: &Bytes, off: U64, out: &mut Bytes, ou
           return (lpErr(LP_E_NA, sp), op)
         }
         val op2 = msEncodeProtoAt(cur, nextIdx, out, op)
-        if (lpIsErr(op2)) { st = cur; return (op2, op) }
+        if (lpIsErr(op2)) { st = cur; return msWriteFailure(op2, off, sp, committed) }
         op = op2
         cur = MultistreamState(
           cur.role, cur.optimistic, MS_ST_NEGOTIATING, cur.headerSent, cur.headerRecvd,
@@ -280,7 +288,7 @@ fun msFeed(st: &mut MultistreamState, src: &Bytes, off: U64, out: &mut Bytes, ou
       }
       if (msBytesEq(src, moff, mlen, MS_LS_PROTO, 0u64, 2u64)) {
         val op2 = msEncodeLsReply(cur, out, op)
-        if (lpIsErr(op2)) { st = cur; return (op2, op) }
+        if (lpIsErr(op2)) { st = cur; return msWriteFailure(op2, off, sp, committed) }
         op = op2
         cur = MultistreamState(
           cur.role, cur.optimistic, MS_ST_NEGOTIATING, cur.headerSent, cur.headerRecvd,
@@ -299,7 +307,7 @@ fun msFeed(st: &mut MultistreamState, src: &Bytes, off: U64, out: &mut Bytes, ou
         }
         if (found != 0xFFFF_FFFFu64) {
           val op2 = msEncodeProtoAt(cur, found, out, op)
-          if (lpIsErr(op2)) { st = cur; return (op2, op) }
+          if (lpIsErr(op2)) { st = cur; return msWriteFailure(op2, off, sp, committed) }
           op = op2
           cur = MultistreamState(
             cur.role, cur.optimistic, MS_ST_DONE, cur.headerSent, cur.headerRecvd,
@@ -310,7 +318,7 @@ fun msFeed(st: &mut MultistreamState, src: &Bytes, off: U64, out: &mut Bytes, ou
         } else {
           // multistream-select 1.0.0 rejects with "na\n"
           val op2 = msEncodeMsg(out, op, MS_NA_PROTO)
-          if (lpIsErr(op2)) { st = cur; return (op2, op) }
+          if (lpIsErr(op2)) { st = cur; return msWriteFailure(op2, off, sp, committed) }
           op = op2
           cur = MultistreamState(
             cur.role, cur.optimistic, MS_ST_NEGOTIATING, cur.headerSent, cur.headerRecvd,
