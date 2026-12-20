@@ -1,0 +1,184 @@
+package auth
+
+// Public C & WebAssembly ABI for clever-auth:
+//   - RFC 8949 Deterministic & CTAP2 Canonical CBOR validator, encoder & map navigator
+//   - RFC 4648 §5 strict canonical Base64url encoder & decoder
+//   - Hardware SHA-256 & constant-time Secret<..> HMAC-SHA256
+//   - RFC 9052 COSE_Key & COSE_Sign1 verifier (ES256 & EdDSA)
+//   - RFC 7515/7519 strict JWT/JWS verifier (HS256 constant-time, ES256, EdDSA)
+//   - WebAuthn / FIDO2 AuthenticatorData parser & Assertion verifier
+//
+// Every export is `@noabort(strict)`: 0 trap sites on C & Wasm, 0 `unsafe`,
+// 0 recursion, and 0 heap allocations.
+
+// ---- Error inspection ----
+
+@noabort(strict)
+export fun clever_auth_is_error(r: U64): Bool = isError(r)
+
+@noabort(strict)
+export fun clever_auth_error_code(r: U64): U64 = errCode(r)
+
+// ---- Strict Deterministic / CTAP2 Canonical CBOR ----
+
+@noabort(strict)
+export fun clever_auth_cbor_validate(buf: &Bytes, flags: U64): U64 =
+  cborValidate(buf, flags)
+
+@noabort(strict)
+export fun clever_auth_cbor_encode_head(out: &mut Bytes, off: U64, mt: U8, v: U64): U64 =
+  cborEncodeHead(out, off, mt, v)
+
+@noabort(strict)
+export fun clever_auth_cbor_encode_uint(out: &mut Bytes, off: U64, v: U64): U64 =
+  cborEncodeHead(out, off, CBOR_MT_UINT, v)
+
+@noabort(strict)
+export fun clever_auth_cbor_encode_nint(out: &mut Bytes, off: U64, mag: U64): U64 =
+  cborEncodeHead(out, off, CBOR_MT_NINT, mag)
+
+@noabort(strict)
+export fun clever_auth_cbor_map_find_int(
+  buf: &Bytes,
+  isNeg: Bool,
+  mag: U64,
+  flags: U64,
+  out: &mut Slice<U64>
+): U64 = cborMapFindInt(buf, 0u64, buf.len, isNeg, mag, flags, out)
+
+@noabort(strict)
+export fun clever_auth_cbor_map_find_text(
+  buf: &Bytes,
+  key: &Bytes,
+  flags: U64,
+  out: &mut Slice<U64>
+): U64 = cborMapFindText(buf, 0u64, buf.len, key, flags, out)
+
+// ---- Strict Canonical Base64url ----
+
+@noabort(strict)
+export fun clever_auth_b64url_encode(src: &Bytes, out: &mut Bytes): U64 =
+  b64urlEncodeRange(src, 0u64, src.len, out)
+
+@noabort(strict)
+export fun clever_auth_b64url_decode(src: &Bytes, out: &mut Bytes): U64 =
+  b64urlDecodeRange(src, 0u64, src.len, out)
+
+// ---- SHA-256 & Constant-Time Secret<..> HMAC-SHA256 ----
+
+@noabort(strict)
+export fun clever_auth_sha256(out: &mut Array<U8, 32>, msg: &Bytes) {
+  sha256One(out, msg)
+}
+
+@noabort(strict)
+export fun clever_auth_hmac_sha256_compute(
+  out: &mut Array<Secret<U8>, 32>,
+  key: &Slice<Secret<U8>>,
+  msg: &Bytes
+) {
+  hmacSha256(out, key, msg)
+}
+
+@noabort(strict)
+export fun clever_auth_hmac_sha256_verify(
+  key: &Slice<Secret<U8>>,
+  msg: &Bytes,
+  tag: &Array<U8, 32>
+): Bool = hmacSha256Verify(key, msg, tag)
+
+// ---- COSE_Key & COSE_Sign1 (RFC 9052) ----
+
+// Parse & validate a COSE_Key; writes (kty, alg) to info[0..2) and key bytes to pubOut[0..65).
+@noabort(strict)
+export fun clever_auth_cose_parse_key(
+  coseKey: &Bytes,
+  cborFlags: U64,
+  pubOut: &mut Array<U8, 65>,
+  info: &mut Slice<U64>
+): U64 {
+  if (info.len < 2u64) { return err(E_CAPACITY) }
+  val k = coseParseKeyRange(coseKey, 0u64, coseKey.len, cborFlags)
+  if (k.errCode != E_OK) { return err(k.errCode) }
+  for (i in 0u64 until 65u64) { pubOut[i] = k.pub[i] }
+  setU64(info, 0u64, k.kty)
+  setU64(info, 1u64, k.alg)
+  E_OK
+}
+
+@noabort(strict)
+export fun clever_auth_cose_sign1_verify(
+  msg: &Bytes,
+  coseKey: &Bytes,
+  externalAad: &Bytes,
+  detachedPayload: &Bytes,
+  flags: U64,
+  out: &mut Slice<U64>
+): U64 = coseSign1Verify(msg, coseKey, externalAad, detachedPayload, flags, out)
+
+// ---- Strict JWT / JWS (RFC 7515 / RFC 7519) ----
+
+@noabort(strict)
+export fun clever_auth_jwt_verify_hs256(
+  token: &Bytes,
+  secretKey: &Slice<Secret<U8>>,
+  nowSec: U64,
+  leewaySec: U64,
+  expectedIss: &Bytes,
+  expectedAud: &Bytes,
+  flags: U64,
+  payloadOut: &mut Bytes,
+  claimsOut: &mut Slice<U64>
+): U64 = jwtVerifyHs256(token, secretKey, nowSec, leewaySec, expectedIss, expectedAud, flags, payloadOut, claimsOut)
+
+@noabort(strict)
+export fun clever_auth_jwt_verify_es256(
+  token: &Bytes,
+  pubKey: &Array<U8, 65>,
+  nowSec: U64,
+  leewaySec: U64,
+  expectedIss: &Bytes,
+  expectedAud: &Bytes,
+  flags: U64,
+  payloadOut: &mut Bytes,
+  claimsOut: &mut Slice<U64>
+): U64 = jwtVerifyEs256(token, pubKey, nowSec, leewaySec, expectedIss, expectedAud, flags, payloadOut, claimsOut)
+
+@noabort(strict)
+export fun clever_auth_jwt_verify_eddsa(
+  token: &Bytes,
+  pubKey: &Array<U8, 32>,
+  nowSec: U64,
+  leewaySec: U64,
+  expectedIss: &Bytes,
+  expectedAud: &Bytes,
+  flags: U64,
+  payloadOut: &mut Bytes,
+  claimsOut: &mut Slice<U64>
+): U64 = jwtVerifyEddsa(token, pubKey, nowSec, leewaySec, expectedIss, expectedAud, flags, payloadOut, claimsOut)
+
+// ---- WebAuthn / FIDO2 AuthenticatorData & Assertion Verifier ----
+
+@noabort(strict)
+export fun clever_auth_webauthn_parse_authdata(
+  authData: &Bytes,
+  policyFlags: U64,
+  out: &mut Slice<U64>
+): U64 = webauthnParseAuthData(authData, policyFlags, out)
+
+@noabort(strict)
+export fun clever_auth_webauthn_verify_assertion(
+  authData: &Bytes,
+  clientDataJson: &Bytes,
+  signature: &Bytes,
+  coseKey: &Bytes,
+  rpId: &Bytes,
+  expectedChallenge: &Bytes,
+  expectedOrigin: &Bytes,
+  storedSignCount: U32,
+  policyFlags: U64,
+  out: &mut Slice<U64>
+): U64 = webauthnVerifyAssertion(
+  authData, clientDataJson, signature, coseKey, rpId,
+  expectedChallenge, expectedOrigin, storedSignCount, policyFlags, out
+)

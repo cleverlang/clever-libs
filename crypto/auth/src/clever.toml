@@ -1,0 +1,5 @@
+[package]
+name = "auth"
+[deps]
+# cleverlang lib/crypto, content-addressed in vendor/store (tools/clever.sh sets CLEVER_CACHE)
+crypto = { hash = "sha256:02b64653e108619a08d5c542edc2bb6efffe326ac8e030dffb05468bb3736205" }

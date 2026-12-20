@@ -1,0 +1,151 @@
+package auth
+
+// Shared error codes, bit-packed result helpers, zero-trap byte accessors, and strict RFC 3629 UTF-8 validation.
+
+const ERR_BIT: U64 = 0x8000_0000_0000_0000u64
+
+const E_OK: U64              = 0u64
+const E_TRUNCATED: U64       = 1u64
+const E_TRAILING: U64        = 2u64
+const E_INDEFINITE: U64      = 3u64
+const E_NON_CANONICAL: U64   = 4u64
+const E_UNSORTED_KEYS: U64   = 5u64
+const E_DUPLICATE_KEY: U64   = 6u64
+const E_DEPTH: U64           = 7u64
+const E_CAPACITY: U64        = 8u64
+const E_BAD_TYPE: U64        = 9u64
+const E_BAD_UTF8: U64        = 10u64
+const E_BAD_BASE64: U64      = 11u64
+const E_BAD_JSON: U64        = 12u64
+const E_BAD_HEADER: U64      = 13u64
+const E_ALG_NONE: U64        = 14u64
+const E_ALG_MISMATCH: U64    = 15u64
+const E_KEY_MISMATCH: U64    = 16u64
+const E_BAD_SIG: U64         = 17u64
+const E_EXPIRED: U64         = 18u64
+const E_NOT_YET_VALID: U64   = 19u64
+const E_BAD_ISS: U64         = 20u64
+const E_BAD_AUD: U64         = 21u64
+const E_BAD_CRIT: U64        = 22u64
+const E_BAD_RP_ID: U64       = 23u64
+const E_BAD_FLAGS: U64       = 24u64
+const E_SIGN_COUNT: U64      = 25u64
+const E_BAD_CHALLENGE: U64   = 26u64
+const E_BAD_ORIGIN: U64      = 27u64
+const E_BAD_AUTH_TYPE: U64   = 28u64
+const E_BAD_KEY: U64         = 29u64
+const E_UNSUPPORTED: U64     = 30u64
+const E_BAD_IAT: U64         = 31u64
+
+inline fun err(code: U64): U64 = ERR_BIT | (code & 0xFFu64)
+
+inline fun isError(r: U64): Bool = (r & ERR_BIT) != 0u64
+
+inline fun errCode(r: U64): U64 = if ((r & ERR_BIT) != 0u64) { r & 0xFFu64 } else { 0u64 }
+
+// ---- Zero-trap checked slice/byte helpers ----
+
+inline fun at(b: &Bytes, i: U64): U8 = if (i < b.len) { b[i] } else { 0u8 }
+
+inline fun setU8(b: &mut Bytes, i: U64, v: U8) {
+  if (i < b.len) { b[i] = v }
+}
+
+inline fun setU64(s: &mut Slice<U64>, i: U64, v: U64) {
+  if (i < s.len) { s[i] = v }
+}
+
+inline fun getU64(s: &Slice<U64>, i: U64): U64 = if (i < s.len) { s[i] } else { 0u64 }
+
+inline fun ld16Be(b: &Bytes, i: U64): U64 =
+  (at(b, i).toU64() << 8) | at(b, i +% 1u64).toU64()
+
+inline fun ld32Be(b: &Bytes, i: U64): U64 =
+  (at(b, i).toU64() << 24) |
+  (at(b, i +% 1u64).toU64() << 16) |
+  (at(b, i +% 2u64).toU64() << 8) |
+  at(b, i +% 3u64).toU64()
+
+inline fun ld64Be(b: &Bytes, i: U64): U64 =
+  (ld32Be(b, i) << 32) | ld32Be(b, i +% 4u64)
+
+inline fun st16Be(b: &mut Bytes, i: U64, v: U64) {
+  setU8(b, i, ((v >> 8) & 0xFFu64).truncU8())
+  setU8(b, i +% 1u64, (v & 0xFFu64).truncU8())
+}
+
+inline fun st32Be(b: &mut Bytes, i: U64, v: U64) {
+  setU8(b, i, ((v >> 24) & 0xFFu64).truncU8())
+  setU8(b, i +% 1u64, ((v >> 16) & 0xFFu64).truncU8())
+  setU8(b, i +% 2u64, ((v >> 8) & 0xFFu64).truncU8())
+  setU8(b, i +% 3u64, (v & 0xFFu64).truncU8())
+}
+
+inline fun st64Be(b: &mut Bytes, i: U64, v: U64) {
+  st32Be(b, i, v >> 32)
+  st32Be(b, i +% 4u64, v & 0xFFFF_FFFFu64)
+}
+
+fun bytesEqRange(a: &Bytes, aOff: U64, b: &Bytes, bOff: U64, n: U64): Bool {
+  if (aOff > a.len || n > a.len - aOff || bOff > b.len || n > b.len - bOff) { return false }
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    if (at(a, aOff +% i) != at(b, bOff +% i)) { return false }
+    i = i + 1u64
+  }
+  true
+}
+
+// Lexicographic byte comparison of a[aOff..aOff+aLen) vs b[bOff..bOff+bLen).
+// Returns 0 if equal, 1 if a < b, 2 if a > b.
+fun bytesLexCmp(a: &Bytes, aOff: U64, aLen: U64, b: &Bytes, bOff: U64, bLen: U64): U64 {
+  val common = if (aLen < bLen) { aLen } else { bLen }
+  var i = 0u64
+  while (i < common) decreases (common - i) {
+    val ba = at(a, aOff +% i)
+    val bb = at(b, bOff +% i)
+    if (ba < bb) { return 1u64 }
+    if (ba > bb) { return 2u64 }
+    i = i + 1u64
+  }
+  if (aLen < bLen) { 1u64 } else if (aLen > bLen) { 2u64 } else { 0u64 }
+}
+
+// ---- Strict RFC 3629 UTF-8 validation (no overlongs, no surrogates, <= U+10FFFF) ----
+
+fun utf8ValidRange(b: &Bytes, off: U64, len: U64): Bool {
+  if (off > b.len || len > b.len - off) { return false }
+  val end = off +% len
+  var p = off
+  while (p < end) decreases (end - p) {
+    val c0 = at(b, p)
+    if (c0 < 0x80u8) {
+      p = p + 1u64
+    } else if (c0 >= 0xC2u8 && c0 <= 0xDFu8) {
+      if (end - p < 2u64) { return false }
+      val c1 = at(b, p +% 1u64)
+      if ((c1 & 0xC0u8) != 0x80u8) { return false }
+      p = p + 2u64
+    } else if (c0 >= 0xE0u8 && c0 <= 0xEFu8) {
+      if (end - p < 3u64) { return false }
+      val c1 = at(b, p +% 1u64)
+      val c2 = at(b, p +% 2u64)
+      if ((c1 & 0xC0u8) != 0x80u8 || (c2 & 0xC0u8) != 0x80u8) { return false }
+      if (c0 == 0xE0u8 && c1 < 0xA0u8) { return false }      // overlong
+      if (c0 == 0xEDu8 && c1 >= 0xA0u8) { return false }     // UTF-16 surrogates U+D800..U+DFFF
+      p = p + 3u64
+    } else if (c0 >= 0xF0u8 && c0 <= 0xF4u8) {
+      if (end - p < 4u64) { return false }
+      val c1 = at(b, p +% 1u64)
+      val c2 = at(b, p +% 2u64)
+      val c3 = at(b, p +% 3u64)
+      if ((c1 & 0xC0u8) != 0x80u8 || (c2 & 0xC0u8) != 0x80u8 || (c3 & 0xC0u8) != 0x80u8) { return false }
+      if (c0 == 0xF0u8 && c1 < 0x90u8) { return false }      // overlong
+      if (c0 == 0xF4u8 && c1 > 0x8Fu8) { return false }      // > U+10FFFF
+      p = p + 4u64
+    } else {
+      return false
+    }
+  }
+  true
+}

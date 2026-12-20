@@ -1,0 +1,417 @@
+package auth
+
+// COSE_Key & COSE_Sign1 (RFC 9052 / RFC 9053) verifier:
+// - Supports ES256 (ECDSA P-256 + SHA-256, alg = -7) and EdDSA (Ed25519, alg = -8)
+// - Strict deterministic CBOR validation of COSE_Key, COSE_Sign1, protected & unprotected maps
+// - Rejects duplicate keys, algorithm/key confusion, unprotected alg/crit, unknown crit labels
+// - Zero-allocation streaming Sig_structure assembly for both ES256 (SHA-256) and EdDSA (SHA-512)
+// - Zero trap sites on C and Wasm.
+
+// COSE algorithm identifiers (represented as internal enum to avoid signed/unsigned confusion)
+const COSE_ALG_NONE: U64  = 0u64
+const COSE_ALG_ES256: U64 = 1u64  // RFC 9053: -7 (CBOR nint arg 6)
+const COSE_ALG_EDDSA: U64 = 2u64  // RFC 9053: -8 (CBOR nint arg 7)
+
+// COSE key types
+const COSE_KTY_NONE: U64 = 0u64
+const COSE_KTY_OKP: U64  = 1u64   // Ed25519 (crv = 6)
+const COSE_KTY_EC2: U64  = 2u64   // P-256 (crv = 1)
+
+// COSE verification flags
+const COSE_F_DEFAULT: U64     = 0u64
+const COSE_F_REQUIRE_TAG: U64 = 1u64  // Require CBOR Tag 18 (COSE_Sign1_Tagged)
+const COSE_F_CTAP2_KEY: U64   = 2u64  // Enforce CTAP2 canonical CBOR key ordering on COSE_Key
+const COSE_F_DETACHED: U64    = 4u64  // Payload in COSE_Sign1 is CBOR null; verify detachedPayload
+
+// Pure algorithm/key-type confinement predicate (proved in src/laws.clvr & AuthProofs)
+inline fun coseAlgMatchesKey(alg: U64, kty: U64): Bool =
+  (alg == COSE_ALG_ES256 && kty == COSE_KTY_EC2) ||
+  (alg == COSE_ALG_EDDSA && kty == COSE_KTY_OKP)
+
+// Map CBOR integer (isNeg, mag) to internal COSE_ALG_*
+inline fun coseDecodeAlg(isNeg: Bool, mag: U64): U64 =
+  if (isNeg && mag == 6u64) { COSE_ALG_ES256 }      // -1 - 6 = -7
+  else if (isNeg && mag == 7u64) { COSE_ALG_EDDSA } // -1 - 7 = -8
+  else { COSE_ALG_NONE }
+
+// Parsed COSE public key (zero-copy offsets or fixed arrays).
+// For EC2 P-256: pub[0] = 0x04, pub[1..33] = x, pub[33..65] = y.
+// For OKP Ed25519: pub[0..32] = x.
+data CosePubKey(val kty: U64, val alg: U64, val pub: Array<U8, 65>, val errCode: U64)
+
+private fun badCoseKey(code: U64): CosePubKey {
+  val z: Array<U8, 65> = [0u8; 65]
+  CosePubKey(COSE_KTY_NONE, COSE_ALG_NONE, z, code)
+}
+
+// Parse a strict canonical COSE_Key CBOR map at buf[start..end).
+// Validates key structure, curve point canonical on-curve check, and alg/kty/crv consistency.
+fun coseParseKeyRange(buf: &Bytes, start: U64, end: U64, cborFlags: U64): CosePubKey {
+  if (start >= end || end > buf.len) { return badCoseKey(E_TRUNCATED) }
+  val validEnd = cborValidateItem(buf, start, end, cborFlags)
+  if (isError(validEnd)) { return badCoseKey(errCode(validEnd)) }
+  if (validEnd != end) { return badCoseKey(E_TRAILING) }
+
+  val mh = cborReadHead(buf, start, end)
+  if (mh.errCode != E_OK || mh.mt != CBOR_MT_MAP) { return badCoseKey(E_BAD_TYPE) }
+
+  var hasKty = false
+  var kty = 0u64
+  var hasAlg = false
+  var alg = COSE_ALG_NONE
+  var hasCrv = false
+  var crv = 0u64
+  var hasX = false
+  var xOff = 0u64
+  var hasY = false
+  var yOff = 0u64
+
+  val nPairs = mh.arg
+  var p = mh.next
+  var i = 0u64
+  while (i < nPairs) decreases (nPairs - i) {
+    val kh = cborReadInt(buf, p, end)
+    val keyEnd = cborSkip(buf, p, end, cborFlags)
+    if (isError(keyEnd)) { return badCoseKey(errCode(keyEnd)) }
+    val valStart = keyEnd
+    val valEnd = cborSkip(buf, valStart, end, cborFlags)
+    if (isError(valEnd)) { return badCoseKey(errCode(valEnd)) }
+
+    if (kh.ok) {
+      if (!kh.isNeg && kh.mag == 1u64) {
+        // label 1: kty
+        val vh = cborReadInt(buf, valStart, valEnd)
+        if (!vh.ok || vh.isNeg) { return badCoseKey(E_BAD_KEY) }
+        hasKty = true
+        kty = vh.mag
+      } else if (!kh.isNeg && kh.mag == 3u64) {
+        // label 3: alg
+        val vh = cborReadInt(buf, valStart, valEnd)
+        if (!vh.ok) { return badCoseKey(E_BAD_KEY) }
+        val a = coseDecodeAlg(vh.isNeg, vh.mag)
+        if (a == COSE_ALG_NONE) { return badCoseKey(E_UNSUPPORTED) }
+        hasAlg = true
+        alg = a
+      } else if (kh.isNeg && kh.mag == 0u64) {
+        // label -1: crv
+        val vh = cborReadInt(buf, valStart, valEnd)
+        if (!vh.ok || vh.isNeg) { return badCoseKey(E_BAD_KEY) }
+        hasCrv = true
+        crv = vh.mag
+      } else if (kh.isNeg && kh.mag == 1u64) {
+        // label -2: x coordinate (32-byte bstr)
+        val sp = cborReadBytes(buf, valStart, valEnd)
+        if (!sp.ok || sp.len != 32u64) { return badCoseKey(E_BAD_KEY) }
+        hasX = true
+        xOff = sp.off
+      } else if (kh.isNeg && kh.mag == 2u64) {
+        // label -3: y coordinate (32-byte bstr, EC2 only)
+        val sp = cborReadBytes(buf, valStart, valEnd)
+        if (!sp.ok || sp.len != 32u64) { return badCoseKey(E_BAD_KEY) }
+        hasY = true
+        yOff = sp.off
+      } else if (kh.isNeg && kh.mag == 3u64) {
+        // label -4: private key d MUST NOT be passed to public-key verifier
+        return badCoseKey(E_BAD_KEY)
+      }
+    }
+    p = valEnd
+    i = i + 1u64
+  }
+
+  if (!hasKty || !hasCrv || !hasX) { return badCoseKey(E_BAD_KEY) }
+
+  var pub: Array<U8, 65> = [0u8; 65]
+  if (kty == COSE_KTY_EC2) {
+    // EC2 P-256: crv == 1, requires y (32 B), optional alg must be ES256 (-7)
+    if (crv != 1u64 || !hasY) { return badCoseKey(E_BAD_KEY) }
+    if (hasAlg && alg != COSE_ALG_ES256) { return badCoseKey(E_KEY_MISMATCH) }
+    pub[0] = 4u8
+    for (j in 0u64 until 32u64) {
+      pub[1u64 +% j] = at(buf, xOff +% j)
+      pub[33u64 +% j] = at(buf, yOff +% j)
+    }
+    if (!p256PointOk(pub)) { return badCoseKey(E_BAD_KEY) }
+    return CosePubKey(COSE_KTY_EC2, COSE_ALG_ES256, pub, E_OK)
+  } else if (kty == COSE_KTY_OKP) {
+    // OKP Ed25519: crv == 6, MUST NOT have y, optional alg must be EdDSA (-8)
+    if (crv != 6u64 || hasY) { return badCoseKey(E_BAD_KEY) }
+    if (hasAlg && alg != COSE_ALG_EDDSA) { return badCoseKey(E_KEY_MISMATCH) }
+    var pk32: Array<U8, 32> = [0u8; 32]
+    for (j in 0u64 until 32u64) {
+      val b = at(buf, xOff +% j)
+      pub[j] = b
+      pk32[j] = b
+    }
+    if (!ed25519PointOk(pk32)) { return badCoseKey(E_BAD_KEY) }
+    return CosePubKey(COSE_KTY_OKP, COSE_ALG_EDDSA, pub, E_OK)
+  }
+  badCoseKey(E_UNSUPPORTED)
+}
+
+// Parse and strictly validate a COSE_Sign1 protected header map.
+// Returns (alg, errCode). Requires label 1 (alg) to be present and valid (-7 or -8),
+// and enforces RFC 9052 §3.1 critical header (label 2) rules.
+private data CoseProtRes(val alg: U64, val errCode: U64)
+
+private fun coseParseProtected(buf: &Bytes, off: U64, len: U64): CoseProtRes {
+  if (len == 0u64) { return CoseProtRes(COSE_ALG_NONE, E_BAD_HEADER) }
+  if (off > buf.len || len > buf.len - off) { return CoseProtRes(COSE_ALG_NONE, E_TRUNCATED) }
+  val end = off +% len
+  val validEnd = cborValidateItem(buf, off, end, CBOR_F_RFC8949_DET)
+  if (isError(validEnd)) { return CoseProtRes(COSE_ALG_NONE, errCode(validEnd)) }
+  if (validEnd != end) { return CoseProtRes(COSE_ALG_NONE, E_TRAILING) }
+
+  val mh = cborReadHead(buf, off, end)
+  if (mh.errCode != E_OK || mh.mt != CBOR_MT_MAP) { return CoseProtRes(COSE_ALG_NONE, E_BAD_HEADER) }
+
+  var alg = COSE_ALG_NONE
+  var hasCrit = false
+  var critStart = 0u64
+  var critEnd = 0u64
+  var hasContentType = false
+  var hasKid = false
+
+  val nPairs = mh.arg
+  var p = mh.next
+  var i = 0u64
+  while (i < nPairs) decreases (nPairs - i) {
+    val kh = cborReadInt(buf, p, end)
+    val keyEnd = cborSkip(buf, p, end, CBOR_F_RFC8949_DET)
+    if (isError(keyEnd)) { return CoseProtRes(COSE_ALG_NONE, errCode(keyEnd)) }
+    val valStart = keyEnd
+    val valEnd = cborSkip(buf, valStart, end, CBOR_F_RFC8949_DET)
+    if (isError(valEnd)) { return CoseProtRes(COSE_ALG_NONE, errCode(valEnd)) }
+
+    if (kh.ok && !kh.isNeg) {
+      if (kh.mag == 1u64) {
+        val vh = cborReadInt(buf, valStart, valEnd)
+        if (!vh.ok) { return CoseProtRes(COSE_ALG_NONE, E_BAD_HEADER) }
+        alg = coseDecodeAlg(vh.isNeg, vh.mag)
+        if (alg == COSE_ALG_NONE) { return CoseProtRes(COSE_ALG_NONE, E_UNSUPPORTED) }
+      } else if (kh.mag == 2u64) {
+        hasCrit = true
+        critStart = valStart
+        critEnd = valEnd
+      } else if (kh.mag == 3u64) {
+        hasContentType = true
+      } else if (kh.mag == 4u64) {
+        hasKid = true
+      }
+    }
+    p = valEnd
+    i = i + 1u64
+  }
+
+  if (alg == COSE_ALG_NONE) { return CoseProtRes(COSE_ALG_NONE, E_BAD_HEADER) }
+
+  // Enforce RFC 9052 §3.1: every label in `crit` MUST be understood and present in protected header
+  if (hasCrit) {
+    val ah = cborReadHead(buf, critStart, critEnd)
+    if (ah.errCode != E_OK || ah.mt != CBOR_MT_ARRAY || ah.arg == 0u64) {
+      return CoseProtRes(COSE_ALG_NONE, E_BAD_CRIT)
+    }
+    val nCrit = ah.arg
+    var cp = ah.next
+    var ci = 0u64
+    while (ci < nCrit) decreases (nCrit - ci) {
+      val lh = cborReadInt(buf, cp, critEnd)
+      if (!lh.ok || lh.isNeg) { return CoseProtRes(COSE_ALG_NONE, E_BAD_CRIT) }
+      // Only recognized protected labels (1=alg, 3=content type, 4=kid) may appear in crit
+      if (lh.mag == 1u64) {
+        // alg is guaranteed present
+      } else if (lh.mag == 3u64 && hasContentType) {
+        // ok
+      } else if (lh.mag == 4u64 && hasKid) {
+        // ok
+      } else {
+        return CoseProtRes(COSE_ALG_NONE, E_BAD_CRIT)
+      }
+      cp = lh.next
+      ci = ci + 1u64
+    }
+  }
+
+  CoseProtRes(alg, E_OK)
+}
+
+// Validate unprotected header map: must be strict CBOR map, MUST NOT contain alg (1) or crit (2).
+private fun coseCheckUnprotected(buf: &Bytes, start: U64, end: U64): U64 {
+  val mh = cborReadHead(buf, start, end)
+  if (mh.errCode != E_OK || mh.mt != CBOR_MT_MAP) { return err(E_BAD_HEADER) }
+  val nPairs = mh.arg
+  var p = mh.next
+  var i = 0u64
+  while (i < nPairs) decreases (nPairs - i) {
+    val kh = cborReadInt(buf, p, end)
+    val keyEnd = cborSkip(buf, p, end, CBOR_F_RFC8949_DET)
+    if (isError(keyEnd)) { return keyEnd }
+    val valEnd = cborSkip(buf, keyEnd, end, CBOR_F_RFC8949_DET)
+    if (isError(valEnd)) { return valEnd }
+    if (kh.ok && !kh.isNeg && (kh.mag == 1u64 || kh.mag == 2u64)) {
+      return err(E_BAD_HEADER)
+    }
+    p = valEnd
+    i = i + 1u64
+  }
+  E_OK
+}
+
+// Prefix of COSE_Sign1 Sig_structure: 0x84 (4-elem array) || 0x6a (10-byte tstr) || "Signature1"
+private const SIG_STRUCT_PREFIX: Array<U8, 12> = [
+  0x84u8, 0x6Au8,
+  0x53u8, 0x69u8, 0x67u8, 0x6Eu8, 0x61u8, 0x74u8, 0x75u8, 0x72u8, 0x65u8, 0x31u8
+]
+
+// Verify a COSE_Sign1 message against a strict COSE_Key (coseKey bytes), optional externalAad,
+// and optional detachedPayload (when COSE_F_DETACHED is set).
+// On success writes (alg, payloadOff, payloadLen) to out[0..3) and returns E_OK (0).
+fun coseSign1Verify(
+  msg: &Bytes,
+  coseKey: &Bytes,
+  externalAad: &Bytes,
+  detachedPayload: &Bytes,
+  flags: U64,
+  out: &mut Slice<U64>
+): U64 {
+  if (out.len < 3u64) { return err(E_CAPACITY) }
+
+  // 1. Parse & validate COSE_Key first
+  val keyFlags = if ((flags & COSE_F_CTAP2_KEY) != 0u64) { CBOR_F_CTAP2 } else { CBOR_F_RFC8949_DET }
+  val key = coseParseKeyRange(coseKey, 0u64, coseKey.len, keyFlags)
+  if (key.errCode != E_OK) { return err(key.errCode) }
+
+  // 2. Strictly validate outer COSE_Sign1 CBOR item (no trailing garbage, no duplicate map keys)
+  val v = cborValidate(msg, CBOR_F_RFC8949_DET)
+  if (isError(v)) { return v }
+
+  var pos = 0u64
+  val end = msg.len
+  var h0 = cborReadHead(msg, pos, end)
+  if (h0.errCode != E_OK) { return err(h0.errCode) }
+  if (h0.mt == CBOR_MT_TAG) {
+    if (h0.arg != 18u64) { return err(E_BAD_TYPE) } // Tag 18 = COSE_Sign1
+    pos = h0.next
+    h0 = cborReadHead(msg, pos, end)
+    if (h0.errCode != E_OK) { return err(h0.errCode) }
+  } else {
+    if ((flags & COSE_F_REQUIRE_TAG) != 0u64) { return err(E_BAD_TYPE) }
+  }
+  if (h0.mt != CBOR_MT_ARRAY || h0.arg != 4u64) { return err(E_BAD_TYPE) }
+  pos = h0.next
+
+  // Element 0: protected (bstr)
+  val prot = cborReadBytes(msg, pos, end)
+  if (!prot.ok) { return err(E_BAD_HEADER) }
+  val pr = coseParseProtected(msg, prot.off, prot.len)
+  if (pr.errCode != E_OK) { return err(pr.errCode) }
+  if (!coseAlgMatchesKey(pr.alg, key.kty)) { return err(E_KEY_MISMATCH) }
+  pos = prot.next
+
+  // Element 1: unprotected (map)
+  val unprotEnd = cborSkip(msg, pos, end, CBOR_F_RFC8949_DET)
+  if (isError(unprotEnd)) { return unprotEnd }
+  val uRes = coseCheckUnprotected(msg, pos, unprotEnd)
+  if (isError(uRes)) { return uRes }
+  pos = unprotEnd
+
+  // Element 2: payload (bstr or null for detached)
+  val payH = cborReadHead(msg, pos, end)
+  if (payH.errCode != E_OK) { return err(payH.errCode) }
+  var useDetached = false
+  var payOff = 0u64
+  var payLen = 0u64
+  if (payH.mt == CBOR_MT_SIMPLE && payH.ai == 22u8) {
+    // CBOR null => detached payload
+    if ((flags & COSE_F_DETACHED) == 0u64) { return err(E_BAD_TYPE) }
+    useDetached = true
+    payLen = detachedPayload.len
+    pos = payH.next
+  } else if (payH.mt == CBOR_MT_BYTES) {
+    if ((flags & COSE_F_DETACHED) != 0u64) { return err(E_BAD_TYPE) }
+    val pNext = payH.next
+    if (pNext > end || payH.arg > end - pNext) { return err(E_TRUNCATED) }
+    payOff = pNext
+    payLen = payH.arg
+    pos = pNext +% payH.arg
+  } else {
+    return err(E_BAD_TYPE)
+  }
+
+  // Element 3: signature (64-byte bstr)
+  val sig = cborReadBytes(msg, pos, end)
+  if (!sig.ok || sig.len != 64u64 || sig.next != end) { return err(E_BAD_SIG) }
+
+  // 3. Encode bstr headers for Sig_structure pieces
+  val protOff = prot.off
+  val protLen = prot.len
+  var protHead: Array<U8, 9> = [0u8; 9]
+  val protHeadLen = cborEncodeHead(protHead, 0u64, CBOR_MT_BYTES, protLen)
+  var aadHead: Array<U8, 9> = [0u8; 9]
+  val aadHeadLen = cborEncodeHead(aadHead, 0u64, CBOR_MT_BYTES, externalAad.len)
+  var payHead: Array<U8, 9> = [0u8; 9]
+  val payHeadLen = cborEncodeHead(payHead, 0u64, CBOR_MT_BYTES, payLen)
+  if (isError(protHeadLen) || isError(aadHeadLen) || isError(payHeadLen)) { return err(E_CAPACITY) }
+
+  // 4. Stream Sig_structure into algorithm-specific verifier (zero heap alloc!)
+  if (pr.alg == COSE_ALG_ES256) {
+    var ctx: Array<U8, 104> = [0u8; 104]
+    sha256Init(ctx)
+    sha256Update(ctx, SIG_STRUCT_PREFIX)
+    if (protHeadLen <= 9u64) { sha256Update(ctx, protHead.sub(0u64, protHeadLen)) }
+    if (protOff <= msg.len && protLen <= msg.len - protOff) {
+      sha256Update(ctx, msg.sub(protOff, protLen))
+    }
+    if (aadHeadLen <= 9u64) { sha256Update(ctx, aadHead.sub(0u64, aadHeadLen)) }
+    sha256Update(ctx, externalAad)
+    if (payHeadLen <= 9u64) { sha256Update(ctx, payHead.sub(0u64, payHeadLen)) }
+    if (useDetached) {
+      sha256Update(ctx, detachedPayload)
+    } else if (payOff <= msg.len && payLen <= msg.len - payOff) {
+      sha256Update(ctx, msg.sub(payOff, payLen))
+    }
+    var digest: Array<U8, 32> = [0u8; 32]
+    sha256Final(ctx, digest)
+
+    var r: Array<U8, 32> = [0u8; 32]
+    var s: Array<U8, 32> = [0u8; 32]
+    for (j in 0u64 until 32u64) {
+      r[j] = at(msg, sig.off +% j)
+      s[j] = at(msg, sig.off +% 32u64 +% j)
+    }
+    var pub65 = key.pub
+    if (!p256Verify(pub65, digest, r, s)) { return err(E_BAD_SIG) }
+  } else {
+    // COSE_ALG_EDDSA: Ed25519 challenge hash h = SHA-512(sig[0..32] || pk || Sig_structure)
+    var pk32: Array<U8, 32> = [0u8; 32]
+    var sig64: Array<U8, 64> = [0u8; 64]
+    for (j in 0u64 until 32u64) { pk32[j] = key.pub[j] }
+    for (j in 0u64 until 64u64) { sig64[j] = at(msg, sig.off +% j) }
+
+    var ctx512: Array<U8, 200> = [0u8; 200]
+    sha512Init(ctx512)
+    sha512Update(ctx512, sig64.sub(0u64, 32u64))
+    sha512Update(ctx512, pk32)
+    sha512Update(ctx512, SIG_STRUCT_PREFIX)
+    if (protHeadLen <= 9u64) { sha512Update(ctx512, protHead.sub(0u64, protHeadLen)) }
+    if (protOff <= msg.len && protLen <= msg.len - protOff) {
+      sha512Update(ctx512, msg.sub(protOff, protLen))
+    }
+    if (aadHeadLen <= 9u64) { sha512Update(ctx512, aadHead.sub(0u64, aadHeadLen)) }
+    sha512Update(ctx512, externalAad)
+    if (payHeadLen <= 9u64) { sha512Update(ctx512, payHead.sub(0u64, payHeadLen)) }
+    if (useDetached) {
+      sha512Update(ctx512, detachedPayload)
+    } else if (payOff <= msg.len && payLen <= msg.len - payOff) {
+      sha512Update(ctx512, msg.sub(payOff, payLen))
+    }
+    var digest512: Array<U8, 64> = [0u8; 64]
+    sha512Final(ctx512, digest512)
+    if (!ed25519VerifyDigest(pk32, sig64, digest512)) { return err(E_BAD_SIG) }
+  }
+
+  setU64(out, 0u64, pr.alg)
+  setU64(out, 1u64, payOff)
+  setU64(out, 2u64, payLen)
+  E_OK
+}

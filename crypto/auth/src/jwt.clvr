@@ -1,0 +1,392 @@
+package auth
+
+// Strict JWS / JWT (RFC 7515 / RFC 7519) verifier:
+// - Strict canonical unpadded Base64url (rejects '=' padding and non-zero trailing bits)
+// - Strict RFC 8259 JSON with semantic duplicate-key rejection in header & payload
+// - Explicitly rejects alg="none" (all case variants) and algorithm/key confusion
+// - Supports HS256 (constant-time Secret<..> HMAC-SHA256), ES256 (P-256), and EdDSA (Ed25519)
+// - Enforces `crit` (RFC 7515 §4.1.11) and registered claims `exp`, `nbf`, `iat`, `iss`, `aud`
+// - Zero heap allocation, zero trap sites on C and Wasm.
+
+const JWT_ALG_NONE: U64  = 0u64
+const JWT_ALG_HS256: U64 = 1u64
+const JWT_ALG_ES256: U64 = 2u64
+const JWT_ALG_EDDSA: U64 = 3u64
+
+const JWT_KEY_NONE: U64    = 0u64
+const JWT_KEY_HMAC: U64    = 1u64
+const JWT_KEY_P256: U64    = 2u64
+const JWT_KEY_ED25519: U64 = 3u64
+
+// Verification flags
+const JWT_F_DEFAULT: U64     = 0u64
+const JWT_F_REQUIRE_EXP: U64 = 1u64  // Require `exp` claim to be present
+const JWT_F_CHECK_IAT: U64   = 2u64  // Enforce `iat <= now + leeway` if `iat` is present
+const JWT_F_IGNORE_EXP: U64  = 4u64  // Skip `exp` time check (e.g. static JWS test vectors)
+const JWT_F_IGNORE_NBF: U64  = 8u64  // Skip `nbf` time check
+
+// Presence bitmask written to out[0]
+const JWT_HAS_EXP: U64 = 1u64
+const JWT_HAS_NBF: U64 = 2u64
+const JWT_HAS_IAT: U64 = 4u64
+const JWT_HAS_ISS: U64 = 8u64
+const JWT_HAS_AUD: U64 = 16u64
+
+// Pure algorithm/key confinement predicate (proved in src/laws.clvr & AuthProofs)
+inline fun jwtAlgKeyAllowed(headerAlg: U64, expectedAlg: U64, keyKind: U64): Bool =
+  headerAlg != JWT_ALG_NONE &&
+  headerAlg == expectedAlg &&
+  ((headerAlg == JWT_ALG_HS256 && keyKind == JWT_KEY_HMAC) ||
+   (headerAlg == JWT_ALG_ES256 && keyKind == JWT_KEY_P256) ||
+   (headerAlg == JWT_ALG_EDDSA && keyKind == JWT_KEY_ED25519))
+
+// ASCII byte constants for JSON keys and algorithm names
+private const K_ALG: Array<U8, 3>   = [97u8, 108u8, 103u8]                       // "alg"
+private const K_CRIT: Array<U8, 4>  = [99u8, 114u8, 105u8, 116u8]                // "crit"
+private const K_B64: Array<U8, 3>   = [98u8, 54u8, 52u8]                         // "b64"
+private const K_EXP: Array<U8, 3>   = [101u8, 120u8, 112u8]                      // "exp"
+private const K_NBF: Array<U8, 3>   = [110u8, 98u8, 102u8]                       // "nbf"
+private const K_IAT: Array<U8, 3>   = [105u8, 97u8, 116u8]                       // "iat"
+private const K_ISS: Array<U8, 3>   = [105u8, 115u8, 115u8]                      // "iss"
+private const K_AUD: Array<U8, 3>   = [97u8, 117u8, 100u8]                       // "aud"
+
+private const S_HS256: Array<U8, 5> = [72u8, 83u8, 50u8, 53u8, 54u8]             // "HS256"
+private const S_ES256: Array<U8, 5> = [69u8, 83u8, 50u8, 53u8, 54u8]             // "ES256"
+private const S_EDDSA: Array<U8, 5> = [69u8, 100u8, 68u8, 83u8, 65u8]            // "EdDSA"
+
+// Case-insensitive check for "none" on a validated JSON string value
+private fun isNoneAlg(b: &Bytes, vs: U64, ve: U64): Bool {
+  var tmp: Array<U8, 16> = [0u8; 16]
+  val n = jsonUnescapeString(b, vs, ve, tmp)
+  if (isError(n) || n != 4u64) { return false }
+  val c0 = tmp[0] | 0x20u8
+  val c1 = tmp[1] | 0x20u8
+  val c2 = tmp[2] | 0x20u8
+  val c3 = tmp[3] | 0x20u8
+  c0 == 110u8 && c1 == 111u8 && c2 == 110u8 && c3 == 101u8
+}
+
+// Split compact JWS `header.payload.signature` into dot positions (d1, d2).
+private data JwtParts(val ok: Bool, val d1: U64, val d2: U64)
+
+private fun jwtSplit(token: &Bytes): JwtParts {
+  var d1 = 0u64
+  var d2 = 0u64
+  var dots = 0u64
+  var i = 0u64
+  while (i < token.len) decreases (token.len - i) {
+    if (at(token, i) == 46u8) { // '.'
+      if (dots == 0u64) { d1 = i }
+      else if (dots == 1u64) { d2 = i }
+      dots = dots +% 1u64
+    }
+    i = i + 1u64
+  }
+  if (dots != 2u64) { return JwtParts(false, 0u64, 0u64) }
+  // Require non-empty header, payload, and signature segments
+  if (d1 == 0u64 || d2 <= d1 +% 1u64 || d2 +% 1u64 >= token.len) {
+    return JwtParts(false, 0u64, 0u64)
+  }
+  JwtParts(true, d1, d2)
+}
+
+// Decode and validate JWS header JSON; verifies alg == expectedAlg (rejecting "none"),
+// rejects unknown `crit` extensions (RFC 7515 §4.1.11), and rejects `b64: false`.
+private fun jwtValidateHeader(token: &Bytes, hdrLen: U64, expectedAlg: U64, keyKind: U64): U64 {
+  var hdrBuf: Array<U8, 2048> = [0u8; 2048]
+  val hLen = b64urlDecodeRange(token, 0u64, hdrLen, hdrBuf)
+  if (isError(hLen)) { return hLen }
+  var ks: Array<U64, 64> = [0u64; 64]
+  var ke: Array<U64, 64> = [0u64; 64]
+  var vs: Array<U64, 64> = [0u64; 64]
+  var ve: Array<U64, 64> = [0u64; 64]
+  val nKeys = jsonParseTopObject(hdrBuf, hLen, ks, ke, vs, ve)
+  if (isError(nKeys)) { return nKeys }
+
+  var foundAlg = false
+  var hdrAlg = JWT_ALG_NONE
+  var i = 0u64
+  while (i < nKeys) decreases (nKeys - i) {
+    if (i < JSON_MAX_KEYS) {
+      if (jsonStringEquals(hdrBuf, ks[i], ke[i], K_ALG)) {
+        if (at(hdrBuf, vs[i]) != 0x22u8) { return err(E_BAD_HEADER) }
+        foundAlg = true
+        if (isNoneAlg(hdrBuf, vs[i], ve[i])) { return err(E_ALG_NONE) }
+        if (jsonStringEquals(hdrBuf, vs[i], ve[i], S_HS256)) { hdrAlg = JWT_ALG_HS256 }
+        else if (jsonStringEquals(hdrBuf, vs[i], ve[i], S_ES256)) { hdrAlg = JWT_ALG_ES256 }
+        else if (jsonStringEquals(hdrBuf, vs[i], ve[i], S_EDDSA)) { hdrAlg = JWT_ALG_EDDSA }
+        else { return err(E_UNSUPPORTED) }
+      } else if (jsonStringEquals(hdrBuf, ks[i], ke[i], K_CRIT)) {
+        // RFC 7515 §4.1.11: we support no non-standard critical header extensions,
+        // so ANY `crit` header parameter MUST cause rejection (and malformed crit is also rejected).
+        return err(E_BAD_CRIT)
+      } else if (jsonStringEquals(hdrBuf, ks[i], ke[i], K_B64)) {
+        // Reject unencoded payload extension ("b64": false)
+        if (at(hdrBuf, vs[i]) != 0x74u8) { return err(E_BAD_HEADER) }
+      }
+    }
+    i = i + 1u64
+  }
+
+  if (!foundAlg) { return err(E_BAD_HEADER) }
+  if (!jwtAlgKeyAllowed(hdrAlg, expectedAlg, keyKind)) { return err(E_ALG_MISMATCH) }
+  E_OK
+}
+
+// Check whether a JSON value at b[vs..ve) matches expectedAud (either string or array of strings).
+private fun jwtCheckAud(b: &Bytes, vs: U64, ve: U64, expectedAud: &Bytes): Bool {
+  if (vs >= ve || ve > b.len) { return false }
+  val c = at(b, vs)
+  if (c == 0x22u8) {
+    return jsonStringEquals(b, vs, ve, expectedAud)
+  }
+  if (c == 0x5Bu8) {
+    // Array of strings
+    var p = jsonSkipWs(b, vs +% 1u64, ve)
+    if (p >= ve || at(b, p) == 0x5Du8) { return false }
+    var matched = false
+    var more = true
+    var budget = (ve -% p) +% 1u64
+    while (more && p < ve && budget > 0u64) decreases (budget) {
+      budget = budget - 1u64
+      p = jsonSkipWs(b, p, ve)
+      if (p >= ve || at(b, p) != 0x22u8) { return false }
+      val se = jsonScanString(b, p, ve)
+      if (isError(se)) { return false }
+      if (jsonStringEquals(b, p, se, expectedAud)) { matched = true }
+      p = jsonSkipWs(b, se, ve)
+      if (p >= ve) { return false }
+      val sep = at(b, p)
+      if (sep == 0x2Cu8) { p = p +% 1u64 }
+      else if (sep == 0x5Du8) { more = false }
+      else { return false }
+    }
+    return matched
+  }
+  false
+}
+
+// Decode payload JSON into payloadOut, validate structure (no duplicate keys),
+// and enforce exp/nbf/iat/iss/aud claims.
+// Writes summary to claimsOut[0..5):
+//   [0] = presence mask (JWT_HAS_*)
+//   [1] = exp
+//   [2] = nbf
+//   [3] = iat
+//   [4] = decoded payload byte length
+private fun jwtValidateClaims(
+  token: &Bytes,
+  payB64Off: U64,
+  payB64Len: U64,
+  nowSec: U64,
+  leewaySec: U64,
+  expectedIss: &Bytes,
+  expectedAud: &Bytes,
+  flags: U64,
+  payloadOut: &mut Bytes,
+  claimsOut: &mut Slice<U64>
+): U64 {
+  if (claimsOut.len < 5u64) { return err(E_CAPACITY) }
+  val pLen = b64urlDecodeRange(token, payB64Off, payB64Len, payloadOut)
+  if (isError(pLen)) { return pLen }
+
+  var ks: Array<U64, 64> = [0u64; 64]
+  var ke: Array<U64, 64> = [0u64; 64]
+  var vs: Array<U64, 64> = [0u64; 64]
+  var ve: Array<U64, 64> = [0u64; 64]
+  val nKeys = jsonParseTopObject(payloadOut, pLen, ks, ke, vs, ve)
+  if (isError(nKeys)) { return nKeys }
+
+  var mask = 0u64
+  var expVal = 0u64
+  var nbfVal = 0u64
+  var iatVal = 0u64
+  var issOk = false
+  var audOk = false
+
+  var i = 0u64
+  while (i < nKeys) decreases (nKeys - i) {
+    if (i < JSON_MAX_KEYS) {
+      if (jsonStringEquals(payloadOut, ks[i], ke[i], K_EXP)) {
+        val u = jsonParseU64(payloadOut, vs[i], ve[i])
+        if (!u.ok) { return err(E_BAD_JSON) }
+        mask = mask | JWT_HAS_EXP
+        expVal = u.v
+      } else if (jsonStringEquals(payloadOut, ks[i], ke[i], K_NBF)) {
+        val u = jsonParseU64(payloadOut, vs[i], ve[i])
+        if (!u.ok) { return err(E_BAD_JSON) }
+        mask = mask | JWT_HAS_NBF
+        nbfVal = u.v
+      } else if (jsonStringEquals(payloadOut, ks[i], ke[i], K_IAT)) {
+        val u = jsonParseU64(payloadOut, vs[i], ve[i])
+        if (!u.ok) { return err(E_BAD_JSON) }
+        mask = mask | JWT_HAS_IAT
+        iatVal = u.v
+      } else if (jsonStringEquals(payloadOut, ks[i], ke[i], K_ISS)) {
+        if (at(payloadOut, vs[i]) != 0x22u8) { return err(E_BAD_ISS) }
+        mask = mask | JWT_HAS_ISS
+        if (expectedIss.len > 0u64) {
+          issOk = jsonStringEquals(payloadOut, vs[i], ve[i], expectedIss)
+        }
+      } else if (jsonStringEquals(payloadOut, ks[i], ke[i], K_AUD)) {
+        mask = mask | JWT_HAS_AUD
+        if (expectedAud.len > 0u64) {
+          audOk = jwtCheckAud(payloadOut, vs[i], ve[i], expectedAud)
+        }
+      }
+    }
+    i = i + 1u64
+  }
+
+  // Enforce exp (RFC 7519 §4.1.4: now < exp + leeway)
+  if ((flags & JWT_F_IGNORE_EXP) == 0u64) {
+    if ((mask & JWT_HAS_EXP) == 0u64) {
+      if ((flags & JWT_F_REQUIRE_EXP) != 0u64) { return err(E_EXPIRED) }
+    } else {
+      val expLim = if (expVal > 0xFFFF_FFFF_FFFF_FFFFu64 -% leewaySec) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { expVal +% leewaySec }
+      if (nowSec >= expLim) { return err(E_EXPIRED) }
+    }
+  }
+
+  // Enforce nbf (RFC 7519 §4.1.5: now + leeway >= nbf)
+  if ((flags & JWT_F_IGNORE_NBF) == 0u64 && (mask & JWT_HAS_NBF) != 0u64) {
+    val nowLim = if (nowSec > 0xFFFF_FFFF_FFFF_FFFFu64 -% leewaySec) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { nowSec +% leewaySec }
+    if (nowLim < nbfVal) { return err(E_NOT_YET_VALID) }
+  }
+
+  // Enforce iat if requested
+  if ((flags & JWT_F_CHECK_IAT) != 0u64 && (mask & JWT_HAS_IAT) != 0u64) {
+    val nowLim = if (nowSec > 0xFFFF_FFFF_FFFF_FFFFu64 -% leewaySec) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { nowSec +% leewaySec }
+    if (nowLim < iatVal) { return err(E_BAD_IAT) }
+  }
+
+  // Enforce expected iss
+  if (expectedIss.len > 0u64) {
+    if ((mask & JWT_HAS_ISS) == 0u64 || !issOk) { return err(E_BAD_ISS) }
+  }
+
+  // Enforce expected aud
+  if (expectedAud.len > 0u64) {
+    if ((mask & JWT_HAS_AUD) == 0u64 || !audOk) { return err(E_BAD_AUD) }
+  }
+
+  setU64(claimsOut, 0u64, mask)
+  setU64(claimsOut, 1u64, expVal)
+  setU64(claimsOut, 2u64, nbfVal)
+  setU64(claimsOut, 3u64, iatVal)
+  setU64(claimsOut, 4u64, pLen)
+  E_OK
+}
+
+// Verify an HS256 JWT with constant-time `Secret<U8>` HMAC-SHA256!
+fun jwtVerifyHs256(
+  token: &Bytes,
+  secretKey: &Slice<Secret<U8>>,
+  nowSec: U64,
+  leewaySec: U64,
+  expectedIss: &Bytes,
+  expectedAud: &Bytes,
+  flags: U64,
+  payloadOut: &mut Bytes,
+  claimsOut: &mut Slice<U64>
+): U64 {
+  if (secretKey.len == 0u64) { return err(E_BAD_KEY) }
+  val sp = jwtSplit(token)
+  if (!sp.ok) { return err(E_BAD_BASE64) }
+
+  // 1. Validate header & pin algorithm HS256
+  val hr = jwtValidateHeader(token, sp.d1, JWT_ALG_HS256, JWT_KEY_HMAC)
+  if (isError(hr)) { return hr }
+
+  // 2. Strictly decode 32-byte signature
+  val sigOff = sp.d2 +% 1u64
+  val sigB64Len = token.len -% sigOff
+  if (sigB64Len != 43u64) { return err(E_BAD_SIG) }
+  var sigRaw: Array<U8, 32> = [0u8; 32]
+  val sLen = b64urlDecodeRange(token, sigOff, sigB64Len, sigRaw)
+  if (isError(sLen) || sLen != 32u64) { return err(E_BAD_SIG) }
+
+  // 3. Constant-time Secret<..> HMAC-SHA256 verification over signing input token[0..d2)
+  val sigInLen = sp.d2
+  if (sigInLen > token.len) { return err(E_TRUNCATED) }
+  if (!hmacSha256Verify(secretKey, token.sub(0u64, sigInLen), sigRaw)) {
+    return err(E_BAD_SIG)
+  }
+
+  // 4. Decode & validate payload claims ONLY after signature verified
+  jwtValidateClaims(token, sp.d1 +% 1u64, sp.d2 -% sp.d1 -% 1u64, nowSec, leewaySec, expectedIss, expectedAud, flags, payloadOut, claimsOut)
+}
+
+// Verify an ES256 JWT (P-256 + SHA-256, raw 64-byte r||s signature).
+fun jwtVerifyEs256(
+  token: &Bytes,
+  pubKey: &Array<U8, 65>,
+  nowSec: U64,
+  leewaySec: U64,
+  expectedIss: &Bytes,
+  expectedAud: &Bytes,
+  flags: U64,
+  payloadOut: &mut Bytes,
+  claimsOut: &mut Slice<U64>
+): U64 {
+  val sp = jwtSplit(token)
+  if (!sp.ok) { return err(E_BAD_BASE64) }
+
+  val hr = jwtValidateHeader(token, sp.d1, JWT_ALG_ES256, JWT_KEY_P256)
+  if (isError(hr)) { return hr }
+
+  val sigOff = sp.d2 +% 1u64
+  val sigB64Len = token.len -% sigOff
+  if (sigB64Len != 86u64) { return err(E_BAD_SIG) }
+  var sigRaw: Array<U8, 64> = [0u8; 64]
+  val sLen = b64urlDecodeRange(token, sigOff, sigB64Len, sigRaw)
+  if (isError(sLen) || sLen != 64u64) { return err(E_BAD_SIG) }
+
+  val sigInLen = sp.d2
+  if (sigInLen > token.len) { return err(E_TRUNCATED) }
+  var digest: Array<U8, 32> = [0u8; 32]
+  sha256One(digest, token.sub(0u64, sigInLen))
+  var r: Array<U8, 32> = [0u8; 32]
+  var s: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) {
+    r[i] = sigRaw[i]
+    s[i] = sigRaw[32u64 +% i]
+  }
+  if (!p256Verify(pubKey, digest, r, s)) { return err(E_BAD_SIG) }
+
+  jwtValidateClaims(token, sp.d1 +% 1u64, sp.d2 -% sp.d1 -% 1u64, nowSec, leewaySec, expectedIss, expectedAud, flags, payloadOut, claimsOut)
+}
+
+// Verify an EdDSA JWT (Ed25519, 64-byte signature).
+fun jwtVerifyEddsa(
+  token: &Bytes,
+  pubKey: &Array<U8, 32>,
+  nowSec: U64,
+  leewaySec: U64,
+  expectedIss: &Bytes,
+  expectedAud: &Bytes,
+  flags: U64,
+  payloadOut: &mut Bytes,
+  claimsOut: &mut Slice<U64>
+): U64 {
+  val sp = jwtSplit(token)
+  if (!sp.ok) { return err(E_BAD_BASE64) }
+
+  val hr = jwtValidateHeader(token, sp.d1, JWT_ALG_EDDSA, JWT_KEY_ED25519)
+  if (isError(hr)) { return hr }
+
+  val sigOff = sp.d2 +% 1u64
+  val sigB64Len = token.len -% sigOff
+  if (sigB64Len != 86u64) { return err(E_BAD_SIG) }
+  var sigRaw: Array<U8, 64> = [0u8; 64]
+  val sLen = b64urlDecodeRange(token, sigOff, sigB64Len, sigRaw)
+  if (isError(sLen) || sLen != 64u64) { return err(E_BAD_SIG) }
+
+  val sigInLen = sp.d2
+  if (sigInLen > token.len) { return err(E_TRUNCATED) }
+  if (!ed25519Verify(pubKey, sigRaw, token.sub(0u64, sigInLen))) {
+    return err(E_BAD_SIG)
+  }
+
+  jwtValidateClaims(token, sp.d1 +% 1u64, sp.d2 -% sp.d1 -% 1u64, nowSec, leewaySec, expectedIss, expectedAud, flags, payloadOut, claimsOut)
+}

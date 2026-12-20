@@ -1,0 +1,148 @@
+package auth
+
+import crypto.{P256, P256Fp, P256Fn}
+
+// ECDSA P-256 (secp256r1) verification (SEC 1 §4.1.4 / FIPS 186-5) over public inputs,
+// supporting both raw IEEE P1363 (r || s, 64 bytes: COSE ES256 & JWT ES256) and strict
+// ASN.1 DER SEQUENCE { INTEGER r, INTEGER s } (WebAuthn/FIDO2 assertions).
+// Zero trap sites on C and Wasm.
+
+private const P256_NW: U32 = 52u32
+
+private inline fun p256BitAt(k: &Array<U64, 4>, b: U32): U64 =
+  if (b >= 256u32) { 0u64 } else { (k[(b >> 6) & 3u32] >> (b & 63u32).toU64()) & 1u64 }
+
+private inline fun p256Window(k: &Array<U64, 4>, i: U32): U64 {
+  var x = 0u64
+  for (j in 0u32 until 6u32) {
+    val b = 5u32 *% i +% j
+    if (b >= 1u32 && i < P256_NW) { x = x | (p256BitAt(k, b -% 1u32) << j.toU64()) }
+  }
+  x
+}
+
+private inline fun p256Lookup(t: &Array<P256.Point, 16>, x: U64): P256.Point {
+  val neg = ((x >> 5) & 1u64) == 1u64
+  val h = ((x & 63u64) +% 1u64) >> 1
+  val mag = if (neg) { 32u64 -% h } else { h }
+  if (mag == 0u64) { return P256.IDENTITY }
+  val e = t[(mag -% 1u64) & 15u64]
+  if (neg) { P256.Point(e.x, P256Fp.neg(e.y), e.z) } else { e }
+}
+
+private fun p256Mul2(p: P256.Point, k1: Array<U64, 4>, q: P256.Point, k2: Array<U64, 4>): P256.Point {
+  val tp = P256.table(p)
+  val tq = P256.table(q)
+  var r = P256.add(p256Lookup(tp, p256Window(k1, P256_NW -% 1u32)), p256Lookup(tq, p256Window(k2, P256_NW -% 1u32)))
+  for (w in 1u32 until P256_NW) {
+    val i = P256_NW -% 1u32 -% w
+    r = P256.add(P256.add(P256.dbl5(r), p256Lookup(tp, p256Window(k1, i))), p256Lookup(tq, p256Window(k2, i)))
+  }
+  r
+}
+
+// Check uncompressed P-256 point (0x04 || x || y) has canonical coordinates on the curve.
+fun p256PointOk(pub: &Array<U8, 65>): Bool {
+  if (pub[0] != 4u8) { return false }
+  var xb: Array<U8, 32> = [0u8; 32]
+  var yb: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) {
+    xb[i] = pub[1u64 +% i]
+    yb[i] = pub[33u64 +% i]
+  }
+  val x = P256Fp.fromBytes(xb)
+  val y = P256Fp.fromBytes(yb)
+  x.ok && y.ok && P256.onCurve(x.v, y.v)
+}
+
+// Check P-256 (x, y) coordinates (32 bytes each, big-endian) are canonical and on curve.
+fun p256CoordsOk(xb: &Array<U8, 32>, yb: &Array<U8, 32>): Bool {
+  val x = P256Fp.fromBytes(xb)
+  val y = P256Fp.fromBytes(yb)
+  x.ok && y.ok && P256.onCurve(x.v, y.v)
+}
+
+// Verify ECDSA P-256 signature (r, s) over 32-byte digest e under uncompressed pub = 04 || x || y.
+fun p256Verify(pub: &Array<U8, 65>, e: &Array<U8, 32>, r: &Array<U8, 32>, s: &Array<U8, 32>): Bool {
+  if (pub[0] != 4u8) { return false }
+  var xb: Array<U8, 32> = [0u8; 32]
+  var yb: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) {
+    xb[i] = pub[1u64 +% i]
+    yb[i] = pub[33u64 +% i]
+  }
+  val x = P256Fp.fromBytes(xb)
+  val y = P256Fp.fromBytes(yb)
+  if (!x.ok || !y.ok || !P256.onCurve(x.v, y.v)) { return false }
+  val q = P256.fromAffine(x.v, y.v)
+  val rr = P256Fn.fromBytes(r)
+  val ss = P256Fn.fromBytes(s)
+  if (!rr.ok || !ss.ok || P256Fn.isZero(rr.v) || P256Fn.isZero(ss.v)) { return false }
+  var ei: Array<U64, 4> = [0u64; 4]
+  for (i in 0u64 until 32u64) {
+    val k = 31u64 -% i
+    ei[(k >> 3) & 3u64] = ei[(k >> 3) & 3u64] | (e[i].toU64() << (8u64 *% (k & 7u64)))
+  }
+  var d: Array<U64, 4> = [0u64; 4]
+  var bo = false
+  for (i in 0u64 until 4u64) {
+    val (v, o) = subBorrow(ei[i], P256Fn.M[i], bo)
+    d[i] = v
+    bo = o
+  }
+  val em = P256Fn.toMont(P256Fn.choose(bo, ei, d))
+  val w = P256Fn.inv(ss.v)
+  val u1 = P256Fn.fromMont(P256Fn.mul(em, w))
+  val u2 = P256Fn.fromMont(P256Fn.mul(rr.v, w))
+  val rp = p256Mul2(P256.G, u1, q, u2)
+  val a = P256.toAffine(rp)
+  if (!a.ok) { return false }
+  P256Fn.eq(P256.reduceToScalar(P256Fp.fromMont(a.p.x)), P256Fn.fromMont(rr.v))
+}
+
+// Strict ASN.1 DER ECDSA-Sig-Value parser for P-256 (WebAuthn / FIDO2 §6.5.1.1):
+//   SEQUENCE (0x30) { INTEGER (0x02) r, INTEGER (0x02) s }
+// Rejects non-minimal lengths, negative integers, redundant leading zeros, and trailing bytes.
+fun p256ParseDerSig(r: &mut Array<U8, 32>, s: &mut Array<U8, 32>, sig: &Bytes): Bool {
+  if (sig.len < 8u64 || sig.len > 72u64) { return false }
+  if (at(sig, 0u64) != 0x30u8) { return false }
+  val seqLen = at(sig, 1u64).toU64()
+  // Max P-256 DER SEQUENCE body length is 2*(2+33)=70 < 128, so short-form length is mandatory.
+  if (seqLen >= 0x80u64 || 2u64 +% seqLen != sig.len) { return false }
+
+  var p = 2u64
+  // Parse INTEGER r
+  if (p >= sig.len || at(sig, p) != 0x02u8) { return false }
+  p = p +% 1u64
+  if (p >= sig.len) { return false }
+  val rLen = at(sig, p).toU64()
+  p = p +% 1u64
+  if (rLen == 0u64 || rLen > 33u64 || rLen > sig.len - p) { return false }
+  val r0 = at(sig, p)
+  if ((r0 & 0x80u8) != 0u8) { return false }                         // negative
+  if (rLen > 1u64 && r0 == 0u8 && (at(sig, p +% 1u64) & 0x80u8) == 0u8) { return false } // non-minimal
+  if (rLen == 33u64 && r0 != 0u8) { return false }                   // > 256 bits
+  r.fill(0u8)
+  for (i in 0u64 until 32u64) {
+    if (i < rLen) { r[31u64 - i] = at(sig, p +% rLen -% 1u64 -% i) }
+  }
+  p = p +% rLen
+
+  // Parse INTEGER s
+  if (p >= sig.len || at(sig, p) != 0x02u8) { return false }
+  p = p +% 1u64
+  if (p >= sig.len) { return false }
+  val sLen = at(sig, p).toU64()
+  p = p +% 1u64
+  if (sLen == 0u64 || sLen > 33u64 || sLen > sig.len - p) { return false }
+  val s0 = at(sig, p)
+  if ((s0 & 0x80u8) != 0u8) { return false }
+  if (sLen > 1u64 && s0 == 0u8 && (at(sig, p +% 1u64) & 0x80u8) == 0u8) { return false }
+  if (sLen == 33u64 && s0 != 0u8) { return false }
+  s.fill(0u8)
+  for (i in 0u64 until 32u64) {
+    if (i < sLen) { s[31u64 - i] = at(sig, p +% sLen -% 1u64 -% i) }
+  }
+  p = p +% sLen
+  p == sig.len
+}
