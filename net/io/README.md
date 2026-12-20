@@ -60,7 +60,7 @@ The [server](examples/echo_server.clvr) writes `READY` and a loopback port to st
 
 ## Verification
 
-**25 kernel-proven bit-vector laws** with no failed proofs or vacuous guards. The [laws](src/laws.clvr) cover ring cursors, framing, semaphore permits, cancellation and timer arithmetic. The [core API](src/lib.clvr) has 15 `@noabort(strict)` exports. The proofs cover scalar state transitions, not all concurrent schedules.
+**27 kernel-proven bit-vector laws** with no failed proofs or vacuous guards. The [laws](src/laws.clvr) cover ring cursors, framing, semaphore permits, cancellation and timer arithmetic. The [core API](src/lib.clvr) has 15 `@noabort(strict)` exports. The proofs cover scalar state transitions, not all concurrent schedules.
 
 From the repository root, with `clever` and `lean` on `PATH`:
 
