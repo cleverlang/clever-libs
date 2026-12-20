@@ -1,0 +1,77 @@
+package wg
+
+// The anti-replay window (RFC 6479, WireGuard whitepaper section 5.4.6): a ring of 32
+// 64-bit words (2048 bits) indexed by counter / 64 mod 32, and the highest counter accepted.
+// Moving forward clears whole words, never shifts. One word of the ring is always the
+// partially filled block of `last`, so the window proper is the 2048 - 64 = 1984 counters
+// below `last` (plus `last` itself).
+//
+// Counters and bitmap are public (the counter is in the clear in every transport packet),
+// and the window is only updated after the packet authenticates.
+//
+// The decisions are the scalar functions below; laws.clvr proves them over an arbitrary
+// tracked counter (duplicate and too-old rejection, acceptance exactly once, and that an
+// advance keeps every bit that stays in the window and clears every bit that enters it).
+
+const RP_WINDOW: U64 = 1984u64
+
+// Counters at or above 2^64 - 2^13 - 1 are never used (REJECT_AFTER_MESSAGES).
+const REJECT_AFTER_MESSAGES: U64 = 0xFFFFFFFFFFFFDFFFu64
+const REKEY_AFTER_MESSAGES: U64 = 0x1000000000000000u64   // 2^60
+
+// the ring word and the bit of a counter
+inline fun rpIndex(c: U64): U64 = (c >> 6) & 31u64
+
+inline fun rpBit(c: U64): U64 = 1u64 << (c & 63u64)
+
+// c is below the window that ends at last
+inline fun rpTooOld(last: U64, c: U64): Bool = c <= last && last -% c > RP_WINDOW
+
+// Moving from last to c > last enters the blocks (last >> 6) + 1 ..= c >> 6: at most the whole
+// ring. Is ring word i (below 32) one of them?
+inline fun rpEnters(i: U64, last: U64, c: U64): Bool {
+  val n = (c >> 6) -% (last >> 6)
+  (((i -% (last >> 6)) -% 1u64) & 31u64) < (if (n < 32u64) { n } else { 32u64 })
+}
+
+// Ring word i after c is accepted: cleared when the advance enters it, then c's bit set.
+inline fun rpNext(w: U64, i: U64, last: U64, c: U64): U64 {
+  val kept = if (c > last && rpEnters(i, last, c)) { 0u64 } else { w }
+  if (i == rpIndex(c)) { kept | rpBit(c) } else { kept }
+}
+
+// Would counter c be accepted? w: the ring word of c.
+inline fun rpFresh(w: U64, last: U64, c: U64): Bool =
+  c < REJECT_AFTER_MESSAGES && (c > last || (!rpTooOld(last, c) && (w & rpBit(c)) == 0u64))
+
+// The window record: 32 ring words, then the highest counter accepted (word 33 is unused).
+const RP_LAST: U64 = 32u64
+
+fun replayFresh(w: &Array<U64, 34>, c: U64): Bool = rpFresh(w[rpIndex(c)], w[RP_LAST], c)
+
+// Accepts c and marks it, or returns false (the window means what it did). In each of the
+// four ways a counter arrives, every ring word i ends as rpNext(word, i, last, c) when c is
+// accepted: laws replay_same_block, replay_next_block, replay_behind (and
+// replay_other_words for the words not written); the jump over a block writes rpNext itself.
+// A seen counter's bit is set again, which changes nothing, so a duplicate takes no branch
+// of its own (as in RFC 6479 and wireguard-go).
+fun replayAccept(w: &mut Array<U64, 34>, c: U64): Bool {
+  if (c >= REJECT_AFTER_MESSAGES) { return false }
+  val last = w[RP_LAST]
+  val k = rpIndex(c)
+  val bit = rpBit(c)
+  if (c > last) {
+    val ahead = (c >> 6) -% (last >> 6)
+    if (ahead == 0u64) { w[k] = w[k] | bit }
+    else if (ahead == 1u64) { w[k] = bit }
+    else { for (i in 0u64 until 32u64) { w[i] = rpNext(w[i], i, last, c) } }
+    w[RP_LAST] = c
+    return true
+  }
+  if (last - c > RP_WINDOW) { return false }
+  val x = w[k]
+  w[k] = x | bit
+  (x & bit) == 0u64
+}
+
+fun replayReset(w: &mut Array<U64, 34>) { w.fill(0u64) }

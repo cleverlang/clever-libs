@@ -1,0 +1,431 @@
+package wg
+
+// BLAKE2s (RFC 7693), HMAC-BLAKE2s and WireGuard's KDF1/KDF2/KDF3 over `Secret<..>` bytes.
+//
+// Sequential BLAKE2s with a 1..32-byte digest and an optional key of at most 32 bytes: the
+// unkeyed 32-byte hash is HASH, the keyed 16-byte one is MAC (mac1, mac2, cookies), and
+// HMAC (RFC 2104, not keyed BLAKE2s) over the 32-byte hash is the HMAC under the KDF
+// (WireGuard whitepaper, section 5.4). No branch, index or trap depends on a message, key
+// or state byte: every byte is `Secret<..>` and the secrecy checker enforces it. Lengths
+// are public.
+
+private const B2S_IV: Array<U32, 8> =
+  [0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32, 0x510e527fu32, 0x9b05688cu32,
+    0x1f83d9abu32, 0x5be0cd19u32]
+
+// The mixing function G (RFC 7693 section 3.1).
+inline fun b2sG(a: Secret<U32>, b: Secret<U32>, c: Secret<U32>, d: Secret<U32>, x: Secret<U32>,
+  y: Secret<U32>): (Secret<U32>, Secret<U32>, Secret<U32>, Secret<U32>) {
+  val a1 = (a +% x) +% b                          // the message word first: b is the late operand
+  val d1 = rotr(d ^ a1, 16)
+  val c1 = c +% d1
+  val b1 = rotr(b ^ c1, 12)
+  val a2 = (a1 +% y) +% b1
+  val d2 = rotr(d1 ^ a2, 8)
+  val c2 = c1 +% d2
+  val b2 = rotr(b1 ^ c2, 7)
+  (a2, b2, c2, d2)
+}
+
+// The compression function F (RFC 7693 section 3.2): block, byte counter t (below 2^64: the
+// counter's two words), last-block flag. The rounds are unrolled with SIGMA as constants
+// (tools/gen_blake2s.py), so there is no message-word lookup.
+fun b2sCompress(h: &mut Array<Secret<U32>, 8>, b: &Array<Secret<U8>, 64>, t: U64, last: Bool) {
+  val m0 = b.loadLe32(0u64)
+  val m1 = b.loadLe32(4u64)
+  val m2 = b.loadLe32(8u64)
+  val m3 = b.loadLe32(12u64)
+  val m4 = b.loadLe32(16u64)
+  val m5 = b.loadLe32(20u64)
+  val m6 = b.loadLe32(24u64)
+  val m7 = b.loadLe32(28u64)
+  val m8 = b.loadLe32(32u64)
+  val m9 = b.loadLe32(36u64)
+  val m10 = b.loadLe32(40u64)
+  val m11 = b.loadLe32(44u64)
+  val m12 = b.loadLe32(48u64)
+  val m13 = b.loadLe32(52u64)
+  val m14 = b.loadLe32(56u64)
+  val m15 = b.loadLe32(60u64)
+  var v0 = h[0]
+  var v1 = h[1]
+  var v2 = h[2]
+  var v3 = h[3]
+  var v4 = h[4]
+  var v5 = h[5]
+  var v6 = h[6]
+  var v7 = h[7]
+  var v8: Secret<U32> = B2S_IV[0]
+  var v9: Secret<U32> = B2S_IV[1]
+  var v10: Secret<U32> = B2S_IV[2]
+  var v11: Secret<U32> = B2S_IV[3]
+  var v12: Secret<U32> = B2S_IV[4] ^ t.truncU32()
+  var v13: Secret<U32> = B2S_IV[5] ^ (t >> 32).truncU32()
+  var v14: Secret<U32> = if (last) { ~B2S_IV[6] } else { B2S_IV[6] }
+  var v15: Secret<U32> = B2S_IV[7]
+  // rounds
+  // round 0
+  val (a0_0, b0_0, c0_0, d0_0) = b2sG(v0, v4, v8, v12, m0, m1)
+  v0 = a0_0; v4 = b0_0; v8 = c0_0; v12 = d0_0
+  val (a0_1, b0_1, c0_1, d0_1) = b2sG(v1, v5, v9, v13, m2, m3)
+  v1 = a0_1; v5 = b0_1; v9 = c0_1; v13 = d0_1
+  val (a0_2, b0_2, c0_2, d0_2) = b2sG(v2, v6, v10, v14, m4, m5)
+  v2 = a0_2; v6 = b0_2; v10 = c0_2; v14 = d0_2
+  val (a0_3, b0_3, c0_3, d0_3) = b2sG(v3, v7, v11, v15, m6, m7)
+  v3 = a0_3; v7 = b0_3; v11 = c0_3; v15 = d0_3
+  val (a0_4, b0_4, c0_4, d0_4) = b2sG(v0, v5, v10, v15, m8, m9)
+  v0 = a0_4; v5 = b0_4; v10 = c0_4; v15 = d0_4
+  val (a0_5, b0_5, c0_5, d0_5) = b2sG(v1, v6, v11, v12, m10, m11)
+  v1 = a0_5; v6 = b0_5; v11 = c0_5; v12 = d0_5
+  val (a0_6, b0_6, c0_6, d0_6) = b2sG(v2, v7, v8, v13, m12, m13)
+  v2 = a0_6; v7 = b0_6; v8 = c0_6; v13 = d0_6
+  val (a0_7, b0_7, c0_7, d0_7) = b2sG(v3, v4, v9, v14, m14, m15)
+  v3 = a0_7; v4 = b0_7; v9 = c0_7; v14 = d0_7
+  // round 1
+  val (a1_0, b1_0, c1_0, d1_0) = b2sG(v0, v4, v8, v12, m14, m10)
+  v0 = a1_0; v4 = b1_0; v8 = c1_0; v12 = d1_0
+  val (a1_1, b1_1, c1_1, d1_1) = b2sG(v1, v5, v9, v13, m4, m8)
+  v1 = a1_1; v5 = b1_1; v9 = c1_1; v13 = d1_1
+  val (a1_2, b1_2, c1_2, d1_2) = b2sG(v2, v6, v10, v14, m9, m15)
+  v2 = a1_2; v6 = b1_2; v10 = c1_2; v14 = d1_2
+  val (a1_3, b1_3, c1_3, d1_3) = b2sG(v3, v7, v11, v15, m13, m6)
+  v3 = a1_3; v7 = b1_3; v11 = c1_3; v15 = d1_3
+  val (a1_4, b1_4, c1_4, d1_4) = b2sG(v0, v5, v10, v15, m1, m12)
+  v0 = a1_4; v5 = b1_4; v10 = c1_4; v15 = d1_4
+  val (a1_5, b1_5, c1_5, d1_5) = b2sG(v1, v6, v11, v12, m0, m2)
+  v1 = a1_5; v6 = b1_5; v11 = c1_5; v12 = d1_5
+  val (a1_6, b1_6, c1_6, d1_6) = b2sG(v2, v7, v8, v13, m11, m7)
+  v2 = a1_6; v7 = b1_6; v8 = c1_6; v13 = d1_6
+  val (a1_7, b1_7, c1_7, d1_7) = b2sG(v3, v4, v9, v14, m5, m3)
+  v3 = a1_7; v4 = b1_7; v9 = c1_7; v14 = d1_7
+  // round 2
+  val (a2_0, b2_0, c2_0, d2_0) = b2sG(v0, v4, v8, v12, m11, m8)
+  v0 = a2_0; v4 = b2_0; v8 = c2_0; v12 = d2_0
+  val (a2_1, b2_1, c2_1, d2_1) = b2sG(v1, v5, v9, v13, m12, m0)
+  v1 = a2_1; v5 = b2_1; v9 = c2_1; v13 = d2_1
+  val (a2_2, b2_2, c2_2, d2_2) = b2sG(v2, v6, v10, v14, m5, m2)
+  v2 = a2_2; v6 = b2_2; v10 = c2_2; v14 = d2_2
+  val (a2_3, b2_3, c2_3, d2_3) = b2sG(v3, v7, v11, v15, m15, m13)
+  v3 = a2_3; v7 = b2_3; v11 = c2_3; v15 = d2_3
+  val (a2_4, b2_4, c2_4, d2_4) = b2sG(v0, v5, v10, v15, m10, m14)
+  v0 = a2_4; v5 = b2_4; v10 = c2_4; v15 = d2_4
+  val (a2_5, b2_5, c2_5, d2_5) = b2sG(v1, v6, v11, v12, m3, m6)
+  v1 = a2_5; v6 = b2_5; v11 = c2_5; v12 = d2_5
+  val (a2_6, b2_6, c2_6, d2_6) = b2sG(v2, v7, v8, v13, m7, m1)
+  v2 = a2_6; v7 = b2_6; v8 = c2_6; v13 = d2_6
+  val (a2_7, b2_7, c2_7, d2_7) = b2sG(v3, v4, v9, v14, m9, m4)
+  v3 = a2_7; v4 = b2_7; v9 = c2_7; v14 = d2_7
+  // round 3
+  val (a3_0, b3_0, c3_0, d3_0) = b2sG(v0, v4, v8, v12, m7, m9)
+  v0 = a3_0; v4 = b3_0; v8 = c3_0; v12 = d3_0
+  val (a3_1, b3_1, c3_1, d3_1) = b2sG(v1, v5, v9, v13, m3, m1)
+  v1 = a3_1; v5 = b3_1; v9 = c3_1; v13 = d3_1
+  val (a3_2, b3_2, c3_2, d3_2) = b2sG(v2, v6, v10, v14, m13, m12)
+  v2 = a3_2; v6 = b3_2; v10 = c3_2; v14 = d3_2
+  val (a3_3, b3_3, c3_3, d3_3) = b2sG(v3, v7, v11, v15, m11, m14)
+  v3 = a3_3; v7 = b3_3; v11 = c3_3; v15 = d3_3
+  val (a3_4, b3_4, c3_4, d3_4) = b2sG(v0, v5, v10, v15, m2, m6)
+  v0 = a3_4; v5 = b3_4; v10 = c3_4; v15 = d3_4
+  val (a3_5, b3_5, c3_5, d3_5) = b2sG(v1, v6, v11, v12, m5, m10)
+  v1 = a3_5; v6 = b3_5; v11 = c3_5; v12 = d3_5
+  val (a3_6, b3_6, c3_6, d3_6) = b2sG(v2, v7, v8, v13, m4, m0)
+  v2 = a3_6; v7 = b3_6; v8 = c3_6; v13 = d3_6
+  val (a3_7, b3_7, c3_7, d3_7) = b2sG(v3, v4, v9, v14, m15, m8)
+  v3 = a3_7; v4 = b3_7; v9 = c3_7; v14 = d3_7
+  // round 4
+  val (a4_0, b4_0, c4_0, d4_0) = b2sG(v0, v4, v8, v12, m9, m0)
+  v0 = a4_0; v4 = b4_0; v8 = c4_0; v12 = d4_0
+  val (a4_1, b4_1, c4_1, d4_1) = b2sG(v1, v5, v9, v13, m5, m7)
+  v1 = a4_1; v5 = b4_1; v9 = c4_1; v13 = d4_1
+  val (a4_2, b4_2, c4_2, d4_2) = b2sG(v2, v6, v10, v14, m2, m4)
+  v2 = a4_2; v6 = b4_2; v10 = c4_2; v14 = d4_2
+  val (a4_3, b4_3, c4_3, d4_3) = b2sG(v3, v7, v11, v15, m10, m15)
+  v3 = a4_3; v7 = b4_3; v11 = c4_3; v15 = d4_3
+  val (a4_4, b4_4, c4_4, d4_4) = b2sG(v0, v5, v10, v15, m14, m1)
+  v0 = a4_4; v5 = b4_4; v10 = c4_4; v15 = d4_4
+  val (a4_5, b4_5, c4_5, d4_5) = b2sG(v1, v6, v11, v12, m11, m12)
+  v1 = a4_5; v6 = b4_5; v11 = c4_5; v12 = d4_5
+  val (a4_6, b4_6, c4_6, d4_6) = b2sG(v2, v7, v8, v13, m6, m8)
+  v2 = a4_6; v7 = b4_6; v8 = c4_6; v13 = d4_6
+  val (a4_7, b4_7, c4_7, d4_7) = b2sG(v3, v4, v9, v14, m3, m13)
+  v3 = a4_7; v4 = b4_7; v9 = c4_7; v14 = d4_7
+  // round 5
+  val (a5_0, b5_0, c5_0, d5_0) = b2sG(v0, v4, v8, v12, m2, m12)
+  v0 = a5_0; v4 = b5_0; v8 = c5_0; v12 = d5_0
+  val (a5_1, b5_1, c5_1, d5_1) = b2sG(v1, v5, v9, v13, m6, m10)
+  v1 = a5_1; v5 = b5_1; v9 = c5_1; v13 = d5_1
+  val (a5_2, b5_2, c5_2, d5_2) = b2sG(v2, v6, v10, v14, m0, m11)
+  v2 = a5_2; v6 = b5_2; v10 = c5_2; v14 = d5_2
+  val (a5_3, b5_3, c5_3, d5_3) = b2sG(v3, v7, v11, v15, m8, m3)
+  v3 = a5_3; v7 = b5_3; v11 = c5_3; v15 = d5_3
+  val (a5_4, b5_4, c5_4, d5_4) = b2sG(v0, v5, v10, v15, m4, m13)
+  v0 = a5_4; v5 = b5_4; v10 = c5_4; v15 = d5_4
+  val (a5_5, b5_5, c5_5, d5_5) = b2sG(v1, v6, v11, v12, m7, m5)
+  v1 = a5_5; v6 = b5_5; v11 = c5_5; v12 = d5_5
+  val (a5_6, b5_6, c5_6, d5_6) = b2sG(v2, v7, v8, v13, m15, m14)
+  v2 = a5_6; v7 = b5_6; v8 = c5_6; v13 = d5_6
+  val (a5_7, b5_7, c5_7, d5_7) = b2sG(v3, v4, v9, v14, m1, m9)
+  v3 = a5_7; v4 = b5_7; v9 = c5_7; v14 = d5_7
+  // round 6
+  val (a6_0, b6_0, c6_0, d6_0) = b2sG(v0, v4, v8, v12, m12, m5)
+  v0 = a6_0; v4 = b6_0; v8 = c6_0; v12 = d6_0
+  val (a6_1, b6_1, c6_1, d6_1) = b2sG(v1, v5, v9, v13, m1, m15)
+  v1 = a6_1; v5 = b6_1; v9 = c6_1; v13 = d6_1
+  val (a6_2, b6_2, c6_2, d6_2) = b2sG(v2, v6, v10, v14, m14, m13)
+  v2 = a6_2; v6 = b6_2; v10 = c6_2; v14 = d6_2
+  val (a6_3, b6_3, c6_3, d6_3) = b2sG(v3, v7, v11, v15, m4, m10)
+  v3 = a6_3; v7 = b6_3; v11 = c6_3; v15 = d6_3
+  val (a6_4, b6_4, c6_4, d6_4) = b2sG(v0, v5, v10, v15, m0, m7)
+  v0 = a6_4; v5 = b6_4; v10 = c6_4; v15 = d6_4
+  val (a6_5, b6_5, c6_5, d6_5) = b2sG(v1, v6, v11, v12, m6, m3)
+  v1 = a6_5; v6 = b6_5; v11 = c6_5; v12 = d6_5
+  val (a6_6, b6_6, c6_6, d6_6) = b2sG(v2, v7, v8, v13, m9, m2)
+  v2 = a6_6; v7 = b6_6; v8 = c6_6; v13 = d6_6
+  val (a6_7, b6_7, c6_7, d6_7) = b2sG(v3, v4, v9, v14, m8, m11)
+  v3 = a6_7; v4 = b6_7; v9 = c6_7; v14 = d6_7
+  // round 7
+  val (a7_0, b7_0, c7_0, d7_0) = b2sG(v0, v4, v8, v12, m13, m11)
+  v0 = a7_0; v4 = b7_0; v8 = c7_0; v12 = d7_0
+  val (a7_1, b7_1, c7_1, d7_1) = b2sG(v1, v5, v9, v13, m7, m14)
+  v1 = a7_1; v5 = b7_1; v9 = c7_1; v13 = d7_1
+  val (a7_2, b7_2, c7_2, d7_2) = b2sG(v2, v6, v10, v14, m12, m1)
+  v2 = a7_2; v6 = b7_2; v10 = c7_2; v14 = d7_2
+  val (a7_3, b7_3, c7_3, d7_3) = b2sG(v3, v7, v11, v15, m3, m9)
+  v3 = a7_3; v7 = b7_3; v11 = c7_3; v15 = d7_3
+  val (a7_4, b7_4, c7_4, d7_4) = b2sG(v0, v5, v10, v15, m5, m0)
+  v0 = a7_4; v5 = b7_4; v10 = c7_4; v15 = d7_4
+  val (a7_5, b7_5, c7_5, d7_5) = b2sG(v1, v6, v11, v12, m15, m4)
+  v1 = a7_5; v6 = b7_5; v11 = c7_5; v12 = d7_5
+  val (a7_6, b7_6, c7_6, d7_6) = b2sG(v2, v7, v8, v13, m8, m6)
+  v2 = a7_6; v7 = b7_6; v8 = c7_6; v13 = d7_6
+  val (a7_7, b7_7, c7_7, d7_7) = b2sG(v3, v4, v9, v14, m2, m10)
+  v3 = a7_7; v4 = b7_7; v9 = c7_7; v14 = d7_7
+  // round 8
+  val (a8_0, b8_0, c8_0, d8_0) = b2sG(v0, v4, v8, v12, m6, m15)
+  v0 = a8_0; v4 = b8_0; v8 = c8_0; v12 = d8_0
+  val (a8_1, b8_1, c8_1, d8_1) = b2sG(v1, v5, v9, v13, m14, m9)
+  v1 = a8_1; v5 = b8_1; v9 = c8_1; v13 = d8_1
+  val (a8_2, b8_2, c8_2, d8_2) = b2sG(v2, v6, v10, v14, m11, m3)
+  v2 = a8_2; v6 = b8_2; v10 = c8_2; v14 = d8_2
+  val (a8_3, b8_3, c8_3, d8_3) = b2sG(v3, v7, v11, v15, m0, m8)
+  v3 = a8_3; v7 = b8_3; v11 = c8_3; v15 = d8_3
+  val (a8_4, b8_4, c8_4, d8_4) = b2sG(v0, v5, v10, v15, m12, m2)
+  v0 = a8_4; v5 = b8_4; v10 = c8_4; v15 = d8_4
+  val (a8_5, b8_5, c8_5, d8_5) = b2sG(v1, v6, v11, v12, m13, m7)
+  v1 = a8_5; v6 = b8_5; v11 = c8_5; v12 = d8_5
+  val (a8_6, b8_6, c8_6, d8_6) = b2sG(v2, v7, v8, v13, m1, m4)
+  v2 = a8_6; v7 = b8_6; v8 = c8_6; v13 = d8_6
+  val (a8_7, b8_7, c8_7, d8_7) = b2sG(v3, v4, v9, v14, m10, m5)
+  v3 = a8_7; v4 = b8_7; v9 = c8_7; v14 = d8_7
+  // round 9
+  val (a9_0, b9_0, c9_0, d9_0) = b2sG(v0, v4, v8, v12, m10, m2)
+  v0 = a9_0; v4 = b9_0; v8 = c9_0; v12 = d9_0
+  val (a9_1, b9_1, c9_1, d9_1) = b2sG(v1, v5, v9, v13, m8, m4)
+  v1 = a9_1; v5 = b9_1; v9 = c9_1; v13 = d9_1
+  val (a9_2, b9_2, c9_2, d9_2) = b2sG(v2, v6, v10, v14, m7, m6)
+  v2 = a9_2; v6 = b9_2; v10 = c9_2; v14 = d9_2
+  val (a9_3, b9_3, c9_3, d9_3) = b2sG(v3, v7, v11, v15, m1, m5)
+  v3 = a9_3; v7 = b9_3; v11 = c9_3; v15 = d9_3
+  val (a9_4, b9_4, c9_4, d9_4) = b2sG(v0, v5, v10, v15, m15, m11)
+  v0 = a9_4; v5 = b9_4; v10 = c9_4; v15 = d9_4
+  val (a9_5, b9_5, c9_5, d9_5) = b2sG(v1, v6, v11, v12, m9, m14)
+  v1 = a9_5; v6 = b9_5; v11 = c9_5; v12 = d9_5
+  val (a9_6, b9_6, c9_6, d9_6) = b2sG(v2, v7, v8, v13, m3, m12)
+  v2 = a9_6; v7 = b9_6; v8 = c9_6; v13 = d9_6
+  val (a9_7, b9_7, c9_7, d9_7) = b2sG(v3, v4, v9, v14, m13, m0)
+  v3 = a9_7; v4 = b9_7; v9 = c9_7; v14 = d9_7
+  // end rounds
+  h[0] = h[0] ^ v0 ^ v8
+  h[1] = h[1] ^ v1 ^ v9
+  h[2] = h[2] ^ v2 ^ v10
+  h[3] = h[3] ^ v3 ^ v11
+  h[4] = h[4] ^ v4 ^ v12
+  h[5] = h[5] ^ v5 ^ v13
+  h[6] = h[6] ^ v6 ^ v14
+  h[7] = h[7] ^ v7 ^ v15
+}
+
+// The parameter block's first word (RFC 7693 section 2.5): digest length nn, key length kk,
+// fanout 1, depth 1.
+inline fun b2sParam(nn: U64, kk: U64): U32 =
+  0x01010000u32 ^ ((kk & 0xFFu64) << 8).truncU32() ^ (nn & 0xFFu64).truncU32()
+
+// The initial state of an nn-byte digest with a kk-byte key.
+fun b2sInit(nn: U64, kk: U64): Array<Secret<U32>, 8> =
+  [B2S_IV[0] ^ b2sParam(nn, kk), B2S_IV[1], B2S_IV[2], B2S_IV[3], B2S_IV[4], B2S_IV[5], B2S_IV[6],
+    B2S_IV[7]]
+
+// last = msg[at ..] (at most 64 bytes are left from at)
+private fun b2sTail(last: &mut Array<Secret<U8>, 64>, msg: &Slice<Secret<U8>>, at: U64) {
+  if (at > msg.len) { return }
+  val r = msg.len - at
+  if (r <= 64u64) { last.sub(0u64, r).copyFrom(msg.sub(at, r)) }
+}
+
+// Absorbs the rest of the message, `msg`, after t0 bytes (a multiple of 64: the key block or
+// an HMAC pad), through the last block. A message that ends at t0 (msg empty) has no block
+// left to carry the last-block flag: callers never finish with t0 > 0 and an empty msg (they
+// pass t0 = 0 with the whole last block instead).
+fun b2sFinish(h: &mut Array<Secret<U32>, 8>, t0: U64, msg: &Slice<Secret<U8>>) {
+  val full = if (msg.len == 0u64) { 0u64 } else { (msg.len - 1u64) / 64u64 }
+  for (i in 0u64 until full) {
+    val at = 64u64 *% i
+    if (at <= msg.len && 64u64 <= msg.len - at) {
+      b2sCompress(h, msg.sub(at, 64u64), t0 +% at +% 64u64, false)
+    }
+  }
+  var last: Array<Secret<U8>, 64> = [0u8; 64]
+  val done = 64u64 *% full
+  b2sTail(last, msg, done)
+  b2sCompress(h, last, t0 +% msg.len, true)
+}
+
+// The state's 32 bytes, little endian.
+fun b2sBytes(out: &mut Array<Secret<U8>, 32>, h: &Array<Secret<U32>, 8>) {
+  out.storeLe32(0u64, h[0])
+  out.storeLe32(4u64, h[1])
+  out.storeLe32(8u64, h[2])
+  out.storeLe32(12u64, h[3])
+  out.storeLe32(16u64, h[4])
+  out.storeLe32(20u64, h[5])
+  out.storeLe32(24u64, h[6])
+  out.storeLe32(28u64, h[7])
+}
+
+fun b2sLoad(s: &Array<Secret<U8>, 32>): Array<Secret<U32>, 8> =
+  [s.loadLe32(0u64), s.loadLe32(4u64), s.loadLe32(8u64), s.loadLe32(12u64), s.loadLe32(16u64),
+    s.loadLe32(20u64), s.loadLe32(24u64), s.loadLe32(28u64)]
+
+// HASH(msg): the unkeyed 32-byte digest.
+fun b2sHash(out: &mut Array<Secret<U8>, 32>, msg: &Slice<Secret<U8>>) {
+  var h = b2sInit(32u64, 0u64)
+  b2sFinish(h, 0u64, msg)
+  b2sBytes(out, h)
+}
+
+// The digest of msg with a key of at most 32 bytes: nn bytes of out are the nn-byte digest
+// (nn = 1..32), the rest the untruncated state. A longer key is cut to 32 bytes.
+fun b2sKeyed(out: &mut Array<Secret<U8>, 32>, nn: U64, key: &Slice<Secret<U8>>, msg: &Slice<Secret<U8>>) {
+  val kk = if (key.len < 32u64) { key.len } else { 32u64 }
+  var h = b2sInit(nn, kk)
+  if (kk == 0u64) {
+    b2sFinish(h, 0u64, msg)
+    b2sBytes(out, h)
+    return
+  }
+  var block: Array<Secret<U8>, 64> = [0u8; 64]
+  block.sub(0u64, kk).copyFrom(key.sub(0u64, kk))
+  if (msg.len == 0u64) {
+    b2sCompress(h, block, 64u64, true)
+  } else {
+    b2sCompress(h, block, 64u64, false)
+    b2sFinish(h, 64u64, msg)
+  }
+  b2sBytes(out, h)
+}
+
+// The state after the key block of a 16-byte MAC with a 32-byte key: precomputed once per
+// peer, so that mac1 over a handshake message does not repeat it.
+fun b2sMacMid(mid: &mut Array<Secret<U8>, 32>, key: &Array<Secret<U8>, 32>) {
+  var h = b2sInit(16u64, 32u64)
+  var block: Array<Secret<U8>, 64> = [0u8; 64]
+  block.sub(0u64, 32u64).copyFrom(key)
+  b2sCompress(h, block, 64u64, false)
+  b2sBytes(mid, h)
+}
+
+// MAC(key, msg) from the precomputed state; msg is not empty.
+fun b2sMacFinish(out: &mut Array<Secret<U8>, 16>, mid: &Array<Secret<U8>, 32>, msg: &Slice<Secret<U8>>) {
+  var h = b2sLoad(mid)
+  b2sFinish(h, 64u64, msg)
+  out.storeLe32(0u64, h[0])
+  out.storeLe32(4u64, h[1])
+  out.storeLe32(8u64, h[2])
+  out.storeLe32(12u64, h[3])
+}
+
+// MAC(key, msg): keyed BLAKE2s with a 16-byte digest (WireGuard's MAC), key at most 32 bytes.
+fun b2sMac(out: &mut Array<Secret<U8>, 16>, key: &Slice<Secret<U8>>, msg: &Slice<Secret<U8>>) {
+  var d: Array<Secret<U8>, 32> = [0u8; 32]
+  b2sKeyed(d, 16u64, key, msg)
+  out.copyFrom(d.sub(0u64, 16u64))
+}
+
+// ---- HMAC and KDF ------------------------------------------------------------------------
+
+// HMAC-BLAKE2s with a 32-byte key: the inner and outer states after their pad blocks.
+private fun hmacPads(inner: &mut Array<Secret<U32>, 8>, outer: &mut Array<Secret<U32>, 8>,
+  key: &Array<Secret<U8>, 32>) {
+  var p: Array<Secret<U8>, 64> = [0x36u8; 64]
+  for (i in 0u64 until 4u64) { p.storeLe64(8u64 *% i, key.loadLe64(8u64 *% i) ^ 0x3636363636363636u64) }
+  inner = b2sInit(32u64, 0u64)
+  b2sCompress(inner, p, 64u64, false)
+  for (i in 0u64 until 8u64) { p.storeLe64(8u64 *% i, p.loadLe64(8u64 *% i) ^ 0x6a6a6a6a6a6a6a6au64) }
+  outer = b2sInit(32u64, 0u64)
+  b2sCompress(outer, p, 64u64, false)
+}
+
+// The outer hash: out = H(K ^ opad || ih).
+private inline fun hmacOuter(out: &mut Array<Secret<U8>, 32>, outer: &Array<Secret<U32>, 8>,
+  ih: &Array<Secret<U32>, 8>) {
+  var b: Array<Secret<U8>, 64> = [0u8; 64]
+  b.storeLe32(0u64, ih[0])
+  b.storeLe32(4u64, ih[1])
+  b.storeLe32(8u64, ih[2])
+  b.storeLe32(12u64, ih[3])
+  b.storeLe32(16u64, ih[4])
+  b.storeLe32(20u64, ih[5])
+  b.storeLe32(24u64, ih[6])
+  b.storeLe32(28u64, ih[7])
+  var h = outer
+  b2sCompress(h, b, 96u64, true)
+  b2sBytes(out, h)
+}
+
+// out = HMAC(key, msg) for any msg.
+fun hmacBlake2s(out: &mut Array<Secret<U8>, 32>, key: &Array<Secret<U8>, 32>, msg: &Slice<Secret<U8>>) {
+  var inner: Array<Secret<U32>, 8> = [0u32; 8]
+  var outer: Array<Secret<U32>, 8> = [0u32; 8]
+  hmacPads(inner, outer, key)
+  if (msg.len == 0u64) {
+    // the ipad block is the inner hash's only block
+    var p: Array<Secret<U8>, 64> = [0x36u8; 64]
+    for (i in 0u64 until 4u64) { p.storeLe64(8u64 *% i, key.loadLe64(8u64 *% i) ^ 0x3636363636363636u64) }
+    inner = b2sInit(32u64, 0u64)
+    b2sCompress(inner, p, 64u64, true)
+  } else {
+    b2sFinish(inner, 64u64, msg)
+  }
+  hmacOuter(out, outer, inner)
+}
+
+// KDFn (whitepaper section 5.4): t0 = HMAC(key, input), t1 = HMAC(t0, 1),
+// t2 = HMAC(t0, t1 || 2), t3 = HMAC(t0, t2 || 3); the first n of t1, t2, t3 (n = 1..3).
+// The pads of t0 are absorbed once.
+fun kdf(t1: &mut Array<Secret<U8>, 32>, t2: &mut Array<Secret<U8>, 32>, t3: &mut Array<Secret<U8>, 32>,
+  n: U64, key: &Array<Secret<U8>, 32>, input: &Slice<Secret<U8>>) {
+  var t0: Array<Secret<U8>, 32> = [0u8; 32]
+  hmacBlake2s(t0, key, input)
+  var inner: Array<Secret<U32>, 8> = [0u32; 8]
+  var outer: Array<Secret<U32>, 8> = [0u32; 8]
+  hmacPads(inner, outer, t0)
+  var b: Array<Secret<U8>, 64> = [0u8; 64]
+  b[0] = 1u8
+  var h = inner
+  b2sCompress(h, b, 65u64, true)
+  hmacOuter(t1, outer, h)
+  if (n >= 2u64) {
+    b.sub(0u64, 32u64).copyFrom(t1)
+    b[32] = 2u8
+    h = inner
+    b2sCompress(h, b, 97u64, true)
+    hmacOuter(t2, outer, h)
+  }
+  if (n >= 3u64) {
+    b.sub(0u64, 32u64).copyFrom(t2)
+    b[32] = 3u8
+    h = inner
+    b2sCompress(h, b, 97u64, true)
+    hmacOuter(t3, outer, h)
+  }
+}

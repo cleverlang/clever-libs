@@ -1,0 +1,217 @@
+package wg
+
+// Sessions (whitepaper section 6): the three key pairs previous, current and next, their
+// rotation, zeroization, and transport data packets (type 4).
+
+// Milliseconds. REJECT_AFTER_TIME is 180 s: a session's keys are refused and, at the next
+// tick, erased then (the whitepaper allows keeping them, unused, until 540 s).
+const REJECT_AFTER_MS: U64 = 180000u64
+const REKEY_AFTER_MS: U64 = 120000u64
+const REKEY_ATTEMPT_MS: U64 = 90000u64
+const MAX_PAYLOAD: U64 = 65535u64
+
+// now - then, 0 for a clock that went back
+inline fun ageMs(since: U64, now: U64): U64 = if (now > since) { now - since } else { 0u64 }
+
+// ---- slots -------------------------------------------------------------------------------
+
+// The slot of the session with this local index (live sessions only), or NO_SLOT.
+fun slotFind(st: &Array<U64, 256>, index: U64): U64 {
+  val cur = st[ST_CUR]
+  if (cur < NO_SLOT && st[slotAt(cur) + SL_VALID] == 1u64 && st[slotAt(cur) + SL_LOCAL] == index) { return cur }
+  val nxt = st[ST_NEXT]
+  if (nxt < NO_SLOT && st[slotAt(nxt) + SL_VALID] == 1u64 && st[slotAt(nxt) + SL_LOCAL] == index) { return nxt }
+  val prv = st[ST_PREV]
+  if (prv < NO_SLOT && st[slotAt(prv) + SL_VALID] == 1u64 && st[slotAt(prv) + SL_LOCAL] == index) { return prv }
+  NO_SLOT
+}
+
+// A slot with no role: three roles, four slots.
+fun slotFree(st: &Array<U64, 256>): U64 {
+  var free = 0u64
+  for (s in 0u64 until 4u64) {
+    if (s != st[ST_CUR] && s != st[ST_PREV] && s != st[ST_NEXT]) { free = s }
+  }
+  free
+}
+
+fun slotOpen(st: &mut Array<U64, 256>, s: U64, local: U64, remote: U64, initiator: Bool, now: U64) {
+  // constant ranges, so that the prover sees them
+  if (s == 0u64) { slotFill(st.sub(64u64, 40u64), local, remote, initiator, now) }
+  if (s == 1u64) { slotFill(st.sub(104u64, 40u64), local, remote, initiator, now) }
+  if (s == 2u64) { slotFill(st.sub(144u64, 40u64), local, remote, initiator, now) }
+  if (s == 3u64) { slotFill(st.sub(184u64, 40u64), local, remote, initiator, now) }
+}
+
+private fun slotFill(w: &mut Array<U64, 40>, local: U64, remote: U64, initiator: Bool, now: U64) {
+  w.fill(0u64)                                   // counter 0, an empty window
+  w[SL_VALID] = 1u64
+  w[SL_LOCAL] = local
+  w[SL_REMOTE] = remote
+  w[SL_TIME] = now
+  w[SL_INITIATOR] = if (initiator) { 1u64 } else { 0u64 }
+}
+
+// Erases slot s: its keys and its words.
+fun slotErase(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, s: U64) {
+  if (s >= NO_SLOT) { return }
+  st.sub(slotAt(s), 40u64).fill(0u64)
+  ks.sub(slotKey(s), 64u64).fill(0u8)
+}
+
+// Our initiation was answered: the new session is current at once. A next session (we were
+// also responding) becomes previous, else the current one does.
+fun installInitiator(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, s: U64) {
+  val cur = st[ST_CUR]
+  val prv = st[ST_PREV]
+  val nxt = st[ST_NEXT]
+  if (nxt < NO_SLOT) {
+    slotErase(st, ks, cur)
+    slotErase(st, ks, prv)
+    st[ST_PREV] = nxt
+    st[ST_NEXT] = NO_SLOT
+  } else {
+    slotErase(st, ks, prv)
+    st[ST_PREV] = cur
+  }
+  st[ST_CUR] = s
+}
+
+// We answered an initiation: the new session is next until the initiator uses it.
+fun installResponder(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, s: U64) {
+  slotErase(st, ks, st[ST_NEXT])
+  slotErase(st, ks, st[ST_PREV])
+  st[ST_PREV] = NO_SLOT
+  st[ST_NEXT] = s
+}
+
+// The first packet under the next session arrived: it is current, the current one previous.
+fun promoteNext(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>) {
+  val nxt = st[ST_NEXT]
+  if (nxt >= NO_SLOT) { return }
+  slotErase(st, ks, st[ST_PREV])
+  st[ST_PREV] = st[ST_CUR]
+  st[ST_CUR] = nxt
+  st[ST_NEXT] = NO_SLOT
+}
+
+// ---- transport ---------------------------------------------------------------------------
+
+// The padded length of an n-byte payload: up to a multiple of 16, not past the MTU (0: no
+// MTU); a payload above the MTU is not padded.
+inline fun paddedLen(n: U64, mtu: U64): U64 {
+  val p = (n +% 15u64) & ~15u64
+  if (mtu == 0u64 || p <= mtu) { p } else if (n > mtu) { n } else { mtu }
+}
+
+private inline fun counterNonce(c: U64): Array<U8, 12> {
+  var n: Array<U8, 12> = [0u8; 12]
+  n.storeLe64(4u64, c)
+  n
+}
+
+// Encapsulates payload (empty: a keepalive) under the current session: the packet's length,
+// or an error.
+fun encap(st: &mut Array<U64, 256>, ks: &Array<Secret<U8>, 704>, out: &mut Bytes, payload: &Bytes,
+  mtu: U64, now: U64): U64 {
+  val n = payload.len
+  if (n > MAX_PAYLOAD) { return WG_ERR_ARG }
+  val p = paddedLen(n, mtu)
+  if (p < n || p > 65536u64 || out.len < p + 32u64) { return WG_ERR_ARG }
+  val s = st[ST_CUR]
+  if (s >= NO_SLOT) { return WG_ERR_STATE }
+  val a = slotAt(s)
+  if (st[a + SL_VALID] != 1u64) { return WG_ERR_STATE }
+  val c = st[a + SL_TX]
+  if (c >= REJECT_AFTER_MESSAGES || ageMs(st[a + SL_TIME], now) >= REJECT_AFTER_MS) { return WG_ERR_EXPIRED }
+  st[a + SL_TX] = c +% 1u64
+  out.storeLe32(0u64, 4u32)
+  out.storeLe32(4u64, st[a + SL_REMOTE].truncU32())
+  out.storeLe64(8u64, c)
+  var tag: Array<U8, 16> = [0u8; 16]
+  aeadSeal(out.sub(16u64, p), tag, ks.sub(slotKey(s), 32u64), counterNonce(c), ZERO_AAD.sub(0u64, 0u64), payload)
+  out.sub(16u64 + p, 16u64).copyFrom(tag)
+  st[ST_TX_BYTES] = st[ST_TX_BYTES] +% n
+  p + 32u64
+}
+
+// Opens a transport packet: the padded payload's length (0: a keepalive), or an error. The
+// window moves and the sessions rotate only after the tag verifies; out is cleared when it
+// does not.
+fun decap(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, out: &mut Bytes, pkt: &Bytes,
+  now: U64): U64 {
+  if (pkt.len < MSG_TRANSPORT_MIN || msgKind(typeWord(pkt), pkt.len) != 4u64) { return WG_ERR_FORMAT }
+  val n = pkt.len - 32u64
+  if (n > 65536u64 || out.len < n) { return WG_ERR_ARG }
+  val s = slotFind(st, pkt.loadLe32(4u64).toU64())
+  if (s >= NO_SLOT) { return WG_ERR_INDEX }
+  val a = slotAt(s)
+  if (ageMs(st[a + SL_TIME], now) >= REJECT_AFTER_MS) { return WG_ERR_EXPIRED }
+  val c = pkt.loadLe64(8u64)
+  if (!replayFresh(st.sub(a + SL_WINDOW, 34u64), c)) { return WG_ERR_REPLAY }
+  var tag: Array<U8, 16> = [0u8; 16]
+  tag.copyFrom(pkt.sub(16u64 + n, 16u64))
+  if (!aeadOpen(out.sub(0u64, n), tag, ks.sub(slotKey(s) + 32u64, 32u64), counterNonce(c),
+    ZERO_AAD.sub(0u64, 0u64), pkt.sub(16u64, n))) {
+    return WG_ERR_AUTH
+  }
+  if (!replayAccept(st.sub(a + SL_WINDOW, 34u64), c)) { return WG_ERR_REPLAY }
+  if (s == st[ST_NEXT]) { promoteNext(st, ks) }
+  st[ST_RX_BYTES] = st[ST_RX_BYTES] +% n
+  n
+}
+
+const ZERO_AAD: Array<U8, 1> = [0u8]
+
+// The length of the IPv4 or IPv6 packet at the start of a decapsulated payload of n bytes
+// (its padding dropped), 0 for a keepalive, or WG_ERR_IP. vihl, tl, pl: byte 0, the IPv4 total
+// length, the IPv6 payload length.
+inline fun ipLen(n: U64, vihl: U64, tl: U64, pl: U64): U64 =
+  if (n == 0u64) { 0u64 }
+  else if ((vihl >> 4) == 4u64 && n >= 20u64) { if (tl >= 20u64 && tl <= n) { tl } else { WG_ERR_IP } }
+  else if ((vihl >> 4) == 6u64 && n >= 40u64) { if (pl +% 40u64 <= n) { pl +% 40u64 } else { WG_ERR_IP } }
+  else { WG_ERR_IP }
+
+fun innerLen(m: &Bytes, n: U64): U64 {
+  if (n == 0u64) { return 0u64 }
+  if (n > m.len || n < 20u64) { return WG_ERR_IP }
+  ipLen(n, m[0u64].toU64(), (m[2u64].toU64() << 8) | m[3u64].toU64(),
+    (m[4u64].toU64() << 8) | m[5u64].toU64())
+}
+
+// ---- time --------------------------------------------------------------------------------
+
+const TICK_REKEY: U64 = 1u64            // start a handshake: the current session is getting old
+const TICK_NO_SESSION: U64 = 2u64       // no session to send with
+const TICK_ERASED: U64 = 4u64           // a session's keys were erased
+const TICK_ABANDONED: U64 = 8u64        // a handshake was abandoned and erased
+
+// Erases what has expired (sessions 180 s after they were made, an unanswered handshake
+// after 90 s, a cookie after 120 s) and says what the host should do.
+fun tick(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, now: U64): U64 {
+  var r = 0u64
+  for (k in 0u64 until 3u64) {
+    val s = st[ST_CUR + k]
+    if (s < NO_SLOT && ageMs(st[slotAt(s) + SL_TIME], now) >= REJECT_AFTER_MS) {
+      slotErase(st, ks, s)
+      st[ST_CUR + k] = NO_SLOT
+      r = r | TICK_ERASED
+    }
+  }
+  if (st[ST_PHASE] != PH_NONE && ageMs(st[ST_HS_TIME], now) >= REKEY_ATTEMPT_MS) {
+    abandonHandshake(st, ks)
+    r = r | TICK_ABANDONED
+  }
+  if (st[ST_COOKIE_SET] == 1u64 && ageMs(st[ST_COOKIE_TIME], now) >= COOKIE_LIFE_MS) {
+    ks.sub(KS_COOKIE, 16u64).fill(0u8)
+    st[ST_COOKIE_SET] = 0u64
+  }
+  val c = st[ST_CUR]
+  if (c >= NO_SLOT) { return r | TICK_NO_SESSION }
+  val a = slotAt(c)
+  if (st[a + SL_TX] >= REKEY_AFTER_MESSAGES ||
+    (st[a + SL_INITIATOR] == 1u64 && ageMs(st[a + SL_TIME], now) >= REKEY_AFTER_MS)) {
+    r = r | TICK_REKEY
+  }
+  r
+}
