@@ -85,7 +85,7 @@ Build static (`.a`) and shared (`.dylib` / `.so`) libraries, Wasm modules, and l
 python3 tools/ffi/ship.py crypto/pq --targets darwin-arm64,linux-x86_64,linux-arm64
 ```
 
-See [`tools/ffi/README.md`](tools/ffi/README.md) for prerequisites and configuration (`ffi.toml`).
+See [`docs/FFI.md`](docs/FFI.md) for copy-paste usage guides across C/C++/Zig, Rust, Python, JavaScript/TypeScript, Go, Swift, and WebAssembly, and [`tools/ffi/README.md`](tools/ffi/README.md) for pipeline prerequisites.
 
 ## License
 
