@@ -1,0 +1,48 @@
+heavy: waiting for cleverlang: bash -c cd /Users/betterclever/projects/clever/worktrees/clever-zstd-release && tools/prove.sh zstd/zstd.clvr out/test/zstd.proofs.json  (0s, 1 in line)
+heavy: got the lock after 2s
+bench-clevertools/data/big4m.txt q1     533.1 MB/s clever     625.7 MB/s libbrotlidec  ratio 0.85
+bench-clevertools/data/big4m.txt q5     678.6 MB/s clever     781.9 MB/s libbrotlidec  ratio 0.87
+bench-clevertools/data/big4m.txt q11    681.9 MB/s clever     816.5 MB/s libbrotlidec  ratio 0.84
+bench-clevertools/data/text-c.txt q1     671.9 MB/s clever     802.8 MB/s libbrotlidec  ratio 0.84
+bench-clevertools/data/text-c.txt q5     999.2 MB/s clever    1161.7 MB/s libbrotlidec  ratio 0.86
+bench-clevertools/data/text-c.txt q11    998.6 MB/s clever    1139.9 MB/s libbrotlidec  ratio 0.88
+bench-clevertools/data/data.json q1     785.0 MB/s clever     981.6 MB/s libbrotlidec  ratio 0.80
+bench-clevertools/data/data.json q5    1134.6 MB/s clever    1242.7 MB/s libbrotlidec  ratio 0.91
+bench-clevertools/data/data.json q11    901.3 MB/s clever     951.1 MB/s libbrotlidec  ratio 0.95
+heavy: waiting for another session (0s, 2 in line)
+heavy: waiting for cleverlang: bash -c cd /Users/betterclever/projects/clever/bench-clevertools && node bench-yaml.mjs (30s, 2 in line)
+heavy: waiting for cleverlang: bash -c cd /Users/betterclever/projects/clever/bench-clevertools && node bench-yaml.mjs (60s, 2 in line)
+heavy: waiting for cleverlang: bash -c cd /Users/betterclever/projects/clever/bench-clevertools && node bench-yaml.mjs (90s, 2 in line)
+heavy: got the lock after 114s
+## Brotli decompression (Node v24.14.1, V8 wasm; median ms per call)
+| input | quality | stream KB | Clever clever_brotli.wasm ms | Clever clever_brotli.llvm.wasm ms | brotli-wasm ms | brotli (JS) ms | node zlib (native) ms | brotli-wasm/Clever | brotli-JS/Clever |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| text 4 MB (book) | 5 | 912.2 | 7.95 | 7.70 | 9.24 | 25.7 | 5.50 | 1.20x | 3.34x |
+| text 4 MB (book) | 11 | 784.2 | 7.79 | 7.75 | 8.48 | 23.4 | 5.22 | 1.09x | 3.03x |
+| C source 1.4 MB | 5 | 194.3 | 2.00 | 1.93 | 2.46 | 6.89 | 1.33 | 1.27x | 3.57x |
+| C source 1.4 MB | 11 | 145.5 | 1.93 | 1.88 | 2.31 | 5.87 | 1.31 | 1.23x | 3.12x |
+| JSON 3.9 MB | 5 | 508.9 | 4.79 | 4.66 | 6.00 | 16.1 | 3.39 | 1.29x | 3.45x |
+| JSON 3.9 MB | 11 | 399.3 | 5.98 | 5.93 | 6.61 | 18.1 | 5.08 | 1.11x | 3.06x |
+| JSON 64 KB (an API response) | 5 | 8.8 | 0.08 | 0.08 | 0.14 | 0.35 | 0.05 | 1.73x | 4.44x |
+| JSON 64 KB (an API response) | 11 | 7.1 | 0.11 | 0.11 | 0.12 | 0.38 | 0.07 | 1.09x | 3.48x |
+| JSON 8 KB | 5 | 1.2 | 0.01 | 0.01 | 0.02 | 0.14 | 0.01 | 1.98x | 11.20x |
+| JSON 8 KB | 11 | 1.1 | 0.01 | 0.01 | 0.03 | 0.15 | 0.01 | 1.97x | 11.38x |
+
+## Brotli compression (Node v24.14.1, V8 wasm, window 22; median ms per call, stream KB)
+| input | quality | Clever ms | brotli-wasm ms | brotli (emscripten) ms | Clever KB | brotli-wasm KB | brotli (emscripten) KB | brotli-wasm/Clever time | emscripten/Clever time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| text 4 MB (book) | 0 | 21.6 | 71.7 | 331 | 1217.8 | 1695.7 | 1247.9 | 3.31x | 15.31x |
+| text 4 MB (book) | 1 | 26.6 | 72.2 | 56.6 | 1190.4 | 1663.5 | 1163.1 | 2.72x | 2.13x |
+| text 4 MB (book) | 2 | 35.5 | 65.7 | invalid stream | 1060.1 | 1072.3 | - | 1.85x | - |
+| text 4 MB (book) | 3 | 66.3 | 75.0 | invalid stream | 971.1 | 1051.4 | - | 1.13x | - |
+| text 4 MB (book) | 4 | 89.1 | 114 | 157 | 941.6 | 1016.4 | 977.5 | 1.27x | 1.76x |
+| JSON 3.9 MB | 0 | 15.6 | 40.5 | 296 | 553.8 | 885.7 | 803.8 | 2.60x | 18.97x |
+| JSON 3.9 MB | 1 | 16.2 | 40.4 | 39.0 | 569.5 | 819.2 | 589.2 | 2.49x | 2.41x |
+| JSON 3.9 MB | 2 | 24.3 | 54.3 | invalid stream | 496.2 | 595.1 | - | 2.24x | - |
+| JSON 3.9 MB | 3 | 41.2 | 57.5 | invalid stream | 484.5 | 566.8 | - | 1.39x | - |
+| JSON 3.9 MB | 4 | 68.6 | 90.9 | 791 | 491.6 | 556.3 | 507.2 | 1.32x | 11.52x |
+| JSON 64 KB (an API response) | 0 | 0.24 | 0.70 | 5.29 | 9.5 | 15.6 | 15.2 | 2.89x | 21.90x |
+| JSON 64 KB (an API response) | 1 | 0.24 | 0.68 | 0.61 | 9.5 | 14.2 | 10.1 | 2.81x | 2.52x |
+| JSON 64 KB (an API response) | 2 | 0.38 | 1.45 | 8.24 | 8.6 | 9.3 | 9.4 | 3.80x | 21.61x |
+| JSON 64 KB (an API response) | 3 | 0.54 | 1.53 | 9.32 | 8.3 | 9.0 | 9.0 | 2.81x | 17.13x |
+| JSON 64 KB (an API response) | 4 | 0.76 | 1.74 | 12.9 | 8.2 | 8.7 | 8.8 | 2.27x | 16.84x |

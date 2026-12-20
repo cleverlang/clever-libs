@@ -1,0 +1,168 @@
+package brotli
+
+// Huffman codes for the encoder: length-limited code lengths from symbol frequencies and
+// canonical codes, sent bit-reversed (RFC 7932 §3.2). Adapted from clever-png's
+// huffenc.clvr (the Moffat-Katajainen in-place algorithm over the frequencies sorted by a
+// stable radix sort, then miniz's repair of lengths over the limit), for alphabets of up to
+// 704 symbols and frequencies below 2^24 (three radix passes). A code always gets at least
+// two symbols (the callers send codes of one symbol as simple codes before calling).
+//
+// Scratch at ew[sc..] (SC_SIZE bytes): the (frequency, symbol) pairs being sorted, twice.
+
+const SC_SIZE: U64 = 11328u64       // 2 * 704 * 8 + slack
+const MAX_SYMS: U64 = 704u64
+
+// The code lengths of the n <= 704 symbols whose frequencies are U32s at ew[freqAt..], at most
+// `limit` <= 15 bits, to the bytes ew[lensAt, lensAt + n). Frequencies must total below 2^24.
+fun buildLengths(ew: &mut Bytes, freqAt: U64, n0: U64, lensAt: U64, limit: U64, sc: U64) {
+  val n = if (n0 > MAX_SYMS) { MAX_SYMS } else { n0 }
+  if (sc > ew.len || SC_SIZE > ew.len - sc || limit == 0u64 || limit > 15u64) { return }
+  val a = sc
+  val t = sc + MAX_SYMS * 8u64
+  var m = 0u64
+  for (s in 0u64 until n) {
+    st8(ew, lensAt +% s, 0u64)
+    val f = ld32(ew, freqAt +% s *% 4u64) & 0xFFFFFFu64
+    if (f != 0u64) {
+      st32(ew, a +% m *% 8u64, f)
+      st32(ew, a +% m *% 8u64 +% 4u64, s)
+      m = m + 1u64
+    }
+  }
+  if (m < 2u64) {
+    for (s in 0u64 until 2u64) {
+      if (m < 2u64 && s < n && ld32(ew, freqAt +% s *% 4u64) == 0u64 && (m == 0u64 || ld32(ew, a + 4u64) != s)) {
+        st32(ew, a +% m *% 8u64, 1u64)
+        st32(ew, a +% m *% 8u64 +% 4u64, s)
+        m = m + 1u64
+      }
+    }
+  }
+  if (m < 2u64) { return }
+  // radix sort by frequency (24 bits, three passes of 8), stable
+  for (pass in 0u64 until 3u64) {
+    val from = if (pass == 1u64) { t } else { a }
+    val to = if (pass == 1u64) { a } else { t }
+    var cnt = [0u64; 256]
+    for (i in 0u64 until m) { val k = (ld32(ew, from +% i *% 8u64) >> (pass * 8u64)) & 255u64; cnt[k] = cnt[k] +% 1u64 }
+    var sum = 0u64
+    for (k in 0u64 until 256u64) { val c = cnt[k]; cnt[k] = sum; sum = sum +% c }
+    for (i in 0u64 until m) {
+      val f = ld32(ew, from +% i *% 8u64)
+      val k = (f >> (pass * 8u64)) & 255u64
+      val o = cnt[k] % MAX_SYMS
+      st32(ew, to +% o *% 8u64, f)
+      st32(ew, to +% o *% 8u64 +% 4u64, ld32(ew, from +% i *% 8u64 +% 4u64))
+      cnt[k] = o + 1u64
+    }
+  }
+  // three passes leave the result in t: copy it back to a
+  for (i in 0u64 until m) {
+    st32(ew, a +% i *% 8u64, ld32(ew, t +% i *% 8u64))
+    st32(ew, a +% i *% 8u64 +% 4u64, ld32(ew, t +% i *% 8u64 +% 4u64))
+  }
+  // Moffat-Katajainen: in place over the sorted frequencies (as in miniz)
+  var root = 0u64
+  var leaf = 2u64
+  st32(ew, a, ld32(ew, a) +% ld32(ew, a + 8u64))
+  for (next in 1u64 until m - 1u64) {
+    if (leaf >= m || ld32(ew, a +% root *% 8u64) < ld32(ew, a +% leaf *% 8u64)) {
+      st32(ew, a +% next *% 8u64, ld32(ew, a +% root *% 8u64))
+      st32(ew, a +% root *% 8u64, next)
+      root = root +% 1u64
+    } else {
+      st32(ew, a +% next *% 8u64, ld32(ew, a +% leaf *% 8u64))
+      leaf = leaf + 1u64
+    }
+    if (leaf >= m || (root < next && ld32(ew, a +% root *% 8u64) < ld32(ew, a +% leaf *% 8u64))) {
+      st32(ew, a +% next *% 8u64, ld32(ew, a +% next *% 8u64) +% ld32(ew, a +% root *% 8u64))
+      st32(ew, a +% root *% 8u64, next)
+      root = root +% 1u64
+    } else {
+      st32(ew, a +% next *% 8u64, ld32(ew, a +% next *% 8u64) +% ld32(ew, a +% leaf *% 8u64))
+      leaf = leaf + 1u64
+    }
+  }
+  st32(ew, a +% (m -% 2u64) *% 8u64, 0u64)
+  for (j in 0u64 until m - 2u64) {
+    val nx = m - 3u64 - j
+    st32(ew, a +% nx *% 8u64, ld32(ew, a +% (ld32(ew, a +% nx *% 8u64) % MAX_SYMS) *% 8u64) +% 1u64)
+  }
+  var avbl = 1u64
+  var used = 0u64
+  var dpth = 0u64
+  var rt = m - 2u64
+  var rtLeft = m - 1u64
+  var nxt = m - 1u64
+  var nxtLeft = m
+  for (it in 0u64 until 64u64) {
+    if (avbl == 0u64) { break }
+    for (k in 0u64 until MAX_SYMS) {
+      if (rtLeft == 0u64 || ld32(ew, a +% rt *% 8u64) != dpth) { break }
+      used = used +% 1u64
+      rtLeft = rtLeft - 1u64
+      rt = rt -% 1u64
+    }
+    for (k in 0u64 until MAX_SYMS) {
+      if (avbl <= used || nxtLeft == 0u64) { break }
+      st32(ew, a +% nxt *% 8u64, dpth)
+      nxt = nxt -% 1u64
+      nxtLeft = nxtLeft - 1u64
+      avbl = avbl - 1u64
+    }
+    avbl = (2u64 *% used) & 0xFFFFu64
+    dpth = dpth + 1u64
+    used = 0u64
+  }
+  var num = [0u64; 33]
+  for (i in 0u64 until m) { val l = ld32(ew, a +% i *% 8u64) & 31u64; num[l] = num[l] +% 1u64 }
+  for (l in 16u64 until 33u64) { num[limit] = num[limit] +% num[l]; num[l] = 0u64 }
+  for (l in limit + 1u64 until 16u64) { num[limit] = num[limit] +% num[l]; num[l] = 0u64 }
+  var total = 0u64
+  for (l in 1u64 until limit + 1u64) { total = total +% (num[l] << (limit - l)) }
+  for (it in 0u64 until 4096u64) {
+    if (total == (1u64 << limit)) { break }
+    num[limit] = num[limit] -% 1u64
+    for (j in 1u64 until limit) {
+      val l = limit - j
+      if (num[l] != 0u64) {
+        num[l] = num[l] -% 1u64
+        num[l + 1u64] = num[l + 1u64] +% 2u64
+        break
+      }
+    }
+    total = total -% 1u64
+  }
+  var j = m
+  for (l in 1u64 until limit + 1u64) {
+    for (k in 0u64 until num[l] % (MAX_SYMS + 1u64)) {
+      if (j > 0u64) {
+        j = j - 1u64
+        st8(ew, lensAt +% (ld32(ew, a +% j *% 8u64 +% 4u64) % MAX_SYMS), l)
+      }
+    }
+  }
+}
+
+// The canonical codes of the n lengths at ew[lensAt..], bit-reversed for LSB-first output,
+// as U16s at ew[codesAt..].
+fun buildCodes(ew: &mut Bytes, lensAt: U64, n0: U64, codesAt: U64) {
+  val n = if (n0 > MAX_SYMS) { MAX_SYMS } else { n0 }
+  var cnt = [0u64; 16]
+  for (s in 0u64 until n) { val l = ld8(ew, lensAt +% s) & 15u64; cnt[l] = cnt[l] +% 1u64 }
+  cnt[0] = 0u64
+  var next = [0u64; 16]
+  var code = 0u64
+  for (l in 1u64 until 16u64) {
+    code = (code +% cnt[l - 1u64]) << 1
+    next[l] = code
+  }
+  for (s in 0u64 until n) {
+    val l = ld8(ew, lensAt +% s) & 15u64
+    if (l != 0u64) {
+      val c = next[l]
+      next[l] = c +% 1u64
+      st16(ew, codesAt +% s *% 2u64, revCode(c & 0x7FFFu64, l))
+    }
+  }
+}

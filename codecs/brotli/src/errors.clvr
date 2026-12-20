@@ -1,0 +1,51 @@
+package brotli
+
+// Results and errors. A function that can fail returns a U64 that is either a value or an
+// error code `e`, encoded as `0 - e` (the `(size_t)-e` convention of clever-png and
+// clever-zstd), so `isError(r)` is `r > 0 - ERR_MAX`. C callers test results with
+// `clever_brotli_is_error` and read the code with `clever_brotli_error_code`.
+// The format errors carry the names of the reference decoder's (decode.h) where one matches.
+
+// arguments and buffers
+const ERR_DST_TOO_SMALL: U64 = 1u64         // the output does not fit the destination
+const ERR_WS_TOO_SMALL: U64 = 2u64          // the workspace is smaller than its size function says
+const ERR_ARGUMENT: U64 = 3u64              // an argument out of range (quality, window)
+
+// RFC 7932 streams
+const ERR_WINDOW_BITS: U64 = 10u64          // WBITS 0010001 (large-window Brotli, not RFC 7932)
+const ERR_EXUBERANT_NIBBLE: U64 = 11u64     // MLEN in 5 or 6 nibbles whose last nibble is 0
+const ERR_RESERVED: U64 = 12u64             // the reserved bit of a metadata block is set
+const ERR_EXUBERANT_META_NIBBLE: U64 = 13u64 // MSKIPLEN in 2 or 3 bytes whose last byte is 0
+const ERR_SIMPLE_HUFFMAN_ALPHABET: U64 = 14u64 // a simple prefix code symbol past the alphabet
+const ERR_SIMPLE_HUFFMAN_SAME: U64 = 15u64  // a simple prefix code lists a symbol twice
+const ERR_CL_SPACE: U64 = 16u64             // the code length code is oversubscribed or incomplete
+const ERR_HUFFMAN_SPACE: U64 = 17u64        // a prefix code is oversubscribed or incomplete
+const ERR_CONTEXT_MAP_REPEAT: U64 = 18u64   // a context map run past the end of the map
+const ERR_BLOCK_LENGTH: U64 = 19u64         // an insert, copy or word past the end of the meta-block
+const ERR_TRANSFORM: U64 = 20u64            // a dictionary reference with transform id above 120
+const ERR_DICTIONARY: U64 = 21u64           // a dictionary reference of length below 4 or above 24
+const ERR_DISTANCE: U64 = 22u64             // a distance of 0 or less (a short code below 1)
+const ERR_PADDING: U64 = 23u64              // nonzero padding bits before a byte boundary
+const ERR_TRUNCATED: U64 = 24u64            // the stream ends before its last meta-block does
+const ERR_TRAILING: U64 = 25u64             // bytes after the end of the stream
+const ERR_INTERNAL: U64 = 26u64             // a table would overflow its space (cannot happen)
+
+const ERR_MAX: U64 = 64u64
+
+// the result that reports error `code`
+inline fun perr(code: U64): U64 = 0u64 -% code
+
+inline fun isError(r: U64): Bool = r > 0u64 -% ERR_MAX
+
+// the code of an error result, 0 for a value
+fun errorCode(r: U64): U64 = if (isError(r)) { 0u64 -% r } else { 0u64 }
+
+law perr_is_error(code: U64): !(code >= 1u64 && code < ERR_MAX) || isError(perr(code))
+  proof by bv
+
+law error_code_roundtrip(code: U64): !(code >= 1u64 && code < ERR_MAX) || errorCode(perr(code)) == code
+  proof by bv
+
+// every size a function returns is below 2^62, so no size is an error
+law size_not_error(n: U64): !(n < 0x4000000000000000u64) || !isError(n)
+  proof by bv

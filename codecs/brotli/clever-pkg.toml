@@ -1,0 +1,5 @@
+[registry]
+name = "brotli"
+version = "0.1.0"
+description = "Brotli (RFC 7932) decoder and fast encoder in pure CleverLang: strict, every block type, context modelling, the static dictionary and transforms; caller workspace, @noabort(strict) exports"
+keywords = ["brotli", "compression", "decompression", "woff2", "content-encoding"]

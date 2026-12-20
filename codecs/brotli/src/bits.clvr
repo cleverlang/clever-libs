@@ -1,0 +1,188 @@
+package brotli
+
+// ---------------------------------------------------------------- the decoder's workspace
+//
+// One caller-provided buffer of WS_SIZE bytes holds every table and the decoder's state; the
+// output buffer is the window (a distance reaches back into what was written before).
+//
+// Prefix code tables are arrays of U16 entries (the format of `huff.clvr`), packed one after
+// another in three regions, one per tree group. Each region is a power of two in size, so an
+// entry index masked to the region is in bounds by construction: the worst case of every
+// group (256 trees of the largest table a code of its alphabet can need with 8 root bits:
+// 632 entries for 256 literals, 1080 for the 704 insert-and-copy symbols, 920 for the at most
+// 520 distance symbols, the bounds of the reference decoder's kMaxHuffmanTableSize) fits.
+const W_LIT: U64 = 0u64              // literal trees: 2^18 entries
+const LIT_MASK: U64 = 0x3FFFFu64
+const W_CMD: U64 = 524288u64         // insert-and-copy trees: 2^19 entries
+const CMD_MASK: U64 = 0x7FFFFu64
+const W_DIST: U64 = 1572864u64       // distance trees: 2^18 entries
+const DIST_MASK: U64 = 0x3FFFFu64
+const W_BT: U64 = 2097152u64         // block type codes, 3 x 632 entries (1264 bytes apart)
+const W_BL: U64 = 2101248u64         // block count codes, 3 x 402 entries (804 bytes apart)
+const W_CMT: U64 = 2105344u64        // the context map's code (<= 272 symbols: 646 entries)
+const W_CLT: U64 = 2107392u64        // the code length code (256 entries)
+const W_CMAPL: U64 = 2107904u64      // the literal context map, 64 per block type
+const W_CMAPD: U64 = 2124288u64      // the distance context map, 4 per block type
+const W_MODES: U64 = 2125312u64      // the context mode of each literal block type
+const W_LOFF: U64 = 2125568u64       // U32: each literal tree's first entry in its region
+const W_COFF: U64 = 2126592u64       // U32: each insert-and-copy tree's first entry
+const W_DOFF: U64 = 2127616u64       // U32: each distance tree's first entry
+const W_LENS: U64 = 2128640u64       // code lengths of the code being read (<= 704 bytes)
+const W_SORT: U64 = 2129664u64       // U16: its symbols sorted by code length
+const W_WORD: U64 = 2131712u64       // a transformed dictionary word (<= 37 bytes)
+const W_MTF: U64 = 2131776u64        // the move-to-front list of the context map transform
+const W_ST: U64 = 2132032u64         // the state: 32 U64 slots
+const W_CTXOFF: U64 = 2132288u64     // U32: the literal tree of each of the 64 contexts (current block type)
+const WS_SIZE: U64 = 2132544u64
+
+const LIT_TREE_MAX: U64 = 632u64
+const CMD_TREE_MAX: U64 = 1080u64
+const DIST_TREE_MAX: U64 = 920u64
+const BT_TREE_MAX: U64 = 632u64
+const BL_TREE_MAX: U64 = 402u64
+const CM_TREE_MAX: U64 = 646u64
+
+// state slots
+const S_BB: U64 = 0u64          // the bit buffer: the next bit is bit 0
+const S_NB: U64 = 1u64          // its valid bits, 0..63
+const S_IP: U64 = 2u64          // the next input byte to load
+const S_OVER: U64 = 3u64        // zero bytes loaded past the end of the input
+const S_OP: U64 = 4u64          // bytes output so far
+const S_D1: U64 = 5u64          // the last four distances: last, ..., fourth to last
+const S_D2: U64 = 6u64
+const S_D3: U64 = 7u64
+const S_D4: U64 = 8u64
+const S_MAXBACK: U64 = 9u64     // the window: 2^WBITS - 16
+const S_NBLT: U64 = 10u64       // + category: block types of literals, commands, distances
+const S_BT: U64 = 13u64         // + category: the current block type
+const S_BTP: U64 = 16u64        // + category: the previous block type
+const S_BLEN: U64 = 19u64       // + category: the current block's remaining count
+const S_NPOST: U64 = 22u64      // NPOSTFIX
+const S_NDIRECT: U64 = 23u64    // NDIRECT
+const S_MLEN: U64 = 24u64       // the meta-block header: MLEN
+const S_LAST: U64 = 25u64       // ISLAST
+const S_KIND: U64 = 26u64       // K_COMPRESSED, K_UNCOMPRESSED, K_METADATA, K_EMPTY
+const S_DALPHA: U64 = 27u64     // the distance alphabet's size
+
+const K_COMPRESSED: U64 = 0u64
+const K_UNCOMPRESSED: U64 = 1u64
+const K_METADATA: U64 = 2u64
+const K_EMPTY: U64 = 3u64
+
+inline fun stGet(ws: &Bytes, slot: U64): U64 =
+  if (ws.len >= WS_SIZE) { ws.loadLe64(W_ST + (slot & 31u64) * 8u64) } else { 0u64 }
+
+inline fun stSet(ws: &mut Bytes, slot: U64, v: U64) {
+  if (ws.len >= WS_SIZE) { ws.storeLe64(W_ST + (slot & 31u64) * 8u64, v) }
+}
+
+inline fun ld8(ws: &Bytes, at: U64): U64 = if (at < ws.len) { ws[at].toU64() } else { 0u64 }
+
+inline fun st8(ws: &mut Bytes, at: U64, v: U64) {
+  if (at < ws.len) { ws[at] = v.truncU8() }
+}
+
+inline fun ld16(ws: &Bytes, at: U64): U64 =
+  if (at <= ws.len && ws.len - at >= 2u64) { ws.loadLe16(at).toU64() } else { 0u64 }
+
+inline fun st16(ws: &mut Bytes, at: U64, v: U64) {
+  if (at <= ws.len && ws.len - at >= 2u64) { ws.storeLe16(at, v.truncU16()) }
+}
+
+inline fun ld32(ws: &Bytes, at: U64): U64 =
+  if (at <= ws.len && ws.len - at >= 4u64) { ws.loadLe32(at).toU64() } else { 0u64 }
+
+inline fun st32(ws: &mut Bytes, at: U64, v: U64) {
+  if (at <= ws.len && ws.len - at >= 4u64) { ws.storeLe32(at, v.truncU32()) }
+}
+
+// ---------------------------------------------------------------- the bit reader (headers)
+//
+// The headers read through the state in the workspace. Past the end of the input the
+// buffer takes zero bytes and counts them (S_OVER): a stream that consumes one is truncated,
+// which `overrun` reports as soon as more than 8 have been counted (the buffer holds at most
+// 63 bits, so 9 zero bytes loaded mean one was consumed) and the end of the stream exactly.
+
+// Refills the bit buffer to at least 56 bits.
+fun brFill(src: &Bytes, ws: &mut Bytes) {
+  var bb = stGet(ws, S_BB)
+  var nb = stGet(ws, S_NB) & 63u64
+  var ip = stGet(ws, S_IP)
+  var over = stGet(ws, S_OVER)
+  if (nb >= 56u64) { return }
+  if (ip <= src.len && src.len - ip >= 8u64) {
+    bb = bb | (src.loadLe64(ip) << nb)
+    ip = ip + 7u64 - ((nb >> 3) & 7u64)
+    nb = nb | 56u64
+  } else {
+    for (j in 0u64 until 8u64) {
+      if (nb < 56u64) {
+        if (ip < src.len) {
+          bb = bb | (src[ip].toU64() << nb)
+          ip = ip + 1u64
+        } else if (over < 256u64) { over = over + 1u64 }
+        nb = nb + 8u64
+      }
+    }
+  }
+  stSet(ws, S_BB, bb)
+  stSet(ws, S_NB, nb)
+  stSet(ws, S_IP, ip)
+  stSet(ws, S_OVER, over)
+}
+
+// The next n <= 32 bits.
+fun brBits(src: &Bytes, ws: &mut Bytes, n: U64): U64 {
+  brFill(src, ws)
+  val bb = stGet(ws, S_BB)
+  val nb = stGet(ws, S_NB) & 63u64
+  val k = if (n > nb) { nb } else { n & 63u64 }
+  stSet(ws, S_BB, bb >> k)
+  stSet(ws, S_NB, nb - k)
+  bb & ((1u64 << k) -% 1u64)
+}
+
+// The bit buffer after a refill (at least 56 valid bits), not consumed.
+fun brPeek(src: &Bytes, ws: &mut Bytes): U64 {
+  brFill(src, ws)
+  stGet(ws, S_BB)
+}
+
+// Consumes n bits the last brPeek saw.
+fun brDrop(ws: &mut Bytes, n: U64) {
+  val bb = stGet(ws, S_BB)
+  val nb = stGet(ws, S_NB) & 63u64
+  val k = if (n > nb) { nb } else { n & 63u64 }
+  stSet(ws, S_BB, bb >> k)
+  stSet(ws, S_NB, nb - k)
+}
+
+// ERR_TRUNCATED when the stream has certainly consumed bits past the end of the input.
+fun overrun(ws: &Bytes): U64 = if (stGet(ws, S_OVER) > 8u64) { perr(ERR_TRUNCATED) } else { 0u64 }
+
+// Skips to the next byte boundary: 0, or ERR_PADDING when a skipped bit is set.
+fun brAlign(ws: &mut Bytes): U64 {
+  val bb = stGet(ws, S_BB)
+  val nb = stGet(ws, S_NB) & 63u64
+  val k = nb & 7u64
+  stSet(ws, S_BB, bb >> k)
+  stSet(ws, S_NB, nb - k)
+  if ((bb & ((1u64 << k) -% 1u64)) != 0u64) { perr(ERR_PADDING) } else { 0u64 }
+}
+
+// The position of the next unread byte (after brAlign), counting the zero bytes loaded past
+// the end: above src.len when the stream consumed one of them.
+fun brBytePos(ws: &Bytes): U64 {
+  val ip = stGet(ws, S_IP)
+  val over = stGet(ws, S_OVER) & 511u64
+  val nb = stGet(ws, S_NB) & 63u64
+  (ip +% over) -% (nb >> 3)
+}
+
+// Restarts the bit reader at byte p (after an uncompressed or metadata block).
+fun brSeek(ws: &mut Bytes, p: U64) {
+  stSet(ws, S_BB, 0u64)
+  stSet(ws, S_NB, 0u64)
+  stSet(ws, S_IP, p)
+  stSet(ws, S_OVER, 0u64)
+}
