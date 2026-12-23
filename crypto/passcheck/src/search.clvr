@@ -117,12 +117,15 @@ fun bruteUpdate(ws: &mut Bytes, k: U64, cap: U64) {
   if (lcap < 2u64) { return }
   for (i in 1u64 until k +% 1u64) {
     val bg = bruteGuesses(k -% i +% 1u64)
-    // the row's least key against the largest minimum it could meet (l >= 2): most rows stop here
-    if (mulLow(g64(ws, W_KEYMIN +% 8u64 *% ((i -% 1u64) & 255u64)), bg) < rowMin(ws, 2u64)) {
-      val ml = maxL(ws, i -% 1u64)
-      val top = if (ml < lcap) { ml +% 1u64 } else { lcap }
-      for (l in 1u64 until top) {
-        if (mulLow(dpKey(ws, i -% 1u64, l), bg) < rowMin(ws, l +% 1u64) && dpM(ws, i -% 1u64, l) < BF_REF) {
+    // Only entries ending in a match are extended. Their least key against the largest minimum
+    // it could meet (at the least l): most rows stop here.
+    val r = i -% 1u64
+    val lens = g32(ws, W_LENS +% 4u64 *% (r & 255u64))
+    val from = lens & 0xffffu64
+    if (from < lcap && mulLow(g64(ws, W_KEYMIN +% 8u64 *% (r & 255u64)), bg) < rowMin(ws, from +% 1u64)) {
+      val to = lens >> 16
+      for (l in from until (if (to < lcap) { to +% 1u64 } else { lcap })) {
+        if (mulLow(dpKey(ws, r, l), bg) < rowMin(ws, l +% 1u64) && dpM(ws, r, l) < BF_REF) {
           dpUpdate(ws, k, l +% 1u64, BF_REF | i, bg, i, cap)
         }
       }
@@ -161,14 +164,21 @@ fun dpSearch(ws: &mut Bytes, n: U64, keep: Bool): U64 {
       }
     }
     bruteUpdate(ws, k, cap)
-    // the row is final: its least key
+    // the row is final: what bruteUpdate needs of it
     val ml = maxL(ws, k)
     var km = KEY_NONE
+    var from = 0xffffu64
+    var to = 0u64
     for (l in 1u64 until ml +% 1u64) {
       val key = dpKey(ws, k, l)
-      if (key < km) { km = key }
+      if (key != KEY_NONE && dpM(ws, k, l) < BF_REF) {
+        if (key < km) { km = key }
+        if (to == 0u64) { from = l }
+        to = l
+      }
     }
     p64(ws, W_KEYMIN +% 8u64 *% (k & 255u64), km)
+    p32(ws, W_LENS +% 4u64 *% (k & 255u64), from | (to << 16))
     if (ml > longest) { longest = ml }
   }
   // unwind: the best length at n - 1 (the first of the least), then back through the matches
