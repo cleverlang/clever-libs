@@ -56,6 +56,7 @@ fun scoreSatSub(a: I64, b: I64): I64 {
 fun scoreMul(a: I64, b: I64): I64 {
   val ca = scoreClamp(a)
   val cb = scoreClamp(b)
+  if (ca == 0i64 || cb == 0i64) { return 0i64 } // most counters are zero most of the time
   val neg = (ca < 0i64) != (cb < 0i64)
   val ua = if (ca < 0i64) { (0i64 -% ca).truncU64() } else { ca.truncU64() }
   val ub = if (cb < 0i64) { (0i64 -% cb).truncU64() } else { cb.truncU64() }
