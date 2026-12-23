@@ -80,7 +80,12 @@ stack; it did not at the baseline either (65536 B).** Build the C with optimizat
 - Linux x86-64 (Zen 5): vectors, rules, recovery, 60000 fuzz cases, 0 failures. No timings taken there.
 - `tests/declassify.expect` changed: the declassify sites moved with the code. `put4`, `put4b`, `chacha9p`
   and `chacha9o` (24 sites) are gone, `xor576` (1) is new; the ciphertext is what they declassify.
-- Not run: the `--full` tier (600k fuzz, 20k interop, mutants). `BENCHMARKS.md` is not regenerated.
+- The `--full` tier's additions: 600000 fuzz cases under the sanitizers and 20000 interop rounds, 0
+  failures; 42 of 42 planted bugs caught. The wasm fuzz ran 12000 cases, not the full tier's 30000.
+- The sprint had made two planted bugs stale, and the tests missed two bugs in the new fast paths;
+  `e99e655` fixes both (`rules.c`: 443 to 1691 checks).
+- `tests/run.sh` itself was not run: its steps were, as concurrent parts. `BENCHMARKS.md` is not
+  regenerated.
 
 ## Next
 
@@ -89,4 +94,5 @@ stack; it did not at the baseline either (65536 B).** Build the C with optimizat
 2. Compiler asks: leave hardware-backed intrinsics' reference bodies out of the estimate; a faster
    `clv_memset` in the freestanding runtime (about 11 B per instruction).
 
-Tried and dropped: decoding Huffman four symbols at a time (2 to 5% fewer instructions, no cycle gain).
+Tried and dropped: decoding Huffman four symbols at a time (2 to 5% fewer instructions, no cycle gain);
+the received tag as two words (72 B off the estimate, too little for the next 4 KiB step).
