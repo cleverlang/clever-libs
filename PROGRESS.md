@@ -49,8 +49,49 @@ The Mac build does not use this path: 1.0000x instructions on the 15 ML-KEM and 
 
 These rows were measured just before the last bounds-check cleanup. The final code measured 1.242x on the same 27 operations.
 
+### 2. Hash the encapsulation key in the third Keccak lane (NEON build)
+**Bottleneck:** H(ek) took 9 to 12 single permutations per encapsulation. On M5 a single permutation costs about as much as a two-way one, and a three-way one only about 30% more.
+
+**Change:** while the matrix sampler expands two polynomials, the third lane hashes `ek`. Encapsulation and encapsulation-key preparation use it.
+
+| M5 Max, 25 interleaved rounds | baseline cycles | now | baseline ns | now | speedup (ns) |
+|---|--:|--:|--:|--:|--:|
+| ML-KEM-768 encaps | 23,387 | 20,879 | 10,200 | 9,108 | 1.12x |
+| ML-KEM-1024 encaps | 35,403 | 31,388 | 15,443 | 13,690 | 1.13x |
+
+Retired instructions barely move (+1.0% and -2.1%): the gain is from running more of them in parallel, so cycles are the signal here.
+The absolute times are inflated by the machine load. Interleaving keeps the ratio usable, and cycles agree with it. Zen 5 is unchanged.
+
+## Against other libraries, Zen 5
+`bench/c/bench_pq.c`, one pinned core, 5 rounds, commit `e427984`. Ratios above 1 mean clever-pq is faster.
+
+| Operation | clever-pq | OpenSSL 4.1.1 | liboqs 0.16.0 |
+|---|--:|--:|--:|
+| ML-KEM-768 keygen | 5.63 us | 5.83x | 1.04x |
+| ML-KEM-768 encaps | 4.31 us | 4.91x | 1.52x |
+| ML-KEM-768 decaps | 6.66 us | 4.93x | 1.31x |
+| ML-KEM-1024 keygen | 6.93 us | 7.17x | 1.14x |
+| ML-KEM-1024 encaps | 6.26 us | 4.60x | 1.43x |
+| ML-KEM-1024 decaps | 8.63 us | 5.09x | 1.37x |
+| ML-DSA-44 keygen | 9.26 us | 2.83x | 1.24x |
+| ML-DSA-44 sign | 36.61 us | 2.44x | 1.14x |
+| ML-DSA-44 verify | 11.19 us | 1.70x | 1.17x |
+| ML-DSA-65 keygen | 16.60 us | 3.71x | 1.23x |
+| ML-DSA-65 sign | 54.58 us | 2.58x | 1.21x |
+| ML-DSA-65 verify | 16.39 us | 1.77x | 1.32x |
+| ML-DSA-87 keygen | 22.87 us | 2.68x | 1.32x |
+| ML-DSA-87 sign | 58.00 us | 2.57x | 1.21x |
+| ML-DSA-87 verify | 24.47 us | 1.89x | 1.30x |
+
+The narrowest lead is ML-KEM-768 keygen, 1.04x over liboqs.
+
+## Next bottlenecks
+- Zen 5 ML-KEM-768 keygen: H(ek) is 9 single permutations and the ninth matrix polynomial 3 more, together about half the time.
+- Mac ML-DSA signing: two-way mask sampling could use the three-way permutation; the inverse NTT is the largest non-Keccak cost.
+
 ## Not done yet
-- No comparison against OpenSSL, liboqs or pqclean has been run in this sprint. Every speedup here is against our own baseline.
+- No library comparison on the Mac (too loaded for wall times), none for SLH-DSA, and none against pqclean.
 - RSS has not been measured.
-- `dist/` has not been regenerated, so it does not contain these changes and the `dist/` step of `tests/run.sh` will fail.
-- `tools/sites.py --target wasm` reports one site under 0.4.2, in `pq_slhdsa_sha2_128s_sign_internal`. The baseline source reports the same one.
+- `dist/` does not contain these changes. `tools/dist.sh` fails with 0.4.2 at the Wasm step: the abort proof is rejected for the SLH-DSA signing exports and several SLH-DSA job functions. The two native C profiles generate and prove clean. So the full `tests/run.sh` gate has not passed.
+- `tools/sites.py --target wasm` points at the `hedged: Bool` argument of `pq_slhdsa_sha2_128s_sign_internal`. The baseline source gives the same report.
+- Wasm tests, the Lean proof build and the differential fuzzers have not been run.

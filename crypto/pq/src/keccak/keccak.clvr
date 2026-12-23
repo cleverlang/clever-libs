@@ -591,6 +591,10 @@ fun keccakF1600x2(s0: &mut Array<U64, 25>, s1: &mut Array<U64, 25>) {
   keccakP1600x2(s0, s1)
 }
 
+fun keccakF1600x3(s0: &mut Array<U64, 25>, s1: &mut Array<U64, 25>, s2: &mut Array<U64, 25>) {
+  keccakInterleaved3(s0, s1, s2)
+}
+
 fun keccakF1600Secret(s: &mut Array<Secret<U64>, 25>) {
   keccakP1600(s)
 }

@@ -1094,6 +1094,41 @@ fun mlkemSampleNtt2Hash(
   p.sub(256u64, 256u64).copyFrom(t1.sub(0u64, 256u64))
 }
 
+// Two matrix polynomials and one hash lane on the three-way permutation (narrow builds).
+fun mlkemSampleNtt2HashNarrow(
+  p: &mut Array<U16, 512>, seed0: &Array<U8, 34>, seed1: &Array<U8, 34>,
+  h: &mut Array<U64, 25>, msg: &Array<U8, 408>
+) {
+  var s0: Array<U64, 25> = [0u64; 25]
+  var s1: Array<U64, 25> = [0u64; 25]
+  var b0: Array<U8, 168> = [0u8; 168]
+  var b1: Array<U8, 168> = [0u8; 168]
+  var t0: Array<U16, 384> = [0u16; 384]
+  var t1: Array<U16, 384> = [0u16; 384]
+  shake128Start34(s0, seed0)
+  shake128Start34(s1, seed1)
+  var n0 = 0u64
+  var n1 = 0u64
+  for (blk in 0u64 until 3u64) {
+    for (w in 0u64 until 17u64) { h[w] = h[w] ^ msg.loadLe64(136u64 * blk + 8u64 * w) }
+    keccakF1600x3(s0, s1, h)
+    for (w in 0u64 until 21u64) {
+      b0.storeLe64(8u64 * w, s0[w])
+      b1.storeLe64(8u64 * w, s1[w])
+    }
+    if (n0 < 256u64) { n0 = mlkemRejBlock(t0, b0, n0) }
+    if (n1 < 256u64) { n1 = mlkemRejBlock(t1, b1, n1) }
+  }
+  for (blk in 0u64 until 0xFFFFFFFFu64) {
+    if (n0 >= 256u64 && n1 >= 256u64) { break }
+    shake128Block2(s0, s1, b0, b1)
+    if (n0 < 256u64) { n0 = mlkemRejBlock(t0, b0, n0) }
+    if (n1 < 256u64) { n1 = mlkemRejBlock(t1, b1, n1) }
+  }
+  p.sub(0u64, 256u64).copyFrom(t0.sub(0u64, 256u64))
+  p.sub(256u64, 256u64).copyFrom(t1.sub(0u64, 256u64))
+}
+
 // ---- Secret CBD2 sampling ----
 
 private inline fun vCbd2(nibbles: Secret<Vec<U8, 16>>): (Secret<Vec<U16, 8>>, Secret<Vec<U16, 8>>) {

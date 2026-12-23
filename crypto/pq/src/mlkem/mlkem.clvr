@@ -205,24 +205,58 @@ private fun mlkem768ExpandEk(a: &mut Array<U16, 2304>, tv: &mut Array<U16, 768>,
   }
 }
 
-// A-hat^T, t-hat and H(ek). The wide build hashes ek in a spare lane of the matrix permutations.
+private inline fun mlkemSeed(rho: &Array<U8, 32>, c: U16): Array<U8, 34> {
+  var seed: Array<U8, 34> = [0u8; 34]
+  seed.sub(0u64, 32u64).copyFrom(rho)
+  seed[32] = c.truncU8()
+  seed[33] = (c >> 8).truncU8()
+  seed
+}
+
+// The three-way permutation expands two polynomials of A-hat^T while it hashes ek.
+private fun mlkem768ExpandEkHashNarrow(
+  a: &mut Array<U16, 2304>, h: &mut Array<U8, 32>, rho: &Array<U8, 32>, ek: &Array<U8, 1184>
+) {
+  var st: Array<U64, 25> = [0u64; 25]
+  var last: Array<U8, 408> = [0u8; 408]
+  last.sub(0u64, 368u64).copyFrom(ek.sub(816u64, 368u64))
+  last[368] = 0x06u8
+  last[407] = 0x80u8
+  for (i in 0u64 until 3u64) {
+    val e = 2u64 * i
+    val s0 = mlkemSeed(rho, mlkemMatrixCoordinate(e / 3u64, e % 3u64, true))
+    val s1 = mlkemSeed(rho, mlkemMatrixCoordinate((e + 1u64) / 3u64, (e + 1u64) % 3u64, true))
+    if (i < 2u64) {
+      mlkemSampleNtt2HashNarrow(a.sub(512u64 * i, 512u64), s0, s1, st, ek.sub(408u64 * i, 408u64))
+    } else {
+      mlkemSampleNtt2HashNarrow(a.sub(512u64 * i, 512u64), s0, s1, st, last)
+    }
+  }
+  for (i in 0u64 until 4u64) { h.storeLe64(8u64 * i, st[i]) }
+  val r6 = mlkemSeed(rho, mlkemMatrixCoordinate(2u64, 0u64, true))
+  val r7 = mlkemSeed(rho, mlkemMatrixCoordinate(2u64, 1u64, true))
+  val r8 = mlkemSeed(rho, mlkemMatrixCoordinate(2u64, 2u64, true))
+  mlkemSampleNtt3(a.sub(1536u64, 256u64), a.sub(1792u64, 256u64), a.sub(2048u64, 256u64),
+                   r6, r7, r8)
+}
+
+// A-hat^T, t-hat and H(ek). A spare lane of the matrix permutations hashes ek.
 private fun mlkem768ExpandEkHash(
   a: &mut Array<U16, 2304>, tv: &mut Array<U16, 768>, h: &mut Array<U8, 32>, ek: &Array<U8, 1184>
 ) {
-  if (!PQ_WIDE_SIMD) {
-    mlkem768ExpandEk(a, tv, ek)
-    sha3_256(h, ek)
-    return
-  }
   var rho: Array<U8, 32> = [0u8; 32]
   rho.copyFrom(ek.sub(1152u64, 32u64))
-  var st: Array<U64, 25> = [0u64; 25]
-  val c = mlkemCoordinates8(0u64, 3u64, true)
-  mlkemSampleNtt7Hash(a.sub(0u64, 1792u64), rho, c, st, ek.sub(0u64, 408u64))
-  mlkemSampleNtt2Hash(a.sub(1792u64, 512u64), rho, mlkemMatrixCoordinate(2u64, 1u64, true),
-                      mlkemMatrixCoordinate(2u64, 2u64, true), st, ek.sub(408u64, 408u64))
-  val pos = shake256Absorb(st, 0u64, ek.sub(816u64, 368u64))
-  sha3_256Finish(h, st, pos)
+  if (PQ_WIDE_SIMD) {
+    var st: Array<U64, 25> = [0u64; 25]
+    val c = mlkemCoordinates8(0u64, 3u64, true)
+    mlkemSampleNtt7Hash(a.sub(0u64, 1792u64), rho, c, st, ek.sub(0u64, 408u64))
+    mlkemSampleNtt2Hash(a.sub(1792u64, 512u64), rho, mlkemMatrixCoordinate(2u64, 1u64, true),
+                        mlkemMatrixCoordinate(2u64, 2u64, true), st, ek.sub(408u64, 408u64))
+    val pos = shake256Absorb(st, 0u64, ek.sub(816u64, 368u64))
+    sha3_256Finish(h, st, pos)
+  } else {
+    mlkem768ExpandEkHashNarrow(a, h, rho, ek)
+  }
   for (i in 0u64 until 3u64) {
     mlkemDecode12Public(tv.sub(256u64 * i, 256u64), ek.sub(384u64 * i, 384u64))
   }
@@ -524,26 +558,61 @@ private fun mlkem1024ExpandEk(a: &mut Array<U16, 4096>, tv: &mut Array<U16, 1024
   }
 }
 
-// A-hat^T, t-hat and H(ek). The wide build hashes ek in a spare lane of the matrix permutations.
+// The three-way permutation expands two polynomials of A-hat^T while it hashes ek.
+private fun mlkem1024ExpandEkHashNarrow(
+  a: &mut Array<U16, 4096>, h: &mut Array<U8, 32>, rho: &Array<U8, 32>, ek: &Array<U8, 1568>
+) {
+  var st: Array<U64, 25> = [0u64; 25]
+  var last: Array<U8, 408> = [0u8; 408]
+  last.sub(0u64, 344u64).copyFrom(ek.sub(1224u64, 344u64))
+  last[344] = 0x06u8
+  last[407] = 0x80u8
+  for (i in 0u64 until 4u64) {
+    val e = 2u64 * i
+    val s0 = mlkemSeed(rho, mlkemMatrixCoordinate(e / 4u64, e % 4u64, true))
+    val s1 = mlkemSeed(rho, mlkemMatrixCoordinate((e + 1u64) / 4u64, (e + 1u64) % 4u64, true))
+    if (i < 3u64) {
+      mlkemSampleNtt2HashNarrow(a.sub(512u64 * i, 512u64), s0, s1, st, ek.sub(408u64 * i, 408u64))
+    } else {
+      mlkemSampleNtt2HashNarrow(a.sub(512u64 * i, 512u64), s0, s1, st, last)
+    }
+  }
+  for (i in 0u64 until 4u64) { h.storeLe64(8u64 * i, st[i]) }
+  val r8 = mlkemSeed(rho, mlkemMatrixCoordinate(2u64, 0u64, true))
+  val r9 = mlkemSeed(rho, mlkemMatrixCoordinate(2u64, 1u64, true))
+  val r10 = mlkemSeed(rho, mlkemMatrixCoordinate(2u64, 2u64, true))
+  mlkemSampleNtt3(a.sub(2048u64, 256u64), a.sub(2304u64, 256u64), a.sub(2560u64, 256u64),
+                   r8, r9, r10)
+  val r11 = mlkemSeed(rho, mlkemMatrixCoordinate(2u64, 3u64, true))
+  val r12 = mlkemSeed(rho, mlkemMatrixCoordinate(3u64, 0u64, true))
+  val r13 = mlkemSeed(rho, mlkemMatrixCoordinate(3u64, 1u64, true))
+  mlkemSampleNtt3(a.sub(2816u64, 256u64), a.sub(3072u64, 256u64), a.sub(3328u64, 256u64),
+                   r11, r12, r13)
+  val r14 = mlkemSeed(rho, mlkemMatrixCoordinate(3u64, 2u64, true))
+  val r15 = mlkemSeed(rho, mlkemMatrixCoordinate(3u64, 3u64, true))
+  mlkemSampleNtt2(a.sub(3584u64, 256u64), a.sub(3840u64, 256u64),
+                   r14, r15)
+}
+
+// A-hat^T, t-hat and H(ek). A spare lane of the matrix permutations hashes ek.
 private fun mlkem1024ExpandEkHash(
   a: &mut Array<U16, 4096>, tv: &mut Array<U16, 1024>, h: &mut Array<U8, 32>, ek: &Array<U8, 1568>
 ) {
-  if (!PQ_WIDE_SIMD) {
-    mlkem1024ExpandEk(a, tv, ek)
-    sha3_256(h, ek)
-    return
-  }
   var rho: Array<U8, 32> = [0u8; 32]
   rho.copyFrom(ek.sub(1536u64, 32u64))
-  var st: Array<U64, 25> = [0u64; 25]
-  for (batch in 0u64 until 2u64) {
-    val c = mlkemCoordinates8(7u64 * batch, 4u64, true)
-    mlkemSampleNtt7Hash(a.sub(1792u64 * batch, 1792u64), rho, c, st, ek.sub(408u64 * batch, 408u64))
+  if (PQ_WIDE_SIMD) {
+    var st: Array<U64, 25> = [0u64; 25]
+    for (batch in 0u64 until 2u64) {
+      val c = mlkemCoordinates8(7u64 * batch, 4u64, true)
+      mlkemSampleNtt7Hash(a.sub(1792u64 * batch, 1792u64), rho, c, st, ek.sub(408u64 * batch, 408u64))
+    }
+    mlkemSampleNtt2Hash(a.sub(3584u64, 512u64), rho, mlkemMatrixCoordinate(3u64, 2u64, true),
+                        mlkemMatrixCoordinate(3u64, 3u64, true), st, ek.sub(816u64, 408u64))
+    val pos = shake256Absorb(st, 0u64, ek.sub(1224u64, 344u64))
+    sha3_256Finish(h, st, pos)
+  } else {
+    mlkem1024ExpandEkHashNarrow(a, h, rho, ek)
   }
-  mlkemSampleNtt2Hash(a.sub(3584u64, 512u64), rho, mlkemMatrixCoordinate(3u64, 2u64, true),
-                      mlkemMatrixCoordinate(3u64, 3u64, true), st, ek.sub(816u64, 408u64))
-  val pos = shake256Absorb(st, 0u64, ek.sub(1224u64, 344u64))
-  sha3_256Finish(h, st, pos)
   for (i in 0u64 until 4u64) {
     mlkemDecode12Public(tv.sub(256u64 * i, 256u64), ek.sub(384u64 * i, 384u64))
   }
