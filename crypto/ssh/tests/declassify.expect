@@ -12,9 +12,11 @@ cipher.clvr put4b 4
 cipher.clvr chacha9p 8
 cipher.clvr chacha9o 8
 cipher.clvr xorOut 2
-cipher.clvr cpSeal 3
+cipher.clvr sealedLen 1
+cipher.clvr putTag 2
+cipher.clvr tagBad 1
+cipher.clvr crypted8 1
 cipher.clvr cpLength 1
-cipher.clvr cpOpen 1
 cipher.clvr nonceWords 2
 cipher.clvr crypted 1
 cipher.clvr xorIn 2

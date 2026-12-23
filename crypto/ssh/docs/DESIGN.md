@@ -47,9 +47,11 @@ honoured at any time, as in OpenSSH; before NEWKEYS anyone on the path can send 
 
 `chacha20-poly1305@openssh.com`: the MAC covers the encrypted length, so its 16-byte blocks sit 4
 bytes out of step with the body's. The bulk loop fuses 9 ChaCha blocks and 36 Poly1305 blocks per 576
-bytes, with a 4-byte carry between chunks when sealing. A packet with at most 128 body bytes is one 4-way batch whose
-lanes hold the header block (under the other key), the Poly1305 key and two body blocks. Opening is one
-pass; on a bad tag the output is cleared before the error is returned. The length is decrypted before
+bytes, with a 4-byte carry between chunks when sealing. A packet with at most 128 body bytes has
+functions of its own (`cpSealSmall`, `cpOpenSmall`) with small frames, since the secret part of a frame is erased
+after every call: one 4-way batch whose lanes are, when sealing, the header block (under the other key), the
+Poly1305 key and two body blocks. The small open checks the tag before it decrypts; the bulk open is one pass.
+Both clear the output on a bad tag before the error is returned. The length is decrypted before
 it is authenticated, as the cipher requires: it bounds how much to read and nothing else, and a packet of another
 size than announced is refused.
 

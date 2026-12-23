@@ -1527,9 +1527,100 @@ private fun gather(b: &mut Array<U8, 576>, from: U64, len: U64, p: U64, payload:
   }
 }
 
+// A body of at most CP_SMALL bytes: one four-way batch is all its keystream, and the frame to erase
+// afterwards stays small (the bulk functions' is several times as large).
+const CP_SMALL: U64 = 128u64
+
+inline fun sealedLen(n: U64, kw: Secret<U32>): U32 = declassify(lenSeal(n.truncU32(), kw))
+
+private inline fun putTag(o: &mut Array<U8, 16>, tag: &Array<Secret<U8>, 16>) {
+  o.storeLe64(0u64, declassify(tag.loadLe64(0u64)))
+  o.storeLe64(8u64, declassify(tag.loadLe64(8u64)))
+}
+
+// Only the verdict becomes public.
+private inline fun tagBad(t: &Array<U8, 16>, tag: &Array<Secret<U8>, 16>): Bool =
+  declassify(((t.loadLe64(0u64) ^ tag.loadLe64(0u64)) | (t.loadLe64(8u64) ^ tag.loadLe64(8u64))) != 0u64)
+
+inline fun crypted8(x: U64, ks: Secret<U64>): U64 = declassify(x ^ ks)
+
+// o ^= ks[at ..] for a body: o.len a multiple of 8, at most 128
+private inline fun xorSmall(o: &mut Bytes, ks: &Array<Secret<U8>, 256>, at: U64) {
+  val n = o.len
+  if (n > 128u64 || at > 128u64) { return }
+  for (i in 0u64 until n / 16u64) {
+    val p = 16u64 *% i
+    if (p <= 112u64 && p <= n && 16u64 <= n - p) {
+      crypted(Vec<U8, 16>.loadLe(o.sub(p, 16u64), 0u64), Vec<U8, 16>.loadLe(ks, at + p)).storeLe(o.sub(p, 16u64), 0u64)
+    }
+  }
+  val p = n / 16u64 * 16u64
+  if (p <= 120u64 && 8u64 <= n - p) {
+    o.sub(p, 8u64).storeLe64(0u64, crypted8(o.sub(p, 8u64).loadLe64(0u64), ks.loadLe64(at + p)))
+  }
+}
+
+// The tag of m (the encrypted length and body) under the one-time key at ks[at ..]
+private inline fun smallTag(ks: &Array<Secret<U8>, 256>, at: U64, m: &Bytes): Array<Secret<U8>, 16> {
+  val k = at & 64u64
+  val r0 = ks.loadLe64(k) & 0x0ffffffc0fffffffu64
+  val r1 = ks.loadLe64(k + 8u64) & 0x0ffffffc0ffffffcu64
+  val (f0, f1, f2) = polyLast(0u64, 0u64, 0u64, r0, r1, r1 +% (r1 >> 2), m)
+  var tag: Array<Secret<U8>, 16> = [0u8; 16]
+  writePolyTag(tag, f0, f1, f2, ks.loadLe64(k + 16u64), ks.loadLe64(k + 24u64))
+  tag
+}
+
+private fun cpSealSmall(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, payload: &Bytes, pad: &Array<U8, 32>): U64 {
+  val len = payload.len
+  if (len == 0u64 || len > CP_SMALL) { return SSH_ERR_SIZE }
+  val p = padLen(len, 8u64, 0u64)
+  val n = len +% 1u64 +% p
+  if (p > 32u64 || n > CP_SMALL || out.len < 20u64 || out.len - 20u64 < n || len > out.len - 5u64) { return SSH_ERR_SPACE }
+  var ks: Array<Secret<U8>, 256> = [0u8; 256]    // the header's block, the Poly1305 key's, the body's two
+  chacha4H(ks, chachaState(key, 32u64, seq), chachaState(key, 0u64, seq))
+  out.sub(0u64, 4u64).storeLe32(0u64, sealedLen(n, ks.loadLe32(0u64)))
+  out[4] = p.truncU8()
+  out.sub(5u64, len).copyFrom(payload)
+  for (i in 0u64 until p) { if (5u64 +% len +% i < out.len && i < 32u64) { out[5u64 +% len +% i] = pad[i] } }
+  xorSmall(out.sub(4u64, n), ks, 128u64)
+  val end = n + 4u64
+  val tag = smallTag(ks, 64u64, out.sub(0u64, end))
+  putTag(out.sub(end, 16u64), tag)
+  end + 16u64
+}
+
+// The tag is checked before anything is decrypted.
+private fun cpOpenSmall(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, pkt: &Bytes): U64 {
+  if (pkt.len < 20u64 || pkt.len > CP_SMALL + 20u64) { return SSH_ERR_SIZE }
+  val n = pkt.len - 20u64
+  if (!frameLenOk(n, 8u64, 0u64)) { return SSH_ERR_SIZE }
+  if (n == 0u64 || out.len < n - 1u64) { return SSH_ERR_SPACE }
+  var ks: Array<Secret<U8>, 256> = [0u8; 256]
+  chacha4Ks(ks, chachaState(key, 0u64, seq), 0u32)
+  val end = n + 4u64
+  val tag = smallTag(ks, 0u64, pkt.sub(0u64, end))
+  // nothing is decrypted yet; the output is cleared all the same, as the bulk path's is
+  if (tagBad(pkt.sub(end, 16u64), tag)) { out.sub(0u64, n - 1u64).fill(0u8); return SSH_ERR_MAC }
+  if (n > 128u64) { return SSH_ERR_SIZE }
+  var d: Array<U8, 128> = [0u8; 128]
+  d.sub(0u64, n).copyFrom(pkt.sub(4u64, n))
+  xorSmall(d.sub(0u64, n), ks, 64u64)
+  val padl = d[0].toU64()
+  if (!framePadOk(n, padl)) { out.sub(0u64, n - 1u64).fill(0u8); return SSH_ERR_FORMAT }
+  val m = n - 1u64
+  if (m > 127u64 || m > out.len) { return SSH_ERR_SPACE }
+  out.sub(0u64, m).copyFrom(d.sub(1u64, m))
+  framePayload(n, padl)
+}
+
 // Seals payload into out[0, 4 + body + 16) as packet number seq; the packet's length, or
 // SSH_ERR_SPACE. p = the padding length (padLen).
-fun cpSeal(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, payload: &Bytes, pad: &Array<U8, 32>): U64 {
+inline fun cpSeal(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, payload: &Bytes, pad: &Array<U8, 32>): U64 =
+  if (payload.len <= CP_SMALL - 5u64 && padLen(payload.len, 8u64, 0u64) +% payload.len < CP_SMALL) { cpSealSmall(out, key, seq, payload, pad) }
+  else { cpSealBulk(out, key, seq, payload, pad) }
+
+fun cpSealBulk(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, payload: &Bytes, pad: &Array<U8, 32>): U64 {
   if (payload.len == 0u64 || payload.len > MAX_PAYLOAD) { return SSH_ERR_SIZE }
   val p = padLen(payload.len, 8u64, 0u64)
   val n = payload.len +% 1u64 +% p
@@ -1539,7 +1630,7 @@ fun cpSeal(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, payload: &Byt
   var ks: Array<Secret<U8>, 576> = [0u8; 576]
   val (k, hw) = firstKs(ks, hs, st, n, true)
   if (k > 64u64) { return SSH_ERR_SPACE }
-  out.sub(0u64, 4u64).storeLe32(0u64, declassify(lenSeal(n.truncU32(), hw)))
+  out.sub(0u64, 4u64).storeLe32(0u64, sealedLen(n, hw))
   val r0 = ks.loadLe64(k) & 0x0ffffffc0fffffffu64
   val r1 = ks.loadLe64(k + 8u64) & 0x0ffffffc0ffffffcu64
   val s1 = r1 +% (r1 >> 2)
@@ -1605,8 +1696,7 @@ fun cpSeal(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, payload: &Byt
   val (f0, f1, f2) = polyLast(h0, h1, h2, r0, r1, s1, out.sub(from, end - from))
   var tag: Array<Secret<U8>, 16> = [0u8; 16]
   writePolyTag(tag, f0, f1, f2, k0, k1)
-  out.sub(end, 16u64).storeLe64(0u64, declassify(tag.loadLe64(0u64)))
-  out.sub(end, 16u64).storeLe64(8u64, declassify(tag.loadLe64(8u64)))
+  putTag(out.sub(end, 16u64), tag)
   end +% 16u64
 }
 
@@ -1620,7 +1710,10 @@ fun cpLength(key: &Array<Secret<U8>, 64>, seq: U32, hdr: &Array<U8, 4>): U64 {
 // Opens the whole packet pkt (encrypted length, body, tag) as packet number seq. The payload
 // goes to out[0 ..] and its length is returned. One pass: the body is written as it is
 // authenticated, and on any failure all of it is cleared before the error is returned.
-fun cpOpen(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, pkt: &Bytes): U64 {
+inline fun cpOpen(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, pkt: &Bytes): U64 =
+  if (pkt.len <= CP_SMALL + 20u64) { cpOpenSmall(out, key, seq, pkt) } else { cpOpenBulk(out, key, seq, pkt) }
+
+fun cpOpenBulk(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, pkt: &Bytes): U64 {
   if (pkt.len < 20u64 || pkt.len > MAX_PACKET +% 20u64) { return SSH_ERR_SIZE }
   val n = pkt.len - 20u64
   if (!frameLenOk(n, 8u64, 0u64)) { return SSH_ERR_SIZE }
@@ -1690,9 +1783,7 @@ fun cpOpen(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, pkt: &Bytes):
   val (f0, f1, f2) = polyLast(h0, h1, h2, r0, r1, s1, pkt.sub(from, end - from))
   var tag: Array<Secret<U8>, 16> = [0u8; 16]
   writePolyTag(tag, f0, f1, f2, k0, k1)
-  val diff = (pkt.sub(end, 16u64).loadLe64(0u64) ^ tag.loadLe64(0u64)) |
-    (pkt.sub(end, 16u64).loadLe64(8u64) ^ tag.loadLe64(8u64))
-  val bad = declassify(diff != 0u64)
+  val bad = tagBad(pkt.sub(end, 16u64), tag)
   if (bad || !framePadOk(n, padl)) {
     if (n - 1u64 <= out.len) { out.sub(0u64, n - 1u64).fill(0u8) }
     return if (bad) { SSH_ERR_MAC } else { SSH_ERR_FORMAT }

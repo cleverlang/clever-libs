@@ -25,6 +25,9 @@ P
   else echo "SURVIVED $1"; bad=1; fi
 }
 mutant "chacha ignores the tag" cipher.clvr 'if (bad || !framePadOk(n, padl))' 'if (!framePadOk(n, padl))'
+mutant "chacha's small open ignores the tag" cipher.clvr 'if (tagBad(pkt.sub(end, 16u64), tag)) { out.sub(0u64, n - 1u64).fill(0u8); return SSH_ERR_MAC }' ''
+mutant "a failed small open leaves the output as it was" cipher.clvr 'if (tagBad(pkt.sub(end, 16u64), tag)) { out.sub(0u64, n - 1u64).fill(0u8); return SSH_ERR_MAC }' 'if (tagBad(pkt.sub(end, 16u64), tag)) { return SSH_ERR_MAC }'
+mutant "a small body's last eight bytes go out in the clear" cipher.clvr 'if (p <= 120u64 && 8u64 <= n - p) {' 'if (p <= 120u64 && 8u64 < n - p) {'
 mutant "gcm ignores the tag" cipher.clvr 'if (declassify(diff != 0u64)) { return SSH_ERR_MAC }' ''
 mutant "gcm's batches start a block late" cipher.clvr 'ctx, iv0, iv1, 9u32)' 'ctx, iv0, iv1, 10u32)'
 mutant "gcm's whole groups start a block late" cipher.clvr 'ctrAt(b0, 2u32), ctrAt(b0, 3u32)' 'ctrAt(b0, 3u32), ctrAt(b0, 3u32)'
