@@ -67,7 +67,11 @@ fun otherChild(d: &Bytes, v: U64, w: U64, lab: U64): U64 {
   var r = 0u64
   for (c in lo until hi) {
     if (c >= lo +% 96u64) { break }
-    if (g8(d, lOff +% c) == lab) { r = c; break }
+    val at = g8(d, lOff +% c)
+    if (at >= lab) {                 // siblings are in label order
+      if (at == lab) { r = c }
+      break
+    }
   }
   r
 }
