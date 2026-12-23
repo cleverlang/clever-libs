@@ -92,6 +92,6 @@ The narrowest lead is ML-KEM-768 keygen, 1.04x over liboqs.
 ## Not done yet
 - No library comparison on the Mac (too loaded for wall times), none for SLH-DSA, and none against pqclean.
 - RSS has not been measured.
-- `dist/` does not contain these changes. `tools/dist.sh` fails with 0.4.2 at the Wasm step: the abort proof is rejected for the SLH-DSA signing exports and several SLH-DSA job functions. The two native C profiles generate and prove clean. So the full `tests/run.sh` gate has not passed.
+- `dist/` does not contain these changes. `tools/dist.sh` fails with 0.4.2 at the Wasm step: the abort proof is rejected for the SLH-DSA signing exports and several SLH-DSA job functions. The untouched baseline fails on the same 54 functions, so this is not caused by the sprint. The two native C profiles generate and prove clean. So the full `tests/run.sh` gate has not passed.
 - `tools/sites.py --target wasm` points at the `hedged: Bool` argument of `pq_slhdsa_sha2_128s_sign_internal`. The baseline source gives the same report.
-- Wasm tests, the Lean proof build and the differential fuzzers have not been run.
+- The Lean proofs build. Wasm tests and the differential fuzzers have not been run.
