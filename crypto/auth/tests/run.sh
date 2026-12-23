@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Full verification gate for clever-auth:
-#  1. Obligations: clever check; 26 Clever kernel laws (bv/decide); 64 hand-written standalone
+#  1. Obligations: clever check; 30 Clever kernel laws (bv/decide); 64 hand-written standalone
 #     Lean 4 kernel theorems (0 sorry/axiom/admit/native_decide, audited by AuthProofs.Audit);
 #     20/20 @noabort(strict) exports matching tests/noabort.expect; 0 trap sites on C & Wasm;
 #     0 __builtin_trap in dist/clever_auth.c; 0 reachable trap checks in dist/clever_auth.wasm
