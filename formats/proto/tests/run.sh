@@ -32,44 +32,71 @@ if grep -nE '\bunsafe\b' src/*.clvr; then fail "unsafe in src/"; fi
 python3 -I tests/tables.py || fail "UTF-8 tables"
 python3 -I tests/compiler.py || fail "schema compiler"
 
-step "laws"
-tools/heavy.sh tools/prove.sh src/laws.clvr "$OUT/laws.proofs.json" > "$OUT/laws.log" 2>&1 || { tail -20 "$OUT/laws.log"; fail "clever prove src/laws.clvr"; }
-n=$(grep -c '^proven' "$OUT/laws.log" || true)
-[[ $n == $(grep -c '^law ' src/laws.clvr) ]] || fail "$n laws proven of $(grep -c '^law ' src/laws.clvr)"
-grep -E '^law' src/tested.clvr | sed -E 's/^law ([a-z0-9_]+).*/\1/' | diff -u tests/tested_laws.txt - || fail "tests/tested_laws.txt"
-$C test src/tested.clvr --n $([[ $full == 1 ]] && echo 50000 || echo 5000) > "$OUT/tested.log" 2>&1 || { cat "$OUT/tested.log"; fail "a tested law fails"; }
-grep -q ", 0 failed, 0 untested" "$OUT/tested.log" || fail "a tested law fails"
-echo "   $n laws proven, $(grep -c . tests/tested_laws.txt) tested"
+# The steps below do not depend on each other and run side by side, each with its output in
+# out/test/step-NAME.log; what they check, and that every one must pass, is as if in a row.
+laws() {
+  tools/heavy.sh tools/prove.sh src/laws.clvr "$OUT/laws.proofs.json" > "$OUT/laws.log" 2>&1 || { tail -20 "$OUT/laws.log"; fail "clever prove src/laws.clvr"; }
+  n=$(grep -c '^proven' "$OUT/laws.log" || true)
+  [[ $n == $(grep -c '^law ' src/laws.clvr) ]] || fail "$n laws proven of $(grep -c '^law ' src/laws.clvr)"
+  echo "   $n laws proven"
+}
+tested() {
+  grep -E '^law' src/tested.clvr | sed -E 's/^law ([a-z0-9_]+).*/\1/' | diff -u tests/tested_laws.txt - || fail "tests/tested_laws.txt"
+  $C test src/tested.clvr --n $([[ $full == 1 ]] && echo 50000 || echo 5000) > "$OUT/tested.log" 2>&1 || { cat "$OUT/tested.log"; fail "a tested law fails"; }
+  grep -q ", 0 failed, 0 untested" "$OUT/tested.log" || fail "a tested law fails"
+  echo "   $(grep -c . tests/tested_laws.txt) laws tested"
+}
+obligations() {
+  tools/heavy.sh tools/prove.sh src/api.clvr "$OUT/api.proofs.json" > "$OUT/api.log" 2>&1 || { tail -20 "$OUT/api.log"; fail "clever prove src/api.clvr"; }
+  grep '^noabort' "$OUT/api.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "noabort obligations"
+  [[ $(grep -c '^@noabort(strict)$' src/api.clvr) == $(grep -c '^export fun' src/api.clvr) ]] || fail "an export is not @noabort(strict)"
+  echo "   $(grep -c . tests/noabort.expect) exports @noabort(strict), proven"
+}
+sites() {
+  python3 -I tools/sites.py src/api.clvr --target $1 > "$OUT/sites-$1.log" 2>&1 || fail "sites.py"
+  grep -q '^no trap sites$' "$OUT/sites-$1.log" || { cat "$OUT/sites-$1.log"; fail "trap sites ($1)"; }
+  echo "   no trap site ($1)"
+}
+dist() {
+  tools/heavy.sh tools/dist.sh "$OUT/dist" | sed 's/^/   /'
+  for f in clever_proto.c clever_proto.h clever_proto.wasm; do cmp "$OUT/dist/$f" "dist/$f" || fail "dist/$f is stale: run tools/dist.sh"; done
+  clang -std=c11 -O2 -Wall -Wextra -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-label -Wno-unused-parameter -Werror -Idist tests/c/smoke.c dist/clever_proto.c -o "$OUT/smoke" && "$OUT/smoke" | sed 's/^/   /' || fail "smoke"
+  node --no-maglev tests/wasm/run.mjs dist/clever_proto.wasm --smoke | sed 's/^/   /'
+  [[ ${PIPESTATUS[0]} == 0 ]] || fail "wasm smoke"
+}
+utf8() { tools/heavy.sh out/test/utf8 | sed 's/^/   /'; [[ ${PIPESTATUS[0]} == 0 ]] || fail "utf8"; }
+vectors() { python3 -I tests/vectors.py | sed 's/^/   /'; [[ ${PIPESTATUS[0]} == 0 ]] || fail "vectors"; }
+difftest() {
+  tools/heavy.sh python3 -I tests/difftest.py --n 20000 --seed $1 --san --wasm dist/clever_proto.wasm | sed 's/^/   /'
+  [[ ${PIPESTATUS[0]} == 0 ]] || fail "difftest seed $1"
+}
+fuzz() {
+  tools/heavy.sh out/test/fuzz $([[ $full == 1 ]] && echo 60000 || echo 20000) $1 out/test/cases-1.bin 2> "$OUT/fuzz-$1.err" | sed 's/^/   /'
+  [[ ${PIPESTATUS[0]} == 0 ]] || { grep -a 'fuzz:\|ERROR\|runtime error' "$OUT/fuzz-$1.err" | tail -5; fail "fuzz seed $1"; }
+}
+all() {  # runs each argument ("NAME ARG") at once, prints their outputs in order
+  local pids=() i=0 bad=0
+  for x in "$@"; do ( $x ) > "$OUT/step-${x// /-}.log" 2>&1 & pids+=($!); done
+  for x in "$@"; do
+    wait "${pids[$i]}" || bad=1
+    cat "$OUT/step-${x// /-}.log"; i=$((i + 1))
+  done
+  return $bad
+}
 
-step "obligations"
-tools/heavy.sh tools/prove.sh src/api.clvr "$OUT/api.proofs.json" > "$OUT/api.log" 2>&1 || { tail -20 "$OUT/api.log"; fail "clever prove src/api.clvr"; }
-grep '^noabort' "$OUT/api.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || fail "noabort obligations"
-[[ $(grep -c '^@noabort(strict)$' src/api.clvr) == $(grep -c '^export fun' src/api.clvr) ]] || fail "an export is not @noabort(strict)"
-for t in c wasm; do
-  python3 -I tools/sites.py src/api.clvr --target $t > "$OUT/sites-$t.log" 2>&1 || fail "sites.py"
-  grep -q '^no trap sites$' "$OUT/sites-$t.log" || { cat "$OUT/sites-$t.log"; fail "trap sites ($t)"; }
-done
-echo "   $(grep -c . tests/noabort.expect) exports @noabort(strict), proven; no trap site (C, wasm)"
-
-step "dist"
-tools/heavy.sh tools/dist.sh "$OUT/dist" | sed 's/^/   /'
-for f in clever_proto.c clever_proto.h clever_proto.wasm; do cmp "$OUT/dist/$f" "dist/$f" || fail "dist/$f is stale: run tools/dist.sh"; done
-clang -std=c11 -O2 -Wall -Wextra -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-label -Wno-unused-parameter -Werror -Idist tests/c/smoke.c dist/clever_proto.c -o "$OUT/smoke" && "$OUT/smoke" | sed 's/^/   /' || fail "smoke"
-node --no-maglev tests/wasm/run.mjs dist/clever_proto.wasm --smoke | sed 's/^/   /'
-[[ ${PIPESTATUS[0]} == 0 ]] || fail "wasm smoke"
+step "laws, obligations, dist"
+all laws tested obligations "sites c" "sites wasm" dist || exit 1
 
 step "vectors, differential, fuzz"
 tools/heavy.sh tools/build_test.sh > "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; fail "build"; }
-tools/heavy.sh out/test/utf8 | sed 's/^/   /'; [[ ${PIPESTATUS[0]} == 0 ]] || fail "utf8"
-python3 -I tests/vectors.py | sed 's/^/   /'; [[ ${PIPESTATUS[0]} == 0 ]] || fail "vectors"
-for seed in $([[ $full == 1 ]] && echo 1 2 3 || echo 1); do
-  tools/heavy.sh python3 -I tests/difftest.py --n 20000 --seed $seed --san --wasm dist/clever_proto.wasm | sed 's/^/   /'
-  [[ ${PIPESTATUS[0]} == 0 ]] || fail "difftest seed $seed"
-done
-for seed in $([[ $full == 1 ]] && echo 11 12 13 14 || echo 11); do
-  tools/heavy.sh out/test/fuzz $([[ $full == 1 ]] && echo 60000 || echo 20000) $seed out/test/cases-1.bin 2> "$OUT/fuzz.err" | sed 's/^/   /'
-  [[ ${PIPESTATUS[0]} == 0 ]] || { grep -a 'fuzz:\|ERROR\|runtime error' "$OUT/fuzz.err" | tail -5; fail "fuzz seed $seed"; }
-done
+# (the fuzzer starts from seed 1's cases)
+if [[ $full == 1 ]]; then
+  all utf8 vectors "difftest 1" "difftest 2" "difftest 3" || exit 1
+  all "fuzz 11" "fuzz 12" "fuzz 13" "fuzz 14" || exit 1
+else
+  all utf8 vectors "difftest 1" || exit 1
+  all "fuzz 11" || exit 1
+fi
 
 if [[ $full == 1 ]]; then
   step "planted bugs"

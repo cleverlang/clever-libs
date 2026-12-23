@@ -12,14 +12,14 @@ a plain C ABI and to a WebAssembly module with no imports.
 - **Zero copy.** A message decodes into a caller's arena of words; strings and bytes are spans of
   the input. Merging, packed and unpacked forms, oneofs, `optional` and recursive types included.
 - **Deterministic encoding**, in one backward pass, without a size pass.
-- **Proven laws.** 99 laws by the Clever kernel: the varint codec against its byte-by-byte
+- **Proven laws.** 104 laws by the Clever kernel: the varint codec against its byte-by-byte
   definition, ZigZag, tags, little-endian words, cursors that never wrap, the UTF-8 tables. The
   loops and the message code are tested, not proven; [docs/DESIGN.md](docs/DESIGN.md) §7 says
   exactly what is which.
 - **Tested against everyone.** An independent model, C++ protobuf 36.2, upb and prost 0.14.6 on
   60,000 random valid and malformed messages (natively, under ASan/UBSan, in wasm); 240,000
-  fuzz iterations under ASan/UBSan; 1,622 vectors with expected results; UTF-8 on 65 million
-  strings; 38 planted bugs, all caught.
+  fuzz iterations under ASan/UBSan; 2,219 vectors with expected results; UTF-8 on 65 million
+  strings; 49 planted bugs, all caught.
 - **Speed.** [BENCHMARKS.md](BENCHMARKS.md) has every row, with what each library does
   differently. Two final sessions (Apple M5 Max, 26 rows; ratio = Clever's time /
   the other's; within 5% is a tie): against **prost** 26 wins of 26 (geometric mean 0.35 to 0.36);
