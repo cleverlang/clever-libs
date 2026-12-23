@@ -468,11 +468,14 @@ fun kadXorDist(out: &mut Array<U8, 32>, a: &Array<U8, 32>, b: &Array<U8, 32>) {
 // Compare XOR distance to `target`:
 // returns -1 if (target^a) < (target^b), 0 if equal, +1 if (target^a) > (target^b).
 fun kadXorCmp(target: &Array<U8, 32>, a: &Array<U8, 32>, b: &Array<U8, 32>): I32 {
-  for (i in 0u64 until 32u64) {
-    val da = target[i] ^ a[i]
-    val db = target[i] ^ b[i]
-    if (da < db) { return -1i32 }
-    if (da > db) { return 1i32 }
+  // The first differing byte decides, so comparing big-endian words gives the same order.
+  for (i in 0u64 until 4u64) {
+    val x = a.loadBe64(8u64 *% i)
+    val y = b.loadBe64(8u64 *% i)
+    if (x != y) {
+      val t = target.loadBe64(8u64 *% i)
+      return if ((t ^ x) < (t ^ y)) { -1i32 } else { 1i32 }
+    }
   }
   0i32
 }
@@ -505,9 +508,11 @@ fun kadCpl(a: &Array<U8, 32>, b: &Array<U8, 32>): U64 {
 inline fun kadBucketOfCpl(cpl: U64): U64 = if (cpl >= 256u64) { 255u64 } else { cpl }
 
 fun kadKeysEqual(a: &Array<U8, 32>, b: &Array<U8, 32>): Bool {
-  var diff = 0u8
-  for (i in 0u64 until 32u64) { diff = diff | (a[i] ^ b[i]) }
-  diff == 0u8
+  // The keys are hashes: unequal ones almost always differ in the first word.
+  if (a.loadLe64(0u64) != b.loadLe64(0u64)) { return false }
+  ((a.loadLe64(8u64) ^ b.loadLe64(8u64)) |
+    (a.loadLe64(16u64) ^ b.loadLe64(16u64)) |
+    (a.loadLe64(24u64) ^ b.loadLe64(24u64))) == 0u64
 }
 
 // ---- Bounded Routing Table (256 k-buckets, K=20, LRU + Liveness Eviction) -------------------
@@ -730,35 +735,36 @@ fun kadTableClosestK(
   outSlots: &mut Array<U16, 20>
 ): U64 {
   for (i in 0u64 until KAD_K) { outSlots[i] = KAD_NO_IDX }
+  // dist[j] is the leading 64 bits of the distance of outSlots[j]. The other 192 bits are
+  // compared only on a tie.
+  var dist: Array<U64, 20> = [0u64; 20]
+  val t0 = targetKey.loadBe64(0u64)
   var count = 0u64
   val cap = if (entries.len > 65534u64) { 65534u64 } else { entries.len }
   for (i in 0u64 until cap) {
     if (entries[i].used != 0u8 && entries[i].alive != 0u8) {
-      // Find insertion position in outSlots[0 .. count)
-      var pos = count
-      for (j in 0u64 until count) {
-        if (j < KAD_K) {
-          val curSlot = outSlots[j].toU64()
-          if (curSlot < entries.len && kadXorCmp(targetKey, entries[i].keyHash, entries[curSlot].keyHash) < 0i32) {
-            pos = j
-            break
+      val d = t0 ^ entries[i].keyHash.loadBe64(0u64)
+      if (count < KAD_K || d <= dist[19]) {
+        // Insertion sort from the far end; equal keys keep slot order.
+        var pos = count
+        while (pos > 0u64 && pos <= KAD_K) decreases (pos) {
+          val j = pos - 1u64
+          val dj = dist[j]
+          if (dj < d) { break }
+          val cur = outSlots[j].toU64()
+          if (dj == d && (cur >= entries.len ||
+              kadXorCmp(targetKey, entries[i].keyHash, entries[cur].keyHash) >= 0i32)) { break }
+          if (pos < KAD_K) {
+            dist[pos] = dj
+            outSlots[pos] = outSlots[j]
           }
+          pos = j
         }
-      }
-      if (pos < KAD_K) {
-        val newCount = if (count < KAD_K) { count +% 1u64 } else { KAD_K }
-        // Shift right from newCount-1 down to pos+1
-        if (newCount > pos +% 1u64) {
-          val shifts = newCount - 1u64 - pos
-          for (s in 0u64 until shifts) {
-            val dstIdx = (newCount - 1u64) - s
-            if (dstIdx > 0u64 && dstIdx < KAD_K) {
-              outSlots[dstIdx] = outSlots[dstIdx - 1u64]
-            }
-          }
+        if (pos < KAD_K) {
+          dist[pos] = d
+          outSlots[pos] = i.truncU16()
+          if (count < KAD_K) { count = count +% 1u64 }
         }
-        outSlots[pos] = i.truncU16()
-        count = newCount
       }
     }
   }

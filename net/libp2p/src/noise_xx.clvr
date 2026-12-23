@@ -1,7 +1,7 @@
 package libp2p
 
-import crypto.{x25519, x25519_base}
-import tls13.{aeadSeal, aeadOpen, hmac, sha256Pub, ed25519PublicKey, ed25519Sign, ed25519Verify}
+import crypto.{x25519}
+import tls13.{x25519Base, aeadSeal, aeadOpen, hmac, sha256Pub, ed25519PublicKey, ed25519Sign, ed25519Verify}
 import proto.{ld64, rdVar, skipValue, tagVal, tagLen, tagOk, tagField, tagWire, isError, WT_LEN, putTag, putVar, putSpanLong}
 
 // libp2p Noise XX (`Noise_XX_25519_ChaChaPoly_SHA256`) per Noise Protocol Framework Rev 34
@@ -247,9 +247,9 @@ fun noiseInit(
   var idPub: Array<U8, 32> = [0u8; 32]
   ed25519PublicKey(idPub, idSeed)
   var sPub: Array<U8, 32> = [0u8; 32]
-  x25519_base(sPub, staticPriv)
+  x25519Base(sPub, staticPriv)
   var ePub: Array<U8, 32> = [0u8; 32]
-  x25519_base(ePub, ephPriv)
+  x25519Base(ePub, ephPriv)
 
   var idS: Array<Secret<U8>, 32> = [0u8; 32]
   var sP: Array<Secret<U8>, 32> = [0u8; 32]
