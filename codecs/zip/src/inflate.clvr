@@ -23,13 +23,18 @@ package zip
 //   a stream that consumes any of them is truncated.
 
 // ---------------------------------------------------------------- the inflater's workspace
-const INF_LITLEN: U64 = 0u64        // 4096 entries: 2^11 primary + subtables (libdeflate's ENOUGH: 2342)
-const INF_DIST: U64 = 16384u64      // 1024 entries: 2^9 primary + subtables (ENOUGH: 592)
-const INF_PRE: U64 = 20480u64       // 128 entries: the code length code, 7 bits
-const INF_LENS: U64 = 20992u64      // 352 code lengths, one byte each (litlen + dist at +32)
-const INF_SORT: U64 = 21344u64      // 320 U16: symbols sorted by code length
-const INF_STATE: U64 = 21984u64     // the decoder's state between its loops (U64 slots below)
-const INF_WS: U64 = 22048u64
+const INF_TOT: U64 = 0u64           // 4096 U8: the steps' totals (huffdec.clvr, fuseSteps); at 0
+                                    // because every step's lookup waits for the one before
+const INF_LITLEN: U64 = 4096u64     // 4096 entries: 2^11 primary + subtables (libdeflate's ENOUGH: 2342),
+                                    // only for little input; else the canonical code (fuseSteps)
+const INF_DIST: U64 = 20480u64      // 1024 entries: 2^9 primary + subtables (ENOUGH: 592)
+const INF_PRE: U64 = 24576u64       // 128 entries: the code length code, 7 bits
+const INF_LENS: U64 = 25088u64      // 352 code lengths, one byte each (litlen + dist at +32)
+const INF_CANON: U64 = 25119u64     // 1 if INF_LITLEN holds the canonical code (litFind), 0 for a table
+const INF_SORT: U64 = 25440u64      // 320 U16: symbols sorted by code length
+const INF_STATE: U64 = 26080u64     // the decoder's state between its loops (U64 slots below)
+const INF_STEP: U64 = 26144u64      // 4096 U64: the steps
+const INF_WS: U64 = 58912u64
 
 const S_BB: U64 = 0u64
 const S_NB: U64 = 8u64
@@ -37,16 +42,32 @@ const S_IP: U64 = 16u64
 const S_OVER: U64 = 24u64
 const S_OP: U64 = 32u64
 const S_WMAX: U64 = 40u64
+const S_MODE: U64 = 48u64           // where the stream is: M_HEADER.., + M_LAST, + M_FIXED
+const S_LEFT: U64 = 56u64           // M_STORED: the bytes of the block still to copy
+
+const M_HEADER: U64 = 0u64          // before a block's header
+const M_CODES: U64 = 1u64           // in a block whose tables are built
+const M_STORED: U64 = 2u64
+const M_END: U64 = 3u64             // after the final block
+const M_LAST: U64 = 4u64            // the current block is the final one
+const M_FIXED: U64 = 8u64           // the tables are the fixed codes'
 
 const LIT_BITS: U64 = 11u64
 const DIST_BITS: U64 = 9u64
-const FAST_OUT: U64 = 560u64        // up to 3 multi-lit entries (<= 9 B) + match (<= 511 + 16 B overrun)
-const TRIPLES_MIN_IN: U64 = 2048u64 // input left below which a dynamic block gets no multi-literal entries
-const FAST_IN: U64 = 32u64          // three refills of at most 7 bytes, each loading 8
+const FAST_OUT: U64 = 560u64        // two steps (<= 65 B each + 32), or a match (<= 511 + 31 B overrun)
+const MATCH_OUT: U64 = 292u64       // a match (<= 258 B) and the overrun of its copy (<= 31 B)
+const TABLE_OUT: U64 = 296u64       // three literals and a match (tableBlock)
+const STEADY: U64 = 131072u64      // past any distance a step can hold, whatever its bits (< 2 * 2^16)
+const FAST_IN: U64 = 16u64          // one refill of at most 7 bytes, loading 8
 
 // A block decoder's result besides 0 (fastBlock: the room ran out) and the error codes,
 // which are all below ERR_MAX.
 const BLOCK_END: U64 = 0x100u64
+
+// inflateRun's results besides 0 (the end) and the error codes.
+const NEED_IN: U64 = 0x101u64
+const NEED_OUT: U64 = 0x102u64
+const HEADER_IN: U64 = 640u64       // more than any block header takes (at most 286 + 30 lengths of 14 bits, and 74)
 
 inline fun stGet(tw: &Bytes, slot: U64): U64 =
   if (tw.len >= INF_WS) { tw.loadLe64(INF_STATE + (slot & 56u64)) } else { 0u64 }
@@ -55,14 +76,22 @@ inline fun stSet(tw: &mut Bytes, slot: U64, v: U64) {
   if (tw.len >= INF_WS) { tw.storeLe64(INF_STATE + (slot & 56u64), v) }
 }
 
+// The entry of the literal/length codeword at the start of bb; for a pointer to a subtable
+// (only there with small input) its first LIT_BITS bits are still to be dropped.
+inline fun litEntryAt(tw: &Bytes, bb: U64): U32 =
+  if (tw.len >= INF_WS && tw[INF_CANON] != 0u8) { litFind(tw, INF_LITLEN, bb) } else { litEntry(tw, bb & 2047u64) }
+
 inline fun litEntry(tw: &Bytes, i: U64): U32 =
   if (tw.len >= INF_WS) { tw.loadLe32(INF_LITLEN + (i & 4095u64) * 4u64) } else { E_EXC | E_BAD }
 
 inline fun distEntry(tw: &Bytes, i: U64): U32 =
   if (tw.len >= INF_WS) { tw.loadLe32(INF_DIST + (i & 1023u64) * 4u64) } else { E_EXC | E_BAD }
 
-inline fun preEntry(tw: &Bytes, i: U64): U32 =
-  if (tw.len >= INF_WS) { tw.loadLe32(INF_PRE + (i & 127u64) * 4u64) } else { 0u32 }
+inline fun stepTotal(tw: &Bytes, i: U64): U64 =
+  if (tw.len >= INF_WS) { tw[INF_TOT + (i & 4095u64)].toU64() } else { 128u64 }
+
+inline fun stepAt(tw: &Bytes, i: U64): U64 =
+  if (tw.len >= INF_WS) { tw.loadLe64(INF_STEP + (i & 4095u64) * 8u64) } else { 0u64 }
 
 // The bits an entry consumes (at most 28: a codeword of 15 and 13 extra bits). The mask is
 // 63, not 31, so that a shift by it is one instruction (the hardware's own mask).
@@ -107,7 +136,7 @@ const PERIOD_NEXT: Array<U8, 128> = [
 // Rare short-distance matches (dist 2..15, < 1% of matches): kept out of line so the fast
 // loop stays compact and avoids register spills.
 fun copyMatchSlow(out: &mut Bytes, op: U64, dist: U64, len: U64) {
-  if (dist < 2u64 || dist >= 16u64 || dist > op || len > 512u64 || op > out.len || out.len - op < 528u64) { return }
+  if (dist < 2u64 || dist >= 16u64 || dist > op || len > 258u64 || op > out.len || out.len - op < MATCH_OUT) { return }
   val s = op - dist
   if (dist >= 8u64) {
     out.storeLe64(op, out.loadLe64(s))
@@ -161,9 +190,9 @@ fun copyMatchSlow(out: &mut Bytes, op: U64, dist: U64, len: U64) {
 }
 
 // Copies the match of `len` bytes at distance `dist` to out[op..], writing at most 31
-// bytes past its end (the fast loop's room: 1 <= dist <= op, len <= 512, out.len - op >= 528).
+// bytes past its end (the fast loops' room: 1 <= dist <= op, len <= 258, out.len - op >= MATCH_OUT).
 inline fun copyMatch(out: &mut Bytes, op: U64, dist: U64, len: U64) {
-  if (dist == 0u64 || dist > op || len > 512u64 || op > out.len || out.len - op < 528u64) { return }
+  if (dist == 0u64 || dist > op || len > 258u64 || op > out.len || out.len - op < MATCH_OUT) { return }
   val s = op - dist
   if (dist >= 16u64) {
     // the first 32 bytes without a test (most matches are at most 32 long; the room above
@@ -202,15 +231,18 @@ inline fun copyMatch(out: &mut Bytes, op: U64, dist: U64, len: U64) {
   }
 }
 
-// The fast loop over one block with tables at INF_LITLEN and INF_DIST, from the state in
-// tw (saved back on exit): 0 when the input or output room ran out (the slow loop takes
-// over), BLOCK_END at the end of the block, or an error code.
+// The fast loop over one block with tables at INF_LITLEN, INF_DIST and the steps of both,
+// from the state in tw (saved back on exit): 0 when the input or output room ran out (the
+// slow loop takes over), BLOCK_END at the end of the block, or an error code.
 //
-// `e` holds the next primary litlen entry, preloaded before the refill so its table load
-// overlaps the refill (after 4 primary literal entries of <= 11 bits each from nb >= 56,
-// >= 12 valid bits remain for the 5th lookup before refilling). When a non-literal follows
-// 1..3 literal entries, we keep that already-loaded entry, refill, and fall straight into
-// match/subtable/EOB decoding without looking it up again.
+// Each turn refills once and takes two steps, or decodes one symbol from the primary
+// tables. `t` holds the total of the next step, looked up in the bits left before the
+// refill: the lookups then form a chain of one shift, one mask and one byte load per step,
+// and the refill, the step's fields and the copy run beside it. When fewer than 11 bits
+// are left the turn looks it up again after the refill. A step whose distance passes the
+// start of the output is decoded from the primary tables, which report it (or, for a
+// literal, decode it: STEP_FAR passes it for the first 1 KiB). Past STEADY no distance can,
+// and the inner loop takes steps without looking.
 fun fastBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes): U64 {
   if (tw.len < INF_WS || end > src.len) { return ERR_ARGUMENT }
   var bb = stGet(tw, S_BB)
@@ -222,99 +254,156 @@ fun fastBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes): U64 {
   if (end < FAST_IN || out.len < FAST_OUT) { return 0u64 }
   val ipMax = end - FAST_IN
   val opMax = out.len - FAST_OUT
-  if (ip > ipMax || op > opMax) { return 0u64 }
-  // initial refill and preload of the first primary litlen entry
-  bb = bb | (src.loadLe64(ip) << nb)
-  ip = ip + 7u64 - ((nb >> 3) & 7u64)
-  nb = (nb | 56u64) & 63u64
-  var e = litEntry(tw, bb & 2047u64)
-  // each step writes at least one byte or ends the loop
-  for (it in 0u64 until out.len) {
-    if (ip > ipMax || op > opMax) { break }
-    var doMatch = true
-    val nl1 = ((e >> 6) & 3u32).toU64()
-    if (nl1 != 0u64) {
-      // up to four primary literal entries (1..3 literals each = up to 12 literals per refill)
-      val b1 = eUse(e)
-      val bb1 = bb >> b1
-      val e2 = litEntry(tw, bb1 & 2047u64)
-      out.storeLe32(op, e >> 8)
-      op = op + nl1
-      val nl2 = ((e2 >> 6) & 3u32).toU64()
-      if (nl2 != 0u64) {
-        val b2 = eUse(e2)
-        val bb2 = bb1 >> b2
-        val e3 = litEntry(tw, bb2 & 2047u64)
-        out.storeLe32(op, e2 >> 8)
-        op = op + nl2
-        val nl3 = ((e3 >> 6) & 3u32).toU64()
-        if (nl3 != 0u64) {
-          val b3 = eUse(e3)
-          val bb3 = bb2 >> b3
-          val e4 = litEntry(tw, bb3 & 2047u64)
-          out.storeLe32(op, e3 >> 8)
-          op = op + nl3
-          val nl4 = ((e4 >> 6) & 3u32).toU64()
-          if (nl4 != 0u64) {
-            val b4 = eUse(e4)
-            val bb4 = bb3 >> b4
-            e = litEntry(tw, bb4 & 2047u64)
-            out.storeLe32(op, e4 >> 8)
-            op = op + nl4
-            val n4 = (nb -% (b1 +% b2 +% b3 +% b4)) & 63u64
-            bb = bb4 | (src.loadLe64(ip) << n4)
-            ip = ip + 7u64 - ((n4 >> 3) & 7u64)
-            nb = (n4 | 56u64) & 63u64
-            doMatch = false
-          } else {
-            val n3 = (nb -% (b1 +% b2 +% b3)) & 63u64
-            bb = bb3 | (src.loadLe64(ip) << n3)
-            ip = ip + 7u64 - ((n3 >> 3) & 7u64)
-            nb = (n3 | 56u64) & 63u64
-            e = e4
-          }
+  var t = stepTotal(tw, bb)
+  val table = tw[INF_CANON] == 0u8
+  // each turn writes at least one byte or ends the loop
+  for (turn in 0u64 until out.len) {
+    // the steady state: steps only
+    for (it in 0u64 until out.len) {
+      if (op < STEADY || op > opMax || ip > ipMax) { break }
+      val w = bb | (src.loadLe64(ip) << (nb & 63u64))
+      var i1 = bb & 4095u64
+      if (unlikely(nb < STEP_BITS)) {
+        i1 = w & 4095u64
+        t = stepTotal(tw, i1)
+      }
+      if (likely(t < 64u64)) {
+        ip = ip +% ((nb ^ 63u64) >> 3)
+        nb = nb | 56u64
+        val s1 = stepAt(tw, i1)
+        val w2 = w >> (t & 63u64)
+        val t2 = stepTotal(tw, w2)
+        nb = nb -% t
+        val p1 = op + stepLits(s1)
+        val v1 = Vec<U8, 32>.loadLe(out, p1 - stepDist(s1, w))
+        out.storeLe16(op, (s1 >> 16).truncU16())
+        v1.storeLe(out, p1)
+        op = p1 + stepRun(s1)
+        if (likely(t2 < 64u64)) {
+          val s2 = stepAt(tw, w2)
+          val w3 = w2 >> (t2 & 63u64)
+          t = stepTotal(tw, w3)
+          nb = nb -% t2
+          val p2 = op + stepLits(s2)
+          val v2 = Vec<U8, 32>.loadLe(out, p2 - stepDist(s2, w2))
+          out.storeLe16(op, (s2 >> 16).truncU16())
+          v2.storeLe(out, p2)
+          op = p2 + stepRun(s2)
+          bb = w3
         } else {
-          val n2 = (nb -% (b1 +% b2)) & 63u64
-          bb = bb2 | (src.loadLe64(ip) << n2)
-          ip = ip + 7u64 - ((n2 >> 3) & 7u64)
-          nb = (n2 | 56u64) & 63u64
-          e = e3
+          bb = w2
+          t = t2
         }
       } else {
-        val n1 = (nb -% b1) & 63u64
-        if ((e2 & E_SUB) == 0u32) {
-          // n1 >= 56 - 11 = 45 bits remain: enough for any primary length (<= 16) plus
-          // any distance (<= 28, even via subtable), so skip the refill until after the match
-          bb = bb1
-          nb = n1
-        } else {
-          bb = bb1 | (src.loadLe64(ip) << n1)
-          ip = ip + 7u64 - ((n1 >> 3) & 7u64)
-          nb = (n1 | 56u64) & 63u64
-        }
-        e = e2
+        // a split step: the length is there, the distance is looked up
+        val d = distEntry(tw, (w >> (t & 63u64)) & 511u64)
+        if (t == STEP_SPLIT || (d & E_EXC) != 0u32) { break }
+        val x = w >> (t & 63u64)
+        val len = stepDist(stepAt(tw, i1), w) & 511u64
+        val dist = (d >> 16).toU64() + eExtra(x, d)
+        if (dist > wmax || dist == 0u64) { break }
+        ip = ip +% ((nb ^ 63u64) >> 3)
+        nb = (nb | 56u64) -% (t & 63u64) -% eUse(d)
+        bb = x >> eUse(d)
+        t = stepTotal(tw, bb)
+        if (likely(dist >= 32u64)) {
+          val s = op - dist
+          Vec<U8, 32>.loadLe(out, s).storeLe(out, op)
+          Vec<U8, 32>.loadLe(out, s + 32u64).storeLe(out, op + 32u64)
+          var k = 64u64
+          while (k < len) decreases (len - k) {
+            Vec<U8, 32>.loadLe(out, s + k).storeLe(out, op + k)
+            k = k + 32u64
+          }
+        } else { copyMatch(out, op, dist, len) }
+        op = op + len
       }
     }
-    if (doMatch) {
-      if (ip > end - 16u64 || op > out.len - 544u64) { break }
-      var f = e
-      var subLit = false
-      if ((f & E_SUB) != 0u32) {
+    if (ip > ipMax || op > opMax) { break }
+    nb = nb & 63u64
+    val w = bb | (src.loadLe64(ip) << (nb & 63u64))
+    var i1 = bb & 4095u64
+    if (unlikely(nb < STEP_BITS)) {
+      i1 = w & 4095u64
+      t = stepTotal(tw, i1)
+    }
+    ip = ip + 7u64 - ((nb >> 3) & 7u64)
+    nb = (nb | 56u64) & 63u64
+    var one = true
+    if (likely(t < 64u64)) {
+      val s1 = stepAt(tw, i1)
+      val d1 = stepDist(s1, w)
+      if (likely(d1 <= op)) {
+        one = false
+        val w2 = w >> (t & 63u64)
+        val t2 = stepTotal(tw, w2)
+        nb = (nb -% t) & 63u64
+        val p1 = op + stepLits(s1)
+        val v1 = Vec<U8, 32>.loadLe(out, p1 - d1)
+        out.storeLe16(op, (s1 >> 16).truncU16())
+        v1.storeLe(out, p1)
+        op = p1 + stepRun(s1)
+        bb = w2
+        t = t2
+        if (likely(t2 < 64u64)) {
+          val s2 = stepAt(tw, w2)
+          val d2 = stepDist(s2, w2)
+          if (likely(d2 <= op)) {
+            val w3 = w2 >> (t2 & 63u64)
+            t = stepTotal(tw, w3)
+            nb = (nb -% t2) & 63u64
+            val p2 = op + stepLits(s2)
+            val v2 = Vec<U8, 32>.loadLe(out, p2 - d2)
+            out.storeLe16(op, (s2 >> 16).truncU16())
+            v2.storeLe(out, p2)
+            op = p2 + stepRun(s2)
+            bb = w3
+          }
+        }
+      }
+    }
+    else if (t != STEP_SPLIT) {
+      // a split step, as in the steady state, but its distance may pass the output's start
+      val x = w >> (t & 63u64)
+      val d = distEntry(tw, x & 511u64)
+      val len = stepDist(stepAt(tw, i1), w) & 511u64
+      val dist = (d >> 16).toU64() + eExtra(x, d)
+      if ((d & E_EXC) == 0u32 && dist <= wmax && dist <= op && dist != 0u64 && len <= 258u64) {
+        one = false
+        nb = (nb -% (t & 63u64) -% eUse(d)) & 63u64
+        bb = x >> eUse(d)
+        t = stepTotal(tw, bb)
+        copyMatch(out, op, dist, len)
+        op = op + len
+      }
+    }
+    if (one) {
+      // one symbol from the primary tables: 56 bits cover a length and a distance (48)
+      if (op > out.len - 544u64) { break }
+      bb = w
+      var f = litEntryAt(tw, bb)
+      if ((f & E_LIT_MASK) == 0u32 && (f & E_SUB) != 0u32) {
         bb = bb >> LIT_BITS
         nb = (nb -% LIT_BITS) & 63u64
         f = litEntry(tw, eSub(bb, f))
-        subLit = (f & E_LIT_MASK) != 0u32
       }
-      if (subLit) {
-        // a literal from a subtable
+      if ((f & E_LIT_MASK) != 0u32) {
         out[op] = (f >> 8).truncU8()
-        val bf = eUse(f)
-        val nbf = (nb -% bf) & 63u64
-        bb = (bb >> bf) | (src.loadLe64(ip) << nbf)
-        ip = ip + 7u64 - ((nbf >> 3) & 7u64)
-        nb = (nbf | 56u64) & 63u64
+        bb = bb >> eUse(f)
+        nb = (nb -% eUse(f)) & 63u64
         op = op + 1u64
-        e = litEntry(tw, bb & 2047u64)
+        if (table) {
+          // two more literals fit in the 41 bits left
+          for (k in 0u64 until 2u64) {
+            val g = litEntry(tw, bb & 2047u64)
+            if ((g & E_LIT_MASK) == 0u32 || op >= out.len) { break }
+            out[op] = (g >> 8).truncU8()
+            bb = bb >> eUse(g)
+            nb = (nb -% eUse(g)) & 63u64
+            op = op + 1u64
+          }
+        }
+        t = stepTotal(tw, bb)
       } else if ((f & E_EXC) != 0u32) {
         if ((f & E_EOB) != 0u32) {
           bb = bb >> eUse(f)
@@ -342,11 +431,7 @@ fun fastBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes): U64 {
         if (dist > op || dist == 0u64) { status = ERR_DIST_TOO_FAR; break }
         if (dist > wmax) { status = ERR_WINDOW; break }
         if (len < 3u64) { status = ERR_BAD_LITLEN; break }
-        // refill and preload next symbol before the match copy so the load overlaps stores
-        bb = bb | (src.loadLe64(ip) << nb)
-        ip = ip + 7u64 - ((nb >> 3) & 7u64)
-        nb = (nb | 56u64) & 63u64
-        e = litEntry(tw, bb & 2047u64)
+        t = stepTotal(tw, bb)
         copyMatch(out, op, dist, len)
         op = op + len
       }
@@ -354,6 +439,130 @@ fun fastBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes): U64 {
   }
   stSet(tw, S_BB, bb)
   stSet(tw, S_NB, nb)
+  stSet(tw, S_IP, ip)
+  stSet(tw, S_OP, op)
+  status
+}
+
+// The fast loop for little input (buildSteps): one symbol at a time from the primary tables,
+// with the same contract as fastBlock. At the head of a turn `e` is the entry of the next
+// bits, looked up before the refill (at least 11 bits are left then), so that its load runs
+// beside the refill's. A turn takes up to three literals (33 bits of 56), or up to two and a
+// match: a length takes at most 20 bits, then a second refill covers the distance.
+fun tableBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes): U64 {
+  if (tw.len < INF_WS || end > src.len) { return ERR_ARGUMENT }
+  if (end < 8u64 || out.len < TABLE_OUT) { return 0u64 }
+  var bb = stGet(tw, S_BB)
+  var nb = stGet(tw, S_NB) & 63u64
+  var ip = stGet(tw, S_IP)
+  var op = stGet(tw, S_OP)
+  val wmax = stGet(tw, S_WMAX)
+  var status = 0u64
+  val ipMax = end - 8u64
+  val opMax = out.len - TABLE_OUT
+  if (ip > ipMax || op > opMax) { return 0u64 }
+  bb = bb | (src.loadLe64(ip) << nb)
+  ip = ip +% ((nb ^ 63u64) >> 3)
+  nb = nb | 56u64
+  var e = litEntry(tw, bb & 2047u64)
+  // each turn writes at least one byte or ends the loop
+  for (turn in 0u64 until out.len) {
+    if (ip > ipMax || op > opMax) { break }
+    bb = bb | (src.loadLe64(ip) << (nb & 63u64))
+    ip = ip +% (((nb & 63u64) ^ 63u64) >> 3)
+    nb = nb | 56u64
+    var sym = true           // a symbol other than a literal is in e
+    val o = op
+    if ((e & E_LIT_MASK) != 0u32) {
+      out[o] = (e >> 8).truncU8()
+      op = o +% 1u64
+      bb = bb >> eUse(e)
+      nb = nb -% eUse(e)
+      e = litEntry(tw, bb & 2047u64)
+      if ((e & E_LIT_MASK) != 0u32) {
+        out[o + 1u64] = (e >> 8).truncU8()
+        op = o +% 2u64
+        bb = bb >> eUse(e)
+        nb = nb -% eUse(e)
+        e = litEntry(tw, bb & 2047u64)
+        if ((e & E_LIT_MASK) != 0u32) {
+          out[o + 2u64] = (e >> 8).truncU8()
+          op = o +% 3u64
+          bb = bb >> eUse(e)
+          nb = nb -% eUse(e)
+          e = litEntry(tw, bb & 2047u64)
+          sym = false
+        }
+      }
+    }
+    if (sym && unlikely((e & E_EXC) != 0u32)) {
+      if ((e & E_SUB) != 0u32) {
+        val x = bb >> LIT_BITS
+        val f = litEntry(tw, eSub(x, e))
+        bb = x
+        nb = nb -% LIT_BITS
+        e = f
+        if ((f & E_LIT_MASK) != 0u32) {
+          if (op >= out.len) { break }
+          out[op] = (f >> 8).truncU8()
+          op = op +% 1u64
+          bb = x >> eUse(f)
+          nb = nb -% eUse(f)
+          e = litEntry(tw, bb & 2047u64)
+          sym = false
+        }
+      }
+      if (sym && (e & E_EXC) != 0u32) {
+        if ((e & E_EOB) != 0u32) {
+          bb = bb >> eUse(e)
+          nb = nb -% eUse(e)
+          status = BLOCK_END
+        } else { status = ERR_BAD_LITLEN }
+        break
+      }
+    }
+    if (sym) {
+      // a length (its extra bits are consumed with it), then a distance
+      val len = ((e >> 16).toU64() + eExtra(bb, e)) & 511u64
+      bb = bb >> eUse(e)
+      nb = (nb -% eUse(e)) & 63u64
+      if (ip > ipMax) {
+        // (the slow loop cannot start inside a match: its refill, here)
+        stSet(tw, S_BB, bb)
+        stSet(tw, S_NB, nb)
+        stSet(tw, S_IP, ip)
+        val r = slowRefill(src, end, tw)
+        bb = stGet(tw, S_BB)
+        nb = stGet(tw, S_NB) & 63u64
+        ip = stGet(tw, S_IP)
+        if (r != 0u64) { status = r; break }
+      } else {
+        bb = bb | (src.loadLe64(ip) << nb)
+        ip = ip +% ((nb ^ 63u64) >> 3)
+        nb = nb | 56u64
+      }
+      var d = distEntry(tw, bb & 511u64)
+      if (unlikely((d & E_EXC) != 0u32)) {
+        if ((d & E_SUB) != 0u32) {
+          bb = bb >> DIST_BITS
+          nb = nb -% DIST_BITS
+          d = distEntry(tw, eSub(bb, d))
+        }
+        if ((d & E_EXC) != 0u32) { status = ERR_BAD_DIST; break }
+      }
+      val dist = ((d >> 16).toU64() + eExtra(bb, d)) & 0xFFFFu64
+      bb = bb >> eUse(d)
+      nb = (nb -% eUse(d)) & 63u64
+      if (dist > op || dist == 0u64) { status = ERR_DIST_TOO_FAR; break }
+      if (dist > wmax) { status = ERR_WINDOW; break }
+      if (len < 3u64) { status = ERR_BAD_LITLEN; break }
+      e = litEntry(tw, bb & 2047u64)
+      copyMatch(out, op, dist, len)
+      op = op +% len
+    }
+  }
+  stSet(tw, S_BB, bb)
+  stSet(tw, S_NB, nb & 63u64)
   stSet(tw, S_IP, ip)
   stSet(tw, S_OP, op)
   status
@@ -368,6 +577,13 @@ fun slowRefill(src: &Bytes, end: U64, tw: &mut Bytes): U64 {
   var bb = stGet(tw, S_BB)
   var nb = stGet(tw, S_NB) & 63u64
   var ip = stGet(tw, S_IP)
+  if (end <= src.len && ip < end && end - ip >= 8u64) {
+    // (the bits above the count are the stream's next ones, as the fast loop leaves them)
+    stSet(tw, S_BB, bb | (src.loadLe64(ip) << nb))
+    stSet(tw, S_IP, ip + (((nb ^ 63u64) >> 3) & 7u64))
+    stSet(tw, S_NB, nb | 56u64)
+    return 0u64
+  }
   var over = stGet(tw, S_OVER) & 255u64
   for (j in 0u64 until 8u64) {
     if (nb < 56u64) {
@@ -395,33 +611,31 @@ fun takeBits(tw: &mut Bytes, n: U64): U64 {
   bb & ((1u64 << k) -% 1u64)
 }
 
-// The rest of a block, one symbol at a time with every check: BLOCK_END, or an error.
-fun slowBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes): U64 {
+inline fun inputLow(tw: &Bytes, end: U64): Bool = end < 64u64 || stGet(tw, S_IP) > end - 64u64
+
+// The rest of a block, one symbol at a time with every check: BLOCK_END, or an error, or 0
+// when the output has passed `stop` or, unless `inEnd`, fewer than 64 input bytes are left.
+fun slowBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes, stop: U64, inEnd: Bool): U64 {
   var op = stGet(tw, S_OP)
   val wmax = stGet(tw, S_WMAX)
   var status = ERR_DST_TOO_SMALL
   if (out.len > 0x4000000000000000u64 || op > out.len) { return ERR_ARGUMENT }
   // each step but the last writes at least one byte
   for (it in 0u64 until out.len - op + 1u64) {
+    if (op > stop || !inEnd && inputLow(tw, end)) { status = 0u64; break }
     val r = slowRefill(src, end, tw)
     if (r != 0u64) { status = r; break }
     // (a literal's byte overlaps the flag bits: E_LIT_MASK is tested first)
-    var e = litEntry(tw, stGet(tw, S_BB) & 2047u64)
-    var fromSub = false
+    var e = litEntryAt(tw, stGet(tw, S_BB))
     if ((e & E_LIT_MASK) == 0u32 && (e & E_SUB) != 0u32) {
       val _a = takeBits(tw, LIT_BITS)
       e = litEntry(tw, eSub(stGet(tw, S_BB), e))
-      fromSub = true
     }
     if ((e & E_LIT_MASK) != 0u32) {
-      // one literal at a time: the first of a packed entry uses its codeword length from
-      // INF_LENS + 32 (kept for both fixed and dynamic blocks); a subtable entry uses eUse
       if (op >= out.len) { status = ERR_DST_TOO_SMALL; break }
-      val b0 = (e >> 8) & 255u32
-      out[op] = b0.truncU8()
+      out[op] = (e >> 8).truncU8()
       op = op + 1u64
-      val blen = if (fromSub) { eUse(e) } else if (tw.len >= INF_WS) { tw[INF_LENS + 32u64 + b0.toU64()].toU64() } else { 0u64 }
-      val _b = takeBits(tw, blen)
+      val _b = takeBits(tw, eUse(e))
     } else if ((e & E_EXC) != 0u32) {
       if ((e & E_EOB) != 0u32) {
         val _c = takeBits(tw, eUse(e))
@@ -458,89 +672,193 @@ fun slowBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes): U64 {
 
 // ---------------------------------------------------------------- blocks
 
+// The literal/length code of a block and the fast loop's steps, `left` input bytes before
+// the end of what there is. For little input the steps cost more than they save: there are
+// then none, and a table for the code instead.
+fun buildSteps(tw: &mut Bytes, hlit: U64, hdist: U64, left: U64): U64 {
+  if (tw.len < INF_WS) { return ERR_WS_TOO_SMALL }
+  if (left < 3072u64) {
+    tw[INF_CANON] = 0u8
+    buildTable(tw, INF_LENS + 32u64, hlit, INF_LITLEN, LIT_BITS, 4096u64, INF_SORT, K_LITLEN)
+  } else {
+    tw[INF_CANON] = 1u8
+    fuseSteps(tw, INF_LENS + 32u64, hlit, hdist, INF_TOT, INF_STEP, INF_LITLEN, stGet(tw, S_WMAX))
+  }
+}
+
 // The fixed codes (RFC 1951 §3.2.6): 288 literal/length lengths, then 32 distance ones.
-fun buildFixed(tw: &mut Bytes): U64 {
+fun buildFixed(tw: &mut Bytes, left: U64): U64 {
   if (tw.len < INF_WS) { return ERR_WS_TOO_SMALL }
   for (s in 0u64 until 320u64) {
     val l = if (s < 144u64) { 8u8 } else if (s < 256u64) { 9u8 } else if (s < 280u64) { 7u8 } else if (s < 288u64) { 8u8 } else { 5u8 }
     tw[INF_LENS + 32u64 + s] = l
   }
-  val r = buildTable(tw, INF_LENS + 32u64, 288u64, INF_LITLEN, LIT_BITS, 4096u64, INF_SORT, K_LITLEN)
+  val r = buildSteps(tw, 288u64, 32u64, left)
   if (r != 0u64) { return r }
-  addTriples(tw.sub(INF_LITLEN, 8192u64), 8u64)
   buildTable(tw, INF_LENS + 32u64 + 288u64, 32u64, INF_DIST, DIST_BITS, 1024u64, INF_SORT, K_DIST)
 }
 
 // The order in which the code length code's lengths are sent (RFC 1951 §3.2.7).
 const PRE_ORDER: Array<U8, 19> = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
-// A dynamic block's header (after BTYPE): its codes' tables. 0 or an error.
+// slowRefill for a reader that holds the state in registers: (bb, nb, ip, over).
+fun topUpEnd(src: &Bytes, end: U64, bb0: U64, nb0: U64, ip0: U64, over0: U64): (U64, U64, U64, U64) {
+  var bb = bb0
+  var nb = nb0 & 63u64
+  var ip = ip0
+  var over = over0 & 255u64
+  for (j in 0u64 until 8u64) {
+    if (nb < 56u64) {
+      if (ip < end && end <= src.len) {
+        bb = bb | (src[ip].toU64() << nb)
+        ip = ip + 1u64
+      } else { over = (over +% 1u64) & 255u64 }
+      nb = nb + 8u64
+    }
+  }
+  (bb, nb, ip, over)
+}
+
+inline fun topUp(src: &Bytes, end: U64, bb: U64, nb: U64, ip: U64, over: U64): (U64, U64, U64, U64) {
+  if (likely(end <= src.len && ip < end && end - ip >= 8u64)) {
+    (bb | (src.loadLe64(ip) << (nb & 63u64)), nb | 56u64, ip +% (((nb & 63u64) ^ 63u64) >> 3), over)
+  } else { topUpEnd(src, end, bb, nb, ip, over) }
+}
+
+// The code length code's table: for each value of the next 7 bits the codeword length in
+// bits 0..2, the codeword and extra bits together in bits 3..6, the length sent in bits
+// 8..11, whether it is the length before instead in bit 12, and the least repeat in bits
+// 16..23. 0 or ERR_PRECODE. The codes are complete (zlib's rule), so every entry is set.
+fun buildPre(tw: &mut Bytes): U64 {
+  if (tw.len < INF_WS) { return ERR_WS_TOO_SMALL }
+  var cnt = [0u32; 8]
+  for (s in 0u64 until 19u64) {
+    val l = (tw[INF_LENS + s] & 7u8).toU64()
+    cnt[l] = cnt[l] +% 1u32
+  }
+  // the symbols in canonical order (the unused ones to a place of their own)
+  var offs = [0u32; 9]
+  offs[0] = 19u32
+  var used = 0u32
+  for (l in 1u64 until 8u64) {
+    used = used +% (cnt[l] << (7u32 - l.truncU32()))
+    offs[l + 1u64] = (if (l == 1u64) { 0u32 } else { offs[l] }) +% cnt[l]
+  }
+  offs[1] = 0u32
+  if (used != 128u32) { return ERR_PRECODE }
+  var sorted = [0u32; 32]
+  for (s in 0u64 until 19u64) {
+    val l = (tw[INF_LENS + s] & 7u8).toU64()
+    val o = offs[l]
+    sorted[(o & 31u32).toU64()] = PRE_WHAT[s]
+    offs[l] = o +% (if (l == 0u64) { 0u32 } else { 1u32 })
+  }
+  // as buildTable: a table of 2^l entries, doubled as l grows
+  var code = 0u32
+  var si = 0u64
+  for (l in 1u64 until 8u64) {
+    val half = 1u64 << (l - 1u64)
+    for (g in 0u64 until (half + 3u64) / 4u64) {
+      Vec<U32, 4>.loadLe(tw, INF_PRE + g * 16u64).storeLe(tw, INF_PRE + half * 4u64 + g * 16u64)
+    }
+    code = code << 1
+    for (j in 0u64 until 19u64) {
+      if (j >= cnt[l].toU64()) { break }
+      val r = rev15(code, l.truncU32()).toU64() & 127u64
+      tw.storeLe32(INF_PRE + r * 4u64, sorted[si & 31u64] +% (l.truncU32() *% 9u32))
+      si = si +% 1u64
+      code = code +% 1u32
+    }
+  }
+  0u64
+}
+
+// buildPre's entries without their codeword lengths.
+const PRE_WHAT: Array<U32, 19> = [
+  0x10000, 0x10100, 0x10200, 0x10300, 0x10400, 0x10500, 0x10600, 0x10700, 0x10800, 0x10900,
+  0x10A00, 0x10B00, 0x10C00, 0x10D00, 0x10E00, 0x10F00, 0x31010, 0x30018, 0xB0038]
+
+// A dynamic block's header (after BTYPE): its codes' tables. 0 or an error. Every code
+// length symbol runs the same instructions: 16 bytes of its value are written at i, which
+// moves on by the repeat; only a repeat past 16 branches.
 fun readDynamic(src: &Bytes, end: U64, tw: &mut Bytes): U64 {
   if (tw.len < INF_WS) { return ERR_WS_TOO_SMALL }
-  val r0 = slowRefill(src, end, tw)
-  if (r0 != 0u64) { return r0 }
-  val hlit = (takeBits(tw, 5u64) & 31u64) + 257u64
-  val hdist = (takeBits(tw, 5u64) & 31u64) + 1u64
-  val hclen = (takeBits(tw, 4u64) & 15u64) + 4u64
+  val (b0, n0, p0, o0) = topUp(src, end, stGet(tw, S_BB), stGet(tw, S_NB) & 63u64, stGet(tw, S_IP), stGet(tw, S_OVER))
+  var bb = b0
+  var nb = n0
+  var ip = p0
+  var over = o0
+  if (over > 8u64) { return ERR_TRUNCATED }
+  val hlit = (bb & 31u64) + 257u64
+  val hdist = ((bb >> 5) & 31u64) + 1u64
+  val hclen = ((bb >> 10) & 15u64) + 4u64
+  bb = bb >> 14
+  nb = nb -% 14u64
   if (hlit > 286u64 || hdist > 30u64) { return ERR_TOO_MANY_CODES }
-  for (i in 0u64 until 19u64) { tw[INF_LENS + i] = 0u8 }
+  Vec<U8, 16>.splat(0u8).storeLe(tw, INF_LENS)
+  tw.storeLe32(INF_LENS + 16u64, 0u32)
   for (i in 0u64 until 19u64) {
-    if (i < hclen) {
-      val r = slowRefill(src, end, tw)
-      if (r != 0u64) { return r }
-      tw[INF_LENS + PRE_ORDER[i].toU64()] = takeBits(tw, 3u64).truncU8()
+    if (i >= hclen) { break }
+    if (i == 0u64 || i == 14u64) {
+      val (b, n, p, o) = topUp(src, end, bb, nb, ip, over)
+      bb = b
+      nb = n
+      ip = p
+      over = o
+      if (over > 8u64) { return ERR_TRUNCATED }
     }
+    tw[INF_LENS + PRE_ORDER[i].toU64()] = (bb & 7u64).truncU8()
+    bb = bb >> 3
+    nb = nb -% 3u64
   }
-  val rp = buildTable(tw, INF_LENS, 19u64, INF_PRE, 7u64, 128u64, INF_SORT, K_PRE)
+  val rp = buildPre(tw)
   if (rp != 0u64) { return rp }
-  // the literal/length and distance code lengths, one sequence
+  // the literal/length and distance code lengths, one sequence (a repeat may write past it,
+  // into the scratch after it)
   val total = hlit + hdist
   var i = 0u64
+  var prev = 0u64
   for (it in 0u64 until 316u64) {
-    if (i >= total || total > 316u64) { break }
-    val r = slowRefill(src, end, tw)
-    if (r != 0u64) { return r }
-    val e = preEntry(tw, stGet(tw, S_BB) & 127u64)
-    val _u = takeBits(tw, eUse(e))
-    val sym = (e >> 16).toU64() & 31u64
-    if (sym < 16u64) {
-      tw[INF_LENS + 32u64 + i] = sym.truncU8()
-      i = i + 1u64
-    } else {
-      var rep = 0u64
-      var v = 0u8
-      if (sym == 16u64) {
-        if (i == 0u64) { return ERR_REPEAT }
-        v = tw[INF_LENS + 32u64 + i - 1u64]
-        rep = 3u64 + (takeBits(tw, 2u64) & 3u64)
-      } else if (sym == 17u64) { rep = 3u64 + (takeBits(tw, 3u64) & 7u64) }
-      else { rep = 11u64 + (takeBits(tw, 7u64) & 127u64) }
-      if (rep > total - i) { return ERR_REPEAT }
-      for (k in 0u64 until rep) { tw[INF_LENS + 32u64 + i + k] = v }
-      i = i + rep
+    if (i >= total) { break }
+    val (b, n, p, o) = topUp(src, end, bb, nb, ip, over)
+    if (unlikely(o > 8u64)) { return ERR_TRUNCATED }
+    val e = tw.loadLe32(INF_PRE + (b & 127u64) * 4u64).toU64()
+    if (unlikely((e & 4096u64) != 0u64 && i == 0u64)) { return ERR_REPEAT }
+    val len = e & 7u64
+    val all = (e >> 3) & 15u64
+    val rep = ((e >> 16) & 15u64) + ((b & ((1u64 << all) -% 1u64)) >> len)
+    val v = select((e & 4096u64) != 0u64, prev, ((e >> 8) & 15u64) *% 0x0101010101010101u64)
+    val at = INF_LENS + 32u64 + (i & 511u64)
+    tw.storeLe64(at, v)
+    tw.storeLe64(at + 8u64, v)
+    if (unlikely(rep > 16u64)) {
+      for (k in 2u64 until 18u64) { tw.storeLe64(at + k * 8u64, v) }
     }
+    prev = v
+    i = i +% (rep & 255u64)
+    bb = b >> all
+    nb = n -% all
+    ip = p
+    over = o
   }
+  if (i != total) { return ERR_REPEAT }
+  stSet(tw, S_BB, bb)
+  stSet(tw, S_NB, nb & 63u64)
+  stSet(tw, S_IP, ip)
+  stSet(tw, S_OVER, over)
   // (the lengths were decoded at INF_LENS + 32, after the code length code's own)
   if (tw[INF_LENS + 32u64 + 256u64] == 0u8) { return ERR_NO_EOB }
-  val rl = buildTable(tw, INF_LENS + 32u64, hlit, INF_LITLEN, LIT_BITS, 4096u64, INF_SORT, K_LITLEN)
+  val rl = buildSteps(tw, hlit, hdist, end -% stGet(tw, S_IP))
   if (rl != 0u64) { return rl }
-  // multi-literal entries pay off over a long block only: building them costs about as much
-  // as decoding 2 KB (clever-zip: a zip of many small files has many short blocks)
-  val ip = stGet(tw, S_IP)
-  if (ip <= end && end - ip >= TRIPLES_MIN_IN) {
-    val m = minLength(tw, INF_LENS + 32u64, 256u64)
-    addTriples(tw.sub(INF_LITLEN, 8192u64), m)
-  }
   buildTable(tw, INF_LENS + 32u64 + hlit, hdist, INF_DIST, DIST_BITS, 1024u64, INF_SORT, K_DIST)
 }
 
-// A stored block (after BTYPE): the bit buffer drops to the byte boundary and gives back
-// its whole bytes, then LEN, NLEN and LEN bytes are copied. 0 or an error.
-fun storedBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes): U64 {
+// A stored block's header (after BTYPE): the bit buffer drops to the byte boundary and
+// gives back its whole bytes, then LEN and NLEN. 0 or an error.
+fun storedHeader(src: &Bytes, end: U64, tw: &mut Bytes): U64 {
   val nb = stGet(tw, S_NB) & 63u64
   val over = stGet(tw, S_OVER) & 255u64
   val ip = stGet(tw, S_IP)
-  val op = stGet(tw, S_OP)
   // the next unread byte: ip minus the whole bytes still in the buffer (none of them padding)
   val whole = nb >> 3
   if (over > whole || whole - over > ip || end > src.len) { return ERR_TRUNCATED }
@@ -549,75 +867,130 @@ fun storedBlock(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes): U64 {
   val len = src.loadLe16(pos).toU64()
   val nlen = src.loadLe16(pos + 2u64).toU64()
   if ((len ^ 0xFFFFu64) != nlen) { return ERR_STORED_LEN }
-  if (len > end - pos - 4u64) { return ERR_TRUNCATED }
-  if (op > out.len || len > out.len - op) { return ERR_DST_TOO_SMALL }
-  out.sub(op, len).copyFrom(src.sub(pos + 4u64, len))
   stSet(tw, S_BB, 0u64)
   stSet(tw, S_NB, 0u64)
   stSet(tw, S_OVER, 0u64)
-  stSet(tw, S_IP, pos + 4u64 + len)
-  stSet(tw, S_OP, op + len)
+  stSet(tw, S_IP, pos + 4u64)
+  stSet(tw, S_LEFT, len)
   0u64
 }
 
-// The blocks of a raw DEFLATE stream src[at, end) into out[0..], distances at most wmax:
+// The rest of a stored block, as far as input and output go: BLOCK_END, 0 (more is to
+// come) or an error.
+fun storedBytes(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes, inEnd: Bool, outEnd: Bool): U64 {
+  val left = stGet(tw, S_LEFT)
+  val ip = stGet(tw, S_IP)
+  val op = stGet(tw, S_OP)
+  if (end > src.len || ip > end || op > out.len) { return ERR_ARGUMENT }
+  if (inEnd && left > end - ip) { return ERR_TRUNCATED }
+  if (outEnd && left > out.len - op) { return ERR_DST_TOO_SMALL }
+  val a = if (left > end - ip) { end - ip } else { left }
+  val n = if (a > out.len - op) { out.len - op } else { a }
+  if (n <= end - ip && n <= out.len - op && n <= left) {
+    out.sub(op, n).copyFrom(src.sub(ip, n))
+    stSet(tw, S_IP, ip + n)
+    stSet(tw, S_OP, op + n)
+    stSet(tw, S_LEFT, left - n)
+  }
+  if (n == left) { BLOCK_END } else { 0u64 }
+}
+
+// Starts a raw DEFLATE stream at src[at..] with the output at `op`.
+fun inflateStart(tw: &mut Bytes, at: U64, op: U64, wmax: U64) {
+  stSet(tw, S_BB, 0u64)
+  stSet(tw, S_NB, 0u64)
+  stSet(tw, S_IP, at)
+  stSet(tw, S_OVER, 0u64)
+  stSet(tw, S_OP, op)
+  stSet(tw, S_WMAX, wmax)
+  stSet(tw, S_MODE, M_HEADER)
+  stSet(tw, S_LEFT, 0u64)
+}
+
+// A block's header: the mode it leads to, or an error (M_END < 8 <= errors; see below).
+fun blockHeader(src: &Bytes, end: U64, tw: &mut Bytes): U64 {
+  val r0 = slowRefill(src, end, tw)
+  if (r0 != 0u64) { return r0 }
+  val fixed = stGet(tw, S_MODE) & M_FIXED
+  val last = if (takeBits(tw, 1u64) == 1u64) { M_LAST } else { 0u64 }
+  val btype = takeBits(tw, 2u64)
+  if (btype == 0u64) {
+    val _n = takeBits(tw, stGet(tw, S_NB) & 7u64)
+    val r = storedHeader(src, end, tw)
+    if (r != 0u64) { return r }
+    stSet(tw, S_MODE, M_STORED | last | fixed)
+  } else if (btype == 3u64) { return ERR_BLOCK_TYPE }
+  else if (btype == 1u64) {
+    if (fixed == 0u64) {
+      val r = buildFixed(tw, end -% stGet(tw, S_IP))
+      if (r != 0u64) { return r }
+    }
+    stSet(tw, S_MODE, M_CODES | last | M_FIXED)
+  } else {
+    val r = readDynamic(src, end, tw)
+    if (r != 0u64) { return r }
+    stSet(tw, S_MODE, M_CODES | last)
+  }
+  0u64
+}
+
+// Runs a stream on from tw's state: input src[S_IP, end), all there is if `inEnd`; output
+// at out[S_OP..], with all the room it will get if `outEnd`. 0 after the final block,
+// NEED_IN (fewer than HEADER_IN bytes are left) or NEED_OUT (less than FAST_OUT + 40 of
+// room is left) where the caller must provide before the next call, or an error.
+fun inflateRun(out: &mut Bytes, src: &Bytes, end: U64, tw: &mut Bytes, inEnd: Bool, outEnd: Bool): U64 {
+  if (tw.len < INF_WS) { return ERR_WS_TOO_SMALL }
+  if (end > src.len || end > 0x1000000000000000u64) { return ERR_TOO_LARGE }
+  // each block consumes at least 3 bits of input (or of the 8 bytes of padding), and
+  // takes two turns
+  for (b in 0u64 until end * 6u64 + 64u64) {
+    val m = stGet(tw, S_MODE)
+    val kind = m & 3u64
+    val ip = stGet(tw, S_IP)
+    val low = !inEnd && (ip > end || end - ip < HEADER_IN)
+    if (kind == M_END) { return 0u64 }
+    if (kind == M_HEADER) {
+      if ((m & M_LAST) != 0u64) {
+        stSet(tw, S_MODE, M_END)
+        return 0u64
+      }
+      if (low) { return NEED_IN }
+      val r = blockHeader(src, end, tw)
+      if (r != 0u64) { return r }
+    } else {
+      var r = 0u64
+      if (kind == M_STORED) { r = storedBytes(out, src, end, tw, inEnd, outEnd) }
+      else {
+        r = if (tw[INF_CANON] == 0u8) { tableBlock(out, src, end, tw) } else { fastBlock(out, src, end, tw) }
+        // (the room it leaves for the next call lets the fast loop go on)
+        val stop = if (outEnd) { out.len } else if (out.len < FAST_OUT + 40u64) { 0u64 } else { out.len - (FAST_OUT + 40u64) }
+        if (r == 0u64) { r = slowBlock(out, src, end, tw, stop, inEnd) }
+      }
+      if (r == BLOCK_END) { stSet(tw, S_MODE, m & (M_LAST | M_FIXED)) }
+      else if (r != 0u64) { return r }
+      else {
+        return if (!inEnd && inputLow(tw, end)) { NEED_IN } else { NEED_OUT }
+      }
+    }
+  }
+  ERR_TRUNCATED
+}
+
+// The whole of a raw DEFLATE stream src[at, end) into out[0..], distances at most wmax:
 // the bytes written, or an error. On success tw's state holds the position after the
 // final block (S_IP minus the whole bytes left in the buffer).
 fun inflateBlocks(out: &mut Bytes, src: &Bytes, at: U64, end: U64, tw: &mut Bytes, wmax: U64): U64 {
   if (tw.len < INF_WS) { return perr(ERR_WS_TOO_SMALL) }
   if (at > end || end > src.len) { return perr(ERR_ARGUMENT) }
-  stSet(tw, S_BB, 0u64)
-  stSet(tw, S_NB, 0u64)
-  stSet(tw, S_IP, at)
-  stSet(tw, S_OVER, 0u64)
-  stSet(tw, S_OP, 0u64)
-  stSet(tw, S_WMAX, wmax)
-  var fixedBuilt = false
-  var last = false
-  if (end - at > 0x1000000000000000u64) { return perr(ERR_TOO_LARGE) }
-  // each block consumes at least 3 bits of input (or of the 8 bytes of padding)
-  for (b in 0u64 until (end - at) * 3u64 + 24u64) {
-    if (last) { break }
-    val r0 = slowRefill(src, end, tw)
-    if (r0 != 0u64) { return perr(r0) }
-    last = takeBits(tw, 1u64) == 1u64
-    val btype = takeBits(tw, 2u64)
-    if (btype == 0u64) {
-      val _n = takeBits(tw, stGet(tw, S_NB) & 7u64)
-      val r = storedBlock(out, src, end, tw)
-      if (r != 0u64) { return perr(r) }
-    } else if (btype == 3u64) { return perr(ERR_BLOCK_TYPE) }
-    else if (btype == 1u64) {
-      if (!fixedBuilt) {
-        val rf = buildFixed(tw)
-        if (rf != 0u64) { return perr(rf) }
-        fixedBuilt = true
-      }
-      val f = fastBlock(out, src, end, tw)
-      if (f != 0u64 && f != BLOCK_END) { return perr(f) }
-      if (f == 0u64) {
-        val s = slowBlock(out, src, end, tw)
-        if (s != BLOCK_END) { return perr(s) }
-      }
-    } else {
-      val rd = readDynamic(src, end, tw)
-      if (rd != 0u64) { return perr(rd) }
-      fixedBuilt = false
-      val f = fastBlock(out, src, end, tw)
-      if (f != 0u64 && f != BLOCK_END) { return perr(f) }
-      if (f == 0u64) {
-        val s = slowBlock(out, src, end, tw)
-        if (s != BLOCK_END) { return perr(s) }
-      }
-    }
-  }
-  if (!last) { return perr(ERR_TRUNCATED) }
-  // the final block's end: no padding byte may have been consumed
-  val nb = stGet(tw, S_NB) & 63u64
-  val over = stGet(tw, S_OVER) & 255u64
-  if (over * 8u64 > nb) { return perr(ERR_TRUNCATED) }
+  inflateStart(tw, at, 0u64, wmax)
+  val r = inflateRun(out, src, end, tw, true, true)
+  if (r != 0u64) { return perr(r) }
+  if (inflatePadded(tw)) { return perr(ERR_TRUNCATED) }
   stGet(tw, S_OP)
 }
+
+// Whether a finished stream consumed a padding byte (its input was cut short).
+fun inflatePadded(tw: &Bytes): Bool = (stGet(tw, S_OVER) & 255u64) * 8u64 > (stGet(tw, S_NB) & 63u64)
 
 // The input position after a raw stream that inflateBlocks decoded: the byte after the
 // final block's last bit.
@@ -629,24 +1002,50 @@ fun inflateEnd(tw: &Bytes): U64 {
   if (left > ip) { 0u64 } else { ip - left }
 }
 
-// A zlib stream src[at, end) into out: the bytes written, or an error. The stream must end
-// exactly at `end` (strict: zlib's uncompress ignores what follows). `png` selects the
-// window rule of PNG decoders: distances at most 2^(CINFO + 8); otherwise 32 KiB, as for
-// zlib's uncompress.
-fun inflateZlib(out: &mut Bytes, src: &Bytes, at: U64, end: U64, tw: &mut Bytes, png: Bool): U64 {
+// The window of the zlib stream at src[at, end), from its header, or an error. `png`
+// selects the rule of PNG decoders: distances at most 2^(CINFO + 8); otherwise 32 KiB, as
+// for zlib's uncompress.
+fun zlibWindow(src: &Bytes, at: U64, end: U64, png: Bool): U64 {
   if (at > end || end > src.len) { return perr(ERR_ARGUMENT) }
   if (end - at < 2u64) { return perr(ERR_TRUNCATED) }
   val cmf = src[at].toU64()
   val flg = src[at + 1u64].toU64()
   if ((cmf & 15u64) != 8u64 || (cmf >> 4) > 7u64 || (cmf * 256u64 + flg) % 31u64 != 0u64) { return perr(ERR_ZLIB_HEADER) }
   if ((flg & 32u64) != 0u64) { return perr(ERR_ZLIB_DICT) }
-  val wmax = if (png) { 1u64 << ((cmf >> 4) + 8u64) } else { 32768u64 }
-  val n = inflateBlocks(out, src, at + 2u64, end, tw, wmax)
-  if (isError(n)) { return n }
+  if (png) { 1u64 << ((cmf >> 4) + 8u64) } else { 32768u64 }
+}
+
+const ADLER_RUN: U64 = 65536u64
+
+// A zlib stream src[at, end) into out: the bytes written, or an error. The stream must end
+// exactly at `end` (strict: zlib's uncompress ignores what follows). `png`: zlibWindow.
+fun inflateZlib(out: &mut Bytes, src: &Bytes, at: U64, end: U64, tw: &mut Bytes, png: Bool): U64 {
+  if (at > end || end > src.len) { return perr(ERR_ARGUMENT) }
+  val wmax = zlibWindow(src, at, end, png)
+  if (isError(wmax)) { return wmax }
+  if (tw.len < INF_WS) { return perr(ERR_WS_TOO_SMALL) }
+  if (at +% 2u64 > end) { return perr(ERR_TRUNCATED) }
+  inflateStart(tw, at +% 2u64, 0u64, wmax)
+  // the checksum follows the decoder ADLER_RUN bytes behind at most: they are still cached
+  var sum = 1u32
+  var n = 0u64
+  var r = NEED_OUT
+  for (turn in 0u64 until out.len / ADLER_RUN + 2u64) {
+    if (r != NEED_OUT || n > out.len) { break }
+    val whole = out.len - n <= ADLER_RUN + (FAST_OUT + 40u64)
+    val lim = if (whole) { out.len } else { n + ADLER_RUN + (FAST_OUT + 40u64) }
+    r = inflateRun(out.sub(0u64, lim), src, end, tw, true, whole)
+    val op = stGet(tw, S_OP)
+    if (op >= n && op <= out.len) { sum = adler32Update(sum, out, n, op - n) }
+    n = op
+    if (whole && r == NEED_OUT) { r = ERR_ARGUMENT }
+  }
+  if (r != 0u64) { return perr(r) }
+  if (inflatePadded(tw)) { return perr(ERR_TRUNCATED) }
   val p = inflateEnd(tw)
   if (p < at || p > end || end - p < 4u64) { return perr(ERR_TRUNCATED) }
   if (n > out.len) { return perr(ERR_ARGUMENT) }
-  if (src.loadBe32(p) != adler32Update(1u32, out, 0u64, n)) { return perr(ERR_ADLER) }
+  if (src.loadBe32(p) != sum) { return perr(ERR_ADLER) }
   if (end - p != 4u64) { return perr(ERR_TRAILING) }
   n
 }

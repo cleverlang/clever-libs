@@ -1,42 +1,67 @@
 package zip
 
-// The encoder's workspace and its match finder: hash chains over the whole input
-// (positions are absolute; a chain link lives at prev[pos mod 32768], which holds pos's
-// link while pos is inside the 32 KiB window), and the longest match at a position
-// (zlib's longest_match: a chain budget, cut by four after a good match, a stop at a nice
-// one, candidates checked at the byte that would extend the best match first).
+// The encoder's workspace and its match candidates.
+//
+// A candidate for a position is the last earlier position whose next 3 to 6 bytes (the key)
+// have the same hash; the ring links each position to the one before it with that hash, so a
+// chain of them can be followed. Positions are kept modulo 65536 in 16 bits: a distance is
+// at most 32768, so the difference of two of them tells it, and what is farther away (or was
+// never there) shows as a difference of 32768 or more, or as bytes that differ. Whether the
+// bytes are equal is always looked at; the hash is never trusted.
 //
 // Workspace (E_WS bytes, `clever_deflate_ws_size`):
-const E_HEAD: U64 = 0u64            // 2^HASH_MAX U32 chain heads: position + 1, 0 for none (the first 2^hb used)
-const E_PREV: U64 = 524288u64       // 2^15 U32 links: position + 1 of the previous one
-const E_SYM: U64 = 655360u64        // SYM_CAP U32 symbols of the block being parsed
-const E_LFREQ: U64 = 786432u64      // 288 U32 literal/length frequencies
-const E_DFREQ: U64 = 787584u64      // 32 U32 distance frequencies
-const E_PFREQ: U64 = 787712u64      // 19 U32 code length code frequencies
-const E_LLEN: U64 = 787840u64       // 288 literal/length code lengths
-const E_DLEN: U64 = 788128u64       // 32 distance code lengths
-const E_PLEN: U64 = 788160u64       // 19 code length code lengths
-const E_LCODE: U64 = 788192u64      // 288 U16 literal/length codes (bit-reversed)
-const E_DCODE: U64 = 788768u64      // 32 U16 distance codes
-const E_PCODE: U64 = 788832u64      // 19 U16 code length codes
-const E_RLE: U64 = 788896u64        // 320 U16 code length code symbols (symbol | extra << 5)
-const E_SC: U64 = 789536u64         // SC_SIZE bytes of scratch for buildLengths
-const E_STATE: U64 = 794208u64      // 16 U64 state slots
-const E_WS: U64 = 794336u64
+const E_STATE: U64 = 0u64           // 16 U64 state slots
+const E_LT: U64 = 128u64            // 512 U64: what a token's low 9 bits write (deflate.clvr, tokenTables)
+const E_DT: U64 = 4224u64           // 512 U64: what its high 9 bits write
+const E_LFREQ: U64 = 8320u64        // 288 U32 literal/length frequencies of a block
+const E_DFREQ: U64 = 9472u64        // 32 U32 distance frequencies
+const E_PFREQ: U64 = 9600u64        // 19 U32 code length code frequencies
+const E_LLEN: U64 = 9728u64         // 288 literal/length code lengths
+const E_DLEN: U64 = 10016u64        // 32 distance code lengths
+const E_PLEN: U64 = 10048u64        // 19 code length code lengths
+const E_LCODE: U64 = 10080u64       // 288 U16 literal/length codes (bit-reversed)
+const E_DCODE: U64 = 10656u64       // 32 U16 distance codes
+const E_PCODE: U64 = 10720u64       // 19 U16 code length codes
+const E_RLE: U64 = 10816u64         // 320 U16 code length code symbols (symbol | extra << 5)
+const E_SC: U64 = 11456u64          // SC_SIZE bytes of scratch for buildLengths
+const E_SEEN: U64 = 16128u64        // 320 U32: how often each symbol was sent so far (distances at 288)
+const E_LATE: U64 = 17408u64        // 320 U32: the same, 8 per symbol, recent parts weighing more
+const E_SEEN0: U64 = 18688u64       // 320 U32: E_SEEN when E_LATE last took it in
+const E_RAW: U64 = 19968u64         // 512 U32: tokens of the part being walked by their low 9 bits
+const E_RAWD: U64 = 22016u64        // 512 U32: .. and by the bits above their distance
+const E_PLIT: U64 = 24064u64        // 256 U64 prices (parse.clvr): a literal
+const E_PLEN2: U64 = 26112u64       // 516 U64: a match length, the length k at k + 2
+const E_PDST: U64 = 30272u64        // 520 U64: a distance
+const E_PDOWN: U64 = 34432u64       // 520 U64: the lengths downwards, 258 - k at k + 8
+const E_LANE: U64 = 38592u64        // two lanes of L_SIZE bytes (parse.clvr); level 1's links (fast.clvr)
+const E_RING: U64 = 178368u64       // 65536 U16: the position before position p (mod 65536) in its chain
+const E_HEAD: U64 = 309504u64       // 2^17 U16: the last position (mod 65536) of each hash
+const E_HEAD2: U64 = 571648u64      // 2^17 U16: the same for the second key
+const E_TOK: U64 = 833792u64        // TOK_ROOM U32 tokens not yet written
+const E_MARK: U64 = 1096192u64      // MARKS marks: tokens, bytes and E_SEEN at places a block may end
+const E_CORE: U64 = 1189504u64      // the end of what the passes below use
+const E_PAD: U64 = 1189504u64       // PAD_LEN bytes: a copy of the input around a part near either end of it
+const PAD_LEN: U64 = 49792u64
+const PAD_AT: U64 = 40960u64
+const E_WS: U64 = 1239296u64
 
-const HASH_MAX: U64 = 17u64         // hash bits for large inputs (clever-zip; zlib: 15)
-const HASH_MIN: U64 = 10u64         // and for small ones: the bits grow with the input
-const HMASK: U64 = 131071u64
-const WSIZE: U64 = 32768u64
-const WMASK: U64 = 32767u64
-const MIN_MATCH: U64 = 3u64
-const MAX_MATCH: U64 = 258u64
-const SYM_CAP: U64 = 32767u64       // a block's symbols (zlib's lit_bufsize - 1 at memLevel 9)
-const TOO_FAR: U64 = 4096u64        // before the first block: a match of 3 farther than this is a literal (zlib)
+// A lane: the parse of one part of 4096 bytes, by position in it.
+const L_COST: U64 = 0u64            // 8 + 4616 U64: the price of the rest of the part (high half), 8 entries before position 0
+const L_STEP: U64 = 36992u64        // 8 + 4104 U32: the token to take there, also from entry 8
+const L_D1: U64 = 53440u64          // 4112 U16: the distance less one of the first candidate
+const L_D2: U64 = 61664u64          // 4112 U16: .. of the second
+const L_SIZE: U64 = 69888u64
+const E_LANE1: U64 = 108480u64           // the second lane: E_LANE + L_SIZE
 
-// symbol encoding in E_SYM: a literal is its byte; a match is SYM_MATCH | (len - 3) |
-// (dist - 1) << 8
-const SYM_MATCH: U32 = 0x80000000u32
+const PART: U64 = 4096u64
+const REACH: U64 = 640u64           // bytes a pass may read past the part it works on
+const BEHIND: U64 = 40000u64        // .. and before it: a distance, a part, a few bytes
+const SD: U64 = 288u64              // the first distance symbol in E_SEEN and its like
+const ROW: U64 = 320u64
+const TOK_MAX: U64 = 49152u64       // blocks are written when this many tokens wait
+const TOK_ROOM: U64 = 65600u64
+const MARKS: U64 = 72u64
+const HASH_MUL: U64 = 0x9E3779B185EBCA87u64
 
 const LEN_CODE: Array<U8, 256> = [
   0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
@@ -68,156 +93,82 @@ const DIST_CODE_HI: Array<U8, 256> = [
   29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
   29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29]
 
-// The literal/length symbol of a match length (3..258): 257 + LEN_CODE[len - 3].
-inline fun lenSym(len: U64): U64 = 257u64 + LEN_CODE[(len -% 3u64) & 255u64].toU64()
+// The multiplier that hashes the low `key` bytes of a word (3..8).
+inline fun hashMul(key: U64): U64 = HASH_MUL << ((64u64 -% 8u64 *% key) & 63u64)
 
-// The distance symbol of a distance (1..32768).
-inline fun distSym(dist: U64): U64 {
-  val d = dist -% 1u64
-  if (d < 256u64) { DIST_CODE_LO[d].toU64() } else { DIST_CODE_HI[(d >> 7) & 255u64].toU64() }
+// The hash (the bits of `mask`, 17 or fewer) of the word x, as an offset among the U16 heads.
+inline fun hashOf(x: U64, mul: U64, mask: U64): U64 = (((x *% mul) >> 46) & (mask *% 2u64)) & 262142u64
+
+// The hash mask for an input of n bytes: a small one clears a small table.
+fun hashMask(n: U64): U64 =
+  if (n < 1024u64) { 2047u64 } else if (n < 4096u64) { 8191u64 } else if (n < 16384u64) { 32767u64 } else { 131071u64 }
+
+// Clears the heads. (Position 0 stands for "none" too: it is found by hashes nobody
+// entered, and then its bytes differ.)
+fun clearHeads(ew: &mut Bytes, mask: U64, two: Bool) {
+  if (ew.len < E_CORE || mask > 131071u64) { return }
+  ew.sub(E_HEAD, (mask + 1u64) * 2u64).fill(0u8)
+  if (two) { ew.sub(E_HEAD2, (mask + 1u64) * 2u64).fill(0u8) }
 }
 
-inline fun wsGet32(ew: &Bytes, at: U64): U64 =
-  if (at <= ew.len && ew.len - at >= 4u64) { ew.loadLe32(at).toU64() } else { 0u64 }
-
-inline fun wsSet32(ew: &mut Bytes, at: U64, v: U64) {
-  if (at <= ew.len && ew.len - at >= 4u64) { ew.storeLe32(at, v.truncU32()) }
-}
-
-// The shift that takes a 32-bit product to its hash bits: 32 - hashBits(n), clamped.
-inline fun hashShift(n: U64): U64 {
-  val hb = hashBits(n)
-  if (hb > HASH_MAX || hb < HASH_MIN) { 32u64 - HASH_MAX } else { 32u64 - hb }
-}
-
-// The hash bits for an input of n bytes: enough to spread its positions, between HASH_MIN
-// and HASH_MAX (clever-zip: a small entry clears a small table).
-fun hashBits(n: U64): U64 {
-  var hb = HASH_MIN
-  for (k in 0u64 until HASH_MAX - HASH_MIN) {
-    if ((1u64 << hb) >= n) { break }
-    hb = hb + 1u64
+// Enters the n <= 4096 positions w[at..], whose first is `pos` in the input, into the heads
+// (the second key's if `second`), and leaves what each head held in the ring (the second
+// key: in the U16s at d2At, as it has no chains). Four positions share two loads.
+fun link(ew: &mut Bytes, w: &Bytes, at: U64, pos: U64, n: U64, key: U64, mask: U64, second: Bool, d2At: U64) {
+  if (ew.len < E_CORE || n > PART || at > w.len || w.len - at < n + 16u64 || d2At > E_RING - 8224u64 || (pos & 4095u64) != 0u64) { return }
+  val headAt = if (second) { E_HEAD2 } else { E_HEAD }
+  val outAt = if (second) { d2At } else { E_RING + (pos & 61440u64) * 2u64 }
+  val mul = hashMul(key)
+  for (b in 0u64 until (n + 3u64) / 4u64) {
+    val i = b * 4u64
+    val p = (pos +% i) & 65535u64
+    val x = w.loadLe64(at + i)
+    val y = w.loadLe64(at + i + 2u64)
+    val h0 = headAt + hashOf(x, mul, mask)
+    val h1 = headAt + hashOf(x >> 8, mul, mask)
+    val h2 = headAt + hashOf(y, mul, mask)
+    val h3 = headAt + hashOf(y >> 8, mul, mask)
+    val c0 = ew.loadLe16(h0).toU64()
+    ew.storeLe16(h0, p.truncU16())
+    val c1 = ew.loadLe16(h1).toU64()
+    ew.storeLe16(h1, (p +% 1u64).truncU16())
+    val c2 = ew.loadLe16(h2).toU64()
+    ew.storeLe16(h2, (p +% 2u64).truncU16())
+    val c3 = ew.loadLe16(h3).toU64()
+    ew.storeLe16(h3, (p +% 3u64).truncU16())
+    ew.storeLe64(outAt + i * 2u64, c0 | (c1 << 16) | (c2 << 32) | (c3 << 48))
   }
-  hb
 }
 
-// The hash of the 3 bytes at src[p..] (Fibonacci hashing of their little-endian word, the
-// top 32 - hs bits); 0 when fewer than 3 are left.
-inline fun hash3(src: &Bytes, p: U64, hs: U64): U64 {
-  if (p <= src.len && src.len - p >= 4u64) {
-    (((src.loadLe32(p) & 0xFFFFFFu32) *% 0x9E3779B1u32) >> (hs & 31u64).truncU32()).toU64()
-  } else if (p <= src.len && src.len - p == 3u64) {
-    val w = src[p].toU32() | (src[p + 1u64].toU32() << 8) | (src[p + 2u64].toU32() << 16)
-    ((w *% 0x9E3779B1u32) >> (hs & 31u64).truncU32()).toU64()
-  } else { 0u64 }
-}
-
-// The hash of the 4 bytes at src[p..] (for Z_FILTERED, which drops matches <= 5 bytes).
-inline fun hash4(src: &Bytes, p: U64, hs: U64): U64 =
-  if (p <= src.len && src.len - p >= 4u64) {
-    ((src.loadLe32(p) *% 0x9E3779B1u32) >> (hs & 31u64).truncU32()).toU64()
-  } else { 0u64 }
-
-// Inserts position p into its chain: the old head (position + 1, 0 for none).
-inline fun insertPos(ew: &mut Bytes, src: &Bytes, p: U64, hs: U64): U64 {
-  val h = hash3(src, p, hs) & HMASK
-  val head = wsGet32(ew, E_HEAD + h * 4u64)
-  wsSet32(ew, E_PREV + (p & WMASK) * 4u64, head)
-  wsSet32(ew, E_HEAD + h * 4u64, p +% 1u64)
-  head
-}
-
-// Inserts position p using a 4-byte hash (for Z_FILTERED: avoids 3-byte hash collisions
-// when matches of <= 5 bytes are discarded).
-inline fun insertPos4(ew: &mut Bytes, src: &Bytes, p: U64, hs: U64): U64 {
-  val h = hash4(src, p, hs) & HMASK
-  val head = wsGet32(ew, E_HEAD + h * 4u64)
-  wsSet32(ew, E_PREV + (p & WMASK) * 4u64, head)
-  wsSet32(ew, E_HEAD + h * 4u64, p +% 1u64)
-  head
-}
-
-// How many bytes at src[a..] and src[b..] agree, at most max (a < b, b + max <= src.len).
-fun matchLen(src: &Bytes, a: U64, b: U64, max: U64): U64 {
-  if (a >= b || b > src.len || max > src.len - b) { return 0u64 }
-  var k = 0u64
-  while (k <= max && max - k >= 8u64) decreases (max - k) {
-    val x = src.loadLe64(a + k) ^ src.loadLe64(b + k)
-    if (x != 0u64) { return k + (ctz(x).toU64() >> 3) }
-    k = k + 8u64
-  }
-  for (j in 0u64 until 8u64) {
-    if (k >= max || src[a + k] != src[b + k]) { break }
-    k = k + 1u64
-  }
-  k
-}
-
-// The longest match for position cur among the chain from `head` (position + 1): (length,
-// distance), the length 0 unless it beats `prevLen` (zlib: strictly longer). At most
-// `chain` candidates (a quarter after a good one), stopping at `nice`; at most `max` bytes.
-// A candidate is measured only if the two bytes ending where it would beat the best, and
-// its first three bytes, agree (zlib's scan_end and scan_start, as words).
-fun longestMatch(ew: &Bytes, src: &Bytes, cur: U64, head: U64, prevLen: U64, chain0: U64, good: U64, nice0: U64,
-    max: U64): (U64, U64) {
-  var best = if (prevLen < 2u64) { 2u64 } else { prevLen }
-  var bestDist = 0u64
-  var cand = head
-  val chain = if (prevLen >= good) { chain0 >> 2 } else { chain0 }
-  val nice = if (nice0 > max) { max } else { nice0 }
-  if (cur > src.len || max > src.len - cur || max > MAX_MATCH || max < 3u64 || best < 2u64 || best >= max ||
-      src.len - cur < 4u64 || ew.len < E_WS) {
-    return (0u64, 0u64)
-  }
-  val minCand = if (cur > WSIZE) { cur - WSIZE + 1u64 } else { 1u64 }
-  val start3 = src.loadLe32(cur) & 0xFFFFFFu32
-  val has8 = max >= 8u64
-  val start8 = if (has8) { src.loadLe64(cur) } else { 0u64 }
-  var scanEnd = src.loadLe16(cur + (best - 1u64))
-  for (k in 0u64 until chain) {
-    if (cand < minCand || cand > cur) { break }
-    val c = cand - 1u64
-    // c < cur, best < max, cur + max <= src.len => c + best - 1 + 2 <= cur + max - 1 < src.len
-    if (best < max && best >= 2u64 && src.loadLe16(c + best - 1u64) == scanEnd) {
-      if (has8) {
-        val x0 = src.loadLe64(c) ^ start8
-        if ((x0 & 0xFFFFFFu64) == 0u64) {
-          var len = 8u64
-          if (x0 != 0u64) {
-            len = ctz(x0).toU64() >> 3
-          } else {
-            while (len <= max && max - len >= 8u64) decreases (max - len) {
-              val x = src.loadLe64(c + len) ^ src.loadLe64(cur + len)
-              if (x != 0u64) { len = len + (ctz(x).toU64() >> 3); break }
-              len = len + 8u64
-            }
-            if (len < max && max - len < 8u64) {
-              for (j in 0u64 until 8u64) {
-                if (len >= max || src[c + len] != src[cur + len]) { break }
-                len = len + 1u64
-              }
-            }
-          }
-          if (len > best) {
-            best = len
-            bestDist = cur - c
-            if (len >= nice || len >= max) { break }
-            scanEnd = src.loadLe16(cur + best - 1u64)
-          }
-        }
-      } else if ((src.loadLe32(c) & 0xFFFFFFu32) == start3) {
-        val len = matchLen(src, c, cur, max)
-        if (len > best) {
-          best = len
-          bestDist = cur - c
-          if (len >= nice || len >= max) { break }
-          scanEnd = src.loadLe16(cur + best - 1u64)
-        }
-      }
+// The n <= 4096 positions at fromAt (as `link` left them) made distances less one at toAt
+// (the same place or another); 0 where there is none within 32768 and inside the input.
+fun distances(ew: &mut Bytes, pos: U64, n: U64, fromAt: U64, toAt: U64) {
+  if (ew.len < E_CORE || n > PART || fromAt > E_CORE - 8224u64 || toAt > E_CORE - 8224u64) { return }
+  if (pos >= 32768u64) {
+    var p = Vec<U16, 8>(0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16) +% Vec<U16, 8>.splat((pos -% 1u64).truncU16())
+    for (b in 0u64 until (n + 7u64) / 8u64) {
+      val d = p -% Vec<U16, 8>.loadLe(ew, fromAt + b * 16u64)
+      (d & d.lt(Vec<U16, 8>.splat(32768u16))).storeLe(ew, toAt + b * 16u64)
+      p = p +% Vec<U16, 8>.splat(8u16)
     }
-    val nx = ew.loadLe32(E_PREV + (c & WMASK) * 4u64).toU64()
-    if (nx >= cand) { break }
-    cand = nx
+  } else {
+    for (i in 0u64 until n) {
+      val d = (pos +% i -% 1u64 -% ew.loadLe16(fromAt + i * 2u64).toU64()) & 65535u64
+      ew.storeLe16(toAt + i * 2u64, (if (d < 32768u64 && d < pos +% i) { d } else { 0u64 }).truncU16())
+    }
   }
-  if (bestDist == 0u64) { (0u64, 0u64) } else { (best, bestDist) }
+}
+
+// Enters src[from, to) again under another key (at most a window of it).
+fun relink(ew: &mut Bytes, src: &Bytes, from: U64, to: U64, key: U64, mask: U64, second: Bool) {
+  if (ew.len < E_CORE || src.len < 8u64) { return }
+  val mul = hashMul(key)
+  val end = if (to > src.len - 8u64) { src.len - 8u64 } else { to }
+  val headAt = if (second) { E_HEAD2 } else { E_HEAD }
+  for (i in from until end) {
+    val h = headAt + hashOf(src.loadLe64(i), mul, mask)
+    val c = ew.loadLe16(h)
+    ew.storeLe16(h, (i & 65535u64).truncU16())
+    if (!second) { ew.storeLe16(E_RING + (i & 65535u64) * 2u64, c) }
+  }
 }
