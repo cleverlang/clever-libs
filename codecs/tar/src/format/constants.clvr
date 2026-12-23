@@ -243,7 +243,7 @@ inline fun zeroBlock512(dst: &mut Bytes, off: U64) {
   }
 }
 
-// SIMD zero-fill dst[off .. off + len): 64 B/iter -> 16 B -> 8 B -> 1 B tail.
+// SIMD zero-fill dst[off .. off + len): 64 B/iter -> 16 B -> one overlapping 16 B tail.
 fun zeroFill(dst: &mut Bytes, off: U64, len: U64) {
   if (off > dst.len) { return }
   val avail = dst.len - off
@@ -262,9 +262,11 @@ fun zeroFill(dst: &mut Bytes, off: U64, len: U64) {
     stVec16(dst, off +% i, z)
     i = i + 16u64
   }
-  if (i <= n && n - i >= 8u64) {
-    st64(dst, off +% i, 0u64)
-    i = i + 8u64
+  if (i >= n) { return }
+  // 1..15 bytes left: one store that ends at n, over bytes already zeroed; a byte loop if n < 16.
+  if (n >= 16u64) {
+    stVec16(dst, off +% n -% 16u64, z)
+    return
   }
   while (i < n) decreases (n - i) {
     put(dst, off +% i, 0u8)
@@ -272,7 +274,8 @@ fun zeroFill(dst: &mut Bytes, off: U64, len: U64) {
   }
 }
 
-// SIMD copy src[sOff .. sOff + len) to dst[dOff .. dOff + len): 64 B/iter -> 16 B -> 8 B -> 1 B.
+// SIMD copy src[sOff .. sOff + len) to dst[dOff .. dOff + len): 64 B/iter -> 16 B -> one
+// overlapping 16 B (or, for len < 16, 8 B or 4 B) tail.
 fun copyBytes(dst: &mut Bytes, dOff: U64, src: &Bytes, sOff: U64, len: U64) {
   if (dOff > dst.len || sOff > src.len) { return }
   val dAvail = dst.len - dOff
@@ -293,12 +296,20 @@ fun copyBytes(dst: &mut Bytes, dOff: U64, src: &Bytes, sOff: U64, len: U64) {
     stVec16(dst, dOff +% i, ldVec16(src, sOff +% i))
     i = i + 16u64
   }
-  if (i <= n && n - i >= 8u64) {
-    st64(dst, dOff +% i, ld64(src, sOff +% i))
-    i = i + 8u64
-  }
-  while (i < n) decreases (n - i) {
-    put(dst, dOff +% i, at(src, sOff +% i))
-    i = i + 1u64
+  if (i >= n) { return }
+  // 1..15 bytes left: copy the last 16, 8 or 4 bytes again up to n instead of a byte loop.
+  if (n >= 16u64) {
+    stVec16(dst, dOff +% n -% 16u64, ldVec16(src, sOff +% n -% 16u64))
+  } else if (n >= 8u64) {
+    st64(dst, dOff, ld64(src, sOff))
+    st64(dst, dOff +% n -% 8u64, ld64(src, sOff +% n -% 8u64))
+  } else if (n >= 4u64) {
+    st32(dst, dOff, ld32(src, sOff))
+    st32(dst, dOff +% n -% 4u64, ld32(src, sOff +% n -% 4u64))
+  } else {
+    while (i < n) decreases (n - i) {
+      put(dst, dOff +% i, at(src, sOff +% i))
+      i = i + 1u64
+    }
   }
 }

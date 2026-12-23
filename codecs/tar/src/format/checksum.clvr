@@ -36,6 +36,13 @@ inline fun hsumU16x8(v: Vec<U16, 8>): U64 =
   v.lane(0).toU64() +% v.lane(1).toU64() +% v.lane(2).toU64() +% v.lane(3).toU64()
   +% v.lane(4).toU64() +% v.lane(5).toU64() +% v.lane(6).toU64() +% v.lane(7).toU64()
 
+// Sum of the four 16-bit lanes of w, exact below 2^18 (proved in src/laws.clvr).
+inline fun hsumU16x4(w: U64): U64 {
+  val m = 0x0000_FFFF_0000_FFFFu64
+  val d = (w & m) +% ((w >> 16) & m)
+  (d & 0xFFFF_FFFFu64) +% (d >> 32)
+}
+
 // Sum of the 512 bytes of the block `h`, the checksum field included.
 // Per U16 lane, with u = 256 * hi + lo: `all` = sum(u) and `odd` = sum(hi), both mod 2^16, so
 // all - 256 * odd + odd = sum(lo + hi) mod 2^16, and 8 * 510 = 4080 bounds the true value
@@ -69,9 +76,7 @@ fun blockSum(h: &Bytes): U64 {
   val all = (a0 +% a1) +% (a2 +% a3)
   val odd = (o0 +% o1) +% (o2 +% o3)
   val q = Vec<U64, 2>.from(all -% (odd << 8) +% odd) // 8 lanes, each <= 4 * 4080 = 16320
-  val m = 0x0000_FFFF_0000_FFFFu64
-  val d = (q.lane(0) & m) +% ((q.lane(0) >> 16) & m) +% (q.lane(1) & m) +% ((q.lane(1) >> 16) & m)
-  (d & 0xFFFF_FFFFu64) +% (d >> 32)
+  hsumU16x4(q.lane(0)) +% hsumU16x4(q.lane(1))
 }
 
 // Sum of the 8 bytes of w (proved exact in src/laws.clvr).
@@ -84,6 +89,21 @@ inline fun byteSum8(w: U64): U64 {
 // 8 bytes of the checksum field [148..156) replaced by 8 spaces (256).
 inline fun headerChecksumOf(h: &Bytes): U64 =
   blockSum(h) -% byteSum8(ld64(h, H_CHKSUM_OFF)) +% 256u64
+
+// Checksum of a header whose bytes from 160 on are zero but for magic and version `mv`:
+// only the first 160 bytes are read. 10 pairs per lane stay below 2^16 as in blockSum.
+fun shortHeaderChecksum(h: &Bytes, mv: U64): U64 {
+  if (h.len != BLOCK_SIZE) { return 0u64 }
+  var all = Vec<U16, 8>.splat(0u16)
+  var odd = Vec<U16, 8>.splat(0u16)
+  for (k in 0u64 until 10u64) {
+    val u = Vec<U16, 8>.from(ldVec16(h, k << 4))
+    all = all +% u
+    odd = odd +% (u >> 8)
+  }
+  val q = Vec<U64, 2>.from(all -% (odd << 8) +% odd)
+  hsumU16x4(q.lane(0)) +% hsumU16x4(q.lane(1)) +% byteSum8(mv) -% byteSum8(ld64(h, H_CHKSUM_OFF)) +% 256u64
+}
 
 fun headerChecksumUnsigned(buf: &Bytes, off: U64): U64 {
   if (off > buf.len || buf.len - off < BLOCK_SIZE) { return 0u64 }

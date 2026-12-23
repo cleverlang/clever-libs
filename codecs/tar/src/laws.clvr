@@ -90,6 +90,10 @@ law byte_sum8_exact(w: U64):
     +% ((w >> 32) & 255u64) +% ((w >> 40) & 255u64) +% ((w >> 48) & 255u64) +% (w >> 56)
   proof by bv
 
+law hsum_u16x4_exact(w: U64):
+  hsumU16x4(w) == (w & 0xFFFFu64) +% ((w >> 16) & 0xFFFFu64) +% ((w >> 32) & 0xFFFFu64) +% (w >> 48)
+  proof by bv
+
 // ---- 4. Signed vs unsigned single-byte checksum delta ----
 
 // Every byte's unsigned value minus 256*(high bit) equals its sign-extended 64-bit i8 value.

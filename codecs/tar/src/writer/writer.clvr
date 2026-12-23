@@ -193,7 +193,15 @@ fun tarWriteEntry(
     writeOctal8(out, hdrOff +% H_DEVMAJOR_OFF, devmajor)
     writeOctal8(out, hdrOff +% H_DEVMINOR_OFF, devminor)
   }
-  finalizeUstarHeader(out, hdrOff)
+  if (splitPos == 0u64 && link.len == 0u64 && tf != TF_CHR && tf != TF_BLK) {
+    st64(out, hdrOff +% H_MAGIC_OFF, MAGIC_USTAR_LE64)
+    if (hdrOff <= out.len && out.len - hdrOff >= BLOCK_SIZE) {
+      val sum = shortHeaderChecksum(out.sub(hdrOff, BLOCK_SIZE), MAGIC_USTAR_LE64)
+      writeChecksumField(out, hdrOff +% H_CHKSUM_OFF, sum)
+    }
+  } else {
+    finalizeUstarHeader(out, hdrOff)
+  }
 
   val payloadOff = hdrOff +% BLOCK_SIZE
   if (size > 0u64) {

@@ -16,6 +16,13 @@ Every landed change passed the whole gate (`tests/run.sh` steps) and a word-for-
 2. **16-lane kernels.** Change 1 made the *direct* Wasm module slower (7.4 -> 23 ms on scan-10k-small): that emitter scalarizes
    64-lane vectors. The same kernels on 16 lanes fix it (1.06-1.44 ms, original module 3.5-4.3 ms in the same paired run; LLVM
    module 0.97-1.11 ms) and are faster natively too. Wasm timings vary with engine tier-up.
+3. **Path checks and short copies.** `validatePathSlice` looks for two adjacent dots in its single pass, so the byte loop runs only
+   for real suspects; plain symlink targets (leading `../` steps, then no `..`) are decided from counts; copy and zero tails are one
+   overlapping store; a header with no link or prefix is summed over its first 160 bytes only.
+   write 1705 -> 1268 ins/entry (111 -> 76 ns); mixed-repo-tree `next` 1268 -> 871 ins (83 -> 61 ns).
+
+   Ruled out: splitting FNV-1a into a low-byte chain plus a power sum (3 dependent adds/xors instead of xor + multiply) is 40% *slower*
+   on M5; the digest is at its latency floor.
 
 ## Baseline vs current (native, M5 Max)
 
