@@ -1395,105 +1395,72 @@ inline fun dsaMatrixCoordinate(col: U64, row: U64): U16 {
   (col | (row << 8)).truncU16()
 }
 
-private fun dsaSampleNtt4Buf(
-  t0: &mut Array<U32, 320>, t1: &mut Array<U32, 320>,
-  t2: &mut Array<U32, 320>, t3: &mut Array<U32, 320>,
-  rho: &Array<U8, 32>, c0: U16, c1: U16, c2: U16, c3: U16
-): Bool {
-  var st: Array<U64, 100> = [0u64; 100]
-  var b0: Array<U8, 168> = [0u8; 168]
-  var b1: Array<U8, 168> = [0u8; 168]
-  var b2: Array<U8, 168> = [0u8; 168]
-  var b3: Array<U8, 168> = [0u8; 168]
-  shake128Start34x4(st, rho, c0, c1, c2, c3)
-  var n0 = 0u64
-  var n1 = 0u64
-  var n2 = 0u64
-  var n3 = 0u64
+// Entries first .. first + 7 of a matrix with `cols` columns, in row-major order.
+inline fun dsaCoordinates8(first: U64, cols: U64): Array<U16, 8> {
+  var c: Array<U16, 8> = [0u16; 8]
+  for (l in 0u64 until 8u64) {
+    val e = first +% l
+    c[l] = if (cols == 4u64) { dsaMatrixCoordinate(e % 4u64, e / 4u64) }
+           else if (cols == 5u64) { dsaMatrixCoordinate(e % 5u64, e / 5u64) }
+           else { dsaMatrixCoordinate(e % 7u64, e / 7u64) }
+  }
+  c
+}
+
+// Eight matrix polynomials per permutation batch. Polynomial l starts at t[320 l].
+private fun dsaSampleNtt8Buf(t: &mut Array<U32, 2560>, rho: &Array<U8, 32>, c: &Array<U16, 8>) {
+  var st: Array<U64, 200> = [0u64; 200]
+  var b: Array<U8, 1536> = [0u8; 1536]
+  var n: Array<U64, 8> = [0u64; 8]
+  shake128Start34x8(st, rho, c)
   for (blk in 0u64 until 0xFFFFFFFFu64) {
-    shake128Block4(st, b0, b1, b2, b3)
-    if (n0 < 256u64) { n0 = dsaRejNttBlock(t0, b0, n0) }
-    if (n1 < 256u64) { n1 = dsaRejNttBlock(t1, b1, n1) }
-    if (n2 < 256u64) { n2 = dsaRejNttBlock(t2, b2, n2) }
-    if (n3 < 256u64) { n3 = dsaRejNttBlock(t3, b3, n3) }
-    if (n0 >= 256u64 && n1 >= 256u64 && n2 >= 256u64 && n3 >= 256u64) { return true }
-  }
-  false
-}
-
-fun dsaSampleNtt4(
-  batch: &mut Array<U32, 1024>, rho: &Array<U8, 32>,
-  c0: U16, c1: U16, c2: U16, c3: U16
-) {
-  var t0: Array<U32, 320> = [0u32; 320]
-  var t1: Array<U32, 320> = [0u32; 320]
-  var t2: Array<U32, 320> = [0u32; 320]
-  var t3: Array<U32, 320> = [0u32; 320]
-  if (dsaSampleNtt4Buf(t0, t1, t2, t3, rho, c0, c1, c2, c3)) {
-    batch.sub(0u64, 256u64).copyFrom(t0.sub(0u64, 256u64))
-    batch.sub(256u64, 256u64).copyFrom(t1.sub(0u64, 256u64))
-    batch.sub(512u64, 256u64).copyFrom(t2.sub(0u64, 256u64))
-    batch.sub(768u64, 256u64).copyFrom(t3.sub(0u64, 256u64))
+    keccakF1600x8(st)
+    shake128Rows8(st, b)
+    var done = true
+    for (l in 0u64 until 8u64) {
+      if (n[l] < 256u64) { n[l] = dsaRejNttBlock(t.sub(320u64 * l, 320u64), b.sub(192u64 * l, 168u64), n[l]) }
+      if (n[l] < 256u64) { done = false }
+    }
+    if (done) { return }
   }
 }
 
-// Evaluate four adjacent rows of A * v without materializing the whole matrix.
-fun dsaExpandMulFour(
-  out: &mut Array<Secret<U32>, 1024>, v: &Slice<Secret<U32>>,
-  rho: &Array<U8, 32>, row: U64
+// Fill up to eight consecutive matrix polynomials. Unused lanes are discarded.
+fun dsaSampleNtt8(polys: &mut Slice<U32>, rho: &Array<U8, 32>, c: &Array<U16, 8>) {
+  var t: Array<U32, 2560> = [0u32; 2560]
+  dsaSampleNtt8Buf(t, rho, c)
+  for (l, poly in polys.chunksExact(256)) {
+    if (l < 8u64) { poly.copyFrom(t.sub(320u64 * l, 256u64)) }
+  }
+}
+
+// out = A * v in NTT order for the matrix of `rows` x `cols` entries, without materializing A.
+// Entries arrive in row-major order, so one accumulator serves every row.
+fun dsaExpandMul8(
+  out: &mut Slice<Secret<U32>>, v: &Slice<Secret<U32>>, rho: &Array<U8, 32>, rows: U64, cols: U64
 ) {
-  var a0: Array<U32, 320> = [0u32; 320]
-  var a1: Array<U32, 320> = [0u32; 320]
-  var a2: Array<U32, 320> = [0u32; 320]
-  var a3: Array<U32, 320> = [0u32; 320]
-  var acc0: Array<Secret<U64>, 256> = [0u64; 256]
-  var acc1: Array<Secret<U64>, 256> = [0u64; 256]
-  var acc2: Array<Secret<U64>, 256> = [0u64; 256]
-  var acc3: Array<Secret<U64>, 256> = [0u64; 256]
-  for (col, poly in v.chunksExact(256)) {
-    if (dsaSampleNtt4Buf(a0, a1, a2, a3, rho,
-        dsaMatrixCoordinate(col, row), dsaMatrixCoordinate(col, row +% 1u64),
-        dsaMatrixCoordinate(col, row +% 2u64), dsaMatrixCoordinate(col, row +% 3u64))) {
-      dsaMulAcc(acc0, a0.sub(0u64, 256u64), poly)
-      dsaMulAcc(acc1, a1.sub(0u64, 256u64), poly)
-      dsaMulAcc(acc2, a2.sub(0u64, 256u64), poly)
-      dsaMulAcc(acc3, a3.sub(0u64, 256u64), poly)
+  var t: Array<U32, 2560> = [0u32; 2560]
+  var acc: Array<Secret<U64>, 256> = [0u64; 256]
+  var row = 0u64
+  var col = 0u64
+  for (batch in 0u64 until 7u64) {
+    if (row >= rows) { break }
+    val c = dsaCoordinates8(8u64 * batch, cols)
+    dsaSampleNtt8Buf(t, rho, c)
+    for (l in 0u64 until 8u64) {
+      if (row >= rows || row >= 8u64 || col >= 7u64) { break }
+      val from = 256u64 * col
+      if (from + 256u64 <= v.len) { dsaMulAcc(acc, t.sub(320u64 * l, 256u64), v.sub(from, 256u64)) }
+      col = col + 1u64
+      if (col >= cols) {
+        val to = 256u64 * row
+        if (to + 256u64 <= out.len) { dsaAccReduce(out.sub(to, 256u64), acc) }
+        acc.fill(0u64)
+        col = 0u64
+        row = row + 1u64
+      }
     }
   }
-  dsaAccReduce(out.sub(0u64, 256u64), acc0)
-  dsaAccReduce(out.sub(256u64, 256u64), acc1)
-  dsaAccReduce(out.sub(512u64, 256u64), acc2)
-  dsaAccReduce(out.sub(768u64, 256u64), acc3)
-}
-
-// ML-DSA-65 has two rows left after the four-row batch. Pair columns 0/1 and 2/3.
-fun dsaExpandMul65Tail(
-  out: &mut Array<Secret<U32>, 512>, v: &Array<Secret<U32>, 1280>, rho: &Array<U8, 32>
-) {
-  var a0: Array<U32, 320> = [0u32; 320]
-  var a1: Array<U32, 320> = [0u32; 320]
-  var a2: Array<U32, 320> = [0u32; 320]
-  var a3: Array<U32, 320> = [0u32; 320]
-  var acc0: Array<Secret<U64>, 256> = [0u64; 256]
-  var acc1: Array<Secret<U64>, 256> = [0u64; 256]
-  for (pair in 0u64 until 2u64) {
-    val col = 2u64 * pair
-    val next = col + 1u64
-    if (dsaSampleNtt4Buf(a0, a1, a2, a3, rho,
-        dsaMatrixCoordinate(col, 4u64), dsaMatrixCoordinate(col, 5u64),
-        dsaMatrixCoordinate(next, 4u64), dsaMatrixCoordinate(next, 5u64))) {
-      dsaMulAcc(acc0, a0.sub(0u64, 256u64), v.sub(256u64 * col, 256u64))
-      dsaMulAcc(acc1, a1.sub(0u64, 256u64), v.sub(256u64 * col, 256u64))
-      dsaMulAcc(acc0, a2.sub(0u64, 256u64), v.sub(256u64 * next, 256u64))
-      dsaMulAcc(acc1, a3.sub(0u64, 256u64), v.sub(256u64 * next, 256u64))
-    }
-  }
-  if (dsaSampleNtt2Buf(a0, a1, rho, 4u8, 4u8, 4u8, 5u8)) {
-    dsaMulAcc(acc0, a0.sub(0u64, 256u64), v.sub(1024u64, 256u64))
-    dsaMulAcc(acc1, a1.sub(0u64, 256u64), v.sub(1024u64, 256u64))
-  }
-  dsaAccReduce(out.sub(0u64, 256u64), acc0)
-  dsaAccReduce(out.sub(256u64, 256u64), acc1)
 }
 
 private inline fun dsaEtaCoefficients(encoded: Secret<Vec<U32, 4>>, eta: U32): Secret<Vec<U32, 4>> {
@@ -1672,6 +1639,41 @@ fun dsaSampleEtax4(
     n2 = dsaRejEtaBlock(p2, b2, n2, eta4)
     n3 = dsaRejEtaBlock(p3, b3, n3, eta4)
     if (n0 >= 256u64 && n1 >= 256u64 && n2 >= 256u64 && n3 >= 256u64) { return }
+  }
+}
+
+// Eight RejBoundedPoly streams with nonces nonce .. nonce + 7.
+fun dsaSampleEtax8(
+  p0: &mut Array<Secret<U32>, 256>, p1: &mut Array<Secret<U32>, 256>,
+  p2: &mut Array<Secret<U32>, 256>, p3: &mut Array<Secret<U32>, 256>,
+  p4: &mut Array<Secret<U32>, 256>, p5: &mut Array<Secret<U32>, 256>,
+  p6: &mut Array<Secret<U32>, 256>, p7: &mut Array<Secret<U32>, 256>,
+  rhoPrime: &Array<Secret<U8>, 64>, nonce: U16, eta4: Bool
+) {
+  var s: Array<Secret<U64>, 200> = [0u64; 200]
+  var b: Array<Secret<U8>, 6144> = [0u8; 6144]
+  shake256StartSecret66x8(s, rhoPrime, nonce)
+  var n0 = 0u64
+  var n1 = 0u64
+  var n2 = 0u64
+  var n3 = 0u64
+  var n4 = 0u64
+  var n5 = 0u64
+  var n6 = 0u64
+  var n7 = 0u64
+  for (blk in 0u64 until 0xFFFFFFFFu64) {
+    keccakF1600x8Secret(s)
+    shake256Rows8Secret(s, b, 0u64)
+    n0 = dsaRejEtaBlock(p0, b.sub(0u64, 136u64), n0, eta4)
+    n1 = dsaRejEtaBlock(p1, b.sub(768u64, 136u64), n1, eta4)
+    n2 = dsaRejEtaBlock(p2, b.sub(1536u64, 136u64), n2, eta4)
+    n3 = dsaRejEtaBlock(p3, b.sub(2304u64, 136u64), n3, eta4)
+    n4 = dsaRejEtaBlock(p4, b.sub(3072u64, 136u64), n4, eta4)
+    n5 = dsaRejEtaBlock(p5, b.sub(3840u64, 136u64), n5, eta4)
+    n6 = dsaRejEtaBlock(p6, b.sub(4608u64, 136u64), n6, eta4)
+    n7 = dsaRejEtaBlock(p7, b.sub(5376u64, 136u64), n7, eta4)
+    if (n0 >= 256u64 && n1 >= 256u64 && n2 >= 256u64 && n3 >= 256u64 &&
+        n4 >= 256u64 && n5 >= 256u64 && n6 >= 256u64 && n7 >= 256u64) { return }
   }
 }
 
@@ -1969,48 +1971,10 @@ fun dsaExpandMask19x2(
   dsaUnpackZ19(y1, out1)
 }
 
-// Both mask encodings need five SHAKE256 blocks.
-private fun dsaMaskBytes4(
-  b0: &mut Array<Secret<U8>, 680>, b1: &mut Array<Secret<U8>, 680>,
-  b2: &mut Array<Secret<U8>, 680>, b3: &mut Array<Secret<U8>, 680>,
-  rhoPP: &Array<Secret<U8>, 64>, nonce: U16
-) {
-  var s: Array<Secret<U64>, 100> = [0u64; 100]
-  shake256StartSecret66x4(s, rhoPP, nonce)
-  for (blk in 0u64 until 5u64) {
-    val off = 136u64 * blk
-    shake256Block4Secret(s, b0.sub(off, 136u64), b1.sub(off, 136u64),
-                         b2.sub(off, 136u64), b3.sub(off, 136u64))
-  }
-}
-
-private fun dsaExpandMaskx4Wide(
-  y: &mut Array<Secret<U32>, 1024>, rhoPP: &Array<Secret<U8>, 64>, nonce: U16, gamma19: Bool
-) {
-  var b0: Array<Secret<U8>, 680> = [0u8; 680]
-  var b1: Array<Secret<U8>, 680> = [0u8; 680]
-  var b2: Array<Secret<U8>, 680> = [0u8; 680]
-  var b3: Array<Secret<U8>, 680> = [0u8; 680]
-  dsaMaskBytes4(b0, b1, b2, b3, rhoPP, nonce)
-  if (gamma19) {
-    dsaUnpackZ19(y.sub(0u64, 256u64), b0.sub(0u64, 640u64))
-    dsaUnpackZ19(y.sub(256u64, 256u64), b1.sub(0u64, 640u64))
-    dsaUnpackZ19(y.sub(512u64, 256u64), b2.sub(0u64, 640u64))
-    dsaUnpackZ19(y.sub(768u64, 256u64), b3.sub(0u64, 640u64))
-  } else {
-    dsaUnpackZ17(y.sub(0u64, 256u64), b0.sub(0u64, 576u64))
-    dsaUnpackZ17(y.sub(256u64, 256u64), b1.sub(0u64, 576u64))
-    dsaUnpackZ17(y.sub(512u64, 256u64), b2.sub(0u64, 576u64))
-    dsaUnpackZ17(y.sub(768u64, 256u64), b3.sub(0u64, 576u64))
-  }
-}
-
 inline fun dsaExpandMaskx4(
   y: &mut Array<Secret<U32>, 1024>, rhoPP: &Array<Secret<U8>, 64>, nonce: U16, gamma19: Bool
 ) {
-  if (PQ_WIDE_SIMD) {
-    dsaExpandMaskx4Wide(y, rhoPP, nonce, gamma19)
-  } else if (gamma19) {
+  if (gamma19) {
     dsaExpandMask19x2(y.sub(0u64, 256u64), y.sub(256u64, 256u64), rhoPP, nonce, nonce +% 1u16)
     dsaExpandMask19x2(y.sub(512u64, 256u64), y.sub(768u64, 256u64), rhoPP, nonce +% 2u16, nonce +% 3u16)
   } else {
@@ -2019,18 +1983,21 @@ inline fun dsaExpandMaskx4(
   }
 }
 
-// Three ML-DSA-87 masks fill the final group. The extra lane is discarded.
-fun dsaExpandMask19Tail(
-  y: &mut Array<Secret<U32>, 768>, rhoPP: &Array<Secret<U8>, 64>, nonce: U16
-) {
-  var b0: Array<Secret<U8>, 680> = [0u8; 680]
-  var b1: Array<Secret<U8>, 680> = [0u8; 680]
-  var b2: Array<Secret<U8>, 680> = [0u8; 680]
-  var b3: Array<Secret<U8>, 680> = [0u8; 680]
-  dsaMaskBytes4(b0, b1, b2, b3, rhoPP, nonce)
-  dsaUnpackZ19(y.sub(0u64, 256u64), b0.sub(0u64, 640u64))
-  dsaUnpackZ19(y.sub(256u64, 256u64), b1.sub(0u64, 640u64))
-  dsaUnpackZ19(y.sub(512u64, 256u64), b2.sub(0u64, 640u64))
+// ExpandMask for up to eight consecutive nonces, one per polynomial of `y`.
+fun dsaExpandMaskx8(y: &mut Slice<Secret<U32>>, rhoPP: &Array<Secret<U8>, 64>, nonce: U16, gamma19: Bool) {
+  var s: Array<Secret<U64>, 200> = [0u64; 200]
+  var b: Array<Secret<U8>, 6144> = [0u8; 6144]
+  shake256StartSecret66x8(s, rhoPP, nonce)
+  for (blk in 0u64 until 5u64) {
+    keccakF1600x8Secret(s)
+    shake256Rows8Secret(s, b, blk)
+  }
+  for (l, poly in y.chunksExact(256)) {
+    if (l < 8u64) {
+      if (gamma19) { dsaUnpackZ19(poly, b.sub(768u64 * l, 640u64)) }
+      else { dsaUnpackZ17(poly, b.sub(768u64 * l, 576u64)) }
+    }
+  }
 }
 
 fun dsaExpandMask19(y: &mut Array<Secret<U32>, 256>, rhoPP: &Array<Secret<U8>, 64>, nonce: U16) {

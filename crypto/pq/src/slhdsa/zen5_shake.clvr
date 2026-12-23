@@ -1,5 +1,7 @@
 package pq
 
+import self.keccak.*
+
 // FIPS 205 SHAKE256 with a 136-byte rate and transposed 64-bit words.
 // Each input word is numerically little-endian. Words 0 and 1 of ADRS
 // are shared; the remaining two address words are transposed across lanes.
@@ -10,30 +12,16 @@ data ZShakeState(val lanes: Array<Secret<U64>, 200>)
 @align(64)
 data ZShakeShort(val lanes: Array<Secret<U64>, 136>)
 
-// The four-way permutation stores one vector per Keccak word. Split each
-// eight-lane word into its low and high halves without mixing sponge lanes.
 @noabort(strict)
 fun keccakP1600x8(s: &mut Array<Secret<U64>, 200>) {
-  var tile: Array<Secret<U64>, 100> = [0u64; 100]
-  for (half in 0u64 until 2u64) {
-    for (w in 0u64 until 25u64) {
-      Vec<U64, 4>.load(s, 8u64 * w + 4u64 * half).store(tile, 4u64 * w)
-    }
-    keccakP1600x4(tile)
-    for (w in 0u64 until 25u64) {
-      Vec<U64, 4>.load(tile, 4u64 * w).store(s, 8u64 * w + 4u64 * half)
-    }
-  }
+  keccakF1600x8Secret(s)
 }
 
 // Single-rate-block SHAKE starts with zero capacity and writes only the
 // first 32 bytes of each digest. Callers reuse the rest of the padded block.
 @noabort(strict)
 fun keccakP1600x8Short(s: &mut Array<Secret<U64>, 136>) {
-  var state = ZShakeState([0u64; 200])
-  state.lanes.sub(0, 136).copyFrom(s)
-  keccakP1600x8(state.lanes)
-  s.sub(0, 32).copyFrom(state.lanes.sub(0, 32))
+  keccakF1600x8ShortSecret(s)
 }
 
 @noabort(strict)
