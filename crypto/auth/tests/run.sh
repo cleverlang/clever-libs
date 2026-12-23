@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Full verification gate for clever-auth:
-#  1. Obligations: clever check; 26 Clever kernel laws (bv/decide); 64 hand-written standalone
+#  1. Obligations: clever check; 30 Clever kernel laws (bv/decide); 64 hand-written standalone
 #     Lean 4 kernel theorems (0 sorry/axiom/admit/native_decide, audited by AuthProofs.Audit);
 #     20/20 @noabort(strict) exports matching tests/noabort.expect; 0 trap sites on C & Wasm;
 #     0 __builtin_trap in dist/clever_auth.c; 0 reachable trap checks in dist/clever_auth.wasm
@@ -82,6 +82,8 @@ tools/heavy.sh bash -c "
   clang -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -w -I dist -I bench/rust tests/c/test_vectors.c dist/clever_auth.c bench/rust/target/release/librust_auth.a -o $OUT/test_vectors_asan
   $OUT/test_vectors_asan
 "
+
+echo "   $(tests/p256.sh)"
 
 step "5. ASan/UBSan differential fuzzing (205,000 cases vs ciborium, coset, jsonwebtoken, OpenSSL 4.1.0)"
 tools/heavy.sh bash -c "

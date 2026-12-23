@@ -42,20 +42,45 @@ private fun jsonHex4(b: &Bytes, p: U64, end: U64): U64 {
   (h0.toU64() << 12) | (h1.toU64() << 8) | (h2.toU64() << 4) | h3.toU64()
 }
 
+// Bit 7 of the first byte of x (least significant first) that ends a run of plain string
+// characters: '"', '\\', a control character or a byte >= 0x80. Bits above that one may be wrong
+// (borrows), so only the lowest set bit is used.
+inline fun jsonSpecials8(x: U64): U64 {
+  val q = x ^ 0x2222_2222_2222_2222u64
+  val e = x ^ 0x5C5C_5C5C_5C5C_5C5Cu64
+  (x | (x -% 0x2020_2020_2020_2020u64) |
+    (q -% 0x0101_0101_0101_0101u64) | (e -% 0x0101_0101_0101_0101u64)) & 0x8080_8080_8080_8080u64
+}
+
+// Set in jsonScanStringEsc's result when the string holds an escape sequence.
+private const JSON_ESC: U64 = 0x4000_0000_0000_0000u64
+
 // Scan & strictly validate a JSON string starting at '"' at b[start..end).
 // Validates escapes, UTF-16 surrogate pairs, no raw control chars, and valid UTF-8.
 // Returns offset immediately AFTER the closing '"', or err(E_BAD_JSON).
-fun jsonScanString(b: &Bytes, start: U64, end: U64): U64 {
+fun jsonScanStringEsc(b: &Bytes, start: U64, end: U64): U64 {
   if (start >= end || at(b, start) != 0x22u8) { return err(E_BAD_JSON) }
   var p = start +% 1u64
   var budget = (end -% p) +% 1u64
+  var esc = 0u64
   while (p < end && budget > 0u64) decreases (budget) {
     budget = budget - 1u64
+    // plain ASCII, 8 bytes at a time
+    while (p < end && end - p >= 8u64 && end <= b.len) decreases (end - p) {
+      val m = jsonSpecials8(ld64Le(b, p))
+      if (m != 0u64) {
+        p = p +% (ctz(m) >> 3)
+        break
+      }
+      p = p + 8u64
+    }
+    if (p >= end) { break }
     val c = at(b, p)
     if (c == 0x22u8) {
-      return p +% 1u64
+      return (p +% 1u64) | esc
     } else if (c == 0x5Cu8) {
       // Escape sequence
+      esc = JSON_ESC
       if (end - p < 2u64) { return err(E_BAD_JSON) }
       val e = at(b, p +% 1u64)
       if (e == 0x22u8 || e == 0x5Cu8 || e == 0x2Fu8 || e == 0x62u8 ||
@@ -116,6 +141,11 @@ fun jsonScanString(b: &Bytes, start: U64, end: U64): U64 {
     }
   }
   err(E_BAD_JSON)
+}
+
+fun jsonScanString(b: &Bytes, start: U64, end: U64): U64 {
+  val r = jsonScanStringEsc(b, start, end)
+  if (isError(r)) { r } else { r & ~JSON_ESC }
 }
 
 // Decode a validated JSON string at b[strStart..strEnd) (including quotes) into out[0..).
@@ -447,20 +477,71 @@ fun jsonSkipValue(b: &Bytes, start: U64, end: U64): U64 {
   p
 }
 
+// The names this package reads from top-level objects (JOSE header, JWT claims, clientDataJSON).
+const JF_OTHER: U64     = 0u64
+const JF_ALG: U64       = 1u64
+const JF_CRIT: U64      = 2u64
+const JF_B64: U64       = 3u64
+const JF_EXP: U64       = 4u64
+const JF_NBF: U64       = 5u64
+const JF_IAT: U64       = 6u64
+const JF_ISS: U64       = 7u64
+const JF_AUD: U64       = 8u64
+const JF_TYPE: U64      = 9u64
+const JF_CHALLENGE: U64 = 10u64
+const JF_ORIGIN: U64    = 11u64
+const JF_CROSS: U64     = 12u64
+
+private const JK_CHALLENGE: Array<U8, 9> = [99u8, 104u8, 97u8, 108u8, 108u8, 101u8, 110u8, 103u8, 101u8]          // "challenge"
+private const JK_CROSS: Array<U8, 11>    = [99u8, 114u8, 111u8, 115u8, 115u8, 79u8, 114u8, 105u8, 103u8, 105u8, 110u8] // "crossOrigin"
+
+// Which of those names is the n-byte unescaped name at b[off..off+n)? `head` is its first min(n, 8)
+// bytes, least significant first.
+private inline fun jsonFieldOf(b: &Bytes, off: U64, n: U64, head: U64): U64 {
+  if (n == 3u64) {
+    if (head == 0x676C61u64) { JF_ALG }
+    else if (head == 0x343662u64) { JF_B64 }
+    else if (head == 0x707865u64) { JF_EXP }
+    else if (head == 0x66626Eu64) { JF_NBF }
+    else if (head == 0x746169u64) { JF_IAT }
+    else if (head == 0x737369u64) { JF_ISS }
+    else if (head == 0x647561u64) { JF_AUD }
+    else { JF_OTHER }
+  } else if (n == 4u64) {
+    if (head == 0x74697263u64) { JF_CRIT } else if (head == 0x65707974u64) { JF_TYPE } else { JF_OTHER }
+  } else if (n == 6u64) {
+    if (head == 0x6E696769726Fu64) { JF_ORIGIN } else { JF_OTHER }
+  } else if (n == 9u64) {
+    if (bytesEqRange(b, off, JK_CHALLENGE, 0u64, 9u64)) { JF_CHALLENGE } else { JF_OTHER }
+  } else if (n == 11u64) {
+    if (bytesEqRange(b, off, JK_CROSS, 0u64, 11u64)) { JF_CROSS } else { JF_OTHER }
+  } else { JF_OTHER }
+}
+
+// First min(n, 8) bytes at b[off..), least significant first, zero-extended.
+private inline fun jsonHead8(b: &Bytes, off: U64, n: U64): U64 {
+  if (n >= 8u64) { ld64Le(b, off) }
+  else if (off <= b.len && b.len - off >= 8u64) { ld64Le(b, off) & ((1u64 << ((n & 7u64) << 3)) -% 1u64) }
+  else {
+    var x = 0u64
+    for (i in 0u64 until 8u64) {
+      if (i < n) { x = x | (at(b, off +% i).toU64() << (i << 3)) }
+    }
+    x
+  }
+}
+
 // Parse a top-level strict RFC 8259 JSON object b[0..len), rejecting trailing garbage and
 // ANY duplicate top-level keys (semantically, after unescaping!).
-// Writes key/value spans into caller arrays (up to JSON_MAX_KEYS = 64 keys):
-//   kStart[i], kEnd[i], vStart[i], vEnd[i].
-// Returns key count (0..64), or err(E_BAD_JSON / E_DUPLICATE_KEY / E_TRAILING / E_CAPACITY).
-fun jsonParseTopObject(
-  b: &Bytes,
-  len: U64,
-  kStart: &mut Array<U64, 64>,
-  kEnd: &mut Array<U64, 64>,
-  vStart: &mut Array<U64, 64>,
-  vEnd: &mut Array<U64, 64>
-): U64 {
+// fields[JF_x] is the value span of name x, start | end << 32, or 0 when absent (a value never
+// starts at 0). Returns the key count (0..64), or
+// err(E_BAD_JSON / E_DUPLICATE_KEY / E_TRAILING / E_CAPACITY).
+//
+// Duplicate check: a new name is compared in full only with earlier names whose first 8 bytes are
+// the same; once any name is escaped, with all of them.
+fun jsonParseTopObject(b: &Bytes, len: U64, fields: &mut Array<U64, 13>): U64 {
   if (len > b.len) { return err(E_TRUNCATED) }
+  if (len > 0xFFFF_FFFFu64) { return err(E_CAPACITY) }
   var p = jsonSkipWs(b, 0u64, len)
   if (p >= len || at(b, p) != 0x7Bu8) { return err(E_BAD_JSON) }
   p = jsonSkipWs(b, p +% 1u64, len)
@@ -470,19 +551,30 @@ fun jsonParseTopObject(
     p = jsonSkipWs(b, p +% 1u64, len)
     return if (p == len) { 0u64 } else { err(E_TRAILING) }
   }
+  var keys: Array<U64, 64> = [0u64; 64]   // start | end << 32
+  var heads: Array<U64, 64> = [0u64; 64]  // jsonHead8 of the name between the quotes
+  var anyEsc = false
   var more = true
   var budget = len +% 1u64
   while (more && p < len && budget > 0u64) decreases (budget) {
     budget = budget - 1u64
     p = jsonSkipWs(b, p, len)
     val ks = p
-    val ke = jsonScanString(b, ks, len)
-    if (isError(ke)) { return ke }
-    // Check duplicate against all previously seen keys in this object
+    val kr = jsonScanStringEsc(b, ks, len)
+    if (isError(kr)) { return kr }
+    val ke = kr & ~JSON_ESC
+    val esc = (kr & JSON_ESC) != 0u64
+    if (esc) { anyEsc = true }
+    val n = ke -% ks -% 2u64
+    val head = jsonHead8(b, ks +% 1u64, n)
+    // Duplicate names: without escapes on either side, equal names have equal heads
     var j = 0u64
     while (j < count) decreases (count - j) {
-      if (j < JSON_MAX_KEYS && jsonStringsSemanticallyEq(b, kStart[j], kEnd[j], ks, ke)) {
-        return err(E_DUPLICATE_KEY)
+      if (j < JSON_MAX_KEYS) {
+        if (anyEsc || heads[j] == head) {
+          val k = keys[j]
+          if (jsonStringsSemanticallyEq(b, k & 0xFFFF_FFFFu64, k >> 32, ks, ke)) { return err(E_DUPLICATE_KEY) }
+        }
       }
       j = j + 1u64
     }
@@ -491,13 +583,26 @@ fun jsonParseTopObject(
     if (p >= len || at(b, p) != 0x3Au8) { return err(E_BAD_JSON) }
     p = jsonSkipWs(b, p +% 1u64, len)
     val vs = p
-    val ve = jsonSkipValue(b, vs, len)
+    // Strings and numbers directly; everything else through the general scanner
+    val c0 = at(b, vs)
+    val ve =
+      if (vs < len && c0 == 0x22u8) { jsonScanString(b, vs, len) }
+      else if (vs < len && c0 >= 0x30u8 && c0 <= 0x39u8) { jsonScanNumber(b, vs, len) }
+      else { jsonSkipValue(b, vs, len) }
     if (isError(ve)) { return ve }
-    kStart[count] = ks
-    kEnd[count] = ke
-    vStart[count] = vs
-    vEnd[count] = ve
+    keys[count] = ks | (ke << 32)
+    heads[count] = head
     count = count +% 1u64
+    var f = JF_OTHER
+    if (!esc) {
+      f = jsonFieldOf(b, ks +% 1u64, n, head)
+    } else {
+      // An escaped spelling of a known name is that name
+      var tmp: Array<U8, 16> = [0u8; 16]
+      val tn = jsonUnescapeString(b, ks, ke, tmp)
+      if (!isError(tn)) { f = jsonFieldOf(tmp, 0u64, tn, jsonHead8(tmp, 0u64, tn)) }
+    }
+    if (f != JF_OTHER && f < 13u64) { fields[f] = vs | (ve << 32) }
     p = jsonSkipWs(b, ve, len)
     if (p >= len) { return err(E_BAD_JSON) }
     val sep = at(b, p)
@@ -515,3 +620,14 @@ fun jsonParseTopObject(
   if (p != len) { return err(E_TRAILING) }
   count
 }
+
+// A rejected field and where its value starts. Of several, the first in the document is reported.
+data JsonFault(val at: U64, val code: U64)
+
+const JSON_NO_FAULT: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+inline fun jsonFaultIf(f: JsonFault, bad: Bool, start: U64, code: U64): JsonFault =
+  if (bad && start < f.at) { JsonFault(start, code) } else { f }
+
+inline fun jsonSpanStart(span: U64): U64 = span & 0xFFFF_FFFFu64
+inline fun jsonSpanEnd(span: U64): U64 = span >> 32

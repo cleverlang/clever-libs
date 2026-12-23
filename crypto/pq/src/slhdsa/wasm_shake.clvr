@@ -330,8 +330,8 @@ instance SlhWasmKeccakN16 = SlhWasmKeccakQuad(2)
 instance SlhWasmKeccakN24 = SlhWasmKeccakQuad(3)
 instance SlhWasmKeccakN32 = SlhWasmKeccakQuad(4)
 
-private const SLH_WASM_UNUSED_PREFIX: Array<Secret<U64>, 100> = [0u64; 100]
-private const SLH_WASM_UNUSED_STEP: Array<Secret<U64>, 4> = [0u64; 4]
+private const SLH_WASM_UNUSED_PREFIX: Array<U64, 100> = [0u64; 100]
+private const SLH_WASM_UNUSED_STEP: Array<U64, 4> = [0u64; 4]
 
 fun slhKeccak4(s: &mut Array<Secret<U64>, 100>) {
   if (PQ_SLH_WASM) { SlhWasmKeccakWhole.permute(s, SLH_WASM_UNUSED_PREFIX, SLH_WASM_UNUSED_STEP) }

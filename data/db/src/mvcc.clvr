@@ -50,6 +50,7 @@ fun snapEnd(c: &mut Slice<U64>, snap: U64): U64 {
   val b = C_SNAP +% (snap -% 1u64) *% SNAP_W
   if (cg(c, b) == 0u64) { return E_BAD_SNAPSHOT }
   cs(c, b, 0u64)
+  inc(c, C_EPOCH)
   0u64
 }
 
@@ -71,7 +72,12 @@ inline fun scanState(c: &Slice<U64>, cur: &Slice<U64>): U64 {
   0u64
 }
 
-fun scanNext(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, hi: &Bytes): U64 {
+inline fun scanNext(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, hi: &Bytes): U64 =
+  if (curAtLeaf(c, m, cur) && curHere(m, cur, hi)) { 0u64 } else { scanFind(c, m, cur, hi) }
+
+// the next record, wherever it is
+@cold
+fun scanFind(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, hi: &Bytes): U64 {
   val r = scanState(c, cur)
   if (r != 0u64) { r } else { curNext(c, m, cur, hi) }
 }
@@ -106,7 +112,7 @@ fun txnBegin(c: &mut Slice<U64>, w: &mut Bytes): U64 {
   cs(c, C_NALLOC, 0u64)
   cs(c, C_NFREED, 0u64)
   cs(c, C_FINGER, 0u64)
-  inc(c, C_MODSEQ)
+  treeChanged(c)
   logWords(c, w, R_BEGIN, tx, 0u64, 8u64)
   0u64
 }
@@ -206,7 +212,7 @@ fun txnAbort(c: &mut Slice<U64>): U64 {
   cs(c, C_NALLOC, 0u64)
   cs(c, C_NFREED, 0u64)
   cs(c, C_TXN, 0u64)
-  inc(c, C_MODSEQ)
+  treeChanged(c)
   walRollback(c)
   0u64
 }

@@ -11,9 +11,9 @@ crash recovery, snapshots, range scans. It compiles to C and, in memory, to WebA
   is left, no allocation, no recursion, no host call. 0 trap sites in
   `dist/clever_db_core.c`, 0 `unreachable` and 0 imports in `dist/clever_db_core.wasm`.
   (The string `__builtin_trap` occurs once in the C file, in the compiler's ABI comment.)
-- **47 laws proven** by the Clever kernel: about functions the engine calls (page layout, slots,
+- **48 laws proven** by the Clever kernel: about functions the engine calls (page layout, slots,
   log framing, sequence numbers, CRC32C), and about models of its arithmetic (key order up to
-  eight bytes, the bounds of splits and searches). One more is tested only.
+  eight bytes, the bounds of splits and searches). Two more are tested only.
 - **Everything else is tested, not proven**: that a whole operation keeps the tree right and that
   recovery is correct. See below. This is not a proof of the database.
 
@@ -23,7 +23,7 @@ crash recovery, snapshots, range scans. It compiles to C and, in memory, to WebA
 |---|---|
 | oracle | 8 seeds of 740,000 operations against `std::map`, every answer compared |
 | power loss | 6 seeds, over 100,000 crash images each: 0 committed transactions lost, 0 uncommitted leaked, 0 wrong answers |
-| mutants | 30 planted bugs, all noticed |
+| mutants | 34 planted bugs, all noticed |
 | damaged buffers | 100,000 corrupted states of the core under ASan and UBSan |
 | Clever API | in memory, on the fault-injectable device, on files |
 | WebAssembly | 600 transactions in Node against a JavaScript `Map` |

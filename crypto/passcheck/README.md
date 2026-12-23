@@ -59,7 +59,7 @@ Output: `0`, the score for this example. Build the dictionary once and reuse it.
 
 ## Verification
 
-**20 kernel-proven laws: 17 bit-vector proofs and 3 finite data checks.** No failed proofs or vacuous guards. The proofs include unbiased draw mapping for both word lists, score bounds and monotonicity, match coordinates and workspace layout. They do not establish the quality of the caller’s random source or predict a real adversary’s guesses. Six [soft-float and table checks](tests/tested_laws.txt) are tested separately, not counted as proofs.
+**25 kernel-proven laws: 21 bit-vector proofs and 4 finite data checks.** No failed proofs or vacuous guards. The proofs include unbiased draw mapping for both word lists, score bounds and monotonicity, match coordinates and workspace layout. They do not establish the quality of the caller’s random source or predict a real adversary’s guesses. Nine [soft-float and table checks](tests/tested_laws.txt) are tested separately, not counted as proofs.
 
 From the repository root, with `clever` and `lean` on `PATH`:
 

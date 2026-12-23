@@ -9,7 +9,7 @@ Formally verified, memory-safe, zero-allocation, constant-time **CBOR (RFC 8949 
 | **Zero Aborts / Traps (C & Wasm)** | **20/20** exports `@noabort(strict)` ([tests/noabort.expect](tests/noabort.expect)); `tools/sites.py` reports **0 trap sites in `src/`** on both C and Wasm (3 unreachable sites in unused vendored `crypto::P256` functions); **0** `__builtin_trap` in `dist/clever_auth.c`; **0** reachable trap checks in both `dist/clever_auth.wasm` and `dist/clever_auth.llvm.wasm` (`tools/wasm_traps.py`). |
 | **Memory & Stack Safety** | **0 `unsafe`**, **0 heap allocations** on hot paths, **0 recursion** (bounded explicit stacks, max depth 32), `CLEVER_TV=strict` translation validation on all `dist/` artifacts. |
 | **Constant-Time Secrets** | `Secret<..>` types across HMAC-SHA256 key derivation, SHA-256 compression, and MAC comparison; verified by `clever secrets` with **1 audited `declassify`** ([tests/declassify.expect](tests/declassify.expect): `hmac.clvr ctEqSecret32`). |
-| **Clever Kernel Laws** | **26/26** SAT-certified `proof by bv` / `proof by decide` laws in [src/laws.clvr](src/laws.clvr) (0 `sorry`). |
+| **Clever Kernel Laws** | **30/30** SAT-certified `proof by bv` / `proof by decide` laws in [src/laws.clvr](src/laws.clvr) (0 `sorry`). |
 | **Standalone Lean 4 Kernel Proofs** | **64** hand-written theorems (+ 22 Lean-generated auxiliaries audited) in [proofs/AuthProofs/](proofs/AuthProofs/) (`leanprover/lean4:v4.34.0`, zero Mathlib, 0 `sorry`/`axiom`/`admit`/`native_decide`, kernel-audited via [Audit.lean](proofs/AuthProofs/Audit.lean)). |
 | **Official Vectors & Fuzzing** | **198** RFC 8949 / 4648 / 4231 / 9052 / 7515 / 7519 / WebAuthn assertions (`-O3` + ASan/UBSan); **205,000** ASan/UBSan differential fuzz cases vs `ciborium 0.2.2`, `coset 0.3.8`, `jsonwebtoken 10.4.0`, OpenSSL 4.1.0, and Rust WebAuthn stack (0 crashes, 0 divergences); **10,032** assertions + **5,000** fuzz cases on both Wasm modules (`node --no-maglev`). |
 
@@ -36,12 +36,13 @@ Formally verified, memory-safe, zero-allocation, constant-time **CBOR (RFC 8949 
 
 ## Performance Highlights
 
-11-round alternating paired benchmarks (`-O3 -mcpu=native` vs `-C target-cpu=native` fat-LTO Rust with prepared handles & OpenSSL 4.1.0); see [BENCHMARKS.md](BENCHMARKS.md) for full details and WebAssembly results:
+11-round alternating paired benchmarks in **CPU cycles** on Apple M5 (`-O3 -mcpu=native` vs `-C target-cpu=native` fat-LTO Rust with prepared handles & OpenSSL 4.1.0); see [BENCHMARKS.md](BENCHMARKS.md) for the method, x86-64 and WebAssembly:
 
-- **CBOR Validate (140 B):** **0.108 us** (`6.36x` vs `ciborium 0.2.2`, `2.28x` vs zero-alloc `ciborium-ll 0.2.2`)
-- **COSE_Sign1 ES256 / EdDSA:** **35.5 us** (`3.75x` vs `coset` + `p256`) / **18.6 us** (`1.22x` vs `coset` + `ed25519-dalek`)
-- **JWT HS256 (`Secret` CT) / ES256 / EdDSA:** **1.58 us** (`0.96x` near-tie) / **34.7 us** (`3.82x`) / **16.8 us** (`1.19x`) vs prepared `jsonwebtoken 10.4.0` (`rust_crypto`)
-- **WebAuthn Assertion ES256 / EdDSA:** **34.7 us** (`3.83x` vs Rust `p256`, `0.90x` vs OpenSSL 4.1.0 sig-only) / **18.8 us** (`1.20x` vs Rust `dalek`, `2.02x` vs OpenSSL 4.1.0 sig-only)
+- **CBOR Validate (140 B):** **0.42 kcyc** (`8.34x` vs `ciborium 0.2.2`, `3.18x` vs zero-alloc `ciborium-ll 0.2.2`)
+- **COSE_Sign1 ES256 / EdDSA:** **133 kcyc** (`5.33x` vs `coset` + `p256`) / **113 kcyc** (`1.20x` vs `coset` + `ed25519-dalek`)
+- **JWT HS256 (`Secret` CT) / ES256 / EdDSA:** **1.92 kcyc** (`4.26x`) / **122 kcyc** (`5.48x`) / **99 kcyc** (`1.12x`) vs prepared `jsonwebtoken 10.4.0` (`rust_crypto`)
+- **WebAuthn Assertion ES256 / EdDSA:** **129 kcyc** (`5.17x` vs Rust `p256`, `1.32x` vs OpenSSL 4.1.0 sig-only) / **107 kcyc** (`1.23x` vs Rust `dalek`, `2.02x` vs OpenSSL 4.1.0 sig-only)
+- **Slower on x86-64 (Zen 5):** EdDSA is about `0.5x` of `ed25519-dalek`'s vector backend, and HS256 only ties, because Clever 0.4.2 has no SHA-NI lowering.
 
 ## Running Verification & Benchmarks
 

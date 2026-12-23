@@ -268,6 +268,101 @@ static void rightEdge(uint64_t txns, uint64_t seed) {
   printf("   %-28s %7llu ops, height %llu, the whole tree compared after each transaction\n", "right edge", (unsigned long long)n, (unsigned long long)db.stat(6));
 }
 
+// Many cursors open at once, stepped by row or by batch in between changes, lookups that evict
+// their pages (64 frames), checkpoints and the end of their snapshots: every record compared, a
+// cursor over a changed tree refused, one over an ended snapshot too.
+static void cursors(uint64_t steps, uint64_t seed, bool mem) {
+  struct C { uint64_t w[48]; uint64_t snap; Model m; S at, hi; uint64_t seq; bool done, ended; };
+  Rng r(seed);
+  Disk d;
+  disk = &d;
+  DB db(8192, mem ? 8192 : 64);
+  CHECK((mem ? db.openMem() : db.open(1, 1, 65536)) == 0, "open");
+  Model base, work;
+  bool txn = false;
+  uint64_t seq = 0, stepped = 0, refused = 0, n = 0;
+  std::vector<C> cs;
+  auto key = [&] { char b[32]; snprintf(b, sizeof b, "%08llu", (unsigned long long)r.below(6000)); return S(b); };
+  for (uint64_t t = 0; t < steps; t++, n++) {
+    uint64_t p = r.below(100);
+    if (p < 12) {
+      if (!txn) { CHECK(db.begin() == 0, "begin"); txn = true; work = base; seq++; }
+      for (int i = 0, k = 1 + r.below(t < 60 ? 400 : 20); i < k; i++) {
+        S a = key(), v(r.below(200), (char)t);
+        if (r.below(3) == 0) {  // removing nothing changes nothing: cursors go on
+          size_t had = work.erase(a);
+          CHECK(db.del(a) == had, "del");
+          seq += had;
+        } else { CHECK(db.put(a, v) == work.count(a), "put"); work[a] = v; seq++; }
+      }
+    } else if (p < 16) {
+      if (txn) {
+        if (r.below(3)) { CHECK(db.commit() == 0, "commit"); base = work; }
+        else { CHECK(db.abort() == 0, "abort"); seq++; }
+        txn = false;
+      }
+    } else if (p < 17) {
+      if (!txn) CHECK(db.checkpoint() == 0, "checkpoint");
+    } else if (p < 25) {
+      for (int i = 0, k = r.below(80); i < k; i++) {  // evicts
+        const Model &m = txn ? work : base;
+        S a = key(), v;
+        uint64_t x = db.get(a, v);
+        CHECK((x == 0) == (m.count(a) == 1) && (x != 0 || v == m.at(a)), "get");
+      }
+    } else if (p < 35 && cs.size() < 8) {
+      C c{};
+      c.snap = r.below(4) ? db.beginRead() : 0;
+      CHECK(!isErr(c.snap), "snapshot");
+      c.m = c.snap || !txn ? base : work;
+      c.at = r.below(3) ? key() : S();
+      c.hi = r.below(3) ? S() : key();
+      c.seq = seq;
+      CHECK(cdb_scan_seek(db.ctl.data(), db.ctl.size(), db.cache.get(), db.cacheLen, db.wal.data(), db.wal.size(), db.fs(), c.w, 48, c.snap, KEY(c.at)) == 0, "seek");
+      cs.push_back(c);
+    } else if (p < 39 && !cs.empty()) {
+      size_t i = r.below(cs.size());
+      if (cs[i].snap && !cs[i].ended) { CHECK(db.endRead(cs[i].snap) == 0, "end"); cs[i].ended = true; }
+      else cs.erase(cs.begin() + i);
+    } else if (!cs.empty()) {
+      C &c = cs[r.below(cs.size())];
+      // the slot of an ended snapshot may be another one's by now
+      if (c.ended) for (auto &d : cs) if (&d != &c && !d.ended && d.snap == c.snap) goto next;
+      for (int i = 0, k = 1 + r.below(60); i < k; i++) {
+        uint64_t v[2 * 40], x;
+        bool batch = r.below(4) == 0;
+        if (batch) x = cdb_scan_batch(db.ctl.data(), db.ctl.size(), db.cache.get(), db.cacheLen, db.wal.data(), db.wal.size(), db.fs(), c.w, 48, KEY(c.hi), v, 2 * (1 + r.below(40)));
+        else {
+          x = cdb_scan_next(db.ctl.data(), db.ctl.size(), db.cache.get(), db.cacheLen, db.wal.data(), db.wal.size(), db.fs(), c.w, 48, KEY(c.hi));
+          v[0] = c.w[4] << 16 | c.w[5];
+          v[1] = c.w[6] << 16 | c.w[7];
+          if (x == 0) x = 1;
+        }
+        if (c.ended) { CHECK(x == 0xFFFFFFFFFFFFFF0Cull, "ended snapshot: %llx", (unsigned long long)x); refused++; break; }
+        if (!c.snap && c.seq != seq) { CHECK(x == 0xFFFFFFFFFFFFFF0Dull, "changed tree: %llx", (unsigned long long)x); refused++; break; }
+        auto it = c.done ? c.m.end() : c.m.lower_bound(c.at);
+        if (it == c.m.end() || (!c.hi.empty() && it->first >= c.hi)) {
+          CHECK(x == E_NOT_FOUND, "cursor past the end: %llx", (unsigned long long)x);
+          c.done = true;
+          break;
+        }
+        CHECK(!isErr(x) && x > 0, "cursor: %llx", (unsigned long long)x);
+        for (uint64_t j = 0; j < x; j++, ++it) {
+          CHECK(it != c.m.end() && (c.hi.empty() || it->first < c.hi), "cursor too long");
+          CHECK(S((char *)db.cache.get() + (v[2 * j] >> 16), v[2 * j] & 0xFFFF) == it->first &&
+                S((char *)db.cache.get() + (v[2 * j + 1] >> 16), v[2 * j + 1] & 0xFFFF) == it->second, "cursor row");
+          c.at = it->first + S(1, 0);
+          stepped++;
+        }
+      }
+    }
+  next:;
+  }
+  ops += n;
+  printf("   %-28s %7llu ops, %llu rows, %llu refusals, %llu evictions\n", mem ? "open cursors, memory" : "open cursors, 64 frames",
+         (unsigned long long)n, (unsigned long long)stepped, (unsigned long long)refused, (unsigned long long)db.stat(48));
+}
+
 int main(int argc, char **argv) {
   uint64_t n = argc > 1 ? strtoull(argv[1], 0, 10) : 60000, seed = argc > 2 ? strtoull(argv[2], 0, 10) : 1;
   Cfg cfgs[] = {
@@ -283,6 +378,8 @@ int main(int argc, char **argv) {
   for (auto &c : cfgs) run(c, n / 8 + 1, seed);
   smallTrees(n / 600 + 10, seed);
   rightEdge(n / 10 + 10, seed);
+  cursors(n / 4 + 2000, seed, true);
+  cursors(n / 4 + 2000, seed + 1, false);
   printf("oracle: %llu operations (%llu get, %llu put, %llu delete, %llu scans of %llu rows, %llu commits, %llu aborts, "
          "%llu snapshots, %llu checkpoints, %llu reopens, %llu structure checks): all equal\n",
          (unsigned long long)ops, (unsigned long long)nGets, (unsigned long long)nPuts, (unsigned long long)dels,

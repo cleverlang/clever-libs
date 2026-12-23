@@ -59,9 +59,23 @@ const SIG_DESC: U64 = 0x08074b50u64
 
 const GP_ENCRYPTED: U64 = 0x41u64   // bit 0 (encrypted), bit 6 (strong encryption)
 const GP_DESCRIPTOR: U64 = 8u64     // bit 3: CRC and sizes in a dpos descriptor after the dpos
+const GP_PATCHED: U64 = 0x20u64     // bit 5: compressed patched data, not a file
 const GP_UTF8: U64 = 0x800u64       // bit 11: name and comment are UTF-8
 
 inline fun stRd(st: &Bytes, slot: U64): U64 = rd64(st, slot)
+
+// Whether `count` central headers fill the directory [at, end): a lower count would hide
+// the entries after them. A malformed header ends the walk; zipNext reports it.
+fun countFills(src: &Bytes, at: U64, end: U64, count: U64): Bool {
+  if (end > src.len || at > end) { return false }
+  var pos = at
+  for (i in 0u64 until count) {
+    if (pos > end || end - pos < 46u64) { return true }
+    if (rd32(src, pos) != SIG_CENTRAL) { return true }
+    pos = pos +% 46u64 +% rd16(src, pos +% 28u64) +% rd16(src, pos +% 30u64) +% rd16(src, pos +% 32u64)
+  }
+  pos >= end
+}
 
 // The end of central directory record: the entry count, or an error. Fills st.
 fun zipOpen(src: &Bytes, st: &mut Bytes): U64 {
@@ -107,6 +121,7 @@ fun zipOpen(src: &Bytes, st: &mut Bytes): U64 {
   if (disk != 0u64 || cdDisk != 0u64 || onDisk != count) { return perr(ERR_ZIP_EOCD) }
   if (cdOff > limit || cdSize != limit - cdOff) { return perr(ERR_ZIP_EOCD) }
   if (count > cdSize / 46u64) { return perr(ERR_ZIP_COUNT) }
+  if (!countFills(src, cdOff, limit, count)) { return perr(ERR_ZIP_COUNT) }
   wr64(st, Z_COUNT, count)
   wr64(st, Z_CD_OFF, cdOff)
   wr64(st, Z_CD_END, limit)
@@ -174,7 +189,7 @@ fun checkLocal(src: &Bytes, loc: U64, limit: U64, gp: U64, method: U64, crc: U64
   if (limit > src.len || loc > limit || limit - loc < 30u64) { return perr(ERR_ZIP_LOCAL) }
   if (rd32(src, loc) != SIG_LOCAL) { return perr(ERR_ZIP_LOCAL) }
   val lgp = rd16(src, loc + 6u64)
-  if (rd16(src, loc + 8u64) != method || (lgp & GP_DESCRIPTOR) != (gp & GP_DESCRIPTOR)) { return perr(ERR_ZIP_LOCAL) }
+  if (rd16(src, loc + 8u64) != method || ((lgp ^ gp) & (GP_DESCRIPTOR | GP_PATCHED)) != 0u64) { return perr(ERR_ZIP_LOCAL) }
   val lnlen = rd16(src, loc + 26u64) & 0xFFFFu64
   val lxlen = rd16(src, loc + 28u64) & 0xFFFFu64
   if (lnlen != nlen || limit - loc - 30u64 < lnlen + lxlen) { return perr(ERR_ZIP_LOCAL) }
@@ -234,7 +249,7 @@ fun zipNext(src: &Bytes, st: &Bytes, pos: U64, flags: U64, info: &mut Bytes): U6
   if (disk0 != 0u64) { return perr(ERR_ZIP_EOCD) }
   if (need > 63u64) { return perr(ERR_ZIP_VERSION) }
   if ((gp & GP_ENCRYPTED) != 0u64) { return perr(ERR_ZIP_ENCRYPTED) }
-  if (method != 0u64 && method != 8u64) { return perr(ERR_ZIP_METHOD) }
+  if ((method != 0u64 && method != 8u64) || (gp & GP_PATCHED) != 0u64) { return perr(ERR_ZIP_METHOD) }
   if (method == 0u64 && csize != usize) { return perr(ERR_ZIP_SIZE) }
   if (usize > SIZE_LIMIT) { return perr(ERR_TOO_LARGE) }
   if ((flags & Z_ALLOW_UNSAFE) == 0u64 && pathCheck(src, nameOff, nlen) != PATH_OK) { return perr(ERR_ZIP_PATH) }

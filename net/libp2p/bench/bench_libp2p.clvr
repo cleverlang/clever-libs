@@ -315,6 +315,34 @@ private fun benchYamuxMuxDemux(clk: &mut Clock, out: &mut Out, rounds: U64) {
   emitRow(out, b"yamux_mux_demux_1k", frames, 1024u64, samples, rounds, sink)
 }
 
+// The same send and receive over 64 concurrent streams in turn (Clever only, no Rust row).
+private fun benchYamuxManyStreams(clk: &mut Clock, out: &mut Out, rounds: U64) {
+  val frames = 8192u64
+  var payload = Bytes.zeros(1024u64)
+  payload.fill(0xA5u8)
+  var wire = Bytes.zeros(2048u64)
+  var samples: Array<U64, 64> = [0u64; 64]
+  var sink = 0u64
+  for (r in 0u64 until rounds) {
+    var cli = yamuxEmpty(true)
+    var srv = yamuxEmpty(false)
+    var ev = yamuxEventEmpty()
+    for (i in 0u64 until 64u64) {
+      val (_, n) = yamuxOpenStream(cli, wire, 0u64)
+      val _o = yamuxRecvFrame(srv, wire.sub(0u64, n), 0u64, ev)
+    }
+    val t0 = clk.now()
+    for (f in 0u64 until frames) {
+      val sid = ((f *% 37u64 & 63u64) * 2u64 + 1u64).truncU32()
+      val n = yamuxSendData(cli, sid, payload, false, wire, 0u64)
+      if (lpIsErr(n)) { return }
+      sink = sink +% yamuxRecvFrame(srv, wire.sub(0u64, n), 0u64, ev)
+    }
+    samples[r] = ((clk.now() -% t0) *% 10u64) / frames
+  }
+  emitRow(out, b"yamux_64_streams_1k", frames, 1024u64, samples, rounds, sink)
+}
+
 // ---- 4. Multiaddr & PeerId ------------------------------------------------------------------
 
 private fun benchMultiaddr(clk: &mut Clock, out: &mut Out, rounds: U64) {
@@ -694,6 +722,10 @@ fun main(io: Io): U8 {
   if (all || bytesEq(row, b"yamux_mux_demux") || bytesEq(row, b"yamux_mux_demux_1k")) {
     matched = true
     benchYamuxMuxDemux(clk, out, rounds)
+  }
+  if (all || bytesEq(row, b"yamux_64_streams_1k")) {
+    matched = true
+    benchYamuxManyStreams(clk, out, rounds)
   }
   if (all || bytesEq(row, b"yamux_duplex_tcp_1k")) {
     matched = true

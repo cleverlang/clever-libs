@@ -199,8 +199,27 @@ def gen_case(rng):
         if op == 13 and M.validate_utf32(data)[0]:
             data = scalars(rng, "all", len(data))
     full = need(op, opt, data)
-    cap = full if rng.random() < 0.7 else rng.randint(0, full + 2)
+    r = rng.random()
+    cap = full if r < 0.5 else rng.randint(0, full + 2)
+    if r > 0.7 and 3 <= op <= 10:
+        # just enough room, or a little less or more: where the vector loops hand over
+        code, size, _ = expect(op, opt, 1 << 40, data)
+        if code == 0:
+            cap = max(0, size + rng.choice([-1, 0, 0, 0, 1, rng.randint(-70, 70)]))
     return op, opt, cap, data
+
+
+def seam_cases():
+    """A surrogate pair across the end of a vector block or run, then an error or none."""
+    out = []
+    for seam_at in (8, 16, 32, 64, 128, 512, 1024):
+        for bad_at in (None, 1, 2, 17, 70, 300):
+            for bad in (0xD800, 0xDC00):
+                s = [0x61] * (seam_at - 1) + [0xD83D, 0xDE00] + [0x4E2D, 0x61] * 200
+                if bad_at is not None:
+                    s[seam_at + bad_at] = bad
+                out += [(1, 0, 0, s), (5, 0, 3 * len(s), s)]
+    return out
 
 
 def need(op, opt, data):
@@ -340,7 +359,8 @@ def main(argv):
     n = int(argv[argv.index("--n") + 1]) if "--n" in argv else 2000
     seed = int(argv[argv.index("--seed") + 1]) if "--seed" in argv else 1
     rng = random.Random(seed)
-    cases = [gen_case(rng) for _ in range(n)]
+    cases = [gen_case(rng) for _ in range(n)] + seam_cases()
+    n = len(cases)
     tmp = argv[argv.index("--keep") + 1] if "--keep" in argv else tempfile.mktemp(suffix=".cases")
     with open(tmp, "wb") as f:
         f.write(pack(cases))
@@ -349,6 +369,7 @@ def main(argv):
     runs = [("c", [os.path.join(ROOT, "out/test/driver"), tmp], True)]
     if "--san" in argv:
         runs.append(("san", [os.path.join(ROOT, "out/test/driver-san"), tmp], False))
+        runs.append(("x86", [os.path.join(ROOT, "out/test/driver-x86"), tmp], False))
     if "--wasm" in argv:
         for w in argv[argv.index("--wasm") + 1].split(","):
             runs.append((os.path.basename(w), ["node", "--no-maglev", os.path.join(HERE, "wasm/run.mjs"), w, tmp], False))

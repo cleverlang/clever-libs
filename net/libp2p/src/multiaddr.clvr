@@ -159,9 +159,13 @@ fun multiaddrDecodeBin(src: &Bytes, out: &mut Multiaddr): U64 {
     p = nextP
     comps = comps + 1u64
   }
-  var bin: Array<U8, 512> = [0u8; 512]
-  bin.sub(0u64, slen).copyFrom(src)
-  out = Multiaddr(bin, slen, comps, codes, voffs, vlens)
+  out.bin.sub(0u64, slen).copyFrom(src)
+  out.bin.sub(slen, 512u64 - slen).fill(0u8)
+  out.binLen = slen
+  out.compCount = comps
+  out.compCodes = codes
+  out.compValOff = voffs
+  out.compValLen = vlens
   LP_OK
 }
 
@@ -387,6 +391,13 @@ private fun parseIpv6(b: &Bytes, off: U64, len: U64, out: &mut Array<U8, 16>): B
 
 private inline fun nextSeg(b: &Bytes, p: U64): (U64, U64) {
   var q = p
+  // Eight bytes at a time: the lowest flag of the zero-byte test marks the first '/' exactly.
+  while (q < b.len && b.len - q >= 8u64) decreases (b.len - q) {
+    val w = b.loadLe64(q) ^ 0x2F2F_2F2F_2F2F_2F2Fu64
+    val z = (w -% 0x0101_0101_0101_0101u64) & (w ^ 0xFFFF_FFFF_FFFF_FFFFu64) & 0x8080_8080_8080_8080u64
+    if (z != 0u64) { return (p, (q - p) + (ctz(z).toU64() >> 3)) }
+    q = q + 8u64
+  }
   while (q < b.len) decreases (b.len - q) {
     if (b[q] == 47u8) { break }
     q = q + 1u64
@@ -488,7 +499,12 @@ fun multiaddrParseText(text: &Bytes, out: &mut Multiaddr): U64 {
     comps = comps + 1u64
   }
   if (comps == 0u64 || bp == 0u64 || bp > 512u64) { return lpErr(LP_E_FORMAT, bp) }
-  out = Multiaddr(bin, bp, comps, codes, voffs, vlens)
+  out.bin = bin
+  out.binLen = bp
+  out.compCount = comps
+  out.compCodes = codes
+  out.compValOff = voffs
+  out.compValLen = vlens
   LP_OK
 }
 

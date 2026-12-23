@@ -973,38 +973,48 @@ private const EDB: Array<U64, 3840> = [
   0x1efe32a8fdc75u64, 0x6925ee7ae1238u64, 0x4af9281d0e832u64, 0x0fef911191df8u64
 ]
 
-// the table entry j * 256^i * B (j = 1..8) as three field elements (public)
-private fun entry(i: U64, j: U64, part: U64): Array<U64, 5> {
-  val o = ((i & 31u64) *% 8u64 +% ((j -% 1u64) & 7u64)) *% 15u64 +% (part % 3u64) *% 5u64
-  [EDB[o % 3840u64], EDB[(o +% 1u64) % 3840u64], EDB[(o +% 2u64) % 3840u64], EDB[(o +% 3u64) % 3840u64],
-    EDB[(o +% 4u64) % 3840u64]]
-}
-
 // h + e * 256^i * B for a signed digit e in [-8, 8] (two's complement in a U64)
 private fun addDigit(h: P3Secret, i: U64, e: Secret<U64>): P3Secret {
   val neg = (e >> 63) != 0u64
   val mag = select(neg, 0u64 -% e, e)
-  val one: Array<Secret<U64>, 5> = [1u64, 0u64, 0u64, 0u64, 0u64]
-  val zero: Array<Secret<U64>, 5> = [0u64, 0u64, 0u64, 0u64, 0u64]
-  var ypx = one                                  // the identity: (1, 1, 0)
-  var ymx = one
-  var xy2d = zero
-  for (j in 1u64 until 9u64) {
-    val c = mag == j
-    ypx = feSelectSecret(c, entry(i, j, 0u64), ypx)
-    ymx = feSelectSecret(c, entry(i, j, 1u64), ymx)
-    xy2d = feSelectSecret(c, entry(i, j, 2u64), xy2d)
+  // all eight entries are read, two limbs at a time, and the one for j = |e| is kept by a mask
+  var v0: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+  var v1: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+  var v2: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+  var v3: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+  var v4: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+  var v5: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+  var v6: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+  var last: Secret<U64> = 0u64
+  val row = (i & 31u64) * 8u64
+  for (j in 0u64 until 8u64) {
+    val at = 15u64 * (row + (j & 7u64))
+    val m = select(mag == j +% 1u64, 0xFFFFFFFFFFFFFFFFu64, 0u64)
+    val mv = Vec<U64, 2>.splat(m)
+    v0 = v0 | (Vec<U64, 2>.load(EDB.sub(at, 15u64), 0u64) & mv)
+    v1 = v1 | (Vec<U64, 2>.load(EDB.sub(at, 15u64), 2u64) & mv)
+    v2 = v2 | (Vec<U64, 2>.load(EDB.sub(at, 15u64), 4u64) & mv)
+    v3 = v3 | (Vec<U64, 2>.load(EDB.sub(at, 15u64), 6u64) & mv)
+    v4 = v4 | (Vec<U64, 2>.load(EDB.sub(at, 15u64), 8u64) & mv)
+    v5 = v5 | (Vec<U64, 2>.load(EDB.sub(at, 15u64), 10u64) & mv)
+    v6 = v6 | (Vec<U64, 2>.load(EDB.sub(at, 15u64), 12u64) & mv)
+    last = last | (EDB[at + 14u64] & m)
   }
+  val id = select(mag == 0u64, 1u64, 0u64)       // no entry: the identity, (1, 1, 0)
+  val ypx: Array<Secret<U64>, 5> = [v0.lane(0) | id, v0.lane(1), v1.lane(0), v1.lane(1), v2.lane(0)]
+  val ymx: Array<Secret<U64>, 5> = [v2.lane(1) | id, v3.lane(0), v3.lane(1), v4.lane(0), v4.lane(1)]
+  val xy2d: Array<Secret<U64>, 5> = [v5.lane(0), v5.lane(1), v6.lane(0), v6.lane(1), last]
+  val zero: Array<Secret<U64>, 5> = [0u64, 0u64, 0u64, 0u64, 0u64]
   val p = feSelectSecret(neg, ymx, ypx)          // -(x, y) = (-x, y): y + x and y - x swap
   val m = feSelectSecret(neg, ypx, ymx)
-  val t = feSelectSecret(neg, feSubSecret(zero, xy2d), xy2d)
+  val t = feSelectSecret(neg, feSubLazySecret(zero, xy2d), xy2d)
   // mixed addition (extended coordinates, a = -1; the table point has z = 1)
-  val a = feMulSecret(feSubSecret(h.y, h.x), m)
+  val a = feMulSecret(feSubLazySecret(h.y, h.x), m)
   val b = feMulSecret(feAddSecret(h.y, h.x), p)
   val cc = feMulSecret(h.t, t)
   val dd = feAddSecret(h.z, h.z)
-  val ee = feSubSecret(b, a)
-  val ff = feSubSecret(dd, cc)
+  val ee = feSubLazySecret(b, a)
+  val ff = feSubLazySecret(dd, cc)
   val gg = feAddSecret(dd, cc)
   val hh = feAddSecret(b, a)
   P3Secret(feMulSecret(ee, ff), feMulSecret(gg, hh), feMulSecret(ff, gg), feMulSecret(ee, hh))
@@ -1029,7 +1039,7 @@ fun edMulBase(k: Array<Secret<U64>, 4>): P3Secret {
   val zero: Array<Secret<U64>, 5> = [0u64, 0u64, 0u64, 0u64, 0u64]
   var h = P3Secret(zero, one, one, zero)
   for (i in 0u64 until 32u64) { h = addDigit(h, i, e[(2u64 *% i +% 1u64) & 63u64]) }
-  for (s in 0u64 until 4u64) { h = edAddCompleteSecret(h, h) }
+  for (s in 0u64 until 4u64) { h = edDoubleSecret(h) }
   for (i in 0u64 until 32u64) { h = addDigit(h, i, e[(2u64 *% i) & 63u64]) }
   h
 }
