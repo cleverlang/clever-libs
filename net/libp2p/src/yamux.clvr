@@ -136,6 +136,10 @@ fun yamuxInit(sess: &mut YamuxSession, isClient: Bool) {
 fun yamuxStreamCount(sess: &YamuxSession): U64 = sess.activeStreams
 
 private fun yamuxFindSlot(sess: &YamuxSession, sid: U32): U64 {
+  // IDs opened in sequence by one side sit at (sid - 1) / 2. Active IDs are unique, so a hit
+  // here is the slot the scan would find.
+  val guess = ((sid -% 1u32) >> 1).toU64() & 63u64
+  if (sess.streamStates[guess] != YST_FREE && sess.streamIds[guess] == sid) { return guess }
   for (i in 0u64 until YAMUX_MAX_STREAMS) {
     if (sess.streamStates[i] != YST_FREE && sess.streamIds[i] == sid) { return i }
   }
