@@ -751,38 +751,3 @@ fun utf32Validate(s: &Slice<U32>): U64 {
   }
   utf32ValidateFrom(s, i)
 }
-
-// ---- lengths of the transcodes of valid input -----------------------------------------------
-
-fun utf16LenFromUtf8(b: &Bytes): U64 {
-  var c = 0u64
-  for (i in 0u64 until b.len) {
-    val x = b[i]
-    c = c +% (if (isCont(x)) { 0u64 } else { 1u64 }) +% (if (x >= 0xF0u8) { 1u64 } else { 0u64 })
-  }
-  c
-}
-
-fun utf8LenFromUtf16(s: &Slice<U16>): U64 {
-  var c = 0u64
-  for (i in 0u64 until s.len) {
-    val u = s[i]
-    c = c +% (if (u < 0x80u16) { 1u64 } else if (u < 0x800u16) { 2u64 } else if (u >= 0xD800u16 && u <= 0xDFFFu16) { 2u64 } else { 3u64 })
-  }
-  c
-}
-
-fun utf8LenFromUtf32(s: &Slice<U32>): U64 {
-  var c = 0u64
-  for (i in 0u64 until s.len) {
-    val u = s[i]
-    c = c +% (if (u < 0x80u32) { 1u64 } else if (u < 0x800u32) { 2u64 } else if (u < 0x10000u32) { 3u64 } else { 4u64 })
-  }
-  c
-}
-
-fun utf8LenFromLatin1(b: &Bytes): U64 {
-  var c = 0u64
-  for (i in 0u64 until b.len) { c = c +% (if (b[i] >= 0x80u8) { 2u64 } else { 1u64 }) }
-  c
-}
