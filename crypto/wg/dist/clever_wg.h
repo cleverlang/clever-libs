@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export wg_state_size
@@ -230,3 +234,6 @@ bool wg_replay_accept(uint64_t *w, uint64_t c);
  */
 bool wg_replay_fresh(const uint64_t *w, uint64_t c);
 
+#ifdef __cplusplus
+}
+#endif

@@ -124,10 +124,6 @@ fun webauthnParseAuthData(authData: &Bytes, policyFlags: U64, out: &mut Slice<U6
 }
 
 // ASCII byte constants for WebAuthn clientDataJSON
-private const WA_K_TYPE: Array<U8, 4>        = [116u8, 121u8, 112u8, 101u8] // "type"
-private const WA_K_CHALLENGE: Array<U8, 9>   = [99u8, 104u8, 97u8, 108u8, 108u8, 101u8, 110u8, 103u8, 101u8] // "challenge"
-private const WA_K_ORIGIN: Array<U8, 6>      = [111u8, 114u8, 105u8, 103u8, 105u8, 110u8] // "origin"
-private const WA_K_CROSS: Array<U8, 11>      = [99u8, 114u8, 111u8, 115u8, 115u8, 79u8, 114u8, 105u8, 103u8, 105u8, 110u8] // "crossOrigin"
 private const WA_V_GET: Array<U8, 12>        = [119u8, 101u8, 98u8, 97u8, 117u8, 116u8, 104u8, 110u8, 46u8, 103u8, 101u8, 116u8] // "webauthn.get"
 
 // Strictly validate WebAuthn clientDataJSON for an assertion (webauthn.get).
@@ -137,50 +133,38 @@ private fun webauthnCheckClientData(
   expectedOrigin: &Bytes,
   policyFlags: U64
 ): U64 {
-  var ks: Array<U64, 64> = [0u64; 64]
-  var ke: Array<U64, 64> = [0u64; 64]
-  var vs: Array<U64, 64> = [0u64; 64]
-  var ve: Array<U64, 64> = [0u64; 64]
-  val nKeys = jsonParseTopObject(clientDataJson, clientDataJson.len, ks, ke, vs, ve)
+  var fields: Array<U64, 13> = [0u64; 13]
+  val nKeys = jsonParseTopObject(clientDataJson, clientDataJson.len, fields)
   if (isError(nKeys)) { return nKeys }
 
-  var hasType = false
-  var typeOk = false
-  var hasChal = false
-  var chalOk = false
-  var hasOrig = false
-  var origOk = false
-  var crossBad = false
+  val ty = fields[JF_TYPE]
+  val chal = fields[JF_CHALLENGE]
+  val orig = fields[JF_ORIGIN]
+  val cross = fields[JF_CROSS]
+  val hasType = ty != 0u64
+  val hasChal = chal != 0u64
+  val hasOrig = orig != 0u64
+  val tyS = jsonSpanStart(ty)
+  val chalS = jsonSpanStart(chal)
+  val origS = jsonSpanStart(orig)
+  val crossS = jsonSpanStart(cross)
+  val cc = at(clientDataJson, crossS)
 
-  var i = 0u64
-  while (i < nKeys) decreases (nKeys - i) {
-    if (i < JSON_MAX_KEYS) {
-      if (jsonStringEquals(clientDataJson, ks[i], ke[i], WA_K_TYPE)) {
-        if (at(clientDataJson, vs[i]) != 0x22u8) { return err(E_BAD_AUTH_TYPE) }
-        hasType = true
-        typeOk = jsonStringEquals(clientDataJson, vs[i], ve[i], WA_V_GET)
-      } else if (jsonStringEquals(clientDataJson, ks[i], ke[i], WA_K_CHALLENGE)) {
-        if (at(clientDataJson, vs[i]) != 0x22u8) { return err(E_BAD_CHALLENGE) }
-        hasChal = true
-        var chalStr: Array<U8, 512> = [0u8; 512]
-        val cLen = jsonUnescapeString(clientDataJson, vs[i], ve[i], chalStr)
-        if (!isError(cLen)) {
-          chalOk = b64urlMatchesRaw(chalStr, 0u64, cLen, expectedChallenge)
-        }
-      } else if (jsonStringEquals(clientDataJson, ks[i], ke[i], WA_K_ORIGIN)) {
-        if (at(clientDataJson, vs[i]) != 0x22u8) { return err(E_BAD_ORIGIN) }
-        hasOrig = true
-        origOk = jsonStringEquals(clientDataJson, vs[i], ve[i], expectedOrigin)
-      } else if (jsonStringEquals(clientDataJson, ks[i], ke[i], WA_K_CROSS)) {
-        val c = at(clientDataJson, vs[i])
-        if (c == 0x74u8) { // true
-          if ((policyFlags & WA_F_ALLOW_CROSS_ORIGIN) == 0u64) { crossBad = true }
-        } else if (c != 0x66u8) {
-          return err(E_BAD_JSON)
-        }
-      }
-    }
-    i = i + 1u64
+  var fault = JsonFault(JSON_NO_FAULT, E_OK)
+  fault = jsonFaultIf(fault, hasType && at(clientDataJson, tyS) != 0x22u8, tyS, E_BAD_AUTH_TYPE)
+  fault = jsonFaultIf(fault, hasChal && at(clientDataJson, chalS) != 0x22u8, chalS, E_BAD_CHALLENGE)
+  fault = jsonFaultIf(fault, hasOrig && at(clientDataJson, origS) != 0x22u8, origS, E_BAD_ORIGIN)
+  fault = jsonFaultIf(fault, cross != 0u64 && cc != 0x74u8 && cc != 0x66u8, crossS, E_BAD_JSON)
+  if (fault.code != E_OK) { return err(fault.code) }
+
+  val crossBad = cross != 0u64 && cc == 0x74u8 && (policyFlags & WA_F_ALLOW_CROSS_ORIGIN) == 0u64
+  val typeOk = hasType && jsonStringEquals(clientDataJson, tyS, jsonSpanEnd(ty), WA_V_GET)
+  val origOk = hasOrig && jsonStringEquals(clientDataJson, origS, jsonSpanEnd(orig), expectedOrigin)
+  var chalOk = false
+  if (hasChal) {
+    var chalStr: Array<U8, 512> = [0u8; 512]
+    val cLen = jsonUnescapeString(clientDataJson, chalS, jsonSpanEnd(chal), chalStr)
+    if (!isError(cLen)) { chalOk = b64urlMatchesRaw(chalStr, 0u64, cLen, expectedChallenge) }
   }
 
   if (!hasType || !typeOk) { return err(E_BAD_AUTH_TYPE) }

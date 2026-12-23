@@ -219,6 +219,11 @@ inline fun wildMatchFast(dst: &mut Bytes, o: U64, off: U64, ml: U64) {
 // FAST_OUT bytes of room before oend remain. One unified loop: the common case (ll < 15,
 // mc < 15) is straight-line with zero extra checks or jumps; long matches and long
 // literals run inline in the same loop without exiting or reloading the token.
+//
+// A match of a length code below 15 is at most 18 bytes and is copied as three 8-byte
+// words in order (right for any offset from 8), not as two 16-byte vectors: the wider
+// loads often span several recent stores, which cannot be forwarded to them and wait for
+// the cache, and the wider stores run into the next sequence.
 fun decFast(dst: &mut Bytes, src: &Bytes, ip0: U64, iend: U64, op0: U64, hist: U64, oend: U64): (U64, U64) {
   if (iend < FAST_IN || oend < FAST_OUT || iend > src.len || oend > dst.len || hist > op0) { return (ip0, op0) }
   val ilim = iend - FAST_IN
@@ -238,17 +243,13 @@ fun decFast(dst: &mut Bytes, src: &Bytes, ip0: U64, iend: U64, op0: U64, hist: U
       Vec<U8, 16>.loadLe(src, ip + 1u64).storeLe(dst, op)
       val m = o - off
       if (mc < 15u64) {
-        if (off >= 18u64) {
-          val a = Vec<U8, 16>.loadLe(dst, m)
-          val b = Vec<U8, 16>.loadLe(dst, m + 16u64)
-          a.storeLe(dst, o)
-          b.storeLe(dst, o + 16u64)
-        } else if (off >= 16u64) {
-          Vec<U8, 16>.loadLe(dst, m).storeLe(dst, o)
-          Vec<U8, 16>.loadLe(dst, m + 16u64).storeLe(dst, o + 16u64)
+        if (off >= 8u64) {
+          dst.storeLe64(o, dst.loadLe64(m))
+          dst.storeLe64(o + 8u64, dst.loadLe64(m + 8u64))
+          dst.storeLe64(o + 16u64, dst.loadLe64(m + 16u64))
         } else {
           lookup16(Vec<U8, 16>.loadLe(dst, m), Vec<U8, 16>.loadLe(PERIOD_IDX, off * 16u64)).storeLe(dst, o)
-          Vec<U8, 16>.loadLe(dst, m + 16u64 - (SPREAD16[off].toU64() & 15u64)).storeLe(dst, o + 16u64)
+          dst.storeLe16(o + 16u64, dst.loadLe16(m + 16u64 - (SPREAD16[off].toU64() & 15u64)))
         }
         ip = p + 2u64
         op = o + mc + MINMATCH
@@ -284,17 +285,13 @@ fun decFast(dst: &mut Bytes, src: &Bytes, ip0: U64, iend: U64, op0: U64, hist: U
       if (off == 0u64 || off > o - hist) { return (ip, op) }
       val m = o - off
       if (mc < 15u64) {
-        if (off >= 18u64) {
-          val a = Vec<U8, 16>.loadLe(dst, m)
-          val b = Vec<U8, 16>.loadLe(dst, m + 16u64)
-          a.storeLe(dst, o)
-          b.storeLe(dst, o + 16u64)
-        } else if (off >= 16u64) {
-          Vec<U8, 16>.loadLe(dst, m).storeLe(dst, o)
-          Vec<U8, 16>.loadLe(dst, m + 16u64).storeLe(dst, o + 16u64)
+        if (off >= 8u64) {
+          dst.storeLe64(o, dst.loadLe64(m))
+          dst.storeLe64(o + 8u64, dst.loadLe64(m + 8u64))
+          dst.storeLe64(o + 16u64, dst.loadLe64(m + 16u64))
         } else {
           lookup16(Vec<U8, 16>.loadLe(dst, m), Vec<U8, 16>.loadLe(PERIOD_IDX, off * 16u64)).storeLe(dst, o)
-          Vec<U8, 16>.loadLe(dst, m + 16u64 - (SPREAD16[off].toU64() & 15u64)).storeLe(dst, o + 16u64)
+          dst.storeLe16(o + 16u64, dst.loadLe16(m + 16u64 - (SPREAD16[off].toU64() & 15u64)))
         }
         ip = p + 2u64
         op = o + mc + MINMATCH
@@ -393,10 +390,11 @@ law token_codes_bounded(t: U8): (t.toU64() >> 4) <= 15u64 && (t.toU64() & 15u64)
   proof by bv
 
 // The short-sequence case: a literal code below 15 fits the one 16-byte copy, and a match
-// code below 15 (at most 18 bytes) the two 16-byte copies.
+// code below 15 (at most 18 bytes) the three 8-byte copies, or below offset 8 the 16- and
+// 2-byte ones.
 law short_sequence_copies(t: U8): (t.toU64() >> 4) == 15u64 || (t.toU64() >> 4) <= 16u64
   proof by bv
-law short_match_copies(t: U8): (t.toU64() & 15u64) == 15u64 || (t.toU64() & 15u64) + MINMATCH <= 32u64
+law short_match_copies(t: U8): (t.toU64() & 15u64) == 15u64 || (t.toU64() & 15u64) + MINMATCH <= 18u64
   proof by bv
 
 // The copies of a match at offset d < 16 (wildMatch, decFast): row d of PERIOD_IDX picks

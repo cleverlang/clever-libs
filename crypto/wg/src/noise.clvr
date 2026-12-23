@@ -377,13 +377,13 @@ fun createResponse(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, ou
   mixKey(ck, epk)
   var dh: Array<Secret<U8>, 32> = [0u8; 32]
   val re = stLoad32(st, ST_HS_REMOTE_E)
-  x25519(dh, entropy, re)
-  if (declassify(ctZero32(dh))) { return WG_ERR_AUTH }
-  mixKey(ck, dh)
   val rs = stLoad32(st, ST_PEER)
-  x25519(dh, entropy, rs)
+  var dhs: Array<Secret<U8>, 32> = [0u8; 32]
+  x25519Pair(dh, dhs, entropy, re, entropy, rs)
   if (declassify(ctZero32(dh))) { return WG_ERR_AUTH }
   mixKey(ck, dh)
+  if (declassify(ctZero32(dhs))) { return WG_ERR_AUTH }
+  mixKey(ck, dhs)
   var t1: Array<Secret<U8>, 32> = [0u8; 32]
   var tau: Array<Secret<U8>, 32> = [0u8; 32]
   var key: Array<Secret<U8>, 32> = [0u8; 32]
@@ -415,13 +415,13 @@ fun consumeResponse(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, m
   mixKey(ck, re)
   var dh: Array<Secret<U8>, 32> = [0u8; 32]
   val e = ksLoad32(ks, KS_E)
-  x25519(dh, e, re)
-  if (declassify(ctZero32(dh))) { return WG_ERR_AUTH }
-  mixKey(ck, dh)
   val sk = ksLoad32(ks, KS_PRIV)
-  x25519(dh, sk, re)
+  var dhs: Array<Secret<U8>, 32> = [0u8; 32]
+  x25519Pair(dh, dhs, e, re, sk, re)
   if (declassify(ctZero32(dh))) { return WG_ERR_AUTH }
   mixKey(ck, dh)
+  if (declassify(ctZero32(dhs))) { return WG_ERR_AUTH }
+  mixKey(ck, dhs)
   var t1: Array<Secret<U8>, 32> = [0u8; 32]
   var tau: Array<Secret<U8>, 32> = [0u8; 32]
   var key: Array<Secret<U8>, 32> = [0u8; 32]

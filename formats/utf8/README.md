@@ -24,10 +24,10 @@ unpadded, strict). It ships as one C file and one Wasm module.
   - differential tests against simdutf 9.4.0, simdutf8, `base64` and `base64-simd` plus
     an independent model, under ASan/UBSan and in both Wasm builds.
 
-All vector code is limited to the primitives that `clever wasm --direct` keeps as SIMD128
-(`lookup16`, shuffles, compares, and so on; no `maskBits`, `compressLanes`, `lookup64` or
-interleaves), so one source serves C and both Wasm routes. That may cost some native speed
-(Base64 in particular) and has not been measured.
+Most vector code uses only primitives that `clever wasm --direct` keeps as SIMD128, so one source
+serves C and both Wasm routes. Where a target gains from other vectors, `targets/x86` (AVX2) and
+`targets/wasm` hold a file that replaces the one of the same name in `src`. All of it has no
+`unsafe` and is under the same proofs, laws and differential tests.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the interface, the policies and the proven/tested
 split, and [BENCHMARKS.md](BENCHMARKS.md) for every win, tie and loss.
@@ -49,8 +49,10 @@ clever_base64_encode(b64, sizeof b64, data, n, 0); /* 0 std, 1 url, 2 std no pad
 ```
 
 Build with any C11 compiler: `cc -O3 -c dist/clever_utf8.c`. It uses NEON on AArch64
-(what the tests and benchmarks run), SSSE3 on x86-64 and portable code elsewhere. The gate
-only smoke-tests those other two builds (`-arch x86_64` under Rosetta 2, `-DCLEVER_NO_HW`). `dist/clever_utf8.wasm` comes from
+(what most tests and benchmarks run), AVX2 on x86-64 when the compiler targets it (`-mavx2`,
+`-march=x86-64-v3`), else SSSE3, and portable code elsewhere. The choice is made at compile time.
+The gate runs the AVX2 source's differential tests and laws on this host (its vectors as portable
+C) and only smoke-tests the x86-64 (Rosetta 2) and `-DCLEVER_NO_HW` builds. `dist/clever_utf8.wasm` comes from
 `clever wasm --direct` with SIMD128 kept.
 
 ## Layout
@@ -59,9 +61,11 @@ only smoke-tests those other two builds (`-arch x86_64` under Rosetta 2, `-DCLEV
 |---|---|
 | `src/api.clvr` | the exports |
 | `src/scalar.clvr` | the scalar reference: decoders, encoders, error rules |
-| `src/validate.clvr` | Keiser–Lemire UTF-8 validation |
-| `src/compact.clvr`, `src/transcode.clvr`, `src/tables.clvr` | the vector transcoders and their compaction tables |
-| `src/base64.clvr` | Base64 |
+| `src/validate.clvr`, `src/validate8.clvr`, `src/validate16.clvr` | validation of UTF-8 (Keiser–Lemire), and of UTF-16 and UTF-32 |
+| `src/length.clvr` | the length functions |
+| `src/compact.clvr`, `src/transcode.clvr`, `src/encode.clvr`, `src/ascii.clvr`, `src/mask.clvr`, `src/tables.clvr` | the vector transcoders and their compaction tables |
+| `src/base64.clvr`, `src/b64block.clvr` | Base64 |
+| `targets/x86/`, `targets/wasm/` | files that replace those of `src/` for that target |
 | `src/laws.clvr` | proven laws; `src/tested.clvr`: tested laws |
 | `tests/run.sh` | the gate (`--full`: 210,000 differential cases plus the full exhaustive run) |
 | `bench/` | native (`bench/run.sh`) and Wasm (`bench/wasm/run.sh`) benchmarks |

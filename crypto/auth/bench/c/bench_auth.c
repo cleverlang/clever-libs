@@ -19,11 +19,25 @@
 #include "clever_auth.h"
 #include "rust_auth.h"
 
+#ifdef BENCH_CYCLES
+// -DBENCH_CYCLES (macOS): this process's CPU cycles instead of wall time, for a loaded host.
+#define UNIT "kcyc"  // thousands of cycles per operation
+#include <libproc.h>
+#include <sys/resource.h>
+#include <unistd.h>
+static inline uint64_t now_ns(void) {
+  struct rusage_info_v4 ri;
+  assert(proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0);
+  return ri.ri_cycles;
+}
+#else
+#define UNIT "us"
 static inline uint64_t now_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
+#endif
 
 static int cmp_double(const void *a, const void *b) {
   double x = *(const double *)a, y = *(const double *)b;
@@ -406,7 +420,7 @@ int main(int argc, char **argv) {
   int n = (int)(sizeof(cases) / sizeof(cases[0]));
 
   printf("Native Paired Benchmark (%d alternating rounds; Clever -O3 -mcpu=native vs Rust -C target-cpu=native LTO & OpenSSL 4.1.0)\n", rounds);
-  printf("%-30s %-28s %12s %12s %10s\n", "Workload", "Baseline", "Clever (us)", "Base (us)", "Speedup");
+  printf("%-30s %-28s %12s %12s %10s\n", "Workload", "Baseline", "Clever (" UNIT ")", "Base (" UNIT ")", "Speedup");
   printf("-------------------------------------------------------------------------------------------------\n");
 
   for (int c = 0; c < n; c++) {
@@ -433,7 +447,7 @@ int main(int argc, char **argv) {
     double m_clv = median(clv_us, rounds);
     double m_rs  = median(rs_us, rounds);
     double ratio = m_rs / m_clv;
-    printf("%-30s %-28s %10.3f us %10.3f us %9.2fx\n",
+    printf("%-30s %-28s %10.3f " UNIT " %10.3f " UNIT " %9.2fx\n",
            cases[c].name, cases[c].vs, m_clv, m_rs, ratio);
   }
 

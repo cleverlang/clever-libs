@@ -64,9 +64,11 @@ that was measured is in the tables, in the order it was measured, wins and losse
   unconditional store) and are not results. Two more replay-only runs were overwritten by the
   third file and are not kept; they measured replay code that is not in the tree, and lost
   to both competitors on some rows (0.49x at worst).
-- There is one recorded run. The rows nearest the line are `mac1-generate` against BoringTun
-  (1.03x, with rounds from 0.96x), decap of 64 bytes (1.05x) and encap+decap of 64 bytes (1.06x,
-  with rounds from 0.99x): call those close.
+- The run below was made on a machine with a load average of 80, and its rounds spread widely (some
+  rows from 0.3x to 3x): the sign of a row near 1 is not settled by it. The run before it
+  (`bench/results/native-2026-11-25T024122Z.txt`, load 7 to 17, the code before the wide ChaCha20
+  and before clever 0.4 erased the stack) had 54 wins of 54. Nobody has yet run the present
+  code on a quiet machine.
 
 ## Results
 

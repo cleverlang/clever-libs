@@ -92,7 +92,7 @@ uint64_t clever_tar_validate_symlink(const uint8_t *entryPath, uint64_t entryPat
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-uint64_t clever_tar_parse_number(const uint8_t *buf, uint64_t buf_len, uint64_t off, uint64_t len, bool allowNeg);
+uint64_t clever_tar_parse_number(const uint8_t *buf, uint64_t buf_len, uint64_t off, uint64_t len, uint8_t allowNeg);
 
 /* export clever_tar_parse_pax_record
  * host obligations:

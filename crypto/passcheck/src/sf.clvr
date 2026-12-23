@@ -37,6 +37,14 @@ fun sfPack(e: U64, sig: U64): U64 {
   if (e == 0u64 || e > 0x8000u64) { SF_ZERO } else if (e >= 2047u64 || r >= SF_INF) { SF_INF } else { r }
 }
 
+// sfPack without the unpredictable rounding branch, for the products (law pack_mul_same): half of
+// the last place less one, plus the last kept bit, carries exactly when the low bits are over
+// half, or half with that bit odd
+inline fun sfPackMul(e: U64, sig: U64): U64 {
+  val r = ((e -% 1u64) << 52) +% ((sig +% 3u64 +% ((sig >> 3) & 1u64)) >> 3)
+  if (e == 0u64 || e > 0x8000u64) { SF_ZERO } else if (e >= 2047u64 || r >= SF_INF) { SF_INF } else { r }
+}
+
 // n as a double, rounded to nearest even
 fun sfFromU64(n: U64): U64 {
   if (n == 0u64) { return SF_ZERO }
@@ -58,21 +66,18 @@ fun sfMul(a: U64, b: U64): U64 {
   val eb = b >> 52
   val ma = (a & SF_FRAC) | SF_HIDDEN
   val mb = (b & SF_FRAC) | SF_HIDDEN
-  val hi = mulHi(ma, mb)            // the product is in [2^104, 2^106): hi in [2^40, 2^42)
-  val lo = ma *% mb
-  var sig = 0u64
-  var e = ea + eb                   // biased: the result's exponent is e - 1023 (+1)
-  if (hi >= 0x20000000000u64) {
-    // [2^105, 2^106): keep bits 105..50
-    sig = (hi << 14) | (lo >> 50)
-    if ((lo & 0x3ffffffffffffu64) != 0u64) { sig = sig | 1u64 }
-    e = e + 1u64
-  } else {
-    sig = (hi << 15) | (lo >> 49)
-    if ((lo & 0x1ffffffffffffu64) != 0u64) { sig = sig | 1u64 }
-  }
+  // ma mb 2^14 in [2^118, 2^120): its high word in [2^54, 2^56) holds the 56 bits kept when
+  // the product is 2^105 or more, else it lacks one, the low word's top bit
+  val x = ma << 11
+  val y = mb << 3
+  val hi = mulHi(x, y)
+  val lo = x *% y
+  val c = (hi >> 55) & 1u64
+  val s = if (c == 1u64) { hi } else { (hi << 1) | (lo >> 63) }
+  val sig = s | (if ((if (c == 1u64) { lo } else { lo << 1 }) != 0u64) { 1u64 } else { 0u64 })
+  val e = ea + eb + c               // biased: the result's exponent is e - 1023
   if (e <= 1023u64) { return SF_ZERO }
-  sfPack(e - 1023u64, sig)
+  sfPackMul(e - 1023u64, sig)
 }
 
 // a / b (b > 0)
@@ -85,17 +90,18 @@ fun sfDiv(a: U64, b: U64): U64 {
   val eb = b >> 52
   val ma = (a & SF_FRAC) | SF_HIDDEN
   val mb = (b & SF_FRAC) | SF_HIDDEN
-  // q = floor(ma 2^s / mb) in [2^55, 2^56): s = 55 when ma >= mb, else 56
+  // q = floor(ma 2^s / mb) in [2^55, 2^56): s = 55 when ma >= mb, else 56. The leading bit is a
+  // subtraction, then five digits of 11 bits: r < mb < 2^53, so r 2^11 fits.
   var r = ma
-  var q = 0u64
   var e = ea + 1023u64
-  if (r >= mb) { r = r - mb; q = 1u64 } else { e = e - 1u64 }
-  val steps = if (q == 1u64) { 55u64 } else { 56u64 }
-  for (t in 0u64 until 56u64) {
-    if (t >= steps) { break }
-    r = r << 1                      // r < mb < 2^53
-    q = q << 1
-    if (r >= mb) { r = r -% mb; q = q | 1u64 }
+  if (r < mb) { r = r << 1; e = e - 1u64 }
+  r = r -% mb
+  var q = 1u64
+  for (t in 0u64 until 5u64) {
+    val x = r << 11
+    val dg = x / mb
+    r = x -% dg *% mb
+    q = (q << 11) | dg
   }
   if (r != 0u64) { q = q | 1u64 }
   if (e <= eb) { return SF_ZERO }
@@ -151,8 +157,8 @@ fun sfLog10(x: U64): U64 {
   val e = (x >> 52) - 1023u64       // 0..1023
   // y = significand in [1, 2) as Q2.62
   var y = ((x & SF_FRAC) | SF_HIDDEN) << 10
-  var frac = 0u64                   // log2 of the significand, Q0.60
-  for (t in 0u64 until 60u64) {
+  var frac = 0u64                   // log2 of the significand, Q0.53
+  for (t in 0u64 until 53u64) {
     // y^2 in Q4.124 -> Q2.62
     val h = mulHi(y, y)
     val l = y *% y
@@ -163,8 +169,8 @@ fun sfLog10(x: U64): U64 {
       frac = frac | 1u64
     }
   }
-  // L = e + frac in Q10.53 (frac >> 7), times log10(2) (Q0.64)
-  val l2 = (e << 53) | (frac >> 7)
+  // L = e + frac in Q10.53, times log10(2) (Q0.64)
+  val l2 = (e << 53) | (frac & 0x1fffffffffffffu64)
   val l10 = mulHi(l2, 0x4d104d427de7fbccu64)    // Q10.53 again
   if (l10 == 0u64) { return SF_ZERO }
   val f = sfFromU64(l10)
@@ -181,6 +187,9 @@ fun packOk(e: U64, sig: U64): Bool {
   r <= SF_INF
 }
 law pack_never_nan(e: U64, sig: U64): !(sig >= 0x80000000000000u64 && sig < 0x100000000000000u64) || packOk(e, sig)
+  proof by bv
+
+law pack_mul_same(e: U64, sig: U64): !(sig < 0x100000000000000u64) || sfPackMul(e, sig) == sfPack(e, sig)
   proof by bv
 
 // the domain above: +0, a positive normal number, or +Infinity

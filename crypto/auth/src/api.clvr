@@ -37,14 +37,16 @@ export fun clever_auth_cbor_encode_uint(out: &mut Bytes, off: U64, v: U64): U64 
 export fun clever_auth_cbor_encode_nint(out: &mut Bytes, off: U64, mag: U64): U64 =
   cborEncodeHead(out, off, CBOR_MT_NINT, mag)
 
+// `isNeg` is a byte (0 = unsigned key, anything else = negative key): a Bool would need a range
+// check at the Wasm boundary.
 @noabort(strict)
 export fun clever_auth_cbor_map_find_int(
   buf: &Bytes,
-  isNeg: Bool,
+  isNeg: U8,
   mag: U64,
   flags: U64,
   out: &mut Slice<U64>
-): U64 = cborMapFindInt(buf, 0u64, buf.len, isNeg, mag, flags, out)
+): U64 = cborMapFindInt(buf, 0u64, buf.len, isNeg != 0u8, mag, flags, out)
 
 @noabort(strict)
 export fun clever_auth_cbor_map_find_text(

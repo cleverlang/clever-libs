@@ -35,11 +35,16 @@ fun xxh32Stripes(b: &Bytes, v1i: U32, v2i: U32, v3i: U32, v4i: U32): (U32, U32, 
   var v2 = v2i
   var v3 = v3i
   var v4 = v4i
+  // two 64-bit loads split in halves, not four 32-bit ones: clang turns the four-load form
+  // into a 4-lane vector loop, whose longer multiply-rotate-multiply chain halves the
+  // speed on Apple cores (4.8 against 9.0 GB/s on an M5)
   for (k, s in b.chunksExact(16)) {
-    v1 = xxh32Round(v1, s.loadLe32(0u64))
-    v2 = xxh32Round(v2, s.loadLe32(4u64))
-    v3 = xxh32Round(v3, s.loadLe32(8u64))
-    v4 = xxh32Round(v4, s.loadLe32(12u64))
+    val x = s.loadLe64(0u64)
+    val y = s.loadLe64(8u64)
+    v1 = xxh32Round(v1, (x & 0xFFFFFFFFu64).truncU32())
+    v2 = xxh32Round(v2, (x >> 32).truncU32())
+    v3 = xxh32Round(v3, (y & 0xFFFFFFFFu64).truncU32())
+    v4 = xxh32Round(v4, (y >> 32).truncU32())
   }
   (v1, v2, v3, v4)
 }

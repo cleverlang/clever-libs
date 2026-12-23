@@ -9,8 +9,8 @@ package jpeg
 // each clamped to 0..255 (the shifts are arithmetic). The vector code computes
 //   R - Y = sqrdmulh(2 (Cr - 128), 22971)       in 16-bit lanes
 //   B - Y = sqrdmulh(2 (Cb - 128), 29033)
-//   G - Y = (-11277 (Cb - 128) - 23401 (Cr - 128) + 16384) >> 15    in 32-bit lanes
-//         = (4455168 - 11277 Cb - 23401 Cr) >> 15                    (law ycc_g_unsigned)
+//   G - Y = (-22554 (Cb - 128) - 46802 (Cr - 128) + 32768) >> 16    in 32-bit lanes
+//         = (K + 22554 (255 - Cb) + 46802 (255 - Cr)) >> 16          (law ycc_g_complement)
 // where sqrdmulh(a, b) = (2 a b + 32768) >> 16; laws ycc_r_exact, ycc_b_exact and
 // ycc_g_exact show these are the table values for every input.
 
@@ -58,36 +58,59 @@ law ycc_offsets_bounded(cb: U64, cr: U64): !(cb < 256u64 && cr < 256u64) ||
 
 // ---------------------------------------------------------------- rows
 
-inline fun clampByte(v: Vec<U16, 8>): Vec<U16, 8> = min(maxS(v, Vec<U16, 8>.splat(0u16)), Vec<U16, 8>.splat(255u16))
+// Y in 16-bit lanes with 0x7F00 above it: adding a difference with signed saturation then
+// clamps the sum to 255 (0x7FFF), and a maximum with 0x7F00 clamps it to 0; the low byte of
+// the lane is the sample (law biased_clamp).
+inline fun lumaLo(y: Vec<U8, 16>): Vec<U16, 8> = Vec<U16, 8>.from(zipLo(y, Vec<U8, 16>.splat(0x7Fu8)))
+inline fun lumaHi(y: Vec<U8, 16>): Vec<U16, 8> = Vec<U16, 8>.from(zipHi(y, Vec<U8, 16>.splat(0x7Fu8)))
+inline fun addClamp(yb: Vec<U16, 8>, d: Vec<U16, 8>): Vec<U16, 8> = maxS(addSatS(yb, d), Vec<U16, 8>.splat(0x7F00u16))
 
-// G - Y of 8 pixels from Cb and Cr as stored (0..255 in 16-bit lanes):
-// (-11277 (Cb - 128) - 23401 (Cr - 128) + 16384) >> 15 = (K - 11277 Cb - 23401 Cr) >> 15
-// with K = 128 (11277 + 23401) + 16384, in unsigned widening products.
-inline fun gDiff(cb: Vec<U16, 8>, cr: Vec<U16, 8>): Vec<U16, 8> {
-  val kb = Vec<U16, 8>.splat(11277u16)
-  val kr = Vec<U16, 8>.splat(23401u16)
-  val h = Vec<U32, 4>.splat(4455168u32)
-  val lo = sar(h -% mulWideLo(cb, kb) -% mulWideLo(cr, kr), 15)
-  val hi = sar(h -% mulWideHi(cb, kb) -% mulWideHi(cr, kr), 15)
-  shuffle2(Vec<U16, 8>.from(lo), Vec<U16, 8>.from(hi), 0, 2, 4, 6, 8, 10, 12, 14)
+// G - Y of 8 pixels from nb = 255 - Cb and nr = 255 - Cr in 16-bit lanes: all products are
+// then positive, and the shift by 16 takes the high halves (law ycc_g_complement).
+const G_K: U32 = 0xFF7A18ECu32
+inline fun gDiff(nb: Vec<U16, 8>, nr: Vec<U16, 8>): Vec<U16, 8> {
+  val kb = Vec<U16, 8>.splat(22554u16)
+  val kr = Vec<U16, 8>.splat(46802u16)
+  val h = Vec<U32, 4>.splat(G_K)
+  val lo = h +% mulWideLo(nb, kb) +% mulWideLo(nr, kr)
+  val hi = h +% mulWideHi(nb, kb) +% mulWideHi(nr, kr)
+  shuffle2(Vec<U16, 8>.from(lo), Vec<U16, 8>.from(hi), 1, 3, 5, 7, 9, 11, 13, 15)
 }
+
+// 2 (v - 128) from n = 255 - v.
+inline fun twice(n: Vec<U16, 8>): Vec<U16, 8> = Vec<U16, 8>.splat(254u16) -% (n << 1)
 
 // R, G, B of 16 pixels.
 inline fun ycc16(y: Vec<U8, 16>, cb: Vec<U8, 16>, cr: Vec<U8, 16>): (Vec<U8, 16>, Vec<U8, 16>, Vec<U8, 16>) {
-  val c = Vec<U16, 8>.splat(128u16)
   val kr = Vec<U16, 8>.splat(22971u16)
   val kb = Vec<U16, 8>.splat(29033u16)
-  val yl = widenLo(y)
-  val yh = widenHi(y)
-  val ubl = widenLo(cb)
-  val ubh = widenHi(cb)
-  val url = widenLo(cr)
-  val urh = widenHi(cr)
-  val r = narrow(clampByte(yl +% mulHiDblRound((url -% c) << 1, kr)), clampByte(yh +% mulHiDblRound((urh -% c) << 1, kr)))
-  val g = narrow(clampByte(yl +% gDiff(ubl, url)), clampByte(yh +% gDiff(ubh, urh)))
-  val b = narrow(clampByte(yl +% mulHiDblRound((ubl -% c) << 1, kb)), clampByte(yh +% mulHiDblRound((ubh -% c) << 1, kb)))
+  val yl = lumaLo(y)
+  val yh = lumaHi(y)
+  val nb = ~cb
+  val nr = ~cr
+  val nbl = widenLo(nb)
+  val nbh = widenHi(nb)
+  val nrl = widenLo(nr)
+  val nrh = widenHi(nr)
+  val r = narrow(addClamp(yl, mulHiDblRound(twice(nrl), kr)), addClamp(yh, mulHiDblRound(twice(nrh), kr)))
+  val g = narrow(addClamp(yl, gDiff(nbl, nrl)), addClamp(yh, gDiff(nbh, nrh)))
+  val b = narrow(addClamp(yl, mulHiDblRound(twice(nbl), kb)), addClamp(yh, mulHiDblRound(twice(nbh), kb)))
   (r, g, b)
 }
+
+// The clamp of addClamp, on words: d is a difference carried as d + 512 (-512 <= d < 512).
+law biased_clamp(y: U32, d: U32): !(y < 256u32 && d < 1024u32) ||
+    ((if ((if (0x7F00u32 + y + d > 0x7FFFu32 + 512u32) { 0x7FFFu32 + 512u32 } else { 0x7F00u32 + y + d }) < 0x7F00u32 + 512u32) { 0x7F00u32 }
+      else { (if (0x7F00u32 + y + d > 0x7FFFu32 + 512u32) { 0x7FFFu32 + 512u32 } else { 0x7F00u32 + y + d }) - 512u32 }) & 0xFFu32) ==
+    (if (y + d < 512u32) { 0u32 } else if (y + d > 767u32) { 255u32 } else { y + d - 512u32 })
+  proof by bv
+
+// gDiff's 32-bit sum is jdcolor.c's Cb_g[Cb] + Cr_g[Cr] modulo 2^32, whose high half is
+// G - Y (specG's sum without its offset of 512).
+law ycc_g_complement(cb: U32, cr: U32):
+    G_K +% 22554u32 *% (255u32 -% cb) +% 46802u32 *% (255u32 -% cr) ==
+    (32768u32 +% 22554u32 *% 128u32 +% 46802u32 *% 128u32) -% 22554u32 *% cb -% 46802u32 *% cr
+  proof by ring
 
 // One pixel by the specification: y + (table value) clamped (the values carry + 512).
 inline fun clamp1(v: U64): U64 = if (v < 512u64) { 0u64 } else if (v > 767u64) { 255u64 } else { v - 512u64 }

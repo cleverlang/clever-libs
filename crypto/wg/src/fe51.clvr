@@ -71,27 +71,6 @@ inline fun feSelectSecret(c: Secret<Bool>, a: Array<Secret<U64>, 5>,
   [select(c, a[0], b[0]), select(c, a[1], b[1]), select(c, a[2], b[2]),
     select(c, a[3], b[3]), select(c, a[4], b[4])]
 
-fun feSqNSecret(a: Array<Secret<U64>, 5>, n: U32): Array<Secret<U64>, 5> {
-  var r = feSqSecret(a)
-  for (i in 1u32 until n) { r = feSqSecret(r) }
-  r
-}
-
-fun feInvertSecret(z: Array<Secret<U64>, 5>): Array<Secret<U64>, 5> {
-  val z2 = feSqSecret(z)
-  val z9 = feMulSecret(z, feSqNSecret(z2, 2))
-  val z11 = feMulSecret(z2, z9)
-  val e5 = feMulSecret(z9, feSqSecret(z11))
-  val e10 = feMulSecret(feSqNSecret(e5, 5), e5)
-  val e20 = feMulSecret(feSqNSecret(e10, 10), e10)
-  val e40 = feMulSecret(feSqNSecret(e20, 20), e20)
-  val e50 = feMulSecret(feSqNSecret(e40, 10), e10)
-  val e100 = feMulSecret(feSqNSecret(e50, 50), e50)
-  val e200 = feMulSecret(feSqNSecret(e100, 100), e100)
-  val e250 = feMulSecret(feSqNSecret(e200, 50), e50)
-  feMulSecret(feSqNSecret(e250, 5), z11)
-}
-
 fun feToBytesSecret(out: &mut Array<Secret<U8>, 32>, a: Array<Secret<U64>, 5>) {
   val t = feWeakSecret(a)
   var q = (t[0] +% 19u64) >> 51

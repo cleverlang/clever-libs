@@ -1,0 +1,48 @@
+# bench/blood/race.py on Zen 5, core 2, x86-64-v3; least [median] of the rounds, ms per iteration
+# blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)
+# clang version 23.1.7
+# rustc 1.103.0-nightly (f80689d74 2026-12-18)
+# go version go1.27.5-X:nodwarf5 linux/amd64
+# libprotoc 36.2
+# Model name:                              AMD EPYC 9B45
+
+## decode, decode-fresh, roundtrip, decode-long: 5 rounds (its encode rows were noisy and were run again below)
+ 15:15:17 up 70 days,  5:58, 10 users,  load average: 1.90, 3.94, 3.87
+ms per iteration; clever-new, clever-old, blood, prost, go, cpp
+decode       clever-new 13.79 [13.82] 0.94 GB/s |  clever-old 15.90 [16.04] 0.82 GB/s |  blood 28.39 [28.54] 0.46 GB/s |  prost 47.15 [47.90] 0.28 GB/s |  go 58.71 [62.23] 0.22 GB/s |  cpp 28.34 [28.77] 0.46 GB/s |
+decode-fresh clever-new 14.57 [14.68] 0.89 GB/s |  clever-old 16.64 [16.90] 0.78 GB/s |  blood 28.85 [29.97] 0.45 GB/s |  prost 48.02 [48.53] 0.27 GB/s |  go 60.10 [60.53] 0.22 GB/s |  cpp 48.72 [49.68] 0.27 GB/s |
+encode       clever-new 7.30 [8.09] 1.78 GB/s |  clever-old 8.94 [9.81] 1.45 GB/s |  blood 14.40 [15.62] 0.90 GB/s |  prost 15.98 [16.35] 0.81 GB/s |  go 32.55 [33.35] 0.40 GB/s |  cpp 14.64 [15.91] 0.89 GB/s |
+encode-fresh clever-new 6.43 [7.17] 2.02 GB/s |  clever-old 9.62 [10.79] 1.35 GB/s |  blood 14.88 [15.68] 0.87 GB/s |  prost 15.48 [16.36] 0.84 GB/s |  go 36.77 [37.05] 0.35 GB/s |  cpp 15.00 [15.81] 0.87 GB/s |
+roundtrip    clever-new 15.98 [16.27] 0.81 GB/s |  clever-old 21.04 [21.33] 0.62 GB/s |  blood 40.51 [41.81] 0.32 GB/s |  prost 58.48 [60.62] 0.22 GB/s |  go 84.36 [86.20] 0.15 GB/s |  cpp 37.55 [41.54] 0.35 GB/s |
+decode-long  clever-new 7.92 [8.10] 2.18 GB/s |  clever-old 9.29 [9.38] 1.86 GB/s |  blood 22.38 [23.03] 0.77 GB/s |  prost 28.05 [28.28] 0.62 GB/s |  go 31.72 [32.11] 0.55 GB/s |  cpp 18.45 [19.67] 0.94 GB/s |
+encode-long  clever-new 4.78 [4.82] 3.62 GB/s |  clever-old 6.10 [6.32] 2.84 GB/s |  blood 7.12 [7.93] 2.43 GB/s |  prost 9.98 [10.57] 1.73 GB/s |  go 16.62 [18.91] 1.04 GB/s |  cpp 12.15 [12.76] 1.42 GB/s |
+ms per iteration; clever-new, clever-old, cpp-reuse
+ 15:16:09 up 70 days,  5:59, 10 users,  load average: 6.43, 4.79, 4.16
+
+## encode rows: 7 rounds; codec alone and cpp-reuse: 5 rounds
+ 15:22:06 up 70 days,  6:05, 10 users,  load average: 1.97, 3.83, 4.06
+ms per iteration; clever-new, clever-old, blood, prost, go, cpp
+encode       clever-new 6.97 [7.04] 1.86 GB/s |  clever-old 9.48 [9.51] 1.37 GB/s |  blood 14.65 [14.80] 0.89 GB/s |  prost 15.90 [16.03] 0.82 GB/s |  go 30.31 [31.26] 0.43 GB/s |  cpp 14.62 [14.71] 0.89 GB/s |
+encode-fresh clever-new 6.94 [7.00] 1.87 GB/s |  clever-old 9.47 [9.53] 1.37 GB/s |  blood 14.62 [14.84] 0.89 GB/s |  prost 16.02 [16.08] 0.81 GB/s |  go 32.95 [33.94] 0.39 GB/s |  cpp 14.76 [14.95] 0.88 GB/s |
+encode-long  clever-new 4.68 [4.71] 3.70 GB/s |  clever-old 6.08 [6.12] 2.85 GB/s |  blood 7.05 [7.22] 2.45 GB/s |  prost 9.32 [9.50] 1.86 GB/s |  go 16.41 [16.71] 1.05 GB/s |  cpp 11.77 [11.92] 1.47 GB/s |
+ms per iteration; clever-new, clever-old, cpp-reuse
+parse        clever-new 8.76 [8.85] 1.48 GB/s |  clever-old 10.92 [10.98] 1.19 GB/s |  cpp-reuse 23.28 [23.38] 0.56 GB/s |
+parse-long   clever-new 4.92 [4.98] 3.52 GB/s |  clever-old 6.11 [6.14] 2.83 GB/s |  cpp-reuse 16.11 [16.23] 1.07 GB/s |
+decode       clever-new 13.79 [13.80] 0.94 GB/s |  clever-old 15.87 [15.96] 0.82 GB/s |  cpp-reuse 27.49 [27.73] 0.47 GB/s |
+decode-long  clever-new 7.87 [7.99] 2.20 GB/s |  clever-old 9.03 [9.15] 1.92 GB/s |  cpp-reuse 15.64 [15.85] 1.11 GB/s |
+ 15:22:41 up 70 days,  6:05, 10 users,  load average: 2.11, 3.66, 3.99
+
+## the package's own corpora, old dist/ against new, one process, 41 interleaved rounds
+== final
+telemetry-500B/LogBatch decode old     535.1  new     475.9 ns  0.89  (medians 0.89)
+telemetry-500B encode        old     324.7  new     293.6 ns  0.90  (medians 0.91)
+orderbook-500B/Envelope decode old     457.2  new     396.0 ns  0.87  (medians 0.87)
+orderbook-500B encode        old     274.3  new     279.4 ns  1.02  (medians 1.03)
+addressbook-500B/AddressBook decode old     513.1  new     505.0 ns  0.98  (medians 1.00)
+addressbook-500B encode      old     438.3  new     435.4 ns  0.99  (medians 0.99)
+telemetry-64K/LogBatch decode old   78215.5  new   75751.6 ns  0.97  (medians 0.97)
+telemetry-64K encode         old   47952.2  new   42760.7 ns  0.89  (medians 0.92)
+orderbook-64K/Envelope decode old   35198.4  new   35419.7 ns  1.01  (medians 1.00)
+orderbook-64K encode         old   32233.3  new   32051.2 ns  0.99  (medians 1.01)
+addressbook-64K/AddressBook decode old   47136.3  new   46408.4 ns  0.98  (medians 0.98)
+addressbook-64K encode       old   35594.6  new   35806.1 ns  1.01  (medians 1.01)

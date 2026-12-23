@@ -171,6 +171,15 @@ fun hcSparsestChain(ws: &Bytes, matchIndex: U64, longest: U64, chainPos: U64): (
   (dist, cp)
 }
 
+// Where the searches compare 4 bytes of a candidate before anything else, counted from the
+// searched position (a match may start up to lookBack bytes before it): the last 4 of the
+// longest + 1 bytes that a longer match must cover, or the position's own 4 when those
+// would start before it. (liblz4 compares the last 2 of them. A candidate longer than
+// `longest` passes either test, so the matches found are the same; far fewer of the others
+// pass this one, each a mispredicted branch and a second comparison.)
+inline fun tailAt(longest: U64, lookBack: U64): U64 =
+  if (longest > lookBack && longest -% lookBack > 3u64) { longest -% lookBack -% 3u64 } else { 0u64 }
+
 instance HcPlain = HcSearch(0u64, 0u64)
 instance HcPa = HcSearch(1u64, 0u64)
 instance HcOpt = HcSearch(1u64, 1u64)
@@ -266,7 +275,7 @@ inline fun wider0(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, 
   var offset = 0u64
   var next = next0
   if (ws.len >= HC_WS_SIZE && base <= low && low <= ip && ip < iHigh && iHigh <= src.len &&
-      iHigh - ip >= MINMATCH && iHigh <= MAX_END && longest0 < iHigh - ip && longest0 >= 1u64) {
+      iHigh - ip >= MINMATCH && iHigh <= MAX_END && longest0 < iHigh - ip && longest0 >= 3u64) {
     val ipIndex = ip - base + HC_IDX0
     val lowIndex = low - base + HC_IDX0
     val lowest = if (lowIndex + MAX_DISTANCE + 1u64 > ipIndex) { lowIndex } else { ipIndex - MAX_DISTANCE }
@@ -280,14 +289,14 @@ inline fun wider0(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, 
     }
     var nb = tries
     val ip4 = ip + MINMATCH
-    var endPat = src.loadLe16(ip + longest - 1u64)
-    if (lowest >= HC_IDX0 && longest < maxLength && longest >= 1u64) {
+    var endPat = src.loadLe32(ip + longest - 3u64)
+    if (lowest >= HC_IDX0 && longest < maxLength && longest >= 3u64) {
       if (!chainSwap) {
-        while (mi >= lowest && mi < ipIndex && nb > 0u64 && longest < maxLength && longest >= 1u64) decreases (nb) {
+        while (mi >= lowest && mi < ipIndex && nb > 0u64 && longest < maxLength && longest >= 3u64) decreases (nb) {
           nb = nb - 1u64
           val d = hcStep(ws, mi)
           val mp = mi - HC_IDX0 + base
-          if (src.loadLe16(mp + longest - 1u64) == endPat) {
+          if (src.loadLe32(mp + longest - 3u64) == endPat) {
             if (src.loadLe32(mp) == pattern) {
               val ce = countEqual(src, ip4, mp + MINMATCH, iHigh)
               if (ce > iHigh) { break }
@@ -297,7 +306,7 @@ inline fun wider0(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, 
                 longest = len
                 offset = ipIndex - mi
                 if (longest >= maxLength) { break }
-                endPat = src.loadLe16(ip + longest - 1u64)
+                endPat = src.loadLe32(ip + longest - 3u64)
               }
             }
           }
@@ -305,12 +314,12 @@ inline fun wider0(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, 
         }
       } else {
         var chainPos = 0u64
-        while (mi >= lowest && mi < ipIndex && nb > 0u64 && longest < maxLength && longest >= 1u64) decreases (nb) {
+        while (mi >= lowest && mi < ipIndex && nb > 0u64 && longest < maxLength && longest >= 3u64) decreases (nb) {
           nb = nb - 1u64
           val d0 = hcStep(ws, mi +% chainPos)
           val mp = mi - HC_IDX0 + base
           var jumped = false
-          if (src.loadLe16(mp + longest - 1u64) == endPat) {
+          if (src.loadLe32(mp + longest - 3u64) == endPat) {
             if (src.loadLe32(mp) == pattern) {
               val ce = countEqual(src, ip4, mp + MINMATCH, iHigh)
               if (ce > iHigh) { break }
@@ -320,7 +329,7 @@ inline fun wider0(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U64, 
                 longest = len
                 offset = ipIndex - mi
                 if (longest >= maxLength) { break }
-                endPat = src.loadLe16(ip + longest - 1u64)
+                endPat = src.loadLe32(ip + longest - 3u64)
               }
               if (len == longest && longest <= ipIndex - mi) {
                 val (dist, cp) = hcSparsestChain(ws, mi, longest, chainPos)
@@ -430,13 +439,16 @@ inline fun searchBack(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U
     }
     var nb = tries
     val ip4 = ip + MINMATCH
-    var endPat = src.loadLe16(iLow + longest - 1u64)
+    val tailMax = iHigh - ip - MINMATCH
+    var tail = tailAt(longest, lookBack)
+    if (tail > tailMax) { return (longest, offset, sBack, next) }
+    var endPat = src.loadLe32(ip + tail)
     if (lowest >= HC_IDX0) {
       while (mi >= lowest && mi < ipIndex && nb > 0u64 && longest < maxLength && longest >= 1u64) decreases (nb) {
         nb = nb - 1u64
         val d = hcStep(ws, mi)
         val mp = mi - HC_IDX0 + base
-        if (mp <= MAX_END && longest <= MAX_END && mp + longest > lookBack && src.loadLe16(mp + longest - 1u64 - lookBack) == endPat) {
+        if (tail <= tailMax && src.loadLe32(mp + tail) == endPat) {
           if (src.loadLe32(mp) == pattern) {
             val mp4 = mp + MINMATCH
             val back = if (lookBack > 0u64) { hcCountBack(src, ip, mp, iLow, low) } else { 0u64 }
@@ -448,7 +460,11 @@ inline fun searchBack(ws: &mut Bytes, src: &Bytes, base: U64, low: U64, next0: U
               longest = len
               offset = ipIndex - mi
               sBack = back
-              if (longest < maxLength) { endPat = src.loadLe16(iLow + longest - 1u64) }
+              if (longest < maxLength) {
+                tail = tailAt(longest, lookBack)
+                if (tail > tailMax) { break }
+                endPat = src.loadLe32(ip + tail)
+              }
             }
           }
         }

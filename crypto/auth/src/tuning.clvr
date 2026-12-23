@@ -1,0 +1,7 @@
+package auth
+
+// Vector code paths: HMAC-SHA256 on the compiler's SHA-256 intrinsics, 16- and 64-character Base64url
+// blocks, the 16-byte '.' search. True for C (Arm has the instructions, x86-64 is still faster than on
+// scalars). tools/dist.sh sets it to false for Wasm: the modules use no SIMD, and vectors emulated
+// lane by lane are slower than the scalar paths.
+const VECTOR_PATHS: Bool = true

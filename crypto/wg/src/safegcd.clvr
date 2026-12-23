@@ -34,34 +34,45 @@ fun signed62Secret(a: Array<Secret<U64>, 4>): Array<Secret<I64>, 5> =
     ((a[1] >> 60) | (a[2] << 4)).truncI64() & M62, ((a[2] >> 58) | (a[3] << 6)).truncI64() & M62,
     (a[3] >> 56).truncI64()]
 
-// 59 divsteps on secret low words f0, g0 (f0 odd), constant-time checked by `Secret<..>`.
-fun gcdStepsSecret(zeta0: Secret<I64>, f0: Secret<I64>, g0: Secret<I64>): Array<Secret<I64>, 5> {
-  var zeta: Secret<I64> = zeta0
-  var f: Secret<I64> = f0
-  var g: Secret<I64> = g0
-  var u: Secret<I64> = 8i64
-  var v: Secret<I64> = 0i64
-  var q: Secret<I64> = 0i64
-  var r: Secret<I64> = 8i64
-  for (i in 0u32 until 59) {
-    var m1 = zeta >> 63
-    val m2 = 0i64 -% (g & 1i64)
-    val x = (f ^ m1) -% m1
-    val y = (u ^ m1) -% m1
-    val z = (v ^ m1) -% m1
-    g = g +% (x & m2)
-    q = q +% (y & m2)
-    r = r +% (z & m2)
-    m1 = m1 & m2
-    zeta = (zeta ^ m1) -% 1i64
-    f = f +% (g & m1)
-    u = u +% (q & m1)
-    v = v +% (r & m1)
+// Twenty divsteps on words that hold f and its matrix row (u, v) together, and g and (q, r):
+//   F = f - 2^41 u - 2^62 v,   G = g - 2^41 q - 2^62 r,   |f|, |g| < 2^20 at the start.
+// A step is linear in the rows, so one addition or shift serves all three numbers; q and r lose
+// a bit a step, and 2^41 leaves room for 20. (The packing is that of s2n-bignum's divstep.)
+// Returns zeta and the matrix times 2^20: rows (u, v) and (q, r).
+private inline fun divsteps20(zeta0: Secret<I64>, f0: Secret<I64>, g0: Secret<I64>): Array<Secret<I64>, 5> {
+  var zeta = zeta0
+  var f = (f0 & 0xFFFFFi64) -% 0x20000000000i64
+  var g = (g0 & 0xFFFFFi64) -% 0x4000000000000000i64
+  for (i in 0u32 until 20) {
+    val m2 = 0i64 -% (g & 1i64)                  // g odd
+    val m1 = zeta >> 63                          // zeta < 0
+    g = g +% (((f ^ m1) -% m1) & m2)
+    val sw = m1 & m2
+    zeta = (zeta ^ sw) -% 1i64
+    f = f +% (g & sw)
     g = g >> 1
-    u = u << 1
-    v = v << 1
   }
-  [zeta, u, v, q, r]
+  // bits 21..41 and 42..63, rounded: what is below them is a small number of either sign
+  [zeta, 0i64 -% (((f +% 0x100000i64) << 22) >> 43), 0i64 -% ((f +% 0x20000100000i64) >> 42),
+    0i64 -% (((g +% 0x100000i64) << 22) >> 43), 0i64 -% ((g +% 0x20000100000i64) >> 42)]
+}
+
+// 60 divsteps on secret low words f0, g0 (f0 odd; 62 bits are used), constant-time checked by
+// `Secret<..>`. Returns zeta and the matrix times 2^62.
+fun gcdStepsSecret(zeta0: Secret<I64>, f0: Secret<I64>, g0: Secret<I64>): Array<Secret<I64>, 5> {
+  val a = divsteps20(zeta0, f0, g0)
+  val f1 = (a[1] *% f0 +% a[2] *% g0) >> 20
+  val g1 = (a[3] *% f0 +% a[4] *% g0) >> 20
+  val b = divsteps20(a[0], f1, g1)
+  val f2 = (b[1] *% f1 +% b[2] *% g1) >> 20
+  val g2 = (b[3] *% f1 +% b[4] *% g1) >> 20
+  val c = divsteps20(b[0], f2, g2)
+  val u = b[1] *% a[1] +% b[2] *% a[3]
+  val v = b[1] *% a[2] +% b[2] *% a[4]
+  val q = b[3] *% a[1] +% b[4] *% a[3]
+  val r = b[3] *% a[2] +% b[4] *% a[4]
+  [c[0], (c[1] *% u +% c[2] *% q) << 2, (c[1] *% v +% c[2] *% r) << 2,
+    (c[3] *% u +% c[4] *% q) << 2, (c[3] *% v +% c[4] *% r) << 2]
 }
 
 // (f, g) <- ((u f + v g) / 2^62, (q f + r g) / 2^62), secret-typed.

@@ -1,0 +1,218 @@
+package utf8
+
+// The lengths of the transcodes of valid input (docs/DESIGN.md §1): sums over the input
+// units, counted in vector lanes and added up before a lane can overflow. Four sums that do
+// not depend on each other, because one would cost its latency for every vector; the last
+// vector ends at the end of the input and overlaps the one before (inputs shorter than a vector are
+// filled up with zeros, whose count is taken off again). The per-unit formulas are
+// the reference (src/tested.clvr).
+
+inline fun sum8(a: Vec<U8, 16>): U64 {
+  val w = Vec<U16, 8>.from(a)
+  sum16((w & Vec<U16, 8>.splat(0xFFu16)) +% (w >> 8))
+}
+inline fun sum16(a: Vec<U16, 8>): U64 {
+  val w = Vec<U32, 4>.from(a)
+  sum32((w & Vec<U32, 4>.splat(0xFFFFu32)) +% (w >> 16))
+}
+inline fun sum32(a: Vec<U32, 4>): U64 {
+  val w = Vec<U64, 2>.from(a)
+  val s = (w & Vec<U64, 2>.splat(0xFFFF_FFFFu64)) +% (w >> 32)
+  s.lane(0) +% s.lane(1)
+}
+
+// all ones in the last r lanes (r at most the number of lanes): of the vector that ends at the
+// end of the input, those not counted yet
+inline fun last8(r: U64): Vec<U8, 16> =
+  Vec<U8, 16>.splat((16u64 -% r).truncU8()).lt(Vec<U8, 16>(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))
+inline fun last32(r: U64): Vec<U32, 4> =
+  Vec<U32, 4>.splat((4u64 -% r).truncU32()).lt(Vec<U32, 4>(1u32, 2u32, 3u32, 4u32))
+
+// ---- one input unit ---------------------------------------------------------------------------
+
+fun units16Of8(x: U8): U64 =
+  (if (isCont(x)) { 0u64 } else { 1u64 }) +% (if (x >= 0xF0u8) { 1u64 } else { 0u64 })
+fun bytesOf16(u: U16): U64 =
+  if (u < 0x80u16) { 1u64 } else if (u < 0x800u16) { 2u64 } else if (u >= 0xD800u16 && u <= 0xDFFFu16) { 2u64 } else { 3u64 }
+fun bytesOf32(u: U32): U64 =
+  if (u < 0x80u32) { 1u64 } else if (u < 0x800u32) { 2u64 } else if (u < 0x10000u32) { 3u64 } else { 4u64 }
+
+// ---- UTF-8 -> UTF-16 units: the bytes that are not continuations, F0.. twice --------------------
+
+// minus the units each byte stands for
+inline fun units16Lanes(x: Vec<U8, 16>): Vec<U8, 16> =
+  Vec<U8, 16>.splat(0xBF).ltS(x) +% Vec<U8, 16>.splat(0xEF).lt(x)
+
+fun utf16LenFromUtf8(s: &Bytes): U64 {
+  val n = s.len
+  var i = 0u64
+  var c = 0u64
+  for (outer in 0u64 until n) {
+    if (i > n || n - i < 64u64) { break }
+    var a0 = Vec<U8, 16>.splat(0)
+    var a1 = Vec<U8, 16>.splat(0)
+    var a2 = Vec<U8, 16>.splat(0)
+    var a3 = Vec<U8, 16>.splat(0)
+    for (k in 0u64 until 31u64) { // at most 2 a lane, step and sum
+      if (i > n || n - i < 64u64) { break }
+      a0 = a0 -% units16Lanes(Vec<U8, 16>.loadLe(s, i))
+      a1 = a1 -% units16Lanes(Vec<U8, 16>.loadLe(s, i + 16u64))
+      a2 = a2 -% units16Lanes(Vec<U8, 16>.loadLe(s, i + 32u64))
+      a3 = a3 -% units16Lanes(Vec<U8, 16>.loadLe(s, i + 48u64))
+      i = i + 64u64
+    }
+    c = c +% sum8((a0 +% a1) +% (a2 +% a3))
+  }
+  val i0 = i
+  var a = Vec<U8, 16>.splat(0)
+  for (k in 0u64 until 4u64) {
+    if (i >= n) { break }
+    if (n - i >= 16u64) {
+      a = a -% units16Lanes(Vec<U8, 16>.loadLe(s, i))
+      i = i + 16u64
+    } else if (n >= 16u64) {
+      a = a -% (units16Lanes(Vec<U8, 16>.loadLe(s, n - 16u64)) & last8(n - i))
+      break
+    } else {
+      a = a -% units16Lanes(Vec<U8, 16>.loadPartial(s, i, n - i))
+      c = c -% (16u64 - (n - i))
+      break
+    }
+  }
+  if (i0 == n) { c } else { c +% sum8(a) }
+}
+
+// ---- Latin-1 -> UTF-8 bytes: one, and one more for 80.. ------------------------------------------
+
+fun utf8LenFromLatin1(s: &Bytes): U64 {
+  val n = s.len
+  var i = 0u64
+  var c = 0u64
+  for (outer in 0u64 until n) {
+    if (i > n || n - i < 64u64) { break }
+    var a0 = Vec<U8, 16>.splat(0)
+    var a1 = Vec<U8, 16>.splat(0)
+    var a2 = Vec<U8, 16>.splat(0)
+    var a3 = Vec<U8, 16>.splat(0)
+    for (k in 0u64 until 63u64) { // at most 1 a lane, step and sum
+      if (i > n || n - i < 64u64) { break }
+      a0 = a0 +% (Vec<U8, 16>.loadLe(s, i) >> 7)
+      a1 = a1 +% (Vec<U8, 16>.loadLe(s, i + 16u64) >> 7)
+      a2 = a2 +% (Vec<U8, 16>.loadLe(s, i + 32u64) >> 7)
+      a3 = a3 +% (Vec<U8, 16>.loadLe(s, i + 48u64) >> 7)
+      i = i + 64u64
+    }
+    c = c +% sum8((a0 +% a1) +% (a2 +% a3))
+  }
+  val i0 = i
+  var a = Vec<U8, 16>.splat(0)
+  for (k in 0u64 until 4u64) {
+    if (i >= n) { break }
+    if (n - i >= 16u64) {
+      a = a +% (Vec<U8, 16>.loadLe(s, i) >> 7)
+      i = i + 16u64
+    } else if (n >= 16u64) {
+      a = a +% ((Vec<U8, 16>.loadLe(s, n - 16u64) >> 7) & last8(n - i))
+      break
+    } else {
+      a = a +% (Vec<U8, 16>.loadPartial(s, i, n - i) >> 7)
+      break
+    }
+  }
+  if (i0 == n) { c +% n } else { c +% sum8(a) +% n }
+}
+
+// ---- UTF-16 -> UTF-8 bytes: three, less one below 0x800, one below 0x80 and one for a surrogate --
+
+// minus what each unit has less than three
+inline fun lessThan3(a: Vec<U16, 8>, b: Vec<U16, 8>): Vec<U8, 16> {
+  val lo = shuffle2(Vec<U8, 16>.from(a), Vec<U8, 16>.from(b), 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+  val hi = shuffle2(Vec<U8, 16>.from(a), Vec<U8, 16>.from(b), 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31)
+  val one = hi.lt(Vec<U8, 16>.splat(1)) & lo.lt(Vec<U8, 16>.splat(0x80))
+  val two = hi.lt(Vec<U8, 16>.splat(8))
+  val sur = (hi & Vec<U8, 16>.splat(0xF8)).eq(Vec<U8, 16>.splat(0xD8))
+  one +% (two +% sur)
+}
+
+fun utf8LenFromUtf16(s: &Slice<U16>): U64 {
+  val n = s.len
+  var i = 0u64
+  var c = 0u64
+  for (outer in 0u64 until n) {
+    if (i > n || n - i < 64u64) { break }
+    var a0 = Vec<U8, 16>.splat(0)
+    var a1 = Vec<U8, 16>.splat(0)
+    var a2 = Vec<U8, 16>.splat(0)
+    var a3 = Vec<U8, 16>.splat(0)
+    for (k in 0u64 until 31u64) { // at most 2 a lane, step and sum
+      if (i > n || n - i < 64u64) { break }
+      a0 = a0 -% lessThan3(Vec<U16, 8>.load(s, i), Vec<U16, 8>.load(s, i + 8u64))
+      a1 = a1 -% lessThan3(Vec<U16, 8>.load(s, i + 16u64), Vec<U16, 8>.load(s, i + 24u64))
+      a2 = a2 -% lessThan3(Vec<U16, 8>.load(s, i + 32u64), Vec<U16, 8>.load(s, i + 40u64))
+      a3 = a3 -% lessThan3(Vec<U16, 8>.load(s, i + 48u64), Vec<U16, 8>.load(s, i + 56u64))
+      i = i + 64u64
+    }
+    c = c +% sum8((a0 +% a1) +% (a2 +% a3))
+  }
+  val i0 = i
+  var a = Vec<U8, 16>.splat(0)
+  for (k in 0u64 until 4u64) {
+    if (i >= n) { break }
+    if (n - i >= 16u64) {
+      a = a -% lessThan3(Vec<U16, 8>.load(s, i), Vec<U16, 8>.load(s, i + 8u64))
+      i = i + 16u64
+    } else if (n >= 16u64) {
+      a = a -% (lessThan3(Vec<U16, 8>.load(s, n - 16u64), Vec<U16, 8>.load(s, n - 8u64)) & last8(n - i))
+      break
+    } else {
+      val k0 = if (n - i >= 8u64) { 8u64 } else { n - i }
+      a = a -% lessThan3(Vec<U16, 8>.loadPartial(s, i, k0), Vec<U16, 8>.loadPartial(s, i + k0, n - i - k0))
+      c = c -% (16u64 - (n - i)) *% 2u64
+      break
+    }
+  }
+  if (i0 == n) { n *% 3u64 -% c } else { n *% 3u64 -% (c +% sum8(a)) }
+}
+
+// ---- UTF-32 -> UTF-8 bytes: one, and one more from 0x80, from 0x800 and from 0x10000 ---------------
+
+inline fun moreThan1(v: Vec<U32, 4>): Vec<U32, 4> =
+  Vec<U32, 4>.splat(0x7Fu32).lt(v) +% Vec<U32, 4>.splat(0x7FFu32).lt(v) +% Vec<U32, 4>.splat(0xFFFFu32).lt(v)
+
+fun utf8LenFromUtf32(s: &Slice<U32>): U64 {
+  val n = s.len
+  var i = 0u64
+  var c = 0u64
+  for (outer in 0u64 until n) {
+    if (i > n || n - i < 16u64) { break }
+    var a0 = Vec<U32, 4>.splat(0u32)
+    var a1 = Vec<U32, 4>.splat(0u32)
+    var a2 = Vec<U32, 4>.splat(0u32)
+    var a3 = Vec<U32, 4>.splat(0u32)
+    for (k in 0u64 until 0x10_0000u64) { // at most 3 a lane, step and sum
+      if (i > n || n - i < 16u64) { break }
+      a0 = a0 -% moreThan1(Vec<U32, 4>.load(s, i))
+      a1 = a1 -% moreThan1(Vec<U32, 4>.load(s, i + 4u64))
+      a2 = a2 -% moreThan1(Vec<U32, 4>.load(s, i + 8u64))
+      a3 = a3 -% moreThan1(Vec<U32, 4>.load(s, i + 12u64))
+      i = i + 16u64
+    }
+    c = c +% sum32((a0 +% a1) +% (a2 +% a3))
+  }
+  val i0 = i
+  var a = Vec<U32, 4>.splat(0u32)
+  for (k in 0u64 until 4u64) {
+    if (i >= n) { break }
+    if (n - i >= 4u64) {
+      a = a -% moreThan1(Vec<U32, 4>.load(s, i))
+      i = i + 4u64
+    } else if (n >= 4u64) {
+      a = a -% (moreThan1(Vec<U32, 4>.load(s, n - 4u64)) & last32(n - i))
+      break
+    } else {
+      a = a -% moreThan1(Vec<U32, 4>.loadPartial(s, i, n - i))
+      break
+    }
+  }
+  if (i0 == n) { c +% n } else { c +% sum32(a) +% n }
+}

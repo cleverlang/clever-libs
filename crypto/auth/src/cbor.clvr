@@ -84,6 +84,9 @@ fun cborEncodeHead(out: &mut Bytes, off: U64, mt: U8, v: U64): U64 {
 // Decoded CBOR head result
 data CborHead(val mt: U8, val ai: U8, val arg: U64, val next: U64, val errCode: U64)
 
+// The whole head is the initial byte: its argument is the additional information itself.
+inline fun cborIsShortHead(ib: U8): Bool = (ib & 31u8) < 24u8
+
 // Decode a strict minimal CBOR head at buf[pos..end).
 // Does NOT allow indefinite lengths (ai=31) or reserved ai (28..30).
 // For mt=7 (simple/float), returns raw bits in `arg` and validates canonical simple/float rules!
@@ -259,7 +262,11 @@ fun cborValidateItem(buf: &Bytes, start: U64, end: U64, flags: U64): U64 {
       }
     }
 
-    val h = cborReadHead(buf, pos, end)
+    // Most heads are one byte: an argument below 24 is always minimal, for every major type
+    // (law cbor_short_head)
+    val ib = at(buf, pos)
+    val h = if (pos < end && cborIsShortHead(ib)) { CborHead(ib >> 5, ib & 31u8, (ib & 31u8).toU64(), pos +% 1u64, E_OK) }
+      else { cborReadHead(buf, pos, end) }
     if (h.errCode != E_OK) { return err(h.errCode) }
     pos = h.next
     if (pos > end) { return err(E_TRUNCATED) }

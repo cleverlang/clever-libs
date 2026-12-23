@@ -85,45 +85,94 @@ inline fun coefSet(ws: &mut Bytes, off: U64, n: U64, v: U64) {
 
 // A correction bit for the nonzero coefficient c (G.1.2.3): when it is 1 and the bit p1 is
 // not yet set, the magnitude grows by p1 (libjpeg's test, which makes a repeat harmless).
-inline fun refineCoef(c: U64, bit: U64, p1: U64): U64 =
+fun refineSpec(c: U64, bit: U64, p1: U64): U64 =
   if (bit != 0u64 && (c & p1) == 0u64) { if ((c & 0x8000u64) == 0u64) { (c +% p1) & 0xFFFFu64 } else { (c -% p1) & 0xFFFFu64 } } else { c }
 
-// One block of an AC first pass. 0 or an error.
-inline fun acFirstBlock(src: &Bytes, ws: &mut Bytes, acb: U64, off: U64, ss: U64, se: U64, al: U64, bb: &mut U64, nb: &mut U64,
-    ip: &mut U64, over: &mut U64, eobrun: &mut U64): U64 {
-  val run0 = eobrun
-  if (run0 > 0u64) {
-    eobrun = run0 - 1u64
-    return 0u64
+// The same without a branch (the bits are close to random), for p1 = 2^al.
+inline fun refineCoef(c: U64, bit: U64, al: U64): U64 {
+  val grow = (bit & 1u64 & ~(c >> (al & 15u64))) << (al & 15u64)
+  val neg = 0u64 -% ((c >> 15) & 1u64)
+  (c +% ((grow ^ neg) -% neg)) & 0xFFFFu64
+}
+
+law refine_branch_free(c: U64, bit: U64, al: U64): !(c < 0x10000u64 && bit < 2u64 && al < 14u64) ||
+    refineCoef(c, bit, al) == refineSpec(c, bit, 1u64 << (al & 15u64))
+  proof by bv
+
+// Bit k: is coefficient k (zig-zag) of the block at ws[off..] nonzero?
+inline fun zeroRow(ws: &Bytes, off: U64, r: U64): Vec<U16, 8> {
+  val a = off +% ((r & 7u64) << 4)
+  if (a <= ws.len && ws.len - a >= 16u64) { Vec<U16, 8>.loadLe(ws, a).eq(Vec<U16, 8>.splat(0u16)) } else { Vec<U16, 8>.splat(0xFFFFu16) }
+}
+inline fun nonzeroMask(ws: &Bytes, off: U64): U64 {
+  val a = concat(narrow(zeroRow(ws, off, 0u64), zeroRow(ws, off, 1u64)), narrow(zeroRow(ws, off, 2u64), zeroRow(ws, off, 3u64)))
+  val b = concat(narrow(zeroRow(ws, off, 4u64), zeroRow(ws, off, 5u64)), narrow(zeroRow(ws, off, 6u64), zeroRow(ws, off, 7u64)))
+  ~maskBits(lookup64(concat(a, b), Vec<U8, 64>.loadLe(ZIGZAG, 0u64)))
+}
+
+// One correction bit for each coefficient in m (a zig-zag mask), in order.
+inline fun correct(src: &Bytes, ws: &mut Bytes, off: U64, m0: U64, al: U64, bb: &mut U64, nb: &mut U64, ip: &mut U64, over: &mut U64) {
+  var m = m0
+  for (j in 0u64 until 64u64) {
+    if (m == 0u64) { break }
+    refill(src, src.len, bb, nb, ip, over)
+    val n = zigzag(ctz(m))
+    coefSet(ws, off, n, refineCoef(coefGet(ws, off, n), bb >> 63, al))
+    bb = bb << 1
+    nb = nb -% 1u64
+    m = m & (m -% 1u64)
   }
+}
+
+// One block of an AC first pass that is not inside an EOB run. `pairs`: table acb has a pair
+// table. 0 or an error.
+inline fun acFirstBlock(src: &Bytes, ws: &mut Bytes, acb: U64, pairs: Bool, off: U64, ss: U64, se: U64, al: U64, bb: &mut U64, nb: &mut U64,
+    ip: &mut U64, over: &mut U64, eobrun: &mut U64): U64 {
   var k = ss
   for (it in 0u64 until 64u64) {
     if (k > se || k > 63u64) { break }
-    val (kind, r, v) = acSymbol(src, ws, acb, bb, nb, ip, over)
-    if (kind == 2u64) { return ERR_HUFF_CODE }
-    if (kind == 1u64) {
-      // EOBr: this block and 2^r - 1 + (r more bits) further ones end here
-      refill(src, src.len, bb, nb, ip, over)
-      eobrun = ((1u64 << (r & 15u64)) +% takeBits(bb, nb, r)) -% 1u64
-      break
+    refill(src, src.len, bb, nb, ip, over)
+    val g = if (pairs) { pairEntry(ws, acb, bb >> 54) } else { P_NONE << 25 }
+    // (the pair tables' rule, for a band that ends at se <= 63; their EOB is EOB0)
+    if (k + pM(g) <= se +% 1u64) {
+      val t1 = pT(g)
+      val s1 = pS(g)
+      val v = pV1(g) +% extendTop(bb << ((t1 -% s1) & 63u64), s1)
+      bb = bb << t1
+      nb = nb -% t1
+      val p1 = k + pR(g)
+      coefSet(ws, off, zigzag(p1 + pD(g)), pV2(g) << (al & 15u64))
+      coefSet(ws, off, zigzag(p1), v << (al & 15u64))
+      k = k + pAdv(g)
+    } else {
+      val (kind, r, v) = acSymbol(src, ws, acb, bb, nb, ip, over)
+      if (kind == 2u64) { return ERR_HUFF_CODE }
+      if (kind == 1u64) {
+        // EOBr: this block and 2^r - 1 + (r more bits) further ones end here
+        refill(src, src.len, bb, nb, ip, over)
+        eobrun = ((1u64 << (r & 15u64)) +% takeBits(bb, nb, r)) -% 1u64
+        break
+      }
+      k = k + r
+      if (k > se || k > 63u64) { return ERR_RUN }
+      if (v != 0u64) { coefSet(ws, off, zigzag(k), v << (al & 15u64)) }
+      k = k + 1u64
     }
-    k = k + r
-    if (k > se || k > 63u64) { return ERR_RUN }
-    if (v != 0u64) { coefSet(ws, off, zigzag(k), v << (al & 15u64)) }
-    k = k + 1u64
   }
   if (pastEnd(nb, over)) { return ERR_DATA_END }
   0u64
 }
 
-// One block of an AC refinement pass. 0 or an error.
+// One block of an AC refinement pass. 0 or an error. The coefficients that were nonzero
+// before the pass are a bit mask; a run counts the others.
 inline fun acRefineBlock(src: &Bytes, ws: &mut Bytes, acb: U64, off: U64, ss: U64, se: U64, al: U64, bb: &mut U64, nb: &mut U64,
     ip: &mut U64, over: &mut U64, eobrun: &mut U64): U64 {
-  val p1 = 1u64 << (al & 15u64)
-  var k = ss
+  val nz = nonzeroMask(ws, off)
+  // what is left of the band: the positions k..se
+  var rest = (0xFFFFFFFFFFFFFFFFu64 << (ss & 63u64)) & (0xFFFFFFFFFFFFFFFFu64 >> ((63u64 -% se) & 63u64))
   if (eobrun == 0u64) {
     for (it in 0u64 until 64u64) {
-      if (k > se || k > 63u64) { break }
+      if (rest == 0u64) { break }
       val (kind, r0, v) = acSymbol(src, ws, acb, bb, nb, ip, over)
       if (kind == 2u64) { return ERR_HUFF_CODE }
       if (kind == 1u64) {
@@ -133,51 +182,88 @@ inline fun acRefineBlock(src: &Bytes, ws: &mut Bytes, acb: U64, off: U64, ss: U6
       }
       // a new coefficient is +1 or -1 (times 2^Al)
       if (v != 0u64 && v != 1u64 && v != 0xFFFFu64) { return ERR_REFINE }
-      // skip r still-zero coefficients, correcting the nonzero ones on the way, and stop
-      // at the next zero one
-      var r = r0
-      var found = false
-      for (j in 0u64 until 64u64) {
-        if (k > se || k > 63u64) { break }
-        val c = coefGet(ws, off, zigzag(k))
-        if (c != 0u64) {
-          refill(src, src.len, bb, nb, ip, over)
-          coefSet(ws, off, zigzag(k), refineCoef(c, takeBits(bb, nb, 1u64), p1))
-        } else {
-          if (r == 0u64) {
-            found = true
-            break
-          }
-          r = r - 1u64
-        }
-        k = k + 1u64
+      // it goes to the zero coefficient after r0 others; the nonzero ones before it are
+      // corrected on the way
+      var z = rest & ~nz
+      for (j in 0u64 until 15u64) {
+        if (j >= r0) { break }
+        z = z & (z -% 1u64)
       }
-      if (!found) { return ERR_RUN }
-      if (v != 0u64) { coefSet(ws, off, zigzag(k), if (v == 1u64) { p1 } else { (0u64 -% p1) & 0xFFFFu64 }) }
-      k = k + 1u64
+      if (z == 0u64) { return ERR_RUN }
+      val at = z & (0u64 -% z)
+      correct(src, ws, off, rest & nz & (at -% 1u64), al, bb, nb, ip, over)
+      if (v != 0u64) { coefSet(ws, off, zigzag(ctz(at)), v << (al & 15u64)) }
+      rest = rest & ~(at | (at -% 1u64))
     }
   }
   if (eobrun > 0u64) {
     // the rest of the band: correction bits only
-    for (j in 0u64 until 64u64) {
-      if (k > se || k > 63u64) { break }
-      val c = coefGet(ws, off, zigzag(k))
-      if (c != 0u64) {
-        refill(src, src.len, bb, nb, ip, over)
-        coefSet(ws, off, zigzag(k), refineCoef(c, takeBits(bb, nb, 1u64), p1))
-      }
-      k = k + 1u64
-    }
+    correct(src, ws, off, rest & nz, al, bb, nb, ip, over)
     eobrun = eobrun -% 1u64
   }
   if (pastEnd(nb, over)) { return ERR_DATA_END }
   0u64
 }
 
-// One row of `mcus` MCUs of a stored scan of kind `kind`: nblk blocks an MCU described by
-// pd, restart interval ri, band [ss, se], bit position al. 0 or an error.
-fun storedScanRow(src: &Bytes, ws: &mut Bytes, pd: &Array<U64, 64>, nblk: U64, mcus: U64, ri: U64, kind: U64, ss: U64,
-    se: U64, al: U64, st: &mut Array<U64, 16>): U64 {
+// One row of `blocks` blocks of an AC scan (one component, G.1.1.1), the first at
+// ws[off0..]: refinement or first pass over the band [ss, se] at bit position al, restart
+// interval ri. 0 or an error.
+fun acScanRow(src: &Bytes, ws: &mut Bytes, acb: U64, pairs: Bool, off0: U64, blocks: U64, ri: U64, refine: Bool, ss: U64, se: U64,
+    al: U64, st: &mut Array<U64, 16>): U64 {
+  if (ws.len < W_FIXED || se > 63u64 || ss > se || blocks > 0x10000u64) { return ERR_WS_TOO_SMALL }
+  var bb = st[ST_BB]
+  var nb = st[ST_NB]
+  var ip = st[ST_IP]
+  var over = st[ST_OVER]
+  var rleft = st[ST_RLEFT]
+  var eobrun = st[ST_EOBRUN]
+  var x = 0u64
+  while (x < blocks) decreases (blocks - x) {
+    if (ri != 0u64 && rleft == 0u64) {
+      if (eobrun != 0u64) { return ERR_RUN }
+      st[ST_BB] = bb
+      st[ST_NB] = nb
+      st[ST_IP] = ip
+      st[ST_OVER] = over
+      val r = takeRestart(src, st)
+      if (r != 0u64) { return r }
+      bb = 0u64
+      nb = 0u64
+      ip = st[ST_IP]
+      over = 0u64
+      rleft = ri
+    }
+    var step = 1u64
+    if (!refine && eobrun > 0u64) {
+      // blocks of an EOB run have nothing in the data: all those of this row and interval
+      val left = blocks - x
+      if (eobrun < left) { step = eobrun } else { step = left }
+      if (ri != 0u64 && rleft < step && rleft > 0u64) { step = rleft }
+      eobrun = eobrun -% step
+    } else {
+      val off = off0 +% x *% 128u64
+      if (off > ws.len || ws.len - off < 128u64) { return ERR_WS_TOO_SMALL }
+      val r = if (refine) { acRefineBlock(src, ws, acb, off, ss, se, al, bb, nb, ip, over, eobrun) }
+              else { acFirstBlock(src, ws, acb, pairs, off, ss, se, al, bb, nb, ip, over, eobrun) }
+      if (r != 0u64) { return r }
+    }
+    if (ri != 0u64) { rleft = rleft -% step }
+    if (step == 0u64 || step > blocks - x) { return ERR_RUN }
+    x = x + step
+  }
+  st[ST_BB] = bb
+  st[ST_NB] = nb
+  st[ST_IP] = ip
+  st[ST_OVER] = over
+  st[ST_RLEFT] = rleft
+  st[ST_EOBRUN] = eobrun
+  0u64
+}
+
+// One row of `mcus` MCUs of a stored sequential or DC scan of kind `kind`: nblk blocks an MCU described by
+// pd, restart interval ri, bit position al. 0 or an error.
+fun storedScanRow(src: &Bytes, ws: &mut Bytes, pd: &Array<U64, 64>, nblk: U64, mcus: U64, ri: U64, kind: U64,
+    al: U64, st: &mut Array<U64, 16>): U64 {
   if (ws.len < W_FIXED || nblk > 10u64) { return ERR_WS_TOO_SMALL }
   var blk = [0u16; 64]
   var bb = st[ST_BB]
@@ -188,11 +274,9 @@ fun storedScanRow(src: &Bytes, ws: &mut Bytes, pd: &Array<U64, 64>, nblk: U64, m
   var p1 = st[ST_PRED + 1u64]
   var p2 = st[ST_PRED + 2u64]
   var rleft = st[ST_RLEFT]
-  var eobrun = st[ST_EOBRUN]
   for (x in 0u64 until mcus) {
     if (ri != 0u64) {
       if (rleft == 0u64) {
-        if (eobrun != 0u64) { return ERR_RUN }
         st[ST_BB] = bb
         st[ST_NB] = nb
         st[ST_IP] = ip
@@ -216,7 +300,7 @@ fun storedScanRow(src: &Bytes, ws: &mut Bytes, pd: &Array<U64, 64>, nblk: U64, m
       if (off > ws.len || ws.len - off < 128u64) { return ERR_WS_TOO_SMALL }
       if (kind == K_SEQ) {
         var pred = if (c == 0u64) { p0 } else if (c == 1u64) { p1 } else { p2 }
-        val r = decodeBlock(src, ws, pd[j * 5u64 + PD_DC], pd[j * 5u64 + PD_AC], 3u64, bb, nb, ip, over, pred, blk)
+        val r = decodeBlock(src, ws, pd[j * 5u64 + PD_DC], pd[j * 5u64 + PD_AC], false, bb, nb, ip, over, pred, blk)
         if (r >= 0x100u64) { return r - 0x100u64 }
         if (c == 0u64) { p0 = pred } else if (c == 1u64) { p1 = pred } else { p2 = pred }
         for (i in 0u64 until 8u64) { Vec<U16, 8>.load(blk, i * 8u64).storeLe(ws, off + i * 16u64) }
@@ -229,16 +313,10 @@ fun storedScanRow(src: &Bytes, ws: &mut Bytes, pd: &Array<U64, 64>, nblk: U64, m
         if (c == 0u64) { p0 = pred } else if (c == 1u64) { p1 = pred } else { p2 = pred }
         coefSet(ws, off, 0u64, pred << (al & 15u64))
         if (pastEnd(nb, over)) { return ERR_DATA_END }
-      } else if (kind == K_DC_REFINE) {
+      } else {
         refill(src, src.len, bb, nb, ip, over)
         if (takeBits(bb, nb, 1u64) != 0u64) { coefSet(ws, off, 0u64, coefGet(ws, off, 0u64) | (1u64 << (al & 15u64))) }
         if (pastEnd(nb, over)) { return ERR_DATA_END }
-      } else if (kind == K_AC_FIRST) {
-        val r = acFirstBlock(src, ws, pd[j * 5u64 + PD_AC], off, ss, se, al, bb, nb, ip, over, eobrun)
-        if (r != 0u64) { return r }
-      } else {
-        val r = acRefineBlock(src, ws, pd[j * 5u64 + PD_AC], off, ss, se, al, bb, nb, ip, over, eobrun)
-        if (r != 0u64) { return r }
       }
     }
   }
@@ -250,7 +328,6 @@ fun storedScanRow(src: &Bytes, ws: &mut Bytes, pd: &Array<U64, 64>, nblk: U64, m
   st[ST_PRED + 1u64] = p1
   st[ST_PRED + 2u64] = p2
   st[ST_RLEFT] = rleft
-  st[ST_EOBRUN] = eobrun
   0u64
 }
 
@@ -329,9 +406,16 @@ fun storedScan(src: &Bytes, ws: &mut Bytes, info: &mut Array<U64, 96>, L: &Array
   var st = [0u64; 16]
   st[ST_IP] = info[I_POS]
   st[ST_RLEFT] = info[I_RI]
-  if (rows > 0x10000u64) { return ERR_SOF }
+  if (rows > 0x10000u64 || cols > 0x10000u64) { return ERR_SOF }
+  val ac = kind == K_AC_FIRST || kind == K_AC_REFINE
+  if (ac && j != 1u64) { return ERR_SOS }
+  val acb = pd[PD_AC]
+  // a pair table costs about as much as decoding a few hundred blocks
+  val pairs = kind == K_AC_FIRST && cols *% rows >= PAIR_BLOCKS
+  if (pairs) { buildPairs(ws, acb) }
   for (my in 0u64 until rows) {
-    val r = storedScanRow(src, ws, pd, j, cols, info[I_RI], kind, ss, se, al, st)
+    val r = if (ac) { acScanRow(src, ws, acb, pairs, pd[PD_OFF], cols, info[I_RI], kind == K_AC_REFINE, ss, se, al, st) }
+            else { storedScanRow(src, ws, pd, j, cols, info[I_RI], kind, al, st) }
     if (r != 0u64) { return r }
     // the next MCU row's blocks
     var jj = 0u64
@@ -356,7 +440,6 @@ fun storedScan(src: &Bytes, ws: &mut Bytes, info: &mut Array<U64, 96>, L: &Array
 fun storedToStrips(ws: &mut Bytes, info: &Array<U64, 96>, L: &Array<U64, 32>, m: U64, fmt: U64) {
   if (ws.len < W_FIXED || m > 0xFFFFu64) { return }
   val ycc = L[L_YCC] != 0u64
-  var blk = [0u16; 64]
   for (c in 0u64 until info[I_NC]) {
     if (c < 3u64 && compNeeded(c, fmt, ycc)) {
       val v = comp(info, c, C_V)
@@ -387,17 +470,12 @@ fun storedToStrips(ws: &mut Bytes, info: &Array<U64, 96>, L: &Array<U64, 32>, m:
               val r5 = Vec<U16, 8>.loadLe(ws, off + 80u64) *% q5
               val r6 = Vec<U16, 8>.loadLe(ws, off + 96u64) *% q6
               val r7 = Vec<U16, 8>.loadLe(ws, off + 112u64) *% q7
-              val ac = r0.withLane(0, 0u16) | r1 | r2 | r3 | r4 | r5 | r6 | r7
-              if (anyNonZero(ac)) {
-                r0.store(blk, 0u64)
-                r1.store(blk, 8u64)
-                r2.store(blk, 16u64)
-                r3.store(blk, 24u64)
-                r4.store(blk, 32u64)
-                r5.store(blk, 40u64)
-                r6.store(blk, 48u64)
-                r7.store(blk, 56u64)
-                idctFull(ws, out, stride, blk)
+              // the coefficients outside the top-left 4x4, and the AC ones inside it
+              val low = Vec<U16, 8>(0u16, 0u16, 0u16, 0u16, 0xFFFFu16, 0xFFFFu16, 0xFFFFu16, 0xFFFFu16)
+              val top = r0 | r1 | r2 | r3
+              if (anyNonZero((top & low) | r4 | r5 | r6 | r7)) { idctRows(ws, out, stride, r0, r1, r2, r3, r4, r5, r6, r7) }
+              else if (anyNonZero(r0.withLane(0, 0u16) | r1 | r2 | r3)) {
+                idctRowsSparse(ws, out, stride, r0, r1, r2, r3)
               } else { idctDc(ws, out, stride, r0.lane(0).toU64()) }
             }
           }
@@ -413,8 +491,6 @@ fun decodeStored(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, info: &mut Array<
   val c1 = L[L_END]
   if (ws.len < W_FIXED || ws.len < c1 || c0 > c1 || c0 < W_FIXED) { return ERR_WS_TOO_SMALL }
   ws.sub(c0, c1 - c0).fill(0u8)
-  // quantizers of 1 for the sequential block decoder: the store keeps coefficients as coded
-  for (k in 0u64 until 64u64) { ws.storeLe16(W_QZ + 384u64 + (k << 1), 1u16) }
   var cb = [0xFFu8; 192]
   var done = false
   // each scan takes at least one byte
