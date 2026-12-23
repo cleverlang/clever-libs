@@ -27,7 +27,9 @@ fun aesExpand(rk: &mut Array<Secret<U64>, 22>, key: &Array<Secret<U32>, 4>) {
   rk[0] = w0.toU64() | (w1.toU64() << 32)
   rk[1] = w2.toU64() | (w3.toU64() << 32)
   var rcon = 1u32
-  for (r in 1u64 until 11u64) {
+  // (`while`: a `for` would be unrolled here, into a larger stack frame to erase)
+  var r = 1u64
+  while (r < 11u64) decreases (11u64 - r) {
     w0 = w0 ^ aesSubWord(rotr(w3, 8)) ^ rcon
     w1 = w1 ^ w0
     w2 = w2 ^ w1
@@ -35,6 +37,7 @@ fun aesExpand(rk: &mut Array<Secret<U64>, 22>, key: &Array<Secret<U32>, 4>) {
     rcon = rconNext(rcon)
     rk[2u64 * r] = w0.toU64() | (w1.toU64() << 32)
     rk[2u64 * r + 1u64] = w2.toU64() | (w3.toU64() << 32)
+    r = r + 1u64
   }
 }
 
@@ -52,7 +55,7 @@ fun aesBlockWords(rk: &Array<Secret<U64>, 22>, w0: Secret<U64>, w1: Secret<U64>)
 }
 
 // Four blocks, each already xor the first round key: the cipher's other ten rounds
-inline fun aes4(rk: &Array<Secret<U64>, 22>, x0: Secret<Vec<U8, 16>>, x1: Secret<Vec<U8, 16>>,
+fun aes4(rk: &Array<Secret<U64>, 22>, x0: Secret<Vec<U8, 16>>, x1: Secret<Vec<U8, 16>>,
   x2: Secret<Vec<U8, 16>>, x3: Secret<Vec<U8, 16>>)
   : (Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>) {
   var a0: Secret<Vec<U8, 16>> = x0
@@ -66,8 +69,9 @@ inline fun aes4(rk: &Array<Secret<U64>, 22>, x0: Secret<Vec<U8, 16>>, x1: Secret
   aesEncLastRound4(a0, a1, a2, a3, roundKey(rk, 10u64))
 }
 
-// Eight blocks, as aes4: two independent streams of four, one round key load per round
-inline fun aes8(rk: &Array<Secret<U64>, 22>, x0: Secret<Vec<U8, 16>>, x1: Secret<Vec<U8, 16>>,
+// Eight blocks, as aes4: two independent streams of four, one round key load per round. (`while`:
+// `for` would be unrolled here, a frame of 100 vectors to erase; the C compiler unrolls it too.)
+fun aes8(rk: &Array<Secret<U64>, 22>, x0: Secret<Vec<U8, 16>>, x1: Secret<Vec<U8, 16>>,
   x2: Secret<Vec<U8, 16>>, x3: Secret<Vec<U8, 16>>, x4: Secret<Vec<U8, 16>>, x5: Secret<Vec<U8, 16>>,
   x6: Secret<Vec<U8, 16>>, x7: Secret<Vec<U8, 16>>)
   : (Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>,
@@ -80,12 +84,14 @@ inline fun aes8(rk: &Array<Secret<U64>, 22>, x0: Secret<Vec<U8, 16>>, x1: Secret
   var b1: Secret<Vec<U8, 16>> = x5
   var b2: Secret<Vec<U8, 16>> = x6
   var b3: Secret<Vec<U8, 16>> = x7
-  for (r in 1u64 until 10u64) {
+  var r = 1u64
+  while (r < 10u64) decreases (10u64 - r) {
     val k = roundKey(rk, r)
     val (c0, c1, c2, c3) = aesEncRound4(a0, a1, a2, a3, k)
     val (d0, d1, d2, d3) = aesEncRound4(b0, b1, b2, b3, k)
     a0 = c0; a1 = c1; a2 = c2; a3 = c3
     b0 = d0; b1 = d1; b2 = d2; b3 = d3
+    r = r + 1u64
   }
   val k10 = roundKey(rk, 10u64)
   val (c0, c1, c2, c3) = aesEncLastRound4(a0, a1, a2, a3, k10)
