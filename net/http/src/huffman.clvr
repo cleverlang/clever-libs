@@ -47,8 +47,9 @@ fun huffDecode(blk: &Bytes, i: U64, n: U64, out: &mut Bytes, o0: U64): U64 {
   var acc = 0u64
   var nb = 0u64
   var o = o0
-  // the fast part: 8 bytes of the string are left; each refill gives at least 56 bits,
-  // and every lookup consumes at most 30 while 30 remain
+  // the fast part: 8 bytes of the string are left; each refill gives at least 56 bits.
+  // The 12-bit table needs only 12 valid bits (up to 5 lookups per refill); only the rare
+  // slow path (>12-bit codes) needs 30 bits.
   for (round in 0u64 until n) {
     if (p > end || end - p < 8) { break }
     val w = blk.loadBe64(p)
@@ -56,14 +57,13 @@ fun huffDecode(blk: &Bytes, i: U64, n: U64, out: &mut Bytes, o0: U64): U64 {
     val take = (63u64 -% nb) >> 3
     p = p +% take
     nb = nb +% (take << 3)
-    for (k in 0u64 until 3) {
-      if (nb < 30) { break }
+    for (k in 0u64 until 5) {
+      if (nb < 12) { break }
       val e = HUFF_DEC[acc >> 52].toU64()
       val cnt = (e >> 26) & 3u64
       if (cnt == 2) {
         if (o > out.len || out.len - o < 2) { return err(E_HPACK_CAPACITY) }
-        out[o] = e.truncU8()
-        out[o + 1] = (e >> 8).truncU8()
+        out.storeLe16(o, e.truncU16())
         o = o + 2
         val used = (e >> 21) & 31u64
         acc = acc << used
@@ -75,6 +75,7 @@ fun huffDecode(blk: &Bytes, i: U64, n: U64, out: &mut Bytes, o0: U64): U64 {
         acc = acc << used
         nb = nb -% used
       } else {
+        if (nb < 30) { break }
         val (sym, len) = huffSlow(acc >> 32)
         if (sym == HUFF_EOS) { return err(E_HPACK_BAD_HUFFMAN) }
         if (!put8(out, o, sym)) { return err(E_HPACK_CAPACITY) }
@@ -130,11 +131,27 @@ fun huffDecode(blk: &Bytes, i: U64, n: U64, out: &mut Bytes, o0: U64): U64 {
   if (nb == 0) { o } else { err(E_HPACK_BAD_HUFFMAN) }
 }
 
-// the length of the Huffman code of src[i .. i + n), in bytes
+// the length of the Huffman code of src[i .. i + n), in bytes (4x unrolled)
 fun huffLen(src: &Bytes, i: U64, n: U64): U64 {
   if (i > src.len || n > src.len - i) { return 0xFFFF_FFFFu64 }
-  var bits = 0u64
-  for (k in i until i + n) { bits = bits +% HUFF_LEN[src[k]].toU64() }
+  var b0 = 0u64
+  var b1 = 0u64
+  var b2 = 0u64
+  var b3 = 0u64
+  var k = i
+  val end = i + n
+  while (k <= end && end - k >= 4) decreases (end - k) {
+    b0 = b0 +% HUFF_LEN[src[k]].toU64()
+    b1 = b1 +% HUFF_LEN[src[k + 1]].toU64()
+    b2 = b2 +% HUFF_LEN[src[k + 2]].toU64()
+    b3 = b3 +% HUFF_LEN[src[k + 3]].toU64()
+    k = k + 4
+  }
+  var bits = b0 +% b1 +% b2 +% b3
+  while (k < end) decreases (end - k) {
+    bits = bits +% HUFF_LEN[src[k]].toU64()
+    k = k + 1
+  }
   (bits +% 7u64) >> 3
 }
 
@@ -161,8 +178,8 @@ fun huffEncode(src: &Bytes, i: U64, n: U64, out: &mut Bytes, o0: U64): U64 {
   val bytes = (nb +% 7u64) >> 3
   val pad = (bytes << 3) -% nb
   val last = (acc << (pad & 63u64)) | ((1u64 << (pad & 63u64)) -% 1u64)
-  for (k in 0u64 until bytes) {
-    if (!put8(out, o, (last >> ((((bytes -% 1u64) -% k) << 3) & 63u64)) & 255u64)) { return err(E_HPACK_CAPACITY) }
+  for (j in 0u64 until bytes) {
+    if (!put8(out, o, (last >> ((((bytes -% 1u64) -% j) << 3) & 63u64)) & 255u64)) { return err(E_HPACK_CAPACITY) }
     o = o +% 1u64
   }
   o

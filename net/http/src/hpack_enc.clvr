@@ -34,13 +34,15 @@ inline fun live(h: &Array<U64, 16>, s: U64): Bool {
 }
 
 // the dynamic entries for (name, value): (the HPACK index of an entry with the name or 0, of
-// one with the name and the value or 0)
+// one with the name and the value or 0). When `needName` is false (static name already
+// found), entries whose value hash or length differs skip byte comparisons completely.
 fun dynFind(ctx: &Bytes, h: &Array<U64, 16>, src: &Bytes, no: U64, nl: U64, vo: U64, vl: U64,
-  hn: U64, hnv: U64): (U64, U64) {
+  hn: U64, hnv: U64, needName: Bool): (U64, U64) {
   if (h[H_COUNT] == 0) { return (0, 0) }
   val ib = indexBase(h)
   val mask = h[H_SLOTS] -% 1u64
   val db = dataBase(h)
+  val contig = vo == no +% nl
   var nameIdx = 0u64
   for (k in 0u64 until h[H_SLOTS]) {
     val s = rd64(ctx, ib +% 8u64 *% ((hn +% k) & mask))
@@ -50,13 +52,19 @@ fun dynFind(ctx: &Bytes, h: &Array<U64, 16>, src: &Bytes, no: U64, nl: U64, vo: 
       if (rd32(ctx, rb +% 12u64) == hn && rd32(ctx, rb +% 4u64) == nl) {
         val off = db +% rd32(ctx, rb)
         val idx = 62u64 +% (h[H_SEQ] -% 1u64 -% s)
-        // the value's hash first: a full match compares the name and the value once; a name
-        // match is looked for only until one is found
         val full = rd32(ctx, rb +% 16u64) == hnv && rd32(ctx, rb +% 8u64) == vl
-        if (full && eqCtx(ctx, off, src, no, nl)) {
-          if (eqCtx(ctx, off +% nl, src, vo, vl)) { return (if (nameIdx == 0) { idx } else { nameIdx }, idx) }
-          if (nameIdx == 0) { nameIdx = idx }
-        } else if (nameIdx == 0 && eqCtx(ctx, off, src, no, nl)) {
+        if (full) {
+          if (contig) {
+            if (eqCtx(ctx, off, src, no, nl +% vl)) {
+              return (if (nameIdx == 0) { idx } else { nameIdx }, idx)
+            }
+          } else if (eqCtx(ctx, off, src, no, nl)) {
+            if (eqCtx(ctx, off +% nl, src, vo, vl)) {
+              return (if (nameIdx == 0) { idx } else { nameIdx }, idx)
+            }
+            if (needName && nameIdx == 0) { nameIdx = idx }
+          }
+        } else if (needName && nameIdx == 0 && eqCtx(ctx, off, src, no, nl)) {
           nameIdx = idx
         }
       }
@@ -111,7 +119,7 @@ fun writeString(out: &mut Bytes, o: U64, src: &Bytes, so: U64, sn: U64, huffMode
   if (isFail(o1)) { return o1 }
   if (o1 > out.len || sn > out.len - o1) { return err(E_HPACK_CAPACITY) }
   if (so > src.len || sn > src.len - so) { return err(E_HPACK_CAPACITY) }
-  out.sub(o1, sn).copyFrom(src.sub(so, sn))
+  copyFast(out, o1, src, so, sn)
   o1 + sn
 }
 
@@ -159,18 +167,30 @@ fun hpackEncode(ctx: &mut Bytes, src: &Bytes, hdrs: &Slice<U32>, count: U64, out
       o = writeInt(out, o, sFull, 7, 128)
       if (isFail(o)) { return o }
     } else {
-      // no hash when the table is empty and nothing will be indexed
-      val hashed = h[H_COUNT] != 0 || idxMode != 2
-      val hn = if (hashed) { hashBytes(src, no, nl, 1) } else { 0u64 }
-      val hnv = if (hashed) { hashBytes(src, vo, vl, hn) } else { 0u64 }
-      val (dName, dFull) = dynFind(ctx, h, src, no, nl, vo, vl, hn, hnv)
+      val need = nl +% vl +% ENTRY_OVERHEAD
+      val index = !never && (idxMode == 1 || (idxMode == 0 && nghttp2Indexes(sName, need, h[H_MAX])))
+      val hasDyn = h[H_COUNT] != 0
+      var dName = 0u64
+      var dFull = 0u64
+      var hn = 0u64
+      var hnv = 0u64
+      if (hasDyn || index) {
+        hn = hashBytes(src, no, nl, 1)
+        val probeHit = hasDyn && rd64(ctx, indexBase(h) +% 8u64 *% (hn & (h[H_SLOTS] -% 1u64))) != 0
+        if (probeHit || index) {
+          hnv = hashBytes(src, vo, vl, hn)
+        }
+        if (probeHit) {
+          val (dn, df) = dynFind(ctx, h, src, no, nl, vo, vl, hn, hnv, sName == 0)
+          dName = dn
+          dFull = df
+        }
+      }
       if (!never && dFull != 0) {
         o = writeInt(out, o, dFull, 7, 128)
         if (isFail(o)) { return o }
       } else {
         val nameIdx = if (sName != 0) { sName } else { dName }
-        val need = nl +% vl +% ENTRY_OVERHEAD
-        val index = !never && (idxMode == 1 || (idxMode == 0 && nghttp2Indexes(sName, need, h[H_MAX])))
         if (never) {
           o = writeInt(out, o, nameIdx, 4, 16)
         } else if (index) {

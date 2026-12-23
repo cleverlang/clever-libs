@@ -28,14 +28,14 @@ fun entrySpan(ctx: &Bytes, h: &Array<U64, 16>, idx: U64): (U64, U64, U64, U64, U
 
 // copies n bytes of ST_DATA (kind 0) or ctx (kind 1) from `from` to out at o: the new end,
 // or an error
-fun copyEntryBytes(out: &mut Bytes, o: U64, ctx: &Bytes, kind: U64, from: U64, n: U64): U64 {
+inline fun copyEntryBytes(out: &mut Bytes, o: U64, ctx: &Bytes, kind: U64, from: U64, n: U64): U64 {
   if (o > out.len || n > out.len - o) { return err(E_HPACK_CAPACITY) }
   if (kind == 0) {
     if (from > ST_DATA.len || n > ST_DATA.len - from) { return err(E_HPACK_BAD_INDEX) }
-    out.sub(o, n).copyFrom(ST_DATA.sub(from, n))
+    copyFast(out, o, ST_DATA, from, n)
   } else {
     if (from > ctx.len || n > ctx.len - from) { return err(E_HPACK_BAD_CTX) }
-    out.sub(o, n).copyFrom(ctx.sub(from, n))
+    copyFast(out, o, ctx, from, n)
   }
   o + n
 }
@@ -53,7 +53,7 @@ fun readString(blk: &Bytes, p: U64, out: &mut Bytes, o: U64): (U64, U64) {
     return (q + n, e)
   }
   if (o > out.len || n > out.len - o) { return (err(E_HPACK_CAPACITY), 0) }
-  out.sub(o, n).copyFrom(blk.sub(q, n))
+  copyFast(out, o, blk, q, n)
   (q + n, o + n)
 }
 
@@ -158,13 +158,24 @@ fun hpackDecode(ctx: &mut Bytes, blk: &Bytes, out: &mut Bytes, hdrs: &mut Slice<
         p = q
         val (kind, eno, enl, evo, evl) = entrySpan(ctx, h, idx)
         if (kind == 2) { return err(E_HPACK_BAD_INDEX) }
-        val o1 = copyEntryBytes(out, o, ctx, kind, eno, enl)
-        if (isFail(o1)) { return o1 }
-        val o2 = copyEntryBytes(out, o1, ctx, kind, evo, evl)
-        if (isFail(o2)) { return o2 }
-        nl = enl
-        vl = evl
-        o = o2
+        if (kind == 1) {
+          // dynamic table entries store name and value contiguously in ctx: one copy
+          val tot = enl +% evl
+          if (tot < enl) { return err(E_HPACK_BAD_CTX) }
+          val o2 = copyEntryBytes(out, o, ctx, 1, eno, tot)
+          if (isFail(o2)) { return o2 }
+          nl = enl
+          vl = evl
+          o = o2
+        } else {
+          val o1 = copyEntryBytes(out, o, ctx, 0, eno, enl)
+          if (isFail(o1)) { return o1 }
+          val o2 = copyEntryBytes(out, o1, ctx, 0, evo, evl)
+          if (isFail(o2)) { return o2 }
+          nl = enl
+          vl = evl
+          o = o2
+        }
       } else {
         // a literal (§6.2): with incremental indexing (01), without (0000), never (0001)
         var prefix = 4u64

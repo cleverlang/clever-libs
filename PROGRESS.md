@@ -83,3 +83,17 @@
 - `chunked-64k-32.bin`: **274,791 -> 170,268 insns/call** (-38.0%, **2.04× fewer insns than pico**), **61,157 -> 41,660 cycles/call** (-31.9%, **1.46× faster than pico**).
 - `chunked-64k-256.bin`: **44,032 -> 39,693 insns/call** (-9.9%, **1.69× fewer insns than pico**), **9,584 -> 8,894 cycles/call** (-7.2%, **1.91× faster than pico**).
 - Verification: 17/17 `@noabort(strict)`, 0 trap sites (C & Wasm), 0 `unsafe`, 50/50 chunked cases, 50k ASan/UBSan differential chunked fuzzing, 20k/20k Wasm parity clean.
+
+### Commit 3: HPACK encode/decode & Huffman acceleration (`src/hpack.clvr`, `src/hpack_enc.clvr`, `src/hpack_dec.clvr`, `src/huffman.clvr`)
+
+- `huffDecode`: relax fast-loop threshold from `nb < 30` to `nb < 12` (5 lookups per 64-bit refill; check `nb < 30` only on rare >12-bit slow codes) and emit 2-symbol outputs via `storeLe16`.
+- `huffLen`: 4× unrolled bit-length accumulator breaking serial loop-carried dependency.
+- `hpackEncode` / `dynFind`: skip `eqCtx` name comparisons when static name (`sName != 0`) already matched; fuse contiguous name+value `eqCtx` comparison; skip `hashBytes(val)` + `dynFind` when non-indexed header misses first hash probe slot; inline `hashBytes` & 32-byte unrolled `sameBytes`; 4-byte fast path in `wordsEqual`.
+- `hpackDecode` / `insertEntry`: inline `copyFast` for `<= 64B` names/values (eliminating libc `memcpy` calls on short fields) and fuse dynamic indexed name+value copy into a single contiguous copy.
+
+**Measured gains (`bench/c/bench.c`, 7 rounds × 80 ms, Apple M5 Max):**
+- `hpack-dec` responses: **1.796× -> 2.301× nghttp2**, **1.825× -> 2.302× h2**.
+- `hpack-dec` session: **1.498× -> 2.118× nghttp2**, **1.962× -> 2.624× h2**.
+- `hpack-enc` responses: **1.086× -> 1.215× nghttp2**, **1.207× -> 1.318× h2**.
+- `hpack-enc` session: **0.937× (loss) -> 1.081× nghttp2 (win!)**, **1.636× -> 1.955× h2**.
+- Verification: 17/17 `@noabort(strict)`, 17/17 `huff_laws`, 86/86 `laws` tested, 0 trap sites (C & Wasm), 0 `unsafe`, RFC 7541 Appendix C (172/172), 3,000 HPACK connection differential fuzzing (13,499 blocks vs `nghttp2` & `h2`, 0 mismatches), 20k/20k Wasm parity clean.
