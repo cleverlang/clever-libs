@@ -82,9 +82,10 @@ export fun clever_tar_validate_path(path: &Bytes, flags: U64): U64 =
 export fun clever_tar_validate_symlink(entryPath: &Bytes, target: &Bytes, flags: U64): U64 =
   validateSymlinkTarget(entryPath, 0u64, entryPath.len, target, 0u64, target.len, flags)
 
+// `allowNeg` is a byte flag (0 = no): a `Bool` from the host is a run-time check, which @noabort(strict) refuses.
 @noabort(strict)
-export fun clever_tar_parse_number(buf: &Bytes, off: U64, len: U64, allowNeg: Bool): U64 =
-  parseTarFieldGeneral(buf, off, len, allowNeg, false)
+export fun clever_tar_parse_number(buf: &Bytes, off: U64, len: U64, allowNeg: U8): U64 =
+  parseTarFieldGeneral(buf, off, len, allowNeg != 0u8, false)
 
 @noabort(strict)
 export fun clever_tar_parse_pax_record(buf: &Bytes, off: U64, end: U64, out: &mut Slice<U64>): U64 {

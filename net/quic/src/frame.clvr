@@ -49,8 +49,8 @@ inline fun ackNextOk(small: U64, gap: U64, len: U64): Bool = small >= 2u64 +% ga
 inline fun ackNextHi(small: U64, gap: U64): U64 = small -% gap -% 2u64
 inline fun ackNextLo(small: U64, gap: U64, len: U64): U64 = small -% gap -% 2u64 -% len
 
-// The ranges after the first, n of them, at b[i]; pairs from ranges[2 ri] on. Returns the
-// offset after them, or an error.
+// The ranges after the first, n of them, at b[i], for a connection's space (0 .. 2): pairs from
+// ranges[ri] on, counted in rec[3]. Returns the offset after them, or an error.
 private fun ackRanges(b: &Bytes, i0: U64, n: U64, low: U64, ranges: &mut Slice<U64>, ri: U64,
   rec: &mut Array<U64, 8>, state: &Slice<U64>, space: U64): U64 {
   var cursor = get(state, spaceAt(space) +% RS_TAIL)
@@ -80,15 +80,13 @@ private fun ackRanges(b: &Bytes, i0: U64, n: U64, low: U64, ranges: &mut Slice<U
     small = ackNextLo(small, gap, len)
     // The scheduler retains the largest range and every range intersecting
     // its send ring. Keep validating the wire even after exhausting the ring.
-    var keep = space > 2u64
-    if (!keep) {
-      for (j in 0u64 until 64u64) {
-        if (cursor <= floor) { break }
-        val pn = get(state, slotOf(slotBase(space), 64u64, cursor -% 1u64)) -% 1u64
-        if (pn < small) { break }
-        cursor = cursor -% 1u64
-        if (pn <= high) { keep = true }
-      }
+    var keep = false
+    for (j in 0u64 until 64u64) {
+      if (cursor <= floor) { break }
+      val pn = get(state, slotOf(slotBase(space), 64u64, cursor -% 1u64)) -% 1u64
+      if (pn < small) { break }
+      cursor = cursor -% 1u64
+      if (pn <= high) { keep = true }
     }
     if (keep) {
       if (w >= ranges.len || ranges.len - w < 2u64) { return E_SPACE }
@@ -97,6 +95,71 @@ private fun ackRanges(b: &Bytes, i0: U64, n: U64, low: U64, ranges: &mut Slice<U
       w = w +% 2u64
       rec[3] = rec[3] +% 1u64
     }
+  }
+  i
+}
+
+// Four ranges of one-byte varints (w: their 8 bytes, little-endian) after a range whose
+// smallest number is `small`, at least 512, so that none goes below zero: the new smallest.
+private inline fun ackFour(w: U64, small: U64, out: &mut Array<U64, 8>): U64 {
+  val h0 = ackNextHi(small, w & 63u64)
+  val l0 = h0 -% ((w >> 8) & 63u64)
+  val h1 = ackNextHi(l0, (w >> 16) & 63u64)
+  val l1 = h1 -% ((w >> 24) & 63u64)
+  val h2 = ackNextHi(l1, (w >> 32) & 63u64)
+  val l2 = h2 -% ((w >> 40) & 63u64)
+  val h3 = ackNextHi(l2, (w >> 48) & 63u64)
+  val l3 = h3 -% (w >> 56)
+  out[0] = l0
+  out[1] = h0
+  out[2] = l1
+  out[3] = h1
+  out[4] = l2
+  out[5] = h2
+  out[6] = l3
+  out[7] = h3
+  l3
+}
+
+// ackRanges when every range is wanted
+private fun ackRangesAll(b: &Bytes, i0: U64, n: U64, low: U64, ranges: &mut Slice<U64>, ri: U64): U64 {
+  var i = i0
+  var small = low
+  var w = ri
+  var left = n
+  for (round in 0u64 until n / 4u64) {
+    if (left < 4u64 || i > b.len || b.len - i < 8u64 || w > ranges.len || ranges.len - w < 8u64 || small < 512u64) { break }
+    val x = b.loadLe64(i)
+    if ((x & 0xC0C0_C0C0_C0C0_C0C0u64) != 0u64) { break }
+    small = ackFour(x, small, ranges.sub(w, 8u64))
+    i = i + 8u64
+    w = w + 8u64
+    left = left - 4u64
+  }
+  for (k in 0u64 until left) {
+    var gap = 0u64
+    var len = 0u64
+    if (i <= b.len && b.len - i >= 2u64 && (b.loadLe16(i) & 0xC0C0u16) == 0u16) {
+      val x = b.loadLe16(i).toU64()
+      gap = x & 63u64
+      len = x >> 8
+      i = i + 2u64
+    } else {
+      val (g, j) = viRead(b, i)
+      if (isErr(g)) { return E_FRAME }
+      val (l, q) = viRead(b, j)
+      if (isErr(l)) { return E_FRAME }
+      gap = g
+      len = l
+      i = q
+    }
+    if (!ackNextOk(small, gap, len)) { return E_FRAME }
+    if (w >= ranges.len || ranges.len - w < 2u64) { return E_SPACE }
+    val high = ackNextHi(small, gap)
+    small = ackNextLo(small, gap, len)
+    ranges[w] = small
+    ranges[w + 1u64] = high
+    w = w +% 2u64
   }
   i
 }
@@ -185,8 +248,10 @@ fun decodeWithRecovery(b: &Bytes, i: U64, pt: U64, rec: &mut Array<U64, 8>, rang
     // a range takes two bytes or more
     if (count > b.len) { return E_FRAME }
     rec[3] = 1u64
-    var q = ackRanges(b, q4, count, largest -% first, ranges, w +% 2u64, rec, state, space)
+    var q = if (space > 2u64) { ackRangesAll(b, q4, count, largest -% first, ranges, w +% 2u64) }
+      else { ackRanges(b, q4, count, largest -% first, ranges, w +% 2u64, rec, state, space) }
     if (isErr(q)) { return q }
+    if (space > 2u64) { rec[3] = 1u64 +% count }
     rec[1] = largest
     rec[2] = delay
     rec[4] = ri
@@ -327,23 +392,54 @@ private fun putFrom(out: &mut Bytes, o: U64, src: &Bytes, at: U64, n: U64): U64 
 private fun viWriteAfter(out: &mut Bytes, o: U64, v: U64): U64 =
   if (isErr(o)) { o } else { viWrite(out, o, v) }
 
+// Four ranges after one whose smallest number is `small` (at least 512) as 8 one-byte varints,
+// little-endian, or NO_PN when a gap or a length is not in 0 .. 63: then so far below `small`
+// nothing wraps, and the ranges descend, apart by one at least.
+private inline fun ackPack(r: &Array<U64, 8>, small: U64): U64 {
+  val g0 = small -% r[1] -% 2u64
+  val l0 = r[1] -% r[0]
+  val g1 = r[0] -% r[3] -% 2u64
+  val l1 = r[3] -% r[2]
+  val g2 = r[2] -% r[5] -% 2u64
+  val l2 = r[5] -% r[4]
+  val g3 = r[4] -% r[7] -% 2u64
+  val l3 = r[7] -% r[6]
+  if ((g0 | l0 | g1 | l1 | g2 | l2 | g3 | l3) >= 64u64) { NO_PN }
+  else { g0 | (l0 << 8) | (g1 << 16) | (l1 << 24) | (g2 << 32) | (l2 << 40) | (g3 << 48) | (l3 << 56) }
+}
+
 // Writes the ranges [ri, ri + n) of an ACK (checked: descending, apart by one at least)
 private fun putAckRanges(out: &mut Bytes, o0: U64, ranges: &Slice<U64>, ri: U64, n: U64): U64 {
   var o = o0
   var small = 0u64
-  for (k in 0u64 until n) {
+  var k = 0u64
+  for (round in 0u64 until n) {
+    if (k >= n) { break }
     val w = 2u64 *% (ri +% k)
-    if (w >= ranges.len || ranges.len - w < 2u64) { return E_ARG }
-    val lo = ranges[w]
-    val hi = ranges[w + 1u64]
-    if (lo > hi || hi > PN_MAX) { return E_ARG }
-    if (k != 0u64) {
-      if (hi +% 2u64 > small) { return E_ARG }
-      o = viWriteAfter(out, o, small -% hi -% 2u64)
+    var x = NO_PN
+    if (small >= 512u64 && n - k >= 4u64 && w <= ranges.len && ranges.len - w >= 8u64 && o <= out.len && out.len - o >= 8u64) {
+      x = ackPack(ranges.sub(w, 8u64), small)
+      if (x != NO_PN) {
+        out.storeLe64(o, x)
+        small = ranges[w + 6u64]
+        o = o +% 8u64
+        k = k + 4u64
+      }
     }
-    o = viWriteAfter(out, o, hi -% lo)
-    small = lo
-    if (isErr(o)) { return o }
+    if (x == NO_PN) {
+      if (w >= ranges.len || ranges.len - w < 2u64) { return E_ARG }
+      val lo = ranges[w]
+      val hi = ranges[w + 1u64]
+      if (lo > hi || hi > PN_MAX) { return E_ARG }
+      if (k != 0u64) {
+        if (hi +% 2u64 > small) { return E_ARG }
+        o = viWriteAfter(out, o, small -% hi -% 2u64)
+      }
+      o = viWriteAfter(out, o, hi -% lo)
+      small = lo
+      if (isErr(o)) { return o }
+      k = k +% 1u64
+    }
   }
   o
 }
@@ -434,63 +530,98 @@ fun framesEncode(out: &mut Bytes, recs: &Slice<U64>, n: U64, src: &Bytes, ranges
 
 // ---- varint arrays -----------------------------------------------------------------------------------
 
+// the varint at the start of w into out[k] (k is 0 .. 3): its length. The four lengths are
+// told apart by branches: a predicted one frees the next read from waiting for this length.
+private inline fun viPut(out: &mut Array<U64, 4>, k: U64, w: U64): U64 {
+  val c = w >> 62
+  if (c == 3u64) {
+    out[k & 3u64] = viOfWord8(w)
+    8u64
+  } else if (c == 2u64) {
+    out[k & 3u64] = viOfWord4(w)
+    4u64
+  } else if (c == 1u64) {
+    out[k & 3u64] = viOfWord2(w)
+    2u64
+  } else {
+    out[k & 3u64] = viOfWord1(w)
+    1u64
+  }
+}
+
+// the four varints at the start of b, and the bytes they take (the masks change nothing: a length
+// is at most 8, and they show it to the prover)
+private inline fun viPut4(b: &Array<U8, 40>, out: &mut Array<U64, 4>): U64 {
+  val a1 = viPut(out, 0u64, b.loadBe64(0u64)) & 15u64
+  val a2 = (a1 +% viPut(out, 1u64, b.loadBe64(a1))) & 31u64
+  val a3 = (a2 +% viPut(out, 2u64, b.loadBe64(a2))) & 31u64
+  a3 +% (viPut(out, 3u64, b.loadBe64(a3)) & 15u64)
+}
+
 // b as consecutive varints into out: how many, or an error
 fun varintsDecode(b: &Bytes, out: &mut Slice<U64>): U64 {
   var i = 0u64
   var k = 0u64
+  // four at a time while 40 bytes and four places are left
+  for (round in 0u64 until b.len / 4u64) {
+    if (i > b.len || b.len - i < 40u64 || k > out.len || out.len - k < 4u64) { break }
+    i = i +% viPut4(b.sub(i, 40u64), out.sub(k, 4u64))
+    k = k +% 4u64
+  }
   for (round in 0u64 until b.len) {
     if (i >= b.len) { break }
-    if (b.len - i >= 16u64 && k < out.len && out.len - k >= 2u64) {
-      // two values at most per turn. The lengths are told apart by branches: a predicted one
-      // frees the next read from waiting for this one's length.
-      val w = b.loadBe64(i)
-      if (w < 0x4000_0000_0000_0000u64) {
-        out[k] = viOfWord1(w)
-        val y = (w >> 48) & 255u64
-        i = i + 1u64
-        k = k + 1u64
-        if (y < 64u64) {
-          out[k] = y
-          i = i + 1u64
-          k = k + 1u64
-        }
-      } else if (w < 0x8000_0000_0000_0000u64) {
-        out[k] = viOfWord2(w)
-        i = i + 2u64
-        k = k + 1u64
-        val y = b.loadBe64(i)
-        if (y < 0x4000_0000_0000_0000u64) {
-          out[k] = viOfWord1(y)
-          i = i + 1u64
-          k = k + 1u64
-        }
-      } else if (w < 0xC000_0000_0000_0000u64) {
-        out[k] = viOfWord4(w)
-        i = i + 4u64
-        k = k + 1u64
-      } else {
-        out[k] = viOfWord8(w)
-        i = i + 8u64
-        k = k + 1u64
-      }
-    } else {
-      val (v, j) = viRead(b, i)
-      if (isErr(v)) { return v }
-      if (k >= out.len) { return E_SPACE }
-      out[k] = v
-      i = j
-      k = k + 1u64
-    }
+    val (v, j) = viRead(b, i)
+    if (isErr(v)) { return v }
+    if (k >= out.len) { return E_SPACE }
+    out[k] = v
+    i = j
+    k = k + 1u64
   }
   k
 }
 
+// v (at most PN_MAX) as a shortest varint at out[o] (o is at most 24): its length
+private inline fun viPack(out: &mut Array<U8, 40>, o: U64, v: U64): U64 {
+  if (v >= 1073741824u64) {
+    out.storeBe64(o & 31u64, viWordN(v, 8u64))
+    8u64
+  } else if (v >= 16384u64) {
+    out.storeBe32(o & 31u64, (viWordN(v, 4u64) >> 32).truncU32())
+    4u64
+  } else if (v >= 64u64) {
+    out.storeBe16(o & 31u64, (viWordN(v, 2u64) >> 48).truncU16())
+    2u64
+  } else {
+    out[o & 31u64] = v.truncU8()
+    1u64
+  }
+}
+
+// four values (each at most PN_MAX), and the bytes they take
+private inline fun viPack4(out: &mut Array<U8, 40>, v: &Array<U64, 4>): U64 {
+  val a1 = viPack(out, 0u64, v[0])
+  val a2 = a1 +% viPack(out, a1, v[1])
+  val a3 = a2 +% viPack(out, a2, v[2])
+  a3 +% viPack(out, a3, v[3])
+}
+
+private inline fun fitsVi4(v: &Array<U64, 4>): Bool = (v[0] | v[1] | v[2] | v[3]) <= PN_MAX
+
 // the values as consecutive shortest varints: the bytes written, or an error
 fun varintsEncode(out: &mut Bytes, v: &Slice<U64>): U64 {
   var o = 0u64
-  for (k in 0u64 until v.len) {
+  var k = 0u64
+  for (round in 0u64 until v.len / 4u64) {
+    if (o > out.len || out.len - o < 40u64 || k > v.len || v.len - k < 4u64) { break }
+    if (!fitsVi4(v.sub(k, 4u64))) { break }
+    o = o +% viPack4(out.sub(o, 40u64), v.sub(k, 4u64))
+    k = k +% 4u64
+  }
+  for (round in 0u64 until v.len) {
+    if (k >= v.len) { break }
     o = viWrite(out, o, v[k])
     if (isErr(o)) { return o }
+    k = k + 1u64
   }
   o
 }

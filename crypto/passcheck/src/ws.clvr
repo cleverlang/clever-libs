@@ -24,10 +24,11 @@ const H_NR: U64 = 32u64           // repeat matches
 const H_NU: U64 = 40u64           // user inputs
 const H_ND: U64 = 48u64           // date candidates
 const H_NSEQ: U64 = 56u64         // length of the optimal sequence of the password
+const H_DOT: U64 = 64u64          // nonzero: U+0130 occurs in the current string
 
 // regions
 const W_HDR: U64 = 0u64
-const W_PW: U64 = 64u64                          // the password, UTF-16 units
+const W_PW: U64 = 128u64                         // the password, UTF-16 units
 const W_LO: U64 = W_PW + 2u64 * MAXN             // each unit's lower case (U+0130 for itself)
 const W_S: U64 = W_LO + 2u64 * MAXN              // the string being analysed
 const W_SU: U64 = W_S + 2u64 * MAXN              // its units' lower cases
@@ -50,7 +51,24 @@ const W_NEXT: U64 = W_SUB + 16u64 * MAXSUB       // enumeration scratch: 16 byte
 const W_REL: U64 = W_NEXT + 16u64 * MAXNEXT      // relevant l33t chars per letter: 12 x 4 bytes
 const W_DATE: U64 = W_REL + 64u64                // date candidates: 16 bytes
 const W_SEQ: U64 = W_DATE + 16u64 * MAXDATE      // the optimal sequence: (match ref, k) U32 pairs
-const WS_SIZE: U64 = W_SEQ + 8u64 * MAXN + 64u64
+const W_ROWG: U64 = W_SEQ + 8u64 * MAXN          // DP: the metrics of the row being filled, by l: 512 U64
+const W_ROWMIN: U64 = W_ROWG + 8u64 * 512u64     // ... and their minimum over 1..l
+const W_KEYMIN: U64 = W_ROWMIN + 8u64 * 512u64   // of each finished row's entries that end in a match:
+                                                 // the least DP_KEY (U64)
+const W_UL: U64 = W_KEYMIN + 8u64 * MAXN         // upper | lower << 16 counts before each unit: 257 U32
+const W_LAB: U64 = W_UL + 4u64 * 260u64          // trie labels (U8) of W_SL's units, W_RL's units,
+                                                 // and W_SL's under the current l33t table
+const W_LK: U64 = W_LAB + 3u64 * MAXN            // the substitute char (0..19, or 20) of each W_SL unit
+const W_CAND: U64 = W_LK + MAXN                  // 1: some table's walk from this unit leaves the plain one (U16)
+const W_RUN: U64 = W_CAND + 2u64 * MAXN          // the run of digits starting at each unit: 260 U16
+const W_SAME: U64 = W_RUN + 2u64 * 260u64        // the next unit with the same low 7 bits: 256 U16
+const W_HEAD: U64 = W_SAME + 2u64 * MAXN         // ... and the first for each: 128 U16
+const W_FRONT: U64 = W_HEAD + 2u64 * 128u64      // l33t start search: two frontiers of 64 U32 (node | F_SUBST)
+const W_START: U64 = W_FRONT + 8u64 * 64u64      // ... and the starts found: 256 U16
+const W_LENS: U64 = W_START + 2u64 * MAXN        // ... and their least and greatest l: 256 x 2 U16
+const W_ROWS: U64 = W_LENS + 4u64 * MAXN         // the finished rows that have such entries, in order: U16
+const W_OPT: U64 = W_ROWS + 2u64 * MAXN          // the labels of the letters each W_SL unit may stand for: a | b << 8 (U16)
+const WS_SIZE: U64 = W_OPT + 2u64 * MAXN + 64u64
 
 // match record (32 bytes)
 const M_I: U64 = 0u64             // U16 first unit
@@ -89,8 +107,9 @@ const R_CHILD: U64 = 4u64         // the task of the base string
 const R_BLEN: U64 = 6u64          // base length
 const R_COUNT: U64 = 8u64         // repeat count
 
-// DP entry (24 bytes): g (0: absent), pi, the match (index, or BF_REF | i for bruteforce i..k)
-const DP_G: U64 = 0u64
+// DP entry (24 bytes): the pruning key (search.clvr; KEY_NONE: absent), pi, the match (index, or
+// BF_REF | i for bruteforce i..k)
+const DP_KEY: U64 = 0u64
 const DP_PI: U64 = 8u64
 const DP_M: U64 = 16u64
 const BF_REF: U64 = 0x80000000u64
@@ -140,16 +159,12 @@ inline fun setHdr(ws: &mut Bytes, h: U64, v: U64) { p64(ws, W_HDR +% h, v) }
 
 // Appends a match of the string being analysed (n units); sets H_FULL when there is no room.
 fun addMatch(ws: &mut Bytes, i: U64, j: U64, kind: U64, subk: U64, flags: U64, a: U64, b: U64, g: U64) {
+  if (ws.len < WS_SIZE) { return }
   val nm = hdr(ws, H_NM)
   if (nm >= MAXM) { setHdr(ws, H_FULL, 1u64); return }
   val at = mAt(nm)
-  p16(ws, at +% M_I, i)
-  p16(ws, at +% M_J, j)
-  p8(ws, at +% M_KIND, kind)
-  p8(ws, at +% M_SUBK, subk)
-  p8(ws, at +% M_FLAGS, flags)
-  p32(ws, at +% M_A, a)
-  p32(ws, at +% M_B, b)
+  p64(ws, at, (i & 0xffffu64) | ((j & 0xffffu64) << 16) | ((kind & 255u64) << 32) | ((subk & 255u64) << 40) | ((flags & 255u64) << 48))
+  p64(ws, at +% M_A, (a & 0xffffffffu64) | (b << 32))
   p64(ws, at +% M_G, g)
   setHdr(ws, H_NM, nm +% 1u64)
 }

@@ -1,0 +1,51 @@
+package utf8
+
+// ASCII runs of the transcoders, 16 units a step and more where there are; each returns
+// the new positions in the input and the output.
+
+inline fun evenBytes(a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U8, 16> =
+  shuffle2(a, b, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+
+// the smaller of what is left of the input and of the output: a count known before the loop
+// leaves it one test a step
+inline fun smaller(a: U64, b: U64): U64 = if (a < b) { a } else { b }
+
+fun utf16AsciiRun(dst: &mut Slice<U8>, src: &Slice<U16>, i0: U64, o0: U64): (U64, U64) {
+  val n = src.len
+  var i = i0
+  var o = o0
+  if (i > n || o > dst.len) { return (i, o) }
+  for (step in 0u64 until smaller(n - i, dst.len - o) / 32u64) {
+    if (i > n || n - i < 32u64 || o > dst.len || dst.len - o < 32u64) { break }
+    val a = Vec<U16, 8>.load(src, i)
+    val b = Vec<U16, 8>.load(src, i + 8u64)
+    val c = Vec<U16, 8>.load(src, i + 16u64)
+    val d = Vec<U16, 8>.load(src, i + 24u64)
+    if (anyNonZero(((a | b) | (c | d)) & Vec<U16, 8>.splat(0xFF80u16))) { break }
+    evenBytes(Vec<U8, 16>.from(a), Vec<U8, 16>.from(b)).storeLe(dst, o)
+    evenBytes(Vec<U8, 16>.from(c), Vec<U8, 16>.from(d)).storeLe(dst, o + 16u64)
+    i = i + 32u64
+    o = o + 32u64
+  }
+  (i, o)
+}
+
+fun utf32AsciiRun(dst: &mut Slice<U8>, src: &Slice<U32>, i0: U64, o0: U64): (U64, U64) {
+  val n = src.len
+  var i = i0
+  var o = o0
+  if (i > n || o > dst.len) { return (i, o) }
+  for (step in 0u64 until smaller(n - i, dst.len - o) / 16u64) {
+    if (i > n || n - i < 16u64 || o > dst.len || dst.len - o < 16u64) { break }
+    val a = Vec<U32, 4>.load(src, i)
+    val b = Vec<U32, 4>.load(src, i + 4u64)
+    val c = Vec<U32, 4>.load(src, i + 8u64)
+    val d = Vec<U32, 4>.load(src, i + 12u64)
+    if (anyNonZero(((a | b) | (c | d)) & Vec<U32, 4>.splat(0xFFFF_FF80u32))) { break }
+    evenBytes(evenBytes(Vec<U8, 16>.from(a), Vec<U8, 16>.from(b)),
+      evenBytes(Vec<U8, 16>.from(c), Vec<U8, 16>.from(d))).storeLe(dst, o)
+    i = i + 16u64
+    o = o + 16u64
+  }
+  (i, o)
+}

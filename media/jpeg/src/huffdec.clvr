@@ -5,10 +5,11 @@ package jpeg
 //
 // The fixed workspace:
 //   W_QT      the 4 quantization tables by id: 64 U16 each, in zig-zag order (as DQT holds them)
-//   W_QZ      each component's table as it was at the component's first scan, zig-zag order
-//   W_QN      the same in row-major order (for the stored mode's vector dequantization)
+//   W_QN      each component's table as it was at the component's first scan, row-major
+//             (512..1024 is unused)
 //   W_BLOCK   one coefficient block: 64 I16 in row-major order
 //   W_HUFF    8 Huffman tables of HT_SIZE bytes: DC tables 0..3, then AC tables 0..3
+//   W_PAIR    4 pair tables of 1024 U64 entries: AC tables 0..3 (sequential strip mode only)
 //
 // A Huffman table:
 //   +0         the lookup: 1024 U32 entries indexed by the next LOOK = 10 bits
@@ -34,7 +35,6 @@ package jpeg
 // value's extraction is off that chain, which is what bounds the decoder's speed.
 
 const W_QT: U64 = 0u64
-const W_QZ: U64 = 512u64
 const W_QN: U64 = 1024u64
 const W_BLOCK: U64 = 1536u64
 const W_HUFF: U64 = 1792u64
@@ -42,7 +42,8 @@ const HT_SIZE: U64 = 4608u64
 const HT_LIMIT: U64 = 4096u64
 const HT_VALOFF: U64 = 4168u64
 const HT_VALS: U64 = 4240u64
-const W_FIXED: U64 = 38656u64       // W_HUFF + 8 * HT_SIZE
+const W_PAIR: U64 = 38656u64        // W_HUFF + 8 * HT_SIZE
+const W_FIXED: U64 = 71424u64       // W_PAIR + 4 * 8192
 
 const LOOK: U64 = 10u64
 const E_SPECIAL: U32 = 0x80u32
@@ -148,7 +149,104 @@ fun longCode(ws: &Bytes, t: U64, bb: U64): (U64, U64) {
   (htVal(ws, t, (c >> ((16u64 -% l) & 15u64)) +% htValoff(ws, t, l)), l)
 }
 
+// ---------------------------------------------------------------- pair tables
+//
+// What bounds a Huffman decoder is the chain lookup -> shift -> next lookup, once a symbol.
+// A pair table resolves up to two coefficients and an EOB after them in one lookup. It is
+// made from an AC table's own lookup; an entry for the next LOOK bits:
+//   bits 0..5    T    the bits everything takes in all
+//   bits 6..9    s    the first value's bits to take from the buffer (its last s of T), or 0
+//   bits 10..13  r    the run before the first coefficient
+//   bits 14..17  d    the second coefficient's distance from the first; 0 when there is none
+//   bits 18..24  adv  how far the position moves: the coefficients and their runs, plus 64
+//                     when an EOB follows (which ends the block's loop)
+//   bits 25..31  m    the entry applies at position k when k + m <= 64: its coefficients lie
+//                     inside the block and, when anything follows a coefficient, that one is
+//                     not number 63 (after which the block has no more symbols). P_NONE when
+//                     the bits are to be decoded one symbol at a time.
+//   bits 32..47  the second value, bits 48..63 the first (when s = 0)
+// The decoder stores the second value and then the first, without asking whether there is a
+// second: with d = 0 both go to the same place. An EOB alone stores 0 at k, which is 0.
+
+const P_NONE: U64 = 100u64
+const PAIR_BLOCKS: U64 = 1024u64   // scans of fewer blocks do without
+
+inline fun pairPack(t: U64, s: U64, r: U64, d: U64, adv: U64, m: U64, v1: U64, v2: U64): U64 =
+  t | (s << 6) | (r << 10) | (d << 14) | (adv << 18) | (m << 25) | ((v2 & 0xFFFFu64) << 32) | (v1 << 48)
+inline fun pT(e: U64): U64 = e & 63u64
+inline fun pS(e: U64): U64 = (e >> 6) & 15u64
+inline fun pR(e: U64): U64 = (e >> 10) & 15u64
+inline fun pD(e: U64): U64 = (e >> 14) & 15u64
+inline fun pAdv(e: U64): U64 = (e >> 18) & 127u64
+inline fun pM(e: U64): U64 = (e >> 25) & 127u64
+inline fun pV1(e: U64): U64 = e >> 48
+inline fun pV2(e: U64): U64 = (e >> 32) & 0xFFFFu64
+
+inline fun pairEntry(ws: &Bytes, t: U64, idx: U64): U64 =
+  if (ws.len >= W_FIXED) { ws.loadLe64(W_PAIR + ((t & 3u64) << 13) + ((idx & 1023u64) << 3)) } else { P_NONE << 25 }
+
+// Is the lookup entry f an EOB of at most `room` bits?
+inline fun eobWithin(f: U64, room: U64): Bool = (f & 0xF080u64) == 0x80u64 && (f & 63u64) != 0u64 && (f & 63u64) <= room
+
+// The pair entry of the window idx of AC table t (htIndex).
+inline fun pairOf(ws: &Bytes, t: U64, idx: U64): U64 {
+  val e1 = htEntry(ws, t, idx).toU64()
+  if (eobWithin(e1, LOOK)) { return pairPack(e1 & 63u64, 0u64, 0u64, 0u64, 64u64, 1u64, 0u64, 0u64) }
+  if ((e1 & 0x80u64) != 0u64) { return P_NONE << 25 }
+  val t1 = e1 & 63u64
+  val s1 = (e1 >> 8) & 15u64
+  val r1 = (e1 >> 12) & 15u64
+  val v1 = (e1 >> 16) & 0xFFFFu64
+  if (s1 != 0u64 || t1 >= LOOK) { return pairPack(t1, s1, r1, 0u64, r1 + 1u64, r1 + 1u64, v1, 0u64) }
+  // the bits left in the window, then zeros: an entry that takes no more than those is right
+  val e2 = htEntry(ws, t, idx << (t1 & 15u64)).toU64()
+  val room = LOOK -% t1
+  if (eobWithin(e2, room)) { return pairPack(t1 +% (e2 & 63u64), 0u64, r1, 0u64, r1 + 65u64, r1 + 2u64, v1, 0u64) }
+  val t2 = e2 & 63u64
+  val r2 = (e2 >> 12) & 15u64
+  if ((e2 & 0xF80u64) != 0u64 || t2 > room || r2 == 15u64) { return pairPack(t1, 0u64, r1, 0u64, r1 + 1u64, r1 + 1u64, v1, 0u64) }
+  val v2 = (e2 >> 16) & 0xFFFFu64
+  val e3 = htEntry(ws, t, idx << ((t1 +% t2) & 15u64)).toU64()
+  val n = r1 + r2 + 2u64
+  if (eobWithin(e3, room -% t2)) { pairPack(t1 +% t2 +% (e3 & 63u64), 0u64, r1, r2 + 1u64, n + 64u64, n + 1u64, v1, v2) }
+  else { pairPack(t1 +% t2, 0u64, r1, r2 + 1u64, n, n, v1, v2) }
+}
+
+fun buildPairs(ws: &mut Bytes, t: U64) {
+  if (ws.len < W_FIXED) { return }
+  for (i in 0u64 until 1024u64) {
+    val e = pairOf(ws, t, i)
+    ws.storeLe64(W_PAIR + ((t & 3u64) << 13) + ((i & 1023u64) << 3), e)
+  }
+}
+
 // ---------------------------------------------------------------- laws
+
+// A pair entry's fields come back as packed, whatever fits their widths.
+law pair_fields(t: U64, s: U64, r: U64, d: U64, adv: U64, m: U64, v1: U64, v2: U64):
+    pT(pairPack(t & 63u64, s & 15u64, r & 15u64, d & 15u64, adv & 127u64, m & 127u64, v1 & 0xFFFFu64, v2 & 0xFFFFu64)) == (t & 63u64) &&
+    pS(pairPack(t & 63u64, s & 15u64, r & 15u64, d & 15u64, adv & 127u64, m & 127u64, v1 & 0xFFFFu64, v2 & 0xFFFFu64)) == (s & 15u64) &&
+    pR(pairPack(t & 63u64, s & 15u64, r & 15u64, d & 15u64, adv & 127u64, m & 127u64, v1 & 0xFFFFu64, v2 & 0xFFFFu64)) == (r & 15u64) &&
+    pD(pairPack(t & 63u64, s & 15u64, r & 15u64, d & 15u64, adv & 127u64, m & 127u64, v1 & 0xFFFFu64, v2 & 0xFFFFu64)) == (d & 15u64) &&
+    pAdv(pairPack(t & 63u64, s & 15u64, r & 15u64, d & 15u64, adv & 127u64, m & 127u64, v1 & 0xFFFFu64, v2 & 0xFFFFu64)) == (adv & 127u64) &&
+    pM(pairPack(t & 63u64, s & 15u64, r & 15u64, d & 15u64, adv & 127u64, m & 127u64, v1 & 0xFFFFu64, v2 & 0xFFFFu64)) == (m & 127u64) &&
+    pV1(pairPack(t & 63u64, s & 15u64, r & 15u64, d & 15u64, adv & 127u64, m & 127u64, v1 & 0xFFFFu64, v2 & 0xFFFFu64)) == (v1 & 0xFFFFu64) &&
+    pV2(pairPack(t & 63u64, s & 15u64, r & 15u64, d & 15u64, adv & 127u64, m & 127u64, v1 & 0xFFFFu64, v2 & 0xFFFFu64)) == (v2 & 0xFFFFu64)
+  proof by bv
+
+// The test k + m <= 64 is the block's own rule. For two coefficients after runs r1 and r2 at
+// position k (m = r1 + r2 + 2, one more with an EOB): the first is not number 63, the second
+// is inside the block, and with an EOB it is not number 63 either. P_NONE never applies.
+law pair_applies(k: U64, r1: U64, r2: U64): !(k >= 1u64 && k <= 63u64 && r1 <= 15u64 && r2 <= 14u64) ||
+    ((k + (r1 + r2 + 2u64) <= 64u64) == (k + r1 + r2 + 1u64 <= 63u64) &&
+     (!(k + (r1 + r2 + 2u64) <= 64u64) || k + r1 <= 62u64) &&
+     (k + (r1 + r2 + 3u64) <= 64u64) == (k + r1 + r2 + 1u64 <= 62u64) && k + P_NONE > 64u64)
+  proof by bv
+
+// The loop's end: from the position after an EOB (64 more) or after coefficient 63, the last
+// coefficient's index is (k - 1) mod 64; a DC-only block gives 0.
+law pair_last(k: U64): !(k >= 1u64 && k <= 63u64) || ((k + 64u64 - 1u64) & 63u64) == k - 1u64
+  proof by bv
 
 // A fused entry is sound: for a codeword of length l and a value of s bits that fit the
 // 10-bit window (l + s <= 10), the value the table holds for the window at the top of bb is

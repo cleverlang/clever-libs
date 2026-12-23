@@ -230,75 +230,71 @@ inline fun nibbles(m: Vec<U8, 16>): U64 {
 
 inline fun firstLane(nb: U64): U64 = ctz(nb) >> 2
 
-// Fast 512-byte SIMD header zeroing (32 x 16-byte vector stores).
+// Zero the 512-byte block at off.
 inline fun zeroBlock512(dst: &mut Bytes, off: U64) {
   if (off > dst.len || dst.len - off < BLOCK_SIZE) { return }
-  val z = Vec<U8, 16>.splat(0u8)
-  for (k in 0u64 until 8u64) {
-    val base = off +% (k << 6)
-    stVec16(dst, base, z)
-    stVec16(dst, base +% 16u64, z)
-    stVec16(dst, base +% 32u64, z)
-    stVec16(dst, base +% 48u64, z)
-  }
+  dst.sub(off, BLOCK_SIZE).fill(0u8)
 }
 
-// SIMD zero-fill dst[off .. off + len): 64 B/iter -> 16 B -> 8 B -> 1 B tail.
+// Zero dst[off .. off + len), cut at the end of dst.
 fun zeroFill(dst: &mut Bytes, off: U64, len: U64) {
   if (off > dst.len) { return }
   val avail = dst.len - off
-  val n = if (len < avail) { len } else { avail }
-  val z = Vec<U8, 16>.splat(0u8)
-  var i = 0u64
-  while (i <= n && n - i >= 64u64) decreases (n - i) {
-    val p = off +% i
-    stVec16(dst, p, z)
-    stVec16(dst, p +% 16u64, z)
-    stVec16(dst, p +% 32u64, z)
-    stVec16(dst, p +% 48u64, z)
-    i = i + 64u64
-  }
-  while (i <= n && n - i >= 16u64) decreases (n - i) {
-    stVec16(dst, off +% i, z)
-    i = i + 16u64
-  }
-  if (i <= n && n - i >= 8u64) {
-    st64(dst, off +% i, 0u64)
-    i = i + 8u64
-  }
-  while (i < n) decreases (n - i) {
-    put(dst, off +% i, 0u8)
-    i = i + 1u64
+  zeroAll(dst.sub(off, if (len < avail) { len } else { avail }))
+}
+
+// 256 B and more in bulk, else 16 B at a time and one overlapping store for the tail.
+fun zeroAll(d: &mut Bytes) {
+  val n = d.len
+  if (n >= 256u64) {
+    d.fill(0u8)
+  } else if (n >= 16u64) {
+    val z = Vec<U8, 16>.splat(0u8)
+    var i = 0u64
+    while (i <= n && n - i >= 16u64) decreases (n - i) {
+      stVec16(d, i, z)
+      i = i + 16u64
+    }
+    if (i < n) { stVec16(d, n -% 16u64, z) }
+  } else {
+    for (i in 0u64 until n) { put(d, i, 0u8) }
   }
 }
 
-// SIMD copy src[sOff .. sOff + len) to dst[dOff .. dOff + len): 64 B/iter -> 16 B -> 8 B -> 1 B.
+// SIMD copy src[sOff .. sOff + len) to dst[dOff .. dOff + len): 16 B at a time, one
+// overlapping 16 B (or, for len < 16, 8 B or 4 B) tail.
 fun copyBytes(dst: &mut Bytes, dOff: U64, src: &Bytes, sOff: U64, len: U64) {
   if (dOff > dst.len || sOff > src.len) { return }
   val dAvail = dst.len - dOff
   val sAvail = src.len - sOff
   val lim = if (dAvail < sAvail) { dAvail } else { sAvail }
   val n = if (len < lim) { len } else { lim }
-  var i = 0u64
-  while (i <= n && n - i >= 64u64) decreases (n - i) {
-    val dp = dOff +% i
-    val sp = sOff +% i
-    stVec16(dst, dp, ldVec16(src, sp))
-    stVec16(dst, dp +% 16u64, ldVec16(src, sp +% 16u64))
-    stVec16(dst, dp +% 32u64, ldVec16(src, sp +% 32u64))
-    stVec16(dst, dp +% 48u64, ldVec16(src, sp +% 48u64))
-    i = i + 64u64
+  if (dst.len - dOff >= n && src.len - sOff >= n) { copyExact(dst.sub(dOff, n), src.sub(sOff, n)) }
+}
+
+// Copy between slices of one length. The loop conditions are the bounds of every load and store.
+fun copyExact(d: &mut Bytes, s: &Bytes) {
+  val n = d.len
+  if (s.len != n) { return }
+  if (n >= 256u64) { // payloads: one bulk copy (memcpy in C, memory.copy in Wasm)
+    d.copyFrom(s)
+    return
   }
-  while (i <= n && n - i >= 16u64) decreases (n - i) {
-    stVec16(dst, dOff +% i, ldVec16(src, sOff +% i))
-    i = i + 16u64
-  }
-  if (i <= n && n - i >= 8u64) {
-    st64(dst, dOff +% i, ld64(src, sOff +% i))
-    i = i + 8u64
-  }
-  while (i < n) decreases (n - i) {
-    put(dst, dOff +% i, at(src, sOff +% i))
-    i = i + 1u64
+  if (n >= 16u64) {
+    var i = 0u64
+    while (i <= n && n - i >= 16u64) decreases (n - i) {
+      stVec16(d, i, ldVec16(s, i))
+      i = i + 16u64
+    }
+    // 1..15 bytes left: the last 16 bytes once more instead of a byte loop
+    if (i < n) { stVec16(d, n -% 16u64, ldVec16(s, n -% 16u64)) }
+  } else if (n >= 8u64) {
+    st64(d, 0u64, ld64(s, 0u64))
+    st64(d, n -% 8u64, ld64(s, n -% 8u64))
+  } else if (n >= 4u64) {
+    st32(d, 0u64, ld32(s, 0u64))
+    st32(d, n -% 4u64, ld32(s, n -% 4u64))
+  } else {
+    for (i in 0u64 until n) { put(d, i, at(s, i)) }
   }
 }

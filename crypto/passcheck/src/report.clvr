@@ -103,7 +103,7 @@ fun seqEntry(ws: &Bytes, n: U64, x: U64): (U64, U64, U64, U64, U64) {
   val k = g32(ws, W_SEQ +% 8u64 *% x +% 4u64)
   if (ref >= BF_REF) {
     val i = ref & 0xffffu64
-    (K_BRUTE, i, k, bruteGuesses(n, k -% i +% 1u64), 0xffffffffu64)
+    (K_BRUTE, i, k, bruteGuesses(k -% i +% 1u64), 0xffffffffu64)
   } else {
     val at = mAt(ref)
     (g8(ws, at +% M_KIND), g16(ws, at +% M_I), g16(ws, at +% M_J), g64(ws, at +% M_G), ref)

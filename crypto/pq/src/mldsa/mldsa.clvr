@@ -128,6 +128,11 @@ private fun dsaPrepareT1(dst: &mut Array<U32, 256>, packed: &Array<U8, 320>) {
   for (c in 0u64 until 256u64) { dst[c] = declassify(t1[c]) }
 }
 
+// The wide build expands every row of A * v at once, the narrow one two or three at a time.
+private const DSA44_MASKS: U64 = if (PQ_WIDE_SIMD) { 2048u64 } else { 1u64 }
+private const DSA65_ROWS: U64 = if (PQ_WIDE_SIMD) { 1536u64 } else { 1024u64 }
+private const DSA87_ROWS: U64 = if (PQ_WIDE_SIMD) { 2048u64 } else { 1024u64 }
+
 // =========================================================================
 // ML-DSA-44: k=4, l=4, eta=2, tau=39, beta=78, gamma1=2^17, gamma2=95232, omega=80, c~=32
 // pk=1312, sk=2560, sig=2420
@@ -147,14 +152,9 @@ private fun dsa44ExpandANarrow(a: &mut Array<U32, 4096>, rho: &Array<U8, 32>) {
 }
 
 private fun dsa44ExpandAWide(a: &mut Array<U32, 4096>, rho: &Array<U8, 32>) {
-  for (batch, polys in a.chunksExact(1024)) {
-    val e = 4u64 * batch
-    val e1 = e + 1u64
-    val e2 = e + 2u64
-    val e3 = e + 3u64
-    dsaSampleNtt4(polys, rho,
-      dsaMatrixCoordinate(e % 4u64, e / 4u64), dsaMatrixCoordinate(e1 % 4u64, e1 / 4u64),
-      dsaMatrixCoordinate(e2 % 4u64, e2 / 4u64), dsaMatrixCoordinate(e3 % 4u64, e3 / 4u64))
+  for (batch, polys in a.chunksExact(2048)) {
+    val c = dsaCoordinates8(8u64 * batch, 4u64)
+    dsaSampleNtt8(polys, rho, c)
   }
 }
 
@@ -184,8 +184,16 @@ fun mldsa44Keygen(
 
   var s1: Array<Secret<U32>, 1024> = [0u32; 1024]
   var s2: Array<Secret<U32>, 1024> = [0u32; 1024]
-  dsaSampleEtax4(s1.sub(0u64, 256u64), s1.sub(256u64, 256u64), s1.sub(512u64, 256u64), s1.sub(768u64, 256u64), rhoPrime, 0u16, false)
-  dsaSampleEtax4(s2.sub(0u64, 256u64), s2.sub(256u64, 256u64), s2.sub(512u64, 256u64), s2.sub(768u64, 256u64), rhoPrime, 4u16, false)
+  if (PQ_WIDE_SIMD) {
+    dsaSampleEtax8(s1.sub(0u64, 256u64), s1.sub(256u64, 256u64),
+                   s1.sub(512u64, 256u64), s1.sub(768u64, 256u64),
+                   s2.sub(0u64, 256u64), s2.sub(256u64, 256u64),
+                   s2.sub(512u64, 256u64), s2.sub(768u64, 256u64),
+                   rhoPrime, 0u16, false)
+  } else {
+    dsaSampleEtax4(s1.sub(0u64, 256u64), s1.sub(256u64, 256u64), s1.sub(512u64, 256u64), s1.sub(768u64, 256u64), rhoPrime, 0u16, false)
+    dsaSampleEtax4(s2.sub(0u64, 256u64), s2.sub(256u64, 256u64), s2.sub(512u64, 256u64), s2.sub(768u64, 256u64), rhoPrime, 4u16, false)
+  }
 
   for (i in 0u64 until 4u64) {
     dsaPackEta2(sk.sub(128u64 + 96u64 * i, 96u64), s1.sub(256u64 * i, 256u64))
@@ -201,7 +209,7 @@ fun mldsa44Keygen(
   for (batch in 0u64 until batches) {
     val row = batchSize * batch
     if (PQ_WIDE_SIMD) {
-      dsaExpandMulFour(t, s1, rho, row)
+      dsaExpandMul8(t, s1, rho, 4u64, 4u64)
     } else {
       dsaExpandMulPair(t.sub(0u64, 512u64), s1, rho, row.truncU8())
     }
@@ -256,9 +264,17 @@ private fun mldsa44SignCore(
   var r0: Array<Secret<U32>, 256> = [0u32; 256]
   var hints: Array<Secret<U8>, 1024> = [0u8; 1024]
 
+  var masks: Array<Secret<U32>, DSA44_MASKS> = [0u32; DSA44_MASKS]
+
   for (attempt in 0u64 until 16384u64) {
     val kappa = (4u64 * attempt).truncU16()
-    dsaExpandMaskx4(y.sub(0u64, 1024u64), rhoPP, kappa, false)
+    if (PQ_WIDE_SIMD) {
+      // One eight-way batch holds the masks of two attempts.
+      if ((attempt & 1u64) == 0u64) { dsaExpandMaskx8(masks, rhoPP, kappa, false) }
+      y.copyFrom(masks.sub(1024u64 * (attempt & 1u64), 1024u64))
+    } else {
+      dsaExpandMaskx4(y.sub(0u64, 1024u64), rhoPP, kappa, false)
+    }
     yhat.copyFrom(y)
     for (i in 0u64 until 4u64) { dsaNtt(yhat.sub(256u64 * i, 256u64)) }
 
@@ -500,7 +516,7 @@ fun mldsa44VerifyMu(pk: &Array<U8, 1312>, mu: &Array<U8, 64>, sig: &Array<U8, 24
   for (batch in 0u64 until batches) {
     val row = batchSize * batch
     if (PQ_WIDE_SIMD) {
-      dsaExpandMulFour(az, z, rho, row)
+      dsaExpandMul8(az, z, rho, 4u64, 4u64)
     } else {
       dsaExpandMulPair(az.sub(0u64, 512u64), z, rho, row.truncU8())
     }
@@ -698,16 +714,12 @@ private fun dsa65ExpandANarrow(a: &mut Array<U32, 7680>, rho: &Array<U8, 32>) {
 }
 
 private fun dsa65ExpandAWide(a: &mut Array<U32, 7680>, rho: &Array<U8, 32>) {
-  for (batch, polys in a.sub(0u64, 7168u64).chunksExact(1024)) {
-    val e = 4u64 * batch
-    val e1 = e + 1u64
-    val e2 = e + 2u64
-    val e3 = e + 3u64
-    dsaSampleNtt4(polys, rho,
-      dsaMatrixCoordinate(e % 5u64, e / 5u64), dsaMatrixCoordinate(e1 % 5u64, e1 / 5u64),
-      dsaMatrixCoordinate(e2 % 5u64, e2 / 5u64), dsaMatrixCoordinate(e3 % 5u64, e3 / 5u64))
+  for (batch, polys in a.sub(0u64, 6144u64).chunksExact(2048)) {
+    val c = dsaCoordinates8(8u64 * batch, 5u64)
+    dsaSampleNtt8(polys, rho, c)
   }
-  dsaSampleNtt2(a.sub(7168u64, 256u64), a.sub(7424u64, 256u64), rho, 3u8, 5u8, 4u8, 5u8)
+  val last = dsaCoordinates8(24u64, 5u64)
+  dsaSampleNtt8(a.sub(6144u64, 1536u64), rho, last)
 }
 
 private inline fun dsa65ExpandA(a: &mut Array<U32, 7680>, rho: &Array<U8, 32>) {
@@ -736,10 +748,20 @@ fun mldsa65Keygen(
 
   var s1: Array<Secret<U32>, 1280> = [0u32; 1280]
   var s2: Array<Secret<U32>, 1536> = [0u32; 1536]
-  dsaSampleEtax4(s1.sub(0u64, 256u64), s1.sub(256u64, 256u64), s1.sub(512u64, 256u64), s1.sub(768u64, 256u64), rhoPrime, 0u16, true)
-  dsaSampleEtax4(s1.sub(1024u64, 256u64), s2.sub(0u64, 256u64), s2.sub(256u64, 256u64), s2.sub(512u64, 256u64), rhoPrime, 4u16, true)
-  dsaSampleEta4x2(s2.sub(768u64, 256u64), s2.sub(1024u64, 256u64), rhoPrime, 8u16, 9u16)
-  dsaSampleEta4(s2.sub(1280u64, 256u64), rhoPrime, 10u16)
+  if (PQ_WIDE_SIMD) {
+    dsaSampleEtax8(s1.sub(0u64, 256u64), s1.sub(256u64, 256u64),
+                   s1.sub(512u64, 256u64), s1.sub(768u64, 256u64),
+                   s1.sub(1024u64, 256u64), s2.sub(0u64, 256u64),
+                   s2.sub(256u64, 256u64), s2.sub(512u64, 256u64),
+                   rhoPrime, 0u16, true)
+    var spare: Array<Secret<U32>, 256> = [0u32; 256]
+    dsaSampleEtax4(s2.sub(768u64, 256u64), s2.sub(1024u64, 256u64), s2.sub(1280u64, 256u64), spare, rhoPrime, 8u16, true)
+  } else {
+    dsaSampleEtax4(s1.sub(0u64, 256u64), s1.sub(256u64, 256u64), s1.sub(512u64, 256u64), s1.sub(768u64, 256u64), rhoPrime, 0u16, true)
+    dsaSampleEtax4(s1.sub(1024u64, 256u64), s2.sub(0u64, 256u64), s2.sub(256u64, 256u64), s2.sub(512u64, 256u64), rhoPrime, 4u16, true)
+    dsaSampleEta4x2(s2.sub(768u64, 256u64), s2.sub(1024u64, 256u64), rhoPrime, 8u16, 9u16)
+    dsaSampleEta4(s2.sub(1280u64, 256u64), rhoPrime, 10u16)
+  }
 
   for (i in 0u64 until 5u64) {
     dsaPackEta4(sk.sub(128u64 + 128u64 * i, 128u64), s1.sub(256u64 * i, 256u64))
@@ -749,23 +771,19 @@ fun mldsa65Keygen(
     dsaPackEta4(sk.sub(768u64 + 128u64 * i, 128u64), s2.sub(256u64 * i, 256u64))
   }
 
-  var t: Array<Secret<U32>, 1024> = [0u32; 1024]
+  var t: Array<Secret<U32>, DSA65_ROWS> = [0u32; DSA65_ROWS]
   var t1: Array<U32, 256> = [0u32; 256]
   var t0: Array<Secret<U32>, 256> = [0u32; 256]
-  val batchSize = if (PQ_WIDE_SIMD) { 4u64 } else { 3u64 }
-  for (batch in 0u64 until 2u64) {
+  val batchSize = if (PQ_WIDE_SIMD) { 6u64 } else { 3u64 }
+  val batches = if (PQ_WIDE_SIMD) { 1u64 } else { 2u64 }
+  for (batch in 0u64 until batches) {
     val row = batchSize * batch
-    val rows = if (PQ_WIDE_SIMD && batch != 0u64) { 2u64 } else { batchSize }
     if (PQ_WIDE_SIMD) {
-      if (batch == 0u64) {
-        dsaExpandMulFour(t, s1, rho, 0u64)
-      } else {
-        dsaExpandMul65Tail(t.sub(0u64, 512u64), s1, rho)
-      }
+      dsaExpandMul8(t, s1, rho, 6u64, 5u64)
     } else {
       dsaExpandMulTriple(t.sub(0u64, 768u64), s1, rho, row.truncU8())
     }
-    for (lane in 0u64 until rows) {
+    for (lane in 0u64 until batchSize) {
       val i = row + lane
       val off = 256u64 * lane
       dsaInvNttMont(t.sub(off, 256u64))
@@ -818,8 +836,12 @@ private fun mldsa65SignCore(
 
   for (attempt in 0u64 until 13107u64) {
     val kappa = (5u64 * attempt).truncU16()
-    dsaExpandMaskx4(y.sub(0u64, 1024u64), rhoPP, kappa, true)
-    dsaExpandMask19(y.sub(1024u64, 256u64), rhoPP, kappa +% 4u16)
+    if (PQ_WIDE_SIMD) {
+      dsaExpandMaskx8(y, rhoPP, kappa, true)
+    } else {
+      dsaExpandMaskx4(y.sub(0u64, 1024u64), rhoPP, kappa, true)
+      dsaExpandMask19(y.sub(1024u64, 256u64), rhoPP, kappa +% 4u16)
+    }
     yhat.copyFrom(y)
     for (i in 0u64 until 5u64) { dsaNtt(yhat.sub(256u64 * i, 256u64)) }
 
@@ -1050,26 +1072,22 @@ fun mldsa65VerifyMu(pk: &Array<U8, 1952>, mu: &Array<U8, 64>, sig: &Array<U8, 33
   for (i in 0u64 until 256u64) { cHat[i] = cPoly[i] }
   dsaNtt(cHat)
 
-  var az: Array<Secret<U32>, 1024> = [0u32; 1024]
+  var az: Array<Secret<U32>, DSA65_ROWS> = [0u32; DSA65_ROWS]
   var t1: Array<Secret<U32>, 256> = [0u32; 256]
   var ct1: Array<Secret<U32>, 256> = [0u32; 256]
   var w1: Array<U32, 256> = [0u32; 256]
   var w1Packed: Array<U8, 768> = [0u8; 768]
 
-  val batchSize = if (PQ_WIDE_SIMD) { 4u64 } else { 3u64 }
-  for (batch in 0u64 until 2u64) {
+  val batchSize = if (PQ_WIDE_SIMD) { 6u64 } else { 3u64 }
+  val batches = if (PQ_WIDE_SIMD) { 1u64 } else { 2u64 }
+  for (batch in 0u64 until batches) {
     val row = batchSize * batch
-    val rows = if (PQ_WIDE_SIMD && batch != 0u64) { 2u64 } else { batchSize }
     if (PQ_WIDE_SIMD) {
-      if (batch == 0u64) {
-        dsaExpandMulFour(az, z, rho, 0u64)
-      } else {
-        dsaExpandMul65Tail(az.sub(0u64, 512u64), z, rho)
-      }
+      dsaExpandMul8(az, z, rho, 6u64, 5u64)
     } else {
       dsaExpandMulTriple(az.sub(0u64, 768u64), z, rho, row.truncU8())
     }
-    for (lane in 0u64 until rows) {
+    for (lane in 0u64 until batchSize) {
       val i = row + lane
       val off = 256u64 * lane
       dsaUnpackT1Shift13(t1, pk.sub(32u64 + 320u64 * i, 320u64))
@@ -1263,14 +1281,9 @@ private fun dsa87ExpandANarrow(a: &mut Array<U32, 14336>, rho: &Array<U8, 32>) {
 }
 
 private fun dsa87ExpandAWide(a: &mut Array<U32, 14336>, rho: &Array<U8, 32>) {
-  for (batch, polys in a.chunksExact(1024)) {
-    val e = 4u64 * batch
-    val e1 = e + 1u64
-    val e2 = e + 2u64
-    val e3 = e + 3u64
-    dsaSampleNtt4(polys, rho,
-      dsaMatrixCoordinate(e % 7u64, e / 7u64), dsaMatrixCoordinate(e1 % 7u64, e1 / 7u64),
-      dsaMatrixCoordinate(e2 % 7u64, e2 / 7u64), dsaMatrixCoordinate(e3 % 7u64, e3 / 7u64))
+  for (batch, polys in a.chunksExact(2048)) {
+    val c = dsaCoordinates8(8u64 * batch, 7u64)
+    dsaSampleNtt8(polys, rho, c)
   }
 }
 
@@ -1300,11 +1313,25 @@ fun mldsa87Keygen(
 
   var s1: Array<Secret<U32>, 1792> = [0u32; 1792]
   var s2: Array<Secret<U32>, 2048> = [0u32; 2048]
-  dsaSampleEtax4(s1.sub(0u64, 256u64), s1.sub(256u64, 256u64), s1.sub(512u64, 256u64), s1.sub(768u64, 256u64), rhoPrime, 0u16, false)
-  dsaSampleEtax4(s1.sub(1024u64, 256u64), s1.sub(1280u64, 256u64), s1.sub(1536u64, 256u64), s2.sub(0u64, 256u64), rhoPrime, 4u16, false)
-  dsaSampleEtax4(s2.sub(256u64, 256u64), s2.sub(512u64, 256u64), s2.sub(768u64, 256u64), s2.sub(1024u64, 256u64), rhoPrime, 8u16, false)
-  dsaSampleEta2x2(s2.sub(1280u64, 256u64), s2.sub(1536u64, 256u64), rhoPrime, 12u16, 13u16)
-  dsaSampleEta2(s2.sub(1792u64, 256u64), rhoPrime, 14u16)
+  if (PQ_WIDE_SIMD) {
+    dsaSampleEtax8(s1.sub(0u64, 256u64), s1.sub(256u64, 256u64),
+                   s1.sub(512u64, 256u64), s1.sub(768u64, 256u64),
+                   s1.sub(1024u64, 256u64), s1.sub(1280u64, 256u64),
+                   s1.sub(1536u64, 256u64), s2.sub(0u64, 256u64),
+                   rhoPrime, 0u16, false)
+    var spare: Array<Secret<U32>, 256> = [0u32; 256]
+    dsaSampleEtax8(s2.sub(256u64, 256u64), s2.sub(512u64, 256u64),
+                   s2.sub(768u64, 256u64), s2.sub(1024u64, 256u64),
+                   s2.sub(1280u64, 256u64), s2.sub(1536u64, 256u64),
+                   s2.sub(1792u64, 256u64), spare,
+                   rhoPrime, 8u16, false)
+  } else {
+    dsaSampleEtax4(s1.sub(0u64, 256u64), s1.sub(256u64, 256u64), s1.sub(512u64, 256u64), s1.sub(768u64, 256u64), rhoPrime, 0u16, false)
+    dsaSampleEtax4(s1.sub(1024u64, 256u64), s1.sub(1280u64, 256u64), s1.sub(1536u64, 256u64), s2.sub(0u64, 256u64), rhoPrime, 4u16, false)
+    dsaSampleEtax4(s2.sub(256u64, 256u64), s2.sub(512u64, 256u64), s2.sub(768u64, 256u64), s2.sub(1024u64, 256u64), rhoPrime, 8u16, false)
+    dsaSampleEta2x2(s2.sub(1280u64, 256u64), s2.sub(1536u64, 256u64), rhoPrime, 12u16, 13u16)
+    dsaSampleEta2(s2.sub(1792u64, 256u64), rhoPrime, 14u16)
+  }
 
   for (i in 0u64 until 7u64) {
     dsaPackEta2(sk.sub(128u64 + 96u64 * i, 96u64), s1.sub(256u64 * i, 256u64))
@@ -1314,15 +1341,15 @@ fun mldsa87Keygen(
     dsaPackEta2(sk.sub(800u64 + 96u64 * i, 96u64), s2.sub(256u64 * i, 256u64))
   }
 
-  var t: Array<Secret<U32>, 1024> = [0u32; 1024]
+  var t: Array<Secret<U32>, DSA87_ROWS> = [0u32; DSA87_ROWS]
   var t1: Array<U32, 256> = [0u32; 256]
   var t0: Array<Secret<U32>, 256> = [0u32; 256]
-  val batchSize = if (PQ_WIDE_SIMD) { 4u64 } else { 3u64 }
-  val batches = if (PQ_WIDE_SIMD) { 2u64 } else { 3u64 }
+  val batchSize = if (PQ_WIDE_SIMD) { 8u64 } else { 3u64 }
+  val batches = if (PQ_WIDE_SIMD) { 1u64 } else { 3u64 }
   for (batch in 0u64 until batches) {
     val row = batchSize * batch
     if (PQ_WIDE_SIMD) {
-      dsaExpandMulFour(t, s1, rho, row)
+      dsaExpandMul8(t, s1, rho, 8u64, 7u64)
     } else if (batch < 2u64) {
       dsaExpandMulTriple(t.sub(0u64, 768u64), s1, rho, row.truncU8())
     } else {
@@ -1383,10 +1410,10 @@ private fun mldsa87SignCore(
 
   for (attempt in 0u64 until 9362u64) {
     val kappa = (7u64 * attempt).truncU16()
-    dsaExpandMaskx4(y.sub(0u64, 1024u64), rhoPP, kappa, true)
     if (PQ_WIDE_SIMD) {
-      dsaExpandMask19Tail(y.sub(1024u64, 768u64), rhoPP, kappa +% 4u16)
+      dsaExpandMaskx8(y, rhoPP, kappa, true)
     } else {
+      dsaExpandMaskx4(y.sub(0u64, 1024u64), rhoPP, kappa, true)
       dsaExpandMask19x2(y.sub(1024u64, 256u64), y.sub(1280u64, 256u64), rhoPP, kappa +% 4u16, kappa +% 5u16)
       dsaExpandMask19(y.sub(1536u64, 256u64), rhoPP, kappa +% 6u16)
     }
@@ -1620,18 +1647,18 @@ fun mldsa87VerifyMu(pk: &Array<U8, 2592>, mu: &Array<U8, 64>, sig: &Array<U8, 46
   for (i in 0u64 until 256u64) { cHat[i] = cPoly[i] }
   dsaNtt(cHat)
 
-  var az: Array<Secret<U32>, 1024> = [0u32; 1024]
+  var az: Array<Secret<U32>, DSA87_ROWS> = [0u32; DSA87_ROWS]
   var t1: Array<Secret<U32>, 256> = [0u32; 256]
   var ct1: Array<Secret<U32>, 256> = [0u32; 256]
   var w1: Array<U32, 256> = [0u32; 256]
   var w1Packed: Array<U8, 1024> = [0u8; 1024]
 
-  val batchSize = if (PQ_WIDE_SIMD) { 4u64 } else { 3u64 }
-  val batches = if (PQ_WIDE_SIMD) { 2u64 } else { 3u64 }
+  val batchSize = if (PQ_WIDE_SIMD) { 8u64 } else { 3u64 }
+  val batches = if (PQ_WIDE_SIMD) { 1u64 } else { 3u64 }
   for (batch in 0u64 until batches) {
     val row = batchSize * batch
     if (PQ_WIDE_SIMD) {
-      dsaExpandMulFour(az, z, rho, row)
+      dsaExpandMul8(az, z, rho, 8u64, 7u64)
     } else if (batch < 2u64) {
       dsaExpandMulTriple(az.sub(0u64, 768u64), z, rho, row.truncU8())
     } else {

@@ -19,7 +19,7 @@ package jpeg
 inline fun widenLo(x: Vec<U8, 16>): Vec<U16, 8> =
   Vec<U16, 8>.from(shuffle2(x, Vec<U8, 16>.splat(0u8), 0, 16, 1, 16, 2, 16, 3, 16, 4, 16, 5, 16, 6, 16, 7, 16))
 inline fun widenHi(x: Vec<U8, 16>): Vec<U16, 8> =
-  Vec<U16, 8>.from(shuffle2(x, Vec<U8, 16>.splat(0u8), 8, 16, 9, 16, 10, 16, 11, 16, 12, 16, 13, 16, 14, 16, 15, 16))
+  Vec<U16, 8>.from(shuffle2(x, Vec<U8, 16>.splat(0u8), 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31))
 // the low bytes of the lanes of lo, then of hi
 inline fun narrow(lo: Vec<U16, 8>, hi: Vec<U16, 8>): Vec<U8, 16> =
   shuffle2(Vec<U8, 16>.from(lo), Vec<U8, 16>.from(hi), 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
@@ -46,12 +46,10 @@ fun h2v1Fancy(ws: &mut Bytes, s: U64, d: U64, n: U64) {
     val cur = Vec<U8, 16>.loadLe(ws, s + i)
     val prev = Vec<U8, 16>.loadLe(ws, s + i - 1u64)
     val next = Vec<U8, 16>.loadLe(ws, s + i + 1u64)
-    val tl = widenLo(cur) *% three
-    val th = widenHi(cur) *% three
-    val ev = narrow((tl +% widenLo(prev) +% one) >> 2, (th +% widenHi(prev) +% one) >> 2)
-    val od = narrow((tl +% widenLo(next) +% two) >> 2, (th +% widenHi(next) +% two) >> 2)
-    zipLo(ev, od).storeLe(ws, d + 2u64 * i)
-    zipHi(ev, od).storeLe(ws, d + 2u64 * i + 16u64)
+    val tl = mulWideLo(cur, Vec<U8, 16>.splat(3u8))
+    val th = mulWideHi(cur, Vec<U8, 16>.splat(3u8))
+    weave((tl +% widenLo(prev) +% one) >> 2, (tl +% widenLo(next) +% two) >> 2).storeLe(ws, d + 2u64 * i)
+    weave((th +% widenHi(prev) +% one) >> 2, (th +% widenHi(next) +% two) >> 2).storeLe(ws, d + 2u64 * i + 16u64)
     i = i + 16u64
   }
   for (j in i until n) {
@@ -71,14 +69,18 @@ fun h1v2Fancy(ws: &mut Bytes, s0: U64, s1: U64, d: U64, n: U64, bias: U64) {
   while (i <= n && n - i >= 16u64 && s0 <= ws.len && n <= ws.len - s0 && s1 <= ws.len && n <= ws.len - s1 && d <= ws.len && n <= ws.len - d) decreases (n - i) {
     val a = Vec<U8, 16>.loadLe(ws, s0 + i)
     val b = Vec<U8, 16>.loadLe(ws, s1 + i)
-    narrow((widenLo(a) *% three +% widenLo(b) +% bv) >> 2, (widenHi(a) *% three +% widenHi(b) +% bv) >> 2).storeLe(ws, d + i)
+    narrow((colLo(a, b) +% bv) >> 2, (colHi(a, b) +% bv) >> 2).storeLe(ws, d + i)
     i = i + 16u64
   }
   for (j in i until n) { put8(ws, d +% j, (at8(ws, s0 +% j) *% 3u64 +% at8(ws, s1 +% j) +% (bias & 3u64)) >> 2) }
 }
 
-// the column sums 3 near + far of 8 samples
-inline fun colSum(a: Vec<U16, 8>, b: Vec<U16, 8>): Vec<U16, 8> = a *% Vec<U16, 8>.splat(3u16) +% b
+// the column sums 3 near + far of the low (high) 8 samples
+inline fun colLo(a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U16, 8> = mulWideLo(a, Vec<U8, 16>.splat(3u8)) +% widenLo(b)
+inline fun colHi(a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U16, 8> = mulWideHi(a, Vec<U8, 16>.splat(3u8)) +% widenHi(b)
+// two rows of 16-bit lanes whose results are bytes: the bytes of ev and od, alternating
+inline fun weave(ev: Vec<U16, 8>, od: Vec<U16, 8>): Vec<U8, 16> =
+  shuffle2(Vec<U8, 16>.from(ev), Vec<U8, 16>.from(od), 0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30)
 inline fun colSum1(ws: &Bytes, s0: U64, s1: U64, j: U64): U64 = at8(ws, s0 +% j) *% 3u64 +% at8(ws, s1 +% j)
 
 fun h2v2Fancy(ws: &mut Bytes, s0: U64, s1: U64, d: U64, n: U64) {
@@ -87,20 +89,28 @@ fun h2v2Fancy(ws: &mut Bytes, s0: U64, s1: U64, d: U64, n: U64) {
   val eight = Vec<U16, 8>.splat(8u16)
   val seven = Vec<U16, 8>.splat(7u16)
   var i = 0u64
-  while (i <= n && n - i >= 16u64 && s0 >= 1u64 && s0 <= ws.len && n < ws.len - s0 && s1 >= 1u64 && s1 <= ws.len && n < ws.len - s1 &&
-         d <= ws.len && 2u64 * n <= ws.len - d) decreases (n - i) {
-    val a = Vec<U8, 16>.loadLe(ws, s0 + i)
-    val b = Vec<U8, 16>.loadLe(ws, s1 + i)
-    val ap = Vec<U8, 16>.loadLe(ws, s0 + i - 1u64)
-    val bp = Vec<U8, 16>.loadLe(ws, s1 + i - 1u64)
-    val an = Vec<U8, 16>.loadLe(ws, s0 + i + 1u64)
-    val bn = Vec<U8, 16>.loadLe(ws, s1 + i + 1u64)
-    val tl = colSum(widenLo(a), widenLo(b)) *% three
-    val th = colSum(widenHi(a), widenHi(b)) *% three
-    val ev = narrow((tl +% colSum(widenLo(ap), widenLo(bp)) +% eight) >> 4, (th +% colSum(widenHi(ap), widenHi(bp)) +% eight) >> 4)
-    val od = narrow((tl +% colSum(widenLo(an), widenLo(bn)) +% seven) >> 4, (th +% colSum(widenHi(an), widenHi(bn)) +% seven) >> 4)
-    zipLo(ev, od).storeLe(ws, d + 2u64 * i)
-    zipHi(ev, od).storeLe(ws, d + 2u64 * i + 16u64)
+  // the sums before the current 16 (only its last lane is used) and of the current 16
+  var before = Vec<U16, 8>.splat(0u16)
+  var sl = Vec<U16, 8>.splat(0u16)
+  if (n >= 16u64 && s0 >= 1u64 && s0 <= ws.len && ws.len - s0 >= 16u64 && s1 >= 1u64 && s1 <= ws.len && ws.len - s1 >= 16u64) {
+    before = Vec<U16, 8>.splat((colSum1(ws, s0, s1, 0u64 -% 1u64) & 0xFFFFu64).truncU16())
+    sl = colLo(Vec<U8, 16>.loadLe(ws, s0), Vec<U8, 16>.loadLe(ws, s1))
+  }
+  // 32 bytes from the current position: a strip's rows have that room after them
+  while (i <= n && n - i >= 16u64 && s0 <= ws.len && n <= ws.len - s0 && ws.len - s0 - n >= 16u64 &&
+         s1 <= ws.len && n <= ws.len - s1 && ws.len - s1 - n >= 16u64 && d <= ws.len && 2u64 * n <= ws.len - d) decreases (n - i) {
+    val sh = colHi(Vec<U8, 16>.loadLe(ws, s0 + i), Vec<U8, 16>.loadLe(ws, s1 + i))
+    val nl = colLo(Vec<U8, 16>.loadLe(ws, s0 + i + 16u64), Vec<U8, 16>.loadLe(ws, s1 + i + 16u64))
+    val tl = sl *% three
+    val th = sh *% three
+    val pl = shuffle2(before, sl, 7, 8, 9, 10, 11, 12, 13, 14)
+    val ph = shuffle2(sl, sh, 7, 8, 9, 10, 11, 12, 13, 14)
+    val ql = shuffle2(sl, sh, 1, 2, 3, 4, 5, 6, 7, 8)
+    val qh = shuffle2(sh, nl, 1, 2, 3, 4, 5, 6, 7, 8)
+    weave((tl +% pl +% eight) >> 4, (tl +% ql +% seven) >> 4).storeLe(ws, d + 2u64 * i)
+    weave((th +% ph +% eight) >> 4, (th +% qh +% seven) >> 4).storeLe(ws, d + 2u64 * i + 16u64)
+    before = sh
+    sl = nl
     i = i + 16u64
   }
   for (j in i until n) {

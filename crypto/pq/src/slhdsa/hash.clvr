@@ -16,8 +16,8 @@ const SLH_FORS_PRF: U32 = 6
 const SLH_BATCH_INDEX: U8 = 0
 const SLH_BATCH_KEYPAIR: U8 = 1
 
-const SLH_EMPTY: Array<Secret<U8>, 0> = []
-const SLH_EMPTY_BATCH: Array<Secret<U8>, 128> = [0u8; 128]
+const SLH_EMPTY: Array<U8, 0> = []
+const SLH_EMPTY_BATCH: Array<U8, 128> = [0u8; 128]
 
 data SlhAddress(
   val layer: U32, val tree: U64, val kind: U32,

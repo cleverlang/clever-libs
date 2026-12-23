@@ -42,8 +42,9 @@ for (let d = 0; d < DICTS.length; d++) {
 }
 const alphabet = [...new Set([...words.keys()].join(""))].sort();
 for (const c of alphabet) if (c.charCodeAt(0) > 127) throw new Error("non-ASCII letter");
-if (alphabet.length > 63) throw new Error("alphabet over 6 bits");
-const label = new Map(alphabet.map((c, i) => [c, i + 1]));
+// labels: a..z are 1..26, the others follow in byte order
+const others = alphabet.filter((c) => c < "a" || c > "z");
+const label = new Map(alphabet.map((c) => [c, c >= "a" && c <= "z" ? c.charCodeAt(0) - 96 : 27 + others.indexOf(c)]));
 // trie: node = { kids: Map(label -> node), dict, rank }
 const mk = () => ({ kids: new Map(), dict: 0, rank: 0 });
 const trieRoot = mk();
@@ -61,19 +62,21 @@ for (let q = 0; q < order.length; q++) {
 }
 const N = order.length;
 if (N >= 1 << 18) throw new Error("over 2^18 nodes");
-const HDR = 512, wOff = HDR, rOff = wOff + 4 * (N + 1), total = rOff + 2 * N + ((2 * N) % 4 ? 2 : 0);
+const HDR = 640, wOff = HDR, lOff = wOff + 8 * (N + 1), total = (lOff + N + 3) & ~3;
 const blob = Buffer.alloc(total);
 blob.write("ZXCV", 0, "latin1");
-blob.writeUInt32LE(1, 4); blob.writeUInt32LE(N, 8); blob.writeUInt32LE(wOff, 12); blob.writeUInt32LE(rOff, 16);
+blob.writeUInt32LE(2, 4); blob.writeUInt32LE(N, 8); blob.writeUInt32LE(wOff, 12); blob.writeUInt32LE(lOff, 16);
 blob.writeUInt32LE(total, 20); blob.writeUInt32LE(maxLen, 24); blob.writeUInt32LE(words.size, 28);
 for (const [c, l] of label) blob[128 + c.charCodeAt(0)] = l;
 for (const [l, kid] of trieRoot.kids) blob.writeUInt32LE(order.indexOf(kid), 256 + 4 * l);
 for (let v = 0; v < N; v++) {
   const n = order[v];
-  blob.writeUInt32LE((n.first | (lab[v] << 18) | (n.dict << 24)) >>> 0, wOff + 4 * v);
-  blob.writeUInt16LE(n.rank, rOff + 2 * v);
+  let mask = 0n; // the letters with a child, and bit 26: another label with one
+  for (const l of n.kids.keys()) mask |= 1n << BigInt(Math.min(l, 27) - 1);
+  blob.writeBigUInt64LE(BigInt(n.first) | (BigInt(n.dict) << 18n) | (BigInt(n.rank) << 21n) | (mask << 36n), wOff + 8 * v);
+  blob[lOff + v] = lab[v];
 }
-blob.writeUInt32LE(N, wOff + 4 * N); // sentinel: the end of the last node's children
+blob.writeBigUInt64LE(BigInt(N), wOff + 8 * N); // sentinel: the end of the last node's children
 writeFileSync(join(distDir, "clever_passwd_dict.bin"), blob);
 // the same lists as text (one word a line in rank order, a blank line between lists): what a
 // page downloads; clever_passwd_dict_build turns it into the trie above, byte for byte
@@ -130,6 +133,19 @@ for (const g of GN) for (let c = 33; c <= 126; c++) {
 out += `\n// keyboard adjacency graphs (zxcvbn's adjacency_graphs)\n`;
 out += arr("ADJ", "U16", adj, 16);
 out += arr("ADJN", "U8", adjn, 32);
+// for keys a, b (33..126): the graphs (bit g) whose adjacency list of a holds b, shifted or not:
+// whether adjacent() finds a direction, as one load for all four graphs
+const adjg = [];
+for (let a = 0; a < 94; a++) for (let b = 33; b <= 126; b++) {
+  let m = 0;
+  for (let g = 0; g < 4; g++) for (let d = 0; d < 8; d++) {
+    const e = adj[(g * 94 + a) * 8 + d];
+    if (e && ((e & 255) === b || (g < 2 && e >> 8 === b))) m |= 1 << g;
+  }
+  adjg.push(m);
+}
+out += `\n// ADJG[(a - 33) * 94 + b - 33]: bit g set when key b is a neighbour of key a on graph g\n`;
+out += arr("ADJG", "U8", adjg, 47);
 
 // EFF lists: the words' letters concatenated, and offsets (n + 1 of them)
 const eff = (file) => readFileSync(join(root, "data", file), "latin1").trim().split("\n").map((l) => l.split("\t")[1].trim());

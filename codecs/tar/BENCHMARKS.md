@@ -2,6 +2,33 @@
 
 Paired, alternating, output-verified head-to-head benchmarks of **clever-tar** against **libarchive 3.8.11** and **Rust `tar` 0.4.46**, plus **WebAssembly direct vs LLVM SIMD128** under `node --no-maglev`.
 
+## Update 2026-12-23: Zen 5, with GNU tar and Blood
+
+AMD EPYC 9B45, one pinned core (`taskset -c 2`, shared machine), clang 23 `-O3 -march=native`, **best** of the rounds, two runs
+shown as a range. The tables further down are the older M5 medians of the code before this work.
+
+| Workload (us) | Clever scan | Clever stream | libarchive 3.8.11 | Rust `tar` 0.4.46 |
+|---|---:|---:|---:|---:|
+| `10k-small-files` | 624-754 | 596-745 | 2,506-3,668 | 3,552-4,493 |
+| `mixed-repo-tree` | 251-252 | 248-251 | 981-1,006 | 1,474-1,653 |
+| `large-blobs-64m` | 2.6-3.5 | 2.5-3.8 | 14.8-23.5 | 1,982-2,557 |
+| `write-5k-files` | 246-249 | - | 1,299-1,401 | 1,737-1,975 |
+
+Those scans include a byte-serial FNV-1a digest in every contender. Readers alone, no digest (`bench/rivals/`), ns per entry over
+three builds and runs:
+
+| Archive | Clever `next` (strict) | Blood 0.0.19 `raw` (no path checks) | Blood `standard` |
+|---|---:|---:|---:|
+| small | 18.5-27.2 | 50-66 | 102-104 |
+| mixed | 33.9-35.8 | 91-98 | 166-171 |
+
+Blood `standard` also tracks names across entries, which clever-tar does not, and Blood's reader copies its input through a carry
+buffer because it is a chunked stream reader; clever-tar reads one slice. Only reading was compared with Blood, not writing.
+
+Listing an archive as a process (start-up included; the names are identical): GNU tar 1.35 `tar -tf` 9.7-10.3 ms, clever 1.4-1.5 ms on
+small; 3.9-4.5 ms and 1.25-1.28 ms on mixed (`true` alone: 0.7-1.1 ms). **Peak RSS is worse**: 11.7 MB against 2.3 MB, because the
+driver maps the archive whole and GNU tar reads it in blocks.
+
 ## Environment & Fairness
 
 - **Hardware**: Apple Silicon (ARM64, macOS), single-threaded, run exclusively under the host lock (`tools/heavy.sh`).

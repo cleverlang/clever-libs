@@ -70,6 +70,10 @@ fun hpMask(ks: &Array<Secret<U64>, 416>, alg: U64, s0: U64, s1: U64): U64 {
 inline fun nonce0(iv0: Secret<U64>, pn: U64): Secret<U64> = iv0 ^ ((swap64(pn) & 0xFFFF_FFFFu64) << 32)
 inline fun nonce1(iv1: Secret<U64>, pn: U64): Secret<U64> = iv1 ^ (swap64(pn) >> 32)
 
+// Both words of the nonce. A function of its own, as are the ones below that take no buffer, to
+// keep the frames of protect and openAt small: the stack is erased after every packet.
+private fun nonceOf(iv0: Secret<U64>, iv1: Secret<U64>, pn: U64): (Secret<U64>, Secret<U64>) = (nonce0(iv0, pn), nonce1(iv1, pn))
+
 // ---- protect -------------------------------------------------------------------------------------
 
 // The four bytes b[i .. i + 4) as a little-endian word
@@ -90,8 +94,7 @@ fun protect(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, hdr: &Bytes
   if (out.len < total) { return E_SPACE }
   out.sub(0u64, h).copyFrom(hdr)
   var tag: Array<U8, 16> = [0u8; 16]
-  val n0 = nonce0(ks[384], pn)
-  val n1 = nonce1(ks[385], pn)
+  val (n0, n1) = nonceOf(ks[384], ks[385], pn)
   if (alg == ALG_AES) {
     gcmSeal(out.sub(h, p), tag, ks.sub(0u64, 22u64), ks.sub(352u64, 32u64), n0, n1, hdr, payload)
   } else {
@@ -113,22 +116,21 @@ fun protect(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, hdr: &Bytes
 
 // Removes header protection in place: pkt is one packet (a long header's Length says where it
 // ends), its packet number at pnOff. Returns the packet number's length n, or an error; then
-// pkt[0] and the n bytes are clear. `truncated` gets the packet number as sent.
-fun hpRemove(ks: &Array<Secret<U64>, 416>, alg: U64, pkt: &mut Bytes, pnOff: U64): (U64, U64) {
-  if (pkt.len > 65535u64 || pnOff < 1u64 || pnOff > pkt.len || pkt.len - pnOff < 20u64) { return (E_PACKET, 0u64) }
+// pkt[0] and the n bytes are clear. The other results: the packet number as sent, the mask.
+fun hpRemove(ks: &Array<Secret<U64>, 416>, alg: U64, pkt: &mut Bytes, pnOff: U64): (U64, U64, U64) {
+  if (pkt.len > 65535u64 || pnOff < 1u64 || pnOff > pkt.len || pkt.len - pnOff < 20u64) { return (E_PACKET, 0u64, 0u64) }
   val m = hpMask(ks, alg, pkt.loadLe64(pnOff + 4u64), pkt.loadLe64(pnOff + 12u64))
   val b0 = hpFirst(pkt[0].toU64(), m)
   val n = (b0 & 3u64) + 1u64
   val w = hpPn(pkt.loadLe32(pnOff).toU64(), m, n)
   pkt[0] = b0.truncU8()
   pkt.storeLe32(pnOff, w.truncU32())
-  (n, pnOfWord(w & (pnWin(n) -% 1u64), n))
+  (n, pnOfWord(w & (pnWin(n) -% 1u64), n), m)
 }
 
-// Puts header protection back (after a failed open): the sample is ciphertext, unchanged.
-fun hpRestore(ks: &Array<Secret<U64>, 416>, alg: U64, pkt: &mut Bytes, pnOff: U64, n: U64) {
-  if (pkt.len > 65535u64 || pnOff < 1u64 || pnOff > pkt.len || pkt.len - pnOff < 20u64) { return }
-  val m = hpMask(ks, alg, pkt.loadLe64(pnOff + 4u64), pkt.loadLe64(pnOff + 12u64))
+// Puts header protection back (after a failed open) with the mask hpRemove gave.
+fun hpRestore(pkt: &mut Bytes, pnOff: U64, n: U64, m: U64) {
+  if (pkt.len < 4u64 || pnOff > pkt.len - 4u64) { return }
   pkt[0] = hpFirst(pkt[0].toU64(), m).truncU8()
   pkt.storeLe32(pnOff, hpPn(pkt.loadLe32(pnOff).toU64(), m, n).truncU32())
 }
@@ -142,8 +144,7 @@ fun openAt(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, pkt: &Bytes,
   if (out.len < p) { return E_SPACE }
   var tag: Array<U8, 16> = [0u8; 16]
   tag.copyFrom(pkt.sub(h + p, 16u64))
-  val n0 = nonce0(ks[384], pn)
-  val n1 = nonce1(ks[385], pn)
+  val (n0, n1) = nonceOf(ks[384], ks[385], pn)
   val ok = if (alg == ALG_AES) {
     gcmOpen(out.sub(0u64, p), tag, ks.sub(0u64, 22u64), ks.sub(352u64, 32u64), n0, n1, pkt.sub(0u64, h), pkt.sub(h, p))
   } else {
@@ -160,24 +161,20 @@ fun unprotect(ks: &Array<Secret<U64>, 416>, alg: U64, out: &mut Bytes, pkt: &mut
   largest: U64, res: &mut Array<U64, 4>): U64 {
   if (alg != ALG_AES && alg != ALG_CHACHA) { return E_ARG }
   if (largest != NO_PN && largest > PN_MAX) { return E_ARG }
-  val (n, t) = hpRemove(ks, alg, pkt, pnOff)
+  val (n, t, m) = hpRemove(ks, alg, pkt, pnOff)
   if (isErr(n)) { return n }
   val pn = decodePn(largest, t, n)
   val h = pnOff +% n
-  val r = openAt(ks, alg, out, pkt, h, pn)
-  if (isErr(r)) {
-    hpRestore(ks, alg, pkt, pnOff, n)
-    return r
+  var r = openAt(ks, alg, out, pkt, h, pn)
+  if (!isErr(r)) {
+    val b0 = if (pkt.len > 0u64) { pkt[0].toU64() } else { 0u64 }
+    res[0] = pn
+    res[1] = n
+    res[2] = b0
+    res[3] = h
+    val reserved = if ((b0 & 0x80u64) != 0u64) { 0x0Cu64 } else { 0x18u64 }
+    if ((b0 & reserved) != 0u64) { r = E_PROTOCOL }
   }
-  val b0 = if (pkt.len > 0u64) { pkt[0].toU64() } else { 0u64 }
-  res[0] = pn
-  res[1] = n
-  res[2] = b0
-  res[3] = h
-  val reserved = if ((b0 & 0x80u64) != 0u64) { 0x0Cu64 } else { 0x18u64 }
-  if ((b0 & reserved) != 0u64) {
-    hpRestore(ks, alg, pkt, pnOff, n)
-    return E_PROTOCOL
-  }
+  if (isErr(r)) { hpRestore(pkt, pnOff, n, m) }
   r
 }

@@ -5,7 +5,46 @@ on `main` @ `702e16f`), single thread, in process. Every number below is verbati
 that run ([bench/results/bench-encode-hillclimb.log](bench/results/bench-encode-hillclimb.log));
 nothing is a best case picked from several runs.
 
-## Summary
+## Cycles and instructions, branch `perf/c2-lib-jpeg`
+
+`bench/ab.sh` (`bench/c/cyclebench.c`): retired instructions and cycles per pixel read in
+process, the minimum over 6 (M5) or 7 (Zen 5) rounds, the codecs alternating, outputs
+compared byte for byte with libjpeg-turbo 3.2.1's first. "Before" is `bad5ac5`. The M5 Max was
+heavily loaded (load average about 200), so its cycles carry several percent of noise in single rows;
+the instruction counts do not. The Zen 5 machine is a virtual machine without hardware counters: its
+ratios are pinned wall time, against the distribution's libjpeg-turbo 3.2.1 (AVX2), Clever's C
+built with `-O3 -march=native`. Ratios above 1: this branch is faster.
+
+| Geometric mean of 11 images | vs libjpeg-turbo | vs before | instructions vs before |
+|---|---:|---:|---:|
+| M5 Max decode | 1.240x | 1.273x | 1.226x |
+| M5 Max encode q85 | 1.161x | 1.065x | 1.112x |
+| Zen 5 decode | 1.090x | 1.065x | n/a |
+| Zen 5 encode q85 | **0.709x** | 1.071x | n/a |
+
+| Image | M5 decode insn/px: before, now, turbo | M5 decode vs turbo | M5 encode insn/px: before, now, turbo | M5 encode vs turbo | Zen 5 decode vs turbo | Zen 5 encode vs turbo |
+|---|---:|---:|---:|---:|---:|---:|
+| gray-2048-q85 | 18.72, 15.37, 17.76 | 1.661x | 17.35, 15.66, 21.01 | 1.608x | 1.152x | 0.999x |
+| photo-1080p-q50-420 | 19.02, 16.35, 15.09 | 1.070x | 20.66, 18.16, 21.18 | 1.143x | 1.013x | 0.637x |
+| photo-1080p-q75-422 | 25.52, 22.42, 21.83 | 1.043x | 28.16, 24.85, 29.06 | 1.133x | 1.017x | 0.658x |
+| photo-1080p-q85-420-prog | 72.65, 41.23, 49.97 | 1.213x | 25.10, 22.65, 24.87 | 1.027x | 0.994x | 0.683x |
+| photo-1080p-q85-420-rst | 28.03, 23.09, 23.41 | 1.240x | 25.14, 22.60, 24.85 | 1.083x | 1.096x | 0.678x |
+| photo-1080p-q85-420 | 28.02, 23.09, 21.59 | 1.067x | 25.11, 22.60, 24.85 | 0.951x | 1.041x | 0.678x |
+| photo-1080p-q95-444 | 62.04, 51.85, 54.74 | 1.385x | 40.84, 35.78, 42.22 | 1.240x | 1.200x | 0.670x |
+| photo-4k-q90-420 | 31.16, 25.32, 24.85 | 1.282x | 27.04, 24.57, 26.25 | 1.073x | 1.098x | 0.686x |
+| thumb-256-q85-420 | 32.61, 28.81, 25.96 | 0.995x | 27.56, 24.99, 27.69 | 1.503x | 0.982x | 0.636x |
+| ui-1080p-q85-420 | 41.87, 34.98, 36.81 | 1.259x | 36.95, 34.45, 33.87 | 1.130x | 1.208x | 0.789x |
+| ui-1080p-q90-444 | 49.31, 43.63, 48.86 | 1.612x | 52.83, 47.98, 51.32 | 1.034x | 1.220x | 0.747x |
+
+Losses: encoding on x86-64, on 10 of 11 images and by a wide margin (docs/DESIGN.md says why);
+the thumbnail decode (0.995x and 0.982x) and the synthetic progressive decode on Zen 5 (0.994x) are ties at best; one M5
+encode row (`photo-1080p-q85-420`, 0.951x) is below 1 here with 9% fewer instructions than
+libjpeg-turbo, and measured 1.126x and 1.159x in two earlier runs.
+
+The sections below are the last full `bench/run.sh` run, from before this branch; it needs a
+quiet machine to be repeated.
+
+## Summary (`feat/encode-hillclimb`)
 
 - **Encoding, against libjpeg-turbo 3.2.1 (NEON assembly, built `-O3 -mcpu=native`):**
   Clever is faster on **24 of 26 encodes** (`24W / 0T / 2L`), geometric mean **1.081x**,

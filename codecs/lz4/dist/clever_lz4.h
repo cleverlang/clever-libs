@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export clever_lz4_decompress_safe
@@ -99,3 +103,6 @@ uint64_t clever_lz4f_compress_ws(uint8_t *dst, uint64_t dst_len, const uint8_t *
  */
 uint32_t clever_lz4_xxh32(const uint8_t *src, uint64_t src_len, uint32_t seed);
 
+#ifdef __cplusplus
+}
+#endif

@@ -15,6 +15,9 @@ and the compaction tables of src/tables.clvr (written by --write, checked by --c
   COMPACT2[16 m ..]   for 8 two-byte slots: byte 2j of each, and byte 2j + 1 when bit j of m
                       is set, in order, then 0x80
   COMPACT32[16 m ..]  for 4 lanes of 32 bits: bytes 4j .. 4j + 3 when bit j of m (m < 16)
+  UTF8_PACK[16 m ..]  for 4 slots of 4 bytes, slot j a character of 1 + (m >> 2 j & 3) bytes, its
+                      last byte first: the characters' bytes in order, then 0x80
+  UTF8_LEN[m]         how many bytes those are
   POP8[m]             the number of set bits of m
 
     tools/gen_tables.py --check     exit 1 when anything differs (the gate runs this)
@@ -113,6 +116,15 @@ def compact32():
     return out
 
 
+def utf8_pack():
+    pack, lens = [], []
+    for m in range(256):
+        r = [4 * j + k for j in range(4) for k in range(m >> 2 * j & 3, -1, -1)]
+        lens.append(len(r))
+        pack += r + [0x80] * (16 - len(r))
+    return pack, lens
+
+
 def tables_clv():
     c8, c16, c2, pop = compact_tables()
 
@@ -125,6 +137,8 @@ def tables_clv():
             + "\n" + arr("COMPACT16", "U8", c16, "// row m: bytes 2j, 2j + 1 of the 16-bit lanes j < 8 with bit j of m set, then 0x80")
             + "\n" + arr("COMPACT2", "U8", c2, "// row m: byte 2j of each of 8 two-byte slots, and byte 2j + 1 when bit j of m is set, then 0x80")
             + "\n" + arr("COMPACT32", "U8", compact32(), "// row m (m < 16): bytes 4j .. 4j + 3 of the 32-bit lanes j < 4 with bit j of m set, then 0x80")
+            + "\n" + arr("UTF8_PACK", "U8", utf8_pack()[0], "// row m: of slot j < 4 the bytes 4j + k .. 4j, k = m >> 2j & 3, then 0x80")
+            + "\n" + arr("UTF8_LEN", "U8", utf8_pack()[1], "// row m: the bytes row m of UTF8_PACK picks")
             + "\n" + arr("POP8", "U8", pop, "// the number of set bits of m"))
 
 

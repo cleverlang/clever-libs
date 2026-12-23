@@ -3,10 +3,15 @@ package quic
 // Packet protection keys (RFC 9001 section 5): the Initial secrets, the key, IV and header
 // protection key of a traffic secret, key updates.
 
-// RFC 9001 section 5.2: initial_salt of version 1
-private const SALT_V1: Array<U8, 20> = [
-  0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
-  0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a
+// RFC 9001 section 5.2: initial_salt of version 1, 0x38762cf7f55934b34d179ae6a4c80cadccbb7f0a, as
+// an HMAC-SHA256 key with both pads absorbed (hmacKey of it: the SHA-256 states after one block)
+private const SALT_INNER: Array<U32, 8> = [
+  0x2d5eed97, 0x70d71abf, 0x4c9b8799, 0xc4eb86b0,
+  0xe9b16e41, 0xd04322f6, 0xf73a0cb2, 0x9e23a203
+]
+private const SALT_OUTER: Array<U32, 8> = [
+  0x0d3d813d, 0xcffa6f1f, 0x7dbcb03e, 0x923042dc,
+  0xd15a45f6, 0x55ab0325, 0xf3c23aab, 0x37426939
 ]
 private const L_CLIENT: Array<U8, 9> = [99u8, 108u8, 105u8, 101u8, 110u8, 116u8, 32u8, 105u8, 110u8]   // "client in"
 private const L_SERVER: Array<U8, 9> = [115u8, 101u8, 114u8, 118u8, 101u8, 114u8, 32u8, 105u8, 110u8]   // "server in"
@@ -19,7 +24,13 @@ private const L_KU: Array<U8, 7> = [113u8, 117u8, 105u8, 99u8, 32u8, 107u8, 117u
 // connection ID (at most 20 bytes: false otherwise)
 fun initialSecrets(client: &mut Array<Secret<U8>, 32>, server: &mut Array<Secret<U8>, 32>, dcid: &Bytes): Bool {
   if (dcid.len > 20u64) { return false }
-  val salt = hmacKey(SALT_V1)
+  var inner: Array<Secret<U32>, 8> = [0u32; 8]
+  var outer: Array<Secret<U32>, 8> = [0u32; 8]
+  for (j in 0u64 until 8u64) {
+    inner[j] = SALT_INNER[j]
+    outer[j] = SALT_OUTER[j]
+  }
+  val salt = HmacKey(inner, outer)
   var blk: Array<Secret<U8>, 64> = [0u8; 64]
   for (j in 0u64 until dcid.len) { if (j < 64u64) { blk[j] = dcid[j] } }
   val prk = hmacShort(salt, blk, dcid.len)
@@ -34,17 +45,27 @@ fun initialSecrets(client: &mut Array<Secret<U8>, 32>, server: &mut Array<Secret
 // the packet key and IV of a secret; the header protection key too unless `update`
 fun keysInstall(ks: &mut Array<Secret<U64>, 416>, alg: U64, secret: &Array<Secret<U8>, 32>, update: Bool): Bool {
   if (alg != ALG_AES && alg != ALG_CHACHA) { return false }
-  val k = hmacKey(secret)
-  val keyLen = if (alg == ALG_AES) { 16u64 } else { 32u64 }
   var key: Array<Secret<U8>, 32> = [0u8; 32]
   var iv: Array<Secret<U8>, 32> = [0u8; 32]
   var hp: Array<Secret<U8>, 32> = [0u8; 32]
+  keysDerive(key, iv, hp, secret, if (alg == ALG_AES) { 16u64 } else { 32u64 }, update)
+  for (j in 0u64 until 4u64) { ks[394u64 + j] = secret.loadLe64(8u64 * j) }
+  keysStore(ks, alg, key, iv, hp, update)
+  true
+}
+
+private fun keysDerive(key: &mut Array<Secret<U8>, 32>, iv: &mut Array<Secret<U8>, 32>, hp: &mut Array<Secret<U8>, 32>,
+  secret: &Array<Secret<U8>, 32>, keyLen: U64, update: Bool) {
+  val k = hmacKey(secret)
   expandLabel(key, k, L_KEY, keyLen)
   expandLabel(iv, k, L_IV, 12u64)
   if (!update) { expandLabel(hp, k, L_HP, keyLen) }
+}
+
+private fun keysStore(ks: &mut Array<Secret<U64>, 416>, alg: U64, key: &Array<Secret<U8>, 32>, iv: &Array<Secret<U8>, 32>,
+  hp: &Array<Secret<U8>, 32>, update: Bool) {
   ks[384] = iv.loadLe64(0u64)
   ks[385] = iv.loadLe64(8u64) & 0xFFFF_FFFFu64
-  for (j in 0u64 until 4u64) { ks[394u64 + j] = secret.loadLe64(8u64 * j) }
   if (alg == ALG_AES) {
     var a: Array<Secret<U32>, 4> = [0u32; 4]
     var b: Array<Secret<U32>, 4> = [0u32; 4]
@@ -62,7 +83,6 @@ fun keysInstall(ks: &mut Array<Secret<U64>, 416>, alg: U64, secret: &Array<Secre
       if (!update) { ks[390u64 + j] = hp.loadLe64(8u64 * j) }
     }
   }
-  true
 }
 
 // The next generation (RFC 9001 section 6.1): secret' = Expand-Label(secret, "quic ku"), its

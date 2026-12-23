@@ -102,16 +102,24 @@ fun enumerateSubs(ws: &mut Bytes, n: U64) {
   }
 }
 
-// l33t_match
+// l33t_match. The tables are only needed when the lists can match somewhere or there are user
+// inputs.
 fun l33tPass(ws: &mut Bytes, d: &Bytes, n: U64) {
+  setHdr(ws, H_NSUB, 0u64)
+  val starts = l33tStarts(ws, d, n)
+  val users = hdr(ws, H_NU) != 0u64
+  if (starts == 0u64 && !users) { return }
   enumerateSubs(ws, n)
   val nsub = hdr(ws, H_NSUB)
   for (s in 0u64 until nsub) {
     if (s >= MAXSUB) { break }
     val lo = g64(ws, W_SUB +% 16u64 *% s)
     val hi = g64(ws, W_SUB +% 16u64 *% s +% 8u64)
-    trieMatch(ws, d, n, 2u64, s, lo, hi)
-    userMatch(ws, n, 2u64, s, lo, hi)
+    if (starts != 0u64) {
+      l33tLabels(ws, d, n, lo, hi)
+      trieMatchL33t(ws, d, n, starts, s, lo, hi)
+    }
+    if (users) { userMatch(ws, n, 2u64, s, lo, hi) }
   }
 }
 
