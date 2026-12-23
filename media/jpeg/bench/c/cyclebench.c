@@ -1,4 +1,5 @@
-// cyclebench: retired instructions and cycles per call (macOS proc_pid_rusage), in process:
+// cyclebench: retired instructions and cycles per call (macOS proc_pid_rusage, Linux
+// perf_event_open, or nanoseconds in both columns where there is no PMU), in process:
 // a base build of Clever (exports renamed base_*), the current build, and libjpeg-turbo.
 // Counters, unlike wall time, are usable on a busy machine: the MINIMUM over the rounds is
 // reported, and the three codecs alternate within a round. Outputs are compared first.
@@ -13,8 +14,14 @@
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
 #include <libproc.h>
 #include <sys/resource.h>
+#else
+#include <linux/perf_event.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#endif
 #include <jpeglib.h>
 #include "clever_jpeg.h"
 uint64_t base_jpeg_decode(uint8_t *, uint64_t, const uint8_t *, uint64_t, uint32_t, uint8_t *, uint64_t);
@@ -23,7 +30,23 @@ uint64_t base_jpeg_decode_ws_size(const uint8_t *, uint64_t);
 uint64_t base_jpeg_encode_ws_size(uint32_t, uint32_t, uint32_t, uint32_t);
 
 typedef struct { double ins, cyc; } cnt;
+#ifdef __APPLE__
 static cnt counters(void) { struct rusage_info_v4 r; proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&r); return (cnt){ r.ri_instructions, r.ri_cycles }; }
+#else
+static int perf_open(uint64_t cfg) {
+  struct perf_event_attr a; memset(&a, 0, sizeof a);
+  a.type = PERF_TYPE_HARDWARE; a.size = sizeof a; a.config = cfg; a.exclude_kernel = 1; a.exclude_hv = 1;
+  int fd = syscall(SYS_perf_event_open, &a, 0, -1, -1, 0); return fd < 0 ? -2 : fd;
+}
+static cnt counters(void) {
+  static int fi = -1, fc = -1; uint64_t i = 0, c = 0;
+  if (fi < 0) { fi = perf_open(PERF_COUNT_HW_INSTRUCTIONS); fc = perf_open(PERF_COUNT_HW_CPU_CYCLES); }
+  if (fi == -2 || fc == -2) { // no PMU (a virtual machine): nanoseconds in place of cycles
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (cnt){ t.tv_sec * 1e9 + t.tv_nsec, t.tv_sec * 1e9 + t.tv_nsec };
+  }
+  if (read(fi, &i, 8) != 8 || read(fc, &c, 8) != 8) exit(3); return (cnt){ i, c };
+}
+#endif
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec * 1e-6; }
 
 static size_t turbo_dec(const uint8_t *src, size_t n, uint8_t *dst, int gray) {
