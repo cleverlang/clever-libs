@@ -6,7 +6,7 @@ Branch `perf/c2-lib-libp2p`, baseline `bad5ac5`. Clever 0.4.2, Homebrew clang 23
 **How to read the numbers.** The Mac was shared with 30+ agents (load average 100-350), so the
 score is retired user instructions from `/usr/bin/time -l` for one process per row at
 `--rounds 3`, setup included. `min_ns` is the best round seen and is noisy: compare it only
-loosely. Rust was not rerun in this sprint, so no new Rust ratios are claimed.
+loosely. Rust ratios are in the last section.
 
 ## Baseline (`bad5ac5`)
 
@@ -135,3 +135,31 @@ strict `--require-noabort` C and Wasm builds of `src/api.clvr`.
 Live interop with rust-libp2p 0.57.1 over TCP (Noise, Yamux, identify, ping, GossipSub, Kademlia),
 Clever side under ASan+UBSan: Clever client to Rust server and Rust client to Clever server both
 passed, 3 of 3 runs each.
+
+## Against rust-libp2p 0.57.1
+
+Same harness rows, locked release profile (fat LTO, default target CPU). Two passes, one with
+Clever first and one with Rust first. ns/op are the best round over both passes. The ratio is the
+*lower* of the two passes' best-round ratios. Load average was 55-80, which inflates both sides, so
+treat the ratios as approximate; TCP varied most (3.4x to 6.2x).
+
+| Row | Clever ns | Rust ns | Rust / Clever, at least |
+|---|---:|---:|---:|
+| gossipsub_10k_fanout | 181.3 | 5,050.9 | 27.8x |
+| gossipsub_peer_score | 10.0 | 89.6 | 8.3x |
+| gossipsub_rpc_codec | 175.8 | 1,120.1 | 6.3x |
+| kad_rt_closest20 | 166.0 | 6,563.3 | 31.9x |
+| kad_rt_insert_256 | 54.6 | 718.3 | 12.3x |
+| kad_wire_codec | 411.8 | 2,797.0 | 6.8x |
+| multiaddr_codec | 185.7 | 1,264.6 | 6.6x |
+| noise_aead_16k | 20,836.6 | 77,405.6 | 3.5x |
+| noise_aead_1k | 2,068.4 | 5,400.2 | 2.6x |
+| noise_aead_64 | 449.3 | 599.7 | 1.3x |
+| noise_handshake | 332,160.0 | 512,052.1 | 1.5x |
+| peerid_ed25519 | 103.7 | 2,318.1 | 22.4x |
+| yamux_duplex_tcp_1k | 1,445.3 | 6,578.3 | 3.4x |
+
+BENCHMARKS.md lists the workload differences that apply. In particular the GossipSub publish and
+Kademlia routing rows compare fixed caller-owned tables with general-purpose Rust structures.
+go-libp2p was not measured. gossipsub_heartbeat and yamux_64_streams_1k have no Rust row here, and
+the in-memory yamux_mux_demux_1k row is left out because the two sides do different work.
