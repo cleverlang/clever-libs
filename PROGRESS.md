@@ -37,3 +37,35 @@ loosely. Rust was not rerun in this sprint, so no new Rust ratios are claimed.
   closest20 2,128 -> 705 ns, gossipsub_engine 298.0M -> 202.3M (-32%, via the shared compare).
 - Gate: 178/178 unit under ASan+UBSan, Yamux TCP and QUIC UDP live tests, 5/5 + 39/39 laws,
   `clever secrets` with the one expected declassification.
+
+### 2. Indexed GossipSub seen ring, live-peer iteration (`db36ce2`)
+
+- Message IDs are chained by first byte through spare fields of the seen ring, so a lookup no
+  longer scans 256 entries. Struct layout is unchanged.
+- Publish, forward, IDONTWANT and heartbeat walk the set bits of peer masks. Score multiplies
+  return early on zero.
+- gossipsub_engine 202.3M -> 94.9M; publish 204 ns, score 13.8 ns, heartbeat 520 ns.
+
+### 3. Short-field paths in the protobuf codecs (`734dc83`)
+
+- Fields with a one-byte tag and length take two fixed-width moves to write and one load to read.
+  All other input, errors included, uses the general code.
+- kad_wire_codec 388.4M -> 294.3M (520 ns), gossipsub_rpc_codec 146.5M -> 118.7M (193 ns).
+
+### 4. Table-driven Base58 for 38-byte peer IDs (`a5e6d83`)
+
+- One table product and one carry pass for the Ed25519 peer ID size (38 bytes, 52 characters).
+  Column sums peak at 0.677 * 2^64 (encode) and 0.481 * 2^64 (decode).
+- peerid_ed25519 191.2M -> 122.0M (135 ns), multiaddr_codec 313.0M -> 246.4M.
+
+### 5. In-place Yamux and Noise state (`9ab01d0`)
+
+- `yamuxRecvFrame` no longer copies the stream tables, and commits only after every check passes.
+  Noise transport updates its nonce in place.
+- yamux_mux_demux_1k 19.2M -> 14.9M, 74.2 -> 27.3 ns.
+- Not measured: the noise_aead rows and yamux_duplex_tcp_1k have not been rerun since this change.
+
+Gate for 2-5, run once on the combined tree at `9ab01d0` (the three commits before it were not
+tested separately): 184/184 unit checks under ASan+UBSan, Yamux TCP and QUIC UDP live tests,
+5/5 + 39/39 laws, `clever secrets` with the one expected declassification. The strict
+`--require-noabort` C/Wasm builds and live Rust interop were not run.
