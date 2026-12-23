@@ -57,6 +57,15 @@ fun uvarintLen(v: U64): U64 =
 
 // Encode `v <= UVARINT_MAX` at `dst[off..]`. Returns `off + written`, or `lpErr`.
 fun uvarintEncode(dst: &mut Bytes, off: U64, v: U64): U64 {
+  if (v < 0x80u64 && off < dst.len) {
+    dst[off] = v.truncU8()
+    return off + 1u64
+  }
+  if (v < 0x4000u64 && v >= 0x80u64 && off < dst.len && dst.len - off >= 2u64) {
+    dst[off] = ((v & 0x7Fu64) | 0x80u64).truncU8()
+    dst[off + 1u64] = (v >> 7).truncU8()
+    return off + 2u64
+  }
   if (v > UVARINT_MAX) { return lpErr(LP_E_OVERLONG, off) }
   val need = uvarintLen(v)
   if (off > dst.len || need > dst.len - off) { return lpErr(LP_E_SPACE, off) }
@@ -81,6 +90,8 @@ fun uvarintEncode(dst: &mut Bytes, off: U64, v: U64): U64 {
 //   - non-minimal encodings with trailing zero byte when len > 1 (LP_E_OVERLONG)
 fun uvarintDecode(src: &Bytes, off: U64): (U64, U64) {
   if (off >= src.len) { return (lpErr(LP_E_AGAIN, off), off) }
+  val first = src[off].toU64()
+  if (first < 0x80u64) { return (first, off + 1u64) }
   var acc = 0u64
   for (i in 0u64 until 9u64) {
     if (off > src.len || i >= src.len - off) { return (lpErr(LP_E_AGAIN, off), off) }

@@ -121,6 +121,24 @@ fun pbPutBytesBack(dst: &mut Bytes, o: U64, src: &Bytes, off: U64, len: U64): U6
   start
 }
 
+// The word rdVar needs at `q`, just past a tag of `tl` bytes whose word was `w`. rdVar looks at
+// its low two bytes only and reloads for a longer varint, so a one-byte tag needs no new load.
+inline fun pbAfterTag(src: &Bytes, q: U64, w: U64, tl: U64): U64 =
+  if (tl == 1u64) { w >> 8 } else { ld64(src, q) }
+
+// Write a tag and the varint after it (a value or a payload length), ending at `o`. Two bytes
+// in nearly every message; everything else, errors included, takes the general writers.
+inline fun pbPutTagVarBack(dst: &mut Bytes, o: U64, field: U64, wt: U64, v: U64): U64 {
+  if (v < 128u64 && field >= 1u64 && field < 16u64 && wt < 8u64 && dst.len <= MAX_LEN &&
+      o <= dst.len && o >= 2u64) {
+    dst[o - 1u64] = v.truncU8()
+    dst[o - 2u64] = ((field << 3) | wt).truncU8()
+    return o - 2u64
+  }
+  val q = pbPutVarBack(dst, o, v)
+  pbPutTagBack(dst, q, field, wt)
+}
+
 // Copy 8..64 bytes with overlapping fixed-width moves. Requires d.len == s.len.
 private inline fun pbCopyShort(d: &mut Bytes, s: &Bytes) {
   val n = d.len

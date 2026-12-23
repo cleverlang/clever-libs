@@ -891,6 +891,111 @@ private fun testGossipSubV12AndScoring(out: &mut Out, fails: &mut U64, passed: &
   check(out, fails, passed, isError(gsDecodeRpcFramed(bombRpc, GS_MAX_RPC_BYTES, decRpc)), b"gs >1MiB RPC frame bomb reject")
 }
 
+// Segments of every length at every alignment, last or followed by more, including bytes next to
+// '/' and bytes with the top bit set. A failed parse or decode must leave `out` as it was.
+private fun testMultiaddrSegments(out: &mut Out, fails: &mut U64, passed: &mut U64) {
+  var ok = true
+  var ma = multiaddrEmpty()
+  var back = multiaddrEmpty()
+  var bin = Bytes.zeros(512u64)
+  for (pre in 0u64 until 9u64) {
+    for (len in 1u64 until 64u64) {
+      for (tail in 0u64 until 2u64) {
+        var t = Bytes()
+        t.append(b"/dns/")
+        for (i in 0u64 until pre + 1u64) { t.push(97u8) }
+        t.append(b"/dns4/")
+        for (i in 0u64 until len) { t.push(if (i % 3u64 == 0u64) { 46u8 } else if (i % 3u64 == 1u64) { 48u8 } else { 46u8 }) }
+        if (len >= 2u64) { t[t.len - 2u64] = 0xC3u8; t[t.len - 1u64] = 0xAFu8 }
+        if (tail == 1u64) { t.append(b"/tcp/80") }
+        if (multiaddrParseText(t, ma) != LP_OK) { ok = false }
+        if (ma.compCount != 2u64 + tail || ma.compValLen[0] != pre + 1u64 || ma.compValLen[1] != len) { ok = false }
+        val n = multiaddrEncodeBin(ma, bin, 0u64)
+        if (lpIsErr(n) || multiaddrDecodeBin(bin.sub(0u64, n), back) != LP_OK) { ok = false }
+        for (i in 0u64 until 512u64) { if (back.bin[i] != ma.bin[i] || (i >= n && back.bin[i] != 0u8)) { ok = false } }
+        if (back.binLen != n || back.compCount != ma.compCount || back.compValOff[1] != ma.compValOff[1]) { ok = false }
+      }
+    }
+  }
+  check(out, fails, passed, ok, b"multiaddr segments exact at every length and alignment")
+  val n0 = back.binLen
+  val c0 = back.compCount
+  val b0 = back.bin[3]
+  ok = lpIsErr(multiaddrParseText(b"/ip4/1.2.3.4/tcp/99999", back)) &&
+    lpIsErr(multiaddrDecodeBin(b"\x04\x01\x02\x03\x04\x06\x01", back))
+  check(out, fails, passed, ok && back.binLen == n0 && back.compCount == c0 && back.bin[3] == b0,
+    b"multiaddr errors leave the output unchanged")
+}
+
+// scoreMul against long division of the split product, across both paths and their boundary.
+private fun refScoreMul(a: I64, b: I64): I64 {
+  val lim = 1_000_000_000_000i64
+  val ca = if (a > lim) { lim } else if (a < 0i64 -% lim) { 0i64 -% lim } else { a }
+  val cb = if (b > lim) { lim } else if (b < 0i64 -% lim) { 0i64 -% lim } else { b }
+  val ua = if (ca < 0i64) { (0i64 -% ca).truncU64() } else { ca.truncU64() }
+  val ub = if (cb < 0i64) { (0i64 -% cb).truncU64() } else { cb.truncU64() }
+  // Add ua * bit once per set bit of ub, keeping quotient and remainder by 10^6.
+  var q = 0u64
+  var r = 0u64
+  for (k in 0u64 until 40u64) {
+    q = q *% 2u64
+    r = r *% 2u64
+    if (((ub >> (39u64 - k)) & 1u64) != 0u64) { q = q +% ua / 1_000_000u64; r = r +% ua % 1_000_000u64 }
+    q = q +% r / 1_000_000u64
+    r = r % 1_000_000u64
+  }
+  val m = if (q > 1_000_000_000_000u64) { 1_000_000_000_000u64 } else { q }
+  if ((ca < 0i64) != (cb < 0i64)) { 0i64 -% m.truncI64() } else { m.truncI64() }
+}
+
+private fun testScoreMulDifferential(out: &mut Out, fails: &mut U64, passed: &mut U64) {
+  val edge: Array<U64, 12> = [0u64, 1u64, 999_999u64, 1_000_000u64, 1_000_001u64, 0xFFFF_FFFFu64, 0x1_0000_0000u64,
+    0x1_0000_0001u64, 999_999_999_999u64, 1_000_000_000_000u64, 1_000_000_000_001u64, 0x7FFF_FFFF_FFFF_FFFFu64]
+  var ok = true
+  for (i in 0u64 until 12u64) {
+    for (j in 0u64 until 12u64) {
+      val a = edge[i].truncI64()
+      val b = edge[j].truncI64()
+      if (scoreMul(a, b) != refScoreMul(a, b) || scoreMul(0i64 -% a, b) != refScoreMul(0i64 -% a, b) ||
+          scoreMul(0i64 -% a, 0i64 -% b) != refScoreMul(0i64 -% a, 0i64 -% b)) { ok = false }
+    }
+  }
+  var x = 0x9E37_79B9_7F4A_7C15u64
+  for (n in 0u64 until 20000u64) {
+    x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17)
+    val a = (x >> (20u64 + n % 40u64)).truncI64()
+    x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17)
+    val b = (x >> (20u64 + (n / 40u64) % 40u64)).truncI64()
+    val sa = if ((x & 1u64) == 0u64) { a } else { 0i64 -% a }
+    if (scoreMul(sa, b) != refScoreMul(sa, b)) { ok = false }
+  }
+  check(out, fails, passed, ok, b"scoreMul equals the exact clamped product on both paths")
+}
+
+// Encode the same message into buffers of every nearby size: the backward writer then shifts by
+// every distance, overlapping or not, and a short buffer must fail.
+private fun testEncodeShift(out: &mut Out, fails: &mut U64, passed: &mut U64) {
+  var ok = true
+  for (len in 0u64 until 300u64) {
+    var arena = Bytes()
+    for (i in 0u64 until len) { arena.push((i *% 37u64 +% len).truncU8()) }
+    var msg = kadMessageNew()
+    msg.msgType = KAD_GET_VALUE
+    msg.present = KAD_MSG_HAS_KEY
+    msg.key = spanPack(0u64, len)
+    val hdr = if (len < 128u64) { 4u64 } else { 5u64 }
+    for (extra in 0u64 until 71u64) {
+      var dst = Bytes.zeros(len + hdr + extra)
+      if (kadEncode(dst, arena, msg) != len + hdr) { ok = false }
+      if (dst[0] != 8u8 || dst[1] != 1u8 || dst[2] != 18u8 || dst[3] != (if (len < 128u64) { len } else { (len & 127u64) | 128u64 }).truncU8()) { ok = false }
+      for (i in 0u64 until len) { if (dst[hdr + i] != arena[i]) { ok = false } }
+    }
+    var small = Bytes.zeros(len + hdr - 1u64)
+    if (!isError(kadEncode(small, arena, msg))) { ok = false }
+  }
+  check(out, fails, passed, ok, b"protobuf encode is identical at every shift distance and rejects short output")
+}
+
 private fun yamuxSame(a: &YamuxSession, b: &YamuxSession): Bool {
   var same = a.activeStreams == b.activeStreams && a.nextStreamId == b.nextStreamId &&
     a.goAwaySent == b.goAwaySent && a.goAwayRecvd == b.goAwayRecvd
@@ -1064,38 +1169,62 @@ private fun testKadDifferential(out: &mut Out, fails: &mut U64, passed: &mut U64
   }
   check(out, fails, passed, ok, b"kad word compare matches the bytewise model")
 
-  // Closest-K against repeated minimum selection, with dead, free, tied and equal keys.
-  var entries: Array<KadPeerEntry, 96> = [kadPeerEntryZero(); 96]
+  // CPL at every length against its definition.
+  var cplOk = true
+  for (n in 0u64 until 256u64) {
+    b = a
+    b[n / 8u64] = b[n / 8u64] ^ (0x80u8 >> (n % 8u64).truncU8())
+    if (n < 248u64) { b[31] = b[31] ^ 0x55u8 }
+    if (kadCpl(a, b) != n || kadCpl(b, a) != n) { cplOk = false }
+  }
+  check(out, fails, passed, cplOk && kadCpl(a, a) == 256u64, b"kad CPL exact at every length")
+
+  // Closest-K against repeated minimum selection over a table under churn: dead peers, removals,
+  // slot reuse, targets at every prefix length from the local key, and shared 64-bit prefixes.
+  var entries: Array<KadPeerEntry, 160> = [kadPeerEntryZero(); 160]
   var tbl = kadTableNew()
   kadTableInit(tbl, entries, b"local")
   var same = true
-  for (round in 0u64 until 64u64) {
+  var peer = Bytes.zeros(8u64)
+  for (round in 0u64 until 400u64) {
+    if (round == 200u64) { kadTableInit(tbl, entries, b"local-2") }
+    // The lowest free slot must be the one an insertion takes.
+    var free = 160u64
+    for (i in 0u64 until 160u64) { if (free == 160u64 && entries[i].used == 0u8) { free = i } }
+    peer.storeLe64(0u64, round * 7919u64)
+    val (st, slot) = kadTableUpsert(tbl, entries, peer, round)
+    if (st == KAD_UPSERT_INSERTED && slot != free) { same = false }
+    if (round % 3u64 == 1u64) { kadTableRemove(tbl, entries, (round * 31u64) % 160u64) }
+    if (round % 5u64 == 0u64) { kadTableMarkDead(entries, (round * 17u64) % 160u64) }
+    if (round % 4u64 == 0u64) {
+      // Give two peers of one bucket the same leading 64 bits.
+      val p = (round * 13u64) % 160u64
+      for (q in 0u64 until 160u64) {
+        if (q != p && entries[p].used != 0u8 && entries[q].used != 0u8 && entries[p].bucket == entries[q].bucket &&
+            entries[p].bucket < 64u8) {
+          for (k in 0u64 until 8u64) { entries[q].keyHash[k] = entries[p].keyHash[k] }
+        }
+      }
+    }
     var inp = Bytes.zeros(8u64)
     inp.storeLe64(0u64, 77_000u64 + round)
     kadKeyHash(t, inp)
-    for (i in 0u64 until 96u64) {
-      inp.storeLe64(0u64, round * 100u64 + i)
-      kadKeyHash(a, inp)
-      // Rounds 1 mod 3 share the leading 8 bytes; rounds 2 mod 3 also repeat whole keys.
-      if (round % 3u64 != 0u64) { for (k in 0u64 until 8u64) { a[k] = 7u8 } }
-      if (round % 3u64 == 2u64) { for (k in 8u64 until 32u64) { a[k] = (i % 7u64).truncU8() } }
-      entries[i].keyHash = a
-      entries[i].used = if (round < 8u64 && i >= round * 3u64) { 0u8 } else { 1u8 }
-      entries[i].alive = if ((i + round) % 5u64 == 0u64) { 0u8 } else { 1u8 }
-    }
+    val share = round % 12u64
+    if (share < 10u64) { t[0] = (tbl.localKey[0] & (0xFFu64 << (8u64 - (if (share > 8u64) { 8u64 } else { share }))).truncU8()) | (t[0] >> (if (share > 7u64) { 7u8 } else { share.truncU8() })) }
+    if (share == 10u64) { t = tbl.localKey }
     var got: Array<U16, 20> = [0u16; 20]
     val cnt = kadTableClosestK(tbl, entries, t, got)
-    var taken: Array<Bool, 96> = [false; 96]
+    var taken: Array<Bool, 160> = [false; 160]
     var want = 0u64
     for (r in 0u64 until 20u64) {
-      var best = 96u64
-      for (i in 0u64 until 96u64) {
+      var best = 160u64
+      for (i in 0u64 until 160u64) {
         if (!taken[i] && entries[i].used != 0u8 && entries[i].alive != 0u8) {
-          if (best >= 96u64) { best = i }
+          if (best >= 160u64) { best = i }
           else if (refXorLess(t, entries[i].keyHash, entries[best].keyHash) < 0i32) { best = i }
         }
       }
-      if (best < 96u64) {
+      if (best < 160u64) {
         taken[best] = true
         want = want + 1u64
         if (got[r].toU64() != best) { same = false }
@@ -1103,7 +1232,47 @@ private fun testKadDifferential(out: &mut Out, fails: &mut U64, passed: &mut U64
     }
     if (cnt != want) { same = false }
   }
-  check(out, fails, passed, same, b"kad closestK matches selection model with ties")
+  check(out, fails, passed, same, b"kad closestK and slot reuse match the selection model under churn")
+}
+
+// IDONTWANT and mcache against full scans while ticks advance and entries expire.
+private fun testGossipCacheDifferential(out: &mut Out, fails: &mut U64, passed: &mut U64) {
+  var eng = mkGsEngine()
+  gsInit(eng, gsDefaultConfig(), 11u64)
+  var ob = mkGsOutbox()
+  val t = gsSubscribe(eng, b"cache", 1u64, ob)
+  val _p = gsAddPeer(eng, 3u64, 1u8, 1u8)
+  var id: Array<U8, 32> = [0u8; 32]
+  var idwOk = true
+  var putOk = true
+  var x = 0xA076_1D64_78BD_642Fu64
+  var active = 0u64
+  for (n in 0u64 until 4000u64) {
+    x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17)
+    id.storeLe64(0u64, x % 40u64)
+    val op = (x >> 20) % 16u64
+    if (op < 3u64) { gsPeerAddIdontwant(eng, 3u64, id) }
+    else if (op < 9u64) {
+      // The slot taken must be the first empty one of the current window, else its first.
+      val base = eng.mcacheCurTick.toU64() * 32u64
+      var want = base
+      for (i in 0u64 until 32u64) {
+        if (want == base && base + i < 160u64 && eng.mcache[base + i].valid == 0u8) { want = base + i; break }
+      }
+      val rc = gsPublish(eng, t, id, n, n, ob)
+      if (rc != LP_OK || want >= 160u64) { putOk = false }
+      else if (eng.mcache[want].valid == 0u8 || eng.mcache[want].dataLen.toU64() != n) { putOk = false }
+    }
+    else if (op == 9u64 && n % 3u64 == 0u64) { gsOutboxReset(ob); gsHeartbeat(eng, n, ob) }
+    var scan = false
+    for (i in 0u64 until 16u64) {
+      if (eng.peers[3].idwExpiryTick[i] > eng.heartbeatTick && refXorLess(id, eng.peers[3].idwIds[i], id) == 0i32) { scan = true }
+    }
+    if (scan) { active = active + 1u64 }
+    if (gsPeerHasIdontwant(eng, 3u64, id) != scan) { idwOk = false }
+  }
+  check(out, fails, passed, idwOk && active > 50u64, b"gs IDONTWANT matches full scan through expiry")
+  check(out, fails, passed, putOk, b"gs mcache takes the first empty slot of the window")
 }
 
 private fun testSeenIndexDifferential(out: &mut Out, fails: &mut U64, passed: &mut U64) {
@@ -1164,10 +1333,14 @@ private fun runAllUnitTests(out: &mut Out, net: &mut Net, clk: &mut Clock, rng: 
   check(out, fails, passed, lpErrCode(libp2p_ping_start(initiator, challenge, 0u64, small)) == LP_E_SPACE, b"ABI ping short output")
   testIdentifyAndPing(out, fails, passed)
   testKademliaAndSaturation(out, fails, passed)
+  testScoreMulDifferential(out, fails, passed)
+  testMultiaddrSegments(out, fails, passed)
+  testEncodeShift(out, fails, passed)
   testYamuxFrameCommit(out, fails, passed)
   testBase58Differential(out, fails, passed)
   testKadDifferential(out, fails, passed)
   testSeenIndexDifferential(out, fails, passed)
+  testGossipCacheDifferential(out, fails, passed)
   testGossipSubV12AndScoring(out, fails, passed)
 
   var summary = Bytes()
