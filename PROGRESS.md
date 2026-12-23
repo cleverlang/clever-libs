@@ -30,7 +30,7 @@ two sessions, and overstated the 16 KiB GCM open (they had its baseline at 7609;
 | `666b238` | GCM seal hashes blocks in ciphertext order; the open keeps the first block last |
 | `1f50a26` | ML-KEM: vector CBD and rejection sampling, two NTT layers per pass |
 | `48d7e48` | ChaCha20-Poly1305: separate path for bodies up to 128 bytes |
-| GCM commit (follows `48d7e48`) | GCM on Zen 5: paired Karatsuba for the open, a small path for the 64 B seal |
+| `2721e72` | GCM on Zen 5: paired Karatsuba for the open, a small path for the 64 B seal |
 
 | row | baseline | now | speedup | instructions |
 |---|---:|---:|---:|---:|
