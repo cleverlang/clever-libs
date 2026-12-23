@@ -8,7 +8,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CLEVER_TV=strict
 mkdir -p out/c out/test out/ref
-tools/clever.sh c src/api.clvr --require-noabort -o out/c/clever_utf8.c > /dev/null
+tools/build_c.sh out/c/clever_utf8.c
+# the AVX2 kernels, built for this host too: their vectors are portable C there
+tools/clever.sh c "$(tools/target_src.sh x86)" --require-noabort -o out/c/x86.c > /dev/null
 tools/clever.sh header src/api.clvr -o out/c/clever_utf8.h
 CXX=${CXX:-clang++}; CC=${CC:-clang}
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
@@ -19,9 +21,12 @@ SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-poin
 (cd bench/rust && cargo build --offline --release -q)
 RS=bench/rust/target/release/libutf8bench.a
 $CC -std=c11 -O2 -mcpu=native -c out/c/clever_utf8.c -o out/test/clever_utf8.o
-$CC -std=c11 -O1 $SAN -c out/c/clever_utf8.c -o out/test/clever_utf8-san.o
+$CC -std=c11 -O1 $SAN -c out/c/clever_utf8.c -o out/test/clever_utf8-san.o &
+$CC -std=c11 -O1 $SAN -c out/c/x86.c -o out/test/x86-san.o
+wait $!
 $CXX -std=c++17 -O2 -Iout/c -Ideps/simdutf tests/c/driver.cpp out/test/clever_utf8.o out/ref/simdutf.o $RS -o out/test/driver
 $CXX -std=c++17 -O1 $SAN -Iout/c -Ideps/simdutf tests/c/driver.cpp out/test/clever_utf8-san.o out/ref/simdutf-san.o $RS -o out/test/driver-san
+$CXX -std=c++17 -O1 $SAN -Iout/c -Ideps/simdutf tests/c/driver.cpp out/test/x86-san.o out/ref/simdutf-san.o $RS -o out/test/driver-x86
 echo "build: ok"
 $CXX -std=c++17 -O2 -Iout/c -Ideps/simdutf tests/c/exhaustive.cpp out/test/clever_utf8.o out/ref/simdutf.o $RS -o out/test/exhaustive
 echo "build: exhaustive ok"

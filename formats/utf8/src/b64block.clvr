@@ -1,0 +1,75 @@
+package utf8
+
+// The Base64 block kernels for AArch64: 3- and 4-way interleaving loads and stores, and table
+// lookups over 32 and 64 bytes. targets/wasm and targets/x86 hold the kernels of the other
+// targets (docs/DESIGN.md §6).
+
+// The alphabet itself, as a table of 64.
+inline fun b64Chars(url: Bool): Vec<U8, 64> {
+  val head = Vec<U8, 32>(65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
+    81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102)
+  val third = Vec<U8, 16>(103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118)
+  val std = Vec<U8, 16>(119, 120, 121, 122, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 43, 47)
+  val safe = Vec<U8, 16>(119, 120, 121, 122, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 45, 95)
+  concat(head, concat(third, select(url, safe, std)))
+}
+
+// The values of the characters 32..63 and 64..127, with the top bit set: a character outside
+// the alphabet is 0 in its table or in neither, so the top bit says that it is inside.
+inline fun b64Values32(url: Bool): Vec<U8, 32> =
+  concat(select(url, Vec<U8, 16>(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 190, 0, 0),
+      Vec<U8, 16>(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 190, 0, 0, 0, 191)),
+    Vec<U8, 16>(180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 0, 0, 0, 0, 0, 0))
+inline fun b64Values64(url: Bool): Vec<U8, 64> =
+  concat(
+    concat(Vec<U8, 16>(0, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142),
+      select(url, Vec<U8, 16>(143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 0, 0, 0, 0, 191),
+      Vec<U8, 16>(143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 0, 0, 0, 0, 0))),
+    concat(Vec<U8, 16>(0, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168),
+      Vec<U8, 16>(169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 0, 0, 0, 0, 0)))
+inline fun b64Value(c: Vec<U8, 16>, t32: Vec<U8, 32>, t64: Vec<U8, 64>): Vec<U8, 16> =
+  lookup32(t32, c -% Vec<U8, 16>.splat(32)) | lookup64(t64, c -% Vec<U8, 16>.splat(64))
+
+// 48 input bytes -> 64 characters a block; returns the blocks done (all, given the room).
+fun b64EncodeBlocks(dst: &mut Slice<U8>, src: &Bytes, url: Bool): U64 {
+  val blocks = src.len / 48u64
+  if (dst.len / 64u64 < blocks) { return 0u64 }
+  val m63 = Vec<U8, 16>.splat(63u8)
+  val chars = b64Chars(url)
+  for (k in 0u64 until blocks) {
+    val io = 48u64 * k
+    val oo = 64u64 * k
+    val (b0, b1, b2) = deinterleave3(Vec<U8, 48>.loadLe(src, io))
+    val c0 = lookup64(chars, b0 >> 2)
+    val c1 = lookup64(chars, ((b0 << 4) | (b1 >> 4)) & m63)
+    val c2 = lookup64(chars, ((b1 << 2) | (b2 >> 6)) & m63)
+    val c3 = lookup64(chars, b2 & m63)
+    interleave4(c0, c1, c2, c3).storeLe(dst, oo)
+  }
+  blocks
+}
+
+// 64 characters -> 48 bytes a block; returns the blocks done, or B64_BAD if some character of
+// them is outside the alphabet (looked at once, after the loop).
+fun b64DecodeBlocks(dst: &mut Slice<U8>, src: &Bytes, url: Bool): U64 {
+  val blocks = src.len / 64u64
+  if (dst.len / 48u64 < blocks) { return 0u64 }
+  val t32 = b64Values32(url)
+  val t64 = b64Values64(url)
+  var good = Vec<U8, 16>.splat(255)
+  for (k in 0u64 until blocks) {
+    val io = 64u64 * k
+    val oo = 48u64 * k
+    val (c0, c1, c2, c3) = deinterleave4(Vec<U8, 64>.loadLe(src, io))
+    val v0 = b64Value(c0, t32, t64)
+    val v1 = b64Value(c1, t32, t64)
+    val v2 = b64Value(c2, t32, t64)
+    val v3 = b64Value(c3, t32, t64)
+    good = good & ((v0 & v1) & (v2 & v3))
+    val p0 = (v0 << 2) | ((v1 >> 4) & Vec<U8, 16>.splat(3))
+    val p1 = (v1 << 4) | ((v2 >> 2) & Vec<U8, 16>.splat(15))
+    val p2 = (v2 << 6) | (v3 & Vec<U8, 16>.splat(63))
+    interleave3(p0, p1, p2).storeLe(dst, oo)
+  }
+  if (hi7(~good)) { B64_BAD } else { blocks }
+}

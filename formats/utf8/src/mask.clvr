@@ -1,0 +1,12 @@
+package utf8
+
+// Lanes 0..7 / 8..15 of a mask (each lane 0 or 0xFF) as 8 bits.
+
+inline fun maskLo(m: Vec<U8, 16>): U64 {
+  val w = Vec<U64, 2>.from(m & Vec<U8, 16>(1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128))
+  (w.lane(0) *% 0x0101010101010101u64) >> 56
+}
+inline fun maskHi(m: Vec<U8, 16>): U64 {
+  val w = Vec<U64, 2>.from(m & Vec<U8, 16>(1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128))
+  (w.lane(1) *% 0x0101010101010101u64) >> 56
+}

@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export clever_utf8_is_error
@@ -144,3 +148,6 @@ uint64_t clever_base64_encoded_len(uint64_t n, uint32_t opt);
  */
 uint64_t clever_base64_decoded_len(const uint8_t *src, uint64_t src_len, uint32_t opt);
 
+#ifdef __cplusplus
+}
+#endif
