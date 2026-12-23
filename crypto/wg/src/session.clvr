@@ -159,10 +159,14 @@ fun decap(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, out: &mut B
   if (!replayFresh(st.sub(a + SL_WINDOW, 34u64), c)) { return WG_ERR_REPLAY }
   var tag: Array<U8, 16> = [0u8; 16]
   tag.copyFrom(pkt.sub(16u64 + n, 16u64))
-  if (!aeadOpen(out.sub(0u64, n), tag, ks.sub(slotKey(s) + 32u64, 32u64), counterNonce(c),
-    ZERO_AAD.sub(0u64, 0u64), pkt.sub(16u64, n))) {
-    return WG_ERR_AUTH
+  val ok = if (n <= 192u64) {
+    openShort(out.sub(0u64, n), tag, ks.sub(slotKey(s) + 32u64, 32u64), counterNonce(c),
+      ZERO_AAD.sub(0u64, 0u64), pkt.sub(16u64, n))
+  } else {
+    aeadOpen(out.sub(0u64, n), tag, ks.sub(slotKey(s) + 32u64, 32u64), counterNonce(c),
+      ZERO_AAD.sub(0u64, 0u64), pkt.sub(16u64, n))
   }
+  if (!ok) { return WG_ERR_AUTH }
   if (!replayAccept(st.sub(a + SL_WINDOW, 34u64), c)) { return WG_ERR_REPLAY }
   if (s == st[ST_NEXT]) { promoteNext(st, ks) }
   st[ST_RX_BYTES] = st[ST_RX_BYTES] +% n

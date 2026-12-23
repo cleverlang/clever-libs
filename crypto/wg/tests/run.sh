@@ -90,6 +90,8 @@ step "the engine against itself"
 clang -O2 -w -Idist -Itests/c tests/c/loop.c "$OUT/wg.o" -o "$OUT/loop"; "$OUT/loop"
 clang $SAN -Idist -Itests/c tests/c/loop.c "$OUT/wg.san.o" -o "$OUT/loop-san"; "$OUT/loop-san"
 
+tests/pair.sh dist "$OUT/pair" -O2; tests/pair.sh dist "$OUT/pair-san" $SAN
+
 step "interop with BoringTun"
 tools/heavy.sh bench/rust/build.sh out/rust > "$OUT/rust.log" 2>&1 || { tail -20 "$OUT/rust.log"; fail "cargo build"; }
 rounds=40; [[ $full == 1 ]] && rounds=200

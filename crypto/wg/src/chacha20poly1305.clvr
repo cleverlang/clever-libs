@@ -194,7 +194,31 @@ private inline fun chacha2s(o: &mut Array<Secret<U8>, 256>, st: &Array<Secret<U3
   var y14 = st[14]
   var y15 = st[15]
   x12 = 0u32
-  for (r in 0u32 until 10) {
+  // the first column round: columns 1 to 3 do not hold the counter and are the same in both
+  val (a0, b0, c0, d0, e0, f0, g0, h0) = qrs2(x0, x4, x8, x12, y0, y4, y8, y12)
+  x0 = a0; x4 = b0; x8 = c0; x12 = d0
+  y0 = e0; y4 = f0; y8 = g0; y12 = h0
+  val (a1, b1, c1, d1, e1, f1, g1, h1) = qrs2(x1, x5, x9, x13, x2, x6, x10, x14)
+  x1 = a1; x5 = b1; x9 = c1; x13 = d1
+  x2 = e1; x6 = f1; x10 = g1; x14 = h1
+  val (a3, b3, c3, d3) = qrs(x3, x7, x11, x15)
+  x3 = a3; x7 = b3; x11 = c3; x15 = d3
+  y1 = x1; y5 = x5; y9 = x9; y13 = x13
+  y2 = x2; y6 = x6; y10 = x10; y14 = x14
+  y3 = x3; y7 = x7; y11 = x11; y15 = x15
+  val (a4, b4, c4, d4, e4, f4, g4, h4) = qrs2(x0, x5, x10, x15, y0, y5, y10, y15)
+  x0 = a4; x5 = b4; x10 = c4; x15 = d4
+  y0 = e4; y5 = f4; y10 = g4; y15 = h4
+  val (a5, b5, c5, d5, e5, f5, g5, h5) = qrs2(x1, x6, x11, x12, y1, y6, y11, y12)
+  x1 = a5; x6 = b5; x11 = c5; x12 = d5
+  y1 = e5; y6 = f5; y11 = g5; y12 = h5
+  val (a6, b6, c6, d6, e6, f6, g6, h6) = qrs2(x2, x7, x8, x13, y2, y7, y8, y13)
+  x2 = a6; x7 = b6; x8 = c6; x13 = d6
+  y2 = e6; y7 = f6; y8 = g6; y13 = h6
+  val (a7, b7, c7, d7, e7, f7, g7, h7) = qrs2(x3, x4, x9, x14, y3, y4, y9, y14)
+  x3 = a7; x4 = b7; x9 = c7; x14 = d7
+  y3 = e7; y4 = f7; y9 = g7; y14 = h7
+  for (r in 1u32 until 10) {
     val (a0, b0, c0, d0, e0, f0, g0, h0) = qrs2(x0, x4, x8, x12, y0, y4, y8, y12)
     x0 = a0; x4 = b0; x8 = c0; x12 = d0
     y0 = e0; y4 = f0; y8 = g0; y12 = h0
@@ -396,9 +420,72 @@ inline fun writePolyTag(tag: &mut Array<Secret<U8>, 16>, f0: Secret<U64>, f1: Se
   tag.storeLe64(8u64, u1)
 }
 
+// The 20 rounds on x.
+private fun chachaRounds(x: &mut Array<Secret<U32>, 16>) {
+  var x0 = x[0]
+  var x1 = x[1]
+  var x2 = x[2]
+  var x3 = x[3]
+  var x4 = x[4]
+  var x5 = x[5]
+  var x6 = x[6]
+  var x7 = x[7]
+  var x8 = x[8]
+  var x9 = x[9]
+  var x10 = x[10]
+  var x11 = x[11]
+  var x12 = x[12]
+  var x13 = x[13]
+  var x14 = x[14]
+  var x15 = x[15]
+  for (r in 0u32 until 10) {
+    val (a0, b0, c0, d0) = qrs(x0, x4, x8, x12)
+    x0 = a0; x4 = b0; x8 = c0; x12 = d0
+    val (a1, b1, c1, d1) = qrs(x1, x5, x9, x13)
+    x1 = a1; x5 = b1; x9 = c1; x13 = d1
+    val (a2, b2, c2, d2) = qrs(x2, x6, x10, x14)
+    x2 = a2; x6 = b2; x10 = c2; x14 = d2
+    val (a3, b3, c3, d3) = qrs(x3, x7, x11, x15)
+    x3 = a3; x7 = b3; x11 = c3; x15 = d3
+    val (a4, b4, c4, d4) = qrs(x0, x5, x10, x15)
+    x0 = a4; x5 = b4; x10 = c4; x15 = d4
+    val (a5, b5, c5, d5) = qrs(x1, x6, x11, x12)
+    x1 = a5; x6 = b5; x11 = c5; x12 = d5
+    val (a6, b6, c6, d6) = qrs(x2, x7, x8, x13)
+    x2 = a6; x7 = b6; x8 = c6; x13 = d6
+    val (a7, b7, c7, d7) = qrs(x3, x4, x9, x14)
+    x3 = a7; x4 = b7; x9 = c7; x14 = d7
+  }
+  x[0] = x0
+  x[1] = x1
+  x[2] = x2
+  x[3] = x3
+  x[4] = x4
+  x[5] = x5
+  x[6] = x6
+  x[7] = x7
+  x[8] = x8
+  x[9] = x9
+  x[10] = x10
+  x[11] = x11
+  x[12] = x12
+  x[13] = x13
+  x[14] = x14
+  x[15] = x15
+}
+
+// Keystream block 0 (the Poly1305 key) into o[0..64]: all an empty message needs.
+private inline fun chacha1s(o: &mut Array<Secret<U8>, 256>, st: &Array<Secret<U32>, 16>) {
+  var x: Array<Secret<U32>, 16> = [0u32; 16]
+  for (i in 0u64 until 16u64) { x[i] = st[i] }
+  x[12] = 0u32
+  chachaRounds(x)
+  for (i in 0u64 until 16u64) { o.storeLe32(4u64 * i, x[i] +% (if (i == 12u64) { 0u32 } else { st[i] })) }
+}
+
 // The keystream of an n-byte message, n <= 192: block 0 (the Poly1305 key), then the payload's.
 private inline fun shortKs(ks: &mut Array<Secret<U8>, 256>, st: &Array<Secret<U32>, 16>, n: U64) {
-  if (n <= 64u64) { chacha2s(ks, st) } else { chacha4Ks(ks, st, 0u32) }
+  if (n == 0u64) { chacha1s(ks, st) } else if (n <= 64u64) { chacha2s(ks, st) } else { chacha4Ks(ks, st, 0u32) }
 }
 
 // The tag of aad and ct under the key in ks.
@@ -443,12 +530,16 @@ fun aeadOpen(pt: &mut Bytes, tag: &Array<U8, 16>, key: &Array<Secret<U8>, 32>,
   nonce: &Array<U8, 12>, aad: &Slice<Secret<U8>>, ct: &Bytes): Bool
 {
   if (pt.len != ct.len || ct.len > 0xffffffffu64 * 64u64) { return false }
-  val st = chachaState(key, nonce)
-  if (ct.len > 192u64) { openWide(pt, tag, st, aad, ct) } else { openShort(pt, tag, st, aad, ct) }
+  if (ct.len <= 192u64) { return openShort(pt, tag, key, nonce, aad, ct) }
+  openWide(pt, tag, chachaState(key, nonce), aad, ct)
 }
 
-private fun openShort(pt: &mut Bytes, tag: &Array<U8, 16>, st: &Array<Secret<U32>, 16>,
-  aad: &Slice<Secret<U8>>, ct: &Bytes): Bool {
+// aeadOpen for ct.len <= 192. decap calls it directly: aeadOpen has the frame of openWide, and
+// what a call reached of the stack is erased after it.
+fun openShort(pt: &mut Bytes, tag: &Array<U8, 16>, key: &Array<Secret<U8>, 32>,
+  nonce: &Array<U8, 12>, aad: &Slice<Secret<U8>>, ct: &Bytes): Bool {
+  if (pt.len != ct.len || ct.len > 192u64) { return false }
+  val st = chachaState(key, nonce)
   var ks: Array<Secret<U8>, 256> = [0u8; 256]
   shortKs(ks, st, ct.len)
   xorPart(pt, ct, ks, 64u64)
@@ -499,48 +590,18 @@ inline fun qrs(a: Secret<U32>, b: Secret<U32>, c: Secret<U32>, d: Secret<U32>)
 // HChaCha20 (draft-irtf-cfrg-xchacha section 2.2): a subkey from the key and the first 16
 // nonce bytes.
 fun hchacha20(out: &mut Array<Secret<U8>, 32>, key: &Array<Secret<U8>, 32>, nonce: &Array<U8, 16>) {
-  var x0: Secret<U32> = 0x61707865u32
-  var x1: Secret<U32> = 0x3320646eu32
-  var x2: Secret<U32> = 0x79622d32u32
-  var x3: Secret<U32> = 0x6b206574u32
-  var x4 = key.loadLe32(0u64)
-  var x5 = key.loadLe32(4u64)
-  var x6 = key.loadLe32(8u64)
-  var x7 = key.loadLe32(12u64)
-  var x8 = key.loadLe32(16u64)
-  var x9 = key.loadLe32(20u64)
-  var x10 = key.loadLe32(24u64)
-  var x11 = key.loadLe32(28u64)
-  var x12: Secret<U32> = nonce.loadLe32(0u64)
-  var x13: Secret<U32> = nonce.loadLe32(4u64)
-  var x14: Secret<U32> = nonce.loadLe32(8u64)
-  var x15: Secret<U32> = nonce.loadLe32(12u64)
-  for (r in 0u32 until 10) {
-    val (a0, b0, c0, d0) = qrs(x0, x4, x8, x12)
-    x0 = a0; x4 = b0; x8 = c0; x12 = d0
-    val (a1, b1, c1, d1) = qrs(x1, x5, x9, x13)
-    x1 = a1; x5 = b1; x9 = c1; x13 = d1
-    val (a2, b2, c2, d2) = qrs(x2, x6, x10, x14)
-    x2 = a2; x6 = b2; x10 = c2; x14 = d2
-    val (a3, b3, c3, d3) = qrs(x3, x7, x11, x15)
-    x3 = a3; x7 = b3; x11 = c3; x15 = d3
-    val (a4, b4, c4, d4) = qrs(x0, x5, x10, x15)
-    x0 = a4; x5 = b4; x10 = c4; x15 = d4
-    val (a5, b5, c5, d5) = qrs(x1, x6, x11, x12)
-    x1 = a5; x6 = b5; x11 = c5; x12 = d5
-    val (a6, b6, c6, d6) = qrs(x2, x7, x8, x13)
-    x2 = a6; x7 = b6; x8 = c6; x13 = d6
-    val (a7, b7, c7, d7) = qrs(x3, x4, x9, x14)
-    x3 = a7; x4 = b7; x9 = c7; x14 = d7
+  var x: Array<Secret<U32>, 16> = [0u32; 16]
+  x[0] = 0x61707865u32
+  x[1] = 0x3320646eu32
+  x[2] = 0x79622d32u32
+  x[3] = 0x6b206574u32
+  for (i in 0u64 until 8) { x[4u64 + i] = key.loadLe32(4u64 * i) }
+  for (i in 0u64 until 4) { x[12u64 + i] = nonce.loadLe32(4u64 * i) }
+  chachaRounds(x)
+  for (i in 0u64 until 4) {
+    out.storeLe32(4u64 * i, x[i])
+    out.storeLe32(16u64 + 4u64 * i, x[12u64 + i])
   }
-  out.storeLe32(0u64, x0)
-  out.storeLe32(4u64, x1)
-  out.storeLe32(8u64, x2)
-  out.storeLe32(12u64, x3)
-  out.storeLe32(16u64, x12)
-  out.storeLe32(20u64, x13)
-  out.storeLe32(24u64, x14)
-  out.storeLe32(28u64, x15)
 }
 
 private inline fun xnonce(nonce: &Array<U8, 24>): Array<U8, 12> {
