@@ -152,7 +152,7 @@ first and once, reserved HTTP/2 types and settings, exact lengths.
 | interoperation | `tests/c/interop.c`: quiche 0.30.1, layer by layer and live |
 | memory safety of the C | ASan and UBSan, every buffer an exact heap block |
 | wasm equals native | the fuzzer's cases, outcome by outcome |
-| the tests notice | `tests/mutants.sh`: 37 planted bugs |
+| the tests notice | `tests/mutants.sh`: 42 planted bugs |
 
 The laws:
 
