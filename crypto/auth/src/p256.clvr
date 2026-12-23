@@ -7,38 +7,158 @@ import crypto.{P256, P256Fp, P256Fn}
 // ASN.1 DER SEQUENCE { INTEGER r, INTEGER s } (WebAuthn/FIDO2 assertions).
 // Zero trap sites on C and Wasm.
 
-private const P256_NW: U32 = 52u32
+// Every input of a verification is public, so u1 G + u2 Q is variable time: signed sliding windows
+// (width-w NAF) over one run of doublings, width 8 over the static table of G (p256_gtab.clvr) and
+// width 5 over 8 odd multiples of Q. Points are Jacobian: (X, Y, Z) is (X / Z^2, Y / Z^3), and the
+// identity is a flag, so the additions need no complete formulas.
 
-private inline fun p256BitAt(k: &Array<U64, 4>, b: U32): U64 =
-  if (b >= 256u32) { 0u64 } else { (k[(b >> 6) & 3u32] >> (b & 63u32).toU64()) & 1u64 }
+private const P256_DIGITS: U64 = 257u64
 
-private inline fun p256Window(k: &Array<U64, 4>, i: U32): U64 {
-  var x = 0u64
-  for (j in 0u32 until 6u32) {
-    val b = 5u32 *% i +% j
-    if (b >= 1u32 && i < P256_NW) { x = x | (p256BitAt(k, b -% 1u32) << j.toU64()) }
-  }
-  x
+// The w <= 8 bits of k from bit i on, zeros above bit 255.
+private inline fun p256Bits(k: &Array<U64, 4>, i: U64, w: U64): U64 {
+  val l = i >> 6
+  val s = i & 63u64
+  var x = if (l < 4u64) { k[l & 3u64] >> s } else { 0u64 }
+  if (s > 56u64 && l < 3u64) { x = x | (k[(l +% 1u64) & 3u64] << (64u64 - s)) }
+  x & ((1u64 << (w & 15u64)) -% 1u64)
 }
 
-private inline fun p256Lookup(t: &Array<P256.Point, 16>, x: U64): P256.Point {
-  val neg = ((x >> 5) & 1u64) == 1u64
-  val h = ((x & 63u64) +% 1u64) >> 1
-  val mag = if (neg) { 32u64 -% h } else { h }
-  if (mag == 0u64) { return P256.IDENTITY }
-  val e = t[(mag -% 1u64) & 15u64]
-  if (neg) { P256.Point(e.x, P256Fp.neg(e.y), e.z) } else { e }
+// k = sum of digit_i 2^i, each digit 0 or odd with |digit| < 2^(w-1), nonzero digits at least w
+// apart. A digit is stored as its magnitude, with bit 7 set when it is negative (2 <= w <= 8).
+private fun p256Wnaf(out: &mut Array<U8, 257>, k: &Array<U64, 4>, w: U64) {
+  var i = 0u64
+  var carry = 0u64
+  while (i < P256_DIGITS) decreases (P256_DIGITS - i) {
+    var step = 1u64
+    if (p256Bits(k, i, 1u64) != carry) {
+      val d = p256Bits(k, i, w) +% carry
+      if (d < (1u64 << ((w -% 1u64) & 7u64))) {
+        out[i] = d.truncU8()
+        carry = 0u64
+      } else {
+        out[i] = (((1u64 << (w & 15u64)) -% d) | 0x80u64).truncU8()
+        carry = 1u64
+      }
+      step = w
+    }
+    if (step == 0u64 || step > P256_DIGITS - i) { break }
+    i = i + step
+  }
 }
 
-private fun p256Mul2(p: P256.Point, k1: Array<U64, 4>, q: P256.Point, k2: Array<U64, 4>): P256.Point {
-  val tp = P256.table(p)
-  val tq = P256.table(q)
-  var r = P256.add(p256Lookup(tp, p256Window(k1, P256_NW -% 1u32)), p256Lookup(tq, p256Window(k2, P256_NW -% 1u32)))
-  for (w in 1u32 until P256_NW) {
-    val i = P256_NW -% 1u32 -% w
-    r = P256.add(P256.add(P256.dbl5(r), p256Lookup(tp, p256Window(k1, i))), p256Lookup(tq, p256Window(k2, i)))
+// A Jacobian table entry with Z^2 and Z^3.
+private data P256Cached(val p: P256.Point, val zz: Array<U64, 4>, val zzz: Array<U64, 4>)
+
+private inline fun p256Cache(p: P256.Point): P256Cached {
+  val zz = P256Fp.sq(p.z)
+  P256Cached(p, zz, P256Fp.mul(zz, p.z))
+}
+
+private data P256Sum(val inf: Bool, val p: P256.Point)
+
+// p + q from h = U2 - U1 and r = S2 - S1 (q's cross-multiplied coordinates less p's); `zq` is Z1 Z2.
+private inline fun p256AddTail(
+  p: P256.Point, u1: Array<U64, 4>, s1: Array<U64, 4>, h: Array<U64, 4>, r: Array<U64, 4>, zq: Array<U64, 4>
+): P256Sum {
+  if (P256Fp.isZero(h)) {
+    // the same x: q = p or q = -p
+    return if (P256Fp.isZero(r)) { P256Sum(false, P256.dblJ(p)) } else { P256Sum(true, p) }
   }
-  r
+  val hh = P256Fp.sq(h)
+  val hhh = P256Fp.mul(hh, h)
+  val v = P256Fp.mul(u1, hh)
+  val x3 = P256Fp.sub(P256Fp.sub(P256Fp.sq(r), hhh), P256Fp.dbl(v))
+  val y3 = P256Fp.sub(P256Fp.mul(r, P256Fp.sub(v, x3)), P256Fp.mul(s1, hhh))
+  P256Sum(false, P256.Point(x3, y3, P256Fp.mul(zq, h)))
+}
+
+// p + q (11M + 3S)
+private fun p256AddCached(p: P256.Point, q: P256Cached, neg: Bool): P256Sum {
+  val qy = if (neg) { P256Fp.neg(q.p.y) } else { q.p.y }
+  val zz = P256Fp.sq(p.z)
+  val u1 = P256Fp.mul(p.x, q.zz)
+  val s1 = P256Fp.mul(p.y, q.zzz)
+  val h = P256Fp.sub(P256Fp.mul(q.p.x, zz), u1)
+  val r = P256Fp.sub(P256Fp.mul(qy, P256Fp.mul(zz, p.z)), s1)
+  p256AddTail(p, u1, s1, h, r, P256Fp.mul(p.z, q.p.z))
+}
+
+// p + (qx, qy) (8M + 3S)
+private fun p256AddAffine(p: P256.Point, qx: Array<U64, 4>, qy: Array<U64, 4>): P256Sum {
+  val zz = P256Fp.sq(p.z)
+  val h = P256Fp.sub(P256Fp.mul(qx, zz), p.x)
+  val r = P256Fp.sub(P256Fp.mul(qy, P256Fp.mul(zz, p.z)), p.y)
+  p256AddTail(p, p.x, p.y, h, r, p.z)
+}
+
+private inline fun p256GWords(i: U64): Array<U64, 4> =
+  [P256_GTAB[i & 511u64], P256_GTAB[(i +% 1u64) & 511u64], P256_GTAB[(i +% 2u64) & 511u64], P256_GTAB[(i +% 3u64) & 511u64]]
+
+// [k1] G + [k2] (qx, qy), Jacobian
+private fun p256MulG2(k1: Array<U64, 4>, qx: Array<U64, 4>, qy: Array<U64, 4>, k2: Array<U64, 4>): P256Sum {
+  var ng: Array<U8, 257> = [0u8; 257]
+  var nq: Array<U8, 257> = [0u8; 257]
+  p256Wnaf(ng, k1, 8u64)
+  p256Wnaf(nq, k2, 5u64)
+
+  // Q, 3Q, ..., 15Q. The group has prime order, so none of these sums is a special case, and
+  // p256AddTail would handle it if it were.
+  val q1 = P256.Point(qx, qy, P256Fp.ONE)
+  val q2 = p256Cache(P256.dblJ(q1))
+  var tq: Array<P256Cached, 8> = [p256Cache(q1); 8]
+  var last = q1
+  for (i in 1u64 until 8u64) {
+    val sum = p256AddCached(last, q2, false)
+    if (sum.inf) { return sum }
+    last = sum.p
+    tq[i] = p256Cache(last)
+  }
+
+  var acc = P256Sum(true, q1)
+  for (j in 0u64 until P256_DIGITS) {
+    val i = 256u64 - j
+    if (!acc.inf) { acc = P256Sum(false, P256.dblJ(acc.p)) }
+    val dq = nq[i]
+    if (dq != 0u8) {
+      val neg = (dq & 0x80u8) != 0u8
+      val e = tq[((dq >> 1) & 7u8).toU64()]
+      acc = if (acc.inf) { P256Sum(false, if (neg) { P256.neg(e.p) } else { e.p }) }
+        else { p256AddCached(acc.p, e, neg) }
+    }
+    val dg = ng[i]
+    if (dg != 0u8) {
+      val at0 = ((dg >> 1) & 63u8).toU64() << 3
+      val gx = p256GWords(at0)
+      val gy0 = p256GWords(at0 +% 4u64)
+      val gy = if ((dg & 0x80u8) != 0u8) { P256Fp.neg(gy0) } else { gy0 }
+      acc = if (acc.inf) { P256Sum(false, P256.Point(gx, gy, P256Fp.ONE)) }
+        else { p256AddAffine(acc.p, gx, gy) }
+    }
+  }
+  acc
+}
+
+private const P256_N: Array<U64, 4> = [0xF3B9CAC2FC632551u64, 0xBCE6FAADA7179E84u64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFF00000000u64]
+// p - n: r + n is also a canonical x coordinate exactly when r is below it
+private const P256_P_MINUS_N: Array<U64, 4> = [0x0C46353D039CDAAEu64, 0x4319055358E8617Bu64, 0x0000000000000000u64, 0x0000000000000000u64]
+
+private inline fun p256Below(a: &Array<U64, 4>, b: &Array<U64, 4>): Bool {
+  var bo = false
+  for (i in 0u64 until 4u64) {
+    val (v, o) = subBorrow(a[i], b[i], bo)
+    bo = o
+  }
+  bo
+}
+
+// Is the affine x coordinate of p congruent to r mod n (0 < r < n)? That x = X / Z^2 is r or r + n,
+// so it is compared as X = x Z^2, without a field inversion.
+private fun p256XMatches(p: P256.Point, r: Array<U64, 4>): Bool {
+  val zz = P256Fp.sq(p.z)
+  val rm = P256Fp.toMont(r)
+  if (P256Fp.eq(P256Fp.mul(rm, zz), p.x)) { return true }
+  if (!p256Below(r, P256_P_MINUS_N)) { return false }
+  P256Fp.eq(P256Fp.mul(P256Fp.add(rm, P256Fp.toMont(P256_N)), zz), p.x)
 }
 
 // Check uncompressed P-256 point (0x04 || x || y) has canonical coordinates on the curve.
@@ -74,7 +194,6 @@ fun p256Verify(pub: &Array<U8, 65>, e: &Array<U8, 32>, r: &Array<U8, 32>, s: &Ar
   val x = P256Fp.fromBytes(xb)
   val y = P256Fp.fromBytes(yb)
   if (!x.ok || !y.ok || !P256.onCurve(x.v, y.v)) { return false }
-  val q = P256.fromAffine(x.v, y.v)
   val rr = P256Fn.fromBytes(r)
   val ss = P256Fn.fromBytes(s)
   if (!rr.ok || !ss.ok || P256Fn.isZero(rr.v) || P256Fn.isZero(ss.v)) { return false }
@@ -94,10 +213,9 @@ fun p256Verify(pub: &Array<U8, 65>, e: &Array<U8, 32>, r: &Array<U8, 32>, s: &Ar
   val w = P256Fn.inv(ss.v)
   val u1 = P256Fn.fromMont(P256Fn.mul(em, w))
   val u2 = P256Fn.fromMont(P256Fn.mul(rr.v, w))
-  val rp = p256Mul2(P256.G, u1, q, u2)
-  val a = P256.toAffine(rp)
-  if (!a.ok) { return false }
-  P256Fn.eq(P256.reduceToScalar(P256Fp.fromMont(a.p.x)), P256Fn.fromMont(rr.v))
+  val sum = p256MulG2(u1, x.v, y.v, u2)
+  if (sum.inf) { return false }
+  p256XMatches(sum.p, P256Fn.fromMont(rr.v))
 }
 
 // Strict ASN.1 DER ECDSA-Sig-Value parser for P-256 (WebAuthn / FIDO2 §6.5.1.1):

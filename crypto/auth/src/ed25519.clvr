@@ -43,7 +43,7 @@ inline fun feCarryWide(c0: U128, c1: U128, c2: U128, c3: U128, c4: U128): Array<
 }
 
 // a * b mod p. Limbs of a and b below 2^54; the result is tight.
-private fun feMul(a: Array<U64, 5>, b: Array<U64, 5>): Array<U64, 5> {
+private inline fun feMul(a: Array<U64, 5>, b: Array<U64, 5>): Array<U64, 5> {
   val b1 = b[1] *% 19
   val b2 = b[2] *% 19
   val b3 = b[3] *% 19

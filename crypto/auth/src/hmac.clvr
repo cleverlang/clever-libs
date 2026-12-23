@@ -28,10 +28,43 @@ private const IV256_SEC: Array<U32, 8> = [
   0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32
 ]
 
+// One block on the compiler's SHA-256 intrinsics with every working value `Secret`: SHA256H/H2/SU0/SU1
+// where Arm's SHA2 extension is present (data-independent time under DIT); on x86-64 and Wasm the
+// portable body of the intrinsics, plain FIPS 180-4 rounds with no branch or index on data.
+private inline fun sha256RoundsSec(
+  abcd0: Secret<Vec<U32, 4>>, efgh0: Secret<Vec<U32, 4>>,
+  m0: Secret<Vec<U32, 4>>, m1: Secret<Vec<U32, 4>>, m2: Secret<Vec<U32, 4>>, m3: Secret<Vec<U32, 4>>
+): (Secret<Vec<U32, 4>>, Secret<Vec<U32, 4>>) {
+  var abcd = abcd0
+  var efgh = efgh0
+  var w0 = m0
+  var w1 = m1
+  var w2 = m2
+  var w3 = m3
+  for (i in 0u64 until 4u64) {
+    val t = 16u64 *% i
+    val (abcd1, efgh1) = sha256Rounds4(abcd, efgh, w0 +% Vec<U32, 4>.load(K256, t))
+    val (abcd2, efgh2) = sha256Rounds4(abcd1, efgh1, w1 +% Vec<U32, 4>.load(K256, t + 4u64))
+    val (abcd3, efgh3) = sha256Rounds4(abcd2, efgh2, w2 +% Vec<U32, 4>.load(K256, t + 8u64))
+    val (abcd4, efgh4) = sha256Rounds4(abcd3, efgh3, w3 +% Vec<U32, 4>.load(K256, t + 12u64))
+    abcd = abcd4
+    efgh = efgh4
+    if (i < 3u64) {
+      w0 = sha256Sched4(w0, w1, w2, w3)
+      w1 = sha256Sched4(w1, w2, w3, w0)
+      w2 = sha256Sched4(w2, w3, w0, w1)
+      w3 = sha256Sched4(w3, w0, w1, w2)
+    }
+  }
+  (abcd0 +% abcd, efgh0 +% efgh)
+}
+
+// The same compression on scalars: Wasm has no SHA-256 instructions, and there the portable body of
+// the vector intrinsics is slower than this.
 private inline fun rotr32Sec(x: Secret<U32>, n: U32): Secret<U32> =
   (x >> (n & 31u32)) | (x << ((32u32 -% n) & 31u32))
 
-private fun sha256CompressSec(st: &mut Array<Secret<U32>, 8>, blk: &Array<Secret<U8>, 64>) {
+private fun sha256CompressScalarSec(st: &mut Array<Secret<U32>, 8>, blk: &Array<Secret<U8>, 64>) {
   var w: Array<Secret<U32>, 64> = [0u32; 64]
   for (i in 0u64 until 16u64) {
     val j = 4u64 *% i
@@ -81,6 +114,43 @@ private fun sha256CompressSec(st: &mut Array<Secret<U32>, 8>, blk: &Array<Secret
   st[7] = st[7] +% h
 }
 
+// Secret block (key blocks, padded tails).
+private fun sha256CompressSec(st: &mut Array<Secret<U32>, 8>, blk: &Array<Secret<U8>, 64>) {
+  if (!VECTOR_PATHS) {
+    sha256CompressScalarSec(st, blk)
+    return
+  }
+  val (abcd, efgh) = sha256RoundsSec(
+    Vec<U32, 4>.load(st, 0u64), Vec<U32, 4>.load(st, 4u64),
+    Vec<U32, 4>.loadBe(blk, 0u64), Vec<U32, 4>.loadBe(blk, 16u64),
+    Vec<U32, 4>.loadBe(blk, 32u64), Vec<U32, 4>.loadBe(blk, 48u64))
+  abcd.store(st, 0u64)
+  efgh.store(st, 4u64)
+}
+
+// Whole 64-byte blocks of public message under a secret state, read in place.
+private fun sha256BlocksSec(st: &mut Array<Secret<U32>, 8>, m: &Bytes) {
+  if (!VECTOR_PATHS) {
+    var p: Array<Secret<U8>, 64> = [0u8; 64]
+    for (i, blk in m.chunksExact(64)) {
+      for (j in 0u64 until 64u64) { p[j] = blk[j] }
+      sha256CompressScalarSec(st, p)
+    }
+    return
+  }
+  var abcd: Secret<Vec<U32, 4>> = Vec<U32, 4>.load(st, 0u64)
+  var efgh: Secret<Vec<U32, 4>> = Vec<U32, 4>.load(st, 4u64)
+  for (i, blk in m.chunksExact(64)) {
+    val (x, y) = sha256RoundsSec(abcd, efgh,
+      Vec<U32, 4>.loadBe(blk, 0u64), Vec<U32, 4>.loadBe(blk, 16u64),
+      Vec<U32, 4>.loadBe(blk, 32u64), Vec<U32, 4>.loadBe(blk, 48u64))
+    abcd = x
+    efgh = y
+  }
+  abcd.store(st, 0u64)
+  efgh.store(st, 4u64)
+}
+
 private fun absorbSecKey(st: &mut Array<Secret<U32>, 8>, p: &mut Array<Secret<U8>, 64>, m: &Slice<Secret<U8>>): U64 {
   val whole = m.len / 64u64
   for (k in 0u64 until whole) {
@@ -117,13 +187,7 @@ private fun absorbSecPub(st: &mut Array<Secret<U32>, 8>, p: &mut Array<Secret<U8
   }
   if (i > m.len) { return 0u64 }
   val whole = (m.len - i) / 64u64
-  for (k in 0u64 until whole) {
-    val base = i +% 64u64 *% k
-    for (j in 0u64 until 64u64) {
-      if (base +% j < m.len) { p[j] = m[base +% j] }
-    }
-    sha256CompressSec(st, p)
-  }
+  sha256BlocksSec(st, m.sub(i, m.len - i))
   val done = i +% 64u64 *% whole
   if (done > m.len) { return 0u64 }
   val rest = m.len - done
