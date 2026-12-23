@@ -1,0 +1,7 @@
+/// Benchmark driver for pkg/tar Reader.
+Package {
+    name: "tarbench"
+    src: "."
+    entry: "tarbench.main"
+    deps: [Dep { name: "tar" }]
+}

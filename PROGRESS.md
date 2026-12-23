@@ -42,19 +42,25 @@ Every landed change passed the whole gate (`tests/run.sh` steps) and a word-for-
 
 ## Baseline vs current (native, M5 Max)
 
-| Workload | Baseline ins/entry | Current | Baseline ns/entry | Current |
+| Workload | Baseline ins/entry | Current | Baseline ns/entry | Best measured now |
 |---|---:|---:|---:|---:|
-| 10k-small-files, `next` | 1529 | 411 | 73.9 | 19.8 |
-| 10k-small-files, `scan_all` (with digest) | 2000 | 881 | 127.1 | 66.9 |
-| write-5k-files | 2043 | 1699 | 125-135 | 108-110 |
+| 10k-small-files, `next` | 1529 | 432 | 73 | 20-23 |
+| mixed-repo-tree, `next` | 1898 | 662 | 91-98 | 44-47 |
+| 10k-small-files, `index_all` | 1609 | 437 | 75 | 23-28 |
+| write-5k-files | 2043 | 674 | 125-135 | 39-41 |
 
-RSS was not measured. No comparison with GNU tar or Blood `pkg/tar` has been run yet.
+ns/entry drifted with other agents' load (load average 100-300 late in the session); instructions are the reliable column.
+Wasm, minimum time after change 4: scan-10k-small direct 1879 -> 1002 us, LLVM 1581 -> 960 us.
 
-## Next
+## Rivals (Zen 5, pinned; full tables in `codecs/tar/BENCHMARKS.md`)
 
-- Rivals: GNU tar 1.35 and Blood 0.0.19 (`~/bvc/bl/blood`) are on `clevergcp`; work under `~/bvc/c2/lib-tar`.
-- Digest: the serial FNV-1a chain (about 4 cycles/byte) now dominates `scan_all`.
-- Writer: profile order is `copyBytes`, `write_entry`, checksum, `zeroFill`, `validateDotDotOnly` (still a byte loop in
-  `validatePathSlice`; the adjacent-dots filter applies there too).
-- General path: PAX, links and USTAR prefix entries still take the old route (mixed-repo-tree `next` was 1317 ins after change 1).
-- `BENCHMARKS.md` and `bench/results/` still hold the old published numbers; rerun `bench/run.sh 11` on a quiet machine.
+- Blood 0.0.19 `pkg/tar` reader: 2.5-2.9x faster than its unchecked mode, 3.8-5.5x than its checking mode (which also tracks names).
+- GNU tar 1.35 `-tf`, whole process: about 7x on small, 3.2-3.5x on mixed. RSS is worse: 11.7 MB (whole file mapped) vs 2.3 MB.
+- libarchive: 3.9-4.9x reading, 5.2-5.7x writing. Rust tar: 5.7-6.6x reading, 7.1-8.0x writing.
+
+## Open
+
+- No Blood *writer* comparison yet, and no extract/pack comparison with GNU tar.
+- `bench/results/*.txt` are the old M5 logs: a rerun at load 275 gave meaningless medians and was discarded. Rerun on a quiet machine.
+- Entries with their own PAX header are the most expensive kind left (about 1880 ins).
+- A chunked reader or windowed mapping would be needed to match GNU tar's RSS.
