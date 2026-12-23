@@ -87,14 +87,17 @@ fun aes8(rk: &Array<Secret<U64>, 22>, x0: Secret<Vec<U8, 16>>, x1: Secret<Vec<U8
   var r = 1u64
   while (r < 10u64) decreases (10u64 - r) {
     val k = roundKey(rk, r)
-    val (c0, c1, c2, c3) = aesEncRound4(a0, a1, a2, a3, k)
-    val (d0, d1, d2, d3) = aesEncRound4(b0, b1, b2, b3, k)
-    a0 = c0; a1 = c1; a2 = c2; a3 = c3
-    b0 = d0; b1 = d1; b2 = d2; b3 = d3
+    a0 = aesEncRound(a0, k)
+    a1 = aesEncRound(a1, k)
+    a2 = aesEncRound(a2, k)
+    a3 = aesEncRound(a3, k)
+    b0 = aesEncRound(b0, k)
+    b1 = aesEncRound(b1, k)
+    b2 = aesEncRound(b2, k)
+    b3 = aesEncRound(b3, k)
     r = r + 1u64
   }
   val k10 = roundKey(rk, 10u64)
-  val (c0, c1, c2, c3) = aesEncLastRound4(a0, a1, a2, a3, k10)
-  val (d0, d1, d2, d3) = aesEncLastRound4(b0, b1, b2, b3, k10)
-  (c0, c1, c2, c3, d0, d1, d2, d3)
+  (aesEncLastRound(a0, k10), aesEncLastRound(a1, k10), aesEncLastRound(a2, k10), aesEncLastRound(a3, k10),
+   aesEncLastRound(b0, k10), aesEncLastRound(b1, k10), aesEncLastRound(b2, k10), aesEncLastRound(b3, k10))
 }

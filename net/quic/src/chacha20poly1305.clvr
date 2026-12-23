@@ -378,181 +378,140 @@ private fun chacha2sAt(o: &mut Array<Secret<U8>, 576>, st: &Array<Secret<U32>, 1
   o.storeLe32(124u64, y15 +% st[15])
 }
 
-// ks = the keystream of blocks ctr .. ctr+8 (576 secret bytes): two 4-way vector batches in
-// lockstep (blocks ctr .. ctr+7) plus one scalar block (ctr+8) in the general-purpose
-// registers, which the vector rounds leave idle.
-private fun ks9(ks: &mut Array<Secret<U8>, 576>, st: &Array<Secret<U32>, 16>, ctr: U32) {
-  val s0 = Vec<U32, 4>.splat(st[0])
-  val s1 = Vec<U32, 4>.splat(st[1])
-  val s2 = Vec<U32, 4>.splat(st[2])
-  val s3 = Vec<U32, 4>.splat(st[3])
-  val s4 = Vec<U32, 4>.splat(st[4])
-  val s5 = Vec<U32, 4>.splat(st[5])
-  val s6 = Vec<U32, 4>.splat(st[6])
-  val s7 = Vec<U32, 4>.splat(st[7])
-  val s8 = Vec<U32, 4>.splat(st[8])
-  val s9 = Vec<U32, 4>.splat(st[9])
-  val s10 = Vec<U32, 4>.splat(st[10])
-  val s11 = Vec<U32, 4>.splat(st[11])
-  val s12 = Vec<U32, 4>.splat(ctr) +% Vec<U32, 4>(0, 1, 2, 3)
-  val t12 = Vec<U32, 4>.splat(ctr) +% Vec<U32, 4>(4, 5, 6, 7)
-  val s13 = Vec<U32, 4>.splat(st[13])
-  val s14 = Vec<U32, 4>.splat(st[14])
-  val s15 = Vec<U32, 4>.splat(st[15])
-  var x0: Secret<Vec<U32, 4>> = s0
-  var x1: Secret<Vec<U32, 4>> = s1
-  var x2: Secret<Vec<U32, 4>> = s2
-  var x3: Secret<Vec<U32, 4>> = s3
-  var x4: Secret<Vec<U32, 4>> = s4
-  var x5: Secret<Vec<U32, 4>> = s5
-  var x6: Secret<Vec<U32, 4>> = s6
-  var x7: Secret<Vec<U32, 4>> = s7
-  var x8: Secret<Vec<U32, 4>> = s8
-  var x9: Secret<Vec<U32, 4>> = s9
-  var x10: Secret<Vec<U32, 4>> = s10
-  var x11: Secret<Vec<U32, 4>> = s11
-  var x12: Secret<Vec<U32, 4>> = s12
-  var x13: Secret<Vec<U32, 4>> = s13
-  var x14: Secret<Vec<U32, 4>> = s14
-  var x15: Secret<Vec<U32, 4>> = s15
-  var y0: Secret<Vec<U32, 4>> = s0
-  var y1: Secret<Vec<U32, 4>> = s1
-  var y2: Secret<Vec<U32, 4>> = s2
-  var y3: Secret<Vec<U32, 4>> = s3
-  var y4: Secret<Vec<U32, 4>> = s4
-  var y5: Secret<Vec<U32, 4>> = s5
-  var y6: Secret<Vec<U32, 4>> = s6
-  var y7: Secret<Vec<U32, 4>> = s7
-  var y8: Secret<Vec<U32, 4>> = s8
-  var y9: Secret<Vec<U32, 4>> = s9
-  var y10: Secret<Vec<U32, 4>> = s10
-  var y11: Secret<Vec<U32, 4>> = s11
-  var y12: Secret<Vec<U32, 4>> = t12
-  var y13: Secret<Vec<U32, 4>> = s13
-  var y14: Secret<Vec<U32, 4>> = s14
-  var y15: Secret<Vec<U32, 4>> = s15
-  var z0 = st[0]
-  var z1 = st[1]
-  var z2 = st[2]
-  var z3 = st[3]
-  var z4 = st[4]
-  var z5 = st[5]
-  var z6 = st[6]
-  var z7 = st[7]
-  var z8 = st[8]
-  var z9 = st[9]
-  var z10 = st[10]
-  var z11 = st[11]
-  var z12: Secret<U32> = ctr +% 8u32
-  var z13 = st[13]
-  var z14 = st[14]
-  var z15 = st[15]
-  for (r in 0u64 until 10) {
-    val (a0, b0, c0, d0, e0, f0, g0, h0) = qr2(x0, x4, x8, x12, y0, y4, y8, y12)
-    x0 = a0; x4 = b0; x8 = c0; x12 = d0
-    y0 = e0; y4 = f0; y8 = g0; y12 = h0
-    val (a1, b1, c1, d1, e1, f1, g1, h1) = qr2(x1, x5, x9, x13, y1, y5, y9, y13)
-    x1 = a1; x5 = b1; x9 = c1; x13 = d1
-    y1 = e1; y5 = f1; y9 = g1; y13 = h1
-    val (za1, zb1, zc1, zd1, ze1, zf1, zg1, zh1) = qrs2(z0, z4, z8, z12, z1, z5, z9, z13)
-    z0 = za1; z4 = zb1; z8 = zc1; z12 = zd1
-    z1 = ze1; z5 = zf1; z9 = zg1; z13 = zh1
-    val (a2, b2, c2, d2, e2, f2, g2, h2) = qr2(x2, x6, x10, x14, y2, y6, y10, y14)
-    x2 = a2; x6 = b2; x10 = c2; x14 = d2
-    y2 = e2; y6 = f2; y10 = g2; y14 = h2
-    val (a3, b3, c3, d3, e3, f3, g3, h3) = qr2(x3, x7, x11, x15, y3, y7, y11, y15)
-    x3 = a3; x7 = b3; x11 = c3; x15 = d3
-    y3 = e3; y7 = f3; y11 = g3; y15 = h3
-    val (za3, zb3, zc3, zd3, ze3, zf3, zg3, zh3) = qrs2(z2, z6, z10, z14, z3, z7, z11, z15)
-    z2 = za3; z6 = zb3; z10 = zc3; z14 = zd3
-    z3 = ze3; z7 = zf3; z11 = zg3; z15 = zh3
-    val (a4, b4, c4, d4, e4, f4, g4, h4) = qr2(x0, x5, x10, x15, y0, y5, y10, y15)
-    x0 = a4; x5 = b4; x10 = c4; x15 = d4
-    y0 = e4; y5 = f4; y10 = g4; y15 = h4
-    val (a5, b5, c5, d5, e5, f5, g5, h5) = qr2(x1, x6, x11, x12, y1, y6, y11, y12)
-    x1 = a5; x6 = b5; x11 = c5; x12 = d5
-    y1 = e5; y6 = f5; y11 = g5; y12 = h5
-    val (za5, zb5, zc5, zd5, ze5, zf5, zg5, zh5) = qrs2(z0, z5, z10, z15, z1, z6, z11, z12)
-    z0 = za5; z5 = zb5; z10 = zc5; z15 = zd5
-    z1 = ze5; z6 = zf5; z11 = zg5; z12 = zh5
-    val (a6, b6, c6, d6, e6, f6, g6, h6) = qr2(x2, x7, x8, x13, y2, y7, y8, y13)
-    x2 = a6; x7 = b6; x8 = c6; x13 = d6
-    y2 = e6; y7 = f6; y8 = g6; y13 = h6
-    val (a7, b7, c7, d7, e7, f7, g7, h7) = qr2(x3, x4, x9, x14, y3, y4, y9, y14)
-    x3 = a7; x4 = b7; x9 = c7; x14 = d7
-    y3 = e7; y4 = f7; y9 = g7; y14 = h7
-    val (za7, zb7, zc7, zd7, ze7, zf7, zg7, zh7) = qrs2(z2, z7, z8, z13, z3, z4, z9, z14)
-    z2 = za7; z7 = zb7; z8 = zc7; z13 = zd7
-    z3 = ze7; z4 = zf7; z9 = zg7; z14 = zh7
+// The state of nine blocks at once: w[4i .. 4i + 4) is word i of blocks 0 to 3, w[64 + 4i ..] of
+// blocks 4 to 7, w[128 + i] of block 8. The rounds are functions of it, not one long body, so
+// that their stack frames, which are erased after use, do not add up.
+private fun nineInit(w: &mut Array<Secret<U32>, 144>, st: &Array<Secret<U32>, 16>, ctr: U32) {
+  var i = 0u64
+  while (i < 16u64) decreases (16u64 - i) {
+    val v = Vec<U32, 4>.splat(st[i])
+    v.store(w, 4u64 * i)
+    v.store(w, 64u64 + 4u64 * i)
+    w[128u64 + i] = st[i]
+    i = i + 1u64
   }
-  put4Ks(
-    ks.sub(0u64, 256u64),
-    0u64,
-    x0 +% s0,
-    x1 +% s1,
-    x2 +% s2,
-    x3 +% s3
-  )
-  put4Ks(
-    ks.sub(0u64, 256u64),
-    1u64,
-    x4 +% s4,
-    x5 +% s5,
-    x6 +% s6,
-    x7 +% s7
-  )
-  put4Ks(
-    ks.sub(0u64, 256u64),
-    2u64,
-    x8 +% s8,
-    x9 +% s9,
-    x10 +% s10,
-    x11 +% s11
-  )
-  put4Ks(
-    ks.sub(0u64, 256u64),
-    3u64,
-    x12 +% s12,
-    x13 +% s13,
-    x14 +% s14,
-    x15 +% s15
-  )
-  put4Ks(
-    ks.sub(256u64, 256u64),
-    0u64,
-    y0 +% s0,
-    y1 +% s1,
-    y2 +% s2,
-    y3 +% s3
-  )
-  put4Ks(
-    ks.sub(256u64, 256u64),
-    1u64,
-    y4 +% s4,
-    y5 +% s5,
-    y6 +% s6,
-    y7 +% s7
-  )
-  put4Ks(
-    ks.sub(256u64, 256u64),
-    2u64,
-    y8 +% s8,
-    y9 +% s9,
-    y10 +% s10,
-    y11 +% s11
-  )
-  put4Ks(
-    ks.sub(256u64, 256u64),
-    3u64,
-    y12 +% t12,
-    y13 +% s13,
-    y14 +% s14,
-    y15 +% s15
-  )
-  (Vec<U32, 4>(z0, z1, z2, z3) +% Vec<U32, 4>.load(st, 0)).storeLe(ks, 512u64)
-  (Vec<U32, 4>(z4, z5, z6, z7) +% Vec<U32, 4>.load(st, 4)).storeLe(ks, 528u64)
-  (Vec<U32, 4>(z8, z9, z10, z11) +% Vec<U32, 4>.load(st, 8)).storeLe(ks, 544u64)
-  (Vec<U32, 4>(z12, z13, z14, z15) +% Vec<U32, 4>(ctr +% 8u32, st[13], st[14], st[15])).storeLe(ks, 560u64)
+  (Vec<U32, 4>.splat(ctr) +% Vec<U32, 4>(0, 1, 2, 3)).store(w, 48u64)
+  (Vec<U32, 4>.splat(ctr) +% Vec<U32, 4>(4, 5, 6, 7)).store(w, 112u64)
+  w[140] = ctr +% 8u32
+}
+
+// A quarter round on words a, b, c, d (each below 16; the masks show the prover) of blocks 0 to 7
+private fun nineQr(w: &mut Array<Secret<U32>, 144>, a: U64, b: U64, c: U64, d: U64) {
+  val i = 4u64 * (a & 15u64)
+  val j = 4u64 * (b & 15u64)
+  val k = 4u64 * (c & 15u64)
+  val l = 4u64 * (d & 15u64)
+  val (x0, x1, x2, x3, y0, y1, y2, y3) = qr2(Vec<U32, 4>.load(w, i), Vec<U32, 4>.load(w, j), Vec<U32, 4>.load(w, k),
+    Vec<U32, 4>.load(w, l), Vec<U32, 4>.load(w, 64u64 + i), Vec<U32, 4>.load(w, 64u64 + j),
+    Vec<U32, 4>.load(w, 64u64 + k), Vec<U32, 4>.load(w, 64u64 + l))
+  x0.store(w, i)
+  x1.store(w, j)
+  x2.store(w, k)
+  x3.store(w, l)
+  y0.store(w, 64u64 + i)
+  y1.store(w, 64u64 + j)
+  y2.store(w, 64u64 + k)
+  y3.store(w, 64u64 + l)
+}
+
+// Two quarter rounds of block 8
+private fun nineQrs(w: &mut Array<Secret<U32>, 144>, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64, g: U64, h: U64) {
+  val (x0, x1, x2, x3, y0, y1, y2, y3) = qrs2(w[128u64 + (a & 15u64)], w[128u64 + (b & 15u64)], w[128u64 + (c & 15u64)],
+    w[128u64 + (d & 15u64)], w[128u64 + (e & 15u64)], w[128u64 + (f & 15u64)], w[128u64 + (g & 15u64)],
+    w[128u64 + (h & 15u64)])
+  w[128u64 + (a & 15u64)] = x0
+  w[128u64 + (b & 15u64)] = x1
+  w[128u64 + (c & 15u64)] = x2
+  w[128u64 + (d & 15u64)] = x3
+  w[128u64 + (e & 15u64)] = y0
+  w[128u64 + (f & 15u64)] = y1
+  w[128u64 + (g & 15u64)] = y2
+  w[128u64 + (h & 15u64)] = y3
+}
+
+// Half of the column round, n times, its other half, and the halves of the diagonal round. (n is
+// 1. The compiler folds a function without a loop into its caller, where the frames would add up;
+// the C compiler sees the 1.)
+private fun nineCols(w: &mut Array<Secret<U32>, 144>, n: U64) {
+  var k = 0u64
+  while (k < n) decreases (n - k) {
+    nineQr(w, 0u64, 4u64, 8u64, 12u64)
+    nineQr(w, 1u64, 5u64, 9u64, 13u64)
+    nineQrs(w, 0u64, 4u64, 8u64, 12u64, 1u64, 5u64, 9u64, 13u64)
+    k = k + 1u64
+  }
+}
+
+private fun nineCols2(w: &mut Array<Secret<U32>, 144>, n: U64) {
+  var k = 0u64
+  while (k < n) decreases (n - k) {
+    nineQr(w, 2u64, 6u64, 10u64, 14u64)
+    nineQr(w, 3u64, 7u64, 11u64, 15u64)
+    nineQrs(w, 2u64, 6u64, 10u64, 14u64, 3u64, 7u64, 11u64, 15u64)
+    k = k + 1u64
+  }
+}
+
+private fun nineDiags(w: &mut Array<Secret<U32>, 144>, n: U64) {
+  var k = 0u64
+  while (k < n) decreases (n - k) {
+    nineQr(w, 0u64, 5u64, 10u64, 15u64)
+    nineQr(w, 1u64, 6u64, 11u64, 12u64)
+    nineQrs(w, 0u64, 5u64, 10u64, 15u64, 1u64, 6u64, 11u64, 12u64)
+    k = k + 1u64
+  }
+}
+
+private fun nineDiags2(w: &mut Array<Secret<U32>, 144>, n: U64) {
+  var k = 0u64
+  while (k < n) decreases (n - k) {
+    nineQr(w, 2u64, 7u64, 8u64, 13u64)
+    nineQr(w, 3u64, 4u64, 9u64, 14u64)
+    nineQrs(w, 2u64, 7u64, 8u64, 13u64, 3u64, 4u64, 9u64, 14u64)
+    k = k + 1u64
+  }
+}
+
+// Word i of the four blocks at w[at ..], plus the initial state's
+private inline fun nineSum(w: &Array<Secret<U32>, 144>, st: &Array<Secret<U32>, 16>, at: U64, i: U64): Secret<Vec<U32, 4>> =
+  Vec<U32, 4>.load(w, (at & 64u64) + 4u64 * (i & 15u64)) +% Vec<U32, 4>.splat(st[i & 15u64])
+
+// Four of the blocks as key stream bytes: those at w[at ..], whose counters are c
+private fun nineOut4(o: &mut Array<Secret<U8>, 256>, w: &Array<Secret<U32>, 144>, st: &Array<Secret<U32>, 16>, at: U64,
+  c: Vec<U32, 4>) {
+  var g = 0u64
+  while (g < 3u64) decreases (3u64 - g) {
+    put4Ks(o, g, nineSum(w, st, at, 4u64 * g), nineSum(w, st, at, 4u64 * g + 1u64), nineSum(w, st, at, 4u64 * g + 2u64),
+      nineSum(w, st, at, 4u64 * g + 3u64))
+    g = g + 1u64
+  }
+  put4Ks(o, 3u64, Vec<U32, 4>.load(w, (at & 64u64) + 48u64) +% c, nineSum(w, st, at, 13u64), nineSum(w, st, at, 14u64),
+    nineSum(w, st, at, 15u64))
+}
+
+private fun nineOut(ks: &mut Array<Secret<U8>, 576>, w: &Array<Secret<U32>, 144>, st: &Array<Secret<U32>, 16>, ctr: U32) {
+  nineOut4(ks.sub(0u64, 256u64), w, st, 0u64, Vec<U32, 4>.splat(ctr) +% Vec<U32, 4>(0, 1, 2, 3))
+  nineOut4(ks.sub(256u64, 256u64), w, st, 64u64, Vec<U32, 4>.splat(ctr) +% Vec<U32, 4>(4, 5, 6, 7))
+  (Vec<U32, 4>.load(w, 128u64) +% Vec<U32, 4>.load(st, 0)).storeLe(ks, 512u64)
+  (Vec<U32, 4>.load(w, 132u64) +% Vec<U32, 4>.load(st, 4)).storeLe(ks, 528u64)
+  (Vec<U32, 4>.load(w, 136u64) +% Vec<U32, 4>.load(st, 8)).storeLe(ks, 544u64)
+  (Vec<U32, 4>.load(w, 140u64) +% Vec<U32, 4>(ctr +% 8u32, st[13], st[14], st[15])).storeLe(ks, 560u64)
+}
+
+// Blocks 3r, 3r + 1 and 3r + 2 of cb (r is at most 9; the bound shows the prover)
+private fun polyThree(h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: Secret<U64>, r1: Secret<U64>,
+  s1: Secret<U64>, cb: &Array<U8, 576>, r: U64): (Secret<U64>, Secret<U64>, Secret<U64>) {
+  var p0 = h0
+  var p1 = h1
+  var p2 = h2
+  var k = 0u64
+  while (k < 3u64) decreases (3u64 - k) {
+    val off = 48u64 * (if (r < 10u64) { r } else { 0u64 }) + 16u64 * k
+    val (e0, e1, e2) = polyBlock(p0, p1, p2, r0, r1, s1, cb.loadLe64(off), cb.loadLe64(off + 8u64))
+    p0 = e0; p1 = e1; p2 = e2
+    k = k + 1u64
+  }
+  (p0, p1, p2)
 }
 
 // Blocks 30 .. lim - 1 of cb (lim <= 36): what ten double rounds with three blocks each leave
@@ -570,8 +529,13 @@ private fun polyRest(h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: Secr
   (p0, p1, p2)
 }
 
-// ks9 with Poly1305 interleaved with the rounds: it absorbs the first 16 * lim bytes of cb
-// (30 <= lim <= 36), the chunk of ciphertext before this one.
+private const NO_CT: Array<U8, 576> = [0u8; 576]
+
+// ks = the key stream of blocks ctr .. ctr+8 (576 secret bytes): two 4-way vector batches in
+// lockstep (blocks ctr .. ctr+7) plus one scalar block (ctr+8) in the general-purpose
+// registers, which the vector rounds leave idle. Poly1305 is interleaved with the rounds: it
+// absorbs the first 16 * lim bytes of cb (30 <= lim <= 36), the chunk of ciphertext before this
+// one; with lim = 0, nothing.
 private fun ks9p(ks: &mut Array<Secret<U8>, 576>, cb: &Array<U8, 576>,
   st: &Array<Secret<U32>, 16>, ctr: U32, lim: U64,
   h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, pr0: Secret<U64>, pr1: Secret<U64>,
@@ -579,184 +543,20 @@ private fun ks9p(ks: &mut Array<Secret<U8>, 576>, cb: &Array<U8, 576>,
   var p0 = h0
   var p1 = h1
   var p2 = h2
-  val s0 = Vec<U32, 4>.splat(st[0])
-  val s1 = Vec<U32, 4>.splat(st[1])
-  val s2 = Vec<U32, 4>.splat(st[2])
-  val s3 = Vec<U32, 4>.splat(st[3])
-  val s4 = Vec<U32, 4>.splat(st[4])
-  val s5 = Vec<U32, 4>.splat(st[5])
-  val s6 = Vec<U32, 4>.splat(st[6])
-  val s7 = Vec<U32, 4>.splat(st[7])
-  val s8 = Vec<U32, 4>.splat(st[8])
-  val s9 = Vec<U32, 4>.splat(st[9])
-  val s10 = Vec<U32, 4>.splat(st[10])
-  val s11 = Vec<U32, 4>.splat(st[11])
-  val s12 = Vec<U32, 4>.splat(ctr) +% Vec<U32, 4>(0, 1, 2, 3)
-  val t12 = Vec<U32, 4>.splat(ctr) +% Vec<U32, 4>(4, 5, 6, 7)
-  val s13 = Vec<U32, 4>.splat(st[13])
-  val s14 = Vec<U32, 4>.splat(st[14])
-  val s15 = Vec<U32, 4>.splat(st[15])
-  var x0: Secret<Vec<U32, 4>> = s0
-  var x1: Secret<Vec<U32, 4>> = s1
-  var x2: Secret<Vec<U32, 4>> = s2
-  var x3: Secret<Vec<U32, 4>> = s3
-  var x4: Secret<Vec<U32, 4>> = s4
-  var x5: Secret<Vec<U32, 4>> = s5
-  var x6: Secret<Vec<U32, 4>> = s6
-  var x7: Secret<Vec<U32, 4>> = s7
-  var x8: Secret<Vec<U32, 4>> = s8
-  var x9: Secret<Vec<U32, 4>> = s9
-  var x10: Secret<Vec<U32, 4>> = s10
-  var x11: Secret<Vec<U32, 4>> = s11
-  var x12: Secret<Vec<U32, 4>> = s12
-  var x13: Secret<Vec<U32, 4>> = s13
-  var x14: Secret<Vec<U32, 4>> = s14
-  var x15: Secret<Vec<U32, 4>> = s15
-  var y0: Secret<Vec<U32, 4>> = s0
-  var y1: Secret<Vec<U32, 4>> = s1
-  var y2: Secret<Vec<U32, 4>> = s2
-  var y3: Secret<Vec<U32, 4>> = s3
-  var y4: Secret<Vec<U32, 4>> = s4
-  var y5: Secret<Vec<U32, 4>> = s5
-  var y6: Secret<Vec<U32, 4>> = s6
-  var y7: Secret<Vec<U32, 4>> = s7
-  var y8: Secret<Vec<U32, 4>> = s8
-  var y9: Secret<Vec<U32, 4>> = s9
-  var y10: Secret<Vec<U32, 4>> = s10
-  var y11: Secret<Vec<U32, 4>> = s11
-  var y12: Secret<Vec<U32, 4>> = t12
-  var y13: Secret<Vec<U32, 4>> = s13
-  var y14: Secret<Vec<U32, 4>> = s14
-  var y15: Secret<Vec<U32, 4>> = s15
-  var z0 = st[0]
-  var z1 = st[1]
-  var z2 = st[2]
-  var z3 = st[3]
-  var z4 = st[4]
-  var z5 = st[5]
-  var z6 = st[6]
-  var z7 = st[7]
-  var z8 = st[8]
-  var z9 = st[9]
-  var z10 = st[10]
-  var z11 = st[11]
-  var z12: Secret<U32> = ctr +% 8u32
-  var z13 = st[13]
-  var z14 = st[14]
-  var z15 = st[15]
+  var w: Array<Secret<U32>, 144> = [0u32; 144]
+  nineInit(w, st, ctr)
   for (r in 0u64 until 10) {
-    for (k in 0u64 until 3) {
-      val off = 48u64 * r + 16u64 * k
-      val (e0, e1, e2) =
-        polyBlock(p0, p1, p2, pr0, pr1, ps1, cb.loadLe64(off), cb.loadLe64(off + 8u64))
+    if (lim != 0u64) {
+      val (e0, e1, e2) = polyThree(p0, p1, p2, pr0, pr1, ps1, cb, r)
       p0 = e0; p1 = e1; p2 = e2
     }
-    val (a0, b0, c0, d0, e0, f0, g0, h0) = qr2(x0, x4, x8, x12, y0, y4, y8, y12)
-    x0 = a0; x4 = b0; x8 = c0; x12 = d0
-    y0 = e0; y4 = f0; y8 = g0; y12 = h0
-    val (a1, b1, c1, d1, e1, f1, g1, h1) = qr2(x1, x5, x9, x13, y1, y5, y9, y13)
-    x1 = a1; x5 = b1; x9 = c1; x13 = d1
-    y1 = e1; y5 = f1; y9 = g1; y13 = h1
-    val (za1, zb1, zc1, zd1, ze1, zf1, zg1, zh1) = qrs2(z0, z4, z8, z12, z1, z5, z9, z13)
-    z0 = za1; z4 = zb1; z8 = zc1; z12 = zd1
-    z1 = ze1; z5 = zf1; z9 = zg1; z13 = zh1
-    val (a2, b2, c2, d2, e2, f2, g2, h2) = qr2(x2, x6, x10, x14, y2, y6, y10, y14)
-    x2 = a2; x6 = b2; x10 = c2; x14 = d2
-    y2 = e2; y6 = f2; y10 = g2; y14 = h2
-    val (a3, b3, c3, d3, e3, f3, g3, h3) = qr2(x3, x7, x11, x15, y3, y7, y11, y15)
-    x3 = a3; x7 = b3; x11 = c3; x15 = d3
-    y3 = e3; y7 = f3; y11 = g3; y15 = h3
-    val (za3, zb3, zc3, zd3, ze3, zf3, zg3, zh3) = qrs2(z2, z6, z10, z14, z3, z7, z11, z15)
-    z2 = za3; z6 = zb3; z10 = zc3; z14 = zd3
-    z3 = ze3; z7 = zf3; z11 = zg3; z15 = zh3
-    val (a4, b4, c4, d4, e4, f4, g4, h4) = qr2(x0, x5, x10, x15, y0, y5, y10, y15)
-    x0 = a4; x5 = b4; x10 = c4; x15 = d4
-    y0 = e4; y5 = f4; y10 = g4; y15 = h4
-    val (a5, b5, c5, d5, e5, f5, g5, h5) = qr2(x1, x6, x11, x12, y1, y6, y11, y12)
-    x1 = a5; x6 = b5; x11 = c5; x12 = d5
-    y1 = e5; y6 = f5; y11 = g5; y12 = h5
-    val (za5, zb5, zc5, zd5, ze5, zf5, zg5, zh5) = qrs2(z0, z5, z10, z15, z1, z6, z11, z12)
-    z0 = za5; z5 = zb5; z10 = zc5; z15 = zd5
-    z1 = ze5; z6 = zf5; z11 = zg5; z12 = zh5
-    val (a6, b6, c6, d6, e6, f6, g6, h6) = qr2(x2, x7, x8, x13, y2, y7, y8, y13)
-    x2 = a6; x7 = b6; x8 = c6; x13 = d6
-    y2 = e6; y7 = f6; y8 = g6; y13 = h6
-    val (a7, b7, c7, d7, e7, f7, g7, h7) = qr2(x3, x4, x9, x14, y3, y4, y9, y14)
-    x3 = a7; x4 = b7; x9 = c7; x14 = d7
-    y3 = e7; y4 = f7; y9 = g7; y14 = h7
-    val (za7, zb7, zc7, zd7, ze7, zf7, zg7, zh7) = qrs2(z2, z7, z8, z13, z3, z4, z9, z14)
-    z2 = za7; z7 = zb7; z8 = zc7; z13 = zd7
-    z3 = ze7; z4 = zf7; z9 = zg7; z14 = zh7
+    nineCols(w, 1u64)
+    nineCols2(w, 1u64)
+    nineDiags(w, 1u64)
+    nineDiags2(w, 1u64)
   }
   val (e0, e1, e2) = polyRest(p0, p1, p2, pr0, pr1, ps1, cb, lim)
-  put4Ks(
-    ks.sub(0u64, 256u64),
-    0u64,
-    x0 +% s0,
-    x1 +% s1,
-    x2 +% s2,
-    x3 +% s3
-  )
-  put4Ks(
-    ks.sub(0u64, 256u64),
-    1u64,
-    x4 +% s4,
-    x5 +% s5,
-    x6 +% s6,
-    x7 +% s7
-  )
-  put4Ks(
-    ks.sub(0u64, 256u64),
-    2u64,
-    x8 +% s8,
-    x9 +% s9,
-    x10 +% s10,
-    x11 +% s11
-  )
-  put4Ks(
-    ks.sub(0u64, 256u64),
-    3u64,
-    x12 +% s12,
-    x13 +% s13,
-    x14 +% s14,
-    x15 +% s15
-  )
-  put4Ks(
-    ks.sub(256u64, 256u64),
-    0u64,
-    y0 +% s0,
-    y1 +% s1,
-    y2 +% s2,
-    y3 +% s3
-  )
-  put4Ks(
-    ks.sub(256u64, 256u64),
-    1u64,
-    y4 +% s4,
-    y5 +% s5,
-    y6 +% s6,
-    y7 +% s7
-  )
-  put4Ks(
-    ks.sub(256u64, 256u64),
-    2u64,
-    y8 +% s8,
-    y9 +% s9,
-    y10 +% s10,
-    y11 +% s11
-  )
-  put4Ks(
-    ks.sub(256u64, 256u64),
-    3u64,
-    y12 +% t12,
-    y13 +% s13,
-    y14 +% s14,
-    y15 +% s15
-  )
-  (Vec<U32, 4>(z0, z1, z2, z3) +% Vec<U32, 4>.load(st, 0)).storeLe(ks, 512u64)
-  (Vec<U32, 4>(z4, z5, z6, z7) +% Vec<U32, 4>.load(st, 4)).storeLe(ks, 528u64)
-  (Vec<U32, 4>(z8, z9, z10, z11) +% Vec<U32, 4>.load(st, 8)).storeLe(ks, 544u64)
-  (Vec<U32, 4>(z12, z13, z14, z15) +% Vec<U32, 4>(ctr +% 8u32, st[13], st[14], st[15])).storeLe(ks, 560u64)
+  nineOut(ks, w, st, ctr)
   (e0, e1, e2)
 }
 
@@ -917,7 +717,9 @@ private fun polyTag(f0: Secret<U64>, f1: Secret<U64>, f2: Secret<U64>, k0: Secre
 private fun firstKs(ks: &mut Array<Secret<U8>, 576>, st: &Array<Secret<U32>, 16>, n: U64) {
   if (n <= 64u64) { chacha2s(ks, st) }
   else if (n <= 192u64) { chacha4Ks(ks.sub(0u64, 256u64), st, 0u32) }
-  else { ks9(ks, st, 0u32) }
+  else {
+    val (_, _, _) = ks9p(ks, NO_CT, st, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+  }
 }
 
 // ct = pt xor ChaCha20(key, nonce, counter 1..); tag = Poly1305 over
