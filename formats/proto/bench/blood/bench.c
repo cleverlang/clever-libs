@@ -2,6 +2,7 @@
 // that every program's output can be compared (bench/blood/run.sh).
 //   decode FILE N          decode N times into one arena; every field is folded, as the others do
 //   decode-fresh FILE N    the same, the arena allocated and freed every time
+//   parse FILE N           decode and look at nothing: the codec alone (the others have no such mode)
 //   encode FILE N          decode once, encode N times into one buffer
 //   encode-fresh FILE N    the same, the buffer allocated and freed every time
 //   roundtrip FILE N       both, N times, and the bytes compared at the end
@@ -76,14 +77,14 @@ int main(int argc, char **argv) {
     free(a); cap *= 2; a = malloc(cap * 8);
   }
   u64 dcap = n + 32, o = 0; uint8_t *d = malloc(dcap);
-  int fresh = strstr(mode, "-fresh") != 0, dec = !strncmp(mode, "decode", 6), rt = !strcmp(mode, "roundtrip"), vf = !strcmp(mode, "verify");
+  int fresh = strstr(mode, "-fresh") != 0, ps = !strcmp(mode, "parse"), dec = ps || !strncmp(mode, "decode", 6), rt = !strcmp(mode, "roundtrip"), vf = !strcmp(mode, "verify");
   if (dec && fresh) free(a);
   if (!dec && fresh) free(d);
   for (u64 i = 0; i < it; i++) {
     if (dec || rt || vf) {
       if (dec && fresh) a = malloc(cap * 8);
       if (clever_proto_is_error(clever_proto_decode_LogBatch(t, n, a, cap))) die("decode");
-      if (!rt) acc = vf ? fold(t, a, 1, &nrec) : mix(acc, fold(t, a, 0, &nrec));
+      if (ps) acc += a[i % 8 + 1]; else if (!rt) acc = vf ? fold(t, a, 1, &nrec) : mix(acc, fold(t, a, 0, &nrec));
       if (dec && fresh) free(a);
     }
     if (!dec) {

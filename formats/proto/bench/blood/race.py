@@ -3,10 +3,11 @@
 
     race.py [--rounds R] [--rows A,B] NAME=PROGRAM ... --data DIR
 
-Clever's programs (NAME starting with `clever`) take the encoded file where the others build
+Clever's programs and C++ protobuf's (bench.c, bench.cpp; NAME starts with `clever` or `cpp`) take the encoded file where the others build
 the batch themselves. The time of one iteration is (t(hi) - t(lo)) / (hi - lo), t the CPU time
 of a whole process, so the set-up is not counted. The programs alternate, in an order that
-rotates every round; the table has the median of the rounds. Outputs of `decode` are compared.
+rotates every round; the table has the least of the rounds and their median in brackets: far
+apart, something else was running, and the row says nothing. Outputs of `decode` are compared.
 """
 import os, resource, statistics, subprocess, sys
 
@@ -15,6 +16,8 @@ ROWS = {  # row: (Clever's mode, file, the others' arguments, lo, hi)
     "decode-fresh": ("decode-fresh", "tel.pb", ["decode", "@"], 1, 5),
     "encode": ("encode", "tel.pb", ["encode", "50000"], 1, 9),
     "encode-fresh": ("encode-fresh", "tel.pb", ["encode-fresh", "50000"], 1, 9),
+    "parse": ("parse", "tel.pb", None, 1, 7),  # bench.c and bench.cpp only
+    "parse-long": ("parse", "long.pb", None, 1, 7),
     "roundtrip": ("roundtrip", "tel.pb", ["roundtrip", "@"], 1, 5),
     "decode-long": ("decode", "long.pb", ["decode", "@"], 1, 5),
     "encode-long": ("encode", "long.pb", ["encode-long", "20000"], 1, 9),
@@ -40,19 +43,21 @@ def main():
     for row in rows:
         mode, f, other, lo, hi = ROWS[row]
         path = os.path.join(data, f)
+        if other is None and not all(n.startswith(("clever", "cpp")) for n, _ in progs):
+            continue
         ts, sums = {n: [] for n, _ in progs}, {}
         for r in range(rounds):
             for n, p in progs[r % len(progs):] + progs[:r % len(progs)]:
-                base = [p, mode, path] if n.startswith("clever") else [p] + [path if x == "@" else x for x in other]
+                base = [p, "decode-reuse" if n == "cpp-reuse" and mode.startswith("decode") else mode, path] if n.startswith(("clever", "cpp")) else [p] + [path if x == "@" else x for x in other]
                 t0, _ = run(base + [str(lo)])
                 t1, out = run(base + [str(hi)])
                 ts[n].append((t1 - t0) / (hi - lo) * 1e3)
-                if "checksum=" in out and row != "roundtrip":
+                if "checksum=" in out and row != "roundtrip" and not row.startswith("parse"):
                     sums[n] = out.split("checksum=")[1].split()[0]
         if len(set(sums.values())) > 1:
             sys.exit(f"{row}: the checksums differ: {sums}")
         mb = os.path.getsize(path) / 1e6
-        print(f"{row:13s} " + "  ".join(f"{n} {statistics.median(v):7.2f} ({mb / statistics.median(v):5.2f} GB/s)" for n, v in ts.items()), flush=True)
+        print(f"{row:12s} " + "  ".join(f"{n} {min(v):.2f} [{statistics.median(v):.2f}] {mb / min(v):.2f} GB/s |" for n, v in ts.items()), flush=True)
 
 
 main()
