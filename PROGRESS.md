@@ -70,7 +70,7 @@ loosely. Rust was not rerun in this sprint, so no new Rust ratios are claimed.
 Gate for 2-5, run once on the combined tree at `9ab01d0` (the three commits before it were not
 tested separately): 184/184 unit checks under ASan+UBSan, Yamux TCP and QUIC UDP live tests,
 5/5 + 39/39 laws, `clever secrets` with the one expected declassification. The strict
-`--require-noabort` C/Wasm builds were first run for wins 6-9. Live Rust interop was not run.
+`--require-noabort` C/Wasm builds and live Rust interop were first run for wins 6-9.
 
 ### 6. Bucket-ordered closest-K, free-slot hint, word-wide CPL
 
@@ -130,4 +130,8 @@ The drivers are not in the repository. Kademlia routing is covered by model test
 
 Run once on the combined tree, not per commit: 191/191 unit checks under ASan+UBSan, Yamux TCP and
 QUIC UDP live tests, 5/5 + 39/39 laws, `clever secrets` with the one expected declassification, and
-strict `--require-noabort` C and Wasm builds of `src/api.clvr`. Live Rust interop was not run.
+strict `--require-noabort` C and Wasm builds of `src/api.clvr`.
+
+Live interop with rust-libp2p 0.57.1 over TCP (Noise, Yamux, identify, ping, GossipSub, Kademlia),
+Clever side under ASan+UBSan: Clever client to Rust server and Rust client to Clever server both
+passed, 3 of 3 runs each.
