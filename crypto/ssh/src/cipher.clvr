@@ -1772,23 +1772,46 @@ private inline fun acc8(ctx: &Array<Secret<U8>, 1552>, lo: Secret<Vec<U64, 2>>, 
   hi: Secret<Vec<U64, 2>>, y: Secret<Vec<U64, 2>>, c: &Array<U8, 256>, at: U64, k: U64)
   : (Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>) {
   val p = at & 128u64
+  val (l1, m1, h1) = acc(ctx, lo, mid, hi, y ^ revHalves(Vec<U8, 16>.loadLe(c, p)), k +% 7u64)
+  val (l2, m2, h2) = acc(ctx, l1, m1, h1, revHalves(Vec<U8, 16>.loadLe(c, p +% 16u64)), k +% 6u64)
+  val (l3, m3, h3) = acc(ctx, l2, m2, h2, revHalves(Vec<U8, 16>.loadLe(c, p +% 32u64)), k +% 5u64)
+  val (l4, m4, h4) = acc(ctx, l3, m3, h3, revHalves(Vec<U8, 16>.loadLe(c, p +% 48u64)), k +% 4u64)
+  val (l5, m5, h5) = acc(ctx, l4, m4, h4, revHalves(Vec<U8, 16>.loadLe(c, p +% 64u64)), k +% 3u64)
+  val (l6, m6, h6) = acc(ctx, l5, m5, h5, revHalves(Vec<U8, 16>.loadLe(c, p +% 80u64)), k +% 2u64)
+  val (l7, m7, h7) = acc(ctx, l6, m6, h6, revHalves(Vec<U8, 16>.loadLe(c, p +% 96u64)), k +% 1u64)
+  acc(ctx, l7, m7, h7, revHalves(Vec<U8, 16>.loadLe(c, p +% 112u64)), k)
+}
+
+// the same sum, the first block multiplied last
+private inline fun acc8Late(ctx: &Array<Secret<U8>, 1552>, lo: Secret<Vec<U64, 2>>, mid: Secret<Vec<U64, 2>>,
+  hi: Secret<Vec<U64, 2>>, y: Secret<Vec<U64, 2>>, c: &Array<U8, 256>, at: U64, k: U64)
+  : (Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>) {
+  val p = at & 128u64
   val (l1, m1, h1) = acc(ctx, lo, mid, hi, revHalves(Vec<U8, 16>.loadLe(c, p +% 16u64)), k +% 6u64)
   val (l2, m2, h2) = acc(ctx, l1, m1, h1, revHalves(Vec<U8, 16>.loadLe(c, p +% 32u64)), k +% 5u64)
   val (l3, m3, h3) = acc(ctx, l2, m2, h2, revHalves(Vec<U8, 16>.loadLe(c, p +% 48u64)), k +% 4u64)
   val (l4, m4, h4) = acc(ctx, l3, m3, h3, revHalves(Vec<U8, 16>.loadLe(c, p +% 64u64)), k +% 3u64)
   val (l5, m5, h5) = acc(ctx, l4, m4, h4, revHalves(Vec<U8, 16>.loadLe(c, p +% 80u64)), k +% 2u64)
   val (l6, m6, h6) = acc(ctx, l5, m5, h5, revHalves(Vec<U8, 16>.loadLe(c, p +% 96u64)), k +% 1u64)
-  val (l7, m7, h7) = acc(ctx, l6, m6, h6, revHalves(Vec<U8, 16>.loadLe(c, p +% 112u64)), k +% 0u64)
+  val (l7, m7, h7) = acc(ctx, l6, m6, h6, revHalves(Vec<U8, 16>.loadLe(c, p +% 112u64)), k)
   acc(ctx, l7, m7, h7, y ^ revHalves(Vec<U8, 16>.loadLe(c, p)), k +% 7u64)
 }
 
-// y absorbs the sixteen blocks of c against H^16 .. H^1, one reduction for the sixteen.
-// The first block, the one y is added to, is multiplied last: the other fifteen products do not wait
-// for the reduction before.
+// y absorbs the sixteen blocks of c against H^16 .. H^1, one reduction for the sixteen. Alone
+// (group16Late) the first block, the one y is added to, is multiplied last: the other fifteen products
+// do not wait for the reduction before. Between AES rounds (group16) that wait is hidden, and the
+// order of the blocks, the order they become ciphertext in, is the faster one.
 private inline fun group16(ctx: &Array<Secret<U8>, 1552>, y: Secret<Vec<U64, 2>>, c: &Array<U8, 256>): Secret<Vec<U64, 2>> {
   val z = Vec<U64, 2>.splat(0u64)
+  val (l1, m1, h1) = acc8(ctx, z, z, z, swapHalves(y), c, 0u64, 8u64)
+  val (l2, m2, h2) = acc8(ctx, l1, m1, h1, z, c, 128u64, 0u64)
+  polyvalReduce(l2, m2, h2)
+}
+
+private inline fun group16Late(ctx: &Array<Secret<U8>, 1552>, y: Secret<Vec<U64, 2>>, c: &Array<U8, 256>): Secret<Vec<U64, 2>> {
+  val z = Vec<U64, 2>.splat(0u64)
   val (l1, m1, h1) = acc8(ctx, z, z, z, z, c, 128u64, 0u64)
-  val (l2, m2, h2) = acc8(ctx, l1, m1, h1, swapHalves(y), c, 0u64, 8u64)
+  val (l2, m2, h2) = acc8Late(ctx, l1, m1, h1, swapHalves(y), c, 0u64, 8u64)
   polyvalReduce(l2, m2, h2)
 }
 
@@ -1823,7 +1846,7 @@ private fun ghashTail(ctx: &Array<Secret<U8>, 1552>, y0: Secret<Vec<U64, 2>>, ct
 // y absorbs group g of ct (its sixteen blocks at 256 g), if ct holds all of it
 private inline fun ghashGroup(ctx: &Array<Secret<U8>, 1552>, y: Secret<Vec<U64, 2>>, ct: &Bytes, g: U64): Secret<Vec<U64, 2>> {
   val off = 256u64 *% g
-  if (g < 0x100000u64 && off <= ct.len && ct.len - off >= 256u64) { group16(ctx, y, ct.sub(off, 256u64)) } else { y }
+  if (g < 0x100000u64 && off <= ct.len && ct.len - off >= 256u64) { group16Late(ctx, y, ct.sub(off, 256u64)) } else { y }
 }
 
 // y absorbs the groups g0 .. g1 - 1 of ct
