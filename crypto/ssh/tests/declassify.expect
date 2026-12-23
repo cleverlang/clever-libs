@@ -20,8 +20,7 @@ cipher.clvr cpLength 1
 cipher.clvr nonceWords 2
 cipher.clvr crypted 1
 cipher.clvr xorIn 2
-cipher.clvr gcmSeal 2
-cipher.clvr gcmOpen 2
+cipher.clvr gcmOpen 1
 edbase.clvr x25519Base 1
 kex.clvr kexinitWrite 1
 kex.clvr dh 1

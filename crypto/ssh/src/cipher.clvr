@@ -1805,7 +1805,8 @@ fun cpOpenBulk(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, pkt: &Byt
 // secret results (SPEC-v1 section 8.3): nothing here declassifies to reach them.
 //
 // A context (Secret<U8>, 1552 bytes): the key schedule (aes.clvr: 176 bytes) at 0, zeros,
-// H^1 .. H^16 with their halves exchanged at GCM_HK, the powers H^9 .. H^16 at GCM_H16 and
+// Karatsuba's operands h0 ^ h1 of H^1 .. H^16 at GCM_KK (8 bytes each), H^1 .. H^16 with their halves
+// exchanged at GCM_HK, the powers H^9 .. H^16 at GCM_H16 and
 // H^1 .. H^8 at GCM_H (16 bytes each), then the 12-byte IV's fixed part and counter at GCM_IV.
 // Sixteen blocks share a reduction.
 
@@ -1813,6 +1814,7 @@ const GCM_CTX: U64 = 1552u64
 const GCM_H: U64 = 1408u64
 const GCM_H16: U64 = 1280u64
 const GCM_HK: U64 = 1024u64
+const GCM_KK: U64 = 896u64
 const GCM_IV: U64 = 1536u64
 
 private inline fun swapHalves(x: Secret<Vec<U64, 2>>): Secret<Vec<U64, 2>> = shuffle2(x, x, 1, 0)
@@ -1841,6 +1843,10 @@ private inline fun power(ctx: &Array<Secret<U8>, 1552>, k: U64): Secret<Vec<U64,
 // H^(k + 1) with its halves exchanged (gcmInit), at GCM_HK
 private inline fun powerS(ctx: &Array<Secret<U8>, 1552>, k: U64): Secret<Vec<U64, 2>> =
   Vec<U64, 2>.loadLe(ctx, GCM_HK +% 16u64 *% (k & 15u64))
+
+// h0 ^ h1 of H^(k + 1) in lane 0 and of H^(k + 2) in lane 1, for k < 15
+private inline fun powerK(ctx: &Array<Secret<U8>, 1552>, k: U64): Secret<Vec<U64, 2>> =
+  Vec<U64, 2>.loadLe(ctx, GCM_KK +% 8u64 *% (k & 15u64))
 
 // A block of GHASH input with the bytes of each half reversed: the POLYVAL block with its halves
 // exchanged (x1, x0). One instruction (REV64) where the whole reversal takes two.
@@ -1873,25 +1879,24 @@ private inline fun acc8(ctx: &Array<Secret<U8>, 1552>, lo: Secret<Vec<U64, 2>>, 
   acc(ctx, l7, m7, h7, revHalves(Vec<U8, 16>.loadLe(c, p +% 112u64)), k)
 }
 
-// the same sum, the first block multiplied last
-private inline fun acc8Late(ctx: &Array<Secret<U8>, 1552>, lo: Secret<Vec<U64, 2>>, mid: Secret<Vec<U64, 2>>,
-  hi: Secret<Vec<U64, 2>>, y: Secret<Vec<U64, 2>>, c: &Array<U8, 256>, at: U64, k: U64)
+// a step for two blocks by Karatsuba, a with H^(k + 2) and b with H^(k + 1): six products, not eight, and the
+// two share the preparation of the operands. mid also holds lo and hi, taken away once at the end.
+private inline fun acc2(ctx: &Array<Secret<U8>, 1552>, lo: Secret<Vec<U64, 2>>, mid: Secret<Vec<U64, 2>>,
+  hi: Secret<Vec<U64, 2>>, a: Secret<Vec<U64, 2>>, b: Secret<Vec<U64, 2>>, k: U64)
   : (Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>) {
-  val p = at & 128u64
-  val (l1, m1, h1) = acc(ctx, lo, mid, hi, revHalves(Vec<U8, 16>.loadLe(c, p +% 16u64)), k +% 6u64)
-  val (l2, m2, h2) = acc(ctx, l1, m1, h1, revHalves(Vec<U8, 16>.loadLe(c, p +% 32u64)), k +% 5u64)
-  val (l3, m3, h3) = acc(ctx, l2, m2, h2, revHalves(Vec<U8, 16>.loadLe(c, p +% 48u64)), k +% 4u64)
-  val (l4, m4, h4) = acc(ctx, l3, m3, h3, revHalves(Vec<U8, 16>.loadLe(c, p +% 64u64)), k +% 3u64)
-  val (l5, m5, h5) = acc(ctx, l4, m4, h4, revHalves(Vec<U8, 16>.loadLe(c, p +% 80u64)), k +% 2u64)
-  val (l6, m6, h6) = acc(ctx, l5, m5, h5, revHalves(Vec<U8, 16>.loadLe(c, p +% 96u64)), k +% 1u64)
-  val (l7, m7, h7) = acc(ctx, l6, m6, h6, revHalves(Vec<U8, 16>.loadLe(c, p +% 112u64)), k)
-  acc(ctx, l7, m7, h7, y ^ revHalves(Vec<U8, 16>.loadLe(c, p)), k +% 7u64)
+  val sa = powerS(ctx, k +% 1u64)
+  val sb = powerS(ctx, k)
+  val x = shuffle2(b, a, 0, 2) ^ shuffle2(b, a, 1, 3)
+  val hk = powerK(ctx, k)
+  (eor3(lo, clmulHi(a, sa), clmulHi(b, sb)), eor3(mid, clmulLo(x, hk), clmulHi(x, hk)), eor3(hi, clmulLo(a, sa), clmulLo(b, sb)))
 }
 
-// y absorbs the sixteen blocks of c against H^16 .. H^1, one reduction for the sixteen. Alone
-// (group16Late) the first block, the one y is added to, is multiplied last: the other fifteen products
-// do not wait for the reduction before. Between AES rounds (group16) that wait is hidden, and the
-// order of the blocks, the order they become ciphertext in, is the faster one.
+// y absorbs the sixteen blocks of c against H^16 .. H^1, one reduction for the sixteen.
+//   group16     between AES rounds (sealing), in the order the blocks become ciphertext. Four products a block
+//               (acc) and no operand to prepare.
+//   group16Late alone (opening, where the tag comes first). Three products a block (acc2): the multiplier is the
+//               limit on Zen 5, which this makes a sixth faster; Apple's cores lose 2 to 3%. The two blocks y
+//               goes into are multiplied last: the others do not wait for the reduction before.
 private inline fun group16(ctx: &Array<Secret<U8>, 1552>, y: Secret<Vec<U64, 2>>, c: &Array<U8, 256>): Secret<Vec<U64, 2>> {
   val z = Vec<U64, 2>.splat(0u64)
   val (l1, m1, h1) = acc8(ctx, z, z, z, swapHalves(y), c, 0u64, 8u64)
@@ -1901,9 +1906,15 @@ private inline fun group16(ctx: &Array<Secret<U8>, 1552>, y: Secret<Vec<U64, 2>>
 
 private inline fun group16Late(ctx: &Array<Secret<U8>, 1552>, y: Secret<Vec<U64, 2>>, c: &Array<U8, 256>): Secret<Vec<U64, 2>> {
   val z = Vec<U64, 2>.splat(0u64)
-  val (l1, m1, h1) = acc8(ctx, z, z, z, z, c, 128u64, 0u64)
-  val (l2, m2, h2) = acc8Late(ctx, l1, m1, h1, swapHalves(y), c, 0u64, 8u64)
-  polyvalReduce(l2, m2, h2)
+  val (l0, m0, h0) = acc2(ctx, z, z, z, revHalves(Vec<U8, 16>.loadLe(c, 32u64)), revHalves(Vec<U8, 16>.loadLe(c, 48u64)), 12u64)
+  val (l1, m1, h1) = acc2(ctx, l0, m0, h0, revHalves(Vec<U8, 16>.loadLe(c, 64u64)), revHalves(Vec<U8, 16>.loadLe(c, 80u64)), 10u64)
+  val (l2, m2, h2) = acc2(ctx, l1, m1, h1, revHalves(Vec<U8, 16>.loadLe(c, 96u64)), revHalves(Vec<U8, 16>.loadLe(c, 112u64)), 8u64)
+  val (l3, m3, h3) = acc2(ctx, l2, m2, h2, revHalves(Vec<U8, 16>.loadLe(c, 128u64)), revHalves(Vec<U8, 16>.loadLe(c, 144u64)), 6u64)
+  val (l4, m4, h4) = acc2(ctx, l3, m3, h3, revHalves(Vec<U8, 16>.loadLe(c, 160u64)), revHalves(Vec<U8, 16>.loadLe(c, 176u64)), 4u64)
+  val (l5, m5, h5) = acc2(ctx, l4, m4, h4, revHalves(Vec<U8, 16>.loadLe(c, 192u64)), revHalves(Vec<U8, 16>.loadLe(c, 208u64)), 2u64)
+  val (l6, m6, h6) = acc2(ctx, l5, m5, h5, revHalves(Vec<U8, 16>.loadLe(c, 224u64)), revHalves(Vec<U8, 16>.loadLe(c, 240u64)), 0u64)
+  val (l7, m7, h7) = acc2(ctx, l6, m6, h6, swapHalves(y) ^ revHalves(Vec<U8, 16>.loadLe(c, 0u64)), revHalves(Vec<U8, 16>.loadLe(c, 16u64)), 14u64)
+  polyvalReduce(l7, eor3(m7, l7, h7), h7)
 }
 
 // GHASH of the length field (the associated data), the body ct (whole blocks) and their bit
@@ -1967,6 +1978,7 @@ fun gcmInit(ctx: &mut Array<Secret<U8>, 1552>, key: &Array<Secret<U8>, 16>, iv: 
   for (k in 0u64 until 16u64) {
     p.storeLe(ctx, (if (k < 8u64) { GCM_H } else { GCM_H16 }) +% 16u64 *% (k & 7u64))
     swapHalves(p).storeLe(ctx, GCM_HK +% 16u64 *% k)
+    ctx.storeLe64(GCM_KK +% 8u64 *% k, p.lane(0) ^ p.lane(1))
     p = polyvalMul(p, h)
   }
   ctx.sub(GCM_IV, 12u64).copyFrom(iv)
@@ -2112,8 +2124,37 @@ private fun ctrXor(o: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, iv0: U64, iv1: 
   }
 }
 
+// A body of at most 112 bytes (a payload of at most GCM_SMALL): the batch that masks the tag encrypts all of it.
+const GCM_SMALL: U64 = 107u64
+
+private fun gcmSealSmall(out: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, count: U64, payload: &Bytes, pad: &Array<U8, 32>): U64 {
+  val len = payload.len
+  if (len == 0u64 || len > GCM_SMALL) { return SSH_ERR_SIZE }
+  val p = padLen(len, 16u64, 0u64)
+  val n = len +% 1u64 +% p
+  if (p > 32u64 || n > 112u64 || out.len < 20u64 || out.len - 20u64 < n || len > out.len - 5u64) { return SSH_ERR_SPACE }
+  val hdr = bswap32(n.truncU32())
+  out.sub(0u64, 4u64).storeLe32(0u64, hdr)
+  out[4] = p.truncU8()
+  out.sub(5u64, len).copyFrom(payload)
+  for (i in 0u64 until p) { if (5u64 +% len +% i < out.len && i < 32u64) { out[5u64 +% len +% i] = pad[i] } }
+  val (iv0, iv1) = nonceWords(ctx, count)
+  var first: Array<Secret<U8>, 128> = [0u8; 128]
+  aesCtr8(first, ctx.sub(0u64, 1408u64), iv0, iv1, 1u32, 2u32)
+  xorIn(out.sub(4u64, n), first, 16u64)
+  var t: Array<Secret<U8>, 16> = [0u8; 16]
+  val (y0, y1) = ghashTail(ctx, ghashHead(ctx, hdr), out.sub(4u64, n), 0u64)
+  tagOf(t, y0, y1, first)
+  val end = n + 4u64
+  putTag(out.sub(end, 16u64), t)
+  end + 16u64
+}
+
 // Seals payload as the context's packet number count; the packet's length, or an error.
-fun gcmSeal(out: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, count: U64, payload: &Bytes, pad: &Array<U8, 32>): U64 {
+inline fun gcmSeal(out: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, count: U64, payload: &Bytes, pad: &Array<U8, 32>): U64 =
+  if (payload.len <= GCM_SMALL) { gcmSealSmall(out, ctx, count, payload, pad) } else { gcmSealBulk(out, ctx, count, payload, pad) }
+
+fun gcmSealBulk(out: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, count: U64, payload: &Bytes, pad: &Array<U8, 32>): U64 {
   val len = payload.len
   if (len == 0u64 || len > MAX_PAYLOAD) { return SSH_ERR_SIZE }
   val p = padLen(len, 16u64, 0u64)
@@ -2158,8 +2199,7 @@ fun gcmSeal(out: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, count: U64, payload:
     tagOf(t, y0, y1, first)
   }
   val end = n + 4u64
-  out.sub(end, 16u64).storeLe64(0u64, declassify(t.loadLe64(0u64)))
-  out.sub(end, 16u64).storeLe64(8u64, declassify(t.loadLe64(8u64)))
+  putTag(out.sub(end, 16u64), t)
   end + 16u64
 }
 
@@ -2177,9 +2217,7 @@ fun gcmOpen(out: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, count: U64, pkt: &By
   var t: Array<Secret<U8>, 16> = [0u8; 16]
   gcmTag(t, ctx, hdr, pkt.sub(4u64, n), first)
   val end = n + 4u64
-  val diff = (pkt.sub(end, 16u64).loadLe64(0u64) ^ t.loadLe64(0u64)) |
-    (pkt.sub(end, 16u64).loadLe64(8u64) ^ t.loadLe64(8u64))
-  if (declassify(diff != 0u64)) { return SSH_ERR_MAC }
+  if (tagBad(pkt.sub(end, 16u64), t)) { return SSH_ERR_MAC }
   val padl = declassify(pkt[4] ^ first[16]).toU64()
   if (!framePadOk(n, padl)) { return SSH_ERR_FORMAT }
   val m = n - 1u64                               // the payload and the padding

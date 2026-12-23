@@ -29,16 +29,17 @@ two sessions, and overstated the 16 KiB GCM open (they had its baseline at 7609;
 | `b922c65` | X25519 carries stay in flags; vector table scan, lazy subtractions, real doublings in the comb |
 | `666b238` | GCM seal hashes blocks in ciphertext order; the open keeps the first block last |
 | `1f50a26` | ML-KEM: vector CBD and rejection sampling, two NTT layers per pass |
-| small-packet commit (follows `1f50a26`) | ChaCha20-Poly1305: separate path for bodies up to 128 bytes |
+| `48d7e48` | ChaCha20-Poly1305: separate path for bodies up to 128 bytes |
+| GCM commit (follows `48d7e48`) | GCM on Zen 5: paired Karatsuba for the open, a small path for the 64 B seal |
 
 | row | baseline | now | speedup | instructions |
 |---|---:|---:|---:|---:|
-| GCM seal 64 B | 136 | 157 | **0.87x** | 1029 -> 1124 |
-| GCM seal 1 KiB | 559 | 536 | 1.04x | 3993 -> 4136 |
-| GCM seal 16 KiB | 6959 | 5581 | 1.25x | 50061 -> 42767 |
-| GCM open 64 B | 159 | 146 | 1.09x | 1112 -> 1123 |
-| GCM open 1 KiB | 558 | 527 | 1.06x | 4088 -> 4186 |
-| GCM open 16 KiB | 7040 | 5560 | 1.27x | 50028 -> 43174 |
+| GCM seal 64 B | 137 | 124 | 1.10x | 1029 -> 1019 |
+| GCM seal 1 KiB | 560 | 534 | 1.05x | 3993 -> 4027 |
+| GCM seal 16 KiB | 6968 | 5629 | 1.24x | 50061 -> 42777 |
+| GCM open 64 B | 158 | 146 | 1.08x | 1110 -> 1123 |
+| GCM open 1 KiB | 557 | 542 | 1.03x | 4081 -> 4161 |
+| GCM open 16 KiB | 7045 | 5701 | 1.24x | 50028 -> 42731 |
 | ChaCha seal 64 B | 935 | 716 | 1.31x | 2728 -> 2155 |
 | ChaCha open 64 B | 911 | 732 | 1.24x | 2670 -> 2121 |
 | ChaCha 1 KiB, 16 KiB | | | 1.00x | unchanged |
@@ -51,7 +52,49 @@ two sessions, and overstated the 16 KiB GCM open (they had its baseline at 7609;
 | hybrid client finish | 90628 | 85719 | 1.06x | 430916 -> 397640 |
 | openssh-key-v1 | 31627 | 30084 | 1.05x | 185944 -> 154213 |
 
-The 64 B GCM seal is slower than the baseline: its frame, erased after each call, grew.
+### Zen 5 (EPYC 9B45), wall time in ns
+
+clang 23 `-O3 -march=native`, one pinned core under `/tmp/bvc.lock`, minimum of three interleaved runs. The host
+is shared; these are the quiet runs. GCM rows are from the last commit, the others from `48d7e48` (same code).
+
+| row | baseline | now | speedup |
+|---|---:|---:|---:|
+| GCM seal 64 B | 38 | 37 | 1.03x |
+| GCM seal 1 KiB | 188 | 206 | **0.91x** |
+| GCM seal 16 KiB | 2514 | 2501 | 1.01x |
+| GCM open 64 B | 45 | 44 | 1.02x |
+| GCM open 1 KiB | 209 | 225 | **0.93x** |
+| GCM open 16 KiB | 2960 | 2971 | 1.00x |
+| ChaCha seal 64 B | 199 | 172 | 1.16x |
+| ChaCha open 64 B | 185 | 160 | 1.16x |
+| X25519 | 22720 | 21149 | 1.07x |
+| X25519 fixed base | 14785 | 8908 | 1.66x |
+| Ed25519 sign | 15552 | 9660 | 1.61x |
+| Ed25519 verify | 35912 | 35786 | 1.00x |
+| hybrid client init | 24116 | 17082 | 1.41x |
+| hybrid server | 48018 | 39589 | 1.21x |
+| hybrid client finish | 33978 | 31432 | 1.08x |
+| openssh-key-v1 | 15941 | 10071 | 1.58x |
+
+- 1 KiB GCM is still 7 to 9% slower than the baseline on Zen 5. A likely part of it: the body is cut into pieces that
+  together encrypt 80 blocks where 72 would do.
+- GCM gains nothing on Zen 5 at 16 KiB. The first rewrite (`b752b22` to `48d7e48`) made the open 17% slower
+  there; an earlier note here claimed a gain, measured against a bad baseline. The multiplier is the limit, and
+  Clever 0.4.2 has only 128-bit `clmulLo` / `clmulHi`; the CPU's 512-bit VPCLMULQDQ is out of reach without a compiler change.
+- No rival has been measured on Zen 5.
+
+### Memory
+
+Peak resident size of the bench process: 2.0 MB before and after on the Mac, 11.7 and 11.8 MB on Linux. The library
+allocates nothing.
+
+### `--full` checks
+
+Run once, in parts on Linux, at `48d7e48`: 1,000,000 fuzz cases under ASan/UBSan (with the gate's 200,000), 20,000
+replayed cases on the direct wasm module, 34 of 34 law mutants refuted, 51 of 52 planted bugs killed. The 52nd was
+stale since `b752b22` (its text was gone, so it tested nothing); it is retargeted and killed. After the last GCM commit
+the gate and its 10 GCM mutants ran again, not the rest of `--full`. `tests/run.sh` was not run as one script.
+`bench/run.sh` was not rerun (the Mac was never quiet), so `BENCHMARKS.md` and the README still hold older numbers.
 
 Rivals, measured once at the start of the sprint in another process (russh / OpenSSH): GCM 16 KiB seal 6541 / 6740,
 open 8261 / 6580; `openssh-key-v1` 32300 / about 12000.
