@@ -14,7 +14,7 @@ package ssh
 
 @noabort(strict)
 export fun ssh_session_init(st: &mut Array<U64, 256>, pb: &mut Array<U8, 12288>,
-  ks: &mut Array<Secret<U8>, 5728>, server: Bool) { sessionInit(st, pb, ks, server) }
+  ks: &mut Array<Secret<U8>, 5728>, server: U8) { sessionInit(st, pb, ks, server != 0u8) }
 
 // Erases a session.
 @noabort(strict)
@@ -187,8 +187,8 @@ export fun ssh_channel_adjust(st: &mut Array<U64, 256>, out: &mut Bytes, id: U64
 export fun ssh_channel_signal(st: &mut Array<U64, 256>, out: &mut Bytes, id: U64, msg: U64): U64 = chanSignal(st, out, id, msg)
 
 @noabort(strict)
-export fun ssh_channel_request(st: &Array<U64, 256>, out: &mut Bytes, id: U64, kind: &Bytes, reply: Bool,
-  body: &Bytes): U64 = chanRequest(st, out, id, kind, reply, body)
+export fun ssh_channel_request(st: &Array<U64, 256>, out: &mut Bytes, id: U64, kind: &Bytes, reply: U8,
+  body: &Bytes): U64 = chanRequest(st, out, id, kind, reply != 0u8, body)
 
 // Takes a channel message (90 .. 100); ev: chanIn. An error ends the session.
 @noabort(strict)
@@ -268,13 +268,13 @@ export fun ssh_kdf(out: &mut Array<Secret<U8>, 64>, k: &Array<Secret<U8>, 40>, k
 }
 
 @noabort(strict)
-export fun ssh_kexinit_write(out: &mut Bytes, server: Bool, cookie: &Array<Secret<U8>, 96>): U64 = kexinitWrite(out, server, cookie)
+export fun ssh_kexinit_write(out: &mut Bytes, server: U8, cookie: &Array<Secret<U8>, 96>): U64 = kexinitWrite(out, server != 0u8, cookie)
 
 @noabort(strict)
 export fun ssh_kexinit_parse(b: &Bytes, ki: &mut Array<U64, 128>): U64 = kexinitParse(b, ki)
 
 @noabort(strict)
-export fun ssh_negotiate(ki: &Array<U64, 128>, server: Bool, r: &mut Array<U64, 8>): U64 = negotiate(ki, server, r)
+export fun ssh_negotiate(ki: &Array<U64, 128>, server: U8, r: &mut Array<U64, 8>): U64 = negotiate(ki, server != 0u8, r)
 
 // ---- primitives and wire types (for tests and hosts) -----------------------------------------------------------
 
@@ -354,4 +354,4 @@ export fun ssh_pad_len(n: U64, block: U64, hdr: U64): U64 = padLen(n, block, hdr
 
 // The phase after a message (kex.clvr), for tests.
 @noabort(strict)
-export fun ssh_phase_next(phase: U64, initial: Bool, dh: U64, msg: U64): U64 = phaseNext(phase, initial, dh, msg)
+export fun ssh_phase_next(phase: U64, initial: U8, dh: U64, msg: U64): U64 = phaseNext(phase, initial != 0u8, dh, msg)
