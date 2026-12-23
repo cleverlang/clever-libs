@@ -13,3 +13,25 @@ Every landed change passed the whole gate (`tests/run.sh` steps) and a word-for-
    bounds guards. Now one 64-lane number-format check, a 3-op/16 B fused block sum and a 64-lane name scan where only two adjacent
    dots need the component check; anything else falls to the unchanged general path, which owns every rejection.
    10k-small-files `next` 1529 -> 446 ins/entry (72.8 -> 25.5 ns); `scan_all` 1998 -> 917 ins (127 -> 69 ns).
+2. **16-lane kernels.** Change 1 made the *direct* Wasm module slower (7.4 -> 23 ms on scan-10k-small): that emitter scalarizes
+   64-lane vectors. The same kernels on 16 lanes fix it (1.06-1.44 ms, original module 3.5-4.3 ms in the same paired run; LLVM
+   module 0.97-1.11 ms) and are faster natively too. Wasm timings vary with engine tier-up.
+
+## Baseline vs current (native, M5 Max)
+
+| Workload | Baseline ins/entry | Current | Baseline ns/entry | Current |
+|---|---:|---:|---:|---:|
+| 10k-small-files, `next` | 1529 | 411 | 73.9 | 19.8 |
+| 10k-small-files, `scan_all` (with digest) | 2000 | 881 | 127.1 | 66.9 |
+| write-5k-files | 2043 | 1699 | 125-135 | 108-110 |
+
+RSS was not measured. No comparison with GNU tar or Blood `pkg/tar` has been run yet.
+
+## Next
+
+- Rivals: GNU tar 1.35 and Blood 0.0.19 (`~/bvc/bl/blood`) are on `clevergcp`; work under `~/bvc/c2/lib-tar`.
+- Digest: the serial FNV-1a chain (about 4 cycles/byte) now dominates `scan_all`.
+- Writer: profile order is `copyBytes`, `write_entry`, checksum, `zeroFill`, `validateDotDotOnly` (still a byte loop in
+  `validatePathSlice`; the adjacent-dots filter applies there too).
+- General path: PAX, links and USTAR prefix entries still take the old route (mixed-repo-tree `next` was 1317 ins after change 1).
+- `BENCHMARKS.md` and `bench/results/` still hold the old published numbers; rerun `bench/run.sh 11` on a quiet machine.

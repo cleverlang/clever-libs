@@ -42,16 +42,33 @@ inline fun hsumU16x8(v: Vec<U16, 8>): U64 =
 // (TarProofs.Checksum.simd_fused_lane_exact, .simd_fused_lane_no_overflow).
 fun blockSum(h: &Bytes): U64 {
   if (h.len != BLOCK_SIZE) { return 0u64 }
-  var all = Vec<U16, 32>.splat(0u16)
-  var odd = Vec<U16, 32>.splat(0u16)
+  // Four 16-byte accumulators, not one of 64: the direct Wasm emitter has SIMD for 128 bits only.
+  var a0 = Vec<U16, 8>.splat(0u16)
+  var a1 = Vec<U16, 8>.splat(0u16)
+  var a2 = Vec<U16, 8>.splat(0u16)
+  var a3 = Vec<U16, 8>.splat(0u16)
+  var o0 = Vec<U16, 8>.splat(0u16)
+  var o1 = Vec<U16, 8>.splat(0u16)
+  var o2 = Vec<U16, 8>.splat(0u16)
+  var o3 = Vec<U16, 8>.splat(0u16)
   for (k in 0u64 until 8u64) {
-    val u = Vec<U16, 32>.from(Vec<U8, 64>.loadLe(h, k * 64u64))
-    all = all +% u
-    odd = odd +% (u >> 8)
+    val base = k << 6
+    val u0 = Vec<U16, 8>.from(ldVec16(h, base))
+    val u1 = Vec<U16, 8>.from(ldVec16(h, base +% 16u64))
+    val u2 = Vec<U16, 8>.from(ldVec16(h, base +% 32u64))
+    val u3 = Vec<U16, 8>.from(ldVec16(h, base +% 48u64))
+    a0 = a0 +% u0
+    a1 = a1 +% u1
+    a2 = a2 +% u2
+    a3 = a3 +% u3
+    o0 = o0 +% (u0 >> 8)
+    o1 = o1 +% (u1 >> 8)
+    o2 = o2 +% (u2 >> 8)
+    o3 = o3 +% (u3 >> 8)
   }
-  val s32 = all -% (odd << 8) +% odd
-  val s16 = lowHalf(s32) +% highHalf(s32)
-  val q = Vec<U64, 2>.from(lowHalf(s16) +% highHalf(s16)) // 8 lanes, each <= 4 * 4080 = 16320
+  val all = (a0 +% a1) +% (a2 +% a3)
+  val odd = (o0 +% o1) +% (o2 +% o3)
+  val q = Vec<U64, 2>.from(all -% (odd << 8) +% odd) // 8 lanes, each <= 4 * 4080 = 16320
   val m = 0x0000_FFFF_0000_FFFFu64
   val d = (q.lane(0) & m) +% ((q.lane(0) >> 16) & m) +% (q.lane(1) & m) +% ((q.lane(1) >> 16) & m)
   (d & 0xFFFF_FFFFu64) +% (d >> 32)

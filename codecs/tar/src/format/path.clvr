@@ -109,17 +109,28 @@ fun scanHeaderNameFast(buf: &Bytes, off: U64, maxLen: U64, flags: U64): U64 {
   if (sawDot) { 256u64 | maxLen } else { maxLen }
 }
 
+// Bit i is set if byte i of the 64 bytes a, b, c, d equals x.
+inline fun laneMask4(a: Vec<U8, 16>, b: Vec<U8, 16>, c: Vec<U8, 16>, d: Vec<U8, 16>, x: U8): U64 {
+  val s = Vec<U8, 16>.splat(x)
+  laneMask(a.eq(s)) | (laneMask(b.eq(s)) << 16) | (laneMask(c.eq(s)) << 32) | (laneMask(d.eq(s)) << 48)
+}
+
 // Length of the header name h[0..100) if it is 1..63 bytes long and plainly confined, else 0
 // (which only means: use scanHeaderNameFast). A component ".." needs two adjacent dots, so a
 // name without them, without '\\', without a leading '/' and without ':' at 1 passes every rule.
 fun plainNameLen(h: &Bytes): U64 {
   if (h.len != BLOCK_SIZE) { return 0u64 }
-  val v = Vec<U8, 64>.loadLe(h, 0u64)
-  val nul = laneMask(v.eq(Vec<U8, 64>.splat(CH_NUL)))
-  if (nul == 0u64) { return 0u64 }
   if (h[0] == CH_SLASH || h[1] == CH_COLON) { return 0u64 }
-  if (anyNonZero(v.eq(Vec<U8, 64>.splat(CH_BSLASH)))) { return 0u64 }
-  val dot = laneMask(v.eq(Vec<U8, 64>.splat(CH_DOT)))
+  val v0 = ldVec16(h, 0u64)
+  val v1 = ldVec16(h, 16u64)
+  val v2 = ldVec16(h, 32u64)
+  val v3 = ldVec16(h, 48u64)
+  val nul = laneMask4(v0, v1, v2, v3, CH_NUL)
+  if (nul == 0u64) { return 0u64 }
+  val bs = Vec<U8, 16>.splat(CH_BSLASH)
+  val anyBs = Vec<U64, 2>.from((v0.eq(bs) | v1.eq(bs)) | (v2.eq(bs) | v3.eq(bs)))
+  if ((anyBs.lane(0) | anyBs.lane(1)) != 0u64) { return 0u64 }
+  val dot = laneMask4(v0, v1, v2, v3, CH_DOT)
   if ((dot & (dot >> 1)) != 0u64) { return 0u64 }
   ctz(nul)
 }

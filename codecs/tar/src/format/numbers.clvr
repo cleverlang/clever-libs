@@ -34,19 +34,19 @@ inline fun decodeOctal11(w0: U64, w3: U64): U64 =
 
 // True if mode, uid, gid (7 octal digits), size, mtime (11) and chksum (6) of the header `h` are
 // all digits, each padded to the end of its field by NULs or spaces: the form almost every
-// writer emits. One 64-byte comparison over [100..164); typeflag and linkname lanes are ignored.
+// writer emits. One masked comparison over [100..156).
 fun plainNumbers(h: &Bytes): Bool {
   if (h.len != BLOCK_SIZE) { return false }
-  val v = Vec<U8, 64>.loadLe(h, 100u64)
-  val mask = Vec<U64, 8>(
-    0xDFF8_F8F8_F8F8_F8F8u64, 0xDFF8_F8F8_F8F8_F8F8u64, 0xDFF8_F8F8_F8F8_F8F8u64,
-    0xF8F8_F8F8_F8F8_F8F8u64, 0xF8F8_F8F8_DFF8_F8F8u64, 0xDFF8_F8F8_F8F8_F8F8u64,
-    0xDFDF_F8F8_F8F8_F8F8u64, 0u64)
-  val want = Vec<U64, 8>(
-    0x0030_3030_3030_3030u64, 0x0030_3030_3030_3030u64, 0x0030_3030_3030_3030u64,
-    0x3030_3030_3030_3030u64, 0x3030_3030_0030_3030u64, 0x0030_3030_3030_3030u64,
-    0x0000_3030_3030_3030u64, 0u64)
-  !anyNonZero((Vec<U64, 8>.from(v) & mask) ^ want)
+  val d7 = 0xDFF8_F8F8_F8F8_F8F8u64
+  val z7 = 0x0030_3030_3030_3030u64
+  val w0 = Vec<U64, 2>.from(ldVec16(h, 100u64))
+  val w1 = Vec<U64, 2>.from(ldVec16(h, 116u64))
+  val w2 = Vec<U64, 2>.from(ldVec16(h, 132u64))
+  val bad = ((w0 & Vec<U64, 2>(d7, d7)) ^ Vec<U64, 2>(z7, z7))
+    | ((w1 & Vec<U64, 2>(d7, 0xF8F8_F8F8_F8F8_F8F8u64)) ^ Vec<U64, 2>(z7, 0x3030_3030_3030_3030u64))
+    | ((w2 & Vec<U64, 2>(0xF8F8_F8F8_DFF8_F8F8u64, d7)) ^ Vec<U64, 2>(0x3030_3030_0030_3030u64, z7))
+  val sum = (ld64(h, H_CHKSUM_OFF) & 0xDFDF_F8F8_F8F8_F8F8u64) ^ 0x0000_3030_3030_3030u64
+  (bad.lane(0) | bad.lane(1) | sum) == 0u64
 }
 
 // Fast path for 12-byte fields (size, mtime): 11 octal digits + NUL/SP.
