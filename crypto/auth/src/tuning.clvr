@@ -1,5 +1,7 @@
 package auth
 
-// HMAC-SHA256 on the compiler's vector SHA-256 intrinsics (true: C, where Arm has the instructions
-// and x86-64 is still faster than on scalars) or on scalars (false: tools/dist.sh sets it for Wasm).
-const SHA256_VECTOR: Bool = true
+// Vector code paths: HMAC-SHA256 on the compiler's SHA-256 intrinsics, 16- and 64-character Base64url
+// blocks, the 16-byte '.' search. True for C (Arm has the instructions, x86-64 is still faster than on
+// scalars). tools/dist.sh sets it to false for Wasm: the modules use no SIMD, and vectors emulated
+// lane by lane are slower than the scalar paths.
+const VECTOR_PATHS: Bool = true

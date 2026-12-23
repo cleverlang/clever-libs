@@ -122,28 +122,32 @@ fun b64urlEncodeRange(src: &Bytes, off: U64, len: U64, out: &mut Bytes): U64 {
   var p = off
   var o = 0u64
   // 48 bytes -> 64 characters
-  while (p < end && end - p >= 48u64) decreases (end - p) {
-    if (end > src.len || o > out.len || out.len - o < 64u64) { return err(E_CAPACITY) }
-    val (a, b, c) = deinterleave3(Vec<U8, 48>.loadLe(src, p))
-    val mask = Vec<U8, 16>.splat(63)
-    interleave4(
-      b64urlChars16(a >> 2),
-      b64urlChars16(((a << 4) | (b >> 4)) & mask),
-      b64urlChars16(((b << 2) | (c >> 6)) & mask),
-      b64urlChars16(c & mask)).storeLe(out, o)
-    p = p + 48u64
-    o = o +% 64u64
+  if (VECTOR_PATHS) {
+    while (p < end && end - p >= 48u64) decreases (end - p) {
+      if (end > src.len || o > out.len || out.len - o < 64u64) { return err(E_CAPACITY) }
+      val (a, b, c) = deinterleave3(Vec<U8, 48>.loadLe(src, p))
+      val mask = Vec<U8, 16>.splat(63)
+      interleave4(
+        b64urlChars16(a >> 2),
+        b64urlChars16(((a << 4) | (b >> 4)) & mask),
+        b64urlChars16(((b << 2) | (c >> 6)) & mask),
+        b64urlChars16(c & mask)).storeLe(out, o)
+      p = p + 48u64
+      o = o +% 64u64
+    }
   }
   // 12 bytes (of a 16-byte load) -> 16 characters
-  while (p < end && end - p >= 16u64) decreases (end - p) {
-    if (end > src.len || o > out.len || out.len - o < 16u64) { return err(E_CAPACITY) }
-    val t = Vec<U32, 4>.from(tbl16(Vec<U8, 16>.loadLe(src, p),
-      Vec<U8, 16>(2, 1, 0, 255, 5, 4, 3, 255, 8, 7, 6, 255, 11, 10, 9, 255)))
-    val x = (t >> 18) | ((t >> 4) & Vec<U32, 4>.splat(0x3F00)) |
-      ((t << 10) & Vec<U32, 4>.splat(0x3F0000)) | ((t & Vec<U32, 4>.splat(0x3F)) << 24)
-    b64urlChars16(Vec<U8, 16>.from(x)).storeLe(out, o)
-    p = p + 12u64
-    o = o +% 16u64
+  if (VECTOR_PATHS) {
+    while (p < end && end - p >= 16u64) decreases (end - p) {
+      if (end > src.len || o > out.len || out.len - o < 16u64) { return err(E_CAPACITY) }
+      val t = Vec<U32, 4>.from(tbl16(Vec<U8, 16>.loadLe(src, p),
+        Vec<U8, 16>(2, 1, 0, 255, 5, 4, 3, 255, 8, 7, 6, 255, 11, 10, 9, 255)))
+      val x = (t >> 18) | ((t >> 4) & Vec<U32, 4>.splat(0x3F00)) |
+        ((t << 10) & Vec<U32, 4>.splat(0x3F0000)) | ((t & Vec<U32, 4>.splat(0x3F)) << 24)
+      b64urlChars16(Vec<U8, 16>.from(x)).storeLe(out, o)
+      p = p + 12u64
+      o = o +% 16u64
+    }
   }
   while (p < end && end - p >= 3u64) decreases (end - p) {
     val b0 = at(src, p).toU32()
@@ -185,32 +189,36 @@ fun b64urlDecodeRange(src: &Bytes, off: U64, len: U64, out: &mut Bytes): U64 {
   var p = off
   var o = 0u64
   // 64 characters -> 48 bytes; one test per block covers all its characters
-  while (p < end && end - p >= 64u64) decreases (end - p) {
-    if (end > src.len || o > out.len || out.len - o < 48u64) { return err(E_CAPACITY) }
-    val (ca, cb, cc, cd) = deinterleave4(Vec<U8, 64>.loadLe(src, p))
-    val a = b64urlValues16(ca)
-    val b = b64urlValues16(cb)
-    val c = b64urlValues16(cc)
-    val d = b64urlValues16(cd)
-    if (anyNonZero((a | b | c | d | ca | cb | cc | cd) & Vec<U8, 16>.splat(128))) { return err(E_BAD_BASE64) }
-    interleave3((a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d).storeLe(out, o)
-    p = p + 64u64
-    o = o +% 48u64
+  if (VECTOR_PATHS) {
+    while (p < end && end - p >= 64u64) decreases (end - p) {
+      if (end > src.len || o > out.len || out.len - o < 48u64) { return err(E_CAPACITY) }
+      val (ca, cb, cc, cd) = deinterleave4(Vec<U8, 64>.loadLe(src, p))
+      val a = b64urlValues16(ca)
+      val b = b64urlValues16(cb)
+      val c = b64urlValues16(cc)
+      val d = b64urlValues16(cd)
+      if (anyNonZero((a | b | c | d | ca | cb | cc | cd) & Vec<U8, 16>.splat(128))) { return err(E_BAD_BASE64) }
+      interleave3((a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d).storeLe(out, o)
+      p = p + 64u64
+      o = o +% 48u64
+    }
   }
   // 16 characters -> 12 bytes, stored as 8 + 4 so nothing past the decoded length is written
-  while (p < end && end - p >= 16u64) decreases (end - p) {
-    if (end > src.len || o > out.len || out.len - o < 12u64) { return err(E_CAPACITY) }
-    val ch = Vec<U8, 16>.loadLe(src, p)
-    val v = b64urlValues16(ch)
-    if (anyNonZero((v | ch) & Vec<U8, 16>.splat(128))) { return err(E_BAD_BASE64) }
-    val x = Vec<U32, 4>.from(v)
-    val t = ((x & Vec<U32, 4>.splat(0x3F)) << 18) | ((x & Vec<U32, 4>.splat(0x3F00)) << 4) |
-      ((x >> 10) & Vec<U32, 4>.splat(0xFC0)) | (x >> 24)
-    val r = tbl16(Vec<U8, 16>.from(t), Vec<U8, 16>(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 255, 255, 255, 255))
-    out.storeLe64(o, Vec<U64, 2>.from(r).lane(0))
-    out.storeLe32(o +% 8u64, Vec<U32, 4>.from(r).lane(2))
-    p = p + 16u64
-    o = o +% 12u64
+  if (VECTOR_PATHS) {
+    while (p < end && end - p >= 16u64) decreases (end - p) {
+      if (end > src.len || o > out.len || out.len - o < 12u64) { return err(E_CAPACITY) }
+      val ch = Vec<U8, 16>.loadLe(src, p)
+      val v = b64urlValues16(ch)
+      if (anyNonZero((v | ch) & Vec<U8, 16>.splat(128))) { return err(E_BAD_BASE64) }
+      val x = Vec<U32, 4>.from(v)
+      val t = ((x & Vec<U32, 4>.splat(0x3F)) << 18) | ((x & Vec<U32, 4>.splat(0x3F00)) << 4) |
+        ((x >> 10) & Vec<U32, 4>.splat(0xFC0)) | (x >> 24)
+      val r = tbl16(Vec<U8, 16>.from(t), Vec<U8, 16>(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 255, 255, 255, 255))
+      out.storeLe64(o, Vec<U64, 2>.from(r).lane(0))
+      out.storeLe32(o +% 8u64, Vec<U32, 4>.from(r).lane(2))
+      p = p + 16u64
+      o = o +% 12u64
+    }
   }
   while (p < end && end - p >= 4u64) decreases (end - p) {
     val v0 = b64urlDecTab(at(src, p))

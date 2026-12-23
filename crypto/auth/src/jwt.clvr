@@ -70,7 +70,7 @@ private fun jwtSplit(token: &Bytes): JwtParts {
     var k = 0u64
     var step = 1u64
     var dot = at(token, i) == 46u8
-    if (!dot && token.len - i >= 16u64) {
+    if (VECTOR_PATHS && !dot && token.len - i >= 16u64) {
       val hit = Vec<U64, 2>.from(Vec<U8, 16>.loadLe(token, i).eq(Vec<U8, 16>.splat(46)))
       val lo = hit.lane(0)
       val hi = hit.lane(1)

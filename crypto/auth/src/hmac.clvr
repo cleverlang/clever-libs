@@ -116,7 +116,7 @@ private fun sha256CompressScalarSec(st: &mut Array<Secret<U32>, 8>, blk: &Array<
 
 // Secret block (key blocks, padded tails).
 private fun sha256CompressSec(st: &mut Array<Secret<U32>, 8>, blk: &Array<Secret<U8>, 64>) {
-  if (!SHA256_VECTOR) {
+  if (!VECTOR_PATHS) {
     sha256CompressScalarSec(st, blk)
     return
   }
@@ -130,7 +130,7 @@ private fun sha256CompressSec(st: &mut Array<Secret<U32>, 8>, blk: &Array<Secret
 
 // Whole 64-byte blocks of public message under a secret state, read in place.
 private fun sha256BlocksSec(st: &mut Array<Secret<U32>, 8>, m: &Bytes) {
-  if (!SHA256_VECTOR) {
+  if (!VECTOR_PATHS) {
     var p: Array<Secret<U8>, 64> = [0u8; 64]
     for (i, blk in m.chunksExact(64)) {
       for (j in 0u64 until 64u64) { p[j] = blk[j] }
