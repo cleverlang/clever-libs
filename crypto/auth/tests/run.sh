@@ -83,6 +83,8 @@ tools/heavy.sh bash -c "
   $OUT/test_vectors_asan
 "
 
+echo "   $(tests/p256.sh)"
+
 step "5. ASan/UBSan differential fuzzing (205,000 cases vs ciborium, coset, jsonwebtoken, OpenSSL 4.1.0)"
 tools/heavy.sh bash -c "
   set -euo pipefail
