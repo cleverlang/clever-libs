@@ -3,7 +3,8 @@ package utf8
 // The lengths of the transcodes of valid input (docs/DESIGN.md §1): sums over the input
 // units, counted in vector lanes and added up before a lane can overflow. Four sums that do
 // not depend on each other, because one would cost its latency for every vector; the last
-// vector is filled up with zeros, whose count is taken off again. The per-unit formulas are
+// vector ends at the end of the input and overlaps the one before (inputs shorter than a vector are
+// filled up with zeros, whose count is taken off again). The per-unit formulas are
 // the reference (src/tested.clvr).
 
 inline fun sum8(a: Vec<U8, 16>): U64 {
@@ -19,6 +20,13 @@ inline fun sum32(a: Vec<U32, 4>): U64 {
   val s = (w & Vec<U64, 2>.splat(0xFFFF_FFFFu64)) +% (w >> 32)
   s.lane(0) +% s.lane(1)
 }
+
+// all ones in the last r lanes (r at most the number of lanes): of the vector that ends at the
+// end of the input, those not counted yet
+inline fun last8(r: U64): Vec<U8, 16> =
+  Vec<U8, 16>.splat((16u64 -% r).truncU8()).lt(Vec<U8, 16>(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))
+inline fun last32(r: U64): Vec<U32, 4> =
+  Vec<U32, 4>.splat((4u64 -% r).truncU32()).lt(Vec<U32, 4>(1u32, 2u32, 3u32, 4u32))
 
 // ---- one input unit ---------------------------------------------------------------------------
 
@@ -62,6 +70,9 @@ fun utf16LenFromUtf8(s: &Bytes): U64 {
     if (n - i >= 16u64) {
       a = a -% units16Lanes(Vec<U8, 16>.loadLe(s, i))
       i = i + 16u64
+    } else if (n >= 16u64) {
+      a = a -% (units16Lanes(Vec<U8, 16>.loadLe(s, n - 16u64)) & last8(n - i))
+      break
     } else {
       a = a -% units16Lanes(Vec<U8, 16>.loadPartial(s, i, n - i))
       c = c -% (16u64 - (n - i))
@@ -100,6 +111,9 @@ fun utf8LenFromLatin1(s: &Bytes): U64 {
     if (n - i >= 16u64) {
       a = a +% (Vec<U8, 16>.loadLe(s, i) >> 7)
       i = i + 16u64
+    } else if (n >= 16u64) {
+      a = a +% ((Vec<U8, 16>.loadLe(s, n - 16u64) >> 7) & last8(n - i))
+      break
     } else {
       a = a +% (Vec<U8, 16>.loadPartial(s, i, n - i) >> 7)
       break
@@ -147,6 +161,9 @@ fun utf8LenFromUtf16(s: &Slice<U16>): U64 {
     if (n - i >= 16u64) {
       a = a -% lessThan3(Vec<U16, 8>.load(s, i), Vec<U16, 8>.load(s, i + 8u64))
       i = i + 16u64
+    } else if (n >= 16u64) {
+      a = a -% (lessThan3(Vec<U16, 8>.load(s, n - 16u64), Vec<U16, 8>.load(s, n - 8u64)) & last8(n - i))
+      break
     } else {
       val k0 = if (n - i >= 8u64) { 8u64 } else { n - i }
       a = a -% lessThan3(Vec<U16, 8>.loadPartial(s, i, k0), Vec<U16, 8>.loadPartial(s, i + k0, n - i - k0))
@@ -189,6 +206,9 @@ fun utf8LenFromUtf32(s: &Slice<U32>): U64 {
     if (n - i >= 4u64) {
       a = a -% moreThan1(Vec<U32, 4>.load(s, i))
       i = i + 4u64
+    } else if (n >= 4u64) {
+      a = a -% (moreThan1(Vec<U32, 4>.load(s, n - 4u64)) & last32(n - i))
+      break
     } else {
       a = a -% moreThan1(Vec<U32, 4>.loadPartial(s, i, n - i))
       break

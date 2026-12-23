@@ -1,0 +1,85 @@
+package utf8
+
+// UTF-16 and UTF-32 validation for x86-64 with AVX2: vectors that only say whether a run of 512
+// units is well formed; the scalar code finds the error in the run that is not.
+
+// Non-zero where a high surrogate is not followed by a low one, or a low one not preceded by
+// a high one: `x` 16 units, `y` the 16 units one later.
+inline fun unpaired(x: Vec<U16, 16>, y: Vec<U16, 16>): Vec<U16, 16> {
+  val m = Vec<U16, 16>.splat(0xFC00u16)
+  (x & m).eq(Vec<U16, 16>.splat(0xD800u16)) ^ (y & m).eq(Vec<U16, 16>.splat(0xDC00u16))
+}
+
+fun utf16Validate(s: &Slice<U16>): U64 {
+  val n = s.len
+  // every unit before `i` is checked, but that a high surrogate at i - 1 has its low one at i
+  var i = 0u64
+  if (n > 0u64 && (s[0] & 0xFC00u16) == 0xDC00u16) { return err(SURROGATE, 0u64) }
+  for (run in 0u64 until n) {
+    if (i > n || n - i < 65u64) { break }
+    val start = i
+    var e0 = Vec<U16, 16>.splat(0u16)
+    var e1 = Vec<U16, 16>.splat(0u16)
+    var e2 = Vec<U16, 16>.splat(0u16)
+    var e3 = Vec<U16, 16>.splat(0u16)
+    for (k in 0u64 until 8u64) {
+      if (i > n || n - i < 65u64) { break }
+      e0 = e0 | unpaired(Vec<U16, 16>.load(s, i + 0u64), Vec<U16, 16>.load(s, i + 1u64))
+      e1 = e1 | unpaired(Vec<U16, 16>.load(s, i + 16u64), Vec<U16, 16>.load(s, i + 17u64))
+      e2 = e2 | unpaired(Vec<U16, 16>.load(s, i + 32u64), Vec<U16, 16>.load(s, i + 33u64))
+      e3 = e3 | unpaired(Vec<U16, 16>.load(s, i + 48u64), Vec<U16, 16>.load(s, i + 49u64))
+      i = i + 64u64
+    }
+    if (anyNonZero((e0 | e1) | (e2 | e3))) { return utf16ValidateFrom(s, runStart(s, start)) }
+  }
+  // the last units, while no surrogate is near (the last vector overlaps the one before)
+  if (runStart(s, i) != i) { return utf16ValidateFrom(s, runStart(s, i)) }
+  for (k in 0u64 until 5u64) {
+    if (i >= n) { return n }
+    val r = n - i
+    val v = if (r >= 16u64) { Vec<U16, 16>.load(s, i) } else if (n >= 16u64) { Vec<U16, 16>.load(s, n - 16u64) } else { Vec<U16, 16>.loadPartial(s, i, r) }
+    if (anyNonZero((v & Vec<U16, 16>.splat(0xF800u16)).eq(Vec<U16, 16>.splat(0xD800u16)))) { break }
+    i = i + (if (r >= 16u64) { 16u64 } else { r })
+  }
+  if (i >= n) { n } else { utf16ValidateFrom(s, i) }
+}
+
+// Where the scalar code starts for the units from `i`: at the high surrogate before, if any.
+inline fun runStart(s: &Slice<U16>, i: U64): U64 =
+  if (i > 0u64 && i <= s.len && (s[i - 1u64] & 0xFC00u16) == 0xD800u16) { i - 1u64 } else { i }
+
+// A scalar value c gives (c ^ 0xD800) - 0x800 (mod 2^32) below 0x10F800; surrogates wrap
+// around to the top and everything above 0x10FFFF stays above.
+inline fun scalarKey(v: Vec<U32, 8>): Vec<U32, 8> =
+  (v ^ Vec<U32, 8>.splat(0xD800u32)) -% Vec<U32, 8>.splat(0x800u32)
+
+fun utf32Validate(s: &Slice<U32>): U64 {
+  val n = s.len
+  var i = 0u64
+  for (run in 0u64 until n) {
+    if (i > n || n - i < 32u64) { break }
+    val start = i
+    var m0 = Vec<U32, 8>.splat(0u32)
+    var m1 = m0
+    var m2 = m0
+    var m3 = m0
+    for (k in 0u64 until 16u64) {
+      if (i > n || n - i < 32u64) { break }
+      m0 = max(m0, scalarKey(Vec<U32, 8>.load(s, i + 0u64)))
+      m1 = max(m1, scalarKey(Vec<U32, 8>.load(s, i + 8u64)))
+      m2 = max(m2, scalarKey(Vec<U32, 8>.load(s, i + 16u64)))
+      m3 = max(m3, scalarKey(Vec<U32, 8>.load(s, i + 24u64)))
+      i = i + 32u64
+    }
+    val m = max(max(m0, m1), max(m2, m3))
+    if (anyNonZero(Vec<U32, 8>.splat(0x10F7FFu32).lt(m))) { return utf32ValidateFrom(s, start) }
+  }
+  for (k in 0u64 until 4u64) {
+    if (i >= n) { return n }
+    val r = n - i
+    val v = if (r >= 8u64) { Vec<U32, 8>.load(s, i) } else if (n >= 8u64) { Vec<U32, 8>.load(s, n - 8u64) } else { Vec<U32, 8>.loadPartial(s, i, r) }
+    if (anyNonZero(Vec<U32, 8>.splat(0x10F7FFu32).lt(scalarKey(v)))) { break }
+    i = i + (if (r >= 8u64) { 8u64 } else { r })
+  }
+  if (i >= n) { n } else { utf32ValidateFrom(s, i) }
+}
