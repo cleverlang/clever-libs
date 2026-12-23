@@ -49,9 +49,9 @@ references.
 | `src/errors.clvr` | results and errors: a value, or `0 - code` |
 | `src/tables.clvr` | zig-zag orders, standard quantization and Huffman tables, the quality scaling |
 | `src/bits.clvr` | the entropy-coded segment's bit reader: 64-bit MSB-first buffer, 0xFF stuffing, markers |
-| `src/huffdec.clvr` | Huffman decoding tables from a DHT segment: canonical codes, the 10-bit fused lookup, the long-code path |
+| `src/huffdec.clvr` | Huffman decoding tables from a DHT segment: canonical codes, the 10-bit fused lookup, the pair tables, the long-code path |
 | `src/markers.clvr` | the marker walk: SOI, APPn/COM, DQT, DHT, SOF0/1/2, DRI, SOS, RSTn, EOI; frame geometry |
-| `src/scan.clvr` | sequential MCU decoding with fused dequantization |
+| `src/scan.clvr` | sequential MCU decoding |
 | `src/prog.clvr` | progressive scans: DC/AC first and refinement passes, EOB runs, the coefficient store |
 | `src/idct.clvr` | the 8x8 IDCT in `Vec<U16, 8>` / `Vec<U32, 4>` lanes, with DC-only and sparse variants |
 | `src/upsample.clvr` | the fancy and replicating upsamplers |
@@ -104,9 +104,21 @@ Decoding has two modes, chosen from the headers:
   dependency chain, which is what bounds a Huffman decoder's speed. Codes longer than 10
   bits are resolved without a loop: the canonical limits do not decrease with the length,
   so the length is 11 plus the number of limits the 16-bit window has reached.
-- **Fused dequantization.** In strip mode each coefficient is multiplied by its quantizer
-  as it is stored (in zig-zag order, so the table is read in step), and the decoder knows
-  the position of the last nonzero coefficient without looking at the block.
+- **Pair tables.** That chain is still one lookup a symbol, so the AC tables of a sequential
+  strip scan (and of progressive AC first scans of at least 1024 blocks) get a second table
+  made from the first: one 10-bit lookup gives up to two coefficients, and an EOB after
+  them. The entry holds the bits to skip, both positions and values, and a bound `m`: it
+  applies at position `k` when `k + m <= 64`, which is exactly the block's own rule that
+  nothing runs past coefficient 63 and nothing follows it (law `pair_applies`). Anything
+  else takes the one-symbol path, which reports the errors. Both values are always stored,
+  the second first, so an entry with one coefficient costs no branch.
+- **Dequantization** is a vector multiply as the IDCT loads the block. The decoder knows the
+  position of the last coefficient without looking at the block.
+- **Progressive AC scans** have one component. A first scan skips all the blocks of an EOB
+  run in a row at once. A refinement makes a 64-bit mask of the block's nonzero
+  coefficients in zig-zag order (`lookup64`), finds the place of a new coefficient with bit
+  operations, and applies the correction bits, which are close to random, without a branch
+  (law `refine_branch_free`).
 - **Restart intervals** reset the predictors and the bit buffer; the marker must be the
   expected RSTn at exactly the expected byte.
 
@@ -118,17 +130,13 @@ ten in zig-zag order, which keeps it in the top-left 4x4 (law `sparse_prefix`; a
 the multiplies in each pass); and **DC-only**, a splat of one value. Dropping terms that
 are zero is exact in wrapping integer arithmetic, so the variants agree by construction,
 and the tests check it. libjpeg-turbo finds such cases by OR-ing rows of every block; here
-the entropy decoder already knows.
+the entropy decoder already knows. In stored mode the block is tested as it is loaded.
 
-**Signed products from unsigned multiplies.** The transform multiplies signed 16-bit lanes
-by constants into 32 bits. Clever's vectors have an unsigned widening multiply (`UMULL`)
-and no signed one, and a sign extension written with shuffles cost three or four
-instructions per input. Instead each input is biased, `x' = x ^ 0x8000`, and
-`c x = c x' - 32768 c` modulo 2^32 (law `bias_product`): a sum of products is the sum of
-unsigned products of biased inputs plus one constant, which seeds the accumulator. One
-`EOR` per input, one `UMLAL`/`UMULL` per product. The laws `bias_even`, `bias_odd_*`,
-`bias_sparse` (and `fdct_bias_*` for the encoder) check every accumulator constant against
-the signed form.
+**Signed products.** Both transforms use signed widening products (`mulWideSLo`/`Hi`:
+`SMULL`/`SMLAL`). They used to bias every input (`x' = x ^ 0x8000`, `c x = c x' - 32768 c`)
+because the language had only unsigned ones; the laws of that form (`bias_*`,
+`fdct_bias_*`) are kept, and show it is the same sums. In the sparse IDCT each odd output is
+two products (laws `sparse_constants_*`).
 
 **Output.** The samples leave pass 2 as columns; pairs of columns are packed into 16-bit
 lanes and zipped twice into rows of 8 bytes (12 instructions instead of a second 16-bit
@@ -153,9 +161,9 @@ baseline, Annex K tables, JFIF header. One MCU row at a time:
    registers, eliminating intermediate full-resolution chroma strip writes and reads.
    Rows below the image follow libjpeg's two rules (the last row of a sampling group, then
    the last downsampled row).
-2. `fdctQuant`: the forward DCT in 16-bit vector lanes with all-positive biased products
-   (workspace-loaded constants for indexed-lane `UMULL`/`UMLAL` with zero vector spills),
-   quantization by `mulHi` + `mulHiDbl` (`SQDMULH`) returning magnitude and sign mask,
+2. `fdctQuant`: the forward DCT in 16-bit vector lanes with signed products
+   (workspace-loaded constants for indexed-lane `SMULL`/`SMLAL` with zero vector spills),
+   quantization by `mulHi` + `mulHiDblRound` (`SQRDMULH`, `PMULHRSW`) returning magnitude and sign mask,
    fused NEON zig-zag scatter (`lookup64`), DC-only fast exit, and 16-coefficient quarter
    packing (`pack16`, `lookup16`) producing packed `(nb << 12) | bits` entries directly in
    zig-zag order.
@@ -223,7 +231,7 @@ pair of decodes differed.
 
 ## What is proven, what is tested
 
-Proven by the Clever kernel (`clever prove`, no `sorry`, 52 laws):
+Proven by the Clever kernel (`clever prove`, no `sorry`, 68 laws; the table gives the main ones):
 
 | Law | File | Says |
 |---|---|---|
@@ -239,6 +247,10 @@ Proven by the Clever kernel (`clever prove`, no `sorry`, 52 laws):
 | `perr_is_error`, `error_code_roundtrip`, `size_not_error` | errors | the error encoding |
 | `bias_product`, `bias_even`, `bias_odd_0`, `bias_odd_3`, `bias_odd_12`, `bias_sparse` | idct | the unsigned-product form of every IDCT accumulator equals jidctint-neon.c's signed form; the sparse constants are the full ones with inputs 4..7 zero |
 | `output_stage` | idct | the output stage equals NEON's rounding shift saturated to a signed byte, plus 128: a clamp to 0..255 |
+| `sparse_constants_0..3` | idct | the sparse form's odd outputs are the full form's with inputs 5 and 7 zero |
+| `pair_fields`, `pair_applies`, `pair_last` | huffdec | pair entries pack without loss; the test that lets one apply is the block's own rule; the loop's end gives the last coefficient's index |
+| `refine_branch_free` | prog | the branch-free correction equals G.1.2.3's |
+| `biased_clamp`, `ycc_g_complement` | color | the saturating add on biased luma is the clamp; the all-positive G sum is `jdcolor.c`'s modulo 2^32 |
 | `sparse_prefix` | idct | the first ten zig-zag positions, and not the eleventh, are in the top-left 4x4 |
 | `fdct_bias_even`, `fdct_bias_p1/p3/p5/p7`, `fdct_bias_z3`, `fdct_bias_z4`, `fdct_bias_constants` | fdct | the same for the forward DCT, in two-input pieces and the sums of their constants |
 | `abs_by_mask` | fdct | the quantizer's sign handling |
@@ -252,7 +264,7 @@ Proven by the Clever kernel (`clever prove`, no `sorry`, 52 laws):
 - that the decoder implements ISO/IEC 10918-1 and the encoder writes a conforming stream;
 - that the vector code equals its lane-wise meaning (vector laws are outside the kernel's
   fragment): the laws above are about the scalar formulas the vectors implement;
-- the reciprocal division of the quantizer (exhaustively checked outside the kernel for
+- the reciprocal division of the quantizer (exhaustively checked by `tests/c/quantcheck.c` for
   every quantizer 1..255 and magnitude below 24,000);
 - equality with libjpeg-turbo.
 
@@ -266,10 +278,12 @@ differential fuzzers under ASan/UBSan; both wasm routes against libjpeg-turbo.
   `SMULL` but kept a `TBL` and a `SHRN` per input. Replaced by the biased products.
 - **A flushing bit writer** (32 bits out behind a test): the test mispredicted on about a
   third of the symbols; the branch-free writer made encoding 12–27% faster.
-- **Not done**: on native ARM64 NEON, encoding now beats libjpeg-turbo on 24 of 26 runs
-  (`1.081x` geomean), leaving small-image fixed setup on the 256x256 thumbnail (`0.95x`),
-  the Wasm SIMD128 `lookup64` expansion cost in the encoder, and progressive decoding's
-  stored-block path (which does not use the sparse IDCT).
+- **Building the Huffman lookup by runs of equal values** instead of entry by entry: 0.3%
+  more instructions on the thumbnail. Not kept.
+- **Not done**: the encoder on x86-64 runs at 0.71x of libjpeg-turbo's AVX2 code (Zen 5,
+  BENCHMARKS.md). `fdctQuant` is 60 to 70% of it and works on one block in 128-bit lanes,
+  with products as `PMULLW` + `PMULHW` + unpacks where libjpeg-turbo uses `PMADDWD` on 256-bit
+  ones. Also the Wasm SIMD128 `lookup64` expansion cost in the encoder.
 
 ## What the compiler taught us
 

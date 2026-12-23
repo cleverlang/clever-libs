@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export clever_jpeg_is_error
@@ -60,3 +64,6 @@ uint64_t clever_jpeg_encode_bound(uint32_t width, uint32_t height, uint32_t fmt,
  */
 uint64_t clever_jpeg_encode(uint8_t *dst, uint64_t dst_len, const uint8_t *pixels, uint64_t pixels_len, uint32_t width, uint32_t height, uint32_t fmt, uint32_t quality, uint32_t subsamp, uint32_t restart, uint8_t *ws, uint64_t ws_len);
 
+#ifdef __cplusplus
+}
+#endif
