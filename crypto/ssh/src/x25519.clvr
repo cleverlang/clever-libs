@@ -39,7 +39,8 @@ inline fun feReduce(t: &Array<Secret<U64>, 8>): Array<Secret<U64>, 4> {
   val (b2, d2) = addCarry(a2, mulHi(t[5], 38), d1)
   val (b3, d3) = addCarry(a3, mulHi(t[6], 38), d2)
   // the top word: carries plus the high half of 38 * t[7]; below 40
-  val top = mulHi(t[7], 38) +% select(c3, 1u64, 0u64) +% select(d3, 1u64, 0u64)
+  val (top0, _) = addCarry(mulHi(t[7], 38), 0, c3)
+  val (top, _) = addCarry(top0, 0, d3)
   feFold(a0, b1, b2, b3, top)
 }
 
@@ -89,7 +90,8 @@ private inline fun feSq(a: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> {
   val (y4, f4) = addCarry(x4, (p12 >> 64).truncU64(), f3)
   val (y5, f5) = addCarry(x5, 0, f4)
   val (y6, f6) = addCarry(x6, 0, f5)
-  val x7 = select(e6, 1u64, 0u64) +% select(f6, 1u64, 0u64)
+  val (x70, _) = addCarry(0u64, 0u64, e6)
+  val (x7, _) = addCarry(x70, 0, f6)
   // double: shift the six limbs left by one
   val z1 = x1 << 1
   val z2 = (x2 << 1) | (x1 >> 63)
@@ -120,7 +122,8 @@ private inline fun feAdd(a: Array<Secret<U64>, 4>, b: Array<Secret<U64>, 4>): Ar
   val (s1, c1) = addCarry(a[1], b[1], c0)
   val (s2, c2) = addCarry(a[2], b[2], c1)
   val (s3, c3) = addCarry(a[3], b[3], c2)
-  feFold(s0, s1, s2, s3, select(c3, 1u64, 0u64))
+  val (top, _) = addCarry(0u64, 0u64, c3)
+  feFold(s0, s1, s2, s3, top)
 }
 
 // a - b mod p. Needs b below 2^256 - 38 (every result of feMul, feSq, feAdd and
@@ -144,7 +147,7 @@ inline fun feMul121666(a: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> {
   val (s1, c1) = addCarry(mulHi(a[0], 121666), a[1] *% 121666, false)
   val (s2, c2) = addCarry(mulHi(a[1], 121666), a[2] *% 121666, c1)
   val (s3, c3) = addCarry(mulHi(a[2], 121666), a[3] *% 121666, c2)
-  val top = mulHi(a[3], 121666) +% select(c3, 1u64, 0u64)
+  val (top, _) = addCarry(mulHi(a[3], 121666), 0, c3)
   feFold(a[0] *% 121666, s1, s2, s3, top)
 }
 

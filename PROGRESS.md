@@ -18,7 +18,7 @@ here; erasure stays on.
 
 ## Wins
 
-### 1. AES-128-GCM: no copies, schoolbook GHASH, latency-free sum
+### 1. AES-128-GCM: no copies, schoolbook GHASH, chained value last
 
 | cycles per packet | before | after | vs before | vs russh | vs OpenSSH | instructions |
 |---|---:|---:|---:|---:|---:|---:|
@@ -33,6 +33,28 @@ Zen 5 (EPYC 9B45, ns, first variant of the kernel): 16 KiB seal 3835 -> 2881, op
 
 Bottlenecks found: the payload was copied and the keystream stored and reloaded; Karatsuba's operand shuffles cost
 more than its saved product; on open the GHASH pass was bound by latency, the chained value entering at the first of
-sixteen blocks. The 64 B seal is about 10% slower (four more calls' worth of set-up), still 2.1x russh.
+sixteen blocks. The 64 B seal is about 10% slower, still 2.1x russh.
 The tag is still checked before anything is decrypted.
+
+### 2. X25519 and the fixed-base multiplication
+
+| cycles | before | after | | instructions |
+|---|---:|---:|---:|---:|
+| X25519, variable base | 57202 | 54067 | 1.06x | 268038 -> 255895 |
+| X25519, fixed base | 27654 | 24198 | 1.14x | 158995 -> 127264 |
+| Ed25519 sign | 29952 | 26428 | 1.13x | 169193 -> 137462 |
+| hybrid client init / server / client finish | 54141 / 115879 / 90954 | 50565 / 109539 / 87771 | 1.05x | 1291433 -> 1203695 |
+| openssh-key-v1 | 31631 | 30012 | 1.05x | 185948 -> 154211 |
+
+X25519 turned carry flags into values with `select(c, 1, 0)` (a barrier, a compare and an add each); they go
+into the next `addCarry`. The comb's constant-time table scan reads two limbs at a time under a mask; its
+subtractions skip the carry pass where the bounds allow; its four doublings are doublings.
+
+### Tried and dropped
+
+- safegcd instead of the 265-step power for the fixed-base inversion: `sign` 2% slower.
+- The comb's two digit sums side by side with a shared table scan: 1.8% for 60 more lines.
+- The prelude's `keccakP1600` / `x2` for the package's own permutations: 0.3 to 0.7% on the exchange, noise.
+- `openssh-key-v1` still loses to OpenSSH (about 12000 cycles): OpenSSH does not check that the file's
+  public key belongs to its seed. That check stays.
 
