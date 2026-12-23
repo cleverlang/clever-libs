@@ -18,18 +18,25 @@ private inline fun rk(sch: &Array<Secret<U8>, 1408>, r: U64): Secret<Vec<U8, 16>
 private inline fun ctrBlock(k0: Secret<Vec<U8, 16>>, iv0: U64, iv1: U32, ctr: U32): Secret<Vec<U8, 16>> =
   Vec<U8, 16>.from(Vec<U64, 2>(iv0, iv1.toU64() | (bswap32(ctr).toU64() << 32))) ^ k0
 
-// o = the keystream E(IV || ctr) .. E(IV || ctr + 7): two streams of four blocks, one round key
-// load per round.
-fun aesCtr8(o: &mut Array<Secret<U8>, 128>, sch: &Array<Secret<U8>, 1408>, iv0: U64, iv1: U32, ctr: U32) {
-  val k0 = rk(sch, 0u64)
-  var a0: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr)
-  var a1: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 1u32)
-  var a2: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 2u32)
-  var a3: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 3u32)
-  var b0: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 4u32)
-  var b1: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 5u32)
-  var b2: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 6u32)
-  var b3: Secret<Vec<U8, 16>> = ctrBlock(k0, iv0, iv1, ctr +% 7u32)
+// the counter block IV || BE32(ctr), the first round key added
+inline fun aesCtrBase(sch: &Array<Secret<U8>, 1408>, iv0: U64, iv1: U32, ctr: U32): Secret<Vec<U8, 16>> =
+  ctrBlock(rk(sch, 0u64), iv0, iv1, ctr)
+
+// The ten rounds on eight blocks that already hold the first round key: two streams of four, one
+// round key load per round.
+inline fun aesBlocks8(sch: &Array<Secret<U8>, 1408>,
+  s0: Secret<Vec<U8, 16>>, s1: Secret<Vec<U8, 16>>, s2: Secret<Vec<U8, 16>>, s3: Secret<Vec<U8, 16>>,
+  s4: Secret<Vec<U8, 16>>, s5: Secret<Vec<U8, 16>>, s6: Secret<Vec<U8, 16>>, s7: Secret<Vec<U8, 16>>)
+  : (Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>,
+    Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>, Secret<Vec<U8, 16>>) {
+  var a0: Secret<Vec<U8, 16>> = s0
+  var a1: Secret<Vec<U8, 16>> = s1
+  var a2: Secret<Vec<U8, 16>> = s2
+  var a3: Secret<Vec<U8, 16>> = s3
+  var b0: Secret<Vec<U8, 16>> = s4
+  var b1: Secret<Vec<U8, 16>> = s5
+  var b2: Secret<Vec<U8, 16>> = s6
+  var b3: Secret<Vec<U8, 16>> = s7
   for (r in 1u64 until 10u64) {
     val k = rk(sch, r)
     val (c0, c1, c2, c3) = aesEncRound4(a0, a1, a2, a3, k)
@@ -40,6 +47,15 @@ fun aesCtr8(o: &mut Array<Secret<U8>, 128>, sch: &Array<Secret<U8>, 1408>, iv0: 
   val k10 = rk(sch, 10u64)
   val (c0, c1, c2, c3) = aesEncLastRound4(a0, a1, a2, a3, k10)
   val (d0, d1, d2, d3) = aesEncLastRound4(b0, b1, b2, b3, k10)
+  (c0, c1, c2, c3, d0, d1, d2, d3)
+}
+
+// o = the keystream E(IV || first), E(IV || ctr) .. E(IV || ctr + 6)
+fun aesCtr8(o: &mut Array<Secret<U8>, 128>, sch: &Array<Secret<U8>, 1408>, iv0: U64, iv1: U32, first: U32, ctr: U32) {
+  val k0 = rk(sch, 0u64)
+  val (c0, c1, c2, c3, d0, d1, d2, d3) = aesBlocks8(sch, ctrBlock(k0, iv0, iv1, first), ctrBlock(k0, iv0, iv1, ctr),
+    ctrBlock(k0, iv0, iv1, ctr +% 1u32), ctrBlock(k0, iv0, iv1, ctr +% 2u32), ctrBlock(k0, iv0, iv1, ctr +% 3u32),
+    ctrBlock(k0, iv0, iv1, ctr +% 4u32), ctrBlock(k0, iv0, iv1, ctr +% 5u32), ctrBlock(k0, iv0, iv1, ctr +% 6u32))
   c0.storeLe(o, 0u64)
   c1.storeLe(o, 16u64)
   c2.storeLe(o, 32u64)

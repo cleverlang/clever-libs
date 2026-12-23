@@ -58,10 +58,11 @@ size than announced is refused.
 AES-NI on x86, and where the target has neither (`-DCLEVER_NO_HW`, wasm) the intrinsics' reference bodies,
 a constant-time bitsliced circuit (Boyar and Peralta's S-box) with no table and no branch. GHASH is
 `clmulLo` and `clmulHi` (PMULL and PMULL2, or PCLMULQDQ) in POLYVAL's convention, sixteen blocks per
-reduction, with the powers H^1 .. H^16 and their Karatsuba operands in the context. Sealing stitches
+reduction, with the powers H^1 .. H^16 and the same with their halves exchanged in the context (four products a
+block and no operand to prepare; Karatsuba's three need two shuffles and an exclusive-or more). Sealing stitches
 GHASH into the counter mode: each sixteen-block group is hashed as soon as it is ciphertext, so AES
 rounds and carry-less products overlap. Opening checks the tag before anything is decrypted, so its
-two passes stay apart. The gate runs the vectors with the instructions and with `-DCLEVER_NO_HW`.
+two passes stay apart. Whole groups go from the payload to the packet, or back, with no copy between. The gate runs the vectors with the instructions and with `-DCLEVER_NO_HW`.
 Before 2026-11-26 the compiler had no AES intrinsic and this AES was bitsliced software, up to 14 times
 slower than OpenSSH's (the earlier logs in `bench/results/`).
 

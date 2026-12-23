@@ -26,7 +26,9 @@ P
 }
 mutant "chacha ignores the tag" cipher.clvr 'if (bad || !framePadOk(n, padl))' 'if (!framePadOk(n, padl))'
 mutant "gcm ignores the tag" cipher.clvr 'if (declassify(diff != 0u64)) { return SSH_ERR_MAC }' ''
-mutant "gcm's batches start a block late" cipher.clvr '9u32 +% 8u32 *% k.truncU32())' '10u32 +% 8u32 *% k.truncU32())'
+mutant "gcm's batches start a block late" cipher.clvr 'ctx, iv0, iv1, 9u32)' 'ctx, iv0, iv1, 10u32)'
+mutant "gcm's whole groups start a block late" cipher.clvr 'ctrAt(b0, 2u32), ctrAt(b0, 3u32)' 'ctrAt(b0, 3u32), ctrAt(b0, 3u32)'
+mutant "gcm's sealed groups are not hashed" cipher.clvr 'if (hash) { y = group16(ctx, y, o.sub(at, 256u64)) }' ''
 mutant "GHASH takes the high product from the low lanes" cipher.clvr 'hi ^ clmulHi(x, h))' 'hi ^ clmulLo(x, h))'
 mutant "the stitched GHASH skips a group" cipher.clvr 'done = done +% 1u64' 'done = done +% 2u64'
 mutant "GHASH's Karatsuba operand of the next power" cipher.clvr 'GCM_HK +% 16u64 *% (k & 15u64)' 'GCM_HK +% 16u64 *% ((k +% 1u64) & 15u64)'

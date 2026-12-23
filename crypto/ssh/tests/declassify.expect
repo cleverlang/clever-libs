@@ -16,7 +16,7 @@ cipher.clvr cpSeal 3
 cipher.clvr cpLength 1
 cipher.clvr cpOpen 1
 cipher.clvr nonceWords 2
-cipher.clvr xor16 1
+cipher.clvr crypted 1
 cipher.clvr xorIn 2
 cipher.clvr gcmSeal 2
 cipher.clvr gcmOpen 2

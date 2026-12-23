@@ -1713,8 +1713,8 @@ fun cpOpen(out: &mut Bytes, key: &Array<Secret<U8>, 64>, seq: U32, pkt: &Bytes):
 // Arm, PCLMULQDQ on x86, branch-free masking elsewhere), which take secret operands and give
 // secret results (SPEC-v1 section 8.3): nothing here declassifies to reach them.
 //
-// A context (Secret<U8>, 1552 bytes): the key schedule (aes.clvr: 176 bytes) at 0, zeros, the
-// Karatsuba operands h0 ^ h1 of H^1 .. H^16 at GCM_HK, the powers H^9 .. H^16 at GCM_H16 and
+// A context (Secret<U8>, 1552 bytes): the key schedule (aes.clvr: 176 bytes) at 0, zeros,
+// H^1 .. H^16 with their halves exchanged at GCM_HK, the powers H^9 .. H^16 at GCM_H16 and
 // H^1 .. H^8 at GCM_H (16 bytes each), then the 12-byte IV's fixed part and counter at GCM_IV.
 // Sixteen blocks share a reduction.
 
@@ -1726,14 +1726,12 @@ const GCM_IV: U64 = 1536u64
 
 private inline fun swapHalves(x: Secret<Vec<U64, 2>>): Secret<Vec<U64, 2>> = shuffle2(x, x, 1, 0)
 
-// the Montgomery reduction of lo + mid x^64 + hi x^128 (mid: the Karatsuba middle product less
-// lo and hi) modulo x^128 + x^127 + x^126 + x^121 + 1
+// the Montgomery reduction of lo + mid x^64 + hi x^128 modulo x^128 + x^127 + x^126 + x^121 + 1
 private inline fun polyvalReduce(lo: Secret<Vec<U64, 2>>, mid: Secret<Vec<U64, 2>>,
   hi: Secret<Vec<U64, 2>>): Secret<Vec<U64, 2>> {
-  val m = mid ^ lo ^ hi
   val z = Vec<U64, 2>.splat(0u64)
-  val l = lo ^ shuffle2(z, m, 0, 2)              // lo + (m << 64)
-  val h = hi ^ shuffle2(m, z, 1, 2)              // hi + (m >> 64)
+  val l = lo ^ shuffle2(z, mid, 0, 2)              // lo + (mid << 64)
+  val h = hi ^ shuffle2(mid, z, 1, 2)              // hi + (mid >> 64)
   val p = Vec<U64, 2>.splat(0xc200000000000000u64)
   val b = swapHalves(l) ^ clmulLo(l, p)
   val d = swapHalves(b) ^ clmulLo(b, p)
@@ -1741,56 +1739,57 @@ private inline fun polyvalReduce(lo: Secret<Vec<U64, 2>>, mid: Secret<Vec<U64, 2
 }
 
 private inline fun polyvalMul(a: Secret<Vec<U64, 2>>, b: Secret<Vec<U64, 2>>): Secret<Vec<U64, 2>> {
-  polyvalReduce(clmulLo(a, b), clmulLo(a ^ swapHalves(a), b ^ swapHalves(b)), clmulHi(a, b))
+  val s = swapHalves(b)
+  polyvalReduce(clmulLo(a, b), clmulLo(a, s) ^ clmulHi(a, s), clmulHi(a, b))
 }
-
-private inline fun rev16(x: Secret<Vec<U8, 16>>): Secret<Vec<U64, 2>> =
-  Vec<U64, 2>.from(x.shuffle(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0))
 
 // H^(k + 1) for k = 0 .. 15: H^1 .. H^8 at GCM_H, H^9 .. H^16 at GCM_H16
 private inline fun power(ctx: &Array<Secret<U8>, 1552>, k: U64): Secret<Vec<U64, 2>> =
   Vec<U64, 2>.loadLe(ctx, (if (k < 8u64) { GCM_H } else { GCM_H16 }) +% 16u64 *% (k & 7u64))
 
-// the Karatsuba middle operand of H^(k + 1), h0 ^ h1 in lane 0 (gcmInit), at GCM_HK
-private inline fun powerK(ctx: &Array<Secret<U8>, 1552>, k: U64): Secret<Vec<U64, 2>> =
+// H^(k + 1) with its halves exchanged (gcmInit), at GCM_HK
+private inline fun powerS(ctx: &Array<Secret<U8>, 1552>, k: U64): Secret<Vec<U64, 2>> =
   Vec<U64, 2>.loadLe(ctx, GCM_HK +% 16u64 *% (k & 15u64))
 
-// one step of the sum for a block x with the power H^(k + 1)
+// A block of GHASH input with the bytes of each half reversed: the POLYVAL block with its halves
+// exchanged (x1, x0). One instruction (REV64) where the whole reversal takes two.
+private inline fun revHalves(x: Secret<Vec<U8, 16>>): Secret<Vec<U64, 2>> =
+  Vec<U64, 2>.from(x.shuffle(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8))
+
+// one step of the sum for a block (x1, x0) (revHalves) with the power H^(k + 1) = (h0, h1): the
+// four products x0 h0, x0 h1 + x1 h0, x1 h1. Four multiplications and no operand to prepare cost
+// less than Karatsuba's three with their shuffles and exclusive-ors.
 private inline fun acc(ctx: &Array<Secret<U8>, 1552>, lo: Secret<Vec<U64, 2>>, mid: Secret<Vec<U64, 2>>,
   hi: Secret<Vec<U64, 2>>, x: Secret<Vec<U64, 2>>, k: U64)
   : (Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>) {
   val h = power(ctx, k)
-  (lo ^ clmulLo(x, h), mid ^ clmulLo(x ^ swapHalves(x), powerK(ctx, k)), hi ^ clmulHi(x, h))
+  val s = powerS(ctx, k)
+  (lo ^ clmulHi(x, s), eor3(mid, clmulLo(x, h), clmulHi(x, h)), hi ^ clmulLo(x, s))
 }
 
-// y absorbs the sixteen blocks of c (256 bytes) against H^16 .. H^1, one reduction for the
-// sixteen. The first block, the one y is added to, is multiplied last: the other fifteen
-// products do not wait for the reduction before.
-private inline fun group16(ctx: &Array<Secret<U8>, 1552>, y: Secret<Vec<U64, 2>>, c: &Bytes): Secret<Vec<U64, 2>> {
+// the sum over eight ciphertext blocks against H^(k + 8) .. H^(k + 1); y is added to the first
+private inline fun acc8(ctx: &Array<Secret<U8>, 1552>, lo: Secret<Vec<U64, 2>>, mid: Secret<Vec<U64, 2>>,
+  hi: Secret<Vec<U64, 2>>, y: Secret<Vec<U64, 2>>, c: &Array<U8, 256>, at: U64, k: U64)
+  : (Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>, Secret<Vec<U64, 2>>) {
+  val p = at & 128u64
+  val (l1, m1, h1) = acc(ctx, lo, mid, hi, revHalves(Vec<U8, 16>.loadLe(c, p +% 16u64)), k +% 6u64)
+  val (l2, m2, h2) = acc(ctx, l1, m1, h1, revHalves(Vec<U8, 16>.loadLe(c, p +% 32u64)), k +% 5u64)
+  val (l3, m3, h3) = acc(ctx, l2, m2, h2, revHalves(Vec<U8, 16>.loadLe(c, p +% 48u64)), k +% 4u64)
+  val (l4, m4, h4) = acc(ctx, l3, m3, h3, revHalves(Vec<U8, 16>.loadLe(c, p +% 64u64)), k +% 3u64)
+  val (l5, m5, h5) = acc(ctx, l4, m4, h4, revHalves(Vec<U8, 16>.loadLe(c, p +% 80u64)), k +% 2u64)
+  val (l6, m6, h6) = acc(ctx, l5, m5, h5, revHalves(Vec<U8, 16>.loadLe(c, p +% 96u64)), k +% 1u64)
+  val (l7, m7, h7) = acc(ctx, l6, m6, h6, revHalves(Vec<U8, 16>.loadLe(c, p +% 112u64)), k +% 0u64)
+  acc(ctx, l7, m7, h7, y ^ revHalves(Vec<U8, 16>.loadLe(c, p)), k +% 7u64)
+}
+
+// y absorbs the sixteen blocks of c against H^16 .. H^1, one reduction for the sixteen.
+// The first block, the one y is added to, is multiplied last: the other fifteen products do not wait
+// for the reduction before.
+private inline fun group16(ctx: &Array<Secret<U8>, 1552>, y: Secret<Vec<U64, 2>>, c: &Array<U8, 256>): Secret<Vec<U64, 2>> {
   val z = Vec<U64, 2>.splat(0u64)
-  var lo: Secret<Vec<U64, 2>> = z
-  var mid: Secret<Vec<U64, 2>> = z
-  var hi: Secret<Vec<U64, 2>> = z
-  if (c.len >= 256u64) {
-    val (l1, m1, h1) = acc(ctx, z, z, z, rev16(Vec<U8, 16>.loadLe(c, 16u64)), 14u64)
-    val (l2, m2, h2) = acc(ctx, l1, m1, h1, rev16(Vec<U8, 16>.loadLe(c, 32u64)), 13u64)
-    val (l3, m3, h3) = acc(ctx, l2, m2, h2, rev16(Vec<U8, 16>.loadLe(c, 48u64)), 12u64)
-    val (l4, m4, h4) = acc(ctx, l3, m3, h3, rev16(Vec<U8, 16>.loadLe(c, 64u64)), 11u64)
-    val (l5, m5, h5) = acc(ctx, l4, m4, h4, rev16(Vec<U8, 16>.loadLe(c, 80u64)), 10u64)
-    val (l6, m6, h6) = acc(ctx, l5, m5, h5, rev16(Vec<U8, 16>.loadLe(c, 96u64)), 9u64)
-    val (l7, m7, h7) = acc(ctx, l6, m6, h6, rev16(Vec<U8, 16>.loadLe(c, 112u64)), 8u64)
-    val (l8, m8, h8) = acc(ctx, l7, m7, h7, rev16(Vec<U8, 16>.loadLe(c, 128u64)), 7u64)
-    val (l9, m9, h9) = acc(ctx, l8, m8, h8, rev16(Vec<U8, 16>.loadLe(c, 144u64)), 6u64)
-    val (l10, m10, h10) = acc(ctx, l9, m9, h9, rev16(Vec<U8, 16>.loadLe(c, 160u64)), 5u64)
-    val (l11, m11, h11) = acc(ctx, l10, m10, h10, rev16(Vec<U8, 16>.loadLe(c, 176u64)), 4u64)
-    val (l12, m12, h12) = acc(ctx, l11, m11, h11, rev16(Vec<U8, 16>.loadLe(c, 192u64)), 3u64)
-    val (l13, m13, h13) = acc(ctx, l12, m12, h12, rev16(Vec<U8, 16>.loadLe(c, 208u64)), 2u64)
-    val (l14, m14, h14) = acc(ctx, l13, m13, h13, rev16(Vec<U8, 16>.loadLe(c, 224u64)), 1u64)
-    val (l15, m15, h15) = acc(ctx, l14, m14, h14, rev16(Vec<U8, 16>.loadLe(c, 240u64)), 0u64)
-    val (l0, m0, h0) = acc(ctx, l15, m15, h15, y ^ rev16(Vec<U8, 16>.loadLe(c, 0u64)), 15u64)
-    lo = l0; mid = m0; hi = h0
-  }
-  polyvalReduce(lo, mid, hi)
+  val (l1, m1, h1) = acc8(ctx, z, z, z, z, c, 128u64, 0u64)
+  val (l2, m2, h2) = acc8(ctx, l1, m1, h1, swapHalves(y), c, 0u64, 8u64)
+  polyvalReduce(l2, m2, h2)
 }
 
 // GHASH of the length field (the associated data), the body ct (whole blocks) and their bit
@@ -1803,7 +1802,7 @@ private inline fun ghashHead(ctx: &Array<Secret<U8>, 1552>, hdr: U32): Secret<Ve
 // y absorbs the blocks of ct from `at` on (fewer than sixteen), then the lengths block
 private fun ghashTail(ctx: &Array<Secret<U8>, 1552>, y0: Secret<Vec<U64, 2>>, ct: &Bytes, at: U64): (Secret<U64>, Secret<U64>) {
   val z = Vec<U64, 2>.splat(0u64)
-  var y: Secret<Vec<U64, 2>> = y0
+  var y: Secret<Vec<U64, 2>> = swapHalves(y0)
   val r = (ct.len -% at) / 16u64
   var lo: Secret<Vec<U64, 2>> = z
   var mid: Secret<Vec<U64, 2>> = z
@@ -1811,12 +1810,12 @@ private fun ghashTail(ctx: &Array<Secret<U8>, 1552>, y0: Secret<Vec<U64, 2>>, ct
   for (i in 0u64 until r) {
     val off = at +% 16u64 *% i
     if (i < 16u64 && off <= ct.len && ct.len - off >= 16u64) {
-      val (l1, m1, h1) = acc(ctx, lo, mid, hi, y ^ rev16(Vec<U8, 16>.loadLe(ct.sub(off, 16u64), 0u64)), r -% i)
+      val (l1, m1, h1) = acc(ctx, lo, mid, hi, y ^ revHalves(Vec<U8, 16>.loadLe(ct.sub(off, 16u64), 0u64)), r -% i)
       lo = l1; mid = m1; hi = h1
       y = z
     }
   }
-  val (l2, m2, h2) = acc(ctx, lo, mid, hi, y ^ Vec<U64, 2>(ct.len << 3, 32u64), 0u64)
+  val (l2, m2, h2) = acc(ctx, lo, mid, hi, y ^ Vec<U64, 2>(32u64, ct.len << 3), 0u64)
   val res = polyvalReduce(l2, m2, h2)
   (res.lane(0), res.lane(1))
 }
@@ -1827,11 +1826,16 @@ private inline fun ghashGroup(ctx: &Array<Secret<U8>, 1552>, y: Secret<Vec<U64, 
   if (g < 0x100000u64 && off <= ct.len && ct.len - off >= 256u64) { group16(ctx, y, ct.sub(off, 256u64)) } else { y }
 }
 
+// y absorbs the groups g0 .. g1 - 1 of ct
+private fun ghashGroups(ctx: &Array<Secret<U8>, 1552>, y0: Secret<Vec<U64, 2>>, ct: &Bytes, g0: U64, g1: U64): Secret<Vec<U64, 2>> {
+  var y: Secret<Vec<U64, 2>> = y0
+  for (g in g0 until g1) { y = ghashGroup(ctx, y, ct, g) }
+  y
+}
+
 private fun ghash(ctx: &Array<Secret<U8>, 1552>, hdr: U32, ct: &Bytes): (Secret<U64>, Secret<U64>) {
-  var y: Secret<Vec<U64, 2>> = ghashHead(ctx, hdr)
   val groups = ct.len / 256u64
-  for (g in 0u64 until groups) { y = ghashGroup(ctx, y, ct, g) }
-  ghashTail(ctx, y, ct, 256u64 *% groups)
+  ghashTail(ctx, ghashGroups(ctx, ghashHead(ctx, hdr), ct, 0u64, groups), ct, 256u64 *% groups)
 }
 
 // The context of a 16-byte key and a 12-byte IV.
@@ -1848,7 +1852,7 @@ fun gcmInit(ctx: &mut Array<Secret<U8>, 1552>, key: &Array<Secret<U8>, 16>, iv: 
   var p = h
   for (k in 0u64 until 16u64) {
     p.storeLe(ctx, (if (k < 8u64) { GCM_H } else { GCM_H16 }) +% 16u64 *% (k & 7u64))
-    (p ^ swapHalves(p)).storeLe(ctx, GCM_HK +% 16u64 *% k)
+    swapHalves(p).storeLe(ctx, GCM_HK +% 16u64 *% k)
     p = polyvalMul(p, h)
   }
   ctx.sub(GCM_IV, 12u64).copyFrom(iv)
@@ -1880,10 +1884,13 @@ private inline fun tagOf(t: &mut Array<Secret<U8>, 16>, y0: Secret<U64>, y1: Sec
   for (i in 0u64 until 16u64) { t[i] = t[i] ^ first[i] }
 }
 
+// a block of text under its keystream: ciphertext, or the plaintext of a packet whose tag matched
+private inline fun crypted(x: Vec<U8, 16>, ks: Secret<Vec<U8, 16>>): Vec<U8, 16> = declassify(x ^ ks)
+
 // o[p .. p + 16) ^= ks[p .. p + 16) (o: 128 bytes)
 private inline fun xor16(o: &mut Bytes, ks: &Array<Secret<U8>, 128>, p: U64) {
   if (p <= 112u64 && o.len >= 128u64) {
-    declassify(Vec<U8, 16>.loadLe(o, p) ^ Vec<U8, 16>.loadLe(ks, p)).storeLe(o, p)
+    crypted(Vec<U8, 16>.loadLe(o, p), Vec<U8, 16>.loadLe(ks, p)).storeLe(o, p)
   }
 }
 
@@ -1917,6 +1924,80 @@ private inline fun xorIn(o: &mut Bytes, ks: &Array<Secret<U8>, 128>, koff: U64) 
   }
 }
 
+// o = c ^ E(IV || ctr) .. for the sixteen blocks of body group g, counters 16 g + 2 .. 16 g + 17
+// (block 1 masks the tag). The counter is big-endian, so its low byte is the block's last: from a
+// base block whose counter is a multiple of 16, the next fifteen differ by an exclusive-or in
+// that byte. b0 and b1 are the bases of 16 g and 16 g + 16, the first round key added.
+private inline fun ctrAt(b: Secret<Vec<U8, 16>>, i: U32): Secret<Vec<U8, 16>> =
+  b ^ Vec<U8, 16>.from(Vec<U32, 4>(0u32, 0u32, 0u32, i << 24))
+
+private inline fun crypt8(o: &mut Array<U8, 256>, inp: &Array<U8, 256>, sch: &Array<Secret<U8>, 1408>, at: U64,
+  s0: Secret<Vec<U8, 16>>, s1: Secret<Vec<U8, 16>>, s2: Secret<Vec<U8, 16>>, s3: Secret<Vec<U8, 16>>,
+  s4: Secret<Vec<U8, 16>>, s5: Secret<Vec<U8, 16>>, s6: Secret<Vec<U8, 16>>, s7: Secret<Vec<U8, 16>>) {
+  val p = at & 128u64
+  val (a0, a1, a2, a3, a4, a5, a6, a7) = aesBlocks8(sch, s0, s1, s2, s3, s4, s5, s6, s7)
+  crypted(Vec<U8, 16>.loadLe(inp, p +% 0u64), a0).storeLe(o, p +% 0u64)
+  crypted(Vec<U8, 16>.loadLe(inp, p +% 16u64), a1).storeLe(o, p +% 16u64)
+  crypted(Vec<U8, 16>.loadLe(inp, p +% 32u64), a2).storeLe(o, p +% 32u64)
+  crypted(Vec<U8, 16>.loadLe(inp, p +% 48u64), a3).storeLe(o, p +% 48u64)
+  crypted(Vec<U8, 16>.loadLe(inp, p +% 64u64), a4).storeLe(o, p +% 64u64)
+  crypted(Vec<U8, 16>.loadLe(inp, p +% 80u64), a5).storeLe(o, p +% 80u64)
+  crypted(Vec<U8, 16>.loadLe(inp, p +% 96u64), a6).storeLe(o, p +% 96u64)
+  crypted(Vec<U8, 16>.loadLe(inp, p +% 112u64), a7).storeLe(o, p +% 112u64)
+}
+
+private inline fun crypt16(o: &mut Array<U8, 256>, inp: &Array<U8, 256>, sch: &Array<Secret<U8>, 1408>,
+  b0: Secret<Vec<U8, 16>>, b1: Secret<Vec<U8, 16>>) {
+  crypt8(o, inp, sch, 0u64, ctrAt(b0, 2u32), ctrAt(b0, 3u32), ctrAt(b0, 4u32), ctrAt(b0, 5u32),
+    ctrAt(b0, 6u32), ctrAt(b0, 7u32), ctrAt(b0, 8u32), ctrAt(b0, 9u32))
+  crypt8(o, inp, sch, 128u64, ctrAt(b0, 10u32), ctrAt(b0, 11u32), ctrAt(b0, 12u32), ctrAt(b0, 13u32),
+    ctrAt(b0, 14u32), ctrAt(b0, 15u32), b1, ctrAt(b1, 1u32))
+}
+
+// The whole 256-byte groups of inp into o, encrypted (or decrypted) as the body's groups g0, g0 + 1, ..;
+// with `hash`, y absorbs each group of o as soon as it is ciphertext: the AES rounds of one group
+// and the carry-less products of the one before overlap in the core.
+private fun gcmGroups(o: &mut Bytes, inp: &Bytes, ctx: &Array<Secret<U8>, 1552>, iv0: U64, iv1: U32, g0: U32,
+  y0: Secret<Vec<U64, 2>>, hash: Bool): Secret<Vec<U64, 2>> {
+  var y: Secret<Vec<U64, 2>> = y0
+  var b0 = aesCtrBase(ctx.sub(0u64, 1408u64), iv0, iv1, 16u32 *% g0)
+  for (g in 0u64 until o.len / 256u64) {
+    val at = 256u64 *% g
+    val b1 = aesCtrBase(ctx.sub(0u64, 1408u64), iv0, iv1, 16u32 *% (g0 +% g.truncU32() +% 1u32))
+    if (o.len >= 256u64 && at <= o.len - 256u64 && inp.len >= 256u64 && at <= inp.len - 256u64) {
+      crypt16(o.sub(at, 256u64), inp.sub(at, 256u64), ctx.sub(0u64, 1408u64), b0, b1)
+      if (hash) { y = group16(ctx, y, o.sub(at, 256u64)) }
+    }
+    b0 = b1
+  }
+  y
+}
+
+// o[at ..] = s[at ..] (two slices of one length; otherwise nothing)
+private inline fun copyTail(o: &mut Bytes, s: &Bytes, at: U64) {
+  val n = o.len
+  val m = s.len
+  if (at <= n && at <= m) {
+    val k = n - at
+    if (k <= m - at) { o.sub(at, k).copyFrom(s.sub(at, k)) }
+  }
+}
+
+// o ^= E(IV || ctr) .., eight blocks at a time
+private fun ctrXor(o: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, iv0: U64, iv1: U32, ctr: U32) {
+  val n = o.len
+  var ks: Array<Secret<U8>, 128> = [0u8; 128]
+  for (k in 0u64 until n / 128u64 +% 1u64) {
+    val at = 128u64 *% k
+    if (at < n) {
+      val c = ctr +% 8u32 *% k.truncU32()
+      aesCtr8(ks, ctx.sub(0u64, 1408u64), iv0, iv1, c, c +% 1u32)
+      val left = n - at
+      xorIn(o.sub(at, if (left < 128u64) { left } else { 128u64 }), ks, 0u64)
+    }
+  }
+}
+
 // Seals payload as the context's packet number count; the packet's length, or an error.
 fun gcmSeal(out: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, count: U64, payload: &Bytes, pad: &Array<U8, 32>): U64 {
   val len = payload.len
@@ -1927,35 +2008,38 @@ fun gcmSeal(out: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, count: U64, payload:
   out.sub(0u64, 4u64).storeLe32(0u64, bswap32(n.truncU32()))
   out[4] = p.truncU8()
   if (len > out.len - 5u64) { return SSH_ERR_SPACE }
-  out.sub(5u64, len).copyFrom(payload)
-  for (i in 0u64 until p) { if (5u64 +% len +% i < out.len && i < 32u64) { out[5u64 +% len +% i] = pad[i] } }
+  // `full` groups of the body lie wholly in the length byte and the payload. Of two or more, all but
+  // the first go straight from the payload to the packet (gcmGroups; body byte i is payload byte
+  // i - 1); the rest of the body is laid out in the packet and encrypted there.
+  val full = if (len >= 511u64) { (len +% 1u64) / 256u64 } else { 0u64 }
+  val from = 256u64 *% full
   val (iv0, iv1) = nonceWords(ctx, count)
   var first: Array<Secret<U8>, 128> = [0u8; 128]
-  aesCtr8(first, ctx.sub(0u64, 1408u64), iv0, iv1, 1u32)
-  val head = if (n < 112u64) { n } else { 112u64 }
-  xorIn(out.sub(4u64, head), first, 16u64)
-  // GHASH stitched into the counter mode: batch k encrypts the body's blocks 7 + 8k .. 14 + 8k,
-  // so after batch 2g + 1 group g (blocks 16g .. 16g + 15) is ciphertext; the AES rounds of one
-  // batch and the carry-less products of a group overlap in the core
+  aesCtr8(first, ctx.sub(0u64, 1408u64), iv0, iv1, 1u32, 2u32)
   var y: Secret<Vec<U64, 2>> = ghashHead(ctx, bswap32(n.truncU32()))
-  val groups = n / 256u64
-  var done = 0u64
-  var ks: Array<Secret<U8>, 128> = [0u8; 128]
-  for (k in 0u64 until (n -% head +% 127u64) / 128u64) {
-    val at = 116u64 +% 128u64 *% k
-    aesCtr8(ks, ctx.sub(0u64, 1408u64), iv0, iv1, 9u32 +% 8u32 *% k.truncU32())
-    if (at <= n +% 4u64 && n +% 4u64 <= out.len) {
-      val left = n + 4u64 - at
-      xorIn(out.sub(at, if (left < 128u64) { left } else { 128u64 }), ks, 0u64)
-      if ((k & 1u64) == 1u64 && done < groups && n <= out.len - 4u64) {
-        y = ghashGroup(ctx, y, out.sub(4u64, n), done)
-        done = done +% 1u64
-      }
-    }
+  if (full == 0u64) { out.sub(5u64, len).copyFrom(payload) }
+  else if (len >= 255u64 && out.len >= 260u64) { out.sub(5u64, 255u64).copyFrom(payload.sub(0u64, 255u64)); copyTail(out.sub(5u64, len), payload, from -% 1u64) }
+  for (i in 0u64 until p) { if (5u64 +% len +% i < out.len && i < 32u64) { out[5u64 +% len +% i] = pad[i] } }
+  val h = if (full == 0u64) { n } else { 256u64 }
+  val head = if (h < 112u64) { h } else { 112u64 }
+  if (h <= n) {
+    xorIn(out.sub(4u64, head), first, 16u64)
+    if (h > 112u64) { ctrXor(out.sub(4u64, n).sub(112u64, h - 112u64), ctx, iv0, iv1, 9u32) }
   }
   var t: Array<Secret<U8>, 16> = [0u8; 16]
   if (n <= out.len - 4u64) {
-    for (g in done until groups) { y = ghashGroup(ctx, y, out.sub(4u64, n), g) }
+    if (full != 0u64) {
+      y = ghashGroups(ctx, y, out.sub(4u64, n), 0u64, 1u64)
+      if (from >= 256u64 && from <= n && from -% 1u64 <= len) {
+        val mid = from - 256u64
+        if (len >= 255u64 && mid <= len - 255u64 && n >= 256u64 && mid <= n - 256u64) {
+          y = gcmGroups(out.sub(4u64, n).sub(256u64, mid), payload.sub(255u64, mid), ctx, iv0, iv1, 1u32, y, true)
+        }
+        ctrXor(out.sub(4u64, n).sub(from, n - from), ctx, iv0, iv1, 2u32 +% 16u32 *% full.truncU32())
+      }
+    }
+    val groups = n / 256u64
+    y = ghashGroups(ctx, y, out.sub(4u64, n), full, groups)
     val (y0, y1) = ghashTail(ctx, y, out.sub(4u64, n), 256u64 *% groups)
     tagOf(t, y0, y1, first)
   }
@@ -1975,7 +2059,7 @@ fun gcmOpen(out: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, count: U64, pkt: &By
   if (n == 0u64 || out.len < n - 1u64) { return SSH_ERR_SPACE }
   val (iv0, iv1) = nonceWords(ctx, count)
   var first: Array<Secret<U8>, 128> = [0u8; 128]
-  aesCtr8(first, ctx.sub(0u64, 1408u64), iv0, iv1, 1u32)
+  aesCtr8(first, ctx.sub(0u64, 1408u64), iv0, iv1, 1u32, 2u32)
   var t: Array<Secret<U8>, 16> = [0u8; 16]
   gcmTag(t, ctx, hdr, pkt.sub(4u64, n), first)
   val end = n + 4u64
@@ -1986,17 +2070,24 @@ fun gcmOpen(out: &mut Bytes, ctx: &Array<Secret<U8>, 1552>, count: U64, pkt: &By
   if (!framePadOk(n, padl)) { return SSH_ERR_FORMAT }
   val m = n - 1u64                               // the payload and the padding
   if (m > out.len || m > pkt.len - 5u64) { return SSH_ERR_SPACE }
-  out.sub(0u64, m).copyFrom(pkt.sub(5u64, m))
-  val head = if (m < 111u64) { m } else { 111u64 }
-  xorIn(out.sub(0u64, head), first, 17u64)
-  var ks: Array<Secret<U8>, 128> = [0u8; 128]
-  for (k in 0u64 until (m - head +% 127u64) / 128u64) {
-    val at = 111u64 +% 128u64 *% k
-    aesCtr8(ks, ctx.sub(0u64, 1408u64), iv0, iv1, 9u32 +% 8u32 *% k.truncU32())
-    if (at <= m && m <= out.len) {
-      val left = m - at
-      xorIn(out.sub(at, if (left < 128u64) { left } else { 128u64 }), ks, 0u64)
+  // body byte i is payload byte i - 1: the first group (or a body below two) is decrypted in place,
+  // whole groups go straight from the packet to out, then the rest in place
+  val full = if (n >= 512u64) { n / 256u64 } else { 0u64 }
+  val h = if (full == 0u64) { m } else { 255u64 }
+  if (h <= m) {
+    out.sub(0u64, h).copyFrom(pkt.sub(5u64, m).sub(0u64, h))
+    val head = if (h < 111u64) { h } else { 111u64 }
+    xorIn(out.sub(0u64, head), first, 17u64)
+    if (h > 111u64) { ctrXor(out.sub(0u64, m).sub(111u64, h - 111u64), ctx, iv0, iv1, 9u32) }
+  }
+  val from = 256u64 *% full -% 1u64
+  if (full != 0u64 && from >= 255u64 && from <= m) {
+    val mid = from - 255u64
+    if (m >= 255u64 && mid <= m - 255u64) {
+      gcmGroups(out.sub(0u64, m).sub(255u64, mid), pkt.sub(5u64, m).sub(255u64, mid), ctx, iv0, iv1, 1u32, Vec<U64, 2>.splat(0u64), false)
     }
+    copyTail(out.sub(0u64, m), pkt.sub(5u64, m), from)
+    ctrXor(out.sub(0u64, m).sub(from, m - from), ctx, iv0, iv1, 2u32 +% 16u32 *% full.truncU32())
   }
   framePayload(n, padl)
 }
