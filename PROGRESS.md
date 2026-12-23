@@ -73,3 +73,13 @@
 - `resp-chunked.http` (192B): **1,331.7 -> 1,109.1 insns/call**, **197.1 -> 144.1 cycles/call** (-26.9%, **1.91× pico**).
 - `resp-api.http` (749B): **2,912.8 -> 2,611.5 insns/call**, **481.5 -> 417.6 cycles/call** (-13.3%, **2.12× pico**).
 - Verification: 17/17 `@noabort(strict)`, 17/17 `huff_laws`, 86/86 `laws` tested, 0 trap sites (C & Wasm), 0 `unsafe`, ASan/UBSan RFC/cases/smuggling/dfuzz (50k h1 + `model.py`, 50k chunked, 3k HPACK conns), 20k/20k Wasm parity (LLVM + direct), `-Wall -Wextra -Werror` clean.
+
+### Commit 2: 64-bit register hex-size + CRLF parsing & branchless SIMD `copyFast` in chunked decoder (`src/chunked.clvr`)
+
+- Load 8 bytes once (`src.loadLe64(i)`) in `fastChunks` to decode 1..4 hex digits and verify `CRLF16` directly in register without per-digit bounds checks.
+- Replace `copyShort`'s looping/redundant overlapping copy with branchless 2×16B (`16..32B`), 4×16B (`33..64B`), and 2×8B/2×4B (`4..15B`) vector/word copies (`copyFast`), retaining `copyFrom` (`memcpy`) for `> 64B`.
+
+**Measured gains (`/usr/bin/time -l`, Apple M5 Max):**
+- `chunked-64k-32.bin`: **274,791 -> 170,268 insns/call** (-38.0%, **2.04× fewer insns than pico**), **61,157 -> 41,660 cycles/call** (-31.9%, **1.46× faster than pico**).
+- `chunked-64k-256.bin`: **44,032 -> 39,693 insns/call** (-9.9%, **1.69× fewer insns than pico**), **9,584 -> 8,894 cycles/call** (-7.2%, **1.91× faster than pico**).
+- Verification: 17/17 `@noabort(strict)`, 0 trap sites (C & Wasm), 0 `unsafe`, 50/50 chunked cases, 50k ASan/UBSan differential chunked fuzzing, 20k/20k Wasm parity clean.

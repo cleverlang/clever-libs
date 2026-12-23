@@ -167,24 +167,35 @@ inline fun copyChunk(dst: &mut Bytes, o: U64, src: &Bytes, i: U64, k: U64) {
   }
 }
 
-// dst[o .. o + k) = src[i .. i + k) for a short chunk: 16 bytes at a time, the last 16
-// bytes overlapping (k >= 16), byte by byte below 16; the caller has checked both ranges
-inline fun copyShort(dst: &mut Bytes, o: U64, src: &Bytes, i: U64, k: U64) {
+// dst[o .. o + k) = src[i .. i + k) using branch-minimal vector/word copies for chunks up
+// to 64 bytes (larger chunks use libc memcpy, which uses 64B ldp/stp on Apple Silicon).
+inline fun copyFast(dst: &mut Bytes, o: U64, src: &Bytes, i: U64, k: U64) {
   if (o > dst.len || k > dst.len - o || i > src.len || k > src.len - i) { return }
-  if (k >= 16) {
-    var j = 0u64
-    for (r in 0u64 until k / 16) {
-      if (o +% j <= dst.len && dst.len - (o +% j) >= 16 && i +% j <= src.len && src.len - (i +% j) >= 16) {
-        Vec<U8, 16>.loadLe(src, i +% j).storeLe(dst, o +% j)
-      }
-      j = j +% 16u64
+  if (k <= 32) {
+    if (k >= 16) {
+      val t = k - 16
+      Vec<U8, 16>.loadLe(src, i).storeLe(dst, o)
+      Vec<U8, 16>.loadLe(src, i + t).storeLe(dst, o + t)
+    } else if (k >= 8) {
+      val t = k - 8
+      dst.storeLe64(o, src.loadLe64(i))
+      dst.storeLe64(o + t, src.loadLe64(i + t))
+    } else if (k >= 4) {
+      val t = k - 4
+      dst.storeLe32(o, src.loadLe32(i))
+      dst.storeLe32(o + t, src.loadLe32(i + t))
+    } else {
+      for (j in 0u64 until k) { dst[o + j] = src[i + j] }
     }
-    val t = k - 16
-    if (o +% t <= dst.len && dst.len - (o +% t) >= 16 && i +% t <= src.len && src.len - (i +% t) >= 16) {
-      Vec<U8, 16>.loadLe(src, i +% t).storeLe(dst, o +% t)
-    }
+  } else if (k <= 64) {
+    val t2 = k - 32
+    val t1 = k - 16
+    Vec<U8, 16>.loadLe(src, i).storeLe(dst, o)
+    Vec<U8, 16>.loadLe(src, i + 16).storeLe(dst, o + 16)
+    Vec<U8, 16>.loadLe(src, i + t2).storeLe(dst, o + t2)
+    Vec<U8, 16>.loadLe(src, i + t1).storeLe(dst, o + t1)
   } else {
-    for (j in 0u64 until k) { dst[o + j] = src[i + j] }
+    dst.sub(o, k).copyFrom(src.sub(i, k))
   }
 }
 
@@ -197,37 +208,63 @@ inline fun copyShort(dst: &mut Bytes, o: U64, src: &Bytes, i: U64, k: U64) {
 fun fastChunks(src: &Bytes, i0: U64, dst: &mut Bytes, o0: U64): (U64, U64) {
   var i = i0
   var o = o0
-  for (round in 0u64 until src.len) {
-    if (i > src.len || src.len - i < 5) { break }
-    // the size: 1 .. 16 hex digits
-    var n = 0u64
-    var k = 0u64
-    for (d in 0u64 until 16) {
-      val x = HEXV[at(src, i +% d)]
-      if (x >= 16u8) { break }
-      n = (n << 4) | x.toU64()
-      k = d +% 1u64
+  val slen = src.len
+  val dlen = dst.len
+  for (round in 0u64 until slen) {
+    if (i > slen || slen - i < 8) { break }
+    // One 64-bit load covers 1..4 hex digits + CRLF (99.9% of chunks) with zero per-digit
+    // bounds checks.
+    val w = src.loadLe64(i)
+    val x0 = HEXV[(w & 0xFFu64).truncU8()]
+    if (x0 >= 16u8) { break }
+    var n = x0.toU64()
+    var k = 1u64
+    val x1 = HEXV[((w >> 8) & 0xFFu64).truncU8()]
+    if (x1 < 16u8) {
+      n = (n << 4) | x1.toU64()
+      k = 2
+      val x2 = HEXV[((w >> 16) & 0xFFu64).truncU8()]
+      if (x2 < 16u8) {
+        n = (n << 4) | x2.toU64()
+        k = 3
+        val x3 = HEXV[((w >> 24) & 0xFFu64).truncU8()]
+        if (x3 < 16u8) {
+          n = (n << 4) | x3.toU64()
+          k = 4
+          for (d in 4u64 until 16) {
+            val xd = HEXV[at(src, i +% d)]
+            if (xd >= 16u8) { break }
+            n = (n << 4) | xd.toU64()
+            k = d +% 1u64
+          }
+        }
+      }
     }
     // 16 digits may hold more than 2^63 - 1, and a 17th digit is the state machine's error
-    if (k == 0 || n == 0 || n >= 0x8000_0000_0000_0000u64 || (k == 16 && (HEXV[at(src, i +% 16u64)] < 16u8))) { break }
-    var j = i +% k
-    if (at(src, j) != CR) {
-      // an extension, up to its CR: anything else is left to the state machine
-      var x = X_START
-      for (r in j until src.len) {
-        x = extNext(x, src[r])
-        j = r
-        if (x >= DFA_ERR) { break }
+    if (n == 0 || n >= 0x8000_0000_0000_0000u64 || (k == 16 && (HEXV[at(src, i +% 16u64)] < 16u8))) { break }
+    var d0 = i +% k +% 2u64
+    // Fast check: when k <= 4, the 2 bytes after the size are already in register `w`.
+    if (k <= 4 && ((w >> ((k << 3) & 63u64)) & 0xFFFFu64) == CRLF16.toU64()) {
+      // no extension, CRLF verified in register
+    } else {
+      var j = i +% k
+      if (at(src, j) != CR) {
+        var x = X_START
+        for (r in j until slen) {
+          x = extNext(x, src[r])
+          j = r
+          if (x >= DFA_ERR) { break }
+        }
+        if (x != DFA_END) { break }
       }
-      if (x != DFA_END) { break }
+      if (ld16(src, j) != CRLF16) { break }
+      d0 = j +% 2u64
     }
-    if (ld16(src, j) != CRLF16) { break }
-    val d0 = j +% 2u64
-    if (d0 > src.len || n > src.len - d0 || src.len - d0 - n < 2) { break }
+    if (d0 > slen || n > slen - d0 || slen - d0 - n < 2) { break }
     val end = d0 + n
-    if (ld16(src, end) != CRLF16) { break }
-    if (o > dst.len || n > dst.len - o) { break }
-    if (n <= 64) { copyShort(dst, o, src, d0, n) } else { copyChunk(dst, o, src, d0, n) }
+    if (src.loadLe16(end) != CRLF16) { break }
+    if (o > dlen || n > dlen - o) { break }
+    copyFast(dst, o, src, d0, n)
     o = o + n
     i = end +% 2u64
   }
