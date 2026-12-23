@@ -132,7 +132,11 @@ fun labelString(ws: &mut Bytes, d: &Bytes, n: U64) {
     val r = sr(ws, q)
     p8(ws, W_LAB +% (q & 255u64), if (c < 128u64) { g8(d, 128u64 +% c) } else { 0u64 })
     p8(ws, W_LAB +% MAXN +% (q & 255u64), if (r < 128u64) { g8(d, 128u64 +% r) } else { 0u64 })
-    p8(ws, W_LK +% (q & 255u64), l33tIndex(c))
+    val k = l33tIndex(c)
+    p8(ws, W_LK +% (q & 255u64), k)
+    val lets = if (k < 20u64) { CH_LETTERS[k].toU64() } else { 0u64 }
+    p16(ws, W_OPT +% 2u64 *% (q & 255u64), if (lets == 0u64) { 0u64 } else {
+      (g8(d, 128u64 +% letterOf(lets & 15u64)) & 127u64) | (if (lets < 16u64) { 0u64 } else { (g8(d, 128u64 +% letterOf(lets >> 4)) & 127u64) << 8 }) })
     if (su(ws, q) == DOTTED_I) { dot = 1u64 }
   }
   setHdr(ws, H_DOT, dot)
@@ -158,6 +162,12 @@ fun trieMatch(ws: &mut Bytes, d: &Bytes, n: U64, mode: U64) {
     val end = if (n -% p > 32u64) { p +% 32u64 } else { n }
     var v = rootChild(d, g8(ws, base +% (p & 255u64)))
     var q = p
+    // mode 0: does reading a unit on the way as one of its letters lead anywhere?
+    var cand = 0u64
+    if (mode == 0u64) {
+      val o = g16(ws, W_OPT +% 2u64 *% (p & 255u64))
+      if (o != 0u64 && (rootChild(d, o & 255u64) | rootChild(d, o >> 8)) != 0u64) { cand = 1u64 }
+    }
     for (it in 0u64 until 32u64) {
       if (v == 0u64) { break }
       val w = nodeW(d, v)
@@ -165,9 +175,15 @@ fun trieMatch(ws: &mut Bytes, d: &Bytes, n: U64, mode: U64) {
       if (dict != 0u64) { emitDict(ws, n, p, q, dict, (w >> W_RANK) & 0x7fffu64, mode, 0u64, 0u64, 0u64) }
       q = q +% 1u64
       if (q >= end) { break }
+      if (mode == 0u64) {
+        val o = g16(ws, W_OPT +% 2u64 *% (q & 255u64))
+        if (o != 0u64 && cand == 0u64) {
+          if ((childOf(d, v, w, o & 255u64) | childOf(d, v, w, o >> 8)) != 0u64) { cand = 1u64 }
+        }
+      }
       v = childOf(d, v, w, g8(ws, base +% (q & 255u64)))
     }
-    if (mode == 0u64) { p16(ws, W_REACH +% 2u64 *% (p & 255u64), q) }
+    if (mode == 0u64) { p16(ws, W_CAND +% 2u64 *% (p & 255u64), cand) }
   }
 }
 
@@ -231,11 +247,10 @@ fun l33tMayStart(ws: &mut Bytes, d: &Bytes, n: U64, p: U64, next: U64): Bool {
     cnt = frontPush(ws, 0u64, 0u64, v)
   }
   for (q in next until end) {
-    val k = g8(ws, W_LK +% (q & 255u64))
-    val lets = if (k < 20u64) { CH_LETTERS[k].toU64() } else { 0u64 }
+    val lets = g16(ws, W_OPT +% 2u64 *% (q & 255u64))
     val l0 = g8(ws, W_LAB +% (q & 255u64)) & 127u64
-    val la = if (lets == 0u64) { 0u64 } else { g8(d, 128u64 +% letterOf(lets & 15u64)) & 127u64 }
-    val lb = if (lets < 16u64) { 0u64 } else { g8(d, 128u64 +% letterOf(lets >> 4)) & 127u64 }
+    val la = lets & 255u64
+    val lb = lets >> 8
     var out = 0u64
     if (q == p) {
       val v0 = rootChild(d, l0)
@@ -282,21 +297,20 @@ fun l33tMayStart(ws: &mut Bytes, d: &Bytes, n: U64, p: U64, next: U64): Bool {
 inline fun isWord(d: &Bytes, v: U64): Bool = ((nodeW(d, v) >> W_DICT) & 7u64) != 0u64
 inline fun letterOf(l: U64): U64 = if (l <= 12u64) { LETTER[l].toU64() } else { 0u64 }
 
-// The starts (W_START; their number) from which some table may match. Without a substitute char
-// before mode 0's walk from p ends (W_REACH), every table's walk is that one. With a U+0130 in
-// the string: all of them.
+// The starts (W_START; their number) from which some table may match: those where some table's
+// walk leaves mode 0's (W_CAND) and gets to a word. With a U+0130 in the string: all of them.
 fun l33tStarts(ws: &mut Bytes, d: &Bytes, n: U64): U64 {
   if (ws.len < WS_SIZE || n > MAXN) { return 0u64 }
   val dots = hdr(ws, H_DOT) != 0u64
   var cnt = 0u64
   var next = 0u64                    // the first substitute char at or after p
   for (p in 0u64 until n) {
-    if (next < p) { next = p }
-    for (it in 0u64 until MAXN) {
-      if (next >= n || g8(ws, W_LK +% (next & 255u64)) < 20u64) { break }
-      next = next +% 1u64
-    }
-    if (dots || (next < n && next <= g16(ws, W_REACH +% 2u64 *% (p & 255u64)))) {
+    if (dots || g16(ws, W_CAND +% 2u64 *% (p & 255u64)) != 0u64) {
+      if (next < p) { next = p }
+      for (it in 0u64 until MAXN) {
+        if (next >= n || g8(ws, W_LK +% (next & 255u64)) < 20u64) { break }
+        next = next +% 1u64
+      }
       if (dots || l33tMayStart(ws, d, n, p, next)) {
         p16(ws, W_START +% 2u64 *% (cnt & 255u64), p)
         cnt = cnt +% 1u64

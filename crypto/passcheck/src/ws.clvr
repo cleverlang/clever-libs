@@ -59,15 +59,16 @@ const W_UL: U64 = W_KEYMIN + 8u64 * MAXN         // upper | lower << 16 counts b
 const W_LAB: U64 = W_UL + 4u64 * 260u64          // trie labels (U8) of W_SL's units, W_RL's units,
                                                  // and W_SL's under the current l33t table
 const W_LK: U64 = W_LAB + 3u64 * MAXN            // the substitute char (0..19, or 20) of each W_SL unit
-const W_REACH: U64 = W_LK + MAXN                 // where the plain walk from each unit ends (U16)
-const W_RUN: U64 = W_REACH + 2u64 * MAXN         // the run of digits starting at each unit: 260 U16
+const W_CAND: U64 = W_LK + MAXN                  // 1: some table's walk from this unit leaves the plain one (U16)
+const W_RUN: U64 = W_CAND + 2u64 * MAXN          // the run of digits starting at each unit: 260 U16
 const W_SAME: U64 = W_RUN + 2u64 * 260u64        // the next unit with the same low 7 bits: 256 U16
 const W_HEAD: U64 = W_SAME + 2u64 * MAXN         // ... and the first for each: 128 U16
 const W_FRONT: U64 = W_HEAD + 2u64 * 128u64      // l33t start search: two frontiers of 64 U32 (node | F_SUBST)
 const W_START: U64 = W_FRONT + 8u64 * 64u64      // ... and the starts found: 256 U16
 const W_LENS: U64 = W_START + 2u64 * MAXN        // ... and their least and greatest l: 256 x 2 U16
 const W_ROWS: U64 = W_LENS + 4u64 * MAXN         // the finished rows that have such entries, in order: U16
-const WS_SIZE: U64 = W_ROWS + 2u64 * MAXN + 64u64
+const W_OPT: U64 = W_ROWS + 2u64 * MAXN          // the labels of the letters each W_SL unit may stand for: a | b << 8 (U16)
+const WS_SIZE: U64 = W_OPT + 2u64 * MAXN + 64u64
 
 // match record (32 bytes)
 const M_I: U64 = 0u64             // U16 first unit
