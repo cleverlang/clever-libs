@@ -65,6 +65,30 @@ law b64url_char_dec_enc(c: U8):
   !(b64urlDecChar(c) < 64u8) || (b64urlEncChar(b64urlDecChar(c)) == c)
   proof by bv
 
+// The decode table is b64urlDecChar at every one of the 256 bytes
+private fun b64urlDecTabMatches(): Bool {
+  var ok = true
+  for (i in 0u64 until 256u64) {
+    if (b64urlDecTab(i.truncU8()) != b64urlDecChar(i.truncU8())) { ok = false }
+  }
+  ok
+}
+
+law b64url_dec_table():
+  b64urlDecTabMatches()
+  proof by decide
+
+// The 32-bit lane shifts of the vector paths: exact group packing, inverse of each other
+law b64url_pack_lane(s0: U8, s1: U8, s2: U8, s3: U8):
+  !(s0 < 64u8 && s1 < 64u8 && s2 < 64u8 && s3 < 64u8) ||
+    (b64urlPackLane(s0.toU32() | (s1.toU32() << 8) | (s2.toU32() << 16) | (s3.toU32() << 24)) ==
+      ((s0.toU32() << 18) | (s1.toU32() << 12) | (s2.toU32() << 6) | s3.toU32()))
+  proof by bv
+
+law b64url_unpack_lane(t: U32):
+  !(t < 0x100_0000u32) || (b64urlPackLane(b64urlUnpackLane(t)) == t)
+  proof by bv
+
 law b64url_rejects_padding():
   b64urlDecChar(61u8) == 0xFFu8 && b64urlDecChar(43u8) == 0xFFu8 && b64urlDecChar(47u8) == 0xFFu8
   proof by decide
