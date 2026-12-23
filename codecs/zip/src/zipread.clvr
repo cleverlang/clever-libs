@@ -64,6 +64,19 @@ const GP_UTF8: U64 = 0x800u64       // bit 11: name and comment are UTF-8
 
 inline fun stRd(st: &Bytes, slot: U64): U64 = rd64(st, slot)
 
+// Whether `count` central headers fill the directory [at, end): a lower count would hide
+// the entries after them. A malformed header ends the walk; zipNext reports it.
+fun countFills(src: &Bytes, at: U64, end: U64, count: U64): Bool {
+  if (end > src.len || at > end) { return false }
+  var pos = at
+  for (i in 0u64 until count) {
+    if (pos > end || end - pos < 46u64) { return true }
+    if (rd32(src, pos) != SIG_CENTRAL) { return true }
+    pos = pos +% 46u64 +% rd16(src, pos +% 28u64) +% rd16(src, pos +% 30u64) +% rd16(src, pos +% 32u64)
+  }
+  pos >= end
+}
+
 // The end of central directory record: the entry count, or an error. Fills st.
 fun zipOpen(src: &Bytes, st: &mut Bytes): U64 {
   if (st.len < ZIP_STATE_SIZE) { return perr(ERR_ARGUMENT) }
@@ -108,6 +121,7 @@ fun zipOpen(src: &Bytes, st: &mut Bytes): U64 {
   if (disk != 0u64 || cdDisk != 0u64 || onDisk != count) { return perr(ERR_ZIP_EOCD) }
   if (cdOff > limit || cdSize != limit - cdOff) { return perr(ERR_ZIP_EOCD) }
   if (count > cdSize / 46u64) { return perr(ERR_ZIP_COUNT) }
+  if (!countFills(src, cdOff, limit, count)) { return perr(ERR_ZIP_COUNT) }
   wr64(st, Z_COUNT, count)
   wr64(st, Z_CD_OFF, cdOff)
   wr64(st, Z_CD_END, limit)

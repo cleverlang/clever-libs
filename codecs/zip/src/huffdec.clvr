@@ -186,6 +186,13 @@ private inline fun sortSet(tw: &mut Bytes, sortAt: U64, o: U64, s: U64) {
   if (at <= tw.len && tw.len - at >= 2u64) { tw.storeLe16(at, s.truncU16()) }
 }
 
+private inline fun sortGet(tw: &Bytes, sortAt: U64, o: U64): U64 {
+  val at = sortAt +% (o % 320u64) *% 2u64
+  if (at <= tw.len && tw.len - at >= 2u64) { tw.loadLe16(at).toU64() } else { 0u64 }
+}
+
+private inline fun lenGet(tw: &Bytes, at: U64): U64 = if (at < tw.len) { (tw[at] & 15u8).toU64() } else { 0u64 }
+
 // The table of the code whose `n` lengths are tw[lensAt, lensAt + n), at tw[tabAt..] (cap
 // entries at most, tableBits primary bits), for a code of kind k; sortAt is 640 bytes of
 // scratch. 0, or the error code of an invalid code (ERR_PRECODE, ERR_LITLEN_CODE,
@@ -199,11 +206,21 @@ fun buildTable(tw: &mut Bytes, lensAt: U64, n: U64, tabAt: U64, tableBits: U64, 
       sortAt > tw.len || 640u64 > tw.len - sortAt) {
     return ERR_ARGUMENT
   }
+  // (eight unused symbols at a time are passed over: a small block uses few of the bytes)
   var cnt = [0u64; 16]
-  for (s in 0u64 until n) {
-    val l = (tw[lensAt + s] & 15u8).toU64()
-    cnt[l] = cnt[l] +% 1u64
+  for (g in 0u64 until 40u64) {
+    val a = lensAt +% g * 8u64
+    if (g * 8u64 >= n) { break }
+    val m = if (n - g * 8u64 < 8u64) { n - g * 8u64 } else { 8u64 }
+    if (m == 8u64 && a < tw.len && tw.len - a >= 8u64 && tw.loadLe64(a) == 0u64) { cnt[0] = 0u64 }
+    else {
+      for (s in 0u64 until m) {
+        val l = lenGet(tw, a +% s)
+        cnt[l] = cnt[l] +% 1u64
+      }
+    }
   }
+  cnt[0] = 0u64
   var maxLen = 0u64
   for (l in 1u64 until 16u64) { if (cnt[l] != 0u64) { maxLen = l } }
   val primary = 1u64 << tableBits
@@ -220,12 +237,18 @@ fun buildTable(tw: &mut Bytes, lensAt: U64, n: U64, tabAt: U64, tableBits: U64, 
   // the symbols sorted by length, then by value: the canonical order
   var offs = [0u64; 17]
   for (l in 1u64 until 16u64) { offs[l + 1u64] = offs[l] +% cnt[l] }
-  for (s in 0u64 until n) {
-    val l = (tw[lensAt + s] & 15u8).toU64()
-    if (l != 0u64) {
-      val o = offs[l] % 320u64
-      sortSet(tw, sortAt, o, s)
-      offs[l] = o + 1u64
+  offs[0] = 319u64                 // where unused symbols go: at most 288 are used
+  for (g in 0u64 until 40u64) {
+    val a = lensAt +% g * 8u64
+    if (g * 8u64 >= n) { break }
+    val m = if (n - g * 8u64 < 8u64) { n - g * 8u64 } else { 8u64 }
+    if (!(m == 8u64 && a < tw.len && tw.len - a >= 8u64 && tw.loadLe64(a) == 0u64)) {
+      for (s in 0u64 until m) {
+        val l = lenGet(tw, a +% s)
+        val o = offs[l]
+        sortSet(tw, sortAt, o, g * 8u64 +% s)
+        offs[l] = o +% (if (l == 0u64) { 0u64 } else { 1u64 })
+      }
     }
   }
   if (used < 32768u64) {
@@ -240,44 +263,37 @@ fun buildTable(tw: &mut Bytes, lensAt: U64, n: U64, tabAt: U64, tableBits: U64, 
   }
   // complete: the codewords in canonical order. Those of len <= tableBits fill one entry
   // of a table of 2^len entries, which doubles (a copy of its first half) as len grows.
-  var cw = 0u64
-  var len = 1u64
-  for (j in 0u64 until 15u64) { if (cnt[len] == 0u64 && len < 15u64) { len = len + 1u64 } }
-  var count = cnt[len]
-  var curEnd = 1u64 << len
+  var code = 0u32
   var si = 0u64
-  for (it in 0u64 until 320u64) {
-    if (len > tableBits || si >= n) { break }
-    val sym = tw.loadLe16(sortAt + (si % 320u64) * 2u64).toU64()
-    tabSet(tw, tabAt +% (cw & 2047u64) *% 4u64, mkEntry(if (k == K_LITLEN) { litlenResult(sym) } else { symResult(k, sym) }, len.truncU32()))
-    si = si + 1u64
-    if (cw == curEnd -% 1u64) {
-      // the last codeword (all ones): double up to the full primary table
-      for (j in 0u64 until 11u64) {
-        if (len < tableBits) {
-          tabDouble(tw, tabAt, curEnd & 2047u64)
-          curEnd = (curEnd *% 2u64) & 4095u64
-          len = len + 1u64
-        }
+  val top = if (maxLen < tableBits) { maxLen } else { tableBits }
+  for (l in 1u64 until tableBits + 1u64) {
+    if (si != 0u64) { tabDouble(tw, tabAt, (1u64 << (l - 1u64)) & 2047u64) }
+    code = code << 1
+    if (l <= top) {
+      val c = cnt[l]
+      for (j in 0u64 until 320u64) {
+        if (j >= c) { break }
+        val sym = sortGet(tw, sortAt, si +% j)
+        val r = rev15(code +% j.truncU32(), l.truncU32()).toU64()
+        tabSet(tw, tabAt +% (r & 4095u64) *% 4u64, mkEntry(if (k == K_LITLEN) { litlenResult(sym) } else { symResult(k, sym) }, l.truncU32()))
       }
-      return 0u64
-    }
-    cw = revNext(cw.truncU32(), len.truncU32()).toU64() & 0x7FFFu64
-    count = count -% 1u64
-    for (j in 0u64 until 16u64) {
-      if (count == 0u64 && len < 15u64) {
-        len = len + 1u64
-        if (len <= tableBits) {
-          tabDouble(tw, tabAt, curEnd & 2047u64)
-          curEnd = (curEnd *% 2u64) & 4095u64
-        }
-        count = cnt[len]
-      }
+      si = si +% c
+      code = code +% c.truncU32()
     }
   }
+  if (maxLen <= tableBits) { return 0u64 }
+  var len = tableBits + 1u64
+  code = code << 1
+  for (j in 0u64 until 8u64) {
+    if (len >= 15u64 || cnt[len & 15u64] != 0u64) { break }
+    len = (len +% 1u64) & 15u64
+    code = code << 1
+  }
+  var count = cnt[len & 15u64]
+  var cw = rev15(code, len.truncU32()).toU64()
   // codewords longer than tableBits: subtables after the primary table
   val mask = primary - 1u64
-  curEnd = primary
+  var curEnd = primary
   var prefix = 0xFFFFFFFFu64
   var subStart = 0u64
   for (it in 0u64 until 320u64) {
@@ -299,7 +315,7 @@ fun buildTable(tw: &mut Bytes, lensAt: U64, n: U64, tabAt: U64, tableBits: U64, 
     }
     val sym = tw.loadLe16(sortAt + (si % 320u64) * 2u64).toU64()
     val e = mkEntry(if (k == K_LITLEN) { litlenResult(sym) } else { symResult(k, sym) }, (len - tableBits).truncU32())
-    si = si + 1u64
+    si = si +% 1u64
     val stride = 1u64 << ((len - tableBits) & 15u64)
     val i0 = subStart +% (cw >> tableBits)
     for (j in 0u64 until 4096u64) {
@@ -311,10 +327,9 @@ fun buildTable(tw: &mut Bytes, lensAt: U64, n: U64, tabAt: U64, tableBits: U64, 
     cw = revNext(cw.truncU32(), len.truncU32()).toU64() & 0x7FFFu64
     count = count -% 1u64
     for (j in 0u64 until 16u64) {
-      if (count == 0u64 && len < 15u64) {
-        len = len + 1u64
-        count = cnt[len]
-      }
+      if (count != 0u64 || len >= 15u64) { break }
+      len = (len +% 1u64) & 15u64
+      count = cnt[len & 15u64]
     }
   }
   bad

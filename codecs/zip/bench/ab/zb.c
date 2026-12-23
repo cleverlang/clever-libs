@@ -15,14 +15,23 @@ static F*walk(const uint8_t*z,size_t n,size_t*cnt){const uint8_t*e=z+n-22;size_t
 #define DIE(m) do{fprintf(stderr,"fail %s\n",m);exit(1);}while(0)
 #if defined CLV
 #include "clever_zip.h"
+#ifdef EXACT
+#define CAPOF r8(in+56)
+#else
+#define CAPOF cap
+#endif
 static uint64_t opn(const uint8_t*z,size_t n){uint8_t st[64],in[128];uint64_t c=clever_zip_open(z,n,st,64),pos=clever_zip_first(st,64),s=0;
  for(uint64_t i=0;i<c;i++){pos=clever_zip_next(z,n,st,64,pos,0,in,128);if(clever_zip_is_error(pos))DIE("next");s+=r8(in+56);}return s;}
 static uint64_t ext(const uint8_t*z,size_t n,uint8_t*out,size_t cap){static uint8_t*ws;uint64_t wn=clever_zip_inflate_ws_size();if(!ws)ws=malloc(wn);uint8_t st[64],in[128];uint64_t c=clever_zip_open(z,n,st,64),pos=clever_zip_first(st,64),s=0;
- for(uint64_t i=0;i<c;i++){pos=clever_zip_next(z,n,st,64,pos,0,in,128);uint64_t r=clever_zip_extract(out,cap,z,n,in,128,ws,wn);if(clever_zip_is_error(r))DIE("extract");s+=r;}return s;}
+ for(uint64_t i=0;i<c;i++){pos=clever_zip_next(z,n,st,64,pos,0,in,128);uint64_t r=clever_zip_extract(out,CAPOF,z,n,in,128,ws,wn);if(clever_zip_is_error(r))DIE("extract");s+=r;}return s;}
+#ifdef NOW
+static uint64_t mk(F*f,size_t c,int lv,uint8_t*o,size_t cap){return 0;}
+#else
 static uint64_t mk(F*f,size_t c,int lv,uint8_t*out,size_t cap){uint64_t wn=clever_zip_deflate_ws_size();static uint8_t*ws,*inf;if(!ws){ws=malloc(wn);inf=malloc(128*c);}
  uint64_t o=0;for(size_t i=0;i<c;i++){uint64_t r=clever_zip_write_entry(out+o,cap-o,f[i].d,f[i].len,(uint8_t*)f[i].n,f[i].nl,lv,0x58210000,o,0,inf+128*i,128,ws,wn);if(clever_zip_is_error(r))DIE("write");o+=r;}
  uint64_t cd=o;for(size_t i=0;i<c;i++)o+=clever_zip_write_central(out+o,cap-o,(uint8_t*)f[i].n,f[i].nl,inf+128*i,128);
  return o+clever_zip_write_end(out+o,cap-o,c,cd,o-cd,(uint8_t*)"",0);}
+#endif
 #elif defined LDF
 #include <libdeflate.h>
 static uint64_t opn(const uint8_t*z,size_t n){return 0;}

@@ -302,13 +302,19 @@ def main():
         pos = bytes(b).find(b"PK\x01\x02", pos + 4)
     open(W("crc.zip"), "wb").write(bytes(b))
     expect_reject(W("crc.zip"), 46, "wrong CRC")
+    # an end record that counts fewer entries than the directory holds: none, or one less
+    for n in (0, struct.unpack_from("<H", good, good.rfind(b"PK\x05\x06") + 10)[0] - 1):
+        b = bytearray(good)
+        struct.pack_into("<HH", b, good.rfind(b"PK\x05\x06") + 8, n, n)
+        open(W("count.zip"), "wb").write(bytes(b))
+        expect_reject(W("count.zip"), 52, f"end record counts {n} entries")
     # the central name differs from the local one
     b = bytearray(good)
     pos = bytes(b).find(b"PK\x01\x02")
     b[pos + 46] ^= 0x20
     open(W("name.zip"), "wb").write(bytes(b))
     expect_reject(W("name.zip"), None, "central and local names differ")
-    print("   rejections: 9 escaping names (6 lookalikes accepted), encryption, bzip2, patch data, trailing byte, truncation, CRC, header mismatch")
+    print("   rejections: 9 escaping names (6 lookalikes accepted), encryption, bzip2, patch data, entry count, trailing byte, truncation, CRC, header mismatch")
 
     # ------------------------------------------------ gzip both ways
     blobs = {"text": files["docs/text-c.txt"], "json": files["data/data.json"], "jpg": files["img/photo.jpg"],
