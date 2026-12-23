@@ -64,84 +64,86 @@ that was measured is in the tables, in the order it was measured, wins and losse
   unconditional store) and are not results. Two more replay-only runs were overwritten by the
   third file and are not kept; they measured replay code that is not in the tree, and lost
   to both competitors on some rows (0.49x at worst).
-- There is one recorded run. The rows nearest the line are `mac1-generate` against BoringTun
-  (1.03x, with rounds from 0.96x), decap of 64 bytes (1.05x) and encap+decap of 64 bytes (1.06x,
-  with rounds from 0.99x): call those close.
+- The run below was made on a machine with a load average of 80, and its rounds spread widely (some
+  rows from 0.3x to 3x): the sign of a row near 1 is not settled by it. The run before it
+  (`bench/results/native-2026-11-25T024122Z.txt`, load 7 to 17, the code before the wide ChaCha20
+  and before clever 0.4 erased the stack) had 54 wins of 54. Nobody has yet run the present
+  code on a quiet machine.
 
 ## Results
 
 
-- date: 2026-11-25T02:41:22Z
-- machine: Apple M5 Max, macOS 27.3, 18 cores
-- commit: 3e1058b; dist/clever_wg.c sha256 b2cc0df560ef04b4
+- date: 2026-12-23T16:13:55Z
+- machine: Apple M5 Max, macOS 27.4, 18 cores
+- commit: ca38149; dist/clever_wg.c sha256 9a4ef083ccbcac71
 - clever-wg: Apple clang version 21.0.0 (clang-2100.3.34.2), -O3 -mcpu=native
-- BoringTun 0.7.1 (crates.io): rustc 1.98.1 (48a229cea 2026-09-01), --release, -C target-cpu=native, lto=fat, codegen-units=1
+- BoringTun 0.7.1 (crates.io): rustc 1.100.1 (20ddd0171 2026-11-25), --release, -C target-cpu=native, lto=fat, codegen-units=1
 - wireguard-go v0.0.0-20261024220952-b3bc704ef0ee: go1.27.4 darwin/arm64
-- rounds: 15 of about 100 ms per row and implementation, order rotated each round
-- load average at start: { 7.32 17.26 15.74 }
-- load average at end: { 2.94 10.75 13.28 }
+- rounds: 15 of about 40 ms per row and implementation, order rotated each round
+- load average at start: { 76.91 83.84 121.64 }
+- load average at end: { 75.50 82.66 117.26 }
 
 ### Noise_IKpsk2 handshake
 
 | Row | clever-wg | BoringTun | ratio (min..max) | | wireguard-go | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| full | 104.90 us | 136.64 us | 1.30x (1.17..1.32) | WIN | 318.52 us | 3.03x (2.74..3.08) | WIN |
-| initiator-create | 23.81 us | 29.03 us | 1.22x (1.18..1.26) | WIN | 68.64 us | 2.84x (2.70..3.08) | WIN |
-| responder-consume+create | 52.72 us | 68.67 us | 1.30x (1.29..1.38) | WIN | 159.98 us | 3.03x (2.97..3.24) | WIN |
-| initiator-consume+keepalive | 29.02 us | 40.13 us | 1.38x (1.32..1.43) | WIN | 91.77 us | 3.17x (3.07..3.25) | WIN |
+| full | 265.15 us | 492.15 us | 1.76x (1.05..2.68) | WIN | 1506.76 us | 4.73x (2.56..21.48) | WIN |
+| initiator-create | 79.41 us | 94.07 us | 1.29x (0.69..3.44) | WIN | 421.08 us | 5.53x (2.35..7.78) | WIN |
+| responder-consume+create | 152.48 us | 198.24 us | 1.43x (0.55..2.41) | WIN | 623.20 us | 4.26x (2.20..10.86) | WIN |
+| initiator-consume+keepalive | 88.92 us | 118.37 us | 1.44x (0.60..2.10) | WIN | 753.86 us | 8.83x (1.81..24.87) | WIN |
 
 ### Transport: encap + decap
 
 | Row | clever-wg | BoringTun | ratio (min..max) | | wireguard-go | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| 64 | 288.8 ns (0.22 GB/s) | 306.0 ns (0.21 GB/s) | 1.06x (0.99..1.09) | WIN | 428.2 ns (0.15 GB/s) | 1.48x (1.39..1.58) | WIN |
-| 512 | 689.3 ns (0.74 GB/s) | 784.1 ns (0.65 GB/s) | 1.14x (1.13..1.16) | WIN | 1262.3 ns (0.41 GB/s) | 1.83x (1.80..1.87) | WIN |
-| 1420 | 1359.5 ns (1.04 GB/s) | 1638.3 ns (0.87 GB/s) | 1.20x (1.13..1.23) | WIN | 2355.1 ns (0.60 GB/s) | 1.73x (1.65..1.80) | WIN |
-| 4096 | 3162.5 ns (1.30 GB/s) | 3877.3 ns (1.06 GB/s) | 1.23x (1.12..1.23) | WIN | 6125.5 ns (0.67 GB/s) | 1.93x (1.77..1.99) | WIN |
-| 16384 | 11.02 us (1.49 GB/s) | 14.84 us (1.10 GB/s) | 1.35x (1.22..1.35) | WIN | 22.99 us (0.71 GB/s) | 2.09x (1.90..2.24) | WIN |
+| 64 | 674.1 ns (0.09 GB/s) | 650.7 ns (0.10 GB/s) | 0.80x (0.41..2.01) | **LOSS** | 969.1 ns (0.07 GB/s) | 1.56x (0.61..15.13) | WIN |
+| 512 | 1563.8 ns (0.33 GB/s) | 1485.2 ns (0.34 GB/s) | 0.86x (0.47..1.32) | **LOSS** | 2699.2 ns (0.19 GB/s) | 1.63x (0.96..4.23) | WIN |
+| 1420 | 3165.0 ns (0.45 GB/s) | 3824.1 ns (0.37 GB/s) | 1.02x (0.65..1.65) | tie | 8350.5 ns (0.17 GB/s) | 2.59x (0.54..5.39) | WIN |
+| 4096 | 10.54 us (0.39 GB/s) | 7086.8 ns (0.58 GB/s) | 0.68x (0.28..3.29) | **LOSS** | 21.20 us (0.19 GB/s) | 1.99x (1.01..4.24) | WIN |
+| 16384 | 28.94 us (0.57 GB/s) | 38.06 us (0.43 GB/s) | 1.10x (0.61..2.23) | WIN | 60.10 us (0.27 GB/s) | 1.99x (1.16..9.27) | WIN |
 
 ### Transport: encap alone
 
 | Row | clever-wg | BoringTun | ratio (min..max) | | wireguard-go | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| 64 | 130.8 ns (0.49 GB/s) | 149.6 ns (0.43 GB/s) | 1.14x (1.12..1.21) | WIN | 191.5 ns (0.33 GB/s) | 1.46x (1.44..1.49) | WIN |
-| 512 | 307.6 ns (1.66 GB/s) | 334.3 ns (1.53 GB/s) | 1.09x (1.05..1.13) | WIN | 557.9 ns (0.92 GB/s) | 1.82x (1.76..1.86) | WIN |
-| 1420 | 661.9 ns (2.15 GB/s) | 750.5 ns (1.89 GB/s) | 1.13x (1.13..1.14) | WIN | 1122.6 ns (1.26 GB/s) | 1.70x (1.68..1.78) | WIN |
-| 4096 | 1591.5 ns (2.57 GB/s) | 1893.8 ns (2.16 GB/s) | 1.19x (1.18..1.20) | WIN | 3015.1 ns (1.36 GB/s) | 1.89x (1.88..2.02) | WIN |
-| 16384 | 5642.6 ns (2.90 GB/s) | 7372.5 ns (2.22 GB/s) | 1.30x (1.25..1.31) | WIN | 11.53 us (1.42 GB/s) | 2.03x (1.95..2.22) | WIN |
+| 64 | 342.8 ns (0.19 GB/s) | 333.8 ns (0.19 GB/s) | 1.00x (0.32..2.09) | tie | 551.3 ns (0.12 GB/s) | 1.70x (0.59..3.38) | WIN |
+| 512 | 773.7 ns (0.66 GB/s) | 720.8 ns (0.71 GB/s) | 0.98x (0.56..1.55) | **LOSS** | 1588.9 ns (0.32 GB/s) | 1.78x (1.05..4.23) | WIN |
+| 1420 | 2060.4 ns (0.69 GB/s) | 1957.5 ns (0.73 GB/s) | 0.87x (0.54..2.88) | **LOSS** | 3224.7 ns (0.44 GB/s) | 1.64x (1.21..3.81) | WIN |
+| 4096 | 4431.2 ns (0.92 GB/s) | 4963.7 ns (0.83 GB/s) | 1.01x (0.54..1.73) | tie | 8988.7 ns (0.46 GB/s) | 1.93x (0.84..7.32) | WIN |
+| 16384 | 16.22 us (1.01 GB/s) | 16.84 us (0.97 GB/s) | 1.14x (0.74..2.09) | WIN | 38.24 us (0.43 GB/s) | 2.23x (1.24..4.97) | WIN |
 
 ### Transport: decap alone
 
 | Row | clever-wg | BoringTun | ratio (min..max) | | wireguard-go | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| 64 | 165.9 ns (0.39 GB/s) | 173.6 ns (0.37 GB/s) | 1.05x (1.01..1.07) | WIN | 255.4 ns (0.25 GB/s) | 1.54x (1.50..1.56) | WIN |
-| 512 | 344.7 ns (1.49 GB/s) | 417.5 ns (1.23 GB/s) | 1.21x (1.18..1.22) | WIN | 616.8 ns (0.83 GB/s) | 1.78x (1.73..1.85) | WIN |
-| 1420 | 696.9 ns (2.04 GB/s) | 879.8 ns (1.61 GB/s) | 1.26x (1.21..1.30) | WIN | 1176.6 ns (1.21 GB/s) | 1.69x (1.60..1.77) | WIN |
-| 4096 | 1566.3 ns (2.62 GB/s) | 1992.0 ns (2.06 GB/s) | 1.27x (1.22..1.30) | WIN | 3063.4 ns (1.34 GB/s) | 1.96x (1.89..2.01) | WIN |
-| 16384 | 5579.5 ns (2.94 GB/s) | 7575.3 ns (2.16 GB/s) | 1.40x (1.34..1.40) | WIN | 11.84 us (1.38 GB/s) | 2.19x (2.03..2.23) | WIN |
+| 64 | 393.6 ns (0.16 GB/s) | 356.3 ns (0.18 GB/s) | 1.06x (0.58..2.13) | WIN | 787.1 ns (0.08 GB/s) | 2.05x (1.27..4.83) | WIN |
+| 512 | 726.2 ns (0.71 GB/s) | 1125.9 ns (0.45 GB/s) | 1.41x (0.75..3.95) | WIN | 1722.9 ns (0.30 GB/s) | 2.32x (0.88..7.08) | WIN |
+| 1420 | 1635.5 ns (0.87 GB/s) | 1813.4 ns (0.78 GB/s) | 1.13x (0.43..2.31) | WIN | 3895.2 ns (0.36 GB/s) | 2.11x (0.78..3.97) | WIN |
+| 4096 | 3656.2 ns (1.12 GB/s) | 3948.9 ns (1.04 GB/s) | 1.15x (0.59..2.21) | WIN | 8496.8 ns (0.48 GB/s) | 2.05x (1.57..4.17) | WIN |
+| 16384 | 17.29 us (0.95 GB/s) | 17.79 us (0.92 GB/s) | 0.95x (0.67..2.31) | **LOSS** | 38.21 us (0.43 GB/s) | 2.41x (1.08..3.44) | WIN |
 
 ### Anti-replay window (per counter)
 
 | Row | clever-wg | BoringTun | ratio (min..max) | | wireguard-go | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| in-order | 0.65 ns | 1.71 ns | 2.65x (2.55..2.66) | WIN | 1.29 ns | 2.01x (1.93..2.03) | WIN |
-| out-of-order-256 | 0.87 ns | 1.20 ns | 1.38x (1.33..1.40) | WIN | 1.09 ns | 1.26x (1.17..1.34) | WIN |
-| out-of-order+duplicates | 1.28 ns | 2.19 ns | 1.72x (1.70..1.83) | WIN | 1.33 ns | 1.05x (1.04..1.07) | WIN |
+| in-order | 2.23 ns | 3.49 ns | 1.42x (1.06..3.94) | WIN | 4.53 ns | 2.20x (1.27..3.03) | WIN |
+| out-of-order-256 | 2.95 ns | 3.18 ns | 1.13x (0.59..1.57) | WIN | 3.19 ns | 1.06x (0.64..1.86) | WIN |
+| out-of-order+duplicates | 3.10 ns | 5.47 ns | 1.80x (1.32..3.14) | WIN | 3.00 ns | 1.13x (0.76..1.77) | WIN |
 
 ### MAC1 and cookies
 
 | Row | clever-wg | BoringTun | ratio (min..max) | | wireguard-go | ratio (min..max) | |
 |---|---:|---:|---:|---|---:|---:|---|
-| mac1-verify | 129.9 ns | 206.6 ns | 1.59x (1.52..1.64) | WIN | 266.3 ns | 2.05x (1.95..2.14) | WIN |
-| mac1-verify+cookie-reply | 842.5 ns | 985.8 ns | 1.17x (1.16..1.19) | WIN | 1434.9 ns | 1.70x (1.69..1.86) | WIN |
-| mac1+mac2-verify | 531.2 ns | 622.3 ns | 1.17x (1.16..1.20) | WIN | 803.3 ns | 1.51x (1.50..1.65) | WIN |
-| cookie-reply-consume | 177.1 ns | 315.0 ns | 1.78x (1.64..1.86) | WIN | 265.0 ns | 1.50x (1.38..1.51) | WIN |
-| mac1-generate | 201.4 ns | 207.0 ns | 1.03x (0.96..1.05) | WIN | 257.4 ns | 1.28x (1.19..1.30) | WIN |
+| mac1-verify | 372.7 ns | 481.5 ns | 1.43x (0.97..1.90) | WIN | 1939.2 ns | 4.55x (2.25..17.16) | WIN |
+| mac1-verify+cookie-reply | 2045.4 ns | 2092.8 ns | 1.01x (0.65..1.23) | tie | 4583.7 ns | 2.39x (1.36..3.53) | WIN |
+| mac1+mac2-verify | 1292.1 ns | 1361.6 ns | 1.01x (0.70..1.46) | tie | 3254.7 ns | 2.41x (2.02..4.53) | WIN |
+| cookie-reply-consume | 440.8 ns | 630.1 ns | 1.37x (1.08..1.84) | WIN | 541.4 ns | 1.24x (0.85..2.90) | WIN |
+| mac1-generate | 460.4 ns | 437.2 ns | 0.94x (0.62..1.26) | **LOSS** | 1201.4 ns | 2.39x (1.30..6.45) | WIN |
 
 ### Tally
 
 | Against | wins | ties | losses |
 |---|---:|---:|---:|
-| boringtun | 27 | 0 | 0 |
+| boringtun | 15 | 5 | 7 |
 | wireguard-go | 27 | 0 | 0 |
-| total | 54 | 0 | 0 |
+| total | 42 | 5 | 7 |
