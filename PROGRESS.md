@@ -25,3 +25,15 @@ equal native speed but fails the gate's Wasm step (`clever wasm` scalarizes `loo
    one accumulator, so four independent ones. Mac, 64 KiB ASCII, ns before -> after (i/B), vs simdutf before -> after:
    8to16 26510 -> 1831 (4.07 -> 0.45), 0.12x -> 1.89x; L1to8 13187 -> 918 (2.07 -> 0.26), 0.15x -> 2.21x;
    16to8 39559 -> 4408 (9.0 -> 0.86), 0.13x -> 1.08x; 32to8 32394 -> 10290 (5.0 -> 2.19), 1.05x -> 3.31x.
+2. **Base64 blocks, and a source tree per target** (`src/b64block.clvr`, `targets/x86`, `targets/wasm`). Bottlenecks:
+   too many micro-operations a byte on the Mac (now table lookups over 64 bytes and `deinterleave`/`interleave`), and
+   128-bit vectors on Zen 5 (now 32 lanes). A file in `targets/T` replaces the one of the same name in `src`;
+   `dist/clever_utf8.c` holds both C versions and picks AVX2 when the compiler targets it. 64 KiB, ns before -> after:
+
+   | | Mac M5 Max | vs simdutf NEON | Zen 5, AVX2 | vs simdutf haswell (AVX2) |
+   |---|---|---|---|---|
+   | encode | 4174 -> 3120 (1.05 -> 0.34 i/B) | 0.76x -> 1.00x | 5427 -> 3119 | 0.39x -> 0.67x |
+   | decode | 6597 -> 5193 (1.53 -> 0.72 i/B) | 0.81x -> 1.10x | 7445 -> 3343 | 0.40x -> 0.65x to 0.88x |
+
+   Mac decode times are noisy (shared machine); the instruction counts are not. Wasm keeps its old kernels: no change.
+   Against simdutf's AVX-512 version Zen 5 is still far behind (0.12x / 0.10x at the baseline; not measured again).

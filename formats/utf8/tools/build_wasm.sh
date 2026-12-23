@@ -6,8 +6,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CLEVER_TV=strict
 mkdir -p out/wasm
-tools/clever.sh wasm src/api.clvr --direct -o out/wasm/clever_utf8.wasm
-tools/clever.sh wasm src/api.clvr -o out/wasm/clever_utf8.llvm.wasm
+api=$(tools/target_src.sh wasm)
+tools/clever.sh wasm "$api" --direct -o out/wasm/clever_utf8.wasm
+tools/clever.sh wasm "$api" -o out/wasm/clever_utf8.llvm.wasm
 for w in out/wasm/clever_utf8.wasm out/wasm/clever_utf8.llvm.wasm; do
   wasm-validate --enable-all "$w"
   n=$(wasm2wat --enable-all "$w" | grep -cE 'i8x16\.swizzle' || true)

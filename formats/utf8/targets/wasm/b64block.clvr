@@ -1,0 +1,78 @@
+package utf8
+
+// The Base64 block kernels for Wasm: primitives that `clever wasm --direct` keeps as SIMD128
+// (shuffles instead of interleaving loads, 16-byte tables).
+
+// 48 input bytes -> 64 characters a block; returns the blocks done (all, given the room).
+fun b64EncodeBlocks(dst: &mut Slice<U8>, src: &Bytes, url: Bool): U64 {
+  val blocks = src.len / 48u64
+  if (dst.len / 64u64 < blocks) { return 0u64 }
+  val m63 = Vec<U8, 16>.splat(63u8)
+  val off = b64OffTbl(url)
+  for (k in 0u64 until blocks) {
+    val io = 48u64 * k
+    val oo = 64u64 * k
+    val x0 = Vec<U8, 16>.loadLe(src, io)
+    val x1 = Vec<U8, 16>.loadLe(src, io + 16u64)
+    val x2 = Vec<U8, 16>.loadLe(src, io + 32u64)
+    val b0t = shuffle2(x0, x1, 0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 0, 0, 0, 0, 0)
+    val b0 = shuffle2(b0t, x2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17, 20, 23, 26, 29)
+    val b1t = shuffle2(x0, x1, 1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 0, 0, 0, 0, 0)
+    val b1 = shuffle2(b1t, x2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 21, 24, 27, 30)
+    val b2t = shuffle2(x0, x1, 2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 0, 0, 0, 0, 0, 0)
+    val b2 = shuffle2(b2t, x2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 19, 22, 25, 28, 31)
+    val r0 = b64EncodeLanesTbl(b0 >> 2, off)
+    val r1 = b64EncodeLanesTbl(((b0 << 4) | (b1 >> 4)) & m63, off)
+    val r2 = b64EncodeLanesTbl(((b1 << 2) | (b2 >> 6)) & m63, off)
+    val r3 = b64EncodeLanesTbl(b2 & m63, off)
+    val z0 = shuffle2(r0, r1, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+    val z1 = shuffle2(r0, r1, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+    val z2 = shuffle2(r2, r3, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+    val z3 = shuffle2(r2, r3, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+    shuffle2(z0, z2, 0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23).storeLe(dst, oo)
+    shuffle2(z0, z2, 8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31).storeLe(dst, oo + 16u64)
+    shuffle2(z1, z3, 0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23).storeLe(dst, oo + 32u64)
+    shuffle2(z1, z3, 8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31).storeLe(dst, oo + 48u64)
+  }
+  blocks
+}
+
+// 64 characters -> 48 bytes a block; returns the blocks done, or B64_BAD if some character of
+// them is outside the alphabet (looked at once, after the loop).
+fun b64DecodeBlocks(dst: &mut Slice<U8>, src: &Bytes, url: Bool): U64 {
+  val blocks = src.len / 64u64
+  if (dst.len / 48u64 < blocks) { return 0u64 }
+  val (hiT, loT, rollT, sp) = b64DecTbls(url)
+  var errAcc = Vec<U8, 16>.splat(0)
+  for (k in 0u64 until blocks) {
+    val io = 64u64 * k
+    val oo = 48u64 * k
+    val x0 = Vec<U8, 16>.loadLe(src, io)
+    val x1 = Vec<U8, 16>.loadLe(src, io + 16u64)
+    val x2 = Vec<U8, 16>.loadLe(src, io + 32u64)
+    val x3 = Vec<U8, 16>.loadLe(src, io + 48u64)
+    val u0 = shuffle2(x0, x1, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+    val u1 = shuffle2(x0, x1, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31)
+    val u2 = shuffle2(x2, x3, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+    val u3 = shuffle2(x2, x3, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31)
+    val c0 = shuffle2(u0, u2, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+    val c2 = shuffle2(u0, u2, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31)
+    val c1 = shuffle2(u1, u3, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+    val c3 = shuffle2(u1, u3, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31)
+    val (v0, b0) = b64DecodeLanesTbl(c0, hiT, loT, rollT, sp)
+    val (v1, b1) = b64DecodeLanesTbl(c1, hiT, loT, rollT, sp)
+    val (v2, b2) = b64DecodeLanesTbl(c2, hiT, loT, rollT, sp)
+    val (v3, b3) = b64DecodeLanesTbl(c3, hiT, loT, rollT, sp)
+    errAcc = errAcc | (b0 | b1) | (b2 | b3)
+    val p0 = (v0 << 2) | (v1 >> 4)
+    val p1 = (v1 << 4) | (v2 >> 2)
+    val p2 = (v2 << 6) | v3
+    val t0 = shuffle2(p0, p1, 0, 16, 0, 1, 17, 0, 2, 18, 0, 3, 19, 0, 4, 20, 0, 5)
+    shuffle2(t0, p2, 0, 1, 16, 3, 4, 17, 6, 7, 18, 9, 10, 19, 12, 13, 20, 15).storeLe(dst, oo)
+    val t1 = shuffle2(p0, p1, 21, 0, 6, 22, 0, 7, 23, 0, 8, 24, 0, 9, 25, 0, 10, 26)
+    shuffle2(t1, p2, 0, 21, 2, 3, 22, 5, 6, 23, 8, 9, 24, 11, 12, 25, 14, 15).storeLe(dst, oo + 16u64)
+    val t2 = shuffle2(p0, p1, 0, 11, 27, 0, 12, 28, 0, 13, 29, 0, 14, 30, 0, 15, 31, 0)
+    shuffle2(t2, p2, 26, 1, 2, 27, 4, 5, 28, 7, 8, 29, 10, 11, 30, 13, 14, 31).storeLe(dst, oo + 32u64)
+  }
+  if (anyNonZero(errAcc)) { B64_BAD } else { blocks }
+}

@@ -47,18 +47,22 @@ grep -E '^law' src/tested.clvr | sed -E 's/^law ([a-z0-9_]+).*/\1/' | diff -u te
 tn=$([[ $full == 1 ]] && echo 20000 || echo 2000)
 tools/heavy.sh $C test src/tested.clvr --n $tn > "$OUT/tested.log" 2>&1 || { cat "$OUT/tested.log"; fail "a tested law fails"; }
 grep -q ", 0 failed, 0 untested" "$OUT/tested.log" || { cat "$OUT/tested.log"; fail "a tested law fails"; }
+for t in x86 wasm; do # the same laws over the kernels of the other targets
+  tools/heavy.sh $C test "$(dirname "$(tools/target_src.sh $t)")/tested.clvr" --n $((tn / 4)) > "$OUT/tested-$t.log" 2>&1 || { cat "$OUT/tested-$t.log"; fail "a tested law fails ($t)"; }
+done
 tools/heavy.sh tools/prove.sh src/api.clvr "$OUT/api.proofs.json" > "$OUT/prove.log" 2>&1 \
   || { cat "$OUT/prove.log"; fail "clever prove src/api.clvr"; }
 grep '^noabort' "$OUT/prove.log" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - \
   || fail "the @noabort obligations differ from tests/noabort.expect"
 [[ $(grep -c '^@noabort(strict)$' src/api.clvr) == $(grep -c '^export fun' src/api.clvr) ]] || fail "an export is not @noabort(strict)"
 for t in c wasm; do
-  s=$(tools/heavy.sh python3 -I tools/sites.py src/api.clvr --target $t 2>&1 | grep -c '^src/' || true)
-  [[ $s == 0 ]] || { python3 -I tools/sites.py src/api.clvr --target $t; fail "trap sites left ($t)"; }
+  api=src/api.clvr; [[ $t == c ]] || api=$(tools/target_src.sh wasm)
+  s=$(tools/heavy.sh python3 -I tools/sites.py $api --target $t 2>&1 | grep -c '^src/' || true)
+  [[ $s == 0 ]] || { python3 -I tools/sites.py $api --target $t; fail "trap sites left ($t)"; }
 done
 tools/heavy.sh tools/build_test.sh > "$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; fail "build (clever c --require-noabort, drivers)"; }
 [[ $(grep -v '^ \*' out/c/clever_utf8.c | grep -c '__builtin_trap()' || true) == 0 ]] || fail "a trap call in the emitted C"
-if grep -nE '\bunsafe\b' src/*.clvr | grep -vE '^[^:]+:[0-9]+:\s*//'; then fail "unsafe in src/"; fi
+if grep -nE '\bunsafe\b' src/*.clvr targets/*/*.clvr | grep -vE '^[^:]+:[0-9]+:\s*//'; then fail "unsafe in src/ or targets/"; fi
 echo "   $laws laws proven, $(grep -c . tests/tested_laws.txt) tested (--n $tn); $(grep -c . tests/noabort.expect) exports @noabort(strict), proven; no trap site (C, Wasm)"
 
 step "wasm"
@@ -96,6 +100,8 @@ clang -std=c11 -O2 -DCLEVER_NO_HW -Wall -Werror -Idist tests/c/smoke.c dist/clev
 if arch -x86_64 /usr/bin/true 2> /dev/null; then
   clang -arch x86_64 -mssse3 -std=c11 -O2 -Wall -Werror -Idist tests/c/smoke.c dist/clever_utf8.c -o "$OUT/smoke-x86" && "$OUT/smoke-x86" > /dev/null \
     || fail "dist smoke test (x86-64)"
+  clang -arch x86_64 -mavx2 -std=c11 -O2 -Wall -Werror -Idist tests/c/smoke.c dist/clever_utf8.c -o "$OUT/smoke-avx2" && "$OUT/smoke-avx2" > /dev/null \
+    || fail "dist smoke test (x86-64, AVX2)"
 fi
 
 echo "== ok"

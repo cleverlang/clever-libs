@@ -349,6 +349,7 @@ def main(argv):
     runs = [("c", [os.path.join(ROOT, "out/test/driver"), tmp], True)]
     if "--san" in argv:
         runs.append(("san", [os.path.join(ROOT, "out/test/driver-san"), tmp], False))
+        runs.append(("x86", [os.path.join(ROOT, "out/test/driver-x86"), tmp], False))
     if "--wasm" in argv:
         for w in argv[argv.index("--wasm") + 1].split(","):
             runs.append((os.path.basename(w), ["node", "--no-maglev", os.path.join(HERE, "wasm/run.mjs"), w, tmp], False))

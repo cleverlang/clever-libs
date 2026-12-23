@@ -1,0 +1,72 @@
+package utf8
+
+// The Base64 block kernels for x86-64 with AVX2: Muła's lookups on 32 lanes. A group's 6-bit
+// values move by shifts of 32-bit lanes.
+
+inline fun two(v: Vec<U8, 16>): Vec<U8, 32> = concat(v, v)
+inline fun b32(x: U8): Vec<U8, 32> = Vec<U8, 32>.splat(x)
+inline fun w32(x: U32): Vec<U32, 8> = Vec<U32, 8>.splat(x)
+
+// eight 3-byte groups b0 b1 b2, each as the bytes b1 b0 b2 b1 of a lane -> 32 characters
+inline fun b64Encode24(x: Vec<U8, 32>, off: Vec<U8, 16>): Vec<U8, 32> {
+  val g = Vec<U32, 8>.from(x)
+  val hi = ((g & w32(0xFC00u32)) >> 10) | ((g & w32(0x0FC0_0000u32)) >> 6)
+  val lo = Vec<U16, 16>.from(g & w32(0x003F_03F0u32)) *% Vec<U16, 16>.from(w32(0x0100_0010u32))
+  val v = Vec<U8, 32>.from(hi | Vec<U32, 8>.from(lo))
+  v +% lookup16(off, subSat(v, b32(51)) -% b32(25).ltS(v))
+}
+
+// 48 input bytes (two overlapping loads) -> 64 characters a block; returns the blocks done.
+fun b64EncodeBlocks(dst: &mut Slice<U8>, src: &Bytes, url: Bool): U64 {
+  val blocks = src.len / 48u64
+  if (dst.len / 64u64 < blocks) { return 0u64 }
+  val off = b64OffTbl(url)
+  for (k in 0u64 until blocks) {
+    val io = 48u64 * k
+    val oo = 64u64 * k
+    val x = Vec<U8, 32>.loadLe(src, io)
+    val y = Vec<U8, 32>.loadLe(src, io + 16u64)
+    b64Encode24(x.shuffle(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
+      13, 12, 14, 13, 16, 15, 17, 16, 19, 18, 20, 19, 22, 21, 23, 22), off).storeLe(dst, oo)
+    b64Encode24(y.shuffle(9, 8, 10, 9, 12, 11, 13, 12, 15, 14, 16, 15, 18, 17, 19, 18,
+      21, 20, 22, 21, 24, 23, 25, 24, 27, 26, 28, 27, 30, 29, 31, 30), off).storeLe(dst, oo + 32u64)
+  }
+  blocks
+}
+
+// 32 six-bit values -> their 24 bytes, in lanes 0..23
+inline fun b64Pack32(v: Vec<U8, 32>): Vec<U8, 32> {
+  val w = Vec<U16, 16>.from(v)
+  val p = Vec<U32, 8>.from(((w & Vec<U16, 16>.splat(0xFFu16)) << 6) | (w >> 8))
+  val x = Vec<U8, 32>.from(((p & w32(0xFFFFu32)) << 12) | (p >> 16))
+  x.shuffle(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 18, 17, 16, 22, 21, 20, 26, 25, 24, 30, 29, 28,
+    3, 3, 3, 3, 3, 3, 3, 3)
+}
+
+// 64 characters -> 48 bytes a block; returns the blocks done, or B64_BAD if some character of
+// them is outside the alphabet (looked at once, after the loop). The last store writes 8 bytes
+// past its block, so the last block may be left to the caller.
+fun b64DecodeBlocks(dst: &mut Slice<U8>, src: &Bytes, url: Bool): U64 {
+  if (dst.len < 56u64) { return 0u64 }
+  val room = (dst.len - 8u64) / 48u64
+  val all = src.len / 64u64
+  val blocks = if (all < room) { all } else { room }
+  val (hiT, loT, rollT, sp) = b64DecTbls(url)
+  val sp2 = two(sp)
+  var bad = b32(0)
+  for (k in 0u64 until blocks) {
+    val io = 64u64 * k
+    val oo = 48u64 * k
+    val c0 = Vec<U8, 32>.loadLe(src, io)
+    val c1 = Vec<U8, 32>.loadLe(src, io + 32u64)
+    val h0 = c0 >> 4
+    val h1 = c1 >> 4
+    bad = bad | (lookup16(hiT, h0) & lookup16(loT, c0 & b32(15)))
+      | (lookup16(hiT, h1) & lookup16(loT, c1 & b32(15)))
+    val v0 = c0 +% lookup16(rollT, blend(c0.eq(sp2), b32(1), h0))
+    val v1 = c1 +% lookup16(rollT, blend(c1.eq(sp2), b32(1), h1))
+    b64Pack32(v0).storeLe(dst, oo)
+    b64Pack32(v1).storeLe(dst, oo + 24u64)
+  }
+  if (anyNonZero(bad)) { B64_BAD } else { blocks }
+}
