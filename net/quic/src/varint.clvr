@@ -63,14 +63,19 @@ fun viReadSlow(b: &Bytes, i: U64): (U64, U64) {
 // v as a shortest varint at out[o]: the offset after it, or an error (o may be an error)
 inline fun viWrite(out: &mut Bytes, o: U64, v: U64): U64 {
   if (o <= out.len && out.len - o >= 8u64) {
-    val n = viLen(v)
-    if (n == 0u64) { return E_RANGE }
-    if (n == 1u64) {
+    if (v < 64u64) {
       out[o] = v.truncU8()
-      return o + 1u64
-    }
-    out.storeBe64(o, viWordN(v, n))
-    o +% n
+      o + 1u64
+    } else if (v < 16384u64) {
+      out.storeBe16(o, (viWordN(v, 2u64) >> 48).truncU16())
+      o + 2u64
+    } else if (v < 1073741824u64) {
+      out.storeBe32(o, (viWordN(v, 4u64) >> 32).truncU32())
+      o + 4u64
+    } else if (v <= PN_MAX) {
+      out.storeBe64(o, viWordN(v, 8u64))
+      o + 8u64
+    } else { E_RANGE }
   } else { viWriteN(out, o, v, viLen(v)) }
 }
 
