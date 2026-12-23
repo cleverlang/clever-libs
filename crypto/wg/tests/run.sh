@@ -61,7 +61,8 @@ otool -tv "$OUT/wg.nsp.o" > "$OUT/wg.asm"
 [[ $(grep -cw ret "$OUT/wg.asm") -gt 32 ]] || fail "the disassembly is empty"
 brk=$(grep -cwE 'brk|udf' "$OUT/wg.asm" || true)
 [[ $brk == 0 ]] || fail "$brk trap instructions in the object"
-undef=$(nm -u "$OUT/wg.nsp.o" | grep -vwE '_memcpy|_memset|_bzero|_memmove|___chkstk_darwin' || true)
+# (memset_s and one thread-local mark: the compiler's erasure of secret stack, clever 0.4 on)
+undef=$(nm -u "$OUT/wg.nsp.o" | grep -vwE '_memcpy|_memset|_memset_s|_bzero|_memmove|___chkstk_darwin|__tlv_bootstrap' || true)
 [[ -z $undef ]] || fail "undefined symbols: $undef"
 wat=$(wasm2wat dist/clever_wg.wasm)
 [[ $(grep -c '(export "wg_' <<< "$wat") == 32 ]] || fail "clever_wg.wasm does not have 32 wg_ exports"

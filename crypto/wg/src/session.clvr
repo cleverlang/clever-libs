@@ -15,14 +15,22 @@ inline fun ageMs(since: U64, now: U64): U64 = if (now > since) { now - since } e
 
 // ---- slots -------------------------------------------------------------------------------
 
+// st[slotAt(s) + ..] would copy all of st first (an index that holds a call): name the index,
+// then read. The masks show the prover its range; it is at most 191.
+private inline fun slotIs(st: &Array<U64, 256>, s: U64, index: U64): Bool {
+  if (s >= NO_SLOT) { return false }
+  val a = slotAt(s)
+  st[(a +% SL_VALID) & 255u64] == 1u64 && st[(a +% SL_LOCAL) & 255u64] == index
+}
+
 // The slot of the session with this local index (live sessions only), or NO_SLOT.
 fun slotFind(st: &Array<U64, 256>, index: U64): U64 {
   val cur = st[ST_CUR]
-  if (cur < NO_SLOT && st[slotAt(cur) + SL_VALID] == 1u64 && st[slotAt(cur) + SL_LOCAL] == index) { return cur }
+  if (slotIs(st, cur, index)) { return cur }
   val nxt = st[ST_NEXT]
-  if (nxt < NO_SLOT && st[slotAt(nxt) + SL_VALID] == 1u64 && st[slotAt(nxt) + SL_LOCAL] == index) { return nxt }
+  if (slotIs(st, nxt, index)) { return nxt }
   val prv = st[ST_PREV]
-  if (prv < NO_SLOT && st[slotAt(prv) + SL_VALID] == 1u64 && st[slotAt(prv) + SL_LOCAL] == index) { return prv }
+  if (slotIs(st, prv, index)) { return prv }
   NO_SLOT
 }
 
@@ -192,7 +200,8 @@ fun tick(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, now: U64): U
   var r = 0u64
   for (k in 0u64 until 3u64) {
     val s = st[ST_CUR + k]
-    if (s < NO_SLOT && ageMs(st[slotAt(s) + SL_TIME], now) >= REJECT_AFTER_MS) {
+    val a = slotAt(s)
+    if (s < NO_SLOT && ageMs(st[(a +% SL_TIME) & 255u64], now) >= REJECT_AFTER_MS) {
       slotErase(st, ks, s)
       st[ST_CUR + k] = NO_SLOT
       r = r | TICK_ERASED
@@ -209,8 +218,8 @@ fun tick(st: &mut Array<U64, 256>, ks: &mut Array<Secret<U8>, 704>, now: U64): U
   val c = st[ST_CUR]
   if (c >= NO_SLOT) { return r | TICK_NO_SESSION }
   val a = slotAt(c)
-  if (st[a + SL_TX] >= REKEY_AFTER_MESSAGES ||
-    (st[a + SL_INITIATOR] == 1u64 && ageMs(st[a + SL_TIME], now) >= REKEY_AFTER_MS)) {
+  if (st[(a +% SL_TX) & 255u64] >= REKEY_AFTER_MESSAGES ||
+    (st[(a +% SL_INITIATOR) & 255u64] == 1u64 && ageMs(st[(a +% SL_TIME) & 255u64], now) >= REKEY_AFTER_MS)) {
     r = r | TICK_REKEY
   }
   r
