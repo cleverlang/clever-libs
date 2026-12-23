@@ -1,0 +1,72 @@
+/// tarbench PATH raw|standard CHUNK seek|stream PASSES
+namespace tarbench
+
+@derive(Copy)
+priv struct Sums {
+    priv entries: u64
+    priv bytes: u64
+    priv paths: u64
+}
+
+priv fn num(s: str) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len { v = v * 10u64 + (s.byte(i) - 48u8).to_u64(); i += 1u64 }
+    v
+}
+
+priv fn arg(i: u64) -> str needs { std.sys.Env } {
+    match std.sys.Env.arg(i) { Option.Some { value: v } => v, Option.None => "" }
+}
+
+priv fn pass(data: [u8], standard: bool, chunk: u64, seek: bool) -> Sums fails { tar.Error } {
+    let r = if standard { tar.Reader.new() } else { tar.Reader.with_options(tar.Options.raw()) }
+    let s = Sums { entries: 0u64, bytes: 0u64, paths: 0u64 }
+    let at: u64 = 0u64
+    let n = data.len()
+    while at < n {
+        let end = if n - at < chunk { n } else { at + chunk }
+        r.push(data[at..end])
+        at = end
+        loop {
+            match r.next()? {
+                .Entry(h) => { s.entries += 1u64; s.bytes += h.size; s.paths += h.path.len() },
+                .Data { at: _, len: _ } => (),
+                .EntryEnd => (),
+                .NeedMore | .End => break,
+            }
+        }
+        if seek { at += r.skip_data() }
+    }
+    r.expect_end()?
+    s
+}
+
+fn drive() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let raw = try { std.sys.Fs.read(arg(0u64))? } catch { _ => { std.sys.Stdio.eprintln("io"); return 2u8 } }
+    let box = std.bytes.Bytes.from_vec(move raw)
+    let data = box.view_of()
+    let standard = arg(1u64) == "standard"
+    let chunk = num(arg(2u64))
+    let seek = arg(3u64) == "seek"
+    let passes = num(arg(4u64))
+    let best: u64 = 18446744073709551615u64
+    let out = Sums { entries: 0u64, bytes: 0u64, paths: 0u64 }
+    let p: u64 = 0u64
+    while p < passes {
+        let t = std.time.Timer.start()
+        out = try { pass(data, standard, chunk, seek)? } catch { e => { std.sys.Stdio.eprintln("tar error: $e"); return 3u8 } }
+        let ns = t.elapsed_ns()
+        if ns < best { best = ns }
+        p += 1u64
+    }
+    let per = best / out.entries
+    std.sys.Stdio.eprintln("blood entries=${out.entries} bytes=${out.bytes} paths=${out.paths} best_ns=$best ns_per_entry=$per")
+    0u8
+}
+
+fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        drive()
+    }
+}

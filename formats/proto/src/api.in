@@ -1,7 +1,7 @@
 package proto
 
 // The exports that do not depend on a schema (docs/DESIGN.md §1); the per-message ones are
-// generated (schemas.clv). Every export is @noabort(strict).
+// generated (schemas.clvr). Every export is @noabort(strict).
 
 @noabort(strict)
 export fun clever_proto_is_error(r: U64): Bool = isError(r)

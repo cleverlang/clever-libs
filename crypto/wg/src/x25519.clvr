@@ -188,7 +188,7 @@ instance Inv = Safegcd([0xFFFFFFFFFFFFFFED, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFF
   0x7FFFFFFFFFFFFFFF])
 
 // 1 / z mod p (0 for z = 0).
-private fun feInvert(z: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> = Inv.invSecret(feCanon(z))
+fun feInvert(z: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> = Inv.invSecret(feCanon(z))
 
 // Limbwise choice: x if c else y (no branch on c).
 inline fun feSelect(c: Secret<Bool>, x: Array<Secret<U64>, 4>,
@@ -246,13 +246,100 @@ fun x25519(out: &mut Array<Secret<U8>, 32>, k: &Array<Secret<U8>, 32>,
     xn = feMul(ss, dd)
     zn = feMul(p, feAdd(dd, feMul121666(p)))
   }
-  // k' P is m after a 1 bit, n after a 0 bit; the last three bits are 0: double it thrice
-  var x = feSelect(prev, xm, xn)
-  var z = feSelect(prev, zm, zn)
+  // k' P is m after a 1 bit, n after a 0 bit
+  val r = feDbl3(feSelect(prev, xm, xn), feSelect(prev, zm, zn))
+  feToBytes(out, feMul(r[0], feInvert(r[1])))
+}
+
+// The scalar's last three bits are 0: (x : z) doubled thrice.
+private fun feDbl3(x0: Array<Secret<U64>, 4>, z0: Array<Secret<U64>, 4>): Array<Array<Secret<U64>, 4>, 2> {
+  var x = x0
+  var z = z0
   for (j in 0u32 until 3) {
     val r = feDbl(feAdd(x, z), feSub(x, z))
     x = r[0]
     z = r[1]
   }
-  feToBytes(out, feMul(x, feInvert(z)))
+  [x, z]
+}
+
+private inline fun feIsZero(z: Array<Secret<U64>, 4>): Secret<Bool> {
+  val c = feCanon(z)
+  (c[0] | c[1] | c[2] | c[3]) == 0u64
+}
+
+// z, or 1 where z = 0 mod p
+private inline fun feNonZero(z: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> {
+  val one: Array<Secret<U64>, 4> = [1, 0, 0, 0]
+  feSelect(feIsZero(z), one, z)
+}
+
+// ka P and kb Q at once: the two ladders of a handshake message, whose steps do not depend on
+// each other. One ladder waits on its own carry chains and leaves half of the multipliers
+// idle; the other one's operations, written between them, fill the gaps.
+fun x25519Pair(outA: &mut Array<Secret<U8>, 32>, outB: &mut Array<Secret<U8>, 32>,
+  ka: &Array<Secret<U8>, 32>, ua: &Array<Secret<U8>, 32>, kb: &Array<Secret<U8>, 32>,
+  ub: &Array<Secret<U8>, 32>) {
+  val one: Array<Secret<U64>, 4> = [1, 0, 0, 0]
+  val x1A = feFromBytes(ua)
+  val x1B = feFromBytes(ub)
+  var xmA = x1A
+  var xmB = x1B
+  var zmA = one
+  var zmB = one
+  val firstA = feDbl(feAdd(x1A, one), feSub(x1A, one))
+  val firstB = feDbl(feAdd(x1B, one), feSub(x1B, one))
+  var xnA = firstA[0]
+  var xnB = firstB[0]
+  var znA = firstA[1]
+  var znB = firstB[1]
+  var prevA: Secret<Bool> = true
+  var prevB: Secret<Bool> = true
+  for (j in 0u32 until 251) {
+    val t = 253 - j
+    val bitA = ((ka[t >> 3] >> (t & 7).truncU8()) & 1) == 1u8
+    val bitB = ((kb[t >> 3] >> (t & 7).truncU8()) & 1) == 1u8
+    val picka = bitA != prevA
+    val pickb = bitB != prevB
+    prevA = bitA
+    prevB = bitB
+    val smA = feAdd(xmA, zmA)
+    val smB = feAdd(xmB, zmB)
+    val dmA = feSub(xmA, zmA)
+    val dmB = feSub(xmB, zmB)
+    val snA = feAdd(xnA, znA)
+    val snB = feAdd(xnB, znB)
+    val dnA = feSub(xnA, znA)
+    val dnB = feSub(xnB, znB)
+    val ssA = feSq(feSelect(picka, smA, snA))
+    val ssB = feSq(feSelect(pickb, smB, snB))
+    val ddA = feSq(feSelect(picka, dmA, dnA))
+    val ddB = feSq(feSelect(pickb, dmB, dnB))
+    val dmsnA = feMul(dmA, snA)
+    val dmsnB = feMul(dmB, snB)
+    val dnsmA = feMul(dnA, smA)
+    val dnsmB = feMul(dnB, smB)
+    val pA = feSub(ssA, ddA)
+    val pB = feSub(ssB, ddB)
+    xmA = feSq(feAdd(dmsnA, dnsmA))
+    xmB = feSq(feAdd(dmsnB, dnsmB))
+    val yA = feSq(feSub(dmsnA, dnsmA))
+    val yB = feSq(feSub(dmsnB, dnsmB))
+    xnA = feMul(ssA, ddA)
+    xnB = feMul(ssB, ddB)
+    znA = feMul(pA, feAdd(ddA, feMul121666(pA)))
+    znB = feMul(pB, feAdd(ddB, feMul121666(pB)))
+    zmA = feMul(yA, x1A)
+    zmB = feMul(yB, x1B)
+  }
+  // one inversion for both quotients: 1 / za = zb / (za zb). A zero z (its result is 0, and the
+  // message is refused) must not spoil the other quotient, so it takes part as 1.
+  val ra = feDbl3(feSelect(prevA, xmA, xnA), feSelect(prevA, zmA, znA))
+  val rb = feDbl3(feSelect(prevB, xmB, xnB), feSelect(prevB, zmB, znB))
+  val za = feNonZero(ra[1])
+  val zb = feNonZero(rb[1])
+  val inv = feInvert(feMul(za, zb))
+  val zero: Array<Secret<U64>, 4> = [0, 0, 0, 0]
+  feToBytes(outA, feMul(feSelect(feIsZero(ra[1]), zero, ra[0]), feMul(inv, zb)))
+  feToBytes(outB, feMul(feSelect(feIsZero(rb[1]), zero, rb[0]), feMul(inv, za)))
 }

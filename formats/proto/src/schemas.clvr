@@ -59,18 +59,31 @@ fun enc_Timestamp(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64,
   if (a.len > MAX_LEN || a.len < 2u64 || rec > a.len - 2u64) { return err(E_RECORD, 0u64) }
   var o = o0
   // nanos = 2
-  if ((a[rec + 1u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x10u64, 1u64, sext32(a[rec + 1u64]))
-  }
+  o = putOptVar(dst, o, 0x10u64, 1u64, sext32(a[rec + 1u64]))
   // seconds = 1
-  if (a[rec] != 0u64) {
-    o = putTagVar(dst, o, 0x8u64, 1u64, a[rec])
-  }
+  o = putOptVar(dst, o, 0x8u64, 1u64, a[rec])
   o
 }
 
 // ---- cp.addressbook.Address: 7 words
 
+const FLAT_Address: Array<U32, 128> = [
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 393216, 0, 0, 0, 0, 0,
+  0, 0, 393217, 0, 0, 0, 0, 0,
+  0, 0, 393218, 0, 0, 0, 0, 0,
+  0, 0, 393219, 0, 0, 0, 0, 0,
+  0, 0, 393220, 0, 0, 0, 0, 0,
+  1638405, 0, 0, 0, 0, 0, 0, 0,
+  1638406, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0]
 fun dec_Address(b: &Bytes, a: &mut Slice<U64>, p0: U64, end: U64, rec: U64, top0: U64, depth: U64): U64
 {
   if (b.len > MAX_LEN || end > b.len || a.len > MAX_LEN || a.len < 7u64 || rec > a.len - 7u64) { return err(E_ARENA, p0) }
@@ -99,38 +112,22 @@ fun dec_Address(b: &Bytes, a: &mut Slice<U64>, p0: U64, end: U64, rec: U64, top0
         np = e + x
       } else { np = e }
     }
-    when (tag) {
-      10u64 -> { // street
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        a[rec] = q | (n << 32)
-      }
-      18u64 -> { // city
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        a[rec + 1u64] = q | (n << 32)
-      }
-      26u64 -> { // region
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        a[rec + 2u64] = q | (n << 32)
-      }
-      34u64 -> { // postal_code
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        a[rec + 3u64] = q | (n << 32)
-      }
-      42u64 -> { // country
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        a[rec + 4u64] = q | (n << 32)
-      }
-      48u64 -> { // lat_e7
-        a[rec + 5u64] = unzigzag32(n.truncU32()).toU64()
-      }
-      56u64 -> { // lon_e7
-        a[rec + 6u64] = unzigzag32(n.truncU32()).toU64()
-      }
-      else -> {
-        if (!tagOk(tag)) { return err(E_TAG, p) }
-        if ((tag & 5u64) != 0u64) {
-          np = skipField(b, vp, end, tag, depth)
-          if (isError(np)) { return np }
+    val f = if (tag < 128u64) { FLAT_Address[tag].toU64() } else { 0u64 }
+    val s = f & 0xFFFFu64
+    if (s >= 7u64) { return err(E_RECORD, p) }
+    if ((f & F_VAR) != 0u64) {
+      a[rec + s] = flatVal(n, f)
+    } else if ((f & F_LEN) != 0u64) {
+      if ((f & F_UTF8) != 0u64 && !strOk(b, q, n)) { return err(E_UTF8, p) }
+      a[rec + s] = q | (n << 32)
+    } else {
+      when (tag) {
+        else -> {
+          if (!tagOk(tag)) { return err(E_TAG, p) }
+          if ((tag & 5u64) != 0u64) {
+            np = skipField(b, vp, end, tag, depth)
+            if (isError(np)) { return np }
+          }
         }
       }
     }
@@ -146,13 +143,9 @@ fun enc_Address(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, d
   if (a.len > MAX_LEN || a.len < 7u64 || rec > a.len - 7u64) { return err(E_RECORD, 0u64) }
   var o = o0
   // lon_e7 = 7
-  if ((a[rec + 6u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x38u64, 1u64, zigzag32(a[rec + 6u64].truncU32()).toU64())
-  }
+  o = putOptVar(dst, o, 0x38u64, 1u64, zigzag32(a[rec + 6u64].truncU32()).toU64())
   // lat_e7 = 6
-  if ((a[rec + 5u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x30u64, 1u64, zigzag32(a[rec + 5u64].truncU32()).toU64())
-  }
+  o = putOptVar(dst, o, 0x30u64, 1u64, zigzag32(a[rec + 5u64].truncU32()).toU64())
   // country = 5
   if ((a[rec + 4u64] >> 32) != 0u64) {
     val s = a[rec + 4u64]
@@ -193,6 +186,23 @@ fun enc_Address(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, d
 
 // ---- cp.addressbook.Person: 15 words
 
+const FLAT_Person: Array<U32, 128> = [
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 393217, 0, 0, 0, 0, 0,
+  589826, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 393219, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  2162700, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 131085, 0, 0, 0, 0, 0,
+  0, 0, 393230, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0]
 fun dec_Person(b: &Bytes, a: &mut Slice<U64>, p0: U64, end: U64, rec: U64, top0: U64, depth: U64): U64
 {
   if (b.len > MAX_LEN || end > b.len || a.len > MAX_LEN || a.len < 15u64 || rec > a.len - 15u64) { return err(E_ARENA, p0) }
@@ -221,92 +231,81 @@ fun dec_Person(b: &Bytes, a: &mut Slice<U64>, p0: U64, end: U64, rec: U64, top0:
         np = e + x
       } else { np = e }
     }
-    when (tag) {
-      10u64 -> { // name
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        a[rec + 1u64] = q | (n << 32)
-      }
-      16u64 -> { // id
-        a[rec + 2u64] = n & 0xFFFF_FFFFu64
-      }
-      26u64 -> { // email
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        a[rec + 3u64] = q | (n << 32)
-      }
-      34u64 -> { // phones
-        if (depth == 0u64) { return err(E_DEPTH, p) }
-        val r = top
-        if (top > a.len || a.len - top < 2u64) { return err(E_ARENA, p) }
-        for (i in 0u64 until 2u64) { a[top + i] = 0u64 }
-        top = arrPush(a, rec + 4u64, r, top + 2u64, p)
-        if (isError(top)) { return top }
-        top = dec_Person_PhoneNumber(b, a, q, np, r, top, depth - 1u64)
-        if (isError(top)) { return top }
-      }
-      42u64 -> { // last_updated
-        if (depth == 0u64) { return err(E_DEPTH, p) }
-        var r = a[rec + 6u64]
-        if (r == 0u64) {
+    val f = if (tag < 128u64) { FLAT_Person[tag].toU64() } else { 0u64 }
+    val s = f & 0xFFFFu64
+    if (s >= 15u64) { return err(E_RECORD, p) }
+    if ((f & F_VAR) != 0u64) {
+      a[rec + s] = flatVal(n, f)
+    } else if ((f & F_LEN) != 0u64) {
+      if ((f & F_UTF8) != 0u64 && !strOk(b, q, n)) { return err(E_UTF8, p) }
+      a[rec + s] = q | (n << 32)
+    } else {
+      when (tag) {
+        34u64 -> { // phones
+          if (depth == 0u64) { return err(E_DEPTH, p) }
+          val r = top
           if (top > a.len || a.len - top < 2u64) { return err(E_ARENA, p) }
           for (i in 0u64 until 2u64) { a[top + i] = 0u64 }
-          r = top
-          top = top + 2u64
-          a[rec + 6u64] = r
+          top = arrPush(a, rec + 4u64, r, top + 2u64, p)
+          if (isError(top)) { return top }
+          top = dec_Person_PhoneNumber(b, a, q, np, r, top, depth - 1u64)
+          if (isError(top)) { return top }
         }
-        top = dec_Timestamp(b, a, q, np, r, top, depth - 1u64)
-        if (isError(top)) { return top }
-      }
-      50u64 -> { // home
-        if (depth == 0u64) { return err(E_DEPTH, p) }
-        var r = a[rec + 7u64]
-        if (r == 0u64) {
-          if (top > a.len || a.len - top < 7u64) { return err(E_ARENA, p) }
-          for (i in 0u64 until 7u64) { a[top + i] = 0u64 }
-          r = top
-          top = top + 7u64
-          a[rec + 7u64] = r
+        42u64 -> { // last_updated
+          if (depth == 0u64) { return err(E_DEPTH, p) }
+          var r = a[rec + 6u64]
+          if (r == 0u64) {
+            if (top > a.len || a.len - top < 2u64) { return err(E_ARENA, p) }
+            for (i in 0u64 until 2u64) { a[top + i] = 0u64 }
+            r = top
+            top = top + 2u64
+            a[rec + 6u64] = r
+          }
+          top = dec_Timestamp(b, a, q, np, r, top, depth - 1u64)
+          if (isError(top)) { return top }
         }
-        top = dec_Address(b, a, q, np, r, top, depth - 1u64)
-        if (isError(top)) { return top }
-      }
-      58u64 -> { // work
-        if (depth == 0u64) { return err(E_DEPTH, p) }
-        var r = a[rec + 8u64]
-        if (r == 0u64) {
-          if (top > a.len || a.len - top < 7u64) { return err(E_ARENA, p) }
-          for (i in 0u64 until 7u64) { a[top + i] = 0u64 }
-          r = top
-          top = top + 7u64
-          a[rec + 8u64] = r
+        50u64 -> { // home
+          if (depth == 0u64) { return err(E_DEPTH, p) }
+          var r = a[rec + 7u64]
+          if (r == 0u64) {
+            if (top > a.len || a.len - top < 7u64) { return err(E_ARENA, p) }
+            for (i in 0u64 until 7u64) { a[top + i] = 0u64 }
+            r = top
+            top = top + 7u64
+            a[rec + 7u64] = r
+          }
+          top = dec_Address(b, a, q, np, r, top, depth - 1u64)
+          if (isError(top)) { return top }
         }
-        top = dec_Address(b, a, q, np, r, top, depth - 1u64)
-        if (isError(top)) { return top }
-      }
-      66u64 -> { // tags
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        top = arrPush(a, rec + 9u64, q | (n << 32), top, p)
-        if (isError(top)) { return top }
-      }
-      74u64 -> { // nickname
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        a[rec + 11u64] = q | (n << 32)
-        a[rec] = a[rec] | 1u64
-      }
-      80u64 -> { // verified
-        a[rec + 12u64] = if (n != 0u64) { 1u64 } else { 0u64 }
-      }
-      90u64 -> { // avatar
-        a[rec + 13u64] = q | (n << 32)
-      }
-      98u64 -> { // bio
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        a[rec + 14u64] = q | (n << 32)
-      }
-      else -> {
-        if (!tagOk(tag)) { return err(E_TAG, p) }
-        if ((tag & 5u64) != 0u64) {
-          np = skipField(b, vp, end, tag, depth)
-          if (isError(np)) { return np }
+        58u64 -> { // work
+          if (depth == 0u64) { return err(E_DEPTH, p) }
+          var r = a[rec + 8u64]
+          if (r == 0u64) {
+            if (top > a.len || a.len - top < 7u64) { return err(E_ARENA, p) }
+            for (i in 0u64 until 7u64) { a[top + i] = 0u64 }
+            r = top
+            top = top + 7u64
+            a[rec + 8u64] = r
+          }
+          top = dec_Address(b, a, q, np, r, top, depth - 1u64)
+          if (isError(top)) { return top }
+        }
+        66u64 -> { // tags
+          if (!strOk(b, q, n)) { return err(E_UTF8, p) }
+          top = arrPush(a, rec + 9u64, q | (n << 32), top, p)
+          if (isError(top)) { return top }
+        }
+        74u64 -> { // nickname
+          if (!strOk(b, q, n)) { return err(E_UTF8, p) }
+          a[rec + 11u64] = q | (n << 32)
+          a[rec] = a[rec] | 1u64
+        }
+        else -> {
+          if (!tagOk(tag)) { return err(E_TAG, p) }
+          if ((tag & 5u64) != 0u64) {
+            np = skipField(b, vp, end, tag, depth)
+            if (isError(np)) { return np }
+          }
         }
       }
     }
@@ -335,9 +334,7 @@ fun enc_Person(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, de
     o = putTagVar(dst, o, 0x5Au64, 1u64, s >> 32)
   }
   // verified = 10
-  if (a[rec + 12u64] != 0u64) {
-    o = putTagVar(dst, o, 0x50u64, 1u64, (if (a[rec + 12u64] != 0u64) { 1u64 } else { 0u64 }))
-  }
+  o = putOptVar(dst, o, 0x50u64, 1u64, (if (a[rec + 12u64] != 0u64) { 1u64 } else { 0u64 }))
   // nickname = 9
   if ((a[rec] & 1u64) != 0u64) {
     val s = a[rec + 11u64]
@@ -410,9 +407,7 @@ fun enc_Person(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, de
     o = putTagVar(dst, o, 0x1Au64, 1u64, s >> 32)
   }
   // id = 2
-  if ((a[rec + 2u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x10u64, 1u64, sext32(a[rec + 2u64]))
-  }
+  o = putOptVar(dst, o, 0x10u64, 1u64, sext32(a[rec + 2u64]))
   // name = 1
   if ((a[rec + 1u64] >> 32) != 0u64) {
     val s = a[rec + 1u64]
@@ -481,9 +476,7 @@ fun enc_Person_PhoneNumber(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64,
   if (a.len > MAX_LEN || a.len < 2u64 || rec > a.len - 2u64) { return err(E_RECORD, 0u64) }
   var o = o0
   // type = 2
-  if ((a[rec + 1u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x10u64, 1u64, sext32(a[rec + 1u64]))
-  }
+  o = putOptVar(dst, o, 0x10u64, 1u64, sext32(a[rec + 1u64]))
   // number = 1
   if ((a[rec] >> 32) != 0u64) {
     val s = a[rec]
@@ -562,9 +555,7 @@ fun enc_AddressBook(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U6
   if (a.len > MAX_LEN || a.len < 4u64 || rec > a.len - 4u64) { return err(E_RECORD, 0u64) }
   var o = o0
   // revision = 3
-  if (a[rec + 3u64] != 0u64) {
-    o = putTagVar(dst, o, 0x18u64, 1u64, a[rec + 3u64])
-  }
+  o = putOptVar(dst, o, 0x18u64, 1u64, a[rec + 3u64])
   // owner = 2
   if ((a[rec + 2u64] >> 32) != 0u64) {
     val s = a[rec + 2u64]
@@ -650,9 +641,7 @@ fun enc_PersonLite(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64
   if (a.len > MAX_LEN || a.len < 2u64 || rec > a.len - 2u64) { return err(E_RECORD, 0u64) }
   var o = o0
   // id = 2
-  if ((a[rec + 1u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x10u64, 1u64, sext32(a[rec + 1u64]))
-  }
+  o = putOptVar(dst, o, 0x10u64, 1u64, sext32(a[rec + 1u64]))
   // name = 1
   if ((a[rec] >> 32) != 0u64) {
     val s = a[rec]
@@ -1364,6 +1353,23 @@ fun dec_TestAll(b: &Bytes, a: &mut Slice<U64>, p0: U64, end: U64, rec: U64, top0
   top
 }
 
+fun enc_TestAll_0(dst: &mut Bytes, a: &Slice<U64>, rec: U64, o0: U64): U64 {
+  if (a.len > MAX_LEN || a.len < 81u64 || rec > a.len - 81u64) { return err(E_RECORD, 0u64) }
+  var o = o0
+  // f_sint64 = 6
+  o = putOptVar(dst, o, 0x30u64, 1u64, zigzag64(a[rec + 6u64]))
+  // f_sint32 = 5
+  o = putOptVar(dst, o, 0x28u64, 1u64, zigzag32(a[rec + 5u64].truncU32()).toU64())
+  // f_uint64 = 4
+  o = putOptVar(dst, o, 0x20u64, 1u64, a[rec + 4u64])
+  // f_uint32 = 3
+  o = putOptVar(dst, o, 0x18u64, 1u64, a[rec + 3u64] & 0xFFFF_FFFFu64)
+  // f_int64 = 2
+  o = putOptVar(dst, o, 0x10u64, 1u64, a[rec + 2u64])
+  // f_int32 = 1
+  o = putOptVar(dst, o, 0x8u64, 1u64, sext32(a[rec + 1u64]))
+  o
+}
 fun enc_TestAll(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, depth: U64): U64
   decreases (depth)
 {
@@ -1926,30 +1932,7 @@ fun enc_TestAll(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, d
     o = put32(dst, o, a[rec + 7u64])
     o = putTag(dst, o, 0x3Du64, 1u64)
   }
-  // f_sint64 = 6
-  if (a[rec + 6u64] != 0u64) {
-    o = putTagVar(dst, o, 0x30u64, 1u64, zigzag64(a[rec + 6u64]))
-  }
-  // f_sint32 = 5
-  if ((a[rec + 5u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x28u64, 1u64, zigzag32(a[rec + 5u64].truncU32()).toU64())
-  }
-  // f_uint64 = 4
-  if (a[rec + 4u64] != 0u64) {
-    o = putTagVar(dst, o, 0x20u64, 1u64, a[rec + 4u64])
-  }
-  // f_uint32 = 3
-  if ((a[rec + 3u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x18u64, 1u64, a[rec + 3u64] & 0xFFFF_FFFFu64)
-  }
-  // f_int64 = 2
-  if (a[rec + 2u64] != 0u64) {
-    o = putTagVar(dst, o, 0x10u64, 1u64, a[rec + 2u64])
-  }
-  // f_int32 = 1
-  if ((a[rec + 1u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x8u64, 1u64, sext32(a[rec + 1u64]))
-  }
+  o = enc_TestAll_0(dst, a, rec, o)
   o
 }
 
@@ -2065,9 +2048,7 @@ fun enc_Sub(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, depth
     o = putTagVar(dst, o, 0x12u64, 1u64, s >> 32)
   }
   // a = 1
-  if ((a[rec] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x8u64, 1u64, sext32(a[rec]))
-  }
+  o = putOptVar(dst, o, 0x8u64, 1u64, sext32(a[rec]))
   o
 }
 
@@ -2132,13 +2113,9 @@ fun enc_Level(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, dep
   if (a.len > MAX_LEN || a.len < 3u64 || rec > a.len - 3u64) { return err(E_RECORD, 0u64) }
   var o = o0
   // orders = 3
-  if ((a[rec + 2u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x18u64, 1u64, a[rec + 2u64] & 0xFFFF_FFFFu64)
-  }
+  o = putOptVar(dst, o, 0x18u64, 1u64, a[rec + 2u64] & 0xFFFF_FFFFu64)
   // quantity = 2
-  if (a[rec + 1u64] != 0u64) {
-    o = putTagVar(dst, o, 0x10u64, 1u64, a[rec + 1u64])
-  }
+  o = putOptVar(dst, o, 0x10u64, 1u64, a[rec + 1u64])
   // price = 1
   if (a[rec] != 0u64) {
     o = put64(dst, o, a[rec])
@@ -2149,6 +2126,23 @@ fun enc_Level(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, dep
 
 // ---- cp.orderbook.Order: 6 words
 
+const FLAT_Order: Array<U32, 128> = [
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  589825, 0, 0, 0, 0, 0, 0, 0,
+  1114114, 0, 0, 0, 0, 0, 0, 0,
+  65539, 0, 0, 0, 0, 0, 0, 0,
+  65540, 0, 0, 0, 0, 0, 0, 0,
+  1638405, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0]
 fun dec_Order(b: &Bytes, a: &mut Slice<U64>, p0: U64, end: U64, rec: U64, top0: U64, depth: U64): U64
 {
   if (b.len > MAX_LEN || end > b.len || a.len > MAX_LEN || a.len < 6u64 || rec > a.len - 6u64) { return err(E_ARENA, p0) }
@@ -2177,31 +2171,26 @@ fun dec_Order(b: &Bytes, a: &mut Slice<U64>, p0: U64, end: U64, rec: U64, top0: 
         np = e + x
       } else { np = e }
     }
-    when (tag) {
-      9u64 -> { // order_id
-        a[rec] = ld64(b, vp)
-        np = vp + 8u64
-      }
-      16u64 -> { // side
-        a[rec + 1u64] = n & 0xFFFF_FFFFu64
-      }
-      24u64 -> { // price_delta
-        a[rec + 2u64] = unzigzag64(n)
-      }
-      32u64 -> { // quantity
-        a[rec + 3u64] = n
-      }
-      40u64 -> { // timestamp
-        a[rec + 4u64] = n
-      }
-      48u64 -> { // queue_shift
-        a[rec + 5u64] = unzigzag32(n.truncU32()).toU64()
-      }
-      else -> {
-        if (!tagOk(tag)) { return err(E_TAG, p) }
-        if ((tag & 5u64) != 0u64) {
-          np = skipField(b, vp, end, tag, depth)
-          if (isError(np)) { return np }
+    val f = if (tag < 128u64) { FLAT_Order[tag].toU64() } else { 0u64 }
+    val s = f & 0xFFFFu64
+    if (s >= 6u64) { return err(E_RECORD, p) }
+    if ((f & F_VAR) != 0u64) {
+      a[rec + s] = flatVal(n, f)
+    } else if ((f & F_LEN) != 0u64) {
+      if ((f & F_UTF8) != 0u64 && !strOk(b, q, n)) { return err(E_UTF8, p) }
+      a[rec + s] = q | (n << 32)
+    } else {
+      when (tag) {
+        9u64 -> { // order_id
+          a[rec] = ld64(b, vp)
+          np = vp + 8u64
+        }
+        else -> {
+          if (!tagOk(tag)) { return err(E_TAG, p) }
+          if ((tag & 5u64) != 0u64) {
+            np = skipField(b, vp, end, tag, depth)
+            if (isError(np)) { return np }
+          }
         }
       }
     }
@@ -2217,25 +2206,15 @@ fun enc_Order(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, dep
   if (a.len > MAX_LEN || a.len < 6u64 || rec > a.len - 6u64) { return err(E_RECORD, 0u64) }
   var o = o0
   // queue_shift = 6
-  if ((a[rec + 5u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x30u64, 1u64, zigzag32(a[rec + 5u64].truncU32()).toU64())
-  }
+  o = putOptVar(dst, o, 0x30u64, 1u64, zigzag32(a[rec + 5u64].truncU32()).toU64())
   // timestamp = 5
-  if (a[rec + 4u64] != 0u64) {
-    o = putTagVar(dst, o, 0x28u64, 1u64, a[rec + 4u64])
-  }
+  o = putOptVar(dst, o, 0x28u64, 1u64, a[rec + 4u64])
   // quantity = 4
-  if (a[rec + 3u64] != 0u64) {
-    o = putTagVar(dst, o, 0x20u64, 1u64, a[rec + 3u64])
-  }
+  o = putOptVar(dst, o, 0x20u64, 1u64, a[rec + 3u64])
   // price_delta = 3
-  if (a[rec + 2u64] != 0u64) {
-    o = putTagVar(dst, o, 0x18u64, 1u64, zigzag64(a[rec + 2u64]))
-  }
+  o = putOptVar(dst, o, 0x18u64, 1u64, zigzag64(a[rec + 2u64]))
   // side = 2
-  if ((a[rec + 1u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x10u64, 1u64, sext32(a[rec + 1u64]))
-  }
+  o = putOptVar(dst, o, 0x10u64, 1u64, sext32(a[rec + 1u64]))
   // order_id = 1
   if (a[rec] != 0u64) {
     o = put64(dst, o, a[rec])
@@ -2361,9 +2340,7 @@ fun enc_Book(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, dept
     o = putTag(dst, o, 0x11u64, 1u64)
   }
   // instrument_id = 1
-  if ((a[rec] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x8u64, 1u64, a[rec] & 0xFFFF_FFFFu64)
-  }
+  o = putOptVar(dst, o, 0x8u64, 1u64, a[rec] & 0xFFFF_FFFFu64)
   o
 }
 
@@ -2576,14 +2553,29 @@ fun enc_DeltaBatch(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64
     o = putTag(dst, o, 0x11u64, 1u64)
   }
   // instrument_id = 1
-  if ((a[rec] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x8u64, 1u64, a[rec] & 0xFFFF_FFFFu64)
-  }
+  o = putOptVar(dst, o, 0x8u64, 1u64, a[rec] & 0xFFFF_FFFFu64)
   o
 }
 
 // ---- cp.orderbook.Envelope: 11 words
 
+const FLAT_Envelope: Array<U32, 128> = [
+  0, 0, 0, 0, 0, 0, 0, 0,
+  65536, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 393218, 0, 0, 0, 0, 0,
+  589827, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 131080, 0, 0, 0, 0, 0,
+  2162697, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0]
 fun dec_Envelope(b: &Bytes, a: &mut Slice<U64>, p0: U64, end: U64, rec: U64, top0: U64, depth: U64): U64
 {
   if (b.len > MAX_LEN || end > b.len || a.len > MAX_LEN || a.len < 11u64 || rec > a.len - 11u64) { return err(E_ARENA, p0) }
@@ -2612,77 +2604,71 @@ fun dec_Envelope(b: &Bytes, a: &mut Slice<U64>, p0: U64, end: U64, rec: U64, top
         np = e + x
       } else { np = e }
     }
-    when (tag) {
-      8u64 -> { // request_id
-        a[rec] = n
-      }
-      17u64 -> { // sent_at
-        a[rec + 1u64] = ld64(b, vp)
-        np = vp + 8u64
-      }
-      26u64 -> { // method
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        a[rec + 2u64] = q | (n << 32)
-      }
-      32u64 -> { // code
-        a[rec + 3u64] = n & 0xFFFF_FFFFu64
-      }
-      42u64 -> { // book
-        if (depth == 0u64) { return err(E_DEPTH, p) }
-        var r = if (a[rec + 4u64] == 5u64) { a[rec + 5u64] } else { 0u64 }
-        if (r == 0u64) {
+    val f = if (tag < 128u64) { FLAT_Envelope[tag].toU64() } else { 0u64 }
+    val s = f & 0xFFFFu64
+    if (s >= 11u64) { return err(E_RECORD, p) }
+    if ((f & F_VAR) != 0u64) {
+      a[rec + s] = flatVal(n, f)
+    } else if ((f & F_LEN) != 0u64) {
+      if ((f & F_UTF8) != 0u64 && !strOk(b, q, n)) { return err(E_UTF8, p) }
+      a[rec + s] = q | (n << 32)
+    } else {
+      when (tag) {
+        17u64 -> { // sent_at
+          a[rec + 1u64] = ld64(b, vp)
+          np = vp + 8u64
+        }
+        42u64 -> { // book
+          if (depth == 0u64) { return err(E_DEPTH, p) }
+          var r = if (a[rec + 4u64] == 5u64) { a[rec + 5u64] } else { 0u64 }
+          if (r == 0u64) {
+            if (top > a.len || a.len - top < 6u64) { return err(E_ARENA, p) }
+            for (i in 0u64 until 6u64) { a[top + i] = 0u64 }
+            r = top
+            top = top + 6u64
+            a[rec + 5u64] = r
+            a[rec + 4u64] = 5u64
+          }
+          top = dec_Book(b, a, q, np, r, top, depth - 1u64)
+          if (isError(top)) { return top }
+        }
+        50u64 -> { // deltas
+          if (depth == 0u64) { return err(E_DEPTH, p) }
+          var r = if (a[rec + 4u64] == 6u64) { a[rec + 5u64] } else { 0u64 }
+          if (r == 0u64) {
+            if (top > a.len || a.len - top < 14u64) { return err(E_ARENA, p) }
+            for (i in 0u64 until 14u64) { a[top + i] = 0u64 }
+            r = top
+            top = top + 14u64
+            a[rec + 5u64] = r
+            a[rec + 4u64] = 6u64
+          }
+          top = dec_DeltaBatch(b, a, q, np, r, top, depth - 1u64)
+          if (isError(top)) { return top }
+        }
+        58u64 -> { // raw
+          a[rec + 5u64] = q | (n << 32)
+          a[rec + 4u64] = 7u64
+        }
+        66u64 -> { // orders
+          if (depth == 0u64) { return err(E_DEPTH, p) }
+          val r = top
           if (top > a.len || a.len - top < 6u64) { return err(E_ARENA, p) }
           for (i in 0u64 until 6u64) { a[top + i] = 0u64 }
-          r = top
-          top = top + 6u64
-          a[rec + 5u64] = r
-          a[rec + 4u64] = 5u64
+          top = arrPush(a, rec + 6u64, r, top + 6u64, p)
+          if (isError(top)) { return top }
+          top = dec_Order(b, a, q, np, r, top, depth - 1u64)
+          if (isError(top)) { return top }
         }
-        top = dec_Book(b, a, q, np, r, top, depth - 1u64)
-        if (isError(top)) { return top }
-      }
-      50u64 -> { // deltas
-        if (depth == 0u64) { return err(E_DEPTH, p) }
-        var r = if (a[rec + 4u64] == 6u64) { a[rec + 5u64] } else { 0u64 }
-        if (r == 0u64) {
-          if (top > a.len || a.len - top < 14u64) { return err(E_ARENA, p) }
-          for (i in 0u64 until 14u64) { a[top + i] = 0u64 }
-          r = top
-          top = top + 14u64
-          a[rec + 5u64] = r
-          a[rec + 4u64] = 6u64
+        136u64 -> { // clock_skew
+          a[rec + 10u64] = unzigzag64(n)
         }
-        top = dec_DeltaBatch(b, a, q, np, r, top, depth - 1u64)
-        if (isError(top)) { return top }
-      }
-      58u64 -> { // raw
-        a[rec + 5u64] = q | (n << 32)
-        a[rec + 4u64] = 7u64
-      }
-      66u64 -> { // orders
-        if (depth == 0u64) { return err(E_DEPTH, p) }
-        val r = top
-        if (top > a.len || a.len - top < 6u64) { return err(E_ARENA, p) }
-        for (i in 0u64 until 6u64) { a[top + i] = 0u64 }
-        top = arrPush(a, rec + 6u64, r, top + 6u64, p)
-        if (isError(top)) { return top }
-        top = dec_Order(b, a, q, np, r, top, depth - 1u64)
-        if (isError(top)) { return top }
-      }
-      74u64 -> { // payload
-        a[rec + 8u64] = q | (n << 32)
-      }
-      80u64 -> { // compressed
-        a[rec + 9u64] = if (n != 0u64) { 1u64 } else { 0u64 }
-      }
-      136u64 -> { // clock_skew
-        a[rec + 10u64] = unzigzag64(n)
-      }
-      else -> {
-        if (!tagOk(tag)) { return err(E_TAG, p) }
-        if ((tag & 5u64) != 0u64) {
-          np = skipField(b, vp, end, tag, depth)
-          if (isError(np)) { return np }
+        else -> {
+          if (!tagOk(tag)) { return err(E_TAG, p) }
+          if ((tag & 5u64) != 0u64) {
+            np = skipField(b, vp, end, tag, depth)
+            if (isError(np)) { return np }
+          }
         }
       }
     }
@@ -2698,13 +2684,9 @@ fun enc_Envelope(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, 
   if (a.len > MAX_LEN || a.len < 11u64 || rec > a.len - 11u64) { return err(E_RECORD, 0u64) }
   var o = o0
   // clock_skew = 17
-  if (a[rec + 10u64] != 0u64) {
-    o = putTagVar(dst, o, 0x188u64, 2u64, zigzag64(a[rec + 10u64]))
-  }
+  o = putOptVar(dst, o, 0x188u64, 2u64, zigzag64(a[rec + 10u64]))
   // compressed = 10
-  if (a[rec + 9u64] != 0u64) {
-    o = putTagVar(dst, o, 0x50u64, 1u64, (if (a[rec + 9u64] != 0u64) { 1u64 } else { 0u64 }))
-  }
+  o = putOptVar(dst, o, 0x50u64, 1u64, (if (a[rec + 9u64] != 0u64) { 1u64 } else { 0u64 }))
   // payload = 9
   if ((a[rec + 8u64] >> 32) != 0u64) {
     val s = a[rec + 8u64]
@@ -2751,9 +2733,7 @@ fun enc_Envelope(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, 
     o = putTagVar(dst, o, 0x2Au64, 1u64, e - o)
   }
   // code = 4
-  if ((a[rec + 3u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x20u64, 1u64, sext32(a[rec + 3u64]))
-  }
+  o = putOptVar(dst, o, 0x20u64, 1u64, sext32(a[rec + 3u64]))
   // method = 3
   if ((a[rec + 2u64] >> 32) != 0u64) {
     val s = a[rec + 2u64]
@@ -2767,9 +2747,7 @@ fun enc_Envelope(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, 
     o = putTag(dst, o, 0x11u64, 1u64)
   }
   // request_id = 1
-  if (a[rec] != 0u64) {
-    o = putTagVar(dst, o, 0x8u64, 1u64, a[rec])
-  }
+  o = putOptVar(dst, o, 0x8u64, 1u64, a[rec])
   o
 }
 
@@ -3235,9 +3213,7 @@ fun enc_Resource(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, 
   if (a.len > MAX_LEN || a.len < 3u64 || rec > a.len - 3u64) { return err(E_RECORD, 0u64) }
   var o = o0
   // dropped_attributes_count = 2
-  if ((a[rec + 2u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x10u64, 1u64, a[rec + 2u64] & 0xFFFF_FFFFu64)
-  }
+  o = putOptVar(dst, o, 0x10u64, 1u64, a[rec + 2u64] & 0xFFFF_FFFFu64)
   // attributes = 1
   {
     val n = a[rec] & 0xFFFF_FFFFu64
@@ -3391,9 +3367,7 @@ fun enc_Status(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, de
   if (a.len > MAX_LEN || a.len < 2u64 || rec > a.len - 2u64) { return err(E_RECORD, 0u64) }
   var o = o0
   // code = 3
-  if ((a[rec + 1u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x18u64, 1u64, sext32(a[rec + 1u64]))
-  }
+  o = putOptVar(dst, o, 0x18u64, 1u64, sext32(a[rec + 1u64]))
   // message = 2
   if ((a[rec] >> 32) != 0u64) {
     val s = a[rec]
@@ -3406,6 +3380,23 @@ fun enc_Status(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, de
 
 // ---- cp.telemetry.Span: 16 words
 
+const FLAT_Span: Array<U32, 128> = [
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 131072, 0, 0, 0, 0, 0,
+  0, 0, 131073, 0, 0, 0, 0, 0,
+  0, 0, 393218, 0, 0, 0, 0, 0,
+  0, 0, 131075, 0, 0, 0, 0, 0,
+  0, 0, 393220, 0, 0, 0, 0, 0,
+  589829, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  589834, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  589837, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0]
 fun dec_Span(b: &Bytes, a: &mut Slice<U64>, p0: U64, end: U64, rec: U64, top0: U64, depth: U64): U64
 {
   if (b.len > MAX_LEN || end > b.len || a.len > MAX_LEN || a.len < 16u64 || rec > a.len - 16u64) { return err(E_ARENA, p0) }
@@ -3434,83 +3425,67 @@ fun dec_Span(b: &Bytes, a: &mut Slice<U64>, p0: U64, end: U64, rec: U64, top0: U
         np = e + x
       } else { np = e }
     }
-    when (tag) {
-      10u64 -> { // trace_id
-        a[rec] = q | (n << 32)
-      }
-      18u64 -> { // span_id
-        a[rec + 1u64] = q | (n << 32)
-      }
-      26u64 -> { // trace_state
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        a[rec + 2u64] = q | (n << 32)
-      }
-      34u64 -> { // parent_span_id
-        a[rec + 3u64] = q | (n << 32)
-      }
-      42u64 -> { // name
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        a[rec + 4u64] = q | (n << 32)
-      }
-      48u64 -> { // kind
-        a[rec + 5u64] = n & 0xFFFF_FFFFu64
-      }
-      57u64 -> { // start_time_unix_nano
-        a[rec + 6u64] = ld64(b, vp)
-        np = vp + 8u64
-      }
-      65u64 -> { // end_time_unix_nano
-        a[rec + 7u64] = ld64(b, vp)
-        np = vp + 8u64
-      }
-      74u64 -> { // attributes
-        if (depth == 0u64) { return err(E_DEPTH, p) }
-        val r = top
-        if (top > a.len || a.len - top < 2u64) { return err(E_ARENA, p) }
-        for (i in 0u64 until 2u64) { a[top + i] = 0u64 }
-        top = arrPush(a, rec + 8u64, r, top + 2u64, p)
-        if (isError(top)) { return top }
-        top = dec_KeyValue(b, a, q, np, r, top, depth - 1u64)
-        if (isError(top)) { return top }
-      }
-      80u64 -> { // dropped_attributes_count
-        a[rec + 10u64] = n & 0xFFFF_FFFFu64
-      }
-      90u64 -> { // events
-        if (depth == 0u64) { return err(E_DEPTH, p) }
-        val r = top
-        if (top > a.len || a.len - top < 4u64) { return err(E_ARENA, p) }
-        for (i in 0u64 until 4u64) { a[top + i] = 0u64 }
-        top = arrPush(a, rec + 11u64, r, top + 4u64, p)
-        if (isError(top)) { return top }
-        top = dec_Span_Event(b, a, q, np, r, top, depth - 1u64)
-        if (isError(top)) { return top }
-      }
-      96u64 -> { // dropped_events_count
-        a[rec + 13u64] = n & 0xFFFF_FFFFu64
-      }
-      122u64 -> { // status
-        if (depth == 0u64) { return err(E_DEPTH, p) }
-        var r = a[rec + 14u64]
-        if (r == 0u64) {
+    val f = if (tag < 128u64) { FLAT_Span[tag].toU64() } else { 0u64 }
+    val s = f & 0xFFFFu64
+    if (s >= 16u64) { return err(E_RECORD, p) }
+    if ((f & F_VAR) != 0u64) {
+      a[rec + s] = flatVal(n, f)
+    } else if ((f & F_LEN) != 0u64) {
+      if ((f & F_UTF8) != 0u64 && !strOk(b, q, n)) { return err(E_UTF8, p) }
+      a[rec + s] = q | (n << 32)
+    } else {
+      when (tag) {
+        57u64 -> { // start_time_unix_nano
+          a[rec + 6u64] = ld64(b, vp)
+          np = vp + 8u64
+        }
+        65u64 -> { // end_time_unix_nano
+          a[rec + 7u64] = ld64(b, vp)
+          np = vp + 8u64
+        }
+        74u64 -> { // attributes
+          if (depth == 0u64) { return err(E_DEPTH, p) }
+          val r = top
           if (top > a.len || a.len - top < 2u64) { return err(E_ARENA, p) }
           for (i in 0u64 until 2u64) { a[top + i] = 0u64 }
-          r = top
-          top = top + 2u64
-          a[rec + 14u64] = r
+          top = arrPush(a, rec + 8u64, r, top + 2u64, p)
+          if (isError(top)) { return top }
+          top = dec_KeyValue(b, a, q, np, r, top, depth - 1u64)
+          if (isError(top)) { return top }
         }
-        top = dec_Status(b, a, q, np, r, top, depth - 1u64)
-        if (isError(top)) { return top }
-      }
-      133u64 -> { // flags
-        a[rec + 15u64] = lo32(ld64(b, vp))
-        np = vp + 4u64
-      }
-      else -> {
-        if (!tagOk(tag)) { return err(E_TAG, p) }
-        if ((tag & 5u64) != 0u64) {
-          np = skipField(b, vp, end, tag, depth)
-          if (isError(np)) { return np }
+        90u64 -> { // events
+          if (depth == 0u64) { return err(E_DEPTH, p) }
+          val r = top
+          if (top > a.len || a.len - top < 4u64) { return err(E_ARENA, p) }
+          for (i in 0u64 until 4u64) { a[top + i] = 0u64 }
+          top = arrPush(a, rec + 11u64, r, top + 4u64, p)
+          if (isError(top)) { return top }
+          top = dec_Span_Event(b, a, q, np, r, top, depth - 1u64)
+          if (isError(top)) { return top }
+        }
+        122u64 -> { // status
+          if (depth == 0u64) { return err(E_DEPTH, p) }
+          var r = a[rec + 14u64]
+          if (r == 0u64) {
+            if (top > a.len || a.len - top < 2u64) { return err(E_ARENA, p) }
+            for (i in 0u64 until 2u64) { a[top + i] = 0u64 }
+            r = top
+            top = top + 2u64
+            a[rec + 14u64] = r
+          }
+          top = dec_Status(b, a, q, np, r, top, depth - 1u64)
+          if (isError(top)) { return top }
+        }
+        133u64 -> { // flags
+          a[rec + 15u64] = lo32(ld64(b, vp))
+          np = vp + 4u64
+        }
+        else -> {
+          if (!tagOk(tag)) { return err(E_TAG, p) }
+          if ((tag & 5u64) != 0u64) {
+            np = skipField(b, vp, end, tag, depth)
+            if (isError(np)) { return np }
+          }
         }
       }
     }
@@ -3539,9 +3514,7 @@ fun enc_Span(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, dept
     o = putTagVar(dst, o, 0x7Au64, 1u64, e - o)
   }
   // dropped_events_count = 12
-  if ((a[rec + 13u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x60u64, 1u64, a[rec + 13u64] & 0xFFFF_FFFFu64)
-  }
+  o = putOptVar(dst, o, 0x60u64, 1u64, a[rec + 13u64] & 0xFFFF_FFFFu64)
   // events = 11
   {
     val n = a[rec + 11u64] & 0xFFFF_FFFFu64
@@ -3560,9 +3533,7 @@ fun enc_Span(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, dept
     }
   }
   // dropped_attributes_count = 10
-  if ((a[rec + 10u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x50u64, 1u64, a[rec + 10u64] & 0xFFFF_FFFFu64)
-  }
+  o = putOptVar(dst, o, 0x50u64, 1u64, a[rec + 10u64] & 0xFFFF_FFFFu64)
   // attributes = 9
   {
     val n = a[rec + 8u64] & 0xFFFF_FFFFu64
@@ -3591,9 +3562,7 @@ fun enc_Span(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, dept
     o = putTag(dst, o, 0x39u64, 1u64)
   }
   // kind = 6
-  if ((a[rec + 5u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x30u64, 1u64, sext32(a[rec + 5u64]))
-  }
+  o = putOptVar(dst, o, 0x30u64, 1u64, sext32(a[rec + 5u64]))
   // name = 5
   if ((a[rec + 4u64] >> 32) != 0u64) {
     val s = a[rec + 4u64]
@@ -3731,6 +3700,23 @@ fun enc_Span_Event(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64
 
 // ---- cp.telemetry.LogRecord: 11 words
 
+const FLAT_LogRecord: Array<U32, 128> = [
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  589825, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 393218, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  589830, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 131080, 0, 0, 0, 0, 0,
+  0, 0, 131081, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0]
 fun dec_LogRecord(b: &Bytes, a: &mut Slice<U64>, p0: U64, end: U64, rec: U64, top0: U64, depth: U64): U64
 {
   if (b.len > MAX_LEN || end > b.len || a.len > MAX_LEN || a.len < 11u64 || rec > a.len - 11u64) { return err(E_ARENA, p0) }
@@ -3759,63 +3745,57 @@ fun dec_LogRecord(b: &Bytes, a: &mut Slice<U64>, p0: U64, end: U64, rec: U64, to
         np = e + x
       } else { np = e }
     }
-    when (tag) {
-      9u64 -> { // time_unix_nano
-        a[rec] = ld64(b, vp)
-        np = vp + 8u64
-      }
-      16u64 -> { // severity_number
-        a[rec + 1u64] = n & 0xFFFF_FFFFu64
-      }
-      26u64 -> { // severity_text
-        if (!strOk(b, q, n)) { return err(E_UTF8, p) }
-        a[rec + 2u64] = q | (n << 32)
-      }
-      42u64 -> { // body
-        if (depth == 0u64) { return err(E_DEPTH, p) }
-        var r = a[rec + 3u64]
-        if (r == 0u64) {
+    val f = if (tag < 128u64) { FLAT_LogRecord[tag].toU64() } else { 0u64 }
+    val s = f & 0xFFFFu64
+    if (s >= 11u64) { return err(E_RECORD, p) }
+    if ((f & F_VAR) != 0u64) {
+      a[rec + s] = flatVal(n, f)
+    } else if ((f & F_LEN) != 0u64) {
+      if ((f & F_UTF8) != 0u64 && !strOk(b, q, n)) { return err(E_UTF8, p) }
+      a[rec + s] = q | (n << 32)
+    } else {
+      when (tag) {
+        9u64 -> { // time_unix_nano
+          a[rec] = ld64(b, vp)
+          np = vp + 8u64
+        }
+        42u64 -> { // body
+          if (depth == 0u64) { return err(E_DEPTH, p) }
+          var r = a[rec + 3u64]
+          if (r == 0u64) {
+            if (top > a.len || a.len - top < 2u64) { return err(E_ARENA, p) }
+            for (i in 0u64 until 2u64) { a[top + i] = 0u64 }
+            r = top
+            top = top + 2u64
+            a[rec + 3u64] = r
+          }
+          top = dec_AnyValue(b, a, q, np, r, top, depth - 1u64)
+          if (isError(top)) { return top }
+        }
+        50u64 -> { // attributes
+          if (depth == 0u64) { return err(E_DEPTH, p) }
+          val r = top
           if (top > a.len || a.len - top < 2u64) { return err(E_ARENA, p) }
           for (i in 0u64 until 2u64) { a[top + i] = 0u64 }
-          r = top
-          top = top + 2u64
-          a[rec + 3u64] = r
+          top = arrPush(a, rec + 4u64, r, top + 2u64, p)
+          if (isError(top)) { return top }
+          top = dec_KeyValue(b, a, q, np, r, top, depth - 1u64)
+          if (isError(top)) { return top }
         }
-        top = dec_AnyValue(b, a, q, np, r, top, depth - 1u64)
-        if (isError(top)) { return top }
-      }
-      50u64 -> { // attributes
-        if (depth == 0u64) { return err(E_DEPTH, p) }
-        val r = top
-        if (top > a.len || a.len - top < 2u64) { return err(E_ARENA, p) }
-        for (i in 0u64 until 2u64) { a[top + i] = 0u64 }
-        top = arrPush(a, rec + 4u64, r, top + 2u64, p)
-        if (isError(top)) { return top }
-        top = dec_KeyValue(b, a, q, np, r, top, depth - 1u64)
-        if (isError(top)) { return top }
-      }
-      56u64 -> { // dropped_attributes_count
-        a[rec + 6u64] = n & 0xFFFF_FFFFu64
-      }
-      69u64 -> { // flags
-        a[rec + 7u64] = lo32(ld64(b, vp))
-        np = vp + 4u64
-      }
-      74u64 -> { // trace_id
-        a[rec + 8u64] = q | (n << 32)
-      }
-      82u64 -> { // span_id
-        a[rec + 9u64] = q | (n << 32)
-      }
-      89u64 -> { // observed_time_unix_nano
-        a[rec + 10u64] = ld64(b, vp)
-        np = vp + 8u64
-      }
-      else -> {
-        if (!tagOk(tag)) { return err(E_TAG, p) }
-        if ((tag & 5u64) != 0u64) {
-          np = skipField(b, vp, end, tag, depth)
-          if (isError(np)) { return np }
+        69u64 -> { // flags
+          a[rec + 7u64] = lo32(ld64(b, vp))
+          np = vp + 4u64
+        }
+        89u64 -> { // observed_time_unix_nano
+          a[rec + 10u64] = ld64(b, vp)
+          np = vp + 8u64
+        }
+        else -> {
+          if (!tagOk(tag)) { return err(E_TAG, p) }
+          if ((tag & 5u64) != 0u64) {
+            np = skipField(b, vp, end, tag, depth)
+            if (isError(np)) { return np }
+          }
         }
       }
     }
@@ -3853,9 +3833,7 @@ fun enc_LogRecord(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64,
     o = putTag(dst, o, 0x45u64, 1u64)
   }
   // dropped_attributes_count = 7
-  if ((a[rec + 6u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x38u64, 1u64, a[rec + 6u64] & 0xFFFF_FFFFu64)
-  }
+  o = putOptVar(dst, o, 0x38u64, 1u64, a[rec + 6u64] & 0xFFFF_FFFFu64)
   // attributes = 6
   {
     val n = a[rec + 4u64] & 0xFFFF_FFFFu64
@@ -3889,9 +3867,7 @@ fun enc_LogRecord(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64,
     o = putTagVar(dst, o, 0x1Au64, 1u64, s >> 32)
   }
   // severity_number = 2
-  if ((a[rec + 1u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x10u64, 1u64, sext32(a[rec + 1u64]))
-  }
+  o = putOptVar(dst, o, 0x10u64, 1u64, sext32(a[rec + 1u64]))
   // time_unix_nano = 1
   if (a[rec] != 0u64) {
     o = put64(dst, o, a[rec])
@@ -4025,9 +4001,7 @@ fun enc_Histogram(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64,
     }
   }
   // scale = 9
-  if ((a[rec + 12u64] & 0xFFFF_FFFFu64) != 0u64) {
-    o = putTagVar(dst, o, 0x48u64, 1u64, zigzag32(a[rec + 12u64].truncU32()).toU64())
-  }
+  o = putOptVar(dst, o, 0x48u64, 1u64, zigzag32(a[rec + 12u64].truncU32()).toU64())
   // exemplars = 8
   {
     val n = a[rec + 10u64] & 0xFFFF_FFFFu64

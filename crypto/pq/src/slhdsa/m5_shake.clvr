@@ -14,7 +14,7 @@ inline fun fkShakeAdrs3(chain: U32, hash: U32): U64 =
 inline fun fkShakeHoldMask(start: Secret<U32>, it: U32): Secret<U64> =
   ((it.toU64() -% start.toU64()) >> 63) -% 1u64
 
-const FK_SHAKE_NO_HOLD: Array<Secret<U32>, 3> = [0u32; 3]
+const FK_SHAKE_NO_HOLD: Array<U32, 3> = [0u32; 3]
 
 // Digests of N bytes (16, 24 or 32). Node slots are 32 bytes wide for every N; a digest is
 // the first N bytes of its slot, and the kernels write zeros above it.

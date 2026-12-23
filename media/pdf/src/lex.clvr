@@ -35,7 +35,7 @@ const INT_CAP: U64 = 0x0FFFFFFFFFFFFFFFu64
 const CLS: Array<U8, 256> = [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
 // bytes the nested-value scan stops at: ( < > [ ] %
-const NEST: Array<U8, 256> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+const NEST: Array<U8, 256> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
 inline fun at(b: &Bytes, i: U64): U64 = if (i < b.len) { b[i].toU64() } else { 0u64 }
 inline fun cls(c: U64): U64 = CLS[c & 255u64].toU64()
@@ -53,8 +53,50 @@ fun lineEnd(b: &Bytes, p: U64, e: U64): U64 {
   e
 }
 
+// ---- 16 bytes at a time: a byte's class is the AND of two table lookups by its nibbles
+
+// bit i set when byte i of c is not 0: each byte keeps its own bit of its half, and the
+// multiplication gathers a half's 8 distinct bits in its top byte (maskBits, which the direct
+// wasm route does not have)
+inline fun bits16(c: Vec<U8, 16>): U64 {
+  val w = Vec<U64, 2>.from(~(c.eq(Vec<U8, 16>.splat(0u8))) & Vec<U8, 16>(1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128))
+  ((w.lane(0) *% 0x0101010101010101u64) >> 56) | (((w.lane(1) *% 0x0101010101010101u64) >> 56) << 8)
+}
+
+// one bit per byte of b[i, i + 16) that is whitespace or a delimiter (not regular)
+inline fun endMask(b: &Bytes, i: U64): U64 {
+  if (i > b.len || b.len - i < 16u64) { return 0u64 }
+  val v = Vec<U8, 16>.loadLe(b, i)
+  val lo = lookup16(Vec<U8, 16>(3, 0, 0, 0, 0, 2, 0, 0, 2, 3, 1, 8, 5, 9, 4, 2), v & Vec<U8, 16>.splat(15u8))
+  val hi = lookup16(Vec<U8, 16>(1, 0, 2, 4, 0, 8, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0), v >> 4)
+  bits16(lo & hi)
+}
+
+// one bit per byte of b[i, i + 16) that is one of ( < > [ ] % (NEST)
+inline fun nestMask(b: &Bytes, i: U64): U64 {
+  if (i > b.len || b.len - i < 16u64) { return 0u64 }
+  val v = Vec<U8, 16>.loadLe(b, i)
+  val lo = lookup16(Vec<U8, 16>(0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 2, 4, 2, 4, 0), v & Vec<U8, 16>.splat(15u8))
+  val hi = lookup16(Vec<U8, 16>(0, 0, 1, 4, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), v >> 4)
+  bits16(lo & hi)
+}
+
 // the next token's start: p past whitespace and comments (at most e)
-fun skipWs(b: &Bytes, p: U64, e: U64): U64 {
+inline fun skipWs(b: &Bytes, p: U64, e: U64): U64 {
+  // most tokens follow their predecessor at once or after one space
+  if (p < e && p < b.len) {
+    val c = b[p].toU64()
+    if (c > 32u64 && c != 37u64) { return p }
+    val p1 = p + 1u64
+    if (c == 32u64 && p1 < e && p1 < b.len) {
+      val c1 = b[p1].toU64()
+      if (c1 > 32u64 && c1 != 37u64) { return p1 }
+    }
+  }
+  skipWsRun(b, p, e)
+}
+
+fun skipWsRun(b: &Bytes, p: U64, e: U64): U64 {
   if (p >= e) { return e }
   var i = p
   for (it in 0u64 until e - p) {
@@ -68,7 +110,12 @@ fun skipWs(b: &Bytes, p: U64, e: U64): U64 {
 }
 
 // the end of the run of regular characters from p
-fun regEnd(b: &Bytes, p: U64, e: U64): U64 {
+inline fun regEnd(b: &Bytes, p: U64, e: U64): U64 {
+  val m = endMask(b, p)
+  if (m != 0u64) { minU(p +% ctz(m).toU64(), e) } else { regEndRun(b, p, e) }
+}
+
+fun regEndRun(b: &Bytes, p: U64, e: U64): U64 {
   for (j in p until e) {
     if (cls(at(b, j)) != 0u64) { return j }
   }
@@ -194,24 +241,67 @@ inline fun isName(b: &Bytes, t: &Array<U64, 5>, lit: &Bytes): Bool =
 inline fun isR(b: &Bytes, t: &Array<U64, 5>): Bool =
   t[T_K] == K_KW && t[T_E] == t[T_S] +% 1u64 && at(b, t[T_S]) == 82u64
 
-// the end of the value at p (one object: a reference `n g R` is one value), or NONE
-fun skipValue(b: &Bytes, p: U64, e: U64): U64 {
-  var t = [0u64; 5]
-  val q = nextTok(b, p, e, t)
-  val k = t[T_K]
-  if (k == K_INT) {
-    if (t[T_NEG] != 0u64) { return q }
-    var u = [0u64; 5]
-    val q2 = nextTok(b, q, e, u)
-    if (u[T_K] != K_INT || u[T_NEG] != 0u64) { return q }
-    var w = [0u64; 5]
-    val q3 = nextTok(b, q2, e, w)
-    if (isR(b, w)) { return q3 }
-    return q
+// ---- tokens read without a token array: what the hot paths (object headers, references,
+// dictionary walks) need of nextTok, in registers
+
+// The unsigned integer token at p (after whitespace and comments): (its end, its value as
+// nextTok's), or (NONE, 0) when the next token is anything else (e <= b.len)
+inline fun uintTok(b: &Bytes, p: U64, e: U64): (U64, U64) {
+  val s = skipWs(b, p, e)
+  uintAt(b, s, e)
+}
+
+inline fun uintAt(b: &Bytes, s: U64, e: U64): (U64, U64) {
+  val i = if (s < e && at(b, s) == 43u64) { s +% 1u64 } else { s }
+  var v = 0u64
+  var j = i
+  var c = 0u64
+  for (it in i until e) {
+    c = at(b, it)
+    if (c -% 48u64 > 9u64) { break }
+    v = if (v < INT_CAP / 10u64) { v * 10u64 + (c -% 48u64) } else { INT_CAP }
+    j = it +% 1u64
   }
-  if (k == K_DOPEN || k == K_AOPEN) { return skipNested(b, q, e) }
-  if (k == K_EOF || k == K_DCLOSE || k == K_ACLOSE || k == K_BAD) { return NONE }
-  q
+  if (j == i || (j < e && isReg(c))) { (NONE, 0u64) } else { (j, v) }
+}
+
+// is the token at s (not whitespace) the keyword R? (e <= b.len)
+inline fun isRAt(b: &Bytes, s: U64, e: U64): Bool =
+  s < e && at(b, s) == 82u64 && (s +% 1u64 >= e || !isReg(at(b, s +% 1u64)))
+
+// Given an unsigned integer token that ends at q: the end of the reference `n g R` it
+// starts, or NONE when it is a number of its own (e <= b.len)
+inline fun refTail(b: &Bytes, q: U64, e: U64): U64 {
+  val s = skipWs(b, q, e)
+  if (s >= e || (at(b, s) -% 48u64 > 9u64 && at(b, s) != 43u64)) { return NONE }
+  val (q2, g) = uintAt(b, s, e)
+  if (q2 == NONE) { return NONE }
+  val r = skipWs(b, q2, e)
+  if (isRAt(b, r, e)) { r +% 1u64 } else { NONE }
+}
+
+// the end of the value at p (one object: a reference `n g R` is one value), or NONE
+fun skipValue(b: &Bytes, p: U64, e0: U64): U64 {
+  val e = minU(e0, b.len)
+  val s = skipWs(b, p, e)
+  if (s >= e) { return NONE }
+  val c = at(b, s)
+  if (c -% 48u64 <= 9u64 || c == 43u64) {
+    val (q, v) = uintAt(b, s, e)
+    if (q == NONE) { return regEnd(b, s, e) }
+    val r = refTail(b, q, e)
+    return if (r != NONE) { r } else { q }
+  }
+  if (c == 47u64) { return regEnd(b, s +% 1u64, e) }
+  if (c == 91u64) { return skipNested(b, s +% 1u64, e) }
+  if (c == 60u64) {
+    if (s +% 1u64 < e && at(b, s +% 1u64) == 60u64) { return skipNested(b, s +% 2u64, e) }
+    return hexEnd(b, s, e)
+  }
+  if (c == 40u64) { return strEnd(b, s, e) }
+  if (c == 62u64 || c == 93u64 || c == 41u64) { return NONE }
+  if (c == 123u64 || c == 125u64) { return s +% 1u64 }
+  regEnd(b, s, e)
 }
 
 // past the close of a dictionary or array whose open ends at p: the end, or NONE.
@@ -222,14 +312,34 @@ fun skipNested(b: &Bytes, p: U64, e0: U64): U64 {
   if (p >= e) { return NONE }
   var depth = 1u64
   var i = p
+  // the bytes that matter in b[base, base + 16), when i is inside it (`have`)
+  var base = p
+  var m = 0u64
+  var have = false
   for (it in 0u64 until e - p) {
     if (i >= e) { return NONE }
-    val c = b[i].toU64()
-    if (c == 40u64) {
-      val q = strEnd(b, i, e)
-      if (q == NONE) { return NONE }
-      i = q
-    } else if (c == 60u64) {
+    // to the next byte that matters
+    val o = i -% base
+    m = if (have && o < 16u64) { m & (0xFFFFu64 << (o & 15u64)) } else { 0u64 }
+    if (m != 0u64) { i = base +% ctz(m).toU64() }
+    else {
+      if (have && o < 16u64) { i = base +% 16u64 }
+      if (i < e && e - i >= 16u64) {
+        base = i
+        have = true
+        m = nestMask(b, i)
+        i = if (m != 0u64) { base +% ctz(m).toU64() } else { base +% 16u64 }
+      } else {
+        have = false
+        for (k in i until e) {
+          if (NEST[at(b, k) & 255u64] != 0u8) { break }
+          i = k +% 1u64
+        }
+      }
+    }
+    if (i >= e) { return NONE }
+    val c = at(b, i)
+    if (c == 60u64) {
       if (at(b, i +% 1u64) == 60u64) { depth = depth +% 1u64; i = i +% 2u64 }
       else {
         val q = hexEnd(b, i, e)
@@ -247,34 +357,37 @@ fun skipNested(b: &Bytes, p: U64, e0: U64): U64 {
       depth = depth -% 1u64
       i = i +% 1u64
       if (depth == 0u64) { return i }
+    } else if (c == 40u64) {
+      val q = strEnd(b, i, e)
+      if (q == NONE) { return NONE }
+      i = q
     } else if (c == 37u64) { i = lineEnd(b, i, e) }
-    else {
-      // a run of bytes that matter to nothing here
-      var j = i +% 1u64
-      for (k in 0u64 until e - i) {
-        if (j >= e || NEST[at(b, j) & 255u64] != 0u8) { break }
-        j = j +% 1u64
-      }
-      i = j
-    }
+    // (anything else: the 16 bytes held nothing that matters, and i is past them)
   }
   NONE
+}
+
+// the end of the `<<` that starts the value [vs, ve), or NONE when it is not a dictionary
+inline fun dictOpen(b: &Bytes, vs: U64, ve: U64): U64 {
+  val e = minU(ve, b.len)
+  val s = skipWs(b, vs, e)
+  if (s < e && s +% 1u64 < e && at(b, s) == 60u64 && at(b, s +% 1u64) == 60u64) { s +% 2u64 } else { NONE }
 }
 
 // The value of key `key` in the dictionary at [vs, ve): (start, end) of the value, or
 // (NONE, NONE). The last entry wins when a key repeats? No: the first (as pdf.js).
 fun dictGet(b: &Bytes, vs: U64, ve: U64, key: &Bytes): (U64, U64) {
-  var t = [0u64; 5]
-  var p = nextTok(b, vs, ve, t)
-  if (t[T_K] != K_DOPEN || p > ve) { return (NONE, NONE) }
-  for (it in 0u64 until ve - p) {
-    p = nextTok(b, p, ve, t)
-    if (t[T_K] != K_NAME) { return (NONE, NONE) }
-    val m = spanEq(b, t[T_S] +% 1u64, t[T_E], key)
-    val s = skipWs(b, p, ve)
-    val q = skipValue(b, s, ve)
+  val e = minU(ve, b.len)
+  var p = dictOpen(b, vs, ve)
+  if (p == NONE || p > e) { return (NONE, NONE) }
+  for (it in 0u64 until e - p) {
+    val ks = skipWs(b, p, e)
+    if (ks >= e || at(b, ks) != 47u64) { return (NONE, NONE) }
+    val ke = regEnd(b, ks +% 1u64, e)
+    val s = skipWs(b, ke, e)
+    val q = skipValue(b, s, e)
     if (q == NONE) { return (NONE, NONE) }
-    if (m) { return (s, q) }
+    if (ke -% ks == key.len +% 1u64 && spanEq(b, ks +% 1u64, ke, key)) { return (s, q) }
     p = q
   }
   (NONE, NONE)
@@ -285,16 +398,17 @@ fun dictGet(b: &Bytes, vs: U64, ve: U64, key: &Bytes): (U64, U64) {
 // (NONE when absent; the first occurrence wins).
 fun dictGetMany(b: &Bytes, vs: U64, ve: U64, keys: &Bytes, out: &mut Array<U64, 16>) {
   for (i in 0u64 until 16u64) { out[i] = NONE }
-  var t = [0u64; 5]
-  var p = nextTok(b, vs, ve, t)
-  if (t[T_K] != K_DOPEN || p > ve) { return }
-  for (it in 0u64 until ve - p) {
-    p = nextTok(b, p, ve, t)
-    if (t[T_K] != K_NAME) { return }
-    val s = skipWs(b, p, ve)
-    val q = skipValue(b, s, ve)
+  val e = minU(ve, b.len)
+  var p = dictOpen(b, vs, ve)
+  if (p == NONE || p > e) { return }
+  for (it in 0u64 until e - p) {
+    val ks = skipWs(b, p, e)
+    if (ks >= e || at(b, ks) != 47u64) { return }
+    val ke = regEnd(b, ks +% 1u64, e)
+    val s = skipWs(b, ke, e)
+    val q = skipValue(b, s, e)
     if (q == NONE) { return }
-    val slot = keyIndex(b, t[T_S], t[T_E], keys)
+    val slot = keyIndex(b, ks, ke, keys)
     if (slot < 8u64 && out[2u64 * slot] == NONE) { out[2u64 * slot] = s; out[2u64 * slot + 1u64] = q }
     p = q
   }
@@ -327,23 +441,16 @@ fun firstTok(b: &Bytes, vs: U64, ve: U64, t: &mut Array<U64, 5>): U64 = nextTok(
 // the object number of a reference value `n g R` at [vs, ve), or NONE
 fun refNum(b: &Bytes, vs: U64, ve: U64): U64 {
   if (vs == NONE) { return NONE }
-  var t = [0u64; 5]
-  val q = nextTok(b, vs, ve, t)
-  if (t[T_K] != K_INT || t[T_NEG] != 0u64) { return NONE }
-  var u = [0u64; 5]
-  val q2 = nextTok(b, q, ve, u)
-  if (u[T_K] != K_INT || u[T_NEG] != 0u64) { return NONE }
-  var w = [0u64; 5]
-  nextTok(b, q2, ve, w)
-  if (isR(b, w)) { t[T_V] } else { NONE }
+  val e = minU(ve, b.len)
+  val (q, v) = uintTok(b, vs, e)
+  if (q == NONE || refTail(b, q, e) == NONE) { NONE } else { v }
 }
 
 // a non-negative integer value at [vs, ve), or NONE
 fun intVal(b: &Bytes, vs: U64, ve: U64): U64 {
   if (vs == NONE) { return NONE }
-  var t = [0u64; 5]
-  nextTok(b, vs, ve, t)
-  if (t[T_K] != K_INT || t[T_NEG] != 0u64) { NONE } else { t[T_V] }
+  val (q, v) = uintTok(b, vs, minU(ve, b.len))
+  if (q == NONE) { NONE } else { v }
 }
 
 // an integer value as (magnitude, negative), or (NONE, false)
@@ -362,12 +469,16 @@ fun valKind(b: &Bytes, vs: U64, ve: U64): U64 {
   t[T_K]
 }
 
+// is the value [vs, ve) a dictionary?
+inline fun isDict(b: &Bytes, vs: U64, ve: U64): Bool = vs != NONE && dictOpen(b, vs, ve) != NONE
+
 // is the value [vs, ve) the name lit?
 fun valIsName(b: &Bytes, vs: U64, ve: U64, lit: &Bytes): Bool {
   if (vs == NONE) { return false }
-  var t = [0u64; 5]
-  nextTok(b, vs, ve, t)
-  isName(b, t, lit)
+  val e = minU(ve, b.len)
+  val s = skipWs(b, vs, e)
+  if (s >= e || at(b, s) != 47u64) { return false }
+  spanEq(b, s +% 1u64, regEnd(b, s +% 1u64, e), lit)
 }
 
 // ---------------------------------------------------------------- output helpers

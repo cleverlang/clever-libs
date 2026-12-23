@@ -32,6 +32,8 @@ P
   elif ! timeout 60 $W/interop out/ref/quiche/examples/cert.crt out/ref/quiche/examples/cert.key 300 > $W/log 2>&1; then echo "KILLED   $1 (interop)"
   else echo "SURVIVED $1"; bad=1; fi
 }
+mutant "ChaCha20-Poly1305 hashes one block less of each long chunk" chacha20poly1305.clvr '      lag = 576u64' '      lag = 560u64'
+mutant "the ninth ChaCha20 block repeats a counter" chacha20poly1305.clvr 'w[140] = ctr +% 8u32' 'w[140] = ctr +% 7u32'
 mutant "GCM ignores the tag" gcm.clvr 'if (declassify(diff != 0u64)) {' 'if (false) {'
 mutant "GCM leaves plaintext after a failure" gcm.clvr '    pt.fill(0u8)' ''
 mutant "GCM key stream starts at counter 1" gcm.clvr '2u32 +% 8u32 *% i.truncU32()' '1u32 +% 8u32 *% i.truncU32()'
@@ -39,10 +41,10 @@ mutant "GHASH takes the high product from the low lanes" gcm.clvr 'hi = hi ^ clm
 mutant "AES drops its ninth round" aes.clvr 'for (r in 1u64 until 10u64) { s = aesEncRound' 'for (r in 1u64 until 9u64) { s = aesEncRound'
 mutant "the key schedule keeps Rcon at 1" aes.clvr '    rcon = rconNext(rcon)' ''
 mutant "ChaCha20-Poly1305 leaves plaintext after a failure" chacha20poly1305.clvr '    pt.fill(0u8)' ''
-mutant "ChaCha20-Poly1305 ignores half the tag" chacha20poly1305.clvr '    (tag.loadLe64(8u64) ^ expected.loadLe64(8u64))' '    0u64'
+mutant "ChaCha20-Poly1305 ignores half the tag" chacha20poly1305.clvr ' | (tag.loadLe64(8u64) ^ t1)' ''
 mutant "the nonce drops the packet number's high half" header_prot.clvr 'iv1 ^ (swap64(pn) >> 32)' 'iv1 ^ 0u64'
 mutant "long headers are masked with 5 bits" header_prot.clvr '{ 0x0Fu64 } else { 0x1Fu64 }))' '{ 0x1Fu64 } else { 0x1Fu64 }))'
-mutant "a refused packet stays unmasked" header_prot.clvr '    hpRestore(ks, alg, pkt, pnOff, n)' ''
+mutant "a refused packet stays unmasked" header_prot.clvr '  if (isErr(r)) { hpRestore(pkt, pnOff, n, m) }' ''
 mutant "the packet number window is half as wide" header_prot.clvr 'if (candidate +% hwin <= expected &&' 'if (candidate +% (hwin >> 1) <= expected &&'
 mutant "packet number length accepts equality" header_prot.clvr 'if (u < 0x80u64) { 1u64 }' 'if (u <= 0x80u64) { 1u64 }'
 mutant "the fixed bit is not checked" packet.clvr '  if ((b0 & 0x40u64) == 0u64) { return E_PACKET }
@@ -55,6 +57,9 @@ mutant "STREAM's end may pass 2^62" frame.clvr 'if (!fits(b, q, len) || off +% l
 mutant "an empty NEW_TOKEN is taken" frame.clvr 'if (isErr(len) || len == 0u64 ||' 'if (isErr(len) ||'
 mutant "retire prior to may exceed the sequence" frame.clvr 'if (c > a || q2 >= b.len)' 'if (q2 >= b.len)'
 mutant "CRYPTO is allowed in 0-RTT" frame.clvr '0x35FF_FF33u64' '0x35FF_FF73u64'
+mutant "the packed ACK decoder drops a gap" frame.clvr 'val h3 = ackNextHi(l2, (w >> 48) & 63u64)' 'val h3 = ackNextHi(l2, (w >> 40) & 63u64)'
+mutant "the packed ACK encoder takes a length of 64" frame.clvr '| g3 | l3) >= 64u64)' '| g3 | l3) > 64u64)'
+mutant "varints encoded in fours may pass 2^62" frame.clvr '(v[0] | v[1] | v[2] | v[3]) <= PN_MAX' '(v[0] | v[1] | v[2]) <= PN_MAX'
 mutant "8-byte varints lose their top bits" varint.clvr 'inline fun viOfWord8(w: U64): U64 = w & PN_MAX' 'inline fun viOfWord8(w: U64): U64 = w & 0x0FFF_FFFF_FFFF_FFFFu64'
 mutant "reordering of two is loss" recovery.clvr 'largest -% pn >= 3u64' 'largest -% pn >= 2u64'
 mutant "the time threshold is 1 RTT" recovery.clvr 'maxU(m +% m / 8u64, GRANULARITY)' 'maxU(m, GRANULARITY)'

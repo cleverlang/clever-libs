@@ -39,6 +39,86 @@ private const B58_LUT: Array<U8, 128> = [
 private inline fun b58Lookup(c: U8): U64 =
   if (c < 128u8) { B58_LUT[c.toU64()].toU64() } else { 255u64 }
 
+// Row i: the base-58^5 limbs, low first, of 2^(32 * (9 - i)).
+private const B58_ENC38: Array<U32, 110> = [
+  44963712u32, 430102516u32, 160126051u32, 574729546u32, 404203788u32, 210481832u32, 595017589u32, 148640294u32, 294590275u32, 21997789u32, 0u32,
+  503769920u32, 626087230u32, 136596846u32, 164019635u32, 194569730u32, 513969330u32, 30977630u32, 325788598u32, 3361701u32, 0u32, 0u32,
+  379377856u32, 141436834u32, 214625350u32, 605448490u32, 300156666u32, 437087610u32, 77223048u32, 513735u32, 0u32, 0u32, 0u32,
+  153715680u32, 413102373u32, 209184527u32, 91512303u32, 118408823u32, 646269101u32, 78508u32, 0u32, 0u32, 0u32, 0u32,
+  289024608u32, 247894721u32, 294005210u32, 3737691u32, 486083817u32, 11997u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+  21339008u32, 551597588u32, 385795061u32, 324463681u32, 1833u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+  357132832u32, 389432875u32, 127692781u32, 280u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+  410450016u32, 537767569u32, 42u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+  356826688u32, 6u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+  1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32
+]
+
+// Row i: the 32-bit words, low first, of 58^(5 * (10 - i)).
+private const B58_DEC52: Array<U32, 110> = [
+  0u32, 2485387264u32, 3688771808u32, 4264082837u32, 868688145u32, 1014420882u32, 1332209423u32, 3044036677u32, 3596590989u32, 29u32,
+  0u32, 1468637184u32, 2338440092u32, 1088536814u32, 3549229270u32, 582574436u32, 3711696540u32, 1054003707u32, 195u32, 0u32,
+  0u32, 2959155456u32, 687255411u32, 3248244966u32, 2074386530u32, 3801011509u32, 2650397687u32, 1277u32, 0u32, 0u32,
+  0u32, 1199103528u32, 132556120u32, 3418394749u32, 3047609191u32, 1184754854u32, 8360u32, 0u32, 0u32, 0u32,
+  1073741824u32, 485140318u32, 3964963911u32, 1834629191u32, 2996985344u32, 54706u32, 0u32, 0u32, 0u32, 0u32,
+  4194304000u32, 1483338760u32, 3337178590u32, 1476998812u32, 357981u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+  17825792u32, 2595180627u32, 3052466824u32, 2342503u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+  4063920128u32, 1933902296u32, 15328518u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+  3355157504u32, 100304420u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+  656356768u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+  1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32
+]
+
+// 38 bytes (an Ed25519 peer ID) to 11 base-58^5 limbs: one table product and one carry pass.
+// Each column sum plus its carry is below 0.68 * 2^64 for every input, so U64 cannot wrap.
+private fun b58Limbs38(src: &Bytes, limbs: &mut Array<U32, 40>) {
+  if (src.len != 38u64) { return }
+  var acc: Array<U64, 11> = [0u64; 11]
+  for (i in 0u64 until 10u64) {
+    val w = if (i == 0u64) { (src[0].toU64() << 8) | src[1].toU64() }
+            else { src.loadBe32(4u64 * i - 2u64).toU64() }
+    for (j in 0u64 until 11u64) { acc[j] = acc[j] +% w *% B58_ENC38[11u64 * i + j].toU64() }
+  }
+  var carry = 0u64
+  for (j in 0u64 until 11u64) {
+    val v = acc[j] +% carry
+    carry = v / B58_RADIX
+    limbs[j] = (v -% carry *% B58_RADIX).truncU32()
+  }
+}
+
+// 52 Base58 characters to ten 32-bit words, low first; false if a character is invalid.
+// Each column sum plus its carry is below 0.49 * 2^64 for every input, and 58^52 < 2^320.
+private fun b58Words52(src: &Bytes, words: &mut Array<U32, 36>): Bool {
+  if (src.len != 52u64) { return false }
+  var acc: Array<U64, 10> = [0u64; 10]
+  var worst = 0u64
+  for (i in 0u64 until 11u64) {
+    var limb = 0u64
+    if (i == 0u64) {
+      val d0 = b58Lookup(src[0])
+      val d1 = b58Lookup(src[1])
+      worst = if (d0 > d1) { d0 } else { d1 }
+      limb = d0 *% 58u64 +% d1
+    } else {
+      val at = 5u64 * i - 3u64
+      for (k in 0u64 until 5u64) {
+        val d = b58Lookup(src[at + k])
+        if (d > worst) { worst = d }
+        limb = limb *% 58u64 +% d
+      }
+    }
+    for (j in 0u64 until 10u64) { acc[j] = acc[j] +% limb *% B58_DEC52[10u64 * i + j].toU64() }
+  }
+  if (worst >= 58u64) { return false }
+  var carry = 0u64
+  for (j in 0u64 until 10u64) {
+    val v = acc[j] +% carry
+    words[j] = (v & 0xFFFF_FFFFu64).truncU32()
+    carry = v >> 32
+  }
+  true
+}
+
 // Fast radix-58^5 Base58btc encode (bounded to <= 128 input bytes).
 // Processes 4 bytes at a time into base-58^5 U32 limbs using U64 arithmetic, then emits
 // 5 Base58 characters per limb directly into `dst`. Returns `off + written` or `lpErr`.
@@ -63,7 +143,15 @@ fun base58Encode(src: &Bytes, dst: &mut Bytes, off: U64): U64 {
   var llen = 0u64
   var i = zeros
   val lead = rem & 3u64
-  if (lead != 0u64) {
+  if (slen == 38u64) {
+    b58Limbs38(src, limbs)
+    llen = 11u64
+    while (llen > 1u64 && llen <= 11u64) decreases (llen) {
+      if (limbs[llen - 1u64] != 0u32) { break }
+      llen = llen - 1u64
+    }
+    i = slen
+  } else if (lead != 0u64) {
     var chunk = 0u64
     for (k in 0u64 until lead) {
       if (i +% k < slen) { chunk = (chunk << 8) | src[i +% k].toU64() }
@@ -121,13 +209,14 @@ fun base58Encode(src: &Bytes, dst: &mut Bytes, off: U64): U64 {
     val lidx = lowerLimbs -% 1u64 -% k
     if (lidx < 40u64 && p <= dst.len && 5u64 <= dst.len - p) {
       val x0 = limbs[lidx].toU64()
+      // Independent quotients of x0, so the four divisions overlap.
       val q1 = x0 / 58u64
       val d0 = x0 -% q1 *% 58u64
-      val q2 = q1 / 58u64
+      val q2 = x0 / 3_364u64
       val d1 = q1 -% q2 *% 58u64
-      val q3 = q2 / 58u64
+      val q3 = x0 / 195_112u64
       val d2 = q2 -% q3 *% 58u64
-      val q4 = q3 / 58u64
+      val q4 = x0 / 11_316_496u64
       val d3 = q3 -% q4 *% 58u64
       val d4 = q4
       dst[p] = B58_ALPHA[if (d4 < 58u64) { d4 } else { 0u64 }]
@@ -163,6 +252,16 @@ fun base58Decode(src: &Bytes, dst: &mut Bytes, off: U64, maxOut: U64): U64 {
   var words: Array<U32, 36> = [0u32; 36]
   var wlen = 0u64
   var i = zeros
+  if (slen == 52u64) {
+    if (b58Words52(src, words)) {
+      wlen = 10u64
+      while (wlen > 1u64 && wlen <= 10u64) decreases (wlen) {
+        if (words[wlen - 1u64] != 0u32) { break }
+        wlen = wlen - 1u64
+      }
+      i = slen
+    }
+  }
   while (i < slen) decreases (slen - i) {
     val left = slen - i
     var mul = B58_RADIX

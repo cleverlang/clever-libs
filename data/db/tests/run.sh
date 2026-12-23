@@ -87,8 +87,8 @@ $C c tests/unit/main.clvr --exe -o "$OUT/unit" > /dev/null
 mkdir -p "$OUT/shim"
 printf '#!/bin/sh\nexec /usr/bin/clang -fsanitize=address,undefined -fno-sanitize-recover=all -g "$@"\n' > "$OUT/shim/cc"
 chmod +x "$OUT/shim/cc"
-CC="$PWD/$OUT/shim/cc" PATH="$PWD/$OUT/shim:$PATH" $C c tests/api/main.clvr --exe -o "$OUT/apitest_asan" > /dev/null
-CC="$PWD/$OUT/shim/cc" PATH="$PWD/$OUT/shim:$PATH" $C c tests/unit/main.clvr --exe -o "$OUT/unit_asan" > /dev/null
+CC="$PWD/$OUT/shim/cc" PATH="$PWD/$OUT/shim:$PATH" $C c tests/api/main.clvr --exe --via-c -o "$OUT/apitest_asan" > /dev/null
+CC="$PWD/$OUT/shim/cc" PATH="$PWD/$OUT/shim:$PATH" $C c tests/unit/main.clvr --exe --via-c -o "$OUT/unit_asan" > /dev/null
 "$OUT/unit_asan" > /dev/null || fail "unit under ASan/UBSan"
 for b in apitest_asan unit_asan; do [[ $(nm "$OUT/$b" | grep -c __asan) != 0 ]] || fail "$b is not instrumented"; done
 (cd "$OUT" && ./apitest_asan > apitest_asan.log) || { cat "$OUT/apitest_asan.log"; fail "apitest under ASan/UBSan"; }

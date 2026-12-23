@@ -20,7 +20,7 @@ def main():
         counts = {}
         for line in open(os.path.join(root, name)):
             code = line.split("//", 1)[0]
-            m = re.match(r"\s*(?:private\s+)?(?:inline\s+)?(?:export\s+)?fun\s+(\w+)", code)
+            m = re.match(r"\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:private\s+)?(?:inline\s+)?(?:export\s+)?fun\s+(\w+)", code)
             if m:
                 fn = m.group(1)
             n = len(re.findall(r"\bdeclassify\(", code))

@@ -144,11 +144,20 @@ fun cmpBytes(a: &Bytes, ao: U64, an: U64, b: &Bytes, bo: U64, bn: U64): U64 {
     if (x != y) { return if (be64(x) < be64(y)) { 0u64 } else { 2u64 } }
     i = i + 8u64
   }
-  while (i < n) decreases (n - i) {
-    val x = ld8(a, ao +% i)
-    val y = ld8(b, bo +% i)
-    if (x != y) { return if (x < y) { 0u64 } else { 2u64 } }
-    i = i + 1u64
+  if (i < n) {
+    if (n >= 8u64) {
+      // the last eight bytes: those before i are equal, so the first difference is the same
+      val x = ld64(a, ao +% n -% 8u64)
+      val y = ld64(b, bo +% n -% 8u64)
+      if (x != y) { return if (be64(x) < be64(y)) { 0u64 } else { 2u64 } }
+    } else {
+      while (i < n) decreases (n - i) {
+        val x = ld8(a, ao +% i)
+        val y = ld8(b, bo +% i)
+        if (x != y) { return if (x < y) { 0u64 } else { 2u64 } }
+        i = i + 1u64
+      }
+    }
   }
   if (an < bn) { 0u64 } else if (an == bn) { 1u64 } else { 2u64 }
 }
@@ -161,6 +170,11 @@ fun lcp(m: &Bytes, ao: U64, an: U64, b: &Bytes, bo: U64, bn: U64, cap: U64): U64
     val x = ld64(m, ao +% i) ^ ld64(b, bo +% i)
     if (x != 0u64) { return i +% (ctz(x).toU64() >> 3) }
     i = i + 8u64
+  }
+  if (i < n && n >= 8u64) {
+    // the last eight bytes: those before i are equal
+    val x = ld64(m, ao +% n -% 8u64) ^ ld64(b, bo +% n -% 8u64)
+    return if (x != 0u64) { n -% 8u64 +% (ctz(x).toU64() >> 3) } else { n }
   }
   while (i < n) decreases (n - i) {
     if (ld8(m, ao +% i) != ld8(b, bo +% i)) { return i }
@@ -213,44 +227,52 @@ fun reprefix(m: &mut Bytes, p: U64) {
 
 const FOUND: U64 = 0x1_0000_0000u64
 
-fun pageSearch(m: &Bytes, p: U64, key: &Bytes): U64 {
+inline fun pageSearch(m: &Bytes, p: U64, key: &Bytes): U64 =
+  if (p <= m.len && m.len - p >= PAGE) { searchIn(m.sub(p, PAGE), key) } else { 0u64 }
+
+// `g` is the page alone, so a guard is a comparison with a constant.
+fun searchIn(g: &Bytes, key: &Bytes): U64 {
+  if (g.len != PAGE) { return 0u64 }
   val kn = key.len
-  val n = minU(pN(m, p), MAX_SLOTS)
+  val n = minU(pN(g, 0u64), MAX_SLOTS)
   if (n == 0u64) { return 0u64 }
-  val plen = pPlen(m, p)
-  if (plen > 0u64) {
-    val s0 = slotAt(m, p, 0u64)
-    val c = cmpBytes(m, keyPos(p, s0), plen, key, 0u64, minU(kn, plen))
-    if (c == 0u64) { return n }          // the prefix is smaller: every key is
-    if (c == 2u64) { return 0u64 }       // greater, or the key is a proper prefix of it
-  }
+  val plen = pPlen(g, 0u64)
   val h = headOf(key, 0u64, kn, plen)
   var base = 0u64
   var size = n
   while (size > 1u64) decreases (size) {
     val half = size >> 1
-    if (slotHead(slotAt(m, p, base +% half -% 1u64)) < h) { base = base +% half }
+    if (slotHead(slotAt(g, 0u64, base +% half -% 1u64)) < h) { base = base +% half }
     size = size -% half
   }
-  if (base >= n) { return n }
-  var s = slotAt(m, p, base)
+  // base < n: the search keeps base + size <= n
+  var s = slotAt(g, 0u64, base)
   if (slotHead(s) < h) {
     base = base +% 1u64
-    if (base >= n) { return n }
-    s = slotAt(m, p, base)
+    s = if (base < n) { slotAt(g, 0u64, base) } else { 0u64 }
   }
-  if (slotHead(s) > h) { return base }
-  // equal heads: compare keys. One candidate is the usual case.
-  val c0 = cmpBytes(m, keyPos(p, s), slotKlen(s), key, 0u64, kn)
-  if (c0 == 1u64) { return base | FOUND }
+  // Equal keys decide without the common prefix, which costs a look at another cell. The
+  // heads were compared as if the key had the prefix: any other answer needs it.
+  var c0 = 2u64
+  if (base < n && slotHead(s) == h) {
+    c0 = cmpBytes(g, slotKeyOff(s), slotKlen(s), key, 0u64, kn)
+    if (c0 == 1u64) { return base | FOUND }
+  }
+  if (plen > 0u64) {
+    val s0 = slotAt(g, 0u64, 0u64)
+    val c = cmpBytes(g, slotKeyOff(s0), plen, key, 0u64, minU(kn, plen))
+    if (c == 0u64) { return n }          // the prefix is smaller: every key is
+    if (c == 2u64) { return 0u64 }       // greater, or the key is a proper prefix of it
+  }
   if (c0 == 2u64) { return base }
+  // the key is behind one with an equal head
   var lo = base +% 1u64
   var hi = n
   while (lo < hi) decreases (hi - lo) {
     val mid = lo + ((hi - lo) >> 1)
-    val t = slotAt(m, p, mid)
+    val t = slotAt(g, 0u64, mid)
     val c = if (slotHead(t) > h) { 2u64 } else {
-      cmpBytes(m, keyPos(p, t), slotKlen(t), key, 0u64, kn) }
+      cmpBytes(g, slotKeyOff(t), slotKlen(t), key, 0u64, kn) }
     if (c == 1u64) { return mid | FOUND }
     if (c == 0u64) { lo = mid +% 1u64 } else { hi = mid }
   }

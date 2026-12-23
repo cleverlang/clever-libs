@@ -47,7 +47,10 @@ inline fun rpFresh(w: U64, last: U64, c: U64): Bool =
 // The window record: 32 ring words, then the highest counter accepted (word 33 is unused).
 const RP_LAST: U64 = 32u64
 
-fun replayFresh(w: &Array<U64, 34>, c: U64): Bool = rpFresh(w[rpIndex(c)], w[RP_LAST], c)
+fun replayFresh(w: &Array<U64, 34>, c: U64): Bool {
+  val k = rpIndex(c)                             // (a call inside the index would copy w)
+  rpFresh(w[k & 31u64], w[RP_LAST], c)
+}
 
 // Accepts c and marks it, or returns false (the window means what it did). In each of the
 // four ways a counter arrives, every ring word i ends as rpNext(word, i, last, c) when c is

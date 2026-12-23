@@ -5,6 +5,10 @@ library clevertools uses today, in **Node v24.14.1 (V8), wasm, one thread**, App
 (M-series laptop shared with other sessions; every timing run held the host lock,
 `tools/heavy.sh`, so no build or test ran beside it).
 
+> The tables below were measured before the inflater and the parser were replaced (0.4.3, VENDORED.md)
+> and have not been measured again. Sizes and native times changed at every level; entries under about
+> 1 KB take up to 2 us longer to compress than before.
+
 ## Method
 
 - Script: `bench-clevertools/bench-zip.mjs` (`node bench-zip.mjs` for the full run below,
@@ -82,8 +86,8 @@ library clevertools uses today, in **Node v24.14.1 (V8), wasm, one thread**, App
   literals; the speedup there is Clever's encoder throughput, not better compression.
   Level 0 (stored) is the right choice for already-compressed files and is what
   `zipWriteEntry` falls back to whenever deflate would not shrink an entry.
-- **Workspace**: writing needs a 776 KB workspace (fflate allocates internally per call);
-  reading needs 22 KB. These are caller-owned and reused across entries.
+- **Workspace**: writing needs a 1,211 KB workspace (fflate allocates internally per call);
+  reading needs 58 KB. These are caller-owned and reused across entries.
 - **Single thread**, like fflate's sync API; neither side used workers.
 - Not measured here: the `--direct` wasm (`dist/clever_zip.direct.wasm`, Clever's verified
   emitter, no SIMD); it is checked for correctness by the gate but slower than the LLVM route

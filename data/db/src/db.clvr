@@ -60,6 +60,7 @@ fun <D: Dev> walFlush(c: &mut Slice<U64>, w: &Bytes, d: &mut D): U64 {
 
 // 0 when the request of an operation that answered `r` was served: call it again. Any other
 // answer is final.
+@cold
 fun <D: Dev> serve(c: &mut Slice<U64>, m: &mut Bytes, w: &Bytes, d: &mut D, r: U64): U64 =
   if (r == NEED_READ) { pageIn(c, m, d) }
   else if (r == NEED_WRITE) { pageOut(c, m, d) }
@@ -92,11 +93,16 @@ fun <D: Dev> opSeek(
   E_CACHE
 }
 
-fun <D: Dev> opNext(
+inline fun <D: Dev> opNext(
+  c: &mut Slice<U64>, m: &mut Bytes, w: &Bytes, d: &mut D, cur: &mut Slice<U64>, hi: &Bytes
+): U64 = if (curAtLeaf(c, m, cur) && curHere(m, cur, hi)) { 0u64 } else { opFind(c, m, w, d, cur, hi) }
+
+@cold
+fun <D: Dev> opFind(
   c: &mut Slice<U64>, m: &mut Bytes, w: &Bytes, d: &mut D, cur: &mut Slice<U64>, hi: &Bytes
 ): U64 {
   for (k in 0u64 until RETRIES) {
-    val r = scanNext(c, m, cur, hi)
+    val r = scanFind(c, m, cur, hi)
     if (!needs(r)) { return r }
     val s = serve(c, m, w, d, r)
     if (s != 0u64) { return s }

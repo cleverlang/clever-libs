@@ -1001,39 +1001,132 @@ fun mlkemSampleNtt3(
   }
 }
 
-fun mlkemSampleNtt4(
-  p0: &mut Array<U16, 256>, p1: &mut Array<U16, 256>,
-  p2: &mut Array<U16, 256>, p3: &mut Array<U16, 256>,
-  rho: &Array<U8, 32>, c0: U16, c1: U16, c2: U16, c3: U16
+// Eight matrix polynomials per permutation batch, for the 512-bit Keccak.
+fun mlkemSampleNtt8(p: &mut Array<U16, 2048>, rho: &Array<U8, 32>, c: &Array<U16, 8>) {
+  var s: Array<U64, 200> = [0u64; 200]
+  var b: Array<U8, 1536> = [0u8; 1536]
+  var t: Array<U16, 3072> = [0u16; 3072]
+  var n: Array<U64, 8> = [0u64; 8]
+  shake128Start34x8(s, rho, c)
+  for (blk in 0u64 until 0xFFFFFFFFu64) {
+    keccakF1600x8(s)
+    shake128Rows8(s, b)
+    var done = true
+    for (l in 0u64 until 8u64) {
+      if (n[l] < 256u64) { n[l] = mlkemRejBlock(t.sub(384u64 * l, 384u64), b.sub(192u64 * l, 168u64), n[l]) }
+      if (n[l] < 256u64) { done = false }
+    }
+    if (done) { break }
+  }
+  for (l in 0u64 until 8u64) {
+    p.sub(256u64 * l, 256u64).copyFrom(t.sub(384u64 * l, 256u64))
+  }
+}
+
+// Seven matrix polynomials, with three 136-byte SHA3-256 blocks of the public `msg` absorbed
+// into `h` by the eighth lane of the same permutations.
+fun mlkemSampleNtt7Hash(
+  p: &mut Array<U16, 1792>, rho: &Array<U8, 32>, c: &Array<U16, 8>,
+  h: &mut Array<U64, 25>, msg: &Array<U8, 408>
+) {
+  var s: Array<U64, 200> = [0u64; 200]
+  var b: Array<U8, 1536> = [0u8; 1536]
+  var t: Array<U16, 2688> = [0u16; 2688]
+  var n: Array<U64, 7> = [0u64; 7]
+  shake128Start34x8(s, rho, c)
+  for (w in 0u64 until 25u64) { s[8u64 * w + 7u64] = h[w] }
+  for (blk in 0u64 until 0xFFFFFFFFu64) {
+    if (blk < 3u64) {
+      for (w in 0u64 until 17u64) {
+        s[8u64 * w + 7u64] = s[8u64 * w + 7u64] ^ msg.loadLe64(136u64 * blk + 8u64 * w)
+      }
+    }
+    keccakF1600x8(s)
+    if (blk == 2u64) {
+      for (w in 0u64 until 25u64) { h[w] = s[8u64 * w + 7u64] }
+    }
+    shake128Rows8(s, b)
+    var done = blk >= 2u64
+    for (l in 0u64 until 7u64) {
+      if (n[l] < 256u64) { n[l] = mlkemRejBlock(t.sub(384u64 * l, 384u64), b.sub(192u64 * l, 168u64), n[l]) }
+      if (n[l] < 256u64) { done = false }
+    }
+    if (done) { break }
+  }
+  for (l in 0u64 until 7u64) {
+    p.sub(256u64 * l, 256u64).copyFrom(t.sub(384u64 * l, 256u64))
+  }
+}
+
+// The same with two matrix polynomials and one hash lane on the four-way permutation.
+fun mlkemSampleNtt2Hash(
+  p: &mut Array<U16, 512>, rho: &Array<U8, 32>, c0: U16, c1: U16,
+  h: &mut Array<U64, 25>, msg: &Array<U8, 408>
 ) {
   var s: Array<U64, 100> = [0u64; 100]
   var b0: Array<U8, 168> = [0u8; 168]
   var b1: Array<U8, 168> = [0u8; 168]
-  var b2: Array<U8, 168> = [0u8; 168]
-  var b3: Array<U8, 168> = [0u8; 168]
   var t0: Array<U16, 384> = [0u16; 384]
   var t1: Array<U16, 384> = [0u16; 384]
-  var t2: Array<U16, 384> = [0u16; 384]
-  var t3: Array<U16, 384> = [0u16; 384]
-  shake128Start34x4(s, rho, c0, c1, c2, c3)
+  shake128Start34x4(s, rho, c0, c1, 0u16, 0u16)
+  for (w in 0u64 until 25u64) { s[4u64 * w + 3u64] = h[w] }
   var n0 = 0u64
   var n1 = 0u64
-  var n2 = 0u64
-  var n3 = 0u64
   for (blk in 0u64 until 0xFFFFFFFFu64) {
-    shake128Block4(s, b0, b1, b2, b3)
+    if (blk < 3u64) {
+      for (w in 0u64 until 17u64) {
+        s[4u64 * w + 3u64] = s[4u64 * w + 3u64] ^ msg.loadLe64(136u64 * blk + 8u64 * w)
+      }
+    }
+    keccakP1600x4(s)
+    if (blk == 2u64) {
+      for (w in 0u64 until 25u64) { h[w] = s[4u64 * w + 3u64] }
+    }
+    for (w in 0u64 until 21u64) {
+      b0.storeLe64(8u64 * w, s[4u64 * w])
+      b1.storeLe64(8u64 * w, s[4u64 * w + 1u64])
+    }
     if (n0 < 256u64) { n0 = mlkemRejBlock(t0, b0, n0) }
     if (n1 < 256u64) { n1 = mlkemRejBlock(t1, b1, n1) }
-    if (n2 < 256u64) { n2 = mlkemRejBlock(t2, b2, n2) }
-    if (n3 < 256u64) { n3 = mlkemRejBlock(t3, b3, n3) }
-    if (n0 >= 256u64 && n1 >= 256u64 && n2 >= 256u64 && n3 >= 256u64) {
-      p0.copyFrom(t0.sub(0u64, 256u64))
-      p1.copyFrom(t1.sub(0u64, 256u64))
-      p2.copyFrom(t2.sub(0u64, 256u64))
-      p3.copyFrom(t3.sub(0u64, 256u64))
-      return
-    }
+    if (blk >= 2u64 && n0 >= 256u64 && n1 >= 256u64) { break }
   }
+  p.sub(0u64, 256u64).copyFrom(t0.sub(0u64, 256u64))
+  p.sub(256u64, 256u64).copyFrom(t1.sub(0u64, 256u64))
+}
+
+// Two matrix polynomials and one hash lane on the three-way permutation (narrow builds).
+fun mlkemSampleNtt2HashNarrow(
+  p: &mut Array<U16, 512>, seed0: &Array<U8, 34>, seed1: &Array<U8, 34>,
+  h: &mut Array<U64, 25>, msg: &Array<U8, 408>
+) {
+  var s0: Array<U64, 25> = [0u64; 25]
+  var s1: Array<U64, 25> = [0u64; 25]
+  var b0: Array<U8, 168> = [0u8; 168]
+  var b1: Array<U8, 168> = [0u8; 168]
+  var t0: Array<U16, 384> = [0u16; 384]
+  var t1: Array<U16, 384> = [0u16; 384]
+  shake128Start34(s0, seed0)
+  shake128Start34(s1, seed1)
+  var n0 = 0u64
+  var n1 = 0u64
+  for (blk in 0u64 until 3u64) {
+    for (w in 0u64 until 17u64) { h[w] = h[w] ^ msg.loadLe64(136u64 * blk + 8u64 * w) }
+    keccakF1600x3(s0, s1, h)
+    for (w in 0u64 until 21u64) {
+      b0.storeLe64(8u64 * w, s0[w])
+      b1.storeLe64(8u64 * w, s1[w])
+    }
+    if (n0 < 256u64) { n0 = mlkemRejBlock(t0, b0, n0) }
+    if (n1 < 256u64) { n1 = mlkemRejBlock(t1, b1, n1) }
+  }
+  for (blk in 0u64 until 0xFFFFFFFFu64) {
+    if (n0 >= 256u64 && n1 >= 256u64) { break }
+    shake128Block2(s0, s1, b0, b1)
+    if (n0 < 256u64) { n0 = mlkemRejBlock(t0, b0, n0) }
+    if (n1 < 256u64) { n1 = mlkemRejBlock(t1, b1, n1) }
+  }
+  p.sub(0u64, 256u64).copyFrom(t0.sub(0u64, 256u64))
+  p.sub(256u64, 256u64).copyFrom(t1.sub(0u64, 256u64))
 }
 
 // ---- Secret CBD2 sampling ----
@@ -1090,34 +1183,15 @@ fun mlkemNoise2(
   mlkemCbd2(p1, buf1.sub(0u64, 128u64))
 }
 
-private fun mlkemNoise4Wide(
-  p0: &mut Array<Secret<U16>, 256>, p1: &mut Array<Secret<U16>, 256>,
-  p2: &mut Array<Secret<U16>, 256>, p3: &mut Array<Secret<U16>, 256>,
-  seed: &Array<Secret<U8>, 32>, nonce: U8
-) {
-  var s: Array<Secret<U64>, 100> = [0u64; 100]
-  var b0: Array<Secret<U8>, 136> = [0u8; 136]
-  var b1: Array<Secret<U8>, 136> = [0u8; 136]
-  var b2: Array<Secret<U8>, 136> = [0u8; 136]
-  var b3: Array<Secret<U8>, 136> = [0u8; 136]
-  shake256StartSecret33x4(s, seed, nonce)
-  shake256Block4Secret(s, b0, b1, b2, b3)
-  mlkemCbd2(p0, b0.sub(0u64, 128u64))
-  mlkemCbd2(p1, b1.sub(0u64, 128u64))
-  mlkemCbd2(p2, b2.sub(0u64, 128u64))
-  mlkemCbd2(p3, b3.sub(0u64, 128u64))
-}
-
-inline fun mlkemNoise4(
-  p0: &mut Array<Secret<U16>, 256>, p1: &mut Array<Secret<U16>, 256>,
-  p2: &mut Array<Secret<U16>, 256>, p3: &mut Array<Secret<U16>, 256>,
-  seed: &Array<Secret<U8>, 32>, nonce: U8
-) {
-  if (PQ_WIDE_SIMD) {
-    mlkemNoise4Wide(p0, p1, p2, p3, seed, nonce)
-  } else {
-    mlkemNoise2(p0, p1, seed, nonce, nonce +% 1u8)
-    mlkemNoise2(p2, p3, seed, nonce +% 2u8, nonce +% 3u8)
+// Noise polynomials for up to eight consecutive nonces, one per polynomial of `p`.
+fun mlkemNoise8(p: &mut Slice<Secret<U16>>, seed: &Array<Secret<U8>, 32>, nonce: U8) {
+  var s: Array<Secret<U64>, 200> = [0u64; 200]
+  var b: Array<Secret<U8>, 6144> = [0u8; 6144]
+  shake256StartSecret33x8(s, seed, nonce)
+  keccakF1600x8Secret(s)
+  shake256Rows8Secret(s, b, 0u64)
+  for (l, poly in p.chunksExact(256)) {
+    if (l < 8u64) { mlkemCbd2(poly, b.sub(768u64 * l, 128u64)) }
   }
 }
 

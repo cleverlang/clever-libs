@@ -67,6 +67,7 @@ const C_STAT_CKPT: U64 = 50u64
 const C_STAT_REPLAY: U64 = 51u64    // transactions recovery replayed
 const C_DB_H: U64 = 52u64           // device handles (db.clvr)
 const C_WAL_H: U64 = 53u64
+const C_EPOCH: U64 = 54u64          // bumped when a frame is released, a snapshot ends or a tree changes
 const C_SNAP: U64 = 64u64           // SNAPS snapshots of SNAP_W words: active, root, height, count, txid
 const SNAPS: U64 = 16u64
 const SNAP_W: U64 = 5u64
@@ -105,6 +106,11 @@ fun cacheBytes(frames: U64): U64 =
   if (frames > MAX_PAGES) { 0u64 } else { (frames +% NSCRATCH) << 12 }
 
 inline fun inc(c: &mut Slice<U64>, i: U64) { cs(c, i, cg(c, i) +% 1u64) }
+// the open transaction's tree changes, or another tree becomes the current one
+inline fun treeChanged(c: &mut Slice<U64>) {
+  inc(c, C_MODSEQ)
+  inc(c, C_EPOCH)
+}
 inline fun frameBase(f: U64): U64 = f << 12
 inline fun scratch(c: &Slice<U64>, k: U64): U64 = (cg(c, C_FRAMES) +% k) << 12
 inline fun ptGet(c: &Slice<U64>, pid: U64): U64 =
@@ -190,6 +196,7 @@ fun dropPage(c: &mut Slice<U64>, pid: U64) {
   if (f == 0u64) { return }
   ptSet(c, pid, 0u64)
   cs(c, rFpid(c) +% f -% 1u64, 0u64)
+  inc(c, C_EPOCH)
   val n = cg(c, C_NFREEFR)
   if (n < cg(c, C_FRAMES)) {
     cs(c, rFreeFr(c) +% n, f -% 1u64)

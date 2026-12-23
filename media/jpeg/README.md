@@ -71,7 +71,7 @@ and 4:2:0 sampling. Set the restart interval to zero to disable restart markers.
 
 ## Proofs
 
-**58 laws proven (35 by bit-vector reasoning), 0 failed, 0 vacuous.**
+**68 laws proven, 0 failed, 0 vacuous.**
 All 8 [exports](src/api.clvr) satisfy `@noabort(strict)`. The caller supplies
 the buffers and workspace.
 
@@ -90,7 +90,7 @@ clever check src/api.clvr
 clever prove src/api.clvr -o "$proofs/api.clvr.json"
 for f in src/bits.clvr src/color.clvr src/decode.clvr src/encode.clvr \
          src/errors.clvr src/fdct.clvr src/huffdec.clvr src/huffenc.clvr \
-         src/idct.clvr src/markers.clvr src/tables.clvr src/upsample.clvr; do
+         src/idct.clvr src/markers.clvr src/prog.clvr src/tables.clvr src/upsample.clvr; do
   clever check "$f"
   clever prove "$f" -o "$proofs/${f//\//-}.json"
   clever laws "$f" --vacuity

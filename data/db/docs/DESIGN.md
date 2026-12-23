@@ -8,7 +8,7 @@ pages, a logical write-ahead log, snapshots. Written in Clever without `unsafe`.
 | File | What |
 |---|---|
 | `src/bytes.clvr` | guarded loads and stores, copies, result codes |
-| `src/crc32c.clvr` | CRC32C, slice-by-8 |
+| `src/crc32c.clvr` | CRC32C: the CPU's instruction where the build has it, else slice-by-8 |
 | `src/page.clvr` | the slotted page: search, insert, remove, compact, validate |
 | `src/pager.clvr` | the control block, the page cache (clock), page ids |
 | `src/btree.clvr` | the B+tree: get, put, delete, cursors, the structure checker |
@@ -116,9 +116,9 @@ record are lost, as in other write-ahead logs.)
 
 ## What is proven
 
-`src/laws.clvr`: 47 laws proven by the Clever kernel (45 over machine words by bit-blasting,
+`src/laws.clvr`: 48 laws proven by the Clever kernel (46 over machine words by bit-blasting,
 the LRAT certificate checked by a checker proven in Lean, and two by evaluation; `clever prove`
-prints each) and 1 tested:
+prints each) and 2 tested:
 
 - **layout**: slots are disjoint, in bounds and apart from the cells before and after an
   insertion; cells hold what they claim; four cells fit; both halves of a split and of a
@@ -132,8 +132,10 @@ prints each) and 1 tested:
 - **checkpoints**: consecutive generations use different slots; answers never collide with
   error codes;
 - **CRC32C**: the bit step is linear and injective, the byte step injective, the byte step
-  decomposes, all 2,048 table entries equal the definition, the RFC 3720 check value.
-  Tested, not proven: `crc_word_is_bytes` (the 8-byte step equals eight 1-byte steps).
+  decomposes, all 2,048 table entries equal the definition, the RFC 3720 check value
+  (on the table path), and the instruction's byte step is the definition. Tested, not proven:
+  `crc_word_is_bytes` and `crc_hw_word` (the 8-byte steps, by table and by instruction, equal
+  eight 1-byte steps).
 
 The order laws are about models of keys up to eight bytes (`keyLess`, `lexLess8`), not about
 `cmpBytes`; the split, redistribution and search laws are about the arithmetic of those loops. **They
@@ -152,7 +154,8 @@ Clever code with run-time checks and is not part of that claim.
 - **Oracle** (`tests/cpp/oracle.cpp`): random puts, gets, deletes, scans, snapshots, aborts,
   checkpoints, reopenings (clean, and by dropping the handle) against `std::map`, every answer
   compared, eight configurations including 64-frame caches, plus two generators aimed at
-  merges and page reuse near the right edge. The structure checker verifies page shapes,
+  merges and page reuse near the right edge, and one that steps many open cursors between
+  changes, evictions and the end of their snapshots. The structure checker verifies page shapes,
   levels, key bounds, and that every page id is exactly one of reachable, free or waiting.
 - **Power loss** (`tests/cpp/crash.cpp`): a recording file system replaces
   `runtime/clever_io.c`. Crash images: the log cut at every byte; every byte of the log
@@ -161,7 +164,7 @@ Clever code with run-time checks and is not part of that claim.
   database file damaged; the file cut; the device failing at every call; left-overs of aborted
   transactions. Each image must open to a committed state: at least everything acknowledged as
   durable, at most the one transaction in flight.
-- **Mutants** (`tests/mutants.py`): 30 planted bugs, all noticed by these suites.
+- **Mutants** (`tests/mutants.py`): 34 planted bugs, all noticed by these suites.
 - **Damaged buffers** (`tests/c/core_fuzz.c`): the core on corrupted control blocks, pages and
   cursors, under ASan and UBSan.
 - **The Clever API** (`tests/api`) in memory, on `MemDev` and on files; **Node** (`tests/wasm`).

@@ -255,7 +255,7 @@ fun filterKind(b: &Bytes, t: &Array<U64, 5>): U64 {
 // a direct integer entry of the parameter dictionary [ps, pe), or dflt
 fun parmInt(b: &Bytes, ps: U64, pe: U64, key: &Bytes, dflt: U64): U64 {
   if (ps == NONE) { return dflt }
-  if (valKind(b, ps, pe) != K_DOPEN) { return dflt }
+  if (!isDict(b, ps, pe)) { return dflt }
   val (vs, ve) = dictGet(b, ps, pe, key)
   val v = intVal(b, vs, ve)
   if (v == NONE) { dflt } else { v }
