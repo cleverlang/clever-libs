@@ -117,63 +117,56 @@ private inline fun vCanon(a: Secret<Vec<U16, 8>>): Secret<Vec<U16, 8>> {
 
 // ---- NEON SIMD Forward NTT (FIPS 203 Algorithm 9) ----
 
-private fun nttLayer128(a: &mut Array<Secret<U16>, 256>) {
-  val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[1])
-  val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[1])
-  for (v in 0u64 until 16u64) {
-    val off = 8u64 * v
-    val x = Vec<U16, 8>.load(a, off)
-    val y = Vec<U16, 8>.load(a, off + 128u64)
-    val t = vFqMul(y, w, wsh)
-    (x +% t).store(a, off)
-    (x -% t).store(a, off + 128u64)
-  }
-}
-
-private fun nttLayer64(a: &mut Array<Secret<U16>, 256>) {
-  for (b in 0u64 until 2u64) {
-    val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[2u64 + b])
-    val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[2u64 + b])
-    val start = 128u64 * b
+// layers len = 128 and 64 together: four vectors, two butterflies deep, one load and one store each
+private fun nttLayers128(a: &mut Array<Secret<U16>, 256>) {
+  for (b in 0u64 until 1u64) {
+    val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[1u64 + b])
+    val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[1u64 + b])
+    val w0 = Vec<U16, 8>.splat(MLKEM_ZETA_S[2u64 + 2u64 * b])
+    val w0sh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[2u64 + 2u64 * b])
+    val w1 = Vec<U16, 8>.splat(MLKEM_ZETA_S[3u64 + 2u64 * b])
+    val w1sh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[3u64 + 2u64 * b])
     for (v in 0u64 until 8u64) {
-      val off = start + 8u64 * v
-      val x = Vec<U16, 8>.load(a, off)
-      val y = Vec<U16, 8>.load(a, off + 64u64)
-      val t = vFqMul(y, w, wsh)
-      (x +% t).store(a, off)
-      (x -% t).store(a, off + 64u64)
+      val off = 256u64 * b + 8u64 * v
+      val x0 = Vec<U16, 8>.load(a, off)
+      val x1 = Vec<U16, 8>.load(a, off + 64u64)
+      val t2 = vFqMul(Vec<U16, 8>.load(a, off + 128u64), w, wsh)
+      val t3 = vFqMul(Vec<U16, 8>.load(a, off + 192u64), w, wsh)
+      val y0 = x0 +% t2
+      val y2 = x0 -% t2
+      val u1 = vFqMul(x1 +% t3, w0, w0sh)
+      val u3 = vFqMul(x1 -% t3, w1, w1sh)
+      (y0 +% u1).store(a, off)
+      (y0 -% u1).store(a, off + 64u64)
+      (y2 +% u3).store(a, off + 128u64)
+      (y2 -% u3).store(a, off + 192u64)
     }
   }
 }
 
-private fun nttLayer32(a: &mut Array<Secret<U16>, 256>) {
+// layers len = 32 and 16 together: four vectors, two butterflies deep, one load and one store each
+private fun nttLayers32(a: &mut Array<Secret<U16>, 256>) {
   for (b in 0u64 until 4u64) {
     val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[4u64 + b])
     val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[4u64 + b])
-    val start = 64u64 * b
-    for (v in 0u64 until 4u64) {
-      val off = start + 8u64 * v
-      val x = Vec<U16, 8>.load(a, off)
-      val y = Vec<U16, 8>.load(a, off + 32u64)
-      val t = vFqMul(y, w, wsh)
-      (x +% t).store(a, off)
-      (x -% t).store(a, off + 32u64)
-    }
-  }
-}
-
-private fun nttLayer16(a: &mut Array<Secret<U16>, 256>) {
-  for (b in 0u64 until 8u64) {
-    val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[8u64 + b])
-    val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[8u64 + b])
-    val start = 32u64 * b
+    val w0 = Vec<U16, 8>.splat(MLKEM_ZETA_S[8u64 + 2u64 * b])
+    val w0sh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[8u64 + 2u64 * b])
+    val w1 = Vec<U16, 8>.splat(MLKEM_ZETA_S[9u64 + 2u64 * b])
+    val w1sh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[9u64 + 2u64 * b])
     for (v in 0u64 until 2u64) {
-      val off = start + 8u64 * v
-      val x = Vec<U16, 8>.load(a, off)
-      val y = Vec<U16, 8>.load(a, off + 16u64)
-      val t = vFqMul(y, w, wsh)
-      (x +% t).store(a, off)
-      (x -% t).store(a, off + 16u64)
+      val off = 64u64 * b + 8u64 * v
+      val x0 = Vec<U16, 8>.load(a, off)
+      val x1 = Vec<U16, 8>.load(a, off + 16u64)
+      val t2 = vFqMul(Vec<U16, 8>.load(a, off + 32u64), w, wsh)
+      val t3 = vFqMul(Vec<U16, 8>.load(a, off + 48u64), w, wsh)
+      val y0 = x0 +% t2
+      val y2 = x0 -% t2
+      val u1 = vFqMul(x1 +% t3, w0, w0sh)
+      val u3 = vFqMul(x1 -% t3, w1, w1sh)
+      (y0 +% u1).store(a, off)
+      (y0 -% u1).store(a, off + 16u64)
+      (y2 +% u3).store(a, off + 32u64)
+      (y2 -% u3).store(a, off + 48u64)
     }
   }
 }
@@ -192,10 +185,8 @@ private fun nttLayer8(a: &mut Array<Secret<U16>, 256>) {
 }
 
 fun mlkemNtt(a: &mut Array<Secret<U16>, 256>) {
-  nttLayer128(a)
-  nttLayer64(a)
-  nttLayer32(a)
-  nttLayer16(a)
+  nttLayers128(a)
+  nttLayers32(a)
   // Fused layers len = 8, 4, 2 + Barrett + canonicalize in 2 Vec<U16, 8> registers (16 coeffs/iter!)
   for (p in 0u64 until 16u64) {
     val off = 16u64 * p
@@ -462,20 +453,25 @@ fun mlkemAdd(r: &mut Array<Secret<U16>, 256>, a: &Array<Secret<U16>, 256>) {
 
 // ---- Public matrix sampling (SampleNTT 1x, 2x, 4x) ----
 
+// Eight 12-bit candidates (w: their byte pairs); those below q are appended to t at n. The matrix is
+// public, so which are kept may show.
+private inline fun rejEight(t: &mut Array<U16, 384>, w: Vec<U16, 8>, n: U64): U64 {
+  val odd = Vec<U16, 8>(0u16, 0xFFFFu16, 0u16, 0xFFFFu16, 0u16, 0xFFFFu16, 0u16, 0xFFFFu16)
+  val c = blend(odd, w >> 4, w & Vec<U16, 8>.splat(0xFFFu16))
+  val (kept, k) = compressU16(c, laneMask(c.lt(Vec<U16, 8>.splat(MLKEM_Q))))
+  if (n <= 376u64) { kept.store(t, n) }
+  n +% k
+}
+
 private fun mlkemRejBlock(t: &mut Array<U16, 384>, buf: &Array<U8, 168>, n0: U64): U64 {
   var n = n0
-  for (i in 0u64 until 56u64) {
-    val b0 = buf[3u64 * i].toU16()
-    val b1 = buf[3u64 * i + 1u64].toU16()
-    val b2 = buf[3u64 * i + 2u64].toU16()
-    val d1 = b0 | ((b1 & 15u16) << 8)
-    val d2 = (b1 >> 4) | (b2 << 4)
-    if (n < 384u64) { t[n] = d1 }
-    n = n +% (d1 < MLKEM_Q).toU64()
-    if (n < 384u64) { t[n] = d2 }
-    n = n +% (d2 < MLKEM_Q).toU64()
+  for (i in 0u64 until 13u64) {
+    val v = Vec<U8, 16>.loadLe(buf, 12u64 * i)
+    n = rejEight(t, Vec<U16, 8>.from(v.shuffle(0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11)), n)
   }
-  n
+  // the last twelve bytes, from a load that ends with the block
+  val v = Vec<U8, 16>.loadLe(buf, 152u64)
+  rejEight(t, Vec<U16, 8>.from(v.shuffle(4, 5, 5, 6, 7, 8, 8, 9, 10, 11, 11, 12, 13, 14, 14, 15)), n)
 }
 
 fun mlkemSampleNtt(p: &mut Array<U16, 256>, seed: &Array<U8, 34>) {
@@ -524,18 +520,32 @@ fun mlkemSampleNtt2(
 
 // ---- Secret CBD2 sampling (1x and 2x) ----
 
+// Sixteen bytes are 32 coefficients, one a nibble: the sum of its two low bits less the sum of its two
+// high ones, in [-2, 2], sign-extended to 16 bits and brought into [0, q).
 fun mlkemCbd2(p: &mut Array<Secret<U16>, 256>, buf: &Array<Secret<U8>, 128>) {
-  for (i in 0u64 until 32u64) {
-    val t = buf.loadLe32(4u64 * i)
-    val d = (t & 0x55555555u32) +% ((t >> 1) & 0x55555555u32)
-    for (j in 0u64 until 8u64) {
-      val sh1 = (4u64 * j).truncU32()
-      val sh2 = (4u64 * j + 2u64).truncU32()
-      val x = ((d >> sh1) & 3u32).truncU16()
-      val y = ((d >> sh2) & 3u32).truncU16()
-      p[8u64 * i + j] = mlkemCsub(x +% MLKEM_Q -% y)
-    }
+  val m5 = Vec<U8, 16>.splat(0x55u8)
+  val m3 = Vec<U8, 16>.splat(3u8)
+  for (i in 0u64 until 8u64) {
+    val t = Vec<U8, 16>.loadLe(buf, 16u64 * i)
+    val d = (t & m5) +% ((t >> 1) & m5)          // two-bit sums
+    val lo = (d & m3) -% ((d >> 2) & m3)          // the low nibbles' coefficients, then the high ones'
+    val hi = ((d >> 4) & m3) -% (d >> 6)
+    val x = shuffle2(lo, hi, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+    val y = shuffle2(lo, hi, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+    cbdPut(p, 32u64 * i, x)
+    cbdPut(p, 32u64 * i + 16u64, y)
   }
+}
+
+// sixteen signed bytes in [-2, 2] as coefficients in [0, q)
+private inline fun cbdPut(p: &mut Array<Secret<U16>, 256>, at: U64, x: Secret<Vec<U8, 16>>) {
+  val s = sar(x, 7)
+  val qv = Vec<U16, 8>.splat(MLKEM_Q)
+  val a = Vec<U16, 8>.from(shuffle2(x, s, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23))
+  val b = Vec<U16, 8>.from(shuffle2(x, s, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31))
+  val o = at & 240u64
+  (a +% (qv & sar(a, 15))).store(p, o)
+  (b +% (qv & sar(b, 15))).store(p, o + 8u64)
 }
 
 fun mlkemNoise(p: &mut Array<Secret<U16>, 256>, seed: &Array<Secret<U8>, 32>, nonce: U8) {
