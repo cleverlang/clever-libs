@@ -13,14 +13,14 @@ package jpeg
 // result exactly; elsewhere it is still a fixed function of the block, the same in every
 // build.
 //
-// A block is 64 16-bit words in row-major order, already dequantized (wrapping, 16 bits).
+// A block is 64 16-bit words in row-major order; each is multiplied by its quantizer
+// (wrapping, 16 bits) as it is loaded.
 // Each pass runs its 8 one-dimensional transforms in the lanes of 16-bit vectors (the
 // products in two 32-bit halves); the block is transposed between the passes, and the
 // samples are transposed as bytes on the way out.
 //
-// The products are signed widening ones (mulWideS: SMULL/SMLAL). The encoder's transform
-// (fdct.clvr) uses unsigned products of biased words instead; the constants and laws of that
-// form for this transform (bias_*) are kept below: they show both forms are the same sums.
+// The products are signed widening ones (mulWideS: SMULL/SMLAL). The constants and laws of
+// the equivalent form with unsigned products of biased words (bias_*) are kept below.
 //
 // Three variants compute the same function: idctFull; idctSparse, for a block whose
 // nonzero coefficients are all in its top-left 4x4 (pass 1 then has four nonzero columns
@@ -65,7 +65,6 @@ const S_O2: U32 = 0xF1990000u32
 const S_O3: U32 = 0xD6FE0000u32
 
 inline fun k(c: U32): Vec<U32, 4> = Vec<U32, 4>.splat(c)
-inline fun bias(v: Vec<U16, 8>): Vec<U16, 8> = v ^ Vec<U16, 8>.splat(0x8000u16)
 
 // The signed products of the low (or high) four lanes of a by the constant c.
 inline fun pw(a: Vec<U16, 8>, c: U16, hi: Bool): Vec<U32, 4> =
@@ -205,16 +204,10 @@ inline fun storeBlock(out: &mut Bytes, off: U64, stride: U64, c0: Vec<U16, 8>, c
   out.storeLe64(off + 7u64 * stride, r67.lane(1))
 }
 
-// The IDCT of blk to the 8x8 samples at out[off + r * stride + c].
-fun idctFull(out: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>) {
-  val r0 = Vec<U16, 8>.load(blk, 0u64)
-  val r1 = Vec<U16, 8>.load(blk, 8u64)
-  val r2 = Vec<U16, 8>.load(blk, 16u64)
-  val r3 = Vec<U16, 8>.load(blk, 24u64)
-  val r4 = Vec<U16, 8>.load(blk, 32u64)
-  val r5 = Vec<U16, 8>.load(blk, 40u64)
-  val r6 = Vec<U16, 8>.load(blk, 48u64)
-  val r7 = Vec<U16, 8>.load(blk, 56u64)
+// The IDCT of the block whose dequantized rows are r0..r7 to the 8x8 samples at
+// out[off + r * stride + c].
+inline fun idctRows(out: &mut Bytes, off: U64, stride: U64, r0: Vec<U16, 8>, r1: Vec<U16, 8>, r2: Vec<U16, 8>, r3: Vec<U16, 8>,
+    r4: Vec<U16, 8>, r5: Vec<U16, 8>, r6: Vec<U16, 8>, r7: Vec<U16, 8>) {
   // pass 1: lanes are columns
   val bs = r0 +% r4
   val bd = r0 -% r4
@@ -237,11 +230,7 @@ fun idctFull(out: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>) {
 }
 
 // The same for a block whose nonzero coefficients are all in rows 0..3 and columns 0..3.
-fun idctSparse(out: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>) {
-  val r0 = Vec<U16, 8>.load(blk, 0u64)
-  val r1 = Vec<U16, 8>.load(blk, 8u64)
-  val r2 = Vec<U16, 8>.load(blk, 16u64)
-  val r3 = Vec<U16, 8>.load(blk, 24u64)
+inline fun idctRowsSparse(out: &mut Bytes, off: U64, stride: U64, r0: Vec<U16, 8>, r1: Vec<U16, 8>, r2: Vec<U16, 8>, r3: Vec<U16, 8>) {
   // pass 1: columns 4..7 are zero and stay zero
   val (l0, l1, l2, l3, l4, l5, l6, l7) = idctHalfSparse(r0, r1, r2, r3, false, 1024u32)
   val z = Vec<U32, 4>.splat(0u32)
@@ -253,6 +242,23 @@ fun idctSparse(out: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>) {
   val (n0, n1, n2, n3, n4, n5, n6, n7) = idctHalfSparse(c0, c1, c2, c3, true, 0u32)
   storeBlock(out, off, stride, descale2(m0, n0), descale2(m1, n1), descale2(m2, n2), descale2(m3, n3), descale2(m4, n4),
              descale2(m5, n5), descale2(m6, n6), descale2(m7, n7))
+}
+
+// Row r of component c's quantizers.
+inline fun quantRow(ws: &Bytes, c: U64, r: U64): Vec<U16, 8> =
+  if (ws.len >= W_FIXED) { Vec<U16, 8>.loadLe(ws, W_QN + ((c & 3u64) << 7) + ((r & 7u64) << 4)) } else { Vec<U16, 8>.splat(1u16) }
+
+// The IDCT of blk with component c's quantizers.
+fun idctFull(ws: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>, c: U64) {
+  idctRows(ws, off, stride, Vec<U16, 8>.load(blk, 0u64) *% quantRow(ws, c, 0u64), Vec<U16, 8>.load(blk, 8u64) *% quantRow(ws, c, 1u64),
+           Vec<U16, 8>.load(blk, 16u64) *% quantRow(ws, c, 2u64), Vec<U16, 8>.load(blk, 24u64) *% quantRow(ws, c, 3u64),
+           Vec<U16, 8>.load(blk, 32u64) *% quantRow(ws, c, 4u64), Vec<U16, 8>.load(blk, 40u64) *% quantRow(ws, c, 5u64),
+           Vec<U16, 8>.load(blk, 48u64) *% quantRow(ws, c, 6u64), Vec<U16, 8>.load(blk, 56u64) *% quantRow(ws, c, 7u64))
+}
+
+fun idctSparse(ws: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>, c: U64) {
+  idctRowsSparse(ws, off, stride, Vec<U16, 8>.load(blk, 0u64) *% quantRow(ws, c, 0u64), Vec<U16, 8>.load(blk, 8u64) *% quantRow(ws, c, 1u64),
+                 Vec<U16, 8>.load(blk, 16u64) *% quantRow(ws, c, 2u64), Vec<U16, 8>.load(blk, 24u64) *% quantRow(ws, c, 3u64))
 }
 
 // The last zig-zag index up to which a block is certainly inside its top-left 4x4: the

@@ -14,12 +14,12 @@ fi
 export CLEVER_TV=strict
 OUT=out/par; C=tools/clever.sh; J=${JPEG_TURBO:-/opt/homebrew/opt/jpeg-turbo}
 CC_J=(-I "$OUT" -I "$J/include" -L "$J/lib" -ljpeg -lm)
-ASAN=(-O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all)
+ASAN=(-O1 -gline-tables-only -w -fsanitize=address,undefined -fno-sanitize-recover=all)
 imgs() { tr '\n' '\0' < "$OUT/images.txt" | xargs -0 -n 3000 "$@"; }
 clean_jcheck() { grep -E '^(FAIL|jcheck)' "$1" | tail -3; ! grep -q '^FAIL' "$1" && grep -q '^jcheck' "$1" && ! grep '^jcheck' "$1" | grep -qv ' 0 FAILED'; }
 
 part_prove() { # MODULE
-  local f=src/$1.clvr l=$OUT/prove-$1.log
+  local f=src/$1.clvr l=$OUT/laws-$1.txt
   tools/prove.sh "$f" "$OUT/$1.proofs.json" > "$l" 2>&1 || { cat "$l"; return 1; }
   grep -Eq '^(FAILED|failed)|^prove: killed' "$l" && { cat "$l"; return 1; }
   for law in $(grep -E '^unproven' "$l" | awk '{print $2}'); do
@@ -29,6 +29,7 @@ part_prove() { # MODULE
   if [[ $1 == api ]]; then grep '^noabort' "$l" | sed -E 's/ +/ /g' | diff -u tests/noabort.expect - || return 1; fi
   echo "$(grep -c '^proven' "$l") laws proven"
 }
+part_quant() { clang -O2 tests/c/quantcheck.c -o "$OUT/quantcheck" && "$OUT/quantcheck"; }
 part_sites() { local t; for t in c wasm; do [[ $(python3 tools/sites.py src/api.clvr --target $t 2>&1 | grep -c '^src/') == 0 ]] || { python3 tools/sites.py src/api.clvr --target $t; return 1; }; done
   ! grep -n unsafe src/*.clvr && echo "no trap site (c, wasm), no unsafe"; }
 part_dec() { clang -O2 -w tests/c/jcheck.c "$OUT/jpeg_o2.o" "${CC_J[@]}" -o "$OUT/jcheck" && { imgs "$OUT/jcheck" -q > "$OUT/jcheck.txt"; clean_jcheck "$OUT/jcheck.txt"; }; }
@@ -73,7 +74,7 @@ for h in dfuzz jcheck; do
   clang "${ASAN[@]}" tests/c/$h.c "$OUT/jpeg_asan.o" "${CC_J[@]}" -o "$o" || exit 1
 done
 s=$(date +%s)
-{ echo wasm; for k in 0 1 2 3; do echo "decasan $k"; done; echo "fuzz dec $s 15000"; echo "fuzz dec $((s + 1)) 15000"; echo "fuzz enc $s 3000"; echo "rust $s"; echo enc; echo encasan; echo dec; echo sites; echo dist
+{ echo wasm; for k in 0 1 2 3; do echo "decasan $k"; done; echo "fuzz dec $s 15000"; echo "fuzz dec $((s + 1)) 15000"; echo "fuzz enc $s 3000"; echo "rust $s"; echo enc; echo encasan; echo dec; echo quant; echo sites; echo dist
   for f in src/*.clvr; do echo "prove $(basename "$f" .clvr)"; done; } | xargs -P "${1:-2}" -I{} bash -c "tests/par.sh --part {}" 2>&1 | tee "$OUT/summary.txt"
-if grep -q '^FAIL' "$OUT/summary.txt" || [[ $(grep -c '^ok' "$OUT/summary.txt") != $((14 + $(ls src/*.clvr | wc -l))) ]]; then echo "== FAILED"; exit 1; fi
-echo "== all passed: $(cat "$OUT"/prove-*.log | grep -c '^proven') laws, $(wc -l < "$OUT/images.txt" | tr -d ' ') images"
+if grep -q '^FAIL' "$OUT/summary.txt" || [[ $(grep -c '^ok' "$OUT/summary.txt") != $((15 + $(ls src/*.clvr | wc -l))) ]]; then echo "== FAILED"; exit 1; fi
+echo "== all passed: $(cat "$OUT"/laws-*.txt | grep -c '^proven') laws, $(wc -l < "$OUT/images.txt" | tr -d ' ') images"
