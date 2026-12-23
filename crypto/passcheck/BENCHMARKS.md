@@ -10,35 +10,32 @@ crate [zxcvbn 3.1.2](https://crates.io/crates/zxcvbn) (`opt-level=3`, LTO, one c
 µs per password on the four sets described below.
 
 - **Host:** AMD Zen 5 (Linux), one pinned core under the host's timing lock, clang 23 `-O3
-  -march=x86-64-v3`. Best pass of 25 (`long`: 2; Rust: 3, and 1 on `long`).
-- **Build timed:** the one of the second commit of this work (`95a610f`, except where the soft
-  multiply rounds). The later commits have no confirmed
-  time on this machine: they take a further 2 to 15% off the instruction counts, but the timing
-  lock was too contended to repeat the run, and one lone reading of the third commit was slower
-  (1.61 µs on `common`, one run). To be measured again.
+  -march=x86-64-v3`. Best of 200 passes (`long`: a single pass each,
+  on a busier host; Rust: 3, and 1 on `long`, in an earlier run).
+- **Build timed:** the last one of this work (`31205ee`), interleaved with the build before this work.
 - **Checking:** the whole result buffer of every password is byte for byte the same before and
-  after, also on 7,253 further passwords from the differential test (the last commit on arm64; on
-  x86-64 the build timed here). The Rust
+  after, also on 7,253 further passwords from the differential test (on arm64 and
+  x86-64). The Rust
   crate is another implementation with its own differences, so its scores are not compared.
 
 | set | before | after | speed-up | Rust zxcvbn 3.1.2 | Rust / after |
 |---|---:|---:|---:|---:|---:|
-| common | 3.12 | 1.27 | 2.46x | 24.5 | 19x |
-| typical | 7.16 | 3.08 | 2.32x | 75.2 | 24x |
-| random | 5.01 | 2.16 | 2.32x | 87.0 | 40x |
-| long | 799 | 207 | 3.86x | 13,107 | 63x |
+| common | 3.12 | 1.25 | 2.50x | 24.5 | 20x |
+| typical | 7.16 | 2.96 | 2.42x | 75.2 | 25x |
+| random | 5.02 | 1.97 | 2.55x | 87.0 | 44x |
+| long | 1,118 | 253 | 4.42x | 13,107 | 52x |
 
 Retired instructions per password on Apple M5 Max (load-insensitive, start-up subtracted):
 
 | set | before | after | ratio |
 |---|---:|---:|---:|
-| common | 31,619 | 12,274 | 2.58x |
-| typical | 69,193 | 26,093 | 2.65x |
-| random | 58,061 | 19,454 | 2.98x |
-| long (first 40) | 7,700,887 | 1,814,633 | 4.24x |
+| common | 31,764 | 12,376 | 2.57x |
+| typical | 69,234 | 26,234 | 2.64x |
+| random | 58,312 | 19,678 | 2.96x |
+| long (first 40) | 7,696,099 | 1,814,318 | 4.24x |
 
 The wasm builds through the JavaScript wrapper (full result object, Node, same Zen 5 core, best
-round), the same build as above:
+round), measured on the second commit of this work, not the last:
 
 | set | LLVM before | LLVM after | direct before | direct after |
 |---|---:|---:|---:|---:|

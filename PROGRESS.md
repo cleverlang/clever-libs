@@ -8,30 +8,30 @@ and an EFF passphrase generator. The work here is on the strength scoring.
 
 ## Numbers
 
-µs per password on one pinned Zen 5 core (clang 23, `-O3 -march=x86-64-v3`), the build of the second commit.
-**The later commits have no confirmed Zen 5 time** (lock contention); one lone reading of the third gave 1.61 µs on `common`,
-slower than the 1.27 below, so this needs a repeat:
+µs per password on one pinned Zen 5 core (clang 23, `-O3 -march=x86-64-v3`), baseline `bad5ac5`
+against `31205ee` (the final code), interleaved; best of 200 passes (`long`: one pass each, on a
+busy host). Rust from an earlier run:
 
 | set | before | after | speed-up | Rust zxcvbn 3.1.2 | Rust / after |
 |---|---:|---:|---:|---:|---:|
-| common | 3.12 | 1.27 | 2.46x | 24.5 | 19x |
-| typical | 7.16 | 3.08 | 2.32x | 75.2 | 24x |
-| random | 5.01 | 2.16 | 2.32x | 87.0 | 40x |
-| long | 799 | 207 | 3.86x | 13,107 | 63x |
+| common | 3.12 | 1.25 | 2.50x | 24.5 | 20x |
+| typical | 7.16 | 2.96 | 2.42x | 75.2 | 25x |
+| random | 5.02 | 1.97 | 2.55x | 87.0 | 44x |
+| long | 1,118 | 253 | 4.42x | 13,107 | 52x |
 
-Retired instructions per password on the M5 Max, baseline `bad5ac5` against the last commit:
+Retired instructions per password on the M5 Max, same two builds:
 
 | set | before | after | ratio |
 |---|---:|---:|---:|
-| common | 31,619 | 12,274 | 2.58x |
-| typical | 69,193 | 26,093 | 2.65x |
-| random | 58,061 | 19,454 | 2.98x |
-| long (first 40) | 7,700,887 | 1,814,633 | 4.24x |
+| common | 31,764 | 12,376 | 2.57x |
+| typical | 69,234 | 26,234 | 2.64x |
+| random | 58,312 | 19,678 | 2.96x |
+| long (first 40) | 7,696,099 | 1,814,318 | 4.24x |
 
-Wasm through the JavaScript wrapper, typical set, same Zen 5 core: LLVM 13.78 to 8.24 µs, direct 22.70 to 10.49 µs.
+Measured on the second commit: wasm through the JavaScript wrapper, typical set, same Zen 5 core: LLVM 13.78 to 8.24 µs, direct 22.70 to 10.49 µs.
 
-Every output byte is the same as before on every set (hash over the whole result buffer): the
-last commit on arm64, the second commit also on x86-64.
+Every output byte is the same as before on every set (hash over the whole result buffer): on
+arm64 and x86-64.
 
 **Compatibility.** The prebuilt dictionary is format 2 (2.1 MB, was 1.4 MB): one from an earlier
 build is refused with `ERR_DICT` and has to be replaced together with the wasm or C build.
@@ -45,7 +45,7 @@ build is refused with `ERR_DICT` and has to be replaced together with the wasm o
 | `3621a92` | perf(crypto/passcheck): skip matches that cannot beat one with the same start |
 | `3fd71c1` | perf(crypto/passcheck): visit only extendable rows in the bruteforce update |
 | `31205ee` | perf(crypto/passcheck): find l33t starts during the plain trie walk |
-| `4c080b2` | perf(crypto/passcheck): stop the sibling scan at the first larger label |
+| `4c080b2` | stop the sibling scan at the first larger label: **reverted** by `6b454fd` |
 
 ## How each commit was checked
 
@@ -65,6 +65,8 @@ generator dictionaries byte-identical, passphrase tests, all laws (but see `add_
 
 ## Tried and dropped
 
+- Stopping the sibling scan at the first larger label (`4c080b2`): 1% fewer instructions, but 1 to
+  2% slower on Zen 5 in every clean round. Instruction counts alone are not enough at this size.
 - Insertion sort on packed (j, i, index) keys plus an 8-label byte search in the trie: +1.5 to 2%
   instructions.
 - Rejecting on the product before the soft add in `dpUpdate`: +1% on long passwords.
