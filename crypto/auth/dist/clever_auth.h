@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export clever_auth_is_error
@@ -53,7 +57,7 @@ uint64_t clever_auth_cbor_encode_nint(uint8_t *out, uint64_t out_len, uint64_t o
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-uint64_t clever_auth_cbor_map_find_int(const uint8_t *buf, uint64_t buf_len, bool isNeg, uint64_t mag, uint64_t flags, uint64_t *out, uint64_t out_len);
+uint64_t clever_auth_cbor_map_find_int(const uint8_t *buf, uint64_t buf_len, uint8_t isNeg, uint64_t mag, uint64_t flags, uint64_t *out, uint64_t out_len);
 
 /* export clever_auth_cbor_map_find_text
  * host obligations:
@@ -146,3 +150,6 @@ uint64_t clever_auth_webauthn_parse_authdata(const uint8_t *authData, uint64_t a
  */
 uint64_t clever_auth_webauthn_verify_assertion(const uint8_t *authData, uint64_t authData_len, const uint8_t *clientDataJson, uint64_t clientDataJson_len, const uint8_t *signature, uint64_t signature_len, const uint8_t *coseKey, uint64_t coseKey_len, const uint8_t *rpId, uint64_t rpId_len, const uint8_t *expectedChallenge, uint64_t expectedChallenge_len, const uint8_t *expectedOrigin, uint64_t expectedOrigin_len, uint32_t storedSignCount, uint64_t policyFlags, uint64_t *out, uint64_t out_len);
 
+#ifdef __cplusplus
+}
+#endif

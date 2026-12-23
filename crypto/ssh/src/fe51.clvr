@@ -64,6 +64,15 @@ inline fun feSubSecret(a: Array<Secret<U64>, 5>, b: Array<Secret<U64>, 5>): Arra
     (a[3] +% 0x7FFFFFFFFFFFF0u64) -% b[3],
     (a[4] +% 0x7FFFFFFFFFFFF0u64) -% b[4]])
 
+// a - b as a + 2 p - b with no carry pass (ed25519.clvr's feSubLazy): b tight, limbs of a below 2^53;
+// the result's limbs are below 2^54, which feMulSecret and feSqSecret accept.
+inline fun feSubLazySecret(a: Array<Secret<U64>, 5>, b: Array<Secret<U64>, 5>): Array<Secret<U64>, 5> =
+  [(a[0] +% 0xFFFFFFFFFFFDAu64) -% b[0],
+    (a[1] +% 0xFFFFFFFFFFFFEu64) -% b[1],
+    (a[2] +% 0xFFFFFFFFFFFFEu64) -% b[2],
+    (a[3] +% 0xFFFFFFFFFFFFEu64) -% b[3],
+    (a[4] +% 0xFFFFFFFFFFFFEu64) -% b[4]]
+
 inline fun feSelectSecret(c: Secret<Bool>, a: Array<Secret<U64>, 5>,
   b: Array<Secret<U64>, 5>): Array<Secret<U64>, 5> =
   [select(c, a[0], b[0]), select(c, a[1], b[1]), select(c, a[2], b[2]),
@@ -116,14 +125,15 @@ fun feToBytesSecret(out: &mut Array<Secret<U8>, 32>, a: Array<Secret<U64>, 5>) {
 data P3Secret(val x: Array<Secret<U64>, 5>, val y: Array<Secret<U64>, 5>,
   val z: Array<Secret<U64>, 5>, val t: Array<Secret<U64>, 5>)
 
-fun edAddCompleteSecret(p: P3Secret, q: P3Secret): P3Secret {
-  val a = feMulSecret(feSubSecret(p.y, p.x), feSubSecret(q.y, q.x))
-  val b = feMulSecret(feAddSecret(p.y, p.x), feAddSecret(q.y, q.x))
-  val c = feMulSecret(feMulSecret(p.t, ED_2D), q.t)
-  val d = feMulSecret(feAddSecret(p.z, p.z), q.z)
-  val e = feSubSecret(b, a)
-  val f = feSubSecret(d, c)
-  val g = feAddSecret(d, c)
-  val h = feAddSecret(b, a)
-  P3Secret(feMulSecret(e, f), feMulSecret(g, h), feMulSecret(f, g), feMulSecret(e, h))
+// 2 p (ed25519.clvr's edDouble, then extended coordinates again)
+fun edDoubleSecret(p: P3Secret): P3Secret {
+  val xx = feSqSecret(p.x)
+  val yy = feSqSecret(p.y)
+  val zz = feSqSecret(p.z)
+  val s = feSqSecret(feAddSecret(p.x, p.y))
+  val h = feAddSecret(yy, xx)
+  val g = feSubLazySecret(yy, xx)
+  val e = feSubSecret(s, h)
+  val f = feSubSecret(feAddSecret(zz, zz), g)
+  P3Secret(feMulSecret(e, f), feMulSecret(h, g), feMulSecret(g, f), feMulSecret(e, h))
 }

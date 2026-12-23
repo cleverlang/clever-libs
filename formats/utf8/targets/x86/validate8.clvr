@@ -1,0 +1,83 @@
+package utf8
+
+// UTF-8 validation for x86-64 with AVX2: klCheck16 of src/validate.clvr on 32 lanes.
+
+inline fun s32(x: U8): Vec<U8, 32> = Vec<U8, 32>.splat(x)
+inline fun hi7w(v: Vec<U8, 32>): Bool = anyNonZero(v & s32(128))
+
+// klCheck16 on 32 lanes: the errors of the 32 bytes `x` that follow `previous`
+inline fun klCheck32(x: Vec<U8, 32>, previous: Vec<U8, 32>): Vec<U8, 32> {
+  val p1 = shuffle2(previous, x, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
+    47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62)
+  val p2 = shuffle2(previous, x, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
+    46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61)
+  val p3 = shuffle2(previous, x, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+    45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60)
+  val previousHigh = Vec<U8, 16>(2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73)
+  val previousLow = Vec<U8, 16>(
+    231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203, 219, 203, 203)
+  val currentHigh = Vec<U8, 16>(1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1)
+  val pairErrors = lookup16(previousHigh, p1 >> 4)
+    & lookup16(previousLow, p1 & s32(15))
+    & lookup16(currentHigh, x >> 4)
+  // the top bit from E0 on two back or F0 on three back: a continuation byte must be here
+  val required = (subSat(p2, s32(0x60)) | subSat(p3, s32(0x70))) & s32(128)
+  pairErrors ^ required
+}
+
+inline fun klUnfinished32(x: Vec<U8, 32>): Vec<U8, 32> =
+  subSat(x, Vec<U8, 32>(255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 239, 223, 191))
+
+// UTF-8 validation: b.len, or the first error (that of the scalar code, which runs from the
+// start if the vectors saw any error).
+fun utf8Validate(b: &Bytes): U64 {
+  val n = b.len
+  val z = s32(0)
+  var previous = z
+  var incomplete = z
+  var errAcc = z
+  var o = 0u64
+  val blocks = n / 64u64
+  for (step in 0u64 until blocks) {
+    if (o > n || n - o < 64u64) { break }
+    val a = Vec<U8, 32>.loadLe(b, o)
+    val c = Vec<U8, 32>.loadLe(b, o + 32u64)
+    o = o + 64u64
+    if (hi7w(a | c)) {
+      errAcc = errAcc | klCheck32(a, previous) | klCheck32(c, a)
+      previous = c
+      incomplete = klUnfinished32(c)
+    } else {
+      errAcc = errAcc | incomplete
+      incomplete = z
+      previous = z
+      val rem = (n - o) / 128u64
+      for (ak in 0u64 until rem) {
+        if (o > n || n - o < 128u64) { break }
+        val u0 = Vec<U8, 32>.loadLe(b, o)
+        val u1 = Vec<U8, 32>.loadLe(b, o + 32u64)
+        val u2 = Vec<U8, 32>.loadLe(b, o + 64u64)
+        val u3 = Vec<U8, 32>.loadLe(b, o + 96u64)
+        if (hi7w((u0 | u1) | (u2 | u3))) { break }
+        o = o + 128u64
+      }
+    }
+  }
+  for (k in 0u64 until 2u64) {
+    if (o >= n) { break }
+    val r = n - o
+    val x = if (r >= 32u64) { Vec<U8, 32>.loadLe(b, o) } else { Vec<U8, 32>.loadPartial(b, o, r) }
+    if (hi7w(x)) {
+      errAcc = errAcc | klCheck32(x, previous)
+      incomplete = klUnfinished32(x)
+    } else {
+      errAcc = errAcc | incomplete
+      incomplete = z
+    }
+    previous = x
+    o = o + (if (r >= 32u64) { 32u64 } else { r })
+  }
+  if (anyNonZero(errAcc | incomplete)) { return utf8ValidateFrom(b, 0u64) }
+  n
+}

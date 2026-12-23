@@ -986,15 +986,43 @@ private fun addDigit(h: P3Secret, i: U64, e: Secret<U64>): P3Secret {
   val mag = select(neg, 0u64 -% e, e)
   val one: Array<Secret<U64>, 5> = [1u64, 0u64, 0u64, 0u64, 0u64]
   val zero: Array<Secret<U64>, 5> = [0u64, 0u64, 0u64, 0u64, 0u64]
+  // every entry is read, whatever the digit; written out, because the loop over j = 1..8
+  // keeps the table index and three selects per round in memory
   var ypx = one                                  // the identity: (1, 1, 0)
   var ymx = one
   var xy2d = zero
-  for (j in 1u64 until 9u64) {
-    val c = mag == j
-    ypx = feSelectSecret(c, entry(i, j, 0u64), ypx)
-    ymx = feSelectSecret(c, entry(i, j, 1u64), ymx)
-    xy2d = feSelectSecret(c, entry(i, j, 2u64), xy2d)
-  }
+  val c1 = mag == 1u64
+  ypx = feSelectSecret(c1, entry(i, 1u64, 0u64), ypx)
+  ymx = feSelectSecret(c1, entry(i, 1u64, 1u64), ymx)
+  xy2d = feSelectSecret(c1, entry(i, 1u64, 2u64), xy2d)
+  val c2 = mag == 2u64
+  ypx = feSelectSecret(c2, entry(i, 2u64, 0u64), ypx)
+  ymx = feSelectSecret(c2, entry(i, 2u64, 1u64), ymx)
+  xy2d = feSelectSecret(c2, entry(i, 2u64, 2u64), xy2d)
+  val c3 = mag == 3u64
+  ypx = feSelectSecret(c3, entry(i, 3u64, 0u64), ypx)
+  ymx = feSelectSecret(c3, entry(i, 3u64, 1u64), ymx)
+  xy2d = feSelectSecret(c3, entry(i, 3u64, 2u64), xy2d)
+  val c4 = mag == 4u64
+  ypx = feSelectSecret(c4, entry(i, 4u64, 0u64), ypx)
+  ymx = feSelectSecret(c4, entry(i, 4u64, 1u64), ymx)
+  xy2d = feSelectSecret(c4, entry(i, 4u64, 2u64), xy2d)
+  val c5 = mag == 5u64
+  ypx = feSelectSecret(c5, entry(i, 5u64, 0u64), ypx)
+  ymx = feSelectSecret(c5, entry(i, 5u64, 1u64), ymx)
+  xy2d = feSelectSecret(c5, entry(i, 5u64, 2u64), xy2d)
+  val c6 = mag == 6u64
+  ypx = feSelectSecret(c6, entry(i, 6u64, 0u64), ypx)
+  ymx = feSelectSecret(c6, entry(i, 6u64, 1u64), ymx)
+  xy2d = feSelectSecret(c6, entry(i, 6u64, 2u64), xy2d)
+  val c7 = mag == 7u64
+  ypx = feSelectSecret(c7, entry(i, 7u64, 0u64), ypx)
+  ymx = feSelectSecret(c7, entry(i, 7u64, 1u64), ymx)
+  xy2d = feSelectSecret(c7, entry(i, 7u64, 2u64), xy2d)
+  val c8 = mag == 8u64
+  ypx = feSelectSecret(c8, entry(i, 8u64, 0u64), ypx)
+  ymx = feSelectSecret(c8, entry(i, 8u64, 1u64), ymx)
+  xy2d = feSelectSecret(c8, entry(i, 8u64, 2u64), xy2d)
   val p = feSelectSecret(neg, ymx, ypx)          // -(x, y) = (-x, y): y + x and y - x swap
   val m = feSelectSecret(neg, ypx, ymx)
   val t = feSelectSecret(neg, feSubSecret(zero, xy2d), xy2d)
@@ -1045,7 +1073,12 @@ fun x25519Base(out: &mut Array<U8, 32>, k: &Array<Secret<U8>, 32>) {
   c[0] = c[0] & 248u8
   c[31] = (c[31] & 127u8) | 64u8
   val p = edMulBase([c.loadLe64(0u64), c.loadLe64(8u64), c.loadLe64(16u64), c.loadLe64(24u64)])
-  val u = feMulSecret(feAddSecret(p.z, p.y), feInvertSecret(feSubSecret(p.z, p.y)))
+  var zb: Array<Secret<U8>, 32> = [0; 32]
+  feToBytesSecret(zb, feSubSecret(p.z, p.y))
+  val i = feInvert([zb.loadLe64(0u64), zb.loadLe64(8u64), zb.loadLe64(16u64), zb.loadLe64(24u64)])
+  val inv: Array<Secret<U64>, 5> = [i[0] & MASK51, ((i[0] >> 51) | (i[1] << 13)) & MASK51,
+    ((i[1] >> 38) | (i[2] << 26)) & MASK51, ((i[2] >> 25) | (i[3] << 39)) & MASK51, i[3] >> 12]
+  val u = feMulSecret(feAddSecret(p.z, p.y), inv)
   var ub: Array<Secret<U8>, 32> = [0; 32]
   feToBytesSecret(ub, u)
   for (i in 0u64 until 32u64) { out[i] = declassify(ub[i]) }

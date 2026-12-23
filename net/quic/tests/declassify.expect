@@ -1,7 +1,4 @@
-chacha20poly1305.clvr put4 4
-chacha20poly1305.clvr put4b 4
-chacha20poly1305.clvr chacha9p 8
-chacha20poly1305.clvr chacha9o 8
+chacha20poly1305.clvr xor576 1
 chacha20poly1305.clvr xorPart 2
 chacha20poly1305.clvr aeadSeal 2
 chacha20poly1305.clvr aeadOpen 1

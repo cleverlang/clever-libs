@@ -73,13 +73,18 @@ one not after a high one, is `SURROGATE` at its index.
 
 ## 3. Algorithms
 
-All vector code uses `Vec<U8, 16>` (and its `U16`/`U32` reinterpretations) and only
-primitives that the direct Wasm backend keeps as `simd128` (`lookup16`, `shuffle`,
-`shuffle2`, shifts, and/or/xor, add/sub, `eq`/`lt`, saturating add/sub, `anyNonZero` /
-`allNonZero`, reinterpretation), so one source gives NEON in C, SIMD128 by the LLVM Wasm
-route and SIMD128 by `clever wasm --direct`. Bit masks of lanes are packed by an and with
-lane weights and a multiply per 64-bit half (`mask16`).
+Most vector code uses 16-byte vectors and only primitives that the direct Wasm backend keeps
+as `simd128`, so one source gives NEON in C and SIMD128 by both Wasm routes. Two targets
+replace some files: `targets/x86` has 32-byte vectors for validation, lengths and Base64, and
+`targets/wasm` keeps Base64 kernels of 16-byte shuffles. `tools/target_src.sh T` makes the
+source tree of a target; `tools/build_c.sh` puts the two C versions into one file, the AVX2 one
+under `__AVX2__`. Bit masks of lanes are packed by an and with lane weights and a multiply per
+64-bit half (`mask16`), on x86-64 by `PMOVMSKB`.
 
+- **Lengths** (`src/length.clvr`): lanes counted in four independent accumulators; the last
+  vector ends at the end of the input and counts only its new lanes.
+- **UTF-16 / UTF-32 validation** (`src/validate16.clvr`): errors are accumulated over runs of
+  512 units; the scalar code finds the position from the start of a run that has one.
 - **UTF-8 validation**: Keiser & Lemire, *Validating UTF-8 in less than one instruction
   per byte* (2021): per 16 bytes three `lookup16` of nibbles of the previous and current
   byte give the 2-byte errors; a saturating compare of the bytes two and three back marks
@@ -103,25 +108,19 @@ lane weights and a multiply per 64-bit half (`mask16`).
   `tools/gen_tables.py`) per half; each half is a 16-byte store at the running offset. A
   window that fails goes through the scalar decoder one character, which reports the error
   if there is one. Latin-1 takes windows of ASCII and C2/C3 pairs.
-- **UTF-16 → UTF-8** (and UTF-32 → UTF-8 after narrowing 16 code points below 0x10000 to
-  16-bit units): 16 units a step. ASCII: narrow by a shuffle (32 a step when the next 16
-  are ASCII). `<= 0x7FF`: branchless 16-unit 2-byte packing (`twoByte16`). Remaining BMP
-  without surrogates: all-3-byte fast path (`bmpAll3`, 48 bytes per 16 units), else 4-byte
-  slots compacted (`bmpTo8Len`). Surrogate pairs in UTF-16 run in an out-of-line SIMD loop
-  (`utf16SurRun`, with a fast path for supplementary+ASCII blocks); supplementary code
-  points in UTF-32 are encoded in 4-lane SIMD blocks (`utf32Slots`). Unpaired surrogates
-  and invalid code points fall through to the scalar code.
+- **UTF-16 → UTF-8 and UTF-32 → UTF-8** (`src/encode.clvr`): ASCII is narrowed 32 (16) units a
+  step. `<= 0x7FF`: branchless 16-unit packing (`twoByte16`). All-3-byte blocks: `bmpAll3`.
+  Otherwise each character is a slot of four bytes, last byte first, and one row of `UTF8_PACK`
+  picked by its lengths packs four slots. A surrogate is a slot of two bytes. A loop is left only
+  after four blocks that do not need it, by arithmetic on the last blocks' sizes: a branch
+  on each block cannot be predicted in Latin text. Errors go to the scalar code.
 - **Latin-1 → UTF-8**: 16 bytes a step; ASCII copied (64 a step), else 2-byte slots
   compacted.
 - **UTF-8 → Latin-1**: see above (windows of ASCII and C2/C3 pairs).
-- **Base64 encode**: 48 input bytes → 64 characters a step using pure-128-bit `shuffle2`
-  deinterleave-3, Muła's `lookup16` offset table (5-op lane mapping with hoisted tables),
-  and `zip` interleave-4, then 12 → 16. URL-safe differs only in two table entries.
-- **Base64 decode**: 64 characters → 48 bytes a step using `uzp` deinterleave-4, Muła's
-  nibble classification (`lookup16` + hoisted tables) with error accumulation across blocks
-  (checked once after the loop), 4 × 6-bit packing, and pure-128-bit `shuffle2`
-  interleave-3, then 16 → 12. The last group (with `=`) and short inputs go through the
-  scalar decoder.
+- **Base64** (`src/b64block.clvr`): 48 bytes ↔ 64 characters a step by `deinterleave` and
+  `interleave`, with lookups over the 64-byte alphabet (NEON) or Muła's offset and nibble-class
+  tables (AVX2, Wasm). Decoding accumulates errors over the blocks and checks them once after
+  the loop. The last group (with `=`) and short inputs go through the scalar decoder.
 
 The scalar code is the reference: every vector path is a fast path for inputs on which it
 computes what the scalar code computes, and hands over to it otherwise.

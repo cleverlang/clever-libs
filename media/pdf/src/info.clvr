@@ -453,7 +453,7 @@ fun attachList(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, pages: &Buf<U64>): Buf<U
           val ve = skipValue(d, vs, ae0)
           if (ve == NONE) { break }
           val (fs, fe) = resolve(d, ot, dt, 1u64, vs, ve)
-          if (fs != NONE && valKind(d, fs, fe) == K_DOPEN) { r.push(fs); r.push(fe); r.push(ks); r.push(ke); r.push(NONE); r.push(1u64) }
+          if (fs != NONE && isDict(d, fs, fe)) { r.push(fs); r.push(fe); r.push(ks); r.push(ke); r.push(NONE); r.push(1u64) }
           p = ve
         }
       }
@@ -495,7 +495,7 @@ fun attachList(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, pages: &Buf<U64>): Buf<U
           if (valIsName(d, ss, se, b"FileAttachment")) {
             val (f0, f1) = dictGet(d, as1, ae1, b"FS")
             val (fs, fe) = resolve(d, ot, dt, k, f0, f1)
-            if (fs != NONE && valKind(d, fs, fe) == K_DOPEN) { r.push(fs); r.push(fe); r.push(NONE); r.push(NONE); r.push(i); r.push(k) }
+            if (fs != NONE && isDict(d, fs, fe)) { r.push(fs); r.push(fe); r.push(NONE); r.push(NONE); r.push(i); r.push(k) }
           }
         }
         p = e

@@ -1,0 +1,6 @@
+package auth
+
+// Test-only entry: p256Verify on a chosen digest (the public API always hashes its message).
+@noabort(strict)
+export fun auth_test_p256_verify(pub: &Array<U8, 65>, e: &Array<U8, 32>, r: &Array<U8, 32>, s: &Array<U8, 32>): Bool =
+  p256Verify(pub, e, r, s)

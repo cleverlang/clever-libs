@@ -138,6 +138,25 @@ fun wireValidate(b: &Bytes, depth: U64): U64 {
   p
 }
 
+// ---- the fields that share an arm ------------------------------------------------------------
+
+// A message's table (schemas.clvr) has a word for each one-byte tag: the field's place in the
+// record, and what it is; 0 for a tag with an arm of its own.
+const F_VAR: U64 = 0x1_0000u64    // a varint
+const F_LEN: U64 = 0x2_0000u64    // a string or bytes
+const F_UTF8: U64 = 0x4_0000u64   // a string
+const F_32: U64 = 0x8_0000u64     // 32 bits
+const F_ZIGZAG: U64 = 0x10_0000u64
+const F_BOOL: U64 = 0x20_0000u64
+
+// The word of a varint `n` of a field with table word `f`, without a branch.
+inline fun flatVal(n: U64, f: U64): U64 {
+  val mask = 0xFFFF_FFFF_FFFF_FFFFu64 >> ((f >> 14) & 32u64)
+  val z = (f >> 20) & 1u64
+  val x = (((n & mask) >> z) ^ (0u64 -% (n & z))) & mask
+  if ((f & F_BOOL) != 0u64 && x != 0u64) { 1u64 } else { x }
+}
+
 // ---- the arena: records and arrays (docs/DESIGN.md §4) --------------------------------------
 
 // A repeated field is two words of its record: count | capacity << 32, and the arena index of
@@ -292,10 +311,47 @@ fun varintBlocks(b: &Bytes, a: &mut Slice<U64>, base: U64, c: U64, p: U64, end: 
   (i, s)
 }
 
+// The same for a run of at most 64 bytes, 64 readable at `p`; `m` the bytes that end a varint,
+// the last one of the run among them.
+fun packShort(b: &Bytes, a: &mut Slice<U64>, h: U64, p: U64, n: U64, m0: U64, top: U64): U64 {
+  val c = ones(m0) & 127u64
+  val t = arrRoom(a, h, c, top, p)
+  if (isError(t)) { return t }
+  if (a.len > MAX_LEN || a.len < 2u64 || h > a.len - 2u64) { return err(E_ARENA, p) }
+  val have = a[h] & 0xFFFF_FFFFu64
+  val d = a[h + 1u64]
+  if (d > a.len || have > a.len - d || c > a.len - d - have) { return err(E_ARENA, p) }
+  if (b.len > MAX_LEN || b.len < 64u64 || p > b.len - 64u64 || c > 64u64) { return err(E_TRUNCATED, p) }
+  val base = d + have
+  if (c == n) {
+    for (j in 0u64 until c) { a[base + j] = elem((b[p + j] & 127u8).toU64(), MODE) }
+  } else {
+    var m = m0
+    var s = p
+    for (j in 0u64 until c) {
+      val e = p + (ctz(m).toU64() & 63u64)
+      m = m & (m -% 1u64)
+      val l = (e +% 1u64) -% s
+      if (l <= 8u64) { a[base + j] = elem(varEndingAt(b, e, l), MODE) }
+      else {
+        if (l > 10u64) { return err(E_VARINT, s) }
+        a[base + j] = elem(varVal10(ld64(b, s), ld64(b, s +% 8u64)), MODE)
+      }
+      s = e + 1u64
+    }
+  }
+  a[h] = a[h] +% c
+  t
+}
+
 // Appends the varints of b[p .. p + n) to the array at `h`.
 fun packVarints(b: &Bytes, a: &mut Slice<U64>, h: U64, p: U64, n: U64, top: U64): U64 {
   if (n == 0u64) { return top }
   if (b.len > MAX_LEN || p > b.len || n > b.len - p) { return err(E_TRUNCATED, p) }
+  if (n <= 64u64 && b.len >= 64u64 && p <= b.len - 64u64) {
+    val m = ends64(b, p) & (0xFFFF_FFFF_FFFF_FFFFu64 >> ((64u64 -% n) & 63u64))
+    if (((m >> ((n -% 1u64) & 63u64)) & 1u64) != 0u64) { return packShort(b, a, h, p, n, m, top) }
+  }
   val end = p + n
   val c = countVarints(b, p, n)
   if (c > n) { return err(E_TRUNCATED, p) }
@@ -438,8 +494,25 @@ fun putVar(dst: &mut Bytes, o: U64, v: U64): U64 {
 }
 
 fun putTagVar(dst: &mut Bytes, o: U64, tagw: U64, tl: U64, v: U64): U64 {
+  if (v < 128u64 && tl <= 5u64 && o <= dst.len && dst.len <= MAX_LEN && o >= SLACK) {
+    dst.storeLe64(o - 8u64, (v << 56) | (tagw << ((56u64 -% (tl << 3)) & 63u64)))
+    return o - (tl + 1u64)
+  }
   val q = putVar(dst, o, v)
   putTag(dst, q, tagw, tl)
+}
+
+// The field, or nothing when `v` is 0: whether a field is there is what a branch predictor
+// cannot know, so the bytes are written in any case and only `o` depends on it.
+fun putOptVar(dst: &mut Bytes, o: U64, tagw: U64, tl: U64, v: U64): U64 {
+  if (v < (1u64 << 42) && tl <= 2u64 && o <= dst.len && dst.len <= MAX_LEN && o >= SLACK) {
+    val n = varSize(v)
+    val l = (n +% tl) & 15u64
+    dst.storeLe64(o - 8u64, ((varLo(v, n) << ((tl << 3) & 63u64)) | tagw) << ((64u64 -% (l << 3)) & 63u64))
+    return o - (if (v == 0u64) { 0u64 } else { l })
+  }
+  if (v == 0u64) { return o }
+  putTagVar(dst, o, tagw, tl, v)
 }
 
 fun put64(dst: &mut Bytes, o: U64, v: U64): U64 {

@@ -108,7 +108,7 @@ fun decodeLayout(info: &Array<U64, 96>, L: &mut Array<U64, 32>): U64 {
 law layout_sizes_fit(mcuw: U64, mcuh: U64, h: U64, v: U64): !(mcuw <= 8188u64 && mcuh <= 8188u64 && h <= 4u64 && v <= 4u64) ||
     ((8u64 * v + 2u64) * (mcuw * h * 8u64 + 48u64) < 0x1000000u64 && mcuw * 4u64 * 8u64 + 64u64 < 0x100000u64 &&
      (mcuw * h) * (mcuh * v) * 128u64 < 0x2000000000u64 &&
-     38656u64 + 3u64 * 0x1000000u64 + 3u64 * 0x100000u64 + 3u64 * 0x2000000000u64 < 0x10000000000u64)
+     71424u64 + 3u64 * 0x1000000u64 + 3u64 * 0x100000u64 + 3u64 * 0x2000000000u64 < 0x10000000000u64)
   proof by bv
 
 inline fun bytesPerPixel(fmt: U64): U64 = if (fmt == FMT_RGB) { 3u64 } else if (fmt == FMT_RGBA) { 4u64 } else { 1u64 }
@@ -136,7 +136,6 @@ fun latchQuant(ws: &mut Bytes, info: &mut Array<U64, 96>, c: U64): U64 {
   if (((info[I_QDEF] >> tq) & 1u64) == 0u64) { return ERR_NO_TABLE }
   for (k in 0u64 until 64u64) {
     val q = ws.loadLe16(W_QT + (tq << 7) + ((k & 63u64) << 1))
-    ws.storeLe16(W_QZ + ((c & 3u64) << 7) + ((k & 63u64) << 1), q)
     ws.storeLe16(W_QN + ((c & 3u64) << 7) + ((zigzag(k) & 63u64) << 1), q)
   }
   info[I_LATCHED] = info[I_LATCHED] | (1u64 << (c & 3u64))
@@ -282,6 +281,14 @@ fun decodeStrip(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes, info: &mut Array<U
   if (sr != 0u64) { return sr }
   var bd = [0u64; 64]
   val nblk = stripBlocks(info, L, fmt, bd)
+  for (t in 0u64 until 4u64) {
+    for (i in 0u64 until info[I_NS]) {
+      if (i < 3u64 && scomp(info, i, 2u64) == t) {
+        buildPairs(ws, htIndex(1u64, t))
+        break
+      }
+    }
+  }
   var strides = [0u64; 4]
   strides[0] = L[L_STRIDE]
   strides[1] = L[L_STRIDE + 1u64]

@@ -49,8 +49,18 @@ fun utf8Ok(b: &Bytes, off: U64, n: U64): Bool {
   !anyNonZero(bad)
 }
 
-// The same, with the common case (at most 8 bytes, all ASCII) in line.
+// The same, with the common cases in line: ASCII of less than 64 bytes, with 64 to read there
+// (one test for every length: a branch on the length would be a guess), or of at most 8.
 inline fun shortBits(w: U64, n: U64): U64 = (w << ((64u64 -% (n << 3)) & 63u64)) & CONT8
+inline fun iota64(): Vec<U8, 64> = Vec<U8, 64>(
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+  16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+  32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+  48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63)
+inline fun ascii64(b: &Bytes, off: U64, n: U64): Bool =
+  n < 64u64 && b.len >= 64u64 && off <= b.len - 64u64
+    && !anyNonZero(Vec<U8, 64>.loadLe(b, off) & iota64().lt(Vec<U8, 64>.splat(n.truncU8())) & Vec<U8, 64>.splat(128))
 inline fun strOk(b: &Bytes, off: U64, n: U64): Bool =
-  if (n <= 8u64 && shortBits(ld64(b, off), n) == 0u64) { true }
+  if (ascii64(b, off, n)) { true }
+  else if (n <= 8u64 && shortBits(ld64(b, off), n) == 0u64) { true }
   else { utf8Ok(b, off, n) }

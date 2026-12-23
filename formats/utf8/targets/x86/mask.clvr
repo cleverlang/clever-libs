@@ -1,0 +1,6 @@
+package utf8
+
+// Lanes 0..7 / 8..15 of a mask (each lane 0 or 0xFF) as 8 bits: PMOVMSKB on x86-64.
+
+inline fun maskLo(m: Vec<U8, 16>): U64 = laneMask(m) & 255u64
+inline fun maskHi(m: Vec<U8, 16>): U64 = laneMask(m) >> 8

@@ -84,6 +84,7 @@ grep '^jcheck' "$OUT/jcheck_asan.log" | grep -qv ' 0 FAILED' && { cat "$OUT/jche
 echo "   the same under ASan/UBSan"
 
 step "encoding against libjpeg-turbo"
+clang -O2 tests/c/quantcheck.c -o "$OUT/quantcheck" && "$OUT/quantcheck" || fail "quantizer reciprocals"
 clang -O2 -w tests/c/enccheck.c "$OUT/jpeg.c" "${CC_J[@]}" -o "$OUT/enccheck"
 if [[ $full == 1 ]]; then tools/heavy.sh "$OUT/enccheck" --full | tail -1; else "$OUT/enccheck" | tail -1; fi
 clang "${ASAN[@]}" tests/c/enccheck.c "$OUT/jpeg.c" "${CC_J[@]}" -o "$OUT/enccheck_asan"

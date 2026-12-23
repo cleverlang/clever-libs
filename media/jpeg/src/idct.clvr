@@ -13,17 +13,14 @@ package jpeg
 // result exactly; elsewhere it is still a fixed function of the block, the same in every
 // build.
 //
-// A block is 64 16-bit words in row-major order, already dequantized (wrapping, 16 bits).
+// A block is 64 16-bit words in row-major order; each is multiplied by its quantizer
+// (wrapping, 16 bits) as it is loaded.
 // Each pass runs its 8 one-dimensional transforms in the lanes of 16-bit vectors (the
 // products in two 32-bit halves); the block is transposed between the passes, and the
 // samples are transposed as bytes on the way out.
 //
-// Signed products without sign extension. The products are of signed 16-bit lanes by
-// constants, and the only widening multiply of vectors is unsigned (UMULL). With
-// x' = x ^ 0x8000 = x + 32768 as an unsigned word, c x = c x' - 32768 c modulo 2^32 (law
-// bias_product), so a sum of products is the sum of the unsigned products of the biased
-// inputs plus one constant, which starts the accumulator (UMLAL/UMLSL add into it). Each
-// input costs one EOR instead of a sign extension, and each product is one instruction.
+// The products are signed widening ones (mulWideS: SMULL/SMLAL). The constants and laws of
+// the equivalent form with unsigned products of biased words (bias_*) are kept below.
 //
 // Three variants compute the same function: idctFull; idctSparse, for a block whose
 // nonzero coefficients are all in its top-left 4x4 (pass 1 then has four nonzero columns
@@ -44,9 +41,14 @@ const C_1_501_M_0_899: U16 = 4926u16
 const C_0_899: U16 = 7373u16            // subtracted
 const C_2_562: U16 = 20995u16           // subtracted
 const C_ONE: U16 = 8192u16              // 2^13
+// the sparse form's sums (laws sparse_constants_*)
+const P_O0_1: U16 = 2260u16
+const P_O1_3: U16 = 11362u16
+const P_O2_3: U16 = 2259u16
+const P_O3_1: U16 = 11363u16
 
-// -32768 times the sum of the signed constants of each accumulator (script in
-// docs/DESIGN.md; the laws below check them against the signed form).
+// The biased form's constants, used by the laws only: -32768 times the sum of the signed
+// constants of each accumulator.
 const K_E2: U32 = 0x0C3F8000u32
 const K_E3: U32 = 0xE2700000u32
 const K_E0: U32 = 0xF0000000u32
@@ -63,53 +65,51 @@ const S_O2: U32 = 0xF1990000u32
 const S_O3: U32 = 0xD6FE0000u32
 
 inline fun k(c: U32): Vec<U32, 4> = Vec<U32, 4>.splat(c)
-inline fun bias(v: Vec<U16, 8>): Vec<U16, 8> = v ^ Vec<U16, 8>.splat(0x8000u16)
 
-// The unsigned products of the low (or high) four lanes of a by c.
+// The signed products of the low (or high) four lanes of a by the constant c.
 inline fun pw(a: Vec<U16, 8>, c: U16, hi: Bool): Vec<U32, 4> =
-  if (hi) { mulWideHi(a, Vec<U16, 8>.splat(c)) } else { mulWideLo(a, Vec<U16, 8>.splat(c)) }
+  if (hi) { mulWideSHi(a, Vec<U16, 8>.splat(c)) } else { mulWideSLo(a, Vec<U16, 8>.splat(c)) }
 
-// One-dimensional transform of the low or high four lanes. b1..b7 are the biased inputs 1,
-// 2, 3, 5, 6, 7; bs, bd, bz3, bz4 the biased 16-bit sums input 0 + 4, 0 - 4, 7 + 3, 5 + 1.
-// The eight outputs plus `round`.
-inline fun idctHalf(b1: Vec<U16, 8>, b2: Vec<U16, 8>, b3: Vec<U16, 8>, b5: Vec<U16, 8>, b6: Vec<U16, 8>, b7: Vec<U16, 8>,
-    bs: Vec<U16, 8>, bd: Vec<U16, 8>, bz3: Vec<U16, 8>, bz4: Vec<U16, 8>, hi: Bool, round: U32)
+// One-dimensional transform of the low or high four lanes. r1, r2, r3, r5, r6, r7 are the
+// inputs; s, d, z3v, z4v the 16-bit sums input 0 + 4, 0 - 4, 7 + 3, 5 + 1. The eight
+// outputs plus `round`.
+inline fun idctHalf(r1: Vec<U16, 8>, r2: Vec<U16, 8>, r3: Vec<U16, 8>, r5: Vec<U16, 8>, r6: Vec<U16, 8>, r7: Vec<U16, 8>,
+    s: Vec<U16, 8>, d: Vec<U16, 8>, z3v: Vec<U16, 8>, z4v: Vec<U16, 8>, hi: Bool, round: U32)
     : (Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>) {
   // even part
-  val e2 = k(K_E2) +% pw(b2, C_0_541, hi) -% pw(b6, C_1_847_M_0_541, hi)
-  val e3 = k(K_E3) +% pw(b2, C_0_541_P_0_765, hi) +% pw(b6, C_0_541, hi)
-  val e0 = k(K_E0 +% round) +% pw(bs, C_ONE, hi)
-  val e1 = k(K_E0 +% round) +% pw(bd, C_ONE, hi)
+  val e2 = pw(r2, C_0_541, hi) -% pw(r6, C_1_847_M_0_541, hi)
+  val e3 = pw(r2, C_0_541_P_0_765, hi) +% pw(r6, C_0_541, hi)
+  val e0 = k(round) +% pw(s, C_ONE, hi)
+  val e1 = k(round) +% pw(d, C_ONE, hi)
   val t10 = e0 +% e3
   val t13 = e0 -% e3
   val t11 = e1 +% e2
   val t12 = e1 -% e2
   // odd part
-  val z3 = pw(bz4, C_1_175, hi) -% pw(bz3, C_1_961_M_1_175, hi)
-  val z4 = pw(bz3, C_1_175, hi) +% pw(bz4, C_1_175_M_0_390, hi)
-  val o0 = k(K_O0) +% z3 -% pw(b7, C_0_899_M_0_298, hi) -% pw(b1, C_0_899, hi)
-  val o1 = k(K_O1) +% z4 -% pw(b5, C_2_562_M_2_053, hi) -% pw(b3, C_2_562, hi)
-  val o2 = k(K_O2) +% z3 +% pw(b3, C_3_072_M_2_562, hi) -% pw(b5, C_2_562, hi)
-  val o3 = k(K_O3) +% z4 +% pw(b1, C_1_501_M_0_899, hi) -% pw(b7, C_0_899, hi)
+  val z3 = pw(z4v, C_1_175, hi) -% pw(z3v, C_1_961_M_1_175, hi)
+  val z4 = pw(z3v, C_1_175, hi) +% pw(z4v, C_1_175_M_0_390, hi)
+  val o0 = z3 -% pw(r7, C_0_899_M_0_298, hi) -% pw(r1, C_0_899, hi)
+  val o1 = z4 -% pw(r5, C_2_562_M_2_053, hi) -% pw(r3, C_2_562, hi)
+  val o2 = z3 +% pw(r3, C_3_072_M_2_562, hi) -% pw(r5, C_2_562, hi)
+  val o3 = z4 +% pw(r1, C_1_501_M_0_899, hi) -% pw(r7, C_0_899, hi)
   (t10 +% o3, t11 +% o2, t12 +% o1, t13 +% o0, t13 -% o0, t12 -% o1, t11 -% o2, t10 -% o3)
 }
 
-// The same when inputs 4..7 are zero: b0..b3 are the biased inputs 0..3.
-inline fun idctHalfSparse(b0: Vec<U16, 8>, b1: Vec<U16, 8>, b2: Vec<U16, 8>, b3: Vec<U16, 8>, hi: Bool, round: U32)
+// The same when inputs 4..7 are zero: each odd output is then two products, their
+// constants the sums of the full form's (laws sparse_constants_*).
+inline fun idctHalfSparse(r0: Vec<U16, 8>, r1: Vec<U16, 8>, r2: Vec<U16, 8>, r3: Vec<U16, 8>, hi: Bool, round: U32)
     : (Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>) {
-  val e2 = k(S_E2) +% pw(b2, C_0_541, hi)
-  val e3 = k(S_E3) +% pw(b2, C_0_541_P_0_765, hi)
-  val e0 = k(K_E0 +% round) +% pw(b0, C_ONE, hi)
+  val e2 = pw(r2, C_0_541, hi)
+  val e3 = pw(r2, C_0_541_P_0_765, hi)
+  val e0 = k(round) +% pw(r0, C_ONE, hi)
   val t10 = e0 +% e3
   val t13 = e0 -% e3
   val t11 = e0 +% e2
   val t12 = e0 -% e2
-  val z3 = pw(b1, C_1_175, hi) -% pw(b3, C_1_961_M_1_175, hi)
-  val z4 = pw(b3, C_1_175, hi) +% pw(b1, C_1_175_M_0_390, hi)
-  val o0 = k(S_O0) +% z3 -% pw(b1, C_0_899, hi)
-  val o1 = k(S_O1) +% z4 -% pw(b3, C_2_562, hi)
-  val o2 = k(S_O2) +% z3 +% pw(b3, C_3_072_M_2_562, hi)
-  val o3 = k(S_O3) +% z4 +% pw(b1, C_1_501_M_0_899, hi)
+  val o0 = pw(r1, P_O0_1, hi) -% pw(r3, C_1_961_M_1_175, hi)
+  val o1 = pw(r1, C_1_175_M_0_390, hi) -% pw(r3, P_O1_3, hi)
+  val o2 = pw(r1, C_1_175, hi) -% pw(r3, P_O2_3, hi)
+  val o3 = pw(r1, P_O3_1, hi) +% pw(r3, C_1_175, hi)
   (t10 +% o3, t11 +% o2, t12 +% o1, t13 +% o0, t13 -% o0, t12 -% o1, t11 -% o2, t10 -% o3)
 }
 
@@ -204,70 +204,61 @@ inline fun storeBlock(out: &mut Bytes, off: U64, stride: U64, c0: Vec<U16, 8>, c
   out.storeLe64(off + 7u64 * stride, r67.lane(1))
 }
 
-// The IDCT of blk to the 8x8 samples at out[off + r * stride + c].
-fun idctFull(out: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>) {
-  val r0 = Vec<U16, 8>.load(blk, 0u64)
-  val r1 = Vec<U16, 8>.load(blk, 8u64)
-  val r2 = Vec<U16, 8>.load(blk, 16u64)
-  val r3 = Vec<U16, 8>.load(blk, 24u64)
-  val r4 = Vec<U16, 8>.load(blk, 32u64)
-  val r5 = Vec<U16, 8>.load(blk, 40u64)
-  val r6 = Vec<U16, 8>.load(blk, 48u64)
-  val r7 = Vec<U16, 8>.load(blk, 56u64)
+// The IDCT of the block whose dequantized rows are r0..r7 to the 8x8 samples at
+// out[off + r * stride + c].
+inline fun idctRows(out: &mut Bytes, off: U64, stride: U64, r0: Vec<U16, 8>, r1: Vec<U16, 8>, r2: Vec<U16, 8>, r3: Vec<U16, 8>,
+    r4: Vec<U16, 8>, r5: Vec<U16, 8>, r6: Vec<U16, 8>, r7: Vec<U16, 8>) {
   // pass 1: lanes are columns
-  val b1 = bias(r1)
-  val b2 = bias(r2)
-  val b3 = bias(r3)
-  val b5 = bias(r5)
-  val b6 = bias(r6)
-  val b7 = bias(r7)
-  val bs = bias(r0 +% r4)
-  val bd = bias(r0 -% r4)
-  val bz3 = bias(r7 +% r3)
-  val bz4 = bias(r5 +% r1)
-  val (l0, l1, l2, l3, l4, l5, l6, l7) = idctHalf(b1, b2, b3, b5, b6, b7, bs, bd, bz3, bz4, false, 1024u32)
-  val (h0, h1, h2, h3, h4, h5, h6, h7) = idctHalf(b1, b2, b3, b5, b6, b7, bs, bd, bz3, bz4, true, 1024u32)
+  val bs = r0 +% r4
+  val bd = r0 -% r4
+  val bz3 = r7 +% r3
+  val bz4 = r5 +% r1
+  val (l0, l1, l2, l3, l4, l5, l6, l7) = idctHalf(r1, r2, r3, r5, r6, r7, bs, bd, bz3, bz4, false, 1024u32)
+  val (h0, h1, h2, h3, h4, h5, h6, h7) = idctHalf(r1, r2, r3, r5, r6, r7, bs, bd, bz3, bz4, true, 1024u32)
   val (c0, c1, c2, c3, c4, c5, c6, c7) =
     transpose8(descale1(l0, h0), descale1(l1, h1), descale1(l2, h2), descale1(l3, h3), descale1(l4, h4),
                descale1(l5, h5), descale1(l6, h6), descale1(l7, h7))
   // pass 2: lanes are rows
-  val d1 = bias(c1)
-  val d2 = bias(c2)
-  val d3 = bias(c3)
-  val d5 = bias(c5)
-  val d6 = bias(c6)
-  val d7 = bias(c7)
-  val ds = bias(c0 +% c4)
-  val dd = bias(c0 -% c4)
-  val dz3 = bias(c7 +% c3)
-  val dz4 = bias(c5 +% c1)
-  val (m0, m1, m2, m3, m4, m5, m6, m7) = idctHalf(d1, d2, d3, d5, d6, d7, ds, dd, dz3, dz4, false, 0u32)
-  val (n0, n1, n2, n3, n4, n5, n6, n7) = idctHalf(d1, d2, d3, d5, d6, d7, ds, dd, dz3, dz4, true, 0u32)
+  val ds = c0 +% c4
+  val dd = c0 -% c4
+  val dz3 = c7 +% c3
+  val dz4 = c5 +% c1
+  val (m0, m1, m2, m3, m4, m5, m6, m7) = idctHalf(c1, c2, c3, c5, c6, c7, ds, dd, dz3, dz4, false, 0u32)
+  val (n0, n1, n2, n3, n4, n5, n6, n7) = idctHalf(c1, c2, c3, c5, c6, c7, ds, dd, dz3, dz4, true, 0u32)
   storeBlock(out, off, stride, descale2(m0, n0), descale2(m1, n1), descale2(m2, n2), descale2(m3, n3), descale2(m4, n4),
              descale2(m5, n5), descale2(m6, n6), descale2(m7, n7))
 }
 
 // The same for a block whose nonzero coefficients are all in rows 0..3 and columns 0..3.
-fun idctSparse(out: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>) {
-  val b0 = bias(Vec<U16, 8>.load(blk, 0u64))
-  val b1 = bias(Vec<U16, 8>.load(blk, 8u64))
-  val b2 = bias(Vec<U16, 8>.load(blk, 16u64))
-  val b3 = bias(Vec<U16, 8>.load(blk, 24u64))
+inline fun idctRowsSparse(out: &mut Bytes, off: U64, stride: U64, r0: Vec<U16, 8>, r1: Vec<U16, 8>, r2: Vec<U16, 8>, r3: Vec<U16, 8>) {
   // pass 1: columns 4..7 are zero and stay zero
-  val (l0, l1, l2, l3, l4, l5, l6, l7) = idctHalfSparse(b0, b1, b2, b3, false, 1024u32)
+  val (l0, l1, l2, l3, l4, l5, l6, l7) = idctHalfSparse(r0, r1, r2, r3, false, 1024u32)
   val z = Vec<U32, 4>.splat(0u32)
   val (c0, c1, c2, c3) =
     transpose84(descale1(l0, z), descale1(l1, z), descale1(l2, z), descale1(l3, z), descale1(l4, z), descale1(l5, z),
                 descale1(l6, z), descale1(l7, z))
   // pass 2: inputs 4..7 are zero
-  val d0 = bias(c0)
-  val d1 = bias(c1)
-  val d2 = bias(c2)
-  val d3 = bias(c3)
-  val (m0, m1, m2, m3, m4, m5, m6, m7) = idctHalfSparse(d0, d1, d2, d3, false, 0u32)
-  val (n0, n1, n2, n3, n4, n5, n6, n7) = idctHalfSparse(d0, d1, d2, d3, true, 0u32)
+  val (m0, m1, m2, m3, m4, m5, m6, m7) = idctHalfSparse(c0, c1, c2, c3, false, 0u32)
+  val (n0, n1, n2, n3, n4, n5, n6, n7) = idctHalfSparse(c0, c1, c2, c3, true, 0u32)
   storeBlock(out, off, stride, descale2(m0, n0), descale2(m1, n1), descale2(m2, n2), descale2(m3, n3), descale2(m4, n4),
              descale2(m5, n5), descale2(m6, n6), descale2(m7, n7))
+}
+
+// Row r of component c's quantizers.
+inline fun quantRow(ws: &Bytes, c: U64, r: U64): Vec<U16, 8> =
+  if (ws.len >= W_FIXED) { Vec<U16, 8>.loadLe(ws, W_QN + ((c & 3u64) << 7) + ((r & 7u64) << 4)) } else { Vec<U16, 8>.splat(1u16) }
+
+// The IDCT of blk with component c's quantizers.
+fun idctFull(ws: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>, c: U64) {
+  idctRows(ws, off, stride, Vec<U16, 8>.load(blk, 0u64) *% quantRow(ws, c, 0u64), Vec<U16, 8>.load(blk, 8u64) *% quantRow(ws, c, 1u64),
+           Vec<U16, 8>.load(blk, 16u64) *% quantRow(ws, c, 2u64), Vec<U16, 8>.load(blk, 24u64) *% quantRow(ws, c, 3u64),
+           Vec<U16, 8>.load(blk, 32u64) *% quantRow(ws, c, 4u64), Vec<U16, 8>.load(blk, 40u64) *% quantRow(ws, c, 5u64),
+           Vec<U16, 8>.load(blk, 48u64) *% quantRow(ws, c, 6u64), Vec<U16, 8>.load(blk, 56u64) *% quantRow(ws, c, 7u64))
+}
+
+fun idctSparse(ws: &mut Bytes, off: U64, stride: U64, blk: &Array<U16, 64>, c: U64) {
+  idctRowsSparse(ws, off, stride, Vec<U16, 8>.load(blk, 0u64) *% quantRow(ws, c, 0u64), Vec<U16, 8>.load(blk, 8u64) *% quantRow(ws, c, 1u64),
+                 Vec<U16, 8>.load(blk, 16u64) *% quantRow(ws, c, 2u64), Vec<U16, 8>.load(blk, 24u64) *% quantRow(ws, c, 3u64))
 }
 
 // The last zig-zag index up to which a block is certainly inside its top-left 4x4: the
@@ -335,6 +326,21 @@ law bias_sparse(a1: U32, a2: U32, a3: U32):
     (S_O2 +% bw(a3) == K_O2 +% bw(a3) -% 0x8000u32 *% 20995u32) &&
     (S_O3 +% bw(a1) == K_O3 +% bw(a1) -% 0x8000u32 *% 7373u32)
   proof by bv
+
+// With inputs 5 and 7 zero, z3 = input 3 and z4 = input 1, and each odd output of the full
+// form is two products.
+law sparse_constants_0(a1: U32, a3: U32):
+    (a1 *% 9633u32 -% a3 *% 6436u32) -% a1 *% 7373u32 == a1 *% 2260u32 -% a3 *% 6436u32
+  proof by ring
+law sparse_constants_1(a1: U32, a3: U32):
+    (a3 *% 9633u32 +% a1 *% 6437u32) -% a3 *% 20995u32 == a1 *% 6437u32 -% a3 *% 11362u32
+  proof by ring
+law sparse_constants_2(a1: U32, a3: U32):
+    (a1 *% 9633u32 -% a3 *% 6436u32) +% a3 *% 4177u32 == a1 *% 9633u32 -% a3 *% 2259u32
+  proof by ring
+law sparse_constants_3(a1: U32, a3: U32):
+    (a3 *% 9633u32 +% a1 *% 6437u32) +% a1 *% 4926u32 == a1 *% 11363u32 +% a3 *% 9633u32
+  proof by ring
 
 // The output stage: with h a signed 16-bit word, NEON's (h + 2) >> 2 saturated to a signed
 // byte, plus 128, is (h + 514, saturating at 32767) >> 2 clamped to 0..255. With h carried

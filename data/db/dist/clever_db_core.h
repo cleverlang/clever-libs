@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export clever_db_ctl_words
@@ -160,6 +164,9 @@ void clever_db_page_written(uint64_t *ctl, uint64_t ctl_len);
  */
 void clever_db_wal_flushed(uint64_t *ctl, uint64_t ctl_len);
 
+#ifdef __cplusplus
+}
+#endif
 
 /* ---- clever-db: constants (src/abi.h, appended by tools/dist.sh) ----
  * A result is a value below 2^63 or one of these codes. `get` answers the value's position

@@ -1,1 +1,2 @@
 src/laws.clvr crc_word_is_bytes
+src/laws.clvr crc_hw_word

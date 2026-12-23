@@ -714,7 +714,7 @@ fun slhZenTreeParents(
   true
 }
 
-const SLH_EMPTY_SEED: Array<Secret<U8>, 32> = [0u8; 32]
+const SLH_EMPTY_SEED: Array<U8, 32> = [0u8; 32]
 
 // Hash groups of sixteen FORS parents directly from the tile using interleaved
 // dual-tile SHA-512 (falling back to 8-lane when parents < 16).

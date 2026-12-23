@@ -336,6 +336,56 @@ const CRC_X_SEG: U32 = 0x4D47BAE0u32
 const CRC_SEG2: U64 = 256u64
 const CRC_X_SEG2: U32 = 0xEC447F11u32
 
+// Where the processor multiplies polynomials (hardware PMULL / PCLMULQDQ), 16 bytes X
+// stand for the message so far: any 16 bytes congruent to it mod P have its CRC. Moving X
+// on by D bits is lo(X) * x^(D + 32) + hi(X) * x^(D - 32) mod P in the reflected order
+// (each constant 33 bits, low bit 0), which again fits 16 bytes (law crc_fold_shift). Eight
+// of them go through 128 bytes a turn, are folded into one, and the table takes it from
+// there.
+const FOLD_1024: Array<U64, 2> = [0x1E88EF372u64, 0x14A7FE880u64]
+const FOLD_512: Array<U64, 2> = [0x154442BD4u64, 0x1C6E41596u64]
+const FOLD_128: Array<U64, 2> = [0x1751997D0u64, 0x0CCAA009Eu64]
+
+inline fun crcFold(x: Vec<U64, 2>, k: Vec<U64, 2>, y: Vec<U64, 2>): Vec<U64, 2> = clmulLo(x, k) ^ clmulHi(x, k) ^ y
+
+inline fun fold16(src: &Bytes, p: U64): Vec<U64, 2> =
+  if (p <= src.len && src.len - p >= 16u64) { Vec<U64, 2>.from(Vec<U8, 16>.loadLe(src, p)) } else { Vec<U64, 2>.splat(0u64) }
+
+// The register after src[p, p + n) from c, n a multiple of 128 and at least 256.
+fun crcFolded(c: U32, src: &Bytes, p: U64, n: U64): U32 {
+  if (p > src.len || n > src.len - p || n < 256u64) { return c }
+  val k = Vec<U64, 2>(FOLD_1024[0], FOLD_1024[1])
+  var x0 = fold16(src, p) ^ Vec<U64, 2>(c.toU64(), 0u64)
+  var x1 = fold16(src, p + 16u64)
+  var x2 = fold16(src, p + 32u64)
+  var x3 = fold16(src, p + 48u64)
+  var x4 = fold16(src, p + 64u64)
+  var x5 = fold16(src, p + 80u64)
+  var x6 = fold16(src, p + 96u64)
+  var x7 = fold16(src, p + 112u64)
+  for (b in 1u64 until n / 128u64) {
+    val q = p + b * 128u64
+    x0 = crcFold(x0, k, fold16(src, q))
+    x1 = crcFold(x1, k, fold16(src, q + 16u64))
+    x2 = crcFold(x2, k, fold16(src, q + 32u64))
+    x3 = crcFold(x3, k, fold16(src, q + 48u64))
+    x4 = crcFold(x4, k, fold16(src, q + 64u64))
+    x5 = crcFold(x5, k, fold16(src, q + 80u64))
+    x6 = crcFold(x6, k, fold16(src, q + 96u64))
+    x7 = crcFold(x7, k, fold16(src, q + 112u64))
+  }
+  val h = Vec<U64, 2>(FOLD_512[0], FOLD_512[1])
+  val d = Vec<U64, 2>(FOLD_128[0], FOLD_128[1])
+  x4 = crcFold(x0, h, x4)
+  x5 = crcFold(x1, h, x5)
+  x6 = crcFold(x2, h, x6)
+  x7 = crcFold(x3, h, x7)
+  x5 = crcFold(x4, d, x5)
+  x6 = crcFold(x5, d, x6)
+  x7 = crcFold(x6, d, x7)
+  crcWord(crcWord(0u32, x7.lane(0)), x7.lane(1))
+}
+
 // The CRC-32 of src[at, at + n) continued from `crc` (zlib's crc32(crc, buf, n)); `crc`
 // unchanged when the range is not inside src.
 fun crc32Update(crc: U32, src: &Bytes, at: U64, n: U64): U32 {
@@ -343,6 +393,11 @@ fun crc32Update(crc: U32, src: &Bytes, at: U64, n: U64): U32 {
   var c = ~crc
   var p = at
   val end = at + n
+  if (n >= 256u64 && aesHardware()) {
+    val whole = n -% (n & 127u64)
+    c = crcFolded(c, src, at, whole)
+    p = at +% whole
+  }
   while (p <= end && end - p >= 4u64 * CRC_SEG && end <= src.len) decreases (end - p) {
     var ca = c
     var cb = 0u32
@@ -493,6 +548,81 @@ fun adlerChunk(s1: U64, s2: U64, src: &Bytes, p0: U64, blocks: U64): (U64, U64) 
   (a % ADLER_BASE, b % ADLER_BASE)
 }
 
+const ADLER_ROWS: U64 = 16u64       // rows of 64 bytes per square
+const ADLER_SQUARES: U64 = 64u64    // squares of 1 KiB per reduction
+
+// `squares` <= 64 squares of 16 rows of 64 bytes at src[p0..] from (s1, s2) < BASE, by
+// column sums: the loop over the rows only adds. For a row's bytes x_0..x_63, c holds each
+// column's sum so far (16-bit lanes, even and odd bytes apart) and q the sum of the c's
+// before each row. The bytes of a square then add sum(c) to s1, and 64 sum(q) + sum of
+// (64 - i) c_i, + 1024 times the s1 before the square, to s2. (law adler_square_lanes: no
+// lane wraps.)
+fun adlerSquares(s1: U64, s2: U64, src: &Bytes, p0: U64, squares: U64): (U64, U64) {
+  if (squares > ADLER_SQUARES || p0 > src.len || squares * 1024u64 > src.len - p0) { return (s1, s2) }
+  val lo8 = Vec<U16, 16>.splat(255u16)
+  val lo16 = Vec<U32, 8>.splat(65535u32)
+  // the weights of the columns 0, 4, 8..; the ones of 1, 5, 9.. are one less, and so on
+  val w0 = Vec<U32, 8>(64u32, 60u32, 56u32, 52u32, 48u32, 44u32, 40u32, 36u32)
+  val w1 = Vec<U32, 8>(32u32, 28u32, 24u32, 20u32, 16u32, 12u32, 8u32, 4u32)
+  var sum = Vec<U32, 8>.splat(0u32)
+  var pre = Vec<U32, 8>.splat(0u32)
+  var wgt = Vec<U32, 8>.splat(0u32)
+  var row = Vec<U32, 8>.splat(0u32)
+  var p = p0
+  val end = p0 + squares * 1024u64
+  for (sq in 0u64 until squares) {
+    var e0 = Vec<U16, 16>.splat(0u16)
+    var o0 = Vec<U16, 16>.splat(0u16)
+    var e1 = Vec<U16, 16>.splat(0u16)
+    var o1 = Vec<U16, 16>.splat(0u16)
+    var qe = Vec<U16, 16>.splat(0u16)
+    var qo = Vec<U16, 16>.splat(0u16)
+    var qf = Vec<U16, 16>.splat(0u16)
+    var qp = Vec<U16, 16>.splat(0u16)
+    for (r in 0u64 until ADLER_ROWS) {
+      if (p <= end && end - p >= 64u64 && end <= src.len) {
+        val x = Vec<U16, 16>.from(Vec<U8, 32>.loadLe(src, p))
+        val y = Vec<U16, 16>.from(Vec<U8, 32>.loadLe(src, p + 32u64))
+        qe = qe +% e0
+        qo = qo +% o0
+        qf = qf +% e1
+        qp = qp +% o1
+        e0 = e0 +% (x & lo8)
+        o0 = o0 +% (x >> 8)
+        e1 = e1 +% (y & lo8)
+        o1 = o1 +% (y >> 8)
+        p = p + 64u64
+      }
+    }
+    // columns 0, 4, ..; 1, 5, ..; 2, 6, ..; 3, 7, .. of each half
+    val a0 = Vec<U32, 8>.from(e0) & lo16
+    val a1 = Vec<U32, 8>.from(o0) & lo16
+    val a2 = Vec<U32, 8>.from(e0) >> 16
+    val a3 = Vec<U32, 8>.from(o0) >> 16
+    val b0 = Vec<U32, 8>.from(e1) & lo16
+    val b1 = Vec<U32, 8>.from(o1) & lo16
+    val b2 = Vec<U32, 8>.from(e1) >> 16
+    val b3 = Vec<U32, 8>.from(o1) >> 16
+    val a = (a0 +% a1) +% (a2 +% a3)
+    val b = (b0 +% b1) +% (b2 +% b3)
+    pre = pre +% sum
+    sum = sum +% (a +% b)
+    wgt = wgt +% (((a *% w0) +% (b *% w1)) -% (((a1 +% b1) +% (a3 +% b3)) +% (((a2 +% b2) +% (a3 +% b3)) << 1)))
+    val q0 = Vec<U32, 8>.from(qe)
+    val q1 = Vec<U32, 8>.from(qo)
+    val q2 = Vec<U32, 8>.from(qf)
+    val q3 = Vec<U32, 8>.from(qp)
+    row = row +% ((((q0 & lo16) +% (q0 >> 16)) +% ((q1 & lo16) +% (q1 >> 16))) +% (((q2 & lo16) +% (q2 >> 16)) +% ((q3 & lo16) +% (q3 >> 16))))
+  }
+  // each term is bounded by law adler_square_lanes: the wrapping forms never wrap
+  val a = (s1 % ADLER_BASE) +% laneSum(sum)
+  val b = (s2 % ADLER_BASE) +% (squares *% 1024u64) *% (s1 % ADLER_BASE) +% 1024u64 *% laneSum(pre) +% 64u64 *% laneSum(row) +% laneSum(wgt)
+  (a % ADLER_BASE, b % ADLER_BASE)
+}
+inline fun laneSum(v: Vec<U32, 8>): U64 =
+  ((v.lane(0).toU64() +% v.lane(1).toU64()) +% (v.lane(2).toU64() +% v.lane(3).toU64())) +%
+  ((v.lane(4).toU64() +% v.lane(5).toU64()) +% (v.lane(6).toU64() +% v.lane(7).toU64()))
+
 // The Adler-32 of src[at, at + n) continued from `adler` (zlib's adler32(adler, buf, n));
 // `adler` unchanged when the range is not inside src.
 fun adler32Update(adler: U32, src: &Bytes, at: U64, n: U64): U32 {
@@ -501,6 +631,14 @@ fun adler32Update(adler: U32, src: &Bytes, at: U64, n: U64): U32 {
   var s2 = (adler >> 16).toU64()
   var p = at
   val end = at + n
+  while (p <= end && end - p >= 1024u64) decreases (end - p) {
+    val left = (end - p) / 1024u64
+    val squares = if (left > ADLER_SQUARES) { ADLER_SQUARES } else { left }
+    val (a, b) = adlerSquares(s1, s2, src, p, squares)
+    s1 = a
+    s2 = b
+    p = p + squares * 1024u64
+  }
   while (p <= end && end - p >= 64u64) decreases (end - p) {
     val left = (end - p) / 64u64
     val blocks = if (left > ADLER_SUPER) { ADLER_SUPER } else { left }
@@ -531,6 +669,24 @@ fun xSegOk(): Bool {
   x == CRC_X_SEG && CRC_SEG * 8u64 == 16384u64
 }
 law crc_seg_shift(): xSegOk()
+
+// A fold by D bits is the register after D / 8 zero bytes more, on each of the 128 single
+// bits of X (tested; both sides are linear).
+fun foldOk(k: Vec<U64, 2>, words: U64): Bool {
+  var ok = true
+  for (i in 0u64 until 128u64) {
+    val b = 1u64 << (i & 63u64)
+    val x = if (i < 64u64) { Vec<U64, 2>(b, 0u64) } else { Vec<U64, 2>(0u64, b) }
+    val y = crcFold(x, k, Vec<U64, 2>.splat(0u64))
+    var c = crcWord(crcWord(0u32, x.lane(0)), x.lane(1))
+    for (j in 0u64 until words) { c = crcWord(c, 0u64) }
+    if (c != crcWord(crcWord(0u32, y.lane(0)), y.lane(1))) { ok = false }
+  }
+  ok
+}
+law crc_fold_shift(): foldOk(Vec<U64, 2>(FOLD_1024[0], FOLD_1024[1]), 16u64) &&
+                      foldOk(Vec<U64, 2>(FOLD_512[0], FOLD_512[1]), 8u64) &&
+                      foldOk(Vec<U64, 2>(FOLD_128[0], FOLD_128[1]), 2u64)
 
 // CRC_X_SEG2 is x^(8 CRC_SEG2) = x^(2^11) mod P (tested, as crc_seg_shift).
 fun xSeg2Ok(): Bool {
@@ -565,6 +721,13 @@ law adler_nmax(): nmaxBound(ADLER_NMAX) <= 0xFFFFFFFFu64 && nmaxBound(ADLER_NMAX
 // The vector chunks' lanes cannot wrap: in adlerChunk (<= 256 x 16B) and adlerChunk64
 // (<= 86 x 64B, four summed streams with max lane weight sums 250+186+122+58 = 616), every
 // U32 lane fits below 2^32 and the U64 total of s2's update stays below 2^63.
+law adler_square_lanes():
+    // 16-bit lanes: a column of 16 rows, and the sums before each row
+    16u64 * 255u64 < 65536u64 && 120u64 * 255u64 < 65536u64 &&
+    // 32-bit lanes: 128 bytes of a square each, over 64 squares
+    64u64 * (128u64 * 255u64) < 0x100000000u64 && 2016u64 * (128u64 * 255u64) < 0x100000000u64 &&
+    64u64 * 64u64 * (128u64 * 255u64) < 0x100000000u64 && 64u64 * 8u64 * (120u64 * 255u64) < 0x100000000u64
+  proof by decide
 law adler_chunk_lanes(): 256u64 * 4u64 * 255u64 < 0x100000000u64 &&
     256u64 * 256u64 * 4u64 * 255u64 < 0x100000000u64 && 256u64 * 58u64 * 255u64 < 0x100000000u64 &&
     (ADLER_BASE + ADLER_CHUNK * ADLER_BASE + 16u64 * 4u64 * 256u64 * 256u64 * 4u64 * 255u64 +
