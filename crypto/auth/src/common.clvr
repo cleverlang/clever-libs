@@ -57,6 +57,10 @@ inline fun setU64(s: &mut Slice<U64>, i: U64, v: U64) {
 
 inline fun getU64(s: &Slice<U64>, i: U64): U64 = if (i < s.len) { s[i] } else { 0u64 }
 
+// 8 bytes at b[i..i+8), least significant first; 0 when they are not all in bounds.
+inline fun ld64Le(b: &Bytes, i: U64): U64 =
+  if (i <= b.len && b.len - i >= 8u64) { b.loadLe64(i) } else { 0u64 }
+
 inline fun ld16Be(b: &Bytes, i: U64): U64 =
   (at(b, i).toU64() << 8) | at(b, i +% 1u64).toU64()
 
@@ -89,6 +93,10 @@ inline fun st64Be(b: &mut Bytes, i: U64, v: U64) {
 fun bytesEqRange(a: &Bytes, aOff: U64, b: &Bytes, bOff: U64, n: U64): Bool {
   if (aOff > a.len || n > a.len - aOff || bOff > b.len || n > b.len - bOff) { return false }
   var i = 0u64
+  while (i < n && n - i >= 8u64) decreases (n - i) {
+    if (ld64Le(a, aOff +% i) != ld64Le(b, bOff +% i)) { return false }
+    i = i + 8u64
+  }
   while (i < n) decreases (n - i) {
     if (at(a, aOff +% i) != at(b, bOff +% i)) { return false }
     i = i + 1u64
