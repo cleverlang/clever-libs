@@ -76,7 +76,7 @@ export fun clever_db_check(ctl: &mut Slice<U64>, cache: &mut Bytes, marks: &mut 
   dbCheck(ctl, cache, marks)
 
 @noabort(strict)
-export fun clever_db_crc32c(b: &Bytes): U64 = crc32c(b, 0u64, b.len)
+export fun clever_db_crc32c(b: &Bytes): U64 = crc32cSeeded(0u64, b, 0u64, b.len)
 
 // ---- the pieces of the device layer, for hosts that write their own ----
 

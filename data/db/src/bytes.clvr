@@ -58,6 +58,10 @@ fun copyIn(dst: &mut Bytes, d: U64, src: &Bytes, so: U64, n: U64) {
 // `n` bytes inside one buffer, non-overlapping or moving down (d <= s)
 fun copyDown(m: &mut Bytes, d: U64, s: U64, n: U64) {
   if (d > m.len || m.len - d < n || s > m.len || m.len - s < n) { return }
+  if (d + n <= s || s + n <= d) {
+    m.sub(d, n).copyFrom(m.sub(s, n))
+    return
+  }
   var i = 0u64
   while (i <= n && n - i >= 16u64) decreases (n - i) {
     stv(m, d +% i, ldv(m, s +% i))
@@ -83,15 +87,10 @@ inline fun moveUp8(m: &mut Bytes, s: U64, n: U64) {
   if (k == 1u64) { st64(m, s +% 8u64, ld64(m, s)) }
 }
 
-// one page
+// one page, to a different one (pages are aligned, so two of them never overlap)
 fun copyPage(m: &mut Bytes, d: U64, s: U64) {
-  for (k in 0u64 until 64u64) {
-    val o = k << 6
-    stv(m, d +% o, ldv(m, s +% o))
-    stv(m, d +% o +% 16u64, ldv(m, s +% o +% 16u64))
-    stv(m, d +% o +% 32u64, ldv(m, s +% o +% 32u64))
-    stv(m, d +% o +% 48u64, ldv(m, s +% o +% 48u64))
-  }
+  if (d > m.len || m.len - d < 4096u64 || s > m.len || m.len - s < 4096u64) { return }
+  if (d + 4096u64 <= s || s + 4096u64 <= d) { m.sub(d, 4096u64).copyFrom(m.sub(s, 4096u64)) }
 }
 
 // `n`, as a run-time bound: a loop over a constant small range would be unrolled, and the

@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* data FsAt */
@@ -13,12 +17,14 @@ struct FsAt {
   uint64_t dir;
   uint64_t ro;
   uint64_t ops;
+  uint64_t stream;
 };
-_Static_assert(sizeof(struct FsAt) == 24, "FsAt: size");
+_Static_assert(sizeof(struct FsAt) == 32, "FsAt: size");
 _Static_assert(_Alignof(struct FsAt) == 8, "FsAt: alignment");
 _Static_assert(offsetof(struct FsAt, dir) == 0, "FsAt.dir: offset");
 _Static_assert(offsetof(struct FsAt, ro) == 8, "FsAt.ro: offset");
 _Static_assert(offsetof(struct FsAt, ops) == 16, "FsAt.ops: offset");
+_Static_assert(offsetof(struct FsAt, stream) == 24, "FsAt.stream: offset");
 
 /* export cdb_open
  * host obligations:
@@ -165,6 +171,9 @@ uint64_t cdb_stat(const uint64_t *ctl, uint64_t ctl_len, uint64_t i);
  */
 uint64_t cdb_check(uint64_t *ctl, uint64_t ctl_len, uint8_t *cache, uint64_t cache_len, const uint8_t *wal, uint64_t wal_len, struct FsAt *fs, uint64_t *marks, uint64_t marks_len);
 
+#ifdef __cplusplus
+}
+#endif
 
 /* ---- clever-db: constants (src/abi.h, appended by tools/dist.sh) ----
  * A result is a value below 2^63 or one of these codes. `get` answers the value's position
