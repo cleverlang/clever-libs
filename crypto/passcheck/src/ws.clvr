@@ -66,7 +66,8 @@ const W_HEAD: U64 = W_SAME + 2u64 * MAXN         // ... and the first for each: 
 const W_FRONT: U64 = W_HEAD + 2u64 * 128u64      // l33t start search: two frontiers of 64 U32 (node | F_SUBST)
 const W_START: U64 = W_FRONT + 8u64 * 64u64      // ... and the starts found: 256 U16
 const W_LENS: U64 = W_START + 2u64 * MAXN        // ... and their least and greatest l: 256 x 2 U16
-const WS_SIZE: U64 = W_LENS + 4u64 * MAXN + 64u64
+const W_ROWS: U64 = W_LENS + 4u64 * MAXN         // the finished rows that have such entries, in order: U16
+const WS_SIZE: U64 = W_ROWS + 2u64 * MAXN + 64u64
 
 // match record (32 bytes)
 const M_I: U64 = 0u64             // U16 first unit

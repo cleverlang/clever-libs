@@ -81,8 +81,12 @@ const KEY_NONE: U64 = 0xbff0000000000001u64
 fun dpUpdate(ws: &mut Bytes, k: U64, l: U64, ref: U64, mg: U64, i: U64, cap: U64) {
   if (ws.len < WS_SIZE || l == 0u64 || l > k +% 1u64 || l > 256u64 || k >= MAXN) { return }
   var pi = mg
-  if (l > 1u64) { pi = sfMul(pi, dpPi(ws, i -% 1u64, l -% 1u64)) }
-  val g = sfAdd(sfMul(FACT[l], pi), POW1E4[l -% 1u64])
+  var prod = mg                      // l! pi (1! = 1)
+  if (l > 1u64) {
+    pi = sfMul(pi, dpPi(ws, i -% 1u64, l -% 1u64))
+    prod = sfMul(FACT[l], pi)
+  }
+  val g = sfAdd(prod, POW1E4[l -% 1u64])
   // a competing sequence with l or fewer matches that is no worse wins
   if (rowMin(ws, l) <= g) { return }
   val ml = maxL(ws, k)
@@ -104,8 +108,8 @@ fun dpUpdate(ws: &mut Bytes, k: U64, l: U64, ref: U64, mg: U64, i: U64, cap: U64
   }
 }
 
-// bruteforce_update(k)
-fun bruteUpdate(ws: &mut Bytes, k: U64, cap: U64) {
+// bruteforce_update(k), over the rows below k with entries ending in a match (W_ROWS)
+fun bruteUpdate(ws: &mut Bytes, k: U64, cap: U64, rows: U64) {
   if (ws.len < WS_SIZE || k >= MAXN) { return }
   dpUpdate(ws, k, 1u64, BF_REF, bruteGuesses(k +% 1u64), 0u64, cap)
   // lengths past lcap lose to 10000^(l - 1) alone
@@ -115,11 +119,12 @@ fun bruteUpdate(ws: &mut Bytes, k: U64, cap: U64) {
     lcap = l +% 1u64
   }
   if (lcap < 2u64) { return }
-  for (i in 1u64 until k +% 1u64) {
-    val bg = bruteGuesses(k -% i +% 1u64)
+  for (x in 0u64 until rows) {
+    val r = g16(ws, W_ROWS +% 2u64 *% (x & 255u64))
+    val i = r +% 1u64
+    val bg = bruteGuesses(k -% r)
     // Only entries ending in a match are extended. Their least key against the largest minimum
     // it could meet (at the least l): most rows stop here.
-    val r = i -% 1u64
     val lens = g32(ws, W_LENS +% 4u64 *% (r & 255u64))
     val from = lens & 0xffffu64
     if (from < lcap && mulLow(g64(ws, W_KEYMIN +% 8u64 *% (r & 255u64)), bg) < rowMin(ws, from +% 1u64)) {
@@ -137,6 +142,7 @@ fun bruteUpdate(ws: &mut Bytes, k: U64, cap: U64) {
 // sequence's guesses; its matches go to W_SEQ (H_NSEQ of them) when keep.
 fun dpSearch(ws: &mut Bytes, n: U64, keep: Bool): U64 {
   if (ws.len < WS_SIZE || n == 0u64 || n > MAXN) { return SF_ONE }
+  var rows = 0u64                    // the entries of W_ROWS
   var longest = 0u64                 // the longest sequence kept in any row so far
   for (k in 0u64 until n) {
     if (k >= MAXN) { break }
@@ -170,7 +176,7 @@ fun dpSearch(ws: &mut Bytes, n: U64, keep: Bool): U64 {
         dpUpdate(ws, k, 1u64, m, mg, 0u64, cap)
       }
     }
-    bruteUpdate(ws, k, cap)
+    bruteUpdate(ws, k, cap, rows)
     // the row is final: what bruteUpdate needs of it
     val ml = maxL(ws, k)
     var km = KEY_NONE
@@ -186,6 +192,7 @@ fun dpSearch(ws: &mut Bytes, n: U64, keep: Bool): U64 {
     }
     p64(ws, W_KEYMIN +% 8u64 *% (k & 255u64), km)
     p32(ws, W_LENS +% 4u64 *% (k & 255u64), from | (to << 16))
+    if (to != 0u64) { p16(ws, W_ROWS +% 2u64 *% (rows & 255u64), k); rows = rows +% 1u64 }
     if (ml > longest) { longest = ml }
   }
   // unwind: the best length at n - 1 (the first of the least), then back through the matches

@@ -157,8 +157,8 @@ fun sfLog10(x: U64): U64 {
   val e = (x >> 52) - 1023u64       // 0..1023
   // y = significand in [1, 2) as Q2.62
   var y = ((x & SF_FRAC) | SF_HIDDEN) << 10
-  var frac = 0u64                   // log2 of the significand, Q0.60
-  for (t in 0u64 until 60u64) {
+  var frac = 0u64                   // log2 of the significand, Q0.53
+  for (t in 0u64 until 53u64) {
     // y^2 in Q4.124 -> Q2.62
     val h = mulHi(y, y)
     val l = y *% y
@@ -169,8 +169,8 @@ fun sfLog10(x: U64): U64 {
       frac = frac | 1u64
     }
   }
-  // L = e + frac in Q10.53 (frac >> 7), times log10(2) (Q0.64)
-  val l2 = (e << 53) | (frac >> 7)
+  // L = e + frac in Q10.53, times log10(2) (Q0.64)
+  val l2 = (e << 53) | (frac & 0x1fffffffffffffu64)
   val l10 = mulHi(l2, 0x4d104d427de7fbccu64)    // Q10.53 again
   if (l10 == 0u64) { return SF_ZERO }
   val f = sfFromU64(l10)
