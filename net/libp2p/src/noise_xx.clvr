@@ -582,12 +582,7 @@ fun noiseEncryptFrame(st: &mut NoiseState, pt: &Bytes, out: &mut Bytes, off: U64
   var tag: Array<U8, 16> = [0u8; 16]
   aeadSeal(out.sub(p0, pt.len), tag, st.txKey, nv, emptyAad, pt)
   out.sub(p0 + pt.len, 16u64).copyFrom(tag)
-  st = NoiseState(
-    st.role, st.phase, st.hasKey, st.hsNonce, st.txNonce +% 1u64, st.rxNonce,
-    st.h, st.ck, st.k, st.txKey, st.rxKey,
-    st.idSeed, st.idPub, st.sPriv, st.sPub, st.ePriv, st.ePub,
-    st.rsPub, st.rePub, st.remotePeer
-  )
+  st.txNonce = st.txNonce +% 1u64
   p0 + frameLen
 }
 
@@ -611,11 +606,6 @@ fun noiseDecryptFrame(st: &mut NoiseState, src: &Bytes, off: U64, out: &mut Byte
   if (!aeadOpen(out.sub(outOff, ptLen), tag, st.rxKey, nv, emptyAad, src.sub(bodyOff, ptLen))) {
     return (lpErr(LP_E_AUTH, off), off)
   }
-  st = NoiseState(
-    st.role, st.phase, st.hasKey, st.hsNonce, st.txNonce, st.rxNonce +% 1u64,
-    st.h, st.ck, st.k, st.txKey, st.rxKey,
-    st.idSeed, st.idPub, st.sPriv, st.sPub, st.ePriv, st.ePub,
-    st.rsPub, st.rePub, st.remotePeer
-  )
+  st.rxNonce = st.rxNonce +% 1u64
   (ptLen, bodyOff + frameLen)
 }

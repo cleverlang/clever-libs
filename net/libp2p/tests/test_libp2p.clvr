@@ -891,6 +891,257 @@ private fun testGossipSubV12AndScoring(out: &mut Out, fails: &mut U64, passed: &
   check(out, fails, passed, isError(gsDecodeRpcFramed(bombRpc, GS_MAX_RPC_BYTES, decRpc)), b"gs >1MiB RPC frame bomb reject")
 }
 
+private fun yamuxSame(a: &YamuxSession, b: &YamuxSession): Bool {
+  var same = a.activeStreams == b.activeStreams && a.nextStreamId == b.nextStreamId &&
+    a.goAwaySent == b.goAwaySent && a.goAwayRecvd == b.goAwayRecvd
+  for (i in 0u64 until 64u64) {
+    if (a.streamIds[i] != b.streamIds[i] || a.streamStates[i] != b.streamStates[i] ||
+        a.sendWins[i] != b.sendWins[i] || a.recvWins[i] != b.recvWins[i] ||
+        a.ackPending[i] != b.ackPending[i]) { same = false }
+  }
+  same
+}
+
+// Random frames over few stream IDs: a rejected frame must leave the session untouched, an
+// accepted one may touch only its own stream, and the active count must match the table.
+private fun testYamuxFrameCommit(out: &mut Out, fails: &mut U64, passed: &mut U64) {
+  var sess = yamuxEmpty(false)
+  var ev = yamuxEventEmpty()
+  var wire = Bytes.zeros(64u64)
+  var x = 0xD1B5_4A32_D192_ED03u64
+  var ok = true
+  var accepted = 0u64
+  var rejected = 0u64
+  for (n in 0u64 until 6000u64) {
+    x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17)
+    val sid = (x % 12u64).truncU32()
+    val ft = if ((x >> 8) % 2u64 == 0u64) { YAMUX_TYPE_DATA } else { YAMUX_TYPE_WINDOW_UPDATE }
+    val flags = if ((x >> 16) % 3u64 == 0u64) { ((x >> 24) & 15u64).truncU16() } else { 0u16 }
+    val len = if (ft == YAMUX_TYPE_DATA) { (x >> 32) % 53u64 } else if ((x >> 32) % 9u64 == 0u64) { 0xFFFF_FFFFu64 } else { (x >> 32) % 4096u64 }
+    val end = yamuxEncodeHeader(wire, 0u64, YamuxHeader(YAMUX_VERSION, ft, flags, sid, len.truncU32()))
+    val before = sess
+    val r = yamuxRecvFrame(sess, wire, 0u64, ev)
+    if (lpIsErr(r)) {
+      rejected = rejected + 1u64
+      if (!yamuxSame(before, sess)) { ok = false }
+    } else {
+      accepted = accepted + 1u64
+      if (r != end + (if (ft == YAMUX_TYPE_DATA) { len } else { 0u64 })) { ok = false }
+      var live = 0u64
+      for (i in 0u64 until 64u64) {
+        if (sess.streamStates[i] != 0u8) { live = live + 1u64 }
+        if (sess.streamIds[i] != sid && (before.streamStates[i] != sess.streamStates[i] ||
+            before.recvWins[i] != sess.recvWins[i] || before.sendWins[i] != sess.sendWins[i])) { ok = false }
+      }
+      if (live != sess.activeStreams) { ok = false }
+    }
+  }
+  check(out, fails, passed, ok && accepted > 500u64 && rejected > 500u64, b"yamux rejected frames change nothing, accepted ones only their stream")
+}
+
+// A schoolbook Base58 encoder: repeated division of the byte string by 58.
+private fun refBase58(src: &Bytes, out: &mut Bytes): U64 {
+  var num: Array<U8, 64> = [0u8; 64]
+  val n = src.len
+  if (n > 64u64) { return 0u64 }
+  for (i in 0u64 until n) { num[i] = src[i] }
+  val alpha = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+  var rev = Bytes()
+  for (step in 0u64 until 96u64) {
+    var any = false
+    var rem = 0u64
+    for (i in 0u64 until n) {
+      if (num[i] != 0u8) { any = true }
+      val v = rem * 256u64 + num[i].toU64()
+      num[i] = (v / 58u64).truncU8()
+      rem = v % 58u64
+    }
+    if (!any) { break }
+    rev.push(alpha[rem])
+  }
+  for (i in 0u64 until n) {
+    if (src[i] != 0u8) { break }
+    rev.push(49u8)
+  }
+  val m = rev.len
+  for (i in 0u64 until m) { out[i] = rev[m - 1u64 - i] }
+  m
+}
+
+private fun testBase58Differential(out: &mut Out, fails: &mut U64, passed: &mut U64) {
+  var enc = Bytes.zeros(96u64)
+  var ref = Bytes.zeros(96u64)
+  var dec = Bytes.zeros(64u64)
+  var ok = true
+  // Length 38 takes the table path, its neighbours the general one. Extremes reach the
+  // largest column sums, and leading zeros the shortest limb counts.
+  for (n in 0u64 until 600u64) {
+    val len = 36u64 + n % 5u64
+    var src = Bytes.zeros(len)
+    var h: Array<U8, 32> = [0u8; 32]
+    var inp = Bytes.zeros(8u64)
+    inp.storeLe64(0u64, n)
+    libp2pSha256(h, inp)
+    val kind = (n / 5u64) % 4u64
+    for (i in 0u64 until len) {
+      src[i] = if (kind == 0u64) { 0xFFu8 } else { h[i % 32u64] ^ (i / 32u64).truncU8() }
+      if (kind >= 2u64 && i < (n / 20u64) % (len + 1u64)) { src[i] = if (kind == 2u64) { 0u8 } else { 0xFFu8 } }
+    }
+    val e = base58Encode(src, enc, 0u64)
+    val r = refBase58(src, ref)
+    if (e != r || r > 96u64) { ok = false }
+    else {
+      for (i in 0u64 until r) { if (enc[i] != ref[i]) { ok = false } }
+      val d = base58Decode(enc.sub(0u64, e), dec, 0u64, 64u64)
+      if (d != len) { ok = false }
+      else { for (i in 0u64 until len) { if (dec[i] != src[i]) { ok = false } } }
+    }
+  }
+  check(out, fails, passed, ok, b"base58 matches schoolbook model around the peer ID length")
+
+  // Any 52 characters: the decoded bytes re-encode to the same text, the maximum included.
+  var same = true
+  val alpha = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+  for (n in 0u64 until 200u64) {
+    var txt = Bytes.zeros(52u64)
+    var h: Array<U8, 32> = [0u8; 32]
+    var inp = Bytes.zeros(8u64)
+    inp.storeLe64(0u64, n + 31u64)
+    libp2pSha256(h, inp)
+    for (i in 0u64 until 52u64) {
+      txt[i] = if (n == 0u64) { 122u8 } else if (i < n % 53u64 && n > 100u64) { 49u8 }
+               else { alpha[(h[i % 32u64].toU64() + i * 7u64) % 58u64] }
+    }
+    val d = base58Decode(txt, dec, 0u64, 64u64)
+    if (lpIsErr(d)) { same = false }
+    else {
+      val e = refBase58(dec.sub(0u64, d), ref)
+      if (e != 52u64) { same = false }
+      else { for (i in 0u64 until 52u64) { if (ref[i] != txt[i]) { same = false } } }
+    }
+    // Each bad character is reported at its five-character group, as in the general decoder.
+    val at = n % 52u64
+    txt[0] = 50u8
+    txt[at] = if (n % 2u64 == 0u64) { 48u8 } else { 200u8 }
+    val group = if (at >= 50u64) { at } else { at / 5u64 * 5u64 }
+    val bad = base58Decode(txt, dec, 0u64, 64u64)
+    if (lpErrCode(bad) != LP_E_FORMAT || lpErrDetail(bad) != group) { same = false }
+  }
+  check(out, fails, passed, same, b"base58 decode of 52 characters round-trips and rejects bad input")
+}
+
+// Bytewise and linear-scan models for the word-at-a-time and indexed paths.
+private fun refXorLess(t: &Array<U8, 32>, a: &Array<U8, 32>, b: &Array<U8, 32>): I32 {
+  for (i in 0u64 until 32u64) {
+    val da = t[i] ^ a[i]
+    val db = t[i] ^ b[i]
+    if (da != db) { return if (da < db) { -1i32 } else { 1i32 } }
+  }
+  0i32
+}
+
+private fun testKadDifferential(out: &mut Out, fails: &mut U64, passed: &mut U64) {
+  // Two keys that share a prefix of every length, so each word and the tie path decide.
+  var ok = true
+  var t: Array<U8, 32> = [0u8; 32]
+  var a: Array<U8, 32> = [0u8; 32]
+  var b: Array<U8, 32> = [0u8; 32]
+  for (n in 0u64 until 1024u64) {
+    var inp = Bytes.zeros(8u64)
+    inp.storeLe64(0u64, n)
+    kadKeyHash(a, inp)
+    inp.storeLe64(0u64, n + 5000u64)
+    kadKeyHash(b, inp)
+    inp.storeLe64(0u64, n + 9000u64)
+    kadKeyHash(t, inp)
+    for (i in 0u64 until n % 33u64) { b[i] = a[i] }
+    if (kadXorCmp(t, a, b) != refXorLess(t, a, b) || kadXorCmp(t, b, a) != refXorLess(t, b, a) ||
+        kadXorCmp(t, a, a) != 0i32) { ok = false }
+    if (kadKeysEqual(a, b) != (refXorLess(t, a, b) == 0i32) || !kadKeysEqual(a, a)) { ok = false }
+    for (i in 0u64 until 32u64) { b[i] = a[i] }
+    b[n % 32u64] = b[n % 32u64] ^ (1u8 << ((n / 32u64) % 8u64).truncU8())
+    if (kadKeysEqual(a, b)) { ok = false }
+  }
+  check(out, fails, passed, ok, b"kad word compare matches the bytewise model")
+
+  // Closest-K against repeated minimum selection, with dead, free, tied and equal keys.
+  var entries: Array<KadPeerEntry, 96> = [kadPeerEntryZero(); 96]
+  var tbl = kadTableNew()
+  kadTableInit(tbl, entries, b"local")
+  var same = true
+  for (round in 0u64 until 64u64) {
+    var inp = Bytes.zeros(8u64)
+    inp.storeLe64(0u64, 77_000u64 + round)
+    kadKeyHash(t, inp)
+    for (i in 0u64 until 96u64) {
+      inp.storeLe64(0u64, round * 100u64 + i)
+      kadKeyHash(a, inp)
+      // Rounds 1 mod 3 share the leading 8 bytes; rounds 2 mod 3 also repeat whole keys.
+      if (round % 3u64 != 0u64) { for (k in 0u64 until 8u64) { a[k] = 7u8 } }
+      if (round % 3u64 == 2u64) { for (k in 8u64 until 32u64) { a[k] = (i % 7u64).truncU8() } }
+      entries[i].keyHash = a
+      entries[i].used = if (round < 8u64 && i >= round * 3u64) { 0u8 } else { 1u8 }
+      entries[i].alive = if ((i + round) % 5u64 == 0u64) { 0u8 } else { 1u8 }
+    }
+    var got: Array<U16, 20> = [0u16; 20]
+    val cnt = kadTableClosestK(tbl, entries, t, got)
+    var taken: Array<Bool, 96> = [false; 96]
+    var want = 0u64
+    for (r in 0u64 until 20u64) {
+      var best = 96u64
+      for (i in 0u64 until 96u64) {
+        if (!taken[i] && entries[i].used != 0u8 && entries[i].alive != 0u8) {
+          if (best >= 96u64) { best = i }
+          else if (refXorLess(t, entries[i].keyHash, entries[best].keyHash) < 0i32) { best = i }
+        }
+      }
+      if (best < 96u64) {
+        taken[best] = true
+        want = want + 1u64
+        if (got[r].toU64() != best) { same = false }
+      } else if (got[r] != KAD_NO_IDX) { same = false }
+    }
+    if (cnt != want) { same = false }
+  }
+  check(out, fails, passed, same, b"kad closestK matches selection model with ties")
+}
+
+private fun testSeenIndexDifferential(out: &mut Out, fails: &mut U64, passed: &mut U64) {
+  var eng = mkGsEngine()
+  val cfg = gsDefaultConfig()
+  var ob = mkGsOutbox()
+  var same = true
+  // 2 distinct first bytes force long chains, 256 spreads them. IDs repeat, and the ring wraps.
+  for (mode in 0u64 until 3u64) {
+    gsInit(eng, cfg, 7u64)
+    val t = gsSubscribe(eng, b"seen", 1u64, ob)
+    val spread = if (mode == 0u64) { 1u64 } else if (mode == 1u64) { 2u64 } else { 256u64 }
+    var x = 0x9E37_79B9_7F4A_7C15u64 +% mode
+    var id: Array<U8, 32> = [0u8; 32]
+    for (n in 0u64 until 1500u64) {
+      x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17)
+      val v = x % 400u64
+      id[0] = (v % spread).truncU8()
+      id.storeLe64(8u64, v)
+      var found = false
+      var at = 0u64
+      for (i in 0u64 until 256u64) {
+        if (!found && eng.seen[i].valid != 0u8 && refXorLess(id, eng.seen[i].msgId, id) == 0i32) {
+          found = true
+          at = eng.seen[i].firstSeenMs
+        }
+      }
+      val (gotFound, gotAt) = gsSeenLookup(eng, id)
+      if (gotFound != found || gotAt != at) { same = false }
+      if ((x >> 32) % 3u64 != 0u64) {
+        gsOutboxReset(ob)
+        if (gsPublish(eng, t, id, 10u64, n + 1u64, ob) != LP_OK) { same = false }
+      }
+    }
+  }
+  check(out, fails, passed, same, b"gs seen index matches linear scan with collisions and wrap")
+}
+
 private fun runAllUnitTests(out: &mut Out, net: &mut Net, clk: &mut Clock, rng: &mut Rng): U64 {
   var fails = 0u64
   var passed = 0u64
@@ -913,6 +1164,10 @@ private fun runAllUnitTests(out: &mut Out, net: &mut Net, clk: &mut Clock, rng: 
   check(out, fails, passed, lpErrCode(libp2p_ping_start(initiator, challenge, 0u64, small)) == LP_E_SPACE, b"ABI ping short output")
   testIdentifyAndPing(out, fails, passed)
   testKademliaAndSaturation(out, fails, passed)
+  testYamuxFrameCommit(out, fails, passed)
+  testBase58Differential(out, fails, passed)
+  testKadDifferential(out, fails, passed)
+  testSeenIndexDifferential(out, fails, passed)
   testGossipSubV12AndScoring(out, fails, passed)
 
   var summary = Bytes()
