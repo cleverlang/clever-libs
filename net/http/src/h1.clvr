@@ -300,51 +300,25 @@ fun fieldMeaningSlow(buf: &Bytes, i: U64, n: U64, v: U64, e: U64, index: U64,
   0
 }
 
-// Fast-path inline check for special field names using the already-loaded first 8 bytes `w0`
-// of the line. Non-special headers (including Date, ETag, Vary, Accept, Server, Cookie,
-// Referer, User-Agent, Keep-Alive, Set-Cookie, Accept-Charset) are rejected by their length
-// or folded first byte in registers with zero extra loads.
-inline fun fieldMeaningFast(buf: &Bytes, i: U64, n: U64, w0: U64, v: U64, e: U64, index: U64,
-  sem: &mut Array<U64, 16>): U64 {
-  if (n >= 64 || ((SPECIAL_LENGTHS >> n) & 1u64) == 0) { return 0 }
-  val c0 = (w0 & 0xFFu64) | 0x20u64
-  if (n == 10) {
-    if (c0 != 99u64) { return 0 }
-    if ((w0 | FOLD64) == N_CONNECTI && (ld64(buf, i +% 2u64) | FOLD64) == N_NNECTION) {
-      val vl = e -% v
-      if (vl == 10 && (ld64(buf, v) | FOLD64) == N_KEEP_ALI && (ld64(buf, v +% 2u64) | FOLD64) == N_EP_ALIVE) {
-        sem[S_FLAGS] = sem[S_FLAGS] | FL_CONN_KEEP_ALIVE
-        return 0
-      }
-      if (vl == 5 && (ld32(buf, v) | FOLD32) == N_CLOS && (at(buf, v +% 4u64) | 0x20u8) == 101u8) {
-        sem[S_FLAGS] = sem[S_FLAGS] | FL_CONN_CLOSE
-        return 0
-      }
-      connection(buf, v, e, sem)
-    }
-    return 0
-  }
-  if (n == 14) {
-    if (c0 != 99u64) { return 0 }
-    if ((w0 | FOLD64) == N_CONTENT_ && (ld64(buf, i +% 6u64) | FOLD64) == N_T_LENGTH) {
-      return contentLength(buf, v, e, sem)
-    }
-    return 0
-  }
-  if ((n == 4 && c0 == 104u64) || (n == 17 && c0 == 116u64)
-      || (n == 6 && c0 == 101u64) || (n == 7 && c0 == 117u64)) {
-    return fieldMeaningSlow(buf, i, n, v, e, index, sem)
-  }
-  0
-}
-
-// ---- field lines -------------------------------------------------------------------------
-
 inline fun putField(h: &mut Array<U32, 4>, n0: U64, n1: U64, v0: U64, v1: U64) {
   h[0] = n0.truncU32()
   h[1] = n1.truncU32()
   h[2] = v0.truncU32()
   h[3] = v1.truncU32()
+}
+
+// Fast-path inline Content-Length parser for the common first Content-Length line (1..18
+// digits, guaranteed < 10^18 < CL_GUARD * 10): returns (ok, value). Anything else (empty,
+// >18 digits, non-digit, or duplicate CL) falls back to `contentLength`.
+inline fun parseClFast(buf: &Bytes, v: U64, e: U64): (Bool, U64) {
+  if (v >= e || e > buf.len || e - v > 18) { return (false, 0) }
+  var acc = 0u64
+  for (i in v until e) {
+    val d = buf[i] -% 48u8
+    if (d > 9u8) { return (false, 0) }
+    acc = acc *% 10u64 +% d.toU64()
+  }
+  (true, acc)
 }
 
 // Cold handler when a line starts with a non-tchar byte (empty line without fast CRLF16,
@@ -471,12 +445,14 @@ fun fieldsTail(buf: &Bytes, p0: U64, o0: U64, count0: U64, hdrs: &mut Slice<U32>
       return r
     }
     val v0 = ne +% 2u64
-    if (ne < len && ld16(buf, ne) == COLON_SP16 && e0 > v0 && at(buf, v0) != SP
-        && at(buf, e0 -% 1u64) != SP && ld16(buf, e0) == CRLF16) {
+    if (ne < v0 && v0 < e0 && e0 <= len && len - e0 >= 2
+        && buf.loadLe16(ne) == COLON_SP16
+        && buf.loadLe16(e0) == CRLF16
+        && buf[v0] != SP && buf[e0 - 1] != SP) {
       if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
       putField(hdrs.sub(o, 4), p, ne -% p, v0, e0 -% v0)
       if (meaning) {
-        val r = fieldMeaningFast(buf, p, ne -% p, ld64(buf, p), v0, e0, count, sem)
+        val r = fieldMeaningSlow(buf, p, ne -% p, v0, e0, count, sem)
         if (r != 0) { return err(r) }
       }
       o = o +% 4u64
@@ -488,7 +464,7 @@ fun fieldsTail(buf: &Bytes, p0: U64, o0: U64, count0: U64, hdrs: &mut Slice<U32>
       if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
       putField(hdrs.sub(o, 4), p, ne -% p, vs, ve -% vs)
       if (meaning) {
-        val r = fieldMeaningFast(buf, p, ne -% p, ld64(buf, p), vs, ve, count, sem)
+        val r = fieldMeaningSlow(buf, p, ne -% p, vs, ve, count, sem)
         if (r != 0) { return err(r) }
       }
       o = o +% 4u64
@@ -499,30 +475,77 @@ fun fieldsTail(buf: &Bytes, p0: U64, o0: U64, count0: U64, hdrs: &mut Slice<U32>
   INCOMPLETE
 }
 
-// The field lines from p0 to the empty line: their spans in `hdrs` (4 words each), their
-// meaning in `sem` when `meaning`; returns the offset after the empty line, INCOMPLETE or an
-// error. buf.len < 2^32 (the callers check), so every offset fits a U32.
-//
-// Peels the common first "Host: " header before the main loop so subsequent lines pay zero
-// Host branch. In the main loop (>= 16 bytes left), each line loads a single 16-byte vector
-// `v`, computes `e0` FIRST on the critical path (with a branchless 32-byte unrolled loop for
-// long values), and computes `ne` from the same `v` in parallel.
-fun fields(buf: &Bytes, p0: U64, hdrs: &mut Slice<U32>, sem: &mut Array<U64, 16>,
-  meaning: Bool): U64 {
+// Packed single-register state layout for `fieldsCore` (eliminates 6 live GPRs and all
+// stack spills inside the hot header loop):
+//   bits  0..7 : flags (FL_CONN_*, FL_UPGRADE, FL_EXPECT_CONTINUE)
+//   bits  8..9 : hostCount clamped to 2 (0 = none, 1 = one, 2 = duplicate)
+//   bit     10 : clSeen
+//   bit     11 : teSeen
+//   bit     12 : chunkedSeen
+//   bit     13 : lastChunked
+//   bits 32..63: first Host field index (U32)
+const ST_HOST_SHIFT: U64 = 8
+const ST_HOST_MASK: U64 = 3u64 << 8
+const ST_CL_SEEN: U64 = 1u64 << 10
+const ST_TE_SEEN: U64 = 1u64 << 11
+const ST_CHUNKED: U64 = 1u64 << 12
+const ST_LAST_CHUNKED: U64 = 1u64 << 13
+
+inline fun flushState(sem: &mut Array<U64, 16>, count: U64, st: U64, cl: U64) {
+  sem[S_COUNT] = count
+  sem[S_HOST_COUNT] = (st >> ST_HOST_SHIFT) & 3u64
+  sem[S_CL] = cl
+  sem[S_FLAGS] = st & 0xFFu64
+  sem[S_HOST] = st >> 32
+  sem[S_CL_COUNT] = (st >> 10) & 1u64
+  sem[S_TE_COUNT] = (st >> 11) & 1u64
+  sem[S_CHUNKED] = (st >> 12) & 1u64
+  sem[S_LAST_CHUNKED] = (st >> 13) & 1u64
+}
+
+inline fun reloadState(sem: &Array<U64, 16>): U64 {
+  val hc = if (sem[S_HOST_COUNT] >= 2) { 2u64 } else { sem[S_HOST_COUNT] }
+  val clb = if (sem[S_CL_COUNT] != 0) { ST_CL_SEEN } else { 0u64 }
+  val teb = if (sem[S_TE_COUNT] != 0) { ST_TE_SEEN } else { 0u64 }
+  val chb = if (sem[S_CHUNKED] != 0) { ST_CHUNKED } else { 0u64 }
+  val lcb = if (sem[S_LAST_CHUNKED] != 0) { ST_LAST_CHUNKED } else { 0u64 }
+  (sem[S_FLAGS] & 0xFFu64) | (hc << ST_HOST_SHIFT) | clb | teb | chb | lcb | ((sem[S_HOST] & 0xFFFF_FFFFu64) << 32)
+}
+
+// Inline register-state field parser: keeps all semantic flags/counters in a single packed
+// register `st` plus `cl`, eliminating `clearState`, per-header `sem[]` memory traffic,
+// register spills, and the `bl fields` call boundary.
+inline fun fieldsCore(buf: &Bytes, p0: U64, hdrs: &mut Slice<U32>, sem: &mut Array<U64, 16>,
+  meaning: Bool, peelHost: Bool): U64 {
   var p = p0
   var o = 0u64
   var count = 0u64
+  var st = 0u64
+  var cl = 0u64
   val len = buf.len
-  // Peeled first-header "Host: " fast path (every HTTP/1.1 request in practice leads with Host)
-  if (meaning && p <= len && len - p >= 16) {
+  // Peeled first-header "Host: " fast path (requests only): single 16B load (+ at most one
+  // overlapping 16B load for hostnames up to 25 chars) validates the entire Host line.
+  if (peelHost && p <= len && len - p >= 16) {
     val v = Vec<U8, 16>.loadLe(buf, p)
     val w0 = Vec<U64, 2>.from(v).lane(0)
     if (((w0 | FOLD32.toU64()) & 0xFFFF_FFFF_FFFFu64) == N_HOST_COLON_SP) {
       val vm = nibbles(notPlainValue(v))
-      val e0 = if (vm != 0) { p +% firstLane(vm) } else { scanValueCont(buf, p +% 16u64, len) }
+      var e0 = p
+      if (vm != 0) {
+        e0 = p +% firstLane(vm)
+      } else {
+        val q = p +% 16u64
+        if (q < len) {
+          val base2 = if (len - q >= 16) { q } else { len - 16 }
+          val nb2 = nibbles(notPlainValue(loadVec16(buf, base2))) >> (((q -% base2) << 2) & 63u64)
+          e0 = if (nb2 != 0) { q +% firstLane(nb2) } else if (base2 == q) { scanValue32(buf, q +% 16u64) } else { len }
+        } else {
+          e0 = len
+        }
+      }
       val hm = nibbles(notHost(v)) >> 24
       val v0 = p +% 6u64
-      if (e0 > v0 && ld16(buf, e0) == CRLF16) {
+      if (v0 < e0 && e0 <= len && len - e0 >= 2 && buf.loadLe16(e0) == CRLF16) {
         val ok = if (e0 <= p +% 16u64) {
           hm == 0 || firstLane(hm) >= e0 -% v0
         } else {
@@ -531,8 +554,7 @@ fun fields(buf: &Bytes, p0: U64, hdrs: &mut Slice<U32>, sem: &mut Array<U64, 16>
         if (ok) {
           if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
           putField(hdrs.sub(o, 4), p, 4, v0, e0 -% v0)
-          sem[S_HOST] = 0
-          sem[S_HOST_COUNT] = 1
+          st = 1u64 << ST_HOST_SHIFT
           o = 4
           count = 1
           p = e0 +% 2u64
@@ -545,7 +567,7 @@ fun fields(buf: &Bytes, p0: U64, hdrs: &mut Slice<U32>, sem: &mut Array<U64, 16>
     val v = Vec<U8, 16>.loadLe(buf, p)
     val w0 = Vec<U64, 2>.from(v).lane(0)
     if ((w0 & 0xFFFFu64) == CRLF16.toU64()) {
-      sem[S_COUNT] = count
+      flushState(sem, count, st, cl)
       return p +% 2u64
     }
     // Critical path first: locate line end `e0` before touching the header name
@@ -555,39 +577,115 @@ fun fields(buf: &Bytes, p0: U64, hdrs: &mut Slice<U32>, sem: &mut Array<U64, 16>
     val ne = if (tm != 0) { p +% firstLane(tm) } else { scanTcharSlow(buf, p +% 16u64) }
     if (ne == p) {
       val r = lineStartErr(buf, p)
-      if (!isFail(r)) { sem[S_COUNT] = count }
+      if (!isFail(r)) { flushState(sem, count, st, cl) }
       return r
     }
     val v0 = ne +% 2u64
-    if (ne < len && ld16(buf, ne) == COLON_SP16 && e0 > v0 && at(buf, v0) != SP
-        && at(buf, e0 -% 1u64) != SP && ld16(buf, e0) == CRLF16) {
-      if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
-      putField(hdrs.sub(o, 4), p, ne -% p, v0, e0 -% v0)
-      if (meaning) {
-        val r = fieldMeaningFast(buf, p, ne -% p, w0, v0, e0, count, sem)
+    var vs = v0
+    var ve = e0
+    var ee = e0
+    if (ne < v0 && v0 < e0 && e0 <= len && len - e0 >= 2
+        && buf.loadLe16(ne) == COLON_SP16
+        && buf.loadLe16(e0) == CRLF16
+        && buf[v0] != SP && buf[e0 - 1] != SP) {
+      // fast path: 0 redundant bounds checks
+    } else {
+      val (s1, e1, ee1) = finishLineSlow(buf, ne, e0)
+      if (isFail(ee1)) { return ee1 }
+      vs = s1
+      ve = e1
+      ee = ee1
+    }
+    if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
+    val nlen = ne -% p
+    putField(hdrs.sub(o, 4), p, nlen, vs, ve -% vs)
+    if (meaning && nlen < 64 && ((SPECIAL_LENGTHS >> nlen) & 1u64) != 0) {
+      val c0 = (w0 & 0xFFu64) | 0x20u64
+      if (nlen == 10 && c0 == 99u64) {
+        if ((w0 | FOLD64) == N_CONNECTI && (ld64(buf, p +% 2u64) | FOLD64) == N_NNECTION) {
+          val vl = ve -% vs
+          if (vl == 10 && (ld64(buf, vs) | FOLD64) == N_KEEP_ALI && (ld64(buf, vs +% 2u64) | FOLD64) == N_EP_ALIVE) {
+            st = st | FL_CONN_KEEP_ALIVE
+          } else if (vl == 5 && (ld32(buf, vs) | FOLD32) == N_CLOS && (at(buf, vs +% 4u64) | 0x20u8) == 101u8) {
+            st = st | FL_CONN_CLOSE
+          } else {
+            flushState(sem, count, st, cl)
+            connection(buf, vs, ve, sem)
+            st = reloadState(sem)
+          }
+        }
+      } else if (nlen == 14 && c0 == 99u64) {
+        if ((w0 | FOLD64) == N_CONTENT_ && (ld64(buf, p +% 6u64) | FOLD64) == N_T_LENGTH) {
+          val (okCl, valCl) = parseClFast(buf, vs, ve)
+          if (okCl && (st & ST_CL_SEEN) == 0) {
+            cl = valCl
+            st = st | ST_CL_SEEN
+          } else {
+            flushState(sem, count, st, cl)
+            val r = contentLength(buf, vs, ve, sem)
+            if (r != 0) { return err(r) }
+            cl = sem[S_CL]
+            st = reloadState(sem)
+          }
+        }
+      } else if (nlen == 17 && c0 == 116u64) {
+        if ((w0 | FOLD64) == N_TRANSFER && (ld64(buf, p +% 8u64) | FOLD64) == N__ENCODIN && (at(buf, p +% 16u64) | 0x20u8) == 103u8) {
+          if (ve -% vs == 7 && ((ld64(buf, vs) | FOLD64) & 0xFF_FFFF_FFFF_FFFFu64) == N_CHUNKED && (st & ST_CHUNKED) == 0) {
+            st = st | ST_TE_SEEN | ST_CHUNKED | ST_LAST_CHUNKED
+          } else {
+            flushState(sem, count, st, cl)
+            val r = transferEncoding(buf, vs, ve, sem)
+            if (r != 0) { return err(r) }
+            st = reloadState(sem)
+          }
+        }
+      } else if ((nlen == 4 && c0 == 104u64) || (nlen == 6 && c0 == 101u64) || (nlen == 7 && c0 == 117u64)) {
+        flushState(sem, count, st, cl)
+        val r = fieldMeaningSlow(buf, p, nlen, vs, ve, count, sem)
         if (r != 0) { return err(r) }
+        st = reloadState(sem)
       }
+    }
+    o = o +% 4u64
+    count = count +% 1u64
+    p = ee +% 2u64
+  }
+  if (ld16(buf, p) == CRLF16) {
+    flushState(sem, count, st, cl)
+    return p +% 2u64
+  }
+  // Fast inline overlapping-load step for a single short final header (< 16 bytes left,
+  // e.g. "Accept: */*\r\n\r\n" = 15 bytes), avoiding `flushState` + `fieldsTail` call overhead.
+  if (p < len && len >= 16) {
+    val base = len - 16
+    val sh = ((p -% base) << 2) & 63u64
+    val v = Vec<U8, 16>.loadLe(buf, base)
+    val vm = nibbles(notPlainValue(v)) >> sh
+    val tm = nibbles(notTchar(v)) >> sh
+    val ne = if (tm != 0) { p +% firstLane(tm) } else { len }
+    val e0 = if (vm != 0) { p +% firstLane(vm) } else { len }
+    val v0 = ne +% 2u64
+    val nlen = ne -% p
+    if (ne > p && ne < v0 && v0 < e0 && e0 <= len && len - e0 >= 2
+        && buf.loadLe16(ne) == COLON_SP16
+        && buf.loadLe16(e0) == CRLF16
+        && buf[v0] != SP && buf[e0 - 1] != SP
+        && (!meaning || nlen >= 64 || ((SPECIAL_LENGTHS >> nlen) & 1u64) == 0
+            || (((buf[p].toU64() | 0x20u64) != 99u64) && ((buf[p].toU64() | 0x20u64) != 104u64)
+                && ((buf[p].toU64() | 0x20u64) != 101u64) && ((buf[p].toU64() | 0x20u64) != 117u64)
+                && ((buf[p].toU64() | 0x20u64) != 116u64)))) {
+      if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
+      putField(hdrs.sub(o, 4), p, nlen, v0, e0 -% v0)
       o = o +% 4u64
       count = count +% 1u64
       p = e0 +% 2u64
-    } else {
-      val (vs, ve, ee) = finishLineSlow(buf, ne, e0)
-      if (isFail(ee)) { return ee }
-      if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
-      putField(hdrs.sub(o, 4), p, ne -% p, vs, ve -% vs)
-      if (meaning) {
-        val r = fieldMeaningFast(buf, p, ne -% p, w0, vs, ve, count, sem)
-        if (r != 0) { return err(r) }
+      if (ld16(buf, p) == CRLF16) {
+        flushState(sem, count, st, cl)
+        return p +% 2u64
       }
-      o = o +% 4u64
-      count = count +% 1u64
-      p = ee +% 2u64
     }
   }
-  if (ld16(buf, p) == CRLF16) {
-    sem[S_COUNT] = count
-    return p +% 2u64
-  }
+  flushState(sem, count, st, cl)
   fieldsTail(buf, p, o, count, hdrs, sem, meaning)
 }
 
@@ -791,28 +889,49 @@ fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>):
     val vec0 = Vec<U8, 16>.loadLe(buf, 0)
     val vw0 = Vec<U64, 2>.from(vec0)
     val w0 = vw0.lane(0)
-    if (w0 == W_GET_SLASH_HT && vw0.lane(1) == W_TP11_CRLF) {
-      // "GET / HTTP/1.1\r\n" in two 64-bit compares
-    } else if ((w0 & 0xFFFF_FFFFu64) == W_GET_SP || (w0 & 0xFF_FFFF_FFFFu64) == W_POST_SP
-        || (w0 & 0xFF_FFFF_FFFFu64) == W_HEAD_SP || (w0 & 0xFFFF_FFFFu64) == W_PUT_SP) {
-      if ((w0 & 0xFFFF_FFFFu64) == W_GET_SP) {
+    val w32 = w0 & 0xFFFF_FFFFu64
+    var matchedFast = true
+    var tmShift = 16u64
+    if (w32 == W_GET_SP) {
+      if (w0 == W_GET_SLASH_HT && vw0.lane(1) == W_TP11_CRLF) {
+        // "GET / HTTP/1.1\r\n" in two 64-bit compares
+        matchedFast = false
+        fStart = 16
+      } else {
         method = M_GET
         mLen = 3
         t0 = 4
-      } else if ((w0 & 0xFF_FFFF_FFFFu64) == W_POST_SP) {
-        method = M_POST
-        mLen = 4
-        t0 = 5
-      } else if ((w0 & 0xFF_FFFF_FFFFu64) == W_HEAD_SP) {
-        method = M_HEAD
-        mLen = 4
-        t0 = 5
-      } else {
-        method = M_PUT
-        mLen = 3
-        t0 = 4
+        tmShift = 16
       }
-      val tm = nibbles(notVchar(vec0)) >> ((t0 << 2) & 63u64)
+    } else if ((w0 & 0xFF_FFFF_FFFFu64) == W_POST_SP) {
+      method = M_POST
+      mLen = 4
+      t0 = 5
+      tmShift = 20
+    } else if ((w0 & 0xFF_FFFF_FFFFu64) == W_HEAD_SP) {
+      method = M_HEAD
+      mLen = 4
+      t0 = 5
+      tmShift = 20
+    } else if (w32 == W_PUT_SP) {
+      method = M_PUT
+      mLen = 3
+      t0 = 4
+      tmShift = 16
+    } else {
+      matchedFast = false
+      fStart = parseReqLineSlow(buf, info)
+      if (isFail(fStart)) { return fStart }
+      method = info[I_METHOD]
+      mOff = info[I_METHOD_OFF]
+      mLen = info[I_METHOD_LEN]
+      t0 = info[I_TARGET_OFF]
+      te = t0 +% info[I_TARGET_LEN]
+      minor = info[I_MINOR]
+      form = info[I_FORM]
+    }
+    if (matchedFast) {
+      val tm = nibbles(notVchar(vec0)) >> (tmShift & 63u64)
       te = if (tm != 0) { t0 +% firstLane(tm) } else { scanVcharSlow(buf, 16) }
       if (te >= buf.len) { return INCOMPLETE }
       val tstop = buf[te]
@@ -835,16 +954,6 @@ fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>):
       }
       form = if (at(buf, t0) == 47u8) { 0u64 } else { targetForm(buf, t0, te, method) }
       if (form == BAD_FORM) { return err(E_BAD_TARGET) }
-    } else {
-      fStart = parseReqLineSlow(buf, info)
-      if (isFail(fStart)) { return fStart }
-      method = info[I_METHOD]
-      mOff = info[I_METHOD_OFF]
-      mLen = info[I_METHOD_LEN]
-      t0 = info[I_TARGET_OFF]
-      te = t0 +% info[I_TARGET_LEN]
-      minor = info[I_MINOR]
-      form = info[I_FORM]
     }
   } else {
     fStart = parseReqLineSlow(buf, info)
@@ -863,9 +972,8 @@ fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>):
   info[I_TARGET_OFF] = t0
   info[I_TARGET_LEN] = te -% t0
   info[I_MINOR] = minor
-  clearState(info)
-  val end = fields(buf, fStart, hdrs, info, true)
   info[I_FORM] = form
+  val end = fieldsCore(buf, fStart, hdrs, info, true, true)
   if (isFail(end)) { return end }
   // framing (RFC 9112 §6): TE and CL never together; TE needs HTTP/1.1 and chunked last
   val flags = info[S_FLAGS]
@@ -941,9 +1049,8 @@ fun parseResponse(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>)
   info[I_TARGET_OFF] = 13
   info[I_TARGET_LEN] = e -% 13u64
   info[I_MINOR] = minor
-  clearState(info)
-  val end = fields(buf, e +% 2u64, hdrs, info, true)
   info[I_FORM] = status
+  val end = fieldsCore(buf, e +% 2u64, hdrs, info, true, false)
   if (isFail(end)) { return end }
   val flags = info[S_FLAGS]
   var f = flags
@@ -979,7 +1086,8 @@ fun parseResponse(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>)
 
 fun parseFieldSection(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>): U64 {
   clearInfo(info)
-  val end = fields(buf, 0, hdrs, info, false)
+  val end = fieldsCore(buf, 0, hdrs, info, false, false)
   if (isFail(end)) { return end }
+  info[I_HOST] = NO_INDEX
   end
 }
