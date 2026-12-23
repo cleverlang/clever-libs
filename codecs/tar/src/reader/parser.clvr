@@ -77,26 +77,50 @@ fun checkEofAtZeroBlock(buf: &Bytes, pos: U64, flags: U64): U64 {
   err(E_BAD_EOF)
 }
 
-// The common header, a regular file or directory with plain numbers and a plain name, in one pass.
+// Joins prefix + "/" + name of the USTAR header `h` in scratch and checks it. Returns the length,
+// or 0 if it is not plainly valid (scratch then holds what the general path writes there again).
+fun plainPrefixPath(h: &Bytes, scratch: &mut Bytes): U64 {
+  if (h.len != BLOCK_SIZE) { return 0u64 }
+  val prefLen = cstrLen(h, H_PREFIX_OFF, H_PREFIX_LEN)
+  val nameLen = cstrLen(h, H_NAME_OFF, H_NAME_LEN)
+  val total = prefLen +% 1u64 +% nameLen
+  if (nameLen == 0u64 || scratch.len < total) { return 0u64 }
+  copyBytes(scratch, 0u64, h, H_PREFIX_OFF, prefLen)
+  put(scratch, prefLen, CH_SLASH)
+  copyBytes(scratch, prefLen +% 1u64, h, H_NAME_OFF, nameLen)
+  if (isError(validatePathSlice(scratch, 0u64, total, 0u64))) { 0u64 } else { total }
+}
+
+// The common header, a file, directory or link with plain numbers and names, in one pass.
 // `h` is the header block at `pos` and `room` the number of bytes after it. Fills `entry` and
 // returns the padded payload size (a multiple of 512), or returns NOT_PLAIN without writing:
 // the general path then decides, so every rejection and its error code comes from there.
 const NOT_PLAIN: U64 = 1
 
-fun plainEntry(h: &Bytes, pos: U64, room: U64, entry: &mut Slice<U64>): U64 {
+fun plainEntry(h: &Bytes, pos: U64, room: U64, entry: &mut Slice<U64>, scratch: &mut Bytes): U64 {
   if (h.len != BLOCK_SIZE || entry.len != ENTRY_WORDS) { return NOT_PLAIN }
   val tf = h[156]
-  if (tf != TF_REG && tf != TF_DIR && tf != TF_AREG) { return NOT_PLAIN }
+  val isLink = tf == TF_SYMLINK || tf == TF_LINK
+  if (tf != TF_REG && tf != TF_DIR && tf != TF_AREG && !isLink) { return NOT_PLAIN }
   if (!plainNumbers(h)) { return NOT_PLAIN }
   val stored = decodeOctal8(h.loadLe64(148) << 16)
   if (stored != headerChecksumOf(h)) { return NOT_PLAIN }
-  val nameLen = plainNameLen(h)
-  if (nameLen == 0u64) { return NOT_PLAIN }
-  val fmt = detectFormat(h, 0u64)
-  if (fmt == FMT_USTAR && h[345] != 0u8) { return NOT_PLAIN }
   val size = decodeOctal11(h.loadLe64(124), h.loadLe64(127))
   val pad = paddedSize(size)
-  if (pad > room || (tf == TF_DIR && size != 0u64)) { return NOT_PLAIN }
+  if (pad > room || (size != 0u64 && (tf == TF_DIR || isLink))) { return NOT_PLAIN }
+  val fmt = detectFormat(h, 0u64)
+  val joined = fmt == FMT_USTAR && h[345] != 0u8
+  val nameLen = if (joined) { plainPrefixPath(h, scratch) } else { plainNameLen(h) }
+  if (nameLen == 0u64) { return NOT_PLAIN }
+  // Strict rules whatever the flags: what they accept, every flag set accepts with the same result.
+  var linkLen = 0u64
+  if (isLink) {
+    linkLen = cstrLen(h, H_LINKNAME_OFF, H_LINKNAME_LEN)
+    val bad = if (tf == TF_LINK) { validatePathSlice(h, H_LINKNAME_OFF, linkLen, 0u64) }
+      else if (joined) { validateSymlinkTarget(scratch, 0u64, nameLen, h, H_LINKNAME_OFF, linkLen, 0u64) }
+      else { validateSymlinkTarget(h, 0u64, nameLen, h, H_LINKNAME_OFF, linkLen, 0u64) }
+    if (isError(bad)) { return NOT_PLAIN }
+  }
 
   entry[EN_FORMAT] = fmt
   entry[EN_TYPEFLAG] = tf.toU64()
@@ -108,12 +132,12 @@ fun plainEntry(h: &Bytes, pos: U64, room: U64, entry: &mut Slice<U64>): U64 {
   entry[EN_DEVMAJOR] = 0u64
   entry[EN_DEVMINOR] = 0u64
   entry[EN_DATA_OFF] = pos +% BLOCK_SIZE
-  entry[EN_PATH_OFF] = pos
+  entry[EN_PATH_OFF] = if (joined) { 0u64 } else { pos }
   entry[EN_PATH_LEN] = nameLen
-  entry[EN_LINK_OFF] = 0u64
-  entry[EN_LINK_LEN] = 0u64
+  entry[EN_LINK_OFF] = if (isLink) { pos +% H_LINKNAME_OFF } else { 0u64 }
+  entry[EN_LINK_LEN] = linkLen
   entry[EN_HDR_OFF] = pos
-  entry[EN_FLAGS] = 0u64
+  entry[EN_FLAGS] = if (joined) { EF_PATH_IN_SCRATCH } else { 0u64 }
   pad
 }
 
@@ -136,7 +160,7 @@ fun tarNext(state: &mut Slice<U64>, buf: &Bytes, entry: &mut Slice<U64>, scratch
   if (pos > buf.len) { return err(E_TRUNCATED) }
 
   if (buf.len - pos >= BLOCK_SIZE && getU64(state, ST_G_MASK) == 0u64) {
-    val pad = plainEntry(buf.sub(pos, BLOCK_SIZE), pos, buf.len - pos - BLOCK_SIZE, entry.sub(0, ENTRY_WORDS))
+    val pad = plainEntry(buf.sub(pos, BLOCK_SIZE), pos, buf.len - pos - BLOCK_SIZE, entry.sub(0, ENTRY_WORDS), scratch)
     if (pad != NOT_PLAIN) {
       setU64(state, ST_POS, pos +% BLOCK_SIZE +% pad)
       setU64(state, ST_ENTRIES, getU64(state, ST_ENTRIES) +% 1u64)
@@ -171,13 +195,18 @@ fun tarNext(state: &mut Slice<U64>, buf: &Bytes, entry: &mut Slice<U64>, scratch
       return 0u64
     }
 
+    // Plain numbers (the usual form) are decoded without the per-field parsers below.
+    val plain = plainNumbers(buf.sub(pos, BLOCK_SIZE))
+
     // Verify 512-byte header checksum
-    val cks = verifyHeaderChecksum(buf, pos, flags)
+    val cks = if (plain && decodeOctal8(ld64(buf, pos +% H_CHKSUM_OFF) << 16) == headerChecksumUnsigned(buf, pos)) { 0u64 }
+      else { verifyHeaderChecksum(buf, pos, flags) }
     if (isError(cks)) { return cks }
 
     val fmt = detectFormat(buf, pos)
     val tf = at(buf, pos +% H_TYPEFLAG_OFF)
-    val hdrSize = parseTarField12(buf, pos +% H_SIZE_OFF, false)
+    val hdrSize = if (plain) { decodeOctal11(ld64(buf, pos +% 124u64), ld64(buf, pos +% 127u64)) }
+      else { parseTarField12(buf, pos +% H_SIZE_OFF, false) }
     if (isError(hdrSize)) { return hdrSize }
     if (hdrSize > MAX_ENTRY_SIZE) { return err(E_SIZE_OVERFLOW) }
 
@@ -246,15 +275,23 @@ fun tarNext(state: &mut Slice<U64>, buf: &Bytes, entry: &mut Slice<U64>, scratch
     }
 
     // Parse remaining header numeric fields (uid/gid/mtime via signed-safe out array)
-    val mode = parseTarField8(buf, pos +% H_MODE_OFF, false, false)
-    if (isError(mode)) { return mode }
+    var mode = 0u64
     var sFields: Array<U64, 4> = [0u64; 4]
-    val rUid = parseTarField8Into(buf, pos +% H_UID_OFF, sFields, 0u64)
-    if (isError(rUid)) { return rUid }
-    val rGid = parseTarField8Into(buf, pos +% H_GID_OFF, sFields, 1u64)
-    if (isError(rGid)) { return rGid }
-    val rMtime = parseTarField12Into(buf, pos +% H_MTIME_OFF, sFields, 2u64)
-    if (isError(rMtime)) { return rMtime }
+    if (plain) {
+      mode = decodeOctal7(ld64(buf, pos +% H_MODE_OFF))
+      sFields[0] = decodeOctal7(ld64(buf, pos +% H_UID_OFF))
+      sFields[1] = decodeOctal7(ld64(buf, pos +% H_GID_OFF))
+      sFields[2] = decodeOctal11(ld64(buf, pos +% 136u64), ld64(buf, pos +% 139u64))
+    } else {
+      mode = parseTarField8(buf, pos +% H_MODE_OFF, false, false)
+      if (isError(mode)) { return mode }
+      val rUid = parseTarField8Into(buf, pos +% H_UID_OFF, sFields, 0u64)
+      if (isError(rUid)) { return rUid }
+      val rGid = parseTarField8Into(buf, pos +% H_GID_OFF, sFields, 1u64)
+      if (isError(rGid)) { return rGid }
+      val rMtime = parseTarField12Into(buf, pos +% H_MTIME_OFF, sFields, 2u64)
+      if (isError(rMtime)) { return rMtime }
+    }
     val uidHdr = sFields[0]
     val gidHdr = sFields[1]
     val mtimeHdr = sFields[2]

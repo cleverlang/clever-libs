@@ -25,6 +25,12 @@ Every landed change passed the whole gate (`tests/run.sh` steps) and a word-for-
    bounds guards fold; octal digits are split 12/6/3 bits at a time instead of digit by digit (laws `encode_octal8_exact`,
    `octal8_roundtrip`). write 1268 -> 791 ins/entry (73-80 -> 45.6 ns); output bytes identical.
 
+5. **Links, prefix paths, PAX, exact subslices.** Links and prefix-split paths join the one-pass path (strict rules; what fails goes
+   to the general path); the general path decodes plain numbers directly; copy, NUL scan and path scan run on slices of exactly their
+   length, so the loop condition is the bounds proof. Instructions by kind (mixed archive): symlink 1288 -> 775, hardlink 1139 -> 586,
+   prefix 1655 -> 878, prefix + PAX uid 2284 -> 1883, file 445 -> 468 (the extra branches). `next` on mixed 875 -> 665 ins (57 -> 46 ns);
+   write 791 -> 695 ins (45.6 -> 41.8 ns).
+
    Ruled out: splitting FNV-1a into a low-byte chain plus a power sum (3 dependent adds/xors instead of xor + multiply) is 40% *slower*
    on M5; the digest is at its latency floor.
 
