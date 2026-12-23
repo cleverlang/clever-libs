@@ -3,6 +3,54 @@
 clever-passwd against **zxcvbn 4.4.2** (the npm package in the bench harness's
 `rivals/node_modules`, which is also the differential oracle), per password, in Node.
 
+## Native build, 24 December 2026
+
+The C build (`clever c`, Clever 0.4.2) before and after the speed work of this date, and the Rust
+crate [zxcvbn 3.1.2](https://crates.io/crates/zxcvbn) (`opt-level=3`, LTO, one codegen unit), in
+µs per password on the four sets described below.
+
+- **Host:** AMD Zen 5 (Linux), one pinned core under the host's timing lock, clang 23 `-O3
+  -march=x86-64-v3`. Best of 200 passes (`long`: a single pass each,
+  on a busier host; Rust: 3, and 1 on `long`, in an earlier run).
+- **Build timed:** the last one of this work (`31205ee`), interleaved with the build before this work.
+- **Checking:** the whole result buffer of every password is byte for byte the same before and
+  after, also on 7,253 further passwords from the differential test (on arm64 and
+  x86-64). The Rust
+  crate is another implementation with its own differences, so its scores are not compared.
+
+| set | before | after | speed-up | Rust zxcvbn 3.1.2 | Rust / after |
+|---|---:|---:|---:|---:|---:|
+| common | 3.12 | 1.25 | 2.50x | 24.5 | 20x |
+| typical | 7.16 | 2.96 | 2.42x | 75.2 | 25x |
+| random | 5.02 | 1.97 | 2.55x | 87.0 | 44x |
+| long | 1,118 | 253 | 4.42x | 13,107 | 52x |
+
+Retired instructions per password on Apple M5 Max (load-insensitive, start-up subtracted):
+
+| set | before | after | ratio |
+|---|---:|---:|---:|
+| common | 31,764 | 12,376 | 2.57x |
+| typical | 69,234 | 26,234 | 2.64x |
+| random | 58,312 | 19,678 | 2.96x |
+| long (first 40) | 7,696,099 | 1,814,318 | 4.24x |
+
+The wasm builds through the JavaScript wrapper (full result object, Node, same Zen 5 core, best
+round), measured on the second commit of this work, not the last:
+
+| set | LLVM before | LLVM after | direct before | direct after |
+|---|---:|---:|---:|---:|
+| common | 6.84 | 4.36 | 12.22 | 5.62 |
+| typical | 13.78 | 8.24 | 22.70 | 10.49 |
+| random | 9.42 | 4.69 | 16.91 | 6.39 |
+| long | 1265 | 409 | 2377 | 603 |
+
+**Cost:** the trie now takes 9 bytes a node instead of 6 (2.1 MB instead of 1.4 MB in memory,
+1,084 KB instead of 863 KB gzipped when shipped prebuilt), and its format is version 2: a
+`clever_passwd_dict.bin` from an earlier build is refused (`ERR_DICT`) and must be replaced. The
+text lists did not change. The workspace grew by 1% (1,684,024 bytes).
+
+The sections below describe the earlier build.
+
 ## Method
 
 - **Script:** `/Users/betterclever/projects/clever/bench-clevertools/bench-passwd.mjs`, run as
@@ -79,12 +127,12 @@ Its geomean was 78.07x. In both runs zxcvbn's times move more than ours, by up t
   | zxcvbn.js (everything) | 822 KB | 398 KB | n/a |
 
   wasm plus lists comes to about 463 KB gzipped, against 398 KB for zxcvbn's single bundle:
-  about 16% more bytes to download. The prebuilt trie (`clever_passwd_dict.bin`, 1.4 MB,
-  863 KB gzipped) saves the build step but is a larger download, so the text lists are the
+  about 16% more bytes to download. The prebuilt trie (`clever_passwd_dict.bin`, 2.1 MB,
+  1,084 KB gzipped) saves the build step but is a larger download, so the text lists are the
   recommended asset.
 - **Start-up.** Building the trie from the lists' text takes about 32 ms in wasm (once per
   page; `tests/build.mjs`). With the prebuilt trie, compile, instantiate and copy take 0.5 ms.
-- **Memory.** The workspace is about 1 MiB. Linear memory is about 1.4 MB for the trie plus
+- **Memory.** The workspace is about 1 MiB. Linear memory is about 2.1 MB for the trie plus
   the workspace.
 - **Truncation.** Passwords longer than 256 UTF-16 units are analysed on their first 256
   units. zxcvbn analyses everything (and is very slow there). clevertools caps input at 200
