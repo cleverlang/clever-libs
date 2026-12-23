@@ -12,7 +12,7 @@
  *     - aggregate result (sret): an extra FIRST parameter pointing to caller-allocated
  *       storage of the result's size; the function returns void.
  *   Several results are returned by value in a struct clv_ret_... { r0; r1; ... }.
- *   Every pointer parameter is `restrict` (noalias): the memory behind a &mut or sret
+ *   A pointer parameter declared `restrict` is noalias: the memory behind a &mut or sret
  *   pointer must not overlap the memory behind any other pointer argument of the call.
  *   Inside Clever the ownership checker enforces this; at an export it is the host's
  *   obligation. If a call traps, the memory behind its &mut pointers is unspecified.
@@ -46,17 +46,22 @@
  *   extern void clever_io_write(uint8_t *a0, uint8_t *a1, uint64_t a2);
  *   extern void clever_io_println(uint8_t *a0, uint8_t *a1, uint64_t a2);
  *   extern void clever_io_print_u64(uint8_t *a0, uint64_t a1);
+ *   extern uint64_t clever_io_term(uint8_t *a0);
  *   extern uint64_t ioInput(uint64_t a0, uint64_t a1);
  *   extern uint64_t clever_io_read_byte(uint8_t *a0);
  *   extern uint64_t clever_io_read(uint8_t *a0, uint8_t *a1, uint64_t a2);
+ *   extern uint64_t clever_io_read_some(uint8_t *a0, uint8_t *a1, uint64_t a2);
+ *   extern uint64_t clever_io_raw(uint8_t *a0, uint64_t a1);
  *   extern uint64_t ioClock(uint64_t a0, uint64_t a1);
  *   extern uint64_t ioWall(uint64_t a0, uint64_t a1);
  *   extern uint64_t clever_io_clock_now(uint8_t *a0);
  *   extern uint64_t clever_io_wall_now(uint8_t *a0);
- *   extern uint64_t ioRandom(uint64_t a0);
+ *   extern uint64_t clever_io_clock_deadline(uint8_t *a0, uint64_t a1);
+ *   extern uint64_t ioRandom(uint64_t a0, uint64_t a1);
  *   extern uint64_t clever_io_random(uint8_t *a0);
- *   extern uint64_t ioFsAnswer(uint64_t a0);
- *   extern uint64_t ioFsByte(uint64_t a0, uint64_t a1);
+ *   extern uint64_t clever_io_random_fill(uint8_t *a0, uint8_t *a1, uint64_t a2);
+ *   extern uint64_t ioFsAnswer(uint64_t a0, uint64_t a1);
+ *   extern uint64_t ioFsByte(uint64_t a0, uint64_t a1, uint64_t a2);
  *   extern uint64_t clever_fs_open(uint8_t *a0, uint8_t *a1, uint64_t a2, uint64_t a3);
  *   extern uint64_t clever_fs_read(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
  *   extern uint64_t clever_fs_write(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
@@ -68,6 +73,17 @@
  *   extern uint64_t clever_fs_remove(uint8_t *a0, uint8_t *a1, uint64_t a2);
  *   extern uint64_t clever_fs_entry(uint8_t *a0, uint8_t *a1, uint64_t a2, uint64_t a3, uint8_t *a4, uint64_t a5);
  *   extern uint64_t clever_fs_open_dir(uint8_t *a0, uint8_t *a1, uint64_t a2);
+ *   extern uint64_t clever_fs_scan_open(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+ *   extern uint64_t clever_fs_scan_read(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+ *   extern uint64_t clever_fs_scan_read_full(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint64_t a4);
+ *   extern uint64_t clever_fs_scan_read_slim(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint64_t a4);
+ *   extern uint64_t clever_fs_scan_read_names(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+ *   extern uint64_t clever_fs_scan_read_file(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint8_t *a4, uint64_t a5);
+ *   extern uint64_t clever_fs_scan_close(uint8_t *a0, uint64_t a1);
+ *   extern uint64_t clever_fs_scan_unlink(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint64_t a4);
+ *   extern uint64_t clever_fs_scan_open_file(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+ *   extern uint64_t clever_fs_close_dir(uint8_t *a0);
+ *   extern uint64_t clever_fs_move_to(uint8_t *a0, uint8_t *a1, uint64_t a2, uint8_t *a3, uint8_t *a4, uint64_t a5);
  *   extern uint64_t clever_fs_read_at(uint8_t *a0, uint64_t a1, uint64_t a2, uint8_t *a3, uint64_t a4);
  *   extern uint64_t clever_fs_write_at(uint8_t *a0, uint64_t a1, uint64_t a2, uint8_t *a3, uint64_t a4);
  *   extern uint64_t clever_fs_seek(uint8_t *a0, uint64_t a1, uint64_t a2);
@@ -76,6 +92,14 @@
  *   extern uint64_t clever_fs_sync_dir(uint8_t *a0, uint8_t *a1, uint64_t a2);
  *   extern uint64_t clever_fs_rename(uint8_t *a0, uint8_t *a1, uint64_t a2, uint8_t *a3, uint64_t a4);
  *   extern uint64_t clever_fs_mtime(uint8_t *a0, uint8_t *a1, uint64_t a2);
+ *   extern uint64_t clever_fs_stat(uint8_t *a0, uint8_t *a1, uint64_t a2, uint8_t *a3, uint64_t a4);
+ *   extern uint64_t clever_fs_read_link(uint8_t *a0, uint8_t *a1, uint64_t a2, uint8_t *a3, uint64_t a4);
+ *   extern uint64_t clever_fs_map_open(uint8_t *a0, uint8_t *a1, uint64_t a2);
+ *   extern uint64_t clever_fs_map_len(uint8_t *a0, uint64_t a1);
+ *   extern uint64_t clever_fs_map_direct(uint8_t *a0, uint64_t a1);
+ *   extern uint64_t clever_fs_map_read(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+ *   extern uint8_t * clever_fs_map_view(uint8_t *a0, uint64_t a1, uint64_t a2);
+ *   extern uint64_t clever_fs_map_close(uint8_t *a0, uint64_t a1);
  *   extern uint64_t ioNetAnswer(uint64_t a0, uint64_t a1);
  *   extern uint64_t ioNetByte(uint64_t a0, uint64_t a1, uint64_t a2);
  *   extern uint64_t clever_net_connect(uint8_t *a0, uint8_t *a1, uint64_t a2, uint64_t a3);
@@ -100,11 +124,38 @@
  *   extern uint64_t clever_net_udp_recv_from(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint8_t *a4, uint64_t a5);
  *   extern uint64_t clever_net_udp_port(uint8_t *a0, uint64_t a1);
  *   extern uint64_t clever_net_udp_close(uint8_t *a0, uint64_t a1);
+ *   extern uint64_t clever_net_listen_reuseport(uint8_t *a0, uint8_t *a1, uint64_t a2, uint64_t a3);
+ *   extern uint64_t clever_net_accept_nb(uint8_t *a0, uint64_t a1);
+ *   extern uint64_t clever_net_set_nonblock(uint8_t *a0, uint64_t a1);
+ *   extern uint64_t clever_net_send2(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint8_t *a4, uint64_t a5);
+ *   extern uint64_t clever_net_send_file(uint8_t *a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
+ *   extern uint64_t clever_net_watch_batch(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+ *   extern uint64_t clever_net_connect_start(uint8_t *a0, uint8_t *a1, uint64_t a2, uint64_t a3);
+ *   extern uint64_t clever_net_connect_check(uint8_t *a0, uint64_t a1);
+ *   extern uint64_t clever_net_trap_signals(uint8_t *a0);
+ *   extern uint64_t clever_net_stopped(uint8_t *a0);
  *   extern uint64_t ioArgCount(void);
+ *   extern uint64_t ioCpuCount(void);
  *   extern uint64_t ioArgLen(uint64_t a0);
  *   extern uint64_t ioArgByte(uint64_t a0, uint64_t a1);
  *   extern uint64_t ioEnvLen(uint8_t *a0, uint64_t a1);
  *   extern uint64_t ioEnvByte(uint8_t *a0, uint64_t a1, uint64_t a2);
+ *   extern uint64_t ioJitAnswer(uint64_t a0, uint64_t a1);
+ *   extern uint64_t ioJitByte(uint64_t a0, uint64_t a1, uint64_t a2);
+ *   extern uint64_t ioJitWord(uint64_t a0, uint64_t a1, uint64_t a2);
+ *   extern uint64_t clever_jit_alloc(uint8_t *a0, uint8_t *a1, uint64_t a2);
+ *   extern uint64_t clever_jit_call4(uint8_t *a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+ *   extern uint64_t clever_jit_call_mem(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint64_t a4, uint64_t a5);
+ *   extern uint64_t clever_jit_free(uint8_t *a0, uint64_t a1);
+ *   extern uint64_t clever_jit_exec_addr(uint8_t *a0, uint64_t a1);
+ *   extern bool clever_jit_write_exec(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+ *   extern uint64_t clever_jit_alloc_guarded(uint8_t *a0, uint64_t a1, uint64_t a2);
+ *   extern bool clever_jit_grow_guarded(uint8_t *a0, uint64_t a1, uint64_t a2, uint64_t a3);
+ *   extern void clever_jit_free_guarded(uint8_t *a0, uint64_t a1, uint64_t a2);
+ *   extern bool clever_jit_write_guarded(uint8_t *a0, uint64_t a1, uint64_t a2, uint8_t *a3, uint64_t a4);
+ *   extern bool clever_jit_read_guarded(uint8_t *a0, uint64_t a1, uint64_t a2, uint8_t *a3, uint64_t a4);
+ *   extern uint64_t clever_jit_call_guarded(uint8_t *a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
+ *   extern uint64_t clever_jit_call_guarded_vm(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint8_t *a4, uint64_t a5);
  */
 
 #include <stdint.h>
@@ -171,6 +222,12 @@ typedef int8_t clv_v16i8 __attribute__((vector_size(16)));
  * clv_hrealloc); over-aligned blocks preserve their alignment; a slab block stays where it
  * is while the size keeps its class, else moves (copy) to the right one. wasm32: a block
  * stays where it is while it fits its power of two.
+ *
+ * Arenas (SPEC-v3 §2.6). With CLV_HEAP_ARENAS, runtime/clever_arena.h is printed before this
+ * file: while an arena is open `halloc` (and `hrealloc` of nothing) takes its block from the
+ * innermost arena after counting it as usual, `hfree` of an arena block does nothing, and
+ * `hrealloc` of one asks the arena (counted with nothing refunded). This file supplies the
+ * arena's hooks: chunks from malloc (native) or the free lists (wasm32), and the uncount.
  *
  * Poison. With `-DCLEVER_HEAP_POISON` every unspecified byte is 0xA5 instead (fresh,
  * reused and grown regions of `hrealloc`, and the slack of a zero-filled slab block past
@@ -284,11 +341,17 @@ static __attribute__((unused)) uint8_t *clv_halloc(uint64_t size, uint32_t align
   if (!clv_heap_cost_checked(size, &cost) || cost > (uint64_t)CLV_HEAP_LIMIT - clv_heap_used)
     __builtin_trap();
   clv_heap_used += cost;
+#ifdef CLV_HEAP_ARENAS
+  if (CLV_ARENA_OPEN) return clv_arena_alloc(size, cost, 1);
+#endif
   return clv_wblock(size, align, 1);
 }
 
 static __attribute__((unused)) void clv_hfree(uint8_t *p) {
   if (!p) return;
+#ifdef CLV_HEAP_ARENAS
+  if (clv_arena_owns(p)) return;
+#endif
   unsigned k = clv_u32_ld(p - 16);
   uint32_t off = clv_u32_ld(p - 12);
   uint64_t size;
@@ -305,8 +368,17 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
     __builtin_trap();
   if (!p) {
     clv_heap_used += cost;
+#ifdef CLV_HEAP_ARENAS
+    if (CLV_ARENA_OPEN) return clv_arena_alloc(size, cost, 0);
+#endif
     return clv_wblock(size, 16u, 0);
   }
+#ifdef CLV_HEAP_ARENAS
+  if (clv_arena_owns(p)) {
+    clv_heap_used += cost;
+    return clv_arena_realloc(p, size, cost);
+  }
+#endif
   unsigned k = clv_u32_ld(p - 16);
   uint32_t off = clv_u32_ld(p - 12);
   uint64_t old;
@@ -327,9 +399,28 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
   return n;
 }
 
+#ifdef CLV_HEAP_ARENAS
+static uint8_t *clv_arena_chunk_new(uint64_t n) { return clv_wblock(n, 16u, 0); }
+static void clv_arena_chunk_del(uint8_t *c) {
+  unsigned k = clv_u32_ld(c - 16);
+  uint8_t *blk = c - clv_u32_ld(c - 12);
+  clv_ptr_st(blk + 16, clv_heap_free[k]);
+  clv_heap_free[k] = blk;
+}
+static void clv_heap_uncharge(uint64_t c) { clv_heap_used -= c; }
+#endif
+
 #else
 
 #include <stdlib.h>
+
+/* 1 once a trap was the heap limit's (`out of memory`): an executable's trap report says so
+ * (runtime/clever_io.c). Weak: one variable however many units include this header. */
+__attribute__((weak)) volatile int clv_trap_reason;
+static __attribute__((noinline, cold, noreturn, unused)) void clv_heap_abort(void) {
+  clv_trap_reason = 1;
+  __builtin_trap();
+}
 
 /* A module whose suspend tasks run on several threads (SPEC-v3 §10.9 C5; the C backend
  * defines CLV_HEAP_TASKS for it, CLEVER_SIM turns it off) counts with atomic operations:
@@ -372,6 +463,40 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
 #define CLV_HEAP_SLABS 1
 #endif
 #endif
+#endif
+
+/* Per-thread small-block freelist cache for multi-core suspend tasks (CLV_HEAP_ATOMIC):
+ * caches up to CLV_TCACHE_MAX freed blocks per 16-byte class (16..256 B) in TLS so hot
+ * coroutine frames and actor messages avoid calloc/free and global clv_heap_used CAS.
+ * Cached blocks remain charged against clv_heap_used (conservative) and are flushed on OOM. */
+#if defined(CLV_HEAP_ATOMIC) && !defined(CLV_HEAP_NO_SLABS) && !defined(CLV_HEAP_POISON)
+#define CLV_HEAP_TCACHE 1
+#define CLV_TCACHE_CLASSES 16u
+#define CLV_TCACHE_MAX 32u
+#define CLV_HEAP_CREDIT_BATCH UINT64_C(16384)
+#define CLV_HEAP_CREDIT_MAX   UINT64_C(32768)
+static _Thread_local uint8_t *clv_tcache_head[CLV_TCACHE_CLASSES];
+static _Thread_local uint8_t clv_tcache_cnt[CLV_TCACHE_CLASSES];
+static _Thread_local uint64_t clv_heap_credit;
+
+static __attribute__((noinline, unused)) void clv_tcache_flush(void) {
+  uint64_t refund = clv_heap_credit;
+  clv_heap_credit = 0;
+  for (unsigned c = 0; c < CLV_TCACHE_CLASSES; c++) {
+    uint8_t *p = clv_tcache_head[c];
+    clv_tcache_head[c] = 0;
+    clv_tcache_cnt[c] = 0;
+    uint64_t sz = (uint64_t)(c + 1u) * 16u;
+    uint64_t bc = clv_heap_cost(sz);
+    while (p) {
+      uint8_t *next = clv_ptr_ld(p);
+      refund += bc;
+      free(p - 16);
+      p = next;
+    }
+  }
+  if (refund) __atomic_fetch_sub(&clv_heap_used, refund, __ATOMIC_RELAXED);
+}
 #endif
 
 #ifdef CLV_HEAP_SLABS
@@ -436,14 +561,54 @@ static __attribute__((noinline)) uint8_t *clv_slab_refill(unsigned c) {
  * counted), else counter += cost - refund. The caller checked cost <= CLV_HEAP_LIMIT. */
 static inline __attribute__((unused)) void clv_heap_charge_cost(uint64_t cost, uint64_t refund) {
 #ifdef CLV_HEAP_ATOMIC
+#ifdef CLV_HEAP_TCACHE
+  /* Fast thread-local byte-credit reserve when heap limit is >= 1 MiB: avoids hammering
+   * global clv_heap_used CAS on every allocation while keeping total live memory strictly
+   * bounded by CLV_HEAP_LIMIT (credit is already charged against clv_heap_used). */
+  if ((uint64_t)CLV_HEAP_LIMIT >= (UINT64_C(1) << 20)) {
+    if (cost <= clv_heap_credit) {
+      clv_heap_credit -= cost;
+      clv_heap_credit += refund;
+      if (clv_heap_credit > CLV_HEAP_CREDIT_MAX) {
+        uint64_t ret = clv_heap_credit - CLV_HEAP_CREDIT_BATCH;
+        clv_heap_credit = CLV_HEAP_CREDIT_BATCH;
+        __atomic_fetch_sub(&clv_heap_used, ret, __ATOMIC_RELAXED);
+      }
+      return;
+    }
+    if (cost <= CLV_HEAP_CREDIT_BATCH) {
+      uint64_t topup = CLV_HEAP_CREDIT_BATCH;
+      uint64_t old = __atomic_load_n(&clv_heap_used, __ATOMIC_RELAXED);
+      while (topup <= (uint64_t)CLV_HEAP_LIMIT - old) {
+        if (__atomic_compare_exchange_n(&clv_heap_used, &old, old + topup, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+          clv_heap_credit += topup - cost + refund;
+          return;
+        }
+      }
+    }
+  }
+#endif
+  int flushed = 0;
   uint64_t old = __atomic_load_n(&clv_heap_used, __ATOMIC_RELAXED);
   do {
-    if (cost > (uint64_t)CLV_HEAP_LIMIT - old) __builtin_trap();
+    if (cost > (uint64_t)CLV_HEAP_LIMIT - old) {
+#ifdef CLV_HEAP_TCACHE
+      if (!flushed) {
+        flushed = 1;
+        clv_tcache_flush();
+        old = __atomic_load_n(&clv_heap_used, __ATOMIC_RELAXED);
+        continue;
+      }
+#endif
+      clv_heap_abort();
+    }
   } while (!__atomic_compare_exchange_n(&clv_heap_used, &old,
                                         old + cost - refund, 1,
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+  (void)flushed;
 #else
-  if (cost > (uint64_t)CLV_HEAP_LIMIT - clv_heap_used) __builtin_trap();
+  if (cost > (uint64_t)CLV_HEAP_LIMIT - clv_heap_used) clv_heap_abort();
   clv_heap_used = clv_heap_used + cost - refund;
 #endif
 }
@@ -512,9 +677,34 @@ static inline __attribute__((unused)) uint8_t *clv_hblock(uint64_t size, uint32_
 }
 
 static __attribute__((unused)) uint8_t *clv_halloc(uint64_t size, uint32_t align) {
+#ifdef CLV_HEAP_TCACHE
+  uint32_t a = clv_norm_align(align);
+#ifdef CLV_HEAP_ARENAS
+  if (!CLV_ARENA_OPEN && a <= 16u && size >= 1u && size <= 16u * CLV_TCACHE_CLASSES) {
+#else
+  if (a <= 16u && size >= 1u && size <= 16u * CLV_TCACHE_CLASSES) {
+#endif
+    unsigned c = (unsigned)((size - 1u) >> 4);
+    uint8_t *p = clv_tcache_head[c];
+    if (p) {
+      clv_tcache_head[c] = clv_ptr_ld(p);
+      clv_tcache_cnt[c]--;
+      __builtin_memset(p, 0, (size_t)(c + 1u) * 16u);
+      return p;
+    }
+    uint64_t rsize = (uint64_t)(c + 1u) * 16u;
+    uint64_t cost;
+    if (!clv_heap_cost_checked(rsize, &cost)) clv_heap_abort();
+    clv_heap_charge_cost(cost, 0);
+    return clv_hblock(rsize, 16u, 1);
+  }
+#endif
   uint64_t cost;
-  if (!clv_heap_cost_checked(size, &cost)) __builtin_trap();
+  if (!clv_heap_cost_checked(size, &cost)) clv_heap_abort();
   clv_heap_charge_cost(cost, 0);
+#ifdef CLV_HEAP_ARENAS
+  if (CLV_ARENA_OPEN) return clv_arena_alloc(size, cost, 1);
+#endif
   return clv_hblock(size, align, 1);
 }
 
@@ -535,12 +725,41 @@ static __attribute__((unused)) void clv_hfree(uint8_t *p) {
     return;
   }
 #endif
+#ifdef CLV_HEAP_ARENAS
+  if (clv_arena_owns(p)) return;
+#endif
   uint64_t size, meta;
   __builtin_memcpy(&size, p - 16, 8);
   __builtin_memcpy(&meta, p - 8, 8);
   uint32_t off = (uint32_t)meta;
+#ifdef CLV_HEAP_TCACHE
+  uint32_t align = (uint32_t)(meta >> 32);
+  if (align == 16u && off == 16u && size >= 16u && size <= 16u * CLV_TCACHE_CLASSES && (size & 15u) == 0) {
+    unsigned c = (unsigned)((size >> 4) - 1u);
+    if (clv_tcache_cnt[c] < CLV_TCACHE_MAX) {
+      clv_ptr_st(p, clv_tcache_head[c]);
+      clv_tcache_head[c] = p;
+      clv_tcache_cnt[c]++;
+      return;
+    }
+  }
+#endif
 #ifdef CLV_HEAP_ATOMIC
-  __atomic_fetch_sub(&clv_heap_used, clv_heap_cost(size), __ATOMIC_RELAXED);
+  uint64_t fcost = clv_heap_cost(size);
+#ifdef CLV_HEAP_TCACHE
+  if ((uint64_t)CLV_HEAP_LIMIT >= (UINT64_C(1) << 20) && fcost <= CLV_HEAP_CREDIT_BATCH) {
+    clv_heap_credit += fcost;
+    if (clv_heap_credit > CLV_HEAP_CREDIT_MAX) {
+      uint64_t ret = clv_heap_credit - CLV_HEAP_CREDIT_BATCH;
+      clv_heap_credit = CLV_HEAP_CREDIT_BATCH;
+      __atomic_fetch_sub(&clv_heap_used, ret, __ATOMIC_RELAXED);
+    }
+  } else {
+    __atomic_fetch_sub(&clv_heap_used, fcost, __ATOMIC_RELAXED);
+  }
+#else
+  __atomic_fetch_sub(&clv_heap_used, fcost, __ATOMIC_RELAXED);
+#endif
 #else
   clv_heap_used -= clv_heap_cost(size);
 #endif
@@ -552,9 +771,12 @@ static __attribute__((unused)) void clv_hfree(uint8_t *p) {
 /* `Inst.hrealloc` (the comment at the top). */
 static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) {
   uint64_t cost;
-  if (!clv_heap_cost_checked(size, &cost)) __builtin_trap();
+  if (!clv_heap_cost_checked(size, &cost)) clv_heap_abort();
   if (!p) {
     clv_heap_charge_cost(cost, 0);
+#ifdef CLV_HEAP_ARENAS
+    if (CLV_ARENA_OPEN) return clv_arena_alloc(size, cost, 0);
+#endif
     return clv_hblock(size, 16u, 0);
   }
 #ifdef CLV_HEAP_SLABS
@@ -570,6 +792,12 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
     clv_ptr_st(p, clv_slab_free[c]);
     clv_slab_free[c] = p;
     return n;
+  }
+#endif
+#ifdef CLV_HEAP_ARENAS
+  if (clv_arena_owns(p)) {
+    clv_heap_charge_cost(cost, 0);
+    return clv_arena_realloc(p, size, cost);
   }
 #endif
   uint64_t old, meta;
@@ -606,23 +834,44 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
   if (size > old) CLV_POISON(raw + 16 + old, size - old);
   return raw + 16;
 }
+#ifdef CLV_HEAP_ARENAS
+static uint8_t *clv_arena_chunk_new(uint64_t n) {
+  if (n > (uint64_t)SIZE_MAX) abort();
+  uint8_t *c = (uint8_t *)malloc((size_t)n);
+  if (!c) abort();
+  return c;
+}
+static void clv_arena_chunk_del(uint8_t *c) { free(c); }
+static void clv_heap_uncharge(uint64_t c) {
+#ifdef CLV_HEAP_ATOMIC
+  __atomic_fetch_sub(&clv_heap_used, c, __ATOMIC_RELAXED);
+#else
+  clv_heap_used -= c;
+#endif
+}
+#endif
 #endif
 
 
 extern void clever_io_write(uint8_t *a0, uint8_t *a1, uint64_t a2);
 extern void clever_io_println(uint8_t *a0, uint8_t *a1, uint64_t a2);
 extern void clever_io_print_u64(uint8_t *a0, uint64_t a1);
+extern uint64_t clever_io_term(uint8_t *a0);
 extern uint64_t ioInput(uint64_t a0, uint64_t a1);
 extern uint64_t clever_io_read_byte(uint8_t *a0);
 extern uint64_t clever_io_read(uint8_t *a0, uint8_t *a1, uint64_t a2);
+extern uint64_t clever_io_read_some(uint8_t *a0, uint8_t *a1, uint64_t a2);
+extern uint64_t clever_io_raw(uint8_t *a0, uint64_t a1);
 extern uint64_t ioClock(uint64_t a0, uint64_t a1);
 extern uint64_t ioWall(uint64_t a0, uint64_t a1);
 extern uint64_t clever_io_clock_now(uint8_t *a0);
 extern uint64_t clever_io_wall_now(uint8_t *a0);
-extern uint64_t ioRandom(uint64_t a0);
+extern uint64_t clever_io_clock_deadline(uint8_t *a0, uint64_t a1);
+extern uint64_t ioRandom(uint64_t a0, uint64_t a1);
 extern uint64_t clever_io_random(uint8_t *a0);
-extern uint64_t ioFsAnswer(uint64_t a0);
-extern uint64_t ioFsByte(uint64_t a0, uint64_t a1);
+extern uint64_t clever_io_random_fill(uint8_t *a0, uint8_t *a1, uint64_t a2);
+extern uint64_t ioFsAnswer(uint64_t a0, uint64_t a1);
+extern uint64_t ioFsByte(uint64_t a0, uint64_t a1, uint64_t a2);
 extern uint64_t clever_fs_open(uint8_t *a0, uint8_t *a1, uint64_t a2, uint64_t a3);
 extern uint64_t clever_fs_read(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
 extern uint64_t clever_fs_write(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
@@ -634,6 +883,17 @@ extern uint64_t clever_fs_mkdir(uint8_t *a0, uint8_t *a1, uint64_t a2);
 extern uint64_t clever_fs_remove(uint8_t *a0, uint8_t *a1, uint64_t a2);
 extern uint64_t clever_fs_entry(uint8_t *a0, uint8_t *a1, uint64_t a2, uint64_t a3, uint8_t *a4, uint64_t a5);
 extern uint64_t clever_fs_open_dir(uint8_t *a0, uint8_t *a1, uint64_t a2);
+extern uint64_t clever_fs_scan_open(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+extern uint64_t clever_fs_scan_read(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+extern uint64_t clever_fs_scan_read_full(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint64_t a4);
+extern uint64_t clever_fs_scan_read_slim(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint64_t a4);
+extern uint64_t clever_fs_scan_read_names(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+extern uint64_t clever_fs_scan_read_file(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint8_t *a4, uint64_t a5);
+extern uint64_t clever_fs_scan_close(uint8_t *a0, uint64_t a1);
+extern uint64_t clever_fs_scan_unlink(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint64_t a4);
+extern uint64_t clever_fs_scan_open_file(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+extern uint64_t clever_fs_close_dir(uint8_t *a0);
+extern uint64_t clever_fs_move_to(uint8_t *a0, uint8_t *a1, uint64_t a2, uint8_t *a3, uint8_t *a4, uint64_t a5);
 extern uint64_t clever_fs_read_at(uint8_t *a0, uint64_t a1, uint64_t a2, uint8_t *a3, uint64_t a4);
 extern uint64_t clever_fs_write_at(uint8_t *a0, uint64_t a1, uint64_t a2, uint8_t *a3, uint64_t a4);
 extern uint64_t clever_fs_seek(uint8_t *a0, uint64_t a1, uint64_t a2);
@@ -642,6 +902,14 @@ extern uint64_t clever_fs_sync(uint8_t *a0, uint64_t a1);
 extern uint64_t clever_fs_sync_dir(uint8_t *a0, uint8_t *a1, uint64_t a2);
 extern uint64_t clever_fs_rename(uint8_t *a0, uint8_t *a1, uint64_t a2, uint8_t *a3, uint64_t a4);
 extern uint64_t clever_fs_mtime(uint8_t *a0, uint8_t *a1, uint64_t a2);
+extern uint64_t clever_fs_stat(uint8_t *a0, uint8_t *a1, uint64_t a2, uint8_t *a3, uint64_t a4);
+extern uint64_t clever_fs_read_link(uint8_t *a0, uint8_t *a1, uint64_t a2, uint8_t *a3, uint64_t a4);
+extern uint64_t clever_fs_map_open(uint8_t *a0, uint8_t *a1, uint64_t a2);
+extern uint64_t clever_fs_map_len(uint8_t *a0, uint64_t a1);
+extern uint64_t clever_fs_map_direct(uint8_t *a0, uint64_t a1);
+extern uint64_t clever_fs_map_read(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+extern uint8_t * clever_fs_map_view(uint8_t *a0, uint64_t a1, uint64_t a2);
+extern uint64_t clever_fs_map_close(uint8_t *a0, uint64_t a1);
 extern uint64_t ioNetAnswer(uint64_t a0, uint64_t a1);
 extern uint64_t ioNetByte(uint64_t a0, uint64_t a1, uint64_t a2);
 extern uint64_t clever_net_connect(uint8_t *a0, uint8_t *a1, uint64_t a2, uint64_t a3);
@@ -666,11 +934,38 @@ extern uint64_t clever_net_udp_send_to(uint8_t *a0, uint64_t a1, uint8_t *a2, ui
 extern uint64_t clever_net_udp_recv_from(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint8_t *a4, uint64_t a5);
 extern uint64_t clever_net_udp_port(uint8_t *a0, uint64_t a1);
 extern uint64_t clever_net_udp_close(uint8_t *a0, uint64_t a1);
+extern uint64_t clever_net_listen_reuseport(uint8_t *a0, uint8_t *a1, uint64_t a2, uint64_t a3);
+extern uint64_t clever_net_accept_nb(uint8_t *a0, uint64_t a1);
+extern uint64_t clever_net_set_nonblock(uint8_t *a0, uint64_t a1);
+extern uint64_t clever_net_send2(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint8_t *a4, uint64_t a5);
+extern uint64_t clever_net_send_file(uint8_t *a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
+extern uint64_t clever_net_watch_batch(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+extern uint64_t clever_net_connect_start(uint8_t *a0, uint8_t *a1, uint64_t a2, uint64_t a3);
+extern uint64_t clever_net_connect_check(uint8_t *a0, uint64_t a1);
+extern uint64_t clever_net_trap_signals(uint8_t *a0);
+extern uint64_t clever_net_stopped(uint8_t *a0);
 extern uint64_t ioArgCount(void);
+extern uint64_t ioCpuCount(void);
 extern uint64_t ioArgLen(uint64_t a0);
 extern uint64_t ioArgByte(uint64_t a0, uint64_t a1);
 extern uint64_t ioEnvLen(uint8_t *a0, uint64_t a1);
 extern uint64_t ioEnvByte(uint8_t *a0, uint64_t a1, uint64_t a2);
+extern uint64_t ioJitAnswer(uint64_t a0, uint64_t a1);
+extern uint64_t ioJitByte(uint64_t a0, uint64_t a1, uint64_t a2);
+extern uint64_t ioJitWord(uint64_t a0, uint64_t a1, uint64_t a2);
+extern uint64_t clever_jit_alloc(uint8_t *a0, uint8_t *a1, uint64_t a2);
+extern uint64_t clever_jit_call4(uint8_t *a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+extern uint64_t clever_jit_call_mem(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint64_t a4, uint64_t a5);
+extern uint64_t clever_jit_free(uint8_t *a0, uint64_t a1);
+extern uint64_t clever_jit_exec_addr(uint8_t *a0, uint64_t a1);
+extern bool clever_jit_write_exec(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3);
+extern uint64_t clever_jit_alloc_guarded(uint8_t *a0, uint64_t a1, uint64_t a2);
+extern bool clever_jit_grow_guarded(uint8_t *a0, uint64_t a1, uint64_t a2, uint64_t a3);
+extern void clever_jit_free_guarded(uint8_t *a0, uint64_t a1, uint64_t a2);
+extern bool clever_jit_write_guarded(uint8_t *a0, uint64_t a1, uint64_t a2, uint8_t *a3, uint64_t a4);
+extern bool clever_jit_read_guarded(uint8_t *a0, uint64_t a1, uint64_t a2, uint8_t *a3, uint64_t a4);
+extern uint64_t clever_jit_call_guarded(uint8_t *a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
+extern uint64_t clever_jit_call_guarded_vm(uint8_t *a0, uint64_t a1, uint8_t *a2, uint64_t a3, uint8_t *a4, uint64_t a5);
 
 uint64_t cdb_open(uint8_t *restrict v0_ctl, uint64_t v1_ctl_len, uint8_t *restrict v2_cache, uint64_t v3_cache_len, uint8_t *restrict v4_wal, uint64_t v5_wal_len, uint8_t *restrict v6_io, uint64_t v7_io_len, uint8_t *restrict v8_fs, const uint8_t *restrict v9_path, uint64_t v10_path_len, uint64_t v11_maxPages, uint64_t v12_frames, uint64_t v13_sync, uint64_t v14_group, uint64_t v15_ckptBytes);
 uint64_t cdb_ctl_words(uint64_t v0_maxPages, uint64_t v1_frames);
@@ -829,7 +1124,7 @@ static uint64_t clv_f153_cdb__pageIn_Fs_(uint8_t *restrict v0_c, uint64_t v1_c_l
 static uint64_t clv_f154_cdb__replayPut_Fs_(uint8_t *restrict v0_c, uint64_t v1_c_len, uint8_t *restrict v2_m, uint64_t v3_m_len, const uint8_t *restrict v4_w, uint64_t v5_w_len, uint8_t *restrict v6_d, const uint8_t *restrict v7_o, uint64_t v8_o_len, uint64_t v9_kp, uint64_t v10_klen, uint64_t v11_vlen) __attribute__((unused));
 static uint64_t clv_f155_cdb__replayDelete_Fs_(uint8_t *restrict v0_c, uint64_t v1_c_len, uint8_t *restrict v2_m, uint64_t v3_m_len, const uint8_t *restrict v4_w, uint64_t v5_w_len, uint8_t *restrict v6_d, const uint8_t *restrict v7_o, uint64_t v8_o_len, uint64_t v9_kp, uint64_t v10_klen) __attribute__((unused));
 static uint8_t * clv_f156_clv_buf_allocu(uint64_t v0_cap, uint64_t v1_len, uint64_t v2_esz) __attribute__((unused));
-static uint8_t * clv_f157_clv_buf_reserve(uint8_t *restrict v0_h, uint64_t v1_need, uint64_t v2_esz, uint64_t v3_mincap) __attribute__((unused));
+static uint8_t * clv_f157_clv_buf_reserve(uint8_t *v0_h, uint64_t v1_need, uint64_t v2_esz, uint64_t v3_mincap) __attribute__((unused));
 
 /* data segment cdb__CRC_T (8192 bytes) */
 static _Alignas(4) __attribute__((unused)) const uint8_t clv_d0_cdb__CRC_T[8192] = {
@@ -49778,7 +50073,7 @@ uint64_t clv_f150_cdb__recover_Fs_(uint8_t *restrict v0_c, uint64_t v1_c_len, ui
       if (v28_oob) {
         __builtin_trap(); /* index out of bounds */
       }
-      { size_t clv_n = (size_t)UINT64_C(4096); if (clv_n > 0) __builtin_memset(v6_o, (int)0u, clv_n); }
+      { size_t clv_n = (size_t)UINT64_C(4096); if (clv_n > 0) __builtin_memset(v6_o, (uint8_t)0u, clv_n); }
       v30_t = v24_slot << ((unsigned)(UINT64_C(12)) & 63u);
       v171_h = v13_call;
       { /* block opt_inline_170_exit */
@@ -54117,7 +54412,7 @@ uint8_t * clv_f156_clv_buf_allocu(uint64_t v0_cap, uint64_t v1_len, uint64_t v2_
 }
 
 /* Flow function clv_buf_reserve */
-uint8_t * clv_f157_clv_buf_reserve(uint8_t *restrict v0_h, uint64_t v1_need, uint64_t v2_esz, uint64_t v3_mincap) {
+uint8_t * clv_f157_clv_buf_reserve(uint8_t *v0_h, uint64_t v1_need, uint64_t v2_esz, uint64_t v3_mincap) {
   uint64_t v4_rc = 0;
   uint64_t v5_len = 0;
   uint64_t v6_cap = 0;
