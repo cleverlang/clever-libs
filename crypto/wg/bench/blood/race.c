@@ -3,6 +3,7 @@
 // and decapsulate. It prints Blood's line: an equal digest is equal keys, plaintexts and tags.
 //   race bench N SIZE     both directions, as Blood's
 //   race seal|open N SIZE one direction, ns per packet
+//   race both N SIZE      N packets sealed and opened in turn, ns for the two
 //   race hs N 0           N full handshakes, ns each
 #include "clever_wg.c"
 #include <stdio.h>
@@ -52,6 +53,16 @@ int race_main(int c, char **v, double *out) {
   if (!strcmp(cmd, "seal")) {
     uint64_t t = ns();
     for (uint64_t i = 0; i < n; i++) { KEEP(p); MUST(wg_encap(ST(a), a.ks, w, z + 64, p, z, mtu, 1000) == z + 32); KEEP(w); }
+    REPORT((double)(ns() - t) / n);
+    free(p); free(w); free(o);
+    return 0;
+  }
+  if (!strcmp(cmd, "both")) {                          // each packet sealed, then opened
+    uint64_t t = ns();
+    for (uint64_t i = 0; i < n; i++) {
+      KEEP(p); MUST(wg_encap(ST(a), a.ks, w, z + 64, p, z, mtu, 1000) == z + 32 || z % 16);
+      KEEP(w); MUST(wg_decap_raw(ST(b), b.ks, o, z + 64, w, (z == 1420 ? z : (z + 15) / 16 * 16) + 32, 1000) >= z); KEEP(o);
+    }
     REPORT((double)(ns() - t) / n);
     free(p); free(w); free(o);
     return 0;

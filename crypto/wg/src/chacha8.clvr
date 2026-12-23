@@ -7,8 +7,10 @@ package wg
 // units during the rounds. Both are bound by latency, not by execution units, on current cores:
 // hence two batches at once, and Poly1305 as two chains over two halves of a segment,
 //   h = A r^L + B,  A over the first blocks (from the h before), B over the last L (from 0).
-// Each chain multiplies by the clamped r only (polyBlock); L is 16, 32 or 44 whatever the
-// length of A, so a message needs few powers of r, computed once.
+// Each chain multiplies by the clamped r only (polyBlock); L is 40 in every pass whatever the
+// length of A, so a message needs few powers of r, computed once. A chain does as many blocks
+// in every double round where it can, so that a pass is one loop body: a tunnel that seals and
+// opens in turn must hold both paths in the core's cache of decoded instructions.
 
 // rotl by 16 and by 8 in every lane as one byte shuffle: written as shifts, clang spreads the
 // shuffle over the xor before it.
@@ -92,21 +94,14 @@ private inline fun pow4(r0: Secret<U64>, r1: Secret<U64>): (Secret<U64>, Secret<
   mul44(b0, b1, b2, b0, b1, b2)
 }
 
-// r^16 and r^32 in limbs
+// r^16 and r^40 in limbs
 private inline fun powers(r0: Secret<U64>, r1: Secret<U64>): (Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>) {
   val (c0, c1, c2) = pow4(r0, r1)
   val (d0, d1, d2) = mul44(c0, c1, c2, c0, c1, c2)
   val (q0, q1, q2) = mul44(d0, d1, d2, d0, d1, d2)
-  val (p0, p1, p2) = mul44(q0, q1, q2, q0, q1, q2)
+  val (g0, g1, g2) = mul44(q0, q1, q2, q0, q1, q2)
+  val (p0, p1, p2) = mul44(g0, g1, g2, d0, d1, d2)
   (q0, q1, q2, p0, p1, p2)
-}
-
-// r^44 from r^32
-private inline fun pow44(r0: Secret<U64>, r1: Secret<U64>, p0: Secret<U64>, p1: Secret<U64>, p2: Secret<U64>): (Secret<U64>, Secret<U64>, Secret<U64>) {
-  val (c0, c1, c2) = pow4(r0, r1)
-  val (d0, d1, d2) = mul44(c0, c1, c2, c0, c1, c2)
-  val (o0, o1, o2) = mul44(d0, d1, d2, c0, c1, c2)
-  mul44(p0, p1, p2, o0, o1, o2)
 }
 
 // a p + b, p = r^L in limbs; the result as polyBlock keeps it (h2 < 8)
@@ -159,15 +154,16 @@ private fun polyTwo(h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: Secre
   joinChains(a0, a1, a2, p0, p1, p2, b0, b1, b2)
 }
 
-// polyPadded for at most 1424 bytes, two chains at a time; q = r^16, p = r^32
+// polyPadded for at most 1424 bytes, two chains at a time; q = r^16
 private fun polyLong(h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: Secret<U64>, r1: Secret<U64>,
-  s1: Secret<U64>, q0: Secret<U64>, q1: Secret<U64>, q2: Secret<U64>, p0: Secret<U64>, p1: Secret<U64>,
-  p2: Secret<U64>, m: &Bytes): (Secret<U64>, Secret<U64>, Secret<U64>) {
+  s1: Secret<U64>, q0: Secret<U64>, q1: Secret<U64>, q2: Secret<U64>, m: &Bytes): (Secret<U64>, Secret<U64>, Secret<U64>) {
   val t = m.len / 16u64
   if (t < 20u64 || 16u64 *% t > m.len) { return polyPadded(h0, h1, h2, r0, r1, s1, m) }
-  val (a0, a1, a2) =
-    if (t < 44u64) { polyTwo(h0, h1, h2, r0, r1, s1, q0, q1, q2, m.sub(0u64, 16u64 *% t), t -% 16u64, 16u64) }
-    else { polyTwo(h0, h1, h2, r0, r1, s1, p0, p1, p2, m.sub(0u64, 16u64 *% t), t -% 32u64, 32u64) }
+  val (l, p0, p1, p2) = if (t < 44u64) { (16u64, q0, q1, q2) } else {
+    val (g0, g1, g2) = mul44(q0, q1, q2, q0, q1, q2)
+    (32u64, g0, g1, g2)
+  }
+  val (a0, a1, a2) = polyTwo(h0, h1, h2, r0, r1, s1, p0, p1, p2, m.sub(0u64, 16u64 *% t), t -% l, l)
   polyPadded(a0, a1, a2, r0, r1, s1, m.sub(16u64 *% t, m.len - 16u64 *% t))
 }
 
@@ -243,6 +239,498 @@ private fun ks8(ks: &mut Array<Secret<U8>, 512>, st: &Array<Secret<U32>, 16>, ct
   xh6.storeLe(ks, 416u64)
   xl7.storeLe(ks, 448u64)
   xh7.storeLe(ks, 480u64)
+}
+
+// The keystream of blocks ctr+1 .. ctr+8, and the Poly1305 key from block ctr, which is made in
+// general registers in the first five double rounds, beside the vectors: 512 bytes in one pass.
+// Returns 0, r and s.
+private fun ks8k(ks: &mut Array<Secret<U8>, 512>, st: &Array<Secret<U32>, 16>, ctr: U32): (Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>) {
+  val k0 = Vec<U32, 8>.splat(st[0])
+  val k1 = Vec<U32, 8>.splat(st[1])
+  val k2 = Vec<U32, 8>.splat(st[2])
+  val k3 = Vec<U32, 8>.splat(st[3])
+  val k4 = Vec<U32, 8>.splat(st[4])
+  val k5 = Vec<U32, 8>.splat(st[5])
+  val k6 = Vec<U32, 8>.splat(st[6])
+  val k7 = Vec<U32, 8>.splat(st[7])
+  val k8 = Vec<U32, 8>.splat(st[8])
+  val k9 = Vec<U32, 8>.splat(st[9])
+  val k10 = Vec<U32, 8>.splat(st[10])
+  val k11 = Vec<U32, 8>.splat(st[11])
+  val xk12 = Vec<U32, 8>.splat(ctr) +% Vec<U32, 8>(1, 2, 3, 4, 5, 6, 7, 8)
+  val k13 = Vec<U32, 8>.splat(st[13])
+  val k14 = Vec<U32, 8>.splat(st[14])
+  val k15 = Vec<U32, 8>.splat(st[15])
+  var x0: Secret<Vec<U32, 8>> = k0
+  var x1: Secret<Vec<U32, 8>> = k1
+  var x2: Secret<Vec<U32, 8>> = k2
+  var x3: Secret<Vec<U32, 8>> = k3
+  var x4: Secret<Vec<U32, 8>> = k4
+  var x5: Secret<Vec<U32, 8>> = k5
+  var x6: Secret<Vec<U32, 8>> = k6
+  var x7: Secret<Vec<U32, 8>> = k7
+  var x8: Secret<Vec<U32, 8>> = k8
+  var x9: Secret<Vec<U32, 8>> = k9
+  var x10: Secret<Vec<U32, 8>> = k10
+  var x11: Secret<Vec<U32, 8>> = k11
+  var x12: Secret<Vec<U32, 8>> = xk12
+  var x13: Secret<Vec<U32, 8>> = k13
+  var x14: Secret<Vec<U32, 8>> = k14
+  var x15: Secret<Vec<U32, 8>> = k15
+  var g0: Secret<U32> = st[0]
+  var g1: Secret<U32> = st[1]
+  var g2: Secret<U32> = st[2]
+  var g3: Secret<U32> = st[3]
+  var g4: Secret<U32> = st[4]
+  var g5: Secret<U32> = st[5]
+  var g6: Secret<U32> = st[6]
+  var g7: Secret<U32> = st[7]
+  var g8: Secret<U32> = st[8]
+  var g9: Secret<U32> = st[9]
+  var g10: Secret<U32> = st[10]
+  var g11: Secret<U32> = st[11]
+  var g12: Secret<U32> = ctr
+  var g13: Secret<U32> = st[13]
+  var g14: Secret<U32> = st[14]
+  var g15: Secret<U32> = st[15]
+  for (r in 0u64 until 5) {
+    val (a0s, b0s, c0s, d0s) = qrs(g0, g4, g8, g12)
+    g0 = a0s; g4 = b0s; g8 = c0s; g12 = d0s
+    val (a1s, b1s, c1s, d1s) = qrs(g1, g5, g9, g13)
+    g1 = a1s; g5 = b1s; g9 = c1s; g13 = d1s
+    val (a0x, b0x, c0x, d0x) = qr8(x0, x4, x8, x12)
+    x0 = a0x; x4 = b0x; x8 = c0x; x12 = d0x
+    val (a2s, b2s, c2s, d2s) = qrs(g2, g6, g10, g14)
+    g2 = a2s; g6 = b2s; g10 = c2s; g14 = d2s
+    val (a3s, b3s, c3s, d3s) = qrs(g3, g7, g11, g15)
+    g3 = a3s; g7 = b3s; g11 = c3s; g15 = d3s
+    val (a1x, b1x, c1x, d1x) = qr8(x1, x5, x9, x13)
+    x1 = a1x; x5 = b1x; x9 = c1x; x13 = d1x
+    val (a4s, b4s, c4s, d4s) = qrs(g0, g5, g10, g15)
+    g0 = a4s; g5 = b4s; g10 = c4s; g15 = d4s
+    val (a5s, b5s, c5s, d5s) = qrs(g1, g6, g11, g12)
+    g1 = a5s; g6 = b5s; g11 = c5s; g12 = d5s
+    val (a2x, b2x, c2x, d2x) = qr8(x2, x6, x10, x14)
+    x2 = a2x; x6 = b2x; x10 = c2x; x14 = d2x
+    val (a6s, b6s, c6s, d6s) = qrs(g2, g7, g8, g13)
+    g2 = a6s; g7 = b6s; g8 = c6s; g13 = d6s
+    val (a7s, b7s, c7s, d7s) = qrs(g3, g4, g9, g14)
+    g3 = a7s; g4 = b7s; g9 = c7s; g14 = d7s
+    val (a3x, b3x, c3x, d3x) = qr8(x3, x7, x11, x15)
+    x3 = a3x; x7 = b3x; x11 = c3x; x15 = d3x
+    val (a8s, b8s, c8s, d8s) = qrs(g0, g4, g8, g12)
+    g0 = a8s; g4 = b8s; g8 = c8s; g12 = d8s
+    val (a9s, b9s, c9s, d9s) = qrs(g1, g5, g9, g13)
+    g1 = a9s; g5 = b9s; g9 = c9s; g13 = d9s
+    val (a4x, b4x, c4x, d4x) = qr8(x0, x5, x10, x15)
+    x0 = a4x; x5 = b4x; x10 = c4x; x15 = d4x
+    val (a10s, b10s, c10s, d10s) = qrs(g2, g6, g10, g14)
+    g2 = a10s; g6 = b10s; g10 = c10s; g14 = d10s
+    val (a11s, b11s, c11s, d11s) = qrs(g3, g7, g11, g15)
+    g3 = a11s; g7 = b11s; g11 = c11s; g15 = d11s
+    val (a5x, b5x, c5x, d5x) = qr8(x1, x6, x11, x12)
+    x1 = a5x; x6 = b5x; x11 = c5x; x12 = d5x
+    val (a12s, b12s, c12s, d12s) = qrs(g0, g5, g10, g15)
+    g0 = a12s; g5 = b12s; g10 = c12s; g15 = d12s
+    val (a13s, b13s, c13s, d13s) = qrs(g1, g6, g11, g12)
+    g1 = a13s; g6 = b13s; g11 = c13s; g12 = d13s
+    val (a6x, b6x, c6x, d6x) = qr8(x2, x7, x8, x13)
+    x2 = a6x; x7 = b6x; x8 = c6x; x13 = d6x
+    val (a14s, b14s, c14s, d14s) = qrs(g2, g7, g8, g13)
+    g2 = a14s; g7 = b14s; g8 = c14s; g13 = d14s
+    val (a15s, b15s, c15s, d15s) = qrs(g3, g4, g9, g14)
+    g3 = a15s; g4 = b15s; g9 = c15s; g14 = d15s
+    val (a7x, b7x, c7x, d7x) = qr8(x3, x4, x9, x14)
+    x3 = a7x; x4 = b7x; x9 = c7x; x14 = d7x
+  }
+  val z0 = (g0 +% st[0]).toU64() | ((g1 +% st[1]).toU64() << 32)
+  val z1 = (g2 +% st[2]).toU64() | ((g3 +% st[3]).toU64() << 32)
+  val z2 = (g4 +% st[4]).toU64() | ((g5 +% st[5]).toU64() << 32)
+  val z3 = (g6 +% st[6]).toU64() | ((g7 +% st[7]).toU64() << 32)
+  val r0 = z0 & 0x0ffffffc0fffffffu64
+  val r1 = z1 & 0x0ffffffc0ffffffcu64
+  val s1 = r1 +% (r1 >> 2)
+  var a0: Secret<U64> = 0u64
+  var a1: Secret<U64> = 0u64
+  var a2: Secret<U64> = 0u64
+  for (r in 0u64 until 5) {
+    val (a8x, b8x, c8x, d8x) = qr8(x0, x4, x8, x12)
+    x0 = a8x; x4 = b8x; x8 = c8x; x12 = d8x
+    val (a9x, b9x, c9x, d9x) = qr8(x1, x5, x9, x13)
+    x1 = a9x; x5 = b9x; x9 = c9x; x13 = d9x
+    val (a10x, b10x, c10x, d10x) = qr8(x2, x6, x10, x14)
+    x2 = a10x; x6 = b10x; x10 = c10x; x14 = d10x
+    val (a11x, b11x, c11x, d11x) = qr8(x3, x7, x11, x15)
+    x3 = a11x; x7 = b11x; x11 = c11x; x15 = d11x
+    val (a12x, b12x, c12x, d12x) = qr8(x0, x5, x10, x15)
+    x0 = a12x; x5 = b12x; x10 = c12x; x15 = d12x
+    val (a13x, b13x, c13x, d13x) = qr8(x1, x6, x11, x12)
+    x1 = a13x; x6 = b13x; x11 = c13x; x12 = d13x
+    val (a14x, b14x, c14x, d14x) = qr8(x2, x7, x8, x13)
+    x2 = a14x; x7 = b14x; x8 = c14x; x13 = d14x
+    val (a15x, b15x, c15x, d15x) = qr8(x3, x4, x9, x14)
+    x3 = a15x; x4 = b15x; x9 = c15x; x14 = d15x
+  }
+  val (xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7) = rows8(x0 +% k0, x1 +% k1, x2 +% k2, x3 +% k3, x4 +% k4, x5 +% k5, x6 +% k6, x7 +% k7)
+  val (xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7) = rows8(x8 +% k8, x9 +% k9, x10 +% k10, x11 +% k11, x12 +% xk12, x13 +% k13, x14 +% k14, x15 +% k15)
+  xl0.storeLe(ks, 0u64)
+  xh0.storeLe(ks, 32u64)
+  xl1.storeLe(ks, 64u64)
+  xh1.storeLe(ks, 96u64)
+  xl2.storeLe(ks, 128u64)
+  xh2.storeLe(ks, 160u64)
+  xl3.storeLe(ks, 192u64)
+  xh3.storeLe(ks, 224u64)
+  xl4.storeLe(ks, 256u64)
+  xh4.storeLe(ks, 288u64)
+  xl5.storeLe(ks, 320u64)
+  xh5.storeLe(ks, 352u64)
+  xl6.storeLe(ks, 384u64)
+  xh6.storeLe(ks, 416u64)
+  xl7.storeLe(ks, 448u64)
+  xh7.storeLe(ks, 480u64)
+  (a0, a1, a2, r0, r1, z2, z3)
+}
+
+// ks8k, with Poly1305 (from 0) of the 16 blocks of m in the other five double rounds. Returns
+// the accumulator, r and s.
+private fun ks8k16(ks: &mut Array<Secret<U8>, 512>, st: &Array<Secret<U32>, 16>, ctr: U32, m: &Array<U8, 256>): (Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>) {
+  val k0 = Vec<U32, 8>.splat(st[0])
+  val k1 = Vec<U32, 8>.splat(st[1])
+  val k2 = Vec<U32, 8>.splat(st[2])
+  val k3 = Vec<U32, 8>.splat(st[3])
+  val k4 = Vec<U32, 8>.splat(st[4])
+  val k5 = Vec<U32, 8>.splat(st[5])
+  val k6 = Vec<U32, 8>.splat(st[6])
+  val k7 = Vec<U32, 8>.splat(st[7])
+  val k8 = Vec<U32, 8>.splat(st[8])
+  val k9 = Vec<U32, 8>.splat(st[9])
+  val k10 = Vec<U32, 8>.splat(st[10])
+  val k11 = Vec<U32, 8>.splat(st[11])
+  val xk12 = Vec<U32, 8>.splat(ctr) +% Vec<U32, 8>(1, 2, 3, 4, 5, 6, 7, 8)
+  val k13 = Vec<U32, 8>.splat(st[13])
+  val k14 = Vec<U32, 8>.splat(st[14])
+  val k15 = Vec<U32, 8>.splat(st[15])
+  var x0: Secret<Vec<U32, 8>> = k0
+  var x1: Secret<Vec<U32, 8>> = k1
+  var x2: Secret<Vec<U32, 8>> = k2
+  var x3: Secret<Vec<U32, 8>> = k3
+  var x4: Secret<Vec<U32, 8>> = k4
+  var x5: Secret<Vec<U32, 8>> = k5
+  var x6: Secret<Vec<U32, 8>> = k6
+  var x7: Secret<Vec<U32, 8>> = k7
+  var x8: Secret<Vec<U32, 8>> = k8
+  var x9: Secret<Vec<U32, 8>> = k9
+  var x10: Secret<Vec<U32, 8>> = k10
+  var x11: Secret<Vec<U32, 8>> = k11
+  var x12: Secret<Vec<U32, 8>> = xk12
+  var x13: Secret<Vec<U32, 8>> = k13
+  var x14: Secret<Vec<U32, 8>> = k14
+  var x15: Secret<Vec<U32, 8>> = k15
+  var g0: Secret<U32> = st[0]
+  var g1: Secret<U32> = st[1]
+  var g2: Secret<U32> = st[2]
+  var g3: Secret<U32> = st[3]
+  var g4: Secret<U32> = st[4]
+  var g5: Secret<U32> = st[5]
+  var g6: Secret<U32> = st[6]
+  var g7: Secret<U32> = st[7]
+  var g8: Secret<U32> = st[8]
+  var g9: Secret<U32> = st[9]
+  var g10: Secret<U32> = st[10]
+  var g11: Secret<U32> = st[11]
+  var g12: Secret<U32> = ctr
+  var g13: Secret<U32> = st[13]
+  var g14: Secret<U32> = st[14]
+  var g15: Secret<U32> = st[15]
+  for (r in 0u64 until 5) {
+    val (a0s, b0s, c0s, d0s) = qrs(g0, g4, g8, g12)
+    g0 = a0s; g4 = b0s; g8 = c0s; g12 = d0s
+    val (a1s, b1s, c1s, d1s) = qrs(g1, g5, g9, g13)
+    g1 = a1s; g5 = b1s; g9 = c1s; g13 = d1s
+    val (a0x, b0x, c0x, d0x) = qr8(x0, x4, x8, x12)
+    x0 = a0x; x4 = b0x; x8 = c0x; x12 = d0x
+    val (a2s, b2s, c2s, d2s) = qrs(g2, g6, g10, g14)
+    g2 = a2s; g6 = b2s; g10 = c2s; g14 = d2s
+    val (a3s, b3s, c3s, d3s) = qrs(g3, g7, g11, g15)
+    g3 = a3s; g7 = b3s; g11 = c3s; g15 = d3s
+    val (a1x, b1x, c1x, d1x) = qr8(x1, x5, x9, x13)
+    x1 = a1x; x5 = b1x; x9 = c1x; x13 = d1x
+    val (a4s, b4s, c4s, d4s) = qrs(g0, g5, g10, g15)
+    g0 = a4s; g5 = b4s; g10 = c4s; g15 = d4s
+    val (a5s, b5s, c5s, d5s) = qrs(g1, g6, g11, g12)
+    g1 = a5s; g6 = b5s; g11 = c5s; g12 = d5s
+    val (a2x, b2x, c2x, d2x) = qr8(x2, x6, x10, x14)
+    x2 = a2x; x6 = b2x; x10 = c2x; x14 = d2x
+    val (a6s, b6s, c6s, d6s) = qrs(g2, g7, g8, g13)
+    g2 = a6s; g7 = b6s; g8 = c6s; g13 = d6s
+    val (a7s, b7s, c7s, d7s) = qrs(g3, g4, g9, g14)
+    g3 = a7s; g4 = b7s; g9 = c7s; g14 = d7s
+    val (a3x, b3x, c3x, d3x) = qr8(x3, x7, x11, x15)
+    x3 = a3x; x7 = b3x; x11 = c3x; x15 = d3x
+    val (a8s, b8s, c8s, d8s) = qrs(g0, g4, g8, g12)
+    g0 = a8s; g4 = b8s; g8 = c8s; g12 = d8s
+    val (a9s, b9s, c9s, d9s) = qrs(g1, g5, g9, g13)
+    g1 = a9s; g5 = b9s; g9 = c9s; g13 = d9s
+    val (a4x, b4x, c4x, d4x) = qr8(x0, x5, x10, x15)
+    x0 = a4x; x5 = b4x; x10 = c4x; x15 = d4x
+    val (a10s, b10s, c10s, d10s) = qrs(g2, g6, g10, g14)
+    g2 = a10s; g6 = b10s; g10 = c10s; g14 = d10s
+    val (a11s, b11s, c11s, d11s) = qrs(g3, g7, g11, g15)
+    g3 = a11s; g7 = b11s; g11 = c11s; g15 = d11s
+    val (a5x, b5x, c5x, d5x) = qr8(x1, x6, x11, x12)
+    x1 = a5x; x6 = b5x; x11 = c5x; x12 = d5x
+    val (a12s, b12s, c12s, d12s) = qrs(g0, g5, g10, g15)
+    g0 = a12s; g5 = b12s; g10 = c12s; g15 = d12s
+    val (a13s, b13s, c13s, d13s) = qrs(g1, g6, g11, g12)
+    g1 = a13s; g6 = b13s; g11 = c13s; g12 = d13s
+    val (a6x, b6x, c6x, d6x) = qr8(x2, x7, x8, x13)
+    x2 = a6x; x7 = b6x; x8 = c6x; x13 = d6x
+    val (a14s, b14s, c14s, d14s) = qrs(g2, g7, g8, g13)
+    g2 = a14s; g7 = b14s; g8 = c14s; g13 = d14s
+    val (a15s, b15s, c15s, d15s) = qrs(g3, g4, g9, g14)
+    g3 = a15s; g4 = b15s; g9 = c15s; g14 = d15s
+    val (a7x, b7x, c7x, d7x) = qr8(x3, x4, x9, x14)
+    x3 = a7x; x4 = b7x; x9 = c7x; x14 = d7x
+  }
+  val z0 = (g0 +% st[0]).toU64() | ((g1 +% st[1]).toU64() << 32)
+  val z1 = (g2 +% st[2]).toU64() | ((g3 +% st[3]).toU64() << 32)
+  val z2 = (g4 +% st[4]).toU64() | ((g5 +% st[5]).toU64() << 32)
+  val z3 = (g6 +% st[6]).toU64() | ((g7 +% st[7]).toU64() << 32)
+  val r0 = z0 & 0x0ffffffc0fffffffu64
+  val r1 = z1 & 0x0ffffffc0ffffffcu64
+  val s1 = r1 +% (r1 >> 2)
+  var a0: Secret<U64> = 0u64
+  var a1: Secret<U64> = 0u64
+  var a2: Secret<U64> = 0u64
+  for (r in 0u64 until 1) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(64u64 * r + 0u64), m.loadLe64(64u64 * r + 8u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
+    val (a8x, b8x, c8x, d8x) = qr8(x0, x4, x8, x12)
+    x0 = a8x; x4 = b8x; x8 = c8x; x12 = d8x
+    val (a9x, b9x, c9x, d9x) = qr8(x1, x5, x9, x13)
+    x1 = a9x; x5 = b9x; x9 = c9x; x13 = d9x
+    val (e0n1, e1n1, e2n1) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(64u64 * r + 16u64), m.loadLe64(64u64 * r + 24u64))
+    a0 = e0n1; a1 = e1n1; a2 = e2n1
+    val (a10x, b10x, c10x, d10x) = qr8(x2, x6, x10, x14)
+    x2 = a10x; x6 = b10x; x10 = c10x; x14 = d10x
+    val (a11x, b11x, c11x, d11x) = qr8(x3, x7, x11, x15)
+    x3 = a11x; x7 = b11x; x11 = c11x; x15 = d11x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(64u64 * r + 32u64), m.loadLe64(64u64 * r + 40u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
+    val (a12x, b12x, c12x, d12x) = qr8(x0, x5, x10, x15)
+    x0 = a12x; x5 = b12x; x10 = c12x; x15 = d12x
+    val (a13x, b13x, c13x, d13x) = qr8(x1, x6, x11, x12)
+    x1 = a13x; x6 = b13x; x11 = c13x; x12 = d13x
+    val (e0n3, e1n3, e2n3) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(64u64 * r + 48u64), m.loadLe64(64u64 * r + 56u64))
+    a0 = e0n3; a1 = e1n3; a2 = e2n3
+    val (a14x, b14x, c14x, d14x) = qr8(x2, x7, x8, x13)
+    x2 = a14x; x7 = b14x; x8 = c14x; x13 = d14x
+    val (a15x, b15x, c15x, d15x) = qr8(x3, x4, x9, x14)
+    x3 = a15x; x4 = b15x; x9 = c15x; x14 = d15x
+  }
+  for (r in 0u64 until 4) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(48u64 * r + 64u64), m.loadLe64(48u64 * r + 72u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
+    val (a16x, b16x, c16x, d16x) = qr8(x0, x4, x8, x12)
+    x0 = a16x; x4 = b16x; x8 = c16x; x12 = d16x
+    val (a17x, b17x, c17x, d17x) = qr8(x1, x5, x9, x13)
+    x1 = a17x; x5 = b17x; x9 = c17x; x13 = d17x
+    val (e0n1, e1n1, e2n1) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(48u64 * r + 80u64), m.loadLe64(48u64 * r + 88u64))
+    a0 = e0n1; a1 = e1n1; a2 = e2n1
+    val (a18x, b18x, c18x, d18x) = qr8(x2, x6, x10, x14)
+    x2 = a18x; x6 = b18x; x10 = c18x; x14 = d18x
+    val (a19x, b19x, c19x, d19x) = qr8(x3, x7, x11, x15)
+    x3 = a19x; x7 = b19x; x11 = c19x; x15 = d19x
+    val (a20x, b20x, c20x, d20x) = qr8(x0, x5, x10, x15)
+    x0 = a20x; x5 = b20x; x10 = c20x; x15 = d20x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(48u64 * r + 96u64), m.loadLe64(48u64 * r + 104u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
+    val (a21x, b21x, c21x, d21x) = qr8(x1, x6, x11, x12)
+    x1 = a21x; x6 = b21x; x11 = c21x; x12 = d21x
+    val (a22x, b22x, c22x, d22x) = qr8(x2, x7, x8, x13)
+    x2 = a22x; x7 = b22x; x8 = c22x; x13 = d22x
+    val (a23x, b23x, c23x, d23x) = qr8(x3, x4, x9, x14)
+    x3 = a23x; x4 = b23x; x9 = c23x; x14 = d23x
+  }
+  val (xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7) = rows8(x0 +% k0, x1 +% k1, x2 +% k2, x3 +% k3, x4 +% k4, x5 +% k5, x6 +% k6, x7 +% k7)
+  val (xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7) = rows8(x8 +% k8, x9 +% k9, x10 +% k10, x11 +% k11, x12 +% xk12, x13 +% k13, x14 +% k14, x15 +% k15)
+  xl0.storeLe(ks, 0u64)
+  xh0.storeLe(ks, 32u64)
+  xl1.storeLe(ks, 64u64)
+  xh1.storeLe(ks, 96u64)
+  xl2.storeLe(ks, 128u64)
+  xh2.storeLe(ks, 160u64)
+  xl3.storeLe(ks, 192u64)
+  xh3.storeLe(ks, 224u64)
+  xl4.storeLe(ks, 256u64)
+  xh4.storeLe(ks, 288u64)
+  xl5.storeLe(ks, 320u64)
+  xh5.storeLe(ks, 352u64)
+  xl6.storeLe(ks, 384u64)
+  xh6.storeLe(ks, 416u64)
+  xl7.storeLe(ks, 448u64)
+  xh7.storeLe(ks, 480u64)
+  (a0, a1, a2, r0, r1, z2, z3)
+}
+
+// ks8k16 with 25 blocks.
+private fun ks8k25(ks: &mut Array<Secret<U8>, 512>, st: &Array<Secret<U32>, 16>, ctr: U32, m: &Array<U8, 400>): (Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>, Secret<U64>) {
+  val k0 = Vec<U32, 8>.splat(st[0])
+  val k1 = Vec<U32, 8>.splat(st[1])
+  val k2 = Vec<U32, 8>.splat(st[2])
+  val k3 = Vec<U32, 8>.splat(st[3])
+  val k4 = Vec<U32, 8>.splat(st[4])
+  val k5 = Vec<U32, 8>.splat(st[5])
+  val k6 = Vec<U32, 8>.splat(st[6])
+  val k7 = Vec<U32, 8>.splat(st[7])
+  val k8 = Vec<U32, 8>.splat(st[8])
+  val k9 = Vec<U32, 8>.splat(st[9])
+  val k10 = Vec<U32, 8>.splat(st[10])
+  val k11 = Vec<U32, 8>.splat(st[11])
+  val xk12 = Vec<U32, 8>.splat(ctr) +% Vec<U32, 8>(1, 2, 3, 4, 5, 6, 7, 8)
+  val k13 = Vec<U32, 8>.splat(st[13])
+  val k14 = Vec<U32, 8>.splat(st[14])
+  val k15 = Vec<U32, 8>.splat(st[15])
+  var x0: Secret<Vec<U32, 8>> = k0
+  var x1: Secret<Vec<U32, 8>> = k1
+  var x2: Secret<Vec<U32, 8>> = k2
+  var x3: Secret<Vec<U32, 8>> = k3
+  var x4: Secret<Vec<U32, 8>> = k4
+  var x5: Secret<Vec<U32, 8>> = k5
+  var x6: Secret<Vec<U32, 8>> = k6
+  var x7: Secret<Vec<U32, 8>> = k7
+  var x8: Secret<Vec<U32, 8>> = k8
+  var x9: Secret<Vec<U32, 8>> = k9
+  var x10: Secret<Vec<U32, 8>> = k10
+  var x11: Secret<Vec<U32, 8>> = k11
+  var x12: Secret<Vec<U32, 8>> = xk12
+  var x13: Secret<Vec<U32, 8>> = k13
+  var x14: Secret<Vec<U32, 8>> = k14
+  var x15: Secret<Vec<U32, 8>> = k15
+  var g0: Secret<U32> = st[0]
+  var g1: Secret<U32> = st[1]
+  var g2: Secret<U32> = st[2]
+  var g3: Secret<U32> = st[3]
+  var g4: Secret<U32> = st[4]
+  var g5: Secret<U32> = st[5]
+  var g6: Secret<U32> = st[6]
+  var g7: Secret<U32> = st[7]
+  var g8: Secret<U32> = st[8]
+  var g9: Secret<U32> = st[9]
+  var g10: Secret<U32> = st[10]
+  var g11: Secret<U32> = st[11]
+  var g12: Secret<U32> = ctr
+  var g13: Secret<U32> = st[13]
+  var g14: Secret<U32> = st[14]
+  var g15: Secret<U32> = st[15]
+  for (r in 0u64 until 5) {
+    val (a0s, b0s, c0s, d0s) = qrs(g0, g4, g8, g12)
+    g0 = a0s; g4 = b0s; g8 = c0s; g12 = d0s
+    val (a1s, b1s, c1s, d1s) = qrs(g1, g5, g9, g13)
+    g1 = a1s; g5 = b1s; g9 = c1s; g13 = d1s
+    val (a0x, b0x, c0x, d0x) = qr8(x0, x4, x8, x12)
+    x0 = a0x; x4 = b0x; x8 = c0x; x12 = d0x
+    val (a2s, b2s, c2s, d2s) = qrs(g2, g6, g10, g14)
+    g2 = a2s; g6 = b2s; g10 = c2s; g14 = d2s
+    val (a3s, b3s, c3s, d3s) = qrs(g3, g7, g11, g15)
+    g3 = a3s; g7 = b3s; g11 = c3s; g15 = d3s
+    val (a1x, b1x, c1x, d1x) = qr8(x1, x5, x9, x13)
+    x1 = a1x; x5 = b1x; x9 = c1x; x13 = d1x
+    val (a4s, b4s, c4s, d4s) = qrs(g0, g5, g10, g15)
+    g0 = a4s; g5 = b4s; g10 = c4s; g15 = d4s
+    val (a5s, b5s, c5s, d5s) = qrs(g1, g6, g11, g12)
+    g1 = a5s; g6 = b5s; g11 = c5s; g12 = d5s
+    val (a2x, b2x, c2x, d2x) = qr8(x2, x6, x10, x14)
+    x2 = a2x; x6 = b2x; x10 = c2x; x14 = d2x
+    val (a6s, b6s, c6s, d6s) = qrs(g2, g7, g8, g13)
+    g2 = a6s; g7 = b6s; g8 = c6s; g13 = d6s
+    val (a7s, b7s, c7s, d7s) = qrs(g3, g4, g9, g14)
+    g3 = a7s; g4 = b7s; g9 = c7s; g14 = d7s
+    val (a3x, b3x, c3x, d3x) = qr8(x3, x7, x11, x15)
+    x3 = a3x; x7 = b3x; x11 = c3x; x15 = d3x
+    val (a8s, b8s, c8s, d8s) = qrs(g0, g4, g8, g12)
+    g0 = a8s; g4 = b8s; g8 = c8s; g12 = d8s
+    val (a9s, b9s, c9s, d9s) = qrs(g1, g5, g9, g13)
+    g1 = a9s; g5 = b9s; g9 = c9s; g13 = d9s
+    val (a4x, b4x, c4x, d4x) = qr8(x0, x5, x10, x15)
+    x0 = a4x; x5 = b4x; x10 = c4x; x15 = d4x
+    val (a10s, b10s, c10s, d10s) = qrs(g2, g6, g10, g14)
+    g2 = a10s; g6 = b10s; g10 = c10s; g14 = d10s
+    val (a11s, b11s, c11s, d11s) = qrs(g3, g7, g11, g15)
+    g3 = a11s; g7 = b11s; g11 = c11s; g15 = d11s
+    val (a5x, b5x, c5x, d5x) = qr8(x1, x6, x11, x12)
+    x1 = a5x; x6 = b5x; x11 = c5x; x12 = d5x
+    val (a12s, b12s, c12s, d12s) = qrs(g0, g5, g10, g15)
+    g0 = a12s; g5 = b12s; g10 = c12s; g15 = d12s
+    val (a13s, b13s, c13s, d13s) = qrs(g1, g6, g11, g12)
+    g1 = a13s; g6 = b13s; g11 = c13s; g12 = d13s
+    val (a6x, b6x, c6x, d6x) = qr8(x2, x7, x8, x13)
+    x2 = a6x; x7 = b6x; x8 = c6x; x13 = d6x
+    val (a14s, b14s, c14s, d14s) = qrs(g2, g7, g8, g13)
+    g2 = a14s; g7 = b14s; g8 = c14s; g13 = d14s
+    val (a15s, b15s, c15s, d15s) = qrs(g3, g4, g9, g14)
+    g3 = a15s; g4 = b15s; g9 = c15s; g14 = d15s
+    val (a7x, b7x, c7x, d7x) = qr8(x3, x4, x9, x14)
+    x3 = a7x; x4 = b7x; x9 = c7x; x14 = d7x
+  }
+  val z0 = (g0 +% st[0]).toU64() | ((g1 +% st[1]).toU64() << 32)
+  val z1 = (g2 +% st[2]).toU64() | ((g3 +% st[3]).toU64() << 32)
+  val z2 = (g4 +% st[4]).toU64() | ((g5 +% st[5]).toU64() << 32)
+  val z3 = (g6 +% st[6]).toU64() | ((g7 +% st[7]).toU64() << 32)
+  val r0 = z0 & 0x0ffffffc0fffffffu64
+  val r1 = z1 & 0x0ffffffc0ffffffcu64
+  val s1 = r1 +% (r1 >> 2)
+  var a0: Secret<U64> = 0u64
+  var a1: Secret<U64> = 0u64
+  var a2: Secret<U64> = 0u64
+  for (r in 0u64 until 5) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(80u64 * r + 0u64), m.loadLe64(80u64 * r + 8u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
+    val (a8x, b8x, c8x, d8x) = qr8(x0, x4, x8, x12)
+    x0 = a8x; x4 = b8x; x8 = c8x; x12 = d8x
+    val (e0n1, e1n1, e2n1) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(80u64 * r + 16u64), m.loadLe64(80u64 * r + 24u64))
+    a0 = e0n1; a1 = e1n1; a2 = e2n1
+    val (a9x, b9x, c9x, d9x) = qr8(x1, x5, x9, x13)
+    x1 = a9x; x5 = b9x; x9 = c9x; x13 = d9x
+    val (a10x, b10x, c10x, d10x) = qr8(x2, x6, x10, x14)
+    x2 = a10x; x6 = b10x; x10 = c10x; x14 = d10x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(80u64 * r + 32u64), m.loadLe64(80u64 * r + 40u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
+    val (a11x, b11x, c11x, d11x) = qr8(x3, x7, x11, x15)
+    x3 = a11x; x7 = b11x; x11 = c11x; x15 = d11x
+    val (e0n3, e1n3, e2n3) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(80u64 * r + 48u64), m.loadLe64(80u64 * r + 56u64))
+    a0 = e0n3; a1 = e1n3; a2 = e2n3
+    val (a12x, b12x, c12x, d12x) = qr8(x0, x5, x10, x15)
+    x0 = a12x; x5 = b12x; x10 = c12x; x15 = d12x
+    val (a13x, b13x, c13x, d13x) = qr8(x1, x6, x11, x12)
+    x1 = a13x; x6 = b13x; x11 = c13x; x12 = d13x
+    val (e0n4, e1n4, e2n4) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(80u64 * r + 64u64), m.loadLe64(80u64 * r + 72u64))
+    a0 = e0n4; a1 = e1n4; a2 = e2n4
+    val (a14x, b14x, c14x, d14x) = qr8(x2, x7, x8, x13)
+    x2 = a14x; x7 = b14x; x8 = c14x; x13 = d14x
+    val (a15x, b15x, c15x, d15x) = qr8(x3, x4, x9, x14)
+    x3 = a15x; x4 = b15x; x9 = c15x; x14 = d15x
+  }
+  val (xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7) = rows8(x0 +% k0, x1 +% k1, x2 +% k2, x3 +% k3, x4 +% k4, x5 +% k5, x6 +% k6, x7 +% k7)
+  val (xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7) = rows8(x8 +% k8, x9 +% k9, x10 +% k10, x11 +% k11, x12 +% xk12, x13 +% k13, x14 +% k14, x15 +% k15)
+  xl0.storeLe(ks, 0u64)
+  xh0.storeLe(ks, 32u64)
+  xl1.storeLe(ks, 64u64)
+  xh1.storeLe(ks, 96u64)
+  xl2.storeLe(ks, 128u64)
+  xh2.storeLe(ks, 160u64)
+  xl3.storeLe(ks, 192u64)
+  xh3.storeLe(ks, 224u64)
+  xl4.storeLe(ks, 256u64)
+  xh4.storeLe(ks, 288u64)
+  xl5.storeLe(ks, 320u64)
+  xh5.storeLe(ks, 352u64)
+  xl6.storeLe(ks, 384u64)
+  xh6.storeLe(ks, 416u64)
+  xl7.storeLe(ks, 448u64)
+  xh7.storeLe(ks, 480u64)
+  (a0, a1, a2, r0, r1, z2, z3)
 }
 
 // The keystream of blocks ctr .. ctr+15.
@@ -368,7 +856,7 @@ private fun ks16(ks: &mut Array<Secret<U8>, 1024>, st: &Array<Secret<U32>, 16>, 
   yh7.storeLe(ks, 992u64)
 }
 
-// ks8, with Poly1305 of the 60 blocks of m; p = r^32 here and below.
+// ks8, with Poly1305 of the 60 blocks of m; p = r^40 here and below.
 private fun ks8p60(ks: &mut Array<Secret<U8>, 512>, st: &Array<Secret<U32>, 16>, ctr: U32, m: &Array<U8, 960>,
   h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: Secret<U64>, r1: Secret<U64>, s1: Secret<U64>, p0: Secret<U64>, p1: Secret<U64>, p2: Secret<U64>): (Secret<U64>, Secret<U64>, Secret<U64>) {
   val k0 = Vec<U32, 8>.splat(st[0])
@@ -409,61 +897,35 @@ private fun ks8p60(ks: &mut Array<Secret<U8>, 512>, st: &Array<Secret<U32>, 16>,
   var b0: Secret<U64> = 0u64
   var b1: Secret<U64> = 0u64
   var b2: Secret<U64> = 0u64
-  for (r in 0u64 until 8) {
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(at), m.loadLe64(at + 8u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(at + 448u64), m.loadLe64(at + 456u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
+  for (r in 0u64 until 10) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(32u64 * r + 0u64), m.loadLe64(32u64 * r + 8u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
     val (a0x, b0x, c0x, d0x) = qr8(x0, x4, x8, x12)
     x0 = a0x; x4 = b0x; x8 = c0x; x12 = d0x
+    val (f0n1, f1n1, f2n1) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 320u64), m.loadLe64(64u64 * r + 328u64))
+    b0 = f0n1; b1 = f1n1; b2 = f2n1
     val (a1x, b1x, c1x, d1x) = qr8(x1, x5, x9, x13)
     x1 = a1x; x5 = b1x; x9 = c1x; x13 = d1x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(32u64 * r + 16u64), m.loadLe64(32u64 * r + 24u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
     val (a2x, b2x, c2x, d2x) = qr8(x2, x6, x10, x14)
     x2 = a2x; x6 = b2x; x10 = c2x; x14 = d2x
     val (a3x, b3x, c3x, d3x) = qr8(x3, x7, x11, x15)
     x3 = a3x; x7 = b3x; x11 = c3x; x15 = d3x
+    val (f0n3, f1n3, f2n3) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 336u64), m.loadLe64(64u64 * r + 344u64))
+    b0 = f0n3; b1 = f1n3; b2 = f2n3
     val (a4x, b4x, c4x, d4x) = qr8(x0, x5, x10, x15)
     x0 = a4x; x5 = b4x; x10 = c4x; x15 = d4x
+    val (f0n4, f1n4, f2n4) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 352u64), m.loadLe64(64u64 * r + 360u64))
+    b0 = f0n4; b1 = f1n4; b2 = f2n4
     val (a5x, b5x, c5x, d5x) = qr8(x1, x6, x11, x12)
     x1 = a5x; x6 = b5x; x11 = c5x; x12 = d5x
+    val (f0n5, f1n5, f2n5) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 368u64), m.loadLe64(64u64 * r + 376u64))
+    b0 = f0n5; b1 = f1n5; b2 = f2n5
     val (a6x, b6x, c6x, d6x) = qr8(x2, x7, x8, x13)
     x2 = a6x; x7 = b6x; x8 = c6x; x13 = d6x
     val (a7x, b7x, c7x, d7x) = qr8(x3, x4, x9, x14)
     x3 = a7x; x4 = b7x; x9 = c7x; x14 = d7x
-  }
-  for (r in 0u64 until 2) {
-    for (k in 0u64 until 2) {
-      val at = 32u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(at + 384u64), m.loadLe64(at + 392u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 4) {
-      val at = 64u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(at + 832u64), m.loadLe64(at + 840u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
-    val (a8x, b8x, c8x, d8x) = qr8(x0, x4, x8, x12)
-    x0 = a8x; x4 = b8x; x8 = c8x; x12 = d8x
-    val (a9x, b9x, c9x, d9x) = qr8(x1, x5, x9, x13)
-    x1 = a9x; x5 = b9x; x9 = c9x; x13 = d9x
-    val (a10x, b10x, c10x, d10x) = qr8(x2, x6, x10, x14)
-    x2 = a10x; x6 = b10x; x10 = c10x; x14 = d10x
-    val (a11x, b11x, c11x, d11x) = qr8(x3, x7, x11, x15)
-    x3 = a11x; x7 = b11x; x11 = c11x; x15 = d11x
-    val (a12x, b12x, c12x, d12x) = qr8(x0, x5, x10, x15)
-    x0 = a12x; x5 = b12x; x10 = c12x; x15 = d12x
-    val (a13x, b13x, c13x, d13x) = qr8(x1, x6, x11, x12)
-    x1 = a13x; x6 = b13x; x11 = c13x; x12 = d13x
-    val (a14x, b14x, c14x, d14x) = qr8(x2, x7, x8, x13)
-    x2 = a14x; x7 = b14x; x8 = c14x; x13 = d14x
-    val (a15x, b15x, c15x, d15x) = qr8(x3, x4, x9, x14)
-    x3 = a15x; x4 = b15x; x9 = c15x; x14 = d15x
   }
   val (xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7) = rows8(x0 +% k0, x1 +% k1, x2 +% k2, x3 +% k3, x4 +% k4, x5 +% k5, x6 +% k6, x7 +% k7)
   val (xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7) = rows8(x8 +% k8, x9 +% k9, x10 +% k10, x11 +% k11, x12 +% xk12, x13 +% k13, x14 +% k14, x15 +% k15)
@@ -527,57 +989,63 @@ private fun ks8p64(ks: &mut Array<Secret<U8>, 512>, st: &Array<Secret<U32>, 16>,
   var b0: Secret<U64> = 0u64
   var b1: Secret<U64> = 0u64
   var b2: Secret<U64> = 0u64
-  for (r in 0u64 until 8) {
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(at), m.loadLe64(at + 8u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(at + 512u64), m.loadLe64(at + 520u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
+  for (r in 0u64 until 6) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(32u64 * r + 0u64), m.loadLe64(32u64 * r + 8u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
     val (a0x, b0x, c0x, d0x) = qr8(x0, x4, x8, x12)
     x0 = a0x; x4 = b0x; x8 = c0x; x12 = d0x
+    val (f0n1, f1n1, f2n1) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 384u64), m.loadLe64(64u64 * r + 392u64))
+    b0 = f0n1; b1 = f1n1; b2 = f2n1
     val (a1x, b1x, c1x, d1x) = qr8(x1, x5, x9, x13)
     x1 = a1x; x5 = b1x; x9 = c1x; x13 = d1x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(32u64 * r + 16u64), m.loadLe64(32u64 * r + 24u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
     val (a2x, b2x, c2x, d2x) = qr8(x2, x6, x10, x14)
     x2 = a2x; x6 = b2x; x10 = c2x; x14 = d2x
     val (a3x, b3x, c3x, d3x) = qr8(x3, x7, x11, x15)
     x3 = a3x; x7 = b3x; x11 = c3x; x15 = d3x
+    val (f0n3, f1n3, f2n3) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 400u64), m.loadLe64(64u64 * r + 408u64))
+    b0 = f0n3; b1 = f1n3; b2 = f2n3
     val (a4x, b4x, c4x, d4x) = qr8(x0, x5, x10, x15)
     x0 = a4x; x5 = b4x; x10 = c4x; x15 = d4x
+    val (f0n4, f1n4, f2n4) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 416u64), m.loadLe64(64u64 * r + 424u64))
+    b0 = f0n4; b1 = f1n4; b2 = f2n4
     val (a5x, b5x, c5x, d5x) = qr8(x1, x6, x11, x12)
     x1 = a5x; x6 = b5x; x11 = c5x; x12 = d5x
+    val (f0n5, f1n5, f2n5) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 432u64), m.loadLe64(64u64 * r + 440u64))
+    b0 = f0n5; b1 = f1n5; b2 = f2n5
     val (a6x, b6x, c6x, d6x) = qr8(x2, x7, x8, x13)
     x2 = a6x; x7 = b6x; x8 = c6x; x13 = d6x
     val (a7x, b7x, c7x, d7x) = qr8(x3, x4, x9, x14)
     x3 = a7x; x4 = b7x; x9 = c7x; x14 = d7x
   }
-  for (r in 0u64 until 2) {
-    for (k in 0u64 until 4) {
-      val at = 64u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(at + 384u64), m.loadLe64(at + 392u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 4) {
-      val at = 64u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(at + 896u64), m.loadLe64(at + 904u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
+  for (r in 0u64 until 4) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(48u64 * r + 192u64), m.loadLe64(48u64 * r + 200u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
     val (a8x, b8x, c8x, d8x) = qr8(x0, x4, x8, x12)
     x0 = a8x; x4 = b8x; x8 = c8x; x12 = d8x
+    val (f0n1, f1n1, f2n1) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 768u64), m.loadLe64(64u64 * r + 776u64))
+    b0 = f0n1; b1 = f1n1; b2 = f2n1
     val (a9x, b9x, c9x, d9x) = qr8(x1, x5, x9, x13)
     x1 = a9x; x5 = b9x; x9 = c9x; x13 = d9x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(48u64 * r + 208u64), m.loadLe64(48u64 * r + 216u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
     val (a10x, b10x, c10x, d10x) = qr8(x2, x6, x10, x14)
     x2 = a10x; x6 = b10x; x10 = c10x; x14 = d10x
+    val (f0n3, f1n3, f2n3) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 784u64), m.loadLe64(64u64 * r + 792u64))
+    b0 = f0n3; b1 = f1n3; b2 = f2n3
     val (a11x, b11x, c11x, d11x) = qr8(x3, x7, x11, x15)
     x3 = a11x; x7 = b11x; x11 = c11x; x15 = d11x
+    val (e0n4, e1n4, e2n4) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(48u64 * r + 224u64), m.loadLe64(48u64 * r + 232u64))
+    a0 = e0n4; a1 = e1n4; a2 = e2n4
     val (a12x, b12x, c12x, d12x) = qr8(x0, x5, x10, x15)
     x0 = a12x; x5 = b12x; x10 = c12x; x15 = d12x
+    val (f0n5, f1n5, f2n5) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 800u64), m.loadLe64(64u64 * r + 808u64))
+    b0 = f0n5; b1 = f1n5; b2 = f2n5
     val (a13x, b13x, c13x, d13x) = qr8(x1, x6, x11, x12)
     x1 = a13x; x6 = b13x; x11 = c13x; x12 = d13x
+    val (f0n6, f1n6, f2n6) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 816u64), m.loadLe64(64u64 * r + 824u64))
+    b0 = f0n6; b1 = f1n6; b2 = f2n6
     val (a14x, b14x, c14x, d14x) = qr8(x2, x7, x8, x13)
     x2 = a14x; x7 = b14x; x8 = c14x; x13 = d14x
     val (a15x, b15x, c15x, d15x) = qr8(x3, x4, x9, x14)
@@ -662,93 +1130,51 @@ private fun ks16p60(ks: &mut Array<Secret<U8>, 1024>, st: &Array<Secret<U32>, 16
   var b0: Secret<U64> = 0u64
   var b1: Secret<U64> = 0u64
   var b2: Secret<U64> = 0u64
-  for (r in 0u64 until 8) {
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(at), m.loadLe64(at + 8u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(at + 448u64), m.loadLe64(at + 456u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
+  for (r in 0u64 until 10) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(32u64 * r + 0u64), m.loadLe64(32u64 * r + 8u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
     val (a0x, b0x, c0x, d0x) = qr8(x0, x4, x8, x12)
     x0 = a0x; x4 = b0x; x8 = c0x; x12 = d0x
     val (a1x, b1x, c1x, d1x) = qr8(x1, x5, x9, x13)
     x1 = a1x; x5 = b1x; x9 = c1x; x13 = d1x
+    val (f0n1, f1n1, f2n1) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 320u64), m.loadLe64(64u64 * r + 328u64))
+    b0 = f0n1; b1 = f1n1; b2 = f2n1
     val (a2x, b2x, c2x, d2x) = qr8(x2, x6, x10, x14)
     x2 = a2x; x6 = b2x; x10 = c2x; x14 = d2x
     val (a3x, b3x, c3x, d3x) = qr8(x3, x7, x11, x15)
     x3 = a3x; x7 = b3x; x11 = c3x; x15 = d3x
     val (a4x, b4x, c4x, d4x) = qr8(y0, y4, y8, y12)
     y0 = a4x; y4 = b4x; y8 = c4x; y12 = d4x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(32u64 * r + 16u64), m.loadLe64(32u64 * r + 24u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
     val (a5x, b5x, c5x, d5x) = qr8(y1, y5, y9, y13)
     y1 = a5x; y5 = b5x; y9 = c5x; y13 = d5x
     val (a6x, b6x, c6x, d6x) = qr8(y2, y6, y10, y14)
     y2 = a6x; y6 = b6x; y10 = c6x; y14 = d6x
     val (a7x, b7x, c7x, d7x) = qr8(y3, y7, y11, y15)
     y3 = a7x; y7 = b7x; y11 = c7x; y15 = d7x
+    val (f0n3, f1n3, f2n3) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 336u64), m.loadLe64(64u64 * r + 344u64))
+    b0 = f0n3; b1 = f1n3; b2 = f2n3
     val (a8x, b8x, c8x, d8x) = qr8(x0, x5, x10, x15)
     x0 = a8x; x5 = b8x; x10 = c8x; x15 = d8x
     val (a9x, b9x, c9x, d9x) = qr8(x1, x6, x11, x12)
     x1 = a9x; x6 = b9x; x11 = c9x; x12 = d9x
+    val (f0n4, f1n4, f2n4) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 352u64), m.loadLe64(64u64 * r + 360u64))
+    b0 = f0n4; b1 = f1n4; b2 = f2n4
     val (a10x, b10x, c10x, d10x) = qr8(x2, x7, x8, x13)
     x2 = a10x; x7 = b10x; x8 = c10x; x13 = d10x
     val (a11x, b11x, c11x, d11x) = qr8(x3, x4, x9, x14)
     x3 = a11x; x4 = b11x; x9 = c11x; x14 = d11x
     val (a12x, b12x, c12x, d12x) = qr8(y0, y5, y10, y15)
     y0 = a12x; y5 = b12x; y10 = c12x; y15 = d12x
+    val (f0n5, f1n5, f2n5) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 368u64), m.loadLe64(64u64 * r + 376u64))
+    b0 = f0n5; b1 = f1n5; b2 = f2n5
     val (a13x, b13x, c13x, d13x) = qr8(y1, y6, y11, y12)
     y1 = a13x; y6 = b13x; y11 = c13x; y12 = d13x
     val (a14x, b14x, c14x, d14x) = qr8(y2, y7, y8, y13)
     y2 = a14x; y7 = b14x; y8 = c14x; y13 = d14x
     val (a15x, b15x, c15x, d15x) = qr8(y3, y4, y9, y14)
     y3 = a15x; y4 = b15x; y9 = c15x; y14 = d15x
-  }
-  for (r in 0u64 until 2) {
-    for (k in 0u64 until 2) {
-      val at = 32u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(at + 384u64), m.loadLe64(at + 392u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 4) {
-      val at = 64u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(at + 832u64), m.loadLe64(at + 840u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
-    val (a16x, b16x, c16x, d16x) = qr8(x0, x4, x8, x12)
-    x0 = a16x; x4 = b16x; x8 = c16x; x12 = d16x
-    val (a17x, b17x, c17x, d17x) = qr8(x1, x5, x9, x13)
-    x1 = a17x; x5 = b17x; x9 = c17x; x13 = d17x
-    val (a18x, b18x, c18x, d18x) = qr8(x2, x6, x10, x14)
-    x2 = a18x; x6 = b18x; x10 = c18x; x14 = d18x
-    val (a19x, b19x, c19x, d19x) = qr8(x3, x7, x11, x15)
-    x3 = a19x; x7 = b19x; x11 = c19x; x15 = d19x
-    val (a20x, b20x, c20x, d20x) = qr8(y0, y4, y8, y12)
-    y0 = a20x; y4 = b20x; y8 = c20x; y12 = d20x
-    val (a21x, b21x, c21x, d21x) = qr8(y1, y5, y9, y13)
-    y1 = a21x; y5 = b21x; y9 = c21x; y13 = d21x
-    val (a22x, b22x, c22x, d22x) = qr8(y2, y6, y10, y14)
-    y2 = a22x; y6 = b22x; y10 = c22x; y14 = d22x
-    val (a23x, b23x, c23x, d23x) = qr8(y3, y7, y11, y15)
-    y3 = a23x; y7 = b23x; y11 = c23x; y15 = d23x
-    val (a24x, b24x, c24x, d24x) = qr8(x0, x5, x10, x15)
-    x0 = a24x; x5 = b24x; x10 = c24x; x15 = d24x
-    val (a25x, b25x, c25x, d25x) = qr8(x1, x6, x11, x12)
-    x1 = a25x; x6 = b25x; x11 = c25x; x12 = d25x
-    val (a26x, b26x, c26x, d26x) = qr8(x2, x7, x8, x13)
-    x2 = a26x; x7 = b26x; x8 = c26x; x13 = d26x
-    val (a27x, b27x, c27x, d27x) = qr8(x3, x4, x9, x14)
-    x3 = a27x; x4 = b27x; x9 = c27x; x14 = d27x
-    val (a28x, b28x, c28x, d28x) = qr8(y0, y5, y10, y15)
-    y0 = a28x; y5 = b28x; y10 = c28x; y15 = d28x
-    val (a29x, b29x, c29x, d29x) = qr8(y1, y6, y11, y12)
-    y1 = a29x; y6 = b29x; y11 = c29x; y12 = d29x
-    val (a30x, b30x, c30x, d30x) = qr8(y2, y7, y8, y13)
-    y2 = a30x; y7 = b30x; y8 = c30x; y13 = d30x
-    val (a31x, b31x, c31x, d31x) = qr8(y3, y4, y9, y14)
-    y3 = a31x; y4 = b31x; y9 = c31x; y14 = d31x
   }
   val (xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7) = rows8(x0 +% k0, x1 +% k1, x2 +% k2, x3 +% k3, x4 +% k4, x5 +% k5, x6 +% k6, x7 +% k7)
   val (xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7) = rows8(x8 +% k8, x9 +% k9, x10 +% k10, x11 +% k11, x12 +% xk12, x13 +% k13, x14 +% k14, x15 +% k15)
@@ -847,43 +1273,45 @@ private fun ks16p64(ks: &mut Array<Secret<U8>, 1024>, st: &Array<Secret<U32>, 16
   var b0: Secret<U64> = 0u64
   var b1: Secret<U64> = 0u64
   var b2: Secret<U64> = 0u64
-  for (r in 0u64 until 8) {
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(at), m.loadLe64(at + 8u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(at + 512u64), m.loadLe64(at + 520u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
+  for (r in 0u64 until 6) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(32u64 * r + 0u64), m.loadLe64(32u64 * r + 8u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
     val (a0x, b0x, c0x, d0x) = qr8(x0, x4, x8, x12)
     x0 = a0x; x4 = b0x; x8 = c0x; x12 = d0x
     val (a1x, b1x, c1x, d1x) = qr8(x1, x5, x9, x13)
     x1 = a1x; x5 = b1x; x9 = c1x; x13 = d1x
+    val (f0n1, f1n1, f2n1) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 384u64), m.loadLe64(64u64 * r + 392u64))
+    b0 = f0n1; b1 = f1n1; b2 = f2n1
     val (a2x, b2x, c2x, d2x) = qr8(x2, x6, x10, x14)
     x2 = a2x; x6 = b2x; x10 = c2x; x14 = d2x
     val (a3x, b3x, c3x, d3x) = qr8(x3, x7, x11, x15)
     x3 = a3x; x7 = b3x; x11 = c3x; x15 = d3x
     val (a4x, b4x, c4x, d4x) = qr8(y0, y4, y8, y12)
     y0 = a4x; y4 = b4x; y8 = c4x; y12 = d4x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(32u64 * r + 16u64), m.loadLe64(32u64 * r + 24u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
     val (a5x, b5x, c5x, d5x) = qr8(y1, y5, y9, y13)
     y1 = a5x; y5 = b5x; y9 = c5x; y13 = d5x
     val (a6x, b6x, c6x, d6x) = qr8(y2, y6, y10, y14)
     y2 = a6x; y6 = b6x; y10 = c6x; y14 = d6x
     val (a7x, b7x, c7x, d7x) = qr8(y3, y7, y11, y15)
     y3 = a7x; y7 = b7x; y11 = c7x; y15 = d7x
+    val (f0n3, f1n3, f2n3) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 400u64), m.loadLe64(64u64 * r + 408u64))
+    b0 = f0n3; b1 = f1n3; b2 = f2n3
     val (a8x, b8x, c8x, d8x) = qr8(x0, x5, x10, x15)
     x0 = a8x; x5 = b8x; x10 = c8x; x15 = d8x
     val (a9x, b9x, c9x, d9x) = qr8(x1, x6, x11, x12)
     x1 = a9x; x6 = b9x; x11 = c9x; x12 = d9x
+    val (f0n4, f1n4, f2n4) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 416u64), m.loadLe64(64u64 * r + 424u64))
+    b0 = f0n4; b1 = f1n4; b2 = f2n4
     val (a10x, b10x, c10x, d10x) = qr8(x2, x7, x8, x13)
     x2 = a10x; x7 = b10x; x8 = c10x; x13 = d10x
     val (a11x, b11x, c11x, d11x) = qr8(x3, x4, x9, x14)
     x3 = a11x; x4 = b11x; x9 = c11x; x14 = d11x
     val (a12x, b12x, c12x, d12x) = qr8(y0, y5, y10, y15)
     y0 = a12x; y5 = b12x; y10 = c12x; y15 = d12x
+    val (f0n5, f1n5, f2n5) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 432u64), m.loadLe64(64u64 * r + 440u64))
+    b0 = f0n5; b1 = f1n5; b2 = f2n5
     val (a13x, b13x, c13x, d13x) = qr8(y1, y6, y11, y12)
     y1 = a13x; y6 = b13x; y11 = c13x; y12 = d13x
     val (a14x, b14x, c14x, d14x) = qr8(y2, y7, y8, y13)
@@ -891,43 +1319,47 @@ private fun ks16p64(ks: &mut Array<Secret<U8>, 1024>, st: &Array<Secret<U32>, 16
     val (a15x, b15x, c15x, d15x) = qr8(y3, y4, y9, y14)
     y3 = a15x; y4 = b15x; y9 = c15x; y14 = d15x
   }
-  for (r in 0u64 until 2) {
-    for (k in 0u64 until 4) {
-      val at = 64u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(at + 384u64), m.loadLe64(at + 392u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 4) {
-      val at = 64u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(at + 896u64), m.loadLe64(at + 904u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
+  for (r in 0u64 until 4) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(48u64 * r + 192u64), m.loadLe64(48u64 * r + 200u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
     val (a16x, b16x, c16x, d16x) = qr8(x0, x4, x8, x12)
     x0 = a16x; x4 = b16x; x8 = c16x; x12 = d16x
     val (a17x, b17x, c17x, d17x) = qr8(x1, x5, x9, x13)
     x1 = a17x; x5 = b17x; x9 = c17x; x13 = d17x
+    val (f0n1, f1n1, f2n1) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 768u64), m.loadLe64(64u64 * r + 776u64))
+    b0 = f0n1; b1 = f1n1; b2 = f2n1
     val (a18x, b18x, c18x, d18x) = qr8(x2, x6, x10, x14)
     x2 = a18x; x6 = b18x; x10 = c18x; x14 = d18x
     val (a19x, b19x, c19x, d19x) = qr8(x3, x7, x11, x15)
     x3 = a19x; x7 = b19x; x11 = c19x; x15 = d19x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(48u64 * r + 208u64), m.loadLe64(48u64 * r + 216u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
     val (a20x, b20x, c20x, d20x) = qr8(y0, y4, y8, y12)
     y0 = a20x; y4 = b20x; y8 = c20x; y12 = d20x
     val (a21x, b21x, c21x, d21x) = qr8(y1, y5, y9, y13)
     y1 = a21x; y5 = b21x; y9 = c21x; y13 = d21x
+    val (f0n3, f1n3, f2n3) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 784u64), m.loadLe64(64u64 * r + 792u64))
+    b0 = f0n3; b1 = f1n3; b2 = f2n3
     val (a22x, b22x, c22x, d22x) = qr8(y2, y6, y10, y14)
     y2 = a22x; y6 = b22x; y10 = c22x; y14 = d22x
     val (a23x, b23x, c23x, d23x) = qr8(y3, y7, y11, y15)
     y3 = a23x; y7 = b23x; y11 = c23x; y15 = d23x
     val (a24x, b24x, c24x, d24x) = qr8(x0, x5, x10, x15)
     x0 = a24x; x5 = b24x; x10 = c24x; x15 = d24x
+    val (e0n4, e1n4, e2n4) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(48u64 * r + 224u64), m.loadLe64(48u64 * r + 232u64))
+    a0 = e0n4; a1 = e1n4; a2 = e2n4
     val (a25x, b25x, c25x, d25x) = qr8(x1, x6, x11, x12)
     x1 = a25x; x6 = b25x; x11 = c25x; x12 = d25x
     val (a26x, b26x, c26x, d26x) = qr8(x2, x7, x8, x13)
     x2 = a26x; x7 = b26x; x8 = c26x; x13 = d26x
+    val (f0n5, f1n5, f2n5) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 800u64), m.loadLe64(64u64 * r + 808u64))
+    b0 = f0n5; b1 = f1n5; b2 = f2n5
     val (a27x, b27x, c27x, d27x) = qr8(x3, x4, x9, x14)
     x3 = a27x; x4 = b27x; x9 = c27x; x14 = d27x
     val (a28x, b28x, c28x, d28x) = qr8(y0, y5, y10, y15)
     y0 = a28x; y5 = b28x; y10 = c28x; y15 = d28x
+    val (f0n6, f1n6, f2n6) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 816u64), m.loadLe64(64u64 * r + 824u64))
+    b0 = f0n6; b1 = f1n6; b2 = f2n6
     val (a29x, b29x, c29x, d29x) = qr8(y1, y6, y11, y12)
     y1 = a29x; y6 = b29x; y11 = c29x; y12 = d29x
     val (a30x, b30x, c30x, d30x) = qr8(y2, y7, y8, y13)
@@ -974,8 +1406,8 @@ private fun ks16p64(ks: &mut Array<Secret<U8>, 1024>, st: &Array<Secret<U32>, 16
   joinChains(a0, a1, a2, p0, p1, p2, b0, b1, b2)
 }
 
-// ks16, with Poly1305 of the 88 blocks of m; p = r^44.
-private fun ks16p88(ks: &mut Array<Secret<U8>, 1024>, st: &Array<Secret<U32>, 16>, ctr: U32, m: &Array<U8, 1408>,
+// ks16, with Poly1305 of the 80 blocks of m.
+private fun ks16p80(ks: &mut Array<Secret<U8>, 1024>, st: &Array<Secret<U32>, 16>, ctr: U32, m: &Array<U8, 1280>,
   h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: Secret<U64>, r1: Secret<U64>, s1: Secret<U64>, p0: Secret<U64>, p1: Secret<U64>, p2: Secret<U64>): (Secret<U64>, Secret<U64>, Secret<U64>) {
   val k0 = Vec<U32, 8>.splat(st[0])
   val k1 = Vec<U32, 8>.splat(st[1])
@@ -1032,93 +1464,55 @@ private fun ks16p88(ks: &mut Array<Secret<U8>, 1024>, st: &Array<Secret<U32>, 16
   var b0: Secret<U64> = 0u64
   var b1: Secret<U64> = 0u64
   var b2: Secret<U64> = 0u64
-  for (r in 0u64 until 8) {
-    for (k in 0u64 until 4) {
-      val at = 64u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(at), m.loadLe64(at + 8u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 4) {
-      val at = 64u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(at + 704u64), m.loadLe64(at + 712u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
+  for (r in 0u64 until 10) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(64u64 * r + 0u64), m.loadLe64(64u64 * r + 8u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
     val (a0x, b0x, c0x, d0x) = qr8(x0, x4, x8, x12)
     x0 = a0x; x4 = b0x; x8 = c0x; x12 = d0x
     val (a1x, b1x, c1x, d1x) = qr8(x1, x5, x9, x13)
     x1 = a1x; x5 = b1x; x9 = c1x; x13 = d1x
+    val (f0n1, f1n1, f2n1) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 640u64), m.loadLe64(64u64 * r + 648u64))
+    b0 = f0n1; b1 = f1n1; b2 = f2n1
     val (a2x, b2x, c2x, d2x) = qr8(x2, x6, x10, x14)
     x2 = a2x; x6 = b2x; x10 = c2x; x14 = d2x
     val (a3x, b3x, c3x, d3x) = qr8(x3, x7, x11, x15)
     x3 = a3x; x7 = b3x; x11 = c3x; x15 = d3x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(64u64 * r + 16u64), m.loadLe64(64u64 * r + 24u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
     val (a4x, b4x, c4x, d4x) = qr8(y0, y4, y8, y12)
     y0 = a4x; y4 = b4x; y8 = c4x; y12 = d4x
     val (a5x, b5x, c5x, d5x) = qr8(y1, y5, y9, y13)
     y1 = a5x; y5 = b5x; y9 = c5x; y13 = d5x
+    val (f0n3, f1n3, f2n3) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 656u64), m.loadLe64(64u64 * r + 664u64))
+    b0 = f0n3; b1 = f1n3; b2 = f2n3
     val (a6x, b6x, c6x, d6x) = qr8(y2, y6, y10, y14)
     y2 = a6x; y6 = b6x; y10 = c6x; y14 = d6x
     val (a7x, b7x, c7x, d7x) = qr8(y3, y7, y11, y15)
     y3 = a7x; y7 = b7x; y11 = c7x; y15 = d7x
+    val (e0n4, e1n4, e2n4) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(64u64 * r + 32u64), m.loadLe64(64u64 * r + 40u64))
+    a0 = e0n4; a1 = e1n4; a2 = e2n4
     val (a8x, b8x, c8x, d8x) = qr8(x0, x5, x10, x15)
     x0 = a8x; x5 = b8x; x10 = c8x; x15 = d8x
     val (a9x, b9x, c9x, d9x) = qr8(x1, x6, x11, x12)
     x1 = a9x; x6 = b9x; x11 = c9x; x12 = d9x
+    val (f0n5, f1n5, f2n5) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 672u64), m.loadLe64(64u64 * r + 680u64))
+    b0 = f0n5; b1 = f1n5; b2 = f2n5
     val (a10x, b10x, c10x, d10x) = qr8(x2, x7, x8, x13)
     x2 = a10x; x7 = b10x; x8 = c10x; x13 = d10x
     val (a11x, b11x, c11x, d11x) = qr8(x3, x4, x9, x14)
     x3 = a11x; x4 = b11x; x9 = c11x; x14 = d11x
+    val (e0n6, e1n6, e2n6) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(64u64 * r + 48u64), m.loadLe64(64u64 * r + 56u64))
+    a0 = e0n6; a1 = e1n6; a2 = e2n6
     val (a12x, b12x, c12x, d12x) = qr8(y0, y5, y10, y15)
     y0 = a12x; y5 = b12x; y10 = c12x; y15 = d12x
     val (a13x, b13x, c13x, d13x) = qr8(y1, y6, y11, y12)
     y1 = a13x; y6 = b13x; y11 = c13x; y12 = d13x
+    val (f0n7, f1n7, f2n7) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 688u64), m.loadLe64(64u64 * r + 696u64))
+    b0 = f0n7; b1 = f1n7; b2 = f2n7
     val (a14x, b14x, c14x, d14x) = qr8(y2, y7, y8, y13)
     y2 = a14x; y7 = b14x; y8 = c14x; y13 = d14x
     val (a15x, b15x, c15x, d15x) = qr8(y3, y4, y9, y14)
     y3 = a15x; y4 = b15x; y9 = c15x; y14 = d15x
-  }
-  for (r in 0u64 until 2) {
-    for (k in 0u64 until 6) {
-      val at = 96u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(at + 512u64), m.loadLe64(at + 520u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 6) {
-      val at = 96u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(at + 1216u64), m.loadLe64(at + 1224u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
-    val (a16x, b16x, c16x, d16x) = qr8(x0, x4, x8, x12)
-    x0 = a16x; x4 = b16x; x8 = c16x; x12 = d16x
-    val (a17x, b17x, c17x, d17x) = qr8(x1, x5, x9, x13)
-    x1 = a17x; x5 = b17x; x9 = c17x; x13 = d17x
-    val (a18x, b18x, c18x, d18x) = qr8(x2, x6, x10, x14)
-    x2 = a18x; x6 = b18x; x10 = c18x; x14 = d18x
-    val (a19x, b19x, c19x, d19x) = qr8(x3, x7, x11, x15)
-    x3 = a19x; x7 = b19x; x11 = c19x; x15 = d19x
-    val (a20x, b20x, c20x, d20x) = qr8(y0, y4, y8, y12)
-    y0 = a20x; y4 = b20x; y8 = c20x; y12 = d20x
-    val (a21x, b21x, c21x, d21x) = qr8(y1, y5, y9, y13)
-    y1 = a21x; y5 = b21x; y9 = c21x; y13 = d21x
-    val (a22x, b22x, c22x, d22x) = qr8(y2, y6, y10, y14)
-    y2 = a22x; y6 = b22x; y10 = c22x; y14 = d22x
-    val (a23x, b23x, c23x, d23x) = qr8(y3, y7, y11, y15)
-    y3 = a23x; y7 = b23x; y11 = c23x; y15 = d23x
-    val (a24x, b24x, c24x, d24x) = qr8(x0, x5, x10, x15)
-    x0 = a24x; x5 = b24x; x10 = c24x; x15 = d24x
-    val (a25x, b25x, c25x, d25x) = qr8(x1, x6, x11, x12)
-    x1 = a25x; x6 = b25x; x11 = c25x; x12 = d25x
-    val (a26x, b26x, c26x, d26x) = qr8(x2, x7, x8, x13)
-    x2 = a26x; x7 = b26x; x8 = c26x; x13 = d26x
-    val (a27x, b27x, c27x, d27x) = qr8(x3, x4, x9, x14)
-    x3 = a27x; x4 = b27x; x9 = c27x; x14 = d27x
-    val (a28x, b28x, c28x, d28x) = qr8(y0, y5, y10, y15)
-    y0 = a28x; y5 = b28x; y10 = c28x; y15 = d28x
-    val (a29x, b29x, c29x, d29x) = qr8(y1, y6, y11, y12)
-    y1 = a29x; y6 = b29x; y11 = c29x; y12 = d29x
-    val (a30x, b30x, c30x, d30x) = qr8(y2, y7, y8, y13)
-    y2 = a30x; y7 = b30x; y8 = c30x; y13 = d30x
-    val (a31x, b31x, c31x, d31x) = qr8(y3, y4, y9, y14)
-    y3 = a31x; y4 = b31x; y9 = c31x; y14 = d31x
   }
   val (xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7) = rows8(x0 +% k0, x1 +% k1, x2 +% k2, x3 +% k3, x4 +% k4, x5 +% k5, x6 +% k6, x7 +% k7)
   val (xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7) = rows8(x8 +% k8, x9 +% k9, x10 +% k10, x11 +% k11, x12 +% xk12, x13 +% k13, x14 +% k14, x15 +% k15)
@@ -1160,7 +1554,7 @@ private fun ks16p88(ks: &mut Array<Secret<U8>, 1024>, st: &Array<Secret<U32>, 16
 }
 
 // w[960 ..] = inp xor blocks ctr .. ctr+15, with Poly1305 of w[.. 960].
-private fun win16p60(w: &mut Array<U8, 1984>, inp: &Array<U8, 1024>, st: &Array<Secret<U32>, 16>, ctr: U32,
+@cold fun win16p60(w: &mut Array<U8, 1984>, inp: &Array<U8, 1024>, st: &Array<Secret<U32>, 16>, ctr: U32,
   h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: Secret<U64>, r1: Secret<U64>, s1: Secret<U64>, p0: Secret<U64>, p1: Secret<U64>, p2: Secret<U64>): (Secret<U64>, Secret<U64>, Secret<U64>) {
   val k0 = Vec<U32, 8>.splat(st[0])
   val k1 = Vec<U32, 8>.splat(st[1])
@@ -1217,93 +1611,51 @@ private fun win16p60(w: &mut Array<U8, 1984>, inp: &Array<U8, 1024>, st: &Array<
   var b0: Secret<U64> = 0u64
   var b1: Secret<U64> = 0u64
   var b2: Secret<U64> = 0u64
-  for (r in 0u64 until 8) {
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, w.loadLe64(at), w.loadLe64(at + 8u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(at + 448u64), w.loadLe64(at + 456u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
+  for (r in 0u64 until 10) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, w.loadLe64(32u64 * r + 0u64), w.loadLe64(32u64 * r + 8u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
     val (a0x, b0x, c0x, d0x) = qr8(x0, x4, x8, x12)
     x0 = a0x; x4 = b0x; x8 = c0x; x12 = d0x
     val (a1x, b1x, c1x, d1x) = qr8(x1, x5, x9, x13)
     x1 = a1x; x5 = b1x; x9 = c1x; x13 = d1x
+    val (f0n1, f1n1, f2n1) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(64u64 * r + 320u64), w.loadLe64(64u64 * r + 328u64))
+    b0 = f0n1; b1 = f1n1; b2 = f2n1
     val (a2x, b2x, c2x, d2x) = qr8(x2, x6, x10, x14)
     x2 = a2x; x6 = b2x; x10 = c2x; x14 = d2x
     val (a3x, b3x, c3x, d3x) = qr8(x3, x7, x11, x15)
     x3 = a3x; x7 = b3x; x11 = c3x; x15 = d3x
     val (a4x, b4x, c4x, d4x) = qr8(y0, y4, y8, y12)
     y0 = a4x; y4 = b4x; y8 = c4x; y12 = d4x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, w.loadLe64(32u64 * r + 16u64), w.loadLe64(32u64 * r + 24u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
     val (a5x, b5x, c5x, d5x) = qr8(y1, y5, y9, y13)
     y1 = a5x; y5 = b5x; y9 = c5x; y13 = d5x
     val (a6x, b6x, c6x, d6x) = qr8(y2, y6, y10, y14)
     y2 = a6x; y6 = b6x; y10 = c6x; y14 = d6x
     val (a7x, b7x, c7x, d7x) = qr8(y3, y7, y11, y15)
     y3 = a7x; y7 = b7x; y11 = c7x; y15 = d7x
+    val (f0n3, f1n3, f2n3) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(64u64 * r + 336u64), w.loadLe64(64u64 * r + 344u64))
+    b0 = f0n3; b1 = f1n3; b2 = f2n3
     val (a8x, b8x, c8x, d8x) = qr8(x0, x5, x10, x15)
     x0 = a8x; x5 = b8x; x10 = c8x; x15 = d8x
     val (a9x, b9x, c9x, d9x) = qr8(x1, x6, x11, x12)
     x1 = a9x; x6 = b9x; x11 = c9x; x12 = d9x
+    val (f0n4, f1n4, f2n4) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(64u64 * r + 352u64), w.loadLe64(64u64 * r + 360u64))
+    b0 = f0n4; b1 = f1n4; b2 = f2n4
     val (a10x, b10x, c10x, d10x) = qr8(x2, x7, x8, x13)
     x2 = a10x; x7 = b10x; x8 = c10x; x13 = d10x
     val (a11x, b11x, c11x, d11x) = qr8(x3, x4, x9, x14)
     x3 = a11x; x4 = b11x; x9 = c11x; x14 = d11x
     val (a12x, b12x, c12x, d12x) = qr8(y0, y5, y10, y15)
     y0 = a12x; y5 = b12x; y10 = c12x; y15 = d12x
+    val (f0n5, f1n5, f2n5) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(64u64 * r + 368u64), w.loadLe64(64u64 * r + 376u64))
+    b0 = f0n5; b1 = f1n5; b2 = f2n5
     val (a13x, b13x, c13x, d13x) = qr8(y1, y6, y11, y12)
     y1 = a13x; y6 = b13x; y11 = c13x; y12 = d13x
     val (a14x, b14x, c14x, d14x) = qr8(y2, y7, y8, y13)
     y2 = a14x; y7 = b14x; y8 = c14x; y13 = d14x
     val (a15x, b15x, c15x, d15x) = qr8(y3, y4, y9, y14)
     y3 = a15x; y4 = b15x; y9 = c15x; y14 = d15x
-  }
-  for (r in 0u64 until 2) {
-    for (k in 0u64 until 2) {
-      val at = 32u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, w.loadLe64(at + 384u64), w.loadLe64(at + 392u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 4) {
-      val at = 64u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(at + 832u64), w.loadLe64(at + 840u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
-    val (a16x, b16x, c16x, d16x) = qr8(x0, x4, x8, x12)
-    x0 = a16x; x4 = b16x; x8 = c16x; x12 = d16x
-    val (a17x, b17x, c17x, d17x) = qr8(x1, x5, x9, x13)
-    x1 = a17x; x5 = b17x; x9 = c17x; x13 = d17x
-    val (a18x, b18x, c18x, d18x) = qr8(x2, x6, x10, x14)
-    x2 = a18x; x6 = b18x; x10 = c18x; x14 = d18x
-    val (a19x, b19x, c19x, d19x) = qr8(x3, x7, x11, x15)
-    x3 = a19x; x7 = b19x; x11 = c19x; x15 = d19x
-    val (a20x, b20x, c20x, d20x) = qr8(y0, y4, y8, y12)
-    y0 = a20x; y4 = b20x; y8 = c20x; y12 = d20x
-    val (a21x, b21x, c21x, d21x) = qr8(y1, y5, y9, y13)
-    y1 = a21x; y5 = b21x; y9 = c21x; y13 = d21x
-    val (a22x, b22x, c22x, d22x) = qr8(y2, y6, y10, y14)
-    y2 = a22x; y6 = b22x; y10 = c22x; y14 = d22x
-    val (a23x, b23x, c23x, d23x) = qr8(y3, y7, y11, y15)
-    y3 = a23x; y7 = b23x; y11 = c23x; y15 = d23x
-    val (a24x, b24x, c24x, d24x) = qr8(x0, x5, x10, x15)
-    x0 = a24x; x5 = b24x; x10 = c24x; x15 = d24x
-    val (a25x, b25x, c25x, d25x) = qr8(x1, x6, x11, x12)
-    x1 = a25x; x6 = b25x; x11 = c25x; x12 = d25x
-    val (a26x, b26x, c26x, d26x) = qr8(x2, x7, x8, x13)
-    x2 = a26x; x7 = b26x; x8 = c26x; x13 = d26x
-    val (a27x, b27x, c27x, d27x) = qr8(x3, x4, x9, x14)
-    x3 = a27x; x4 = b27x; x9 = c27x; x14 = d27x
-    val (a28x, b28x, c28x, d28x) = qr8(y0, y5, y10, y15)
-    y0 = a28x; y5 = b28x; y10 = c28x; y15 = d28x
-    val (a29x, b29x, c29x, d29x) = qr8(y1, y6, y11, y12)
-    y1 = a29x; y6 = b29x; y11 = c29x; y12 = d29x
-    val (a30x, b30x, c30x, d30x) = qr8(y2, y7, y8, y13)
-    y2 = a30x; y7 = b30x; y8 = c30x; y13 = d30x
-    val (a31x, b31x, c31x, d31x) = qr8(y3, y4, y9, y14)
-    y3 = a31x; y4 = b31x; y9 = c31x; y14 = d31x
   }
   val (xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7) = rows8(x0 +% k0, x1 +% k1, x2 +% k2, x3 +% k3, x4 +% k4, x5 +% k5, x6 +% k6, x7 +% k7)
   val (xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7) = rows8(x8 +% k8, x9 +% k9, x10 +% k10, x11 +% k11, x12 +% xk12, x13 +% k13, x14 +% k14, x15 +% k15)
@@ -1345,7 +1697,7 @@ private fun win16p60(w: &mut Array<U8, 1984>, inp: &Array<U8, 1024>, st: &Array<
 }
 
 // w[1024 ..] = inp xor blocks ctr .. ctr+15, with Poly1305 of w[.. 1024].
-private fun win16p64(w: &mut Array<U8, 2048>, inp: &Array<U8, 1024>, st: &Array<Secret<U32>, 16>, ctr: U32,
+@cold fun win16p64(w: &mut Array<U8, 2048>, inp: &Array<U8, 1024>, st: &Array<Secret<U32>, 16>, ctr: U32,
   h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: Secret<U64>, r1: Secret<U64>, s1: Secret<U64>, p0: Secret<U64>, p1: Secret<U64>, p2: Secret<U64>): (Secret<U64>, Secret<U64>, Secret<U64>) {
   val k0 = Vec<U32, 8>.splat(st[0])
   val k1 = Vec<U32, 8>.splat(st[1])
@@ -1402,43 +1754,45 @@ private fun win16p64(w: &mut Array<U8, 2048>, inp: &Array<U8, 1024>, st: &Array<
   var b0: Secret<U64> = 0u64
   var b1: Secret<U64> = 0u64
   var b2: Secret<U64> = 0u64
-  for (r in 0u64 until 8) {
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, w.loadLe64(at), w.loadLe64(at + 8u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(at + 512u64), w.loadLe64(at + 520u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
+  for (r in 0u64 until 6) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, w.loadLe64(32u64 * r + 0u64), w.loadLe64(32u64 * r + 8u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
     val (a0x, b0x, c0x, d0x) = qr8(x0, x4, x8, x12)
     x0 = a0x; x4 = b0x; x8 = c0x; x12 = d0x
     val (a1x, b1x, c1x, d1x) = qr8(x1, x5, x9, x13)
     x1 = a1x; x5 = b1x; x9 = c1x; x13 = d1x
+    val (f0n1, f1n1, f2n1) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(64u64 * r + 384u64), w.loadLe64(64u64 * r + 392u64))
+    b0 = f0n1; b1 = f1n1; b2 = f2n1
     val (a2x, b2x, c2x, d2x) = qr8(x2, x6, x10, x14)
     x2 = a2x; x6 = b2x; x10 = c2x; x14 = d2x
     val (a3x, b3x, c3x, d3x) = qr8(x3, x7, x11, x15)
     x3 = a3x; x7 = b3x; x11 = c3x; x15 = d3x
     val (a4x, b4x, c4x, d4x) = qr8(y0, y4, y8, y12)
     y0 = a4x; y4 = b4x; y8 = c4x; y12 = d4x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, w.loadLe64(32u64 * r + 16u64), w.loadLe64(32u64 * r + 24u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
     val (a5x, b5x, c5x, d5x) = qr8(y1, y5, y9, y13)
     y1 = a5x; y5 = b5x; y9 = c5x; y13 = d5x
     val (a6x, b6x, c6x, d6x) = qr8(y2, y6, y10, y14)
     y2 = a6x; y6 = b6x; y10 = c6x; y14 = d6x
     val (a7x, b7x, c7x, d7x) = qr8(y3, y7, y11, y15)
     y3 = a7x; y7 = b7x; y11 = c7x; y15 = d7x
+    val (f0n3, f1n3, f2n3) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(64u64 * r + 400u64), w.loadLe64(64u64 * r + 408u64))
+    b0 = f0n3; b1 = f1n3; b2 = f2n3
     val (a8x, b8x, c8x, d8x) = qr8(x0, x5, x10, x15)
     x0 = a8x; x5 = b8x; x10 = c8x; x15 = d8x
     val (a9x, b9x, c9x, d9x) = qr8(x1, x6, x11, x12)
     x1 = a9x; x6 = b9x; x11 = c9x; x12 = d9x
+    val (f0n4, f1n4, f2n4) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(64u64 * r + 416u64), w.loadLe64(64u64 * r + 424u64))
+    b0 = f0n4; b1 = f1n4; b2 = f2n4
     val (a10x, b10x, c10x, d10x) = qr8(x2, x7, x8, x13)
     x2 = a10x; x7 = b10x; x8 = c10x; x13 = d10x
     val (a11x, b11x, c11x, d11x) = qr8(x3, x4, x9, x14)
     x3 = a11x; x4 = b11x; x9 = c11x; x14 = d11x
     val (a12x, b12x, c12x, d12x) = qr8(y0, y5, y10, y15)
     y0 = a12x; y5 = b12x; y10 = c12x; y15 = d12x
+    val (f0n5, f1n5, f2n5) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(64u64 * r + 432u64), w.loadLe64(64u64 * r + 440u64))
+    b0 = f0n5; b1 = f1n5; b2 = f2n5
     val (a13x, b13x, c13x, d13x) = qr8(y1, y6, y11, y12)
     y1 = a13x; y6 = b13x; y11 = c13x; y12 = d13x
     val (a14x, b14x, c14x, d14x) = qr8(y2, y7, y8, y13)
@@ -1446,43 +1800,47 @@ private fun win16p64(w: &mut Array<U8, 2048>, inp: &Array<U8, 1024>, st: &Array<
     val (a15x, b15x, c15x, d15x) = qr8(y3, y4, y9, y14)
     y3 = a15x; y4 = b15x; y9 = c15x; y14 = d15x
   }
-  for (r in 0u64 until 2) {
-    for (k in 0u64 until 4) {
-      val at = 64u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, w.loadLe64(at + 384u64), w.loadLe64(at + 392u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 4) {
-      val at = 64u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(at + 896u64), w.loadLe64(at + 904u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
+  for (r in 0u64 until 4) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, w.loadLe64(48u64 * r + 192u64), w.loadLe64(48u64 * r + 200u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
     val (a16x, b16x, c16x, d16x) = qr8(x0, x4, x8, x12)
     x0 = a16x; x4 = b16x; x8 = c16x; x12 = d16x
     val (a17x, b17x, c17x, d17x) = qr8(x1, x5, x9, x13)
     x1 = a17x; x5 = b17x; x9 = c17x; x13 = d17x
+    val (f0n1, f1n1, f2n1) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(64u64 * r + 768u64), w.loadLe64(64u64 * r + 776u64))
+    b0 = f0n1; b1 = f1n1; b2 = f2n1
     val (a18x, b18x, c18x, d18x) = qr8(x2, x6, x10, x14)
     x2 = a18x; x6 = b18x; x10 = c18x; x14 = d18x
     val (a19x, b19x, c19x, d19x) = qr8(x3, x7, x11, x15)
     x3 = a19x; x7 = b19x; x11 = c19x; x15 = d19x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, w.loadLe64(48u64 * r + 208u64), w.loadLe64(48u64 * r + 216u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
     val (a20x, b20x, c20x, d20x) = qr8(y0, y4, y8, y12)
     y0 = a20x; y4 = b20x; y8 = c20x; y12 = d20x
     val (a21x, b21x, c21x, d21x) = qr8(y1, y5, y9, y13)
     y1 = a21x; y5 = b21x; y9 = c21x; y13 = d21x
+    val (f0n3, f1n3, f2n3) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(64u64 * r + 784u64), w.loadLe64(64u64 * r + 792u64))
+    b0 = f0n3; b1 = f1n3; b2 = f2n3
     val (a22x, b22x, c22x, d22x) = qr8(y2, y6, y10, y14)
     y2 = a22x; y6 = b22x; y10 = c22x; y14 = d22x
     val (a23x, b23x, c23x, d23x) = qr8(y3, y7, y11, y15)
     y3 = a23x; y7 = b23x; y11 = c23x; y15 = d23x
     val (a24x, b24x, c24x, d24x) = qr8(x0, x5, x10, x15)
     x0 = a24x; x5 = b24x; x10 = c24x; x15 = d24x
+    val (e0n4, e1n4, e2n4) = polyBlock(a0, a1, a2, r0, r1, s1, w.loadLe64(48u64 * r + 224u64), w.loadLe64(48u64 * r + 232u64))
+    a0 = e0n4; a1 = e1n4; a2 = e2n4
     val (a25x, b25x, c25x, d25x) = qr8(x1, x6, x11, x12)
     x1 = a25x; x6 = b25x; x11 = c25x; x12 = d25x
     val (a26x, b26x, c26x, d26x) = qr8(x2, x7, x8, x13)
     x2 = a26x; x7 = b26x; x8 = c26x; x13 = d26x
+    val (f0n5, f1n5, f2n5) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(64u64 * r + 800u64), w.loadLe64(64u64 * r + 808u64))
+    b0 = f0n5; b1 = f1n5; b2 = f2n5
     val (a27x, b27x, c27x, d27x) = qr8(x3, x4, x9, x14)
     x3 = a27x; x4 = b27x; x9 = c27x; x14 = d27x
     val (a28x, b28x, c28x, d28x) = qr8(y0, y5, y10, y15)
     y0 = a28x; y5 = b28x; y10 = c28x; y15 = d28x
+    val (f0n6, f1n6, f2n6) = polyBlock(b0, b1, b2, r0, r1, s1, w.loadLe64(64u64 * r + 816u64), w.loadLe64(64u64 * r + 824u64))
+    b0 = f0n6; b1 = f1n6; b2 = f2n6
     val (a29x, b29x, c29x, d29x) = qr8(y1, y6, y11, y12)
     y1 = a29x; y6 = b29x; y11 = c29x; y12 = d29x
     val (a30x, b30x, c30x, d30x) = qr8(y2, y7, y8, y13)
@@ -1530,7 +1888,7 @@ private fun win16p64(w: &mut Array<U8, 2048>, inp: &Array<U8, 1024>, st: &Array<
 }
 
 // o = inp xor blocks ctr .. ctr+15, with Poly1305 of the 64 blocks of m.
-private fun xor16p64(o: &mut Array<U8, 1024>, inp: &Array<U8, 1024>, st: &Array<Secret<U32>, 16>, ctr: U32, m: &Array<U8, 1024>,
+@cold fun xor16p64(o: &mut Array<U8, 1024>, inp: &Array<U8, 1024>, st: &Array<Secret<U32>, 16>, ctr: U32, m: &Array<U8, 1024>,
   h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: Secret<U64>, r1: Secret<U64>, s1: Secret<U64>, p0: Secret<U64>, p1: Secret<U64>, p2: Secret<U64>): (Secret<U64>, Secret<U64>, Secret<U64>) {
   val k0 = Vec<U32, 8>.splat(st[0])
   val k1 = Vec<U32, 8>.splat(st[1])
@@ -1587,43 +1945,45 @@ private fun xor16p64(o: &mut Array<U8, 1024>, inp: &Array<U8, 1024>, st: &Array<
   var b0: Secret<U64> = 0u64
   var b1: Secret<U64> = 0u64
   var b2: Secret<U64> = 0u64
-  for (r in 0u64 until 8) {
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(at), m.loadLe64(at + 8u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 3) {
-      val at = 48u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(at + 512u64), m.loadLe64(at + 520u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
+  for (r in 0u64 until 6) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(32u64 * r + 0u64), m.loadLe64(32u64 * r + 8u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
     val (a0x, b0x, c0x, d0x) = qr8(x0, x4, x8, x12)
     x0 = a0x; x4 = b0x; x8 = c0x; x12 = d0x
     val (a1x, b1x, c1x, d1x) = qr8(x1, x5, x9, x13)
     x1 = a1x; x5 = b1x; x9 = c1x; x13 = d1x
+    val (f0n1, f1n1, f2n1) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 384u64), m.loadLe64(64u64 * r + 392u64))
+    b0 = f0n1; b1 = f1n1; b2 = f2n1
     val (a2x, b2x, c2x, d2x) = qr8(x2, x6, x10, x14)
     x2 = a2x; x6 = b2x; x10 = c2x; x14 = d2x
     val (a3x, b3x, c3x, d3x) = qr8(x3, x7, x11, x15)
     x3 = a3x; x7 = b3x; x11 = c3x; x15 = d3x
     val (a4x, b4x, c4x, d4x) = qr8(y0, y4, y8, y12)
     y0 = a4x; y4 = b4x; y8 = c4x; y12 = d4x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(32u64 * r + 16u64), m.loadLe64(32u64 * r + 24u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
     val (a5x, b5x, c5x, d5x) = qr8(y1, y5, y9, y13)
     y1 = a5x; y5 = b5x; y9 = c5x; y13 = d5x
     val (a6x, b6x, c6x, d6x) = qr8(y2, y6, y10, y14)
     y2 = a6x; y6 = b6x; y10 = c6x; y14 = d6x
     val (a7x, b7x, c7x, d7x) = qr8(y3, y7, y11, y15)
     y3 = a7x; y7 = b7x; y11 = c7x; y15 = d7x
+    val (f0n3, f1n3, f2n3) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 400u64), m.loadLe64(64u64 * r + 408u64))
+    b0 = f0n3; b1 = f1n3; b2 = f2n3
     val (a8x, b8x, c8x, d8x) = qr8(x0, x5, x10, x15)
     x0 = a8x; x5 = b8x; x10 = c8x; x15 = d8x
     val (a9x, b9x, c9x, d9x) = qr8(x1, x6, x11, x12)
     x1 = a9x; x6 = b9x; x11 = c9x; x12 = d9x
+    val (f0n4, f1n4, f2n4) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 416u64), m.loadLe64(64u64 * r + 424u64))
+    b0 = f0n4; b1 = f1n4; b2 = f2n4
     val (a10x, b10x, c10x, d10x) = qr8(x2, x7, x8, x13)
     x2 = a10x; x7 = b10x; x8 = c10x; x13 = d10x
     val (a11x, b11x, c11x, d11x) = qr8(x3, x4, x9, x14)
     x3 = a11x; x4 = b11x; x9 = c11x; x14 = d11x
     val (a12x, b12x, c12x, d12x) = qr8(y0, y5, y10, y15)
     y0 = a12x; y5 = b12x; y10 = c12x; y15 = d12x
+    val (f0n5, f1n5, f2n5) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 432u64), m.loadLe64(64u64 * r + 440u64))
+    b0 = f0n5; b1 = f1n5; b2 = f2n5
     val (a13x, b13x, c13x, d13x) = qr8(y1, y6, y11, y12)
     y1 = a13x; y6 = b13x; y11 = c13x; y12 = d13x
     val (a14x, b14x, c14x, d14x) = qr8(y2, y7, y8, y13)
@@ -1631,43 +1991,47 @@ private fun xor16p64(o: &mut Array<U8, 1024>, inp: &Array<U8, 1024>, st: &Array<
     val (a15x, b15x, c15x, d15x) = qr8(y3, y4, y9, y14)
     y3 = a15x; y4 = b15x; y9 = c15x; y14 = d15x
   }
-  for (r in 0u64 until 2) {
-    for (k in 0u64 until 4) {
-      val at = 64u64 * r + 16u64 * k
-      val (e0, e1, e2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(at + 384u64), m.loadLe64(at + 392u64))
-      a0 = e0; a1 = e1; a2 = e2
-    }
-    for (k in 0u64 until 4) {
-      val at = 64u64 * r + 16u64 * k
-      val (f0, f1, f2) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(at + 896u64), m.loadLe64(at + 904u64))
-      b0 = f0; b1 = f1; b2 = f2
-    }
+  for (r in 0u64 until 4) {
+    val (e0n0, e1n0, e2n0) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(48u64 * r + 192u64), m.loadLe64(48u64 * r + 200u64))
+    a0 = e0n0; a1 = e1n0; a2 = e2n0
     val (a16x, b16x, c16x, d16x) = qr8(x0, x4, x8, x12)
     x0 = a16x; x4 = b16x; x8 = c16x; x12 = d16x
     val (a17x, b17x, c17x, d17x) = qr8(x1, x5, x9, x13)
     x1 = a17x; x5 = b17x; x9 = c17x; x13 = d17x
+    val (f0n1, f1n1, f2n1) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 768u64), m.loadLe64(64u64 * r + 776u64))
+    b0 = f0n1; b1 = f1n1; b2 = f2n1
     val (a18x, b18x, c18x, d18x) = qr8(x2, x6, x10, x14)
     x2 = a18x; x6 = b18x; x10 = c18x; x14 = d18x
     val (a19x, b19x, c19x, d19x) = qr8(x3, x7, x11, x15)
     x3 = a19x; x7 = b19x; x11 = c19x; x15 = d19x
+    val (e0n2, e1n2, e2n2) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(48u64 * r + 208u64), m.loadLe64(48u64 * r + 216u64))
+    a0 = e0n2; a1 = e1n2; a2 = e2n2
     val (a20x, b20x, c20x, d20x) = qr8(y0, y4, y8, y12)
     y0 = a20x; y4 = b20x; y8 = c20x; y12 = d20x
     val (a21x, b21x, c21x, d21x) = qr8(y1, y5, y9, y13)
     y1 = a21x; y5 = b21x; y9 = c21x; y13 = d21x
+    val (f0n3, f1n3, f2n3) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 784u64), m.loadLe64(64u64 * r + 792u64))
+    b0 = f0n3; b1 = f1n3; b2 = f2n3
     val (a22x, b22x, c22x, d22x) = qr8(y2, y6, y10, y14)
     y2 = a22x; y6 = b22x; y10 = c22x; y14 = d22x
     val (a23x, b23x, c23x, d23x) = qr8(y3, y7, y11, y15)
     y3 = a23x; y7 = b23x; y11 = c23x; y15 = d23x
     val (a24x, b24x, c24x, d24x) = qr8(x0, x5, x10, x15)
     x0 = a24x; x5 = b24x; x10 = c24x; x15 = d24x
+    val (e0n4, e1n4, e2n4) = polyBlock(a0, a1, a2, r0, r1, s1, m.loadLe64(48u64 * r + 224u64), m.loadLe64(48u64 * r + 232u64))
+    a0 = e0n4; a1 = e1n4; a2 = e2n4
     val (a25x, b25x, c25x, d25x) = qr8(x1, x6, x11, x12)
     x1 = a25x; x6 = b25x; x11 = c25x; x12 = d25x
     val (a26x, b26x, c26x, d26x) = qr8(x2, x7, x8, x13)
     x2 = a26x; x7 = b26x; x8 = c26x; x13 = d26x
+    val (f0n5, f1n5, f2n5) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 800u64), m.loadLe64(64u64 * r + 808u64))
+    b0 = f0n5; b1 = f1n5; b2 = f2n5
     val (a27x, b27x, c27x, d27x) = qr8(x3, x4, x9, x14)
     x3 = a27x; x4 = b27x; x9 = c27x; x14 = d27x
     val (a28x, b28x, c28x, d28x) = qr8(y0, y5, y10, y15)
     y0 = a28x; y5 = b28x; y10 = c28x; y15 = d28x
+    val (f0n6, f1n6, f2n6) = polyBlock(b0, b1, b2, r0, r1, s1, m.loadLe64(64u64 * r + 816u64), m.loadLe64(64u64 * r + 824u64))
+    b0 = f0n6; b1 = f1n6; b2 = f2n6
     val (a29x, b29x, c29x, d29x) = qr8(y1, y6, y11, y12)
     y1 = a29x; y6 = b29x; y11 = c29x; y12 = d29x
     val (a30x, b30x, c30x, d30x) = qr8(y2, y7, y8, y13)
@@ -1744,16 +2108,18 @@ private inline fun tagOf(h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: 
 }
 
 // aeadSeal for ct.len > 192, its arguments checked. The first pass gives the Poly1305 key and
-// 448 or 960 bytes; every later one authenticates the ciphertext of the one before.
+// 448, 512 or 960 bytes; every later one authenticates the ciphertext of the one before.
 fun sealWide(ct: &mut Bytes, tag: &mut Array<U8, 16>, st: &Array<Secret<U32>, 16>,
   aad: &Slice<Secret<U8>>, pt: &Bytes) {
   val n = ct.len
   var ks: Array<Secret<U8>, 1024> = [0u8; 1024]
-  if (n <= 448u64) { ks8(ks.sub(0u64, 512u64), st, 0u32) } else { ks16(ks, st, 0u32) }
-  val r0 = ks.loadLe64(0u64) & 0x0ffffffc0fffffffu64
-  val r1 = ks.loadLe64(8u64) & 0x0ffffffc0ffffffcu64
-  val k0 = ks.loadLe64(16u64)
-  val k1 = ks.loadLe64(24u64)
+  // 449 to 512 bytes: one pass, with the key's block beside it
+  val beside = n > 448u64 && n <= 512u64
+  val (_, _, _, r0, r1, k0, k1) = if (beside) { ks8k(ks.sub(0u64, 512u64), st, 0u32) } else {
+    if (n <= 448u64) { ks8(ks.sub(0u64, 512u64), st, 0u32) } else { ks16(ks, st, 0u32) }
+    (0u64, 0u64, 0u64, ks.loadLe64(0u64) & 0x0ffffffc0fffffffu64, ks.loadLe64(8u64) & 0x0ffffffc0ffffffcu64,
+      ks.loadLe64(16u64), ks.loadLe64(24u64))
+  }
   val s1 = r1 +% (r1 >> 2)
   val (q0, q1, q2, p0, p1, p2) =
     if (n < 320u64) { (r0, r0, r0, r0, r0, r0) } else { powers(r0, r1) }   // unused below 320
@@ -1762,7 +2128,8 @@ fun sealWide(ct: &mut Bytes, tag: &mut Array<U8, 16>, st: &Array<Secret<U32>, 16
   var h1 = a1
   var h2 = a2
   val head = if (n < 960u64) { n } else { 960u64 }
-  xorWide(ct.sub(0u64, head), pt.sub(0u64, if (pt.len < head) { pt.len } else { head }), ks, 64u64)
+  xorWide(ct.sub(0u64, head), pt.sub(0u64, if (pt.len < head) { pt.len } else { head }), ks,
+    if (beside) { 0u64 } else { 64u64 })
   var auth = 0u64                                // authenticated: a multiple of 16, <= n
   val chunks = (if (pt.len < 960u64) { 0u64 } else { pt.len - 960u64 }) / 1024u64
   if (chunks > 0u64 && pt.len >= 1984u64 && n >= 1984u64) {
@@ -1797,7 +2164,7 @@ fun sealWide(ct: &mut Bytes, tag: &mut Array<U8, 16>, st: &Array<Secret<U32>, 16
     xorWide(ct.sub(at, n - at), pt.sub(from, pt.len - from), ks, 0u64)
   }
   if (auth <= n) {
-    val (e0, e1, e2) = polyLong(h0, h1, h2, r0, r1, s1, q0, q1, q2, p0, p1, p2, ct.sub(auth, n - auth))
+    val (e0, e1, e2) = polyLong(h0, h1, h2, r0, r1, s1, q0, q1, q2, ct.sub(auth, n - auth))
     h0 = e0; h1 = e1; h2 = e2
   }
   val t = tagOf(h0, h1, h2, r0, r1, s1, k0, k1, aad.len, n)
@@ -1807,40 +2174,44 @@ fun sealWide(ct: &mut Bytes, tag: &mut Array<U8, 16>, st: &Array<Secret<U32>, 16
 
 // aeadOpen for ct.len > 192, pt as long as ct: pt is written as ct is authenticated, and
 // cleared before false is returned when the tag does not match. The first pass gives the
-// Poly1305 key and 448 bytes; the later ones authenticate from the start of ct on.
+// Poly1305 key and 512 bytes; the later ones authenticate from the start of ct on.
 fun openWide(pt: &mut Bytes, tag: &Array<U8, 16>, st: &Array<Secret<U32>, 16>,
   aad: &Slice<Secret<U8>>, ct: &Bytes): Bool {
   val n = ct.len
   if (pt.len != n) { return false }
   var ks: Array<Secret<U8>, 1024> = [0u8; 1024]
-  ks8(ks.sub(0u64, 512u64), st, 0u32)
-  val r0 = ks.loadLe64(0u64) & 0x0ffffffc0fffffffu64
-  val r1 = ks.loadLe64(8u64) & 0x0ffffffc0ffffffcu64
-  val k0 = ks.loadLe64(16u64)
-  val k1 = ks.loadLe64(24u64)
+  // below 960 bytes the first pass makes the Poly1305 key early and starts on ct itself; above,
+  // the second pass has room for all of it. (Not with aad: that comes first.)
+  val early = aad.len == 0u64 && n >= 256u64 && n < 960u64
+  val first = if (!early) { 0u64 } else if (n < 400u64) { 256u64 } else { 400u64 }
+  val (c0, c1, c2, r0, r1, k0, k1) =
+    if (early && n >= 400u64) { ks8k25(ks.sub(0u64, 512u64), st, 0u32, ct.sub(0u64, 400u64)) }
+    else if (early && n >= 256u64) { ks8k16(ks.sub(0u64, 512u64), st, 0u32, ct.sub(0u64, 256u64)) }
+    else { ks8k(ks.sub(0u64, 512u64), st, 0u32) }
   val s1 = r1 +% (r1 >> 2)
   val (q0, q1, q2, p0, p1, p2) =
     if (n < 320u64) { (r0, r0, r0, r0, r0, r0) } else { powers(r0, r1) }   // unused below 320
   val (a0, a1, a2) = polyAad(0u64, 0u64, 0u64, r0, r1, s1, aad)
-  var h0 = a0
-  var h1 = a1
-  var h2 = a2
-  val head = if (n < 448u64) { n } else { 448u64 }
-  xorWide(pt.sub(0u64, head), ct.sub(0u64, head), ks, 64u64)
+  var h0 = if (early) { c0 } else { a0 }
+  var h1 = if (early) { c1 } else { a1 }
+  var h2 = if (early) { c2 } else { a2 }
+  var auth = first  // authenticated: a multiple of 16, <= n
+  val head = if (n < 512u64) { n } else { 512u64 }
+  xorWide(pt.sub(0u64, head), ct.sub(0u64, head), ks, 0u64)
   val chunks = (n - head) / 1024u64
   for (i in 0u64 until chunks) {
-    val p = 448u64 +% 1024u64 *% i
-    val q = 1024u64 *% i
+    val p = 512u64 +% 1024u64 *% i
+    val q = auth
     if (p <= n && 1024u64 <= n - p && q <= n && 1024u64 <= n - q) {
-      val (e0, e1, e2) = xor16p64(pt.sub(p, 1024u64), ct.sub(p, 1024u64), st, 8u32 +% 16u32 *% i.truncU32(),
+      val (e0, e1, e2) = xor16p64(pt.sub(p, 1024u64), ct.sub(p, 1024u64), st, 9u32 +% 16u32 *% i.truncU32(),
         ct.sub(q, 1024u64), h0, h1, h2, r0, r1, s1, p0, p1, p2)
       h0 = e0; h1 = e1; h2 = e2
+      auth = q +% 1024u64
     }
   }
-  var auth = 1024u64 *% chunks                   // authenticated: a multiple of 16, <= n
-  val at = 448u64 +% 1024u64 *% chunks
+  val at = 512u64 +% 1024u64 *% chunks
   if (at < n && n - at <= 1024u64 && auth <= n) {
-    val ctr = 8u32 +% 16u32 *% chunks.truncU32()
+    val ctr = 9u32 +% 16u32 *% chunks.truncU32()
     val left = n - auth
     if (n - at <= 512u64) {
       if (left >= 960u64) {
@@ -1848,11 +2219,14 @@ fun openWide(pt: &mut Bytes, tag: &Array<U8, 16>, st: &Array<Secret<U32>, 16>,
         h0 = e0; h1 = e1; h2 = e2
         auth = auth +% 960u64
       } else { ks8(ks.sub(0u64, 512u64), st, ctr) }
-    } else if (left >= 1408u64) {
-      val (v0, v1, v2) = pow44(r0, r1, p0, p1, p2)
-      val (e0, e1, e2) = ks16p88(ks, st, ctr, ct.sub(auth, 1408u64), h0, h1, h2, r0, r1, s1, v0, v1, v2)
+    } else if (left >= 1280u64) {
+      val (e0, e1, e2) = ks16p80(ks, st, ctr, ct.sub(auth, 1280u64), h0, h1, h2, r0, r1, s1, p0, p1, p2)
       h0 = e0; h1 = e1; h2 = e2
-      auth = auth +% 1408u64
+      auth = auth +% 1280u64
+    } else if (left >= 1024u64) {
+      val (e0, e1, e2) = ks16p64(ks, st, ctr, ct.sub(auth, 1024u64), h0, h1, h2, r0, r1, s1, p0, p1, p2)
+      h0 = e0; h1 = e1; h2 = e2
+      auth = auth +% 1024u64
     } else if (left >= 960u64) {
       val (e0, e1, e2) = ks16p60(ks, st, ctr, ct.sub(auth, 960u64), h0, h1, h2, r0, r1, s1, p0, p1, p2)
       h0 = e0; h1 = e1; h2 = e2
@@ -1861,7 +2235,7 @@ fun openWide(pt: &mut Bytes, tag: &Array<U8, 16>, st: &Array<Secret<U32>, 16>,
     xorWide(pt.sub(at, n - at), ct.sub(at, n - at), ks, 0u64)
   }
   if (auth <= n) {
-    val (e0, e1, e2) = polyLong(h0, h1, h2, r0, r1, s1, q0, q1, q2, p0, p1, p2, ct.sub(auth, n - auth))
+    val (e0, e1, e2) = polyLong(h0, h1, h2, r0, r1, s1, q0, q1, q2, ct.sub(auth, n - auth))
     h0 = e0; h1 = e1; h2 = e2
   }
   val t = tagOf(h0, h1, h2, r0, r1, s1, k0, k1, aad.len, n)

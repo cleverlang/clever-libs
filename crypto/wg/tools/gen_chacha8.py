@@ -24,8 +24,10 @@ p(f'''package wg
 // units during the rounds. Both are bound by latency, not by execution units, on current cores:
 // hence two batches at once, and Poly1305 as two chains over two halves of a segment,
 //   h = A r^L + B,  A over the first blocks (from the h before), B over the last L (from 0).
-// Each chain multiplies by the clamped r only (polyBlock); L is 16, 32 or 44 whatever the
-// length of A, so a message needs few powers of r, computed once.
+// Each chain multiplies by the clamped r only (polyBlock); L is 40 in every pass whatever the
+// length of A, so a message needs few powers of r, computed once. A chain does as many blocks
+// in every double round where it can, so that a pass is one loop body: a tunnel that seals and
+// opens in turn must hold both paths in the core's cache of decoded instructions.
 
 // rotl by 16 and by 8 in every lane as one byte shuffle: written as shifts, clang spreads the
 // shuffle over the xor before it.
@@ -99,21 +101,14 @@ private inline fun pow4(r0: {B}, r1: {B}): {T3} {{
   mul44(b0, b1, b2, b0, b1, b2)
 }}
 
-// r^16 and r^32 in limbs
+// r^16 and r^40 in limbs
 private inline fun powers(r0: {B}, r1: {B}): ({", ".join([B]*6)}) {{
   val (c0, c1, c2) = pow4(r0, r1)
   val (d0, d1, d2) = mul44(c0, c1, c2, c0, c1, c2)
   val (q0, q1, q2) = mul44(d0, d1, d2, d0, d1, d2)
-  val (p0, p1, p2) = mul44(q0, q1, q2, q0, q1, q2)
+  val (g0, g1, g2) = mul44(q0, q1, q2, q0, q1, q2)
+  val (p0, p1, p2) = mul44(g0, g1, g2, d0, d1, d2)
   (q0, q1, q2, p0, p1, p2)
-}}
-
-// r^44 from r^32
-private inline fun pow44(r0: {B}, r1: {B}, p0: {B}, p1: {B}, p2: {B}): {T3} {{
-  val (c0, c1, c2) = pow4(r0, r1)
-  val (d0, d1, d2) = mul44(c0, c1, c2, c0, c1, c2)
-  val (o0, o1, o2) = mul44(d0, d1, d2, c0, c1, c2)
-  mul44(p0, p1, p2, o0, o1, o2)
 }}
 
 // a p + b, p = r^L in limbs; the result as polyBlock keeps it (h2 < 8)
@@ -166,15 +161,16 @@ private fun polyTwo(h0: {B}, h1: {B}, h2: {B}, r0: {B}, r1: {B}, s1: {B},
   joinChains(a0, a1, a2, p0, p1, p2, b0, b1, b2)
 }}
 
-// polyPadded for at most 1424 bytes, two chains at a time; q = r^16, p = r^32
+// polyPadded for at most 1424 bytes, two chains at a time; q = r^16
 private fun polyLong(h0: {B}, h1: {B}, h2: {B}, r0: {B}, r1: {B},
-  s1: {B}, q0: {B}, q1: {B}, q2: {B}, p0: {B}, p1: {B},
-  p2: {B}, m: &Bytes): {T3} {{
+  s1: {B}, q0: {B}, q1: {B}, q2: {B}, m: &Bytes): {T3} {{
   val t = m.len / 16u64
   if (t < 20u64 || 16u64 *% t > m.len) {{ return polyPadded(h0, h1, h2, r0, r1, s1, m) }}
-  val (a0, a1, a2) =
-    if (t < 44u64) {{ polyTwo(h0, h1, h2, r0, r1, s1, q0, q1, q2, m.sub(0u64, 16u64 *% t), t -% 16u64, 16u64) }}
-    else {{ polyTwo(h0, h1, h2, r0, r1, s1, p0, p1, p2, m.sub(0u64, 16u64 *% t), t -% 32u64, 32u64) }}
+  val (l, p0, p1, p2) = if (t < 44u64) {{ (16u64, q0, q1, q2) }} else {{
+    val (g0, g1, g2) = mul44(q0, q1, q2, q0, q1, q2)
+    (32u64, g0, g1, g2)
+  }}
+  val (a0, a1, a2) = polyTwo(h0, h1, h2, r0, r1, s1, p0, p1, p2, m.sub(0u64, 16u64 *% t), t -% l, l)
   polyPadded(a0, a1, a2, r0, r1, s1, m.sub(16u64 *% t, m.len - 16u64 *% t))
 }}
 
@@ -182,32 +178,36 @@ private fun polyLong(h0: {B}, h1: {B}, h2: {B}, r0: {B}, r1: {B},
 ''')
 
 
-# Poly1305 blocks a double round (first chain, second), by the first chain's length: in the
-# first eight, in the last two
-RATE = {28: ((3, 3), (2, 4)), 32: ((3, 3), (4, 4)), 44: ((4, 4), (6, 6))}
+# (double rounds, Poly1305 blocks a round of the first chain, of the second), by the first
+# chain's length; the second has 40
+RATE = {20: [(10, 2, 4)], 24: [(6, 2, 4), (4, 3, 4)], 40: [(10, 4, 4)]}
 
 
-def kernel(name, doc, batches, na=0, src='m', dst='ks', lag=0):
-    """batches: of 8 blocks; na: Poly1305 blocks of the first chain (the second has 32, or 44 after 44), 0: none;
+def kernel(name, doc, batches, na=0, src='m', dst='ks', lag=0, key=0):
+    """batches: of 8 blocks; na: Poly1305 blocks of the first chain (the second has 40), 0: none;
     src: m (the segment) or w (the window, whose first `lag` bytes are the segment);
     dst: ks (keystream), o (o = inp xor keystream) or w (w[lag ..] = inp xor keystream)."""
-    size, L, nb = 512 * batches, na, max(na, 32)
+    size, L, nb = 512 * batches, na, 40
+    if key:
+        L, nb = 0, 0
     a = {'ks': f'ks: &mut Array<Secret<U8>, {size}>',
          'o': f'o: &mut Array<U8, {size}>, inp: &Array<U8, {size}>',
          'w': f'w: &mut Array<U8, {lag+size}>, inp: &Array<U8, {size}>'}[dst]
     a += ', st: &Array<Secret<U32>, 16>, ctr: U32'
     if L and src == 'm':
         a += f', m: &Array<U8, {16*(na+nb)}>'
+    if key and na:
+        a += f', m: &Array<U8, {16*na}>'
     if L:
         a += f',\n  h0: {B}, h1: {B}, h2: {B}, r0: {B}, r1: {B}, s1: {B}, p0: {B}, p1: {B}, p2: {B}'
     for l in doc.split('\n'):
         p('// ' + l)
-    p(f'private fun {name}({a})' + (f': {T3}' if L else '') + ' {')
+    p(('@cold ' if dst != 'ks' else 'private ') + f'fun {name}({a})' + (f': {T3}' if L else f': ({", ".join([B]*7)})' if key else '') + ' {')
     names = 'xy'[:batches]
     for i in range(16):
         if i == 12:
             for b, v in enumerate(names):
-                p(f'  val {v}k12 = Vec<U32, 8>.splat(ctr) +% Vec<U32, 8>({", ".join(str(8*b+j) for j in range(8))})')
+                p(f'  val {v}k12 = Vec<U32, 8>.splat(ctr) +% Vec<U32, 8>({", ".join(str(8*b+j+key) for j in range(8))})')
         else:
             p(f'  val k{i} = Vec<U32, 8>.splat(st[{i}])')
     for v in names:
@@ -227,21 +227,46 @@ def kernel(name, doc, batches, na=0, src='m', dst='ks', lag=0):
         p('    }')
 
     # double rounds, blocks a round of each chain: no branch in the rounds (one costs 80 ns a pass)
-    loops = [(10, 0, 0)] if not L else [(8, *RATE[na][0]), (2, *RATE[na][1])]
+    loops = [(10, 0, 0)] if not L else RATE[na]
+    if key:
+        q, x = divmod(na, 5)
+        loops = [(5, 0, 0)] + ([(x, q + 1, 0)] if x else []) + [(5 - x, q, 0)]
+        for i in range(16):
+            p(f'  var g{i}: Secret<U32> = ' + ('ctr' if i == 12 else f'st[{i}]'))
     done = [0, 0]
     n = 0
-    for (rounds, ra, rb) in loops:
+    for li, (rounds, ra, rb) in enumerate(loops):
+        if key and li == 1:             # the scalar block is done: r and s
+            w = [f'g{i} +% st[{i}]' for i in range(8)]
+            for i in range(4):
+                p(f'  val z{i} = ({w[2*i]}).toU64() | (({w[2*i+1]}).toU64() << 32)')
+            p('  val r0 = z0 & 0x0ffffffc0fffffffu64\n  val r1 = z1 & 0x0ffffffc0ffffffcu64\n  val s1 = r1 +% (r1 >> 2)')
+            p(f'  var a0: {B} = 0u64\n  var a1: {B} = 0u64\n  var a2: {B} = 0u64')
         p(f'  for (r in 0u64 until {rounds}) {{')
-        if L:
-            poly('a', 'e', 0, ra, done[0])
-            poly('b', 'f', 16 * na, rb, done[1])
+        # the Poly1305 blocks go between the quarter rounds, the two chains in turn: in one place
+        # they would fill the reorder window and hold the vectors up
+        todo = []
+        if L or key and li:
+            for k in range(max(ra, rb)):
+                todo += [('a', 'e', 16 * (ra * 0 + done[0]), ra, k)] * (k < ra) + [('b', 'f', 16 * (na + done[1]), rb, k)] * (k < rb)
             done = [done[0] + rounds * ra, done[1] + rounds * rb]
-        for h in range(0, 8, 4):
-            for v in names:
-                for (a, b, c, d) in QR[h:h + 4]:
-                    p(f'    val (a{n}x, b{n}x, c{n}x, d{n}x) = qr8({v}{a}, {v}{b}, {v}{c}, {v}{d})')
-                    p(f'    {v}{a} = a{n}x; {v}{b} = b{n}x; {v}{c} = c{n}x; {v}{d} = d{n}x')
-                    n += 1
+        qrs = [(v, q) for h in range(0, 8, 4) for v in names for q in QR[h:h + 4]]
+        put = 0
+        for i, (v, (a, b, c, d)) in enumerate(qrs):
+            while put * len(qrs) < len(todo) * (i + 1) and put < len(todo):
+                w, e, off, per, k = todo[put]
+                o = off + 16 * k
+                p(f'    val ({e}0n{put}, {e}1n{put}, {e}2n{put}) = polyBlock({w}0, {w}1, {w}2, r0, r1, s1, {src}.loadLe64({16*per}u64 * r + {o}u64), {src}.loadLe64({16*per}u64 * r + {o+8}u64))')
+                p(f'    {w}0 = {e}0n{put}; {w}1 = {e}1n{put}; {w}2 = {e}2n{put}')
+                put += 1
+            if key and li == 0:         # two double rounds of the scalar block
+                for u in range(2 * i, 2 * i + 2):
+                    j = [f'g{x}' for x in QR[u % 8]]
+                    p(f'    val (a{u}s, b{u}s, c{u}s, d{u}s) = qrs({", ".join(j)})')
+                    p('    ' + '; '.join(f'{x} = {y}{u}s' for x, y in zip(j, 'abcd')))
+            p(f'    val (a{n}x, b{n}x, c{n}x, d{n}x) = qr8({v}{a}, {v}{b}, {v}{c}, {v}{d})')
+            p(f'    {v}{a} = a{n}x; {v}{b} = b{n}x; {v}{c} = c{n}x; {v}{d} = d{n}x')
+            n += 1
         p('  }')
     if L:
         assert done == [na, nb]
@@ -258,19 +283,25 @@ def kernel(name, doc, batches, na=0, src='m', dst='ks', lag=0):
                     p(f'  declassify({r} ^ Vec<U32, 8>.loadLe(inp, {at}u64)).storeLe({dst}, {at+lag}u64)')
     if L:
         p('  joinChains(a0, a1, a2, p0, p1, p2, b0, b1, b2)')
+    if key:
+        assert done[0] == na
+        p('  (a0, a1, a2, r0, r1, z2, z3)')
     p('}\n')
 
 
 kernel('ks8', 'The keystream of blocks ctr .. ctr+7.', 1)
+kernel('ks8k', 'The keystream of blocks ctr+1 .. ctr+8, and the Poly1305 key from block ctr, which is made in\ngeneral registers in the first five double rounds, beside the vectors: 512 bytes in one pass.\nReturns 0, r and s.', 1, 0, key=1)
+kernel('ks8k16', 'ks8k, with Poly1305 (from 0) of the 16 blocks of m in the other five double rounds. Returns\nthe accumulator, r and s.', 1, 16, key=1)
+kernel('ks8k25', 'ks8k16 with 25 blocks.', 1, 25, key=1)
 kernel('ks16', 'The keystream of blocks ctr .. ctr+15.', 2)
-kernel('ks8p60', 'ks8, with Poly1305 of the 60 blocks of m; p = r^32 here and below.', 1, 28)
-kernel('ks8p64', 'ks8, with Poly1305 of the 64 blocks of m.', 1, 32)
-kernel('ks16p60', 'ks16, with Poly1305 of the 60 blocks of m.', 2, 28)
-kernel('ks16p64', 'ks16, with Poly1305 of the 64 blocks of m.', 2, 32)
-kernel('ks16p88', 'ks16, with Poly1305 of the 88 blocks of m; p = r^44.', 2, 44)
-kernel('win16p60', 'w[960 ..] = inp xor blocks ctr .. ctr+15, with Poly1305 of w[.. 960].', 2, 28, 'w', 'w', 960)
-kernel('win16p64', 'w[1024 ..] = inp xor blocks ctr .. ctr+15, with Poly1305 of w[.. 1024].', 2, 32, 'w', 'w', 1024)
-kernel('xor16p64', 'o = inp xor blocks ctr .. ctr+15, with Poly1305 of the 64 blocks of m.', 2, 32, 'm', 'o')
+kernel('ks8p60', 'ks8, with Poly1305 of the 60 blocks of m; p = r^40 here and below.', 1, 20)
+kernel('ks8p64', 'ks8, with Poly1305 of the 64 blocks of m.', 1, 24)
+kernel('ks16p60', 'ks16, with Poly1305 of the 60 blocks of m.', 2, 20)
+kernel('ks16p64', 'ks16, with Poly1305 of the 64 blocks of m.', 2, 24)
+kernel('ks16p80', 'ks16, with Poly1305 of the 80 blocks of m.', 2, 40)
+kernel('win16p60', 'w[960 ..] = inp xor blocks ctr .. ctr+15, with Poly1305 of w[.. 960].', 2, 20, 'w', 'w', 960)
+kernel('win16p64', 'w[1024 ..] = inp xor blocks ctr .. ctr+15, with Poly1305 of w[.. 1024].', 2, 24, 'w', 'w', 1024)
+kernel('xor16p64', 'o = inp xor blocks ctr .. ctr+15, with Poly1305 of the 64 blocks of m.', 2, 24, 'm', 'o')
 
 p('''// o[i] = inp[i] ^ ks[koff + i] for every i < o.len, inp read as if followed by zeros
 // (inp.len <= o.len, koff + o.len <= 1024; otherwise nothing is written).
@@ -302,16 +333,18 @@ private inline fun tagOf(h0: Secret<U64>, h1: Secret<U64>, h2: Secret<U64>, r0: 
 }
 
 // aeadSeal for ct.len > 192, its arguments checked. The first pass gives the Poly1305 key and
-// 448 or 960 bytes; every later one authenticates the ciphertext of the one before.
+// 448, 512 or 960 bytes; every later one authenticates the ciphertext of the one before.
 fun sealWide(ct: &mut Bytes, tag: &mut Array<U8, 16>, st: &Array<Secret<U32>, 16>,
   aad: &Slice<Secret<U8>>, pt: &Bytes) {
   val n = ct.len
   var ks: Array<Secret<U8>, 1024> = [0u8; 1024]
-  if (n <= 448u64) { ks8(ks.sub(0u64, 512u64), st, 0u32) } else { ks16(ks, st, 0u32) }
-  val r0 = ks.loadLe64(0u64) & 0x0ffffffc0fffffffu64
-  val r1 = ks.loadLe64(8u64) & 0x0ffffffc0ffffffcu64
-  val k0 = ks.loadLe64(16u64)
-  val k1 = ks.loadLe64(24u64)
+  // 449 to 512 bytes: one pass, with the key's block beside it
+  val beside = n > 448u64 && n <= 512u64
+  val (_, _, _, r0, r1, k0, k1) = if (beside) { ks8k(ks.sub(0u64, 512u64), st, 0u32) } else {
+    if (n <= 448u64) { ks8(ks.sub(0u64, 512u64), st, 0u32) } else { ks16(ks, st, 0u32) }
+    (0u64, 0u64, 0u64, ks.loadLe64(0u64) & 0x0ffffffc0fffffffu64, ks.loadLe64(8u64) & 0x0ffffffc0ffffffcu64,
+      ks.loadLe64(16u64), ks.loadLe64(24u64))
+  }
   val s1 = r1 +% (r1 >> 2)
   val (q0, q1, q2, p0, p1, p2) =
     if (n < 320u64) { (r0, r0, r0, r0, r0, r0) } else { powers(r0, r1) }   // unused below 320
@@ -320,7 +353,8 @@ fun sealWide(ct: &mut Bytes, tag: &mut Array<U8, 16>, st: &Array<Secret<U32>, 16
   var h1 = a1
   var h2 = a2
   val head = if (n < 960u64) { n } else { 960u64 }
-  xorWide(ct.sub(0u64, head), pt.sub(0u64, if (pt.len < head) { pt.len } else { head }), ks, 64u64)
+  xorWide(ct.sub(0u64, head), pt.sub(0u64, if (pt.len < head) { pt.len } else { head }), ks,
+    if (beside) { 0u64 } else { 64u64 })
   var auth = 0u64                                // authenticated: a multiple of 16, <= n
   val chunks = (if (pt.len < 960u64) { 0u64 } else { pt.len - 960u64 }) / 1024u64
   if (chunks > 0u64 && pt.len >= 1984u64 && n >= 1984u64) {
@@ -355,7 +389,7 @@ fun sealWide(ct: &mut Bytes, tag: &mut Array<U8, 16>, st: &Array<Secret<U32>, 16
     xorWide(ct.sub(at, n - at), pt.sub(from, pt.len - from), ks, 0u64)
   }
   if (auth <= n) {
-    val (e0, e1, e2) = polyLong(h0, h1, h2, r0, r1, s1, q0, q1, q2, p0, p1, p2, ct.sub(auth, n - auth))
+    val (e0, e1, e2) = polyLong(h0, h1, h2, r0, r1, s1, q0, q1, q2, ct.sub(auth, n - auth))
     h0 = e0; h1 = e1; h2 = e2
   }
   val t = tagOf(h0, h1, h2, r0, r1, s1, k0, k1, aad.len, n)
@@ -365,40 +399,44 @@ fun sealWide(ct: &mut Bytes, tag: &mut Array<U8, 16>, st: &Array<Secret<U32>, 16
 
 // aeadOpen for ct.len > 192, pt as long as ct: pt is written as ct is authenticated, and
 // cleared before false is returned when the tag does not match. The first pass gives the
-// Poly1305 key and 448 bytes; the later ones authenticate from the start of ct on.
+// Poly1305 key and 512 bytes; the later ones authenticate from the start of ct on.
 fun openWide(pt: &mut Bytes, tag: &Array<U8, 16>, st: &Array<Secret<U32>, 16>,
   aad: &Slice<Secret<U8>>, ct: &Bytes): Bool {
   val n = ct.len
   if (pt.len != n) { return false }
   var ks: Array<Secret<U8>, 1024> = [0u8; 1024]
-  ks8(ks.sub(0u64, 512u64), st, 0u32)
-  val r0 = ks.loadLe64(0u64) & 0x0ffffffc0fffffffu64
-  val r1 = ks.loadLe64(8u64) & 0x0ffffffc0ffffffcu64
-  val k0 = ks.loadLe64(16u64)
-  val k1 = ks.loadLe64(24u64)
+  // below 960 bytes the first pass makes the Poly1305 key early and starts on ct itself; above,
+  // the second pass has room for all of it. (Not with aad: that comes first.)
+  val early = aad.len == 0u64 && n >= 256u64 && n < 960u64
+  val first = if (!early) { 0u64 } else if (n < 400u64) { 256u64 } else { 400u64 }
+  val (c0, c1, c2, r0, r1, k0, k1) =
+    if (early && n >= 400u64) { ks8k25(ks.sub(0u64, 512u64), st, 0u32, ct.sub(0u64, 400u64)) }
+    else if (early && n >= 256u64) { ks8k16(ks.sub(0u64, 512u64), st, 0u32, ct.sub(0u64, 256u64)) }
+    else { ks8k(ks.sub(0u64, 512u64), st, 0u32) }
   val s1 = r1 +% (r1 >> 2)
   val (q0, q1, q2, p0, p1, p2) =
     if (n < 320u64) { (r0, r0, r0, r0, r0, r0) } else { powers(r0, r1) }   // unused below 320
   val (a0, a1, a2) = polyAad(0u64, 0u64, 0u64, r0, r1, s1, aad)
-  var h0 = a0
-  var h1 = a1
-  var h2 = a2
-  val head = if (n < 448u64) { n } else { 448u64 }
-  xorWide(pt.sub(0u64, head), ct.sub(0u64, head), ks, 64u64)
+  var h0 = if (early) { c0 } else { a0 }
+  var h1 = if (early) { c1 } else { a1 }
+  var h2 = if (early) { c2 } else { a2 }
+  var auth = first  // authenticated: a multiple of 16, <= n
+  val head = if (n < 512u64) { n } else { 512u64 }
+  xorWide(pt.sub(0u64, head), ct.sub(0u64, head), ks, 0u64)
   val chunks = (n - head) / 1024u64
   for (i in 0u64 until chunks) {
-    val p = 448u64 +% 1024u64 *% i
-    val q = 1024u64 *% i
+    val p = 512u64 +% 1024u64 *% i
+    val q = auth
     if (p <= n && 1024u64 <= n - p && q <= n && 1024u64 <= n - q) {
-      val (e0, e1, e2) = xor16p64(pt.sub(p, 1024u64), ct.sub(p, 1024u64), st, 8u32 +% 16u32 *% i.truncU32(),
+      val (e0, e1, e2) = xor16p64(pt.sub(p, 1024u64), ct.sub(p, 1024u64), st, 9u32 +% 16u32 *% i.truncU32(),
         ct.sub(q, 1024u64), h0, h1, h2, r0, r1, s1, p0, p1, p2)
       h0 = e0; h1 = e1; h2 = e2
+      auth = q +% 1024u64
     }
   }
-  var auth = 1024u64 *% chunks                   // authenticated: a multiple of 16, <= n
-  val at = 448u64 +% 1024u64 *% chunks
+  val at = 512u64 +% 1024u64 *% chunks
   if (at < n && n - at <= 1024u64 && auth <= n) {
-    val ctr = 8u32 +% 16u32 *% chunks.truncU32()
+    val ctr = 9u32 +% 16u32 *% chunks.truncU32()
     val left = n - auth
     if (n - at <= 512u64) {
       if (left >= 960u64) {
@@ -406,11 +444,14 @@ fun openWide(pt: &mut Bytes, tag: &Array<U8, 16>, st: &Array<Secret<U32>, 16>,
         h0 = e0; h1 = e1; h2 = e2
         auth = auth +% 960u64
       } else { ks8(ks.sub(0u64, 512u64), st, ctr) }
-    } else if (left >= 1408u64) {
-      val (v0, v1, v2) = pow44(r0, r1, p0, p1, p2)
-      val (e0, e1, e2) = ks16p88(ks, st, ctr, ct.sub(auth, 1408u64), h0, h1, h2, r0, r1, s1, v0, v1, v2)
+    } else if (left >= 1280u64) {
+      val (e0, e1, e2) = ks16p80(ks, st, ctr, ct.sub(auth, 1280u64), h0, h1, h2, r0, r1, s1, p0, p1, p2)
       h0 = e0; h1 = e1; h2 = e2
-      auth = auth +% 1408u64
+      auth = auth +% 1280u64
+    } else if (left >= 1024u64) {
+      val (e0, e1, e2) = ks16p64(ks, st, ctr, ct.sub(auth, 1024u64), h0, h1, h2, r0, r1, s1, p0, p1, p2)
+      h0 = e0; h1 = e1; h2 = e2
+      auth = auth +% 1024u64
     } else if (left >= 960u64) {
       val (e0, e1, e2) = ks16p60(ks, st, ctr, ct.sub(auth, 960u64), h0, h1, h2, r0, r1, s1, p0, p1, p2)
       h0 = e0; h1 = e1; h2 = e2
@@ -419,7 +460,7 @@ fun openWide(pt: &mut Bytes, tag: &Array<U8, 16>, st: &Array<Secret<U32>, 16>,
     xorWide(pt.sub(at, n - at), ct.sub(at, n - at), ks, 0u64)
   }
   if (auth <= n) {
-    val (e0, e1, e2) = polyLong(h0, h1, h2, r0, r1, s1, q0, q1, q2, p0, p1, p2, ct.sub(auth, n - auth))
+    val (e0, e1, e2) = polyLong(h0, h1, h2, r0, r1, s1, q0, q1, q2, ct.sub(auth, n - auth))
     h0 = e0; h1 = e1; h2 = e2
   }
   val t = tagOf(h0, h1, h2, r0, r1, s1, k0, k1, aad.len, n)

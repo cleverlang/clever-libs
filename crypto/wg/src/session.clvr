@@ -137,7 +137,11 @@ fun encap(st: &mut Array<U64, 256>, ks: &Array<Secret<U8>, 704>, out: &mut Bytes
   out.storeLe32(4u64, st[a + SL_REMOTE].truncU32())
   out.storeLe64(8u64, c)
   var tag: Array<U8, 16> = [0u8; 16]
-  aeadSeal(out.sub(16u64, p), tag, ks.sub(slotKey(s), 32u64), counterNonce(c), ZERO_AAD.sub(0u64, 0u64), payload)
+  if (p <= 192u64) {
+    sealShort(out.sub(16u64, p), tag, ks.sub(slotKey(s), 32u64), counterNonce(c), ZERO_AAD.sub(0u64, 0u64), payload)
+  } else {
+    aeadSeal(out.sub(16u64, p), tag, ks.sub(slotKey(s), 32u64), counterNonce(c), ZERO_AAD.sub(0u64, 0u64), payload)
+  }
   out.sub(16u64 + p, 16u64).copyFrom(tag)
   st[ST_TX_BYTES] = st[ST_TX_BYTES] +% n
   p + 32u64

@@ -509,12 +509,15 @@ fun aeadSeal(ct: &mut Bytes, tag: &mut Array<U8, 16>,
   key: &Array<Secret<U8>, 32>, nonce: &Array<U8, 12>, aad: &Slice<Secret<U8>>, pt: &Bytes)
 {
   if (pt.len > ct.len || ct.len > ((pt.len +% 15u64) & ~15u64)) { return }
-  val st = chachaState(key, nonce)
-  if (ct.len > 192u64) { sealWide(ct, tag, st, aad, pt) } else { sealShort(ct, tag, st, aad, pt) }
+  if (ct.len <= 192u64) { sealShort(ct, tag, key, nonce, aad, pt); return }
+  sealWide(ct, tag, chachaState(key, nonce), aad, pt)
 }
 
-private fun sealShort(ct: &mut Bytes, tag: &mut Array<U8, 16>, st: &Array<Secret<U32>, 16>,
-  aad: &Slice<Secret<U8>>, pt: &Bytes) {
+// aeadSeal for ct.len <= 192; encap calls it directly, as decap does openShort.
+fun sealShort(ct: &mut Bytes, tag: &mut Array<U8, 16>, key: &Array<Secret<U8>, 32>,
+  nonce: &Array<U8, 12>, aad: &Slice<Secret<U8>>, pt: &Bytes) {
+  if (pt.len > ct.len || ct.len > 192u64) { return }
+  val st = chachaState(key, nonce)
   var ks: Array<Secret<U8>, 256> = [0u8; 256]
   shortKs(ks, st, ct.len)
   xorPart(ct, pt, ks, 64u64)
