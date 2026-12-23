@@ -43,8 +43,13 @@ inline fun crcWord(c: U32, w: U64): U32 {
     CRC_T[x >> 56]
 }
 
-// the uncomplemented register after b[from .. from + n); unchanged when out of range
-fun crcUpdate(c0: U32, b: &Bytes, from: U64, n: U64): U32 {
+// The uncomplemented register after b[from .. from + n); unchanged when out of range. On the
+// CPU's CRC32C instruction where the build has one (`aesHardware`: every such target has
+// both), else on the table: the intrinsic's own body goes bit by bit.
+fun crcUpdate(c0: U32, b: &Bytes, from: U64, n: U64): U32 =
+  if (aesHardware()) { crcUpdateHw(c0, b, from, n) } else { crcUpdateTable(c0, b, from, n) }
+
+fun crcUpdateTable(c0: U32, b: &Bytes, from: U64, n: U64): U32 {
   if (from > b.len || b.len - from < n) { return c0 }
   var c = c0
   var i = 0u64
@@ -59,8 +64,25 @@ fun crcUpdate(c0: U32, b: &Bytes, from: U64, n: U64): U32 {
   c
 }
 
-fun crc32c(b: &Bytes, from: U64, n: U64): U64 = (~crcUpdate(0xFFFF_FFFFu32, b, from, n)).toU64()
+// laws `crc_hw_byte`, `crc_hw_word`: the same steps
+fun crcUpdateHw(c0: U32, b: &Bytes, from: U64, n: U64): U32 {
+  if (from > b.len || b.len - from < n) { return c0 }
+  var c = c0
+  var i = 0u64
+  while (i <= n && n - i >= 8u64) decreases (n - i) {
+    c = crc32cu64(c, ld64(b, from +% i))
+    i = i + 8u64
+  }
+  while (i < n) decreases (n - i) {
+    c = crc32cu8(c, ld8(b, from +% i).truncU8())
+    i = i + 1u64
+  }
+  c
+}
 
-// a CRC seeded with an earlier one (the log's chain, a page's id)
+// for the short headers: always the table, which the kernel can evaluate (law `crc_check_value`)
+fun crc32c(b: &Bytes, from: U64, n: U64): U64 = (~crcUpdateTable(0xFFFF_FFFFu32, b, from, n)).toU64()
+
+// a CRC seeded with an earlier one (the log's chain, a page's id); with seed 0 it is `crc32c`
 fun crc32cSeeded(seed: U64, b: &Bytes, from: U64, n: U64): U64 =
   (~crcUpdate(~seed.truncU32(), b, from, n)).toU64()

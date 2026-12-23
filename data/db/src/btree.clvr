@@ -295,7 +295,7 @@ fun putAtFinger(c: &mut Slice<U64>, m: &mut Bytes, key: &Bytes, value: &Bytes, s
   setLsn(m, p, cg(c, C_LSN))
   setDirty(c, fg)
   cs(c, C_WCOUNT, cg(c, C_WCOUNT) +% 1u64)
-  inc(c, C_MODSEQ)
+  treeChanged(c)
   true
 }
 
@@ -339,7 +339,7 @@ fun btPut(c: &mut Slice<U64>, m: &mut Bytes, key: &Bytes, value: &Bytes): U64 {
   if (isErr(h)) { return h }
   val own = ownPath(c, m, h, pids, pos)
   if (own != 0u64) { return own }
-  inc(c, C_MODSEQ)
+  treeChanged(c)
   val leafLvl = (h -% 1u64) & 15u64
   val leaf = pids[leafLvl]
   val p = at0(c, leaf)
@@ -567,7 +567,7 @@ fun btDelete(c: &mut Slice<U64>, m: &mut Bytes, key: &Bytes): U64 {
   }
   val own = ownPath(c, m, h, pids, pos)
   if (own != 0u64) { return own }
-  inc(c, C_MODSEQ)
+  treeChanged(c)
   cs(c, C_FINGER, 0u64)
   val p = at0(c, pids[leafLvl])
   removeCell(m, p, r & 0xFFFFu64)
@@ -618,6 +618,12 @@ const CUR_VPOS: U64 = 6u64
 const CUR_VLEN: U64 = 7u64
 const CUR_PID: U64 = 8u64
 const CUR_IDX: U64 = 24u64
+// The leaf the last `curNext` answered from, while c[C_EPOCH] is still CUR_EPOCH: its frame
+// was not released, the snapshot not ended, the tree not changed.
+const CUR_EPOCH: U64 = 40u64
+const CUR_LEAF: U64 = 41u64         // its byte offset in the cache plus one; 0: none
+const CUR_END: U64 = 42u64          // its number of records
+const CUR_AT: U64 = 43u64           // the word of the cursor that holds the index in it
 
 // Position at the first key >= `key`.
 fun curSeek(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, root: U64, key: &Bytes): U64 {
@@ -625,6 +631,7 @@ fun curSeek(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, root: U64, key:
   cs(cur, CUR_ROOT, root)
   cs(cur, CUR_SEQ, cg(c, C_MODSEQ))
   cs(cur, CUR_DEPTH, 0u64)
+  cs(cur, CUR_LEAF, 0u64)
   var pid = root
   for (lvl in 0u64 until upTo(c, MAX_H)) {
     val b = pageAt(c, pid)
@@ -672,6 +679,7 @@ fun curAdvance(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>): U64 {
     d = d +% 1u64
   }
   val i = cg(cur, CUR_IDX +% lvl) +% 1u64
+  cs(cur, CUR_LEAF, 0u64)
   cs(cur, CUR_IDX +% lvl, i)
   pid = childAt(m, (pageAt(c, cg(cur, CUR_PID +% lvl))) -% 1u64, i)
   d = lvl +% 1u64
@@ -688,6 +696,30 @@ fun curAdvance(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>): U64 {
   0u64
 }
 
+// is the cursor's leaf still where it was?
+inline fun curAtLeaf(c: &Slice<U64>, m: &Bytes, cur: &Slice<U64>): Bool =
+  ready(c) && cur.len >= CUR_W && cg(cur, CUR_EPOCH) == cg(c, C_EPOCH) && cg(cur, CUR_LEAF) != 0u64
+
+// The next record out of that leaf: false when it has none left, or none below `hi`.
+inline fun curHere(m: &Bytes, cur: &mut Slice<U64>, hi: &Bytes): Bool {
+  if (cur.len < CUR_W) { return false }
+  val at = cur[CUR_AT]
+  if (at >= CUR_W) { return false }
+  val i = cur[at]
+  if (i >= cur[CUR_END]) { return false }
+  val p = cur[CUR_LEAF] -% 1u64
+  val s = slotAt(m, p, i)
+  val kp = keyPos(p, s)
+  val kn = slotKlen(s)
+  if (hi.len > 0u64 && cmpBytes(m, kp, kn, hi, 0u64, hi.len) != 0u64) { return false }
+  cur[at] = i +% 1u64
+  cur[CUR_KPOS] = kp
+  cur[CUR_KLEN] = kn
+  cur[CUR_VPOS] = kp +% kn
+  cur[CUR_VLEN] = slotVlen(m, p, s)
+  true
+}
+
 // The next record below `hi` (no bound when `hi` is empty): 0 with its position in the
 // cursor (valid until the next call), E_NOT_FOUND at the end.
 fun curNext(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, hi: &Bytes): U64 {
@@ -700,26 +732,38 @@ fun curNext(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, hi: &Bytes): U6
     if (b == 0u64) { return needRead(c, pid) }
     val p = b -% 1u64
     val i = cg(cur, CUR_IDX +% depth -% 1u64)
-    if (i < pN(m, p)) {
-      val s = slotAt(m, p, i)
-      val kp = keyPos(p, s)
-      val kn = slotKlen(s)
-      if (hi.len > 0u64 && cmpBytes(m, kp, kn, hi, 0u64, hi.len) != 0u64) {
-        opDone(c)
-        return E_NOT_FOUND
-      }
-      cs(cur, CUR_IDX +% depth -% 1u64, i +% 1u64)
-      cs(cur, CUR_KPOS, kp)
-      cs(cur, CUR_KLEN, kn)
-      cs(cur, CUR_VPOS, kp +% kn)
-      cs(cur, CUR_VLEN, slotVlen(m, p, s))
+    val n = minU(pN(m, p), MAX_SLOTS)
+    if (i < n) {
+      cs(cur, CUR_EPOCH, cg(c, C_EPOCH))
+      cs(cur, CUR_LEAF, b)
+      cs(cur, CUR_END, n)
+      cs(cur, CUR_AT, CUR_IDX +% depth -% 1u64)
       opDone(c)
-      return 0u64
+      return if (curHere(m, cur, hi)) { 0u64 } else { E_NOT_FOUND }
     }
     val r = curAdvance(c, m, cur)
     if (r != 0u64) { return r }
   }
   E_CORRUPT
+}
+
+// Records i0 .. end of the leaf `g`, which is at `p` in the cache: the words written to `out`.
+fun batchFrom(g: &Bytes, p: U64, i0: U64, end: U64, bound: Bool, hi: &Bytes, out: &mut Slice<U64>): U64 {
+  if (g.len != PAGE) { return 0u64 }
+  var j = 0u64
+  for (i in i0 until end) {
+    val s = slotAt(g, 0u64, i)
+    val off = slotKeyOff(s)
+    val kn = slotKlen(s)
+    if (bound && cmpBytes(g, off, kn, hi, 0u64, hi.len) != 0u64) { break }
+    val kp = p +% off
+    if (j < out.len && out.len - j >= 2u64) {
+      out[j] = (kp << 16) | kn
+      out[j + 1u64] = ((kp +% kn) << 16) | slotVlen(g, 0u64, s)
+    }
+    j = j +% 2u64
+  }
+  j
 }
 
 // The next records below `hi`, all from one leaf, at most out.len / 2 of them: record j is
@@ -746,16 +790,8 @@ fun curBatch(c: &mut Slice<U64>, m: &Bytes, cur: &mut Slice<U64>, hi: &Bytes, ou
         val l = slotAt(m, p, end -% 1u64)
         bound = cmpBytes(m, keyPos(p, l), slotKlen(l), hi, 0u64, hi.len) != 0u64
       }
-      var j = 0u64
-      for (i in i0 until end) {
-        val s = slotAt(m, p, i)
-        val kp = keyPos(p, s)
-        val kn = slotKlen(s)
-        if (bound && cmpBytes(m, kp, kn, hi, 0u64, hi.len) != 0u64) { break }
-        cs(out, j, (kp << 16) | kn)
-        cs(out, j +% 1u64, ((kp +% kn) << 16) | slotVlen(m, p, s))
-        j = j +% 2u64
-      }
+      val j = if (p <= m.len && m.len - p >= PAGE) { batchFrom(m.sub(p, PAGE), p, i0, end, bound, hi, out) }
+        else { 0u64 }
       opDone(c)
       if (j == 0u64) { return E_NOT_FOUND }
       cs(cur, idxAt, i0 +% (j >> 1))

@@ -274,3 +274,9 @@ fun crcBytewise(c0: U32, w: U64): U32 {
   c
 }
 law crc_word_is_bytes(c: U32, w: U64): crcWord(c, w) == crcBytewise(c, w)
+
+// the CPU's instruction: its byte step is the definition, its eight-byte step eight of them
+law crc_hw_byte(c: U32, b: U8): crc32cu8(c, b) == crcByteSpec(c ^ b.toU32())
+  proof by bv(timeout = 40)
+
+law crc_hw_word(c: U32, w: U64): crc32cu64(c, w) == crcBytewise(c, w)
