@@ -1,0 +1,49 @@
+/// `zbd MODE CORPUS.zip REPS`: open, extract or create, REPS times.
+namespace zbd
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 3u64 { return 1u8 }
+    let mode = args[0]
+    let z: Vec<u8> = try { std.sys.Fs.read(args[1])? } catch { _ => return 2u8 }
+    let reps = try { std.num.parse_u64(args[2])? } catch { _ => return 1u8 }
+    let opts = zip.Options.default()
+    let total: u64 = 0u64
+    if mode == "open" {
+        for r: u64 in 0u64..reps {
+            total = 0u64
+            let a = try { zip.Archive.from_bytes_with(z.view_of(), opts)? } catch { _ => return 3u8 }
+            let es = zip.Archive.entries(a)
+            for i: u64 in 0u64..es.len() { total += es[i].uncompressed_size }
+        }
+    } else if mode == "extract" {
+        let scratch = zip.DecodeScratch.new()
+        let out: Vec<u8> = Vec.with_capacity<u8>(71_303_168u64)
+        for r: u64 in 0u64..reps {
+            total = 0u64
+            let a = try { zip.Archive.from_bytes_with(z.view_of(), opts)? } catch { _ => return 3u8 }
+            let n = zip.Archive.entries(a).len()
+            for i: u64 in 0u64..n {
+                out.clear()
+                total += try { zip.Archive.bytes_at_into(a, i, opts, mut scratch, mut out)? } catch { _ => return 4u8 }
+            }
+        }
+    } else {
+        let a = try { zip.Archive.from_bytes_with(z.view_of(), opts)? } catch { _ => return 3u8 }
+        let n = zip.Archive.entries(a).len()
+        for r: u64 in 0u64..reps {
+            let b = zip.Archive.new()
+            for i: u64 in 0u64..n {
+                let e = zip.Archive.entries(a)
+                let _ = try { zip.Archive.put(mut b, e[i].path, e[i].raw_compressed.view_of(), .Deflated)? } catch { _ => return 5u8 }
+            }
+            total = zip.Archive.to_bytes(b).len()
+        }
+    }
+    std.sys.Stdio.eprintln("${total}")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run() }
+}

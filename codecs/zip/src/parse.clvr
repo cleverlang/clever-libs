@@ -1,0 +1,482 @@
+package zip
+
+// The parser of levels 3..9: the cheapest way to send a part of 4096 bytes, under prices
+// taken from what was sent before it.
+//
+// It runs backwards. At each position it knows the price of the rest of the part for every
+// position after it, so the best token here is the cheapest of: a literal; the position's
+// match at its full length, or one or two bytes shorter. Lengths in between lose little
+// (the price of the rest rarely jumps), and that is what makes one step per byte enough.
+// The match of a position is its candidate (match.clvr) or the match found one position
+// later moved back by a byte, whichever is longer.
+//
+// A price is the high half of a U64 (1/256 bit), the token the low half, so the smallest of
+// two sums carries its token along. A token as the steps hold it:
+//   bits 0..8    the bytes it covers: 1 for a literal
+//   bits 9..23   the distance less one (a literal: the byte, and from bit 23 256 + the byte)
+//   bits 24..31  the distance symbol plus one
+// and as they are written (deflate.clvr): bits 0..8 are the byte, or 253 + the length.
+
+const NEVER: U64 = 0x100000000000000u64
+const HI: U64 = 0xFFFFFFFF00000000u64
+
+// 256 log2(x) for 1 <= x < 2^24, within 1 (0 for 0).
+inline fun lg2(x: U64): U64 {
+  val v = x | 1u64
+  val l = 63u64 -% clz(v)
+  val p = ((v << 8) >> (l & 63u64)) & 255u64
+  l *% 256u64 +% p +% ((p *% (256u64 -% p) *% 88u64) >> 16)
+}
+
+// E_LATE as it starts: the lengths and distances of an ordinary file, and the literals of
+// src[0, n).
+fun startPrices(ew: &mut Bytes, src: &Bytes) {
+  if (ew.len < E_CORE) { return }
+  for (i in 0u64 until ROW) {
+    ew.storeLe32(E_LATE + i * 4u64, 8u32)
+    ew.storeLe32(E_SEEN0 + i * 4u64, 0u32)
+    ew.storeLe32(E_SEEN + i * 4u64, 0u32)
+  }
+  val n = if (src.len < PART) { src.len } else { PART }
+  for (i in 0u64 until n) {
+    val at = E_LATE + src[i].toU64() * 4u64
+    ew.storeLe32(at, ew.loadLe32(at) +% 2u32)
+  }
+  for (i in 0u64 until 30u64) {
+    ew.storeLe32(E_LATE + (257u64 + i) * 4u64, (5120u64 / (3u64 * i + 3u64)).truncU32())
+    ew.storeLe32(E_LATE + (SD + i) * 4u64, (i + 10u64).truncU32())
+  }
+}
+
+// Takes what was sent since the last time into E_LATE, halving the weight of the rest.
+fun learn(ew: &mut Bytes) {
+  if (ew.len < E_CORE) { return }
+  for (i in 0u64 until ROW) {
+    val seen = ew.loadLe32(E_SEEN + i * 4u64)
+    val late = ew.loadLe32(E_LATE + i * 4u64)
+    ew.storeLe32(E_LATE + i * 4u64, (late -% (late >> 1) +% ((seen -% ew.loadLe32(E_SEEN0 + i * 4u64)) << 3)) | 1u32)
+    ew.storeLe32(E_SEEN0 + i * 4u64, seen)
+  }
+}
+
+// n U64s at `at`: v, v + step, v + 2 step, ..
+private fun priceRun(ew: &mut Bytes, at: U64, n: U64, v: U64, step: U64) {
+  if (at > ew.len || n > 520u64 || n * 8u64 > ew.len - at) { return }
+  for (k in 0u64 until n) { ew.storeLe64(at + k * 8u64, v +% k *% step) }
+}
+
+// The prices of every literal, length and distance from E_LATE.
+fun setPrices(ew: &mut Bytes) {
+  if (ew.len < E_CORE) { return }
+  var a = 0u64
+  var b = 0u64
+  for (i in 0u64 until 286u64) { a = a +% ew.loadLe32(E_LATE + i * 4u64).toU64() }
+  for (i in 0u64 until 30u64) { b = b +% ew.loadLe32(E_LATE + (SD + i) * 4u64).toU64() }
+  val la = lg2(a)
+  val lb = lg2(b)
+  var P = [0u64; 320]
+  for (i in 0u64 until ROW) {
+    val l = lg2(ew.loadLe32(E_LATE + i * 4u64).toU64())
+    val t = if (i < SD) { la } else { lb }
+    val v = if (l +% 256u64 > t) { 256u64 } else { t -% l }
+    P[i] = if (v > 3328u64) { 3328u64 } else { v }
+  }
+  for (i in 0u64 until 256u64) {
+    ew.storeLe64(E_PLIT + i * 8u64, (P[i] << 32) | 1u64 | (i << 9) | (((256u64 + i) << 23) & 0xFFFFFFFFu64))
+  }
+  priceRun(ew, E_PLEN2, 5u64, NEVER, 0u64)
+  priceRun(ew, E_PDOWN, 8u64, NEVER, 0u64)
+  priceRun(ew, E_PDOWN + 264u64 * 8u64, 8u64, NEVER, 0u64)
+  for (s in 0u64 until 29u64) {
+    val lo = LEN_BASE[s].toU64()
+    val n = if (s == 27u64) { 31u64 } else { 1u64 << (LEN_EXTRA[s].toU64() & 7u64) }
+    val v = (P[257u64 + s] +% (LEN_EXTRA[s].toU64() << 8)) << 32
+    priceRun(ew, E_PLEN2 + (lo + 2u64) * 8u64, n, v | lo, 1u64)
+    // lengths lo + n - 1 down to lo, the length k at 258 - k (and 8 entries on)
+    if (lo + n <= 259u64) { priceRun(ew, E_PDOWN +% (267u64 -% lo -% n) *% 8u64, n, v | (lo + n - 1u64), 0xFFFFFFFFFFFFFFFFu64) }
+  }
+  for (s in 0u64 until 30u64) {
+    val x = DIST_EXTRA[s].toU64() & 15u64
+    val v = ((P[SD + s] +% (x << 8)) << 32) | ((s + 1u64) << 24)
+    val lo = DIST_BASE[s].toU64() -% 1u64
+    if (s < 16u64) { priceRun(ew, E_PDST + (lo & 255u64) * 8u64, 1u64 << x, v, 0u64) }
+    else { priceRun(ew, E_PDST + (256u64 + ((lo >> 7) & 255u64)) * 8u64, 1u64 << (x -% 7u64 & 7u64), v, 0u64) }
+  }
+}
+
+// The price of the distance d1 + 1, with its token bits.
+inline fun distPrice(ew: &Bytes, d1: U64): U64 {
+  if (ew.len < E_CORE) { return 0u64 }
+  val d = d1 & 32767u64
+  ew.loadLe64(E_PDST + (if (d < 256u64) { d } else { 256u64 + (d >> 7) }) * 8u64) +% (d << 9)
+}
+
+inline fun litPrice(ew: &Bytes, b: U64): U64 = if (ew.len < E_CORE) { 0u64 } else { ew.loadLe64(E_PLIT + (b & 255u64) * 8u64) }
+
+inline fun lenPrice(ew: &Bytes, k2: U64): U64 =
+  if (ew.len < E_CORE) { 0u64 } else { ew.loadLe64(E_PLEN2 + (k2 & 511u64) * 8u64) }
+
+// Where a lane, its prices from position 0 and its tokens from position 0 are.
+inline fun laneAt(lane: U64): U64 = if (lane == 0u64) { E_LANE } else { E_LANE1 }
+inline fun costAt(lane: U64): U64 = if (lane == 0u64) { E_LANE + L_COST + 64u64 } else { E_LANE1 + L_COST + 64u64 }
+inline fun stepTo(lane: U64): U64 = if (lane == 0u64) { E_LANE + L_STEP + 32u64 } else { E_LANE1 + L_STEP + 32u64 }
+
+// How a lane starts: past its end every position costs what the last part's average byte
+// did less than the one before it, so that a match may reach over the end.
+fun laneStart(ew: &mut Bytes, lane: U64, len: U64, avg: U64) {
+  if (ew.len < E_CORE || len > PART || avg > 4000u64) { return }
+  val c = costAt(lane)
+  var v = 0x100000u64
+  for (k in 0u64 until 259u64) {
+    ew.storeLe64(c + (len + k) * 8u64, v << 32)
+    v = v -% avg
+  }
+}
+
+// Everything the match (end - first bytes at `first`, its distance's price pr) can do for the
+// positions first..last: each takes it to its end, or 258 bytes of it. The price at first.
+fun cover(ew: &mut Bytes, lane: U64, first: U64, last: U64, end: U64, pr: U64): U64 {
+  if (ew.len < E_CORE || last >= PART || first > last || end < last || end > last + 258u64) { return 0u64 }
+  val c = laneAt(lane) + L_COST           // .. of the position x - 8
+  val t = laneAt(lane) + L_STEP
+  val whole = if (end > 258u64 + first) { end - 258u64 } else { first }
+  val rest = (ew.loadLe64(c + (end + 8u64) * 8u64) & HI) +% pr
+  val rv = Vec<U64, 4>.splat(rest)
+  val hv = Vec<U64, 4>.splat(HI)
+  var x = last + 1u64
+  for (g in 0u64 until 40u64) {
+    if (x > PART || c > E_LANE1 || t > E_LANE1 + L_STEP || ew.len < E_CORE) { break }
+    val d = E_PDOWN + ((258u64 +% x -% end) & 511u64) * 8u64
+    if (d > ew.len || ew.len - d < 64u64) { break }
+    val v0 = Vec<U64, 4>.loadLe(ew, d) +% rv
+    val v1 = Vec<U64, 4>.loadLe(ew, d + 32u64) +% rv
+    (v0 & hv).storeLe(ew, c + x * 8u64)
+    (v1 & hv).storeLe(ew, c + x * 8u64 + 32u64)
+    shuffle2(Vec<U32, 8>.from(v0), Vec<U32, 8>.from(v1), 0, 2, 4, 6, 8, 10, 12, 14).storeLe(ew, t + x * 4u64)
+    if (x < 8u64 || x - 8u64 <= whole) { break }
+    x = x - 8u64
+  }
+  if (whole > first) {
+    val st = lenPrice(ew, 260u64) +% pr
+    if (ew.len < E_CORE || c > E_LANE1 || t > E_LANE1 + L_STEP) { return 0u64 }
+    for (k in 0u64 until whole - first) {
+      val j = (whole -% 1u64 -% k) & 4095u64
+      val v = (ew.loadLe64(c + (j + 266u64) * 8u64) & HI) +% st
+      ew.storeLe64(c + (j + 8u64) * 8u64, v & HI)
+      ew.storeLe32(t + (j + 8u64) * 4u64, v.truncU32())
+    }
+  }
+  ew.loadLe64(c + (first + 8u64) * 8u64)
+}
+
+// How far w[q..] and w[q - 1 - d..] agree, from `from` on, at most 258.
+@inline(always)
+fun agree(w: &Bytes, q: U64, d: U64, from: U64): U64 {
+  if (q < 32769u64 || q > w.len || w.len - q < 280u64 || d > 32767u64) { return from }
+  val s = q - 1u64 - d
+  var a = from
+  while (a < 258u64) decreases (258u64 - a) {
+    val x = w.loadLe64(q + a) ^ w.loadLe64(s + a)
+    if (x != 0u64) { a = a + (ctz(x) >> 3); break }
+    a = a + 8u64
+  }
+  if (a > 258u64) { 258u64 } else { a }
+}
+
+inline fun ringGet(ew: &Bytes, p: U64): U64 = if (ew.len < E_CORE) { 0u64 } else { ew.loadLe16(E_RING + (p & 65535u64) * 2u64).toU64() }
+
+// The length at w[q..] of the candidate at distance d0 + 1, known to be at least `from`, or
+// of a longer one among the `depth` before it in the ring: (length, distance less one).
+// `pos` is q's place in the input.
+fun longest(ew: &Bytes, w: &Bytes, q: U64, d0: U64, from: U64, pos: U64, depth: U64): (U64, U64) {
+  var d = d0 & 32767u64
+  var a = agree(w, q, d, from)
+  if (ew.len < E_CORE || q < 32769u64 || q > w.len || w.len - q < 280u64) { return (a, d) }
+  var c = ringGet(ew, pos)
+  var near = 0u64
+  for (k in 0u64 until depth) {
+    val b = (pos -% 1u64 -% c) & 65535u64
+    if (b >= 32768u64 || b < near || b >= pos || a >= 258u64) { break }
+    val m = if (a < 3u64) { 0u64 } else { a - 3u64 }
+    if (w.loadLe32(q + (m & 255u64)) == w.loadLe32(q - 1u64 - b + (m & 255u64))) {
+      val l = agree(w, q, b, 0u64)
+      if (l > a) { a = l; d = b }
+    }
+    near = b + 1u64
+    c = ringGet(ew, c)
+  }
+  (a, d)
+}
+
+// How many bytes before w[q] agree with those before w[q - 1 - d], at most `most`.
+@inline(always)
+fun behind(w: &Bytes, q: U64, d: U64, most: U64): U64 {
+  if (q < 36880u64 || q > w.len || w.len - q < 8u64 || d > 32767u64 || most > 4096u64) { return 0u64 }
+  val s = q - 1u64 - d
+  var b = 0u64
+  while (b < most) decreases (most - b) {
+    val x = w.loadLe64(q - 8u64 - b) ^ w.loadLe64(s - 8u64 - b)
+    if (x != 0u64) { b = b + (clz(x) >> 3); break }
+    b = b + 8u64
+  }
+  if (b > most) { most } else { b }
+}
+
+// One step of a lane whose bytes start at w[at] (at `pos` in the input): from position i to
+// the one before it, or past the whole match when that is long. The state: the position;
+// `held`, the match in hand (its bytes from here << 23 | the bits that agree before it); its
+// distance's price; the price of the rest. `trigger` (4 or 8) is the length at which a match
+// is measured; `two` looks at the second key's candidate as well.
+@inline(always)
+fun step(ew: &mut Bytes, w: &Bytes, at: U64, pos: U64, lane: U64, i1: U64, held0: U64, pr0: U64, rest0: U64,
+         two: Bool, trigger: U64, coverMin: U64, depth: U64): (U64, U64, U64, U64) {
+  if (ew.len < E_CORE || at < BEHIND || at > w.len || w.len - at < PART + REACH) { return (0u64, 0u64, 0u64, 0u64) }
+  val i = (i1 -% 1u64) & 4095u64
+  val q = at + i
+  val by = w.loadLe64(q)
+  val ln = laneAt(lane)
+  val d1 = ew.loadLe16(ln + L_D1 + i * 2u64).toU64() & 32767u64
+  val s = q - 1u64 - d1
+  val fx = (w.loadLe64(s) ^ by) | (if (trigger < 8u64) { 1u64 << ((8u64 *% trigger) & 63u64) } else { 0u64 })
+  val bx = w.loadLe64(s - 8u64) ^ w.loadLe64(q - 8u64)
+  val found = (ctz(fx) << 20) | clz(bx)
+  val kept = if ((held0 & 0xFFFF8u64) != 0u64) { held0 +% 0x7FFFF8u64 } else { 0u64 }
+  var pr = select(kept < found, distPrice(ew, d1), pr0)
+  var held = if (kept < found) { found } else { kept }
+  var ml = (held >> 23) & 511u64
+  if (unlikely(ml == trigger)) {
+    val (a, d) = longest(ew, w, q, pr >> 9, trigger, pos +% i, depth)
+    val b = behind(w, q, d, i)
+    pr = distPrice(ew, d)
+    if (b > coverMin || a +% b > 258u64) {
+      val c = cover(ew, lane, i - (if (b > i) { i } else { b }), i, i +% a, pr)
+      return (i - (if (b > i) { i } else { b }), 0u64, pr, c)
+    }
+    held = (a << 23) | (b << 3)
+    ml = a & 511u64
+  }
+  val cost = ln + L_COST + 56u64          // of the position before
+  val at0 = cost + (i + ml) * 8u64
+  val c0 = ew.loadLe64(at0 + 8u64) +% lenPrice(ew, ml + 2u64)
+  val c1 = ew.loadLe64(at0) +% lenPrice(ew, ml + 1u64)
+  var m = (if (c0 < c1) { c0 } else { c1 }) +% pr
+  val l = rest0 +% litPrice(ew, by)
+  m = if (m < l) { m } else { l }
+  if (two) {
+    if (trigger < 8u64) {
+      val c2 = ew.loadLe64(at0 - 8u64) +% lenPrice(ew, ml) +% pr
+      m = if (m < c2) { m } else { c2 }
+    }
+    val e1 = (if (lane == 0u64) { ew.loadLe16(E_LANE + L_D2 + i * 2u64) } else { ew.loadLe16(E_LANE1 + L_D2 + i * 2u64) }).toU64() & 32767u64
+    val fz = w.loadLe64(q - 1u64 - e1) ^ by
+    val sl = (ctz(fz) >> 3) & 15u64
+    val sp = distPrice(ew, e1)
+    val at1 = cost + (i + sl) * 8u64
+    val k0 = ew.loadLe64(at1 + 8u64) +% lenPrice(ew, sl + 2u64)
+    val k1 = ew.loadLe64(at1) +% lenPrice(ew, sl + 1u64)
+    val k = (if (k0 < k1) { k0 } else { k1 }) +% sp
+    m = if (m < k) { m } else { k }
+  }
+  ew.storeLe64(cost + 8u64 + i * 8u64, m & HI)
+  ew.storeLe32(ln + L_STEP + 32u64 + i * 4u64, m.truncU32())
+  (i, held, pr, m & HI)
+}
+
+// A lane alone, from position `from` with the state (held, pr, rest) down to 0.
+@inline(always)
+fun laneDown(ew: &mut Bytes, w: &Bytes, at: U64, pos: U64, lane: U64, from: U64, held0: U64, pr0: U64, rest0: U64,
+             two: Bool, trigger: U64, coverMin: U64, depth: U64) {
+  var i = from
+  var held = held0
+  var pr = pr0
+  var rest = rest0
+  for (it in 0u64 until PART) {
+    if (i == 0u64) { break }
+    val (i2, h2, p2, r2) = step(ew, w, at, pos, lane, i, held, pr, rest, two, trigger, coverMin, depth)
+    i = i2
+    held = h2
+    pr = p2
+    rest = r2
+  }
+}
+
+// One part of len bytes at w[at..] in lane 0, or two whole parts in both lanes at once: the
+// two do not depend on each other, so their steps overlap in the processor.
+@inline(always)
+fun parseWith(ew: &mut Bytes, w: &Bytes, at: U64, pos: U64, len: U64, pair: Bool, avg: U64, two: Bool, trigger: U64, coverMin: U64, depth: U64) {
+  if (ew.len < E_CORE || len > PART || at > w.len || w.len - at < 2u64 * PART + REACH) { return }
+  laneStart(ew, 0u64, len, avg)
+  if (!pair) {
+    laneDown(ew, w, at, pos, 0u64, len, 0u64, 0u64, 0x10000000000000u64, two, trigger, coverMin, depth)
+    return
+  }
+  laneStart(ew, 1u64, PART, avg)
+  var i = PART
+  var j = PART
+  var hi = 0u64
+  var hj = 0u64
+  var pi = 0u64
+  var pj = 0u64
+  var ri = 0x10000000000000u64
+  var rj = 0x10000000000000u64
+  for (it in 0u64 until PART) {
+    if (i == 0u64 || j == 0u64) { break }
+    val (i2, h2, p2, r2) = step(ew, w, at, pos, 0u64, i, hi, pi, ri, two, trigger, coverMin, depth)
+    val (j2, h3, p3, r3) = step(ew, w, at + PART, pos +% PART, 1u64, j, hj, pj, rj, two, trigger, coverMin, depth)
+    i = i2
+    hi = h2
+    pi = p2
+    ri = r2
+    j = j2
+    hj = h3
+    pj = p3
+    rj = r3
+  }
+  if (i != 0u64) { laneDown(ew, w, at, pos, 0u64, i, hi, pi, ri, two, trigger, coverMin, depth) }
+  if (j != 0u64) { laneDown(ew, w, at + PART, pos +% PART, 1u64, j, hj, pj, rj, two, trigger, coverMin, depth) }
+}
+
+fun parseOne(ew: &mut Bytes, w: &Bytes, at: U64, pos: U64, len: U64, pair: Bool, avg: U64, depth: U64) {
+  parseWith(ew, w, at, pos, len, pair, avg, false, 8u64, 8u64, depth)
+}
+fun parseTwo(ew: &mut Bytes, w: &Bytes, at: U64, pos: U64, len: U64, pair: Bool, avg: U64, depth: U64) {
+  parseWith(ew, w, at, pos, len, pair, avg, true, 8u64, 32u64, depth)
+}
+fun parseBest(ew: &mut Bytes, w: &Bytes, at: U64, pos: U64, len: U64, pair: Bool, avg: U64, depth: U64) {
+  parseWith(ew, w, at, pos, len, pair, avg, true, 4u64, 32u64, depth)
+}
+
+// ---------------------------------------------------------------- the walk
+
+// Counts a token of the steps and gives it the form it is written in.
+@inline(always)
+fun take(ew: &mut Bytes, s: U32): U32 {
+  val lo = (s & 511u32).toU64()
+  val lit = lo == 1u64
+  val x = (if (lit) { ((s >> 9) & 255u32).toU64() } else { lo +% 253u64 }) & 511u64
+  val a = E_RAW + x * 4u64
+  val b = E_RAWD + (if (lit) { 32u64 } else { ((s >> 24) & 31u32).toU64() }) * 4u64
+  if (ew.len >= E_CORE) {
+    ew.storeLe32(a, ew.loadLe32(a) +% 1u32)
+    ew.storeLe32(b, ew.loadLe32(b) +% 1u32)
+  }
+  if (lit) { x.truncU32() } else { (s & 0xFFFFFE00u32) | x.truncU32() }
+}
+
+inline fun tokSet(ew: &mut Bytes, t: U64, v: U32) {
+  if (ew.len >= E_CORE && t < TOK_ROOM) { ew.storeLe32(E_TOK + t * 4u64, v) }
+}
+inline fun tokGet(ew: &Bytes, t: U64): U32 = if (ew.len >= E_CORE && t < TOK_ROOM) { ew.loadLe32(E_TOK + t * 4u64) } else { 0u32 }
+inline fun stepGet(ew: &Bytes, lane: U64, i: U64): U32 =
+  if (ew.len < E_CORE) { 1u32 }
+  else if (lane == 0u64) { ew.loadLe32(E_LANE + L_STEP + 32u64 + (i & 4095u64) * 4u64) }
+  else { ew.loadLe32(E_LANE1 + L_STEP + 32u64 + (i & 4095u64) * 4u64) }
+
+// Follows a lane's steps from position a0 to `end`, writing tokens from E_TOK[t0]: (the
+// position reached, the tokens' end).
+fun walkOne(ew: &mut Bytes, lane: U64, a0: U64, end: U64, t0: U64): (U64, U64) {
+  var a = a0
+  var t = t0
+  for (it in 0u64 until PART) {
+    if (a >= end) { break }
+    val s = stepGet(ew, lane, a)
+    a = a +% (s & 511u32).toU64()
+    val ts = take(ew, s)
+    tokSet(ew, t, ts)
+    t = t +% 1u64
+  }
+  (a, t)
+}
+
+// Moves the tokens [from, to) down to E_TOK[t..]: their new end.
+fun tokMove(ew: &mut Bytes, t: U64, from: U64, to: U64): U64 {
+  if (ew.len < E_CORE || to > TOK_ROOM - 8u64 || from > to || t > from) { return t }
+  for (k in 0u64 until (to - from + 3u64) / 4u64) {
+    Vec<U32, 4>.loadLe(ew, E_TOK + (from + 4u64 * k) * 4u64).storeLe(ew, E_TOK + (t + 4u64 * k) * 4u64)
+  }
+  t + (to - from)
+}
+
+// Both lanes, from position a0 of the first: they are followed at the same time, the second
+// from its start, and joined where the path that comes out of the first meets it (matches
+// make them meet soon); its tokens before that are taken back.
+fun walkTwo(ew: &mut Bytes, a0: U64, t0: U64): (U64, U64) {
+  val u0 = t0 +% PART +% 8u64
+  var a = a0
+  var b = 0u64
+  var t = t0
+  var u = u0
+  for (it in 0u64 until PART) {
+    if (a >= PART || b >= PART) { break }
+    val s = stepGet(ew, 0u64, a)
+    val z = stepGet(ew, 1u64, b)
+    a = a +% (s & 511u32).toU64()
+    b = b +% (z & 511u32).toU64()
+    val ts = take(ew, s)
+    tokSet(ew, t, ts)
+    val uz = take(ew, z)
+    tokSet(ew, u, uz)
+    t = t +% 1u64
+    u = u +% 1u64
+  }
+  val (a2, t2) = walkOne(ew, 0u64, a, PART, t)
+  val (b2, u2) = walkOne(ew, 1u64, b, PART, u)
+  t = t2
+  var y = a2 -% PART
+  var p = 0u64
+  var q = u0
+  for (it in 0u64 until 3u64 * PART) {
+    if (p == y) { break }
+    if (p < y) {
+      if (q >= u2) { break }
+      val k = tokGet(ew, q)
+      q = q + 1u64
+      val lo = (k & 511u32).toU64()
+      val lit = lo < 256u64
+      val x = E_RAW + lo * 4u64
+      val z = E_RAWD + (if (lit) { 32u64 } else { ((k >> 24) & 31u32).toU64() }) * 4u64
+      if (ew.len >= E_CORE) {
+        ew.storeLe32(x, ew.loadLe32(x) -% 1u32)
+        ew.storeLe32(z, ew.loadLe32(z) -% 1u32)
+      }
+      p = p +% (if (lit) { 1u64 } else { lo -% 253u64 })
+    } else {
+      if (y >= PART) { break }
+      val s = stepGet(ew, 1u64, y)
+      y = y +% (s & 511u32).toU64()
+      val ts = take(ew, s)
+    tokSet(ew, t, ts)
+      t = t +% 1u64
+    }
+  }
+  if (p == y) {
+    t = tokMove(ew, t, q, u2)
+    y = b2
+  }
+  (PART +% y, t)
+}
+
+// Adds the counts of the walked tokens to E_SEEN.
+fun fold(ew: &mut Bytes) {
+  if (ew.len < E_CORE) { return }
+  for (i in 0u64 until 256u64) {
+    ew.storeLe32(E_SEEN + i * 4u64, ew.loadLe32(E_SEEN + i * 4u64) +% ew.loadLe32(E_RAW + i * 4u64))
+    ew.storeLe32(E_RAW + i * 4u64, 0u32)
+  }
+  for (s in 0u64 until 29u64) {
+    var n = 0u32
+    val lo = LEN_BASE[s].toU64() + 253u64
+    for (k in 0u64 until (if (s == 27u64) { 31u64 } else { 1u64 << (LEN_EXTRA[s].toU64() & 7u64) })) {
+      val at = E_RAW + ((lo + k) & 511u64) * 4u64
+      n = n +% ew.loadLe32(at)
+      ew.storeLe32(at, 0u32)
+    }
+    val at = E_SEEN + (257u64 + s) * 4u64
+    ew.storeLe32(at, ew.loadLe32(at) +% n)
+  }
+  for (s in 0u64 until 30u64) {
+    val at = E_SEEN + (SD + s) * 4u64
+    ew.storeLe32(at, ew.loadLe32(at) +% ew.loadLe32(E_RAWD + (s + 1u64) * 4u64))
+  }
+  for (s in 0u64 until 33u64) { ew.storeLe32(E_RAWD + s * 4u64, 0u32) }
+}

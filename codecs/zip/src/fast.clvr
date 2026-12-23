@@ -1,0 +1,150 @@
+package zip
+
+// The parser of levels 1 and 2: no prices, one candidate per position, and no branch on
+// what is a match and what is not.
+//
+// At a position it measures its candidate and the next position's, eight bytes each. The
+// longer one wins, and one token (two when the match starts a byte later: the byte, then
+// the match) goes out by the same instructions whatever won; when neither is long enough to
+// send, both bytes go out in one token, two literals. Only a match that fills its eight
+// bytes branches, to be measured on. Two halves of an 8 KiB part are parsed at once and
+// joined as parse.clvr's lanes are.
+//
+// A token, as deflate.clvr writes it: bits 0..8 the byte or 253 + the length; bits 9..23
+// the distance less one; bits 23..31 0 (a literal), 256 + the second literal, or twice the
+// distance symbol plus one (and the distance's top bit).
+
+const FAST_PART: U64 = 8192u64
+
+// The candidates of the n <= 8192 positions from w[at], as distances less one, at E_LANE.
+fun fastLinks(ew: &mut Bytes, w: &Bytes, at: U64, pos: U64, n: U64, key: U64, mask: U64) {
+  if (ew.len < E_CORE || n > FAST_PART || (pos & 8191u64) != 0u64 || at > w.len || w.len - at < FAST_PART + REACH) { return }
+  val n0 = if (n < PART) { n } else { PART }
+  link(ew, w, at, pos, n0, key, mask, false, 0u64)
+  if (n > PART) { link(ew, w, at + PART, pos +% PART, n - PART, key, mask, false, 0u64) }
+  // a head never entered holds position 0, and position 0 of an earlier 32 KiB is as good
+  // as any: the low 15 bits of the difference are a distance inside the input either way
+  var p = Vec<U16, 8>(0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16) +% Vec<U16, 8>.splat((pos -% 1u64).truncU16())
+  val ring = E_RING + (pos & 57344u64) * 2u64
+  for (b in 0u64 until (n + 7u64) / 8u64) {
+    ((p -% Vec<U16, 8>.loadLe(ew, ring + b * 16u64)) & Vec<U16, 8>.splat(32767u16)).storeLe(ew, E_LANE + b * 16u64)
+    p = p +% Vec<U16, 8>.splat(8u16)
+  }
+  ew.storeLe64(E_LANE + n * 2u64, 0u64)
+}
+
+inline fun litPair(x: U64): U32 = ((x & 255u64) | ((256u64 + ((x >> 8) & 255u64)) << 23)).truncU32()
+
+inline fun matchTok(len: U64, d: U64): U32 {
+  val e = d & 32767u64
+  val s = if (e < 256u64) { DIST_CODE_LO[e].toU64() } else { DIST_CODE_HI[(e >> 7) & 255u64].toU64() }
+  (((len +% 253u64) & 511u64) | (e << 9) | ((s + 1u64) << 24)).truncU32()
+}
+
+// The bytes a token covers.
+inline fun tokLen(t: U32): U64 {
+  val lo = (t & 511u32).toU64()
+  if (lo >= 256u64) { lo - 253u64 } else if ((t >> 31) != 0u32) { 2u64 } else { 1u64 }
+}
+
+// The token or two at position a of the part at w[at..]: (the position after, the tokens' end).
+@inline(always)
+fun pairStep(ew: &mut Bytes, w: &Bytes, at: U64, a: U64, t: U64, least: U64): (U64, U64) {
+  if (ew.len < E_CORE || at < BEHIND || at > w.len || w.len - at < FAST_PART + REACH || t >= TOK_ROOM - 2u64) { return (a, t) }
+  val i = a & 8191u64
+  val q = at + i
+  val both = ew.loadLe32(E_LANE + i * 2u64)
+  val d0 = (both & 32767u32).toU64()
+  val d1 = ((both >> 16) & 32767u32).toU64()
+  val x = w.loadLe64(q)
+  val l0 = ctz(w.loadLe64(q - 1u64 - d0) ^ x) >> 3
+  val l1 = ctz(w.loadLe64(q - d1) ^ w.loadLe64(q + 1u64)) >> 3
+  val next = l1 > l0
+  val one = if (next) { 1u64 } else { 0u64 }
+  var l = if (next) { l1 } else { l0 }
+  val d = if (next) { d1 } else { d0 }
+  if (l == 8u64) { l = agree(w, q + one, d, 8u64) }
+  val m = l >= least
+  val k = if (m && next) { 1u64 } else { 0u64 }
+  val to = E_TOK + t * 4u64
+  ew.storeLe32(to, (x & 255u64).truncU32())
+  ew.storeLe32(if (m && next) { to + 4u64 } else { to }, select(m, matchTok(l, d), litPair(x)))
+  (a +% (if (m) { l +% k } else { 2u64 }), t +% 1u64 +% k)
+}
+
+@inline(always)
+fun pairsTo(ew: &mut Bytes, w: &Bytes, at: U64, a0: U64, end: U64, t0: U64, least: U64): (U64, U64) {
+  var a = a0
+  var t = t0
+  for (it in 0u64 until FAST_PART) {
+    if (a >= end) { break }
+    val (a2, t2) = pairStep(ew, w, at, a, t, least)
+    a = a2
+    t = t2
+  }
+  (a, t)
+}
+
+// The tokens of the n-byte part at w[at..] from position a0: (the position reached, the
+// tokens' end).
+fun fastWalk(ew: &mut Bytes, w: &Bytes, at: U64, a0: U64, n: U64, t0: U64, least: U64): (U64, U64) {
+  if (n != FAST_PART || a0 >= PART) { return pairsTo(ew, w, at, a0, n, t0, least) }
+  val u0 = t0 +% PART +% 8u64
+  var a = a0
+  var b = PART
+  var t = t0
+  var u = u0
+  for (it in 0u64 until PART) {
+    if (a >= PART || b >= FAST_PART) { break }
+    val (a2, t2) = pairStep(ew, w, at, a, t, least)
+    val (b2, u2) = pairStep(ew, w, at, b, u, least)
+    a = a2
+    t = t2
+    b = b2
+    u = u2
+  }
+  val (a3, t3) = pairsTo(ew, w, at, a, PART, t, least)
+  val (b3, u3) = pairsTo(ew, w, at, b, FAST_PART, u, least)
+  a = a3
+  t = t3
+  var p = PART
+  var q = u0
+  for (it in 0u64 until 3u64 * PART) {
+    if (p == a) { break }
+    if (p < a) {
+      if (q >= u3) { break }
+      p = p +% tokLen(tokGet(ew, q))
+      q = q + 1u64
+    } else {
+      if (a >= FAST_PART) { break }
+      val (a4, t4) = pairStep(ew, w, at, a, t, least)
+      a = a4
+      t = t4
+    }
+  }
+  if (p == a) { (b3, tokMove(ew, t, q, u3)) } else { (a, t) }
+}
+
+// Adds the tokens [t0, t1) to E_SEEN.
+fun fastCount(ew: &mut Bytes, t0: U64, t1: U64) {
+  if (ew.len < E_CORE || t1 > TOK_ROOM) { return }
+  for (t in t0 until t1) {
+    val s = ew.loadLe32(E_TOK + t * 4u64)
+    val a = E_RAW + (s & 511u32).toU64() * 4u64
+    val b = E_RAWD + (s >> 23).toU64() * 4u64
+    ew.storeLe32(a, ew.loadLe32(a) +% 1u32)
+    ew.storeLe32(b, ew.loadLe32(b) +% 1u32)
+  }
+  for (i in 0u64 until 256u64) {
+    val c = E_RAWD + (256u64 + i) * 4u64
+    ew.storeLe32(E_RAW + i * 4u64, ew.loadLe32(E_RAW + i * 4u64) +% ew.loadLe32(c))
+    ew.storeLe32(c, 0u32)
+  }
+  for (s in 0u64 until 31u64) {
+    val c = E_RAWD + s * 8u64
+    val n = ew.loadLe32(c) +% ew.loadLe32(c + 4u64)
+    ew.storeLe64(c, 0u64)
+    ew.storeLe32(E_RAWD + s * 4u64, n)
+  }
+  fold(ew)
+}

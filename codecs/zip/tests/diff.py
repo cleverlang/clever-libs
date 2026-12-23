@@ -274,6 +274,15 @@ def main():
     py_one(W("bz.zip"), "a.txt", comp=zipfile.ZIP_BZIP2)
     expect_reject(W("bz.zip"), 44, "bzip2 method")
     good = open(W("py-deflate9.zip"), "rb").read()
+    # general purpose bit 5 (compressed patched data): in both headers, then in each alone
+    for where, code in (("both", 44), ("central", 44), ("local", 43)):
+        b = bytearray(good)
+        if where != "local":
+            b[good.find(b"PK\x01\x02") + 8] |= 0x20
+        if where != "central":
+            b[6] |= 0x20
+        open(W("patch.zip"), "wb").write(bytes(b))
+        expect_reject(W("patch.zip"), code, f"patch data flag, {where}")
     open(W("trail.zip"), "wb").write(good + b"x")
     expect_reject(W("trail.zip"), 40, "a byte after the end record")
     open(W("trunc.zip"), "wb").write(good[:-1])
@@ -299,7 +308,7 @@ def main():
     b[pos + 46] ^= 0x20
     open(W("name.zip"), "wb").write(bytes(b))
     expect_reject(W("name.zip"), None, "central and local names differ")
-    print("   rejections: 9 escaping names (6 lookalikes accepted), encryption, bzip2, trailing byte, truncation, CRC, header mismatch")
+    print("   rejections: 9 escaping names (6 lookalikes accepted), encryption, bzip2, patch data, trailing byte, truncation, CRC, header mismatch")
 
     # ------------------------------------------------ gzip both ways
     blobs = {"text": files["docs/text-c.txt"], "json": files["data/data.json"], "jpg": files["img/photo.jpg"],
