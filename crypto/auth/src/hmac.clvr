@@ -59,8 +59,67 @@ private inline fun sha256RoundsSec(
   (abcd0 +% abcd, efgh0 +% efgh)
 }
 
+// The same compression on scalars: Wasm has no SHA-256 instructions, and there the portable body of
+// the vector intrinsics is slower than this.
+private inline fun rotr32Sec(x: Secret<U32>, n: U32): Secret<U32> =
+  (x >> (n & 31u32)) | (x << ((32u32 -% n) & 31u32))
+
+private fun sha256CompressScalarSec(st: &mut Array<Secret<U32>, 8>, blk: &Array<Secret<U8>, 64>) {
+  var w: Array<Secret<U32>, 64> = [0u32; 64]
+  for (i in 0u64 until 16u64) {
+    val j = 4u64 *% i
+    w[i] = (blk[j].toU32() << 24) |
+           (blk[j +% 1u64].toU32() << 16) |
+           (blk[j +% 2u64].toU32() << 8) |
+           blk[j +% 3u64].toU32()
+  }
+  for (i in 16u64 until 64u64) {
+    val w15 = w[i -% 15u64]
+    val w2 = w[i -% 2u64]
+    val s0 = rotr32Sec(w15, 7u32) ^ rotr32Sec(w15, 18u32) ^ (w15 >> 3u32)
+    val s1 = rotr32Sec(w2, 17u32) ^ rotr32Sec(w2, 19u32) ^ (w2 >> 10u32)
+    w[i] = w[i -% 16u64] +% s0 +% w[i -% 7u64] +% s1
+  }
+  var a = st[0]
+  var b = st[1]
+  var c = st[2]
+  var d = st[3]
+  var e = st[4]
+  var f = st[5]
+  var g = st[6]
+  var h = st[7]
+  for (i in 0u64 until 64u64) {
+    val s1 = rotr32Sec(e, 6u32) ^ rotr32Sec(e, 11u32) ^ rotr32Sec(e, 25u32)
+    val ch = (e & f) ^ ((~e) & g)
+    val t1 = h +% s1 +% ch +% K256[i] +% w[i]
+    val s0 = rotr32Sec(a, 2u32) ^ rotr32Sec(a, 13u32) ^ rotr32Sec(a, 22u32)
+    val maj = (a & b) ^ (a & c) ^ (b & c)
+    val t2 = s0 +% maj
+    h = g
+    g = f
+    f = e
+    e = d +% t1
+    d = c
+    c = b
+    b = a
+    a = t1 +% t2
+  }
+  st[0] = st[0] +% a
+  st[1] = st[1] +% b
+  st[2] = st[2] +% c
+  st[3] = st[3] +% d
+  st[4] = st[4] +% e
+  st[5] = st[5] +% f
+  st[6] = st[6] +% g
+  st[7] = st[7] +% h
+}
+
 // Secret block (key blocks, padded tails).
 private fun sha256CompressSec(st: &mut Array<Secret<U32>, 8>, blk: &Array<Secret<U8>, 64>) {
+  if (!SHA256_VECTOR) {
+    sha256CompressScalarSec(st, blk)
+    return
+  }
   val (abcd, efgh) = sha256RoundsSec(
     Vec<U32, 4>.load(st, 0u64), Vec<U32, 4>.load(st, 4u64),
     Vec<U32, 4>.loadBe(blk, 0u64), Vec<U32, 4>.loadBe(blk, 16u64),
@@ -71,6 +130,14 @@ private fun sha256CompressSec(st: &mut Array<Secret<U32>, 8>, blk: &Array<Secret
 
 // Whole 64-byte blocks of public message under a secret state, read in place.
 private fun sha256BlocksSec(st: &mut Array<Secret<U32>, 8>, m: &Bytes) {
+  if (!SHA256_VECTOR) {
+    var p: Array<Secret<U8>, 64> = [0u8; 64]
+    for (i, blk in m.chunksExact(64)) {
+      for (j in 0u64 until 64u64) { p[j] = blk[j] }
+      sha256CompressScalarSec(st, p)
+    }
+    return
+  }
   var abcd: Secret<Vec<U32, 4>> = Vec<U32, 4>.load(st, 0u64)
   var efgh: Secret<Vec<U32, 4>> = Vec<U32, 4>.load(st, 4u64)
   for (i, blk in m.chunksExact(64)) {

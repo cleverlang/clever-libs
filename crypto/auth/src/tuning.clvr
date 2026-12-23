@@ -1,0 +1,5 @@
+package auth
+
+// HMAC-SHA256 on the compiler's vector SHA-256 intrinsics (true: C, where Arm has the instructions
+// and x86-64 is still faster than on scalars) or on scalars (false: tools/dist.sh sets it for Wasm).
+const SHA256_VECTOR: Bool = true
