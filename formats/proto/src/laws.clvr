@@ -494,6 +494,18 @@ law count_not_error(n: U64): n > MAX_LEN || (!isError(n) && errCode(n) == 0u64)
 
 // ---- strings -----------------------------------------------------------------------------------
 
+// The conversion that the fields of one arm share (wire.clvr) is each field's own.
+law flat_raw(n: U64, s: U64): s > 0xFFFFu64 || flatVal(n, F_VAR | s) == n
+  proof by bv
+law flat_32(n: U64, s: U64): s > 0xFFFFu64 || flatVal(n, F_VAR | F_32 | s) == (n & 0xFFFF_FFFFu64)
+  proof by bv
+law flat_sint64(n: U64, s: U64): s > 0xFFFFu64 || flatVal(n, F_VAR | F_ZIGZAG | s) == unzigzag64(n)
+  proof by bv
+law flat_sint32(n: U64, s: U64): s > 0xFFFFu64 || flatVal(n, F_VAR | F_32 | F_ZIGZAG | s) == unzigzag32(n.truncU32()).toU64()
+  proof by bv
+law flat_bool(n: U64, s: U64): s > 0xFFFFu64 || flatVal(n, F_VAR | F_BOOL | s) == (if (n != 0u64) { 1u64 } else { 0u64 })
+  proof by bv
+
 // The in-line ASCII test of 1..8 bytes: no byte of the first n has its top bit set.
 law short_ascii(w: U64, n: U64): n == 0u64 || n > 8u64
   || ((shortBits(w, n) == 0u64)

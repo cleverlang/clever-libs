@@ -249,10 +249,27 @@ for n in range(len(full)):
         bad(f"prefix.{n}", full[:n], TRUNCATED)
 
 
+# ---- the short paths, which need 64 readable bytes after the field's start: the same faults
+# with a long field behind them
+room = ld(15, bytes(range(100)))
+for n in range(1, 71):
+    ok(f"room.string.{n}", ld(14, b"a" * n) + room)
+    bad(f"room.string.{n}.last-bad", ld(14, b"a" * (n - 1) + b"\xff") + room, UTF8)
+    bad(f"room.string.{n}.first-bad", ld(14, b"\xff" + b"a" * (n - 1)) + room, UTF8)
+    if n > 1:
+        ok(f"room.string.{n}.last-two-bytes", ld(14, b"a" * (n - 2) + "é".encode()) + room)
+        bad(f"room.string.{n}.cut", ld(14, b"a" * (n - 1) + b"\xc3") + room, UTF8)
+        bad(f"room.packed.{n}.last-continues", ld(31, b"\x01" * (n - 1) + b"\x80") + room, TRUNCATED)
+    if n > 10:
+        bad(f"room.packed.{n}.eleven-bytes", ld(31, b"\x01" * (n - 11) + b"\x80" * 10 + b"\x01") + room, VARINT)
+        bad(f"room.packed.{n}.eleven-bytes-first", ld(31, b"\x80" * 10 + b"\x01" * (n - 10)) + room, VARINT)
+        ok(f"room.packed.{n}.ten-bytes", ld(31, b"\x01" * (n - 10) + NEG1) + room, room + ld(31, b"\x01" * (n - 10) + NEG1))
+
+
 def main():
     driver = sys.argv[sys.argv.index("--driver") + 1] if "--driver" in sys.argv else "out/test/driver"
     os.makedirs(os.path.join(ROOT, "out/test"), exist_ok=True)
-    path = os.path.join(ROOT, "out/test/vectors.bin")
+    path = os.path.join(ROOT, os.path.dirname(driver), "vectors.bin")   # one per driver: mutants run side by side
     with open(path, "wb") as f:
         for _, ty, b, _ in V:
             f.write(struct.pack("<BBBBI", TYPES[ty], 0, 0, 0, len(b)) + b)

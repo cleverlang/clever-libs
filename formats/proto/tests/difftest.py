@@ -49,12 +49,13 @@ def main():
     ap.add_argument("--san", action="store_true")
     ap.add_argument("--wasm")
     ap.add_argument("--driver", default="out/test/driver")
+    ap.add_argument("--cases", help="where to write the cases (default: out/test/cases-SEED.bin)")
     ap.add_argument("--max-fail", type=int, default=5)
     a = ap.parse_args()
     S = model.load_schema()
     r = random.Random(a.seed)
     cases = [gen.case(S, r) for _ in range(a.n)]
-    path = os.path.join(ROOT, "out", "test", f"cases-{a.seed}.bin")
+    path = os.path.join(ROOT, a.cases or f"out/test/cases-{a.seed}.bin")
     with open(path, "wb") as f:
         for ty, b in cases:
             f.write(struct.pack("<BBBBI", ty, 0, 0, 0, len(b)) + b)
