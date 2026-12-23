@@ -320,48 +320,29 @@ fun parsePaxMtime(buf: &Bytes, off: U64, end: U64): U64 {
   if (neg) { 0u64 -% acc } else { acc }
 }
 
-// SWAR 8-byte octal writer: 7 ASCII octal digits + NUL in a single 64-bit store.
-inline fun writeOctal8(dst: &mut Bytes, off: U64, v: U64) {
-  val w = 0x0030_3030_3030_3030u64
-    | ((v >> 18) & 7u64)
-    | (((v >> 15) & 7u64) << 8)
-    | (((v >> 12) & 7u64) << 16)
-    | (((v >> 9) & 7u64) << 24)
-    | (((v >> 6) & 7u64) << 32)
-    | (((v >> 3) & 7u64) << 40)
-    | ((v & 7u64) << 48)
-  st64(dst, off, w)
+// The 8 octal digits of the low 24 bits of v as ASCII, most significant digit in byte 0: split in
+// halves three times (12, 6, 3 bits). Proved against digit-by-digit extraction in src/laws.clvr.
+inline fun encodeOctal8(v: U64): U64 {
+  val a = ((v >> 12) & 0xFFFu64) | ((v & 0xFFFu64) << 32)
+  val b = ((a >> 6) & 0x0000_003F_0000_003Fu64) | ((a & 0x0000_003F_0000_003Fu64) << 16)
+  val c = ((b >> 3) & 0x0007_0007_0007_0007u64) | ((b & 0x0007_0007_0007_0007u64) << 8)
+  c | 0x3030_3030_3030_3030u64
 }
 
-// SWAR 12-byte octal writer: 11 ASCII octal digits + NUL in one 64-bit + one 32-bit store.
+// 8-byte octal field: 7 ASCII octal digits + NUL in a single 64-bit store.
+inline fun writeOctal8(dst: &mut Bytes, off: U64, v: U64) {
+  st64(dst, off, encodeOctal8(v) >> 8)
+}
+
+// 12-byte octal field: 11 ASCII octal digits + NUL, as digits 0..7 and then 7..10 with the NUL.
 inline fun writeOctal12(dst: &mut Bytes, off: U64, v: U64) {
-  val w0 = 0x3030_3030_3030_3030u64
-    | ((v >> 30) & 7u64)
-    | (((v >> 27) & 7u64) << 8)
-    | (((v >> 24) & 7u64) << 16)
-    | (((v >> 21) & 7u64) << 24)
-    | (((v >> 18) & 7u64) << 32)
-    | (((v >> 15) & 7u64) << 40)
-    | (((v >> 12) & 7u64) << 48)
-    | (((v >> 9) & 7u64) << 56)
-  val w1 = (0x0030_3030u64
-    | ((v >> 6) & 7u64)
-    | (((v >> 3) & 7u64) << 8)
-    | ((v & 7u64) << 16)).truncU32()
-  st64(dst, off, w0)
-  st32(dst, off +% 8u64, w1)
+  st64(dst, off, encodeOctal8(v >> 9))
+  st32(dst, off +% 8u64, (encodeOctal8(v) >> 40).truncU32())
 }
 
 // SWAR 6-digit octal checksum + '\0' + ' ' at dst[off .. off + 8) in a single 64-bit store.
 inline fun writeChecksumField(dst: &mut Bytes, off: U64, sum: U64) {
-  val w = 0x2000_3030_3030_3030u64
-    | ((sum >> 15) & 7u64)
-    | (((sum >> 12) & 7u64) << 8)
-    | (((sum >> 9) & 7u64) << 16)
-    | (((sum >> 6) & 7u64) << 24)
-    | (((sum >> 3) & 7u64) << 32)
-    | ((sum & 7u64) << 40)
-  st64(dst, off, w)
+  st64(dst, off, (encodeOctal8(sum) >> 16) | 0x2000_0000_0000_0000u64)
 }
 
 // Number of decimal digits of v (1 for v == 0).

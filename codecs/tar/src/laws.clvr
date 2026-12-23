@@ -84,6 +84,17 @@ law octal11_exact(w0: U64, w3: U64):
     | decodeOctal8Spec(w3))
   proof by bv
 
+// The octal writer's word equals digit-by-digit extraction, and decodes back to the low 24 bits.
+law encode_octal8_exact(v: U64):
+  encodeOctal8(v) == (0x3030_3030_3030_3030u64
+    | ((v >> 21) & 7u64) | (((v >> 18) & 7u64) << 8) | (((v >> 15) & 7u64) << 16) | (((v >> 12) & 7u64) << 24)
+    | (((v >> 9) & 7u64) << 32) | (((v >> 6) & 7u64) << 40) | (((v >> 3) & 7u64) << 48) | ((v & 7u64) << 56))
+  proof by bv
+
+law octal8_roundtrip(v: U64):
+  decodeOctal8(encodeOctal8(v)) == (v & 0xFF_FFFFu64)
+  proof by bv
+
 // The SWAR byte sum taken out of the block sum for the checksum field.
 law byte_sum8_exact(w: U64):
   byteSum8(w) == (w & 255u64) +% ((w >> 8) & 255u64) +% ((w >> 16) & 255u64) +% ((w >> 24) & 255u64)

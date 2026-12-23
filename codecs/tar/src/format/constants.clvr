@@ -230,17 +230,10 @@ inline fun nibbles(m: Vec<U8, 16>): U64 {
 
 inline fun firstLane(nb: U64): U64 = ctz(nb) >> 2
 
-// Fast 512-byte SIMD header zeroing (32 x 16-byte vector stores).
+// Zero the 512-byte block at off.
 inline fun zeroBlock512(dst: &mut Bytes, off: U64) {
   if (off > dst.len || dst.len - off < BLOCK_SIZE) { return }
-  val z = Vec<U8, 16>.splat(0u8)
-  for (k in 0u64 until 8u64) {
-    val base = off +% (k << 6)
-    stVec16(dst, base, z)
-    stVec16(dst, base +% 16u64, z)
-    stVec16(dst, base +% 32u64, z)
-    stVec16(dst, base +% 48u64, z)
-  }
+  dst.sub(off, BLOCK_SIZE).fill(0u8)
 }
 
 // SIMD zero-fill dst[off .. off + len): 64 B/iter -> 16 B -> one overlapping 16 B tail.
@@ -248,6 +241,10 @@ fun zeroFill(dst: &mut Bytes, off: U64, len: U64) {
   if (off > dst.len) { return }
   val avail = dst.len - off
   val n = if (len < avail) { len } else { avail }
+  if (n >= 256u64) {
+    dst.sub(off, n).fill(0u8)
+    return
+  }
   val z = Vec<U8, 16>.splat(0u8)
   var i = 0u64
   while (i <= n && n - i >= 64u64) decreases (n - i) {
@@ -282,6 +279,10 @@ fun copyBytes(dst: &mut Bytes, dOff: U64, src: &Bytes, sOff: U64, len: U64) {
   val sAvail = src.len - sOff
   val lim = if (dAvail < sAvail) { dAvail } else { sAvail }
   val n = if (len < lim) { len } else { lim }
+  if (n >= 256u64) { // payloads: one bulk copy (memcpy in C, memory.copy in Wasm)
+    dst.sub(dOff, n).copyFrom(src.sub(sOff, n))
+    return
+  }
   var i = 0u64
   while (i <= n && n - i >= 64u64) decreases (n - i) {
     val dp = dOff +% i

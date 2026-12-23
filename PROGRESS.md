@@ -21,6 +21,10 @@ Every landed change passed the whole gate (`tests/run.sh` steps) and a word-for-
    overlapping store; a header with no link or prefix is summed over its first 160 bytes only.
    write 1705 -> 1268 ins/entry (111 -> 76 ns); mixed-repo-tree `next` 1268 -> 871 ins (83 -> 61 ns).
 
+4. **Writer.** Payloads and pads of 256 B and more are one `copyFrom`/`fill`; header numbers go into one 512-byte block slice, so the
+   bounds guards fold; octal digits are split 12/6/3 bits at a time instead of digit by digit (laws `encode_octal8_exact`,
+   `octal8_roundtrip`). write 1268 -> 791 ins/entry (73-80 -> 45.6 ns); output bytes identical.
+
    Ruled out: splitting FNV-1a into a low-byte chain plus a power sum (3 dependent adds/xors instead of xor + multiply) is 40% *slower*
    on M5; the digest is at its latency floor.
 

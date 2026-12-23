@@ -41,6 +41,25 @@ inline fun finalizeUstarHeader(out: &mut Bytes, hdrOff: U64) {
   writeChecksumField(out, hdrOff +% H_CHKSUM_OFF, sum)
 }
 
+// The numeric fields and typeflag of the header block `h`.
+fun writeNumbers(h: &mut Bytes, mode: U64, uid: U64, gid: U64, size: U64, mtime: U64, tf: U8) {
+  if (h.len != BLOCK_SIZE) { return }
+  writeOctal8(h, H_MODE_OFF, mode)
+  writeOctal8(h, H_UID_OFF, uid)
+  writeOctal8(h, H_GID_OFF, gid)
+  writeOctal12(h, H_SIZE_OFF, size)
+  writeOctal12(h, H_MTIME_OFF, mtime)
+  h[156] = tf
+}
+
+// Checksum and magic of a header with no linkname, device numbers or prefix.
+fun finalizeShortHeader(h: &mut Bytes) {
+  if (h.len != BLOCK_SIZE) { return }
+  st64(h, H_MAGIC_OFF, MAGIC_USTAR_LE64)
+  val sum = shortHeaderChecksum(h, MAGIC_USTAR_LE64)
+  writeChecksumField(h, H_CHKSUM_OFF, sum)
+}
+
 // Write a single tar entry (auto-emitting a POSIX.1-2001 PAX 'x' header when needed)
 // into out[off..). Returns the new 512-byte aligned offset, or err(code).
 fun tarWriteEntry(
@@ -178,12 +197,10 @@ fun tarWriteEntry(
     copyBytes(out, hdrOff +% H_NAME_OFF, path, 0u64, copyLen)
   }
 
-  writeOctal8(out, hdrOff +% H_MODE_OFF, mode)
-  writeOctal8(out, hdrOff +% H_UID_OFF, if (needPaxUid) { 0u64 } else { uid })
-  writeOctal8(out, hdrOff +% H_GID_OFF, if (needPaxGid) { 0u64 } else { gid })
-  writeOctal12(out, hdrOff +% H_SIZE_OFF, if (needPaxSize) { 0u64 } else { size })
-  writeOctal12(out, hdrOff +% H_MTIME_OFF, if (needPaxMtime) { 0u64 } else { mtime })
-  put(out, hdrOff +% H_TYPEFLAG_OFF, tf)
+  if (hdrOff > out.len || out.len - hdrOff < BLOCK_SIZE) { return err(E_CAPACITY) }
+  writeNumbers(out.sub(hdrOff, BLOCK_SIZE), mode, if (needPaxUid) { 0u64 } else { uid },
+    if (needPaxGid) { 0u64 } else { gid }, if (needPaxSize) { 0u64 } else { size },
+    if (needPaxMtime) { 0u64 } else { mtime }, tf)
 
   if (link.len > 0u64) {
     val lCopy = if (link.len < H_LINKNAME_LEN) { link.len } else { H_LINKNAME_LEN }
@@ -194,11 +211,7 @@ fun tarWriteEntry(
     writeOctal8(out, hdrOff +% H_DEVMINOR_OFF, devminor)
   }
   if (splitPos == 0u64 && link.len == 0u64 && tf != TF_CHR && tf != TF_BLK) {
-    st64(out, hdrOff +% H_MAGIC_OFF, MAGIC_USTAR_LE64)
-    if (hdrOff <= out.len && out.len - hdrOff >= BLOCK_SIZE) {
-      val sum = shortHeaderChecksum(out.sub(hdrOff, BLOCK_SIZE), MAGIC_USTAR_LE64)
-      writeChecksumField(out, hdrOff +% H_CHKSUM_OFF, sum)
-    }
+    finalizeShortHeader(out.sub(hdrOff, BLOCK_SIZE))
   } else {
     finalizeUstarHeader(out, hdrOff)
   }
