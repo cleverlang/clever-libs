@@ -12,16 +12,18 @@ package passwd
 
 // the candidate matches, ordered by (j, i, production order): two stable counting sorts
 fun sortMatches(ws: &mut Bytes, n: U64) {
+  if (ws.len < WS_SIZE || n > MAXN) { return }
   val nm = hdr(ws, H_NM)
+  val top = n +% 2u64                // the buckets in use: a position, plus one
   // by i
-  for (x in 0u64 until 258u64) { p32(ws, W_CNT +% 4u64 *% x, 0u64) }
+  for (x in 0u64 until top) { p32(ws, W_CNT +% 4u64 *% x, 0u64) }
   for (m in 0u64 until nm) {
     if (m >= MAXM) { break }
     val i = g16(ws, mAt(m) +% M_I) & 255u64
     val at = W_CNT +% 4u64 *% (i +% 1u64)
     p32(ws, at, g32(ws, at) +% 1u64)
   }
-  for (x in 1u64 until 258u64) { p32(ws, W_CNT +% 4u64 *% x, g32(ws, W_CNT +% 4u64 *% x) +% g32(ws, W_CNT +% 4u64 *% (x -% 1u64))) }
+  for (x in 1u64 until top) { p32(ws, W_CNT +% 4u64 *% x, g32(ws, W_CNT +% 4u64 *% x) +% g32(ws, W_CNT +% 4u64 *% (x -% 1u64))) }
   for (m in 0u64 until nm) {
     if (m >= MAXM) { break }
     val i = g16(ws, mAt(m) +% M_I) & 255u64
@@ -31,15 +33,15 @@ fun sortMatches(ws: &mut Bytes, n: U64) {
     p32(ws, at, pos +% 1u64)
   }
   // then by j: W_BYJ[k] is the first match ending at k, W_BYJ[k + 1] the end
-  for (x in 0u64 until 258u64) { p32(ws, W_BYJ +% 4u64 *% x, 0u64) }
+  for (x in 0u64 until top) { p32(ws, W_BYJ +% 4u64 *% x, 0u64) }
   for (m in 0u64 until nm) {
     if (m >= MAXM) { break }
     val j = g16(ws, mAt(m) +% M_J) & 255u64
     val at = W_BYJ +% 4u64 *% (j +% 1u64)
     p32(ws, at, g32(ws, at) +% 1u64)
   }
-  for (x in 1u64 until 258u64) { p32(ws, W_BYJ +% 4u64 *% x, g32(ws, W_BYJ +% 4u64 *% x) +% g32(ws, W_BYJ +% 4u64 *% (x -% 1u64))) }
-  for (x in 0u64 until 258u64) { p32(ws, W_CNT +% 4u64 *% x, g32(ws, W_BYJ +% 4u64 *% x)) }
+  for (x in 1u64 until top) { p32(ws, W_BYJ +% 4u64 *% x, g32(ws, W_BYJ +% 4u64 *% x) +% g32(ws, W_BYJ +% 4u64 *% (x -% 1u64))) }
+  for (x in 0u64 until top) { p32(ws, W_CNT +% 4u64 *% x, g32(ws, W_BYJ +% 4u64 *% x)) }
   for (t in 0u64 until nm) {
     if (t >= MAXM) { break }
     val m = g32(ws, W_IX1 +% 4u64 *% t)
@@ -54,43 +56,75 @@ fun sortMatches(ws: &mut Bytes, n: U64) {
 // DP entries: (k, l) for 0 <= k < 256, 1 <= l <= k + 1
 inline fun dpAt(k: U64, l: U64): U64 = W_DP +% 24u64 *% (((k & 255u64) *% ((k & 255u64) +% 1u64) / 2u64 +% ((l -% 1u64) & 255u64)))
 inline fun maxL(ws: &Bytes, k: U64): U64 = g16(ws, W_MAXL +% 2u64 *% (k & 255u64))
-inline fun dpG(ws: &Bytes, k: U64, l: U64): U64 = g64(ws, dpAt(k, l) +% DP_G)
+inline fun dpKey(ws: &Bytes, k: U64, l: U64): U64 = g64(ws, dpAt(k, l) +% DP_KEY)
 inline fun dpPi(ws: &Bytes, k: U64, l: U64): U64 = g64(ws, dpAt(k, l) +% DP_PI)
 inline fun dpM(ws: &Bytes, k: U64, l: U64): U64 = g32(ws, dpAt(k, l) +% DP_M)
+// the row being filled: its metrics (0: absent) and their running minimum over 1..l (PM_NONE:
+// no sequence yet)
+inline fun rowG(ws: &Bytes, l: U64): U64 = g64(ws, W_ROWG +% 8u64 *% (l & 511u64))
+inline fun rowMin(ws: &Bytes, l: U64): U64 = g64(ws, W_ROWMIN +% 8u64 *% (l & 511u64))
+const PM_NONE: U64 = 0xffffffffffffffffu64
+
+// Pruning. For doubles a, b >= 1, bits(a) + bits(b) - bits(1) <= bits(a * b): with significands
+// 1 + x and 1 + y the left side is the double 1 + x + y (x + y < 1) or 2 (x + y) (else), and
+// (1 + x)(1 + y) is no less than either; rounding is monotone and the left side is a double. (A
+// left side past bits(Infinity) means the product overflows to Infinity.) So the metric of the
+// sequence (i - 1, l - 1) + match is at least mulLow(key, mg), where key = mulLow(pi, l!) is kept
+// with the entry, and at least 10000^(l - 1); when that is already no better than a kept
+// sequence of l or fewer matches, zxcvbn rejects the candidate and nothing need be computed.
+inline fun mulLow(a: U64, b: U64): U64 = a +% (b -% SF_ONE)
+// an absent entry's key: above every real one, and mulLow of it does not wrap
+const KEY_NONE: U64 = 0xbff0000000000001u64
 
 // update(m, l) of zxcvbn: a length-l sequence over [0, k] ending with the match ref (whose
-// guesses are mg, starting at i)
-fun dpUpdate(ws: &mut Bytes, k: U64, l: U64, ref: U64, mg: U64, i: U64) {
-  if (l == 0u64 || l > k +% 1u64 || l > 256u64 || k >= MAXN) { return }
+// guesses are mg, starting at i); cap: the row's lengths are below it
+fun dpUpdate(ws: &mut Bytes, k: U64, l: U64, ref: U64, mg: U64, i: U64, cap: U64) {
+  if (ws.len < WS_SIZE || l == 0u64 || l > k +% 1u64 || l > 256u64 || k >= MAXN) { return }
   var pi = mg
   if (l > 1u64) { pi = sfMul(pi, dpPi(ws, i -% 1u64, l -% 1u64)) }
   val g = sfAdd(sfMul(FACT[l], pi), POW1E4[l -% 1u64])
   // a competing sequence with l or fewer matches that is no worse wins
+  if (rowMin(ws, l) <= g) { return }
   val ml = maxL(ws, k)
-  val top = if (ml < l) { ml } else { l }
-  for (c in 1u64 until top +% 1u64) {
-    val cg = dpG(ws, k, c)
-    if (cg != 0u64 && cg <= g) { return }
-  }
   if (l > ml) {
-    for (c in ml +% 1u64 until l) { p64(ws, dpAt(k, c) +% DP_G, 0u64) }
+    for (c in ml +% 1u64 until l) {
+      p64(ws, dpAt(k, c) +% DP_KEY, KEY_NONE)
+      p64(ws, W_ROWG +% 8u64 *% (c & 511u64), 0u64)
+    }
     p16(ws, W_MAXL +% 2u64 *% k, l)
   }
   val at = dpAt(k, l)
-  p64(ws, at +% DP_G, g)
+  p64(ws, at +% DP_KEY, mulLow(pi, FACT[l +% 1u64]))
   p64(ws, at +% DP_PI, pi)
   p32(ws, at +% DP_M, ref)
+  p64(ws, W_ROWG +% 8u64 *% (l & 511u64), g)
+  for (c in l until cap) {
+    if (c > 257u64 || rowMin(ws, c) <= g) { break }
+    p64(ws, W_ROWMIN +% 8u64 *% (c & 511u64), g)
+  }
 }
 
 // bruteforce_update(k)
-fun bruteUpdate(ws: &mut Bytes, n: U64, k: U64) {
-  dpUpdate(ws, k, 1u64, BF_REF, bruteGuesses(n, k +% 1u64), 0u64)
+fun bruteUpdate(ws: &mut Bytes, k: U64, cap: U64) {
+  if (ws.len < WS_SIZE || k >= MAXN) { return }
+  dpUpdate(ws, k, 1u64, BF_REF, bruteGuesses(k +% 1u64), 0u64, cap)
+  // lengths past lcap lose to 10000^(l - 1) alone
+  var lcap = 1u64
+  for (l in 1u64 until cap -% 1u64) {
+    if (l > 256u64 || rowMin(ws, l +% 1u64) <= POW1E4[l]) { break }
+    lcap = l +% 1u64
+  }
+  if (lcap < 2u64) { return }
   for (i in 1u64 until k +% 1u64) {
-    val bg = bruteGuesses(n, k -% i +% 1u64)
-    val ml = maxL(ws, i -% 1u64)
-    for (l in 1u64 until ml +% 1u64) {
-      if (dpG(ws, i -% 1u64, l) != 0u64 && dpM(ws, i -% 1u64, l) < BF_REF) {
-        dpUpdate(ws, k, l +% 1u64, BF_REF | i, bg, i)
+    val bg = bruteGuesses(k -% i +% 1u64)
+    // the row's least key against the largest minimum it could meet (l >= 2): most rows stop here
+    if (mulLow(g64(ws, W_KEYMIN +% 8u64 *% ((i -% 1u64) & 255u64)), bg) < rowMin(ws, 2u64)) {
+      val ml = maxL(ws, i -% 1u64)
+      val top = if (ml < lcap) { ml +% 1u64 } else { lcap }
+      for (l in 1u64 until top) {
+        if (mulLow(dpKey(ws, i -% 1u64, l), bg) < rowMin(ws, l +% 1u64) && dpM(ws, i -% 1u64, l) < BF_REF) {
+          dpUpdate(ws, k, l +% 1u64, BF_REF | i, bg, i, cap)
+        }
       }
     }
   }
@@ -99,9 +133,13 @@ fun bruteUpdate(ws: &mut Bytes, n: U64, k: U64) {
 // The search over the string being analysed (n >= 1 units, its matches sorted): the optimal
 // sequence's guesses; its matches go to W_SEQ (H_NSEQ of them) when keep.
 fun dpSearch(ws: &mut Bytes, n: U64, keep: Bool): U64 {
-  for (k in 0u64 until n) { p16(ws, W_MAXL +% 2u64 *% (k & 255u64), 0u64) }
+  if (ws.len < WS_SIZE || n == 0u64 || n > MAXN) { return SF_ONE }
+  var longest = 0u64                 // the longest sequence kept in any row so far
   for (k in 0u64 until n) {
     if (k >= MAXN) { break }
+    val cap = longest +% 2u64        // this row's lengths are at most longest + 1
+    for (c in 0u64 until cap) { p64(ws, W_ROWMIN +% 8u64 *% (c & 511u64), PM_NONE) }
+    p16(ws, W_MAXL +% 2u64 *% k, 0u64)
     val a = g32(ws, W_BYJ +% 4u64 *% k)
     val b = g32(ws, W_BYJ +% 4u64 *% (k +% 1u64))
     for (t in a until b) {
@@ -113,13 +151,25 @@ fun dpSearch(ws: &mut Bytes, n: U64, keep: Bool): U64 {
       if (i > 0u64) {
         val ml = maxL(ws, i -% 1u64)
         for (l in 1u64 until ml +% 1u64) {
-          if (dpG(ws, i -% 1u64, l) != 0u64) { dpUpdate(ws, k, l +% 1u64, m, mg, i) }
+          val pm = rowMin(ws, l +% 1u64)
+          if (l < 257u64 && pm <= POW1E4[l]) { break }     // and so for every longer one
+          val key = dpKey(ws, i -% 1u64, l)
+          if (key != KEY_NONE && mulLow(key, mg) < pm) { dpUpdate(ws, k, l +% 1u64, m, mg, i, cap) }
         }
       } else {
-        dpUpdate(ws, k, 1u64, m, mg, 0u64)
+        dpUpdate(ws, k, 1u64, m, mg, 0u64, cap)
       }
     }
-    bruteUpdate(ws, n, k)
+    bruteUpdate(ws, k, cap)
+    // the row is final: its least key
+    val ml = maxL(ws, k)
+    var km = KEY_NONE
+    for (l in 1u64 until ml +% 1u64) {
+      val key = dpKey(ws, k, l)
+      if (key < km) { km = key }
+    }
+    p64(ws, W_KEYMIN +% 8u64 *% (k & 255u64), km)
+    if (ml > longest) { longest = ml }
   }
   // unwind: the best length at n - 1 (the first of the least), then back through the matches
   val last = n -% 1u64
@@ -127,7 +177,7 @@ fun dpSearch(ws: &mut Bytes, n: U64, keep: Bool): U64 {
   var bg = SF_INF
   val ml = maxL(ws, last)
   for (l in 1u64 until ml +% 1u64) {
-    val g = dpG(ws, last, l)
+    val g = rowG(ws, l)
     if (g != 0u64 && (bl == 0u64 || g < bg)) { bl = l; bg = g }
   }
   if (keep) {
@@ -161,18 +211,23 @@ fun dpSearch(ws: &mut Bytes, n: U64, keep: Bool): U64 {
 // omnimatch over the string being analysed (task t, n units), in zxcvbn's matcher order
 fun omnimatch(ws: &mut Bytes, d: &Bytes, n: U64, t: U64, ref: U64) {
   setHdr(ws, H_NM, 0u64)
+  countCases(ws, n)
+  labelString(ws, d, n)
   dictionaryPass(ws, d, n, 0u64)
   dictionaryPass(ws, d, n, 1u64)
   l33tPass(ws, d, n)
   spatialPass(ws, n)
   repeatPass(ws, n, t)
   sequencePass(ws, n)
-  regexPass(ws, n, ref)
-  datePass(ws, n, ref)
+  if (digitRuns(ws, n)) {            // both need digits
+    regexPass(ws, n, ref)
+    datePass(ws, n, ref)
+  }
 }
 
-// copies task t's string (and its lower case) to the analysis buffers; its length
+// copies task t's string (and its units' lower cases) to the analysis buffers; its length
 fun loadTask(ws: &mut Bytes, t: U64): U64 {
+  if (ws.len < WS_SIZE) { return 0u64 }
   val ta = W_TASK +% 16u64 *% (t & 0x3ffu64)
   val off = g16(ws, ta +% T_OFF)
   val n = g16(ws, ta +% T_LEN)
@@ -181,14 +236,13 @@ fun loadTask(ws: &mut Bytes, t: U64): U64 {
     p16(ws, W_S +% 2u64 *% q, g16(ws, W_PW +% 2u64 *% ((off +% q) & 255u64)))
     p16(ws, W_SU +% 2u64 *% q, g16(ws, W_LO +% 2u64 *% ((off +% q) & 255u64)))
   }
-  lowerString(ws, n, false)
-  lowerString(ws, n, true)
   n
 }
 
 // The string's (or the reversed string's) toLowerCase(), its first n units, from its units'
 // lower cases: U+0130 expands to i U+0307
 fun lowerString(ws: &mut Bytes, n: U64, reversed: Bool) {
+  if (ws.len < WS_SIZE) { return }
   val dst = if (reversed) { W_RL } else { W_SL }
   var o = 0u64
   for (x in 0u64 until n) {
@@ -229,7 +283,10 @@ fun analyse(ws: &mut Bytes, d: &Bytes, n: U64, ref: U64): U64 {
   for (x in 0u64 until nt) {
     if (x >= MAXT) { break }
     val t = nt -% 1u64 -% x
-    val len = loadTask(ws, t)
+    // a password without repeats is still loaded
+    val len = if (nt == 1u64) { n } else { loadTask(ws, t) }
+    lowerString(ws, len, false)
+    lowerString(ws, len, true)
     omnimatch(ws, d, len, t, ref)
     sortMatches(ws, len)
     g = if (len == 0u64) { SF_ONE } else { dpSearch(ws, len, t == 0u64) }

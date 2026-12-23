@@ -130,6 +130,19 @@ for (const g of GN) for (let c = 33; c <= 126; c++) {
 out += `\n// keyboard adjacency graphs (zxcvbn's adjacency_graphs)\n`;
 out += arr("ADJ", "U16", adj, 16);
 out += arr("ADJN", "U8", adjn, 32);
+// for keys a, b (33..126): the graphs (bit g) whose adjacency list of a holds b, shifted or not:
+// whether adjacent() finds a direction, as one load for all four graphs
+const adjg = [];
+for (let a = 0; a < 94; a++) for (let b = 33; b <= 126; b++) {
+  let m = 0;
+  for (let g = 0; g < 4; g++) for (let d = 0; d < 8; d++) {
+    const e = adj[(g * 94 + a) * 8 + d];
+    if (e && ((e & 255) === b || (g < 2 && e >> 8 === b))) m |= 1 << g;
+  }
+  adjg.push(m);
+}
+out += `\n// ADJG[(a - 33) * 94 + b - 33]: bit g set when key b is a neighbour of key a on graph g\n`;
+out += arr("ADJG", "U8", adjg, 47);
 
 // EFF lists: the words' letters concatenated, and offsets (n + 1 of them)
 const eff = (file) => readFileSync(join(root, "data", file), "latin1").trim().split("\n").map((l) => l.split("\t")[1].trim());

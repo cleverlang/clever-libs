@@ -85,17 +85,18 @@ fun sfDiv(a: U64, b: U64): U64 {
   val eb = b >> 52
   val ma = (a & SF_FRAC) | SF_HIDDEN
   val mb = (b & SF_FRAC) | SF_HIDDEN
-  // q = floor(ma 2^s / mb) in [2^55, 2^56): s = 55 when ma >= mb, else 56
+  // q = floor(ma 2^s / mb) in [2^55, 2^56): s = 55 when ma >= mb, else 56. The leading bit is a
+  // subtraction, then five digits of 11 bits: r < mb < 2^53, so r 2^11 fits.
   var r = ma
-  var q = 0u64
   var e = ea + 1023u64
-  if (r >= mb) { r = r - mb; q = 1u64 } else { e = e - 1u64 }
-  val steps = if (q == 1u64) { 55u64 } else { 56u64 }
-  for (t in 0u64 until 56u64) {
-    if (t >= steps) { break }
-    r = r << 1                      // r < mb < 2^53
-    q = q << 1
-    if (r >= mb) { r = r -% mb; q = q | 1u64 }
+  if (r < mb) { r = r << 1; e = e - 1u64 }
+  r = r -% mb
+  var q = 1u64
+  for (t in 0u64 until 5u64) {
+    val x = r << 11
+    val dg = x / mb
+    r = x -% dg *% mb
+    q = (q << 11) | dg
   }
   if (r != 0u64) { q = q | 1u64 }
   if (e <= eb) { return SF_ZERO }

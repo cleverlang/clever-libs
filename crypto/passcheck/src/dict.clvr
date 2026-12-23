@@ -30,21 +30,19 @@ fun dictOk(d: &Bytes): Bool {
 inline fun nodeW(d: &Bytes, v: U64): U64 = g32(d, DICT_HDR +% 4u64 *% (v & 0x3ffffu64))
 inline fun nodeRank(d: &Bytes, rOff: U64, v: U64): U64 = g16(d, rOff +% 2u64 *% (v & 0x3ffffu64))
 
-// the child of node v along label lab (1..63), or 0
-fun child(d: &Bytes, v: U64, lab: U64): U64 {
-  if (v == 0u64) { return g32(d, 256u64 +% 4u64 *% (lab & 63u64)) & 0x3ffffu64 }
-  val lo = nodeW(d, v) & 0x3ffffu64
-  var hi = nodeW(d, v +% 1u64) & 0x3ffffu64
-  if (hi > lo +% 64u64) { hi = lo +% 64u64 }
-  var r = 0u64
-  for (c in lo until hi) {
-    val l = (nodeW(d, c) >> 18) & 63u64
-    if (l >= lab) {
-      if (l == lab) { r = c }
-      break
-    }
+// The child along label lab (1..63) among the siblings [lo, hi) (in label order), or 0. lo and
+// hi are the first children of a node and of the next one: one 64-bit load.
+inline fun child(d: &Bytes, lo: U64, hi0: U64, lab: U64): U64 {
+  if (hi0 <= lo) { return 0u64 }
+  var n = if (hi0 -% lo > 64u64) { 64u64 } else { hi0 -% lo }
+  var c = lo
+  for (it in 0u64 until 7u64) {
+    if (n <= 1u64) { break }
+    val half = n >> 1
+    if (((nodeW(d, c +% half) >> 18) & 63u64) <= lab) { c = c +% half }
+    n = n -% half
   }
-  r
+  if (((nodeW(d, c) >> 18) & 63u64) == lab) { c } else { 0u64 }
 }
 
 // The unit of the string being analysed at q as matched against the lists: its lower case,
@@ -84,37 +82,196 @@ fun l33tDiffers(ws: &Bytes, n: U64, i: U64, j: U64, lo: U64, hi: U64): Bool {
 }
 
 // Records a dictionary match found at [p, q] of the (possibly reversed) string: in mode 1 the
-// coordinates map back; in mode 2 only tokens of two or more units that use a substitution.
+// coordinates map back.
 fun emitDict(ws: &mut Bytes, n: U64, p: U64, q: U64, dict: U64, rank: U64, mode: U64, sub: U64, lo: U64, hi: U64) {
   if (mode == 1u64) {
     val i = n -% 1u64 -% q
     val j = n -% 1u64 -% p
     addMatch(ws, i, j, K_DICT, dict, F_REV, rank, 0u64, dictGuesses(ws, n, i, j, rank, true, false, 0u64, 0u64))
   } else if (mode == 2u64) {
-    if (q > p && l33tDiffers(ws, n, p, q, lo, hi)) {
-      addMatch(ws, p, q, K_DICT, dict, F_L33T, rank, sub, dictGuesses(ws, n, p, q, rank, false, true, lo, hi))
-    }
+    addMatch(ws, p, q, K_DICT, dict, F_L33T, rank, sub, dictGuesses(ws, n, p, q, rank, false, true, lo, hi))
   } else {
     addMatch(ws, p, q, K_DICT, dict, 0u64, rank, 0u64, dictGuesses(ws, n, p, q, rank, false, false, 0u64, 0u64))
   }
 }
 
-// One pass of the six lists over the string being analysed (n units) in the given mode.
-fun trieMatch(ws: &mut Bytes, d: &Bytes, n: U64, mode: U64, sub: U64, lo: U64, hi: U64) {
+// The trie labels of the string being analysed (n units) as each mode reads it, and its
+// substitute chars, once per string; the l33t pass then relabels only those (l33tLabels).
+fun labelString(ws: &mut Bytes, d: &Bytes, n: U64) {
+  if (ws.len < WS_SIZE || n > MAXN || d.len < DICT_HDR) { return }
+  var dot = 0u64
+  for (q in 0u64 until n) {
+    val c = sl(ws, q)
+    val r = sr(ws, q)
+    p8(ws, W_LAB +% (q & 255u64), if (c < 128u64) { g8(d, 128u64 +% c) } else { 0u64 })
+    p8(ws, W_LAB +% MAXN +% (q & 255u64), if (r < 128u64) { g8(d, 128u64 +% r) } else { 0u64 })
+    p8(ws, W_LK +% (q & 255u64), l33tIndex(c))
+    if (su(ws, q) == DOTTED_I) { dot = 1u64 }
+  }
+  setHdr(ws, H_DOT, dot)
+}
+
+fun l33tLabels(ws: &mut Bytes, d: &Bytes, n: U64, lo: U64, hi: U64) {
+  if (ws.len < WS_SIZE || n > MAXN || d.len < DICT_HDR) { return }
+  for (q in 0u64 until n) {
+    val k = g8(ws, W_LK +% (q & 255u64))
+    val letter = if (k < 20u64) { subGet(lo, hi, k) } else { 0u64 }
+    // bit 7 marks a substituted unit (labels are below 64)
+    p8(ws, W_LAB +% 2u64 *% MAXN +% (q & 255u64),
+      if (letter != 0u64 && letter <= 12u64) { (g8(d, 128u64 +% LETTER[letter].toU64()) & 63u64) | 128u64 } else { g8(ws, W_LAB +% (q & 255u64)) })
+  }
+}
+
+// One pass of the six lists over the string being analysed (n units), as it is (mode 0) or
+// reversed (mode 1).
+fun trieMatch(ws: &mut Bytes, d: &Bytes, n: U64, mode: U64) {
+  if (ws.len < WS_SIZE || n > MAXN || d.len < DICT_HDR) { return }
   val rOff = g32(d, 16u64)
+  val base = W_LAB +% MAXN *% (mode & 1u64)
   for (p in 0u64 until n) {
-    var v = 0u64
-    for (q in p until n) {
-      if (q >= p +% 32u64) { break }
-      val c = dictUnit(ws, n, q, mode, lo, hi)
-      val lab = if (c < 128u64) { g8(d, 128u64 +% c) } else { 0u64 }
-      if (lab == 0u64) { break }
-      v = child(d, v, lab)
+    val end = if (n -% p > 32u64) { p +% 32u64 } else { n }
+    var v = rootChild(d, g8(ws, base +% (p & 255u64)))
+    var q = p
+    for (it in 0u64 until 32u64) {
       if (v == 0u64) { break }
-      val dict = (nodeW(d, v) >> 24) & 7u64
-      if (dict != 0u64) { emitDict(ws, n, p, q, dict, nodeRank(d, rOff, v), mode, sub, lo, hi) }
+      val w = g64(d, DICT_HDR +% 4u64 *% v)          // node v and the next one
+      val dict = (w >> 24) & 7u64
+      if (dict != 0u64) { emitDict(ws, n, p, q, dict, nodeRank(d, rOff, v), mode, 0u64, 0u64, 0u64) }
+      q = q +% 1u64
+      if (q >= end) { break }
+      v = childOf(d, w, g8(ws, base +% (q & 255u64)))
+    }
+    if (mode == 0u64) { p16(ws, W_REACH +% 2u64 *% (p & 255u64), q) }
+  }
+}
+
+// the child of the root, or of the node whose word and next word are w, along a label (0: none)
+inline fun rootChild(d: &Bytes, lab: U64): U64 =
+  if (lab == 0u64) { 0u64 } else { g32(d, 256u64 +% 4u64 *% (lab & 63u64)) & 0x3ffffu64 }
+inline fun childOf(d: &Bytes, w: U64, lab: U64): U64 =
+  if (lab == 0u64) { 0u64 } else { child(d, w & 0x3ffffu64, (w >> 32) & 0x3ffffu64, lab) }
+
+// l33t_match's walk from the starts l33tStarts found, under one table (l33tLabels): a match
+// needs a substituted unit (or, with a U+0130 about, l33tDiffers' full comparison).
+fun trieMatchL33t(ws: &mut Bytes, d: &Bytes, n: U64, starts: U64, sub: U64, lo: U64, hi: U64) {
+  if (ws.len < WS_SIZE || n > MAXN || d.len < DICT_HDR) { return }
+  val rOff = g32(d, 16u64)
+  val base = W_LAB +% 2u64 *% MAXN
+  val dots = hdr(ws, H_DOT) != 0u64
+  for (x in 0u64 until starts) {
+    val p = g16(ws, W_START +% 2u64 *% (x & 255u64))
+    val end = if (n -% p > 32u64) { p +% 32u64 } else { n }
+    var marks = g8(ws, base +% (p & 255u64))         // bit 7: a substituted unit so far
+    var v = rootChild(d, marks & 63u64)
+    var q = p
+    for (it in 0u64 until 32u64) {
+      if (v == 0u64) { break }
+      val w = g64(d, DICT_HDR +% 4u64 *% v)
+      val dict = (w >> 24) & 7u64
+      if (dict != 0u64 && q > p) {
+        if (if (dots) { l33tDiffers(ws, n, p, q, lo, hi) } else { marks >= 128u64 }) {
+          emitDict(ws, n, p, q, dict, nodeRank(d, rOff, v), 2u64, sub, lo, hi)
+        }
+      }
+      q = q +% 1u64
+      if (q >= end) { break }
+      val lab = g8(ws, base +% (q & 255u64))
+      marks = marks | lab
+      v = childOf(d, w, lab & 63u64)
     }
   }
+}
+
+// The letters (L33T_TABLE's, at most two) substitute char k stands for: a | b << 4 (0: none)
+const CH_LETTERS: Array<U8, 20> = [1, 1, 2, 3, 3, 3, 3, 4, 5, 5, 0x76, 6, 0x76, 0xa7, 8, 9, 9, 10, 11, 12]
+
+const F_SUBST: U64 = 0x40000u64      // a frontier entry: a unit was read as its letter
+const FRONT_MAX: U64 = 64u64
+
+inline fun frontPush(ws: &mut Bytes, side: U64, cnt: U64, x: U64): U64 {
+  if (cnt < FRONT_MAX) { p32(ws, W_FRONT +% 256u64 *% (side & 1u64) +% 4u64 *% (cnt & 63u64), x) }
+  cnt +% 1u64
+}
+
+// Could any substitution table give a match from start p? The walk of all of them at once: each
+// substitute char is read as itself or as any of its letters (a table picks one of these, so
+// every table's walk is inside this one). True when the frontier overflows.
+fun l33tMayStart(ws: &mut Bytes, d: &Bytes, n: U64, p: U64): Bool {
+  if (ws.len < WS_SIZE || n > MAXN || d.len < DICT_HDR || p >= n) { return true }
+  val end = if (n -% p > 32u64) { p +% 32u64 } else { n }
+  var side = 0u64
+  var cnt = 0u64
+  for (q in p until end) {
+    val k = g8(ws, W_LK +% (q & 255u64))
+    val lets = if (k < 20u64) { CH_LETTERS[k].toU64() } else { 0u64 }
+    val l0 = g8(ws, W_LAB +% (q & 255u64)) & 63u64
+    val la = if (lets == 0u64) { 0u64 } else { g8(d, 128u64 +% letterOf(lets & 15u64)) & 63u64 }
+    val lb = if (lets < 16u64) { 0u64 } else { g8(d, 128u64 +% letterOf(lets >> 4)) & 63u64 }
+    var out = 0u64
+    if (q == p) {
+      val v0 = rootChild(d, l0)
+      val va = rootChild(d, la)
+      val vb = rootChild(d, lb)
+      if (v0 != 0u64) { out = frontPush(ws, 1u64, out, v0) }
+      if (va != 0u64) { out = frontPush(ws, 1u64, out, va | F_SUBST) }
+      if (vb != 0u64) { out = frontPush(ws, 1u64, out, vb | F_SUBST) }
+      side = 1u64
+    } else {
+      val to = side ^ 1u64
+      for (x in 0u64 until cnt) {
+        if (x >= FRONT_MAX) { break }
+        val e = g32(ws, W_FRONT +% 256u64 *% side +% 4u64 *% x)
+        val w = g64(d, DICT_HDR +% 4u64 *% (e & 0x3ffffu64))
+        val f = e & F_SUBST
+        val v0 = childOf(d, w, l0)
+        val va = childOf(d, w, la)
+        val vb = childOf(d, w, lb)
+        if (v0 != 0u64) {
+          if (f != 0u64 && isWord(d, v0)) { return true }
+          out = frontPush(ws, to, out, v0 | f)
+        }
+        if (va != 0u64) {
+          if (isWord(d, va)) { return true }
+          out = frontPush(ws, to, out, va | F_SUBST)
+        }
+        if (vb != 0u64) {
+          if (isWord(d, vb)) { return true }
+          out = frontPush(ws, to, out, vb | F_SUBST)
+        }
+      }
+      side = to
+    }
+    if (out == 0u64) { return false }
+    if (out > FRONT_MAX) { return true }
+    cnt = out
+  }
+  false
+}
+inline fun isWord(d: &Bytes, v: U64): Bool = ((nodeW(d, v) >> 24) & 7u64) != 0u64
+inline fun letterOf(l: U64): U64 = if (l <= 12u64) { LETTER[l].toU64() } else { 0u64 }
+
+// The starts (W_START; their number) from which some table may match. Without a substitute char
+// before mode 0's walk from p ends (W_REACH), every table's walk is that one. With a U+0130 in
+// the string: all of them.
+fun l33tStarts(ws: &mut Bytes, d: &Bytes, n: U64): U64 {
+  if (ws.len < WS_SIZE || n > MAXN) { return 0u64 }
+  val dots = hdr(ws, H_DOT) != 0u64
+  var cnt = 0u64
+  var next = 0u64                    // the first substitute char at or after p
+  for (p in 0u64 until n) {
+    if (next < p) { next = p }
+    for (it in 0u64 until MAXN) {
+      if (next >= n || g8(ws, W_LK +% (next & 255u64)) < 20u64) { break }
+      next = next +% 1u64
+    }
+    if (dots || (next < n && next <= g16(ws, W_REACH +% 2u64 *% (p & 255u64)))) {
+      if (dots || l33tMayStart(ws, d, n, p)) {
+        p16(ws, W_START +% 2u64 *% (cnt & 255u64), p)
+        cnt = cnt +% 1u64
+      }
+    }
+  }
+  cnt
 }
 
 // user_inputs: zxcvbn's ranked dictionary of the (lower-cased) inputs, rank = position + 1, a
@@ -151,7 +308,10 @@ fun userMatch(ws: &mut Bytes, n: U64, mode: U64, sub: U64, lo: U64, hi: U64) {
           if (t >= MAXN) { break }
           if (dictUnit(ws, n, p +% t, mode, lo, hi) != g16(ws, W_USERU +% 2u64 *% ((st +% t) & 0xffffu64))) { eq = false; break }
         }
-        if (eq) { emitDict(ws, n, p, p +% len -% 1u64, DICT_USER, w +% 1u64, mode, sub, lo, hi) }
+        // in mode 2 only tokens of two or more units that use a substitution
+        if (eq && (mode != 2u64 || (len > 1u64 && l33tDiffers(ws, n, p, p +% len -% 1u64, lo, hi)))) {
+          emitDict(ws, n, p, p +% len -% 1u64, DICT_USER, w +% 1u64, mode, sub, lo, hi)
+        }
       }
     }
   }
@@ -160,7 +320,7 @@ fun userMatch(ws: &mut Bytes, n: U64, mode: U64, sub: U64, lo: U64, hi: U64) {
 // dictionary_match (mode 0) or reverse_dictionary_match (mode 1): the six lists, then the
 // user inputs
 fun dictionaryPass(ws: &mut Bytes, d: &Bytes, n: U64, mode: U64) {
-  trieMatch(ws, d, n, mode, 0u64, 0u64, 0u64)
+  trieMatch(ws, d, n, mode)
   userMatch(ws, n, mode, 0u64, 0u64, 0u64)
 }
 
@@ -170,3 +330,25 @@ fun dictionaryPass(ws: &mut Bytes, d: &Bytes, n: U64, mode: U64) {
 law reverse_coords(n: U64, p: U64, q: U64): !(p <= q && q < n && n <= MAXN) ||
     (n -% 1u64 -% q <= n -% 1u64 -% p && n -% 1u64 -% p < n)
   proof by bv
+
+// CH_LETTERS is L33T_TABLE read by char: each of the table's 23 pairs is there, and no other
+fun chLettersOk(): Bool {
+  var ok = true
+  var l = 1u64                       // the letter whose run holds entry t
+  for (t in 0u64 until 23u64) {
+    for (it in 0u64 until 2u64) { if (l < 12u64) { if (t >= TAB_AT[l + 1u64].toU64()) { l = l + 1u64 } } }
+    val k = TAB_CH[t].toU64()
+    if (k >= 20u64) { ok = false } else {
+      val c = CH_LETTERS[k].toU64()
+      if ((c & 15u64) != l && (c >> 4) != l) { ok = false }
+    }
+  }
+  var pairs = 0u64
+  for (k in 0u64 until 20u64) {
+    val c = CH_LETTERS[k].toU64()
+    if ((c & 15u64) != 0u64) { pairs = pairs +% 1u64 }
+    if ((c >> 4) != 0u64) { pairs = pairs +% 1u64 }
+  }
+  ok && pairs == 23u64
+}
+law ch_letters(): chLettersOk()
