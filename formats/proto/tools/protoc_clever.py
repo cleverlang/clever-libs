@@ -426,6 +426,22 @@ def dec_arms(m, names, messages):
     return out
 
 
+def flat_entry(f):
+    """The word of field `f` in its message's table (src/wire.clvr, F_*), or None: the singular
+    varint, string and bytes fields without presence whose tag is one byte. They differ only in
+    where the value goes and how it is converted, so they share two arms instead of a jump each
+    (which optional fields are there is what a branch predictor cannot know)."""
+    if f.repeated or f.oneof or f.has is not None or f.num > 15 or f.off > 0xFFFF:
+        return None
+    if f.kind == "var":
+        return f.off | 1 << 16 | {"raw": 0, "uint32": 1 << 19, "int32": 1 << 19, "sint64": 1 << 20,
+                                  "sint32": 1 << 19 | 1 << 20, "bool": 1 << 21}[f.conv]
+    if f.kind == "len":
+        return f.off | 1 << 17 | (1 << 18 if f.conv == "string" else 0)
+    return None
+
+
+FLAT = 4                # a message of fewer such fields than FLAT has an arm for each
 WIDE, GROUP = 24, 14    # a message of more arms than WIDE has its scalar arms in functions of GROUP
 
 
@@ -449,6 +465,14 @@ def gen_dec(m, names, messages):
         p(f"{indent}}}")
 
     arms = dec_arms(m, names, messages)
+    flat = {f.num << 3 | WT[f.kind]: flat_entry(f) for f in m.fields if flat_entry(f) is not None}
+    if len(flat) < FLAT or len(arms) > WIDE:
+        flat = {}
+    if flat:
+        arms = [x for x in arms if x[0] not in flat]
+        p(f"const FLAT_{M}: Array<U32, 128> = [")
+        for i in range(0, 128, 8):
+            p("  " + ", ".join(str(flat.get(t, 0)) for t in range(i, i + 8)) + ("," if i < 120 else "]"))
     skip = ["if (!tagOk(tag)) { return err(E_TAG, p) }",
             "if ((tag & 5u64) != 0u64) {",
             "  np = skipField(b, vp, end, tag, depth)",
@@ -507,7 +531,20 @@ def gen_dec(m, names, messages):
     p("        np = e + x")
     p("      } else { np = e }")
     p("    }")
-    when(arms, "    ", skip)
+    if flat:
+        p(f"    val f = if (tag < 128u64) {{ FLAT_{M}[tag].toU64() }} else {{ 0u64 }}")
+        p("    val s = f & 0xFFFFu64")
+        p(f"    if (s >= {m.words}u64) {{ return err(E_RECORD, p) }}")
+        p("    if ((f & F_VAR) != 0u64) {")
+        p("      a[rec + s] = flatVal(n, f)")
+        p("    } else if ((f & F_LEN) != 0u64) {")
+        p("      if ((f & F_UTF8) != 0u64 && !strOk(b, q, n)) { return err(E_UTF8, p) }")
+        p("      a[rec + s] = q | (n << 32)")
+        p("    } else {")
+        when(arms, "      ", skip)
+        p("    }")
+    else:
+        when(arms, "    ", skip)
     p("    if (np <= p) { return err(E_VARINT, p) }")
     p("    if (np > end) { return err(E_TRUNCATED, p) }")
     p("    p = np")
@@ -545,13 +582,43 @@ def gen_enc(m, names, messages):
     M = names[m.full]
     L = []
     p = L.append
+    order = sorted(m.fields, key=lambda f: -f.num)
+    opt = lambda f: f.kind == "var" and not f.repeated and not f.oneof and f.has is None
+    # `var`s that are left out when 0 are written or not without a branch (src/wire.clvr)
+    put = lambda f: f"  o = putOptVar(dst, o, {tag_const(f.num, 0)}, {conv_enc(f, f'a[{rec(f)}]')})"
+    runs = {}
+    if len(m.fields) > WIDE:
+        # runs of them in functions of their own, as in gen_dec (one alone has an `if`: Clever
+        # would inline a function that small, and the fact engine would not finish)
+        k = 0
+        while k < len(order):
+            e = k
+            while e < len(order) and e - k < GROUP and opt(order[e]):
+                e += 1
+            if e - k > 1:
+                runs[k] = e
+                p(f"fun enc_{M}_{len(runs) - 1}(dst: &mut Bytes, a: &Slice<U64>, rec: U64, o0: U64): U64 {{")
+                p(f"  if (a.len > MAX_LEN || a.len < {m.words}u64 || rec > a.len - {m.words}u64) {{ return err(E_RECORD, 0u64) }}")
+                p("  var o = o0")
+                for f in order[k:e]:
+                    p(f"  // {f.name} = {f.num}")
+                    p(put(f))
+                p("  o")
+                p("}")
+            k = max(e, k + 1)
     p(f"fun enc_{M}(dst: &mut Bytes, b: &Bytes, a: &Slice<U64>, rec: U64, o0: U64, depth: U64): U64")
     if recursive(m.full, messages):
         p("  decreases (depth)")
     p("{")
     p(f"  if (a.len > MAX_LEN || a.len < {m.words}u64 || rec > a.len - {m.words}u64) {{ return err(E_RECORD, 0u64) }}")
     p("  var o = o0")
-    for f in sorted(m.fields, key=lambda f: -f.num):
+    done = 0
+    for k, f in enumerate(order):
+        if k in runs:
+            p(f"  o = enc_{M}_{list(runs).index(k)}(dst, a, rec, o)")
+            done = runs[k]
+        if k < done:
+            continue
         w = f"a[{rec(f)}]"
         p(f"  // {f.name} = {f.num}")
         if f.repeated:
@@ -592,6 +659,9 @@ def gen_enc(m, names, messages):
                 cond = f"({w} & 0xFFFF_FFFFu64) != 0u64"
             else:
                 cond = f"{w} != 0u64"
+            if opt(f) and len(m.fields) <= WIDE:
+                p(put(f))
+                continue
             p(f"  if ({cond}) {{")
             L.extend(enc_one(f, names, w, "    "))
             p("  }")
