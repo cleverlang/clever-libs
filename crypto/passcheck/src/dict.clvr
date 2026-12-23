@@ -254,19 +254,21 @@ fun l33tMayStart(ws: &mut Bytes, d: &Bytes, n: U64, p: U64, next: U64): Bool {
         val w = nodeW(d, v)
         val f = e & F_SUBST
         val v0 = childOf(d, v, w, l0)
-        val va = childOf(d, v, w, la)
-        val vb = childOf(d, v, w, lb)
         if (v0 != 0u64) {
           if (f != 0u64 && isWord(d, v0)) { return true }
           out = frontPush(ws, to, out, v0 | f)
         }
-        if (va != 0u64) {
-          if (isWord(d, va)) { return true }
-          out = frontPush(ws, to, out, va | F_SUBST)
-        }
-        if (vb != 0u64) {
-          if (isWord(d, vb)) { return true }
-          out = frontPush(ws, to, out, vb | F_SUBST)
+        if (lets != 0u64) {
+          val va = childOf(d, v, w, la)
+          val vb = childOf(d, v, w, lb)
+          if (va != 0u64) {
+            if (isWord(d, va)) { return true }
+            out = frontPush(ws, to, out, va | F_SUBST)
+          }
+          if (vb != 0u64) {
+            if (isWord(d, vb)) { return true }
+            out = frontPush(ws, to, out, vb | F_SUBST)
+          }
         }
       }
       side = to

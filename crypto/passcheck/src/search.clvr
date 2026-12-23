@@ -143,6 +143,8 @@ fun dpSearch(ws: &mut Bytes, n: U64, keep: Bool): U64 {
     val cap = longest +% 2u64        // this row's lengths are at most longest + 1
     for (c in 0u64 until cap) { p64(ws, W_ROWMIN +% 8u64 *% (c & 511u64), PM_NONE) }
     p16(ws, W_MAXL +% 2u64 *% k, 0u64)
+    var lastI = MAXN                 // the start of the last match tried, and its guesses
+    var lastG = 0u64
     val a = g32(ws, W_BYJ +% 4u64 *% k)
     val b = g32(ws, W_BYJ +% 4u64 *% (k +% 1u64))
     for (t in a until b) {
@@ -151,7 +153,12 @@ fun dpSearch(ws: &mut Bytes, n: U64, keep: Bool): U64 {
       val at = mAt(m)
       val i = g16(ws, at +% M_I)
       val mg = g64(ws, at +% M_G)
-      if (i > 0u64) {
+      // The matches of one start follow each other. One no better than a tried one of the same
+      // start loses to it at every length (rounding is monotone): nothing to compute.
+      val worse = i == lastI && mg >= lastG
+      if (!worse) { lastI = i; lastG = mg }
+      if (worse) {
+      } else if (i > 0u64) {
         val ml = maxL(ws, i -% 1u64)
         for (l in 1u64 until ml +% 1u64) {
           val pm = rowMin(ws, l +% 1u64)
