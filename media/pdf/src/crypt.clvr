@@ -168,7 +168,7 @@ fun setupCrypt(d: &mut Buf<U8>, ot: &Buf<U64>, dt: &mut Buf<U64>, k: U64, pw: &B
   if (e0 == NONE || valKind(d, e0, e1) == K_KW) { return 0u64 }
   dset(dt, k, D_ENCNUM, refNum(d, e0, e1))
   val (es, ee) = resolve(d, ot, dt, k, e0, e1)
-  if (es == NONE || valKind(d, es, ee) != K_DOPEN) { return ERR_PDF_ENCRYPT }
+  if (es == NONE || !isDict(d, es, ee)) { return ERR_PDF_ENCRYPT }
   val (fs, fe) = dictGet(d, es, ee, b"Filter")
   if (!valIsName(d, fs, fe, b"Standard")) { return ERR_PDF_ENCRYPT }
   val (vs0, ve0) = dictGet(d, es, ee, b"V")
@@ -314,7 +314,7 @@ fun decryptObject(d: &mut Buf<U8>, ot: &mut Buf<U64>, dt: &Buf<U64>, k: U64, g: 
   val vs = og(ot, g, O_A)
   val ve = og(ot, g, O_B)
   val gen = og(ot, g, O_GEN)
-  val isDict = valKind(d, vs, ve) == K_DOPEN
+  val isDict = isDict(d, vs, ve)
   var xref = false
   var meta = false
   var cryptF = false

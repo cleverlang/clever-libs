@@ -37,16 +37,16 @@ fun initTables(ot: &mut Buf<U64>, dt: &mut Buf<U64>) {
 fun rootOf(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64): U64 {
   val (rs, re) = dictGet(d, dg(dt, k, D_TRS), dg(dt, k, D_TRE), b"Root")
   val g = refTarget(d, ot, dt, k, rs, re)
-  if (g == NONE || valKind(d, og(ot, g, O_A), og(ot, g, O_B)) != K_DOPEN) { NONE } else { g }
+  if (g == NONE || !isDict(d, og(ot, g, O_A), og(ot, g, O_B))) { NONE } else { g }
 }
 
 // is g (a global id, or NONE) a usable catalog: a dictionary whose /Pages refers to a
 // dictionary (pdf.js's test of a trailer's /Root; collectPages needs exactly this)
 fun catalogOk(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, g: U64): Bool {
-  if (g == NONE || ostate(ot, g) != S_OK || valKind(d, og(ot, g, O_A), og(ot, g, O_B)) != K_DOPEN) { return false }
+  if (g == NONE || ostate(ot, g) != S_OK || !isDict(d, og(ot, g, O_A), og(ot, g, O_B))) { return false }
   val (ps, pe) = dictGet(d, og(ot, g, O_A), og(ot, g, O_B), b"Pages")
   val p = refTarget(d, ot, dt, og(ot, g, O_DOC), ps, pe)
-  p != NONE && valKind(d, og(ot, p, O_A), og(ot, p, O_B)) == K_DOPEN
+  p != NONE && isDict(d, og(ot, p, O_A), og(ot, p, O_B))
 }
 
 // document k's trailer with /Root replaced by `n 0 R` (the other entries kept: /Info, /ID,
@@ -55,7 +55,7 @@ fun retargetRoot(d: &mut Buf<U8>, dt: &mut Buf<U64>, k: U64, n: U64) {
   val os = dg(dt, k, D_TRS)
   val oe = dg(dt, k, D_TRE)
   var old = Bytes()
-  if (os != NONE && valKind(d, os, oe) == K_DOPEN && oe >= os +% 2u64) { pushRange(old, d, os +% 2u64, oe) }
+  if (os != NONE && isDict(d, os, oe) && oe >= os +% 2u64) { pushRange(old, d, os +% 2u64, oe) }
   else { old.append(b">>") }
   val ts = d.len
   d.append(b"<</Root ")
@@ -243,7 +243,7 @@ fun collectPages(d: &Bytes, ot: &Buf<U64>, dt: &Buf<U64>, k: U64, pages: &mut Bu
     else {
       bset(stack, top +% 1u64, e)
       val kid = refTarget(d, ot, dt, og(ot, node, O_DOC), s, e)
-      if (kid != NONE && getB(seen, kid) == 0u64 && valKind(d, og(ot, kid, O_A), og(ot, kid, O_B)) == K_DOPEN) {
+      if (kid != NONE && getB(seen, kid) == 0u64 && isDict(d, og(ot, kid, O_A), og(ot, kid, O_B))) {
         putB(seen, kid, 1u8)
         for (j in 0u64 until 8u64) { inh[j] = bg(stack, top +% 3u64 +% j) }
         dictGetMany(d, og(ot, kid, O_A), og(ot, kid, O_B), b"/Resources/MediaBox/CropBox/Rotate/Type/Kids", nk)
