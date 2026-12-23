@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export clever_http_is_error
@@ -122,6 +126,9 @@ uint64_t clever_hpack_table_size(const uint8_t *ctx, uint64_t ctx_len);
  */
 uint64_t clever_hpack_table_count(const uint8_t *ctx, uint64_t ctx_len);
 
+#ifdef __cplusplus
+}
+#endif
 
 /* ---- clever-http: the layouts (src/abi.h, appended by tools/dist.sh) -----------------------
  * docs/DESIGN.md §1 describes every export; README.md has examples. */

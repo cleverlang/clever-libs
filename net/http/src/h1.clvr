@@ -266,7 +266,7 @@ fun connection(buf: &Bytes, v: U64, e: U64, sem: &mut Array<U64, 16>) {
 // Host: uri-host [":" port] characters only (RFC 9112 §3.2, RFC 3986 §3.2.2); possibly empty
 fun hostOk(buf: &Bytes, v: U64, e: U64): Bool {
   if (e > buf.len || v > e) { return false }
-  scanHost(buf, v) >= e
+  scanHostSlow(buf, v) >= e
 }
 
 // a Host line's meaning: the value checked, the first line's index kept, the lines counted
@@ -281,10 +281,8 @@ inline fun hostMeaning(buf: &Bytes, v: U64, e: U64, index: U64, sem: &mut Array<
 // the name lengths of the fields with a meaning (4, 6, 7, 10, 14, 17) as bits of a word
 const SPECIAL_LENGTHS: U64 = 0x2_44D0u64
 
-fun fieldMeaning(buf: &Bytes, i: U64, n: U64, v: U64, e: U64, index: U64,
+fun fieldMeaningSlow(buf: &Bytes, i: U64, n: U64, v: U64, e: U64, index: U64,
   sem: &mut Array<U64, 16>): U64 {
-  // most names have another length: one test
-  if (n >= 64 || ((SPECIAL_LENGTHS >> n) & 1u64) == 0) { return 0 }
   val k = special(buf, i, n)
   if (k == K_NONE) { return 0 }
   if (k == K_CONTENT_LENGTH) { return contentLength(buf, v, e, sem) }
@@ -302,6 +300,44 @@ fun fieldMeaning(buf: &Bytes, i: U64, n: U64, v: U64, e: U64, index: U64,
   0
 }
 
+// Fast-path inline check for special field names using the already-loaded first 8 bytes `w0`
+// of the line. Non-special headers (including Date, ETag, Vary, Accept, Server, Cookie,
+// Referer, User-Agent, Keep-Alive, Set-Cookie, Accept-Charset) are rejected by their length
+// or folded first byte in registers with zero extra loads.
+inline fun fieldMeaningFast(buf: &Bytes, i: U64, n: U64, w0: U64, v: U64, e: U64, index: U64,
+  sem: &mut Array<U64, 16>): U64 {
+  if (n >= 64 || ((SPECIAL_LENGTHS >> n) & 1u64) == 0) { return 0 }
+  val c0 = (w0 & 0xFFu64) | 0x20u64
+  if (n == 10) {
+    if (c0 != 99u64) { return 0 }
+    if ((w0 | FOLD64) == N_CONNECTI && (ld64(buf, i +% 2u64) | FOLD64) == N_NNECTION) {
+      val vl = e -% v
+      if (vl == 10 && (ld64(buf, v) | FOLD64) == N_KEEP_ALI && (ld64(buf, v +% 2u64) | FOLD64) == N_EP_ALIVE) {
+        sem[S_FLAGS] = sem[S_FLAGS] | FL_CONN_KEEP_ALIVE
+        return 0
+      }
+      if (vl == 5 && (ld32(buf, v) | FOLD32) == N_CLOS && (at(buf, v +% 4u64) | 0x20u8) == 101u8) {
+        sem[S_FLAGS] = sem[S_FLAGS] | FL_CONN_CLOSE
+        return 0
+      }
+      connection(buf, v, e, sem)
+    }
+    return 0
+  }
+  if (n == 14) {
+    if (c0 != 99u64) { return 0 }
+    if ((w0 | FOLD64) == N_CONTENT_ && (ld64(buf, i +% 6u64) | FOLD64) == N_T_LENGTH) {
+      return contentLength(buf, v, e, sem)
+    }
+    return 0
+  }
+  if ((n == 4 && c0 == 104u64) || (n == 17 && c0 == 116u64)
+      || (n == 6 && c0 == 101u64) || (n == 7 && c0 == 117u64)) {
+    return fieldMeaningSlow(buf, i, n, v, e, index, sem)
+  }
+  0
+}
+
 // ---- field lines -------------------------------------------------------------------------
 
 inline fun putField(h: &mut Array<U32, 4>, n0: U64, n1: U64, v0: U64, v1: U64) {
@@ -311,84 +347,248 @@ inline fun putField(h: &mut Array<U32, 4>, n0: U64, n1: U64, v0: U64, v1: U64) {
   h[3] = v1.truncU32()
 }
 
+// Cold handler when a line starts with a non-tchar byte (empty line without fast CRLF16,
+// INCOMPLETE, obs-fold, bare CR/LF, or bad header name).
+fun lineStartErr(buf: &Bytes, p: U64): U64 {
+  if (p >= buf.len) { return INCOMPLETE }
+  val c = buf[p]
+  if (c == CR) {
+    if (buf.len - p < 2) { return INCOMPLETE }
+    if (at(buf, p +% 1u64) != LF) { return err(E_BARE_CR) }
+    return p +% 2u64
+  }
+  if (c == LF) { return err(E_BARE_LF) }
+  if (c == SP || c == HTAB) { return err(E_OBS_FOLD) }
+  err(E_BAD_HEADER_NAME)
+}
+
+// Cold handler for a field line that didn't match the fast ": <non-SP>...<non-SP>\r\n" shape
+// (empty values, extra leading/trailing OWS, HTAB inside value, missing colon, or error).
+// Returns (vStart, vEnd, eEnd), where eEnd >= FAIL_MIN encodes INCOMPLETE or an error.
+fun finishLineSlow(buf: &Bytes, ne: U64, e0: U64): (U64, U64, U64) {
+  if (ne >= buf.len) { return (0, 0, INCOMPLETE) }
+  if (buf[ne] != COLON) { return (0, 0, err(E_BAD_HEADER_NAME)) }
+  var v = ne +% 2u64
+  if (ld16(buf, ne) != COLON_SP16 || isOws(at(buf, v))) { v = skipClass(buf, ne +% 1u64, buf.len, C_OWS) }
+  var e = if (e0 >= v) { e0 } else { scanValue32(buf, v) }
+  for (k in v until buf.len) {
+    if (at(buf, e) != HTAB) { break }
+    e = scanValue32(buf, e +% 1u64)
+  }
+  if (ld16(buf, e) != CRLF16) {
+    if (e >= buf.len) { return (0, 0, INCOMPLETE) }
+    val stop = buf[e]
+    if (stop != CR) {
+      return (0, 0, if (stop == LF) { err(E_BARE_LF) } else { err(E_BAD_HEADER_VALUE) })
+    }
+    if (buf.len - e < 2) { return (0, 0, INCOMPLETE) }
+    return (0, 0, err(E_BARE_CR))
+  }
+  var ve = e
+  for (k in v until e) {
+    if (!isOws(at(buf, ve -% 1u64))) { break }
+    ve = ve -% 1u64
+  }
+  (v, ve, e)
+}
+
+// Host value check for bytes [s, e) when the first 10 host bytes were already validated in
+// the line's 16-byte vector. Short remainders (1..15 bytes, the usual domain tail like ".com")
+// are checked scalar to avoid a second NEON table scan.
+inline fun hostTailOk(buf: &Bytes, s: U64, e: U64): Bool {
+  if (e > buf.len || s > e) { return false }
+  if (e - s < 16) {
+    for (j in s until e) {
+      if ((CLASS[buf[j]] & C_HOST) == 0) { return false }
+    }
+    return true
+  }
+  scanHostSlow(buf, s) >= e
+}
+
+// Inline 32-byte unrolled branchless value-stop continuation from q = p + 16 (caller
+// guarantees len >= 16 and q <= len). Two parallel 16-byte NEON masks per iteration, with a
+// branchless select (`csel`) when a stop hits so 32-byte chunks incur zero 50/50 mispredicts.
+inline fun scanValueCont(buf: &Bytes, q0: U64, len: U64): U64 {
+  var q = q0
+  while (q <= len && len - q >= 32) decreases (len - q) {
+    val nb0 = nibbles(notPlainValue(loadVec16(buf, q)))
+    val nb1 = nibbles(notPlainValue(loadVec16(buf, q +% 16u64)))
+    if ((nb0 | nb1) != 0) {
+      val off = if (nb0 != 0) { firstLane(nb0) } else { 16u64 +% firstLane(nb1) }
+      return q +% off
+    }
+    q = q + 32
+  }
+  if (q <= len && len - q >= 16) {
+    val nb = nibbles(notPlainValue(loadVec16(buf, q)))
+    if (nb != 0) { return q +% firstLane(nb) }
+    q = q + 16
+  }
+  if (q >= len) { return len }
+  if (len >= 16) {
+    val base = len - 16
+    val nb = nibbles(notPlainValue(loadVec16(buf, base))) >> (((q -% base) << 2) & 63u64)
+    return if (nb != 0) { q +% firstLane(nb) } else { len }
+  }
+  len
+}
+
+// Tail field-line loop when fewer than 16 bytes remain in buf (e.g. a very short final header
+// like "Accept: */*\r\n\r\n" or a truncated head). Kept out of line so the main loop stays small.
+fun fieldsTail(buf: &Bytes, p0: U64, o0: U64, count0: U64, hdrs: &mut Slice<U32>,
+  sem: &mut Array<U64, 16>, meaning: Bool): U64 {
+  var p = p0
+  var o = o0
+  var count = count0
+  val len = buf.len
+  val mask15 = Vec<U8, 16>.splat(15)
+  for (round in 0u64 until 16) {
+    if (ld16(buf, p) == CRLF16) {
+      sem[S_COUNT] = count
+      return p +% 2u64
+    }
+    if (p >= len) { return INCOMPLETE }
+    var ne = p
+    var e0 = len
+    if (len >= 16) {
+      val base = len - 16
+      val sh = ((p -% base) << 2) & 63u64
+      val v = Vec<U8, 16>.loadLe(buf, base)
+      val vm = nibbles(notPlainValue(v)) >> sh
+      val lo = v & mask15
+      val hi = v >> 4
+      val tm = nibbles(notTcharParts(lo, hi)) >> sh
+      ne = if (tm != 0) { p +% firstLane(tm) } else { len }
+      e0 = if (vm != 0) { p +% firstLane(vm) } else { len }
+    } else {
+      ne = scanTcharSlow(buf, p)
+      e0 = scanValue32(buf, p)
+    }
+    if (ne == p) {
+      val r = lineStartErr(buf, p)
+      if (!isFail(r)) { sem[S_COUNT] = count }
+      return r
+    }
+    val v0 = ne +% 2u64
+    if (ne < len && ld16(buf, ne) == COLON_SP16 && e0 > v0 && at(buf, v0) != SP
+        && at(buf, e0 -% 1u64) != SP && ld16(buf, e0) == CRLF16) {
+      if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
+      putField(hdrs.sub(o, 4), p, ne -% p, v0, e0 -% v0)
+      if (meaning) {
+        val r = fieldMeaningFast(buf, p, ne -% p, ld64(buf, p), v0, e0, count, sem)
+        if (r != 0) { return err(r) }
+      }
+      o = o +% 4u64
+      count = count +% 1u64
+      p = e0 +% 2u64
+    } else {
+      val (vs, ve, ee) = finishLineSlow(buf, ne, e0)
+      if (isFail(ee)) { return ee }
+      if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
+      putField(hdrs.sub(o, 4), p, ne -% p, vs, ve -% vs)
+      if (meaning) {
+        val r = fieldMeaningFast(buf, p, ne -% p, ld64(buf, p), vs, ve, count, sem)
+        if (r != 0) { return err(r) }
+      }
+      o = o +% 4u64
+      count = count +% 1u64
+      p = ee +% 2u64
+    }
+  }
+  INCOMPLETE
+}
+
 // The field lines from p0 to the empty line: their spans in `hdrs` (4 words each), their
 // meaning in `sem` when `meaning`; returns the offset after the empty line, INCOMPLETE or an
 // error. buf.len < 2^32 (the callers check), so every offset fits a U32.
+//
+// Peels the common first "Host: " header before the main loop so subsequent lines pay zero
+// Host branch. In the main loop (>= 16 bytes left), each line loads a single 16-byte vector
+// `v`, computes `e0` FIRST on the critical path (with a branchless 32-byte unrolled loop for
+// long values), and computes `ne` from the same `v` in parallel.
 fun fields(buf: &Bytes, p0: U64, hdrs: &mut Slice<U32>, sem: &mut Array<U64, 16>,
   meaning: Bool): U64 {
   var p = p0
   var o = 0u64
   var count = 0u64
-  // a field line takes at least 4 bytes, so buf.len rounds are enough
-  for (round in 0u64 until buf.len) {
-    // the empty line that ends the head: one 16-bit compare, before any scan
-    if (ld16(buf, p) == CRLF16) {
+  val len = buf.len
+  // Peeled first-header "Host: " fast path (every HTTP/1.1 request in practice leads with Host)
+  if (meaning && p <= len && len - p >= 16) {
+    val v = Vec<U8, 16>.loadLe(buf, p)
+    val w0 = Vec<U64, 2>.from(v).lane(0)
+    if (((w0 | FOLD32.toU64()) & 0xFFFF_FFFF_FFFFu64) == N_HOST_COLON_SP) {
+      val vm = nibbles(notPlainValue(v))
+      val e0 = if (vm != 0) { p +% firstLane(vm) } else { scanValueCont(buf, p +% 16u64, len) }
+      val hm = nibbles(notHost(v)) >> 24
+      val v0 = p +% 6u64
+      if (e0 > v0 && ld16(buf, e0) == CRLF16) {
+        val ok = if (e0 <= p +% 16u64) {
+          hm == 0 || firstLane(hm) >= e0 -% v0
+        } else {
+          hm == 0 && hostTailOk(buf, p +% 16u64, e0)
+        }
+        if (ok) {
+          if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
+          putField(hdrs.sub(o, 4), p, 4, v0, e0 -% v0)
+          sem[S_HOST] = 0
+          sem[S_HOST_COUNT] = 1
+          o = 4
+          count = 1
+          p = e0 +% 2u64
+        }
+      }
+    }
+  }
+  for (round in 0u64 until len) {
+    if (p > len || len - p < 16) { break }
+    val v = Vec<U8, 16>.loadLe(buf, p)
+    val w0 = Vec<U64, 2>.from(v).lane(0)
+    if ((w0 & 0xFFFFu64) == CRLF16.toU64()) {
       sem[S_COUNT] = count
       return p +% 2u64
     }
-    // The value's end, scanned from the line's start, in parallel with the name: the name
-    // (tchar), the colon and SP hold no byte the value scan stops at, so on the usual line
-    // the first stop from p is the first stop of the value. (An HTAB in the OWS stops it
-    // earlier: then the value is scanned again from its start, below.) The name scan only
-    // feeds the checks, so one scan per line is on the path from one line to the next.
-    val e0 = scanValue(buf, p)
-    // "Host: " (the field of every HTTP/1.1 request; the letters case-folded, ':' and SP
-    // exact) is the name its scan would find: no scan, and its meaning is known
-    val host = ((ld64(buf, p) | FOLD32.toU64()) & 0xFFFF_FFFF_FFFFu64) == N_HOST_COLON_SP
-    // the name: tchar up to the colon. A line that starts with another byte is the empty
-    // line that ends the head, or an error (tested only then: a field line starts with tchar)
-    val ne = if (host) { p +% 4u64 } else { scanTchar(buf, p) }
+    // Critical path first: locate line end `e0` before touching the header name
+    val vm = nibbles(notPlainValue(v))
+    val e0 = if (vm != 0) { p +% firstLane(vm) } else { scanValueCont(buf, p +% 16u64, len) }
+    val tm = nibbles(notTchar(v))
+    val ne = if (tm != 0) { p +% firstLane(tm) } else { scanTcharSlow(buf, p +% 16u64) }
     if (ne == p) {
-      if (p >= buf.len) { return INCOMPLETE }
-      val c = buf[p]
-      if (c == CR) {
-        if (buf.len - p < 2) { return INCOMPLETE }
-        if (at(buf, p +% 1u64) != LF) { return err(E_BARE_CR) }
-        sem[S_COUNT] = count
-        return p +% 2u64
+      val r = lineStartErr(buf, p)
+      if (!isFail(r)) { sem[S_COUNT] = count }
+      return r
+    }
+    val v0 = ne +% 2u64
+    if (ne < len && ld16(buf, ne) == COLON_SP16 && e0 > v0 && at(buf, v0) != SP
+        && at(buf, e0 -% 1u64) != SP && ld16(buf, e0) == CRLF16) {
+      if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
+      putField(hdrs.sub(o, 4), p, ne -% p, v0, e0 -% v0)
+      if (meaning) {
+        val r = fieldMeaningFast(buf, p, ne -% p, w0, v0, e0, count, sem)
+        if (r != 0) { return err(r) }
       }
-      if (c == LF) { return err(E_BARE_LF) }
-      if (c == SP || c == HTAB) { return err(E_OBS_FOLD) }
-      return err(E_BAD_HEADER_NAME)
-    }
-    if (ne >= buf.len) { return INCOMPLETE }
-    if (buf[ne] != COLON) { return err(E_BAD_HEADER_NAME) }
-    // OWS, the value (HTAB steps over), OWS
-    // usually ": " then the value (one 16-bit load); else skip the OWS
-    var v = ne +% 2u64
-    if (ld16(buf, ne) != COLON_SP16 || isOws(at(buf, v))) { v = skipClass(buf, ne +% 1u64, buf.len, C_OWS) }
-    var e = if (e0 >= v) { e0 } else { scanValue(buf, v) }
-    for (k in v until buf.len) {
-      if (at(buf, e) != HTAB) { break }
-      e = scanValue(buf, e +% 1u64)
-    }
-    // CR LF ends the line (one 16-bit compare); anything else is INCOMPLETE or an error
-    if (ld16(buf, e) != CRLF16) {
-      if (e >= buf.len) { return INCOMPLETE }
-      val stop = buf[e]
-      if (stop != CR) {
-        return if (stop == LF) { err(E_BARE_LF) } else { err(E_BAD_HEADER_VALUE) }
+      o = o +% 4u64
+      count = count +% 1u64
+      p = e0 +% 2u64
+    } else {
+      val (vs, ve, ee) = finishLineSlow(buf, ne, e0)
+      if (isFail(ee)) { return ee }
+      if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
+      putField(hdrs.sub(o, 4), p, ne -% p, vs, ve -% vs)
+      if (meaning) {
+        val r = fieldMeaningFast(buf, p, ne -% p, w0, vs, ve, count, sem)
+        if (r != 0) { return err(r) }
       }
-      if (buf.len - e < 2) { return INCOMPLETE }
-      return err(E_BARE_CR)
+      o = o +% 4u64
+      count = count +% 1u64
+      p = ee +% 2u64
     }
-    var ve = e
-    for (k in v until e) {
-      if (!isOws(at(buf, ve -% 1u64))) { break }
-      ve = ve -% 1u64
-    }
-    // the spans
-    if (o > hdrs.len || hdrs.len - o < 4) { return err(E_TOO_MANY_HEADERS) }
-    putField(hdrs.sub(o, 4), p, ne -% p, v, ve -% v)
-    if (meaning) {
-      val r = if (host) { hostMeaning(buf, v, ve, count, sem) } else { fieldMeaning(buf, p, ne -% p, v, ve, count, sem) }
-      if (r != 0) { return err(r) }
-    }
-    o = o +% 4u64
-    count = count +% 1u64
-    p = e +% 2u64
   }
-  INCOMPLETE
+  if (ld16(buf, p) == CRLF16) {
+    sem[S_COUNT] = count
+    return p +% 2u64
+  }
+  fieldsTail(buf, p, o, count, hdrs, sem, meaning)
 }
 
 // ---- start lines -------------------------------------------------------------------------
@@ -397,6 +597,9 @@ const W_GET_SP: U64 = 0x20544547u64          // "GET "
 const W_PUT_SP: U64 = 0x20545550u64          // "PUT "
 const W_POST_SP: U64 = 0x2054534F50u64       // "POST "
 const W_HEAD_SP: U64 = 0x2044414548u64       // "HEAD "
+const W_GET_SLASH_HT: U64 = 0x5448202F20544547u64   // "GET / HT"
+const W_TP11_CRLF: U64 = 0x0A0D312E312F5054u64      // "TP/1.1\r\n"
+const W_SP_200_OK_CR: U64 = 0x0D4B4F2030303220u64   // " 200 OK\r"
 const HTTP11: U64 = 0x312E312F50545448u64   // "HTTP/1.1"
 const HTTP10: U64 = 0x302E312F50545448u64   // "HTTP/1.0"
 const VERSION_PREFIX: Array<U8, 7> = [72, 84, 84, 80, 47, 49, 46]   // "HTTP/1."
@@ -506,10 +709,11 @@ inline fun keepAlive(minor: U64, flags: U64): U64 {
   if (!close && (minor == 1 || ka)) { FL_KEEP_ALIVE } else { 0u64 }
 }
 
-// info is written on success only (each word once); after a failure it is unspecified
-fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>): U64 {
+// Slow request-line parser (leading CRLFs, non-GET/POST/HEAD/PUT methods, or buf.len < 16).
+// Writes method/target/minor/form into info and returns the field-section start offset, or
+// INCOMPLETE / error.
+fun parseReqLineSlow(buf: &Bytes, info: &mut Array<U64, 16>): U64 {
   var p = 0u64
-  // empty lines before the request-line are ignored (RFC 9112 §2.2)
   for (k in 0u64 until buf.len) {
     if (p >= buf.len || buf[p] != CR) { break }
     if (buf.len - p < 2) { return INCOMPLETE }
@@ -518,9 +722,6 @@ fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>):
   }
   if (p >= buf.len) { return INCOMPLETE }
   if (buf[p] == LF) { return err(E_BARE_LF) }
-  // method SP request-target SP HTTP-version CRLF. The usual methods are one 8-byte load
-  // ("GET ", "POST ", "HEAD ", "PUT ": tchar then SP, what the scan would find); any other
-  // token goes through the scan.
   val w0 = ld64(buf, p)
   var me = p
   var method = M_OTHER
@@ -537,18 +738,17 @@ fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>):
     me = p +% 3u64
     method = M_PUT
   } else {
-    me = scanTchar(buf, p)
+    me = scanTcharSlow(buf, p)
     if (me >= buf.len) { return INCOMPLETE }
     if (me == p || buf[me] != SP) { return err(E_BAD_METHOD) }
     method = methodId(buf, p, me -% p)
   }
   if (me >= buf.len) { return INCOMPLETE }
   val t0 = me + 1
-  val te = scanVchar(buf, t0)
+  val te = scanVcharSlow(buf, t0)
   if (te >= buf.len) { return INCOMPLETE }
   val tstop = buf[te]
   if (tstop != SP) {
-    // HTTP/0.9 ("GET /" CRLF) has no version; every other byte is not VCHAR
     return if (tstop == CR || tstop == LF) { err(E_BAD_VERSION) } else { err(E_BAD_TARGET) }
   }
   if (te == t0) { return err(E_BAD_TARGET) }
@@ -565,7 +765,6 @@ fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>):
   } else {
     return versionPrefix(buf, v0, CR, E_BAD_VERSION)
   }
-  // origin-form, the usual target, decided here; the other forms by targetForm
   val form = if (method != M_CONNECT && at(buf, t0) == 47u8) { 0u64 } else { targetForm(buf, t0, te, method) }
   if (form == BAD_FORM) { return err(E_BAD_TARGET) }
   info[I_METHOD] = method
@@ -574,8 +773,98 @@ fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>):
   info[I_TARGET_OFF] = t0
   info[I_TARGET_LEN] = te -% t0
   info[I_MINOR] = minor
+  info[I_FORM] = form
+  v0 +% 10u64
+}
+
+// info is written on success only (each word once); after a failure it is unspecified
+fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>): U64 {
+  var method = M_GET
+  var mOff = 0u64
+  var mLen = 3u64
+  var t0 = 4u64
+  var te = 5u64
+  var minor = 1u64
+  var form = 0u64
+  var fStart = 16u64
+  if (buf.len >= 16) {
+    val vec0 = Vec<U8, 16>.loadLe(buf, 0)
+    val vw0 = Vec<U64, 2>.from(vec0)
+    val w0 = vw0.lane(0)
+    if (w0 == W_GET_SLASH_HT && vw0.lane(1) == W_TP11_CRLF) {
+      // "GET / HTTP/1.1\r\n" in two 64-bit compares
+    } else if ((w0 & 0xFFFF_FFFFu64) == W_GET_SP || (w0 & 0xFF_FFFF_FFFFu64) == W_POST_SP
+        || (w0 & 0xFF_FFFF_FFFFu64) == W_HEAD_SP || (w0 & 0xFFFF_FFFFu64) == W_PUT_SP) {
+      if ((w0 & 0xFFFF_FFFFu64) == W_GET_SP) {
+        method = M_GET
+        mLen = 3
+        t0 = 4
+      } else if ((w0 & 0xFF_FFFF_FFFFu64) == W_POST_SP) {
+        method = M_POST
+        mLen = 4
+        t0 = 5
+      } else if ((w0 & 0xFF_FFFF_FFFFu64) == W_HEAD_SP) {
+        method = M_HEAD
+        mLen = 4
+        t0 = 5
+      } else {
+        method = M_PUT
+        mLen = 3
+        t0 = 4
+      }
+      val tm = nibbles(notVchar(vec0)) >> ((t0 << 2) & 63u64)
+      te = if (tm != 0) { t0 +% firstLane(tm) } else { scanVcharSlow(buf, 16) }
+      if (te >= buf.len) { return INCOMPLETE }
+      val tstop = buf[te]
+      if (tstop != SP) {
+        return if (tstop == CR || tstop == LF) { err(E_BAD_VERSION) } else { err(E_BAD_TARGET) }
+      }
+      if (te == t0) { return err(E_BAD_TARGET) }
+      val v0 = te + 1
+      if (v0 <= buf.len && buf.len - v0 >= 10) {
+        val w = buf.loadLe64(v0)
+        if (w == HTTP11) { minor = 1 } else if (w == HTTP10) { minor = 0 } else { return err(E_BAD_VERSION) }
+        if (buf.loadLe16(v0 + 8) != CRLF16) {
+          val c8 = at(buf, v0 + 8)
+          if (c8 != CR) { return if (c8 == LF) { err(E_BARE_LF) } else { err(E_BAD_VERSION) } }
+          return err(E_BARE_CR)
+        }
+        fStart = v0 + 10
+      } else {
+        return versionPrefix(buf, v0, CR, E_BAD_VERSION)
+      }
+      form = if (at(buf, t0) == 47u8) { 0u64 } else { targetForm(buf, t0, te, method) }
+      if (form == BAD_FORM) { return err(E_BAD_TARGET) }
+    } else {
+      fStart = parseReqLineSlow(buf, info)
+      if (isFail(fStart)) { return fStart }
+      method = info[I_METHOD]
+      mOff = info[I_METHOD_OFF]
+      mLen = info[I_METHOD_LEN]
+      t0 = info[I_TARGET_OFF]
+      te = t0 +% info[I_TARGET_LEN]
+      minor = info[I_MINOR]
+      form = info[I_FORM]
+    }
+  } else {
+    fStart = parseReqLineSlow(buf, info)
+    if (isFail(fStart)) { return fStart }
+    method = info[I_METHOD]
+    mOff = info[I_METHOD_OFF]
+    mLen = info[I_METHOD_LEN]
+    t0 = info[I_TARGET_OFF]
+    te = t0 +% info[I_TARGET_LEN]
+    minor = info[I_MINOR]
+    form = info[I_FORM]
+  }
+  info[I_METHOD] = method
+  info[I_METHOD_OFF] = mOff
+  info[I_METHOD_LEN] = mLen
+  info[I_TARGET_OFF] = t0
+  info[I_TARGET_LEN] = te -% t0
+  info[I_MINOR] = minor
   clearState(info)
-  val end = fields(buf, v0 +% 10u64, hdrs, info, true)
+  val end = fields(buf, fStart, hdrs, info, true)
   info[I_FORM] = form
   if (isFail(end)) { return end }
   // framing (RFC 9112 §6): TE and CL never together; TE needs HTTP/1.1 and chunked last
@@ -605,39 +894,47 @@ fun parseRequest(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>):
 // ---- responses ---------------------------------------------------------------------------
 
 fun parseResponse(buf: &Bytes, info: &mut Array<U64, 16>, hdrs: &mut Slice<U32>): U64 {
-  // HTTP-version SP 3DIGIT SP reason-phrase CRLF (RFC 9112 §4)
-  if (buf.len < 13) {
-    val r = versionPrefix(buf, 0, SP, E_BAD_STATUS)
-    if (r != INCOMPLETE || buf.len <= 9) { return r }
-    // the status digits so far
-    for (i in 9u64 until buf.len) {
-      if (i == 12) {
-        if (at(buf, i) != SP) { return err(E_BAD_STATUS) }
-      } else if ((CLASS[buf[i]] & C_DIGIT) == 0) { return err(E_BAD_STATUS) }
+  var minor = 1u64
+  var status = 200u64
+  var e = 15u64
+  if (buf.len >= 17 && buf.loadLe64(0) == HTTP11 && buf.loadLe64(8) == W_SP_200_OK_CR && buf[16] == LF) {
+    // "HTTP/1.1 200 OK\r\n" fast path
+  } else {
+    // HTTP-version SP 3DIGIT SP reason-phrase CRLF (RFC 9112 §4)
+    if (buf.len < 13) {
+      val r = versionPrefix(buf, 0, SP, E_BAD_STATUS)
+      if (r != INCOMPLETE || buf.len <= 9) { return r }
+      // the status digits so far
+      for (i in 9u64 until buf.len) {
+        if (i == 12) {
+          if (at(buf, i) != SP) { return err(E_BAD_STATUS) }
+        } else if ((CLASS[buf[i]] & C_DIGIT) == 0) { return err(E_BAD_STATUS) }
+      }
+      if ((at(buf, 9) -% 49u8) >= 5u8) { return err(E_BAD_STATUS) }
+      return INCOMPLETE
     }
-    if ((at(buf, 9) -% 49u8) >= 5u8) { return err(E_BAD_STATUS) }
-    return INCOMPLETE
+    val w = buf.loadLe64(0)
+    if (w == HTTP11) { minor = 1 } else if (w == HTTP10) { minor = 0 } else { return err(E_BAD_STATUS) }
+    if (buf[8] != SP || buf[12] != SP) { return err(E_BAD_STATUS) }
+    val d0 = buf[9] -% 48u8
+    val d1 = buf[10] -% 48u8
+    val d2 = buf[11] -% 48u8
+    if (d0 < 1u8 || d0 > 5u8 || d1 > 9u8 || d2 > 9u8) { return err(E_BAD_STATUS) }
+    status = d0.toU64() * 100u64 + d1.toU64() * 10u64 + d2.toU64()
+    // the reason-phrase: HTAB / SP / VCHAR / obs-text, up to CR LF
+    e = scanValue32(buf, 13)
+    for (k in 13u64 until buf.len) {
+      if (at(buf, e) != HTAB) { break }
+      e = scanValue32(buf, e +% 1u64)
+    }
+    if (ld16(buf, e) != CRLF16) {
+      if (e >= buf.len) { return INCOMPLETE }
+      val stop = buf[e]
+      if (stop != CR) { return if (stop == LF) { err(E_BARE_LF) } else { err(E_BAD_STATUS) } }
+      if (buf.len - e < 2) { return INCOMPLETE }
+      return err(E_BARE_CR)
+    }
   }
-  val w = buf.loadLe64(0)
-  var minor = 0u64
-  if (w == HTTP11) { minor = 1 } else if (w != HTTP10) { return err(E_BAD_STATUS) }
-  if (buf[8] != SP || buf[12] != SP) { return err(E_BAD_STATUS) }
-  val d0 = buf[9] -% 48u8
-  val d1 = buf[10] -% 48u8
-  val d2 = buf[11] -% 48u8
-  if (d0 < 1u8 || d0 > 5u8 || d1 > 9u8 || d2 > 9u8) { return err(E_BAD_STATUS) }
-  val status = d0.toU64() * 100u64 + d1.toU64() * 10u64 + d2.toU64()
-  // the reason-phrase: HTAB / SP / VCHAR / obs-text, up to CR LF
-  var e = scanValue(buf, 13)
-  for (k in 13u64 until buf.len) {
-    if (at(buf, e) != HTAB) { break }
-    e = scanValue(buf, e +% 1u64)
-  }
-  if (e >= buf.len) { return INCOMPLETE }
-  val stop = buf[e]
-  if (stop != CR) { return if (stop == LF) { err(E_BARE_LF) } else { err(E_BAD_STATUS) } }
-  if (buf.len - e < 2) { return INCOMPLETE }
-  if (at(buf, e +% 1u64) != LF) { return err(E_BARE_CR) }
   info[I_METHOD] = 0
   info[I_METHOD_OFF] = 0
   info[I_METHOD_LEN] = 0

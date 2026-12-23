@@ -118,6 +118,12 @@ inline fun firstLane(nb: U64): U64 = ctz(nb) >> 2
 inline fun outside(v: Vec<U8, 16>, lo: Vec<U8, 16>, hi: Vec<U8, 16>): Vec<U8, 16> =
   (lookup16(lo, v & Vec<U8, 16>.splat(15)) & lookup16(hi, v >> 4)).eq(Vec<U8, 16>.splat(0))
 
+inline fun notTcharParts(lo: Vec<U8, 16>, hi: Vec<U8, 16>): Vec<U8, 16> =
+  (lookup16(tcharLoVec(), lo) & lookup16(tcharHiVec(), hi)).eq(Vec<U8, 16>.splat(0))
+
+inline fun notHostParts(lo: Vec<U8, 16>, hi: Vec<U8, 16>): Vec<U8, 16> =
+  (lookup16(hostLoVec(), lo) & lookup16(hostHiVec(), hi)).eq(Vec<U8, 16>.splat(0))
+
 inline fun notTchar(v: Vec<U8, 16>): Vec<U8, 16> = outside(v, tcharLoVec(), tcharHiVec())
 inline fun notHost(v: Vec<U8, 16>): Vec<U8, 16> = outside(v, hostLoVec(), hostHiVec())
 
@@ -129,6 +135,9 @@ inline fun notPlainValue(v: Vec<U8, 16>): Vec<U8, 16> =
 // the lanes of `v` outside VCHAR (0x21..0x7E): v - 0x21 is above 0x5D
 inline fun notVchar(v: Vec<U8, 16>): Vec<U8, 16> =
   Vec<U8, 16>.splat(0x5D).lt(v -% Vec<U8, 16>.splat(0x21))
+
+inline fun loadVec16(buf: &Bytes, at: U64): Vec<U8, 16> =
+  if (at <= buf.len && buf.len - at >= 16) { Vec<U8, 16>.loadLe(buf, at) } else { Vec<U8, 16>.splat(0) }
 
 // The stop mask (nibbles) of the 16 bytes at `at`, for scanner `k` (0 tchar, 1 value, 2 vchar,
 // 3 host). The callers have checked that 16 bytes are there; the test here is the load's own
@@ -168,6 +177,44 @@ inline fun scan(buf: &Bytes, i0: U64, k: U64): U64 {
   }
   i
 }
+
+// 32-byte unrolled field-value scanner for long header values (called only when a line's
+// first 16 bytes held no stop, or from cold paths). Kept non-inlined so the header loop
+// stays small and register-clean.
+fun scanValue32(buf: &Bytes, i0: U64): U64 {
+  var i = i0
+  while (i <= buf.len && buf.len - i >= 32) decreases (buf.len - i) {
+    val m0 = notPlainValue(loadVec16(buf, i))
+    val m1 = notPlainValue(loadVec16(buf, i +% 16u64))
+    if (anyNonZero(m0 | m1)) {
+      val nb0 = nibbles(m0)
+      if (nb0 != 0) { return i +% firstLane(nb0) }
+      return i +% 16u64 +% firstLane(nibbles(m1))
+    }
+    i = i + 32
+  }
+  while (i <= buf.len && buf.len - i >= 16) decreases (buf.len - i) {
+    val nb = nibbles(notPlainValue(loadVec16(buf, i)))
+    if (nb != 0) { return i +% firstLane(nb) }
+    i = i + 16
+  }
+  if (i >= buf.len) { return buf.len }
+  if (buf.len >= 16) {
+    val base = buf.len - 16
+    val nb = nibbles(notPlainValue(loadVec16(buf, base))) >> (((i -% base) << 2) & 63u64)
+    return if (nb != 0) { i +% firstLane(nb) } else { buf.len }
+  }
+  while (i < buf.len) decreases (buf.len - i) {
+    val c = buf[i]
+    if (c < 32u8 || c == 127u8) { return i }
+    i = i + 1
+  }
+  i
+}
+
+fun scanTcharSlow(buf: &Bytes, i0: U64): U64 = scan(buf, i0, 0)
+fun scanVcharSlow(buf: &Bytes, i0: U64): U64 = scan(buf, i0, 2)
+fun scanHostSlow(buf: &Bytes, i0: U64): U64 = scan(buf, i0, 3)
 
 inline fun scanTchar(buf: &Bytes, i0: U64): U64 = scan(buf, i0, 0)
 inline fun scanValue(buf: &Bytes, i0: U64): U64 = scan(buf, i0, 1)
