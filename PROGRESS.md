@@ -63,9 +63,71 @@ loosely. Rust was not rerun in this sprint, so no new Rust ratios are claimed.
 - `yamuxRecvFrame` no longer copies the stream tables, and commits only after every check passes.
   Noise transport updates its nonce in place.
 - yamux_mux_demux_1k 19.2M -> 14.9M, 74.2 -> 27.3 ns.
-- Not measured: the noise_aead rows and yamux_duplex_tcp_1k have not been rerun since this change.
+- yamux_duplex_tcp_1k 219.6M -> 205.2M (-6.5%, mean of 3 interleaved runs against the baseline).
+- The Noise nonce change does not show in the noise_aead rows: at most 0.4% fewer instructions,
+  cycles and time within noise. It is kept because the code is simpler, not as a speed win.
 
 Gate for 2-5, run once on the combined tree at `9ab01d0` (the three commits before it were not
 tested separately): 184/184 unit checks under ASan+UBSan, Yamux TCP and QUIC UDP live tests,
 5/5 + 39/39 laws, `clever secrets` with the one expected declassification. The strict
-`--require-noabort` C/Wasm builds and live Rust interop were not run.
+`--require-noabort` C/Wasm builds were first run for wins 6-9. Live Rust interop was not run.
+
+### 6. Bucket-ordered closest-K, free-slot hint, word-wide CPL
+
+- `kadTableClosestK` walks buckets in XOR order from the target's bucket and stops once K peers are
+  found. Insertion starts from a lowest-free-slot hint in former padding.
+- kad_routing 257.6M -> 229.7M; closest20 705 -> 217 ns, insert 97.6 (baseline) -> 70 ns.
+- New precondition: `entries` must be maintained by the `kadTable*` functions. Entries written into
+  the array by hand, without bucket links, used to be found by the full scan and no longer are.
+  The model test added in win 1 did exactly that; it now drives the table through its API, so its
+  duplicate-key tie case (which the API cannot produce) is gone.
+
+### 7. Combined tag+value writes, reused tag word, varint and message-reset shortcuts
+
+- One- and two-byte varints skip the general encoder and decoder. Encoders write tag and value
+  together. Decoders take the length from the word already loaded for the tag.
+- kad_wire_codec 294.3M -> 256.7M (439 ns), gossipsub_rpc_codec 118.7M -> 114.5M (184 ns).
+
+### 8. Yamux slot guess, GossipSub scan shortcuts, single-division score multiply
+
+- Stream lookup tries slot (id-1)/2 before scanning. New row yamux_64_streams_1k (Clever only, no
+  Rust counterpart): 33.9M -> 22.6M, 47.4 -> 23.5 ns.
+- A full mcache window and an all-expired IDONTWANT ring are detected with one read.
+  gossipsub_engine at 9 rounds: 259M -> 218M, cycles -15%.
+- `scoreMul` uses one division when both magnitudes fit in 32 bits: heartbeat 526-552 -> 502-513 ns,
+  row instructions and cycles unchanged.
+
+### 9. Word-wide multiaddr segment scan, in-place decode
+
+- multiaddr_codec 240.0M -> 222.7M, 261 -> 224 ns.
+
+Tried and dropped: a vectorised forward move in `pbFinishForward` (no gain on either codec row).
+
+## Current against baseline (rounds 3, instructions)
+
+| Row | Baseline | Now | Change |
+|---|---:|---:|---:|
+| noise_handshake | 2550.1M | 2289.1M | -10% (cycles -15%) |
+| noise_aead_* | | | no measurable change |
+| yamux_mux_demux_1k | 19.1M | 15.0M | -22% (85.9 -> 23.4 ns) |
+| yamux_duplex_tcp_1k | 219.6M | 205.2M | -6.5% |
+| multiaddr_codec | 313.0M | 222.7M | -29% |
+| peerid_ed25519 | 191.2M | 121.8M | -36% |
+| kad_routing | 335.7M | 229.7M | -32% (closest20 2,128 -> 217 ns) |
+| kad_wire_codec | 388.4M | 256.7M | -34% |
+| gossipsub_rpc_codec | 146.5M | 114.5M | -22% |
+| gossipsub_engine | 298.0M | 82.7M | -72% |
+
+## Parity with the baseline source
+
+Seeded drivers were compiled against `bad5ac5` and against this tree, and their digests compared.
+All were identical: Kademlia and GossipSub codecs (30,000 messages each, with mutated bytes and
+short buffers), Base58 and varints (60,000), Yamux session state (60,000 frames), multiaddr
+(60,000), and the GossipSub engine (60,000 operations with peer churn, 758,734 actions).
+The drivers are not in the repository. Kademlia routing is covered by model tests, not by these.
+
+## Gate for wins 6-9
+
+Run once on the combined tree, not per commit: 191/191 unit checks under ASan+UBSan, Yamux TCP and
+QUIC UDP live tests, 5/5 + 39/39 laws, `clever secrets` with the one expected declassification, and
+strict `--require-noabort` C and Wasm builds of `src/api.clvr`. Live Rust interop was not run.
