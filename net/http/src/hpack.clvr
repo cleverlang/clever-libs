@@ -282,11 +282,15 @@ fun insertEntry(ctx: &mut Bytes, h: &mut Array<U64, 16>, src: &Bytes, no: U64, n
   val base = dataBase(h) +% pos
   if (base > ctx.len || nl > ctx.len - base) { return err(E_HPACK_BAD_CTX) }
   if (no > src.len || nl > src.len - no) { return err(E_HPACK_BAD_CTX) }
-  ctx.sub(base, nl).copyFrom(src.sub(no, nl))
   val vbase = base +% nl
   if (vbase > ctx.len || vl > ctx.len - vbase) { return err(E_HPACK_BAD_CTX) }
   if (vo > src.len || vl > src.len - vo) { return err(E_HPACK_BAD_CTX) }
-  ctx.sub(vbase, vl).copyFrom(src.sub(vo, vl))
+  if (vo == no +% nl) {
+    copyFast(ctx, base, src, no, len)
+  } else {
+    copyFast(ctx, base, src, no, nl)
+    copyFast(ctx, vbase, src, vo, vl)
+  }
   val seq = h[H_SEQ]
   val rb = recBase(h, seq & (h[H_ECAP] -% 1u64))
   wr32(ctx, rb, pos)
@@ -312,13 +316,19 @@ fun setMaxSize(ctx: &Bytes, h: &mut Array<U64, 16>, size: U64) {
 inline fun stName(i: U64): (U64, U64) = (ST_NAME_OFF[i & 63u64].toU64(), ST_NAME_LEN[i & 63u64].toU64())
 inline fun stValue(i: U64): (U64, U64) = (ST_VAL_OFF[i & 63u64].toU64(), ST_VAL_LEN[i & 63u64].toU64())
 
-// x equals y (both views of the same length): 16 bytes at a time, the last 16 overlapping
-fun sameBytes(x: &Bytes, y: &Bytes): Bool {
+// x equals y (both views of the same length): 32 bytes at a time, then 16, overlapping tail
+inline fun sameBytes(x: &Bytes, y: &Bytes): Bool {
   if (x.len != y.len) { return false }
   val n = x.len
   if (n >= 16) {
     var i = 0u64
-    while (i <= n && n - i >= 16 && i <= y.len && y.len - i >= 16) decreases (n - i) {
+    while (i <= n && n - i >= 32 && i <= y.len && y.len - i >= 32) decreases (n - i) {
+      val d0 = Vec<U8, 16>.loadLe(x, i) ^ Vec<U8, 16>.loadLe(y, i)
+      val d1 = Vec<U8, 16>.loadLe(x, i +% 16u64) ^ Vec<U8, 16>.loadLe(y, i +% 16u64)
+      if (anyNonZero(d0 | d1)) { return false }
+      i = i + 32
+    }
+    if (i <= n && n - i >= 16 && i <= y.len && y.len - i >= 16) {
       if (anyNonZero(Vec<U8, 16>.loadLe(x, i) ^ Vec<U8, 16>.loadLe(y, i))) { return false }
       i = i + 16
     }
@@ -330,6 +340,9 @@ fun sameBytes(x: &Bytes, y: &Bytes): Bool {
   if (n >= 8) {
     return ld64(x, 0) == ld64(y, 0) && ld64(x, n - 8) == ld64(y, n - 8)
   }
+  if (n >= 4) {
+    return ld32(x, 0) == ld32(y, 0) && ld32(x, n - 4) == ld32(y, n - 4)
+  }
   for (k in 0u64 until n) {
     if (x[k] != at(y, k)) { return false }
   }
@@ -337,16 +350,19 @@ fun sameBytes(x: &Bytes, y: &Bytes): Bool {
 }
 
 // a[ao .. ao + n) equals b[bo .. bo + n)
-fun bytesEqual(a: &Bytes, ao: U64, b: &Bytes, bo: U64, n: U64): Bool {
+inline fun bytesEqual(a: &Bytes, ao: U64, b: &Bytes, bo: U64, n: U64): Bool {
   if (ao > a.len || n > a.len - ao || bo > b.len || n > b.len - bo) { return false }
   sameBytes(a.sub(ao, n), b.sub(bo, n))
 }
 
-// a[ao .. ao + n) equals b[bo .. bo + n), 8 bytes at a time with no vector (so the static
+// a[ao .. ao + n) equals b[bo .. bo + n), 8/4 bytes at a time with no vector (so the static
 // lookup stays in the kernel's fragment: law static_lookup)
 fun wordsEqual(a: &Bytes, ao: U64, b: &Bytes, bo: U64, n: U64): Bool {
   if (ao > a.len || n > a.len - ao || bo > b.len || n > b.len - bo) { return false }
   if (n < 8) {
+    if (n >= 4) {
+      return ld32(a, ao) == ld32(b, bo) && ld32(a, ao +% (n - 4)) == ld32(b, bo +% (n - 4))
+    }
     for (k in 0u64 until n) {
       if (a[ao + k] != b[bo + k]) { return false }
     }
@@ -394,7 +410,7 @@ inline fun mix(h: U64, w: U64): U64 {
 // A hash of b[o .. o + n) for the encoder's index: every byte of a short string; of a long
 // one its length, first 16, middle 8 and last 16 bytes (a collision costs one comparison,
 // never a wrong index: every candidate is compared whole)
-fun hashBytes(b: &Bytes, o: U64, n: U64, seed: U64): U64 {
+inline fun hashBytes(b: &Bytes, o: U64, n: U64, seed: U64): U64 {
   var h = mix(seed, n)
   if (o > b.len || n > b.len - o) { return h & 0xFFFF_FFFFu64 }
   if (n >= 16) {
