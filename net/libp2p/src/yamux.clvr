@@ -136,6 +136,10 @@ fun yamuxInit(sess: &mut YamuxSession, isClient: Bool) {
 fun yamuxStreamCount(sess: &YamuxSession): U64 = sess.activeStreams
 
 private fun yamuxFindSlot(sess: &YamuxSession, sid: U32): U64 {
+  // IDs opened in sequence by one side sit at (sid - 1) / 2. Active IDs are unique, so a hit
+  // here is the slot the scan would find.
+  val guess = ((sid -% 1u32) >> 1).toU64() & 63u64
+  if (sess.streamStates[guess] != YST_FREE && sess.streamIds[guess] == sid) { return guess }
   for (i in 0u64 until YAMUX_MAX_STREAMS) {
     if (sess.streamStates[i] != YST_FREE && sess.streamIds[i] == sid) { return i }
   }
@@ -305,79 +309,59 @@ fun yamuxRecvFrame(sess: &mut YamuxSession, src: &Bytes, off: U64, ev: &mut Yamu
     if (p1 > src.len || bodyLen > src.len - p1) { return lpErr(LP_E_AGAIN, off) }
   }
 
-  var ids = sess.streamIds
-  var sts = sess.streamStates
-  var sws = sess.sendWins
-  var rws = sess.recvWins
-  var active = sess.activeStreams
+  // Work on this stream's values and commit them only after every check has passed.
+  val isSyn = (h.flags & YAMUX_FLAG_SYN) != 0u16
   var slot = yamuxFindSlot(sess, h.streamId)
-
-  // Handle SYN (remote opening a new stream)
-  if ((h.flags & YAMUX_FLAG_SYN) != 0u16) {
+  if (isSyn) {
+    // Remote opening a new stream
     if (!yamuxRemoteSynParityOk(sess.isClient != 0u8, h.streamId)) { return lpErr(LP_E_PROTO, off) }
     if (slot < YAMUX_MAX_STREAMS) { return lpErr(LP_E_PROTO, off) } // duplicate SYN
     slot = yamuxFindFreeSlot(sess)
-    if (slot >= YAMUX_MAX_STREAMS) { return lpErr(LP_E_LIMIT, active) }
-    ids[slot] = h.streamId
-    sts[slot] = YST_SYN_RECV
-    sws[slot] = YAMUX_INIT_WINDOW
-    rws[slot] = YAMUX_INIT_WINDOW
-    active = active +% 1u64
-  } else {
-    if (slot >= YAMUX_MAX_STREAMS) {
-      // RST on already-closed stream is benign; anything else is protocol/closed error
-      if ((h.flags & YAMUX_FLAG_RST) != 0u16) {
-        ev = YamuxEvent(h.ftype, h.flags, h.streamId, h.length, p1, bodyLen)
-        return p1 + bodyLen
-      }
-      return lpErr(LP_E_CLOSED, h.streamId.toU64())
+    if (slot >= YAMUX_MAX_STREAMS) { return lpErr(LP_E_LIMIT, sess.activeStreams) }
+  } else if (slot >= YAMUX_MAX_STREAMS) {
+    // RST on already-closed stream is benign; anything else is protocol/closed error
+    if ((h.flags & YAMUX_FLAG_RST) != 0u16) {
+      ev = YamuxEvent(h.ftype, h.flags, h.streamId, h.length, p1, bodyLen)
+      return p1 + bodyLen
     }
+    return lpErr(LP_E_CLOSED, h.streamId.toU64())
   }
   if (slot >= 64u64) { return lpErr(LP_E_PROTO, off) }
 
+  var state = if (isSyn) { YST_SYN_RECV } else { sess.streamStates[slot] }
+  var sendWin = if (isSyn) { YAMUX_INIT_WINDOW } else { sess.sendWins[slot] }
+  var recvWin = if (isSyn) { YAMUX_INIT_WINDOW } else { sess.recvWins[slot] }
+  var active = if (isSyn) { sess.activeStreams +% 1u64 } else { sess.activeStreams }
+
   // Handle ACK
-  if ((h.flags & YAMUX_FLAG_ACK) != 0u16 && sts[slot] == YST_SYN_SENT) {
-    sts[slot] = YST_OPEN
-  }
+  if ((h.flags & YAMUX_FLAG_ACK) != 0u16 && state == YST_SYN_SENT) { state = YST_OPEN }
 
   // Handle payload / window update
   if (h.ftype == YAMUX_TYPE_DATA) {
-    if (sts[slot] == YST_REMOTE_FIN || sts[slot] == YST_CLOSED) {
-      return lpErr(LP_E_CLOSED, h.streamId.toU64())
-    }
-    if (!yamuxWindowConsumeOk(rws[slot], bodyLen)) {
-      return lpErr(LP_E_FLOW, bodyLen)
-    }
-    rws[slot] = rws[slot] -% bodyLen
+    if (state == YST_REMOTE_FIN || state == YST_CLOSED) { return lpErr(LP_E_CLOSED, h.streamId.toU64()) }
+    if (!yamuxWindowConsumeOk(recvWin, bodyLen)) { return lpErr(LP_E_FLOW, bodyLen) }
+    recvWin = recvWin -% bodyLen
   } else if (h.ftype == YAMUX_TYPE_WINDOW_UPDATE) {
     val delta = h.length.toU64()
-    if (!yamuxWindowAddOk(sws[slot], delta)) {
-      return lpErr(LP_E_FLOW, delta)
-    }
-    sws[slot] = sws[slot] +% delta
+    if (!yamuxWindowAddOk(sendWin, delta)) { return lpErr(LP_E_FLOW, delta) }
+    sendWin = sendWin +% delta
   }
-
-  if ((h.flags & YAMUX_FLAG_SYN) != 0u16) { sess.ackPending[slot] = 1u8 }
 
   // Handle FIN / RST
   if ((h.flags & YAMUX_FLAG_RST) != 0u16) {
-    sts[slot] = YST_FREE
-    if (active > 0u64) { active = active - 1u64 }
+    state = YST_FREE
   } else if ((h.flags & YAMUX_FLAG_FIN) != 0u16) {
-    if (sts[slot] == YST_LOCAL_FIN) {
-      sts[slot] = YST_FREE
-      if (active > 0u64) { active = active - 1u64 }
-    } else {
-      sts[slot] = YST_REMOTE_FIN
-    }
+    state = if (state == YST_LOCAL_FIN) { YST_FREE } else { YST_REMOTE_FIN }
   }
+  if (state == YST_FREE && active > 0u64) { active = active - 1u64 }
 
-  if (sts[slot] == YST_FREE) { sess.ackPending[slot] = 0u8 }
+  if (state == YST_FREE) { sess.ackPending[slot] = 0u8 }
+  else if (isSyn) { sess.ackPending[slot] = 1u8 }
+  if (isSyn) { sess.streamIds[slot] = h.streamId }
+  sess.streamStates[slot] = state
+  sess.sendWins[slot] = sendWin
+  sess.recvWins[slot] = recvWin
   sess.activeStreams = active
-  sess.streamIds = ids
-  sess.streamStates = sts
-  sess.sendWins = sws
-  sess.recvWins = rws
   ev = YamuxEvent(h.ftype, h.flags, h.streamId, h.length, p1, bodyLen)
   p1 +% bodyLen
 }
