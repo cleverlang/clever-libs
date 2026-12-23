@@ -121,10 +121,40 @@ fun pbPutBytesBack(dst: &mut Bytes, o: U64, src: &Bytes, off: U64, len: U64): U6
   start
 }
 
+// Copy 8..64 bytes with overlapping fixed-width moves. Requires d.len == s.len.
+private inline fun pbCopyShort(d: &mut Bytes, s: &Bytes) {
+  val n = d.len
+  if (s.len != n || n < 8u64) { return }
+  if (n <= 16u64) {
+    val head = s.loadLe64(0u64)
+    val tail = s.loadLe64(n - 8u64)
+    d.storeLe64(0u64, head)
+    d.storeLe64(n - 8u64, tail)
+  } else if (n <= 32u64) {
+    Vec<U8, 16>.loadLe(s, 0u64).storeLe(d, 0u64)
+    Vec<U8, 16>.loadLe(s, n - 16u64).storeLe(d, n - 16u64)
+  } else {
+    Vec<U8, 16>.loadLe(s, 0u64).storeLe(d, 0u64)
+    Vec<U8, 16>.loadLe(s, 16u64).storeLe(d, 16u64)
+    Vec<U8, 16>.loadLe(s, n - 32u64).storeLe(d, n - 32u64)
+    Vec<U8, 16>.loadLe(s, n - 16u64).storeLe(d, n - 16u64)
+  }
+}
+
 // Write a length-delimited field `(tag, varint len, payload)` ending at `o`.
 fun pbPutLenFieldBack(dst: &mut Bytes, o: U64, field: U64, src: &Bytes, span: U64): U64 {
   val off = spanOff(span)
   val len = spanLen(span)
+  // One-byte tag and length around a short payload that fits. Everything else, errors
+  // included, takes the general writer below.
+  if (len >= 8u64 && len <= 64u64 && field >= 1u64 && field < 16u64 && dst.len <= MAX_LEN &&
+      o <= dst.len && len + 2u64 <= o && off <= src.len && len <= src.len - off) {
+    val start = o - len
+    pbCopyShort(dst.sub(start, len), src.sub(off, len))
+    dst[start - 1u64] = len.truncU8()
+    dst[start - 2u64] = ((field << 3) | WT_LEN).truncU8()
+    return start - 2u64
+  }
   val p1 = pbPutBytesBack(dst, o, src, off, len)
   val p2 = pbPutVarBack(dst, p1, len)
   pbPutTagBack(dst, p2, field, WT_LEN)

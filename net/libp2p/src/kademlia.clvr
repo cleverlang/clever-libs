@@ -31,9 +31,7 @@ private fun lpAbsorb256(st: &mut Array<U32, 8>, p: &mut Array<U8, 64>, used: U64
   if (u > 0u64) {
     val room = 64u64 - u
     val take = if (m.len < room) { m.len } else { room }
-    for (j in 0u64 until take) {
-      if (u +% j < 64u64 && j < m.len) { p[u +% j] = m[j] }
-    }
+    if (take > 0u64) { p.sub(u, take).copyFrom(m.sub(0u64, take)) }
     u = u +% take
     i = take
     if (u < 64u64) { return u }
@@ -51,16 +49,14 @@ private fun lpAbsorb256(st: &mut Array<U32, 8>, p: &mut Array<U8, 64>, used: U64
   val done = i +% 64u64 *% whole
   if (done > m.len) { return 0u64 }
   val rest = m.len - done
-  for (j in 0u64 until rest) {
-    if (j < 64u64 && done +% j < m.len) { p[j] = m[done +% j] }
-  }
+  if (rest > 0u64 && rest <= 64u64) { p.sub(0u64, rest).copyFrom(m.sub(done, rest)) }
   rest
 }
 
 private fun lpPad256(st: &mut Array<U32, 8>, p: &mut Array<U8, 64>, used: U64, total: U64) {
   if (used >= 64u64) { return }
   p[used] = 0x80u8
-  for (j in used +% 1u64 until 64u64) { p[j] = 0u8 }
+  p.sub(used + 1u64, 63u64 - used).fill(0u8)
   if (used >= 56u64) {
     sha256CompressHw(st, p)
     p.fill(0u8)
@@ -222,19 +218,13 @@ private fun kadDecodePeer(src: &Bytes, start: U64, end: U64, out: &mut KadPeer):
   while (p < end) decreases (end - p) {
     val w = ld64(src, p)
     val t1 = w & 0xFFu64
-    val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
-    val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
-    if (tl == 0u64 || !tagOk(tag)) { return err(E_TAG, p) }
-    val q = p + (tl & 7u64)
-    if (q <= p || q > end) { return err(E_TRUNCATED, p) }
-    val field = tagField(tag)
-    val wt = tagWire(tag)
-    if ((field == 1u64 || field == 2u64) && wt == WT_LEN) {
-      val (n, np) = rdVar(src, q, ld64(src, q))
-      if (np == 0u64 || np -% q > 5u64) { return err(E_VARINT, q) }
-      if (np > end || n > end - np) { return err(E_TRUNCATED, q) }
-      val span = spanPack(np, n)
-      if (field == 1u64) {
+    val n1 = (w >> 8) & 0xFFu64
+    // id (0x0A) and addrs (0x12) with a one-byte length that fits. Everything else, errors
+    // included, takes the general path.
+    if ((t1 == 0x0Au64 || t1 == 0x12u64) && n1 < 128u64 && end - p >= 2u64 && n1 <= end - p - 2u64) {
+      val np = p + 2u64
+      val span = spanPack(np, n1)
+      if (t1 == 0x0Au64) {
         out.id = span
       } else {
         val idx = out.addrCount.toU64()
@@ -242,21 +232,44 @@ private fun kadDecodePeer(src: &Bytes, start: U64, end: U64, out: &mut KadPeer):
         out.addrs[idx] = span
         out.addrCount = out.addrCount +% 1u32
       }
-      val nextP = np + n
-      if (nextP <= p || nextP > end) { return err(E_TRUNCATED, p) }
-      p = nextP
-    } else if (field == 3u64 && wt == WT_VARINT) {
-      val (v, np) = rdVar(src, q, ld64(src, q))
-      if (np == 0u64) { return err(E_VARINT, q) }
-      if (np <= p || np > end) { return err(E_TRUNCATED, q) }
-      if (v > 3u64) { return err(KAD_E_ENUM, q) }
-      out.connection = v.truncU32()
-      p = np
+      p = np + n1
     } else {
-      val np = skipField(src, q, end, tag, MAX_DEPTH)
-      if (isError(np)) { return np }
-      if (np <= p || np > end) { return err(E_TRUNCATED, p) }
-      p = np
+      val tag = if (t1 < 128u64) { t1 } else { tagVal(w) }
+      val tl = if (t1 < 128u64) { 1u64 } else { tagLen(w) }
+      if (tl == 0u64 || !tagOk(tag)) { return err(E_TAG, p) }
+      val q = p + (tl & 7u64)
+      if (q <= p || q > end) { return err(E_TRUNCATED, p) }
+      val field = tagField(tag)
+      val wt = tagWire(tag)
+      if ((field == 1u64 || field == 2u64) && wt == WT_LEN) {
+        val (n, np) = rdVar(src, q, ld64(src, q))
+        if (np == 0u64 || np -% q > 5u64) { return err(E_VARINT, q) }
+        if (np > end || n > end - np) { return err(E_TRUNCATED, q) }
+        val span = spanPack(np, n)
+        if (field == 1u64) {
+          out.id = span
+        } else {
+          val idx = out.addrCount.toU64()
+          if (idx >= KAD_MAX_ADDRS_PER_PEER) { return err(KAD_E_CAP, p) }
+          out.addrs[idx] = span
+          out.addrCount = out.addrCount +% 1u32
+        }
+        val nextP = np + n
+        if (nextP <= p || nextP > end) { return err(E_TRUNCATED, p) }
+        p = nextP
+      } else if (field == 3u64 && wt == WT_VARINT) {
+        val (v, np) = rdVar(src, q, ld64(src, q))
+        if (np == 0u64) { return err(E_VARINT, q) }
+        if (np <= p || np > end) { return err(E_TRUNCATED, q) }
+        if (v > 3u64) { return err(KAD_E_ENUM, q) }
+        out.connection = v.truncU32()
+        p = np
+      } else {
+        val np = skipField(src, q, end, tag, MAX_DEPTH)
+        if (isError(np)) { return np }
+        if (np <= p || np > end) { return err(E_TRUNCATED, p) }
+        p = np
+      }
     }
   }
   p
@@ -309,18 +322,20 @@ fun kadDecodeRange(src: &Bytes, start: U64, end: U64, out: &mut KadMessage): U64
       } else if (field == 8u64) {
         val idx = out.closerCount.toU64()
         if (idx >= KAD_MAX_PEERS_PER_MSG) { return err(KAD_E_CAP, p) }
-        var peer = kadPeerZero()
-        val r = kadDecodePeer(src, np, np + n, peer)
-        if (isError(r)) { return r }
-        out.closerPeers[idx] = peer
+        val r = kadDecodePeer(src, np, np + n, out.closerPeers[idx])
+        if (isError(r)) {
+          out.closerPeers[idx] = kadPeerZero()
+          return r
+        }
         out.closerCount = out.closerCount +% 1u32
       } else {
         val idx = out.providerCount.toU64()
         if (idx >= KAD_MAX_PEERS_PER_MSG) { return err(KAD_E_CAP, p) }
-        var peer = kadPeerZero()
-        val r = kadDecodePeer(src, np, np + n, peer)
-        if (isError(r)) { return r }
-        out.providerPeers[idx] = peer
+        val r = kadDecodePeer(src, np, np + n, out.providerPeers[idx])
+        if (isError(r)) {
+          out.providerPeers[idx] = kadPeerZero()
+          return r
+        }
         out.providerCount = out.providerCount +% 1u32
       }
       val nextP = np + n
@@ -637,17 +652,11 @@ private fun kadWriteEntry(e: &mut KadPeerEntry, peerId: &Bytes, keyHash: &Array<
   e.alive = 1u8
   e.bucket = b.truncU8()
   e.lastSeenTick = nowTick
-  e.keyHash = [
-    keyHash[0], keyHash[1], keyHash[2], keyHash[3], keyHash[4], keyHash[5], keyHash[6], keyHash[7],
-    keyHash[8], keyHash[9], keyHash[10], keyHash[11], keyHash[12], keyHash[13], keyHash[14], keyHash[15],
-    keyHash[16], keyHash[17], keyHash[18], keyHash[19], keyHash[20], keyHash[21], keyHash[22], keyHash[23],
-    keyHash[24], keyHash[25], keyHash[26], keyHash[27], keyHash[28], keyHash[29], keyHash[30], keyHash[31]
-  ]
+  e.keyHash.copyFrom(keyHash)
   val plen = if (peerId.len > KAD_MAX_PEER_ID) { KAD_MAX_PEER_ID } else { peerId.len }
   e.peerIdLen = plen.truncU8()
-  for (i in 0u64 until KAD_MAX_PEER_ID) {
-    e.peerId[i] = if (i < plen) { peerId[i] } else { 0u8 }
-  }
+  e.peerId.fill(0u8)
+  e.peerId.sub(0u64, plen).copyFrom(peerId.sub(0u64, plen))
 }
 
 // Insert or refresh a peer in the routing table.
