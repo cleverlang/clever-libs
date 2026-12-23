@@ -26,19 +26,24 @@ inline fun isAsciiAlpha(c: U8): Bool {
 fun cstrLen(buf: &Bytes, off: U64, maxLen: U64): U64 {
   if (off >= buf.len) { return 0u64 }
   val avail = buf.len - off
-  val lim = if (maxLen < avail) { maxLen } else { avail }
+  firstNul(buf.sub(off, if (maxLen < avail) { maxLen } else { avail }))
+}
+
+// Index of the first NUL of f, or f.len.
+fun firstNul(f: &Bytes): U64 {
+  val n = f.len
   val zero = Vec<U8, 16>.splat(0u8)
   var i = 0u64
-  while (i <= lim && lim - i >= 16u64) decreases (lim - i) {
-    val nb = nibbles(ldVec16(buf, off +% i).eq(zero))
+  while (i <= n && n - i >= 16u64) decreases (n - i) {
+    val nb = nibbles(ldVec16(f, i).eq(zero))
     if (nb != 0u64) { return i +% firstLane(nb) }
-    i = i +% 16u64
+    i = i + 16u64
   }
-  while (i < lim) decreases (lim - i) {
-    if (at(buf, off +% i) == 0u8) { return i }
-    i = i +% 1u64
+  while (i < n) decreases (n - i) {
+    if (at(f, i) == 0u8) { return i }
+    i = i + 1u64
   }
-  lim
+  n
 }
 
 // Combined SIMD scan of fixed tar header name[0..100): simultaneously finds NUL terminator
@@ -109,61 +114,126 @@ fun scanHeaderNameFast(buf: &Bytes, off: U64, maxLen: U64, flags: U64): U64 {
   if (sawDot) { 256u64 | maxLen } else { maxLen }
 }
 
+// Bit i is set if byte i of the 64 bytes a, b, c, d is NUL.
+inline fun nulMask64(a: Vec<U8, 16>, b: Vec<U8, 16>, c: Vec<U8, 16>, d: Vec<U8, 16>): U64 {
+  val z = Vec<U8, 16>.splat(0u8)
+  laneMask(a.eq(z)) | (laneMask(b.eq(z)) << 16) | (laneMask(c.eq(z)) << 32) | (laneMask(d.eq(z)) << 48)
+}
+
+// Length of the header name h[0..100) if it is 1..63 bytes long and plainly confined, else 0
+// (which only means: use scanHeaderNameFast). A component ".." needs two adjacent dots, so a
+// name without them, without '\\', without a leading '/' and without ':' at 1 passes every rule.
+fun plainNameLen(h: &Bytes): U64 {
+  if (h.len != BLOCK_SIZE) { return 0u64 }
+  if (h[0] == CH_SLASH || h[1] == CH_COLON) { return 0u64 }
+  val v0 = ldVec16(h, 0u64)
+  val v1 = ldVec16(h, 16u64)
+  val v2 = ldVec16(h, 32u64)
+  val v3 = ldVec16(h, 48u64)
+  val nul = nulMask64(v0, v1, v2, v3)
+  if (nul == 0u64) { return 0u64 }
+  // A '\\' or two adjacent dots, up to the pair (63, 64); what follows the NUL only costs a retry.
+  val bs = Vec<U8, 16>.splat(CH_BSLASH)
+  val dot = Vec<U8, 16>.splat(CH_DOT)
+  val d0 = v0.eq(dot) & ldVec16(h, 1u64).eq(dot)
+  val d1 = v1.eq(dot) & ldVec16(h, 17u64).eq(dot)
+  val d2 = v2.eq(dot) & ldVec16(h, 33u64).eq(dot)
+  val d3 = v3.eq(dot) & ldVec16(h, 49u64).eq(dot)
+  val bad = Vec<U64, 2>.from(((v0.eq(bs) | v1.eq(bs)) | (v2.eq(bs) | v3.eq(bs))) | ((d0 | d1) | (d2 | d3)))
+  if ((bad.lane(0) | bad.lane(1)) != 0u64) { return 0u64 }
+  ctz(nul)
+}
+
 // Validate that buf[off .. off + len) has no ".." component, no NUL, no leading '/', no '\\'.
 // Returns 0 if valid, or err(E_PATH_*).
 fun validatePathSlice(buf: &Bytes, off: U64, len: U64, flags: U64): U64 {
   if (off > buf.len || buf.len - off < len) { return err(E_TRUNCATED) }
+  validatePath(buf.sub(off, len), flags)
+}
+
+fun validatePath(p: &Bytes, flags: U64): U64 {
+  val len = p.len
   if (len == 0u64) { return err(E_PATH_EMPTY) }
   val allowBs = (flags & F_ALLOW_BACKSLASH) != 0u64
   val relax = (flags & F_RELAX_PATHS) != 0u64
-  val c0 = at(buf, off)
+  val c0 = at(p, 0u64)
   if (c0 == 0u8) { return err(E_PATH_NUL) }
   if (!relax) {
     if (c0 == CH_SLASH) { return err(E_PATH_ABSOLUTE) }
     if (!allowBs) {
       if (c0 == CH_BSLASH) { return err(E_PATH_TRAVERSAL) }
-      if (len >= 2u64 && isAsciiAlpha(c0) && at(buf, off +% 1u64) == CH_COLON) {
+      if (len >= 2u64 && isAsciiAlpha(c0) && at(p, 1u64) == CH_COLON) {
         return err(E_PATH_ABSOLUTE)
       }
     }
   }
 
-  // SIMD fast scan: if no NUL, no '.', no '\\', return 0 immediately!
+  // One pass for NUL, '\\' and two adjacent dots, without which no component is "..".
   val vZero = Vec<U8, 16>.splat(0u8)
   val vDot = Vec<U8, 16>.splat(CH_DOT)
-  val vBs = Vec<U8, 16>.splat(CH_BSLASH)
+  val vBs = Vec<U8, 16>.splat(if (relax || allowBs) { 0u8 } else { CH_BSLASH })
   var i = 0u64
-  var needDotCheck = false
+  var prevDot = 0u64
+  var dots = 0u64
   while (i <= len && len - i >= 16u64) decreases (len - i) {
-    val v = ldVec16(buf, off +% i)
-    val m = if (relax) { v.eq(vZero) }
-      else if (allowBs) { v.eq(vZero) | v.eq(vDot) }
-      else { v.eq(vZero) | v.eq(vDot) | v.eq(vBs) }
-    val nb = nibbles(m)
-    if (nb != 0u64) {
-      if (nibbles(v.eq(vZero)) != 0u64) { return err(E_PATH_NUL) }
-      if (!relax && !allowBs && nibbles(v.eq(vBs)) != 0u64) { return err(E_PATH_TRAVERSAL) }
-      needDotCheck = true
+    val v = ldVec16(p, i)
+    val zero = v.eq(vZero)
+    val bad = Vec<U64, 2>.from(zero | v.eq(vBs))
+    if ((bad.lane(0) | bad.lane(1)) != 0u64) {
+      return err(if (nibbles(zero) != 0u64) { E_PATH_NUL } else { E_PATH_TRAVERSAL })
     }
-    i = i +% 16u64
+    val d = laneMask(v.eq(vDot))
+    dots = dots | (d & ((d << 1) | prevDot))
+    prevDot = d >> 15
+    i = i + 16u64
+  }
+  // Last 1..15 bytes of a longer path: the 16 bytes that end at len. A forbidden byte there is
+  // left to the loop below, which reports the first one.
+  if (i < len && len >= 16u64) {
+    val v = ldVec16(p, len -% 16u64)
+    val bad = Vec<U64, 2>.from(v.eq(vZero) | v.eq(vBs))
+    if ((bad.lane(0) | bad.lane(1)) == 0u64) {
+      val d = laneMask(v.eq(vDot))
+      dots = dots | (d & (d << 1))
+      i = len
+    }
   }
   while (i < len) decreases (len - i) {
-    val c = at(buf, off +% i)
+    val c = at(p, i)
     if (c == 0u8) { return err(E_PATH_NUL) }
     if (!relax && !allowBs && c == CH_BSLASH) { return err(E_PATH_TRAVERSAL) }
-    if (!relax && c == CH_DOT) { needDotCheck = true }
+    val d = if (c == CH_DOT) { 1u64 } else { 0u64 }
+    dots = dots | (d & prevDot)
+    prevDot = d
     i = i +% 1u64
   }
-  if (relax || !needDotCheck) { return 0u64 }
+  if (relax || dots == 0u64) { return 0u64 }
 
   // Exact component scan for ".."
-  validateDotDotOnly(buf, off, len)
+  validateDotDotOnly(p, 0u64, len)
+}
+
+// True if two adjacent bytes of buf[off .. off + len) are dots; true as well for len < 17.
+fun adjacentDots(buf: &Bytes, off: U64, len: U64): Bool {
+  if (len < 17u64 || off > buf.len || buf.len - off < len) { return true }
+  val dot = Vec<U8, 16>.splat(CH_DOT)
+  var acc = Vec<U8, 16>.splat(0u8)
+  var i = 0u64
+  while (i <= len && len - i >= 17u64) decreases (len - i) { // pairs (i, i + 1) .. (i + 15, i + 16)
+    acc = acc | (ldVec16(buf, off +% i).eq(dot) & ldVec16(buf, off +% i +% 1u64).eq(dot))
+    i = i +% 16u64
+  }
+  // the pairs that end at the last byte
+  acc = acc | (ldVec16(buf, off +% len -% 17u64).eq(dot) & ldVec16(buf, off +% len -% 16u64).eq(dot))
+  val q = Vec<U64, 2>.from(acc)
+  (q.lane(0) | q.lane(1)) != 0u64
 }
 
 // Check whether any slash-separated component in buf[off .. off + len) equals "..".
 // Returns 0 if safe, or err(E_PATH_TRAVERSAL).
 fun validateDotDotOnly(buf: &Bytes, off: U64, len: U64): U64 {
   if (off > buf.len || buf.len - off < len) { return err(E_TRUNCATED) }
+  if (len >= 17u64 && !adjacentDots(buf, off, len)) { return 0u64 }
   var compStart = 0u64
   for (i in 0u64 until len) {
     if (at(buf, off +% i) == CH_SLASH) {
@@ -212,6 +282,38 @@ fun pathParentDepth(buf: &Bytes, off: U64, len: U64): U64 {
   if (comps > 0u64) { comps -% 1u64 } else { 0u64 }
 }
 
+// pathParentDepth(buf, off, len) >= need, usually decided within the first need + 1 components.
+fun parentDepthAtLeast(buf: &Bytes, off: U64, len: U64, need: U64): Bool {
+  if (off > buf.len || buf.len - off < len) { return false }
+  var done = 0u64
+  var start = 0u64
+  for (i in 0u64 until len) {
+    if (at(buf, off +% i) == CH_SLASH) {
+      if (i -% start > 1u64) { done = done +% 1u64 } // one-byte components may be ".", left out here
+      start = i +% 1u64
+      if (done >= need) {
+        // one more component that is not "." makes `done` of them parents
+        val c = at(buf, off +% start)
+        if (start < len && c != CH_SLASH && c != CH_DOT) { return true }
+        break
+      }
+    }
+  }
+  pathParentDepth(buf, off, len) >= need
+}
+
+// Number of "../" steps at the start of buf[off .. off + len).
+fun leadingUps(buf: &Bytes, off: U64, len: U64): U64 {
+  var n = 0u64
+  var i = 0u64
+  while (i <= len && len - i >= 3u64) decreases (len - i) {
+    if (at(buf, off +% i) != CH_DOT || at(buf, off +% i +% 1u64) != CH_DOT || at(buf, off +% i +% 2u64) != CH_SLASH) { return n }
+    n = n +% 1u64
+    i = i + 3u64
+  }
+  n
+}
+
 // Validate a symlink target resolved relative to the parent directory of entry_path.
 // Rejects empty target, NULs, absolute targets, Windows drive/backslash in strict mode,
 // and any ".." step that would drop depth below 0 (escaping the archive root).
@@ -226,6 +328,17 @@ fun validateSymlinkTarget(
   }
   val relax = (flags & F_RELAX_PATHS) != 0u64
   val allowBs = (flags & F_ALLOW_BACKSLASH) != 0u64
+
+  // Plain target: only leading "../" steps, no more of them than the entry has parent directories,
+  // then a relative path without two adjacent dots. Depth never falls again after the steps.
+  if (!relax && tLen < 256u64 && at(tBuf, tOff) != CH_SLASH && at(tBuf, tOff +% 1u64) != CH_COLON) {
+    val ups = leadingUps(tBuf, tOff, tLen)
+    val rest = ups *% 3u64
+    if (rest < tLen && isError(validatePathSlice(tBuf, tOff +% rest, tLen -% rest, 0u64)) == false
+        && (ups == 0u64 || parentDepthAtLeast(pBuf, pOff, pLen, ups))) {
+      return 0u64
+    }
+  }
 
   // Reject embedded NULs even in relaxed mode
   for (k in 0u64 until tLen) {
