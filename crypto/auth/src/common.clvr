@@ -125,6 +125,11 @@ fun utf8ValidRange(b: &Bytes, off: U64, len: U64): Bool {
   if (off > b.len || len > b.len - off) { return false }
   val end = off +% len
   var p = off
+  // Leading ASCII, 8 bytes at a time (text keys and values are nearly always all ASCII)
+  while (p < end && end - p >= 8u64) decreases (end - p) {
+    if ((ld64Le(b, p) & 0x8080_8080_8080_8080u64) != 0u64) { break }
+    p = p + 8u64
+  }
   while (p < end) decreases (end - p) {
     val c0 = at(b, p)
     if (c0 < 0x80u8) {

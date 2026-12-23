@@ -27,6 +27,10 @@ law cbor_minimal_unique(ai1: U8, ai2: U8, v: U64):
   !(cborArgIsMinimal(ai1, v) && cborArgIsMinimal(ai2, v)) || (ai1 == ai2)
   proof by bv
 
+law cbor_short_head(ib: U8):
+  !cborIsShortHead(ib) || (cborArgIsMinimal(ib & 31u8, (ib & 31u8).toU64()) && cborHeadLen((ib & 31u8).toU64()) == 1u64)
+  proof by bv
+
 law cbor_head_len_valid(v: U64):
   cborHeadLen(v) == 1u64 || cborHeadLen(v) == 2u64 || cborHeadLen(v) == 3u64 || cborHeadLen(v) == 5u64 || cborHeadLen(v) == 9u64
   proof by bv
