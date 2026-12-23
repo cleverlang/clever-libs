@@ -253,6 +253,336 @@ private fun keccakInterleaved3(
   s2[24] = as24
 }
 
+// ---- Eight-way Keccak-f[1600] in 512-bit registers (AVX-512 builds) ----
+//
+// Word w of lane l is s[8w + l]. The whole state stays in 25 vector registers.
+
+fun keccakF1600x8Secret(s: &mut Array<Secret<U64>, 200>) {
+  var a0 = Vec<U64, 8>.load(s, 0)
+  var a1 = Vec<U64, 8>.load(s, 8)
+  var a2 = Vec<U64, 8>.load(s, 16)
+  var a3 = Vec<U64, 8>.load(s, 24)
+  var a4 = Vec<U64, 8>.load(s, 32)
+  var a5 = Vec<U64, 8>.load(s, 40)
+  var a6 = Vec<U64, 8>.load(s, 48)
+  var a7 = Vec<U64, 8>.load(s, 56)
+  var a8 = Vec<U64, 8>.load(s, 64)
+  var a9 = Vec<U64, 8>.load(s, 72)
+  var a10 = Vec<U64, 8>.load(s, 80)
+  var a11 = Vec<U64, 8>.load(s, 88)
+  var a12 = Vec<U64, 8>.load(s, 96)
+  var a13 = Vec<U64, 8>.load(s, 104)
+  var a14 = Vec<U64, 8>.load(s, 112)
+  var a15 = Vec<U64, 8>.load(s, 120)
+  var a16 = Vec<U64, 8>.load(s, 128)
+  var a17 = Vec<U64, 8>.load(s, 136)
+  var a18 = Vec<U64, 8>.load(s, 144)
+  var a19 = Vec<U64, 8>.load(s, 152)
+  var a20 = Vec<U64, 8>.load(s, 160)
+  var a21 = Vec<U64, 8>.load(s, 168)
+  var a22 = Vec<U64, 8>.load(s, 176)
+  var a23 = Vec<U64, 8>.load(s, 184)
+  var a24 = Vec<U64, 8>.load(s, 192)
+  for (r in 0u64 until 24u64) {
+    val c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20
+    val c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21
+    val c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22
+    val c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23
+    val c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24
+    val d0 = c4 ^ rotl(c1, 1)
+    val d1 = c0 ^ rotl(c2, 1)
+    val d2 = c1 ^ rotl(c3, 1)
+    val d3 = c2 ^ rotl(c4, 1)
+    val d4 = c3 ^ rotl(c0, 1)
+    val b0 = a0 ^ d0
+    val b1 = rotl(a6 ^ d1, 44)
+    val b2 = rotl(a12 ^ d2, 43)
+    val b3 = rotl(a18 ^ d3, 21)
+    val b4 = rotl(a24 ^ d4, 14)
+    val b5 = rotl(a3 ^ d3, 28)
+    val b6 = rotl(a9 ^ d4, 20)
+    val b7 = rotl(a10 ^ d0, 3)
+    val b8 = rotl(a16 ^ d1, 45)
+    val b9 = rotl(a22 ^ d2, 61)
+    val b10 = rotl(a1 ^ d1, 1)
+    val b11 = rotl(a7 ^ d2, 6)
+    val b12 = rotl(a13 ^ d3, 25)
+    val b13 = rotl(a19 ^ d4, 8)
+    val b14 = rotl(a20 ^ d0, 18)
+    val b15 = rotl(a4 ^ d4, 27)
+    val b16 = rotl(a5 ^ d0, 36)
+    val b17 = rotl(a11 ^ d1, 10)
+    val b18 = rotl(a17 ^ d2, 15)
+    val b19 = rotl(a23 ^ d3, 56)
+    val b20 = rotl(a2 ^ d2, 62)
+    val b21 = rotl(a8 ^ d3, 55)
+    val b22 = rotl(a14 ^ d4, 39)
+    val b23 = rotl(a15 ^ d0, 41)
+    val b24 = rotl(a21 ^ d1, 2)
+    a0 = b0 ^ (b2 & ~b1) ^ Vec<U64, 8>.splat(KECCAK_RC[r])
+    a1 = b1 ^ (b3 & ~b2)
+    a2 = b2 ^ (b4 & ~b3)
+    a3 = b3 ^ (b0 & ~b4)
+    a4 = b4 ^ (b1 & ~b0)
+    a5 = b5 ^ (b7 & ~b6)
+    a6 = b6 ^ (b8 & ~b7)
+    a7 = b7 ^ (b9 & ~b8)
+    a8 = b8 ^ (b5 & ~b9)
+    a9 = b9 ^ (b6 & ~b5)
+    a10 = b10 ^ (b12 & ~b11)
+    a11 = b11 ^ (b13 & ~b12)
+    a12 = b12 ^ (b14 & ~b13)
+    a13 = b13 ^ (b10 & ~b14)
+    a14 = b14 ^ (b11 & ~b10)
+    a15 = b15 ^ (b17 & ~b16)
+    a16 = b16 ^ (b18 & ~b17)
+    a17 = b17 ^ (b19 & ~b18)
+    a18 = b18 ^ (b15 & ~b19)
+    a19 = b19 ^ (b16 & ~b15)
+    a20 = b20 ^ (b22 & ~b21)
+    a21 = b21 ^ (b23 & ~b22)
+    a22 = b22 ^ (b24 & ~b23)
+    a23 = b23 ^ (b20 & ~b24)
+    a24 = b24 ^ (b21 & ~b20)
+  }
+  a0.store(s, 0)
+  a1.store(s, 8)
+  a2.store(s, 16)
+  a3.store(s, 24)
+  a4.store(s, 32)
+  a5.store(s, 40)
+  a6.store(s, 48)
+  a7.store(s, 56)
+  a8.store(s, 64)
+  a9.store(s, 72)
+  a10.store(s, 80)
+  a11.store(s, 88)
+  a12.store(s, 96)
+  a13.store(s, 104)
+  a14.store(s, 112)
+  a15.store(s, 120)
+  a16.store(s, 128)
+  a17.store(s, 136)
+  a18.store(s, 144)
+  a19.store(s, 152)
+  a20.store(s, 160)
+  a21.store(s, 168)
+  a22.store(s, 176)
+  a23.store(s, 184)
+  a24.store(s, 192)
+}
+
+// One SHAKE256 block on zero capacity: reads 17 words and writes only the first four.
+fun keccakF1600x8ShortSecret(s: &mut Array<Secret<U64>, 136>) {
+  var a0 = Vec<U64, 8>.load(s, 0)
+  var a1 = Vec<U64, 8>.load(s, 8)
+  var a2 = Vec<U64, 8>.load(s, 16)
+  var a3 = Vec<U64, 8>.load(s, 24)
+  var a4 = Vec<U64, 8>.load(s, 32)
+  var a5 = Vec<U64, 8>.load(s, 40)
+  var a6 = Vec<U64, 8>.load(s, 48)
+  var a7 = Vec<U64, 8>.load(s, 56)
+  var a8 = Vec<U64, 8>.load(s, 64)
+  var a9 = Vec<U64, 8>.load(s, 72)
+  var a10 = Vec<U64, 8>.load(s, 80)
+  var a11 = Vec<U64, 8>.load(s, 88)
+  var a12 = Vec<U64, 8>.load(s, 96)
+  var a13 = Vec<U64, 8>.load(s, 104)
+  var a14 = Vec<U64, 8>.load(s, 112)
+  var a15 = Vec<U64, 8>.load(s, 120)
+  var a16 = Vec<U64, 8>.load(s, 128)
+  var a17: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0u64)
+  var a18: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0u64)
+  var a19: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0u64)
+  var a20: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0u64)
+  var a21: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0u64)
+  var a22: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0u64)
+  var a23: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0u64)
+  var a24: Secret<Vec<U64, 8>> = Vec<U64, 8>.splat(0u64)
+  for (r in 0u64 until 24u64) {
+    val c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20
+    val c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21
+    val c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22
+    val c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23
+    val c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24
+    val d0 = c4 ^ rotl(c1, 1)
+    val d1 = c0 ^ rotl(c2, 1)
+    val d2 = c1 ^ rotl(c3, 1)
+    val d3 = c2 ^ rotl(c4, 1)
+    val d4 = c3 ^ rotl(c0, 1)
+    val b0 = a0 ^ d0
+    val b1 = rotl(a6 ^ d1, 44)
+    val b2 = rotl(a12 ^ d2, 43)
+    val b3 = rotl(a18 ^ d3, 21)
+    val b4 = rotl(a24 ^ d4, 14)
+    val b5 = rotl(a3 ^ d3, 28)
+    val b6 = rotl(a9 ^ d4, 20)
+    val b7 = rotl(a10 ^ d0, 3)
+    val b8 = rotl(a16 ^ d1, 45)
+    val b9 = rotl(a22 ^ d2, 61)
+    val b10 = rotl(a1 ^ d1, 1)
+    val b11 = rotl(a7 ^ d2, 6)
+    val b12 = rotl(a13 ^ d3, 25)
+    val b13 = rotl(a19 ^ d4, 8)
+    val b14 = rotl(a20 ^ d0, 18)
+    val b15 = rotl(a4 ^ d4, 27)
+    val b16 = rotl(a5 ^ d0, 36)
+    val b17 = rotl(a11 ^ d1, 10)
+    val b18 = rotl(a17 ^ d2, 15)
+    val b19 = rotl(a23 ^ d3, 56)
+    val b20 = rotl(a2 ^ d2, 62)
+    val b21 = rotl(a8 ^ d3, 55)
+    val b22 = rotl(a14 ^ d4, 39)
+    val b23 = rotl(a15 ^ d0, 41)
+    val b24 = rotl(a21 ^ d1, 2)
+    a0 = b0 ^ (b2 & ~b1) ^ Vec<U64, 8>.splat(KECCAK_RC[r])
+    a1 = b1 ^ (b3 & ~b2)
+    a2 = b2 ^ (b4 & ~b3)
+    a3 = b3 ^ (b0 & ~b4)
+    a4 = b4 ^ (b1 & ~b0)
+    a5 = b5 ^ (b7 & ~b6)
+    a6 = b6 ^ (b8 & ~b7)
+    a7 = b7 ^ (b9 & ~b8)
+    a8 = b8 ^ (b5 & ~b9)
+    a9 = b9 ^ (b6 & ~b5)
+    a10 = b10 ^ (b12 & ~b11)
+    a11 = b11 ^ (b13 & ~b12)
+    a12 = b12 ^ (b14 & ~b13)
+    a13 = b13 ^ (b10 & ~b14)
+    a14 = b14 ^ (b11 & ~b10)
+    a15 = b15 ^ (b17 & ~b16)
+    a16 = b16 ^ (b18 & ~b17)
+    a17 = b17 ^ (b19 & ~b18)
+    a18 = b18 ^ (b15 & ~b19)
+    a19 = b19 ^ (b16 & ~b15)
+    a20 = b20 ^ (b22 & ~b21)
+    a21 = b21 ^ (b23 & ~b22)
+    a22 = b22 ^ (b24 & ~b23)
+    a23 = b23 ^ (b20 & ~b24)
+    a24 = b24 ^ (b21 & ~b20)
+  }
+  a0.store(s, 0)
+  a1.store(s, 8)
+  a2.store(s, 16)
+  a3.store(s, 24)
+}
+
+// Public states take the same permutation without the Secret label.
+fun keccakF1600x8(s: &mut Array<U64, 200>) {
+  var a0 = Vec<U64, 8>.load(s, 0)
+  var a1 = Vec<U64, 8>.load(s, 8)
+  var a2 = Vec<U64, 8>.load(s, 16)
+  var a3 = Vec<U64, 8>.load(s, 24)
+  var a4 = Vec<U64, 8>.load(s, 32)
+  var a5 = Vec<U64, 8>.load(s, 40)
+  var a6 = Vec<U64, 8>.load(s, 48)
+  var a7 = Vec<U64, 8>.load(s, 56)
+  var a8 = Vec<U64, 8>.load(s, 64)
+  var a9 = Vec<U64, 8>.load(s, 72)
+  var a10 = Vec<U64, 8>.load(s, 80)
+  var a11 = Vec<U64, 8>.load(s, 88)
+  var a12 = Vec<U64, 8>.load(s, 96)
+  var a13 = Vec<U64, 8>.load(s, 104)
+  var a14 = Vec<U64, 8>.load(s, 112)
+  var a15 = Vec<U64, 8>.load(s, 120)
+  var a16 = Vec<U64, 8>.load(s, 128)
+  var a17 = Vec<U64, 8>.load(s, 136)
+  var a18 = Vec<U64, 8>.load(s, 144)
+  var a19 = Vec<U64, 8>.load(s, 152)
+  var a20 = Vec<U64, 8>.load(s, 160)
+  var a21 = Vec<U64, 8>.load(s, 168)
+  var a22 = Vec<U64, 8>.load(s, 176)
+  var a23 = Vec<U64, 8>.load(s, 184)
+  var a24 = Vec<U64, 8>.load(s, 192)
+  for (r in 0u64 until 24u64) {
+    val c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20
+    val c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21
+    val c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22
+    val c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23
+    val c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24
+    val d0 = c4 ^ rotl(c1, 1)
+    val d1 = c0 ^ rotl(c2, 1)
+    val d2 = c1 ^ rotl(c3, 1)
+    val d3 = c2 ^ rotl(c4, 1)
+    val d4 = c3 ^ rotl(c0, 1)
+    val b0 = a0 ^ d0
+    val b1 = rotl(a6 ^ d1, 44)
+    val b2 = rotl(a12 ^ d2, 43)
+    val b3 = rotl(a18 ^ d3, 21)
+    val b4 = rotl(a24 ^ d4, 14)
+    val b5 = rotl(a3 ^ d3, 28)
+    val b6 = rotl(a9 ^ d4, 20)
+    val b7 = rotl(a10 ^ d0, 3)
+    val b8 = rotl(a16 ^ d1, 45)
+    val b9 = rotl(a22 ^ d2, 61)
+    val b10 = rotl(a1 ^ d1, 1)
+    val b11 = rotl(a7 ^ d2, 6)
+    val b12 = rotl(a13 ^ d3, 25)
+    val b13 = rotl(a19 ^ d4, 8)
+    val b14 = rotl(a20 ^ d0, 18)
+    val b15 = rotl(a4 ^ d4, 27)
+    val b16 = rotl(a5 ^ d0, 36)
+    val b17 = rotl(a11 ^ d1, 10)
+    val b18 = rotl(a17 ^ d2, 15)
+    val b19 = rotl(a23 ^ d3, 56)
+    val b20 = rotl(a2 ^ d2, 62)
+    val b21 = rotl(a8 ^ d3, 55)
+    val b22 = rotl(a14 ^ d4, 39)
+    val b23 = rotl(a15 ^ d0, 41)
+    val b24 = rotl(a21 ^ d1, 2)
+    a0 = b0 ^ (b2 & ~b1) ^ Vec<U64, 8>.splat(KECCAK_RC[r])
+    a1 = b1 ^ (b3 & ~b2)
+    a2 = b2 ^ (b4 & ~b3)
+    a3 = b3 ^ (b0 & ~b4)
+    a4 = b4 ^ (b1 & ~b0)
+    a5 = b5 ^ (b7 & ~b6)
+    a6 = b6 ^ (b8 & ~b7)
+    a7 = b7 ^ (b9 & ~b8)
+    a8 = b8 ^ (b5 & ~b9)
+    a9 = b9 ^ (b6 & ~b5)
+    a10 = b10 ^ (b12 & ~b11)
+    a11 = b11 ^ (b13 & ~b12)
+    a12 = b12 ^ (b14 & ~b13)
+    a13 = b13 ^ (b10 & ~b14)
+    a14 = b14 ^ (b11 & ~b10)
+    a15 = b15 ^ (b17 & ~b16)
+    a16 = b16 ^ (b18 & ~b17)
+    a17 = b17 ^ (b19 & ~b18)
+    a18 = b18 ^ (b15 & ~b19)
+    a19 = b19 ^ (b16 & ~b15)
+    a20 = b20 ^ (b22 & ~b21)
+    a21 = b21 ^ (b23 & ~b22)
+    a22 = b22 ^ (b24 & ~b23)
+    a23 = b23 ^ (b20 & ~b24)
+    a24 = b24 ^ (b21 & ~b20)
+  }
+  a0.store(s, 0)
+  a1.store(s, 8)
+  a2.store(s, 16)
+  a3.store(s, 24)
+  a4.store(s, 32)
+  a5.store(s, 40)
+  a6.store(s, 48)
+  a7.store(s, 56)
+  a8.store(s, 64)
+  a9.store(s, 72)
+  a10.store(s, 80)
+  a11.store(s, 88)
+  a12.store(s, 96)
+  a13.store(s, 104)
+  a14.store(s, 112)
+  a15.store(s, 120)
+  a16.store(s, 128)
+  a17.store(s, 136)
+  a18.store(s, 144)
+  a19.store(s, 152)
+  a20.store(s, 160)
+  a21.store(s, 168)
+  a22.store(s, 176)
+  a23.store(s, 184)
+  a24.store(s, 192)
+}
+
 fun keccakF1600(s: &mut Array<U64, 25>) {
   keccakP1600(s)
 }
@@ -401,21 +731,6 @@ inline fun shake128Start34x4(
   Vec<U64, 4>(c0.toU64() | 0x1F0000u64, c1.toU64() | 0x1F0000u64,
               c2.toU64() | 0x1F0000u64, c3.toU64() | 0x1F0000u64).store(s, 16u64)
   Vec<U64, 4>.splat(0x8000000000000000u64).store(s, 80u64)
-}
-
-inline fun shake128Block4(
-  s: &mut Array<U64, 100>,
-  out0: &mut Array<U8, 168>, out1: &mut Array<U8, 168>,
-  out2: &mut Array<U8, 168>, out3: &mut Array<U8, 168>
-) {
-  keccakP1600x4(s)
-  for (i in 0u64 until 21u64) {
-    val lane = Vec<U64, 4>.load(s, 4u64 * i)
-    out0.storeLe64(8u64 * i, lane.lane(0))
-    out1.storeLe64(8u64 * i, lane.lane(1))
-    out2.storeLe64(8u64 * i, lane.lane(2))
-    out3.storeLe64(8u64 * i, lane.lane(3))
-  }
 }
 
 // Start SHAKE128 on a 34-byte public seed (rho || j || i, used by both ML-KEM and ML-DSA).
@@ -615,17 +930,6 @@ inline fun shake256Block2Secret(
   }
 }
 
-// ML-KEM and ML-DSA each use consecutive nonces within a batch.
-inline fun shake256StartSecret33x4(s: &mut Array<Secret<U64>, 100>, seed: &Array<Secret<U8>, 32>, nonce: U8) {
-  s.fill(0u64)
-  for (i in 0u64 until 4u64) {
-    Vec<U64, 4>.splat(seed.loadLe64(8u64 * i)).store(s, 4u64 * i)
-  }
-  val nonces = Vec<U64, 4>(nonce.toU64(), (nonce +% 1u8).toU64(), (nonce +% 2u8).toU64(), (nonce +% 3u8).toU64())
-  (nonces | Vec<U64, 4>.splat(0x1F00u64)).store(s, 16u64)
-  Vec<U64, 4>.splat(0x8000000000000000u64).store(s, 64u64)
-}
-
 inline fun shake256StartSecret66x4(s: &mut Array<Secret<U64>, 100>, seed: &Array<Secret<U8>, 64>, nonce: U16) {
   s.fill(0u64)
   for (i in 0u64 until 8u64) {
@@ -648,6 +952,146 @@ inline fun shake256Block4Secret(
     out1.storeLe64(8u64 * i, lane.lane(1))
     out2.storeLe64(8u64 * i, lane.lane(2))
     out3.storeLe64(8u64 * i, lane.lane(3))
+  }
+}
+
+// ---- Eight-lane sponge input and output (AVX-512 builds) ----
+//
+// Lane l of a squeezed block is written at a fixed stride. Every lane is stored as whole
+// 64-byte rows, so the bytes after the block up to the stride are overwritten too.
+
+private inline fun laneRows8(
+  out: &mut Array<U8, 1536>, off: U64,
+  w0: Vec<U64, 8>, w1: Vec<U64, 8>, w2: Vec<U64, 8>, w3: Vec<U64, 8>,
+  w4: Vec<U64, 8>, w5: Vec<U64, 8>, w6: Vec<U64, 8>, w7: Vec<U64, 8>
+) {
+  // Always in range: this lets the compiler drop the bounds checks below.
+  if (off > 128u64) { return }
+  val t0 = shuffle2(w0, w1, 0, 8, 2, 10, 4, 12, 6, 14)
+  val t1 = shuffle2(w0, w1, 1, 9, 3, 11, 5, 13, 7, 15)
+  val t2 = shuffle2(w2, w3, 0, 8, 2, 10, 4, 12, 6, 14)
+  val t3 = shuffle2(w2, w3, 1, 9, 3, 11, 5, 13, 7, 15)
+  val t4 = shuffle2(w4, w5, 0, 8, 2, 10, 4, 12, 6, 14)
+  val t5 = shuffle2(w4, w5, 1, 9, 3, 11, 5, 13, 7, 15)
+  val t6 = shuffle2(w6, w7, 0, 8, 2, 10, 4, 12, 6, 14)
+  val t7 = shuffle2(w6, w7, 1, 9, 3, 11, 5, 13, 7, 15)
+  val u0 = shuffle2(t0, t2, 0, 1, 8, 9, 4, 5, 12, 13)
+  val u2 = shuffle2(t0, t2, 2, 3, 10, 11, 6, 7, 14, 15)
+  val u1 = shuffle2(t1, t3, 0, 1, 8, 9, 4, 5, 12, 13)
+  val u3 = shuffle2(t1, t3, 2, 3, 10, 11, 6, 7, 14, 15)
+  val u4 = shuffle2(t4, t6, 0, 1, 8, 9, 4, 5, 12, 13)
+  val u6 = shuffle2(t4, t6, 2, 3, 10, 11, 6, 7, 14, 15)
+  val u5 = shuffle2(t5, t7, 0, 1, 8, 9, 4, 5, 12, 13)
+  val u7 = shuffle2(t5, t7, 2, 3, 10, 11, 6, 7, 14, 15)
+  Vec<U8, 64>.from(shuffle2(u0, u4, 0, 1, 2, 3, 8, 9, 10, 11)).store(out, off)
+  Vec<U8, 64>.from(shuffle2(u1, u5, 0, 1, 2, 3, 8, 9, 10, 11)).store(out, off + 192u64)
+  Vec<U8, 64>.from(shuffle2(u2, u6, 0, 1, 2, 3, 8, 9, 10, 11)).store(out, off + 384u64)
+  Vec<U8, 64>.from(shuffle2(u3, u7, 0, 1, 2, 3, 8, 9, 10, 11)).store(out, off + 576u64)
+  Vec<U8, 64>.from(shuffle2(u0, u4, 4, 5, 6, 7, 12, 13, 14, 15)).store(out, off + 768u64)
+  Vec<U8, 64>.from(shuffle2(u1, u5, 4, 5, 6, 7, 12, 13, 14, 15)).store(out, off + 960u64)
+  Vec<U8, 64>.from(shuffle2(u2, u6, 4, 5, 6, 7, 12, 13, 14, 15)).store(out, off + 1152u64)
+  Vec<U8, 64>.from(shuffle2(u3, u7, 4, 5, 6, 7, 12, 13, 14, 15)).store(out, off + 1344u64)
+}
+
+private inline fun laneRows8Secret(
+  out: &mut Array<Secret<U8>, 6144>, off: U64,
+  w0: Secret<Vec<U64, 8>>, w1: Secret<Vec<U64, 8>>, w2: Secret<Vec<U64, 8>>, w3: Secret<Vec<U64, 8>>,
+  w4: Secret<Vec<U64, 8>>, w5: Secret<Vec<U64, 8>>, w6: Secret<Vec<U64, 8>>, w7: Secret<Vec<U64, 8>>
+) {
+  // Always in range: this lets the compiler drop the bounds checks below.
+  if (off > 704u64) { return }
+  val t0 = shuffle2(w0, w1, 0, 8, 2, 10, 4, 12, 6, 14)
+  val t1 = shuffle2(w0, w1, 1, 9, 3, 11, 5, 13, 7, 15)
+  val t2 = shuffle2(w2, w3, 0, 8, 2, 10, 4, 12, 6, 14)
+  val t3 = shuffle2(w2, w3, 1, 9, 3, 11, 5, 13, 7, 15)
+  val t4 = shuffle2(w4, w5, 0, 8, 2, 10, 4, 12, 6, 14)
+  val t5 = shuffle2(w4, w5, 1, 9, 3, 11, 5, 13, 7, 15)
+  val t6 = shuffle2(w6, w7, 0, 8, 2, 10, 4, 12, 6, 14)
+  val t7 = shuffle2(w6, w7, 1, 9, 3, 11, 5, 13, 7, 15)
+  val u0 = shuffle2(t0, t2, 0, 1, 8, 9, 4, 5, 12, 13)
+  val u2 = shuffle2(t0, t2, 2, 3, 10, 11, 6, 7, 14, 15)
+  val u1 = shuffle2(t1, t3, 0, 1, 8, 9, 4, 5, 12, 13)
+  val u3 = shuffle2(t1, t3, 2, 3, 10, 11, 6, 7, 14, 15)
+  val u4 = shuffle2(t4, t6, 0, 1, 8, 9, 4, 5, 12, 13)
+  val u6 = shuffle2(t4, t6, 2, 3, 10, 11, 6, 7, 14, 15)
+  val u5 = shuffle2(t5, t7, 0, 1, 8, 9, 4, 5, 12, 13)
+  val u7 = shuffle2(t5, t7, 2, 3, 10, 11, 6, 7, 14, 15)
+  Vec<U8, 64>.from(shuffle2(u0, u4, 0, 1, 2, 3, 8, 9, 10, 11)).store(out, off)
+  Vec<U8, 64>.from(shuffle2(u1, u5, 0, 1, 2, 3, 8, 9, 10, 11)).store(out, off + 768u64)
+  Vec<U8, 64>.from(shuffle2(u2, u6, 0, 1, 2, 3, 8, 9, 10, 11)).store(out, off + 1536u64)
+  Vec<U8, 64>.from(shuffle2(u3, u7, 0, 1, 2, 3, 8, 9, 10, 11)).store(out, off + 2304u64)
+  Vec<U8, 64>.from(shuffle2(u0, u4, 4, 5, 6, 7, 12, 13, 14, 15)).store(out, off + 3072u64)
+  Vec<U8, 64>.from(shuffle2(u1, u5, 4, 5, 6, 7, 12, 13, 14, 15)).store(out, off + 3840u64)
+  Vec<U8, 64>.from(shuffle2(u2, u6, 4, 5, 6, 7, 12, 13, 14, 15)).store(out, off + 4608u64)
+  Vec<U8, 64>.from(shuffle2(u3, u7, 4, 5, 6, 7, 12, 13, 14, 15)).store(out, off + 5376u64)
+}
+
+// Eight SHAKE128 streams over rho || c, with c the last two seed bytes in little-endian order.
+inline fun shake128Start34x8(s: &mut Array<U64, 200>, rho: &Array<U8, 32>, c: &Array<U16, 8>) {
+  s.fill(0u64)
+  for (i in 0u64 until 4u64) {
+    Vec<U64, 8>.splat(rho.loadLe64(8u64 * i)).store(s, 8u64 * i)
+  }
+  for (l in 0u64 until 8u64) { s[32u64 + l] = c[l].toU64() | 0x1F0000u64 }
+  Vec<U64, 8>.splat(0x8000000000000000u64).store(s, 160u64)
+}
+
+// Write one 168-byte block per lane; lane l starts at byte 192 l.
+fun shake128Rows8(s: &Array<U64, 200>, out: &mut Array<U8, 1536>) {
+  val zero = Vec<U64, 8>.splat(0u64)
+  laneRows8(out, 0u64, Vec<U64, 8>.load(s, 0), Vec<U64, 8>.load(s, 8), Vec<U64, 8>.load(s, 16), Vec<U64, 8>.load(s, 24),
+    Vec<U64, 8>.load(s, 32), Vec<U64, 8>.load(s, 40), Vec<U64, 8>.load(s, 48), Vec<U64, 8>.load(s, 56))
+  laneRows8(out, 64u64, Vec<U64, 8>.load(s, 64), Vec<U64, 8>.load(s, 72), Vec<U64, 8>.load(s, 80), Vec<U64, 8>.load(s, 88),
+    Vec<U64, 8>.load(s, 96), Vec<U64, 8>.load(s, 104), Vec<U64, 8>.load(s, 112), Vec<U64, 8>.load(s, 120))
+  laneRows8(out, 128u64, Vec<U64, 8>.load(s, 128), Vec<U64, 8>.load(s, 136), Vec<U64, 8>.load(s, 144), Vec<U64, 8>.load(s, 152),
+    Vec<U64, 8>.load(s, 160), zero, zero, zero)
+}
+
+// Write one 136-byte block per lane; lane l starts at byte 768 l + 136 blk.
+fun shake256Rows8Secret(s: &Array<Secret<U64>, 200>, out: &mut Array<Secret<U8>, 6144>, blk: U64) {
+  if (blk >= 5u64) { return }
+  val off = 136u64 * blk
+  val zero = Vec<U64, 8>.splat(0u64)
+  laneRows8Secret(out, off, Vec<U64, 8>.load(s, 0), Vec<U64, 8>.load(s, 8), Vec<U64, 8>.load(s, 16), Vec<U64, 8>.load(s, 24),
+    Vec<U64, 8>.load(s, 32), Vec<U64, 8>.load(s, 40), Vec<U64, 8>.load(s, 48), Vec<U64, 8>.load(s, 56))
+  laneRows8Secret(out, off + 64u64, Vec<U64, 8>.load(s, 64), Vec<U64, 8>.load(s, 72), Vec<U64, 8>.load(s, 80), Vec<U64, 8>.load(s, 88),
+    Vec<U64, 8>.load(s, 96), Vec<U64, 8>.load(s, 104), Vec<U64, 8>.load(s, 112), Vec<U64, 8>.load(s, 120))
+  laneRows8Secret(out, off + 128u64, Vec<U64, 8>.load(s, 128), zero, zero, zero, zero, zero, zero, zero)
+}
+
+// SHAKE256 on eight 33-byte secret seeds (seed || nonce + l), as used by the ML-KEM PRF.
+inline fun shake256StartSecret33x8(s: &mut Array<Secret<U64>, 200>, seed: &Array<Secret<U8>, 32>, nonce: U8) {
+  s.fill(0u64)
+  for (i in 0u64 until 4u64) {
+    Vec<U64, 8>.splat(seed.loadLe64(8u64 * i)).store(s, 8u64 * i)
+  }
+  (Vec<U64, 8>.splat(nonce.toU64() | 0x1F00u64) +% Vec<U64, 8>(0, 1, 2, 3, 4, 5, 6, 7)).store(s, 32u64)
+  Vec<U64, 8>.splat(0x8000000000000000u64).store(s, 128u64)
+}
+
+// SHAKE256 on eight 66-byte secret seeds (seed || le16(nonce + l)), for ML-DSA. The caller's
+// nonce + 7 stays below 2^16.
+inline fun shake256StartSecret66x8(s: &mut Array<Secret<U64>, 200>, seed: &Array<Secret<U8>, 64>, nonce: U16) {
+  s.fill(0u64)
+  for (i in 0u64 until 8u64) {
+    Vec<U64, 8>.splat(seed.loadLe64(8u64 * i)).store(s, 8u64 * i)
+  }
+  val lanes = (Vec<U64, 8>.splat(nonce.toU64()) +% Vec<U64, 8>(0, 1, 2, 3, 4, 5, 6, 7)) & Vec<U64, 8>.splat(0xFFFFu64)
+  (lanes | Vec<U64, 8>.splat(0x1F0000u64)).store(s, 64u64)
+  Vec<U64, 8>.splat(0x8000000000000000u64).store(s, 128u64)
+}
+
+// SHA3-256 padding, final permutation and digest for a public state holding `pos` pending bytes.
+fun sha3_256Finish(out: &mut Array<U8, 32>, s: &mut Array<U64, 25>, pos: U64) {
+  val lane = pos >> 3
+  val sh = ((pos & 7u64) << 3).truncU32()
+  if (lane < 17u64) {
+    s[lane] = s[lane] ^ (0x06u64 << sh)
+  }
+  s[16] = s[16] ^ 0x8000000000000000u64
+  keccakF1600(s)
+  for (i in 0u64 until 4u64) {
+    out.storeLe64(8u64 * i, s[i])
   }
 }
 

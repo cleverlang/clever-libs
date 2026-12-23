@@ -40,22 +40,20 @@ private fun mlkemMatrix768Narrow(a: &mut Array<U16, 2304>, rho: &Array<U8, 32>, 
   }
 }
 
-private fun mlkemMatrix768Wide(a: &mut Array<U16, 2304>, rho: &Array<U8, 32>, transpose: Bool) {
-  for (batch in 0u64 until 2u64) {
-    val e = 4u64 * batch
-    val e1 = e + 1u64
-    val e2 = e + 2u64
-    val e3 = e + 3u64
-    val off = 256u64 * e
-    mlkemSampleNtt4(
-      a.sub(off, 256u64), a.sub(off + 256u64, 256u64),
-      a.sub(off + 512u64, 256u64), a.sub(off + 768u64, 256u64), rho,
-      mlkemMatrixCoordinate(e / 3u64, e % 3u64, transpose),
-      mlkemMatrixCoordinate(e1 / 3u64, e1 % 3u64, transpose),
-      mlkemMatrixCoordinate(e2 / 3u64, e2 % 3u64, transpose),
-      mlkemMatrixCoordinate(e3 / 3u64, e3 % 3u64, transpose)
-    )
+// The coordinates of entries first .. first + 7 of a k x k matrix in row-major order.
+private inline fun mlkemCoordinates8(first: U64, k: U64, transpose: Bool): Array<U16, 8> {
+  var c: Array<U16, 8> = [0u16; 8]
+  for (l in 0u64 until 8u64) {
+    val e = first +% l
+    c[l] = if (k == 3u64) { mlkemMatrixCoordinate(e / 3u64, e % 3u64, transpose) }
+           else { mlkemMatrixCoordinate(e >> 2, e & 3u64, transpose) }
   }
+  c
+}
+
+private fun mlkemMatrix768Wide(a: &mut Array<U16, 2304>, rho: &Array<U8, 32>, transpose: Bool) {
+  val c = mlkemCoordinates8(0u64, 3u64, transpose)
+  mlkemSampleNtt8(a.sub(0u64, 2048u64), rho, c)
   var seed: Array<U8, 34> = [0u8; 34]
   seed.sub(0u64, 32u64).copyFrom(rho)
   seed[32] = 2u8
@@ -93,13 +91,9 @@ private fun mlkemMatrix1024Narrow(a: &mut Array<U16, 4096>, rho: &Array<U8, 32>,
 }
 
 private fun mlkemMatrix1024Wide(a: &mut Array<U16, 4096>, rho: &Array<U8, 32>, transpose: Bool) {
-  for (row, batch in a.chunksExact(1024)) {
-    mlkemSampleNtt4(
-      batch.sub(0u64, 256u64), batch.sub(256u64, 256u64),
-      batch.sub(512u64, 256u64), batch.sub(768u64, 256u64), rho,
-      mlkemMatrixCoordinate(row, 0u64, transpose), mlkemMatrixCoordinate(row, 1u64, transpose),
-      mlkemMatrixCoordinate(row, 2u64, transpose), mlkemMatrixCoordinate(row, 3u64, transpose)
-    )
+  for (batch in 0u64 until 2u64) {
+    val c = mlkemCoordinates8(8u64 * batch, 4u64, transpose)
+    mlkemSampleNtt8(a.sub(2048u64 * batch, 2048u64), rho, c)
   }
 }
 
@@ -131,6 +125,31 @@ private fun mlkemLoadZ(z: &mut Array<Secret<U8>, 32>, src: &Array<Secret<U16>, 1
   }
 }
 
+// ---- Noise batches ----
+
+private inline fun mlkemNoisePair(p: &mut Array<Secret<U16>, 512>, seed: &Array<Secret<U8>, 32>, nonce: U8) {
+  mlkemNoise2(p.sub(0u64, 256u64), p.sub(256u64, 256u64), seed, nonce, nonce +% 1u8)
+}
+
+private inline fun mlkemNoiseEncrypt768(p: &mut Array<Secret<U16>, 1792>, seed: &Array<Secret<U8>, 32>) {
+  if (PQ_WIDE_SIMD) { mlkemNoise8(p, seed, 0u8) } else {
+    for (i in 0u64 until 3u64) { mlkemNoisePair(p.sub(512u64 * i, 512u64), seed, (2u64 * i).truncU8()) }
+    mlkemNoise(p.sub(1536u64, 256u64), seed, 6u8)
+  }
+}
+
+private inline fun mlkemNoiseKeygen768(p: &mut Array<Secret<U16>, 1536>, seed: &Array<Secret<U8>, 32>) {
+  if (PQ_WIDE_SIMD) { mlkemNoise8(p, seed, 0u8) } else {
+    for (i in 0u64 until 3u64) { mlkemNoisePair(p.sub(512u64 * i, 512u64), seed, (2u64 * i).truncU8()) }
+  }
+}
+
+private inline fun mlkemNoiseVectors(p: &mut Array<Secret<U16>, 2048>, seed: &Array<Secret<U8>, 32>) {
+  if (PQ_WIDE_SIMD) { mlkemNoise8(p, seed, 0u8) } else {
+    for (i in 0u64 until 4u64) { mlkemNoisePair(p.sub(512u64 * i, 512u64), seed, (2u64 * i).truncU8()) }
+  }
+}
+
 // =========================================================================
 // ML-KEM-768 (k = 3, du = 10, dv = 4)
 // =========================================================================
@@ -142,39 +161,36 @@ private fun mlkem768PkeEncryptCore(
   m: &Array<Secret<U8>, 32>,
   r: &Array<Secret<U8>, 32>
 ) {
-  var y: Array<Secret<U16>, 768> = [0u16; 768]
+  // y || e1 || e2
+  var noise: Array<Secret<U16>, 1792> = [0u16; 1792]
   var gammaB: Array<Secret<U16>, 384> = [0u16; 384]
-  var e1: Array<Secret<U16>, 768> = [0u16; 768]
   var u: Array<Secret<U16>, 256> = [0u16; 256]
-  var e2: Array<Secret<U16>, 256> = [0u16; 256]
   var acc: Array<Secret<U32>, 256> = [0u32; 256]
   var c10: Array<Secret<U8>, 320> = [0u8; 320]
   var c4: Array<Secret<U8>, 128> = [0u8; 128]
-  mlkemNoise4(y.sub(0u64, 256u64), y.sub(256u64, 256u64), y.sub(512u64, 256u64), e1.sub(0u64, 256u64), r, 0u8)
-  mlkemNoise2(e1.sub(256u64, 256u64), e1.sub(512u64, 256u64), r, 4u8, 5u8)
+  mlkemNoiseEncrypt768(noise, r)
   for (i in 0u64 until 3u64) {
-    mlkemNtt(y.sub(256u64 * i, 256u64))
-    if (PQ_WIDE_SIMD) { mlkemCacheOdd(gammaB.sub(128u64 * i, 128u64), y.sub(256u64 * i, 256u64)) }
+    mlkemNtt(noise.sub(256u64 * i, 256u64))
+    if (PQ_WIDE_SIMD) { mlkemCacheOdd(gammaB.sub(128u64 * i, 128u64), noise.sub(256u64 * i, 256u64)) }
   }
   for (i in 0u64 until 3u64) {
     acc.fill(0u32)
     for (j in 0u64 until 3u64) {
-      mlkemMulAccMatrix(acc, a.sub(768u64 * i + 256u64 * j, 256u64), y.sub(256u64 * j, 256u64), gammaB.sub(128u64 * j, 128u64))
+      mlkemMulAccMatrix(acc, a.sub(768u64 * i + 256u64 * j, 256u64), noise.sub(256u64 * j, 256u64), gammaB.sub(128u64 * j, 128u64))
     }
     mlkemAccReduce(u, acc)
     mlkemInvNttMont(u)
-    mlkemAdd(u, e1.sub(256u64 * i, 256u64))
+    mlkemAdd(u, noise.sub(768u64 + 256u64 * i, 256u64))
     mlkemCompressEncode10(c10, u)
     ct.sub(320u64 * i, 320u64).copyFrom(c10)
   }
   acc.fill(0u32)
   for (i in 0u64 until 3u64) {
-    mlkemMulAccMatrix(acc, tv.sub(256u64 * i, 256u64), y.sub(256u64 * i, 256u64), gammaB.sub(128u64 * i, 128u64))
+    mlkemMulAccMatrix(acc, tv.sub(256u64 * i, 256u64), noise.sub(256u64 * i, 256u64), gammaB.sub(128u64 * i, 128u64))
   }
   mlkemAccReduce(u, acc)
   mlkemInvNttMont(u)
-  mlkemNoise(e2, r, 6u8)
-  mlkemAdd(u, e2)
+  mlkemAdd(u, noise.sub(1536u64, 256u64))
   mlkemAddMessage(u, m)
   mlkemCompressEncode4(c4, u)
   ct.sub(960u64, 128u64).copyFrom(c4)
@@ -184,6 +200,29 @@ private fun mlkem768ExpandEk(a: &mut Array<U16, 2304>, tv: &mut Array<U16, 768>,
   var rho: Array<U8, 32> = [0u8; 32]
   rho.copyFrom(ek.sub(1152u64, 32u64))
   mlkemMatrix768(a, rho, true)
+  for (i in 0u64 until 3u64) {
+    mlkemDecode12Public(tv.sub(256u64 * i, 256u64), ek.sub(384u64 * i, 384u64))
+  }
+}
+
+// A-hat^T, t-hat and H(ek). The wide build hashes ek in a spare lane of the matrix permutations.
+private fun mlkem768ExpandEkHash(
+  a: &mut Array<U16, 2304>, tv: &mut Array<U16, 768>, h: &mut Array<U8, 32>, ek: &Array<U8, 1184>
+) {
+  if (!PQ_WIDE_SIMD) {
+    mlkem768ExpandEk(a, tv, ek)
+    sha3_256(h, ek)
+    return
+  }
+  var rho: Array<U8, 32> = [0u8; 32]
+  rho.copyFrom(ek.sub(1152u64, 32u64))
+  var st: Array<U64, 25> = [0u64; 25]
+  val c = mlkemCoordinates8(0u64, 3u64, true)
+  mlkemSampleNtt7Hash(a.sub(0u64, 1792u64), rho, c, st, ek.sub(0u64, 408u64))
+  mlkemSampleNtt2Hash(a.sub(1792u64, 512u64), rho, mlkemMatrixCoordinate(2u64, 1u64, true),
+                      mlkemMatrixCoordinate(2u64, 2u64, true), st, ek.sub(408u64, 408u64))
+  val pos = shake256Absorb(st, 0u64, ek.sub(816u64, 368u64))
+  sha3_256Finish(h, st, pos)
   for (i in 0u64 until 3u64) {
     mlkemDecode12Public(tv.sub(256u64 * i, 256u64), ek.sub(384u64 * i, 384u64))
   }
@@ -248,16 +287,15 @@ fun mlkem768Keygen(
   }
   var a: Array<U16, 2304> = [0u16; 2304]
   mlkemMatrix768(a, rho, false)
-  var s: Array<Secret<U16>, 768> = [0u16; 768]
+  // s || e
+  var noise: Array<Secret<U16>, 1536> = [0u16; 1536]
   var gammaB: Array<Secret<U16>, 384> = [0u16; 384]
-  var e: Array<Secret<U16>, 768> = [0u16; 768]
-  mlkemNoise4(s.sub(0u64, 256u64), s.sub(256u64, 256u64), s.sub(512u64, 256u64), e.sub(0u64, 256u64), sigma, 0u8)
-  mlkemNoise2(e.sub(256u64, 256u64), e.sub(512u64, 256u64), sigma, 4u8, 5u8)
+  mlkemNoiseKeygen768(noise, sigma)
   var enc: Array<Secret<U8>, 384> = [0u8; 384]
   for (i in 0u64 until 3u64) {
-    mlkemNtt(s.sub(256u64 * i, 256u64))
-    if (PQ_WIDE_SIMD) { mlkemCacheOdd(gammaB.sub(128u64 * i, 128u64), s.sub(256u64 * i, 256u64)) }
-    mlkemEncode12(enc, s.sub(256u64 * i, 256u64))
+    mlkemNtt(noise.sub(256u64 * i, 256u64))
+    if (PQ_WIDE_SIMD) { mlkemCacheOdd(gammaB.sub(128u64 * i, 128u64), noise.sub(256u64 * i, 256u64)) }
+    mlkemEncode12(enc, noise.sub(256u64 * i, 256u64))
     dk.sub(384u64 * i, 384u64).copyFrom(enc)
   }
   var t: Array<Secret<U16>, 256> = [0u16; 256]
@@ -265,10 +303,10 @@ fun mlkem768Keygen(
   for (i in 0u64 until 3u64) {
     acc.fill(0u32)
     for (j in 0u64 until 3u64) {
-      mlkemMulAccMatrix(acc, a.sub(768u64 * i + 256u64 * j, 256u64), s.sub(256u64 * j, 256u64), gammaB.sub(128u64 * j, 128u64))
+      mlkemMulAccMatrix(acc, a.sub(768u64 * i + 256u64 * j, 256u64), noise.sub(256u64 * j, 256u64), gammaB.sub(128u64 * j, 128u64))
     }
-    mlkemNtt(e.sub(256u64 * i, 256u64))
-    mlkemAccReduceAdd(t, acc, e.sub(256u64 * i, 256u64))
+    mlkemNtt(noise.sub(768u64 + 256u64 * i, 256u64))
+    mlkemAccReduceAdd(t, acc, noise.sub(768u64 + 256u64 * i, 256u64))
     mlkemEncode12(enc, t)
     for (k in 0u64 until 384u64) { ek[384u64 * i + k] = declassify(enc[k]) }
   }
@@ -288,8 +326,10 @@ fun mlkem768Encaps(
   ek: &Array<U8, 1184>,
   m: &Array<Secret<U8>, 32>
 ) {
+  var a: Array<U16, 2304> = [0u16; 2304]
+  var tv: Array<U16, 768> = [0u16; 768]
   var h: Array<U8, 32> = [0u8; 32]
-  sha3_256(h, ek)
+  mlkem768ExpandEkHash(a, tv, h, ek)
   var g: Array<Secret<U8>, 64> = [0u8; 64]
   sha3_512Secret64(g, m, h)
   var r: Array<Secret<U8>, 32> = [0u8; 32]
@@ -298,7 +338,7 @@ fun mlkem768Encaps(
     r[i] = g[32u64 + i]
   }
   var c: Array<Secret<U8>, 1088> = [0u8; 1088]
-  mlkem768PkeEncrypt(c, ek, m, r)
+  mlkem768PkeEncryptCore(c, a, tv, m, r)
   for (i in 0u64 until 1088u64) { ct[i] = declassify(c[i]) }
 }
 
@@ -404,11 +444,10 @@ fun mlkem768CheckDk(dk: &Array<Secret<U8>, 2400>): Bool {
 fun mlkem768PrepareEk(pek: &mut Array<U16, 3088>, ek: &Array<U8, 1184>): Bool {
   var a: Array<U16, 2304> = [0u16; 2304]
   var tv: Array<U16, 768> = [0u16; 768]
-  mlkem768ExpandEk(a, tv, ek)
+  var h: Array<U8, 32> = [0u8; 32]
+  mlkem768ExpandEkHash(a, tv, h, ek)
   pek.sub(0u64, 2304u64).copyFrom(a)
   pek.sub(2304u64, 768u64).copyFrom(tv)
-  var h: Array<U8, 32> = [0u8; 32]
-  sha3_256(h, ek)
   mlkemStoreH(pek.sub(3072u64, 16u64), h)
   mlkem768CheckEk(ek)
 }
@@ -440,39 +479,37 @@ private fun mlkem1024PkeEncryptCore(
   m: &Array<Secret<U8>, 32>,
   r: &Array<Secret<U8>, 32>
 ) {
-  var y: Array<Secret<U16>, 1024> = [0u16; 1024]
+  // y || e1 || e2
+  var noise: Array<Secret<U16>, 2304> = [0u16; 2304]
   var gammaB: Array<Secret<U16>, 512> = [0u16; 512]
-  var e1: Array<Secret<U16>, 1024> = [0u16; 1024]
   var u: Array<Secret<U16>, 256> = [0u16; 256]
-  var e2: Array<Secret<U16>, 256> = [0u16; 256]
   var acc: Array<Secret<U32>, 256> = [0u32; 256]
   var c11: Array<Secret<U8>, 352> = [0u8; 352]
   var c5: Array<Secret<U8>, 160> = [0u8; 160]
-  mlkemNoise4(y.sub(0u64, 256u64), y.sub(256u64, 256u64), y.sub(512u64, 256u64), y.sub(768u64, 256u64), r, 0u8)
-  mlkemNoise4(e1.sub(0u64, 256u64), e1.sub(256u64, 256u64), e1.sub(512u64, 256u64), e1.sub(768u64, 256u64), r, 4u8)
+  mlkemNoiseVectors(noise.sub(0u64, 2048u64), r)
+  mlkemNoise(noise.sub(2048u64, 256u64), r, 8u8)
   for (i in 0u64 until 4u64) {
-    mlkemNtt(y.sub(256u64 * i, 256u64))
-    if (PQ_WIDE_SIMD) { mlkemCacheOdd(gammaB.sub(128u64 * i, 128u64), y.sub(256u64 * i, 256u64)) }
+    mlkemNtt(noise.sub(256u64 * i, 256u64))
+    if (PQ_WIDE_SIMD) { mlkemCacheOdd(gammaB.sub(128u64 * i, 128u64), noise.sub(256u64 * i, 256u64)) }
   }
   for (i in 0u64 until 4u64) {
     acc.fill(0u32)
     for (j in 0u64 until 4u64) {
-      mlkemMulAccMatrix(acc, a.sub(1024u64 * i + 256u64 * j, 256u64), y.sub(256u64 * j, 256u64), gammaB.sub(128u64 * j, 128u64))
+      mlkemMulAccMatrix(acc, a.sub(1024u64 * i + 256u64 * j, 256u64), noise.sub(256u64 * j, 256u64), gammaB.sub(128u64 * j, 128u64))
     }
     mlkemAccReduce(u, acc)
     mlkemInvNttMont(u)
-    mlkemAdd(u, e1.sub(256u64 * i, 256u64))
+    mlkemAdd(u, noise.sub(1024u64 + 256u64 * i, 256u64))
     mlkemCompressEncode11(c11, u)
     ct.sub(352u64 * i, 352u64).copyFrom(c11)
   }
   acc.fill(0u32)
   for (i in 0u64 until 4u64) {
-    mlkemMulAccMatrix(acc, tv.sub(256u64 * i, 256u64), y.sub(256u64 * i, 256u64), gammaB.sub(128u64 * i, 128u64))
+    mlkemMulAccMatrix(acc, tv.sub(256u64 * i, 256u64), noise.sub(256u64 * i, 256u64), gammaB.sub(128u64 * i, 128u64))
   }
   mlkemAccReduce(u, acc)
   mlkemInvNttMont(u)
-  mlkemNoise(e2, r, 8u8)
-  mlkemAdd(u, e2)
+  mlkemAdd(u, noise.sub(2048u64, 256u64))
   mlkemAddMessage(u, m)
   mlkemCompressEncode5(c5, u)
   ct.sub(1408u64, 160u64).copyFrom(c5)
@@ -482,6 +519,31 @@ private fun mlkem1024ExpandEk(a: &mut Array<U16, 4096>, tv: &mut Array<U16, 1024
   var rho: Array<U8, 32> = [0u8; 32]
   rho.copyFrom(ek.sub(1536u64, 32u64))
   mlkemMatrix1024(a, rho, true)
+  for (i in 0u64 until 4u64) {
+    mlkemDecode12Public(tv.sub(256u64 * i, 256u64), ek.sub(384u64 * i, 384u64))
+  }
+}
+
+// A-hat^T, t-hat and H(ek). The wide build hashes ek in a spare lane of the matrix permutations.
+private fun mlkem1024ExpandEkHash(
+  a: &mut Array<U16, 4096>, tv: &mut Array<U16, 1024>, h: &mut Array<U8, 32>, ek: &Array<U8, 1568>
+) {
+  if (!PQ_WIDE_SIMD) {
+    mlkem1024ExpandEk(a, tv, ek)
+    sha3_256(h, ek)
+    return
+  }
+  var rho: Array<U8, 32> = [0u8; 32]
+  rho.copyFrom(ek.sub(1536u64, 32u64))
+  var st: Array<U64, 25> = [0u64; 25]
+  for (batch in 0u64 until 2u64) {
+    val c = mlkemCoordinates8(7u64 * batch, 4u64, true)
+    mlkemSampleNtt7Hash(a.sub(1792u64 * batch, 1792u64), rho, c, st, ek.sub(408u64 * batch, 408u64))
+  }
+  mlkemSampleNtt2Hash(a.sub(3584u64, 512u64), rho, mlkemMatrixCoordinate(3u64, 2u64, true),
+                      mlkemMatrixCoordinate(3u64, 3u64, true), st, ek.sub(816u64, 408u64))
+  val pos = shake256Absorb(st, 0u64, ek.sub(1224u64, 344u64))
+  sha3_256Finish(h, st, pos)
   for (i in 0u64 until 4u64) {
     mlkemDecode12Public(tv.sub(256u64 * i, 256u64), ek.sub(384u64 * i, 384u64))
   }
@@ -546,16 +608,15 @@ fun mlkem1024Keygen(
   }
   var a: Array<U16, 4096> = [0u16; 4096]
   mlkemMatrix1024(a, rho, false)
-  var s: Array<Secret<U16>, 1024> = [0u16; 1024]
+  // s || e
+  var noise: Array<Secret<U16>, 2048> = [0u16; 2048]
   var gammaB: Array<Secret<U16>, 512> = [0u16; 512]
-  var e: Array<Secret<U16>, 1024> = [0u16; 1024]
-  mlkemNoise4(s.sub(0u64, 256u64), s.sub(256u64, 256u64), s.sub(512u64, 256u64), s.sub(768u64, 256u64), sigma, 0u8)
-  mlkemNoise4(e.sub(0u64, 256u64), e.sub(256u64, 256u64), e.sub(512u64, 256u64), e.sub(768u64, 256u64), sigma, 4u8)
+  mlkemNoiseVectors(noise, sigma)
   var enc: Array<Secret<U8>, 384> = [0u8; 384]
   for (i in 0u64 until 4u64) {
-    mlkemNtt(s.sub(256u64 * i, 256u64))
-    if (PQ_WIDE_SIMD) { mlkemCacheOdd(gammaB.sub(128u64 * i, 128u64), s.sub(256u64 * i, 256u64)) }
-    mlkemEncode12(enc, s.sub(256u64 * i, 256u64))
+    mlkemNtt(noise.sub(256u64 * i, 256u64))
+    if (PQ_WIDE_SIMD) { mlkemCacheOdd(gammaB.sub(128u64 * i, 128u64), noise.sub(256u64 * i, 256u64)) }
+    mlkemEncode12(enc, noise.sub(256u64 * i, 256u64))
     dk.sub(384u64 * i, 384u64).copyFrom(enc)
   }
   var t: Array<Secret<U16>, 256> = [0u16; 256]
@@ -563,10 +624,10 @@ fun mlkem1024Keygen(
   for (i in 0u64 until 4u64) {
     acc.fill(0u32)
     for (j in 0u64 until 4u64) {
-      mlkemMulAccMatrix(acc, a.sub(1024u64 * i + 256u64 * j, 256u64), s.sub(256u64 * j, 256u64), gammaB.sub(128u64 * j, 128u64))
+      mlkemMulAccMatrix(acc, a.sub(1024u64 * i + 256u64 * j, 256u64), noise.sub(256u64 * j, 256u64), gammaB.sub(128u64 * j, 128u64))
     }
-    mlkemNtt(e.sub(256u64 * i, 256u64))
-    mlkemAccReduceAdd(t, acc, e.sub(256u64 * i, 256u64))
+    mlkemNtt(noise.sub(1024u64 + 256u64 * i, 256u64))
+    mlkemAccReduceAdd(t, acc, noise.sub(1024u64 + 256u64 * i, 256u64))
     mlkemEncode12(enc, t)
     for (k in 0u64 until 384u64) { ek[384u64 * i + k] = declassify(enc[k]) }
   }
@@ -586,8 +647,10 @@ fun mlkem1024Encaps(
   ek: &Array<U8, 1568>,
   m: &Array<Secret<U8>, 32>
 ) {
+  var a: Array<U16, 4096> = [0u16; 4096]
+  var tv: Array<U16, 1024> = [0u16; 1024]
   var h: Array<U8, 32> = [0u8; 32]
-  sha3_256(h, ek)
+  mlkem1024ExpandEkHash(a, tv, h, ek)
   var g: Array<Secret<U8>, 64> = [0u8; 64]
   sha3_512Secret64(g, m, h)
   var r: Array<Secret<U8>, 32> = [0u8; 32]
@@ -596,7 +659,7 @@ fun mlkem1024Encaps(
     r[i] = g[32u64 + i]
   }
   var c: Array<Secret<U8>, 1568> = [0u8; 1568]
-  mlkem1024PkeEncrypt(c, ek, m, r)
+  mlkem1024PkeEncryptCore(c, a, tv, m, r)
   for (i in 0u64 until 1568u64) { ct[i] = declassify(c[i]) }
 }
 
@@ -702,11 +765,10 @@ fun mlkem1024CheckDk(dk: &Array<Secret<U8>, 3168>): Bool {
 fun mlkem1024PrepareEk(pek: &mut Array<U16, 5136>, ek: &Array<U8, 1568>): Bool {
   var a: Array<U16, 4096> = [0u16; 4096]
   var tv: Array<U16, 1024> = [0u16; 1024]
-  mlkem1024ExpandEk(a, tv, ek)
+  var h: Array<U8, 32> = [0u8; 32]
+  mlkem1024ExpandEkHash(a, tv, h, ek)
   pek.sub(0u64, 4096u64).copyFrom(a)
   pek.sub(4096u64, 1024u64).copyFrom(tv)
-  var h: Array<U8, 32> = [0u8; 32]
-  sha3_256(h, ek)
   mlkemStoreH(pek.sub(5120u64, 16u64), h)
   mlkem1024CheckEk(ek)
 }
