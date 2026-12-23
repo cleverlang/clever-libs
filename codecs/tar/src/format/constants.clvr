@@ -236,38 +236,28 @@ inline fun zeroBlock512(dst: &mut Bytes, off: U64) {
   dst.sub(off, BLOCK_SIZE).fill(0u8)
 }
 
-// SIMD zero-fill dst[off .. off + len): 64 B/iter -> 16 B -> one overlapping 16 B tail.
+// Zero dst[off .. off + len), cut at the end of dst.
 fun zeroFill(dst: &mut Bytes, off: U64, len: U64) {
   if (off > dst.len) { return }
   val avail = dst.len - off
-  val n = if (len < avail) { len } else { avail }
+  zeroAll(dst.sub(off, if (len < avail) { len } else { avail }))
+}
+
+// 256 B and more in bulk, else 16 B at a time and one overlapping store for the tail.
+fun zeroAll(d: &mut Bytes) {
+  val n = d.len
   if (n >= 256u64) {
-    dst.sub(off, n).fill(0u8)
-    return
-  }
-  val z = Vec<U8, 16>.splat(0u8)
-  var i = 0u64
-  while (i <= n && n - i >= 64u64) decreases (n - i) {
-    val p = off +% i
-    stVec16(dst, p, z)
-    stVec16(dst, p +% 16u64, z)
-    stVec16(dst, p +% 32u64, z)
-    stVec16(dst, p +% 48u64, z)
-    i = i + 64u64
-  }
-  while (i <= n && n - i >= 16u64) decreases (n - i) {
-    stVec16(dst, off +% i, z)
-    i = i + 16u64
-  }
-  if (i >= n) { return }
-  // 1..15 bytes left: one store that ends at n, over bytes already zeroed; a byte loop if n < 16.
-  if (n >= 16u64) {
-    stVec16(dst, off +% n -% 16u64, z)
-    return
-  }
-  while (i < n) decreases (n - i) {
-    put(dst, off +% i, 0u8)
-    i = i + 1u64
+    d.fill(0u8)
+  } else if (n >= 16u64) {
+    val z = Vec<U8, 16>.splat(0u8)
+    var i = 0u64
+    while (i <= n && n - i >= 16u64) decreases (n - i) {
+      stVec16(d, i, z)
+      i = i + 16u64
+    }
+    if (i < n) { stVec16(d, n -% 16u64, z) }
+  } else {
+    for (i in 0u64 until n) { put(d, i, 0u8) }
   }
 }
 

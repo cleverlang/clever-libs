@@ -31,6 +31,12 @@ Every landed change passed the whole gate (`tests/run.sh` steps) and a word-for-
    prefix 1655 -> 878, prefix + PAX uid 2284 -> 1883, file 445 -> 468 (the extra branches). `next` on mixed 875 -> 665 ins (57 -> 46 ns);
    write 791 -> 695 ins (45.6 -> 41.8 ns).
 
+6. **Index in place, zero fill on exact slices, one-reduction dot check.** `index_all` 512 -> 437 ins/entry (entries are written
+   straight to their slot), write 699 -> 674, `next` 440 -> 432.
+
+   Ruled out: all six numbers in four vectors (440 -> 436 ins, time flat, and the prover has no vector laws); a separate general
+   function, plain or `@cold` (+20 ins/entry: the call costs more than the frame it saves).
+
    Ruled out: splitting FNV-1a into a low-byte chain plus a power sum (3 dependent adds/xors instead of xor + multiply) is 40% *slower*
    on M5; the digest is at its latency floor.
 

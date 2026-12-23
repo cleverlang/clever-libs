@@ -552,14 +552,14 @@ fun tarIndexAll(buf: &Bytes, flags: U64, entriesOut: &mut Slice<U64>, scratch: &
   val maxEntries = entriesOut.len >> 4
   val maxIters = (buf.len >> 9) +% 2u64
   for (iter in 0u64 until maxIters) {
-    val r = tarNext(stArr.sub(0, 24), buf, enArr.sub(0, 16), scratch)
+    // An entry goes straight to its slot; past the last slot a scratch entry tells full from done.
+    val base = count << 4
+    val fits = count < maxEntries && base <= entriesOut.len && entriesOut.len - base >= ENTRY_WORDS
+    val r = if (fits) { tarNext(stArr.sub(0, 24), buf, entriesOut.sub(base, ENTRY_WORDS), scratch) }
+      else { tarNext(stArr.sub(0, 24), buf, enArr.sub(0, 16), scratch) }
     if (isError(r)) { return r }
     if (r == 0u64) { break }
-    if (count >= maxEntries) { return err(E_CAPACITY) }
-    val base = count << 4
-    for (j in 0u64 until 16u64) {
-      setU64(entriesOut, base +% j, enArr[j])
-    }
+    if (!fits) { return err(E_CAPACITY) }
     count = count +% 1u64
   }
   count

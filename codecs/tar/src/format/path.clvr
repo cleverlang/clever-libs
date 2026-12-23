@@ -114,10 +114,10 @@ fun scanHeaderNameFast(buf: &Bytes, off: U64, maxLen: U64, flags: U64): U64 {
   if (sawDot) { 256u64 | maxLen } else { maxLen }
 }
 
-// Bit i is set if byte i of the 64 bytes a, b, c, d equals x.
-inline fun laneMask4(a: Vec<U8, 16>, b: Vec<U8, 16>, c: Vec<U8, 16>, d: Vec<U8, 16>, x: U8): U64 {
-  val s = Vec<U8, 16>.splat(x)
-  laneMask(a.eq(s)) | (laneMask(b.eq(s)) << 16) | (laneMask(c.eq(s)) << 32) | (laneMask(d.eq(s)) << 48)
+// Bit i is set if byte i of the 64 bytes a, b, c, d is NUL.
+inline fun nulMask64(a: Vec<U8, 16>, b: Vec<U8, 16>, c: Vec<U8, 16>, d: Vec<U8, 16>): U64 {
+  val z = Vec<U8, 16>.splat(0u8)
+  laneMask(a.eq(z)) | (laneMask(b.eq(z)) << 16) | (laneMask(c.eq(z)) << 32) | (laneMask(d.eq(z)) << 48)
 }
 
 // Length of the header name h[0..100) if it is 1..63 bytes long and plainly confined, else 0
@@ -130,13 +130,17 @@ fun plainNameLen(h: &Bytes): U64 {
   val v1 = ldVec16(h, 16u64)
   val v2 = ldVec16(h, 32u64)
   val v3 = ldVec16(h, 48u64)
-  val nul = laneMask4(v0, v1, v2, v3, CH_NUL)
+  val nul = nulMask64(v0, v1, v2, v3)
   if (nul == 0u64) { return 0u64 }
+  // A '\\' or two adjacent dots, up to the pair (63, 64); what follows the NUL only costs a retry.
   val bs = Vec<U8, 16>.splat(CH_BSLASH)
-  val anyBs = Vec<U64, 2>.from((v0.eq(bs) | v1.eq(bs)) | (v2.eq(bs) | v3.eq(bs)))
-  if ((anyBs.lane(0) | anyBs.lane(1)) != 0u64) { return 0u64 }
-  val dot = laneMask4(v0, v1, v2, v3, CH_DOT)
-  if ((dot & (dot >> 1)) != 0u64) { return 0u64 }
+  val dot = Vec<U8, 16>.splat(CH_DOT)
+  val d0 = v0.eq(dot) & ldVec16(h, 1u64).eq(dot)
+  val d1 = v1.eq(dot) & ldVec16(h, 17u64).eq(dot)
+  val d2 = v2.eq(dot) & ldVec16(h, 33u64).eq(dot)
+  val d3 = v3.eq(dot) & ldVec16(h, 49u64).eq(dot)
+  val bad = Vec<U64, 2>.from(((v0.eq(bs) | v1.eq(bs)) | (v2.eq(bs) | v3.eq(bs))) | ((d0 | d1) | (d2 | d3)))
+  if ((bad.lane(0) | bad.lane(1)) != 0u64) { return 0u64 }
   ctz(nul)
 }
 
