@@ -47,9 +47,11 @@ honoured at any time, as in OpenSSH; before NEWKEYS anyone on the path can send 
 
 `chacha20-poly1305@openssh.com`: the MAC covers the encrypted length, so its 16-byte blocks sit 4
 bytes out of step with the body's. The bulk loop fuses 9 ChaCha blocks and 36 Poly1305 blocks per 576
-bytes, with a 4-byte carry between chunks when sealing. A packet with at most 128 body bytes is one 4-way batch whose
-lanes hold the header block (under the other key), the Poly1305 key and two body blocks. Opening is one
-pass; on a bad tag the output is cleared before the error is returned. The length is decrypted before
+bytes, with a 4-byte carry between chunks when sealing. A packet with at most 128 body bytes has
+functions of its own (`cpSealSmall`, `cpOpenSmall`) with small frames, since the secret part of a frame is erased
+after every call: one 4-way batch whose lanes are, when sealing, the header block (under the other key), the
+Poly1305 key and two body blocks. The small open checks the tag before it decrypts; the bulk open is one pass.
+Both clear the output on a bad tag before the error is returned. The length is decrypted before
 it is authenticated, as the cipher requires: it bounds how much to read and nothing else, and a packet of another
 size than announced is refused.
 
@@ -58,10 +60,13 @@ size than announced is refused.
 AES-NI on x86, and where the target has neither (`-DCLEVER_NO_HW`, wasm) the intrinsics' reference bodies,
 a constant-time bitsliced circuit (Boyar and Peralta's S-box) with no table and no branch. GHASH is
 `clmulLo` and `clmulHi` (PMULL and PMULL2, or PCLMULQDQ) in POLYVAL's convention, sixteen blocks per
-reduction, with the powers H^1 .. H^16 and their Karatsuba operands in the context. Sealing stitches
+reduction, with the powers H^1 .. H^16 and the same with their halves exchanged in the context (sealing: four
+products a block and no operand to prepare). Opening, where GHASH runs alone, takes Karatsuba's three products and
+prepares the operands of two blocks at once: the multiplier is the limit on Zen 5. A seal of at most 112 body bytes
+has a function of its own, one batch of AES. Sealing stitches
 GHASH into the counter mode: each sixteen-block group is hashed as soon as it is ciphertext, so AES
 rounds and carry-less products overlap. Opening checks the tag before anything is decrypted, so its
-two passes stay apart. The gate runs the vectors with the instructions and with `-DCLEVER_NO_HW`.
+two passes stay apart. Whole groups go from the payload to the packet, or back, with no copy between. The gate runs the vectors with the instructions and with `-DCLEVER_NO_HW`.
 Before 2026-11-26 the compiler had no AES intrinsic and this AES was bitsliced software, up to 14 times
 slower than OpenSSH's (the earlier logs in `bench/results/`).
 

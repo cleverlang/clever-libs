@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export ssh_session_init
@@ -13,7 +17,7 @@ typedef struct clv_block clv_block;
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-void ssh_session_init(uint64_t *st, uint8_t *pb, uint8_t *ks, bool server);
+void ssh_session_init(uint64_t *st, uint8_t *pb, uint8_t *ks, uint8_t server);
 
 /* export ssh_session_wipe
  * host obligations:
@@ -237,7 +241,7 @@ uint64_t ssh_channel_signal(uint64_t *st, uint8_t *out, uint64_t out_len, uint64
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-uint64_t ssh_channel_request(const uint64_t *st, uint8_t *out, uint64_t out_len, uint64_t id, const uint8_t *kind, uint64_t kind_len, bool reply, const uint8_t *body, uint64_t body_len);
+uint64_t ssh_channel_request(const uint64_t *st, uint8_t *out, uint64_t out_len, uint64_t id, const uint8_t *kind, uint64_t kind_len, uint8_t reply, const uint8_t *body, uint64_t body_len);
 
 /* export ssh_channel_in
  * host obligations:
@@ -335,7 +339,7 @@ void ssh_kdf(uint8_t *out, const uint8_t *k, uint64_t kn, const uint8_t *h, uint
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-uint64_t ssh_kexinit_write(uint8_t *out, uint64_t out_len, bool server, const uint8_t *cookie);
+uint64_t ssh_kexinit_write(uint8_t *out, uint64_t out_len, uint8_t server, const uint8_t *cookie);
 
 /* export ssh_kexinit_parse
  * host obligations:
@@ -349,7 +353,7 @@ uint64_t ssh_kexinit_parse(const uint8_t *b, uint64_t b_len, uint64_t *ki);
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-uint64_t ssh_negotiate(const uint64_t *ki, bool server, uint64_t *r);
+uint64_t ssh_negotiate(const uint64_t *ki, uint8_t server, uint64_t *r);
 
 /* export ssh_x25519
  * host obligations:
@@ -480,5 +484,8 @@ uint64_t ssh_pad_len(uint64_t n, uint64_t block, uint64_t hdr);
  * host obligations:
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-uint64_t ssh_phase_next(uint64_t phase, bool initial, uint64_t dh, uint64_t msg);
+uint64_t ssh_phase_next(uint64_t phase, uint8_t initial, uint64_t dh, uint64_t msg);
 
+#ifdef __cplusplus
+}
+#endif
