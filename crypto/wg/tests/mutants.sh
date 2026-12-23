@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Are the tests any good? Plants one bug at a time in a copy of src/ and requires
-# tests/c/loop.c or tests/c/fuzz.c (20,000 cases) to fail. Prints KILLED or SURVIVED per bug;
+# tests/c/loop.c, tests/c/fuzz.c (20,000 cases) or tests/c/pair.c to fail. Prints KILLED or SURVIVED per bug;
 # exit 1 on a survivor. (The laws have their own mutation test: `clever spec-mutate`.)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -22,9 +22,10 @@ P
   clang -O1 -w -I$W -Itests/c tests/c/fuzz.c $W/clever_wg.c -o $W/fuzz
   if ! $W/loop > $W/log 2>&1; then echo "KILLED   $1 (engine tests)"
   elif ! $W/fuzz -n 20000 -s 5 > $W/log 2>&1; then echo "KILLED   $1 (fuzz)"
+  elif ! tests/pair.sh $W $W/pair -O1 > $W/log 2>&1; then echo "KILLED   $1 (x25519 pair)"
   else echo "SURVIVED $1"; bad=1; fi
 }
-mutant "decap ignores the tag" session.clvr 'if (!aeadOpen(out.sub(0u64, n)' 'if (false && !aeadOpen(out.sub(0u64, n)'
+mutant "decap ignores the tag" session.clvr 'if (!ok) { return WG_ERR_AUTH }' ''
 mutant "accepted counters are not marked" replay.clvr 'w[k] = x | bit' 'w[k] = x'
 mutant "the window is one block too wide" replay.clvr 'RP_WINDOW: U64 = 1984u64' 'RP_WINDOW: U64 = 2048u64'
 mutant "an advance clears nothing" replay.clvr 'val kept = if (c > last && rpEnters(i, last, c)) { 0u64 } else { w }' 'val kept = w'
@@ -36,7 +37,9 @@ mutant "mac2 is not checked" noise.clvr 'if (declassify(ctEq16(m, msg.sub(msg.le
 mutant "the peer's key is not checked" noise.clvr 'if (!declassify(ctEq32(rs, peer))) { return WG_ERR_PEER }' ''
 mutant "the response's tag is ignored" noise.clvr 'if (!aeadOpen(none.sub(0u64, 0u64)' 'if (false && !aeadOpen(none.sub(0u64, 0u64)'
 mutant "the cookie's tag is ignored" noise.clvr 'if (!xaeadOpen(pt, tag' 'if (false && !xaeadOpen(pt, tag'
-mutant "failed opens leave plaintext" chacha20poly1305.clvr '    pt.fill(0u8)' ''
+mutant "failed opens leave plaintext (up to 192 bytes)" chacha20poly1305.clvr '    pt.fill(0u8)' ''
+mutant "failed opens leave plaintext (above 192 bytes)" chacha8.clvr '    pt.fill(0u8)' ''
+mutant "the second DH's zero result spoils the first" x25519.clvr 'val zb = feNonZero(rb[1])' 'val zb = rb[1]'
 mutant "erased slots keep their keys" session.clvr '  ks.sub(slotKey(s), 64u64).fill(0u8)' ''
 mutant "the handshake's secrets stay" noise.clvr '  ksWipe32(ks, KS_CK)' ''
 mutant "expired sessions still send" session.clvr '|| ageMs(st[a + SL_TIME], now) >= REJECT_AFTER_MS) { return WG_ERR_EXPIRED }' ') { return WG_ERR_EXPIRED }'

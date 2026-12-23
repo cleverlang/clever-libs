@@ -61,7 +61,8 @@ otool -tv "$OUT/wg.nsp.o" > "$OUT/wg.asm"
 [[ $(grep -cw ret "$OUT/wg.asm") -gt 32 ]] || fail "the disassembly is empty"
 brk=$(grep -cwE 'brk|udf' "$OUT/wg.asm" || true)
 [[ $brk == 0 ]] || fail "$brk trap instructions in the object"
-undef=$(nm -u "$OUT/wg.nsp.o" | grep -vwE '_memcpy|_memset|_bzero|_memmove|___chkstk_darwin' || true)
+# (memset_s and one thread-local mark: the compiler's erasure of secret stack, clever 0.4 on)
+undef=$(nm -u "$OUT/wg.nsp.o" | grep -vwE '_memcpy|_memset|_memset_s|_bzero|_memmove|___chkstk_darwin|__tlv_bootstrap' || true)
 [[ -z $undef ]] || fail "undefined symbols: $undef"
 wat=$(wasm2wat dist/clever_wg.wasm)
 [[ $(grep -c '(export "wg_' <<< "$wat") == 32 ]] || fail "clever_wg.wasm does not have 32 wg_ exports"
@@ -88,6 +89,8 @@ clang $SAN -Idist tests/c/vectors.c "$OUT/wg.san.o" -o "$OUT/vectors-san"
 step "the engine against itself"
 clang -O2 -w -Idist -Itests/c tests/c/loop.c "$OUT/wg.o" -o "$OUT/loop"; "$OUT/loop"
 clang $SAN -Idist -Itests/c tests/c/loop.c "$OUT/wg.san.o" -o "$OUT/loop-san"; "$OUT/loop-san"
+
+tests/pair.sh dist "$OUT/pair" -O2; tests/pair.sh dist "$OUT/pair-san" $SAN
 
 step "interop with BoringTun"
 tools/heavy.sh bench/rust/build.sh out/rust > "$OUT/rust.log" 2>&1 || { tail -20 "$OUT/rust.log"; fail "cargo build"; }
