@@ -77,6 +77,46 @@ fun checkEofAtZeroBlock(buf: &Bytes, pos: U64, flags: U64): U64 {
   err(E_BAD_EOF)
 }
 
+// The common header, a regular file or directory with plain numbers and a plain name, in one pass.
+// `h` is the header block at `pos` and `room` the number of bytes after it. Fills `entry` and
+// returns the padded payload size (a multiple of 512), or returns NOT_PLAIN without writing:
+// the general path then decides, so every rejection and its error code comes from there.
+const NOT_PLAIN: U64 = 1
+
+fun plainEntry(h: &Bytes, pos: U64, room: U64, entry: &mut Slice<U64>): U64 {
+  if (h.len != BLOCK_SIZE || entry.len != ENTRY_WORDS) { return NOT_PLAIN }
+  val tf = h[156]
+  if (tf != TF_REG && tf != TF_DIR && tf != TF_AREG) { return NOT_PLAIN }
+  if (!plainNumbers(h)) { return NOT_PLAIN }
+  val stored = decodeOctal8(h.loadLe64(148) << 16)
+  if (stored != headerChecksumOf(h)) { return NOT_PLAIN }
+  val nameLen = plainNameLen(h)
+  if (nameLen == 0u64) { return NOT_PLAIN }
+  val fmt = detectFormat(h, 0u64)
+  if (fmt == FMT_USTAR && h[345] != 0u8) { return NOT_PLAIN }
+  val size = decodeOctal11(h.loadLe64(124), h.loadLe64(127))
+  val pad = paddedSize(size)
+  if (pad > room || (tf == TF_DIR && size != 0u64)) { return NOT_PLAIN }
+
+  entry[EN_FORMAT] = fmt
+  entry[EN_TYPEFLAG] = tf.toU64()
+  entry[EN_MODE] = decodeOctal7(h.loadLe64(100))
+  entry[EN_UID] = decodeOctal7(h.loadLe64(108))
+  entry[EN_GID] = decodeOctal7(h.loadLe64(116))
+  entry[EN_SIZE] = size
+  entry[EN_MTIME] = decodeOctal11(h.loadLe64(136), h.loadLe64(139))
+  entry[EN_DEVMAJOR] = 0u64
+  entry[EN_DEVMINOR] = 0u64
+  entry[EN_DATA_OFF] = pos +% BLOCK_SIZE
+  entry[EN_PATH_OFF] = pos
+  entry[EN_PATH_LEN] = nameLen
+  entry[EN_LINK_OFF] = 0u64
+  entry[EN_LINK_LEN] = 0u64
+  entry[EN_HDR_OFF] = pos
+  entry[EN_FLAGS] = 0u64
+  pad
+}
+
 // Parse the next non-metadata tar entry from `buf` using `state`.
 // Writes 16 words into `entry` (and synthesized USTAR prefix+name into `scratch` if needed).
 // Returns:
@@ -94,6 +134,15 @@ fun tarNext(state: &mut Slice<U64>, buf: &Bytes, entry: &mut Slice<U64>, scratch
 
   var pos = getU64(state, ST_POS)
   if (pos > buf.len) { return err(E_TRUNCATED) }
+
+  if (buf.len - pos >= BLOCK_SIZE && getU64(state, ST_G_MASK) == 0u64) {
+    val pad = plainEntry(buf.sub(pos, BLOCK_SIZE), pos, buf.len - pos - BLOCK_SIZE, entry.sub(0, ENTRY_WORDS))
+    if (pad != NOT_PLAIN) {
+      setU64(state, ST_POS, pos +% BLOCK_SIZE +% pad)
+      setU64(state, ST_ENTRIES, getU64(state, ST_ENTRIES) +% 1u64)
+      return 1u64
+    }
+  }
 
   // Per-entry pending metadata (PAX 'x', GNU 'L', GNU 'K')
   var px: Array<U64, 16> = [0u64; 16]

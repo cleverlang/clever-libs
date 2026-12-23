@@ -73,6 +73,23 @@ law swar_decode_octal8_bound(w: U64):
   decodeOctal8(w) < 0x100_0000u64
   proof by bv
 
+// The 7- and 11-digit decoders of the plain-header path equal digit-by-digit Horner evaluation.
+law octal7_exact(w: U64):
+  decodeOctal7(w) == (((w & 7u64) << 18) | (((w >> 8) & 7u64) << 15) | (((w >> 16) & 7u64) << 12)
+    | (((w >> 24) & 7u64) << 9) | (((w >> 32) & 7u64) << 6) | (((w >> 40) & 7u64) << 3) | ((w >> 48) & 7u64))
+  proof by bv
+
+law octal11_exact(w0: U64, w3: U64):
+  decodeOctal11(w0, w3) == (((w0 & 7u64) << 30) | (((w0 >> 8) & 7u64) << 27) | (((w0 >> 16) & 7u64) << 24)
+    | decodeOctal8Spec(w3))
+  proof by bv
+
+// The SWAR byte sum taken out of the block sum for the checksum field.
+law byte_sum8_exact(w: U64):
+  byteSum8(w) == (w & 255u64) +% ((w >> 8) & 255u64) +% ((w >> 16) & 255u64) +% ((w >> 24) & 255u64)
+    +% ((w >> 32) & 255u64) +% ((w >> 40) & 255u64) +% ((w >> 48) & 255u64) +% (w >> 56)
+  proof by bv
+
 // ---- 4. Signed vs unsigned single-byte checksum delta ----
 
 // Every byte's unsigned value minus 256*(high bit) equals its sign-extended 64-bit i8 value.

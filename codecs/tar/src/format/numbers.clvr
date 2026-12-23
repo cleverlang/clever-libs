@@ -25,6 +25,30 @@ inline fun decodeOctal8(w: U64): U64 {
   ((q & 0x0FFFu64) << 12) | (q >> 32)
 }
 
+// The 7 octal digits in bytes 0..6 of w (byte 7, the terminator, is dropped).
+inline fun decodeOctal7(w: U64): U64 = decodeOctal8(w << 8)
+
+// The 11 octal digits of a 12-byte field whose first 8 bytes are w0 and whose bytes 3..10 are w3.
+inline fun decodeOctal11(w0: U64, w3: U64): U64 =
+  (((w0 & 7u64) << 6) | ((w0 >> 5) & 0x38u64) | ((w0 >> 16) & 7u64)) << 24 | decodeOctal8(w3)
+
+// True if mode, uid, gid (7 octal digits), size, mtime (11) and chksum (6) of the header `h` are
+// all digits, each padded to the end of its field by NULs or spaces: the form almost every
+// writer emits. One 64-byte comparison over [100..164); typeflag and linkname lanes are ignored.
+fun plainNumbers(h: &Bytes): Bool {
+  if (h.len != BLOCK_SIZE) { return false }
+  val v = Vec<U8, 64>.loadLe(h, 100u64)
+  val mask = Vec<U64, 8>(
+    0xDFF8_F8F8_F8F8_F8F8u64, 0xDFF8_F8F8_F8F8_F8F8u64, 0xDFF8_F8F8_F8F8_F8F8u64,
+    0xF8F8_F8F8_F8F8_F8F8u64, 0xF8F8_F8F8_DFF8_F8F8u64, 0xDFF8_F8F8_F8F8_F8F8u64,
+    0xDFDF_F8F8_F8F8_F8F8u64, 0u64)
+  val want = Vec<U64, 8>(
+    0x0030_3030_3030_3030u64, 0x0030_3030_3030_3030u64, 0x0030_3030_3030_3030u64,
+    0x3030_3030_3030_3030u64, 0x3030_3030_0030_3030u64, 0x0030_3030_3030_3030u64,
+    0x0000_3030_3030_3030u64, 0u64)
+  !anyNonZero((Vec<U64, 8>.from(v) & mask) ^ want)
+}
+
 // Fast path for 12-byte fields (size, mtime): 11 octal digits + NUL/SP.
 // Falls back to parseTarFieldGeneral for spaces, short numbers, or base-256.
 fun parseTarField12(buf: &Bytes, off: U64, allowNeg: Bool): U64 {

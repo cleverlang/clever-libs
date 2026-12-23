@@ -109,6 +109,21 @@ fun scanHeaderNameFast(buf: &Bytes, off: U64, maxLen: U64, flags: U64): U64 {
   if (sawDot) { 256u64 | maxLen } else { maxLen }
 }
 
+// Length of the header name h[0..100) if it is 1..63 bytes long and plainly confined, else 0
+// (which only means: use scanHeaderNameFast). A component ".." needs two adjacent dots, so a
+// name without them, without '\\', without a leading '/' and without ':' at 1 passes every rule.
+fun plainNameLen(h: &Bytes): U64 {
+  if (h.len != BLOCK_SIZE) { return 0u64 }
+  val v = Vec<U8, 64>.loadLe(h, 0u64)
+  val nul = laneMask(v.eq(Vec<U8, 64>.splat(CH_NUL)))
+  if (nul == 0u64) { return 0u64 }
+  if (h[0] == CH_SLASH || h[1] == CH_COLON) { return 0u64 }
+  if (anyNonZero(v.eq(Vec<U8, 64>.splat(CH_BSLASH)))) { return 0u64 }
+  val dot = laneMask(v.eq(Vec<U8, 64>.splat(CH_DOT)))
+  if ((dot & (dot >> 1)) != 0u64) { return 0u64 }
+  ctz(nul)
+}
+
 // Validate that buf[off .. off + len) has no ".." component, no NUL, no leading '/', no '\\'.
 // Returns 0 if valid, or err(E_PATH_*).
 fun validatePathSlice(buf: &Bytes, off: U64, len: U64, flags: U64): U64 {

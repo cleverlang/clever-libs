@@ -334,6 +334,16 @@ theorem simd_pair_split_exact (b0 b1 : UInt8) :
   have h1 := uint8_toNat_lt b1
   omega
 
+/-- One 16-bit lane of `blockSum`: from the sum of the pairs `256 * hi + lo` and the sum of the
+high bytes, `all - 256 * odd + odd` modulo `2^16` is the sum of both bytes when that sum fits. -/
+theorem simd_fused_lane_exact (lo hi : Nat) (h : lo + hi < 65536) :
+    (((256 * hi + lo) % 65536 + (65536 - (256 * (hi % 65536)) % 65536)) % 65536 + hi % 65536)
+      % 65536 = lo + hi := by
+  omega
+
+/-- 8 pairs per lane, then the four-way lane fold of `blockSum`, stay below `2^16`. -/
+theorem simd_fused_lane_no_overflow : 4 * (8 * 510) < 65536 := by decide
+
 /-- SIMD 31-vector accumulation bound: accumulating 31 pairs per `U16` lane never overflows `U16`. -/
 theorem simd_u16_lane_no_overflow : 31 * 510 < 65536 := by decide
 
