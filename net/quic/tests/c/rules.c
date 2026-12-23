@@ -11,7 +11,42 @@ enum { I = 0, Z = 1, H = 2, R1 = 5 };
 #define OKF(s, pt, n) CHECK(fr(s, pt) == (n))
 #define BAD(s, pt, e) CHECK(fr(s, pt) == (e))
 
+// A shortest varint, written the slow way, and a check of the paths that take four at a time
+static size_t vi1(uint8_t *o, uint64_t v) {
+  size_t n = v < 64 ? 1 : v < 16384 ? 2 : v < 1073741824 ? 4 : 8, lg = n == 1 ? 0 : n == 2 ? 1 : n == 4 ? 2 : 3;
+  for (size_t i = 0; i < n; i++) o[i] = (uint8_t)(v >> (8 * (n - 1 - i)));
+  o[0] |= (uint8_t)(lg << 6); return n;
+}
+static void fours(void) {
+  static const uint64_t edge[] = {0, 63, 64, 65, 16383, 16384, 1073741823, 1073741824, (1ull << 62) - 1};
+  uint64_t v[12], w[12]; uint8_t e[256];
+  for (int at = 0; at < 12; at++) {
+    for (int k = 0; k < 9; k++) {
+      size_t n = 0; for (int i = 0; i < 12; i++) { v[i] = i == at ? edge[k] : (uint64_t)i; n += vi1(e + n, v[i]); }
+      CHECK(quic_varints_encode(out, sizeof out, v, 12) == n && !memcmp(out, e, n)); CHECK(quic_varints_encode(out, n, v, 12) == n && !memcmp(out, e, n));
+      CHECK(ISERR(quic_varints_encode(out, n - 1, v, 12)));
+      CHECK(quic_varints_decode(e, n, w, 12) == 12 && !memcmp(v, w, sizeof v)); CHECK(quic_varints_decode(e, n - 1, w, 12) == (v[11] < 64 ? 11 : E_TRUNCATED));
+    }
+    v[at] = 1ull << 62; CHECK(ISERR(quic_varints_encode(out, sizeof out, v, 12))); v[at] = ~0ull; CHECK(ISERR(quic_varints_encode(out, sizeof out, v, 12)));
+  }
+  // an ACK of 10 ranges: fields 0 .. 18 are first length, then gap and length of each; one is at an edge,
+  // the others small or all 0
+  for (int z = 0; z < 2; z++) for (int at = 0; at < 19; at++) for (int k = 0; k < 6; k++) {
+    uint64_t r[8] = {2, 100000, 0, 10}, hi = 100000, f[19]; size_t n = 0;
+    for (int i = 0; i < 19; i++) f[i] = i == at ? edge[k] : z ? 0 : (uint64_t)(i % 5);
+    e[n++] = 2; n += vi1(e + n, 100000); n += vi1(e + n, 0); n += vi1(e + n, 9); for (int i = 0; i < 19; i++) n += vi1(e + n, f[i]);
+    int neg = 0; for (int i = 0; i < 10; i++) { if (i) { if (rg[2 * i - 2] < f[2 * i - 1] + 2) { neg = 1; break; } hi = rg[2 * i - 2] - f[2 * i - 1] - 2; }
+      if (hi < f[2 * i]) { neg = 1; break; } rg[2 * i + 1] = hi; rg[2 * i] = hi - f[2 * i]; }
+    if (neg) { CHECK(0); continue; }
+    uint64_t want[20]; memcpy(want, rg, sizeof want);
+    CHECK(quic_frames_encode(out, sizeof out, r, 8, 1, e, 0, want, 20) == n && !memcmp(out, e, n));
+    memset(rg, 0, sizeof rg); CHECK(quic_frames_decode(e, n, R1, recs, 8 * 64, rg, 256, stop) == 1 && recs[3] == 10 && !memcmp(rg, want, sizeof want));
+    CHECK(ISERR(quic_frames_decode(e, n - 1, R1, recs, 8 * 64, rg, 256, stop)));
+  }
+}
+
 int main(void) {
+  fours();
   // RFC 9000 A.1, the sample varints, and the two-byte 37
   uint64_t v[5]; Hex x = hex_of("c2197c5eff14e88c9d7f3e7d7bbd25" "4025");
   CHECK(quic_varints_decode(x.p, x.n, v, 5) == 5 && v[0] == 151288809941952652ull && v[1] == 494878333 && v[2] == 15293 && v[3] == 37 && v[4] == 37);
