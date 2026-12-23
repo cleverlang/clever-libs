@@ -13,43 +13,196 @@ import crypto.{P256, P256Fp, P256Fn}
 // computed with wrapping arithmetic (crypto's `5 * i + j` is an overflow site to the
 // `@noabort` prover), and so is the table lookup's digit.
 
-private const NW: U32 = 52u32        // 64 * 4 / 5 + 1 windows of five bits
+// Verification takes public data only, so [u1] G + [u2] Q runs in variable time, in
+// Jacobian coordinates (x = X / Z^2, y = Y / Z^3; the identity has Z = 0) with
+// width-w non-adjacent forms: w = 7 for G, whose odd multiples are the constant affine
+// table G_ODD (mixed additions), and w = 5 for Q, whose odd multiples are computed
+// once per signature. The additions are the incomplete Jacobian formulas with their
+// exceptional cases tested explicitly (an operand at infinity; P = Q, which doubles;
+// P = -Q, which gives the identity), so they are right for every input.
 
-// bit b of k (0 past the top)
-private inline fun bitAt(k: &Array<U64, 4>, b: U32): U64 =
-  if (b >= 256u32) { 0u64 } else { (k[(b >> 6) & 3u32] >> (b & 63u32).toU64()) & 1u64 }
+// (2 i + 1) G for i < 32 (affine, Montgomery form x R mod p, R = 2^256): x then y, four
+// little-endian limbs each (tools/p256_gtab.py)
+private const G_ODD: Array<U64, 256> = [
+  0x79e730d418a9143cu64, 0x75ba95fc5fedb601u64, 0x79fb732b77622510u64, 0x18905f76a53755c6u64,
+  0xddf25357ce95560au64, 0x8b4ab8e4ba19e45cu64, 0xd2e88688dd21f325u64, 0x8571ff1825885d85u64,
+  0xffac3f904eebc127u64, 0xb027f84a087d81fbu64, 0x66ad77dd87cbbc98u64, 0x26936a3fb6ff747eu64,
+  0xb04c5c1fc983a7ebu64, 0x583e47ad0861fe1au64, 0x788208311a2ee98eu64, 0xd5f06a29e587cc07u64,
+  0xbe1b8aaec45c61f5u64, 0x90ec649a94b9537du64, 0x941cb5aad076c20cu64, 0xc9079605890523c8u64,
+  0xeb309b4ae7ba4f10u64, 0x73c568efe5eb882bu64, 0x3540a9877e7a1f68u64, 0x73a076bb2dd1e916u64,
+  0x0746354ea0173b4fu64, 0x2bd20213d23c00f7u64, 0xf43eaab50c23bb08u64, 0x13ba5119c3123e03u64,
+  0x2847d0303f5b9d4du64, 0x6742f2f25da67bddu64, 0xef933bdc77c94195u64, 0xeaedd9156e240867u64,
+  0x75c96e8f264e20e8u64, 0xabe6bfed59a7a841u64, 0x2cc09c0444c8eb00u64, 0xe05b3080f0c4e16bu64,
+  0x1eb7777aa45f3314u64, 0x56af7bedce5d45e3u64, 0x2b6e019a88b12f1au64, 0x086659cdfd835f9bu64,
+  0xea7d260a6245e404u64, 0x9de407956e7fdfe0u64, 0x1ff3a4158dac1ab5u64, 0x3e7090f1649c9073u64,
+  0x1a7685612b944e88u64, 0x250f939ee57f61c8u64, 0x0c0daa891ead643du64, 0x68930023e125b88eu64,
+  0xccc425634b2ed709u64, 0x0e356769856fd30du64, 0xbcbcd43f559e9811u64, 0x738477ac5395b759u64,
+  0x35752b90c00ee17fu64, 0x68748390742ed2e3u64, 0x7cd06422bd1f5bc1u64, 0xfbc08769c9e7b797u64,
+  0x72bcd8b7bc60055bu64, 0x03cc23ee56e27e4bu64, 0xee337424e4819370u64, 0xe2aa0e430ad3da09u64,
+  0x40b8524f6383c45du64, 0xd766355442a41b25u64, 0x64efa6de778a4797u64, 0x2042170a7079adf4u64,
+  0x97091dcbd53c5c9du64, 0xf17624b6ac0a177bu64, 0xb0f139752cfe2dffu64, 0xc1a35c0a6c7a574eu64,
+  0x227d314693e79987u64, 0x0575bf30e89cb80eu64, 0x2f4e247f0d1883bbu64, 0xebd512263274c3d0u64,
+  0xfea912baa5659ae8u64, 0x68363aba25e1a16eu64, 0xb8842277752c41acu64, 0xfe545c282897c3fcu64,
+  0x2d36e9e7dc4c696bu64, 0x5806244afba977c5u64, 0x85665e9be39508c1u64, 0xf720ee256d12597bu64,
+  0x562e4cecc135b208u64, 0x74e1b2654783f47du64, 0x6d2a506c5a3f3b30u64, 0xecead9f4c16762fcu64,
+  0xf29dd4b2e286e5b9u64, 0x1b0fadc083bb3c61u64, 0x7a75023e7fac29a4u64, 0xc086d5f1c9477fa3u64,
+  0xf4f876532de45068u64, 0x37c7a7e89e2e1f6eu64, 0xd0825fa2a3584069u64, 0xaf2cea7c1727bf42u64,
+  0x0360a4fb9e4785a9u64, 0xe5fda49c27299f4au64, 0x48068e1371ac2f71u64, 0x83d0687b9077666fu64,
+  0xa4a319acd837879fu64, 0x6fc1b49eed6b67b0u64, 0xe395993332f1f3afu64, 0x966742eb65432a2eu64,
+  0x4b8dc9feb4966228u64, 0x96cc631243f43950u64, 0x12068859c9b731eeu64, 0x7b948dc356f79968u64,
+  0x042c2af497e2feb4u64, 0xd36a42d7aebf7313u64, 0x49d2c9eb084ffdd7u64, 0x9f8aa54b2ef7c76au64,
+  0x9200b7ba09895e70u64, 0x3bd0c66fddb7fb58u64, 0x2d97d10878eb4cbbu64, 0x2d431068d84bde31u64,
+  0x5e5db46acb66e132u64, 0xf1be963a0d925880u64, 0x944a70270317b9e2u64, 0xe266f95948603d48u64,
+  0x98db66735c208899u64, 0x90472447a2fb18a3u64, 0x8a966939777c619fu64, 0x3798142a2a3be21bu64,
+  0xe2f73c696755ff89u64, 0xdd3cf7e7473017e6u64, 0x8ef5689d3cf7600du64, 0x948dc4f8b1fc87b4u64,
+  0xd9e9fe814ea53299u64, 0x2d921ca298eb6028u64, 0xfaecedfd0c9803fcu64, 0xf38ae8914d7b4745u64,
+  0x871514560f664534u64, 0x85ceae7c4b68f103u64, 0xac09c4ae65578ab9u64, 0x33ec6868f044b10cu64,
+  0x6ac4832b3a8ec1f1u64, 0x5509d1285847d5efu64, 0xf909604f763f1574u64, 0xb16c4303c32f63c4u64,
+  0xfd16847fdec67ef5u64, 0x742ee464233e76b7u64, 0x0b8e4134efc2b4c8u64, 0xca640b8642a3e521u64,
+  0x653a01908ceb6aa9u64, 0x313c300c547852d5u64, 0x24e4ab126b237af7u64, 0x2ba901628bb47af8u64,
+  0x00467bc58cce08b5u64, 0xb636458c7f178d55u64, 0xc5748baea677d806u64, 0x2763a387dfa394ebu64,
+  0xa12b448a7d3cebb6u64, 0xe7adda3e6f20d850u64, 0xf63ebce51558462cu64, 0x58b36143620088a8u64,
+  0xa9d89488a059c142u64, 0x6f5ae714ff0b9346u64, 0x068f237d16fb3664u64, 0x5853e4c4363186acu64,
+  0xe2d87d2363c52f98u64, 0x2ec4a76681828876u64, 0x47b864fae14e7b1cu64, 0x0c0bc0e569192408u64,
+  0x624d60492ed22e91u64, 0x6fdfe0b56f072822u64, 0xeeca111539ce2271u64, 0x98100a4fdb01614fu64,
+  0xb6b0daa2a35c628fu64, 0xb6f94d2ec87e9a47u64, 0xc67732591d57d9ceu64, 0xf70bfeec03884a7bu64,
+  0x4ff23ffd248a7d06u64, 0x80c5bfb4878873fau64, 0xb7d9ad9005745981u64, 0x179c85db3db01994u64,
+  0xba41b06261a6966cu64, 0x4d82d052eadce5a8u64, 0x9e91cd3ba5e6a318u64, 0x47795f4f95b2dda0u64,
+  0x1ee426ccd5cd79bfu64, 0x0032940b946c6e18u64, 0x1b1e8ae057477f58u64, 0xe94f7d346d823278u64,
+  0xc747cb96782ba21au64, 0xc5254469f72b33a5u64, 0x772ef6dec7f80c81u64, 0xd73acbfe2cd9e6b5u64,
+  0x283c7513caa76097u64, 0x0a624fa936c83906u64, 0x6b20afec715af2c7u64, 0x4b969974eba78bfdu64,
+  0x220755ccd921d60eu64, 0x9b944e107baeca13u64, 0x04819d515ded93d4u64, 0x9bbff86e6dddfd27u64,
+  0x21950b421ff6acd3u64, 0xffe7048453dc6909u64, 0xff4cd0b228766127u64, 0xabdbe6084fb7db2bu64,
+  0x837c92285e1109e8u64, 0x26147d27f4645b5au64, 0x4d78f592f7818ed8u64, 0xd394077ef247fa36u64,
+  0x508cec1c3b3f64c9u64, 0xe20bc0ba1e5edf3fu64, 0xda1deb852f4318d4u64, 0xd20ebe0d5c3fa443u64,
+  0x370b4ea773241ea3u64, 0x61f1511c5e1a5f65u64, 0x99a5e23d82681c62u64, 0xd731e383a2f54c2du64,
+  0x97359638546c4d8du64, 0x5f9c3fc492f24679u64, 0x912e8beda8c8acd9u64, 0xec3a318d306634b0u64,
+  0x80167f41c31cb264u64, 0x3db82f6f522113f2u64, 0xb155bcd2dcafe197u64, 0xfba1da5943465283u64,
+  0x258bbbf9e7305683u64, 0x31eea5bf07ef5be6u64, 0x0deb0e4a46c814c1u64, 0x5cee8449a7b730ddu64,
+  0xeab495c5a0182bdeu64, 0xee759f879e27a6b4u64, 0xc2cf6a6880e518cau64, 0x25e8013ff14cf3f4u64,
+  0x3ec832e77acaca28u64, 0x1bfeea57c7385b29u64, 0x068212e3fd1eaf38u64, 0xc13298306acf8cccu64,
+  0xb909f2db2aac9e59u64, 0x5748060db661782au64, 0xc5ab2632c79b7a01u64, 0xda44c6c600017626u64,
+  0x69d44ed65c46aa8eu64, 0x2100d5d3a8d063d1u64, 0xcb9727eaa2d17c36u64, 0x4c2bab1b8add53b7u64,
+  0xa084e90c15426704u64, 0x778afcd3a837ebeau64, 0x6651f7017ce477f8u64, 0xa062499846fb7a8bu64,
+  0x3667eb1a7f4c04ccu64, 0x59556621a9404f84u64, 0x71cdf6537eceb50au64, 0x994a44a69b8335fau64,
+  0xd7faf819dbeb9b69u64, 0x473c5680eed4350du64, 0xb6658466da44bba2u64, 0x0d1bc780872bdbf3u64,
+  0xb8d3d9319ff91fe5u64, 0x039c4800f0518eedu64, 0x95c376329182cb26u64, 0x0763a43482fc568du64,
+  0x707c04d5383e76bau64, 0xac98b930824e8197u64, 0x92bf7c8f91230de0u64, 0x90876a0140959b70u64]
 
-// the six bits b(5i - 1) .. b(5i + 4) of window i (Booth recoding, as crypto's `window`)
-private inline fun window(k: &Array<U64, 4>, i: U32): U64 {
-  var x = 0u64
-  for (j in 0u32 until 6u32) {
-    val b = 5u32 *% i +% j
-    if (b >= 1u32 && i < NW) { x = x | (bitAt(k, b -% 1u32) << j.toU64()) }
+private inline fun gOdd(i: U64, j: U64): Array<U64, 4> {
+  val b = ((i & 31u64) << 3) +% (j & 4u64)
+  [G_ODD[b & 255u64], G_ODD[(b +% 1u64) & 255u64], G_ODD[(b +% 2u64) & 255u64], G_ODD[(b +% 3u64) & 255u64]]
+}
+
+// p + q, both Jacobian, any points
+private fun jAdd(p: P256.Point, q: P256.Point): P256.Point {
+  if (P256Fp.isZero(p.z)) { return q }
+  if (P256Fp.isZero(q.z)) { return p }
+  val z1z1 = P256Fp.sq(p.z)
+  val z2z2 = P256Fp.sq(q.z)
+  val u1 = P256Fp.mul(p.x, z2z2)
+  val u2 = P256Fp.mul(q.x, z1z1)
+  val s1 = P256Fp.mul(P256Fp.mul(p.y, q.z), z2z2)
+  val s2 = P256Fp.mul(P256Fp.mul(q.y, p.z), z1z1)
+  val h = P256Fp.sub(u2, u1)
+  val r = P256Fp.sub(s2, s1)
+  if (P256Fp.isZero(h)) { return if (P256Fp.isZero(r)) { P256.dblJ(p) } else { P256.IDENTITY } }
+  val hh = P256Fp.sq(h)
+  val hhh = P256Fp.mul(h, hh)
+  val v = P256Fp.mul(u1, hh)
+  val x3 = P256Fp.sub(P256Fp.sub(P256Fp.sq(r), hhh), P256Fp.dbl(v))
+  val y3 = P256Fp.sub(P256Fp.mul(r, P256Fp.sub(v, x3)), P256Fp.mul(s1, hhh))
+  P256.Point(x3, y3, P256Fp.mul(P256Fp.mul(p.z, q.z), h))
+}
+
+// p + (x2, y2), p Jacobian, (x2, y2) an affine point (Montgomery form)
+private fun jAddAffine(p: P256.Point, x2: Array<U64, 4>, y2: Array<U64, 4>): P256.Point {
+  if (P256Fp.isZero(p.z)) { return P256.Point(x2, y2, P256Fp.ONE) }
+  val z1z1 = P256Fp.sq(p.z)
+  val u2 = P256Fp.mul(x2, z1z1)
+  val s2 = P256Fp.mul(P256Fp.mul(y2, p.z), z1z1)
+  val h = P256Fp.sub(u2, p.x)
+  val r = P256Fp.sub(s2, p.y)
+  if (P256Fp.isZero(h)) { return if (P256Fp.isZero(r)) { P256.dblJ(p) } else { P256.IDENTITY } }
+  val hh = P256Fp.sq(h)
+  val hhh = P256Fp.mul(h, hh)
+  val v = P256Fp.mul(p.x, hh)
+  val x3 = P256Fp.sub(P256Fp.sub(P256Fp.sq(r), hhh), P256Fp.dbl(v))
+  val y3 = P256Fp.sub(P256Fp.mul(r, P256Fp.sub(v, x3)), P256Fp.mul(p.y, hhh))
+  P256.Point(x3, y3, P256Fp.mul(p.z, h))
+}
+
+// the 64 bits of k (four limbs) from bit pos up (zeros past the top)
+private inline fun bitsFrom(k: &Array<U64, 4>, pos: U64): U64 {
+  val idx = pos >> 6
+  val sh = pos & 63u64
+  if (idx >= 4u64) { return 0u64 }
+  val lo = k[idx & 3u64] >> sh
+  if (sh == 0u64 || idx >= 3u64) { lo } else { lo | (k[(idx +% 1u64) & 3u64] << ((64u64 -% sh) & 63u64)) }
+}
+
+// The width-w NAF of k < 2^256 (2 <= w <= 8): k = sum d_i 2^i, every d_i zero or odd with
+// |d_i| < 2^(w - 1), at most one nonzero digit in any w consecutive positions; digits as
+// two's-complement bytes, positions 0 .. 256 (the carry out of the top can make d_256 = 1)
+private fun wnaf(naf: &mut Array<U8, 260>, k: &Array<U64, 4>, w: U64) {
+  val wd = 1u64 << (w & 7u64)
+  var next = 0u64
+  var carry = 0u64
+  for (pos in 0u64 until 260u64) {
+    naf[pos] = 0u8
+    if (pos == next) {
+      val win = carry +% (bitsFrom(k, pos) & (wd -% 1u64))
+      if ((win & 1u64) == 0u64) {
+        next = pos +% 1u64
+      } else {
+        if (win < (wd >> 1)) {
+          carry = 0u64
+          naf[pos] = win.truncU8()
+        } else {
+          carry = 1u64
+          naf[pos] = (win -% wd).truncU8()
+        }
+        next = pos +% w
+      }
+    }
   }
-  x
 }
 
-// [d] p for the digit of the window bits x from the table of p (crypto's `lookup`, with
-// the digit's magnitude computed with wrapping arithmetic: crypto's `x + 1` is an overflow
-// site to the prover)
-private inline fun lookup(t: &Array<P256.Point, 16>, x: U64): P256.Point {
-  // public scalars (verification): the entry is read directly, not by a scan of all 16
-  val neg = ((x >> 5) & 1u64) == 1u64
-  val h = ((x & 63u64) +% 1u64) >> 1
-  val mag = if (neg) { 32u64 -% h } else { h }
-  if (mag == 0u64) { return P256.IDENTITY }
-  val e = t[(mag -% 1u64) & 15u64]
-  if (neg) { P256.Point(e.x, P256Fp.neg(e.y), e.z) } else { e }
-}
-
-// [k1] p + [k2] q (crypto's mul2, interleaved signed windows)
-private fun mul2(p: P256.Point, k1: Array<U64, 4>, q: P256.Point, k2: Array<U64, 4>): P256.Point {
-  val tp = P256.table(p)
-  val tq = P256.table(q)
-  var r = P256.add(lookup(tp, window(k1, NW -% 1u32)), lookup(tq, window(k2, NW -% 1u32)))
-  for (w in 1u32 until NW) {
-    val i = NW -% 1u32 -% w
-    r = P256.add(P256.add(P256.dbl5(r), lookup(tp, window(k1, i))), lookup(tq, window(k2, i)))
+// [k1] G + [k2] q (q affine, z = 1), Jacobian
+private fun mul2(k1: &Array<U64, 4>, q: P256.Point, k2: &Array<U64, 4>): P256.Point {
+  var n1: Array<U8, 260> = [0; 260]
+  var n2: Array<U8, 260> = [0; 260]
+  wnaf(n1, k1, 7u64)
+  wnaf(n2, k2, 5u64)
+  var tq: Array<P256.Point, 8> = [q; 8]                 // q, 3 q, .., 15 q
+  val q2 = P256.dblJ(q)
+  for (i in 1u64 until 8u64) { tq[i] = jAdd(tq[(i -% 1u64) & 7u64], q2) }
+  var r = P256.IDENTITY
+  var started = false
+  for (j in 0u64 until 260u64) {
+    val i = 259u64 -% j
+    if (started) { r = P256.dblJ(r) }
+    val d2 = n2[i]
+    if (d2 != 0u8) {
+      started = true
+      if (d2 < 128u8) {
+        r = jAdd(r, tq[((d2 >> 1) & 7u8).toU64()])
+      } else {
+        val e = tq[(((0u8 -% d2) >> 1) & 7u8).toU64()]
+        r = jAdd(r, P256.Point(e.x, P256Fp.neg(e.y), e.z))
+      }
+    }
+    val d1 = n1[i]
+    if (d1 != 0u8) {
+      started = true
+      if (d1 < 128u8) {
+        val g = ((d1 >> 1) & 31u8).toU64()
+        r = jAddAffine(r, gOdd(g, 0u64), gOdd(g, 4u64))
+      } else {
+        val g = (((0u8 -% d1) >> 1) & 31u8).toU64()
+        r = jAddAffine(r, gOdd(g, 0u64), P256Fp.neg(gOdd(g, 4u64)))
+      }
+    }
   }
   r
 }
@@ -88,10 +241,31 @@ fun p256Verify(pub: &Array<U8, 65>, e: &Array<U8, 32>, r: &Array<U8, 32>, s: &Ar
   val w = P256Fn.inv(ss.v)
   val u1 = P256Fn.fromMont(P256Fn.mul(em, w))
   val u2 = P256Fn.fromMont(P256Fn.mul(rr.v, w))
-  val rp = mul2(P256.G, u1, q, u2)
-  val a = P256.toAffine(rp)
-  if (!a.ok) { return false }
-  P256Fn.eq(P256.reduceToScalar(P256Fp.fromMont(a.p.x)), P256Fn.fromMont(rr.v))
+  val rp = mul2(u1, q, u2)
+  if (P256Fp.isZero(rp.z)) { return false }
+  // x(rp) mod n == r, without the inversion: x(rp) < p < 2 n is r or r + n, and
+  // x(rp) == c iff X == c Z^2 (Jacobian), for c below p
+  var ri: Array<U64, 4> = [0; 4]
+  for (i in 0u64 until 32u64) {
+    val k = 31u64 -% i
+    ri[(k >> 3) & 3u64] = ri[(k >> 3) & 3u64] | (r[i].toU64() << (8u64 *% (k & 7u64)))
+  }
+  val zz = P256Fp.sq(rp.z)
+  if (P256Fp.eq(P256Fp.mul(P256Fp.toMont(ri), zz), rp.x)) { return true }
+  var rn: Array<U64, 4> = [0; 4]
+  var c = false
+  for (i in 0u64 until 4u64) {
+    val (v, o) = addCarry(ri[i], P256Fn.M[i], c)
+    rn[i] = v
+    c = o
+  }
+  if (c) { return false }
+  var lt = false
+  for (i in 0u64 until 4u64) {
+    val (_, o) = subBorrow(rn[i], P256Fp.M[i], lt)
+    lt = o
+  }
+  lt && P256Fp.eq(P256Fp.mul(P256Fp.toMont(rn), zz), rp.x)
 }
 
 // pub = 04 || x || y is a point of the curve, with canonical coordinates

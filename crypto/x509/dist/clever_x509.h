@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export x509_work_len
@@ -41,3 +45,6 @@ uint64_t x509_verify(const uint8_t *chain, uint64_t chain_len, const uint8_t *an
  */
 uint64_t x509_sig_verify(const uint8_t *spki, uint64_t spki_len, const uint8_t *alg, uint64_t alg_len, const uint8_t *sig, uint64_t sig_len, const uint8_t *msg, uint64_t msg_len);
 
+#ifdef __cplusplus
+}
+#endif
