@@ -1,0 +1,44 @@
+# 2026-12-23T08:32:42Z  battery 12%; discharging; 0:11 remaining pre; load averages: 42.34 35.95 29.36
+== bench-base pass 1
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever    201.9  openssl    462.1  rustls    184.4  us | openssl/clever 2.290 rustls/clever 0.907  (clever, timed apart: client 133.6 us, server 70.6 us)
+handshake X25519MLKEM768    clever    252.7  openssl    655.5  rustls    239.1  us | openssl/clever 2.534 rustls/clever 0.950  (clever, timed apart: client 164.7 us, server 88.7 us)
+records      64 B            clever      117  openssl      103  rustls      182  MB/s | openssl/clever 1.136 rustls/clever 0.624
+records    1024 B            clever     1006  openssl     1027  rustls     1209  MB/s | openssl/clever 0.987 rustls/clever 0.850
+records   16384 B            clever     1955  openssl     2230  rustls     1853  MB/s | openssl/clever 0.889 rustls/clever 1.052
+records   65536 B            clever     1983  openssl     2242  rustls     2127  MB/s | openssl/clever 0.877 rustls/clever 0.927
+records 1048576 B            clever     1939  openssl     2396  rustls     2258  MB/s | openssl/clever 0.818 rustls/clever 0.855
+== bench pass 1
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever    160.9  openssl    448.1  rustls    184.4  us | openssl/clever 2.793 rustls/clever 1.160  (clever, timed apart: client 106.2 us, server 54.9 us)
+handshake X25519MLKEM768    clever    206.8  openssl    660.3  rustls    239.3  us | openssl/clever 3.194 rustls/clever 1.137  (clever, timed apart: client 138.5 us, server 72.2 us)
+records      64 B            clever      272  openssl      108  rustls      191  MB/s | openssl/clever 2.537 rustls/clever 1.451
+records    1024 B            clever     1587  openssl     1053  rustls     1297  MB/s | openssl/clever 1.539 rustls/clever 1.215
+records   16384 B            clever     2545  openssl     2411  rustls     1918  MB/s | openssl/clever 1.079 rustls/clever 1.337
+records   65536 B            clever     2395  openssl     2232  rustls     2077  MB/s | openssl/clever 1.082 rustls/clever 1.173
+records 1048576 B            clever     2386  openssl     2287  rustls     2188  MB/s | openssl/clever 1.044 rustls/clever 1.095
+records    1024 B (direct)   clever     1635  openssl     1026  rustls     1285  MB/s | openssl/clever 1.595 rustls/clever 1.278
+records   16384 B (direct)   clever     2624  openssl     2127  rustls     1836  MB/s | openssl/clever 1.230 rustls/clever 1.428
+records   65536 B (direct)   clever     2617  openssl     2187  rustls     2009  MB/s | openssl/clever 1.197 rustls/clever 1.301
+== bench-base pass 2
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever    216.8  openssl    517.1  rustls    202.4  us | openssl/clever 2.377 rustls/clever 0.934  (clever, timed apart: client 145.3 us, server 76.4 us)
+handshake X25519MLKEM768    clever    255.1  openssl    659.4  rustls    246.8  us | openssl/clever 2.578 rustls/clever 0.970  (clever, timed apart: client 173.9 us, server 92.2 us)
+records      64 B            clever      126  openssl      108  rustls      184  MB/s | openssl/clever 1.176 rustls/clever 0.700
+records    1024 B            clever     1066  openssl     1031  rustls     1244  MB/s | openssl/clever 1.034 rustls/clever 0.864
+records   16384 B            clever     1913  openssl     2210  rustls     1820  MB/s | openssl/clever 0.857 rustls/clever 1.051
+records   65536 B            clever     1896  openssl     2177  rustls     1974  MB/s | openssl/clever 0.859 rustls/clever 0.965
+records 1048576 B            clever     1853  openssl     2262  rustls     2162  MB/s | openssl/clever 0.820 rustls/clever 0.858
+== bench pass 2
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever    181.0  openssl    478.9  rustls    196.0  us | openssl/clever 2.714 rustls/clever 1.119  (clever, timed apart: client 119.9 us, server 61.2 us)
+handshake X25519MLKEM768    clever    221.3  openssl    690.6  rustls    242.6  us | openssl/clever 3.102 rustls/clever 1.138  (clever, timed apart: client 148.1 us, server 75.3 us)
+records      64 B            clever      256  openssl      106  rustls      183  MB/s | openssl/clever 2.446 rustls/clever 1.409
+records    1024 B            clever     1538  openssl     1027  rustls     1185  MB/s | openssl/clever 1.512 rustls/clever 1.309
+records   16384 B            clever     2552  openssl     2244  rustls     1902  MB/s | openssl/clever 1.137 rustls/clever 1.345
+records   65536 B            clever     2558  openssl     2290  rustls     2122  MB/s | openssl/clever 1.096 rustls/clever 1.211
+records 1048576 B            clever     2455  openssl     2309  rustls     2230  MB/s | openssl/clever 1.035 rustls/clever 1.073
+records    1024 B (direct)   clever     1661  openssl     1058  rustls     1244  MB/s | openssl/clever 1.556 rustls/clever 1.345
+records   16384 B (direct)   clever     2748  openssl     2258  rustls     1900  MB/s | openssl/clever 1.210 rustls/clever 1.456
+records   65536 B (direct)   clever     2781  openssl     2324  rustls     2225  MB/s | openssl/clever 1.191 rustls/clever 1.277
+# load averages: 42.20 36.54 29.76

@@ -102,8 +102,9 @@ static void eat(size_t n) { memmove(app, app + n, app_n - n); app_n -= n; }
 
 static void report(const char *who) {
   uint64_t s = conn_status(&c);
-  fprintf(stderr, "tls_cli %s: handshake done, group 0x%04x%s, server signature 0x%04x\n", who, status_group(s),
-          (s & ST_HRR) ? " after HelloRetryRequest" : "", (unsigned)((s >> 40) & 0xFFFF));
+  fprintf(stderr, "tls_cli %s: handshake done, group 0x%04x%s, server signature 0x%04x, suite %s\n", who, status_group(s),
+          (s & ST_HRR) ? " after HelloRetryRequest" : "", (unsigned)((s >> 40) & 0xFFFF),
+          (s >> 56) & 1 ? "TLS_AES_128_GCM_SHA256" : "TLS_CHACHA20_POLY1305_SHA256");
 }
 
 static void exchange(const char *line, int rev) {

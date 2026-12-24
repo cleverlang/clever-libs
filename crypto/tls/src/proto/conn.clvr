@@ -53,9 +53,14 @@ private fun processHandshake(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secr
   OK
 }
 
-// The record in st[ST_IN, +5 + len); OK or an alert
-private fun processRecord(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, len: U64): U64 {
-  val outer = rd8(st, ST_IN)
+// The record in st[ST_IN, +5 + len), its content opened into wk by the caller when it is
+// protected (opened: openInto's result, or OPEN_NOT when it is still to be opened); OK or
+// an alert
+private const OPEN_NOT: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+private fun processRecord(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, len: U64,
+  opened: U64): U64 {
+  val outer = if (opened == OPEN_NOT) { rd8(st, ST_IN) } else { CT_APP }
   val done = hasFlag(st, F_HS_DONE)
   val phase = stGet(st, ST_PHASE)
   // ChangeCipherSpec: dropped during the handshake (after the first ClientHello)
@@ -88,7 +93,8 @@ private fun processRecord(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<
     n = len
   } else {
     if (outer != CT_APP) { return A_UNEXPECTED_MESSAGE }
-    val r = openRecord(st, wk, ks, len)
+    val r = if (opened == OPEN_NOT) { openRecord(st, wk, ks, len) } else { opened }
+    openAdvance(st, r)
     if (r == OPEN_BAD_MAC) {
       // a server that refused early data skips what it cannot open (§4.2.10)
       val skip = stGet(st, ST_SKIP_EARLY)
@@ -166,8 +172,26 @@ fun connFeed(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, i
     if (stGet(st, ST_OUT_LEN) > OUT_MAX -% OUT_ROOM) { return used }
     val have = stGet(st, ST_IN_LEN)
     val avail = input.len -% used
-    // the header
-    if (have < REC_HDR) {
+    // a whole protected record in the input is opened from there, not copied first
+    var direct = false
+    if (have == 0u64 && avail >= REC_HDR && stGet(st, ST_REPOCH) != EPOCH_PLAIN && rd8(input, used) == CT_APP) {
+      val len = rd16(input, used +% 3u64)
+      val total = REC_HDR +% len
+      if (len <= MAX_CIPHER && avail >= total && used <= input.len && total <= input.len - used) {
+        val o = openInto(wk, ks, suiteAes(st), stGet(st, ST_RSEQ), input.sub(used, total))
+        used = used +% total
+        val r = processRecord(st, wk, ks, len, o)
+        if (r != OK) {
+          fail(st, wk, ks, r)
+          return used
+        }
+        direct = true
+      }
+    }
+    if (direct) {
+      // taken above
+    } else if (have < REC_HDR) {
+      // the header
       val want = REC_HDR -% have
       val take = if (avail < want) { avail } else { want }
       copyIn(st, ST_IN +% have, input, used, take)
@@ -201,7 +225,7 @@ fun connFeed(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, i
       stSet(st, ST_IN_LEN, have +% take)
       if (have +% take < total) { return used }
       stSet(st, ST_IN_LEN, 0u64)
-      val r = processRecord(st, wk, ks, len)
+      val r = processRecord(st, wk, ks, len, OPEN_NOT)
       if (r != OK) {
         fail(st, wk, ks, r)
         return used
@@ -212,6 +236,7 @@ fun connFeed(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, i
 }
 
 // Up to out.len bytes of output; the bytes given
+@inline(always)
 fun connTake(st: &mut Bytes, out: &mut Bytes): U64 {
   val have = stGet(st, ST_OUT_LEN)
   if (have > OUT_MAX) { return 0u64 }
@@ -223,6 +248,7 @@ fun connTake(st: &mut Bytes, out: &mut Bytes): U64 {
 }
 
 // Up to out.len bytes of the application data received; the bytes given
+@inline(always)
 fun connRead(st: &mut Bytes, wk: &Bytes, out: &mut Bytes): U64 {
   val len = stGet(st, ST_APP_LEN)
   val pos = stGet(st, ST_APP_POS)
@@ -241,7 +267,7 @@ fun connRead(st: &mut Bytes, wk: &Bytes, out: &mut Bytes): U64 {
 
 // Application data as records, as much as the output has room for (whole records of up
 // to MAX_PLAIN bytes); the bytes taken
-fun connWrite(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, msg: &Bytes): U64 {
+fun connWrite(st: &mut Bytes, ks: &Array<Secret<U8>, 3072>, msg: &Bytes): U64 {
   var used = 0u64
   var guard = 0u64
   while (used < msg.len && guard < 0xFFFFFFFFu64) decreases (0xFFFFFFFFu64 - guard) {
@@ -253,11 +279,45 @@ fun connWrite(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, msg:
     val n = if (rest > MAX_PLAIN) { MAX_PLAIN } else { rest }
     val room = OUT_MAX -% stGet(st, ST_OUT_LEN)
     if (stGet(st, ST_OUT_LEN) > OUT_MAX || room < n +% REC_HDR +% 1u64 +% TAG_LEN) { return used }
-    if (!copyIn(wk, WK_MSG, msg, used, n)) { return used }
-    if (!sealRecord(st, wk, ks, WK_MSG, n, CT_APP)) { return used }
+    if (used > msg.len || n > msg.len - used) { return used }
+    if (!sealMsg(st, ks, msg.sub(used, n), CT_APP)) { return used }
     used = used +% n
   }
   used
+}
+
+// The bytes n bytes of application data take as records: each of up to MAX_PLAIN bytes
+// with its header, content type and tag
+@inline(always)
+fun sealedSize(n: U64): U64 = n +% (n +% (MAX_PLAIN -% 1u64)) / MAX_PLAIN *% (REC_HDR +% 1u64 +% TAG_LEN)
+
+// All of msg as records straight into out (at least sealedSize(msg.len) bytes), past the
+// output buffer, which must be empty (the records leave in the order they are sealed). The
+// bytes written, or SEAL_NONE with nothing sealed.
+const SEAL_NONE: U64 = 0xFFFFFFFFFFFFFFFFu64
+const SEAL_MAX: U64 = 0x1000000000000u64          // 2^48: sealedSize does not wrap
+fun connSeal(st: &mut Bytes, ks: &Array<Secret<U8>, 3072>, msg: &Bytes, out: &mut Bytes): U64 {
+  if (msg.len > SEAL_MAX || out.len < sealedSize(msg.len) || stGet(st, ST_OUT_LEN) != 0u64) { return SEAL_NONE }
+  if (stGet(st, ST_WEPOCH) != EPOCH_AP || stGet(st, ST_WSEQ) >= recordLimit(st)) { return SEAL_NONE }
+  // one record stays in reserve for KeyUpdate or closure
+  if ((msg.len +% (MAX_PLAIN -% 1u64)) / MAX_PLAIN >= recordLimit(st) -% stGet(st, ST_WSEQ)) { return SEAL_NONE }
+  val aes = suiteAes(st)
+  var seq = stGet(st, ST_WSEQ)
+  var used = 0u64
+  var at = 0u64
+  for (i in 0u64 until (msg.len +% (MAX_PLAIN -% 1u64)) / MAX_PLAIN) {
+    if (used > msg.len) { return SEAL_NONE }
+    val rest = msg.len - used
+    val n = if (rest > MAX_PLAIN) { MAX_PLAIN } else { rest }
+    val total = REC_HDR +% sealedLen(n)
+    if (at > out.len || total > out.len - at || n > rest) { return SEAL_NONE }
+    if (!sealInto(out.sub(at, total), ks, aes, seq, msg.sub(used, n), CT_APP)) { return SEAL_NONE }
+    seq = seq +% 1u64
+    stSet(st, ST_WSEQ, seq)
+    at = at +% total
+    used = used +% n
+  }
+  at
 }
 
 // close_notify (§6.1), once

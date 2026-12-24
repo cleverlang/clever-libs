@@ -238,7 +238,7 @@ static void rfc8448_engine(const char *path) {
   static uint8_t st[200000];
   uint8_t out[272];
   checks++;
-  if (!unit_schedule(out, st, sizeof st, msgs, off, (const uint8_t *)lens, hrr, shared)) { bad++; printf("FAIL %s: unit_schedule refused\n", path); return; }
+  if (!unit_schedule(out, st, sizeof st, msgs, off, lens, hrr, shared)) { bad++; printf("FAIL %s: unit_schedule refused\n", path); return; }
   static const char *names[7] = {"c hs traffic", "s hs traffic", "master secret", "server Finished",
                                  "c ap traffic", "s ap traffic", "client Finished"};
   for (int i = 0; i < 7; i++) {

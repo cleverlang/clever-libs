@@ -837,14 +837,15 @@ private fun serverClientHello(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Sec
   // body (`aesHardware()` false); else AES-128-GCM when offered, unless the client lists
   // ChaCha20-Poly1305 before it (a client without AES instructions says so that way); else
   // ChaCha20-Poly1305. A second ClientHello gets the same answer (the same build, the same
-  // list), which the check below requires (§4.1.4).
+  // list), which the check below requires (§4.1.4). A suite tls13_server_suites left out
+  // counts as not offered.
   val none = 0x10000u64
   var aesAt = none
   var chachaAt = none
   for (i in 0u64 until csLen / 2u64) {
     val cs = rd16(st, q +% 2u64 +% 2u64 *% i)
-    if (cs == CS_AES_128_GCM && aesAt == none) { aesAt = i }
-    if (cs == CS_CHACHA20_POLY1305 && chachaAt == none) { chachaAt = i }
+    if (cs == CS_AES_128_GCM && aesAt == none && !hasFlag(st, F_NO_AES)) { aesAt = i }
+    if (cs == CS_CHACHA20_POLY1305 && chachaAt == none && !hasFlag(st, F_NO_CHACHA)) { chachaAt = i }
   }
   val suite = if (chachaAt != none && !aesHardware()) { CS_CHACHA20_POLY1305 }
     else if (aesAt != none && aesAt < chachaAt) { CS_AES_128_GCM }

@@ -122,6 +122,79 @@ static void test_aead(int rounds) {
 
 /* ---- the inner plaintext scan ---- */
 
+static void evp_gcm(uint8_t *ct, uint8_t tag[16], const uint8_t *key, const uint8_t *nonce,
+                    const uint8_t *aad, size_t al, const uint8_t *pt, size_t n) {
+  EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+  int l; uint8_t end[16];
+  EVP_EncryptInit_ex(c, EVP_aes_128_gcm(), NULL, key, nonce);
+  if (al) EVP_EncryptUpdate(c, NULL, &l, aad, (int)al);
+  if (n) EVP_EncryptUpdate(c, ct, &l, pt, (int)n);
+  EVP_EncryptFinal_ex(c, end, &l);
+  EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_GET_TAG, 16, tag);
+  EVP_CIPHER_CTX_free(c);
+}
+
+/* AES-128-GCM (gcm.clvr) and both AEADs' typed seals: McGrew and Viega's test case 4, then
+ * EVP at every length 0..1100 and around the record sizes, with additional data of 0..40
+ * bytes; flipped bits (every one up to 64 bytes) refused with the output cleared; nothing
+ * written past the output. One key schedule serves several messages, as in the engine. */
+static void test_gcm(int rounds) {
+  uint8_t key[32], nonce[12], aad[40], tag[16], tag2[16], k[432], k0[432];
+  {
+    uint8_t pt[60], want[60], ct[60], back[60], want_tag[16];
+    unhex(key, "feffe9928665731c6d6a8f9467308308"); unhex(nonce, "cafebabefacedbaddecaf888");
+    unhex(aad, "feedfacedeadbeeffeedfacedeadbeefabaddad2");
+    unhex(pt, "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+    unhex(want, "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091");
+    unhex(want_tag, "5bc94fbc3221a5db94fae95ae7121a47");
+    unit_gcm_init(k, key);
+    unit_gcm_seal(ct, 60, tag, k, nonce, aad, 20, pt, 60);
+    CHECK(!memcmp(ct, want, 60) && !memcmp(tag, want_tag, 16), "gcm: test case 4 seal");
+    CHECK(unit_gcm_open(back, 60, tag, k, nonce, aad, 20, ct, 60) && !memcmp(back, pt, 60), "gcm: test case 4 open");
+  }
+  static uint8_t big[17000], bct[17000], bct2[17000], bpt[17000];
+  size_t extra[] = {16255, 16256, 16257, 16382, 16383, 16384, 16385, 16384 + 256, 4095, 4096, 4097, 8192 + 7};
+  int nl = 1101 + (int)(sizeof extra / sizeof *extra);
+  for (int r = 0; r < rounds; r++)
+    for (int i = 0; i < nl; i++) {
+      size_t l = i <= 1100 ? (size_t)i : extra[i - 1101];
+      if (i % 5 == 0) { fill(key, 32); unit_gcm_init(k, key); memcpy(k0, k, sizeof k); }
+      fill(nonce, 12); fill(aad, 40); fill(big, l + 1);
+      size_t al = i % 3 ? 5 : rnd() % 41;
+      memset(bct, 0xAA, l + 32);
+      unit_gcm_seal(bct, l, tag, k, nonce, aad, al, big, l);
+      evp_gcm(bct2, tag2, key, nonce, aad, al, big, l);
+      CHECK(!memcmp(bct, bct2, l) && !memcmp(tag, tag2, 16), "gcm: seal == EVP at %zu, aad %zu", l, al);
+      for (int j = 0; j < 32; j++) if (bct[l + j] != 0xAA) { CHECK(0, "gcm: wrote past %zu", l); break; }
+      memset(bpt, 0xAA, l + 32);
+      CHECK(unit_gcm_open(bpt, l, tag, k, nonce, aad, al, bct, l) && !memcmp(bpt, big, l), "gcm: open at %zu", l);
+      for (int j = 0; j < 32; j++) if (bpt[l + j] != 0xAA) { CHECK(0, "gcm: open wrote past %zu", l); break; }
+      size_t bits = (l + 16) * 8, one = rnd() % bits;
+      for (size_t b = l <= 64 && r == 0 ? 0 : one; b < bits; b = l <= 64 && r == 0 ? b + 1 : bits) {
+        uint8_t t2[16]; memcpy(t2, tag, 16); memcpy(bct2, bct, l);
+        if (b < l * 8) bct2[b / 8] ^= (uint8_t)(1 << (b % 8)); else t2[(b - l * 8) / 8] ^= (uint8_t)(1 << (b % 8));
+        memset(bpt, 0xAA, l + 1);
+        int ok = unit_gcm_open(bpt, l, t2, k, nonce, aad, al, bct2, l), clear = 1;
+        for (size_t j = 0; j < l; j++) clear &= bpt[j] == 0;
+        CHECK(!ok && clear, "gcm: flipped bit %zu of %zu accepted or plaintext left", b, l);
+      }
+      if (al) { uint8_t a2[40]; memcpy(a2, aad, 40); a2[rnd() % al] ^= 1;
+        CHECK(!unit_gcm_open(bpt, l, tag, k, nonce, a2, al, bct, l), "gcm: changed aad accepted at %zu", l); }
+      /* the typed seals: EVP's of content || type, the caller's content untouched */
+      uint8_t ty = big[l];
+      memset(bct, 0xAA, l + 33);
+      unit_gcm_seal_typed(bct, l + 1, tag, k, nonce, aad, al, big, l, ty);
+      evp_gcm(bct2, tag2, key, nonce, aad, al, big, l + 1);
+      CHECK(!memcmp(bct, bct2, l + 1) && !memcmp(tag, tag2, 16) && bct[l + 1] == 0xAA, "gcm: typed seal at %zu", l);
+      memset(bct, 0xAA, l + 33);
+      size_t cal = al > 12 ? 12 : al;
+      unit_aead_seal_typed(bct, l + 1, tag, key, nonce, aad, cal, big, l, ty);
+      evp_seal(bct2, tag2, key, nonce, aad, cal, big, l + 1);
+      CHECK(!memcmp(bct, bct2, l + 1) && !memcmp(tag, tag2, 16) && bct[l + 1] == 0xAA, "aead: typed seal at %zu", l);
+      CHECK(!memcmp(k, k0, sizeof k), "gcm: the key schedule changed");
+    }
+}
+
 static void test_inner(int rounds) {
   static uint8_t p[16384 + 260];
   for (int r = 0; r < rounds * 2000; r++) {
@@ -287,6 +360,7 @@ int main(int argc, char **argv) {
   int rounds = 1;
   if (argc > 2 && strcmp(argv[1], "-n") == 0) rounds = atoi(argv[2]);
   test_aead(rounds);
+  test_gcm(rounds);
   test_inner(rounds);
   test_ed25519(rounds);
   test_x25519_base(rounds);

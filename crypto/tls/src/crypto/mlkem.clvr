@@ -125,6 +125,33 @@ private fun noise(p: &mut Array<Secret<U16>, 256>, seed: &Array<Secret<U8>, 32>,
   mlkemCbd2(p, buf)
 }
 
+// noise(p0, seed, n0) and noise(p1, seed, n1), the two Keccak states permuted side by side.
+// The input, 33 bytes, is one SHAKE256 block: seed, nonce, the suffix 0x1f, and the last
+// bit of the 136-byte rate; the output, 128 bytes, is the first 16 lanes after it.
+private fun noise2(p0: &mut Array<Secret<U16>, 256>, p1: &mut Array<Secret<U16>, 256>,
+  seed: &Array<Secret<U8>, 32>, n0: U8, n1: U8) {
+  var s0: Array<Secret<U64>, 25> = [0u64; 25]
+  var s1: Array<Secret<U64>, 25> = [0u64; 25]
+  for (i in 0u64 until 4u64) {
+    val w = seed.loadLe64(8u64 * i)
+    s0[i] = w
+    s1[i] = w
+  }
+  s0[4] = n0.toU64() | 0x1f00u64
+  s1[4] = n1.toU64() | 0x1f00u64
+  s0[16] = 0x8000000000000000u64
+  s1[16] = 0x8000000000000000u64
+  keccakP1600x2(s0, s1)
+  var b0: Array<Secret<U8>, 128> = [0; 128]
+  var b1: Array<Secret<U8>, 128> = [0; 128]
+  for (i in 0u64 until 16u64) {
+    b0.storeLe64(8u64 * i, s0[i])
+    b1.storeLe64(8u64 * i, s1[i])
+  }
+  mlkemCbd2(p0, b0)
+  mlkemCbd2(p1, b1)
+}
+
 private inline fun compress10(x: Secret<U16>): Secret<U16> =
   ((((x.toU64() << 10) +% 1665u64) *% 1290167u64) >> 32).truncU16() & 0x3FFu16
 
@@ -172,8 +199,7 @@ private fun pkeEncrypt(ct: &mut Array<Secret<U8>, 1088>, ek: &Array<U8, 1184>,
   rho.copyFrom(ek.sub(1152u64, 32u64))
   matrix(a, rho, true)
   for (i in 0u64 until 3u64) {
-    noise(y.sub(256u64 * i, 256u64), r, i.truncU8())
-    noise(e1.sub(256u64 * i, 256u64), r, (3u64 + i).truncU8())
+    noise2(y.sub(256u64 * i, 256u64), e1.sub(256u64 * i, 256u64), r, i.truncU8(), (3u64 + i).truncU8())
   }
   for (i in 0u64 until 3u64) { mlkemNtt(y.sub(256u64 * i, 256u64)) }
   // u[i] = NTT^-1(A-hat^T[i] . y-hat) + e1[i]
@@ -244,8 +270,7 @@ fun mlkemKeygen(ek: &mut Array<U8, 1184>, dk: &mut Array<Secret<U8>, 2400>,
   var s: Array<Secret<U16>, 768> = [0; 768]
   var e: Array<Secret<U16>, 768> = [0; 768]
   for (i in 0u64 until 3u64) {
-    noise(s.sub(256u64 * i, 256u64), sigma, i.truncU8())
-    noise(e.sub(256u64 * i, 256u64), sigma, (3u64 + i).truncU8())
+    noise2(s.sub(256u64 * i, 256u64), e.sub(256u64 * i, 256u64), sigma, i.truncU8(), (3u64 + i).truncU8())
   }
   var enc: Array<Secret<U8>, 384> = [0; 384]
   for (i in 0u64 until 3u64) {

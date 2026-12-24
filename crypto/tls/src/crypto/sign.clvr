@@ -1,7 +1,6 @@
 package tls13
 
-import crypto.ec.{scReduceSecret, scAddSecret, scCondSubLSecret, feInvertSecret,
-  feMulSecret, feToBytesSecret}
+import crypto.ec.{scReduceSecret, scAddSecret, scCondSubLSecret}
 
 // Ed25519 signing (RFC 8032 §5.1.5, §5.1.6) for the server's CertificateVerify. The seed,
 // its hash, the clamped scalar s, the prefix, the nonce r and the product k s are
@@ -12,12 +11,9 @@ import crypto.ec.{scReduceSecret, scAddSecret, scCondSubLSecret, feInvertSecret,
 
 // the encoding of [k]B (RFC 8032 §5.1.2), declassified: it is published
 private fun encodeMulB(out: &mut Array<U8, 32>, k: Array<Secret<U64>, 4>) {
-  val p = edMulBase(k)
-  val zi = feInvertSecret(p.z)
   var xb: Array<Secret<U8>, 32> = [0; 32]
   var yb: Array<Secret<U8>, 32> = [0; 32]
-  feToBytesSecret(xb, feMulSecret(p.x, zi))
-  feToBytesSecret(yb, feMulSecret(p.y, zi))
+  edMulBaseAffine(xb, yb, k)
   yb[31] = yb[31] | ((xb[0] & 1u8) << 7)
   for (i in 0u64 until 32u64) { out[i] = declassify(yb[i]) }
 }

@@ -1,0 +1,277 @@
+package quic
+
+// QPACK's dynamic table on the decoder's side (RFC 9204 sections 3.2, 4.3 to 4.5): the encoder
+// stream's instructions into a table, and field sections that refer to it. h3_qpack.clvr decodes
+// what refers to the static table only, and is where a section goes that inserts nothing new.
+//
+// The caller advertises SETTINGS_QPACK_MAX_TABLE_CAPACITY = QT_CAP and leaves
+// SETTINGS_QPACK_BLOCKED_STREAMS at 0, so a section may only need entries that came (section
+// 2.1.2): one that needs more is an error, never a wait. It sends the acknowledgments
+// (writeInt: 0x80 with a 7-bit stream id after a section that referred to the table, 0x00 with
+// a 6-bit count of new insertions, 0x40 with a 6-bit id for a stream given up).
+//
+// The table is one QTable. Entries lie whole in the
+// bytes, one after another, the next at 0 when the rest of the buffer is too small for it: the
+// bytes are twice the capacity, so it never reaches the oldest entry kept.
+
+const QT_CAP: U64 = 4096
+const QT_DATA: U64 = 8192
+const QT_ENTRIES: U64 = 128            // QT_CAP / 32: an entry counts 32 bytes more than it holds
+
+const QTW_CAP: U64 = 0                 // the capacity the encoder set
+const QTW_COUNT: U64 = 1               // entries inserted, ever
+const QTW_LOW: U64 = 2                 // the oldest kept
+const QTW_SIZE: U64 = 3
+const QTW_AT: U64 = 4                  // where the next entry's bytes go
+const QTW_RIC: U64 = 5                 // the last section's Required Insert Count (0: none)
+const QTW_E: U64 = 8                   // entry k at k & 127: offset | name length << 16 | value length << 32
+
+data QTable(val g: Array<U64, 136>, val d: Array<U8, 8192>)
+
+fun qtNew(): QTable = QTable([0u64; 136], [0u8; 8192])
+
+// empty, as for a new connection
+@noabort(strict)
+fun qtReset(t: &mut QTable) { t.g.fill(0u64) }
+
+@noabort(strict)
+fun qtGet(g: &Array<U64, 136>, k: U64): U64 = g[QTW_E + (k & 127u64)]
+
+inline fun qtOff(e: U64): U64 = e & 0xFFFFu64
+inline fun qtName(e: U64): U64 = (e >> 16) & 0xFFFFu64
+inline fun qtValue(e: U64): U64 = (e >> 32) & 0xFFFFu64
+
+// drops the oldest entries until the size is at most `most`
+@noabort(strict)
+fun qtEvict(g: &mut Array<U64, 136>, most: U64) {
+  for (r in 0u64 until 129u64) {
+    if (g[QTW_SIZE] <= most || g[QTW_LOW] >= g[QTW_COUNT]) { break }
+    val e = qtGet(g, g[QTW_LOW])
+    g[QTW_SIZE] = g[QTW_SIZE] -% (32u64 +% qtName(e) +% qtValue(e))
+    g[QTW_LOW] = g[QTW_LOW] +% 1u64
+  }
+}
+
+// n bytes of src at p to d at o. False: they do not fit
+@noabort(strict)
+fun qtCopy(d: &mut Bytes, o: U64, src: &Bytes, p: U64, n: U64): Bool {
+  if (p > src.len || n > src.len - p || o > d.len || n > d.len - o) { return false }
+  d.sub(o, n).copyFrom(src.sub(p, n))
+  true
+}
+
+// the field t[0, nl), t[nl, + vl) as the newest entry. False: larger than the capacity
+@noabort(strict)
+fun qtInsert(q: &mut QTable, t: &Bytes, nl: U64, vl: U64): Bool {
+  if (nl > QT_CAP || vl > QT_CAP) { return false }
+  val n = nl + vl
+  val cap = q.g[QTW_CAP]
+  if (cap > QT_CAP || n + 32u64 > cap) { return false }
+  qtEvict(q.g, cap - (n + 32u64))
+  val next = q.g[QTW_AT]
+  val at = if (next > QT_DATA) 0u64 else if (n > QT_DATA - next) 0u64 else next
+  if (!qtCopy(q.d, at, t, 0u64, n)) { return false }
+  q.g[QTW_E + (q.g[QTW_COUNT] & 127u64)] = at | (nl << 16) | (vl << 32)
+  q.g[QTW_AT] = at +% n
+  q.g[QTW_SIZE] = q.g[QTW_SIZE] +% n +% 32u64
+  q.g[QTW_COUNT] = q.g[QTW_COUNT] +% 1u64
+  true
+}
+
+// Entry k's name (part 1), value (2) or both (3) to out[o]: the end, or an error
+@noabort(strict)
+fun qtPut(q: &QTable, k: U64, part: U64, out: &mut Bytes, o: U64): U64 {
+  if (k < q.g[QTW_LOW] || k >= q.g[QTW_COUNT]) { return E_QPACK }
+  val e = qtGet(q.g, k)
+  val from = qtOff(e) +% (if (part == 2u64) qtName(e) else 0u64)
+  val n = (if (part == 2u64) 0u64 else qtName(e)) +% (if (part == 1u64) 0u64 else qtValue(e))
+  if (qtCopy(out, o, q.d, from, n)) o +% n else E_SPACE
+}
+
+// an integer with an n-bit prefix at b[p] that may not all be there: (value, the offset after
+// it), (E_TRUNCATED, 0), or (E_QPACK, 0) from 2^35 on
+@noabort(strict)
+fun qtInt(b: &Bytes, p: U64, n: U64): (U64, U64) {
+  if (p >= b.len) { return (E_TRUNCATED, 0u64) }
+  val mask = (1u64 << (n & 7u64)) -% 1u64
+  var v = byteAt(b, p) & mask
+  if (v < mask) { return (v, p +% 1u64) }
+  for (k in 0u64 until 5u64) {
+    val i = p +% 1u64 +% k
+    if (i >= b.len) { return (E_TRUNCATED, 0u64) }
+    val x = byteAt(b, i)
+    v = v +% ((x & 127u64) << ((7u64 *% k) & 63u64))
+    if (x < 128u64) { return (v, i +% 1u64) }
+  }
+  (E_QPACK, 0u64)
+}
+
+// the string at b[p] (n-bit length prefix, Huffman flag h) to t[o]: (the offset after it, the
+// end in t), or (E_TRUNCATED or E_QPACK, 0)
+fun qtString(b: &Bytes, p: U64, n: U64, h: U64, t: &mut Bytes, o: U64): (U64, U64) {
+  val (len, q) = qtInt(b, p, n)
+  if (isErr(len)) { return (len, 0u64) }
+  // no code is longer than 30 bits: this cannot decode to an entry that fits
+  if (len > 4u64 *% QT_CAP) { return (E_QPACK, 0u64) }
+  if (q > b.len || len > b.len - q) { return (E_TRUNCATED, 0u64) }
+  if ((byteAt(b, p) & h) != 0u64) {
+    val e = huffDecode(b, q, len, t, o)
+    return if (isErr(e)) (E_QPACK, 0u64) else (q +% len, e)
+  }
+  if (qtCopy(t, o, b, q, len)) (q +% len, o +% len) else (E_QPACK, 0u64)
+}
+
+// The whole instructions at the start of b, bytes of the encoder stream, into the table: how
+// many bytes they are, or E_QPACK (QPACK_ENCODER_STREAM_ERROR). t: scratch of QT_CAP bytes.
+fun qpackInstructions(qt: &mut QTable, t: &mut Bytes, b: &Bytes): U64 {
+  var p = 0u64
+  for (round in 0u64 until b.len) {
+    if (p >= b.len) { break }
+    val c = byteAt(b, p)
+    if ((c & 0xE0u64) == 0x20u64) {
+      // Set Dynamic Table Capacity
+      val (v, q) = qtInt(b, p, 5u64)
+      if (v == E_TRUNCATED) { break }
+      if (v > QT_CAP) { return E_QPACK }
+      qtEvict(qt.g, v)
+      qt.g[QTW_CAP] = v
+      p = q
+    } else {
+      // the name to t (the entry it comes from may be evicted), then the value
+      var nl = 0u64
+      var e = 0u64
+      var q = 0u64
+      if (c >= 0x40u64 && c < 0x80u64) {
+        val (q1, e1) = qtString(b, p, 5u64, 0x20u64, t, 0u64)
+        if (q1 == E_TRUNCATED) { break }
+        if (isErr(q1)) { return E_QPACK }
+        nl = e1
+        q = q1
+      } else {
+        val (i, q1) = qtInt(b, p, if (c >= 0x80u64) 6u64 else 5u64)
+        if (i == E_TRUNCATED) { break }
+        if (isErr(i)) { return E_QPACK }
+        if (c >= 0xC0u64) {
+          if (i >= 99u64) { return E_QPACK }
+          nl = putStatic(t, 0u64, QS_NOFF[i].toU64(), QS_NLEN[i].toU64())
+        } else {
+          // relative to the newest
+          if (i >= qt.g[QTW_COUNT]) { return E_QPACK }
+          val k = qt.g[QTW_COUNT] - 1u64 - i
+          nl = qtPut(qt, k, 1u64, t, 0u64)
+          if (c < 0x20u64) { e = qtPut(qt, k, 3u64, t, 0u64) }
+        }
+        if (isErr(nl) || isErr(e)) { return E_QPACK }
+        q = q1
+      }
+      if (c >= 0x20u64) {
+        val (q2, e2) = qtString(b, q, 7u64, 0x80u64, t, nl)
+        if (q2 == E_TRUNCATED) { break }
+        if (isErr(q2)) { return E_QPACK }
+        q = q2
+        e = e2
+      }
+      if (e < nl || !qtInsert(qt, t, nl, e - nl)) { return E_QPACK }
+      p = q
+    }
+  }
+  p
+}
+
+// the Required Insert Count behind its encoding (section 4.5.1.1), or E_QPACK: also when more
+// entries are needed than came
+@noabort(strict)
+fun qtRequired(enc: U64, count: U64): U64 {
+  if (enc == 0u64) { return 0u64 }
+  if (enc > 256u64 || count > 0xFFFF_FFFF_FFFFu64) { return E_QPACK }
+  val most = count +% 128u64
+  var r = (most & ~255u64) +% enc -% 1u64
+  if (r > most) {
+    if (r <= 256u64) { return E_QPACK }
+    r = r -% 256u64
+  }
+  if (r == 0u64 || r > count) E_QPACK else r
+}
+
+// qpackDecode with the table: the same results; g[QTW_RIC] is 0 when the section did not refer
+// to the table; otherwise it is to be acknowledged, malformed fields or not.
+fun qpackDecodeTable(qt: &mut QTable, b: &Bytes, out: &mut Bytes, fields: &mut Slice<U32>, flags: U64,
+  used: &mut Array<U64, 2>): U64 {
+  qt.g[QTW_RIC] = 0u64
+  if (byteAt(b, 0u64) == 0u64) { return qpackDecode(b, out, fields, flags, used) }
+  used.fill(0u64)
+  if (b.len > 0x1000_0000u64 || out.len > 0x1000_0000u64) { return E_ARG }
+  val (enc, p0) = readInt(b, 0u64, 8u64)
+  if (isErr(enc)) { return enc }
+  val ric = qtRequired(enc, qt.g[QTW_COUNT])
+  if (isErr(ric)) { return ric }
+  val (delta, p1) = readInt(b, p0, 7u64)
+  if (isErr(delta)) { return delta }
+  if (delta > INT32) { return E_QPACK }
+  val neg = (byteAt(b, p0) & 0x80u64) != 0u64
+  if (neg && delta >= ric) { return E_QPACK }
+  qt.g[QTW_RIC] = ric
+  val base = if (neg) ric -% delta -% 1u64 else ric +% delta
+  var p = p1
+  var o = 0u64
+  var nf = 0u64
+  for (round in 0u64 until b.len) {
+    if (p >= b.len) { break }
+    val c = byteAt(b, p)
+    val start = o
+    var nl = 0u64
+    var never = 0u64
+    val whole = c >= 0x80u64 || (c >= 0x10u64 && c < 0x20u64)      // an entry, not only its name
+    if (c >= 0x20u64 && c < 0x40u64) {
+      // a literal name (001 N H len3)
+      if ((c & 0x10u64) != 0u64) { never = NEVER }
+      val (q, e) = readString(b, p, 3u64, 8u64, out, o)
+      if (isErr(q)) { return q }
+      p = q
+      nl = e -% o
+      o = e
+    } else {
+      // 1 T index6; 01 N T index4; 0001 index4 and 0000 N index3 count from the base up
+      val post = c < 0x20u64
+      val bits = if (c >= 0x80u64) 6u64 else if (c >= 0x10u64) 4u64 else 3u64
+      val static = !post && (c & (if (c >= 0x80u64) 0x40u64 else 0x10u64)) != 0u64
+      if ((c >= 0x40u64 && c < 0x80u64 && (c & 0x20u64) != 0u64) || (c < 0x10u64 && c >= 8u64)) { never = NEVER }
+      val (i, q) = readInt(b, p, bits)
+      if (isErr(i)) { return i }
+      p = q
+      if (static) {
+        if (i >= 99u64) { return E_QPACK }
+        nl = QS_NLEN[i].toU64()
+        o = putStatic(out, o, QS_NOFF[i].toU64(), nl)
+        if (isErr(o)) { return o }
+        if (whole) { o = putStatic(out, o, QS_VOFF[i].toU64(), QS_VLEN[i].toU64()) }
+      } else {
+        if (i > INT32 || (!post && i >= base)) { return E_QPACK }
+        val k = if (post) base +% i else base -% 1u64 -% i
+        if (k >= ric) { return E_QPACK }
+        nl = qtName(qtGet(qt.g, k))
+        o = qtPut(qt, k, if (whole) 3u64 else 1u64, out, o)
+      }
+      if (isErr(o)) { return o }
+    }
+    if (!whole) {
+      val (q, e) = readString(b, p, 7u64, 0x80u64, out, o)
+      if (isErr(q)) { return q }
+      p = q
+      o = e
+    }
+    val vo = start +% nl
+    val vl = o -% vo
+    if ((flags & DEC_VALIDATE) != 0u64 && !fieldOk(out, start, nl, vo, vl)) { return E_QPACK_FIELD }
+    val f = 4u64 *% nf
+    if (f > fields.len || fields.len - f < 4u64) { return E_SPACE }
+    fields[f] = start.truncU32()
+    fields[f + 1u64] = (nl | never).truncU32()
+    fields[f + 2u64] = vo.truncU32()
+    fields[f + 3u64] = vl.truncU32()
+    nf = nf +% 1u64
+  }
+  used[0] = o
+  used[1] = o +% 32u64 *% nf
+  nf
+}

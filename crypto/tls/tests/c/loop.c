@@ -63,6 +63,7 @@ typedef struct {
   const uint8_t *cert; size_t cert_n;
   const char *name;
   uint64_t now;
+  unsigned suites;            /* tls13_server_suites, 0: not called */
 } cfg;
 
 /* a handshake; 0 when both sides finished */
@@ -72,6 +73,7 @@ static int handshake(conn *c, conn *s, const cfg *g) {
   fill(ent, 160);
   uint64_t r = tls13_server_new(s->st, s->sl, s->wk, s->wl, s->ks, ent, 160, g->cert, g->cert_n, skey, g->sgroups);
   if (r) { fprintf(stderr, "server_new %llx\n", (unsigned long long)r); return -1; }
+  if (g->suites && tls13_server_suites(s->st, s->sl, s->wk, s->wl, g->suites)) return -3;
   fill(ent, 160);
   r = tls13_client_new(c->st, c->sl, c->wk, c->wl, c->ks, ent, 160, (const uint8_t *)g->name, strlen(g->name),
                        g->anchor, g->anchor_n, g->cshares | g->cgroups, g->cshares, g->now);
@@ -110,7 +112,31 @@ static int transfer(conn *a, conn *b, wire *w, int a_is_client, size_t n) {
 #endif
 #define ST_AES (1ull << 56)
 
+/* n bytes from a to b sealed by tls13_seal straight into a buffer of exactly the size
+ * tls13_sealed_size gives; fed whole (feed > 0: in pieces of that many bytes) */
+static int seal_transfer(conn *a, conn *b, size_t n, size_t feed) {
+  static uint8_t msg[300000], got[300000], rec[310000];
+  fill(msg, n);
+  uint64_t want = tls13_sealed_size(n);
+  if (want > sizeof rec - 16) return -1;
+  memset(rec + want, 0xAA, 16);
+  if (n && tls13_seal(a->st, a->sl, a->wk, a->wl, a->ks, msg, n, rec, want - 1) < TLS13_ERR) return -2;   /* too small: nothing sealed */
+  if (tls13_seal(a->st, a->sl, a->wk, a->wl, a->ks, msg, n, rec, want + 16) != want) return -3;
+  for (int i = 0; i < 16; i++) if (rec[want + i] != 0xAA) return -4;
+  size_t off = 0, r = 0;
+  for (long i = 0; i < 1000000 && (off < want || r < n); i++) {
+    size_t k = want - off; if (feed && k > feed) k = feed;
+    uint64_t u = k ? conn_feed(b, rec + off, k) : 0;
+    if (u >= TLS13_ERR) return -5;
+    off += u;
+    uint64_t g;
+    while ((g = conn_read(b, got + r, sizeof got - r)) && g < TLS13_ERR) r += g;
+  }
+  return r == n && !memcmp(got, msg, n) ? 0 : -6;
+}
+
 static void test_config(const char *what, const cfg *g, unsigned want_group, int want_hrr) {
+  const int want_aes = g->suites == 1 ? 1 : g->suites == 2 ? 0 : WANT_AES;
   conn c, s;
   conn_alloc(&c); conn_alloc(&s);
   int r = handshake(&c, &s, g);
@@ -120,13 +146,28 @@ static void test_config(const char *what, const cfg *g, unsigned want_group, int
     CHECK(status_group(cs) == want_group && status_group(ss) == want_group, "%s: group %x/%x, want %x", what,
           status_group(cs), status_group(ss), want_group);
     CHECK(!!(cs & ST_HRR) == want_hrr && !!(ss & ST_HRR) == want_hrr, "%s: HelloRetryRequest", what);
-    CHECK(!!(cs & ST_AES) == WANT_AES && !!(ss & ST_AES) == WANT_AES, "%s: suite %s/%s, want %s", what,
+    CHECK(!!(cs & ST_AES) == want_aes && !!(ss & ST_AES) == want_aes, "%s: suite %s/%s, want %s", what,
           (cs & ST_AES) ? "AES-128-GCM" : "ChaCha20-Poly1305", (ss & ST_AES) ? "AES-128-GCM" : "ChaCha20-Poly1305",
-          WANT_AES ? "AES-128-GCM" : "ChaCha20-Poly1305");
+          want_aes ? "AES-128-GCM" : "ChaCha20-Poly1305");
     size_t sizes[] = {1, 2, 15, 16, 17, 100, 1000, 16383, 16384, 16385, 40000, 100000, 262144};
     for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
       CHECK(transfer(&c, &s, &ab, 1, sizes[i]) == 0, "%s: client -> server %zu", what, sizes[i]);
       CHECK(transfer(&s, &c, &ba, 0, sizes[i]) == 0, "%s: server -> client %zu", what, sizes[i]);
+    }
+    size_t ssizes[] = {0, 1, 111, 112, 113, 127, 128, 1000, 16383, 16384, 16385, 100000, 262144};
+    for (size_t i = 0; i < sizeof ssizes / sizeof *ssizes; i++) {
+      int e1 = seal_transfer(&c, &s, ssizes[i], 0), e2 = seal_transfer(&s, &c, ssizes[i], i % 2 ? 1000 : 7);
+      CHECK(e1 == 0, "%s: tls13_seal client -> server %zu: %d", what, ssizes[i], e1);
+      CHECK(e2 == 0, "%s: tls13_seal server -> client %zu in pieces: %d", what, ssizes[i], e2);
+    }
+    {
+      /* records waiting in the output buffer go first: tls13_seal refuses until they are out */
+      uint8_t rec[64];
+      CHECK(conn_write(&c, (const uint8_t *)"a", 1) == 1 &&
+            tls13_seal(c.st, c.sl, c.wk, c.wl, c.ks, (const uint8_t *)"b", 1, rec, sizeof rec) >= TLS13_ERR, "%s: tls13_seal past waiting output", what);
+      pump(&c, &s);
+      CHECK(seal_transfer(&c, &s, 10, 0) == 0 && transfer(&c, &s, &ab, 1, 10) == 0, "%s: tls13_seal and tls13_write in turn", what);
+      CHECK(tls13_sealed_size(~0ull) >= TLS13_ERR, "sealed size of too much");
     }
     /* KeyUpdate: each side, with and without asking the other */
     for (int req = 0; req < 2; req++) {
@@ -148,6 +189,7 @@ static void test_config(const char *what, const cfg *g, unsigned want_group, int
     CHECK(!conn_key_update(&s, 0) && !transfer(&s, &c, &ba, 0, 31),
           "%s: open direction can rekey and send", what);
     CHECK(conn_write(&c, (const uint8_t *)"x", 1) >= TLS13_ERR, "%s: write after close", what);
+    { uint8_t rec[64]; CHECK(tls13_seal(c.st, c.sl, c.wk, c.wl, c.ks, (const uint8_t *)"x", 1, rec, 64) >= TLS13_ERR, "%s: tls13_seal after close", what); }
     CHECK(conn_close(&s) == 0, "%s: server close", what);
     pump(&c, &s);
     CHECK(conn_status(&c) & ST_CLOSED_RECV, "%s: client saw close_notify", what);
@@ -234,6 +276,27 @@ int main(int argc, char **argv) {
   g = base; g.name = "LocalHost"; test_config("name case", &g, 0x11ec, 0);
   g = base; g.name = ""; test_config("no server name", &g, 0x11ec, 0);
   g = base; g.now = 1800000000; test_config("within validity", &g, 0x11ec, 0);
+  /* tls13_server_suites: the server takes only the suite it is given, with either group */
+  g = base; g.suites = 2; test_config("server: ChaCha20-Poly1305 only", &g, 0x11ec, 0);
+  g = base; g.cgroups = 1; g.cshares = 1; g.sgroups = 1; g.suites = 2; test_config("X25519, ChaCha20-Poly1305 only", &g, 0x001d, 0);
+  g = base; g.suites = 1; test_config("server: AES-128-GCM only", &g, 0x11ec, 0);
+  g = base; g.cshares = 1; g.sgroups = 2; g.suites = 2; test_config("HRR, ChaCha20-Poly1305 only", &g, 0x11ec, 1);
+  {
+    conn c, s;
+    uint8_t ent[160];
+    conn_alloc(&c); conn_alloc(&s);
+    fill(ent, 160);
+    CHECK(tls13_server_new(s.st, s.sl, s.wk, s.wl, s.ks, ent, 160, srv_cert, srv_n, skey, 3) == 0, "server_new for tls13_server_suites");
+    CHECK(tls13_server_suites(s.st, s.sl, s.wk, s.wl, 0) == TLS13_ERR + 1 && tls13_server_suites(s.st, s.sl, s.wk, s.wl, 4) == TLS13_ERR + 1,
+          "tls13_server_suites: 0 and 4 refused");
+    CHECK(tls13_server_suites(c.st, c.sl, c.wk, c.wl, 1) >= TLS13_ERR, "tls13_server_suites: not a connection");
+    fill(ent, 160);
+    CHECK(tls13_client_new(c.st, c.sl, c.wk, c.wl, c.ks, ent, 160, (const uint8_t *)"localhost", 9, ca, ca_n, 3, 3, 0) == 0 &&
+          tls13_server_suites(c.st, c.sl, c.wk, c.wl, 1) >= TLS13_ERR, "tls13_server_suites: a client refused");
+    reset_wires(); pump(&c, &s);
+    CHECK(tls13_server_suites(s.st, s.sl, s.wk, s.wl, 2) >= TLS13_ERR, "tls13_server_suites: after the ClientHello refused");
+    conn_free(&c); conn_free(&s);
+  }
 
   g = base; g.anchor = ca_p256; g.anchor_n = ca_p256_n; test_reject("unknown CA", &g, 48);
   g = base; g.name = "example.com"; test_reject("wrong name", &g, 42);
@@ -266,6 +329,7 @@ int main(int argc, char **argv) {
       CHECK(tls13_server_new(c.st, c.sl, c.wk, c.wl, c.ks, ent, 160, srv_cert, srv_n, k2, 3) >= TLS13_ERR, "key not the certificate's"); }
     CHECK(tls13_client_new(c.st, c.sl, c.wk, c.wl, c.ks, ent, 160, NULL, 0, ca, ca_n, 3, 3, 0) == 0, "client ok");
     CHECK(conn_write(&c, ent, 1) >= TLS13_ERR && conn_key_update(&c, 0) >= TLS13_ERR, "write before handshake");
+    { uint8_t rec[64]; CHECK(tls13_seal(c.st, c.sl, c.wk, c.wl, c.ks, ent, 1, rec, 64) >= TLS13_ERR, "tls13_seal before handshake"); }
     conn_free(&c);
   }
   printf("loop: %d checks, %d failures\n", checks, failures);

@@ -5,12 +5,15 @@ noabort tls13_entropy_size: noabort: proven
 noabort tls13_client_new: noabort: proven
 noabort tls13_server_key: noabort: proven
 noabort tls13_server_new: noabort: proven
+noabort tls13_server_suites: noabort: proven
 noabort tls13_feed: noabort: proven
 noabort tls13_feed_at: noabort: proven
 noabort tls13_output: noabort: proven
 noabort tls13_pending: noabort: proven
 noabort tls13_read: noabort: proven
 noabort tls13_write: noabort: proven
+noabort tls13_sealed_size: noabort: proven
+noabort tls13_seal: noabort: proven
 noabort tls13_key_update: noabort: proven
 noabort tls13_close: noabort: proven
 noabort tls13_status: noabort: proven

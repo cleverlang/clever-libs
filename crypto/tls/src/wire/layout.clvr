@@ -104,6 +104,8 @@ const F_SENT_CCS: U64 = 32u64         // our middlebox-compatibility ChangeCiphe
 const F_KU_SEND: U64 = 64u64          // a KeyUpdate(update_not_requested) is owed to the peer
 const F_SNI_SENT: U64 = 128u64        // client: server_name was offered
 const F_CERT_REQ: U64 = 256u64        // client: the server asked for a certificate
+const F_NO_AES: U64 = 65536u64        // server: TLS_AES_128_GCM_SHA256 is not accepted (tls13_server_suites)
+const F_NO_CHACHA: U64 = 131072u64    // server: TLS_CHACHA20_POLY1305_SHA256 is not accepted
 
 // ST_GROUPS, ST_SHARES
 const G_X25519: U64 = 1u64
@@ -116,10 +118,11 @@ const GROUP_MLKEM: U64 = 0x11ecu64
 const KS_ENTROPY: U64 = 0u64          // the caller's random bytes (ENTROPY_LEN)
 const KS_X25519: U64 = 160u64         // our X25519 private key
 const KS_MLKEM_DK: U64 = 192u64       // our ML-KEM-768 decapsulation key (client, 2400)
-// Once key exchange has finished, neither role needs the decapsulation key.
-// Reuse its first 864 bytes for disjoint, direction-local AES-GCM schedules.
-const KS_W_GCM: U64 = KS_MLKEM_DK
-const KS_R_GCM: U64 = KS_W_GCM +% GCM_SCHEDULE_LEN
+// The AES-128-GCM keys (gcm.clvr: round keys and GHASH powers, GCM_SCHEDULE_LEN bytes each),
+// expanded once per traffic key. They lie over the decapsulation key, which is dead (and
+// erased, by kexClientFinish) before the first traffic key is installed; a server never has one.
+const KS_W_GCM: U64 = KS_MLKEM_DK                       // writing
+const KS_R_GCM: U64 = KS_W_GCM +% GCM_SCHEDULE_LEN     // reading
 const KS_SHARED: U64 = 2592u64        // the key exchange's shared secret (32 or 64)
 const KS_HS: U64 = 2656u64            // handshake secret
 const KS_MASTER: U64 = 2688u64        // master secret
@@ -140,27 +143,28 @@ const ENTROPY_LEN: U64 = 160u64
 
 // ---- guarded access -----------------------------------------------------------------
 
-inline fun rd8(b: &Bytes, at: U64): U64 = if (at < b.len) { b[at].toU64() } else { 0u64 }
-inline fun wr8(b: &mut Bytes, at: U64, v: U64) { if (at < b.len) { b[at] = v.truncU8() } }
-inline fun rd16(b: &Bytes, at: U64): U64 = if (at <= b.len && b.len - at >= 2u64) { b.loadBe16(at).toU64() } else { 0u64 }
-inline fun rd24(b: &Bytes, at: U64): U64 = (rd8(b, at) << 16) | (rd8(b, at +% 1u64) << 8) | rd8(b, at +% 2u64)
-inline fun rd64(b: &Bytes, at: U64): U64 = if (at <= b.len && b.len - at >= 8u64) { b.loadLe64(at) } else { 0u64 }
-inline fun wr64(b: &mut Bytes, at: U64, v: U64) { if (at <= b.len && b.len - at >= 8u64) { b.storeLe64(at, v) } }
-inline fun wr16be(b: &mut Bytes, at: U64, v: U64) {
+@inline(always) fun rd8(b: &Bytes, at: U64): U64 = if (at < b.len) { b[at].toU64() } else { 0u64 }
+@inline(always) fun wr8(b: &mut Bytes, at: U64, v: U64) { if (at < b.len) { b[at] = v.truncU8() } }
+@inline(always) fun rd16(b: &Bytes, at: U64): U64 = if (at <= b.len && b.len - at >= 2u64) { b.loadBe16(at).toU64() } else { 0u64 }
+@inline(always) fun rd24(b: &Bytes, at: U64): U64 = (rd8(b, at) << 16) | (rd8(b, at +% 1u64) << 8) | rd8(b, at +% 2u64)
+@inline(always) fun rd64(b: &Bytes, at: U64): U64 = if (at <= b.len && b.len - at >= 8u64) { b.loadLe64(at) } else { 0u64 }
+@inline(always) fun wr64(b: &mut Bytes, at: U64, v: U64) { if (at <= b.len && b.len - at >= 8u64) { b.storeLe64(at, v) } }
+@inline(always) fun wr16be(b: &mut Bytes, at: U64, v: U64) {
   if (at <= b.len && b.len - at >= 2u64) { b.storeBe16(at, (v & 0xFFFFu64).truncU16()) }
 }
-inline fun wr24be(b: &mut Bytes, at: U64, v: U64) {
+@inline(always) fun wr24be(b: &mut Bytes, at: U64, v: U64) {
   wr8(b, at, (v >> 16) & 255u64)
   wr8(b, at +% 1u64, (v >> 8) & 255u64)
   wr8(b, at +% 2u64, v & 255u64)
 }
 
-inline fun stGet(st: &Bytes, f: U64): U64 = rd64(st, f)
-inline fun stSet(st: &mut Bytes, f: U64, v: U64) { wr64(st, f, v) }
-inline fun hasFlag(st: &Bytes, f: U64): Bool = (rd64(st, ST_FLAGS) & f) != 0u64
-inline fun setFlag(st: &mut Bytes, f: U64) { wr64(st, ST_FLAGS, rd64(st, ST_FLAGS) | f) }
+@inline(always) fun stGet(st: &Bytes, f: U64): U64 = rd64(st, f)
+@inline(always) fun stSet(st: &mut Bytes, f: U64, v: U64) { wr64(st, f, v) }
+@inline(always) fun hasFlag(st: &Bytes, f: U64): Bool = (rd64(st, ST_FLAGS) & f) != 0u64
+@inline(always) fun setFlag(st: &mut Bytes, f: U64) { wr64(st, ST_FLAGS, rd64(st, ST_FLAGS) | f) }
 
 // dst[at, at + n) = src[from, from + n) when both ranges are inside their buffers
+@inline(always)
 fun copyIn(dst: &mut Bytes, at: U64, src: &Bytes, from: U64, n: U64): Bool {
   if (at > dst.len || n > dst.len - at || from > src.len || n > src.len - from) { return false }
   dst.sub(at, n).copyFrom(src.sub(from, n))

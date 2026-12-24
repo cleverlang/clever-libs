@@ -51,19 +51,23 @@ const A_CERTIFICATE_REQUIRED: U64 = 116u64
 
 // The per-record nonce (§5.3): the sequence number, big-endian, left-padded to 12 bytes,
 // XOR the IV. Byte i of the padded sequence number:
+@inline(always)
 fun nonceByte(seq: U64, i: U64): U64 = if (i < 4u64 || i > 11u64) { 0u64 } else { (seq >> (8u64 *% (11u64 -% i))) & 255u64 }
 
+@inline(always)
 fun recordNonce(nonce: &mut Array<U8, 12>, iv: &Array<Secret<U8>, 12>, seq: U64) {
   for (i in 0u64 until 12u64) { nonce[i] = declassify(iv[i] ^ nonceByte(seq, i).truncU8()) }
 }
 
 // true when the negotiated suite is TLS_AES_128_GCM_SHA256 (16-byte keys), else ChaCha20-Poly1305
+@inline(always)
 fun suiteAes(st: &Bytes): Bool = stGet(st, ST_SUITE) == 0x1301u64
 
-// Install a traffic key and IV (§7.3) after key exchange. Handshake keys,
-// application keys and KeyUpdate all replace the same direction's schedule.
+// Install a traffic key and IV (§7.3) after key exchange. Handshake keys, application keys and
+// KeyUpdate all replace the same direction's. For AES-128-GCM also the key's schedule and GHASH
+// powers, at the offset that goes with `key`: once here, not in every record.
 fun installKeys(ks: &mut Array<Secret<U8>, 3072>, sec: U64, key: U64, iv: U64, aes: Bool): Bool {
-  if (sec > 3040u64) { return false }
+  if (sec > 3040u64 || key > 3040u64 || iv > 3060u64) { return false }   // (the ranges, for @noabort)
   if (!(key == KS_W_KEY && iv == KS_W_IV) && !(key == KS_R_KEY && iv == KS_R_IV)) { return false }
   var s: Array<Secret<U8>, 32> = [0; 32]
   s.copyFrom(ks.sub(sec, 32u64))
@@ -76,11 +80,7 @@ fun installKeys(ks: &mut Array<Secret<U8>, 3072>, sec: U64, key: U64, iv: U64, a
     var k16: Array<Secret<U8>, 16> = [0; 16]
     if (!expandLabelWith(k16, hk, L_KEY, empty)) { return false }
     k.sub(0u64, 16u64).copyFrom(k16)
-    if (key == KS_W_KEY) {
-      gcmSchedule(ks.sub(KS_W_GCM, GCM_SCHEDULE_LEN), k16)
-    } else {
-      gcmSchedule(ks.sub(KS_R_GCM, GCM_SCHEDULE_LEN), k16)
-    }
+    gcmInit(ks.sub(if (key == KS_W_KEY) { KS_W_GCM } else { KS_R_GCM }, GCM_SCHEDULE_LEN), k16)
   } else {
     if (!expandLabelWith(k, hk, L_KEY, empty)) { return false }
   }
@@ -103,82 +103,174 @@ fun updateSecret(ks: &mut Array<Secret<U8>, 3072>, sec: U64, key: U64, iv: U64, 
 }
 
 // 1 when x is not 0, else 0 (the top bit of x | -x); arithmetic only
+@inline(always)
 fun nonZero(x: Secret<U64>): Secret<U64> = (x | (0u64 -% x)) >> 63
 
 // 1 + the index of the highest non-zero byte of w (little-endian), 0 when w is 0: the
 // number of bytes w needs, counted as the shifts of w that are not 0. No branch on w
+@inline(always)
 fun highByte(w: Secret<U64>): Secret<U64> =
   nonZero(w) +% nonZero(w >> 8) +% nonZero(w >> 16) +% nonZero(w >> 24) +% nonZero(w >> 32) +%
   nonZero(w >> 40) +% nonZero(w >> 48) +% nonZero(w >> 56)
 
 // The length of the content in an inner plaintext (§5.4): one past the last non-zero byte
 // (that byte is the content type), 0 when every byte is zero. Every byte is read and no
-// branch or index depends on a byte: whole 64-byte blocks first (eight words each, kept
-// when the block is non-zero: eight independent selects, not one chain per word), then the
-// last non-zero word of the last non-zero block and its highest non-zero byte, then the
-// words and the bytes after the last whole block. Only the result is declassified (the
-// receiver learns the content's length anyway; the padding hides it from the network).
+// branch or index depends on a byte: whole 128-byte blocks first (kept, as 2 vectors, when
+// the block is non-zero: independent selects, not one chain per word), then that block's
+// 16-byte vectors and the whole ones after it, keeping the last non-zero word of each half
+// and its place, then those two words' highest non-zero bytes, then the last bytes. Only the
+// result is declassified (the receiver learns the content's length anyway; the padding hides
+// it from the network).
+@inline(always)
 fun innerEnd(p: &Slice<Secret<U8>>): U64 {
-  val blocks = p.len / 64u64 *% 64u64
-  var lastBlock: Secret<U64> = 0u64     // 1 + index of the last non-zero block, 0: none
-  var kept: Array<Secret<U64>, 8> = [0u64; 8]
-  if (blocks <= p.len) {
-    for (i, c in p.sub(0u64, blocks).chunksExact(64)) {
-      val w0 = c.loadLe64(0u64)
-      val w1 = c.loadLe64(8u64)
-      val w2 = c.loadLe64(16u64)
-      val w3 = c.loadLe64(24u64)
-      val w4 = c.loadLe64(32u64)
-      val w5 = c.loadLe64(40u64)
-      val w6 = c.loadLe64(48u64)
-      val w7 = c.loadLe64(56u64)
-      val nz = ((w0 | w1) | (w2 | w3)) | ((w4 | w5) | (w6 | w7)) != 0u64
-      lastBlock = select(nz, i +% 1u64, lastBlock)
-      kept[0] = select(nz, w0, kept[0])
-      kept[1] = select(nz, w1, kept[1])
-      kept[2] = select(nz, w2, kept[2])
-      kept[3] = select(nz, w3, kept[3])
-      kept[4] = select(nz, w4, kept[4])
-      kept[5] = select(nz, w5, kept[5])
-      kept[6] = select(nz, w6, kept[6])
-      kept[7] = select(nz, w7, kept[7])
+  val blocks = p.len / 128u64 *% 128u64
+  // in each half of the vectors, the last non-zero word, and its vector's offset
+  var word: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+  var at: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+  if (0u64 < blocks && blocks <= p.len) {
+    var last: Secret<U64> = 0u64        // the offset of the last non-zero block
+    var kept: Array<Secret<Vec<U64, 8>>, 2> = [Vec<U64, 8>.splat(0u64); 2]
+    for (i, c in p.sub(0u64, blocks).chunksExact(128)) {
+      var v: Array<Secret<Vec<U64, 8>>, 2> = [Vec<U64, 8>.splat(0u64); 2]
+      for (j in 0u64 until 2u64) { v[j] = Vec<U64, 8>.loadLe(c, 64u64 * j) }
+      val o = v[0] | v[1]
+      val h = lowHalf(o) | highHalf(o)
+      val q = lowHalf(h) | highHalf(h)
+      val nz = nonZero(q.lane(0) | q.lane(1))
+      last = select(nz != 0u64, i *% 128u64, last)
+      val m = Vec<U64, 8>.splat(0u64 -% nz)
+      for (j in 0u64 until 2u64) { kept[j] = blend(m, v[j], kept[j]) }
+    }
+    for (j in 0u64 until 8u64) {
+      val w = kept[j / 4u64]
+      val h = if ((j & 2u64) == 0u64) { lowHalf(w) } else { highHalf(w) }
+      val v = if ((j & 1u64) == 0u64) { lowHalf(h) } else { highHalf(h) }
+      val z = v.eq(Vec<U64, 2>.splat(0u64))
+      word = blend(z, word, v)
+      at = blend(z, at, Vec<U64, 2>.splat(last +% 16u64 *% j))
     }
   }
-  var lastWord: Secret<U64> = 0u64      // 1 + index of the last non-zero word of that block
-  var word: Secret<U64> = 0u64
-  for (j in 0u64 until 8u64) {
-    val nz = kept[j] != 0u64
-    lastWord = select(nz, j +% 1u64, lastWord)
-    word = select(nz, kept[j], word)
-  }
-  var end = select(lastBlock != 0u64,
-    (lastBlock -% 1u64) *% 64u64 +% (lastWord -% 1u64) *% 8u64 +% highByte(word), 0u64)
-  val words = p.len / 8u64 *% 8u64
-  if (blocks <= words && words <= p.len) {
-    for (i, c in p.sub(blocks, words -% blocks).chunksExact(8)) {
-      val w = c.loadLe64(0u64)
-      end = select(w != 0u64, blocks +% i *% 8u64 +% highByte(w), end)
+  val vecs = p.len / 16u64 *% 16u64
+  if (blocks <= vecs && vecs <= p.len) {
+    for (i, c in p.sub(blocks, vecs -% blocks).chunksExact(16)) {
+      val v: Secret<Vec<U64, 2>> = Vec<U64, 2>.loadLe(c, 0u64)
+      val z = v.eq(Vec<U64, 2>.splat(0u64))
+      word = blend(z, word, v)
+      at = blend(z, at, Vec<U64, 2>.splat(blocks +% i *% 16u64))
     }
   }
-  for (k in words until p.len) {
+  // the later end of the two lanes' words
+  val w0 = word.lane(0)
+  val w1 = word.lane(1)
+  val e0 = select(w0 != 0u64, at.lane(0) +% highByte(w0), 0u64)
+  val e1 = select(w1 != 0u64, at.lane(1) +% 8u64 +% highByte(w1), 0u64)
+  var end = select(e0 < e1, e1, e0)
+  for (k in vecs until p.len) {
     end = select(p[k] != 0u8, k +% 1u64, end)
   }
   declassify(end)
 }
 
 // The payload of a protected record of n content bytes: content, type, tag
+@inline(always)
 fun sealedLen(n: U64): U64 = n +% 1u64 +% TAG_LEN
 
 // Exclusive per-key ceiling (§5.5). Count even short records at full cost.
-fun recordLimit(st: &Bytes): U64 =
-  if (suiteAes(st)) { 16777216u64 } else { SEQ_LAST -% 1u64 }
+fun recordLimit(st: &Bytes): U64 = limitFor(suiteAes(st))
+fun limitFor(aes: Bool): U64 = if (aes) { 16777216u64 } else { SEQ_LAST -% 1u64 }
 
-// Appends one record holding wk[at, at + n) of content type ct to the output: plaintext
-// before keys, else protected (inner plaintext content || ct, no padding: wk[at + n] is
-// overwritten, and restored). False, with nothing appended, when it does not fit, n is
-// above MAX_PLAIN, or the per-key record limit has been reached.
-fun sealRecord(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, at: U64, n: U64, ct: U64): Bool {
-  if (n > MAX_PLAIN || at > wk.len || n >= wk.len - at) { return false }
+// One protected record of msg (at most MAX_PLAIN bytes) with content type ct, no padding,
+// into out (exactly REC_HDR + sealedLen(msg.len) bytes), under the writing key and sequence
+// number seq. Reads msg where it is: header, ciphertext and tag are written straight to
+// out, the content type joined to the plaintext inside the AEAD. False: out is another size.
+//
+// The four AEAD paths are four functions, called from both places that seal (sealMsg and
+// connSeal) and so kept apart by the C compiler: the stack an export used is erased when it
+// returns, and a short record then does not pay for the frames of the bulk loops, nor an AES
+// record for ChaCha20's.
+@inline(always) fun sealInto(out: &mut Bytes, ks: &Array<Secret<U8>, 3072>, aes: Bool, seq: U64, msg: &Bytes, ct: U64): Bool =
+  if (aes) {
+    if (msg.len < GCM_CHUNK) { sealAesShort(out, ks, seq, msg, ct) } else { sealAes(out, ks, seq, msg, ct) }
+  }
+  else if (aeadShort(msg.len +% 1u64)) { sealChachaShort(out, ks, seq, msg, ct) }
+  else { sealChacha(out, ks, seq, msg, ct) }
+
+@inline(always)
+private fun sealSized(out: &Bytes, msg: &Bytes): Bool =
+  msg.len <= MAX_PLAIN && out.len == REC_HDR +% sealedLen(msg.len) && REC_HDR <= out.len &&
+    msg.len +% 1u64 <= out.len - REC_HDR
+
+@inline(always)
+private fun sealHdr(hdr: &mut Array<U8, 5>, n: U64) {
+  val len = sealedLen(n)
+  hdr[0] = 23u8
+  hdr[1] = 3u8
+  hdr[2] = 3u8
+  hdr[3] = (len >> 8).truncU8()
+  hdr[4] = len.truncU8()
+}
+
+@inline(always)
+private fun sealEnds(out: &mut Bytes, n: U64, hdr: &Array<U8, 5>, tag: &Array<U8, 16>) {
+  for (j in 0u64 until 5u64) { wr8(out, j, hdr[j].toU64()) }
+  wr64(out, REC_HDR +% n +% 1u64, tag.loadLe64(0u64))
+  wr64(out, REC_HDR +% n +% 9u64, tag.loadLe64(8u64))
+}
+
+fun sealAes(out: &mut Bytes, ks: &Array<Secret<U8>, 3072>, seq: U64, msg: &Bytes, ct: U64): Bool {
+  if (!sealSized(out, msg)) { return false }
+  var hdr: Array<U8, 5> = [0; 5]
+  sealHdr(hdr, msg.len)
+  var nonce: Array<U8, 12> = [0; 12]
+  recordNonce(nonce, ks.sub(KS_W_IV, 12u64), seq)
+  var tag: Array<U8, 16> = [0; 16]
+  gcmSealTyped(out.sub(REC_HDR, msg.len +% 1u64), tag, ks.sub(KS_W_GCM, GCM_SCHEDULE_LEN), nonce, hdr, msg, ct.truncU8())
+  sealEnds(out, msg.len, hdr, tag)
+  true
+}
+
+fun sealAesShort(out: &mut Bytes, ks: &Array<Secret<U8>, 3072>, seq: U64, msg: &Bytes, ct: U64): Bool {
+  if (!sealSized(out, msg) || msg.len >= GCM_CHUNK) { return false }
+  var hdr: Array<U8, 5> = [0; 5]
+  sealHdr(hdr, msg.len)
+  var nonce: Array<U8, 12> = [0; 12]
+  recordNonce(nonce, ks.sub(KS_W_IV, 12u64), seq)
+  var tag: Array<U8, 16> = [0; 16]
+  gcmSealTyped(out.sub(REC_HDR, msg.len +% 1u64), tag, ks.sub(KS_W_GCM, GCM_SCHEDULE_LEN), nonce, hdr, msg, ct.truncU8())
+  sealEnds(out, msg.len, hdr, tag)
+  true
+}
+
+fun sealChacha(out: &mut Bytes, ks: &Array<Secret<U8>, 3072>, seq: U64, msg: &Bytes, ct: U64): Bool {
+  if (!sealSized(out, msg)) { return false }
+  var hdr: Array<U8, 5> = [0; 5]
+  sealHdr(hdr, msg.len)
+  var nonce: Array<U8, 12> = [0; 12]
+  recordNonce(nonce, ks.sub(KS_W_IV, 12u64), seq)
+  var tag: Array<U8, 16> = [0; 16]
+  aeadSealTyped(out.sub(REC_HDR, msg.len +% 1u64), tag, ks.sub(KS_W_KEY, 32u64), nonce, hdr, msg, ct.truncU8())
+  sealEnds(out, msg.len, hdr, tag)
+  true
+}
+
+fun sealChachaShort(out: &mut Bytes, ks: &Array<Secret<U8>, 3072>, seq: U64, msg: &Bytes, ct: U64): Bool {
+  if (!sealSized(out, msg) || !aeadShort(msg.len +% 1u64)) { return false }
+  var hdr: Array<U8, 5> = [0; 5]
+  sealHdr(hdr, msg.len)
+  var nonce: Array<U8, 12> = [0; 12]
+  recordNonce(nonce, ks.sub(KS_W_IV, 12u64), seq)
+  var tag: Array<U8, 16> = [0; 16]
+  aeadSealShort(out.sub(REC_HDR, msg.len +% 1u64), tag, ks.sub(KS_W_KEY, 32u64), nonce, hdr, msg, ct.truncU8())
+  sealEnds(out, msg.len, hdr, tag)
+  true
+}
+
+// Appends one record holding msg with content type ct to the output: plaintext before
+// keys, else protected. False, with nothing appended, when it does not fit, msg is above
+// MAX_PLAIN, or the per-key record limit has been reached.
+fun sealMsg(st: &mut Bytes, ks: &Array<Secret<U8>, 3072>, msg: &Bytes, ct: U64): Bool {
+  val n = msg.len
+  if (n > MAX_PLAIN) { return false }
   val ol = stGet(st, ST_OUT_LEN)
   if (ol > OUT_MAX) { return false }
   val o = ST_OUT +% ol
@@ -187,36 +279,25 @@ fun sealRecord(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, at:
     wr8(st, o, ct)
     wr16be(st, o +% 1u64, 0x0303u64)
     wr16be(st, o +% 3u64, n)
-    if (!copyIn(st, o +% REC_HDR, wk, at, n)) { return false }
+    if (!copyIn(st, o +% REC_HDR, msg, 0u64, n)) { return false }
     stSet(st, ST_OUT_LEN, ol +% REC_HDR +% n)
     return true
   }
-  val len = sealedLen(n)
-  if (OUT_MAX - ol < REC_HDR +% len) { return false }
+  val total = REC_HDR +% sealedLen(n)
+  if (OUT_MAX - ol < total) { return false }
   val seq = stGet(st, ST_WSEQ)
   if (seq >= recordLimit(st)) { return false }
-  var hdr: Array<U8, 5> = [23u8, 3u8, 3u8, 0u8, 0u8]
-  hdr[3] = (len >> 8).truncU8()
-  hdr[4] = len.truncU8()
-  var nonce: Array<U8, 12> = [0; 12]
-  recordNonce(nonce, ks.sub(KS_W_IV, 12u64), seq)
-  var tag: Array<U8, 16> = [0; 16]
-  val co = o +% REC_HDR
-  if (co > st.len || n +% 1u64 > st.len - co) { return false }
-  val saved = rd8(wk, at +% n)
-  wr8(wk, at +% n, ct)
-  if (suiteAes(st)) {
-    gcmSeal(st.sub(co, n +% 1u64), tag, ks.sub(KS_W_GCM, GCM_SCHEDULE_LEN), nonce, hdr, wk.sub(at, n +% 1u64))
-  } else {
-    aeadSeal(st.sub(co, n +% 1u64), tag, ks.sub(KS_W_KEY, 32u64), nonce, hdr,
-      wk.sub(at, n +% 1u64))
-  }
-  wr8(wk, at +% n, saved)
-  for (j in 0u64 until 5u64) { wr8(st, o +% j, hdr[j].toU64()) }
-  for (j in 0u64 until 16u64) { wr8(st, o +% REC_HDR +% n +% 1u64 +% j, tag[j].toU64()) }
-  stSet(st, ST_OUT_LEN, ol +% REC_HDR +% len)
+  if (o > st.len || total > st.len - o) { return false }
+  if (!sealInto(st.sub(o, total), ks, suiteAes(st), seq, msg, ct)) { return false }
+  stSet(st, ST_OUT_LEN, ol +% total)
   stSet(st, ST_WSEQ, seq +% 1u64)
   true
+}
+
+// sealMsg of wk[at, at + n)
+fun sealRecord(st: &mut Bytes, wk: &Bytes, ks: &Array<Secret<U8>, 3072>, at: U64, n: U64, ct: U64): Bool {
+  if (at > wk.len || n > wk.len - at) { return false }
+  sealMsg(st, ks, wk.sub(at, n), ct)
 }
 
 // The result of openRecord: (content length << 8) | content type, or one of these
@@ -225,34 +306,97 @@ const OPEN_EMPTY: U64 = 0xFFFFFFFFFFFFFF02u64     // no non-zero byte: no conten
 const OPEN_OVERFLOW: U64 = 0xFFFFFFFFFFFFFF03u64  // content above MAX_PLAIN
 const OPEN_SEQ: U64 = 0xFFFFFFFFFFFFFF04u64       // the sequence number is exhausted
 
-// Decrypts the protected record in st[ST_IN, ST_IN + 5 + len) with the reading key into
-// wk[WK_PT, ..): the content is left at WK_PT. The sequence number advances only when the
-// record authenticates.
-fun openRecord(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, len: U64): U64 {
-  if (len < TAG_LEN || len > MAX_CIPHER || wk.len < WK_PT +% MAX_CIPHER || st.len < ST_IN +% REC_HDR +% MAX_CIPHER) {
+// Decrypts the protected record rec (header, ciphertext, tag) with the reading key and
+// sequence number seq into wk[WK_PT, ..): the content is left at WK_PT. rec is read where it
+// is: the record buffer, or the caller's input when the whole record is there. Four
+// functions, as for sealInto (called from openRecord and connFeed).
+@inline(always) fun openInto(wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, aes: Bool, seq: U64, rec: &Bytes): U64 {
+  if (rec.len < REC_HDR +% TAG_LEN || rec.len > REC_HDR +% MAX_CIPHER || wk.len < WK_PT +% MAX_CIPHER) {
     return OPEN_BAD_MAC
   }
-  val seq = stGet(st, ST_RSEQ)
-  if (seq >= recordLimit(st)) { return OPEN_SEQ }
-  var hdr: Array<U8, 5> = [0; 5]
-  for (j in 0u64 until 5u64) { hdr[j] = rd8(st, ST_IN +% j).truncU8() }
-  var tag: Array<U8, 16> = [0; 16]
-  val m = len -% TAG_LEN
-  for (j in 0u64 until 16u64) { tag[j] = rd8(st, ST_IN +% REC_HDR +% m +% j).truncU8() }
-  var nonce: Array<U8, 12> = [0; 12]
-  recordNonce(nonce, ks.sub(KS_R_IV, 12u64), seq)
-  val authentic = if (suiteAes(st)) {
-    gcmOpen(wk.sub(WK_PT, m), tag, ks.sub(KS_R_GCM, GCM_SCHEDULE_LEN), nonce, hdr, st.sub(ST_IN +% REC_HDR, m))
-  } else {
-    aeadOpen(wk.sub(WK_PT, m), tag, ks.sub(KS_R_KEY, 32u64), nonce, hdr, st.sub(ST_IN +% REC_HDR, m))
+  if (seq >= limitFor(aes)) { return OPEN_SEQ }
+  val m = rec.len - REC_HDR - TAG_LEN
+  if (aes) {
+    if (m < GCM_CHUNK) { openAesShort(wk.sub(WK_PT, m), ks, seq, rec) } else { openAes(wk.sub(WK_PT, m), ks, seq, rec) }
   }
-  if (!authentic) { return OPEN_BAD_MAC }
-  stSet(st, ST_RSEQ, seq +% 1u64)
-  val end = innerEnd(wk.sub(WK_PT, m))
+  else if (aeadShort(m)) { openChachaShort(wk.sub(WK_PT, m), ks, seq, rec) }
+  else { openChacha(wk.sub(WK_PT, m), ks, seq, rec) }
+}
+
+@inline(always)
+private fun openSized(pt: &Bytes, rec: &Bytes): Bool =
+  rec.len >= REC_HDR +% TAG_LEN && rec.len - REC_HDR - TAG_LEN == pt.len
+
+// The header, the tag and the nonce of the record rec with m bytes of ciphertext
+@inline(always)
+private fun openEnds(hdr: &mut Array<U8, 5>, tag: &mut Array<U8, 16>, nonce: &mut Array<U8, 12>,
+  ks: &Array<Secret<U8>, 3072>, seq: U64, rec: &Bytes, m: U64) {
+  for (j in 0u64 until 5u64) { hdr[j] = rd8(rec, j).truncU8() }
+  tag.storeLe64(0u64, rd64(rec, REC_HDR +% m))
+  tag.storeLe64(8u64, rd64(rec, REC_HDR +% m +% 8u64))
+  recordNonce(nonce, ks.sub(KS_R_IV, 12u64), seq)
+}
+
+// openInto's result from the inner plaintext
+@inline(always)
+private fun openInner(pt: &Bytes): U64 {
+  val end = innerEnd(pt)
   if (end == 0u64) { return OPEN_EMPTY }
   val n = end -% 1u64
   if (n > MAX_PLAIN) { return OPEN_OVERFLOW }
-  (n << 8) | rd8(wk, WK_PT +% n)
+  (n << 8) | rd8(pt, n)
+}
+
+fun openAes(pt: &mut Bytes, ks: &Array<Secret<U8>, 3072>, seq: U64, rec: &Bytes): U64 {
+  if (!openSized(pt, rec)) { return OPEN_BAD_MAC }
+  var hdr: Array<U8, 5> = [0; 5]
+  var tag: Array<U8, 16> = [0; 16]
+  var nonce: Array<U8, 12> = [0; 12]
+  openEnds(hdr, tag, nonce, ks, seq, rec, pt.len)
+  if (!gcmOpenWith(pt, tag, ks.sub(KS_R_GCM, GCM_SCHEDULE_LEN), nonce, hdr, rec.sub(REC_HDR, pt.len))) { return OPEN_BAD_MAC }
+  openInner(pt)
+}
+
+fun openAesShort(pt: &mut Bytes, ks: &Array<Secret<U8>, 3072>, seq: U64, rec: &Bytes): U64 {
+  if (!openSized(pt, rec) || pt.len >= GCM_CHUNK) { return OPEN_BAD_MAC }
+  var hdr: Array<U8, 5> = [0; 5]
+  var tag: Array<U8, 16> = [0; 16]
+  var nonce: Array<U8, 12> = [0; 12]
+  openEnds(hdr, tag, nonce, ks, seq, rec, pt.len)
+  if (!gcmOpenWith(pt, tag, ks.sub(KS_R_GCM, GCM_SCHEDULE_LEN), nonce, hdr, rec.sub(REC_HDR, pt.len))) { return OPEN_BAD_MAC }
+  openInner(pt)
+}
+
+fun openChacha(pt: &mut Bytes, ks: &Array<Secret<U8>, 3072>, seq: U64, rec: &Bytes): U64 {
+  if (!openSized(pt, rec)) { return OPEN_BAD_MAC }
+  var hdr: Array<U8, 5> = [0; 5]
+  var tag: Array<U8, 16> = [0; 16]
+  var nonce: Array<U8, 12> = [0; 12]
+  openEnds(hdr, tag, nonce, ks, seq, rec, pt.len)
+  if (!aeadOpen(pt, tag, ks.sub(KS_R_KEY, 32u64), nonce, hdr, rec.sub(REC_HDR, pt.len))) { return OPEN_BAD_MAC }
+  openInner(pt)
+}
+
+fun openChachaShort(pt: &mut Bytes, ks: &Array<Secret<U8>, 3072>, seq: U64, rec: &Bytes): U64 {
+  if (!openSized(pt, rec)) { return OPEN_BAD_MAC }
+  var hdr: Array<U8, 5> = [0; 5]
+  var tag: Array<U8, 16> = [0; 16]
+  var nonce: Array<U8, 12> = [0; 12]
+  openEnds(hdr, tag, nonce, ks, seq, rec, pt.len)
+  if (!aeadOpenShort(pt, tag, ks.sub(KS_R_KEY, 32u64), nonce, hdr, rec.sub(REC_HDR, pt.len))) { return OPEN_BAD_MAC }
+  openInner(pt)
+}
+
+// openInto of the record in the record buffer, st[ST_IN, ST_IN + 5 + len)
+fun openRecord(st: &Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>, len: U64): U64 {
+  if (len > MAX_CIPHER || st.len < ST_IN +% REC_HDR +% MAX_CIPHER) { return OPEN_BAD_MAC }
+  openInto(wk, ks, suiteAes(st), stGet(st, ST_RSEQ), st.sub(ST_IN, REC_HDR +% len))
+}
+
+// The sequence number of the reading key moves on when a record authenticated (r, the
+// result of openInto, is anything but these two)
+fun openAdvance(st: &mut Bytes, r: U64) {
+  if (r != OPEN_BAD_MAC && r != OPEN_SEQ) { stSet(st, ST_RSEQ, stGet(st, ST_RSEQ) +% 1u64) }
 }
 
 // ---- laws ----

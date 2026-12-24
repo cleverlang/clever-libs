@@ -8,8 +8,9 @@ import tls13.{thReset, thAddWk, thHrrRestart, thHash, keyHandshake, keyApplicati
 import tls13.{x25519Base, derTime, handleMessage, copyIn, ST_PHASE, ST_ROLE, ST_FLAGS, ST_AUTH_SIG,
   ST_HS, P_C_WAIT_CERT_CR, ROLE_CLIENT, F_IDENTITY_OK, hasFlag, OK, certParse, sealRecord, connFeed,
   connTake, EPOCH_AP, ST_WEPOCH, ST_REPOCH, ST_ALERT, stGet, CT_ALERT, WK_MSG}
+import tls13.{inv4Secret, edMulBaseAffine, aeadSealTyped, aeadShort, aeadSealShort, aeadOpenShort, gcmInit, gcmSealWith, gcmSealTyped, gcmOpenWith}
 import crypto.pq.{mlkem768Keygen, mlkem768Encaps, mlkem768Decaps}
-import crypto.ec.x25519_base
+import crypto.ec.{x25519, x25519_base}
 
 // Test entry points over the tls13 package's internals, for the gate (tests/c/*.c): each
 // takes and returns plain bytes so the C tests can compare against published vectors.
@@ -43,7 +44,29 @@ export fun unit_aead_seal(ct: &mut Bytes, tag: &mut Array<U8, 16>, key: &Array<S
 
 @noabort(strict)
 export fun unit_aead_open(pt: &mut Bytes, tag: &Array<U8, 16>, key: &Array<Secret<U8>, 32>,
-  nonce: &Array<U8, 12>, aad: &Bytes, ct: &Bytes): Bool = aeadOpen(pt, tag, key, nonce, aad, ct)
+  nonce: &Array<U8, 12>, aad: &Bytes, ct: &Bytes): Bool =
+  if (aeadShort(ct.len)) { aeadOpenShort(pt, tag, key, nonce, aad, ct) } else { aeadOpen(pt, tag, key, nonce, aad, ct) }
+
+@noabort(strict)
+export fun unit_aead_seal_typed(ct: &mut Bytes, tag: &mut Array<U8, 16>, key: &Array<Secret<U8>, 32>,
+  nonce: &Array<U8, 12>, aad: &Bytes, pt: &Bytes, ty: U8) {
+  if (aeadShort(ct.len)) { aeadSealShort(ct, tag, key, nonce, aad, pt, ty) } else { aeadSealTyped(ct, tag, key, nonce, aad, pt, ty) }
+}
+
+@noabort(strict)
+export fun unit_gcm_init(k: &mut Array<Secret<U8>, 432>, key: &Array<Secret<U8>, 16>) { gcmInit(k, key) }
+
+@noabort(strict)
+export fun unit_gcm_seal(ct: &mut Bytes, tag: &mut Array<U8, 16>, k: &Array<Secret<U8>, 432>,
+  nonce: &Array<U8, 12>, aad: &Bytes, pt: &Bytes) { gcmSealWith(ct, tag, k, nonce, aad, pt) }
+
+@noabort(strict)
+export fun unit_gcm_seal_typed(ct: &mut Bytes, tag: &mut Array<U8, 16>, k: &Array<Secret<U8>, 432>,
+  nonce: &Array<U8, 12>, aad: &Bytes, pt: &Bytes, ty: U8) { gcmSealTyped(ct, tag, k, nonce, aad, pt, ty) }
+
+@noabort(strict)
+export fun unit_gcm_open(pt: &mut Bytes, tag: &Array<U8, 16>, k: &Array<Secret<U8>, 432>,
+  nonce: &Array<U8, 12>, aad: &Bytes, ct: &Bytes): Bool = gcmOpenWith(pt, tag, k, nonce, aad, ct)
 
 @noabort(strict)
 export fun unit_inner_end(p: &Bytes): U64 = innerEnd(p)
@@ -152,6 +175,13 @@ export fun unit_schedule(out: &mut Array<Secret<U8>, 272>, st: &mut Bytes, msgs:
 }
 
 // X25519 public keys: the package's fixed-base comb, and crypto's ladder (the reference)
+// X25519 (crypto's ladder, as the key exchange uses it), for comparisons
+@noabort(strict)
+export fun unit_x25519(out: &mut Array<U8, 32>, k: &Array<Secret<U8>, 32>, u: &Array<Secret<U8>, 32>) {
+  var s: Array<Secret<U8>, 32> = [0; 32]
+  x25519(s, k, u)
+  for (i in 0u64 until 32u64) { out[i] = declassify(s[i]) }
+}
 @noabort(strict)
 export fun unit_x25519_base(own: &mut Array<U8, 32>, k: &Array<Secret<U8>, 32>) { x25519Base(own, k) }
 @noabort(strict)
@@ -188,4 +218,18 @@ export fun unit_empty_alert(st: &mut Bytes, wk: &mut Bytes): U64 {
   if (!sealRecord(st, wk, ks, WK_MSG, 0u64, CT_ALERT)) { return 255u64 }
   if (connTake(st, wire) != 22u64 || connFeed(st, wk, ks, wire) != 22u64) { return 255u64 }
   stGet(st, ST_ALERT)
+}
+
+// timing parts of x25519Base: one inversion mod p; [k]B in affine form (with an inversion)
+@noabort(strict)
+export fun unit_inv(out: &mut Array<U8, 8>, b: &Array<Secret<U8>, 32>) {
+  val r = inv4Secret([b.loadLe64(0u64), b.loadLe64(8u64), b.loadLe64(16u64), b.loadLe64(24u64) & 0x7FFFFFFFFFFFFFFFu64])
+  for (i in 0u64 until 8u64) { out[i] = declassify((r[0] >> (8u64 *% i)).truncU8()) }
+}
+@noabort(strict)
+export fun unit_mulbase(out: &mut Array<U8, 8>, b: &Array<Secret<U8>, 32>) {
+  var xb: Array<Secret<U8>, 32> = [0; 32]
+  var yb: Array<Secret<U8>, 32> = [0; 32]
+  edMulBaseAffine(xb, yb, [b.loadLe64(0u64), b.loadLe64(8u64), b.loadLe64(16u64), b.loadLe64(24u64) & 0x7FFFFFFFFFFFFFFFu64])
+  for (i in 0u64 until 8u64) { out[i] = declassify(yb[i]) }
 }
