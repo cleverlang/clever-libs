@@ -1,0 +1,179 @@
+package quic
+
+// QPACK's dynamic table on the encoder's side (RFC 9204 sections 2.1, 3.2, 4.3 to 4.5).
+//
+// A section refers only to entries the decoder has said it has (its Insert Count Increments), so
+// it never blocks a stream, whatever SETTINGS_QPACK_BLOCKED_STREAMS allows. An entry goes only when
+// every section that may refer to it was acknowledged: refs keeps the oldest entry that each
+// unacknowledged section refers to, by stream. Under constant load there is always such a section, so
+// entries that stand in the way of an insertion are drained: nothing new refers to them, they are
+// inserted again when wanted, and go once the sections before that are acknowledged.
+//
+// The table's storage is the decoder's (qpack_dynamic.clvr).
+
+const QE_KNOWN: U64 = 0                // the insertions the decoder has
+const QE_DRAIN: U64 = 1                // entries below are not referred to any more
+const QE_SPAN: U64 = 2                 // 2 * MaxEntries (section 4.5.1.1)
+const QE_MIN: U64 = 3                  // the last section's oldest entry + 1 (0: it refers to none)
+const QE_STREAMS: U64 = 512
+
+data QEncoder(val t: QTable, val g: Array<U64, 8>, val refs: Array<U64, 512>)
+
+fun qencNew(): QEncoder = QEncoder(qtNew(), [0u64; 8], [0u64; 512])
+
+// For a new connection whose SETTINGS_QPACK_MAX_TABLE_CAPACITY is `most`. The instruction that sets
+// the capacity to out[o]: the end, or an error
+fun qencInit(e: &mut QEncoder, most: U64, out: &mut Bytes, o: U64): U64 {
+  qtReset(e.t)
+  e.g.fill(0u64)
+  e.refs.fill(0u64)
+  val cap = if (most < QT_CAP) most else QT_CAP
+  e.t.g[QTW_CAP] = cap
+  e.g[QE_SPAN] = 2u64 *% (most / 32u64)
+  writeInt(out, o, cap, 5u64, 0x20u64)
+}
+
+@noabort(strict)
+fun qencSame(a: &Bytes, i: U64, b: &Bytes, j: U64, n: U64): Bool {
+  if (i > a.len || n > a.len - i || j > b.len || n > b.len - j) { return false }
+  for (k in 0u64 until n) { if (a[i + k] != b[j + k]) { return false } }
+  true
+}
+
+// the newest entry, not draining, that is the field: its number + 1, or 0
+@noabort(strict)
+fun qencFind(e: &QEncoder, src: &Bytes, no: U64, nl: U64, vo: U64, vl: U64): U64 {
+  val count = e.t.g[QTW_COUNT]
+  val low = if (e.g[QE_DRAIN] > e.t.g[QTW_LOW]) e.g[QE_DRAIN] else e.t.g[QTW_LOW]
+  for (r in 0u64 until QT_ENTRIES) {
+    val k = count -% 1u64 -% r
+    if (low +% r >= count) { break }
+    val w = qtGet(e.t.g, k)
+    if (qtName(w) == nl && qtValue(w) == vl && qencSame(src, vo, e.t.d, qtOff(w) +% nl, vl) && qencSame(src, no, e.t.d, qtOff(w), nl)) {
+      return k +% 1u64
+    }
+  }
+  0u64
+}
+
+// The first entry that stays when `need` more bytes come in, or NO_PN: some that would go are not
+// acknowledged, or are still referred to (they drain)
+@noabort(strict)
+fun qencRoom(e: &mut QEncoder, need: U64): U64 {
+  var size = e.t.g[QTW_SIZE] +% need
+  var low = e.t.g[QTW_LOW]
+  for (r in 0u64 until 129u64) {
+    if (size <= e.t.g[QTW_CAP] || low >= e.t.g[QTW_COUNT]) { break }
+    val w = qtGet(e.t.g, low)
+    size = size -% (32u64 +% qtName(w) +% qtValue(w))
+    low = low +% 1u64
+  }
+  if (low == e.t.g[QTW_LOW]) { return low }
+  if (low > e.g[QE_DRAIN]) { e.g[QE_DRAIN] = low }
+  if (low > e.g[QE_KNOWN]) { return NO_PN }
+  for (k in 0u64 until QE_STREAMS) {
+    val m = e.refs[k] & 0xFFFF_FFFFu64
+    if (m != 0u64 && m <= low) { return NO_PN }
+  }
+  low
+}
+
+// The field into the table, and its instruction to out[o]: the end; o itself when it stays out (too
+// large, or no room now)
+fun qencInsert(e: &mut QEncoder, src: &Bytes, no: U64, nl: U64, vo: U64, vl: U64, out: &mut Bytes, o: U64): U64 {
+  if (nl > 1024u64 || vl > 1024u64 || nl + vl > 960u64 || 4u64 *% (nl + vl + 32u64) > e.t.g[QTW_CAP]) { return o }
+  // the entry's number has 32 bits in refs
+  if (e.t.g[QTW_COUNT] >= 0xFFFF_0000u64 || qencRoom(e, nl + vl + 32u64) == NO_PN) { return o }
+  var t: Array<U8, 1024> = [0u8; 1024]
+  if (!qtCopy(t, 0u64, src, no, nl) || !qtCopy(t, nl, src, vo, vl)) { return o }
+  val (i, whole) = staticFind(src, no, nl, vo, vl)
+  val a = if (i < 99u64) writeInt(out, o, i, 6u64, 0xC0u64) else writeString(out, o, src, no, nl, 5u64, 0x40u64)
+  val z = writeString(out, a, src, vo, vl, 7u64, 0u64)
+  if (isErr(z) || !qtInsert(e.t, t, nl, vl)) { return o }
+  z
+}
+
+// qpackEncode with the table (at most 64 fields). g[QE_MIN] says whether the section refers to it;
+// if so, qencRef must follow with the stream that carries it.
+fun qencSection(e: &mut QEncoder, out: &mut Bytes, src: &Bytes, fields: &Slice<U32>, n: U64): U64 {
+  e.g[QE_MIN] = 0u64
+  if (n > 64u64 || src.len > 0x1000_0000u64 || fields.len < 4u64 *% n) { return E_ARG }
+  var at: Array<U64, 64> = [0u64; 64]
+  var ric = 0u64
+  var least = NO_PN
+  for (k in 0u64 until n) {
+    val f = 4u64 *% k
+    val w = fields[f + 1u64].toU64()
+    val x = if ((w >> 31) != 0u64) 0u64 else qencFind(e, src, fields[f].toU64(), w, fields[f + 2u64].toU64(), fields[f + 3u64].toU64())
+    if (x != 0u64 && x <= e.g[QE_KNOWN]) {
+      at[k] = x
+      if (x > ric) { ric = x }
+      if (x < least) { least = x }
+    }
+  }
+  if (ric == 0u64 || e.g[QE_SPAN] == 0u64) { return qpackEncode(out, src, fields, n) }
+  // the base is the Required Insert Count
+  var o = writeInt(out, 0u64, ric % e.g[QE_SPAN] +% 1u64, 8u64, 0u64)
+  o = writeInt(out, o, 0u64, 7u64, 0u64)
+  for (k in 0u64 until n) {
+    val f = 4u64 *% k
+    val no = fields[f].toU64()
+    val w = fields[f + 1u64].toU64()
+    val nl = w & 0x7FFF_FFFFu64
+    val never = w >> 31
+    val vo = fields[f + 2u64].toU64()
+    val vl = fields[f + 3u64].toU64()
+    if (no > src.len || nl > src.len - no || vo > src.len || vl > src.len - vo) { return E_ARG }
+    val (i, whole) = staticFind(src, no, nl, vo, vl)
+    if (whole == 1u64 && never == 0u64) {
+      o = writeInt(out, o, i, 6u64, 0xC0u64)
+    } else if (at[k] != 0u64) {
+      o = writeInt(out, o, ric -% at[k], 6u64, 0x80u64)
+    } else if (i < 99u64) {
+      val q = writeInt(out, o, i, 4u64, 0x50u64 | (never << 5))
+      o = writeString(out, q, src, vo, vl, 7u64, 0u64)
+    } else {
+      val q = writeString(out, o, src, no, nl, 3u64, 0x20u64 | (never << 4))
+      o = writeString(out, q, src, vo, vl, 7u64, 0u64)
+    }
+    if (isErr(o)) { return o }
+  }
+  e.g[QE_MIN] = least
+  o
+}
+
+// may request stream n (its id / 4) carry a section that refers to the table
+@noabort(strict)
+fun qencFree(e: &QEncoder, n: U64): Bool = n < 0x8000_0000u64 && e.refs[n & 511u64] == 0u64
+
+// request stream n carries a section whose oldest entry + 1 is `least`
+@noabort(strict)
+fun qencRef(e: &mut QEncoder, n: U64, least: U64) {
+  e.refs[n & 511u64] = ((n +% 1u64) << 32) | (least & 0xFFFF_FFFFu64)
+}
+
+// The whole instructions at the start of b, bytes of the peer's decoder stream: how many bytes they
+// are, or E_QPACK (QPACK_DECODER_STREAM_ERROR)
+@noabort(strict)
+fun qencTold(e: &mut QEncoder, b: &Bytes): U64 {
+  var p = 0u64
+  for (round in 0u64 until b.len) {
+    if (p >= b.len) { break }
+    val c = byteAt(b, p)
+    val (v, q) = qtInt(b, p, if (c >= 0x80u64) 7u64 else 6u64)
+    if (v == E_TRUNCATED) { break }
+    if (isErr(v)) { return E_QPACK }
+    if (c >= 0x40u64) {
+      // Section Acknowledgment, or Stream Cancellation
+      val n = v >> 2
+      if ((v & 3u64) == 0u64 && (e.refs[n & 511u64] >> 32) == n +% 1u64) { e.refs[n & 511u64] = 0u64 }
+      else if (c >= 0x80u64) { return E_QPACK }
+    } else {
+      val k = e.g[QE_KNOWN] +% v
+      if (v == 0u64 || k > e.t.g[QTW_COUNT]) { return E_QPACK }
+      e.g[QE_KNOWN] = k
+    }
+    p = q
+  }
+  p
+}

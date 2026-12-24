@@ -1,0 +1,14 @@
+package tls13
+
+import crypto.field.Safegcd
+
+// 1 / z mod p = 2^255 - 19 by crypto's safegcd (Bernstein-Yang, constant time; the
+// inversion its x25519 uses), in place of the power z^(p - 2). 1 / 0 is 0.
+private instance Inv = Safegcd([0xFFFFFFFFFFFFFFED, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
+  0x7FFFFFFFFFFFFFFF])
+
+// over public values: z in [0, p) as four 64-bit limbs; the result in [0, p)
+fun inv4(z: Array<U64, 4>): Array<U64, 4> = Inv.inv(z)
+
+// 1 / z mod p for z in [0, p) as four 64-bit limbs; the result in [0, p)
+fun inv4Secret(z: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> = Inv.invSecret(z)

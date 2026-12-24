@@ -1,0 +1,8 @@
+/// The Blood side of clever-tls's benchmark: pkg/tls behind four C functions (tls_bench.blood).
+Package {
+    name: "tls_bench"
+    src: "."
+    entry: "tls_bench.main"
+    deps: [Dep { name: "tls", caps: [.Fs] }]
+    ffi: Ffi { symbols: ["blood_bench_*", "clock_gettime", "arc4random_buf"] }
+}

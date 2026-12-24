@@ -26,17 +26,29 @@ trap cleanup EXIT
 free_port() { python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 wait_listen() { for _ in $(seq 200); do lsof -nP -iTCP:$1 -sTCP:LISTEN >/dev/null 2>&1 && return 0; sleep 0.05; done; echo "port $1 never listened"; return 1; }
 pass=0; fail=0
+# SHARD=i/n runs every n-th check from the i-th on (tests/run.sh runs the shards side by
+# side, each with its own directory and ports, and checks that together they ran them all)
+seen=0; shard=${SHARD:-0/1}
+turn() { seen=$((seen+1)); (( (seen - 1) % ${shard#*/} == ${shard%/*} )); }
 verdict() { # name ok
   if [[ $2 -eq 1 ]]; then echo "PASS $1"; pass=$((pass+1)); else echo "FAIL $1"; fail=$((fail+1)); fi
 }
 show() { sed "s/^/    $1: /" "$2"; }
 osgroup() { case $1 in 1) echo X25519;; 2) echo X25519MLKEM768;; 3) echo X25519MLKEM768:X25519;; esac; }
 
+# our side negotiated what was asked for: suite_is LOG SUITE; group_is LOG X25519|X25519MLKEM768
+suite_is() { grep -q "suite $2\$" "$1" || { echo "    not $2"; return 1; }; }
+group_is() { grep -q "group $([[ $2 == X25519 ]] && echo 0x001d || echo 0x11ec)" "$1" || { echo "    not $2"; return 1; }; }
+AES=TLS_AES_128_GCM_SHA256
+CHACHA=TLS_CHACHA20_POLY1305_SHA256
+
 # ---- our client -> openssl s_server -rev ----
+# CS: the one suite the server accepts (default ChaCha20-Poly1305)
 c_os() { # name s_server-groups cert key anchor client-args...
+  turn || return 0
   local name=$1 og=$2 cert=$3 key=$4 anchor=$5; shift 5
   local P; P=$(free_port)
-  $OSSL s_server -accept $P -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -groups $og \
+  $OSSL s_server -accept $P -tls1_3 -ciphersuites ${CS:-$CHACHA} -groups $og \
     -cert $C/$cert -key $C/$key -rev -naccept 1 -msg >$T/os.out 2>$T/os.err & local sp=$!; pids+=($sp)
   wait_listen $P
   $CLI client --port $P --anchor $C/$anchor --name localhost --message "hello from clever-tls13" --rev "$@" \
@@ -44,7 +56,7 @@ c_os() { # name s_server-groups cert key anchor client-args...
   wait $sp; local src=$?
   echo "== $name"; show client $T/c.err; grep -E 'KeyUpdate|HelloRetryRequest|ServerHello' $T/os.out | sed 's/^/    s_server -msg: /'
   local ok=0
-  [[ $crc -eq 0 && $src -eq 0 ]] && ok=1
+  [[ $crc -eq 0 && $src -eq 0 ]] && suite_is $T/c.err ${CS:-$CHACHA} && group_is $T/c.err $og && ok=1
   if [[ " $* " == *" --key-update "* ]]; then
     grep -q '^<<< .*KeyUpdate' $T/os.out && grep -q '^>>> .*KeyUpdate' $T/os.out || { echo "    KeyUpdate not seen both ways"; ok=0; }
   fi
@@ -59,9 +71,14 @@ c_os "clever client -> openssl s_server, X25519, P-256 cert, KeyUpdate" X25519 p
 c_os "clever client -> openssl s_server, Ed25519 cert by a P-256 CA" X25519MLKEM768 ed25519-by-p256.pem ed25519.key.pem ca-p256.der
 c_os "clever client (X25519 share) -> openssl s_server X25519MLKEM768: HelloRetryRequest" X25519MLKEM768 ed25519.pem ed25519.key.pem ca.der --groups 3 --shares 1
 c_os "clever client (X25519MLKEM768 share) -> openssl s_server X25519: HelloRetryRequest" X25519 ed25519.pem ed25519.key.pem ca.der --groups 3 --shares 2 --key-update
+for g in X25519 X25519MLKEM768; do
+  CS=$AES c_os "clever client -> openssl s_server, $g, AES-128-GCM" $g ed25519.pem ed25519.key.pem ca.der
+  CS=$AES c_os "clever client -> openssl s_server, $g, AES-128-GCM, KeyUpdate" $g ed25519.pem ed25519.key.pem ca.der --key-update
+done
 
 # refusals: the wrong trust anchor, the wrong name
 refuse_os() { # name anchor name alert-text
+  turn || return 0
   local name=$1 anchor=$2 host=$3 want=$4
   local P; P=$(free_port)
   $OSSL s_server -accept $P -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -cert $C/ed25519.pem \
@@ -81,6 +98,7 @@ refuse_os "clever client refuses a wrong name (bad_certificate)" ca.der example.
 # OS_CS: the suites s_client offers, in its order (default AES-128-GCM, then ChaCha20-Poly1305);
 # OS_WANT: the suite the server must pick (default TLS_AES_128_GCM_SHA256)
 os_c() { # name server-groups s_client-groups stdin-command want [server args] -- [s_client args]
+  turn || return 0
   local name=$1 sg=$2 og=$3 input=$4 want=$5; shift 5
   local sargs=() cargs=()
   while [[ $# -gt 0 && $1 != -- ]]; do sargs+=("$1"); shift; done
@@ -114,6 +132,10 @@ os_c "openssl s_client (X25519 share) -> clever server X25519MLKEM768 only: Hell
 # offers, or when the client lists it first (a client without AES instructions)
 OS_CS=TLS_CHACHA20_POLY1305_SHA256 OS_WANT=TLS_CHACHA20_POLY1305_SHA256 \
   os_c "openssl s_client (ChaCha20-Poly1305 only) -> clever server" 3 X25519MLKEM768 "printf 'chacha\\n'" 'chacha' -- -adv
+OS_CS=TLS_CHACHA20_POLY1305_SHA256 OS_WANT=TLS_CHACHA20_POLY1305_SHA256 \
+  os_c "openssl s_client (ChaCha20-Poly1305 only), X25519 -> clever server" 3 X25519 "printf 'chacha x25519\\n'" 'chacha x25519'
+OS_CS=TLS_AES_128_GCM_SHA256 \
+  os_c "openssl s_client (AES-128-GCM only) {keyup:req}, X25519 -> clever server" 3 X25519 "printf 'first\\n{keyup:req}\\nafter key update\\n'" 'after key update' -- -adv
 OS_CS=TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256 OS_WANT=TLS_CHACHA20_POLY1305_SHA256 \
   os_c "openssl s_client (ChaCha20-Poly1305 first) -> clever server" 3 X25519MLKEM768 "printf 'chacha first\\n'" 'chacha first'
 OS_CS=TLS_CHACHA20_POLY1305_SHA256 OS_WANT=TLS_CHACHA20_POLY1305_SHA256 \
@@ -129,6 +151,7 @@ if [[ -n $CLI_NOHW ]]; then
     os_c "openssl s_client (AES-128-GCM first, X25519 share) -> clever server without AES instructions: HelloRetryRequest" 2 X25519:X25519MLKEM768 "printf 'retry no hw\\n'" 'retry no hw'
 fi
 # a client offering neither suite: handshake_failure, and the server reports a failure
+if turn; then
 P=$(free_port)
 $CLI server --port $P --cert $C/ed25519.der --seed $C/ed25519.seed --groups 3 2>$T/s.err & sp=$!; pids+=($sp)
 wait_listen $P
@@ -138,18 +161,21 @@ wait $sp; src=$?
 echo "== openssl s_client (AES-256-GCM only) -> clever server: refused"; show server $T/s.err; grep -i alert $T/o.err | head -2 | sed 's/^/    s_client: /'
 ok=0; [[ $src -ne 0 ]] && grep -qi "handshake failure" $T/o.err && ok=1
 verdict "openssl s_client (AES-256-GCM only) -> clever server: refused with handshake_failure" $ok
+fi
 
 # ---- rustls ----
+# RS: the suite the rustls peer offers and accepts (its BENCH_SUITE), chacha or aes
 c_rs() { # name rustls-server-group-args client-args...
+  turn || return 0
   local name=$1 rg=$2; shift 2
   local P; P=$(free_port)
-  $PEER server --port $P --cert $C/ed25519.der --key $C/ed25519.key.der $rg 2>$T/s.err & local sp=$!; pids+=($sp)
+  BENCH_SUITE=${RS:-chacha} $PEER server --port $P --cert $C/ed25519.der --key $C/ed25519.key.der $rg 2>$T/s.err & local sp=$!; pids+=($sp)
   wait_listen $P
   $CLI client --port $P --anchor $C/ca.der --name localhost --message "hello rustls" "$@" 2>$T/c.err; local crc=$?
   wait $sp; local src=$?
   echo "== $name"; show client $T/c.err; show rustls $T/s.err
-  local ok=0
-  [[ $crc -eq 0 && $src -eq 0 ]] && ok=1
+  local ok=0 cs=$CHACHA; [[ ${RS:-} == aes ]] && cs=$AES
+  [[ $crc -eq 0 && $src -eq 0 ]] && suite_is $T/c.err $cs && ok=1
   verdict "$name" $ok
 }
 c_rs "clever client -> rustls server, X25519MLKEM768" "--group x25519mlkem768"
@@ -157,8 +183,11 @@ c_rs "clever client -> rustls server, X25519" "--group x25519" --groups 1
 c_rs "clever client -> rustls server, X25519MLKEM768, KeyUpdate" "--group x25519mlkem768" --key-update
 c_rs "clever client -> rustls server, X25519, KeyUpdate" "--group x25519" --key-update
 c_rs "clever client (X25519 share) -> rustls server X25519MLKEM768: HelloRetryRequest" "--group x25519mlkem768" --groups 3 --shares 1 --key-update
+RS=aes c_rs "clever client -> rustls server, X25519MLKEM768, AES-128-GCM, KeyUpdate" "--group x25519mlkem768" --key-update
+RS=aes c_rs "clever client -> rustls server, X25519, AES-128-GCM, KeyUpdate" "--group x25519" --key-update
 
 rs_c() { # name server-groups rustls-group [rustls args] -- [server args]
+  turn || return 0
   local name=$1 sg=$2 rg=$3; shift 3
   local rargs=() sargs=()
   while [[ $# -gt 0 && $1 != -- ]]; do rargs+=("$1"); shift; done
@@ -167,17 +196,19 @@ rs_c() { # name server-groups rustls-group [rustls args] -- [server args]
   local P; P=$(free_port)
   $CLI server --port $P --cert $C/ed25519.der --seed $C/ed25519.seed --groups $sg ${sargs[@]+"${sargs[@]}"} 2>$T/s.err & local sp=$!; pids+=($sp)
   wait_listen $P
-  $PEER client --port $P --ca $C/ca.der --group $rg --message $'hello from rustls\n' ${rargs[@]+"${rargs[@]}"} >$T/r.out 2>$T/r.err; local crc=$?
+  BENCH_SUITE=${RS:-chacha} $PEER client --port $P --ca $C/ca.der --group $rg --message $'hello from rustls\n' ${rargs[@]+"${rargs[@]}"} >$T/r.out 2>$T/r.err; local crc=$?
   wait $sp; local src=$?
   echo "== $name"; show server $T/s.err; show rustls $T/r.err; show rustls-out $T/r.out
-  local ok=0
-  [[ $crc -eq 0 && $src -eq 0 ]] && ok=1
+  local ok=0 cs=$CHACHA; [[ ${RS:-} == aes ]] && cs=$AES
+  [[ $crc -eq 0 && $src -eq 0 ]] && suite_is $T/s.err $cs && ok=1
   verdict "$name" $ok
 }
 rs_c "rustls client -> clever server, X25519MLKEM768" 3 x25519mlkem768
 rs_c "rustls client -> clever server, X25519" 3 x25519
 rs_c "rustls client (KeyUpdate) -> clever server, X25519MLKEM768" 3 x25519mlkem768 --key-update
 rs_c "rustls client (KeyUpdate) -> clever server --key-update, X25519" 3 x25519 --key-update -- --key-update
+RS=aes rs_c "rustls client (KeyUpdate) -> clever server --key-update, X25519MLKEM768, AES-128-GCM" 3 x25519mlkem768 --key-update -- --key-update
+RS=aes rs_c "rustls client (KeyUpdate) -> clever server --key-update, X25519, AES-128-GCM" 3 x25519 --key-update -- --key-update
 
-echo "== interop: $pass passed, $fail failed"
+echo "== interop: $pass passed, $fail failed, of $seen"
 [[ $fail -eq 0 ]]

@@ -1,0 +1,217 @@
+/// clever-tls's benchmark workloads over Blood's pkg/tls: public API only, both roles in memory.
+/// Each export makes its configuration once, makes `n` calls, and returns the thread CPU time
+/// of the calls alone, in nanoseconds; 0 is a failure. The clock is read before the first call
+/// and after the last. Seeds come from the caller's CSPRNG, one pair per handshake.
+namespace tls_bench
+
+@derive(Copy)
+@repr(C)
+priv struct TimeSpec { priv sec: i64, priv nsec: i64 }
+
+@target(os: "linux", os: "macos")
+priv shareable extern service BenchSys {
+    fn clock_gettime(id: i32, mut ts: TimeSpec) -> i32 = "clock_gettime";
+    fn arc4random_buf(mut out: [u8]) = "arc4random_buf";
+}
+
+priv struct Bufs { priv rx_c: std.bytes.Bytes, priv tx_c: std.bytes.Bytes, priv rx_s: std.bytes.Bytes, priv tx_s: std.bytes.Bytes }
+
+priv fn tb_bufs() -> Bufs {
+    Bufs { rx_c: std.bytes.Bytes.with_capacity(140000), tx_c: std.bytes.Bytes.with_capacity(140000), rx_s: std.bytes.Bytes.with_capacity(140000), tx_s: std.bytes.Bytes.with_capacity(140000) }
+}
+
+priv linear struct Pair { priv c: tls.Session, priv s: tls.Session }
+
+priv fn tb_end(move p: Pair) {
+    let Pair { c, s } = p
+    c.abort()
+    s.abort()
+}
+
+priv fn tb_now(clock: i32) -> u64 needs { BenchSys } {
+    let ts = TimeSpec { sec: 0, nsec: 0 }
+    let _ = BenchSys.clock_gettime(clock, mut ts)
+    (ts.sec * 1000000000 + ts.nsec).to_u64()
+}
+
+/// ClientHello, the server's flight, the client's Finished: a complete handshake.
+priv fn tb_handshake(client: tls.Client, server: tls.TlsServer, seed: [u8; 64], now: std.time.Timestamp, mut b: Bufs) -> Option<Pair> {
+    let cs: [u8; 32] = [0u8; 32]
+    let ss: [u8; 32] = [0u8; 32]
+    for i in 0..32 { cs[i] = seed[i] }
+    for i in 0..32 { ss[i] = seed[i + 32] }
+    b.rx_c.clear()
+    b.tx_c.clear()
+    b.rx_s.clear()
+    b.tx_s.clear()
+    let first: tls.Progress = try { client.handshake(cs, now).step(mut b.rx_c, mut b.tx_c)? } catch { _ => { return Option.None } }
+    let c1: tls.TlsHandshake = match first {
+        tls.Progress.NeedMore { hs } => hs
+        tls.Progress.Established { session, .. } => {
+            session.abort()
+            return Option.None
+        }
+    }
+    b.rx_s.push_bytes(b.tx_c.view_of())
+    b.tx_c.clear()
+    let flight: tls.ServerProgress = try { server.handshake(ss).step(mut b.rx_s, mut b.tx_s)? } catch {
+        _ => {
+            let _ = c1.abort()
+            return Option.None
+        }
+    }
+    let s1: tls.ServerHandshake = match flight {
+        tls.ServerProgress.NeedMore { hs } => hs
+        tls.ServerProgress.Established { session, .. } => {
+            session.abort()
+            let _ = c1.abort()
+            return Option.None
+        }
+    }
+    b.rx_c.push_bytes(b.tx_s.view_of())
+    b.tx_s.clear()
+    let done: tls.Progress = try { c1.step(mut b.rx_c, mut b.tx_c)? } catch {
+        _ => {
+            let _ = s1.abort()
+            return Option.None
+        }
+    }
+    let c: tls.Session = match done {
+        tls.Progress.Established { session, .. } => session
+        tls.Progress.NeedMore { hs } => {
+            let _ = hs.abort()
+            let _ = s1.abort()
+            return Option.None
+        }
+    }
+    b.rx_s.push_bytes(b.tx_c.view_of())
+    b.tx_c.clear()
+    let last: tls.ServerProgress = try { s1.step(mut b.rx_s, mut b.tx_s)? } catch {
+        _ => {
+            c.abort()
+            return Option.None
+        }
+    }
+    match last {
+        tls.ServerProgress.Established { session, .. } => Option.Some(Pair { c, s: session })
+        tls.ServerProgress.NeedMore { hs } => {
+            let _ = hs.abort()
+            c.abort()
+            Option.None
+        }
+    }
+}
+
+priv fn tb_client(ca: [u8], now: std.time.Timestamp) -> Option<tls.Client> {
+    let roots: tls.TrustStore = try { tls.TrustStore.from_pem(ca)? } catch { _ => { return Option.None } }
+    let _ = now
+    Option.Some(tls.Client.from_config(tls.ClientConfig { server_name: tls.ServerName.Dns { name: "localhost" }, roots }))
+}
+
+priv fn tb_server(chain: [u8], key: [u8], chacha: bool) -> Option<tls.TlsServer> {
+    let suites: Vec<tls.CipherSuite> = if chacha { [tls.CipherSuite.ChaCha20Poly1305Sha256] } else { [tls.CipherSuite.Aes128GcmSha256] }
+    try {
+        let id: tls.ServerIdentity = tls.ServerIdentity.from_pem(chain, key, ["localhost"])?
+        Option.Some(tls.TlsServer.from_config(tls.ServerConfig { identities: [id], fallback: Option.Some(0), suites, groups: [tls.Group.X25519] })?)
+    } catch { _ => Option.None }
+}
+
+priv fn tb_run_handshakes(ca: [u8], chain: [u8], key: [u8], chacha: bool, now_s: i64, clock: i32, n: u64) -> u64 needs { BenchSys } {
+    let now = std.time.Timestamp { ns: now_s * 1000000000 }
+    let client: tls.Client = match tb_client(ca, now) { .Some(c) => c, .None => { return 0 } }
+    let server: tls.TlsServer = match tb_server(chain, key, chacha) {
+        .Some(s) => s
+        .None => {
+            client.close()
+            return 0
+        }
+    }
+    let b = tb_bufs()
+    let seed: [u8; 64] = [0u8; 64]
+    let ok: bool = true
+    let t0 = tb_now(clock)
+    for _ in 0..n {
+        BenchSys.arc4random_buf(mut seed)
+        match tb_handshake(client, server, seed, now, mut b) {
+            .Some(p) => tb_end(move p)
+            .None => { ok = false }
+        }
+    }
+    let t = tb_now(clock) - t0
+    client.close()
+    server.close()
+    if ok { t } else { 0 }
+}
+
+/// One write of `msg` from client to server: sealed, then moved in pieces of at most 128 KiB
+/// (as the other implementations' transfer buffer), each opened record by record.
+priv fn tb_transfer(mut p: Pair, msg: [u8], mut b: Bufs, mut plain: std.bytes.Bytes) -> bool {
+    b.tx_c.clear()
+    if p.c.seal(msg, mut b.tx_c) is .Err(_) { return false }
+    plain.clear()
+    let sent: u64 = 0
+    while sent < b.tx_c.len() {
+        let end: u64 = if b.tx_c.len() - sent > 131072 { sent + 131072 } else { b.tx_c.len() }
+        b.rx_s.push_bytes(b.tx_c.view_of()[sent..end])
+        sent = end
+        loop {
+            let r: tls.Opened = try { p.s.open(mut b.rx_s, mut plain, mut b.tx_s)? } catch { _ => { return false } }
+            match r {
+                tls.Opened.Data => { continue }
+                tls.Opened.NeedMore => { break }
+                _ => { return false }
+            }
+        }
+    }
+    plain.len() == msg.len && b.rx_s.len() == 0
+}
+
+priv fn tb_run_records(ca: [u8], chain: [u8], key: [u8], chacha: bool, now_s: i64, clock: i32, n: u64, msg: [u8], mut out: [u8]) -> u64 needs { BenchSys } {
+    let now = std.time.Timestamp { ns: now_s * 1000000000 }
+    let client: tls.Client = match tb_client(ca, now) { .Some(c) => c, .None => { return 0 } }
+    let server: tls.TlsServer = match tb_server(chain, key, chacha) {
+        .Some(s) => s
+        .None => {
+            client.close()
+            return 0
+        }
+    }
+    let b = tb_bufs()
+    let seed: [u8; 64] = [0u8; 64]
+    BenchSys.arc4random_buf(mut seed)
+    let pair: Option<Pair> = tb_handshake(client, server, seed, now, mut b)
+    client.close()
+    server.close()
+    match pair {
+        .None => 0
+        .Some(p) => {
+            let q: Pair = p
+            let plain = std.bytes.Bytes.with_capacity(msg.len + 17000)
+            let ok: bool = true
+            b.tx_c.clear()
+            b.tx_c.reserve(tls.sealed_len(msg.len))
+            b.rx_s.clear()
+            b.rx_s.reserve(tls.sealed_len(msg.len))
+            let t0 = tb_now(clock)
+            for _ in 0..n { if !tb_transfer(mut q, msg, mut b, mut plain) { ok = false } }
+            let t = tb_now(clock) - t0
+            tb_end(move q)
+            if !ok || plain.len() != out.len { return 0 }
+            out.copy_from(plain.view_of())
+            t
+        }
+    }
+}
+
+@export("blood_bench_handshakes")
+pub fn blood_bench_handshakes(ca: [u8], chain: [u8], key: [u8], chacha: u32, now_s: i64, clock: i32, n: u64) -> u64 needs { BenchSys } {
+    tb_run_handshakes(ca, chain, key, chacha != 0, now_s, clock, n)
+}
+
+/// `out` (as long as `msg`) gets what the server read of the last call, for the caller to check.
+@export("blood_bench_records")
+pub fn blood_bench_records(ca: [u8], chain: [u8], key: [u8], chacha: u32, now_s: i64, clock: i32, n: u64, msg: [u8], mut out: [u8]) -> u64 needs { BenchSys } {
+    tb_run_records(ca, chain, key, chacha != 0, now_s, clock, n, msg, mut out)
+}
+
+pub fn main() { () }

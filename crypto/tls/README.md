@@ -49,6 +49,8 @@ Drain `tls13_output` to the socket, pass incoming bytes to `tls13_feed` and
 retain the unconsumed suffix. Use `tls13_status` to distinguish pending data,
 handshake completion, failure and closure. Exchange application data with
 `tls13_read` and `tls13_write`. Counts at or above `TLS13_ERR` are errors.
+`tls13_seal` writes records straight into your own buffer of `tls13_sealed_size(n)` bytes,
+without the engine's output buffer; send them after everything `tls13_output` gave.
 See the [API and status layout](src/api.clvr).
 
 The group and share masks in the example offer both X25519 and

@@ -57,6 +57,13 @@ void tls13_server_key(uint8_t *key, const uint8_t *seed);
  */
 uint64_t tls13_server_new(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk_len, uint8_t *ks, const uint8_t *entropy, uint64_t entropy_len, const uint8_t *cert, uint64_t cert_len, const uint8_t *key, uint64_t groups);
 
+/* export tls13_server_suites
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t tls13_server_suites(uint8_t *st, uint64_t st_len, const uint8_t *wk, uint64_t wk_len, uint64_t suites);
+
 /* export tls13_feed
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
@@ -98,6 +105,19 @@ uint64_t tls13_read(uint8_t *st, uint64_t st_len, const uint8_t *wk, uint64_t wk
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
 uint64_t tls13_write(uint8_t *st, uint64_t st_len, uint8_t *wk, uint64_t wk_len, uint8_t *ks, const uint8_t *msg, uint64_t msg_len);
+
+/* export tls13_sealed_size
+ * host obligations:
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t tls13_sealed_size(uint64_t n);
+
+/* export tls13_seal
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t tls13_seal(uint8_t *st, uint64_t st_len, const uint8_t *wk, uint64_t wk_len, const uint8_t *ks, const uint8_t *msg, uint64_t msg_len, uint8_t *out, uint64_t out_len);
 
 /* export tls13_key_update
  * host obligations:

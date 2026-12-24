@@ -70,6 +70,7 @@ fun kexClientFinish(st: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, group: U64
     if (n != 32u64) { return A_ILLEGAL_PARAMETER }
     if (!x25519Shared(st, ks, at, KS_SHARED)) { return A_ILLEGAL_PARAMETER }
     stSet(st, ST_SHARED_LEN, 32u64)
+    if ((stGet(st, ST_SHARES) & G_MLKEM) != 0u64) { ks.sub(KS_MLKEM_DK, 2400u64).fill(0u8) }   // not needed
     return OK
   }
   if (group != GROUP_MLKEM || n != MLKEM_SHARE_S) { return A_ILLEGAL_PARAMETER }
@@ -79,6 +80,7 @@ fun kexClientFinish(st: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, group: U64
   for (i in 0u64 until 2400u64) { dk[i] = if (KS_MLKEM_DK +% i < 3072u64) { ks[KS_MLKEM_DK +% i] } else { 0u8 } }
   var ss: Array<Secret<U8>, 32> = [0; 32]
   mlkemDecaps(ss, dk, ct)
+  ks.sub(KS_MLKEM_DK, 2400u64).fill(0u8)          // used once; the AES-GCM keys go here
   for (i in 0u64 until 32u64) { if (KS_SHARED +% i < 3072u64) { ks[KS_SHARED +% i] = ss[i] } }
   if (!x25519Shared(st, ks, at +% 1088u64, KS_SHARED +% 32u64)) { return A_ILLEGAL_PARAMETER }
   stSet(st, ST_SHARED_LEN, 64u64)

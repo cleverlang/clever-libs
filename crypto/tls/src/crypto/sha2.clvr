@@ -5,11 +5,11 @@ package tls13
 // and nonce prefix). No branch, index or trap depends on a message or state byte; the
 // secrecy checker enforces it.
 //
-// These are the portable compression functions of cleverlang's lib/crypto/sha256.clvr and
-// sha512.clvr (private to those files), with the same structure: eight rounds per pass
-// with the working variables renamed instead of shifted, a 16-word schedule window. The
-// hardware SHA-256 path there takes public vectors, so the transcript hash (public
-// handshake bytes) uses it (crypto.sha256_update, transcript.clvr) and the keys use these.
+// The compression functions are built from the SHA-2 intrinsics (SPEC-v1 §8), which take
+// secret operands and give secret results (§8.3): the Arm SHA-2 instructions where the C
+// target has them, constant-time reference bodies everywhere else. The structure is that of
+// crypto's sha256CompressHw and sha512CompressHw, whose signatures are public; these are the
+// same rounds over `Secret<..>`, so no key is declassified to be hashed.
 
 private const K256: Array<U32, 64> = [
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -56,65 +56,35 @@ private const IV512: Array<U64, 8> = [
 
 // ---- SHA-256 ---------------------------------------------------------------------------
 
-private inline fun ch32(x: Secret<U32>, y: Secret<U32>, z: Secret<U32>): Secret<U32> = z ^ (x & (y ^ z))
-private inline fun maj32(x: Secret<U32>, y: Secret<U32>, z: Secret<U32>): Secret<U32> = (x & y) | (z & (x | y))
-private inline fun bs0_32(x: Secret<U32>): Secret<U32> = rotr(x, 2) ^ rotr(x, 13) ^ rotr(x, 22)
-private inline fun bs1_32(x: Secret<U32>): Secret<U32> = rotr(x, 6) ^ rotr(x, 11) ^ rotr(x, 25)
-private inline fun ss0_32(x: Secret<U32>): Secret<U32> = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)
-private inline fun ss1_32(x: Secret<U32>): Secret<U32> = rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10)
-
-// One round, the six unchanged variables left in place: (d + T1, T1 + T2), the new e and a.
-private inline fun round32(a: Secret<U32>, b: Secret<U32>, c: Secret<U32>, d: Secret<U32>,
-    e: Secret<U32>, f: Secret<U32>, g: Secret<U32>, h: Secret<U32>, kw: Secret<U32>): (Secret<U32>, Secret<U32>) {
-  val t1 = h +% bs1_32(e) +% ch32(e, f, g) +% kw
-  (d +% t1, t1 +% bs0_32(a) +% maj32(a, b, c))
-}
-
-// H(i) from H(i-1) (`st`) and one 64-byte block (FIPS 180-4 §6.2.2).
+// H(i) from H(i-1) (`st`) and one 64-byte block (FIPS 180-4 §6.2.2), four rounds at a time
+// on `sha256Rounds4` and `sha256Sched4`.
 fun sha256Compress(st: &mut Array<Secret<U32>, 8>, blk: &Array<Secret<U8>, 64>) {
-  var w: Array<Secret<U32>, 16> = [0; 16]
-  for (t in 0u64 until 16u64) { w[t] = blk.loadBe32(4u64 * t) }
-  var a = st[0]
-  var b = st[1]
-  var c = st[2]
-  var d = st[3]
-  var e = st[4]
-  var f = st[5]
-  var g = st[6]
-  var h = st[7]
-  for (i in 0u64 until 8u64) {
-    val t = 8u64 * i
-    if (i >= 2u64) {
-      for (j in 0u64 until 8u64) {
-        val s = t + j
-        w[s & 15u64] = w[s & 15u64] +% ss0_32(w[(s + 1u64) & 15u64]) +% w[(s + 9u64) & 15u64] +% ss1_32(w[(s + 14u64) & 15u64])
-      }
+  val abcd0 = Vec<U32, 4>.load(st, 0)
+  val efgh0 = Vec<U32, 4>.load(st, 4)
+  var abcd = abcd0
+  var efgh = efgh0
+  // W[4i .. 4i + 3] of the current sixteen rounds
+  var w0 = Vec<U32, 4>.loadBe(blk, 0)
+  var w1 = Vec<U32, 4>.loadBe(blk, 16)
+  var w2 = Vec<U32, 4>.loadBe(blk, 32)
+  var w3 = Vec<U32, 4>.loadBe(blk, 48)
+  for (i in 0u64 until 4u64) {
+    val t = 16u64 * i
+    val (a1, e1) = sha256Rounds4(abcd, efgh, w0 +% Vec<U32, 4>.load(K256, t))
+    val (a2, e2) = sha256Rounds4(a1, e1, w1 +% Vec<U32, 4>.load(K256, t + 4u64))
+    val (a3, e3) = sha256Rounds4(a2, e2, w2 +% Vec<U32, 4>.load(K256, t + 8u64))
+    val (a4, e4) = sha256Rounds4(a3, e3, w3 +% Vec<U32, 4>.load(K256, t + 12u64))
+    abcd = a4
+    efgh = e4
+    if (i < 3u64) {
+      w0 = sha256Sched4(w0, w1, w2, w3)
+      w1 = sha256Sched4(w1, w2, w3, w0)
+      w2 = sha256Sched4(w2, w3, w0, w1)
+      w3 = sha256Sched4(w3, w0, w1, w2)
     }
-    val (d1, h1) = round32(a, b, c, d, e, f, g, h, K256[t] +% w[t & 15u64])
-    val (c1, g1) = round32(h1, a, b, c, d1, e, f, g, K256[t + 1u64] +% w[(t + 1u64) & 15u64])
-    val (b1, f1) = round32(g1, h1, a, b, c1, d1, e, f, K256[t + 2u64] +% w[(t + 2u64) & 15u64])
-    val (a1, e1) = round32(f1, g1, h1, a, b1, c1, d1, e, K256[t + 3u64] +% w[(t + 3u64) & 15u64])
-    val (h2, d2) = round32(e1, f1, g1, h1, a1, b1, c1, d1, K256[t + 4u64] +% w[(t + 4u64) & 15u64])
-    val (g2, c2) = round32(d2, e1, f1, g1, h2, a1, b1, c1, K256[t + 5u64] +% w[(t + 5u64) & 15u64])
-    val (f2, b2) = round32(c2, d2, e1, f1, g2, h2, a1, b1, K256[t + 6u64] +% w[(t + 6u64) & 15u64])
-    val (e2, a2) = round32(b2, c2, d2, e1, f2, g2, h2, a1, K256[t + 7u64] +% w[(t + 7u64) & 15u64])
-    a = a2
-    b = b2
-    c = c2
-    d = d2
-    e = e2
-    f = f2
-    g = g2
-    h = h2
   }
-  st[0] = st[0] +% a
-  st[1] = st[1] +% b
-  st[2] = st[2] +% c
-  st[3] = st[3] +% d
-  st[4] = st[4] +% e
-  st[5] = st[5] +% f
-  st[6] = st[6] +% g
-  st[7] = st[7] +% h
+  (abcd0 +% abcd).store(st, 0)
+  (efgh0 +% efgh).store(st, 4)
 }
 
 fun sha256Init(): Array<Secret<U32>, 8> = [IV256[0], IV256[1], IV256[2], IV256[3], IV256[4], IV256[5], IV256[6], IV256[7]]
@@ -162,64 +132,55 @@ fun sha256Secret(out: &mut Array<Secret<U8>, 32>, msg: &Slice<Secret<U8>>) {
 
 // ---- SHA-512 ---------------------------------------------------------------------------
 
-private inline fun ch64(x: Secret<U64>, y: Secret<U64>, z: Secret<U64>): Secret<U64> = z ^ (x & (y ^ z))
-private inline fun maj64(x: Secret<U64>, y: Secret<U64>, z: Secret<U64>): Secret<U64> = (x & y) | (z & (x | y))
-private inline fun bs0_64(x: Secret<U64>): Secret<U64> = rotr(x, 28) ^ rotr(x, 34) ^ rotr(x, 39)
-private inline fun bs1_64(x: Secret<U64>): Secret<U64> = rotr(x, 14) ^ rotr(x, 18) ^ rotr(x, 41)
-private inline fun ss0_64(x: Secret<U64>): Secret<U64> = rotr(x, 1) ^ rotr(x, 8) ^ (x >> 7)
-private inline fun ss1_64(x: Secret<U64>): Secret<U64> = rotr(x, 19) ^ rotr(x, 61) ^ (x >> 6)
-
-private inline fun round64(a: Secret<U64>, b: Secret<U64>, c: Secret<U64>, d: Secret<U64>,
-    e: Secret<U64>, f: Secret<U64>, g: Secret<U64>, h: Secret<U64>, kw: Secret<U64>): (Secret<U64>, Secret<U64>) {
-  val t1 = h +% bs1_64(e) +% ch64(e, f, g) +% kw
-  (d +% t1, t1 +% bs0_64(a) +% maj64(a, b, c))
-}
-
-// H(i) from H(i-1) and one 128-byte block (FIPS 180-4 §6.4.2).
+// H(i) from H(i-1) and one 128-byte block (FIPS 180-4 §6.4.2), two rounds at a time on
+// `sha512Rounds2` and `sha512Sched2`.
 fun sha512Compress(st: &mut Array<Secret<U64>, 8>, blk: &Array<Secret<U8>, 128>) {
-  var w: Array<Secret<U64>, 16> = [0; 16]
-  for (t in 0u64 until 16u64) { w[t] = blk.loadBe64(8u64 * t) }
-  var a = st[0]
-  var b = st[1]
-  var c = st[2]
-  var d = st[3]
-  var e = st[4]
-  var f = st[5]
-  var g = st[6]
-  var h = st[7]
-  for (i in 0u64 until 10u64) {
-    val t = 8u64 * i
-    if (i >= 2u64) {
-      for (j in 0u64 until 8u64) {
-        val s = t + j
-        w[s & 15u64] = w[s & 15u64] +% ss0_64(w[(s + 1u64) & 15u64]) +% w[(s + 9u64) & 15u64] +% ss1_64(w[(s + 14u64) & 15u64])
-      }
+  val ab0 = Vec<U64, 2>.load(st, 0)
+  val cd0 = Vec<U64, 2>.load(st, 2)
+  val ef0 = Vec<U64, 2>.load(st, 4)
+  val gh0 = Vec<U64, 2>.load(st, 6)
+  var ab = ab0
+  var cd = cd0
+  var ef = ef0
+  var gh = gh0
+  // W[2i .. 2i + 1] of the current sixteen rounds
+  var w0 = Vec<U64, 2>.loadBe(blk, 0)
+  var w1 = Vec<U64, 2>.loadBe(blk, 16)
+  var w2 = Vec<U64, 2>.loadBe(blk, 32)
+  var w3 = Vec<U64, 2>.loadBe(blk, 48)
+  var w4 = Vec<U64, 2>.loadBe(blk, 64)
+  var w5 = Vec<U64, 2>.loadBe(blk, 80)
+  var w6 = Vec<U64, 2>.loadBe(blk, 96)
+  var w7 = Vec<U64, 2>.loadBe(blk, 112)
+  for (i in 0u64 until 5u64) {
+    val t = 16u64 * i
+    val (ab1, cd1, ef1, gh1) = sha512Rounds2(ab, cd, ef, gh, w0 +% Vec<U64, 2>.load(K512, t))
+    val (ab2, cd2, ef2, gh2) = sha512Rounds2(ab1, cd1, ef1, gh1, w1 +% Vec<U64, 2>.load(K512, t + 2u64))
+    val (ab3, cd3, ef3, gh3) = sha512Rounds2(ab2, cd2, ef2, gh2, w2 +% Vec<U64, 2>.load(K512, t + 4u64))
+    val (ab4, cd4, ef4, gh4) = sha512Rounds2(ab3, cd3, ef3, gh3, w3 +% Vec<U64, 2>.load(K512, t + 6u64))
+    val (ab5, cd5, ef5, gh5) = sha512Rounds2(ab4, cd4, ef4, gh4, w4 +% Vec<U64, 2>.load(K512, t + 8u64))
+    val (ab6, cd6, ef6, gh6) = sha512Rounds2(ab5, cd5, ef5, gh5, w5 +% Vec<U64, 2>.load(K512, t + 10u64))
+    val (ab7, cd7, ef7, gh7) = sha512Rounds2(ab6, cd6, ef6, gh6, w6 +% Vec<U64, 2>.load(K512, t + 12u64))
+    val (ab8, cd8, ef8, gh8) = sha512Rounds2(ab7, cd7, ef7, gh7, w7 +% Vec<U64, 2>.load(K512, t + 14u64))
+    ab = ab8
+    cd = cd8
+    ef = ef8
+    gh = gh8
+    if (i < 4u64) {
+      w0 = sha512Sched2(w0, w1, w4, w5, w7)
+      w1 = sha512Sched2(w1, w2, w5, w6, w0)
+      w2 = sha512Sched2(w2, w3, w6, w7, w1)
+      w3 = sha512Sched2(w3, w4, w7, w0, w2)
+      w4 = sha512Sched2(w4, w5, w0, w1, w3)
+      w5 = sha512Sched2(w5, w6, w1, w2, w4)
+      w6 = sha512Sched2(w6, w7, w2, w3, w5)
+      w7 = sha512Sched2(w7, w0, w3, w4, w6)
     }
-    val (d1, h1) = round64(a, b, c, d, e, f, g, h, K512[t] +% w[t & 15u64])
-    val (c1, g1) = round64(h1, a, b, c, d1, e, f, g, K512[t + 1u64] +% w[(t + 1u64) & 15u64])
-    val (b1, f1) = round64(g1, h1, a, b, c1, d1, e, f, K512[t + 2u64] +% w[(t + 2u64) & 15u64])
-    val (a1, e1) = round64(f1, g1, h1, a, b1, c1, d1, e, K512[t + 3u64] +% w[(t + 3u64) & 15u64])
-    val (h2, d2) = round64(e1, f1, g1, h1, a1, b1, c1, d1, K512[t + 4u64] +% w[(t + 4u64) & 15u64])
-    val (g2, c2) = round64(d2, e1, f1, g1, h2, a1, b1, c1, K512[t + 5u64] +% w[(t + 5u64) & 15u64])
-    val (f2, b2) = round64(c2, d2, e1, f1, g2, h2, a1, b1, K512[t + 6u64] +% w[(t + 6u64) & 15u64])
-    val (e2, a2) = round64(b2, c2, d2, e1, f2, g2, h2, a1, K512[t + 7u64] +% w[(t + 7u64) & 15u64])
-    a = a2
-    b = b2
-    c = c2
-    d = d2
-    e = e2
-    f = f2
-    g = g2
-    h = h2
   }
-  st[0] = st[0] +% a
-  st[1] = st[1] +% b
-  st[2] = st[2] +% c
-  st[3] = st[3] +% d
-  st[4] = st[4] +% e
-  st[5] = st[5] +% f
-  st[6] = st[6] +% g
-  st[7] = st[7] +% h
+  (ab0 +% ab).store(st, 0)
+  (cd0 +% cd).store(st, 2)
+  (ef0 +% ef).store(st, 4)
+  (gh0 +% gh).store(st, 6)
 }
 
 // out = SHA-512(a || b): two secret slices (a nonce prefix and a message, or one of them

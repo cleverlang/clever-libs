@@ -1,0 +1,471 @@
+Round 4. base = 9a26940's source, compiler 0.4.2; new = the same source, unreleased perf/next compiler; r5 = this round's source, compiler 0.4.2 (= dist/).
+Each pass: 9 rounds of 40 ms, passes alternate between engines. Ratio: other's time / Clever's.
+
+=== Apple M5 Max, on battery (9 to 19%), load in each header
+aes handshake X25519  base | clever 80 (79.9-84.8) | blood 1.17 (1.17-1.18) abs 94.2 | rustls 1.25 (1.25-1.25) abs 99.8 | openssl 2.87 (2.85-2.88) abs 229.3
+aes handshake X25519  r5 | clever 79.9 (79.4-81.3) | blood 1.19 (1.19-1.20) abs 95.1 | rustls 1.27 (1.26-1.30) abs 101.3 | openssl 2.90 (2.89-2.97) abs 231.8
+aes records 64  base | clever 455 (430-459) | blood 0.64 (0.64-0.65) abs 697 | rustls 1.46 (1.46-1.49) abs 302 | openssl 2.45 (2.40-2.46) abs 186
+aes records 64  r5 | clever 661 (618-689) | blood 0.96 (0.94-0.99) abs 703 | rustls 2.13 (2.12-2.21) abs 312 | openssl 3.63 (3.55-3.66) abs 187
+aes records 1024  base | clever 2918 (2741-2928) | blood 0.89 (0.88-0.89) abs 3307 | rustls 1.26 (1.25-1.27) abs 2294 | openssl 1.51 (1.49-1.52) abs 1927
+aes records 1024  r5 | clever 3475 (3056-3476) | blood 1.04 (1.04-1.05) abs 3327 | rustls 1.53 (1.45-1.55) abs 2248 | openssl 1.79 (1.73-1.80) abs 1935
+aes records 16384  base | clever 4564 (4282-4805) | blood 0.92 (0.91-0.92) abs 4879 | rustls 1.27 (1.26-1.31) abs 3608 | openssl 1.05 (1.04-1.07) abs 4376
+aes records 16384  r5 | clever 4981 (4384-5059) | blood 0.96 (0.96-0.98) abs 4894 | rustls 1.37 (1.32-1.37) abs 3634 | openssl 1.10 (1.09-1.12) abs 4334
+aes records 65536  base | clever 4579 (4289-4807) | blood 1.01 (0.97-1.01) abs 4533 | rustls 1.31 (1.28-1.32) abs 3590 | openssl 1.15 (1.14-1.19) abs 4039
+aes records 65536  r5 | clever 4669 (4362-5034) | blood 1.04 (1.03-1.05) abs 4468 | rustls 1.35 (1.33-1.43) abs 3514 | openssl 1.19 (1.19-1.23) abs 3949
+aes records 1048576  base | clever 4573 (4265-4800) | blood 1.17 (1.12-1.21) abs 3956 | rustls 1.12 (1.11-1.16) abs 4140 | openssl 1.09 (1.08-1.12) abs 4163
+aes records 1048576  r5 | clever 4696 (4319-5053) | blood 1.21 (1.20-1.26) abs 3872 | rustls 1.17 (1.15-1.20) abs 4036 | openssl 1.16 (1.14-1.18) abs 4088
+aes records 1024 (direct) base | clever 3040 (2856-3066) | blood 0.92 (0.92-0.94) abs 3275 | rustls 1.33 (1.32-1.34) abs 2276 | openssl 1.58 (1.57-1.58) abs 1892
+aes records 1024 (direct) r5 | clever 3516 (3236-3713) | blood 1.12 (1.10-1.15) abs 3058 | rustls 1.59 (1.54-1.65) abs 2187 | openssl 1.82 (1.78-1.94) abs 1918
+aes records 16384 (direct) base | clever 4771 (4439-4855) | blood 0.94 (0.94-0.95) abs 5133 | rustls 1.32 (1.32-1.33) abs 3634 | openssl 1.07 (1.07-1.10) abs 4430
+aes records 16384 (direct) r5 | clever 4822 (4554-5089) | blood 1.00 (1.00-1.00) abs 4780 | rustls 1.37 (1.35-1.38) abs 3514 | openssl 1.13 (1.12-1.14) abs 4245
+aes records 65536 (direct) base | clever 4814 (4412-5061) | blood 1.04 (1.03-1.07) abs 4723 | rustls 1.38 (1.34-1.45) abs 3447 | openssl 1.20 (1.19-1.25) abs 4034
+aes records 65536 (direct) r5 | clever 4850 (4546-5233) | blood 1.10 (1.09-1.11) abs 4439 | rustls 1.42 (1.33-1.50) abs 3529 | openssl 1.26 (1.25-1.28) abs 3855
+chacha handshake X25519  base | clever 80.6 (80.3-83.4) | blood 1.17 (1.17-1.17) abs 94.8 | rustls 1.26 (1.26-1.28) abs 101.3 | openssl 2.90 (2.88-2.95) abs 232.1
+chacha handshake X25519  r5 | clever 79.9 (79.4-82.5) | blood 1.18 (1.16-1.18) abs 94.1 | rustls 1.27 (1.26-1.27) abs 101 | openssl 2.91 (2.90-2.98) abs 232
+chacha records 64  base | clever 144 (140-145) | blood 0.86 (0.86-0.88) abs 167 | rustls 0.98 (0.98-0.99) abs 146 | openssl 1.70 (1.67-1.71) abs 84
+chacha records 64  r5 | clever 168 (162-169) | blood 1.01 (1.00-1.03) abs 165 | rustls 1.15 (1.12-1.15) abs 145 | openssl 1.96 (1.93-2.00) abs 84
+chacha records 1024  base | clever 841 (819-852) | blood 1.16 (1.15-1.16) abs 727 | rustls 1.29 (1.25-1.29) abs 648 | openssl 1.26 (1.26-1.26) abs 662
+chacha records 1024  r5 | clever 851 (841-887) | blood 1.19 (1.19-1.20) abs 719 | rustls 1.33 (1.29-1.34) abs 640 | openssl 1.30 (1.27-1.31) abs 664
+chacha records 16384  base | clever 1363 (1297-1444) | blood 1.18 (1.16-1.19) abs 1155 | rustls 1.44 (1.43-1.48) abs 948 | openssl 1.32 (1.31-1.34) abs 1038
+chacha records 16384  r5 | clever 1310 (1308-1429) | blood 1.15 (1.15-1.17) abs 1136 | rustls 1.42 (1.41-1.45) abs 923 | openssl 1.31 (1.30-1.32) abs 1002
+chacha records 65536  base | clever 1341 (1305-1436) | blood 1.21 (1.20-1.21) abs 1115 | rustls 1.45 (1.43-1.48) abs 935 | openssl 1.36 (1.34-1.36) abs 1001
+chacha records 65536  r5 | clever 1317 (1300-1431) | blood 1.18 (1.17-1.19) abs 1113 | rustls 1.43 (1.42-1.47) abs 927 | openssl 1.34 (1.33-1.35) abs 989
+chacha records 1048576  base | clever 1328 (1300-1436) | blood 1.25 (1.25-1.26) abs 1061 | rustls 1.40 (1.39-1.42) abs 951 | openssl 1.35 (1.34-1.35) abs 993
+chacha records 1048576  r5 | clever 1302 (1288-1430) | blood 1.23 (1.22-1.25) abs 1063 | rustls 1.38 (1.36-1.40) abs 954 | openssl 1.33 (1.32-1.34) abs 982
+chacha records 1024 (direct) base | clever 864 (832-869) | blood 1.17 (1.16-1.17) abs 741 | rustls 1.29 (1.27-1.31) abs 665 | openssl 1.27 (1.26-1.28) abs 676
+chacha records 1024 (direct) r5 | clever 870 (677-893) | blood 1.21 (1.19-1.21) abs 719 | rustls 1.34 (1.30-1.36) abs 639 | openssl 1.30 (1.30-1.33) abs 669
+chacha records 16384 (direct) base | clever 1420 (1336-1426) | blood 1.20 (1.18-1.20) abs 1182 | rustls 1.47 (1.46-1.49) abs 977 | openssl 1.35 (1.34-1.35) abs 1065
+chacha records 16384 (direct) r5 | clever 1338 (1305-1457) | blood 1.18 (1.17-1.18) abs 1146 | rustls 1.47 (1.43-1.48) abs 936 | openssl 1.33 (1.32-1.34) abs 1008
+chacha records 65536 (direct) base | clever 1369 (1352-1464) | blood 1.23 (1.23-1.23) abs 1122 | rustls 1.47 (1.46-1.50) abs 940 | openssl 1.37 (1.37-1.39) abs 995
+chacha records 65536 (direct) r5 | clever 1343 (1309-1422) | blood 1.19 (1.18-1.21) abs 1122 | rustls 1.46 (1.44-1.47) abs 930 | openssl 1.36 (1.36-1.37) abs 990
+
+## pass 1 base aes load averages: 7.13 10.73 10.48
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever     80.0  openssl    229.3  rustls     99.6  blood     94.2  us | openssl/clever 2.865 rustls/clever 1.245 blood/clever 1.174  (clever, timed apart: client 53.8 us, server 27.8 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      459  openssl      190  rustls      315  blood      706  MB/s | openssl/clever 2.399 rustls/clever 1.457 blood/clever 0.650
+records    1024 B            clever     2918  openssl     1929  rustls     2324  blood     3307  MB/s | openssl/clever 1.514 rustls/clever 1.255 blood/clever 0.885
+records   16384 B            clever     4805  openssl     4493  rustls     3661  blood     5195  MB/s | openssl/clever 1.067 rustls/clever 1.312 blood/clever 0.922
+records   65536 B            clever     4807  openssl     4051  rustls     3632  blood     4772  MB/s | openssl/clever 1.187 rustls/clever 1.324 blood/clever 1.009
+records 1048576 B            clever     4800  openssl     4277  rustls     4159  blood     3981  MB/s | openssl/clever 1.120 rustls/clever 1.156 blood/clever 1.206
+records    1024 B (direct)   clever     3066  openssl     1938  rustls     2320  blood     3335  MB/s | openssl/clever 1.574 rustls/clever 1.318 blood/clever 0.917
+records   16384 B (direct)   clever     4855  openssl     4430  rustls     3667  blood     5168  MB/s | openssl/clever 1.100 rustls/clever 1.324 blood/clever 0.948
+records   65536 B (direct)   clever     5061  openssl     4065  rustls     3447  blood     4764  MB/s | openssl/clever 1.246 rustls/clever 1.447 blood/clever 1.068
+## pass 1 base chacha load averages: 7.02 10.59 10.43
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever     80.6  openssl    232.1  rustls    101.3  blood     94.8  us | openssl/clever 2.897 rustls/clever 1.257 blood/clever 1.174  (clever, timed apart: client 54.4 us, server 28.2 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      144  openssl       86  rustls      147  blood      168  MB/s | openssl/clever 1.666 rustls/clever 0.982 blood/clever 0.859
+records    1024 B            clever      852  openssl      672  rustls      683  blood      741  MB/s | openssl/clever 1.263 rustls/clever 1.245 blood/clever 1.149
+records   16384 B            clever     1444  openssl     1081  rustls      978  blood     1218  MB/s | openssl/clever 1.336 rustls/clever 1.475 blood/clever 1.191
+records   65536 B            clever     1436  openssl     1054  rustls      972  blood     1189  MB/s | openssl/clever 1.362 rustls/clever 1.478 blood/clever 1.208
+records 1048576 B            clever     1436  openssl     1067  rustls     1013  blood     1139  MB/s | openssl/clever 1.346 rustls/clever 1.418 blood/clever 1.260
+records    1024 B (direct)   clever      864  openssl      676  rustls      680  blood      741  MB/s | openssl/clever 1.274 rustls/clever 1.268 blood/clever 1.166
+records   16384 B (direct)   clever     1420  openssl     1073  rustls      978  blood     1202  MB/s | openssl/clever 1.341 rustls/clever 1.472 blood/clever 1.184
+records   65536 B (direct)   clever     1464  openssl     1053  rustls      972  blood     1188  MB/s | openssl/clever 1.391 rustls/clever 1.503 blood/clever 1.232
+## pass 1 r5 aes load averages: 6.19 10.23 10.31
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever     79.9  openssl    231.8  rustls    101.3  blood     95.1  us | openssl/clever 2.898 rustls/clever 1.268 blood/clever 1.188  (clever, timed apart: client 53.8 us, server 28.0 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      689  openssl      188  rustls      312  blood      703  MB/s | openssl/clever 3.662 rustls/clever 2.208 blood/clever 0.987
+records    1024 B            clever     3475  openssl     1935  rustls     2267  blood     3327  MB/s | openssl/clever 1.792 rustls/clever 1.533 blood/clever 1.044
+records   16384 B            clever     5059  openssl     4524  rustls     3685  blood     5256  MB/s | openssl/clever 1.117 rustls/clever 1.374 blood/clever 0.964
+records   65536 B            clever     5034  openssl     4082  rustls     3514  blood     4793  MB/s | openssl/clever 1.233 rustls/clever 1.433 blood/clever 1.051
+records 1048576 B            clever     5053  openssl     4285  rustls     4199  blood     3998  MB/s | openssl/clever 1.179 rustls/clever 1.200 blood/clever 1.262
+records    1024 B (direct)   clever     3713  openssl     1921  rustls     2262  blood     3319  MB/s | openssl/clever 1.943 rustls/clever 1.652 blood/clever 1.119
+records   16384 B (direct)   clever     5089  openssl     4511  rustls     3693  blood     5101  MB/s | openssl/clever 1.124 rustls/clever 1.379 blood/clever 0.998
+records   65536 B (direct)   clever     5233  openssl     4089  rustls     3529  blood     4794  MB/s | openssl/clever 1.280 rustls/clever 1.502 blood/clever 1.106
+## pass 1 r5 chacha load averages: 5.79 9.94 10.20
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever     79.4  openssl    230.2  rustls    100.3  blood     93.5  us | openssl/clever 2.903 rustls/clever 1.263 blood/clever 1.179  (clever, timed apart: client 53.6 us, server 27.5 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      169  openssl       86  rustls      148  blood      170  MB/s | openssl/clever 1.963 rustls/clever 1.145 blood/clever 1.001
+records    1024 B            clever      887  openssl      681  rustls      687  blood      749  MB/s | openssl/clever 1.299 rustls/clever 1.290 blood/clever 1.186
+records   16384 B            clever     1429  openssl     1088  rustls      989  blood     1231  MB/s | openssl/clever 1.317 rustls/clever 1.452 blood/clever 1.165
+records   65536 B            clever     1431  openssl     1063  rustls      971  blood     1205  MB/s | openssl/clever 1.346 rustls/clever 1.474 blood/clever 1.189
+records 1048576 B            clever     1430  openssl     1074  rustls     1021  blood     1144  MB/s | openssl/clever 1.332 rustls/clever 1.401 blood/clever 1.248
+records    1024 B (direct)   clever      893  openssl      684  rustls      689  blood      750  MB/s | openssl/clever 1.305 rustls/clever 1.304 blood/clever 1.191
+records   16384 B (direct)   clever     1457  openssl     1088  rustls      988  blood     1229  MB/s | openssl/clever 1.339 rustls/clever 1.475 blood/clever 1.182
+records   65536 B (direct)   clever     1422  openssl     1050  rustls      974  blood     1200  MB/s | openssl/clever 1.361 rustls/clever 1.460 blood/clever 1.205
+## pass 2 base aes load averages: 5.47 9.67 10.10
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever     79.9  openssl    228.4  rustls     99.8  blood     93.9  us | openssl/clever 2.854 rustls/clever 1.250 blood/clever 1.174  (clever, timed apart: client 53.5 us, server 27.8 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      455  openssl      186  rustls      302  blood      697  MB/s | openssl/clever 2.460 rustls/clever 1.493 blood/clever 0.640
+records    1024 B            clever     2928  openssl     1927  rustls     2294  blood     3341  MB/s | openssl/clever 1.520 rustls/clever 1.274 blood/clever 0.879
+records   16384 B            clever     4564  openssl     4376  rustls     3608  blood     4879  MB/s | openssl/clever 1.046 rustls/clever 1.270 blood/clever 0.919
+records   65536 B            clever     4579  openssl     4039  rustls     3590  blood     4533  MB/s | openssl/clever 1.148 rustls/clever 1.277 blood/clever 1.010
+records 1048576 B            clever     4573  openssl     4163  rustls     4140  blood     3956  MB/s | openssl/clever 1.094 rustls/clever 1.115 blood/clever 1.165
+records    1024 B (direct)   clever     3040  openssl     1892  rustls     2276  blood     3275  MB/s | openssl/clever 1.584 rustls/clever 1.340 blood/clever 0.919
+records   16384 B (direct)   clever     4771  openssl     4489  rustls     3634  blood     5133  MB/s | openssl/clever 1.068 rustls/clever 1.333 blood/clever 0.940
+records   65536 B (direct)   clever     4814  openssl     4034  rustls     3537  blood     4723  MB/s | openssl/clever 1.201 rustls/clever 1.344 blood/clever 1.033
+## pass 2 base chacha load averages: 5.46 9.53 10.04
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever     80.3  openssl    231.4  rustls    101.1  blood     94.0  us | openssl/clever 2.885 rustls/clever 1.260 blood/clever 1.170  (clever, timed apart: client 54.0 us, server 28.0 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      145  openssl       84  rustls      146  blood      167  MB/s | openssl/clever 1.709 rustls/clever 0.988 blood/clever 0.860
+records    1024 B            clever      841  openssl      662  rustls      648  blood      727  MB/s | openssl/clever 1.264 rustls/clever 1.295 blood/clever 1.155
+records   16384 B            clever     1363  openssl     1038  rustls      948  blood     1155  MB/s | openssl/clever 1.315 rustls/clever 1.435 blood/clever 1.178
+records   65536 B            clever     1341  openssl     1001  rustls      935  blood     1115  MB/s | openssl/clever 1.341 rustls/clever 1.434 blood/clever 1.203
+records 1048576 B            clever     1328  openssl      993  rustls      951  blood     1061  MB/s | openssl/clever 1.344 rustls/clever 1.398 blood/clever 1.253
+records    1024 B (direct)   clever      869  openssl      681  rustls      665  blood      745  MB/s | openssl/clever 1.279 rustls/clever 1.311 blood/clever 1.164
+records   16384 B (direct)   clever     1426  openssl     1065  rustls      977  blood     1182  MB/s | openssl/clever 1.351 rustls/clever 1.485 blood/clever 1.195
+records   65536 B (direct)   clever     1369  openssl      995  rustls      940  blood     1122  MB/s | openssl/clever 1.374 rustls/clever 1.473 blood/clever 1.228
+## pass 2 r5 aes load averages: 8.47 9.99 10.20
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever     79.4  openssl    229.7  rustls    101.0  blood     94.1  us | openssl/clever 2.891 rustls/clever 1.262 blood/clever 1.185  (clever, timed apart: client 53.6 us, server 27.8 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      661  openssl      187  rustls      313  blood      710  MB/s | openssl/clever 3.551 rustls/clever 2.124 blood/clever 0.938
+records    1024 B            clever     3476  openssl     1935  rustls     2248  blood     3355  MB/s | openssl/clever 1.800 rustls/clever 1.553 blood/clever 1.039
+records   16384 B            clever     4981  openssl     4334  rustls     3634  blood     4894  MB/s | openssl/clever 1.105 rustls/clever 1.366 blood/clever 0.979
+records   65536 B            clever     4669  openssl     3949  rustls     3522  blood     4468  MB/s | openssl/clever 1.185 rustls/clever 1.328 blood/clever 1.042
+records 1048576 B            clever     4696  openssl     4088  rustls     4036  blood     3872  MB/s | openssl/clever 1.156 rustls/clever 1.174 blood/clever 1.214
+records    1024 B (direct)   clever     3516  openssl     1918  rustls     2187  blood     3058  MB/s | openssl/clever 1.817 rustls/clever 1.594 blood/clever 1.153
+records   16384 B (direct)   clever     4822  openssl     4245  rustls     3514  blood     4780  MB/s | openssl/clever 1.140 rustls/clever 1.372 blood/clever 1.005
+records   65536 B (direct)   clever     4850  openssl     3855  rustls     3606  blood     4439  MB/s | openssl/clever 1.258 rustls/clever 1.328 blood/clever 1.095
+## pass 2 r5 chacha load averages: 8.61 9.95 10.18
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever     79.9  openssl    232.0  rustls    101.0  blood     94.1  us | openssl/clever 2.907 rustls/clever 1.268 blood/clever 1.178  (clever, timed apart: client 53.8 us, server 27.8 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      168  openssl       83  rustls      145  blood      165  MB/s | openssl/clever 1.999 rustls/clever 1.153 blood/clever 1.012
+records    1024 B            clever      851  openssl      648  rustls      640  blood      719  MB/s | openssl/clever 1.314 rustls/clever 1.335 blood/clever 1.192
+records   16384 B            clever     1310  openssl     1002  rustls      923  blood     1136  MB/s | openssl/clever 1.309 rustls/clever 1.424 blood/clever 1.152
+records   65536 B            clever     1300  openssl      977  rustls      907  blood     1107  MB/s | openssl/clever 1.330 rustls/clever 1.434 blood/clever 1.174
+records 1048576 B            clever     1288  openssl      968  rustls      931  blood     1048  MB/s | openssl/clever 1.338 rustls/clever 1.383 blood/clever 1.228
+records    1024 B (direct)   clever      677  openssl      507  rustls      536  blood      557  MB/s | openssl/clever 1.331 rustls/clever 1.336 blood/clever 1.213
+records   16384 B (direct)   clever     1305  openssl      976  rustls      884  blood     1105  MB/s | openssl/clever 1.334 rustls/clever 1.466 blood/clever 1.184
+records   65536 B (direct)   clever     1309  openssl      951  rustls      891  blood     1079  MB/s | openssl/clever 1.370 rustls/clever 1.468 blood/clever 1.183
+## pass 3 base aes load averages: 9.13 10.00 10.19
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever     84.8  openssl    245.7  rustls    106.2  blood     95.8  us | openssl/clever 2.882 rustls/clever 1.255 blood/clever 1.177  (clever, timed apart: client 56.0 us, server 28.9 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      430  openssl      173  rustls      295  blood      675  MB/s | openssl/clever 2.449 rustls/clever 1.462 blood/clever 0.643
+records    1024 B            clever     2741  openssl     1839  rustls     2178  blood     3083  MB/s | openssl/clever 1.487 rustls/clever 1.260 blood/clever 0.894
+records   16384 B            clever     4282  openssl     4081  rustls     3373  blood     4711  MB/s | openssl/clever 1.040 rustls/clever 1.265 blood/clever 0.911
+records   65536 B            clever     4289  openssl     3773  rustls     3256  blood     4344  MB/s | openssl/clever 1.135 rustls/clever 1.306 blood/clever 0.972
+records 1048576 B            clever     4265  openssl     3893  rustls     3784  blood     3703  MB/s | openssl/clever 1.077 rustls/clever 1.122 blood/clever 1.124
+records    1024 B (direct)   clever     2856  openssl     1804  rustls     2172  blood     3054  MB/s | openssl/clever 1.584 rustls/clever 1.330 blood/clever 0.941
+records   16384 B (direct)   clever     4439  openssl     4124  rustls     3393  blood     4669  MB/s | openssl/clever 1.075 rustls/clever 1.322 blood/clever 0.943
+records   65536 B (direct)   clever     4412  openssl     3701  rustls     3188  blood     4238  MB/s | openssl/clever 1.189 rustls/clever 1.380 blood/clever 1.043
+## pass 3 base chacha load averages: 9.50 10.05 10.20
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever     83.4  openssl    248.7  rustls    106.6  blood     99.2  us | openssl/clever 2.953 rustls/clever 1.279 blood/clever 1.172  (clever, timed apart: client 58.1 us, server 30.1 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      140  openssl       82  rustls      142  blood      158  MB/s | openssl/clever 1.702 rustls/clever 0.985 blood/clever 0.879
+records    1024 B            clever      819  openssl      650  rustls      637  blood      708  MB/s | openssl/clever 1.257 rustls/clever 1.290 blood/clever 1.162
+records   16384 B            clever     1297  openssl      984  rustls      902  blood     1112  MB/s | openssl/clever 1.319 rustls/clever 1.431 blood/clever 1.163
+records   65536 B            clever     1305  openssl      965  rustls      901  blood     1079  MB/s | openssl/clever 1.359 rustls/clever 1.448 blood/clever 1.205
+records 1048576 B            clever     1300  openssl      966  rustls      925  blood     1047  MB/s | openssl/clever 1.349 rustls/clever 1.390 blood/clever 1.246
+records    1024 B (direct)   clever      832  openssl      665  rustls      654  blood      715  MB/s | openssl/clever 1.261 rustls/clever 1.294 blood/clever 1.168
+records   16384 B (direct)   clever     1336  openssl      990  rustls      917  blood     1118  MB/s | openssl/clever 1.347 rustls/clever 1.455 blood/clever 1.195
+records   65536 B (direct)   clever     1352  openssl      994  rustls      935  blood     1102  MB/s | openssl/clever 1.373 rustls/clever 1.455 blood/clever 1.227
+## pass 3 r5 aes load averages: 9.51 10.02 10.19
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever     81.3  openssl    242.0  rustls    106.7  blood     98.2  us | openssl/clever 2.973 rustls/clever 1.300 blood/clever 1.204  (clever, timed apart: client 55.2 us, server 28.6 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      618  openssl      165  rustls      284  blood      642  MB/s | openssl/clever 3.628 rustls/clever 2.132 blood/clever 0.960
+records    1024 B            clever     3056  openssl     1747  rustls     2114  blood     2930  MB/s | openssl/clever 1.727 rustls/clever 1.446 blood/clever 1.046
+records   16384 B            clever     4384  openssl     4022  rustls     3321  blood     4539  MB/s | openssl/clever 1.094 rustls/clever 1.319 blood/clever 0.963
+records   65536 B            clever     4362  openssl     3679  rustls     3225  blood     4178  MB/s | openssl/clever 1.189 rustls/clever 1.352 blood/clever 1.032
+records 1048576 B            clever     4319  openssl     3799  rustls     3767  blood     3623  MB/s | openssl/clever 1.142 rustls/clever 1.147 blood/clever 1.199
+records    1024 B (direct)   clever     3236  openssl     1824  rustls     2107  blood     2969  MB/s | openssl/clever 1.781 rustls/clever 1.536 blood/clever 1.105
+records   16384 B (direct)   clever     4554  openssl     4019  rustls     3362  blood     4517  MB/s | openssl/clever 1.134 rustls/clever 1.349 blood/clever 1.003
+records   65536 B (direct)   clever     4546  openssl     3651  rustls     3192  blood     4184  MB/s | openssl/clever 1.253 rustls/clever 1.423 blood/clever 1.100
+## pass 3 r5 chacha load averages: 10.33 10.19 10.25
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever     82.5  openssl    245.7  rustls    104.7  blood     95.5  us | openssl/clever 2.978 rustls/clever 1.269 blood/clever 1.164  (clever, timed apart: client 55.7 us, server 28.8 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      162  openssl       84  rustls      144  blood      158  MB/s | openssl/clever 1.932 rustls/clever 1.124 blood/clever 1.026
+records    1024 B            clever      841  openssl      664  rustls      632  blood      707  MB/s | openssl/clever 1.275 rustls/clever 1.336 blood/clever 1.203
+records   16384 B            clever     1308  openssl     1000  rustls      923  blood     1129  MB/s | openssl/clever 1.301 rustls/clever 1.413 blood/clever 1.154
+records   65536 B            clever     1317  openssl      989  rustls      927  blood     1113  MB/s | openssl/clever 1.336 rustls/clever 1.421 blood/clever 1.184
+records 1048576 B            clever     1302  openssl      982  rustls      954  blood     1063  MB/s | openssl/clever 1.322 rustls/clever 1.365 blood/clever 1.224
+records    1024 B (direct)   clever      870  openssl      669  rustls      639  blood      719  MB/s | openssl/clever 1.300 rustls/clever 1.357 blood/clever 1.210
+records   16384 B (direct)   clever     1338  openssl     1008  rustls      936  blood     1146  MB/s | openssl/clever 1.324 rustls/clever 1.429 blood/clever 1.173
+records   65536 B (direct)   clever     1343  openssl      990  rustls      930  blood     1122  MB/s | openssl/clever 1.358 rustls/clever 1.436 blood/clever 1.192
+
+=== EPYC 9B45 (Zen 5), under a host lock
+vectors: 113 checks, 0 failures
+crypto: 81857 checks, 0 failures
+crypto: 81857 checks, 0 failures
+loop: 1151 checks, 0 failures
+loop: 1151 checks, 0 failures
+102 calls checked, 0 key-store pieces found
+fuzz: 100000 cases (seed 101), 0 failures
+fuzz: 100000 cases (seed 102), 0 failures
+fuzz: 100000 cases (seed 103), 0 failures
+== interop: 14 passed, 0 failed, of 42
+== interop: 14 passed, 0 failed, of 42
+== interop: 14 passed, 0 failed, of 42
+OpenSSL 4.1.1 1 Dec 2026 (Library: OpenSSL 4.1.1 1 Dec 2026)
+aes handshake X25519  base | clever 156.5 (156.3-156.5) | blood 0.88 (0.88-0.88) abs 137.5 | rustls 0.77 (0.77-0.78) abs 121.1 | openssl 2.05 (2.05-2.06) abs 321.5
+aes handshake X25519  new | clever 156.2 (156.2-156.3) | blood 0.88 (0.88-0.88) abs 137.4 | rustls 0.78 (0.78-0.78) abs 121.2 | openssl 2.06 (2.05-2.07) abs 321.4
+aes handshake X25519  r5 | clever 156.1 (156-156.3) | blood 0.88 (0.88-0.88) abs 137.5 | rustls 0.78 (0.78-0.78) abs 121.6 | openssl 2.06 (2.06-2.07) abs 322.4
+aes records 64  base | clever 280 (280-281) | blood 0.79 (0.79-0.82) abs 354 | rustls 1.26 (1.25-1.38) abs 222 | openssl 2.16 (2.16-2.19) abs 130
+aes records 64  new | clever 271 (269-279) | blood 0.76 (0.76-0.78) abs 355 | rustls 1.27 (1.25-1.33) abs 214 | openssl 2.06 (2.04-2.13) abs 132
+aes records 64  r5 | clever 678 (639-678) | blood 1.92 (1.81-1.92) abs 353 | rustls 3.02 (3.01-3.33) abs 212 | openssl 5.18 (4.88-5.29) abs 131
+aes records 1024  base | clever 1643 (1639-1647) | blood 0.86 (0.86-0.86) abs 1903 | rustls 0.80 (0.80-0.81) abs 2064 | openssl 1.17 (1.16-1.17) abs 1409
+aes records 1024  new | clever 1631 (1624-1656) | blood 0.86 (0.85-0.87) abs 1911 | rustls 0.79 (0.78-0.79) abs 2094 | openssl 1.16 (1.15-1.17) abs 1411
+aes records 1024  r5 | clever 2185 (2174-2209) | blood 1.16 (1.14-1.17) abs 1911 | rustls 1.06 (1.05-1.08) abs 2070 | openssl 1.57 (1.55-1.59) abs 1410
+aes records 16384  base | clever 2523 (2521-2524) | blood 0.99 (0.99-0.99) abs 2543 | rustls 0.37 (0.37-0.37) abs 6815 | openssl 0.38 (0.38-0.38) abs 6636
+aes records 16384  new | clever 2532 (2526-2534) | blood 0.99 (0.99-0.99) abs 2548 | rustls 0.37 (0.37-0.37) abs 6813 | openssl 0.38 (0.38-0.39) abs 6630
+aes records 16384  r5 | clever 2759 (1758-2762) | blood 1.08 (1.03-1.08) abs 2549 | rustls 0.41 (0.41-0.43) abs 6793 | openssl 0.42 (0.42-0.43) abs 6624
+aes records 65536  base | clever 2505 (2505-2506) | blood 1.02 (1.02-1.02) abs 2449 | rustls 0.37 (0.37-0.38) abs 6698 | openssl 0.36 (0.36-0.36) abs 6925
+aes records 65536  new | clever 2507 (2501-2514) | blood 1.02 (1.02-1.02) abs 2452 | rustls 0.37 (0.37-0.38) abs 6708 | openssl 0.36 (0.36-0.37) abs 6883
+aes records 65536  r5 | clever 2726 (2717-2727) | blood 1.11 (1.11-1.11) abs 2456 | rustls 0.41 (0.41-0.41) abs 6698 | openssl 0.39 (0.39-0.40) abs 6925
+aes records 1048576  base | clever 2492 (2491-2494) | blood 1.09 (1.08-1.09) abs 2294 | rustls 0.41 (0.41-0.42) abs 6015 | openssl 0.38 (0.38-0.38) abs 6603
+aes records 1048576  new | clever 2496 (2487-2501) | blood 1.08 (1.08-1.08) abs 2302 | rustls 0.41 (0.40-0.41) abs 6046 | openssl 0.38 (0.37-0.38) abs 6603
+aes records 1048576  r5 | clever 2713 (2711-2714) | blood 1.18 (1.18-1.18) abs 2304 | rustls 0.45 (0.44-0.45) abs 6053 | openssl 0.41 (0.41-0.41) abs 6625
+aes records 1024 (direct) base | clever 1669 (1656-1683) | blood 0.88 (0.87-0.88) abs 1903 | rustls 0.81 (0.81-0.81) abs 2063 | openssl 1.19 (1.18-1.19) abs 1407
+aes records 1024 (direct) new | clever 1669 (1665-1685) | blood 0.88 (0.87-0.89) abs 1901 | rustls 0.79 (0.79-0.81) abs 2108 | openssl 1.18 (1.18-1.19) abs 1412
+aes records 1024 (direct) r5 | clever 2278 (2267-2281) | blood 1.20 (1.20-1.20) abs 1901 | rustls 1.09 (1.08-1.11) abs 2096 | openssl 1.61 (1.60-1.61) abs 1412
+aes records 16384 (direct) base | clever 2564 (2560-2570) | blood 1.01 (1.00-1.01) abs 2547 | rustls 0.38 (0.37-0.38) abs 6780 | openssl 0.39 (0.39-0.39) abs 6625
+aes records 16384 (direct) new | clever 2570 (2568-2573) | blood 1.01 (1.01-1.01) abs 2548 | rustls 0.38 (0.37-0.38) abs 6839 | openssl 0.39 (0.39-0.39) abs 6630
+aes records 16384 (direct) r5 | clever 2814 (2810-2815) | blood 1.11 (1.10-1.11) abs 2543 | rustls 0.41 (0.41-0.41) abs 6808 | openssl 0.43 (0.42-0.43) abs 6598
+aes records 65536 (direct) base | clever 2581 (2576-2585) | blood 1.05 (1.05-1.06) abs 2451 | rustls 0.38 (0.38-0.39) abs 6705 | openssl 0.37 (0.37-0.38) abs 6933
+aes records 65536 (direct) new | clever 2588 (2584-2588) | blood 1.05 (1.05-1.06) abs 2452 | rustls 0.39 (0.38-0.39) abs 6708 | openssl 0.37 (0.37-0.38) abs 6911
+aes records 65536 (direct) r5 | clever 2819 (2815-2819) | blood 1.15 (1.15-1.15) abs 2450 | rustls 0.42 (0.42-0.42) abs 6698 | openssl 0.41 (0.41-0.41) abs 6926
+chacha handshake X25519  base | clever 156.8 (156.5-156.8) | blood 0.87 (0.87-0.87) abs 135.9 | rustls 0.78 (0.77-0.78) abs 121.3 | openssl 2.09 (2.08-2.10) abs 326.8
+chacha handshake X25519  new | clever 156.4 (156-156.6) | blood 0.87 (0.87-0.87) abs 136 | rustls 0.78 (0.77-0.78) abs 121.3 | openssl 2.09 (2.09-2.10) abs 327.1
+chacha handshake X25519  r5 | clever 155.9 (155.9-156.1) | blood 0.87 (0.87-0.88) abs 136.2 | rustls 0.78 (0.78-0.78) abs 121.6 | openssl 2.10 (2.10-2.11) abs 327.1
+chacha records 64  base | clever 139 (139-140) | blood 0.90 (0.89-0.90) abs 156 | rustls 1.16 (1.16-1.17) abs 120 | openssl 3.03 (3.03-3.04) abs 46
+chacha records 64  new | clever 140 (139-140) | blood 0.89 (0.89-0.90) abs 156 | rustls 1.16 (1.15-1.19) abs 121 | openssl 3.02 (3.01-3.02) abs 46
+chacha records 64  r5 | clever 175 (174-175) | blood 1.13 (1.11-1.13) abs 156 | rustls 1.49 (1.47-1.52) abs 117 | openssl 3.79 (3.76-3.81) abs 46
+chacha records 1024  base | clever 696 (693-696) | blood 0.89 (0.88-0.89) abs 787 | rustls 0.88 (0.87-0.88) abs 793 | openssl 1.09 (1.09-1.09) abs 636
+chacha records 1024  new | clever 709 (706-710) | blood 0.90 (0.90-0.90) abs 787 | rustls 0.88 (0.88-0.89) abs 805 | openssl 1.11 (1.10-1.11) abs 636
+chacha records 1024  r5 | clever 928 (649-932) | blood 1.17 (1.01-1.18) abs 789 | rustls 1.18 (1.05-1.18) abs 788 | openssl 1.45 (1.32-1.46) abs 638
+chacha records 16384  base | clever 1191 (1189-1191) | blood 0.87 (0.87-0.87) abs 1372 | rustls 0.96 (0.96-0.96) abs 1238 | openssl 0.59 (0.59-0.59) abs 2012
+chacha records 16384  new | clever 1193 (1192-1196) | blood 0.87 (0.87-0.87) abs 1372 | rustls 0.96 (0.96-0.96) abs 1241 | openssl 0.59 (0.59-0.59) abs 2017
+chacha records 16384  r5 | clever 1456 (1063-1457) | blood 1.06 (0.84-1.06) abs 1370 | rustls 1.17 (0.92-1.17) abs 1241 | openssl 0.72 (0.58-0.73) abs 2006
+chacha records 65536  base | clever 1188 (1186-1188) | blood 0.88 (0.88-0.88) abs 1347 | rustls 0.96 (0.96-0.96) abs 1236 | openssl 0.59 (0.59-0.59) abs 2027
+chacha records 65536  new | clever 1191 (1189-1192) | blood 0.88 (0.88-0.89) abs 1346 | rustls 0.96 (0.96-0.97) abs 1233 | openssl 0.59 (0.59-0.59) abs 2030
+chacha records 65536  r5 | clever 1447 (1183-1449) | blood 1.08 (0.92-1.08) abs 1344 | rustls 1.17 (0.96-1.18) abs 1231 | openssl 0.71 (0.59-0.72) abs 2022
+chacha records 1048576  base | clever 1185 (1184-1186) | blood 0.91 (0.91-0.92) abs 1296 | rustls 0.98 (0.98-0.98) abs 1210 | openssl 0.59 (0.59-0.59) abs 1998
+chacha records 1048576  new | clever 1187 (1185-1190) | blood 0.92 (0.92-0.92) abs 1296 | rustls 0.98 (0.98-0.98) abs 1208 | openssl 0.59 (0.59-0.59) abs 1999
+chacha records 1048576  r5 | clever 1443 (1371-1445) | blood 1.11 (1.06-1.11) abs 1295 | rustls 1.19 (1.13-1.19) abs 1208 | openssl 0.72 (0.69-0.72) abs 1990
+chacha records 1024 (direct) base | clever 699 (696-702) | blood 0.89 (0.88-0.89) abs 787 | rustls 0.87 (0.85-0.88) abs 804 | openssl 1.10 (1.09-1.12) abs 634
+chacha records 1024 (direct) new | clever 721 (714-723) | blood 0.92 (0.90-0.92) abs 789 | rustls 0.90 (0.90-0.90) abs 805 | openssl 1.14 (1.12-1.15) abs 632
+chacha records 1024 (direct) r5 | clever 930 (917-934) | blood 1.18 (1.17-1.19) abs 788 | rustls 1.18 (1.15-1.20) abs 789 | openssl 1.47 (1.45-1.48) abs 635
+chacha records 16384 (direct) base | clever 1199 (1198-1200) | blood 0.88 (0.87-0.88) abs 1370 | rustls 0.96 (0.96-0.97) abs 1246 | openssl 0.59 (0.59-0.60) abs 2015
+chacha records 16384 (direct) new | clever 1204 (1201-1204) | blood 0.88 (0.88-0.88) abs 1369 | rustls 0.97 (0.97-0.97) abs 1244 | openssl 0.60 (0.60-0.60) abs 2009
+chacha records 16384 (direct) r5 | clever 1469 (1455-1471) | blood 1.07 (1.07-1.07) abs 1370 | rustls 1.18 (1.18-1.18) abs 1241 | openssl 0.73 (0.73-0.73) abs 2001
+chacha records 65536 (direct) base | clever 1207 (1205-1207) | blood 0.90 (0.90-0.90) abs 1347 | rustls 0.97 (0.97-0.98) abs 1236 | openssl 0.60 (0.59-0.60) abs 2026
+chacha records 65536 (direct) new | clever 1210 (1210-1212) | blood 0.90 (0.90-0.90) abs 1345 | rustls 0.98 (0.98-0.98) abs 1236 | openssl 0.60 (0.60-0.60) abs 2022
+chacha records 65536 (direct) r5 | clever 1477 (1475-1477) | blood 1.10 (1.10-1.10) abs 1344 | rustls 1.20 (1.20-1.20) abs 1234 | openssl 0.73 (0.73-0.73) abs 2028
+
+## pass 1 base aes load average: 3.72, 4.29, 4.36
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever    156.3  openssl    320.2  rustls    121.1  blood    137.2  us | openssl/clever 2.046 rustls/clever 0.775 blood/clever 0.878  (clever, timed apart: client 102.3 us, server 55.5 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      281  openssl      130  rustls      222  blood      355  MB/s | openssl/clever 2.164 rustls/clever 1.264 blood/clever 0.792
+records    1024 B            clever     1647  openssl     1409  rustls     2067  blood     1911  MB/s | openssl/clever 1.168 rustls/clever 0.797 blood/clever 0.861
+records   16384 B            clever     2523  openssl     6636  rustls     6815  blood     2542  MB/s | openssl/clever 0.380 rustls/clever 0.370 blood/clever 0.992
+records   65536 B            clever     2506  openssl     6892  rustls     6748  blood     2449  MB/s | openssl/clever 0.364 rustls/clever 0.371 blood/clever 1.024
+records 1048576 B            clever     2494  openssl     6596  rustls     6083  blood     2296  MB/s | openssl/clever 0.378 rustls/clever 0.410 blood/clever 1.087
+records    1024 B (direct)   clever     1683  openssl     1411  rustls     2065  blood     1903  MB/s | openssl/clever 1.193 rustls/clever 0.815 blood/clever 0.884
+records   16384 B (direct)   clever     2570  openssl     6657  rustls     6780  blood     2548  MB/s | openssl/clever 0.386 rustls/clever 0.379 blood/clever 1.008
+records   65536 B (direct)   clever     2585  openssl     6899  rustls     6675  blood     2450  MB/s | openssl/clever 0.375 rustls/clever 0.387 blood/clever 1.056
+## pass 1 base chacha load average: 3.56, 4.23, 4.34
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever    156.8  openssl    326.6  rustls    121.1  blood    135.9  us | openssl/clever 2.083 rustls/clever 0.773 blood/clever 0.867  (clever, timed apart: client 102.7 us, server 55.7 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      139  openssl       46  rustls      119  blood      156  MB/s | openssl/clever 3.026 rustls/clever 1.166 blood/clever 0.891
+records    1024 B            clever      696  openssl      635  rustls      794  blood      787  MB/s | openssl/clever 1.095 rustls/clever 0.877 blood/clever 0.885
+records   16384 B            clever     1191  openssl     2011  rustls     1240  blood     1372  MB/s | openssl/clever 0.592 rustls/clever 0.960 blood/clever 0.868
+records   65536 B            clever     1188  openssl     2028  rustls     1234  blood     1347  MB/s | openssl/clever 0.586 rustls/clever 0.963 blood/clever 0.882
+records 1048576 B            clever     1186  openssl     2004  rustls     1215  blood     1295  MB/s | openssl/clever 0.591 rustls/clever 0.976 blood/clever 0.916
+records    1024 B (direct)   clever      699  openssl      635  rustls      804  blood      788  MB/s | openssl/clever 1.100 rustls/clever 0.869 blood/clever 0.887
+records   16384 B (direct)   clever     1200  openssl     1997  rustls     1246  blood     1370  MB/s | openssl/clever 0.601 rustls/clever 0.963 blood/clever 0.875
+records   65536 B (direct)   clever     1207  openssl     2026  rustls     1233  blood     1348  MB/s | openssl/clever 0.596 rustls/clever 0.979 blood/clever 0.896
+## pass 1 new aes load average: 3.44, 4.16, 4.32
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever    156.2  openssl    319.5  rustls    121.2  blood    137.2  us | openssl/clever 2.047 rustls/clever 0.776 blood/clever 0.879  (clever, timed apart: client 102.4 us, server 55.6 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      271  openssl      132  rustls      214  blood      355  MB/s | openssl/clever 2.063 rustls/clever 1.268 blood/clever 0.764
+records    1024 B            clever     1624  openssl     1411  rustls     2094  blood     1911  MB/s | openssl/clever 1.152 rustls/clever 0.776 blood/clever 0.850
+records   16384 B            clever     2532  openssl     6558  rustls     6813  blood     2550  MB/s | openssl/clever 0.386 rustls/clever 0.372 blood/clever 0.994
+records   65536 B            clever     2507  openssl     6829  rustls     6752  blood     2452  MB/s | openssl/clever 0.367 rustls/clever 0.371 blood/clever 1.022
+records 1048576 B            clever     2496  openssl     6699  rustls     6187  blood     2303  MB/s | openssl/clever 0.373 rustls/clever 0.404 blood/clever 1.083
+records    1024 B (direct)   clever     1665  openssl     1407  rustls     2108  blood     1910  MB/s | openssl/clever 1.184 rustls/clever 0.791 blood/clever 0.873
+records   16384 B (direct)   clever     2570  openssl     6651  rustls     6871  blood     2548  MB/s | openssl/clever 0.387 rustls/clever 0.374 blood/clever 1.008
+records   65536 B (direct)   clever     2588  openssl     6886  rustls     6708  blood     2453  MB/s | openssl/clever 0.376 rustls/clever 0.386 blood/clever 1.055
+## pass 1 new chacha load average: 3.37, 4.13, 4.30
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever    156.0  openssl    326.4  rustls    121.3  blood    135.9  us | openssl/clever 2.089 rustls/clever 0.777 blood/clever 0.871  (clever, timed apart: client 102.4 us, server 55.5 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      140  openssl       46  rustls      121  blood      156  MB/s | openssl/clever 3.024 rustls/clever 1.156 blood/clever 0.894
+records    1024 B            clever      709  openssl      636  rustls      805  blood      788  MB/s | openssl/clever 1.115 rustls/clever 0.880 blood/clever 0.900
+records   16384 B            clever     1196  openssl     2020  rustls     1244  blood     1372  MB/s | openssl/clever 0.592 rustls/clever 0.960 blood/clever 0.871
+records   65536 B            clever     1192  openssl     2032  rustls     1237  blood     1346  MB/s | openssl/clever 0.587 rustls/clever 0.964 blood/clever 0.885
+records 1048576 B            clever     1190  openssl     1999  rustls     1213  blood     1296  MB/s | openssl/clever 0.595 rustls/clever 0.981 blood/clever 0.917
+records    1024 B (direct)   clever      721  openssl      630  rustls      805  blood      787  MB/s | openssl/clever 1.145 rustls/clever 0.897 blood/clever 0.918
+records   16384 B (direct)   clever     1204  openssl     2009  rustls     1244  blood     1370  MB/s | openssl/clever 0.599 rustls/clever 0.967 blood/clever 0.879
+records   65536 B (direct)   clever     1210  openssl     2026  rustls     1236  blood     1341  MB/s | openssl/clever 0.597 rustls/clever 0.979 blood/clever 0.902
+## pass 1 r5 aes load average: 3.29, 4.07, 4.28
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever    156.3  openssl    323.3  rustls    121.4  blood    137.5  us | openssl/clever 2.066 rustls/clever 0.776 blood/clever 0.880  (clever, timed apart: client 102.3 us, server 55.7 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      639  openssl      131  rustls      212  blood      353  MB/s | openssl/clever 4.877 rustls/clever 3.010 blood/clever 1.812
+records    1024 B            clever     2185  openssl     1412  rustls     2070  blood     1911  MB/s | openssl/clever 1.548 rustls/clever 1.055 blood/clever 1.144
+records   16384 B            clever     2759  openssl     6624  rustls     6793  blood     2549  MB/s | openssl/clever 0.416 rustls/clever 0.406 blood/clever 1.082
+records   65536 B            clever     2726  openssl     6904  rustls     6698  blood     2456  MB/s | openssl/clever 0.395 rustls/clever 0.407 blood/clever 1.109
+records 1048576 B            clever     2711  openssl     6604  rustls     6049  blood     2302  MB/s | openssl/clever 0.410 rustls/clever 0.448 blood/clever 1.176
+records    1024 B (direct)   clever     2267  openssl     1407  rustls     2096  blood     1901  MB/s | openssl/clever 1.602 rustls/clever 1.080 blood/clever 1.197
+records   16384 B (direct)   clever     2814  openssl     6589  rustls     6808  blood     2544  MB/s | openssl/clever 0.427 rustls/clever 0.413 blood/clever 1.107
+records   65536 B (direct)   clever     2819  openssl     6866  rustls     6741  blood     2450  MB/s | openssl/clever 0.411 rustls/clever 0.418 blood/clever 1.151
+## pass 1 r5 chacha load average: 3.22, 4.02, 4.26
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever    155.9  openssl    327.1  rustls    121.6  blood    136.1  us | openssl/clever 2.099 rustls/clever 0.781 blood/clever 0.873  (clever, timed apart: client 102.4 us, server 55.5 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      175  openssl       46  rustls      119  blood      156  MB/s | openssl/clever 3.787 rustls/clever 1.474 blood/clever 1.126
+records    1024 B            clever      932  openssl      640  rustls      793  blood      789  MB/s | openssl/clever 1.455 rustls/clever 1.176 blood/clever 1.182
+records   16384 B            clever     1457  openssl     2015  rustls     1242  blood     1370  MB/s | openssl/clever 0.723 rustls/clever 1.173 blood/clever 1.063
+records   65536 B            clever     1449  openssl     2022  rustls     1237  blood     1346  MB/s | openssl/clever 0.716 rustls/clever 1.171 blood/clever 1.076
+records 1048576 B            clever     1445  openssl     1996  rustls     1211  blood     1295  MB/s | openssl/clever 0.724 rustls/clever 1.192 blood/clever 1.115
+records    1024 B (direct)   clever      934  openssl      637  rustls      779  blood      788  MB/s | openssl/clever 1.465 rustls/clever 1.197 blood/clever 1.186
+records   16384 B (direct)   clever     1469  openssl     2007  rustls     1241  blood     1370  MB/s | openssl/clever 0.732 rustls/clever 1.184 blood/clever 1.072
+records   65536 B (direct)   clever     1477  openssl     2028  rustls     1236  blood     1345  MB/s | openssl/clever 0.728 rustls/clever 1.195 blood/clever 1.099
+## pass 2 base aes load average: 3.17, 3.97, 4.24
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever    156.5  openssl    321.9  rustls    121.2  blood    137.5  us | openssl/clever 2.056 rustls/clever 0.774 blood/clever 0.878  (clever, timed apart: client 102.4 us, server 55.7 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      280  openssl      130  rustls      225  blood      354  MB/s | openssl/clever 2.156 rustls/clever 1.247 blood/clever 0.791
+records    1024 B            clever     1643  openssl     1399  rustls     2064  blood     1903  MB/s | openssl/clever 1.174 rustls/clever 0.796 blood/clever 0.863
+records   16384 B            clever     2524  openssl     6699  rustls     6837  blood     2547  MB/s | openssl/clever 0.377 rustls/clever 0.369 blood/clever 0.991
+records   65536 B            clever     2505  openssl     6925  rustls     6668  blood     2455  MB/s | openssl/clever 0.362 rustls/clever 0.376 blood/clever 1.021
+records 1048576 B            clever     2492  openssl     6603  rustls     6015  blood     2293  MB/s | openssl/clever 0.377 rustls/clever 0.415 blood/clever 1.087
+records    1024 B (direct)   clever     1669  openssl     1401  rustls     2063  blood     1908  MB/s | openssl/clever 1.191 rustls/clever 0.809 blood/clever 0.875
+records   16384 B (direct)   clever     2560  openssl     6605  rustls     6773  blood     2547  MB/s | openssl/clever 0.387 rustls/clever 0.378 blood/clever 1.005
+records   65536 B (direct)   clever     2576  openssl     6961  rustls     6705  blood     2452  MB/s | openssl/clever 0.370 rustls/clever 0.384 blood/clever 1.050
+## pass 2 base chacha load average: 3.14, 3.93, 4.23
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever    156.5  openssl    326.8  rustls    121.3  blood    135.9  us | openssl/clever 2.091 rustls/clever 0.775 blood/clever 0.869  (clever, timed apart: client 102.5 us, server 55.6 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      140  openssl       46  rustls      120  blood      156  MB/s | openssl/clever 3.038 rustls/clever 1.163 blood/clever 0.898
+records    1024 B            clever      693  openssl      636  rustls      793  blood      787  MB/s | openssl/clever 1.089 rustls/clever 0.874 blood/clever 0.880
+records   16384 B            clever     1191  openssl     2017  rustls     1238  blood     1373  MB/s | openssl/clever 0.590 rustls/clever 0.962 blood/clever 0.867
+records   65536 B            clever     1188  openssl     2027  rustls     1237  blood     1348  MB/s | openssl/clever 0.586 rustls/clever 0.960 blood/clever 0.881
+records 1048576 B            clever     1185  openssl     1998  rustls     1209  blood     1297  MB/s | openssl/clever 0.593 rustls/clever 0.980 blood/clever 0.914
+records    1024 B (direct)   clever      696  openssl      634  rustls      813  blood      787  MB/s | openssl/clever 1.093 rustls/clever 0.855 blood/clever 0.884
+records   16384 B (direct)   clever     1199  openssl     2020  rustls     1241  blood     1372  MB/s | openssl/clever 0.593 rustls/clever 0.966 blood/clever 0.873
+records   65536 B (direct)   clever     1207  openssl     2031  rustls     1239  blood     1347  MB/s | openssl/clever 0.594 rustls/clever 0.974 blood/clever 0.896
+## pass 2 new aes load average: 3.11, 3.89, 4.20
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever    156.2  openssl    321.4  rustls    121.0  blood    137.4  us | openssl/clever 2.057 rustls/clever 0.775 blood/clever 0.880  (clever, timed apart: client 102.6 us, server 55.5 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      279  openssl      131  rustls      223  blood      357  MB/s | openssl/clever 2.132 rustls/clever 1.251 blood/clever 0.782
+records    1024 B            clever     1656  openssl     1411  rustls     2095  blood     1911  MB/s | openssl/clever 1.172 rustls/clever 0.791 blood/clever 0.868
+records   16384 B            clever     2534  openssl     6630  rustls     6826  blood     2548  MB/s | openssl/clever 0.382 rustls/clever 0.372 blood/clever 0.994
+records   65536 B            clever     2514  openssl     6933  rustls     6708  blood     2455  MB/s | openssl/clever 0.362 rustls/clever 0.375 blood/clever 1.024
+records 1048576 B            clever     2501  openssl     6603  rustls     6046  blood     2302  MB/s | openssl/clever 0.379 rustls/clever 0.413 blood/clever 1.085
+records    1024 B (direct)   clever     1685  openssl     1415  rustls     2119  blood     1901  MB/s | openssl/clever 1.192 rustls/clever 0.794 blood/clever 0.888
+records   16384 B (direct)   clever     2573  openssl     6630  rustls     6801  blood     2548  MB/s | openssl/clever 0.389 rustls/clever 0.379 blood/clever 1.010
+records   65536 B (direct)   clever     2588  openssl     6911  rustls     6765  blood     2452  MB/s | openssl/clever 0.374 rustls/clever 0.382 blood/clever 1.055
+## pass 2 new chacha load average: 3.16, 3.86, 4.19
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever    156.4  openssl    327.1  rustls    121.2  blood    136.0  us | openssl/clever 2.091 rustls/clever 0.774 blood/clever 0.870  (clever, timed apart: client 102.6 us, server 55.5 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      140  openssl       46  rustls      118  blood      156  MB/s | openssl/clever 3.015 rustls/clever 1.187 blood/clever 0.896
+records    1024 B            clever      706  openssl      639  rustls      791  blood      787  MB/s | openssl/clever 1.105 rustls/clever 0.894 blood/clever 0.897
+records   16384 B            clever     1193  openssl     2017  rustls     1239  blood     1373  MB/s | openssl/clever 0.591 rustls/clever 0.963 blood/clever 0.870
+records   65536 B            clever     1191  openssl     2022  rustls     1233  blood     1348  MB/s | openssl/clever 0.589 rustls/clever 0.966 blood/clever 0.884
+records 1048576 B            clever     1187  openssl     2000  rustls     1207  blood     1297  MB/s | openssl/clever 0.594 rustls/clever 0.984 blood/clever 0.916
+records    1024 B (direct)   clever      714  openssl      632  rustls      794  blood      790  MB/s | openssl/clever 1.121 rustls/clever 0.899 blood/clever 0.904
+records   16384 B (direct)   clever     1204  openssl     2013  rustls     1239  blood     1369  MB/s | openssl/clever 0.598 rustls/clever 0.972 blood/clever 0.879
+records   65536 B (direct)   clever     1212  openssl     2022  rustls     1236  blood     1346  MB/s | openssl/clever 0.599 rustls/clever 0.981 blood/clever 0.900
+## pass 2 r5 aes load average: 3.12, 3.82, 4.17
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever    156.0  openssl    321.0  rustls    121.6  blood    137.3  us | openssl/clever 2.056 rustls/clever 0.779 blood/clever 0.881  (clever, timed apart: client 102.2 us, server 55.5 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      678  openssl      131  rustls      224  blood      354  MB/s | openssl/clever 5.182 rustls/clever 3.024 blood/clever 1.916
+records    1024 B            clever     2209  openssl     1410  rustls     2076  blood     1911  MB/s | openssl/clever 1.566 rustls/clever 1.065 blood/clever 1.157
+records   16384 B            clever     2762  openssl     6641  rustls     6807  blood     2550  MB/s | openssl/clever 0.416 rustls/clever 0.406 blood/clever 1.083
+records   65536 B            clever     2727  openssl     6925  rustls     6729  blood     2457  MB/s | openssl/clever 0.394 rustls/clever 0.405 blood/clever 1.111
+records 1048576 B            clever     2714  openssl     6625  rustls     6053  blood     2304  MB/s | openssl/clever 0.409 rustls/clever 0.448 blood/clever 1.179
+records    1024 B (direct)   clever     2281  openssl     1414  rustls     2098  blood     1902  MB/s | openssl/clever 1.612 rustls/clever 1.087 blood/clever 1.199
+records   16384 B (direct)   clever     2815  openssl     6680  rustls     6828  blood     2542  MB/s | openssl/clever 0.421 rustls/clever 0.412 blood/clever 1.108
+records   65536 B (direct)   clever     2819  openssl     6955  rustls     6661  blood     2457  MB/s | openssl/clever 0.405 rustls/clever 0.423 blood/clever 1.147
+## pass 2 r5 chacha load average: 3.10, 3.79, 4.16
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever    155.9  openssl    327.1  rustls    121.4  blood    136.2  us | openssl/clever 2.099 rustls/clever 0.777 blood/clever 0.873  (clever, timed apart: client 102.3 us, server 55.5 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      174  openssl       46  rustls      117  blood      156  MB/s | openssl/clever 3.760 rustls/clever 1.486 blood/clever 1.111
+records    1024 B            clever      928  openssl      638  rustls      788  blood      791  MB/s | openssl/clever 1.453 rustls/clever 1.176 blood/clever 1.172
+records   16384 B            clever     1456  openssl     2006  rustls     1241  blood     1371  MB/s | openssl/clever 0.726 rustls/clever 1.174 blood/clever 1.062
+records   65536 B            clever     1447  openssl     2023  rustls     1231  blood     1344  MB/s | openssl/clever 0.715 rustls/clever 1.175 blood/clever 1.077
+records 1048576 B            clever     1443  openssl     1990  rustls     1208  blood     1297  MB/s | openssl/clever 0.725 rustls/clever 1.194 blood/clever 1.112
+records    1024 B (direct)   clever      930  openssl      627  rustls      789  blood      788  MB/s | openssl/clever 1.483 rustls/clever 1.180 blood/clever 1.181
+records   16384 B (direct)   clever     1471  openssl     2001  rustls     1244  blood     1370  MB/s | openssl/clever 0.735 rustls/clever 1.182 blood/clever 1.074
+records   65536 B (direct)   clever     1477  openssl     2023  rustls     1233  blood     1344  MB/s | openssl/clever 0.730 rustls/clever 1.198 blood/clever 1.100
+## pass 3 base aes load average: 3.08, 3.75, 4.14
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever    156.5  openssl    321.5  rustls    121.1  blood    137.6  us | openssl/clever 2.054 rustls/clever 0.774 blood/clever 0.880  (clever, timed apart: client 102.5 us, server 55.7 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      280  openssl      128  rustls      204  blood      340  MB/s | openssl/clever 2.188 rustls/clever 1.375 blood/clever 0.823
+records    1024 B            clever     1639  openssl     1409  rustls     2014  blood     1900  MB/s | openssl/clever 1.163 rustls/clever 0.814 blood/clever 0.863
+records   16384 B            clever     2521  openssl     6597  rustls     6756  blood     2543  MB/s | openssl/clever 0.382 rustls/clever 0.373 blood/clever 0.992
+records   65536 B            clever     2505  openssl     6949  rustls     6698  blood     2449  MB/s | openssl/clever 0.361 rustls/clever 0.374 blood/clever 1.023
+records 1048576 B            clever     2491  openssl     6620  rustls     5989  blood     2294  MB/s | openssl/clever 0.376 rustls/clever 0.416 blood/clever 1.085
+records    1024 B (direct)   clever     1656  openssl     1407  rustls     2046  blood     1898  MB/s | openssl/clever 1.176 rustls/clever 0.809 blood/clever 0.872
+records   16384 B (direct)   clever     2564  openssl     6625  rustls     6877  blood     2541  MB/s | openssl/clever 0.386 rustls/clever 0.373 blood/clever 1.010
+records   65536 B (direct)   clever     2581  openssl     6933  rustls     6724  blood     2451  MB/s | openssl/clever 0.373 rustls/clever 0.384 blood/clever 1.054
+## pass 3 base chacha load average: 3.30, 3.76, 4.14
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever    156.8  openssl    328.7  rustls    121.8  blood    136.2  us | openssl/clever 2.099 rustls/clever 0.776 blood/clever 0.869  (clever, timed apart: client 102.8 us, server 55.8 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      139  openssl       46  rustls      120  blood      156  MB/s | openssl/clever 3.031 rustls/clever 1.161 blood/clever 0.895
+records    1024 B            clever      696  openssl      639  rustls      789  blood      786  MB/s | openssl/clever 1.088 rustls/clever 0.883 blood/clever 0.886
+records   16384 B            clever     1189  openssl     2012  rustls     1236  blood     1371  MB/s | openssl/clever 0.591 rustls/clever 0.962 blood/clever 0.867
+records   65536 B            clever     1186  openssl     2022  rustls     1236  blood     1346  MB/s | openssl/clever 0.587 rustls/clever 0.960 blood/clever 0.881
+records 1048576 B            clever     1184  openssl     1995  rustls     1210  blood     1296  MB/s | openssl/clever 0.594 rustls/clever 0.978 blood/clever 0.913
+records    1024 B (direct)   clever      702  openssl      626  rustls      794  blood      786  MB/s | openssl/clever 1.120 rustls/clever 0.882 blood/clever 0.893
+records   16384 B (direct)   clever     1198  openssl     2015  rustls     1246  blood     1369  MB/s | openssl/clever 0.594 rustls/clever 0.962 blood/clever 0.875
+records   65536 B (direct)   clever     1205  openssl     2017  rustls     1236  blood     1344  MB/s | openssl/clever 0.597 rustls/clever 0.975 blood/clever 0.896
+## pass 3 new aes load average: 3.32, 3.74, 4.12
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever    156.3  openssl    323.2  rustls    121.3  blood    137.6  us | openssl/clever 2.068 rustls/clever 0.776 blood/clever 0.880  (clever, timed apart: client 102.6 us, server 55.5 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      269  openssl      132  rustls      202  blood      355  MB/s | openssl/clever 2.043 rustls/clever 1.333 blood/clever 0.757
+records    1024 B            clever     1631  openssl     1410  rustls     2068  blood     1898  MB/s | openssl/clever 1.157 rustls/clever 0.789 blood/clever 0.859
+records   16384 B            clever     2526  openssl     6714  rustls     6782  blood     2542  MB/s | openssl/clever 0.376 rustls/clever 0.372 blood/clever 0.995
+records   65536 B            clever     2501  openssl     6883  rustls     6692  blood     2448  MB/s | openssl/clever 0.363 rustls/clever 0.374 blood/clever 1.021
+records 1048576 B            clever     2487  openssl     6602  rustls     6034  blood     2299  MB/s | openssl/clever 0.377 rustls/clever 0.412 blood/clever 1.082
+records    1024 B (direct)   clever     1669  openssl     1412  rustls     2080  blood     1887  MB/s | openssl/clever 1.184 rustls/clever 0.806 blood/clever 0.883
+records   16384 B (direct)   clever     2568  openssl     6593  rustls     6839  blood     2543  MB/s | openssl/clever 0.390 rustls/clever 0.375 blood/clever 1.009
+records   65536 B (direct)   clever     2584  openssl     6965  rustls     6663  blood     2444  MB/s | openssl/clever 0.370 rustls/clever 0.388 blood/clever 1.057
+## pass 3 new chacha load average: 3.27, 3.72, 4.11
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever    156.6  openssl    328.4  rustls    122.2  blood    136.0  us | openssl/clever 2.097 rustls/clever 0.780 blood/clever 0.869  (clever, timed apart: client 102.9 us, server 55.5 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      139  openssl       46  rustls      121  blood      156  MB/s | openssl/clever 3.009 rustls/clever 1.146 blood/clever 0.893
+records    1024 B            clever      710  openssl      636  rustls      808  blood      786  MB/s | openssl/clever 1.115 rustls/clever 0.880 blood/clever 0.903
+records   16384 B            clever     1192  openssl     2009  rustls     1241  blood     1370  MB/s | openssl/clever 0.593 rustls/clever 0.960 blood/clever 0.870
+records   65536 B            clever     1189  openssl     2030  rustls     1233  blood     1345  MB/s | openssl/clever 0.586 rustls/clever 0.964 blood/clever 0.884
+records 1048576 B            clever     1185  openssl     1995  rustls     1208  blood     1295  MB/s | openssl/clever 0.594 rustls/clever 0.981 blood/clever 0.915
+records    1024 B (direct)   clever      723  openssl      636  rustls      807  blood      789  MB/s | openssl/clever 1.136 rustls/clever 0.895 blood/clever 0.917
+records   16384 B (direct)   clever     1201  openssl     2009  rustls     1244  blood     1368  MB/s | openssl/clever 0.598 rustls/clever 0.966 blood/clever 0.879
+records   65536 B (direct)   clever     1210  openssl     2022  rustls     1237  blood     1345  MB/s | openssl/clever 0.599 rustls/clever 0.978 blood/clever 0.899
+## pass 3 r5 aes load average: 3.21, 3.68, 4.09
+# suite TLS_AES_128_GCM_SHA256
+handshake X25519            clever    156.1  openssl    322.4  rustls    121.7  blood    137.6  us | openssl/clever 2.065 rustls/clever 0.780 blood/clever 0.882  (clever, timed apart: client 102.3 us, server 55.6 us)
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      678  openssl      128  rustls      203  blood      353  MB/s | openssl/clever 5.295 rustls/clever 3.335 blood/clever 1.919
+records    1024 B            clever     2174  openssl     1364  rustls     1975  blood     1846  MB/s | openssl/clever 1.591 rustls/clever 1.083 blood/clever 1.173
+records   16384 B            clever     1758  openssl     4050  rustls     4079  blood     1716  MB/s | openssl/clever 0.432 rustls/clever 0.427 blood/clever 1.035
+records   65536 B            clever     2717  openssl     6953  rustls     6652  blood     2450  MB/s | openssl/clever 0.391 rustls/clever 0.408 blood/clever 1.110
+records 1048576 B            clever     2713  openssl     6660  rustls     6104  blood     2306  MB/s | openssl/clever 0.407 rustls/clever 0.444 blood/clever 1.176
+records    1024 B (direct)   clever     2278  openssl     1412  rustls     2043  blood     1897  MB/s | openssl/clever 1.615 rustls/clever 1.113 blood/clever 1.199
+records   16384 B (direct)   clever     2810  openssl     6598  rustls     6785  blood     2543  MB/s | openssl/clever 0.426 rustls/clever 0.414 blood/clever 1.104
+records   65536 B (direct)   clever     2815  openssl     6926  rustls     6698  blood     2446  MB/s | openssl/clever 0.406 rustls/clever 0.419 blood/clever 1.151
+## pass 3 r5 chacha load average: 3.16, 3.65, 4.07
+# suite TLS_CHACHA20_POLY1305_SHA256
+handshake X25519            clever    156.1  openssl    328.8  rustls    121.6  blood    136.6  us | openssl/clever 2.109 rustls/clever 0.780 blood/clever 0.877  (clever, timed apart: client 102.4 us, server 55.7 us)
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      175  openssl       46  rustls      115  blood      155  MB/s | openssl/clever 3.805 rustls/clever 1.521 blood/clever 1.126
+records    1024 B            clever      649  openssl      493  rustls      617  blood      647  MB/s | openssl/clever 1.321 rustls/clever 1.046 blood/clever 1.007
+records   16384 B            clever     1063  openssl     1834  rustls     1139  blood     1242  MB/s | openssl/clever 0.584 rustls/clever 0.923 blood/clever 0.840
+records   65536 B            clever     1183  openssl     1930  rustls     1188  blood     1275  MB/s | openssl/clever 0.589 rustls/clever 0.960 blood/clever 0.915
+records 1048576 B            clever     1371  openssl     1984  rustls     1208  blood     1286  MB/s | openssl/clever 0.689 rustls/clever 1.132 blood/clever 1.064
+records    1024 B (direct)   clever      917  openssl      635  rustls      800  blood      784  MB/s | openssl/clever 1.451 rustls/clever 1.149 blood/clever 1.169
+records   16384 B (direct)   clever     1455  openssl     1998  rustls     1232  blood     1361  MB/s | openssl/clever 0.727 rustls/clever 1.178 blood/clever 1.069
+records   65536 B (direct)   clever     1475  openssl     2030  rustls     1234  blood     1336  MB/s | openssl/clever 0.727 rustls/clever 1.196 blood/clever 1.104

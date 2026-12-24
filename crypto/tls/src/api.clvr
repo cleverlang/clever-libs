@@ -37,8 +37,10 @@ export fun tls13_keys_size(): U64 = KS_SIZE
 @noabort(strict)
 export fun tls13_entropy_size(): U64 = ENTROPY_LEN
 
+@inline(always)
 private fun sized(st: &Bytes, wk: &Bytes): Bool = st.len >= ST_SIZE && wk.len >= WK_SIZE
 
+@inline(always)
 private fun live(st: &Bytes, wk: &Bytes): Bool = sized(st, wk) && stGet(st, ST_MAGIC) == STATE_MAGIC
 
 // a fresh state: zeros, the role, the entropy in the key store
@@ -153,6 +155,20 @@ export fun tls13_server_new(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secre
   0u64
 }
 
+// Which cipher suites a server accepts: 1 TLS_AES_128_GCM_SHA256, 2
+// TLS_CHACHA20_POLY1305_SHA256, 3 both (as tls13_server_new leaves it). Between
+// tls13_server_new and the first tls13_feed. 0, or an error.
+@noabort(strict)
+export fun tls13_server_suites(st: &mut Bytes, wk: &Bytes, suites: U64): U64 {
+  if (!live(st, wk) || stGet(st, ST_ROLE) != ROLE_SERVER || stGet(st, ST_PHASE) != P_S_WAIT_CH ||
+    hasFlag(st, F_HRR) || stGet(st, ST_IN_LEN) != 0u64) { return TLS13_ERR_STATE }
+  if (suites == 0u64 || suites > 3u64) { return TLS13_ERR_ARG }
+  val f = stGet(st, ST_FLAGS) & ~(F_NO_AES | F_NO_CHACHA)
+  stSet(st, ST_FLAGS, f | (if ((suites & 1u64) == 0u64) { F_NO_AES } else { 0u64 }) |
+    (if ((suites & 2u64) == 0u64) { F_NO_CHACHA } else { 0u64 }))
+  0u64
+}
+
 // Bytes received from the peer: the bytes taken (fewer than given when application data
 // waits to be read, the output needs draining, or the connection is closed or failed:
 // see tls13_status), or an error
@@ -213,7 +229,26 @@ export fun tls13_write(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>
   if (!live(st, wk)) { return TLS13_ERR_STATE }
   if (!hasFlag(st, F_HS_DONE) || hasFlag(st, F_FAILED) || hasFlag(st, F_CLOSED_SENT)) { return TLS13_ERR_STATE }
   if (msg.len > 0u64 && writeLimit(st, wk, ks, true)) { return TLS13_ERR_LIMIT }
-  connWrite(st, wk, ks, msg)
+  connWrite(st, ks, msg)
+}
+
+// The bytes tls13_seal writes for n bytes of application data (n up to 2^48)
+@noabort(strict)
+export fun tls13_sealed_size(n: U64): U64 = if (n > SEAL_MAX) { TLS13_ERR_ARG } else { sealedSize(n) }
+
+// Application data straight into the caller's out as records, without the engine's output
+// buffer or any copy of msg: all of msg, or an error and nothing sealed. The same records,
+// in the same sequence, as tls13_write; send them after everything tls13_output gave (that
+// buffer must be empty: TLS13_ERR_STATE otherwise). out holds tls13_sealed_size(msg_len)
+// bytes or more. The bytes written.
+@noabort(strict)
+export fun tls13_seal(st: &mut Bytes, wk: &Bytes, ks: &Array<Secret<U8>, 3072>, msg: &Bytes, out: &mut Bytes): U64 {
+  if (!live(st, wk)) { return TLS13_ERR_STATE }
+  if (!hasFlag(st, F_HS_DONE) || hasFlag(st, F_FAILED) || hasFlag(st, F_CLOSED_SENT)) { return TLS13_ERR_STATE }
+  if (msg.len > SEAL_MAX || out.len < sealedSize(msg.len)) { return TLS13_ERR_ARG }
+  if (msg.len > 0u64 && stGet(st, ST_WSEQ) >= recordLimit(st) -% 1u64) { return TLS13_ERR_LIMIT }
+  val n = connSeal(st, ks, msg, out)
+  if (n == SEAL_NONE) { TLS13_ERR_STATE } else { n }
 }
 
 // KeyUpdate (request: 1 asks the peer to update its key too): 0, or an error

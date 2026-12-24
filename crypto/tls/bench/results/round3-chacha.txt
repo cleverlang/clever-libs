@@ -1,0 +1,215 @@
+# Round 3: ChaCha20-Poly1305 records. before = 6562e4a's engine (round 2), after = b6c329c's.
+# Ratio: other's time / Clever's; above 1 Clever is faster.
+
+#### Kernels, Zen 5 (x/aead.c: Clever's aeadSeal/aeadOpen against aws-lc's EVP_AEAD, paired; ns per call), before then after
+# before:
+seal 193 421 / open 403; seal 513 624 / open 597; seal 769 764 / open 623; seal 1025 955 / open 809; seal 2049 1180 / open 1049; seal 16385 6497 / open 6618
+# after:
+seal 193 301 / open 307; seal 513 482 / open 505; seal 769 556 / open 569; seal 1025 626 / open 639; seal 2049 1092 / open 1059; seal 16385 6487 / open 6567
+# aws-lc: 193 228/237; 513 333/372; 769 439/543; 1025 529/559; 2049 903/936; 16385 6102/6137
+
+#### Kernels, M5 Max (load average 88 to 106), two passes each, old then new
+== old
+seal             65 B  clever    185 MB/s  aws-lc    223 MB/s  aws-lc/clever 0.829
+open             65 B  clever    217 MB/s  aws-lc    246 MB/s  aws-lc/clever 0.872
+seal            193 B  clever    328 MB/s  aws-lc    617 MB/s  aws-lc/clever 0.541
+open            193 B  clever    338 MB/s  aws-lc    383 MB/s  aws-lc/clever 0.798
+seal            513 B  clever    507 MB/s  aws-lc    823 MB/s  aws-lc/clever 0.616
+open            513 B  clever    525 MB/s  aws-lc    682 MB/s  aws-lc/clever 0.768
+seal            769 B  clever    617 MB/s  aws-lc    897 MB/s  aws-lc/clever 0.670
+open            769 B  clever    698 MB/s  aws-lc    810 MB/s  aws-lc/clever 0.863
+seal           1025 B  clever    729 MB/s  aws-lc   1114 MB/s  aws-lc/clever 0.654
+open           1025 B  clever    718 MB/s  aws-lc    877 MB/s  aws-lc/clever 0.818
+seal           2049 B  clever   1004 MB/s  aws-lc   1294 MB/s  aws-lc/clever 0.776
+open           2049 B  clever   1081 MB/s  aws-lc   1189 MB/s  aws-lc/clever 0.904
+seal           4097 B  clever   1112 MB/s  aws-lc   1118 MB/s  aws-lc/clever 0.988
+open           4097 B  clever   1168 MB/s  aws-lc   1122 MB/s  aws-lc/clever 0.923
+seal          16385 B  clever   1266 MB/s  aws-lc   1403 MB/s  aws-lc/clever 0.895
+open          16385 B  clever   1163 MB/s  aws-lc   1286 MB/s  aws-lc/clever 0.904
+== new2
+seal             65 B  clever    175 MB/s  aws-lc    205 MB/s  aws-lc/clever 0.851
+open             65 B  clever    185 MB/s  aws-lc    214 MB/s  aws-lc/clever 0.876
+seal            193 B  clever    377 MB/s  aws-lc    547 MB/s  aws-lc/clever 0.656
+open            193 B  clever    353 MB/s  aws-lc    383 MB/s  aws-lc/clever 0.893
+seal            513 B  clever    592 MB/s  aws-lc    929 MB/s  aws-lc/clever 0.637
+open            513 B  clever    554 MB/s  aws-lc    713 MB/s  aws-lc/clever 0.729
+seal            769 B  clever    735 MB/s  aws-lc    938 MB/s  aws-lc/clever 0.758
+open            769 B  clever    780 MB/s  aws-lc    893 MB/s  aws-lc/clever 0.870
+seal           1025 B  clever    957 MB/s  aws-lc   1063 MB/s  aws-lc/clever 0.858
+open           1025 B  clever    841 MB/s  aws-lc    878 MB/s  aws-lc/clever 0.958
+seal           2049 B  clever    986 MB/s  aws-lc   1143 MB/s  aws-lc/clever 0.814
+open           2049 B  clever    958 MB/s  aws-lc   1069 MB/s  aws-lc/clever 0.894
+seal           4097 B  clever   1178 MB/s  aws-lc   1090 MB/s  aws-lc/clever 1.092
+open           4097 B  clever   1152 MB/s  aws-lc   1352 MB/s  aws-lc/clever 0.852
+seal          16385 B  clever   1267 MB/s  aws-lc   1444 MB/s  aws-lc/clever 0.867
+open          16385 B  clever   1284 MB/s  aws-lc   1436 MB/s  aws-lc/clever 0.893
+== old
+seal             65 B  clever    205 MB/s  aws-lc    248 MB/s  aws-lc/clever 0.831
+open             65 B  clever    213 MB/s  aws-lc    243 MB/s  aws-lc/clever 0.879
+seal            193 B  clever    320 MB/s  aws-lc    545 MB/s  aws-lc/clever 0.565
+open            193 B  clever    313 MB/s  aws-lc    401 MB/s  aws-lc/clever 0.785
+seal            513 B  clever    571 MB/s  aws-lc    957 MB/s  aws-lc/clever 0.596
+open            513 B  clever    593 MB/s  aws-lc    788 MB/s  aws-lc/clever 0.751
+seal            769 B  clever    695 MB/s  aws-lc   1057 MB/s  aws-lc/clever 0.657
+open            769 B  clever    775 MB/s  aws-lc    896 MB/s  aws-lc/clever 0.861
+seal           1025 B  clever    653 MB/s  aws-lc    996 MB/s  aws-lc/clever 0.655
+open           1025 B  clever    801 MB/s  aws-lc    980 MB/s  aws-lc/clever 0.816
+seal           2049 B  clever   1005 MB/s  aws-lc   1295 MB/s  aws-lc/clever 0.776
+open           2049 B  clever   1054 MB/s  aws-lc   1105 MB/s  aws-lc/clever 0.910
+seal           4097 B  clever   1108 MB/s  aws-lc   1155 MB/s  aws-lc/clever 0.922
+open           4097 B  clever   1142 MB/s  aws-lc   1206 MB/s  aws-lc/clever 0.880
+seal          16385 B  clever   1161 MB/s  aws-lc   1199 MB/s  aws-lc/clever 0.990
+open          16385 B  clever   1163 MB/s  aws-lc   1225 MB/s  aws-lc/clever 0.984
+== new2
+seal             65 B  clever    186 MB/s  aws-lc    225 MB/s  aws-lc/clever 0.824
+open             65 B  clever    195 MB/s  aws-lc    226 MB/s  aws-lc/clever 0.863
+seal            193 B  clever    367 MB/s  aws-lc    569 MB/s  aws-lc/clever 0.645
+open            193 B  clever    394 MB/s  aws-lc    444 MB/s  aws-lc/clever 0.887
+seal            513 B  clever    592 MB/s  aws-lc    957 MB/s  aws-lc/clever 0.619
+open            513 B  clever    579 MB/s  aws-lc    774 MB/s  aws-lc/clever 0.736
+seal            769 B  clever    818 MB/s  aws-lc    893 MB/s  aws-lc/clever 0.931
+open            769 B  clever    699 MB/s  aws-lc    803 MB/s  aws-lc/clever 0.868
+seal           1025 B  clever    857 MB/s  aws-lc    931 MB/s  aws-lc/clever 0.917
+open           1025 B  clever    842 MB/s  aws-lc    877 MB/s  aws-lc/clever 0.961
+seal           2049 B  clever    922 MB/s  aws-lc   1147 MB/s  aws-lc/clever 0.803
+open           2049 B  clever    958 MB/s  aws-lc   1046 MB/s  aws-lc/clever 0.906
+seal           4097 B  clever   1067 MB/s  aws-lc   1155 MB/s  aws-lc/clever 0.810
+open           4097 B  clever   1342 MB/s  aws-lc   1120 MB/s  aws-lc/clever 1.206
+seal          16385 B  clever   1266 MB/s  aws-lc   1314 MB/s  aws-lc/clever 0.890
+open          16385 B  clever   1149 MB/s  aws-lc   1298 MB/s  aws-lc/clever 0.890
+load averages: 105.65 102.96 88.12
+
+#### Records, Zen 5 under a host lock: 9 rounds x 100 ms; zn = before, z3 = after
+load average: 3.42, 4.58, 4.48
+== zn chacha
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      139  openssl       45  rustls      120  blood      156  MB/s | openssl/clever 3.061 rustls/clever 1.160 blood/clever 0.891
+records    1024 B            clever      546  openssl      628  rustls      801  blood      784  MB/s | openssl/clever 0.869 rustls/clever 0.682 blood/clever 0.697
+records   16384 B            clever     1181  openssl     2002  rustls     1242  blood     1363  MB/s | openssl/clever 0.589 rustls/clever 0.952 blood/clever 0.868
+records   65536 B            clever     1181  openssl     2026  rustls     1235  blood     1338  MB/s | openssl/clever 0.583 rustls/clever 0.956 blood/clever 0.882
+records 1048576 B            clever     1178  openssl     1994  rustls     1205  blood     1289  MB/s | openssl/clever 0.591 rustls/clever 0.978 blood/clever 0.914
+records    1024 B (direct)   clever      552  openssl      638  rustls      802  blood      785  MB/s | openssl/clever 0.867 rustls/clever 0.689 blood/clever 0.704
+records   16384 B (direct)   clever     1190  openssl     1998  rustls     1238  blood     1360  MB/s | openssl/clever 0.596 rustls/clever 0.963 blood/clever 0.875
+records   65536 B (direct)   clever     1196  openssl     2016  rustls     1232  blood     1331  MB/s | openssl/clever 0.593 rustls/clever 0.971 blood/clever 0.898
+== z3 chacha
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever      138  openssl       46  rustls      121  blood      155  MB/s | openssl/clever 3.003 rustls/clever 1.140 blood/clever 0.888
+records    1024 B            clever      692  openssl      632  rustls      802  blood      784  MB/s | openssl/clever 1.094 rustls/clever 0.863 blood/clever 0.882
+records   16384 B            clever     1181  openssl     1998  rustls     1237  blood     1361  MB/s | openssl/clever 0.591 rustls/clever 0.956 blood/clever 0.868
+records   65536 B            clever     1179  openssl     2017  rustls     1229  blood     1336  MB/s | openssl/clever 0.584 rustls/clever 0.960 blood/clever 0.883
+records 1048576 B            clever     1176  openssl     1990  rustls     1209  blood     1286  MB/s | openssl/clever 0.591 rustls/clever 0.972 blood/clever 0.914
+records    1024 B (direct)   clever      699  openssl      635  rustls      803  blood      784  MB/s | openssl/clever 1.100 rustls/clever 0.871 blood/clever 0.891
+records   16384 B (direct)   clever     1194  openssl     1996  rustls     1237  blood     1361  MB/s | openssl/clever 0.598 rustls/clever 0.965 blood/clever 0.877
+records   65536 B (direct)   clever     1201  openssl     2022  rustls     1231  blood     1338  MB/s | openssl/clever 0.595 rustls/clever 0.977 blood/clever 0.898
+== zn aes
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      277  openssl      130  rustls      221  blood      352  MB/s | openssl/clever 2.130 rustls/clever 1.255 blood/clever 0.787
+records    1024 B            clever     1631  openssl     1400  rustls     2073  blood     1896  MB/s | openssl/clever 1.164 rustls/clever 0.785 blood/clever 0.860
+records   16384 B            clever     2504  openssl     6627  rustls     6780  blood     2534  MB/s | openssl/clever 0.378 rustls/clever 0.369 blood/clever 0.989
+records   65536 B            clever     2484  openssl     6851  rustls     6685  blood     2444  MB/s | openssl/clever 0.362 rustls/clever 0.372 blood/clever 1.016
+records 1048576 B            clever     2468  openssl     6634  rustls     6130  blood     2281  MB/s | openssl/clever 0.373 rustls/clever 0.402 blood/clever 1.082
+records    1024 B (direct)   clever     1675  openssl     1400  rustls     2074  blood     1887  MB/s | openssl/clever 1.197 rustls/clever 0.808 blood/clever 0.887
+records   16384 B (direct)   clever     2544  openssl     6589  rustls     6856  blood     2530  MB/s | openssl/clever 0.386 rustls/clever 0.371 blood/clever 1.006
+records   65536 B (direct)   clever     2557  openssl     6874  rustls     6688  blood     2441  MB/s | openssl/clever 0.371 rustls/clever 0.382 blood/clever 1.046
+== z3 aes
+# suite TLS_AES_128_GCM_SHA256
+records      64 B            clever      276  openssl      130  rustls      222  blood      355  MB/s | openssl/clever 2.126 rustls/clever 1.242 blood/clever 0.778
+records    1024 B            clever     1635  openssl     1396  rustls     1881  blood     1896  MB/s | openssl/clever 1.167 rustls/clever 0.868 blood/clever 0.862
+records   16384 B            clever     2513  openssl     6560  rustls     6392  blood     2540  MB/s | openssl/clever 0.382 rustls/clever 0.393 blood/clever 0.989
+records   65536 B            clever     2493  openssl     6819  rustls     6489  blood     2439  MB/s | openssl/clever 0.365 rustls/clever 0.385 blood/clever 1.023
+records 1048576 B            clever     2487  openssl     6595  rustls     6160  blood     2291  MB/s | openssl/clever 0.377 rustls/clever 0.404 blood/clever 1.087
+records    1024 B (direct)   clever     1684  openssl     1401  rustls     1880  blood     1889  MB/s | openssl/clever 1.201 rustls/clever 0.896 blood/clever 0.891
+records   16384 B (direct)   clever     2565  openssl     6584  rustls     6399  blood     2535  MB/s | openssl/clever 0.390 rustls/clever 0.401 blood/clever 1.012
+records   65536 B (direct)   clever     2577  openssl     6860  rustls     6524  blood     2450  MB/s | openssl/clever 0.376 rustls/clever 0.395 blood/clever 1.053
+load average: 2.63, 3.87, 4.22
+
+#### Records, M5 Max with a quiet-host script, load average 87 to 99: 9 rounds x 60 ms; new = before (round 2), r3 = after
+load averages: 87.02 97.42 93.13
+== new chacha pass 1
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever       89  openssl       47  rustls       92  blood      103  MB/s | openssl/clever 1.927 rustls/clever 0.956 blood/clever 0.858
+records    1024 B            clever      347  openssl      374  rustls      417  blood      427  MB/s | openssl/clever 0.917 rustls/clever 0.833 blood/clever 0.821
+records   16384 B            clever      578  openssl      597  rustls      551  blood      618  MB/s | openssl/clever 0.958 rustls/clever 1.033 blood/clever 0.910
+records   65536 B            clever      580  openssl      637  rustls      608  blood      656  MB/s | openssl/clever 0.921 rustls/clever 0.963 blood/clever 0.924
+records 1048576 B            clever      578  openssl      627  rustls      580  blood      584  MB/s | openssl/clever 0.926 rustls/clever 0.979 blood/clever 0.994
+records    1024 B (direct)   clever      360  openssl      393  rustls      442  blood      433  MB/s | openssl/clever 0.910 rustls/clever 0.814 blood/clever 0.831
+records   16384 B (direct)   clever      592  openssl      583  rustls      552  blood      609  MB/s | openssl/clever 1.000 rustls/clever 1.083 blood/clever 0.946
+records   65536 B (direct)   clever      568  openssl      606  rustls      578  blood      593  MB/s | openssl/clever 0.982 rustls/clever 1.031 blood/clever 0.975
+== r3 chacha pass 1
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever       83  openssl       43  rustls       83  blood       91  MB/s | openssl/clever 1.996 rustls/clever 1.012 blood/clever 0.931
+records    1024 B            clever      404  openssl      349  rustls      380  blood      393  MB/s | openssl/clever 1.147 rustls/clever 1.107 blood/clever 1.006
+records   16384 B            clever      583  openssl      600  rustls      551  blood      631  MB/s | openssl/clever 0.951 rustls/clever 1.076 blood/clever 0.908
+records   65536 B            clever      576  openssl      587  rustls      556  blood      592  MB/s | openssl/clever 0.981 rustls/clever 1.027 blood/clever 0.936
+records 1048576 B            clever      581  openssl      629  rustls      585  blood      579  MB/s | openssl/clever 0.926 rustls/clever 0.992 blood/clever 0.994
+records    1024 B (direct)   clever      429  openssl      367  rustls      391  blood      430  MB/s | openssl/clever 1.163 rustls/clever 1.079 blood/clever 1.001
+records   16384 B (direct)   clever      635  openssl      641  rustls      617  blood      675  MB/s | openssl/clever 0.991 rustls/clever 1.040 blood/clever 0.925
+records   65536 B (direct)   clever      653  openssl      662  rustls      633  blood      658  MB/s | openssl/clever 0.985 rustls/clever 1.033 blood/clever 0.957
+== new chacha pass 2
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever       88  openssl       47  rustls       93  blood      104  MB/s | openssl/clever 1.875 rustls/clever 0.912 blood/clever 0.838
+records    1024 B            clever      353  openssl      391  rustls      422  blood      436  MB/s | openssl/clever 0.902 rustls/clever 0.824 blood/clever 0.813
+records   16384 B            clever      625  openssl      643  rustls      607  blood      675  MB/s | openssl/clever 0.953 rustls/clever 1.029 blood/clever 0.927
+records   65536 B            clever      623  openssl      636  rustls      598  blood      646  MB/s | openssl/clever 0.974 rustls/clever 1.036 blood/clever 0.959
+records 1048576 B            clever      557  openssl      611  rustls      586  blood      603  MB/s | openssl/clever 0.927 rustls/clever 1.001 blood/clever 0.990
+records    1024 B (direct)   clever      359  openssl      393  rustls      442  blood      440  MB/s | openssl/clever 0.927 rustls/clever 0.817 blood/clever 0.816
+records   16384 B (direct)   clever      634  openssl      627  rustls      591  blood      662  MB/s | openssl/clever 1.022 rustls/clever 1.096 blood/clever 0.953
+records   65536 B (direct)   clever      672  openssl      653  rustls      622  blood      662  MB/s | openssl/clever 1.013 rustls/clever 1.074 blood/clever 0.987
+== r3 chacha pass 2
+# suite TLS_CHACHA20_POLY1305_SHA256
+records      64 B            clever       85  openssl       46  rustls       92  blood      101  MB/s | openssl/clever 1.846 rustls/clever 0.901 blood/clever 0.842
+records    1024 B            clever      435  openssl      399  rustls      422  blood      434  MB/s | openssl/clever 1.109 rustls/clever 1.044 blood/clever 1.013
+records   16384 B            clever      605  openssl      626  rustls      573  blood      624  MB/s | openssl/clever 0.964 rustls/clever 1.057 blood/clever 0.959
+records   65536 B            clever      625  openssl      638  rustls      602  blood      643  MB/s | openssl/clever 1.003 rustls/clever 1.060 blood/clever 0.980
+records 1048576 B            clever      641  openssl      661  rustls      641  blood      617  MB/s | openssl/clever 0.985 rustls/clever 1.007 blood/clever 1.039
+records    1024 B (direct)   clever      440  openssl      378  rustls      414  blood      430  MB/s | openssl/clever 1.167 rustls/clever 1.083 blood/clever 1.026
+records   16384 B (direct)   clever      681  openssl      647  rustls      605  blood      699  MB/s | openssl/clever 1.039 rustls/clever 1.091 blood/clever 0.980
+records   65536 B (direct)   clever      671  openssl      672  rustls      632  blood      680  MB/s | openssl/clever 0.979 rustls/clever 1.089 blood/clever 1.000
+load averages: 99.16 95.13 92.66
+
+#### Interop on Zen 5 (OpenSSL 4.1.1, rustls_peer rebuilt there), engine b6c329c
+PASS clever client -> openssl s_server, X25519MLKEM768, Ed25519 cert
+PASS clever client -> openssl s_server, X25519, KeyUpdate
+PASS clever client -> openssl s_server, Ed25519 cert by a P-256 CA
+PASS clever client -> openssl s_server, X25519, AES-128-GCM
+PASS clever client -> openssl s_server, X25519MLKEM768, AES-128-GCM, KeyUpdate
+PASS openssl s_client -> clever server, X25519MLKEM768
+PASS openssl s_client -> clever server --key-update (server's KeyUpdate), X25519MLKEM768
+PASS openssl s_client (ChaCha20-Poly1305 only), X25519 -> clever server
+PASS openssl s_client (ChaCha20-Poly1305 only, X25519 share) -> clever server: HelloRetryRequest
+PASS openssl s_client (AES-128-GCM first, X25519 share) -> clever server without AES instructions: HelloRetryRequest
+PASS clever client -> rustls server, X25519
+PASS clever client (X25519 share) -> rustls server X25519MLKEM768: HelloRetryRequest
+PASS rustls client -> clever server, X25519MLKEM768
+PASS rustls client (KeyUpdate) -> clever server --key-update, X25519
+== interop: 14 passed, 0 failed, of 42
+PASS clever client -> openssl s_server, X25519, Ed25519 cert
+PASS clever client -> openssl s_server, X25519MLKEM768, P-256 cert (ecdsa_secp256r1_sha256)
+PASS clever client (X25519 share) -> openssl s_server X25519MLKEM768: HelloRetryRequest
+PASS clever client -> openssl s_server, X25519, AES-128-GCM, KeyUpdate
+PASS clever client refuses an unknown CA (unknown_ca)
+PASS openssl s_client -> clever server, X25519
+PASS openssl s_client (X25519 share) -> clever server X25519MLKEM768 only: HelloRetryRequest
+PASS openssl s_client (AES-128-GCM only) {keyup:req}, X25519 -> clever server
+PASS openssl s_client (AES-128-GCM first) -> clever server without AES instructions
+PASS openssl s_client (AES-256-GCM only) -> clever server: refused with handshake_failure
+PASS clever client -> rustls server, X25519MLKEM768, KeyUpdate
+PASS clever client -> rustls server, X25519MLKEM768, AES-128-GCM, KeyUpdate
+PASS rustls client -> clever server, X25519
+PASS rustls client (KeyUpdate) -> clever server --key-update, X25519MLKEM768, AES-128-GCM
+== interop: 14 passed, 0 failed, of 42
+PASS clever client -> openssl s_server, X25519MLKEM768, KeyUpdate
+PASS clever client -> openssl s_server, X25519, P-256 cert, KeyUpdate
+PASS clever client (X25519MLKEM768 share) -> openssl s_server X25519: HelloRetryRequest
+PASS clever client -> openssl s_server, X25519MLKEM768, AES-128-GCM
+PASS clever client refuses a wrong name (bad_certificate)
+PASS openssl s_client {keyup:req} -> clever server, X25519MLKEM768
+PASS openssl s_client (ChaCha20-Poly1305 only) -> clever server
+PASS openssl s_client (ChaCha20-Poly1305 first) -> clever server
+PASS openssl s_client (AES-128-GCM only) -> clever server without AES instructions
+PASS clever client -> rustls server, X25519MLKEM768
+PASS clever client -> rustls server, X25519, KeyUpdate
+PASS clever client -> rustls server, X25519, AES-128-GCM, KeyUpdate
+PASS rustls client (KeyUpdate) -> clever server, X25519MLKEM768
+PASS rustls client (KeyUpdate) -> clever server --key-update, X25519, AES-128-GCM
+== interop: 14 passed, 0 failed, of 42
