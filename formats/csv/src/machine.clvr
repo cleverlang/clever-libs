@@ -1,0 +1,33 @@
+package csv
+
+// The parser's transition function. `parse`, `validate` and the laws all use this one definition.
+
+internal const QUOTE: U8 = 34u8
+internal const CR: U8 = 13u8
+internal const LF: U8 = 10u8
+
+internal const S_START: U8 = 0u8 // at the first byte of a field
+internal const S_PLAIN: U8 = 1u8 // inside an unquoted field
+internal const S_QUOTED: U8 = 2u8 // inside a quoted field
+internal const S_AFTER: U8 = 3u8 // just after a quote inside a quoted field
+internal const S_FIELD: U8 = 4u8 // the byte was a delimiter: the field ends
+internal const S_RECORD: U8 = 5u8 // the byte was CR or LF: the record ends
+internal const S_BAD_QUOTE: U8 = 6u8 // error: a quote inside an unquoted field
+internal const S_BAD_AFTER: U8 = 7u8 // error: a byte after a closing quote
+
+internal fun okDelim(d: U8): Bool = d != 34u8 && d != 10u8 && d != 13u8 && d < 128u8
+
+internal fun ends(c: U8, d: U8): Bool = c == d || c == 10u8 || c == 13u8
+
+internal fun special(c: U8, d: U8): Bool = c == d || c == 34u8 || c == 10u8 || c == 13u8
+
+internal fun step(s: U8, c: U8, d: U8, l: U8): U8 =
+  if (s == 0u8) { if (c == 34u8) 2u8 else if (c == d) 4u8 else if (c == 10u8 || c == 13u8) 5u8 else 1u8 }
+else if (s == 1u8) { if (c == 34u8) { if (l != 0u8) 1u8 else 6u8 } else if (c == d) 4u8 else if (c == 10u8 || c == 13u8) 5u8 else 1u8 }
+else if (s == 2u8) { if (c == 34u8) 3u8 else 2u8 }
+else if (s == 3u8) { if (c == 34u8) 2u8 else if (c == d) 4u8 else if (c == 10u8 || c == 13u8) 5u8 else if (l != 0u8) 1u8 else 7u8 }
+else s
+
+// Whether byte `c`, read in state `s`, belongs to the field's contents.
+internal fun emits(s: U8, c: U8, d: U8, l: U8): Bool =
+  if (s == 2u8) c != 34u8 else if (s == 3u8 && c == 34u8) true else step(s, c, d, l) == 1u8

@@ -1,0 +1,49 @@
+package example_stream
+
+// Read one record at a time, reusing one `Record`, and add up a column without building a
+// table.
+
+import csv.*
+
+// The value of a field of decimal digits; other bytes are ignored.
+fun number(b: &Bytes): U64 {
+  var n = 0u64
+  for (i in 0u64 until b.len) {
+    if (b[i] >= 48u8 && b[i] <= 57u8) { n = n * 10u64 + (b[i] - 48u8).toU64() }
+  }
+  n
+}
+
+// The sum of column 1, or null if the input is refused.
+fun total(input: &Bytes): U64? {
+  var r = reader(parseConfig())!!
+  var rec = record()
+  var sum = 0u64
+  var more = true
+  var left = input.len + 1u64
+  while (more && left > 0u64) decreases (left) {
+    left = left - 1u64
+    val got = r.next(input, rec)
+    when (got) {
+      is Err -> return null
+      is Ok -> more = got.value
+    }
+    if (more) {
+      val field = rec.get(1u64)
+      when (field) {
+        is Err -> return null
+        is Ok -> sum = sum + number(field.value)
+      }
+    }
+  }
+  Some(sum)
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, _, _, _, _) = io
+  val sum = total(b"apples,3\npears,4\nplums,5\n") ?: return 1u8
+  var line = Buf<U8>()
+  strFmtU64(line, sum)
+  out.println(line)
+  if (sum == 12u64) { 0u8 } else { 1u8 }
+}

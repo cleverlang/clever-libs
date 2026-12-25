@@ -1,0 +1,195 @@
+package csv
+
+// The contents of all fields lie one after the other; the offsets say where each field and
+// each record ends.
+/// A parsed file, owning the decoded contents of its fields.
+data Table(
+  private val bytes: Buf<U8>,
+  private val fieldEnds: Buf<U64>,
+  private val recordEnds: Buf<U64>,
+  private val headerRows: U64
+)
+
+internal fun tableOf(out: Fields, recordEnds: Buf<U64>, headerRows: U64): Table =
+  Table(out.bytes.share(), out.ends.share(), recordEnds, headerRows)
+
+// Whether two tables hold the same fields, records and header (for the laws).
+internal fun sameTable(a: &Table, b: &Table): Bool =
+  a.bytes == b.bytes && a.fieldEnds == b.fieldEnds && a.recordEnds == b.recordEnds &&
+  a.headerRows == b.headerRows
+
+// The first field (an index into `fieldEnds`) of record `r`, the header being record 0.
+private fun firstField(t: &Table, r: U64): U64 =
+  if (r == 0u64) { 0u64 } else { t.recordEnds[r - 1u64] }
+
+private fun fieldStart(t: &Table, k: U64): U64 =
+  if (k == 0u64) { 0u64 } else { t.fieldEnds[k - 1u64] }
+
+// The index of the field at data row `row`, column `col`.
+private fun locate(t: &Table, row: U64, col: U64): Result<U64, CsvError> {
+  if (row >= t.rowCount()) {
+    return Err(CsvError(ErrorKind.RowOutOfRange, 0u64, row, col))
+  }
+  val r = row + t.headerRows
+  val first = firstField(t, r)
+  if (col >= t.recordEnds[r] - first) {
+    return Err(CsvError(ErrorKind.ColumnOutOfRange, 0u64, row, col))
+  }
+  Ok(first + col)
+}
+
+private fun copyField(t: &Table, k: U64): Bytes {
+  val at = fieldStart(t, k)
+  t.bytes.sub(at, t.fieldEnds[k] - at).toBuf()
+}
+
+/// The number of records, not counting the header.
+fun Table.rowCount(&this): U64 = this.recordEnds.len - this.headerRows
+
+/// The number of fields of a row.
+fun Table.columnCount(&this, row: U64): Result<U64, CsvError> {
+  if (row >= this.rowCount()) {
+    return Err(CsvError(ErrorKind.RowOutOfRange, 0u64, row, 0u64))
+  }
+  val r = row + this.headerRows
+  Ok(this.recordEnds[r] - firstField(this, r))
+}
+
+/// A copy of the field.
+fun Table.get(&this, row: U64, col: U64): Result<Bytes, CsvError> {
+  val k = locate(this, row, col)?
+  Ok(copyField(this, k))
+}
+
+/// Whether the field holds exactly the bytes `b`; copies nothing.
+fun Table.fieldEquals(&this, row: U64, col: U64, b: &Bytes): Result<Bool, CsvError> {
+  val k = locate(this, row, col)?
+  val at = fieldStart(this, k)
+  val n = this.fieldEnds[k] - at
+  if (n != b.len) { return Ok(false) }
+  for (i in 0u64 until n) {
+    if (this.bytes[at + i] != b[i]) { return Ok(false) }
+  }
+  Ok(true)
+}
+
+/// Appends the field to `out` and returns the number of bytes appended.
+fun Table.appendField(&this, out: &mut Buf<U8>, row: U64, col: U64): Result<U64, CsvError> {
+  val k = locate(this, row, col)?
+  val at = fieldStart(this, k)
+  val n = this.fieldEnds[k] - at
+  out.append(this.bytes.sub(at, n))
+  Ok(n)
+}
+
+/// Whether the first record was read as a header.
+fun Table.hasHeader(&this): Bool = this.headerRows != 0u64
+
+/// The number of names in the header; 0 when there is none.
+fun Table.headerCount(&this): U64 =
+  if (this.headerRows == 0u64) { 0u64 } else { this.recordEnds[0u64] }
+
+/// A copy of the header name of a column.
+fun Table.header(&this, col: U64): Result<Bytes, CsvError> {
+  if (this.headerRows == 0u64) {
+    return Err(CsvError(ErrorKind.MissingHeader, 0u64, 0u64, 0u64))
+  }
+  if (col >= this.recordEnds[0u64]) {
+    return Err(CsvError(ErrorKind.ColumnOutOfRange, 0u64, 0u64, col))
+  }
+  Ok(copyField(this, col))
+}
+
+/// The column whose header is `name`; null when there is none, or no header.
+fun Table.findColumn(&this, name: &Bytes): U64? {
+  for (k in 0u64 until this.headerCount()) {
+    val at = fieldStart(this, k)
+    val n = this.fieldEnds[k] - at
+    if (n == name.len) {
+      var same = true
+      var i = 0u64
+      while (same && i < n) decreases (n -% i) {
+        same = this.bytes[at + i] == name[i]
+        i = i + 1u64
+      }
+      if (same) { return k }
+    }
+  }
+  null
+}
+
+/// `findColumn`, with `MissingHeader` or `MissingColumn` instead of null.
+fun Table.requireColumn(&this, name: &Bytes): Result<U64, CsvError> {
+  if (this.headerRows == 0u64) {
+    return Err(CsvError(ErrorKind.MissingHeader, 0u64, 0u64, 0u64))
+  }
+  val col = this.findColumn(name) ?: return Err(
+    CsvError(ErrorKind.MissingColumn, 0u64, 0u64, 0u64)
+  )
+  Ok(col)
+}
+
+/// A copy of the field of a row in the column named `name`.
+fun Table.getByName(&this, row: U64, name: &Bytes): Result<Bytes, CsvError> {
+  val col = this.requireColumn(name)?
+  this.get(row, col)
+}
+
+// The size of the whole table written with `c`; every check is made here. It also notes in
+// `quoted`, one bit per field, which fields are written between quotes.
+private fun writtenSize(t: &Table, c: &WriteConfig, quoted: &mut Buf<U64>): Result<U64, CsvError> {
+  checkWriter(c)?
+  var total = 0u64
+  var k = 0u64
+  var width = 0u64
+  var word = 0u64
+  for (r in 0u64 until t.recordEnds.len) {
+    val end = t.recordEnds[r]
+    val count = end - k
+    if (r == 0u64) { width = count }
+    checkWidth(width, count, r)?
+    var size = endingSize(c) + (count - 1u64)
+    var col = 0u64
+    while (k < end) decreases (end -% k) {
+      val at = fieldStart(t, k)
+      val len = t.fieldEnds[k] - at
+      val f = fieldSize(t.bytes.sub(at, len), count == 1u64, c, r, col)?
+      // Only quotes make a field more than its bytes and the formula prefix.
+      if (f > len + (if (prefixed(t.bytes.sub(at, len), c)) { 1u64 } else { 0u64 })) {
+        word = word | (1u64 << (k & 63u64))
+      }
+      if ((k & 63u64) == 63u64) {
+        quoted.push(word)
+        word = 0u64
+      }
+      size = addSize(size, f) ?: return Err(CsvError(ErrorKind.SizeOverflow, 0u64, r, 0u64))
+      col = col + 1u64
+      k = k + 1u64
+    }
+    total = addSize(total, size) ?: return Err(CsvError(ErrorKind.SizeOverflow, 0u64, r, 0u64))
+  }
+  quoted.push(word)
+  Ok(total)
+}
+
+/// The table written with `c`, the header first if there is one.
+fun Table.serialize(&this, c: &WriteConfig): Result<Bytes, CsvError> {
+  var quoted = Buf<U64>.withCapacity(this.fieldEnds.len / 64u64 + 1u64)
+  val total = writtenSize(this, c, quoted)?
+  var out = Buf<U8>.withCapacity(total)
+  var k = 0u64
+  for (r in 0u64 until this.recordEnds.len) {
+    val end = this.recordEnds[r]
+    var first = true
+    while (k < end) decreases (end -% k) {
+      if (!first) { out.push(c.delimiter) }
+      first = false
+      val at = fieldStart(this, k)
+      val isQuoted = (quoted[k / 64u64] >> (k & 63u64)) & 1u64 != 0u64
+      emitAs(out, this.bytes.sub(at, this.fieldEnds[k] - at), isQuoted, c)
+      k = k + 1u64
+    }
+    emitEnding(out, c)
+  }
+  Ok(out)
+}

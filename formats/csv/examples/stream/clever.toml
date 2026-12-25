@@ -1,0 +1,9 @@
+[package]
+name = "example_stream"
+
+[deps]
+csv = { path = "../..", caps = [] }
+
+[[bin]]
+name = "stream"
+entry = "main.clvr"

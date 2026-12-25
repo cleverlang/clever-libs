@@ -1,0 +1,14 @@
+# Laws that `clever prove` does not prove. Each one is tested by `clever test` (of
+# src/spec.clvr, the <Str> ones of src/laws.clvr) and is not to be described as proven. One law per line.
+parse_is_spec
+parse_is_spec_csv
+utf8_offset_agrees
+find_stop_agrees
+find_quote_agrees
+rows_roundtrip
+record_size_matches
+write_matches_append
+validate_agrees
+reader_agrees
+Eq.symmetric<Str>
+Eq.transitive<Str>

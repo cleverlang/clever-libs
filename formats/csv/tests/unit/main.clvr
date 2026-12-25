@@ -1,0 +1,993 @@
+package unit
+
+// Tests of the public API, compiled. Prints one line per failed check and exits 1 if any.
+
+import csv.*
+import std.strings.*
+
+const NO_LIMIT: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+data Tally(val passed: U64, val failed: U64)
+
+fun Tally.check(&mut this, out: &mut Out, name: &Bytes, cond: Bool) {
+  if (cond) {
+    this = this.copy(passed = this.passed + 1u64)
+  } else {
+    this = this.copy(failed = this.failed + 1u64)
+    out.write(b"FAIL ")
+    out.println(name)
+  }
+}
+
+// A table as text: `<a><b>;` for a record of fields a and b; the header ends with `!`.
+fun dump(t: &Table): Bytes {
+  var o = Buf<U8>()
+  if (t.hasHeader()) {
+    for (k in 0u64 until t.headerCount()) {
+      o.push(60u8)
+      when (t.header(k)) {
+        is Ok -> {}
+        is Err -> o.append(b"?")
+      }
+      val h = t.header(k)
+      if (h is Ok) { o.append(h.value) }
+      o.push(62u8)
+    }
+    o.push(33u8)
+  }
+  for (r in 0u64 until t.rowCount()) {
+    val n = t.columnCount(r)
+    if (n is Ok) {
+      for (k in 0u64 until n.value) {
+        o.push(60u8)
+        val f = t.get(r, k)
+        if (f is Ok) { o.append(f.value) }
+        o.push(62u8)
+      }
+    }
+    o.push(59u8)
+  }
+  o
+}
+
+fun Tally.table(
+  &mut this,
+  out: &mut Out,
+  input: &Bytes,
+  c: &ParseConfig,
+  want: &Bytes
+) {
+  val t = parseWith(input, c)
+  when (t) {
+    is Ok -> {
+      val got = dump(t.value)
+      this.check(out, input, got == want)
+      val n = validate(input, c)
+      this.check(out, input, n is Ok)
+      this.check(out, input, readsAs(input, c, want))
+    }
+    is Err -> {
+      this.check(out, input, false)
+      out.println(t.error.message())
+    }
+  }
+}
+
+// The same text made from the records a `Reader` delivers.
+fun readsAs(input: &Bytes, c: &ParseConfig, want: &Bytes): Bool {
+  val made = reader(c.copy())
+  when (made) {
+    is Err -> false
+    is Ok -> drain(made.value, input, c.hasHeader, want)
+  }
+}
+
+fun drain(made: Reader, input: &Bytes, header: Bool, want: &Bytes): Bool {
+  var r = made
+  var rec = record()
+  var o = Buf<U8>()
+  var more = true
+  var first = header
+  var left = input.len + 2u64
+  while (more && left > 0u64) decreases (left) {
+    left = left - 1u64
+    val got = r.next(input, rec)
+    when (got) {
+      is Err -> return false
+      is Ok -> more = got.value
+    }
+    if (more) {
+      for (k in 0u64 until rec.len()) {
+        o.push(60u8)
+        val f = rec.get(k)
+        if (f is Ok) { o.append(f.value) }
+        o.push(62u8)
+      }
+      o.push(if (first) { 33u8 } else { 59u8 })
+      first = false
+    }
+  }
+  o == want
+}
+
+fun isError(e: &CsvError, kind: ErrorKind, offset: U64, row: U64, column: U64): Bool =
+  e.kind == kind && e.offset == offset && e.row == row && e.column == column
+
+// `input` is refused with exactly this error by `parseWith`, `validate` and `Reader`.
+fun Tally.refuses(
+  &mut this,
+  out: &mut Out,
+  input: &Bytes,
+  c: &ParseConfig,
+  kind: ErrorKind,
+  offset: U64,
+  row: U64,
+  column: U64
+) {
+  val t = parseWith(input, c)
+  when (t) {
+    is Ok -> this.check(out, input, false)
+    is Err -> this.check(out, input, isError(t.error, kind, offset, row, column))
+  }
+  val n = validate(input, c)
+  when (n) {
+    is Ok -> this.check(out, input, false)
+    is Err -> this.check(out, input, isError(n.error, kind, offset, row, column))
+  }
+  val made = reader(c.copy())
+  when (made) {
+    is Err -> this.check(out, input, isError(made.error, kind, offset, row, column))
+    is Ok -> {
+      val e = firstError(made.value, input)
+      this.check(out, input, isSome(e, kind, offset, row, column))
+    }
+  }
+}
+
+fun isSome(e: CsvError?, kind: ErrorKind, offset: U64, row: U64, column: U64): Bool {
+  val found = e ?: return false
+  isError(found, kind, offset, row, column)
+}
+
+// The error a `Reader` ends with, checked to be repeated and to leave the record empty.
+fun firstError(made: Reader, input: &Bytes): CsvError? {
+  var r = made
+  var rec = record()
+  var more = true
+  var left = input.len + 2u64
+  while (more && left > 0u64) decreases (left) {
+    left = left - 1u64
+    val got = r.next(input, rec)
+    when (got) {
+      is Err -> {
+        val again = r.next(input, rec)
+        when (again) {
+          is Ok -> return null
+          is Err -> if (again.error != got.error || rec.len() != 0u64) { return null }
+        }
+        return Some(got.error)
+      }
+      is Ok -> more = got.value
+    }
+  }
+  null
+}
+
+fun behavior(t: &mut Tally, out: &mut Out) {
+  val c = parseConfig()
+  t.table(out, b"a,b\nc,d\n", c, b"<a><b>;<c><d>;")
+  t.table(out, b"a,b\r\nc,d\r\n", c, b"<a><b>;<c><d>;")
+  t.table(out, b"a,b\rc,d\r", c, b"<a><b>;<c><d>;")
+  t.table(out, b"a\nb\r\nc\rd", c, b"<a>;<b>;<c>;<d>;")
+  t.table(out, b"a,b", c, b"<a><b>;")
+  t.table(out, b"", c, b"")
+  t.table(out, b"\xEF\xBB\xBF", c, b"")
+  t.table(out, b"\n", c, b"<>;")
+  t.table(out, b"\r\n", c, b"<>;")
+  t.table(out, b"a\n\nb\n", c, b"<a>;<>;<b>;")
+  t.table(out, b"a\n\r\n", c, b"<a>;<>;")
+  val skip = c.copy(skipBlankLines = true)
+  t.table(out, b"\n\na\n\n\r\nb\r\n\r\n", skip, b"<a>;<b>;")
+  t.table(out, b"\n", skip, b"")
+  t.table(out, b"\"\"\n", skip, b"<>;")
+  t.table(out, b"\"\"", c, b"<>;")
+  t.table(out, b"a,", c, b"<a><>;")
+  t.table(out, b",", c, b"<><>;")
+  t.table(out, b",,,\n", c, b"<><><><>;")
+  t.table(out, b"a,,b", c, b"<a><><b>;")
+  t.table(out, b"\"a,b\",c", c, b"<a,b><c>;")
+  t.table(out, b"\"a\r\nb\",\"c\nd\",\"e\rf\"", c, b"<a\r\nb><c\nd><e\rf>;")
+  t.table(out, b"\"say \"\"hi\"\"\",\"\"\"\"", c, b"<say \"hi\"><\">;")
+  t.table(out, b"\"\",\"\"\n", c, b"<><>;")
+  t.table(out, b" a , b \n", c, b"< a >< b >;")
+  t.table(out, b"h\xC3\xA9,\xF0\x9F\x98\x80\n\"\xF0\x9F\x98\x80,\",\xE2\x82\xAC", c,
+    b"<h\xC3\xA9><\xF0\x9F\x98\x80>;<\xF0\x9F\x98\x80,><\xE2\x82\xAC>;")
+  t.table(out, b"\xEF\xBB\xBFa,b", c, b"<a><b>;")
+  t.table(out, b"\xEF\xBB\xBF\"a\"", c, b"<a>;")
+  t.table(out, b"\xEF\xBB\xBFa", c.copy(skipBom = false), b"<\xEF\xBB\xBFa>;")
+  t.table(out, b"a\n\xEF\xBB\xBFb", c, b"<a>;<\xEF\xBB\xBFb>;")
+  t.table(out, b"a\x00b,\xFF", c, b"<a\x00b><\xFF>;")
+  t.table(out, b"a;b,c\n", c.copy(delimiter = 59u8), b"<a><b,c>;")
+  t.table(out, b"a\tb", c.copy(delimiter = 9u8), b"<a><b>;")
+  t.table(out, b"a b", c.copy(delimiter = 32u8), b"<a><b>;")
+  t.table(out, b"a\x00b", c.copy(delimiter = 0u8), b"<a><b>;")
+
+  val lenient = c.copy(lenient = true)
+  t.table(out, b"a\"b,c\"\n", lenient, b"<a\"b><c\">;")
+  t.table(out, b"\"a\"b,c", lenient, b"<ab><c>;")
+  t.table(out, b"\"a\"b\"c\",d", lenient, b"<ab\"c\"><d>;")
+  t.table(out, b"\"a\" ,b", lenient, b"<a ><b>;")
+  t.table(out, b"a \"b\",c", lenient, b"<a \"b\"><c>;")
+
+  t.table(out, b"a,b\n1,2\n3\n4,5,6", c.copy(flexible = true), b"<a><b>;<1><2>;<3>;<4><5><6>;")
+  val headed = c.copy(hasHeader = true)
+  t.table(out, b"name,age\nada,36\n", headed, b"<name><age>!<ada><36>;")
+  t.table(out, b"name,age", headed, b"<name><age>!")
+  t.table(out, b"", headed, b"")
+  t.table(out, b"a,A\n1,2", headed, b"<a><A>!<1><2>;")
+  t.table(out, b"caf\xC3\xA9", c.copy(requireUtf8 = true), b"<caf\xC3\xA9>;")
+}
+
+fun errors(t: &mut Tally, out: &mut Out) {
+  val c = parseConfig()
+  t.refuses(out, b"a,\"bc", c, ErrorKind.UnterminatedQuote, 2u64, 0u64, 1u64)
+  t.refuses(
+    out,
+    b"a\nb,\"c\"\"\n",
+    c.copy(flexible = true),
+    ErrorKind.UnterminatedQuote,
+    4u64,
+    1u64,
+    1u64
+  )
+  t.refuses(out, b"\"", c.copy(lenient = true), ErrorKind.UnterminatedQuote, 0u64, 0u64, 0u64)
+  t.refuses(out, b"\xEF\xBB\xBF\"x", c, ErrorKind.UnterminatedQuote, 3u64, 0u64, 0u64)
+  t.refuses(out, b"a,b\"c", c, ErrorKind.UnexpectedQuote, 3u64, 0u64, 1u64)
+  t.refuses(out, b"a\r\nbc\"", c, ErrorKind.UnexpectedQuote, 5u64, 1u64, 0u64)
+  t.refuses(out, b"\"a\"b", c, ErrorKind.InvalidAfterQuote, 3u64, 0u64, 0u64)
+  t.refuses(out, b"x,\"a\" ,b", c, ErrorKind.InvalidAfterQuote, 5u64, 0u64, 1u64)
+  t.refuses(out, b"a,b\nc\n", c, ErrorKind.InconsistentWidth, 4u64, 1u64, 1u64)
+  t.refuses(out, b"a\nb,c,d\n", c, ErrorKind.InconsistentWidth, 2u64, 1u64, 1u64)
+  t.refuses(out, b"a,b\n\n", c, ErrorKind.InconsistentWidth, 4u64, 1u64, 1u64)
+  val headed = c.copy(hasHeader = true)
+  t.refuses(out, b"a,b,a\n", headed, ErrorKind.DuplicateHeader, 4u64, 0u64, 2u64)
+  t.refuses(out, b"\xEF\xBB\xBFk,\"k\"", headed, ErrorKind.DuplicateHeader, 5u64, 0u64, 1u64)
+  t.refuses(
+    out,
+    b"\n\n,\n",
+    headed.copy(skipBlankLines = true),
+    ErrorKind.DuplicateHeader,
+    3u64,
+    0u64,
+    1u64
+  )
+  t.refuses(out, b"\"x\ny\",b,\"x\ny\"", headed, ErrorKind.DuplicateHeader, 8u64, 0u64, 2u64)
+  val utf = c.copy(requireUtf8 = true)
+  t.refuses(out, b"a,\xFF", utf, ErrorKind.InvalidUtf8, 2u64, 0u64, 0u64)
+  t.refuses(out, b"\xEF\xBB\xBFab\xC3", utf, ErrorKind.InvalidUtf8, 5u64, 0u64, 0u64)
+  t.refuses(out, b"\"\n\xC0\x80", utf, ErrorKind.InvalidUtf8, 2u64, 0u64, 0u64)
+}
+
+// Every limit at exactly n and at n + 1.
+fun limits(t: &mut Tally, out: &mut Out) {
+  val c = parseConfig()
+  val field = c.copy(maxFieldBytes = 3u64)
+  t.table(out, b"abc,\"de\"\"\"", field, b"<abc><de\">;")
+  t.refuses(out, b"ab,abcd", field, ErrorKind.FieldTooLong, 6u64, 0u64, 1u64)
+  t.refuses(out, b"\"abcd\"", field, ErrorKind.FieldTooLong, 4u64, 0u64, 0u64)
+  t.refuses(out, b"\"abc\"\"\"", field, ErrorKind.FieldTooLong, 5u64, 0u64, 0u64)
+  t.refuses(out, b"x\nabcdefgh", field, ErrorKind.FieldTooLong, 5u64, 1u64, 0u64)
+  t.refuses(out, b"\"abc\"d", field.copy(lenient = true), ErrorKind.FieldTooLong, 5u64, 0u64, 0u64)
+  val none = c.copy(maxFieldBytes = 0u64)
+  t.table(out, b",\"\"", none, b"<><>;")
+  t.refuses(out, b",a", none, ErrorKind.FieldTooLong, 1u64, 0u64, 1u64)
+
+  val cols = c.copy(maxColumns = 3u64)
+  t.table(out, b"a,b,c\n", cols, b"<a><b><c>;")
+  t.refuses(out, b"a,b,c,d", cols, ErrorKind.TooManyColumns, 5u64, 0u64, 3u64)
+  t.refuses(
+    out,
+    b"a\nb,c,d,e",
+    cols.copy(flexible = true),
+    ErrorKind.TooManyColumns,
+    7u64,
+    1u64,
+    3u64
+  )
+  t.table(out, b"", c.copy(maxColumns = 0u64), b"")
+  t.refuses(out, b"a", c.copy(maxColumns = 0u64), ErrorKind.TooManyColumns, 0u64, 0u64, 0u64)
+
+  val recs = c.copy(maxRecords = 2u64)
+  t.table(out, b"a\nb\n", recs, b"<a>;<b>;")
+  t.refuses(out, b"a\nb\nc", recs, ErrorKind.TooManyRecords, 4u64, 2u64, 0u64)
+  t.refuses(out, b"a\nb\n\n", recs, ErrorKind.TooManyRecords, 4u64, 2u64, 0u64)
+  t.table(out, b"a\nb\n\n\n", recs.copy(skipBlankLines = true), b"<a>;<b>;")
+  t.refuses(
+    out,
+    b"h\na\nb",
+    recs.copy(hasHeader = true),
+    ErrorKind.TooManyRecords,
+    4u64,
+    2u64,
+    0u64
+  )
+  t.table(out, b"", c.copy(maxRecords = 0u64), b"")
+  t.refuses(out, b"a", c.copy(maxRecords = 0u64), ErrorKind.TooManyRecords, 0u64, 0u64, 0u64)
+}
+
+fun delimiters(t: &mut Tally, out: &mut Out) {
+  for (x in 0u64 until 256u64) {
+    val d = x.truncU8()
+    val bad = x >= 128u64 || x == 34u64 || x == 10u64 || x == 13u64
+    val p = parseConfig().copy(delimiter = d)
+    val w = writeConfig().copy(delimiter = d)
+    var row = Buf<Bytes>()
+    row.push(b"a")
+    row.push(b"b")
+    var rows = Buf<Buf<Bytes>>()
+    var buffer = Bytes.zeros(64u64)
+    var sink = Buf<U8>()
+    if (bad) {
+      t.refuses(out, b"a", p, ErrorKind.InvalidDelimiter, 0u64, 0u64, 0u64)
+      t.check(out, b"recordSize delimiter", isBadDelimiter(recordSize(row, w)))
+      t.check(out, b"appendRecord delimiter", isBadDelimiter(appendRecord(sink, row, w)))
+      t.check(out, b"writeRecord delimiter", isBadDelimiter(writeRecord(buffer, 0u64, row, w)))
+      t.check(out, b"serializedSize delimiter", isBadDelimiter(serializedSize(rows, w)))
+      val s = serializeWith(rows, w)
+      t.check(
+        out,
+        b"serializeWith delimiter",
+        s is Err && s.error.kind == ErrorKind.InvalidDelimiter
+      )
+      val h = serializeWithHeader(row, rows, w)
+      t.check(
+        out,
+        b"serializeWithHeader delimiter",
+        h is Err && h.error.kind == ErrorKind.InvalidDelimiter
+      )
+      val empty = parse(b"")
+      if (empty is Ok) {
+        val e = empty.value.serialize(w)
+        t.check(
+          out,
+          b"Table.serialize delimiter",
+          e is Err && e.error.kind == ErrorKind.InvalidDelimiter
+        )
+      }
+    } else {
+      var two = Buf<Buf<Bytes>>()
+      two.push(row.share())
+      val s = serializeWith(two, w)
+      when (s) {
+        is Err -> t.check(out, b"serialize with a valid delimiter", false)
+        is Ok -> {
+          val back = parseWith(s.value, p)
+          when (back) {
+            is Err -> t.check(out, b"parse with a valid delimiter", false)
+            is Ok -> t.check(out, b"round trip with a valid delimiter", sameRows(back.value, two))
+          }
+        }
+      }
+    }
+  }
+}
+
+fun isBadDelimiter(r: Result<U64, CsvError>): Bool = when (r) {
+  is Ok -> false
+  is Err -> r.error.kind == ErrorKind.InvalidDelimiter
+}
+
+fun sameRows(t: &Table, rows: &Buf<Buf<Bytes>>): Bool {
+  if (t.rowCount() != rows.len) { return false }
+  for (r in 0u64 until rows.len) {
+    val n = t.columnCount(r)
+    when (n) {
+      is Err -> return false
+      is Ok -> if (n.value != rows[r].len) { return false }
+    }
+    for (k in 0u64 until rows[r].len) {
+      val same = t.fieldEquals(r, k, rows[r][k])
+      when (same) {
+        is Err -> return false
+        is Ok -> if (!same.value) { return false }
+      }
+    }
+  }
+  true
+}
+
+fun tableMethods(t: &mut Tally, out: &mut Out) {
+  val parsed = parseWith(b"name,age\nada,36\ngrace,45\n", parseConfig().copy(hasHeader = true))
+  when (parsed) {
+    is Err -> t.check(out, b"table sample", false)
+    is Ok -> sampleTable(t, out, parsed.value)
+  }
+  otherTables(t, out)
+}
+
+fun sampleTable(t: &mut Tally, out: &mut Out, tab: &Table) {
+  t.check(out, b"rowCount", tab.rowCount() == 2u64)
+  t.check(out, b"hasHeader", tab.hasHeader())
+  t.check(out, b"headerCount", tab.headerCount() == 2u64)
+  val n = tab.columnCount(1u64)
+  t.check(out, b"columnCount", n is Ok && n.value == 2u64)
+  val bad = tab.columnCount(2u64)
+  t.check(
+    out,
+    b"columnCount range",
+    bad is Err && isError(bad.error, ErrorKind.RowOutOfRange, 0u64, 2u64, 0u64)
+  )
+  val g = tab.get(1u64, 0u64)
+  t.check(out, b"get", g is Ok && g.value == b"grace")
+  val gr = tab.get(NO_LIMIT, 1u64)
+  t.check(
+    out,
+    b"get row range",
+    gr is Err && isError(gr.error, ErrorKind.RowOutOfRange, 0u64, NO_LIMIT, 1u64)
+  )
+  val gc = tab.get(0u64, 2u64)
+  t.check(
+    out,
+    b"get column range",
+    gc is Err && isError(gc.error, ErrorKind.ColumnOutOfRange, 0u64, 0u64, 2u64)
+  )
+  val eq = tab.fieldEquals(0u64, 1u64, b"36")
+  t.check(out, b"fieldEquals", eq is Ok && eq.value)
+  val ne = tab.fieldEquals(0u64, 1u64, b"37")
+  t.check(out, b"fieldEquals other", ne is Ok && !ne.value)
+  val pre = tab.fieldEquals(0u64, 1u64, b"3")
+  t.check(out, b"fieldEquals prefix", pre is Ok && !pre.value)
+  t.check(out, b"fieldEquals range", tab.fieldEquals(2u64, 0u64, b"") is Err)
+  var buf = Buf<U8>()
+  buf.push(62u8)
+  val a = tab.appendField(buf, 0u64, 0u64)
+  t.check(out, b"appendField", a is Ok && a.value == 3u64 && buf == b">ada")
+  t.check(out, b"appendField range", tab.appendField(buf, 0u64, 9u64) is Err && buf == b">ada")
+  val h = tab.header(1u64)
+  t.check(out, b"header", h is Ok && h.value == b"age")
+  val hr = tab.header(2u64)
+  t.check(
+    out,
+    b"header range",
+    hr is Err && isError(hr.error, ErrorKind.ColumnOutOfRange, 0u64, 0u64, 2u64)
+  )
+  t.check(out, b"findColumn", (tab.findColumn(b"age") ?: 9u64) == 1u64)
+  t.check(out, b"findColumn none", tab.findColumn(b"ag") == null)
+  val req = tab.requireColumn(b"name")
+  t.check(out, b"requireColumn", req is Ok && req.value == 0u64)
+  val miss = tab.requireColumn(b"x")
+  t.check(
+    out,
+    b"requireColumn missing",
+    miss is Err && isError(miss.error, ErrorKind.MissingColumn, 0u64, 0u64, 0u64)
+  )
+  val by = tab.getByName(1u64, b"age")
+  t.check(out, b"getByName", by is Ok && by.value == b"45")
+  t.check(out, b"getByName column", tab.getByName(1u64, b"x") is Err)
+  t.check(out, b"getByName row", tab.getByName(5u64, b"age") is Err)
+  val s = tab.serialize(writeConfig())
+  t.check(
+    out,
+    b"Table.serialize header first",
+    s is Ok && s.value == b"name,age\r\nada,36\r\ngrace,45\r\n"
+  )
+
+}
+
+fun otherTables(t: &mut Tally, out: &mut Out) {
+  val plain = parse(b"a,b")
+  if (plain is Ok) {
+    t.check(out, b"no header", !plain.value.hasHeader() && plain.value.headerCount() == 0u64)
+    val mh = plain.value.header(0u64)
+    t.check(
+      out,
+      b"header missing",
+      mh is Err && isError(mh.error, ErrorKind.MissingHeader, 0u64, 0u64, 0u64)
+    )
+    val mr = plain.value.requireColumn(b"a")
+    t.check(
+      out,
+      b"requireColumn without header",
+      mr is Err && mr.error.kind == ErrorKind.MissingHeader
+    )
+    t.check(out, b"findColumn without header", plain.value.findColumn(b"a") == null)
+    val mg = plain.value.getByName(0u64, b"a")
+    t.check(out, b"getByName without header", mg is Err && mg.error.kind == ErrorKind.MissingHeader)
+  } else {
+    t.check(out, b"plain sample", false)
+  }
+
+  val uneven = parseWith(b"a\nb,c", parseConfig().copy(flexible = true))
+  if (uneven is Ok) {
+    val u = uneven.value.serialize(writeConfig())
+    t.check(
+      out,
+      b"Table.serialize uneven",
+      u is Err && isError(u.error, ErrorKind.InconsistentWidth, 0u64, 1u64, 1u64)
+    )
+  } else {
+    t.check(out, b"uneven sample", false)
+  }
+
+  var rec = record()
+  t.check(out, b"new record", rec.len() == 0u64)
+  val made = reader(parseConfig())
+  if (made is Ok) {
+    var r = made.value
+    val first = r.next(b"x,y\n", rec)
+    t.check(out, b"Reader.next", first is Ok && first.value && rec.len() == 2u64)
+    val f = rec.get(1u64)
+    t.check(out, b"Record.get", f is Ok && f.value == b"y")
+    val fr = rec.get(2u64)
+    t.check(
+      out,
+      b"Record.get range",
+      fr is Err && isError(fr.error, ErrorKind.ColumnOutOfRange, 0u64, 0u64, 2u64)
+    )
+    val end = r.next(b"x,y\n", rec)
+    t.check(out, b"Reader end", end is Ok && !end.value && rec.len() == 0u64)
+    val after = r.next(b"x,y\n", rec)
+    t.check(out, b"Reader stays at the end", after is Ok && !after.value)
+    val other = reader(parseConfig())
+    if (other is Ok) {
+      var r2 = other.value
+      val once = r2.next(b"x,y\n", rec)
+      t.check(out, b"a second Reader starts over", once is Ok && once.value)
+    }
+    rec.clear()
+    t.check(out, b"Record.clear", rec.len() == 0u64)
+  }
+}
+
+fun row1(a: &Bytes): Buf<Bytes> {
+  var r = Buf<Bytes>()
+  r.push(a.toBuf())
+  r
+}
+
+fun row2(a: &Bytes, b: &Bytes): Buf<Bytes> {
+  var r = row1(a)
+  r.push(b.toBuf())
+  r
+}
+
+// The one record `rec` is written as `want`.
+fun Tally.writes(&mut this, out: &mut Out, rec: &Buf<Bytes>, c: &WriteConfig, want: &Bytes) {
+  var got = Buf<U8>()
+  val n = appendRecord(got, rec, c)
+  this.check(out, want, n is Ok && n.value == want.len && got == want)
+  val size = recordSize(rec, c)
+  this.check(out, want, size is Ok && size.value == want.len)
+}
+
+fun writing(t: &mut Tally, out: &mut Out) {
+  val w = writeConfig()
+  t.writes(out, row2(b"a", b"b"), w, b"a,b\r\n")
+  t.writes(out, row2(b"a", b"b"), w.copy(lineEnding = LineEnding.Lf), b"a,b\n")
+  t.writes(out, row2(b"a,b", b"c\"d"), w, b"\"a,b\",\"c\"\"d\"\r\n")
+  t.writes(out, row2(b"a\nb", b"c\rd"), w, b"\"a\nb\",\"c\rd\"\r\n")
+  t.writes(out, row2(b"", b""), w, b",\r\n")
+  t.writes(out, row1(b""), w, b"\"\"\r\n")
+  t.writes(out, row1(b"\""), w, b"\"\"\"\"\r\n")
+  t.writes(out, row1(b" a "), w, b" a \r\n")
+  t.writes(out, row1(b"\xEF\xBB\xBF"), w, b"\"\xEF\xBB\xBF\"\r\n")
+  t.writes(out, row2(b"\xEF\xBB\xBFx", b"y"), w, b"\"\xEF\xBB\xBFx\",y\r\n")
+  t.writes(out, row2(b"a", b""), w.copy(quoteAll = true), b"\"a\",\"\"\r\n")
+  t.writes(out, row2(b"a;b", b"c,d"), w.copy(delimiter = 59u8), b"\"a;b\";c,d\r\n")
+
+  val formulas = b"=+-@\t\r"
+  for (i in 0u64 until formulas.len) {
+    val f = formulas.sub(i, 1u64).toBuf()
+    val rec = row2(b"ok", f)
+    var keep = Buf<U8>()
+    keep.append(b"ok,")
+    val quote = f == b"\r"
+    if (quote) { keep.push(34u8) }
+    keep.append(f)
+    if (quote) { keep.push(34u8) }
+    keep.append(b"\r\n")
+    t.writes(out, rec, w, keep)
+    var prefix = Buf<U8>()
+    prefix.append(b"ok,")
+    if (quote) { prefix.push(34u8) }
+    prefix.push(39u8)
+    prefix.append(f)
+    if (quote) { prefix.push(34u8) }
+    prefix.append(b"\r\n")
+    t.writes(out, rec, w.copy(formulas = FormulaPolicy.Prefix), prefix)
+    val no = recordSize(rec, w.copy(formulas = FormulaPolicy.Reject))
+    t.check(
+      out,
+      b"formula rejected",
+      no is Err && isError(no.error, ErrorKind.FormulaRejected, 0u64, 0u64, 1u64)
+    )
+  }
+  t.writes(out, row1(b"a=1"), w.copy(formulas = FormulaPolicy.Reject), b"a=1\r\n")
+  t.writes(
+    out,
+    row1(b"=1"),
+    w.copy(formulas = FormulaPolicy.Prefix, delimiter = 39u8),
+    b"\"'=1\"\r\n"
+  )
+  t.writes(
+    out,
+    row1(b"=1"),
+    w.copy(formulas = FormulaPolicy.Prefix, quoteAll = true),
+    b"\"'=1\"\r\n"
+  )
+
+  var sink = Buf<U8>()
+  sink.push(1u8)
+  val none = Buf<Bytes>()
+  val e = appendRecord(sink, none, w)
+  t.check(
+    out,
+    b"empty record",
+    e is Err && isError(e.error, ErrorKind.EmptyRecord, 0u64, 0u64, 0u64) && sink.len == 1u64
+  )
+  t.check(
+    out,
+    b"rejected leaves the buffer",
+    appendRecord(sink, row1(b"=x"), w.copy(formulas = FormulaPolicy.Reject)) is Err &&
+      sink.len == 1u64
+  )
+
+  // Every capacity from 0 to more than needed.
+  val rec = row2(b"a\"b", b"c,d")
+  val want = b"\"a\"\"b\",\"c,d\"\r\n"
+  for (cap in 0u64 until want.len + 3u64) {
+    var buf = Bytes.zeros(cap)
+    val r = writeRecord(buf, 0u64, rec, w)
+    if (cap < want.len) {
+      t.check(
+        out,
+        b"small buffer",
+        r is Err && isError(r.error, ErrorKind.BufferTooSmall, want.len, 0u64, 0u64)
+      )
+      t.check(out, b"small buffer unchanged", buf == Bytes.zeros(cap))
+    } else {
+      t.check(
+        out,
+        b"writeRecord",
+        r is Ok && r.value == want.len && buf.sub(0u64, want.len).toBuf() == want
+      )
+    }
+  }
+  var buf = Bytes.zeros(want.len + 2u64)
+  val at = writeRecord(buf, 2u64, rec, w)
+  t.check(
+    out,
+    b"writeRecord at an offset",
+    at is Ok && at.value == want.len + 2u64 && buf.sub(2u64, want.len).toBuf() == want &&
+      buf[0u64] == 0u8
+  )
+  t.check(out, b"writeRecord past the end", writeRecord(buf, NO_LIMIT, rec, w) is Err)
+  t.check(out, b"writeRecord offset too far", writeRecord(buf, 3u64, rec, w) is Err)
+
+  var rows = Buf<Buf<Bytes>>()
+  val nothing = serialize(rows)
+  t.check(out, b"serialize nothing", nothing is Ok && nothing.value == b"")
+  rows.push(row2(b"1", b"2"))
+  rows.push(row2(b"3", b"4"))
+  val s = serialize(rows)
+  t.check(out, b"serialize", s is Ok && s.value == b"1,2\r\n3,4\r\n")
+  val sz = serializedSize(rows, w)
+  t.check(out, b"serializedSize", sz is Ok && sz.value == 10u64)
+  val sw = serializeWith(rows, w.copy(delimiter = 9u8, lineEnding = LineEnding.Lf))
+  t.check(out, b"serializeWith", sw is Ok && sw.value == b"1\t2\n3\t4\n")
+  val sh = serializeWithHeader(row2(b"a", b"b"), rows, w)
+  t.check(out, b"serializeWithHeader", sh is Ok && sh.value == b"a,b\r\n1,2\r\n3,4\r\n")
+  val narrow = serializeWithHeader(row1(b"a"), rows, w)
+  t.check(
+    out,
+    b"header width",
+    narrow is Err && isError(narrow.error, ErrorKind.InconsistentWidth, 0u64, 1u64, 1u64)
+  )
+  val nohead = serializeWithHeader(Buf<Bytes>(), rows, w)
+  t.check(out, b"empty header", nohead is Err && nohead.error.kind == ErrorKind.EmptyRecord)
+  val rejected =
+    serializeWithHeader(row2(b"a", b"=b"), rows, w.copy(formulas = FormulaPolicy.Reject))
+  t.check(
+    out,
+    b"header formula",
+    rejected is Err && isError(rejected.error, ErrorKind.FormulaRejected, 0u64, 0u64, 1u64)
+  )
+  rows.push(row1(b"5"))
+  val uneven = serialize(rows)
+  t.check(
+    out,
+    b"uneven rows",
+    uneven is Err && isError(uneven.error, ErrorKind.InconsistentWidth, 0u64, 2u64, 1u64)
+  )
+  val us = serializedSize(rows, w)
+  t.check(out, b"uneven size", us is Err && us.error.kind == ErrorKind.InconsistentWidth)
+  rows.push(Buf<Bytes>())
+  var bare = Buf<Buf<Bytes>>()
+  bare.push(row1(b"a"))
+  bare.push(Buf<Bytes>())
+  val er = serialize(bare)
+  t.check(
+    out,
+    b"empty row",
+    er is Err && isError(er.error, ErrorKind.EmptyRecord, 0u64, 1u64, 0u64)
+  )
+}
+
+fun roundTrip(t: &mut Tally, out: &mut Out, name: &Bytes, rows: &Buf<Buf<Bytes>>, w: &WriteConfig) {
+  val s = serializeWith(rows, w)
+  when (s) {
+    is Err -> t.check(out, name, false)
+    is Ok -> {
+      val back = parseWith(s.value, parseConfig().copy(delimiter = w.delimiter))
+      when (back) {
+        is Err -> t.check(out, name, false)
+        is Ok -> t.check(out, name, sameRows(back.value, rows))
+      }
+    }
+  }
+}
+
+fun large(t: &mut Tally, out: &mut Out) {
+  var long = Buf<U8>()
+  for (i in 0u64 until 1_048_576u64) { long.push(97u8 + (i % 26u64).truncU8()) }
+  var one = Buf<Buf<Bytes>>()
+  one.push(row2(long, b"x"))
+  roundTrip(t, out, b"1 MiB unquoted field", one, writeConfig())
+  long[500_000u64] = 34u8
+  long[700_000u64] = 10u8
+  var two = Buf<Buf<Bytes>>()
+  two.push(row2(long, long))
+  roundTrip(t, out, b"1 MiB quoted fields", two, writeConfig())
+
+  var wide = Buf<Bytes>()
+  for (i in 0u64 until 10_000u64) {
+    var f = Buf<U8>()
+    strFmtU64(f, i)
+    wide.push(f)
+  }
+  var rows = Buf<Buf<Bytes>>()
+  rows.push(wide.share())
+  rows.push(wide.share())
+  roundTrip(t, out, b"10000 columns", rows, writeConfig())
+  val text = serialize(rows)
+  if (text is Ok) {
+    val headed = parseWith(text.value, parseConfig().copy(hasHeader = true))
+    t.check(
+      out,
+      b"10000 column header",
+      headed is Ok && (headed.value.findColumn(b"9999") ?: 0u64) == 9999u64
+    )
+  }
+
+  var odd = Buf<Buf<Bytes>>()
+  odd.push(row2(b"\xEF\xBB\xBF", b"\xF0\x9F\x98\x80"))
+  odd.push(row2(b"", b"\"\r\n,"))
+  roundTrip(t, out, b"BOM as content", odd, writeConfig())
+  var empty = Buf<Buf<Bytes>>()
+  empty.push(row1(b""))
+  empty.push(row1(b""))
+  roundTrip(t, out, b"empty single fields", empty, writeConfig().copy(lineEnding = LineEnding.Lf))
+}
+
+// Cases that mutation testing (tests/mutate.sh) showed no law and no other test to pin down.
+fun positions(t: &mut Tally, out: &mut Out) {
+  val c = parseConfig()
+  // offset and row differ from each other and from the column
+  t.refuses(out, b"a,b\nc,d\ne\n", c, ErrorKind.InconsistentWidth, 8u64, 2u64, 1u64)
+  t.refuses(
+    out,
+    b"\xEF\xBB\xBFa",
+    c.copy(maxColumns = 0u64),
+    ErrorKind.TooManyColumns,
+    3u64,
+    0u64,
+    0u64
+  )
+  var rows = Buf<Buf<Bytes>>()
+  rows.push(row2(b"a", b"b"))
+  rows.push(row2(b"=c", b"d"))
+  val r = serializeWith(rows, writeConfig().copy(formulas = FormulaPolicy.Reject))
+  t.check(
+    out,
+    b"formula rejected in the second row",
+    r is Err && isError(r.error, ErrorKind.FormulaRejected, 0u64, 1u64, 0u64)
+  )
+  // the delimiter is the prefix character, and no field needs the prefix
+  t.writes(out, row2(b"a", b"b"), writeConfig().copy(delimiter = 39u8), b"a'b\r\n")
+}
+
+// The offset of `InvalidUtf8` when parsing `b`; null when the parser does not report it.
+fun reportedUtf8(b: &Bytes): U64? {
+  val r = parseWith(b, parseConfig().copy(lenient = true, flexible = true, requireUtf8 = true))
+  when (r) {
+    is Ok -> null
+    is Err -> if (r.error.kind == ErrorKind.InvalidUtf8) { Some(r.error.offset) } else { null }
+  }
+}
+
+fun sameAsStd(t: &mut Tally, out: &mut Out, b: &Bytes) {
+  t.check(out, b"InvalidUtf8 offset equals std.utf8ErrorAt", reportedUtf8(b) == utf8ErrorAt(b))
+}
+
+// The package finds the offset itself, so that it does not import std; std is the reference.
+fun utf8Offsets(t: &mut Tally, out: &mut Out) {
+  // valid, U+10FFFF included
+  sameAsStd(t, out, b"")
+  sameAsStd(t, out, b"a,\xC3\xA9\n\xF0\x9F\x98\x80,\xF4\x8F\xBF\xBF\n")
+  sameAsStd(t, out, b"\xEF\xBB\xBFa\n")
+  // truncated
+  sameAsStd(t, out, b"a,\xC3")
+  sameAsStd(t, out, b"a,\xE2\x82")
+  sameAsStd(t, out, b"a,\xF0\x9F\x98\nb")
+  sameAsStd(t, out, b"\xEF\xBB\xBFa\x80")
+  // overlong
+  sameAsStd(t, out, b"ab\xC0\xAF")
+  sameAsStd(t, out, b"ab\xC1\xBF")
+  sameAsStd(t, out, b"ab\xE0\x80\x80")
+  sameAsStd(t, out, b"ab\xF0\x80\x80\x80")
+  // surrogate
+  sameAsStd(t, out, b"x\n\xED\xA0\x80")
+  sameAsStd(t, out, b"x\n\xED\xBF\xBF")
+  // above U+10FFFF
+  sameAsStd(t, out, b"\"q\",\xF4\x90\x80\x80")
+  sameAsStd(t, out, b"\"q\",\xF5\x80\x80\x80")
+  // every first non-ASCII byte with second bytes around the boundaries
+  val tails = b"\x00\x2C\x7F\x80\x8F\x90\x9F\xA0\xBF\xC0\xFF"
+  for (lead in 0x80u64 until 0x100u64) {
+    for (i in 0u64 until tails.len) {
+      var b = Buf<U8>()
+      b.append(b"ok,")
+      b.push(lead.truncU8())
+      b.push(tails[i])
+      b.push(0x80u8)
+      b.push(0x80u8)
+      sameAsStd(t, out, b)
+    }
+  }
+}
+
+// `Table.serialize` must write what `serializeWith` writes for the same rows. It notes which
+// fields to quote in words of 64, so these tables have many more fields than that.
+fun sameAsRows(t: &mut Tally, out: &mut Out, width: U64) {
+  var rows = Buf<Buf<Bytes>>()
+  var k = 0u64
+  for (r in 0u64 until 60u64) {
+    var row = Buf<Bytes>()
+    for (col in 0u64 until width) {
+      val pick = k % 7u64
+      var f = Buf<U8>()
+      if (pick == 1u64) { f.append(b"a,b") }
+      if (pick == 2u64) { f.append(b"say \"x\"") }
+      if (pick == 3u64) { f.append(b"=1") }
+      if (pick == 4u64) { f.append(b"plain") }
+      if (pick == 5u64) { f.append(b"=a,b") }
+      // longer than the 64 bytes from which the writer searches in blocks
+      if (pick == 6u64) {
+        for (i in 0u64 until 30u64) { f.append(b"ab ") }
+        if (r % 2u64 == 0u64) { f.append(b"\"q\" ,\n\"") }
+      }
+      row.push(f.share())
+      k = k + 1u64
+    }
+    rows.push(row.share())
+  }
+  val text = serialize(rows)
+  t.check(out, b"rows written", text is Ok)
+  if (text is Ok) {
+    val table = parse(text.value)
+    t.check(out, b"rows parsed", table is Ok)
+    if (table is Ok) {
+      val w = writeConfig()
+      sameBytes(t, out, rows, table.value, w)
+      sameBytes(t, out, rows, table.value, w.copy(quoteAll = true))
+      sameBytes(t, out, rows, table.value, w.copy(formulas = FormulaPolicy.Prefix))
+      sameBytes(
+        t,
+        out,
+        rows,
+        table.value,
+        w.copy(delimiter = 39u8, formulas = FormulaPolicy.Prefix)
+      )
+    }
+  }
+}
+
+fun sameBytes(
+  t: &mut Tally,
+  out: &mut Out,
+  rows: &Buf<Buf<Bytes>>,
+  table: &Table,
+  c: &WriteConfig
+) {
+  val a = serializeWith(rows, c)
+  val b = table.serialize(c)
+  t.check(out, b"Table.serialize equals serializeWith", a is Ok && b is Ok && a.value == b.value)
+}
+
+// A field of `n` bytes `a` with `x` at `first` and at `second`, written alone in a record: the
+// writer searches fields of 64 bytes or more in blocks.
+fun longField(t: &mut Tally, out: &mut Out, n: U64, x: U8, first: U64, second: U64) {
+  var f = Buf<U8>()
+  for (i in 0u64 until n) { f.push(if (i == first || i == second) { x } else { 97u8 }) }
+  val quoted = first < n && (x == 34u8 || x == 44u8 || x == 13u8 || x == 10u8)
+  var want = Buf<U8>()
+  if (quoted) { want.push(34u8) }
+  for (i in 0u64 until n) {
+    want.push(f[i])
+    if (f[i] == 34u8) { want.push(34u8) }
+  }
+  if (quoted) { want.push(34u8) }
+  want.append(b"\r\n")
+  var rec = Buf<Bytes>()
+  rec.push(f.share())
+  t.writes(out, rec, writeConfig(), want)
+}
+
+fun longFields(t: &mut Tally, out: &mut Out) {
+  val lengths = b"\x3F\x40\x41\x80\x81\xC8"
+  val specials = b",\"\r\n"
+  for (k in 0u64 until lengths.len) {
+    val n = lengths[k].toU64()
+    longField(t, out, n, 97u8, n, n)
+    for (i in 0u64 until specials.len) {
+      val x = specials[i]
+      longField(t, out, n, x, 0u64, 0u64)
+      longField(t, out, n, x, n / 2u64, n / 2u64)
+      longField(t, out, n, x, n - 1u64, n - 1u64)
+      longField(t, out, n, x, 0u64, n - 1u64)
+    }
+  }
+}
+
+fun messages(t: &mut Tally, out: &mut Out) {
+  var kinds = Buf<ErrorKind>()
+  kinds.push(ErrorKind.InvalidDelimiter)
+  kinds.push(ErrorKind.UnterminatedQuote)
+  kinds.push(ErrorKind.UnexpectedQuote)
+  kinds.push(ErrorKind.InvalidAfterQuote)
+  kinds.push(ErrorKind.InconsistentWidth)
+  kinds.push(ErrorKind.DuplicateHeader)
+  kinds.push(ErrorKind.MissingHeader)
+  kinds.push(ErrorKind.MissingColumn)
+  kinds.push(ErrorKind.RowOutOfRange)
+  kinds.push(ErrorKind.ColumnOutOfRange)
+  kinds.push(ErrorKind.InvalidUtf8)
+  kinds.push(ErrorKind.FieldTooLong)
+  kinds.push(ErrorKind.TooManyColumns)
+  kinds.push(ErrorKind.TooManyRecords)
+  kinds.push(ErrorKind.EmptyRecord)
+  kinds.push(ErrorKind.BufferTooSmall)
+  kinds.push(ErrorKind.SizeOverflow)
+  kinds.push(ErrorKind.FormulaRejected)
+  var seen = Map<Bytes, U64>()
+  for (i in 0u64 until kinds.len) {
+    val m = CsvError(kinds[i], 0u64, 0u64, 0u64).message()
+    t.check(out, b"message is not empty and not shared", m.len > 0u64 && !seen.contains(m))
+    seen.set(m, i)
+  }
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, _, _, _, _) = io
+  var t = Tally(0u64, 0u64)
+  behavior(t, out)
+  errors(t, out)
+  limits(t, out)
+  delimiters(t, out)
+  tableMethods(t, out)
+  writing(t, out)
+  large(t, out)
+  utf8Offsets(t, out)
+  positions(t, out)
+  sameAsRows(t, out, 1u64)
+  sameAsRows(t, out, 5u64)
+  longFields(t, out)
+  messages(t, out)
+  var line = Buf<U8>()
+  strFmtU64(line, t.passed)
+  line.append(b" checks passed, ")
+  strFmtU64(line, t.failed)
+  line.append(b" failed")
+  out.println(line)
+  if (t.failed == 0u64) { 0u8 } else { 1u8 }
+}

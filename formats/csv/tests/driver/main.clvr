@@ -1,0 +1,370 @@
+package driver
+
+// Runs the cases on standard input, one per line, and prints one result line for each. The
+// format is described in model.py, beside this file.
+
+import csv.*
+
+@limits(heap = 1024 MiB)
+
+fun hexValue(c: U8): U8 = if (c <= 57u8) { c -% 48u8 } else { c -% 87u8 }
+
+fun unhex(b: &Bytes): Bytes {
+  var out = Buf<U8>()
+  var i = 0u64
+  while (i + 1u64 < b.len) decreases (b.len -% i) {
+    out.push(hexValue(b[i]) *% 16u8 +% hexValue(b[i + 1u64]))
+    i = i + 2u64
+  }
+  out
+}
+
+fun putHex(o: &mut Buf<U8>, b: &Bytes) {
+  val digits = b"0123456789abcdef"
+  for (i in 0u64 until b.len) {
+    o.push(digits[(b[i] >> 4u8).toU64()])
+    o.push(digits[(b[i] & 15u8).toU64()])
+  }
+}
+
+fun number(b: &Bytes): U64 {
+  var n = 0u64
+  for (i in 0u64 until b.len) { n = n * 10u64 + (b[i] - 48u8).toU64() }
+  n
+}
+
+// The pieces of `b` between the bytes `sep`; empty `b` gives one empty piece.
+fun split(b: &Bytes, sep: U8): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  var from = 0u64
+  for (i in 0u64 until b.len) {
+    if (b[i] == sep) {
+      out.push(b.sub(from, i - from).toBuf())
+      from = i + 1u64
+    }
+  }
+  out.push(b.sub(from, b.len - from).toBuf())
+  out
+}
+
+fun kindName(k: &ErrorKind): Bytes = when (k) {
+  ErrorKind.InvalidDelimiter -> b"InvalidDelimiter"
+  ErrorKind.UnterminatedQuote -> b"UnterminatedQuote"
+  ErrorKind.UnexpectedQuote -> b"UnexpectedQuote"
+  ErrorKind.InvalidAfterQuote -> b"InvalidAfterQuote"
+  ErrorKind.InconsistentWidth -> b"InconsistentWidth"
+  ErrorKind.DuplicateHeader -> b"DuplicateHeader"
+  ErrorKind.MissingHeader -> b"MissingHeader"
+  ErrorKind.MissingColumn -> b"MissingColumn"
+  ErrorKind.RowOutOfRange -> b"RowOutOfRange"
+  ErrorKind.ColumnOutOfRange -> b"ColumnOutOfRange"
+  ErrorKind.InvalidUtf8 -> b"InvalidUtf8"
+  ErrorKind.FieldTooLong -> b"FieldTooLong"
+  ErrorKind.TooManyColumns -> b"TooManyColumns"
+  ErrorKind.TooManyRecords -> b"TooManyRecords"
+  ErrorKind.EmptyRecord -> b"EmptyRecord"
+  ErrorKind.BufferTooSmall -> b"BufferTooSmall"
+  ErrorKind.SizeOverflow -> b"SizeOverflow"
+  ErrorKind.FormulaRejected -> b"FormulaRejected"
+}
+
+fun putNumber(o: &mut Buf<U8>, x: U64) {
+  o.push(32u8)
+  strFmtU64(o, x)
+}
+
+fun putError(o: &mut Buf<U8>, e: &CsvError) {
+  o.append(b"E ")
+  o.append(kindName(e.kind))
+  putNumber(o, e.offset)
+  putNumber(o, e.row)
+  putNumber(o, e.column)
+}
+
+fun putField(o: &mut Buf<U8>, first: Bool, f: &Bytes) {
+  if (!first) { o.push(44u8) }
+  o.push(120u8)
+  putHex(o, f)
+}
+
+fun putTable(o: &mut Buf<U8>, t: &Table) {
+  o.append(b"OK ")
+  if (t.hasHeader()) {
+    o.push(72u8)
+    o.push(91u8)
+    for (k in 0u64 until t.headerCount()) { putField(o, k == 0u64, t.header(k)!!) }
+    o.push(93u8)
+  }
+  for (r in 0u64 until t.rowCount()) {
+    o.push(91u8)
+    for (k in 0u64 until t.columnCount(r)!!) { putField(o, k == 0u64, t.get(r, k)!!) }
+    o.push(93u8)
+  }
+}
+
+fun putParse(o: &mut Buf<U8>, input: &Bytes, c: &ParseConfig) {
+  val t = parseWith(input, c)
+  when (t) {
+    is Ok -> putTable(o, t.value)
+    is Err -> putError(o, t.error)
+  }
+}
+
+fun putValidate(o: &mut Buf<U8>, input: &Bytes, c: &ParseConfig) {
+  val n = validate(input, c)
+  when (n) {
+    is Ok -> {
+      o.append(b"OK")
+      putNumber(o, n.value)
+    }
+    is Err -> putError(o, n.error)
+  }
+}
+
+// The records a `Reader` delivers, printed as `putTable` prints a table, or its error. A
+// reader that does not repeat its error, or leaves fields in the record, is reported.
+fun drain(made: Reader, input: &Bytes, hasHeader: Bool, o: &mut Buf<U8>) {
+  var r = made
+  var rec = record()
+  var text = Buf<U8>()
+  var count = 0u64
+  var more = true
+  while (more && count <= input.len) decreases (input.len + 1u64 -% count) {
+    val got = r.next(input, rec)
+    when (got) {
+      is Err -> {
+        val again = r.next(input, rec)
+        when (again) {
+          is Ok -> o.append(b"BAD reader recovered ")
+          is Err -> if (again.error.offset != got.error.offset) { o.append(b"BAD error moved ") }
+        }
+        if (rec.len() != 0u64) { o.append(b"BAD partial record ") }
+        putError(o, got.error)
+        return ()
+      }
+      is Ok -> more = got.value
+    }
+    if (more) {
+      if (hasHeader && count == 0u64) { text.push(72u8) }
+      text.push(91u8)
+      for (k in 0u64 until rec.len()) { putField(text, k == 0u64, rec.get(k)!!) }
+      text.push(93u8)
+      count = count + 1u64
+    }
+  }
+  o.append(b"OK ")
+  o.append(text)
+}
+
+fun putRead(o: &mut Buf<U8>, input: &Bytes, c: &ParseConfig) {
+  val made = reader(c.copy())
+  when (made) {
+    is Err -> putError(o, made.error)
+    is Ok -> drain(made.value, input, c.hasHeader, o)
+  }
+}
+
+// words: mode delimiter flags maxFieldBytes maxColumns maxRecords payload
+fun parserOf(w: &Buf<Bytes>): ParseConfig {
+  val f = number(w[2u64])
+  parseConfig().copy(
+    delimiter = number(w[1u64]).truncU8(),
+    lenient = (f & 1u64) != 0u64,
+    hasHeader = (f & 2u64) != 0u64,
+    flexible = (f & 4u64) != 0u64,
+    skipBlankLines = (f & 8u64) != 0u64,
+    skipBom = (f & 16u64) != 0u64,
+    requireUtf8 = (f & 32u64) != 0u64,
+    maxFieldBytes = number(w[3u64]),
+    maxColumns = number(w[4u64]),
+    maxRecords = number(w[5u64])
+  )
+}
+
+// The writer flags: 1 LF, 2 quoteAll, 4 formulas are rejected, 8 formulas are prefixed.
+fun writerOf(w: &Buf<Bytes>): WriteConfig {
+  val f = number(w[2u64])
+  writeConfig().copy(
+    delimiter = number(w[1u64]).truncU8(),
+    lineEnding = if ((f & 1u64) != 0u64) { LineEnding.Lf } else { LineEnding.CrLf },
+    quoteAll = (f & 2u64) != 0u64,
+    formulas = if ((f & 4u64) != 0u64) {
+    FormulaPolicy.Reject
+  } else if ((f & 8u64) != 0u64) {
+    FormulaPolicy.Prefix
+  } else {
+    FormulaPolicy.Keep
+  }
+  )
+}
+
+// `[x61,x][]`: two records, of two fields and of none. `-`: no records.
+fun rowsOf(b: &Bytes): Buf<Buf<Bytes>> {
+  var rows = Buf<Buf<Bytes>>()
+  var from = 0u64
+  for (i in 0u64 until b.len) {
+    if (b[i] == 91u8) { from = i + 1u64 }
+    if (b[i] == 93u8) {
+      var row = Buf<Bytes>()
+      if (i > from) {
+        val parts = split(b.sub(from, i - from), 44u8)
+        for (k in 0u64 until parts.len) {
+          row.push(unhex(parts[k].sub(1u64, parts[k].len - 1u64)))
+        }
+      }
+      rows.push(row.share())
+    }
+  }
+  rows
+}
+
+// Writes each row with `appendRecord` and with `writeRecord` into buffers that are exactly
+// big enough and one byte short; reports any disagreement.
+fun checkRecords(o: &mut Buf<U8>, rows: &Buf<Buf<Bytes>>, c: &WriteConfig) {
+  for (r in 0u64 until rows.len) {
+    var text = Buf<U8>()
+    val wrote = appendRecord(text, rows[r], c)
+    val size = recordSize(rows[r], c)
+    when (wrote) {
+      is Err -> if (size is Ok || text.len != 0u64) { o.append(b" BAD append") }
+      is Ok -> {
+        val n = wrote.value
+        if (n != text.len || size is Err) { o.append(b" BAD size") }
+        var exact = Bytes.zeros(n)
+        val end = writeRecord(exact, 0u64, rows[r], c)
+        if (end is Err || exact != text) { o.append(b" BAD write") }
+        if (n > 0u64) {
+          var short = Bytes.zeros(n - 1u64)
+          val cut = writeRecord(short, 0u64, rows[r], c)
+          when (cut) {
+            is Ok -> o.append(b" BAD overflow")
+            is Err -> {
+              if (cut.error.offset != n || short != Bytes.zeros(n - 1u64)) {
+                o.append(b" BAD short")
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fun putWritten(o: &mut Buf<U8>, w: &Buf<Bytes>) {
+  val c = writerOf(w)
+  val rows = rowsOf(w[6u64])
+  val text = serializeWith(rows, c)
+  val size = serializedSize(rows, c)
+  when (text) {
+    is Err -> {
+      if (size is Ok) { o.append(b"BAD size accepted ") }
+      putError(o, text.error)
+    }
+    is Ok -> {
+      when (size) {
+        is Err -> o.append(b"BAD size refused ")
+        is Ok -> if (size.value != text.value.len) { o.append(b"BAD size ") }
+      }
+      o.append(b"OK x")
+      putHex(o, text.value)
+    }
+  }
+  checkRecords(o, rows, c)
+}
+
+// Parses, writes the table with `Table.serialize` using the delimiter of the parser, and
+// parses that again. Prints `SAME`, or what differs. A refused input prints its error.
+fun putAgain(o: &mut Buf<U8>, input: &Bytes, c: &ParseConfig) {
+  val t = parseWith(input, c)
+  when (t) {
+    is Err -> putError(o, t.error)
+    is Ok -> {
+      val w = writeConfig().copy(delimiter = c.delimiter)
+      val text = t.value.serialize(w)
+      when (text) {
+        is Err -> putError(o, text.error)
+        is Ok -> {
+          val back = parseWith(text.value, c.copy(maxFieldBytes = 0xFFFF_FFFF_FFFF_FFFFu64))
+          when (back) {
+            is Err -> {
+              o.append(b"LOST ")
+              putError(o, back.error)
+            }
+            is Ok -> {
+              var a = Buf<U8>()
+              var b = Buf<U8>()
+              putTable(a, t.value)
+              putTable(b, back.value)
+              val twice = back.value.serialize(w)
+              if (a != b) {
+                o.append(b"LOST table")
+              } else {
+                when (twice) {
+                  is Err -> o.append(b"LOST rewrite")
+                  is Ok -> o.append(if (twice.value == text.value) { b"SAME" } else { b"LOST bytes" })
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fun runCase(line: &Bytes, o: &mut Buf<U8>) {
+  val w = split(line, 32u8)
+  val mode = w[0u64][0u64]
+  if (mode == 83u8) {
+    putWritten(o, w)
+  } else {
+    val c = parserOf(w)
+    val input = unhex(w[6u64])
+    if (mode == 80u8) {
+      // P: parse
+      putParse(o, input, c)
+    } else if (mode == 86u8) {
+      // V: validate
+      putValidate(o, input, c)
+    } else if (mode == 82u8) {
+      // R: reader
+      putRead(o, input, c)
+    } else if (mode == 65u8) {
+      // A: all three, then the round trip
+      putParse(o, input, c)
+      o.append(b"|")
+      putValidate(o, input, c)
+      o.append(b"|")
+      putRead(o, input, c)
+      o.append(b"|")
+      putAgain(o, input, c)
+    } else {
+      o.append(b"BAD mode")
+    }
+  }
+}
+
+fun main(io: Io): U8 {
+  val (out, _, inp, _, _, _, _, _) = io
+  var all = Buf<U8>()
+  var chunk = Bytes.zeros(65536u64)
+  var more = true
+  var rounds = 0u64
+  while (more && rounds < 1000000u64) decreases (1000000u64 -% rounds) {
+    val n = inp.readSome(chunk)
+    all.append(chunk.sub(0u64, n))
+    more = n != 0u64
+    rounds = rounds + 1u64
+  }
+  var from = 0u64
+  var o = Buf<U8>()
+  for (i in 0u64 until all.len) {
+    if (all[i] == 10u8) {
+      o.clear()
+      runCase(all.sub(from, i - from), o)
+      out.println(o)
+      from = i + 1u64
+    }
+  }
+  0u8
+}

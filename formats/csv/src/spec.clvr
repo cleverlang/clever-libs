@@ -1,0 +1,378 @@
+package csv
+
+// Specifications: a plain version of the parser and the laws that compare it, and the other
+// public functions, with the real ones. Laws without `proof by` are tested by `clever test`
+// (tests/tested_laws.txt); they are not proven.
+
+// The parser written the plain way: one byte, one `step`, one `push`. It covers the default
+// options with any delimiter, strict or lenient, and records of any width.
+internal fun parseSpec(input: &Bytes, d: U8, l: U8): Result<Table, CsvError> {
+  if (!okDelim(d)) { return Err(CsvError(ErrorKind.InvalidDelimiter, 0u64, 0u64, 0u64)) }
+  var out = Fields(Buf<U8>(), Buf<U64>())
+  var records = Buf<U64>()
+  val n = input.len
+  var i = if (hasBom(input)) { 3u64 } else { 0u64 }
+  var s = 0u8
+  var fields = 0u64
+  var pending = false
+  var quoteAt = 0u64
+  while (i < n) decreases (n -% i) {
+    val c = input[i]
+    val next = step(s, c, d, l)
+    if (next == S_BAD_QUOTE) {
+      return Err(CsvError(ErrorKind.UnexpectedQuote, i, records.len, fields))
+    }
+    if (next == S_BAD_AFTER) {
+      return Err(CsvError(ErrorKind.InvalidAfterQuote, i, records.len, fields))
+    }
+    if (next == S_FIELD) {
+      out.ends.push(out.bytes.len)
+      fields = fields + 1u64
+      s = S_START
+      pending = true
+    } else if (next == S_RECORD) {
+      out.ends.push(out.bytes.len)
+      records.push(out.ends.len)
+      fields = 0u64
+      s = S_START
+      pending = false
+      if (c == CR && i + 1u64 < n && input[i + 1u64] == LF) { i = i + 1u64 }
+    } else {
+      if (s == S_START && next == S_QUOTED) { quoteAt = i }
+      if (emits(s, c, d, l)) { out.bytes.push(c) }
+      s = next
+      pending = true
+    }
+    i = i + 1u64
+  }
+  if (s == S_QUOTED) {
+    return Err(CsvError(ErrorKind.UnterminatedQuote, quoteAt, records.len, fields))
+  }
+  if (pending) {
+    out.ends.push(out.bytes.len)
+    records.push(out.ends.len)
+  }
+  Ok(tableOf(out, records, 0u64))
+}
+
+// Each byte of `b` replaced by one that matters to CSV, so that random input has structure.
+internal fun csvLike(b: &Bytes): Bytes {
+  val alphabet = b"aa,,\"\"\r\n;b"
+  var out = Buf<U8>()
+  for (i in 0u64 until b.len) { out.push(alphabet[(b[i] % 10u8).toU64()]) }
+  out
+}
+
+// Rows of `width` fields made from `b`: its bytes pick field contents from an alphabet with
+// every byte the writer treats specially, and field breaks.
+internal fun sampleRows(b: &Bytes, width: U64): Buf<Buf<Bytes>> {
+  val alphabet = b"a,\"\r\n;\t|' =+-@\xEF\xBB\xBF\xC3\xA9\x00"
+  var rows = Buf<Buf<Bytes>>()
+  var row = Buf<Bytes>()
+  var field = Buf<U8>()
+  for (i in 0u64 until b.len) {
+    val x = (b[i] % 32u8).toU64()
+    if (x < alphabet.len) {
+      field.push(alphabet[x])
+    } else {
+      row.push(field.share())
+      field.clear()
+      if (row.len == width) {
+        rows.push(row.share())
+        row.clear()
+      }
+    }
+  }
+  row.push(field.share())
+  while (row.len < width) decreases (width -% row.len) { row.push(Bytes()) }
+  rows.push(row.share())
+  rows
+}
+
+internal fun sampleDelimiter(d: U8): U8 {
+  val choices = b",;\t|' ="
+  choices[(d % 7u8).toU64()]
+}
+
+internal fun sampleWriter(d: U8, lf: Bool, quoteAll: Bool): WriteConfig = writeConfig().copy(
+  delimiter = sampleDelimiter(d),
+  lineEnding = if (lf) { LineEnding.Lf } else { LineEnding.CrLf },
+  quoteAll = quoteAll
+)
+
+internal fun <T> okOf(r: Result<T, CsvError>): T? = when (r) {
+  is Ok -> Some(r.value)
+  is Err -> null
+}
+
+internal fun sameRows(t: &Table, rows: &Buf<Buf<Bytes>>): Bool {
+  if (t.rowCount() != rows.len) { return false }
+  for (r in 0u64 until rows.len) {
+    val n = okOf(t.columnCount(r)) ?: return false
+    if (n != rows[r].len) { return false }
+    for (k in 0u64 until rows[r].len) {
+      val same = okOf(t.fieldEquals(r, k, rows[r][k])) ?: return false
+      if (!same) { return false }
+    }
+  }
+  true
+}
+
+// What is written is read back as the same rows, and written again as the same bytes.
+internal fun roundTrips(
+  rows: &Buf<Buf<Bytes>>,
+  w: &WriteConfig,
+  lenient: Bool,
+  skipBlank: Bool
+): Bool {
+  val text = okOf(serializeWith(rows, w)) ?: return false
+  val size = okOf(serializedSize(rows, w)) ?: return false
+  if (size != text.len) { return false }
+  val c = parseConfig().copy(
+    delimiter = w.delimiter,
+    lenient = lenient,
+    skipBlankLines = skipBlank
+  )
+  val t = okOf(parseWith(text, c)) ?: return false
+  if (!sameRows(t, rows)) { return false }
+  val again = okOf(t.serialize(w)) ?: return false
+  again == text
+}
+
+internal fun sizeMatches(rows: &Buf<Buf<Bytes>>, w: &WriteConfig): Bool {
+  var out = Buf<U8>()
+  out.push(1u8)
+  val size = recordSize(rows[0u64], w)
+  val wrote = appendRecord(out, rows[0u64], w)
+  when (size) {
+    is Err -> wrote is Err && out.len == 1u64
+    is Ok -> {
+      val n = okOf(wrote) ?: return false
+      n == size.value && out.len == size.value + 1u64
+    }
+  }
+}
+
+// `writeRecord` into a buffer of `cap` bytes puts there what `appendRecord` appends, or,
+// when that does not fit, says how much is needed and leaves the buffer alone.
+internal fun writeMatches(rows: &Buf<Buf<Bytes>>, w: &WriteConfig, cap: U64): Bool {
+  var text = Buf<U8>()
+  val appended = okOf(appendRecord(text, rows[0u64], w)) ?: return false
+  if (appended != text.len) { return false }
+  var out = Bytes.zeros(cap)
+  val end = writeRecord(out, 0u64, rows[0u64], w)
+  when (end) {
+    is Err -> text.len > cap && end.error.kind == ErrorKind.BufferTooSmall &&
+      end.error.offset == text.len && out == Bytes.zeros(cap)
+    is Ok -> end.value == text.len && text.len <= cap && startsWithThenZeros(out, text)
+  }
+}
+
+internal fun startsWithThenZeros(out: &Bytes, text: &Bytes): Bool {
+  for (i in 0u64 until out.len) {
+    val want = if (i < text.len) { text[i] } else { 0u8 }
+    if (out[i] != want) { return false }
+  }
+  true
+}
+
+// Options picked by the bits of `f`, limits small enough to be hit.
+internal fun sampleParser(f: U8, limit: U8): ParseConfig {
+  val small = (limit % 5u8).toU64()
+  val none = 0xFFFF_FFFF_FFFF_FFFFu64
+  parseConfig().copy(
+    lenient = (f & 1u8) != 0u8,
+    hasHeader = (f & 2u8) != 0u8,
+    flexible = (f & 4u8) != 0u8,
+    skipBlankLines = (f & 8u8) != 0u8,
+    maxFieldBytes = if ((f & 16u8) != 0u8) { small } else { none },
+    maxColumns = if ((f & 32u8) != 0u8) { small } else { none },
+    maxRecords = if ((f & 64u8) != 0u8) { small } else { none }
+  )
+}
+
+internal fun sameError(a: &CsvError, b: &CsvError): Bool =
+  a.kind == b.kind && a.offset == b.offset && a.row == b.row && a.column == b.column
+
+internal fun sameResult(a: &Result<Table, CsvError>, b: &Result<Table, CsvError>): Bool =
+  when (a) {
+    is Ok -> when (b) {
+      is Ok -> sameTable(a.value, b.value)
+      is Err -> false
+    }
+    is Err -> when (b) {
+      is Ok -> false
+      is Err -> sameError(a.error, b.error)
+    }
+  }
+
+internal fun recordCount(t: &Table): U64 =
+  t.rowCount() + (if (t.hasHeader()) { 1u64 } else { 0u64 })
+
+internal fun validateMatches(input: &Bytes, c: &ParseConfig): Bool {
+  val n = validate(input, c)
+  val t = parseWith(input, c)
+  when (t) {
+    is Err -> when (n) {
+      is Ok -> false
+      is Err -> sameError(n.error, t.error)
+    }
+    is Ok -> {
+      val count = okOf(n) ?: return false
+      count == recordCount(t.value)
+    }
+  }
+}
+
+// The records a `Reader` delivers are those of `parseWith`, and it ends with the same error.
+internal fun readerMatches(input: &Bytes, c: &ParseConfig): Bool {
+  val t = parseWith(input, c)
+  val made = reader(c.copy())
+  when (made) {
+    is Err -> failsWith(t, made.error)
+    is Ok -> drains(made.value, input, t)
+  }
+}
+
+internal fun failsWith(t: &Result<Table, CsvError>, e: &CsvError): Bool = when (t) {
+  is Ok -> false
+  is Err -> sameError(t.error, e)
+}
+
+internal fun drains(made: Reader, input: &Bytes, t: &Result<Table, CsvError>): Bool {
+  var r = made
+  var rec = record()
+  var count = 0u64
+  var more = true
+  while (more) decreases (input.len + 1u64 -% count) {
+    val got = r.next(input, rec)
+    when (got) {
+      is Err -> {
+        val again = r.next(input, rec)
+        if (again is Ok) { return false }
+        return failsWith(t, got.error) && rec.len() == 0u64
+      }
+      is Ok -> more = got.value
+    }
+    if (more) {
+      when (t) {
+        is Ok -> if (!recordMatches(t.value, rec, count)) { return false }
+        is Err -> {}
+      }
+      count = count + 1u64
+    }
+  }
+  when (t) {
+    is Ok -> count == recordCount(t.value)
+    is Err -> false
+  }
+}
+
+// Whether `rec` is record `n` of the table, a header counting as record 0.
+internal fun recordMatches(t: &Table, rec: &Record, n: U64): Bool {
+  val header = t.hasHeader()
+  val inHeader = header && n == 0u64
+  val row = if (header && n > 0u64) { n - 1u64 } else { n }
+  val width = if (inHeader) { t.headerCount() } else { okOf(t.columnCount(row)) ?: return false }
+  if (width != rec.len()) { return false }
+  for (k in 0u64 until rec.len()) {
+    val have = okOf(rec.get(k)) ?: return false
+    val want = if (inHeader) { okOf(t.header(k)) ?: return false } else { okOf(t.get(
+      row,
+      k
+    )) ?: return false }
+    if (have != want) { return false }
+  }
+  true
+}
+
+// The parser's states over all of `b`, recursively and as a loop.
+internal fun runTo(b: &Bytes, n: U64, d: U8, l: U8): U8 decreases (n) {
+  if (n == 0u64 || n > b.len) { 0u8 } else { step(runTo(b, n - 1u64, d, l), b[n - 1u64], d, l) }
+}
+
+internal fun scanStates(b: &Bytes, d: U8, l: U8): U8
+  ensures result == runTo(b, b.len, d, l)
+    proof by simp
+{
+  var s = 0u8
+  for (i in 0u64 until b.len) invariant (s == runTo(b, i, d, l)) { s = step(s, b[i], d, l) }
+  s
+}
+
+// A quote never ends a field, and a valid delimiter is ASCII.
+law quote_never_delimits(d: U8): !okDelim(d) || (!ends(34u8, d) && d < 128u8)
+  proof by bv
+
+// `addSize` answers null exactly when the sum wraps, and otherwise the sum.
+law addSize_overflow(a: U64, b: U64): (addSize(a, b) == null) == (a +% b < a)
+  proof by simp
+
+law addSize_value(a: U64, b: U64): addSize(a, b) == (if (a +% b < a) { null } else { Some(a +% b) })
+  proof by simp
+
+law parse_is_spec(b: Bytes, d: U8, l: U8): sameResult(
+  parseWith(b, parseConfig().copy(delimiter = d, lenient = l != 0u8, flexible = true)),
+  parseSpec(b, d, l)
+)
+
+law parse_is_spec_csv(b: Bytes, l: U8): sameResult(
+  parseWith(csvLike(b), parseConfig().copy(lenient = l != 0u8, flexible = true)),
+  parseSpec(csvLike(b), 44u8, l)
+)
+
+// `b` after `pad` ordinary bytes (below 200), so that a match can fall in the part that is
+// searched 64 bytes at a time.
+internal fun padded(pad: U64, b: &Bytes): Bytes {
+  var out = Buf<U8>()
+  for (i in 0u64 until pad % 200u64) { out.push(97u8) }
+  out.append(b)
+  out.append(out.sub(0u64, pad % 200u64).toBuf())
+  out
+}
+
+internal fun stopByByte(b: &Bytes, from: U64, d: U8, q: U8): U64 {
+  var i = if (from < b.len) { from } else { b.len }
+  while (i < b.len && !stops(b[i], d, q)) decreases (b.len -% i) { i = i + 1u64 }
+  i
+}
+
+internal fun quoteByByte(b: &Bytes, from: U64): U64 {
+  var i = if (from < b.len) { from } else { b.len }
+  while (i < b.len && b[i] != 34u8) decreases (b.len -% i) { i = i + 1u64 }
+  i
+}
+
+law find_stop_agrees(b: Bytes, pad: U64, from: U64, d: U8, q: U8):
+  findStop(padded(pad, b), from % 500u64, d, q) == stopByByte(padded(pad, b), from % 500u64, d, q)
+
+law find_quote_agrees(b: Bytes, pad: U64, from: U64):
+  findQuote(padded(pad, b), from % 500u64) == quoteByByte(padded(pad, b), from % 500u64)
+
+law utf8_offset_agrees(b: Bytes): (utf8ErrorOffset(b) == b.len) == b.isUtf8()
+
+law rows_roundtrip(b: Bytes, w: U8, d: U8, lf: Bool, quoteAll: Bool, lenient: Bool, skip: Bool):
+  roundTrips(
+    sampleRows(b, (w % 4u8).toU64() + 1u64),
+    sampleWriter(d, lf, quoteAll),
+    lenient,
+    skip
+  )
+
+law record_size_matches(b: Bytes, d: U8, lf: Bool, quoteAll: Bool): sizeMatches(
+  sampleRows(b, 3u64),
+  sampleWriter(d, lf, quoteAll)
+)
+
+law write_matches_append(b: Bytes, d: U8, lf: Bool, quoteAll: Bool, cap: U8): writeMatches(
+  sampleRows(b, 3u64),
+  sampleWriter(d, lf, quoteAll),
+  (cap % 48u8).toU64()
+)
+
+law validate_agrees(b: Bytes, f: U8, limit: U8): validateMatches(
+  csvLike(b),
+  sampleParser(f, limit)
+)
+
+law reader_agrees(b: Bytes, f: U8, limit: U8): readerMatches(csvLike(b), sampleParser(f, limit))

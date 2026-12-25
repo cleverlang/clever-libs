@@ -1,0 +1,9 @@
+[package]
+name = "example_parse"
+
+[deps]
+csv = { path = "../..", caps = [] }
+
+[[bin]]
+name = "parse"
+entry = "main.clvr"

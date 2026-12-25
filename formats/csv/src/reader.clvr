@@ -1,0 +1,68 @@
+package csv
+
+// Reuse it: its storage is kept between records, so memory is bounded by the largest record.
+/// One record delivered by a `Reader`.
+data Record(private val fields: Fields)
+
+/// An empty record for `Reader.next` to fill.
+fun record(): Record = Record(Fields(Buf<U8>(), Buf<U64>()))
+
+/// The number of fields.
+fun Record.len(&this): U64 = this.fields.ends.len
+
+/// A copy of field `col`.
+fun Record.get(&this, col: U64): Result<Bytes, CsvError> {
+  if (col >= this.fields.ends.len) {
+    return Err(CsvError(ErrorKind.ColumnOutOfRange, 0u64, 0u64, col))
+  }
+  val at = if (col == 0u64) { 0u64 } else { this.fields.ends[col - 1u64] }
+  Ok(this.fields.bytes.sub(at, this.fields.ends[col] - at).toBuf())
+}
+
+/// Removes all fields, keeping the storage.
+fun Record.clear(&mut this) {
+  this.fields.bytes.clear()
+  this.fields.ends.clear()
+}
+
+/// Reads an input held in memory one record at a time.
+data Reader(
+  private val config: ParseConfig,
+  private val cursor: Cursor,
+  private val started: Bool,
+  private val failure: CsvError?
+)
+
+/// A reader that parses with `c`; fails when the delimiter is not valid.
+fun reader(c: ParseConfig): Result<Reader, CsvError> {
+  if (!okDelim(c.delimiter)) { return Err(CsvError(ErrorKind.InvalidDelimiter, 0u64, 0u64, 0u64)) }
+  Ok(Reader(c, Cursor(0u64, 0u64, 0u64), false, null))
+}
+
+// Every call must be given the same input. With `hasHeader`, the first record delivered is the
+// header. After an error `rec` is empty and every later call returns the same error.
+/// Puts the next record into `rec`; false at the end of the input.
+fun Reader.next(&mut this, input: &Bytes, rec: &mut Record): Result<Bool, CsvError> {
+  rec.clear()
+  val failed = this.failure
+  if (failed != null) { return Err(failed) }
+  val c = this.config
+  var cur = this.cursor
+  if (!this.started) {
+    val start = startOf(input, c)
+    when (start) {
+      is Ok -> cur = Cursor(start.value, 0u64, 0u64)
+      is Err -> {
+        this = this.copy(failure = start.error)
+        return Err(start.error)
+      }
+    }
+  }
+  val got = advance(input, c, cur, rec.fields, true)
+  this = this.copy(cursor = cur, started = true)
+  if (got is Err) {
+    rec.clear()
+    this = this.copy(failure = got.error)
+  }
+  got
+}

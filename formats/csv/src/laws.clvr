@@ -1,0 +1,284 @@
+package csv
+
+// A list of bytes, the form in which the laws below speak about fields and input.
+@derive(Eq)
+internal enum Str { Nil, Cons(val h: U8, val t: Str) }
+
+// The body of a quoted field: every quote doubled.
+internal fun esc(f: &Str): Str = when (f) {
+  Str.Nil -> Str.Nil
+  is Str.Cons -> if (f.h == 34u8) { Str.Cons(
+    34u8,
+    Str.Cons(34u8, esc(f.t))
+  ) } else { Str.Cons(f.h, esc(f.t)) }
+}
+internal fun app(a: &Str, b: &Str): Str = when (a) {
+  Str.Nil -> b.share()
+  is Str.Cons -> Str.Cons(a.h, app(a.t, b))
+}
+// The contents of the field that starts in state `s`.
+internal fun dec(x: &Str, s: U8, d: U8, l: U8): Str = when (x) {
+  Str.Nil -> Str.Nil
+  is Str.Cons -> if (step(
+    s,
+    x.h,
+    d,
+    l
+  ) >= 4u8) { Str.Nil } else if (emits(s, x.h, d, l)) { Str.Cons(
+    x.h,
+    dec(x.t, step(s, x.h, d, l), d, l)
+  ) } else { dec(x.t, step(s, x.h, d, l), d, l) }
+}
+// The input left after the byte that ends that field.
+internal fun rest(x: &Str, s: U8, d: U8, l: U8): Str = when (x) {
+  Str.Nil -> Str.Nil
+  is Str.Cons -> if (step(s, x.h, d, l) >= 4u8) { x.t.share() } else { rest(
+    x.t,
+    step(s, x.h, d, l),
+    d,
+    l
+  ) }
+}
+internal fun plain(f: &Str, d: U8): Bool = when (f) {
+  Str.Nil -> true
+  is Str.Cons -> !special(f.h, d) && plain(f.t, d)
+}
+// Field `f` written quoted, then the byte `t` that ends it, then more input `r`.
+internal fun quotedText(f: &Str, t: U8, r: &Str): Str =
+  Str.Cons(34u8, app(esc(f), Str.Cons(34u8, Str.Cons(t, r.share()))))
+// The same with `f` written as it is.
+internal fun plainText(f: &Str, t: U8, r: &Str): Str = app(f, Str.Cons(t, r.share()))
+
+// Facts about one step of the parser.
+law step_valid(s: U8, c: U8, d: U8, l: U8): s > 7u8 || step(s, c, d, l) <= 7u8
+  proof by bv
+
+// Strict mode refuses a quote in an unquoted field and a byte after a closing quote.
+law strict_never_lenient(c: U8, d: U8): step(1u8, 34u8, d, 0u8) == 6u8
+  && (special(c, d) || step(3u8, c, d, 0u8) == 7u8)
+  proof by bv
+
+// A byte that the writer does not quote for is read back as contents.
+law quoting_covers_structure(c: U8, d: U8, l: U8): special(c, d)
+  || (step(0u8, c, d, l) == 1u8 && step(1u8, c, d, l) == 1u8 && emits(1u8, c, d, l))
+  proof by bv
+
+law quoted_stays(c: U8, d: U8, l: U8): step(2u8, c, d, l) == 2u8 || step(2u8, c, d, l) == 3u8
+  proof by bv
+
+law no_silent_drop(s: U8, c: U8, d: U8, l: U8): c == 34u8
+  || (s > 3u8 || step(s, c, d, l) >= 4u8 || emits(s, c, d, l))
+  proof by bv
+
+// The run of bytes that the parser copies at once is the run that `step` keeps in its state.
+law plain_run_is_step(c: U8, d: U8, l: U8):
+  d == 34u8 || (step(1u8, c, d, l) == 1u8) == !stops(c, d, plainStop(d, l))
+  proof by bv
+
+law quoted_run_is_step(c: U8, d: U8, l: U8): (step(2u8, c, d, l) == 2u8) == (c != 34u8)
+  proof by bv
+
+law stops_is_special(c: U8, d: U8): stops(c, d, 34u8) == special(c, d)
+  proof by bv
+
+law quoted_roundtrip(f: Str, t: U8, r: Str, d: U8, l: U8): !okDelim(d) || !ends(t, d)
+  || (dec(quotedText(f, t, r), 0u8, d, l) == f && rest(quotedText(f, t, r), 0u8, d, l) == r)
+  proof by lean:
+    set_option maxHeartbeats 1000000 in
+    intro f t r d l
+    have okDelim_e : ∀ (d : UInt8), «csv::okDelim» d = (if (if (if (d != (34 : UInt8)) then (d != (10 : UInt8)) else false) then (d != (13 : UInt8)) else false) then (decide (d < (128 : UInt8))) else false) := fun _ => rfl
+    have step_e : ∀ (s : UInt8) (c : UInt8) (d : UInt8) (l : UInt8), «csv::step» s c d l = (if (s == (0 : UInt8)) then (if (c == (34 : UInt8)) then (2 : UInt8) else (if (c == d) then (4 : UInt8) else (if (if (c == (10 : UInt8)) then true else (c == (13 : UInt8))) then (5 : UInt8) else (1 : UInt8)))) else (if (s == (1 : UInt8)) then (if (c == (34 : UInt8)) then (if (l != (0 : UInt8)) then (1 : UInt8) else (6 : UInt8)) else (if (c == d) then (4 : UInt8) else (if (if (c == (10 : UInt8)) then true else (c == (13 : UInt8))) then (5 : UInt8) else (1 : UInt8)))) else (if (s == (2 : UInt8)) then (if (c == (34 : UInt8)) then (3 : UInt8) else (2 : UInt8)) else (if (s == (3 : UInt8)) then (if (c == (34 : UInt8)) then (2 : UInt8) else (if (c == d) then (4 : UInt8) else (if (if (c == (10 : UInt8)) then true else (c == (13 : UInt8))) then (5 : UInt8) else (if (l != (0 : UInt8)) then (1 : UInt8) else (7 : UInt8))))) else s)))) := fun _ _ _ _ => rfl
+    have emits_e : ∀ (s : UInt8) (c : UInt8) (d : UInt8) (l : UInt8), «csv::emits» s c d l = (if (s == (2 : UInt8)) then (c != (34 : UInt8)) else (if (if (s == (3 : UInt8)) then (c == (34 : UInt8)) else false) then true else ((«csv::step» s c d l) == (1 : UInt8)))) := fun _ _ _ _ => rfl
+    have ends_e : ∀ (c : UInt8) (d : UInt8), «csv::ends» c d = (if (if (c == d) then true else (c == (10 : UInt8))) then true else (c == (13 : UInt8))) := fun _ _ => rfl
+    have bok : ∀ {α β : Type} (a : α) (g : α → Except Trap β), ((Except.ok a : Except Trap α) >>= g) = g a := fun _ _ => rfl
+    have pok : ∀ {α : Type} (a : α), (pure a : Except Trap α) = Except.ok a := fun _ => rfl
+    have eq_c : ∀ (h : UInt8) (t : Str), «Eq.eq$Str» (Str.Cons h t) (Str.Cons h t) = (if (h == h) then («Eq.eq$Str» t t >>= fun z => pure z) else pure false) := fun _ _ => rfl
+    have app_c : ∀ (h : UInt8) (t b : Str), app (Str.Cons h t) b = (app t b >>= fun z => pure (Str.Cons h z)) := fun _ _ _ => rfl
+    have dec_c : ∀ (h : UInt8) (t : Str) (s d : UInt8) (l : UInt8), dec (Str.Cons h t) s d l = (if (decide ((«csv::step» s h d l) ≥ (4 : UInt8))) then pure Str.Nil else (if («csv::emits» s h d l) then (dec t («csv::step» s h d l) d l >>= fun z => pure (Str.Cons h z)) else (dec t («csv::step» s h d l) d l >>= fun z => pure z))) := fun _ _ _ _ _ => rfl
+    have rest_c : ∀ (h : UInt8) (t : Str) (s d : UInt8) (l : UInt8), rest (Str.Cons h t) s d l = (if (decide ((«csv::step» s h d l) ≥ (4 : UInt8))) then pure t else (rest t («csv::step» s h d l) d l >>= fun z => pure z)) := fun _ _ _ _ _ => rfl
+    have g1 : decide ((1 : UInt8) ≥ 4) = false := by decide
+    have g2 : decide ((2 : UInt8) ≥ 4) = false := by decide
+    have g3 : decide ((3 : UInt8) ≥ 4) = false := by decide
+    have eqr : ∀ y : Str, «Eq.eq$Str» y y = .ok true := by
+      intro y
+      induction y with
+      | Nil => rfl
+      | Cons h t ih => simp only [eq_c, ih, bok, pok, beq_self_eq_true, ite_true]
+    have hb : «csv::okDelim» d = true → «csv::ends» t d = true → (t == (34 : UInt8)) = false := by
+      intro hd ht
+      cases hq : (t == (34 : UInt8)) with
+      | false => rfl
+      | true =>
+        have h1 : t = 34 := by simpa using hq
+        subst h1
+        rw [okDelim_e] at hd; rw [ends_e] at ht
+        by_cases h2 : d = 34
+        · subst h2; exact absurd hd (by simp)
+        · have h3 : ((34 : UInt8) == d) = false := by simp [Ne.symm h2]
+          rw [h3] at ht; exact absurd ht (by decide)
+    have term : «csv::okDelim» d = true → «csv::ends» t d = true → ∀ s : UInt8, s = 0 ∨ s = 1 ∨ s = 3 → decide («csv::step» s t d l ≥ 4) = true := by
+      intro hd ht s hs
+      have h1 := hb hd ht
+      rw [ends_e] at ht
+      cases h2 : (t == d) with
+      | true => rcases hs with h | h | h <;> subst h <;> rw [step_e, h1, h2] <;> rfl
+      | false =>
+        have h3 : (if (t == (10 : UInt8)) then true else (t == (13 : UInt8))) = true := by
+          rw [h2] at ht; cases h4 : (t == (10 : UInt8)) <;> rw [h4] at ht <;> simpa using ht
+        rcases hs with h | h | h <;> subst h <;> rw [step_e, h1, h2, h3] <;> rfl
+    have esc_c : ∀ (h : UInt8) (t : Str), esc (Str.Cons h t) = (if (h == (34 : UInt8)) then (esc t >>= fun z => pure (Str.Cons 34 (Str.Cons 34 z))) else (esc t >>= fun z => pure (Str.Cons h z))) := fun _ _ => rfl
+    have s0q : «csv::step» 0 34 d l = 2 := by rw [step_e]; rfl
+    have e0q : «csv::emits» 0 34 d l = false := by rw [emits_e, s0q]; rfl
+    have s2q : «csv::step» 2 34 d l = 3 := by rw [step_e]; rfl
+    have e2q : «csv::emits» 2 34 d l = false := by rw [emits_e]; rfl
+    have s3q : «csv::step» 3 34 d l = 2 := by rw [step_e]; rfl
+    have e3q : «csv::emits» 3 34 d l = true := by rw [emits_e]; rfl
+    have s2n : ∀ c : UInt8, (c == (34 : UInt8)) = false → «csv::step» 2 c d l = 2 := by intro c hc; rw [step_e, hc]; rfl
+    have e2n : ∀ c : UInt8, (c == (34 : UInt8)) = false → «csv::emits» 2 c d l = true := by
+      intro c hc
+      have hn : (c != (34 : UInt8)) = true := by simp only [bne, hc, Bool.not_false]
+      rw [emits_e, hn]; rfl
+    have key : «csv::okDelim» d = true → «csv::ends» t d = true → ∀ f : Str, ∃ z w, esc f = .ok z ∧ app z (Str.Cons 34 (Str.Cons t r)) = .ok w ∧ dec w 2 d l = .ok f ∧ rest w 2 d l = .ok r := by
+      intro hd ht f
+      have t3 := term hd ht 3 (Or.inr (Or.inr rfl))
+      induction f with
+      | Nil =>
+        refine ⟨Str.Nil, Str.Cons 34 (Str.Cons t r), rfl, rfl, ?_, ?_⟩
+        · simp only [dec_c, s2q, e2q, t3, g3, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+        · simp only [rest_c, s2q, t3, g3, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+      | Cons h tl ih =>
+        obtain ⟨z, w, hz, hw, hdec, hrest⟩ := ih
+        cases h1 : (h == (34 : UInt8)) with
+        | true =>
+          have h2 : h = 34 := by simpa using h1
+          subst h2
+          refine ⟨Str.Cons 34 (Str.Cons 34 z), Str.Cons 34 (Str.Cons 34 w), ?_, ?_, ?_, ?_⟩
+          · simp only [esc_c, hz, h1, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+          · simp only [app_c, hw, bok, pok]
+          · simp only [dec_c, s2q, e2q, s3q, e3q, g2, g3, hdec, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+          · simp only [rest_c, s2q, s3q, g2, g3, hrest, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+        | false =>
+          refine ⟨Str.Cons h z, Str.Cons h w, ?_, ?_, ?_, ?_⟩
+          · simp only [esc_c, hz, h1, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+          · simp only [app_c, hw, bok, pok]
+          · simp only [dec_c, s2n h h1, e2n h h1, g2, hdec, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+          · simp only [rest_c, s2n h h1, g2, hrest, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+    cases hd : «csv::okDelim» d with
+    | false => simp only [ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+    | true =>
+      cases ht : «csv::ends» t d with
+      | false => simp only [ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+      | true =>
+        obtain ⟨z, w, hz, hw, hdec, hrest⟩ := key hd ht f
+        have hx : quotedText f t r = .ok (Str.Cons 34 w) := by
+          show (esc f >>= fun a => app a (Str.Cons 34 (Str.Cons t r)) >>= fun b => pure (Str.Cons 34 b)) = _
+          simp only [hz, hw, bok, pok]
+        simp only [hx, dec_c, rest_c, s0q, e0q, g2, hdec, hrest, eqr, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+
+law plain_roundtrip(f: Str, t: U8, r: Str, d: U8, l: U8): !okDelim(d) || !ends(t, d) ||
+  !plain(f, d)
+  || (dec(plainText(f, t, r), 0u8, d, l) == f && rest(plainText(f, t, r), 0u8, d, l) == r)
+  proof by lean:
+    set_option maxHeartbeats 1000000 in
+    intro f t r d l
+    have okDelim_e : ∀ (d : UInt8), «csv::okDelim» d = (if (if (if (d != (34 : UInt8)) then (d != (10 : UInt8)) else false) then (d != (13 : UInt8)) else false) then (decide (d < (128 : UInt8))) else false) := fun _ => rfl
+    have step_e : ∀ (s : UInt8) (c : UInt8) (d : UInt8) (l : UInt8), «csv::step» s c d l = (if (s == (0 : UInt8)) then (if (c == (34 : UInt8)) then (2 : UInt8) else (if (c == d) then (4 : UInt8) else (if (if (c == (10 : UInt8)) then true else (c == (13 : UInt8))) then (5 : UInt8) else (1 : UInt8)))) else (if (s == (1 : UInt8)) then (if (c == (34 : UInt8)) then (if (l != (0 : UInt8)) then (1 : UInt8) else (6 : UInt8)) else (if (c == d) then (4 : UInt8) else (if (if (c == (10 : UInt8)) then true else (c == (13 : UInt8))) then (5 : UInt8) else (1 : UInt8)))) else (if (s == (2 : UInt8)) then (if (c == (34 : UInt8)) then (3 : UInt8) else (2 : UInt8)) else (if (s == (3 : UInt8)) then (if (c == (34 : UInt8)) then (2 : UInt8) else (if (c == d) then (4 : UInt8) else (if (if (c == (10 : UInt8)) then true else (c == (13 : UInt8))) then (5 : UInt8) else (if (l != (0 : UInt8)) then (1 : UInt8) else (7 : UInt8))))) else s)))) := fun _ _ _ _ => rfl
+    have emits_e : ∀ (s : UInt8) (c : UInt8) (d : UInt8) (l : UInt8), «csv::emits» s c d l = (if (s == (2 : UInt8)) then (c != (34 : UInt8)) else (if (if (s == (3 : UInt8)) then (c == (34 : UInt8)) else false) then true else ((«csv::step» s c d l) == (1 : UInt8)))) := fun _ _ _ _ => rfl
+    have ends_e : ∀ (c : UInt8) (d : UInt8), «csv::ends» c d = (if (if (c == d) then true else (c == (10 : UInt8))) then true else (c == (13 : UInt8))) := fun _ _ => rfl
+    have bok : ∀ {α β : Type} (a : α) (g : α → Except Trap β), ((Except.ok a : Except Trap α) >>= g) = g a := fun _ _ => rfl
+    have pok : ∀ {α : Type} (a : α), (pure a : Except Trap α) = Except.ok a := fun _ => rfl
+    have eq_c : ∀ (h : UInt8) (t : Str), «Eq.eq$Str» (Str.Cons h t) (Str.Cons h t) = (if (h == h) then («Eq.eq$Str» t t >>= fun z => pure z) else pure false) := fun _ _ => rfl
+    have app_c : ∀ (h : UInt8) (t b : Str), app (Str.Cons h t) b = (app t b >>= fun z => pure (Str.Cons h z)) := fun _ _ _ => rfl
+    have dec_c : ∀ (h : UInt8) (t : Str) (s d : UInt8) (l : UInt8), dec (Str.Cons h t) s d l = (if (decide ((«csv::step» s h d l) ≥ (4 : UInt8))) then pure Str.Nil else (if («csv::emits» s h d l) then (dec t («csv::step» s h d l) d l >>= fun z => pure (Str.Cons h z)) else (dec t («csv::step» s h d l) d l >>= fun z => pure z))) := fun _ _ _ _ _ => rfl
+    have rest_c : ∀ (h : UInt8) (t : Str) (s d : UInt8) (l : UInt8), rest (Str.Cons h t) s d l = (if (decide ((«csv::step» s h d l) ≥ (4 : UInt8))) then pure t else (rest t («csv::step» s h d l) d l >>= fun z => pure z)) := fun _ _ _ _ _ => rfl
+    have g1 : decide ((1 : UInt8) ≥ 4) = false := by decide
+    have g2 : decide ((2 : UInt8) ≥ 4) = false := by decide
+    have g3 : decide ((3 : UInt8) ≥ 4) = false := by decide
+    have eqr : ∀ y : Str, «Eq.eq$Str» y y = .ok true := by
+      intro y
+      induction y with
+      | Nil => rfl
+      | Cons h t ih => simp only [eq_c, ih, bok, pok, beq_self_eq_true, ite_true]
+    have hb : «csv::okDelim» d = true → «csv::ends» t d = true → (t == (34 : UInt8)) = false := by
+      intro hd ht
+      cases hq : (t == (34 : UInt8)) with
+      | false => rfl
+      | true =>
+        have h1 : t = 34 := by simpa using hq
+        subst h1
+        rw [okDelim_e] at hd; rw [ends_e] at ht
+        by_cases h2 : d = 34
+        · subst h2; exact absurd hd (by simp)
+        · have h3 : ((34 : UInt8) == d) = false := by simp [Ne.symm h2]
+          rw [h3] at ht; exact absurd ht (by decide)
+    have term : «csv::okDelim» d = true → «csv::ends» t d = true → ∀ s : UInt8, s = 0 ∨ s = 1 ∨ s = 3 → decide («csv::step» s t d l ≥ 4) = true := by
+      intro hd ht s hs
+      have h1 := hb hd ht
+      rw [ends_e] at ht
+      cases h2 : (t == d) with
+      | true => rcases hs with h | h | h <;> subst h <;> rw [step_e, h1, h2] <;> rfl
+      | false =>
+        have h3 : (if (t == (10 : UInt8)) then true else (t == (13 : UInt8))) = true := by
+          rw [h2] at ht; cases h4 : (t == (10 : UInt8)) <;> rw [h4] at ht <;> simpa using ht
+        rcases hs with h | h | h <;> subst h <;> rw [step_e, h1, h2, h3] <;> rfl
+    have special_e : ∀ (c : UInt8) (d : UInt8), «csv::special» c d = (if (if (if (c == d) then true else (c == (34 : UInt8))) then true else (c == (10 : UInt8))) then true else (c == (13 : UInt8))) := fun _ _ => rfl
+    have plain_c : ∀ (h : UInt8) (t : Str) (d : UInt8), plain (Str.Cons h t) d = (if (!(«csv::special» h d)) then (plain t d >>= fun z => pure z) else pure false) := fun _ _ _ => rfl
+    have sp : ∀ c : UInt8, «csv::special» c d = false → (c == d) = false ∧ (c == (34 : UInt8)) = false ∧ (c == (10 : UInt8)) = false ∧ (c == (13 : UInt8)) = false := by
+      intro c hc
+      rw [special_e] at hc
+      cases a1 : (c == d) <;> cases a2 : (c == (34 : UInt8)) <;> cases a3 : (c == (10 : UInt8)) <;> cases a4 : (c == (13 : UInt8)) <;> rw [a1, a2, a3, a4] at hc <;> first | exact ⟨rfl, rfl, rfl, rfl⟩ | exact absurd hc (by decide)
+    have sn : ∀ c : UInt8, «csv::special» c d = false → ∀ s : UInt8, s = 0 ∨ s = 1 → «csv::step» s c d l = 1 := by
+      intro c hc s hs
+      obtain ⟨a1, a2, a3, a4⟩ := sp c hc
+      rcases hs with h | h <;> subst h <;> rw [step_e, a1, a2, a3, a4] <;> rfl
+    have en : ∀ c : UInt8, «csv::special» c d = false → ∀ s : UInt8, s = 0 ∨ s = 1 → «csv::emits» s c d l = true := by
+      intro c hc s hs
+      have h1 := sn c hc s hs
+      rcases hs with h | h <;> subst h <;> rw [emits_e, h1] <;> rfl
+    have tot : ∀ f : Str, ∃ v, plain f d = .ok v := by
+      intro f
+      induction f with
+      | Nil => exact ⟨_, rfl⟩
+      | Cons h tl ih =>
+        obtain ⟨v, hv⟩ := ih
+        cases hs : «csv::special» h d with
+        | true => exact ⟨false, by simp only [plain_c, hs, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]⟩
+        | false => exact ⟨v, by simp only [plain_c, hs, hv, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]⟩
+    have key : «csv::okDelim» d = true → «csv::ends» t d = true → ∀ f : Str, plain f d = .ok true → ∀ s : UInt8, s = 0 ∨ s = 1 → ∃ w, app f (Str.Cons t r) = .ok w ∧ dec w s d l = .ok f ∧ rest w s d l = .ok r := by
+      intro hd ht f
+      induction f with
+      | Nil =>
+        intro _ s hs
+        have t3 := term hd ht s (by rcases hs with h | h <;> simp [h])
+        refine ⟨Str.Cons t r, rfl, ?_, ?_⟩
+        · simp only [dec_c, t3, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+        · simp only [rest_c, t3, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+      | Cons h tl ih =>
+        intro hp s hs
+        obtain ⟨v, hv⟩ := tot tl
+        cases hx : «csv::special» h d with
+        | true =>
+          simp only [plain_c, hx, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok] at hp
+          injection hp with hp; exact absurd hp (by decide)
+        | false =>
+          have hv2 : plain tl d = .ok true := by
+            simp only [plain_c, hx, hv, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok] at hp
+            rw [hv, hp]
+          obtain ⟨w, hw, hdec, hrest⟩ := ih hv2 1 (Or.inr rfl)
+          refine ⟨Str.Cons h w, ?_, ?_, ?_⟩
+          · simp only [app_c, hw, bok, pok]
+          · simp only [dec_c, sn h hx s hs, en h hx s hs, g1, hdec, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+          · simp only [rest_c, sn h hx s hs, g1, hrest, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+    obtain ⟨v, hv⟩ := tot f
+    cases hd : «csv::okDelim» d with
+    | false => simp only [ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+    | true =>
+      cases ht : «csv::ends» t d with
+      | false => simp only [ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+      | true =>
+        cases v with
+        | false => simp only [hv, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+        | true =>
+          obtain ⟨w, hw, hdec, hrest⟩ := key hd ht f hv 0 (Or.inl rfl)
+          have hx : plainText f t r = .ok w := hw
+          simp only [hv, hx, hdec, hrest, eqr, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]

@@ -1,0 +1,204 @@
+package csv
+
+// The engine that `parse`, `validate` and `Reader` share. Every state change goes through
+// `step`, and what belongs to a field is what `emits` says (machine.clvr).
+
+// Where the next record starts, how many records came before it, and the width every record
+// must have (0 while it is not fixed).
+internal data Cursor(val pos: U64, val row: U64, val width: U64)
+
+// Decoded field contents, one after the other, and the length of `bytes` after each field.
+internal data Fields(val bytes: Buf<U8>, val ends: Buf<U64>)
+
+// The end of one scanned record: where the next one starts and how many fields it has.
+internal data Scan(val next: U64, val fields: U64)
+
+// The offset of the first byte that starts no valid UTF-8 sequence; `b.len` when all of `b`
+// is UTF-8.
+internal fun utf8ErrorOffset(b: &Bytes): U64 {
+  val n = b.len
+  var i = 0u64
+  while (i < n) decreases (n -% i) {
+    val c = b[i]
+    if (c < 0x80u8) {
+      i = i + 1u64
+    } else {
+      if (c < 0xC2u8 || c > 0xF4u8) { return i }
+      val size = if (c < 0xE0u8) { 2u64 } else if (c < 0xF0u8) { 3u64 } else { 4u64 }
+      if (size > n - i) { return i }
+      val lo = if (c == 0xE0u8) { 0xA0u8 } else if (c == 0xF0u8) { 0x90u8 } else { 0x80u8 }
+      val hi = if (c == 0xEDu8) { 0x9Fu8 } else if (c == 0xF4u8) { 0x8Fu8 } else { 0xBFu8 }
+      if (b[i + 1u64] < lo || b[i + 1u64] > hi) { return i }
+      for (k in 2u64 until size) {
+        if (b[i + k] < 0x80u8 || b[i + k] > 0xBFu8) { return i }
+      }
+      i = i + size
+    }
+  }
+  n
+}
+
+internal fun hasBom(b: &Bytes): Bool =
+  b.len >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8
+
+// The checks made before the first record, and the offset at which it starts.
+internal fun startOf(input: &Bytes, c: &ParseConfig): Result<U64, CsvError> {
+  if (!okDelim(c.delimiter)) { return Err(CsvError(ErrorKind.InvalidDelimiter, 0u64, 0u64, 0u64)) }
+  if (c.requireUtf8 && !input.isUtf8()) {
+    return Err(CsvError(ErrorKind.InvalidUtf8, utf8ErrorOffset(input), 0u64, 0u64))
+  }
+  Ok(if (c.skipBom && hasBom(input)) { 3u64 } else { 0u64 })
+}
+
+// Scans the record that starts at `from`. When `keep` is set, the decoded bytes are appended
+// to `out.bytes` and the length of `out.bytes` after each field to `out.ends`.
+internal fun scanRecord(
+  input: &Bytes,
+  from: U64,
+  c: &ParseConfig,
+  row: U64,
+  out: &mut Fields,
+  keep: Bool
+): Result<Scan, CsvError> {
+  val d = c.delimiter
+  val l = if (c.lenient) { 1u8 } else { 0u8 }
+  val max = c.maxFieldBytes
+  val n = input.len
+  var s = 0u8
+  var i = from
+  var fields = 0u64
+  var flen = 0u64
+  var quoteAt = from
+  while (i < n) decreases (n -% i) {
+    val b = input[i]
+    val next = step(s, b, d, l)
+    if (next == S_BAD_QUOTE) {
+      return Err(CsvError(ErrorKind.UnexpectedQuote, i, row, fields))
+    }
+    if (next == S_BAD_AFTER) {
+      return Err(CsvError(ErrorKind.InvalidAfterQuote, i, row, fields))
+    }
+    if (next == S_FIELD) {
+      if (keep) { out.ends.push(out.bytes.len) }
+      fields = fields + 1u64
+      if (fields >= c.maxColumns) {
+        return Err(CsvError(ErrorKind.TooManyColumns, i, row, fields))
+      }
+      flen = 0u64
+      s = S_START
+      i = i + 1u64
+    } else if (next == S_RECORD) {
+      if (keep) { out.ends.push(out.bytes.len) }
+      var after = i + 1u64
+      if (b == CR && after < n && input[after] == LF) { after = after + 1u64 }
+      return Ok(Scan(after, fields + 1u64))
+    } else {
+      if (s == S_START && next == S_QUOTED) { quoteAt = i }
+      if (emits(s, b, d, l)) {
+        if (flen >= max) { return Err(CsvError(ErrorKind.FieldTooLong, i, row, fields)) }
+        if (keep) { out.bytes.push(b) }
+        flen = flen + 1u64
+      }
+      s = next
+      i = i + 1u64
+      // A run of bytes that `step` keeps in this state is field contents, copied at once.
+      if (s == S_PLAIN || s == S_QUOTED) {
+        val j = if (s == S_PLAIN) {
+          findStop(input, i, d, plainStop(d, l))
+        } else {
+          findQuote(input, i)
+        }
+        val run = j - i
+        if (run > max - flen) {
+          return Err(CsvError(ErrorKind.FieldTooLong, i + (max - flen), row, fields))
+        }
+        if (keep) { out.bytes.append(input.sub(i, run)) }
+        flen = flen + run
+        i = j
+      }
+    }
+  }
+  if (s == S_QUOTED) { return Err(CsvError(ErrorKind.UnterminatedQuote, quoteAt, row, fields)) }
+  if (keep) { out.ends.push(out.bytes.len) }
+  Ok(Scan(n, fields + 1u64))
+}
+
+// The offset at which field `col` of the record at `from` starts.
+internal fun fieldOffset(input: &Bytes, from: U64, c: &ParseConfig, col: U64): U64 {
+  val l = if (c.lenient) { 1u8 } else { 0u8 }
+  val n = input.len
+  var s = 0u8
+  var i = from
+  var k = 0u64
+  while (i < n && k < col) decreases (n -% i) {
+    val next = step(s, input[i], c.delimiter, l)
+    if (next == S_FIELD) {
+      k = k + 1u64
+      s = S_START
+    } else {
+      s = next
+    }
+    i = i + 1u64
+  }
+  i
+}
+
+// The names of the record just scanned (the fields from `first` on, the first of which
+// starts at `base` in `out.bytes`) must differ.
+internal fun checkHeader(
+  input: &Bytes,
+  from: U64,
+  c: &ParseConfig,
+  out: &Fields,
+  first: U64,
+  base: U64
+): Result<Unit, CsvError> {
+  var seen = Map<Bytes, U64>()
+  var at = base
+  for (k in first until out.ends.len) {
+    val name = out.bytes.sub(at, out.ends[k] - at).toBuf()
+    if (seen.contains(name)) {
+      val col = k - first
+      return Err(CsvError(ErrorKind.DuplicateHeader, fieldOffset(input, from, c, col), 0u64, col))
+    }
+    seen.set(name, k)
+    at = out.ends[k]
+  }
+  Ok(())
+}
+
+// Reads the record at the cursor: false at the end of the input. On an error the contents of
+// `out.bytes` and `out.ends` are unspecified. With `hasHeader`, `keep` must be set for record 0.
+internal fun advance(
+  input: &Bytes,
+  c: &ParseConfig,
+  cur: &mut Cursor,
+  out: &mut Fields,
+  keep: Bool
+): Result<Bool, CsvError> {
+  val n = input.len
+  var from = cur.pos
+  if (c.skipBlankLines) {
+    while (from < n && (input[from] == CR || input[from] == LF)) decreases (n -% from) {
+      from = from + 1u64
+    }
+  }
+  val row = cur.row
+  val width = cur.width
+  if (from >= n) {
+    cur = Cursor(n, row, width)
+    return Ok(false)
+  }
+  if (row >= c.maxRecords) { return Err(CsvError(ErrorKind.TooManyRecords, from, row, 0u64)) }
+  if (c.maxColumns == 0u64) { return Err(CsvError(ErrorKind.TooManyColumns, from, row, 0u64)) }
+  val first = out.ends.len
+  val base = out.bytes.len
+  val scan = scanRecord(input, from, c, row, out, keep)?
+  if (!c.flexible && width != 0u64 && scan.fields != width) {
+    val col = if (scan.fields < width) { scan.fields } else { width }
+    return Err(CsvError(ErrorKind.InconsistentWidth, from, row, col))
+  }
+  if (c.hasHeader && row == 0u64) { checkHeader(input, from, c, out, first, base)? }
+  cur = Cursor(scan.next, row + 1u64, if (width == 0u64) { scan.fields } else { width })
+  Ok(true)
+}

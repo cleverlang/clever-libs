@@ -1,0 +1,237 @@
+package csv
+
+// The writer. Everything is checked and measured first, so a call that fails writes nothing.
+
+// The number of bytes `f` takes between quotes: every quote is doubled.
+internal fun quoteCost(c: U8): U64 = select(c == 34u8, 2u64, 1u64)
+
+internal fun escLen(f: &Bytes, n: U64): U64 decreases (n) {
+  if (n == 0u64 || n > f.len) { 0u64 } else { escLen(f, n - 1u64) +% quoteCost(f[n - 1u64]) }
+}
+
+internal fun bodySize(f: &Bytes): U64
+  ensures result == escLen(f, f.len)
+    proof by simp
+{
+  var n = 0u64
+  for (i in 0u64 until f.len) invariant (n == escLen(f, i)) { n = n +% quoteCost(f[i]) }
+  n
+}
+
+// `a + b`, or null when it does not fit.
+internal fun addSize(a: U64, b: U64): U64? =
+  if (b > 0xFFFF_FFFF_FFFF_FFFFu64 - a) { null } else { Some(a + b) }
+
+internal fun isFormula(f: &Bytes): Bool = f.len > 0u64 && formulaLead(f[0u64])
+
+internal fun formulaLead(c: U8): Bool =
+  c == 61u8 || c == 43u8 || c == 45u8 || c == 64u8 || c == 9u8 || c == 13u8
+
+internal fun prefixed(f: &Bytes, c: &WriteConfig): Bool =
+  c.formulas == FormulaPolicy.Prefix && isFormula(f)
+
+// From this length on a field is searched 64 bytes at a time.
+internal const LONG: U64 = 64u64
+
+// Whether `f` is written between quotes. `only`: it is the only field of its record.
+internal fun needsQuotes(f: &Bytes, only: Bool, c: &WriteConfig): Bool {
+  if (c.quoteAll) { return true }
+  // A record that is one empty field would otherwise be a blank line.
+  if (only && f.len == 0u64) { return true }
+  // Unquoted, a leading BOM would be taken for the file's.
+  if (hasBom(f)) { return true }
+  // The formula prefix is an apostrophe, which may be the delimiter.
+  if (c.delimiter == 39u8 && prefixed(f, c)) { return true }
+  hasSpecial(f, c.delimiter)
+}
+
+// Whether some byte of `f` is `special`.
+internal fun hasSpecial(f: &Bytes, d: U8): Bool {
+  // A short field is cheaper to look at here than to hand to the search.
+  if (f.len >= LONG) { return findStopBlocks(f, 0u64, d, QUOTE) < f.len }
+  for (i in 0u64 until f.len) {
+    if (special(f[i], d)) { return true }
+  }
+  false
+}
+
+internal fun checkWriter(c: &WriteConfig): Result<Unit, CsvError> {
+  if (!okDelim(c.delimiter)) { return Err(CsvError(ErrorKind.InvalidDelimiter, 0u64, 0u64, 0u64)) }
+  Ok(())
+}
+
+internal fun checkWidth(width: U64, count: U64, row: U64): Result<Unit, CsvError> {
+  if (count != width) {
+    val col = if (count < width) { count } else { width }
+    return Err(CsvError(ErrorKind.InconsistentWidth, 0u64, row, col))
+  }
+  Ok(())
+}
+
+internal fun endingSize(c: &WriteConfig): U64 =
+  if (c.lineEnding == LineEnding.CrLf) { 2u64 } else { 1u64 }
+
+internal fun fieldSize(
+  f: &Bytes,
+  only: Bool,
+  c: &WriteConfig,
+  row: U64,
+  col: U64
+): Result<U64, CsvError> {
+  if (c.formulas == FormulaPolicy.Reject && isFormula(f)) {
+    return Err(CsvError(ErrorKind.FormulaRejected, 0u64, row, col))
+  }
+  val prefix = if (prefixed(f, c)) { 1u64 } else { 0u64 }
+  val body = if (needsQuotes(f, only, c)) {
+    addSize(bodySize(f), 2u64) ?: return Err(CsvError(ErrorKind.SizeOverflow, 0u64, row, col))
+  } else {
+    f.len
+  }
+  val size = addSize(body, prefix) ?: return Err(
+    CsvError(ErrorKind.SizeOverflow, 0u64, row, col)
+  )
+  Ok(size)
+}
+
+// Appends `f` up to and including its last quote, every quote doubled; returns how many
+// bytes of `f` that was.
+internal fun emitUpToQuotes(out: &mut Buf<U8>, f: &Bytes): U64 {
+  var from = 0u64
+  var at = findQuote(f, 0u64)
+  while (at < f.len) decreases (f.len -% at) {
+    out.append(f.sub(from, at + 1u64 - from))
+    out.push(QUOTE)
+    from = at + 1u64
+    at = findQuote(f, from)
+  }
+  from
+}
+
+// Writes one field that `fieldSize` has accepted.
+internal fun emitField(out: &mut Buf<U8>, f: &Bytes, only: Bool, c: &WriteConfig) {
+  emitAs(out, f, needsQuotes(f, only, c), c)
+}
+
+// `emitField` when it is already known whether `f` is written between quotes.
+internal fun emitAs(out: &mut Buf<U8>, f: &Bytes, quoted: Bool, c: &WriteConfig) {
+  if (quoted) { out.push(QUOTE) }
+  if (prefixed(f, c)) { out.push(39u8) }
+  if (quoted) {
+    var from = 0u64
+    if (f.len >= LONG) {
+      from = emitUpToQuotes(out, f)
+    } else {
+      for (i in 0u64 until f.len) {
+        if (f[i] == QUOTE) {
+          out.append(f.sub(from, i + 1u64 - from))
+          out.push(QUOTE)
+          from = i + 1u64
+        }
+      }
+    }
+    out.append(f.sub(from, f.len - from))
+    out.push(QUOTE)
+  } else {
+    out.append(f)
+  }
+}
+
+internal fun emitEnding(out: &mut Buf<U8>, c: &WriteConfig) {
+  if (c.lineEnding == LineEnding.CrLf) { out.push(CR) }
+  out.push(LF)
+}
+
+private fun sizeOfRow(rec: &Buf<Bytes>, c: &WriteConfig, row: U64): Result<U64, CsvError> {
+  if (rec.len == 0u64) { return Err(CsvError(ErrorKind.EmptyRecord, 0u64, row, 0u64)) }
+  var size = endingSize(c) + (rec.len - 1u64)
+  for (k in 0u64 until rec.len) {
+    val f = fieldSize(rec[k], rec.len == 1u64, c, row, k)?
+    size = addSize(size, f) ?: return Err(CsvError(ErrorKind.SizeOverflow, 0u64, row, k))
+  }
+  Ok(size)
+}
+
+private fun emitRecord(out: &mut Buf<U8>, rec: &Buf<Bytes>, c: &WriteConfig) {
+  for (k in 0u64 until rec.len) {
+    if (k > 0u64) { out.push(c.delimiter) }
+    emitField(out, rec[k], rec.len == 1u64, c)
+  }
+  emitEnding(out, c)
+}
+
+/// The number of bytes `rec` takes, its line ending included.
+fun recordSize(rec: &Buf<Bytes>, c: &WriteConfig): Result<U64, CsvError> {
+  checkWriter(c)?
+  sizeOfRow(rec, c, 0u64)
+}
+
+/// Appends the record and returns the number of bytes appended; on an error `out` is unchanged.
+fun appendRecord(out: &mut Buf<U8>, rec: &Buf<Bytes>, c: &WriteConfig): Result<U64, CsvError> {
+  val size = recordSize(rec, c)?
+  emitRecord(out, rec, c)
+  Ok(size)
+}
+
+// When it does not fit, the error is BufferTooSmall, its `offset` is the number of bytes
+// needed and nothing is written.
+/// Writes the record into `out` from offset `at` and returns the offset after it.
+fun writeRecord(
+  out: &mut Bytes,
+  at: U64,
+  rec: &Buf<Bytes>,
+  c: &WriteConfig
+): Result<U64, CsvError> {
+  val size = recordSize(rec, c)?
+  if (at > out.len || size > out.len - at) {
+    return Err(CsvError(ErrorKind.BufferTooSmall, size, 0u64, 0u64))
+  }
+  var text = Buf<U8>.withCapacity(size)
+  emitRecord(text, rec, c)
+  out.sub(at, size).copyFrom(text)
+  Ok(at + size)
+}
+
+/// The number of bytes `serializeWith` produces; every check it makes is made here.
+fun serializedSize(rows: &Buf<Buf<Bytes>>, c: &WriteConfig): Result<U64, CsvError> {
+  checkWriter(c)?
+  var total = 0u64
+  for (r in 0u64 until rows.len) {
+    if (rows[r].len == 0u64) { return Err(CsvError(ErrorKind.EmptyRecord, 0u64, r, 0u64)) }
+    checkWidth(rows[0u64].len, rows[r].len, r)?
+    val size = sizeOfRow(rows[r], c, r)?
+    total = addSize(total, size) ?: return Err(CsvError(ErrorKind.SizeOverflow, 0u64, r, 0u64))
+  }
+  Ok(total)
+}
+
+/// The rows written with `writeConfig()`; all rows must have the same number of fields.
+fun serialize(rows: &Buf<Buf<Bytes>>): Result<Bytes, CsvError> = serializeWith(rows, writeConfig())
+
+/// The rows written with `c`; all rows must have the same number of fields.
+fun serializeWith(rows: &Buf<Buf<Bytes>>, c: &WriteConfig): Result<Bytes, CsvError> {
+  val total = serializedSize(rows, c)?
+  var out = Buf<U8>.withCapacity(total)
+  for (r in 0u64 until rows.len) { emitRecord(out, rows[r], c) }
+  Ok(out)
+}
+
+/// `header` as record 0, then the rows, which must have as many fields as it.
+fun serializeWithHeader(
+  header: &Buf<Bytes>,
+  rows: &Buf<Buf<Bytes>>,
+  c: &WriteConfig
+): Result<Bytes, CsvError> {
+  checkWriter(c)?
+  var total = sizeOfRow(header, c, 0u64)?
+  for (r in 0u64 until rows.len) {
+    checkWidth(header.len, rows[r].len, r + 1u64)?
+    val size = sizeOfRow(rows[r], c, r + 1u64)?
+    total = addSize(total, size) ?: return Err(
+      CsvError(ErrorKind.SizeOverflow, 0u64, r + 1u64, 0u64)
+    )
+  }
+  var out = Buf<U8>.withCapacity(total)
+  emitRecord(out, header, c)
+  for (r in 0u64 until rows.len) { emitRecord(out, rows[r], c) }
+  Ok(out)
+}

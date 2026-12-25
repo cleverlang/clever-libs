@@ -1,0 +1,28 @@
+package example_serialize
+
+// Write rows as CSV. Fields are quoted only where needed.
+
+import csv.*
+
+fun row(a: &Bytes, b: &Bytes): Buf<Bytes> {
+  var r = Buf<Bytes>()
+  r.push(a.toBuf())
+  r.push(b.toBuf())
+  r
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, _, _, _, _) = io
+  var rows = Buf<Buf<Bytes>>()
+  rows.push(row(b"Ada", b"wrote \"Note G\""))
+  rows.push(row(b"Grace", b"1906, New York"))
+  val text = serialize(rows)
+  when (text) {
+    is Ok -> {
+      out.write(text.value)
+      val want = b"Ada,\"wrote \"\"Note G\"\"\"\r\nGrace,\"1906, New York\"\r\n"
+      if (text.value == want) { 0u8 } else { 1u8 }
+    }
+    is Err -> 1u8
+  }
+}

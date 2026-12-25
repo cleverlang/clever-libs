@@ -1,0 +1,26 @@
+package example_headers
+
+// Treat the first record as a header and read columns by name.
+
+import csv.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, _, _, _, _) = io
+  val c = parseConfig().copy(hasHeader = true)
+  val result = parseWith(b"name,born\nAda,1815\nGrace,1906\n", c)
+  when (result) {
+    is Ok -> {
+      var names = Buf<U8>()
+      for (row in 0u64 until result.value.rowCount()) {
+        val name = result.value.getByName(row, b"name")
+        if (name is Ok) {
+          out.println(name.value)
+          names.append(name.value)
+        }
+      }
+      val missing = result.value.requireColumn(b"died")
+      if (names == b"AdaGrace" && missing is Err) { 0u8 } else { 1u8 }
+    }
+    is Err -> 1u8
+  }
+}

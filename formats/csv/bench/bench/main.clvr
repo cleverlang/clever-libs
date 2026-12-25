@@ -1,0 +1,164 @@
+package bench
+
+// bench MODE REPS INNER < file
+//
+// Times INNER operations on the file, REPS times, and prints the nanoseconds of each.
+// Modes: parse (into a Table), reader (one Record, a copy of every field), validate,
+// serialize (the parsed table, `writeConfig()`). Mode check prints what was read, so that
+// the three implementations can be seen to do the same work. The result of each operation
+// is dropped inside the timed region.
+
+import csv.*
+
+@limits(heap = 4096 MiB)
+
+fun number(b: &Bytes): U64 {
+  var n = 0u64
+  for (i in 0u64 until b.len) { n = n * 10u64 + (b[i] - 48u8).toU64() }
+  n
+}
+
+// The number of records, or one more than the offset of the error.
+fun runParse(input: &Bytes): U64 {
+  val t = parseWith(input, parseConfig())
+  when (t) {
+    is Ok -> t.value.rowCount()
+    is Err -> t.error.offset + 1u64
+  }
+}
+
+fun runValidate(input: &Bytes): U64 {
+  val n = validate(input, parseConfig())
+  when (n) {
+    is Ok -> n.value
+    is Err -> n.error.offset + 1u64
+  }
+}
+
+// The total length of the copies made.
+fun drain(made: Reader, input: &Bytes): U64 {
+  var r = made
+  var rec = record()
+  var total = 0u64
+  var more = true
+  var left = input.len + 1u64
+  while (more && left > 0u64) decreases (left) {
+    left = left - 1u64
+    val got = r.next(input, rec)
+    when (got) {
+      is Err -> return total
+      is Ok -> more = got.value
+    }
+    if (more) {
+      for (k in 0u64 until rec.len()) {
+        val f = rec.get(k)
+        if (f is Ok) { total = total + f.value.len }
+      }
+    }
+  }
+  total
+}
+
+fun runReader(input: &Bytes): U64 {
+  val made = reader(parseConfig())
+  when (made) {
+    is Ok -> drain(made.value, input)
+    is Err -> 0u64
+  }
+}
+
+fun runSerialize(t: &Table): U64 {
+  val text = t.serialize(writeConfig())
+  when (text) {
+    is Ok -> text.value.len
+    is Err -> 0u64
+  }
+}
+
+fun put(line: &mut Buf<U8>, x: U64) {
+  line.push(32u8)
+  strFmtU64(line, x)
+}
+
+// `records fields bytes`, or `error offset`.
+fun checkLine(input: &Bytes): Bytes {
+  var line = Buf<U8>()
+  val t = parseWith(input, parseConfig())
+  when (t) {
+    is Err -> {
+      line.append(b"error")
+      put(line, t.error.offset)
+    }
+    is Ok -> {
+      var fields = 0u64
+      var bytes = 0u64
+      for (r in 0u64 until t.value.rowCount()) {
+        for (k in 0u64 until t.value.columnCount(r)!!) {
+          fields = fields + 1u64
+          bytes = bytes + t.value.get(r, k)!!.len
+        }
+      }
+      line.append(b"ok")
+      put(line, t.value.rowCount())
+      put(line, fields)
+      put(line, bytes)
+      val text = t.value.serialize(writeConfig())
+      if (text is Ok) { put(line, text.value.len) }
+    }
+  }
+  line
+}
+
+fun main(io: Io): U8 {
+  val (out, _, inp, _, clock, _, _, args) = io
+  var input = Buf<U8>()
+  var chunk = Bytes.zeros(1048576u64)
+  var more = true
+  var rounds = 0u64
+  while (more && rounds < 10000000u64) decreases (10000000u64 -% rounds) {
+    val n = inp.readSome(chunk)
+    input.append(chunk.sub(0u64, n))
+    more = n != 0u64
+    rounds = rounds + 1u64
+  }
+  val mode = args.bytes(0u64)
+  if (mode == b"check") {
+    out.println(checkLine(input))
+    return 0u8
+  }
+  val reps = number(args.bytes(1u64))
+  val inner = number(args.bytes(2u64))
+  var sink = 0u64
+  if (mode == b"serialize") {
+    val t = parseWith(input, parseConfig())
+    when (t) {
+      is Err -> return 1u8
+      is Ok -> {
+        for (rep in 0u64 until reps) {
+          val start = clock.now()
+          for (i in 0u64 until inner) { sink = sink +% runSerialize(t.value) }
+          out.printU64(clock.now() - start)
+        }
+      }
+    }
+  } else {
+    for (rep in 0u64 until reps) {
+      val start = clock.now()
+      for (i in 0u64 until inner) {
+        sink = sink +% (if (mode == b"parse") {
+          runParse(input)
+        } else if (mode == b"reader") {
+          runReader(input)
+        } else {
+          runValidate(input)
+        })
+      }
+      out.printU64(clock.now() - start)
+    }
+  }
+  var line = Buf<U8>()
+  line.append(b"sink")
+  put(line, sink)
+  out.println(line)
+  0u8
+}

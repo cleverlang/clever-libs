@@ -1,0 +1,34 @@
+package example_config
+
+// Another delimiter, blank lines skipped, uneven records accepted, and limits for input that
+// is not trusted. Then write the table with a tab delimiter.
+
+import csv.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, _, _, _, _) = io
+  val c = parseConfig().copy(
+    delimiter = 59u8,
+    flexible = true,
+    skipBlankLines = true,
+    requireUtf8 = true,
+    maxFieldBytes = 1024u64,
+    maxColumns = 100u64,
+    maxRecords = 10_000u64
+  )
+  val result = parseWith(b"a;b;c\n\nd;e;f\n", c)
+  when (result) {
+    is Ok -> {
+      val w = writeConfig().copy(delimiter = 9u8, lineEnding = LineEnding.Lf)
+      val text = result.value.serialize(w)
+      when (text) {
+        is Ok -> {
+          out.write(text.value)
+          if (text.value == b"a\tb\tc\nd\te\tf\n") { 0u8 } else { 1u8 }
+        }
+        is Err -> 1u8
+      }
+    }
+    is Err -> 1u8
+  }
+}

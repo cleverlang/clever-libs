@@ -1,0 +1,156 @@
+package csv
+
+// Tests of the internal functions. The behavior of the public API is tested by tests/unit.
+
+// The next state for one byte of each class, in states 0..3: quote, delimiter, CR, LF, other.
+internal fun rowIs(s: U8, d: U8, l: U8, want: &Bytes): Bool {
+  var bytes = Buf<U8>()
+  bytes.push(QUOTE)
+  bytes.push(d)
+  bytes.push(CR)
+  bytes.push(LF)
+  bytes.push(120u8)
+  for (i in 0u64 until 5u64) {
+    if (step(s, bytes[i], d, l) != want[i] - 48u8) { return false }
+  }
+  true
+}
+
+test "every transition, strict" {
+  for (d in 0u64 until 2u64) {
+    val delim = if (d == 0u64) { 44u8 } else { 9u8 }
+    check(rowIs(S_START, delim, 0u8, b"24551"))
+    check(rowIs(S_PLAIN, delim, 0u8, b"64551"))
+    check(rowIs(S_QUOTED, delim, 0u8, b"32222"))
+    check(rowIs(S_AFTER, delim, 0u8, b"24557"))
+  }
+}
+
+test "every transition, lenient" {
+  for (d in 0u64 until 2u64) {
+    val delim = if (d == 0u64) { 44u8 } else { 59u8 }
+    check(rowIs(S_START, delim, 1u8, b"24551"))
+    check(rowIs(S_PLAIN, delim, 1u8, b"14551"))
+    check(rowIs(S_QUOTED, delim, 1u8, b"32222"))
+    check(rowIs(S_AFTER, delim, 1u8, b"24551"))
+  }
+}
+
+test "end states stay" {
+  for (s in 4u64 until 8u64) {
+    for (c in 0u64 until 256u64) {
+      checkEq(step(s.truncU8(), c.truncU8(), 44u8, 0u8), s.truncU8())
+    }
+  }
+}
+
+test "emits, every state and byte, both modes" {
+  for (s in 0u64 until 4u64) {
+    for (c in 0u64 until 256u64) {
+      for (l in 0u64 until 2u64) {
+        val state = s.truncU8()
+        val b = c.truncU8()
+        val want = if (state == S_QUOTED) {
+          b != QUOTE
+        } else if (state == S_AFTER && b == QUOTE) {
+          true
+        } else {
+          step(state, b, 44u8, l.truncU8()) == S_PLAIN
+        }
+        check(emits(state, b, 44u8, l.truncU8()) == want)
+      }
+    }
+  }
+}
+
+test "valid delimiters, all bytes" {
+  var valid = 0u64
+  for (c in 0u64 until 256u64) {
+    val d = c.truncU8()
+    check(okDelim(d) == (c < 128u64 && c != 34u64 && c != 10u64 && c != 13u64))
+    if (okDelim(d)) { valid = valid + 1u64 }
+  }
+  checkEq(valid, 125u64)
+}
+
+test "UTF-8 offset" {
+  checkEq(utf8ErrorOffset(b""), 0u64)
+  checkEq(utf8ErrorOffset(b"a\xC3\xA9\xF0\x9F\x98\x80"), 7u64)
+  checkEq(utf8ErrorOffset(b"a\x80"), 1u64)
+  checkEq(utf8ErrorOffset(b"ab\xC0\xAF"), 2u64)
+  checkEq(utf8ErrorOffset(b"\xC3"), 0u64)
+  checkEq(utf8ErrorOffset(b"x\xE2\x82"), 1u64)
+  checkEq(utf8ErrorOffset(b"x\xED\xA0\x80"), 1u64)
+  checkEq(utf8ErrorOffset(b"x\xE0\x80\x80"), 1u64)
+  checkEq(utf8ErrorOffset(b"x\xF4\x90\x80\x80"), 1u64)
+  checkEq(utf8ErrorOffset(b"x\xF5\x80\x80\x80"), 1u64)
+}
+
+internal fun agreesAfter(lead: U8, second: U8, third: U8, fourth: U8): Bool {
+  var b = Buf<U8>()
+  b.push(lead)
+  b.push(second)
+  b.push(third)
+  b.push(fourth)
+  (utf8ErrorOffset(b) == b.len) == b.isUtf8()
+}
+
+// Every lead byte with continuation bytes around the boundaries, and every second byte after
+// the lead bytes that restrict it.
+test "UTF-8 offset agrees with isUtf8" {
+  val tails = b"\x00\x7F\x80\x8F\x90\x9F\xA0\xBF\xC0\xFF"
+  for (lead in 0xC0u64 until 0x100u64) {
+    for (i in 0u64 until tails.len) {
+      for (j in 0u64 until tails.len) {
+        check(agreesAfter(lead.truncU8(), tails[i], tails[j], 0x80u8))
+        check(agreesAfter(lead.truncU8(), tails[i], 0x80u8, tails[j]))
+      }
+    }
+  }
+  val special = b"\xE0\xED\xF0\xF4"
+  for (i in 0u64 until special.len) {
+    for (second in 0u64 until 256u64) {
+      check(agreesAfter(special[i], second.truncU8(), 0x80u8, 0x80u8))
+    }
+  }
+}
+
+test "addSize at the largest sum" {
+  val max = 0xFFFF_FFFF_FFFF_FFFFu64
+  checkEq(addSize(max - 1u64, 1u64), Some(max))
+  checkEq(addSize(0u64, max), Some(max))
+  val over: U64? = addSize(max, 1u64)
+  val none: U64? = null
+  checkEq(over, none)
+}
+
+// `validate` relies on this to store no contents.
+test "a scan that does not keep stores nothing" {
+  var out = Fields(Buf<U8>(), Buf<U64>())
+  val c = parseConfig()
+  val r = scanRecord(b"ab,\"c\"\"d\",e\nf", 0u64, c, 0u64, out, false)
+  check(r is Ok)
+  // a record that the end of the input ends
+  val last = scanRecord(b"ab", 0u64, c, 0u64, out, false)
+  check(last is Ok)
+  checkEq(out.bytes.len, 0u64)
+  checkEq(out.ends.len, 0u64)
+}
+
+// Lengths across the 16-byte head and the 64-byte blocks, with a match at every position. The
+// matching byte and the start take turns, to stay within the interpreter's step budget.
+test "the run searches agree with the byte loop" {
+  val lengths = b"\x00\x01\x0F\x10\x11\x3F\x40\x41\x4F\x50\x51\x7F\x80\x81\x8F\x90\x91\xC8"
+  val hits = b",\"\r\n"
+  for (k in 0u64 until lengths.len) {
+    val n = lengths[k].toU64()
+    for (at in 0u64 until n + 1u64) {
+      var b = Buf<U8>()
+      for (i in 0u64 until n) { b.push(if (i == at) { hits[at % 4u64] } else { 97u8 }) }
+      val from = at % 3u64
+      checkEq(findStop(b, from, 44u8, 34u8), stopByByte(b, from, 44u8, 34u8))
+      checkEq(findStop(b, from, 44u8, 44u8), stopByByte(b, from, 44u8, 44u8))
+      checkEq(findQuote(b, from), quoteByByte(b, from))
+    }
+  }
+}
