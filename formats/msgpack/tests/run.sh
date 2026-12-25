@@ -13,7 +13,8 @@
 #     Rust rmp and rmp-serde, @msgpack/msgpack)
 #  5. fuzzing the C under ASan and UBSan, fixed seeds, under a time limit
 #  6. dist/ is current; its wasm agrees with the native library; C, Python and Rust hosts call it
-#  7. with --full: planted bugs (tests/mutants.py) are caught
+#  7. every code block of README.md is from examples/, which compile and run
+#  8. with --full: planted bugs (tests/mutants.py) are caught
 #
 # Needs: clever, clang, node, npm, cargo, python3. A venv (.venv), tests/js/node_modules and
 # tests/rust/target are made from the pinned requirements and lock files.
@@ -95,6 +96,14 @@ diff -r dist "$OUT/dist" > /dev/null || fail "dist/ is not current: run tools/di
 echo "   dist/ is current"
 .venv/bin/python tests/wasm.py dist/clever_msgpack.wasm | sed 's/^/   /' || fail "wasm against native"
 tests/ffi/run.sh "$OUT/ffi" | sed 's/^/   /' || fail "host smoke tests"
+
+step "examples"
+python3 tests/readme.py | sed 's/^/   /' || fail "README blocks"
+(cd examples/quickstart && clever run main.clvr main) > "$OUT/quickstart.log" 2>&1 && grep -qx ok "$OUT/quickstart.log" || { cat "$OUT/quickstart.log"; fail "examples/quickstart"; }
+clang -std=c11 -O2 -Wall -Wextra -Werror -c dist/clever_msgpack.c -o "$OUT/dist.o"
+clang -std=c11 -Wall -Wextra -Werror -Idist examples/host.c "$OUT/dist.o" -o "$OUT/host" || fail "clang: examples/host.c"
+"$OUT/host" | diff -u <(printf -- '-300\nhi\nerror 3 at 0\n') - || fail "examples/host.c"
+echo "   examples/quickstart and examples/host.c run"
 
 if [[ $full == 1 ]]; then
   step "planted bugs"

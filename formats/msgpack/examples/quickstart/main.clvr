@@ -1,0 +1,86 @@
+package quickstart
+
+import msgpack.*
+
+// {"id": 7, "tags": ["a", "b"]} into `out`: the length, or the first error.
+fun encode(out: &mut Bytes): U64 {
+  var at = 0u64
+  var r = putMap(out, at, 2u64)
+  if (isError(r)) { return r }; at = at +% r
+  r = putStr(out, at, b"id")
+  if (isError(r)) { return r }; at = at +% r
+  r = putUint(out, at, 7u64)
+  if (isError(r)) { return r }; at = at +% r
+  r = putStr(out, at, b"tags")
+  if (isError(r)) { return r }; at = at +% r
+  r = putArray(out, at, 2u64)
+  if (isError(r)) { return r }; at = at +% r
+  r = putStr(out, at, b"a")
+  if (isError(r)) { return r }; at = at +% r
+  r = putStr(out, at, b"b")
+  if (isError(r)) { return r }
+  at +% r
+}
+
+// Is the span of `src` equal to `key`? Spans point into the input: nothing is copied.
+fun isKey(src: &Bytes, off: U64, len: U64, key: &Bytes): Bool {
+  if (off > src.len || len > src.len - off) { return false }
+  same(src.sub(off, len), key)
+}
+fun same(a: &Bytes, b: &Bytes): Bool = a == b
+
+// The position of the value under the string `key` in the map at `pos`, or an error: TYPE when
+// there is no map there, a key is not a str, or no key matches.
+fun find(src: &Bytes, pos: U64, key: &Bytes): U64 {
+  var word = [0u64; 1]
+  var p = getWord(src, pos, K_MAP, word)
+  if (isError(p)) { return p }
+  var span = [0u64; 2]
+  for (i in 0u64 until word[0u64]) {
+    val v = getSpan(src, p, K_STR, span)
+    if (isError(v)) { return v }
+    if (isKey(src, span[0u64], span[1u64], key)) { return v }
+    p = skip(src, v, 64u64)   // over the value, however deeply it nests
+    if (isError(p)) { return p }
+  }
+  err(E_TYPE, pos)
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, _, _, _, _) = io
+  var buf = [0u8; 64]
+  val n = encode(buf)
+  if (isError(n) || n > 64u64) { return 1u8 }
+  val bad = read(buf.sub(0u64, n))
+  if (bad == 0u8) { out.println(b"ok") }
+  bad
+}
+
+fun read(msg: &Bytes): U8 {
+  val n = msg.len
+
+  // untrusted input: check it whole, with limits, before reading it
+  if (validate(msg, 0u64, 16u64, 1000u64, 1u64) != n) { return 2u8 }
+
+  var word = [0u64; 1]
+  val id = find(msg, 0u64, b"id")
+  if (isError(id) || isError(getInteger(msg, id, false, word)) || word[0u64] != 7u64) { return 3u8 }
+
+  // every item of the array under "tags", by cursor
+  var tok = [0u64; 4]
+  var p = find(msg, 0u64, b"tags")
+  p = next(msg, p, tok)
+  if (isError(p) || tok[0u64] != K_ARRAY) { return 4u8 }
+  for (i in 0u64 until tok[1u64]) {
+    var item = [0u64; 4]
+    p = next(msg, p, item)
+    if (isError(p)) { return 5u8 }
+  }
+  if (p != n) { return 6u8 }
+
+  // an error names a code and the offset of the item
+  if (n < 3u64) { return 7u8 }
+  val cut = validate(msg.sub(0u64, 3u64), 0u64, 16u64, 1000u64, 1u64)
+  if (errCode(cut) != E_TRUNCATED || errPos(cut) != 1u64) { return 7u8 }
+  0u8
+}
