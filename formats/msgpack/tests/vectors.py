@@ -126,9 +126,8 @@ def cuts(n):
     return sorted({*range(300), *range(n - 300, n), *range(300, n - 300, 101)})
 
 
-def prefixes():
-    """Every proper prefix of each vector is TRUNCATED, for every reader that accepts the whole."""
-    out, n_prefix = words(), 0
+def wholes():
+    """(name, a complete value, its typed getter or None): what the prefix tests cut."""
     whole = [(name, want, getter) for name, op, _, want, _, (getter, _) in V if op not in ("array", "map")]
     # containers, complete: their elements (nil) follow the header
     for name, op, args, want, _, (getter, _) in V:
@@ -136,6 +135,12 @@ def prefixes():
             whole.append((name + " filled", want + b"\xc0" * (args[0] * (2 if op == "map" else 1)), None))
     nested = H("95") + H("82a16b91c3a178d30000000000000001") + H("a26869") + H("cd0102") + H("d6ff00000001") + H("c70105aa")
     whole.append(("nested", nested, None))
+    return whole
+
+
+def prefixes():
+    """Every proper prefix of each vector is TRUNCATED, for every reader that accepts the whole."""
+    out, n_prefix, whole = words(), 0, wholes()
     for name, data, getter in whole:
         src = raw(data)
         eq(L.skip(src, len(data), 0, 64), len(data), name + " whole skip")
@@ -151,6 +156,26 @@ def prefixes():
                     eq(L.next(cut, k, 0, out, 4), err(M.TRUNCATED, 0), f"{name} prefix {k} next")
             n_prefix += 1
     return n_prefix
+
+
+def utf8_pairs():
+    """Every first and second byte, the character completed with continuation bytes, against
+    Python's UTF-8 decoder: a wrong table entry rejects or admits some pair."""
+    n = 0
+    for lead in range(256):
+        tail = b"\x80" * (2 if 0xF0 <= lead else 1 if 0xE0 <= lead else 0)
+        for second in range(256):
+            payload = b"x" * (second % 17) + bytes([lead, second]) + (tail if lead >= 0xC0 else b"")
+            try:
+                payload.decode("utf-8")
+                want = True
+            except UnicodeDecodeError:
+                want = False
+            d = M.str_header(len(payload)) + payload
+            r = L.validate(raw(d), len(d), 0, 0, 0, 1)
+            eq(r, len(d) if want else err(M.UTF8, 0), f"utf8 pair {lead:02x} {second:02x}")
+            n += 1
+    return n
 
 
 def rules():
@@ -308,7 +333,13 @@ def rules():
 
 
 if __name__ == "__main__":
+    if "--corpus" in sys.argv:  # for tests/fuzz.c: u32 little-endian length, then the value
+        with open(sys.argv[sys.argv.index("--corpus") + 1], "wb") as f:
+            for _, data, _ in wholes():
+                f.write(struct.pack("<I", len(data)) + data)
+        sys.exit()
     exact()
     n = prefixes()
     rules()
-    print(f"vectors: {len(V)} exact vectors, {n} prefixes, {checks} checks: ok")
+    pairs = utf8_pairs()
+    print(f"vectors: {len(V)} exact vectors, {n} prefixes, {pairs} UTF-8 byte pairs, {checks} checks: ok")

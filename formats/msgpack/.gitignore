@@ -2,3 +2,5 @@ out/
 .venv/
 __pycache__/
 *.proofs.json
+tests/rust/target/
+tests/js/node_modules/
