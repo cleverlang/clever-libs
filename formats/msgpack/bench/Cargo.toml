@@ -1,0 +1,23 @@
+# This library (the C of `clever c`, linked as a static library) against rmp and rmp-serde.
+# See ../BENCHMARKS.md. No LTO: the calls into the library are opaque, rmp's are inlined.
+[package]
+name = "msgpack-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "msgpack-bench"
+path = "main.rs"
+
+[dependencies]
+rmp = "=0.8.15"
+rmp-serde = "=1.3.1"
+serde = "1"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = false
+
+[workspace]
