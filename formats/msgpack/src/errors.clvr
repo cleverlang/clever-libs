@@ -1,0 +1,28 @@
+package msgpack
+
+// Results are U64. Below 2^63: success. Otherwise 2^63 | code << 48 | offset (the low 48 bits).
+// Decoding reports the start of the item in error; encoding reports the requested offset.
+// The codes are stable.
+
+const E_TRUNCATED: U64 = 1u64   // more input could make it valid
+const E_MARKER: U64 = 2u64      // the byte 0xc1
+const E_TYPE: U64 = 3u64        // a typed getter met another family
+const E_OUTPUT: U64 = 4u64      // the output buffer (or result slice) is too small
+const E_RANGE: U64 = 5u64       // an integer does not fit the requested type
+const E_LENGTH: U64 = 6u64      // a length or count the wire format cannot represent
+const E_UTF8: U64 = 7u64        // a str that is not UTF-8
+const E_TOO_LARGE: U64 = 8u64   // an input or buffer over 2^31-1 bytes
+const E_DEPTH: U64 = 9u64       // containers nested deeper than the limit
+const E_COUNT: U64 = 10u64      // a container over the configured count limit
+const E_TIMESTAMP: U64 = 11u64  // a malformed timestamp
+const E_CONFIG: U64 = 12u64     // a bad limit or unknown flag
+const E_TRAILING: U64 = 13u64   // bytes after the value
+
+const ERR_BIT: U64 = 0x8000_0000_0000_0000u64
+const POS_MASK: U64 = 0xFFFF_FFFF_FFFFu64
+const MAX_LEN: U64 = 0x7FFF_FFFFu64
+
+inline fun err(code: U64, pos: U64): U64 = ERR_BIT | ((code & 0x7FFFu64) << 48) | (pos & POS_MASK)
+inline fun isError(r: U64): Bool = r >= ERR_BIT
+inline fun errCode(r: U64): U64 = if (r >= ERR_BIT) { (r >> 48) & 0x7FFFu64 } else { 0u64 }
+inline fun errPos(r: U64): U64 = if (r >= ERR_BIT) { r & POS_MASK } else { 0u64 }

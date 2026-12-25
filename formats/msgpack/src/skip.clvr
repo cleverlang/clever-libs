@@ -1,0 +1,65 @@
+package msgpack
+
+// One traversal for skip and validate: an explicit stack of the values still to read in each
+// open container, so neither recursion nor allocation.
+
+const STACK: U64 = 128u64
+const F_NO_TRAILING: U64 = 1u64
+const F_NO_UTF8: U64 = 2u64
+
+// The position after the value at `start`, or an error. `maxDepth` containers may be open at
+// once (0: scalars only); a container may hold at most `maxCount` elements (map: entries).
+fun walk(src: &Bytes, start: U64, maxDepth: U64, maxCount: U64, utf8: Bool, timestamps: Bool): U64 {
+  val end = src.len
+  if (end > MAX_LEN) { return err(E_TOO_LARGE, start) }
+  if (maxDepth > STACK) { return err(E_CONFIG, start) }
+  var rem = [0u64; 128]
+  var d = 0u64
+  var left = 1u64
+  var p = start
+  while (p < end) decreases (end - p) {
+    val (np, kind, value, off, ty) = item(src, p)
+    if (isError(np)) { return np }
+    if (np <= p || np > end) { return err(E_TRUNCATED, p) }
+    if (utf8 && kind == K_STR && !utf8Ok(src, off, value)) { return err(E_UTF8, p) }
+    if (timestamps && kind == K_EXT && ty == TS_TYPE) {
+      val (ok, sec, nsec) = tsRead(src, off, value)
+      if (!ok) { return err(E_TIMESTAMP, p) }
+    }
+    left = left -% 1u64
+    var inner = 0u64
+    if (kind == K_ARRAY || kind == K_MAP) {
+      if (d >= maxDepth || d >= STACK) { return err(E_DEPTH, p) }
+      if (value > maxCount) { return err(E_COUNT, p) }
+      // a count is below 2^32, so twice it does not wrap
+      inner = if (kind == K_MAP) { (value & MAX_U32) << 1 } else { value }
+      // every element takes a byte at least
+      if (inner > end - np) { return err(E_TRUNCATED, p) }
+    }
+    p = np
+    if (inner != 0u64) {
+      rem[d & 127u64] = left
+      d = d +% 1u64
+      left = inner
+    } else {
+      while (left == 0u64 && d > 0u64) decreases (d) {
+        d = d - 1u64
+        left = rem[d & 127u64]
+      }
+    }
+    if (left == 0u64 && d == 0u64) { return p }
+  }
+  err(E_TRUNCATED, p)
+}
+
+fun skip(src: &Bytes, pos: U64, maxDepth: U64): U64 =
+  walk(src, pos, maxDepth, 0xFFFF_FFFF_FFFF_FFFFu64, false, false)
+
+fun validate(src: &Bytes, pos: U64, maxDepth: U64, maxCount: U64, flags: U64): U64 {
+  if (src.len > MAX_LEN) { return err(E_TOO_LARGE, pos) }
+  if (flags > (F_NO_TRAILING | F_NO_UTF8)) { return err(E_CONFIG, pos) }
+  val r = walk(src, pos, maxDepth, maxCount, (flags & F_NO_UTF8) == 0u64, true)
+  if (isError(r)) { return r }
+  if ((flags & F_NO_TRAILING) != 0u64 && r != src.len) { return err(E_TRAILING, r) }
+  r
+}
