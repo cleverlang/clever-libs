@@ -9,9 +9,14 @@
 #     and is exactly tests/tested_laws.txt
 #  3. obligations: every export @noabort(strict) and proven, exactly tests/noabort.expect; no
 #     trap site for C or wasm; `--require-noabort` builds of both; the wasm has no imports
-#  4. exact vectors, every prefix, error rules; differential tests (model, Python msgpack)
+#  4. exact vectors, every prefix, error rules; differential tests (model, Python msgpack,
+#     Rust rmp and rmp-serde, @msgpack/msgpack)
+#  5. fuzzing the C under ASan and UBSan, fixed seeds, under a time limit
+#  6. dist/ is current; its wasm agrees with the native library; C, Python and Rust hosts call it
+#  7. with --full: planted bugs (tests/mutants.py) are caught
 #
-# Needs: clever, clang, node, python3 (a venv with tests/requirements.txt is made in .venv).
+# Needs: clever, clang, node, npm, cargo, python3. A venv (.venv), tests/js/node_modules and
+# tests/rust/target are made from the pinned requirements and lock files.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CLEVER_TV=strict
@@ -72,4 +77,28 @@ export MSGPACK_LIB="$lib"
 for seed in $([[ $full == 1 ]] && echo "1 2 3" || echo 1); do
   .venv/bin/python tests/difftest.py --seed "$seed" --n $([[ $full == 1 ]] && echo 20000 || echo 3000) | sed 's/^/   /' || fail "difftest seed $seed"
 done
+.venv/bin/python tests/peers.py --n $([[ $full == 1 ]] && echo 10000 || echo 1000) --seed 1 | sed 's/^/   /' || fail "peers"
+
+step "fuzz (ASan, UBSan)"
+san=(-std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
+clang "${san[@]}" -c "$OUT/msgpack.c" -o "$OUT/msgpack-san.o" || fail "clang: sanitized C"
+clang "${san[@]}" -Wall -Wextra -Werror -I"$OUT" tests/fuzz.c "$OUT/msgpack-san.o" -o "$OUT/fuzz" || fail "clang: fuzz.c"
+.venv/bin/python tests/vectors.py --corpus "$OUT/corpus.bin" || fail "corpus"
+for seed in $([[ $full == 1 ]] && echo "1 2 3" || echo 1); do
+  perl -e 'alarm shift; exec @ARGV' 900 "$OUT/fuzz" "$OUT/corpus.bin" "$seed" \
+    $([[ $full == 1 ]] && echo "1000000 --full" || echo 100000) | sed 's/^/   /' || fail "fuzz seed $seed"
+done
+
+step "dist and hosts"
+tools/dist.sh "$OUT/dist" > "$OUT/dist.log" || { cat "$OUT/dist.log"; fail "tools/dist.sh"; }
+diff -r dist "$OUT/dist" > /dev/null || fail "dist/ is not current: run tools/dist.sh"
+echo "   dist/ is current"
+.venv/bin/python tests/wasm.py dist/clever_msgpack.wasm | sed 's/^/   /' || fail "wasm against native"
+tests/ffi/run.sh "$OUT/ffi" | sed 's/^/   /' || fail "host smoke tests"
+
+if [[ $full == 1 ]]; then
+  step "planted bugs"
+  .venv/bin/python tests/mutants.py > "$OUT/mutants.log" 2>&1 || { cat "$OUT/mutants.log"; fail "mutants"; }
+  sed 's/^/   /' "$OUT/mutants.log"
+fi
 echo "== ok"

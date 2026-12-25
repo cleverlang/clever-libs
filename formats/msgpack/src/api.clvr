@@ -42,6 +42,8 @@ export fun clever_msgpack_put_bin_header(out: &mut Bytes, off: U64, len: U64): U
 export fun clever_msgpack_put_array(out: &mut Bytes, off: U64, count: U64): U64 = putArray(out, off, count)
 @noabort(strict)
 export fun clever_msgpack_put_map(out: &mut Bytes, off: U64, entries: U64): U64 = putMap(out, off, entries)
+// `ty` is only ever used as its low byte. Keep it so: `clever header` declares int8_t where the C
+// of `clever c` 0.4.2 takes uint8_t, and may rely on a zero-extended argument it does not get.
 @noabort(strict)
 export fun clever_msgpack_put_ext(out: &mut Bytes, off: U64, ty: I8, payload: &Bytes): U64 =
   putExt(out, off, ty.truncU8().toU64(), payload)
