@@ -178,6 +178,21 @@ def utf8_pairs():
     return n
 
 
+def utf8_long():
+    """Long spans: the all-ASCII shortcut takes 64 bytes a step and ends on the last 64."""
+    for n in (63, 64, 65, 127, 128, 129, 200):
+        for at in range(n):
+            for bad in (b"\x80", b"\xc3"):
+                s = b"a" * at + bad + b"a" * (n - at - 1)
+                d = (bytes([0xD9, n])) + s
+                eq(L.validate(raw(d), len(d), 0, 64, 99, 0), err(M.UTF8, 0), f"utf8 long {n} {at} {bad}")
+                eq(put("str", s)[0], err(M.UTF8, 0), f"utf8 long put {n} {at} {bad}")
+            if at + 2 <= n:
+                s = b"a" * at + "é".encode() + b"a" * (n - at - 2)
+                d = bytes([0xD9, n]) + s
+                eq(L.validate(raw(d), len(d), 0, 64, 99, 0), len(d), f"utf8 long good {n} {at}")
+
+
 def rules():
     out = words()
 
@@ -342,4 +357,5 @@ if __name__ == "__main__":
     n = prefixes()
     rules()
     pairs = utf8_pairs()
+    utf8_long()
     print(f"vectors: {len(V)} exact vectors, {n} prefixes, {pairs} UTF-8 byte pairs, {checks} checks: ok")

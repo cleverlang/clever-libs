@@ -1,6 +1,7 @@
 package msgpack
 
-// Copied from formats/proto/src/utf8.clvr (see NOTICE), without its in-line short-string paths.
+// utf8Full and klErrors are copied from formats/proto/src/utf8.clvr (see NOTICE), without its
+// in-line short-string paths; allAscii is added here.
 
 // UTF-8 validation of a span (RFC 3629) by Keiser & Lemire's lookup algorithm ("Validating
 // UTF-8 in less than one instruction per byte", 2021): three nibble lookups per 16 bytes flag
@@ -22,9 +23,29 @@ inline fun klErrors(x: Vec<U8, 16>, prev: Vec<U8, 16>): Vec<U8, 16> {
 
 inline fun hi7(v: Vec<U8, 16>): Bool = anyNonZero(v & Vec<U8, 16>.splat(128))
 
+// the 64 bytes at o, or-ed together; all high bits set ("not ASCII") if they are not all in b
+inline fun or64(b: &Bytes, o: U64): Vec<U8, 16> {
+  if (b.len < 64u64 || o > b.len - 64u64) { return Vec<U8, 16>.splat(128) }
+  (Vec<U8, 16>.loadLe(b, o) | Vec<U8, 16>.loadLe(b, o +% 16u64))
+  | (Vec<U8, 16>.loadLe(b, o +% 32u64) | Vec<U8, 16>.loadLe(b, o +% 48u64))
+}
+
+// Is b[off .. off + n) all ASCII? Only asked of 64 bytes or more (false below that): 64 bytes
+// a step, the last step being the last 64 bytes of the span.
+fun allAscii(b: &Bytes, off: U64, n: U64): Bool {
+  if (off > b.len || n > b.len - off || n < 64u64) { return false }
+  val last = off + n - 64u64
+  var o = off
+  while (o <= last) decreases (last + 64u64 - o) {
+    if (hi7(or64(b, o))) { return false }
+    o = o +% 64u64
+  }
+  !hi7(or64(b, last))
+}
+
 // Is b[off .. off + n) UTF-8? 16 bytes a step; the last step is the bytes left (perhaps none)
 // and zeros, so a character that is cut off there is a lead followed by a 0.
-fun utf8Ok(b: &Bytes, off: U64, n: U64): Bool {
+fun utf8Full(b: &Bytes, off: U64, n: U64): Bool {
   if (off > b.len || n > b.len - off) { return false }
   val stop = off + n
   val z = Vec<U8, 16>.splat(0)
@@ -49,4 +70,10 @@ fun utf8Ok(b: &Bytes, off: U64, n: U64): Bool {
   }
   if (hi7(x | prev)) { bad = bad | klErrors(x, prev) }
   !anyNonZero(bad)
+}
+
+// A span of ASCII, the common large string, is settled without the lookups; a span that is not
+// stops allAscii at its first such step and is checked from the start.
+fun utf8Ok(b: &Bytes, off: U64, n: U64): Bool {
+  if (allAscii(b, off, n)) { true } else { utf8Full(b, off, n) }
 }

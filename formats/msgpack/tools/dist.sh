@@ -8,7 +8,10 @@
 #
 # `clever header` (0.4.2) declares int64_t, int8_t and uint64_t * where the C defines
 # uint64_t, uint8_t and uint8_t *: compile the C on its own and include the header only in
-# the calling code. The two agree at the ABI; a single translation unit cannot hold both.
+# the calling code; a single translation unit cannot hold both. They do not agree at the ABI
+# for I8 (on arm64 the C assumes a zero-extended argument, a caller of the header may
+# sign-extend). This library uses only the low byte of an extension type, and tests/ffi calls
+# all 256 through the header.
 #   tools/dist.sh [DIR]
 set -euo pipefail
 cd "$(dirname "$0")/.."

@@ -171,6 +171,31 @@ law ext_header(n: U32):
   && payloadLen(extMarker(n.toU64()), fieldBack(n.toU64(), extExtra(n.toU64()))) == n.toU64()
   proof by bv
 
+// The fast paths of `item` (src/decode.clvr) write out what the general path computes. For the
+// one-byte forms that is: the whole header is the marker, and the kind and value are these.
+law fast_fixint(m: U8):
+  (m > 0x7Fu8 && m < 0xE0u8)
+  || (headLen(m.toU64()) == 1u64 && payloadLen(m.toU64(), 0u64) == 0u64
+      && tokenValue(m.toU64(), 0u64) == (if (m < 0x80u8) { m.toU64() } else { m.toU64() | 0xFFFF_FFFF_FFFF_FF00u64 })
+      && tokenKind(m.toU64(), tokenValue(m.toU64(), 0u64)) == (if (m < 0x80u8) { K_UINT } else { K_INT }))
+  proof by bv
+law fast_fix_container(m: U8):
+  m < 0x80u8 || m > 0x9Fu8
+  || (headLen(m.toU64()) == 1u64 && payloadLen(m.toU64(), 0u64) == 0u64
+      && tokenValue(m.toU64(), 0u64) == (m.toU64() & 15u64)
+      && tokenKind(m.toU64(), m.toU64() & 15u64) == (if (m <= 0x8Fu8) { K_MAP } else { K_ARRAY }))
+  proof by bv
+law fast_fixstr(m: U8):
+  m < 0xA0u8 || m > 0xBFu8
+  || (headLen(m.toU64()) == 1u64 && payloadLen(m.toU64(), 0u64) == (m.toU64() & 31u64)
+      && tokenValue(m.toU64(), 0u64) == (m.toU64() & 31u64) && tokenKind(m.toU64(), m.toU64() & 31u64) == K_STR)
+  proof by bv
+// 0xca .. 0xd3: a number of valBytes(m) bytes and nothing else.
+law fast_number(m: U8, f: U64):
+  m < 0xCAu8 || m > 0xD3u8
+  || (lenBytes(m.toU64()) == 0u64 && headLen(m.toU64()) == 1u64 + valBytes(m.toU64()) && payloadLen(m.toU64(), f) == 0u64)
+  proof by bv
+
 // ---- 5. timestamps ------------------------------------------------------------------------------
 
 law ts64_roundtrip(sec: U64, nsec: U64):
