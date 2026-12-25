@@ -1,0 +1,344 @@
+package csv
+
+// ---- the driver -------------------------------------------------------------------------------
+
+internal inline fun hasBom(b: &Bytes): Bool =
+  b.len >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8
+
+// The block with the last bytes of the input. Answers as `blocks`, for the end of the input too:
+// PLAIN means that the last record is closed.
+@noabort(strict)
+internal fun lastBlock(inp: &Bytes, ru: &Rules, tape: Bool, st: &mut Scan, ends: &mut Slice<U32>,
+  firsts: &mut Slice<U32>): (U64, Bool, Bool) {
+  val from = st.pos
+  if (from > inp.len || inp.len - from >= 64u64) { return (ODD, false, false) }
+  val count = inp.len - from
+  val n = st.fields
+  var records = st.records
+  var first = st.first
+  var open = st.open
+  if (tape && (ends.len < 256u64 || n > ends.len - 256u64)) { return (FULL, false, false) }
+  if (tape && ru.flexible && (firsts.len < 64u64 || records > firsts.len - 64u64)) {
+    return (FULL, false, false)
+  }
+  var tail: Array<U8, 64> = [0u8; 64]
+  tail.sub(0u64, count).copyFrom(inp.sub(from, count))
+  val v = Vec<U8, 64>.loadLe(tail, 0u64)
+  val valid = (1u64 << (count & 63u64)) -% 1u64
+  val (q, e, nl, r) = classify(v, ru.delim)
+  val skip = if (ru.skipBlank) { ALL } else { 0u64 }
+  val (endBits, starts, flagged, bad, c2) =
+    resolve(q & valid, e & valid, nl & valid, r & valid, valid, skip, st.carry)
+  if (bad != 0u64) {
+    st = back(inp, st)
+    return (ODD, false, false)
+  }
+  val cnt = ones(endBits)
+  if (tape && ends.len >= 256u64 && n <= ends.len - 256u64) {
+    flattenFlagged(ends.sub(n, 256u64), endBits, flagged, from.truncU32(), cnt)
+  }
+  var wrong = 0u64
+  var s = starts
+  for (j in 0u64 until ones(starts)) {
+    val low = s & (0u64 -% s)
+    first = n +% ones(endBits & (low -% 1u64))
+    if (tape && records < firsts.len && ru.flexible) { firsts[records] = first.truncU32() }
+    wrong = wrong | (first ^ (records *% st.width))
+    records = records +% 1u64
+    open = from +% ctz(s).toU64()
+    s = s ^ low
+  }
+  // `resolve`'s carry is about bit 63: of a short block take the last byte's
+  val total = n +% cnt
+  val inq = prefixXor(q & valid) ^ st.carry.inq
+  val lastNl =
+    if (count == 0u64) { st.carry.nl } else { ((nl & ~inq) >> ((count -% 1u64) & 63u64)) & 1u64 }
+  val inside =
+    if (count == 0u64) { st.carry.inq } else { (inq >> ((count -% 1u64) & 63u64)) & 1u64 }
+  if (inside != 0u64) {
+    st = back(inp, st)
+    return (ODD, false, false)
+  }
+  val high = maxLane(v) >= 128u8
+  if (lastNl == 0u64) {
+    if (tape && total < ends.len) {
+      ends[total] = inp.len.truncU32() | select(c2.esc != 0u64, FLAG, 0u32)
+    }
+    st = Scan(inp.len, total +% 1u64, records, open, first, st.width, fresh(), st.checked)
+  } else {
+    st = Scan(inp.len, total, records, open, first, st.width, fresh(), st.checked)
+  }
+  (PLAIN, high, !ru.flexible && (wrong != 0u64 || st.fields != st.records *% st.width))
+}
+
+// The number of fields of the record at `from`, a record's first byte; any number when it is odd.
+@noabort(strict)
+internal fun firstWidth(inp: &Bytes, from: U64, d: U8, skip: U64): U64 {
+  if (from > inp.len) { return 1u64 }
+  firstWidthOf(inp.sub(from, inp.len - from), d, skip)
+}
+
+internal inline fun firstWidthOf(b: &Bytes, d: U8, skip: U64): U64 {
+  var c = fresh()
+  var n = 0u64
+  var begun = 0u64
+  for (k in 0u64 until b.len / 64u64) {
+    val (q, e, nl, r) = classify(Vec<U8, 64>.loadLe(b, 64u64 * k), d)
+    val (endBits, starts, _, bad, c2) = resolve(q, e, nl, r, ALL, skip, c)
+    if (bad != 0u64) { return 1u64 }
+    // the first start of all is this record's own
+    val s = if (begun == 0u64) { starts & (starts -% 1u64) } else { starts }
+    if (starts != 0u64) { begun = 1u64 }
+    if (s != 0u64) { return n +% ones(endBits & ((s & (0u64 -% s)) -% 1u64)) }
+    n = n +% ones(endBits)
+    c = c2
+  }
+  val at = (b.len / 64u64) * 64u64
+  val count = b.len - at
+  var tail: Array<U8, 64> = [0u8; 64]
+  tail.sub(0u64, count).copyFrom(b.sub(at, count))
+  val valid = (1u64 << (count & 63u64)) -% 1u64
+  val (q, e, nl, r) = classify(Vec<U8, 64>.loadLe(tail, 0u64), d)
+  val (endBits, starts, _, bad, _) =
+    resolve(q & valid, e & valid, nl & valid, r & valid, valid, skip, c)
+  if (bad != 0u64) { return 1u64 }
+  val s = if (begun == 0u64) { starts & (starts -% 1u64) } else { starts }
+  if (s != 0u64) { return n +% ones(endBits & ((s & (0u64 -% s)) -% 1u64)) }
+  // the last record: closed by a line end, or by the end of the input
+  val total = n +% ones(endBits)
+  val nlLast = if (count == 0u64) { c.nl } else {
+    ((nl & valid & ~(prefixXor(q & valid) ^ c.inq)) >> ((count -% 1u64) & 63u64)) & 1u64
+  }
+  if (nlLast != 0u64) { total } else { total +% 1u64 }
+}
+
+// How far `blocks` reads where fields are long.
+internal const SHORT: U64 = 1024u64
+
+internal const NO_LIMIT: U64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// Whether the fields and records that `blocks` read after `was` may be over a limit, or the
+// record open at the end already has too many fields.
+internal inline fun over(ru: &Rules, tape: Bool, was: &Scan, st: &Scan, ends: &Slice<U32>,
+  firsts: &Slice<U32>): Bool {
+  if (st.records > ru.maxRecords) { return true }
+  val openFields = st.fields -% st.first
+  if (!ru.flexible && openFields > st.width) { return true }
+  if (openFields > ru.maxColumns) { return true }
+  if (ru.maxColumns != NO_LIMIT) {
+    if (!ru.flexible) {
+      if (st.width > ru.maxColumns) { return true }
+    } else if (!tape) {
+      return true
+    } else {
+      var prev = was.first
+      for (i in was.records until st.records) {
+        if (i < firsts.len) {
+          val f = firsts[i].toU64()
+          if (f -% prev > ru.maxColumns) { return true }
+          prev = f
+        }
+      }
+      if (st.first -% prev > ru.maxColumns) { return true }
+    }
+  }
+  if (ru.maxField != NO_LIMIT) {
+    if (!tape) { return true }
+    var prev = was.open
+    if (was.fields > 0u64) {
+      val i = was.fields -% 1u64
+      if (i < ends.len) { prev = (ends[i] & OFFSET).toU64() }
+    }
+    for (i in was.fields until st.fields) {
+      if (i < ends.len) {
+        val e = (ends[i] & OFFSET).toU64()
+        if (e -% prev > ru.maxField) { return true }
+        prev = e
+      }
+    }
+  }
+  false
+}
+
+// Every byte is UTF-8 from `st.checked` up to `to`, a place between two sequences; else the
+// place of the first that is not in `fault`.
+internal inline fun utf8To(inp: &Bytes, st: &mut Scan, to: U64, fault: &mut Fault): Bool {
+  val from = st.checked
+  if (from >= to) { return true }
+  if (utf8Range(inp, from, to)) {
+    st = checkedTo(st, to)
+    return true
+  }
+  fault = Fault(utf8Fault(inp, from), 0u64, 0u64)
+  false
+}
+
+// How many whole blocks from `from` on hold nothing that `resolve` would act on: inside quotes no
+// quote, outside no quote, delimiter or line end. And whether they hold a byte >= 0x80. Long
+// fields are passed in this way with half the work or less.
+@noabort(strict)
+internal fun quiet(inp: &Bytes, from: U64, d: U8, inq: U64): (U64, Bool) {
+  if (from > inp.len) { return (0u64, false) }
+  if (inq != 0u64) { quietQuoted(inp.sub(from, inp.len - from)) }
+  else { quietPlain(inp.sub(from, inp.len - from), d) }
+}
+
+internal inline fun quietQuoted(b: &Bytes): (U64, Bool) {
+  var high = Vec<U8, 64>.splat(0u8)
+  // four blocks at a time, then one
+  var done = b.len / 256u64 *% 4u64
+  for (g in 0u64 until b.len / 256u64) {
+    val v0 = Vec<U8, 64>.loadLe(b, 256u64 * g)
+    val v1 = Vec<U8, 64>.loadLe(b, 256u64 * g + 64u64)
+    val v2 = Vec<U8, 64>.loadLe(b, 256u64 * g + 128u64)
+    val v3 = Vec<U8, 64>.loadLe(b, 256u64 * g + 192u64)
+    if (anyNonZero(v0.eq(Vec<U8, 64>.splat(34u8)) | v1.eq(Vec<U8, 64>.splat(34u8))
+        | v2.eq(Vec<U8, 64>.splat(34u8)) | v3.eq(Vec<U8, 64>.splat(34u8)))) {
+      done = 4u64 *% g
+      break
+    }
+    high = high | v0 | v1 | v2 | v3
+  }
+  for (turn in 0u64 until 4u64) {
+    val at = 64u64 *% done
+    if (at > b.len || b.len - at < 64u64) { break }
+    val v = Vec<U8, 64>.loadLe(b, at)
+    if (anyNonZero(v.eq(Vec<U8, 64>.splat(34u8)))) { break }
+    high = high | v
+    done = done +% 1u64
+  }
+  (done, maxLane(high) >= 128u8)
+}
+
+internal inline fun quietPlain(b: &Bytes, d: U8): (U64, Bool) {
+  var high = Vec<U8, 64>.splat(0u8)
+  // four blocks at a time, then one
+  var done = b.len / 256u64 *% 4u64
+  for (g in 0u64 until b.len / 256u64) {
+    val v0 = Vec<U8, 64>.loadLe(b, 256u64 * g)
+    val v1 = Vec<U8, 64>.loadLe(b, 256u64 * g + 64u64)
+    val v2 = Vec<U8, 64>.loadLe(b, 256u64 * g + 128u64)
+    val v3 = Vec<U8, 64>.loadLe(b, 256u64 * g + 192u64)
+    if (anyNonZero(stops(v0, d) | stops(v1, d)
+        | stops(v2, d) | stops(v3, d))) {
+      done = 4u64 *% g
+      break
+    }
+    high = high | v0 | v1 | v2 | v3
+  }
+  for (turn in 0u64 until 4u64) {
+    val at = 64u64 *% done
+    if (at > b.len || b.len - at < 64u64) { break }
+    val v = Vec<U8, 64>.loadLe(b, at)
+    if (anyNonZero(stops(v, d))) { break }
+    high = high | v
+    done = done +% 1u64
+  }
+  (done, maxLane(high) >= 128u8)
+}
+
+internal inline fun stops(v: Vec<U8, 64>, d: U8): Vec<U8, 64> =
+  v.eq(Vec<U8, 64>.splat(34u8)) | v.eq(Vec<U8, 64>.splat(d)) | v.eq(Vec<U8, 64>.splat(10u8))
+  | v.eq(Vec<U8, 64>.splat(13u8))
+
+// Reads records from `st` on until the byte `stop` is passed (a record may be open then) or
+// the input ends (all records are closed). PLAIN, FULL, or an error with its place in `fault`:
+// the first one in the input, but bytes that are no UTF-8 before any other.
+internal inline fun drive(inp: &Bytes, stop: U64, ru: &Rules, tape: Bool, st: &mut Scan,
+  ends: &mut Slice<U32>, firsts: &mut Slice<U32>, fault: &mut Fault): U64 {
+  val n = inp.len
+  val skip = if (ru.skipBlank) { ALL } else { 0u64 }
+  if (n >= MAX_INPUT) { return E_TOO_LARGE }
+  if (!ru.flexible && st.width == 0u64 && st.records == 0u64 && st.pos < n) {
+    st = widthOf(st, firstWidth(inp, st.pos, ru.delim, skip))
+  }
+  var slow = 0u64 // up to here a byte at a time
+  var sparse = false // the bytes read last hold few fields
+  // of two turns one reads a byte: a block that is found odd is followed by a slow record
+  for (turn in 0u64 until 2u64 *% n +% 4u64) {
+    val at = st.pos
+    if (at >= n && st.carry.nl != 0u64) {
+      if (ru.utf8 && !utf8To(inp, st, n, fault)) { return E_UTF8 }
+      return PLAIN
+    }
+    if (at >= stop && at >= slow && at < n) {
+      if (ru.utf8 && !utf8To(inp, st, utf8Cut(inp, at), fault)) { return E_UTF8 }
+      return PLAIN
+    }
+    if (at < slow) {
+      if (ru.skipBlank && at < n && (inp[at] == CR || inp[at] == LF)) {
+        st = Scan(at +% 1u64, st.fields, st.records, st.open, st.first, st.width, fresh(),
+          st.checked)
+      } else {
+        val r = plainRecord(inp, ru, tape, st, ends, firsts, fault)
+        if (r != PLAIN) {
+          if (ru.utf8 && r != FULL && !utf8To(inp, st, n, fault)) { return E_UTF8 }
+          return r
+        }
+      }
+    } else {
+      val was = st
+      var high = false
+      if (sparse && st.carry.nl == 0u64) {
+        val (blocks, some) = quiet(inp, at, ru.delim, st.carry.inq)
+        if (blocks > 0u64) {
+          high = some
+          st = Scan(at +% 64u64 *% blocks, st.fields, st.records, st.open, st.first, st.width,
+            Carry(st.carry.inq, 0u64, 0u64, 0u64, 0u64, st.carry.esc), st.checked)
+        }
+      }
+      val here = st.pos
+      val far = n -% here >= 64u64 && here < n
+      val step = if (sparse) { SHORT } else { STRIDE }
+      val to = if (n -% here > step && here < n) { here +% step } else { n }
+      val (status, more, wrong) = if (!far) { lastBlock(inp, ru, tape, st, ends, firsts) }
+      else if (tape) {
+        if (ru.flexible) { blocksFlex(inp, to, ru.delim, skip, st, ends, firsts) }
+        else { blocksEven(inp, to, ru.delim, skip, st, ends, firsts) }
+      } else if (ru.flexible) { countFlex(inp, to, ru.delim, skip, st, ends, firsts) }
+      else { countEven(inp, to, ru.delim, skip, st, ends, firsts) }
+      if (wrong || over(ru, tape, was, st, ends, firsts)) {
+        // look at these bytes again, slowly, and at the odd record that follows them
+        slow = st.pos +% select(status == ODD, 1u64, 0u64)
+        st = back(inp, was)
+        // the record at the start of the input has the width, whatever `firstWidth` said
+        if (st.records == 0u64) { st = widthOf(st, 0u64) }
+      } else if (status == ODD) {
+        slow = st.pos +% 1u64
+        if (st.records == 0u64) { st = widthOf(st, 0u64) }
+      } else {
+        high = high || more
+        sparse = st.fields -% was.fields <= 8u64
+        if (ru.utf8 && st.pos > st.checked) {
+          if (high || st.checked < at) {
+            val e = if (st.pos >= n) { n } else { utf8Cut(inp, st.pos) }
+            if (!utf8To(inp, st, e, fault)) { return E_UTF8 }
+          } else {
+            st = checkedTo(st, st.pos)
+          }
+        }
+        if (status == FULL) { return FULL }
+      }
+    }
+  }
+  // not reached; no input may pass for good because of a mistake here
+  E_TOO_LARGE
+}
+
+internal inline fun widthOf(s: &Scan, w: U64): Scan =
+  Scan(s.pos, s.fields, s.records, s.open, s.first, w, s.carry, s.checked)
+
+internal inline fun checkedTo(s: &Scan, to: U64): Scan =
+  Scan(s.pos, s.fields, s.records, s.open, s.first, s.width, s.carry, to)
+
+@noabort(strict)
+internal fun index(inp: &Bytes, stop: U64, ru: &Rules, st: &mut Scan, ends: &mut Slice<U32>,
+  firsts: &mut Slice<U32>, fault: &mut Fault): U64 =
+  drive(inp, stop, ru, true, st, ends, firsts, fault)
+
+@noabort(strict)
+internal fun count(inp: &Bytes, ru: &Rules, st: &mut Scan, ends: &mut Slice<U32>,
+  fault: &mut Fault): U64 {
+  var none: Array<U32, 1> = [0u32; 1]
+  drive(inp, inp.len, ru, false, st, none, ends, fault)
+}

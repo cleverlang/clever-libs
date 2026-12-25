@@ -1,5 +1,7 @@
 package csv
 
+import self.core.*
+
 /// How to read CSV; start from `parseConfig()` and change fields with `copy`.
 data ParseConfig(
   val delimiter: U8,
@@ -45,3 +47,16 @@ data WriteConfig(
 
 /// Comma, CR LF (RFC 4180), quotes only where needed, fields written as they are.
 fun writeConfig(): WriteConfig = WriteConfig(44u8, LineEnding.CrLf, false, FormulaPolicy.Keep)
+
+internal fun rulesOf(c: &ParseConfig, last: Bool, pieces: Bool): Rules =
+  Rules(c.delimiter, c.lenient, c.skipBlankLines, c.flexible, c.requireUtf8, c.maxFieldBytes,
+    c.maxColumns, c.maxRecords, last, pieces)
+
+internal fun styleOf(c: &WriteConfig): Style = Style(
+  c.delimiter,
+  c.lineEnding == LineEnding.CrLf,
+  c.quoteAll,
+  if (c.formulas == FormulaPolicy.Keep) { KEEP }
+  else if (c.formulas == FormulaPolicy.Reject) { REJECT }
+  else { PREFIX }
+)

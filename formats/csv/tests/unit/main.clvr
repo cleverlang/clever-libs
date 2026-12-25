@@ -959,12 +959,224 @@ fun messages(t: &mut Tally, out: &mut Out) {
   kinds.push(ErrorKind.BufferTooSmall)
   kinds.push(ErrorKind.SizeOverflow)
   kinds.push(ErrorKind.FormulaRejected)
+  kinds.push(ErrorKind.InputTooLarge)
+  kinds.push(ErrorKind.InvalidNumber)
   var seen = Map<Bytes, U64>()
   for (i in 0u64 until kinds.len) {
     val m = CsvError(kinds[i], 0u64, 0u64, 0u64).message()
     t.check(out, b"message is not empty and not shared", m.len > 0u64 && !seen.contains(m))
     seen.set(m, i)
   }
+}
+
+// ---- fields without a copy, numbers, pieces, many cores -------------------------------------------
+
+fun isNumberError(e: &CsvError, row: U64, column: U64): Bool =
+  e.kind == ErrorKind.InvalidNumber && e.row == row && e.column == column
+
+fun views(t: &mut Tally, out: &mut Out) {
+  val input = b"name,\"a \"\"b\"\"\",n\nx,\"y,z\",\"q\"\"r\"\n"
+  val tab = parseWith(input, parseConfig().copy(hasHeader = true))!!
+  t.check(out, b"input() is the input", tab.input() == input)
+  t.check(out, b"headerSlice", tab.headerSlice(1u64) { s -> s.len }!! == 5u64)
+  t.check(out, b"headerSpan", tab.headerSpan(0u64)!! == Span(0u64, 4u64, false))
+  t.check(out, b"headerSpan escaped", tab.headerSpan(1u64)!! == Span(5u64, 9u64, true))
+  t.check(out, b"headerSpan outside", tab.headerSpan(3u64) is Err)
+  t.check(out, b"fieldSpan plain", tab.fieldSpan(0u64, 0u64)!! == Span(17u64, 1u64, false))
+  t.check(out, b"fieldSpan quoted", tab.fieldSpan(0u64, 1u64)!! == Span(20u64, 3u64, false))
+  t.check(out, b"fieldSpan escaped", tab.fieldSpan(0u64, 2u64)!! == Span(25u64, 6u64, true))
+  t.check(out, b"fieldSlice quoted", tab.fieldSlice(0u64, 1u64) { s -> s[1u64].toU64() }!! == 44u64)
+  t.check(out, b"fieldSlice escaped", tab.fieldSlice(0u64, 2u64) { s -> s.len }!! == 3u64)
+  t.check(out, b"fieldSlice row", tab.fieldSlice(1u64, 0u64) { s -> s.len } is Err)
+  t.check(out, b"fieldSlice column", tab.fieldSlice(0u64, 3u64) { s -> s.len } is Err)
+  t.check(out, b"fieldEquals", tab.fieldEquals(0u64, 2u64, b"q\"r")!!)
+  t.check(out, b"fieldEquals not", !tab.fieldEquals(0u64, 2u64, b"q\"\"r")!!)
+  val bare = parse(b"a\n")!!
+  t.check(out, b"headerSpan without header", bare.headerSpan(0u64) is Err)
+  t.check(out, b"validateWith", validateWith(input, parseConfig())!! == 2u64)
+}
+
+// Column 0 holds a number or does not: what getI64 and getF64 give, in a table and a record.
+fun Tally.number(&mut this, out: &mut Out, text: &Bytes, i: I64?, f: F64?) {
+  var input = Buf<U8>()
+  input.append(text)
+  input.append(b",\n")
+  val tab = parse(input)!!
+  var r = reader(parseConfig())!!
+  var rec = record()
+  this.check(out, b"record for a number", r.next(input, rec)!!)
+  val a = tab.getI64(0u64, 0u64)
+  val b = rec.getI64(0u64)
+  this.check(out, text, if (i == null) { a is Err && b is Err } else { a!! == i && b!! == i })
+  val x = tab.getF64(0u64, 0u64)
+  val y = rec.getF64(0u64)
+  this.check(out, text, if (f == null) { x is Err && y is Err } else {
+    x!!.toBits() == f.toBits() && y!!.toBits() == f.toBits()
+  })
+  if (a is Err) { this.check(out, text, isNumberError(a.error, 0u64, 0u64)) }
+}
+
+fun numbers(t: &mut Tally, out: &mut Out) {
+  t.number(out, b"0", Some(0i64), Some(0.0))
+  t.number(out, b"-0", Some(0i64), Some(-0.0))
+  t.number(out, b"+7", Some(7i64), Some(7.0))
+  t.number(out, b"\"42\"", Some(42i64), Some(42.0))
+  t.number(out, b"9223372036854775807", Some(9223372036854775807i64), Some(9223372036854775807.0))
+  t.number(out, b"9223372036854775808", null, Some(9223372036854775808.0))
+  t.number(
+    out,
+    b"-9223372036854775808",
+    Some(-9223372036854775807i64 - 1i64),
+    Some(-9223372036854775808.0)
+  )
+  t.number(out, b"-9223372036854775809", null, Some(-9223372036854775808.0))
+  t.number(out, b"99999999999999999999999", null, Some(99999999999999999999999.0))
+  t.number(out, b"0.1", null, Some(0.1))
+  t.number(out, b"-1234.5678", null, Some(-1234.5678))
+  t.number(out, b"1e10", null, Some(10000000000.0))
+  t.number(out, b"", null, null)
+  t.number(out, b"-", null, null)
+  t.number(out, b" 1", null, null)
+  t.number(out, b"1 ", null, null)
+  t.number(out, b"1x", null, null)
+  t.number(out, b"\"1\"\"\"", null, null)
+  val tab = parse(b"1,2\n")!!
+  t.check(out, b"getI64 outside", tab.getI64(1u64, 0u64) is Err && tab.getF64(0u64, 2u64) is Err)
+}
+
+// Reads `input` in two pieces, cut at `cut`: the lengths of all fields in one number, or null.
+fun inTwo(input: &Bytes, cut: U64, c: &ParseConfig): U64? {
+  var r = chunkReader(c.copy())!!
+  var rec = record()
+  var sum = 0u64
+  for (part in 0u64 until 2u64) {
+    if (part == 0u64) {
+      r.feed(input.sub(0u64, cut))!!
+    } else {
+      r.feed(input.sub(cut, input.len - cut))!!
+      r.finish()
+    }
+    for (turn in 0u64 until input.len + 2u64) {
+      val got = r.next(rec)
+      if (got is Err) { return null }
+      if (got is Ok) { if (!got.value) { break } }
+      sum = sum *% 7u64 +% 1u64
+      for (k in 0u64 until rec.len()) { sum = sum *% 5u64 +% rec.get(k)!!.len }
+    }
+  }
+  Some(sum)
+}
+
+fun pieces(t: &mut Tally, out: &mut Out) {
+  // a cut at every byte: in a field, a CR LF, a doubled quote, a character, the BOM
+  val input = b"\xEF\xBB\xBFab,\"c\"\"d\r\n\"\r\n\xC3\xA9,\xF0\x9F\x98\x80\r\n\"\",x"
+  val c = parseConfig().copy(requireUtf8 = true)
+  val whole = inTwo(input, 0u64, c)
+  t.check(out, b"pieces: read", whole != null)
+  for (cut in 0u64 until input.len + 1u64) {
+    t.check(out, b"pieces: the same wherever they are cut", inTwo(input, cut, c) == whole)
+  }
+  // records of two and of thirty bytes, so that the first piece holds a few or many of them
+  var lines = Buf<U8>()
+  for (i in 0u64 until 40u64) {
+    lines.append(if (i < 20u64) { b"a\r\n" } else { b"some more text, and more here\r\n" })
+  }
+  val loose = parseConfig().copy(flexible = true)
+  val all = inTwo(lines, 0u64, loose)
+  for (cut in 0u64 until lines.len + 1u64) {
+    t.check(out, b"pieces: lines cut anywhere", inTwo(lines, cut, loose) == all && all != null)
+  }
+  // the next piece may come before the last one is read to its end
+  var early = chunkReader(parseConfig())!!
+  var one = record()
+  var many = Buf<U8>()
+  for (i in 0u64 until 100u64) { many.append(b"abcd,efgh\n") }
+  early.feed(many)!!
+  for (i in 0u64 until 60u64) { early.next(one)!! }
+  early.feed(b"last,line\n")!!
+  early.finish()
+  var left = 0u64
+  for (i in 0u64 until 100u64) {
+    if (!early.next(one)!!) { break }
+    left = left + 1u64
+    t.check(
+      out,
+      b"pieces: fed early",
+      one.fieldEquals(0u64, if (left == 41u64) { b"last" } else { b"abcd" })!!
+    )
+  }
+  t.check(out, b"pieces: fed early, all of them", left == 41u64)
+  // an error has its place in the whole input, after the records before it
+  var r = chunkReader(parseConfig())!!
+  var rec = record()
+  r.feed(b"a,b\nc,d\ne")!!
+  t.check(out, b"pieces: first", r.next(rec)!! && rec.len() == 2u64)
+  t.check(out, b"pieces: second", r.next(rec)!! && rec.fieldEquals(0u64, b"c")!!)
+  t.check(out, b"pieces: waits", !r.next(rec)!! && rec.len() == 0u64)
+  r.feed(b"\"")!!
+  r.feed(b",\n")!!
+  val bad = r.next(rec)
+  t.check(out, b"pieces: error", isSome(if (bad is Err) { Some(bad.error) } else { null },
+    ErrorKind.UnexpectedQuote, 9u64, 2u64, 0u64))
+  t.check(out, b"pieces: the error stays", r.next(rec) is Err && r.feed(b"x") is Err)
+  t.check(out, b"pieces: delimiter", chunkReader(parseConfig().copy(delimiter = 34u8)) is Err)
+}
+
+// One byte that is no UTF-8 at every place of a long field, quoted or not.
+fun longUtf8(t: &mut Tally, out: &mut Out) {
+  val c = parseConfig().copy(requireUtf8 = true)
+  for (quoted in 0u64 until 2u64) {
+    for (at in 0u64 until 700u64) {
+      var input = Buf<U8>()
+      input.append(b"a,")
+      if (quoted == 1u64) { input.push(34u8) }
+      val from = input.len
+      for (i in 0u64 until 700u64) { input.push(if (i == at) { 0xFFu8 } else { 120u8 }) }
+      if (quoted == 1u64) { input.push(34u8) }
+      input.append(b"\nb,c\n")
+      val got = firstError(reader(c)!!, input)
+      t.check(out, b"long field: reader", isSome(got, ErrorKind.InvalidUtf8, from + at, 0u64, 0u64))
+      val whole = parseWith(input, c)
+      t.check(
+        out,
+        b"long field: parse",
+        if (whole is Err) { whole.error.offset == from + at } else { false }
+      )
+    }
+  }
+}
+
+// A file of three megabytes through every parser, plain and with an error near its end.
+fun cores(t: &mut Tally, out: &mut Out) {
+  var input = Buf<U8>()
+  for (i in 0u64 until 60000u64) {
+    strFmtU64(input, i)
+    input.append(if (i % 5u64 == 0u64) { b",\"x,\r\ny\"\"z\",some more text here,z\r\n" }
+      else { b",plain,some more text here and there,1.5\r\n" })
+  }
+  val c = parseConfig()
+  val one = parseWith(input, c)!!
+  val many = parseParallel(input, c)!!
+  val owned = parseOwnedParallel(input.share(), c)!!
+  t.check(out, b"cores: rows", one.rowCount() == 60000u64 && many.rowCount() == 60000u64)
+  var same = true
+  for (r in 0u64 until 60000u64) {
+    for (k in 0u64 until 4u64) {
+      val s = one.fieldSpan(r, k)!!
+      if (many.fieldSpan(r, k)!! != s || owned.fieldSpan(r, k)!! != s) { same = false }
+    }
+  }
+  t.check(out, b"cores: the same fields", same)
+  t.check(out, b"cores: written the same", many.serialize(writeConfig())!! == input)
+  input.append(b"a,b,c,d\"\n")
+  val a = parseWith(input, c)
+  val b = parseParallel(input, c)
+  if (a is Err) {
+    if (b is Err) {
+      t.check(out, b"cores: the same error", a.error.offset == b.error.offset && a.error.row == 60000u64
+          && b.error.row == 60000u64 && b.error.kind == ErrorKind.UnexpectedQuote)
+    } else { t.check(out, b"cores: an error", false) }
+  } else { t.check(out, b"cores: an error", false) }
 }
 
 fun main(io: Io): U8 {
@@ -983,6 +1195,11 @@ fun main(io: Io): U8 {
   sameAsRows(t, out, 5u64)
   longFields(t, out)
   messages(t, out)
+  views(t, out)
+  numbers(t, out)
+  pieces(t, out)
+  longUtf8(t, out)
+  cores(t, out)
   var line = Buf<U8>()
   strFmtU64(line, t.passed)
   line.append(b" checks passed, ")

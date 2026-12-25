@@ -1,9 +1,0 @@
-[package]
-name = "example_config"
-
-[deps]
-csv = { path = "../..", caps = [] }
-
-[[bin]]
-name = "config"
-entry = "main.clvr"

@@ -1,0 +1,66 @@
+clever-csv, a CSV index, validator, parser and writer in CleverLang
+
+1. The package was contributed to clever-libs by Shriraj Pawar (GitHub @shrirajpawar4) as
+   @shrirajpawar4/csv, https://github.com/shrirajpawar4/clever-csv, in pull request #19. The public
+   API, its documented behavior and errors, the behavior model (tests/driver/model.py), the unit
+   tests, the differential and fuzz harnesses and the benchmark workloads began there; the engine
+   under them was written anew. That work was published under the MIT license:
+
+   MIT License
+
+   Copyright (c) 2026 clever-csv contributors
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR PERFORMANCE OF THE
+   SOFTWARE.
+
+2. The UTF-8 classification tables and lookup algorithm (src/core/utf8.clvr) are those of
+   formats/json, adapted from simdutf,
+   src/generic/utf8_validation/utf8_lookup4_algorithm.h, commit
+   63e59983e8f7c3eda3e90d0d9b8125f203496cc4 (MIT license, below).
+   Algorithm: John Keiser and Daniel Lemire, "Validating UTF-8 In Less Than One
+   Instruction Per Byte", Software: Practice and Experience 51(5), 2021.
+
+3. Finding the bytes between quotes by a prefix xor over 64-byte masks (src/core/block.clvr)
+   follows the design of simdjson: Geoff Langdale and Daniel Lemire, "Parsing Gigabytes of JSON
+   per Second", VLDB Journal 28(6), 2019. No code was copied.
+
+simdutf and simdjson are used under the MIT license:
+
+Copyright 2018-2025 The simdjson authors
+Copyright 2021 The simdutf authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+The Rust crates csv, csv-core and simd-csv and Python's csv module are used as test references and
+benchmark baselines only; no code of theirs is part of clever-csv.

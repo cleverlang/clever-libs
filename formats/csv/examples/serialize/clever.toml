@@ -1,9 +1,0 @@
-[package]
-name = "example_serialize"
-
-[deps]
-csv = { path = "../..", caps = [] }
-
-[[bin]]
-name = "serialize"
-entry = "main.clvr"

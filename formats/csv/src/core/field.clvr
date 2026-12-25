@@ -1,0 +1,190 @@
+package csv
+
+// ---- one field ----------------------------------------------------------------------------------
+
+// The first byte of the record after the one whose last field ends at `end`.
+internal inline fun recordStart(inp: &Bytes, end: U64, skipBlank: Bool): U64 {
+  if (end >= inp.len) { return inp.len }
+  var at = end + 1u64
+  if (inp[end] == CR && at < inp.len) { if (inp[at] == LF) { at = at + 1u64 } }
+  if (skipBlank) { at = afterBlank(inp, at) }
+  at
+}
+
+// `at`, or the first byte after it that is no line end.
+internal inline fun afterBlank(inp: &Bytes, at: U64): U64 {
+  var i = at
+  for (turn in 0u64 until inp.len) {
+    if (i >= inp.len || (inp[i] != CR && inp[i] != LF)) { break }
+    i = i + 1u64
+  }
+  i
+}
+
+// The first CR or LF of `b` from `from` on; `b.len` when there is none.
+@noabort(strict)
+internal fun lineEndFrom(b: &Bytes, from: U64): U64 {
+  val n = b.len
+  var i = from
+  for (turn in 0u64 until n) {
+    if (i >= n) { return n }
+    if (n - i >= 64u64) {
+      val v = Vec<U8, 64>.loadLe(b, i)
+      val m = maskBits(v.eq(Vec<U8, 64>.splat(10u8)) | v.eq(Vec<U8, 64>.splat(13u8)))
+      if (m != 0u64) { return i +% ctz(m).toU64() }
+      i = i + 64u64
+    } else {
+      if (b[i] == LF || b[i] == CR) { return i }
+      i = i + 1u64
+    }
+  }
+  n
+}
+
+// Moves `b[from ..]` to the start of `b`; answers how many bytes that are.
+@noabort(strict)
+internal fun moveDown(b: &mut Bytes, from: U64): U64 {
+  if (from == 0u64 || from >= b.len) { return if (from == 0u64) { b.len } else { 0u64 } }
+  val n = b.len - from
+  // a load comes before the store that may overwrite what it read
+  for (k in 0u64 until n / 64u64) {
+    val at = 64u64 * k
+    if (at < n && n - at >= 64u64 && at <= b.len - from) {
+      val v = loadAt(b, from +% at)
+      storeAt(b, at, v)
+    }
+  }
+  for (i in n / 64u64 * 64u64 until n) {
+    if (from +% i < b.len && i < b.len) { b[i] = b[from +% i] }
+  }
+  n
+}
+
+internal inline fun loadAt(b: &Bytes, at: U64): Vec<U8, 64> {
+  if (at <= b.len && b.len - at >= 64u64) { return Vec<U8, 64>.loadLe(b, at) }
+  Vec<U8, 64>.splat(0u8)
+}
+
+internal inline fun storeAt(b: &mut Bytes, at: U64, v: Vec<U8, 64>) {
+  if (at <= b.len && b.len - at >= 64u64) { v.storeLe(b, at) }
+}
+
+// The first quote of `b` from `from` on; `b.len` when there is none.
+internal inline fun quoteFrom(b: &Bytes, from: U64): U64 {
+  val n = b.len
+  var i = from
+  while (i < n && n - i >= 64u64) decreases (n -% i) {
+    val m = maskBits(Vec<U8, 64>.loadLe(b, i).eq(Vec<U8, 64>.splat(34u8)))
+    if (m != 0u64) { return i +% ctz(m).toU64() }
+    i = i + 64u64
+  }
+  while (i < n) decreases (n -% i) {
+    if (b[i] == 34u8) { return i }
+    i = i + 1u64
+  }
+  n
+}
+
+// The contents of a field written as `raw`, whose first byte is a quote, into `out`, which has
+// at least `raw.len` bytes: every doubled quote once, and (lenient) what follows the closing
+// quote as it is. Answers their length. With 16 bytes more in `out` its end is faster.
+@noabort(strict)
+internal fun decode(raw: &Bytes, out: &mut Bytes): U64 {
+  val n = raw.len
+  if (n == 0u64 || out.len < n) { return 0u64 }
+  var i = 1u64
+  var o = 0u64
+  // copies 16 bytes at a time, up to the next quote
+  for (turn in 0u64 until n) {
+    if (i >= n) { break }
+    if (n - i >= 16u64 && o <= out.len && out.len - o >= 16u64) {
+      val v = Vec<U8, 16>.loadLe(raw, i)
+      v.storeLe(out, o)
+      val m = maskBits(v.eq(Vec<U8, 16>.splat(34u8)))
+      if (m == 0u64) {
+        i = i + 16u64
+        o = o + 16u64
+      } else {
+        val k = ctz(m).toU64()
+        i = i +% k
+        o = o +% k
+        val at = i +% 1u64
+        if (i >= n) { return o }
+        if (at < n && raw[at] == 34u8) {
+          // the quote is in `out` already
+          o = o +% 1u64
+          i = i +% 2u64
+        } else {
+          return copyRest(raw, at, out, o)
+        }
+      }
+    } else if (n - i < 16u64 && o <= out.len && out.len - o >= 32u64) {
+      return decodeLast(raw, i, out, o)
+    } else {
+      val c = raw[i]
+      if (c == 34u8) {
+        val at = i +% 1u64
+        if (at < n && raw[at] == 34u8) {
+          if (o < out.len) { out[o] = 34u8 }
+          o = o +% 1u64
+          i = i +% 2u64
+        } else {
+          return copyRest(raw, at, out, o)
+        }
+      } else {
+        if (o < out.len) { out[o] = c }
+        o = o +% 1u64
+        i = i +% 1u64
+      }
+    }
+  }
+  o
+}
+
+// The rest of `decode` for the last bytes, fewer than 16, where `out` has room for 32.
+internal inline fun decodeLast(raw: &Bytes, from: U64, out: &mut Bytes, at: U64): U64 {
+  var i = from
+  var o = at
+  val (a, b) = lastOf(raw, from)
+  var lo = a
+  var hi = b
+  for (turn in 0u64 until 16u64) {
+    if (i >= raw.len) { break }
+    val v = wide(lo, hi)
+    if (o <= out.len && out.len - o >= 16u64) { v.storeLe(out, o) }
+    val m = maskBits(v.eq(Vec<U8, 16>.splat(34u8)))
+    if (m == 0u64) { return o +% (raw.len -% i) }
+    val k = ctz(m).toU64()
+    i = i +% k
+    o = o +% k
+    val next = i +% 1u64
+    if (next >= raw.len || raw[next] != 34u8) { return copyRest(raw, next, out, o) }
+    // the quote is in `out` already
+    o = o +% 1u64
+    i = i +% 2u64
+    val (c, d) = without(lo, hi, k +% 2u64)
+    lo = c
+    hi = d
+  }
+  o
+}
+
+internal inline fun copyRest(raw: &Bytes, from: U64, out: &mut Bytes, at: U64): U64 {
+  if (from >= raw.len || at > out.len) { return at }
+  val k = raw.len - from
+  if (k > out.len - at) { return at }
+  out.sub(at, k).copyFrom(raw.sub(from, k))
+  at + k
+}
+
+// Whether `f` holds the delimiter, a quote, CR or LF.
+internal inline fun special16(v: Vec<U8, 16>, d: U8): Vec<U8, 16> =
+  v.eq(Vec<U8, 16>.splat(d)) | v.eq(Vec<U8, 16>.splat(34u8)) | v.eq(Vec<U8, 16>.splat(10u8))
+  | v.eq(Vec<U8, 16>.splat(13u8))
+
+internal inline fun special(c: U8, d: U8): Bool = c == d || c == 34u8 || c == 10u8 || c == 13u8
+
+internal inline fun isFormula(f: &Bytes): Bool = f.len > 0u64 && formulaLead(f[0u64])
+
+internal inline fun formulaLead(c: U8): Bool =
+  c == 61u8 || c == 43u8 || c == 45u8 || c == 64u8 || c == 9u8 || c == 13u8

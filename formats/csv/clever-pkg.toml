@@ -1,7 +1,0 @@
-[registry]
-name = "@shrirajpawar4/csv"
-version = "0.1.1"
-description = "Fast, strict CSV parser and writer in pure CleverLang: headers, custom delimiters, lenient mode, exact error positions, size limits. No dependencies, no unsafe, no capabilities. Field round trip proven on a model in Lean; whole-file round trip tested."
-license = "MIT"
-repository = "https://github.com/cleverlang/clever-libs"
-keywords = ["csv", "tsv", "parser", "serialization", "rfc4180"]

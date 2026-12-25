@@ -1,284 +1,279 @@
 package csv
 
-// A list of bytes, the form in which the laws below speak about fields and input.
-@derive(Eq)
-internal enum Str { Nil, Cons(val h: U8, val t: Str) }
+import self.core.*
+import std.strings.*
 
-// The body of a quoted field: every quote doubled.
-internal fun esc(f: &Str): Str = when (f) {
-  Str.Nil -> Str.Nil
-  is Str.Cons -> if (f.h == 34u8) { Str.Cons(
-    34u8,
-    Str.Cons(34u8, esc(f.t))
-  ) } else { Str.Cons(f.h, esc(f.t)) }
+// Laws: what the word arithmetic of the engine computes, against the grammar `step`, which reads
+// one byte at a time, or against the definition. `proof by bv`: the Clever kernel proves it for
+// every input. A law without a proof is a property test (tests/tested_laws.txt lists them).
+
+// ---- quote parity -------------------------------------------------------------------------------
+
+// Each bit is the one below it, flipped at a quote. With bit 0 = bit 0 of x this has one solution:
+// the parity of the quotes up to and including each byte.
+law prefix_xor(x: U64): prefixXor(x) == (x ^ (prefixXor(x) << 1))
+  proof by bv
+
+// flipping the carry flips every byte of the block: the parallel parser's two guesses of whether
+// a chunk begins inside quotes are complements
+law parity_of_guess(x: U64, y: U64): (prefixXor(x) ^ ALL) == (prefixXor(x ^ 1u64))
+  proof by bv
+
+// ---- the masks take the steps of the grammar ----------------------------------------------------
+
+inline fun bit(x: U64, i: U64): Bool = ((x >> (i & 63u64)) & 1u64) != 0u64
+
+// The class masks of a block are made from four free words, so that every law speaks of all masks
+// that can be and of no others: a quote is no delimiter, a line end is an end, a CR a line end.
+inline fun eOf(q: U64, a: U64): U64 = a & ~q
+inline fun nOf(q: U64, a: U64, b: U64): U64 = eOf(q, a) & b
+inline fun rOf(q: U64, a: U64, b: U64, c: U64): U64 = nOf(q, a, b) & c
+
+// What a block hands to the next one, for each state `s` of the grammar between two blocks. `cr`:
+// the byte before was a CR that ended a record.
+inline fun one(b: Bool): U64 = if (b) { 1u64 } else { 0u64 }
+inline fun inqOf(s: U8): U64 = if (s == S_QUOTED) { ALL } else { 0u64 }
+inline fun stOf(s: U8): U64 = one(s == S_START || s == S_AFTER)
+inline fun clOf(s: U8): U64 = one(s == S_AFTER)
+inline fun crOf(s: U8, cr: Bool): U64 = one(s == S_START && cr)
+
+// A byte of the class that the masks give byte i, with the comma as the delimiter.
+inline fun byteAt(q: U64, e: U64, n: U64, r: U64, i: U64): U8 =
+  if (bit(q, i)) { 34u8 } else if (bit(r, i)) { 13u8 } else if (bit(n, i)) { 10u8 }
+else if (bit(e, i)) { 44u8 } else { 97u8 }
+
+// The state of the grammar before byte i, as the masks have it.
+inline fun before(q: U64, e: U64, inside: U64, s: U8, i: U64): U8 =
+  if (bit((inside << 1) | (inqOf(s) & 1u64), i)) { S_QUOTED }
+else if (bit(afterClose(q, inside, clOf(s)), i)) { S_AFTER }
+else if (bit(fieldStarts(q, e, inside, stOf(s)), i)) { S_START } else { S_PLAIN }
+
+// what the grammar goes on with after `t`
+inline fun settled(t: U8): U8 = if (t == S_FIELD || t == S_RECORD) { S_START } else { t }
+
+// The grammar's answer to byte i, from the state that the masks have before it.
+inline fun stepAt(q: U64, e: U64, n: U64, r: U64, s: U8, i: U64): U8 =
+  step(before(q, e, insideOf(q, inqOf(s)), s, i), byteAt(q, e, n, r, i), 44u8, false)
+
+// For every byte: from the state before it `step` goes to the state before the next one. With
+// `prefix_xor` this is the induction step for "the masks hold the grammar's state everywhere".
+law masks_step(q: U64, a: U64, b: U64, c: U64, s: U8, i: U64): s > 3u8 || i >= 63u64
+  || stepAt(q, eOf(q, a), nOf(q, a, b), rOf(q, a, b, c), s, i) >= S_BAD_QUOTE
+  || settled(stepAt(q, eOf(q, a), nOf(q, a, b), rOf(q, a, b, c), s, i))
+  == before(q, eOf(q, a), insideOf(q, inqOf(s)), s, i +% 1u64)
+  proof by bv
+
+// The state before the first byte is the one that was handed over.
+law masks_begin(q: U64, a: U64, s: U8): s > 3u8
+  || before(q, eOf(q, a), insideOf(q, inqOf(s)), s, 0u64) == s
+  proof by bv
+
+// The state after the last byte is the one that `resolve` hands on.
+law masks_carry(q: U64, a: U64, b: U64, c: U64, s: U8): s > 3u8
+  || stepAt(q, eOf(q, a), nOf(q, a, b), rOf(q, a, b, c), s, 63u64) >= S_BAD_QUOTE
+  || settled(stepAt(q, eOf(q, a), nOf(q, a, b), rOf(q, a, b, c), s, 63u64))
+  == (if (insideOf(q, inqOf(s)) >> 63 != 0u64) { S_QUOTED }
+    else if ((q & ~insideOf(q, inqOf(s))) >> 63 != 0u64) { S_AFTER }
+    else if (((eOf(q, a) | q) & ~insideOf(q, inqOf(s))) >> 63 != 0u64) { S_START }
+    else { S_PLAIN })
+  proof by bv
+
+// A byte is `bad` exactly when the strict grammar refuses it: the O(1) check of a block misses
+// nothing and refuses nothing else.
+law masks_bad(q: U64, a: U64, b: U64, c: U64, s: U8, i: U64): s > 3u8 || i >= 64u64
+  || bit(badOf(q, eOf(q, a), insideOf(q, inqOf(s)), stOf(s), clOf(s), ALL), i)
+  == (stepAt(q, eOf(q, a), nOf(q, a, b), rOf(q, a, b, c), s, i) >= S_BAD_QUOTE)
+  proof by bv
+
+inline fun tapeEnds(q: U64, e: U64, n: U64, r: U64, s: U8, cr: Bool): U64 =
+  endsOf(e, insideOf(q, inqOf(s)),
+    dropped(n, r, insideOf(q, inqOf(s)), crOf(s, cr), crOf(s, cr), 0u64))
+
+// whether byte i is the LF of a CR LF whose CR ended a record
+inline fun secondHalf(q: U64, n: U64, r: U64, s: U8, cr: Bool, i: U64): Bool =
+  bit(n & ~r, i) && bit(((r & ~insideOf(q, inqOf(s))) << 1) | crOf(s, cr), i)
+
+// A byte ends a field on the tape exactly when the grammar ends a field or a record there, but
+// for the LF of a CR LF.
+law masks_ends(q: U64, a: U64, b: U64, c: U64, s: U8, cr: Bool, i: U64): s > 3u8 || i >= 64u64
+  || bit(tapeEnds(q, eOf(q, a), nOf(q, a, b), rOf(q, a, b, c), s, cr), i)
+  == (settled(stepAt(q, eOf(q, a), nOf(q, a, b), rOf(q, a, b, c), s, i)) == S_START
+      && !secondHalf(q, nOf(q, a, b), rOf(q, a, b, c), s, cr, i))
+  proof by bv
+
+// ---- fields that need decoding ------------------------------------------------------------------
+
+// "The open field holds a doubled quote", before each byte: the carries of `heldSum`.
+inline fun held(ends: U64, twice: U64, esc: U64): U64 = heldSum(ends, twice, esc) ^ ~ends ^ twice
+
+// It is set by a doubled quote, cleared by the end of the field, else kept.
+law held_step(ends: U64, a: U64, on: Bool): held(ends, a & ~ends, one(on))
+  == ((((held(ends, a & ~ends, one(on)) | (a & ~ends)) & ~ends) << 1) | one(on))
+  proof by bv
+
+// A field is flagged for decoding exactly when it holds one, and the last carry is handed on.
+law held_flags(ends: U64, a: U64, on: Bool): (heldSum(ends, a & ~ends, one(on)) & ends)
+  == (held(ends, a & ~ends, one(on)) & ends)
+  proof by bv
+law held_carry(ends: U64, a: U64, on: Bool): heldOut(ends, a & ~ends, one(on))
+  == (((held(ends, a & ~ends, one(on)) | (a & ~ends)) & ~ends) >> 63)
+  proof by bv
+
+// The bytes that `doubledOf` marks are those at which the grammar, just after a quote inside
+// quotes, reads another one; no field ends there.
+law doubled_step(q: U64, a: U64, b: U64, c: U64, s: U8, i: U64): s > 3u8 || i >= 64u64
+  || bit(doubledOf(q, insideOf(q, inqOf(s)), clOf(s)), i)
+  == (before(q, eOf(q, a), insideOf(q, inqOf(s)), s, i) == S_AFTER
+      && stepAt(q, eOf(q, a), nOf(q, a, b), rOf(q, a, b, c), s, i) == S_QUOTED)
+  proof by bv
+
+// ---- the tape and its bounds --------------------------------------------------------------------
+
+// an offset and its flag come back from an entry, for every offset an input may have
+law entry_roundtrip(at: U64, on: Bool): at >= MAX_INPUT
+  || (((at.truncU32() | (if (on) { FLAG } else { 0u32 })) & OFFSET).toU64() == at
+      && ((at.truncU32() | (if (on) { FLAG } else { 0u32 })) >= FLAG) == on)
+  proof by bv
+
+// block k of an input is inside it, and the offsets of its 64 bytes are below 2^31
+law block_inside(n: U64, k: U64): n >= MAX_INPUT || k >= n / 64u64
+  || (64u64 *% k +% 64u64 <= n && 64u64 *% k +% 63u64 < 0x8000_0000u64)
+  proof by bv
+
+// a count over a block is at most 64, so an index of 256 entries has room for it
+law ones_small(x: U64): ones(x) <= 64u64
+  proof by bv
+
+// `ones` counts the ones: without the lowest one it is one less, and it is 0 only for 0
+law ones_lowest(x: U64): if (x == 0u64) { ones(x) == 0u64 } else { ones(x) == ones(x & (x -% 1u64)) +% 1u64 }
+  proof by bv
+
+// ---- the writer ---------------------------------------------------------------------------------
+
+// the bytes of a short field from the k-th on, as the 128-bit shift
+law without_shifts(lo: U64, hi: U64, k: U64, j: U64): k < 1u64 || k > 16u64 || j >= 16u64
+  || byteAfter(lo, hi, k, j) == (if (j +% k < 16u64) { shortByte(lo, hi, j +% k) } else { 0u64 })
+  proof by bv
+
+inline fun shortByte(lo: U64, hi: U64, j: U64): U64 =
+  if (j < 8u64) { (lo >> ((8u64 *% j) & 63u64)) & 255u64 }
+else { (hi >> ((8u64 *% (j -% 8u64)) & 63u64)) & 255u64 }
+
+inline fun byteAfter(lo: U64, hi: U64, k: U64, j: U64): U64 =
+  shortByte(withoutLo(lo, hi, k), withoutHi(hi, k), j)
+
+// a short field between quotes, whatever it holds, and the 16 bytes stored last fit SHORT_ROOM
+law short_room(n: U64, quotes: U64): n > 16u64 || quotes > n
+  || (1u64 +% n +% quotes +% 1u64 <= SHORT_ROOM && 1u64 +% n +% quotes +% 16u64 <= SHORT_ROOM)
+  proof by bv
+
+// `putOther` leaves out the exact size when half of the room is two bytes more than the field:
+// then every byte doubled, two quotes and the formula prefix fit
+law other_room(room: U64, n: U64): room / 2u64 < n || room / 2u64 -% n < 2u64
+  || (n < 0x8000_0000_0000_0000u64 && 2u64 *% n +% 3u64 <= room)
+  proof by bv
+
+// ---- tested: whole functions against a byte at a time -------------------------------------------
+
+// Up to 160 bytes of CSV made of the seeds' bits, three for each byte.
+fun soup(a: U64, b: U64, n: U64): Bytes {
+  val pieces = b"a,\"\"\n\r,b"
+  var out = Buf<U8>()
+  var s = a
+  for (i in 0u64 until n % 160u64) {
+    s = (s ^ (s >> 29)) *% 0xBF58_476D_1CE4_E5B9u64 +% b
+    out.push(pieces[s >> 61])
+  }
+  out
 }
-internal fun app(a: &Str, b: &Str): Str = when (a) {
-  Str.Nil -> b.share()
-  is Str.Cons -> Str.Cons(a.h, app(a.t, b))
+
+// decoding by blocks gives what is between the quotes with every doubled quote single
+fun decodeRef(raw: &Bytes): Bytes {
+  var out = Buf<U8>()
+  var i = 1u64
+  for (turn in 0u64 until raw.len) {
+    if (i + 1u64 >= raw.len) { break }
+    out.push(raw[i])
+    i = i + (if (raw[i] == 34u8) { 2u64 } else { 1u64 })
+  }
+  out
 }
-// The contents of the field that starts in state `s`.
-internal fun dec(x: &Str, s: U8, d: U8, l: U8): Str = when (x) {
-  Str.Nil -> Str.Nil
-  is Str.Cons -> if (step(
-    s,
-    x.h,
-    d,
-    l
-  ) >= 4u8) { Str.Nil } else if (emits(s, x.h, d, l)) { Str.Cons(
-    x.h,
-    dec(x.t, step(s, x.h, d, l), d, l)
-  ) } else { dec(x.t, step(s, x.h, d, l), d, l) }
+
+// `f` between quotes with its quotes doubled, a byte at a time
+fun quotedRef(f: &Bytes): Bytes {
+  var out = Buf<U8>()
+  out.push(34u8)
+  for (i in 0u64 until f.len) {
+    out.push(f[i])
+    if (f[i] == 34u8) { out.push(34u8) }
+  }
+  out.push(34u8)
+  out
 }
-// The input left after the byte that ends that field.
-internal fun rest(x: &Str, s: U8, d: U8, l: U8): Str = when (x) {
-  Str.Nil -> Str.Nil
-  is Str.Cons -> if (step(s, x.h, d, l) >= 4u8) { x.t.share() } else { rest(
-    x.t,
-    step(s, x.h, d, l),
-    d,
-    l
-  ) }
+
+fun quoteAllStyle(): Style = Style(44u8, true, true, KEEP)
+
+fun written(f: &Bytes, only: Bool, y: &Style): Bytes {
+  // room for the size and not a byte more
+  var out = Bytes.zeros(fieldBytes(f, only, y))
+  val end = putField(out, 0u64, f, only, y)
+  if (end == out.len) { out } else { Bytes() }
 }
-internal fun plain(f: &Str, d: U8): Bool = when (f) {
-  Str.Nil -> true
-  is Str.Cons -> !special(f.h, d) && plain(f.t, d)
+
+// written with every quote doubled, in exactly the size that was computed
+law write_quoted(a: U64, b: U64, n: U64): written(soup(a, b, n), false, quoteAllStyle())
+  == quotedRef(soup(a, b, n))
+
+// what is written between quotes decodes to the field, and is as long as its bytes and quotes say
+law decode_written(a: U64, b: U64, n: U64): decodeRef(quotedRef(soup(a, b, n))) == soup(a, b, n)
+  && decoded(quotedRef(soup(a, b, n))) == soup(a, b, n)
+
+// Names whose hashes fall on one slot: the index gives up hashing and still finds each of them.
+fun namesFound(): Bool {
+  var names = noNames()
+  var all = Buf<Bytes>()
+  var i = 0u64
+  for (turn in 0u64 until 100000u64) {
+    if (all.len == 80u64) { break }
+    var name = Buf<U8>()
+    strFmtU64(name, i)
+    i = i + 1u64
+    if (hashOf(name) & 255u64 == 0u64) {
+      names.push(name, false)
+      all.push(name)
+    }
+  }
+  if (all.len != 80u64 || names.build() != null) { return false }
+  for (k in 0u64 until 80u64) { if (names.find(all[k]) != Some(k)) { return false } }
+  if (names.find(b"no") != null) { return false }
+  // one of them twice
+  names.push(all[7u64], false)
+  names.build() == Some(80u64)
 }
-// Field `f` written quoted, then the byte `t` that ends it, then more input `r`.
-internal fun quotedText(f: &Str, t: U8, r: &Str): Str =
-  Str.Cons(34u8, app(esc(f), Str.Cons(34u8, Str.Cons(t, r.share()))))
-// The same with `f` written as it is.
-internal fun plainText(f: &Str, t: U8, r: &Str): Str = app(f, Str.Cons(t, r.share()))
+law names_found(): namesFound()
 
-// Facts about one step of the parser.
-law step_valid(s: U8, c: U8, d: U8, l: U8): s > 7u8 || step(s, c, d, l) <= 7u8
-  proof by bv
-
-// Strict mode refuses a quote in an unquoted field and a byte after a closing quote.
-law strict_never_lenient(c: U8, d: U8): step(1u8, 34u8, d, 0u8) == 6u8
-  && (special(c, d) || step(3u8, c, d, 0u8) == 7u8)
-  proof by bv
-
-// A byte that the writer does not quote for is read back as contents.
-law quoting_covers_structure(c: U8, d: U8, l: U8): special(c, d)
-  || (step(0u8, c, d, l) == 1u8 && step(1u8, c, d, l) == 1u8 && emits(1u8, c, d, l))
-  proof by bv
-
-law quoted_stays(c: U8, d: U8, l: U8): step(2u8, c, d, l) == 2u8 || step(2u8, c, d, l) == 3u8
-  proof by bv
-
-law no_silent_drop(s: U8, c: U8, d: U8, l: U8): c == 34u8
-  || (s > 3u8 || step(s, c, d, l) >= 4u8 || emits(s, c, d, l))
-  proof by bv
-
-// The run of bytes that the parser copies at once is the run that `step` keeps in its state.
-law plain_run_is_step(c: U8, d: U8, l: U8):
-  d == 34u8 || (step(1u8, c, d, l) == 1u8) == !stops(c, d, plainStop(d, l))
-  proof by bv
-
-law quoted_run_is_step(c: U8, d: U8, l: U8): (step(2u8, c, d, l) == 2u8) == (c != 34u8)
-  proof by bv
-
-law stops_is_special(c: U8, d: U8): stops(c, d, 34u8) == special(c, d)
-  proof by bv
-
-law quoted_roundtrip(f: Str, t: U8, r: Str, d: U8, l: U8): !okDelim(d) || !ends(t, d)
-  || (dec(quotedText(f, t, r), 0u8, d, l) == f && rest(quotedText(f, t, r), 0u8, d, l) == r)
-  proof by lean:
-    set_option maxHeartbeats 1000000 in
-    intro f t r d l
-    have okDelim_e : ∀ (d : UInt8), «csv::okDelim» d = (if (if (if (d != (34 : UInt8)) then (d != (10 : UInt8)) else false) then (d != (13 : UInt8)) else false) then (decide (d < (128 : UInt8))) else false) := fun _ => rfl
-    have step_e : ∀ (s : UInt8) (c : UInt8) (d : UInt8) (l : UInt8), «csv::step» s c d l = (if (s == (0 : UInt8)) then (if (c == (34 : UInt8)) then (2 : UInt8) else (if (c == d) then (4 : UInt8) else (if (if (c == (10 : UInt8)) then true else (c == (13 : UInt8))) then (5 : UInt8) else (1 : UInt8)))) else (if (s == (1 : UInt8)) then (if (c == (34 : UInt8)) then (if (l != (0 : UInt8)) then (1 : UInt8) else (6 : UInt8)) else (if (c == d) then (4 : UInt8) else (if (if (c == (10 : UInt8)) then true else (c == (13 : UInt8))) then (5 : UInt8) else (1 : UInt8)))) else (if (s == (2 : UInt8)) then (if (c == (34 : UInt8)) then (3 : UInt8) else (2 : UInt8)) else (if (s == (3 : UInt8)) then (if (c == (34 : UInt8)) then (2 : UInt8) else (if (c == d) then (4 : UInt8) else (if (if (c == (10 : UInt8)) then true else (c == (13 : UInt8))) then (5 : UInt8) else (if (l != (0 : UInt8)) then (1 : UInt8) else (7 : UInt8))))) else s)))) := fun _ _ _ _ => rfl
-    have emits_e : ∀ (s : UInt8) (c : UInt8) (d : UInt8) (l : UInt8), «csv::emits» s c d l = (if (s == (2 : UInt8)) then (c != (34 : UInt8)) else (if (if (s == (3 : UInt8)) then (c == (34 : UInt8)) else false) then true else ((«csv::step» s c d l) == (1 : UInt8)))) := fun _ _ _ _ => rfl
-    have ends_e : ∀ (c : UInt8) (d : UInt8), «csv::ends» c d = (if (if (c == d) then true else (c == (10 : UInt8))) then true else (c == (13 : UInt8))) := fun _ _ => rfl
-    have bok : ∀ {α β : Type} (a : α) (g : α → Except Trap β), ((Except.ok a : Except Trap α) >>= g) = g a := fun _ _ => rfl
-    have pok : ∀ {α : Type} (a : α), (pure a : Except Trap α) = Except.ok a := fun _ => rfl
-    have eq_c : ∀ (h : UInt8) (t : Str), «Eq.eq$Str» (Str.Cons h t) (Str.Cons h t) = (if (h == h) then («Eq.eq$Str» t t >>= fun z => pure z) else pure false) := fun _ _ => rfl
-    have app_c : ∀ (h : UInt8) (t b : Str), app (Str.Cons h t) b = (app t b >>= fun z => pure (Str.Cons h z)) := fun _ _ _ => rfl
-    have dec_c : ∀ (h : UInt8) (t : Str) (s d : UInt8) (l : UInt8), dec (Str.Cons h t) s d l = (if (decide ((«csv::step» s h d l) ≥ (4 : UInt8))) then pure Str.Nil else (if («csv::emits» s h d l) then (dec t («csv::step» s h d l) d l >>= fun z => pure (Str.Cons h z)) else (dec t («csv::step» s h d l) d l >>= fun z => pure z))) := fun _ _ _ _ _ => rfl
-    have rest_c : ∀ (h : UInt8) (t : Str) (s d : UInt8) (l : UInt8), rest (Str.Cons h t) s d l = (if (decide ((«csv::step» s h d l) ≥ (4 : UInt8))) then pure t else (rest t («csv::step» s h d l) d l >>= fun z => pure z)) := fun _ _ _ _ _ => rfl
-    have g1 : decide ((1 : UInt8) ≥ 4) = false := by decide
-    have g2 : decide ((2 : UInt8) ≥ 4) = false := by decide
-    have g3 : decide ((3 : UInt8) ≥ 4) = false := by decide
-    have eqr : ∀ y : Str, «Eq.eq$Str» y y = .ok true := by
-      intro y
-      induction y with
-      | Nil => rfl
-      | Cons h t ih => simp only [eq_c, ih, bok, pok, beq_self_eq_true, ite_true]
-    have hb : «csv::okDelim» d = true → «csv::ends» t d = true → (t == (34 : UInt8)) = false := by
-      intro hd ht
-      cases hq : (t == (34 : UInt8)) with
-      | false => rfl
-      | true =>
-        have h1 : t = 34 := by simpa using hq
-        subst h1
-        rw [okDelim_e] at hd; rw [ends_e] at ht
-        by_cases h2 : d = 34
-        · subst h2; exact absurd hd (by simp)
-        · have h3 : ((34 : UInt8) == d) = false := by simp [Ne.symm h2]
-          rw [h3] at ht; exact absurd ht (by decide)
-    have term : «csv::okDelim» d = true → «csv::ends» t d = true → ∀ s : UInt8, s = 0 ∨ s = 1 ∨ s = 3 → decide («csv::step» s t d l ≥ 4) = true := by
-      intro hd ht s hs
-      have h1 := hb hd ht
-      rw [ends_e] at ht
-      cases h2 : (t == d) with
-      | true => rcases hs with h | h | h <;> subst h <;> rw [step_e, h1, h2] <;> rfl
-      | false =>
-        have h3 : (if (t == (10 : UInt8)) then true else (t == (13 : UInt8))) = true := by
-          rw [h2] at ht; cases h4 : (t == (10 : UInt8)) <;> rw [h4] at ht <;> simpa using ht
-        rcases hs with h | h | h <;> subst h <;> rw [step_e, h1, h2, h3] <;> rfl
-    have esc_c : ∀ (h : UInt8) (t : Str), esc (Str.Cons h t) = (if (h == (34 : UInt8)) then (esc t >>= fun z => pure (Str.Cons 34 (Str.Cons 34 z))) else (esc t >>= fun z => pure (Str.Cons h z))) := fun _ _ => rfl
-    have s0q : «csv::step» 0 34 d l = 2 := by rw [step_e]; rfl
-    have e0q : «csv::emits» 0 34 d l = false := by rw [emits_e, s0q]; rfl
-    have s2q : «csv::step» 2 34 d l = 3 := by rw [step_e]; rfl
-    have e2q : «csv::emits» 2 34 d l = false := by rw [emits_e]; rfl
-    have s3q : «csv::step» 3 34 d l = 2 := by rw [step_e]; rfl
-    have e3q : «csv::emits» 3 34 d l = true := by rw [emits_e]; rfl
-    have s2n : ∀ c : UInt8, (c == (34 : UInt8)) = false → «csv::step» 2 c d l = 2 := by intro c hc; rw [step_e, hc]; rfl
-    have e2n : ∀ c : UInt8, (c == (34 : UInt8)) = false → «csv::emits» 2 c d l = true := by
-      intro c hc
-      have hn : (c != (34 : UInt8)) = true := by simp only [bne, hc, Bool.not_false]
-      rw [emits_e, hn]; rfl
-    have key : «csv::okDelim» d = true → «csv::ends» t d = true → ∀ f : Str, ∃ z w, esc f = .ok z ∧ app z (Str.Cons 34 (Str.Cons t r)) = .ok w ∧ dec w 2 d l = .ok f ∧ rest w 2 d l = .ok r := by
-      intro hd ht f
-      have t3 := term hd ht 3 (Or.inr (Or.inr rfl))
-      induction f with
-      | Nil =>
-        refine ⟨Str.Nil, Str.Cons 34 (Str.Cons t r), rfl, rfl, ?_, ?_⟩
-        · simp only [dec_c, s2q, e2q, t3, g3, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-        · simp only [rest_c, s2q, t3, g3, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-      | Cons h tl ih =>
-        obtain ⟨z, w, hz, hw, hdec, hrest⟩ := ih
-        cases h1 : (h == (34 : UInt8)) with
-        | true =>
-          have h2 : h = 34 := by simpa using h1
-          subst h2
-          refine ⟨Str.Cons 34 (Str.Cons 34 z), Str.Cons 34 (Str.Cons 34 w), ?_, ?_, ?_, ?_⟩
-          · simp only [esc_c, hz, h1, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-          · simp only [app_c, hw, bok, pok]
-          · simp only [dec_c, s2q, e2q, s3q, e3q, g2, g3, hdec, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-          · simp only [rest_c, s2q, s3q, g2, g3, hrest, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-        | false =>
-          refine ⟨Str.Cons h z, Str.Cons h w, ?_, ?_, ?_, ?_⟩
-          · simp only [esc_c, hz, h1, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-          · simp only [app_c, hw, bok, pok]
-          · simp only [dec_c, s2n h h1, e2n h h1, g2, hdec, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-          · simp only [rest_c, s2n h h1, g2, hrest, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-    cases hd : «csv::okDelim» d with
-    | false => simp only [ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-    | true =>
-      cases ht : «csv::ends» t d with
-      | false => simp only [ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-      | true =>
-        obtain ⟨z, w, hz, hw, hdec, hrest⟩ := key hd ht f
-        have hx : quotedText f t r = .ok (Str.Cons 34 w) := by
-          show (esc f >>= fun a => app a (Str.Cons 34 (Str.Cons t r)) >>= fun b => pure (Str.Cons 34 b)) = _
-          simp only [hz, hw, bok, pok]
-        simp only [hx, dec_c, rest_c, s0q, e0q, g2, hdec, hrest, eqr, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-
-law plain_roundtrip(f: Str, t: U8, r: Str, d: U8, l: U8): !okDelim(d) || !ends(t, d) ||
-  !plain(f, d)
-  || (dec(plainText(f, t, r), 0u8, d, l) == f && rest(plainText(f, t, r), 0u8, d, l) == r)
-  proof by lean:
-    set_option maxHeartbeats 1000000 in
-    intro f t r d l
-    have okDelim_e : ∀ (d : UInt8), «csv::okDelim» d = (if (if (if (d != (34 : UInt8)) then (d != (10 : UInt8)) else false) then (d != (13 : UInt8)) else false) then (decide (d < (128 : UInt8))) else false) := fun _ => rfl
-    have step_e : ∀ (s : UInt8) (c : UInt8) (d : UInt8) (l : UInt8), «csv::step» s c d l = (if (s == (0 : UInt8)) then (if (c == (34 : UInt8)) then (2 : UInt8) else (if (c == d) then (4 : UInt8) else (if (if (c == (10 : UInt8)) then true else (c == (13 : UInt8))) then (5 : UInt8) else (1 : UInt8)))) else (if (s == (1 : UInt8)) then (if (c == (34 : UInt8)) then (if (l != (0 : UInt8)) then (1 : UInt8) else (6 : UInt8)) else (if (c == d) then (4 : UInt8) else (if (if (c == (10 : UInt8)) then true else (c == (13 : UInt8))) then (5 : UInt8) else (1 : UInt8)))) else (if (s == (2 : UInt8)) then (if (c == (34 : UInt8)) then (3 : UInt8) else (2 : UInt8)) else (if (s == (3 : UInt8)) then (if (c == (34 : UInt8)) then (2 : UInt8) else (if (c == d) then (4 : UInt8) else (if (if (c == (10 : UInt8)) then true else (c == (13 : UInt8))) then (5 : UInt8) else (if (l != (0 : UInt8)) then (1 : UInt8) else (7 : UInt8))))) else s)))) := fun _ _ _ _ => rfl
-    have emits_e : ∀ (s : UInt8) (c : UInt8) (d : UInt8) (l : UInt8), «csv::emits» s c d l = (if (s == (2 : UInt8)) then (c != (34 : UInt8)) else (if (if (s == (3 : UInt8)) then (c == (34 : UInt8)) else false) then true else ((«csv::step» s c d l) == (1 : UInt8)))) := fun _ _ _ _ => rfl
-    have ends_e : ∀ (c : UInt8) (d : UInt8), «csv::ends» c d = (if (if (c == d) then true else (c == (10 : UInt8))) then true else (c == (13 : UInt8))) := fun _ _ => rfl
-    have bok : ∀ {α β : Type} (a : α) (g : α → Except Trap β), ((Except.ok a : Except Trap α) >>= g) = g a := fun _ _ => rfl
-    have pok : ∀ {α : Type} (a : α), (pure a : Except Trap α) = Except.ok a := fun _ => rfl
-    have eq_c : ∀ (h : UInt8) (t : Str), «Eq.eq$Str» (Str.Cons h t) (Str.Cons h t) = (if (h == h) then («Eq.eq$Str» t t >>= fun z => pure z) else pure false) := fun _ _ => rfl
-    have app_c : ∀ (h : UInt8) (t b : Str), app (Str.Cons h t) b = (app t b >>= fun z => pure (Str.Cons h z)) := fun _ _ _ => rfl
-    have dec_c : ∀ (h : UInt8) (t : Str) (s d : UInt8) (l : UInt8), dec (Str.Cons h t) s d l = (if (decide ((«csv::step» s h d l) ≥ (4 : UInt8))) then pure Str.Nil else (if («csv::emits» s h d l) then (dec t («csv::step» s h d l) d l >>= fun z => pure (Str.Cons h z)) else (dec t («csv::step» s h d l) d l >>= fun z => pure z))) := fun _ _ _ _ _ => rfl
-    have rest_c : ∀ (h : UInt8) (t : Str) (s d : UInt8) (l : UInt8), rest (Str.Cons h t) s d l = (if (decide ((«csv::step» s h d l) ≥ (4 : UInt8))) then pure t else (rest t («csv::step» s h d l) d l >>= fun z => pure z)) := fun _ _ _ _ _ => rfl
-    have g1 : decide ((1 : UInt8) ≥ 4) = false := by decide
-    have g2 : decide ((2 : UInt8) ≥ 4) = false := by decide
-    have g3 : decide ((3 : UInt8) ≥ 4) = false := by decide
-    have eqr : ∀ y : Str, «Eq.eq$Str» y y = .ok true := by
-      intro y
-      induction y with
-      | Nil => rfl
-      | Cons h t ih => simp only [eq_c, ih, bok, pok, beq_self_eq_true, ite_true]
-    have hb : «csv::okDelim» d = true → «csv::ends» t d = true → (t == (34 : UInt8)) = false := by
-      intro hd ht
-      cases hq : (t == (34 : UInt8)) with
-      | false => rfl
-      | true =>
-        have h1 : t = 34 := by simpa using hq
-        subst h1
-        rw [okDelim_e] at hd; rw [ends_e] at ht
-        by_cases h2 : d = 34
-        · subst h2; exact absurd hd (by simp)
-        · have h3 : ((34 : UInt8) == d) = false := by simp [Ne.symm h2]
-          rw [h3] at ht; exact absurd ht (by decide)
-    have term : «csv::okDelim» d = true → «csv::ends» t d = true → ∀ s : UInt8, s = 0 ∨ s = 1 ∨ s = 3 → decide («csv::step» s t d l ≥ 4) = true := by
-      intro hd ht s hs
-      have h1 := hb hd ht
-      rw [ends_e] at ht
-      cases h2 : (t == d) with
-      | true => rcases hs with h | h | h <;> subst h <;> rw [step_e, h1, h2] <;> rfl
-      | false =>
-        have h3 : (if (t == (10 : UInt8)) then true else (t == (13 : UInt8))) = true := by
-          rw [h2] at ht; cases h4 : (t == (10 : UInt8)) <;> rw [h4] at ht <;> simpa using ht
-        rcases hs with h | h | h <;> subst h <;> rw [step_e, h1, h2, h3] <;> rfl
-    have special_e : ∀ (c : UInt8) (d : UInt8), «csv::special» c d = (if (if (if (c == d) then true else (c == (34 : UInt8))) then true else (c == (10 : UInt8))) then true else (c == (13 : UInt8))) := fun _ _ => rfl
-    have plain_c : ∀ (h : UInt8) (t : Str) (d : UInt8), plain (Str.Cons h t) d = (if (!(«csv::special» h d)) then (plain t d >>= fun z => pure z) else pure false) := fun _ _ _ => rfl
-    have sp : ∀ c : UInt8, «csv::special» c d = false → (c == d) = false ∧ (c == (34 : UInt8)) = false ∧ (c == (10 : UInt8)) = false ∧ (c == (13 : UInt8)) = false := by
-      intro c hc
-      rw [special_e] at hc
-      cases a1 : (c == d) <;> cases a2 : (c == (34 : UInt8)) <;> cases a3 : (c == (10 : UInt8)) <;> cases a4 : (c == (13 : UInt8)) <;> rw [a1, a2, a3, a4] at hc <;> first | exact ⟨rfl, rfl, rfl, rfl⟩ | exact absurd hc (by decide)
-    have sn : ∀ c : UInt8, «csv::special» c d = false → ∀ s : UInt8, s = 0 ∨ s = 1 → «csv::step» s c d l = 1 := by
-      intro c hc s hs
-      obtain ⟨a1, a2, a3, a4⟩ := sp c hc
-      rcases hs with h | h <;> subst h <;> rw [step_e, a1, a2, a3, a4] <;> rfl
-    have en : ∀ c : UInt8, «csv::special» c d = false → ∀ s : UInt8, s = 0 ∨ s = 1 → «csv::emits» s c d l = true := by
-      intro c hc s hs
-      have h1 := sn c hc s hs
-      rcases hs with h | h <;> subst h <;> rw [emits_e, h1] <;> rfl
-    have tot : ∀ f : Str, ∃ v, plain f d = .ok v := by
-      intro f
-      induction f with
-      | Nil => exact ⟨_, rfl⟩
-      | Cons h tl ih =>
-        obtain ⟨v, hv⟩ := ih
-        cases hs : «csv::special» h d with
-        | true => exact ⟨false, by simp only [plain_c, hs, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]⟩
-        | false => exact ⟨v, by simp only [plain_c, hs, hv, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]⟩
-    have key : «csv::okDelim» d = true → «csv::ends» t d = true → ∀ f : Str, plain f d = .ok true → ∀ s : UInt8, s = 0 ∨ s = 1 → ∃ w, app f (Str.Cons t r) = .ok w ∧ dec w s d l = .ok f ∧ rest w s d l = .ok r := by
-      intro hd ht f
-      induction f with
-      | Nil =>
-        intro _ s hs
-        have t3 := term hd ht s (by rcases hs with h | h <;> simp [h])
-        refine ⟨Str.Cons t r, rfl, ?_, ?_⟩
-        · simp only [dec_c, t3, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-        · simp only [rest_c, t3, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-      | Cons h tl ih =>
-        intro hp s hs
-        obtain ⟨v, hv⟩ := tot tl
-        cases hx : «csv::special» h d with
-        | true =>
-          simp only [plain_c, hx, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok] at hp
-          injection hp with hp; exact absurd hp (by decide)
-        | false =>
-          have hv2 : plain tl d = .ok true := by
-            simp only [plain_c, hx, hv, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok] at hp
-            rw [hv, hp]
-          obtain ⟨w, hw, hdec, hrest⟩ := ih hv2 1 (Or.inr rfl)
-          refine ⟨Str.Cons h w, ?_, ?_, ?_⟩
-          · simp only [app_c, hw, bok, pok]
-          · simp only [dec_c, sn h hx s hs, en h hx s hs, g1, hdec, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-          · simp only [rest_c, sn h hx s hs, g1, hrest, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-    obtain ⟨v, hv⟩ := tot f
-    cases hd : «csv::okDelim» d with
-    | false => simp only [ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-    | true =>
-      cases ht : «csv::ends» t d with
-      | false => simp only [ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-      | true =>
-        cases v with
-        | false => simp only [hv, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
-        | true =>
-          obtain ⟨w, hw, hdec, hrest⟩ := key hd ht f hv 0 (Or.inl rfl)
-          have hx : plainText f t r = .ok w := hw
-          simp only [hv, hx, hdec, hrest, eqr, ite_true, ite_false, Bool.false_eq_true, Bool.not_true, Bool.not_false, bok, pok]
+// One turn of the engine by blocks and one of the grammar by bytes give the same tape.
+fun tapesAgree(inp: &Bytes): Bool {
+  val ru = Rules(44u8, false, false, true, false, NO_LIMIT, NO_LIMIT, NO_LIMIT, true, false)
+  var ends = Buf<U32>.zeros(1024u64)
+  var firsts = Buf<U32>.zeros(1024u64)
+  var st = Scan(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, fresh(), 0u64)
+  var fault = Fault(0u64, 0u64, 0u64)
+  val code = index(inp, inp.len, ru, st, ends, firsts, fault)
+  var ends2 = Buf<U32>.zeros(1024u64)
+  var firsts2 = Buf<U32>.zeros(1024u64)
+  var st2 = Scan(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, fresh(), 0u64)
+  var fault2 = Fault(0u64, 0u64, 0u64)
+  var code2 = PLAIN
+  for (turn in 0u64 until inp.len) {
+    if (st2.pos >= inp.len || code2 != PLAIN) { break }
+    code2 = plainRecord(inp, ru, true, st2, ends2, firsts2, fault2)
+  }
+  if (code != code2) { return false }
+  if (code != PLAIN) { return fault.offset == fault2.offset && fault.row == fault2.row }
+  if (st.fields != st2.fields || st.records != st2.records) { return false }
+  for (i in 0u64 until st.fields) { if (ends[i] != ends2[i]) { return false } }
+  for (i in 0u64 until st.records) { if (firsts[i] != firsts2[i]) { return false } }
+  true
+}
+law blocks_are_bytes(a: U64, b: U64, n: U64): tapesAgree(soup(a, b, n))
