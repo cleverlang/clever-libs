@@ -140,7 +140,10 @@ fun byNext(src: &Bytes): U64 {
 fun agrees(src: &Bytes): Bool {
   val a = skip(src, 0u64, 128u64)
   val b = byNext(src)
-  if (isError(a) || isError(b)) { return isError(a) && isError(b) }
+  if (isError(a) || isError(b)) {
+    // the same code at the same place; skip alone knows that a count can exceed the input limit
+    return isError(a) && isError(b) && (a == b || errCode(a) == E_TOO_LARGE)
+  }
   if (a != b || a > src.len) { return false }
   // every proper prefix of a value is truncated
   var ok = true

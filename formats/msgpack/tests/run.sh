@@ -68,7 +68,7 @@ lib="$PWD/$OUT/libmsgpack.dylib"
 echo '#include "msgpack.h"' | clang -std=c11 -Wall -Wextra -Werror -fsyntax-only -I"$OUT" -x c - || fail "clang: header"
 clang -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC "$OUT/msgpack.c" -o "$lib" || fail "clang: C"
 export MSGPACK_LIB="$lib"
-.venv/bin/python tests/vectors.py | sed 's/^/   /' || fail "vectors"
+.venv/bin/python tests/vectors.py $([[ $full == 1 ]] && echo --full) | sed 's/^/   /' || fail "vectors"
 for seed in $([[ $full == 1 ]] && echo "1 2 3" || echo 1); do
   .venv/bin/python tests/difftest.py --seed "$seed" --n $([[ $full == 1 ]] && echo 20000 || echo 3000) | sed 's/^/   /' || fail "difftest seed $seed"
 done

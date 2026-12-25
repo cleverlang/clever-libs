@@ -15,16 +15,36 @@ fun getBe(b: &Bytes, p: U64, n: U64): U64 {
   else { 0u64 }
 }
 
+// The least value the n-byte length field of the item at p can hold, the bytes that are not
+// there yet taken as 0.
+fun fieldMin(src: &Bytes, p: U64, n: U64): U64 {
+  var v = 0u64
+  for (k in 0u64 until n) {
+    var b = 0u64
+    val at = p +% 1u64 +% k
+    if (at < src.len) { b = src[at].toU64() }
+    v = (v << 8) | b
+  }
+  v
+}
+
 // The item at p: (position after it or an error, kind, value, payload offset, extension type).
 // After a container header the position is that of the first element.
 fun item(src: &Bytes, p: U64): (U64, U64, U64, U64, U64) {
   val end = src.len
   if (end > MAX_LEN) { return (err(E_TOO_LARGE, p), K_NONE, 0u64, 0u64, 0u64) }
-  if (p >= end) { return (err(E_TRUNCATED, p), K_NONE, 0u64, 0u64, 0u64) }
+  if (p >= end) {
+    val code = if (p >= MAX_LEN) { E_TOO_LARGE } else { E_TRUNCATED }
+    return (err(code, p), K_NONE, 0u64, 0u64, 0u64)
+  }
   val m = src[p].toU64()
   if (m == 0xC1u64) { return (err(E_MARKER, p), K_NONE, 0u64, 0u64, 0u64) }
   val h = headLen(m)
-  if (h > end - p) { return (err(E_TRUNCATED, p), K_NONE, 0u64, 0u64, 0u64) }
+  if (h > end - p) {
+    // an error either way: TOO_LARGE when even the shortest completion is over the limit
+    val least = payloadLen(m, fieldMin(src, p, lenBytes(m)))
+    return (advance(p, end, h, least), K_NONE, 0u64, 0u64, 0u64)
+  }
   val field = getBe(src, p +% 1u64, lenBytes(m) +% valBytes(m))
   val pay = payloadLen(m, field)
   val np = advance(p, end, h, pay)

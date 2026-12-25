@@ -4,7 +4,7 @@ import struct
 import sys
 
 import model as M
-from lib import L, encode, put, raw, words
+from lib import L, encode, heap, put, raw, words
 
 BIG = 2 ** 63
 checks = 0
@@ -75,6 +75,24 @@ for sec, ns, hx in [
     V.append((f"timestamp {sec} {ns}", "timestamp", (sec, ns), H(hx), (sec, ns), ("timestamp", [sec % 2 ** 64, ns])))
 
 
+# (input, code, position) for skip and validate with no count limit. TRUNCATED only when more
+# input, within 2^31-1 bytes, can complete the value.
+TRUTHFUL = [
+    ("92c1", M.MARKER, 1), ("dd0000ffffc1", M.MARKER, 5), ("ddffffffffc1", M.TOO_LARGE, 0),
+    ("92c0", M.TRUNCATED, 2), ("81c0", M.TRUNCATED, 2), ("dcffffc0c0", M.TRUNCATED, 5),
+    ("dbffffffff", M.TOO_LARGE, 0), ("c6ffffffff", M.TOO_LARGE, 0), ("c9ffffffff00", M.TOO_LARGE, 0),
+    ("ddffffffff", M.TOO_LARGE, 0), ("dfffffffff", M.TOO_LARGE, 0), ("ddff", M.TOO_LARGE, 0),
+    ("dbff", M.TOO_LARGE, 0), ("dd7f", M.TRUNCATED, 0), ("dd80", M.TOO_LARGE, 0),
+    # 5 header bytes and one byte per element against 2^31-1
+    ("dd7ffffffa", M.TRUNCATED, 5), ("dd7ffffffb", M.TOO_LARGE, 0),
+    ("df3ffffffd", M.TRUNCATED, 5), ("df3ffffffe", M.TOO_LARGE, 0),
+    # the outer containers' remaining elements count too
+    ("92dd7ffffff8", M.TRUNCATED, 6), ("92dd7ffffff9", M.TOO_LARGE, 1),
+    ("92db7ffffff8", M.TRUNCATED, 1), ("92db7ffffff9", M.TOO_LARGE, 1),
+    ("dd7ffffffacf0000000000000000", M.TOO_LARGE, 5),
+]
+
+
 def exact():
     for name, op, args, want, sargs, (getter, gw) in V:
         container = op in ("array", "map")
@@ -100,6 +118,14 @@ def exact():
             eq(L.validate(src, len(want), 0, 0, 0, 1), len(want), name + " validate")
 
 
+def cuts(n):
+    """The prefix lengths of an n-byte value to try. All of them, except that without --full a
+    long value is sampled: a prefix of a container is walked item by item, so all is quadratic."""
+    if n <= 5000 or "--full" in sys.argv:
+        return range(n)
+    return sorted({*range(300), *range(n - 300, n), *range(300, n - 300, 101)})
+
+
 def prefixes():
     """Every proper prefix of each vector is TRUNCATED, for every reader that accepts the whole."""
     out, n_prefix = words(), 0
@@ -115,14 +141,14 @@ def prefixes():
         eq(L.skip(src, len(data), 0, 64), len(data), name + " whole skip")
         eq(L.validate(src, len(data), 0, 64, 2 ** 40, 1), len(data), name + " whole validate")
         g = getattr(L, "get_" + getter) if getter else None
-        for k in range(len(data)):
-            cut = raw(data[:k]) if k <= 600 else src
-            for what, r in [("skip", L.skip(cut, k, 0, 64)), ("validate", L.validate(cut, k, 0, 64, 2 ** 40, 0))]:
-                eq(r >> 48, BIG >> 48 | M.TRUNCATED, f"{name} prefix {k} {what}")
-            if g:
-                r = g(cut, k, 0) if getter == "nil" else g(cut, k, 0, out, 4)
-                eq(r, err(M.TRUNCATED, 0), f"{name} prefix {k} get")
-                eq(L.next(cut, k, 0, out, 4), err(M.TRUNCATED, 0), f"{name} prefix {k} next")
+        for k in cuts(len(data)):
+            with heap(data[:k]) as cut:  # exactly k bytes (tests/fuzz.c does this under ASan)
+                for what, r in [("skip", L.skip(cut, k, 0, 64)), ("validate", L.validate(cut, k, 0, 64, 2 ** 40, 0))]:
+                    eq(r >> 48, BIG >> 48 | M.TRUNCATED, f"{name} prefix {k} {what}")
+                if g:
+                    r = g(cut, k, 0) if getter == "nil" else g(cut, k, 0, out, 4)
+                    eq(r, err(M.TRUNCATED, 0), f"{name} prefix {k} get")
+                    eq(L.next(cut, k, 0, out, 4), err(M.TRUNCATED, 0), f"{name} prefix {k} next")
             n_prefix += 1
     return n_prefix
 
@@ -144,7 +170,9 @@ def rules():
     eq(call("next", H("00c1"), 1, out, 4), err(M.MARKER, 1), "c1 at 1")
     eq(call("skip", H("920 0c1".replace(" ", "")), 0, 64), err(M.MARKER, 2), "nested c1")
     eq(call("next", H("c0"), 1, out, 4), err(M.TRUNCATED, 1), "pos == len")
-    eq(call("next", H("c0"), 2 ** 64 - 1, out, 4), err(M.TRUNCATED, 2 ** 48 - 1), "pos huge")
+    eq(call("next", H("c0"), 2 ** 64 - 1, out, 4), err(M.TOO_LARGE, 2 ** 48 - 1), "pos huge")
+    eq(call("skip", H("c0"), 2 ** 31 - 2, 64), err(M.TRUNCATED, 2 ** 31 - 2), "pos below the limit")
+    eq(call("skip", H("c0"), 2 ** 31 - 1, 64), err(M.TOO_LARGE, 2 ** 31 - 1), "pos at the limit")
     # type and range
     for f, data in [("nil", "c2"), ("bool", "c0"), ("uint", "cb0000000000000000"), ("int", "a0"), ("f32", "cb0000000000000000"),
                     ("f64", "ca00000000"), ("str", "c400"), ("bin", "a0"), ("array", "80"), ("map", "90"), ("ext", "c400"),
@@ -212,8 +240,25 @@ def rules():
         eq(L.put_uint(buf, 8, off, 1), err(M.OUTPUT, off % 2 ** 48), f"off {off}")
         eq(bytes(buf), b"\xaa" * 8, "off wrote")
     # huge declared lengths and counts
-    for d in ["dbffffffff", "c6ffffffff", "c9ffffffff00", "ddffffffff", "dfffffffff", "92c0", "81c0", "dcffffc0c0"]:
-        eq(call("skip", H(d), 0, 64), err(M.TRUNCATED, 0), "huge " + d)
+    for d, code, at in TRUTHFUL:
+        eq(call("skip", H(d), 0, 64), err(code, at), "skip " + d)
+        eq(call("validate", H(d), 0, 64, 2 ** 40, 0), err(code, at), "validate " + d)
+    # DEPTH and COUNT come before TOO_LARGE and TRUNCATED, even from a cut-short header
+    for d in ["90", "dc", "dc00", "ddffffffff", "81", "df"]:
+        eq(call("skip", H(d), 0, 0), err(M.DEPTH, 0), "depth, header " + d)
+    eq(call("validate", H("ddff"), 0, 8, 10, 0), err(M.COUNT, 0), "count from a cut-short header")
+    eq(call("validate", H("91de01"), 0, 8, 255, 0), err(M.COUNT, 1), "count from a cut-short inner header")
+    eq(call("validate", H("91de00"), 0, 8, 255, 0), err(M.TRUNCATED, 1), "count may still fit")
+    # single-item readers: only the item's own header and payload count
+    for f, d, code in [("str", "db7ffffffa", M.TRUNCATED), ("str", "db7ffffffb", M.TOO_LARGE),
+                       ("str", "dbff", M.TOO_LARGE), ("str", "db7f", M.TRUNCATED), ("bin", "c6ffffffff", M.TOO_LARGE),
+                       ("array", "dd", M.TRUNCATED), ("array", "ddff", M.TRUNCATED)]:
+        eq(get(f, H(d)), err(code, 0), f"get_{f} {d}")
+        eq(call("next", H(d), 0, out, 4), err(code, 0), "next " + d)
+    eq(get("array", H("ddffffffff")), 5, "a header alone may declare anything")
+    # the two documented exceptions: cut short and already beyond repair
+    eq(call("validate", H("a3ff"), 0, 8, 8, 0), err(M.TRUNCATED, 0), "cut-short bad UTF-8")
+    eq(call("validate", H("d7ffffffffff"), 0, 8, 8, 0), err(M.TRUNCATED, 0), "cut-short bad timestamp")
     # depth
     for depth in (1, 2, 64, 128):
         d = b"\x91" * depth + b"\xc0"

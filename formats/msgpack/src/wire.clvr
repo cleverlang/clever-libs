@@ -107,8 +107,11 @@ inline fun tokenKind(m: U64, value: U64): U64 =
   if (markerKind(m) == K_INT && value < 0x8000_0000_0000_0000u64) { K_UINT } else { markerKind(m) }
 
 // The position after an item of `h` header bytes and `pay` payload bytes at p, in [0, end).
+// An item that would end beyond the 2^31-1 limit is TOO_LARGE: no more input can help.
 inline fun advance(p: U64, end: U64, h: U64, pay: U64): U64 =
-  if (p > end || h > end -% p) { err(E_TRUNCATED, p) }
+  if (p > MAX_LEN || h > MAX_LEN -% p) { err(E_TOO_LARGE, p) }
+  else if (pay > (MAX_LEN -% p) -% h) { err(E_TOO_LARGE, p) }
+  else if (p > end || h > end -% p) { err(E_TRUNCATED, p) }
   else if (pay > (end -% p) -% h) { err(E_TRUNCATED, p) }
   else { p +% h +% pay }
 

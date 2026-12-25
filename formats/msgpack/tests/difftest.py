@@ -13,7 +13,8 @@ import msgpack
 import model as M
 from lib import L, encode, raw, words
 
-counts = {"ours decodes msgpack's": 0, "msgpack decodes ours": 0, "against the model": 0, "msgpack accepts what we accept": 0}
+counts = {"ours decodes msgpack's": 0, "msgpack decodes ours": 0, "against the model": 0, "msgpack accepts what we accept": 0,
+          "truncations completed": 0, "completions too long to try": 0}
 
 
 def fail(what, *detail):
@@ -279,6 +280,7 @@ def against_model(rng, data):
     elif got != want:
         fail("next", data, pos, hex(got), hex(want))
     counts["against the model"] += 1
+    completes(data, pos, depth, count)
     # what we accept, msgpack accepts (it refuses ext types below -1, which are opaque here)
     if L.validate(src, n, 0, 64, 2 ** 32, 1) == n and not has_reserved_ext(data, 0)[0]:
         try:
@@ -286,6 +288,27 @@ def against_model(rng, data):
         except Exception as e:  # noqa: BLE001
             fail("msgpack refuses", data, e)
         counts["msgpack accepts what we accept"] += 1
+
+
+def completes(data, pos, depth, count):
+    """TRUNCATED is truthful: with the model's completion appended the value is valid."""
+    for what, flags, limit in (("skip", None, 2 ** 64 - 1), ("validate", 2, count)):
+        def call(d):
+            if flags is None:
+                return L.skip(raw(d), len(d), pos, depth)
+            return L.validate(raw(d), len(d), pos, depth, limit, flags)
+        r = call(data)
+        if r >> 48 != (1 << 15 | M.TRUNCATED):
+            continue
+        more = M.completion(data, pos)
+        if more is None:
+            counts["completions too long to try"] += 1
+            continue
+        got = call(data + more)
+        # validate still checks timestamps, one of the two documented exceptions
+        if got != len(data) + len(more) and not (flags is not None and got >> 48 == (1 << 15 | M.TIMESTAMP)):
+            fail(f"{what}: TRUNCATED, but the completion gives {got:#x}", data, pos, depth, limit, more[:64])
+        counts["truncations completed"] += 1
 
 
 def has_reserved_ext(data, p):

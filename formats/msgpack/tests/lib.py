@@ -1,4 +1,5 @@
 """The C ABI through ctypes: builds out/libmsgpack from the sources' C and binds every export."""
+import contextlib
 import ctypes as C
 import os
 import subprocess
@@ -57,6 +58,22 @@ L = load()
 def raw(data):
     """A buffer of exactly len(data) bytes."""
     return (C.c_uint8 * len(data)).from_buffer_copy(bytes(data))
+
+
+LIBC = C.CDLL(None)
+LIBC.malloc.argtypes, LIBC.malloc.restype = [C.c_size_t], C.c_void_p
+LIBC.free.argtypes = [C.c_void_p]
+
+
+@contextlib.contextmanager
+def heap(data):
+    """A malloc block of exactly len(data) bytes, freed afterwards."""
+    p = LIBC.malloc(len(data))
+    try:
+        C.memmove(p, data, len(data))
+        yield p
+    finally:
+        LIBC.free(p)
 
 
 def words(n=4, fill=0):

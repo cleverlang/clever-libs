@@ -215,8 +215,10 @@ law size_limits(n: U64, e: U64):
 // ---- 7. the cursor does not wrap and advances -------------------------------------------------
 
 law cursor_advances(p: U64, end: U64, h: U64, pay: U64):
-  p > end || end > 0x7FFF_FFFFu64 || h == 0u64 || h > 9u64 || (
-    if (h > end - p || pay > end - p - h) { advance(p, end, h, pay) == err(E_TRUNCATED, p) }
+  end > 0x7FFF_FFFFu64 || h == 0u64 || h > 9u64 || (
+    if (p > 0x7FFF_FFFFu64 || h > 0x7FFF_FFFFu64 - p || pay > 0x7FFF_FFFFu64 - p - h) {
+      advance(p, end, h, pay) == err(E_TOO_LARGE, p) }
+    else if (p > end || h > end - p || pay > end - p - h) { advance(p, end, h, pay) == err(E_TRUNCATED, p) }
     else { advance(p, end, h, pay) == p + h + pay && advance(p, end, h, pay) > p && advance(p, end, h, pay) <= end })
   proof by bv
 

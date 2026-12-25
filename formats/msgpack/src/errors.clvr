@@ -4,7 +4,7 @@ package msgpack
 // Decoding reports the start of the item in error; encoding reports the requested offset.
 // The codes are stable.
 
-const E_TRUNCATED: U64 = 1u64   // more input could make it valid
+const E_TRUNCATED: U64 = 1u64   // more input could make it valid (exceptions: see walk)
 const E_MARKER: U64 = 2u64      // the byte 0xc1
 const E_TYPE: U64 = 3u64        // a typed getter met another family
 const E_OUTPUT: U64 = 4u64      // the output buffer (or result slice) is too small
