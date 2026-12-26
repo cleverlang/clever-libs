@@ -177,6 +177,16 @@ fun getInteger(src: &Bytes, pos: U64, signed: Bool, out: &mut Slice<U64>): U64 {
 
 // str or bin: out[0] the payload offset, out[1] its length. A str is checked to be UTF-8.
 fun getSpan(src: &Bytes, pos: U64, want: U64, out: &mut Slice<U64>): U64 {
+  // the short str, complete and in ASCII or not, without the other families
+  val end = src.len
+  if (want == K_STR && end <= MAX_LEN && pos < end && out.len >= 2u64) {
+    val n = src[pos].toU64() -% 0xA0u64
+    if (n < 32u64 && n < end - pos && utf8Ok(src, pos +% 1u64, n)) {
+      out[0u64] = pos +% 1u64
+      out[1u64] = n
+      return pos +% 1u64 +% n
+    }
+  }
   val (r, kind, value, off, ty) = item(src, pos)
   if (isError(r)) { return r }
   if (kind != want) { return err(E_TYPE, pos) }
