@@ -3920,34 +3920,28 @@ uint64_t clv_f46_msgpack__getBe(const uint8_t *restrict v0_b, uint64_t v1_b_len,
   uint64_t v106_t = 0;
   uint64_t v107_t = 0;
   uint64_t v108_t = 0;
-  uint64_t v117_call = 0;
+  uint64_t v117_t = 0;
   uint64_t v118_t = 0;
-  uint64_t v119_call = 0;
+  uint64_t v119_t = 0;
   uint64_t v120_t = 0;
-  uint64_t v125_call = 0;
+  uint64_t v121_t = 0;
+  uint64_t v122_t = 0;
+  uint64_t v123_t = 0;
+  uint64_t v124_t = 0;
+  uint64_t v125_t = 0;
   uint64_t v126_t = 0;
-  uint64_t v127_call = 0;
+  uint64_t v127_t = 0;
   uint64_t v128_t = 0;
+  uint64_t v129_t = 0;
+  uint64_t v130_t = 0;
   uint64_t v131_t = 0;
   uint64_t v132_t = 0;
   uint64_t v133_t = 0;
   uint64_t v134_t = 0;
+  uint64_t v135_t = 0;
+  uint64_t v136_t = 0;
   uint64_t v137_t = 0;
   uint64_t v138_t = 0;
-  uint64_t v139_t = 0;
-  uint64_t v140_t = 0;
-  uint64_t v145_call = 0;
-  uint64_t v146_t = 0;
-  uint64_t v147_call = 0;
-  uint64_t v148_t = 0;
-  uint64_t v151_t = 0;
-  uint64_t v152_t = 0;
-  uint64_t v153_t = 0;
-  uint64_t v154_t = 0;
-  uint64_t v157_t = 0;
-  uint64_t v158_t = 0;
-  uint64_t v159_t = 0;
-  uint64_t v160_t = 0;
   v4_t = v2_p > v1_b_len;
   if (v4_t) {
     v5_or = 1u;
@@ -4060,59 +4054,29 @@ uint64_t clv_f46_msgpack__getBe(const uint8_t *restrict v0_b, uint64_t v1_b_len,
           v77_ld = clv_ld8(((uint8_t *)v0_b) + (size_t)v74_t);
           v81_ld = clv_ld8(((uint8_t *)v0_b) + (size_t)v78_t);
           { /* block inl_109_exit */
-            { /* block inl_121_exit */
-              { /* block inl_129_exit */
-                v131_t = (uint64_t)v53_ld;
-                v132_t = v131_t << ((unsigned)(UINT64_C(8)) & 63u);
-                v133_t = (uint64_t)v57_ld;
-                v134_t = v132_t | v133_t;
-                v125_call = v134_t;
-                goto L6_inl_129_exit;
-              }
-              L6_inl_129_exit:;
-              { /* block inl_135_exit */
-                v137_t = (uint64_t)v61_ld;
-                v138_t = v137_t << ((unsigned)(UINT64_C(8)) & 63u);
-                v139_t = (uint64_t)v65_ld;
-                v140_t = v138_t | v139_t;
-                v127_call = v140_t;
-                goto L7_inl_135_exit;
-              }
-              L7_inl_135_exit:;
-              v126_t = v125_call << ((unsigned)(UINT64_C(16)) & 63u);
-              v128_t = v126_t | v127_call;
-              v117_call = v128_t;
-              goto L5_inl_121_exit;
-            }
-            L5_inl_121_exit:;
-            { /* block inl_141_exit */
-              { /* block inl_149_exit */
-                v151_t = (uint64_t)v69_ld;
-                v152_t = v151_t << ((unsigned)(UINT64_C(8)) & 63u);
-                v153_t = (uint64_t)v73_ld;
-                v154_t = v152_t | v153_t;
-                v145_call = v154_t;
-                goto L9_inl_149_exit;
-              }
-              L9_inl_149_exit:;
-              { /* block inl_155_exit */
-                v157_t = (uint64_t)v77_ld;
-                v158_t = v157_t << ((unsigned)(UINT64_C(8)) & 63u);
-                v159_t = (uint64_t)v81_ld;
-                v160_t = v158_t | v159_t;
-                v147_call = v160_t;
-                goto L10_inl_155_exit;
-              }
-              L10_inl_155_exit:;
-              v146_t = v145_call << ((unsigned)(UINT64_C(16)) & 63u);
-              v148_t = v146_t | v147_call;
-              v119_call = v148_t;
-              goto L8_inl_141_exit;
-            }
-            L8_inl_141_exit:;
-            v118_t = v117_call << ((unsigned)(UINT64_C(32)) & 63u);
-            v120_t = v118_t | v119_call;
-            v82_call = v120_t;
+            v117_t = (uint64_t)v53_ld;
+            v119_t = (uint64_t)v57_ld;
+            v118_t = v117_t << ((unsigned)(UINT64_C(56)) & 63u);
+            v120_t = v119_t << ((unsigned)(UINT64_C(48)) & 63u);
+            v122_t = (uint64_t)v61_ld;
+            v121_t = v118_t | v120_t;
+            v123_t = v122_t << ((unsigned)(UINT64_C(40)) & 63u);
+            v125_t = (uint64_t)v65_ld;
+            v124_t = v121_t | v123_t;
+            v126_t = v125_t << ((unsigned)(UINT64_C(32)) & 63u);
+            v128_t = (uint64_t)v69_ld;
+            v127_t = v124_t | v126_t;
+            v129_t = v128_t << ((unsigned)(UINT64_C(24)) & 63u);
+            v131_t = (uint64_t)v73_ld;
+            v130_t = v127_t | v129_t;
+            v132_t = v131_t << ((unsigned)(UINT64_C(16)) & 63u);
+            v134_t = (uint64_t)v77_ld;
+            v133_t = v130_t | v132_t;
+            v135_t = v134_t << ((unsigned)(UINT64_C(8)) & 63u);
+            v136_t = v133_t | v135_t;
+            v137_t = (uint64_t)v81_ld;
+            v138_t = v136_t | v137_t;
+            v82_call = v138_t;
             goto L4_inl_109_exit;
           }
           L4_inl_109_exit:;
@@ -8158,87 +8122,51 @@ uint64_t clv_f62_msgpack__join4(uint8_t v0_a, uint8_t v1_b, uint8_t v2_c, uint8_
 
 /* Flow function msgpack__join8 */
 uint64_t clv_f63_msgpack__join8(uint8_t v0_a, uint8_t v1_b, uint8_t v2_c, uint8_t v3_d, uint8_t v4_e, uint8_t v5_f, uint8_t v6_g, uint8_t v7_h) {
-  uint64_t v8_call = 0;
+  uint64_t v8_t = 0;
   uint64_t v9_t = 0;
-  uint64_t v10_call = 0;
+  uint64_t v10_t = 0;
   uint64_t v11_t = 0;
-  uint64_t v16_call = 0;
+  uint64_t v12_t = 0;
+  uint64_t v13_t = 0;
+  uint64_t v14_t = 0;
+  uint64_t v15_t = 0;
+  uint64_t v16_t = 0;
   uint64_t v17_t = 0;
-  uint64_t v18_call = 0;
+  uint64_t v18_t = 0;
   uint64_t v19_t = 0;
+  uint64_t v20_t = 0;
+  uint64_t v21_t = 0;
   uint64_t v22_t = 0;
   uint64_t v23_t = 0;
   uint64_t v24_t = 0;
   uint64_t v25_t = 0;
+  uint64_t v26_t = 0;
+  uint64_t v27_t = 0;
   uint64_t v28_t = 0;
   uint64_t v29_t = 0;
-  uint64_t v30_t = 0;
-  uint64_t v31_t = 0;
-  uint64_t v36_call = 0;
-  uint64_t v37_t = 0;
-  uint64_t v38_call = 0;
-  uint64_t v39_t = 0;
-  uint64_t v42_t = 0;
-  uint64_t v43_t = 0;
-  uint64_t v44_t = 0;
-  uint64_t v45_t = 0;
-  uint64_t v48_t = 0;
-  uint64_t v49_t = 0;
-  uint64_t v50_t = 0;
-  uint64_t v51_t = 0;
-  { /* block inl_12_exit */
-    { /* block inl_20_exit */
-      v22_t = (uint64_t)v0_a;
-      v23_t = v22_t << ((unsigned)(UINT64_C(8)) & 63u);
-      v24_t = (uint64_t)v1_b;
-      v25_t = v23_t | v24_t;
-      v16_call = v25_t;
-      goto L1_inl_20_exit;
-    }
-    L1_inl_20_exit:;
-    { /* block inl_26_exit */
-      v28_t = (uint64_t)v2_c;
-      v29_t = v28_t << ((unsigned)(UINT64_C(8)) & 63u);
-      v30_t = (uint64_t)v3_d;
-      v31_t = v29_t | v30_t;
-      v18_call = v31_t;
-      goto L2_inl_26_exit;
-    }
-    L2_inl_26_exit:;
-    v17_t = v16_call << ((unsigned)(UINT64_C(16)) & 63u);
-    v19_t = v17_t | v18_call;
-    v8_call = v19_t;
-    goto L0_inl_12_exit;
-  }
-  L0_inl_12_exit:;
-  { /* block inl_32_exit */
-    { /* block inl_40_exit */
-      v42_t = (uint64_t)v4_e;
-      v43_t = v42_t << ((unsigned)(UINT64_C(8)) & 63u);
-      v44_t = (uint64_t)v5_f;
-      v45_t = v43_t | v44_t;
-      v36_call = v45_t;
-      goto L4_inl_40_exit;
-    }
-    L4_inl_40_exit:;
-    { /* block inl_46_exit */
-      v48_t = (uint64_t)v6_g;
-      v49_t = v48_t << ((unsigned)(UINT64_C(8)) & 63u);
-      v50_t = (uint64_t)v7_h;
-      v51_t = v49_t | v50_t;
-      v38_call = v51_t;
-      goto L5_inl_46_exit;
-    }
-    L5_inl_46_exit:;
-    v37_t = v36_call << ((unsigned)(UINT64_C(16)) & 63u);
-    v39_t = v37_t | v38_call;
-    v10_call = v39_t;
-    goto L3_inl_32_exit;
-  }
-  L3_inl_32_exit:;
-  v9_t = v8_call << ((unsigned)(UINT64_C(32)) & 63u);
-  v11_t = v9_t | v10_call;
-  return v11_t;
+  v8_t = (uint64_t)v0_a;
+  v10_t = (uint64_t)v1_b;
+  v9_t = v8_t << ((unsigned)(UINT64_C(56)) & 63u);
+  v11_t = v10_t << ((unsigned)(UINT64_C(48)) & 63u);
+  v13_t = (uint64_t)v2_c;
+  v12_t = v9_t | v11_t;
+  v14_t = v13_t << ((unsigned)(UINT64_C(40)) & 63u);
+  v16_t = (uint64_t)v3_d;
+  v15_t = v12_t | v14_t;
+  v17_t = v16_t << ((unsigned)(UINT64_C(32)) & 63u);
+  v19_t = (uint64_t)v4_e;
+  v18_t = v15_t | v17_t;
+  v20_t = v19_t << ((unsigned)(UINT64_C(24)) & 63u);
+  v22_t = (uint64_t)v5_f;
+  v21_t = v18_t | v20_t;
+  v23_t = v22_t << ((unsigned)(UINT64_C(16)) & 63u);
+  v25_t = (uint64_t)v6_g;
+  v24_t = v21_t | v23_t;
+  v26_t = v25_t << ((unsigned)(UINT64_C(8)) & 63u);
+  v27_t = v24_t | v26_t;
+  v28_t = (uint64_t)v7_h;
+  v29_t = v27_t | v28_t;
+  return v29_t;
 }
 
 /* Flow function msgpack__markerKind */

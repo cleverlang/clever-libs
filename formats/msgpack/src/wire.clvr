@@ -28,7 +28,8 @@ inline fun beByte(v: U64, n: U64, k: U64): U8 = (v >> ((((n -% 1u64) -% k) << 3)
 inline fun join2(a: U8, b: U8): U64 = (a.toU64() << 8) | b.toU64()
 inline fun join4(a: U8, b: U8, c: U8, d: U8): U64 = (join2(a, b) << 16) | join2(c, d)
 inline fun join8(a: U8, b: U8, c: U8, d: U8, e: U8, f: U8, g: U8, h: U8): U64 =
-  (join4(a, b, c, d) << 32) | join4(e, f, g, h)
+  (a.toU64() << 56) | (b.toU64() << 48) | (c.toU64() << 40) | (d.toU64() << 32)
+  | (e.toU64() << 24) | (f.toU64() << 16) | (g.toU64() << 8) | h.toU64()
 
 // ---- reading a marker ------------------------------------------------------------------------
 
