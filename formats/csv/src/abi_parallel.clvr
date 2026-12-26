@@ -1,7 +1,7 @@
 package csv
 
 // The exports that need the runtime's threads (`clv_par_for` of runtime/clever_rt.c), apart from
-// abi.clvr so that its C file and Wasm module need nothing.
+// abi.clvr so that its library and Wasm module need nothing.
 
 @noabort(strict)
 export fun clever_csv_work_size(len: U64): U64 =

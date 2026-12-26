@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import * as C from "../../wasm/clever_csv.mjs";
 
-const dir = process.argv[2] ?? "dist";
+const dir = process.argv[2] ?? "out/dist";
 const cases = Number(process.argv[3] ?? 20000);
 let seed = 1;
 const below = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds and runs the examples of README.md: every ```clever block is a whole program that starts
 # with `package NAME` and exits 0 when it got the results the text claims, every ```c block one
-# that is built with dist/.
+# that is linked with the library of tools/native.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -48,8 +48,10 @@ awk -v out="$OUT" '
   /^```/ && inside { inside = 0; close(file); next }
   inside { print > file }
 ' README.md
+tools/native.sh "$OUT/dist"
 for f in "$OUT"/*.c; do
-  if clang -std=c11 -Wall -Werror -Idist "$f" dist/clever_csv.c -o "$f.out" && "$f.out"; then
+  if clang -std=c11 -Wall -Werror -Iinclude "$f" -L"$OUT/dist" -lclever_csv \
+    -Wl,-rpath,"$PWD/$OUT/dist" -o "$f.out" && "$f.out"; then
     echo "ok $f"
   else
     echo "FAIL: $f"

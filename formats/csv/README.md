@@ -1,16 +1,16 @@
 # clever-csv
 
 A CSV (RFC 4180) indexer, validator, parser and writer in CleverLang. It reads 64 bytes at a time,
-keeps every field where it is in the input, and comes as a CleverLang package, one C file with a
-plain C ABI, and a WebAssembly module without imports.
+keeps every field where it is in the input, and comes as a CleverLang package, a native library with a
+plain C ABI, a WebAssembly module without imports, and bindings for
+[Python, Rust, JavaScript, Java, Go and Swift](#other-languages).
 
 - **Fast.** On one core of an Apple M5 Max a 50 MB file is validated at 9 GB/s, parsed into a table
   at 4 GB/s and written again at 4 GB/s; its tape is made at 35 GB/s on all cores. It is faster than
   Rust's `csv` 1.4.0 in every cell of [BENCHMARKS.md](BENCHMARKS.md). The `simd-csv` crate is faster
   in a few: reading record by record, and files of very long fields.
 - **Total on untrusted input.** The engine (`src/core`, `src/engine.clvr`) allocates nothing. All 12
-  exports are `@noabort(strict)`: proven free of traps, with no trap site left and no trap call in the
-  C. A buffer that is too short is an answer, never a write past it. There is no `unsafe` and no
+  exports are `@noabort(strict)`: proven free of traps, with no trap site and no trap call left. A buffer that is too short is an answer, never a write past it. There is no `unsafe` and no
   `extern`.
 - **Laws about the code that runs.** The kernel proves that the bitmask formulas of a block take
   exactly the steps of the byte-at-a-time grammar: the state at every byte, the ends of fields, the
@@ -136,7 +136,17 @@ nothing.
 
 `csvIndex` writes the tape: for each field the offset of the byte that ends it, as a `U32`, with the
 top bit set when the field has to be unescaped. The same functions are the C ABI (`clever_csv_*`).
-Copy `dist/clever_csv.c` and `dist/clever_csv.h`; they need nothing else.
+There is no C to compile: the library is made by direct LLVM (`clever c --llvm`, `opt`, `llc`), and only
+its header, [include/clever_csv.h](include/clever_csv.h), is in git.
+
+```sh
+tools/dist.sh        # out/dist: libclever_csv.a, .dylib or .so, clever_csv.h, two Wasm modules
+cc -Iinclude app.c out/dist/libclever_csv.a -o app
+```
+
+With `-Lout/dist -lclever_csv` the linker takes the shared library, which the program then has to find
+when it starts (`-Wl,-rpath,..`). For other machines, and as packages:
+`python3 tools/ffi/ship.py formats/csv` in the root of the repository.
 
 ```c
 #include <assert.h>
@@ -172,13 +182,30 @@ int main(void) {
 | `csvSerializedSize`, `csvWriteTable` | `clever_csv_serialized_size`, `clever_csv_write_table` | write a tape |
 | `csvWorkSize`, `csvIndexParallel` | `clever_csv_work_size`, `clever_csv_index_parallel` | the tape, on all cores |
 
-The parallel pair is in `src/abi_parallel.clvr`, not in `dist/`: its C needs the threads of the
+The parallel pair is in `src/abi_parallel.clvr`, not in the library: it needs the threads of the
 compiler's runtime (`runtime/clever_rt.c`). The flags and answers are the constants at the top of
 [src/engine.clvr](src/engine.clvr).
 
-`dist/clever_csv.simd.wasm` (SIMD128) and `dist/clever_csv.wasm` (without) have no imports.
-[wasm/clever_csv.mjs](wasm/clever_csv.mjs) is a small wrapper for JavaScript. Packages for other
-languages: `python3 tools/ffi/ship.py formats/csv` in the root of the repository.
+`clever_csv.simd.wasm` (SIMD128) and `clever_csv.wasm` (without) have no imports;
+[wasm/clever_csv.mjs](wasm/clever_csv.mjs) is a small wrapper for them.
+
+## Other languages
+
+Each of the bindings has `validate`, `parse` to a table with `get(row, column)`, `unescape` and
+`writeField`, in the manner of its language, with the options and the exact errors of the engine. They
+are over the library of `tools/dist.sh`, or the one that `tools/ffi/ship.py` puts in a package.
+
+| | | |
+|---|---|---|
+| Python | [bindings/python](bindings/python/clever_csv/__init__.py) | `clever_csv.parse(b"a,b\n").get(0, 1)`; typed, `ctypes` |
+| Rust | [bindings/rust](bindings/rust/src/lib.rs) | `clever_csv::Table::parse(b"a,b\n")?.get(0, 1)`; borrows from the input |
+| JavaScript | [bindings/js](bindings/js/index.mjs) | `import { parse } from "@cleverlang/csv"`; Wasm, with types |
+| Java 22 | [bindings/java](bindings/java/src/main/java/dev/cleverlang/csv/CleverCsv.java) | `CleverCsv.parse(bytes).get(0, 1)`; `java.lang.foreign`, no JNI |
+| Go | [bindings/go](bindings/go/clevercsv.go) | `t, err := clevercsv.Parse(data)`, `t.Get(0, 1)`; cgo |
+| Swift | [bindings/swift](bindings/swift/Sources/CleverCsv/CleverCsv.swift) | `try Csv.parse(bytes).get(0, 1)` |
+
+Python and Java take the path of the shared library from `CLEVER_CSV_LIB`, Rust the directory of the
+static one from `CLEVER_CSV_LIB_DIR`; Go and Swift are told with `CGO_LDFLAGS=-L..` and `-Xlinker -L..`.
 
 ## Options, errors, functions
 
@@ -242,8 +269,9 @@ picks the right one when the chunks before it are known.
   `ChunkReader` cut at random places.
 - **Python's `csv` and Rust's `csv`** on the same inputs. The two classes of difference are the open quote
   above and, in strict mode, quotes inside unquoted fields.
-- **The C ABI** under ASan and UBSan against an oracle in C, in buffers of exactly their size
-  (`tests/c/fuzz.c`); **both Wasm modules** against one in JavaScript (`tests/wasm/run.mjs`).
+- **The C ABI** against an oracle in C, in buffers of exactly their size (`tests/c/fuzz.c`): the library
+  that direct LLVM makes, and the C of the same engine, made for the test only, under ASan and UBSan; **both Wasm modules** against one in JavaScript (`tests/wasm/run.mjs`).
+- **The bindings** (`tests/bindings.sh`), and that the header in git is what the sources give.
 
 Contributed by Shriraj Pawar ([@shrirajpawar4](https://github.com/shrirajpawar4/clever-csv)); see
-[NOTICE](NOTICE). Apache-2.0 WITH LLVM-exception, as the repository.
+[NOTICE](NOTICE). The license is **Apache-2.0 WITH LLVM-exception**, as for the repository.
