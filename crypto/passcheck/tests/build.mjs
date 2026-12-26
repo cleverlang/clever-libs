@@ -7,8 +7,8 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const mod = new WebAssembly.Module(readFileSync(process.argv[2]));
 const ex = new WebAssembly.Instance(mod, {}).exports;
-const text = readFileSync(join(root, "dist/clever_passwd_lists.txt"));
-const want = readFileSync(join(root, "dist/clever_passwd_dict.bin"));
+const text = readFileSync(join(root, "data/clever_passwd_lists.txt"));
+const want = readFileSync(join(root, "data/clever_passwd_dict.bin"));
 function build(t) {
   const n = BigInt(t.length), wsz = Number(ex.clever_passwd_dict_build_ws_size(n)), osz = Number(ex.clever_passwd_dict_build_bound(n));
   const base = Math.ceil(Number(ex.__heap_base.value) / 16) * 16, pT = base, pW = pT + Math.ceil(t.length / 16) * 16 + 16, pO = pW + wsz + 16;
@@ -22,7 +22,7 @@ function build(t) {
 }
 let bad = 0;
 const r = build(text);
-if (!r.bytes || Buffer.compare(Buffer.from(r.bytes), want) !== 0) { bad++; console.log("FAIL: the built trie differs from dist/clever_passwd_dict.bin", r.err, r.bytes?.length, want.length); }
+if (!r.bytes || Buffer.compare(Buffer.from(r.bytes), want) !== 0) { bad++; console.log("FAIL: the built trie differs from data/clever_passwd_dict.bin", r.err, r.bytes?.length, want.length); }
 for (const [name, t] of [["a word twice", "abc\nabc\n"], ["a space", "ab c\n"], ["a 33-letter word", "a".repeat(33) + "\n"], ["seven lists", "a\n\nb\n\nc\n\nd\n\ne\n\nf\n\ng\n"], ["a byte over 0x7e", "abÿc\n"]]) {
   const x = build(Buffer.from(t, "latin1"));
   if (!x.err) { bad++; console.log(`FAIL: ${name} accepted`); }

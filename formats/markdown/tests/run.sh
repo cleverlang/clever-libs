@@ -20,7 +20,7 @@
 #  6. linear time: cmark's pathological inputs at 1x and 10x size
 #  7. the buffer contract (exact output size, ERR_OUT/needed, small workspace/arena, guards)
 #  8. native C under ASan/UBSan: random bytes, fragments, deep nesting, every flag
-#  9. dist/ regenerates byte for byte
+#  9. include/ regenerates byte for byte
 #
 # Needs clang, node, python3, wabt, and commonmark@0.31.2 + commonmark-spec in $RIVALS
 # (default: the bench-clevertools rivals). Expected outputs never come from the code under
@@ -93,8 +93,8 @@ python3 -I tests/c/asan_corpus.py "$OUT/asan" "$na" "$seed"
 clang "${ASAN[@]}" -I "$OUT" tests/c/runall.c "$OUT/md.c" -o "$OUT/runall_asan"
 for fl in 0 1 2 3 7; do "$OUT/runall_asan" "$fl" "$OUT"/asan/*.md; done
 
-step "dist/ is current"
+step "include/ is current"
 rm -rf "$OUT/dist" && tools/dist.sh "$OUT/dist" > /dev/null
-for f in dist/*; do cmp -s "$f" "$OUT/dist/$(basename "$f")" || fail "dist/$(basename "$f") is stale (run tools/dist.sh)"; done
-echo "   dist/ regenerates byte for byte"
+cmp -s "$OUT/dist/clever_markdown.h" include/clever_markdown.h || fail "include/clever_markdown.h is stale (run tools/dist.sh)"
+echo "   include/ regenerates byte for byte"
 echo "ALL PASSED"

@@ -13,7 +13,7 @@ import { createPasswd } from "../js/clever_passwd.mjs";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const [wasmPath, nArg] = process.argv.slice(2);
 const N = Number(nArg || 20000);
-const zx = await createPasswd({ wasm: readFileSync(wasmPath), dict: readFileSync(join(root, "dist/clever_passwd_dict.bin")) });
+const zx = await createPasswd({ wasm: readFileSync(wasmPath), dict: readFileSync(join(root, "data/clever_passwd_dict.bin")) });
 const lists = {
   large: readFileSync(join(root, "data/eff_large_wordlist.txt"), "latin1").trim().split("\n").map((l) => l.split("\t")[1]),
   short: readFileSync(join(root, "data/eff_short_wordlist_1.txt"), "latin1").trim().split("\n").map((l) => l.split("\t")[1]),

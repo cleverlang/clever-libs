@@ -22,7 +22,7 @@
 #  6. wasm: the LLVM route and `clever wasm --direct` decode the corpus, give the native
 #     bytes for every encoder, and agree with native Clever on fuzzed inputs
 #     (tests/wasm/wcheck.mjs, tests/wasm/wfuzz.mjs)
-#  7. the drop-in files in dist/ are what tools/dist.sh makes of the sources now, and
+#  7. the header in include/ is what tools/dist.sh makes of the sources now, and
 #     tests/unit/clever.lock (the lz4 package's trust surface) is current
 #
 # Needs clang, node, python3, cargo; liblz4 and the lz4 CLI (Homebrew). Heavy steps take
@@ -127,16 +127,14 @@ wdir="$OUT/wfuzz"; mkdir -p "$wdir"
 tools/heavy.sh node --no-maglev tests/wasm/wfuzz.mjs 1 "$witers" "$OUT/replay" "$OUT/lz4.llvm.wasm,$OUT/lz4.direct.wasm" "$wdir" \
   $(awk 'NR % 3 == 0' "$OUT/fuzz-raws.txt") -- $(cat "$OUT/fuzz-frames.txt") 2>/dev/null | tail -1
 
-step "dist/ and clever.lock are current"
+step "include/ and clever.lock are current"
 tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_lz4.c clever_lz4.h clever_lz4.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
+cmp -s "$OUT/dist/clever_lz4.h" include/clever_lz4.h || fail "include/clever_lz4.h differs from what the sources and this compiler give: run tools/dist.sh"
 # a rebuilt compiler changes only the toolchain line: a note, not a failure (the lz4
 # package's surface itself must match)
 if ! $C lock tests/unit > "$OUT/lock.log" 2>&1; then
   grep -qv '^toolchain:' "$OUT/lock.log" && { cat "$OUT/lock.log"; fail "clever.lock differs from the lz4 package: review, then clever lock tests/unit --accept"; }
   echo "   note: the compiler differs from the one clever.lock was accepted with"
 fi
-echo "   dist/ regenerates byte for byte; tests/unit/clever.lock's lz4 surface matches"
+echo "   include/ regenerates byte for byte; tests/unit/clever.lock's lz4 surface matches"
 echo "== all passed"

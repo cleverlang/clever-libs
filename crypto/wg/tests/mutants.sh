@@ -17,7 +17,7 @@ if t.count(a) < 1: sys.exit(1)
 open(p, "w").write(t.replace(a, b, 1))
 P
   if ! tools/clever.sh c $W/src/api.clvr -o $W/clever_wg.c > $W/log 2>&1; then echo "KILLED   $1 (does not compile)"; return; fi
-  cp dist/clever_wg.h $W/
+  cp include/clever_wg.h $W/
   clang -O1 -w -I$W -Itests/c tests/c/loop.c $W/clever_wg.c -o $W/loop
   clang -O1 -w -I$W -Itests/c tests/c/fuzz.c $W/clever_wg.c -o $W/fuzz
   if ! $W/loop > $W/log 2>&1; then echo "KILLED   $1 (engine tests)"

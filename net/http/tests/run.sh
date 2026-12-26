@@ -21,7 +21,7 @@
 #     against nghttp2 and h2
 #  6. wasm: the LLVM route and `clever wasm --direct` give native Clever's results on every
 #     input of tests/c/replay.c (node --no-maglev)
-#  7. dist/ is what tools/dist.sh makes of the sources now, and compiles with -Wall -Wextra
+#  7. include/ is what tools/dist.sh makes of the sources now, and compiles with -Wall -Wextra
 #
 # Needs clang, node, python3, cargo, Homebrew's libnghttp2, and the references of
 # tools/fetch_refs.sh (picohttpparser, llhttp). Heavy steps take the host lock
@@ -113,11 +113,9 @@ winputs=20000; [[ $full == 1 ]] && winputs=200000
 "$OUT/replay" run "$OUT/winputs.bin" "$OUT/wresults.bin" > /dev/null
 tools/heavy.sh node --no-maglev tests/wasm/wcheck.mjs "$OUT/http.llvm.wasm,$OUT/http.direct.wasm" "$OUT/winputs.bin" "$OUT/wresults.bin"
 
-step "dist/ is current"
+step "include/ is current"
 tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_http.c clever_http.h clever_http.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
-clang -O2 -Wall -Wextra -Werror -c dist/clever_http.c -I dist -o "$OUT/dist.o" 2> "$OUT/dist-warnings.log" || { head "$OUT/dist-warnings.log"; fail "dist/clever_http.c does not compile cleanly"; }
-echo "   dist/ regenerates byte for byte and compiles with -Wall -Wextra -Werror"
+cmp -s "$OUT/dist/clever_http.h" include/clever_http.h || fail "include/clever_http.h differs from what the sources and this compiler give: run tools/dist.sh"
+clang -O2 -Wall -Wextra -Werror -c "$OUT/dist/clever_http.c" -I include -o "$OUT/dist.o" 2> "$OUT/dist-warnings.log" || { head "$OUT/dist-warnings.log"; fail "$OUT/dist/clever_http.c does not compile cleanly"; }
+echo "   include/ regenerates byte for byte and compiles with -Wall -Wextra -Werror"
 echo "== all passed"

@@ -24,7 +24,7 @@
 #     DEFLATE streams against zlib, random images through the encoder
 #  8. wasm: `clever wasm` (LLVM) and `clever wasm --direct` decode the corpus as libpng
 #     does and encode byte for byte as native C
-#  9. dist/ regenerates byte for byte, and tests/unit/clever.lock (the trust surface of
+#  9. include/ regenerates byte for byte, and tests/unit/clever.lock (the trust surface of
 #     the png package) is current
 #
 # Needs clang, node, python3, Homebrew libpng (its zlib is the system's). Heavy steps take
@@ -120,14 +120,12 @@ rm -rf "$OUT/wexp" && mkdir -p "$OUT/wexp"
 # Environment::Exit waiting on a worker stuck in MaglevCompiler::Compile (a macOS sample)
 node --no-maglev tests/wasm/check.mjs "$OUT/wexp" "$OUT/wnat" "$OUT/png.llvm.wasm,$OUT/png.direct.wasm" "${IMAGES[@]}"
 
-step "dist/ and clever.lock are current"
+step "include/ and clever.lock are current"
 tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_png.c clever_png.h clever_png.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
+cmp -s "$OUT/dist/clever_png.h" include/clever_png.h || fail "include/clever_png.h differs from what the sources and this compiler give: run tools/dist.sh"
 if ! $C lock tests/unit > "$OUT/lock.log" 2>&1; then
   grep -qv '^toolchain:' "$OUT/lock.log" && { cat "$OUT/lock.log"; fail "clever.lock differs from the png package: review, then clever lock tests/unit --accept"; }
   echo "   note: the compiler differs from the one clever.lock was accepted with"
 fi
-echo "   dist/ regenerates byte for byte; tests/unit/clever.lock's png surface matches"
+echo "   include/ regenerates byte for byte; tests/unit/clever.lock's png surface matches"
 echo "== all passed"

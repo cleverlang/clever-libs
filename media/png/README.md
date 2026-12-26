@@ -5,7 +5,7 @@ transparency. Encode non-interlaced images from their stored pixel layout. The
 package also exposes raw DEFLATE, zlib, CRC-32 and Adler-32 operations.
 
 The memory-safe implementation in [`src/`](src/) targets **CleverLang 0.5**:
-**0 C files, 0 `unsafe` blocks**. Generated C in `dist/` and external test
+**0 C files, 0 `unsafe` blocks**. Generated C (built locally in `out/dist/`) and external test
 harnesses are separate from the library source.
 
 ## Try it

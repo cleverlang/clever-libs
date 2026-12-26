@@ -18,7 +18,7 @@
 #     signatures (tests/dnssec_test.py), denial (tests/denial_test.py), chains
 #     (tests/chain_test.py), each native, ASan/UBSan and both Wasm modules; the name order
 #     (tests/name_test.py)
-#  5. dist/ is what tools/dist.sh makes of the sources now, and builds on its own with
+#  5. include/ is what tools/dist.sh makes of the sources now, and builds on its own with
 #     -Wall -Werror (tests/c/smoke.c)
 #
 # Heavy steps take the host lock (tools/heavy.sh). CLEVER_TV=strict throughout.
@@ -80,13 +80,11 @@ tools/heavy.sh bash -c "
   python3 -I tests/name_test.py --n $((100000 * k)) --seed 1" | sed 's/^/   /'
 [[ ${PIPESTATUS[0]} == 0 ]] || fail "DNSSEC tests"
 
-step "dist/ is current"
+step "include/ is current"
 tools/heavy.sh tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_dns.c clever_dns.h clever_dns.wasm clever_dns.llvm.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
-clang -std=c11 -O2 -Wall -Werror -Idist tests/c/smoke.c dist/clever_dns.c -o "$OUT/smoke" 2> "$OUT/smoke-cc.log" \
-  || { cat "$OUT/smoke-cc.log"; fail "dist/clever_dns.c does not build cleanly with tests/c/smoke.c"; }
+cmp -s "$OUT/dist/clever_dns.h" include/clever_dns.h || fail "include/clever_dns.h differs from what the sources and this compiler give: run tools/dist.sh"
+clang -std=c11 -O2 -Wall -Werror -Iinclude tests/c/smoke.c "$OUT/dist/clever_dns.c" -o "$OUT/smoke" 2> "$OUT/smoke-cc.log" \
+  || { cat "$OUT/smoke-cc.log"; fail "$OUT/dist/clever_dns.c does not build cleanly with tests/c/smoke.c"; }
 "$OUT/smoke" | sed 's/^/   /'
 [[ ${PIPESTATUS[0]} == 0 ]] || fail "dist smoke test"
 

@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 runs() {
-  echo "| Log | dist/clever_ssh.c | other heavy jobs (of samples) | load at start, end | mlkem768x25519 (Clever, russh, OpenSSH) | vs russh (wins, ties, losses) | vs OpenSSH |"
+  echo "| Log | out/dist/clever_ssh.c | other heavy jobs (of samples) | load at start, end | mlkem768x25519 (Clever, russh, OpenSSH) | vs russh (wins, ties, losses) | vs OpenSSH |"
   echo "|---|---|---|---|---|---|---|"
   for f in bench/results/native-*.txt bench/results/native.txt; do
     t=$(python3 -I bench/report.py "$f")

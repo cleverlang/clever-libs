@@ -15,8 +15,8 @@ stricter than RFC 9110 allows: empty list elements in `Transfer-Encoding` (§3).
 
 ## 1. The C ABI
 
-The compiler generates `dist/clever_http.c`, one translation unit with no dependencies,
-and `dist/clever_http.h`, the prototypes (`clever header`) followed by the layout
+The compiler generates `out/dist/clever_http.c`, one translation unit with no dependencies,
+and `include/clever_http.h`, the prototypes (`clever header`) followed by the layout
 constants of `src/abi.h`. In C, a `&Bytes` parameter is a pointer and a length, and a
 `&mut Slice<U32>` is a `uint32_t *` and a count.
 

@@ -5,6 +5,7 @@ Native Ruby C extension for **clever-pq** (FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIP
 ## Build & Test
 
 ```sh
+tools/ffi.sh   # libclv_pq.a, straight from LLVM IR
 cd bindings/ruby
 ruby -C ext/clever_pq extconf.rb && make -C ext/clever_pq
 ruby -Ilib:ext test/test_clever_pq.rb

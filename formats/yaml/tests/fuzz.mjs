@@ -5,7 +5,7 @@ import { readdirSync, existsSync, readFileSync, statSync } from "node:fs";
 import { open } from "./yaml.mjs";
 import { reference, agree } from "./compare.mjs";
 const T = new URL("third_party/yaml-test-suite/", import.meta.url).pathname;
-const Y = open(new URL("../dist/clever_yaml.wasm", import.meta.url).pathname);
+const Y = open(new URL("../out/dist/clever_yaml.wasm", import.meta.url).pathname);
 const N = +(process.argv[2] ?? 20000);
 let seed = +(process.argv[3] ?? 12345) >>> 0;
 const rnd = () => { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; };

@@ -1,5 +1,5 @@
 // The WebAssembly benchmark (BENCHMARKS.md), under node --no-maglev: Clever's two Wasm
-// builds (`clever wasm --direct`, dist/clever_utf8.wasm, and the LLVM route) against the
+// builds (`clever wasm --direct`, out/dist/clever_utf8.wasm, and the LLVM route) against the
 // Rust crates compiled to wasm32 with +simd128 (bench/wasm/rust: simdutf8, base64-simd,
 // base64), with Node's built-ins (native C++, which in Node 24 is simdutf itself) as
 // context rows only: they are not Wasm.

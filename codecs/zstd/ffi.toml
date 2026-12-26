@@ -1,0 +1,7 @@
+[ffi]
+name = "zstd"
+prefix = "clever_zstd"
+version = "0.4.0"
+entry = "src/zstd.clvr"
+description = "Zstandard compression (levels 1-19), decompression, streaming and dictionaries in pure CleverLang (zero C)"
+wasm = true

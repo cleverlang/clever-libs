@@ -13,7 +13,7 @@ LD_LIBRARY_PATH=$PWD/out/lib dotnet run --project bindings/dotnet/tests/CleverPq
 DYLD_LIBRARY_PATH=$PWD/out/lib dotnet run --project bindings/dotnet/tests/CleverPq.Tests
 ```
 
-On Windows, build `clever_pq.dll` via CMake (`cmake -S . -B build && cmake --build build --config Release --target clever_pq_shared`) and place `clever_pq.dll` next to your executable.
+On Windows, build `clever_pq.dll` via CMake from the generated C (there is no Direct LLVM target for Windows yet: run `tools/dist.sh` on another host, then `cmake -S . -B build -DCLEVER_PQ_C=clever_pq.c && cmake --build build --config Release --target clever_pq_shared`) and place `clever_pq.dll` next to your executable.
 
 ## Quick Start
 

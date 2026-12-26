@@ -1,6 +1,6 @@
 # clever-pq (Swift)
 
-Zero-setup Swift Package for **clever-pq** (FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA all 12 sets + multi-threaded cached `SLHDSASigner`). Compiles `dist/clever_pq.c` directly inside SwiftPM — no external build scripts, no `pkg-config`, works on macOS, iOS, and Linux.
+Swift Package for **clever-pq** (FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA all 12 sets + multi-threaded cached `SLHDSASigner`). Links `libclv_pq.a`, compiled straight from LLVM IR, on macOS arm64 and Linux.
 
 ## Install
 
@@ -8,9 +8,13 @@ Add to `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/cleverlang/clever-pq.git", branch: "main"),
+    .package(path: "path/to/clever-libs/crypto/pq"),
 ]
 ```
+
+Run `crypto/pq/tools/ffi.sh` once first: it builds the library (it needs `clever`, LLVM's `opt`,
+`llc` and `llvm-ar`, and Python 3). The package passes it to the linker by path, which SwiftPM allows
+for local packages only.
 
 And add `"CleverPQ"` to your target's dependencies.
 

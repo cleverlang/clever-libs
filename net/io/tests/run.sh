@@ -14,8 +14,11 @@ expect() {
 }
 
 echo '== [1/5] CleverLang checks and strict noabort exports =='
-sources=$(find . -path ./bench/tokio-ref/target -prune -o \( -name '*.c' -o -name '*.h' \) -print)
-[[ -z $sources ]] || fail "unexpected C sources: $sources"
+# The one C file is the generated header, which must be current.
+sources=$(find . \( -path ./bench/tokio-ref/target -o -path ./out \) -prune -o \( -name '*.c' -o -name '*.h' \) -print)
+[[ $sources == ./include/clever_io.h ]] || fail "unexpected C sources: $sources"
+"$clever" header src/lib.clvr -o out/clever_io.h
+cmp out/clever_io.h include/clever_io.h || fail 'include/clever_io.h is stale'
 files=(src/*.clvr tests/*.clvr examples/*.clvr bench/clever/*.clvr)
 for file in "${files[@]}"; do
   result=$("$clever" check "$file" 2>&1) || fail "$file: $result"

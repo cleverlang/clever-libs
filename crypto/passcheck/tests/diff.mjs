@@ -22,7 +22,7 @@ const freq = require(`${ZX}/lib/frequency_lists.js`);
 const [wasmPath, nArg, seedArg] = process.argv.slice(2);
 const N = Number(nArg || 10000);
 let seed = BigInt(seedArg || 20261211) | 1n;
-const zx = await createPasswd({ wasm: readFileSync(wasmPath), dict: readFileSync(join(root, "dist/clever_passwd_dict.bin")) });
+const zx = await createPasswd({ wasm: readFileSync(wasmPath), dict: readFileSync(join(root, "data/clever_passwd_dict.bin")) });
 
 // xorshift64*
 const rnd = () => { seed ^= seed >> 12n; seed ^= (seed << 25n) & 0xffffffffffffffffn; seed ^= seed >> 27n; return Number(((seed * 0x2545f4914f6cdd1dn) >> 11n) & 0x1fffffffffffffn) / 2 ** 53; };

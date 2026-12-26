@@ -6,7 +6,7 @@ and reordering pages. The reader handles cross-reference tables, cross-reference
 streams and object streams, with a recovery scan for damaged indexes.
 
 The memory-safe implementation in [`src/`](src/) targets **CleverLang 0.5**:
-**0 C files, 0 `unsafe` blocks**. Generated C in `dist/` and external test
+**0 C files, 0 `unsafe` blocks**. Generated C (built locally in `out/dist/`) and external test
 harnesses are separate from the library source.
 
 ## Try it

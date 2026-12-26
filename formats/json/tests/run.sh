@@ -18,7 +18,7 @@
 #  4. wasm: `clever wasm` (LLVM, of the wasm package: tools/wasm_pkg.sh) and
 #     `clever wasm --direct` (of json/), the same inputs under node --no-maglev, equal to
 #     the model; the wasm package has the obligations of step 1 too
-#  5. dist/ is what tools/dist.sh makes of the sources now; src/write/tables_write.clvr is what
+#  5. include/ is what tools/dist.sh makes of the sources now; src/write/tables_write.clvr is what
 #     tools/gen_tables.py makes
 #
 # Needs clang, node, python3, cargo (offline) and deps/ (tools/fetch_deps.sh). Heavy steps
@@ -104,16 +104,14 @@ else
   tools/heavy.sh python3 tests/difftest.py --n 20000 --seed 1 --san --refs --wasm $W || fail "difftest"
 fi
 
-step "dist/ is current"
+step "include/ is current"
 tools/heavy.sh tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_json.c clever_json.h clever_json.wasm clever_json.simd.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
-# the committed C compiles on its own and passes the suite (tests/c/cj.c against dist/)
-clang -std=c11 -O2 -Wall -Werror -Idist tests/c/cj.c dist/clever_json.c -o "$OUT/cj-dist" 2> "$OUT/dist-cc.log" \
-  || { cat "$OUT/dist-cc.log"; fail "dist/clever_json.c does not build cleanly with tests/c/cj.c"; }
+cmp -s "$OUT/dist/clever_json.h" include/clever_json.h || fail "include/clever_json.h differs from what the sources and this compiler give: run tools/dist.sh"
+# the generated C compiles on its own and passes the suite (tests/c/cj.c against include/)
+clang -std=c11 -O2 -Wall -Werror -Iinclude tests/c/cj.c "$OUT/dist/clever_json.c" -o "$OUT/cj-dist" 2> "$OUT/dist-cc.log" \
+  || { cat "$OUT/dist-cc.log"; fail "$OUT/dist/clever_json.c does not build cleanly with tests/c/cj.c"; }
 rej=$("$OUT/cj-dist" -f canon tests/suite/y_*.json | grep -vc ' OK' || true)
-[[ $rej == 0 ]] || fail "the dist/ build rejects $rej y_ cases"
-echo "   dist/ regenerates byte for byte and builds with -Wall -Werror"
+[[ $rej == 0 ]] || fail "the generated build rejects $rej y_ cases"
+echo "   include/ regenerates byte for byte and builds with -Wall -Werror"
 
 echo "== ok"

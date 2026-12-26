@@ -2,7 +2,7 @@
 
 A strict DNS wire decoder and encoder (RFC 1035, RFC 3597, RFC 6891) and a DNSSEC
 validator (RFC 4033/4034/4035, RFC 5155, RFC 6840) in Clever, compiled to one C file
-(`dist/clever_dns.c` + `.h`) and to WebAssembly by both routes (Clever's verified
+(`out/dist/clever_dns.c` + `.h`) and to WebAssembly by both routes (Clever's verified
 `--direct` emitter and LLVM). This document is the contract: the code, the laws, the tests
 and the differential harnesses are checked against what is written here, and where the
 implementation is narrower than the RFCs this document says so.

@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 const B = "/Users/betterclever/projects/clever/bench-clevertools";
 const { race, R, D, fmtMs } = await import(`${B}/lib.mjs`);
 const yaml = (await import(`${R}/js-yaml/index.js`)).default;
-const { createYaml } = await import("../dist/clever_yaml.mjs");
+const { createYaml } = await import("../js/clever_yaml.mjs");
 const OPTS = { lineWidth: -1, noRefs: true };
 const records = JSON.parse(readFileSync(`${D}/data.json`, "utf8"));
 const build = (bytes) => { const out = []; let size = 0; for (let i = 0; size < bytes; i++) { const r = { ...records[i % records.length], id: i }; out.push(r); size += yaml.dump([r], OPTS).length; } return yaml.dump(out, OPTS); };
