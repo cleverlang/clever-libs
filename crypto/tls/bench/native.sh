@@ -4,9 +4,10 @@ set -euo pipefail
 O=${OSSL_PREFIX:-/opt/homebrew/opt/openssl@4}
 B=out/benchrun
 mkdir -p "$B" bench/results
-cp dist/clever_tls13.h "$B/tls13.h"
+[[ -f out/dist/clever_tls13.c ]] || tools/dist.sh out/dist > /dev/null
+cp include/clever_tls13.h "$B/tls13.h"
 for suite in aes chacha; do
-  src=dist/clever_tls13.c
+  src=out/dist/clever_tls13.c
   if [[ $suite == chacha ]]; then
     # Change only negotiation in a disposable copy. CLEVER_NO_HW would also
     # disable unrelated CPU instructions. Check the result in both workloads.
@@ -18,7 +19,7 @@ for suite in aes chacha; do
     -Wl,-rpath,"$O/lib" -o "$B/$suite"
   {
     echo "# $(date -u +%Y-%m-%dT%H:%M:%SZ) $("$O/bin/openssl" version); rustls 0.23.46 (aws-lc-rs 1.19.0)"
-    echo "# input $(shasum -a 256 dist/clever_tls13.c)"
+    echo "# input $(shasum -a 256 out/dist/clever_tls13.c)"
     BENCH_SUITE=$suite "$B/$suite" "${1:-15}" "${2:-150}" tests/certs all
   } | tee "bench/results/$suite.txt"
 done

@@ -1,4 +1,4 @@
-/* The in-process benchmark: Clever (dist/clever_tls13.c), OpenSSL 4.1.0 (bench/c/ossl.c,
+/* The in-process benchmark: Clever (out/dist/clever_tls13.c), OpenSSL 4.1.0 (bench/c/ossl.c,
  * libssl over a BIO pair) and rustls 0.23.46 with aws-lc-rs (bench/rust, librustls_shim.a),
  * in one process on the same certificates and inputs. All three: TLS 1.3 only,
  * one cipher suite (BENCH_SUITE: aes, the default, TLS_AES_128_GCM_SHA256; or chacha,

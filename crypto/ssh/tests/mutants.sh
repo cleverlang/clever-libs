@@ -16,7 +16,7 @@ if t.count(a) < 1: sys.exit(1)
 open(p, "w").write(t.replace(a, b, 1))
 P
   if ! tools/clever.sh c $W/src/api.clvr -o $W/clever_ssh.c > $W/log 2>&1; then echo "INVALID  $1 (does not compile)"; head -3 $W/log; bad=1; return; fi
-  cp dist/clever_ssh.h $W/
+  cp include/clever_ssh.h $W/
   clang -O1 -w -I$W -Itests/c -c $W/clever_ssh.c -o $W/m.o
   for t in vectors loop fuzz; do clang -O1 -w -I$W -Itests/c tests/c/$t.c $W/m.o -o $W/$t; done
   if ! timeout 120 $W/vectors tests/vectors/openssh.txt tests/vectors/published.txt > $W/log 2>&1; then echo "KILLED   $1 (vectors)"

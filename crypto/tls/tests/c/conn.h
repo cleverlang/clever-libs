@@ -1,4 +1,4 @@
-/* A connection of the engine (dist/ or out/tls13.c) with its three buffers, and helpers
+/* A connection of the engine (out/dist/ or out/tls13.c) with its three buffers, and helpers
  * the C tests, the interop tool and the benchmark share. Header-only. */
 #ifndef CLEVER_TLS13_CONN_H
 #define CLEVER_TLS13_CONN_H

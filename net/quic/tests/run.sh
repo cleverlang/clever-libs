@@ -9,7 +9,7 @@
 #     src/huff_laws.clvr proven, none unproven; the @noabort obligations exactly as
 #     tests/noabort.expect; `--require-noabort` for C and wasm under strict translation
 #     validation; no trap site in the package on either target (tools/sites.py)
-#  2. dist/: regenerates byte for byte; no trap or heap token in clever_quic.c outside comments,
+#  2. tools/dist.sh: include/ regenerates byte for byte; no trap or heap token in clever_quic.c outside comments,
 #     no trap instruction in its object, nothing undefined but memory primitives; no
 #     `unreachable` and no import in clever_quic.wasm
 #  3. generated sources: the tables come out of the RFC texts and gate lists again
@@ -54,23 +54,23 @@ done
 exports=$(wc -l < tests/noabort.expect | tr -d ' ')
 echo "   $exports exports @noabort(strict): proven; 0 trap sites (C and wasm); 0 unsafe"
 
-step "dist/"
+step "generated code and include/"
 tools/dist.sh "$OUT/dist" > "$OUT/dist.log" 2>&1 || { cat "$OUT/dist.log"; fail "tools/dist.sh"; }
-for f in clever_quic.c clever_quic.h clever_quic.wasm; do cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f is stale (run tools/dist.sh)"; done
-tokens=$(python3 -I tools/c_tokens.py dist/clever_quic.c) || fail "trap tokens in dist/clever_quic.c: $tokens"
+cmp -s "$OUT/dist/clever_quic.h" include/clever_quic.h || fail "include/clever_quic.h differs from what the sources and this compiler give: run tools/dist.sh"
+tokens=$(python3 -I tools/c_tokens.py "$OUT/dist/clever_quic.c") || fail "trap tokens in $OUT/dist/clever_quic.c: $tokens"
 read -r traps heap <<< "$tokens"
-[[ $traps == 0 && $heap == 0 ]] || fail "dist/clever_quic.c holds $traps trap and $heap heap tokens"
-clang -O2 -fno-stack-protector -w -c dist/clever_quic.c -o "$OUT/q.nsp.o"
+[[ $traps == 0 && $heap == 0 ]] || fail "$OUT/dist/clever_quic.c holds $traps trap and $heap heap tokens"
+clang -O2 -fno-stack-protector -w -c "$OUT/dist/clever_quic.c" -o "$OUT/q.nsp.o"
 otool -tv "$OUT/q.nsp.o" > "$OUT/q.asm"
 [[ $(grep -cw ret "$OUT/q.asm") -gt 35 ]] || fail "the disassembly is empty"
 brk=$(grep -cwE 'brk|udf' "$OUT/q.asm" || true)
 [[ $brk == 0 ]] || fail "$brk trap instructions in the object"
 undef=$(nm -u "$OUT/q.nsp.o" | grep -vwE '_memcpy|_memset|_bzero|_memmove|___chkstk_darwin' || true)
 [[ -z $undef ]] || fail "undefined symbols: $undef"
-wat=$(wasm2wat dist/clever_quic.wasm)
+wat=$(wasm2wat "$OUT/dist/clever_quic.wasm")
 [[ $(grep -c '(export "quic_' <<< "$wat") == "$exports" ]] || fail "clever_quic.wasm does not have $exports quic_ exports"
 un=$(grep -c unreachable <<< "$wat" || true); im=$(grep -c '(import' <<< "$wat" || true)
-[[ $un == 0 && $im == 0 ]] || fail "dist/clever_quic.wasm: $un unreachable, $im imports"
+[[ $un == 0 && $im == 0 ]] || fail "$OUT/dist/clever_quic.wasm: $un unreachable, $im imports"
 echo "   current; clever_quic.c: $traps trap tokens, $heap heap tokens, $brk trap instructions in its object; clever_quic.wasm: $un unreachable, $im imports"
 
 step "references and generated sources"
@@ -84,9 +84,9 @@ python3 -I tools/declassify.py src | diff -u tests/declassify.expect - || fail "
 $C secrets src/api.clvr > "$OUT/secrets.log" 2>&1 || { cat "$OUT/secrets.log"; fail "clever secrets"; }
 echo "   $(wc -l < tests/declassify.expect | tr -d ' ') functions declassify, each listed"
 
-clang -O2 -w -c dist/clever_quic.c -o "$OUT/q.o"
-clang $SAN -c dist/clever_quic.c -o "$OUT/q.san.o"
-clang -O2 -w -DCLEVER_NO_HW -c dist/clever_quic.c -o "$OUT/q.nohw.o"
+clang -O2 -w -c "$OUT/dist/clever_quic.c" -o "$OUT/q.o"
+clang $SAN -c "$OUT/dist/clever_quic.c" -o "$OUT/q.san.o"
+clang -O2 -w -DCLEVER_NO_HW -c "$OUT/dist/clever_quic.c" -o "$OUT/q.nohw.o"
 aese=$(otool -tv "$OUT/q.o" | grep -cw aese || true); pmull=$(otool -tv "$OUT/q.o" | grep -cwE 'pmull2?' || true)
 nohw=$(otool -tv "$OUT/q.nohw.o" | grep -cwE 'aese|pmull2?' || true)
 [[ $aese -gt 0 && $pmull -gt 0 && $nohw == 0 ]] || fail "AES/PMULL instructions: $aese aese, $pmull pmull; $nohw in the CLEVER_NO_HW build"
@@ -94,40 +94,40 @@ nohw=$(otool -tv "$OUT/q.nohw.o" | grep -cwE 'aese|pmull2?' || true)
 step "vectors"
 for v in "-O2 -w:q.o:vectors:4000" "$SAN:q.san.o:vectors-san:1200" "-O2 -w:q.nohw.o:vectors-nohw:1200"; do
   IFS=: read -r fl ob ex n <<< "$v"
-  clang $fl -Idist -Itests/c -I$O/include tests/c/vectors.c "$OUT/$ob" $O/lib/libcrypto.a -o "$OUT/$ex"
+  clang $fl -Iinclude -Itests/c -I$O/include tests/c/vectors.c "$OUT/$ob" $O/lib/libcrypto.a -o "$OUT/$ex"
   "$OUT/$ex" tests/vectors/rfc9001.txt $n
 done
 
 step "rules and recovery"
-clang -O2 -w -Idist -Itests/c tests/c/rules.c "$OUT/q.o" -o "$OUT/rules"; "$OUT/rules"
-clang $SAN -Idist -Itests/c tests/c/rules.c "$OUT/q.san.o" -o "$OUT/rules-san"; "$OUT/rules-san"
-clang -O2 -w -Idist -Itests/c tests/c/recovery.c "$OUT/q.o" -o "$OUT/recovery"; "$OUT/recovery"
-clang $SAN -Idist -Itests/c tests/c/recovery.c "$OUT/q.san.o" -o "$OUT/recovery-san"; "$OUT/recovery-san"
+clang -O2 -w -Iinclude -Itests/c tests/c/rules.c "$OUT/q.o" -o "$OUT/rules"; "$OUT/rules"
+clang $SAN -Iinclude -Itests/c tests/c/rules.c "$OUT/q.san.o" -o "$OUT/rules-san"; "$OUT/rules-san"
+clang -O2 -w -Iinclude -Itests/c tests/c/recovery.c "$OUT/q.o" -o "$OUT/recovery"; "$OUT/recovery"
+clang $SAN -Iinclude -Itests/c tests/c/recovery.c "$OUT/q.san.o" -o "$OUT/recovery-san"; "$OUT/recovery-san"
 
 step "connection and dynamic QPACK (native and wasm)"
-clang $SAN -Idist tests/c/engine.c "$OUT/q.san.o" -o "$OUT/engine-san"
+clang $SAN -Iinclude tests/c/engine.c "$OUT/q.san.o" -o "$OUT/engine-san"
 "$OUT/engine-san"
 # A separate freestanding client shares the distribution module's memory.
 # Only the client imports functions, and only the distribution is shipped.
 WASM_CC=${WASM_CC:-$(brew --prefix llvm)/bin/clang}
-"$WASM_CC" --target=wasm32 -ffreestanding -nostdlib -O2 -Idist tests/c/engine.c \
+"$WASM_CC" --target=wasm32 -ffreestanding -nostdlib -O2 -Iinclude tests/c/engine.c \
   -Wl,--global-base=1048576,--allow-undefined,--import-memory,--no-entry,--export=run -o "$OUT/engine.wasm"
-node tests/wasm/engine.mjs dist/clever_quic.wasm "$OUT/engine.wasm"
+node tests/wasm/engine.mjs "$OUT/dist/clever_quic.wasm" "$OUT/engine.wasm"
 
 step "interop with quiche"
 tools/heavy.sh bench/rust/build.sh out/rust > "$OUT/rust.log" 2>&1 || { tail -20 "$OUT/rust.log"; fail "cargo build"; }
 CERT="out/ref/quiche/examples/cert.crt out/ref/quiche/examples/cert.key"
 rounds=2000; [[ $full == 1 ]] && rounds=20000
-clang -O2 -w -Idist -Itests/c -Ibench/rust tests/c/interop.c "$OUT/q.o" out/rust/libquicrust.a $RL -o "$OUT/interop"; "$OUT/interop" $CERT $rounds
-clang $SAN -Idist -Itests/c -Ibench/rust tests/c/interop.c "$OUT/q.san.o" out/rust/libquicrust.a $RL -o "$OUT/interop-san"; "$OUT/interop-san" $CERT 400
+clang -O2 -w -Iinclude -Itests/c -Ibench/rust tests/c/interop.c "$OUT/q.o" out/rust/libquicrust.a $RL -o "$OUT/interop"; "$OUT/interop" $CERT $rounds
+clang $SAN -Iinclude -Itests/c -Ibench/rust tests/c/interop.c "$OUT/q.san.o" out/rust/libquicrust.a $RL -o "$OUT/interop-san"; "$OUT/interop-san" $CERT 400
 
 step "fuzzing under ASan/UBSan, then the same cases in the wasm module"
-clang $SAN -Idist -Itests/c tests/c/fuzz.c "$OUT/q.san.o" -o "$OUT/fuzz-san"
-clang -O2 -w -Idist -Itests/c tests/c/fuzz.c "$OUT/q.o" -o "$OUT/fuzz"
+clang $SAN -Iinclude -Itests/c tests/c/fuzz.c "$OUT/q.san.o" -o "$OUT/fuzz-san"
+clang -O2 -w -Iinclude -Itests/c tests/c/fuzz.c "$OUT/q.o" -o "$OUT/fuzz"
 if [[ $full == 1 ]]; then seeds=(101 102 103); n=200000; wn=30000; else seeds=(101); n=200000; wn=12000; fi
 for s in "${seeds[@]}"; do "$OUT/fuzz-san" -n $n -s "$s"; done
 "$OUT/fuzz" -n $wn -s 201 -d "$OUT/cases.bin" > /dev/null
-node tests/wasm/wasm.mjs dist/clever_quic.wasm tests/vectors/rfc9001.txt "$OUT/cases.bin"
+node tests/wasm/wasm.mjs "$OUT/dist/clever_quic.wasm" tests/vectors/rfc9001.txt "$OUT/cases.bin"
 
 if [[ $full == 1 ]]; then
   step "mutation tests"

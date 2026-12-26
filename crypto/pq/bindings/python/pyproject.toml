@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "clever-pq"
 version = "0.2.0"
-description = "Formally verified, constant-time SLH-DSA (FIPS 205), ML-KEM (FIPS 203) and ML-DSA (FIPS 204), built from one C file with the system C compiler"
+description = "Formally verified, constant-time SLH-DSA (FIPS 205), ML-KEM (FIPS 203) and ML-DSA (FIPS 204), compiled straight from CleverLang to LLVM IR"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0 WITH LLVM-exception" }

@@ -9,8 +9,8 @@ WebAssembly module with no imports. The host brings sockets, randomness and trus
 
 - **Cannot trap.** All 68 exports are `@noabort(strict)`: on every build the compiler proves that no input,
   buffer contents or call sequence makes them trap, allocate, recurse or call the host.
-  `dist/clever_ssh.c` has 0 trap and 0 heap tokens and its object 0 trap instructions;
-  `dist/clever_ssh.wasm` has 0 `unreachable` and 0 imports. No `unsafe`.
+  `out/dist/clever_ssh.c` has 0 trap and 0 heap tokens and its object 0 trap instructions;
+  `out/dist/clever_ssh.wasm` has 0 `unreachable` and 0 imports. No `unsafe`.
 - **Secrets are typed.** Keys, shared secrets, keystream and expected tags are `Secret<..>`, which the compiler keeps
   out of branches, indexes, divisions and traps, through the AES and carry-less multiply instructions too. 32 functions declassify, each listed in
   `tests/declassify.expect`; [docs/DESIGN.md](docs/DESIGN.md) discusses the ones that matter.
@@ -29,7 +29,7 @@ Not audited. It is a core, not an SSH program.
 ## Use
 
 ```c
-#include "clever_ssh.h"                                   /* dist/ */
+#include "clever_ssh.h"                                   /* include/; link what tools/ffi/ship.py builds */
 
 uint64_t st[256]; uint8_t pb[12288], ks[5728];            /* a session: public, public, secret */
 ssh_session_init(st, pb, ks, false);                      /* true: a server; then ssh_set_host_key */
@@ -87,7 +87,7 @@ are in `bench/results/`.
 
 ```sh
 tests/run.sh            # the gate (tests/run.sh --full: all of it)
-tools/dist.sh           # dist/ from src/
+tools/dist.sh           # include/, and C and Wasm in out/dist/, from src/
 bench/record.sh         # the benchmark, then BENCHMARKS.md
 ```
 

@@ -1,0 +1,7 @@
+[ffi]
+name = "libp2p"
+prefix = "clever_libp2p"
+version = "0.4.0"
+entry = "src/api.clvr"
+description = "libp2p networking (Noise XX, Yamux, GossipSub, Kademlia, QUIC, Multiaddr, PeerId) in pure CleverLang (zero C)"
+wasm = true

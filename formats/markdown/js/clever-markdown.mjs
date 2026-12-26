@@ -1,4 +1,4 @@
-// clever-markdown in JavaScript: a thin wrapper over dist/clever_markdown.wasm (either build).
+// clever-markdown in JavaScript: a thin wrapper over out/dist/clever_markdown.wasm (either build).
 // Strings in, strings out; the module's memory holds the input, output, arena and workspace,
 // grown on demand (ERR_OUT / ERR_WS / ERR_ARENA ask for more and nothing is corrupted).
 //

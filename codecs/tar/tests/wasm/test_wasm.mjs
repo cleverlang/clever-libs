@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// tests/wasm/test_wasm.mjs — Verifies BOTH dist/clever_tar.wasm (verified direct emitter)
-// and dist/clever_tar.llvm.wasm (LLVM SIMD128) under `node --no-maglev`.
+// tests/wasm/test_wasm.mjs — Verifies BOTH out/dist/clever_tar.wasm (verified direct emitter)
+// and out/dist/clever_tar.llvm.wasm (LLVM SIMD128) under `node --no-maglev`.
 import fs from "node:fs";
 
-const wasmPath = process.argv[2] || "dist/clever_tar.wasm";
+const wasmPath = process.argv[2] || "out/dist/clever_tar.wasm";
 const bytes = fs.readFileSync(wasmPath);
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const ex = instance.exports;

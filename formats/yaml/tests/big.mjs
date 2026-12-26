@@ -7,7 +7,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { open } from "./yaml.mjs";
 import { yaml } from "./compare.mjs";
-const Y = open(new URL("../dist/clever_yaml.wasm", import.meta.url).pathname);
+const Y = open(new URL("../out/dist/clever_yaml.wasm", import.meta.url).pathname);
 const OPTS = { lineWidth: -1, noRefs: true };
 const DATA = "/Users/betterclever/projects/clever/bench-clevertools/data/data.json";
 

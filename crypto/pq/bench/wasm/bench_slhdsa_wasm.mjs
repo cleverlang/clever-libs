@@ -17,7 +17,7 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   set: { type: "string" }, rounds: { type: "string", default: "7" }, hardened: { type: "boolean" },
 } });
 if (positionals.length > 3) throw new Error("Expected direct.wasm llvm.wasm fastslhdsa.wasm");
-const [directPath = "dist/clever_pq.wasm", llvmPath = "dist/clever_pq.llvm.wasm",
+const [directPath = "out/dist/clever_pq.wasm", llvmPath = "out/dist/clever_pq.llvm.wasm",
   fastPath = process.env.FASTSLHDSA_WASM ?? "fastslhdsa.wasm"] = positionals;
 const rounds = Number(values.rounds);
 if (!Number.isSafeInteger(rounds) || rounds < 1) throw new Error("--rounds requires a positive integer");

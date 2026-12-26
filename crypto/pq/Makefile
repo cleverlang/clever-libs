@@ -1,8 +1,10 @@
-# clever-pq native build (static + shared C/C++ library + pkg-config)
+# clever-pq native build (static + shared C/C++ library + pkg-config). The core is compiled
+# straight from LLVM IR by tools/ffi.sh (tools/ffi/ship.py); only the pthread signer is C.
 #
 # Usage:
 #   make                   # build out/lib/libclever_pq.a and shared library
-#   make PORTABLE=1        # build without -mcpu=native / -march=native
+#   make CORE_LIB=x.a      # link another build of the core
+#   make PORTABLE=1        # build the C signer without -mcpu=native / -march=native
 #   make install PREFIX=/usr/local
 #   make test-cpp          # compile & run C++20 wrapper tests
 #   make clean
@@ -17,7 +19,7 @@ SIGNER    ?= 1
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
-CFLAGS_BASE := -O3 -DNDEBUG -fPIC -Idist -Ibindings/c
+CFLAGS_BASE := -O3 -DNDEBUG -fPIC -Iinclude -Ibindings/c
 ifeq ($(PORTABLE),0)
   ifeq ($(UNAME_M),arm64)
     CFLAGS_BASE += -mcpu=native
@@ -29,6 +31,9 @@ ifeq ($(PORTABLE),0)
 endif
 
 OUT_DIR := out/lib
+TARGET := $(shell tools/ffi.sh --target)
+DEFAULT_CORE := out/ffi/pq/lib/$(TARGET)/libclv_pq.a
+CORE_LIB ?= $(DEFAULT_CORE)
 STATIC_LIB := $(OUT_DIR)/libclever_pq.a
 
 ifeq ($(UNAME_S),Darwin)
@@ -39,7 +44,7 @@ else
   SHARED_FLAGS := -shared -Wl,-soname,libclever_pq.so.0
 endif
 
-OBJS := $(OUT_DIR)/clever_pq.o
+OBJS := $(OUT_DIR)/clv_pq.o
 LDFLAGS_LIB :=
 ifeq ($(SIGNER),1)
   OBJS += $(OUT_DIR)/clever_pq_signer.o
@@ -59,13 +64,19 @@ pc: $(OUT_DIR)/clever-pq.pc
 $(OUT_DIR):
 	@mkdir -p $(OUT_DIR)
 
-$(OUT_DIR)/clever_pq.o: dist/clever_pq.c dist/clever_pq.h | $(OUT_DIR)
-	$(CC) $(CFLAGS_BASE) -w -c dist/clever_pq.c -o $@
+$(DEFAULT_CORE): ffi.toml clever.toml $(shell find src -name '*.clvr')
+	tools/ffi.sh
 
-$(OUT_DIR)/clever_pq_signer.o: bindings/c/clever_pq_signer.c bindings/c/clever_pq_signer.h bindings/c/clever_pq_signer_jobs.h dist/clever_pq.h | $(OUT_DIR)
+# the archive holds one object: the whole core
+$(OUT_DIR)/clv_pq.o: $(CORE_LIB) | $(OUT_DIR)
+	cd $(OUT_DIR) && $(AR) x $(abspath $(CORE_LIB)) clv_pq.o
+	@touch $@
+
+$(OUT_DIR)/clever_pq_signer.o: bindings/c/clever_pq_signer.c bindings/c/clever_pq_signer.h bindings/c/clever_pq_signer_jobs.h include/clever_pq.h | $(OUT_DIR)
 	$(CC) $(CFLAGS_BASE) -std=c11 -c bindings/c/clever_pq_signer.c -o $@
 
 $(STATIC_LIB): $(OBJS)
+	rm -f $@
 	$(AR) rcs $@ $(OBJS)
 
 $(SHARED_LIB): $(OBJS)
@@ -83,13 +94,13 @@ install: all
 	install -d $(DESTDIR)$(PREFIX)/lib $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib/pkgconfig
 	install -m 644 $(STATIC_LIB) $(DESTDIR)$(PREFIX)/lib/
 	install -m 755 $(SHARED_LIB) $(DESTDIR)$(PREFIX)/lib/
-	install -m 644 dist/clever_pq.h $(DESTDIR)$(PREFIX)/include/
+	install -m 644 include/clever_pq.h $(DESTDIR)$(PREFIX)/include/
 	install -m 644 bindings/c/clever_pq_signer.h $(DESTDIR)$(PREFIX)/include/
 	install -m 644 bindings/cpp/clever_pq.hpp $(DESTDIR)$(PREFIX)/include/
 	install -m 644 $(OUT_DIR)/clever-pq.pc $(DESTDIR)$(PREFIX)/lib/pkgconfig/
 
 test-cpp: static
-	$(CXX) -O3 -std=c++20 -Wall -Wextra -Idist -Ibindings/c -Ibindings/cpp \
+	$(CXX) -O3 -std=c++20 -Wall -Wextra -Iinclude -Ibindings/c -Ibindings/cpp \
 		bindings/cpp/test_cpp.cpp $(STATIC_LIB) $(LDFLAGS_LIB) -o $(OUT_DIR)/test_cpp
 	$(OUT_DIR)/test_cpp
 

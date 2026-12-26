@@ -21,7 +21,7 @@
  *   default   every ACVP vector of every parameter set
  *
  * Build (from the repo root; CLEVER_PQ_HEADER defaults to "clever_pq.h"):
- *   clang -O3 -mcpu=native -I dist tests/c/test_slhdsa_acvp.c dist/clever_pq.c -o out/test_slhdsa_acvp
+ *   clang -O3 -mcpu=native -I include tests/c/test_slhdsa_acvp.c out/dist/clever_pq.c -o out/test_slhdsa_acvp
  *   clang -O3 -I <dir> '-DCLEVER_PQ_HEADER="clever_slhdsa.h"' ...   # for a standalone SLH-DSA header
  */
 #include <stdbool.h>

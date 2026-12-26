@@ -1,4 +1,4 @@
-// The C build (dist/clever_passwd.c) against zxcvbn's estimates: each line of CASES is a
+// The C build (out/dist/clever_passwd.c) against zxcvbn's estimates: each line of CASES is a
 // password (UTF-16LE hex, "-" for empty), zxcvbn's guesses as the double's bits (hex) and its
 // score, written by tests/diff.mjs (CASES_OUT=...). Lower-casing is the core's own (ASCII), so
 // cases with other letters are skipped. Also checks the error paths (short buffers, a corrupt

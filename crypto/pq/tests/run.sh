@@ -65,18 +65,16 @@ python3 -I tools/declassify.py src | diff -u tests/declassify.expect - \
 $C secrets src/api.clvr > "$OUT/secrets.log" 2>&1 || { cat "$OUT/secrets.log"; fail "clever secrets"; }
 echo "   clever secrets clean; $(wc -l < tests/declassify.expect | tr -d ' ') reviewed functions in tests/declassify.expect"
 
-step "3. dist/ reproducibility & trap audit"
-tools/heavy.sh tools/dist.sh "$OUT/dist_check"
-for f in clever_pq.c clever_pq.h clever_pq.wasm clever_pq.llvm.wasm; do
-  cmp -s "dist/$f" "$OUT/dist_check/$f" || fail "dist/$f is stale (run tools/dist.sh)"
-done
-traps=$(grep -v '^ \*' dist/clever_pq.c | grep -c '__builtin_trap' || true)
-[[ $traps == 0 ]] || fail "dist/clever_pq.c has $traps __builtin_trap"
-python3 -I tools/wasm_traps.py dist/clever_pq.wasm > "$OUT/traps_direct.log" \
-  || { cat "$OUT/traps_direct.log"; fail "reachable trap in dist/clever_pq.wasm"; }
-python3 -I tools/wasm_traps.py dist/clever_pq.llvm.wasm > "$OUT/traps_llvm.log" \
-  || { cat "$OUT/traps_llvm.log"; fail "reachable trap in dist/clever_pq.llvm.wasm"; }
-echo "   dist/ current; 0 C traps; 0 reachable trap checks in both Wasm modules"
+step "3. header reproducibility & trap audit"
+tools/heavy.sh tools/dist.sh "$OUT/dist"
+cmp -s "$OUT/dist/clever_pq.h" include/clever_pq.h || fail "include/clever_pq.h differs from what the sources and this compiler give: run tools/dist.sh"
+traps=$(grep -v '^ \*' "$OUT/dist/clever_pq.c" | grep -c '__builtin_trap' || true)
+[[ $traps == 0 ]] || fail "$OUT/dist/clever_pq.c has $traps __builtin_trap"
+python3 -I tools/wasm_traps.py "$OUT/dist/clever_pq.wasm" > "$OUT/traps_direct.log" \
+  || { cat "$OUT/traps_direct.log"; fail "reachable trap in $OUT/dist/clever_pq.wasm"; }
+python3 -I tools/wasm_traps.py "$OUT/dist/clever_pq.llvm.wasm" > "$OUT/traps_llvm.log" \
+  || { cat "$OUT/traps_llvm.log"; fail "reachable trap in $OUT/dist/clever_pq.llvm.wasm"; }
+echo "   include/ current; 0 C traps; 0 reachable trap checks in both Wasm modules"
 
 step "4. native ML-KEM, ML-DSA and SLH-DSA ACVP, prepared-key and signer fault tests"
 [[ -f $SLH_VECTORS/sha2_128s_keygen.vec ]] ||
@@ -87,14 +85,14 @@ for mode in native sanitized; do
   flags=("${native[@]}")
   if [[ $mode == sanitized ]]; then flags=("${sanitized[@]}"); fi
   if [[ $mode == native ]]; then
-    clang "${flags[@]}" -w -S dist/clever_pq.c -o "$OUT/pq-native.s"
+    clang "${flags[@]}" -w -S "$OUT/dist/clever_pq.c" -o "$OUT/pq-native.s"
     python3 -I tools/check_slhdsa_twins.py "$OUT/pq-native.s"
     clang "$native_flag" -c "$OUT/pq-native.s" -o "$OUT/pq-native.o"
   else
-    clang "${flags[@]}" -w -c dist/clever_pq.c -o "$OUT/pq-$mode.o"
+    clang "${flags[@]}" -w -c "$OUT/dist/clever_pq.c" -o "$OUT/pq-$mode.o"
   fi
   for test in test_acvp test_prepared test_slhdsa_acvp test_slhdsa_fault; do
-    clang "${flags[@]}" -pthread -I dist "tests/c/$test.c" "$OUT/pq-$mode.o" -o "$OUT/$test-$mode"
+    clang "${flags[@]}" -pthread -I include "tests/c/$test.c" "$OUT/pq-$mode.o" -o "$OUT/$test-$mode"
   done
   "$OUT/test_acvp-$mode" | grep -Fx 'ACVP SUMMARY: 1085 assertions passed, 0 failed'
   "$OUT/test_prepared-$mode" 100 | grep -Fx 'PREPARED SUMMARY: 6500 assertions passed, 0 failed'
@@ -108,7 +106,7 @@ done
 
 step "5. ASan/UBSan differential fuzzing"
 if [[ ! -f $RUST_ORACLE ]]; then tools/heavy.sh bench/rust/build.sh; fi
-clang "${sanitized[@]}" -w -I dist -I bench/rust -I "$OSSL_PREFIX/include" -I "$OQS_PREFIX/include" \
+clang "${sanitized[@]}" -w -I include -I bench/rust -I "$OSSL_PREFIX/include" -I "$OQS_PREFIX/include" \
   tests/c/fuzz_diff.c "$OUT/pq-sanitized.o" "$RUST_ORACLE" \
   -L"$OSSL_PREFIX/lib" -lcrypto -L"$OQS_PREFIX/lib" -loqs \
   -Wl,-rpath,"$OSSL_PREFIX/lib" -Wl,-rpath,"$OQS_PREFIX/lib" -o "$OUT/fuzz_diff_asan"
@@ -116,13 +114,13 @@ clang "${sanitized[@]}" -w -I dist -I bench/rust -I "$OSSL_PREFIX/include" -I "$
 
 [[ -f $FASTSLHDSA_PREFIX/lib/libfastslhdsa.a ]] ||
   fail "set FASTSLHDSA_PREFIX to the fastslhdsa Zig install prefix for the SLH-DSA differential oracle"
-clang "${sanitized[@]}" -I dist -I "$FASTSLHDSA_PREFIX/include" -I "$OSSL_PREFIX/include" \
+clang "${sanitized[@]}" -I include -I "$FASTSLHDSA_PREFIX/include" -I "$OSSL_PREFIX/include" \
   tests/c/fuzz_slhdsa.c "$OUT/pq-sanitized.o" "$FASTSLHDSA_PREFIX/lib/libfastslhdsa.a" \
   -L"$OSSL_PREFIX/lib" -Wl,-rpath,"$OSSL_PREFIX/lib" -lcrypto -o "$OUT/fuzz_slhdsa_asan"
 "$OUT/fuzz_slhdsa_asan" 300 1
 
 step "6. WebAssembly verification (--no-maglev, both Wasm modules)"
-for wasm in dist/clever_pq.wasm dist/clever_pq.llvm.wasm; do
+for wasm in "$OUT/dist/clever_pq.wasm" "$OUT/dist/clever_pq.llvm.wasm"; do
   wasm_log="$OUT/$(basename "$wasm").acvp.log"
   node --no-maglev tests/wasm/test_wasm.mjs "$wasm" | tee "$wasm_log"
   grep -Fxq "WASM ACVP ($wasm): 1085 passed, 0 failed" "$wasm_log" ||

@@ -11,7 +11,7 @@ Silicon macOS shared with ~10 other agents; every timing run holds the host lock
 
     cd /Users/betterclever/projects/clever/clever-pdf
     CLEVERLANG=/Users/betterclever/projects/clever/cleverlang \
-      tools/heavy.sh node ../bench-clevertools/bench-pdf.mjs $PWD/dist/clever_pdf.wasm
+      tools/heavy.sh node ../bench-clevertools/bench-pdf.mjs $PWD/out/dist/clever_pdf.wasm
 
 - inputs generated in the script with pdf-lib (deterministic): S = 3 pages of text, M = 120
   pages, L = 200 pages each drawing one of three JPEGs from bench-clevertools/data (9.9 MB),

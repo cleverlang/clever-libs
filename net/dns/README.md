@@ -6,11 +6,15 @@ A strict DNS wire parser and encoder (RFC 1035, 3597, 6891) and a DNSSEC validat
 docs/DESIGN.md is the contract; BENCHMARKS.md has the measurements.
 
 ```
-dist/clever_dns.c        clever c --require-noabort   (one translation unit, no dependencies)
-dist/clever_dns.h        the exports' prototypes
-dist/clever_dns.wasm     clever wasm --direct          (Clever's verified Wasm emitter)
-dist/clever_dns.llvm.wasm clever wasm                  (the LLVM route)
+include/clever_dns.h           the exports' prototypes (checked in)
+out/dist/clever_dns.c          clever c --require-noabort   (tools/dist.sh; not checked in)
+out/dist/clever_dns.wasm       clever wasm --direct         (Clever's verified Wasm emitter)
+out/dist/clever_dns.llvm.wasm  clever wasm                  (the LLVM route)
 ```
+
+Native libraries come straight from LLVM IR: from the repository root,
+`CLEVER_CACHE=$PWD/net/dns/vendor python3 tools/ffi/ship.py net/dns` (the pinned `crypto`
+dependency is in that store).
 
 ## What it does
 

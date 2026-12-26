@@ -2,7 +2,7 @@
 
 Estimate password strength with a zxcvbn-style model or generate passphrases from EFF word lists. The estimator considers dictionary matches, substitutions, keyboard patterns, repeats, sequences and dates, then selects a low-guess match sequence. The score is an estimate, not a security guarantee.
 
-The [core](src/api.clvr) is pure CleverLang targeting **0.5** (`feat/05-monorepo-ir` pre-release): **0 C sources and 0 `unsafe` in `src/`**. The `@noabort(strict)` exports use caller-owned buffers. Generated C and Wasm in [dist/](dist/) and the [JavaScript wrapper](js/clever_passwd.mjs) are separate integration options.
+The [core](src/api.clvr) is pure CleverLang targeting **0.5** (`feat/05-monorepo-ir` pre-release): **0 C sources and 0 `unsafe` in `src/`**. The `@noabort(strict)` exports use caller-owned buffers. The [C header](include/clever_passwd.h), native libraries (`python3 tools/ffi/ship.py crypto/passcheck`), locally built C and Wasm (`tools/dist.sh`, in `out/dist/`) and the [JavaScript wrapper](js/clever_passwd.mjs) are separate integration options.
 
 ## Score a password with a small dictionary
 
@@ -49,7 +49,7 @@ clever c main.clvr --exe --llvm --cleverlibc --platform darwin-arm64 -o demo
 ./demo
 ```
 
-Output: `0`, the score for this example. Build the dictionary once and reuse it. The [bundled dictionary](dist/clever_passwd_dict.bin) and [frequency lists](dist/clever_passwd_lists.txt) cover much more than this two-word example.
+Output: `0`, the score for this example. Build the dictionary once and reuse it. The [bundled dictionary](data/clever_passwd_dict.bin) and [frequency lists](data/clever_passwd_lists.txt) cover much more than this two-word example.
 
 ## Input and output
 

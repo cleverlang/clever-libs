@@ -1,0 +1,8 @@
+[ffi]
+name = "proto"
+prefix = "clever_proto"
+version = "0.4.0"
+entry = "src/api.clvr"
+description = "Protocol Buffers (proto3) wire codec in pure CleverLang (zero C)"
+wasm = true
+extra_headers = ["clever_proto_schemas.h"]

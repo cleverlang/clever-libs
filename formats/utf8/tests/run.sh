@@ -18,7 +18,7 @@
 #     against the model (tests/model.py)
 #  3. exhaustive: tests/c/exhaustive.cpp against simdutf and the base64 crate
 #  4. wasm: both builds pass wasm-validate and keep SIMD128 (tools/build_wasm.sh)
-#  5. dist/ is what tools/dist.sh makes of the sources now, and builds and runs on its own
+#  5. include/ is what tools/dist.sh makes of the sources now, and builds and runs on its own
 #     with -Wall -Werror (tests/c/smoke.c)
 #
 # Needs clang, node, python3, cargo (offline), wabt and deps/ (tools/fetch_deps.sh). Heavy
@@ -85,22 +85,20 @@ step "exhaustive"
 tools/heavy.sh out/test/exhaustive $([[ $full == 1 ]] && echo --full) | sed 's/^/   /'
 [[ ${PIPESTATUS[0]} == 0 ]] || fail "exhaustive"
 
-step "dist/ is current"
+step "include/ is current"
 tools/heavy.sh tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_utf8.c clever_utf8.h clever_utf8.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
-clang -std=c11 -O2 -Wall -Werror -Idist tests/c/smoke.c dist/clever_utf8.c -o "$OUT/smoke" 2> "$OUT/smoke-cc.log" \
-  || { cat "$OUT/smoke-cc.log"; fail "dist/clever_utf8.c does not build cleanly with tests/c/smoke.c"; }
+cmp -s "$OUT/dist/clever_utf8.h" include/clever_utf8.h || fail "include/clever_utf8.h differs from what the sources and this compiler give: run tools/dist.sh"
+clang -std=c11 -O2 -Wall -Werror -Iinclude tests/c/smoke.c "$OUT/dist/clever_utf8.c" -o "$OUT/smoke" 2> "$OUT/smoke-cc.log" \
+  || { cat "$OUT/smoke-cc.log"; fail "$OUT/dist/clever_utf8.c does not build cleanly with tests/c/smoke.c"; }
 "$OUT/smoke" | sed 's/^/   /'
 [[ ${PIPESTATUS[0]} == 0 ]] || fail "dist smoke test"
 # the other arms of the C: portable (-DCLEVER_NO_HW) and x86-64 SSSE3 (Rosetta 2), smoke only
-clang -std=c11 -O2 -DCLEVER_NO_HW -Wall -Werror -Idist tests/c/smoke.c dist/clever_utf8.c -o "$OUT/smoke-nohw" && "$OUT/smoke-nohw" > /dev/null \
+clang -std=c11 -O2 -DCLEVER_NO_HW -Wall -Werror -Iinclude tests/c/smoke.c "$OUT/dist/clever_utf8.c" -o "$OUT/smoke-nohw" && "$OUT/smoke-nohw" > /dev/null \
   || fail "dist smoke test (-DCLEVER_NO_HW)"
 if arch -x86_64 /usr/bin/true 2> /dev/null; then
-  clang -arch x86_64 -mssse3 -std=c11 -O2 -Wall -Werror -Idist tests/c/smoke.c dist/clever_utf8.c -o "$OUT/smoke-x86" && "$OUT/smoke-x86" > /dev/null \
+  clang -arch x86_64 -mssse3 -std=c11 -O2 -Wall -Werror -Iinclude tests/c/smoke.c "$OUT/dist/clever_utf8.c" -o "$OUT/smoke-x86" && "$OUT/smoke-x86" > /dev/null \
     || fail "dist smoke test (x86-64)"
-  clang -arch x86_64 -mavx2 -std=c11 -O2 -Wall -Werror -Idist tests/c/smoke.c dist/clever_utf8.c -o "$OUT/smoke-avx2" && "$OUT/smoke-avx2" > /dev/null \
+  clang -arch x86_64 -mavx2 -std=c11 -O2 -Wall -Werror -Iinclude tests/c/smoke.c "$OUT/dist/clever_utf8.c" -o "$OUT/smoke-avx2" && "$OUT/smoke-avx2" > /dev/null \
     || fail "dist smoke test (x86-64, AVX2)"
 fi
 

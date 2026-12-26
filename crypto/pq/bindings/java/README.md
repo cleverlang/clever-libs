@@ -6,7 +6,7 @@ Zero-dependency JNI binding for **clever-pq** (FIPS 203 ML-KEM, FIPS 204 ML-DSA,
 
 ```sh
 cd bindings/java
-make test
+make test      # builds libclv_pq.a with ../../tools/ffi.sh if needed
 ```
 
 ## Quick Start (Java)

@@ -69,7 +69,7 @@ The ratio can differ from the quotient of the displayed medians.
   AES-GCM schedules at key installation and reuses each until that
   direction changes keys. Record timing excludes connection setup.
 - **Builds.** Clang compiled the native driver with `-O3 -mcpu=native`.
-  AES uses the shipped [C translation unit](dist/clever_tls13.c).
+  AES uses the shipped C translation unit (`out/dist/clever_tls13.c`).
   For ChaCha, [the build script](bench/native.sh) forces the AES preference
   probe to false in a temporary copy, retaining other CPU acceleration.
   Clever offers both suites and the driver checks the selection. OpenSSL

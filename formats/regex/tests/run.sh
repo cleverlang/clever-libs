@@ -21,7 +21,7 @@
 #     random patterns of look-arounds, back-references, atomic groups and \K; again under
 #     ASan/UBSan) when pcre2-config finds PCRE2
 #  5. wasm: the same cases through `clever wasm` (LLVM) and `clever wasm --direct`
-#  6. dist/ is what tools/dist.sh makes of the sources now
+#  6. include/ is what tools/dist.sh makes of the sources now
 #
 # Expected verdicts never come from the code under test: they are Rust regex's.
 # Differences listed in tests/known.txt (README.md, "Differences") are counted, not failed,
@@ -104,10 +104,8 @@ command -v wasm-validate > /dev/null && wasm-validate "$OUT/regex.direct.wasm"
 if [[ $full == 1 ]]; then node tests/wasm/check.mjs "tests/known.txt,$PRIV" "$OUT/regex.llvm.wasm,$OUT/regex.direct.wasm" "$CASES"/*.tsv
 else node tests/wasm/check.mjs "tests/known.txt,$PRIV" "$OUT/regex.llvm.wasm,$OUT/regex.direct.wasm" "$CASES"/edge.tsv "$CASES"/gen-2.tsv "$CASES"/unicode.tsv "$CASES"/ugen-2.tsv; fi
 
-step "dist/ is current"
+step "include/ is current"
 tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_regex.c clever_regex.h clever_regex.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
-echo "   dist/ regenerates byte for byte"
+cmp -s "$OUT/dist/clever_regex.h" include/clever_regex.h || fail "include/clever_regex.h differs from what the sources and this compiler give: run tools/dist.sh"
+echo "   include/ regenerates byte for byte"
 echo "== all passed"

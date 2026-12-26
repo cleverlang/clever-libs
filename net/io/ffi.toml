@@ -1,0 +1,7 @@
+[ffi]
+name = "io"
+prefix = "clever_io"
+version = "0.4.0"
+entry = "src/lib.clvr"
+description = "Length-delimited and line framing codecs of the cleverio async runtime in pure CleverLang (zero C)"
+wasm = true

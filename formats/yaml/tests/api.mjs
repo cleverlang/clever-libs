@@ -6,7 +6,7 @@
 import { readdirSync, existsSync, readFileSync, statSync } from "node:fs";
 import { open } from "./yaml.mjs";
 import { yaml, agree } from "./compare.mjs";
-const Y = open(new URL("../dist/clever_yaml.wasm", import.meta.url).pathname);
+const Y = open(new URL("../out/dist/clever_yaml.wasm", import.meta.url).pathname);
 const T = new URL("third_party/yaml-test-suite/", import.meta.url).pathname;
 const texts = [];
 for (const id of readdirSync(T)) {

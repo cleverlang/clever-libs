@@ -1,5 +1,5 @@
-/* dist/ on its own: the committed C builds with -Wall -Werror and gives the documented
- * results on a few inputs (tests/run.sh, "dist/ is current"). */
+/* the generated C on its own: it builds with -Wall -Werror and gives the documented
+ * results on a few inputs (tests/run.sh, "include/ is current"). */
 #include "clever_utf8.h"
 #include <stdio.h>
 #include <string.h>

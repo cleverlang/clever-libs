@@ -1,6 +1,6 @@
 import { open } from "./yaml.mjs";
 import { reference, agree } from "./compare.mjs";
-const Y = open(new URL("../dist/clever_yaml.wasm", import.meta.url).pathname);
+const Y = open(new URL("../out/dist/clever_yaml.wasm", import.meta.url).pathname);
 const cases = process.argv.slice(2).length ? process.argv.slice(2) : [
   "a: 1", "- a\n- b\n", "x: [1, 2, {a: b}]\n", "k: 'it''s'\n", 'q: "a\\tb\\u263A"\n',
   "lit: |\n  line1\n  line2\n", "fold: >-\n  a\n  b\n\n  c\n", "a: &x 1\nb: *x\n", "n: ~\nb: true\nf: 1.5\ni: 0x1F\no: 0o17\ninf: .inf\n",

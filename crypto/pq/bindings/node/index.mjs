@@ -128,13 +128,16 @@ async function resolveSource(source) {
 
 const DEFAULT_LOCATIONS = [
   "./clever_pq.llvm.wasm", // vendored into the published package (npm prepack)
-  "../../dist/clever_pq.llvm.wasm", // repository checkout
+  "./dist/pq.wasm", // package built by tools/ffi/ship.py
+  "../../out/dist/clever_pq.llvm.wasm", // repository checkout, after tools/dist.sh
+  "../../out/ffi/pq/wasm/pq.wasm", // repository checkout, after tools/ffi.sh
 ];
 
 /**
  * Instantiates clever-pq. `source` may be a WebAssembly.Module, bytes, a Response, a URL or a
  * path. By default it uses `$CLEVER_PQ_WASM` if set (Node/Deno/Bun), then the packaged
- * `clever_pq.llvm.wasm`, then `<repo>/dist/clever_pq.llvm.wasm`.
+ * `clever_pq.llvm.wasm` or `dist/pq.wasm`, then a repository checkout's `out/dist/` (tools/dist.sh)
+ * and `out/ffi/` (tools/ffi.sh).
  */
 export async function load(source) {
   let module;
