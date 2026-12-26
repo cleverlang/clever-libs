@@ -1,0 +1,122 @@
+package csv
+
+import self.core.*
+
+// The names of a header, decoded, and an index to find one: open addressing, at most half
+// full. Names chosen so that they collide are sorted instead, so neither building nor looking
+// up is ever quadratic.
+internal data Names(
+  private val text: Buf<U8>,
+  private val ends: Buf<U64>,
+  private val slots: Buf<U32>, // 1 + the column, 0 for a free slot
+  private val sorted: Buf<U32> // the columns in the order of their names, when `slots` is empty
+)
+
+internal fun noNames(): Names =
+  Names(Buf<U8>(), Buf<U64>(), Buf<U32>(), Buf<U32>())
+
+fun Names.count(&this): U64 = this.ends.len
+
+fun Names.start(&this, k: U64): U64 = if (k == 0u64) { 0u64 } else { this.ends[k - 1u64] }
+
+fun Names.name(&this, k: U64): Bytes {
+  val at = this.start(k)
+  this.text.sub(at, this.ends[k] - at).toBuf()
+}
+
+fun Names.isAt(&this, k: U64, name: &Bytes): Bool {
+  val at = this.start(k)
+  sameBytes(this.text.sub(at, this.ends[k] - at), name)
+}
+
+internal fun hashOf(b: &Bytes): U64 {
+  var h = b.len *% 0x9E37_79B9_7F4A_7C15u64
+  var i = 0u64
+  while (b.len - i >= 8u64) decreases (b.len - i) {
+    h = (h ^ b.loadLe64(i)) *% 0xFF51_AFD7_ED55_8CCDu64
+    h = h ^ (h >> 32)
+    i = i + 8u64
+  }
+  var w = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    w = (w << 8) | b[i].toU64()
+    i = i + 1u64
+  }
+  h = (h ^ w) *% 0xC4CE_B9FE_1A85_EC53u64
+  h ^ (h >> 29)
+}
+
+fun Names.push(&mut this, raw: &Bytes, escaped: Bool) {
+  appendDecoded(this.text, raw, escaped)
+  this.ends.push(this.text.len)
+}
+
+// Indexes the names; the column of the first that is there already, or null.
+fun Names.build(&mut this): U64? {
+  val n = this.ends.len
+  var size = 8u64
+  for (turn in 0u64 until 32u64) { if (size < 2u64 * n) { size = size * 2u64 } }
+  this.slots = Buf<U32>.zeros(size)
+  var steps = 16u64 * n + 1024u64
+  for (k in 0u64 until n) {
+    val at = this.start(k)
+    var i = hashOf(this.text.sub(at, this.ends[k] - at)) & (size - 1u64)
+    while (this.slots[i] != 0u32 && steps > 0u64) decreases (steps) {
+      val other = this.slots[i].toU64() - 1u64
+      if (this.isAt(other, this.text.sub(at, this.ends[k] - at))) { return Some(k) }
+      i = (i + 1u64) & (size - 1u64)
+      steps = steps - 1u64
+    }
+    if (steps == 0u64) { return this.sort() }
+    this.slots[i] = (k + 1u64).truncU32()
+  }
+  null
+}
+
+fun Names.sort(&mut this): U64? {
+  this.slots = Buf<U32>()
+  var order = Map<Bytes, U64>()
+  for (k in 0u64 until this.ends.len) {
+    val name = this.name(k)
+    if (order.contains(name)) { return Some(k) }
+    order.set(name, k)
+  }
+  for ((_, k) in order) { this.sorted.push(k.truncU32()) }
+  null
+}
+
+// The first byte string comes before the second.
+private fun before(a: &Bytes, b: &Bytes): Bool {
+  val n = if (a.len < b.len) { a.len } else { b.len }
+  for (i in 0u64 until n) { if (a[i] != b[i]) { return a[i] < b[i] } }
+  a.len < b.len
+}
+
+fun Names.search(&this, name: &Bytes): U64? {
+  var lo = 0u64
+  var hi = this.sorted.len
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + (hi - lo) / 2u64
+    val k = this.sorted[mid].toU64()
+    val at = this.start(k)
+    if (before(this.text.sub(at, this.ends[k] - at), name)) { lo = mid + 1u64 } else { hi = mid }
+  }
+  if (lo == this.sorted.len) { return null }
+  val k = this.sorted[lo].toU64()
+  if (this.isAt(k, name)) { Some(k) } else { null }
+}
+
+fun Names.find(&this, name: &Bytes): U64? {
+  val size = this.slots.len
+  if (size == 0u64) {
+    return this.search(name)
+  }
+  var i = hashOf(name) & (size - 1u64)
+  for (turn in 0u64 until size) {
+    val s = this.slots[i]
+    if (s == 0u32) { return null }
+    if (this.isAt(s.toU64() - 1u64, name)) { return Some(s.toU64() - 1u64) }
+    i = (i + 1u64) & (size - 1u64)
+  }
+  null
+}

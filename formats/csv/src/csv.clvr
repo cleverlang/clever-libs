@@ -1,0 +1,163 @@
+package csv
+
+// CSV parsing and serialization. The engine is src/core/: no allocation, no trap, and the C ABI
+// of abi.clvr is a thin layer over it. The other files are the API for CleverLang programs,
+// which owns the buffers that the engine works in.
+
+import self.core.*
+
+/// Parses all of `input` with `parseConfig()`.
+fun parse(input: &Bytes): Result<Table, CsvError> = parseWith(input, parseConfig())
+
+/// Parses all of `input`; with `hasHeader` the first record is the header, not a row.
+fun parseWith(input: &Bytes, c: &ParseConfig): Result<Table, CsvError> =
+  parseOwned(input.toBuf(), c)
+
+/// `parseWith` without the copy of the input: the table keeps `input` itself. A caller who needs
+/// it too passes `input.share()`.
+fun parseOwned(input: Bytes, c: &ParseConfig): Result<Table, CsvError> {
+  val n = input.len
+  checkInput(n, c)?
+  val ru = rulesOf(c, true, false)
+  val from = startAt(input, c)
+  var st = scanFrom(from)
+  var fault = Fault(0u64, 0u64, 0u64)
+  // the first bytes tell how many fields there will be
+  var ends = Buf<U32>.zeros((if (n > SAMPLE) { SAMPLE } else { n }) + SLACK)
+  var firsts = Buf<U32>.zeros(if (c.flexible) { ends.len } else { 0u64 })
+  var code = index(input, from + SAMPLE / 2u64, ru, st, ends, firsts, fault)
+  // a call that finds no room is made again with more, at least half as much again
+  for (turn in 0u64 until 80u64) {
+    if (code != FULL && (code != PLAIN || st.pos >= n && st.carry.nl != 0u64)) { break }
+    ends = larger(ends, st.fields, st.pos, n)
+    if (c.flexible) { firsts = larger(firsts, st.records, st.pos, n) }
+    code = index(input, n, ru, st, ends, firsts, fault)
+  }
+  finish(input, ends, firsts, from, st, ru, c, code, fault)
+}
+
+private const SAMPLE: U64 = 65536u64
+
+private fun checkInput(n: U64, c: &ParseConfig): Result<Unit, CsvError> {
+  if (!okDelim(c.delimiter)) { return Err(plainError(ErrorKind.InvalidDelimiter)) }
+  if (n >= MAX_INPUT) { return Err(CsvError(ErrorKind.InputTooLarge, MAX_INPUT, 0u64, 0u64)) }
+  Ok(())
+}
+
+// The first byte that is looked at: after the BOM and, if they are skipped, blank lines.
+internal fun startAt(input: &Bytes, c: &ParseConfig): U64 {
+  val from = if (c.skipBom && hasBom(input)) { 3u64 } else { 0u64 }
+  if (c.skipBlankLines) { afterBlank(input, from) } else { from }
+}
+
+// A tape with room for the entries of `n` bytes, when `used` came of the first `pos`.
+private fun larger(tape: Buf<U32>, used: U64, pos: U64, n: U64): Buf<U32> {
+  val per = if (pos == 0u64) { n } else { used * (n / 256u64 + 1u64) / (pos / 256u64 + 1u64) }
+  val guess = per + per / 16u64 + SLACK + 1024u64
+  val least = tape.len + tape.len / 2u64
+  val most = n + SLACK + 1u64
+  if (tape.len >= most) { return tape }
+  val size = if (guess < least) { least } else { guess }
+  var made = Buf<U32>.zeros(if (size > most) { most } else { size })
+  made.sub(0u64, used).copyFrom(tape.sub(0u64, used))
+  made
+}
+
+private fun finish(input: Bytes, ends: Buf<U32>, firsts: Buf<U32>, from: U64, st: &Scan,
+  ru: &Rules, c: &ParseConfig, code: U64, fault: &Fault): Result<Table, CsvError> {
+  // an error in the first record or in the bytes comes before one in the header
+  if (code != PLAIN && (code == E_UTF8 || fault.row == 0u64)) { return Err(errorOf(code, fault)) }
+  val headed = c.hasHeader && st.records > 0u64
+  var names = noNames()
+  if (headed) {
+    val count = if (!ru.flexible) { st.width } else if (st.records > 1u64) { firsts[1u64].toU64() }
+    else { st.fields }
+    names = namesOf(input, ends, from, count)?
+  }
+  if (code != PLAIN) { return Err(errorOf(code, fault)) }
+  Ok(tableOf(input, ends, firsts, from, st, ru, if (headed) { 1u64 } else { 0u64 }, names))
+}
+
+/// `parseWith` on many cores, for inputs of a megabyte or more. It gives the same table and the
+/// same errors: what is not plain, strict and rectangular CSV without a field limit is parsed on
+/// one core after all.
+fun parseParallel(input: &Bytes, c: &ParseConfig): Result<Table, CsvError> {
+  checkInput(input.len, c)?
+  var text = Bytes.zeros(input.len)
+  copyParallel(input, text)
+  parseOwnedParallel(text, c)
+}
+
+// `out` has to be a parameter: Clever 0.4.5 compiles a `par for` over the chunks of a local
+// `Buf` to one that writes over the variable instead of its bytes.
+private fun copyParallel(input: &Bytes, out: &mut Bytes) {
+  if (out.len != input.len) { return () }
+  par for (i, part in out.chunks(1048576u64)) {
+    part.copyFrom(input.sub(i * 1048576u64, part.len))
+  }
+}
+
+/// `parseOwned` on many cores.
+fun parseOwnedParallel(input: Bytes, c: &ParseConfig): Result<Table, CsvError> {
+  val n = input.len
+  checkInput(n, c)?
+  val from = startAt(input, c)
+  // one width, whatever `flexible` allows
+  val ru = rulesOf(c.copy(flexible = false), true, false)
+  val width = if (n < 262144u64) { 0u64 } else { firstWidth(input, from, c.delimiter, 0u64) }
+  // a blank line in a file of one column is a record, unless it is skipped
+  if (width == 0u64 || width > c.maxColumns || c.maxFieldBytes != NO_LIMIT
+      || (width == 1u64 && c.skipBlankLines)) {
+    return parseOwned(input, c)
+  }
+  var work = Buf<U64>.zeros(chunksOf(n, from) * WORDS)
+  val (plain, fields, records, open) = survey(input, from, c.delimiter, width, c.requireUtf8, work)
+  if (!plain || records > c.maxRecords) { return parseOwned(input, c) }
+  var ends = Buf<U32>.zeros(fields)
+  fill(input, from, c.delimiter, fields, open, work, 65536u64, ends)
+  val st = Scan(n, fields, records, n, fields, width, fresh(), n)
+  finish(input, ends, Buf<U32>(), from, st, ru, c, PLAIN, Fault(0u64, 0u64, 0u64))
+}
+
+/// The number of records, the header included, after every check `parseWith` makes.
+fun validate(input: &Bytes, c: &ParseConfig): Result<U64, CsvError> {
+  checkInput(input.len, c)?
+  if (c.maxFieldBytes != NO_LIMIT || (c.flexible && c.maxColumns != NO_LIMIT)) {
+    // lengths are measured on a tape: that of one record
+    return validateRecords(input, c)
+  }
+  val ru = rulesOf(c, true, false)
+  val from = startAt(input, c)
+  var st = scanFrom(from)
+  var fault = Fault(0u64, 0u64, 0u64)
+  var none = Buf<U32>()
+  val code = count(input, ru, st, none, fault)
+  if (code != PLAIN && (code == E_UTF8 || fault.row == 0u64)) { return Err(errorOf(code, fault)) }
+  if (c.hasHeader && from < input.len) {
+    var made = reader(c.copy(requireUtf8 = false))?
+    var rec = record()
+    made.next(input, rec)?
+  }
+  if (code != PLAIN) { return Err(errorOf(code, fault)) }
+  Ok(st.records)
+}
+
+/// The same as `validate`, named as `parseWith` is.
+fun validateWith(input: &Bytes, c: &ParseConfig): Result<U64, CsvError> = validate(input, c)
+
+private fun validateRecords(input: &Bytes, c: &ParseConfig): Result<U64, CsvError> {
+  var made = reader(c)?
+  var rec = record()
+  var n = 0u64
+  for (turn in 0u64 until input.len + 1u64) {
+    if (!made.next(input, rec)?) { break }
+    n = n + 1u64
+  }
+  Ok(n)
+}
+
+// Where `input` is not UTF-8, if that is asked for.
+internal fun utf8Error(input: &Bytes, c: &ParseConfig): CsvError? {
+  if (!c.requireUtf8 || utf8Range(input, 0u64, input.len)) { return null }
+  Some(CsvError(ErrorKind.InvalidUtf8, utf8Fault(input, 0u64), 0u64, 0u64))
+}

@@ -1,0 +1,154 @@
+package csv
+
+import self.core.*
+
+// The writer of rows that a program holds as `Buf<Buf<Bytes>>`. Everything that can fail is
+// looked at before the first byte is written, so a call that fails writes nothing.
+
+private fun checkWriter(c: &WriteConfig): Result<Unit, CsvError> {
+  if (!okDelim(c.delimiter)) { return Err(plainError(ErrorKind.InvalidDelimiter)) }
+  Ok(())
+}
+
+private fun checkWidth(width: U64, count: U64, row: U64): Result<Unit, CsvError> {
+  if (count != width) {
+    val col = if (count < width) { count } else { width }
+    return Err(CsvError(ErrorKind.InconsistentWidth, 0u64, row, col))
+  }
+  Ok(())
+}
+
+// Whether the writer refuses `rec` as record `row`: it is empty, has not `width` fields, or
+// holds a formula.
+private fun checkRow(rec: &Buf<Bytes>, width: U64, y: &Style, row: U64): Result<Unit, CsvError> {
+  if (rec.len == 0u64) { return Err(CsvError(ErrorKind.EmptyRecord, 0u64, row, 0u64)) }
+  checkWidth(width, rec.len, row)?
+  if (y.formulas == REJECT) {
+    for (k in 0u64 until rec.len) {
+      if (isFormula(rec[k])) { return Err(CsvError(ErrorKind.FormulaRejected, 0u64, row, k)) }
+    }
+  }
+  Ok(())
+}
+
+private fun sizeOfRow(rec: &Buf<Bytes>, y: &Style): U64 {
+  var size = (if (y.crlf) { 2u64 } else { 1u64 }) + (rec.len - 1u64)
+  for (k in 0u64 until rec.len) { size = size + fieldBytes(rec[k], rec.len == 1u64, y) }
+  size
+}
+
+// More than `putRow` can write: every byte a quote.
+private fun roomForRow(rec: &Buf<Bytes>): U64 {
+  var n = 0u64
+  for (k in 0u64 until rec.len) { n = n + rec[k].len }
+  2u64 * n + 4u64 * rec.len + 2u64
+}
+
+// Writes `rec` at `out[at ..]`, which has the room; the offset after it.
+private fun putRow(out: &mut Bytes, at: U64, rec: &Buf<Bytes>, y: &Style): U64 {
+  var o = at
+  val only = rec.len == 1u64
+  for (k in 0u64 until rec.len) {
+    if (k > 0u64) { o = putByte(out, o, y.delim) }
+    o = putField(out, o, rec[k], only, y)
+  }
+  putEnding(out, o, y.crlf)
+}
+
+/// The number of bytes `rec` takes, its line ending included.
+fun recordSize(rec: &Buf<Bytes>, c: &WriteConfig): Result<U64, CsvError> {
+  checkWriter(c)?
+  val y = styleOf(c)
+  checkRow(rec, rec.len, y, 0u64)?
+  Ok(sizeOfRow(rec, y))
+}
+
+/// Appends the record and returns the number of bytes appended; on an error `out` is unchanged.
+fun appendRecord(out: &mut Buf<U8>, rec: &Buf<Bytes>, c: &WriteConfig): Result<U64, CsvError> {
+  checkWriter(c)?
+  val y = styleOf(c)
+  checkRow(rec, rec.len, y, 0u64)?
+  val at = out.len
+  out.resize(at + roomForRow(rec), 0u8)
+  val end = putRow(out, at, rec, y)
+  out.truncate(end)
+  Ok(end - at)
+}
+
+// When it does not fit, the error is BufferTooSmall, its `offset` is the number of bytes
+// needed and nothing is written.
+/// Writes the record into `out` from offset `at` and returns the offset after it.
+fun writeRecord(
+  out: &mut Bytes,
+  at: U64,
+  rec: &Buf<Bytes>,
+  c: &WriteConfig
+): Result<U64, CsvError> {
+  val size = recordSize(rec, c)?
+  if (at > out.len || size > out.len - at) {
+    return Err(CsvError(ErrorKind.BufferTooSmall, size, 0u64, 0u64))
+  }
+  Ok(putRow(out, at, rec, styleOf(c)))
+}
+
+/// The number of bytes `serializeWith` produces; every check it makes is made here.
+fun serializedSize(rows: &Buf<Buf<Bytes>>, c: &WriteConfig): Result<U64, CsvError> {
+  checkWriter(c)?
+  val y = styleOf(c)
+  var total = 0u64
+  for (r in 0u64 until rows.len) {
+    checkRow(rows[r], rows[0u64].len, y, r)?
+    total = total + sizeOfRow(rows[r], y)
+  }
+  Ok(total)
+}
+
+/// The rows written with `writeConfig()`; all rows must have the same number of fields.
+fun serialize(rows: &Buf<Buf<Bytes>>): Result<Bytes, CsvError> = serializeWith(rows, writeConfig())
+
+/// The rows written with `c`; all rows must have the same number of fields.
+fun serializeWith(rows: &Buf<Buf<Bytes>>, c: &WriteConfig): Result<Bytes, CsvError> {
+  checkWriter(c)?
+  var out = Bytes()
+  val end = putRows(out, 0u64, rows, if (rows.len == 0u64) { 0u64 } else { rows[0u64].len }, 0u64,
+    styleOf(c))?
+  out.truncate(end)
+  Ok(out)
+}
+
+/// `header` as record 0, then the rows, which must have as many fields as it.
+fun serializeWithHeader(
+  header: &Buf<Bytes>,
+  rows: &Buf<Buf<Bytes>>,
+  c: &WriteConfig
+): Result<Bytes, CsvError> {
+  checkWriter(c)?
+  val y = styleOf(c)
+  checkRow(header, header.len, y, 0u64)?
+  var out = Bytes.zeros(roomForRow(header))
+  val at = putRow(out, 0u64, header, y)
+  val end = putRows(out, at, rows, header.len, 1u64, y)?
+  out.truncate(end)
+  Ok(out)
+}
+
+// Writes `rows`, the first of them as record `row0`, at `out[at ..]`, making `out` larger as
+// needed; the offset after them. `out` is the caller's own, so an error may leave it changed.
+private fun putRows(out: &mut Buf<U8>, at: U64, rows: &Buf<Buf<Bytes>>, width: U64, row0: U64,
+  y: &Style): Result<U64, CsvError> {
+  var o = at
+  for (r in 0u64 until rows.len) {
+    checkRow(rows[r], width, y, r + row0)?
+    val room = roomForRow(rows[r])
+    if (out.len - o < room) {
+      // as much for every row that is left as the rows so far took, and at least half more
+      val per = (o + room) / (r + 1u64) + 1u64
+      val want = o + room + per * (rows.len - r) + out.len / 2u64
+      var more = Bytes.zeros(want)
+      more.sub(0u64, o).copyFrom(out.sub(0u64, o))
+      out = more
+    }
+    o = putRow(out, o, rows[r], y)
+  }
+  Ok(o)
+}

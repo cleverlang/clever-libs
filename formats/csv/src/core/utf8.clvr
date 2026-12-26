@@ -1,0 +1,105 @@
+package csv
+
+// ---- UTF-8 ----------------------------------------------------------------------------------
+//
+// The block check is formats/json's (its tables come from simdutf; see NOTICE).
+
+internal inline fun utf8Check16(x: Vec<U8, 16>, previous: Vec<U8, 16>): Vec<U8, 16> {
+  val p1 = shuffle2(previous, x, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30)
+  val p2 = shuffle2(previous, x, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29)
+  val p3 = shuffle2(previous, x, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28)
+  val previousHigh = Vec<U8, 16>(2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73)
+  val previousLow = Vec<U8, 16>(
+    231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203, 219, 203, 203)
+  val currentHigh = Vec<U8, 16>(1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1)
+  val pairErrors = lookup16(previousHigh, p1 >> 4)
+  &lookup16(previousLow, p1 & Vec<U8, 16>.splat(15))
+  &lookup16(currentHigh, x >> 4)
+  val required = (Vec<U8, 16>.splat(223).lt(p2) | Vec<U8, 16>.splat(239).lt(p3))
+  &Vec<U8, 16>.splat(128)
+  pairErrors ^ required
+}
+
+internal inline fun utf8Unfinished(x: Vec<U8, 16>): Vec<U8, 16> {
+  Vec<U8, 16>(255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 239, 223, 191).lt(x)
+}
+
+// One block of UTF-8: `previous` is the last 16 bytes of the last block that was not
+// ASCII and `incomplete` marks a character it left unfinished (bench/utf8/validate.clvr).
+// Returns the new (previous, incomplete, errors).
+internal inline fun utf8Block(a: Vec<U8, 16>, b: Vec<U8, 16>, c: Vec<U8, 16>, d: Vec<U8, 16>,
+  previous: Vec<U8, 16>, incomplete: Vec<U8, 16>, errors: Vec<U8, 16>)
+  : (Vec<U8, 16>, Vec<U8, 16>, Vec<U8, 16>) {
+    if (maxLane(a | b | c | d) < 128) { return (previous, incomplete, errors | incomplete) }
+    (d, utf8Unfinished(d),
+      errors | utf8Check16(a, previous) | utf8Check16(b, a) | utf8Check16(c, b)
+        | utf8Check16(d, c))
+  }
+
+internal inline fun allUtf8(b: &Bytes): Bool {
+  var previous = Vec<U8, 16>.splat(0u8)
+  var incomplete = Vec<U8, 16>.splat(0u8)
+  var errors = Vec<U8, 16>.splat(0u8)
+  for (k in 0u64 until b.len / 64u64) {
+    val at = 64u64 * k
+    val (p, i, e) = utf8Block(Vec<U8, 16>.loadLe(b, at), Vec<U8, 16>.loadLe(b, at + 16u64),
+      Vec<U8, 16>.loadLe(b, at + 32u64), Vec<U8, 16>.loadLe(b, at + 48u64), previous, incomplete,
+      errors)
+    previous = p
+    incomplete = i
+    errors = e
+  }
+  // the rest, then zeros: ASCII, so a sequence that the end cuts off is an error
+  val off = (b.len / 64u64) * 64u64
+  val count = b.len - off
+  var tail: Array<U8, 64> = [0u8; 64]
+  tail.sub(0u64, count).copyFrom(b.sub(off, count))
+  val (_, _, e) = utf8Block(Vec<U8, 16>.loadLe(tail, 0u64), Vec<U8, 16>.loadLe(tail, 16u64),
+    Vec<U8, 16>.loadLe(tail, 32u64), Vec<U8, 16>.loadLe(tail, 48u64), previous, incomplete, errors)
+  !anyNonZero(e)
+}
+
+// The offset, from `from` on, of the first byte that starts no valid UTF-8 sequence; `b.len`
+// when there is none.
+@noabort(strict)
+internal fun utf8Fault(b: &Bytes, from: U64): U64 {
+  val n = b.len
+  var need = 0u64 // continuation bytes still to come
+  var start = from
+  var lo = 0x80u8
+  var hi = 0xBFu8
+  if (from > n) { return n }
+  for (i in from until n) {
+    val c = b[i]
+    if (need != 0u64) {
+      if (c < lo || c > hi) { return start }
+      lo = 0x80u8
+      hi = 0xBFu8
+      need = need -% 1u64
+    } else if (c >= 0x80u8) {
+      if (c < 0xC2u8 || c > 0xF4u8) { return i }
+      start = i
+      need = if (c < 0xE0u8) { 1u64 } else if (c < 0xF0u8) { 2u64 } else { 3u64 }
+      lo = if (c == 0xE0u8) { 0xA0u8 } else if (c == 0xF0u8) { 0x90u8 } else { 0x80u8 }
+      hi = if (c == 0xEDu8) { 0x9Fu8 } else if (c == 0xF4u8) { 0x8Fu8 } else { 0xBFu8 }
+    }
+  }
+  if (need != 0u64) { start } else { n }
+}
+
+// `at`, or up to 3 bytes before it, where no UTF-8 sequence is cut: the start of a sequence that
+// is not complete at `at`. (Of bytes that are no UTF-8 it may give any of these.)
+internal inline fun utf8Cut(b: &Bytes, at: U64): U64 {
+  if (at > b.len) { return at }
+  if (at >= 1u64 && b[at - 1u64] >= 0xC0u8) { return at - 1u64 }
+  if (at >= 2u64 && b[at - 2u64] >= 0xE0u8) { return at - 2u64 }
+  if (at >= 3u64 && b[at - 3u64] >= 0xF0u8) { return at - 3u64 }
+  at
+}
+
+// Are the bytes from `from` until `to` UTF-8?
+@noabort(strict)
+internal fun utf8Range(b: &Bytes, from: U64, to: U64): Bool {
+  if (from > to || to > b.len) { return false }
+  allUtf8(b.sub(from, to - from))
+}

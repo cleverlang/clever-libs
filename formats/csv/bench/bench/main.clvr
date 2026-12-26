@@ -1,0 +1,204 @@
+package bench
+
+// bench MODE REPS INNER < file
+//
+// Times INNER operations on the file, REPS times, and prints the nanoseconds of each. What a
+// mode does is listed in ../run.py. Mode check prints what was read, so that the
+// implementations can be seen to do the same work. The result of each operation is dropped
+// inside the timed region.
+
+import csv.*
+
+@limits(heap = 8192 MiB)
+
+fun number(b: &Bytes): U64 {
+  var n = 0u64
+  for (i in 0u64 until b.len) { n = n * 10u64 + (b[i] - 48u8).toU64() }
+  n
+}
+
+fun rowsOr(t: Result<Table, CsvError>): U64 = when (t) {
+  is Ok -> t.value.rowCount()
+  is Err -> t.error.offset + 1u64
+}
+
+// The total length of a copy of every field.
+fun copyFields(t: &Table): U64 {
+  var total = 0u64
+  for (r in 0u64 until t.rowCount()) {
+    for (k in 0u64 until t.columnCount(r)!!) { total = total + t.get(r, k)!!.len }
+  }
+  total
+}
+
+// The same without a copy.
+fun lendFields(t: &Table): U64 {
+  var total = 0u64
+  for (r in 0u64 until t.rowCount()) {
+    for (k in 0u64 until t.columnCount(r)!!) { total = total + t.fieldSlice(r, k) { s -> s.len }!! }
+  }
+  total
+}
+
+fun runTable(input: &Buf<U8>, copies: Bool): U64 {
+  val t = parseOwned(input.share(), parseConfig())
+  when (t) {
+    is Ok -> if (copies) { copyFields(t.value) } else { lendFields(t.value) }
+    is Err -> t.error.offset + 1u64
+  }
+}
+
+fun runReader(input: &Bytes, copies: Bool): U64 {
+  var r = reader(parseConfig())!!
+  var rec = record()
+  var total = 0u64
+  for (turn in 0u64 until input.len + 1u64) {
+    if (!r.next(input, rec)!!) { break }
+    for (k in 0u64 until rec.len()) {
+      total = total + (if (copies) { rec.get(k)!!.len } else { rec.fieldSlice(k) { s -> s.len }!! })
+    }
+  }
+  total
+}
+
+// The input in pieces of 64 KiB.
+fun runChunks(input: &Bytes): U64 {
+  var r = chunkReader(parseConfig())!!
+  var rec = record()
+  var total = 0u64
+  for (p in 0u64 until input.len / 65536u64 + 2u64) {
+    val at = p * 65536u64
+    if (at < input.len) {
+      val left = input.len - at
+      r.feed(input.sub(at, if (left < 65536u64) { left } else { 65536u64 }))!!
+    } else {
+      r.finish()
+    }
+    for (turn in 0u64 until input.len + 1u64) {
+      if (!r.next(rec)!!) { break }
+      for (k in 0u64 until rec.len()) { total = total + rec.fieldSlice(k) { s -> s.len }!! }
+    }
+  }
+  total
+}
+
+fun runWrite(t: &Table, w: &WriteConfig): U64 = t.serialize(w)!!.len
+
+fun rowsOf(t: &Table): Buf<Buf<Bytes>> {
+  var rows = Buf<Buf<Bytes>>()
+  for (r in 0u64 until t.rowCount()) {
+    var row = Buf<Bytes>()
+    for (k in 0u64 until t.columnCount(r)!!) { row.push(t.get(r, k)!!) }
+    rows.push(row)
+  }
+  rows
+}
+
+fun put(line: &mut Buf<U8>, x: U64) {
+  line.push(32u8)
+  strFmtU64(line, x)
+}
+
+// `records fields bytes serialized converted quoted`, or `error offset`.
+fun checkLine(input: &Bytes): Bytes {
+  var line = Buf<U8>()
+  val t = parseWith(input, parseConfig())
+  when (t) {
+    is Err -> {
+      line.append(b"error")
+      put(line, t.error.offset)
+    }
+    is Ok -> {
+      var fields = 0u64
+      for (r in 0u64 until t.value.rowCount()) { fields = fields + t.value.columnCount(r)!! }
+      line.append(b"ok")
+      put(line, t.value.rowCount())
+      put(line, fields)
+      put(line, copyFields(t.value))
+      put(line, runWrite(t.value, writeConfig()))
+      put(line, runWrite(t.value, tabs()))
+      put(line, runWrite(t.value, writeConfig().copy(quoteAll = true)))
+    }
+  }
+  line
+}
+
+fun tabs(): WriteConfig = writeConfig().copy(delimiter = 9u8, lineEnding = LineEnding.Lf)
+
+fun runWhole(mode: &Bytes, input: &Buf<U8>): U64 {
+  val c = parseConfig()
+  if (mode == b"parse") { return rowsOr(parseWith(input, c)) }
+  if (mode == b"owned") { return rowsOr(parseOwned(input.share(), c)) }
+  if (mode == b"fields") { return runTable(input, true) }
+  if (mode == b"slices") { return runTable(input, false) }
+  if (mode == b"reader") { return runReader(input, true) }
+  if (mode == b"read") { return runReader(input, false) }
+  if (mode == b"chunks") { return runChunks(input) }
+  val n = validate(input, c)
+  when (n) {
+    is Ok -> n.value
+    is Err -> n.error.offset + 1u64
+  }
+}
+
+fun main(io: Io): U8 {
+  val (out, _, inp, _, clock, _, _, args) = io
+  var input = Buf<U8>()
+  var chunk = Bytes.zeros(1048576u64)
+  var more = true
+  var rounds = 0u64
+  while (more && rounds < 10000000u64) decreases (10000000u64 -% rounds) {
+    val n = inp.readSome(chunk)
+    input.append(chunk.sub(0u64, n))
+    more = n != 0u64
+    rounds = rounds + 1u64
+  }
+  val mode = args.bytes(0u64)
+  if (mode == b"check") {
+    out.println(checkLine(input))
+    return 0u8
+  }
+  val reps = number(args.bytes(1u64))
+  val inner = number(args.bytes(2u64))
+  var sink = 0u64
+  val writes = mode == b"serialize" || mode == b"convert" || mode == b"quote_all" || mode == b"rows"
+  if (writes) {
+    val t = parseWith(input, parseConfig())!!
+    val rows = if (mode == b"rows") { rowsOf(t) } else { Buf<Buf<Bytes>>() }
+    val w =
+      if (mode == b"convert") { tabs() } else { writeConfig().copy(quoteAll = mode == b"quote_all") }
+    for (rep in 0u64 until reps) {
+      val start = clock.now()
+      for (i in 0u64 until inner) {
+        sink =
+          sink +% (if (mode == b"rows") { serializeWith(rows, w)!!.len } else { runWrite(t, w) })
+      }
+      out.printU64(clock.now() - start)
+    }
+  } else if (mode == b"index") {
+    // the engine alone, into buffers that are there already
+    var ends = Buf<U32>.zeros(csvIndexSize(input.len))
+    var firsts = Buf<U32>()
+    var info = Buf<U64>.zeros(CSV_INFO)
+    val limits = Buf<U64>()
+    for (rep in 0u64 until reps) {
+      val start = clock.now()
+      for (i in 0u64 until inner) {
+        val code = csvIndex(input, 44u8, CSV_SKIP_BOM, limits, ends, firsts, info)
+        sink = sink +% info[0u64] +% code.toU64()
+      }
+      out.printU64(clock.now() - start)
+    }
+  } else {
+    for (rep in 0u64 until reps) {
+      val start = clock.now()
+      for (i in 0u64 until inner) { sink = sink +% runWhole(mode, input) }
+      out.printU64(clock.now() - start)
+    }
+  }
+  var line = Buf<U8>()
+  line.append(b"sink")
+  put(line, sink)
+  out.println(line)
+  0u8
+}

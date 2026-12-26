@@ -1,0 +1,16 @@
+{
+  "name": "@cleverlang/csv",
+  "version": "0.4.0",
+  "description": "CSV (RFC 4180) parser, validator and writer in WebAssembly, from pure CleverLang; no imports, no dependencies",
+  "type": "module",
+  "license": "Apache-2.0 WITH LLVM-exception",
+  "repository": { "type": "git", "url": "https://github.com/cleverlang/clever-libs", "directory": "formats/csv/bindings/js" },
+  "types": "./index.d.ts",
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./index.mjs" },
+    "./core": { "types": "./clever_csv.d.mts", "default": "./clever_csv.mjs" },
+    "./csv.wasm": "./dist/csv.wasm"
+  },
+  "files": ["index.mjs", "index.d.ts", "clever_csv.mjs", "clever_csv.d.mts", "dist/csv.wasm"],
+  "engines": { "node": ">=18" }
+}

@@ -1,0 +1,99 @@
+package csv
+
+import self.core.*
+
+/// Why a call failed.
+@derive(Eq)
+enum ErrorKind {
+  InvalidDelimiter,
+  UnterminatedQuote,
+  UnexpectedQuote,
+  InvalidAfterQuote,
+  InconsistentWidth,
+  DuplicateHeader,
+  MissingHeader,
+  MissingColumn,
+  RowOutOfRange,
+  ColumnOutOfRange,
+  InvalidUtf8,
+  FieldTooLong,
+  TooManyColumns,
+  TooManyRecords,
+  EmptyRecord,
+  BufferTooSmall,
+  SizeOverflow,
+  FormulaRejected,
+  InputTooLarge,
+  InvalidNumber
+}
+
+// `offset` is a 0-based byte offset into the input, a BOM included. `row` and `column` are
+// 0-based record and field numbers; while parsing the header is record 0. A value that does
+// not apply to a kind is 0.
+//
+//   InvalidDelimiter   all 0
+//   UnterminatedQuote  offset of the opening quote; row, column of that field
+//   UnexpectedQuote    offset of the quote; row, column of that field
+//   InvalidAfterQuote  offset of the byte after the closing quote; row, column
+//   InconsistentWidth  parsing: offset of the start of the record; row; column is the first
+//                      field that is missing or extra. Writing: offset 0; row; column likewise
+//   DuplicateHeader    offset of the second field of that name; row 0; its column
+//   MissingHeader      all 0
+//   MissingColumn      all 0
+//   RowOutOfRange      row asked for (excluding the header); column asked for, or 0
+//   ColumnOutOfRange   row and column asked for (row 0 for a header or a Record)
+//   InvalidUtf8        offset of the first byte that starts no valid sequence
+//   FieldTooLong       offset of the first byte over the limit; row, column
+//   TooManyColumns     offset of the delimiter that starts the field over the limit (of the
+//                      record when the limit is 0); row; column of that field
+//   TooManyRecords     offset of the start of the record over the limit; row
+//   EmptyRecord        row (writing)
+//   BufferTooSmall     offset is the number of bytes the record needs
+//   SizeOverflow       row (writing)
+//   FormulaRejected    row, column (writing)
+//   InputTooLarge      offset of the first byte that does not fit
+//   InvalidNumber      offset of the first byte of the field (0 for a Record); row, column
+//
+// Writing functions count rows in the output (a header is row 0).
+/// A failure: its kind and where it happened; which fields apply to which kind is listed above.
+@derive(Eq)
+data CsvError(val kind: ErrorKind, val offset: U64, val row: U64, val column: U64)
+
+/// A fixed English text for the kind.
+fun CsvError.message(&this): Bytes = when (this.kind) {
+  ErrorKind.InvalidDelimiter -> b"delimiter must be ASCII and not a quote, CR or LF"
+  ErrorKind.UnterminatedQuote -> b"quoted field is not closed"
+  ErrorKind.UnexpectedQuote -> b"quote inside an unquoted field"
+  ErrorKind.InvalidAfterQuote -> b"unexpected byte after a closing quote"
+  ErrorKind.InconsistentWidth -> b"record has a different number of fields"
+  ErrorKind.DuplicateHeader -> b"duplicate header name"
+  ErrorKind.MissingHeader -> b"there is no header"
+  ErrorKind.MissingColumn -> b"no column of that name"
+  ErrorKind.RowOutOfRange -> b"row out of range"
+  ErrorKind.ColumnOutOfRange -> b"column out of range"
+  ErrorKind.InvalidUtf8 -> b"input is not valid UTF-8"
+  ErrorKind.FieldTooLong -> b"field exceeds maxFieldBytes"
+  ErrorKind.TooManyColumns -> b"record exceeds maxColumns"
+  ErrorKind.TooManyRecords -> b"input exceeds maxRecords"
+  ErrorKind.EmptyRecord -> b"a record needs at least one field"
+  ErrorKind.BufferTooSmall -> b"output buffer is too small"
+  ErrorKind.SizeOverflow -> b"output size does not fit in 64 bits"
+  ErrorKind.FormulaRejected -> b"field could be read as a spreadsheet formula"
+  ErrorKind.InputTooLarge -> b"input is too large to index: use a ChunkReader"
+  ErrorKind.InvalidNumber -> b"field is not a number, or does not fit"
+}
+
+internal fun errorOf(code: U64, f: &Fault): CsvError {
+  val kind = if (code == E_UNTERMINATED) { ErrorKind.UnterminatedQuote }
+  else if (code == E_QUOTE) { ErrorKind.UnexpectedQuote }
+  else if (code == E_AFTER) { ErrorKind.InvalidAfterQuote }
+  else if (code == E_WIDTH) { ErrorKind.InconsistentWidth }
+  else if (code == E_UTF8) { ErrorKind.InvalidUtf8 }
+  else if (code == E_LONG) { ErrorKind.FieldTooLong }
+  else if (code == E_COLUMNS) { ErrorKind.TooManyColumns }
+  else if (code == E_RECORDS) { ErrorKind.TooManyRecords }
+  else { ErrorKind.InputTooLarge }
+  CsvError(kind, f.offset, f.row, f.column)
+}
+
+internal fun plainError(kind: ErrorKind): CsvError = CsvError(kind, 0u64, 0u64, 0u64)

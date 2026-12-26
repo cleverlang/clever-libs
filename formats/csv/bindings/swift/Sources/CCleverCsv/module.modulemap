@@ -1,0 +1,5 @@
+module CCleverCsv {
+  header "shim.h"
+  link "clever_csv"
+  export *
+}
