@@ -38,6 +38,7 @@ Every library is written in CleverLang (`.clvr`) and compiles directly via LLVM 
 | [`formats/regex`](formats/regex) | Linear-time regular expression engine *(preview)* |
 | [`formats/utf8`](formats/utf8) | UTF-8 validation, UTF-8/UTF-16LE transcoding, and Base64 *(preview)* |
 | [`formats/proto`](formats/proto) | Protocol Buffers (proto3) wire codec and `.proto` support *(preview)* |
+| [`formats/msgpack`](formats/msgpack) | Allocation-free MessagePack codec with a C ABI and WebAssembly *(preview)* |
 
 ### Media & Documents (`media/`)
 | Package | Description |

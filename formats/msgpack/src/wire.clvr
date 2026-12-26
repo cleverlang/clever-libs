@@ -1,0 +1,171 @@
+package msgpack
+
+// The wire format as scalar functions of fixed-width words. src/laws.clvr proves them; the
+// buffer code (encode, decode, skip) calls these same functions.
+
+// Token kinds.
+const K_NONE: U64 = 0u64
+const K_NIL: U64 = 1u64
+const K_BOOL: U64 = 2u64
+const K_UINT: U64 = 3u64
+const K_INT: U64 = 4u64      // negative integers only
+const K_F32: U64 = 5u64
+const K_F64: U64 = 6u64
+const K_STR: U64 = 7u64
+const K_BIN: U64 = 8u64
+const K_ARRAY: U64 = 9u64
+const K_MAP: U64 = 10u64
+const K_EXT: U64 = 11u64
+
+const MAX_U32: U64 = 0xFFFF_FFFFu64
+const TS_TYPE: U64 = 0xFFFF_FFFF_FFFF_FFFFu64   // extension type -1, sign-extended
+const MAX_NANOS: U64 = 999_999_999u64
+
+// ---- big-endian ------------------------------------------------------------------------------
+
+// byte k (0 first) of an n-byte big-endian field holding v
+inline fun beByte(v: U64, n: U64, k: U64): U8 = (v >> ((((n -% 1u64) -% k) << 3) & 63u64)).truncU8()
+inline fun join2(a: U8, b: U8): U64 = (a.toU64() << 8) | b.toU64()
+inline fun join4(a: U8, b: U8, c: U8, d: U8): U64 = (join2(a, b) << 16) | join2(c, d)
+inline fun join8(a: U8, b: U8, c: U8, d: U8, e: U8, f: U8, g: U8, h: U8): U64 =
+  (a.toU64() << 56) | (b.toU64() << 48) | (c.toU64() << 40) | (d.toU64() << 32)
+  | (e.toU64() << 24) | (f.toU64() << 16) | (g.toU64() << 8) | h.toU64()
+
+// ---- reading a marker ------------------------------------------------------------------------
+
+// The marker table, packed: one 4-bit entry per marker, 16 to a word. Below 0xc0 and from 0xe0
+// the high nibble decides the kind; the other two words hold 0xc0 .. 0xdf one by one. The
+// *_spec laws of src/laws.clvr prove every entry, for all 256 markers.
+const KIND_HI: U64 = 0x4441_779A_3333_3333u64
+const KIND_C: U64 = 0x3333_65BB_B888_2201u64
+const KIND_D: U64 = 0xAA99_777B_BBBB_4444u64
+const LEN_C: U64 = 0x0000_0042_1421_0000u64
+const LEN_D: U64 = 0x4242_4210_0000_0000u64
+const VAL_C: U64 = 0x8421_8400_0000_0000u64
+const VAL_D: U64 = 0x0000_0000_0000_8421u64
+
+inline fun nibble(w: U64, i: U64): U64 = (w >> ((i & 15u64) << 2)) & 15u64
+// the entry of a marker in 0xc0 .. 0xdf; `c` and `d` are the words of its two halves
+inline fun entry(c: U64, d: U64, m: U64): U64 = nibble(if ((m & 16u64) == 0u64) { c } else { d }, m)
+inline fun isLong(m: U64): Bool = (m -% 0xC0u64) < 32u64
+
+inline fun markerKind(m: U64): U64 =
+  if (isLong(m)) { entry(KIND_C, KIND_D, m) } else if (m <= 0xFFu64) { nibble(KIND_HI, m >> 4) } else { K_INT }
+
+// bytes of the length or count field after the marker
+inline fun lenBytes(m: U64): U64 = if (isLong(m)) { entry(LEN_C, LEN_D, m) } else { 0u64 }
+
+// bytes of the number after the marker
+@inline(always)
+fun valBytes(m: U64): U64 = if (isLong(m)) { entry(VAL_C, VAL_D, m) } else { 0u64 }
+
+// 1 for the extension markers, which carry a type byte after the length
+inline fun typeBytes(m: U64): U64 =
+  if ((m >= 0xC7u64 && m <= 0xC9u64) || (m >= 0xD4u64 && m <= 0xD8u64)) { 1u64 } else { 0u64 }
+
+inline fun headLen(m: U64): U64 = 1u64 +% lenBytes(m) +% valBytes(m) +% typeBytes(m)
+
+// payload bytes after the header (str, bin, ext); `field` is the length field, if the marker has one
+inline fun payloadLen(m: U64, field: U64): U64 =
+  if (m >= 0xA0u64 && m <= 0xBFu64) { m & 31u64 }
+  else if (m >= 0xD4u64 && m <= 0xD8u64) { 1u64 << ((m -% 0xD4u64) & 7u64) }
+  else if ((m >= 0xC4u64 && m <= 0xC9u64) || (m >= 0xD9u64 && m <= 0xDBu64)) { field }
+  else { 0u64 }
+
+// elements of an array, entries of a map
+inline fun countOf(m: U64, field: U64): U64 =
+  if (m >= 0x80u64 && m <= 0x9Fu64) { m & 15u64 }
+  else if (m >= 0xDCu64 && m <= 0xDFu64) { field }
+  else { 0u64 }
+
+inline fun signExtend(v: U64, n: U64): U64 =
+  if (n == 1u64 && (v & 0x80u64) != 0u64) { v | 0xFFFF_FFFF_FFFF_FF00u64 }
+  else if (n == 2u64 && (v & 0x8000u64) != 0u64) { v | 0xFFFF_FFFF_FFFF_0000u64 }
+  else if (n == 4u64 && (v & 0x8000_0000u64) != 0u64) { v | 0xFFFF_FFFF_0000_0000u64 }
+  else { v }
+
+// The token's value word: integer or float bits, bool, payload length, or count.
+inline fun tokenValue(m: U64, field: U64): U64 =
+  if (m <= 0x7Fu64) { m }
+  else if (m >= 0xE0u64) { signExtend(m, 1u64) }
+  else if (m == 0xC2u64 || m == 0xC3u64) { m & 1u64 }
+  else if (m >= 0xD0u64 && m <= 0xD3u64) { signExtend(field, valBytes(m)) }
+  else if (m >= 0xCAu64 && m <= 0xCFu64) { field }
+  else if (markerKind(m) == K_ARRAY || markerKind(m) == K_MAP) { countOf(m, field) }
+  else { payloadLen(m, field) }
+
+// A signed encoding of a non-negative value is a UINT token.
+inline fun tokenKind(m: U64, value: U64): U64 =
+  if (markerKind(m) == K_INT && value < 0x8000_0000_0000_0000u64) { K_UINT } else { markerKind(m) }
+
+// tokenValue and tokenKind for 0xca .. 0xd3 alone, for the fast path of `item`
+@inline(always)
+fun numValue(m: U64, field: U64): U64 = if (m >= 0xD0u64) { signExtend(field, valBytes(m)) } else { field }
+@inline(always)
+fun numKind(m: U64, value: U64): U64 =
+  if (m <= 0xCBu64) { m -% 0xC5u64 }
+  else if (m <= 0xCFu64 || value < 0x8000_0000_0000_0000u64) { K_UINT }
+  else { K_INT }
+
+// The position after an item of `h` header bytes and `pay` payload bytes at p, in [0, end).
+// An item that would end beyond the 2^31-1 limit is TOO_LARGE: no more input can help.
+inline fun advance(p: U64, end: U64, h: U64, pay: U64): U64 =
+  if (p > MAX_LEN || h > MAX_LEN -% p) { err(E_TOO_LARGE, p) }
+  else if (pay > (MAX_LEN -% p) -% h) { err(E_TOO_LARGE, p) }
+  else if (p > end || h > end -% p) { err(E_TRUNCATED, p) }
+  else if (pay > (end -% p) -% h) { err(E_TRUNCATED, p) }
+  else { p +% h +% pay }
+
+// ---- choosing a form -------------------------------------------------------------------------
+
+inline fun uintExtra(v: U64): U64 =
+  if (v < 128u64) { 0u64 } else if (v <= 0xFFu64) { 1u64 } else if (v <= 0xFFFFu64) { 2u64 }
+  else if (v <= MAX_U32) { 4u64 } else { 8u64 }
+inline fun uintMarker(v: U64): U64 =
+  if (v < 128u64) { v } else if (v <= 0xFFu64) { 0xCCu64 } else if (v <= 0xFFFFu64) { 0xCDu64 }
+  else if (v <= MAX_U32) { 0xCEu64 } else { 0xCFu64 }
+
+// `b` is the two's complement of a signed value; non-negative values take the uint forms.
+inline fun intExtra(b: U64): U64 =
+  if (b < 0x8000_0000_0000_0000u64) { uintExtra(b) }
+  else if (b >= 0xFFFF_FFFF_FFFF_FFE0u64) { 0u64 }
+  else if (b >= 0xFFFF_FFFF_FFFF_FF80u64) { 1u64 }
+  else if (b >= 0xFFFF_FFFF_FFFF_8000u64) { 2u64 }
+  else if (b >= 0xFFFF_FFFF_8000_0000u64) { 4u64 }
+  else { 8u64 }
+inline fun intMarker(b: U64): U64 =
+  if (b < 0x8000_0000_0000_0000u64) { uintMarker(b) }
+  else if (b >= 0xFFFF_FFFF_FFFF_FFE0u64) { b & 0xFFu64 }
+  else if (b >= 0xFFFF_FFFF_FFFF_FF80u64) { 0xD0u64 }
+  else if (b >= 0xFFFF_FFFF_FFFF_8000u64) { 0xD1u64 }
+  else if (b >= 0xFFFF_FFFF_8000_0000u64) { 0xD2u64 }
+  else { 0xD3u64 }
+
+// Lengths and counts below 2^32. `Extra` is the size of the length field.
+inline fun strExtra(n: U64): U64 = if (n < 32u64) { 0u64 } else if (n <= 0xFFu64) { 1u64 } else if (n <= 0xFFFFu64) { 2u64 } else { 4u64 }
+inline fun strMarker(n: U64): U64 = if (n < 32u64) { 0xA0u64 | n } else if (n <= 0xFFu64) { 0xD9u64 } else if (n <= 0xFFFFu64) { 0xDAu64 } else { 0xDBu64 }
+inline fun binExtra(n: U64): U64 = if (n <= 0xFFu64) { 1u64 } else if (n <= 0xFFFFu64) { 2u64 } else { 4u64 }
+inline fun binMarker(n: U64): U64 = if (n <= 0xFFu64) { 0xC4u64 } else if (n <= 0xFFFFu64) { 0xC5u64 } else { 0xC6u64 }
+inline fun seqExtra(n: U64): U64 = if (n < 16u64) { 0u64 } else if (n <= 0xFFFFu64) { 2u64 } else { 4u64 }
+inline fun arrayMarker(n: U64): U64 = if (n < 16u64) { 0x90u64 | n } else if (n <= 0xFFFFu64) { 0xDCu64 } else { 0xDDu64 }
+inline fun mapMarker(n: U64): U64 = if (n < 16u64) { 0x80u64 | n } else if (n <= 0xFFFFu64) { 0xDEu64 } else { 0xDFu64 }
+inline fun isFixExt(n: U64): Bool = n == 1u64 || n == 2u64 || n == 4u64 || n == 8u64 || n == 16u64
+inline fun extExtra(n: U64): U64 = if (isFixExt(n)) { 0u64 } else if (n <= 0xFFu64) { 1u64 } else if (n <= 0xFFFFu64) { 2u64 } else { 4u64 }
+inline fun extMarker(n: U64): U64 =
+  if (n == 1u64) { 0xD4u64 } else if (n == 2u64) { 0xD5u64 } else if (n == 4u64) { 0xD6u64 }
+  else if (n == 8u64) { 0xD7u64 } else if (n == 16u64) { 0xD8u64 }
+  else if (n <= 0xFFu64) { 0xC7u64 } else if (n <= 0xFFFFu64) { 0xC8u64 } else { 0xC9u64 }
+
+// total bytes of a value: marker, length field, payload
+inline fun sizeOf(extra: U64, pay: U64): U64 = 1u64 +% extra +% pay
+
+// ---- timestamps (extension type -1) ------------------------------------------------------------
+
+// Payload length of the form the specification picks. `sec` is the two's complement of the seconds.
+inline fun tsLen(sec: U64, nsec: U64): U64 =
+  if ((sec >> 34) != 0u64) { 12u64 }
+  else if (nsec == 0u64 && sec <= MAX_U32) { 4u64 }
+  else { 8u64 }
+inline fun ts64Pack(sec: U64, nsec: U64): U64 = (nsec << 34) | (sec & 0x3_FFFF_FFFFu64)
+inline fun ts64Sec(d: U64): U64 = d & 0x3_FFFF_FFFFu64
+inline fun ts64Nanos(d: U64): U64 = d >> 34

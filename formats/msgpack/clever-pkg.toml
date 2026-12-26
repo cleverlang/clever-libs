@@ -1,0 +1,7 @@
+[registry]
+name = "@shrirajpawar4/msgpack"
+version = "0.1.0"
+description = "Allocation-free MessagePack codec in pure CleverLang: every format including extensions and timestamps, caller-provided buffers, bounded traversal, exact error offsets. No dependencies, no unsafe, no capabilities; every export @noabort(strict). Preview."
+license = "Apache-2.0 WITH LLVM-exception"
+repository = "https://github.com/cleverlang/clever-libs"
+keywords = ["msgpack", "messagepack", "serialization", "codec", "parser"]
