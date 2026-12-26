@@ -222,6 +222,13 @@ def rules():
     eq(get("uint", H("ff")), err(M.RANGE, 0), "negative as uint")
     eq(get("uint", H("d3ffffffffffffffff")), err(M.RANGE, 0), "negative i64 as uint")
     eq(get("int", H("cf8000000000000000")), err(M.RANGE, 0), "2^63 as int")
+    # every marker, with bytes enough behind it: a getter of another family is TYPE
+    for m in range(256):
+        d = bytes([m]) + bytes(40)  # zeros: every length field says 0
+        for f, family in [("str", [*range(0xA0, 0xC0), 0xD9, 0xDA, 0xDB]),
+                          ("uint", [*range(0x80), *range(0xCC, 0xD4), *range(0xE0, 0x100)])]:
+            if m not in family and m != 0xC1:
+                eq(get(f, d), err(M.TYPE, 0), f"get_{f} of marker {m:02x}")
     # non-minimal integers
     for data, v in [("cc05", 5), ("cd0005", 5), ("ce00000005", 5), ("cf0000000000000005", 5), ("d005", 5), ("d10005", 5),
                     ("d200000005", 5), ("d30000000000000005", 5), ("d0ff", -1), ("d1ffff", -1), ("d2ffffffff", -1),

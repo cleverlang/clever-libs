@@ -98,7 +98,8 @@ M = [  # name, file, old (exactly once, or with its context), new
     ("utf8-table", "utf8", "230, 174, 186, 186", "230, 174, 186, 190"),
 ]
 
-EQUIVALENT = {"scalar-room": "putHead makes the same room check before its first write",
+EQUIVALENT = {"span-fit": "utf8Ok refuses a span that does not fit, and the general path then answers",
+              "scalar-room": "putHead makes the same room check before its first write",
               "int-kind": "only 0xd0 .. 0xd3 are of kind INT; the general path sees one only when it is cut short, "
               "and fails before this line; laws fast_number_value and int*_any_form fail under it"}
 
