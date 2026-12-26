@@ -250,12 +250,13 @@ results are written to a caller's array of `uint64_t`; signed values are two's c
 ## Performance
 
 Apple M4, against Rust `rmp` with caller buffers (no LTO: this library is called, rmp is
-inlined). Details, method and ranges: [BENCHMARKS.md](BENCHMARKS.md).
+inlined; cross-language LTO does not inline `next` unless forced). Details, method and ranges: [BENCHMARKS.md](BENCHMARKS.md).
 
 | operation | time of this library / rmp's, over 11 workloads (below 1 is faster) |
 |---|---|
 | encode | 0.11 to 1.15; slower on small scalars (1.15) and nested maps (1.04) |
 | decode (`next` loop) | 1.55 to 6.34: **slower on every workload** |
+| decode (typed getters, separate run) | 0.10 to 0.62 on strings (UTF-8 checked); 1.2 to 5.7 on the rest measured |
 | skip | under 1 on strings, maps and messages; 1.1 to 2.4 on scalars, numbers and binary |
 | validate | 0.11 to 1.00 on strings, maps and messages; 1.1 to 2.5 on scalars, numbers and binary |
 

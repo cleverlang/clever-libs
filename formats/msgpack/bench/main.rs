@@ -3,6 +3,7 @@
 //!   decode    next loop            | rmp::decode marker and typed reads
 //!   skip      skip                 | rmp_serde deserialize IgnoredAny
 //!   validate  validate             | rmp_serde deserialize IgnoredAny
+//!   typed     get_* by a schema    | rmp::decode typed reads by the same schema
 //! Every result is checked against the other side before timing. `msgpack-bench --dump DIR`
 //! writes the messages for peers.py and peers.mjs.
 use rmp::decode::{read_marker, RmpRead};
@@ -25,6 +26,13 @@ extern "C" {
     fn clever_msgpack_put_map(o: *mut u8, n: u64, off: u64, c: u64) -> u64;
     fn clever_msgpack_next(s: *const u8, n: u64, pos: u64, tok: *mut u64, t: u64) -> u64;
     fn clever_msgpack_skip(s: *const u8, n: u64, pos: u64, depth: u64) -> u64;
+    fn clever_msgpack_get_bool(s: *const u8, n: u64, pos: u64, out: *mut u64, t: u64) -> u64;
+    fn clever_msgpack_get_uint(s: *const u8, n: u64, pos: u64, out: *mut u64, t: u64) -> u64;
+    fn clever_msgpack_get_f64(s: *const u8, n: u64, pos: u64, out: *mut u64, t: u64) -> u64;
+    fn clever_msgpack_get_str(s: *const u8, n: u64, pos: u64, out: *mut u64, t: u64) -> u64;
+    fn clever_msgpack_get_bin(s: *const u8, n: u64, pos: u64, out: *mut u64, t: u64) -> u64;
+    fn clever_msgpack_get_array(s: *const u8, n: u64, pos: u64, out: *mut u64, t: u64) -> u64;
+    fn clever_msgpack_get_map(s: *const u8, n: u64, pos: u64, out: *mut u64, t: u64) -> u64;
     fn clever_msgpack_validate(s: *const u8, n: u64, pos: u64, depth: u64, count: u64, flags: u64) -> u64;
 }
 
@@ -224,6 +232,84 @@ fn rmp_decode(src: &[u8]) -> u64 {
     h
 }
 
+// Schema-aware decoding: the reader knows each item's type, here from the ops that wrote it.
+// Another API path than `next`. Str is checked to be UTF-8 on both sides.
+#[derive(Clone, Copy)]
+enum Ty { Bool, U, F64, Str, Bin, Arr, Map }
+
+/// None for a workload whose types a schema does not fix (nil, signed or f32 mixed in).
+fn schema(msgs: &[Vec<Op>]) -> Option<Vec<Ty>> {
+    msgs.iter().flatten().map(|op| match op {
+        Op::Bool(_) => Some(Ty::Bool),
+        Op::U(_) => Some(Ty::U),
+        Op::F64(_) => Some(Ty::F64),
+        Op::Str(_) => Some(Ty::Str),
+        Op::Bin(_) => Some(Ty::Bin),
+        Op::Arr(_) => Some(Ty::Arr),
+        Op::Map(_) => Some(Ty::Map),
+        Op::Nil | Op::I(_) | Op::F32(_) => None,
+    }).collect()
+}
+
+fn ours_typed(src: &[u8], tys: &[Ty]) -> u64 {
+    let (mut h, mut p, mut out) = (0u64, 0u64, [0u64; 2]);
+    let (s, n, o) = (src.as_ptr(), src.len() as u64, out.as_mut_ptr());
+    for ty in tys {
+        // SAFETY: s is valid for n bytes, o for 2 words.
+        let (kind, get): (u64, unsafe extern "C" fn(*const u8, u64, u64, *mut u64, u64) -> u64) = match ty {
+            Ty::Bool => (2, clever_msgpack_get_bool),
+            Ty::U => (3, clever_msgpack_get_uint),
+            Ty::F64 => (6, clever_msgpack_get_f64),
+            Ty::Str => (7, clever_msgpack_get_str),
+            Ty::Bin => (8, clever_msgpack_get_bin),
+            Ty::Arr => (9, clever_msgpack_get_array),
+            Ty::Map => (10, clever_msgpack_get_map),
+        };
+        p = unsafe { get(s, n, p, o, 2) };
+        assert!(p < 1 << 63);
+        // SAFETY: the two words are initialized.
+        let (a, b) = unsafe { (o.read(), o.add(1).read()) };
+        h = if kind == 7 || kind == 8 { fold(h, kind, b, a) } else { fold(h, kind, a, 0) };
+    }
+    assert_eq!(p, n);
+    h
+}
+
+/// The next `len` bytes of r and their offset in src.
+fn span<'a>(src: &[u8], r: &mut &'a [u8], len: u32) -> (&'a [u8], u64) {
+    let off = (src.len() - r.len()) as u64;
+    let (body, rest) = r.split_at(len as usize);
+    *r = rest;
+    (body, off)
+}
+
+fn rmp_typed(src: &[u8], tys: &[Ty]) -> u64 {
+    use rmp::decode as d;
+    let mut h = 0u64;
+    let mut r: &[u8] = src;
+    for ty in tys {
+        h = match ty {
+            Ty::Bool => fold(h, 2, d::read_bool(&mut r).unwrap() as u64, 0),
+            Ty::U => fold(h, 3, d::read_int::<u64, _>(&mut r).unwrap(), 0),
+            Ty::F64 => fold(h, 6, d::read_f64(&mut r).unwrap().to_bits(), 0),
+            Ty::Str => {
+                let n = d::read_str_len(&mut r).unwrap();
+                let (body, off) = span(src, &mut r, n);
+                std::str::from_utf8(body).unwrap();
+                fold(h, 7, n as u64, off)
+            }
+            Ty::Bin => {
+                let n = d::read_bin_len(&mut r).unwrap();
+                fold(h, 8, n as u64, span(src, &mut r, n).1)
+            }
+            Ty::Arr => fold(h, 9, d::read_array_len(&mut r).unwrap() as u64, 0),
+            Ty::Map => fold(h, 10, d::read_map_len(&mut r).unwrap() as u64, 0),
+        };
+    }
+    assert!(r.is_empty());
+    h
+}
+
 // One call per message on both sides.
 fn ours_skip(msgs: &[&[u8]]) -> u64 {
     // SAFETY: m is valid for its length.
@@ -300,6 +386,10 @@ fn main() {
         let parts: Vec<&[u8]> = ends.windows(2).map(|w| &src[w[0]..w[1]]).collect();
         let all = src.len() as u64;
         assert_eq!((ours_skip(&parts), ours_validate(&parts), rmp_walk(&parts)), (all, all, all), "{name}: walk");
+        let tys = schema(&msgs);
+        if let Some(t) = &tys {
+            assert_eq!((ours_typed(&src, t), rmp_typed(&src, t)), (ours_decode(&src), ours_decode(&src)), "{name}: typed");
+        }
         if only.as_ref().is_some_and(|o| !name.contains(o.as_str())) {
             continue;
         }
@@ -308,6 +398,9 @@ fn main() {
             &mut || black_box(&msgs).iter().map(|m| ours_encode(m, &mut out) as u64).sum(),
             &mut || black_box(&msgs).iter().map(|m| rmp_encode(m, &mut other) as u64).sum());
         row("decode", name, items, b, &mut || ours_decode(black_box(src)), &mut || rmp_decode(black_box(src)));
+        if let Some(t) = &tys {
+            row("typed", name, items, b, &mut || ours_typed(black_box(src), t), &mut || rmp_typed(black_box(src), t));
+        }
         row("skip", name, items, b, &mut || ours_skip(black_box(&parts)), &mut || rmp_walk(black_box(&parts)));
         row("validate", name, items, b, &mut || ours_validate(black_box(&parts)), &mut || rmp_walk(black_box(&parts)));
     }

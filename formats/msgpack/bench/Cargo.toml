@@ -1,5 +1,5 @@
 # This library (the C of `clever c`, linked as a static library) against rmp and rmp-serde.
-# See ../BENCHMARKS.md. No LTO: the calls into the library are opaque, rmp's are inlined.
+# See ../BENCHMARKS.md. No LTO here: the calls into the library are opaque, rmp's are inlined (lto.sh links with LTO).
 [package]
 name = "msgpack-bench"
 version = "0.0.0"

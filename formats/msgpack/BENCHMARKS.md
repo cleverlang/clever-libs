@@ -57,10 +57,38 @@ message. **A ratio is ours / rmp: below 1 means the library is faster.**
 | rejecting: 0xc1 in payload | | | 4145.03 (4001.36-4179.84) | 0.87 | 4740.83 (4523.32-4954.88) |
 
 **Losses.** `next` is slower than rmp's inlined reads on every workload, by 1.5 to 6 times
-(about 3 to 8 ns an item more; for large str and bin items it is under 10 ns against payloads of
+(about 2.5 to 9 ns an item more; for large str and bin items it is under 11 ns against payloads of
 64 KiB). `skip` and `validate` are slower on small scalars, integers, floats, wide arrays and
 large binary. Encoding small scalars is 15% slower. Wins are largest where UTF-8 checking
 dominates (mixed text) and where `IgnoredAny` recurses into nested data.
+
+## Inlining `next`, and the typed getters
+
+A later session than the tables above, so compare only within this section: medians of 3
+alternated runs of medians of 7, load average 2.5 to 3.5. ns per item, with ours / rmp of the
+same build in parentheses.
+
+- **LTO** (`bench/lto.sh`; Homebrew LLVM and lld 23.1.8, rustc 1.90.0): clang's
+  `target-features` and `tune-cpu` attributes have to be removed from the IR, or nothing from
+  the C is inlined into Rust. Then `put*` are inlined, **but `next` is not**: `opt` reports it too
+  large (cost 1075, threshold 225). "Forced" marks it `alwaysinline`. The C has another compiler
+  here too, so not all of a difference is inlining.
+- **get_***: another API path, where a schema fixes each item's type, against rmp's typed reads
+  by the same schema; both check str UTF-8. Without LTO, then with it.
+
+| workload | next, no LTO | next, LTO | next, LTO forced | get_*: no LTO, LTO |
+|---|---|---|---|---|
+| small scalars | 9.01 (5.89) | 6.61 (3.61) | 4.20 (2.44) | - |
+| integers | 7.14 (1.54) | 6.72 (1.53) | 4.04 (0.88) | - |
+| floats | 6.65 (2.61) | 7.74 (3.57) | 4.39 (1.56) | - |
+| short strings | 3.59 (2.04) | 5.79 (3.29) | 1.50 (0.84) | 6.99 (0.62), 3.42 (0.30) |
+| large strings (ascii) | 10.12 (5.99) | 8.84 (5.08) | 6.82 (3.79) | 641 (0.62), 545 (0.52) |
+| large strings (mixed) | 9.94 (5.58) | 8.62 (4.90) | 6.71 (3.69) | 5347 (0.10), 5973 (0.11) |
+| large binary | 10.04 (5.87) | 8.68 (4.93) | 6.89 (3.81) | 9.43 (5.72), 5.68 (3.40) |
+| wide array | 7.46 (4.94) | 6.97 (4.59) | 2.66 (1.51) | 4.36 (2.48), 3.56 (2.34) |
+| nested maps | 5.30 (3.76) | 6.11 (4.53) | 2.28 (1.51) | 4.79 (1.49), 3.03 (0.88) |
+| API payload | 5.12 (3.18) | 5.84 (3.56) | 2.31 (1.38) | 5.93 (1.28), 3.15 (0.68) |
+| batch of messages | 4.95 (3.00) | 5.74 (3.44) | 2.29 (1.35) | 5.82 (1.21), 3.18 (0.66) |
 
 ## Python and JavaScript libraries
 
@@ -128,5 +156,18 @@ and zero trap sites:
 
 Tried and dropped: splitting `item` by marker range (clang merged the copies again, no gain); a
 probe for ASCII inside the validator's loop (made mixed text 30 to 40% slower in the C build).
-Optimization stopped there: the rest of the decode gap needs `next` to be inlined into the
-caller or the marker tests replaced by a table, which the laws would not cover.
+
+A later round tried three decoder variants under a rule fixed beforehand: keep one only if the
+geometric mean of the 11 `next` times falls by 15% and no decode workload gets more than 5%
+slower. Geometric means of after/before, and the worst decode workload:
+
+| variant | decode | worst | skip | validate |
+|---|---|---|---|---|
+| marker table packed into words | 0.97 | floats 1.21 | 0.89 | 0.92 |
+| plus direct number, nil and bool paths | 0.89 | nested maps 1.35 | 0.73 | 0.78 |
+| plus fix forms first, their bounds checks inline | 0.72 | integers 1.06 | 0.65 | 0.71 |
+
+None was kept: the third misses the second condition, on integers alone (1.055 again in 10 more
+alternated runs of that workload), so the codec is unchanged. Closing the gap therefore needs
+both a cheaper `item` and an inlined `next`: ordinary LTO does not inline it, and even forced
+it stays behind rmp on most workloads.

@@ -13,6 +13,12 @@ echo
 echo
 node peers.mjs $o/dump
 echo
+if [[ -x ${LLVM:-/opt/homebrew/opt/llvm/bin}/clang && -x ${LLD:-/opt/homebrew/opt/lld/bin/ld64.lld} ]]; then
+    ./lto.sh
+else
+    echo "LTO: skipped, no llvm and lld (see lto.sh)"
+fi
+echo
 echo "| boundary | put_uint ns (range) | next ns (range) |"
 echo "|---|---|---|"
 clang -std=c11 -O3 -c ../dist/clever_msgpack.c -o $o/msgpack.o
