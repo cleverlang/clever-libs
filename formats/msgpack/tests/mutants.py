@@ -42,13 +42,15 @@ M = [  # name, file, old (exactly once, or with its context), new
     ("number-width", "decode", "getBe(src, p +% 1u64, w))", "getBe(src, p +% 1u64, w +% 1u64))"),
     ("table-kind", "wire", "B888_2201u64", "B887_2201u64"),
     ("table-len", "wire", "inline fun lenBytes(m: U64): U64 = if (isLong(m)) { entry(LEN_C, LEN_D, m) }", "inline fun lenBytes(m: U64): U64 = if (isLong(m)) { entry(LEN_D, LEN_C, m) }"),
-    ("table-val", "wire", "inline fun valBytes(m: U64): U64 = if (isLong(m)) { entry(VAL_C, VAL_D, m) }", "inline fun valBytes(m: U64): U64 = if (isLong(m)) { entry(VAL_D, VAL_C, m) }"),
+    ("table-val", "wire", "fun valBytes(m: U64): U64 = if (isLong(m)) { entry(VAL_C, VAL_D, m) }", "fun valBytes(m: U64): U64 = if (isLong(m)) { entry(VAL_D, VAL_C, m) }"),
     ("num-sign", "wire", "if (m >= 0xD0u64) { signExtend", "if (m >= 0xD1u64) { signExtend"),
     ("num-kind", "wire", "if (m <= 0xCBu64) { m -% 0xC5u64 }", "if (m <= 0xCBu64) { m -% 0xC4u64 }"),
     ("nil-fast", "decode", "if (m == 0xC0u64) { K_NIL } else { K_BOOL }", "if (m == 0xC2u64) { K_NIL } else { K_BOOL }"),
-    ("str-fit", "decode", "if (n >= end - p) { np", "if (n > end - p) { np"),
-    ("num-fit", "decode", "if (w >= end - p) { np", "if (w > end - p) { np"),
-    ("num-next", "decode", "var np = p +% 1u64 +% w", "var np = p +% w"),
+    ("str-fit", "decode", "if (n >= end - p) { return", "if (n > end - p) { return"),
+    ("num-fit", "decode", "if (w >= end - p) { return", "if (w > end - p) { return"),
+    ("num-next", "decode", "return (p +% 1u64 +% w,", "return (p +% w,"),
+    ("short-marker", "decode", "if (m <= 0xC3u64 && m != 0xC1u64)", "if (m <= 0xC3u64)"),
+    ("short-token", "decode", "  tok[2u64] = off\n  tok[3u64] = ty\n  r\n}\n\nfun getNil", "  tok[2u64] = ty\n  tok[3u64] = ty\n  r\n}\n\nfun getNil"),
     ("num-int-kind", "wire", "else if (m <= 0xCFu64 || value < 0x8000_0000_0000_0000u64)", "else if (m <= 0xCFu64)"),
     ("ascii-tail", "utf8", "  !hi7(or64(b, last))\n", "  true\n"),
     ("ascii-step", "utf8", "o = o +% 64u64", "o = o +% 128u64"),
@@ -88,8 +90,8 @@ M = [  # name, file, old (exactly once, or with its context), new
 ]
 
 EQUIVALENT = {"scalar-room": "putHead makes the same room check before its first write",
-              "int-kind": "only 0xd0 .. 0xd3 are of kind INT and they take the fast path (numKind), so the general "
-              "path never reaches this branch; laws fast_number_value and int*_any_form fail under it"}
+              "int-kind": "only 0xd0 .. 0xd3 are of kind INT; the general path sees one only when it is cut short, "
+              "and fails before this line; laws fast_number_value and int*_any_form fail under it"}
 
 
 def sh(cmd, **k):

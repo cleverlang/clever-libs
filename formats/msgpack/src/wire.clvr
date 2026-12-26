@@ -55,7 +55,8 @@ inline fun markerKind(m: U64): U64 =
 inline fun lenBytes(m: U64): U64 = if (isLong(m)) { entry(LEN_C, LEN_D, m) } else { 0u64 }
 
 // bytes of the number after the marker
-inline fun valBytes(m: U64): U64 = if (isLong(m)) { entry(VAL_C, VAL_D, m) } else { 0u64 }
+@inline(always)
+fun valBytes(m: U64): U64 = if (isLong(m)) { entry(VAL_C, VAL_D, m) } else { 0u64 }
 
 // 1 for the extension markers, which carry a type byte after the length
 inline fun typeBytes(m: U64): U64 =
@@ -97,8 +98,10 @@ inline fun tokenKind(m: U64, value: U64): U64 =
   if (markerKind(m) == K_INT && value < 0x8000_0000_0000_0000u64) { K_UINT } else { markerKind(m) }
 
 // tokenValue and tokenKind for 0xca .. 0xd3 alone, for the fast path of `item`
-inline fun numValue(m: U64, field: U64): U64 = if (m >= 0xD0u64) { signExtend(field, valBytes(m)) } else { field }
-inline fun numKind(m: U64, value: U64): U64 =
+@inline(always)
+fun numValue(m: U64, field: U64): U64 = if (m >= 0xD0u64) { signExtend(field, valBytes(m)) } else { field }
+@inline(always)
+fun numKind(m: U64, value: U64): U64 =
   if (m <= 0xCBu64) { m -% 0xC5u64 }
   else if (m <= 0xCFu64 || value < 0x8000_0000_0000_0000u64) { K_UINT }
   else { K_INT }
