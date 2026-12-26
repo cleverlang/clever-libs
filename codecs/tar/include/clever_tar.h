@@ -105,6 +105,7 @@ uint64_t clever_tar_parse_pax_record(const uint8_t *buf, uint64_t buf_len, uint6
 }
 #endif
 
+
 /* ---- clever-tar: C ABI layouts and constants (src/abi.h, appended by tools/dist.sh) ---- */
 
 /* Return value encoding:

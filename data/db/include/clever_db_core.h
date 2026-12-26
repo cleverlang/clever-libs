@@ -168,6 +168,7 @@ void clever_db_wal_flushed(uint64_t *ctl, uint64_t ctl_len);
 }
 #endif
 
+
 /* ---- clever-db: constants (src/abi.h, appended by tools/dist.sh) ----
  * A result is a value below 2^63 or one of these codes. `get` answers the value's position
  * in the cache << 16 | its length; the view is valid until the next call. */

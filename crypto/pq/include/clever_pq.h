@@ -997,140 +997,140 @@ bool slhdsa_reduce_fors_tree(uint8_t set, uint32_t tree, const uint8_t *sk, uint
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-void pq_mldsa44_prepare_pk(uint8_t *ppk, const uint8_t *pk);
+void pq_mldsa44_prepare_pk(uint32_t *ppk, const uint8_t *pk);
 
 /* export pq_mldsa44_prepare_sk
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-bool pq_mldsa44_prepare_sk(uint8_t *ppk, uint8_t *psk, const uint8_t *sk);
+bool pq_mldsa44_prepare_sk(uint32_t *ppk, uint32_t *psk, const uint8_t *sk);
 
 /* export pq_mldsa44_sign_prepared
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-bool pq_mldsa44_sign_prepared(uint8_t *sig, const uint8_t *ppk, const uint8_t *psk, const uint8_t *msg, uint64_t msg_len, const uint8_t *ctx, uint64_t ctx_len, const uint8_t *rnd);
+bool pq_mldsa44_sign_prepared(uint8_t *sig, const uint32_t *ppk, const uint32_t *psk, const uint8_t *msg, uint64_t msg_len, const uint8_t *ctx, uint64_t ctx_len, const uint8_t *rnd);
 
 /* export pq_mldsa44_verify_prepared
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-bool pq_mldsa44_verify_prepared(const uint8_t *ppk, const uint8_t *msg, uint64_t msg_len, const uint8_t *ctx, uint64_t ctx_len, const uint8_t *sig);
+bool pq_mldsa44_verify_prepared(const uint32_t *ppk, const uint8_t *msg, uint64_t msg_len, const uint8_t *ctx, uint64_t ctx_len, const uint8_t *sig);
 
 /* export pq_mldsa65_prepare_pk
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-void pq_mldsa65_prepare_pk(uint8_t *ppk, const uint8_t *pk);
+void pq_mldsa65_prepare_pk(uint32_t *ppk, const uint8_t *pk);
 
 /* export pq_mldsa65_prepare_sk
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-bool pq_mldsa65_prepare_sk(uint8_t *ppk, uint8_t *psk, const uint8_t *sk);
+bool pq_mldsa65_prepare_sk(uint32_t *ppk, uint32_t *psk, const uint8_t *sk);
 
 /* export pq_mldsa65_sign_prepared
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-bool pq_mldsa65_sign_prepared(uint8_t *sig, const uint8_t *ppk, const uint8_t *psk, const uint8_t *msg, uint64_t msg_len, const uint8_t *ctx, uint64_t ctx_len, const uint8_t *rnd);
+bool pq_mldsa65_sign_prepared(uint8_t *sig, const uint32_t *ppk, const uint32_t *psk, const uint8_t *msg, uint64_t msg_len, const uint8_t *ctx, uint64_t ctx_len, const uint8_t *rnd);
 
 /* export pq_mldsa65_verify_prepared
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-bool pq_mldsa65_verify_prepared(const uint8_t *ppk, const uint8_t *msg, uint64_t msg_len, const uint8_t *ctx, uint64_t ctx_len, const uint8_t *sig);
+bool pq_mldsa65_verify_prepared(const uint32_t *ppk, const uint8_t *msg, uint64_t msg_len, const uint8_t *ctx, uint64_t ctx_len, const uint8_t *sig);
 
 /* export pq_mldsa87_prepare_pk
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-void pq_mldsa87_prepare_pk(uint8_t *ppk, const uint8_t *pk);
+void pq_mldsa87_prepare_pk(uint32_t *ppk, const uint8_t *pk);
 
 /* export pq_mldsa87_prepare_sk
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-bool pq_mldsa87_prepare_sk(uint8_t *ppk, uint8_t *psk, const uint8_t *sk);
+bool pq_mldsa87_prepare_sk(uint32_t *ppk, uint32_t *psk, const uint8_t *sk);
 
 /* export pq_mldsa87_sign_prepared
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-bool pq_mldsa87_sign_prepared(uint8_t *sig, const uint8_t *ppk, const uint8_t *psk, const uint8_t *msg, uint64_t msg_len, const uint8_t *ctx, uint64_t ctx_len, const uint8_t *rnd);
+bool pq_mldsa87_sign_prepared(uint8_t *sig, const uint32_t *ppk, const uint32_t *psk, const uint8_t *msg, uint64_t msg_len, const uint8_t *ctx, uint64_t ctx_len, const uint8_t *rnd);
 
 /* export pq_mldsa87_verify_prepared
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-bool pq_mldsa87_verify_prepared(const uint8_t *ppk, const uint8_t *msg, uint64_t msg_len, const uint8_t *ctx, uint64_t ctx_len, const uint8_t *sig);
+bool pq_mldsa87_verify_prepared(const uint32_t *ppk, const uint8_t *msg, uint64_t msg_len, const uint8_t *ctx, uint64_t ctx_len, const uint8_t *sig);
 
 /* export pq_mlkem768_prepare_ek
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-bool pq_mlkem768_prepare_ek(uint8_t *pek, const uint8_t *ek);
+bool pq_mlkem768_prepare_ek(uint16_t *pek, const uint8_t *ek);
 
 /* export pq_mlkem768_prepare_dk
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-bool pq_mlkem768_prepare_dk(uint8_t *pek, uint8_t *pdk, const uint8_t *dk);
+bool pq_mlkem768_prepare_dk(uint16_t *pek, uint16_t *pdk, const uint8_t *dk);
 
 /* export pq_mlkem768_encaps_prepared_internal
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-void pq_mlkem768_encaps_prepared_internal(uint8_t *ct, uint8_t *ss, const uint8_t *pek, const uint8_t *m);
+void pq_mlkem768_encaps_prepared_internal(uint8_t *ct, uint8_t *ss, const uint16_t *pek, const uint8_t *m);
 
 /* export pq_mlkem768_decaps_prepared
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-void pq_mlkem768_decaps_prepared(uint8_t *ss, const uint8_t *pek, const uint8_t *pdk, const uint8_t *ct);
+void pq_mlkem768_decaps_prepared(uint8_t *ss, const uint16_t *pek, const uint16_t *pdk, const uint8_t *ct);
 
 /* export pq_mlkem1024_prepare_ek
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-bool pq_mlkem1024_prepare_ek(uint8_t *pek, const uint8_t *ek);
+bool pq_mlkem1024_prepare_ek(uint16_t *pek, const uint8_t *ek);
 
 /* export pq_mlkem1024_prepare_dk
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-bool pq_mlkem1024_prepare_dk(uint8_t *pek, uint8_t *pdk, const uint8_t *dk);
+bool pq_mlkem1024_prepare_dk(uint16_t *pek, uint16_t *pdk, const uint8_t *dk);
 
 /* export pq_mlkem1024_encaps_prepared_internal
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-void pq_mlkem1024_encaps_prepared_internal(uint8_t *ct, uint8_t *ss, const uint8_t *pek, const uint8_t *m);
+void pq_mlkem1024_encaps_prepared_internal(uint8_t *ct, uint8_t *ss, const uint16_t *pek, const uint8_t *m);
 
 /* export pq_mlkem1024_decaps_prepared
  * host obligations:
  *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
  *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
  */
-void pq_mlkem1024_decaps_prepared(uint8_t *ss, const uint8_t *pek, const uint8_t *pdk, const uint8_t *ct);
+void pq_mlkem1024_decaps_prepared(uint8_t *ss, const uint16_t *pek, const uint16_t *pdk, const uint8_t *ct);
 
 #ifdef __cplusplus
 }

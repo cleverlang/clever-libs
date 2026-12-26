@@ -5,3 +5,4 @@ version = "0.4.0"
 entry = "src/api.clvr"
 description = "Tar reader and writer (USTAR, PAX, GNU, OCI layers) in pure CleverLang (zero C)"
 wasm = true
+header_append = "src/abi.h"

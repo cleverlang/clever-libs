@@ -869,6 +869,18 @@ def build_wasm(clever: str, entry: Path, path: Path, mode: str, require_noabort:
     return None
 
 
+def render_header(clever: str, entry: Path, pkg_dir: Path, ffi: Dict[str, object]) -> str:
+    text = run([clever, "header", str(entry)]).stdout
+    append = ffi.get("header_append")
+    if append:
+        extra = pkg_dir / str(append)
+        extra.resolve().relative_to(pkg_dir.resolve())
+        if not extra.is_file():
+            raise ValueError(f"missing header_append file: {extra}")
+        text = text.rstrip("\n") + "\n\n" + extra.read_text(encoding="utf-8")
+    return text
+
+
 def ship_package(pkg_rel: str, targets: List[str], out_root: Path, x86_cpu: str, size: bool,
                  *, headers: str | None = None) -> None:
     pkg_dir = ROOT / pkg_rel
@@ -895,17 +907,19 @@ def ship_package(pkg_rel: str, targets: List[str], out_root: Path, x86_cpu: str,
         if headers:
             include = pkg_dir / str(ffi.get("include_dir", "include"))
             include.resolve().relative_to(pkg_dir.resolve())
-            path = include / f"{libname}.h"
+            header_file = str(ffi.get("header") or f"{libname}.h")
+            path = include / header_file
             if path.parent != include or path.is_symlink():
                 raise ValueError(f"invalid header path: {path}")
-            expected = run([clever, "header", str(entry)]).stdout.encode("utf-8")
+            expected = render_header(clever, entry, pkg_dir, ffi).encode("utf-8")
             if headers == "sync":
                 include.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(expected)
                 print(f"  synced {path}")
             else:
-                paths = set(include.glob("*.h"))
-                if "include_dir" in ffi:
+                extra_headers = set(ffi.get("extra_headers", [])) if isinstance(ffi.get("extra_headers"), list) else set()
+                paths = {h for h in include.glob("*.h") if h.name not in extra_headers}
+                if "include_dir" in ffi or "header" in ffi:
                     paths.add(path)
                 for header in sorted(paths):
                     if not header.is_file() or header.read_bytes() != expected:
@@ -933,7 +947,7 @@ def ship_package(pkg_rel: str, targets: List[str], out_root: Path, x86_cpu: str,
         out_dir.mkdir(parents=True, exist_ok=True)
 
         print(f"=== Shipping {pkg_rel} ({libname} v{version}) ===")
-        header_text = run([clever, "header", str(entry)]).stdout
+        header_text = render_header(clever, entry, pkg_dir, ffi)
         rust_text = run([clever, "rust", str(entry)]).stdout
         exports = extract_c_exports(header_text)
         print(f"  exports: {len(exports)} symbols")

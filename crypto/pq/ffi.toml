@@ -1,6 +1,7 @@
 [ffi]
 name = "pq"
 prefix = "clv_pq"
+header = "clever_pq.h"
 version = "0.4.0"
 entry = "src/api.clvr"
 description = "Post-quantum cryptography (ML-KEM, ML-DSA, SLH-DSA) in pure CleverLang (zero C)"

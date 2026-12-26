@@ -5,3 +5,4 @@ version = "0.4.0"
 entry = "src/api.clvr"
 description = "HTTP/1.1 head parser, chunked decoder and HPACK codec in pure CleverLang (zero C)"
 wasm = true
+header_append = "src/abi.h"
