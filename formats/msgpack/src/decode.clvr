@@ -145,6 +145,26 @@ fun getWord(src: &Bytes, pos: U64, want: U64, out: &mut Slice<U64>): U64 {
 
 // Any integer encoding, minimal or not. `signed`: the result must fit I64, else U64.
 fun getInteger(src: &Bytes, pos: U64, signed: Bool, out: &mut Slice<U64>): U64 {
+  // the unsigned encodings, complete, without the other families (the fast_uint law)
+  val end = src.len
+  if (end <= MAX_LEN && pos < end && out.len >= 1u64) {
+    val m = src[pos].toU64()
+    if (m <= 0x7Fu64) {
+      out[0u64] = m
+      return pos +% 1u64
+    }
+    val k = m -% 0xCCu64
+    if (k < 4u64) {
+      val w = 1u64 << (k & 3u64)
+      if (w < end - pos) {
+        val v = getBe(src, pos +% 1u64, w)
+        if (!signed || v < ERR_BIT) {
+          out[0u64] = v
+          return pos +% 1u64 +% w
+        }
+      }
+    }
+  }
   val (r, kind, value, off, ty) = item(src, pos)
   if (isError(r)) { return r }
   if (kind != K_UINT && kind != K_INT) { return err(E_TYPE, pos) }

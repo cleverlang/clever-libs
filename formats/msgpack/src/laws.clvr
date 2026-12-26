@@ -237,6 +237,12 @@ law fast_advance(p: U64, end: U64, pay: U64):
   end > 0x7FFF_FFFFu64 || p >= end || pay >= end - p || advance(p, end, 1u64, pay) == p + 1u64 + pay
   proof by bv
 
+law fast_uint(m: U8, f: U64):
+  m < 0xCCu8 || m > 0xCFu8
+  || (valBytes(m.toU64()) == (1u64 << (m.toU64() - 0xCCu64)) && numValue(m.toU64(), f) == f
+      && numKind(m.toU64(), f) == K_UINT)
+  proof by bv
+
 // ---- 5. timestamps ------------------------------------------------------------------------------
 
 law ts64_roundtrip(sec: U64, nsec: U64):
