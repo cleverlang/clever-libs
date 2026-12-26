@@ -4,7 +4,7 @@
 #   tests/par.sh [JOBS]
 #   tests/par.sh --snapshot DIR [JOBS]    the same on a copy of the package in DIR, so that
 #                                         the working tree can be edited meanwhile
-# Logs: out/par/PART.log. A failing part prints its log. `dist/ is current` is included, so
+# Logs: out/par/PART.log. A failing part prints its log. `include/ is current` is included, so
 # run tools/dist.sh first.
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -50,7 +50,7 @@ part_wasm() { clang -O2 -w tests/c/expect.c "$OUT/jpeg_o2.o" "${CC_J[@]}" -o "$O
   $C wasm src/api.clvr --require-noabort -o "$OUT/jpeg.llvm.wasm" && $C wasm src/api.clvr --direct --require-noabort -o "$OUT/jpeg.direct.wasm" || return 1
   tr '\n' '\0' < "$OUT/wasm-images.txt" | xargs -0 -n 3000 "$OUT/expect" "$OUT/wexp" | tail -1
   tr '\n' '\0' < "$OUT/wasm-images.txt" | xargs -0 -n 3000 node --no-maglev tests/wasm/check.mjs "$OUT/wexp" "$OUT/jpeg.llvm.wasm,$OUT/jpeg.direct.wasm"; }
-part_dist() { tools/dist.sh "$OUT/dist" > /dev/null || return 1; local f; for f in clever_jpeg.c clever_jpeg.h clever_jpeg.wasm clever_jpeg.direct.wasm; do cmp "$OUT/dist/$f" "dist/$f" || return 1; done; echo "dist/ regenerates byte for byte"; }
+part_dist() { tools/dist.sh "$OUT/dist" > /dev/null || return 1; cmp "$OUT/dist/clever_jpeg.h" include/clever_jpeg.h || return 1; echo "include/ regenerates byte for byte"; }
 
 if [[ ${1:-} == --part ]]; then
   shift; name=$(echo "$*" | tr ' ' '-'); t=$SECONDS

@@ -8,7 +8,7 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   quick: { type: "boolean" }, set: { type: "string" },
 } });
 if (positionals.length > 1) throw new Error("Expected a single Clever Wasm module path");
-const wasmPath = positionals[0] ?? "dist/clever_pq.wasm";
+const wasmPath = positionals[0] ?? "out/dist/clever_pq.wasm";
 const sets = selectedSets(values.set);
 const mem = await loadWasm(wasmPath);
 const operations = ["keygen_internal", "sign_internal", "sign", "sign_hardened", "sign_prehash",

@@ -1,0 +1,7 @@
+[ffi]
+name = "db"
+prefix = "clever_db_core"
+version = "0.4.0"
+entry = "src/api.clvr"
+description = "Embedded transactional key-value store core (B+tree, WAL, snapshots) in pure CleverLang (zero C)"
+wasm = true

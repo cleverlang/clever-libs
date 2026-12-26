@@ -12,10 +12,10 @@
     },
     "./clever_pq.llvm.wasm": "./clever_pq.llvm.wasm"
   },
-  "files": ["index.mjs", "index.d.ts", "clever_pq.llvm.wasm", "README.md"],
+  "files": ["index.mjs", "index.d.ts", "clever_pq.llvm.wasm", "dist/pq.wasm", "README.md"],
   "scripts": {
     "test": "node --test \"test/*.test.mjs\"",
-    "prepack": "cp ../../dist/clever_pq.llvm.wasm ./clever_pq.llvm.wasm"
+    "prepack": "test -f dist/pq.wasm || cp ../../out/dist/clever_pq.llvm.wasm ./clever_pq.llvm.wasm"
   },
   "engines": { "node": ">=18" },
   "keywords": ["post-quantum", "slh-dsa", "sphincs", "ml-kem", "ml-dsa", "fips-205", "webassembly"],

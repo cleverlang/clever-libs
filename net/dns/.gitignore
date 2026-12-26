@@ -8,3 +8,4 @@ bench/__pycache__/
 *.o
 .DS_Store
 deps/venv/
+vendor/units/

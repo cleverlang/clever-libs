@@ -7,8 +7,8 @@ O=${OSSL_PREFIX:-/opt/homebrew/opt/openssl@4}
 B=out/benchrun
 mkdir -p "$B" bench/results
 bench/rust/build.sh out/rust > /dev/null
-clang -O3 -mcpu=native -w -c dist/clever_x509.c -o "$B/clever_x509.o"
-clang -O3 -mcpu=native -w -I dist -I tests/diff -I bench/rust -I "$O/include" bench/c/bench.c tests/diff/ossl.c \
+clang -O3 -mcpu=native -w -c out/dist/clever_x509.c -o "$B/clever_x509.o"
+clang -O3 -mcpu=native -w -I include -I tests/diff -I bench/rust -I "$O/include" bench/c/bench.c tests/diff/ossl.c \
   "$B/clever_x509.o" out/rust/libwebpki_shim.a -L"$O/lib" -lcrypto -Wl,-rpath,"$O/lib" -framework Security \
   -framework CoreFoundation -o "$B/bench"
 {
@@ -17,5 +17,5 @@ clang -O3 -mcpu=native -w -I dist -I tests/diff -I bench/rust -I "$O/include" be
 } | tee bench/results/native.txt
 {
   echo "# $(date -u +%Y-%m-%dT%H:%M:%SZ) node $(node --version); load $(sysctl -n vm.loadavg)"
-  node bench/wasm/bench.mjs dist/clever_x509.wasm dist/clever_x509.llvm.wasm tests/certs "$rounds" "$ms"
+  node bench/wasm/bench.mjs out/dist/clever_x509.wasm out/dist/clever_x509.llvm.wasm tests/certs "$rounds" "$ms"
 } | tee bench/results/wasm.txt

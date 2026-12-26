@@ -1,6 +1,6 @@
 /* In-process benchmarks: Clever against liblz4 1.11.1 and lz4_flex 0.14.2 (its safe default
  * and its unsafe fastest mode), on the same buffers. bench/run.sh links liblz4 built from
- * source with -O3 -mcpu=native (bench/liblz4.sh) and the drop-in dist/clever_lz4.c.
+ * source with -O3 -mcpu=native (bench/liblz4.sh) and the drop-in out/dist/clever_lz4.c.
  *
  *   bench MODE ROUNDS MS FILE...
  *

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The benchmark (BENCHMARKS.md): clever-ssh (dist/clever_ssh.c, its own object, clang -O3
+# The benchmark (BENCHMARKS.md): clever-ssh (out/dist/clever_ssh.c, its own object, clang -O3
 # -mcpu=native), russh 0.65.4 (--release, -C target-cpu=native, fat LTO, aws-lc-rs) and OpenSSH
 # 10.6p2 (its libssh.a, OpenSSL 4.1.0) in one process, alternating, under the heavy-command lock.
 # Raw log: bench/results/native.txt (an existing log is kept as native-<its date>.txt: every
@@ -10,8 +10,7 @@ cd "$(dirname "$0")/.."
 rounds=${1:-15}; ms=${2:-100}
 B=out/benchrun
 mkdir -p "$B" bench/results
-tools/dist.sh "$B/dist" > /dev/null 2>&1
-cmp -s "$B/dist/clever_ssh.c" dist/clever_ssh.c || { echo "dist/ is not current: run tools/dist.sh" >&2; exit 1; }
+tools/dist.sh out/dist > /dev/null 2>&1
 tools/heavy.sh bench/rust/build.sh out/rust > "$B/rust.log" 2>&1
 bench/openssh/build.sh out/ossh > "$B/ossh.log" 2>&1
 bench/c/link.sh "$B/bench"
@@ -22,7 +21,7 @@ cat > "$B/inner.sh" <<I
 set -e
 echo "# date: \$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "# machine: \$(sysctl -n machdep.cpu.brand_string), macOS \$(sw_vers -productVersion), \$(sysctl -n hw.ncpu) cores"
-echo "# commit: $(git rev-parse --short HEAD)$([[ -n $(git status --porcelain -- src dist bench/c bench/rust bench/openssh) ]] && echo ' (modified)' || true); dist/clever_ssh.c sha256 $(shasum -a 256 dist/clever_ssh.c | cut -c1-16)"
+echo "# commit: $(git rev-parse --short HEAD)$([[ -n $(git status --porcelain -- src include bench/c bench/rust bench/openssh) ]] && echo ' (modified)' || true); out/dist/clever_ssh.c sha256 $(shasum -a 256 out/dist/clever_ssh.c | cut -c1-16)"
 echo "# clever-ssh: $(clang --version | head -1), -O3 -mcpu=native, a separate object"
 echo "# russh 0.65.4 (crates.io): $(rustc --version), --release, -C target-cpu=native, lto=fat, codegen-units=1, aws-lc-rs backend"
 echo "# OpenSSH 10.6p2 libssh.a: configure CFLAGS='-O3 -mcpu=native' plus its default hardening flags; $(/opt/homebrew/opt/openssl@4/bin/openssl version | cut -d'(' -f1)"

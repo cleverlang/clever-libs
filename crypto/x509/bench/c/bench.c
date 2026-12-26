@@ -1,4 +1,4 @@
-/* The benchmark (BENCHMARKS.md): clever-x509 (dist/clever_x509.c), OpenSSL 4.1.0 and
+/* The benchmark (BENCHMARKS.md): clever-x509 (out/dist/clever_x509.c), OpenSSL 4.1.0 and
  * rustls-webpki 0.103.16 (aws-lc-rs) in one process, on the same DER bytes
  * (tests/certs): for each of ed25519, p256, rsa2048
  *   parse    one end-entity certificate: x509_parse | d2i_X509 (+ X509_free) |

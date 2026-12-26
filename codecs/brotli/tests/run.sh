@@ -19,7 +19,7 @@
 #  5. differential fuzzing under ASan/UBSan: mutated streams, Clever and libbrotlidec agree
 #     on accept/reject and on the output
 #  6. wasm: `clever wasm` (LLVM) and `clever wasm --direct` against node's zlib
-#  7. dist/ regenerates byte for byte
+#  7. include/ regenerates byte for byte
 #
 # Needs clang, node, python3, Homebrew brotli (libbrotlienc/dec/common 1.2.x). Heavy steps
 # take the host lock (tools/heavy.sh). CLEVER_TV=strict: a function the translation
@@ -111,10 +111,8 @@ fi
 ls "$CORPUS"/* | awk 'NR % 2 == 0' > "$OUT/wasm-files.txt"
 tools/heavy.sh node --no-maglev tests/wasm/check.mjs "$OUT/brotli.llvm.wasm,$OUT/brotli.direct.wasm" $(cat "$OUT/wasm-files.txt")
 
-step "dist/ is current"
+step "include/ is current"
 tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_brotli.c clever_brotli.h clever_brotli.wasm clever_brotli.llvm.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
-echo "   dist/ regenerates byte for byte"
+cmp -s "$OUT/dist/clever_brotli.h" include/clever_brotli.h || fail "include/clever_brotli.h differs from what the sources and this compiler give: run tools/dist.sh"
+echo "   include/ regenerates byte for byte"
 echo "== all passed"

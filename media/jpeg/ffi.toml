@@ -1,0 +1,7 @@
+[ffi]
+name = "jpeg"
+prefix = "clever_jpeg"
+version = "0.4.0"
+entry = "src/api.clvr"
+description = "Baseline and progressive JPEG decoder and baseline encoder in pure CleverLang (zero C)"
+wasm = true

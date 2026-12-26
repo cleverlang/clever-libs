@@ -52,7 +52,7 @@ For the direct LLVM packages built by `python3 tools/ffi/ship.py crypto/pq`, see
 
 Use a cryptographically secure randomness source for key generation and randomized operations. Prefer the public message-and-context APIs over internal primitives. For SLH-DSA signing, use the fault-hardened signing entry points. Prepared-key APIs amortize repeated key expansion for ML-KEM and ML-DSA.
 
-For other languages see [C](dist/), [C++](bindings/cpp/README.md), [Rust](bindings/rust/README.md), [Python](bindings/python/README.md), [JS/Wasm](bindings/node/README.md), [Go](bindings/go/README.md), [Zig](bindings/zig/README.md), [Swift](bindings/swift/README.md), [Java](bindings/java/README.md), [Ruby](bindings/ruby/README.md) and [.NET](bindings/dotnet/README.md).
+For other languages see [C](include/clever_pq.h), [C++](bindings/cpp/README.md), [Rust](bindings/rust/README.md), [Python](bindings/python/README.md), [JS/Wasm](bindings/node/README.md), [Go](bindings/go/README.md), [Zig](bindings/zig/README.md), [Swift](bindings/swift/README.md), [Java](bindings/java/README.md), [Ruby](bindings/ruby/README.md) and [.NET](bindings/dotnet/README.md).
 
 ## Verification
 

@@ -1,12 +1,12 @@
 // Package cleverpq binds clever-pq: formally verified, constant-time implementations of
 // FIPS 205 SLH-DSA (all 12 parameter sets), FIPS 203 ML-KEM and FIPS 204 ML-DSA.
 //
-// The package compiles the single-file C amalgamation (dist/clever_pq.c) with cgo and the
-// system C compiler. No Clever toolchain or other build tool is needed.
+// The package links libclv_pq.a, compiled straight from LLVM IR, through cgo (pq.go has the
+// linker flags). `make lib` builds it into lib/<target>/.
 //
 // Algorithm families can be compiled out with the build tags clever_pq_no_slhdsa,
-// clever_pq_no_mlkem and clever_pq_no_mldsa, which is needed when building against a C
-// source that does not export them.
+// clever_pq_no_mlkem and clever_pq_no_mldsa, which is needed when linking a
+// library that does not export them.
 package cleverpq
 
 /*

@@ -3,9 +3,9 @@
 Safe Rust bindings for **clever-pq**: formally verified, constant-time FIPS 205 **SLH-DSA**
 (all 12 parameter sets), FIPS 203 **ML-KEM** (768/1024) and FIPS 204 **ML-DSA** (44/65/87).
 
-`build.rs` compiles the single-file C amalgamation `dist/clever_pq.c` with the system C
-compiler (via the `cc` crate, always at `-O3`). You don't need the Clever compiler, Zig, CMake,
-bindgen, or any toolchain beyond `rustc` and `cc`.
+`build.rs` links `libclv_pq.a`, compiled straight from LLVM IR: no C source, C compiler or
+bindgen. In a repository checkout `../../tools/ffi.sh` (or `make` in `crypto/pq`) builds it; that needs `clever`, LLVM's
+`opt`, `llc` and `llvm-ar`, and Python 3.
 
 ```rust
 use clever_pq::slh_dsa::{PreHash, SlhDsaParam};
@@ -53,7 +53,7 @@ matrix sampling and hashing. Outputs are byte-identical to the plain calls.
 - **Wiping.** The secret caches are wiped on drop.
 - **Not a wire format.** Prepared keys are in-memory caches for this build, so don't serialize them.
 
-Every input length is checked before the FFI call; the generated C would trap on a violated
+Every input length is checked before the FFI call; the library would trap on a violated
 precondition. Signing returns `Result`. Verification returns `false` for any malformed input,
 including wrong-length signatures (ACVP's `SIG ± 1` cases) and contexts over 255 bytes.
 
@@ -61,9 +61,8 @@ including wrong-length signatures (ACVP's `SIG ± 1` cases) and contexts over 25
 
 | Variable | Meaning |
 |---|---|
-| `CLEVER_PQ_C` | C source(s) to compile, as a `PATH`-style list. Default: `../../dist/clever_pq.c` |
-| `CLEVER_PQ_H` | matching header(s), scanned for the exported algorithm families. Default: each source with `.h` |
-| `CLEVER_PQ_NATIVE=1` | add `-mcpu=native` (aarch64) / `-march=native` (others) for host builds. Otherwise, on x86, rustc's target features (`-C target-cpu=…`, `+avx2`, …) are forwarded to the C compiler (untested so far; the bindings were developed on arm64) |
+| `CLEVER_PQ_LIB` | the static library to link. Default: `lib/<target>/libclv_pq.a` in the crate, else `../../out/ffi/pq/lib/<target>/libclv_pq.a` |
+| `CLEVER_PQ_H` | its header, scanned for the exported algorithm families. Default: `../../include/clever_pq.h` |
 
 | Cargo feature (all on by default) | |
 |---|---|
@@ -72,8 +71,8 @@ including wrong-length signatures (ACVP's `SIG ± 1` cases) and contexts over 25
 
 A family's module (`clever_pq::slh_dsa`, `ml_kem`, `ml_dsa`) exists only if its feature is
 enabled **and** the header exports it. An enabled but absent family is compiled out with a
-`cargo:warning`; a partial family or no family at all is a build error. The generated C needs
-clang or gcc on a 64-bit little-endian target (it uses `unsigned __int128`).
+`cargo:warning`; a partial family or no family at all is a build error. Targets:
+macOS arm64, Linux x86-64 (x86-64-v3) and Linux arm64.
 
 ## Testing
 

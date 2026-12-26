@@ -1,5 +1,18 @@
 const std = @import("std");
 
+/// The target names of tools/ffi/ship.py.
+fn ffiTarget(t: std.Target) []const u8 {
+    return switch (t.os.tag) {
+        .macos => if (t.cpu.arch == .aarch64) "darwin-arm64" else "unsupported",
+        .linux => switch (t.cpu.arch) {
+            .x86_64 => "linux-x86_64",
+            .aarch64 => "linux-arm64",
+            else => "unsupported",
+        },
+        else => "unsupported",
+    };
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -15,12 +28,14 @@ pub fn build(b: *std.Build) void {
         .pic = true,
         .link_libc = if (target.result.cpu.arch.isWasm()) null else true,
     });
-    c_mod.addIncludePath(b.path("dist"));
+    c_mod.addIncludePath(b.path("include"));
     c_mod.addIncludePath(b.path("bindings/c"));
-    c_mod.addCSourceFile(.{
-        .file = b.path("dist/clever_pq.c"),
-        .flags = &.{ "-O3", "-DNDEBUG", "-w" },
-    });
+    // The core, compiled straight from LLVM IR by tools/ffi.sh (or -Dcore-lib=/path/to/libclv_pq.a).
+    const core_lib = b.option([]const u8, "core-lib", "Prebuilt libclv_pq.a (default: out/ffi/pq/lib/<target>, from tools/ffi.sh)");
+    const core: std.Build.LazyPath = if (core_lib) |p| .{ .cwd_relative = p } else b.path(b.fmt(
+        "out/ffi/pq/lib/{s}/libclv_pq.a",
+        .{ffiTarget(target.result)},
+    ));
     if (enable_signer) {
         c_mod.addCSourceFile(.{
             .file = b.path("bindings/c/clever_pq_signer.c"),
@@ -45,10 +60,11 @@ pub fn build(b: *std.Build) void {
     });
     zig_mod.addOptions("build_options", opts);
     zig_mod.linkLibrary(static_lib);
+    zig_mod.addObjectFile(core);
 
     // Install static library and C headers under zig-out/lib and zig-out/include.
     b.installArtifact(static_lib);
-    const install_h = b.addInstallFileWithDir(b.path("dist/clever_pq.h"), .header, "clever_pq.h");
+    const install_h = b.addInstallFileWithDir(b.path("include/clever_pq.h"), .header, "clever_pq.h");
     b.getInstallStep().dependOn(&install_h.step);
     if (enable_signer) {
         const install_signer_h = b.addInstallFileWithDir(

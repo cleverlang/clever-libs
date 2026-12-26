@@ -7,8 +7,9 @@ mkdir -p out/test
 tools/build_refs.sh
 P=$(pkg-config --cflags protobuf)
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g"
-I="-Iout -Iout/gen -Idist -Itests/ref -Itests/c -Ibench/cpp"
-src=${CLEVER_C:-dist/clever_proto.c}
+I="-Iout -Iout/gen -Iinclude -Itests/ref -Itests/c -Ibench/cpp"
+src=${CLEVER_C:-out/dist/clever_proto.c}
+[[ -n ${CLEVER_C:-} ]] || tools/dist.sh out/dist > /dev/null
 clang -std=c11 -O2 -c "$src" -o out/test/cp.o
 clang -std=c11 -O1 $SAN -c "$src" -o out/test/cp-san.o
 clang -std=c11 -O2 $I -c tests/ref/clever.c -o out/test/glue.o

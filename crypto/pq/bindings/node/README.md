@@ -42,7 +42,9 @@ dsa.verify(kp.publicKey, msg, dsa.sign(kp.secretKey, msg));
 
 1. `$CLEVER_PQ_WASM` (Node, Bun, and Deno with `--allow-env`)
 2. `./clever_pq.llvm.wasm` next to `index.mjs` (copied in by `npm pack`)
-3. `<repo>/dist/clever_pq.llvm.wasm`
+3. `./dist/pq.wasm`, in packages `tools/ffi/ship.py` builds
+4. in a repository checkout, `crypto/pq/out/dist/clever_pq.llvm.wasm` (`tools/dist.sh`), then
+   `crypto/pq/out/ffi/pq/wasm/pq.wasm` (`tools/ffi.sh`)
 
 Browsers fetch relative to `import.meta.url`, or you can pass `load(fetch("/clever_pq.llvm.wasm"))`.
 The browser loading paths (`Response`, promise of `Response`, `WebAssembly.Module`, bytes) have been

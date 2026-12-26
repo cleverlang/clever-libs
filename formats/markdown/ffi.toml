@@ -1,0 +1,7 @@
+[ffi]
+name = "markdown"
+prefix = "clever_markdown"
+version = "0.4.0"
+entry = "src/api.clvr"
+description = "CommonMark and GitHub Flavored Markdown to HTML in pure CleverLang (zero C)"
+wasm = true

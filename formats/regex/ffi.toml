@@ -1,0 +1,7 @@
+[ffi]
+name = "regex"
+prefix = "clever_regex"
+version = "0.4.0"
+entry = "src/api.clvr"
+description = "Regular expressions with the semantics of the Rust regex crate in pure CleverLang (zero C)"
+wasm = true

@@ -72,7 +72,7 @@ recorded from the first run on, and that it disqualifies a run was decided befor
 were looked at; the load rule was added after seeing the second run, whose first row took twice as
 long for all three implementations, and before the third. The third met both rules and was the headline until
 the sources of the two ciphers were merged into `src/cipher.clvr`, which renamed symbols in `dist/`; runs
-after it are of that file. Each log's header names the SHA-256 of the `dist/clever_ssh.c` it timed (the first
+after it are of that file. Each log's header names the SHA-256 of the `out/dist/clever_ssh.c` it timed (the first
 logs' commit ids are from before the local history was tidied). The runs of 2026-11-26 time
 AES-128-GCM on the AES instructions (commit 16c901a); the first two missed the load rule and were
 repeated, and all three have the same tally. Short disturbances remain in every run: compare a row's

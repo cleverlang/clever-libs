@@ -1,0 +1,7 @@
+[ffi]
+name = "ssh"
+prefix = "clever_ssh"
+version = "0.4.0"
+entry = "src/api.clvr"
+description = "SSHv2 transport and authentication core with ML-KEM hybrid key exchange in pure CleverLang (zero C)"
+wasm = true

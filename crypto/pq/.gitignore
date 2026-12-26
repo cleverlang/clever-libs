@@ -13,7 +13,7 @@ tests/vectors/slhdsa/
 .zig-cache/
 zig-out/
 bindings/ruby/ext/clever_pq/Makefile
-bindings/ruby/ext/clever_pq/amalgamation_shim.c
+bindings/ruby/ext/clever_pq/signer_shim.c
 bindings/ruby/ext/clever_pq/mkmf.log
 bindings/java/build/
 bindings/dotnet/src/CleverPq/bin/

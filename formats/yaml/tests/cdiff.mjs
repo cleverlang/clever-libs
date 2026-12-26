@@ -1,10 +1,10 @@
-// The C build (dist/clever_yaml.c via tests/c/yj) against the wasm on every yaml-test-suite
+// The C build (out/dist/clever_yaml.c via tests/c/yj) against the wasm on every yaml-test-suite
 // input and a generated large document: the same JSON or the same error code.
 //   node tests/cdiff.mjs out/test/yj
 import { readdirSync, existsSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { open } from "./yaml.mjs";
-const Y = open(new URL("../dist/clever_yaml.wasm", import.meta.url).pathname);
+const Y = open(new URL("../out/dist/clever_yaml.wasm", import.meta.url).pathname);
 const yj = process.argv[2];
 const T = new URL("third_party/yaml-test-suite/", import.meta.url).pathname;
 const files = [];

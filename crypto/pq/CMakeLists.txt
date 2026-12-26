@@ -13,8 +13,44 @@ else()
   option(CLEVER_PQ_SIGNER "Build pthread multi-threaded SLH-DSA Signer" ON)
 endif()
 
-set(CLEVER_PQ_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/dist/clever_pq.c")
-set(CLEVER_PQ_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/dist/clever_pq.h")
+# The core is an object compiled straight from LLVM IR. By default tools/ffi.sh builds it
+# (tools/ffi/ship.py; needs clever and LLVM). CLEVER_PQ_CORE_LIB links a prebuilt libclv_pq.a.
+# CLEVER_PQ_C compiles the C that tools/dist.sh generates, for hosts without a Direct LLVM target.
+set(CLEVER_PQ_CORE_LIB "" CACHE FILEPATH "Prebuilt libclv_pq.a (default: built by tools/ffi.sh)")
+set(CLEVER_PQ_C "" CACHE FILEPATH "Generated clever_pq.c to compile instead of the Direct LLVM core")
+if(CLEVER_PQ_C)
+  set(CLEVER_PQ_SOURCES "${CLEVER_PQ_C}")
+  if(NOT MSVC)
+    set_source_files_properties("${CLEVER_PQ_C}" PROPERTIES COMPILE_OPTIONS "-w")
+  endif()
+else()
+  if(NOT CLEVER_PQ_CORE_LIB)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
+      set(CLEVER_PQ_TARGET darwin-arm64)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+      set(CLEVER_PQ_TARGET linux-x86_64)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+      set(CLEVER_PQ_TARGET linux-arm64)
+    else()
+      message(FATAL_ERROR "clever-pq: no Direct LLVM target for ${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}; run tools/dist.sh and set CLEVER_PQ_C to out/dist/clever_pq.c")
+    endif()
+    set(CLEVER_PQ_CORE_LIB "${CMAKE_CURRENT_SOURCE_DIR}/out/ffi/pq/lib/${CLEVER_PQ_TARGET}/libclv_pq.a")
+    file(GLOB_RECURSE CLEVER_PQ_CLVR CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.clvr")
+    add_custom_command(OUTPUT "${CLEVER_PQ_CORE_LIB}"
+      COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tools/ffi.sh"
+      DEPENDS ${CLEVER_PQ_CLVR} "${CMAKE_CURRENT_SOURCE_DIR}/ffi.toml" "${CMAKE_CURRENT_SOURCE_DIR}/clever.toml"
+      COMMENT "Building the clever-pq core from LLVM IR" VERBATIM)
+  endif()
+  set(CLEVER_PQ_CORE_OBJ "${CMAKE_CURRENT_BINARY_DIR}/clv_pq.o")
+  add_custom_command(OUTPUT "${CLEVER_PQ_CORE_OBJ}"
+    COMMAND "${CMAKE_AR}" x "${CLEVER_PQ_CORE_LIB}" clv_pq.o
+    COMMAND "${CMAKE_COMMAND}" -E touch "${CLEVER_PQ_CORE_OBJ}"
+    DEPENDS "${CLEVER_PQ_CORE_LIB}" WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" VERBATIM)
+  add_custom_target(clever_pq_core DEPENDS "${CLEVER_PQ_CORE_OBJ}")
+  set_source_files_properties("${CLEVER_PQ_CORE_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+  set(CLEVER_PQ_SOURCES "${CLEVER_PQ_CORE_OBJ}")
+endif()
+set(CLEVER_PQ_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/include/clever_pq.h")
 if(CLEVER_PQ_SIGNER)
   list(APPEND CLEVER_PQ_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/bindings/c/clever_pq_signer.c")
   list(APPEND CLEVER_PQ_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/bindings/c/clever_pq_signer.h")
@@ -35,16 +71,15 @@ else()
   endif()
 endif()
 
-# Suppress benign warnings on generated C amalgamation while keeping signer strict.
-if(NOT MSVC)
-  set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/dist/clever_pq.c" PROPERTIES COMPILE_OPTIONS "-w")
-endif()
-
 function(clever_pq_configure_target tgt)
+  set_target_properties(${tgt} PROPERTIES LINKER_LANGUAGE C)
+  if(TARGET clever_pq_core)
+    add_dependencies(${tgt} clever_pq_core)
+  endif()
   target_compile_features(${tgt} PUBLIC c_std_11)
   target_compile_options(${tgt} PRIVATE ${CLEVER_PQ_CORE_CFLAGS})
   target_include_directories(${tgt} PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/dist>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/bindings/c>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   )

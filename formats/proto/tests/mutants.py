@@ -91,7 +91,7 @@ def one(m, n, libs):
     if r.returncode:
         raise RuntimeError(f"mutant {name}: {r.stderr[-800:]}")
     if file == "utf8.clvr":
-        r = sh(["clang", "-O2", "-Idist", "tests/c/utf8.c", f"{D}/cp.o", "-o", f"{D}/utf8"])
+        r = sh(["clang", "-O2", "-Iinclude", "tests/c/utf8.c", f"{D}/cp.o", "-o", f"{D}/utf8"])
         if r.returncode:
             raise RuntimeError(f"mutant {name}: {r.stderr[-800:]}")
     for what, cmd in (("vectors", ["python3", "-I", "tests/vectors.py", "--driver", f"{D}/driver"]),
@@ -112,7 +112,7 @@ def main():
     only, n, jobs = arg("--only", None), arg("--n", "4000"), int(arg("--jobs", "4"))
     os.makedirs(OUT, exist_ok=True)
     flags = sh(["pkg-config", "--cflags", "protobuf"]).stdout.split()
-    inc = ["-Iout", "-Iout/gen", "-Idist", "-Itests/ref", "-Itests/c"]
+    inc = ["-Iout", "-Iout/gen", "-Iinclude", "-Itests/ref", "-Itests/c"]
     r = sh(["clang++", "-std=c++17", "-O1", *inc, *flags, "-c", "tests/c/driver.cpp", "-o", "out/mut/driver.o"])
     if r.returncode:
         sys.exit(r.stderr)

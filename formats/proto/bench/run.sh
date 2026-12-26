@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One benchmark session: builds (dist/clever_proto.c must be current), then out/bench/bench
+# One benchmark session: builds (tools/dist.sh makes out/dist/clever_proto.c), then out/bench/bench
 # under the host lock, its raw output to bench/results/DATE-NAME.csv with the environment in
 # comment lines, then BENCHMARKS.md from every log there (bench/write_md.py).
 #   bench/run.sh NAME [--rounds N] [--ms M]
@@ -18,7 +18,7 @@ out=$1; shift
   echo "# clang: $(clang --version | head -1)"
   echo "# rustc: $(rustc --version); prost $(sed -n 's/^prost = "=\(.*\)"/\1/p' bench/rust/Cargo.toml), opt-level 3, lto=fat, codegen-units 1, target-cpu=native, system allocator"
   echo "# protobuf (C++ and upb): $(protoc --version | cut -d' ' -f2), Homebrew build"
-  echo "# clever: compiler $(cat deps/clever/COMMIT); dist/clever_proto.c sha256 $(shasum -a 256 dist/clever_proto.c | cut -c1-16), clang -O3 -mcpu=native"
+  echo "# clever: compiler $(cat deps/clever/COMMIT); out/dist/clever_proto.c sha256 $(shasum -a 256 out/dist/clever_proto.c | cut -c1-16), clang -O3 -mcpu=native"
   echo "# command: out/bench/bench $*"
   out/bench/bench "$@" 2> out/bench/checks.log
   sed 's/^/# /' out/bench/checks.log

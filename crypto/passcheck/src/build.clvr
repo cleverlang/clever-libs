@@ -1,7 +1,7 @@
 package passwd
 
 // Builds the dictionary trie (dict.clvr's format) from the frequency lists as text, so a page
-// downloads the lists (dist/clever_passwd_lists.txt: zxcvbn's six lists, one word a line in rank
+// downloads the lists (data/clever_passwd_lists.txt: zxcvbn's six lists, one word a line in rank
 // order, a blank line between lists; 387 KB gzipped, as zxcvbn's own data) and builds the trie
 // once (~2.1 MB) instead of downloading it. The result is byte for byte the
 // trie of tools/gen.mjs (tests/run.sh compares them).

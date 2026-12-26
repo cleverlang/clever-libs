@@ -6,7 +6,7 @@ Both directions support caller-owned streaming state, raw content dictionaries
 and formatted Zstandard dictionaries (RFC 8878 §5).
 
 The memory-safe implementation in [`src/`](src/) targets **CleverLang 0.5**:
-**0 C implementation files, 0 `unsafe` blocks**. Generated C in `dist/` and external test
+**0 C implementation files, 0 `unsafe` blocks**. Generated C (built locally in `out/dist/`) and external test
 harnesses are separate from the library source.
 
 ## Try it
@@ -52,6 +52,12 @@ clever c main.clvr --exe --platform darwin-arm64 --llvm --cleverlibc -o demo
 ./demo
 ```
 
+## Use from other languages
+
+Include [`include/clever_zstd.h`](include/clever_zstd.h) and link the library that
+`python3 tools/ffi/ship.py codecs/zstd` (from the repository root) builds straight from LLVM IR.
+Python, Rust, JavaScript, Java and Go wrappers are in [`bindings/`](bindings/).
+
 ## Buffer contract
 
 The convenience calls allocate scratch space. For repeated operations use
@@ -73,7 +79,7 @@ checksums when present. Calls without a dictionary reject nonzero dictionary IDs
 ## Dictionaries
 
 The signatures below use Clever arguments. In the
-[generated C header](dist/clever_zstd.h) each byte buffer expands to a pointer
+[generated C header](include/clever_zstd.h) each byte buffer expands to a pointer
 and a `uint64_t` length in bytes. Mutable arguments must be disjoint from all
 other arguments. Use the same workspace sizes and compression bound as for
 the one-shot calls.

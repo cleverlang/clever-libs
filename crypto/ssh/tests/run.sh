@@ -7,7 +7,7 @@
 #  1. obligations: no `unsafe` in src/; `clever check`; every law proven by Clever's kernel; the
 #     @noabort obligations exactly as tests/noabort.expect; `--require-noabort` for C and both wasm
 #     routes under strict translation validation; no trap site in the package (tools/sites.py)
-#  2. dist/: regenerates byte for byte; no trap or heap token in clever_ssh.c outside comments, no
+#  2. tools/dist.sh: include/ regenerates byte for byte; no trap or heap token in clever_ssh.c outside comments, no
 #     trap instruction in its object; 0 imports and 0 `unreachable` in clever_ssh.wasm; no trap check
 #     reachable from an export in the direct emitter's module (tools/wasm_traps.py)
 #  3. secrets: every `declassify` is one tests/declassify.expect lists
@@ -52,23 +52,23 @@ exports=$(wc -l < tests/noabort.expect | tr -d ' ')
 [[ $(grep -c '^export fun' src/api.clvr) == "$exports" && $(grep -c '^@noabort(strict)' src/api.clvr) == "$exports" ]] || fail "an export without @noabort(strict)"
 echo "   $exports exports @noabort(strict): proven; 0 trap sites (C and wasm); 0 unsafe"
 
-step "dist/"
+step "generated code and include/"
 tools/dist.sh "$OUT/dist" > "$OUT/dist.log" 2>&1 || { cat "$OUT/dist.log"; fail "tools/dist.sh"; }
-for f in clever_ssh.c clever_ssh.h clever_ssh.wasm; do cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f is stale (run tools/dist.sh)"; done
-tokens=$(python3 -I tools/c_tokens.py dist/clever_ssh.c) || fail "trap tokens in dist/clever_ssh.c: $tokens"
+cmp -s "$OUT/dist/clever_ssh.h" include/clever_ssh.h || fail "include/clever_ssh.h differs from what the sources and this compiler give: run tools/dist.sh"
+tokens=$(python3 -I tools/c_tokens.py "$OUT/dist/clever_ssh.c") || fail "trap tokens in $OUT/dist/clever_ssh.c: $tokens"
 read -r traps heap <<< "$tokens"
-[[ $traps == 0 && $heap == 0 ]] || fail "dist/clever_ssh.c holds $traps trap and $heap heap tokens"
-clang -O2 -fno-stack-protector -w -c dist/clever_ssh.c -o "$OUT/ssh.nsp.o"
+[[ $traps == 0 && $heap == 0 ]] || fail "$OUT/dist/clever_ssh.c holds $traps trap and $heap heap tokens"
+clang -O2 -fno-stack-protector -w -c "$OUT/dist/clever_ssh.c" -o "$OUT/ssh.nsp.o"
 otool -tv "$OUT/ssh.nsp.o" > "$OUT/ssh.asm"
 [[ $(grep -cw ret "$OUT/ssh.asm") -ge $exports ]] || fail "the disassembly is empty"
 brk=$(grep -cwE 'brk|udf' "$OUT/ssh.asm" || true)
 [[ $brk == 0 ]] || fail "$brk trap instructions in the object"
 undef=$(nm -u "$OUT/ssh.nsp.o" | grep -vwE '_memcpy|_memset|_memset_pattern16|_bzero|_memmove|___chkstk_darwin' || true)
 [[ -z $undef ]] || fail "undefined symbols: $undef"
-wasm2wat dist/clever_ssh.wasm > "$OUT/ssh.wat"
+wasm2wat "$OUT/dist/clever_ssh.wasm" > "$OUT/ssh.wat"
 [[ $(grep -c '(export "ssh_' "$OUT/ssh.wat") == "$exports" ]] || fail "clever_ssh.wasm does not have $exports ssh_ exports"
 un=$(grep -c unreachable "$OUT/ssh.wat" || true); im=$(grep -c '(import' "$OUT/ssh.wat" || true)
-[[ $un == 0 && $im == 0 ]] || fail "dist/clever_ssh.wasm: $un unreachable, $im imports"
+[[ $un == 0 && $im == 0 ]] || fail "$OUT/dist/clever_ssh.wasm: $un unreachable, $im imports"
 $C wasm src/api.clvr --direct --require-noabort -o "$OUT/ssh.direct.wasm" > "$OUT/direct.log" 2>&1 || { cat "$OUT/direct.log"; fail "wasm --direct"; }
 python3 -I tools/wasm_traps.py "$OUT/ssh.direct.wasm" > "$OUT/traps.log" || { cat "$OUT/traps.log"; fail "a trap check is reachable in the direct module"; }
 echo "   current; clever_ssh.c: $traps trap tokens, $heap heap tokens, $brk trap instructions in its object; clever_ssh.wasm: $un unreachable, $im imports; direct module: 0 reachable trap checks"
@@ -78,16 +78,16 @@ python3 -I tools/declassify.py src | diff -u tests/declassify.expect - || fail "
 $C secrets src/api.clvr > "$OUT/secrets.log" 2>&1 || { cat "$OUT/secrets.log"; fail "clever secrets"; }
 echo "   $(grep -vc '^laws.clvr' tests/declassify.expect) functions of the engine declassify, each listed"
 
-clang -O2 -w -c dist/clever_ssh.c -o "$OUT/ssh.o"
-clang $SAN -c dist/clever_ssh.c -o "$OUT/ssh.san.o"
-clang -O2 -w -DCLEVER_NO_HW -c dist/clever_ssh.c -o "$OUT/ssh.nohw.o"
+clang -O2 -w -c "$OUT/dist/clever_ssh.c" -o "$OUT/ssh.o"
+clang $SAN -c "$OUT/dist/clever_ssh.c" -o "$OUT/ssh.san.o"
+clang -O2 -w -DCLEVER_NO_HW -c "$OUT/dist/clever_ssh.c" -o "$OUT/ssh.nohw.o"
 aese=$(otool -tv "$OUT/ssh.o" | grep -cw aese || true); pmull=$(otool -tv "$OUT/ssh.o" | grep -cwE 'pmull2?' || true)
 nohw=$(otool -tv "$OUT/ssh.nohw.o" | grep -cwE 'aese|pmull2?' || true)
 [[ $aese -gt 0 && $pmull -gt 0 && $nohw == 0 ]] || fail "AES/PMULL instructions: $aese aese, $pmull pmull; $nohw in the CLEVER_NO_HW build"
-clang -O2 -w -Idist -Itests/c tests/c/vectors.c "$OUT/ssh.nohw.o" -o "$OUT/vectors-nohw"
+clang -O2 -w -Iinclude -Itests/c tests/c/vectors.c "$OUT/ssh.nohw.o" -o "$OUT/vectors-nohw"
 for t in vectors loop fuzz peer; do
-  clang -O2 -w -Idist -Itests/c tests/c/$t.c "$OUT/ssh.o" -o "$OUT/$t"
-  clang $SAN -Idist -Itests/c tests/c/$t.c "$OUT/ssh.san.o" -o "$OUT/$t-san"
+  clang -O2 -w -Iinclude -Itests/c tests/c/$t.c "$OUT/ssh.o" -o "$OUT/$t"
+  clang $SAN -Iinclude -Itests/c tests/c/$t.c "$OUT/ssh.san.o" -o "$OUT/$t-san"
 done
 
 step "vectors: -O2 (AES and PMULL instructions), ASan/UBSan, -DCLEVER_NO_HW (the reference bodies)"
@@ -103,7 +103,7 @@ step "fuzzing under ASan/UBSan; both wasm modules"
 if [[ $full == 1 ]]; then seeds=(101 102 103 104 105 106 107 108 109 110); wn=20000; else seeds=(101 102); wn=4000; fi
 for s in "${seeds[@]}"; do "$OUT/fuzz-san" -n 100000 -s "$s"; done
 "$OUT/fuzz" -n $wn -s 201 -d "$OUT/cases.bin" > /dev/null
-for m in dist/clever_ssh.wasm "$OUT/ssh.direct.wasm"; do node tests/wasm/wasm.mjs "$m" $V --cases "$OUT/cases.bin"; done
+for m in "$OUT/dist/clever_ssh.wasm" "$OUT/ssh.direct.wasm"; do node tests/wasm/wasm.mjs "$m" $V --cases "$OUT/cases.bin"; done
 
 if [[ $full == 1 ]]; then
   step "planted bugs"
