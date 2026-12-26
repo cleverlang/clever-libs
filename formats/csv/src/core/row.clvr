@@ -1,0 +1,173 @@
+package csv
+
+// ---- one record, 64 bytes at a time -------------------------------------------------------------
+
+// A record that was read: its fields, and the first byte after its line end.
+internal data Row(val fields: U64, val next: U64)
+
+// Reads the record at `at`, which is before the end of `inp` and at no blank line that is to be
+// skipped: its ends into `ends`, from the first entry on. `row` is its number and `width` the
+// number of fields it must have, 0 for any. PLAIN; FULL: `ends` has no room; MORE (when
+// `ru.last` is false): it goes on after `inp`; else an error and its place.
+@noabort(strict)
+internal fun scanRow(inp: &Bytes, at: U64, row: U64, width: U64, ru: &Rules, ends: &mut Slice<U32>,
+  out: &mut Row, fault: &mut Fault): U64 {
+  out = Row(0u64, at)
+  if (inp.len >= MAX_INPUT || at > inp.len) {
+    fault = Fault(MAX_INPUT, row, 0u64)
+    return E_TOO_LARGE
+  }
+  val (first, some) = scanBlocks(inp.sub(at, inp.len - at), at, ru, ends, out)
+  var code = first
+  var high = some
+  if (code == PLAIN && (row >= ru.maxRecords || !withinLimits(
+    ru,
+    at,
+    out.fields,
+    ends
+  ))) { code = ODD }
+  if (code == ODD) {
+    // the slow reader gives the exact error, or reads what is allowed after all
+    var st = Scan(at, 0u64, row, at, 0u64, 0u64, fresh(), at)
+    val alone = Rules(ru.delim, ru.lenient, false, false, false, ru.maxField, ru.maxColumns,
+      ru.maxRecords, ru.last, ru.pieces)
+    var none: Array<U32, 1> = [0u32; 1]
+    code = plainRecord(inp, alone, true, st, ends, none, fault)
+    if (code == PLAIN) { out = Row(st.fields, st.pos) }
+    high = true
+  }
+  if (code == FULL) { return FULL }
+  if (code == PLAIN && width != 0u64 && out.fields != width) {
+    fault = Fault(at, row, select(out.fields < width, out.fields, width))
+    code = E_WIDTH
+  }
+  if (code == MORE) { return MORE }
+  if (ru.utf8 && (high || code != PLAIN)) {
+    // Of an input in memory, bad bytes anywhere come before another error; of one in pieces,
+    // those before the place of the error.
+    val to = if (code == PLAIN || (code == E_WIDTH && ru.pieces)) { out.next }
+    else if (!ru.pieces || code == E_UNTERMINATED) { inp.len } else { utf8Cut(inp, fault.offset) }
+    if (!utf8Range(inp, at, to)) {
+      fault = Fault(utf8Fault(inp, at), 0u64, 0u64)
+      return E_UTF8
+    }
+  }
+  code
+}
+
+// The record that begins with `b`, the bytes from `at` on: (PLAIN, FULL, MORE or ODD, it may hold
+// a byte >= 0x80).
+internal inline fun scanBlocks(b: &Bytes, at: U64, ru: &Rules, ends: &mut Slice<U32>, out: &mut Row)
+  : (U64, Bool) {
+    var c = fresh()
+    var n = 0u64
+    var high = Vec<U8, 64>.splat(0u8)
+    var own = 1u64 // the start of the record itself, in the first block
+    var k = 0u64
+    var still = 0u64 // the blocks before this one that hold nothing
+    for (turn in 0u64 until b.len / 64u64 +% 1u64) {
+      if (still >= 4u64) {
+        // a long field: past the blocks that hold nothing either
+        val (more, some) = quiet(b, 64u64 *% k, ru.delim, c.inq)
+        k = k +% more
+        if (some) { high = Vec<U8, 64>.splat(255u8) }
+        still = 0u64
+      }
+      if (ends.len < 256u64 || n > ends.len - 256u64) { return (FULL, true) }
+      val from = 64u64 *% k
+      val (q, e, nl, r, valid, v) = masksAt(b, from, ru.delim)
+      high = high | v
+      val (all, begin, flagged, bad, c2) = resolve(q, e, nl, r, valid, 0u64, c)
+      val starts = begin & ~own
+      own = 0u64
+      // of the block in which the next record starts, the bytes before it
+      val mine = select(starts != 0u64, (starts & (0u64 -% starts)) -% 1u64, ALL)
+      if (unlikely(bad & mine != 0u64)) { return (ODD, true) }
+      val bits = all & mine
+      val cnt = ones(bits)
+      if (flagged & mine == 0u64) {
+        flatten(ends.sub(n, 256u64), bits, (at +% from).truncU32(), cnt)
+      } else {
+        flattenFlagged(ends.sub(n, 256u64), bits, flagged, (at +% from).truncU32(), cnt)
+      }
+      n = n +% cnt
+      if (starts != 0u64) {
+        out = Row(n, at +% from +% ctz(starts).toU64())
+        return (PLAIN, maxLane(high) >= 128u8)
+      }
+      if (valid != ALL) {
+        // the input ends in this block
+        val count = ones(valid)
+        val last = (count -% 1u64) & 63u64
+        val inside = prefixXor(q) ^ c.inq
+        if (count != 0u64) {
+          if ((inside >> last) & 1u64 != 0u64) { return (ODD, true) }
+        } else if (c.inq != 0u64) {
+          return (ODD, true)
+        }
+        val closed = if (count != 0u64) { (nl >> last) & 1u64 } else { c.nl }
+        val cr = if (count != 0u64) { (r >> last) & 1u64 } else { c.cr }
+        if (!ru.last && (closed == 0u64 || cr != 0u64)) { return (MORE, true) }
+        if (closed == 0u64) {
+          if (n < ends.len) {
+            ends[n] = (at +% b.len).truncU32() | select(c2.esc != 0u64, FLAG, 0u32)
+          }
+          n = n +% 1u64
+        }
+        out = Row(n, at +% b.len)
+        return (PLAIN, maxLane(high) >= 128u8)
+      }
+      still = if (bits == 0u64 && q == 0u64) { still +% 1u64 } else { 0u64 }
+      k = k +% 1u64
+      c = c2
+    }
+    (ODD, true)
+  }
+
+internal inline fun withinLimits(ru: &Rules, at: U64, n: U64, ends: &Slice<U32>): Bool {
+  if (n > ru.maxColumns) { return false }
+  if (ru.maxField != NO_LIMIT) {
+    var prev = at
+    for (i in 0u64 until n) {
+      if (i < ends.len) {
+        val e = (ends[i] & OFFSET).toU64()
+        // quotes count here: what is too long with them is measured by the slow reader
+        if (e -% prev > ru.maxField) { return false }
+        prev = e +% 1u64
+      }
+    }
+  }
+  true
+}
+
+// ---- some records at once -----------------------------------------------------------------------
+
+// Reads plain records from `at` on, which begins one, up to the end of a block at most `STRIDE`
+// bytes away, and answers how many are complete, 0 when the next one is odd, too long for the
+// tape or near the end of the input: then `scanRow` reads it. `width` is the number of fields
+// each must have, 0 for any; blank lines are left out with `skipBlank`.
+@noabort(strict)
+internal fun scanBatch(inp: &Bytes, at: U64, width: U64, ru: &Rules, ends: &mut Slice<U32>): U64 {
+  if (at > inp.len || inp.len - at < 64u64 || inp.len >= MAX_INPUT) { return 0u64 }
+  val to = if (inp.len - at > STRIDE) { at + STRIDE } else { inp.len }
+  val skip = if (ru.skipBlank) { ALL } else { 0u64 }
+  var st = Scan(at, 0u64, 0u64, at, 0u64, width, fresh(), at)
+  var firsts: Array<U32, 448> = [0u32; 448]
+  val (_, high, wrong) =
+    if (width == 0u64) { blocksFlex(inp, to, ru.delim, skip, st, ends, firsts) }
+  else { blocksEven(inp, to, ru.delim, skip, st, ends, firsts) }
+  if (wrong || st.records == 0u64) { return 0u64 }
+  // the last one that was begun is complete only at a line end, and a CR at the end of a piece
+  // may be half of one
+  val closed = st.carry.nl != 0u64 && (st.carry.cr == 0u64 || ru.last || to < inp.len)
+  val done = if (closed) { st.records } else { st.records -% 1u64 }
+  val fields = if (closed) { st.fields } else { st.first }
+  if (fields == 0u64) { return 0u64 }
+  if (ru.utf8 && high) {
+    val i = fields -% 1u64
+    if (i < ends.len) {
+      if (!utf8Range(inp, at, (ends[i] & OFFSET).toU64())) { return 0u64 }
+    }
+  }
+  done
+}

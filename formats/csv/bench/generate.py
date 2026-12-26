@@ -48,6 +48,10 @@ def wide_row(rng, i):
     return ",".join(str(rng.randrange(1_000_000)) for _ in range(10_000))
 
 
+def narrow_row(rng, i):
+    return ",".join(rng.choice("0123456789") for _ in range(4))
+
+
 def build(size, row, seed):
     """Whole rows with CRLF ends until `size` bytes are reached."""
     rng = random.Random(seed)
@@ -73,6 +77,7 @@ def main():
         "long": build(20 * MB, long_row, seed),
         "quoted": build(20 * MB, quoted, seed),
         "unicode": build(20 * MB, unicode_row, seed),
+        "narrow": build(20 * MB, narrow_row, seed),
     }
     ten = build(10 * MB, typical, seed)
     # An open quote at the very end: everything before it has to be read first.

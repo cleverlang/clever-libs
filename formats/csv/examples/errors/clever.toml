@@ -1,9 +1,0 @@
-[package]
-name = "example_errors"
-
-[deps]
-csv = { path = "../..", caps = [] }
-
-[[bin]]
-name = "errors"
-entry = "main.clvr"

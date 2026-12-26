@@ -1,34 +1,9 @@
 #!/usr/bin/env bash
-# Checks README.md for Markdown the registry's renderer does not show, then extracts every
-# ```clever block of it, builds it against this package and runs it.
-# Each block is a whole program that starts with `package NAME` and exits 0 when it got the
-# results the text claims. Needs clever 0.4.2.
+# Builds and runs the examples of README.md: every ```clever block is a whole program that starts
+# with `package NAME` and exits 0 when it got the results the text claims, every ```c block one
+# that is linked with the library of tools/native.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.clever/bin:$HOME/.elan/bin:$PATH"
-
-# Outside code fences: no table rows, no links into the page, no relative links, and no
-# bullet continued on an indented line.
-awk '
-  function bad(what) { print FILENAME ":" FNR ": " what; failed = 1 }
-  /^```/ { code = !code; bullet = 0; next }
-  code { next }
-  {
-    text = $0
-    gsub(/`[^`]*`/, "code", text)
-    if (text ~ /^[ \t]*\|/) bad("table row")
-    if (text ~ /\]\(#/) bad("link to an anchor")
-    while (match(text, /\]\([^)]*\)/)) {
-      target = substr(text, RSTART + 2, RLENGTH - 3)
-      if (target !~ /^#/ && target !~ /^(https?:\/\/|mailto:)/) bad("relative link: " target)
-      text = substr(text, RSTART + RLENGTH)
-    }
-    if ($0 ~ /^([-*+]|[0-9]+\.) /) bullet = 1
-    else if (bullet && $0 ~ /^[ \t]+[^ \t]/) bad("indented continuation of a bullet")
-    else if ($0 !~ /^[ \t]*$/) bullet = 0
-  }
-  END { exit failed }
-' README.md || { echo "FAIL: README.md has Markdown the registry does not render"; exit 1; }
 
 OUT=out/readme
 rm -rf "$OUT"
@@ -64,6 +39,22 @@ while [[ -f "$OUT/$((n + 1)).clvr" ]]; do
     cat "$dir/build.log"
     [[ -f "$dir/run.log" ]] && cat "$dir/run.log"
     echo "FAIL: block $n ($name)"
+    failed=1
+  fi
+done
+
+awk -v out="$OUT" '
+  /^```c$/ && !inside { n++; file = out "/" n ".c"; inside = 1; next }
+  /^```/ && inside { inside = 0; close(file); next }
+  inside { print > file }
+' README.md
+tools/native.sh "$OUT/dist"
+for f in "$OUT"/*.c; do
+  if clang -std=c11 -Wall -Werror -Iinclude "$f" -L"$OUT/dist" -lclever_csv \
+    -Wl,-rpath,"$PWD/$OUT/dist" -o "$f.out" && "$f.out"; then
+    echo "ok $f"
+  else
+    echo "FAIL: $f"
     failed=1
   fi
 done

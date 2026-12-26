@@ -1,8 +1,0 @@
-{
-  "name": "diff_papaparse",
-  "version": "0.0.0",
-  "private": true,
-  "dependencies": {
-    "papaparse": "5.7.2"
-  }
-}

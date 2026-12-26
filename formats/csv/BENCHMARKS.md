@@ -1,485 +1,305 @@
 # Benchmarks
 
-One run, 2026-12-25 20:47, of `bench/run.py`: the library at commit 1c93588 ("after") and, taking
-turns with it in every round, the bench program built at commit 39473f2 ("before"), the last
-commit before the speed changes. Raw samples: `bench/raw/results.json`. These are
-measurements of one machine on one day, not guarantees.
+Measured 2026-12-25 23:59 by `bench/run.py --reps 5 --rounds 3` on an Apple M5 Max (18 cores, macOS 27.4),
+clever 0.4.5 `--release`, rustc 1.100.1 (`opt-level = 3`, fat LTO, one codegen unit), Python 3.15.2. One thread
+unless the operation says `parallel`. Every number is the median of 15 runs (Python: of 2). The machine was
+not idle: its load average was 9.2 before and 8.0 after on 18 cores, and
+the programs took turns so that this falls on all of them. Expect 10% from one run to the next, more on
+the parallel rows.
 
-The commits named in this file are commits of <https://github.com/shrirajpawar4/clever-csv>, where
-the library was developed; they are not commits of this repository.
+    python3 bench/generate.py
+    python3 bench/run.py --reps 5 --rounds 3 --out results.json
 
-## Setup
+## The short of it
 
-| | |
-|---|---|
-| machine | Apple M4, 10 cores, 16 GB |
-| OS | macOS 26.6.2, arm64 |
-| CleverLang | 0.4.2, `clever build --release`; built through C (Apple clang 21.0.0) because LLVM `opt` is not installed |
-| Rust | rustc 1.90.0, `csv` 1.4.0, `cargo build --release` (default profile, no LTO) |
-| Python | CPython 3.13.3, standard `csv` module |
-| samples | 3 processes of 5 timed repetitions per cell, 15 in all; the implementations take turns |
-| load average (1, 5, 15 min) | 1.31, 4.15, 7.68 at the start, 1.72, 3.29, 6.80 at the end |
-
-The machine is a desktop machine in use (editor, browser and system services), not an isolated
-benchmark host. No other job of this project ran during the run. The 5 and 15 minute load
-averages still include this project's tests, which had ended a few minutes before.
+- Against Rust's `csv` 1.4.0: faster in all 72 cells, 1.13× to 67×, 3.9× in the geometric mean. The
+  closest are `read` and `reader` on `narrow`, where a field is one byte, and `quote_all` on `long`.
+- Against `simd-csv` 0.19.0: slower in 5 of its 28 cells (and 2.4× faster in the geometric mean).
+  4 are `read` (`small` 1.20×, `large` 1.01×, `wide` 1.21×, `narrow` 1.37× the time): its reader lends the record out
+  of its buffer, and CleverLang, which cannot return a borrow, copies each record into a `Record`. The other is
+  `parse` of very long fields (1.41×), where `parseWith` spends its time on copying the input;
+  `parseOwned` does not copy it and takes 0.84 ms.
+- Many cores help from about a megabyte on, and not for `long`: those fields are found by a loop that is
+  already limited by memory, and the parallel version takes longer than the one on one core.
 
 ## What is compared
 
-The input is read into memory first; reading it is not timed. Each operation's result is dropped
-inside the timed region. Before timing, each implementation prints the number of records, fields
-and field bytes it read and the length of its own serialization; on the valid files they agree.
+The libraries do not make the same thing, and `parse` flatters clever-csv for that reason: it writes four
+bytes a field and leaves the fields in the input, and what has doubled quotes is decoded when it is asked
+for. Rust's `parse` makes a `Vec` of `ByteRecord`, which copies every field and allocates per record. The rows
+`slices` and `fields` include getting at every field, so they are the fair comparison of a parse whose
+result is used; `read` and `reader` are the ones for streaming.
 
-| mode | clever-csv | Rust `csv` | Python `csv` |
-|---|---|---|---|
-| parse: whole file into owned values | `parseWith` into a `Table` (one byte buffer and two offset arrays) | `Vec<ByteRecord>` | `list(csv.reader(..))`, a `str` per field |
-| fields: a separate vector per field | - | `Vec<Vec<Vec<u8>>>` | - |
-| reader: one record at a time, a copy of every field | `Reader.next`, `Record.get` | `read_byte_record`, `to_vec` | - |
-| validate: check and count, keep nothing | `validate` | `read_byte_record` loop | - |
-| serialize: the parsed file back to bytes | `Table.serialize` | `write_byte_record` | `csv.writer.writerows`, then UTF-8 encoding |
+| operation | |
+|---|---|
+| `parse` | the input into a table. clever: `parseWith`, which copies the input. Rust: `Vec<ByteRecord>`. Python: lists of `str` |
+| `owned` | `parseOwned`, without that copy |
+| `parallel`, `owned_parallel` | `parseParallel`, `parseOwnedParallel` |
+| `slices` | parse, then the length of every field without a copy |
+| `fields` | parse, then a copy of every field (Rust: `Vec<Vec<Vec<u8>>>`) |
+| `read` | record by record into one `Record`, the length of every field |
+| `reader` | the same with a copy of every field |
+| `chunks` | `read` through a `ChunkReader` in pieces of 64 KiB, against `read` of csv |
+| `validate` | the checks alone. Rust has no such call: it reads into one `ByteRecord` |
+| `index`, `index_parallel` | `csvIndex`, `csvIndexParallel` into buffers that are there already, against `csv-core` |
+| `serialize` | the parsed table as it was written. clever copies runs of records that would come out unchanged |
+| `convert` | the parsed table with tabs and LF |
+| `quote_all` | the parsed table with every field quoted |
+| `rows` | rows held as nested buffers (Rust: `Vec<Vec<Vec<u8>>>`) |
 
-The representations differ, so "parse" is not the same work byte for byte. Python's parse
-includes decoding UTF-8, which its `csv` module requires; neither clever-csv (default options)
-nor the Rust byte records check UTF-8. Rust's `csv` has no strict mode.
+`(csv strings)` is `csv` with `StringRecord`s, which checks UTF-8; clever-csv does not in these rows
+(`requireUtf8` is off, as in `ByteRecord`). `small` is one file of a kilobyte read 5,000 times, so the time
+to set up a reader counts. clever-csv and csv must report the same records, fields, bytes and output lengths
+(the line `Read:` under each table) or the run stops.
 
-Files are generated by `bench/generate.py --seed 1`: `typical` rows of eight columns for
-`small` (about 1 KB, parsed 10,000 times per sample), `large` (50 MB) and `linear_NN` (NN MB);
-`wide` has 10,000 columns, `long` has fields of 64 KiB, `quoted` is all quoted fields with doubled
-quotes, commas and line ends inside, `unicode` is multi-byte text. `malformed_late` ends in an
-unclosed quote after 10 MB; `malformed_early` has a byte after a closing quote in the second
-record.
+The multi-core operations are a program of their own (`bench/parallel`). A CleverLang program that
+contains a `par for` gets the allocator for threads everywhere, and copying a field out takes about 10 ns
+in it instead of 5.
 
-"tie" below means that the ranges (fastest to slowest sample) overlap, so the medians are not
-told apart.
+## Workloads
 
-## Against Rust and Python, before and after
-
-Ratios are the other implementation's median divided by ours: above 1 clever-csv is faster,
-below 1 it is slower. Each cell reads before -> after.
-
-| workload | parse vs Rust | parse vs Python | reader vs Rust | validate vs Rust | serialize vs Rust | serialize vs Python |
-|---|---|---|---|---|---|---|
-| small | 6.97 -> 7.83 | 4.81 -> 5.39 | 5.13 -> 5.48 | 10.77 -> 12.38 | 0.44 -> 0.54 | 4.59 -> 5.62 |
-| large | 1.33 -> 1.37 | 6.37 -> 6.53 | 1.41 -> 1.41 | 0.94 tie -> 1.02 tie | 0.47 -> 0.53 | 3.59 -> 4.03 |
-| wide | 0.57 -> 0.56 | 4.40 -> 4.36 | 1.49 -> 1.48 | 0.77 -> 0.79 | 0.55 -> 0.61 | 3.77 -> 4.16 |
-| long | 0.77 -> 5.28 | 5.78 -> 39.63 | 0.75 -> 5.14 | 0.77 -> 10.26 | 0.29 -> 4.72 | 8.20 -> 133.76 |
-| quoted | 1.56 -> 1.53 | 5.57 -> 5.49 | 1.55 -> 1.52 | 1.53 -> 1.90 | 0.53 -> 0.64 | 4.33 -> 5.18 |
-| unicode | 1.08 tie -> 1.07 tie | 4.93 -> 4.91 | 1.20 -> 1.19 | 0.89 -> 1.04 tie | 0.49 -> 0.59 | 2.66 -> 3.20 |
-| malformed_late | 1.33 tie -> 1.34 | 5.04 -> 5.09 | - | - | - | - |
-
-Where clever-csv is still slower after the changes:
-
-- Serialization is slower than Rust `csv` on `small`, `large`, `wide`, `quoted` and `unicode`, by
-  about 1.6x to 1.9x. `long` is the exception.
-- Parsing `wide` (10,000 short fields a row) into a table is 1.8x slower than Rust, `validate` on
-  `wide` 1.3x slower. The changes did nothing for either.
-
-Caveats on the wins:
-
-- `small`: the Rust time is dominated by setting up a new reader for every 1 KB file (the same
-  holds for its `validate`), so the ratios say little about scanning speed.
-- `long` is the case the block search helps most: fields of 64 KiB without quotes.
-- `malformed_late` and `malformed_early`: the Rust crate accepts both kinds of damage in the
-  quoting and fails only because the damaged record has another number of fields.
-  `malformed_early` measures how fast a parser stops, not how fast it reads.
-
-The maximum is often well above the median; no sample was removed.
-
-## Before and after
-
-Median (fastest to slowest).
-
-| workload | mode | before | after | before / after |
-|---|---|---|---|---|
-| small | parse | 1.66 us (1.62 us to 1.72 us) | 1.48 us (1.45 us to 1.63 us) | 1.12 tie |
-| small | reader | 2.57 us (2.53 us to 2.60 us) | 2.41 us (2.36 us to 2.45 us) | 1.07 |
-| small | validate | 0.96 us (0.91 us to 1.02 us) | 0.83 us (0.80 us to 0.86 us) | 1.15 |
-| small | serialize | 2.02 us (1.96 us to 2.08 us) | 1.65 us (1.63 us to 2.07 us) | 1.23 tie |
-| large | parse | 80.8 ms (78.4 ms to 102 ms) | 78.8 ms (78.2 ms to 97.7 ms) | 1.02 tie |
-| large | reader | 136 ms (135 ms to 139 ms) | 137 ms (136 ms to 138 ms) | 1.00 tie |
-| large | validate | 57.6 ms (55.6 ms to 60.6 ms) | 53.2 ms (52.7 ms to 55.1 ms) | 1.08 |
-| large | serialize | 118 ms (116 ms to 125 ms) | 105 ms (104 ms to 110 ms) | 1.12 |
-| wide | parse | 26.3 ms (25.8 ms to 35.3 ms) | 26.6 ms (26.3 ms to 35.3 ms) | 0.99 tie |
-| wide | reader | 47.7 ms (47.1 ms to 50.2 ms) | 47.8 ms (47.5 ms to 48.4 ms) | 1.00 tie |
-| wide | validate | 17.7 ms (17.3 ms to 18.7 ms) | 17.4 ms (17.4 ms to 17.8 ms) | 1.02 tie |
-| wide | serialize | 39.1 ms (38.5 ms to 41.1 ms) | 35.4 ms (35.1 ms to 37.2 ms) | 1.10 |
-| long | parse | 10.9 ms (10.7 ms to 11.9 ms) | 1.59 ms (1.49 ms to 2.71 ms) | 6.85 |
-| long | reader | 10.9 ms (10.8 ms to 11.3 ms) | 1.6 ms (1.58 ms to 1.72 ms) | 6.81 |
-| long | validate | 10.3 ms (10.1 ms to 10.8 ms) | 0.774 ms (0.757 ms to 0.83 ms) | 13.25 |
-| long | serialize | 18.3 ms (17.8 ms to 19.6 ms) | 1.12 ms (1.1 ms to 2.24 ms) | 16.31 |
-| quoted | parse | 20.2 ms (19.7 ms to 23.6 ms) | 20.5 ms (20 ms to 23.5 ms) | 0.99 tie |
-| quoted | reader | 27.8 ms (27.5 ms to 28.4 ms) | 28.3 ms (28.1 ms to 28.7 ms) | 0.98 tie |
-| quoted | validate | 15.1 ms (14.8 ms to 15.4 ms) | 12.2 ms (12.1 ms to 12.4 ms) | 1.24 |
-| quoted | serialize | 37.2 ms (36.9 ms to 39.1 ms) | 31.1 ms (30.8 ms to 32.3 ms) | 1.20 |
-| unicode | parse | 28.4 ms (28 ms to 33.8 ms) | 28.5 ms (27.8 ms to 33.5 ms) | 1.00 tie |
-| unicode | reader | 47 ms (45.7 ms to 48.1 ms) | 47.2 ms (46.9 ms to 48.3 ms) | 1.00 tie |
-| unicode | validate | 21 ms (20.7 ms to 21.8 ms) | 18 ms (17.9 ms to 20.6 ms) | 1.17 |
-| unicode | serialize | 43 ms (42.8 ms to 45.4 ms) | 35.7 ms (35.1 ms to 37.6 ms) | 1.21 |
-| malformed_late | parse | 16.7 ms (16.1 ms to 46.1 ms) | 16.6 ms (15.8 ms to 20.4 ms) | 1.01 tie |
-| malformed_late | validate | 12 ms (11.7 ms to 13.8 ms) | 11.1 ms (10.7 ms to 11.7 ms) | 1.08 tie |
-
-## Where the time goes
-
-Sampled with macOS `sample` before the changes:
-
-- Parsing and validating: the loop of `scanRecord`, which stepped through the bytes of a field one
-  at a time. On `long` that was nearly all the time. The search for the end of a run now compares
-  64 bytes at a time.
-- Serializing: looking for bytes that need quotes, twice for each field (once to measure, once to
-  write). `Table.serialize` now decides once, keeping one bit per field, and fields of 64 bytes or
-  more are searched in blocks.
-- `wide`: the parse loop itself and, about a fifth of the samples, `memmove` (copying each field
-  and growing the two buffers). Parsing takes about 9 ms longer than validating, which is the cost
-  of storing 2.9 million fields. Two attempts did not pay: copying short runs byte by byte was
-  slower, and reserving the buffers in advance helped (about 8% on `wide`) but would have made a
-  failing parse allocate in proportion to the input, so it was not kept.
-- The writer's quote counting (`bodySize`) is still a byte loop, because its postcondition is
-  proven and a block version would not keep the proof. Leaving it out altogether, as an
-  experiment, saved about 10% on `quoted` serialization; that is the most to be had there.
-
-## Linearity
-
-clever-csv after the changes, median milliseconds per megabyte of input:
-
-| size (MB) | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
-|---|---|---|---|---|---|---|---|
-| parse | 1.62 | 1.62 | 1.56 | 1.57 | 1.58 | 1.60 | 1.57 |
-| validate | 1.12 | 1.09 | 1.08 | 1.07 | 1.07 | 1.07 | 1.06 |
-
-Time grows in proportion to the input from 1 to 64 MB.
-
-## Reproducing
-
-    python3 bench/generate.py --seed 1
-    python3 bench/run.py --reps 5 --rounds 3 --out results.json
-    python3 bench/run.py --report --out results.json
-
-Run nothing else meanwhile. `run.py` builds the CleverLang and Rust programs itself. For the
-"before" rows, build `bench/bench` in a checkout of 39473f2 and pass `--before PATH`.
-
-## All numbers
-
+- `small`: 1 KB of the rows of `large`.
+- `large`: 50 MB, eight columns, some quoted fields. Everyday data.
+- `wide`: 20 MB, records of 10,000 columns.
+- `long`: 20 MB, fields of about 64 KiB.
+- `quoted`: 20 MB, every field with commas, line ends or doubled quotes.
+- `unicode`: 20 MB, mostly not ASCII.
+- `narrow`: 20 MB, four columns of one digit.
+- `malformed_late`: 10 MB with an error at the end; the time until it is reported.
 
 ### small
 
-1028 bytes, 10000 operation(s) per sample.
+1,028 bytes. Median µs, and GB/s of input for clever-csv.
 
-- check, clever: `ok 17 136 861 1028`
-- check, rust: `ok 17 136 861 1028`
-- check, python: `ok 17 136 861 1028`
-- check, before: `ok 17 136 861 1028`
+| operation | clever-csv | GB/s | csv 1.4.0 | simd-csv | Python | against csv |
+|---|---:|---:|---:|---:|---:|---:|
+| parse | 0.28 | 3.7 | 9.77 | 1.03 | 8.25 | 35.0× |
+| slices | 0.63 | 1.6 | 10.32 |  |  | 16.5× |
+| fields | 1.37 | 0.7 | 12.43 |  |  | 9.1× |
+| read | 0.82 | 1.3 | 9.81 | 0.68 |  | 12.0× |
+| reader | 1.63 | 0.6 | 11.03 |  |  | 6.8× |
+| validate | 0.14 | 7.4 | 9.28 |  |  | 67.2× |
+| serialize | 0.13 | 7.7 | 0.78 | 0.67 | 8.97 | 5.8× |
+| convert | 0.35 | 3.0 | 0.80 | 0.68 |  | 2.3× |
+| quote_all | 0.47 | 2.2 | 0.87 |  |  | 1.8× |
+| rows | 0.40 | 2.6 | 1.03 |  |  | 2.6× |
+| owned | 0.26 | 4.0 |  |  |  | 37.6× |
+| parallel | 0.29 | 3.5 |  |  |  | 33.4× |
+| owned_parallel | 0.26 | 3.9 |  |  |  | 37.2× |
+| chunks | 0.83 | 1.2 |  |  |  | 11.8× |
+| index | 0.20 | 5.2 |  |  |  | 45.4× |
+| index_parallel | 0.36 | 2.9 |  |  |  | 25.0× |
+| (csv strings) | | | 10.27 | | | |
+| (csv-core) | | | 8.97 | | | |
 
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 0.00148 | 0.00145 | 0.00163 | 694 |
-| rust | parse | 0.01160 | 0.01144 | 0.01181 | 89 |
-| python | parse | 0.00799 | 0.00759 | 0.00823 | 129 |
-| rust | fields | 0.01498 | 0.01483 | 0.01570 | 69 |
-| clever | reader | 0.00241 | 0.00236 | 0.00245 | 427 |
-| rust | reader | 0.01318 | 0.01308 | 0.01387 | 78 |
-| clever | validate | 0.00083 | 0.00080 | 0.00086 | 1234 |
-| rust | validate | 0.01031 | 0.01024 | 0.01041 | 100 |
-| clever | serialize | 0.00165 | 0.00163 | 0.00207 | 624 |
-| rust | serialize | 0.00088 | 0.00085 | 0.00090 | 1166 |
-| python | serialize | 0.00927 | 0.00920 | 0.00939 | 111 |
-| before | parse | 0.00166 | 0.00162 | 0.00172 | 618 |
-| before | reader | 0.00257 | 0.00253 | 0.00260 | 400 |
-| before | validate | 0.00096 | 0.00091 | 0.00102 | 1075 |
-| before | serialize | 0.00202 | 0.00196 | 0.00208 | 508 |
+Read: `ok 17 136 861 1028 997 1286`
 
 ### large
 
-50000046 bytes, 1 operation(s) per sample.
+50,000,046 bytes. Median ms, and GB/s of input for clever-csv.
 
-- check, clever: `ok 767608 6140864 42323972 50000046`
-- check, rust: `ok 767608 6140864 42323972 50000046`
-- check, python: `ok 767608 6140864 42323972 50000046`
-- check, before: `ok 767608 6140864 42323972 50000046`
+| operation | clever-csv | GB/s | csv 1.4.0 | simd-csv | Python | against csv |
+|---|---:|---:|---:|---:|---:|---:|
+| parse | 13.15 | 3.8 | 88.44 | 56.57 | 472.49 | 6.7× |
+| slices | 29.96 | 1.7 | 90.85 |  |  | 3.0× |
+| fields | 59.71 | 0.8 | 177.53 |  |  | 3.0× |
+| read | 27.96 | 1.8 | 52.38 | 27.71 |  | 1.9× |
+| reader | 62.22 | 0.8 | 116.19 |  |  | 1.9× |
+| validate | 5.56 | 9.0 | 49.87 |  |  | 9.0× |
+| serialize | 12.85 | 3.9 | 50.86 | 49.86 | 419.03 | 4.0× |
+| convert | 22.16 | 2.3 | 49.06 | 47.23 |  | 2.2× |
+| quote_all | 24.09 | 2.1 | 54.75 |  |  | 2.3× |
+| rows | 24.02 | 2.1 | 59.25 |  |  | 2.5× |
+| owned | 9.31 | 5.4 |  |  |  | 9.5× |
+| parallel | 6.06 | 8.3 |  |  |  | 14.6× |
+| owned_parallel | 2.54 | 19.7 |  |  |  | 34.8× |
+| chunks | 27.72 | 1.8 |  |  |  | 1.9× |
+| index | 8.14 | 6.1 |  |  |  | 5.7× |
+| index_parallel | 1.43 | 34.9 |  |  |  | 32.2× |
+| (csv strings) | | | 91.47 | | | |
+| (csv-core) | | | 46.11 | | | |
 
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 78.80 | 78.24 | 97.70 | 635 |
-| rust | parse | 107.65 | 102.77 | 120.71 | 464 |
-| python | parse | 514.31 | 491.10 | 536.74 | 97 |
-| rust | fields | 275.08 | 260.94 | 304.30 | 182 |
-| clever | reader | 136.55 | 135.60 | 137.58 | 366 |
-| rust | reader | 192.02 | 189.54 | 202.50 | 260 |
-| clever | validate | 53.17 | 52.67 | 55.11 | 940 |
-| rust | validate | 54.28 | 52.49 | 55.68 | 921 |
-| clever | serialize | 105.23 | 104.03 | 110.16 | 475 |
-| rust | serialize | 55.43 | 54.71 | 59.01 | 902 |
-| python | serialize | 424.49 | 418.04 | 440.78 | 118 |
-| before | parse | 80.75 | 78.43 | 102.03 | 619 |
-| before | reader | 136.41 | 135.31 | 139.42 | 367 |
-| before | validate | 57.58 | 55.59 | 60.58 | 868 |
-| before | serialize | 118.15 | 116.43 | 125.11 | 423 |
+Read: `ok 767608 6140864 42323972 50000046 48464836 61514172`
 
 ### wide
 
-20046828 bytes, 1 operation(s) per sample.
+20,046,828 bytes. Median ms, and GB/s of input for clever-csv.
 
-- check, clever: `ok 291 2910000 17136537 20046828`
-- check, rust: `ok 291 2910000 17136537 20046828`
-- check, python: `ok 291 2910000 17136537 20046828`
-- check, before: `ok 291 2910000 17136537 20046828`
+| operation | clever-csv | GB/s | csv 1.4.0 | simd-csv | Python | against csv |
+|---|---:|---:|---:|---:|---:|---:|
+| parse | 4.15 | 4.8 | 13.42 | 5.44 | 121.58 | 3.2× |
+| slices | 9.67 | 2.1 | 15.04 |  |  | 1.6× |
+| fields | 22.69 | 0.9 | 48.35 |  |  | 2.1× |
+| read | 8.28 | 2.4 | 13.40 | 6.87 |  | 1.6× |
+| reader | 22.42 | 0.9 | 37.38 |  |  | 1.7× |
+| validate | 1.83 | 10.9 | 12.60 |  |  | 6.9× |
+| serialize | 1.78 | 11.2 | 20.15 | 15.11 | 143.16 | 11.3× |
+| convert | 3.26 | 6.2 | 20.52 | 15.06 |  | 6.3× |
+| quote_all | 6.44 | 3.1 | 25.24 |  |  | 3.9× |
+| rows | 7.61 | 2.6 | 19.52 |  |  | 2.6× |
+| owned | 2.79 | 7.2 |  |  |  | 4.8× |
+| parallel | 2.09 | 9.6 |  |  |  | 6.4× |
+| owned_parallel | 0.74 | 27.2 |  |  |  | 18.2× |
+| chunks | 10.41 | 1.9 |  |  |  | 1.3× |
+| index | 2.64 | 7.6 |  |  |  | 3.8× |
+| index_parallel | 0.56 | 36.1 |  |  |  | 18.1× |
+| (csv strings) | | | 13.69 | | | |
+| (csv-core) | | | 10.06 | | | |
 
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 26.62 | 26.32 | 35.25 | 753 |
-| rust | parse | 14.92 | 14.53 | 17.51 | 1344 |
-| python | parse | 115.99 | 113.61 | 121.07 | 173 |
-| rust | fields | 73.80 | 71.23 | 82.06 | 272 |
-| clever | reader | 47.84 | 47.52 | 48.43 | 419 |
-| rust | reader | 70.84 | 69.33 | 83.95 | 283 |
-| clever | validate | 17.44 | 17.42 | 17.75 | 1150 |
-| rust | validate | 13.71 | 13.64 | 14.02 | 1462 |
-| clever | serialize | 35.36 | 35.15 | 37.24 | 567 |
-| rust | serialize | 21.68 | 21.56 | 22.39 | 925 |
-| python | serialize | 147.27 | 146.08 | 152.11 | 136 |
-| before | parse | 26.34 | 25.77 | 35.30 | 761 |
-| before | reader | 47.65 | 47.13 | 50.24 | 421 |
-| before | validate | 17.74 | 17.27 | 18.71 | 1130 |
-| before | serialize | 39.07 | 38.50 | 41.13 | 513 |
+Read: `ok 291 2910000 17136537 20046828 20046537 25866828`
 
 ### long
 
-20217062 bytes, 1 operation(s) per sample.
+20,217,062 bytes. Median ms, and GB/s of input for clever-csv.
 
-- check, clever: `ok 88 352 20216622 20217062`
-- check, rust: `ok 88 352 20216622 20217062`
-- check, python: `ok 88 352 20216622 20217062`
-- check, before: `ok 88 352 20216622 20217062`
+| operation | clever-csv | GB/s | csv 1.4.0 | simd-csv | Python | against csv |
+|---|---:|---:|---:|---:|---:|---:|
+| parse | 2.16 | 9.4 | 7.87 | 1.53 | 73.33 | 3.6× |
+| slices | 0.85 | 23.9 | 7.88 |  |  | 9.3× |
+| fields | 1.38 | 14.7 | 8.82 |  |  | 6.4× |
+| read | 1.12 | 18.1 | 7.45 | 1.12 |  | 6.7× |
+| reader | 1.65 | 12.3 | 7.87 |  |  | 4.8× |
+| validate | 0.82 | 24.7 | 7.55 |  |  | 9.2× |
+| serialize | 1.89 | 10.7 | 5.00 | 4.59 | 138.24 | 2.6× |
+| convert | 2.32 | 8.7 | 5.05 | 4.53 |  | 2.2× |
+| quote_all | 1.85 | 11.0 | 2.52 |  |  | 1.4× |
+| rows | 1.56 | 13.0 | 5.15 |  |  | 3.3× |
+| owned | 0.84 | 24.0 |  |  |  | 9.3× |
+| parallel | 3.66 | 5.5 |  |  |  | 2.1× |
+| owned_parallel | 2.25 | 9.0 |  |  |  | 3.5× |
+| chunks | 2.09 | 9.7 |  |  |  | 3.6× |
+| index | 0.83 | 24.4 |  |  |  | 6.0× |
+| index_parallel | 2.27 | 8.9 |  |  |  | 2.2× |
+| (csv strings) | | | 8.26 | | | |
+| (csv-core) | | | 4.95 | | | |
 
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 1.59 | 1.49 | 2.71 | 12731 |
-| rust | parse | 8.39 | 8.22 | 10.34 | 2410 |
-| python | parse | 62.93 | 62.67 | 64.60 | 321 |
-| rust | fields | 8.64 | 8.58 | 9.95 | 2340 |
-| clever | reader | 1.60 | 1.58 | 1.72 | 12628 |
-| rust | reader | 8.23 | 8.20 | 8.43 | 2458 |
-| clever | validate | 0.77 | 0.76 | 0.83 | 26120 |
-| rust | validate | 7.94 | 7.92 | 8.49 | 2546 |
-| clever | serialize | 1.12 | 1.10 | 2.24 | 18019 |
-| rust | serialize | 5.29 | 5.25 | 5.54 | 3820 |
-| python | serialize | 150.08 | 149.17 | 153.37 | 135 |
-| before | parse | 10.88 | 10.74 | 11.91 | 1858 |
-| before | reader | 10.90 | 10.85 | 11.33 | 1855 |
-| before | validate | 10.26 | 10.09 | 10.82 | 1971 |
-| before | serialize | 18.30 | 17.81 | 19.55 | 1105 |
+Read: `ok 88 352 20216622 20217062 20216974 20217766`
 
 ### quoted
 
-20000172 bytes, 1 operation(s) per sample.
+20,000,172 bytes. Median ms, and GB/s of input for clever-csv.
 
-- check, clever: `ok 111941 671646 17523149 19572790`
-- check, rust: `ok 111941 671646 17523149 19572790`
-- check, python: `ok 111941 671646 17523149 19572790`
-- check, before: `ok 111941 671646 17523149 19572790`
+| operation | clever-csv | GB/s | csv 1.4.0 | simd-csv | Python | against csv |
+|---|---:|---:|---:|---:|---:|---:|
+| parse | 5.82 | 3.4 | 28.37 | 21.01 | 115.47 | 4.9× |
+| slices | 13.70 | 1.5 | 28.46 |  |  | 2.1× |
+| fields | 16.14 | 1.2 | 42.01 |  |  | 2.6× |
+| read | 14.41 | 1.4 | 21.80 | 25.05 |  | 1.5× |
+| reader | 16.42 | 1.2 | 32.06 |  |  | 2.0× |
+| validate | 2.20 | 9.1 | 21.65 |  |  | 9.9× |
+| serialize | 7.96 | 2.5 | 18.95 | 18.77 | 149.35 | 2.4× |
+| convert | 7.03 | 2.8 | 17.97 | 17.52 |  | 2.6× |
+| quote_all | 3.63 | 5.5 | 15.36 |  |  | 4.2× |
+| rows | 11.96 | 1.7 | 19.70 |  |  | 1.6× |
+| owned | 4.45 | 4.5 |  |  |  | 6.4× |
+| parallel | 2.32 | 8.6 |  |  |  | 12.2× |
+| owned_parallel | 0.92 | 21.7 |  |  |  | 30.7× |
+| chunks | 14.61 | 1.4 |  |  |  | 1.5× |
+| index | 4.53 | 4.4 |  |  |  | 4.4× |
+| index_parallel | 0.92 | 21.7 |  |  |  | 21.5× |
+| (csv strings) | | | 28.99 | | | |
+| (csv-core) | | | 19.86 | | | |
 
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 20.53 | 19.95 | 23.46 | 974 |
-| rust | parse | 31.49 | 30.05 | 33.32 | 635 |
-| python | parse | 112.65 | 110.77 | 120.89 | 178 |
-| rust | fields | 55.30 | 53.68 | 58.42 | 362 |
-| clever | reader | 28.30 | 28.09 | 28.71 | 707 |
-| rust | reader | 43.04 | 42.77 | 44.24 | 465 |
-| clever | validate | 12.18 | 12.10 | 12.43 | 1642 |
-| rust | validate | 23.11 | 22.96 | 23.85 | 866 |
-| clever | serialize | 31.11 | 30.76 | 32.32 | 643 |
-| rust | serialize | 19.91 | 19.82 | 20.74 | 1005 |
-| python | serialize | 161.15 | 159.76 | 162.37 | 124 |
-| before | parse | 20.23 | 19.69 | 23.61 | 989 |
-| before | reader | 27.85 | 27.54 | 28.38 | 718 |
-| before | validate | 15.11 | 14.80 | 15.37 | 1324 |
-| before | serialize | 37.24 | 36.92 | 39.15 | 537 |
+Read: `ok 111941 671646 17523149 19572790 19307113 20000172`
 
 ### unicode
 
-20000001 bytes, 1 operation(s) per sample.
+20,000,001 bytes. Median ms, and GB/s of input for clever-csv.
 
-- check, clever: `ok 159710 1277680 18562611 20000001`
-- check, rust: `ok 159710 1277680 18562611 20000001`
-- check, python: `ok 159710 1277680 18562611 20000001`
-- check, before: `ok 159710 1277680 18562611 20000001`
+| operation | clever-csv | GB/s | csv 1.4.0 | simd-csv | Python | against csv |
+|---|---:|---:|---:|---:|---:|---:|
+| parse | 4.94 | 4.1 | 25.81 | 15.48 | 144.83 | 5.2× |
+| slices | 6.67 | 3.0 | 26.97 |  |  | 4.0× |
+| fields | 19.80 | 1.0 | 54.68 |  |  | 2.8× |
+| read | 7.85 | 2.5 | 17.57 | 9.05 |  | 2.2× |
+| reader | 20.04 | 1.0 | 38.14 |  |  | 1.9× |
+| validate | 2.60 | 7.7 | 16.97 |  |  | 6.5× |
+| serialize | 2.20 | 9.1 | 19.54 | 19.72 | 120.76 | 8.9× |
+| convert | 3.87 | 5.2 | 19.84 | 19.66 |  | 5.1× |
+| quote_all | 4.98 | 4.0 | 20.96 |  |  | 4.2× |
+| rows | 11.06 | 1.8 | 22.14 |  |  | 2.0× |
+| owned | 3.41 | 5.9 |  |  |  | 7.6× |
+| parallel | 2.14 | 9.4 |  |  |  | 12.1× |
+| owned_parallel | 0.73 | 27.5 |  |  |  | 35.5× |
+| chunks | 7.97 | 2.5 |  |  |  | 2.2× |
+| index | 3.33 | 6.0 |  |  |  | 4.8× |
+| index_parallel | 0.67 | 29.7 |  |  |  | 23.7× |
+| (csv strings) | | | 56.47 | | | |
+| (csv-core) | | | 15.95 | | | |
 
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 28.50 | 27.80 | 33.51 | 702 |
-| rust | parse | 30.56 | 29.55 | 33.68 | 654 |
-| python | parse | 139.91 | 134.56 | 149.96 | 143 |
-| rust | fields | 76.65 | 75.65 | 81.28 | 261 |
-| clever | reader | 47.19 | 46.94 | 48.29 | 424 |
-| rust | reader | 56.23 | 55.11 | 59.83 | 356 |
-| clever | validate | 18.03 | 17.94 | 20.60 | 1109 |
-| rust | validate | 18.71 | 18.69 | 19.46 | 1069 |
-| clever | serialize | 35.67 | 35.06 | 37.60 | 561 |
-| rust | serialize | 21.18 | 21.06 | 21.75 | 944 |
-| python | serialize | 114.17 | 113.28 | 118.38 | 175 |
-| before | parse | 28.37 | 27.96 | 33.79 | 705 |
-| before | reader | 47.03 | 45.74 | 48.12 | 425 |
-| before | validate | 21.03 | 20.73 | 21.81 | 951 |
-| before | serialize | 42.98 | 42.77 | 45.38 | 465 |
+Read: `ok 159710 1277680 18562611 20000001 19840291 22555361`
+
+### narrow
+
+20,000,007 bytes. Median ms, and GB/s of input for clever-csv.
+
+| operation | clever-csv | GB/s | csv 1.4.0 | simd-csv | Python | against csv |
+|---|---:|---:|---:|---:|---:|---:|
+| parse | 9.77 | 2.0 | 121.59 | 83.32 | 379.76 | 12.5× |
+| slices | 29.76 | 0.7 | 124.37 |  |  | 4.2× |
+| fields | 73.56 | 0.3 | 227.45 |  |  | 3.1× |
+| read | 31.64 | 0.6 | 35.76 | 23.07 |  | 1.1× |
+| reader | 79.01 | 0.3 | 99.48 |  |  | 1.3× |
+| validate | 3.09 | 6.5 | 30.39 |  |  | 9.8× |
+| serialize | 7.21 | 2.8 | 29.38 | 26.42 | 201.48 | 4.1× |
+| convert | 11.82 | 1.7 | 27.84 | 25.77 |  | 2.4× |
+| quote_all | 27.60 | 0.7 | 42.16 |  |  | 1.5× |
+| rows | 27.40 | 0.7 | 43.71 |  |  | 1.6× |
+| owned | 8.28 | 2.4 |  |  |  | 14.7× |
+| parallel | 4.08 | 4.9 |  |  |  | 29.8× |
+| owned_parallel | 2.84 | 7.0 |  |  |  | 42.8× |
+| chunks | 30.82 | 0.6 |  |  |  | 1.2× |
+| index | 6.70 | 3.0 |  |  |  | 3.5× |
+| index_parallel | 0.93 | 21.4 |  |  |  | 25.3× |
+| (csv strings) | | | 125.63 | | | |
+| (csv-core) | | | 23.59 | | | |
+
+Read: `ok 2222223 8888892 8888892 20000007 17777784 37777791`
 
 ### malformed_late
 
-10000050 bytes, 1 operation(s) per sample.
+10,000,050 bytes. Median ms, and GB/s of input for clever-csv.
 
-- check, clever: `error 10000037`
-- check, rust: `error 10000036 (CSV error: record 154883 (line: 154883, byte: 10000036): found record with 1 fields, but the previous record has 8 fields)`
-- check, python: `error`
-- check, before: `error 10000037`
+| operation | clever-csv | GB/s | csv 1.4.0 | against csv |
+|---|---:|---:|---:|---:|
+| parse | 1.93 | 5.2 | 17.17 | 8.9× |
+| validate | 1.07 | 9.3 | 9.81 | 9.1× |
 
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 16.56 | 15.84 | 20.35 | 604 |
-| rust | parse | 22.26 | 20.80 | 24.78 | 449 |
-| python | parse | 84.34 | 80.48 | 101.98 | 119 |
-| clever | validate | 11.13 | 10.67 | 11.68 | 898 |
-| before | parse | 16.72 | 16.12 | 46.07 | 598 |
-| before | validate | 11.97 | 11.65 | 13.76 | 835 |
+Read: `error 10000037`
 
-### malformed_early
+## In proportion to the size
 
-10000043 bytes, 1000 operation(s) per sample.
+The rows of `large`, in ms.
 
-- check, clever: `error 68`
-- check, rust: `error 64 (CSV error: record 1 (line: 1, byte: 64): found record with 1 fields, but the previous record has 8 fields)`
-- check, python: `error`
-- check, before: `error 68`
+| size | parse | validate |
+|---|---:|---:|
+| 1 MB | 0.19 | 0.10 |
+| 2 MB | 0.39 | 0.21 |
+| 4 MB | 0.77 | 0.42 |
+| 8 MB | 1.69 | 0.86 |
+| 16 MB | 3.39 | 1.74 |
+| 32 MB | 7.87 | 3.51 |
+| 64 MB | 16.03 | 7.02 |
 
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 0.00012 | 0.00011 | 0.00052 | - |
-| rust | parse | 0.00997 | 0.00975 | 0.01118 | - |
-| python | parse | 0.00554 | 0.00550 | 0.00568 | - |
-| clever | validate | 0.00006 | 0.00006 | 0.00008 | - |
-| before | parse | 0.00011 | 0.00011 | 0.00026 | - |
-| before | validate | 0.00006 | 0.00006 | 0.00007 | - |
+## Against the first version of this package
 
-### linear_01
+Pull request #19 as it was opened, built with the same compiler and run on the same day: before → now, in ms
+(median of 9).
 
-1000052 bytes, 1 operation(s) per sample.
+| workload | parse | reader | validate | serialize |
+|---|---:|---:|---:|---:|
+| small (µs) | 1.01 → 0.28 | 1.74 → 1.63 | 0.66 → 0.14 | 1.41 → 0.13 |
+| large | 68.66 → 13.15 | 90.38 → 62.22 | 43.09 → 5.56 | 74.23 → 12.85 |
+| wide | 24.31 → 4.15 | 33.94 → 22.42 | 13.08 → 1.83 | 36.76 → 1.78 |
+| long | 2.28 → 2.16 | 1.45 → 1.65 | 0.69 → 0.82 | 2.04 → 1.89 |
+| quoted | 14.00 → 5.82 | 15.80 → 16.42 | 9.38 → 2.20 | 25.87 → 7.96 |
+| unicode | 21.95 → 4.94 | 30.60 → 20.04 | 15.31 → 2.60 | 25.38 → 2.20 |
+| narrow | 49.41 → 9.77 | 84.19 → 79.01 | 28.41 → 3.09 | 87.17 → 7.21 |
 
-- check, clever: `ok 15746 125968 842814 1000052`
-- check, rust: `ok 15746 125968 842814 1000052`
-- check, python: `ok 15746 125968 842814 1000052`
-- check, before: `ok 15746 125968 842814 1000052`
+What changed: its scanner looked at the first 16 bytes of a field one at a time, so that most fields never
+reached the vector loop; it copied every field into a second buffer; and it wrote fields byte by byte after
+a pass for the size. The current engine finds the ends of all fields 64 bytes at a time and copies none.
 
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 1.62 | 1.56 | 1.80 | 617 |
-| rust | parse | 2.22 | 2.19 | 2.49 | 451 |
-| python | parse | 7.68 | 7.28 | 9.24 | 130 |
-| clever | validate | 1.12 | 1.09 | 1.15 | 895 |
-| before | parse | 1.67 | 1.59 | 1.93 | 598 |
-| before | validate | 1.23 | 1.18 | 1.24 | 815 |
-
-### linear_02
-
-2000045 bytes, 1 operation(s) per sample.
-
-- check, clever: `ok 31306 250448 1687325 2000045`
-- check, rust: `ok 31306 250448 1687325 2000045`
-- check, python: `ok 31306 250448 1687325 2000045`
-- check, before: `ok 31306 250448 1687325 2000045`
-
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 3.25 | 3.11 | 3.53 | 616 |
-| rust | parse | 4.33 | 4.19 | 4.88 | 462 |
-| python | parse | 15.78 | 15.09 | 16.83 | 127 |
-| clever | validate | 2.18 | 2.15 | 2.34 | 917 |
-| before | parse | 3.20 | 3.12 | 3.48 | 625 |
-| before | validate | 2.37 | 2.32 | 2.60 | 843 |
-
-### linear_04
-
-4000047 bytes, 1 operation(s) per sample.
-
-- check, clever: `ok 62403 499224 3376224 4000047`
-- check, rust: `ok 62403 499224 3376224 4000047`
-- check, python: `ok 62403 499224 3376224 4000047`
-- check, before: `ok 62403 499224 3376224 4000047`
-
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 6.23 | 6.08 | 7.01 | 642 |
-| rust | parse | 8.63 | 8.39 | 9.90 | 463 |
-| python | parse | 32.76 | 32.00 | 34.36 | 122 |
-| clever | validate | 4.33 | 4.28 | 4.46 | 923 |
-| before | parse | 6.34 | 6.27 | 7.09 | 631 |
-| before | validate | 4.65 | 4.62 | 4.77 | 859 |
-
-### linear_08
-
-8000035 bytes, 1 operation(s) per sample.
-
-- check, clever: `ok 124228 993824 6757835 8000035`
-- check, rust: `ok 124228 993824 6757835 8000035`
-- check, python: `ok 124228 993824 6757835 8000035`
-- check, before: `ok 124228 993824 6757835 8000035`
-
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 12.54 | 12.43 | 14.62 | 638 |
-| rust | parse | 16.90 | 16.63 | 19.23 | 473 |
-| python | parse | 66.28 | 64.51 | 69.44 | 121 |
-| clever | validate | 8.58 | 8.50 | 8.92 | 933 |
-| before | parse | 12.76 | 12.25 | 14.56 | 627 |
-| before | validate | 9.28 | 9.05 | 9.37 | 862 |
-
-### linear_16
-
-16000024 bytes, 1 operation(s) per sample.
-
-- check, clever: `ok 246795 1974360 13532239 16000024`
-- check, rust: `ok 246795 1974360 13532239 16000024`
-- check, python: `ok 246795 1974360 13532239 16000024`
-- check, before: `ok 246795 1974360 13532239 16000024`
-
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 25.34 | 24.77 | 30.76 | 631 |
-| rust | parse | 34.22 | 33.09 | 39.08 | 468 |
-| python | parse | 134.96 | 131.32 | 139.31 | 119 |
-| clever | validate | 17.12 | 17.02 | 17.48 | 934 |
-| before | parse | 25.75 | 25.07 | 29.41 | 621 |
-| before | validate | 19.15 | 18.09 | 20.01 | 835 |
-
-### linear_32
-
-32000010 bytes, 1 operation(s) per sample.
-
-- check, clever: `ok 491921 3935368 27081253 32000010`
-- check, rust: `ok 491921 3935368 27081253 32000010`
-- check, python: `ok 491921 3935368 27081253 32000010`
-- check, before: `ok 491921 3935368 27081253 32000010`
-
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 51.34 | 49.37 | 58.39 | 623 |
-| rust | parse | 68.69 | 66.61 | 78.45 | 466 |
-| python | parse | 307.97 | 288.83 | 328.95 | 104 |
-| clever | validate | 34.11 | 33.85 | 35.48 | 938 |
-| before | parse | 51.94 | 49.32 | 59.47 | 616 |
-| before | validate | 36.66 | 35.59 | 37.88 | 873 |
-
-### linear_64
-
-64000002 bytes, 1 operation(s) per sample.
-
-- check, clever: `ok 982049 7856392 54179793 64000002`
-- check, rust: `ok 982049 7856392 54179793 64000002`
-- check, python: `ok 982049 7856392 54179793 64000002`
-- check, before: `ok 982049 7856392 54179793 64000002`
-
-| implementation | mode | median ms/op | min | max | MB/s at median |
-|---|---|---|---|---|---|
-| clever | parse | 100.45 | 97.45 | 117.57 | 637 |
-| rust | parse | 139.93 | 133.35 | 157.28 | 457 |
-| python | parse | 725.93 | 687.36 | 770.00 | 88 |
-| clever | validate | 67.97 | 67.28 | 69.18 | 942 |
-| before | parse | 103.68 | 100.14 | 118.87 | 617 |
-| before | validate | 75.08 | 72.39 | 76.33 | 852 |
+Three cells are a little slower than they were: `reader` and `validate` on `long`, and `reader` on `quoted`.
+A field is now decoded when it is read, not when its record is, and `reader` reads every one; the loop over
+`long` fields looks for four bytes and for non-ASCII at once.

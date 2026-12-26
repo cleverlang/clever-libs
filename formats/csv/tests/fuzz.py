@@ -87,6 +87,8 @@ def large(rng):
         b"\n" * n,
         b"a,b\r\n" * (n // 5),
         b'"""\n"\n' * (n // 6),
+        b"a," + b"x" * rng.randrange(2000) + rng.choice([b"\xff", "é".encode(), b'""']) + b"y" * 700
+        + b"\nb,c\n",
     ])
 
 
@@ -98,7 +100,7 @@ def options(rng):
 
 
 def expected(line):
-    """What an A case must print: parse, validate, Reader, round trip."""
+    """What an A case must print: parse, validate, Reader, round trip, ChunkReader, views."""
     parsed = m.parse_line(line)
     words = line.split(" ")
     valid = m.parse_line("V " + " ".join(words[1:]))
@@ -112,7 +114,7 @@ def expected(line):
             if len(row) != width:  # Table.serialize refuses a table of uneven widths
                 again = f"E InconsistentWidth 0 {r} {min(len(row), width)}"
                 break
-    return "|".join([parsed, valid, parsed, again])
+    return "|".join([parsed, valid, parsed, again, "SAME", "SAME"])
 
 
 def parser_round(driver, rng, pool):
@@ -176,8 +178,10 @@ def main():
             return 1
         for line, w, g in zip(lines, want, got):
             if w != g:
-                print(f"FAIL round {rounds}\n  case: {line[:2000]}\n  want {w[:2000]}\n"
-                      f"  got  {g[:2000]}")
+                at = next((i for i, (a, b) in enumerate(zip(w, g)) if a != b), len(min(w, g, key=len)))
+                a, b = max(0, at - 100), at + 300
+                print(f"FAIL round {rounds}\n  case: {line[:2000]}\n  they differ at {at}\n"
+                      f"  want {w[a:b]}\n  got  {g[a:b]}")
                 return 1
         if writer:
             written += len(lines)

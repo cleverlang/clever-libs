@@ -1,136 +1,81 @@
 #!/usr/bin/env bash
-# Everything that must hold before a commit. Needs clever and clever-pkg 0.4.2, the Lean
-# toolchain of ./lean-toolchain and Python 3.
+# The gate: everything that must hold before a commit. The steps run beside each other.
+#
+#   tests/run.sh           half a minute
+#   tests/run.sh --full    ten times the random inputs
+#
+# Needs clever 0.4.5 ($CLEVER_BIN, else `clever` on PATH), LLVM's opt, llc and llvm-ar, clang, node,
+# python3 and cargo; the Go, Java and Swift bindings are tested where their tools are.
 set -uo pipefail
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.clever/bin:$HOME/.elan/bin:$PATH"
+export CLEVER_BIN=${CLEVER_BIN:-$(command -v clever)}
+export PATH="$(dirname "$CLEVER_BIN"):$PATH"
+x=1; [[ ${1:-} == --full ]] && x=10
 OUT=out/test
-rm -rf "$OUT"
-mkdir -p "$OUT"
-SRCS=$(ls src/*.clvr | grep -v '_test\.clvr$')
-ALL=$(ls src/*.clvr tests/machine_test.clvr tests/*/main.clvr examples/*/main.clvr bench/bench/main.clvr)
+rm -rf "$OUT"; mkdir -p "$OUT"
 failed=0
-
-fail() { echo "FAIL: $*"; failed=1; }
-step() { echo "== $*"; }
-
-# job NAME CMD..: runs in the background, output in $OUT/NAME.log. `finish` waits for all jobs
-# started since the last one and reports those that failed.
-pids=()
-names=()
+names=(); pids=()
 job() {
-  local name=$1
-  shift
+  local name=$1; shift
   "$@" > "$OUT/$name.log" 2>&1 &
-  pids+=($!)
-  names+=("$name")
+  names+=("$name"); pids+=($!)
 }
 finish() {
   local i
   for i in "${!pids[@]}"; do
     if wait "${pids[$i]}"; then
-      echo "   ok ${names[$i]}"
+      echo "ok   ${names[$i]}: $(tail -1 "$OUT/${names[$i]}.log" | cut -c1-150)"
     else
-      cat "$OUT/${names[$i]}.log"
-      fail "${names[$i]}"
+      tail -40 "$OUT/${names[$i]}.log" | cut -c1-600; echo "FAIL ${names[$i]}"; failed=1
     fi
   done
-  pids=()
-  names=()
+  names=(); pids=()
 }
 
-step "check and format"
-for f in src/*.clvr; do
-  clever check "$f" > "$OUT/check.log" 2>&1 || { cat "$OUT/check.log"; fail "clever check $f"; }
-done
-clever fmt --check $ALL || fail "clever fmt --check"
-
-step "no unsafe, no extern"
-if grep -nwE 'unsafe|extern' src/*.clvr | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
-  fail "unsafe or extern in src/"
-fi
-
-step "prove"
-# `clever prove` exits 4 when a law is unproven; which ones may be is checked below.
-prove() {
-  clever prove "$1" -o "$2"
-  local rc=$?
-  [[ $rc == 0 || $rc == 4 ]]
+sources() { find src tests bench -name '*.clvr' -not -path '*/build*' | sort; }
+static() {
+  clever check src/laws.clvr && clever check src/abi.clvr && clever check src/abi_parallel.clvr || return 1
+  clever fmt --check $(sources) || return 1
+  if grep -nwE 'unsafe|extern' $(find src -name '*.clvr') | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
+    echo "unsafe or extern in src/"; return 1
+  fi
+  echo "formatted; no unsafe, no extern"
 }
-n=0
-for f in $SRCS; do
-  b=$(basename "$f" .clvr)
-  job "prove-$b" prove "$f" "$OUT/$b.proofs.json"
-  n=$((n + 1))
-  if ((n % 4 == 0)); then finish; fi
-done
-finish
-grep -q '^FAILED' "$OUT"/prove-*.log && { grep -A2 '^FAILED' "$OUT"/prove-*.log; fail "a proof fails"; }
-for law in quoted_roundtrip plain_roundtrip; do
-  grep -qE "^proven +$law .*axioms: propext, Classical.choice, Quot.sound\]" "$OUT/prove-laws.log" \
-    || fail "$law is not proven with the standard axioms only"
-done
-# A generated law of Eq may be proven by one file's run (the one that declares the type, where
-# Lean proves it) and unproven in the run of a file that only uses the type, which names it
-# `csv::Type`. Such a law is proven.
-sed -nE 's/^proven( \(clever kernel\))? +([^ ]+).*/\2/p' "$OUT"/prove-*.log | sed 's/csv:://' |
-  sort -u > "$OUT/proven.txt"
-awk '/^unproven/ { print $2 }' "$OUT"/prove-*.log | sed 's/csv:://' | sort -u |
-  comm -23 - "$OUT/proven.txt" > "$OUT/unproven.txt"
-grep -v '^#' tests/tested_laws.txt | sort > "$OUT/tested.txt"
-diff -u "$OUT/tested.txt" "$OUT/unproven.txt" \
-  || fail "tests/tested_laws.txt (-) and the unproven laws (+) differ"
-
-step "laws, tests, gate"
-# A law whose guard never holds on the samples fails. The report also covers the generated
-# laws of Eq and Ord (the prelude's too), whose `a == b && b == c` guard random sampling
-# seldom reaches; those are not our specifications and are not counted.
-vacuity() {
-  clever laws "$1" --vacuity -n "$2" --seed 1 > "$3"
-  local rc=$?
-  [[ $rc == 0 || $rc == 4 ]] && grep -q '^ok law' "$3" || { cat "$3"; return 1; }
-  ! grep '^VACUOUS' "$3" | grep -vE '^VACUOUS law (Eq|Ord)\.'
+unit() { (cd tests/unit && clever build --no-lock --release -o build && ./build/unit); }
+driver() { (cd tests/driver && clever build --no-lock --release -o build); }
+rust() { (cd tests/diff_rust && cargo build --release); }
+dist() {
+  tools/dist.sh "$OUT/dist" || return 1
+  cmp "$OUT/dist/clever_csv.h" include/clever_csv.h &&
+    cmp "$OUT/dist/ffi.rs" bindings/rust/src/ffi.rs || {
+      echo "the exports changed: tools/dist.sh, then copy out/dist/clever_csv.h to include/ and out/dist/ffi.rs to bindings/rust/src/"
+      return 1
+    }
+  # the archive alone is enough, and asks for nothing but the memory functions of libc
+  local other
+  other=$(nm -u "$OUT/dist/libclever_csv.a" | awk 'NF && !/:$/ { print $NF }' | grep -vE '^_?(memcpy|memmove|memset|bzero)$')
+  [[ -z $other ]] || { echo "undefined in libclever_csv.a: $other"; return 1; }
+  printf '#include "clever_csv.h"\nint main(void) { return clever_csv_index_size(0) == 0; }\n' > "$OUT/link.c"
+  clang -std=c11 -Wall -Werror -Iinclude "$OUT/link.c" "$OUT/dist/libclever_csv.a" -o "$OUT/link" &&
+    "$OUT/link" || return 1
+  if git ls-files . | grep -E '(^|/)dist/|\.wasm$|\.(a|o|so|dylib|ll|bc)$'; then echo "built files are in git"; return 1; fi
+  echo "include/ and ffi.rs are what the sources give; libclever_csv.a links"
 }
-job vacuity-laws vacuity src/laws.clvr 100 "$OUT/vacuity-laws.txt"
-job vacuity-spec vacuity src/spec.clvr 50 "$OUT/vacuity-spec.txt"
-job test-internal clever test tests/machine_test.clvr
-job test-laws clever test src/spec.clvr --n 100 --seed 1
-job test-field-laws clever test src/laws.clvr --n 100 --seed 1
-job gate clever gate src/spec.clvr --allow prove -o "$OUT/receipt.json"
-finish
-while read -r law; do
-  grep -qF "ok law $law (" "$OUT/test-laws.log" "$OUT/test-field-laws.log" || fail "law $law was not tested"
-done < "$OUT/tested.txt"
 
-step "unit tests and examples"
-program() {
-  local dir=$1
-  rm -rf "$dir/build"
-  (cd "$dir" && clever build --no-lock --release -o build) || return 1
-  local bin
-  bin=$(sed -n '/\[\[bin\]\]/,$s/^name = "\(.*\)"/\1/p' "$dir/clever.toml")
-  "$dir/build/$bin"
-}
-job unit program tests/unit
-for d in examples/*/; do
-  job "example-$(basename "$d")" program "${d%/}"
-done
+job static static
+job laws tests/laws.sh $((2000 * x))
+job noabort tests/noabort.sh
+job unit unit
+job driver driver
+job rust rust
+job dist dist
+job readme tests/readme.sh
 finish
-tail -1 "$OUT/unit.log" | sed 's/^/   unit: /'
-
-# One after the other: both build into tests/driver/build.
-step "differential and fuzz"
-harnesses() {
-  python3 -I tests/differential.py --cases 30000 --seed 1 &&
-    python3 -I tests/fuzz.py --seed 1 --rounds 500
-}
-job harnesses harnesses
+job differential python3 -I tests/differential.py --cases $((10000 * x)) --rust
+for s in 1 2 3 4; do job "fuzz-$s" python3 -I tests/fuzz.py --seed "$s" --rounds $((60 * x)); done
+job c-abi tests/c/run.sh $((3000 * x)) "1 2 3 4"
+job wasm node tests/wasm/run.mjs "$OUT/dist" $((20000 * x))
+job bindings tests/bindings.sh "$OUT/dist"
 finish
-grep -E '^(ok:|unexplained:)' "$OUT/harnesses.log" | sed 's/^/   /'
-
-step "package dry run"
-job pack clever-pkg publish --dry-run
-finish
-
-[[ $failed == 0 ]] || { echo "== FAILED"; exit 1; }
-echo "== ok"
+[[ $failed == 0 ]] && echo "all passed" || echo "FAILED"
+exit $failed

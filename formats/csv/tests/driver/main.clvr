@@ -66,6 +66,8 @@ fun kindName(k: &ErrorKind): Bytes = when (k) {
   ErrorKind.BufferTooSmall -> b"BufferTooSmall"
   ErrorKind.SizeOverflow -> b"SizeOverflow"
   ErrorKind.FormulaRejected -> b"FormulaRejected"
+  ErrorKind.InputTooLarge -> b"InputTooLarge"
+  ErrorKind.InvalidNumber -> b"InvalidNumber"
 }
 
 fun putNumber(o: &mut Buf<U8>, x: U64) {
@@ -148,6 +150,7 @@ fun drain(made: Reader, input: &Bytes, hasHeader: Bool, o: &mut Buf<U8>) {
       if (hasHeader && count == 0u64) { text.push(72u8) }
       text.push(91u8)
       for (k in 0u64 until rec.len()) { putField(text, k == 0u64, rec.get(k)!!) }
+      recordViews(rec, o)
       text.push(93u8)
       count = count + 1u64
     }
@@ -312,6 +315,195 @@ fun putAgain(o: &mut Buf<U8>, input: &Bytes, c: &ParseConfig) {
   }
 }
 
+// The records and the error of a `ChunkReader` that is fed pieces of the sizes 1 + s % most,
+// where s follows a fixed sequence that begins with `seed`.
+fun inPieces(input: &Bytes, c: &ParseConfig, seed: U64, most: U64, o: &mut Buf<U8>) {
+  val made = chunkReader(c.copy())
+  when (made) {
+    is Err -> putError(o, made.error)
+    is Ok -> {
+      var r = chunkReader(c.copy())!!
+      var rec = record()
+      var s = seed
+      var at = 0u64
+      for (turn in 0u64 until input.len + 1u64) {
+        val ended = at >= input.len
+        if (ended) {
+          r.finish()
+        } else {
+          s = s *% 6364136223846793005u64 +% 1442695040888963407u64
+          val want = 1u64 + (s >> 33) % most
+          val n = if (want < input.len - at) { want } else { input.len - at }
+          r.feed(input.sub(at, n))!!
+          at = at + n
+        }
+        val last = ended
+        // for some seeds the next piece comes while records of this one are left
+        val take = if (ended || seed % 2u64 == 0u64) { input.len + 2u64 } else { (s >> 45) % 4u64 }
+        for (k in 0u64 until take) {
+          val got = r.next(rec)
+          when (got) {
+            is Err -> {
+              if (r.next(rec) is Ok || rec.len() != 0u64) { o.append(b"BAD after error ") }
+              o.push(32u8)
+              putError(o, got.error)
+              return ()
+            }
+            is Ok -> if (!got.value) { break }
+          }
+          o.push(91u8)
+          for (j in 0u64 until rec.len()) { putField(o, j == 0u64, rec.get(j)!!) }
+          o.push(93u8)
+        }
+        if (last) { break }
+      }
+    }
+  }
+}
+
+// `SAME` when a `ChunkReader` gives the same however the input is cut, and what `parse` gives.
+// (The errors differ in one way: bytes that are not UTF-8 are reported when they are reached.)
+fun putChunks(o: &mut Buf<U8>, input: &Bytes, c: &ParseConfig, parsed: &Bytes) {
+  var whole = Buf<U8>()
+  inPieces(input, c, 0u64, 0x4000_0000u64, whole)
+  var seed = input.len
+  for (i in 0u64 until input.len) { seed = seed *% 31u64 +% input[i].toU64() }
+  val sizes = [1u64, 3u64, 17u64, 100u64, 5000u64]
+  for (k in 0u64 until 5u64) {
+    // a byte at a time only for short inputs
+    if (input.len <= 200u64 * sizes[k] * sizes[k] + 5000u64) {
+      var cut = Buf<U8>()
+      inPieces(input, c, seed +% k, sizes[k], cut)
+      if (cut != whole) {
+        o.append(b"BAD pieces of ")
+        putNumber(o, sizes[k])
+        o.append(b": ")
+        o.append(cut)
+        o.append(b" for ")
+        o.append(whole)
+        return ()
+      }
+    }
+  }
+  var want = Buf<U8>()
+  if (parsed.len > 3u64 && parsed[0u64] == 79u8) {
+    // `OK H[..]`: the same records
+    val from = if (parsed[3u64] == 72u8) { 4u64 } else { 3u64 }
+    want.append(parsed.sub(from, parsed.len - from))
+  }
+  val ok = parsed[0u64] == 79u8
+  val same = if (ok) { whole == want } else { endsAs(whole, parsed) }
+  if (same) { o.append(b"SAME") } else {
+    o.append(b"BAD chunks ")
+    o.append(whole)
+  }
+}
+
+// Whether the text ends with the error `e`, or some error when `e` is InvalidUtf8.
+fun endsAs(text: &Bytes, e: &Bytes): Bool {
+  if (equal(e.sub(0u64, 13u64), b"E InvalidUtf8") == 1u64) {
+    for (i in 0u64 until text.len) { if (text[i] == 69u8) { return true } }
+    return false
+  }
+  text.len >= e.len && equal(text.sub(text.len - e.len, e.len), e) == 1u64
+}
+
+fun equal(a: &Bytes, b: &Bytes): U64 = if (a == b) { 1u64 } else { 0u64 }
+
+// `SAME` when every way to a field gives what `get` gives, in a table and in a record, and
+// when the parsers that take the input or use many cores give the table of `parseWith`.
+fun putViews(o: &mut Buf<U8>, input: &Bytes, c: &ParseConfig, parsed: &Bytes) {
+  var a = Buf<U8>()
+  val t = parseOwned(input.toBuf(), c)
+  when (t) {
+    is Err -> putError(a, t.error)
+    is Ok -> {
+      putTable(a, t.value)
+      viewsOf(t.value, o)
+    }
+  }
+  if (a != parsed) { o.append(b"BAD parseOwned ") }
+  var p = Buf<U8>()
+  val u = parseParallel(input, c)
+  when (u) {
+    is Err -> putError(p, u.error)
+    is Ok -> putTable(p, u.value)
+  }
+  if (p != parsed) { o.append(b"BAD parseParallel ") }
+  o.append(b"SAME")
+}
+
+fun viewsOf(t: &Table, o: &mut Buf<U8>) {
+  val text = t.input()
+  for (k in 0u64 until t.headerCount()) {
+    val h = t.header(k)!!
+    val s = t.headerSpan(k)!!
+    if (t.headerSlice(k) { b -> equal(b, h) }!! != 1u64) { o.append(b"BAD headerSlice ") }
+    if (!s.escaped && equal(text.sub(s.start, s.len), h) != 1u64) { o.append(b"BAD headerSpan ") }
+    if (t.findColumn(h) != Some(k)) { o.append(b"BAD findColumn ") }
+  }
+  for (r in 0u64 until t.rowCount()) {
+    for (k in 0u64 until t.columnCount(r)!!) {
+      val f = t.get(r, k)!!
+      val s = t.fieldSpan(r, k)!!
+      if (t.fieldSlice(r, k) { b -> equal(b, f) }!! != 1u64) { o.append(b"BAD fieldSlice ") }
+      if (!s.escaped && equal(text.sub(s.start, s.len), f) != 1u64) { o.append(b"BAD fieldSpan ") }
+      if (!t.fieldEquals(r, k, f)!!) { o.append(b"BAD fieldEquals ") }
+      var longer = Buf<U8>()
+      longer.append(f)
+      longer.push(34u8)
+      if (t.fieldEquals(r, k, longer)!!) { o.append(b"BAD fieldEquals longer ") }
+      var out = Buf<U8>()
+      out.push(120u8)
+      if (t.appendField(out, r, k)!! != f.len || equal(out.sub(1u64, f.len), f) != 1u64) {
+        o.append(b"BAD appendField ")
+      }
+    }
+  }
+}
+
+// The ways to a field of a record against `get`.
+fun recordViews(rec: &Record, o: &mut Buf<U8>) {
+  val text = rec.bytes()
+  for (k in 0u64 until rec.len()) {
+    val f = rec.get(k)!!
+    val s = rec.fieldSpan(k)!!
+    if (rec.fieldSlice(k) { b -> equal(b, f) }!! != 1u64) { o.append(b"BAD record slice ") }
+    if (!s.escaped && equal(text.sub(s.start, s.len), f) != 1u64) { o.append(b"BAD record span ") }
+    if (!rec.fieldEquals(k, f)!!) { o.append(b"BAD record equals ") }
+  }
+}
+
+// N: the payload, a field without quotes, delimiters or line ends, as an integer and a double.
+fun putNumbers(o: &mut Buf<U8>, input: &Bytes) {
+  val c = parseConfig()
+  var row = Buf<U8>()
+  row.append(b"x,")
+  row.append(input)
+  val t = parseWith(row, c)!!
+  var r = reader(c)!!
+  var rec = record()
+  r.next(row, rec)!!
+  val i = t.getI64(0u64, 1u64)
+  val f = t.getF64(0u64, 1u64)
+  if (i is Ok != rec.getI64(1u64) is Ok || f is Ok != rec.getF64(1u64) is Ok) { o.append(b"BAD ") }
+  when (i) {
+    is Ok -> {
+      if (rec.getI64(1u64)!! != i.value) { o.append(b"BAD ") }
+      strFmtU64(o, i.value.truncU64())
+    }
+    is Err -> o.append(b"-")
+  }
+  o.push(32u8)
+  when (f) {
+    is Ok -> {
+      if (rec.getF64(1u64)!!.toBits() != f.value.toBits()) { o.append(b"BAD ") }
+      strFmtU64(o, f.value.toBits())
+    }
+    is Err -> o.append(b"-")
+  }
+}
+
 fun runCase(line: &Bytes, o: &mut Buf<U8>) {
   val w = split(line, 32u8)
   val mode = w[0u64][0u64]
@@ -330,14 +522,21 @@ fun runCase(line: &Bytes, o: &mut Buf<U8>) {
       // R: reader
       putRead(o, input, c)
     } else if (mode == 65u8) {
-      // A: all three, then the round trip
+      // A: all three, the round trip, then what must agree with them
       putParse(o, input, c)
+      val parsed = o.share()
       o.append(b"|")
       putValidate(o, input, c)
       o.append(b"|")
       putRead(o, input, c)
       o.append(b"|")
       putAgain(o, input, c)
+      o.append(b"|")
+      putChunks(o, input, c, parsed)
+      o.append(b"|")
+      putViews(o, input, c, parsed)
+    } else if (mode == 78u8) {
+      putNumbers(o, input)
     } else {
       o.append(b"BAD mode")
     }

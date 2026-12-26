@@ -1,6 +1,6 @@
 """The behavior table of clever-csv written a second time, in Python, and the case format of
 tests/driver. The model follows the documented behavior (README, src/error.clvr), not the code
-of src/scan.clvr. Standard library only.
+of src/core. Standard library only.
 
 A case is one line of words separated by spaces:
 

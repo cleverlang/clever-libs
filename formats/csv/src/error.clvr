@@ -1,5 +1,7 @@
 package csv
 
+import self.core.*
+
 /// Why a call failed.
 @derive(Eq)
 enum ErrorKind {
@@ -20,7 +22,9 @@ enum ErrorKind {
   EmptyRecord,
   BufferTooSmall,
   SizeOverflow,
-  FormulaRejected
+  FormulaRejected,
+  InputTooLarge,
+  InvalidNumber
 }
 
 // `offset` is a 0-based byte offset into the input, a BOM included. `row` and `column` are
@@ -47,6 +51,8 @@ enum ErrorKind {
 //   BufferTooSmall     offset is the number of bytes the record needs
 //   SizeOverflow       row (writing)
 //   FormulaRejected    row, column (writing)
+//   InputTooLarge      offset of the first byte that does not fit
+//   InvalidNumber      offset of the first byte of the field (0 for a Record); row, column
 //
 // Writing functions count rows in the output (a header is row 0).
 /// A failure: its kind and where it happened; which fields apply to which kind is listed above.
@@ -73,4 +79,21 @@ fun CsvError.message(&this): Bytes = when (this.kind) {
   ErrorKind.BufferTooSmall -> b"output buffer is too small"
   ErrorKind.SizeOverflow -> b"output size does not fit in 64 bits"
   ErrorKind.FormulaRejected -> b"field could be read as a spreadsheet formula"
+  ErrorKind.InputTooLarge -> b"input is too large to index: use a ChunkReader"
+  ErrorKind.InvalidNumber -> b"field is not a number, or does not fit"
 }
+
+internal fun errorOf(code: U64, f: &Fault): CsvError {
+  val kind = if (code == E_UNTERMINATED) { ErrorKind.UnterminatedQuote }
+  else if (code == E_QUOTE) { ErrorKind.UnexpectedQuote }
+  else if (code == E_AFTER) { ErrorKind.InvalidAfterQuote }
+  else if (code == E_WIDTH) { ErrorKind.InconsistentWidth }
+  else if (code == E_UTF8) { ErrorKind.InvalidUtf8 }
+  else if (code == E_LONG) { ErrorKind.FieldTooLong }
+  else if (code == E_COLUMNS) { ErrorKind.TooManyColumns }
+  else if (code == E_RECORDS) { ErrorKind.TooManyRecords }
+  else { ErrorKind.InputTooLarge }
+  CsvError(kind, f.offset, f.row, f.column)
+}
+
+internal fun plainError(kind: ErrorKind): CsvError = CsvError(kind, 0u64, 0u64, 0u64)

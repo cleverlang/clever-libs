@@ -1,9 +1,0 @@
-[package]
-name = "example_headers"
-
-[deps]
-csv = { path = "../..", caps = [] }
-
-[[bin]]
-name = "headers"
-entry = "main.clvr"

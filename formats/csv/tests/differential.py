@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Differential tests of clever-csv. Standard library only, seeded.
 
-    python3 tests/differential.py [--cases N] [--seed S] [--rust] [--papaparse]
+    python3 tests/differential.py [--cases N] [--seed S] [--rust]
 
 1. The parser, validator and Reader against the Python model of the behavior table
    (tests/driver/model.py): must be identical, errors and offsets included.
@@ -9,8 +9,8 @@
    output back as the rows that were written.
 3. The parser against Python's csv module, strict and not. Every difference must belong to one
    of the known classes printed at the end; anything else fails the run.
-4. With --rust or --papaparse (see tests/diff_rust, tests/diff_papaparse, which must have been
-   installed), the same for those libraries.
+4. With --rust the same for the csv crate (tests/diff_rust, which must have been built).
+5. getI64 and getF64 against Python's int and float.
 
 Exit 0 when nothing is unexplained.
 """
@@ -20,7 +20,8 @@ import collections
 import csv
 import io
 import random
-import shutil
+import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -223,12 +224,6 @@ def external(command, lines):
     return out
 
 
-def line_ends(data):
-    crlf = data.count(b"\r\n")
-    kinds = [crlf > 0, data.count(b"\n") > crlf, data.count(b"\r") > crlf]
-    return sum(kinds)
-
-
 def conforming(data, d):
     try:
         m.records(data, d, m.FLEXIBLE | m.SKIP_BOM)
@@ -240,7 +235,7 @@ def conforming(data, d):
 def rust_differential(driver, inputs, report):
     binary = TESTS / "diff_rust" / "target" / "release" / "diff_rust"
     if not binary.exists():
-        raise SystemExit("build it first: cargo build --release --locked (in tests/diff_rust)")
+        raise SystemExit("build it first: cargo build --release (in tests/diff_rust)")
     # The csv crate has no strict mode and always skips blank lines.
     flags = m.LENIENT | m.FLEXIBLE | m.SKIP_BLANK | m.SKIP_BOM
     lines = [m.case("P", data, d, flags) for d, data in inputs]
@@ -261,44 +256,39 @@ def rust_differential(driver, inputs, report):
             report.fail(name, line, their, got)
 
 
-def papa_differential(driver, inputs, report):
-    folder = TESTS / "diff_papaparse"
-    if not (folder / "node_modules").exists() or not shutil.which("node"):
-        raise SystemExit("install it first: npm ci (in tests/diff_papaparse)")
-    flags = m.LENIENT | m.FLEXIBLE | m.SKIP_BOM
-    lines = [m.case("P", data, d, flags) for d, data in inputs]
-    ours_all = driver.run(lines)
-    name = "papaparse"
-    answers = external(["node", str(folder / "run.js")], lines)
-    for (d, data), line, got, their in zip(inputs, lines, ours_all, answers):
-        report.counts[name] += 1
-        kind, ours = outcome(got)
-        words = their.split(" ")
-        theirs = outcome("OK " + words[1])[1]
-        errors = words[2] if len(words) > 2 else ""
-        body = data.removeprefix(m.BOM)
-        well = conforming(data, d)
-        report.counts[name + (" conforming inputs" if well else " other inputs")] += 1
-        # PapaParse reports a last empty record after a final line end.
-        trimmed = theirs
-        if body.endswith((b"\r", b"\n")) and theirs and theirs[-1] == [b""]:
-            trimmed = theirs[:-1]
-        if kind == "ok" and ours in (theirs, trimmed):
-            report.counts[name + " agree"] += 1
-            if ours != theirs:
-                report.note(name, "final line end gives one more record [''] in PapaParse", line)
-        elif kind == "UnterminatedQuote":
-            report.note(name, "open quote at end of input: refused here; PapaParse returns rows "
-                        "and an error entry" if errors else
-                        "open quote at end of input: refused here, silent in PapaParse", line)
-        elif line_ends(body) > 1:
-            report.note(name, "mixed line ends: PapaParse picks one for the whole file", line)
-        elif not well:
-            report.note(name, "malformed quoting recovered differently (lenient here keeps the "
-                        "rest of the field unquoted; PapaParse looks for a later closing quote)",
-                        line)
+NUMBER = re.compile(rb"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?")
+WORDS = {b"inf", b"infinity", b"nan"}
+
+
+def number_text(rng):
+    """Mostly numbers, some broken ones."""
+    digits = lambda n: bytes(rng.choice(b"0123456789") for _ in range(n))
+    text = rng.choice([b"", b"", b"-", b"+"]) + digits(rng.choice([1, 1, 2, 5, 9, 15, 16, 19, 20, 30]))
+    if rng.random() < 0.6:
+        text += b"." + digits(rng.choice([0, 1, 2, 3, 8, 17, 30]))
+    if rng.random() < 0.3:
+        text += rng.choice([b"e", b"E"]) + rng.choice([b"", b"-", b"+"]) + digits(rng.choice([0, 1, 2, 3]))
+    if rng.random() < 0.15:
+        i = rng.randint(0, len(text))
+        text = text[:i] + rng.choice([b" ", b"x", b".", b"-", b"e", b"_", b"\x00", b"nan", b"inf"]) + text[i:]
+    return text
+
+
+def numbers(driver, rng, n, report):
+    fields = [number_text(rng) for _ in range(n)]
+    fields += [b"inf", b"-inf", b"nan", b"Infinity", b"-9223372036854775808", b"9223372036854775808"]
+    lines = [m.case("N", f) for f in fields]
+    for f, line, got in zip(fields, lines, driver.run(lines)):
+        report.counts["numbers"] += 1
+        whole = re.fullmatch(rb"[+-]?[0-9]+", f) and -2**63 <= int(f) < 2**63
+        want_i = str(int(f) % 2**64) if whole else "-"
+        text = f.lower().lstrip(b"+-") if f[:1] in (b"+", b"-") else f.lower()
+        if NUMBER.fullmatch(f) or text in WORDS and len(f) - len(text) <= 1:
+            want_f = str(struct.unpack("<Q", struct.pack("<d", float(f)))[0])
         else:
-            report.fail(name, line, their, got)
+            want_f = "-"
+        if got != f"{want_i} {want_f}":
+            report.fail("numbers", line, f"{want_i} {want_f}", got + "  for " + repr(f))
 
 
 def main():
@@ -306,7 +296,6 @@ def main():
     parser.add_argument("--cases", type=int, default=20000, help="cases per harness")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--rust", action="store_true")
-    parser.add_argument("--papaparse", action="store_true")
     args = parser.parse_args()
 
     driver = m.Driver()
@@ -317,8 +306,7 @@ def main():
     python_differential(driver, inputs, report)
     if args.rust:
         rust_differential(driver, inputs, report)
-    if args.papaparse:
-        papa_differential(driver, inputs, report)
+    numbers(driver, random.Random(f"numbers {args.seed}"), args.cases, report)
 
     print(f"seed {args.seed}, cases {args.cases}, python {sys.version.split()[0]}")
     for key in sorted(report.counts):

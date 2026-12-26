@@ -1,0 +1,686 @@
+package csv
+
+// ---- writing into a buffer that the caller provides ---------------------------------------------
+
+internal const KEEP: U64 = 0u64
+internal const REJECT: U64 = 1u64
+internal const PREFIX: U64 = 2u64
+internal const NO_ROOM: U64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// `WriteConfig` as plain numbers.
+internal data Style(val delim: U8, val crlf: Bool, val quoteAll: Bool, val formulas: U64)
+
+// Copies `f` to `out[at ..]`, where it fits, and tells whether it holds a special byte.
+internal inline fun copyLooking(out: &mut Bytes, at: U64, f: &Bytes, d: U8): Bool {
+  val n = f.len
+  if (at > out.len || n > out.len - at) { return false }
+  if (n >= 16u64) { return copyLong(out.sub(at, n), f, d) }
+  copyShort(out.sub(at, n), f, d)
+}
+
+internal inline fun copyShort(out: &mut Bytes, f: &Bytes, d: U8): Bool {
+  val n = f.len
+  if (out.len < n) { return false }
+  if (n >= 8u64) {
+    val a = f.loadLe64(0u64)
+    val z = f.loadLe64(n - 8u64)
+    out.storeLe64(0u64, a)
+    out.storeLe64(n - 8u64, z)
+    return anyNonZero(special16(Vec<U8, 16>.from(Vec<U64, 2>(a, z)), d))
+  }
+  if (n >= 4u64) {
+    val a = f.loadLe32(0u64)
+    val z = f.loadLe32(n - 4u64)
+    out.storeLe32(0u64, a)
+    out.storeLe32(n - 4u64, z)
+    return anyNonZero(special16(
+      Vec<U8, 16>.from(Vec<U64, 2>.splat(a.toU64() | (z.toU64() << 32))),
+      d
+    ))
+  }
+  if (n == 0u64) { return false }
+  val a = f[0u64]
+  val m = f[n / 2u64]
+  val z = f[n - 1u64]
+  out[0u64] = a
+  out[n / 2u64] = m
+  out[n - 1u64] = z
+  special(a, d) || special(m, d) || special(z, d)
+}
+
+internal inline fun copyLong(out: &mut Bytes, f: &Bytes, d: U8): Bool {
+  val n = f.len
+  if (n < 16u64 || out.len < n) { return false }
+  var seen = Vec<U8, 16>.splat(0u8)
+  for (k in 0u64 until n / 16u64) {
+    val v = Vec<U8, 16>.loadLe(f, 16u64 * k)
+    v.storeLe(out, 16u64 * k)
+    seen = seen | special16(v, d)
+  }
+  val v = Vec<U8, 16>.loadLe(f, n - 16u64)
+  v.storeLe(out, n - 16u64)
+  anyNonZero(seen | special16(v, d))
+}
+
+// ---- fields of 16 bytes or fewer, held in two words ---------------------------------------------
+
+// The bytes of `f`, at most 16, then zeros.
+internal inline fun shortOf(f: &Bytes): (U64, U64) {
+  val n = f.len
+  if (n >= 8u64) {
+    val z = f.loadLe64(n - 8u64)
+    return (f.loadLe64(0u64), if (n == 8u64) { 0u64 } else { z >> ((128u64 -% 8u64 *% n) & 63u64) })
+  }
+  if (n >= 4u64) {
+    val z = f.loadLe32(n - 4u64).toU64()
+    return (f.loadLe32(0u64).toU64() | (z << ((8u64 *% n -% 32u64) & 63u64)), 0u64)
+  }
+  if (n == 0u64) { return (0u64, 0u64) }
+  // three bytes that overlap when there are fewer
+  val a = f[0u64].toU64()
+  val m = f[n / 2u64].toU64()
+  val z = f[n - 1u64].toU64()
+  (a | (m << ((8u64 *% (n / 2u64)) & 63u64)) | (z << ((8u64 *% (n -% 1u64)) & 63u64)), 0u64)
+}
+
+// The bytes of `f` from `i` on, which are 1 to 16, then zeros.
+internal inline fun lastOf(f: &Bytes, i: U64): (U64, U64) {
+  if (f.len < 16u64) { return if (i <= f.len) { shortOf(f.sub(
+    i,
+    f.len - i
+  )) } else { (0u64, 0u64) } }
+  val lo = f.loadLe64(f.len - 16u64)
+  val hi = f.loadLe64(f.len - 8u64)
+  val k = 16u64 -% (f.len -% i)
+  if (k == 0u64) { (lo, hi) } else { without(lo, hi, k) }
+}
+
+internal inline fun wide(lo: U64, hi: U64): Vec<U8, 16> = Vec<U8, 16>.from(Vec<U64, 2>(lo, hi))
+
+// The field without its first `k` bytes, 1 to 16.
+internal inline fun withoutLo(lo: U64, hi: U64, k: U64): U64 {
+  val by = (8u64 *% k) & 63u64
+  if (k >= 16u64) { 0u64 } else if (k >= 8u64) { hi >> by }
+  else { (lo >> by) | ((hi << 1) << (63u64 -% by)) }
+}
+
+internal inline fun withoutHi(hi: U64, k: U64): U64 =
+  if (k >= 8u64) { 0u64 } else { hi >> ((8u64 *% k) & 63u64) }
+
+internal inline fun without(lo: U64, hi: U64, k: U64): (U64, U64) =
+  (withoutLo(lo, hi, k), withoutHi(hi, k))
+
+// Room for a short field between quotes, all of it quotes, and for the last store.
+internal const SHORT_ROOM: U64 = 56u64
+
+// Writes the `n` bytes in `lo` and `hi` at `out[at ..]`, their quotes doubled. `quotes` has a bit
+// for each. The offset after them.
+internal inline fun putShortDoubled(out: &mut Bytes, at: U64, lo0: U64, hi0: U64, n: U64,
+  quotes: U64): U64 {
+  var lo = lo0
+  var hi = hi0
+  var q = quotes
+  var left = n
+  var o = at
+  for (turn in 0u64 until 17u64) {
+    if (o <= out.len && out.len - o >= 16u64) { wide(lo, hi).storeLe(out, o) }
+    if (q == 0u64) { break }
+    val k = ctz(q).toU64() +% 1u64
+    o = putByte(out, o +% k, 34u8)
+    q = q >> (k & 63u64)
+    left = left -% k
+    val (a, b) = without(lo, hi, k)
+    lo = a
+    hi = b
+  }
+  o +% left
+}
+
+// `putField` for at most 16 bytes, where `out` has `SHORT_ROOM`.
+internal inline fun putShort(out: &mut Bytes, at: U64, f: &Bytes, only: Bool, y: &Style): U64 {
+  val n = f.len
+  val (lo, hi) = shortOf(f)
+  val v = wide(lo, hi)
+  val quoted = y.quoteAll || (only && n == 0u64) || lo & 0xFF_FFFFu64 == 0xBF_BBEFu64
+  if (at > out.len || out.len - at < 18u64) { return NO_ROOM }
+  // the zeros after the field count when they are the delimiter, which does no harm here
+  if (!quoted && !anyNonZero(special16(v, y.delim))) {
+    v.storeLe(out, at)
+    return at +% n
+  }
+  putShortQuoted(out, at, lo, hi, n, quoted, y.delim)
+}
+
+internal inline fun putShortQuoted(out: &mut Bytes, at: U64, lo: U64, hi: U64, n: U64, always: Bool,
+  d: U8): U64 {
+  val v = wide(lo, hi)
+  val mine = (1u64 << (n & 63u64)) -% 1u64
+  val quotes = maskBits(v.eq(Vec<U8, 16>.splat(34u8))) & mine
+  if (at > out.len || out.len - at < 18u64) { return NO_ROOM }
+  if (!always && maskBits(special16(v, d)) & mine == 0u64) {
+    v.storeLe(out, at)
+    return at +% n
+  }
+  out[at] = 34u8
+  if (quotes == 0u64) {
+    v.storeLe(out, at + 1u64)
+    return putByte(out, at +% 1u64 +% n, 34u8)
+  }
+  val o = putShortDoubled(out, at + 1u64, lo, hi, n, quotes)
+  putByte(out, o, 34u8)
+}
+
+// The number of quotes in `f`, and whether it holds a special byte.
+internal inline fun look(f: &Bytes, d: U8): (U64, Bool) {
+  var quotes = 0u64
+  var any = 0u64
+  for (k in 0u64 until f.len / 64u64) {
+    val v = Vec<U8, 64>.loadLe(f, 64u64 * k)
+    val (q, e, _, _) = classify(v, d)
+    any = any | q | e
+    quotes = quotes +% ones(q)
+  }
+  for (k in 4u64 *% (f.len / 64u64) until f.len / 16u64) {
+    val v = Vec<U8, 16>.loadLe(f, 16u64 * k)
+    any = any | maskBits(special16(v, d))
+    quotes = quotes +% ones(maskBits(v.eq(Vec<U8, 16>.splat(34u8))))
+  }
+  val done = f.len & 0xFFFF_FFFF_FFFF_FFF0u64
+  if (done < f.len) {
+    val (lo, hi) = lastOf(f, done)
+    val v = wide(lo, hi)
+    val mine = (1u64 << ((f.len -% done) & 63u64)) -% 1u64
+    any = any | maskBits(special16(v, d)) & mine
+    quotes = quotes +% ones(maskBits(v.eq(Vec<U8, 16>.splat(34u8))) & mine)
+  }
+  (quotes, any != 0u64)
+}
+
+// Whether `f` is written between quotes whatever its bytes after the first: `only`, it is the
+// only field of its record and empty (else a blank line); or it begins as a BOM does.
+internal inline fun alwaysQuoted(f: &Bytes, only: Bool, y: &Style): Bool =
+  y.quoteAll || (only && f.len == 0u64) || hasBom(f)
+  || (y.formulas == PREFIX && y.delim == 39u8 && isFormula(f))
+
+// The bytes that `putField` writes for `f`.
+@noabort(strict)
+internal fun fieldBytes(f: &Bytes, only: Bool, y: &Style): U64 {
+  val (quotes, any) = look(f, y.delim)
+  val pre = if (y.formulas == PREFIX && isFormula(f)) { 1u64 } else { 0u64 }
+  if (any || alwaysQuoted(f, only, y)) { f.len +% quotes +% 2u64 +% pre } else { f.len +% pre }
+}
+
+// Writes `f` at `out[at ..]`; the offset after it, or NO_ROOM when `out` ends before.
+internal inline fun putField(out: &mut Bytes, at: U64, f: &Bytes, only: Bool, y: &Style): U64 {
+  if (f.len <= 16u64 && at <= out.len && out.len - at >= SHORT_ROOM
+      && !(y.formulas == PREFIX && isFormula(f))) {
+    return putShort(out, at, f, only, y)
+  }
+  // longer: copied while it is looked at
+  if (at <= out.len && f.len <= out.len - at && !alwaysQuoted(f, only, y) &&
+      !(y.formulas == PREFIX && isFormula(f))) {
+    if (!copyLooking(out, at, f, y.delim)) { return at + f.len }
+  }
+  putOther(out, at, f, only, y)
+}
+
+@noabort(strict)
+internal fun putOther(out: &mut Bytes, at: U64, f: &Bytes, only: Bool, y: &Style): U64 {
+  if (at > out.len) { return NO_ROOM }
+  val room = out.len - at
+  // the size is needed only near the end of `out`
+  if (room / 2u64 < f.len || room / 2u64 - f.len < 2u64) {
+    if (fieldBytes(f, only, y) > room) { return NO_ROOM }
+  }
+  val (_, any) = look(f, y.delim)
+  val pre = y.formulas == PREFIX && isFormula(f)
+  if (!any && !alwaysQuoted(f, only, y)) {
+    var o = at
+    if (pre) { o = putByte(out, o, 39u8) }
+    return copyRest(f, 0u64, out, o)
+  }
+  var o = putByte(out, at, 34u8)
+  if (pre) { o = putByte(out, o, 39u8) }
+  o = putDoubled(out, o, f)
+  putByte(out, o, 34u8)
+}
+
+internal inline fun putByte(out: &mut Bytes, at: U64, c: U8): U64 {
+  if (at < out.len) { out[at] = c }
+  at +% 1u64
+}
+
+// `f` with every quote doubled.
+internal inline fun putDoubled(out: &mut Bytes, at: U64, f: &Bytes): U64 {
+  val n = f.len
+  var i = 0u64
+  var o = at
+  for (turn in 0u64 until n) {
+    if (i >= n || n - i < 16u64 || o > out.len || out.len - o < 16u64) { break }
+    val v = Vec<U8, 16>.loadLe(f, i)
+    v.storeLe(out, o)
+    val m = maskBits(v.eq(Vec<U8, 16>.splat(34u8)))
+    if (m == 0u64) {
+      i = i + 16u64
+      o = o + 16u64
+    } else {
+      val k = ctz(m).toU64() +% 1u64
+      o = putByte(out, o +% k, 34u8)
+      i = i +% k
+    }
+  }
+  if (i < n && n - i <= 16u64 && o <= out.len && out.len - o >= SHORT_ROOM) {
+    val (lo, hi) = lastOf(f, i)
+    val mine = (1u64 << (n - i)) -% 1u64
+    val quotes = maskBits(wide(lo, hi).eq(Vec<U8, 16>.splat(34u8))) & mine
+    return putShortDoubled(out, o, lo, hi, n - i, quotes)
+  }
+  for (j in i until n) {
+    val c = f[j]
+    o = putByte(out, o, c)
+    if (c == 34u8) { o = putByte(out, o, 34u8) }
+  }
+  o
+}
+
+internal inline fun putEnding(out: &mut Bytes, at: U64, crlf: Bool): U64 {
+  if (at > out.len || out.len - at < 2u64) {
+    if (!crlf && at < out.len) {
+      out[at] = LF
+      return at + 1u64
+    }
+    return NO_ROOM
+  }
+  if (crlf) {
+    out[at] = CR
+    out[at + 1u64] = LF
+    return at + 2u64
+  }
+  out[at] = LF
+  at + 1u64
+}
+
+internal inline fun putAll(out: &mut Bytes, at: U64, inp: &Bytes, from: U64, to: U64): U64 {
+  if (from > to || to > inp.len || at > out.len) { return NO_ROOM }
+  val k = to - from
+  if (k > out.len - at || k > inp.len - from) { return NO_ROOM }
+  out.sub(at, k).copyFrom(inp.sub(from, k))
+  at + k
+}
+
+// ---- a tape back to CSV -------------------------------------------------------------------------
+//
+// A record that would be written as it was read is not taken apart: runs of such records are
+// copied whole. That is every record whose quoted fields need their quotes.
+
+// The first byte from `from` on, before `inp.len`, that is a quote or begins the bytes of a BOM.
+internal inline fun oddFrom(inp: &Bytes, from: U64): U64 {
+  val n = inp.len
+  var i = from
+  for (turn in 0u64 until n) {
+    if (i >= n || n - i < 66u64) { break }
+    val v = Vec<U8, 64>.loadLe(inp, i)
+    val m = maskBits(v.eq(Vec<U8, 64>.splat(34u8)) | v.eq(Vec<U8, 64>.splat(0xEFu8)))
+    if (m != 0u64) {
+      val at = i +% ctz(m).toU64()
+      if (at < n && (inp[at] == 34u8 || bomAt(inp, at))) { return at }
+      i = at +% 1u64
+    } else {
+      i = i + 64u64
+    }
+  }
+  while (i < n) decreases (n -% i) {
+    if (inp[i] == 34u8 || bomAt(inp, i)) { return i }
+    i = i + 1u64
+  }
+  n
+}
+
+// The first `d` from `from` on; `inp.len` when there is none.
+@noabort(strict)
+internal fun byteFrom(inp: &Bytes, from: U64, d: U8): U64 {
+  var i = from
+  for (turn in 0u64 until inp.len) {
+    if (i >= inp.len || inp.len - i < 64u64) { break }
+    val m = maskBits(Vec<U8, 64>.loadLe(inp, i).eq(Vec<U8, 64>.splat(d)))
+    if (m != 0u64) { return i +% ctz(m).toU64() }
+    i = i + 64u64
+  }
+  for (j in i until inp.len) { if (inp[j] == d) { return j } }
+  inp.len
+}
+
+internal inline fun bomAt(b: &Bytes, at: U64): Bool {
+  if (at >= b.len || b.len - at < 3u64) { return false }
+  b[at] == 0xEFu8 && b[at + 1u64] == 0xBBu8 && b[at + 2u64] == 0xBFu8
+}
+
+// Whether a delimiter, CR or LF is among `inp[s .. e)`.
+internal inline fun splits(inp: &Bytes, s: U64, e: U64, d: U8): Bool {
+  if (s <= inp.len && inp.len - s >= 32u64 && e -% s <= 32u64) {
+    // the usual field: 32 bytes at once, of which only the first count
+    val v = Vec<U8, 32>.loadLe(inp, s)
+    val m = maskBits(v.eq(Vec<U8, 32>.splat(d)) | v.eq(Vec<U8, 32>.splat(10u8))
+        | v.eq(Vec<U8, 32>.splat(13u8)))
+    return m & ((1u64 << ((e -% s) & 63u64)) -% 1u64) != 0u64
+  }
+  splitsLong(inp, s, e, d)
+}
+
+@noabort(strict)
+internal fun splitsLong(inp: &Bytes, s: U64, e: U64, d: U8): Bool {
+  if (s > e || e > inp.len) { return false }
+  val (_, any) = look(inp.sub(s, e - s), d)
+  any
+}
+
+// Whether the strict record whose fields are numbered from `k0`, the first at `start`, would be
+// written as it is: every quoted field needs its quotes, and no other begins as a BOM does.
+internal inline fun canonical(inp: &Bytes, ends: &Slice<U32>, k0: U64, width: U64, start: U64,
+  d: U8): Bool {
+  var s = start
+  for (k in 0u64 until width) {
+    val i = k0 +% k
+    if (i >= ends.len) { return false }
+    val x = ends[i]
+    val e = (x & OFFSET).toU64()
+    if (s < e && s < inp.len) {
+      val c = inp[s]
+      if (c == 34u8) {
+        if (x < FLAG && !splits(inp, s +% 1u64, e -% 1u64, d) && !bomAt(inp, s +% 1u64)) {
+          return false
+        }
+      } else if (c == 0xEFu8 && bomAt(inp, s)) {
+        return false
+      }
+    }
+    s = e +% 1u64
+  }
+  true
+}
+
+// The field `inp[s .. e)`, as `y` writes it.
+internal inline fun putRaw(out: &mut Bytes, at: U64, inp: &Bytes, s: U64, e: U64, flagged: Bool,
+  lenient: Bool, only: Bool, y: &Style): U64 {
+  if (s > e || e > inp.len) { return NO_ROOM }
+  val n = e - s
+  if (y.quoteAll && !lenient && y.formulas != PREFIX && at <= out.len && out.len - at >= SHORT_ROOM) {
+    // what has quotes keeps them, the rest gets them
+    if (n >= 2u64 && inp[s] == 34u8) { return copyShortly(inp, s, n, out, at) }
+    out[at] = 34u8
+    val o = copyShortly(inp, s, n, out, at + 1u64)
+    return if (o == NO_ROOM) { NO_ROOM } else { putByte(out, o, 34u8) }
+  }
+  if (n >= 2u64 && inp[s] == 34u8) {
+    if (flagged) {
+      if (lenient) { return putLoose(out, at, inp.sub(s, n), y) }
+      return putInner(out, at, inp.sub(s + 1u64, n - 2u64), y)
+    }
+    // no quote inside: as it is when it needs its quotes, else what is between them
+    if (y.formulas != PREFIX && at <= out.len && n <= out.len - at) {
+      if (y.quoteAll || splits(inp, s +% 1u64, e -% 1u64, y.delim) || n == 2u64 && only
+          || bomAt(inp, s +% 1u64)) {
+        return copyShortly(inp, s, n, out, at)
+      }
+      return copyShortly(inp, s +% 1u64, n -% 2u64, out, at)
+    }
+    return putField(out, at, inp.sub(s + 1u64, n - 2u64), only, y)
+  }
+  putField(out, at, inp.sub(s, n), only, y)
+}
+
+// The closing quote of `raw`, which begins with a quote.
+internal inline fun closing(raw: &Bytes): U64 {
+  var i = 1u64
+  for (turn in 0u64 until raw.len) {
+    i = quoteFrom(raw, i)
+    if (i >= raw.len || i + 1u64 >= raw.len || raw[i + 1u64] != 34u8) { break }
+    i = i +% 2u64
+  }
+  if (i < raw.len) { i } else { raw.len }
+}
+
+// How a lenient field `"a"b` is written, where b goes on after the closing quote at `z`:
+// (between quotes, with the formula prefix).
+internal inline fun loosely(raw: &Bytes, z: U64, y: &Style): (Bool, Bool) {
+  if (raw.len == 0u64 || z < 1u64 || z >= raw.len) { return (true, false) }
+  val a = z - 1u64
+  val (_, anyA) = look(raw.sub(1u64, a), y.delim)
+  val (_, anyB) = look(raw.sub(z + 1u64, raw.len - (z + 1u64)), y.delim)
+  // its first bytes: from both parts
+  var head: Array<U8, 3> = [0u8; 3]
+  for (i in 0u64 until 3u64) {
+    val from = if (i < a) { i +% 1u64 } else { i +% 2u64 }
+    if (from < raw.len) { head[i] = raw[from] }
+  }
+  val pre = y.formulas == PREFIX && formulaLead(head[0])
+  (y.quoteAll || anyA || anyB || pre && y.delim == 39u8
+      || head[0] == 0xEFu8 && head[1] == 0xBBu8 && head[2] == 0xBFu8, pre)
+}
+
+@noabort(strict)
+internal fun putLoose(out: &mut Bytes, at: U64, raw: &Bytes, y: &Style): U64 {
+  val z = closing(raw)
+  if (z < 1u64 || z >= raw.len || looseBytes(
+    raw,
+    z,
+    y
+  ) > (if (at <= out.len) { out.len - at } else { 0u64 })) {
+    return NO_ROOM
+  }
+  val (quoted, pre) = loosely(raw, z, y)
+  var o = at
+  if (quoted) { o = putByte(out, o, 34u8) }
+  if (pre) { o = putByte(out, o, 39u8) }
+  o = putAll(out, o, raw, 1u64, z)
+  o = putDoubled(out, o, raw.sub(z + 1u64, raw.len - (z + 1u64)))
+  if (quoted) { o = putByte(out, o, 34u8) }
+  o
+}
+
+internal inline fun looseBytes(raw: &Bytes, z: U64, y: &Style): U64 {
+  if (z >= raw.len) { return NO_ROOM }
+  val (quoted, pre) = loosely(raw, z, y)
+  val (quotes, _) = look(raw.sub(z + 1u64, raw.len - (z + 1u64)), y.delim)
+  (raw.len -% 2u64) +% quotes +% select(quoted, 2u64, 0u64) +% select(pre, 1u64, 0u64)
+}
+
+// The first byte of the contents of `raw`, which is not empty; a quote when there is none.
+internal inline fun leadOf(raw: &Bytes, flagged: Bool, lenient: Bool): U8 {
+  if (raw.len == 0u64) { return 34u8 }
+  if (raw[0u64] != 34u8 || raw.len < 2u64) { return raw[0u64] }
+  if (flagged && lenient && raw[1u64] == 34u8 && raw.len > 2u64) { return raw[2u64] }
+  raw[1u64]
+}
+
+// The bytes that `putRaw` writes.
+internal inline fun rawBytes(inp: &Bytes, s: U64, e: U64, flagged: Bool, lenient: Bool, only: Bool,
+  y: &Style): U64 {
+  if (s > e || e > inp.len) { return 0u64 }
+  val n = e - s
+  if (n >= 2u64 && inp[s] == 34u8) {
+    if (flagged && lenient) { return looseBytes(inp.sub(s, n), closing(inp.sub(s, n)), y) }
+    if (flagged) {
+      val pre = y.formulas == PREFIX && isFormula(inp.sub(s + 1u64, n - 2u64))
+      return n +% select(pre, 1u64, 0u64)
+    }
+    return fieldBytes(inp.sub(s + 1u64, n - 2u64), only, y)
+  }
+  fieldBytes(inp.sub(s, n), only, y)
+}
+
+// `inp[s .. s + n)` to `out[at ..]`, where it fits; the offset after it. When both have the room
+// 32 bytes are copied whatever `n`; those past `n` are written again later.
+internal inline fun copyShortly(inp: &Bytes, s: U64, n: U64, out: &mut Bytes, at: U64): U64 {
+  if (n <= 32u64 && s <= inp.len && inp.len - s >= 32u64 && at <= out.len && out.len - at >= 32u64) {
+    Vec<U8, 32>.loadLe(inp, s).storeLe(out, at)
+    return at +% n
+  }
+  putAll(out, at, inp, s, s +% n)
+}
+
+// Contents that hold a quote, given with their quotes doubled.
+internal inline fun putInner(out: &mut Bytes, at: U64, f: &Bytes, y: &Style): U64 {
+  val pre = y.formulas == PREFIX && isFormula(f)
+  if (at > out.len || out.len - at < 3u64 || out.len - at - 3u64 < f.len) { return NO_ROOM }
+  var o = putByte(out, at, 34u8)
+  if (pre) { o = putByte(out, o, 39u8) }
+  o = copyShortly(f, 0u64, f.len, out, o)
+  putByte(out, o, 34u8)
+}
+
+internal inline fun isCrLf(inp: &Bytes, at: U64): Bool =
+  at < inp.len && inp.len - at >= 2u64 && inp[at] == CR && inp[at + 1u64] == LF
+
+// The record `inp[start .. end)`, whose `width` fields are numbered from `k0`, with the delimiter
+// `d` in place of its own.
+internal inline fun putSwapped(out: &mut Bytes, at: U64, inp: &Bytes, start: U64, end: U64,
+  ends: &Slice<U32>, k0: U64, width: U64, d: U8): U64 {
+  val o = copyShortly(inp, start, end -% start, out, at)
+  if (o == NO_ROOM) { return NO_ROOM }
+  val by = at -% start
+  for (k in 1u64 until width) {
+    val i = k0 +% k -% 1u64
+    if (i < ends.len) {
+      val to = (ends[i] & OFFSET).toU64() +% by
+      if (to < out.len) { out[to] = d }
+    }
+  }
+  o
+}
+
+// Where `putTape` is: the record to write next, where it starts, and the bytes written.
+internal data Progress(val row: U64, val start: U64, val at: U64)
+
+// Writes the records of a rectangular tape from `pr` on. PLAIN: all are written; FULL: `out` is
+// (call again with a larger one that begins with the same bytes); REJECTED: a formula in field
+// `column` of the record at `pr`.
+internal const REJECTED: U64 = 3u64
+
+@noabort(strict)
+internal fun putTape(inp: &Bytes, ends: &Slice<U32>, width: U64, from: U8, lenient: Bool,
+  skipBlank: Bool, y: &Style, pr: &mut Progress, out: &mut Bytes, column: &mut U64): U64 {
+  if (width == 0u64) { return PLAIN }
+  val rows = ends.len / width
+  // records may be copied whole
+  val whole = from == y.delim && !y.quoteAll && y.formulas == KEEP
+  // or copied and given the other delimiter
+  val swap = from != y.delim && !y.quoteAll && y.formulas == KEEP && !lenient
+  var looked = false
+  var clash = 0u64 // the new delimiter is not in `start .. clash`
+  var start = pr.start
+  var at = pr.at
+  var run = start // the records from here to `start` are to be copied
+  var odd = 0u64 // no quote or BOM is in `start .. odd`
+  var known = false
+  var trust = true // the last record with quotes could be copied whole
+  for (r in pr.row until rows) {
+    val last = r *% width +% (width -% 1u64)
+    if (last >= ends.len) { return PLAIN }
+    val end = (ends[last] & OFFSET).toU64()
+    if (!known || odd < start) {
+      odd = oddFrom(inp, start)
+      known = true
+    }
+    var copy = whole && !(width == 1u64 && end == start)
+    if (odd < end) {
+      if (lenient) {
+        copy = false
+      } else if (copy && trust) {
+        trust = canonical(inp, ends, last -% (width -% 1u64), width, start, from)
+        copy = trust
+      } else {
+        // it is taken apart; try the next one
+        copy = false
+        trust = (r & 7u64) == 0u64
+      }
+    }
+    val next = recordStart(inp, end, skipBlank)
+    var done = false
+    if (swap && odd >= end && !(width == 1u64 && end == start)) {
+      if (!looked || clash < start) {
+        clash = byteFrom(inp, start, y.delim)
+        looked = true
+      }
+      if (clash >= end) {
+        var o = putSwapped(out, at, inp, start, end, ends, r *% width, width, y.delim)
+        if (o == NO_ROOM) { return FULL }
+        o = putEnding(out, o, y.crlf)
+        if (o == NO_ROOM) { return FULL }
+        at = o
+        run = next
+        pr = Progress(r +% 1u64, next, at)
+        done = true
+      }
+    }
+    // its line end is the one to write
+    val same = if (y.crlf) { next -% end == 2u64 && isCrLf(inp, end) }
+    else { next -% end == 1u64 && end < inp.len && inp[end] == LF }
+    if (!done && !(copy && same)) {
+      // the run before, then this record
+      var o = putAll(out, at, inp, run, if (copy) { end } else { start })
+      if (o == NO_ROOM) { return FULL }
+      if (!copy) {
+        var s = start
+        for (k in 0u64 until width) {
+          val i = r *% width +% k
+          if (i < ends.len) {
+            val x = ends[i]
+            val e = (x & OFFSET).toU64()
+            if (k > 0u64) { o = putByte(out, o, y.delim) }
+            if (y.formulas == REJECT && s < e && e <= inp.len) {
+              if (formulaLead(leadOf(inp.sub(s, e - s), x >= FLAG, lenient))) {
+                pr = Progress(r, start, at)
+                column = k
+                return REJECTED
+              }
+            }
+            o = putRaw(out, o, inp, s, e, x >= FLAG, lenient, width == 1u64, y)
+            if (o > out.len) { return FULL }
+            s = e +% 1u64
+          }
+        }
+      }
+      o = putEnding(out, o, y.crlf)
+      if (o == NO_ROOM) { return FULL }
+      at = o
+      run = next
+      pr = Progress(r +% 1u64, next, at)
+    }
+    start = next
+  }
+  val o = putAll(out, at, inp, run, start)
+  if (o == NO_ROOM) { return FULL }
+  pr = Progress(rows, start, o)
+  PLAIN
+}
+
+// The bytes that `putTape` writes for all of a tape that begins at `from`, and the number of
+// formulas, which `REJECT` refuses.
+@noabort(strict)
+internal fun tapeBytes(inp: &Bytes, from: U64, ends: &Slice<U32>, width: U64, lenient: Bool,
+  skipBlank: Bool, y: &Style): (U64, U64) {
+  if (width == 0u64) { return (0u64, 0u64) }
+  var total = 0u64
+  var formulas = 0u64
+  var s = from
+  var k = 0u64
+  for (i in 0u64 until ends.len) {
+    val x = ends[i]
+    val e = (x & OFFSET).toU64()
+    if (s < e && e <= inp.len && formulaLead(leadOf(inp.sub(s, e - s), x >= FLAG, lenient))) {
+      formulas = formulas +% 1u64
+    }
+    total = total +% rawBytes(inp, s, e, x >= FLAG, lenient, width == 1u64, y)
+    k = k +% 1u64
+    if (k == width) {
+      k = 0u64
+      s = recordStart(inp, e, skipBlank)
+      total = total +% (if (y.crlf) { 2u64 } else { 1u64 })
+    } else {
+      s = e +% 1u64
+      total = total +% 1u64
+    }
+  }
+  (total, formulas)
+}

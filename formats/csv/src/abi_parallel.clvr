@@ -1,0 +1,14 @@
+package csv
+
+// The exports that need the runtime's threads (`clv_par_for` of runtime/clever_rt.c), apart from
+// abi.clvr so that its library and Wasm module need nothing.
+
+@noabort(strict)
+export fun clever_csv_work_size(len: U64): U64 =
+  csvWorkSize(len)
+
+@noabort(strict)
+export fun clever_csv_index_parallel(inp: &Bytes, delim: U8, flags: U32, limits: &Slice<U64>,
+  work: &mut Slice<U64>, ends: &mut Slice<U32>, firsts: &mut Slice<U32>,
+  info: &mut Slice<U64>): U32 =
+  csvIndexParallel(inp, delim, flags, limits, work, ends, firsts, info)

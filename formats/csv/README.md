@@ -1,327 +1,60 @@
 # clever-csv
 
-CSV parsing and serialization written in CleverLang: configurable delimiters, strict and
-lenient modes, errors with byte offsets, optional limits for untrusted input. No
-dependencies, no `unsafe`, no `extern`, no capabilities.
+A CSV (RFC 4180) indexer, validator, parser and writer in CleverLang. It reads 64 bytes at a time,
+keeps every field where it is in the input, and comes as a CleverLang package, a native library with a
+plain C ABI, a WebAssembly module without imports, and bindings for
+[Python, Rust, JavaScript, Java, Go and Swift](#other-languages).
 
-Preview. CleverLang only: there is no C ABI.
-
-It is not built like the official format libraries: it allocates, returns owned values and
-can trap when the program's heap limit is reached. It is not `@noabort(strict)` and has no
-`export fun`, so it is called from CleverLang only, not from C, Rust, Python or JavaScript.
-
-Version 0.1.1. Before the first release, as of 2026-12-25, we found no CSV package
-in the CleverLang registry or in the `cleverlang` organization
-([research notes](https://github.com/cleverlang/clever-libs/blob/main/formats/csv/docs/research.md)).
-
-## Install
-
-Requires CleverLang 0.4.2. The published package is `@shrirajpawar4/csv`. In a directory with a `clever.toml`:
-
-```sh
-clever-pkg add @shrirajpawar4/csv    # pins the version's hash and `caps = []` in clever.toml
-clever lock --accept                 # records the dependency's trust surface in clever.lock
-clever build --release
-```
-
-The package is imported as `csv`. To use a clone of clever-libs instead, depend on the package's path:
+- **Fast.** On one core of an Apple M5 Max a 50 MB file is validated at 9 GB/s, parsed into a table
+  at 4 GB/s and written again at 4 GB/s; its tape is made at 35 GB/s on all cores. It is faster than
+  Rust's `csv` 1.4.0 in every cell of [BENCHMARKS.md](BENCHMARKS.md). The `simd-csv` crate is faster
+  in a few: reading record by record, and files of very long fields.
+- **Total on untrusted input.** The engine (`src/core`, `src/engine.clvr`) allocates nothing. All 12
+  exports are `@noabort(strict)`: proven free of traps, with no trap site and no trap call left. A buffer that is too short is an answer, never a write past it. There is no `unsafe` and no
+  `extern`.
+- **Laws about the code that runs.** The kernel proves that the bitmask formulas of a block take
+  exactly the steps of the byte-at-a-time grammar: the state at every byte, the ends of fields, the
+  bytes that strict CSV refuses, and which fields hold a doubled quote.
+- **Exact errors.** A failure has its kind, byte offset, record and field.
+- **Strict unless told otherwise.** A quote inside an unquoted field, a byte after a closing quote,
+  records of different widths and a quote that is never closed are errors. The first two are let
+  through by `lenient`, the third by `flexible`, the last by nothing.
 
 ```toml
 [deps]
 csv = { path = "../clever-libs/formats/csv", caps = [] }
 ```
 
-`caps = []` states that the package is handed no file system, network, clock or randomness;
-the compiler enforces it.
+## Reading
 
-## Quick start
-
-```clever
-package quickstart
-
-import csv.*
-
-@limits(heap = 256 MiB)
-
-fun main(io: Io): U8 {
-  val (out, _, _, _, _, _, _, _) = io
-  val result = parse(b"name,quote\r\nAda,\"said \"\"hi\"\"\"\r\n")
-  when (result) {
-    is Ok -> {
-      val field = result.value.get(1u64, 1u64)
-      when (field) {
-        is Ok -> {
-          out.println(field.value)
-          if (field.value == b"said \"hi\"") { 0u8 } else { 1u8 }
-        }
-        is Err -> 1u8
-      }
-    }
-    is Err -> 1u8
-  }
-}
-```
-
-A build has a heap limit of 64 MiB unless the program says otherwise. The program sets it,
-not the library, with `@limits(heap = ..)` after the imports of its entry file. Reaching the
-limit ends the process with a trap; it is not an error value.
-
-### Header names
-
-With `hasHeader`, the first record is the header. Row numbers of a `Table` then start at the
-record after it. Duplicate header names are an error.
+`parse` gives a `Table`: the input and four bytes a field. `get` copies a field out; `fieldSlice`
+lends it to a function, without a copy.
 
 ```clever
-package headers
+package reading
 
 import csv.*
 
 fun main(io: Io): U8 {
-  val config = parseConfig().copy(hasHeader = true)
-  val result = parseWith(b"name,born\nAda,1815\nGrace,1906\n", config)
-  when (result) {
-    is Err -> 1u8
-    is Ok -> {
-      val born = result.value.getByName(1u64, b"born")
-      when (born) {
-        is Err -> 1u8
-        is Ok -> if (born.value == b"1906" && result.value.rowCount() == 2u64 &&
-                     result.value.findColumn(b"name") == Some(0u64)) { 0u8 } else { 1u8 }
-      }
-    }
-  }
+  val input = b"name,born,score\r\nAda,1815,9.5\r\n\"Grace \"\"G\"\" Hopper\",1906,\"8,25\"\r\n"
+  val table = parseWith(input, parseConfig().copy(hasHeader = true))!!
+  val born = table.requireColumn(b"born")!!
+  val name = table.get(1u64, 0u64)!!
+  val year = table.getI64(0u64, born)!!
+  val score = table.getF64(0u64, 2u64)!!
+  // the bytes of the field in the input, not a copy
+  val comma = table.fieldSlice(1u64, 2u64) { f -> if (f[1u64] == 44u8) { 1u64 } else { 0u64 } }!!
+  if (table.rowCount() == 2u64 && name == b"Grace \"G\" Hopper" && year == 1815i64 && score == 9.5 &&
+      comma == 1u64) { 0u8 } else { 1u8 }
 }
 ```
 
-### One record at a time
+CleverLang has no returned borrows, so `fieldSlice` cannot hand out a slice: it calls a function
+that answers a `U64`. `fieldSpan` gives the offset and length in `Table.input()` instead. A field
+that holds doubled quotes is decoded when it is asked for, every time; `fieldSlice` then lends a
+copy, and `Span.escaped` says so.
 
-`Reader` does not build a table, so its memory use beyond the input is bounded by the
-largest record. The input itself must still be in memory, and every call of `next` must be
-given the same input. With `hasHeader`, the first record it delivers is the header.
-
-```clever
-package streaming
-
-import csv.*
-
-fun main(io: Io): U8 {
-  val input = b"a,1\nb,2\nc,3\n"
-  val made = reader(parseConfig())
-  when (made) {
-    is Err -> 1u8
-    is Ok -> {
-      var r = made.value
-      var rec = record()
-      var count = 0u64
-      var more = true
-      while (more) decreases (input.len + 1u64 -% count) {
-        val got = r.next(input, rec)
-        when (got) {
-          is Err -> return 1u8
-          is Ok -> more = got.value
-        }
-        if (more) {
-          if (rec.len() != 2u64) { return 1u8 }
-          count = count + 1u64
-        }
-      }
-      if (count == 3u64) { 0u8 } else { 1u8 }
-    }
-  }
-}
-```
-
-### Writing
-
-Every record ends with the line ending, CR LF by default. A field is quoted when `quoteAll`
-is set; when it holds the delimiter, a quote, CR or LF; when it is the only field of its
-record and is empty; or when it begins with the bytes of a BOM. A call that fails writes
-nothing.
-
-```clever
-package serializing
-
-import csv.*
-
-fun row(a: &Bytes, b: &Bytes): Buf<Bytes> {
-  var r = Buf<Bytes>()
-  r.push(a.toBuf())
-  r.push(b.toBuf())
-  r
-}
-
-fun main(io: Io): U8 {
-  var rows = Buf<Buf<Bytes>>()
-  rows.push(row(b"id", b"note"))
-  rows.push(row(b"1", b"a, \"b\""))
-  val text = serialize(rows)
-  when (text) {
-    is Err -> 1u8
-    is Ok -> if (text.value == b"id,note\r\n1,\"a, \"\"b\"\"\"\r\n") { 0u8 } else { 1u8 }
-  }
-}
-```
-
-`writeRecord` never grows the buffer. When the record does not fit, the error is
-`BufferTooSmall`, its `offset` field holds the number of bytes needed, and the buffer is
-unchanged. It does allocate a temporary buffer of the record's size.
-
-```clever
-package fixedbuffer
-
-import csv.*
-
-fun add(rec: &mut Buf<Bytes>, field: &Bytes) {
-  rec.push(field.toBuf())
-}
-
-fun main(io: Io): U8 {
-  var rec = Buf<Bytes>()
-  add(rec, b"abc")
-  add(rec, b"def")
-  var small = Bytes.zeros(4u64)
-  val failed = writeRecord(small, 0u64, rec, writeConfig())
-  when (failed) {
-    is Ok -> 1u8
-    is Err -> {
-      if (failed.error.kind != ErrorKind.BufferTooSmall || failed.error.offset != 9u64) {
-        return 1u8
-      }
-      var enough = Bytes.zeros(failed.error.offset)
-      val wrote = writeRecord(enough, 0u64, rec, writeConfig())
-      when (wrote) {
-        is Err -> 1u8
-        is Ok -> if (wrote.value == 9u64 && enough == b"abc,def\r\n") { 0u8 } else { 1u8 }
-      }
-    }
-  }
-}
-```
-
-`serialize`, `serializeWith`, `serializeWithHeader` and `Table.serialize` require every
-record to have the same number of fields and otherwise return `InconsistentWidth`. To write
-records of different widths, such as a table parsed with `flexible`, call `appendRecord`
-for each.
-
-## Functions
-
-Inputs are byte slices; row and column numbers start at 0. A failure is a `CsvError` value
-(see Errors below); a call that fails returns no partial result.
-
-Reading:
-
-- `parse(input)`: a `Table` of all records with the default options; fails on a malformed quote or on records of different widths.
-- `parseWith(input, config)`: the same with your options.
-- `validate(input, config)`: the number of records, the header included, after the same checks; stores no contents except header names.
-- `parseConfig()`: the default `ParseConfig`.
-- `reader(config)`: a `Reader`; fails when the delimiter is not valid.
-- `Reader.next(input, record)`: puts the next record into `record`; false at the end. After an error every later call returns the same error.
-- `record()`: an empty `Record`.
-- `Record.len()`: the number of fields.
-- `Record.get(col)`: a copy of a field; `ColumnOutOfRange` when there is none.
-- `Record.clear()`: removes the fields, keeping the storage.
-
-The parsed table (row numbers do not count the header):
-
-- `Table.rowCount()`: the number of rows.
-- `Table.columnCount(row)`: the number of fields of a row; `RowOutOfRange`.
-- `Table.get(row, col)`: an owned copy of a field; `RowOutOfRange` or `ColumnOutOfRange`.
-- `Table.fieldEquals(row, col, b)`: whether the field is exactly `b`, without a copy.
-- `Table.appendField(out, row, col)`: appends the field to a `Buf<U8>` and returns its length.
-- `Table.hasHeader()`: whether a header was read.
-- `Table.headerCount()`: the number of header names, 0 without a header.
-- `Table.header(col)`: a copy of a header name; `ColumnOutOfRange`.
-- `Table.findColumn(name)`: the column with that header name, or null.
-- `Table.requireColumn(name)`: the same, failing with `MissingHeader` or `MissingColumn`.
-- `Table.getByName(row, name)`: the field of a row in that column.
-- `Table.serialize(config)`: the table as bytes, the header first if there is one; `InconsistentWidth` when rows differ in width.
-
-Writing (`rows` is a `Buf<Buf<Bytes>>`, `rec` a `Buf<Bytes>`):
-
-- `writeConfig()`: the default `WriteConfig`.
-- `serialize(rows)`: bytes, with `writeConfig()`; all rows must have the same width.
-- `serializeWith(rows, config)`: the same with your options.
-- `serializeWithHeader(header, rows, config)`: the header, then the rows.
-- `serializedSize(rows, config)`: the number of bytes, without writing.
-- `recordSize(rec, config)`: the size of one record with its line ending.
-- `appendRecord(out, rec, config)`: appends one record to a `Buf<U8>` and returns its length; on an error `out` is unchanged.
-- `writeRecord(out, at, rec, config)`: writes into a fixed `Bytes` from offset `at` and returns the new offset; `BufferTooSmall` with the needed size, nothing written.
-
-Types: `Table`, `Record`, `Reader`, `ParseConfig`, `WriteConfig`,
-`CsvError(kind, offset, row, column)` with `message()`, and the enums `ErrorKind`,
-`LineEnding` and `FormulaPolicy`.
-
-## Laws
-
-The package is partly verified. "Proven" holds for every input of the law's types; "tested"
-means run on generated inputs, not proven. The trusted base and what no law states are in
-[docs/verification.md](https://github.com/cleverlang/clever-libs/blob/main/formats/csv/docs/verification.md).
-
-### Proven by Lean
-
-- `quoted_roundtrip`: a field written between quotes is read back by the parser's transition function, which leaves exactly the rest of the input.
-- `plain_roundtrip`: the same for a field that needs no quotes.
-
-Both speak about a list model of a field, not about the byte buffers of the parser and writer.
-
-### Proven by the Clever kernel
-
-- `step_valid`: a step from a valid state gives a valid state.
-- `strict_never_lenient`: strict mode refuses a stray quote and a byte after a closing quote.
-- `quoting_covers_structure`: a byte the writer does not quote for is read as contents.
-- `quoted_stays`: inside quotes a byte leaves the parser inside quotes or just after one.
-- `no_silent_drop`: a byte that is not a quote, ends nothing and raises no error is part of the field.
-- `quote_never_delimits`: a quote never ends a field, and a valid delimiter is ASCII.
-- `plain_run_is_step`: the bytes copied as one run of an unquoted field are those the transition function keeps in it.
-- `quoted_run_is_step`: the same inside quotes.
-- `stops_is_special`: the parser's run search and the writer's quoting rule name the same bytes.
-- `addSize_overflow`: the writer's size sum answers null exactly when it would wrap.
-- `addSize_value`: otherwise it answers the sum.
-
-Also proven, as postconditions: the writer's size loop equals its recursive definition
-(`bodySize`), and a loop of `step` over a buffer equals its own (`scanStates`, a loop apart
-from the parser's).
-
-### Tested, not proven
-
-- `parse_is_spec`: the parser agrees with a byte-at-a-time version, on random bytes.
-- `parse_is_spec_csv`: the same on inputs built from CSV's own characters.
-- `find_stop_agrees`: the search for a delimiter, quote, CR or LF, 64 bytes at a time, agrees with a byte loop.
-- `find_quote_agrees`: the same for the search for a quote.
-- `utf8_offset_agrees`: a UTF-8 error offset is found exactly when the bytes are not UTF-8.
-- `rows_roundtrip`: written rows parse back to the same rows and are written again as the same bytes.
-- `record_size_matches`: `recordSize` equals what `appendRecord` appends.
-- `write_matches_append`: `writeRecord` puts what `appendRecord` appends, or leaves the buffer.
-- `validate_agrees`: `validate` gives the record count or error of `parseWith`.
-- `reader_agrees`: `Reader` delivers the records and error of `parseWith`.
-- `Eq.symmetric<Str>`, `Eq.transitive<Str>`: equality of the list type the laws use.
-
-## Errors
-
-Failures are values of type `CsvError(kind, offset, row, column)`. `offset` is a 0-based
-byte offset into the input, a BOM included; `row` and `column` are 0-based, and the header
-is row 0 while parsing. `message()` returns a fixed text for the kind.
-
-Each entry below says what `offset`, `row` and `column` hold for that `ErrorKind`; they are 0 where not listed.
-
-- `InvalidDelimiter`: none.
-- `UnterminatedQuote`: the opening quote; row and column of the field.
-- `UnexpectedQuote`: the quote; row, column.
-- `InvalidAfterQuote`: the byte after the closing quote; row, column.
-- `InconsistentWidth`: parsing: start of the record; row; first missing or extra column. Writing: offset 0.
-- `DuplicateHeader`: the second field of that name; its column.
-- `MissingHeader`, `MissingColumn`: none.
-- `RowOutOfRange`: the row asked for (not counting the header), and the column or 0.
-- `ColumnOutOfRange`: the row and column asked for (row 0 for a header or a `Record`).
-- `InvalidUtf8`: the first byte that starts no valid sequence.
-- `FieldTooLong`: the first byte over the limit; row, column.
-- `TooManyColumns`: the delimiter that starts the field over the limit (the record's start when the limit is 0); row, column.
-- `TooManyRecords`: start of the record over the limit; row.
-- `EmptyRecord`: writing: row.
-- `BufferTooSmall`: `offset` is the number of bytes needed.
-- `SizeOverflow`, `FormulaRejected`: writing: row, column (for `SizeOverflow` the column may be 0).
-
-While writing, `row` counts records of the output, so a header is row 0.
+An error is a value:
 
 ```clever
 package errors
@@ -329,159 +62,216 @@ package errors
 import csv.*
 
 fun main(io: Io): U8 {
-  val (out, _, _, _, _, _, _, _) = io
-  val result = parse(b"a,b\nc,\"d")
-  when (result) {
+  val got = parse(b"a,b\n1,\"2\"x\n")
+  when (got) {
     is Ok -> 1u8
-    is Err -> {
-      val e = result.error
-      out.println(e.message())
-      if (e.kind == ErrorKind.UnterminatedQuote && e.offset == 6u64 && e.row == 1u64 &&
-          e.column == 1u64) { 0u8 } else { 1u8 }
-    }
+    is Err -> if (got.error.kind == ErrorKind.InvalidAfterQuote && got.error.offset == 9u64 &&
+                  got.error.row == 1u64 && got.error.column == 1u64) { 0u8 } else { 1u8 }
   }
 }
 ```
 
-After a `Reader` returns an error, every later call returns the same error.
-
-## Configuration
-
-Start from `parseConfig()` or `writeConfig()` and change fields with `copy`.
-
-`ParseConfig` fields, with their defaults:
-
-- `delimiter` (default `44`, comma): any ASCII byte except quote, CR and LF.
-- `lenient` (default `false`): accept stray quotes and bytes after a closing quote.
-- `hasHeader` (default `false`): the first record is a header.
-- `flexible` (default `false`): records may have different numbers of fields.
-- `skipBlankLines` (default `false`): skip empty lines.
-- `skipBom` (default `true`): skip a leading BOM.
-- `requireUtf8` (default `false`): refuse input that is not UTF-8.
-- `maxFieldBytes` (default no limit): longest decoded field.
-- `maxColumns` (default no limit): most fields in a record.
-- `maxRecords` (default no limit): most records, the header included.
-
-`WriteConfig` fields, with their defaults:
-
-- `delimiter` (default `44`, comma): any ASCII byte except quote, CR and LF.
-- `lineEnding` (default `LineEnding.CrLf`): or `LineEnding.Lf`.
-- `quoteAll` (default `false`): quote every field.
-- `formulas` (default `FormulaPolicy.Keep`): `Keep`, `Reject` or `Prefix`; see Security below.
-
-The quote character is always `"`.
+A `Reader` gives one record at a time of an input in memory. A `ChunkReader` takes the input in
+pieces of any size, cut anywhere, so a file may be larger than memory: it holds the last piece and
+the record that is not complete yet.
 
 ```clever
-package configured
+package pieces
 
 import csv.*
 
 fun main(io: Io): U8 {
-  val read = parseConfig().copy(
-    delimiter = 59u8,
-    skipBlankLines = true,
-    requireUtf8 = true,
-    maxFieldBytes = 1024u64,
-    maxColumns = 100u64,
-    maxRecords = 10_000u64
-  )
-  val result = parseWith(b"a;b\n\nc;d\n", read)
-  when (result) {
-    is Err -> 1u8
-    is Ok -> {
-      val write = writeConfig().copy(delimiter = 9u8, lineEnding = LineEnding.Lf)
-      val text = result.value.serialize(write)
-      when (text) {
-        is Err -> 1u8
-        is Ok -> if (text.value == b"a\tb\nc\td\n") { 0u8 } else { 1u8 }
-      }
+  var reader = chunkReader(parseConfig())!!
+  var rec = record()
+  var sum = 0i64
+  // cut in the middle of a number, a CR LF and a doubled quote
+  for (piece in 0u64 until 4u64) {
+    if (piece == 0u64) { reader.feed(b"1,a\r\n2")!! }
+    if (piece == 1u64) { reader.feed(b"0,b\r")!! }
+    if (piece == 2u64) { reader.feed(b"\n300,\"c\"")!! }
+    if (piece == 3u64) { reader.feed(b"\"d\"\r\n")!! }
+    if (piece == 3u64) { reader.finish() }
+    // every record that is complete now
+    for (turn in 0u64 until 100u64) {
+      if (!reader.next(rec)!!) { break }
+      sum = sum + rec.getI64(0u64)!!
     }
   }
+  if (sum == 321i64) { 0u8 } else { 1u8 }
 }
 ```
 
-## Behavior
+`parseParallel` and `parseOwnedParallel` use all cores and give the same table and the same errors.
+They help from about a megabyte on; what is flexible, lenient where it matters, malformed or limited
+in field length is parsed on one core after all. A program that contains a call of them gets the
+allocator for threads in all of its code, which makes `get` about twice as slow.
 
-- Line ends: outside quotes CR, LF and CR LF each end a record; they may be mixed.
-- Final line end: optional; it does not start another record.
-- Empty input, or a BOM only: zero records (and, with `hasHeader`, no header).
-- Blank line: one record with one empty field; with `skipBlankLines` it is skipped. A line holding `""` is not blank.
-- `a,`: two fields, the second empty.
-- Quote inside an unquoted field: strict: `UnexpectedQuote`. Lenient: an ordinary byte.
-- Byte after a closing quote: strict: `InvalidAfterQuote`. Lenient: kept, and the rest of the field is read as unquoted, so `"a"b` is `ab`.
-- End of input inside quotes: `UnterminatedQuote` in both modes; the offset is that of the opening quote.
-- Spaces: data; never trimmed.
-- BOM: a leading EF BB BF is skipped unless `skipBom` is false.
-- NUL and other bytes: data.
+## Writing
 
-Fields are bytes. UTF-8 is not required unless `requireUtf8` is set.
+```clever
+package writing
 
-## Security
+import csv.*
 
-Parsing untrusted input is memory-safe by the language's checks, but the default
-configuration has no limits: set `maxFieldBytes`, `maxColumns` and `maxRecords`, bound the
-size of the input before reading it, and choose the program's heap limit.
+fun main(io: Io): U8 {
+  // a table goes out with another delimiter, without building rows
+  val table = parse(b"id,note\r\n1,\"a, \"\"b\"\"\"\r\n")!!
+  val tabs = table.serialize(writeConfig().copy(delimiter = 9u8, lineEnding = LineEnding.Lf))!!
+  // rows that the program made; a cell that a spreadsheet would run gets a ' before it
+  var rows = Buf<Buf<Bytes>>()
+  var row = Buf<Bytes>()
+  row.push(b"=1+1")
+  row.push(b"")
+  rows.push(row)
+  val safe = serializeWith(rows, writeConfig().copy(formulas = FormulaPolicy.Prefix))!!
+  if (tabs == b"id\tnote\n1\t\"a, \"\"b\"\"\"\n" && safe == b"'=1+1,\r\n") { 0u8 } else { 1u8 }
+}
+```
 
-A spreadsheet may run a field that starts with `=`, `+`, `-`, `@`, TAB or CR as a formula.
-The writer keeps such fields as they are by default. Set
-`formulas = FormulaPolicy.Reject` or `FormulaPolicy.Prefix` when the output may be opened in
-a spreadsheet and the data is not trusted. `Prefix` puts `'` before the field, which changes
-the data.
+A field is quoted when it holds the delimiter, a quote, CR or LF, when it is empty and alone in its
+record, when it begins with the bytes of a BOM, or always with `quoteAll`. A call that fails writes
+nothing.
 
-See [docs/security.md](https://github.com/cleverlang/clever-libs/blob/main/formats/csv/docs/security.md). To report a vulnerability see
-[SECURITY.md](https://github.com/cleverlang/clever-libs/blob/main/SECURITY.md).
+## The engine, for callers that bring the buffers
 
-## Limitations
+`csvIndex` writes the tape: for each field the offset of the byte that ends it, as a `U32`, with the
+top bit set when the field has to be unescaped. The same functions are the C ABI (`clever_csv_*`).
+There is no C to compile: the library is made by direct LLVM (`clever c --llvm`, `opt`, `llc`), and only
+its header, [include/clever_csv.h](include/clever_csv.h), is in git.
 
-- Called from CleverLang only: there is no `export fun`, and it is not `@noabort(strict)`. It allocates, returns owned values and can trap at the heap limit.
-- The whole input must be in memory. There is no chunked or incremental input.
-- A `Table` holds a decoded copy of all fields, an 8-byte offset for each field and another for each record, besides your input.
-- `Table.serialize` and the `serialize*` functions refuse records of different widths; use `appendRecord`.
-- The quote character is fixed, and there is no escape character other than a doubled quote.
-- `writeRecord` allocates a temporary buffer.
-- The heap limit, 64 MiB by default, is set by the program that uses the library.
-- No type conversion, comment lines, trimming or dialect detection.
+```sh
+tools/dist.sh        # out/dist: libclever_csv.a, .dylib or .so, clever_csv.h, two Wasm modules
+cc -Iinclude app.c out/dist/libclever_csv.a -o app
+```
 
-## Compatibility
+With `-Lout/dist -lclever_csv` the linker takes the shared library, which the program then has to find
+when it starts (`-Wl,-rpath,..`). For other machines, and as packages:
+`python3 tools/ffi/ship.py formats/csv` in the root of the repository.
 
-- CleverLang 0.4.2 and Lean 4.34.0 (the latter only to check the proofs).
-- Accepted by the registry's compiler commit 13b0f86 (checked locally with `tests/registry.sh`).
-- Built and tested on macOS arm64 and, in the CI of [its development repository](https://github.com/shrirajpawar4/clever-csv), Linux x86-64. Other targets, including WebAssembly, are untested.
-- The format follows RFC 4180, with the extensions listed under Behavior. Line ends written by default are CR LF.
+```c
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#include "clever_csv.h"
 
-## Benchmarks
+int main(void) {
+  const char *text = "a,\"b \"\"c\"\"\"\r\nd,e\r\n";
+  const uint8_t *in = (const uint8_t *)text;
+  uint64_t n = strlen(text), room = clever_csv_index_size(n), info[8];
+  uint32_t *ends = malloc(4 * room);
+  /* 8: skip a BOM; no limits; info: fields, records, width, offset of the first record, .. */
+  uint32_t code = clever_csv_index(in, n, ',', 8, NULL, 0, ends, room, NULL, 0, info, 8);
+  assert(code == 0 && info[0] == 4 && info[1] == 2 && info[2] == 2);
+  uint64_t span[3];
+  uint8_t field[64];
+  assert(clever_csv_field(in, n, ends, info[0], info[3], 8, 1, 1, span, 3) && span[2] == 1);
+  uint64_t len = clever_csv_unescape_field(in + span[0], span[1], field, sizeof field);
+  assert(len == 5 && memcmp(field, "b \"c\"", 5) == 0);
+  free(ends);
+  return 0;
+}
+```
 
-Medians of one run on an Apple M4 (CleverLang 0.4.2, built through C), from
-[BENCHMARKS.md](https://github.com/cleverlang/clever-libs/blob/main/formats/csv/BENCHMARKS.md), which has the method, the ranges and all
-numbers. 20 to 50 MB files.
+| CleverLang | C | |
+|---|---|---|
+| `csvIndexSize`, `csvIndex` | `clever_csv_index_size`, `clever_csv_index` | the tape of an input |
+| `csvValidate` | `clever_csv_validate` | the same checks without a tape |
+| `csvScanRow` | `clever_csv_scan_row` | the tape of one record, for streams |
+| `csvField`, `csvUnescapeField` | `clever_csv_field`, `clever_csv_unescape_field` | one field |
+| `csvFieldSize`, `csvWriteField` | `clever_csv_field_size`, `clever_csv_write_field` | write one field |
+| `csvSerializedSize`, `csvWriteTable` | `clever_csv_serialized_size`, `clever_csv_write_table` | write a tape |
+| `csvWorkSize`, `csvIndexParallel` | `clever_csv_work_size`, `clever_csv_index_parallel` | the tape, on all cores |
 
-Each workload gives parse and serialize times as here / Rust `csv` / Python `csv`.
+The parallel pair is in `src/abi_parallel.clvr`, not in the library: it needs the threads of the
+compiler's runtime (`runtime/clever_rt.c`). The flags and answers are the constants at the top of
+[src/engine.clvr](src/engine.clvr).
 
-- large (8 short columns, 50 MB): parse 79 / 108 / 514 ms; serialize 105 / 55 / 424 ms.
-- wide (10,000 columns): parse 27 / 15 / 116 ms; serialize 35 / 22 / 147 ms.
-- long (64 KiB fields): parse 1.6 / 8.4 / 63 ms; serialize 1.1 / 5.3 / 150 ms.
-- quoted: parse 21 / 31 / 113 ms; serialize 31 / 20 / 161 ms.
-- unicode: parse 29 / 31 / 140 ms (first two tie); serialize 36 / 21 / 114 ms.
+`clever_csv.simd.wasm` (SIMD128) and `clever_csv.wasm` (without) have no imports;
+[wasm/clever_csv.mjs](wasm/clever_csv.mjs) is a small wrapper for them.
 
-- Serialization is 1.6x to 1.9x slower than the Rust crate on every workload but `long`.
-- Parsing `wide` is 1.8x slower than the Rust crate, and validating it 1.3x slower.
-- On `large` and `unicode`, `validate` and the Rust loop are too close to tell apart.
-- A 1 KB file is parsed faster than by the Rust crate, but that mostly measures the cost of setting up its reader.
+## Other languages
 
-Behavior differences found by `tests/differential.py` (100,000 seeded inputs; none unexplained):
+Each of the bindings has `validate`, `parse` to a table with `get(row, column)`, `unescape` and
+`writeField`, in the manner of its language, with the options and the exact errors of the engine. They
+are over the library of `tools/dist.sh`, or the one that `tools/ffi/ship.py` puts in a package.
 
-- Python `csv`: its strict mode keeps a quote inside an unquoted field, which is refused here; its default mode and the Rust crate accept a quoted field that is never closed, refused here.
-- Rust `csv`: otherwise agrees on the inputs compared; it has no strict mode.
-- PapaParse: returns one more record for a final line end, picks one line end for the whole file, recovers differently from malformed quoting and does not refuse an unclosed quote.
+| | | |
+|---|---|---|
+| Python | [bindings/python](bindings/python/clever_csv/__init__.py) | `clever_csv.parse(b"a,b\n").get(0, 1)`; typed, `ctypes` |
+| Rust | [bindings/rust](bindings/rust/src/lib.rs) | `clever_csv::Table::parse(b"a,b\n")?.get(0, 1)`; borrows from the input |
+| JavaScript | [bindings/js](bindings/js/index.mjs) | `import { parse } from "@cleverlang/csv"`; Wasm, with types |
+| Java 22 | [bindings/java](bindings/java/src/main/java/dev/cleverlang/csv/CleverCsv.java) | `CleverCsv.parse(bytes).get(0, 1)`; `java.lang.foreign`, no JNI |
+| Go | [bindings/go](bindings/go/clevercsv.go) | `t, err := clevercsv.Parse(data)`, `t.Get(0, 1)`; cgo |
+| Swift | [bindings/swift](bindings/swift/Sources/CleverCsv/CleverCsv.swift) | `try Csv.parse(bytes).get(0, 1)` |
 
-These, and `tests/fuzz.py`, are tests, not proofs.
+Python and Java take the path of the shared library from `CLEVER_CSV_LIB`, Rust the directory of the
+static one from `CLEVER_CSV_LIB_DIR`; Go and Swift are told with `CGO_LDFLAGS=-L..` and `-Xlinker -L..`.
 
-## Development
+## Options, errors, functions
 
-See [docs/DEVELOPMENT.md](https://github.com/cleverlang/clever-libs/blob/main/formats/csv/docs/DEVELOPMENT.md). Changes are listed in
-[CHANGELOG.md](https://github.com/cleverlang/clever-libs/blob/main/formats/csv/CHANGELOG.md). More programs are in [examples/](https://github.com/cleverlang/clever-libs/tree/main/formats/csv/examples), and the
-design is described in [docs/architecture.md](https://github.com/cleverlang/clever-libs/blob/main/formats/csv/docs/architecture.md).
+`ParseConfig`: `delimiter` (any ASCII byte but a quote, CR and LF), `hasHeader`, `lenient`, `flexible`,
+`skipBlankLines`, `skipBom` (on), `requireUtf8`, `maxFieldBytes`, `maxColumns`, `maxRecords`.
+`WriteConfig`: `delimiter`, `lineEnding` (CR LF), `quoteAll`, `formulas` (`Keep`, `Reject`, `Prefix`).
+CR, LF and CR LF all end a record.
 
-## License
+`CsvError(kind, offset, row, column)` counts from 0; the header is record 0. The kinds are listed with
+the meaning of their numbers in [src/error.clvr](src/error.clvr). In `Table` and `Reader` bytes that
+are not UTF-8, wherever they are, come before any other error; a `ChunkReader` reports what it meets
+first.
 
-MIT, see [LICENSE](https://github.com/cleverlang/clever-libs/blob/main/formats/csv/LICENSE).
+| | |
+|---|---|
+| read | `parse`, `parseWith`, `parseOwned` (takes the input, no copy), `parseParallel`, `parseOwnedParallel`, `validate`, `validateWith` |
+| `Table` | `rowCount`, `columnCount`, `get`, `fieldSlice`, `fieldSpan`, `fieldEquals`, `appendField`, `getI64`, `getF64`, `getByName`, `input`, `serialize` |
+| header | `hasHeader`, `headerCount`, `header`, `headerSlice`, `headerSpan`, `findColumn` (a hash lookup), `requireColumn` |
+| `Reader`, `ChunkReader` | `reader`, `chunkReader`, `next`, `feed`, `finish` |
+| `Record` | `record`, `len`, `get`, `fieldSlice`, `fieldSpan`, `fieldEquals`, `getI64`, `getF64`, `bytes`, `clear` |
+| write | `serialize`, `serializeWith`, `serializeWithHeader`, `serializedSize`, `recordSize`, `appendRecord`, `writeRecord` |
+
+## Limits
+
+- An input, or with `ChunkReader` a piece and one record, is shorter than 2 GiB − 64 KiB
+  (`InputTooLarge`).
+- `parseWith` copies the input so that the table can keep it; `parseOwned` does not.
+- The API above the engine allocates. A program that passes its `@limits(heap = ..)` ends with a trap;
+  only the engine is `@noabort`.
+- Python's `csv` and Rust's `csv` accept a quoted field that the end of the input leaves open. Here it
+  is always an error: it is how a truncated file looks.
+
+## How it works
+
+`src/core/block.clvr` turns 64 bytes into masks of quotes, delimiters and line ends. A prefix xor of the
+quotes gives the bytes between quotes; word arithmetic gives the ends of fields, the starts of records,
+the fields with doubled quotes and the bytes that strict CSV refuses. `index.clvr` writes the ends as
+offsets and checks the widths. ASCII blocks need no UTF-8 check; the rest go through a lookup-table
+validator. A record with anything unusual in it (an error, a stray quote that `lenient` allows, a limit)
+is read again by `plain.clvr`, one byte at a time, which finds the exact error. The writer copies runs of
+records that would come out as they went in, and otherwise looks at 16 bytes at once.
+
+The parallel index looks at every chunk under both guesses, inside or outside quotes at its start, and
+picks the right one when the chunks before it are known.
+
+## Checked
+
+`tests/run.sh` runs all of it in half a minute; `--full` uses ten times the inputs.
+
+- **Laws** (`src/laws.clvr`): 18 proven by the Clever kernel for all inputs, among them `prefix_xor`,
+  `masks_step`, `masks_carry`, `masks_bad`, `masks_ends`, `held_step` and `doubled_step` (the masks
+  against the grammar), `entry_roundtrip` and `block_inside` (offsets), `short_room` and `other_room`
+  (what the writer may write). 4 more are tested on random inputs, not proven: `blocks_are_bytes`,
+  `write_quoted`, `decode_written` and `names_found`. The laws speak about words. That the vector code
+  makes the right masks, the UTF-8 validator, the parallel index and the loops that join blocks are
+  tested, not proven.
+- **No aborts**: `clever c --require-noabort`, no trap site, no trap call (`tests/noabort.sh`).
+- **7,150 unit checks**.
+- **An independent model** in Python (`tests/driver/model.py`): parse, validate, both readers, the
+  zero-copy accessors, the parallel parser and the writers on generated and mutated inputs, with the
+  `ChunkReader` cut at random places.
+- **Python's `csv` and Rust's `csv`** on the same inputs. The two classes of difference are the open quote
+  above and, in strict mode, quotes inside unquoted fields.
+- **The C ABI** against an oracle in C, in buffers of exactly their size (`tests/c/fuzz.c`): the library
+  that direct LLVM makes, and the C of the same engine, made for the test only, under ASan and UBSan; **both Wasm modules** against one in JavaScript (`tests/wasm/run.mjs`).
+- **The bindings** (`tests/bindings.sh`), and that the header in git is what the sources give.
+
+Contributed by Shriraj Pawar ([@shrirajpawar4](https://github.com/shrirajpawar4/clever-csv)); see
+[NOTICE](NOTICE). The license is **Apache-2.0 WITH LLVM-exception**, as for the repository.

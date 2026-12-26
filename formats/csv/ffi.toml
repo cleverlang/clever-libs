@@ -1,0 +1,8 @@
+[ffi]
+name = "csv"
+prefix = "clever_csv"
+version = "0.4.0"
+entry = "src/abi.clvr"
+description = "CSV index, validator, unescaper and writer (SIMD, zero allocation) in pure CleverLang (zero C)"
+wasm = true
+require_noabort = true

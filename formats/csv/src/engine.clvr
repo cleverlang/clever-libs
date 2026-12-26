@@ -1,0 +1,258 @@
+package csv
+
+import self.core.*
+
+// The engine for callers that bring the buffers: nothing here allocates, and no input, no size
+// of a buffer and no option can make it trap (`@noabort(strict)`). abi.clvr exports it to C and
+// Wasm under the names in its comments.
+//
+// The tape: one U32 for each field, the offset of the byte that ends it (a delimiter, the first
+// byte of a line end, or the end of the input). `CSV_ESCAPED` is set in it when the field begins
+// with a quote and `csvUnescapeField` is needed to read it. A field starts one byte after the
+// end before it; the first one of a record, after the line end (`csvField` does the arithmetic).
+
+/// Options of the reading functions, to be added up.
+const CSV_LENIENT: U32 = 1u32
+const CSV_FLEXIBLE: U32 = 2u32
+const CSV_SKIP_BLANK: U32 = 4u32
+const CSV_SKIP_BOM: U32 = 8u32
+const CSV_UTF8: U32 = 16u32
+/// `csvScanRow` only: more of the input may follow.
+const CSV_PARTIAL: U32 = 32u32
+
+/// Options of the writing functions, to be added up.
+const CSV_LF: U32 = 1u32
+const CSV_QUOTE_ALL: U32 = 2u32
+const CSV_FORMULA_REJECT: U32 = 4u32
+const CSV_FORMULA_PREFIX: U32 = 8u32
+
+/// Set in a tape entry whose field has to be unescaped.
+const CSV_ESCAPED: U32 = 0x8000_0000u32
+
+/// What the reading functions answer. For the errors from 3 on `info` says where.
+const CSV_OK: U32 = 0u32
+const CSV_ROOM: U32 = 1u32 // `ends` or `firsts` is too short
+const CSV_ARGUMENT: U32 = 2u32 // the delimiter, or a buffer that is shorter than it must be
+const CSV_UNTERMINATED_QUOTE: U32 = 3u32
+const CSV_UNEXPECTED_QUOTE: U32 = 4u32
+const CSV_INVALID_AFTER_QUOTE: U32 = 5u32
+const CSV_INCONSISTENT_WIDTH: U32 = 6u32
+const CSV_INVALID_UTF8: U32 = 7u32
+const CSV_FIELD_TOO_LONG: U32 = 8u32
+const CSV_TOO_MANY_COLUMNS: U32 = 9u32
+const CSV_TOO_MANY_RECORDS: U32 = 10u32
+const CSV_INPUT_TOO_LARGE: U32 = 11u32
+const CSV_MORE: U32 = 12u32 // `CSV_PARTIAL`: the record goes on after the input
+
+/// What the writing functions answer instead of an offset.
+const CSV_NO_ROOM: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+const CSV_FORMULA: U64 = 0xFFFF_FFFF_FFFF_FFFEu64
+
+/// The words of `info`: fields, records, fields of each record (0 when they may differ), offset
+/// of the first record, then for an error its offset, record and column, then the offset after
+/// what was read.
+const CSV_INFO: U64 = 8u64
+
+private inline fun rulesFrom(delim: U8, flags: U32, limits: &Slice<U64>): Rules {
+  var a = NO_LIMIT
+  var b = NO_LIMIT
+  var c = NO_LIMIT
+  if (limits.len >= 3u64) {
+    a = limits[0]
+    b = limits[1]
+    c = limits[2]
+  }
+  Rules(delim, flags & CSV_LENIENT != 0u32, flags & CSV_SKIP_BLANK != 0u32,
+    flags & CSV_FLEXIBLE != 0u32, flags & CSV_UTF8 != 0u32, a, b, c, flags & CSV_PARTIAL == 0u32,
+    flags & CSV_PARTIAL != 0u32)
+}
+
+private inline fun firstByte(inp: &Bytes, flags: U32): U64 {
+  val at = if (flags & CSV_SKIP_BOM != 0u32 && hasBom(inp)) { 3u64 } else { 0u64 }
+  if (flags & CSV_SKIP_BLANK != 0u32) { afterBlank(inp, at) } else { at }
+}
+
+private inline fun tell(info: &mut Slice<U64>, fields: U64, records: U64, width: U64, from: U64,
+  f: &Fault, next: U64) {
+  if (info.len >= 8u64) {
+    info[0] = fields
+    info[1] = records
+    info[2] = width
+    info[3] = from
+    info[4] = f.offset
+    info[5] = f.row
+    info[6] = f.column
+    info[7] = next
+  }
+}
+
+/// The entries that `csvIndex` may need for `len` bytes; far fewer do for real files, and
+/// `CSV_ROOM` tells when they do not.
+@noabort(strict)
+fun csvIndexSize(len: U64): U64 = if (len < MAX_INPUT) { len + SLACK + 1u64 } else { 0u64 }
+
+// The whole input. `limits` is empty or holds the most bytes of a field, fields of a record, and
+// records. `firsts` is only used with CSV_FLEXIBLE: the number of the first field of each record.
+/// Writes the tape of `inp`.
+@noabort(strict)
+fun csvIndex(inp: &Bytes, delim: U8, flags: U32, limits: &Slice<U64>, ends: &mut Slice<U32>,
+  firsts: &mut Slice<U32>, info: &mut Slice<U64>): U32 {
+  if (!okDelim(delim) || info.len < CSV_INFO) { return CSV_ARGUMENT }
+  val from = firstByte(inp, flags)
+  var st = scanFrom(from)
+  var fault = Fault(0u64, 0u64, 0u64)
+  val code = index(inp, NO_LIMIT, rulesFrom(delim, flags & ~CSV_PARTIAL, limits), st, ends, firsts,
+    fault)
+  tell(info, st.fields, st.records, st.width, from, fault, st.pos)
+  code.truncU32()
+}
+
+/// Every check of `csvIndex`, without a tape; `info` has the number of records.
+@noabort(strict)
+fun csvValidate(inp: &Bytes, delim: U8, flags: U32, limits: &Slice<U64>, info: &mut Slice<U64>)
+  : U32 {
+    if (!okDelim(delim) || info.len < CSV_INFO) { return CSV_ARGUMENT }
+    val from = firstByte(inp, flags)
+    var st = scanFrom(from)
+    var fault = Fault(0u64, 0u64, 0u64)
+    var none: Array<U32, 1> = [0u32; 1]
+    val code = count(inp, rulesFrom(delim, flags & ~CSV_PARTIAL, limits), st, none, fault)
+    tell(info, st.fields, st.records, st.width, from, fault, st.pos)
+    code.truncU32()
+  }
+
+// `row` is the number of the record, for the errors and the limit on records, and `width` the
+// number of fields it must have, 0 for any. At `at` 0 a BOM is skipped if asked for. The offset
+// after the record is in the last word of `info`; no fields: there is no record any more.
+/// The tape of the one record at `at`: to read an input record by record, or in pieces.
+@noabort(strict)
+fun csvScanRow(inp: &Bytes, at: U64, row: U64, width: U64, delim: U8, flags: U32,
+  limits: &Slice<U64>, ends: &mut Slice<U32>, info: &mut Slice<U64>): U32 {
+  if (!okDelim(delim) || info.len < CSV_INFO) { return CSV_ARGUMENT }
+  var from = at
+  if (at == 0u64 && flags & CSV_SKIP_BOM != 0u32 && hasBom(inp)) { from = 3u64 }
+  if (flags & CSV_SKIP_BLANK != 0u32) { from = afterBlank(inp, from) }
+  var fault = Fault(0u64, 0u64, 0u64)
+  if (from >= inp.len) {
+    tell(info, 0u64, 0u64, 0u64, inp.len, fault, inp.len)
+    return CSV_OK
+  }
+  var out = Row(0u64, from)
+  val code = scanRow(inp, from, row, width, rulesFrom(delim, flags, limits), ends, out, fault)
+  tell(info, out.fields, 1u64, out.fields, from, fault, out.next)
+  code.truncU32()
+}
+
+/// The words of `work` that `csvIndexParallel` needs for `len` bytes.
+@noabort(strict)
+fun csvWorkSize(len: U64): U64 = if (len < MAX_INPUT) { (len / CHUNK + 1u64) * WORDS } else { 0u64 }
+
+/// `csvIndex` on many cores: the same tape, `info` and errors. What is not plain, strict and
+/// rectangular CSV without a limit on fields is read on one core after all.
+@noabort(strict)
+fun csvIndexParallel(inp: &Bytes, delim: U8, flags: U32, limits: &Slice<U64>,
+  work: &mut Slice<U64>, ends: &mut Slice<U32>, firsts: &mut Slice<U32>, info: &mut Slice<U64>)
+  : U32 {
+    if (!okDelim(delim) || info.len < CSV_INFO) { return CSV_ARGUMENT }
+    val ru = rulesFrom(delim, flags & ~CSV_PARTIAL, limits)
+    val from = firstByte(inp, flags)
+    if (inp.len < MAX_INPUT && from < inp.len && !ru.flexible && ru.maxField == NO_LIMIT) {
+      val width = firstWidth(inp, from, delim, 0u64)
+      val need = chunksOf(inp.len, from)
+      // a blank line in a file of one column is a record, unless it is skipped
+      if (need <= work.len / 8u64 && width <= ru.maxColumns && !(ru.skipBlank && width == 1u64)) {
+        val size = 8u64 * need
+        if (size <= work.len) {
+          val (plain, fields, records, open) =
+            survey(inp, from, delim, width, ru.utf8, work.sub(0u64, size))
+          if (plain && records <= ru.maxRecords && fields <= ends.len) {
+            fill(inp, from, delim, fields, open, work.sub(0u64, size), 65536u64, ends)
+            tell(info, fields, records, width, from, Fault(0u64, 0u64, 0u64), inp.len)
+            return CSV_OK
+          }
+        }
+      }
+    }
+    csvIndex(inp, delim, flags, limits, ends, firsts, info)
+  }
+
+// `k` is the number of the field on the tape and `column` its place in the record; `from` is the
+// offset of the first record (`info`). `span` gets the offset and length of the contents, or with
+// a third word 1 those of the bytes that `csvUnescapeField` reads.
+/// Where a field is; false when there is none or `span` has not 3 words.
+@noabort(strict)
+fun csvField(inp: &Bytes, ends: &Slice<U32>, from: U64, flags: U32, k: U64, column: U64,
+  span: &mut Slice<U64>): Bool {
+  if (k >= ends.len || span.len < 3u64) { return false }
+  var at = from
+  if (k > 0u64) {
+    val before = (ends[k - 1u64] & OFFSET).toU64()
+    at = if (column == 0u64) { recordStart(inp, before, flags & CSV_SKIP_BLANK != 0u32) }
+    else { before +% 1u64 }
+  }
+  val x = ends[k]
+  val end = (x & OFFSET).toU64()
+  if (at > end || end > inp.len) { return false }
+  val n = end - at
+  val quoted = x < FLAG && n >= 2u64 && at < inp.len && inp[at] == QUOTE
+  span[0] = at +% select(quoted, 1u64, 0u64)
+  span[1] = n -% select(quoted, 2u64, 0u64)
+  span[2] = select(x >= FLAG, 1u64, 0u64)
+  true
+}
+
+/// The contents of the field written as `raw`, quotes and all, into `out`, which must be as long
+/// as `raw`; their length, or `CSV_NO_ROOM`.
+@noabort(strict)
+fun csvUnescapeField(raw: &Bytes, out: &mut Bytes): U64 {
+  if (out.len < raw.len) { return CSV_NO_ROOM }
+  if (raw.len >= 2u64 && raw[0u64] == QUOTE) { return decode(raw, out) }
+  copyRest(raw, 0u64, out, 0u64)
+}
+
+private inline fun styleFrom(delim: U8, flags: U32): Style = Style(delim, flags & CSV_LF == 0u32,
+  flags & CSV_QUOTE_ALL != 0u32,
+  if (flags & CSV_FORMULA_REJECT != 0u32) { REJECT } else if (flags & CSV_FORMULA_PREFIX != 0u32) { PREFIX }
+  else { KEEP })
+
+/// The bytes that `csvWriteField` writes. `only`: the field is alone in its record.
+@noabort(strict)
+fun csvFieldSize(field: &Bytes, only: Bool, delim: U8, flags: U32): U64 =
+  fieldBytes(field, only, styleFrom(delim, flags))
+
+// The caller writes delimiters and line ends. The delimiter must be one that `csvIndex` takes.
+/// Writes a field at `out[at ..]`, quoted if it has to be; the offset after it, or `CSV_NO_ROOM`,
+/// or `CSV_FORMULA`.
+@noabort(strict)
+fun csvWriteField(field: &Bytes, only: Bool, delim: U8, flags: U32, out: &mut Bytes, at: U64)
+  : U64 {
+    val y = styleFrom(delim, flags)
+    if (y.formulas == REJECT && isFormula(field)) { return CSV_FORMULA }
+    putField(out, at, field, only, y)
+  }
+
+// `ends` has the entries of the fields and no more, `width` of them for each record, as `csvIndex`
+// made them with `delim` and `flags`.
+/// Writes a tape as CSV again, with another delimiter and other options; the length, or
+/// `CSV_NO_ROOM`, or `CSV_FORMULA`.
+@noabort(strict)
+fun csvWriteTable(inp: &Bytes, ends: &Slice<U32>, from: U64, width: U64, delim: U8, flags: U32,
+  toDelim: U8, toFlags: U32, out: &mut Bytes): U64 {
+  if (!okDelim(toDelim)) { return CSV_NO_ROOM }
+  var pr = Progress(0u64, from, 0u64)
+  var column = 0u64
+  val code = putTape(inp, ends, width, delim, flags & CSV_LENIENT != 0u32,
+    flags & CSV_SKIP_BLANK != 0u32, styleFrom(toDelim, toFlags), pr, out, column)
+  if (code == PLAIN) { pr.at } else if (code == REJECTED) { CSV_FORMULA } else { CSV_NO_ROOM }
+}
+
+/// The length that `csvWriteTable` answers when there is room.
+@noabort(strict)
+fun csvSerializedSize(inp: &Bytes, ends: &Slice<U32>, from: U64, width: U64, flags: U32,
+  toDelim: U8, toFlags: U32): U64 {
+  if (!okDelim(toDelim)) { return CSV_NO_ROOM }
+  val y = styleFrom(toDelim, toFlags)
+  val (size, formulas) = tapeBytes(inp, from, ends, width, flags & CSV_LENIENT != 0u32,
+    flags & CSV_SKIP_BLANK != 0u32, y)
+  if (y.formulas == REJECT && formulas != 0u64) { CSV_FORMULA } else { size }
+}
