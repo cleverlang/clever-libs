@@ -186,6 +186,23 @@ def run(cmd: List[str], cwd: Path | None = None, check: bool = True) -> subproce
     return res
 
 
+@contextmanager
+def clever_cache(pkg_dir: Path | None) -> Iterator[None]:
+    """Use a package's local vendor/ store automatically when CLEVER_CACHE is unset."""
+    if not pkg_dir or "CLEVER_CACHE" in os.environ:
+        yield
+        return
+    vendor = pkg_dir / "vendor"
+    if not vendor.is_dir():
+        yield
+        return
+    os.environ["CLEVER_CACHE"] = str(vendor)
+    try:
+        yield
+    finally:
+        os.environ.pop("CLEVER_CACHE", None)
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -264,6 +281,61 @@ def python_signatures(signatures: list[Signature]) -> str:
     return "\n".join(lines) + "\n"
 
 
+# Heap primitives that `clever c --llvm` leaves external for allocating packages (e.g. zstd, pdf).
+HEAP_IR = """
+declare noalias ptr @calloc(i64, i64) nounwind
+declare noalias ptr @realloc(ptr, i64) nounwind
+declare void @free(ptr) nounwind
+declare void @llvm.trap() cold noreturn nounwind
+define internal noalias noundef nonnull ptr @sysio_alloc(i64 noundef %n, i32 noundef %align) noinline nounwind allocsize(0) {
+  %size = call i64 @llvm.umax.i64(i64 %n, i64 1)
+  %over = icmp ugt i32 %align, 16
+  br i1 %over, label %fail, label %get
+get:
+  %p = call ptr @calloc(i64 1, i64 %size)
+  %none = icmp eq ptr %p, null
+  br i1 %none, label %fail, label %done
+done:
+  ret ptr %p
+fail:
+  call void @llvm.trap()
+  unreachable
+}
+define internal noalias noundef nonnull ptr @sysio_resize(ptr noundef %old, i64 noundef %n) noinline nounwind allocsize(1) {
+  %size = call i64 @llvm.umax.i64(i64 %n, i64 1)
+  %p = call ptr @realloc(ptr %old, i64 %size)
+  %none = icmp eq ptr %p, null
+  br i1 %none, label %fail, label %done
+done:
+  ret ptr %p
+fail:
+  call void @llvm.trap()
+  unreachable
+}
+define internal void @sysio_free(ptr %p) noinline nounwind {
+  call void @free(ptr %p)
+  ret void
+}
+"""
+
+
+def link_heap(ll: Path) -> None:
+    """Define sysio_alloc/resize/free via libc in Direct LLVM modules that allocate."""
+    if not ll.is_file():
+        return
+    text = ll.read_text(encoding="utf-8")
+    if not re.search(r"call [^\n]*@sysio_(alloc|resize|free)\(", text):
+        return
+    text = re.sub(
+        r"(?m)^declare [^\n]*@(sysio_alloc|sysio_resize|sysio_free|calloc|realloc|free|llvm\.trap)\([^\n]*\n",
+        "",
+        text,
+    )
+    if "@llvm.umax.i64(" not in text:
+        text += "declare i64 @llvm.umax.i64(i64, i64)\n"
+    ll.write_text(text + HEAP_IR, encoding="utf-8")
+
+
 def build_native_target(
     clever: str,
     opt_bin: str,
@@ -289,6 +361,7 @@ def build_native_target(
 
     flags = ["--require-noabort"] if require_noabort else []
     run([clever, "c", str(entry), "--llvm", "--platform", target, "--release", *flags, "-o", str(ll)])
+    link_heap(ll)
     # LLVM 23 uses function attributes for size optimization.
     level = "-O2" if size else "-O3"
     cpu = [f"-mcpu={x86_cpu}"] if target == "linux-x86_64" else []
@@ -818,113 +891,114 @@ def ship_package(pkg_rel: str, targets: List[str], out_root: Path, x86_cpu: str,
         raise SystemExit(f"error: missing entry {entry}")
 
     clever = find_clever()
-    if headers:
-        include = pkg_dir / str(ffi.get("include_dir", "include"))
-        include.resolve().relative_to(pkg_dir.resolve())
-        path = include / f"{libname}.h"
-        if path.parent != include or path.is_symlink():
-            raise ValueError(f"invalid header path: {path}")
-        expected = run([clever, "header", str(entry)]).stdout.encode("utf-8")
-        if headers == "sync":
-            include.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(expected)
-            print(f"  synced {path}")
-        else:
-            paths = set(include.glob("*.h"))
-            if "include_dir" in ffi:
-                paths.add(path)
-            for header in sorted(paths):
-                if not header.is_file() or header.read_bytes() != expected:
-                    raise ValueError(f"header drift: {header} (run ship.py {pkg_rel} --sync-headers)")
-            print(f"  checked {len(paths)} headers in {include}")
-        return
+    with clever_cache(pkg_dir):
+        if headers:
+            include = pkg_dir / str(ffi.get("include_dir", "include"))
+            include.resolve().relative_to(pkg_dir.resolve())
+            path = include / f"{libname}.h"
+            if path.parent != include or path.is_symlink():
+                raise ValueError(f"invalid header path: {path}")
+            expected = run([clever, "header", str(entry)]).stdout.encode("utf-8")
+            if headers == "sync":
+                include.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(expected)
+                print(f"  synced {path}")
+            else:
+                paths = set(include.glob("*.h"))
+                if "include_dir" in ffi:
+                    paths.add(path)
+                for header in sorted(paths):
+                    if not header.is_file() or header.read_bytes() != expected:
+                        raise ValueError(f"header drift: {header} (run ship.py {pkg_rel} --sync-headers)")
+                print(f"  checked {len(paths)} headers in {include}")
+            return
 
-    require_noabort = ffi.get("require_noabort", False)
-    wasm_mode = ffi.get("wasm_mode", "direct")
-    if not isinstance(require_noabort, bool):
-        raise ValueError("require_noabort must be true or false")
-    if wasm_mode not in ("direct", "llvm", "both"):
-        raise ValueError("wasm_mode must be direct, llvm or both")
-    llvm_dirs = ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
-    opt_bin = find_tool("opt", llvm_dirs)
-    llc_bin = find_tool("llc", llvm_dirs)
-    ar_bin = find_tool("llvm-ar", llvm_dirs)
-    ld_lld = find_tool("ld.lld", ["/opt/homebrew/bin", "/usr/local/bin"] + llvm_dirs)
-    if not opt_bin or not llc_bin or not ar_bin:
-        raise SystemExit("error: need `opt`, `llc`, and `llvm-ar` on PATH (or /opt/homebrew/opt/llvm/bin)")
+        require_noabort = ffi.get("require_noabort", False)
+        wasm_mode = ffi.get("wasm_mode", "direct")
+        if not isinstance(require_noabort, bool):
+            raise ValueError("require_noabort must be true or false")
+        if wasm_mode not in ("direct", "llvm", "both"):
+            raise ValueError("wasm_mode must be direct, llvm or both")
+        llvm_dirs = ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
+        opt_bin = find_tool("opt", llvm_dirs)
+        llc_bin = find_tool("llc", llvm_dirs)
+        ar_bin = find_tool("llvm-ar", llvm_dirs)
+        ld_lld = find_tool("ld.lld", ["/opt/homebrew/bin", "/usr/local/bin"] + llvm_dirs)
+        if not opt_bin or not llc_bin or not ar_bin:
+            raise SystemExit("error: need `opt`, `llc`, and `llvm-ar` on PATH (or /opt/homebrew/opt/llvm/bin)")
 
-    out_dir = out_root / pkg_name
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = out_root / pkg_name
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"=== Shipping {pkg_rel} ({libname} v{version}) ===")
-    header_text = run([clever, "header", str(entry)]).stdout
-    rust_text = run([clever, "rust", str(entry)]).stdout
-    exports = extract_c_exports(header_text)
-    print(f"  exports: {len(exports)} symbols")
+        print(f"=== Shipping {pkg_rel} ({libname} v{version}) ===")
+        header_text = run([clever, "header", str(entry)]).stdout
+        rust_text = run([clever, "rust", str(entry)]).stdout
+        exports = extract_c_exports(header_text)
+        print(f"  exports: {len(exports)} symbols")
 
-    built_targets: Dict[str, Dict[str, str]] = {}
-    for target in targets:
-        if target not in TARGET_TRIPLE:
-            raise SystemExit(f"error: unknown target {target}")
-        print(f"  building {target}...")
-        with tuned_entry(pkg_dir, entry, profiles.get(target, {})) as source:
-            built_targets[target] = build_native_target(
-                clever, opt_bin, llc_bin, ar_bin, ld_lld, source, target, libname, exports, out_dir,
-                x86_cpu, size, require_noabort
-            )
+        built_targets: Dict[str, Dict[str, str]] = {}
+        for target in targets:
+            if target not in TARGET_TRIPLE:
+                raise SystemExit(f"error: unknown target {target}")
+            print(f"  building {target}...")
+            with tuned_entry(pkg_dir, entry, profiles.get(target, {})) as source:
+                built_targets[target] = build_native_target(
+                    clever, opt_bin, llc_bin, ar_bin, ld_lld, source, target, libname, exports, out_dir,
+                    x86_cpu, size, require_noabort
+                )
 
-    has_wasm = False
-    wasm_backend = None
-    if ffi.get("wasm", True):
-        wdir = out_dir / "wasm"
-        wdir.mkdir(parents=True, exist_ok=True)
-        wpath = wdir / f"{pkg_name}.wasm"
-        with tuned_entry(pkg_dir, entry, profiles.get("wasm", {})) as source:
-            wasm_backend = build_wasm(clever, source, wpath, wasm_mode, require_noabort)
-        if wasm_backend:
-            wasm_opt = find_tool("wasm-opt", ["/opt/homebrew/bin", "/usr/local/bin"])
-            if wasm_opt:
-                wopt = wdir / f"{pkg_name}.opt.wasm"
-                ores = run([wasm_opt, "-O3", "--all-features", str(wpath), "-o", str(wopt)], check=False)
-                if ores.returncode == 0 and wopt.is_file() and wopt.stat().st_size > 0:
-                    wopt.replace(wpath)
-            has_wasm = True
-            print(f"  wasm: {wpath.stat().st_size} bytes")
-        else:
-            shutil.rmtree(wdir, ignore_errors=True)
-            print(f"  wasm: skipped (mode {wasm_mode})")
+        has_wasm = False
+        wasm_backend = None
+        if ffi.get("wasm", True):
+            wdir = out_dir / "wasm"
+            wdir.mkdir(parents=True, exist_ok=True)
+            wpath = wdir / f"{pkg_name}.wasm"
+            with tuned_entry(pkg_dir, entry, profiles.get("wasm", {})) as source:
+                wasm_backend = build_wasm(clever, source, wpath, wasm_mode, require_noabort)
+            if wasm_backend:
+                wasm_opt = find_tool("wasm-opt", ["/opt/homebrew/bin", "/usr/local/bin"])
+                if wasm_opt:
+                    wopt = wdir / f"{pkg_name}.opt.wasm"
+                    ores = run([wasm_opt, "-O3", "--all-features", str(wpath), "-o", str(wopt)], check=False)
+                    if ores.returncode == 0 and wopt.is_file() and wopt.stat().st_size > 0:
+                        wopt.replace(wpath)
+                has_wasm = True
+                print(f"  wasm: {wpath.stat().st_size} bytes")
+            else:
+                shutil.rmtree(wdir, ignore_errors=True)
+                print(f"  wasm: skipped (mode {wasm_mode})")
 
-    emit_scaffolds(pkg_name, libname, version, description, header_text, rust_text, built_targets,
-                   has_wasm, out_dir, pkg_dir)
+        emit_scaffolds(pkg_name, libname, version, description, header_text, rust_text, built_targets,
+                       has_wasm, out_dir, pkg_dir)
 
-    checksums: Dict[str, str] = {}
-    for t, arts in built_targets.items():
-        for kind, rel in arts.items():
+        checksums: Dict[str, str] = {}
+        for t, arts in built_targets.items():
+            for kind, rel in arts.items():
+                checksums[rel] = sha256_file(out_dir / rel)
+        if has_wasm:
+            rel = f"wasm/{pkg_name}.wasm"
             checksums[rel] = sha256_file(out_dir / rel)
-    if has_wasm:
-        rel = f"wasm/{pkg_name}.wasm"
-        checksums[rel] = sha256_file(out_dir / rel)
 
-    manifest = {
-        "package": pkg_name,
-        "lib": libname,
-        "version": version,
-        "source": pkg_rel,
-        "exports": len(exports),
-        "targets": built_targets,
-        "optimization": "size" if size else "speed",
-        "tuning": {t: p for t, p in profiles.items() if t in built_targets or (t == "wasm" and has_wasm)},
-        "wasm": has_wasm,
-        "wasm_backend": wasm_backend,
-        "require_noabort": require_noabort,
-        "sha256": checksums,
-    }
-    if "linux-x86_64" in targets:
-        manifest["x86_cpu"] = x86_cpu
-    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"  done -> {out_dir}")
+        manifest = {
+            "package": pkg_name,
+            "lib": libname,
+            "version": version,
+            "source": pkg_rel,
+            "exports": len(exports),
+            "targets": built_targets,
+            "optimization": "size" if size else "speed",
+            "tuning": {t: p for t, p in profiles.items() if t in built_targets or (t == "wasm" and has_wasm)},
+            "wasm": has_wasm,
+            "wasm_backend": wasm_backend,
+            "require_noabort": require_noabort,
+            "sha256": checksums,
+        }
+        if "linux-x86_64" in targets:
+            manifest["x86_cpu"] = x86_cpu
+        (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        print(f"  done -> {out_dir}")
 
 
 def main() -> None:
