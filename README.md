@@ -2,7 +2,7 @@
 
 Pure [CleverLang](https://github.com/cleverlang/cleverlang) libraries with zero C core dependencies — covering cryptography, compression, data formats, media, networking, and embedded storage.
 
-Every library is written in CleverLang (`.clvr`) and compiles directly via LLVM IR or WebAssembly, with a single pipeline in [`tools/ffi/`](tools/ffi/) for shipping native and Wasm packages to **C/C++/Zig, Rust, Python, JavaScript/TypeScript (`@cleverlang/*`), Go, and Swift**.
+The [Direct LLVM distribution pipeline](tools/ffi/ship.py) compiles CleverLang source to native libraries and WebAssembly. Its zero-C-in-git convention keeps only generated ABI declarations in `include/*.h`. Generated `.c` files stay out of Git. [GitHub Releases](https://github.com/cleverlang/clever-libs/releases) carry the binaries, checksums, and language packages.
 
 ## Packages
 
@@ -79,13 +79,13 @@ Standalone servers, databases, and runtimes remain in their own repositories: `c
 
 ## Multi-Platform FFI Packaging
 
-Build static (`.a`) and shared (`.dylib` / `.so`) libraries, Wasm modules, and language package scaffolds (C, Rust, Python, `@cleverlang/*` npm with conditional native + Wasm exports, Go, and Swift) with one command:
+Run the shipper from the repository root to build native archives, shared libraries, Wasm, and bindings for C/C++/Zig, Rust, typed Python, Java 22+ Panama FFM, JavaScript/TypeScript, Go, and Swift.
 
 ```sh
 python3 tools/ffi/ship.py crypto/pq --targets darwin-arm64,linux-x86_64,linux-arm64
 ```
 
-See [`docs/FFI.md`](docs/FFI.md) for copy-paste usage guides across C/C++/Zig, Rust, Python, JavaScript/TypeScript, Go, Swift, and WebAssembly, and [`tools/ffi/README.md`](tools/ffi/README.md) for pipeline prerequisites.
+See the [FFI guide](docs/FFI.md) for language examples and registry names. The [packaging guide](tools/ffi/README.md) covers prerequisites, header checks, and adding idiomatic wrappers under `bindings/`.
 
 ## License
 

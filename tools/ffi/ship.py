@@ -10,6 +10,7 @@ generates ready-to-publish package scaffolds for:
   - Rust            (crate with build.rs + clever rust ffi.rs)
   - Python          (pyproject.toml + ctypes loader over bundled lib)
   - JS / TS         (@cleverlang/<pkg> with conditional exports: native + wasm)
+  - Java 22+        (Maven + Panama FFM downcalls)
   - Go              (go.mod + cgo bridge)
   - Swift           (Package.swift + module.modulemap)
 
@@ -24,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import keyword
 import os
 import re
 import shutil
@@ -33,6 +35,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Iterator, List, Union
+from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parents[2]
 MACOS_MIN = "13.0"
@@ -67,9 +70,11 @@ def find_tool(name: str, extra_dirs: List[str] | None = None) -> str | None:
 def find_clever() -> str:
     env = os.environ.get("CLEVER_BIN")
     if env and Path(env).is_file():
-        return env
+        return str(Path(env).resolve())
     candidates = [
         str(ROOT.parent / "cleverlang/.lake/build/bin/clever"),
+        str(ROOT.parent / "worktrees/holiday-wrap/w1-lang-045/.lake/build/bin/clever"),
+        str(ROOT.parent / "holiday-wrap/w1-lang-045/.lake/build/bin/clever"),
     ]
     for c in candidates:
         if Path(c).is_file():
@@ -149,7 +154,8 @@ def tuned_entry(pkg_dir: Path, entry: Path, profile: Profile) -> Iterator[Path]:
     relative = entry.resolve().relative_to((pkg_dir / "src").resolve())
     with tempfile.TemporaryDirectory(prefix="clever-ffi-") as tmp:
         root = Path(tmp)
-        shutil.copy2(pkg_dir / "clever.toml", root)
+        if (pkg_dir / "clever.toml").is_file():
+            shutil.copy2(pkg_dir / "clever.toml", root)
         src = root / "src"
         shutil.copytree(pkg_dir / "src", src)
         files = {p: p.read_text(encoding="utf-8") for p in (src / "tuning").glob("*.clvr")}
@@ -188,17 +194,74 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+# clever header emits named parameters, opaque handles and fixed-width primitives.
+Signature = tuple[str, str, list[tuple[str, str]]]
+_IDENTIFIER = r"[A-Za-z_]\w*"
+_DECL = rf"((?:const\s+)?(?:struct\s+)?{_IDENTIFIER}(?:\s*\*)*)(?:\s+|(?<=\*))({_IDENTIFIER})"
+_FUNCTION = re.compile(rf"^(?!typedef\b)(?:extern\s+)?{_DECL}\s*\(([^();]*)\)\s*;", re.MULTILINE)
+
+
+def _prototypes(header_text: str):
+    text = re.sub(r"/\*.*?\*/|//[^\n]*", " ", header_text, flags=re.DOTALL)
+    text = re.sub(r"^[ \t]*#.*$", "", text, flags=re.MULTILINE)
+    return _FUNCTION.findall("\n".join(line.strip() for line in text.replace(";", ";\n").splitlines()))
+
+
 def extract_c_exports(header_text: str) -> List[str]:
-    """Extract exported C function names from `clever header` output."""
-    syms: List[str] = []
-    for line in header_text.splitlines():
-        s = line.strip()
-        if not s or s.startswith("/*") or s.startswith("*") or s.startswith("#") or s.startswith("typedef") or s.startswith("struct") or s.startswith("_Static_assert") or s.startswith("}") or s.startswith("extern "):
-            continue
-        m = re.match(r"^[A-Za-z_][A-Za-z0-9_*\s]+\s+\*?([A-Za-z_][A-Za-z0-9_]*)\s*\(", s)
-        if m and m.group(1) not in ("if", "for", "while"):
-            syms.append(m.group(1))
-    return sorted(set(syms))
+    """Keep the linker symbol list independent of parameter decoding."""
+    return sorted({name for _, name, _ in _prototypes(header_text)})
+
+
+def extract_c_signatures(header_text: str) -> list[Signature]:
+    def normalize(ctype):
+        return " ".join(ctype.replace("*", " * ").split()).replace("* *", "**")
+
+    signatures = []
+    for result, name, raw in _prototypes(header_text):
+        params = []
+        if raw.strip() not in ("", "void"):
+            for param in raw.split(","):
+                match = re.fullmatch(_DECL, param.strip())
+                if not match:
+                    raise ValueError(f"{name}: unsupported C parameter {param!r}")
+                params.append((normalize(match[1]), match[2]))
+        signatures.append((normalize(result), name, params))
+    return signatures
+
+
+# ctypes, Java carrier, FFM layout. All supported targets use 64-bit size_t.
+ABI_TYPES = {
+    "void": ("None", "void", None),
+    "bool": ("ctypes.c_bool", "boolean", "JAVA_BOOLEAN"),
+    "size_t": ("ctypes.c_size_t", "long", "JAVA_LONG"),
+    "float": ("ctypes.c_float", "float", "JAVA_FLOAT"),
+    "double": ("ctypes.c_double", "double", "JAVA_DOUBLE"),
+}
+for bits, carrier in [(8, "byte"), (16, "short"), (32, "int"), (64, "long")]:
+    for prefix in ("int", "uint"):
+        ABI_TYPES[f"{prefix}{bits}_t"] = (f"ctypes.c_{prefix}{bits}", carrier, f"JAVA_{carrier.upper()}")
+
+
+def abi_type(ctype: str):
+    base = ctype.removeprefix("const ")
+    if base.endswith("*"):
+        pointee = base[:-1].strip()
+        py = "ctypes.c_void_p"
+        if pointee in ABI_TYPES and pointee != "void":
+            py = f"ctypes.POINTER({ABI_TYPES[pointee][0]})"
+        return py, "MemorySegment", "ADDRESS"
+    if base not in ABI_TYPES:
+        raise ValueError(f"unsupported C ABI type {ctype!r}")
+    return ABI_TYPES[base]
+
+
+def python_signatures(signatures: list[Signature]) -> str:
+    lines = []
+    for result, name, params in signatures:
+        fn = f'getattr(lib, "{name}")' if keyword.iskeyword(name) else f"lib.{name}"
+        args = ", ".join(abi_type(t)[0] for t, _ in params)
+        lines.extend([f"{fn}.argtypes = [{args}]", f"{fn}.restype = {abi_type(result)[0]}"])
+    return "\n".join(lines) + "\n"
 
 
 def build_native_target(
@@ -214,6 +277,7 @@ def build_native_target(
     out_dir: Path,
     x86_cpu: str,
     size: bool,
+    require_noabort: bool = False,
 ) -> Dict[str, str]:
     tdir = out_dir / "lib" / target
     tdir.mkdir(parents=True, exist_ok=True)
@@ -223,7 +287,8 @@ def build_native_target(
     stat = tdir / f"lib{libname}.a"
     artifacts: Dict[str, str] = {}
 
-    run([clever, "c", str(entry), "--llvm", "--platform", target, "--release", "-o", str(ll)])
+    flags = ["--require-noabort"] if require_noabort else []
+    run([clever, "c", str(entry), "--llvm", "--platform", target, "--release", *flags, "-o", str(ll)])
     # LLVM 23 uses function attributes for size optimization.
     level = "-O2" if size else "-O3"
     cpu = [f"-mcpu={x86_cpu}"] if target == "linux-x86_64" else []
@@ -279,6 +344,155 @@ def build_native_target(
     return artifacts
 
 
+JAVA_KEYWORDS = set("""
+abstract assert boolean break byte case catch char class const continue default do double else enum
+extends final finally float for goto if implements import instanceof int interface long native new
+package private protected public return short static strictfp super switch synchronized this throw
+throws transient try void volatile while true false null _
+""".split())
+
+
+def java_identifier(name: str) -> str:
+    return name + "$" if name in JAVA_KEYWORDS else name
+
+
+def java_method(signature: Signature) -> str:
+    result, symbol, params = signature
+    _, carrier, layout = abi_type(result)
+    names = [java_identifier(name) for _, name in params]
+    args = ", ".join(f"{abi_type(t)[1]} {name}" for (t, _), name in zip(params, names))
+    layouts = [abi_type(t)[2] for t, _ in params]
+    factory = "ofVoid"
+    if layout:
+        factory = "of"
+        layouts.insert(0, layout)
+    descriptor = ", ".join(f"ValueLayout.{item}" for item in layouts)
+    ret = f"return ({carrier}) " if layout else ""
+    return f"""
+    private static final MethodHandle MH${symbol} = LINKER.downcallHandle(
+        SYMBOLS.find("{symbol}").orElseThrow(), FunctionDescriptor.{factory}({descriptor}));
+
+    public static {carrier} {java_identifier(symbol)}({args}) {{
+        try {{
+            {ret}MH${symbol}.invokeExact({", ".join(names)});
+        }} catch (Throwable $failure) {{
+            throw new IllegalStateException("Downcall failed for {symbol}", $failure);
+        }}
+    }}
+"""
+
+
+def emit_java(jdir: Path, pkg_name: str, class_name: str, libname: str, version: str,
+              description: str, signatures: list[Signature]) -> tuple[Path, Path]:
+    package = java_identifier(pkg_name.replace("-", "_").lower())
+    sources = jdir / "src/main/java/dev/cleverlang" / package
+    sources.mkdir(parents=True, exist_ok=True)
+    (jdir / "pom.xml").write_text(f"""<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>dev.cleverlang</groupId>
+  <artifactId>clever-{pkg_name}</artifactId>
+  <version>{version}</version>
+  <name>clever-{pkg_name}</name>
+  <description>{escape(description)}</description>
+  <licenses><license>
+    <name>Apache-2.0 WITH LLVM-exception</name>
+    <url>https://spdx.org/licenses/LLVM-exception.html</url>
+  </license></licenses>
+  <properties>
+    <maven.compiler.release>22</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <build><plugins><plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-compiler-plugin</artifactId>
+    <version>3.13.0</version>
+  </plugin></plugins></build>
+</project>
+""", encoding="utf-8")
+    loader = sources / "NativeLoader.java"
+    loader.write_text(f"""package dev.cleverlang.{package};
+
+import java.io.IOException;
+import java.lang.foreign.Arena;
+import java.lang.foreign.SymbolLookup;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.Locale;
+
+final class NativeLoader {{
+    private NativeLoader() {{}}
+
+    static SymbolLookup load() {{
+        String os = System.getProperty("os.name").toLowerCase(Locale.ROOT);
+        String arch = System.getProperty("os.arch").toLowerCase(Locale.ROOT);
+        boolean arm = arch.equals("aarch64") || arch.equals("arm64");
+        String target;
+        if ((os.startsWith("mac") || os.equals("darwin")) && arm) target = "darwin-arm64";
+        else if (os.equals("linux") && arm) target = "linux-arm64";
+        else if (os.equals("linux") && (arch.equals("amd64") || arch.equals("x86_64")))
+            target = "linux-x86_64";
+        else throw new UnsatisfiedLinkError("Unsupported platform " + os + "-" + arch);
+
+        String suffix = target.startsWith("darwin") ? ".dylib" : ".so";
+        String resource = "/META-INF/native/" + target + "/lib{libname}" + suffix;
+        try (var input = NativeLoader.class.getResourceAsStream(resource)) {{
+            if (input == null) throw new UnsatisfiedLinkError("Missing " + resource);
+            var path = Files.createTempFile("lib{libname}-", suffix);
+            path.toFile().deleteOnExit();
+            Files.copy(input, path, StandardCopyOption.REPLACE_EXISTING);
+            return SymbolLookup.libraryLookup(path, Arena.global());
+        }} catch (IOException e) {{
+            throw new ExceptionInInitializerError(e);
+        }}
+    }}
+}}
+""", encoding="utf-8")
+    native = sources / f"{class_name}Native.java"
+    native.write_text(f"""package dev.cleverlang.{package};
+
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.SymbolLookup;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+
+public final class {class_name}Native {{
+    private {class_name}Native() {{}}
+    private static final Linker LINKER = Linker.nativeLinker();
+    private static final SymbolLookup SYMBOLS = NativeLoader.load();
+{''.join(map(java_method, signatures))}}}
+""", encoding="utf-8")
+    return loader, native
+
+
+def overlay(src: Path, dest: Path, *protected: Path) -> None:
+    """Apply wrapper files, reserving generated ABI files and binary directories."""
+    if not src.is_dir():
+        return
+    # Older packages ship standalone C/JNI extension projects or prepack an
+    # external Wasm file. Their build scripts and wrappers must migrate together.
+    rust_build = src / "build.rs"
+    npm = src / "package.json"
+    if (any(src.glob("*/_native.c")) or any(src.glob("jni/*.c"))
+            or any(src.glob("*_impl.c")) or any(src.glob("Sources/*/*_shim.c"))
+            or (rust_build.is_file() and "cc::Build" in rust_build.read_text())
+            or (npm.is_file() and "../../dist/" in npm.read_text())):
+        print(f"  skipping legacy bindings in {src} (requires C or external build artifacts)")
+        return
+
+    def ignore(directory, names):
+        current = Path(directory)
+        return [
+            name for name in names
+            if name in {".git", ".build", "__pycache__", "node_modules", "target"}
+            or name.endswith((".c", ".pyc")) or (current / name).is_symlink()
+            or dest / current.relative_to(src) / name in protected
+        ]
+
+    shutil.copytree(src, dest, dirs_exist_ok=True, ignore=ignore)
+
+
 def emit_scaffolds(
     pkg_name: str,
     libname: str,
@@ -289,7 +503,10 @@ def emit_scaffolds(
     built_targets: Dict[str, Dict[str, str]],
     has_wasm: bool,
     out_dir: Path,
+    pkg_dir: Path | None = None,
 ) -> None:
+    signatures = extract_c_signatures(header_text)
+    class_name = "".join(part.capitalize() for part in re.split("[-_]", pkg_name))
     repo_url = "https://github.com/cleverlang/clever-libs"
     # 1. C / C++ / Zig
     cdir = out_dir / "c"
@@ -312,7 +529,7 @@ def emit_scaffolds(
     (rdir / "src").mkdir(parents=True, exist_ok=True)
     (rdir / "Cargo.toml").write_text(
         f'[package]\nname = "clever-{pkg_name}"\nversion = "{version}"\nedition = "2021"\n'
-        f'license = "Apache-2.0 WITH LLVM-exception"\ndescription = "{description}"\n'
+        f'license = "Apache-2.0 WITH LLVM-exception"\ndescription = {json.dumps(description, ensure_ascii=False)}\n'
         f'repository = "{repo_url}"\n\n[build-dependencies]\n',
         encoding="utf-8",
     )
@@ -340,9 +557,10 @@ def emit_scaffolds(
     )
     for t, arts in built_targets.items():
         if "static" in arts:
-            dst = rdir / "lib" / t
-            dst.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(out_dir / arts["static"], dst / f"lib{libname}.a")
+            for directory in (rdir, out_dir / "go"):
+                dst = directory / "lib" / t
+                dst.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(out_dir / arts["static"], dst / f"lib{libname}.a")
 
     # 3. Python package (zero-build ctypes loader)
     pdir = out_dir / "python"
@@ -350,13 +568,46 @@ def emit_scaffolds(
     (pdir / py_mod / "lib").mkdir(parents=True, exist_ok=True)
     (pdir / "pyproject.toml").write_text(
         f'[project]\nname = "clever-{pkg_name}"\nversion = "{version}"\n'
-        f'description = "{description}"\nlicense = {{ text = "Apache-2.0 WITH LLVM-exception" }}\n'
-        f'requires-python = ">=3.9"\n\n[build-system]\nrequires = ["setuptools>=61"]\n'
+        f'description = {json.dumps(description, ensure_ascii=False)}\nlicense = "Apache-2.0 WITH LLVM-exception"\n'
+        f'requires-python = ">=3.9"\n\n[build-system]\nrequires = ["setuptools>=77.0.3"]\n'
         f'build-backend = "setuptools.build_meta"\n\n'
-        f'[tool.setuptools.package-data]\n{py_mod} = ["lib/*"]\n',
+        f'[tool.setuptools]\ninclude-package-data = false\n\n'
+        f'[tool.setuptools.packages.find]\ninclude = ["{py_mod}", "{py_mod}.*"]\nnamespaces = false\n\n'
+        f'[tool.setuptools.package-data]\n{py_mod} = ["py.typed", "lib/*/*"]\n',
         encoding="utf-8",
     )
-    (pdir / py_mod / "__init__.py").write_text(
+    (pdir / "MANIFEST.in").write_text(
+        f"include {py_mod}/py.typed\ngraft {py_mod}/lib\n", encoding="utf-8"
+    )
+    # ctypes uses no CPython ABI, but wheels containing native code are platform-specific.
+    (pdir / "setup.py").write_text(f"""import platform
+from pathlib import Path
+from setuptools import Distribution, setup
+from setuptools.command.bdist_wheel import bdist_wheel
+
+
+class NativeDistribution(Distribution):
+    def has_ext_modules(self):
+        return True
+
+
+class NativeWheel(bdist_wheel):
+    def get_tag(self):
+        system = platform.system().lower()
+        arch = platform.machine().lower().replace("amd64", "x86_64")
+        arm = arch in ("arm64", "aarch64")
+        target = system + "-" + ("arm64" if arm else arch)
+        if not (Path(__file__).parent / "{py_mod}" / "lib" / target).is_dir():
+            raise RuntimeError("Missing bundled library for " + target)
+        tag = "macosx_13_0_arm64" if system == "darwin" else "linux_" + ("aarch64" if arm else arch)
+        return "py3", "none", tag
+
+
+setup(distclass=NativeDistribution, cmdclass={{"bdist_wheel": NativeWheel}})
+""", encoding="utf-8")
+    (pdir / py_mod / "py.typed").touch()
+    (pdir / py_mod / "__init__.py").write_text("from ._ffi import lib as lib\n", encoding="utf-8")
+    (pdir / py_mod / "_ffi.py").write_text(
         f'"""Python bindings for clever-{pkg_name} (zero-C CleverLang LLVM build)."""\n'
         "import ctypes, platform, pathlib\n\n"
         "def _load_lib() -> ctypes.CDLL:\n"
@@ -371,15 +622,19 @@ def emit_scaffolds(
         '    else:\n'
         '        raise OSError(f"unsupported platform: {sysname}-{mach}")\n'
         "    return ctypes.CDLL(str(pathlib.Path(__file__).resolve().parent / rel))\n\n"
-        "lib = _load_lib()\n",
+        "lib = _load_lib()\n\n" + python_signatures(signatures),
         encoding="utf-8",
     )
+    jdir = out_dir / "java"
+    java_files = emit_java(jdir, pkg_name, class_name, libname, version, description, signatures)
+    resources = jdir / "src/main/resources/META-INF/native"
     for t, arts in built_targets.items():
         if "shared" in arts:
-            dst = pdir / py_mod / "lib" / t
-            dst.mkdir(parents=True, exist_ok=True)
             src = out_dir / arts["shared"]
-            shutil.copy2(src, dst / src.name)
+            for directory in (pdir / py_mod / "lib", resources):
+                dst = directory / t
+                dst.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst / src.name)
 
     # 4. npm (@cleverlang/<pkg>) — dual native + wasm conditional exports
     ndir = out_dir / "npm" / f"@cleverlang-{pkg_name}"
@@ -485,38 +740,64 @@ def emit_scaffolds(
     (gdir / f"{pkg_name}.go").write_text(
         f'package {pkg_name.replace("-", "_")}\n\n'
         f'/*\n#cgo CFLAGS: -I${{SRCDIR}}\n'
-        f'#cgo darwin,arm64 LDFLAGS: -L${{SRCDIR}}/../lib/darwin-arm64 -l{libname}\n'
-        f'#cgo linux,amd64 LDFLAGS: -L${{SRCDIR}}/../lib/linux-x86_64 -l{libname}\n'
-        f'#cgo linux,arm64 LDFLAGS: -L${{SRCDIR}}/../lib/linux-arm64 -l{libname}\n'
+        f'#cgo darwin,arm64 LDFLAGS: -L${{SRCDIR}}/lib/darwin-arm64 -l{libname}\n'
+        f'#cgo linux,amd64 LDFLAGS: -L${{SRCDIR}}/lib/linux-x86_64 -l{libname}\n'
+        f'#cgo linux,arm64 LDFLAGS: -L${{SRCDIR}}/lib/linux-arm64 -l{libname}\n'
         f'#include "{libname}.h"\n*/\nimport "C"\n',
         encoding="utf-8",
     )
 
     # 6. Swift (modulemap + Package.swift)
     sdir = out_dir / "swift"
-    (sdir / "Sources" / f"C{pkg_name.capitalize()}" / "include").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(cdir / f"{libname}.h", sdir / "Sources" / f"C{pkg_name.capitalize()}" / "include" / f"{libname}.h")
-    (sdir / "Sources" / f"C{pkg_name.capitalize()}" / "include" / "module.modulemap").write_text(
-        f"module C{pkg_name.capitalize()} {{\n"
-        f'    header "{libname}.h"\n'
-        f'    link "{libname}"\n'
-        f"    export *\n"
-        f"}}\n",
+    cmodule = sdir / "Sources" / f"C{class_name}"
+    wrapper = sdir / "Sources" / f"Clever{class_name}"
+    (cmodule / "include").mkdir(parents=True, exist_ok=True)
+    wrapper.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(cdir / f"{libname}.h", cmodule / "include" / f"{libname}.h")
+    (cmodule / "module.modulemap").write_text(
+        f'module C{class_name} {{\n    header "include/{libname}.h"\n'
+        f'    link "{libname}"\n    export *\n}}\n',
         encoding="utf-8",
     )
+    (wrapper / "Exports.swift").write_text(f"@_exported import C{class_name}\n", encoding="utf-8")
     (sdir / "Package.swift").write_text(
         f'// swift-tools-version: 5.9\nimport PackageDescription\n\n'
         f'let package = Package(\n'
-        f'    name: "Clever{pkg_name.capitalize()}",\n'
-        f'    platforms: [.macOS(.v13), .iOS(.v16)],\n'
-        f'    products: [.library(name: "Clever{pkg_name.capitalize()}", targets: ["C{pkg_name.capitalize()}"])],\n'
-        f'    targets: [.systemLibrary(name: "C{pkg_name.capitalize()}")]\n'
-        f')\n',
+        f'    name: "Clever{class_name}",\n'
+        f'    platforms: [.macOS(.v13)],\n'
+        f'    products: [.library(name: "Clever{class_name}", targets: ["Clever{class_name}"])],\n'
+        f'    targets: [\n'
+        f'        .systemLibrary(name: "C{class_name}"),\n'
+        f'        .target(name: "Clever{class_name}", dependencies: ["C{class_name}"])\n'
+        f'    ]\n)\n',
         encoding="utf-8",
     )
 
+    if pkg_dir:
+        bindings = pkg_dir / "bindings"
+        overlay(bindings / "rust", rdir, rdir / "src/ffi.rs", rdir / "lib")
+        overlay(bindings / "python", pdir, pdir / py_mod / "_ffi.py", pdir / py_mod / "lib")
+        overlay(bindings / "java", jdir, resources, *java_files)
+        for lang in ("node", "js"):
+            overlay(bindings / lang, ndir, ndir / "dist" / f"{pkg_name}.wasm")
+        overlay(bindings / "go", gdir, gdir / "lib", gdir / f"{libname}.h")
+        overlay(bindings / "swift", sdir, cmodule / "include" / f"{libname}.h", cmodule / "module.modulemap")
 
-def ship_package(pkg_rel: str, targets: List[str], out_root: Path, x86_cpu: str, size: bool) -> None:
+
+def build_wasm(clever: str, entry: Path, path: Path, mode: str, require_noabort: bool) -> str | None:
+    flags = ["--require-noabort"] if require_noabort else []
+    for backend in (["direct", "llvm"] if mode == "both" else [mode]):
+        path.unlink(missing_ok=True)
+        route = ["--direct"] if backend == "direct" else []
+        result = run([clever, "wasm", str(entry), *route, *flags, "-o", str(path)], check=False)
+        if result.returncode == 0 and path.is_file() and path.stat().st_size:
+            return backend
+        print(f"  wasm ({backend}) failed: {result.stderr or 'no output'}", file=sys.stderr)
+    return None
+
+
+def ship_package(pkg_rel: str, targets: List[str], out_root: Path, x86_cpu: str, size: bool,
+                 *, headers: str | None = None) -> None:
     pkg_dir = ROOT / pkg_rel
     cfg_path = pkg_dir / "ffi.toml"
     if not cfg_path.is_file():
@@ -529,12 +810,41 @@ def ship_package(pkg_rel: str, targets: List[str], out_root: Path, x86_cpu: str,
     pkg_name = str(ffi.get("name") or pkg_dir.name)
     libname = str(ffi.get("prefix") or f"clv_{pkg_name.replace('-', '_')}")
     version = str(ffi.get("version") or "0.4.0")
+    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", pkg_name) or not re.fullmatch(_IDENTIFIER, libname):
+        raise ValueError(f"invalid FFI name or prefix in {cfg_path}")
     description = str(ffi.get("description") or f"Pure-CleverLang {pkg_name} library (zero C)")
     entry = pkg_dir / str(ffi.get("entry") or "src/api.clvr")
     if not entry.is_file():
         raise SystemExit(f"error: missing entry {entry}")
 
     clever = find_clever()
+    if headers:
+        include = pkg_dir / str(ffi.get("include_dir", "include"))
+        include.resolve().relative_to(pkg_dir.resolve())
+        path = include / f"{libname}.h"
+        if path.parent != include or path.is_symlink():
+            raise ValueError(f"invalid header path: {path}")
+        expected = run([clever, "header", str(entry)]).stdout.encode("utf-8")
+        if headers == "sync":
+            include.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(expected)
+            print(f"  synced {path}")
+        else:
+            paths = set(include.glob("*.h"))
+            if "include_dir" in ffi:
+                paths.add(path)
+            for header in sorted(paths):
+                if not header.is_file() or header.read_bytes() != expected:
+                    raise ValueError(f"header drift: {header} (run ship.py {pkg_rel} --sync-headers)")
+            print(f"  checked {len(paths)} headers in {include}")
+        return
+
+    require_noabort = ffi.get("require_noabort", False)
+    wasm_mode = ffi.get("wasm_mode", "direct")
+    if not isinstance(require_noabort, bool):
+        raise ValueError("require_noabort must be true or false")
+    if wasm_mode not in ("direct", "llvm", "both"):
+        raise ValueError("wasm_mode must be direct, llvm or both")
     llvm_dirs = ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
     opt_bin = find_tool("opt", llvm_dirs)
     llc_bin = find_tool("llc", llvm_dirs)
@@ -561,17 +871,19 @@ def ship_package(pkg_rel: str, targets: List[str], out_root: Path, x86_cpu: str,
         print(f"  building {target}...")
         with tuned_entry(pkg_dir, entry, profiles.get(target, {})) as source:
             built_targets[target] = build_native_target(
-                clever, opt_bin, llc_bin, ar_bin, ld_lld, source, target, libname, exports, out_dir, x86_cpu, size
+                clever, opt_bin, llc_bin, ar_bin, ld_lld, source, target, libname, exports, out_dir,
+                x86_cpu, size, require_noabort
             )
 
     has_wasm = False
+    wasm_backend = None
     if ffi.get("wasm", True):
         wdir = out_dir / "wasm"
         wdir.mkdir(parents=True, exist_ok=True)
         wpath = wdir / f"{pkg_name}.wasm"
         with tuned_entry(pkg_dir, entry, profiles.get("wasm", {})) as source:
-            wres = run([clever, "wasm", str(source), "--direct", "-o", str(wpath)], check=False)
-        if wres.returncode == 0 and wpath.is_file() and wpath.stat().st_size > 0:
+            wasm_backend = build_wasm(clever, source, wpath, wasm_mode, require_noabort)
+        if wasm_backend:
             wasm_opt = find_tool("wasm-opt", ["/opt/homebrew/bin", "/usr/local/bin"])
             if wasm_opt:
                 wopt = wdir / f"{pkg_name}.opt.wasm"
@@ -582,9 +894,10 @@ def ship_package(pkg_rel: str, targets: List[str], out_root: Path, x86_cpu: str,
             print(f"  wasm: {wpath.stat().st_size} bytes")
         else:
             shutil.rmtree(wdir, ignore_errors=True)
-            print("  wasm: skipped (--direct did not succeed)")
+            print(f"  wasm: skipped (mode {wasm_mode})")
 
-    emit_scaffolds(pkg_name, libname, version, description, header_text, rust_text, built_targets, has_wasm, out_dir)
+    emit_scaffolds(pkg_name, libname, version, description, header_text, rust_text, built_targets,
+                   has_wasm, out_dir, pkg_dir)
 
     checksums: Dict[str, str] = {}
     for t, arts in built_targets.items():
@@ -604,6 +917,8 @@ def ship_package(pkg_rel: str, targets: List[str], out_root: Path, x86_cpu: str,
         "optimization": "size" if size else "speed",
         "tuning": {t: p for t, p in profiles.items() if t in built_targets or (t == "wasm" and has_wasm)},
         "wasm": has_wasm,
+        "wasm_backend": wasm_backend,
+        "require_noabort": require_noabort,
         "sha256": checksums,
     }
     if "linux-x86_64" in targets:
@@ -622,6 +937,11 @@ def main() -> None:
         help="minimum Linux x86-64 CPU level (default: %(default)s)",
     )
     ap.add_argument("--size", action="store_true", help="optimize native code for size with LLVM O2 + optsize")
+    headers = ap.add_mutually_exclusive_group()
+    headers.add_argument("--sync-headers", dest="headers", action="store_const", const="sync",
+                         help="only regenerate the package include header")
+    headers.add_argument("--check-headers", dest="headers", action="store_const", const="check",
+                         help="only compare package headers against clever header")
     ap.add_argument("--out", default=str(ROOT / "dist"))
     args = ap.parse_args()
 
@@ -631,12 +951,12 @@ def main() -> None:
         pkgs = sorted(str(p.parent.relative_to(ROOT)) for p in ROOT.glob("*/*/ffi.toml"))
         if not pkgs:
             raise SystemExit("no packages with ffi.toml found")
-        for p in pkgs:
-            ship_package(p, targets, out_root, args.x86_cpu, args.size)
     elif args.package:
-        ship_package(args.package.rstrip("/"), targets, out_root, args.x86_cpu, args.size)
+        pkgs = [args.package.rstrip("/")]
     else:
         ap.error("provide a package path or --all")
+    for pkg in pkgs:
+        ship_package(pkg, targets, out_root, args.x86_cpu, args.size, headers=args.headers)
 
 
 if __name__ == "__main__":
