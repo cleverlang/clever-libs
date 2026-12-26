@@ -37,11 +37,16 @@ form. Containers are not materialized: the elements follow the header in the inp
 
 ## Decoding one item
 
-`item` reads the marker, computes the header length, loads the length or number field, and
-gets the next position from `advance`, which compares before it adds. Markers without a length
-field (fixint, fixmap, fixarray, fixstr, and 0xca to 0xd3) take fast paths; the `fast_*` laws
-prove that those write out what the general path computes. The general path's chains of marker
-tests were the largest cost in the decode loop.
+Two parts. `itemShort` takes the complete items of the markers without a length field (fixint,
+fixmap, fixarray, fixstr, nil, bool and 0xca to 0xd3) and answers position 0 for everything else.
+`itemAny` is the general path for every marker: header length, length or number field, and the
+next position from `advance`, which compares before it adds. The `fast_*` laws prove that the
+short paths write out what the general path computes. Kind and field widths come from a marker
+table packed into words (the `table_*` laws).
+
+`next` hands whatever `itemShort` refuses to `nextAny`, a function of its own, so the short items
+need no stack frame. `get_uint`, `get_int` and `get_str` have a direct path for unsigned
+integers and short strings, and use `item` (both parts) for everything else.
 
 ## Traversal
 

@@ -211,7 +211,7 @@ getter on a cut-short item of another family.
 
 ## Verification
 
-**Proven by the Clever kernel** (46 laws in `src/laws.clvr`, about pure functions of words):
+**Proven by the Clever kernel** (53 laws in `src/laws.clvr`, about pure functions of words):
 big-endian split and join are inverses; the smallest form and its size are chosen; every integer
 header round-trips; every marker is classified and each header's marker decodes to its family
 and length; the decoder's fast paths agree with its general path; timestamp packing and form
@@ -254,11 +254,11 @@ inlined; cross-language LTO does not inline `next` unless forced). Details, meth
 
 | operation | time of this library / rmp's, over 11 workloads (below 1 is faster) |
 |---|---|
-| encode | 0.11 to 1.15; slower on small scalars (1.15) and nested maps (1.04) |
-| decode (`next` loop) | 1.55 to 6.34: **slower on every workload** |
-| decode (typed getters, separate run) | 0.10 to 0.62 on strings (UTF-8 checked); 1.2 to 5.7 on the rest measured |
-| skip | under 1 on strings, maps and messages; 1.1 to 2.4 on scalars, numbers and binary |
-| validate | 0.11 to 1.00 on strings, maps and messages; 1.1 to 2.5 on scalars, numbers and binary |
+| encode | 0.11 to 1.09; slower on small scalars (1.09) and nested maps (1.02) |
+| decode (`next` loop) | 0.82 to 1.78 except large str and bin, 4.5 to 5.0 (about 6.5 ns an item more) |
+| decode (typed getters) | 0.10 to 0.94 where measured, except wide array (1.3) and large binary (3.6) |
+| skip | 0.00 to 0.80, except large binary (2.2) |
+| validate | 0.11 to 0.88, except large binary (2.3) |
 
 `skip` and `validate` are compared with `rmp_serde`'s `IgnoredAny`, which is not the same work.
 
