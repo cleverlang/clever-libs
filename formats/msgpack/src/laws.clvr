@@ -196,6 +196,47 @@ law fast_number(m: U8, f: U64):
   || (lenBytes(m.toU64()) == 0u64 && headLen(m.toU64()) == 1u64 + valBytes(m.toU64()) && payloadLen(m.toU64(), f) == 0u64)
   proof by bv
 
+// The marker table of src/wire.clvr against the chains of tests it replaces, for every marker.
+fun kindSpec(m: U64): U64 =
+  if (m <= 0x7Fu64) { K_UINT } else if (m <= 0x8Fu64) { K_MAP } else if (m <= 0x9Fu64) { K_ARRAY }
+  else if (m <= 0xBFu64) { K_STR } else if (m == 0xC0u64) { K_NIL } else if (m == 0xC1u64) { K_NONE }
+  else if (m <= 0xC3u64) { K_BOOL } else if (m <= 0xC6u64) { K_BIN } else if (m <= 0xC9u64) { K_EXT }
+  else if (m == 0xCAu64) { K_F32 } else if (m == 0xCBu64) { K_F64 } else if (m <= 0xCFu64) { K_UINT }
+  else if (m <= 0xD3u64) { K_INT } else if (m <= 0xD8u64) { K_EXT } else if (m <= 0xDBu64) { K_STR }
+  else if (m <= 0xDDu64) { K_ARRAY } else if (m <= 0xDFu64) { K_MAP } else { K_INT }
+fun lenSpec(m: U64): U64 =
+  if (m == 0xC4u64 || m == 0xC7u64 || m == 0xD9u64) { 1u64 }
+  else if (m == 0xC5u64 || m == 0xC8u64 || m == 0xDAu64 || m == 0xDCu64 || m == 0xDEu64) { 2u64 }
+  else if (m == 0xC6u64 || m == 0xC9u64 || m == 0xDBu64 || m == 0xDDu64 || m == 0xDFu64) { 4u64 }
+  else { 0u64 }
+fun valSpec(m: U64): U64 =
+  if (m == 0xCCu64 || m == 0xD0u64) { 1u64 }
+  else if (m == 0xCDu64 || m == 0xD1u64) { 2u64 }
+  else if (m == 0xCAu64 || m == 0xCEu64 || m == 0xD2u64) { 4u64 }
+  else if (m == 0xCBu64 || m == 0xCFu64 || m == 0xD3u64) { 8u64 }
+  else { 0u64 }
+law table_kind(m: U64): markerKind(m) == kindSpec(m)
+  proof by bv
+law table_len(m: U64): lenBytes(m) == lenSpec(m)
+  proof by bv
+law table_val(m: U64): valBytes(m) == valSpec(m)
+  proof by bv
+law fast_number_value(m: U8, f: U64):
+  m < 0xCAu8 || m > 0xD3u8
+  || (numValue(m.toU64(), f) == tokenValue(m.toU64(), f)
+      && numKind(m.toU64(), numValue(m.toU64(), f)) == tokenKind(m.toU64(), tokenValue(m.toU64(), f)))
+  proof by bv
+law fast_nil_bool(m: U8):
+  m < 0xC0u8 || m > 0xC3u8 || m == 0xC1u8
+  || (headLen(m.toU64()) == 1u64 && payloadLen(m.toU64(), 0u64) == 0u64
+      && tokenValue(m.toU64(), 0u64) == (m.toU64() & 1u64)
+      && tokenKind(m.toU64(), m.toU64() & 1u64) == (if (m == 0xC0u8) { K_NIL } else { K_BOOL }))
+  proof by bv
+// A payload that fits ends where `advance` puts it.
+law fast_advance(p: U64, end: U64, pay: U64):
+  end > 0x7FFF_FFFFu64 || p >= end || pay >= end - p || advance(p, end, 1u64, pay) == p + 1u64 + pay
+  proof by bv
+
 // ---- 5. timestamps ------------------------------------------------------------------------------
 
 law ts64_roundtrip(sec: U64, nsec: U64):

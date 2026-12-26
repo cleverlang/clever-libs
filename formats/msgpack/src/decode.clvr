@@ -40,24 +40,29 @@ fun item(src: &Bytes, p: U64): (U64, U64, U64, U64, U64) {
   val m = src[p].toU64()
   if (m == 0xC1u64) { return (err(E_MARKER, p), K_NONE, 0u64, 0u64, 0u64) }
   // Fast paths for the markers without a length field: what the general path below computes for
-  // them (the fast_* laws of src/laws.clvr), without its chains of marker tests.
-  if (m >= 0xCAu64 && m <= 0xD3u64) {
-    val w = valBytes(m)
-    val np = advance(p, end, 1u64 +% w, 0u64)
-    if (isError(np)) { return (np, K_NONE, 0u64, 0u64, 0u64) }
-    val value = tokenValue(m, getBe(src, p +% 1u64, w))
-    return (np, tokenKind(m, value), value, 0u64, 0u64)
-  }
-  // one-byte items; p < end <= MAX_LEN, so p + 1 is within both
-  if (m <= 0x7Fu64) { return (p +% 1u64, K_UINT, m, 0u64, 0u64) }
-  if (m >= 0xE0u64) { return (p +% 1u64, K_INT, m | 0xFFFF_FFFF_FFFF_FF00u64, 0u64, 0u64) }
-  if (m <= 0x9Fu64) { return (p +% 1u64, if (m <= 0x8Fu64) { K_MAP } else { K_ARRAY }, m & 15u64, 0u64, 0u64) }
-  if (m <= 0xBFu64) {
+  // them (the fast_* laws of src/laws.clvr), without its chains of marker tests. A payload that
+  // fits ends where `advance` puts it (fast_advance); any other case is left to `advance`.
+  // p < end <= MAX_LEN, so p + 1 is within both
+  if (m < 0xC0u64) {
+    if (m <= 0x7Fu64) { return (p +% 1u64, K_UINT, m, 0u64, 0u64) }
+    if (m <= 0x9Fu64) { return (p +% 1u64, if (m <= 0x8Fu64) { K_MAP } else { K_ARRAY }, m & 15u64, 0u64, 0u64) }
     val n = m & 31u64
-    val np = advance(p, end, 1u64, n)
+    var np = p +% 1u64 +% n
+    if (n >= end - p) { np = advance(p, end, 1u64, n) }
     if (isError(np)) { return (np, K_NONE, 0u64, 0u64, 0u64) }
     return (np, K_STR, n, p +% 1u64, 0u64)
   }
+  if (m >= 0xE0u64) { return (p +% 1u64, K_INT, m | 0xFFFF_FFFF_FFFF_FF00u64, 0u64, 0u64) }
+  if (m >= 0xCAu64 && m <= 0xD3u64) {
+    val w = valBytes(m)
+    var np = p +% 1u64 +% w
+    if (w >= end - p) { np = advance(p, end, 1u64 +% w, 0u64) }
+    if (isError(np)) { return (np, K_NONE, 0u64, 0u64, 0u64) }
+    val value = numValue(m, getBe(src, p +% 1u64, w))
+    return (np, numKind(m, value), value, 0u64, 0u64)
+  }
+  // nil, false, true (0xc1 is gone already)
+  if (m <= 0xC3u64) { return (p +% 1u64, if (m == 0xC0u64) { K_NIL } else { K_BOOL }, m & 1u64, 0u64, 0u64) }
   val h = headLen(m)
   if (h > end - p) {
     // an error either way: TOO_LARGE when even the shortest completion is over the limit

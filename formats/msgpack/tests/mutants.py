@@ -32,14 +32,24 @@ M = [  # name, file, old (exactly once, or with its context), new
     ("ts32-nanos", "wire", "else if (nsec == 0u64 && sec <= MAX_U32) { 4u64 }", "else if (sec <= MAX_U32) { 4u64 }"),
     ("ts64-pack", "wire", "(nsec << 34) | (sec & 0x3_FFFF_FFFFu64)", "(nsec << 33) | (sec & 0x3_FFFF_FFFFu64)"),
     ("nanos-limit", "wire", "MAX_NANOS: U64 = 999_999_999u64", "MAX_NANOS: U64 = 1_000_000_000u64"),
-    ("ext8-length", "wire", "if (m == 0xC4u64 || m == 0xC7u64 || m == 0xD9u64) { 1u64 }", "if (m == 0xC4u64 || m == 0xD9u64) { 1u64 }"),
+    ("ext8-length", "wire", "isLong(m)) { entry(LEN_C, LEN_D, m) }", "isLong(m) && m != 0xC7u64) { entry(LEN_C, LEN_D, m) }"),
     ("advance-limit", "wire", "else if (pay > (MAX_LEN -% p) -% h) { err(E_TOO_LARGE, p) }", "else if (false) { err(E_TOO_LARGE, p) }"),
     ("advance-end", "wire", "else if (p > end || h > end -% p) { err(E_TRUNCATED, p) }\n  else if (pay > (end -% p) -% h)", "else if (p > end || h > end -% p) { err(E_TRUNCATED, p) }\n  else if (pay > (end -% p))"),
     ("fixmap-range", "decode", "if (m <= 0x8Fu64) { K_MAP }", "if (m <= 0x8Eu64) { K_MAP }"),
     ("fixstr-mask", "decode", "val n = m & 31u64", "val n = m & 15u64"),
     ("fixcount-mask", "decode", "m & 15u64, 0u64, 0u64)", "m & 7u64, 0u64, 0u64)"),
     ("fixneg-fast", "decode", "m | 0xFFFF_FFFF_FFFF_FF00u64", "m"),
-    ("number-width", "decode", "advance(p, end, 1u64 +% w, 0u64)", "advance(p, end, w, 0u64)"),
+    ("number-width", "decode", "getBe(src, p +% 1u64, w))", "getBe(src, p +% 1u64, w +% 1u64))"),
+    ("table-kind", "wire", "B888_2201u64", "B887_2201u64"),
+    ("table-len", "wire", "inline fun lenBytes(m: U64): U64 = if (isLong(m)) { entry(LEN_C, LEN_D, m) }", "inline fun lenBytes(m: U64): U64 = if (isLong(m)) { entry(LEN_D, LEN_C, m) }"),
+    ("table-val", "wire", "inline fun valBytes(m: U64): U64 = if (isLong(m)) { entry(VAL_C, VAL_D, m) }", "inline fun valBytes(m: U64): U64 = if (isLong(m)) { entry(VAL_D, VAL_C, m) }"),
+    ("num-sign", "wire", "if (m >= 0xD0u64) { signExtend", "if (m >= 0xD1u64) { signExtend"),
+    ("num-kind", "wire", "if (m <= 0xCBu64) { m -% 0xC5u64 }", "if (m <= 0xCBu64) { m -% 0xC4u64 }"),
+    ("nil-fast", "decode", "if (m == 0xC0u64) { K_NIL } else { K_BOOL }", "if (m == 0xC2u64) { K_NIL } else { K_BOOL }"),
+    ("str-fit", "decode", "if (n >= end - p) { np", "if (n > end - p) { np"),
+    ("num-fit", "decode", "if (w >= end - p) { np", "if (w > end - p) { np"),
+    ("num-next", "decode", "var np = p +% 1u64 +% w", "var np = p +% w"),
+    ("num-int-kind", "wire", "else if (m <= 0xCFu64 || value < 0x8000_0000_0000_0000u64)", "else if (m <= 0xCFu64)"),
     ("ascii-tail", "utf8", "  !hi7(or64(b, last))\n", "  true\n"),
     ("ascii-step", "utf8", "o = o +% 64u64", "o = o +% 128u64"),
     ("be-load", "decode", "join4(b[p], b[p + 1u64], b[p + 2u64], b[p + 3u64]) }", "join4(b[p], b[p + 1u64], b[p + 3u64], b[p + 2u64]) }"),
@@ -77,7 +87,9 @@ M = [  # name, file, old (exactly once, or with its context), new
     ("utf8-table", "utf8", "230, 174, 186, 186", "230, 174, 186, 190"),
 ]
 
-EQUIVALENT = {"scalar-room": "putHead makes the same room check before its first write"}
+EQUIVALENT = {"scalar-room": "putHead makes the same room check before its first write",
+              "int-kind": "only 0xd0 .. 0xd3 are of kind INT and they take the fast path (numKind), so the general "
+              "path never reaches this branch; laws fast_number_value and int*_any_form fail under it"}
 
 
 def sh(cmd, **k):
