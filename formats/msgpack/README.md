@@ -4,7 +4,8 @@ A MessagePack codec in pure CleverLang. It encodes into a buffer you provide, de
 copying, and walks values with bounded depth. Every format of the
 [specification](https://github.com/msgpack/msgpack/blob/master/spec.md) is supported, extensions
 and timestamps included. No heap allocation, no recursion, no `unsafe`, no `extern`, no
-capabilities. It ships as CleverLang source, a C file with a header, and a WebAssembly module.
+capabilities. It ships as CleverLang source with a C header; native libraries, WebAssembly and
+language packages are built by `tools/ffi/ship.py`.
 
 **Preview.** Version 0.1.0, CleverLang 0.4.2, macOS arm64. Not on the package registry yet.
 
@@ -32,7 +33,15 @@ capabilities. It ships as CleverLang source, a C file with a header, and a WebAs
 msgpack = { path = "../..", caps = [] }
 ```
 
-**C and other hosts.** Copy `dist/clever_msgpack.c` and `.h`, or use `dist/clever_msgpack.wasm`.
+**C and other hosts.** From the repository root, this builds the libraries, wasm and packages
+into `dist/msgpack/`:
+
+```sh
+python3 tools/ffi/ship.py formats/msgpack
+```
+
+The header is `include/clever_msgpack.h`. For a C file, run `tools/dist.sh` in this directory and
+take `out/dist/clever_msgpack.c`.
 
 ## Encode
 
@@ -239,13 +248,14 @@ wasm under Node was run; the compiler and clang are trusted; there has been no e
 Exports are named `clever_msgpack_*` (`src/api.clvr`). A buffer is a pointer and a length;
 results are written to a caller's array of `uint64_t`; signed values are two's complement.
 
-- Compile `clever_msgpack.c` and code that includes the header as **separate translation
+- On the C route, compile `clever_msgpack.c` and code that includes the header as **separate translation
   units**. `clever header` and `clever c` 0.4.2 declare some parameter types differently.
 - `put_ext` takes the type as `int8_t`; only its low byte is used.
 - Floats cross as raw bits (`uint32_t`, `uint64_t`); `put_bool` takes a `uint8_t`.
-- `ffi.toml` drives `tools/ffi/ship.py`, which builds native libraries and package scaffolds.
-  With CleverLang 0.4.2 the generated Python wheel, the npm wasm loader, the Go binding and the
-  Swift package need fixes in the shared tool before they work as generated.
+- `ffi.toml` drives `tools/ffi/ship.py`. The generated Python, Rust, Go and Swift scaffolds build
+  on macOS arm64. They expose the raw ABI; there are no hand-written wrappers.
+- The generated npm wasm loader uses `fetch`, which does not load `file:` URLs in Node: Node code
+  should read the wasm file itself.
 
 ## Performance
 

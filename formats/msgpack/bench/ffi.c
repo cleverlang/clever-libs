@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <time.h>
 #ifdef INLINE
-#include "../dist/clever_msgpack.c"
+#include "../out/dist/clever_msgpack.c"
 #define HOW "C, one translation unit"
 #else
 uint64_t clever_msgpack_put_uint(uint8_t *out, uint64_t out_len, uint64_t off, uint64_t v);

@@ -1,4 +1,4 @@
-/* A C host of dist/: compile dist/clever_msgpack.c on its own, include the header here. */
+/* A C host: compile out/dist/clever_msgpack.c on its own, include include/clever_msgpack.h here. */
 #include <stdio.h>
 #include <string.h>
 #include "clever_msgpack.h"

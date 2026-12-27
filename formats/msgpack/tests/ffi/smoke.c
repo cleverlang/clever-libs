@@ -1,4 +1,4 @@
-/* A C host of dist/: includes the header, links the C compiled on its own. */
+/* A C host of the C library: includes the header, links the C compiled on its own. */
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>

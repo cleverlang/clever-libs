@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
 o=../out/bench
 mkdir -p $o/dump
 uptime
+../tools/dist.sh out/dist > /dev/null
 cargo build -q --release
 ./target/release/msgpack-bench
 echo
@@ -21,7 +22,7 @@ fi
 echo
 echo "| boundary | put_uint ns (range) | next ns (range) |"
 echo "|---|---|---|"
-clang -std=c11 -O3 -c ../dist/clever_msgpack.c -o $o/msgpack.o
+clang -std=c11 -O3 -c ../out/dist/clever_msgpack.c -o $o/msgpack.o
 clang -std=c11 -O3 ffi.c $o/msgpack.o -o $o/ffi-separate
 clang -std=c11 -O3 -DINLINE ffi.c -o $o/ffi-inline
 $o/ffi-inline

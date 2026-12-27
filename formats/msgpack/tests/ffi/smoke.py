@@ -1,4 +1,4 @@
-"""A Python ctypes host of dist/ (MSGPACK_LIB names the library built from dist/clever_msgpack.c)."""
+"""A Python ctypes host (MSGPACK_LIB names the library built from out/dist/clever_msgpack.c)."""
 import ctypes as C
 import os
 import sys

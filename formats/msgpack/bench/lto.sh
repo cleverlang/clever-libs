@@ -2,6 +2,7 @@
 # The harness with cross-language LTO, so that clang's and rustc's bitcode are one module and
 # `next` can be inlined into the decode loop. Needs Homebrew llvm and lld (their LLVM reads
 # rustc's bitcode). Two builds: the inliner's own choice, and `next` marked alwaysinline.
+# The C it reads is made by tools/dist.sh (bench/run.sh runs it).
 #   bench/lto.sh [workload]
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -15,7 +16,7 @@ printf '#!/usr/bin/env bash\na=(); for x; do [[ $x == -Wl,-plugin-opt* ]] || a+=
 chmod +x "$o/bin/cc"
 # clang's target-features and tune-cpu attributes make the inliner refuse ("conflicting target
 # features") although both sides are built for apple-m1: they are removed
-"$L/clang" -std=c11 -O3 -flto -S -emit-llvm ../dist/clever_msgpack.c -o - |
+"$L/clang" -std=c11 -O3 -flto -S -emit-llvm ../out/dist/clever_msgpack.c -o - |
     sed -E 's/ "(target-features|tune-cpu)"="[^"]*"//g' > "$o/plain.ll"
 sed -E '/^define .*@clever_msgpack_next\(/ s/ (#[0-9]+)/ alwaysinline \1/' "$o/plain.ll" > "$o/forced.ll"
 for v in plain forced; do

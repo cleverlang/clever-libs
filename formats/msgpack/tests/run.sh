@@ -12,7 +12,8 @@
 #  4. exact vectors, every prefix, error rules; differential tests (model, Python msgpack,
 #     Rust rmp and rmp-serde, @msgpack/msgpack)
 #  5. fuzzing the C under ASan and UBSan, fixed seeds, under a time limit
-#  6. dist/ is current; its wasm agrees with the native library; C, Python and Rust hosts call it
+#  6. include/ is current and git tracks no generated C or wasm; the wasm of tools/dist.sh agrees
+#     with the native library; C, Python and Rust hosts call its C
 #  7. every code block of README.md is from examples/, which compile and run
 #  8. with --full: planted bugs (tests/mutants.py) are caught
 #
@@ -92,16 +93,17 @@ done
 
 step "dist and hosts"
 tools/dist.sh "$OUT/dist" > "$OUT/dist.log" || { cat "$OUT/dist.log"; fail "tools/dist.sh"; }
-diff -r dist "$OUT/dist" > /dev/null || fail "dist/ is not current: run tools/dist.sh"
-echo "   dist/ is current"
-.venv/bin/python tests/wasm.py dist/clever_msgpack.wasm | sed 's/^/   /' || fail "wasm against native"
-tests/ffi/run.sh "$OUT/ffi" | sed 's/^/   /' || fail "host smoke tests"
+cmp "$OUT/dist/clever_msgpack.h" include/clever_msgpack.h || fail "include/ is stale: run tools/dist.sh"
+if git ls-files . | grep -E '(^|/)dist/|\.wasm$'; then fail "generated files are tracked by git"; fi
+echo "   include/ is current"
+.venv/bin/python tests/wasm.py "$OUT/dist/clever_msgpack.wasm" | sed 's/^/   /' || fail "wasm against native"
+tests/ffi/run.sh "$OUT/ffi" "$OUT/dist" | sed 's/^/   /' || fail "host smoke tests"
 
 step "examples"
 python3 tests/readme.py | sed 's/^/   /' || fail "README blocks"
 (cd examples/quickstart && clever run main.clvr main) > "$OUT/quickstart.log" 2>&1 && grep -qx ok "$OUT/quickstart.log" || { cat "$OUT/quickstart.log"; fail "examples/quickstart"; }
-clang -std=c11 -O2 -Wall -Wextra -Werror -c dist/clever_msgpack.c -o "$OUT/dist.o"
-clang -std=c11 -Wall -Wextra -Werror -Idist examples/host.c "$OUT/dist.o" -o "$OUT/host" || fail "clang: examples/host.c"
+clang -std=c11 -O2 -Wall -Wextra -Werror -c "$OUT/dist/clever_msgpack.c" -o "$OUT/dist.o"
+clang -std=c11 -Wall -Wextra -Werror -Iinclude examples/host.c "$OUT/dist.o" -o "$OUT/host" || fail "clang: examples/host.c"
 "$OUT/host" | diff -u <(printf -- '-300\nhi\nerror 3 at 0\n') - || fail "examples/host.c"
 echo "   examples/quickstart and examples/host.c run"
 

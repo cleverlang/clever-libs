@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# C, Python and Rust hosts that call dist/. (Node calls the wasm: tests/wasm.py.)
-#   tests/ffi/run.sh OUTDIR
+# C, Python and Rust hosts that call the C of tools/dist.sh through include/. (Node calls the wasm: tests/wasm.py.)
+#   tests/ffi/run.sh OUTDIR DISTDIR
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$here/../..
 out=$1
+d=$2
 mkdir -p "$out"
-d=$root/dist
 clang -std=c11 -O2 -Wall -Wextra -Werror -c "$d/clever_msgpack.c" -o "$out/msgpack.o"
-clang -std=c11 -O2 -Wall -Wextra -Werror -I"$d" "$here/smoke.c" "$out/msgpack.o" -o "$out/smoke-c"
+clang -std=c11 -O2 -Wall -Wextra -Werror -I"$root/include" "$here/smoke.c" "$out/msgpack.o" -o "$out/smoke-c"
 "$out/smoke-c"
 clang -shared "$out/msgpack.o" -o "$out/libdist.dylib"
 MSGPACK_LIB="$out/libdist.dylib" python3 "$here/smoke.py"

@@ -5,3 +5,5 @@ version = "0.1.0"
 entry = "src/api.clvr"
 description = "Allocation-free MessagePack codec in pure CleverLang"
 wasm = true
+include_dir = "include"
+require_noabort = true

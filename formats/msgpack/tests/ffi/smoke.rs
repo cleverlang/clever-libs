@@ -1,5 +1,5 @@
-//! A Rust host of dist/: the declarations are `clever rust`'s (ffi.rs beside this file at build
-//! time), the code is dist/clever_msgpack.c.
+//! A Rust host of the C library: the declarations are `clever rust`'s (ffi.rs beside this file at build
+//! time), the code is out/dist/clever_msgpack.c.
 #[path = "ffi.rs"]
 mod ffi;
 use ffi::*;

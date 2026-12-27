@@ -17,7 +17,7 @@ Reproduce with `tests/run.sh` (installs the peers) then `bench/run.sh`.
   That is not the same work: it is recursive (depth limit 1024), checks str UTF-8 even where
   `skip` does not, hands invalid UTF-8 on as bytes instead of refusing it, and has no count
   limit. rmp has no non-recursive skip to compare with.
-- **Inlining differs.** The library is `dist/clever_msgpack.c` built with `clang -O3`, linked
+- **Inlining differs.** The library is `out/dist/clever_msgpack.c` built with `clang -O3`, linked
   statically, no LTO: every `put*`, `next`, `skip` is an opaque call. rmp is compiled into the
   loop and inlined.
 
