@@ -1,0 +1,9 @@
+[package]
+name = "driver"
+
+[deps]
+csv = { path = "../..", caps = [] }
+
+[[bin]]
+name = "driver"
+entry = "main.clvr"

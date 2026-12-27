@@ -1,0 +1,405 @@
+package csv
+
+import self.core.*
+
+// The bytes of the record as they were read and, for each field, where it ends in them.
+// Reuse it: its storage is kept between records, so memory is bounded by the largest record.
+/// One record delivered by a `Reader` or a `ChunkReader`.
+data Record(
+  private val text: Buf<U8>, // the first `size` bytes; the rest is spare
+  private val ends: Buf<U32>, // likewise the first `count`
+  private val size: U64,
+  private val count: U64
+)
+
+/// An empty record for `next` to fill.
+fun record(): Record = Record(Buf<U8>(), Buf<U32>(), 0u64, 0u64)
+
+/// The number of fields.
+inline fun Record.len(&this): U64 = this.count
+
+/// Removes all fields, keeping the storage.
+inline fun Record.clear(&mut this) {
+  this.size = 0u64
+  this.count = 0u64
+}
+
+// Where a reader is. `tape` is a batch of records that `scanBatch` read ahead: those from `next`
+// up to `ready` are still to be delivered. It lies in the reader itself, so that a reader is a
+// plain value, and may be dropped at any time (`ready` = `next`): `pos` is always the next record.
+internal data Place(
+  private val pos: U64,
+  private val row: U64, // the number of the next record
+  private val width: U64, // the fields that it must have, 0 for any
+  private val next: U64,
+  private val ready: U64,
+  private val field: U64, // the first of the next record on the tape
+  private val alone: Bool, // the last record was too large for a batch
+  private val tape: Array<U32, 1024>
+)
+
+private fun placeAt(pos: U64): Place = Place(pos, 0u64, 0u64, 0u64, 0u64, 0u64, false,
+  [0u32; 1024])
+
+// Reads the next record of `inp`, whose first byte is at `p.pos`, into `rec`, which is empty;
+// answers as `scanRow`, but never FULL.
+private fun pull(p: &mut Place, inp: &Bytes, ru: &Rules, rec: &mut Record, fault: &mut Fault): U64 {
+  if (p.next == p.ready && !p.alone && (p.row > 0u64 || ru.flexible) && ru.maxField == NO_LIMIT
+      && ru.maxColumns == NO_LIMIT) {
+    p.ready = scanBatch(inp, p.pos, p.width, ru, p.tape)
+    p.next = 0u64
+    p.field = 0u64
+  }
+  if (p.next < p.ready && p.row < ru.maxRecords) {
+    val n = copyNext(p, inp, ru.delim, rec)
+    val pos = afterNext(p, inp, n, ru.skipBlank)
+    advance(p, n, pos)
+    return PLAIN
+  }
+  p.ready = p.next
+  pullOne(p, inp, ru, rec, fault)
+}
+
+// Copies the next record of the batch; its number of fields.
+private inline fun copyNext(p: &Place, inp: &Bytes, d: U8, rec: &mut Record): U64 {
+  val k = p.field
+  val n = if (p.width != 0u64) { p.width } else { fieldsAt(p, inp, k, d) }
+  keep(rec, inp, p.pos, (p.tape[k + n - 1u64] & OFFSET).toU64(), p.tape, k, n)
+  n
+}
+
+// Where the record after it starts.
+private inline fun afterNext(p: &Place, inp: &Bytes, n: U64, skipBlank: Bool): U64 =
+  recordStart(inp, (p.tape[p.field + n - 1u64] & OFFSET).toU64(), skipBlank)
+
+private inline fun advance(p: &mut Place, n: U64, pos: U64) {
+  p.pos = pos
+  p.field = p.field + n
+  p.next = p.next + 1u64
+  p.row = p.row + 1u64
+}
+
+// The fields of the record that begins with entry `k`: up to the one that no delimiter ends.
+private inline fun fieldsAt(p: &Place, inp: &Bytes, k: U64, d: U8): U64 {
+  var n = 1u64
+  for (i in k until 1023u64) {
+    if (inp[(p.tape[i] & OFFSET).toU64()] != d) { break }
+    n = n + 1u64
+  }
+  n
+}
+
+private fun pullOne(p: &mut Place, inp: &Bytes, ru: &Rules, rec: &mut Record, fault: &mut Fault)
+  : U64 {
+    if (rec.ends.len == 0u64) { rec.ends = Buf<U32>.zeros(2u64 * SLACK) }
+    val at = p.pos
+    var out = Row(0u64, at)
+    var code = FULL
+    for (turn in 0u64 until 40u64) {
+      code = scanRow(inp, at, p.row, p.width, ru, rec.ends, out, fault)
+      if (code != FULL) { break }
+      val more = Buf<U32>.zeros(4u64 * rec.ends.len)
+      rec.ends = more
+    }
+    if (code == PLAIN) {
+      val n = out.fields
+      val end = (rec.ends[n - 1u64] & OFFSET).toU64()
+      setText(rec, inp, at, end - at)
+      for (i in 0u64 until n) { rec.ends[i] = rec.ends[i] -% at.truncU32() }
+      rec.count = n
+      if (p.row == 0u64 && !ru.flexible) { p.width = n }
+      p.alone = n > 512u64 || out.next - at > 4096u64
+      p.pos = out.next
+      p.row = p.row + 1u64
+    }
+    code
+  }
+
+private inline fun setText(rec: &mut Record, inp: &Bytes, at: U64, n: U64) {
+  if (rec.text.len < n + 32u64) { rec.text = Bytes.zeros(2u64 * n + 256u64) }
+  copyShortly(inp, at, n, rec.text, 0u64)
+  rec.size = n
+}
+
+// The record `inp[at .. end)`, whose `n` fields end at the entries of `tape` from `k` on.
+private inline fun keep(rec: &mut Record, inp: &Bytes, at: U64, end: U64, tape: &Array<U32, 1024>,
+  k: U64, n: U64) {
+  setText(rec, inp, at, end - at)
+  if (rec.ends.len < n + 8u64) { rec.ends = Buf<U32>.zeros(2u64 * n + SLACK) }
+  val from = at.truncU32()
+  if (k + n + 8u64 <= 1024u64) {
+    // eight at a time; those past the last are never looked at
+    val by = Vec<U32, 8>.splat(from)
+    for (j in 0u64 until (n + 7u64) / 8u64) {
+      (Vec<U32, 8>.load(tape, k + 8u64 * j) -% by).store(rec.ends, 8u64 * j)
+    }
+  } else {
+    for (i in 0u64 until n) { rec.ends[i] = tape[k + i] -% from }
+  }
+  rec.count = n
+}
+
+// The error that a name of the header `rec`, which is at `from` of the input, is there twice.
+private fun headerError(rec: &Record, from: U64): CsvError? {
+  val got = namesOf(rec.text.sub(0u64, rec.size), rec.ends, 0u64, rec.count)
+  when (got) {
+    is Ok -> null
+    is Err -> Some(CsvError(
+      got.error.kind,
+      got.error.offset + from,
+      got.error.row,
+      got.error.column
+    ))
+  }
+}
+
+private inline fun spanIn(r: &Record, col: U64): Result<Span, CsvError> {
+  if (col >= r.count) { return Err(CsvError(ErrorKind.ColumnOutOfRange, 0u64, 0u64, col)) }
+  val at = if (col == 0u64) { 0u64 } else { (r.ends[col - 1u64] & OFFSET).toU64() + 1u64 }
+  val x = r.ends[col]
+  val n = (x & OFFSET).toU64() - at
+  if (x >= FLAG) { return Ok(Span(at, n, true)) }
+  if (n >= 2u64 && r.text[at] == QUOTE) { return Ok(Span(at + 1u64, n - 2u64, false)) }
+  Ok(Span(at, n, false))
+}
+
+/// A copy of field `col`.
+fun Record.get(&this, col: U64): Result<Bytes, CsvError> {
+  val s = spanIn(this, col)?
+  if (s.escaped) { return Ok(decoded(this.text.sub(s.start, s.len))) }
+  Ok(this.text.sub(s.start, s.len).toBuf())
+}
+
+/// A copy of the record's bytes as they were read, without the line end.
+fun Record.bytes(&this): Bytes = this.text.sub(0u64, this.size).toBuf()
+
+/// Where field `col` is in `bytes()`.
+inline fun Record.fieldSpan(&this, col: U64): Result<Span, CsvError> = spanIn(this, col)
+
+/// Calls `f` with the contents of field `col` and returns its answer. They are bytes of the
+/// record, not a copy, unless the field is escaped.
+fun Record.fieldSlice(&this, col: U64, f: (&Bytes) -> U64): Result<U64, CsvError> {
+  if (col < this.count) {
+    val x = this.ends[col]
+    if (x < FLAG) {
+      val at = if (col == 0u64) { 0u64 } else { (this.ends[col - 1u64] & OFFSET).toU64() + 1u64 }
+      val n = x.toU64() - at
+      // without the quotes around it
+      val by = if (n >= 2u64 && this.text[at] == QUOTE) { 1u64 } else { 0u64 }
+      return Ok(f(this.text.sub(at + by, n - 2u64 * by)))
+    }
+  }
+  val made = this.get(col)?
+  Ok(f(made))
+}
+
+/// Whether field `col` holds exactly the bytes `b`.
+fun Record.fieldEquals(&this, col: U64, b: &Bytes): Result<Bool, CsvError> {
+  val s = spanIn(this, col)?
+  if (s.escaped) { return Ok(sameBytes(decoded(this.text.sub(s.start, s.len)), b)) }
+  Ok(sameBytes(this.text.sub(s.start, s.len), b))
+}
+
+/// Field `col` as a decimal integer: digits with an optional sign, nothing else.
+fun Record.getI64(&this, col: U64): Result<I64, CsvError> {
+  val s = spanIn(this, col)?
+  val x = if (s.escaped) { null } else { intOf(this.text.sub(s.start, s.len)) }
+  if (x == null) { return Err(CsvError(ErrorKind.InvalidNumber, 0u64, 0u64, col)) }
+  Ok(x)
+}
+
+/// Field `col` as the nearest double: a decimal number, `inf`, `infinity` or `nan`.
+fun Record.getF64(&this, col: U64): Result<F64, CsvError> {
+  val s = spanIn(this, col)?
+  val x = if (s.escaped) { null } else { floatOf(this.text.sub(s.start, s.len)) }
+  if (x == null) { return Err(CsvError(ErrorKind.InvalidNumber, 0u64, 0u64, col)) }
+  Ok(x)
+}
+
+// ---- an input in memory -------------------------------------------------------------------------
+
+/// Reads an input held in memory one record at a time.
+data Reader(
+  private val config: ParseConfig,
+  private val place: Place,
+  private val size: U64, // of the input that the tape was made of
+  private val started: Bool,
+  private val failure: CsvError?
+)
+
+/// A reader that parses with `c`; fails when the delimiter is not valid.
+fun reader(c: ParseConfig): Result<Reader, CsvError> {
+  if (!okDelim(c.delimiter)) { return Err(plainError(ErrorKind.InvalidDelimiter)) }
+  Ok(Reader(c, placeAt(0u64), 0u64, false, null))
+}
+
+// Every call must be given the same input. With `hasHeader`, the first record delivered is the
+// header. After an error `rec` is empty and every later call returns the same error.
+/// Puts the next record into `rec`; false at the end of the input.
+fun Reader.next(&mut this, input: &Bytes, rec: &mut Record): Result<Bool, CsvError> {
+  // what was read ahead: no error is waiting, and the header was delivered
+  if (this.place.next < this.place.ready && this.size == input.len && this.place.row > 0u64
+      && this.place.row < this.config.maxRecords) {
+    val n = copyNext(this.place, input, this.config.delimiter, rec)
+    val pos = afterNext(this.place, input, n, this.config.skipBlankLines)
+    advance(this.place, n, pos)
+    return Ok(true)
+  }
+  readNext(this, input, rec)
+}
+
+private fun readNext(r: &mut Reader, input: &Bytes, rec: &mut Record): Result<Bool, CsvError> {
+  rec.clear()
+  if (!r.started || r.size != input.len) { startReader(r, input) }
+  val was = r.failure
+  if (was != null) { return Err(was) }
+  // a tape has no records for blank lines
+  if (r.config.skipBlankLines) { r.place.pos = afterBlank(input, r.place.pos) }
+  if (r.place.pos >= input.len) { return Ok(false) }
+  var fault = Fault(0u64, 0u64, 0u64)
+  val at = r.place.pos
+  val code = pull(r.place, input, rulesOf(r.config, true, false), rec, fault)
+  if (code != PLAIN) {
+    val e = errorOf(code, fault)
+    r.failure = Some(e)
+    return Err(e)
+  }
+  if (r.place.row == 1u64 && r.config.hasHeader) {
+    val twice = headerError(rec, at)
+    if (twice != null) {
+      // bytes that are no UTF-8, wherever they are, come before it, as they do for `parse`
+      val e = utf8Error(input, r.config) ?: twice
+      rec.clear()
+      r.place.ready = r.place.next
+      r.failure = Some(e)
+      return Err(e)
+    }
+  }
+  Ok(true)
+}
+
+private fun startReader(r: &mut Reader, input: &Bytes) {
+  if (!r.started) { r.place.pos = startAt(input, r.config) }
+  r.place.ready = r.place.next
+  r.started = true
+  r.size = input.len
+}
+
+// ---- an input in pieces -------------------------------------------------------------------------
+
+/// Reads an input of any length that arrives in pieces of any size, cut anywhere. It holds
+/// the bytes of the last piece and of the record that is not complete yet.
+data ChunkReader(
+  private val config: ParseConfig,
+  private val held: Buf<Bytes>, // one: the bytes; `next` takes it out while it writes to `place`
+  private val base: U64, // the offset in the input of the first byte of the bytes
+  private val place: Place, // in the bytes
+  private val started: Bool,
+  private val whole: Bool, // no piece will follow
+  private val seen: U64, // no line end before this byte of the bytes is waiting to be looked at
+  private val budget: U64, // the bytes that may be read again
+  private val failure: CsvError?
+)
+
+/// A chunk reader that parses with `c`; fails when the delimiter is not valid.
+fun chunkReader(c: ParseConfig): Result<ChunkReader, CsvError> {
+  if (!okDelim(c.delimiter)) { return Err(plainError(ErrorKind.InvalidDelimiter)) }
+  var held = Buf<Bytes>()
+  held.push(Bytes())
+  Ok(ChunkReader(c, held, 0u64, placeAt(0u64), false, false, 0u64, 0u64, null))
+}
+
+/// Gives the reader the next bytes of the input. Call `next` until it answers false before the
+/// next piece, or the pieces add up in memory. After `finish` it does nothing.
+fun ChunkReader.feed(&mut this, piece: &Bytes): Result<Unit, CsvError> {
+  val was = this.failure
+  if (was != null) { return Err(was) }
+  if (this.whole) { return Ok(()) }
+  val used = this.place.pos
+  // the tape holds offsets into the buffer
+  this.place.ready = this.place.next
+  // moving what is left costs no more than what was used
+  if (used > 0u64 && used >= this.held[0u64].len - used) {
+    val left = moveDown(this.held[0u64], used)
+    this.held[0u64].truncate(left)
+    this.base = this.base + used
+    this.place.pos = 0u64
+    this.seen = if (this.seen > used) { this.seen - used } else { 0u64 }
+  }
+  if (piece.len >= MAX_INPUT || this.held[0u64].len + piece.len >= MAX_INPUT) {
+    val e = CsvError(ErrorKind.InputTooLarge, this.base + MAX_INPUT, 0u64, 0u64)
+    this.failure = Some(e)
+    return Err(e)
+  }
+  this.held[0u64].append(piece)
+  this.budget = this.budget + 4u64 * piece.len
+  Ok(())
+}
+
+/// Says that no piece will follow: the bytes that are left are the last record.
+fun ChunkReader.finish(&mut this) { this.whole = true }
+
+// Records are delivered in order and an error after the records before it. After an error every
+// later call returns the same one.
+/// Puts the next record into `rec`. False: before `finish`, there is no complete record in what
+/// was fed; after it, there is none left.
+fun ChunkReader.next(&mut this, rec: &mut Record): Result<Bool, CsvError> {
+  if (this.place.next < this.place.ready && this.place.row > 0u64
+      && this.place.row < this.config.maxRecords) {
+    val n = copyNext(this.place, this.held[0u64], this.config.delimiter, rec)
+    val pos = afterNext(this.place, this.held[0u64], n, this.config.skipBlankLines)
+    advance(this.place, n, pos)
+    return Ok(true)
+  }
+  readPiece(this, rec)
+}
+
+private fun readPiece(r: &mut ChunkReader, rec: &mut Record): Result<Bool, CsvError> {
+  rec.clear()
+  val was = r.failure
+  if (was != null) { return Err(was) }
+  if (!r.started) {
+    if (r.held[0u64].len < 3u64 && !r.whole) { return Ok(false) }
+    r.started = true
+    if (r.config.skipBom && hasBom(r.held[0u64])) { r.place.pos = 3u64 }
+  }
+  if (r.config.skipBlankLines) { r.place.pos = afterBlank(r.held[0u64], r.place.pos) }
+  val at = r.place.pos
+  if (at >= r.held[0u64].len || !worthReading(r)) { return Ok(false) }
+  var fault = Fault(0u64, 0u64, 0u64)
+  val buffer = r.held.pop() ?: Bytes()
+  val code = pull(r.place, buffer, rulesOf(r.config, r.whole, true), rec, fault)
+  r.held.push(buffer)
+  if (code == MORE) {
+    // not before another line end arrives, and not for more than a multiple of the bytes fed
+    r.seen = r.held[0u64].len
+    val cost = r.held[0u64].len - at
+    r.budget = if (r.budget > cost) { r.budget - cost } else { 0u64 }
+    return Ok(false)
+  }
+  var bad: CsvError? = null
+  if (code != PLAIN) {
+    bad = errorOf(code, fault)
+  } else if (r.place.row == 1u64 && r.config.hasHeader) {
+    bad = headerError(rec, at)
+  }
+  val e = bad
+  if (e != null) {
+    rec.clear()
+    r.place.ready = r.place.next
+    val moved = CsvError(e.kind, e.offset + r.base, e.row, e.column)
+    r.failure = Some(moved)
+    return Err(moved)
+  }
+  Ok(true)
+}
+
+// Whether the record at `pos` is to be read (again): a line end arrived since it was, and the
+// bytes read in vain stay within a multiple of those fed.
+private fun worthReading(r: &mut ChunkReader): Bool {
+  val at = r.place.pos
+  if (r.whole || r.seen <= at) { return true }
+  if (r.held[0u64].len - at > 4096u64 && r.held[0u64].len - at > r.budget) { return false }
+  r.seen = lineEndFrom(r.held[0u64], r.seen)
+  r.seen < r.held[0u64].len
+}

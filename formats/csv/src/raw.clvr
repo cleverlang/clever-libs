@@ -1,0 +1,105 @@
+package csv
+
+import self.core.*
+import std.strings.*
+
+// What a field's bytes in the input mean. `raw` is the whole field, its quotes included;
+// `escaped` is the tape's flag: `raw` begins with a quote and its contents have to be decoded.
+
+internal inline fun isQuoted(raw: &Bytes): Bool = raw.len >= 2u64 && raw[0u64] == QUOTE
+
+internal fun decoded(raw: &Bytes): Bytes {
+  var out = Bytes.zeros(raw.len + 32u64)
+  val n = decode(raw, out)
+  out.truncate(n)
+  out
+}
+
+internal fun contents(raw: &Bytes, escaped: Bool): Bytes {
+  if (escaped) { return decoded(raw) }
+  if (isQuoted(raw)) { return raw.sub(1u64, raw.len - 2u64).toBuf() }
+  raw.toBuf()
+}
+
+internal fun appendDecoded(out: &mut Buf<U8>, raw: &Bytes, escaped: Bool) {
+  if (escaped) {
+    out.append(decoded(raw))
+  } else if (isQuoted(raw)) {
+    out.append(raw.sub(1u64, raw.len - 2u64))
+  } else {
+    out.append(raw)
+  }
+}
+
+internal fun sameContents(raw: &Bytes, escaped: Bool, b: &Bytes): Bool {
+  if (escaped) { return raw.len > b.len && sameBytes(decoded(raw), b) }
+  if (isQuoted(raw)) { return sameBytes(raw.sub(1u64, raw.len - 2u64), b) }
+  sameBytes(raw, b)
+}
+
+internal fun sameBytes(a: &Bytes, b: &Bytes): Bool = a == b
+
+// ---- numbers ------------------------------------------------------------------------------------
+
+// A decimal integer with an optional sign; null when `b` is anything else or does not fit.
+internal fun intOf(b: &Bytes): I64? {
+  val n = b.len
+  if (n == 0u64) { return null }
+  val neg = b[0u64] == 45u8
+  val from = if (neg || b[0u64] == 43u8) { 1u64 } else { 0u64 }
+  if (from == n) { return null }
+  var x = 0u64
+  for (i in from until n) {
+    val d = b[i] -% 48u8
+    if (d > 9u8) { return null }
+    // 10 x + 9 fits below this
+    if (x > 922_337_203_685_477_580u64) { return null }
+    x = x * 10u64 + d.toU64()
+  }
+  if (neg) {
+    if (x > 0x8000_0000_0000_0000u64) { return null }
+    return Some((0u64 -% x).truncI64())
+  }
+  if (x > 0x7FFF_FFFF_FFFF_FFFFu64) { return null }
+  Some(x.truncI64())
+}
+
+private const TENS: Array<F64, 16> = [
+  1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0,
+  1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0,
+  100000000000000.0, 1000000000000000.0]
+
+// The double nearest the decimal number `b`; null when it is none. Up to 15 digits without an
+// exponent are one exact division (Clinger); the rest is std's parser, which is exact too.
+internal fun floatOf(b: &Bytes): F64? {
+  val n = b.len
+  if (n > 0u64 && n <= 17u64) {
+    val neg = b[0u64] == 45u8
+    var w = 0u64
+    var digits = 0u64
+    var after = 0u64
+    var point = false
+    var plain = true
+    for (i in (if (neg) { 1u64 } else { 0u64 }) until n) {
+      val d = b[i] -% 48u8
+      if (d <= 9u8) {
+        w = w *% 10u64 +% d.toU64()
+        digits = digits + 1u64
+        if (point) { after = after + 1u64 }
+      } else if (b[i] == 46u8 && !point) {
+        point = true
+      } else {
+        plain = false
+      }
+    }
+    if (plain && digits > after && digits <= 15u64 && !(point && after == 0u64)) {
+      val x = w.toF64() / TENS[after & 15u64]
+      return Some(if (neg) { -x } else { x })
+    }
+  }
+  val r = parseF64In(b, 0u64, n)
+  when (r) {
+    is Ok -> Some(r.value)
+    is Err -> null
+  }
+}

@@ -1,0 +1,123 @@
+package csv
+
+// ---- one record, a byte at a time -------------------------------------------------------------
+//
+// What `blocks` calls odd is read here: the exact place of an error, what lenient mode lets
+// through, the limits on field length and column count. `step` is the grammar.
+
+internal const S_START: U8 = 0u8 // at the first byte of a field
+internal const S_PLAIN: U8 = 1u8 // inside an unquoted field
+internal const S_QUOTED: U8 = 2u8 // inside a quoted field
+internal const S_AFTER: U8 = 3u8 // just after a quote inside a quoted field
+internal const S_FIELD: U8 = 4u8 // the byte was a delimiter: the field ends
+internal const S_RECORD: U8 = 5u8 // the byte was CR or LF: the record ends
+internal const S_BAD_QUOTE: U8 = 6u8 // error: a quote inside an unquoted field
+internal const S_BAD_AFTER: U8 = 7u8 // error: a byte after a closing quote
+
+internal inline fun okDelim(d: U8): Bool = d != 34u8 && d != 10u8 && d != 13u8 && d < 128u8
+
+internal inline fun step(s: U8, c: U8, d: U8, lenient: Bool): U8 =
+  if (s == 2u8) { if (c == 34u8) 3u8 else 2u8 }
+else if (c == 34u8) {
+  if (s == 0u8 || s == 3u8) 2u8 else if (lenient) 1u8 else 6u8
+}
+else if (c == d) 4u8
+else if (c == 10u8 || c == 13u8) 5u8
+else if (s == 3u8 && !lenient) 7u8
+else 1u8
+
+// Whether byte `c`, read in state `s`, belongs to the field's contents.
+internal inline fun emits(s: U8, c: U8, d: U8, lenient: Bool): Bool =
+  if (s == 2u8) c != 34u8 else if (s == 3u8 && c == 34u8) true else step(s, c, d, lenient) == 1u8
+
+// Reads the record at `st.pos` (which is before the end of `inp`, at no blank line that is to
+// be skipped). PLAIN, FULL or MORE (nothing read), or an error and its place. `width` 0 becomes the
+// record's own.
+@noabort(strict)
+internal fun plainRecord(inp: &Bytes, ru: &Rules, tape: Bool, st: &mut Scan, ends: &mut Slice<U32>,
+  firsts: &mut Slice<U32>, fault: &mut Fault): U64 {
+  val from = st.pos
+  val row = st.records
+  val base = st.fields
+  val d = ru.delim
+  val lenient = ru.lenient
+  val max = ru.maxField
+  fault = Fault(from, row, 0u64)
+  if (row >= ru.maxRecords) { return E_RECORDS }
+  if (ru.maxColumns == 0u64) { return E_COLUMNS }
+  if (ru.flexible && tape) {
+    if (row >= firsts.len) { return FULL }
+    firsts[row] = base.truncU32()
+  }
+  var s = S_START
+  var n = base
+  var len = 0u64 // of the field's contents so far
+  var flag = 0u32
+  var quoteAt = from
+  var next = inp.len
+  var closed = false
+  if (from <= inp.len) {
+    for (i in from until inp.len) {
+      val c = inp[i]
+      val t = step(s, c, d, lenient)
+      if (t >= S_FIELD) {
+        if (t >= S_BAD_QUOTE) {
+          fault = Fault(i, row, n -% base)
+          return if (t == S_BAD_QUOTE) { E_QUOTE } else { E_AFTER }
+        }
+        if (tape) {
+          if (n >= ends.len) { return FULL }
+          ends[n] = i.truncU32() | flag
+        }
+        n = n +% 1u64
+        flag = 0u32
+        len = 0u64
+        s = S_START
+        if (t == S_RECORD) {
+          if (c == CR && !ru.last && i +% 1u64 >= inp.len) { return MORE }
+          val lf = c == CR && i +% 1u64 < inp.len && i < inp.len -% 1u64 && inp[i + 1u64] == LF
+          next = i +% select(lf, 2u64, 1u64)
+          closed = true
+          break
+        }
+        if (n -% base >= ru.maxColumns) {
+          fault = Fault(i, row, n -% base)
+          return E_COLUMNS
+        }
+      } else {
+        if (s == S_START && t == S_QUOTED) { quoteAt = i }
+        // a doubled quote, or (lenient) a byte after the closing one: not contents as it is
+        if (s == S_AFTER) { flag = FLAG }
+        if (emits(s, c, d, lenient)) {
+          if (len >= max) {
+            fault = Fault(i, row, n -% base)
+            return E_LONG
+          }
+          len = len +% 1u64
+        }
+        s = t
+      }
+    }
+  }
+  if (!closed) {
+    if (!ru.last) { return MORE }
+    if (s == S_QUOTED) {
+      fault = Fault(quoteAt, row, n -% base)
+      return E_UNTERMINATED
+    }
+    if (tape) {
+      if (n >= ends.len) { return FULL }
+      ends[n] = inp.len.truncU32() | flag
+    }
+    n = n +% 1u64
+  }
+  val count = n -% base
+  val width = st.width
+  if (!ru.flexible && width != 0u64 && count != width) {
+    fault = Fault(from, row, select(count < width, count, width))
+    return E_WIDTH
+  }
+  st = Scan(next, n, row +% 1u64, from, base,
+    if (width == 0u64 && !ru.flexible) { count } else { width }, fresh(), st.checked)
+  PLAIN
+}

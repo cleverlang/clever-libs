@@ -1,0 +1,259 @@
+package csv
+
+// ---- the index ------------------------------------------------------------------------------
+//
+// The parser writes one U32 per field: the offset of the byte that ends it (a delimiter, the CR
+// or LF that ends the record, or the end of the input), with bit 31 (`FLAG`) set when the
+// field's bytes are not its contents (a doubled quote; in lenient mode also bytes after a
+// closing quote). Nothing is copied. A field starts one byte after the end before it; the first
+// field of a record also skips the LF of a CR LF (`recordStart`).
+//
+// `blocks` does the work 64 bytes at a time and only ever answers "all of this is plain, strict,
+// rectangular CSV" or "something in here is odd". What is odd goes to `plainRecord`, a byte at a
+// time and with the exact error, one record at a time; then `blocks` takes over again.
+
+internal const FLAG: U32 = 0x8000_0000u32
+internal const OFFSET: U32 = 0x7FFF_FFFFu32
+
+/// Inputs are shorter than this, so that an offset fits 31 bits.
+internal const MAX_INPUT: U64 = 0x7FFF_0000u64
+
+// Entries a caller's tape has beyond the number of fields: a block writes at most 64 entries,
+// through a view of 256 whose bounds need no check.
+internal const SLACK: U64 = 320u64
+
+// How far `blocks` reads before its answers are looked at: in the first-level cache.
+internal const STRIDE: U64 = 32768u64
+
+// How to read, as plain numbers. `width` is the number of fields every record must have, 0
+// while it is not known or not fixed.
+internal data Rules(
+  val delim: U8,
+  val lenient: Bool,
+  val skipBlank: Bool,
+  val flexible: Bool,
+  val utf8: Bool,
+  val maxField: U64,
+  val maxColumns: U64,
+  val maxRecords: U64,
+  val last: Bool, // the input ends here; false when more of it may come
+  val pieces: Bool // the input came in pieces: no error may depend on what follows it
+)
+
+// Where the parser is.
+internal data Scan(
+  val pos: U64, // the next byte to read
+  val fields: U64, // ends written
+  val records: U64, // records started
+  val open: U64, // the offset of the record started last
+  val first: U64, // the number of its first field
+  val width: U64,
+  val carry: Carry,
+  val checked: U64 // the input is UTF-8 up to here
+)
+
+internal inline fun scanFrom(at: U64): Scan = Scan(at, 0u64, 0u64, at, 0u64, 0u64, fresh(), at)
+
+// What a call answers: `PLAIN` when it is done; `FULL` when the tape has no room (call again
+// with a larger one); else the number of an error, whose place is in `Fault`.
+internal const PLAIN: U64 = 0u64
+internal const FULL: U64 = 1u64
+internal const ODD: U64 = 2u64
+internal const E_UNTERMINATED: U64 = 3u64
+internal const E_QUOTE: U64 = 4u64
+internal const E_AFTER: U64 = 5u64
+internal const E_WIDTH: U64 = 6u64
+internal const E_UTF8: U64 = 7u64
+internal const E_LONG: U64 = 8u64
+internal const E_COLUMNS: U64 = 9u64
+internal const E_RECORDS: U64 = 10u64
+internal const E_TOO_LARGE: U64 = 11u64
+// Not an error: the record at `st.pos` goes on in the part of the input that is still to come.
+internal const MORE: U64 = 12u64
+
+internal data Fault(val offset: U64, val row: U64, val column: U64)
+
+// ---- positions ------------------------------------------------------------------------------
+
+internal inline fun four(out: &mut Slice<U32>, o: U64, s0: U64, base: U32): U64 {
+  // `flatten`'s view has 256 entries and o <= 60 (never taken)
+  if (out.len < 256u64 || o > 252u64) { return 0u64 }
+  var s = s0
+  out[o] = base +% ctz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o + 1] = base +% ctz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o + 2] = base +% ctz(s).truncU32()
+  s = s & (s -% 1u64)
+  out[o + 3] = base +% ctz(s).truncU32()
+  s & (s -% 1u64)
+}
+
+// The positions of the `cnt` set bits of `bits`, in order: 12 always, the rest in a branch that
+// is rarely taken. Entries past them are written too and overwritten later.
+internal inline fun flatten(out: &mut Slice<U32>, bits: U64, base: U32, cnt: U64) {
+  val s1 = four(out, 0u64, bits, base)
+  val s2 = four(out, 4u64, s1, base)
+  val s3 = four(out, 8u64, s2, base)
+  if (unlikely(s3 != 0u64)) {
+    var s = s3
+    for (g in 3u64 until (cnt +% 3u64) / 4u64) { s = four(out, 4u64 * g, s, base) }
+  }
+}
+
+// `flatten` with `FLAG` on the positions that are also in `flagged`.
+internal inline fun flattenFlagged(
+  out: &mut Slice<U32>,
+  bits: U64,
+  flagged: U64,
+  base: U32,
+  cnt: U64
+) {
+  if (out.len >= 256u64) {
+    var s = bits
+    for (i in 0u64 until cnt) {
+      val low = s & (0u64 -% s)
+      val f = select(flagged & low != 0u64, FLAG, 0u32)
+      if (i < 256u64) { out[i] = (base +% ctz(s).truncU32()) | f }
+      s = s ^ low
+    }
+  }
+}
+
+// ---- the fast path --------------------------------------------------------------------------
+
+// Reads blocks of `inp` from `st.pos` on while they end at or before `to`. PLAIN: read them;
+// FULL: the tape is nearly full, read some; ODD: `st` is at the start of the record in which
+// something odd was found, and nothing of it is on the tape. Answers (status, a byte >= 0x80
+// was seen, a record did not have `st.width` fields); after the last the caller goes back.
+internal inline fun blocks(inp: &Bytes, to: U64, d: U8, skip: U64, flex: Bool, tape: Bool,
+  st: &mut Scan,
+  ends: &mut Slice<U32>, firsts: &mut Slice<U32>): (U64, Bool, Bool) {
+  val from = st.pos
+  if (from > to || to > inp.len) { return (PLAIN, false, false) }
+  val (status, high, wrong) = run(inp.sub(from, to - from), from, d, skip,
+    flex, tape, st, ends, firsts)
+  if (status == ODD) { st = back(inp, st) }
+  (status, high, wrong)
+}
+
+// `blocks` on `b`, the bytes from `from` on; after ODD `st` is at the odd block.
+internal inline fun run(b: &Bytes, from: U64, d: U8, skip: U64, flex: Bool, tape: Bool,
+  st: &mut Scan,
+  ends: &mut Slice<U32>, firsts: &mut Slice<U32>): (U64, Bool, Bool) {
+  val room = if (ends.len >= 256u64) { ends.len - 256u64 } else { 0u64 }
+  var n = st.fields
+  var records = st.records
+  var first = st.first
+  var lastStarts = 0u64
+  var lastBase = 0u64
+  var c = st.carry
+  val width = st.width
+  var due = records *% width
+  var wrong = 0u64
+  var high = Vec<U8, 64>.splat(0u8)
+  var status = PLAIN
+  var done = b.len / 64u64
+  for (k in 0u64 until b.len / 64u64) {
+    if (tape && (ends.len < 256u64 || n > room || flex && (firsts.len < 64u64 || records > firsts.len - 64u64))) {
+      status = FULL
+      done = k
+      break
+    }
+    val v = Vec<U8, 64>.loadLe(b, 64u64 * k)
+    high = high | v
+    val (q, e, nl, r) = classify(v, d)
+    val (endBits, starts, flagged, bad, c2) = resolve(q, e, nl, r, ALL, skip, c)
+    if (unlikely(bad != 0u64)) {
+      status = ODD
+      done = k
+      break
+    }
+    val base = from +% 64u64 *% k
+    val cnt = ones(endBits)
+    if (!tape) {
+      // counting only
+    } else if (ends.len >= 256u64 && n <= ends.len - 256u64) {
+      if (flagged == 0u64) {
+        flatten(ends.sub(n, 256u64), endBits, base.truncU32(), cnt)
+      } else {
+        flattenFlagged(ends.sub(n, 256u64), endBits, flagged, base.truncU32(), cnt)
+      }
+    }
+    if (starts != 0u64) {
+      lastStarts = starts
+      lastBase = base
+      if (flex) {
+        var s = starts
+        for (j in 0u64 until ones(starts)) {
+          val low = s & (0u64 -% s)
+          first = n +% ones(endBits & (low -% 1u64))
+          if (tape && records < firsts.len) { firsts[records] = first.truncU32() }
+          records = records +% 1u64
+          s = s ^ low
+        }
+      } else {
+        // most blocks start one or two records: those without a branch
+        val l1 = starts & (0u64 -% starts)
+        val s1 = starts ^ l1
+        val f1 = n +% ones(endBits & (l1 -% 1u64))
+        val l2 = s1 & (0u64 -% s1)
+        val f2 = n +% ones(endBits & (l2 -% 1u64))
+        val two = s1 != 0u64
+        wrong = wrong | (f1 ^ due) | select(two, f2 ^ (due +% width), 0u64)
+        due = due +% width +% select(two, width, 0u64)
+        first = select(two, f2, f1)
+        var s = s1 ^ l2
+        if (unlikely(s != 0u64)) {
+          for (j in 0u64 until ones(s)) {
+            val low = s & (0u64 -% s)
+            first = n +% ones(endBits & (low -% 1u64))
+            wrong = wrong | (first ^ due)
+            due = due +% width
+            s = s ^ low
+          }
+        }
+        records = records +% ones(starts)
+      }
+    }
+    n = n +% cnt
+    c = c2
+  }
+  // a record that the last block closed has no next one to check it
+  if (c.nl != 0u64 && !flex) { wrong = wrong | (n ^ due) }
+  val open = select(lastStarts != 0u64, lastBase +% (63u64 -% clz(lastStarts).toU64()), st.open)
+  st = Scan(from +% 64u64 *% done, n, records, open, first, width, c, st.checked)
+  (status, maxLane(high) >= 128u8, wrong != 0u64)
+}
+
+// `st` at the start of the record that is open there, without the fields of it already read.
+internal inline fun back(inp: &Bytes, st: &Scan): Scan {
+  val pos = st.pos
+  if (st.carry.nl != 0u64) {
+    // between two records, maybe between a CR and its LF
+    val lf = st.carry.cr != 0u64 && pos < inp.len && inp[pos] == LF
+    val at = pos +% select(lf, 1u64, 0u64)
+    return Scan(at, st.fields, st.records, at, st.fields, st.width, fresh(), st.checked)
+  }
+  Scan(st.open, st.first, st.records -% 1u64, st.open, st.first, st.width, fresh(), st.checked)
+}
+
+@noabort(strict)
+internal fun blocksEven(inp: &Bytes, to: U64, d: U8, skip: U64, st: &mut Scan,
+  ends: &mut Slice<U32>, firsts: &mut Slice<U32>): (U64, Bool, Bool) =
+  blocks(inp, to, d, skip, false, true, st, ends, firsts)
+
+@noabort(strict)
+internal fun blocksFlex(inp: &Bytes, to: U64, d: U8, skip: U64, st: &mut Scan,
+  ends: &mut Slice<U32>, firsts: &mut Slice<U32>): (U64, Bool, Bool) =
+  blocks(inp, to, d, skip, true, true, st, ends, firsts)
+
+@noabort(strict)
+internal fun countEven(inp: &Bytes, to: U64, d: U8, skip: U64, st: &mut Scan,
+  ends: &mut Slice<U32>, firsts: &mut Slice<U32>): (U64, Bool, Bool) =
+  blocks(inp, to, d, skip, false, false, st, ends, firsts)
+
+@noabort(strict)
+internal fun countFlex(inp: &Bytes, to: U64, d: U8, skip: U64, st: &mut Scan,
+  ends: &mut Slice<U32>, firsts: &mut Slice<U32>): (U64, Bool, Bool) =
+  blocks(inp, to, d, skip, true, false, st, ends, firsts)

@@ -1,0 +1,16 @@
+[project]
+name = "clever-csv"
+version = "0.4.0"
+description = "CSV index, validator, unescaper and writer (SIMD, zero allocation) in pure CleverLang (zero C)"
+license = { text = "Apache-2.0 WITH LLVM-exception" }
+requires-python = ">=3.9"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["clever_csv"]
+
+[tool.setuptools.package-data]
+clever_csv = ["py.typed", "lib/*/*"]

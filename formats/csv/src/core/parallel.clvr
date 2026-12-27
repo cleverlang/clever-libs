@@ -1,0 +1,303 @@
+package csv
+
+// ---- many cores -------------------------------------------------------------------------------
+//
+// Three passes over the input in chunks of 64 KiB, each a `par for`:
+//   1. the parity of the quotes of every chunk, whose running xor says which chunks begin inside
+//      quotes (nothing is guessed);
+//   2. `resolve` with that parity: every check, and the fields and records of every chunk, whose
+//      running sums number them;
+//   3. the ends, a run of field numbers per task, so that the tape has no gap and no copy.
+// They read plain strict rectangular input without limits; anything else goes to `index`.
+
+internal const CHUNK: U64 = 65536u64
+
+// Words of `work` for each chunk:
+//   0  after pass 1 the parity of its quotes; then inq at its start (0 or all ones)
+//   1  its ends, then the number of its first field
+//   2  its starts, then the number of its first record
+//   3  the ends before its first start
+//   4  1: an end came after the last doubled quote or there was none; 2: the open field holds a
+//      doubled quote; 0: neither was seen. Then the `esc` at its start
+//   5  1 when something is odd, 2 when a byte is not ASCII
+internal const WORDS: U64 = 8u64
+
+internal inline fun chunksOf(n: U64, from: U64): U64 =
+  if (from > n) { 0u64 } else { (n - from +% (CHUNK - 1u64)) / CHUNK }
+
+// The carry at `at`, given whether it is inside quotes; the byte before says the rest.
+internal inline fun carryAt(inp: &Bytes, from: U64, at: U64, d: U8, inq: U64, esc: U64): Carry {
+  if (at <= from || at > inp.len) { return fresh() }
+  if (inq != 0u64) { return Carry(ALL, 0u64, 0u64, 0u64, 0u64, esc) }
+  val p = inp[at - 1u64]
+  val q = select(p == 34u8, 1u64, 0u64)
+  val r = select(p == 13u8, 1u64, 0u64)
+  val nl = r | select(p == 10u8, 1u64, 0u64)
+  Carry(0u64, q | nl | select(p == d, 1u64, 0u64), q, r, nl, esc)
+}
+
+internal inline fun quoteParity(b: &Bytes): U64 {
+  var x = 0u64
+  for (k in 0u64 until b.len / 64u64) {
+    x = x ^ maskBits(Vec<U8, 64>.loadLe(b, 64u64 * k).eq(Vec<U8, 64>.splat(34u8)))
+  }
+  for (i in (b.len / 64u64) * 64u64 until b.len) {
+    if (b[i] == 34u8) { x = x ^ 1u64 }
+  }
+  ones(x) & 1u64
+}
+
+// The class masks of the block at `at`, of which only the bytes in the last result exist.
+internal inline fun masksAt(b: &Bytes, at: U64, d: U8): (U64, U64, U64, U64, U64, Vec<U8, 64>) {
+  if (at <= b.len && b.len - at >= 64u64) {
+    val v = Vec<U8, 64>.loadLe(b, at)
+    val (q, e, nl, r) = classify(v, d)
+    return (q, e, nl, r, ALL, v)
+  }
+  var tail: Array<U8, 64> = [0u8; 64]
+  if (at < b.len) {
+    val count = b.len - at
+    if (count < 64u64) {
+      tail.sub(0u64, count).copyFrom(b.sub(at, count))
+      val v = Vec<U8, 64>.loadLe(tail, 0u64)
+      val valid = (1u64 << count) -% 1u64
+      val (q, e, nl, r) = classify(v, d)
+      return (q & valid, e & valid, nl & valid, r & valid, valid, v)
+    }
+  }
+  (0u64, 0u64, 0u64, 0u64, 0u64, Vec<U8, 64>.loadLe(tail, 0u64))
+}
+
+internal inline fun checkChunk(b: &Bytes, d: U8, width: U64, c0: Carry, w: &mut Slice<U64>) {
+  var c = c0
+  var n = 0u64
+  var starts = 0u64
+  var lead = 0u64
+  var due = 0u64
+  var wrong = 0u64
+  var bad = 0u64
+  var esc = 0u64
+  var high = Vec<U8, 64>.splat(0u8)
+  for (k in 0u64 until (b.len +% 63u64) / 64u64) {
+    val (q, e, nl, r, valid, v) = masksAt(b, 64u64 *% k, d)
+    high = high | v
+    val (endBits, begin, _, odd, c2) = resolve(q, e, nl, r, valid, 0u64, c)
+    bad = bad | odd
+    if (begin != 0u64) {
+      var s = begin
+      for (j in 0u64 until ones(begin)) {
+        val low = s & (0u64 -% s)
+        val f = n +% ones(endBits & (low -% 1u64))
+        if (starts == 0u64) {
+          lead = f
+          due = f
+        }
+        wrong = wrong | (f ^ due)
+        due = due +% width
+        starts = starts +% 1u64
+        s = s ^ low
+      }
+    }
+    // the open field's state is known once an end or a doubled quote was seen
+    esc = if (c2.esc != 0u64) { 2u64 } else if (endBits != 0u64) { 1u64 } else { esc }
+    n = n +% ones(endBits)
+    c = c2
+  }
+  if (w.len >= 6u64) {
+    w[1] = n
+    w[2] = starts
+    w[3] = lead
+    w[4] = esc
+    w[5] = select((bad | wrong) != 0u64, 1u64, 0u64) | select(maxLane(high) >= 128u8, 2u64, 0u64)
+  }
+}
+
+// Passes 1 and 2 on `inp` from `from` on; `width` is that of the first record. Answers
+// (true, fields, records, whether the last field is closed by the end of the input), or false
+// when the input is not all plain. `work` has `WORDS` words for each chunk.
+@noabort(strict)
+internal fun survey(inp: &Bytes, from: U64, d: U8, width: U64, utf8: Bool, work: &mut Slice<U64>)
+  : (Bool, U64, U64, Bool) {
+    val n = inp.len
+    val chunks = chunksOf(n, from)
+    if (from > n || n >= MAX_INPUT || chunks == 0u64 || work.len < WORDS) {
+      return (false, 0u64, 0u64, false)
+    }
+    if (work.len / WORDS != chunks) { return (false, 0u64, 0u64, false) }
+    par for (i, w in work.chunks(WORDS)) {
+      val at = from +% i *% CHUNK
+      if (at <= inp.len && w.len > 0u64) {
+        val size = if (inp.len - at > CHUNK) { CHUNK } else { inp.len - at }
+        w[0] = quoteParity(inp.sub(at, size))
+      }
+    }
+    var inside = 0u64
+    for (i in 0u64 until work.len / WORDS) {
+      val p = work[8u64 * i]
+      work[8u64 * i] = inside
+      inside = inside ^ (0u64 -% p)
+    }
+    if (inside != 0u64) { return (false, 0u64, 0u64, false) }
+    par for (i, w in work.chunks(WORDS)) {
+      val at = from +% i *% CHUNK
+      if (at <= inp.len && w.len > 0u64) {
+        val size = if (inp.len - at > CHUNK) { CHUNK } else { inp.len - at }
+        val c = carryAt(inp, from, at, d, w[0], 0u64)
+        checkChunk(inp.sub(at, size), d, width, c, w)
+        if (utf8 && w.len >= 6u64) {
+          // whole sequences: from the start of one that the chunk before leaves open
+          if (w[5] & 2u64 != 0u64 || (at > from && at <= inp.len && inp[at - 1u64] >= 128u8)) {
+            val lo = if (at > from) { utf8Cut(inp, at) } else { at }
+            val hi = if (at + size >= inp.len) { inp.len } else { utf8Cut(inp, at + size) }
+            if (!utf8Range(inp, lo, hi)) { w[5] = w[5] | 1u64 }
+          }
+        }
+      }
+    }
+    var fields = 0u64
+    var records = 0u64
+    var esc = 0u64
+    var odd = 0u64
+    for (i in 0u64 until work.len / WORDS) {
+      val at = 8u64 * i
+      val f = work[at + 1]
+      val s = work[at + 2]
+      odd = odd | (work[at + 5] & 1u64)
+      if (s != 0u64) { odd = odd | ((fields +% work[at + 3]) ^ (records *% width)) }
+      work[at + 1] = fields
+      work[at + 2] = records
+      val e = work[at + 4]
+      work[at + 4] = esc
+      esc = if (e == 0u64) { esc } else { e >> 1 }
+      fields = fields +% f
+      records = records +% s
+    }
+    // the last record is open unless the input ends in a line end
+    var open = false
+    if (n > from && n > 0u64) {
+      val last = inp[n - 1u64]
+      open = last != 10u8 && last != 13u8
+    }
+    if (open) { fields = fields +% 1u64 }
+    (odd == 0u64 && fields == records *% width, fields, records, open)
+  }
+
+// The ends of the fields `lo ..`, as many as `out` holds, from the chunk `b` that begins with field
+// `n0`; answers how many are written then.
+internal inline fun fillFrom(b: &Bytes, base: U64, d: U8, c0: Carry, n0: U64, lo: U64,
+  out: &mut Slice<U32>) {
+  var c = c0
+  var n = n0
+  val stop = lo +% out.len
+  for (k in 0u64 until (b.len +% 63u64) / 64u64) {
+    if (n >= stop) { break }
+    val (q, e, nl, r, valid, _) = masksAt(b, 64u64 *% k, d)
+    val (endBits, _, flagged, _, c2) = resolve(q, e, nl, r, valid, 0u64, c)
+    c = c2
+    val cnt = ones(endBits)
+    val at = (base +% 64u64 *% k).truncU32()
+    if (n >= lo) {
+      val o = n -% lo
+      if (out.len >= 256u64 && o <= out.len - 256u64) {
+        if (flagged == 0u64) { flatten(out.sub(o, 256u64), endBits, at, cnt) }
+        else { flattenFlagged(out.sub(o, 256u64), endBits, flagged, at, cnt) }
+      } else {
+        flattenSome(out, o, endBits, flagged, at, cnt)
+      }
+    } else if (n +% cnt > lo) {
+      // the block in which the run begins: without the fields before it
+      var s = endBits
+      for (j in n until lo) { s = s & (s -% 1u64) }
+      flattenSome(out, 0u64, s, flagged, at, n +% cnt -% lo)
+    }
+    n = n +% cnt
+  }
+}
+
+@noabort(strict)
+internal fun fillChunk(inp: &Bytes, at: U64, d: U8, c: Carry, n0: U64, lo: U64,
+  out: &mut Slice<U32>) {
+  if (at > inp.len) { return }
+  val left = inp.len - at
+  fillFrom(inp.sub(at, if (left > CHUNK) { CHUNK } else { left }), at, d, c, n0, lo, out)
+}
+
+// The first `cnt` positions of `bits` that fit, from `out[o]` on.
+internal inline fun flattenSome(out: &mut Slice<U32>, o: U64, bits: U64, flagged: U64, base: U32,
+  cnt: U64) {
+  var s = bits
+  for (j in 0u64 until cnt) {
+    val low = s & (0u64 -% s)
+    val i = o +% j
+    if (i < out.len) {
+      out[i] = (base +% ctz(s).truncU32()) | select(flagged & low != 0u64, FLAG, 0u32)
+    }
+    s = s ^ low
+  }
+}
+
+// The chunk that holds field `lo`: the last whose first field is at most `lo`.
+internal inline fun chunkOf(work: &Slice<U64>, lo: U64): U64 {
+  var a = 0u64
+  var z = work.len / WORDS
+  // work[a].first <= lo < work[z].first
+  for (turn in 0u64 until 64u64) {
+    if (z -% a > 1u64 && a < z) {
+      val mid = a +% (z -% a) / 2u64
+      val i = 8u64 *% mid +% 1u64
+      if (i < work.len) {
+        if (work[i] <= lo) { a = mid } else { z = mid }
+      }
+    }
+  }
+  a
+}
+
+// Pass 3, after `survey` answered `fields` and `open`: their ends into `ends[0 .. fields)`.
+@noabort(strict)
+internal fun fill(inp: &Bytes, from: U64, d: U8, fields: U64, open: Bool, work: &Slice<U64>,
+  grain: U64, ends: &mut Slice<U32>) {
+  if (fields > ends.len || grain == 0u64) { return }
+  fillAll(inp, from, d, work, grain, ends.sub(0u64, fields))
+  if (open && fields > 0u64 && fields <= ends.len) {
+    // the field that the end of the input closes
+    var flag = 0u32
+    var prev = if (fields >= 2u64) { (ends[fields - 2u64] & OFFSET).toU64() +% 1u64 } else { from }
+    if (prev < inp.len && inp[prev] == LF) { prev = prev +% 1u64 }
+    if (prev < inp.len && inp[prev] == 34u8 && doubled(inp, prev +% 1u64)) { flag = FLAG }
+    ends[fields - 1u64] = inp.len.truncU32() | flag
+  }
+}
+
+// Whether a quote before the last byte of `b` is among those from `from` on.
+internal inline fun doubled(b: &Bytes, from: U64): Bool {
+  var any = false
+  if (b.len > 0u64 && from < b.len) {
+    for (i in from until b.len - 1u64) { if (b[i] == 34u8) { any = true } }
+  }
+  any
+}
+
+internal inline fun fillAll(inp: &Bytes, from: U64, d: U8, work: &Slice<U64>, grain: U64,
+  ends: &mut Slice<U32>) {
+  if (grain == 0u64) { return }
+  par for (t, out in ends.chunks(grain)) {
+    val lo = t *% grain
+    val stop = lo +% out.len
+    val first = chunkOf(work, lo)
+    for (i in first until work.len / WORDS) {
+      val at = from +% i *% CHUNK
+      val mine = work[8u64 * i + 1]
+      val inq = work[8u64 * i]
+      val esc = work[8u64 * i + 4]
+      if (mine >= stop) { break }
+      // a chunk in which no field ends has nothing to write
+      val after = 8u64 *% i +% 9u64
+      var none = false
+      if (after < work.len) { none = work[after] == mine }
+      if (!none) {
+        fillChunk(inp, at, d, carryAt(inp, from, at, d, inq, esc), mine, lo, out)
+      }
+    }
+  }
+}

@@ -1,0 +1,276 @@
+package csv
+
+import self.core.*
+
+// The input itself and, for each field, the offset of the byte that ends it. Nothing is decoded
+// until it is asked for.
+/// A parsed file.
+data Table(
+  private val text: Buf<U8>,
+  private val ends: Buf<U32>, // one for each field, then unused ones
+  private val firsts: Buf<U32>, // the first field of each record, when `width` is 0
+  private val from: U64, // the first byte of the first record
+  private val fields: U64,
+  private val records: U64,
+  private val width: U64, // the fields of every record; 0 when they differ
+  private val headerRows: U64,
+  private val rules: Rules,
+  private val names: Names
+)
+
+/// Where the contents of a field are in `Table.input()`. `escaped`: they hold doubled quotes
+/// there, or bytes after a closing quote (lenient), so that `get` gives other bytes.
+@derive(Eq)
+data Span(val start: U64, val len: U64, val escaped: Bool)
+
+private inline fun firstField(t: &Table, r: U64): U64 {
+  if (t.width != 0u64) { return r * t.width }
+  if (r < t.records) { t.firsts[r].toU64() } else { t.fields }
+}
+
+private inline fun countOf(t: &Table, r: U64): U64 =
+  if (t.width != 0u64) { t.width } else { firstField(t, r + 1u64) - firstField(t, r) }
+
+// The first byte of field `k`, the `col`-th of its record.
+private inline fun startOf(t: &Table, k: U64, col: U64): U64 {
+  if (k == 0u64) { return t.from }
+  val before = (t.ends[k - 1u64] & OFFSET).toU64()
+  if (col == 0u64) { recordStart(t.text, before, t.rules.skipBlank) } else { before + 1u64 }
+}
+
+private inline fun endOf(t: &Table, k: U64): U64 = (t.ends[k] & OFFSET).toU64()
+
+private inline fun isEscaped(t: &Table, k: U64): Bool = t.ends[k] >= FLAG
+
+// The number of the field at data row `row`, column `col`.
+private inline fun locate(t: &Table, row: U64, col: U64): Result<U64, CsvError> {
+  if (row >= t.records - t.headerRows) {
+    return Err(CsvError(ErrorKind.RowOutOfRange, 0u64, row, col))
+  }
+  val r = row + t.headerRows
+  if (col >= countOf(t, r)) { return Err(CsvError(ErrorKind.ColumnOutOfRange, 0u64, row, col)) }
+  Ok(firstField(t, r) + col)
+}
+
+private inline fun spanOf(t: &Table, k: U64, col: U64): Span {
+  val at = startOf(t, k, col)
+  val n = endOf(t, k) - at
+  val quoted = n >= 2u64 && t.text[at] == QUOTE
+  if (isEscaped(t, k)) { return Span(at, n, true) }
+  if (quoted) { Span(at + 1u64, n - 2u64, false) } else { Span(at, n, false) }
+}
+
+/// The input that was parsed, shared: no byte is copied.
+fun Table.input(&this): Bytes = this.text.share()
+
+/// The number of records, not counting the header.
+inline fun Table.rowCount(&this): U64 = this.records - this.headerRows
+
+/// The number of fields of a row.
+inline fun Table.columnCount(&this, row: U64): Result<U64, CsvError> {
+  if (row >= this.rowCount()) {
+    return Err(CsvError(ErrorKind.RowOutOfRange, 0u64, row, 0u64))
+  }
+  Ok(countOf(this, row + this.headerRows))
+}
+
+/// A copy of the field.
+fun Table.get(&this, row: U64, col: U64): Result<Bytes, CsvError> {
+  val k = locate(this, row, col)?
+  val at = startOf(this, k, col)
+  Ok(contents(this.text.sub(at, endOf(this, k) - at), isEscaped(this, k)))
+}
+
+/// Where the field is in `input()`. When it is `escaped` the bytes there, quotes included,
+/// are what `csvUnescapeField` decodes.
+inline fun Table.fieldSpan(&this, row: U64, col: U64): Result<Span, CsvError> {
+  val k = locate(this, row, col)?
+  Ok(spanOf(this, k, col))
+}
+
+// A borrow cannot be returned, so the field is lent to `f` instead.
+/// Calls `f` with the contents of the field and returns its answer. They are bytes of the input,
+/// not a copy, unless the field is escaped.
+fun Table.fieldSlice(&this, row: U64, col: U64, f: (&Bytes) -> U64): Result<U64, CsvError> {
+  val s = this.fieldSpan(row, col)?
+  if (s.escaped) {
+    val made = decoded(this.text.sub(s.start, s.len))
+    return Ok(f(made))
+  }
+  Ok(f(this.text.sub(s.start, s.len)))
+}
+
+/// Whether the field holds exactly the bytes `b`.
+fun Table.fieldEquals(&this, row: U64, col: U64, b: &Bytes): Result<Bool, CsvError> {
+  val k = locate(this, row, col)?
+  val at = startOf(this, k, col)
+  Ok(sameContents(this.text.sub(at, endOf(this, k) - at), isEscaped(this, k), b))
+}
+
+/// Appends the field to `out` and returns the number of bytes appended.
+fun Table.appendField(&this, out: &mut Buf<U8>, row: U64, col: U64): Result<U64, CsvError> {
+  val k = locate(this, row, col)?
+  val at = startOf(this, k, col)
+  val was = out.len
+  appendDecoded(out, this.text.sub(at, endOf(this, k) - at), isEscaped(this, k))
+  Ok(out.len - was)
+}
+
+/// The field as a decimal integer: digits with an optional sign, nothing else.
+fun Table.getI64(&this, row: U64, col: U64): Result<I64, CsvError> {
+  val s = this.fieldSpan(row, col)?
+  val x = if (s.escaped) { null } else { intOf(this.text.sub(s.start, s.len)) }
+  if (x == null) { return Err(CsvError(ErrorKind.InvalidNumber, s.start, row, col)) }
+  Ok(x)
+}
+
+/// The field as the nearest double: a decimal number, `inf`, `infinity` or `nan`.
+fun Table.getF64(&this, row: U64, col: U64): Result<F64, CsvError> {
+  val s = this.fieldSpan(row, col)?
+  val x = if (s.escaped) { null } else { floatOf(this.text.sub(s.start, s.len)) }
+  if (x == null) { return Err(CsvError(ErrorKind.InvalidNumber, s.start, row, col)) }
+  Ok(x)
+}
+
+/// Whether the first record was read as a header.
+fun Table.hasHeader(&this): Bool = this.headerRows != 0u64
+
+/// The number of names in the header; 0 when there is none.
+fun Table.headerCount(&this): U64 = this.names.count()
+
+/// A copy of the header name of a column.
+fun Table.header(&this, col: U64): Result<Bytes, CsvError> {
+  if (this.headerRows == 0u64) { return Err(plainError(ErrorKind.MissingHeader)) }
+  if (col >= this.names.count()) {
+    return Err(CsvError(ErrorKind.ColumnOutOfRange, 0u64, 0u64, col))
+  }
+  Ok(this.names.name(col))
+}
+
+/// Where the header name of a column is in `input()`.
+fun Table.headerSpan(&this, col: U64): Result<Span, CsvError> {
+  if (this.headerRows == 0u64) { return Err(plainError(ErrorKind.MissingHeader)) }
+  if (col >= this.names.count()) {
+    return Err(CsvError(ErrorKind.ColumnOutOfRange, 0u64, 0u64, col))
+  }
+  Ok(spanOf(this, col, col))
+}
+
+/// Calls `f` with the header name of a column, as `fieldSlice` does with a field.
+fun Table.headerSlice(&this, col: U64, f: (&Bytes) -> U64): Result<U64, CsvError> {
+  val s = this.headerSpan(col)?
+  if (s.escaped) {
+    val made = decoded(this.text.sub(s.start, s.len))
+    return Ok(f(made))
+  }
+  Ok(f(this.text.sub(s.start, s.len)))
+}
+
+/// The column whose header is `name`; null when there is none, or no header. A hash lookup.
+fun Table.findColumn(&this, name: &Bytes): U64? = this.names.find(name)
+
+/// `findColumn`, with `MissingHeader` or `MissingColumn` instead of null.
+fun Table.requireColumn(&this, name: &Bytes): Result<U64, CsvError> {
+  if (this.headerRows == 0u64) { return Err(plainError(ErrorKind.MissingHeader)) }
+  val col = this.findColumn(name) ?: return Err(plainError(ErrorKind.MissingColumn))
+  Ok(col)
+}
+
+/// A copy of the field of a row in the column named `name`.
+fun Table.getByName(&this, row: U64, name: &Bytes): Result<Bytes, CsvError> {
+  val col = this.requireColumn(name)?
+  this.get(row, col)
+}
+
+/// The table written with `c`, the header first if there is one.
+fun Table.serialize(&this, c: &WriteConfig): Result<Bytes, CsvError> {
+  if (!okDelim(c.delimiter)) { return Err(plainError(ErrorKind.InvalidDelimiter)) }
+  val y = styleOf(c)
+  // the records before the first that has another number of fields
+  var width = this.width
+  var rows = this.records
+  if (width == 0u64 && rows > 0u64) {
+    width = countOf(this, 0u64)
+    for (r in 0u64 until this.records) {
+      if (countOf(this, r) != width) {
+        rows = r
+        break
+      }
+    }
+  }
+  var room = this.text.len + 2u64 * this.records + 64u64
+  if (c.quoteAll) { room = room + 2u64 * this.fields }
+  if (y.formulas == PREFIX) { room = room + this.fields }
+  var out = Bytes.zeros(room)
+  var pr = Progress(0u64, this.from, 0u64)
+  var column = 0u64
+  var status = FULL
+  // a call that finds no room is made again with twice as much; 2^40 bytes are never needed
+  for (turn in 0u64 until 24u64) {
+    status = putTape(this.text, this.ends.sub(0u64, rows * width), width, this.rules.delim,
+      this.rules.lenient, this.rules.skipBlank, y, pr, out, column)
+    if (status != FULL) { break }
+    var more = Bytes.zeros(2u64 * out.len)
+    more.sub(0u64, pr.at).copyFrom(out.sub(0u64, pr.at))
+    out = more
+  }
+  if (status == REJECTED) {
+    return Err(CsvError(ErrorKind.FormulaRejected, 0u64, pr.row, column))
+  }
+  if (status == FULL) { return Err(CsvError(ErrorKind.SizeOverflow, 0u64, pr.row, 0u64)) }
+  if (rows < this.records) {
+    val n = countOf(this, rows)
+    return Err(CsvError(
+      ErrorKind.InconsistentWidth,
+      0u64,
+      rows,
+      if (n < width) { n } else { width }
+    ))
+  }
+  out.truncate(pr.at)
+  Ok(out)
+}
+
+// ---- making one ---------------------------------------------------------------------------------
+
+// The header of a table whose first `count` ends are those of the first record, and the first
+// name that is there twice.
+internal fun namesOf(
+  inp: &Bytes,
+  ends: &Slice<U32>,
+  from: U64,
+  count: U64
+): Result<Names, CsvError> {
+  var names = noNames()
+  var at = from
+  for (k in 0u64 until count) {
+    val x = ends[k]
+    val e = (x & OFFSET).toU64()
+    names.push(inp.sub(at, e - at), x >= FLAG)
+    at = e + 1u64
+  }
+  val twice = names.build()
+  if (twice != null) {
+    val place = if (twice == 0u64) { from } else { (ends[twice - 1u64] & OFFSET).toU64() + 1u64 }
+    return Err(CsvError(ErrorKind.DuplicateHeader, place, 0u64, twice))
+  }
+  Ok(names)
+}
+
+// The table of a tape that was written to its end.
+internal fun tableOf(text: Buf<U8>, ends: Buf<U32>, firsts: Buf<U32>, from: U64, st: &Scan,
+  ru: &Rules, headerRows: U64, names: Names): Table {
+  // a flexible file is most often rectangular: then no record needs an entry
+  var width = st.width
+  if (ru.flexible) {
+    width = if (st.records > 1u64) { firsts[1u64].toU64() } else { st.fields }
+    if (width * st.records != st.fields) { width = 0u64 }
+    if (width != 0u64) {
+      var same = 0u64
+      for (r in 0u64 until st.records) { same = same | (firsts[r].toU64() ^ (r *% width)) }
+      if (same != 0u64) { width = 0u64 }
+    }
+  }
+  Table(text, ends, if (width != 0u64) { Buf<U32>() } else { firsts }, from, st.fields,
+    st.records, width, headerRows, ru, names)
+}

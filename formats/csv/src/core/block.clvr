@@ -1,0 +1,107 @@
+package csv
+
+// ---- one block of 64 bytes ----------------------------------------------------------------
+//
+// Everything the parser decides about 64 bytes at once, as 64-bit masks (bit i = byte i).
+// `classify` is the only vector code; `resolve` is word arithmetic, and src/laws.clvr proves
+// what it computes.
+
+internal const QUOTE: U8 = 34u8
+internal const CR: U8 = 13u8
+internal const LF: U8 = 10u8
+internal const ALL: U64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// Bit i of the result is the xor of bits 0 .. i of `x`.
+internal inline fun prefixXor(x0: U64): U64 {
+  var x = x0
+  x = x ^ (x << 1)
+  x = x ^ (x << 2)
+  x = x ^ (x << 4)
+  x = x ^ (x << 8)
+  x = x ^ (x << 16)
+  x ^ (x << 32)
+}
+
+// The population count, written so that LLVM recognizes it.
+internal inline fun ones(x: U64): U64 {
+  val a = x -% ((x >> 1) & 0x5555_5555_5555_5555u64)
+  val b = (a & 0x3333_3333_3333_3333u64) +% ((a >> 2) & 0x3333_3333_3333_3333u64)
+  val c = (b +% (b >> 4)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+  (c *% 0x0101_0101_0101_0101u64) >> 56
+}
+
+// The bytes of a block by class: (quotes, delimiters or line ends, line ends, carriage returns).
+internal inline fun classify(v: Vec<U8, 64>, d: U8): (U64, U64, U64, U64) {
+  val cr = v.eq(Vec<U8, 64>.splat(13u8))
+  val nl = cr | v.eq(Vec<U8, 64>.splat(10u8))
+  val en = nl | v.eq(Vec<U8, 64>.splat(d))
+  (maskBits(v.eq(Vec<U8, 64>.splat(34u8))), maskBits(en), maskBits(nl), maskBits(cr))
+}
+
+// What a block hands to the next one, each 0 or 1 but `inq` (0 or all ones):
+//   inq   the block ends inside quotes
+//   st    a field may start: the last byte ended one, or was a closing quote
+//   cl    the last byte was a closing quote
+//   cr    the last byte was a CR that ended a record
+//   nl    a record may start: the last byte was a line end
+//   esc   the open field holds a doubled quote
+internal data Carry(val inq: U64, val st: U64, val cl: U64, val cr: U64, val nl: U64, val esc: U64)
+
+// At the first byte of a record.
+internal inline fun fresh(): Carry = Carry(0u64, 1u64, 0u64, 0u64, 1u64, 0u64)
+
+// The masks of a block, each a function of words, so that src/laws.clvr can prove what they are.
+// `inside`: the bytes between quotes, an opening quote among them and the closing one not.
+internal inline fun insideOf(q: U64, inq: U64): U64 = prefixXor(q) ^ inq
+
+// The bytes just after a closing quote.
+internal inline fun afterClose(q: U64, inside: U64, cl: U64): U64 = ((q & ~inside) << 1) | cl
+
+// The bytes at which a field may start.
+internal inline fun fieldStarts(q: U64, e: U64, inside: U64, st: U64): U64 =
+  (((e | q) & ~inside) << 1) | st
+
+// The bytes just after a line end.
+internal inline fun afterLine(n: U64, inside: U64, nl: U64): U64 = ((n & ~inside) << 1) | nl
+
+// The line ends that end no record: a LF after the CR that ended one, and blank lines to skip.
+internal inline fun dropped(n: U64, r: U64, inside: U64, cr: U64, nl: U64, skip: U64): U64 {
+  val out = n & ~inside
+  (out & ~r & (((r & ~inside) << 1) | cr)) | (skip & out & afterLine(n, inside, nl))
+}
+
+internal inline fun endsOf(e: U64, inside: U64, drop: U64): U64 = e & ~inside & ~drop
+
+// Quotes that open where no field starts, and bytes after a closing quote that may not be there.
+internal inline fun badOf(q: U64, e: U64, inside: U64, st: U64, cl: U64, valid: U64): U64 =
+  (q & inside & ~fieldStarts(q, e, inside, st)) | (afterClose(q, inside, cl) & ~(q | e) & valid)
+
+// The second quote of every doubled one.
+internal inline fun doubledOf(q: U64, inside: U64, cl: U64): U64 =
+  q & inside & afterClose(q, inside, cl)
+
+// The ends of fields that hold a doubled quote, and other bits where no field ends: a carry runs
+// from a doubled quote through the bytes that end nothing to the next end.
+internal inline fun heldSum(ends: U64, twice: U64, esc: U64): U64 = ~ends +% twice +% esc
+
+// Whether it runs out of the block: the open field holds a doubled quote.
+internal inline fun heldOut(ends: U64, twice: U64, esc: U64): U64 =
+  ((~ends & twice) | ((~ends | twice) & ~heldSum(ends, twice, esc))) >> 63
+
+// The masks of a block of which only the bytes in `valid` exist (a prefix; the class masks
+// are 0 outside it). `skip` is all ones when blank lines are skipped, else 0. Gives:
+//   ends     the bytes that end a field (the CR of a CR LF, not its LF)
+//   starts   the first bytes of records
+//   flagged  those of `ends` whose field holds a doubled quote
+//   bad      nonzero when strict CSV refuses a byte of the block; its lowest bit is the byte
+internal inline fun resolve(q: U64, e: U64, n: U64, r: U64, valid: U64, skip: U64, c: Carry)
+  : (U64, U64, U64, U64, Carry) {
+    val inside = insideOf(q, c.inq)
+    val drop = dropped(n, r, inside, c.cr, c.nl, skip)
+    val ends = endsOf(e, inside, drop)
+    val twice = doubledOf(q, inside, c.cl)
+    (ends, afterLine(n, inside, c.nl) & ~drop & valid, heldSum(ends, twice, c.esc) & ends,
+      badOf(q, e, inside, c.st, c.cl, valid),
+      Carry(0u64 -% (inside >> 63), ((e | q) & ~inside) >> 63, (q & ~inside) >> 63,
+        (r & ~inside) >> 63, (n & ~inside) >> 63, heldOut(ends, twice, c.esc)))
+  }

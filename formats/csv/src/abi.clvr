@@ -1,0 +1,52 @@
+package csv
+
+// The C ABI and the Wasm exports: engine.clvr under C names. `clever header src/abi.clvr` writes
+// the prototypes. A `&Bytes` is a pointer and a length, a `&mut Slice<U32>` a pointer to uint32_t
+// and a count. The constants are those of engine.clvr.
+
+@noabort(strict)
+export fun clever_csv_index_size(len: U64): U64 =
+  csvIndexSize(len)
+
+@noabort(strict)
+export fun clever_csv_index(inp: &Bytes, delim: U8, flags: U32, limits: &Slice<U64>,
+  ends: &mut Slice<U32>, firsts: &mut Slice<U32>, info: &mut Slice<U64>): U32 =
+  csvIndex(inp, delim, flags, limits, ends, firsts, info)
+
+@noabort(strict)
+export fun clever_csv_validate(inp: &Bytes, delim: U8, flags: U32, limits: &Slice<U64>,
+  info: &mut Slice<U64>): U32 =
+  csvValidate(inp, delim, flags, limits, info)
+
+@noabort(strict)
+export fun clever_csv_scan_row(inp: &Bytes, at: U64, row: U64, width: U64, delim: U8, flags: U32,
+  limits: &Slice<U64>, ends: &mut Slice<U32>, info: &mut Slice<U64>): U32 =
+  csvScanRow(inp, at, row, width, delim, flags, limits, ends, info)
+
+@noabort(strict)
+export fun clever_csv_field(inp: &Bytes, ends: &Slice<U32>, from: U64, flags: U32, k: U64,
+  column: U64, span: &mut Slice<U64>): Bool =
+  csvField(inp, ends, from, flags, k, column, span)
+
+@noabort(strict)
+export fun clever_csv_unescape_field(raw: &Bytes, out: &mut Bytes): U64 =
+  csvUnescapeField(raw, out)
+
+@noabort(strict)
+export fun clever_csv_field_size(field: &Bytes, only: Bool, delim: U8, flags: U32): U64 =
+  csvFieldSize(field, only, delim, flags)
+
+@noabort(strict)
+export fun clever_csv_write_field(field: &Bytes, only: Bool, delim: U8, flags: U32, out: &mut Bytes,
+  at: U64): U64 =
+  csvWriteField(field, only, delim, flags, out, at)
+
+@noabort(strict)
+export fun clever_csv_write_table(inp: &Bytes, ends: &Slice<U32>, from: U64, width: U64, delim: U8,
+  flags: U32, toDelim: U8, toFlags: U32, out: &mut Bytes): U64 =
+  csvWriteTable(inp, ends, from, width, delim, flags, toDelim, toFlags, out)
+
+@noabort(strict)
+export fun clever_csv_serialized_size(inp: &Bytes, ends: &Slice<U32>, from: U64, width: U64,
+  flags: U32, toDelim: U8, toFlags: U32): U64 =
+  csvSerializedSize(inp, ends, from, width, flags, toDelim, toFlags)

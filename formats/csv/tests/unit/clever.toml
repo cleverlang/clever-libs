@@ -1,0 +1,9 @@
+[package]
+name = "unit"
+
+[deps]
+csv = { path = "../..", caps = [] }
+
+[[bin]]
+name = "unit"
+entry = "main.clvr"
