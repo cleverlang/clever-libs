@@ -26,7 +26,7 @@
  *
  * Build (repo root; CLEVER_PQ_HEADER defaults to "clever_pq.h"):
  *   F=<scratch>/fastslhdsa
- *   clang -O3 -mcpu=native -I dist -I $F/zig-out/include bench/c/bench_slhdsa.c dist/clever_pq.c \
+ *   clang -O3 -mcpu=native -I include -I $F/zig-out/include bench/c/bench_slhdsa.c out/dist/clever_pq.c \
  *     $F/zig-out/lib/libfastslhdsa.a -o out/bench/bench_slhdsa
  */
 #include <stdbool.h>

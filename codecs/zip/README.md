@@ -5,7 +5,7 @@ or use DEFLATE. The same package writes gzip members and decodes concatenated
 members, checking each trailer’s CRC-32 and size.
 
 The memory-safe implementation in [`src/`](src/) targets **CleverLang 0.5**:
-**0 C files, 0 `unsafe` blocks**. Generated C in `dist/` and external test
+**0 C files, 0 `unsafe` blocks**. Generated C (built locally in `out/dist/`) and external test
 harnesses are separate from the library source.
 
 ## Try it

@@ -97,7 +97,7 @@ A decoded message is a *record*: consecutive 64-bit words in the caller's arena.
 | oneof | two: the number of the field that is set (0: none), and its value |
 | `optional` scalar | as above, and a bit in the record's first word(s) |
 
-`dist/clever_proto_schemas.h` has every offset. The arena only grows. An array that is the last
+`include/clever_proto_schemas.h` has every offset. The arena only grows. An array that is the last
 thing in it grows in place; otherwise it doubles and moves. Because arrays can move, a message
 merged with a later occurrence of itself, and packed and unpacked pieces of a field with other
 fields between them, need no second pass.
@@ -138,7 +138,7 @@ at the depth limit or the end of `dst`).
   no trap site after optimization, no allocation, no stack check, no host call. What that rests
   on is the compiler's (cleverlang SPEC-v3 §4.3).
 - `tools/sites.py` finds no trap site for C or for wasm.
-- `dist/clever_proto.c` holds no `__builtin_trap`, `clv_trap` or `abort`; `dist/clever_proto.wasm`
+- `out/dist/clever_proto.c` holds no `__builtin_trap`, `clv_trap` or `abort`; `out/dist/clever_proto.wasm`
   no `unreachable` and no import. (`tools/dist.sh` takes the general explanation of traps out of
   the banner comment the compiler prints in every C file, so that a plain `grep` says so too. The
   wasm is the compiler's LLVM route: its direct emitter ends each function with an `unreachable`

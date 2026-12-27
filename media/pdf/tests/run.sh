@@ -21,7 +21,7 @@
 #  4. qpdf --check of the outputs, when qpdf is installed
 #  5. fuzzing under ASan/UBSan (tests/c/fuzz.c): mutated corpus files through every export;
 #     no crash, every rewrite reopens with its input's page count
-#  6. dist/ regenerates byte for byte (tools/dist.sh)
+#  6. include/ regenerates byte for byte (tools/dist.sh)
 #
 # Needs clang, node (rivals in ../bench-clevertools/rivals), python3 with pypdf.
 # Expected values never come from the code under test: they are pdf.js's and pdf-lib's.
@@ -101,9 +101,7 @@ for s in 1 2 3 4; do
   echo "   seed $s: $(tail -1 "$OUT/fuzz.log")"
 done
 
-step "dist/ is current"
+step "include/ is current"
 tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_pdf.c clever_pdf.h clever_pdf.wasm clever_pdf.direct.wasm; do
-  cmp -s "dist/$f" "$OUT/dist/$f" || fail "dist/$f is stale (run tools/dist.sh)"
-done
+cmp -s "$OUT/dist/clever_pdf.h" include/clever_pdf.h || fail "include/clever_pdf.h differs from what the sources and this compiler give: run tools/dist.sh"
 echo "PASS"

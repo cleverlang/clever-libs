@@ -90,7 +90,7 @@ export fun clever_passwd_estimate(out: &mut Bytes, pw: &Bytes, lower: &Bytes, us
   0u64
 }
 
-// The trie from the lists' text (dist/clever_passwd_lists.txt): its size, or 2^63 | an error
+// The trie from the lists' text (data/clever_passwd_lists.txt): its size, or 2^63 | an error
 @noabort(strict)
 export fun clever_passwd_dict_build_ws_size(text_len: U64): U64 = buildWsSize(text_len)
 

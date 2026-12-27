@@ -1,14 +1,15 @@
 # clever-pq C++20 Binding
 
-Header-only C++20 wrapper (`clever_pq.hpp`) over `dist/clever_pq.c` and `bindings/c/clever_pq_signer.c`.
+Header-only C++20 wrapper (`clever_pq.hpp`) over the clever-pq library (`include/clever_pq.h`, compiled straight from LLVM IR) and the pthread signer (`bindings/c/clever_pq_signer.c`).
+
+Both builds below run `tools/ffi.sh`, which needs `clever`, LLVM's `opt`, `llc` and `llvm-ar`, and Python 3. Set `CLEVER_PQ_CORE_LIB` (CMake) or `CORE_LIB` (make) to link a prebuilt `libclv_pq.a` instead.
 
 ## Quick start (CMake FetchContent)
 
 ```cmake
 include(FetchContent)
 FetchContent_Declare(clever_pq
-  GIT_REPOSITORY https://github.com/cleverlang/clever-pq.git
-  GIT_TAG        main
+  SOURCE_DIR /path/to/clever-libs/crypto/pq
 )
 FetchContent_MakeAvailable(clever_pq)
 target_link_libraries(my_app PRIVATE clever_pq::cpp)

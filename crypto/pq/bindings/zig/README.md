@@ -1,12 +1,15 @@
 # clever-pq (Zig)
 
-Native Zig package for **clever-pq** (FIPS 203 ML-KEM-768/1024, FIPS 204 ML-DSA-44/65/87, FIPS 205 SLH-DSA all 12 parameter sets + POSIX multi-threaded cached `SlhDsaSigner`). Compiles `dist/clever_pq.c` directly with Zig's bundled C compiler — zero external dependencies.
+Native Zig package for **clever-pq** (FIPS 203 ML-KEM-768/1024, FIPS 204 ML-DSA-44/65/87, FIPS 205 SLH-DSA all 12 parameter sets + POSIX multi-threaded cached `SlhDsaSigner`). Links `libclv_pq.a`, compiled straight from LLVM IR; Zig's bundled C compiler builds only the pthread signer.
 
 ## Install
 
 ```sh
-zig fetch --save git+https://github.com/cleverlang/clever-pq
+crypto/pq/tools/ffi.sh                      # builds the library: needs clever, LLVM and Python 3
+zig fetch --save path/to/clever-libs/crypto/pq
 ```
+
+Pass `-Dcore-lib=/abs/libclv_pq.a` to link another build.
 
 In your `build.zig`:
 

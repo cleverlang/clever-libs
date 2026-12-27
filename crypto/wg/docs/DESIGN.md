@@ -129,7 +129,7 @@ plaintext, which is typed public.
 Not claimed: that clang keeps the property (a barrier makes select masks opaque; that is not a
 proof about clang), anything about speculation, constant time of the wasm engine's compiler,
 or that nothing of a secret stays in registers or in what the C compiler spilled elsewhere. `ks` is
-erased as described above. The C in `dist/` (clever 0.4 on) also erases, after every export that
+erased as described above. The generated C (clever 0.4 on) also erases, after every export that
 handled a secret, the stack its call reached; that costs 10 to 40 ns a packet on Zen 5
 (`--no-zeroize-secrets` would leave it out). The wasm does not claim it.
 
@@ -158,7 +158,7 @@ function has more than 60): the laws refute 336, 24 do not compile, 20 are likel
 
 ## wasm
 
-`dist/clever_wg.wasm` is the LLVM route (SIMD128): 0 imports, 0 `unreachable`. Clever's direct
+`out/dist/clever_wg.wasm` is the LLVM route (SIMD128): 0 imports, 0 `unreachable`. Clever's direct
 emitter (its verified one) puts a stack guard at each function's entry and a dead `unreachable`
 after some returns, so that module can not be free of the instruction; the gate builds it too,
 checks that no trap check is reachable from an export, and replays the same cases in both. The

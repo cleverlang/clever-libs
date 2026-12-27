@@ -1,0 +1,7 @@
+[ffi]
+name = "x509"
+prefix = "clever_x509"
+version = "0.4.0"
+entry = "src/api.clvr"
+description = "Strict DER parser and X.509 certificate path verifier in pure CleverLang (zero C)"
+wasm = true

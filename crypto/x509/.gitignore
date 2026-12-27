@@ -4,3 +4,4 @@ out/
 __pycache__/
 target/
 bench/rust/target/
+vendor/units/

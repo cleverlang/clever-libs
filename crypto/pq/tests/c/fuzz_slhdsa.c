@@ -5,8 +5,8 @@
  *   O=/opt/homebrew/opt/openssl@4
  *   clang -O1 -g -mcpu=native -fsanitize=address,undefined \
  *     -fno-sanitize-recover=all -fno-omit-frame-pointer \
- *     -Idist -I"$F/include" -I"$O/include" \
- *     tests/c/fuzz_slhdsa.c dist/clever_pq.c "$F/lib/libfastslhdsa.a" \
+ *     -Iinclude -I"$F/include" -I"$O/include" \
+ *     tests/c/fuzz_slhdsa.c out/dist/clever_pq.c "$F/lib/libfastslhdsa.a" \
  *     -L"$O/lib" -Wl,-rpath,"$O/lib" -lcrypto -o out/slh_bench/fuzz_slhdsa
  *   out/slh_bench/fuzz_slhdsa [seed [rounds [SLH-DSA-parameter-set]]]
  *

@@ -1,0 +1,7 @@
+[ffi]
+name = "dns"
+prefix = "clever_dns"
+version = "0.4.0"
+entry = "src/api.clvr"
+description = "DNS wire codec and DNSSEC validator in pure CleverLang (zero C)"
+wasm = true

@@ -2,7 +2,7 @@
 
 Convert UTF-8 YAML to JSON, validate a stream without emitting it, or turn JSON back into YAML. The loader follows js-yaml’s default schema, with block and flow collections, quoted and multiline scalars, tags, anchors, aliases and merge keys.
 
-The [implementation](src/yaml.clvr) is pure CleverLang targeting **0.5** (`feat/05-monorepo-ir` pre-release): **0 C sources and 0 `unsafe` in `src/`**. Exports use `@noabort(strict)` and caller-owned buffers. [Generated C, Wasm and the JavaScript wrapper](dist/) are optional.
+The [implementation](src/yaml.clvr) is pure CleverLang targeting **0.5** (`feat/05-monorepo-ir` pre-release): **0 C sources and 0 `unsafe` in `src/`**. Exports use `@noabort(strict)` and caller-owned buffers. The [C header](include/clever_yaml.h), the [JavaScript wrapper](js/clever_yaml.mjs) and locally built C and Wasm (`tools/dist.sh`, in `out/dist/`) are optional.
 
 ## Convert YAML to JSON
 

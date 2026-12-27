@@ -49,7 +49,9 @@ from a wasm-specific stage 1) or by Clever's own emitter.
 |---|---|
 | `json/` | the Clever package `json`: `stage1` (64-byte vector masks), `utf8`, `bits` and `target` (bit counts per target), `validate`, `grammar`, `minify`, `strings`, `number`, `exact`, `tape`, `write`, `tables_write` (generated), `query`, `unescape`, `laws`, `chars`; the exports are in `json.clvr` |
 | `wasm/` | the wasm build's files: `stage1` and `utf8` by SIMD128 compares instead of table lookups, `target` (de Bruijn bit counts); `tools/wasm_pkg.sh` puts them in place of json/'s namesakes |
-| `dist/` | the drop-in files: `clever_json.c`, `clever_json.h`, `clever_json.wasm` (`--direct`), `clever_json.simd.wasm` (LLVM, from the wasm package); the gate regenerates them byte for byte |
+| `include/` | the C header; the gate regenerates it byte for byte |
+| `bindings/` | Python, Rust, JavaScript, Java and Go wrappers |
+| `out/dist/` | not checked in: `tools/dist.sh` builds `clever_json.c`, `clever_json.wasm` (`--direct`) and `clever_json.simd.wasm` (LLVM, from the wasm package) |
 | `tests/` | the gate (`run.sh`), the model, the differential test, the C and wasm drivers, the reference drivers (`ref/refs.cpp`), JSONTestSuite (vendored, MIT) |
 | `bench/` | `c/bench.cpp` (Clever, simdjson, yyjson in one process), `rust/` (serde_json, sonic-rs), `wasm/` (`run.sh`), `run.py`, `report.py`, `compare.py` (round to round), `results/` |
 | `tools/` | `clever.sh` (the pinned compiler), `heavy.sh` (the host lock), `wasm_pkg.sh` (the wasm package), `prove.sh`, `sites.py`, `obligations.sh`, `gen_tables.py`, `dist.sh`, `build_*.sh`, `fetch_deps.sh`, `pin_compiler.sh`, `ab.sh`, `ab2.sh` (two builds against each other) |
@@ -57,8 +59,9 @@ from a wasm-specific stage 1) or by Clever's own emitter.
 
 ## Use from C
 
-Copy `dist/clever_json.c` and `dist/clever_json.h` into your project. They are one
-translation unit with no dependencies.
+Include [`include/clever_json.h`](include/clever_json.h) and link the library that
+`python3 tools/ffi/ship.py formats/json` (from the repository root) builds straight from LLVM IR. It has
+no dependencies. Python, Rust, JavaScript, Java and Go wrappers are in [`bindings/`](bindings/).
 
 ```c
 #include "clever_json.h"
@@ -121,7 +124,7 @@ Error codes (`json/chars.clvr`):
 
 ## Use from WebAssembly
 
-`dist/clever_json.wasm` imports nothing and exports `memory`, `__heap_base` and the
+`out/dist/clever_json.wasm` imports nothing and exports `memory`, `__heap_base` and the
 functions above. A buffer argument is a pointer into `memory` and a `BigInt` length.
 `tests/wasm/run.mjs` shows the whole layout. Run it under `node --no-maglev`: Node 24's
 Maglev hangs at teardown on these modules. `clever_json.simd.wasm` (the LLVM route, SIMD128)
@@ -147,7 +150,7 @@ the numbers and docs/DESIGN.md the reasons.
    reference libraries are compared with the model, and every difference must be
    classified (tests/difftest.py lists the documented classes).
 4. **Wasm.** Both routes on the same inputs, under `node --no-maglev`.
-5. **dist/.** It is current, and it builds with `-Wall -Werror`.
+5. **include/.** It is current, and the generated C builds against it with `-Wall -Werror`.
 
 Needs clang, node, python3, cargo (offline) and `deps/` (`tools/fetch_deps.sh`: simdjson
 5.2.0, yyjson 0.12.0, simdjson-data; the Rust crates come from the local cargo cache).

@@ -2,7 +2,7 @@
 # Build the unified C/header and both Wasm modules with strict validation.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-d=${1:-dist}
+d=${1:-out/dist}
 mkdir -p "$d"
 export CLEVER_TV=strict
 work=$(mktemp -d)
@@ -49,4 +49,6 @@ CLEVER_WASM_CFLAGS="-O3 -Wl,-z,stack-size=262144" \
 for f in clever_pq.c clever_pq.h clever_pq.wasm clever_pq.llvm.wasm; do
   mv "$work/$f" "$d/$f"
 done
+# without DIR this is a refresh: the checked-in header follows the sources
+[[ $# -gt 0 ]] || { mkdir -p include && cp "$d/clever_pq.h" include/; }
 ls -lh "$d"/clever_pq.{c,h,wasm,llvm.wasm}

@@ -5,7 +5,7 @@ handles compressed, stored and metadata blocks, context maps and static dictiona
 references. The encoder uses LZ77 and can store an incompressible block verbatim.
 
 The memory-safe implementation in [`src/`](src/) targets **CleverLang 0.5**:
-**0 C files, 0 `unsafe` blocks**. Generated C in `dist/` and external test
+**0 C files, 0 `unsafe` blocks**. Generated C (built locally in `out/dist/`) and external test
 harnesses are separate from the library source.
 
 ## Try it

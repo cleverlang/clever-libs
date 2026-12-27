@@ -1,4 +1,4 @@
-/* dist/ on its own: build a message by hand, encode it, decode it, read it back. */
+/* the generated C on its own: build a message by hand, encode it, decode it, read it back. */
 #include "clever_proto.h"
 #include "clever_proto_schemas.h"
 #include <stdio.h>

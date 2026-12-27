@@ -5,8 +5,8 @@ Clever. It runs sans I/O with caller-owned state, multiplexed streams, flow cont
 HTTP/3 frames and static or dynamic header compression. One C file with a plain C ABI, or one WebAssembly module with no imports.
 
 - **Cannot trap.** All 70 exports are `@noabort(strict)`: the compiler checks, on every build, that no
-  Clever input makes them trap or allocate. `dist/clever_quic.c` has no trap or abort
-  call and no heap call; `dist/clever_quic.wasm` has 0 `unreachable` and 0 imports. No `unsafe`.
+  Clever input makes them trap or allocate. `out/dist/clever_quic.c` has no trap or abort
+  call and no heap call; `out/dist/clever_quic.wasm` has 0 `unreachable` and 0 imports. No `unsafe`.
 - **155 laws proven** by Clever's kernel: varints are a bijection, packet numbers reconstruct through
   every wraparound, header protection undoes itself, nonces never repeat, ACK ranges never underflow,
   QPACK integers round-trip, and more. [docs/DESIGN.md](docs/DESIGN.md) says what they do not cover.
@@ -27,7 +27,7 @@ packet protection in all three spaces. It supports AES-128-GCM and ChaCha20-Poly
 
 All sizes passed with word slices count elements. Byte buffers count bytes. Keep mutable arguments
 disjoint, use valid pointers even for zero lengths, and treat state as opaque. The native and Wasm
-ABIs have the same argument order. See [the generated header](dist/clever_quic.h) and
+ABIs have the same argument order. See [the generated header](include/clever_quic.h) and
 [the executable example](tests/c/engine.c) for complete calls.
 
 | Per endpoint | Caller storage |
@@ -136,7 +136,7 @@ Use the lower-level primitives where appropriate. No production readiness or aud
 ## Lower-level primitives
 
 ```c
-#include "clever_quic.h"                                        /* dist/ */
+#include "clever_quic.h"                                        /* include/; link what tools/ffi/ship.py builds */
 
 uint64_t tx[416], rx[416], h[12], res[4];                       /* key contexts: secret */
 uint8_t cs[32], ss[32];
@@ -187,7 +187,7 @@ log is in `bench/results/`.
 
 ```sh
 tests/run.sh            # the gate (tests/run.sh --full: all of it)
-tools/dist.sh           # dist/ from src/
+tools/dist.sh           # include/, and C and Wasm in out/dist/, from src/
 bench/run.sh            # the benchmark, then BENCHMARKS.md
 ```
 

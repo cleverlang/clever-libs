@@ -21,7 +21,7 @@ export declare class CleverPQError extends Error {
 
 /**
  * Instantiates clever-pq. Without `source`: `$CLEVER_PQ_WASM` (Node/Deno/Bun), then the packaged
- * `clever_pq.llvm.wasm`, then `<repo>/dist/clever_pq.llvm.wasm`.
+ * `clever_pq.llvm.wasm` or `dist/pq.wasm`, then a repository checkout's `out/dist/` and `out/ffi/`.
  */
 export declare function load(
   source?: WebAssembly.Module | Bytes | Response | PromiseLike<Response> | URL | string,

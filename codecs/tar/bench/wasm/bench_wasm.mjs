@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// bench/wasm/bench_wasm.mjs — Paired Wasm benchmark: dist/clever_tar.wasm (verified direct emitter)
-// vs dist/clever_tar.llvm.wasm (LLVM SIMD128) under `node --no-maglev`.
+// bench/wasm/bench_wasm.mjs — Paired Wasm benchmark: out/dist/clever_tar.wasm (verified direct emitter)
+// vs out/dist/clever_tar.llvm.wasm (LLVM SIMD128) under `node --no-maglev`.
 // Byte-exact digests between both Wasm modules are verified BEFORE timing.
 import fs from "node:fs";
 import { performance } from "node:perf_hooks";
 
-const directPath = process.argv[2] || "dist/clever_tar.wasm";
-const llvmPath = process.argv[3] || "dist/clever_tar.llvm.wasm";
+const directPath = process.argv[2] || "out/dist/clever_tar.wasm";
+const llvmPath = process.argv[3] || "out/dist/clever_tar.llvm.wasm";
 const rounds = Number(process.argv[4] || 11);
 
 async function loadMod(path) {

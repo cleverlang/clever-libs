@@ -20,7 +20,7 @@
 #     images through both encoders; with cargo, verdicts against zune-jpeg and jpeg-decoder
 #  5. wasm: `clever wasm` (LLVM) and `clever wasm --direct` decode the corpus as
 #     libjpeg-turbo does and encode byte for byte as it does
-#  6. dist/ regenerates byte for byte
+#  6. include/ regenerates byte for byte
 #
 # Needs clang, node, python3, Homebrew libjpeg-turbo (cjpeg for the corpus). Heavy steps
 # take the host lock (tools/heavy.sh). CLEVER_TV=strict: a function the translation
@@ -119,10 +119,8 @@ tr '\n' '\0' < "$OUT/wasm-images.txt" | xargs -0 -n 3000 "$OUT/expect" "$OUT/wex
 # --no-maglev: node 24 can hang at exit in MaglevCompiler (seen in clever-png)
 tr '\n' '\0' < "$OUT/wasm-images.txt" | xargs -0 -n 3000 node --no-maglev tests/wasm/check.mjs "$OUT/wexp" "$OUT/jpeg.llvm.wasm,$OUT/jpeg.direct.wasm"
 
-step "dist/ is current"
+step "include/ is current"
 tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_jpeg.c clever_jpeg.h clever_jpeg.wasm clever_jpeg.direct.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
-echo "   dist/ regenerates byte for byte"
+cmp -s "$OUT/dist/clever_jpeg.h" include/clever_jpeg.h || fail "include/clever_jpeg.h differs from what the sources and this compiler give: run tools/dist.sh"
+echo "   include/ regenerates byte for byte"
 echo "== all passed"

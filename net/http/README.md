@@ -52,7 +52,7 @@ A guard witness does not prove the conclusion.
 
 These properties do not prove the whole parser or an HTTP connection. The
 [design notes](docs/DESIGN.md) describe layouts and framing policy. The
-`dist/` C and Wasm artifacts, ABI header and external test harnesses are
+C and Wasm that `tools/dist.sh` builds, the ABI header in `include/` and external test harnesses are
 separate from the Clever implementation.
 
 ## Build and verify

@@ -1,5 +1,5 @@
 // WebAssembly verification suite for clever-auth (run with `node --no-maglev`).
-// Verifies BOTH dist/clever_auth.wasm (direct) and dist/clever_auth.llvm.wasm (LLVM)
+// Verifies BOTH out/dist/clever_auth.wasm (direct) and out/dist/clever_auth.llvm.wasm (LLVM)
 // across CBOR (RFC 8949 + CTAP2 + attacks), Base64url, HMAC-SHA256 (RFC 4231),
 // JWT (RFC 7515 A.1 HS256 & A.3 ES256 + alg:none / dup-key attacks), and WebAuthn!
 import fs from 'node:fs';

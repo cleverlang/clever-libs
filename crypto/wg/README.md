@@ -7,7 +7,7 @@ module with no imports. The host brings sockets, clock, randomness, timers and r
 
 - **Cannot trap.** All 32 exports are `@noabort(strict)`: the compiler checks, on every build, that
   no input, buffer contents or call sequence makes them trap, allocate, recurse or call the
-  host. `dist/clever_wg.c` has no trap or abort call and no heap call; `dist/clever_wg.wasm` has 0
+  host. `out/dist/clever_wg.c` has no trap or abort call and no heap call; `out/dist/clever_wg.wasm` has 0
   `unreachable` and 0 imports. No `unsafe`.
 - **Secrets are typed.** Keys, chaining keys, transcript hashes, DH results, keystream and expected
   tags are `Secret<..>`, which the compiler keeps out of branches, indexes, divisions and traps. 20
@@ -24,7 +24,7 @@ Not audited. It is a core, not a VPN: no sockets, no TUN device, no routing tabl
 ## Use
 
 ```c
-#include "clever_wg.h"                                   /* dist/ */
+#include "clever_wg.h"                                   /* include/; link what tools/ffi/ship.py builds */
 
 uint64_t st[256]; uint8_t ks[704];                       /* the tunnel: public, secret */
 wg_init(st, ks, my_private, peer_public, psk);           /* psk: zeros for none */
@@ -76,7 +76,7 @@ CPUs, several cores, real networks); the raw log is in `bench/results/`.
 
 ```sh
 tests/run.sh            # the gate (tests/run.sh --full: all of it)
-tools/dist.sh           # dist/ from src/
+tools/dist.sh           # include/, and C and Wasm in out/dist/, from src/
 bench/run.sh            # the benchmark, then BENCHMARKS.md
 ```
 

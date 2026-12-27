@@ -18,7 +18,7 @@ if t.count(a) < 1: sys.exit(1)
 open(p, "w").write(t.replace(a, b, 1))
 P
   if ! tools/clever.sh c $W/src/api.clvr -o $W/clever_quic.c > $W/log 2>&1; then echo "KILLED   $1 (does not compile)"; return; fi
-  cp dist/clever_quic.h $W/
+  cp include/clever_quic.h $W/
   clang -O1 -w -I$W -c $W/clever_quic.c -o $W/q.o
   clang -O1 -w -I$W -Itests/c -I$O/include tests/c/vectors.c $W/q.o $O/lib/libcrypto.a -o $W/vectors
   clang -O1 -w -I$W -Itests/c tests/c/recovery.c $W/q.o -o $W/recovery
