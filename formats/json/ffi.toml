@@ -1,0 +1,7 @@
+[ffi]
+name = "json"
+prefix = "clever_json"
+version = "0.4.0"
+entry = "src/json.clvr"
+description = "JSON (RFC 8259) validator, parser, minifier, tape query and serializer in pure CleverLang (zero C)"
+wasm = true

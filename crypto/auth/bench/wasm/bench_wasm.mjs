@@ -1,5 +1,5 @@
 // Fair 11-round paired WebAssembly benchmark (node --no-maglev):
-//   dist/clever_auth.wasm (Clever direct emitter) vs dist/clever_auth.llvm.wasm (LLVM -O3)
+//   out/dist/clever_auth.wasm (Clever direct emitter) vs out/dist/clever_auth.llvm.wasm (LLVM -O3)
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 

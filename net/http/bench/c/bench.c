@@ -1,4 +1,4 @@
-/* In-process benchmarks: Clever (dist/clever_http.c) against picohttpparser, llhttp 9.4.4 and
+/* In-process benchmarks: Clever (out/dist/clever_http.c) against picohttpparser, llhttp 9.4.4 and
  * httparse 1.10.1 for HTTP/1.1, against nghttp2 1.71.0 and h2 0.4.20 for HPACK, on the same
  * buffers. bench/run.sh builds everything -O3 -mcpu=native (Rust: --release, target-cpu=native).
  *

@@ -1,4 +1,4 @@
-// dist/ on its own: build a query, parse it, read its name back, compare two names, refuse
+// the generated C on its own: build a query, parse it, read its name back, compare two names, refuse
 // a truncated message. (The DNSSEC vectors run through tests/rfc_vectors.py.)
 #include <stdio.h>
 #include <string.h>

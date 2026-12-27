@@ -25,7 +25,7 @@
 #     the same outputs and verdicts as the normal build
 #  6. wasm: the corpus through `clever wasm` (LLVM) and `clever wasm --direct`; the encoder
 #     there gives byte-identical frames to native C; the allocating entries run there too
-#  7. the drop-in files in dist/ are what tools/dist.sh makes of the sources now, and
+#  7. the header in include/ is what tools/dist.sh makes of the sources now, and
 #     clever.lock (tests/unit's pin of the zstd package's trust surface) is current
 #
 # Needs clang, node, python3; libzstd and the zstd CLI (Homebrew): without them the
@@ -73,7 +73,7 @@ $C c src/zstd.clvr --require-noabort -o "$OUT/zstd.c" > "$OUT/noabort.log" 2>&1 
 sites=$(python3 tools/sites.py src/zstd.clvr 2>&1 | grep -v '^?:0:0  out' | grep -c '^src/' || true)
 [[ $sites == 0 ]] || { python3 tools/sites.py src/zstd.clvr; fail "trap sites left in the decoder"; }
 # the same on the wasm target: its optimizer differs, and a site kept there traps in
-# dist/clever_zstd.wasm (two such loads went unchecked before round 5)
+# out/dist/clever_zstd.wasm (two such loads went unchecked before round 5)
 wsites=$(python3 tools/sites.py src/zstd.clvr --target wasm 2>&1 | grep -v '^?:0:0  out' | grep -c '^src/' || true)
 [[ $wsites == 0 ]] || { python3 tools/sites.py src/zstd.clvr --target wasm; fail "trap sites left on the wasm target"; }
 echo "   every decoder export @noabort (the workspace entry strict); no trap site left"
@@ -161,16 +161,14 @@ clang -target wasm32 -O1 -ffreestanding -nostdlib -I "$OUT" -c tests/c/conforman
 wasm-ld --no-entry --import-memory --allow-undefined --global-base=4194304 --export=conformance "$OUT/conformance.o" -o "$OUT/conformance.wasm"
 node --no-maglev tests/wasm/conformance.mjs "$OUT/conformance.wasm" "$OUT/zstd.llvm.wasm" "$OUT/zstd.direct.wasm"
 
-step "dist/ and clever.lock are current"
+step "include/ and clever.lock are current"
 tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_zstd.c clever_zstd.h clever_zstd.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
+cmp -s "$OUT/dist/clever_zstd.h" include/clever_zstd.h || fail "include/clever_zstd.h differs from what the sources and this compiler give: run tools/dist.sh"
 # a rebuilt compiler changes only the toolchain line: a note, not a failure (the zstd
 # package's surface itself must match)
 if ! $C lock tests/unit > "$OUT/lock.log" 2>&1; then
   grep -qv '^toolchain:' "$OUT/lock.log" && { cat "$OUT/lock.log"; fail "clever.lock differs from the zstd package: review, then clever lock tests/unit --accept"; }
   echo "   note: the compiler differs from the one clever.lock was accepted with ($(cut -c1-80 "$OUT/lock.log")...)"
 fi
-echo "   dist/ regenerates byte for byte; tests/unit/clever.lock's zstd surface matches"
+echo "   include/ regenerates byte for byte; tests/unit/clever.lock's zstd surface matches"
 echo "== all passed"

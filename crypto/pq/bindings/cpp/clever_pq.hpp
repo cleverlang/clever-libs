@@ -1,5 +1,5 @@
 // Header-only C++20 wrapper for clever-pq (FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA).
-// Zero external dependencies; links against dist/clever_pq.c (and optionally bindings/c/clever_pq_signer.c).
+// Zero external dependencies; links against libclever_pq (include/clever_pq.h) (and optionally bindings/c/clever_pq_signer.c).
 #pragma once
 
 #include <array>

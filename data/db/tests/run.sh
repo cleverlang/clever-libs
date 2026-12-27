@@ -8,7 +8,7 @@
 #     listed in tests/tested_laws.txt and passing `clever test`; every core export
 #     @noabort(strict), exactly the lines of tests/noabort.expect; no trap site in the core
 #     modules on --target c and --target wasm
-#  2. dist/ regenerates byte for byte; 0 traps in clever_db_core.c, 0 `unreachable` and 0
+#  2. include/ regenerates byte for byte; 0 traps in clever_db_core.c, 0 `unreachable` and 0
 #     imports in clever_db_core.wasm
 #  3. the core alone under ASan/UBSan: CRC32C reference, limits, damaged buffers
 #  4. the differential oracle (std::map), native and ASan/UBSan
@@ -49,21 +49,20 @@ for t in c wasm; do
 done
 echo "   $laws laws proven, $tested tested; $(wc -l < tests/noabort.expect | tr -d ' ') exports @noabort(strict), proven; 0 core trap sites (c, wasm); 0 unsafe"
 
-step "dist/"
+step "generated code and include/"
 tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_db_core.c clever_db_core.h clever_db_core.wasm clever_db.c clever_db.h; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
-tools/c_traps.sh dist/clever_db_core.c
-tools/wasm_check.sh dist/clever_db_core.wasm
+cmp -s "$OUT/dist/clever_db_core.h" include/clever_db_core.h || fail "include/clever_db_core.h differs from what the sources and this compiler give: run tools/dist.sh"
+cmp -s "$OUT/dist/clever_db.h" include/clever_db.h || fail "include/clever_db.h differs from what the sources and this compiler give: run tools/dist.sh"
+tools/c_traps.sh "$OUT/dist/clever_db_core.c"
+tools/wasm_check.sh "$OUT/dist/clever_db_core.wasm"
 
 step "the core under ASan/UBSan"
-clang "${ASAN[@]}" -I dist tests/c/core_fuzz.c dist/clever_db_core.c -o "$OUT/core_fuzz"
+clang "${ASAN[@]}" -I include tests/c/core_fuzz.c "$OUT/dist/clever_db_core.c" -o "$OUT/core_fuzz"
 tools/heavy.sh "$OUT/core_fuzz" $([[ $full == 1 ]] && echo 100000 || echo 10000) 1
 
-cp dist/clever_db.h "$OUT/host.h"
-clang -O2 -w -c dist/clever_db.c -o "$OUT/host.o"
-clang "${ASAN[@]}" -c dist/clever_db.c -o "$OUT/host_asan.o"
+cp include/clever_db.h "$OUT/host.h"
+clang -O2 -w -c "$OUT/dist/clever_db.c" -o "$OUT/host.o"
+clang "${ASAN[@]}" -c "$OUT/dist/clever_db.c" -o "$OUT/host_asan.o"
 for t in oracle crash; do
   clang++ -std=c++17 -O2 -w -I "$OUT" tests/cpp/$t.cpp "$OUT/host.o" -o "$OUT/$t"
   clang++ -std=c++17 "${ASAN[@]}" -I "$OUT" tests/cpp/$t.cpp "$OUT/host_asan.o" -o "$OUT/${t}_asan"
@@ -95,7 +94,7 @@ for b in apitest_asan unit_asan; do [[ $(nm "$OUT/$b" | grep -c __asan) != 0 ]] 
 echo "   the same under ASan/UBSan: $(grep -c '^ok' "$OUT/apitest_asan.log") checks"
 
 step "WebAssembly"
-node --no-maglev tests/wasm/smoke.mjs dist/clever_db_core.wasm
+node --no-maglev tests/wasm/smoke.mjs "$OUT/dist/clever_db_core.wasm"
 
 if [[ $full == 1 ]]; then
   step "mutants (do the suites notice planted bugs?)"

@@ -4,7 +4,7 @@
 //!   - FIPS 205 SLH-DSA (all 12 SHA2 and SHAKE parameter sets, fault-hardened by default)
 //!   - Multi-threaded cached SLH-DSA Signer (on POSIX targets)
 //!
-//! Zero external dependencies: compiles `dist/clever_pq.c` directly with Zig's C compiler.
+//! Zero external dependencies: links the core that tools/ffi.sh compiles straight from LLVM IR.
 
 const std = @import("std");
 const build_options = @import("build_options");

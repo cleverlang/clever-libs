@@ -5,7 +5,7 @@
 #   bench/run.sh [ROUNDS [MS]]      default 15 rounds, 150 ms per implementation per round
 #
 #  native: bench/c/bench.c, every mode (dec, fast, hc, fdec, fenc), on the corpus at 64
-#          KiB, 1 MiB, 4 MiB and 16 MiB: dist/clever_lz4.c (the drop-in C file) against
+#          KiB, 1 MiB, 4 MiB and 16 MiB: out/dist/clever_lz4.c (the drop-in C file) against
 #          liblz4 1.11.1 from source (bench/liblz4.sh) and lz4_flex 0.14.2 in both modes
 #          (bench/rust/build.sh), all -O3 / --release for this CPU
 #  wasm:   bench/wasm/bench.mjs, `clever wasm --direct` against `clever wasm` in Node, on
@@ -25,7 +25,8 @@ CORPUS=out/corpus
 [[ -f $CORPUS/mixed-16m ]] || python3 -I bench/corpus.py "$CORPUS"
 bench/liblz4.sh out/liblz4
 bench/rust/build.sh out/rust
-clang -O3 -mcpu=native -w bench/c/bench.c dist/clever_lz4.c -I dist -I out/liblz4/include -I bench/rust \
+tools/dist.sh out/dist > /dev/null
+clang -O3 -mcpu=native -w bench/c/bench.c out/dist/clever_lz4.c -I include -I out/liblz4/include -I bench/rust \
   out/liblz4/liblz4.a out/rust/lz4flex.o out/rust/lz4flexu.o -o "$OUT/bench"
 tools/clever.sh wasm src/api.clvr --require-noabort -o "$OUT/lz4.llvm.wasm"
 tools/clever.sh wasm src/api.clvr --require-noabort --direct -o "$OUT/lz4.direct.wasm"
@@ -39,7 +40,7 @@ done
 {
   echo "# bench/run.sh $rounds rounds, $ms ms; $(date -u +%Y-%m-%dT%H:%MZ); $(sysctl -n machdep.cpu.brand_string)"
   lang=${CLEVERLANG:-../cleverlang}
-  echo "# compiler: cleverlang $(git -C "$lang" rev-parse --short HEAD 2>/dev/null || echo '?'); dist/clever_lz4.c sha256 $(shasum -a 256 dist/clever_lz4.c | cut -c1-16)"
+  echo "# compiler: cleverlang $(git -C "$lang" rev-parse --short HEAD 2>/dev/null || echo '?'); out/dist/clever_lz4.c sha256 $(shasum -a 256 out/dist/clever_lz4.c | cut -c1-16)"
   for mode in dec fdec fast fenc hc; do
     tools/heavy.sh "$OUT/bench" "$mode" "$rounds" "$ms" "${files[@]}"
   done

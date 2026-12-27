@@ -1,6 +1,6 @@
 # clever-tar
 
-Formally verified, memory-safe, zero-allocation **OCI/Container Archive & POSIX.1-2001 PAX / POSIX.1-1988 USTAR / GNU Tar** parser, validator, and writer in standalone [Clever](../cleverlang) with drop-in single-file C and WebAssembly outputs:
+Formally verified, memory-safe, zero-allocation **OCI/Container Archive & POSIX.1-2001 PAX / POSIX.1-1988 USTAR / GNU Tar** parser, validator, and writer in standalone [Clever](../cleverlang) with native libraries (direct LLVM), a C header and WebAssembly outputs:
 
 - **Full Tar Format Support**: POSIX.1-2001 PAX (`x` per-entry & `g` global extended headers), POSIX.1-1988 USTAR (including `prefix + "/" + name` synthesis), GNU LongName/LongLink (`L`/`K`), GNU base-256 positive & negative binary numeric fields, and legacy V7 archives (optional signed-checksum compatibility flag).
 - **Strict OCI Path-Confinement & Anti-Smuggling Validation**: rejects absolute paths, Windows drive prefixes and backslashes (strict mode), `..` path traversal (including across USTAR `prefix + name` boundaries), embedded NUL bytes, symlink depth-tracking root escapes, hardlink escapes, header checksum forgery (including base-256 checksums and trailing field garbage), PAX/USTAR conflicting non-zero sizes, duplicate PAX keys, simultaneous PAX `'x'` + GNU `'L'`/`'K'` smuggling, non-zero payload sizes on directories/links/devices, and dangling metadata headers.
@@ -8,7 +8,7 @@ Formally verified, memory-safe, zero-allocation **OCI/Container Archive & POSIX.
 
 ## Guarantees
 
-- **100% `@noabort(strict)`, 0 `unsafe`, 0 trap sites on BOTH C and WebAssembly.** All 13 exported functions are proven `@noabort(strict)` (`tests/noabort.expect`) under `CLEVER_TV=strict`: no bounds, overflow, shift, division, or loop-termination traps, zero recursion, and zero heap allocation. `tools/sites.py` reports **0 trap sites** on both C and Wasm targets; `dist/clever_tar.c` contains **0 `__builtin_trap`** instructions; `tools/wasm_traps.py` confirms **0 reachable trap checks** in both `dist/clever_tar.wasm` (verified direct emitter, 47 KB) and `dist/clever_tar.llvm.wasm` (LLVM SIMD128, 38 KB).
+- **100% `@noabort(strict)`, 0 `unsafe`, 0 trap sites on BOTH C and WebAssembly.** All 13 exported functions are proven `@noabort(strict)` (`tests/noabort.expect`) under `CLEVER_TV=strict`: no bounds, overflow, shift, division, or loop-termination traps, zero recursion, and zero heap allocation. `tools/sites.py` reports **0 trap sites** on both C and Wasm targets; `out/dist/clever_tar.c` contains **0 `__builtin_trap`** instructions; `tools/wasm_traps.py` confirms **0 reachable trap checks** in both `out/dist/clever_tar.wasm` (verified direct emitter, 47 KB) and `out/dist/clever_tar.llvm.wasm` (LLVM SIMD128, 38 KB).
 - **Formal Lean 4 + Clever Kernel Proofs (0 `sorry`, 0 `axiom`, 0 `admit`, 0 `native_decide`).**
   - **69 audited standalone Lean 4 (`v4.34.0`) kernel theorems** in `proofs/` verified by `TarProofs/Audit.lean` (`Lean.collectAxioms`):
     - `TarProofs/Checksum.lean` (16 theorems): exact 512-byte header signed/unsigned equivalence `signedSum = unsignedSum - 256 * highBitCount`, `signedSum ≡ unsignedSum (mod 256)`, checksum-field `[148..156)` invariance, exact bounds `[256, 128776]` / `[-64256, 64264]`, SIMD `U16` lane non-overflow.
@@ -20,7 +20,7 @@ Formally verified, memory-safe, zero-allocation **OCI/Container Archive & POSIX.
 - **ASan/UBSan Differential Fuzzing & Interop Verification.**
   - **67/67 unit, spec, interop & anti-smuggling tests** pass at `-O3 -mcpu=native` and `-O1 -fsanitize=address,undefined`.
   - **255,000-archive ASan/UBSan differential fuzzing** (`tests/c/fuzz_diff.c`): 5,000/5,000 randomized valid USTAR/PAX/GNU archives match **byte-for-byte** (counts + 64-bit metadata digest) against both `libarchive 3.8.11` and Rust `tar 0.4.46`, plus 250,000 mutated/adversarial archives with 0 crashes, 0 ASan/UBSan errors, and 0 confinement violations.
-  - **WebAssembly verification** (`node --no-maglev tests/wasm/test_wasm.mjs`) passes 29/29 checks on both `dist/clever_tar.wasm` and `dist/clever_tar.llvm.wasm`.
+  - **WebAssembly verification** (`node --no-maglev tests/wasm/test_wasm.mjs`) passes 29/29 checks on both `out/dist/clever_tar.wasm` and `out/dist/clever_tar.llvm.wasm`.
 
 ## Performance Highlights (Apple Silicon, `-O3 -mcpu=native`, 11 Paired Rounds)
 
@@ -36,7 +36,8 @@ Formally verified, memory-safe, zero-allocation **OCI/Container Archive & POSIX.
 
 ## Use from C
 
-Copy `dist/clever_tar.c` and `dist/clever_tar.h` (single zero-dependency C translation unit, caller-owned stack/static buffers):
+Include [`include/clever_tar.h`](include/clever_tar.h) and link the library that
+`python3 tools/ffi/ship.py codecs/tar` (from the repository root) builds straight from LLVM IR. Every buffer is the caller's (stack or static):
 
 ```c
 #include "clever_tar.h"
@@ -73,7 +74,7 @@ if (clever_tar_is_error(r)) {
 | `src/writer.clvr` | POSIX.1-1988 USTAR + automatic prefix-split + automatic PAX `'x'` archive writer |
 | `src/laws.clvr`, `src/api.clvr` | 15 Clever kernel `proof by bv`/`decide` laws and 13 `@noabort(strict)` exports |
 | `proofs/` | Standalone Lean 4 (`v4.34.0`) proof suite (69 audited theorems + `TarProofs/Audit.lean`) |
-| `dist/` | Drop-in `clever_tar.c`, `clever_tar.h`, `clever_tar.wasm`, `clever_tar.llvm.wasm` |
+| `include/` | The C header, `clever_tar.h` (`tools/dist.sh` also builds C and Wasm into the ignored `out/dist/`) |
 | `tests/` | Full verification gate (`tests/run.sh`), C tests (`test_tar.c`), 255k ASan/UBSan fuzzer (`fuzz_diff.c`), Wasm tests |
 | `bench/` | Paired 11-round native & Wasm benchmarks (`bench/run.sh`), Rust `tar` staticlib (`bench/rust/`), raw logs |
 

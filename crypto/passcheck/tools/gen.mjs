@@ -1,8 +1,8 @@
 // Generates the package's data from its sources (run from the repository root):
 //
-//   dist/clever_passwd_dict.bin   the six zxcvbn frequency lists as one trie (the format is in
+//   data/clever_passwd_dict.bin   the six zxcvbn frequency lists as one trie (the format is in
 //                                 src/dict.clvr, which reads it)
-//   dist/clever_passwd_lists.txt  the same lists as text, from which src/build.clvr builds it
+//   data/clever_passwd_lists.txt  the same lists as text, from which src/build.clvr builds it
 //   src/tables.clvr               the keyboard adjacency graphs, the IEEE double tables
 //                                 (Math.pow and the factorials as V8 computes them, so every
 //                                 guess estimate is bit for bit zxcvbn's) and the two EFF word
@@ -11,7 +11,7 @@
 // Sources: zxcvbn 4.4.2 (MIT, Dropbox; its lib/ in the benchmark harness's rivals) and the EFF
 // dice word lists in data/ (CC BY 3.0 US, Electronic Frontier Foundation). Deterministic: the
 // gate regenerates both and compares them byte for byte.
-//   node tools/gen.mjs [OUTDIR]       (OUTDIR defaults to the repository: dist/ and src/)
+//   node tools/gen.mjs [OUTDIR]       (OUTDIR defaults to the package: data/ and src/)
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -24,9 +24,9 @@ const freq = require(`${ZX}/lib/frequency_lists.js`);
 const graphs = require(`${ZX}/lib/adjacency_graphs.js`);
 const scoring = require(`${ZX}/lib/scoring.js`);
 const outDir = process.argv[2];
-const distDir = outDir ? join(outDir, "dist") : join(root, "dist");
+const dataDir = outDir ? join(outDir, "data") : join(root, "data");
 const srcDir = outDir ? join(outDir, "src") : join(root, "src");
-mkdirSync(distDir, { recursive: true });
+mkdirSync(dataDir, { recursive: true });
 mkdirSync(srcDir, { recursive: true });
 
 // ------------------------------------------------------------------ the dictionary trie
@@ -77,10 +77,10 @@ for (let v = 0; v < N; v++) {
   blob[lOff + v] = lab[v];
 }
 blob.writeBigUInt64LE(BigInt(N), wOff + 8 * N); // sentinel: the end of the last node's children
-writeFileSync(join(distDir, "clever_passwd_dict.bin"), blob);
+writeFileSync(join(dataDir, "clever_passwd_dict.bin"), blob);
 // the same lists as text (one word a line in rank order, a blank line between lists): what a
 // page downloads; clever_passwd_dict_build turns it into the trie above, byte for byte
-writeFileSync(join(distDir, "clever_passwd_lists.txt"), DICTS.map((d) => freq[d].join("\n")).join("\n\n") + "\n");
+writeFileSync(join(dataDir, "clever_passwd_lists.txt"), DICTS.map((d) => freq[d].join("\n")).join("\n\n") + "\n");
 
 // ------------------------------------------------------------------ src/tables.clvr
 const bits = (x) => { const b = Buffer.alloc(8); b.writeDoubleLE(x); return "0x" + b.readBigUInt64LE().toString(16).padStart(16, "0"); };

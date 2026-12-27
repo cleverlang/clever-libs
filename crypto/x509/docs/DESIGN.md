@@ -1,7 +1,7 @@
 # clever-x509: design
 
 A strict ASN.1 DER reader and an RFC 5280 / WebPKI certificate path verifier in Clever,
-compiled to one C file (`dist/clever_x509.c` + `.h`) and to WebAssembly (Clever's verified
+compiled to one C file (`out/dist/clever_x509.c` + `.h`) and to WebAssembly (Clever's verified
 `--direct` emitter and the LLVM route). This document is the contract: the code, the laws,
 the tests and the differential harnesses are all checked against what is written here.
 
@@ -330,8 +330,8 @@ the composition is checked exhaustively over bounded lengths.
   `--require-noabort` for C and both wasm routes; no trap instruction in the C, none
   reachable in either wasm (`tools/wasm_traps.py`); no trap site (`tools/sites.py`);
   unit tests; x509-limbo; Wycheproof (RSA PKCS#1/PSS, ECDSA P-256, Ed25519); the
-  differential corpus; fuzzing under ASan/UBSan; dist/ current.
-- Differential: one C driver links `dist/clever_x509.c`, OpenSSL 4.1.0
+  differential corpus; fuzzing under ASan/UBSan; include/ current.
+- Differential: one C driver links `out/dist/clever_x509.c`, OpenSSL 4.1.0
   (`X509_verify_cert` with `X509_V_FLAG_X509_STRICT` and partial-chain off) and
   rustls-webpki (a Rust staticlib); Go `crypto/x509` runs as a subprocess over the same
   corpus. Every case's verdicts are compared; disagreements are bucketed by the reason

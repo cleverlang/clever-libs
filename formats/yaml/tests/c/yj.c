@@ -1,4 +1,4 @@
-// yj: YAML files to JSON with dist/clever_yaml.c (the C build), one line per file:
+// yj: YAML files to JSON with out/dist/clever_yaml.c (the C build), one line per file:
 //   "<path>\t<code>\t<length>\n" then the JSON bytes and "\n" (code 0: ok)
 #include <stdint.h>
 #include <stdio.h>

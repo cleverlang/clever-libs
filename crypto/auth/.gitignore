@@ -4,3 +4,4 @@ bench/rust/target/
 *.o
 *.dSYM
 .DS_Store
+vendor/units/

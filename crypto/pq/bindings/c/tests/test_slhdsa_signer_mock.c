@@ -1,5 +1,5 @@
 /* From the repo root (run ASan/UBSan and TSan separately):
- * cc -std=c11 -O1 -g -Wall -Wextra -Werror -pthread -Ibindings/c -Idist \
+ * cc -std=c11 -O1 -g -Wall -Wextra -Werror -pthread -Ibindings/c -Iinclude \
  *   -fsanitize=address,undefined bindings/c/tests/test_slhdsa_signer_mock.c -o /tmp/test-slh
  * /tmp/test-slh
  * Repeat with -fsanitize=thread.

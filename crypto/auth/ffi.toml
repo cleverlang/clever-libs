@@ -1,0 +1,7 @@
+[ffi]
+name = "auth"
+prefix = "clever_auth"
+version = "0.4.0"
+entry = "src/api.clvr"
+description = "CBOR, COSE, JWS/JWT and WebAuthn assertion verification in pure CleverLang (zero C)"
+wasm = true

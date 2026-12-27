@@ -6,7 +6,7 @@ import { readdirSync, existsSync, readFileSync, statSync, writeFileSync } from "
 import { open } from "./yaml.mjs";
 import { spawnSync } from "node:child_process";
 import { yaml } from "./compare.mjs";
-const Y = open(new URL("../dist/clever_yaml.wasm", import.meta.url).pathname);
+const Y = open(new URL("../out/dist/clever_yaml.wasm", import.meta.url).pathname);
 const N = +(process.argv[2] ?? 20000);
 let seed = +(process.argv[3] ?? 7) >>> 0;
 const rnd = () => { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; };

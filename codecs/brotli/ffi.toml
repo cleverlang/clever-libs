@@ -1,0 +1,7 @@
+[ffi]
+name = "brotli"
+prefix = "clever_brotli"
+version = "0.4.0"
+entry = "src/api.clvr"
+description = "Brotli (RFC 7932) decoder and quality 0-4 encoder in pure CleverLang (zero C)"
+wasm = true

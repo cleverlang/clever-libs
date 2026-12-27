@@ -53,7 +53,9 @@ The contract is [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Use from C
 
-Copy `dist/clever_x509.c` and `dist/clever_x509.h`: one translation unit, no dependencies.
+Include [`include/clever_x509.h`](include/clever_x509.h) and link the library that
+`python3 tools/ffi/ship.py crypto/x509` (from the repository root) builds straight from LLVM IR. Set
+`CLEVER_CACHE=$PWD/crypto/x509/vendor` first: the pinned `crypto` dependency is in that store.
 
 ```c
 #include "clever_x509.h"
@@ -77,8 +79,8 @@ With flag 4 (`X509_F_DEFER_PQ`), a path whose only unverified signatures are ML-
 `x509_parse(cert, len, info, 256, work)` parses one certificate and writes its record
 (offsets of the TBS, names, key, signature, SAN, ...; DESIGN.md §4) into `info`.
 
-WebAssembly: `dist/clever_x509.wasm` (Clever's `--direct` emitter) or
-`dist/clever_x509.llvm.wasm`; a `&Bytes` is an (i32 pointer, i64 length) pair into the
+WebAssembly: `out/dist/clever_x509.wasm` (Clever's `--direct` emitter) or
+`out/dist/clever_x509.llvm.wasm`; a `&Bytes` is an (i32 pointer, i64 length) pair into the
 module's memory, U64 is i64 (`tests/wasm/replay.mjs`). Neither imports anything.
 
 ## Tests
@@ -96,7 +98,7 @@ See [BENCHMARKS.md](BENCHMARKS.md).
 
 ```
 src/            the package (der, cert, names, chain, sig, rsa, p256, p384, ed25519, hash, api)
-dist/           the drop-in C, header and both wasm modules (tools/dist.sh)
+include/        the C header (tools/dist.sh; it builds C and both wasm modules into out/dist/)
 docs/DESIGN.md  the contract
 tests/          the gate, x509-limbo, Wycheproof, libcrypto, the fuzzer, the differential
 bench/          the benchmark (C, Rust shim for webpki, wasm)

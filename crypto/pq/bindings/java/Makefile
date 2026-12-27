@@ -13,6 +13,8 @@ else
 endif
 
 OUT := build
+PQ := ../..
+CORE_LIB ?= $(PQ)/out/ffi/pq/lib/$(shell $(PQ)/tools/ffi.sh --target)/libclv_pq.a
 JNI_LIB := $(OUT)/libclever_pq_jni.$(LIB_EXT)
 
 .PHONY: all test clean
@@ -22,12 +24,15 @@ all: $(JNI_LIB) $(OUT)/classes/dev/cleverlang/pq/CleverPq.class
 $(OUT):
 	@mkdir -p $(OUT)/classes
 
-$(JNI_LIB): jni/clever_pq_jni.c ../../dist/clever_pq.c ../../bindings/c/clever_pq_signer.c | $(OUT)
-	$(CC) -O3 -DNDEBUG -fPIC -w -I../../dist -I../../bindings/c -c ../../dist/clever_pq.c -o $(OUT)/clever_pq.o
-	$(CC) -O3 -DNDEBUG -fPIC -std=c11 -I../../dist -I../../bindings/c -c ../../bindings/c/clever_pq_signer.c -o $(OUT)/clever_pq_signer.o
+# the core, straight from LLVM IR
+$(PQ)/out/ffi/pq/lib/%/libclv_pq.a:
+	$(PQ)/tools/ffi.sh
+
+$(JNI_LIB): jni/clever_pq_jni.c $(CORE_LIB) ../../bindings/c/clever_pq_signer.c | $(OUT)
+	$(CC) -O3 -DNDEBUG -fPIC -std=c11 -I../../include -I../../bindings/c -c ../../bindings/c/clever_pq_signer.c -o $(OUT)/clever_pq_signer.o
 	$(CC) -O3 -DNDEBUG -fPIC -std=c11 -I"$(JAVA_HOME)/include" -I"$(JAVA_HOME)/include/$(JNI_OS)" \
-		-I../../dist -I../../bindings/c -c jni/clever_pq_jni.c -o $(OUT)/clever_pq_jni.o
-	$(CC) $(SHFLAGS) $(OUT)/clever_pq.o $(OUT)/clever_pq_signer.o $(OUT)/clever_pq_jni.o -lpthread -o $@
+		-I../../include -I../../bindings/c -c jni/clever_pq_jni.c -o $(OUT)/clever_pq_jni.o
+	$(CC) $(SHFLAGS) $(OUT)/clever_pq_signer.o $(OUT)/clever_pq_jni.o $(CORE_LIB) -lpthread -o $@
 
 $(OUT)/classes/dev/cleverlang/pq/CleverPq.class: src/main/java/dev/cleverlang/pq/CleverPq.java | $(OUT)
 	javac -d $(OUT)/classes src/main/java/dev/cleverlang/pq/CleverPq.java

@@ -2,7 +2,7 @@
 
 Render CommonMark to HTML or extract a plain-text heading outline. Enable GitHub Flavored Markdown for tables, task lists, strikethrough, extended autolinks and tag filtering.
 
-The parser and renderer are pure CleverLang, targeting **0.5** (`feat/05-monorepo-ir` pre-release): **0 C sources and 0 `unsafe` in `src/`**. The [API](src/api.clvr) uses caller-owned buffers and `@noabort(strict)`. Generated C and WebAssembly distributions and the [JavaScript wrapper](dist/clever-markdown.mjs) are separate from the native path.
+The parser and renderer are pure CleverLang, targeting **0.5** (`feat/05-monorepo-ir` pre-release): **0 C sources and 0 `unsafe` in `src/`**. The [API](src/api.clvr) uses caller-owned buffers and `@noabort(strict)`. The [C header](include/clever_markdown.h), locally built C and WebAssembly (`tools/dist.sh`, in `out/dist/`) and the [JavaScript wrapper](js/clever-markdown.mjs) are separate from the native path.
 
 ## Render a heading
 

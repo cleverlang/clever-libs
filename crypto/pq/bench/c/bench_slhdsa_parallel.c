@@ -3,7 +3,7 @@
  * mkdir -p out
  * CLEVER_TV=strict tools/clever.sh c src/api.clvr --require-noabort -o out/slh.c
  * clang -O3 -mcpu=native -w -c out/slh.c -o out/slh.o
- * clang -std=c11 -O3 -Wall -Wextra -Werror -pthread -Ibindings/c -Idist \
+ * clang -std=c11 -O3 -Wall -Wextra -Werror -pthread -Ibindings/c -Iinclude \
  *   -I"$F/zig-out/include" bindings/c/clever_pq_signer.c bench/c/bench_slhdsa_parallel.c \
  *   out/slh.o "$F/zig-out/lib/libfastslhdsa.a" -o out/bench_parallel
  * Add -DCLEVER_SLHDSA_BENCH_PROFILE to both sources for one phase breakdown per

@@ -23,7 +23,7 @@
 #  5. wasm: the LLVM route (clang -O3 -msimd128) and `clever wasm --direct`, validated, no
 #     reachable trap check, against fflate 0.8.2 both ways and byte for byte the native
 #     build (tests/wasm/check.mjs)
-#  6. the package works as a dependency (tests/unit), dist/ regenerates byte for byte, and
+#  6. the package works as a dependency (tests/unit), include/ regenerates byte for byte, and
 #     tests/unit/clever.lock (the trust surface of the zip package) is current
 #
 # Needs clang, Homebrew LLVM (wasm32), node, python3, zip/unzip/gzip, wabt, and fflate in
@@ -141,15 +141,13 @@ python3 -I tools/wasm_traps.py "$OUT/zip.llvm.wasm" > /dev/null || { python3 -I 
 # --no-maglev: node 24.14.1 can hang at exit in MaglevCompiler (clever-png's note)
 node --no-maglev tests/wasm/check.mjs "$FFLATE" "$DATA" "$OUT/native.zip" "$OUT/native.gz" "$OUT/zip.llvm.wasm,$OUT/zip.direct.wasm"
 
-step "the package as a dependency; dist/ and clever.lock are current"
+step "the package as a dependency; include/ and clever.lock are current"
 [[ $($C run tests/unit/surface.clvr roundtrip 2>&1 | tail -1) == 0 ]] || fail "tests/unit/surface.clvr: the round trip through the public functions"
 tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_zip.c clever_zip.h clever_zip.wasm clever_zip.direct.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
+cmp -s "$OUT/dist/clever_zip.h" include/clever_zip.h || fail "include/clever_zip.h differs from what the sources and this compiler give: run tools/dist.sh"
 if ! $C lock tests/unit > "$OUT/lock.log" 2>&1; then
   grep -qv '^toolchain:' "$OUT/lock.log" && { cat "$OUT/lock.log"; fail "clever.lock differs from the zip package: review, then clever lock tests/unit --accept"; }
   echo "   note: the compiler differs from the one clever.lock was accepted with"
 fi
-echo "   dist/ regenerates byte for byte; tests/unit/clever.lock's zip surface matches"
+echo "   include/ regenerates byte for byte; tests/unit/clever.lock's zip surface matches"
 echo "== all passed"

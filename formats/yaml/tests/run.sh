@@ -21,7 +21,7 @@
 #       (yaml.dump of the loaded data), lone surrogates in JS strings included
 #  4. the C build (clang -O2 and ASan/UBSan) against the wasm on every suite input
 #  5. a Clever program importing the package (tests/native) converts as the wasm does
-#  6. dist/ regenerates byte for byte
+#  6. include/ regenerates byte for byte
 #
 # Expected outputs never come from the code under test: they are js-yaml's (and the suite's).
 # Mapping keys that are dates stringify in the host's time zone in JS (String(date)); the
@@ -99,8 +99,6 @@ for f in "$OUT/big.yaml" $SUITE/2AUY/in.yaml $SUITE/7ZZ5/in.yaml $SUITE/M7A3/in.
 done
 echo "   tests/native: equal to the wasm"
 
-step "dist/ is current"
-for f in clever_yaml.c clever_yaml.h clever_yaml.wasm clever_yaml.direct.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
+step "include/ is current"
+cmp -s "$OUT/dist/clever_yaml.h" include/clever_yaml.h || fail "include/clever_yaml.h differs from what the sources and this compiler give: run tools/dist.sh"
 echo "== all passed"

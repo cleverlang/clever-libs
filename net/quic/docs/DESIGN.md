@@ -208,6 +208,6 @@ benchmark before it times anything.
 
 ## wasm
 
-`dist/clever_quic.wasm` is the LLVM route (SIMD128): 0 imports, 0 `unreachable`. AES, SHA-256 and
+`out/dist/clever_quic.wasm` is the LLVM route (SIMD128): 0 imports, 0 `unreachable`. AES, SHA-256 and
 carry-less multiplication are their constant-time reference bodies there. The module has a 256 KiB shadow stack; place
 buffers at or above `__heap_base`.

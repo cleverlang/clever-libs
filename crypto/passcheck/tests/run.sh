@@ -14,7 +14,7 @@
 #  4. wasm (LLVM route and --direct): every field of zxcvbn 4.4.2's result on generated and
 #     common passwords (tests/diff.mjs), the dictionary built from the lists' text equals the
 #     prebuilt one, the passphrase generator against an independent reading of its rule
-#  5. dist/ regenerates byte for byte
+#  5. include/ and data/clever_passwd_* regenerate byte for byte
 #
 # Needs clang, node, python3, and zxcvbn 4.4.2 (ZXCVBN_DIR, default the bench harness's
 # rivals). Heavy steps take the host lock (tools/heavy.sh). Expected values are zxcvbn's
@@ -78,10 +78,10 @@ N=20000; [[ $full == 1 ]] && N=100000
 tools/heavy.sh env CASES_OUT="$OUT/cases.txt" node tests/diff.mjs "$OUT/passwd.llvm.wasm" "$N" 20261211 | tail -3
 tools/heavy.sh node tests/diff.mjs "$OUT/passwd.direct.wasm" $([[ $full == 1 ]] && echo 20000 || echo 3000) 77 | tail -1
 clang -O2 -w -I "$OUT" tests/c/estimate.c "$OUT/passwd.c" -o "$OUT/estimate"
-"$OUT/estimate" dist/clever_passwd_dict.bin "$OUT/cases.txt"
+"$OUT/estimate" data/clever_passwd_dict.bin "$OUT/cases.txt"
 clang "${ASAN[@]}" -I "$OUT" tests/c/estimate.c "$OUT/passwd.c" -o "$OUT/estimate_asan"
 head -n 3000 "$OUT/cases.txt" > "$OUT/cases-asan.txt"
-"$OUT/estimate_asan" dist/clever_passwd_dict.bin "$OUT/cases-asan.txt" | sed 's/^/   ASan: /'
+"$OUT/estimate_asan" data/clever_passwd_dict.bin "$OUT/cases-asan.txt" | sed 's/^/   ASan: /'
 
 step "dictionary from text, passphrases"
 node tests/build.mjs "$OUT/passwd.direct.wasm"
@@ -89,11 +89,12 @@ node tests/build.mjs "$OUT/passwd.llvm.wasm"
 node tests/passphrase.mjs "$OUT/passwd.direct.wasm" $([[ $full == 1 ]] && echo 100000 || echo 10000)
 node tests/passphrase.mjs "$OUT/passwd.llvm.wasm" 5000
 
-step "dist/ is current"
+step "include/ and data/ are current"
 tools/dist.sh "$OUT/dist" > /dev/null
-for f in clever_passwd.c clever_passwd.h clever_passwd.wasm clever_passwd.direct.wasm clever_passwd_lists.txt clever_passwd_dict.bin; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
+cmp -s "$OUT/dist/clever_passwd.h" include/clever_passwd.h || fail "include/clever_passwd.h differs from what the sources and this compiler give: run tools/dist.sh"
+for f in clever_passwd_lists.txt clever_passwd_dict.bin; do
+  cmp -s "$OUT/dist/$f" "data/$f" || fail "data/$f differs from what tools/gen.mjs makes: run tools/dist.sh"
 done
 cmp -s "$OUT/dist/clever_passwd.direct.wasm" "$OUT/passwd.direct.wasm" || fail "the direct wasm differs between builds"
-echo "   dist/ regenerates byte for byte"
+echo "   include/ and data/ regenerate byte for byte"
 echo "== all passed"

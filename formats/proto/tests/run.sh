@@ -10,7 +10,7 @@
 #     and is exactly tests/tested_laws.txt; the UTF-8 tables of the laws are the vectors'
 #  3. obligations: every export @noabort(strict) and proven, exactly tests/noabort.expect; no
 #     trap site for C or wasm (tools/sites.py); `clever c --require-noabort`
-#  4. dist/ is what the sources give (tools/dist.sh, which also requires 0 traps in the C and
+#  4. include/ is what the sources give (tools/dist.sh, which also requires 0 traps in the C and
 #     0 imports, 0 `unreachable` in the wasm), and compiles without warnings
 #  5. vectors, differential test (model, references, ASan/UBSan, wasm), fuzzing, wasm smoke
 #
@@ -59,15 +59,15 @@ sites() {
 }
 dist() {
   tools/heavy.sh tools/dist.sh "$OUT/dist" | sed 's/^/   /'
-  for f in clever_proto.c clever_proto.h clever_proto.wasm; do cmp "$OUT/dist/$f" "dist/$f" || fail "dist/$f is stale: run tools/dist.sh"; done
-  clang -std=c11 -O2 -Wall -Wextra -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-label -Wno-unused-parameter -Werror -Idist tests/c/smoke.c dist/clever_proto.c -o "$OUT/smoke" && "$OUT/smoke" | sed 's/^/   /' || fail "smoke"
-  node --no-maglev tests/wasm/run.mjs dist/clever_proto.wasm --smoke | sed 's/^/   /'
+  cmp "$OUT/dist/clever_proto.h" include/clever_proto.h || fail "include/clever_proto.h is stale: run tools/dist.sh"
+  clang -std=c11 -O2 -Wall -Wextra -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-label -Wno-unused-parameter -Werror -Iinclude tests/c/smoke.c "$OUT/dist/clever_proto.c" -o "$OUT/smoke" && "$OUT/smoke" | sed 's/^/   /' || fail "smoke"
+  node --no-maglev tests/wasm/run.mjs "$OUT/dist/clever_proto.wasm" --smoke | sed 's/^/   /'
   [[ ${PIPESTATUS[0]} == 0 ]] || fail "wasm smoke"
 }
 utf8() { tools/heavy.sh out/test/utf8 | sed 's/^/   /'; [[ ${PIPESTATUS[0]} == 0 ]] || fail "utf8"; }
 vectors() { python3 -I tests/vectors.py | sed 's/^/   /'; [[ ${PIPESTATUS[0]} == 0 ]] || fail "vectors"; }
 difftest() {
-  tools/heavy.sh python3 -I tests/difftest.py --n 20000 --seed $1 --san --wasm dist/clever_proto.wasm | sed 's/^/   /'
+  tools/heavy.sh python3 -I tests/difftest.py --n 20000 --seed $1 --san --wasm "$OUT/dist/clever_proto.wasm" | sed 's/^/   /'
   [[ ${PIPESTATUS[0]} == 0 ]] || fail "difftest seed $1"
 }
 fuzz() {

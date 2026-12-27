@@ -26,7 +26,7 @@ over the rounds of Clever's time / the other's time in the same round: below 1 C
 faster; within 5% (0.95 to 1.05) is a tie. `won` is the rounds Clever was faster in. The whole
 session runs under the host's benchmark lock; the load averages are in the logs.
 
-Sessions are listed newest first; the newest are the committed `dist/`, whose hash is in each
+Sessions are listed newest first; the newest are the committed sources' C, whose hash is in each
 log. `round1` was measured before two-byte varints got a path of their own (which made
 `unknown-all-64K` twice as fast and `addressbook` decode a few percent slower). Short runs made
 while the code was being written were not archived.

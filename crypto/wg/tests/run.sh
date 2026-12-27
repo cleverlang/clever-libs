@@ -9,7 +9,7 @@
 #     unproven; the @noabort obligations exactly as tests/noabort.expect; `--require-noabort`
 #     for C and both wasm routes under strict translation validation; no trap site in the
 #     package on either target (tools/sites.py)
-#  2. dist/: regenerates byte for byte; no trap or abort token in clever_wg.c outside comments;
+#  2. tools/dist.sh: include/ regenerates byte for byte; no trap or abort token in clever_wg.c outside comments;
 #     no `unreachable`, no import in clever_wg.wasm; no trap check reachable from an export in
 #     the direct emitter's module (tools/wasm_traps.py)
 #  3. secrets: every `declassify` is one tests/declassify.expect lists
@@ -48,15 +48,15 @@ for target in c wasm; do
 done
 echo "   $(wc -l < tests/noabort.expect | tr -d ' ') exports @noabort(strict): proven; 0 trap sites (C and wasm); 0 unsafe"
 
-step "dist/"
+step "generated code and include/"
 tools/dist.sh "$OUT/dist" > "$OUT/dist.log" 2>&1 || { cat "$OUT/dist.log"; fail "tools/dist.sh"; }
-for f in clever_wg.c clever_wg.h clever_wg.wasm; do cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f is stale (run tools/dist.sh)"; done
+cmp -s "$OUT/dist/clever_wg.h" include/clever_wg.h || fail "include/clever_wg.h differs from what the sources and this compiler give: run tools/dist.sh"
 # comments and strings stripped, then every trap or heap token (the tool checks itself first)
-tokens=$(python3 -I tools/c_tokens.py dist/clever_wg.c) || fail "trap tokens in dist/clever_wg.c: $tokens"
+tokens=$(python3 -I tools/c_tokens.py "$OUT/dist/clever_wg.c") || fail "trap tokens in $OUT/dist/clever_wg.c: $tokens"
 read -r traps heap <<< "$tokens"
-[[ $traps == 0 && $heap == 0 ]] || fail "dist/clever_wg.c holds $traps trap and $heap heap tokens"
+[[ $traps == 0 && $heap == 0 ]] || fail "$OUT/dist/clever_wg.c holds $traps trap and $heap heap tokens"
 # the compiled object: no brk instruction, and nothing undefined but memory primitives
-clang -O2 -fno-stack-protector -w -c dist/clever_wg.c -o "$OUT/wg.nsp.o"
+clang -O2 -fno-stack-protector -w -c "$OUT/dist/clever_wg.c" -o "$OUT/wg.nsp.o"
 otool -tv "$OUT/wg.nsp.o" > "$OUT/wg.asm"
 [[ $(grep -cw ret "$OUT/wg.asm") -gt 32 ]] || fail "the disassembly is empty"
 brk=$(grep -cwE 'brk|udf' "$OUT/wg.asm" || true)
@@ -64,10 +64,10 @@ brk=$(grep -cwE 'brk|udf' "$OUT/wg.asm" || true)
 # (memset_s and one thread-local mark: the compiler's erasure of secret stack, clever 0.4 on)
 undef=$(nm -u "$OUT/wg.nsp.o" | grep -vwE '_memcpy|_memset|_memset_s|_bzero|_memmove|___chkstk_darwin|__tlv_bootstrap' || true)
 [[ -z $undef ]] || fail "undefined symbols: $undef"
-wat=$(wasm2wat dist/clever_wg.wasm)
+wat=$(wasm2wat "$OUT/dist/clever_wg.wasm")
 [[ $(grep -c '(export "wg_' <<< "$wat") == 32 ]] || fail "clever_wg.wasm does not have 32 wg_ exports"
 un=$(grep -c unreachable <<< "$wat" || true); im=$(grep -c '(import' <<< "$wat" || true)
-[[ $un == 0 && $im == 0 ]] || fail "dist/clever_wg.wasm: $un unreachable, $im imports"
+[[ $un == 0 && $im == 0 ]] || fail "$OUT/dist/clever_wg.wasm: $un unreachable, $im imports"
 $C wasm src/api.clvr --direct --require-noabort -o "$OUT/wg.direct.wasm" > "$OUT/direct.log" 2>&1 || { cat "$OUT/direct.log"; fail "wasm --direct"; }
 python3 -I tools/wasm_traps.py "$OUT/wg.direct.wasm" > "$OUT/traps.log" || { cat "$OUT/traps.log"; fail "a trap check is reachable in the direct module"; }
 echo "   current; clever_wg.c: $traps trap tokens, $heap heap tokens, $brk trap instructions in its object; clever_wg.wasm: $un unreachable, $im imports; direct module: 0 reachable trap checks"
@@ -77,34 +77,34 @@ python3 -I tools/declassify.py src | diff -u tests/declassify.expect - || fail "
 $C secrets src/api.clvr > "$OUT/secrets.log" 2>&1 || { cat "$OUT/secrets.log"; fail "clever secrets"; }
 echo "   $(wc -l < tests/declassify.expect | tr -d ' ') functions declassify, each listed"
 
-clang -O2 -w -c dist/clever_wg.c -o "$OUT/wg.o"
-clang $SAN -c dist/clever_wg.c -o "$OUT/wg.san.o"
+clang -O2 -w -c "$OUT/dist/clever_wg.c" -o "$OUT/wg.o"
+clang $SAN -c "$OUT/dist/clever_wg.c" -o "$OUT/wg.san.o"
 
 step "vectors"
-clang -O2 -w -Idist tests/c/vectors.c "$OUT/wg.o" -o "$OUT/vectors"
+clang -O2 -w -Iinclude tests/c/vectors.c "$OUT/wg.o" -o "$OUT/vectors"
 "$OUT/vectors" tests/vectors/vectors.txt $([[ $full == 1 ]] && echo -full) | tail -1
-clang $SAN -Idist tests/c/vectors.c "$OUT/wg.san.o" -o "$OUT/vectors-san"
+clang $SAN -Iinclude tests/c/vectors.c "$OUT/wg.san.o" -o "$OUT/vectors-san"
 "$OUT/vectors-san" tests/vectors/vectors.txt | tail -1
 
 step "the engine against itself"
-clang -O2 -w -Idist -Itests/c tests/c/loop.c "$OUT/wg.o" -o "$OUT/loop"; "$OUT/loop"
-clang $SAN -Idist -Itests/c tests/c/loop.c "$OUT/wg.san.o" -o "$OUT/loop-san"; "$OUT/loop-san"
+clang -O2 -w -Iinclude -Itests/c tests/c/loop.c "$OUT/wg.o" -o "$OUT/loop"; "$OUT/loop"
+clang $SAN -Iinclude -Itests/c tests/c/loop.c "$OUT/wg.san.o" -o "$OUT/loop-san"; "$OUT/loop-san"
 
-tests/pair.sh dist "$OUT/pair" -O2; tests/pair.sh dist "$OUT/pair-san" $SAN
+tests/pair.sh "$OUT/dist" "$OUT/pair" -O2; tests/pair.sh "$OUT/dist" "$OUT/pair-san" $SAN
 
 step "interop with BoringTun"
 tools/heavy.sh bench/rust/build.sh out/rust > "$OUT/rust.log" 2>&1 || { tail -20 "$OUT/rust.log"; fail "cargo build"; }
 rounds=40; [[ $full == 1 ]] && rounds=200
-clang -O2 -w -Idist -Itests/c -Ibench/rust tests/c/interop.c "$OUT/wg.o" out/rust/libwgrust.a $RFW -o "$OUT/interop"; "$OUT/interop" $rounds
-clang $SAN -Idist -Itests/c -Ibench/rust tests/c/interop.c "$OUT/wg.san.o" out/rust/libwgrust.a $RFW -o "$OUT/interop-san"; "$OUT/interop-san" 10
+clang -O2 -w -Iinclude -Itests/c -Ibench/rust tests/c/interop.c "$OUT/wg.o" out/rust/libwgrust.a $RFW -o "$OUT/interop"; "$OUT/interop" $rounds
+clang $SAN -Iinclude -Itests/c -Ibench/rust tests/c/interop.c "$OUT/wg.san.o" out/rust/libwgrust.a $RFW -o "$OUT/interop-san"; "$OUT/interop-san" 10
 
 step "fuzzing under ASan/UBSan, then the same cases in both wasm modules"
-clang $SAN -Idist -Itests/c tests/c/fuzz.c "$OUT/wg.san.o" -o "$OUT/fuzz-san"
-clang -O2 -w -Idist -Itests/c tests/c/fuzz.c "$OUT/wg.o" -o "$OUT/fuzz"
+clang $SAN -Iinclude -Itests/c tests/c/fuzz.c "$OUT/wg.san.o" -o "$OUT/fuzz-san"
+clang -O2 -w -Iinclude -Itests/c tests/c/fuzz.c "$OUT/wg.o" -o "$OUT/fuzz"
 if [[ $full == 1 ]]; then seeds=(101 102 103); n=100000; wn=20000; else seeds=(101); n=100000; wn=3000; fi
 for s in "${seeds[@]}"; do "$OUT/fuzz-san" -n $n -s "$s"; done
 "$OUT/fuzz" -n $wn -s 201 -d "$OUT/cases.bin" > /dev/null
-node tests/wasm/wasm.mjs dist/clever_wg.wasm tests/vectors/vectors.txt "$OUT/cases.bin"
+node tests/wasm/wasm.mjs "$OUT/dist/clever_wg.wasm" tests/vectors/vectors.txt "$OUT/cases.bin"
 node tests/wasm/wasm.mjs "$OUT/wg.direct.wasm" tests/vectors/vectors.txt "$OUT/cases.bin"
 
 if [[ $full == 1 ]]; then

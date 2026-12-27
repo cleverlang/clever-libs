@@ -1,7 +1,7 @@
 /* The HTTP/1 references behind one interface, for tests/c/cases.c, tests/c/dfuzz.c and
  * bench/c/bench.c: picohttpparser (out/ref, tools/fetch_refs.sh), llhttp 9.4.4 (out/ref,
  * built from its release C) and httparse 1.10.1 (bench/rust, through C entry points), and
- * Clever (dist/clever_http.c). Each fills a msg_t from one call on a whole buffer.
+ * Clever (out/dist/clever_http.c). Each fills a msg_t from one call on a whole buffer.
  *
  * llhttp parses with callbacks: the spans are recorded from on_method, on_url,
  * on_header_field and on_header_value (the parts of a span split across calls are joined).
