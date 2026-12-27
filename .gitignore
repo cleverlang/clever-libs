@@ -1,6 +1,8 @@
 build/
 out/
 dist/
+!/*/*/bindings/js/dist/
+!/*/*/bindings/node/dist/
 target/
 .lake/
 node_modules/

@@ -7,9 +7,9 @@ reject a signature with one flipped byte.
 
 ```bash
 tools/heavy.sh bench/rscrypto/build.sh     # one staticlib: bench/rust oracles + rscrypto (rsc.rs)
-clang -O3 -mcpu=native -w -I dist -I bench/rust -I bench/c \
+clang -O3 -mcpu=native -w -I include -I bench/rust -I bench/c \
   -I "$OSSL_PREFIX/include" -I "$OQS_PREFIX/include" \
-  bench/rscrypto/bench_pq_rscrypto.c dist/clever_pq.c out/rscrypto-combo/target/release/librust_pq.a \
+  bench/rscrypto/bench_pq_rscrypto.c out/dist/clever_pq.c out/rscrypto-combo/target/release/librust_pq.a \
   -L"$OSSL_PREFIX/lib" -lcrypto -L"$OQS_PREFIX/lib" -loqs \
   -Wl,-rpath,"$OSSL_PREFIX/lib" -Wl,-rpath,"$OQS_PREFIX/lib" -o out/bench/bench_pq_rscrypto
 tools/heavy.sh out/bench/bench_pq_rscrypto 15

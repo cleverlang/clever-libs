@@ -1,0 +1,7 @@
+[ffi]
+name = "quic"
+prefix = "clever_quic"
+version = "0.4.0"
+entry = "src/api.clvr"
+description = "Sans-I/O QUIC v1 and HTTP/3 connection engine in pure CleverLang (zero C)"
+wasm = true

@@ -5,7 +5,7 @@ import { readdirSync, existsSync, readFileSync, statSync } from "node:fs";
 import { open } from "./yaml.mjs";
 import { reference, agree } from "./compare.mjs";
 const T = new URL("third_party/yaml-test-suite/", import.meta.url).pathname;
-const Y = open(new URL("../dist/clever_yaml.wasm", import.meta.url).pathname);
+const Y = open(new URL("../out/dist/clever_yaml.wasm", import.meta.url).pathname);
 const verbose = process.argv.includes("-v");
 
 // the values of a JSON text stream (in.json may hold several)

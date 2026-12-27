@@ -1,0 +1,7 @@
+[ffi]
+name = "gzip"
+prefix = "clever_gzip"
+version = "0.4.0"
+entry = "src/gzip.clvr"
+description = "Gzip (RFC 1952) and DEFLATE decompression in pure CleverLang (zero C)"
+wasm = true

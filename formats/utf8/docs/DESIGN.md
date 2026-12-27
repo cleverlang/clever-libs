@@ -186,8 +186,8 @@ translation validation checks the C and Wasm against them).
 
 ## 6. Builds
 
-- `dist/clever_utf8.c` — `clever c --require-noabort` with `CLEVER_TV=strict`, one
-  translation unit, no dependencies; `dist/clever_utf8.h` — `clever header`.
-- `dist/clever_utf8.wasm` — `clever wasm --direct` (Clever's verified Wasm emitter,
+- `out/dist/clever_utf8.c` — `clever c --require-noabort` with `CLEVER_TV=strict`, one
+  translation unit, no dependencies; `include/clever_utf8.h` — `clever header`.
+- `out/dist/clever_utf8.wasm` — `clever wasm --direct` (Clever's verified Wasm emitter,
   SIMD128 kept); `out/wasm/clever_utf8.llvm.wasm` — the LLVM route, for comparison.
 - The compiler is pinned in `deps/clever` (`tools/pin_compiler.sh`).

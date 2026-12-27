@@ -1,8 +1,8 @@
 //! Safe Rust bindings for **clever-pq**: formally verified, constant-time implementations of
 //! FIPS 205 SLH-DSA (all 12 parameter sets), FIPS 203 ML-KEM and FIPS 204 ML-DSA.
 //!
-//! The crate compiles the single-file C amalgamation (`dist/clever_pq.c`) with the system C
-//! compiler through the `cc` crate. No Clever toolchain, Zig, or other build tooling is needed.
+//! The crate links `libclv_pq.a`, which `crypto/pq/tools/ffi.sh` compiles straight from LLVM IR.
+//! No C compiler or C source is involved.
 //!
 //! ```no_run
 //! # #[cfg(all(cpq_slhdsa, feature = "os-rng"))] {
@@ -18,7 +18,7 @@
 //!
 //! Cargo features: `slh-dsa`, `ml-kem`, `ml-dsa` (one per algorithm family) and `os-rng`
 //! (OS-randomness helpers, via `getrandom`). All are on by default. A family module exists
-//! only if its feature is on *and* the C source exports it (`build.rs` warns otherwise).
+//! only if its feature is on *and* the library exports it (`build.rs` warns otherwise).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
@@ -26,7 +26,7 @@
 use core::fmt;
 use core::ops::Deref;
 
-// `cpq_*` is set by build.rs when the feature is enabled *and* the C source exports the family.
+// `cpq_*` is set by build.rs when the feature is enabled *and* the library exports the family.
 #[cfg(cpq_mldsa)]
 pub mod ml_dsa;
 #[cfg(cpq_mlkem)]

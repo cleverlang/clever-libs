@@ -1,10 +1,10 @@
 // clever-passwd for JavaScript: zxcvbn's result object (zxcvbn 4.4.2) from the Clever core
-// (dist/clever_passwd.wasm or dist/clever_passwd.direct.wasm) and its dictionary
-// (dist/clever_passwd_dict.bin), plus EFF passphrases from crypto.getRandomValues.
+// (out/dist/clever_passwd.wasm or out/dist/clever_passwd.direct.wasm) and its dictionary
+// (data/clever_passwd_dict.bin), plus EFF passphrases from crypto.getRandomValues.
 //
 //   const zx = await createPasswd({ wasm, lists });  // wasm: bytes or a WebAssembly.Module; lists:
-//                                                    // dist/clever_passwd_lists.txt (or dict:
-//                                                    // dist/clever_passwd_dict.bin, prebuilt)
+//                                                    // data/clever_passwd_lists.txt (or dict:
+//                                                    // data/clever_passwd_dict.bin, prebuilt)
 //   zx.estimate("Tr0ub4dour&3")                      // { score, guesses, guesses_log10,
 //                                                    //   crack_times_seconds, crack_times_display,
 //                                                    //   feedback, sequence, ... } as zxcvbn's
@@ -69,8 +69,8 @@ export async function createPasswd({ wasm, dict, lists, refYear = new Date().get
   const al = (x) => Math.ceil(x / 16) * 16;
   const base = al(Number(ex.__heap_base.value));
   const grow = (end) => { const need = Math.ceil(end / 65536) - ex.memory.buffer.byteLength / 65536; if (need > 0) ex.memory.grow(need); };
-  // the dictionary: given (dist/clever_passwd_dict.bin), or built here from the lists' text
-  // (dist/clever_passwd_lists.txt, the smaller download), its workspace reused afterwards
+  // the dictionary: given (data/clever_passwd_dict.bin), or built here from the lists' text
+  // (data/clever_passwd_lists.txt, the smaller download), its workspace reused afterwards
   const pDict = base;
   let dictSize;
   if (dict) {

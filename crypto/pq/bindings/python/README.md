@@ -3,10 +3,10 @@
 A CPython extension for **clever-pq**: formally verified, constant-time FIPS 205 **SLH-DSA**
 (all 12 parameter sets), FIPS 203 **ML-KEM** (768/1024) and FIPS 204 **ML-DSA** (44/65/87).
 
-The extension compiles the single-file C amalgamation `dist/clever_pq.c` with the system C
-compiler (`-O3`). It has **no runtime dependencies** beyond the standard library, and
-`setuptools` is needed only at build time (pip fetches it automatically). You don't need the
-Clever compiler or any other toolchain.
+The cryptography is `libclv_pq.a`, compiled straight from LLVM IR; the system C compiler only
+builds the thin extension layer. In a repository checkout `crypto/pq/tools/ffi.sh` builds the
+library first (it needs `clever`, LLVM's `opt`, `llc` and `llvm-ar`, and Python 3). There are **no
+runtime dependencies** beyond the standard library, and `setuptools` is needed only at build time.
 
 ```sh
 pip install ./bindings/python
@@ -54,13 +54,11 @@ assert clever_pq.ML_DSA_65.verify(pk, b"m", clever_pq.ML_DSA_65.sign(sk, b"m"))
 
 | Variable | Meaning |
 |---|---|
-| `CLEVER_PQ_C` | C source(s), `os.pathsep`-separated. Default: `../../dist/clever_pq.c` |
-| `CLEVER_PQ_H` | matching header(s), scanned to detect which families to compile in. Default: each source with `.h` |
-| `CLEVER_PQ_NATIVE=1` | add `-mcpu=native` / `-march=native` |
+| `CLEVER_PQ_LIB` | the static library. Default: `../../out/ffi/pq/lib/<target>/libclv_pq.a` |
+| `CLEVER_PQ_H` | its header, scanned to detect which families to compile in. Default: `../../include/clever_pq.h` |
 
-`setup.py` copies the chosen sources into `vendor/` (setuptools rejects absolute paths). That
-copy also makes an sdist built from the repository self-contained. The `build/` directory is
-cleared whenever the sources, families or flags change.
+Build wheels, not sdists: a wheel has the library linked in, an sdist does not carry it. The
+`build/` directory is cleared whenever the library, header or families change.
 
 ## Testing
 

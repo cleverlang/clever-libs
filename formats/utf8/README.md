@@ -35,7 +35,7 @@ split, and [BENCHMARKS.md](BENCHMARKS.md) for every win, tie and loss.
 ## Use
 
 ```c
-#include "clever_utf8.h"   /* dist/: clever_utf8.c, clever_utf8.h, clever_utf8.wasm */
+#include "clever_utf8.h"   /* include/ */
 
 uint64_t r = clever_utf8_validate(buf, len);
 if (clever_utf8_is_error(r))
@@ -48,11 +48,13 @@ uint8_t b64[clever_base64_encoded_len(n, 0)];
 clever_base64_encode(b64, sizeof b64, data, n, 0); /* 0 std, 1 url, 2 std no pad, 3 url pad */
 ```
 
-Build with any C11 compiler: `cc -O3 -c dist/clever_utf8.c`. It uses NEON on AArch64
+Link the library `python3 tools/ffi/ship.py formats/utf8` builds straight from LLVM IR (from the
+repository root), or use the Python, Rust, JavaScript, Java and Go wrappers in [`bindings/`](bindings/).
+The C route is `tools/dist.sh`, then `cc -O3 -c out/dist/clever_utf8.c`. That C uses NEON on AArch64
 (what most tests and benchmarks run), AVX2 on x86-64 when the compiler targets it (`-mavx2`,
 `-march=x86-64-v3`), else SSSE3, and portable code elsewhere. The choice is made at compile time.
 The gate runs the AVX2 source's differential tests and laws on this host (its vectors as portable
-C) and only smoke-tests the x86-64 (Rosetta 2) and `-DCLEVER_NO_HW` builds. `dist/clever_utf8.wasm` comes from
+C) and only smoke-tests the x86-64 (Rosetta 2) and `-DCLEVER_NO_HW` builds. `out/dist/clever_utf8.wasm` comes from
 `clever wasm --direct` with SIMD128 kept.
 
 ## Layout
@@ -73,4 +75,4 @@ C) and only smoke-tests the x86-64 (Rosetta 2) and `-DCLEVER_NO_HW` builds. `dis
 ## Rebuild
 
 `tools/fetch_deps.sh` fetches simdutf 9.4.0 (tests only) and pins the compiler. Then
-`tests/run.sh` runs the gate and `tools/dist.sh` regenerates `dist/`.
+`tests/run.sh` runs the gate and `tools/dist.sh` regenerates `include/` and builds the C and Wasm into `out/dist/`.

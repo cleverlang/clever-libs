@@ -6,36 +6,91 @@ on:
       package:
         description: "Package path (e.g. crypto/pq) or 'all'"
         required: true
-        default: "crypto/pq"
+        default: "all"
+  pull_request:
+    paths:
+      - "tools/ffi/**"
+      - ".github/workflows/ffi.yml"
+      - "*/*/ffi.toml"
+      - "*/*/src/**"
+      - "*/*/include/**"
+      - "*/*/bindings/**"
   push:
     tags:
       - "*-v*"
+
+permissions:
+  contents: read
 
 jobs:
   build-ffi:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install LLVM & lld
-        run: brew install llvm lld
-      - name: Check out & install cleverlang
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "22"
+      - name: Test packager
+        run: python3 -m unittest discover -s tools/ffi -v
+      - uses: actions/checkout@v4
+        with:
+          repository: cleverlang/cleverlang
+          ref: ${{ vars.CLEVER_REF || 'main' }}
+          path: .compiler
+          persist-credentials: false
+      - name: Build CleverLang and install LLVM tools
+        working-directory: .compiler
         run: |
-          echo "Set CLEVER_BIN to your prebuilt clever 0.5 release binary (or add release download step)."
-      - name: Build multi-platform FFI artifacts
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          "$HOME/.elan/bin/lake" build clever
+          echo "CLEVER_BIN=$PWD/.lake/build/bin/clever" >> "$GITHUB_ENV"
+          brew install llvm lld binaryen
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+      - name: Check generated headers
+        run: python3 tools/ffi/ship.py --all --check-headers
+      - name: Build native libraries, Wasm and bindings
         env:
-          CLEVER_BIN: ${{ env.CLEVER_BIN }}
+          PACKAGE: ${{ inputs.package || 'all' }}
         run: |
-          PKG="${{ github.event.inputs.package }}"
-          if [ -z "$PKG" ] || [ "$PKG" = "all" ]; then
-            python3 tools/ffi/ship.py --all --targets darwin-arm64,linux-x86_64,linux-arm64
+          if [ "$PACKAGE" = all ]; then
+            python3 tools/ffi/ship.py --all
           else
-            python3 tools/ffi/ship.py "$PKG" --targets darwin-arm64,linux-x86_64,linux-arm64
+            python3 tools/ffi/ship.py "$PACKAGE"
           fi
-      - name: Upload dist artifacts
-        uses: actions/upload-artifact@v4
+      - name: Package Maven projects and archive distributions
+        run: |
+          mkdir archives
+          for pkg in dist/*; do
+            mvn -B -ntp -f "$pkg/java/pom.xml" package
+            name=$(basename "$pkg")
+            version=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$pkg/manifest.json")
+            tar -czf "archives/clever-$name-$version.tar.gz" --exclude='*/java/target' -C dist "$name"
+          done
+      - uses: actions/upload-artifact@v4
         with:
           name: clever-libs-ffi
-          path: dist/
+          path: archives/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build-ffi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: clever-libs-ffi
+          path: archives
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: archives/*.tar.gz
+          fail_on_unmatched_files: true

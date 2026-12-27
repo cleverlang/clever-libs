@@ -1,0 +1,37 @@
+{
+  "name": "@cleverlang/zstd",
+  "version": "0.4.0",
+  "description": "Zstandard compression and decompression in WebAssembly, written in CleverLang (no imports)",
+  "type": "module",
+  "license": "Apache-2.0 WITH LLVM-exception",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cleverlang/clever-libs"
+  },
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.mjs"
+    },
+    "./zstd.wasm": "./dist/zstd.wasm",
+    "./native": "./dist/native.mjs",
+    "./wasm": "./dist/wasm.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "dist"
+  ],
+  "scripts": {
+    "test": "node --no-maglev --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "optionalDependencies": {
+    "@cleverlang/zstd-darwin-arm64": "0.4.0",
+    "@cleverlang/zstd-linux-x64-gnu": "0.4.0",
+    "@cleverlang/zstd-linux-arm64-gnu": "0.4.0"
+  }
+}

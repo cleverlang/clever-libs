@@ -20,7 +20,7 @@
 #  6. memory BIO and pipe interop (tests/sessions.sh), optional TCP (TLS_TCP=1) with OpenSSL 4.1.0 and rustls, both directions
 #  7. fuzzing (tests/c/fuzz.c under ASan/UBSan; cases from a -DCLEVER_NO_HW build replayed in
 #     both wasm modules, tests/wasm/fuzz.mjs)
-#  8. dist/ is what tools/dist.sh makes of the sources now; tests/unit/clever.lock is current
+#  8. include/ is what tools/dist.sh makes of the sources now; tests/unit/clever.lock is current
 #
 # Needs clang, node, python3, cargo (offline, for rustls), wasm2wat (wabt) and OpenSSL 4.1.0
 # (Homebrew openssl@4). Heavy steps take the host lock (tools/heavy.sh). CLEVER_TV=strict.
@@ -90,8 +90,8 @@ emit() { # NAME ARGS...: clever ARGS, quiet unless it fails
   local n=$1; shift
   $C $(printf '%s\n' "$@") > "$OUT/noabort.$n.log" 2>&1 || { cat "$OUT/noabort.$n.log"; fail "--require-noabort ($n)"; }
 }
-# the wasm modules and dist/ take longest and only the last tests need them: they are made
-# beside the native tests (wasm_part), and waited for before "dist/ is current"
+# the wasm modules and tools/dist.sh take longest and only the last tests need them: they are made
+# beside the native tests (wasm_part), and waited for before "include/ is current"
 wasm_part() {
   emit $1 wasm src/api.clvr $2 --require-noabort -o "$OUT/tls13.$1.wasm"
   python3 -I tools/wasm_traps.py "$OUT/tls13.$1.wasm" > "$OUT/traps.$1.log" || { cat "$OUT/traps.$1.log"; fail "a trap check is reachable in the $1 wasm"; }
@@ -205,14 +205,12 @@ echo "   no trap check reachable in either wasm module"
 node tests/wasm/fuzz.mjs tests/certs "$OUT/wcases.bin" "$OUT/tls13.direct.wasm" "$OUT/tls13.llvm.wasm"
 node tests/wasm/sessions.mjs "$OUT/tls13.direct.wasm" "$OUT/tls13.llvm.wasm"
 
-step "dist/ and clever.lock are current"
+step "include/ and clever.lock are current"
 bg_wait dist > /dev/null
-for f in clever_tls13.c clever_tls13.h clever_tls13.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
+cmp -s "$OUT/dist/clever_tls13.h" include/clever_tls13.h || fail "include/clever_tls13.h differs from what the sources and this compiler give: run tools/dist.sh"
 if ! $C lock tests/unit > "$OUT/lock.log" 2>&1; then
   grep -qv '^toolchain:' "$OUT/lock.log" && { cat "$OUT/lock.log"; fail "clever.lock differs: review, then clever lock tests/unit --accept"; }
   echo "   note: the compiler differs from the one clever.lock was accepted with"
 fi
-echo "   dist/ regenerates byte for byte; tests/unit/clever.lock is current"
+echo "   include/ regenerates byte for byte; tests/unit/clever.lock is current"
 echo "== all passed"

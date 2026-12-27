@@ -5,8 +5,8 @@ compiler that generates them, written in [Clever](../cleverlang). It compiles to
 a plain C ABI and to a WebAssembly module with no imports.
 
 - **Total on untrusted input.** All 30 exports are `@noabort(strict)`, proven on every build: no
-  trap site, no allocation, no host call. `dist/clever_proto.c` has no `__builtin_trap`,
-  `clv_trap` or `abort`; `dist/clever_proto.wasm` no import and no `unreachable`. No `unsafe`.
+  trap site, no allocation, no host call. `out/dist/clever_proto.c` has no `__builtin_trap`,
+  `clv_trap` or `abort`; `out/dist/clever_proto.wasm` no import and no `unreachable`. No `unsafe`.
 - **Strict.** UTF-8 in strings, 10-byte varints, 5-byte tags and lengths, field numbers and wire
   types, group nesting, and a depth limit of 100 are checked everywhere, also in unknown fields.
 - **Zero copy.** A message decodes into a caller's arena of words; strings and bytes are spans of
@@ -36,7 +36,7 @@ a plain C ABI and to a WebAssembly module with no imports.
 ```sh
 tools/protoc_clever.py my.proto --clv src/schemas.clvr --entry src/api.clvr \
     --entry-base src/api.in --header my_schemas.h --roots MyMessage
-tools/dist.sh        # dist/clever_proto.c, .h, .wasm
+tools/dist.sh        # include/clever_proto.h; out/dist/clever_proto.c, .wasm
 ```
 
 ```c
@@ -74,7 +74,7 @@ fields are dropped, not kept; inputs below 2 GiB.
 | `src/laws.clvr`, `src/tested.clvr` | proven laws; tested ones |
 | `tools/protoc_clever.py` | the schema compiler |
 | `proto/` | telemetry (OpenTelemetry-style), order book, address book, and a message of every type |
-| `dist/` | the drop-in C, headers and wasm |
+| `include/` | the C headers |
 | `tests/` | `run.sh [--full]` is the gate |
 | `bench/` | `run.sh NAME`; raw logs in `results/` |
 

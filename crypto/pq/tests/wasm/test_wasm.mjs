@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// test_wasm.mjs — Verifies BOTH dist/clever_pq.wasm (verified direct emitter)
-// and dist/clever_pq.llvm.wasm (LLVM SIMD128) byte-for-byte against official NIST ACVP vectors.
+// test_wasm.mjs — Verifies BOTH out/dist/clever_pq.wasm (verified direct emitter)
+// and out/dist/clever_pq.llvm.wasm (LLVM SIMD128) byte-for-byte against official NIST ACVP vectors.
 // Run with: node --no-maglev tests/wasm/test_wasm.mjs <wasm_path>
 import fs from "node:fs";
 
-const wasmPath = process.argv[2] || "dist/clever_pq.wasm";
+const wasmPath = process.argv[2] || "out/dist/clever_pq.wasm";
 const bytes = fs.readFileSync(wasmPath);
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const ex = instance.exports;

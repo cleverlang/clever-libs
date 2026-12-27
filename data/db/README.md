@@ -9,7 +9,7 @@ crash recovery, snapshots, range scans. It compiles to C and, in memory, to WebA
 - **The core cannot trap.** All 22 exports of the core (pages, tree, log records, transactions)
   are `@noabort(strict)`, checked on every build: no bounds, overflow, division or shift check
   is left, no allocation, no recursion, no host call. 0 trap sites in
-  `dist/clever_db_core.c`, 0 `unreachable` and 0 imports in `dist/clever_db_core.wasm`.
+  `out/dist/clever_db_core.c`, 0 `unreachable` and 0 imports in `out/dist/clever_db_core.wasm`.
   (The string `__builtin_trap` occurs once in the C file, in the compiler's ABI comment.)
 - **48 laws proven** by the Clever kernel: about functions the engine calls (page layout, slots,
   log framing, sequence numbers, CRC32C), and about models of its arithmetic (key order up to
@@ -67,8 +67,9 @@ db.checkpoint(fs)!!
 db.close(fs)!!
 ```
 
-From C: `dist/clever_db.c` with Clever's `runtime/clever_io.c` (files), or `dist/clever_db_core.c`
-alone (in memory, or with your own device layer). In WebAssembly: `dist/clever_db_core.wasm`, no imports; see
+From C: the core library `python3 tools/ffi/ship.py data/db` builds, with `include/clever_db_core.h`; or, after
+`tools/dist.sh`, `out/dist/clever_db.c` with Clever's `runtime/clever_io.c` (files), or `out/dist/clever_db_core.c`
+alone (in memory, or with your own device layer). In WebAssembly: `out/dist/clever_db_core.wasm`, no imports; see
 `tests/wasm/smoke.mjs`.
 
 Durability levels, formats, what is and is not proven, and the **limits** (keys up to 256 bytes, key plus
@@ -76,6 +77,6 @@ value up to 1,000, one process, one thread, no file lock): [docs/DESIGN.md](docs
 
 ## Build
 
-`tools/dist.sh` regenerates `dist/`, `bench/run.sh NAME` runs the benchmarks. They need a Clever compiler
+`tools/dist.sh` regenerates `include/` and builds the C and Wasm into the ignored `out/dist/`, `bench/run.sh NAME` runs the benchmarks. They need a Clever compiler
 (`CLEVER_BIN`, or `../cleverlang/.lake/build/bin/clever`), clang, Node and `wasm2wat`; the benchmarks also
 Rust and Homebrew's SQLite and LMDB.

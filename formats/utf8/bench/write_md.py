@@ -21,7 +21,7 @@ out. The raw per-round times are in `bench/results/`. To reproduce: `bench/run.s
 
 ## Method
 
-- **Native.** `dist/clever_utf8.c` is compiled with `clang -O3 -mcpu=native` (Apple clang
+- **Native.** `out/dist/clever_utf8.c` is compiled with `clang -O3 -mcpu=native` (Apple clang
   21). simdutf 9.4.0 is built **from its source release with the same clang and flags**,
   and its active kernel is `{impl}`. The Rust crates (simdutf8 0.1.5, base64-simd 0.8.0,
   base64 0.22.1) are built in release mode with fat LTO and `-C target-cpu=native`;
@@ -47,7 +47,7 @@ out. The raw per-round times are in `bench/results/`. To reproduce: `bench/run.s
     with `last_chunk_handling_options::strict`; base64-simd `STANDARD`; base64
     `STANDARD`.
 - **Wasm.** Run under Node {node} with `node --no-maglev`.
-  - The reference column is `dist/clever_utf8.wasm` (`clever wasm --direct`, SIMD128).
+  - The reference column is `out/dist/clever_utf8.wasm` (`clever wasm --direct`, SIMD128).
   - `clever-llvm` is Clever's LLVM route (`clever wasm`, `-msimd128`).
   - The Rust crates are built for `wasm32-unknown-unknown` with `+simd128`.
   - simdutf has no Wasm SIMD kernel and is not in the Wasm tables.

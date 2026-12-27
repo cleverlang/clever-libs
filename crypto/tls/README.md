@@ -3,7 +3,7 @@
 A sans-I/O TLS 1.3 client and server in pure CleverLang 0.5 (0 C implementation files, 0 `unsafe` in `src/`).
 
 You own the socket, clock, randomness and buffers. The engine owns the
-protocol transitions. The C and Wasm distributions in `dist/` and the
+protocol transitions. The C header in `include/`, the C and Wasm that `tools/dist.sh` builds and the
 interop harnesses are separate from the Clever implementation.
 
 ## Generate a ClientHello

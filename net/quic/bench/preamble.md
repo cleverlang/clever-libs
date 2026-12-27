@@ -12,7 +12,7 @@ order rotating. Before anything is timed, all three must produce the same packet
 byte for byte, and read each other's header sections as the same fields; timed loops check their results
 too. Each timed loop runs inside its own language, so a batch pays one foreign call.
 
-- **clever-quic**: `dist/clever_quic.c`, the file that ships. No `unsafe`, no trap, no heap.
+- **clever-quic**: `out/dist/clever_quic.c`, the C that `tools/dist.sh` generates. No `unsafe`, no trap, no heap.
 - **quiche 0.30.1**, on BoringSSL. Its packet, frame, crypto and recovery layers are private, so the
   harness builds a copy whose only change is visibility (`tools/fetch_refs.sh`).
 - **ngtcp2 1.26.0** (internal frame and varint functions, its OpenSSL 3.5 crypto helper) and

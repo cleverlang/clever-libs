@@ -1,13 +1,13 @@
 # clever-auth
 
-Formally verified, memory-safe, zero-allocation, constant-time **CBOR (RFC 8949 Deterministic & CTAP2 Canonical) + COSE (RFC 9052) + JWS/JWT (RFC 7515/7519) + WebAuthn/FIDO2 Assertion Verifier** written in CleverLang, shipping drop-in C99 (`dist/clever_auth.c`, `dist/clever_auth.h`) and WebAssembly (`dist/clever_auth.wasm`, `dist/clever_auth.llvm.wasm`) artifacts.
+Formally verified, memory-safe, zero-allocation, constant-time **CBOR (RFC 8949 Deterministic & CTAP2 Canonical) + COSE (RFC 9052) + JWS/JWT (RFC 7515/7519) + WebAuthn/FIDO2 Assertion Verifier** written in CleverLang, with a C header ([`include/clever_auth.h`](include/clever_auth.h)) over native libraries built straight from LLVM IR (`CLEVER_CACHE=$PWD/crypto/auth/vendor python3 tools/ffi/ship.py crypto/auth`, from the repository root). `tools/dist.sh` builds C99 and WebAssembly into the ignored `out/dist/`.
 
 ## Security & Verification Guarantees
 
 | Property | Verification |
 | :--- | :--- |
-| **Zero Aborts / Traps (C & Wasm)** | **20/20** exports `@noabort(strict)` ([tests/noabort.expect](tests/noabort.expect)); `tools/sites.py` reports **0 trap sites in `src/`** on both C and Wasm (3 unreachable sites in unused vendored `crypto::P256` functions); **0** `__builtin_trap` in `dist/clever_auth.c`; **0** reachable trap checks in both `dist/clever_auth.wasm` and `dist/clever_auth.llvm.wasm` (`tools/wasm_traps.py`). |
-| **Memory & Stack Safety** | **0 `unsafe`**, **0 heap allocations** on hot paths, **0 recursion** (bounded explicit stacks, max depth 32), `CLEVER_TV=strict` translation validation on all `dist/` artifacts. |
+| **Zero Aborts / Traps (C & Wasm)** | **20/20** exports `@noabort(strict)` ([tests/noabort.expect](tests/noabort.expect)); `tools/sites.py` reports **0 trap sites in `src/`** on both C and Wasm (3 unreachable sites in unused vendored `crypto::P256` functions); **0** `__builtin_trap` in `out/dist/clever_auth.c`; **0** reachable trap checks in both `out/dist/clever_auth.wasm` and `out/dist/clever_auth.llvm.wasm` (`tools/wasm_traps.py`). |
+| **Memory & Stack Safety** | **0 `unsafe`**, **0 heap allocations** on hot paths, **0 recursion** (bounded explicit stacks, max depth 32), `CLEVER_TV=strict` translation validation on all `out/dist/` artifacts. |
 | **Constant-Time Secrets** | `Secret<..>` types across HMAC-SHA256 key derivation, SHA-256 compression, and MAC comparison; verified by `clever secrets` with **1 audited `declassify`** ([tests/declassify.expect](tests/declassify.expect): `hmac.clvr ctEqSecret32`). |
 | **Clever Kernel Laws** | **30/30** SAT-certified `proof by bv` / `proof by decide` laws in [src/laws.clvr](src/laws.clvr) (0 `sorry`). |
 | **Standalone Lean 4 Kernel Proofs** | **64** hand-written theorems (+ 22 Lean-generated auxiliaries audited) in [proofs/AuthProofs/](proofs/AuthProofs/) (`leanprover/lean4:v4.34.0`, zero Mathlib, 0 `sorry`/`axiom`/`admit`/`native_decide`, kernel-audited via [Audit.lean](proofs/AuthProofs/Audit.lean)). |
@@ -47,7 +47,7 @@ Formally verified, memory-safe, zero-allocation, constant-time **CBOR (RFC 8949 
 ## Running Verification & Benchmarks
 
 ```bash
-./tests/run.sh        # Full gate: proofs, Lean audit, secrets, 0-trap C/Wasm, RFC vectors, 205k ASan/UBSan fuzz, Wasm --no-maglev, dist/ check
+./tests/run.sh        # Full gate: proofs, Lean audit, secrets, 0-trap C/Wasm, RFC vectors, 205k ASan/UBSan fuzz, Wasm --no-maglev, include/ check
 ./bench/run.sh 11     # 11-round paired native & WebAssembly benchmarks
-./tools/dist.sh       # Regenerate dist/clever_auth.{c,h,wasm,llvm.wasm}
+./tools/dist.sh       # Regenerate include/clever_auth.h and out/dist/clever_auth.{c,wasm,llvm.wasm}
 ```

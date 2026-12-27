@@ -20,7 +20,7 @@
 #  5. differential: limbo and the fuzz cases through OpenSSL 4.1.0, rustls-webpki and Go
 #     crypto/x509 (tests/diff); fails if clever-x509 accepts a path all three reject that
 #     tests/diff/accept-alone.txt does not list
-#  6. dist/ is what tools/dist.sh makes of the sources now
+#  6. include/ is what tools/dist.sh makes of the sources now
 #
 # Needs clang, node, python3, go, cargo (offline), wasm2wat and OpenSSL 4.1.0 (Homebrew
 # openssl@4); the suites in out/suites (tests/suites/fetch.sh). Heavy steps take the host
@@ -110,8 +110,6 @@ for set in limbo fuzz; do
 done
 sed -n '1,7p' out/diff/limbo.report.txt
 
-step "dist/ is current"
-for f in clever_x509.c clever_x509.h clever_x509.wasm clever_x509.llvm.wasm; do
-  cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
-done
+step "include/ is current"
+cmp -s "$OUT/dist/clever_x509.h" include/clever_x509.h || fail "include/clever_x509.h differs from what the sources and this compiler give: run tools/dist.sh"
 echo "== all passed"
