@@ -1,0 +1,123 @@
+package msgpack
+
+// The C and WebAssembly ABI. Every export is @noabort(strict): no trap, no allocation.
+//
+// Results are U64: below 2^63 success, otherwise 2^63 | code << 48 | offset (src/errors.clvr).
+// put_*: the bytes written at `off`; on error nothing is written. size_*: what put_* writes.
+// next, get_*, skip, validate: the position after what was read. `out`, `tok` are written only
+// on success. Signed values in `tok` and `out` slots are their two's complement.
+
+@noabort(strict)
+export fun clever_msgpack_is_error(r: U64): Bool = isError(r)
+@noabort(strict)
+export fun clever_msgpack_error_code(r: U64): U64 = errCode(r)
+@noabort(strict)
+export fun clever_msgpack_error_pos(r: U64): U64 = errPos(r)
+
+// ---- encoding --------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun clever_msgpack_put_nil(out: &mut Bytes, off: U64): U64 = putNil(out, off)
+// v: 0 is false, anything else true. (A Bool parameter would be a trap site in wasm, where the
+// host can pass any i32.)
+@noabort(strict)
+export fun clever_msgpack_put_bool(out: &mut Bytes, off: U64, v: U8): U64 = putBool(out, off, v != 0u8)
+@noabort(strict)
+export fun clever_msgpack_put_uint(out: &mut Bytes, off: U64, v: U64): U64 = putUint(out, off, v)
+@noabort(strict)
+export fun clever_msgpack_put_int(out: &mut Bytes, off: U64, v: I64): U64 = putInt(out, off, v.truncU64())
+@noabort(strict)
+export fun clever_msgpack_put_f32(out: &mut Bytes, off: U64, bits: U32): U64 = putF32(out, off, bits.toU64())
+@noabort(strict)
+export fun clever_msgpack_put_f64(out: &mut Bytes, off: U64, bits: U64): U64 = putF64(out, off, bits)
+@noabort(strict)
+export fun clever_msgpack_put_str(out: &mut Bytes, off: U64, s: &Bytes): U64 = putStr(out, off, s)
+@noabort(strict)
+export fun clever_msgpack_put_bin(out: &mut Bytes, off: U64, payload: &Bytes): U64 = putBin(out, off, payload)
+@noabort(strict)
+export fun clever_msgpack_put_str_header(out: &mut Bytes, off: U64, len: U64): U64 = putStrHeader(out, off, len)
+@noabort(strict)
+export fun clever_msgpack_put_bin_header(out: &mut Bytes, off: U64, len: U64): U64 = putBinHeader(out, off, len)
+@noabort(strict)
+export fun clever_msgpack_put_array(out: &mut Bytes, off: U64, count: U64): U64 = putArray(out, off, count)
+@noabort(strict)
+export fun clever_msgpack_put_map(out: &mut Bytes, off: U64, entries: U64): U64 = putMap(out, off, entries)
+// `ty` is only ever used as its low byte. Keep it so: `clever header` declares int8_t where the C
+// of `clever c` 0.4.2 takes uint8_t, and may rely on a zero-extended argument it does not get.
+@noabort(strict)
+export fun clever_msgpack_put_ext(out: &mut Bytes, off: U64, ty: I8, payload: &Bytes): U64 =
+  putExt(out, off, ty.truncU8().toU64(), payload)
+@noabort(strict)
+export fun clever_msgpack_put_timestamp(out: &mut Bytes, off: U64, sec: I64, nsec: U32): U64 =
+  putTimestamp(out, off, sec.truncU64(), nsec.toU64())
+
+// ---- sizes -----------------------------------------------------------------------------------
+
+@noabort(strict)
+export fun clever_msgpack_size_nil(): U64 = 1u64
+@noabort(strict)
+export fun clever_msgpack_size_bool(): U64 = 1u64
+@noabort(strict)
+export fun clever_msgpack_size_uint(v: U64): U64 = sizeOf(uintExtra(v), 0u64)
+@noabort(strict)
+export fun clever_msgpack_size_int(v: I64): U64 = sizeOf(intExtra(v.truncU64()), 0u64)
+@noabort(strict)
+export fun clever_msgpack_size_f32(): U64 = 5u64
+@noabort(strict)
+export fun clever_msgpack_size_f64(): U64 = 9u64
+@noabort(strict)
+export fun clever_msgpack_size_str(len: U64): U64 = blobSize(len, strExtra(len))
+@noabort(strict)
+export fun clever_msgpack_size_bin(len: U64): U64 = blobSize(len, binExtra(len))
+@noabort(strict)
+export fun clever_msgpack_size_str_header(len: U64): U64 = headSize(len, strExtra(len))
+@noabort(strict)
+export fun clever_msgpack_size_bin_header(len: U64): U64 = headSize(len, binExtra(len))
+@noabort(strict)
+export fun clever_msgpack_size_array(count: U64): U64 = headSize(count, seqExtra(count))
+@noabort(strict)
+export fun clever_msgpack_size_map(entries: U64): U64 = headSize(entries, seqExtra(entries))
+@noabort(strict)
+export fun clever_msgpack_size_ext(len: U64): U64 = extSize(len)
+@noabort(strict)
+export fun clever_msgpack_size_timestamp(sec: I64, nsec: U32): U64 = timestampSize(sec.truncU64(), nsec.toU64())
+
+// ---- decoding --------------------------------------------------------------------------------
+
+// tok: kind, value (number bits, bool, payload length, or count), payload offset, ext type.
+@noabort(strict)
+export fun clever_msgpack_next(src: &Bytes, pos: U64, tok: &mut Slice<U64>): U64 = next(src, pos, tok)
+@noabort(strict)
+export fun clever_msgpack_get_nil(src: &Bytes, pos: U64): U64 = getNil(src, pos)
+@noabort(strict)
+export fun clever_msgpack_get_bool(src: &Bytes, pos: U64, out: &mut Slice<U64>): U64 = getWord(src, pos, K_BOOL, out)
+@noabort(strict)
+export fun clever_msgpack_get_uint(src: &Bytes, pos: U64, out: &mut Slice<U64>): U64 = getInteger(src, pos, false, out)
+@noabort(strict)
+export fun clever_msgpack_get_int(src: &Bytes, pos: U64, out: &mut Slice<U64>): U64 = getInteger(src, pos, true, out)
+@noabort(strict)
+export fun clever_msgpack_get_f32(src: &Bytes, pos: U64, out: &mut Slice<U64>): U64 = getWord(src, pos, K_F32, out)
+@noabort(strict)
+export fun clever_msgpack_get_f64(src: &Bytes, pos: U64, out: &mut Slice<U64>): U64 = getWord(src, pos, K_F64, out)
+// out: payload offset, length
+@noabort(strict)
+export fun clever_msgpack_get_str(src: &Bytes, pos: U64, out: &mut Slice<U64>): U64 = getSpan(src, pos, K_STR, out)
+@noabort(strict)
+export fun clever_msgpack_get_bin(src: &Bytes, pos: U64, out: &mut Slice<U64>): U64 = getSpan(src, pos, K_BIN, out)
+@noabort(strict)
+export fun clever_msgpack_get_array(src: &Bytes, pos: U64, out: &mut Slice<U64>): U64 = getWord(src, pos, K_ARRAY, out)
+@noabort(strict)
+export fun clever_msgpack_get_map(src: &Bytes, pos: U64, out: &mut Slice<U64>): U64 = getWord(src, pos, K_MAP, out)
+// out: type, payload offset, length
+@noabort(strict)
+export fun clever_msgpack_get_ext(src: &Bytes, pos: U64, out: &mut Slice<U64>): U64 = getExt(src, pos, out)
+// out: seconds, nanoseconds
+@noabort(strict)
+export fun clever_msgpack_get_timestamp(src: &Bytes, pos: U64, out: &mut Slice<U64>): U64 = getTimestamp(src, pos, out)
+
+@noabort(strict)
+export fun clever_msgpack_skip(src: &Bytes, pos: U64, max_depth: U64): U64 = skip(src, pos, max_depth)
+// flags: 1 reject bytes after the value, 2 do not check UTF-8
+@noabort(strict)
+export fun clever_msgpack_validate(src: &Bytes, pos: U64, max_depth: U64, max_count: U64, flags: U64): U64 =
+  validate(src, pos, max_depth, max_count, flags)

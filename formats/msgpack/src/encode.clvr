@@ -1,0 +1,170 @@
+package msgpack
+
+// Encoding into the caller's buffer. Every put is atomic: all checks come before the first
+// write, and only out[off .. off + n) is written, n being the result.
+
+// v as n big-endian bytes at p, n being 0, 1, 2, 4 or 8. False (nothing written) otherwise.
+fun putBe(out: &mut Bytes, p: U64, v: U64, n: U64): Bool {
+  if (p > out.len || n > out.len - p) { return false }
+  val r = out.len - p
+  if (n == 0u64) { true }
+  else if (n == 1u64 && r >= 1u64) {
+    out[p] = beByte(v, 1u64, 0u64)
+    true
+  }
+  else if (n == 2u64 && r >= 2u64) {
+    out[p] = beByte(v, 2u64, 0u64)
+    out[p + 1u64] = beByte(v, 2u64, 1u64)
+    true
+  }
+  else if (n == 4u64 && r >= 4u64) {
+    out[p] = beByte(v, 4u64, 0u64)
+    out[p + 1u64] = beByte(v, 4u64, 1u64)
+    out[p + 2u64] = beByte(v, 4u64, 2u64)
+    out[p + 3u64] = beByte(v, 4u64, 3u64)
+    true
+  }
+  else if (n == 8u64 && r >= 8u64) {
+    out[p] = beByte(v, 8u64, 0u64)
+    out[p + 1u64] = beByte(v, 8u64, 1u64)
+    out[p + 2u64] = beByte(v, 8u64, 2u64)
+    out[p + 3u64] = beByte(v, 8u64, 3u64)
+    out[p + 4u64] = beByte(v, 8u64, 4u64)
+    out[p + 5u64] = beByte(v, 8u64, 5u64)
+    out[p + 6u64] = beByte(v, 8u64, 6u64)
+    out[p + 7u64] = beByte(v, 8u64, 7u64)
+    true
+  }
+  else { false }
+}
+
+// The marker, then `extra` big-endian bytes of `field`.
+fun putHead(out: &mut Bytes, p: U64, marker: U64, field: U64, extra: U64): Bool {
+  if (p >= out.len || extra >= out.len - p) { return false }
+  out[p] = marker.truncU8()
+  putBe(out, p +% 1u64, field, extra)
+}
+
+// Is there room for n bytes at off?
+inline fun room(out: &Bytes, off: U64, n: U64): Bool = off <= out.len && n <= out.len - off
+
+// marker, field, nothing after it
+fun putScalar(out: &mut Bytes, off: U64, marker: U64, field: U64, extra: U64): U64 {
+  if (out.len > MAX_LEN) { return err(E_TOO_LARGE, off) }
+  val n = sizeOf(extra, 0u64)
+  if (!room(out, off, n)) { return err(E_OUTPUT, off) }
+  if (!putHead(out, off, marker, field, extra)) { return err(E_OUTPUT, off) }
+  n
+}
+
+fun putNil(out: &mut Bytes, off: U64): U64 = putScalar(out, off, 0xC0u64, 0u64, 0u64)
+fun putBool(out: &mut Bytes, off: U64, v: Bool): U64 =
+  putScalar(out, off, if (v) { 0xC3u64 } else { 0xC2u64 }, 0u64, 0u64)
+fun putUint(out: &mut Bytes, off: U64, v: U64): U64 = putScalar(out, off, uintMarker(v), v, uintExtra(v))
+fun putInt(out: &mut Bytes, off: U64, bits: U64): U64 = putScalar(out, off, intMarker(bits), bits, intExtra(bits))
+fun putF32(out: &mut Bytes, off: U64, bits: U64): U64 = putScalar(out, off, 0xCAu64, bits, 4u64)
+fun putF64(out: &mut Bytes, off: U64, bits: U64): U64 = putScalar(out, off, 0xCBu64, bits, 8u64)
+
+// A str or bin header alone, for a caller that streams the payload.
+fun putStrHeader(out: &mut Bytes, off: U64, n: U64): U64 {
+  if (out.len > MAX_LEN) { return err(E_TOO_LARGE, off) }
+  if (n > MAX_U32) { return err(E_LENGTH, off) }
+  putScalar(out, off, strMarker(n), n, strExtra(n))
+}
+fun putBinHeader(out: &mut Bytes, off: U64, n: U64): U64 {
+  if (out.len > MAX_LEN) { return err(E_TOO_LARGE, off) }
+  if (n > MAX_U32) { return err(E_LENGTH, off) }
+  putScalar(out, off, binMarker(n), n, binExtra(n))
+}
+fun putArray(out: &mut Bytes, off: U64, n: U64): U64 {
+  if (out.len > MAX_LEN) { return err(E_TOO_LARGE, off) }
+  if (n > MAX_U32) { return err(E_LENGTH, off) }
+  putScalar(out, off, arrayMarker(n), n, seqExtra(n))
+}
+fun putMap(out: &mut Bytes, off: U64, n: U64): U64 {
+  if (out.len > MAX_LEN) { return err(E_TOO_LARGE, off) }
+  if (n > MAX_U32) { return err(E_LENGTH, off) }
+  putScalar(out, off, mapMarker(n), n, seqExtra(n))
+}
+
+// Copies all of `payload` to out[at ..]; the caller has checked the room.
+fun putPayload(out: &mut Bytes, at: U64, payload: &Bytes): Bool {
+  val n = payload.len
+  if (at > out.len || n > out.len - at) { return false }
+  out.sub(at, n).copyFrom(payload)
+  true
+}
+
+// header, then the payload
+fun putBlob(out: &mut Bytes, off: U64, marker: U64, extra: U64, payload: &Bytes): U64 {
+  val n = payload.len
+  if (out.len > MAX_LEN || n > MAX_LEN) { return err(E_TOO_LARGE, off) }
+  val h = sizeOf(extra, 0u64)
+  val total = sizeOf(extra, n)
+  if (!room(out, off, total)) { return err(E_OUTPUT, off) }
+  if (!putHead(out, off, marker, n, extra)) { return err(E_OUTPUT, off) }
+  if (!putPayload(out, off +% h, payload)) { return err(E_OUTPUT, off) }
+  total
+}
+
+fun putStr(out: &mut Bytes, off: U64, s: &Bytes): U64 {
+  val n = s.len
+  if (out.len > MAX_LEN || n > MAX_LEN) { return err(E_TOO_LARGE, off) }
+  if (!utf8Ok(s, 0u64, n)) { return err(E_UTF8, off) }
+  putBlob(out, off, strMarker(n), strExtra(n), s)
+}
+fun putBin(out: &mut Bytes, off: U64, payload: &Bytes): U64 =
+  putBlob(out, off, binMarker(payload.len), binExtra(payload.len), payload)
+
+// `ty`: the extension type, its byte in the low 8 bits. Header: marker, length field, type.
+fun putExt(out: &mut Bytes, off: U64, ty: U64, payload: &Bytes): U64 {
+  val n = payload.len
+  if (out.len > MAX_LEN || n > MAX_LEN) { return err(E_TOO_LARGE, off) }
+  val extra = extExtra(n)
+  val total = sizeOf(extra, n) +% 1u64
+  if (!room(out, off, total)) { return err(E_OUTPUT, off) }
+  if (!putHead(out, off, extMarker(n), n, extra)) { return err(E_OUTPUT, off) }
+  val t = off +% 1u64 +% extra
+  if (t >= out.len) { return err(E_OUTPUT, off) }
+  out[t] = ty.truncU8()
+  if (!putPayload(out, t +% 1u64, payload)) { return err(E_OUTPUT, off) }
+  total
+}
+
+// bytes of a timestamp: marker (and, for 12, the length), type, payload
+inline fun tsSize(len: U64): U64 = if (len == 12u64) { 15u64 } else { len +% 2u64 }
+
+fun putTimestamp(out: &mut Bytes, off: U64, sec: U64, nsec: U64): U64 {
+  if (out.len > MAX_LEN) { return err(E_TOO_LARGE, off) }
+  if (nsec > MAX_NANOS) { return err(E_TIMESTAMP, off) }
+  val len = tsLen(sec, nsec)
+  val total = tsSize(len)
+  if (!room(out, off, total)) { return err(E_OUTPUT, off) }
+  if (len == 4u64) {
+    // d6 ff, seconds
+    if (!putHead(out, off, 0xD6u64, 0xFFu64, 1u64)) { return err(E_OUTPUT, off) }
+    if (!putBe(out, off +% 2u64, sec, 4u64)) { return err(E_OUTPUT, off) }
+  } else if (len == 8u64) {
+    // d7 ff, nanoseconds and seconds in one word
+    if (!putHead(out, off, 0xD7u64, 0xFFu64, 1u64)) { return err(E_OUTPUT, off) }
+    if (!putBe(out, off +% 2u64, ts64Pack(sec, nsec), 8u64)) { return err(E_OUTPUT, off) }
+  } else {
+    // c7 0c ff, nanoseconds, seconds
+    if (!putHead(out, off, 0xC7u64, 12u64, 1u64)) { return err(E_OUTPUT, off) }
+    if (!putHead(out, off +% 2u64, 0xFFu64, nsec, 4u64)) { return err(E_OUTPUT, off) }
+    if (!putBe(out, off +% 7u64, sec, 8u64)) { return err(E_OUTPUT, off) }
+  }
+  total
+}
+
+// ---- sizes -------------------------------------------------------------------------------------
+// The result of the matching put, or its LENGTH, TOO_LARGE or TIMESTAMP error (offset 0).
+
+inline fun headSize(n: U64, extra: U64): U64 = if (n > MAX_U32) { err(E_LENGTH, 0u64) } else { sizeOf(extra, 0u64) }
+inline fun blobSize(n: U64, extra: U64): U64 =
+  if (n > MAX_U32) { err(E_LENGTH, 0u64) } else if (n > MAX_LEN) { err(E_TOO_LARGE, 0u64) } else { sizeOf(extra, n) }
+inline fun extSize(n: U64): U64 =
+  if (n > MAX_U32) { err(E_LENGTH, 0u64) } else if (n > MAX_LEN) { err(E_TOO_LARGE, 0u64) }
+  else { sizeOf(extExtra(n), n) +% 1u64 }
+inline fun timestampSize(sec: U64, nsec: U64): U64 =
+  if (nsec > MAX_NANOS) { err(E_TIMESTAMP, 0u64) } else { tsSize(tsLen(sec, nsec)) }

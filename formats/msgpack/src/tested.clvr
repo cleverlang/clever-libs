@@ -1,0 +1,211 @@
+package msgpack
+
+// Buffer-level behaviour, run by `clever test` on random inputs: tested, not proven. The
+// Python harness (tests/) covers long payloads and the C boundary.
+
+// a word of a xorshift sequence, and the i-th byte of an alphabet rich in containers
+fun mix(x: U64): U64 {
+  var y = x ^ 0x9E37_79B9_7F4A_7C15u64
+  y = y ^ (y << 13)
+  y = y ^ (y >> 7)
+  y ^ (y << 17)
+}
+fun pick(r: U64): U8 {
+  val k = r & 15u64
+  val b = ((r >> 8) & 0xFFu64).truncU8()
+  if (k < 4u64) { 0x90u8 | (b & 3u8) }
+  else if (k < 6u64) { 0x80u8 | (b & 1u8) }
+  else if (k < 9u64) { b & 0x7Fu8 }
+  else if (k == 9u64) { 0xA0u8 | (b & 3u8) }
+  else if (k == 10u64) { 0xC0u8 | (b & 31u8) }
+  else if (k < 14u64) { 0u8 }
+  else { b }
+}
+
+fun sameOutside(buf: &Bytes, fill: U8, from: U64, n: U64): Bool {
+  var ok = true
+  for (i in 0u64 until buf.len) {
+    if ((i < from || i >= from +% n) && buf[i] != fill) { ok = false }
+  }
+  ok
+}
+
+// put at `off`, decode, compare: the result, the token and the untouched bytes
+fun intBack(v: U64, signed: Bool, off: U64): Bool {
+  var buf = [0xAAu8; 32]
+  val n = if (signed) { putInt(buf, off, v) } else { putUint(buf, off, v) }
+  if (isError(n)) { return false }
+  val want = if (signed) { sizeOf(intExtra(v), 0u64) } else { sizeOf(uintExtra(v), 0u64) }
+  val (r, kind, value, p, ty) = item(buf, off)
+  val k = if (signed && v >= ERR_BIT) { K_INT } else { K_UINT }
+  n == want && r == off +% n && kind == k && value == v && sameOutside(buf, 0xAAu8, off, n)
+}
+law t_uint_roundtrip(x: U64, s: U64, o: U64): intBack(x >> (s & 63u64), false, o & 15u64)
+law t_int_roundtrip(x: U64, s: U64, o: U64):
+  intBack(x >> (s & 63u64), true, o & 15u64) && intBack(0u64 -% (x >> (s & 63u64)), true, o & 15u64)
+
+fun floatBack(bits: U64, o: U64): Bool {
+  var buf = [0x55u8; 32]
+  val a = putF64(buf, o, bits)
+  val (r, kind, value, p, ty) = item(buf, o)
+  val first = a == 9u64 && r == o +% 9u64 && kind == K_F64 && value == bits && sameOutside(buf, 0x55u8, o, 9u64)
+  val low = bits & MAX_U32
+  var two = [0x55u8; 32]
+  val b = putF32(two, o, low)
+  val (r2, kind2, value2, p2, ty2) = item(two, o)
+  first && b == 5u64 && r2 == o +% 5u64 && kind2 == K_F32 && value2 == low && sameOutside(two, 0x55u8, o, 5u64)
+}
+law t_float_bits(bits: U64, o: U64): floatBack(bits, o & 15u64)
+
+// str, bin and ext: the payload comes back where the token says
+fun blobOne(body: &Bytes, seed: U64, o: U64): Bool {
+  val len = body.len
+  var ok = true
+  for (which in 0u64 until 3u64) {
+    var buf = [0xAAu8; 320]
+    val n = if (which == 0u64) { putStr(buf, o, body) }
+      else if (which == 1u64) { putBin(buf, o, body) }
+      else { putExt(buf, o, seed & 0xFFu64, body) }
+    if (isError(n)) { return false }
+    val (r, kind, value, p, ty) = item(buf, o)
+    val want = if (which == 0u64) { K_STR } else if (which == 1u64) { K_BIN } else { K_EXT }
+    if (r != o +% n || kind != want || value != len || !sameOutside(buf, 0xAAu8, o, n)) { ok = false }
+    if (which == 2u64 && ty != signExtend(seed & 0xFFu64, 1u64)) { ok = false }
+    if (p > 320u64 || len > 320u64 - p) { return false }
+    for (i in 0u64 until len) { if (buf[p +% i] != body[i]) { ok = false } }
+  }
+  ok
+}
+fun blobBack(seed: U64, len: U64, o: U64): Bool {
+  var text = [0u8; 300]
+  for (i in 0u64 until 300u64) { text[i] = (mix(seed +% i) & 0x7Fu64).truncU8() }
+  blobOne(text.sub(0u64, len), seed, o)
+}
+law t_payload(seed: U64, len: U64, o: U64): blobBack(seed, len % 301u64, o & 7u64)
+
+fun countBack(n: U64, o: U64): Bool {
+  var a = [0xAAu8; 32]
+  var m = [0xAAu8; 32]
+  val x = putArray(a, o, n)
+  val y = putMap(m, o, n)
+  val (r, kind, value, p, ty) = item(a, o)
+  val (r2, kind2, value2, p2, ty2) = item(m, o)
+  x == headSize(n, seqExtra(n)) && y == x && r == o +% x && r2 == o +% y
+  && kind == K_ARRAY && value == n && kind2 == K_MAP && value2 == n
+  && sameOutside(a, 0xAAu8, o, x) && sameOutside(m, 0xAAu8, o, y)
+}
+law t_counts(n: U64, s: U64, o: U64): countBack((n >> (32u64 + (s & 31u64))), o & 15u64)
+
+fun tsBack(sec: U64, nsec: U64, o: U64): Bool {
+  var buf = [0xAAu8; 40]
+  var got = [0u64; 2]
+  val n = putTimestamp(buf, o, sec, nsec)
+  if (isError(n)) { return false }
+  val r = getTimestamp(buf, o, got)
+  n == timestampSize(sec, nsec) && r == o +% n && got[0u64] == sec && got[1u64] == nsec
+  && sameOutside(buf, 0xAAu8, o, n)
+}
+law t_timestamp(x: U64, s: U64, nsec: U64, o: U64):
+  tsBack(x >> (s & 63u64), nsec % 1_000_000_000u64, o & 15u64)
+  && tsBack(0u64 -% (x >> (s & 63u64)), nsec % 1_000_000_000u64, o & 15u64)
+  && tsBack(x >> (s & 63u64), 0u64, o & 15u64)
+
+// a put that does not fit writes nothing
+fun atomic(v: U64, cap: U64): Bool {
+  var buf = [0xAAu8; 16]
+  val need = sizeOf(uintExtra(v), 0u64)
+  val n = putUint(buf.sub(0u64, cap), 0u64, v)
+  if (need <= cap) { n == need && sameOutside(buf, 0xAAu8, 0u64, need) }
+  else { n == err(E_OUTPUT, 0u64) && sameOutside(buf, 0xAAu8, 0u64, 0u64) }
+}
+law t_atomic(x: U64, s: U64, cap: U64): atomic(x >> (s & 63u64), cap % 11u64)
+
+// skip against a traversal by `next` that only counts the values still due
+fun byNext(src: &Bytes): U64 {
+  var tok = [0u64; 4]
+  var due = 1u64
+  var p = 0u64
+  for (i in 0u64 until 65u64) {
+    if (due != 0u64) {
+      val r = next(src, p, tok)
+      if (isError(r)) { return r }
+      p = r
+      due = due -% 1u64
+      if (tok[0u64] == K_ARRAY) { due = due +% tok[1u64] }
+      if (tok[0u64] == K_MAP) { due = due +% 2u64 *% tok[1u64] }
+    }
+  }
+  if (due == 0u64) { p } else { err(E_TRUNCATED, p) }
+}
+fun agrees(src: &Bytes): Bool {
+  val a = skip(src, 0u64, 128u64)
+  val b = byNext(src)
+  if (isError(a) || isError(b)) {
+    // the same code at the same place; skip alone knows that a count can exceed the input limit
+    return isError(a) && isError(b) && (a == b || errCode(a) == E_TOO_LARGE)
+  }
+  if (a != b || a > src.len) { return false }
+  // every proper prefix of a value is truncated
+  var ok = true
+  for (k in 0u64 until a) {
+    if (errCode(skip(src.sub(0u64, k), 0u64, 128u64)) != E_TRUNCATED) { ok = false }
+  }
+  ok
+}
+fun skipAgrees(seed: U64, len: U64): Bool {
+  var buf = [0u8; 64]
+  for (i in 0u64 until 64u64) { buf[i] = pick(mix(mix(seed +% i))) }
+  agrees(buf.sub(0u64, len))
+}
+law t_skip_next(seed: U64, len: U64): skipAgrees(seed, len % 65u64)
+
+// utf8Ok against RFC 3629's table, a byte at a time
+fun utf8Ref(b: &Bytes, n: U64): Bool {
+  var need = 0u64
+  var lo = 0x80u8
+  var hi = 0xBFu8
+  var ok = true
+  for (i in 0u64 until n) {
+    val c = b[i]
+    if (need != 0u64) {
+      if (c < lo || c > hi) { ok = false }
+      need = need -% 1u64
+      lo = 0x80u8
+      hi = 0xBFu8
+    }
+    else if (c < 0x80u8) { need = 0u64 }
+    else if (c >= 0xC2u8 && c <= 0xDFu8) { need = 1u64 }
+    else if (c >= 0xE0u8 && c <= 0xEFu8) {
+      need = 2u64
+      if (c == 0xE0u8) { lo = 0xA0u8 }
+      if (c == 0xEDu8) { hi = 0x9Fu8 }
+    }
+    else if (c >= 0xF0u8 && c <= 0xF4u8) {
+      need = 3u64
+      if (c == 0xF0u8) { lo = 0x90u8 }
+      if (c == 0xF4u8) { hi = 0x8Fu8 }
+    }
+    else { ok = false }
+  }
+  ok && need == 0u64
+}
+// mostly ASCII, with the leads and continuations the rules turn on
+fun utf8Byte(r: U64): U8 {
+  val k = r & 15u64
+  val b = ((r >> 8) & 0xFFu64).truncU8()
+  if (k < 6u64) { b & 0x7Fu8 }
+  else if (k < 11u64) { 0x80u8 | (b & 0x3Fu8) }
+  else if (k == 11u64) { 0xC0u8 | (b & 0x1Fu8) }
+  else if (k == 12u64) { 0xE0u8 | (b & 0x0Fu8) }
+  else if (k == 13u64) { 0xF0u8 | (b & 0x07u8) }
+  else { b }
+}
+fun utf8Agrees(seed: U64, len: U64, density: U64): Bool {
+  var buf = [0u8; 48]
+  for (i in 0u64 until 48u64) {
+    val r = mix(mix(seed +% i))
+    buf[i] = if (((r >> 40) & 15u64) < density) { utf8Byte(r) } else { 0x61u8 }
+  }
+  utf8Ok(buf, 0u64, len) == utf8Ref(buf, len)
+}
+law t_utf8(seed: U64, len: U64, density: U64): utf8Agrees(seed, len % 49u64, density % 16u64)

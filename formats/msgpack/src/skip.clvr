@@ -1,0 +1,98 @@
+package msgpack
+
+// One traversal for skip and validate: an explicit stack of the values still to read in each
+// open container, so neither recursion nor allocation.
+
+const STACK: U64 = 128u64
+const F_NO_TRAILING: U64 = 1u64
+const F_NO_UTF8: U64 = 2u64
+
+// The item at p, inside `d` open containers with `due` values still to read (this one
+// included), is cut short. TRUNCATED unless no continuation can make the whole value valid.
+fun cutShort(src: &Bytes, p: U64, d: U64, maxDepth: U64, maxCount: U64, due: U64): U64 {
+  if (p >= src.len) { return err(E_TRUNCATED, p) }
+  val m = src[p].toU64()
+  val field = fieldMin(src, p, lenBytes(m))
+  val kind = markerKind(m)
+  var body = payloadLen(m, field)
+  if (kind == K_ARRAY || kind == K_MAP) {
+    if (d >= maxDepth || d >= STACK) { return err(E_DEPTH, p) }
+    val n = countOf(m, field)
+    if (n > maxCount) { return err(E_COUNT, p) }
+    body = if (kind == K_MAP) { (n & MAX_U32) << 1 } else { n }
+  }
+  // the shortest completion ends here: every value still due takes a byte at least
+  if (p +% headLen(m) +% body +% (due -% 1u64) > MAX_LEN) { return err(E_TOO_LARGE, p) }
+  err(E_TRUNCATED, p)
+}
+
+// The position after the value at `start`, or an error. `maxDepth` containers may be open at
+// once (0: scalars only); a container may hold at most `maxCount` elements (map: entries).
+//
+// Errors are found in input order, so MARKER, UTF8 and the rest are at their real offset, and
+// running out of input is TRUNCATED where the next item was due. DEPTH, then COUNT, are reported
+// as soon as enough of a container header is there, before TOO_LARGE and TRUNCATED. TOO_LARGE:
+// the bytes read so far plus one byte for every value still due, in all open containers, pass
+// 2^31-1. Two cases are TRUNCATED although no continuation helps: a cut-short str whose bytes
+// present are already not UTF-8, and a cut-short timestamp that is already malformed.
+fun walk(src: &Bytes, start: U64, maxDepth: U64, maxCount: U64, utf8: Bool, timestamps: Bool): U64 {
+  val end = src.len
+  if (end > MAX_LEN) { return err(E_TOO_LARGE, start) }
+  if (maxDepth > STACK) { return err(E_CONFIG, start) }
+  var rem = [0u64; 128]
+  var d = 0u64
+  var left = 1u64
+  var due = 1u64   // values still to read in all open containers
+  var p = start
+  while (p < end) decreases (end - p) {
+    val (np, kind, value, off, ty) = item(src, p)
+    if (isError(np)) {
+      if (errCode(np) != E_TRUNCATED) { return np }
+      return cutShort(src, p, d, maxDepth, maxCount, due)
+    }
+    if (np <= p || np > end) { return err(E_TRUNCATED, p) }
+    if (utf8 && kind == K_STR && !utf8Ok(src, off, value)) { return err(E_UTF8, p) }
+    if (timestamps && kind == K_EXT && ty == TS_TYPE) {
+      val (ok, sec, nsec) = tsRead(src, off, value)
+      if (!ok) { return err(E_TIMESTAMP, p) }
+    }
+    left = left -% 1u64
+    due = due -% 1u64
+    var inner = 0u64
+    if (kind == K_ARRAY || kind == K_MAP) {
+      if (d >= maxDepth || d >= STACK) { return err(E_DEPTH, p) }
+      if (value > maxCount) { return err(E_COUNT, p) }
+      // a count is below 2^32, so twice it does not wrap
+      inner = if (kind == K_MAP) { (value & MAX_U32) << 1 } else { value }
+    }
+    // np <= 2^31-1, due < 2^31 and inner < 2^33: no wrap
+    due = due +% inner
+    if (np +% due > MAX_LEN) { return err(E_TOO_LARGE, p) }
+    p = np
+    if (inner != 0u64) {
+      rem[d & 127u64] = left
+      d = d +% 1u64
+      left = inner
+    } else {
+      while (left == 0u64 && d > 0u64) decreases (d) {
+        d = d - 1u64
+        left = rem[d & 127u64]
+      }
+    }
+    if (left == 0u64 && d == 0u64) { return p }
+  }
+  if (p >= MAX_LEN) { return err(E_TOO_LARGE, p) }
+  err(E_TRUNCATED, p)
+}
+
+fun skip(src: &Bytes, pos: U64, maxDepth: U64): U64 =
+  walk(src, pos, maxDepth, 0xFFFF_FFFF_FFFF_FFFFu64, false, false)
+
+fun validate(src: &Bytes, pos: U64, maxDepth: U64, maxCount: U64, flags: U64): U64 {
+  if (src.len > MAX_LEN) { return err(E_TOO_LARGE, pos) }
+  if (flags > (F_NO_TRAILING | F_NO_UTF8)) { return err(E_CONFIG, pos) }
+  val r = walk(src, pos, maxDepth, maxCount, (flags & F_NO_UTF8) == 0u64, true)
+  if (isError(r)) { return r }
+  if ((flags & F_NO_TRAILING) != 0u64 && r != src.len) { return err(E_TRAILING, r) }
+  r
+}

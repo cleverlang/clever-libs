@@ -1,0 +1,339 @@
+package msgpack
+
+// Laws proven by the Clever kernel (`clever prove src/laws.clvr`: `proof by bv` bit-blasts the
+// claim, a SAT solver refutes its negation and the kernel checks the certificate). Each states
+// what a function the codec calls computes. They are about words: what the buffer code does
+// with its buffers is compiler-checked (no trap, no out of bounds) or tested, not proven here.
+
+// ---- 1. big-endian split and join are inverses -------------------------------------------------
+
+law be1_split_join(v: U64): beByte(v, 1u64, 0u64).toU64() == (v & 0xFFu64)
+  proof by bv
+law be2_split_join(v: U64): join2(beByte(v, 2u64, 0u64), beByte(v, 2u64, 1u64)) == (v & 0xFFFFu64)
+  proof by bv
+law be4_split_join(v: U64):
+  join4(beByte(v, 4u64, 0u64), beByte(v, 4u64, 1u64), beByte(v, 4u64, 2u64), beByte(v, 4u64, 3u64)) == (v & 0xFFFF_FFFFu64)
+  proof by bv
+law be8_split_join(v: U64):
+  join8(beByte(v, 8u64, 0u64), beByte(v, 8u64, 1u64), beByte(v, 8u64, 2u64), beByte(v, 8u64, 3u64),
+        beByte(v, 8u64, 4u64), beByte(v, 8u64, 5u64), beByte(v, 8u64, 6u64), beByte(v, 8u64, 7u64)) == v
+  proof by bv
+law be2_join_split(a: U8, b: U8):
+  beByte(join2(a, b), 2u64, 0u64) == a && beByte(join2(a, b), 2u64, 1u64) == b
+  proof by bv
+law be4_join_split(a: U8, b: U8, c: U8, d: U8):
+  beByte(join4(a, b, c, d), 4u64, 0u64) == a && beByte(join4(a, b, c, d), 4u64, 1u64) == b
+  && beByte(join4(a, b, c, d), 4u64, 2u64) == c && beByte(join4(a, b, c, d), 4u64, 3u64) == d
+  proof by bv
+law be8_join_split(a: U8, b: U8, c: U8, d: U8, e: U8, f: U8, g: U8, h: U8):
+  beByte(join8(a, b, c, d, e, f, g, h), 8u64, 0u64) == a && beByte(join8(a, b, c, d, e, f, g, h), 8u64, 1u64) == b
+  && beByte(join8(a, b, c, d, e, f, g, h), 8u64, 2u64) == c && beByte(join8(a, b, c, d, e, f, g, h), 8u64, 3u64) == d
+  && beByte(join8(a, b, c, d, e, f, g, h), 8u64, 4u64) == e && beByte(join8(a, b, c, d, e, f, g, h), 8u64, 5u64) == f
+  && beByte(join8(a, b, c, d, e, f, g, h), 8u64, 6u64) == g && beByte(join8(a, b, c, d, e, f, g, h), 8u64, 7u64) == h
+  proof by bv
+
+// ---- 2. the smallest form is chosen ------------------------------------------------------------
+
+law uint_form(v: U64):
+  (uintExtra(v) == 0u64) == (v < 128u64)
+  && (uintExtra(v) == 1u64) == (v >= 128u64 && v < 256u64)
+  && (uintExtra(v) == 2u64) == (v >= 256u64 && v < 65536u64)
+  && (uintExtra(v) == 4u64) == (v >= 65536u64 && v < 0x1_0000_0000u64)
+  && (uintExtra(v) == 8u64) == (v >= 0x1_0000_0000u64)
+  proof by bv
+law uint_marker_form(v: U64):
+  uintMarker(v) == (if (uintExtra(v) == 0u64) { v } else if (uintExtra(v) == 1u64) { 0xCCu64 }
+    else if (uintExtra(v) == 2u64) { 0xCDu64 } else if (uintExtra(v) == 4u64) { 0xCEu64 } else { 0xCFu64 })
+  proof by bv
+// Signed values are taken as their two's complement `b` (the exports pass I64.truncU64()).
+// A negative b fits k bits exactly when bits k-1 .. 63 are all ones.
+law int_form_negative(b: U64):
+  b < 0x8000_0000_0000_0000u64 || (
+    (intExtra(b) == 0u64) == ((b >> 5) == 0x07FF_FFFF_FFFF_FFFFu64)
+    && (intExtra(b) == 1u64) == ((b >> 5) != 0x07FF_FFFF_FFFF_FFFFu64 && (b >> 7) == 0x01FF_FFFF_FFFF_FFFFu64)
+    && (intExtra(b) == 2u64) == ((b >> 7) != 0x01FF_FFFF_FFFF_FFFFu64 && (b >> 15) == 0x0001_FFFF_FFFF_FFFFu64)
+    && (intExtra(b) == 4u64) == ((b >> 15) != 0x0001_FFFF_FFFF_FFFFu64 && (b >> 31) == 0x0000_0001_FFFF_FFFFu64)
+    && (intExtra(b) == 8u64) == ((b >> 31) != 0x0000_0001_FFFF_FFFFu64))
+  proof by bv
+law int_form_non_negative(b: U64):
+  b >= 0x8000_0000_0000_0000u64 || (intExtra(b) == uintExtra(b) && intMarker(b) == uintMarker(b))
+  proof by bv
+
+law str_form(n: U64):
+  n > 0xFFFF_FFFFu64 || (
+    (strExtra(n) == 0u64) == (n < 32u64) && (strExtra(n) == 1u64) == (n >= 32u64 && n < 256u64)
+    && (strExtra(n) == 2u64) == (n >= 256u64 && n < 65536u64) && (strExtra(n) == 4u64) == (n >= 65536u64))
+  proof by bv
+law bin_form(n: U64):
+  n > 0xFFFF_FFFFu64 || (
+    (binExtra(n) == 1u64) == (n < 256u64) && (binExtra(n) == 2u64) == (n >= 256u64 && n < 65536u64)
+    && (binExtra(n) == 4u64) == (n >= 65536u64))
+  proof by bv
+law seq_form(n: U64):
+  n > 0xFFFF_FFFFu64 || (
+    (seqExtra(n) == 0u64) == (n < 16u64) && (seqExtra(n) == 2u64) == (n >= 16u64 && n < 65536u64)
+    && (seqExtra(n) == 4u64) == (n >= 65536u64))
+  proof by bv
+law ext_form(n: U64):
+  n > 0xFFFF_FFFFu64 || (
+    (extExtra(n) == 0u64) == (n == 1u64 || n == 2u64 || n == 4u64 || n == 8u64 || n == 16u64)
+    && (extExtra(n) == 1u64) == (n < 256u64 && !(n == 1u64 || n == 2u64 || n == 4u64 || n == 8u64 || n == 16u64))
+    && (extExtra(n) == 2u64) == (n >= 256u64 && n < 65536u64) && (extExtra(n) == 4u64) == (n >= 65536u64))
+  proof by bv
+
+// ---- 3. header and value round trip ------------------------------------------------------------
+
+// The field getBe reads where putBe wrote the n low bytes of v.
+fun fieldBack(v: U64, n: U64): U64 =
+  if (n == 1u64) { beByte(v, 1u64, 0u64).toU64() }
+  else if (n == 2u64) { join2(beByte(v, 2u64, 0u64), beByte(v, 2u64, 1u64)) }
+  else if (n == 4u64) { join4(beByte(v, 4u64, 0u64), beByte(v, 4u64, 1u64), beByte(v, 4u64, 2u64), beByte(v, 4u64, 3u64)) }
+  else if (n == 8u64) {
+    join8(beByte(v, 8u64, 0u64), beByte(v, 8u64, 1u64), beByte(v, 8u64, 2u64), beByte(v, 8u64, 3u64),
+          beByte(v, 8u64, 4u64), beByte(v, 8u64, 5u64), beByte(v, 8u64, 6u64), beByte(v, 8u64, 7u64))
+  }
+  else { 0u64 }
+
+fun uintValue(v: U64): U64 = tokenValue(uintMarker(v), fieldBack(v, uintExtra(v)))
+law uint_roundtrip(v: U64):
+  uintValue(v) == v && tokenKind(uintMarker(v), uintValue(v)) == K_UINT
+  && valBytes(uintMarker(v)) == uintExtra(v) && headLen(uintMarker(v)) == 1u64 + uintExtra(v)
+  && payloadLen(uintMarker(v), fieldBack(v, uintExtra(v))) == 0u64
+  proof by bv
+fun intValue(b: U64): U64 = tokenValue(intMarker(b), fieldBack(b, intExtra(b)))
+law int_roundtrip(b: U64):
+  intValue(b) == b
+  && tokenKind(intMarker(b), intValue(b)) == (if (b >= 0x8000_0000_0000_0000u64) { K_INT } else { K_UINT })
+  && valBytes(intMarker(b)) == intExtra(b) && headLen(intMarker(b)) == 1u64 + intExtra(b)
+  && payloadLen(intMarker(b), fieldBack(b, intExtra(b))) == 0u64
+  proof by bv
+// Decoding a form that is not the smallest: the unsigned ones give the field, the signed ones
+// its two's complement extension, and a non-negative signed one is a UINT.
+law uint_any_form(f: U64):
+  tokenValue(0xCCu64, f) == f && tokenValue(0xCDu64, f) == f && tokenValue(0xCEu64, f) == f && tokenValue(0xCFu64, f) == f
+  proof by bv
+law int8_any_form(f: U8):
+  tokenValue(0xD0u64, f.toU64()) == (if (f >= 128u8) { f.toU64() -% 0x100u64 } else { f.toU64() })
+  && tokenKind(0xD0u64, tokenValue(0xD0u64, f.toU64())) == (if (f >= 128u8) { K_INT } else { K_UINT })
+  proof by bv
+law int16_any_form(f: U16):
+  tokenValue(0xD1u64, f.toU64()) == (if (f >= 0x8000u16) { f.toU64() -% 0x1_0000u64 } else { f.toU64() })
+  && tokenKind(0xD1u64, tokenValue(0xD1u64, f.toU64())) == (if (f >= 0x8000u16) { K_INT } else { K_UINT })
+  proof by bv
+law int32_any_form(f: U32):
+  tokenValue(0xD2u64, f.toU64()) == (if (f >= 0x8000_0000u32) { f.toU64() -% 0x1_0000_0000u64 } else { f.toU64() })
+  && tokenKind(0xD2u64, tokenValue(0xD2u64, f.toU64())) == (if (f >= 0x8000_0000u32) { K_INT } else { K_UINT })
+  proof by bv
+law int64_any_form(f: U64):
+  tokenValue(0xD3u64, f) == f
+  && tokenKind(0xD3u64, f) == (if (f >= 0x8000_0000_0000_0000u64) { K_INT } else { K_UINT })
+  proof by bv
+law float_bits(f: U64):
+  tokenValue(0xCAu64, f) == f && tokenKind(0xCAu64, f) == K_F32
+  && tokenValue(0xCBu64, f) == f && tokenKind(0xCBu64, f) == K_F64
+  proof by bv
+
+// ---- 4. every marker is classified, and each header's marker decodes to what it was built from --
+
+law marker_total(m: U8):
+  (markerKind(m.toU64()) == K_NONE) == (m == 0xC1u8) && markerKind(m.toU64()) <= K_EXT
+  && headLen(m.toU64()) >= 1u64 && headLen(m.toU64()) <= 9u64
+  proof by bv
+law nil_bool_markers(f: U64):
+  markerKind(0xC0u64) == K_NIL && headLen(0xC0u64) == 1u64 && markerKind(0xC2u64) == K_BOOL
+  && markerKind(0xC3u64) == K_BOOL && tokenValue(0xC2u64, f) == 0u64 && tokenValue(0xC3u64, f) == 1u64
+  proof by bv
+law str_header(n: U32):
+  markerKind(strMarker(n.toU64())) == K_STR && lenBytes(strMarker(n.toU64())) == strExtra(n.toU64())
+  && headLen(strMarker(n.toU64())) == 1u64 + strExtra(n.toU64())
+  && payloadLen(strMarker(n.toU64()), fieldBack(n.toU64(), strExtra(n.toU64()))) == n.toU64()
+  proof by bv
+law bin_header(n: U32):
+  markerKind(binMarker(n.toU64())) == K_BIN && lenBytes(binMarker(n.toU64())) == binExtra(n.toU64())
+  && headLen(binMarker(n.toU64())) == 1u64 + binExtra(n.toU64())
+  && payloadLen(binMarker(n.toU64()), fieldBack(n.toU64(), binExtra(n.toU64()))) == n.toU64()
+  proof by bv
+law array_header(n: U32):
+  markerKind(arrayMarker(n.toU64())) == K_ARRAY && lenBytes(arrayMarker(n.toU64())) == seqExtra(n.toU64())
+  && headLen(arrayMarker(n.toU64())) == 1u64 + seqExtra(n.toU64())
+  && countOf(arrayMarker(n.toU64()), fieldBack(n.toU64(), seqExtra(n.toU64()))) == n.toU64()
+  && payloadLen(arrayMarker(n.toU64()), fieldBack(n.toU64(), seqExtra(n.toU64()))) == 0u64
+  proof by bv
+law map_header(n: U32):
+  markerKind(mapMarker(n.toU64())) == K_MAP && lenBytes(mapMarker(n.toU64())) == seqExtra(n.toU64())
+  && headLen(mapMarker(n.toU64())) == 1u64 + seqExtra(n.toU64())
+  && countOf(mapMarker(n.toU64()), fieldBack(n.toU64(), seqExtra(n.toU64()))) == n.toU64()
+  && payloadLen(mapMarker(n.toU64()), fieldBack(n.toU64(), seqExtra(n.toU64()))) == 0u64
+  proof by bv
+law ext_header(n: U32):
+  markerKind(extMarker(n.toU64())) == K_EXT && lenBytes(extMarker(n.toU64())) == extExtra(n.toU64())
+  && headLen(extMarker(n.toU64())) == 2u64 + extExtra(n.toU64())
+  && payloadLen(extMarker(n.toU64()), fieldBack(n.toU64(), extExtra(n.toU64()))) == n.toU64()
+  proof by bv
+
+// The fast paths of `item` (src/decode.clvr) write out what the general path computes. For the
+// one-byte forms that is: the whole header is the marker, and the kind and value are these.
+law fast_fixint(m: U8):
+  (m > 0x7Fu8 && m < 0xE0u8)
+  || (headLen(m.toU64()) == 1u64 && payloadLen(m.toU64(), 0u64) == 0u64
+      && tokenValue(m.toU64(), 0u64) == (if (m < 0x80u8) { m.toU64() } else { m.toU64() | 0xFFFF_FFFF_FFFF_FF00u64 })
+      && tokenKind(m.toU64(), tokenValue(m.toU64(), 0u64)) == (if (m < 0x80u8) { K_UINT } else { K_INT }))
+  proof by bv
+law fast_fix_container(m: U8):
+  m < 0x80u8 || m > 0x9Fu8
+  || (headLen(m.toU64()) == 1u64 && payloadLen(m.toU64(), 0u64) == 0u64
+      && tokenValue(m.toU64(), 0u64) == (m.toU64() & 15u64)
+      && tokenKind(m.toU64(), m.toU64() & 15u64) == (if (m <= 0x8Fu8) { K_MAP } else { K_ARRAY }))
+  proof by bv
+law fast_fixstr(m: U8):
+  m < 0xA0u8 || m > 0xBFu8
+  || (headLen(m.toU64()) == 1u64 && payloadLen(m.toU64(), 0u64) == (m.toU64() & 31u64)
+      && tokenValue(m.toU64(), 0u64) == (m.toU64() & 31u64) && tokenKind(m.toU64(), m.toU64() & 31u64) == K_STR)
+  proof by bv
+// 0xca .. 0xd3: a number of valBytes(m) bytes and nothing else.
+law fast_number(m: U8, f: U64):
+  m < 0xCAu8 || m > 0xD3u8
+  || (lenBytes(m.toU64()) == 0u64 && headLen(m.toU64()) == 1u64 + valBytes(m.toU64()) && payloadLen(m.toU64(), f) == 0u64)
+  proof by bv
+
+// The marker table of src/wire.clvr against the chains of tests it replaces, for every marker.
+fun kindSpec(m: U64): U64 =
+  if (m <= 0x7Fu64) { K_UINT } else if (m <= 0x8Fu64) { K_MAP } else if (m <= 0x9Fu64) { K_ARRAY }
+  else if (m <= 0xBFu64) { K_STR } else if (m == 0xC0u64) { K_NIL } else if (m == 0xC1u64) { K_NONE }
+  else if (m <= 0xC3u64) { K_BOOL } else if (m <= 0xC6u64) { K_BIN } else if (m <= 0xC9u64) { K_EXT }
+  else if (m == 0xCAu64) { K_F32 } else if (m == 0xCBu64) { K_F64 } else if (m <= 0xCFu64) { K_UINT }
+  else if (m <= 0xD3u64) { K_INT } else if (m <= 0xD8u64) { K_EXT } else if (m <= 0xDBu64) { K_STR }
+  else if (m <= 0xDDu64) { K_ARRAY } else if (m <= 0xDFu64) { K_MAP } else { K_INT }
+fun lenSpec(m: U64): U64 =
+  if (m == 0xC4u64 || m == 0xC7u64 || m == 0xD9u64) { 1u64 }
+  else if (m == 0xC5u64 || m == 0xC8u64 || m == 0xDAu64 || m == 0xDCu64 || m == 0xDEu64) { 2u64 }
+  else if (m == 0xC6u64 || m == 0xC9u64 || m == 0xDBu64 || m == 0xDDu64 || m == 0xDFu64) { 4u64 }
+  else { 0u64 }
+fun valSpec(m: U64): U64 =
+  if (m == 0xCCu64 || m == 0xD0u64) { 1u64 }
+  else if (m == 0xCDu64 || m == 0xD1u64) { 2u64 }
+  else if (m == 0xCAu64 || m == 0xCEu64 || m == 0xD2u64) { 4u64 }
+  else if (m == 0xCBu64 || m == 0xCFu64 || m == 0xD3u64) { 8u64 }
+  else { 0u64 }
+law table_kind(m: U64): markerKind(m) == kindSpec(m)
+  proof by bv
+law table_len(m: U64): lenBytes(m) == lenSpec(m)
+  proof by bv
+law table_val(m: U64): valBytes(m) == valSpec(m)
+  proof by bv
+law fast_number_value(m: U8, f: U64):
+  m < 0xCAu8 || m > 0xD3u8
+  || (numValue(m.toU64(), f) == tokenValue(m.toU64(), f)
+      && numKind(m.toU64(), numValue(m.toU64(), f)) == tokenKind(m.toU64(), tokenValue(m.toU64(), f)))
+  proof by bv
+law fast_nil_bool(m: U8):
+  m < 0xC0u8 || m > 0xC3u8 || m == 0xC1u8
+  || (headLen(m.toU64()) == 1u64 && payloadLen(m.toU64(), 0u64) == 0u64
+      && tokenValue(m.toU64(), 0u64) == (m.toU64() & 1u64)
+      && tokenKind(m.toU64(), m.toU64() & 1u64) == (if (m == 0xC0u8) { K_NIL } else { K_BOOL }))
+  proof by bv
+// A payload that fits ends where `advance` puts it.
+law fast_advance(p: U64, end: U64, pay: U64):
+  end > 0x7FFF_FFFFu64 || p >= end || pay >= end - p || advance(p, end, 1u64, pay) == p + 1u64 + pay
+  proof by bv
+
+law fast_uint(m: U8, f: U64):
+  m < 0xCCu8 || m > 0xCFu8
+  || (valBytes(m.toU64()) == (1u64 << (m.toU64() - 0xCCu64)) && numValue(m.toU64(), f) == f
+      && numKind(m.toU64(), f) == K_UINT)
+  proof by bv
+
+// ---- 5. timestamps ------------------------------------------------------------------------------
+
+law ts64_roundtrip(sec: U64, nsec: U64):
+  sec >= 0x4_0000_0000u64 || nsec > 999_999_999u64
+  || (ts64Sec(ts64Pack(sec, nsec)) == sec && ts64Nanos(ts64Pack(sec, nsec)) == nsec)
+  proof by bv
+// `sec` is the two's complement of the seconds: negative ones are at or above 2^63.
+law ts_form(sec: U64, nsec: U64):
+  (tsLen(sec, nsec) == 4u64) == (sec < 4_294_967_296u64 && nsec == 0u64)
+  && (tsLen(sec, nsec) == 8u64) == (sec < 17_179_869_184u64 && !(sec < 4_294_967_296u64 && nsec == 0u64))
+  && (tsLen(sec, nsec) == 12u64) == (sec >= 17_179_869_184u64)
+  proof by bv
+law ts_size(sec: U64, nsec: U64):
+  nsec > 999_999_999u64
+  || timestampSize(sec, nsec) == (if (tsLen(sec, nsec) == 4u64) { 6u64 } else if (tsLen(sec, nsec) == 8u64) { 10u64 } else { 15u64 })
+  proof by bv
+law ts_fields(sec: U64, nsec: U32):
+  (sec > 0xFFFF_FFFFu64 || fieldBack(sec, 4u64) == sec)
+  && fieldBack(nsec.toU64(), 4u64) == nsec.toU64() && fieldBack(sec, 8u64) == sec
+  proof by bv
+
+// ---- 6. sizes: header plus payload, without wrapping -----------------------------------------
+
+law blob_size(n: U64):
+  n > 0x7FFF_FFFFu64 || (
+    blobSize(n, strExtra(n)) == 1u64 + strExtra(n) + n && blobSize(n, strExtra(n)) > n
+    && blobSize(n, binExtra(n)) == 1u64 + binExtra(n) + n && blobSize(n, binExtra(n)) > n
+    && extSize(n) == 2u64 + extExtra(n) + n && extSize(n) > n)
+  proof by bv
+law head_size(n: U64):
+  n > 0xFFFF_FFFFu64 || (
+    headSize(n, strExtra(n)) == 1u64 + strExtra(n) && headSize(n, binExtra(n)) == 1u64 + binExtra(n)
+    && headSize(n, seqExtra(n)) == 1u64 + seqExtra(n))
+  proof by bv
+law size_limits(n: U64, e: U64):
+  n <= 0x7FFF_FFFFu64 || (
+    errCode(blobSize(n, e)) == (if (n > 0xFFFF_FFFFu64) { E_LENGTH } else { E_TOO_LARGE })
+    && errCode(extSize(n)) == (if (n > 0xFFFF_FFFFu64) { E_LENGTH } else { E_TOO_LARGE })
+    && (n <= 0xFFFF_FFFFu64 || errCode(headSize(n, e)) == E_LENGTH))
+  proof by bv
+
+// ---- 7. the cursor does not wrap and advances -------------------------------------------------
+
+law cursor_advances(p: U64, end: U64, h: U64, pay: U64):
+  end > 0x7FFF_FFFFu64 || h == 0u64 || h > 9u64 || (
+    if (p > 0x7FFF_FFFFu64 || h > 0x7FFF_FFFFu64 - p || pay > 0x7FFF_FFFFu64 - p - h) {
+      advance(p, end, h, pay) == err(E_TOO_LARGE, p) }
+    else if (p > end || h > end - p || pay > end - p - h) { advance(p, end, h, pay) == err(E_TRUNCATED, p) }
+    else { advance(p, end, h, pay) == p + h + pay && advance(p, end, h, pay) > p && advance(p, end, h, pay) <= end })
+  proof by bv
+
+law error_fields(c: U64, p: U64):
+  c > 0x7FFFu64 || p > 0xFFFF_FFFF_FFFFu64
+  || (isError(err(c, p)) && errCode(err(c, p)) == c && errPos(err(c, p)) == p)
+  proof by bv
+
+// ---- UTF-8 (copied from formats/proto/src/laws.clvr, see NOTICE) -------------------------------
+
+// The lane function of klErrors (utf8.clvr), one lane, as scalar code over the same tables (as
+// pairs of words; tests/run.sh checks they are the vectors' bytes). After clever-utf8.
+inline fun tbl(lo: U64, hi: U64, i: U8): U8 =
+  if (i < 8u8) { (lo >> (8u64 * i.toU64())).truncU8() }
+  else if (i < 16u8) { (hi >> (8u64 * (i.toU64() - 8u64))).truncU8() }
+  else { 0u8 }
+const T1_LO: U64 = 0x0202020202020202u64
+const T1_HI: U64 = 0x4915012180808080u64
+const T2_LO: U64 = 0xCBCBCB8B8383A3E7u64
+const T2_HI: U64 = 0xCBCBDBCBCBCBCBCBu64
+const T3_LO: U64 = 0x0101010101010101u64
+const T3_HI: U64 = 0x01010101BABAAEE6u64
+inline fun klPair(p1: U8, x: U8): U8 = tbl(T1_LO, T1_HI, p1 >> 4) & tbl(T2_LO, T2_HI, p1 & 15u8) & tbl(T3_LO, T3_HI, x >> 4)
+inline fun klMust(p2: U8, p3: U8): U8 = if (p2 > 223u8 || p3 > 239u8) { 128u8 } else { 0u8 }
+inline fun isCont(x: U8): Bool = (x & 0xC0u8) == 0x80u8
+inline fun inR(x: U8, lo: U8, hi: U8): Bool = x >= lo && x <= hi
+
+// what RFC 3629 §4's table rules out in a pair of adjacent bytes
+fun pairBad(p1: U8, x: U8): Bool =
+  (p1 >= 0xC0u8 && !isCont(x)) || (p1 < 0x80u8 && isCont(x))
+  || p1 == 0xC0u8 || p1 == 0xC1u8 || p1 >= 0xF5u8
+  || (p1 == 0xE0u8 && inR(x, 0x80u8, 0x9Fu8)) || (p1 == 0xEDu8 && inR(x, 0xA0u8, 0xBFu8))
+  || (p1 == 0xF0u8 && inR(x, 0x80u8, 0x8Fu8)) || (p1 == 0xF4u8 && inR(x, 0x90u8, 0xBFu8))
+
+law utf8_pair_rules(p1: U8, x: U8): ((klPair(p1, x) & 0x7Fu8) != 0u8) == pairBad(p1, x)
+  proof by bv
+
+law utf8_two_conts(p1: U8, x: U8): ((klPair(p1, x) & 0x80u8) != 0u8) == (isCont(p1) && isCont(x))
+  proof by bv
+
+// A lane is flagged exactly when its pair breaks a rule, or "the third or fourth byte of a
+// character" disagrees with "a 3- or 4-byte lead is two or three bytes back". (That this, at
+// every position, is well-formedness is Keiser and Lemire's theorem: tested here.)
+law utf8_lane(p3: U8, p2: U8, p1: U8, x: U8): ((klPair(p1, x) ^ klMust(p2, p3)) != 0u8)
+  == (pairBad(p1, x) || ((isCont(p1) && isCont(x)) != (p2 >= 0xE0u8 || p3 >= 0xF0u8)))
+  proof by bv

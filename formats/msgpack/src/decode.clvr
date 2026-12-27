@@ -1,0 +1,241 @@
+package msgpack
+
+// Cursor-based decoding. Nothing is copied: str, bin and ext are spans of `src`.
+
+// Big-endian load of n bytes (1, 2, 4 or 8) at p; 0 for any other n or a range outside b.
+@inline(always)
+fun getBe(b: &Bytes, p: U64, n: U64): U64 {
+  if (p > b.len || n > b.len - p) { return 0u64 }
+  val r = b.len - p
+  if (n == 1u64 && r >= 1u64) { b[p].toU64() }
+  else if (n == 2u64 && r >= 2u64) { join2(b[p], b[p + 1u64]) }
+  else if (n == 4u64 && r >= 4u64) { join4(b[p], b[p + 1u64], b[p + 2u64], b[p + 3u64]) }
+  else if (n == 8u64 && r >= 8u64) {
+    join8(b[p], b[p + 1u64], b[p + 2u64], b[p + 3u64], b[p + 4u64], b[p + 5u64], b[p + 6u64], b[p + 7u64])
+  }
+  else { 0u64 }
+}
+
+// The least value the n-byte length field of the item at p can hold, the bytes that are not
+// there yet taken as 0.
+fun fieldMin(src: &Bytes, p: U64, n: U64): U64 {
+  var v = 0u64
+  for (k in 0u64 until n) {
+    var b = 0u64
+    val at = p +% 1u64 +% k
+    if (at < src.len) { b = src[at].toU64() }
+    v = (v << 8) | b
+  }
+  v
+}
+
+// The item at p: (position after it or an error, kind, value, payload offset, extension type).
+// After a container header the position is that of the first element.
+//
+// The complete items of the markers without a length field: what itemAny computes for them (the
+// fast_* laws of src/laws.clvr), without its chains of marker tests. Position 0, which follows no
+// item, for everything else: long headers, cut-short items and errors.
+@inline(always)
+fun itemShort(src: &Bytes, p: U64): (U64, U64, U64, U64, U64) {
+  val end = src.len
+  if (end > MAX_LEN || p >= end) { return (0u64, K_NONE, 0u64, 0u64, 0u64) }
+  val m = src[p].toU64()
+  // p < end <= MAX_LEN, so p + 1 is within both
+  if (m < 0xC0u64) {
+    if (m <= 0x7Fu64) { return (p +% 1u64, K_UINT, m, 0u64, 0u64) }
+    if (m <= 0x9Fu64) { return (p +% 1u64, if (m <= 0x8Fu64) { K_MAP } else { K_ARRAY }, m & 15u64, 0u64, 0u64) }
+    // a payload that fits ends where `advance` puts it (fast_advance)
+    val n = m & 31u64
+    if (n >= end - p) { return (0u64, K_NONE, 0u64, 0u64, 0u64) }
+    return (p +% 1u64 +% n, K_STR, n, p +% 1u64, 0u64)
+  }
+  if (m >= 0xE0u64) { return (p +% 1u64, K_INT, m | 0xFFFF_FFFF_FFFF_FF00u64, 0u64, 0u64) }
+  if (m >= 0xCAu64 && m <= 0xD3u64) {
+    val w = valBytes(m)
+    if (w >= end - p) { return (0u64, K_NONE, 0u64, 0u64, 0u64) }
+    val value = numValue(m, getBe(src, p +% 1u64, w))
+    return (p +% 1u64 +% w, numKind(m, value), value, 0u64, 0u64)
+  }
+  // nil, false, true
+  if (m <= 0xC3u64 && m != 0xC1u64) {
+    return (p +% 1u64, if (m == 0xC0u64) { K_NIL } else { K_BOOL }, m & 1u64, 0u64, 0u64)
+  }
+  (0u64, K_NONE, 0u64, 0u64, 0u64)
+}
+
+// Any item, itemShort's included: the general path, which the fast_* laws are about.
+@inline(always)
+fun itemAny(src: &Bytes, p: U64): (U64, U64, U64, U64, U64) {
+  val end = src.len
+  if (end > MAX_LEN) { return (err(E_TOO_LARGE, p), K_NONE, 0u64, 0u64, 0u64) }
+  if (p >= end) {
+    val code = if (p >= MAX_LEN) { E_TOO_LARGE } else { E_TRUNCATED }
+    return (err(code, p), K_NONE, 0u64, 0u64, 0u64)
+  }
+  val m = src[p].toU64()
+  if (m == 0xC1u64) { return (err(E_MARKER, p), K_NONE, 0u64, 0u64, 0u64) }
+  val h = headLen(m)
+  if (h > end - p) {
+    // an error either way: TOO_LARGE when even the shortest completion is over the limit
+    val least = payloadLen(m, fieldMin(src, p, lenBytes(m)))
+    return (advance(p, end, h, least), K_NONE, 0u64, 0u64, 0u64)
+  }
+  val field = getBe(src, p +% 1u64, lenBytes(m) +% valBytes(m))
+  val pay = payloadLen(m, field)
+  val np = advance(p, end, h, pay)
+  if (isError(np)) { return (np, K_NONE, 0u64, 0u64, 0u64) }
+  val value = tokenValue(m, field)
+  val kind = tokenKind(m, value)
+  var off = 0u64
+  if (kind == K_STR || kind == K_BIN || kind == K_EXT) { off = p +% h }
+  var ty = 0u64
+  if (kind == K_EXT) {
+    val t = p +% lenBytes(m) +% 1u64
+    if (t < end) { ty = signExtend(src[t].toU64(), 1u64) }
+  }
+  (np, kind, value, off, ty)
+}
+
+@inline(always)
+fun item(src: &Bytes, p: U64): (U64, U64, U64, U64, U64) {
+  val (r, kind, value, off, ty) = itemShort(src, p)
+  if (r != 0u64) { return (r, kind, value, off, ty) }
+  itemAny(src, p)
+}
+
+// `next` for what itemShort leaves. A function of its own, so that the short items need no frame.
+fun nextAny(src: &Bytes, pos: U64, tok: &mut Slice<U64>): U64 {
+  val (r, kind, value, off, ty) = itemAny(src, pos)
+  if (isError(r)) { return r }
+  if (tok.len < 4u64) { return err(E_OUTPUT, pos) }
+  tok[0u64] = kind
+  tok[1u64] = value
+  tok[2u64] = off
+  tok[3u64] = ty
+  r
+}
+
+fun next(src: &Bytes, pos: U64, tok: &mut Slice<U64>): U64 {
+  if (tok.len < 4u64) { return err(E_OUTPUT, pos) }
+  val (r, kind, value, off, ty) = itemShort(src, pos)
+  if (r == 0u64) { return nextAny(src, pos, tok) }
+  tok[0u64] = kind
+  tok[1u64] = value
+  tok[2u64] = off
+  tok[3u64] = ty
+  r
+}
+
+fun getNil(src: &Bytes, pos: U64): U64 {
+  val (r, kind, value, off, ty) = item(src, pos)
+  if (isError(r)) { return r }
+  if (kind != K_NIL) { return err(E_TYPE, pos) }
+  r
+}
+
+// A value of one family, written to out[0].
+fun getWord(src: &Bytes, pos: U64, want: U64, out: &mut Slice<U64>): U64 {
+  val (r, kind, value, off, ty) = item(src, pos)
+  if (isError(r)) { return r }
+  if (kind != want) { return err(E_TYPE, pos) }
+  if (out.len < 1u64) { return err(E_OUTPUT, pos) }
+  out[0u64] = value
+  r
+}
+
+// Any integer encoding, minimal or not. `signed`: the result must fit I64, else U64.
+fun getInteger(src: &Bytes, pos: U64, signed: Bool, out: &mut Slice<U64>): U64 {
+  // the unsigned encodings, complete, without the other families (the fast_uint law)
+  val end = src.len
+  if (end <= MAX_LEN && pos < end && out.len >= 1u64) {
+    val m = src[pos].toU64()
+    if (m <= 0x7Fu64) {
+      out[0u64] = m
+      return pos +% 1u64
+    }
+    val k = m -% 0xCCu64
+    if (k < 4u64) {
+      val w = 1u64 << (k & 3u64)
+      if (w < end - pos) {
+        val v = getBe(src, pos +% 1u64, w)
+        if (!signed || v < ERR_BIT) {
+          out[0u64] = v
+          return pos +% 1u64 +% w
+        }
+      }
+    }
+  }
+  val (r, kind, value, off, ty) = item(src, pos)
+  if (isError(r)) { return r }
+  if (kind != K_UINT && kind != K_INT) { return err(E_TYPE, pos) }
+  if (signed && kind == K_UINT && value >= ERR_BIT) { return err(E_RANGE, pos) }
+  if (!signed && kind == K_INT) { return err(E_RANGE, pos) }
+  if (out.len < 1u64) { return err(E_OUTPUT, pos) }
+  out[0u64] = value
+  r
+}
+
+// str or bin: out[0] the payload offset, out[1] its length. A str is checked to be UTF-8.
+fun getSpan(src: &Bytes, pos: U64, want: U64, out: &mut Slice<U64>): U64 {
+  // the short str, complete and in ASCII or not, without the other families
+  val end = src.len
+  if (want == K_STR && end <= MAX_LEN && pos < end && out.len >= 2u64) {
+    val n = src[pos].toU64() -% 0xA0u64
+    if (n < 32u64 && n < end - pos && utf8Ok(src, pos +% 1u64, n)) {
+      out[0u64] = pos +% 1u64
+      out[1u64] = n
+      return pos +% 1u64 +% n
+    }
+  }
+  val (r, kind, value, off, ty) = item(src, pos)
+  if (isError(r)) { return r }
+  if (kind != want) { return err(E_TYPE, pos) }
+  if (want == K_STR && !utf8Ok(src, off, value)) { return err(E_UTF8, pos) }
+  if (out.len < 2u64) { return err(E_OUTPUT, pos) }
+  out[0u64] = off
+  out[1u64] = value
+  r
+}
+
+// out[0] the type (sign-extended), out[1] the payload offset, out[2] its length.
+fun getExt(src: &Bytes, pos: U64, out: &mut Slice<U64>): U64 {
+  val (r, kind, value, off, ty) = item(src, pos)
+  if (isError(r)) { return r }
+  if (kind != K_EXT) { return err(E_TYPE, pos) }
+  if (out.len < 3u64) { return err(E_OUTPUT, pos) }
+  out[0u64] = ty
+  out[1u64] = off
+  out[2u64] = value
+  r
+}
+
+// The payload of a timestamp extension: (well formed, seconds, nanoseconds).
+fun tsRead(src: &Bytes, off: U64, n: U64): (Bool, U64, U64) {
+  var sec = 0u64
+  var nsec = 0u64
+  if (n == 4u64) { sec = getBe(src, off, 4u64) }
+  else if (n == 8u64) {
+    val d = getBe(src, off, 8u64)
+    sec = ts64Sec(d)
+    nsec = ts64Nanos(d)
+  }
+  else if (n == 12u64) {
+    nsec = getBe(src, off, 4u64)
+    sec = getBe(src, off +% 4u64, 8u64)
+  }
+  else { return (false, 0u64, 0u64) }
+  (nsec <= MAX_NANOS, sec, nsec)
+}
+
+// out[0] the seconds (two's complement), out[1] the nanoseconds.
+fun getTimestamp(src: &Bytes, pos: U64, out: &mut Slice<U64>): U64 {
+  val (r, kind, value, off, ty) = item(src, pos)
+  if (isError(r)) { return r }
+  if (kind != K_EXT || ty != TS_TYPE) { return err(E_TYPE, pos) }
+  val (ok, sec, nsec) = tsRead(src, off, value)
+  if (!ok) { return err(E_TIMESTAMP, pos) }
+  if (out.len < 2u64) { return err(E_OUTPUT, pos) }
+  out[0u64] = sec
+  out[1u64] = nsec
+  r
+}
