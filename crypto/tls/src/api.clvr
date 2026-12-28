@@ -55,9 +55,9 @@ private fun reset(st: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, entropy: &By
 
 // A client. entropy: ENTROPY_LEN random bytes. server_name: the host name sent (SNI) and
 // checked against the certificate (empty: neither). anchor: the trusted certificate (DER),
-// a CA or the server's own. groups: 1 X25519, 2 X25519MLKEM768, 3 both; shares: the
-// groups to send key shares for at once (non-empty, within groups; the others cost a
-// HelloRetryRequest if the server picks them). now: Unix time for the certificate's
+// a CA or the server's own. groups: the sum of 1 X25519, 2 X25519MLKEM768, 4 secp256r1;
+// shares: the groups to send key shares for at once (non-empty, within groups; the others cost
+// a HelloRetryRequest if the server picks them). now: Unix time for the certificate's
 // validity period (0: not checked). The ClientHello is in the output. 0, or an error.
 @noabort(strict)
 export fun tls13_client_new(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, entropy: &Bytes,
@@ -72,7 +72,7 @@ private fun initClient(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>
   if (!sized(st, wk) || entropy.len < ENTROPY_LEN || server_name.len > SNI_MAX || anchor.len > CERT_MAX) {
     return TLS13_ERR_ARG
   }
-  if (groups == 0u64 || groups > 3u64 || shares == 0u64 || (shares & ~groups) != 0u64) { return TLS13_ERR_ARG }
+  if (groups == 0u64 || groups > G_ALL || shares == 0u64 || (shares & ~groups) != 0u64) { return TLS13_ERR_ARG }
   reset(st, ks, entropy, ROLE_CLIENT)
   copyIn(st, ST_CERT, anchor, 0u64, anchor.len)
   stSet(st, ST_CERT_LEN, anchor.len)
@@ -93,8 +93,9 @@ private fun initClient(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>
     ks[KS_X25519 +% i] = ks[KS_ENTROPY +% 64u64 +% i]
   }
   stSet(st, ST_SID_LEN, 32u64)
-  kexClientX25519(st, ks)
+  if ((groups & (G_X25519 | G_MLKEM)) != 0u64) { kexClientX25519(st, ks) }
   if ((shares & G_MLKEM) != 0u64) { kexClientMlkem(st, ks) }
+  if ((shares & G_P256) != 0u64) { kexClientP256(st, ks) }
   0u64
 }
 
@@ -124,14 +125,14 @@ export fun tls13_server_key(key: &mut Array<Secret<U8>, 64>, seed: &Array<Secret
 
 // A server. entropy: ENTROPY_LEN random bytes. cert: its certificate (DER) with an Ed25519
 // key; key: that key from tls13_server_key (the certificate must hold its public half).
-// groups: those it accepts (1 X25519, 2 X25519MLKEM768, 3 both); it takes the client's first
-// share in an accepted group, else asks (HelloRetryRequest) for the client's first accepted
-// group. 0, or an error.
+// groups: those it accepts (the sum of 1 X25519, 2 X25519MLKEM768, 4 secp256r1); it takes the
+// client's first share in an accepted group, else asks (HelloRetryRequest) for the client's
+// first accepted group, secp256r1 last in both. 0, or an error.
 @noabort(strict)
 export fun tls13_server_new(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, entropy: &Bytes,
   cert: &Bytes, key: &Array<Secret<U8>, 64>, groups: U64): U64 {
   if (!sized(st, wk) || entropy.len < ENTROPY_LEN || cert.len == 0u64 || cert.len > CERT_MAX) { return TLS13_ERR_ARG }
-  if (groups == 0u64 || groups > 3u64) { return TLS13_ERR_ARG }
+  if (groups == 0u64 || groups > G_ALL) { return TLS13_ERR_ARG }
   reset(st, ks, entropy, ROLE_SERVER)
   copyIn(st, ST_CERT, cert, 0u64, cert.len)
   stSet(st, ST_CERT_LEN, cert.len)

@@ -27,7 +27,7 @@ static void init(conn *p, int server, int group, cache *entry, uint64_t ms) {
       CHECK(!tls13_server_session(ALL(p), entry->meta, entry->n, entry->psk, ms));
   } else if (entry) {
     CHECK(!tls13_client_session_new(ALL(p), entropy, sizeof entropy, (uint8_t *)"localhost", 9,
-      ca, ca_n, group, group == 3 ? 1 : group, time(NULL), entry->meta, entry->n, entry->psk, ms));
+      ca, ca_n, group, group == 3 || group == 5 ? 1 : group, time(NULL), entry->meta, entry->n, entry->psk, ms));
   } else {
     CHECK(!tls13_client_new(ALL(p), entropy, sizeof entropy, (uint8_t *)"localhost", 9,
       ca, ca_n, group, group, time(NULL)));
@@ -55,15 +55,15 @@ static void transfer(conn *a, conn *b, int damage) {
 static void erased(conn *p) {
   for (size_t i = 0; i < tls13_keys_size(); ++i) CHECK(!p->ks[i]);
 }
-static void self_test(void) {
+static void self_test(int group) {
   cache ce = {0}, se = {0};
   conn other;
   conn_alloc(&other);
   conn *c = &other, *s = &peer;
   for (int i = 0; i < 6; ++i) {
-    init(c, 0, i == 1 ? 3 : 2, &ce, i == 4 ? 601100 : 1100);
+    init(c, 0, i == 1 ? group | 1 : group, &ce, i == 4 ? 601100 : 1100);
     if (i == 3) se.meta[64] ^= 1;
-    init(s, 1, 2, &se, i == 5 ? 601000 : 1100);
+    init(s, 1, group, &se, i == 5 ? 601000 : 1100);
     if (i == 3) se.meta[64] ^= 1; /* restore the cache after loading the unknown ID */
     transfer(c, s, i == 2);
     if (i == 2) {
@@ -105,7 +105,7 @@ static void self_test(void) {
     erased(s);
   }
   conn_free(&other);
-  puts("PASS ticket round trip, hybrid retry, bad binder, unknown ID, expiry, malformed binder, missing modes, erasure");
+  printf("PASS group %d: ticket round trip, retry, bad binder, unknown ID, expiry, malformed binder, missing modes, erasure\n", group);
 }
 
 static void pump(SSL *ssl) {
@@ -154,11 +154,13 @@ static void issuer_selection(void) {
   puts("PASS OpenSSL BIO client identity withheld or selected by issuer signature");
 }
 
+static const char *group_name(int group) { return group == 1 ? "X25519" : group == 2 ? "X25519MLKEM768" : "P-256"; }
+
 static void openssl_exchange(int server, int group, int auth, int alert, int early) {
   SSL_CTX *ctx = SSL_CTX_new(TLS_method());
   CHECK(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION));
-  CHECK(SSL_CTX_set_ciphersuites(ctx, group == 1 ? "TLS_AES_128_GCM_SHA256" : "TLS_CHACHA20_POLY1305_SHA256"));
-  CHECK(SSL_CTX_set1_groups_list(ctx, group == 1 ? "X25519" : "X25519MLKEM768"));
+  CHECK(SSL_CTX_set_ciphersuites(ctx, group == 2 ? "TLS_CHACHA20_POLY1305_SHA256" : "TLS_AES_128_GCM_SHA256"));
+  CHECK(SSL_CTX_set1_groups_list(ctx, group_name(group)));
   CHECK(SSL_CTX_load_verify_locations(ctx, C "ca.pem", NULL));
   SSL_CTX_set_verify(ctx, (server || auth ? SSL_VERIFY_PEER : SSL_VERIFY_NONE) | (auth ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), NULL);
   if (!server || (auth && alert != 116)) {
@@ -232,6 +234,42 @@ static void openssl_exchange(int server, int group, int auth, int alert, int ear
   SSL_CTX_free(ctx);
   printf("PASS OpenSSL BIO Clever %s group %d auth %d alert %d %s\n", server ? "server" : "client",
          group, auth, alert, auth ? "" : early ? "resumed HRR with rejected 0-RTT" : "full + resumed");
+}
+
+// Groups that differ: ours (with shares, for a client) against OpenSSL's list, the group both
+// must settle on and whether it takes a HelloRetryRequest. A byte each way under the keys.
+static void openssl_groups(int server, int groups, int shares, const char *list, unsigned want, int retry) {
+  SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+  CHECK(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) && SSL_CTX_set1_groups_list(ctx, list));
+  CHECK(SSL_CTX_load_verify_locations(ctx, C "ca.pem", NULL));
+  CHECK(SSL_CTX_use_certificate_file(ctx, C "ed25519.pem", SSL_FILETYPE_PEM));
+  CHECK(SSL_CTX_use_PrivateKey_file(ctx, C "ed25519.key.pem", SSL_FILETYPE_PEM));
+  SSL *ssl = SSL_new(ctx);
+  CHECK(ssl);
+  SSL_set_bio(ssl, BIO_new(BIO_s_mem()), BIO_new(BIO_s_mem()));
+  if (server) {
+    init(&peer, 1, groups, NULL, 0);
+    SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
+    SSL_set_connect_state(ssl);
+  } else {
+    uint8_t entropy[160];
+    arc4random_buf(entropy, sizeof entropy);
+    CHECK(!tls13_client_new(ALL(&peer), entropy, sizeof entropy, (uint8_t *)"localhost", 9, ca, ca_n, groups, shares, time(NULL)));
+    SSL_set_accept_state(ssl);
+  }
+  pump(ssl);
+  uint64_t st = conn_status(&peer);
+  CHECK((st & (ST_FAILED | ST_HS_DONE)) == ST_HS_DONE && status_group(st) == want && !!(st & ST_HRR) == retry);
+  uint8_t msg[4];
+  CHECK(conn_write(&peer, (uint8_t *)"ping", 4) == 4);
+  pump(ssl);
+  CHECK(SSL_read(ssl, msg, sizeof msg) == 4 && !memcmp(msg, "ping", 4) && SSL_write(ssl, "pong", 4) == 4);
+  pump(ssl);
+  CHECK(conn_read(&peer, msg, sizeof msg) == 4 && !memcmp(msg, "pong", 4));
+  SSL_free(ssl);
+  SSL_CTX_free(ctx);
+  printf("PASS OpenSSL BIO Clever %s groups %d against %s: group 0x%04x%s\n", server ? "server" : "client", groups, list, want,
+         retry ? " after HelloRetryRequest" : "");
 }
 
 static void openssl_test(int server, int group, int auth, int alert) {
@@ -328,15 +366,23 @@ int main(void) {
   peer.st = realloc(peer.st, peer.sl);
   CHECK(peer.st && tls13_session_size() == 576);
   CHECK(tls13_state_size() == 123392 && tls13_work_size() == 37888 && tls13_keys_size() == 3072);
-  self_test();
+  self_test(2);
+  self_test(4);
   bad_signature();
   issuer_selection();
   for (int server = 0; server < 2; ++server)
-    for (int g = 1; g <= 2; ++g)
+    for (int g = 1; g <= 4; g *= 2)
       for (int auth = 0; auth <= 1; ++auth) {
         openssl_test(server, g, auth, 0);
-        rustls_test(server, g, auth);
+        if (g <= 2) rustls_test(server, g, auth);
       }
+  openssl_groups(0, 5, 1, "P-256", 0x0017, 1);
+  openssl_groups(0, 7, 7, "P-256", 0x0017, 0);
+  openssl_groups(0, 7, 4, "X25519", 0x001d, 1);
+  openssl_groups(1, 4, 0, "X25519:P-256", 0x0017, 1);
+  openssl_groups(1, 7, 0, "P-256", 0x0017, 0);
+  openssl_groups(1, 7, 0, "*P-256:*X25519", 0x001d, 0);
+  openssl_groups(1, 3, 0, "P-256:X25519", 0x001d, 1);
   openssl_exchange(1, 2, 0, 0, 1);
   openssl_test(1, 1, 2, 0);
   openssl_test(1, 1, 1, 116);

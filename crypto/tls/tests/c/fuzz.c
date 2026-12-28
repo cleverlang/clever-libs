@@ -351,6 +351,10 @@ int main(int argc, char **argv) {
     {"client, HelloRetryRequest", 1, 3, 1, 2, 0},
     {"server, HelloRetryRequest", 0, 3, 1, 2, 0},
     {"client, ECDSA P-256 chain", 1, 3, 3, 3, 1},
+    {"client, secp256r1", 1, 4, 4, 4, 0},
+    {"server, secp256r1", 0, 4, 4, 4, 0},
+    {"client, retry to secp256r1", 1, 7, 1, 4, 0},
+    {"server, retry to secp256r1", 0, 7, 1, 4, 0},
   };
   const int ns = (int)(sizeof sc / sizeof *sc);
   for (int i = 0; i < ns; i++) record(&sc[i]);

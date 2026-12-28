@@ -58,6 +58,7 @@ const ST_SRANDOM: U64 = 416u64        // server random (32)
 const ST_SID: U64 = 448u64            // legacy_session_id (up to 32)
 const ST_SIGN_PUB: U64 = 480u64       // server: its Ed25519 public key (32)
 const ST_PEER_KEY: U64 = 512u64       // the peer's certificate public key (32 or 65)
+const ST_P256_PUB: U64 = ST_PEER_KEY  // client: its P-256 share (65), sent before any certificate comes
 const ST_SNI: U64 = 640u64            // server name (client), up to SNI_MAX
 const ST_CR_CTX: U64 = 896u64         // client: CertificateRequest context, up to 255
 const ST_COOKIE: U64 = 1152u64        // HelloRetryRequest cookie, up to COOKIE_MAX
@@ -110,8 +111,11 @@ const F_NO_CHACHA: U64 = 131072u64    // server: TLS_CHACHA20_POLY1305_SHA256 is
 // ST_GROUPS, ST_SHARES
 const G_X25519: U64 = 1u64
 const G_MLKEM: U64 = 2u64             // X25519MLKEM768
+const G_P256: U64 = 4u64              // secp256r1
+const G_ALL: U64 = 7u64
 const GROUP_X25519: U64 = 0x001du64
 const GROUP_MLKEM: U64 = 0x11ecu64
+const GROUP_P256: U64 = 0x0017u64
 
 // ---- the secret store ----------------------------------------------------------------
 
@@ -120,11 +124,12 @@ const KS_X25519: U64 = 160u64         // our X25519 private key
 const KS_MLKEM_DK: U64 = 192u64       // our ML-KEM-768 decapsulation key (client, 2400)
 // The AES-128-GCM keys (gcm.clvr: round keys and GHASH powers, GCM_SCHEDULE_LEN bytes each),
 // expanded once per traffic key. They lie over the decapsulation key, which is dead (and
-// erased, by kexClientFinish) before the first traffic key is installed; a server never has one.
+// erased, by kexClientFinish or keyHandshake) before the first traffic key is installed; a
+// server never has one.
 const KS_W_GCM: U64 = KS_MLKEM_DK                       // writing
 const KS_R_GCM: U64 = KS_W_GCM +% GCM_SCHEDULE_LEN     // reading
 const KS_SHARED: U64 = 2592u64        // the key exchange's shared secret (32 or 64)
-const KS_HS: U64 = 2656u64            // handshake secret
+const KS_P256: U64 = 2656u64          // our P-256 private key (kex.clvr), when that group is used
 const KS_MASTER: U64 = 2688u64        // master secret
 const KS_C_HS: U64 = 2720u64          // client handshake traffic secret
 const KS_S_HS: U64 = 2752u64          // server handshake traffic secret
@@ -138,7 +143,8 @@ const KS_R_IV: U64 = 2960u64
 const KS_SIZE: U64 = 3072u64
 
 // the caller's entropy: [0, 32) random, [32, 64) session id, [64, 96) X25519 private key,
-// [96, 128) ML-KEM keygen d (client) or encapsulation seed m (server), [128, 160) ML-KEM z
+// [96, 128) ML-KEM keygen d (client) or encapsulation seed m (server), [128, 160) ML-KEM z.
+// The P-256 private key has no bytes here: kex.clvr derives it from all of them
 const ENTROPY_LEN: U64 = 160u64
 
 // ---- guarded access -----------------------------------------------------------------

@@ -12,6 +12,11 @@ import crypto.ec.{P256, P256Fp, P256Fn}
 // where it is never taken), and the double-scalar multiplication's window index is
 // computed with wrapping arithmetic (crypto's `5 * i + j` is an overflow site to the
 // `@noabort` prover), and so is the table lookup's digit.
+//
+// ECDH on P-256 (SEC 1 §3.3.1) for the key exchange, constant time in the private key:
+// crypto's `ecdh` with the decoding above, on crypto's own multiplication. Declassified: the
+// public key's coordinates (in crypto's `encodePublicFromSecret`) and whether the product is
+// a point, which it is for every private key that p256Scalar gives.
 
 private const NW: U32 = 52u32        // 64 * 4 / 5 + 1 windows of five bits
 
@@ -53,20 +58,26 @@ private fun mul2(p: P256.Point, k1: Array<U64, 4>, q: P256.Point, k2: Array<U64,
   r
 }
 
-// The signature (r, s) (big-endian, 32 bytes each) of the hash e (32 bytes) under the
-// public key pub = 04 || x || y, which must be on the curve with canonical coordinates.
-fun p256Verify(pub: &Array<U8, 65>, e: &Array<U8, 32>, r: &Array<U8, 32>, s: &Array<U8, 32>): Bool {
-  if (pub[0] != 4u8) { return false }
+// The point b = 04 || x || y: ok when the form is the uncompressed one, both coordinates are
+// canonical (below p) and it is on the curve (which has no other subgroup to check for).
+private fun decode(b: &Array<U8, 65>): P256.CheckedPoint {
+  if (b[0] != 4u8) { return P256.CheckedPoint(false, P256.IDENTITY) }
   var xb: Array<U8, 32> = [0; 32]
   var yb: Array<U8, 32> = [0; 32]
   for (i in 0u64 until 32u64) {
-    xb[i] = pub[1u64 +% i]
-    yb[i] = pub[33u64 +% i]
+    xb[i] = b[1u64 +% i]
+    yb[i] = b[33u64 +% i]
   }
   val x = P256Fp.fromBytes(xb)
   val y = P256Fp.fromBytes(yb)
-  if (!x.ok || !y.ok || !P256.onCurve(x.v, y.v)) { return false }
-  val q = P256.fromAffine(x.v, y.v)
+  P256.CheckedPoint(x.ok && y.ok && P256.onCurve(x.v, y.v), P256.fromAffine(x.v, y.v))
+}
+
+// The signature (r, s) (big-endian, 32 bytes each) of the hash e (32 bytes) under the
+// public key pub = 04 || x || y, which must be on the curve with canonical coordinates.
+fun p256Verify(pub: &Array<U8, 65>, e: &Array<U8, 32>, r: &Array<U8, 32>, s: &Array<U8, 32>): Bool {
+  val q = decode(pub)
+  if (!q.ok) { return false }
   val rr = P256Fn.fromBytes(r)
   val ss = P256Fn.fromBytes(s)
   if (!rr.ok || !ss.ok || P256Fn.isZero(rr.v) || P256Fn.isZero(ss.v)) { return false }
@@ -87,8 +98,45 @@ fun p256Verify(pub: &Array<U8, 65>, e: &Array<U8, 32>, r: &Array<U8, 32>, s: &Ar
   val w = P256Fn.inv(ss.v)
   val u1 = P256Fn.fromMont(P256Fn.mul(em, w))
   val u2 = P256Fn.fromMont(P256Fn.mul(rr.v, w))
-  val rp = mul2(P256.G, u1, q, u2)
+  val rp = mul2(P256.G, u1, q.p, u2)
   val a = P256.toAffine(rp)
   if (!a.ok) { return false }
   P256Fn.eq(P256.reduceToScalar(P256Fp.fromMont(a.p.x)), P256Fn.fromMont(rr.v))
+}
+
+// ---- ECDH: the private key is secret ----
+
+private inline fun limbs(d: &Array<Secret<U8>, 32>): Array<Secret<U64>, 4> =
+  [d.loadBe64(24u64), d.loadBe64(16u64), d.loadBe64(8u64), d.loadBe64(0u64)]
+
+// A private key d in [1, n - 1] (n the group order; big-endian) from 48 uniform bytes: their
+// integer mod n, and 1 for 0. Each residue's probability is within 2^-384 of 1 / n, so the
+// distance from uniform is below 2^-128 (FIPS 186-5 §A.2.1 asks for 64 bits more than n
+// has; these are 128), and there is no candidate to reject and no verdict to declassify.
+fun p256Scalar(d: &mut Array<Secret<U8>, 32>, wide: &Array<Secret<U8>, 48>) {
+  // hi 2^256 + lo, where 2^256 is the fields' Montgomery factor: hi 2^256 mod n is `toMont`
+  val hi: Array<Secret<U64>, 4> = [wide.loadBe64(8u64), wide.loadBe64(0u64), 0u64, 0u64]
+  val lo: Array<Secret<U64>, 4> =
+    [wide.loadBe64(40u64), wide.loadBe64(32u64), wide.loadBe64(24u64), wide.loadBe64(16u64)]
+  val k = P256Fn.addSecret(P256Fn.toMontSecret(hi), P256Fn.fromMontSecret(P256Fn.toMontSecret(lo)))
+  d.storeBe64(24u64, select(P256Fn.isZeroSecret(k), 1u64, k[0]))
+  d.storeBe64(16u64, k[1])
+  d.storeBe64(8u64, k[2])
+  d.storeBe64(0u64, k[3])
+}
+
+// pub = 04 || x || y of [d] G for d in [1, n - 1]; false (and no point) for d = 0
+fun p256Public(pub: &mut Array<U8, 65>, d: &Array<Secret<U8>, 32>): Bool =
+  P256.encodePublicFromSecret(pub, P256.mulSecret(P256.gSecret(), limbs(d)))
+
+// out = the x coordinate of [d] Q (big-endian) for d in [1, n - 1] and the peer's public key
+// Q = pub; false, and out untouched, when pub is no point in the uncompressed form (public:
+// nothing is multiplied then), and false for d = 0, the only d below n that gives no point
+fun p256Ecdh(out: &mut Array<Secret<U8>, 32>, d: &Array<Secret<U8>, 32>, pub: &Array<U8, 65>): Bool {
+  val q = decode(pub)
+  if (!q.ok) { return false }
+  val a = P256.toAffineSecret(P256.mulSecret(P256.toSecretPoint(q.p), limbs(d)))
+  val x = P256Fp.toBytesSecret(a.p.x)
+  for (i in 0u64 until 32u64) { out[i] = x[i] }
+  declassify(a.ok)
 }

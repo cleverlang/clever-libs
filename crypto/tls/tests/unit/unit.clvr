@@ -1,7 +1,8 @@
 package unit
 
 import tls13.{hmac, hkdfExtract, hkdfExpand, expandLabel, sha512Two, sha256Secret, aeadSeal, aeadOpen,
-  innerEnd, ed25519Sign, ed25519PublicKey, ed25519Verify, p256Verify, mlkemKeygen, mlkemEncaps,
+  innerEnd, ed25519Sign, ed25519PublicKey, ed25519Verify, p256Verify, p256Public, p256Ecdh, p256Scalar,
+  p256Private, KS_ENTROPY, KS_P256, mlkemKeygen, mlkemEncaps,
   mlkemDecaps, thInit, thUpdate, thFinal, sha256Pub, sha512Pub}
 import tls13.{thReset, thAddWk, thHrrRestart, thHash, keyHandshake, keyApplication, finishedMac, installKeys,
   stSet, ST_SHARED_LEN, ST_SIZE, KS_SHARED, KS_C_HS, KS_S_HS, KS_MASTER, KS_C_AP, KS_S_AP, KS_W_KEY, KS_W_IV}
@@ -83,6 +84,25 @@ export fun unit_ed_verify(pk: &Array<U8, 32>, sig: &Array<U8, 64>, msg: &Bytes):
 @noabort(strict)
 export fun unit_p256_verify(pk: &Array<U8, 65>, e: &Array<U8, 32>, r: &Array<U8, 32>, s: &Array<U8, 32>): Bool =
   p256Verify(pk, e, r, s)
+
+@noabort(strict)
+export fun unit_p256_public(pub: &mut Array<U8, 65>, d: &Array<Secret<U8>, 32>): Bool = p256Public(pub, d)
+
+@noabort(strict)
+export fun unit_p256_ecdh(out: &mut Array<Secret<U8>, 32>, d: &Array<Secret<U8>, 32>, pub: &Array<U8, 65>): Bool =
+  p256Ecdh(out, d, pub)
+
+@noabort(strict)
+export fun unit_p256_scalar(d: &mut Array<Secret<U8>, 32>, wide: &Array<Secret<U8>, 48>) { p256Scalar(d, wide) }
+
+// the P-256 private key the key exchange makes from the caller's entropy
+@noabort(strict)
+export fun unit_p256_private(d: &mut Array<Secret<U8>, 32>, entropy: &Array<Secret<U8>, 160>) {
+  var ks: Array<Secret<U8>, 3072> = [0; 3072]
+  for (i in 0u64 until 160u64) { ks[KS_ENTROPY + i] = entropy[i] }
+  p256Private(ks)
+  for (i in 0u64 until 32u64) { d[i] = ks[KS_P256 + i] }
+}
 
 @noabort(strict)
 export fun unit_mlkem_keygen(ek: &mut Array<U8, 1184>, dk: &mut Array<Secret<U8>, 2400>, d: &Array<Secret<U8>, 32>,

@@ -11,7 +11,8 @@ import self.wire.*
 //
 // What is negotiated: TLS 1.3 only (supported_versions), TLS_AES_128_GCM_SHA256 or
 // TLS_CHACHA20_POLY1305_SHA256 (AES-128-GCM preferred only where it runs on the AES and
-// carry-less multiply instructions, `aesHardware()`), X25519MLKEM768 and/or X25519, Ed25519 (0x0807) for the server's signature and
+// carry-less multiply instructions, `aesHardware()`), X25519MLKEM768, X25519 and/or secp256r1
+// (in that order in our ClientHello), Ed25519 (0x0807) for the server's signature and
 // Ed25519 or ecdsa_secp256r1_sha256 (0x0403) accepted from either peer, optional PSK-DHE
 // resumption or client certificates, no early data. Middlebox compatibility (§D.4): a 32-byte legacy_session_id, one
 // ChangeCipherSpec sent, the peer's ignored during the handshake.
@@ -64,7 +65,8 @@ const EARLY_SKIP_MAX: U64 = 65536u64 // bytes of undecryptable early data a serv
 private const DOWNGRADE: Array<U8, 7> = [0x44u8, 0x4fu8, 0x57u8, 0x4eu8, 0x47u8, 0x52u8, 0x44u8]   // "DOWNGRD"
 
 inline fun groupBit(g: U64): U64 =
-  if (g == GROUP_X25519) { G_X25519 } else if (g == GROUP_MLKEM) { G_MLKEM } else { 0u64 }
+  if (g == GROUP_X25519) { G_X25519 } else if (g == GROUP_MLKEM) { G_MLKEM }
+  else if (g == GROUP_P256) { G_P256 } else { 0u64 }
 
 // ---- writing messages into the work buffer (out-of-range writes are dropped; callers
 // check the final length) ----
@@ -339,12 +341,13 @@ fun buildClientHello(st: &Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>): 
     p = putSt(wk, p, st, ST_SNI, sni)
   }
   val groups = stGet(st, ST_GROUPS)
-  val ng = (groups & 1u64) +% ((groups >> 1) & 1u64)
+  val ng = (groups & 1u64) +% ((groups >> 1) & 1u64) +% ((groups >> 2) & 1u64)
   p = put16(wk, p, EXT_SUPPORTED_GROUPS)
   p = put16(wk, p, 2u64 +% 2u64 *% ng)
   p = put16(wk, p, 2u64 *% ng)
   if ((groups & G_MLKEM) != 0u64) { p = put16(wk, p, GROUP_MLKEM) }
   if ((groups & G_X25519) != 0u64) { p = put16(wk, p, GROUP_X25519) }
+  if ((groups & G_P256) != 0u64) { p = put16(wk, p, GROUP_P256) }
   p = put16(wk, p, EXT_SIGNATURE_ALGORITHMS)
   p = put16(wk, p, 6u64)
   p = put16(wk, p, 4u64)
@@ -356,7 +359,8 @@ fun buildClientHello(st: &Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>): 
   p = put16(wk, p, TLS13)
   val shares = stGet(st, ST_SHARES)
   val size = (if ((shares & G_MLKEM) != 0u64) { 4u64 +% MLKEM_SHARE_C } else { 0u64 }) +%
-    (if ((shares & G_X25519) != 0u64) { 36u64 } else { 0u64 })
+    (if ((shares & G_X25519) != 0u64) { 36u64 } else { 0u64 }) +%
+    (if ((shares & G_P256) != 0u64) { 4u64 +% P256_SHARE } else { 0u64 })
   p = put16(wk, p, EXT_KEY_SHARE)
   p = put16(wk, p, size +% 2u64)
   p = put16(wk, p, size)
@@ -369,6 +373,11 @@ fun buildClientHello(st: &Bytes, wk: &mut Bytes, ks: &Array<Secret<U8>, 3072>): 
     p = put16(wk, p, GROUP_X25519)
     p = put16(wk, p, 32u64)
     p = putSt(wk, p, st, ST_KS_PUB +% EK_LEN, 32u64)
+  }
+  if ((shares & G_P256) != 0u64) {
+    p = put16(wk, p, GROUP_P256)
+    p = put16(wk, p, P256_SHARE)
+    p = putSt(wk, p, st, ST_P256_PUB, P256_SHARE)
   }
   val cl = stGet(st, ST_COOKIE_LEN)
   if (cl > 0u64 && cl <= COOKIE_MAX) {
@@ -486,6 +495,7 @@ private fun clientServerHello(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Sec
         return A_ILLEGAL_PARAMETER
       }
       if (bit == G_MLKEM) { kexClientMlkem(st, ks) }
+      if (bit == G_P256) { kexClientP256(st, ks) }
       stSet(st, ST_SHARES, bit)
       stSet(st, ST_PH_AUX, group)
     }
@@ -818,6 +828,9 @@ private fun clientFinished(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret
 
 // ---- the server ----
 
+// a server's choice so far that a later group of the client's replaces: none, or P-256
+inline fun yields(g: U64): Bool = g == 0u64 || g == GROUP_P256
+
 // ClientHello (§4.1.2): a group with a share (or a HelloRetryRequest for one), then the
 // whole first flight
 private fun serverClientHello(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>, m: U64, ml: U64): U64 {
@@ -876,7 +889,8 @@ private fun serverClientHello(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Sec
   var nameLen = 0u64
   var x = e
   var n = 0u64
-  // the client's groups we allow, in its order, and its shares
+  // the first of the client's groups that we allow, and of its shares; P-256 gives way to any
+  // later one
   var prefFirst = 0u64
   var shareGroup = 0u64
   var shareAt = 0u64
@@ -899,7 +913,7 @@ private fun serverClientHello(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Sec
       if (l < 4u64 || gl != l -% 2u64 || (gl & 1u64) != 0u64) { return A_DECODE_ERROR }
       for (i in 0u64 until gl / 2u64) {
         val g = rd16(st, d +% 2u64 +% 2u64 *% i)
-        if (prefFirst == 0u64 && (groupBit(g) & allowed) != 0u64) { prefFirst = g }
+        if (yields(prefFirst) && (groupBit(g) & allowed) != 0u64) { prefFirst = g }
       }
       seenGroups = true
     } else if (t == EXT_SIGNATURE_ALGORITHMS) {
@@ -922,8 +936,8 @@ private fun serverClientHello(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Sec
         if (el == 0u64 || el > kEnd - y - 4u64) { return A_DECODE_ERROR }
         val bit = groupBit(g)
         if ((seenMask & bit) != 0u64) { return A_ILLEGAL_PARAMETER }   // a group twice
-        seenMask = seenMask | bit
-        if (shareGroup == 0u64 && (bit & allowed) != 0u64) {
+        if (bit != G_P256 || (allowed & G_P256) != 0u64) { seenMask = seenMask | bit }   // (P-256: where allowed)
+        if (yields(shareGroup) && (bit & allowed) != 0u64) {
           shareGroup = g
           shareAt = y +% 4u64
           shareLen = el
@@ -1043,7 +1057,7 @@ private fun serverHelloRetry(st: &mut Bytes, wk: &mut Bytes, ks: &Array<Secret<U
 // and Finished under the server's handshake key; the application keys
 private fun serverFlight(st: &mut Bytes, wk: &mut Bytes, ks: &mut Array<Secret<U8>, 3072>): U64 {
   val group = stGet(st, ST_GROUP)
-  val shareLen = if (group == GROUP_MLKEM) { MLKEM_SHARE_S } else { 32u64 }
+  val shareLen = if (group == GROUP_MLKEM) { MLKEM_SHARE_S } else if (group == GROUP_P256) { P256_SHARE } else { 32u64 }
   wr8(wk, WK_MSG, HT_SERVER_HELLO)
   var p = putServerHelloHead(st, wk, false, WK_MSG +% 1u64)
   p = put16(wk, p, 14u64 +% shareLen +% (if (hasFlag(st, F_RESUMED)) { 6u64 } else { 0u64 }))
@@ -1228,7 +1242,8 @@ law one_message_per_phase(p: U64, t: U64, u: U64, c: Bool): !accepts(p, t, c) ||
   proof by bv
 
 // A group's bit is a single bit, and different groups have different bits
-law group_bits(g: U64, h: U64): (groupBit(g) == 0u64 || groupBit(g) == G_X25519 || groupBit(g) == G_MLKEM) &&
+law group_bits(g: U64, h: U64): (groupBit(g) == 0u64 || groupBit(g) == G_X25519 || groupBit(g) == G_MLKEM ||
+  groupBit(g) == G_P256) &&
   (groupBit(g) == 0u64 || groupBit(g) != groupBit(h) || g == h)
   proof by bv
 

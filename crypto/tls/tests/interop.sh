@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Live TCP interop of the engine (tools/tls_cli) with OpenSSL 4.1.0 (s_server, s_client)
-# and rustls (bench/rust's rustls_peer), both directions, both groups, application data
-# and KeyUpdate both ways, HelloRetryRequest both ways, the three kinds of server
+# and rustls (bench/rust's rustls_peer), both directions, both X25519 groups (secp256r1 with
+# OpenSSL only), application data and KeyUpdate both ways, HelloRetryRequest both ways, the three kinds of server
 # certificate the client verifies (Ed25519 by an Ed25519 CA, P-256 by an Ed25519 CA,
 # Ed25519 by a P-256 CA), and two refusals.
 #
@@ -36,9 +36,10 @@ verdict() { # name ok
 show() { sed "s/^/    $1: /" "$2"; }
 osgroup() { case $1 in 1) echo X25519;; 2) echo X25519MLKEM768;; 3) echo X25519MLKEM768:X25519;; esac; }
 
-# our side negotiated what was asked for: suite_is LOG SUITE; group_is LOG X25519|X25519MLKEM768
+# our side negotiated what was asked for: suite_is LOG SUITE; group_is LOG X25519|X25519MLKEM768|P-256
+group_code() { case $1 in X25519) echo 0x001d;; P-256) echo 0x0017;; *) echo 0x11ec;; esac; }
 suite_is() { grep -q "suite $2\$" "$1" || { echo "    not $2"; return 1; }; }
-group_is() { grep -q "group $([[ $2 == X25519 ]] && echo 0x001d || echo 0x11ec)" "$1" || { echo "    not $2"; return 1; }; }
+group_is() { grep -q "group $(group_code $2)" "$1" || { echo "    not $2"; return 1; }; }
 AES=TLS_AES_128_GCM_SHA256
 CHACHA=TLS_CHACHA20_POLY1305_SHA256
 
@@ -71,6 +72,8 @@ c_os "clever client -> openssl s_server, X25519, P-256 cert, KeyUpdate" X25519 p
 c_os "clever client -> openssl s_server, Ed25519 cert by a P-256 CA" X25519MLKEM768 ed25519-by-p256.pem ed25519.key.pem ca-p256.der
 c_os "clever client (X25519 share) -> openssl s_server X25519MLKEM768: HelloRetryRequest" X25519MLKEM768 ed25519.pem ed25519.key.pem ca.der --groups 3 --shares 1
 c_os "clever client (X25519MLKEM768 share) -> openssl s_server X25519: HelloRetryRequest" X25519 ed25519.pem ed25519.key.pem ca.der --groups 3 --shares 2 --key-update
+c_os "clever client -> openssl s_server, P-256, KeyUpdate" P-256 p256.pem p256.key.pem ca.der --groups 4 --key-update
+c_os "clever client (X25519 share) -> openssl s_server P-256: HelloRetryRequest" P-256 ed25519.pem ed25519.key.pem ca.der --groups 7 --shares 1 --key-update
 for g in X25519 X25519MLKEM768; do
   CS=$AES c_os "clever client -> openssl s_server, $g, AES-128-GCM" $g ed25519.pem ed25519.key.pem ca.der
   CS=$AES c_os "clever client -> openssl s_server, $g, AES-128-GCM, KeyUpdate" $g ed25519.pem ed25519.key.pem ca.der --key-update
@@ -128,6 +131,8 @@ os_c "openssl s_client {keyup:req} -> clever server, X25519MLKEM768" 3 X25519MLK
 # after the server's KeyUpdate has arrived)
 os_c "openssl s_client -> clever server --key-update (server's KeyUpdate), X25519MLKEM768" 3 X25519MLKEM768 "printf 'first\\n'; sleep 0.5; printf 'second\\n'" 'second' --key-update
 os_c "openssl s_client (X25519 share) -> clever server X25519MLKEM768 only: HelloRetryRequest" 2 X25519:X25519MLKEM768 "printf 'after retry\\n'" 'after retry'
+os_c "openssl s_client {keyup:req} -> clever server, P-256" 7 P-256 "printf 'first\\n{keyup:req}\\nafter key update\\n'" 'after key update' -- -adv
+os_c "openssl s_client (X25519 share) -> clever server P-256 only: HelloRetryRequest" 4 X25519:P-256 "printf 'after retry\\n'" 'after retry'
 # the server's suite choice: AES-128-GCM above; ChaCha20-Poly1305 when it is all the client
 # offers, or when the client lists it first (a client without AES instructions)
 OS_CS=TLS_CHACHA20_POLY1305_SHA256 OS_WANT=TLS_CHACHA20_POLY1305_SHA256 \
