@@ -13,7 +13,7 @@
  *     KeyUpdate asking for the peer's after the first line. Ends at the client's
  *     close_notify (answered) or EOF. Exit 0 on a clean close after at least one line.
  *
- * G and S: 1 X25519, 2 X25519MLKEM768, 3 both (default 3; S defaults to G). The status
+ * G and S: the sum of 1 X25519, 2 X25519MLKEM768, 4 secp256r1 (default 3; S defaults to G). The status
  * line on stderr names the group, whether a HelloRetryRequest happened, and alerts.
  */
 #include <arpa/inet.h>

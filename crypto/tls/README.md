@@ -54,7 +54,13 @@ without the engine's output buffer; send them after everything `tls13_output` ga
 See the [API and status layout](src/api.clvr).
 
 The group and share masks in the example offer both X25519 and
-X25519MLKEM768. The server signs with Ed25519. The client accepts Ed25519
+X25519MLKEM768. The bits are 1 X25519, 2 X25519MLKEM768 and 4 secp256r1, the
+last for peers that offer only P-256: with groups 7 and shares 3 a client
+reaches those servers at the cost of one HelloRetryRequest. A server takes
+secp256r1 only when the client sent no share for another accepted group, and
+asks for it only when the client names no other accepted group.
+
+The server signs with Ed25519. The client accepts Ed25519
 or ECDSA P-256 certificates against one anchor, not a general chain. An
 empty server name disables SNI and hostname verification; zero time disables
 validity-period checks. Use fresh cryptographic entropy for every connection.

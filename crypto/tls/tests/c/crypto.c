@@ -14,6 +14,11 @@
  *                                   rejected
  *   ECDSA P-256 verification        EVP signatures of random keys and digests accepted,
  *                                   flipped ones rejected
+ *   ECDH on P-256 (p256.clvr)        RFC 5903 §8.1 and the first NIST CAVP vector; EC_POINT_mul
+ *                                   on random and edge scalars; points of a wrong form, out
+ *                                   of range or off the curve refused
+ *   P-256 private keys (p256, kex)   BN_mod of random and edge integers; EVP's HKDF of the
+ *                                   entropy
  *   ML-KEM-768 (mlkem.clvr)          crypto's mlkem768Keygen/Encaps/Decaps: the same keys,
  *                                   ciphertexts and shared secrets, implicit rejection too
  *   SHA-256 streaming, SHA-512      EVP digests of random messages and splits
@@ -30,6 +35,8 @@
 #include <openssl/evp.h>
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
+#include <openssl/kdf.h>
+#include <openssl/objects.h>
 #include <openssl/param_build.h>
 
 #include "unit.h"
@@ -316,6 +323,163 @@ static void test_p256(int rounds) {
   }
 }
 
+/* ---- ECDH on P-256 ---- */
+
+static const char *P256_N = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+static const char *P256_P = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff";
+
+/* OpenSSL's [d] Q (Q = NULL: the generator), uncompressed */
+static int ref_p256_mul(uint8_t out[65], const uint8_t d[32], const uint8_t *q) {
+  EC_GROUP *g = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1);
+  EC_POINT *p = EC_POINT_new(g), *r = EC_POINT_new(g);
+  BIGNUM *k = BN_bin2bn(d, 32, NULL);
+  int ok = (!q || EC_POINT_oct2point(g, p, q, 65, NULL)) &&
+           (q ? EC_POINT_mul(g, r, NULL, p, k, NULL) : EC_POINT_mul(g, r, k, NULL, NULL, NULL)) &&
+           EC_POINT_point2oct(g, r, POINT_CONVERSION_UNCOMPRESSED, out, 65, NULL) == 65;
+  BN_free(k); EC_POINT_free(p); EC_POINT_free(r); EC_GROUP_free(g);
+  return ok;
+}
+
+/* wide mod n, 1 for 0, by BN_mod */
+static void ref_p256_scalar(uint8_t d[32], const uint8_t wide[48]) {
+  BN_CTX *c = BN_CTX_new();
+  BIGNUM *w = BN_bin2bn(wide, 48, NULL), *n = NULL, *r = BN_new();
+  BN_hex2bn(&n, P256_N);
+  BN_mod(r, w, n, c);
+  if (BN_is_zero(r)) BN_one(r);
+  BN_bn2binpad(r, d, 32);
+  BN_free(w); BN_free(n); BN_free(r); BN_CTX_free(c);
+}
+
+/* out = n * mul + add, 48 bytes */
+static void n_times(uint8_t out[48], const char *mul_hex, long add) {
+  BN_CTX *c = BN_CTX_new();
+  BIGNUM *n = NULL, *m = NULL, *r = BN_new();
+  BN_hex2bn(&n, P256_N); BN_hex2bn(&m, mul_hex);
+  BN_mul(r, n, m, c);
+  if (add < 0) BN_sub_word(r, (BN_ULONG)-add); else BN_add_word(r, (BN_ULONG)add);
+  BN_bn2binpad(r, out, 48);
+  BN_free(n); BN_free(m); BN_free(r); BN_CTX_free(c);
+}
+
+static void test_p256_ecdh(int rounds) {
+  static const char *v[][4] = {   /* our private key, our public key, the peer's, the shared x */
+    {"c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433",   /* RFC 5903 §8.1, initiator */
+     "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3",
+     "04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab",
+     "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de"},
+    {"c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53",   /* responder */
+     "04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab",
+     "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3",
+     "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de"},
+    {"7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534",   /* NIST CAVP ECC CDH, P-256, COUNT 0 */
+     "04ead218590119e8876b29146ff89ca61770c4edbbf97d38ce385ed281d8a6b23028af61281fd35e2fa7002523acc85a429cb06ee6648325389f59edfce1405141",
+     "04700c48f77f56584c5cc632ca65640db91b6bacce3a4df6b42ce7cc838833d287db71e509e3fd9b060ddb20ba5c51dcc5948d46fbf640dfe0441782cab85fa4ac",
+     "46fc62106420ff012e54a434fbdd2d25ccc5852060561e68040dd7778997bd7b"},
+  };
+  uint8_t d[32], pub[65], want[65], peer[65], ss[32];
+  for (int i = 0; i < 3; i++) {
+    unhex(d, v[i][0]); unhex(want, v[i][1]); unhex(peer, v[i][2]);
+    CHECK(unit_p256_public(pub, d) && !memcmp(pub, want, 65), "p256 ecdh: vector %d public key", i);
+    unhex(want, v[i][3]);
+    CHECK(unit_p256_ecdh(ss, d, peer) && !memcmp(ss, want, 32), "p256 ecdh: vector %d shared secret", i);
+  }
+
+  /* the scalars at the windows' edges and near the order, then random ones */
+  static const char *edge[] = {"01", "02", "0f", "10", "11", "1f", "20", "21", "0200", "0210", "03ff",
+    "8000000000000000000000000000000000000000000000000000000000000000",
+    "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550",
+    "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f",
+    "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632541",
+    "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632531",
+    "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632530"};
+  const int ne = (int)(sizeof edge / sizeof *edge);
+  for (int r = 0; r < ne + rounds * 100; r++) {
+    uint8_t q[65], k[32], wide[48];
+    memset(d, 0, 32);
+    if (r < ne) { size_t n = strlen(edge[r]) / 2; unhex(d + 32 - n, edge[r]); }
+    else { fill(wide, 48); unit_p256_scalar(d, wide); }
+    fill(k, 32); k[0] = 1;
+    CHECK(ref_p256_mul(q, k, NULL) && ref_p256_mul(want, d, NULL), "p256 ecdh: reference");
+    CHECK(unit_p256_public(pub, d) && !memcmp(pub, want, 65), "p256 ecdh: public key == EC_POINT_mul (%d)", r);
+    CHECK(ref_p256_mul(want, d, q), "p256 ecdh: reference");
+    CHECK(unit_p256_ecdh(ss, d, q) && !memcmp(ss, want + 1, 32), "p256 ecdh: shared secret == EC_POINT_mul (%d)", r);
+  }
+
+  /* points with a small coordinate: taken as they are, refused with p added to it */
+  static const char *small[][2] = {   /* the point, and the same with x + p or y + p */
+    {"040000000000000000000000000000000000000000000000000000000000000005459243b9aa581806fe913bce99817ade11ca503c64d9a3c533415c083248fbcc",
+     "04ffffffff00000001000000000000000000000001000000000000000000000004459243b9aa581806fe913bce99817ade11ca503c64d9a3c533415c083248fbcc"},
+    {"0409e78d4ef60d05f750f6636209092bc43cbdd6b47e11a9de20a9feb2a50bb96c0000000000000000000000000000000000000000000000000000000000000001",
+     "0409e78d4ef60d05f750f6636209092bc43cbdd6b47e11a9de20a9feb2a50bb96cffffffff00000001000000000000000000000001000000000000000000000000"},
+    {"04000000000000000000000000000000000000000000000000000000000000000066485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4",
+     "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffff66485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4"},
+  };
+  unhex(d, v[0][0]);
+  for (int i = 0; i < 3; i++) {
+    unhex(peer, small[i][0]);
+    CHECK(unit_p256_ecdh(ss, d, peer) && ref_p256_mul(want, d, peer) && !memcmp(ss, want + 1, 32), "p256 ecdh: small coordinate %d", i);
+    unhex(peer, small[i][1]);
+    memset(ss, 0xAA, 32); memset(want, 0xAA, 32);
+    CHECK(!unit_p256_ecdh(ss, d, peer) && !memcmp(ss, want, 32), "p256 ecdh: coordinate + p accepted (%d)", i);
+  }
+  /* every other first byte, a changed coordinate, zeros */
+  for (int i = 0; i < 256 + 200; i++) {
+    unhex(peer, v[0][2]);
+    if (i == 4) memset(peer, 0, 65);
+    else if (i < 256) peer[0] = (uint8_t)i;
+    else if (i == 256) memset(peer + 1, 0, 64);
+    else if (i == 257) memset(peer + 1, 0xff, 64);
+    else peer[1 + rnd() % 64] ^= (uint8_t)(1 << (rnd() % 8));
+    memset(ss, 0xAA, 32); memset(want, 0xAA, 32);
+    CHECK(!unit_p256_ecdh(ss, d, peer) && !memcmp(ss, want, 32), "p256 ecdh: wrong point %d accepted", i);
+  }
+  memset(d, 0, 32);
+  unhex(peer, v[0][2]);
+  CHECK(!unit_p256_public(pub, d) && !unit_p256_ecdh(ss, d, peer), "p256 ecdh: private key 0");
+}
+
+/* the reduction of 48 bytes to a private key, and the derivation of those from the entropy */
+static void test_p256_private(int rounds) {
+  uint8_t wide[48], d[32], want[32];
+  static const char *mul[] = {"00", "01", "02", "80000000000000000000000000000000", "ffffffffffffffffffffffffffffffff",
+                              "0100000000ffffffff00000000000000", "01000000000000000000000000000000"};
+  for (int i = 0; i < 7; i++)
+    for (long a = i ? -2 : 0; a <= 2; a++) {
+      n_times(wide, mul[i], a);
+      unit_p256_scalar(d, wide); ref_p256_scalar(want, wide);
+      CHECK(!memcmp(d, want, 32), "p256 scalar: n * %s + %ld", mul[i], a);
+    }
+  for (int r = 0; r < 4 + rounds * 2000; r++) {
+    fill(wide, 48);
+    if (r == 0) memset(wide, 0xff, 48);
+    if (r == 1) { memset(wide, 0, 16); memset(wide + 16, 0xff, 32); }
+    if (r == 2) { memset(wide, 0xff, 16); memset(wide + 16, 0, 32); }
+    if (r == 3) { memset(wide, 0, 48); wide[15] = 1; }
+    unit_p256_scalar(d, wide); ref_p256_scalar(want, wide);
+    CHECK(!memcmp(d, want, 32), "p256 scalar == BN_mod (%d)", r);
+  }
+  for (int r = 0; r < rounds * 50; r++) {
+    uint8_t ent[160];
+    fill(ent, 160);
+    /* HKDF-SHA256, no salt, the info RFC 8446's HkdfLabel: 48 bytes, "tls13 secp256r1", "" */
+    uint8_t info[19] = {0, 48, 15};
+    memcpy(info + 3, "tls13 secp256r1", 15); info[18] = 0;
+    EVP_KDF *kdf = EVP_KDF_fetch(NULL, "HKDF", NULL);
+    EVP_KDF_CTX *c = EVP_KDF_CTX_new(kdf);
+    OSSL_PARAM p[] = {
+      OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, "SHA256", 0),
+      OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, ent, 160),
+      OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, info, 19), OSSL_PARAM_construct_end()};
+    CHECK(EVP_KDF_derive(c, wide, 48, p) == 1, "p256 private key: EVP HKDF");
+    EVP_KDF_CTX_free(c); EVP_KDF_free(kdf);
+    ref_p256_scalar(want, wide);
+    unit_p256_private(d, ent);
+    CHECK(!memcmp(d, want, 32), "p256 private key == HKDF of the entropy mod n");
+  }
+}
+
 /* ---- ML-KEM-768 ---- */
 
 static void test_mlkem(int rounds) {
@@ -365,6 +529,8 @@ int main(int argc, char **argv) {
   test_ed25519(rounds);
   test_x25519_base(rounds);
   test_p256(rounds);
+  test_p256_ecdh(rounds);
+  test_p256_private(rounds);
   test_mlkem(rounds);
   test_hashes(rounds);
   printf("crypto: %d checks, %d failures\n", checks, failures);

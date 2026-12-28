@@ -29,6 +29,7 @@ kex.clvr x25519Shared 1
 mlkem.clvr mlkemKeygen 2
 mlkem.clvr mlkemEncaps 1
 mlkem.clvr mlkemDecaps 1
+p256.clvr p256Ecdh 1
 record.clvr recordNonce 1
 record.clvr innerEnd 1
 record.clvr highBytePub 1
