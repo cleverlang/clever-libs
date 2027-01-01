@@ -16,6 +16,8 @@ The [Direct LLVM distribution pipeline](tools/ffi/ship.py) compiles CleverLang s
 | [`crypto/auth`](crypto/auth) | CBOR / CTAP2 canonical encoding and authentication primitives *(preview)* |
 | [`crypto/ssh`](crypto/ssh) | SSHv2 transport and authentication core *(preview)* |
 | [`crypto/wg`](crypto/wg) | WireGuard protocol core *(preview)* |
+| [`crypto/kdf`](crypto/kdf) | HMAC, HKDF and PBKDF2 over SHA-256 *(preview)* |
+| [`crypto/sasl`](crypto/sasl) | SCRAM-SHA-256 client (RFC 5802, RFC 7677) and ASCII SASLprep *(preview)* |
 
 > See [`SECURITY.md`](SECURITY.md) for cryptographic audit status and vulnerability reporting.
 

@@ -1,0 +1,9 @@
+[package]
+name = "kat"
+
+[deps]
+kdf = { path = "../.." }
+
+[[bin]]
+name = "kat"
+entry = "main.clvr"

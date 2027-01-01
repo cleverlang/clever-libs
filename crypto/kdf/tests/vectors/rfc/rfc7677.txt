@@ -1,0 +1,36 @@
+# https://www.rfc-editor.org/rfc/rfc7677.txt
+# RFC 7677 section 3 (example exchange)
+3.  SCRAM-SHA-256 and SCRAM-SHA-256-PLUS
+
+   The SCRAM-SHA-256 and SCRAM-SHA-256-PLUS SASL mechanisms are defined
+   in the same way that SCRAM-SHA-1 and SCRAM-SHA-1-PLUS are defined in
+   [RFC5802], except that the hash function for HMAC() and H() uses
+   SHA-256 instead of SHA-1 [RFC6234].
+
+   For the SCRAM-SHA-256 and SCRAM-SHA-256-PLUS SASL mechanisms, the
+   hash iteration-count announced by a server SHOULD be at least 4096.
+
+
+
+
+Hansen                       Standards Track                    [Page 2]
+
+RFC 7677          SASL SCRAM-SHA-256/SCRAM-SHA-256-PLUS    November 2015
+
+
+   The GSS-API mechanism OID for SCRAM-SHA-256 is 1.3.6.1.5.5.18 (see
+   Section 5).
+
+   This is a simple example of a SCRAM-SHA-256 authentication exchange
+   when the client doesn't support channel bindings.  The username
+   'user' and password 'pencil' are being used.
+
+   C: n,,n=user,r=rOprNGfwEbeRWgbNEkqO
+
+   S: r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,
+      s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096
+
+   C: c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,
+      p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=
+
+   S: v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=

@@ -1,0 +1,9 @@
+[package]
+name = "refusals"
+
+[deps]
+kdf = { path = "../.." }
+
+[[bin]]
+name = "refusals"
+entry = "main.clvr"

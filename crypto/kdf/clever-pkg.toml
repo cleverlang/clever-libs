@@ -1,0 +1,6 @@
+[registry]
+name = "kdf"
+version = "0.1.0"
+description = "HMAC-SHA-256 (RFC 2104), HKDF-SHA-256 (RFC 5869) and PBKDF2-HMAC-SHA-256 (RFC 8018) in pure CleverLang: secret-typed keys and outputs; prepared HMAC keys; @noabort(strict) exports; no dependencies"
+license = "Apache-2.0 WITH LLVM-exception"
+keywords = ["kdf", "hmac", "hkdf", "pbkdf2", "sha256"]

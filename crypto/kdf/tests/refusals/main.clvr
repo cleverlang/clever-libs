@@ -1,0 +1,278 @@
+package refusals
+
+// The refusals of clever-kdf that a real buffer can reach (docs/DESIGN.md, "Refusals" and
+// "Tests"); the lengths no buffer reaches are tests/refusals/limits.c's.
+//
+// Every output is filled with 0xA5 before the call. A call that refuses must return false
+// and leave every byte of the buffer, past the length too, at 0xA5. A call that accepts at
+// the limit must return true and write its whole output: it runs twice, once on a buffer
+// of 0xA5 and once on a buffer of 0x5A, and the two outputs must be equal.
+//
+// Expected values are the RFCs' (RFC 4231 test case 1) and OpenSSL's (`openssl kdf
+// ... -kdfopt mode:EXPAND_ONLY HKDF`, for the PRKs shorter than 32 bytes).
+//
+//   refusals
+//
+// Prints `FAIL refusals <case> <check>` for each check that fails, and a last line
+// `P passed, F failed`. It exits 1 if any check fails.
+
+import kdf.*
+
+// The size of every output buffer; HKDF's limit is 8160.
+const BIG: U64 = 8320u64
+const OVER: Array<U64, 4> = [8161u64, 8192u64, 8200u64, 8320u64]
+
+data Tally(val pass: U64, val fail: U64)
+
+fun Tally.check(&mut this, out: &mut Out, case: &String, check: String, cond: Bool) {
+  if (cond) {
+    this = this.copy(pass = this.pass + 1u64)
+  } else {
+    this = this.copy(fail = this.fail + 1u64)
+    out.println("FAIL refusals $case $check")
+  }
+}
+
+// An output buffer, every byte v.
+fun fill(v: U8): Array<Secret<U8>, 8320> {
+  var a: Array<Secret<U8>, 8320> = [0; 8320]
+  for (i in 0u64 until BIG) { a[i] = v }
+  a
+}
+
+fun reveal(a: &Slice<Secret<U8>>): Bytes {
+  var o = Bytes()
+  for (i in 0u64 until a.len) { o.push(declassify(a[i])) }
+  o
+}
+
+// Whether a == b: two slices are compared through a call, as a slice is a borrow.
+fun same(a: &Bytes, b: &Bytes): Bool = a == b
+
+// Whether every byte of b is v.
+fun allOf(b: &Bytes, v: U8): Bool {
+  for (i in 0u64 until b.len) { if (b[i] != v) { return false } }
+  true
+}
+
+// Whether the buffer is exactly as fill(v) left it.
+fun intact(a: &Array<Secret<U8>, 8320>, v: U8): Bool = allOf(reveal(a), v)
+
+// Whether two runs on buffers filled with 0xA5 and 0x5A agree on the first n bytes and left
+// the rest as it was: every byte of the output was written, and none past it.
+fun written(a: &Array<Secret<U8>, 8320>, b: &Array<Secret<U8>, 8320>, n: U64): Bool {
+  val x = reveal(a)
+  val y = reveal(b)
+  same(x.sub(0u64, n), y.sub(0u64, n)) && allOf(x.sub(n, BIG - n), 0xA5u8) &&
+    allOf(y.sub(n, BIG - n), 0x5Au8)
+}
+
+// n bytes (mul * i + add) mod 256, the pattern of tests/vectors/README.md.
+fun pattern(n: U64, mul: U64, add: U64): Bytes {
+  var o = Bytes()
+  for (i in 0u64 until n) { o.push((mul * i + add).truncU8()) }
+  o
+}
+
+// ---- HKDF: L above 255 * 32 refused, L = 8160 and L = 0 accepted ---------------------
+
+fun hkdfLen8161(t: &mut Tally, out: &mut Out) {
+  val case = "hkdfLen8161"
+  val prk = pattern(32u64, 5u64, 1u64)
+  val salt = pattern(32u64, 3u64, 2u64)
+  val ikm = pattern(40u64, 5u64, 1u64)
+  val info = pattern(20u64, 9u64, 4u64)
+  val k = hmacKey(prk)
+  for (i in 0u64 until OVER.len) {
+    val n = OVER[i]
+    var a = fill(0xA5u8)
+    t.check(out, case, "hkdf_sha256_expand/$n", !hkdf_sha256_expand(a.sub(0u64, n), prk, info))
+    t.check(out, case, "hkdf_sha256_expand/$n/untouched", intact(a, 0xA5u8))
+    var b = fill(0xA5u8)
+    t.check(out, case, "hkdf_sha256/$n", !hkdf_sha256(b.sub(0u64, n), salt, ikm, info))
+    t.check(out, case, "hkdf_sha256/$n/untouched", intact(b, 0xA5u8))
+    var c = fill(0xA5u8)
+    t.check(out, case, "hkdfExpandWith/$n", !hkdfExpandWith(c.sub(0u64, n), k, info))
+    t.check(out, case, "hkdfExpandWith/$n/untouched", intact(c, 0xA5u8))
+    var d = fill(0xA5u8)
+    t.check(out, case, "hkdfExpand/$n", !hkdfExpand(d.sub(0u64, n), prk, info))
+    t.check(out, case, "hkdfExpand/$n/untouched", intact(d, 0xA5u8))
+  }
+  // at the limit
+  val n = 8160u64
+  var a = fill(0xA5u8)
+  var a2 = fill(0x5Au8)
+  val ea = hkdf_sha256_expand(a.sub(0u64, n), prk, info)
+  val ea2 = hkdf_sha256_expand(a2.sub(0u64, n), prk, info)
+  t.check(out, case, "hkdf_sha256_expand/8160", ea && ea2)
+  t.check(out, case, "hkdf_sha256_expand/8160/written", written(a, a2, n))
+  var b = fill(0xA5u8)
+  var b2 = fill(0x5Au8)
+  val eb = hkdf_sha256(b.sub(0u64, n), salt, ikm, info)
+  val eb2 = hkdf_sha256(b2.sub(0u64, n), salt, ikm, info)
+  t.check(out, case, "hkdf_sha256/8160", eb && eb2)
+  t.check(out, case, "hkdf_sha256/8160/written", written(b, b2, n))
+  var c = fill(0xA5u8)
+  var c2 = fill(0x5Au8)
+  val ec = hkdfExpandWith(c.sub(0u64, n), k, info)
+  val ec2 = hkdfExpandWith(c2.sub(0u64, n), k, info)
+  t.check(out, case, "hkdfExpandWith/8160", ec && ec2)
+  t.check(out, case, "hkdfExpandWith/8160/written", written(c, c2, n))
+  var d = fill(0xA5u8)
+  var d2 = fill(0x5Au8)
+  val ed = hkdfExpand(d.sub(0u64, n), prk, info)
+  val ed2 = hkdfExpand(d2.sub(0u64, n), prk, info)
+  t.check(out, case, "hkdfExpand/8160", ed && ed2)
+  t.check(out, case, "hkdfExpand/8160/written", written(d, d2, n))
+  // the constants say the same
+  t.check(out, case, "HKDF_SHA256_LEN_MAX", HKDF_SHA256_LEN_MAX == 8160u64)
+}
+
+// RFC 5869 §2.3 allows L = 0 (N = 0): true, and nothing written.
+fun hkdfLen0(t: &mut Tally, out: &mut Out) {
+  val case = "hkdfLen0"
+  val prk = pattern(32u64, 5u64, 1u64)
+  val salt = pattern(32u64, 3u64, 2u64)
+  val ikm = pattern(40u64, 5u64, 1u64)
+  val info = pattern(20u64, 9u64, 4u64)
+  val k = hmacKey(prk)
+  var a = fill(0xA5u8)
+  t.check(out, case, "hkdf_sha256_expand", hkdf_sha256_expand(a.sub(0u64, 0u64), prk, info))
+  t.check(out, case, "hkdf_sha256_expand/untouched", intact(a, 0xA5u8))
+  var b = fill(0xA5u8)
+  t.check(out, case, "hkdf_sha256", hkdf_sha256(b.sub(0u64, 0u64), salt, ikm, info))
+  t.check(out, case, "hkdf_sha256/untouched", intact(b, 0xA5u8))
+  var c = fill(0xA5u8)
+  t.check(out, case, "hkdfExpandWith", hkdfExpandWith(c.sub(0u64, 0u64), k, info))
+  t.check(out, case, "hkdfExpandWith/untouched", intact(c, 0xA5u8))
+  var d = fill(0xA5u8)
+  t.check(out, case, "hkdfExpand", hkdfExpand(d.sub(0u64, 0u64), prk, info))
+  t.check(out, case, "hkdfExpand/untouched", intact(d, 0xA5u8))
+}
+
+// A PRK shorter than HashLen is accepted (docs/DESIGN.md, "Accepted, not refused"); the
+// outputs are OpenSSL 3.5's, mode EXPAND_ONLY, info f0..f9, L = 42.
+fun hkdfShortPrk(t: &mut Tally, out: &mut Out) {
+  val case = "hkdfShortPrk"
+  val info = x"f0f1f2f3f4f5f6f7f8f9"
+  val prks = [x"000102030405060708090a0b0c0d0e0f", x"07", x""]
+  val want = [
+    x"788d04d24982a42db39dba36ad9d2429eb22657182f70a601187fd3c85bbbca452db76ce62fd8521dff2",
+    x"ed748195bfa892b0a0f16abe7513f88c8eb75db28b510ceee6c6a1e246299e962af293fd8453a9334f2d",
+    x"07aac46a4c17071c90ac336aa4a30204a4f9f406e7192878832108068de926f486681a6bf50def6cf4f3"
+  ]
+  for (i in 0u64 until 3u64) {
+    var a = fill(0xA5u8)
+    val ok = hkdf_sha256_expand(a.sub(0u64, 42u64), prks[i], info)
+    t.check(out, case, "hkdf_sha256_expand/$i", ok)
+    t.check(out, case, "hkdf_sha256_expand/$i/value", reveal(a.sub(0u64, 42u64)) == want[i])
+    var b = fill(0xA5u8)
+    t.check(out, case, "hkdfExpand/$i", hkdfExpand(b.sub(0u64, 42u64), prks[i], info))
+    t.check(out, case, "hkdfExpand/$i/value", reveal(b.sub(0u64, 42u64)) == want[i])
+  }
+}
+
+// ---- HMAC verify: a wrong tag is refused, whichever byte is wrong --------------------
+
+// RFC 4231 test case 1: key 0x0b * 20, "Hi There".
+fun verifyFlip(t: &mut Tally, out: &mut Out) {
+  val case = "verifyFlip"
+  val key = x"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+  val msg = x"4869205468657265"
+  val want = x"b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+  var tag = [0u8; 32]
+  for (i in 0u64 until 32u64) { tag[i] = want[i] }
+  val right = hmac_sha256_verify(key, msg, tag)
+  t.check(out, case, "hmac_sha256_verify/right", right)
+  val rightCs = hmacVerify(key, msg, tag)
+  t.check(out, case, "hmacVerify/right", rightCs)
+  for (j in 0u64 until 32u64) {
+    for (m in 0u64 until 3u64) {
+      val mask = if (m == 0u64) { 0x01u8 } else if (m == 1u64) { 0x80u8 } else { 0xFFu8 }
+      tag[j] = tag[j] ^ mask
+      val refused = right && !hmac_sha256_verify(key, msg, tag)
+      val refusedCs = rightCs && !hmacVerify(key, msg, tag)
+      t.check(out, case, "hmac_sha256_verify/byte$j/mask$m", refused)
+      t.check(out, case, "hmacVerify/byte$j/mask$m", refusedCs)
+      tag[j] = tag[j] ^ mask
+    }
+  }
+  // all other tags the call might confuse with it
+  var zero = [0u8; 32]
+  t.check(out, case, "hmac_sha256_verify/zeros", right && !hmac_sha256_verify(key, msg, zero))
+  val other = x"4869205468657266"
+  val otherMsg = right && !hmac_sha256_verify(key, other, tag)
+  t.check(out, case, "hmac_sha256_verify/other-message", otherMsg)
+  val otherKey = right && !hmac_sha256_verify(x"0b", msg, tag)
+  t.check(out, case, "hmac_sha256_verify/other-key", otherKey)
+  // and still right after all that
+  t.check(out, case, "hmac_sha256_verify/right-again", hmac_sha256_verify(key, msg, tag))
+}
+
+// ---- PBKDF2: dkLen 0 and iterations 0 refused ----------------------------------------
+
+// RFC 8018 §5.2: dkLen is a positive integer.
+fun pbkdf2Len0(t: &mut Tally, out: &mut Out) {
+  val case = "pbkdf2Len0"
+  val password = b"password"
+  val salt = b"salt"
+  val k = hmacKey(password)
+  var a = fill(0xA5u8)
+  t.check(out, case, "pbkdf2_sha256", !pbkdf2_sha256(a.sub(0u64, 0u64), password, salt, 1u32))
+  t.check(out, case, "pbkdf2_sha256/untouched", intact(a, 0xA5u8))
+  var b = fill(0xA5u8)
+  t.check(out, case, "pbkdf2", !pbkdf2(b.sub(0u64, 0u64), password, salt, 1u32))
+  t.check(out, case, "pbkdf2/untouched", intact(b, 0xA5u8))
+  var c = fill(0xA5u8)
+  t.check(out, case, "pbkdf2With", !pbkdf2With(c.sub(0u64, 0u64), k, salt, 1u32))
+  t.check(out, case, "pbkdf2With/untouched", intact(c, 0xA5u8))
+  // dkLen 1 is the shortest accepted
+  var d = fill(0xA5u8)
+  var d2 = fill(0x5Au8)
+  val ed = pbkdf2_sha256(d.sub(0u64, 1u64), password, salt, 1u32)
+  val ed2 = pbkdf2_sha256(d2.sub(0u64, 1u64), password, salt, 1u32)
+  t.check(out, case, "pbkdf2_sha256/len1", ed && ed2)
+  t.check(out, case, "pbkdf2_sha256/len1/written", written(d, d2, 1u64))
+}
+
+// RFC 8018 §5.2: the iteration count is a positive integer.
+fun pbkdf2Count0(t: &mut Tally, out: &mut Out) {
+  val case = "pbkdf2Count0"
+  val password = b"password"
+  val salt = b"salt"
+  val k = hmacKey(password)
+  for (i in 0u64 until 3u64) {
+    val n = if (i == 0u64) { 32u64 } else if (i == 1u64) { 1u64 } else { 100u64 }
+    var a = fill(0xA5u8)
+    t.check(out, case, "pbkdf2_sha256/len$n", !pbkdf2_sha256(a.sub(0u64, n), password, salt, 0u32))
+    t.check(out, case, "pbkdf2_sha256/len$n/untouched", intact(a, 0xA5u8))
+    var b = fill(0xA5u8)
+    t.check(out, case, "pbkdf2/len$n", !pbkdf2(b.sub(0u64, n), password, salt, 0u32))
+    t.check(out, case, "pbkdf2/len$n/untouched", intact(b, 0xA5u8))
+    var c = fill(0xA5u8)
+    t.check(out, case, "pbkdf2With/len$n", !pbkdf2With(c.sub(0u64, n), k, salt, 0u32))
+    t.check(out, case, "pbkdf2With/len$n/untouched", intact(c, 0xA5u8))
+  }
+  // iterations 1 is the smallest accepted
+  var d = fill(0xA5u8)
+  var d2 = fill(0x5Au8)
+  val ed = pbkdf2_sha256(d.sub(0u64, 32u64), password, salt, 1u32)
+  val ed2 = pbkdf2_sha256(d2.sub(0u64, 32u64), password, salt, 1u32)
+  t.check(out, case, "pbkdf2_sha256/count1", ed && ed2)
+  t.check(out, case, "pbkdf2_sha256/count1/written", written(d, d2, 32u64))
+  // the bound on the output, as a constant: (2^32 - 1) * 32
+  t.check(out, case, "PBKDF2_SHA256_LEN_MAX", PBKDF2_SHA256_LEN_MAX == 137438953440u64)
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, _, _, _, _) = io
+  var t = Tally(0u64, 0u64)
+  hkdfLen8161(t, out)
+  hkdfLen0(t, out)
+  hkdfShortPrk(t, out)
+  verifyFlip(t, out)
+  pbkdf2Len0(t, out)
+  pbkdf2Count0(t, out)
+  out.println("${t.pass} passed, ${t.fail} failed")
+  if (t.fail > 0u64) { 1u8 } else { 0u8 }
+}
