@@ -1,0 +1,17 @@
+# Laws that are tested, not proven (tests/run.sh runs `clever test` on each).
+# FILE LAW (the reason it is not proven); docs/DESIGN.md, "What is proven".
+src/hash/sha2.clvr sha256Finish_spec (Bytes unbounded in the model; sha256Finish_buf is proven)
+src/hash/sha2.clvr sha256Finish3_spec (Bytes unbounded in the model; sha256Finish3_buf is proven)
+src/hash/sha2.clvr sha256Secret_spec (Bytes unbounded in the model; sha256Secret_buf is proven)
+src/hash/hmac.clvr hmac_spec (Bytes unbounded in the model; the model carries no sha2 laws)
+src/hash/hmac.clvr hmacWith3_spec (rests on sha256Finish3_spec)
+src/hash/hmac.clvr hmacVerify_spec (rests on hmac_spec)
+src/hash/hkdf.clvr hkdfExtract_spec (rests on hmac_spec)
+src/hash/hkdf.clvr hkdfExpand_spec (a counted loop of HMACs; rests on hmac_spec)
+src/hash/pbkdf2.clvr pbkdf2_spec (nested loops of HMACs; rests on hmac_spec)
+src/hash/hkdf.clvr hkdfExpand_prefix (a check that does not use the specification functions)
+src/hash/pbkdf2.clvr pbkdf2_prefix (a check that does not use the specification functions)
+src/hash/sha2.clvr specSha256_fips (fixed inputs: it pins the specification to FIPS 180-4)
+src/hash/hmac.clvr specHmac_rfc (fixed inputs: it pins the specification to RFC 4231)
+src/hash/hkdf.clvr specHkdf_rfc (fixed inputs: it pins the specification to RFC 5869)
+src/hash/pbkdf2.clvr specPbkdf2_rfc (fixed inputs: it pins the specification to tests/vectors)

@@ -1,0 +1,6 @@
+noabort hmac_sha256: noabort: proven
+noabort hmac_sha256_verify: noabort: proven
+noabort hkdf_sha256_extract: noabort: proven
+noabort hkdf_sha256_expand: noabort: proven
+noabort hkdf_sha256: noabort: proven
+noabort pbkdf2_sha256: noabort: proven

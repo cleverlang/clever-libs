@@ -1,0 +1,27 @@
+clever-kdf, HMAC, HKDF and PBKDF2 over SHA-256 for CleverLang (package `kdf`)
+
+Licensed under the Apache License, Version 2.0, with LLVM Exceptions
+(SPDX: Apache-2.0 WITH LLVM-exception). See LICENSE. The license applies to every
+version of this repository, including every commit made before LICENSE was added.
+
+Third-party material
+--------------------
+The SHA-256 over secret data of src/hash/sha2.clvr (K256, IV256, the round helpers,
+sha256Compress, sha256Init, sha256Finish, sha256Digest, sha256Secret) and the HMAC and HKDF
+functions of src/hash/hmac.clvr and src/hash/hkdf.clvr (HmacKey, hmacKey, hmacWith, hmac,
+hkdfExtract, hkdfExpand, hkdfExpandWith) are clever-tls13's, with the changes their file
+headers list: crypto/tls/src/crypto/sha2.clvr and crypto/tls/src/crypto/hkdf.clvr in this
+repository, at commit bad5ac5e (Apache-2.0 WITH LLVM-exception; Copyright 2026 betterclever).
+The specification-style SHA-256 functions of src/hash/sha2.clvr (specCh32 .. specCompress256),
+the laws ch32_spec .. t2_32_spec and compress_spec with their wrappers (compressWord,
+specCompressWord), and the Lean proofs of round32_spec and compress_spec follow lib/crypto's
+specCh .. specCompress, its laws and its proofs of `round` and `compress`:
+  github.com/cleverlang/cleverlang, lib/crypto/src/hash/sha256.clvr, commit 7fd6565a
+  (Apache-2.0 WITH LLVM-exception; Copyright 2026 betterclever).
+The tool scripts tools/clever.sh, tools/heavy.sh and tools/prove.sh are this repository's
+codecs/zstd/tools/ at commit bad5ac5e (tools/heavy.sh unchanged; tools/clever.sh selects the
+LLVM engine; tools/prove.sh also fails a report that names too few laws), and tools/dist.sh is
+adapted from codecs/zstd/tools/dist.sh (Apache-2.0 WITH LLVM-exception; Copyright 2026
+betterclever).
+RFC 4231, 5869, 7914 and 7677 test vector excerpts (IETF Trust): tests/vectors/rfc/*.txt
+  (used by the test suite only).

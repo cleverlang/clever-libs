@@ -1,0 +1,186 @@
+# HMAC-SHA-256 vectors (block 64 bytes, output 32 bytes).
+# Format: '#' comment lines; records separated by a blank line; each record is 'key = value' lines (split at the FIRST '=', strip spaces;
+# an empty value is written 'key =' with nothing after the equals sign).
+# Binary values are lower-case hex, no separators; an empty value is an empty input. Integers are decimal.
+# Every expected value comes from an RFC or from Python 3 (stdlib) and the OpenSSL CLI agreeing byte for byte.
+# See README.md in this directory for provenance and the commands that reproduce the cross-check.
+# Input byte patterns for source = python+openssl records (n is the length in bytes, i the 0-based index):
+#   key(n)  : key[i] = i mod 251                      msg(n)  : msg[i] = (7*i + 3) mod 256
+# 'out_len' (bytes) is present only when the RFC truncates the output: then 'out' holds just those leftmost bytes.
+# Records rfc4231-tc1..tc7 are RFC 4231 test cases 1 to 7 (sections 4.2 to 4.8). All others: key = key(k), msg = msg(m),
+# with k and m taken from the record name 'edge-hmac256-k<k>-m<m>' (the key-length series fixes m = 37; the message-length series fixes k = 20).
+
+name = rfc4231-tc1
+source = RFC 4231 section 4.2
+key = 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b
+msg = 4869205468657265
+out = b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7
+
+name = rfc4231-tc2
+source = RFC 4231 section 4.3
+key = 4a656665
+msg = 7768617420646f2079612077616e7420666f72206e6f7468696e673f
+out = 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
+
+name = rfc4231-tc3
+source = RFC 4231 section 4.4
+key = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+msg = dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+out = 773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe
+
+name = rfc4231-tc4
+source = RFC 4231 section 4.5
+key = 0102030405060708090a0b0c0d0e0f10111213141516171819
+msg = cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
+out = 82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b
+
+name = rfc4231-tc5
+source = RFC 4231 section 4.6
+key = 0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c
+msg = 546573742057697468205472756e636174696f6e
+out = a3b6167473100ee06e0c796c2955552b
+out_len = 16
+
+name = rfc4231-tc6
+source = RFC 4231 section 4.7
+key = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+msg = 54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374
+out = 60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54
+
+name = rfc4231-tc7
+source = RFC 4231 section 4.8
+key = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+msg = 5468697320697320612074657374207573696e672061206c6172676572207468616e20626c6f636b2d73697a65206b657920616e642061206c6172676572207468616e20626c6f636b2d73697a6520646174612e20546865206b6579206e6565647320746f20626520686173686564206265666f7265206265696e6720757365642062792074686520484d414320616c676f726974686d2e
+out = 9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2
+
+name = edge-hmac256-k0-m0
+source = python+openssl
+key =
+msg =
+out = b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad
+
+name = edge-hmac256-k0-m64
+source = python+openssl
+key =
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc
+out = 3bee6947db78828489afa4af1a3638897419f73ecc39c4a51c89cbfb29ee3647
+
+name = edge-hmac256-k32-m0
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+msg =
+out = d38b42096d80f45f826b44a9d5607de72496a415d3f4a1a8c88e3bb9da8dc1cb
+
+name = edge-hmac256-k1-m37
+source = python+openssl
+key = 00
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff
+out = d8f25e66528fc065540753b0960fc94009c72a73a99fac3acc3c803c6b1c9012
+
+name = edge-hmac256-k20-m37
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f10111213
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff
+out = 4ee37296e7983fd70fb0dc4f73d00a78001fade80bac41256a3191654b07dfd0
+
+name = edge-hmac256-k32-m37
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff
+out = 4a9839f727f3ce882dce7e46c4a27d48552de16d95afb95b7cb33b61d9d08d40
+
+name = edge-hmac256-k63-m37
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff
+out = 92841dbeb766b00a446f2309d4940fd64d924206b773838d35daa35815fc7a02
+
+name = edge-hmac256-k64-m37
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff
+out = 769cd1c6b74061426703fa601e3084b9f0e98f01409dcf3be6b3253af5b0df6a
+
+name = edge-hmac256-k65-m37
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff
+out = 2ab17b7537d61e0e94532653de853f3f673f15ce618677d7afb8d1ab3926bafd
+
+name = edge-hmac256-k128-m37
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff
+out = 0392b15cb135f7fb1d83726bf9f64141bb08b99a1ffca9e92ae401590f98fc34
+
+name = edge-hmac256-k129-m37
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff
+out = a7aa119669d240e67f51c768b05d320ffe03d2fc3a958576192da7e66d8ee128
+
+name = edge-hmac256-k20-m0
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f10111213
+msg =
+out = 861952487624257afc7275113dbfac7eb8d9d8f3fb7009da12d0c7ee113efd10
+
+name = edge-hmac256-k20-m1
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f10111213
+msg = 03
+out = 20f367854e05bb22ef08074fc3fa79f2d148581f451e14a510e8b14360d83b54
+
+name = edge-hmac256-k20-m55
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f10111213
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d
+out = d4a86d91f2b031f7678080f5f3b0b224d722847d324fe814586741ec41190294
+
+name = edge-hmac256-k20-m56
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f10111213
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d84
+out = e88670efc64c647ae27f991ff9be56dd8c0fc6ebc5f21df0601031fb187be496
+
+name = edge-hmac256-k20-m57
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f10111213
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b
+out = 754965a3179330220b156bcdf715cc07f4d8272effbdb19dc727defd81263304
+
+name = edge-hmac256-k20-m63
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f10111213
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5
+out = 081f07555fb858ebc538fbdc6651e13423aa7d214498b54b14516af5cf0411f0
+
+name = edge-hmac256-k20-m64
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f10111213
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc
+out = 25b00c42ecf1a9544222be857dbcc2660495e7bc122d4bc70aefc32c9eeffe34
+
+name = edge-hmac256-k20-m65
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f10111213
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3
+out = cf0d03589f56888a20a5846bd09a9abb6a6e56d9d1ef2b0091fd5dc28bdc543a
+
+name = edge-hmac256-k20-m119
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f10111213
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d
+out = f302f7e46529c5eab621dbea1fec3d5089e893f2ab4d94c62ef4177331b7707c
+
+name = edge-hmac256-k20-m120
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f10111213
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d44
+out = 48549fb4d03c42367078c37179c0fe75c74fcc485d77db4ae8099f9d699c0249
+
+name = edge-hmac256-k20-m128
+source = python+openssl
+key = 000102030405060708090a0b0c0d0e0f10111213
+msg = 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c
+out = 0bb3f8405ef3f9ade7639fe24fba2f7c4cc327eb24899a6cfb43ddc4e8f052f0

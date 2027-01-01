@@ -1,0 +1,8 @@
+[ffi]
+name = "kdf"
+prefix = "clever_kdf"
+version = "0.1.0"
+entry = "src/api.clvr"
+description = "HMAC-SHA-256, HKDF-SHA-256 and PBKDF2-HMAC-SHA-256 in pure CleverLang (zero C)"
+header_append = "src/abi.h"
+wasm = true

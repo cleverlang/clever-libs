@@ -1,0 +1,156 @@
+package kdf
+
+// PBKDF2 (RFC 8018 §5.2) with HMAC-SHA-256 as the PRF (RFC 8018 appendix B.1.2).
+// The snake_case functions are the C exports: they are in api.clvr, the entry file.
+//
+//   pbkdf2_sha256(out, password, salt, iterations)  out = DK, dkLen = out.len
+//   pbkdf2(out, password, salt, count)               the same, for CleverLang callers
+//   pbkdf2With(out, k, salt, count)                  with k = hmacKey(password) made once
+//
+// The password's HMAC key is made once (RFC 2104 §4) and every PRF call starts from it, so
+// each iteration costs two compressions. U_1 = HMAC(P, S | INT(i)) reads S and the 4-byte
+// big-endian block index from two slices, never joined (`hmacWith3`).
+//
+// Traps: nothing can trap. Limits (RFC 8018 §5.2; docs/DESIGN.md, "Refusals"): out.len from
+// 1 to PBKDF2_SHA256_LEN_MAX = (2^32 - 1) * 32 = 137438953440 (step 1); count at least 1 ("a
+// positive integer"); salt at most PBKDF2_SHA256_SALT_MAX bytes and the password at most
+// SHA256_MSG_MAX (SHA-256's own limits). Outside them the result is false and out is
+// untouched. There is no upper bound on the count but its type (2^32 - 1): the cost is the
+// caller's policy (SCRAM, RFC 5802 §9, bounds the count it accepts from a server).
+//
+// Secrecy: the password, every U_j, every T_i and out are `Secret<..>`; the salt and the
+// count are public (RFC 8018 §3), the salt typed secret so that one HMAC serves. The loops
+// run on public bounds only (count, out.len). No `declassify`.
+//
+// Expected values: tests/vectors/pbkdf2_sha256.tv (RFC 7914 §11, and 17 cases computed by
+// Python and OpenSSL 4.1.0 that agree byte for byte, up to 600000 iterations and 257 blocks).
+
+// The longest output: (2^32 - 1) * hLen, the range of the 32-bit block index (step 1).
+const PBKDF2_SHA256_LEN_MAX: U64 = 0x1fffffffe0
+
+// The longest salt: U_1's message is S | INT(i), four bytes more.
+internal const PBKDF2_SHA256_SALT_MAX: U64 = HMAC_SHA256_MSG_MAX - 4
+
+// Whether an output of len bytes, a salt of saltLen bytes and the count are accepted: the
+// condition pbkdf2With refuses on.
+private fun pbkdf2LenOk(len: U64, saltLen: U64, count: U32): Bool =
+  len >= 1 && len <= PBKDF2_SHA256_LEN_MAX && saltLen <= PBKDF2_SHA256_SALT_MAX && count >= 1
+
+// INT(i) of block b (from 0): i = b + 1 as 32 bits, written big-endian (RFC 8018 §5.2 step 3).
+private fun pbkdf2Index(b: U64): U32 = (b +% 1).truncU32()
+
+// DK = T_1 | ... | T_l into out (dkLen = out.len, l = outBlocks(dkLen)), T_i = U_1 ^ ... ^
+// U_count, U_1 = HMAC(k, salt | INT(i)), U_j = HMAC(k, U_(j-1)); block b of out takes
+// outTake(dkLen, b) bytes of T_(b+1). False (out untouched) when out.len is 0 or above
+// PBKDF2_SHA256_LEN_MAX, count is 0, or salt.len > PBKDF2_SHA256_SALT_MAX
+// (!pbkdf2LenOk(out.len, salt.len, count)).
+fun pbkdf2With(out: &mut Slice<Secret<U8>>, k: &HmacKey, salt: &Slice<Secret<U8>>,
+  count: U32): Bool {
+  if (!pbkdf2LenOk(out.len, salt.len, count)) { return false }
+  // idx is INT(i); u holds U_j, next U_(j+1), t the running XOR T_i.
+  var idx: Array<Secret<U8>, 4> = [0; 4]
+  var u: Array<Secret<U8>, 32> = [0; 32]
+  var next: Array<Secret<U8>, 32> = [0; 32]
+  var t: Array<Secret<U8>, 32> = [0; 32]
+  for (b in 0u64 until outBlocks(out.len)) {
+    idx.storeBe32(0, pbkdf2Index(b))
+    hmacWith3(u, k, salt, idx, idx.sub(0, 0))
+    t.copyFrom(u)
+    for (j in 1u64 until count.toU64()) {
+      hmacWith(next, k, u)
+      u.copyFrom(next)
+      for (m in 0u64 until 32) { t[m] = t[m] ^ next[m] }
+    }
+    val take = outTake(out.len, b)
+    val off = 32 *% b
+    // Always true for b < outBlocks(out.len) (outTake_covers); written out for @noabort(strict).
+    if (off <= out.len && take <= out.len - off && take <= 32) {
+      out.sub(off, take).copyFrom(t.sub(0, take))
+    }
+  }
+  true
+}
+
+// PBKDF2(P, S, c, dkLen) into out: hmacKey(password), then pbkdf2With. False (out untouched)
+// as pbkdf2With, or when the password is longer than SHA256_MSG_MAX.
+fun pbkdf2(out: &mut Slice<Secret<U8>>, password: &Slice<Secret<U8>>, salt: &Slice<Secret<U8>>,
+  count: U32): Bool {
+  if (!pbkdf2LenOk(out.len, salt.len, count) || password.len > SHA256_MSG_MAX) { return false }
+  val k = hmacKey(password)
+  pbkdf2With(out, k, salt, count)
+}
+
+// ---- specification (RFC 8018 §5.2) ---------------------------------------------------
+
+// DK = T_1 | T_2 | ... | T_l cut to dkLen bytes; T_i = F(P, S, c, i) = U_1 ^ U_2 ^ ... ^ U_c,
+// U_1 = PRF(P, S | INT(i)), U_j = PRF(P, U_(j-1)), PRF = specHmac, INT(i) four octets
+// big-endian (c >= 1, dkLen at most 2^32 - 1 blocks).
+private fun specPbkdf2(password: &Bytes, salt: &Bytes, c: U32, len: U64): Bytes {
+  var dk = Bytes()
+  for (i in 1u64 until 0x100000000u64) {
+    if (dk.len >= len) { break }
+    var m = Bytes()
+    m.append(salt)
+    m.pushBe32(i.truncU32())
+    var u = specHmac(password, m)
+    var t = u.share()
+    for (j in 1u64 until c.toU64()) {
+      val next = specHmac(password, u)
+      u = next
+      for (k in 0u64 until 32) { t[k] = t[k] ^ u[k] }
+    }
+    dk.append(t)
+  }
+  if (dk.len > len) { dk.truncate(len) }
+  dk
+}
+
+// ---- laws ----------------------------------------------------------------------------
+// About the functions the code above calls; tests/tested_laws.txt lists those without a
+// `proof by`.
+
+// For every block of an accepted length the 32-bit index is the block's number, from 1 up
+// to 2^32 - 1, and never wraps to 0.
+private law pbkdf2Index_fits(len: U64, saltLen: U64, count: U32, b: U64):
+  !pbkdf2LenOk(len, saltLen, count) || b >= outBlocks(len) || pbkdf2Index(b).toU64() == b + 1
+  proof by bv
+
+// For every accepted salt, S | INT(i) is a message HMAC accepts: the sum does not wrap.
+private law pbkdf2LenOk_msg(len: U64, saltLen: U64, count: U32): !pbkdf2LenOk(len, saltLen,
+  count) || hmacLenOk(0, saltLen + 4)
+  proof by bv
+
+// The specification is RFC 8018's: it gives the PBKDF2-HMAC-SHA-256 values of
+// "password"/"salt" at one iteration (32 bytes) and two (33 bytes, so a cut second block)
+// (values from tests/vectors). Tested, not proven: fixed inputs; this checks the
+// specification, not the code.
+private law specPbkdf2_rfc(): specPbkdf2(b"password", b"salt", 1, 32) ==
+  x"120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b" &&
+  specPbkdf2(b"password", b"salt", 2, 33) ==
+  x"ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c4383"
+
+// Byte j of pbkdf2's output (256 if it refuses) is byte j of RFC 8018's DK, for counts from
+// 1 to 64 (c % 64 + 1) and lengths from 1 to 255: the bounds keep one sample within the
+// interpreter's step budget. Tested, not proven: nested loops of HMACs, and it rests on
+// hmac_spec.
+private fun pbkdf2Byte(password: &Bytes, salt: &Bytes, c: U8, len: U8, j: U8): Secret<U16> {
+  var o: Array<Secret<U8>, 255> = [0; 255]
+  if (!pbkdf2(o.sub(0, len.toU64()), password, salt, c.toU32())) { return 256u16 }
+  o[j].toU16()
+}
+
+private fun specPbkdf2Byte(password: &Bytes, salt: &Bytes, c: U8, len: U8, j: U8): U16 {
+  val d = specPbkdf2(password, salt, c.toU32(), len.toU64())
+  d[j.toU64()].toU16()
+}
+
+private law pbkdf2_spec(password: Bytes, salt: Bytes, c: U8, len: U8, j: U8): j >= len ||
+  pbkdf2Byte(password, salt, c % 64 + 1, len, j) ==
+  specPbkdf2Byte(password, salt, c % 64 + 1, len, j)
+
+// A shorter output is a prefix of a longer one: block i depends only on the password, the
+// salt, the count and i. Tested, not proven: a check independent of the specification
+// above.
+private law pbkdf2_prefix(password: Bytes, salt: Bytes, c: U8, a: U8, b: U8, j: U8): a > b ||
+  j >= a ||
+  pbkdf2Byte(password, salt, c % 64 + 1, a, j) == pbkdf2Byte(password, salt, c % 64 + 1, b, j)

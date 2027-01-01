@@ -1,0 +1,42 @@
+# SCRAM-SHA-256 exchange from RFC 7677 section 3 (RFC 5802 formulas).
+# Format: '#' comment lines; records separated by a blank line; each record is 'key = value' lines (split at the FIRST '=', strip spaces;
+# an empty value is written 'key =' with nothing after the equals sign).
+# Binary values are lower-case hex, no separators; an empty value is an empty input. Integers are decimal.
+# The values come from RFC 7677 section 3, except salted_password, client_key, stored_key, client_signature and server_key, which are
+# derived (python) and consistent with the RFC's proof and signature (see below and README.md).
+# See README.md in this directory for provenance and the commands that reproduce the cross-check.
+# Text fields (user, password, nonces, *_b64, client_first_bare, server_first, client_final_without_proof, auth_message) are literal ASCII, not hex.
+# Hex fields: salt, client_proof, server_signature, salted_password, client_key, stored_key, client_signature, server_key.
+# RFC display wraps are NOT part of the messages: the RFC breaks server_first after the comma that precedes 's=', and the final
+# client message after the comma that precedes 'p='; no space follows those commas. auth_message = client_first_bare + ',' + server_first + ',' + client_final_without_proof.
+# The RFC fixes: user, password, client_nonce, server_nonce, salt_b64, iterations, client_proof_b64, server_signature_b64 and the messages.
+# derived_source for salted_password .. server_key is 'derived (python), consistent with RFC 7677 section 3' (see README.md: the computed values reproduce the RFC proof and signature).
+# Per-field provenance: the RFC-sourced fields are all fields except salted_password, client_key, stored_key, client_signature, server_key
+# (and the hex forms of salt, client_proof and server_signature, which are base64 decodings of the RFC values).
+# Intermediate values: salted_password = PBKDF2-HMAC-SHA-256(password, salt, iterations, 32); client_key = HMAC(salted_password, 'Client Key');
+# stored_key = SHA-256(client_key); client_signature = HMAC(stored_key, auth_message); client_proof = client_key XOR client_signature;
+# server_key = HMAC(salted_password, 'Server Key'); server_signature = HMAC(server_key, auth_message).
+
+name = rfc7677-section3
+source = RFC 7677 section 3
+user = user
+password = pencil
+client_nonce = rOprNGfwEbeRWgbNEkqO
+server_nonce = rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0
+salt = 5b6d99689d12358eeca04b141236fa81
+salt_b64 = W22ZaJ0SNY7soEsUEjb6gQ==
+iterations = 4096
+client_first_bare = n=user,r=rOprNGfwEbeRWgbNEkqO
+server_first = r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096
+client_final_without_proof = c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0
+auth_message = n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0
+client_proof_b64 = dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=
+client_proof = 747cdb65aa56224e2352137e52d7bdcad6a0f738df30782caa69a2cfb0277554
+server_signature_b64 = 6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=
+server_signature = eabae24d1062db75a9451ff0b6ea7e98c8546549ff741e672d3251b2397de46e
+salted_password = c4a49510323ab4f952cac1fa99441939e78ea74d6be81ddf7096e87513dc615d
+client_key = a60fc923d67e8644a92d16b96eda5ef4656b0c725c484374be25535576996e8b
+stored_key = 586e5df283e6dceb5c3e791d8b8528ec191e664045ce971792e2e6b5bb13e2a6
+client_signature = d27312467c28a40a8a7f05c73c0de33eb3cbfb4a83783b58144cf19ac6be1bdf
+server_key = c1f3cbc1c13a9d35a14c0990eed97629ea225863e566a4314ab99f3f00e5d9d5
+derived_source = derived (python), consistent with RFC 7677 section 3

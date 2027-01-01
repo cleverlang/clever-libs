@@ -1,0 +1,222 @@
+package kdf
+
+// HMAC-SHA-256 (RFC 2104, FIPS 198-1) over `Secret<..>` keys and messages, with the key's
+// two pads absorbed once (RFC 2104 §4).
+// The snake_case functions are the C exports: they are in api.clvr, the entry file.
+//
+//   hmac_sha256(out, key, msg)                   out = HMAC(key, msg); false if too long
+//   hmac_sha256_verify(key, msg, tag)            HMAC(key, msg) == tag, in constant time
+//   k = hmacKey(key); hmacWith(out, k, msg)      the same with the key prepared once
+//   hmac(out, key, msg)                          hmacKey, then hmacWith
+//   hmacVerify(key, msg, tag)                    the verify, for CleverLang callers
+//
+// `HmacKey`, `hmacKey`, `hmacWith` and `hmac` are clever-tls13's (crypto/tls/src/crypto/
+// hkdf.clvr, clever-libs bad5ac5e; NOTICE): a key longer than the 64-byte block is hashed
+// first; the states after K ^ ipad and K ^ opad are kept, so a message then costs its own
+// blocks plus one, not four more. `hmacWith3` reads the message from three slices.
+//
+// Traps: nothing can trap. Limits (docs/DESIGN.md, "Refusals"): a key of at most
+// SHA256_MSG_MAX bytes, a message of at most HMAC_SHA256_MSG_MAX (the inner hash also
+// absorbs the 64-byte pad block). The exports refuse longer input with `false` and leave
+// their output untouched; `hmac` and `hmacWith` do not check, and past the limits their
+// result is not HMAC.
+//
+// Secrecy: keys, prepared states and outputs are `Secret<..>`; messages are typed secret so
+// that PBKDF2's U_j and HKDF's T(i) can be them (public bytes pass as well). One
+// `declassify`: in `tagEq32`, the 1-bit verdict of comparing a computed tag with a received
+// one, after OR-accumulating the XORs of all 32 bytes (four 64-bit words).
+//
+// Expected values: tests/vectors/hmac_sha256.tv (RFC 4231 test cases 1 to 7, and 22 cases
+// computed by Python and OpenSSL 4.1.0 that agree byte for byte).
+
+// The longest message in bytes: the inner hash absorbs 64 pad bytes before it.
+internal const HMAC_SHA256_MSG_MAX: U64 = SHA256_MSG_MAX - 64
+
+// An HMAC key with its two pads absorbed (the SHA-256 states after K ^ ipad and K ^ opad):
+// each message then costs its own blocks plus one, not four more. As secret as the key.
+data HmacKey(val inner: Array<Secret<U32>, 8>, val outer: Array<Secret<U32>, 8>)
+
+// Whether a key of keyLen bytes and a message of msgLen bytes are within SHA-256's limits.
+internal fun hmacLenOk(keyLen: U64, msgLen: U64): Bool =
+  keyLen <= SHA256_MSG_MAX && msgLen <= HMAC_SHA256_MSG_MAX
+
+// The number of 32-byte blocks that hold len bytes: ceil(len / 32) (HKDF's N, PBKDF2's l).
+internal fun outBlocks(len: U64): U64 = (len +% 31) / 32
+
+// How many bytes of block b (from 0) go to an output of len bytes: 32, or what is left
+// for the last block (PBKDF2's r, RFC 8018 §5.2 step 2).
+internal fun outTake(len: U64, b: U64): U64 =
+  if (len -% 32 *% b < 32) { len -% 32 *% b } else { 32 }
+
+// RFC 2104 §2 and §4: the key block K (the key, or SHA-256 of a key longer than 64 bytes,
+// then zeros to 64 bytes) and the states after compressing K ^ 0x36.. and K ^ 0x5c...
+fun hmacKey(key: &Slice<Secret<U8>>): HmacKey {
+  var k: Array<Secret<U8>, 64> = [0; 64]
+  if (key.len > 64) {
+    var d: Array<Secret<U8>, 32> = [0; 32]
+    sha256Secret(d, key)
+    k.sub(0, 32).copyFrom(d)
+  } else {
+    k.sub(0, key.len).copyFrom(key)
+  }
+  var pad: Array<Secret<U8>, 64> = [0; 64]
+  for (j in 0u64 until 64) { pad[j] = k[j] ^ 0x36 }
+  var inner = sha256Init()
+  sha256Compress(inner, pad)
+  for (j in 0u64 until 64) { pad[j] = k[j] ^ 0x5c }
+  var outer = sha256Init()
+  sha256Compress(outer, pad)
+  HmacKey(inner, outer)
+}
+
+// out = HMAC(k, msg): the inner hash finished from k.inner after 64 bytes, the outer from
+// k.outer over the inner digest. k is not changed.
+fun hmacWith(out: &mut Array<Secret<U8>, 32>, k: &HmacKey, msg: &Slice<Secret<U8>>) {
+  var st = k.inner
+  sha256Finish(st, 64, msg)
+  var ih: Array<Secret<U8>, 32> = [0; 32]
+  sha256Digest(ih, st)
+  var so = k.outer
+  sha256Finish(so, 64, ih)
+  sha256Digest(out, so)
+}
+
+// out = HMAC(k, a | b | c), the message read from the three slices, never joined.
+internal fun hmacWith3(out: &mut Array<Secret<U8>, 32>, k: &HmacKey, a: &Slice<Secret<U8>>,
+  b: &Slice<Secret<U8>>, c: &Slice<Secret<U8>>) {
+  var st = k.inner
+  sha256Finish3(st, 64, a, b, c)
+  var ih: Array<Secret<U8>, 32> = [0; 32]
+  sha256Digest(ih, st)
+  var so = k.outer
+  sha256Finish(so, 64, ih)
+  sha256Digest(out, so)
+}
+
+// out = HMAC(key, msg).
+fun hmac(out: &mut Array<Secret<U8>, 32>, key: &Slice<Secret<U8>>, msg: &Slice<Secret<U8>>) {
+  val k = hmacKey(key)
+  hmacWith(out, k, msg)
+}
+
+// Whether a == b, in time independent of both: the four 64-bit words of a ^ b OR-ed
+// together, and only diff != 0 declassified (the form of chacha20poly1305_open;
+// tests/declassify.expect).
+private fun tagEq32(a: &Array<Secret<U8>, 32>, b: &Array<U8, 32>): Bool {
+  val diff = (a.loadLe64(0u64) ^ b.loadLe64(0u64)) | (a.loadLe64(8u64) ^ b.loadLe64(8u64)) |
+    (a.loadLe64(16u64) ^ b.loadLe64(16u64)) | (a.loadLe64(24u64) ^ b.loadLe64(24u64))
+  !declassify(diff != 0u64)
+}
+
+// Whether HMAC(key, msg) == tag, compared in constant time (tagEq32); false also when key
+// or msg is longer than its limit (hmacLenOk).
+fun hmacVerify(key: &Slice<Secret<U8>>, msg: &Slice<Secret<U8>>, tag: &Array<U8, 32>): Bool {
+  if (!hmacLenOk(key.len, msg.len)) { return false }
+  var t: Array<Secret<U8>, 32> = [0; 32]
+  hmac(t, key, msg)
+  tagEq32(t, tag)
+}
+
+// ---- specification (RFC 2104 §2) -----------------------------------------------------
+
+// HMAC(key, msg) = H((K ^ opad) | H((K ^ ipad) | msg)), K the key (or H(key) if it is
+// longer than B = 64 bytes) with zeros appended to 64 bytes, ipad 0x36 and opad 0x5c
+// repeated, H = specSha256.
+internal fun specHmac(key: &Bytes, msg: &Bytes): Bytes {
+  var k = Bytes()
+  if (key.len > 64) {
+    val h = specSha256(key)
+    k.append(h)
+  } else {
+    k.append(key)
+  }
+  k.resize(64, 0u8)
+  var inner = Bytes()
+  for (j in 0u64 until 64) { inner.push(k[j] ^ 0x36u8) }
+  inner.append(msg)
+  val ih = specSha256(inner)
+  var outer = Bytes()
+  for (j in 0u64 until 64) { outer.push(k[j] ^ 0x5cu8) }
+  outer.append(ih)
+  specSha256(outer)
+}
+
+// ---- laws ----------------------------------------------------------------------------
+// About the functions the code above calls; tests/tested_laws.txt lists those without a
+// `proof by`.
+
+// For every message an export accepts, the inner hash's length field (64 pad bytes, then
+// the message) is the exact bit length.
+private law hmacLenOk_bitlen(keyLen: U64, n: U64): !hmacLenOk(keyLen, n) ||
+  ((64u64 + n) *% 8).toU128() == (64u128 + n.toU128()) * 8u128
+  proof by bv
+
+// outBlocks(len) is ceil(len / 32): its blocks hold len bytes, one fewer would not.
+private law outBlocks_exact(len: U64): len > 0xffffffffffffffe0u64 ||
+  (32u128 * outBlocks(len).toU128() >= len.toU128() &&
+      32u128 * outBlocks(len).toU128() < len.toU128() + 32u128)
+  proof by bv
+
+// Every block of the output gets 1 to 32 bytes, never past len, and the last block ends
+// exactly at len (the last block is cut, not overrun).
+private law outTake_covers(len: U64, b: U64): len > 0xffffffffffffffe0u64 ||
+  b >= outBlocks(len) || (outTake(len, b) >= 1 && outTake(len, b) <= 32 &&
+      32 * b + outTake(len, b) <= len && (b + 1 < outBlocks(len) || 32 * b + outTake(len, b) ==
+          len))
+  proof by bv
+
+// n bytes with byte i = (mul * i + add) mod m: the input patterns of tests/vectors.
+private fun specPattern(n: U64, mul: U64, add: U64, m: U64): Bytes {
+  var b = Bytes()
+  for (i in 0u64 until n) { b.push(((mul * i + add) % m).truncU8()) }
+  b
+}
+
+// The specification is RFC 2104's: it gives RFC 4231 test case 2, the empty key and message,
+// and a 65-byte key, hashed first (values from tests/vectors). Tested, not proven: fixed
+// inputs; this checks the specification, not the code.
+private law specHmac_rfc(): specHmac(x"4a656665", b"what do ya want for nothing?") ==
+  x"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" &&
+  specHmac(x"", x"") == x"b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad" &&
+  specHmac(specPattern(65, 1, 0, 251), specPattern(37, 7, 3, 256)) ==
+  x"2ab17b7537d61e0e94532653de853f3f673f15ce618677d7afb8d1ab3926bafd"
+
+// hmac is RFC 2104 HMAC over SHA-256. Tested, not proven: the model gives Bytes no length
+// bound, so the guard does not bound the message, and this file's model carries none of
+// sha2.clvr's laws (sha256Finish_buf and the rest would have to be proven again here).
+private fun hmacByte(key: &Bytes, msg: &Bytes, i: U32): Secret<U8> {
+  var o: Array<Secret<U8>, 32> = [0; 32]
+  hmac(o, key, msg)
+  o[i & 31]
+}
+private fun specHmacByte(key: &Bytes, msg: &Bytes, i: U32): U8 {
+  val d = specHmac(key, msg)
+  d[i & 31]
+}
+private law hmac_spec(key: Bytes, msg: Bytes, i: U32): !hmacLenOk(key.len, msg.len) ||
+  hmacByte(key, msg, i) == specHmacByte(key, msg, i)
+
+// The message read from three slices is their concatenation. Tested, not proven: it rests
+// on sha256Finish3_spec, which the model's unbounded Bytes leave unprovable.
+private fun hmac3Byte(key: &Bytes, a: &Bytes, b: &Bytes, c: &Bytes, i: U32): Secret<U8> {
+  var o: Array<Secret<U8>, 32> = [0; 32]
+  val k = hmacKey(key)
+  hmacWith3(o, k, a, b, c)
+  o[i & 31]
+}
+private law hmacWith3_spec(key: Bytes, a: Bytes, b: Bytes, c: Bytes, i: U32):
+  !hmacLenOk(key.len, a.len) || b.len > HMAC_SHA256_MSG_MAX - a.len ||
+  c.len > HMAC_SHA256_MSG_MAX - a.len - b.len ||
+  hmac3Byte(key, a, b, c, i) == hmacByte(key, cat3(a, b, c), i)
+
+// The verify accepts the tag RFC 2104 gives and refuses it with any one byte changed.
+// Tested, not proven: it rests on hmac_spec.
+private fun verifyFlip(key: Bytes, msg: Bytes, j: U8, d: U8): Bool {
+  val s = specHmac(key, msg)
+  var t: Array<U8, 32> = [0; 32]
+  for (k in 0u64 until 32) { t[k] = s[k] }
+  t[j & 31] = t[j & 31] ^ d
+  hmacVerify(key, msg, t)
+}
+private law hmacVerify_spec(key: Bytes, msg: Bytes, j: U8, d: U8):
+  !hmacLenOk(key.len, msg.len) || verifyFlip(key, msg, j, d) == (d == 0u8)

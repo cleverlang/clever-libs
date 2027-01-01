@@ -1,0 +1,66 @@
+package kdf
+
+// The C / wasm ABI: HMAC-SHA-256 (RFC 2104), HKDF-SHA-256 (RFC 5869) and PBKDF2-HMAC-SHA-256
+// (RFC 8018 §5.2). Only an entry file's exports are exports, so the six live here and call the
+// functions of hash/. Every export is @noabort(strict) and returns false, leaving its output
+// untouched, when a length or the iteration count is out of range. All memory is the caller's.
+
+import kdf.hash.*
+import kdf.hash.hkdfLenOk
+import kdf.hash.hmacLenOk
+
+// ---- HMAC ---------------------------------------------------------------------------------
+
+// out = HMAC-SHA-256(key, msg) (RFC 2104 §2). False, out untouched, when key is longer than
+// SHA256_MSG_MAX (2^61 - 1) bytes or msg longer than HMAC_SHA256_MSG_MAX (2^61 - 65).
+@noabort(strict)
+export fun hmac_sha256(out: &mut Array<Secret<U8>, 32>, key: &Slice<Secret<U8>>,
+  msg: &Slice<Secret<U8>>): Bool {
+  if (!hmacLenOk(key.len, msg.len)) { return false }
+  hmac(out, key, msg)
+  true
+}
+
+// Whether tag == HMAC-SHA-256(key, msg), compared in constant time. False when it is not,
+// and when key or msg is longer than hmac_sha256 accepts.
+@noabort(strict)
+export fun hmac_sha256_verify(key: &Slice<Secret<U8>>, msg: &Slice<Secret<U8>>,
+  tag: &Array<U8, 32>): Bool = hmacVerify(key, msg, tag)
+
+// ---- HKDF ---------------------------------------------------------------------------------
+
+// prk = HKDF-Extract(salt, ikm) (RFC 5869 §2.2). False, prk untouched, when salt is longer
+// than SHA256_MSG_MAX bytes or ikm longer than HMAC_SHA256_MSG_MAX.
+@noabort(strict)
+export fun hkdf_sha256_extract(prk: &mut Array<Secret<U8>, 32>, salt: &Slice<Secret<U8>>,
+  ikm: &Slice<Secret<U8>>): Bool {
+  if (!hmacLenOk(salt.len, ikm.len)) { return false }
+  hkdfExtract(prk, salt, ikm)
+  true
+}
+
+// out = HKDF-Expand(prk, info, out.len) (RFC 5869 §2.3). False, out untouched, when out.len
+// > 8160, info.len > HKDF_SHA256_INFO_MAX or prk.len > SHA256_MSG_MAX.
+@noabort(strict)
+export fun hkdf_sha256_expand(out: &mut Slice<Secret<U8>>, prk: &Slice<Secret<U8>>,
+  info: &Slice<Secret<U8>>): Bool = hkdfExpand(out, prk, info)
+
+// out = HKDF(salt, ikm, info, out.len): Extract, then Expand (RFC 5869 §2). False, out
+// untouched, on any refusal of the two.
+@noabort(strict)
+export fun hkdf_sha256(out: &mut Slice<Secret<U8>>, salt: &Slice<Secret<U8>>,
+  ikm: &Slice<Secret<U8>>, info: &Slice<Secret<U8>>): Bool {
+  if (!hmacLenOk(salt.len, ikm.len) || !hkdfLenOk(out.len, info.len)) { return false }
+  var prk: Array<Secret<U8>, 32> = [0; 32]
+  hkdfExtract(prk, salt, ikm)
+  hkdfExpand(out, prk, info)
+}
+
+// ---- PBKDF2 -------------------------------------------------------------------------------
+
+// out = PBKDF2-HMAC-SHA-256(password, salt, iterations, out.len) (RFC 8018 §5.2). False, out
+// untouched, when out.len is 0 or above 137438953440, iterations is 0, salt.len >
+// PBKDF2_SHA256_SALT_MAX or password.len > SHA256_MSG_MAX.
+@noabort(strict)
+export fun pbkdf2_sha256(out: &mut Slice<Secret<U8>>, password: &Slice<Secret<U8>>,
+  salt: &Slice<Secret<U8>>, iterations: U32): Bool = pbkdf2(out, password, salt, iterations)

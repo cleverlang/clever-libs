@@ -1,0 +1,188 @@
+package kdf
+
+// HKDF-SHA-256 (RFC 5869): Extract, Expand, and Expand with the PRK's HMAC key prepared.
+// The snake_case functions are the C exports: they are in api.clvr, the entry file.
+//
+//   hkdf_sha256_extract(prk, salt, ikm)          prk = HMAC(salt, ikm)
+//   hkdf_sha256_expand(out, prk, info)           out = the first out.len bytes of T(1) | T(2) ..
+//   hkdf_sha256(out, salt, ikm, info)            Extract, then Expand
+//   hkdfExtract(prk, salt, ikm)                  the same, for CleverLang callers
+//   hkdfExpand(out, prk, info)                   the same, for CleverLang callers
+//   hkdfExpandWith(out, k, info)                 Expand with k = hmacKey(prk) made once
+//
+// The names and signatures are clever-tls13's (crypto/tls/src/crypto/hkdf.clvr, clever-libs
+// bad5ac5e; NOTICE). Unlike there, `info` has no 514-byte cap: T(i-1) | info | i is read
+// from three slices and never joined (`hmacWith3`), so no buffer bounds it.
+//
+// Traps: nothing can trap. Limits (RFC 5869 §2.3; docs/DESIGN.md, "Refusals"): out.len at
+// most HKDF_SHA256_LEN_MAX = 255 * 32 = 8160; info at most HKDF_SHA256_INFO_MAX bytes and ikm
+// at most HMAC_SHA256_MSG_MAX (SHA-256's own limit); salt and prk at most SHA256_MSG_MAX.
+// Outside them the Bool functions return false with out untouched. out.len = 0 is accepted
+// (N = 0, nothing written). The PRK's length is not checked (RFC 5869 §2.3 asks for at least
+// 32 bytes).
+//
+// Secrecy: ikm, prk, the T(i) and out are `Secret<..>`; salt and info are public by the RFC
+// (§3.1, §3.2) but typed secret so that one HMAC serves (public bytes pass as they are).
+// No `declassify`.
+//
+// Expected values: tests/vectors/hkdf_sha256.tv (RFC 5869 A.1 to A.3, and 13 cases computed
+// by Python and OpenSSL 4.1.0 that agree byte for byte), each with `prk` and `okm`.
+
+// The longest output, 255 * HashLen: the block counter is one octet (RFC 5869 §2.3).
+const HKDF_SHA256_LEN_MAX: U64 = 8160
+
+// The longest info: T(i-1) (32 bytes) and the counter byte go with it into one HMAC.
+internal const HKDF_SHA256_INFO_MAX: U64 = HMAC_SHA256_MSG_MAX - 33
+
+// Whether an output of len bytes and an info of infoLen bytes are accepted: the condition
+// hkdfExpandWith refuses on.
+internal fun hkdfLenOk(len: U64, infoLen: U64): Bool =
+  len <= HKDF_SHA256_LEN_MAX && infoLen <= HKDF_SHA256_INFO_MAX
+
+// The counter octet of block b (from 0): b + 1, so T(1) uses 0x01 (RFC 5869 §2.3).
+private fun hkdfCounter(b: U64): U8 = (b +% 1).truncU8()
+
+// prk = HKDF-Extract(salt, ikm) = HMAC(salt, ikm) (RFC 5869 §2.2); an empty salt is the
+// same key as 32 zero bytes, since HMAC pads its key with zeros.
+fun hkdfExtract(prk: &mut Array<Secret<U8>, 32>, salt: &Slice<Secret<U8>>,
+  ikm: &Slice<Secret<U8>>) {
+  hmac(prk, salt, ikm)
+}
+
+// HKDF-Expand with the PRK's HMAC key already made (one secret, several expansions):
+// T(i) = HMAC(k, T(i-1) | info | i) for i = 1 .. outBlocks(out.len), block i - 1 of out
+// taking outTake(out.len, i - 1) bytes of T(i). False (out untouched) when out.len >
+// HKDF_SHA256_LEN_MAX or info.len > HKDF_SHA256_INFO_MAX (!hkdfLenOk(out.len, info.len)).
+fun hkdfExpandWith(out: &mut Slice<Secret<U8>>, k: &HmacKey, info: &Slice<Secret<U8>>): Bool {
+  if (!hkdfLenOk(out.len, info.len)) { return false }
+  // t holds T(i-1) (none before block 0), next T(i); ctr is the counter octet as a slice.
+  var t: Array<Secret<U8>, 32> = [0; 32]
+  var next: Array<Secret<U8>, 32> = [0; 32]
+  var ctr: Array<Secret<U8>, 1> = [0; 1]
+  for (b in 0u64 until outBlocks(out.len)) {
+    ctr[0] = hkdfCounter(b)
+    hmacWith3(next, k, t.sub(0, if (b == 0) { 0 } else { 32 }), info, ctr)
+    t.copyFrom(next)
+    val take = outTake(out.len, b)
+    val off = 32 *% b
+    // Always true for b < outBlocks(out.len) (outTake_covers); written out for @noabort(strict).
+    if (off <= out.len && take <= out.len - off && take <= 32) {
+      out.sub(off, take).copyFrom(next.sub(0, take))
+    }
+  }
+  true
+}
+
+// HKDF-Expand(PRK, info, L) into out, L = out.len (RFC 5869 §2.3): hmacKey(prk), then
+// hkdfExpandWith. False (out untouched) as hkdfExpandWith, or when prk is longer than
+// SHA256_MSG_MAX.
+fun hkdfExpand(out: &mut Slice<Secret<U8>>, prk: &Slice<Secret<U8>>,
+  info: &Slice<Secret<U8>>): Bool {
+  if (!hkdfLenOk(out.len, info.len) || prk.len > SHA256_MSG_MAX) { return false }
+  val k = hmacKey(prk)
+  hkdfExpandWith(out, k, info)
+}
+
+// ---- specification (RFC 5869 §2.2, §2.3) ---------------------------------------------
+
+// PRK = HMAC-Hash(salt, IKM); "if not provided, [salt] is set to a string of HashLen zeros".
+private fun specExtract(salt: &Bytes, ikm: &Bytes): Bytes {
+  if (salt.len == 0) {
+    val zeros = Bytes.zeros(32)
+    return specHmac(zeros, ikm)
+  }
+  specHmac(salt, ikm)
+}
+
+// OKM = the first L octets of T(1) | T(2) | ... | T(N), N = ceil(L / HashLen), T(0) empty,
+// T(i) = HMAC-Hash(PRK, T(i-1) | info | i) (L at most 255 * 32).
+private fun specExpand(prk: &Bytes, info: &Bytes, len: U64): Bytes {
+  var okm = Bytes()
+  var t = Bytes()
+  for (i in 1u64 until 256) {
+    if (okm.len < len) {
+      var m = Bytes()
+      m.append(t)
+      m.append(info)
+      m.push(i.truncU8())
+      val ti = specHmac(prk, m)
+      okm.append(ti)
+      t = ti
+    }
+  }
+  if (okm.len > len) { okm.truncate(len) }
+  okm
+}
+
+// ---- laws ----------------------------------------------------------------------------
+// About the functions the code above calls; tests/tested_laws.txt lists those without a
+// `proof by`.
+
+// Every accepted length needs at most 255 blocks: the counter is one octet.
+private law hkdfLenOk_blocks(len: U64, infoLen: U64): !hkdfLenOk(len, infoLen) ||
+  outBlocks(len) <= 255
+  proof by bv
+
+// For every block of an accepted length the counter octet is the block's number, from 1
+// up, and never wraps to 0.
+private law hkdfCounter_fits(len: U64, infoLen: U64, b: U64): !hkdfLenOk(len, infoLen) ||
+  b >= outBlocks(len) || hkdfCounter(b).toU64() == b + 1
+  proof by bv
+
+// For every accepted info, T(i-1) | info | i is a message HMAC accepts: the info limit
+// leaves room for the 33 other bytes, and the sum does not wrap.
+private law hkdfLenOk_msg(len: U64, infoLen: U64): !hkdfLenOk(len, infoLen) ||
+  hmacLenOk(0, 33 + infoLen)
+  proof by bv
+
+// The specification is RFC 5869's: it gives appendix A.1's PRK and OKM, and the PRK of an
+// empty salt (edge-hkdf256-L42-nosalt). Tested, not proven: fixed inputs; this checks the
+// specification, not the code.
+private law specHkdf_rfc(): specExtract(x"000102030405060708090a0b0c",
+  x"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b") ==
+  x"077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5" &&
+  specExpand(x"077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+    x"f0f1f2f3f4f5f6f7f8f9", 42) ==
+  x"3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865" &&
+  specExtract(x"", x"01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979c") ==
+  x"ce4acd1f5bb7e3cdb190084fba768a89d6400bba1e173c4f2e0a0d2ab44eabd0"
+
+// hkdfExtract is RFC 5869 Extract, an empty salt included. Tested, not proven: it rests on
+// hmac_spec.
+private fun extractByte(salt: &Bytes, ikm: &Bytes, i: U32): Secret<U8> {
+  var o: Array<Secret<U8>, 32> = [0; 32]
+  hkdfExtract(o, salt, ikm)
+  o[i & 31]
+}
+
+private fun specExtractByte(salt: &Bytes, ikm: &Bytes, i: U32): U8 {
+  val d = specExtract(salt, ikm)
+  d[i & 31]
+}
+
+private law hkdfExtract_spec(salt: Bytes, ikm: Bytes, i: U32): extractByte(salt, ikm, i) ==
+  specExtractByte(salt, ikm, i)
+
+// Byte j of hkdfExpand's output (256 if it refuses) is byte j of RFC 5869's OKM, for every
+// length up to 8160. Tested, not proven: a counted loop of HMACs, and it rests on hmac_spec.
+private fun expandByte(prk: &Bytes, info: &Bytes, len: U16, j: U16): Secret<U16> {
+  var o: Array<Secret<U8>, 8160> = [0; 8160]
+  val n = if (len.toU64() > HKDF_SHA256_LEN_MAX) { HKDF_SHA256_LEN_MAX } else { len.toU64() }
+  if (!hkdfExpand(o.sub(0, n), prk, info)) { return 256u16 }
+  o[j.toU64() % 8160].toU16()
+}
+
+private fun specExpandByte(prk: &Bytes, info: &Bytes, len: U16, j: U16): U16 {
+  val d = specExpand(prk, info, len.toU64())
+  d[j.toU64()].toU16()
+}
+
+private law hkdfExpand_spec(prk: Bytes, info: Bytes, len: U16, j: U16): len.toU64() >
+  HKDF_SHA256_LEN_MAX || j >= len || expandByte(prk, info, len, j) == specExpandByte(prk,
+    info, len, j)
+
+// A shorter output is a prefix of a longer one: the length does not enter the blocks.
+// Tested, not proven: a check independent of the specification above.
+private law hkdfExpand_prefix(prk: Bytes, info: Bytes, a: U16, b: U16, j: U16): a > b ||
+  b.toU64() > HKDF_SHA256_LEN_MAX || j >= a || expandByte(prk, info, a, j) == expandByte(prk,
+    info, b, j)
