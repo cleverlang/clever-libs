@@ -1,0 +1,8 @@
+[ffi]
+name = "sasl"
+prefix = "clever_sasl"
+version = "0.1.0"
+entry = "src/api.clvr"
+description = "SCRAM-SHA-256 client (RFC 5802, RFC 7677) and ASCII SASLprep in pure CleverLang (zero C)"
+header_append = "src/abi.h"
+wasm = true
